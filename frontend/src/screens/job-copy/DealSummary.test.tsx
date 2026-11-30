@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { DealSummary } from './DealSummary';
 import type { HubSpotListing } from './hubspotListings';
@@ -51,6 +51,7 @@ it('表の上に職種の指定状況・地域・一括指定へのリンク、�
   const open = vi.fn();
   render(<DealSummary deal={{ id: '9', name: '案件', prefecture: '', title: '', media: '' }} billingByJob={{}} onOpenListing={open} />);
   expect(screen.queryByRole('complementary', { name: '数字の前提' })).toBeNull();
+  fireEvent.click(await screen.findByRole('tab', { name: '求人' }));
   const rail = await screen.findByRole('group', { name: '地域と比べる職種' });
   await waitFor(() => { expect(rail.textContent).toContain('4件中2件が指定済み'); });
   expect(rail.textContent).toContain('うち「市場と比べない」1件');
@@ -64,17 +65,13 @@ it('表の上に職種の指定状況・地域・一括指定へのリンク、�
   expect(unset).toHaveLength(1);
   expect(unset[0]?.closest('tr')?.textContent).toContain('求人B');
   // 求人B の本文の変更 2 回（最後の 1 回だけでなく全部）
+  fireEvent.click(screen.getByRole('tab', { name: '出来事' }));
   const latest = screen.getByRole('button', { name: '2. 求人B：本文を変えました（この求人の内容を開く）' });
   expect(screen.getByRole('button', { name: '1. 求人B：本文を変えました（この求人の内容を開く）' })).toBeTruthy();
   latest.click();
   expect(open).toHaveBeenCalledTimes(1);
   expect((open.mock.calls[0]?.[0] as HubSpotListing).id).toBe('12');
-  // グラフの番号の線は、応募の系列とは別の系列に付く（求人の系列を隠しても消えない）
-  const option = charts.get('ds-applications') as { series: { name: string; markLine?: { data: { label: { formatter: string } }[] } }[] };
-  const marked = option.series.filter(item => item.markLine);
-  expect(marked.map(item => item.name)).toEqual(['出来事の番号']);
-  expect(marked[0]?.markLine?.data.map(item => item.label.formatter).sort()).toEqual(['1', '2']);
-  expect(screen.queryByText('出来事は先頭30件の求人の分です。')).toBeNull();
+  expect(screen.queryByText('求人の変更は先頭30件の求人の分です。')).toBeNull();
 });
 
 it('求人が31件以上の案件では、出来事は先頭30件の求人の分だと断る', async () => {
@@ -85,7 +82,8 @@ it('求人が31件以上の案件では、出来事は先頭30件の求人の分
     return Promise.resolve({ ok: true, data: { status: 'ready', total: 31, listings: rows, titles: [], offset: 0, next_offset: null, refreshing: false, refresh_failed: false, index_built_at: '2026-10-12T00:00:00Z' } });
   });
   render(<DealSummary deal={{ id: '8', name: '案件', prefecture: '', title: '', media: '' }} billingByJob={{}} onOpenListing={vi.fn()} />);
-  expect(await screen.findByText('出来事は先頭30件の求人の分です。')).toBeTruthy();
+  fireEvent.click(await screen.findByRole('tab', { name: '出来事' }));
+  expect(await screen.findByText('求人の変更は先頭30件の求人の分です。')).toBeTruthy();
   // 31件目（求人30）の本文の変更は出さない。出来事は30件
   expect(screen.getByRole('button', { name: 'すべて表示（30件）' })).toBeTruthy();
 });

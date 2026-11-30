@@ -168,6 +168,33 @@ export function weeklySeries(listings: readonly DealListingInput[], asOf: string
   return { weeks, perListing, total, billing };
 }
 
+export interface CumulativeSeries {
+  weeks: string[];
+  /** 各週の終わりまでの応募の累計（案件の合計。重なる応募は1回だけ）。 */
+  cumulative: number[];
+}
+
+/** 累計の最大の週の数（契約が長くても、直近の分だけ出す）。 */
+const CUMULATIVE_MAX_WEEKS = 104;
+
+/** 契約開始からの応募の累計。契約開始が分からなければ、週ごとの応募と同じ12週の累計。 */
+export function cumulativeSeries(listings: readonly DealListingInput[], asOf: string, overlap: Overlap, contractStart: string | null, fallbackWeeks: readonly string[]): CumulativeSeries {
+  const last = weekStart(asOf);
+  const known = contractStart !== null && contractStart <= asOf;
+  const first = known ? weekStart(contractStart) : fallbackWeeks[0] ?? last;
+  const floor = addDays(last, -7 * (CUMULATIVE_MAX_WEEKS - 1));
+  const weeks: string[] = [];
+  for (let week = first < floor ? floor : first; week <= last; week = addDays(week, 7)) weeks.push(week);
+  let running = 0;
+  const cumulative = weeks.map(week => {
+    const from = known && contractStart > week ? contractStart : week;
+    const to = addDays(week, 7);
+    running += listings.reduce((sum, listing) => sum + countApplications(listing.byDate ?? undefined, from, to), 0) - overlapIn(overlap, from, to);
+    return running;
+  });
+  return { weeks, cumulative };
+}
+
 export type DealEventKind = 'billing_start' | 'billing_end' | 'body' | 'image' | 'start' | 'end' | 'revive';
 
 export interface DealEvent {
