@@ -46,10 +46,10 @@ async function audit(page: Page, label: string) {
     expect.soft(report, name).toEqual(emptyReport);
   }
   // 長い節の途中にある図も、下端まで見える位置に移して検査する。
-  for (const [index, target] of (await page.locator(root).locator('.lf:visible, .jt-lane:visible').all()).entries()) {
+  for (const [index, target] of (await page.locator(root).locator('.lt-heat-scroll:visible, .jt-lane:visible').all()).entries()) {
     await target.evaluate(element => element.scrollIntoView({ block: 'end', inline: 'nearest' }));
     for (const edge of [0, 1]) {
-      await target.locator('.lf-scroll').evaluateAll((elements, fraction) => { for (const element of elements) element.scrollLeft = (element.scrollWidth - element.clientWidth) * fraction; }, edge);
+      await target.evaluate((element, fraction) => { const scroller = element.matches('.lt-heat-scroll') ? element : element.querySelector('.jt-scroll'); if (scroller) scroller.scrollLeft = (scroller.scrollWidth - scroller.clientWidth) * fraction; }, edge);
       const report = await findLayoutProblems(page, root);
       const name = `${label}-chart-${index}-${edge}`;
       const dir = process.env.JOBCOPY_LAYOUT_SHOTS;

@@ -8,7 +8,6 @@ import type { CopyVersion, JobCopyRecord } from './data';
 import { DetailBand, MarketNowBar } from './DetailBand';
 import { listingPeriodText, marketMonthOverMonth, signedPct } from './detailBandModel';
 import { EventCostTable, ListingOverview } from './ListingOverview';
-import { changeMarkerNumbers } from './lifelineModel';
 import { buildListingEvents, eventCostNotes, eventCosts, eventCounts, listingPeriodOf } from './listingEventsModel';
 import type { BillingEntry } from './timelineModel';
 
@@ -208,11 +207,6 @@ describe('出来事の前後4週の課金と応募1件あたり', () => {
 });
 
 describe('週ごとの表の変更の印の番号', () => {
-  it('番号の書き方: 1件・2件・3件以上', () => {
-    expect(changeMarkerNumbers([{ n: 4 }])).toBe('4');
-    expect(changeMarkerNumbers([{ n: 4 }, { n: 7 }])).toBe('4・7');
-    expect(changeMarkerNumbers([{ n: 4 }, { n: 7 }, { n: 9 }])).toBe('4ほか2');
-  });
   it('出来事の番号は、週ごとの出来事から開いた詳細の番号と同じ（8/05 の給与の変更は 3、9/12 の本文の変更は 5）', () => {
     for (const [index, date, title] of [[3, '8/05', '給与'], [5, '9/12', '本文']] as const) {
       const event = at(index);

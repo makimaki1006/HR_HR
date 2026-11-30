@@ -42,7 +42,7 @@ export function ListingTrend({ lifeline, events, noApplications, selectedId, onS
   ruleNote: ReactNode;
 }) {
   const [mode, setMode] = useState<Mode>('cumulative');
-  const [allWeeks, setAllWeeks] = useState(false);
+  const [allWeeksOpen, setAllWeeks] = useState(false);
   const weeks = useMemo(() => lifeline?.weeks ?? [], [lifeline]);
   const recent = weeks.slice(-RECENT_WEEKS);
   const cumulative = useMemo(() => weeks.reduce<number[]>((list, week) => [...list, (list.at(-1) ?? 0) + (week.hubspotApplications ?? 0)], []), [weeks]);
@@ -88,8 +88,15 @@ export function ListingTrend({ lifeline, events, noApplications, selectedId, onS
     { label: '課金', pick: week => week.billing, text: yen },
   ];
   const newestFirst = [...weeks].reverse();
-  const shownWeeks = allWeeks ? newestFirst : newestFirst.slice(0, TABLE_WEEKS);
   const selected = events.find(event => event.id === selectedId) ?? null;
+  // 選んだ出来事が新しい12週より前にあるときは、見失わないように全部の週を出す。
+  const selectedWeek = selected ? weeks.find(week => selected.date >= week.start && selected.date <= addDays(week.start, 6)) : undefined;
+  const allWeeks = allWeeksOpen || (selectedWeek !== undefined && !newestFirst.slice(0, TABLE_WEEKS).includes(selectedWeek));
+  const shownWeeks = allWeeks ? newestFirst : newestFirst.slice(0, TABLE_WEEKS);
+  // 掲載開始より前・掲載終了より後の出来事は、どの週にも入らないので別にまとめる。
+  const firstStart = weeks[0]?.start ?? '';
+  const lastEnd = addDays(weeks.at(-1)?.start ?? firstStart, 6);
+  const outside = events.filter(event => event.kind !== 'application' && (event.date < firstStart || event.date > lastEnd));
 
   return <div className="lt-trend">
     <div className="lt-head"><h2>週ごとの応募</h2>
@@ -108,7 +115,8 @@ export function ListingTrend({ lifeline, events, noApplications, selectedId, onS
       <tbody>{shownWeeks.map(week => { const found = eventsOf(events, week); return <tr key={week.start} className={found.length > 0 ? 'lt-has-event' : undefined}>
         <th scope="row">{md(week.start)}</th><td className="lt-n">{num(week.hubspotApplications)}</td><td className="lt-n">{yen(week.billing)}</td><td className="lt-n">{num(week.impressions)}</td><td className="lt-n">{num(week.clicks)}</td>
         <td className="lt-ev">{found.map(event => <button key={event.id} type="button" className="lt-ev-button jc-open" aria-pressed={event.id === selected?.id} onClick={() => { onSelect(event.id === selected?.id ? null : event.id); }}><span className="lt-ev-date">{md(event.date)}</span>{event.title}</button>)}</td></tr>; })}</tbody></table>
-    {weeks.length > TABLE_WEEKS && <p className="lo-more-events"><span>{allWeeks ? `${String(weeks.length)}週すべてを表示しています。` : `新しい週から${String(TABLE_WEEKS)}週を表示しています（全${String(weeks.length)}週）。`}</span><button type="button" className="jc-open" onClick={() => { setAllWeeks(!allWeeks); }}>{allWeeks ? '新しい週だけにする ▴' : 'すべての週を出す ▾'}</button></p>}
+    {outside.length > 0 && <table className="lt-weeks lt-outside" aria-label="掲載期間の外の出来事"><tbody><tr className="lt-has-event"><th scope="row">掲載期間の外</th><td className="lt-ev">{outside.map(event => <button key={event.id} type="button" className="lt-ev-button jc-open" aria-pressed={event.id === selected?.id} onClick={() => { onSelect(event.id === selected?.id ? null : event.id); }}><span className="lt-ev-date">{md(event.date)}</span>{event.title}</button>)}</td></tr></tbody></table>}
+    {weeks.length > TABLE_WEEKS && <p className="lo-more-events"><span>{allWeeks ? `${String(weeks.length)}週すべてを表示しています。` : `新しい週から${String(TABLE_WEEKS)}週を表示しています（全${String(weeks.length)}週）。`}</span><button type="button" className="jc-open" onClick={() => { setAllWeeks(!allWeeksOpen); }}>{allWeeksOpen ? '新しい週だけにする ▴' : 'すべての週を出す ▾'}</button></p>}
     <p className="lo-note">「—」はデータを取れていない週です。出来事を押すと、変更の中身が下に開きます。</p>
     {detail}
   </div>;

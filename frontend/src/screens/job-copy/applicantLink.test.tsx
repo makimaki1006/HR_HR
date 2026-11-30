@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { useState } from 'react';
-import { cleanup, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ListingOverview } from './ListingOverview';
 import type { ListingTask } from './ListingTasks';
@@ -26,10 +26,15 @@ it('応募者タブの一覧に、属性・応募理由・電話ヒアリング�
   expect(row.textContent).toContain('女性・38');
   expect(row.textContent).toContain('大分県大分市');
   expect(row.textContent).toContain('通勤に片道1時間かかるため');
-  expect(row.querySelectorAll('td')[4]?.textContent).toBe('あり');
+  expect(row.querySelectorAll('td')[5]?.textContent).toBe('あり');
   // 電話ヒアリングの記録は畳んで下にある
   const record = document.querySelector<HTMLElement>('details.lo-hearing');
   expect(record?.textContent).toContain('応募者：38・女性・大分県大分市');
+  // 行を開くと、項目名つきの応募理由とヒアリングの項目が出て、記録の側へ移れる
+  fireEvent.click(within(row as HTMLElement).getByRole('button'));
+  const detail = document.querySelector('.lo-detail-row');
+  expect(detail?.textContent).toContain('勤務条件の優先順位：通勤時間、休日、給与の順で希望');
+  expect(within(detail as HTMLElement).getByRole('button', { name: '電話ヒアリングのこの応募へ' })).toBeTruthy();
   expect(record?.textContent).toContain('【架電】土日休みと、見学できる日程を確認したい。');
 });
 it('記録がすべて空の応募は、応募理由「記録なし」・電話ヒアリング「なし」と表示する', () => {
@@ -39,8 +44,8 @@ it('記録がすべて空の応募は、応募理由「記録なし」・電話�
   render(<Overview job={{ ...job, applicantReasons: undefined }} />);
   const table = screen.getByRole('table', { name: '応募の一覧' });
   const cells = [...table.querySelectorAll('tbody tr')].map(item => [...item.querySelectorAll('td')].map(cell => cell.textContent));
-  const hit = cells.find(item => item[0] === `${String(Number(row.date?.slice(5, 7)))}/${row.date?.slice(8, 10) ?? ''}` && item[1] === [row.gender, row.age].filter(Boolean).join('・'));
-  expect(hit?.[3]).toBe('記録なし');
+  const hit = cells.find(item => item[0]?.startsWith(`${String(Number(row.date?.slice(5, 7)))}/${row.date?.slice(8, 10) ?? ''}`) && item[1] === [row.gender, row.age].filter(Boolean).join('・'));
+  expect(hit?.[4]).toBe('記録なし');
 });
 it('集計表の電話項目・架電メモを具体値で示し、電話の文も分類する', () => {
   render(<Overview />);

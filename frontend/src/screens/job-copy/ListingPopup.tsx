@@ -111,7 +111,6 @@ export function ListingPopup({ job, version, onClose, returnFocus, navigation, o
  */
 export function ListingGist({ job, version, onOpenListing, onCompare }: { job: JobCopyRecord; version?: CopyVersion | undefined; onOpenListing: () => void; onCompare: () => void }) {
   const model = listingPopupModel(job, version);
-  if (!model.bodyAvailable) return <p className="jc-notice" role="status" data-testid="listing-gist">本文を取得できていません。</p>;
   const entries = model.sections.flatMap(section => section.entries.map(entry => ({ ...entry, heading: section.heading })));
   const value = (...keys: string[]) => entries.find(entry => keys.includes(entry.key) && !entry.unavailable)?.value.trim() ?? '';
   const catchCopy = value('キャッチコピー');
@@ -124,6 +123,7 @@ export function ListingGist({ job, version, onOpenListing, onCompare }: { job: J
     <h2>求人の要点{version && <small>{version.label}</small>}</h2>
     {catchCopy && <p className="jc-listing-gist-catch">{catchCopy}</p>}
     {items.length > 0 && <dl className="jc-listing-gist-items">{items.map(([label, text]) => <div key={label}><dt>{label}</dt><dd>{text || '記載なし'}</dd></div>)}</dl>}
+    {!model.bodyAvailable && <p className="jc-notice" role="status">本文を取得できていません。</p>}
     {body && <><h2 className="jc-listing-gist-sub">本文<small>先頭だけ</small></h2><p className="jc-listing-gist-body">{body.length > HEAD ? `${body.slice(0, HEAD)}…` : body}</p></>}
     <p className="jc-listing-gist-actions"><button type="button" className="jc-button" onClick={onOpenListing}>本文をすべて見る</button><button type="button" className="jc-button" onClick={onCompare}>前の本文と比べる</button></p>
   </div>;

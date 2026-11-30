@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/rea
 import { afterEach, describe, expect, it } from 'vitest';
 import type { CopyVersion, JobCopyRecord } from './data';
 import { ListingOverview, ListingReasons } from './ListingOverview';
-import { buildLifeline, changeMarkerLabel, weekIndex } from './lifelineModel';
+import { buildLifeline, weekIndex } from './lifelineModel';
 import { applicationEvents, applicantText, buildListingEvents, statusTimeline } from './listingEventsModel';
 import type { BillingEntry } from './timelineModel';
 
@@ -166,11 +166,6 @@ describe('ライフラインの変更印', () => {
       ['2026-06-22', [['2026-06-22', 'image'], ['2026-06-23', 'body']]],
       ['2026-06-29', []],
     ]);
-    expect(changeMarkerLabel(required(model.weeks[0]).changes)).toBe('給与変更');
-    expect(changeMarkerLabel(required(model.weeks[1]).changes)).toBe('変更×2');
-    expect(changeMarkerLabel([required(required(model.weeks[1]).changes[0])])).toBe('画像変更');
-    expect(changeMarkerLabel([required(required(model.weeks[1]).changes[1])])).toBe('本文・給与変更');
-    expect(changeMarkerLabel([{ ...required(required(model.weeks[1]).changes[1]), title: '本文を変更' }])).toBe('本文変更');
   });
   it('連携開始の本文記録、課金、応募は変更印から除く', () => {
     const events = buildListingEvents(job, billing);

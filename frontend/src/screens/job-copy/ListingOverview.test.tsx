@@ -114,7 +114,8 @@ describe('求人の画面（案3-2）', () => {
     render(<JobCopyScreen />);
     fireEvent.click(screen.getByRole('tab', { name: /^応募者/ }));
     const table = screen.getByRole('table', { name: '応募の一覧' });
-    expect(within(table).getAllByRole('columnheader').map(cell => cell.textContent)).toEqual(['応募日', '性別・年齢', '住まい', '応募理由', '電話ヒアリング']);
-    expect(screen.getByRole('heading', { name: '応募理由のまとめ' })).toBeTruthy();
+    expect(within(table).getAllByRole('columnheader').map(cell => cell.textContent)).toEqual(['応募日', '性別・年齢', '住まい', '応募媒体', '応募理由', '電話ヒアリング']);
+    expect(screen.getByTestId('listing-reasons')).toBeTruthy();
+    expect(document.body.textContent).not.toContain('応募の出来事を開くと');
   });
 });

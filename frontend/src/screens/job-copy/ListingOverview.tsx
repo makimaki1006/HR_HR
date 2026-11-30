@@ -1,17 +1,18 @@
 import { CompetitorMonthDetails } from './CompetitorHistory';
 import { PhoneHearingContent, usePhoneHearing } from './PhoneHearing';
 import type { PhoneHearing as Hearing } from '../../generated/PhoneHearing';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { formatDateJst } from './format';
 import type { ReactNode } from 'react';
-import type { JobCopyRecord } from './data';
+import type { ApplicationRow, JobCopyRecord, RepeatApplicationRow } from './data';
 import { RetryApplicants } from './RetryApplicants';
 import { applicationsCutoffDate, noApplicationDatesText } from './detailBandModel';
 import { buildLifeline } from './lifelineModel';
-import { HEARING_TEXT_SOURCES } from './applicantReasonsModel';
+import { HEARING_TEXT_SOURCES, reasonSourceLabels } from './applicantReasonsModel';
 import { ReasonCategorySummary } from './ReasonCategorySummary';
 import { maskPersonalDetails } from './personalText';
 import { selectedCategory } from './reasonCategories';
-import { countedApplications, eventChecks, eventCostNotes, eventCosts, eventCounts, md, resultText } from './listingEventsModel';
+import { eventChecks, eventCostNotes, eventCosts, eventCounts, md, resultText } from './listingEventsModel';
 import type { EventCosts, EventCounts, ListingEvent, MarketInput } from './listingEventsModel';
 import { chooseMarket, designatedTitle, indeedTitleState } from './marketMatch';
 import { marketRows } from './marketChartModel';
@@ -121,28 +122,68 @@ export function ListingReasons({ job }: { job: JobCopyRecord }) {
     : <ReasonCategorySummary collection={collection} />;
   // 記録が無いときは見出しと1行だけにする。
   if (body === null && job.applicationDates !== 'loading') return <section className="lo-card lo-collapsed" aria-label="応募理由（ヒアリング内容）" data-testid="listing-reasons"><p className="lo-line"><strong>応募理由（ヒアリング内容）</strong><span role="status">応募理由の記録はまだありません。</span></p></section>;
-  return <section className="lo-card" aria-labelledby="lo-reasons-title" data-testid="listing-reasons"><div className="lo-head"><h2 id="lo-reasons-title">応募理由（ヒアリング内容）</h2><span>応募の出来事を開くと、その人の応募理由を見られます。</span></div>{body}</section>;
+  return <section className="lo-card" aria-labelledby="lo-reasons-title" data-testid="listing-reasons"><div className="lo-head"><h2 id="lo-reasons-title">応募理由（ヒアリング内容）</h2></div>{body}</section>;
 }
 
 export type ListingPane = 'content' | 'trend' | 'applicants' | 'market';
 const PANES: { key: ListingPane; label: string }[] = [{ key: 'content', label: '求人の内容' }, { key: 'trend', label: '推移' }, { key: 'applicants', label: '応募者' }, { key: 'market', label: '市場' }];
 
-/** 応募者タブの一覧。応募日・性別と年齢・住まい・応募理由・電話ヒアリングの有無を1行ずつ並べる。 */
-function ApplicantTable({ job, hearing }: { job: JobCopyRecord; hearing: Hearing | null }) {
-  const rows = [...(job.applicationRows ?? [])].sort((a, b) => (b.date ?? '').localeCompare(a.date ?? ''));
+function ApplicationDetails({ job, row, hearing, loading, onShowHearing }: { job: JobCopyRecord; row: ApplicationRow; hearing: Hearing | null; loading: boolean; onShowHearing: (applicant: string) => void }) {
+  const collection = job.applicantReasons;
+  const items = (collection?.items ?? []).filter(item => item.applicant === row.key && item.text.trim());
+  const picked = (collection?.selections ?? []).filter(item => item.applicant === row.key && selectedCategory(item) !== 'unset');
+  const card = hearing?.items.find(card => card.applicant === row.key);
+  const reasons = items.filter(item => !HEARING_TEXT_SOURCES.includes(item.sourceProperty));
+  const reasonFields = new Set<string>(reasons.map(item => item.sourceProperty === 'oubodouki' ? '応募動機' : item.sourceProperty === 'genshokumaeshokukaranotenshokuriyuu' ? '転職理由' : item.sourceProperty === 'kinmujoukennoyuusenjuni' ? '勤務条件の優先順位' : ''));
+  const fields = card?.fields.filter(field => !reasonFields.has(field.label)) ?? [];
+  const recorded = items.length > 0 || picked.length > 0 || Boolean(card);
+  return <div className="lo-reasons-of">
+    <p className="lo-summary">応募日：{formatDateJst(row.date, '不明')} / 応募媒体：{card?.media ?? row.media ?? '記録なし'}</p>
+    {job.applicationDates === 'failed' ? <p role="alert">応募の記録を読み込めませんでした。<RetryApplicants id={job.hubspotId} /></p> : loading || job.applicationDates === 'loading' ? null : !hearing && job.hubspotId ? <p role="status">電話で聞いた内容を取得できませんでした。時間を置いて、もう一度開いてください。</p> : !recorded && job.applicantReasons?.truncated ? <p>一部だけ表示しているため、この応募の記録を確認できません。</p> : !recorded && <p>この応募には、応募理由や電話で聞いた内容の記録がありません</p>}
+    <div className="lo-reasons-of">
+    {picked.map(item => <p key={`${item.sourceProperty}-${item.value}`} className="lo-summary"><strong>{reasonSourceLabels[item.sourceProperty] ?? '応募理由の分類'}：</strong>{item.label ?? '分類の名前を確認できません'}</p>)}
+    {reasons.map(item => <p key={item.id} className="lo-summary"><strong>{reasonSourceLabels[item.sourceProperty] ?? '応募理由'}：</strong>{maskPersonalDetails(item.text)}</p>)}
+    </div>
+    {card && <>
+      <h3>電話ヒアリング</h3><dl className="lo-application-fields">{fields.map(field => <div key={field.label}><dt>{field.label}</dt><dd>{maskPersonalDetails(field.text)}</dd></div>)}</dl>
+      {card.notes.length > 0 && <section aria-label="メモ"><h3>メモ</h3>{card.notes.map((note, index) => <p key={index}>{maskPersonalDetails(note.text)}</p>)}</section>}
+      <button type="button" className="jc-button" onClick={() => { onShowHearing(card.applicant); }}>電話ヒアリングのこの応募へ</button>
+    </>}
+  </div>;
+}
+
+/** 応募者タブの一覧。応募日・性別と年齢・住まい・応募媒体・応募理由・電話ヒアリングの有無を1行ずつ並べ、行を開くとその人の応募理由とヒアリングの中身が出る。 */
+function ApplicantTable({ job, hearing, loading, openKey, onToggle, onShowHearing }: { job: JobCopyRecord; hearing: Hearing | null; loading: boolean; openKey: string | null; onToggle: (key: string | null) => void; onShowHearing: (applicant: string) => void }) {
+  const lines = [
+    ...(job.applicationRows ?? []).map(row => ({ row, repeat: null as RepeatApplicationRow | null })),
+    ...(job.repeatApplicationRows ?? []).map(repeat => ({ row: null as ApplicationRow | null, repeat })),
+  ].sort((a, b) => (b.row?.date ?? b.repeat?.date ?? '').localeCompare(a.row?.date ?? a.repeat?.date ?? ''));
   const collection = job.applicantReasons;
   if (job.applicationDates === 'failed') return <p className="lo-note" role="alert">応募の記録を読み込めませんでした。<RetryApplicants id={job.hubspotId} /></p>;
   if (job.applicationDates === 'loading') return <p className="lo-note" role="status">応募を読み込んでいます…</p>;
-  if (!rows.length) return <p className="lo-empty" role="status">この求人の応募の記録はまだありません。</p>;
+  if (!lines.length) return <p className="lo-empty" role="status">この求人の応募の記録はまだありません。</p>;
   const reasonOf = (key: string) => {
     const picked = (collection?.selections ?? []).filter(item => item.applicant === key && selectedCategory(item) !== 'unset').map(item => item.label).filter(Boolean);
     const texts = (collection?.items ?? []).filter(item => item.applicant === key && item.text.trim() && !HEARING_TEXT_SOURCES.includes(item.sourceProperty)).map(item => maskPersonalDetails(item.text));
     return [...picked, ...texts].join(' ／ ');
   };
-  return <table className="lo-applicants" aria-label="応募の一覧"><thead><tr><th scope="col">応募日</th><th scope="col">性別・年齢</th><th scope="col">住まい</th><th scope="col">応募理由</th><th scope="col">電話ヒアリング</th></tr></thead>
-    <tbody>{rows.map(row => { const reason = reasonOf(row.key); const card = hearing?.items.some(item => item.applicant === row.key); return <tr key={row.key}>
-      <td>{row.date ? md(row.date) : '不明'}</td><td>{[row.gender, row.age].filter(Boolean).join('・') || '—'}</td><td>{[row.prefecture, row.municipality].filter(Boolean).join('') || '—'}</td>
-      <td className={reason ? undefined : 'lo-quiet'}>{reason || '記録なし'}</td><td className={card ? undefined : 'lo-quiet'}>{hearing ? card ? 'あり' : 'なし' : '—'}</td></tr>; })}</tbody></table>;
+  return <>
+    {!hearing && !loading && job.hubspotId && <p className="lo-note" role="status">電話で聞いた内容を取得できませんでした。時間を置いて、もう一度開いてください。</p>}
+    <table className="lo-applicants" aria-label="応募の一覧"><thead><tr><th scope="col">応募日</th><th scope="col">性別・年齢</th><th scope="col">住まい</th><th scope="col">応募媒体</th><th scope="col">応募理由</th><th scope="col">電話ヒアリング</th></tr></thead>
+      <tbody>{lines.map(({ row, repeat }) => {
+        if (!row) return repeat ? <tr key={`repeat-${repeat.key}-${repeat.date ?? ''}`} className="lo-repeat"><td>{repeat.date ? md(repeat.date) : '日付なし'}</td><td colSpan={5}>同じ方の2回目以降の応募（数に入れません）{repeat.firstDate ? `。この方の記録は${md(repeat.firstDate)}の応募にまとめています。` : ''}</td></tr> : null;
+        const reason = reasonOf(row.key);
+        const card = hearing?.items.find(item => item.applicant === row.key);
+        const open = openKey === row.key;
+        return <Fragment key={row.key}>
+          <tr id={`application-${row.key}`} className={open ? 'lo-open-row' : undefined}>
+            <td><button type="button" className="jc-open" aria-expanded={open} onClick={() => { onToggle(open ? null : row.key); }}>{row.date ? md(row.date) : '日付なし'}<span aria-hidden="true">{open ? ' ▲' : ' ▼'}</span></button></td>
+            <td>{[row.gender, row.age].filter(Boolean).join('・') || '—'}</td><td>{[row.prefecture, row.municipality].filter(Boolean).join('') || '—'}</td>
+            <td>{card?.media ?? row.media ?? '—'}</td>
+            <td className={reason ? undefined : 'lo-quiet'}>{reason || '記録なし'}</td><td className={card ? undefined : 'lo-quiet'}>{hearing ? card ? 'あり' : 'なし' : '—'}</td></tr>
+          {open && <tr className="lo-detail-row"><td colSpan={6}><ApplicationDetails job={job} row={row} hearing={hearing} loading={loading} onShowHearing={onShowHearing} /></td></tr>}
+        </Fragment>;
+      })}</tbody></table></>;
 }
 
 export function ListingOverview({ job, events, billing, market, selectedId, onSelect, onCompare, onOpenDrawer, tasks, marketSlot, contentSlot, pane: paneProp, onPaneChange }: Props) {
@@ -154,10 +195,22 @@ export function ListingOverview({ job, events, billing, market, selectedId, onSe
   const selected = events.find(event => event.id === selectedId && event.kind !== 'application') ?? null;
   const lifeline = useMemo(() => buildLifeline(job, events, billing), [job, events, billing]);
   // 同じ方の2回目以降の応募は件数に入れない。
-  const applicationCount = countedApplications(events);
+  const applicantTotal = job.applicationRows?.length ?? 0;
   const card = useRef<HTMLElement | null>(null);
-  useEffect(() => { card.current?.scrollIntoView({ block: 'nearest' }); }, [selectedId]);
-  const phonePanel = <PhoneHearingContent bare applicationRows={job.applicationRows ?? []} {...hearing} />;
+  useEffect(() => { card.current?.scrollIntoView({ block: 'nearest' }); }, [selectedId, pane]);
+  const [openKey, setOpenKey] = useState<string | null>(null);
+  const [hearingOpen, setHearingOpen] = useState(false);
+  // ヒアリングの記録から一覧のその応募へ戻る。
+  const toApplication = (key: string) => {
+    setOpenKey(key);
+    requestAnimationFrame(() => { document.getElementById(`application-${key}`)?.scrollIntoView({ block: 'center' }); });
+  };
+  // 一覧の応募からヒアリングの記録のその人へ移る。
+  const showHearing = (applicant: string) => {
+    setHearingOpen(true);
+    requestAnimationFrame(() => { const target = document.getElementById(`hearing-${applicant}`); target?.scrollIntoView({ block: 'center' }); target?.focus(); });
+  };
+  const phonePanel = <PhoneHearingContent bare applicationRows={job.applicationRows ?? []} onApplication={toApplication} {...hearing} />;
   const hearingSummary = hearing.data ? `記録あり ${String(hearing.data.items.length)}件 ／ 応募 ${String(hearing.data.total_applicants)}件` : '聞き取った内容と通話の記録';
   const isCompetitor = selected?.kind === 'competitor';
   const competitorEntry = selected && isCompetitor ? job.competitorMonthly?.find(entry => entry.month === selected.competitorMonth) : undefined;
@@ -200,17 +253,16 @@ export function ListingOverview({ job, events, billing, market, selectedId, onSe
     <div className="lo-tabs" role="tablist" aria-label="求人のページの見出し">
       {PANES.map(item => <button key={item.key} type="button" role="tab" id={`lo-tab-${item.key}`} aria-selected={pane === item.key} aria-controls={`lo-panel-${item.key}`} tabIndex={pane === item.key ? 0 : -1}
         onKeyDown={event => { if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') { event.preventDefault(); const at = PANES.findIndex(entry => entry.key === item.key); const next = PANES[(at + (event.key === 'ArrowRight' ? 1 : PANES.length - 1)) % PANES.length]; if (next) { move(next.key); document.getElementById(`lo-tab-${next.key}`)?.focus(); } } }}
-        onClick={() => { move(item.key); }}>{item.label}{item.key === 'applicants' && applicationCount > 0 && <small>{applicationCount}</small>}</button>)}
+        onClick={() => { move(item.key); }}>{item.label}{item.key === 'applicants' && applicantTotal > 0 && <small>{applicantTotal}</small>}</button>)}
     </div>
     <section className="lo-panel" role="tabpanel" id={`lo-panel-${pane}`} aria-labelledby={`lo-tab-${pane}`}>
       {pane === 'content' && contentSlot}
       {pane === 'trend' && (events.length > 0 ? <ListingTrend lifeline={lifeline} events={events} noApplications={job.overallApplications ? null : noApplicationDatesText(job)} selectedId={selected?.id ?? null} onSelect={onSelect} detail={detail} ruleNote={<EventRules />} /> : <><h2>出来事</h2><p className="lo-note" role="status">掲載の開始や変更の記録がないため、出来事は出せません。</p></>)}
       {pane === 'applicants' && <>
-        <h2>応募者<small>{applicationCount}件（同じ方の2回目以降は数えない）</small></h2>
-        <ApplicantTable job={job} hearing={hearing.data} />
-        <h2 className="lo-sub">応募理由のまとめ</h2>
+        <h2>応募者<small>{applicantTotal}件（同じ方の2回目以降は数えない）</small></h2>
+        <ApplicantTable job={job} hearing={hearing.data} loading={hearing.loading} openKey={openKey} onToggle={setOpenKey} onShowHearing={showHearing} />
         <ListingReasons job={job} />
-        <details className="lo-hearing"><summary>電話ヒアリングの記録<span>{hearingSummary}</span></summary>{phonePanel}</details>
+        <details className="lo-hearing" open={hearingOpen} onToggle={event => { setHearingOpen(event.currentTarget.open); }}><summary>電話ヒアリングの記録<span>{hearingSummary}</span></summary>{phonePanel}</details>
       </>}
       {pane === 'market' && marketSlot}
     </section>
