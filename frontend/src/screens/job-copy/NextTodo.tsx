@@ -122,7 +122,7 @@ export function DealTags({ dealId }: { dealId: string }) {
     void poll();
     return () => { ctl.abort(); };
   }, [dealId, revision]);
-  return <div className="nt-deal-tags" aria-label="この案件のタグ"><ReasonChips reasons={reasons} />{state === 'preparing' ? <span role="status" className="nt-note">タグを集計しています…</span> : state === 'failed' ? <span role="alert" className="nt-note">タグを取得できませんでした。</span> : state === 'stale' ? <span role="status" className="nt-note">前回取得したタグを表示しています。</span> : !reasons.length && <span className="nt-note">今、この案件に付いているタグはありません。</span>}</div>;
+  return <div className="nt-deal-tags" aria-label="この案件のタグ"><ReasonChips reasons={reasons} />{state === 'preparing' ? <span role="status" className="nt-note">タグを集計しています…</span> : state === 'failed' ? <span role="alert">タグを取得できませんでした。</span> : state === 'stale' ? <span role="status" className="nt-note">前回取得したタグを表示しています。</span> : !reasons.length && <span className="nt-note">今、この案件に付いているタグはありません。</span>}</div>;
 }
 
 export function DealNextTodo({ dealId, onSaved }: { dealId: string; onSaved: () => void }) {
