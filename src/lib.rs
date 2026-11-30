@@ -39,9 +39,8 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use tower_sessions::{Expiry, MemoryStore, Session, SessionManagerLayer};
 
 use auth::{
-    require_auth, validate_email_domain, verify_password_with_externals, SESSION_INDUSTRY_RAWS_KEY,
-    SESSION_JOB_TYPES_KEY, SESSION_JOB_TYPE_KEY, SESSION_MUNICIPALITY_KEY, SESSION_PREFECTURE_KEY,
-    SESSION_USER_KEY,
+    require_auth, SESSION_INDUSTRY_RAWS_KEY, SESSION_JOB_TYPES_KEY, SESSION_JOB_TYPE_KEY,
+    SESSION_MUNICIPALITY_KEY, SESSION_PREFECTURE_KEY, SESSION_USER_KEY,
 };
 
 /// 監査: Cookie セッションに保持する account_id / login_session_id のキー
@@ -1376,15 +1375,15 @@ async fn login_submit(
         .into_response();
     }
 
-    // ドメインチェック: 社内ドメイン + 外部追加ドメインの両方を許可
-    let all_domains: Vec<String> = state
+    // パスワードのログインは、環境変数 AUTH_PASSWORD_LOGIN_EMAILS に書いた保守用のアドレスだけ。
+    // それ以外のアドレスは、パスワードが合っていても Google ログインへ案内して断る。
+    let email_lower = form.email.trim().to_lowercase();
+    if !state
         .config
-        .allowed_domains
+        .password_login_emails
         .iter()
-        .chain(state.config.allowed_domains_extra.iter())
-        .cloned()
-        .collect();
-    if !validate_email_domain(&form.email, &all_domains) {
+        .any(|e| *e == email_lower)
+    {
         state.rate_limiter.record_failure(&client_ip);
         record_failed_login(
             &state,
@@ -1392,64 +1391,45 @@ async fn login_submit(
             &client_ip,
             &req_ua,
             auth::LOGIN_METHOD_PASSWORD,
-            "domain_not_allowed",
+            "password_login_not_allowed",
         )
         .await;
         return render_login(
             &state,
-            Some("許可されていないメールドメインです".to_string()),
+            Some("このアドレスではパスワードでログインできません。Google アカウントでログインしてください。".to_string()),
         )
         .into_response();
     }
 
-    // パスワードチェック: 社内（無期限） + 外部（有効期限付き）
+    // パスワードチェック: 社内パスワードのみ（社外の期限付きパスワードは使わない）
     tracing::info!(
-        "Login attempt: domain={}, external_count={}",
+        "Login attempt: domain={}",
         form.email.split('@').nth(1).unwrap_or("?"),
-        state.config.external_passwords.len(),
     );
-    let (pw_ok, expired_msg) = verify_password_with_externals(
+    if !auth::verify_password(
         &form.password,
         &state.config.auth_password,
         &state.config.auth_password_hash,
-        &state.config.external_passwords,
-    );
-    if !pw_ok {
+    ) {
         tracing::warn!(
-            "LOGIN_FAILED: email={}, ip={}, reason={}",
+            "LOGIN_FAILED: email={}, ip={}, reason=wrong_password",
             form.email,
             client_ip,
-            expired_msg.as_deref().unwrap_or("wrong_password"),
         );
         state.rate_limiter.record_failure(&client_ip);
-        let reason = if expired_msg.is_some() {
-            "password_expired"
-        } else {
-            "wrong_password"
-        };
         record_failed_login(
             &state,
             &form.email,
             &client_ip,
             &req_ua,
             auth::LOGIN_METHOD_PASSWORD,
-            reason,
+            "wrong_password",
         )
         .await;
-        let msg = expired_msg.unwrap_or_else(|| "パスワードが正しくありません".to_string());
-        return render_login(&state, Some(msg)).into_response();
+        return render_login(&state, Some("パスワードが正しくありません".to_string()))
+            .into_response();
     }
-
-    // どちらのパスワードで通ったか (verify_password_with_externals も社内パスワードを先に照合する)
-    let login_method = if auth::verify_password(
-        &form.password,
-        &state.config.auth_password,
-        &state.config.auth_password_hash,
-    ) {
-        auth::LOGIN_METHOD_PASSWORD_INTERNAL
-    } else {
-        auth::LOGIN_METHOD_PASSWORD_EXTERNAL
-    };
+    let login_method = auth::LOGIN_METHOD_PASSWORD_INTERNAL;
 
     // 無効化されたアカウント (accounts.disabled_at に値あり) はパスワードが合っていても拒否
     if account_is_disabled_fresh(&state, &form.email).await {
@@ -1488,18 +1468,6 @@ async fn login_submit(
     )
     .await;
 
-    if login_method == auth::LOGIN_METHOD_PASSWORD_EXTERNAL {
-        if let Some(ext) = state
-            .config
-            .external_passwords
-            .iter()
-            .find(|ext| ext.password == form.password)
-        {
-            let _ = session
-                .insert(auth::login_cookie::EXTERNAL_EXPIRY_KEY, &ext.expires)
-                .await;
-        }
-    }
     Redirect::to("/").into_response()
 }
 
@@ -2136,6 +2104,7 @@ fn render_login(state: &AppState, error_message: Option<String>) -> Html<String>
         .collect::<Vec<_>>()
         .join(", ");
 
+    let has_error = error_message.is_some();
     let error_html = error_message
         .map(|msg| {
             format!(
@@ -2162,12 +2131,21 @@ fn render_login(state: &AppState, error_message: Option<String>) -> Html<String>
         None => String::new(),
     };
 
+    // パスワード欄は保守用。Google ログインがあれば畳んでおき、無ければ開いておく。
+    // パスワード側の失敗の直後も開いておく。
+    let password_open = if state.google_oidc.is_none() || has_error {
+        " open"
+    } else {
+        ""
+    };
+
     // 2026-08-10: ログイン前の取扱説明書表示を廃止したため build_guide_html() は
     // 呼ばない（/tab/guide 側では引き続き使用）。
     let html = include_str!("../templates/login_inline.html")
         .replace("{{ASSET_V}}", asset_version())
         .replace("{{ERROR_HTML}}", &error_html)
         .replace("{{GOOGLE_LOGIN_HTML}}", &google_html)
+        .replace("{{PASSWORD_OPEN}}", password_open)
         .replace("{{DOMAINS}}", &domains);
 
     Html(html)

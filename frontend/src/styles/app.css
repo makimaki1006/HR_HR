@@ -70,6 +70,27 @@ html {
     }
   }
 
+  /* ---- 案件管理: タイトル帯とメニューを隠し、上端に寄せると降りてくる ---- */
+  .hr-autohide {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 60;
+    transform: translateY(calc(-100% + 6px));
+    transition: transform 0.15s ease;
+    box-shadow: 0 2px 8px rgb(0 0 0 / 0.3);
+  }
+  .hr-autohide:hover,
+  .hr-autohide:focus-within {
+    transform: translateY(0);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .hr-autohide {
+      transition: none;
+    }
+  }
+
   /* ---- Nav (dashboard.css .tab-btn / .tab-btn-group / #explore-subnav) ---- */
   .hr-nav {
     display: flex;

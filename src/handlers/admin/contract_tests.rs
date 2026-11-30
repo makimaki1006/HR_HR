@@ -43,6 +43,11 @@ pub(crate) fn test_state(audit: Option<AuditDb>) -> Arc<AppState> {
         external_passwords: vec![],
         allowed_domains: vec!["f-a-c.co.jp".to_string()],
         allowed_domains_extra: vec![],
+        password_login_emails: vec![
+            "admin@f-a-c.co.jp".to_string(),
+            "hanako@f-a-c.co.jp".to_string(),
+            "x@f-a-c.co.jp".to_string(),
+        ],
         hellowork_db_path: String::new(),
         hellowork_db_enabled: false,
         indeed_db_path: String::new(),

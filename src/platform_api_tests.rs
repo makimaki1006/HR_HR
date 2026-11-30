@@ -38,6 +38,10 @@ fn test_config() -> AppConfig {
         }],
         allowed_domains: vec!["f-a-c.co.jp".to_string()],
         allowed_domains_extra: Vec::new(),
+        password_login_emails: vec![
+            "hanako@f-a-c.co.jp".to_string(),
+            "boss@f-a-c.co.jp".to_string(),
+        ],
         hellowork_db_path: String::new(),
         hellowork_db_enabled: false,
         indeed_db_path: String::new(),

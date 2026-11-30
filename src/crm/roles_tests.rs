@@ -293,6 +293,7 @@ fn state_with(
         external_passwords: Vec::new(),
         allowed_domains: vec!["f-a-c.co.jp".to_string()],
         allowed_domains_extra: Vec::new(),
+        password_login_emails: Vec::new(),
         hellowork_db_path: String::new(),
         hellowork_db_enabled: false,
         indeed_db_path: String::new(),

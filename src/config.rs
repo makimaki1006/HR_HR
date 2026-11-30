@@ -149,6 +149,10 @@ pub struct AppConfig {
     /// 外部用追加許可ドメインリスト
     /// 環境変数: ALLOWED_DOMAINS_EXTRA=gmail.com,client.co.jp
     pub allowed_domains_extra: Vec<String>,
+    /// パスワードでのログインを許すメールアドレス（保守用の例外）。
+    /// 環境変数: AUTH_PASSWORD_LOGIN_EMAILS=a@example.com,b@example.com（小文字に直して保持）。
+    /// 未設定ならパスワードのログインは全員拒否し、Google ログインだけで入る。
+    pub password_login_emails: Vec<String>,
     /// ハローワークDBパス
     pub hellowork_db_path: String,
     /// ハローワークDBを読み込むか。既定は読み込まない (2026-10-23、使っていないためメモリ節約)。
@@ -224,6 +228,12 @@ impl AppConfig {
                 .map(|s| s.trim().to_lowercase())
                 .collect(),
             allowed_domains_extra: env::var("ALLOWED_DOMAINS_EXTRA")
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            password_login_emails: env::var("AUTH_PASSWORD_LOGIN_EMAILS")
                 .unwrap_or_default()
                 .split(',')
                 .map(|s| s.trim().to_lowercase())
@@ -310,6 +320,7 @@ mod tests {
             "AUTH_PASSWORDS_EXTRA",
             "ALLOWED_DOMAINS",
             "ALLOWED_DOMAINS_EXTRA",
+            "AUTH_PASSWORD_LOGIN_EMAILS",
             "HELLOWORK_DB_PATH",
             "HELLOWORK_DB_ENABLED",
             "CACHE_TTL_SECS",

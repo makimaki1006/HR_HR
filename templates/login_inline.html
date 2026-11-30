@@ -15,7 +15,9 @@
         </div>
         {{ERROR_HTML}}
         {{GOOGLE_LOGIN_HTML}}
-        <form method="POST" action="/login" class="space-y-4">
+        <details class="mt-2"{{PASSWORD_OPEN}}>
+        <summary class="text-center text-slate-500 text-xs cursor-pointer select-none">保守用のパスワードログイン</summary>
+        <form method="POST" action="/login" class="space-y-4 mt-4">
             <div>
                 <label for="email" class="block text-sm text-slate-300 mb-1">メールアドレス</label>
                 <input type="email" id="email" name="email" required
@@ -38,6 +40,7 @@
                 ログイン
             </button>
         </form>
+        </details>
         <p class="text-center text-slate-500 text-xs mt-6">許可ドメイン: {{DOMAINS}}</p>
     </div>
 

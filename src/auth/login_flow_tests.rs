@@ -210,6 +210,11 @@ fn test_config() -> AppConfig {
         }],
         allowed_domains: vec!["f-a-c.co.jp".to_string()],
         allowed_domains_extra: vec!["client.example".to_string()],
+        password_login_emails: vec![
+            "hanako@f-a-c.co.jp".to_string(),
+            "taro@f-a-c.co.jp".to_string(),
+            "jiro@f-a-c.co.jp".to_string(),
+        ],
         hellowork_db_path: String::new(),
         hellowork_db_enabled: false,
         indeed_db_path: String::new(),
@@ -572,8 +577,11 @@ async fn パスワードログインの_login_method_は社内と外部で分か
     let r1 = post_login(&app, "hanako@f-a-c.co.jp", "internal-pass").await;
     assert_eq!(r1.status(), StatusCode::SEE_OTHER);
     assert_eq!(r1.headers()[header::LOCATION], "/");
-    let r2 = post_login(&app, "guest@client.example", "external-pass").await;
-    assert_eq!(r2.status(), StatusCode::SEE_OTHER);
+    // 社外の期限付きパスワードは、例外のアドレスでも使えない。例外にないアドレスも拒否。
+    let r2 = post_login(&app, "hanako@f-a-c.co.jp", "external-pass").await;
+    assert_eq!(r2.status(), StatusCode::OK);
+    let r4 = post_login(&app, "guest@client.example", "internal-pass").await;
+    assert_eq!(r4.status(), StatusCode::OK);
     let r3 = post_login(&app, "hanako@f-a-c.co.jp", "wrong").await;
     assert_eq!(
         r3.status(),
@@ -582,11 +590,13 @@ async fn パスワードログインの_login_method_は社内と外部で分か
     );
 
     let inserts = login_session_inserts(&turso);
-    assert_eq!(inserts.len(), 3, "{inserts:?}");
+    assert_eq!(inserts.len(), 4, "{inserts:?}");
     assert!(inserts[0].1.contains(&"password_internal".to_string()));
-    assert!(inserts[1].1.contains(&"password_external".to_string()));
-    assert!(inserts[2].1.contains(&"password".to_string()));
-    assert!(inserts[2].1.contains(&"wrong_password".to_string()));
+    assert!(inserts[1].1.contains(&"wrong_password".to_string()));
+    assert!(inserts[2]
+        .1
+        .contains(&"password_login_not_allowed".to_string()));
+    assert!(inserts[3].1.contains(&"wrong_password".to_string()));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -708,7 +718,7 @@ async fn password_cookie(app: &Router, password: &str) -> axum::response::Respon
 async fn 同じ鍵の再起動でメールと方法を復元し一時データは消える() {
     use tower_sessions::cookie::Key;
     let key = Key::from(&[42; 64]);
-    for password in ["internal-pass", "external-pass"] {
+    for password in ["internal-pass"] {
         let (audit, _) = crate::audit::fake_turso::start_sqlite_audit().await;
         let state = test_state(None, Some(audit));
         let app = durable_app(state.clone(), Some(key.clone()));
@@ -870,10 +880,7 @@ async fn 暗号が正しくても認証期限と社外パスワード期限が�
     let login = password_cookie(&app, "internal-pass").await;
     let memory = cookie_pair(&login, "id").unwrap();
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    for (password, expires, external) in [
-        ("internal-pass", now - 1, None),
-        ("external-pass", now + 86400, Some("2020-01-01")),
-    ] {
+    for (password, expires, external) in [("internal-pass", now - 1, None::<&str>)] {
         let original = password_cookie(&app, password).await;
         let mut jar = CookieJar::new();
         jar.add_original(
@@ -1061,7 +1068,7 @@ async fn 再ログイン後は以前のcookieを失効し監査書き込み失�
                 .header(header::COOKIE, &old)
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .body(Body::from(
-                    "email=taro%40f-a-c.co.jp&password=external-pass",
+                    "email=taro%40f-a-c.co.jp&password=internal-pass",
                 ))
                 .unwrap(),
         )
@@ -1370,7 +1377,6 @@ async fn 本人か方式か履歴参照が違うメモリでは照会を省か�
     let key = tower_sessions::cookie::Key::from(&[42; 64]);
     for (email, password) in [
         ("jiro%40f-a-c.co.jp", "internal-pass"),
-        ("taro%40f-a-c.co.jp", "external-pass"),
         ("taro%40f-a-c.co.jp", "internal-pass"),
     ] {
         let (audit, _, queries) = crate::audit::fake_turso::start_sqlite_audit_with_queries().await;
