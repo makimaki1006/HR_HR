@@ -3917,7 +3917,7 @@ pub(super) fn deal_rows_uncached(sheets: &Sheets, today: NaiveDate) -> (Vec<Valu
                 "最終MTGからの経過日数で分けています。注意 {}〜{}日 ／ 重大 {}日以上。\
     契約開始から{}日以内は立ち上がり期として区分を付けていません。\
     満了まで{}日以内で{}日以上空いているものは、経過日数に関わらず重大にしています。\
-    重大の線引きは 60 日で、案件管理の「危ない案件」と同じです",
+    重大の線引きは 60 日で、案件管理の「アラート案件」と同じです",
                 super::MTG_GAP_YELLOW_DAYS, super::MTG_GAP_CRITICAL_DAYS - 1,
                 super::MTG_GAP_CRITICAL_DAYS, super::MTG_ONBOARDING_GRACE_DAYS,
                 super::MTG_PRE_TERMINATION_DAYS, super::MTG_PRE_TERMINATION_GAP_DAYS),

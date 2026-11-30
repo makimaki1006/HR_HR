@@ -163,7 +163,7 @@ button.jc-open:hover, .jh-card:hover .jc-open { background: #eef5fb; }
 .jc-app .jc-chip.is-zero[aria-pressed='true'] { color: #fff; }
 .jh-owner .jh-owner-name { width: 150px; }
 /* 上の帯の中では、担当の欄を 1 行に保つ（入らないときは欄ごと次の行へ回る）。 */
-.cm-right .jh-owner { flex-wrap: nowrap; }
+.cm-menu .jh-owner { flex-wrap: nowrap; }
 /* 担当の欄の下に出す 1 行（見つからない・本人の担当者が無い）。折り返さない行の外に置く。 */
 .jh-owner-notice { flex-basis: 100%; margin: 0; font-size: 12px; color: #4d3d00; text-align: right; }
 .jh-owner-tip > summary { text-decoration: none; color: var(--jc-muted, #52697a); font-size: 12px; }
@@ -180,7 +180,7 @@ a.jc-row-name, .jc-app a.jc-row-name { color: #0a5fb4; text-decoration: none; }
 .jc-expiry-urgent { color: #b42318; font-weight: 700; }
 .jc-expiry-ended { color: #8a99a6; }
 
-/* ── 今日の画面の見やすさ（2026-11-24）: 段ごとに白い枠でまとめ、カードを低く、色は赤（急ぐ）だけ面を塗る。 ── */
+/* ── サマリーの見やすさ（2026-11-24）: 段ごとに白い枠でまとめ、カードを低く、色は赤（急ぐ）だけ面を塗る。 ── */
 .jh-home { gap: 20px; }
 .jh-panel { background: var(--jc-paper, #fff); border: 1px solid var(--jc-border, #d4dfe7); border-radius: 8px; padding: 16px 20px 18px; }
 .jh-todo-panel .jh-todo { margin: 0; }
@@ -216,10 +216,8 @@ a.jc-row-name, .jc-app a.jc-row-name { color: #0a5fb4; text-decoration: none; }
 .jh-home .jh-todo-table .nt-reason { padding: 1px 7px; border-radius: 4px; }
 /* やることの一覧: 案件名を主に、その下に会社名を小さく。 */
 .jh-home .jh-todo-table th.jh-todo-deal { min-width: 220px; font-weight: 400; }
-.jh-home .jh-todo-deal > .jc-go { font-weight: 700; }
+.jh-home .jh-todo-deal > .jh-todo-name { display: block; font-weight: 700; font-size: 14px; white-space: normal; overflow-wrap: anywhere; }
 .jh-todo-company { display: block; margin-top: 3px; font-size: 12px; color: var(--jc-muted, #52697a); }
-.jh-todo-company .jc-go { font-weight: 400; font-size: 12px; }
-.jh-todo-hubspot { display: block; margin-top: 3px; }
 /* 顧客の枠: 見出しと検索欄・開くボタンの下端をそろえる。 */
 .jh-home .jh-customers-head { align-items: center; justify-content: flex-start; gap: 12px 20px; }
 .jh-home .jh-customers-head h2 { margin: 0; }
@@ -230,6 +228,5 @@ a.jc-row-name, .jc-app a.jc-row-name { color: #0a5fb4; text-decoration: none; }
 /* 求人の画面の上の「顧客：○○ ・ 案件：○○」 */
 .jc-listing-parents { margin: 2px 0 10px; padding: 0 32px; font-size: 13px; color: #52697a; }
 .jc-listing-parents .jc-go { font-size: 13px; }
-.jh-todo-name { font-weight: 600; }
 .jh-todo-links { display: flex; gap: 10px; margin-top: 3px; }
 .jh-todo-links .jc-go { font-size: 12px; font-weight: 400; }

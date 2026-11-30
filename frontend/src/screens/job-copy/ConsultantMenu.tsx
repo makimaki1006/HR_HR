@@ -52,7 +52,7 @@ export function ConsultantMenu({ children, inlineHeader = false, onNavigate }: {
   const highlighted = menuOf(selected ?? (['deal', 'listing'].some(key => query.has(key)) ? originMenuView(originOf(`?${query.toString()}`)) : null));
   // サマリー・案件一覧の担当情報は、その画面が取得した応答を共通欄に表示する。
   const nativeOwner = selected === 'deals' || (!selected && !['company', 'deal', 'listing', 'job'].some(key => query.has(key)) && !['fixed'].includes(query.get('source') ?? '') && query.get('demo') !== '1' && query.get('data') !== 'actual');
-  // 担当の欄と「⋯ その他」は、どの画面でも同じ場所（帯の右）に出す。担当で絞れない画面では押せない欄と理由を出す。
+  // 担当の欄と「⋯ その他」は、どの画面でも同じ場所（帯の右端）に出す。担当で絞れない画面では押せない欄と理由を出す。
   // 職種の指定を案件（deal）で開いている間は、担当では絞らない。
   const dealOnly = selected === 'occupations' && !!query.get('deal')?.trim();
   const [ownerTarget, setOwnerTarget] = useState<HTMLDivElement | null>(null);

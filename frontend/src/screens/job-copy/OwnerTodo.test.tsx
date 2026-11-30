@@ -55,11 +55,11 @@ it('7枚の件数カードと、ほかのタグの札・案件一覧へ移る行
   const overdue = screen.getByRole('region', { name: '期限切れの一覧' });
   expect(within(overdue).getAllByRole('row')).toHaveLength(3);
   expect(within(overdue).getAllByText('2026/10/15')).toHaveLength(2);
-  const detailButton = within(overdue).getAllByRole('button', { name: '案件詳細' }).at(0);
+  const detailButton = within(overdue).getAllByRole('link', { name: '案件詳細' }).at(0);
   if (!detailButton) throw new Error('案件詳細のボタンがありません');
   fireEvent.click(detailButton);
   expect(deal).toHaveBeenCalledWith(demoOwnerTodo.actions.overdue[0]);
-  const button = within(overdue).getAllByRole('button', { name: '求人一覧' }).at(0);
+  const button = within(overdue).getAllByRole('link', { name: '求人一覧' }).at(0);
   if (!button) throw new Error('会社ボタンがありません');
   fireEvent.click(button);
   expect(company).toHaveBeenCalledWith({ id: '901', name: '合成事業所' });
@@ -85,7 +85,7 @@ it('満了後も稼働中は件数の1行に出し、押すと一覧にHubSpot�
   fireEvent.click(screen.getByRole('button', { name: '満了後も稼働中 1件' }));
   const list = screen.getByRole('region', { name: '満了後も稼働中の一覧' });
   expect(within(list).getByText('満了日から 14 日が過ぎている')).toBeTruthy();
-  const out = within(list).getByRole('link', { name: /HubSpot で開く/ });
+  const out = within(list).getByRole('link', { name: /HubSpotで開く/ });
   expect(out.getAttribute('href')).toBe('https://app.hubspot.com/contacts/123/record/0-3/777');
   expect(out.textContent).toBe('合成案件777 ↗');
   expect(out.getAttribute('target')).toBe('_blank');

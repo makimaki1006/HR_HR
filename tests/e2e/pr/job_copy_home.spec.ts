@@ -148,7 +148,7 @@ test('担当者の切替でホームのカードを絞り、案件・会社か�
   await overdueCard.click();
   const overdue = page.getByRole('region', { name: '期限切れの一覧' });
   await expect(overdue.locator('tbody tr')).toHaveCount(2);
-  await expect(overdue.locator('tbody tr').first()).toContainText(/合成案件101合成事業所対応中2026\/10\/15\d+日過ぎています電話する合成担当A/);
+  await expect(overdue.locator('tbody tr').first()).toContainText(/合成案件101(?: ↗)?合成事業所案件詳細求人一覧対応中2026\/10\/15\d+日過ぎています電話する合成担当A/);
   await page.getByRole('combobox', { name: '担当者', exact: true }).fill('合成担当B（退職）'); await await page.getByRole('combobox', { name: '担当者', exact: true }).press('Enter');
   await expect(overdueCard.locator('.jh-count')).toHaveText('0件');
   // ほかの人の分を見ている間だけ黄色の帯と「自分の担当分に戻す」。
@@ -167,12 +167,12 @@ test('担当者の切替でホームのカードを絞り、案件・会社か�
   await page.getByRole('button', { name: '全員', exact: true }).click();
   await expect(page.getByRole('button', { name: '全員', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByRole('combobox', { name: '担当者', exact: true })).toHaveValue('');
-  await overdue.getByRole('button', { name: '合成案件101' }).click();
+  await overdue.getByRole('link', { name: '案件詳細' }).first().click();
   await expect(page).toHaveURL(/deal=101/);
   expect(new URL(page.url()).searchParams.get('owner')).toBe('all');
   await page.goBack();
   await expect(overdue).toBeVisible();
-  await overdue.getByRole('button', { name: '合成事業所' }).first().click();
+  await overdue.getByRole('link', { name: '求人一覧' }).first().click();
   await expect(page).toHaveURL(/company=901/);
   await page.goBack();
   await expect(overdue).toBeVisible();
@@ -217,7 +217,7 @@ test('本人が解決できる既定画面と、198件の期限切れを20件ず
   const list = page.getByRole('region', { name: '期限切れの一覧' });
   await expect(list.locator('tbody tr')).toHaveCount(20);
   await expect(list).toContainText('1〜20件 ／ 全198件');
-  await expect(list.locator('tbody tr').first()).toContainText(/合成案件1000合成事業所対応中2026\/10\/15\d+日過ぎています応募状況を確認する合成担当A/);
+  await expect(list.locator('tbody tr').first()).toContainText(/合成案件1000(?: ↗)?合成事業所案件詳細求人一覧対応中2026\/10\/15\d+日過ぎています応募状況を確認する合成担当A/);
   if (dir) await page.locator('.jc-main').screenshot({ path: `${dir}/overdue.png` });
   await list.getByRole('button', { name: '次の20件' }).click();
   await expect(list).toContainText('21〜40件 ／ 全198件');

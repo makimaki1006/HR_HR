@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 import { login } from './helpers/login';
 import { detailFixture, goodFixture, goodRow, scopeFixture } from '../../../frontend/src/screens/job-copy/consultantRisk.testFixtures';
 
-test('いい案件の印・共通の詳細・メモ追記・担当とURLの保持', async ({ page }) => {
+test('順調な案件の印・共通の詳細・メモ追記・担当とURLの保持', async ({ page }) => {
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
   await page.route('**/api/job-copy/consultant-scope?*', route => route.fulfill({ json: { ...scopeFixture, owner: new URL(route.request().url()).searchParams.get('owner') ?? '11' } }));
   await page.route('**/api/job-copy/consultant-good?*', route => route.fulfill({ json: { ...goodFixture, rows: new URL(route.request().url()).searchParams.get('owner') === '22' ? [] : goodFixture.rows } }));
@@ -18,8 +18,8 @@ test('いい案件の印・共通の詳細・メモ追記・担当とURLの保�
   });
   await login(page);
   await page.goto('/app/job-copy?view=good&owner=11&owner_field=consultant');
-  const list = page.getByRole('region', { name: 'いい案件の一覧' });
-  await expect(page.getByRole('heading', { level: 1, name: /^いい案件/ })).toHaveText('いい案件 3件');
+  const list = page.getByRole('region', { name: '順調な案件の一覧' });
+  await expect(page.getByRole('heading', { level: 1, name: /^順調な案件/ })).toHaveText('順調な案件 3件');
   await expect(list.getByRole('heading', { level: 2 })).toHaveCount(0);
   await expect(list.getByRole('columnheader', { name: '理由', exact: true })).toBeVisible();
   await expect(list.getByText('MTG：採用を継続し、次の募集職種を増やす方向で相談する', { exact: true })).toBeVisible();
@@ -27,7 +27,7 @@ test('いい案件の印・共通の詳細・メモ追記・担当とURLの保�
   await expect(row.getByRole('listitem')).toHaveText((goodRow.good_flags ?? []).map(f => f.label));
   await expect(row.getByText('危ないタグもあり（2件）')).toBeVisible();
   await expect(page.locator('.cr-new-mark')).toHaveCount(0);
-  // メニューの「いい案件」が現在地（2026-11-20 にメニューへ戻した）
+  // メニューの「順調な案件」が現在地（2026-11-20 にメニューへ戻した）
   await expect(page.getByRole('navigation', { name: '案件管理のメニュー' }).getByRole('button', { name: '順調な案件', exact: true })).toHaveAttribute('aria-current', 'page');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   const dir = process.env.CONSULTANT_SCREENSHOT_DIR;
@@ -51,7 +51,7 @@ test('いい案件の印・共通の詳細・メモ追記・担当とURLの保�
   await detail.getByRole('button', { name: '閉じる', exact: true }).click();
   await page.getByRole('combobox', { name: '担当者', exact: true }).fill('架空の担当B'); await await page.getByRole('combobox', { name: '担当者', exact: true }).press('Enter');
   await expect(list.getByText('該当する案件はありません。')).toBeVisible();
-  await expect(page.getByRole('heading', { level: 1, name: /^いい案件/ })).toHaveText('いい案件 0件');
+  await expect(page.getByRole('heading', { level: 1, name: /^順調な案件/ })).toHaveText('順調な案件 0件');
   await page.reload(); await expect(list.getByText('該当する案件はありません。')).toBeVisible();
   await expect(page).toHaveURL(/view=good/); await expect(page).toHaveURL(/owner=22/);
   await page.getByRole('navigation', { name: '案件管理のメニュー' }).getByRole('button', { name: '案件一覧', exact: true }).click(); await expect(page).toHaveURL(/view=deals/);

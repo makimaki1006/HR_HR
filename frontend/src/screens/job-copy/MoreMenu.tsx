@@ -6,7 +6,7 @@ type Pending = 'import' | 'fixed';
 
 const RegisterMoreActions = createContext<(actions: MoreActions | null) => void>(() => undefined);
 export const MoreActionsProvider = RegisterMoreActions.Provider;
-// 別の画面でデータ取込を押したとき、今日の画面へ移ってから開く（移った先の作業画面が受け取って消す）。
+// 別の画面でデータ取込を押したとき、サマリーへ移ってから開く（移った先の作業画面が受け取って消す）。
 let pending: Pending | null = null;
 export function peekPendingMoreAction(): Pending | null { return pending; }
 export function clearPendingMoreAction() { pending = null; }
@@ -43,7 +43,7 @@ export function MoreMenu({ actions, onGoHome }: { actions: MoreActions | null; o
       // 一覧の切り替えのあとは、押した場所（「⋯ その他」）へフォーカスを戻す。
       actions.toggleFixed(); window.requestAnimationFrame(() => { trigger.current?.focus(); }); return;
     }
-    // 作業画面の無い画面では、今日の画面へ移ってから開く（固定一覧は URL で、データ取込は印で渡す）。
+    // 作業画面の無い画面では、サマリーへ移ってから開く（固定一覧は URL で、データ取込は印で渡す）。
     pending = kind === 'import' ? 'import' : null; onGoHome(kind === 'fixed');
   };
   return <div className="cm-more" ref={root}>

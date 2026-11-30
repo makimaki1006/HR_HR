@@ -219,7 +219,7 @@ test("顧客の値と図・採用単価の並び・4メニューの担当引き�
     page.getByRole("link", { name: "案件のページを開く" }),
   ).toBeVisible();
   await page.getByRole("button", { name: "閉じる", exact: true }).click();
-  await page.getByRole("navigation", { name: "案件管理のメニュー" }).getByRole("button", { name: "案件", exact: true }).click();
+  await page.getByRole("navigation", { name: "案件管理のメニュー" }).getByRole("button", { name: "案件一覧", exact: true }).click();
   // 既定の列は 8 つ（採用単価は「詳しい数字」の中）。並べ替えは応募（HubSpot・直近4週）で確かめる。
   const applicationsSort = page.getByRole("button", { name: "応募（HubSpot・直近4週）", exact: true });
   await applicationsSort.click();
@@ -256,13 +256,13 @@ test("顧客の値と図・採用単価の並び・4メニューの担当引き�
   await expect(table.locator("tbody>tr")).toHaveCount(1);
   await expect(page.getByRole("combobox", { name: "担当者", exact: true })).toHaveValue("合成担当B（退職）");
   await expect(table).toContainText("架空の採用支援02");
-  for (const label of ["危ない案件", "顧客"]) {
+  for (const label of ["アラート案件", "法人管理"]) {
     await page.getByRole("button", { name: label, exact: true }).click();
     await expect(
       page.getByRole("combobox", { name: "担当者", exact: true }),
     ).toHaveValue("架空の担当B");
     await expect(page).toHaveURL(/owner=22/);
-    if (label === "顧客") {
+    if (label === "法人管理") {
       await expect(page.getByText("条件に合う顧客がありません")).toBeVisible();
       await expect(page.getByRole("region", { name: "顧客の数字" })).toHaveCount(0);
       await expect(page.getByRole("table", { name: "MTGの履歴" })).toHaveCount(0);
