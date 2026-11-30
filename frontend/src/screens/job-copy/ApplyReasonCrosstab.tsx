@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useMemo, useState } from 'react';
 import { apiGet } from '../../api/client';
 import { updateJobCopyQuery, useJobCopySearch } from './navigation';
+import { ownerParams } from './OwnerTodo';
 import { useReportPolling } from './useReportPolling';
 import { ReportFreshness } from './ReportFreshness';
 import { MIN_SHARE_N } from './reasonCategories';
@@ -40,6 +41,7 @@ function Head({ first, columns, base }: { first: string; columns: string[]; base
 export function ApplyReasonCrosstab() {
   const search = useJobCopySearch(); const query = new URLSearchParams(search);
   const demo = query.get('demo') === '1';
+  const ownerQuery = ownerParams(search) || 'owner=me';
   const months = [1, 3, 6].includes(Number(query.get('period'))) ? Number(query.get('period')) : 6;
   const area: AreaKind = query.get('area') === 'job' ? 'job' : 'applicant';
   const kind: ReasonKind = query.get('reason') === 'priority' ? 'priority' : 'motive';
@@ -50,12 +52,12 @@ export function ApplyReasonCrosstab() {
   const [reload, setReload] = useState(0);
   const [open, setOpen] = useState<Set<string>>(new Set());
   const load = useCallback(async (signal: AbortSignal) => {
-    const r = await apiGet<ApplyReasonResponse>('/api/job-copy/apply-reasons', { signal });
+    const r = await apiGet<ApplyReasonResponse>(`/api/job-copy/apply-reasons?${ownerQuery}`, { signal });
     if (signal.aborted) return false;
     if (!r.ok || r.data.status === 'failed') { setFailed(true); setData(null); return false; }
     setFailed(false); setData(r.data);
     return r.data.status === 'preparing';
-  }, []);
+  }, [ownerQuery]);
   useReportPolling(load, !demo, reload);
   const report = data?.status === 'ready' ? data.report : undefined;
   const crosstab = useMemo(() => report ? buildCrosstab(report, { months, kind, area, occupation }) : null, [report, months, kind, area, occupation]);
@@ -66,7 +68,7 @@ export function ApplyReasonCrosstab() {
 
   const { period, excluded, columns } = crosstab;
   const toggle = (key: string) => { setOpen(prev => { const next = new Set(prev); if (next.has(key)) next.delete(key); else next.add(key); return next; }); };
-  const share = period ? formatShare(crosstab.inTable, period.total) : null;
+  const share = period?.total != null ? formatShare(crosstab.inTable, period.total) : null;
   const base = `${kindLabel}を聞けた応募`;
   const cols = columns.length + 2;
   const late = period && crosstab.firstRecorded && crosstab.firstRecorded > period.since ? crosstab.firstRecorded : null;
@@ -79,7 +81,8 @@ export function ApplyReasonCrosstab() {
       <label>地域<select value={area} onChange={e => { set({ area: e.target.value }); }}><option value="applicant">応募者の住所</option><option value="job">求人の勤務地</option></select></label>
       <label>職種<select value={occupation ?? ''} onChange={e => { set({ occupation: e.target.value || null }); }}><option value="">すべて</option>{report.occupation_groups.map(g => <option key={g} value={g}>{g}</option>)}</select></label>
     </div>
-    {period && <p className="ar-lead">{base} {formatCount(crosstab.inTable)} 件／全応募 {formatCount(period.total)} 件{share ? `（${share}）` : ''}</p>}
+    {data?.scope?.scoped && <p className="ar-scope">{data.scope.owner_name ? `${data.scope.owner_name}さんの担当分` : '選んだ担当者の担当分'}の求人に届いた応募で集計しています。</p>}
+    {period && <p className="ar-lead">{base} {formatCount(crosstab.inTable)} 件{period.total !== null ? `／全応募 ${formatCount(period.total)} 件${share ? `（${share}）` : ''}` : ''}</p>}
     <InfoTip className="jc-infotip-left ar-notes-tip" iconFirst label="数え方と注意">
       <ul className="ar-notes">
         {late && <li>選択式の記録は {late.replaceAll('-', '/')} の応募からです。それより前の応募には値がありません。</li>}
