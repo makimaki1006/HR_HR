@@ -1363,97 +1363,94 @@ async fn login_submit(
     let Form(form) = match axum::extract::Form::<LoginForm>::from_request(req, &()).await {
         Ok(f) => f,
         Err(_) => {
-            return render_login(&state, Some("無効なリクエストです".to_string())).into_response();
+            return render_login_pw(&state, Some("無効なリクエストです".to_string()))
+                .into_response();
         }
     };
 
     if !state.rate_limiter.is_allowed(&client_ip) {
-        return render_login(
+        return render_login_pw(
             &state,
             Some("ログイン試行回数超過。しばらく待ってください。".to_string()),
         )
         .into_response();
     }
 
-    // パスワードのログインは、環境変数 AUTH_PASSWORD_LOGIN_EMAILS に書いた保守用のアドレスだけ。
-    // それ以外のアドレスは、パスワードが合っていても Google ログインへ案内して断る。
-    let email_lower = form.email.trim().to_lowercase();
-    if !state
+    // パスワードのログインは、保守用のアドレス (AUTH_PASSWORD_LOGIN_EMAILS) と
+    // 専用のハッシュ (AUTH_MAINTENANCE_PASSWORD_HASH) の組だけ。
+    // 例外でないアドレスも同じ照合を空打ちして、文言と応答時間で見分けられないようにする。
+    let email_norm = form.email.trim().to_lowercase();
+    let listed = state
         .config
         .password_login_emails
         .iter()
-        .any(|e| *e == email_lower)
-    {
-        state.rate_limiter.record_failure(&client_ip);
-        record_failed_login(
-            &state,
-            &form.email,
-            &client_ip,
-            &req_ua,
-            auth::LOGIN_METHOD_PASSWORD,
-            "password_login_not_allowed",
-        )
-        .await;
-        return render_login(
-            &state,
-            Some("このアドレスではパスワードでログインできません。Google アカウントでログインしてください。".to_string()),
-        )
-        .into_response();
-    }
-
-    // パスワードチェック: 社内パスワードのみ（社外の期限付きパスワードは使わない）
-    tracing::info!(
-        "Login attempt: domain={}",
-        form.email.split('@').nth(1).unwrap_or("?"),
-    );
-    if !auth::verify_password(
-        &form.password,
-        &state.config.auth_password,
-        &state.config.auth_password_hash,
-    ) {
+        .any(|e| *e == email_norm);
+    let password_ok = verify_maintenance_password(&form.password, &state.config.auth_password_hash);
+    if !(listed && password_ok) {
         tracing::warn!(
-            "LOGIN_FAILED: email={}, ip={}, reason=wrong_password",
-            form.email,
+            "LOGIN_FAILED: email={}, ip={}, reason={}",
+            email_norm,
             client_ip,
+            if listed {
+                "wrong_password"
+            } else {
+                "password_login_not_allowed"
+            },
         );
         state.rate_limiter.record_failure(&client_ip);
         record_failed_login(
             &state,
-            &form.email,
+            &email_norm,
             &client_ip,
             &req_ua,
             auth::LOGIN_METHOD_PASSWORD,
-            "wrong_password",
+            if listed {
+                "wrong_password"
+            } else {
+                "password_login_not_allowed"
+            },
         )
         .await;
-        return render_login(&state, Some("パスワードが正しくありません".to_string()))
-            .into_response();
+        return render_login_pw(
+            &state,
+            Some(
+                "メールアドレスかパスワードが違います。社員の方は Google でログインしてください。"
+                    .to_string(),
+            ),
+        )
+        .into_response();
     }
     let login_method = auth::LOGIN_METHOD_PASSWORD_INTERNAL;
 
     // 無効化されたアカウント (accounts.disabled_at に値あり) はパスワードが合っていても拒否
-    if account_is_disabled_fresh(&state, &form.email).await {
+    if account_is_disabled_fresh(&state, &email_norm).await {
         tracing::warn!("LOGIN_REJECTED_DISABLED: email={}", form.email);
         record_failed_login(
             &state,
-            &form.email,
+            &email_norm,
             &client_ip,
             &req_ua,
             login_method,
             "account_disabled",
         )
         .await;
-        return render_login_status(
-            &state,
+        return (
             axum::http::StatusCode::FORBIDDEN,
-            "このアカウントは無効化されています。管理者にお問い合わせください。",
-        );
+            render_login_pw(
+                &state,
+                Some(
+                    "このアカウントは無効化されています。管理者にお問い合わせください。"
+                        .to_string(),
+                ),
+            ),
+        )
+            .into_response();
     }
 
     state.rate_limiter.record_success(&client_ip);
     tracing::info!(
         "LOGIN_SUCCESS: email={}, ip={}, user_agent={}, method={}",
-        form.email,
+        email_norm,
         client_ip,
         req_ua,
         login_method,
@@ -1461,7 +1458,7 @@ async fn login_submit(
     complete_login(
         &state,
         &session,
-        &form.email,
+        &email_norm,
         login_method,
         &client_ip,
         &req_ua,
@@ -1469,6 +1466,18 @@ async fn login_submit(
     .await;
 
     Redirect::to("/").into_response()
+}
+
+/// 保守用パスワードの照合。ハッシュが未設定でも bcrypt の計算を 1 回行い、応答時間を揃える。
+fn verify_maintenance_password(input: &str, hash: &str) -> bool {
+    // 照合先が無いときの空打ち用 (誰のパスワードでもない固定のハッシュ)
+    const DUMMY_HASH: &str = "$2y$10$/LSs97cknuks53dui9YPYuHfLwGutf9UGRcTY9gYEpFAnzft8bT3S";
+    if hash.is_empty() {
+        let _ = bcrypt::verify(input, DUMMY_HASH);
+        false
+    } else {
+        bcrypt::verify(input, hash).unwrap_or(false)
+    }
 }
 
 /// ログイン要求の送信元 IP (X-Forwarded-For の先頭、無ければ接続元)
@@ -2096,6 +2105,19 @@ pub(crate) fn render_login_status(
 }
 
 fn render_login(state: &AppState, error_message: Option<String>) -> Html<String> {
+    render_login_inner(state, error_message, false)
+}
+
+/// パスワード側の失敗を出すとき。保守用の欄を開いたままにする。
+fn render_login_pw(state: &AppState, error_message: Option<String>) -> Html<String> {
+    render_login_inner(state, error_message, true)
+}
+
+fn render_login_inner(
+    state: &AppState,
+    error_message: Option<String>,
+    password_error: bool,
+) -> Html<String> {
     let domains = state
         .config
         .allowed_domains
@@ -2104,7 +2126,6 @@ fn render_login(state: &AppState, error_message: Option<String>) -> Html<String>
         .collect::<Vec<_>>()
         .join(", ");
 
-    let has_error = error_message.is_some();
     let error_html = error_message
         .map(|msg| {
             format!(
@@ -2132,8 +2153,8 @@ fn render_login(state: &AppState, error_message: Option<String>) -> Html<String>
     };
 
     // パスワード欄は保守用。Google ログインがあれば畳んでおき、無ければ開いておく。
-    // パスワード側の失敗の直後も開いておく。
-    let password_open = if state.google_oidc.is_none() || has_error {
+    // パスワード側の失敗の直後だけ開いておく。
+    let password_open = if state.google_oidc.is_none() || password_error {
         " open"
     } else {
         ""

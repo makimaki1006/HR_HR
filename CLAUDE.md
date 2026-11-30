@@ -361,13 +361,14 @@ Panel 5 の emp_type は `condition_gap.rs` で `emp_classifier::from_ui_value` 
 | 変数 | デフォルト | 用途 | 未設定時影響 |
 |------|----------|------|-------------|
 | `PORT` | `9216` | HTTP リッスンポート | デフォルト使用 |
-| `AUTH_PASSWORD` | "" | 平文パスワード (社内・無期限) | 認証 OFF |
-| `AUTH_PASSWORD_HASH` | "" | bcrypt ハッシュ (社内・無期限) | 同上 |
-| `AUTH_PASSWORDS_EXTRA` | "" | 外部期限付きパスワード `pass1:2026-06-30,...` | 外部認証なし |
-| `AUTH_PASSWORD_LOGIN_EMAILS` | "" | パスワードでログインできるメール (カンマ区切り・保守用の例外。2026-11-30 から Google ログインのみ、`AUTH_PASSWORDS_EXTRA` は無効) | パスワードログインは全員拒否 |
+| `AUTH_PASSWORD` | - | 2026-11-30 から使わない (読まない) | - |
+| `AUTH_PASSWORD_HASH` | - | 2026-11-30 から使わない (読まない)。保守用は `AUTH_MAINTENANCE_PASSWORD_HASH` | - |
+| `AUTH_PASSWORDS_EXTRA` | - | 2026-11-30 から使わない (読まない) | - |
+| `AUTH_PASSWORD_LOGIN_EMAILS` | "" | パスワードでログインできるメール (カンマ区切り・保守用の例外。2026-11-30 から Google ログインのみ) | パスワードログインは全員拒否 |
+| `AUTH_MAINTENANCE_PASSWORD_HASH` | "" | 保守用パスワードの bcrypt ハッシュ (平文の変数は無い)。上のメールだけが使う | パスワードログインは全員拒否 |
 | `SESSION_COOKIE_KEY` | 未設定 | 認証 Cookie の固定鍵 (既存監査 DB 接続も必要)。64 バイト以上の乱数を base64 化 (`openssl rand -base64 64 \| tr -d '\n'`) | warn を出しメモリ認証のみ。再起動でログアウト |
 | `ALLOWED_DOMAINS` | `f-a-c.co.jp` | 社内ドメイン | 2026-08-10 に cyxen.co.jp を削除 |
-| `ALLOWED_DOMAINS_EXTRA` | "" | 外部追加ドメイン | 追加なし |
+| `ALLOWED_DOMAINS_EXTRA` | - | 2026-11-30 から使わない (読まない) | - |
 | `HELLOWORK_DB_PATH` | `data/hellowork.db` | SQLite ファイルパス | デフォルト |
 | `HELLOWORK_DB_ENABLED` | 未設定 | `1` でハローワークDBを読み込む (2026-10-23 から既定 OFF。非表示の画面を戻すときは `1`) | DB 無しで起動。地図・媒体分析のHW統合・企業検索のHW部分・consult・上部の都道府県選択肢などは「未接続」の扱い |
 | `CACHE_TTL_SECS` | `1800` (30 分) | DashMap TTL | デフォルト |

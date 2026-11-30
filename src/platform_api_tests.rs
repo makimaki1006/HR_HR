@@ -30,8 +30,8 @@ static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 fn test_config() -> AppConfig {
     AppConfig {
         port: 0,
-        auth_password: PASS.to_string(),
-        auth_password_hash: String::new(),
+        auth_password: String::new(),
+        auth_password_hash: bcrypt::hash(PASS, 4).unwrap(),
         external_passwords: vec![ExternalPassword {
             password: "external-pass".to_string(),
             expires: "2099-12-31".to_string(),

@@ -13,7 +13,7 @@ export interface AppShellProps {
   children: ReactNode;
 }
 
-/** 案件管理だけ、上のタイトル帯とメニューを隠し、画面の上端に寄せる・フォーカスが入ると降りてくる。 */
+/** 案件管理だけ、上のタイトル帯とメニューを隠し、画面の最上端に寄せる・キーボードのフォーカスが入ると降りてくる。 */
 function ShellTop({
   autoHide,
   children,
@@ -22,7 +22,10 @@ function ShellTop({
   children: ReactNode;
 }) {
   return autoHide ? (
-    <div className="hr-autohide">{children}</div>
+    <div className="hr-autohide">
+      <div className="hr-autohide-hot" aria-hidden="true" />
+      <div className="hr-autohide-panel">{children}</div>
+    </div>
   ) : (
     <>{children}</>
   );

@@ -38,8 +38,8 @@ const ADMIN_API_PATHS: [&str; 4] = [
 pub(crate) fn test_state(audit: Option<AuditDb>) -> Arc<AppState> {
     let config = AppConfig {
         port: 0,
-        auth_password: PASSWORD.to_string(),
-        auth_password_hash: String::new(),
+        auth_password: String::new(),
+        auth_password_hash: bcrypt::hash(PASSWORD, 4).unwrap(),
         external_passwords: vec![],
         allowed_domains: vec!["f-a-c.co.jp".to_string()],
         allowed_domains_extra: vec![],

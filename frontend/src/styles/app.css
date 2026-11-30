@@ -70,24 +70,46 @@ html {
     }
   }
 
-  /* ---- 案件管理: タイトル帯とメニューを隠し、上端に寄せると降りてくる ---- */
+  /* ---- 案件管理: タイトル帯とメニューを隠し、画面の最上端に寄せると降りてくる ----
+     合図は最上端の細い透明の帯だけ（画面内の帯に触れても降りない）。
+     キーボードのフォーカス（:focus-visible）が帯の中に入ったときも降りる。 */
   .hr-autohide {
     position: fixed;
     top: 0;
     left: 0;
     right: 0;
     z-index: 60;
-    transform: translateY(calc(-100% + 6px));
-    transition: transform 0.15s ease;
+    pointer-events: none;
+  }
+  .hr-autohide-hot {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 6px;
+    pointer-events: auto;
+  }
+  .hr-autohide-panel {
+    transform: translateY(-100%);
+    transition:
+      transform 0.15s ease,
+      box-shadow 0.15s ease;
+  }
+  .hr-autohide:has(.hr-autohide-hot:hover) .hr-autohide-panel,
+  .hr-autohide-panel:hover,
+  .hr-autohide:has(:focus-visible) .hr-autohide-panel {
+    transform: translateY(0);
+    pointer-events: auto;
     box-shadow: 0 2px 8px rgb(0 0 0 / 0.3);
   }
-  .hr-autohide:hover,
-  .hr-autohide:focus-within {
-    transform: translateY(0);
-  }
   @media (prefers-reduced-motion: reduce) {
-    .hr-autohide {
+    .hr-autohide-panel {
       transition: none;
+    }
+  }
+  @media print {
+    .hr-autohide {
+      display: none;
     }
   }
 

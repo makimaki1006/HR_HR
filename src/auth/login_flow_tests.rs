@@ -202,8 +202,8 @@ fn login_session_inserts(t: &Shared<FakeTurso>) -> Vec<(String, Vec<String>)> {
 fn test_config() -> AppConfig {
     AppConfig {
         port: 0,
-        auth_password: "internal-pass".to_string(),
-        auth_password_hash: String::new(),
+        auth_password: String::new(),
+        auth_password_hash: bcrypt::hash("internal-pass", 4).unwrap(),
         external_passwords: vec![ExternalPassword {
             password: "external-pass".to_string(),
             expires: "2099-12-31".to_string(),

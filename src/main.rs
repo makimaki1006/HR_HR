@@ -22,15 +22,14 @@ async fn main() {
     let port = config.port;
     tracing::info!("Starting hellowork_dashboard on port {}", port);
     tracing::info!(
-        "Auth: internal={}, external={} passwords, domains={:?}, domains_extra={:?}",
-        if config.auth_password.is_empty() && config.auth_password_hash.is_empty() {
+        "Auth: password_login_emails={}, maintenance_hash={}, domains={:?}",
+        config.password_login_emails.len(),
+        if config.auth_password_hash.is_empty() {
             "none"
         } else {
             "set"
         },
-        config.external_passwords.len(),
         config.allowed_domains,
-        config.allowed_domains_extra,
     );
 
     // 2026-08-16: 架電クオリティの Sheets クライアントを起動時に初期化する。
