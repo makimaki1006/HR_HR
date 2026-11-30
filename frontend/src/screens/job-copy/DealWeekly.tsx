@@ -3,6 +3,7 @@ import type { EChartsCoreOption } from 'echarts/core';
 import { EChart } from '../../components/EChart';
 import { ChoiceSwitch } from './StatusSwitch';
 import { addDays, daysBetween, formatDay } from './timelineModel';
+import { weekStart } from './dealSummaryModel';
 import type { CumulativeSeries, WeeklySeries } from './dealSummaryModel';
 
 type Mode = 'cumulative' | 'weekly' | 'table';
@@ -20,8 +21,10 @@ export interface WeeklyProps {
   today: string;
   titleOf: (id: string) => string;
   colorOf: (id: string) => string;
-  /** 出来事のあった週（月曜の日付）→ その週の出来事の言葉。 */
-  eventTexts: ReadonlyMap<string, readonly string[]>;
+  /** 出来事（古い順）。グラフと表の下に「▲ 日付 出来事」で並べ、表では週に▲を付ける。 */
+  eventLines: readonly { date: string; text: string }[];
+  /** 契約の情報（案件の詳細）を読み込み中。累計は読み込みが終わってから出す。 */
+  contractLoading: boolean;
   /** 課金の小さいグラフ（週ごとの表示のときだけ出す）。 */
   billing: React.ReactNode;
   shared: number;
@@ -35,13 +38,19 @@ export function contractDay(contract: { start: string | null; end: string | null
 
 /** 週ごとの応募：累計の線（はじめ）・週ごとの棒・求人ごとの表を切り替える。 */
 export function WeeklyApplications(props: WeeklyProps) {
-  const { noun, series, cumulative, contract, today, titleOf, colorOf, eventTexts, billing, shared } = props;
+  const { noun, series, cumulative, contract, today, titleOf, colorOf, eventLines, contractLoading, billing, shared } = props;
   const [mode, setMode] = useState<Mode>('cumulative');
   const noCounts = series.perListing.every(row => row.counts === null);
   const progress = contractDay(contract, today);
-  const progressText = progress ? `今日 ${String(progress.day)}日目 / 全${String(progress.total)}日` : null;
+  const progressText = progress ? `今日 ${String(progress.day)}日目 / ${String(progress.total)}日` : null;
   const labels = series.weeks.map(monthDay);
   const maxTotal = Math.max(0, ...series.total);
+  const eventTexts = new Map<string, string[]>();
+  for (const line of eventLines) { const week = weekStart(line.date); eventTexts.set(week, [...(eventTexts.get(week) ?? []), line.text]); }
+  const shownFrom = (mode === 'cumulative' ? cumulative.weeks[0] : series.weeks[0]) ?? '';
+  const lines = eventLines.filter(line => line.date >= shownFrom);
+  const LINE_MAX = 12;
+  const eventNote = lines.length > 0 ? <p className="ds-note ds-event-line">{lines.slice(-LINE_MAX).map((line, index) => <span key={`${line.date}-${String(index)}`}>{index > 0 && ' ／ '}▲ {monthDay(line.date)} {line.text}</span>)}{lines.length > LINE_MAX ? `（ほか${String(lines.length - LINE_MAX)}件は「出来事」で見られます）` : ''}</p> : null;
 
   const cumulativeOption: EChartsCoreOption = {
     animation: false,
@@ -86,11 +95,12 @@ export function WeeklyApplications(props: WeeklyProps) {
     <header className="ds-head"><h2>週ごとの応募</h2>
       <ChoiceSwitch label="グラフの見かた" value={mode} onChange={setMode} options={[{ key: 'cumulative', label: '累計' }, { key: 'weekly', label: '週ごと' }, { key: 'table', label: '求人ごとの表' }]} /></header>
     {noCounts ? <p className="ds-note">応募日別の件数を取得できませんでした。</p>
-      : mode === 'cumulative' ? <>
+      : mode === 'cumulative' ? (contractLoading ? <p className="ds-note" role="status">契約の情報を読み込んでいます…</p> : <>
         <EChart option={cumulativeOption} testId="ds-applications" height={240} renderer="svg" />
-        {contract.start ? <p className="ds-note">契約開始 {formatDay(contract.start)} からの累計です。</p> : <p className="ds-note">契約開始が分からないため、直近{String(series.weeks.length)}週の累計です。</p>}
-      </>
-      : mode === 'weekly' ? <EChart option={weeklyOption} testId="ds-applications" height={240} renderer="svg" />
+        <p className="ds-note">{cumulative.basis === 'contract' && contract.start ? `契約開始 ${formatDay(contract.start)} からの累計です。` : cumulative.basis === 'limit' ? `契約開始がかなり前のため、直近${String(cumulative.weeks.length)}週の累計です。` : `契約開始が分からないため、直近${String(cumulative.weeks.length)}週の累計です。`}</p>
+        {eventNote}
+      </>)
+      : mode === 'weekly' ? <><EChart option={weeklyOption} testId="ds-applications" height={240} renderer="svg" />{eventNote}</>
       : <div className="jc-deal-table-scroll"><table className="jc-deal-table ds-weekly-table" aria-label="求人ごとの週の応募">
         <thead><tr><th>求人</th>{labels.map(label => <th key={label}>{label}</th>)}<th>計</th></tr></thead>
         <tbody>
@@ -100,7 +110,7 @@ export function WeeklyApplications(props: WeeklyProps) {
           <tr className="ds-weekly-sum"><td className="ds-weekly-name">合計</td>{series.total.map((n, index) => <td key={series.weeks[index]} style={shade(n, maxSum)}>{n > 0 ? n : '·'}</td>)}<td><b>{series.total.reduce((a, b) => a + b, 0)}</b></td></tr>
           <tr className="ds-weekly-ev"><td className="ds-weekly-name">出来事</td>{series.weeks.map(week => { const texts = eventTexts.get(week); return <td key={week} title={texts?.join('\n')}>{texts?.length ? <span aria-label={`出来事 ${String(texts.length)}件：${texts.join('、')}`}>▲</span> : ''}</td>; })}<td /></tr>
         </tbody></table>
-        <p className="ds-note">▲は出来事のあった週です（内容は「出来事」で見られます）。</p></div>}
+        {eventNote}</div>}
     {mode === 'weekly' && !noCounts && (billing ?? null)}
     {shared > 0 && <p className="ds-note">同じ応募が複数の求人に結び付いているので、{noun}の合計では1回だけ数えています</p>}
   </>;

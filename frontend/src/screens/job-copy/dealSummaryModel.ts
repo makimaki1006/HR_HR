@@ -172,6 +172,8 @@ export interface CumulativeSeries {
   weeks: string[];
   /** 各週の終わりまでの応募の累計（案件の合計。重なる応募は1回だけ）。 */
   cumulative: number[];
+  /** 起点: 契約開始から／契約開始が分からず直近の週／長すぎて直近の上限の週。 */
+  basis: 'contract' | 'recent' | 'limit';
 }
 
 /** 累計の最大の週の数（契約が長くても、直近の分だけ出す）。 */
@@ -192,7 +194,7 @@ export function cumulativeSeries(listings: readonly DealListingInput[], asOf: st
     running += listings.reduce((sum, listing) => sum + countApplications(listing.byDate ?? undefined, from, to), 0) - overlapIn(overlap, from, to);
     return running;
   });
-  return { weeks, cumulative };
+  return { weeks, cumulative, basis: !known ? 'recent' : first < floor ? 'limit' : 'contract' };
 }
 
 export type DealEventKind = 'billing_start' | 'billing_end' | 'body' | 'image' | 'start' | 'end' | 'revive';

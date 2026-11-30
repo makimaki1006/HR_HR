@@ -76,9 +76,6 @@
 .dcm-compare .jc-deal-controls { margin: 12px 0; }
 
 /* 週ごとの応募・求人・出来事のタブ（2026-11-30） */
-.ds-tabs { display: flex; gap: 4px; border-bottom: 2px solid #d5dde4; }
-.ds-tabs [role="tab"] { font: inherit; font-size: 15px; font-weight: 600; padding: 8px 18px; border: 0; border-bottom: 3px solid transparent; margin-bottom: -2px; background: transparent; color: #55606e; cursor: pointer; }
-.ds-tabs [role="tab"][aria-selected="true"] { color: #0d6e7a; border-bottom-color: #0d6e7a; }
 .ds-kind { display: inline-block; margin-right: 8px; padding: 0 6px; border: 1px solid #c4ced8; border-radius: 3px; font-size: 12px; font-weight: 600; color: #3a4a58; background: #f4f7f9; }
 .ds-weekly-table { font-size: 13px; text-align: center; }
 .ds-weekly-table th, .ds-weekly-table td { text-align: center; padding: 5px 4px; }
