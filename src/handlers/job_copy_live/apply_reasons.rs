@@ -89,12 +89,16 @@ struct Row {
     occupation_status: &'static str,
     selections: Vec<Selection>,
     texts: Vec<Text>,
+    /// 担当で絞るときに使う。画面には返さない。
+    #[serde(skip)]
+    listing_ids: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize)]
 struct Period {
     months: u32,
     since: String,
-    total: usize,
+    /// 全応募の件数。担当で絞ったときは数えられないので出さない。
+    total: Option<usize>,
     with_reason: usize,
 }
 #[derive(Debug, Clone, Serialize)]
@@ -603,6 +607,7 @@ fn build_row(app: &App, listings: &BTreeMap<String, Record>) -> Row {
             })
             .collect(),
         texts: app.texts.clone(),
+        listing_ids: app.listing_ids.iter().cloned().collect(),
     }
 }
 fn since_for(today: NaiveDate, months: u32) -> NaiveDate {
@@ -628,7 +633,7 @@ fn assemble(
             Period {
                 months,
                 since: since.to_string(),
-                total,
+                total: Some(total),
                 with_reason: apps.iter().filter(|a| a.date >= since).count(),
             }
         })
@@ -687,15 +692,58 @@ pub(super) async fn read(
     State(state): State<Arc<AppState>>,
     Extension(access): Extension<Access>,
     session: Session,
+    Query(owner): Query<owner_todo::OwnerQuery>,
 ) -> Result<impl IntoResponse, ReadError> {
-    authorized_user(&state, &access, &session).await?;
+    let email = authorized_user(&state, &access, &session).await?;
     let service = listings::service(&access)?;
     let today = (Utc::now() + chrono::Duration::hours(9)).date_naive();
-    let data = answer(service, today).await;
+    let scope = match listings::owner_listing_scope(service, &owner, &email).await? {
+        listings::ListingScope::Ready(scope) => scope,
+        listings::ListingScope::Preparing => {
+            // 担当の情報が準備中でも、全社の集計の作成は先に始めておく。
+            answer(service, today, None).await;
+            return Ok((
+                [(header::CACHE_CONTROL, "private, no-store")],
+                Json(json!({"status":"preparing"})),
+            ))
+        }
+    };
+    let data = answer(service, today, scope).await;
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(data)))
 }
 
-async fn answer(service: &JobReadService, today: NaiveDate) -> Value {
+/// 選んだ担当の求人票に結び付く応募だけに絞る。全応募の件数は絞れないので出さない。
+fn scoped(report: &Report, listing_ids: &BTreeSet<String>) -> Report {
+    let rows: Vec<Row> = report
+        .rows
+        .iter()
+        .filter(|r| r.listing_ids.iter().any(|id| listing_ids.contains(id)))
+        .cloned()
+        .collect();
+    let periods = report
+        .periods
+        .iter()
+        .map(|p| Period {
+            months: p.months,
+            since: p.since.clone(),
+            total: None,
+            with_reason: rows.iter().filter(|r| r.date >= p.since).count(),
+        })
+        .collect();
+    Report {
+        today: report.today.clone(),
+        options: report.options.clone(),
+        periods,
+        occupation_groups: report.occupation_groups.clone(),
+        rows,
+    }
+}
+
+async fn answer(
+    service: &JobReadService,
+    today: NaiveDate,
+    scope: Option<(BTreeSet<String>, Option<String>)>,
+) -> Value {
     let mut cache = service.apply_reasons.state.lock().await;
     let fresh = cache
         .snapshot
@@ -723,7 +771,11 @@ async fn answer(service: &JobReadService, today: NaiveDate) -> Value {
         });
     }
     if let Some((_, _, report)) = &cache.snapshot {
-        json!({"status":"ready", "report":report, "refresh_failed":cache.failed_at.is_some(),
+        let (report, scope_name) = match &scope {
+            Some((ids, name)) => (Arc::new(scoped(report, ids)), name.clone()),
+            None => (report.clone(), None),
+        };
+        json!({"status":"ready", "report":report, "scope":{"scoped":scope.is_some(), "owner_name":scope_name}, "refresh_failed":cache.failed_at.is_some(),
             "built_at":cache.built_at, "stale":!fresh, "refreshing":cache.refreshing})
     } else {
         json!({"status":if cache.failed_at.is_some() {"failed"} else {"preparing"}})

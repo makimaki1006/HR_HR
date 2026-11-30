@@ -58,7 +58,7 @@ export function ConsultantMenu({ children, inlineHeader = false, onNavigate }: {
   const [ownerTarget, setOwnerTarget] = useState<HTMLDivElement | null>(null);
   const [moreActions, setMoreActions] = useState<MoreActions | null>(null);
   const goHome = (fixed: boolean) => { updateJobCopyQuery({ view: null, company: null, deal: null, listing: null, job: null, risk_deal: null, report: null, from: null, source: fixed ? 'fixed' : null, data: null, demo: null }); onNavigate?.(); };
-  const owner = nativeOwner ? <div ref={setOwnerTarget} className="cm-owner" /> : selected === 'reasons' ? <DisabledOwnerFilter reason="全社の集計です" /> : dealOnly ? <DisabledOwnerFilter reason="案件で絞っている間は担当で絞りません" /> : <ConsultantScopeFilter />;
+  const owner = nativeOwner ? <div ref={setOwnerTarget} className="cm-owner" /> : dealOnly ? <DisabledOwnerFilter reason="案件で絞っている間は担当で絞りません" /> : <ConsultantScopeFilter />;
   const menu = <OwnerFilterPlacement value={undefined}><div className="cm-menu">{owner}<nav aria-label="案件管理のメニュー">
     {MENU_ITEMS.map(([view, label]) => <button type="button" key={label} aria-current={!query.has('report') && highlighted === view ? 'page' : undefined} onClick={() => { updateJobCopyQuery({ view, company: null, deal: null, listing: null, job: null, risk_deal: null, report: null, from: null, ...(view === null ? { source: null, data: null, demo: null } : {}) }); onNavigate?.(); }}>{label}</button>)}
   </nav><div className="cm-right"><MoreMenu actions={moreActions} onGoHome={goHome} /></div></div></OwnerFilterPlacement>;
