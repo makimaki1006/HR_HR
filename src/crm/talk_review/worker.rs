@@ -575,6 +575,7 @@ async fn notify_apo(
     row: &ReviewRow,
 ) {
     let Some((name, team)) = members.get(&row.owner_id) else {
+        tracing::info!("talk review: apo not posted to slack (owner not in target teams)");
         return;
     };
     let Ok(at) = DateTime::parse_from_rfc3339(&row.call_at) else {
@@ -1305,11 +1306,8 @@ impl<Z: TranscriptSource + 'static, J: Judge + 'static> Worker<Z, J> {
                     }
                 };
                 // 文字起こしと判定に時間がかかる間に行が変わっていることがあるので、書く直前に読み直す
-                // Slack は取引のランクが決まったときに送る (`process_apo_calls`)。ここでは書いた電話を覚えるだけ
+                // Slack は取引のランクを取引に初めて書けたときに送る (`save_ranks`)
                 let wrote = rewrite_hearing(&audit, &id, hearing, true).await;
-                if wrote == HearingWrite::Written {
-                    super::routes::shared().apo_calls.mark_heard(&id);
-                }
                 (id, wrote != HearingWrite::ReadFailed)
             });
         }
@@ -1829,22 +1827,15 @@ impl<Z: TranscriptSource + 'static, J: Judge + 'static> Worker<Z, J> {
             if rank.settled() {
                 self.rank_saves.push((d.clone(), rank.clone()));
             }
-            if st.apo_calls.record(&d, rank.clone()) {
-                notify_deal(
-                    self.slack.as_ref(),
-                    self.slack_bot.as_ref(),
-                    &self.members,
-                    &d,
-                    &rank,
-                )
-                .await;
-            }
+            st.apo_calls.record(&d, rank);
         }
         self.save_ranks().await;
         Ok(())
     }
 
-    /// 決まったランクを取引に書く (1 周に `RANK_SAVES_PER_CYCLE` 件まで。書けなければ次の周回)
+    /// 決まったランクを取引に書く (1 周に `RANK_SAVES_PER_CYCLE` 件まで。書けなければ次の周回)。
+    /// 書けたら Slack に送る (送るのはランク S・A だけ)。取引に書いたかは HubSpot に残り、読み戻した取引は書かないので、
+    /// 再起動しても同じアポを二重に送らない。書いてから送るまでの間に落ちた分は送られない
     async fn save_ranks(&mut self) {
         use super::apo_call::SaveDecision;
         let st = super::routes::shared();
@@ -1859,7 +1850,17 @@ impl<Z: TranscriptSource + 'static, J: Judge + 'static> Worker<Z, J> {
                     written += 1;
                     let bg = self.client.background();
                     match super::hs_store::save_rank(&bg, &d.deal_id, d.entered_ms, &rank).await {
-                        Ok(()) => st.apo_calls.mark_saved(&d),
+                        Ok(()) => {
+                            st.apo_calls.mark_saved(&d);
+                            notify_deal(
+                                self.slack.as_ref(),
+                                self.slack_bot.as_ref(),
+                                &self.members,
+                                &d,
+                                &rank,
+                            )
+                            .await;
+                        }
                         Err(e) => {
                             tracing::warn!(error = %e.error_kind(), "talk review: rank save failed");
                             keep.push((d, rank));

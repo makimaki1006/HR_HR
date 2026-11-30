@@ -288,12 +288,6 @@ struct Inner {
     calls: HashMap<String, (i64, Vec<Candidate>)>,
     /// アポの記録 → ランクの状態 (決まったものはもう計算しない)
     ranks: HashMap<DealKey, DealRank>,
-    /// Slack に送った (または送らないと決めた) アポの記録
-    notified: HashSet<DealKey>,
-    /// この起動でヒアリングを書いた電話 (通知はこれを含む取引だけ。再起動で昔の分を送らない)
-    heard_now: HashSet<String>,
-    /// この起動で一度「判定待ち」だった記録 (起動して最初の評価で決まった記録は送らない)
-    was_pending: HashSet<DealKey>,
     /// 画面で開かれた期間の最初の日のうち最も古い日 (worker はここからの取引も扱う)
     want_from: Option<NaiveDate>,
     /// HubSpot に残したランクを読んだアポの記録 (読む前の記録は候補を読まない・決めない・書かない)
@@ -384,7 +378,6 @@ impl ApoCalls {
                     continue;
                 }
                 g.saved.insert(k.clone());
-                g.notified.insert(k.clone());
                 g.ranks.insert(k, s.rank.clone());
             }
         }
@@ -413,15 +406,6 @@ impl ApoCalls {
         let mut g = self.inner.lock().unwrap();
         g.saved.insert(key(d));
         g.stored_entered.insert(d.deal_id.clone(), d.entered_ms);
-    }
-
-    /// ヒアリングを書いた電話を覚える (この電話を含む取引だけ、決まったときに通知する)
-    pub fn mark_heard(&self, call_id: &str) {
-        self.inner
-            .lock()
-            .unwrap()
-            .heard_now
-            .insert(call_id.to_string());
     }
 
     /// 候補を読む必要のある取引 (E の 10 分後を過ぎ、その後に読んでいない)。新しい記録から最大 `FETCH_BATCH` 件
@@ -474,27 +458,10 @@ impl ApoCalls {
             .collect()
     }
 
-    /// ランクの状態を残す。送るのは次のすべてに当たるとき (true): ランクが決まった・この起動で一度判定待ちだった・
-    /// ヒアリングを合わせた電話のどれかにこの起動でヒアリングを書いた・まだ送っていない。
-    /// 再起動のあと、前の起動で送った取引を送り直さないため (送ったかは持ち越さない)
-    pub fn record(&self, d: &ApoDeal, rank: DealRank) -> bool {
-        let mut g = self.inner.lock().unwrap();
-        let k = key(d);
-        let notify = match &rank {
-            DealRank::Ranked { calls, .. } => {
-                g.was_pending.contains(&k)
-                    && calls.iter().any(|id| g.heard_now.contains(id))
-                    && !g.notified.contains(&k)
-            }
-            _ => false,
-        };
-        if rank.settled() {
-            g.notified.insert(k.clone());
-        } else {
-            g.was_pending.insert(k.clone());
-        }
-        g.ranks.insert(k, rank);
-        notify
+    /// ランクの状態を残す。Slack に送るのは、決まったランクを取引に初めて書けたとき (`worker::save_ranks`)。
+    /// 取引に書いたかは HubSpot に残るので、再起動しても二重に送らず、取りこぼさない
+    pub fn record(&self, d: &ApoDeal, rank: DealRank) {
+        self.inner.lock().unwrap().ranks.insert(key(d), rank);
     }
 }
 
@@ -866,7 +833,7 @@ mod tests {
     }
 
     #[test]
-    fn notice_only_once_and_only_for_hearing_written_in_this_run() {
+    fn settled_records_are_not_reopened() {
         let cache = ApoCalls::default();
         let ranked = |calls: &[&str]| DealRank::Ranked {
             rank: "S",
@@ -875,21 +842,15 @@ mod tests {
             calls: calls.iter().map(|s| s.to_string()).collect(),
             items: vec![],
         };
-        // 再起動のあと最初の評価で決まった取引は、この起動でヒアリングを書いていても送らない
-        cache.mark_heard("c");
-        assert!(!cache.record(&deal(), ranked(&["c"])));
-        // 判定待ちだった取引でも、ヒアリングを合わせた電話の外 (前の候補) に書いただけなら送らない
+        cache.record(&deal(), ranked(&["c"]));
         let mut other = deal();
         other.entered_ms += 2;
-        cache.mark_heard("earlier");
-        assert!(!cache.record(&other, DealRank::Pending));
-        assert!(!cache.record(&other, ranked(&["d"])));
-        // 判定待ち → ヒアリングを書いて決まった: 1 回だけ送る
+        cache.record(&other, DealRank::Pending);
+        cache.record(&other, ranked(&["d"]));
         let mut later = deal();
         later.entered_ms += 1;
-        assert!(!cache.record(&later, DealRank::Pending));
-        assert!(cache.record(&later, ranked(&["c"])));
-        assert!(!cache.record(&later, ranked(&["c"])), "一度だけ");
+        cache.record(&later, DealRank::Pending);
+        cache.record(&later, ranked(&["c"]));
         cache.preload(
             &["deal-test".into()],
             HashMap::new(),
@@ -974,9 +935,8 @@ mod tests {
         )]);
         a.preload(&["deal-test".to_string()], found, &deals);
         assert!(a.to_load(&deals).is_empty());
-        // 同じアポは読み戻したランクで決まり、送らない・書かない
+        // 同じアポは読み戻したランクで決まり、書かない (書かないので送らない)
         assert_eq!(a.ranks().get(&key(&d)), Some(&DealRank::NoCall));
-        assert!(!a.record(&d, DealRank::NoCall));
         assert_eq!(a.save_decision(&d), SaveDecision::Skip);
         // 新しいアポは決め直して書く。書いたら、古いアポのランクでは上書きしない
         assert_eq!(a.ranks().get(&key(&newer)), None);
