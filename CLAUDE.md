@@ -57,7 +57,7 @@ memory 参照は MEMORY.md (auto memory) ベースで管理。各ルール → �
 | ローカル DB | SQLite 1 個 (`data/hellowork.db`、~1.6GB 解凍後、postings 469,027 行) |
 | 外部 DB | **Turso 3 系統** (country-statistics / salesnow / audit) |
 | GeoJSON 静的 | `static/geojson/` 47 都道府県 + 市区町村 (起動時 gz 解凍) |
-| 認証 | bcrypt (Cargo.toml `bcrypt = "0.16"`) / 平文 / 外部期限付きパスワード + ドメイン許可 + IP レート制限 |
+| 認証 | Google ログイン (OIDC) + 保守用のパスワードログイン (`AUTH_PASSWORD_LOGIN_EMAILS` のアドレスと専用の bcrypt ハッシュ `AUTH_MAINTENANCE_PASSWORD_HASH`、Cargo.toml `bcrypt = "0.16"`) + IP レート制限 |
 | 雇用形態 | 正社員 / パート / その他 (3 値、survey は 4 値、jobmap は 4 値) |
 | ポート | 9216 (デフォルト、`PORT` env で上書き) |
 | デプロイ | Render(有料プラン。プラン名はダッシュボード参照。`render.yaml` の `plan: free` は実態と違う。2026-09-29 ユーザー確認) / Docker / `hr-hw.onrender.com` |
@@ -105,7 +105,7 @@ hellowork-deploy/
 │   ├── lib.rs               # build_app() ルーター定義 / AppState / CSRF / login / dashboard_page
 │   ├── config.rs            # AppConfig (env var 15 個、§ 8.1 参照)
 │   ├── audit/               # 監査 DB (アカウント、ログイン履歴、操作ログ、purge スケジューラ)
-│   ├── auth/                # bcrypt + 外部期限付き + ドメイン許可 + RateLimiter
+│   ├── auth/                # Google OIDC + 保守用パスワード (専用ハッシュ) + RateLimiter
 │   ├── db/
 │   │   ├── local_sqlite.rs  # r2d2 max10 + WAL + mmap 256MB
 │   │   ├── turso_http.rs    # libSQL HTTP client (timeout 30s)

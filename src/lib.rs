@@ -1470,8 +1470,8 @@ async fn login_submit(
 
 /// 保守用パスワードの照合。ハッシュが未設定でも bcrypt の計算を 1 回行い、応答時間を揃える。
 fn verify_maintenance_password(input: &str, hash: &str) -> bool {
-    // 照合先が無いときの空打ち用 (誰のパスワードでもない固定のハッシュ)
-    const DUMMY_HASH: &str = "$2y$10$/LSs97cknuks53dui9YPYuHfLwGutf9UGRcTY9gYEpFAnzft8bT3S";
+    // 照合先が無いときの空打ち用。乱数から作った誰も知らない値のハッシュで、照合の結果は必ず捨てる。
+    const DUMMY_HASH: &str = "$2y$10$L6nWFxOh6BbGudAHSyH3h.Xtim52cE4.BXHjDhpe8kS90zM5mOqC6";
     if hash.is_empty() {
         let _ = bcrypt::verify(input, DUMMY_HASH);
         false
