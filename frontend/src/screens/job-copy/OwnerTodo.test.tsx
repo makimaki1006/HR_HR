@@ -55,7 +55,9 @@ it('7枚の件数カードと、ほかのタグの札・案件一覧へ移る行
   const overdue = screen.getByRole('region', { name: '期限切れの一覧' });
   expect(within(overdue).getAllByRole('row')).toHaveLength(3);
   expect(within(overdue).getAllByText('2026/10/15')).toHaveLength(2);
-  fireEvent.click(within(overdue).getAllByRole('button', { name: '案件詳細' })[0]!);
+  const detailButton = within(overdue).getAllByRole('button', { name: '案件詳細' }).at(0);
+  if (!detailButton) throw new Error('案件詳細のボタンがありません');
+  fireEvent.click(detailButton);
   expect(deal).toHaveBeenCalledWith(demoOwnerTodo.actions.overdue[0]);
   const button = within(overdue).getAllByRole('button', { name: '求人一覧' }).at(0);
   if (!button) throw new Error('会社ボタンがありません');
