@@ -125,11 +125,11 @@ test('案件一覧の印・日付・並べ替え・絞り込み・20件送りと
   await page.goBack();
   await expect(page.getByText('23件・1 / 2ページ')).toBeVisible();
   await page.goBack();
-  await expect(page.getByRole('heading', { level: 1, name: /^今日/ })).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1, name: /^サマリー/ })).toBeVisible();
   await page.goForward();
   await expect(page.getByRole('heading', { name: '案件一覧' })).toBeVisible();
   await page.getByRole('navigation', { name: '現在地' }).getByRole('button', { name: '案件管理', exact: true }).click();
-  await expect(page.getByRole('heading', { level: 1, name: /^今日/ })).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1, name: /^サマリー/ })).toBeVisible();
 });
 
 test('シート未取得でも案件とHubSpotの値を表示する', async ({ page }) => {

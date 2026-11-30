@@ -136,12 +136,12 @@ for (const width of [1280, 1440]) for (const scenario of cases) test(`案件管�
   await login(page);
   const prefix = `${width}-${scenario.name}`;
   await page.goto('/app/job-copy?owner=11');
-  await expect(page.getByRole('heading', { level: 1, name: /^今日/ })).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1, name: /^サマリー/ })).toBeVisible();
   await audit(page, `${prefix}-home`);
   const cardCount = await page.locator('.jh-card').count();
   for (let index = 0; index < cardCount; index++) {
     await page.goto('/app/job-copy?owner=11');
-    await expect(page.getByRole('heading', { level: 1, name: /^今日/ })).toBeVisible();
+    await expect(page.getByRole('heading', { level: 1, name: /^サマリー/ })).toBeVisible();
     await page.locator('.jh-card').nth(index).click();
     await audit(page, `${prefix}-card-${index}`);
   }
