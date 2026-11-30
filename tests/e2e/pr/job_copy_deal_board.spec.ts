@@ -21,9 +21,9 @@ test('案件一覧の印・日付・並べ替え・絞り込み・20件送りと
   await page.route('**/api/job-copy/moc', route => route.fulfill({ json: { schemaVersion: 1, capture_bundle: { schemaVersion: 1, jobs: [] }, results: [] } }));
   await page.route('**/api/job-copy/listings?*', route => route.fulfill({ json: { status: 'ready', total: 0, listings: [], deals: [], titles: [] } }));
   await login(page); await page.goto('/app/job-copy?owner=11&owner_field=consultant');
-  await page.getByRole('navigation', { name: '案件管理のメニュー' }).getByRole('button', { name: '案件', exact: true }).click();
+  await page.getByRole('navigation', { name: '案件管理のメニュー' }).getByRole('button', { name: '案件一覧', exact: true }).click();
   await expect(page).toHaveURL(/view=deals/);
-  await expect(page.getByRole('heading', { name: '案件の一覧' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '案件一覧' })).toBeVisible();
   const table = page.locator('.db-table');
   await expect(table.locator('tbody > tr')).toHaveCount(20);
   await expect(table.locator('tbody > tr').first()).toContainText('架空の採用支援01');
@@ -39,7 +39,7 @@ test('案件一覧の印・日付・並べ替え・絞り込み・20件送りと
   await expect(page.getByText('並び: タグが多い順', { exact: true })).toBeVisible();
   await expect(table.locator('thead th[aria-sort="descending"]')).toHaveCount(0);
   const crumbs = page.getByRole('navigation', { name: '現在地' });
-  await expect(crumbs).toContainText('案件管理案件の一覧');
+  await expect(crumbs).toContainText('案件管理案件一覧');
   const controls = page.locator('.db-filters');
   const layout = await controls.locator('select, input[type=checkbox]').evaluateAll(elements => elements.map(el => ({ top: el.getBoundingClientRect().top, center: el.getBoundingClientRect().top + el.getBoundingClientRect().height / 2 })));
   expect(Math.max(...layout.map(box => box.center)) - Math.min(...layout.map(box => box.center))).toBeLessThan(3);
@@ -68,7 +68,7 @@ test('案件一覧の印・日付・並べ替え・絞り込み・20件送りと
   await marks.getByRole('button', { name: 'すべて 23', exact: true }).click();
   // 既定の列は 8 つ。採用・採用単価・金額・採用目標は「詳しい数字」を開くと出る
   await expect(page.getByRole('region', { name: '絞り込み中の応募数' }).locator('strong')).toHaveText(['24件', '1件', '+23件']);
-  await expect(table.locator('thead th')).toHaveText(['案件・顧客 ⇅', 'タグ ⇅', '応募（HubSpot・直近4週） ⇅', '満了まで ⇅', '最後の接触 ⇅', '最後のMTG ⇅', '満足度 ⇅', '担当 ⇅', '詳しい数字・詳細']);
+  await expect(table.locator('thead th')).toHaveText(['案件・顧客 ⇅', '初回契約', 'タグ ⇅', '応募（HubSpot・直近4週） ⇅', '契約期間・経過日数', '満了まで ⇅', '最後の接触 ⇅', '最後のMTG ⇅', '満足度 ⇅', '担当 ⇅', '詳しい数字・詳細']);
   // 「順調」は印の先頭（すべての次）に並ぶ
   await expect(marks.getByRole('button').nth(1)).toHaveText(/^順調\s*2$/);
   const good = marks.getByRole('button', { name: '順調 2', exact: true });
@@ -121,15 +121,15 @@ test('案件一覧の印・日付・並べ替え・絞り込み・20件送りと
   await expect(detail).toBeVisible();
   await expect(detail.getByRole('link', { name: '案件のページを開く' })).toHaveAttribute('href', /[?&]deal=100(?:&|$)/);
   await page.goBack();
-  await expect(page.getByRole('heading', { name: '案件の一覧' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '案件一覧' })).toBeVisible();
   await page.goBack();
   await expect(page.getByText('23件・1 / 2ページ')).toBeVisible();
   await page.goBack();
-  await expect(page.getByRole('heading', { level: 1, name: /^今日/ })).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1, name: /^サマリー/ })).toBeVisible();
   await page.goForward();
-  await expect(page.getByRole('heading', { name: '案件の一覧' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '案件一覧' })).toBeVisible();
   await page.getByRole('navigation', { name: '現在地' }).getByRole('button', { name: '案件管理', exact: true }).click();
-  await expect(page.getByRole('heading', { level: 1, name: /^今日/ })).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1, name: /^サマリー/ })).toBeVisible();
 });
 
 test('シート未取得でも案件とHubSpotの値を表示する', async ({ page }) => {
@@ -207,7 +207,7 @@ test('求人と応募の前回集計をやることと案件一覧に残して�
   await page.goto('/app/job-copy?owner=11&owner_field=consultant');
   await expect(page.getByText('2026/10/16 00:10 時点の集計です。新しい集計を作っています。')).toBeVisible();
   await expect(page.locator('.jh-todo-cards').getByRole('button', { name: /満了まで60日以内/ }).locator('.jh-count')).toHaveText('1件');
-  await page.getByRole('navigation', { name: '案件管理のメニュー' }).getByRole('button', { name: '案件', exact: true }).click();
+  await page.getByRole('navigation', { name: '案件管理のメニュー' }).getByRole('button', { name: '案件一覧', exact: true }).click();
   await expect(page.getByText('2026/10/16 00:10 時点の集計です。新しい集計を作っています。')).toBeVisible();
   await expect(page.locator('.db-table tbody > tr')).toHaveCount(20);
   await expect(page.locator('.db-table tbody > tr').first()).toContainText('架空の採用支援01');

@@ -74,3 +74,12 @@
 /* 求人を選んで比べる表（今の案件でないとき）。 */
 .dcm-compare > p.ds-note { margin: 0 0 4px; }
 .dcm-compare .jc-deal-controls { margin: 12px 0; }
+
+/* 週ごとの応募・求人・出来事のタブ（2026-11-30） */
+.ds-kind { display: inline-block; margin-right: 8px; padding: 0 6px; border: 1px solid #c4ced8; border-radius: 3px; font-size: 12px; font-weight: 600; color: #3a4a58; background: #f4f7f9; }
+.ds-weekly-table { font-size: 13px; text-align: center; }
+.ds-weekly-table th, .ds-weekly-table td { text-align: center; padding: 5px 4px; }
+.ds-weekly-table .ds-weekly-name { text-align: left; white-space: nowrap; }
+.ds-weekly-name i { display: inline-block; width: 10px; height: 10px; margin-right: 6px; }
+.ds-weekly-sum td { font-weight: 700; border-top: 2px solid #333; }
+.ds-weekly-ev td { color: #c0392b; }

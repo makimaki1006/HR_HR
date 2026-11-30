@@ -55,7 +55,8 @@
 .db-board .db-board-scroll>.db-table {table-layout:auto;min-width:1100px;}
 .db-board .db-board-scroll>.db-table>thead>tr>th {width:auto;min-width:82px;}
 .db-board .db-board-scroll>.db-table>thead>tr>th:first-child {min-width:190px;}
-.db-board .db-board-scroll>.db-table>thead>tr>th:nth-child(2) {min-width:150px;}
+.db-board .db-board-scroll>.db-table>thead>tr>th:nth-child(2) {min-width:64px;}
+.db-board .db-board-scroll>.db-table:not(.db-launch-table)>thead>tr>th:nth-child(3) {min-width:150px;}
 .db-board .db-board-scroll>.db-table>thead>tr>th.db-toggle-column {min-width:150px;white-space:nowrap;font-size:11px;font-weight:600;text-align:right;}
 .db-board-scroll {scroll-margin-top:125px;}
 
@@ -95,23 +96,31 @@
 .jc-app .db-reason-filters button.db-filter-urgent::before{content:"";width:6px;height:6px;border-radius:50%;background:#dc2626;flex:none}
 .db-board .db-table td.db-nowrap,.db-board .db-table td.db-nowrap small{white-space:nowrap;overflow-wrap:normal}
 .db-detail-reasons{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
-.db-board .db-board-scroll>.db-table:not(.db-launch-table)>thead>tr>th:nth-child(2){min-width:340px}
+.db-board .db-board-scroll>.db-table:not(.db-launch-table)>thead>tr>th:nth-child(3){min-width:340px}
 /* 右に詳しい欄を開いている間は、表を残りの幅に収める（タグと案件名の列を細くし、横スクロールを出さない）。 */
 .cr-split .db-board .db-board-scroll>.db-table{min-width:0}
 .cr-split .db-board .db-board-scroll>.db-table>thead>tr>th{min-width:0}
 .cr-split .db-board .db-board-scroll>.db-table>thead>tr>th:first-child{min-width:150px}
-.cr-split .db-board .db-board-scroll>.db-table:not(.db-launch-table)>thead>tr>th:nth-child(2){min-width:200px}
+.cr-split .db-board .db-board-scroll>.db-table:not(.db-launch-table)>thead>tr>th:nth-child(3){min-width:200px}
 .cr-split .db-board .db-board-scroll>.db-table>thead>tr>th.db-toggle-column{min-width:0;white-space:normal}
 .cr-split .db-board .db-table .db-toggle-cell{white-space:normal}
 .cr-split .db-board .db-table .db-toggle-cell .jc-open+.jc-open{margin-left:0;margin-top:4px}
 .cr-split .db-board .db-table .db-toggle-cell .jc-open{display:block;margin-left:auto}
 .cr-split .db-board .db-board-scroll>.db-table>thead>tr>th:first-child,.cr-split .db-board .db-board-scroll>.db-table>tbody>tr>th:first-child{width:170px;max-width:170px}
 .cr-split .db-board .db-table td.db-nowrap small{white-space:normal}
-.cr-split .db-board .db-board-scroll>.db-table:not(.db-launch-table)>thead>tr>th:nth-child(2){min-width:180px}
-.cr-split .db-board .db-board-scroll>.db-table:not(.db-launch-table)>thead>tr>th:nth-child(3){min-width:70px}
-.cr-split .db-board .db-board-scroll>.db-table:not(.db-launch-table)>thead>tr>th:nth-child(7){min-width:44px}
-.cr-split .db-board .db-board-scroll>.db-table:not(.db-launch-table)>thead>tr>th:nth-child(8){min-width:64px}
+.cr-split .db-board .db-board-scroll>.db-table:not(.db-launch-table)>thead>tr>th:nth-child(3){min-width:180px}
+.cr-split .db-board .db-board-scroll>.db-table:not(.db-launch-table)>thead>tr>th:nth-child(4){min-width:70px}
+.cr-split .db-board .db-board-scroll>.db-table:not(.db-launch-table)>thead>tr>th:nth-child(9){min-width:44px}
+.cr-split .db-board .db-board-scroll>.db-table:not(.db-launch-table)>thead>tr>th:nth-child(10){min-width:64px}
 .cr-split .db-board .db-board-scroll>.db-table>thead>tr>th:first-child,.cr-split .db-board .db-board-scroll>.db-table>tbody>tr>th:first-child{width:150px;max-width:150px;min-width:150px}
-.cr-split .db-board .db-board-scroll>.db-table:not(.db-launch-table)>thead>tr>th:nth-child(2){min-width:170px}
+.cr-split .db-board .db-board-scroll>.db-table:not(.db-launch-table)>thead>tr>th:nth-child(3){min-width:170px}
 .cr-split .db-board .db-board-scroll>.db-table>thead>tr>th:first-child,.cr-split .db-board .db-board-scroll>.db-table>tbody>tr>th:first-child{width:144px;max-width:144px;min-width:144px}
-.cr-split .db-board .db-board-scroll>.db-table:not(.db-launch-table)>thead>tr>th:nth-child(2){min-width:230px}
+.cr-split .db-board .db-board-scroll>.db-table:not(.db-launch-table)>thead>tr>th:nth-child(3){min-width:230px}
+
+/* 一覧の背景は白。ほかのタブ（危ない案件・いい案件）の表と同じ枠・見出しの色・行の区切りにそろえる。 */
+.db-board .db-scroll-frame{background:#fff;border:1px solid #d4dfe7;border-radius:8px}
+.db-board .db-board-scroll{background:#fff;border-radius:8px}
+.db-board .db-table thead{background:#edf3f6}
+.db-board .db-table>tbody>tr:not(.db-detail):not(.cr-row-open):has(.jc-row-name):hover{background:#f6fafb}
+.db-board .db-table>tbody>tr:has(.jc-row-name){cursor:pointer}
+.db-first-mark{display:inline-block;padding:0 6px;border:1px solid #007c91;border-radius:4px;color:#005a6b;background:#eaf5f7;font-size:11px;font-weight:700;line-height:1.5}

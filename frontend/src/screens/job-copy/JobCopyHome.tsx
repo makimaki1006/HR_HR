@@ -102,13 +102,13 @@ export function JobCopyHome({ onOpenCompany, onOpenListing, onOpenDeal, cache }:
   const reveal = useRevealOnMount();
   const tableShown = showAll || query.trim() !== '';
   return <main className="jc-detail jh-home" id="job-details" tabIndex={-1}>
-    <header className="jh-head"><h1>今日{work && <span className="jh-head-owner"> — {ownerScopeTitle(ownerScope(work, knownSelf))}</span>}</h1>
+    <header className="jh-head"><h1>サマリー{work && <span className="jh-head-owner"> — {ownerScopeTitle(ownerScope(work, knownSelf))}</span>}</h1>
       {/* この画面が取りに行った時刻を小さく出し、押すと読み直す（データ自体の時点は各段の説明に出す） */}
       <button type="button" className="jh-refresh" aria-label={loadedAt ? `${formatDateTimeJst(loadedAt).slice(-5)} に読み込み。読み込み直す` : '読み込み直す'} title="読み込み直す" onClick={() => { setReload(value => value + 1); }}>{loadedAt ? `${formatDateTimeJst(loadedAt).slice(-5)} に読み込み` : '読み込み直す'} <span aria-hidden="true">⟳</span></button></header>
     {work && <OwnerScopeBanner work={work} />}
     {data && !work && <PendingOwnerFilter />}
     {error && <p role="alert">{error}</p>}
-    {!data && !error && <p role="status">今日の画面を読み込んでいます…</p>}
+    {!data && !error && <p role="status">サマリーを読み込んでいます…</p>}
     {data?.status === 'preparing' && <ListingPreparationNotice progress={data.progress} />}
     {data?.status === 'ready' && data.work?.status === 'preparing' && <section className="jh-todo"><h2>やること</h2><p role="status">担当者とやることを集計しています…</p></section>}
     {data?.status === 'ready' && data.work?.status === 'failed' && <p role="alert">担当者とやることの情報を読み込めませんでした。再読み込みしてください。</p>}

@@ -88,7 +88,7 @@ async fn serve(log: Arc<Mutex<Vec<String>>>) -> (JobReadService, tokio::task::Jo
 async fn ready(service: &JobReadService) -> Value {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let v = answer(service, today()).await;
+            let v = answer(service, today(), None).await;
             if v["status"] != "preparing" {
                 return v;
             }
@@ -112,7 +112,7 @@ fn row<'a>(data: &'a Value, date: &str, index: usize) -> &'a Value {
 async fn builds_crosstab_from_select_fields_and_caches_it() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let (service, server) = serve(log.clone()).await;
-    assert_eq!(answer(&service, today()).await["status"], "preparing");
+    assert_eq!(answer(&service, today(), None).await["status"], "preparing");
     let data = ready(&service).await;
     assert_eq!(data["status"], "ready");
     assert_eq!(data["stale"], false);
@@ -247,7 +247,7 @@ async fn builds_crosstab_from_select_fields_and_caches_it() {
         );
     }
     // 2回目は HubSpot を呼ばず同じ内容を返す。
-    assert_eq!(answer(&service, today()).await, data);
+    assert_eq!(answer(&service, today(), None).await, data);
     assert_eq!(log.lock().unwrap().len(), 8);
     server.abort();
 }
@@ -281,7 +281,7 @@ async fn failure_with_no_previous_result_is_failed_then_waits_before_retry() {
     assert_eq!(ready(&service).await["status"], "failed");
     let before = hits.load(std::sync::atomic::Ordering::SeqCst);
     assert!(before > 0);
-    assert_eq!(answer(&service, today()).await["status"], "failed");
+    assert_eq!(answer(&service, today(), None).await["status"], "failed");
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), before);
     server.abort();
