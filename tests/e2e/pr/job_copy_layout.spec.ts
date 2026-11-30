@@ -192,9 +192,16 @@ await audit(page, `${prefix}-sort`);
     return;
   }
   await page.goto('/app/job-copy?listing=1');
-  await expect(page.locator('[data-testid="lifeline"]')).toBeVisible();
-  await expect(page.locator('.lf-marker')).toHaveCount(2);
+  await expect(page.getByRole('tab', { name: '求人の内容', exact: true })).toHaveAttribute('aria-selected', 'true');
   await audit(page, `${prefix}-listing`);
+  await page.getByRole('tab', { name: '推移', exact: true }).click();
+  await expect(page.locator('.lt-weeks')).toBeVisible();
+  await audit(page, `${prefix}-listing-trend`);
+  await page.getByRole('tab', { name: /^応募者/ }).click();
+  await audit(page, `${prefix}-listing-applicants`);
+  await page.getByRole('tab', { name: '市場', exact: true }).click();
+  await audit(page, `${prefix}-listing-market`);
+  await page.getByRole('tab', { name: '求人の内容', exact: true }).click();
   await page.locator('.mo-open:visible').click();
   const picker = page.locator('.mo-drawer');
   await expect(picker.locator('.mo-option').last()).toBeVisible();
@@ -213,17 +220,19 @@ await audit(page, `${prefix}-sort`);
   await page.locator('.jc-listings-panel').getByLabel('並び順', { exact: true }).selectOption('applications');
   await audit(page, `${prefix}-listing-sort`);
   await page.getByRole('button', { name: '開いたままにする', exact: true }).click();
-  if (await page.locator('.lo-event-head').count()) { await page.locator('.lo-event-head').first().click(); await audit(page, `${prefix}-selected-week`); }
+  await page.getByRole('tab', { name: '推移', exact: true }).click();
+  if (await page.locator('.lt-ev-button').count()) { await page.locator('.lt-ev-button').first().click(); await audit(page, `${prefix}-selected-week`); }
   ended = true;
   await page.reload();
-  await expect(page.locator('[data-testid="lifeline"]')).toBeVisible();
-  await expect(page.locator('.lf-marker-end')).toHaveCount(1);
+  await page.getByRole('tab', { name: '推移', exact: true }).click();
+  await expect(page.locator('.lt-weeks')).toBeVisible();
   await audit(page, `${prefix}-ended`);
-  await page.locator('.lt-card', { hasText: '文面を手直しする' }).click();
+  await page.getByRole('button', { name: '文面を手直しする', exact: true }).click();
   await expect(page.getByRole('region', { name: '求人の手直し', exact: true })).toBeVisible();
   await audit(page, `${prefix}-new-pattern`);
   await page.getByRole('button', { name: '手直しを閉じる', exact: true }).click();
-  await page.getByRole('button', { name: '求人の内容', exact: true }).click();
+  await page.getByRole('tab', { name: '求人の内容', exact: true }).click();
+  await page.getByRole('button', { name: '本文をすべて見る', exact: true }).click();
   await audit(page, `${prefix}-popup`);
   await page.keyboard.press('Escape');
   await page.getByRole('button', { name: 'その他', exact: true }).click(); await page.getByRole('button', { name: 'データを取り込む（作業用）', exact: true }).click();
@@ -312,17 +321,10 @@ for (const width of [1280, 1440]) test(`数値のある1週の求人で印と応
   });
   await login(page);
   await page.goto('/app/job-copy?listing=1');
-  await expect(page.locator('.lf-marker')).toHaveCount(2);
-  // 1週だけの求人は列が横幅いっぱいに広がるので、桁の多い数も縮めずに出す。
-  for (const [label, displayed] of [
-    ['応募数（HRハッカー・Indeed の集計）', '987,654,321'],
-    ['課金（週）', '¥987,654,321'],
-  ]) {
-    const cell = page.locator(`.lf-row[aria-label="${label}"] .lf-cell`);
-    await expect(cell).toHaveText(displayed);
-    await expect(cell).not.toHaveAttribute('title');
-  }
-  await page.locator('.lo-event-head').first().click();
-  await expect(page.locator('[data-testid="lifeline-selected"]')).toHaveCount(1);
+  await page.getByRole('tab', { name: '推移', exact: true }).click();
+  // 桁の多い数も縮めずに出す。
+  await expect(page.locator('.lt-weeks')).toContainText('987,654,321');
+  await expect(page.locator('.lt-weeks')).toContainText('¥987,654,321');
+  if (await page.locator('.lt-ev-button').count()) await page.locator('.lt-ev-button').first().click();
   await audit(page, `${width}-one-week-numeric-markers`);
 });

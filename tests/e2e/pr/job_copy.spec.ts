@@ -92,14 +92,18 @@ test.describe('案件管理のタイムライン', () => {
   test('最初に週ごとの応募と出来事が出て、くわしい分析（旧タブ）の 7 レーン・グラフ・期間比較表に具体値が出る', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 800 });
     const calls = await open(page);
-    // 最初の画面: 週ごとの応募のグラフと、出来事（新しい順）の一覧。旧タブは主領域に出ていない
-    await expect(page.getByRole('heading', { name: '求人のライフライン', exact: true })).toBeVisible();
-    await expect(page.getByRole('heading', { name: '出来事（新しい順）', exact: true })).toBeVisible();
-    await expect(page.getByTestId('lifeline')).toBeVisible();
+    // 最初の画面は求人の内容のタブ。推移のタブに、週ごとの応募のグラフと週ごとの数字と出来事が出る。旧タブは主領域に出ていない
+    await expect(page.getByRole('tab', { name: '求人の内容', exact: true })).toHaveAttribute('aria-selected', 'true');
+    await page.getByRole('tab', { name: '推移', exact: true }).click();
+    await expect(page.getByRole('heading', { name: '週ごとの応募', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: /^週ごとの数字と出来事/ })).toBeVisible();
+    await expect(page.getByTestId('lt-applications')).toBeVisible();
     await expect(page.getByRole('tablist', { name: '求人管理の機能', exact: true })).toHaveCount(0);
     await expect(page.getByRole('region', { name: 'タイムライン', exact: true })).toHaveCount(0);
     // 出来事は新しい順: 2026/08/20 の給与の変更が先で、2026/07/01 の掲載開始が後
-    const eventHeads = page.locator('.lo-event:not(.lo-kind-application) .lo-event-head');
+    const allWeeks = page.getByRole('button', { name: /すべての週/ });
+    if (await allWeeks.count()) await allWeeks.click();
+    const eventHeads = page.locator('.lt-ev-button');
     await expect(eventHeads).toHaveCount(2);
     await expect(eventHeads.nth(0)).toContainText('給与を変更');
     await expect(eventHeads.nth(1)).toContainText('掲載を開始');
@@ -365,10 +369,13 @@ test.describe('案件管理のタイムライン', () => {
   test('最初の画面: 出来事の一覧・最新の出来事の印・展開時の 3 つの確認・応募者の前後の横画面・くわしい分析の入口', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await open(page);
-    // 出来事（新しい順）: 合成データは 2026/08/20 の給与の変更と 2026/07/01 の掲載開始の 2 件
-    const eventsSection = page.locator('section[aria-labelledby="lo-events-title"]');
-    await expect(eventsSection.getByRole('heading', { name: '出来事（新しい順）', exact: true })).toBeVisible();
-    const heads = eventsSection.locator('.lo-event-head');
+    // 週ごとの数字と出来事（新しい週が上）: 合成データは 2026/08/20 の給与の変更と 2026/07/01 の掲載開始の 2 件
+    await page.getByRole('tab', { name: '推移', exact: true }).click();
+    const eventsSection = page.locator('.lo-panel');
+    await expect(eventsSection.getByRole('heading', { name: /^週ごとの数字と出来事/ })).toBeVisible();
+    const allWeeks = page.getByRole('button', { name: /すべての週/ });
+    if (await allWeeks.count()) await allWeeks.click();
+    const heads = eventsSection.locator('.lt-ev-button');
     await expect(heads).toHaveCount(2);
     await expect(heads.nth(0)).toContainText('給与を変更');
     await expect(heads.nth(1)).toContainText('掲載を開始');
@@ -378,7 +385,7 @@ test.describe('案件管理のタイムライン', () => {
     await expect(chip).toContainText('給与を変更');
     // 出来事を開くと、応募を動かしそうな ほかのことの確認が出る（課金・ほかの変更は常に、市場は該当するときだけ）
     await heads.nth(0).click();
-    await expect(heads.nth(0)).toHaveAttribute('aria-expanded', 'true');
+    await expect(heads.nth(0)).toHaveAttribute('aria-pressed', 'true');
     const checks = eventsSection.getByRole('list', { name: 'ほかに応募を動かしそうなこと' }).locator('li');
     const labels = await checks.locator('strong').allTextContents();
     expect(labels).toContain('課金');
@@ -397,10 +404,11 @@ test.describe('案件管理のタイムライン', () => {
     await expect(who).toBeHidden();
     // 出来事の説明に、原因を決める言葉を使わない
     await expect(eventsSection).not.toContainText(/増えた|減った|効果/u);
-    // 手を動かす入口は出来事の上の「この求人でやること」の 4 枚の札。くわしい分析は押すまで開かない
-    const tasks = page.getByRole('region', { name: 'この求人でやること', exact: true });
-    await expect(tasks.locator('.lt-card strong')).toHaveText(['文面を手直しする', 'リクロジ向けの案を作る', '電話ヒアリングを見る', 'くわしい分析を開く']);
-    expect(await tasks.evaluate(element => element.compareDocumentPosition(document.getElementById('lo-events-title')!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBeTruthy();
+    // 手を動かす入口は見出しの右のボタン。くわしい分析は小さく並びの最後に置き、押すまで開かない
+    const band = page.getByRole('region', { name: 'この求人の要点', exact: true });
+    await expect(band.getByRole('button', { name: '文面を手直しする', exact: true })).toBeVisible();
+    await expect(band.getByRole('button', { name: 'リクロジ向けの案', exact: true })).toBeVisible();
+    await expect(band.getByRole('button', { name: /^くわしい分析を開く/ })).toBeVisible();
     await expect(page.getByRole('dialog', { name: 'くわしい分析', exact: true })).toHaveCount(0);
   });
 });
@@ -409,9 +417,9 @@ test('電話ヒアリングを開くとデモの聞き取りと通話記録を�
   await page.setViewportSize({ width: 1440, height: 1000 });
   await login(page);
   await page.goto('/app/job-copy?demo=1&job=demo-job-001');
-  // 「この求人でやること」の札に件数が出て、押すと札の下に開いた状態で出る
-  await expect(page.locator('.lt-card', { hasText: '電話ヒアリングを見る' })).toContainText('記録あり 3件 ／ 応募 28件');
-  await expect(page.locator('.ph-section')).toHaveCount(0);
+  // 応募者のタブの「電話ヒアリングの記録」に件数が出て、開くと中身が出る
+  await page.getByRole('tab', { name: /^応募者/ }).click();
+  await expect(page.locator('details.lo-hearing summary')).toContainText('記録あり 3件 ／ 応募 28件');
   await openWork(page, '電話ヒアリングを見る');
   // 札の中では畳む見出しを付けず、そのまま出す
   const section = page.locator('.ph-section');
@@ -500,33 +508,26 @@ test('ホームの準備中に読み終えた件数と失敗後の待ち時間�
 });
 
 
-test('出来事の応募に属性と応募理由と電話ヒアリングが同じ枠にそろい、カードと往復できる', async ({ page }) => {
+test('応募者のタブに属性と応募理由と電話ヒアリングが同じ一覧にそろい、記録を開ける', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1000 });
   await login(page);
   await page.goto('/app/job-copy?demo=1&job=demo-job-001');
-  const event = page.locator(`[id="application-${'8'.repeat(64)}"]`);
-  // 出来事は既定で最新5件。古い応募は「すべて表示」で出す。
-  const showAll = page.getByRole('button', { name: /^すべて表示/u });
-  if (await showAll.count()) await showAll.click();
-  await event.locator('.lo-event-head').click();
-  await expect(event).toContainText('女性 ・ 38 ・ 大分県大分市');
-  await expect(event).toContainText('通勤に片道1時間かかるため');
-  await expect(event).toContainText('勤務条件の優先順位');
-  await expect(event).toContainText('通勤時間、休日、給与の順で希望');
-  await expect(event).toContainText('【架電】土日休みと、見学できる日程を確認したい。');
-  await event.scrollIntoViewIfNeeded();
+  await page.getByRole('tab', { name: /^応募者/ }).click();
+  const row = page.getByRole('table', { name: '応募の一覧' }).locator('tbody tr', { hasText: '38' }).first();
+  await expect(row).toContainText('女性・38');
+  await expect(row).toContainText('大分県大分市');
+  await expect(row).toContainText('通勤に片道1時間かかるため');
+  await expect(row.locator('td').nth(4)).toHaveText('あり');
   if (process.env.APPLICANT_EVENT_SCREENSHOT) await page.screenshot({ path: process.env.APPLICANT_EVENT_SCREENSHOT });
-  await event.getByRole('button', { name: '電話ヒアリングのこの応募へ' }).click();
+  await page.locator('details.lo-hearing summary').click();
   const card = page.locator(`[id="hearing-${'8'.repeat(64)}"]`);
   await expect(card).toBeVisible();
   await expect(card).toContainText('応募者：38・女性・大分県大分市');
+  await expect(card).toContainText('【架電】土日休みと、見学できる日程を確認したい。');
   if (process.env.APPLICANT_CARD_SCREENSHOT) await page.screenshot({ path: process.env.APPLICANT_CARD_SCREENSHOT });
-  await event.locator('.lo-event-head').click();
-  await card.getByRole('button', { name: 'タイムラインのこの応募へ' }).click();
-  await expect(event.locator('.lo-event-head')).toHaveAttribute('aria-expanded', 'true');
 });
 
-test('ライフラインの変更印は週でまとまり、キーボードで最新の出来事を開く', async ({ page }) => {
+test('週ごとの数字と出来事は同じ週の変更を並べ、出来事を押すとその詳細が開く', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.clock.install({ time: new Date('2026-08-23T03:00:00Z') });
   const data = snapshot();
@@ -541,37 +542,17 @@ test('ライフラインの変更印は週でまとまり、キーボードで�
     : route.fulfill({ status: 503, json: { code: 'synthetic_unavailable' } }));
   await login(page);
   await page.goto('/app/job-copy?data=actual');
-  const chart = page.getByTestId('lifeline');
-  const marks = chart.locator('.lf-change');
-  // 印の先頭の数字は、出来事の一覧と同じ番号（1 掲載開始・2 給与 8/10・3 本文 8/17・4 本文 8/20）
-  await expect(marks).toHaveText(['2給与変更', '3・4変更×2']);
-  await expect(marks.locator('.lf-change-num')).toHaveText(['2', '3・4']);
-  await expect(marks.nth(0)).toHaveAttribute('aria-label', /2026-08-10 給与を変更/);
-  await expect(marks.nth(1)).toHaveAttribute('title', /2026-08-17 本文を変更[\s\S]*2026-08-20 本文を変更/);
-  await expect(chart.locator('.lf-changes .lf-cell').nth(7).locator('button')).toHaveText('3・4変更×2');
-  if (process.env.LIFELINE_SCREENSHOT) {
-    await chart.screenshot({ path: process.env.LIFELINE_SCREENSHOT });
-  }
-  await marks.nth(1).focus();
-  await page.keyboard.press('Enter');
+  await page.getByRole('tab', { name: '推移', exact: true }).click();
+  const buttons = page.locator('.lt-ev-button');
+  // 8/10 の週に給与の変更、8/17 の週に本文の変更が2件（8/17・8/20）
+  await expect(buttons.filter({ hasText: '給与を変更' })).toHaveCount(1);
+  await expect(buttons.filter({ hasText: '本文を変更' })).toHaveCount(2);
+  await buttons.filter({ hasText: '本文を変更' }).last().click();
   const opened = page.locator('.lo-event.lo-open');
-  await expect(opened.locator('.lo-event-head')).toHaveAttribute('aria-expanded', 'true');
   await expect(opened.locator('.lo-date')).toHaveText('8/20');
   await expect(opened.locator('.lo-num')).toHaveText('4');
   await expect(opened.locator('.lo-summary')).toContainText('本文を変更');
-  await expect(opened).toBeInViewport();
-  // 選んだ週（8週目）の印は、列の幅 × 7 の位置。列の幅は画面の幅で変わるので、実際の列の幅から求める。
-  const column = await chart.locator('.lf-head .lf-cell').first().evaluate(element => element.getBoundingClientRect().width);
-  expect(column).toBeGreaterThanOrEqual(96);
-  await expect(chart.getByTestId('lifeline-selected')).toHaveCSS('left', `${String(column * 7)}px`);
-  await marks.nth(0).focus();
-  await page.keyboard.press('Space');
+  await buttons.filter({ hasText: '給与を変更' }).click();
   await expect(page.locator('.lo-event.lo-open .lo-date')).toHaveText('8/10');
   await expect(page.locator('.lo-event.lo-open .lo-num')).toHaveText('2');
-  if (process.env.LIFELINE_SCREENSHOT) {
-    await page.clock.setSystemTime(new Date('2026-10-05T03:00:00Z'));
-    await page.goto('/app/job-copy?demo=1&job=demo-job-001');
-    await expect(chart.locator('.lf-change')).toHaveText(['3本文・給与・画像変更', '5本文・給与・画像変更']);
-    await chart.screenshot({ path: process.env.LIFELINE_SCREENSHOT.replace(/\.png$/, '-demo.png') });
-  }
 });

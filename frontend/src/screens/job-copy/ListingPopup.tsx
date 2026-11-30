@@ -106,23 +106,25 @@ export function ListingPopup({ job, version, onClose, returnFocus, navigation, o
 }
 
 /**
- * 求人のページの上の方に出す、本文と主な条件の要点。毎回見る給与・勤務時間・休日と本文の出だしだけを出し、
- * 全部は「求人の内容」の小窓で見る。値は小窓と同じ作り方（listingPopupModel）から取る。
+ * 求人のページの「求人の内容」タブ。キャッチコピー、給与・勤務時間・休日・勤務地の4つの札、本文の先頭だけを出し、
+ * 全部は「本文をすべて見る」（求人の内容の小窓）と「前の本文と比べる」で見る。値は小窓と同じ作り方（listingPopupModel）から取る。
  */
-export function ListingGist({ job, version, onOpenListing }: { job: JobCopyRecord; version?: CopyVersion | undefined; onOpenListing: () => void }) {
+export function ListingGist({ job, version, onOpenListing, onCompare }: { job: JobCopyRecord; version?: CopyVersion | undefined; onOpenListing: () => void; onCompare: () => void }) {
   const model = listingPopupModel(job, version);
-  if (!model.bodyAvailable) return null;
+  if (!model.bodyAvailable) return <p className="jc-notice" role="status" data-testid="listing-gist">本文を取得できていません。</p>;
   const entries = model.sections.flatMap(section => section.entries.map(entry => ({ ...entry, heading: section.heading })));
   const value = (...keys: string[]) => entries.find(entry => keys.includes(entry.key) && !entry.unavailable)?.value.trim() ?? '';
   const catchCopy = value('キャッチコピー');
   const body = value('仕事内容');
+  const HEAD = 220;
   // 本文から読めなかった項目は出さない（「取得できていません」を並べない）。
   const items = ([['給与', model.salary], ['勤務時間', value('勤務時間')], ['休日・休暇', value('休日・休暇', '休日休暇')], ['勤務地', model.location]] as [string, string][])
     .filter(([, text]) => text !== '取得できていません');
-  return <section className="lo-card jc-listing-gist" aria-label="求人の要点" data-testid="listing-gist">
-    <div className="lo-head"><h2>求人の要点</h2><button type="button" className="jc-open" onClick={onOpenListing}>求人の内容をすべて見る ▸</button></div>
+  return <div className="jc-listing-gist" aria-label="求人の要点" data-testid="listing-gist">
+    <h2>求人の要点{version && <small>{version.label}</small>}</h2>
     {catchCopy && <p className="jc-listing-gist-catch">{catchCopy}</p>}
     {items.length > 0 && <dl className="jc-listing-gist-items">{items.map(([label, text]) => <div key={label}><dt>{label}</dt><dd>{text || '記載なし'}</dd></div>)}</dl>}
-    {body && <p className="jc-listing-gist-body">{body}</p>}
-  </section>;
+    {body && <><h2 className="jc-listing-gist-sub">本文<small>先頭だけ</small></h2><p className="jc-listing-gist-body">{body.length > HEAD ? `${body.slice(0, HEAD)}…` : body}</p></>}
+    <p className="jc-listing-gist-actions"><button type="button" className="jc-button" onClick={onOpenListing}>本文をすべて見る</button><button type="button" className="jc-button" onClick={onCompare}>前の本文と比べる</button></p>
+  </div>;
 }

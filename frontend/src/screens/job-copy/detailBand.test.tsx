@@ -71,9 +71,8 @@ describe('基準日と窓の課金', () => {
 });
 
 describe('求人のページの上の帯の表示', () => {
-  it('数字を単位付きで表示し、全文を比べるボタンで呼び出しが走る', () => {
-    const open = vi.fn();
-    const { container } = render(<DetailBand job={job} billing={[bill('2026-09-08', '2026-10-05', 30000)]} onOpenFullCompare={open} />);
+  it('数字を単位付きで表示する', () => {
+    const { container } = render(<DetailBand job={job} billing={[bill('2026-09-08', '2026-10-05', 30000)]} />);
     expect(screen.getByTestId('band-recent').textContent).toBe('20件9/8〜10/5・前の4週は13件');
     expect(screen.getByText('応募（直近4週）')).toBeTruthy();
     expect(screen.getByText('応募1件の費用')).toBeTruthy();
@@ -86,14 +85,10 @@ describe('求人のページの上の帯の表示', () => {
     expect(screen.getByTestId('rail-last-billing').textContent).toMatch(/^最後の課金：(2026\/)?10\/5$/);
     expect(container.querySelector('[aria-label="数字の前提"]')).toBeNull();
     expect(screen.queryByRole('button', { name: 'この求人から新しいパターンを作る' })).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: '全文を比べる' }));
-    expect(open).toHaveBeenCalledTimes(1);
   });
-  it('常に使う 3 つを帯に並べ、本文の状態と会社・地域は押せない文字で出す', () => {
-    const listing = vi.fn();
-    render(<DetailBand job={{ ...job, company: '架空運輸株式会社' }} billing={undefined} onOpenFullCompare={() => undefined} onOpenListing={listing} reportHref="/app/job-copy/report?listing=1" bodyState="前の本文と同じ" />);
-    fireEvent.click(screen.getByRole('button', { name: '求人の内容' }));
-    expect(listing).toHaveBeenCalledTimes(1);
+  it('右のボタン（手直し・報告書・HubSpot）を帯に並べ、本文の状態と会社・地域は押せない文字で出す', () => {
+    render(<DetailBand job={{ ...job, company: '架空運輸株式会社' }} billing={undefined} actions={<button type="button">文面を手直しする</button>} reportHref="/app/job-copy/report?listing=1" bodyState="前の本文と同じ" />);
+    expect(screen.getByRole('button', { name: '文面を手直しする' })).toBeTruthy();
     const report = screen.getByRole('link', { name: '報告書（新しいタブで開きます）' });
     expect(report.getAttribute('target')).toBe('_blank');
     expect(report.textContent).toBe('↗ 報告書');
@@ -102,12 +97,11 @@ describe('求人のページの上の帯の表示', () => {
     expect(screen.getByTestId('band-place').textContent).toBe('架空運輸株式会社\u00a0・ 大分県大分市');
   });
   it('報告書の行き先が無い求人（HubSpot 以外）には報告書を出さない', () => {
-    render(<DetailBand job={job} billing={undefined} onOpenFullCompare={() => undefined} onOpenListing={() => undefined} />);
+    render(<DetailBand job={job} billing={undefined} />);
     expect(screen.queryByRole('link', { name: /報告書/ })).toBeNull();
-    expect(screen.getByRole('button', { name: '全文を比べる' })).toBeTruthy();
   });
   it('課金が不明なら「—」を出す', () => {
-    render(<DetailBand job={job} billing={undefined} onOpenFullCompare={() => undefined} />);
+    render(<DetailBand job={job} billing={undefined} />);
     expect(screen.getByTestId('band-per-application').textContent).toBe('—課金データなし');
     expect(screen.getByText('課金（直近4週）')).toBeTruthy();
     expect(screen.getByTestId('band-billing').textContent).toBe('—課金データなし');
@@ -127,7 +121,7 @@ describe('応募を読み込めなかったとき', () => {
     const heard = vi.fn();
     const listen = (event: Event) => { heard((event as CustomEvent<string>).detail); };
     window.addEventListener('jobcopy:retry-applicants', listen);
-    render(<DetailBand job={failed} billing={undefined} onOpenFullCompare={() => undefined} />);
+    render(<DetailBand job={failed} billing={undefined} />);
     expect(screen.getByRole('alert').textContent).toContain('応募を読み込めませんでした。');
     expect(screen.queryByText('応募を読み込み中です。')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'もう一度読み込む' }));

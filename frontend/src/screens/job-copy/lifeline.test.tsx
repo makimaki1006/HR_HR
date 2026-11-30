@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
 import { useState } from 'react';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { afterEach, describe, expect, it } from 'vitest';
 import type { CopyVersion, JobCopyRecord } from './data';
-import { LifelineChart, ListingOverview, ListingReasons } from './ListingOverview';
-import { buildLifeline, changeMarkerLabel, MIN_COLUMN_PX, weekIndex } from './lifelineModel';
+import { ListingOverview, ListingReasons } from './ListingOverview';
+import { buildLifeline, changeMarkerLabel, weekIndex } from './lifelineModel';
 import { applicationEvents, applicantText, buildListingEvents, statusTimeline } from './listingEventsModel';
 import type { BillingEntry } from './timelineModel';
 
@@ -98,17 +98,13 @@ describe('リクロジ求人の詳細', () => {
     ]);
   });
 
-  it('詳細にリクロジの応募集計と実績未取得の文言を表示し、HubSpotの応募数は保持する', () => {
-    render(<ListingOverview job={record} events={events} billing={[]} market={{ state: 'unset' }} selectedId={null} onSelect={() => undefined} onCompare={() => undefined} onOpenDrawer={() => undefined} />);
-    const lifeline = screen.getByTestId('lifeline');
-    expect(lifeline.querySelector('.lf-labels')?.textContent).toContain('応募数（リクロジの集計）');
-    // 媒体の実績が無い求人は、空の4行（課金・閲覧・クリック・媒体の集計）を1行にまとめる。
-    expect(screen.getByRole('row', { name: '課金・閲覧・クリック・応募数（リクロジの集計）' }).textContent).toBe('リクロジの実績はまだ取得していません');
-    for (const name of ['課金（週）', '閲覧数（表示回数）', 'クリック数', '応募数（リクロジの集計）']) expect(screen.queryByRole('row', { name })).toBeNull();
-    expect(lifeline.querySelectorAll('.lf-empty')).toHaveLength(1);
-    const applications = screen.getByRole('row', { name: '応募数（HubSpot に記録された応募日）' });
-    expect([...applications.querySelectorAll('.lf-cell')].slice(0, 4).map(cell => cell.textContent)).toEqual(['1', '0', '0', '2']);
-    expect(lifeline.textContent).not.toMatch(/Indeed|AirWork/);
+  it('詳細に HubSpot の応募数を週ごとに出し、媒体の集計の行は出さない', () => {
+    render(<ListingOverview job={record} events={events} billing={[]} market={{ state: 'unset' }} selectedId={null} onSelect={() => undefined} onCompare={() => undefined} onOpenDrawer={() => undefined} pane="trend" />);
+    fireEvent.click(screen.getByRole('button', { name: /すべての週/u }));
+    const weeks = screen.getByRole('table', { name: '週ごとの数字と出来事' });
+    const applications = ['6/15', '6/22', '6/29', '7/06'].map(label => [...weeks.querySelectorAll('tbody tr')].find(row => row.querySelector('th')?.textContent === label)?.querySelectorAll('td')[0]?.textContent);
+    expect(applications).toEqual(['1', '0', '0', '2']);
+    expect(document.body.textContent).not.toMatch(/Indeed|AirWork|媒体の集計/);
   });
 });
 
@@ -119,30 +115,30 @@ describe('画面', () => {
     return <ListingOverview job={record} events={events} billing={billing} market={{ state: 'unset' }} selectedId={selected} onSelect={setSelected} onCompare={() => undefined} onOpenDrawer={() => undefined} />;
   }
   const view = (record: JobCopyRecord = job) => render(<Harness record={record} />);
-  it('5つの行名があり、HubSpot の応募と Indeed の集計は別の行', () => {
+  it('週ごとの数字と出来事は 週・応募・課金・閲覧・クリック・出来事 の列で、表のグラフは4つの行と出来事の行', () => {
     view();
-    const lifeline = screen.getByTestId('lifeline');
-    for (const label of ['課金（週）', '閲覧数（表示回数）', 'クリック数', '応募数（HubSpot に記録された応募日）', '応募数（HRハッカー・Indeed の集計）']) expect(lifeline.textContent).toContain(label);
-    expect(screen.getByRole('row', { name: '課金（週）' }).textContent).toContain('¥0');
-    expect(MIN_COLUMN_PX).toBe(96);
+    fireEvent.click(screen.getByRole('tab', { name: '推移' }));
+    expect(within(screen.getByRole('table', { name: '週ごとの数字と出来事' })).getAllByRole('columnheader').map(cell => cell.textContent)).toEqual(['週', '応募', '課金', '閲覧', 'クリック', '出来事']);
+    fireEvent.click(screen.getByRole('button', { name: '表' }));
+    const heat = screen.getByRole('table', { name: '週ごとの応募・閲覧・クリック・課金' });
+    expect([...heat.querySelectorAll('tbody th')].map(cell => cell.textContent)).toEqual(['応募', '閲覧', 'クリック', '課金', '出来事']);
   });
-  it('応募の出来事を開くと、その人の応募理由が出る', () => {
+  it('応募者タブに、その人の応募理由が出る', () => {
     const reasons = { ...job, applicantReasons: { available: true, basis: 'b', fetchedAt: '2026-07-13T00:00:00Z', totalApplicants: 3, totalSourceValues: 0, sourceCounts: {}, missing: 0, blank: 0, truncated: false, selections: [], optionLabels: 'read' as const,
       items: [{ id: 'r1', applicant: 'a1', text: '家から近いので応募しました', sourceProperty: 'ouboriyuu_hiaringu', applicationDate: '2026-06-16', collectedAt: null, versionId: null }] } };
     view(reasons);
-    fireEvent.click(screen.getByRole('button', { name: /すべて表示/u }));
-    fireEvent.click(screen.getByRole('button', { name: /応 6\/16/u }));
-    expect(screen.getByText('家から近いので応募しました')).toBeTruthy();
-    expect(screen.getByTestId('lifeline-selected').style.left).toBe('0px');
+    fireEvent.click(screen.getByRole('tab', { name: /^応募者/ }));
+    expect(screen.getAllByText('家から近いので応募しました').length).toBeGreaterThan(0);
   });
   it('応募理由が無い求人は「応募理由の記録はまだありません」', () => {
     render(<ListingReasons job={{ ...job, applicantReasons: undefined }} />);
     expect(screen.getByRole('status').textContent).toBe('応募理由の記録はまだありません。');
   });
-  it('AirWork で実績が無ければ「課金データなし」', () => {
-    const aw = { ...job, media: 'AirWork', hrhPerformance: undefined };
-    view(aw);
-    expect(screen.getAllByText('課金データなし').length).toBeGreaterThan(0);
+  it('AirWork で実績が無ければ、閲覧・クリックの列は「—」', () => {
+    view({ ...job, media: 'AirWork', hrhPerformance: undefined });
+    fireEvent.click(screen.getByRole('tab', { name: '推移' }));
+    const rows = [...screen.getByRole('table', { name: '週ごとの数字と出来事' }).querySelectorAll('tbody tr')];
+    expect(rows.every(row => row.querySelectorAll('td')[2]?.textContent === '—' && row.querySelectorAll('td')[3]?.textContent === '—')).toBe(true);
   });
 });
 
@@ -182,22 +178,5 @@ describe('ライフラインの変更印', () => {
     expect(record?.date).toBe('2026-07-02');
     const result = required(buildLifeline(job, events, billing, new Date('2026-07-13T00:00:00Z')));
     expect(result.weeks.flatMap(week => week.changes.map(event => [event.date, event.kind]))).toEqual([['2026-07-08', 'image']]);
-  });
-  it('単独の印はその出来事、まとめた印は最新の出来事のIDをonSelectに渡す。全件の日付と内容がある', () => {
-    const onSelect = vi.fn();
-    render(<LifelineChart lifeline={model} job={changedJob} selectedWeek={null} onSelect={onSelect} />);
-    const single = screen.getByRole('button', { name: /2026-06-21 給与を変更/u });
-    // 番号は出来事の一覧と同じ（6/15 掲載開始1・課金2 のあと。6/16 の応募には番号を振らない）
-    expect(single.textContent).toBe('3給与変更');
-    expect(single.getAttribute('type')).toBe('button');
-    fireEvent.click(single);
-    expect(onSelect).toHaveBeenLastCalledWith(required(changes.find(event => event.versionId === 'salary')).id);
-    const group = screen.getByRole('button', { name: /2026-06-22 画像を変更/u });
-    // 同じ週の画像4・本文6（間の5は 6/22 の課金の増額で、印には入れない）
-    expect(group.textContent).toBe('4・6変更×2');
-    expect(group.title).toContain('2026-06-23 給与と本文を変更');
-    expect(group.getAttribute('aria-label')).toContain('本文を変更（追加');
-    fireEvent.click(group);
-    expect(onSelect).toHaveBeenLastCalledWith(required(changes.find(event => event.versionId === 'body')).id);
   });
 });

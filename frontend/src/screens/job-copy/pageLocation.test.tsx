@@ -5,7 +5,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { crumbAction, dealBackTarget, originLabel, originMenuView, originOf, originView } from './origin';
 import { daysUntil, expiryText } from './DealHeading';
 import { OverdueBadge, overdueDays } from './NextTodo';
-import { ListingTasks } from './ListingTasks';
+import { ListingTaskButtons, ListingTaskPanels } from './ListingTasks';
 import type { ListingTask, ListingTaskOptions } from './ListingTasks';
 
 describe('来た元（?from=）', () => {
@@ -99,7 +99,7 @@ describe('この求人でやること', () => {
       rikurozi: { disabled: null, panel: <Generation onAbort={onAbort} /> },
       onAnalysis: () => undefined,
     };
-    return <ListingTasks options={options} hearingSummary="記録あり 0件 ／ 応募 3件" hearingPanel={<p>聞き取りの記録</p>} />;
+    return <><ListingTaskButtons options={options} /><ListingTaskPanels options={options} /></>;
   }
   const panel = (name: string) => { const element = document.querySelector<HTMLElement>(`.lt-panel[aria-label="${name}"]`); if (!element) throw new Error(name); return element; };
   it('札を閉じる・切り替えても、手直しの入力とリクロジ向けの案の生成は消えない', () => {
@@ -110,15 +110,13 @@ describe('この求人でやること', () => {
     fireEvent.click(screen.getByRole('button', { name: /文面を手直しする/ }));
     const input = screen.getByLabelText('見出し');
     fireEvent.change(input, { target: { value: '書きかけの見出し' } });
-    fireEvent.click(screen.getByRole('button', { name: /リクロジ向けの案を作る/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'リクロジ向けの案' }));
     expect(panel('リクロジ向けの案を作る').hidden).toBe(false);
     expect(panel('文面を手直しする').hidden).toBe(true);
     fireEvent.click(screen.getByRole('button', { name: 'リクロジ向けの案を作るを閉じる' }));
-    fireEvent.click(screen.getByRole('button', { name: /電話ヒアリングを見る/ }));
     fireEvent.click(screen.getByRole('button', { name: /文面を手直しする/ }));
     expect(screen.getByLabelText<HTMLInputElement>('見出し').value).toBe('書きかけの見出し');
     expect(onAbort).not.toHaveBeenCalled();
     expect(panel('文面を手直しする').hidden).toBe(false);
-    expect(panel('電話ヒアリングを見る').hidden).toBe(true);
   });
 });

@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { JobCopyScreen } from './JobCopyScreen';
 import { JobCopyHome } from './JobCopyHome';
@@ -42,7 +42,7 @@ it('求人内容のポップアップを1回だけ積み、戻るで閉じて進
   render(<JobCopyScreen />);
   const start = window.location.href;
   const push = vi.spyOn(window.history, 'pushState');
-  fireEvent.click(screen.getByRole('button', { name: '求人の内容' }));
+  fireEvent.click(screen.getByRole('button', { name: '本文をすべて見る' }));
   const opened = window.location.href;
   expect(new URL(opened).searchParams.get('popup')).toBe('listing');
   expect(screen.getByRole('dialog')).toBeTruthy();
@@ -68,7 +68,7 @@ it('分析の開閉と機能タブを各1回積み、戻ると前のタブと閉
   render(<JobCopyScreen />);
   const start = window.location.href;
   const push = vi.spyOn(window.history, 'pushState');
-  fireEvent.click(within(screen.getByRole('region', { name: 'この求人でやること' })).getByRole('button', { name: /^くわしい分析を開く/ }));
+  fireEvent.click(screen.getByRole('button', { name: /^くわしい分析を開く/ }));
   const body = window.location.href;
   fireEvent.click(screen.getByRole('tab', { name: 'ほかの求人と比べる' }));
   const diff = window.location.href;

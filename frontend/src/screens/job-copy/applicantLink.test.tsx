@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { useState } from 'react';
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { cleanup, render, screen, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ListingOverview } from './ListingOverview';
 import type { ListingTask } from './ListingTasks';
@@ -14,41 +14,33 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 const demo = (): JobCopyRecord => { const job = jobs[0]; if (!job) throw new Error('fixture'); return job; };
 function Overview({ job = demo() }: { job?: JobCopyRecord }) {
   const [selectedId, onSelect] = useState<string | null>(null);
-  // 電話ヒアリングは「この求人でやること」の札から開く（画面と同じく札の状態を持つ）。
   const [task, setTask] = useState<ListingTask | null>(null);
-  return <ListingOverview job={job} events={buildListingEvents(job, [])} billing={[]} market={{ state: 'unset' }} selectedId={selectedId} onSelect={onSelect} onCompare={() => undefined} onOpenDrawer={() => undefined}
+  return <ListingOverview job={job} events={buildListingEvents(job, [])} billing={[]} market={{ state: 'unset' }} selectedId={selectedId} onSelect={onSelect} onCompare={() => undefined} onOpenDrawer={() => undefined} pane="applicants"
     tasks={{ active: task, onChange: setTask, edit: { disabled: null, onOpen: () => undefined, panel: null }, rikurozi: { disabled: null, panel: null }, onAnalysis: () => undefined }} />;
 }
-it('同じ応募に属性・応募理由・電話ヒアリング・メモを表示し、カードと往復できる', () => {
-  const { container } = render(<Overview />);
-  const event = container.querySelector<HTMLElement>(`#application-${'8'.repeat(64)}`);
-  if (!event) throw new Error('event');
-  fireEvent.click(within(event).getByRole('button'));
-  expect(event.textContent).toContain('女性 ・ 38 ・ 大分県大分市');
-  expect(event.textContent).toContain('通勤に片道1時間かかるため');
-  expect(event.textContent).toContain('勤務条件の優先順位：通勤時間、休日、給与の順で希望');
-  expect(event.textContent).toContain('【架電】土日休みと、見学できる日程を確認したい。');
-  fireEvent.click(within(event).getByRole('button', { name: '電話ヒアリングのこの応募へ' }));
-  // 電話ヒアリングの札が開き、札の中では畳む見出しを付けずにそのまま出す
-  expect(container.querySelector<HTMLElement>('.lt-panel[aria-label="電話ヒアリングを見る"]')?.hidden).toBe(false);
-  expect(container.querySelector('.lt-panel details.ph-section')).toBeNull();
-  const card = container.querySelector<HTMLElement>(`#hearing-${'8'.repeat(64)}`);
-  if (!card) throw new Error('card');
-  expect(card.textContent).toContain('応募者：38・女性・大分県大分市');
-  fireEvent.click(within(event).getByRole('button', { name: /応募.*女性/u }));
-  expect(event.classList.contains('lo-open')).toBe(false);
-  fireEvent.click(within(card).getByRole('button', { name: 'タイムラインのこの応募へ' }));
-  expect(event.classList.contains('lo-open')).toBe(true);
+it('応募者タブの一覧に、属性・応募理由・電話ヒアリングの有無を一緒に表示する', () => {
+  render(<Overview />);
+  const table = screen.getByRole('table', { name: '応募の一覧' });
+  const row = [...table.querySelectorAll('tbody tr')].find(item => item.textContent.includes('38'));
+  if (!row) throw new Error('row');
+  expect(row.textContent).toContain('女性・38');
+  expect(row.textContent).toContain('大分県大分市');
+  expect(row.textContent).toContain('通勤に片道1時間かかるため');
+  expect(row.querySelectorAll('td')[4]?.textContent).toBe('あり');
+  // 電話ヒアリングの記録は畳んで下にある
+  const record = document.querySelector<HTMLElement>('details.lo-hearing');
+  expect(record?.textContent).toContain('応募者：38・女性・大分県大分市');
+  expect(record?.textContent).toContain('【架電】土日休みと、見学できる日程を確認したい。');
 });
-it('記録がすべて空の応募だけ、記録がないと表示する', () => {
+it('記録がすべて空の応募は、応募理由「記録なし」・電話ヒアリング「なし」と表示する', () => {
   const job = demo();
   const row = job.applicationRows?.[1];
   if (!row) throw new Error('row');
-  const { container } = render(<Overview job={{ ...job, applicantReasons: undefined }} />);
-  const event = container.querySelector<HTMLElement>(`#application-${row.key}`);
-  if (!event) throw new Error('event');
-  fireEvent.click(within(event).getByRole('button'));
-  expect(within(event).getByText('この応募には、応募理由や電話で聞いた内容の記録がありません')).toBeTruthy();
+  render(<Overview job={{ ...job, applicantReasons: undefined }} />);
+  const table = screen.getByRole('table', { name: '応募の一覧' });
+  const cells = [...table.querySelectorAll('tbody tr')].map(item => [...item.querySelectorAll('td')].map(cell => cell.textContent));
+  const hit = cells.find(item => item[0] === `${String(Number(row.date?.slice(5, 7)))}/${row.date?.slice(8, 10) ?? ''}` && item[1] === [row.gender, row.age].filter(Boolean).join('・'));
+  expect(hit?.[3]).toBe('記録なし');
 });
 it('集計表の電話項目・架電メモを具体値で示し、電話の文も分類する', () => {
   render(<Overview />);
