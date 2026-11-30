@@ -101,20 +101,18 @@ export function NextTodoDialog({ dealId, hasPlan = false, onClose, onSaved }: { 
   </dialog>;
 }
 
-export function DealNextTodo({ dealId, onSaved }: { dealId: string; onSaved: () => void }) {
-  const [data, setData] = useState<WorkspaceResponse | null>(null);
-  const [props, setProps] = useState<{ value: string; label: string }[]>([]);
+/** 案件全体のタグ（接触が空いている等）を読む。案件の見出しに出す。予定を保存したときは読み直す。 */
+export function DealTags({ dealId }: { dealId: string }) {
   const [reasons, setReasons] = useState<TodoReason[]>([]);
   const [state, setState] = useState('preparing');
-  const [error, setError] = useState('');
   const [revision, setRevision] = useState(0);
-  const refresh = useCallback(() => { onSaved(); setRevision(n => n + 1); }, [onSaved]);
+  useEffect(() => {
+    const onSaved = () => { setRevision(n => n + 1); };
+    window.addEventListener('job-copy-plan-saved', onSaved);
+    return () => { window.removeEventListener('job-copy-plan-saved', onSaved); };
+  }, []);
   useEffect(() => {
     const ctl = new AbortController();
-    void apiGet<WorkspaceResponse>(`/api/crm/workspace/deals/${encodeURIComponent(dealId)}?deal_props=${FIELDS.join(',')}&fresh=1`, { signal: ctl.signal }).then(r => {
-      if (!ctl.signal.aborted) { if (r.ok && Object.hasOwn(r.data, 'selected') && !r.data.partial.some(p => p.part === 'selected_properties')) setData(r.data); else setError('予定を取得できませんでした。'); }
-    });
-    void contractWriteApi.editSchema(dealId, ctl.signal).then(r => { if (r.ok && !ctl.signal.aborted) setProps((Array.isArray(r.data.editable) ? r.data.editable : []).find(p => p.name === 'actionnaiyou')?.options ?? []); });
     const wait = backoff(2000);
     const poll = async () => {
       const r = await apiGet<{ status: string; reasons?: TodoReason[]; refresh_failed?: boolean; refreshing?: boolean }>(`/api/job-copy/deals/${encodeURIComponent(dealId)}/todo`, { signal: ctl.signal });
@@ -124,6 +122,23 @@ export function DealNextTodo({ dealId, onSaved }: { dealId: string; onSaved: () 
     void poll();
     return () => { ctl.abort(); };
   }, [dealId, revision]);
+  return <div className="nt-deal-tags" aria-label="この案件のタグ"><ReasonChips reasons={reasons} />{state === 'preparing' ? <span role="status" className="nt-note">タグを集計しています…</span> : state === 'failed' ? <span role="alert">タグを取得できませんでした。</span> : state === 'stale' ? <span role="status" className="nt-note">前回取得したタグを表示しています。</span> : !reasons.length && <span className="nt-note">今、この案件に付いているタグはありません。</span>}</div>;
+}
+
+export function DealNextTodo({ dealId, onSaved }: { dealId: string; onSaved: () => void }) {
+  const [data, setData] = useState<WorkspaceResponse | null>(null);
+  const [props, setProps] = useState<{ value: string; label: string }[]>([]);
+  const [error, setError] = useState('');
+  const [revision, setRevision] = useState(0);
+  const refresh = useCallback(() => { onSaved(); setRevision(n => n + 1); }, [onSaved]);
+  useEffect(() => {
+    const ctl = new AbortController();
+    void apiGet<WorkspaceResponse>(`/api/crm/workspace/deals/${encodeURIComponent(dealId)}?deal_props=${FIELDS.join(',')}&fresh=1`, { signal: ctl.signal }).then(r => {
+      if (!ctl.signal.aborted) { if (r.ok && Object.hasOwn(r.data, 'selected') && !r.data.partial.some(p => p.part === 'selected_properties')) setData(r.data); else setError('予定を取得できませんでした。'); }
+    });
+    void contractWriteApi.editSchema(dealId, ctl.signal).then(r => { if (r.ok && !ctl.signal.aborted) setProps((Array.isArray(r.data.editable) ? r.data.editable : []).find(p => p.name === 'actionnaiyou')?.options ?? []); });
+    return () => { ctl.abort(); };
+  }, [dealId, revision]);
   const values = data?.selected.deal;
-  return <section className="dc-root nt-deal" aria-label="次の予定"><h2>次の予定</h2>{error && <p role="alert">{error}</p>}{data ? <p>{formatDateJst(values?.actionyotei ?? null, '予定なし')} ・ {props.find(o => o.value === values?.actionnaiyou)?.label ?? (values?.actionnaiyou && !props.length ? '内容を読み込んでいます…' : '内容未登録')}<OverdueBadge due={values?.actionyotei ?? null} /></p> : !error && <p role="status" className="nt-note">次の予定を読み込んでいます…</p>}<NextTodoButton dealId={dealId} hasPlan={!!values?.actionyotei} onSaved={refresh} /><h3>タグ</h3><ReasonChips reasons={reasons} />{state === 'preparing' ? <p role="status" className="nt-note">タグを集計しています…</p> : state === 'failed' ? <p role="alert">タグを取得できませんでした。</p> : state === 'stale' ? <p role="status" className="nt-note">前回取得したタグを表示しています。</p> : !reasons.length && <p className="nt-note">今、この案件に付いているタグはありません。</p>}</section>;
+  return <section className="dc-root nt-deal" aria-label="次の予定"><h2>次の予定</h2>{error && <p role="alert">{error}</p>}{data ? <dl className="nt-plan"><div><dt>日付</dt><dd>{formatDateJst(values?.actionyotei ?? null, '予定なし')}<OverdueBadge due={values?.actionyotei ?? null} /></dd></div><div><dt>内容</dt><dd>{props.find(o => o.value === values?.actionnaiyou)?.label ?? (values?.actionnaiyou && !props.length ? '内容を読み込んでいます…' : '内容未登録')}</dd></div></dl> : !error && <p role="status" className="nt-note">次の予定を読み込んでいます…</p>}<NextTodoButton dealId={dealId} hasPlan={!!values?.actionyotei} onSaved={refresh} /></section>;
 }

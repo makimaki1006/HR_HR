@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { defaultTodoDate, DealNextTodo, NextTodoDialog, todoRequest, validTodoDate } from './NextTodo';
+import { defaultTodoDate, DealTags, NextTodoDialog, todoRequest, validTodoDate } from './NextTodo';
 import { buildPatchBody } from '../crm/writeModel';
 import { contractDetail, contractSchema } from './dealContract.testFixtures';
 
@@ -77,7 +77,7 @@ it('案件のタグも取得が終われば定期通信を止める', async () =
   vi.useFakeTimers();
   try {
     const mock = api('saved');
-    render(<DealNextTodo dealId="901" onSaved={vi.fn()} />);
+    render(<DealTags dealId="901" />);
     await act(async () => { await Promise.resolve(); await Promise.resolve(); });
     const reads = () => mock.fetcher.mock.calls.filter(([url]) => url.endsWith('/todo')).length;
     expect(reads()).toBe(1);

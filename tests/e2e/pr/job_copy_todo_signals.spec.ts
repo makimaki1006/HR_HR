@@ -72,8 +72,8 @@ test('要対応の理由をまとめ、予定をvalueで保存し、ホームと
   await expect(page.getByRole('button', { name: /期限切れ/ }).locator('.jh-count')).toHaveText('0件');
   await list.getByRole('button', { name: '合成案件106' }).click();
   const next = page.getByRole('region', { name: '次の予定' });
-  await expect(next).toContainText('2026/10/23 ・ 応募状況を確認する');
-  await expect(next.locator('.nt-reason')).toHaveText(reasons.map(r => r.text));
+  await expect(next).toContainText('2026/10/23'); await expect(next).toContainText('応募状況を確認する');
+  await expect(page.locator('#job-details .nt-deal-tags .nt-reason')).toHaveText(reasons.map(r => r.text));
   await expect(page.getByRole('region', { name: '契約・成果', exact: true }).getByText('¥240,000', { exact: true })).toBeVisible();
   // ステージは文字で出し、「ステージを変える…」を押したときだけ選ぶ欄を開く
   const contract = page.getByRole('region', { name: '契約・成果', exact: true });
