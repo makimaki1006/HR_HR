@@ -263,7 +263,8 @@ dialog.lo-drawer::backdrop { background: rgb(15 23 42 / 35%); }
 .jc-listing-gist-items dt { font-size: 13px; }
 .jc-listing-gist-items dd { font-size: 19px; font-weight: 700; margin-top: 2px; -webkit-line-clamp: 3; }
 .jc-listing-gist-body { display: block; border-left: 4px solid #dde3ea; padding: 6px 16px; max-width: 760px; }
-.jc-listing-gist-actions { display: flex; gap: 10px; margin: 14px 0 0; }
+.jc-listing-gist-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.jc-listing-gist-actions { display: flex; gap: 10px; margin: 0; }
 .lt-head { display: flex; align-items: center; gap: 12px; }
 .lt-head > :first-child { margin: 0; }
 .lt-head .sf-group { margin-left: auto; }
@@ -290,3 +291,8 @@ dialog.lo-drawer::backdrop { background: rgb(15 23 42 / 35%); }
 .lo-applicants .lo-detail-row td { background: #f7f9fb; padding: 12px 16px; }
 .lo-applicants .lo-open-row td { background: #f1f7f9; }
 .lt-outside { margin-top: 10px; }
+@media (max-width: 800px) {
+  .jc-detail .jc-band-top { flex-wrap: wrap; }
+  .jc-detail .jc-band-actions { flex: 1 1 100%; max-width: 100%; margin-left: 0; align-items: flex-start; }
+  .jc-detail .jc-band-buttons { justify-content: flex-start; }
+}

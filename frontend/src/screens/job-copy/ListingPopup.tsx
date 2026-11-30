@@ -120,11 +120,11 @@ export function ListingGist({ job, version, onOpenListing, onCompare }: { job: J
   const items = ([['給与', model.salary], ['勤務時間', value('勤務時間')], ['休日・休暇', value('休日・休暇', '休日休暇')], ['勤務地', model.location]] as [string, string][])
     .filter(([, text]) => text !== '取得できていません');
   return <div className="jc-listing-gist" aria-label="求人の要点" data-testid="listing-gist">
-    <h2>求人の要点{version && <small>{version.label}</small>}</h2>
+    <div className="jc-listing-gist-head"><h2>求人の要点{version && <small>{version.label}</small>}</h2>
+      <p className="jc-listing-gist-actions"><button type="button" className="jc-button" onClick={onOpenListing}>本文をすべて見る</button><button type="button" className="jc-button" onClick={onCompare}>前の本文と比べる</button></p></div>
     {catchCopy && <p className="jc-listing-gist-catch">{catchCopy}</p>}
     {items.length > 0 && <dl className="jc-listing-gist-items">{items.map(([label, text]) => <div key={label}><dt>{label}</dt><dd>{text || '記載なし'}</dd></div>)}</dl>}
     {!model.bodyAvailable && <p className="jc-notice" role="status">本文を取得できていません。</p>}
     {body && <><h2 className="jc-listing-gist-sub">本文<small>先頭だけ</small></h2><p className="jc-listing-gist-body">{body.length > HEAD ? `${body.slice(0, HEAD)}…` : body}</p></>}
-    <p className="jc-listing-gist-actions"><button type="button" className="jc-button" onClick={onOpenListing}>本文をすべて見る</button><button type="button" className="jc-button" onClick={onCompare}>前の本文と比べる</button></p>
   </div>;
 }

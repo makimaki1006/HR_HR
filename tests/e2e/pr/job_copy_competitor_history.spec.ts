@@ -61,6 +61,7 @@ test('競合調査を求人に記録すると、案件管理の「競合の推�
 
   // 1. 案件管理の求人のページ: まだ記録が無い。入口は求人の番号と地域を付けた競合調査の URL。
   await page.goto('/app/job-copy?listing=30');
+  await page.getByRole('tab', { name: '市場', exact: true }).click();
   const card = page.getByTestId('competitor-history');
   await expect(card.getByRole('status')).toHaveText('まだ競合調査の記録はありません');
   const entry = card.getByRole('link', { name: /この求人で競合調査をする/ });
@@ -92,11 +93,13 @@ test('競合調査を求人に記録すると、案件管理の「競合の推�
   // 4. 案件管理に戻ると、その月の行に件数・給与の中央値（下限）・自社の給与が出る。
   //    CSV は月給 25〜30 万円と 35〜40 万円の 2 件なので、下限の中央値は 30 万円。
   await page.goto('/app/job-copy?listing=30');
+  await page.getByRole('tab', { name: '市場', exact: true }).click();
   const row = page.getByTestId(`competitor-row-${jstNow().slice(0, 7)}`);
   await expect(row.locator('th,td')).toHaveText([monthJa, '2件', '30万円（2件から）', '28万円', /.*/, '最初の記録']);
   await expect(page.getByTestId('competitor-history')).not.toContainText('まだ競合調査の記録はありません');
   // 出来事にも「競合調査」が出て、開くとその月の記録が見える。
-  await page.getByRole('button', { name: /競合調査.*競合 2件・給与の中央値（下限） 30万円/ }).click();
+  await page.getByRole('tab', { name: '推移', exact: true }).click();
+  await page.getByRole('button', { name: /競合調査/ }).click();
   await expect(page.getByTestId('competitor-month')).toContainText('中央値 30万円（2件から） ／ 平均 30万円');
   await expect(page.getByTestId('competitor-month')).toContainText('地域：大阪府');
 });

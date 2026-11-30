@@ -63,6 +63,7 @@ async function open(page: Page, capturedAt = defaultCapturedAt, options: { serie
   // 職種の指定は「市場の今」の欄から行う（横画面が開いている間は操作できないので閉じる）
   await closeOtherAnalysis(page);
   // 職種が未指定の「市場の今」は1行に畳まれているので、開いてから指定する。
+  await page.getByRole('tab', { name: '市場', exact: true }).click();
   await page.getByTestId('market-collapsed').locator('summary').click();
   await page.getByRole('button', { name: '職種を指定する', exact: true }).click();
   const drawer = page.getByRole('dialog', { name: '市場と比べる職種を指定する' });
@@ -75,7 +76,11 @@ async function open(page: Page, capturedAt = defaultCapturedAt, options: { serie
   await expect(timeline.getByRole('button', { name: '市場データを再読み込み', exact: true })).toBeVisible();
   designating = false;
   await timeline.getByRole('button', { name: '市場データを再読み込み', exact: true }).click();
-  if (!options.keepOpen) await closeOtherAnalysis(page);
+  if (!options.keepOpen) {
+    await closeOtherAnalysis(page);
+    // 市場のタブで職種を指定したので、はじめの求人の内容のタブに戻す。
+    await page.getByRole('tab', { name: '求人の内容', exact: true }).click();
+  }
   return calls;
 }
 
@@ -185,7 +190,8 @@ test.describe('案件管理のタイムライン', () => {
     await expect(timeline).toContainText('市場と比べる職種が未指定です');
     await closeOtherAnalysis(page);
     // 職種が未指定の「市場の今」は1行に畳まれているので、開いてから指定する。
-    await page.getByTestId('market-collapsed').locator('summary').click();
+    await page.getByRole('tab', { name: '市場', exact: true }).click();
+  await page.getByTestId('market-collapsed').locator('summary').click();
     await page.getByRole('button', { name: '職種を指定する', exact: true }).click();
     const drawer = page.getByRole('dialog', { name: '市場と比べる職種を指定する' });
     await drawer.getByLabel('配送ドライバー', { exact: true }).check();
@@ -196,6 +202,7 @@ test.describe('案件管理のタイムライン', () => {
     await expect(timeline.getByText('市場と比べる職種：配送ドライバー（人が指定）', { exact: true })).toBeVisible();
     await expect(timeline.getByText('勤務地から大分県を自動で選びました', { exact: true })).toBeVisible();
     await closeOtherAnalysis(page);
+    await page.getByRole('tab', { name: '求人の内容', exact: true }).click();
     // 主作業の外: データ取込は閉じていて、逆検索は押すまで出ない。旧来の操作バーも無い。
     await expect(page.locator('.jc-data-import')).toBeHidden();
     await expect(page.locator('.jc-reverse-search')).toHaveCount(0);
@@ -517,7 +524,7 @@ test('応募者のタブに属性と応募理由と電話ヒアリングが同�
   await expect(row).toContainText('女性・38');
   await expect(row).toContainText('大分県大分市');
   await expect(row).toContainText('通勤に片道1時間かかるため');
-  await expect(row.locator('td').nth(4)).toHaveText('あり');
+  await expect(row.locator('td').nth(5)).toHaveText('あり');
   if (process.env.APPLICANT_EVENT_SCREENSHOT) await page.screenshot({ path: process.env.APPLICANT_EVENT_SCREENSHOT });
   await page.locator('details.lo-hearing summary').click();
   const card = page.locator(`[id="hearing-${'8'.repeat(64)}"]`);
