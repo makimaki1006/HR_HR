@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { CompanySummary } from './CompanySummary';
 import { DealSummary } from './DealSummary';
@@ -35,6 +35,7 @@ it('事業所: 求人は 1 回だけ数える (10 + 90 + 4 = 104件)、案件ご
   mockApi();
   render(<CompanySummary company={{ id: 'c', name: '会社' }} billingByJob={{}} onOpenListing={vi.fn()} />);
   const band = await screen.findByRole('group', { name: '事業所の合計' });
+  fireEvent.click(await screen.findByRole('tab', { name: '求人' }));
   await waitFor(() => { expect(band.textContent).toContain('104件'); });
   expect(band.textContent).toContain('求人 3 件 ・ 案件 2 件');
   expect(band.textContent).toContain('課金データのない求人 1件（AirWork）は含みません');

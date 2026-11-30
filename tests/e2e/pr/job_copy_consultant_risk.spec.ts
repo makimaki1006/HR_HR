@@ -62,28 +62,28 @@ test('危ない案件・詳細・次の予定・担当切替・URLの往復', as
   await page.reload(); await expect(page.getByRole('combobox', { name: '担当者', exact: true })).toHaveValue('架空の担当B');
   await expect(fresh).toContainText('架空の採用支援B');
   if (dir) await page.screenshot({ path: `${dir}/risk-owner.png`, fullPage: false });
-  await page.getByRole('navigation', { name: '案件管理のメニュー' }).getByRole('button', { name: '案件', exact: true }).click();
+  await page.getByRole('navigation', { name: '案件管理のメニュー' }).getByRole('button', { name: '案件一覧', exact: true }).click();
   await expect(page).toHaveURL(/owner=22/); await expect(page).toHaveURL(/view=deals/);
   await page.goBack(); await expect(fresh).toContainText('架空の採用支援B');
   await expect(page.getByRole('combobox', { name: '担当の種類' })).toHaveValue('consultant');
 });
 
-// 危ない案件から開いた案件のページは、「← 危ない案件に戻る」で危ない案件に戻る。
-test('危ない案件から開いた案件のページから、危ない案件に戻る', async ({ page }) => {
+// 危ない案件から開いた案件のページは、「← アラート案件に戻る」でアラート案件に戻る。
+test('危ない案件から開いた案件のページから、アラート案件に戻る', async ({ page }) => {
   await page.route('**/api/job-copy/consultant-scope?*', route => route.fulfill({ json: { ...scopeFixture, owner: new URL(route.request().url()).searchParams.get('owner') ?? '11' } }));
   await page.route('**/api/job-copy/consultant-risk?*', route => route.fulfill({ json: riskFixture }));
   await page.route('**/api/job-copy/listings?*', route => route.fulfill({ json: { status: 'ready', total: 0, next_offset: null, listings: [], deals: [], titles: [] } }));
   await login(page);
   await page.goto('/app/job-copy?deal=101&from=risk&owner=11&owner_field=consultant');
   const menu = page.getByRole('navigation', { name: '案件管理のメニュー' });
-  await expect(menu.getByRole('button', { name: '危ない案件', exact: true })).toHaveAttribute('aria-current', 'page');
-  await page.getByRole('button', { name: '危ない案件に戻る', exact: true }).click();
+  await expect(menu.getByRole('button', { name: 'アラート案件', exact: true })).toHaveAttribute('aria-current', 'page');
+  await page.getByRole('button', { name: 'アラート案件に戻る', exact: true }).click();
   await expect(page).toHaveURL(/view=risk/);
   const params = new URL(page.url()).searchParams;
   expect(params.has('deal')).toBe(false); expect(params.has('from')).toBe(false);
   expect(params.get('owner')).toBe('11');
   await expect(page.getByRole('link', { name: riskRow.name, exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: '危ない案件に戻る', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'アラート案件に戻る', exact: true })).toHaveCount(0);
 });
 
 // 共通メニューのホームは、固定一覧・求人の選択状態も解除する。
@@ -95,8 +95,8 @@ test('固定一覧・求人詳細からホームへ戻り、担当を保つ', as
   await login(page);
   for (const query of ['source=fixed&data=actual', 'listing=501']) {
     await page.goto(`/app/job-copy?${query}&owner=22&owner_field=consultant`);
-    await page.getByRole('navigation', { name: '案件管理のメニュー' }).getByRole('button', { name: '今日', exact: true }).click();
-    await expect(page.getByRole('heading', { level: 1, name: /^今日 — / })).toHaveText('今日 — 合成担当B（退職）さんの担当分');
+    await page.getByRole('navigation', { name: '案件管理のメニュー' }).getByRole('button', { name: 'サマリー', exact: true }).click();
+    await expect(page.getByRole('heading', { level: 1, name: /^サマリー — / })).toHaveText('サマリー — 合成担当B（退職）さんの担当分');
     await expect(page.getByRole('combobox', { name: '担当者', exact: true })).toHaveValue('合成担当B（退職）');
     expect(new URL(page.url()).searchParams.has('listing')).toBe(false);
     expect(new URL(page.url()).searchParams.has('source')).toBe(false);

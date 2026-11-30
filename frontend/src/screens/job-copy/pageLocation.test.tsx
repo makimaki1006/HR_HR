@@ -15,7 +15,7 @@ describe('来た元（?from=）', () => {
     expect(originOf('?deal=1&from=houjin')).toBe('houjin');
     expect(originOf('?deal=1&from=unknown')).toBeNull();
     expect(originOf('?deal=1')).toBeNull();
-    expect(originLabel('houjin')).toBe('顧客の一覧');
+    expect(originLabel('houjin')).toBe('法人管理');
     expect(originLabel('deals')).toBe('案件一覧');
   });
   it('メニューの選択は今日なら null、ほかは同じ view', () => {
@@ -29,9 +29,9 @@ describe('来た元（?from=）', () => {
   });
   it('戻るリンクは 求人 → 来た元 → 顧客のページ → 案件管理 の順で決める', () => {
     expect(dealBackTarget({ listingReady: true, origin: 'risk', hasCompany: true })).toEqual({ kind: 'listing', label: '求人に戻る' });
-    expect(dealBackTarget({ listingReady: false, origin: 'risk', hasCompany: true })).toEqual({ kind: 'origin', label: '危ない案件に戻る' });
-    expect(dealBackTarget({ listingReady: false, origin: 'houjin', hasCompany: false })).toEqual({ kind: 'origin', label: '顧客の一覧に戻る' });
-    expect(dealBackTarget({ listingReady: false, origin: 'today', hasCompany: false })).toEqual({ kind: 'origin', label: '今日に戻る' });
+    expect(dealBackTarget({ listingReady: false, origin: 'risk', hasCompany: true })).toEqual({ kind: 'origin', label: 'アラート案件に戻る' });
+    expect(dealBackTarget({ listingReady: false, origin: 'houjin', hasCompany: false })).toEqual({ kind: 'origin', label: '法人管理に戻る' });
+    expect(dealBackTarget({ listingReady: false, origin: 'today', hasCompany: false })).toEqual({ kind: 'origin', label: 'サマリーに戻る' });
     expect(dealBackTarget({ listingReady: false, origin: null, hasCompany: true })).toEqual({ kind: 'company', label: '顧客のページに戻る' });
     expect(dealBackTarget({ listingReady: false, origin: null, hasCompany: false })).toEqual({ kind: 'home', label: '案件管理に戻る' });
   });

@@ -1333,6 +1333,53 @@ fn scoped_index(
     Arc::new(scoped)
 }
 
+/// 選んだ担当（取引のコンサル担当など）の取引に結び付く求人票の番号。絞らないときは None。
+/// 求人一覧の絞り込みと同じ定義（取引の担当 × 求人→取引の結び付き）を使う。
+pub(super) enum ListingScope {
+    Ready(Option<(BTreeSet<String>, Option<String>)>),
+    Preparing,
+}
+pub(super) async fn owner_listing_scope(
+    service: &JobReadService,
+    query: &owner_todo::OwnerQuery,
+    email: &str,
+) -> Result<ListingScope, ReadError> {
+    query.validate()?;
+    // 全員のときは索引も担当の情報も待たない。
+    if (query.owner.is_none() && query.owner_field.is_none())
+        || query.owner.as_deref() == Some("all")
+    {
+        return Ok(ListingScope::Ready(None));
+    }
+    let Some(index) = service.listing_index.state.read().await.snapshot.clone() else {
+        return Ok(ListingScope::Preparing);
+    };
+    let Some(snapshot) = owner_todo::view(service).await.snapshot else {
+        return Ok(ListingScope::Preparing);
+    };
+    let (owner, _) = snapshot.selection(query, email);
+    let Some(owner) = owner else {
+        return Ok(ListingScope::Ready(None));
+    };
+    let field = query.field();
+    let ids = index
+        .records
+        .iter()
+        .filter(|row| {
+            row.deal_ids
+                .iter()
+                .any(|id| snapshot.matches(id, field, Some(owner.as_str())))
+        })
+        .map(|row| row.id.clone())
+        .collect();
+    let name = snapshot
+        .owners
+        .iter()
+        .find(|o| o.id == owner)
+        .map(|o| o.name.clone());
+    Ok(ListingScope::Ready(Some((ids, name))))
+}
+
 pub(super) async fn read(
     State(state): State<Arc<AppState>>,
     Extension(access): Extension<Access>,

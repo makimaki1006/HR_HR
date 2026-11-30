@@ -3,14 +3,18 @@ import type { EChartsCoreOption } from 'echarts/core';
 import { EChart } from '../../components/EChart';
 import { mediaLabel, publicationLabel } from './hubspotListings';
 import type { DealSelection, HubSpotListing } from './hubspotListings';
-import { companyRollup, dealCutoff, dealEvents, dealTotals, eventSourceOf, eventWeekMarks, listingNumbers, markLabel, mediaCutoffs, occupationStatus, regionText, ROLLUP_RULES, shareOfDeal, shortYen, weeklySeries } from './dealSummaryModel';
+import { companyRollup, dealCutoff, dealEvents, dealTotals, eventSourceOf, cumulativeSeries, listingNumbers, mediaCutoffs, occupationStatus, regionText, ROLLUP_RULES, shareOfDeal, shortYen, weeklySeries } from './dealSummaryModel';
 import { dealGroup, loadCompanyDatas, loadDealData } from './dealSummaryLoad';
 import { DealNextTodo } from './NextTodo';
 import { DealContract } from './DealContract';
 import { DealFirstGoals } from './DealFirstGoals';
 import { clearCompanyDealsCache, loadCompanyDeals } from './companyDeals';
 import type { CompanyDeal } from './companyDeals';
-import { ChoiceSwitch, StatusFilter } from './StatusSwitch';
+import { StatusFilter } from './StatusSwitch';
+import { WeeklyApplications } from './DealWeekly';
+import { day as asDay, INTERACTION_LABEL, loadDealInteractions } from './dealInteractions';
+import type { DealInteraction, DealInteractionData } from './dealInteractions';
+import type { DealEvent } from './dealSummaryModel';
 import { InfoTip } from './InfoTip';
 import { formatDateJst } from './format';
 import { setCompanyScope } from './companyScope';
@@ -19,6 +23,7 @@ import type { DealData } from './dealSummaryLoad';
 import type { WorkspaceResponse } from '../../generated/WorkspaceResponse';
 import { formatDay, formatYen, jstDate, todayJst } from './timelineModel';
 import type { BillingEntry } from './timelineModel';
+import './ab-comparison.css';
 import './deal-summary.css';
 
 export type SummarySource = { status: 'loading'; /** 読み込み中に出す文（無ければ「○○のまとめを読み込んでいます…」） */ message?: string } | { status: 'error'; message: string } | { status: 'ready'; datas: DealData[]; notes?: string[] };
@@ -29,11 +34,10 @@ const PALETTE = ['#1f6f8b', '#c2571a', '#5b8c2a', '#8a4fa0', '#b8860b', '#2e8b7a
 const ENDED_GRAY = '#b4b4b4';
 /** 掲載を終えた求人の番号の印（白い数字が読める濃さ）。 */
 const ENDED_MARK = '#6b6b6b';
-/** グラフで、同じ週に複数の求人の出来事があるときの番号の色。 */
-const MULTI_MARK = '#1a1a1a';
 /** 求人ごとの出来事・応募を読む求人の数（案件ごとの先頭。dealSummaryLoad と同じ）。 */
 const EVENT_LISTING_LIMIT = 30;
 const EVENT_LIMIT = 10;
+const PARTS = [{ key: 'weekly', label: '週ごとの応募' }, { key: 'listings', label: '求人' }, { key: 'events', label: '出来事' }] as const;
 const yen = (value: number | null) => value === null ? '—' : formatYen(value);
 const count = (value: number | null) => value === null ? '—' : `${String(value)}件`;
 const indeedCell = (row: HubSpotListing) => row.indeed_title_state === 'set' && row.indeed_title?.trim() ? row.indeed_title.trim() : row.indeed_title_state === 'none' ? '市場と比べない' : <span className="ds-unset">未指定</span>;
@@ -84,7 +88,16 @@ export function DealSummary({ deal, billingByJob, onOpenListing, onOpenCompany, 
 }
 
 export function SummaryView({ scope, dealId, wide = false, dealInfo = null, source, billingByJob, onOpenListing, onOpenCompany, onRetry }: { /** 読み込みに失敗したとき「もう一度読み込む」で呼ぶ */ onRetry?: () => void; scope: 'deal' | 'company'; /** 案件の画面のときの案件 ID（職種の一括指定へのリンクに使う） */ dealId?: string; /** 今の案件の画面で、顧客の全求人を出しているとき */ wide?: boolean; /** 案件の画面で、この案件の契約状態（契約中かどうか）。分からなければ null */ dealInfo?: CompanyDeal | null; source: Source; billingByJob: Billing; onOpenListing: (row: HubSpotListing, opener?: HTMLElement) => void; onOpenCompany?: (company: { id: string; name: string }) => void }) {
-  const [colored, setColored] = useState(true);
+  const [part, setPart] = useState<'weekly' | 'listings' | 'events'>('weekly');
+  const [loaded, setLoaded] = useState<{ dealId: string; data: DealInteractionData | null } | null>(null);
+  const interactions = loaded && loaded.dealId === dealId ? loaded.data : null;
+  // 顧客とのやり取り（電話・メール・MTG）と契約期間は、案件の詳細を開いたときに 1 回だけ読む。
+  useEffect(() => {
+    if (scope !== 'deal' || !dealId) return undefined;
+    const controller = new AbortController();
+    void loadDealInteractions(dealId, controller.signal).then(data => { if (!controller.signal.aborted) setLoaded({ dealId, data }); });
+    return () => { controller.abort(); };
+  }, [scope, dealId]);
   const [showAllEvents, setShowAllEvents] = useState(false);
   const [status, setStatus] = useStatusFilter();
   const noun = scope === 'deal' ? '案件' : '事業所';
@@ -105,7 +118,7 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
     const changes: NonNullable<DealData['changes']> = Object.assign({}, ...source.datas.map(data => data.changes ?? {})) as NonNullable<DealData['changes']>;
     const totals = dealTotals(inputs, asOf, rollup.overlap);
     return {
-      inputs, totals, asOf, series: weeklySeries(inputs, asOf, rollup.overlap), titleOf, cutoffs: mediaCutoffs(inputs),
+      inputs, totals, overlap: rollup.overlap, asOf, series: weeklySeries(inputs, asOf, rollup.overlap), titleOf, cutoffs: mediaCutoffs(inputs),
       numbers: new Map(inputs.map(input => [input.id, listingNumbers(input, asOf)])),
       events: dealEvents(inputs, [...rows.values()].map(row => eventSourceOf(row, jstDate(bodyDates[row.id] ?? row.summary?.body_changed_at), changes[row.id], inputs.find(input => input.id === row.id)?.billing ?? [])), asOf, titleOf, formatYen, rollup.overlap, eventIds),
       eventsCapped: source.datas.some(data => data.rows.length > EVENT_LISTING_LIMIT),
@@ -124,29 +137,7 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
   const colorOf = (id: string) => { const index = inputs.findIndex(input => input.id === id); return inputs[index]?.ended ? ENDED_GRAY : PALETTE[index % PALETTE.length] ?? ENDED_GRAY; };
   /** 番号の印の色。掲載を終えた求人は、白い数字が読める濃い灰色。 */
   const eventColor = (id: string) => inputs.find(input => input.id === id)?.ended ? ENDED_MARK : colorOf(id);
-  const colorsRepeat = inputs.length > PALETTE.length;
   const labels = series.weeks.map(week => formatDay(week).slice(5));
-  const chartSeries = colored
-    ? series.perListing.flatMap(row => row.counts ? [{ type: 'bar' as const, stack: 'applications', name: model.titleOf(row.id), data: row.counts, itemStyle: { color: colorOf(row.id) } }] : [])
-    : [{ type: 'bar' as const, name: `${noun}の合計`, data: series.total, itemStyle: { color: '#1f6f8b' } }];
-  // 出来事の番号を、その週の縦線で出す（一覧と同じ番号・同じ色）。
-  const marks = eventWeekMarks(events, series.weeks);
-  const markColor = (ids: readonly string[]) => ids.length === 1 && ids[0] ? eventColor(ids[0]) : MULTI_MARK;
-  // 番号の線は応募の系列とは別の、値を持たない系列に付ける（どの求人の系列を隠しても消えない）。
-  const markSeries = marks.length ? [{
-    type: 'line' as const, name: '出来事の番号', data: series.weeks.map(() => null), silent: true, symbol: 'none', tooltip: { show: false },
-    markLine: { silent: true, symbol: 'none', animation: false, data: marks.map(mark => ({ xAxis: mark.index, lineStyle: { color: markColor(mark.listingIds), type: 'dashed', width: 1 }, label: { show: true, position: 'end', formatter: markLabel(mark.numbers), fontSize: 11, fontWeight: 'bold', color: markColor(mark.listingIds) } })) },
-  }] : [];
-  const markedSeries = [...chartSeries, ...markSeries];
-  const applicationOption: EChartsCoreOption = {
-    animation: false,
-    aria: { enabled: true, description: `${noun}の週ごとの応募件数${marks.length ? `。縦の点線の数字は下の「出来事」の番号` : ''}` },
-    grid: { left: 36, right: 8, top: marks.length ? 30 : 16, bottom: 24 },
-    tooltip: { trigger: 'axis', confine: true, axisPointer: { type: 'shadow' } },
-    xAxis: { type: 'category', data: labels, axisLabel: { fontSize: 10 } },
-    yAxis: { type: 'value', minInterval: 1, min: 0 },
-    series: markedSeries,
-  };
   const billingOption: EChartsCoreOption | null = series.billing ? {
     animation: false,
     aria: { enabled: true, description: '週ごとの課金の合計' },
@@ -189,6 +180,16 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
     </tr>;
   };
 
+  const colorsRepeat = inputs.length > PALETTE.length;
+  // 契約の開始・満了は、同じページの「契約・成果」と案件一覧が使う値（dealInfo）を先に使い、無いものだけ案件の詳細の値で補う。
+  const contract = { start: asDay(dealInfo?.contract_start) ?? interactions?.contract.start ?? null, end: asDay(dealInfo?.contract_end) ?? interactions?.contract.end ?? null };
+  const interactionsLoading = scope === 'deal' && !!dealId && loaded?.dealId !== dealId;
+  // 出来事：求人の変更と顧客とのやり取りを、日付の新しい順に 1 本にまとめる。
+  const merged: { date: string; event?: DealEvent; contact?: DealInteraction }[] = [
+    ...events.map(event => ({ date: event.date, event })),
+    ...(interactions?.items ?? []).map(contact => ({ date: contact.date, contact })),
+  ].sort((a, b) => b.date.localeCompare(a.date));
+  const eventLines = merged.map(item => ({ date: item.date, text: item.event ? item.event.text : item.contact ? `${INTERACTION_LABEL[item.contact.kind]}${item.contact.text ? ` ${item.contact.text}` : ''}` : '' })).reverse();
   return <section className="ds-root" aria-label={aria}>
     {scope === 'deal' && (dealInfo !== null || (model.company !== null && onOpenCompany !== undefined)) && <div className="ds-deal-facts">
       {dealInfo && <p className="ds-note ds-contract">案件の状態：<strong>{dealInfo.active ? '契約中' : '契約終了'}</strong>（{dealInfo.stage_label ?? 'ステージ不明'}）{dealInfo.current ? ' ・ この顧客の今の案件' : ' ・ 過去の案件'} ・ 作成 {formatDateJst(dealInfo.created_at, '—')}</p>}
@@ -213,53 +214,46 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
     {capped && <p className="ds-note">求人が多いため、先頭の50件までで集計しています。</p>}
     {source.notes?.map(note => <p className="ds-note" key={note}>{note}</p>)}
     <div className="ds-main">
-        <section className="ds-card" aria-label="週ごとの応募">
-          <header className="ds-head"><h2>週ごとの応募</h2>
-            <ChoiceSwitch label="グラフの見かた" value={colored ? 'colored' : 'total'} onChange={value => { setColored(value === 'colored'); }} options={[{ key: 'colored', label: '求人ごとに色分け' }, { key: 'total', label: '合計だけ' }]} /></header>
-          {series.perListing.every(row => row.counts === null) ? <p className="ds-note">応募日別の件数を取得できませんでした。</p> : <EChart option={applicationOption} testId="ds-applications" height={220} renderer="svg" />}
-          {colored && <Legend inputs={inputs} colorOf={colorOf} />}
-          {billingOption ? <><p className="ds-note ds-billing-label">課金（求人の合計、日割り）</p><EChart option={billingOption} testId="ds-billing" height={84} renderer="svg" /></> : <p className="ds-note">課金の合計は出せません（課金が分からない求人があるか、課金のある求人がありません）。</p>}
-          {shared > 0 && <p className="ds-note">同じ応募が複数の求人に結び付いているので、{noun}の合計では1回だけ数えています</p>}
-        </section>
+      <div className="ab-tabs" role="tablist" aria-label={`${noun}の詳細の見出し`}>
+        {PARTS.map(item => <button key={item.key} type="button" role="tab" id={`ds-tab-${item.key}`} aria-selected={part === item.key} aria-controls={`ds-panel-${item.key}`} tabIndex={part === item.key ? 0 : -1}
+          onKeyDown={event => { if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') { event.preventDefault(); const at = PARTS.findIndex(entry => entry.key === item.key); const next = PARTS[(at + (event.key === 'ArrowRight' ? 1 : PARTS.length - 1)) % PARTS.length]; if (next) { setPart(next.key); document.getElementById(`ds-tab-${next.key}`)?.focus(); } } }}
+          onClick={() => { setPart(item.key); }}>{item.label}</button>)}
+      </div>
+      {part === 'weekly' && <section className="ds-card" role="tabpanel" id="ds-panel-weekly" aria-labelledby="ds-tab-weekly">
+        <WeeklyApplications noun={noun} series={series} cumulative={cumulativeSeries(inputs, asOf, model.overlap, contract.start, series.weeks)} contract={contract} today={todayJst()} titleOf={model.titleOf} colorOf={colorOf} eventLines={eventLines} contractLoading={interactionsLoading} shared={shared}
+          billing={billingOption ? <><p className="ds-note ds-billing-label">課金（求人の合計、日割り）</p><EChart option={billingOption} testId="ds-billing" height={84} renderer="svg" /></> : <p className="ds-note">課金の合計は出せません（課金が分からない求人があるか、課金のある求人がありません）。</p>} />
+      </section>}
 
-        <section className="ds-card" aria-label={scope === 'deal' ? 'この案件の求人' : 'この事業所の求人'}>
-          <h2>{wide ? 'この顧客の全部の求人' : scope === 'deal' ? 'この案件の求人' : 'この事業所の案件と求人'}</h2>
+      {part === 'listings' && <section className="ds-card" role="tabpanel" id="ds-panel-listings" aria-labelledby="ds-tab-listings">
           {scope === 'deal' && <div className="ds-facts" role="group" aria-label="地域と比べる職種">
             <p><span>地域</span>{region ?? '求人の地域を取得できていません。'}</p>
             <p><span>比べる職種</span>{occupation ? <><strong>{wide ? 'この案件の求人 ' : ''}{String(occupation.total)}件中{String(occupation.set + occupation.none)}件が指定済み</strong>{occupation.none > 0 && <small>（うち「市場と比べない」{String(occupation.none)}件）</small>}{occupation.unset > 0 && dealId ? <a className="jc-go ds-occupation-link" href={`/app/job-copy?${new URLSearchParams({ view: 'occupations', deal: dealId }).toString()}`}><span aria-hidden="true">→ </span>未指定の {String(occupation.unset)} 件{occupation.unsetEnded > 0 ? `（うち掲載終了 ${String(occupation.unsetEnded)} 件）` : ''}を指定する</a> : <small>すべての求人で指定済みです。</small>}</> : '職種の指定状況を取得できていません。'}</p>
           </div>}
+          {wide && <p className="ds-note">顧客の全求人を出しています（過去の案件に結び付いた求人も含みます）。</p>}
           <div className="ds-filter-line"><StatusFilter status={status} counts={statusCounts} onChange={setStatus} />
-            <InfoTip className="jc-infotip-left" iconFirst label="絞り込みの範囲"><p>表の求人だけを掲載状況で絞り込みます。上の合計とグラフは、掲載を終えた求人の掲載していた間の応募・課金も含みます（絞り込みの影響を受けません）。</p>{wide && <p>今の案件（契約中で最新の案件）なので、この顧客の納品管理のどの案件に結び付いた求人も出します。過去の案件にだけ結び付いた求人も含みます。</p>}</InfoTip></div>
+            <InfoTip className="jc-infotip-left" iconFirst label="絞り込みの範囲"><p>表の求人だけを掲載状況で絞り込みます。ページ上部の合計と「週ごとの応募」は、掲載を終えた求人の掲載していた間の応募・課金も含みます（絞り込みの影響を受けません）。</p>{wide && <p>今の案件（契約中で最新の案件）なので、この顧客の納品管理のどの案件に結び付いた求人も出します。過去の案件にだけ結び付いた求人も含みます。</p>}</InfoTip></div>
           <div className="jc-deal-table-scroll"><table className="jc-deal-table ds-table"><thead><tr><th>求人</th><th>媒体</th><th>掲載期間</th><th>直近4週の応募（前の4週）</th><th>{noun}の応募に占める割合</th><th>課金/4週</th><th>応募1件あたり</th>{showIndeed && <th>市場の職種</th>}</tr></thead>
             <tbody>{shown(allRows).length ? shown(allRows).map(listingRow) : emptyRow}</tbody>
           </table></div>
-        </section>
+        </section>}
 
-        <section className="ds-card" aria-label={`この${noun}の出来事`}>
-          <h2>この{noun}の出来事</h2>
-          {events.length ? <ol className="ds-events">{events.slice(0, showAllEvents ? events.length : EVENT_LIMIT).map((event, index) => <li key={`${event.date}-${event.kind}-${event.listingId}-${String(index)}`}>
-            <time>{formatDay(event.date)}</time><span>{(() => { const row = rowById.get(event.listingId); const mark = <b className="ds-event-n" style={{ background: eventColor(event.listingId) }} aria-hidden="true">{String(event.n)}</b>; return row ? <button type="button" className="ds-event-open" aria-label={`${String(event.n)}. ${event.text}（この求人の内容を開く）`} onClick={click => { onOpenListing(row, click.currentTarget); }}>{mark}{event.text}</button> : <>{mark}{event.text}</>; })()}</span>
-            <small>{noun}の応募：前の4週 {event.beforeIncomplete ? '（前の期間がそろっていません）' : count(event.before)} → 後の4週 {event.after === null ? '（まだ4週たっていません）' : count(event.after)}</small>
+      {part === 'events' && <section className="ds-card" role="tabpanel" id="ds-panel-events" aria-labelledby="ds-tab-events">
+        {merged.length ? <ol className="ds-events">{merged.slice(0, showAllEvents ? merged.length : EVENT_LIMIT).map((item, index) => item.event
+          ? <li key={`${item.date}-${item.event.kind}-${item.event.listingId}-${String(index)}`}>
+            <time>{formatDay(item.date)}</time><span><b className="ds-kind">求人の変更</b>{(() => { const event = item.event; const row = rowById.get(event.listingId); const mark = <b className="ds-event-n" style={{ background: eventColor(event.listingId) }} aria-hidden="true">{String(event.n)}</b>; return row ? <button type="button" className="ds-event-open" aria-label={`${String(event.n)}. ${event.text}（この求人の内容を開く）`} onClick={click => { onOpenListing(row, click.currentTarget); }}>{mark}{event.text}</button> : <>{mark}{event.text}</>; })()}</span>
+            <small>{noun}の応募：前の4週 {item.event.beforeIncomplete ? '（前の期間がそろっていません）' : count(item.event.before)} → 後の4週 {item.event.after === null ? '（まだ4週たっていません）' : count(item.event.after)}</small>
+          </li>
+          : <li key={`${item.date}-${item.contact?.kind ?? ''}-${String(index)}`}>
+            <time>{formatDay(item.date)}{item.contact?.time ? ` ${item.contact.time}` : ''}</time><span><b className="ds-kind">{item.contact ? INTERACTION_LABEL[item.contact.kind] : ''}</b>{item.contact?.text}</span>
+            {item.contact?.outside && <small>契約期間の外の日です。</small>}
           </li>)}</ol> : <p className="ds-note">記録できる出来事はまだありません。</p>}
-          {events.length > EVENT_LIMIT && <button type="button" className="jc-button" onClick={() => { setShowAllEvents(value => !value); }}>{showAllEvents ? '新しい10件だけにする' : `すべて表示（${String(events.length)}件）`}</button>}
-          {model.eventsCapped && <p className="ds-note">出来事は先頭{String(EVENT_LISTING_LIMIT)}件の求人の分です。</p>}
-          {events.length > 0 && <InfoTip className="jc-infotip-left" iconFirst label="番号と色の見方"><p>番号は古い順で、上の週ごとの応募のグラフの点線の数字と同じです。グラフには一覧に出ていない古い出来事の番号も出ます。「すべて表示」で古い出来事も見られます。同じ週に4件以上あるときは「3ほか2」のように縮めています。</p>
-          <p>番号の色は求人の色です（グラフの色分けと同じ）。{colorsRepeat ? '9件以上は色が重なります。' : ''}掲載を終えた求人は灰色です。グラフで同じ週に複数の求人の出来事があるときは、番号を黒で出します。押すとその求人の内容を開きます。内容の右上の「求人の画面を開く」で、求人の画面へ進めます。</p>
-          <p>本文と画像の変更は、HubSpot に残っている求人ごとの新しい20回分までです。空白だけの違いは変更に数えません。給与だけを変えたときも「本文を変えました」と出します（求人の画面では「給与を変更」と分けています）。掲載の開始・終了は HubSpot に履歴が残っている分だけです。</p></InfoTip>}
-        </section>
+        {merged.length > EVENT_LIMIT && <button type="button" className="jc-button" onClick={() => { setShowAllEvents(value => !value); }}>{showAllEvents ? '新しい10件だけにする' : `すべて表示（${String(merged.length)}件）`}</button>}
+        {model.eventsCapped && <p className="ds-note">求人の変更は先頭{String(EVENT_LISTING_LIMIT)}件の求人の分です。</p>}
+        {interactionsLoading && <p className="ds-note" role="status">電話・メール・MTGの記録を読み込んでいます…</p>}{scope === 'deal' && !!dealId && !interactionsLoading && interactions === null && <p className="ds-note" role="alert">電話・メール・MTGの記録を読み込めませんでした。表示している出来事は求人の変更だけです。</p>}
+        {merged.length > 0 && <InfoTip className="jc-infotip-left" iconFirst label="見方"><p>求人の変更・電話・メール・MTGを、新しい順に並べています。求人の変更の番号は古い順で、色は求人の色です。{colorsRepeat ? '9件以上は色が重なります。' : ''}掲載を終えた求人は灰色です。押すとその求人の内容を開きます。内容の右上の「求人の画面を開く」で、求人の画面へ進めます。</p>
+        <p>本文と画像の変更は、HubSpot に残っている求人ごとの新しい20回分までです。空白だけの違いは変更に数えません。給与だけを変えたときも「本文を変えました」と出します（求人の画面では「給与を変更」と分けています）。掲載の開始・終了は HubSpot に履歴が残っている分だけです。</p>
+        <p>電話・メール・MTGは、コンサルKPIの案件の詳細と同じ記録です。MTGは「やること」があれば1行添えています。</p></InfoTip>}
+      </section>}
     </div>
   </section>;
-}
-
-/** グラフの色の見本。掲載中の求人は常に出し、掲載を終えた求人（灰色）は畳む。 */
-function Legend({ inputs, colorOf }: { inputs: readonly { id: string; title: string; ended: boolean }[]; colorOf: (id: string) => string }) {
-  const item = (input: { id: string; title: string; ended: boolean }) => <li key={input.id}><i style={{ background: colorOf(input.id) }} aria-hidden="true" />{input.title}{input.ended ? '（終了）' : ''}</li>;
-  const live = inputs.filter(input => !input.ended);
-  const ended = inputs.filter(input => input.ended);
-  return <div className="ds-legend-wrap">
-    {live.length > 0 && <ul className="ds-legend">{live.map(item)}</ul>}
-    {ended.length > 0 && (live.length > 0
-      ? <details className="ds-legend-ended"><summary>掲載を終えた求人（灰色・{String(ended.length)}件）</summary><ul className="ds-legend">{ended.map(item)}</ul></details>
-      : <ul className="ds-legend">{ended.map(item)}</ul>)}
-  </div>;
 }

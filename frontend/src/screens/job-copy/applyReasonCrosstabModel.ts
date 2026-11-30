@@ -16,12 +16,14 @@ export interface ApplyReasonRow {
   selections: { source_property: string; label: string }[];
   texts: { source_property: string; text: string }[];
 }
-export interface ApplyReasonPeriod { months: number; since: string; total: number; with_reason: number }
+export interface ApplyReasonPeriod { months: number; since: string; total: number | null; with_reason: number }
 export interface ApplyReasonReport { today: string; options: string[]; periods: ApplyReasonPeriod[]; occupation_groups: string[]; rows: ApplyReasonRow[] }
 export interface ApplyReasonResponse {
   status: 'ready' | 'preparing' | 'failed';
   built_at?: string | null; refreshing?: boolean; stale?: boolean; refresh_failed?: boolean;
   report?: ApplyReasonReport;
+  /** 担当で絞っているとき scoped が真。owner_name は選んだ担当者の名前。 */
+  scope?: { scoped: boolean; owner_name: string | null };
 }
 
 export type AreaKind = 'applicant' | 'job';

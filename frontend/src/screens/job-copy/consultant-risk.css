@@ -1,7 +1,7 @@
-.cm-menu { position: sticky; top: 0; z-index: 20; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 20px; padding: 6px 16px; border-bottom: 1px solid #d4dfe7; background: #f3f6f8; }
+.cm-menu { position: sticky; top: 0; z-index: 20; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: 6px 20px; padding: 6px 16px; border-bottom: 1px solid #d4dfe7; background: #f3f6f8; }
 .cm-menu nav { display: flex; align-items: center; gap: 20px; flex-wrap: wrap; margin-bottom: 0; }
-/* 担当の欄と「⋯ その他」は、どの画面でも帯の右の同じ場所に置く。 */
-.cm-right { display: flex; flex-wrap: wrap; align-items: center; justify-content: end; gap: 6px 14px; margin-left: auto; }
+/* 担当の欄は帯の一番左、メニューがその右に続く。「⋯ その他」は右端。 */
+.cm-right { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: 6px 14px; margin-left: auto; }
 .cm-menu nav button { border: 0; border-bottom: 3px solid transparent; border-radius: 0; background: none; padding: 6px 2px 4px; color: #355466; font-size: 14px; cursor: pointer; }
 .cm-menu nav button:hover { color: #00586a; border-bottom-color: #c5d9e0; }
 .cm-menu nav button[aria-current=page] { color: #00586a; font-weight: 700; border-bottom-color: #007c91; }

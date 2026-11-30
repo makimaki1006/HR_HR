@@ -26,7 +26,7 @@ it('案件単位で新規優先に分け、初日・DBなしは一覧にする',
   ]);
   expect(riskGroups({ ...riskFixture, comparison: 'first' })).toHaveLength(1);
   expect(riskGroups({ ...riskFixture, comparison: 'unavailable' })).toHaveLength(1);
-  // 来た元（危ない案件）を ?from= に残す。案件のページの「← 危ない案件に戻る」とメニューの選択に使う。
+  // 来た元（アラート案件）を ?from= に残す。案件のページの「← アラート案件に戻る」とメニューの選択に使う。
   expect(jobsHref('?view=risk&owner=22&owner_field=hubspot_owner_id&risk_deal=101', '101', '501')).toBe('/app/job-copy?owner=22&owner_field=hubspot_owner_id&deal=101&listing=501&from=risk');
   expect(jobsHref('?view=deals&deals_zero=yes&from=risk', '102')).toBe('/app/job-copy?deals_zero=yes&deal=102&from=deals');
   expect(jobsHref('?owner=11', '103')).toBe('/app/job-copy?owner=11&deal=103&from=today');
@@ -37,11 +37,11 @@ it('メニューの往復・再読込相当でも担当をURLに保持する', a
   const owner = await screen.findByRole('combobox', { name: '担当者' });
   fireEvent.change(owner, { target: { value: '架空の担当B' } });
   fireEvent.change(screen.getByRole('combobox', { name: '担当の種類' }), { target: { value: 'hubspot_owner_id' } });
-  fireEvent.click(screen.getByRole('button', { name: '案件' }));
+  fireEvent.click(screen.getByRole('button', { name: '案件一覧' }));
   expect(new URLSearchParams(window.location.search).get('owner')).toBe('22');
   expect(new URLSearchParams(window.location.search).get('view')).toBe('deals');
   expect(new URLSearchParams(window.location.search).get('owner_field')).toBe('hubspot_owner_id');
-  fireEvent.click(screen.getByRole('button', { name: '危ない案件' }));
+  fireEvent.click(screen.getByRole('button', { name: 'アラート案件' }));
   await waitFor(() => { expect(screen.getByRole<HTMLInputElement>('combobox', { name: '担当者' }).value).toBe('架空の担当B'); });
   cleanup(); render(<ConsultantMenu><p>画面</p></ConsultantMenu>);
   await waitFor(() => { expect(screen.getByRole<HTMLInputElement>('combobox', { name: '担当者' }).value).toBe('架空の担当B'); });
@@ -99,11 +99,11 @@ it('保存初日は翌日の比較案内を表示する', async () => {
   expect(screen.queryByRole('region', { name: '新しくタグが付いた案件' })).toBeNull();
 });
 
-it('いい案件の一覧は全ての印と危ないタグの有無を表示し、同じ詳細を開く', async () => {
+it('順調な案件の一覧は全ての印と危ないタグの有無を表示し、同じ詳細を開く', async () => {
   window.history.replaceState(null, '', '/app/job-copy?view=good&owner=11'); const calls = mock();
   render(<ConsultantMenu><ConsultantRisk good /></ConsultantMenu>);
-  const list = await screen.findByRole('region', { name: 'いい案件の一覧' });
-  expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('いい案件 3件');
+  const list = await screen.findByRole('region', { name: '順調な案件の一覧' });
+  expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('順調な案件 3件');
   expect(within(list).queryByRole('heading', { level: 2 })).toBeNull();
   expect(within(list).getByRole('columnheader', { name: '理由' })).toBeTruthy();
   expect(within(list).getByText('MTG：採用を継続し、次の募集職種を増やす方向で相談する')).toBeTruthy();
@@ -121,7 +121,7 @@ it('いい案件の一覧は全ての印と危ないタグの有無を表示し�
   fireEvent.click(within(dialog).getByRole('button', { name: '閉じる' }));
   fireEvent.change(screen.getByRole('combobox', { name: '担当者' }), { target: { value: '架空の担当B' } });
   await within(list).findByText('該当する案件はありません。');
-  expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('いい案件 0件');
+  expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('順調な案件 0件');
   expect(calls.some(url => url.includes('consultant-good?') && url.includes('owner=22'))).toBe(true);
   expect(new URLSearchParams(window.location.search).get('view')).toBe('good');
 });
@@ -148,8 +148,8 @@ it('求人の作業中も担当選択を他の画面と同じ形で出し、求�
   expect(screen.getByRole('combobox', { name: '担当の種類' })).toBeTruthy();
   expect(screen.getByRole('button', { name: '自分' })).toBeTruthy();
   expect(screen.getByRole('button', { name: '全員' })).toBeTruthy();
-  // 「⋯ その他」は担当の欄の右の同じ場所にある。
-  expect(owner.closest('.cm-right')?.querySelector('.cm-more-toggle')?.textContent).toBe('⋯ その他');
+  // 「⋯ その他」は帯の右端にある。
+  expect(owner.closest('.cm-menu')?.querySelector('.cm-more-toggle')?.textContent).toBe('⋯ その他');
   expect(calls).toEqual(['/api/job-copy/consultant-scope?owner=22']);
   expect(new URLSearchParams(window.location.search).get('listing')).toBe('501');
 });
