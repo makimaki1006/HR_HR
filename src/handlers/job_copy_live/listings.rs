@@ -1345,7 +1345,10 @@ pub(super) async fn owner_listing_scope(
     email: &str,
 ) -> Result<ListingScope, ReadError> {
     query.validate()?;
-    if query.owner.is_none() && query.owner_field.is_none() {
+    // 全員のときは索引も担当の情報も待たない。
+    if (query.owner.is_none() && query.owner_field.is_none())
+        || query.owner.as_deref() == Some("all")
+    {
         return Ok(ListingScope::Ready(None));
     }
     let Some(index) = service.listing_index.state.read().await.snapshot.clone() else {

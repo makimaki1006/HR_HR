@@ -700,6 +700,8 @@ pub(super) async fn read(
     let scope = match listings::owner_listing_scope(service, &owner, &email).await? {
         listings::ListingScope::Ready(scope) => scope,
         listings::ListingScope::Preparing => {
+            // 担当の情報が準備中でも、全社の集計の作成は先に始めておく。
+            answer(service, today, None).await;
             return Ok((
                 [(header::CACHE_CONTROL, "private, no-store")],
                 Json(json!({"status":"preparing"})),

@@ -16,7 +16,7 @@ import './listing-board.css';
 
 const PAGE = 50;
 type ListingTab = 'listings' | 'occupations' | 'reasons';
-const TABS: readonly { key: ListingTab; label: string }[] = [{ key: 'listings', label: '求人の一覧' }, { key: 'occupations', label: '職種の指定' }, { key: 'reasons', label: '応募理由（全社の集計）' }];
+const TABS: readonly { key: ListingTab; label: string }[] = [{ key: 'listings', label: '求人の一覧' }, { key: 'occupations', label: '職種の指定' }, { key: 'reasons', label: '応募理由' }];
 
 /** 「求人」のメニューの中の切り替え。職種の指定と応募理由は、上のメニューから外してここに置く。 */
 export function ListingTabs({ current }: { current: ListingTab }) {
