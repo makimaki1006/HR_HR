@@ -18,14 +18,14 @@ export interface RiskFlag { key: string; label: string; new: boolean; since: str
 export interface RiskRow { deal_id: string; name: string; company: string | null; consultant: string; flags: string[]; risk_flags: RiskFlag[]; good_flags?: RiskFlag[]; /** MTGが60日以上空いていて、同じ会社に案件へ結び付いていないMTG録画がある。 */ mtg_unlinked?: boolean; days_left: number | null; days_since_contact: number | null; mtg_last: string | null; actionyotei: string | null; actionnaiyou: string | null; /** 案件一覧から開くときの最後の接触（一覧と同じ値を出す）。 */ list_contact?: { date: string | null; status: 'ready' | 'outside' | 'unavailable' | 'none' } }
 export interface RiskResponse { status: string; data_day: string | null; previous_day: string | null; comparison: 'ready' | 'first' | 'unavailable'; rows: RiskRow[]; refreshing?: boolean; refresh_failed?: boolean }
 export function riskGroups(data: RiskResponse) {
-  if (data.comparison !== 'ready') return [{ title: '危ない案件の一覧', rows: data.rows }];
+  if (data.comparison !== 'ready') return [{ title: 'アラート案件の一覧', rows: data.rows }];
   return [{ title: '新しくタグが付いた案件', rows: data.rows.filter(r => r.risk_flags.some(f => f.new)) }, { title: '前回から続いている案件', rows: data.rows.filter(r => !r.risk_flags.some(f => f.new)) }];
 }
 /** タグの日付は行に 1 回だけ。いちばん前から出ているタグの日付を出す。 */
 export function earliestSince(flags: RiskFlag[]): string | null {
   return flags.map(f => f.since).filter((d): d is string => !!d).sort()[0] ?? null;
 }
-/** 危ない案件の既定は、コンサルKPI「今日」と同じタグ 2 つ以上。 */
+/** アラート案件の既定は、コンサルKPI「今日」と同じタグ 2 つ以上。 */
 export const RISK_MIN_FLAGS = 2;
 function Flags({ flags, good = false, unlinkedMtg = false, full = false }: { flags: RiskFlag[]; good?: boolean; unlinkedMtg?: boolean; /** 小窓では短くした札も全文で出す */ full?: boolean }) {
   const since = earliestSince(flags);
@@ -59,7 +59,7 @@ export function useSideDetail(): boolean {
 }
 export function jobsHref(search: string, deal: string | null, listing?: string) {
   const q = new URLSearchParams(search);
-  // 来た元（危ない案件・案件一覧など）を ?from= に残し、案件のページの「← ○○に戻る」とメニューの選択に使う。
+  // 来た元（アラート案件・案件一覧など）を ?from= に残し、案件のページの「← ○○に戻る」とメニューの選択に使う。
   const from = q.get('view') ?? 'today';
   for (const k of ['view', 'risk_deal', 'company', 'deal', 'listing', 'job', 'feature', 'analysis', 'drawer', 'drawerEvent', 'popup', 'popupListing', 'dialog', 'compareLeft', 'compareRight', 'from']) q.delete(k);
   if (deal) q.set('deal', deal); if (listing) q.set('listing', listing); q.set('from', from);
@@ -127,7 +127,7 @@ export function RiskDetail({ row, onClose, onSaved, side = false }: { row: RiskR
   </dialog>;
 }
 export function ConsultantRisk({ good = false }: { good?: boolean }) {
-  const title = good ? 'いい案件' : '危ない案件';
+  const title = good ? '順調な案件' : 'アラート案件';
   const search = useJobCopySearch(); const query = ownerParams(search); const selected = new URLSearchParams(search).get('risk_deal');
   const side = useSideDetail();
   const [data, setData] = useState<RiskResponse | null>(null); const [error, setError] = useState(false); const [reload, setReload] = useState(0);
@@ -150,7 +150,7 @@ export function ConsultantRisk({ good = false }: { good?: boolean }) {
     {ready && !good && <p className="cr-scope" role="note"><label><input type="checkbox" checked={includeSingle} onChange={e => { updateJobCopyQuery({ risk_all: e.target.checked ? '1' : null }, 'replace'); }} /> タグが1つだけの案件も出す</label> <span>{includeSingle ? `タグが1つだけの案件 ${String(singles)}件を含めて ${String(shown.length)}件を出しています。` : `タグが2つ以上の案件 ${String(shown.length)}件を出しています（コンサルKPIの画面にある「今日」と同じ基準）。タグが1つだけの案件 ${String(singles)}件は出していません。`}</span></p>}
     {error && <p role="alert">{title}を読み込めませんでした。再読み込みしてください。</p>}{!error && (!data || data.status === 'preparing') && <p role="status">案件を集計しています…</p>}{data?.status === 'failed' && <p role="alert">案件を取得できませんでした。再読み込みしてください。</p>}
     {ready?.refresh_failed && <p>前に取得した担当と予定を表示しています。</p>}
-    {view && (good ? [{ title: 'いい案件の一覧', rows: view.rows }] : riskGroups(view)).map(group => <section key={group.title} aria-label={group.title}>{!good && <h2>{group.title} <small>{group.rows.length}件</small></h2>}<div className="cr-scroll"><table><thead><tr>{['案件・顧客', '担当', good ? '理由' : 'タグ・いつから', '満了まで', '最後の接触', '次の予定'].map(label => <th key={label}>{label}</th>)}<th className="cr-open-col"><span className="jc-visually-hidden">詳細</span></th></tr></thead><tbody>{group.rows.map(r => <tr key={r.deal_id} className={r.deal_id === selected ? 'cr-row-open' : undefined} onClick={() => { updateJobCopyQuery({ risk_deal: r.deal_id }); }}><th scope="row"><a className="jc-row-name" href={jobsHref(search, r.deal_id)} onClick={e => { e.stopPropagation(); e.preventDefault(); rememberDealName(r.deal_id, r.name); navigateJobCopy(new URL(e.currentTarget.href)); }}>{r.name}</a><small>{r.company ?? '顧客未登録'}</small></th><td>{r.consultant || '未登録'}</td><td><Flags flags={r.good_flags ?? r.risk_flags} good={good} unlinkedMtg={!!r.mtg_unlinked} />{good && r.flags.length > 0 && <small>危ないタグもあり（{r.flags.length}件）</small>}</td><td className="cr-nowrap"><ExpiryDays days={r.days_left} empty="未登録" /></td><td className="cr-nowrap">{r.days_since_contact === null ? '記録なし' : `${String(r.days_since_contact)}日前`}</td><td><span className={overdueDays(r.actionyotei) === null ? 'cr-date' : 'cr-date cr-overdue'} title={overdueDays(r.actionyotei) === null ? undefined : '予定日を過ぎています'}>{formatDateJst(r.actionyotei, '予定なし')}</span><small>{r.actionnaiyou ?? '内容未登録'}</small></td><td className="cr-open-cell"><button type="button" className="jc-open" aria-label={`${r.name}の詳細を開く`} onClick={e => { e.stopPropagation(); updateJobCopyQuery({ risk_deal: r.deal_id }); }}>詳細 ▸</button></td></tr>)}{!group.rows.length && <tr><td colSpan={7}>該当する案件はありません。</td></tr>}</tbody></table></div></section>)}
+    {view && (good ? [{ title: '順調な案件の一覧', rows: view.rows }] : riskGroups(view)).map(group => <section key={group.title} aria-label={group.title}>{!good && <h2>{group.title} <small>{group.rows.length}件</small></h2>}<div className="cr-scroll"><table><thead><tr>{['案件・顧客', '担当', good ? '理由' : 'タグ・いつから', '満了まで', '最後の接触', '次の予定'].map(label => <th key={label}>{label}</th>)}<th className="cr-open-col"><span className="jc-visually-hidden">詳細</span></th></tr></thead><tbody>{group.rows.map(r => <tr key={r.deal_id} className={r.deal_id === selected ? 'cr-row-open' : undefined} onClick={() => { updateJobCopyQuery({ risk_deal: r.deal_id }); }}><th scope="row"><a className="jc-row-name" href={jobsHref(search, r.deal_id)} onClick={e => { e.stopPropagation(); e.preventDefault(); rememberDealName(r.deal_id, r.name); navigateJobCopy(new URL(e.currentTarget.href)); }}>{r.name}</a><small>{r.company ?? '顧客未登録'}</small></th><td>{r.consultant || '未登録'}</td><td><Flags flags={r.good_flags ?? r.risk_flags} good={good} unlinkedMtg={!!r.mtg_unlinked} />{good && r.flags.length > 0 && <small>危ないタグもあり（{r.flags.length}件）</small>}</td><td className="cr-nowrap"><ExpiryDays days={r.days_left} empty="未登録" /></td><td className="cr-nowrap">{r.days_since_contact === null ? '記録なし' : `${String(r.days_since_contact)}日前`}</td><td><span className={overdueDays(r.actionyotei) === null ? 'cr-date' : 'cr-date cr-overdue'} title={overdueDays(r.actionyotei) === null ? undefined : '予定日を過ぎています'}>{formatDateJst(r.actionyotei, '予定なし')}</span><small>{r.actionnaiyou ?? '内容未登録'}</small></td><td className="cr-open-cell"><button type="button" className="jc-open" aria-label={`${r.name}の詳細を開く`} onClick={e => { e.stopPropagation(); updateJobCopyQuery({ risk_deal: r.deal_id }); }}>詳細 ▸</button></td></tr>)}{!group.rows.length && <tr><td colSpan={7}>該当する案件はありません。</td></tr>}</tbody></table></div></section>)}
   </main>{row && <RiskDetail key={`${row.deal_id}-${String(side)}`} side={side} row={row} onClose={() => { updateJobCopyQuery({ risk_deal: null }); }} onSaved={() => { setReload(n => n + 1); }} />}</div>;
 }
 

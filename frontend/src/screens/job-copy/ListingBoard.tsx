@@ -16,9 +16,9 @@ import './listing-board.css';
 
 const PAGE = 50;
 type ListingTab = 'listings' | 'occupations' | 'reasons';
-const TABS: readonly { key: ListingTab; label: string }[] = [{ key: 'listings', label: '求人の一覧' }, { key: 'occupations', label: '職種の指定' }, { key: 'reasons', label: '応募理由（全社の集計）' }];
+const TABS: readonly { key: ListingTab; label: string }[] = [{ key: 'listings', label: '求人一覧' }, { key: 'occupations', label: '職種の指定' }, { key: 'reasons', label: '応募理由（全社の集計）' }];
 
-/** 「求人」のメニューの中の切り替え。職種の指定と応募理由は、上のメニューから外してここに置く。 */
+/** 「求人一覧」のメニューの中の切り替え。職種の指定と応募理由は、上のメニューから外してここに置く。 */
 export function ListingTabs({ current }: { current: ListingTab }) {
   return <div className="lb-tabs"><ChoiceSwitch value={current} label="求人のメニュー" options={TABS} onChange={view => { updateJobCopyQuery({ view, deal: null, risk_deal: null }); }} /></div>;
 }
@@ -60,7 +60,7 @@ export function ListingBoard() {
   const total = page?.status === 'ready' ? page.total : 0;
   const open = (id: string) => { navigateJobCopy(new URL(jobsHref(search, null, id), window.location.origin)); };
   return <div className="ob-screen lb-screen" id="job-details">
-    <header className="lb-head"><h1>求人{page?.status === 'ready' && <small> {total.toLocaleString('ja-JP')}件</small>}</h1><button type="button" className="jc-button" onClick={() => { setReload(n => n + 1); }}>再読み込み</button></header>
+    <header className="lb-head"><h1>求人一覧{page?.status === 'ready' && <small> {total.toLocaleString('ja-JP')}件</small>}</h1><button type="button" className="jc-button" onClick={() => { setReload(n => n + 1); }}>再読み込み</button></header>
     <ListingTabs current="listings" />
     <div className="ob-controls">
       <StatusFilter status={status} counts={countsFromServer(page?.publication_counts)} onChange={next => { setStatus(next); setOffset(0); }} />

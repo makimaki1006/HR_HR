@@ -178,8 +178,8 @@ describe('OccupationBulk', () => {
     get.mockImplementation(() => new Promise(() => undefined));
     render(<ConsultantMenu><p>画面</p></ConsultantMenu>);
     expect(screen.queryByRole('button', { name: '職種の指定' })).toBeNull();
-    expect(screen.getByRole('button', { name: '求人' }).getAttribute('aria-current')).toBe('page');
-    fireEvent.click(screen.getByRole('button', { name: '求人' }));
+    expect(screen.getByRole('button', { name: '求人一覧' }).getAttribute('aria-current')).toBe('page');
+    fireEvent.click(screen.getByRole('button', { name: '求人一覧' }));
     const query = new URLSearchParams(window.location.search);
     expect([query.get('view'), query.get('deal'), query.get('owner')]).toEqual(['listings', null, '11']);
     window.history.replaceState(null, '', '/');
