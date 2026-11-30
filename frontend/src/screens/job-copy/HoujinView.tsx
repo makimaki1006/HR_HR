@@ -268,7 +268,7 @@ export function HoujinView() {
     <div className="jc-page">
       <main className="jh-home hj-main" id="job-details">
         <header className="jh-head">
-          <h1>顧客</h1>
+          <h1>法人管理</h1>
           <button
             className="jc-button"
             onClick={() => {

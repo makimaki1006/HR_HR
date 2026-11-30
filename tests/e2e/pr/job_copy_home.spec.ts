@@ -84,9 +84,9 @@ test('ホームの常時2枚のカード・件数の1行と、変更求人の一
   await page.goBack();
   await changes.getByRole('button', { name: '合成案件A' }).first().click();
   await expect(page).toHaveURL(/deal=10/);
-  // 案件のページの大見出しは案件名。今日の画面から開いたので、戻るリンクは「今日に戻る」
+  // 案件のページの大見出しは案件名。今日の画面から開いたので、戻るリンクは「サマリーに戻る」
   await expect(page.locator('.jc-deal-head h1')).toHaveText('合成案件A');
-  await expect(page.getByRole('button', { name: '今日に戻る', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'サマリーに戻る', exact: true })).toBeVisible();
   await page.goBack();
   await expect(changes).toBeVisible();
   expect(new URL(page.url()).searchParams.get('card')).toBe('recent_changes');
@@ -95,7 +95,7 @@ test('ホームの常時2枚のカード・件数の1行と、変更求人の一
   // 進むで戻ったときも案件のページが開き、来た元（今日）を覚えている。案件名は読み直すので、ここでは確かめない。
   await expect(page).toHaveURL(/deal=10/);
   await expect(page.locator('.jc-deal-head h1')).toBeVisible();
-  await expect(page.getByRole('button', { name: '今日に戻る', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'サマリーに戻る', exact: true })).toBeVisible();
 });
 
 test('デプロイ直後で本人の判定が作り直し中（preparing）でも、分かった時点で「あなたの担当分」と「自分」に切り替わる', async ({ page }) => {
@@ -115,7 +115,7 @@ test('デプロイ直後で本人の判定が作り直し中（preparing）で�
   // 作り直しの間は「自分なし」に決めない（帯は出さない）。
   await expect(page.locator('.jh-scope-banner')).toHaveCount(0);
   indexReady = true;
-  await expect(page.getByRole('heading', { level: 1, name: /^今日/ })).toHaveText('今日 — あなたの担当分', { timeout: 20_000 });
+  await expect(page.getByRole('heading', { level: 1, name: /^サマリー/ })).toHaveText('サマリー — あなたの担当分', { timeout: 20_000 });
   await expect(page.getByRole('button', { name: '自分', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(page.locator('.jh-scope-banner')).toHaveCount(0);
 });
@@ -141,7 +141,7 @@ test('担当者の切替でホームのカードを絞り、案件・会社か�
   await page.goto('/app/job-copy');
   await expect(page.getByRole('combobox', { name: '担当者', exact: true })).toHaveValue('合成担当A');
   await expect(page.getByLabel('担当の種類')).toHaveValue('consultant');
-  await expect(page.getByRole('heading', { level: 1, name: /^今日/ })).toHaveText('今日 — あなたの担当分');
+  await expect(page.getByRole('heading', { level: 1, name: /^サマリー/ })).toHaveText('サマリー — あなたの担当分');
   const overdueCard = page.locator('.jh-todo-cards').getByRole('button', { name: /期限切れ/ });
   await expect(overdueCard.locator('.jh-count')).toHaveText('2件');
   await expect(page.locator('.jh-todo-table')).toHaveCount(0);
@@ -152,7 +152,7 @@ test('担当者の切替でホームのカードを絞り、案件・会社か�
   await page.getByRole('combobox', { name: '担当者', exact: true }).fill('合成担当B（退職）'); await await page.getByRole('combobox', { name: '担当者', exact: true }).press('Enter');
   await expect(overdueCard.locator('.jh-count')).toHaveText('0件');
   // ほかの人の分を見ている間だけ黄色の帯と「自分の担当分に戻す」。
-  await expect(page.getByRole('heading', { level: 1, name: /^今日/ })).toHaveText('今日 — 合成担当B（退職）さんの担当分');
+  await expect(page.getByRole('heading', { level: 1, name: /^サマリー/ })).toHaveText('サマリー — 合成担当B（退職）さんの担当分');
   await expect(page.locator('.jh-scope-banner')).toContainText('ほかの人の担当分を表示中です');
   await expect(page.locator('.jh-customer-table')).toHaveCount(0);
   await page.getByRole('button', { name: '顧客の一覧を開く ▾' }).click();

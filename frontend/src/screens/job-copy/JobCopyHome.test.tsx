@@ -322,7 +322,7 @@ it('担当者を集計している間もカードと顧客の検索欄を表示�
   expect(screen.getByLabelText('顧客名で探す')).toBeTruthy();
 });
 
-it('今日の画面は、ホームが準備中で担当者の一覧が無い間、選択欄の代わりに準備中の 1 行を出す', async () => {
+it('サマリーは、ホームが準備中で担当者の一覧が無い間、選択欄の代わりに準備中の 1 行を出す', async () => {
   window.history.replaceState(null, '', '/app/job-copy?owner=314945657&owner_field=consultant');
   api.mockResolvedValue({ ok: true, data: { status: 'preparing' } });
   renderHome();
@@ -364,22 +364,22 @@ it('見出しに今だれの担当分かを出し、自分以外を見ている�
   window.history.replaceState(null, '', '/app/job-copy?owner=me');
   api.mockImplementation((path: string) => Promise.resolve({ ok: true, data: { ...response, work: { ...demoOwnerTodo, owner: path.includes('owner=22') ? '22' : path.includes('owner=all') ? 'all' : '11' } } }));
   renderHome();
-  await waitFor(() => { expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('今日 — あなたの担当分'); });
+  await waitFor(() => { expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('サマリー — あなたの担当分'); });
   expect(screen.queryByText(/担当分を表示中です/)).toBeNull();
   // 自分を見ている間は「自分」が押された状態（目立たせない）。
   expect(screen.getByRole('button', { name: '自分' }).getAttribute('aria-pressed')).toBe('true');
   // この画面が取りに行った時刻を小さく出す。
   expect(screen.getByRole('button', { name: /^\d{2}:\d{2} に読み込み。読み込み直す$/ }).textContent).toMatch(/^\d{2}:\d{2} に読み込み ⟳$/);
   fireEvent.change(screen.getByRole('combobox', { name: '担当者' }), { target: { value: '合成担当B（退職）' } });
-  await waitFor(() => { expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('今日 — 合成担当B（退職）さんの担当分'); });
+  await waitFor(() => { expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('サマリー — 合成担当B（退職）さんの担当分'); });
   const banner = document.querySelector('.jh-scope-banner');
   expect(banner?.textContent).toBe('ほかの人の担当分を表示中です（合成担当B（退職））自分の担当分に戻す');
   expect(screen.getByRole('button', { name: '自分' }).getAttribute('aria-pressed')).toBe('false');
   fireEvent.click(screen.getByRole('button', { name: '全員' }));
-  await waitFor(() => { expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('今日 — 全員の担当分'); });
+  await waitFor(() => { expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('サマリー — 全員の担当分'); });
   expect(document.querySelector('.jh-scope-banner')?.textContent).toBe('全員の担当分を表示中です自分の担当分に戻す');
   fireEvent.click(screen.getByRole('button', { name: '自分の担当分に戻す' }));
-  await waitFor(() => { expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('今日 — あなたの担当分'); });
+  await waitFor(() => { expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('サマリー — あなたの担当分'); });
   expect(document.querySelector('.jh-scope-banner')).toBeNull();
 });
 
@@ -388,7 +388,7 @@ it('本人の担当者情報が無い人（notice あり）には黄色の帯を
   window.history.replaceState(null, '', '/app/job-copy?owner=all');
   api.mockResolvedValue({ ok: true, data: { ...response, work: { ...demoOwnerTodo, owner: 'all', notice: 'ログインした方の担当者情報が見つからないため、全員を表示しています。' } } });
   renderHome();
-  await waitFor(() => { expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('今日 — 全員の担当分'); });
+  await waitFor(() => { expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('サマリー — 全員の担当分'); });
   expect(document.querySelector('.jh-scope-banner')).toBeNull();
   expect(screen.getByText('ログインした方の担当者情報が見つからないため、全員を表示しています。').className).toBe('jh-owner-notice');
 });
@@ -407,7 +407,7 @@ it('本人の判定が作り直し中（preparing）のあいだは担当者名�
   // 索引ができてホームが届く。本人の判定はまだ preparing の待ちの途中だが、待たずに確かめ直す。
   scopeReady = true;
   await act(async () => { releaseHome?.(); await Promise.resolve(); });
-  await waitFor(() => { expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('今日 — あなたの担当分'); }, { timeout: 2_000 });
+  await waitFor(() => { expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('サマリー — あなたの担当分'); }, { timeout: 2_000 });
   expect(screen.getByRole('button', { name: '自分' }).getAttribute('aria-pressed')).toBe('true');
   expect(document.querySelector('.jh-scope-banner')).toBeNull();
 });

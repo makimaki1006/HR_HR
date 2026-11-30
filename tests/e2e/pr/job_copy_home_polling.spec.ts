@@ -17,7 +17,7 @@ test('集計が続くホームを60秒開いたときの呼び出し回数', asy
   await login(page);
   await page.goto('/app/job-copy?owner_field=consultant&owner=11');
   await expect(page.getByText('やることを集計しています…', { exact: true })).toBeVisible();
-  await expect(page.getByRole('heading', { name: '顧客', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '法人管理', exact: true })).toBeVisible();
   await page.waitForTimeout(60_000);
   console.log(JSON.stringify({ seconds: 60, home, recent }));
   // The sixth read is scheduled at 60s; response time can put it just outside the window.

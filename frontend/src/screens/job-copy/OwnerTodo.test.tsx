@@ -55,9 +55,9 @@ it('7枚の件数カードと、ほかのタグの札・案件一覧へ移る行
   const overdue = screen.getByRole('region', { name: '期限切れの一覧' });
   expect(within(overdue).getAllByRole('row')).toHaveLength(3);
   expect(within(overdue).getAllByText('2026/10/15')).toHaveLength(2);
-  fireEvent.click(within(overdue).getByRole('button', { name: '合成案件101' }));
+  fireEvent.click(within(overdue).getAllByRole('button', { name: '案件詳細' })[0]!);
   expect(deal).toHaveBeenCalledWith(demoOwnerTodo.actions.overdue[0]);
-  const button = within(overdue).getAllByRole('button', { name: '合成事業所' }).at(0);
+  const button = within(overdue).getAllByRole('button', { name: '求人一覧' }).at(0);
   if (!button) throw new Error('会社ボタンがありません');
   fireEvent.click(button);
   expect(company).toHaveBeenCalledWith({ id: '901', name: '合成事業所' });
@@ -83,9 +83,9 @@ it('満了後も稼働中は件数の1行に出し、押すと一覧にHubSpot�
   fireEvent.click(screen.getByRole('button', { name: '満了後も稼働中 1件' }));
   const list = screen.getByRole('region', { name: '満了後も稼働中の一覧' });
   expect(within(list).getByText('満了日から 14 日が過ぎている')).toBeTruthy();
-  const out = within(list).getByRole('link', { name: 'HubSpotで開く' });
+  const out = within(list).getByRole('link', { name: /HubSpot で開く/ });
   expect(out.getAttribute('href')).toBe('https://app.hubspot.com/contacts/123/record/0-3/777');
-  expect(out.textContent).toBe('↗ HubSpot');
+  expect(out.textContent).toBe('合成案件777 ↗');
   expect(out.getAttribute('target')).toBe('_blank');
   expect(screen.getByText('MTGが60日以上空いている：最後のMTGから60日以上')).toBeTruthy();
   expect(screen.getByText('満了後も稼働中：満了日が今日より前で、終了していないステージ（ステージはHubSpotで直す）')).toBeTruthy();
@@ -101,7 +101,7 @@ it('198件を20件ずつ表示し、末尾の18件と担当変更時のページ
   expect(screen.getByRole<HTMLButtonElement>('button', { name: '前の20件' }).disabled).toBe(true);
   fireEvent.click(screen.getByRole('button', { name: '次の20件' }));
   expect(screen.getByText('21〜40件 ／ 全198件')).toBeTruthy();
-  expect(screen.getByRole('button', { name: '合成案件1020' })).toBeTruthy();
+  expect(screen.getByText('合成案件1020')).toBeTruthy();
   expect(new URLSearchParams(window.location.search).get('todo_page')).toBe('2');
   for (let i = 2; i < 10; i++) fireEvent.click(screen.getByRole('button', { name: '次の20件' }));
   expect(screen.getByText('181〜198件 ／ 全198件')).toBeTruthy();

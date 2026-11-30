@@ -230,3 +230,6 @@ a.jc-row-name, .jc-app a.jc-row-name { color: #0a5fb4; text-decoration: none; }
 /* 求人の画面の上の「顧客：○○ ・ 案件：○○」 */
 .jc-listing-parents { margin: 2px 0 10px; padding: 0 32px; font-size: 13px; color: #52697a; }
 .jc-listing-parents .jc-go { font-size: 13px; }
+.jh-todo-name { font-weight: 600; }
+.jh-todo-links { display: flex; gap: 10px; margin-top: 3px; }
+.jh-todo-links .jc-go { font-size: 12px; font-weight: 400; }

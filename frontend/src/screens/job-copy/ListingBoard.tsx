@@ -60,7 +60,7 @@ export function ListingBoard() {
   const total = page?.status === 'ready' ? page.total : 0;
   const open = (id: string) => { navigateJobCopy(new URL(jobsHref(search, null, id), window.location.origin)); };
   return <div className="ob-screen lb-screen" id="job-details">
-    <header className="lb-head"><h1>求人{page?.status === 'ready' && <small> {total.toLocaleString('ja-JP')}件</small>}</h1><button type="button" className="jc-button" onClick={() => { setReload(n => n + 1); }}>再読み込み</button></header>
+    <header className="lb-head"><h1>求人一覧{page?.status === 'ready' && <small> {total.toLocaleString('ja-JP')}件</small>}</h1><button type="button" className="jc-button" onClick={() => { setReload(n => n + 1); }}>再読み込み</button></header>
     <ListingTabs current="listings" />
     <div className="ob-controls">
       <StatusFilter status={status} counts={countsFromServer(page?.publication_counts)} onChange={next => { setStatus(next); setOffset(0); }} />
