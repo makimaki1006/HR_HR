@@ -705,7 +705,7 @@ pub(super) async fn read(
             return Ok((
                 [(header::CACHE_CONTROL, "private, no-store")],
                 Json(json!({"status":"preparing"})),
-            ))
+            ));
         }
     };
     let data = answer(service, today, scope).await;
