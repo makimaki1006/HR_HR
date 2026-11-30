@@ -55,7 +55,8 @@
 .db-board .db-board-scroll>.db-table {table-layout:auto;min-width:1100px;}
 .db-board .db-board-scroll>.db-table>thead>tr>th {width:auto;min-width:82px;}
 .db-board .db-board-scroll>.db-table>thead>tr>th:first-child {min-width:190px;}
-.db-board .db-board-scroll>.db-table>thead>tr>th:nth-child(2) {min-width:150px;}
+.db-board .db-board-scroll>.db-table>thead>tr>th:nth-child(2) {min-width:64px;}
+.db-board .db-board-scroll>.db-table:not(.db-launch-table)>thead>tr>th:nth-child(3) {min-width:150px;}
 .db-board .db-board-scroll>.db-table>thead>tr>th.db-toggle-column {min-width:150px;white-space:nowrap;font-size:11px;font-weight:600;text-align:right;}
 .db-board-scroll {scroll-margin-top:125px;}
 
@@ -120,7 +121,6 @@
 .db-board .db-scroll-frame{background:#fff;border:1px solid #d4dfe7;border-radius:8px}
 .db-board .db-board-scroll{background:#fff;border-radius:8px}
 .db-board .db-table thead{background:#edf3f6}
-.db-board .db-table>tbody>tr:hover{background:#f6fafb}
-.db-board .db-table>tbody>tr{cursor:pointer}
-.db-board .db-table>thead>tr>th,.db-board .db-table>tbody>tr>th,.db-board .db-table>tbody>tr>td{padding:10px 8px}
+.db-board .db-table>tbody>tr:not(.db-detail):not(.cr-row-open):has(.jc-row-name):hover{background:#f6fafb}
+.db-board .db-table>tbody>tr:has(.jc-row-name){cursor:pointer}
 .db-first-mark{display:inline-block;padding:0 6px;border:1px solid #007c91;border-radius:4px;color:#005a6b;background:#eaf5f7;font-size:11px;font-weight:700;line-height:1.5}
