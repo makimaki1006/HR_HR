@@ -512,3 +512,6 @@ html:has(.competitor) { background: #eef1f6; }
   background: var(--surface-2);
 }
 .cmp-confirm p { margin: 0 0 8px; }
+
+/* 2026-12-01 縦にスクロールしてもタブの帯が見え続ける */
+.cmp-tablist { position: sticky; top: 0; z-index: 20; background: #fff; }
