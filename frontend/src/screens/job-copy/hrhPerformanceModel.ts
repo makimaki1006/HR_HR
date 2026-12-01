@@ -10,8 +10,9 @@ function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return invalid();
   return value as Record<string, unknown>;
 }
-function exactKeys(value: Record<string, unknown>, keys: string[]) {
-  if (Object.keys(value).length !== keys.length || Object.keys(value).some(key => !keys.includes(key))) invalid();
+function exactKeys(value: Record<string, unknown>, keys: string[], optional: string[] = []) {
+  const present = Object.keys(value);
+  if (keys.some(key => !present.includes(key)) || present.some(key => !keys.includes(key) && !optional.includes(key))) invalid();
 }
 export function metricDate(value: unknown): string {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return invalid();
@@ -32,7 +33,9 @@ export function parseHrhPerformance(value: unknown, jobId: string, source: 'hrha
   metricDate(data.captured_at.slice(0, 10));
   const rows = data.rows.map(raw => {
     const row = object(raw);
-    exactKeys(row, ['period_start', 'period_end', 'impressions', 'clicks', 'cost_yen', 'applications']);
+    // AirWork の取得は、有料広告を出していない週に no_paid_ads（真偽）を付ける。数字はその週も 0 で入っているので、印は読み飛ばす
+    exactKeys(row, ['period_start', 'period_end', 'impressions', 'clicks', 'cost_yen', 'applications'], ['no_paid_ads']);
+    if (row.no_paid_ads !== undefined && typeof row.no_paid_ads !== 'boolean') return invalid();
     const start = metricDate(row.period_start); const end = metricDate(row.period_end);
     const impressions = metric(row.impressions); const clicks = metric(row.clicks);
     if (start > end || (impressions !== null && clicks !== null && clicks > impressions)) return invalid();
