@@ -214,9 +214,9 @@ a.jc-row-name, .jc-app a.jc-row-name { color: #0a5fb4; text-decoration: none; }
 .jh-home .jh-todo-table .nt-overdue { margin-left: 0; padding: 0; background: none; color: #b42318; font-size: 12px; }
 .jh-home .jh-todo-table .jc-button { min-height: 28px; padding: 3px 10px; font-size: 12px; white-space: nowrap; }
 .jh-home .jh-todo-table .nt-reason { padding: 1px 7px; border-radius: 4px; }
-/* やることの一覧: 案件名を主に、その下に会社名を小さく。 */
+/* やることの一覧: 案件名を主に、その横に契約回数の印、その下に会社名を小さく。 */
 .jh-home .jh-todo-table th.jh-todo-deal { min-width: 220px; font-weight: 400; }
-.jh-home .jh-todo-deal > .jh-todo-name { display: block; font-weight: 700; font-size: 14px; white-space: normal; overflow-wrap: anywhere; }
+.jh-home .jh-todo-deal > .jh-todo-name { display: inline; font-weight: 700; font-size: 14px; white-space: normal; overflow-wrap: anywhere; }
 .jh-todo-company { display: block; margin-top: 3px; font-size: 12px; color: var(--jc-muted, #52697a); }
 /* 顧客の枠: 見出しと検索欄・開くボタンの下端をそろえる。 */
 .jh-home .jh-customers-head { align-items: center; justify-content: flex-start; gap: 12px 20px; }
