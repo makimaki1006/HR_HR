@@ -438,3 +438,6 @@ table.w8-table.talk-table { border-collapse: separate; border-spacing: 0; }
 .talk-rankcond { padding: 8px 12px; border-radius: 4px; background: rgba(30, 41, 59, 0.5); margin-bottom: 6px; }
 .talk-rankcond .talk-quote { color: #cbd5e1; font-style: italic; }
 .talk-rankcond details { margin-top: 2px; }
+
+/* 2026-12-01 縦にスクロールしてもタブの帯が見え続ける */
+.talk-tabs { position: sticky; top: 0; z-index: 20; background: #0f172a; }

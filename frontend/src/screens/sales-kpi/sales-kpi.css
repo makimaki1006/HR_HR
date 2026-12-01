@@ -206,3 +206,6 @@ th.grp{text-align:center; color:var(--accent); background:var(--accent-soft)}
 .fixlinks a{color:var(--accent); text-decoration:none; font-weight:600}
 .fixlinks a:hover{text-decoration:underline}
 .fixlinks .sh{color:var(--faint); font-weight:400}
+
+/* 2026-12-01 縦にスクロールしてもタブの帯が見え続ける */
+.tabs{position:sticky; top:0; z-index:20; background:var(--bg)}

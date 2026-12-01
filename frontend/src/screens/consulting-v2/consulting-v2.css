@@ -171,3 +171,8 @@ body:has(.cv2) { margin: 0; background: #f4f7fa; }
 .cv2-goal-note { display: block; margin-top: 4px; font-size: 11px; }
 .cv2-first-note { font-size: 12px; }
 .cv2-first-reason { display: block; margin-top: 2px; font-size: 12px; color: var(--cv2-muted); }
+
+/* 2026-12-01 縦にスクロールしても左の切り替えが見え続ける（横並びになる狭い画面は除く） */
+@media (min-width: 1101px) {
+  .cv2-side { position: sticky; top: 0; align-self: start; max-height: 100dvh; overflow-y: auto; }
+}
