@@ -45,6 +45,22 @@ pub(super) fn is_first_contract(record: &Record) -> bool {
         == Some(1.0)
 }
 
+/// 契約の回数（売上回数 number_of_sales）。1 以上の整数だけ。空欄・数値でない値・小数は出さない。
+/// 1 のときは `is_first_contract` と必ず一致する。
+pub(super) fn contract_count(record: &Record) -> Option<i64> {
+    let n = record
+        .value("number_of_sales")
+        .and_then(|v| v.trim().parse::<f64>().ok())?;
+    (n.is_finite() && n >= 1.0 && n.fract() == 0.0 && n < 1e6).then_some(n as i64)
+}
+
+/// 再契約か。契約種別（contract_type）の値に「再契約」を含むとき（「再契約」「FS - 再契約」「CS - 再契約」）。
+pub(super) fn is_recontract(record: &Record) -> bool {
+    record
+        .value("contract_type")
+        .is_some_and(|v| v.contains("再契約"))
+}
+
 #[derive(Serialize, Deserialize, ts_rs::TS)]
 pub(super) struct Launch {
     start: Option<String>,

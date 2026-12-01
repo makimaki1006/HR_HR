@@ -208,6 +208,11 @@ struct DealBoardRow {
     cpa: Option<f64>,
     amount: Option<f64>,
     first_contract: bool,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    contract_count: Option<i64>,
+    #[serde(default)]
+    recontract: bool,
     launch: super::todo_signals::Launch,
     #[serde(default)]
     #[ts(type = "number | null")]
@@ -487,6 +492,8 @@ impl<'a> Metrics<'a> {
                 "media_recent_applications":null,
                 "applications_out_of_scope":!super::todo_signals::eligible(work, today),
                 "first_contract": super::todo_signals::is_first_contract(&work.record),
+                "contract_count": super::todo_signals::contract_count(&work.record),
+                "recontract": super::todo_signals::is_recontract(&work.record),
                 "launch": super::todo_signals::launch(&work.record,snapshot.facts.get(id),today),
                 "listing_count":snapshot.facts.get(id).and_then(|f| f.listings),
                 "zero_applicants":d.is_active && super::todo_signals::zero_applicants(snapshot.facts.get(id)),

@@ -61,7 +61,7 @@ export function DealContract({ dealId, onSaved, onQueued, onDetail }: { dealId: 
       const all = catalog.data.objects.find(object => object.object_type === 'deals')?.groups.flatMap(group => group.properties) ?? [];
       const props = all;
       // 見出しの「担当」に使うコンサル担当も同じ読み取りで受け取る（項目がある場合だけ）。
-      const query = new URLSearchParams({ deal_props: [...DISPLAY_FIELDS, ...HEADER_FIELDS].filter(name => props.some(prop => prop.name === name)).join(','), fresh: '1' });
+      const query = new URLSearchParams({ deal_props: [...new Set<string>([...DISPLAY_FIELDS, ...HEADER_FIELDS])].filter(name => props.some(prop => prop.name === name)).join(','), fresh: '1' });
       const detail = await apiGet<WorkspaceResponse>(`/api/crm/workspace/deals/${encodeURIComponent(dealId)}?${query}`, { signal: ctl.signal, timeoutMs: 35_000 });
       if (ctl.signal.aborted) return;
       if (detail.ok && !detail.data.partial.some(part => part.part === 'selected_properties')) { setData({ props, detail: detail.data }); setError(''); onDetailRef.current?.(detail.data); }

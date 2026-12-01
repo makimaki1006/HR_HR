@@ -47,7 +47,7 @@ const names = () => within(screen.getByRole('table')).getAllByRole('row').slice(
 it('既定の列は8つで、採用・採用単価・金額・採用目標は行の「詳しい数字」を開くと見られる', async () => {
   stub(); await open();
   const headers = [...screen.getByRole('table').querySelectorAll('thead th')].map(th => th.textContent.replace(/ ⇅| ▼| ▲/gu, ''));
-  expect(headers).toEqual(['案件・顧客', '初回契約', 'タグ', '応募（HubSpot・直近4週）', '契約期間・経過日数', '満了まで', '最後の接触', '最後のMTG', '満足度', '担当', '詳しい数字・詳細']);
+  expect(headers).toEqual(['案件・顧客', '契約回数', 'タグ', '応募（HubSpot・直近4週）', '契約期間・経過日数', '満了まで', '最後の接触', '最後のMTG', '満足度', '担当', '詳しい数字・詳細']);
   expect(screen.queryByRole('button', { name: /^(採用|採用単価|金額|採用目標に対して) / })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: `${row(0).name ?? ''}の詳しい数字を開く` }));
   const detail = within(screen.getByRole('table', { name: `${row(0).name ?? ''}の詳しい数字` }));
