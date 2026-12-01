@@ -47,6 +47,7 @@ pub(crate) fn test_state(audit: Option<AuditDb>) -> Arc<AppState> {
             "admin@f-a-c.co.jp".to_string(),
             "hanako@f-a-c.co.jp".to_string(),
             "x@f-a-c.co.jp".to_string(),
+            "boss@f-a-c.co.jp".to_string(),
         ],
         hellowork_db_path: String::new(),
         hellowork_db_enabled: false,

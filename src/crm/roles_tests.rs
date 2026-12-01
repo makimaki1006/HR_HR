@@ -288,8 +288,8 @@ fn state_with(
 ) -> Arc<AppState> {
     let config = AppConfig {
         port: 0,
-        auth_password: "internal-pass".to_string(),
-        auth_password_hash: String::new(),
+        auth_password: String::new(),
+        auth_password_hash: bcrypt::hash("internal-pass", 4).unwrap(),
         external_passwords: Vec::new(),
         allowed_domains: vec!["f-a-c.co.jp".to_string()],
         allowed_domains_extra: Vec::new(),
