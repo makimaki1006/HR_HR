@@ -27,6 +27,8 @@
 .nt-deal-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 8px 0 0; }
 .nt-deal-tags .nt-note { color: #647381; font-size: 12px; }
 .dh-first { display: inline-block; margin-left: 12px; padding: 2px 10px; border-radius: 6px; background: #0f766e; color: #fff; font-size: 14px; font-weight: 700; vertical-align: middle; white-space: nowrap; }
+.dh-nth { background: #5b6672; margin-left: 8px; }
+.dh-re { background: #8a6d00; margin-left: 8px; }
 .nt-plan { display: grid; gap: 8px; margin: 0 0 12px; }
 .nt-plan dt { color: #647381; font-size: 12px; }
 .nt-plan dd { margin: 2px 0 0; font-size: 15px; }

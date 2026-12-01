@@ -15,7 +15,7 @@ last_email?: string | null, last_mtg: string | null, mtg_status: 'ready' | 'outs
 /**
  * 満了から8週を過ぎた終了済みの取引は応募を数えない。
  */
-applications_out_of_scope: boolean, recent_application_ids: Array<string> | null, previous_application_ids: Array<string> | null, unknown_application_ids: Array<string> | null, previous_applications: number | null, applications_change: number | null, interviews: number | null, hires: number | null, target: number | null, achievement: number | null, cpa: number | null, amount: number | null, first_contract: boolean, launch: Launch, listing_count: number | null, zero_applicants: boolean, 
+applications_out_of_scope: boolean, recent_application_ids: Array<string> | null, previous_application_ids: Array<string> | null, unknown_application_ids: Array<string> | null, previous_applications: number | null, applications_change: number | null, interviews: number | null, hires: number | null, target: number | null, achievement: number | null, cpa: number | null, amount: number | null, first_contract: boolean, contract_count: number | null, recontract: boolean, launch: Launch, listing_count: number | null, zero_applicants: boolean, 
 /**
  * 契約の開始日から満了日までの応募数（応募日で数える）。求人票が無い・応募日が不明な応募がある・日付が無いときは null。
  */

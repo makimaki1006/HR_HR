@@ -68,7 +68,7 @@ test('案件一覧の印・日付・並べ替え・絞り込み・20件送りと
   await marks.getByRole('button', { name: 'すべて 23', exact: true }).click();
   // 既定の列は 8 つ。採用・採用単価・金額・採用目標は「詳しい数字」を開くと出る
   await expect(page.getByRole('region', { name: '絞り込み中の応募数' }).locator('strong')).toHaveText(['24件', '1件', '+23件']);
-  await expect(table.locator('thead th')).toHaveText(['案件・顧客 ⇅', '初回契約', 'タグ ⇅', '応募（HubSpot・直近4週） ⇅', '契約期間・経過日数', '満了まで ⇅', '最後の接触 ⇅', '最後のMTG ⇅', '満足度 ⇅', '担当 ⇅', '詳しい数字・詳細']);
+  await expect(table.locator('thead th')).toHaveText(['案件・顧客 ⇅', '契約回数', 'タグ ⇅', '応募（HubSpot・直近4週） ⇅', '契約期間・経過日数', '満了まで ⇅', '最後の接触 ⇅', '最後のMTG ⇅', '満足度 ⇅', '担当 ⇅', '詳しい数字・詳細']);
   // 「順調」は印の先頭（すべての次）に並ぶ
   await expect(marks.getByRole('button').nth(1)).toHaveText(/^順調\s*2$/);
   const good = marks.getByRole('button', { name: '順調 2', exact: true });

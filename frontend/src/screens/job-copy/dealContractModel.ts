@@ -6,7 +6,7 @@ export const CONTRACT_FIELDS = ['contract_plan', 'contract_type', 'contract_star
 export const DISPLAY_FIELDS = [...CONTRACT_FIELDS, 'sales_amount', 'split_sales_amount'] as const;
 export const DELIVERY_PIPELINES = ['21596025', '743961896'];
 /** 案件のページの見出しに出す、契約・成果の欄の外の項目（コンサル担当）。 */
-export const HEADER_FIELDS = ['consultant', 'number_of_sales'] as const;
+export const HEADER_FIELDS = ['consultant', 'number_of_sales', 'contract_type'] as const;
 /** 項目名に付いた作り手の注記（「(20251031更新)」など）を外す。HubSpot の項目名そのものは変えない。 */
 export function fieldLabel(label: string): string {
   return label.replace(/\s*[(（]\s*\d{8}\s*更新\s*[)）]\s*$/u, '').trim() || label;

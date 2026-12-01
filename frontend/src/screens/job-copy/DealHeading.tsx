@@ -39,11 +39,13 @@ export function DealHeading({ deal, head }: { deal: DealSelection; head: DealHea
   // 一覧から来ていない（名前が分からない）ときは、契約・成果の欄が読み終わるまで「読み込んでいます」と出す。
   const name = deal.name.trim() || (head.detail ? head.detail.deal.name ?? '案件名なし' : '案件を読み込んでいます…');
   // 初回契約 = 売上回数が 1（案件一覧・今日やることと同じ判定）。
-  const isFirst = Number(values?.number_of_sales?.trim()) === 1;
+  const sales = Number(values?.number_of_sales?.trim());
+  const count = values?.number_of_sales?.trim() && Number.isInteger(sales) && sales >= 1 ? sales : null;
+  const recontract = (values?.contract_type ?? '').includes('再契約');
   const stage = head.detail?.deal.stage_label;
   const parts = [head.company?.name, consultant ? `担当：${consultant}` : null, stage ? `ステージ：${stage}` : null].filter((part): part is string => Boolean(part));
   return <header className="jc-deal-head dh-head">
-    <div className="dh-title"><h1>{name}{isFirst && <span className="dh-first" data-testid="deal-first-contract">初回契約</span>}</h1><p className="ds-report-entry"><OutLink href={reportUrl({ scope: 'deal', id: deal.id })} label="報告書を作る（新しいタブ）" /></p></div>
+    <div className="dh-title"><h1>{name}{count === 1 && <span className="dh-first" data-testid="deal-first-contract">初回契約</span>}{count !== null && count >= 2 && <span className="dh-first dh-nth" data-testid="deal-contract-count">{String(count)}回目</span>}{recontract && <span className="dh-first dh-re" data-testid="deal-recontract">再契約</span>}</h1><p className="ds-report-entry"><OutLink href={reportUrl({ scope: 'deal', id: deal.id })} label="報告書を作る（新しいタブ）" /></p></div>
     <p className="jc-deal-meta">{parts.map((part, index) => <span key={part}>{index > 0 && <span aria-hidden="true" className="jc-deal-sep">・</span>}{part}</span>)}
       {expiry && <span>{parts.length > 0 && <span aria-hidden="true" className="jc-deal-sep">・</span>}<strong className={`jc-deal-expiry${expiry.tone === 'urgent' ? ' is-urgent' : expiry.tone === 'ended' ? ' is-ended' : ''}`} data-testid="deal-expiry">{expiry.text}</strong></span>}
       {head.detail?.deal.deep_link && <OutLink href={head.detail.deal.deep_link} name="HubSpotで案件を開く" />}</p>

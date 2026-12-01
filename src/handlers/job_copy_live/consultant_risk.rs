@@ -110,6 +110,8 @@ pub(super) async fn read(
             ));
             row["company"] = json!(snapshot.companies.get(&id).and_then(|c| c.1.as_deref()));
             if let Some(d) = snapshot.deals.get(&id) {
+                row["contract_count"] = json!(super::todo_signals::contract_count(&d.record));
+                row["recontract"] = json!(super::todo_signals::is_recontract(&d.record));
                 row["actionyotei"] = json!(d.assignment.actionyotei);
                 row["actionnaiyou"] =
                     json!(snapshot.action_label(d.assignment.actionnaiyou.as_deref()));

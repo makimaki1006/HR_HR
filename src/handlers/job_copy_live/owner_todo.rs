@@ -33,8 +33,9 @@ pub(super) const DEAL_PROPERTIES: &[&str] = &[
     "actionnaiyou",
     "contract_expiration_date",
     "contract_start_date",
-    // 初回契約の判定（売上回数が 1）。`todo_signals::is_first_contract`。契約種別（contract_type）は使わなくなった
+    // 契約の回数（売上回数）と再契約の印（契約種別）。`todo_signals::{is_first_contract, contract_count, is_recontract}`
     "number_of_sales",
+    "contract_type",
 ];
 /// HubSpot の closed / probability は業務上の終了と異なるため参照しない。
 pub(super) const ENDED_STAGES: [&str; 6] = [
@@ -587,7 +588,7 @@ impl Snapshot {
                     .owners
                     .iter()
                     .find(|o| Some(o.id.as_str()) == a.consultant.as_deref());
-                json!({"id":id,"name":deal.record.value("dealname"),"company_id":company.map(|c| &c.0),"company":company.and_then(|c| c.1.as_ref()),"stage":deal.record.value("dealstage").and_then(|s| self.stages.get(s)),"content":content,"due":due.to_string(),"reasons":reasons,"actionyotei":a.actionyotei,"actionnaiyou":a.actionnaiyou,"consultant":consultant.map(|o| format!("{}{}",o.name,if o.archived {"（退職）"} else {""}))})
+                json!({"id":id,"name":deal.record.value("dealname"),"first_contract":super::todo_signals::is_first_contract(&deal.record),"contract_count":super::todo_signals::contract_count(&deal.record),"recontract":super::todo_signals::is_recontract(&deal.record),"company_id":company.map(|c| &c.0),"company":company.and_then(|c| c.1.as_ref()),"stage":deal.record.value("dealstage").and_then(|s| self.stages.get(s)),"content":content,"due":due.to_string(),"reasons":reasons,"actionyotei":a.actionyotei,"actionnaiyou":a.actionnaiyou,"consultant":consultant.map(|o| format!("{}{}",o.name,if o.archived {"（退職）"} else {""}))})
             };
             if !reasons.is_empty() {
                 let mut signal = row(today, None);
