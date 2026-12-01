@@ -10,7 +10,7 @@ import { E2E_EMAIL, E2E_PASSWORD, PR_BASE_URL, PR_PORT } from './pr/helpers/fixt
  *
  * - With JOB_COPY_BASE_URL unset, the server is started like the PR E2E (tests/e2e/pr/global-setup.ts:
  *   E2E_BIN, E2E_FIXTURE_DB, E2E_PR_PORT) and stopped afterwards.
- * - With JOB_COPY_BASE_URL set, that running server is used (it must accept AUTH_PASSWORD=testpass
+ * - With JOB_COPY_BASE_URL set, that running server is used (it must accept AUTH_PASSWORD_LOGIN_EMAILS=e2e@f-a-c.co.jp with the AUTH_MAINTENANCE_PASSWORD_HASH of 'testpass'
  *   for e2e@f-a-c.co.jp, as the PR E2E server does).
  * The login cookie is saved to JOB_COPY_STATE and given to every test.
  */

@@ -1,6 +1,6 @@
 // コンサルKPI v2 (/app/consulting-v2) の E2E。API は架空データ (frontend/src/screens/consulting-v2/__fixtures__) で差し替える。
 // 実行: BASE_URL=http://localhost:9217 E2E_EMAIL=... E2E_PASS=... で起動済みのサーバに対して
-//   (ローカルで AUTH_PASSWORD を設定して起動し、同じ値を E2E_PASS に渡す)。
+//   (ローカルで AUTH_PASSWORD_LOGIN_EMAILS と AUTH_MAINTENANCE_PASSWORD_HASH を設定して起動し、そのパスワードを E2E_PASS に渡す)。
 // スクリーンショット: CV2_SHOTS=出力先ディレクトリ を渡したときだけ撮る (1440 幅)。
 import { test, expect, type Page } from '@playwright/test';
 import { mkdirSync } from 'node:fs';

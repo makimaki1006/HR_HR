@@ -302,6 +302,7 @@ pub(super) fn moc_state() -> Arc<AppState> {
             external_passwords: vec![],
             allowed_domains: vec!["example.test".into()],
             allowed_domains_extra: vec![],
+            password_login_emails: Vec::new(),
             hellowork_db_path: String::new(),
             hellowork_db_enabled: false,
             indeed_db_path: String::new(),
