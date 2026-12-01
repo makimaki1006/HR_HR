@@ -15,7 +15,7 @@ cargo build -j 2 --bin rust_dashboard            # debug ビルド (Discovery �
 python tests/e2e/oidc_local/fake_google.py .      # 偽 Google (リポジトリのルートを渡す)
 
 # OIDC 有効 (23 項目)
-PORT=8080 AUTH_PASSWORD=testpass ALLOWED_DOMAINS=f-a-c.co.jp RENDER=1 HELLOWORK_DB_PATH=data/none.db \
+PORT=8080 AUTH_PASSWORD_LOGIN_EMAILS=e2e@f-a-c.co.jp AUTH_MAINTENANCE_PASSWORD_HASH=（testpass の bcrypt ハッシュ） ALLOWED_DOMAINS=f-a-c.co.jp RENDER=1 HELLOWORK_DB_PATH=data/none.db \
 GOOGLE_OIDC_CLIENT_ID=test-client GOOGLE_OIDC_CLIENT_SECRET=test-secret \
 GOOGLE_OIDC_REDIRECT_URL=http://localhost:8080/auth/google/callback GOOGLE_OIDC_HOSTED_DOMAIN=f-a-c.co.jp \
 GOOGLE_OIDC_DISCOVERY_URL_DEBUG=http://127.0.0.1:9300/.well-known/openid-configuration \

@@ -22,11 +22,13 @@
 | # | 変数 | デフォルト | 用途 | 未設定時影響 | 参照行 |
 |---|------|----------|------|-------------|--------|
 | 1 | `PORT` | `9216` | HTTP リッスンポート | デフォルト使用 | `config.rs:52-55` |
-| 2 | `AUTH_PASSWORD` | `""` | 平文パスワード (社内・無期限) | 認証 OFF (`auth_password.is_empty() && auth_password_hash.is_empty()` 時) | `config.rs:56` |
-| 3 | `AUTH_PASSWORD_HASH` | `""` | bcrypt ハッシュ (社内・無期限、Cargo.toml `bcrypt = "0.16"`) | 同上 | `config.rs:57` |
-| 4 | `AUTH_PASSWORDS_EXTRA` | `""` | 外部期限付きパスワード `pass1:2026-06-30,pass2:2026-12-31` 形式 | 外部認証なし | `config.rs:58` |
+| 2 | `AUTH_PASSWORD` | - | 2026-11-30 から使わない (読まない) | - | - |
+| 3 | `AUTH_PASSWORD_HASH` | - | 2026-11-30 から使わない (読まない)。保守用は `AUTH_MAINTENANCE_PASSWORD_HASH` | - | - |
+| 4 | `AUTH_PASSWORDS_EXTRA` | - | 2026-11-30 から使わない (読まない) | - | - |
+| - | `AUTH_PASSWORD_LOGIN_EMAILS` | `""` | パスワードでのログインを許すメールアドレス (カンマ区切り・保守用の例外。2026-11-30) | メール+パスワードのログインは全員拒否 (Google ログインのみ) | `config.rs` |
+| - | `AUTH_MAINTENANCE_PASSWORD_HASH` | `""` | 保守用パスワードの bcrypt ハッシュ (平文の変数は無い。`htpasswd -nbBC 10 x 決めたパスワード \| cut -d: -f2`)。上のアドレスだけが使う | パスワードのログインは全員拒否 | `config.rs` |
 | 5 | `ALLOWED_DOMAINS` | `f-a-c.co.jp` | 社内ドメイン (カンマ区切り) | 2026-08-10 に cyxen.co.jp を削除 | `config.rs:93` |
-| 6 | `ALLOWED_DOMAINS_EXTRA` | `""` | 外部追加ドメイン | 追加なし | `config.rs:80` |
+| 6 | `ALLOWED_DOMAINS_EXTRA` | - | 2026-11-30 から使わない (読まない) | - | - |
 | 7 | `HELLOWORK_DB_PATH` | `data/hellowork.db` | SQLite ファイルパス | デフォルト | `config.rs:86` |
 | 7b | `HELLOWORK_DB_ENABLED` | 未設定 (読み込まない) | `1` でハローワークDBを展開・読み込む (2026-10-23 から既定 OFF、メモリ節約) | DB 無しで起動。各画面は「未接続」の扱い (赤バナーは出さない、`/health` は unhealthy にしない)。非表示の画面を戻すときは `1` にする | `config.rs` |
 | 8 | `CACHE_TTL_SECS` | `1800` (30 分) | DashMap TTL | デフォルト | `config.rs:88` |

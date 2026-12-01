@@ -137,18 +137,20 @@ impl HubSpotApiConfig {
 pub struct AppConfig {
     /// サーバーポート
     pub port: u16,
-    /// ログインパスワード（平文・社内用・無期限）
+    /// 2026-11-30 から使わない（環境変数は読まない。テストの組み立て用に残す）
     pub auth_password: String,
-    /// ログインパスワード（bcryptハッシュ・社内用・無期限）
+    /// 保守用パスワードの bcrypt ハッシュ。環境変数: AUTH_MAINTENANCE_PASSWORD_HASH（平文の変数は無い）
     pub auth_password_hash: String,
-    /// 外部パスワードリスト（有効期限付き）
-    /// 環境変数: AUTH_PASSWORDS_EXTRA=pass1:2026-06-30,pass2:2026-12-31
+    /// 外部パスワードリスト。2026-11-30 から使わない（環境変数は読まない）
     pub external_passwords: Vec<ExternalPassword>,
     /// 許可ドメインリスト
     pub allowed_domains: Vec<String>,
-    /// 外部用追加許可ドメインリスト
-    /// 環境変数: ALLOWED_DOMAINS_EXTRA=gmail.com,client.co.jp
+    /// 外部用追加許可ドメインリスト。2026-11-30 から使わない（環境変数は読まない）
     pub allowed_domains_extra: Vec<String>,
+    /// パスワードでのログインを許すメールアドレス（保守用の例外）。
+    /// 環境変数: AUTH_PASSWORD_LOGIN_EMAILS=a@example.com,b@example.com（小文字に直して保持）。
+    /// 未設定ならパスワードのログインは全員拒否し、Google ログインだけで入る。
+    pub password_login_emails: Vec<String>,
     /// ハローワークDBパス
     pub hellowork_db_path: String,
     /// ハローワークDBを読み込むか。既定は読み込まない (2026-10-23、使っていないためメモリ節約)。
@@ -197,25 +199,12 @@ impl AppConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(9216),
-            auth_password: env::var("AUTH_PASSWORD").unwrap_or_default(),
-            auth_password_hash: env::var("AUTH_PASSWORD_HASH").unwrap_or_default(),
-            external_passwords: env::var("AUTH_PASSWORDS_EXTRA")
-                .unwrap_or_default()
-                .split(',')
-                .filter(|s| !s.trim().is_empty())
-                .filter_map(|entry| {
-                    let parts: Vec<&str> = entry.trim().splitn(2, ':').collect();
-                    if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() {
-                        Some(ExternalPassword {
-                            password: parts[0].to_string(),
-                            expires: parts[1].to_string(),
-                        })
-                    } else {
-                        tracing::warn!("AUTH_PASSWORDS_EXTRA の形式不正（無視）: {}", entry);
-                        None
-                    }
-                })
-                .collect(),
+            // 2026-11-30: 社内の共通パスワード (AUTH_PASSWORD / AUTH_PASSWORD_HASH) と
+            // 社外の期限付きパスワード (AUTH_PASSWORDS_EXTRA) は読まない。
+            // パスワードのログインは保守用のアドレスと専用のハッシュだけ。
+            auth_password: String::new(),
+            auth_password_hash: env::var("AUTH_MAINTENANCE_PASSWORD_HASH").unwrap_or_default(),
+            external_passwords: Vec::new(),
             // 2026-08-10: cyxen.co.jp を許可ドメインから削除（ユーザー指示）。
             // このドメインのアカウントはログインできなくなる。
             allowed_domains: env::var("ALLOWED_DOMAINS")
@@ -223,7 +212,8 @@ impl AppConfig {
                 .split(',')
                 .map(|s| s.trim().to_lowercase())
                 .collect(),
-            allowed_domains_extra: env::var("ALLOWED_DOMAINS_EXTRA")
+            allowed_domains_extra: Vec::new(),
+            password_login_emails: env::var("AUTH_PASSWORD_LOGIN_EMAILS")
                 .unwrap_or_default()
                 .split(',')
                 .map(|s| s.trim().to_lowercase())
@@ -278,18 +268,6 @@ impl AppConfig {
             );
         }
 
-        // 2026-05-22 セキュリティ修正 (Agent A3 H6): 本番環境で AUTH_PASSWORD (平文)
-        // が設定されている場合、強い警告を発する。AUTH_PASSWORD_HASH (bcrypt) のみ
-        // 使うべき。本番判定は RENDER env で。
-        let is_production = env::var("RENDER").is_ok() || env::var("RENDER_SERVICE_NAME").is_ok();
-        if is_production && !cfg.auth_password.is_empty() {
-            tracing::error!(
-                "[SECURITY] 本番環境で AUTH_PASSWORD (平文) が設定されています。\
-                 AUTH_PASSWORD_HASH (bcrypt) のみを使用してください。\
-                 平文パスワードは認証ログ・メモリダンプ・config 漏洩で即漏洩します。"
-            );
-        }
-
         cfg
     }
 }
@@ -310,6 +288,8 @@ mod tests {
             "AUTH_PASSWORDS_EXTRA",
             "ALLOWED_DOMAINS",
             "ALLOWED_DOMAINS_EXTRA",
+            "AUTH_PASSWORD_LOGIN_EMAILS",
+            "AUTH_MAINTENANCE_PASSWORD_HASH",
             "HELLOWORK_DB_PATH",
             "HELLOWORK_DB_ENABLED",
             "CACHE_TTL_SECS",

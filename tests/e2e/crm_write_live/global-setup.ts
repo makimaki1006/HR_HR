@@ -58,7 +58,6 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
   const server = start('app.log', bin, [], {
     ...env,
     PORT: String(LIVE.appPort),
-    AUTH_PASSWORD: `live-e2e-${process.pid}`,
     ALLOWED_DOMAINS: 'f-a-c.co.jp',
     HELLOWORK_DB_PATH: db, HELLOWORK_DB_ENABLED: '1',
     HUBSPOT_ACCESS_TOKEN: 'fake-live-e2e-token',

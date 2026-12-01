@@ -10,7 +10,7 @@
 
 ■ 使い方
     python scripts/turso_stub_for_local_check.py &
-    TURSO_EXTERNAL_URL=http://127.0.0.1:9401 TURSO_EXTERNAL_TOKEN=stub       PORT=9324 AUTH_PASSWORD=... ./rust_dashboard
+    TURSO_EXTERNAL_URL=http://127.0.0.1:9401 TURSO_EXTERNAL_TOKEN=stub       PORT=9324 AUTH_PASSWORD_LOGIN_EMAILS=... AUTH_MAINTENANCE_PASSWORD_HASH=... ./rust_dashboard
     → /tab/indeed/title?name=警備員 で 9 県のオレンジ帯が出る
 
 ■ 本物の Turso には触らない

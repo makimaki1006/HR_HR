@@ -167,6 +167,7 @@ fn make_test_state(hw_db: LocalDb) -> Arc<AppState> {
         external_passwords: Vec::new(),
         allowed_domains: Vec::new(),
         allowed_domains_extra: Vec::new(),
+        password_login_emails: Vec::new(),
         hellowork_db_path: String::new(),
         hellowork_db_enabled: false,
         indeed_db_path: "data/indeed_insights.db".to_string(),

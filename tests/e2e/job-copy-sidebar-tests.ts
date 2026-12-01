@@ -196,6 +196,8 @@ export function sidebarTests() {
   });
 
   test('固定一覧の検索条件・選択・スクロールを開閉で失わない', async ({ page }) => {
+    // 上の帯を隠して一覧が高くなり、8件が収まってスクロールしなくなるので、一覧があふれる高さにする
+    await page.setViewportSize({ width: 1440, height: 760 });
     const trigger = page.getByRole('button', { name: triggerName });
     await trigger.click();
     await page.getByLabel('求人名・企業名・勤務地で検索').fill('デモ');

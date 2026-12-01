@@ -3,19 +3,21 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ログイン - 求人分析ダッシュボード</title>
+    <title>ログイン - ツール集</title>
     <link rel="stylesheet" href="/static/css/tailwind-precompiled.css?v={{ASSET_V}}">
     <link rel="stylesheet" href="/static/css/dashboard.css?v={{ASSET_V}}">
 </head>
 <body class="bg-navy-900 text-slate-100 min-h-screen flex flex-col items-center justify-start pt-16 pb-8">
     <div class="bg-navy-800 border border-slate-700 rounded-2xl p-8 w-full max-w-md shadow-2xl">
         <div class="text-center mb-8">
-            <h1 class="text-2xl font-bold text-white mb-2">求人分析ダッシュボード</h1>
+            <h1 class="text-2xl font-bold text-white mb-2">ツール集</h1>
             <p class="text-slate-400 text-sm">求人データ ダッシュボード</p>
         </div>
         {{ERROR_HTML}}
         {{GOOGLE_LOGIN_HTML}}
-        <form method="POST" action="/login" class="space-y-4">
+        <details class="mt-2"{{PASSWORD_OPEN}}>
+        <summary class="text-center text-slate-500 text-xs cursor-pointer select-none">保守用のパスワードログイン</summary>
+        <form method="POST" action="/login" class="space-y-4 mt-4">
             <div>
                 <label for="email" class="block text-sm text-slate-300 mb-1">メールアドレス</label>
                 <input type="email" id="email" name="email" required
@@ -38,6 +40,7 @@
                 ログイン
             </button>
         </form>
+        </details>
         <p class="text-center text-slate-500 text-xs mt-6">許可ドメイン: {{DOMAINS}}</p>
     </div>
 
