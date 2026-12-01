@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { apiGet, AuthRequiredError } from '../../api/client';
 import { usePreparingRetry } from '../../shared/preparingRetry';
 import { jobsHref } from './ConsultantRisk';
@@ -20,7 +20,19 @@ const TABS: readonly { key: ListingTab; label: string }[] = [{ key: 'listings', 
 
 /** 「求人一覧」のメニューの中の切り替え。職種の指定と応募理由は、上のメニューから外してここに置く。 */
 export function ListingTabs({ current }: { current: ListingTab }) {
-  return <div className="lb-tabs"><ChoiceSwitch value={current} label="求人のメニュー" options={TABS} onChange={view => { updateJobCopyQuery({ view, deal: null, risk_deal: null }); }} /></div>;
+  // 自分の高さを測り、下に貼り付く状態の行の位置に使う（--lb-tabs-h を上の入れ物に書く）。
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const element = box.current;
+    const host = element?.closest<HTMLElement>('.cm-shell');
+    if (!element || !host || typeof ResizeObserver === 'undefined') return;
+    const apply = () => { host.style.setProperty('--lb-tabs-h', `${String(Math.floor(element.getBoundingClientRect().height))}px`); };
+    apply();
+    const observer = new ResizeObserver(apply);
+    observer.observe(element);
+    return () => { observer.disconnect(); host.style.removeProperty('--lb-tabs-h'); };
+  }, []);
+  return <div className="lb-tabs" ref={box}><ChoiceSwitch value={current} label="求人のメニュー" options={TABS} onChange={view => { updateJobCopyQuery({ view, deal: null, risk_deal: null }); }} /></div>;
 }
 
 /** 担当の求人の一覧。左の「求人を探す」と同じ一覧を 1 画面で見る。行を押すと求人のページへ移る。 */

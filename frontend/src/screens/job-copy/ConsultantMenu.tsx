@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState } from 'react';
+import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { apiGet } from '../../api/client';
 import { DisabledOwnerFilter, OwnerFilter, OwnerFilterPlacement, PendingOwnerFilter, ownerParams } from './OwnerTodo';
@@ -57,10 +57,26 @@ export function ConsultantMenu({ children, inlineHeader = false, onNavigate }: {
   const dealOnly = selected === 'occupations' && !!query.get('deal')?.trim();
   const [ownerTarget, setOwnerTarget] = useState<HTMLDivElement | null>(null);
   const [moreActions, setMoreActions] = useState<MoreActions | null>(null);
+  // 上に貼り付くメニューの高さ（折り返すと変わる）を測り、その下に貼り付く切り替えの位置に使う。
+  const shell = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const host = shell.current;
+    if (!host || typeof ResizeObserver === 'undefined') return;
+    let observed: Element | null = null;
+    const apply = () => {
+      const menu = document.querySelector('.cm-menu');
+      if (menu && menu !== observed) { if (observed) observer.unobserve(observed); observed = menu; observer.observe(menu); }
+      if (menu) host.style.setProperty('--cm-menu-h', `${String(Math.floor(menu.getBoundingClientRect().height))}px`);
+    };
+    const observer = new ResizeObserver(apply);
+    observer.observe(host);
+    apply();
+    return () => { observer.disconnect(); host.style.removeProperty('--cm-menu-h'); };
+  }, []);
   const goHome = (fixed: boolean) => { updateJobCopyQuery({ view: null, company: null, deal: null, listing: null, job: null, risk_deal: null, report: null, from: null, source: fixed ? 'fixed' : null, data: null, demo: null }); onNavigate?.(); };
   const owner = nativeOwner ? <div ref={setOwnerTarget} className="cm-owner" /> : dealOnly ? <DisabledOwnerFilter reason="案件で絞っている間は担当で絞りません" /> : <ConsultantScopeFilter />;
   const menu = <OwnerFilterPlacement value={undefined}><div className="cm-menu">{owner}<nav aria-label="案件管理のメニュー">
     {MENU_ITEMS.map(([view, label]) => <button type="button" key={label} aria-current={!query.has('report') && highlighted === view ? 'page' : undefined} onClick={() => { updateJobCopyQuery({ view, company: null, deal: null, listing: null, job: null, risk_deal: null, report: null, from: null, ...(view === null ? { source: null, data: null, demo: null } : {}) }); onNavigate?.(); }}>{label}</button>)}
   </nav><div className="cm-right"><MoreMenu actions={moreActions} onGoHome={goHome} /></div></div></OwnerFilterPlacement>;
-  return <div className="jc-app cm-shell"><MoreActionsProvider value={setMoreActions}><ConsultantHeaderContent value={inlineHeader ? menu : null}>{!inlineHeader && menu}<OwnerFilterPlacement value={nativeOwner ? ownerTarget : null}>{children}</OwnerFilterPlacement></ConsultantHeaderContent></MoreActionsProvider></div>;
+  return <div className="jc-app cm-shell" ref={shell}><MoreActionsProvider value={setMoreActions}><ConsultantHeaderContent value={inlineHeader ? menu : null}>{!inlineHeader && menu}<OwnerFilterPlacement value={nativeOwner ? ownerTarget : null}>{children}</OwnerFilterPlacement></ConsultantHeaderContent></MoreActionsProvider></div>;
 }

@@ -56,4 +56,4 @@
 .ob-intro details.ob-save-note > p { margin:4px 0 0; }
 
 /* 2026-12-01 縦にスクロールしても、状態のタブと検索を上のメニューの下に見せ続ける */
-.ob-controls { position: sticky; top: 94px; z-index: 15; background: #f4f8fb; padding: 6px 0; }
+.ob-controls { position: sticky; top: calc(var(--cm-menu-h, 49px) + var(--lb-tabs-h, 45px)); z-index: 15; background: #f4f8fb; padding: 6px 0; }
