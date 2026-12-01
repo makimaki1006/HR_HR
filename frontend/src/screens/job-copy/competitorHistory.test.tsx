@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 // 競合の推移: 入口の URL・月ごとの表・条件が違う月の印・記録なし・出来事・報告の1枚。
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { cleanup, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { CompetitorMonth } from '../../generated/CompetitorMonth';
 import { CompetitorHistory, CompetitorMonthDetails } from './CompetitorHistory';
@@ -172,12 +172,11 @@ describe('出来事の一覧で開く', () => {
     const one = job({ competitorMonthly: [latest], versions: [{ id: 'v1', label: 'v1', observedAt: '2026-08-01T09:00:00+09:00', publishedFrom: '2026-08-01T09:00:00+09:00', certainty: 'confirmed', kind: 'published', source: 'test', body: '仕事内容\n給与：月給 22万円', applications: null, note: '' }] });
     const events = buildListingEvents(one, []);
     const target = events.find(event => event.kind === 'competitor');
-    const Harness = () => <ListingOverview job={one} events={events} billing={[]} market={{ state: 'unset' }} selectedId={target?.id ?? null} onSelect={() => undefined} onCompare={() => undefined} onOpenDrawer={() => undefined} />;
+    const Harness = () => <ListingOverview job={one} events={events} billing={[]} market={{ state: 'unset' }} selectedId={target?.id ?? null} onSelect={() => undefined} onCompare={() => undefined} onOpenDrawer={() => undefined} pane="trend" />;
     render(<Harness />);
-    const row = screen.getByRole('button', { name: /競合調査/ });
+    const row = screen.getByRole('article', { name: '出来事の詳細' });
     expect(row.textContent).toContain('競合 86件・給与の中央値（下限） 23.5万円');
     expect(screen.getByTestId('competitor-month').textContent).toContain('未経験（41件）');
     expect(screen.queryByTestId('event-costs')).toBeNull();
-    fireEvent.click(row);
   });
 });
