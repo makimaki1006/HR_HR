@@ -174,5 +174,5 @@ body:has(.cv2) { margin: 0; background: #f4f7fa; }
 
 /* 2026-12-01 縦にスクロールしても左の切り替えが見え続ける（横並びになる狭い画面は除く） */
 @media (min-width: 1101px) {
-  .cv2-side { position: sticky; top: 0; align-self: start; max-height: 100dvh; overflow-y: auto; }
+  .cv2-side { position: sticky; top: 0; align-self: start; height: 100dvh; overflow-y: auto; }
 }

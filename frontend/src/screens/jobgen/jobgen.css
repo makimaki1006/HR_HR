@@ -265,4 +265,4 @@ body{margin:0}
 .jobgen .jg-draft-save .jc-visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 
 /* 2026-12-01 縦にスクロールしてもタブの帯が見え続ける */
-.jobgen .tabs{position:sticky; top:0; z-index:20; background:var(--bg); padding-top:6px}
+.jobgen .tabs{position:sticky; top:0; z-index:20; background:var(--surface)}

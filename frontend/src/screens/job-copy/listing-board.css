@@ -17,3 +17,7 @@
 .lb-table td.lb-nowrap { white-space: nowrap; }
 .lb-table td.lb-muted { color: #8a99a6; }
 .lb-table td.ob-num { font-variant-numeric: tabular-nums; }
+
+/* 2026-12-01 縦にスクロールしても、求人のメニューの切り替えを上のメニュー（.cm-menu、高さ約49px）の下に見せ続ける */
+.lb-tabs { position: sticky; top: 49px; z-index: 15; background: #f4f8fb; }
+.lb-screen .lb-tabs { padding: 6px 0; }

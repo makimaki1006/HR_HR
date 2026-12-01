@@ -54,3 +54,6 @@
 /* 保存先の説明は必要なときに開く。 */
 .ob-intro details.ob-save-note > summary { cursor:pointer; color:#475569; }
 .ob-intro details.ob-save-note > p { margin:4px 0 0; }
+
+/* 2026-12-01 縦にスクロールしても、状態のタブと検索を上のメニューの下に見せ続ける */
+.ob-controls { position: sticky; top: 94px; z-index: 15; background: #f4f8fb; padding: 6px 0; }
