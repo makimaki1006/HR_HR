@@ -201,7 +201,6 @@ await audit(page, `${prefix}-sort`);
   await audit(page, `${prefix}-listing-applicants`);
   await page.getByRole('tab', { name: '市場', exact: true }).click();
   await audit(page, `${prefix}-listing-market`);
-  await page.getByRole('tab', { name: '求人の内容', exact: true }).click();
   await page.locator('.mo-open:visible').click();
   const picker = page.locator('.mo-drawer');
   await expect(picker.locator('.mo-option').last()).toBeVisible();
@@ -258,7 +257,7 @@ await audit(page, `${prefix}-sort`);
   }
   await audit(page, `${prefix}-タイムライン`);
   for (const group of ['本文と画像', 'ほかの求人と比べる', '応募者', '応募理由', 'メモ']) {
-    await page.getByRole('tab', { name: group, exact: true }).click();
+    await page.getByLabel('くわしい分析').getByRole('tab', { name: group, exact: true }).click();
     await audit(page, `${prefix}-${group}`);
   }
 });
