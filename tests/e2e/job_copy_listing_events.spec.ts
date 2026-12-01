@@ -38,23 +38,25 @@ test('掲載開始は課金の最初の週。応募は日別に出て、本文�
   const source_counts = Object.fromEntries(sources.map(name => [name, name === 'ouboriyuu_hiaringu' ? { missing: 0, blank: 39, nonblank: 1 } : { missing: 0, blank: 40, nonblank: 0 }]));
   const reasons = { available: true, source: 'hubspot', basis: 'recorded_applicant_reason', source_property: null, fetched_at: '2026-10-14T09:00:00+09:00', total_applicants: 40, total_source_values: 240, source_counts, items: [{ id: '1'.repeat(64), applicant: rows[0]?.key, text: '家から近いので応募しました', source: 'hubspot', source_property: 'ouboriyuu_hiaringu', application_date: rows[0]?.date, collected_at: null, version_id: null }], selections: [], option_labels: 'unavailable', missing: 0, blank: 239, truncated: false };
   await open(page, { total: 40, missing_date: 0, by_date: byDate, applications: rows, applicant_reasons: reasons });
-  const events = page.locator('.lo-events');
+  await page.getByRole('tab', { name: '推移' }).click();
+  await page.getByRole('button', { name: /すべての週/ }).click();
+  const events = page.locator('.lt-weeks');
   await expect(events).toContainText('掲載を開始');
   await expect(events).toContainText('HubSpot に本文を記録しはじめた');
   await expect(page.getByText('応募を取得した日が分からない')).toHaveCount(0);
   await expect(events).not.toContainText('応募の件数が分かりません');
-  await expect(page.getByTestId('lifeline')).toContainText('応募数（HRハッカー・Indeed の集計）');
   await expect(events).toContainText('掲載が復活');
-  await events.getByRole('button', { name: /男性/ }).last().click();
-  await expect(page.getByTestId('lifeline-selected')).toBeVisible();
-  await expect(events).toContainText('家から近いので応募しました');
+  await page.getByRole('tab', { name: /^応募者/ }).click();
+  await expect(page.getByRole('table', { name: '応募の一覧' })).toContainText('家から近いので応募しました');
   if (SHOTS) await page.screenshot({ path: `${SHOTS}/events-with-applications.png`, fullPage: true });
 });
 
 test('応募が0件の求人は、分からないではなく0件で出す', async ({ page }) => {
   await open(page, { total: 0, missing_date: 0, by_date: {} });
+  await page.getByRole('tab', { name: '推移' }).click();
+  await expect(page.locator('.lt-weeks')).toContainText('¥0');
+  await page.getByRole('tab', { name: /^応募者/ }).click();
   await expect(page.getByTestId('listing-reasons')).toContainText('応募理由の記録はまだありません');
-  await expect(page.getByTestId('lifeline')).toContainText('¥0');
   await expect(page.getByTestId('rail-last-application')).toHaveText('最後の応募：なし');
   await expect(page.getByText('応募を取得した日が分からない')).toHaveCount(0);
   if (SHOTS) await page.screenshot({ path: `${SHOTS}/events-zero-applications.png`, fullPage: true });
@@ -67,8 +69,8 @@ test('応募を読み込めなかったら「読み込み中」で止めず、�
     attempts += 1;
     return attempts === 1 ? route.fulfill({ status: 504, json: { code: 'applicants_timeout' } }) : route.fulfill({ json: ok });
   });
-  const card = page.locator('.lo-card').first();
-  await expect(card).toContainText('応募を読み込めませんでした');
+  await page.getByRole('tab', { name: /^応募者/ }).click();
+  await expect(page.getByRole('tabpanel')).toContainText('応募の記録を読み込めませんでした');
   await expect(page.getByText('応募を読み込み中です。')).toHaveCount(0);
   if (SHOTS) await page.screenshot({ path: `${SHOTS}/events-applications-failed.png`, fullPage: true });
   await page.getByRole('button', { name: 'もう一度読み込む' }).first().click();
@@ -80,6 +82,8 @@ test('応募を読み込めなかったら「読み込み中」で止めず、�
 
 test('30週以上の求人でも出る', async ({ page }) => {
   await open(page, { total: 3, missing_date: 0, by_date: { '2026-07-01': 1, '2026-09-02': 2 } }, {}, 34);
-  await expect(page.locator('.lo-events')).toContainText('掲載を開始');
+  await page.getByRole('tab', { name: '推移' }).click();
+  await page.getByRole('button', { name: /すべての週/ }).click();
+  await expect(page.locator('.lt-weeks')).toContainText('掲載を開始');
   if (SHOTS) await page.screenshot({ path: `${SHOTS}/events-long.png`, fullPage: true });
 });

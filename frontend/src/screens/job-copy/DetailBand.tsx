@@ -43,7 +43,7 @@ function billingNote(n: ReturnType<typeof bandNumbers>): string {
 const SEP = '\u00a0・ ';
 
 /** 詳細を縦にスクロールしても見え続ける上の帯。 */
-export function DetailBand({ job, billing, onOpenFullCompare, latestEvent, onOpenLatest, listingStart = null, listingEnd = null, version = null, onOpenListing, reportHref = null, bodyState = null }: { job: JobCopyRecord; billing: readonly BillingEntry[] | undefined; onOpenFullCompare: () => void; /** いちばん新しい変更（応募は含めない）。 */ latestEvent?: { date: string; title: string } | null; onOpenLatest?: () => void; /** 掲載を始めた日（出来事の「掲載を開始」と同じ日）。分からないとき null。 */ listingStart?: string | null; /** 掲載を終えた日。掲載中なら null。 */ listingEnd?: string | null; /** 表示中の本文の短い名前（「11/13 の本文（最新）」）と、正確な日時の説明。 */ version?: { label: string; detail: ReactNode } | null; /** 「求人の内容 ▸」で求人の内容の小窓を開く。 */ onOpenListing?: () => void; /** 報告書の画面（HubSpot の求人だけ）。 */ reportHref?: string | null; /** 本文の状態（「前の本文と同じ」など）。押せない小さな文字で出す。 */ bodyState?: string | null }) {
+export function DetailBand({ job, billing, actions, lastAction, latestEvent, onOpenLatest, listingStart = null, listingEnd = null, version = null, reportHref = null, bodyState = null }: { job: JobCopyRecord; billing: readonly BillingEntry[] | undefined; actions?: ReactNode; /** ボタンの並びの最後に小さく置くもの。 */ lastAction?: ReactNode; /** いちばん新しい変更（応募は含めない）。 */ latestEvent?: { date: string; title: string } | null; onOpenLatest?: () => void; /** 掲載を始めた日（出来事の「掲載を開始」と同じ日）。分からないとき null。 */ listingStart?: string | null; /** 掲載を終えた日。掲載中なら null。 */ listingEnd?: string | null; /** 表示中の本文の短い名前（「11/13 の本文（最新）」）と、正確な日時の説明。 */ version?: { label: string; detail: ReactNode } | null; /** 報告書の画面（HubSpot の求人だけ）。 */ reportHref?: string | null; /** 本文の状態（「前の本文と同じ」など）。押せない小さな文字で出す。 */ bodyState?: string | null }) {
   const n = bandNumbers(job, billing);
   const label = job.dataSource === 'hubspot' ? publicationLabel(job.listingPublicationStatus ?? null) : null;
   // 終了日は、今の公開状況が「掲載終了」のときだけ出す（掲載中なら、過去の終了の出来事があっても出さない）。
@@ -78,9 +78,10 @@ export function DetailBand({ job, billing, onOpenFullCompare, latestEvent, onOpe
     {/* 常に使う 3 つ。同じ大きさの枠付きで 1 列に並べる。 */}
     <div className="jc-band-actions">
       <div className="jc-band-buttons">
-        <button type="button" className="jc-button" onClick={onOpenFullCompare}>全文を比べる<span aria-hidden="true"> ▸</span></button>
-        {onOpenListing && <button type="button" className="jc-button" onClick={onOpenListing}>求人の内容<span aria-hidden="true"> ▸</span></button>}
+        {actions}
         {reportHref && <a className="jc-button jc-band-report jc-no-print" href={reportHref} target="_blank" rel="noreferrer" title="報告書を作ります。新しいタブで開きます" aria-label="報告書（新しいタブで開きます）"><span aria-hidden="true">↗ </span>報告書</a>}
+        {job.hubspotUrl && <a className="jc-button jc-band-report jc-no-print" href={job.hubspotUrl} target="_blank" rel="noreferrer" title="HubSpot の求人レコードを新しいタブで開きます" aria-label="HubSpot（新しいタブで開きます）"><span aria-hidden="true">↗ </span>HubSpot</a>}
+        {lastAction}
       </div>
       {bodyState && <small className="jc-band-body-state" data-testid="band-body-state">本文：{bodyState}</small>}
     </div>

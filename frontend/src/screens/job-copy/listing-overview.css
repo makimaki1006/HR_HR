@@ -93,24 +93,7 @@ dialog.lo-drawer::backdrop { background: rgb(15 23 42 / 35%); }
   .jc-detail .jc-band-buttons > .jc-button { flex: 0 0 auto; white-space: nowrap; padding-inline: 10px; font-size: 13px; }
 }
 
-/* ライフライン（横の時間軸）。列の幅は見えている幅を週の数で割った幅（96〜160px、--lf-col）。週が多ければ横にスクロール */
-.lf { display: grid; grid-template-columns: 150px minmax(0, 1fr); margin-top: 12px; }
-.lf-labels { display: grid; grid-auto-rows: 40px; grid-template-rows: 34px 68px; border-right: 1px solid var(--jc-border); background: var(--jc-paper); z-index: 3; }
-.lf-head-label, .lf-row-label { display: flex; align-items: center; font-size: 12px; color: var(--jc-muted); line-height: 1.3; padding-right: 8px; }
-.lf-scroll { overflow-x: auto; position: relative; }
-.lf-track { position: relative; min-width: 100%; }
-.lf-row { display: flex; height: 40px; border-bottom: 1px solid #eef2f5; }
-.lf-head { height: 34px; border-bottom: 1px solid #8ea3b3; }
-.lf-cell { flex: 0 0 var(--lf-col, 96px); width: var(--lf-col, 96px); box-sizing: border-box; display: flex; align-items: center; justify-content: center; font-size: 12px; font-variant-numeric: tabular-nums; border-right: 1px solid #f1f4f6; }
-.lf-head .lf-cell { color: var(--jc-muted); font-size: 11px; }
-.lf-zero { color: #8a99a6; }
 /* 週が少ない（掲載を始めたばかり）ときも 1 行に収め、下の行に重ねない。文は 1 列目（掲載開始・今日の印の名前が乗る）の右から始める */
-.lf-empty { display: flex; align-items: center; flex: 1 0 auto; padding-left: 64px; font-size: 12px; color: var(--jc-muted); box-sizing: border-box; white-space: nowrap; }
-.lf-selected { position: absolute; top: 0; bottom: 0; background: rgb(14 116 144 / 14%); border: 2px solid var(--jc-accent); box-sizing: border-box; z-index: 1; pointer-events: none; }
-.lf-marker { position: absolute; top: 0; bottom: 0; border-left: 2px dashed #b45309; z-index: 2; pointer-events: none; }
-.lf-marker span { position: absolute; top: 0; left: 3px; font-size: 10px; background: #fff7ed; color: #9a3412; padding: 0 3px; white-space: nowrap; }
-.lf-marker-start { border-left: 2px solid #0e7490; } .lf-marker-start span { background: #ecfeff; color: #0e7490; }
-.lf-marker-end { border-left: 2px solid #991b1b; } .lf-marker-end span { background: #fef2f2; color: #991b1b; }
 .lo-toggle { font-size: 12px; color: var(--jc-ink); display: inline-flex; align-items: center; gap: 4px; margin-left: auto; }
 .lo-kind { display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: 8px; background: #eef2f5; color: #475b6b; font-size: 10px; font-weight: 400; }
 .lo-attrs { display: block; color: var(--jc-muted); font-weight: 400; font-size: 11px; }
@@ -118,7 +101,6 @@ dialog.lo-drawer::backdrop { background: rgb(15 23 42 / 35%); }
 .lo-kind-application .lo-event-head { padding: 6px 14px; }
 .lo-reasons-of { display: grid; gap: 4px; }
 .lo-kind-application.lo-open .lo-num { background: #475b6b; color: #fff; border-color: #475b6b; }
-.lf-marker span { top: auto; bottom: 2px; }
 
 .lo-application-fields > div { display: grid; grid-template-columns: minmax(120px, 190px) minmax(0, 1fr); gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--jc-border); }
 .lo-application-fields dt { font-weight: 600; }
@@ -126,25 +108,14 @@ dialog.lo-drawer::backdrop { background: rgb(15 23 42 / 35%); }
 @media (max-width: 600px) { .lo-application-fields > div { grid-template-columns: 1fr; gap: 4px; } }
 
 /* 変更は専用の段に置き、隣の週や掲載状況の印へはみ出させない。 */
-.lf-changes { height: 68px; position: relative; z-index: 2; }
-.lf-change-label { display: flex; align-items: center; font-size: 12px; color: var(--jc-muted); }
-.lf-change { margin: 1px; padding: 3px 1px; width: min(calc(100% - 4px), 120px); flex-shrink: 0; box-sizing: border-box; border: 1px solid #b45309; border-radius: 4px; background: #fff7ed; color: #9a3412; font: inherit; font-size: 10px; letter-spacing: normal; line-height: 1.4; cursor: pointer; }
-.lf-change:hover { background: #ffedd5; }
-.lf-change:focus-visible { outline: 2px solid var(--jc-accent); outline-offset: 1px; }
 
-.lf-change span { display: inline-block; white-space: nowrap; }
 /* 出来事の一覧の番号と同じ番号。番号で一覧と見比べる。 */
-.lf-change-num { display: block; font-size: 11px; line-height: 1.3; }
 
 /* 実績なしの案内は列数より広くても、横スクロール枠の中に収める。 */
-.lf-row:has(> .lf-empty) { min-width: max-content; }
 /* 桁の多い金額・件数も、隣の週の値に重ねない。 */
-.lf-cell { overflow-wrap: anywhere; }
 
 /* 最大3つの印の名前を数値より下に積み、最後の行の応募数と重ねない。 */
-.lf-track { padding-bottom: 52px; }
 /* 印の縦線にも数値の先頭を重ねない。変更ボタンの列幅は保つ。 */
-.lf-row[role="row"] > .lf-cell { padding-inline: 3px; }
 
 .lo-more-events { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin: 8px 0 0; color: var(--jc-muted); font-size: 12px; }
 
@@ -165,19 +136,6 @@ dialog.lo-drawer::backdrop { background: rgb(15 23 42 / 35%); }
 .lo-market-now dt { color: var(--jc-muted); font-size: 12px; }
 .lo-market-now dd { margin: 0; font-weight: 700; }
 .lo-market-now p { margin: 0; }
-.lt-root { margin: 20px 0; }
-.lt-root > h2 { margin: 0 0 10px; font-size: 16px; }
-.lt-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
-.lt-card { display: grid; grid-template-rows: auto 1fr auto; gap: 4px; min-height: 104px; padding: 12px 14px; border: 1px solid #b9cfdd; border-radius: 8px; background: var(--jc-paper); color: var(--jc-ink); font: inherit; text-align: left; cursor: pointer; }
-.lt-card:hover:not(:disabled) { border-color: #0a5fb4; background: #f5f9fd; }
-.lt-card[aria-pressed='true'] { border: 2px solid #0a5fb4; padding: 11px 13px; }
-.lt-card strong { font-size: 15px; }
-.lt-card > span:not(.lt-cue) { color: var(--jc-muted); font-size: 12px; line-height: 1.5; }
-.lt-card small { color: #8a4b0f; font-size: 12px; }
-.jc-app .lt-card:disabled { opacity: 1; cursor: not-allowed; background: #f4f6f8; }
-.lt-card:disabled .lt-cue { visibility: hidden; }
-.lt-cue { justify-self: end; }
-.lt-card[aria-pressed='true'] .lt-cue { background: #0a5fb4; border-color: #0a5fb4; color: #fff; }
 .lt-panel { margin-top: 12px; padding: 14px 16px; border: 1px solid var(--jc-border); border-radius: 8px; background: var(--jc-paper); display: grid; gap: 12px; min-width: 0; }
 .lt-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .lt-panel-head h3 { margin: 0; font-size: 15px; }
@@ -188,7 +146,7 @@ dialog.lo-drawer::backdrop { background: rgb(15 23 42 / 35%); }
 .lo-head label.lo-toggle input { margin: 0; }
 /* 常に使う 3 つ（全文を比べる・求人の内容・報告書）。同じ大きさの枠付きで 1 列に。本文の状態はその下の小さな灰色の文字。 */
 .jc-band-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; flex: 0 0 auto; margin-left: auto; }
-.jc-band-buttons { display: flex; flex-wrap: nowrap; gap: 6px; }
+.jc-band-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
 .jc-band-buttons > .jc-button { display: inline-flex; align-items: center; justify-content: center; gap: .25em; color: var(--jc-ink); text-decoration: none; font: inherit; cursor: pointer; }
 .jc-band-buttons > .jc-band-report { color: #0a5fb4; }
 /* 会社・地域・媒体・公開状況の行。言葉の途中では折り返さず、区切りの後ろで次の行へ送る（「…」で切らない）。 */
@@ -206,7 +164,6 @@ dialog.lo-drawer::backdrop { background: rgb(15 23 42 / 35%); }
 .lo-competitor-cond .lo-mark { display: inline-block; padding: 1px 8px; }
 .lo-competitor-month dd { white-space: normal; }
 .lo-competitor-n { display: block; font-size: 11px; font-weight: 400; color: var(--jc-muted); }
-.lf-legend { grid-column: 1 / -1; margin: 6px 0 0; font-size: 12px; color: var(--jc-muted); }
 
 /* 2026-11-24 求人の詳細の見やすさ。
    上の帯は 2 段（1 段目：求人名と操作、2 段目：数字・最新の変更・データの日付）。
@@ -230,15 +187,6 @@ dialog.lo-drawer::backdrop { background: rgb(15 23 42 / 35%); }
 .jc-detail .jc-band-stats .jc-band-data { flex: 1 1 260px; justify-content: flex-end; text-align: right; font-size: 12px; }
 
 /* この求人でやること：札を低くし、操作の印は見出しの横へ。 */
-.lt-root { margin: 0; }
-.lt-root > h2 { margin: 0 0 8px; font-size: 15px; }
-.lt-cards { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
-.lt-card { grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: auto auto; align-items: center; gap: 2px 10px; min-height: 0; padding: 10px 12px; }
-.lt-card[aria-pressed='true'] { padding: 9px 11px; }
-.lt-card strong { grid-column: 1; grid-row: 1; font-size: 14px; }
-.lt-card > span:not(.lt-cue) { grid-column: 1 / -1; grid-row: 2; }
-.lt-card small { grid-column: 1 / -1; }
-.lt-card .lt-cue { grid-column: 2; grid-row: 1; justify-self: end; }
 
 /* 出来事：1 枚の枠に行を並べ、行の境目は細い線。開いた行は左の色の線と薄い地色。 */
 .lo-events { gap: 0; border: 1px solid var(--jc-border); border-radius: 8px; background: var(--jc-paper); overflow: hidden; }
@@ -264,10 +212,10 @@ dialog.lo-drawer::backdrop { background: rgb(15 23 42 / 35%); }
 .lo-more-events { margin-top: 10px; }
 
 /* 市場の今と競合の推移は横に並べる（どちらも必要なときに見るもの）。 */
-.lo-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; min-width: 0; }
+.lo-pair { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; min-width: 0; }
 .lo-pair > .lo-market, .lo-pair > .lo-competitor { margin-top: 0; }
-@media (max-width: 1100px) { .lo-pair { grid-template-columns: minmax(0, 1fr); } .lt-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 800px) { .lo-event-body { padding-left: 14px; } .lt-cards { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 1100px) { .lo-pair { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 800px) { .lo-event-body { padding-left: 14px; } }
 /* 閉じている行の「詳細 ▼」は控えめに（行を押せば開く）。開いた行と、行に乗ったときだけ枠を出す。 */
 .lo-event:not(.lo-open) .lo-caret.jc-open { border-color: transparent; background: transparent; color: var(--jc-muted); }
 .lo-event:not(.lo-open) .lo-event-head:hover .lo-caret.jc-open { border-color: #9fc3d9; color: #0a5fb4; }
@@ -283,3 +231,68 @@ dialog.lo-drawer::backdrop { background: rgb(15 23 42 / 35%); }
 .lo-collapsed > summary span, .lo-line span[role="status"] { color: var(--jc-muted); font-size: 13px; }
 .lo-collapsed[open] > summary { margin-bottom: 10px; }
 .lo-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin: 0; }
+
+
+/* 求人のページ（2026-11-30）: 本文の幅に上限を付け、タブで情報を絞る */
+.jc-detail .jc-band, .jc-detail .jc-detail-cols { max-width: 1180px; margin-inline: auto; }
+.jc-detail .jc-band-actions { max-width: 460px; }
+.lt-analysis { font-size: 12px; align-self: center; }
+.lo-tabs { display: flex; gap: 4px; border-bottom: 2px solid var(--jc-border); }
+.lo-tabs button { font: inherit; font-size: 16px; border: 0; background: none; padding: 10px 22px; color: var(--jc-muted); cursor: pointer; border-bottom: 3px solid transparent; margin-bottom: -2px; }
+.lo-tabs button[aria-selected='true'] { color: #0d6e7a; font-weight: 700; border-bottom-color: #0d6e7a; }
+.lo-tabs button small { margin-left: 5px; font-size: 12px; color: var(--jc-muted); }
+.lo-panel { background: var(--jc-paper); border: 1px solid var(--jc-border); border-top: 0; border-radius: 0 0 8px 8px; padding: 20px 26px; min-width: 0; display: grid; gap: 12px; align-content: start; }
+.lo-main { gap: 0; }
+.lo-main > .lt-panel { margin: 0 0 14px; }
+.lo-panel h2 { margin: 0; font-size: 18px; }
+.lo-panel h2 small { margin-left: 8px; font-weight: 400; font-size: 13px; color: var(--jc-muted); }
+.lo-panel h2.lo-sub { margin-top: 10px; }
+.lo-empty { border: 1px dashed #cbd3dc; border-radius: 8px; padding: 18px; color: var(--jc-muted); margin: 0; }
+.lo-quiet { color: var(--jc-muted); }
+.lo-applicants { width: 100%; border-collapse: collapse; font-size: 15px; }
+.lo-applicants th, .lo-applicants td { border-bottom: 1px solid #e3e8ee; padding: 8px 10px; text-align: left; vertical-align: top; }
+.lo-applicants th { font-size: 13px; color: var(--jc-muted); background: #f7f9fb; }
+.lo-hearing > summary { cursor: pointer; font-weight: 600; }
+.lo-hearing > summary span { margin-left: 10px; font-weight: 400; font-size: 12px; color: var(--jc-muted); }
+.lo-panel .lo-card { border: 0; padding: 0; }
+.jc-listing-gist h2 { margin: 0; }
+.jc-listing-gist-sub { margin-top: 18px !important; }
+.jc-listing-gist-catch { font-size: 18px; margin: 8px 0; }
+.jc-listing-gist-items { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin: 12px 0 18px; }
+.jc-listing-gist-items > div { border: 1px solid #e3e8ee; border-radius: 8px; padding: 14px 18px; }
+.jc-listing-gist-items dt { font-size: 13px; }
+.jc-listing-gist-items dd { font-size: 19px; font-weight: 700; margin-top: 2px; -webkit-line-clamp: 3; }
+.jc-listing-gist-body { display: block; border-left: 4px solid #dde3ea; padding: 6px 16px; max-width: 760px; }
+.jc-listing-gist-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.jc-listing-gist-actions { display: flex; gap: 10px; margin: 0; }
+.lt-head { display: flex; align-items: center; gap: 12px; }
+.lt-head > :first-child { margin: 0; }
+.lt-head .sf-group { margin-left: auto; }
+.lt-head-week { margin-top: 22px; }
+.lt-events { margin: 4px 0 0; font-size: 13px; color: var(--jc-muted); display: flex; flex-wrap: wrap; gap: 2px 14px; }
+.lt-heat-scroll { overflow-x: auto; }
+.lt-heat { border-collapse: collapse; font-size: 13px; width: 100%; }
+.lt-heat th, .lt-heat td { border: 1px solid #e3e8ee; padding: 5px 4px; text-align: center; }
+.lt-heat tbody th { text-align: left; white-space: nowrap; }
+.lt-heat-events td { color: #c0392b; }
+.lt-weeks { width: 100%; border-collapse: collapse; font-size: 15px; margin-top: 4px; }
+.lt-weeks th, .lt-weeks td { border-bottom: 1px solid #e3e8ee; padding: 9px 10px; text-align: left; vertical-align: top; }
+.lt-weeks thead th { font-size: 13px; color: var(--jc-muted); background: #f7f9fb; }
+.lt-weeks tbody th { width: 80px; font-weight: 700; }
+.lt-weeks .lt-n { text-align: right; width: 90px; font-variant-numeric: tabular-nums; }
+.lt-weeks tr.lt-has-event th, .lt-weeks tr.lt-has-event td { background: #fff8ec; }
+.lt-ev-button { display: block; text-align: left; padding: 2px 0; font-size: 14px; }
+.lt-ev-button[aria-pressed='true'] { font-weight: 700; }
+.lt-ev-date { display: inline-block; width: 52px; color: var(--jc-muted); }
+.lo-panel .lo-event { margin-top: 6px; }
+.lo-event-head { grid-template-columns: 34px 52px minmax(0, 1fr) minmax(200px, 300px) auto; display: grid; gap: 10px; align-items: center; padding: 10px 14px; }
+@media (max-width: 800px) { .jc-listing-gist-items { grid-template-columns: minmax(0, 1fr); } .lo-tabs button { padding: 10px 12px; } .lo-panel { padding: 16px; } }
+.lo-applicants .lo-repeat td { color: var(--jc-muted); font-size: 13px; background: #fafbfc; }
+.lo-applicants .lo-detail-row td { background: #f7f9fb; padding: 12px 16px; }
+.lo-applicants .lo-open-row td { background: #f1f7f9; }
+.lt-outside { margin-top: 10px; }
+@media (max-width: 800px) {
+  .jc-detail .jc-band-top { flex-wrap: wrap; }
+  .jc-detail .jc-band-actions { flex: 1 1 100%; max-width: 100%; margin-left: 0; align-items: flex-start; }
+  .jc-detail .jc-band-buttons { justify-content: flex-start; }
+}

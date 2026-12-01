@@ -7,8 +7,7 @@ import { jobs } from './data';
 import type { CopyVersion, JobCopyRecord } from './data';
 import { DetailBand, MarketNowBar } from './DetailBand';
 import { listingPeriodText, marketMonthOverMonth, signedPct } from './detailBandModel';
-import { EventCostTable, LifelineChart, ListingOverview } from './ListingOverview';
-import { buildLifeline, changeMarkerNumbers } from './lifelineModel';
+import { EventCostTable, ListingOverview } from './ListingOverview';
 import { buildListingEvents, eventCostNotes, eventCosts, eventCounts, listingPeriodOf } from './listingEventsModel';
 import type { BillingEntry } from './timelineModel';
 
@@ -65,22 +64,22 @@ describe('上の帯の掲載の期間', () => {
   it('帯に「HRハッカー ・ 掲載中（6/10〜）」と出す。開始日が無ければ期間を出さない', () => {
     vi.useFakeTimers({ now: new Date('2026-11-12T03:00:00Z'), toFake: ['Date'] });
     try {
-      render(<DetailBand job={job} billing={billing} listingStart="2026-06-10" listingEnd={null} onOpenFullCompare={() => undefined} />);
+      render(<DetailBand job={job} billing={billing} listingStart="2026-06-10" listingEnd={null} />);
       expect(screen.getByTestId('band-status').textContent).toBe('HRハッカー\u00a0・ 掲載中（6/10〜）');
       cleanup();
-      render(<DetailBand job={job} billing={billing} onOpenFullCompare={() => undefined} />);
+      render(<DetailBand job={job} billing={billing} />);
       expect(screen.getByTestId('band-status').textContent).toBe('HRハッカー\u00a0・ 掲載中');
       cleanup();
       // 掲載中なのに終了日がある組み合わせ: 終了日は出さない
-      render(<DetailBand job={job} billing={billing} listingStart="2026-06-10" listingEnd="2026-09-01" onOpenFullCompare={() => undefined} />);
+      render(<DetailBand job={job} billing={billing} listingStart="2026-06-10" listingEnd="2026-09-01" />);
       expect(screen.getByTestId('band-status').textContent).toBe('HRハッカー\u00a0・ 掲載中（6/10〜）');
       cleanup();
       const ended: JobCopyRecord = { ...job, listingPublicationStatus: '非公開' };
-      render(<DetailBand job={ended} billing={billing} listingStart="2026-06-10" listingEnd="2026-09-01" onOpenFullCompare={() => undefined} />);
+      render(<DetailBand job={ended} billing={billing} listingStart="2026-06-10" listingEnd="2026-09-01" />);
       expect(screen.getByTestId('band-status').textContent).toBe('HRハッカー\u00a0・ 掲載終了（6/10〜9/1）');
       cleanup();
       // 掲載終了なのに終了の出来事が無い組み合わせ
-      render(<DetailBand job={ended} billing={billing} listingStart="2026-06-10" listingEnd={null} onOpenFullCompare={() => undefined} />);
+      render(<DetailBand job={ended} billing={billing} listingStart="2026-06-10" listingEnd={null} />);
       expect(screen.getByTestId('band-status').textContent).toBe('HRハッカー\u00a0・ 掲載終了（6/10〜、終了日の記録なし）');
     } finally { vi.useRealTimers(); }
   });
@@ -154,7 +153,7 @@ describe('出来事の前後4週の課金と応募1件あたり', () => {
     // 途中までの額（24 日 × 500 = 12,000 円 ÷ 56 件 = 214 円）にすると安く出るので出さない。前の4週（8/15〜9/11）は課金のデータの内側。
     expect(costs).toEqual({ before: { billing: 14000, perApplication: 368, reason: null }, after: { billing: null, perApplication: null, reason: 'billing_ends' }, billingThrough: '2026-10-05' });
     expect(eventCostNotes(at(5), counts, costs, asOf)).toEqual(['課金のデータは10/05までのため、後の4週の課金と1件あたりは出せません。']);
-    render(<ListingOverview job={job} events={events} billing={cut} market={{ state: 'unset' }} selectedId={at(5).id} onSelect={() => undefined} onCompare={() => undefined} onOpenDrawer={() => undefined} />);
+    render(<ListingOverview job={job} events={events} billing={cut} market={{ state: 'unset' }} selectedId={at(5).id} onSelect={() => undefined} onCompare={() => undefined} onOpenDrawer={() => undefined} pane="trend" />);
     expect(screen.getByTestId('cost-after-billing').textContent).toBe('—');
     expect(screen.getByTestId('cost-after-per-application').textContent).toBe('—');
     expect(screen.getByTestId('cost-before-per-application').textContent).toBe('¥368');
@@ -166,7 +165,7 @@ describe('出来事の前後4週の課金と応募1件あたり', () => {
     expect(counts).toEqual({ before: 24, after: 56, beforeDays: 14, afterDays: 28 });
     expect(eventCosts(at(5), counts, billing).before).toEqual({ billing: 7000, perApplication: 292, reason: null });
     const shortStart = events.map(event => event.kind === 'start' ? { ...event, date: '2026-08-29' } : event);
-    render(<ListingOverview job={job} events={shortStart} billing={billing} market={{ state: 'unset' }} selectedId={at(5).id} onSelect={() => undefined} onCompare={() => undefined} onOpenDrawer={() => undefined} />);
+    render(<ListingOverview job={job} events={shortStart} billing={billing} market={{ state: 'unset' }} selectedId={at(5).id} onSelect={() => undefined} onCompare={() => undefined} onOpenDrawer={() => undefined} pane="trend" />);
     const heads = [...screen.getByTestId('event-costs').querySelectorAll('thead th')].map(element => element.textContent);
     expect(heads.slice(1)).toEqual(['前の4週（掲載後14日分）', '後の4週']);
     expect(screen.getByTestId('cost-before-applications').textContent).toBe('24件');
@@ -194,7 +193,7 @@ describe('出来事の前後4週の課金と応募1件あたり', () => {
     expect(screen.getByTestId('cost-after-applications').textContent).toBe('—');
   });
   it('出来事を開くと、前後4週の応募・課金・応募1件あたりの表を出す', () => {
-    render(<ListingOverview job={job} events={events} billing={billing} market={{ state: 'unset' }} selectedId={at(3).id} onSelect={() => undefined} onCompare={() => undefined} onOpenDrawer={() => undefined} />);
+    render(<ListingOverview job={job} events={events} billing={billing} market={{ state: 'unset' }} selectedId={at(3).id} onSelect={() => undefined} onCompare={() => undefined} onOpenDrawer={() => undefined} pane="trend" />);
     expect(screen.getByTestId('cost-before-applications').textContent).toBe('0件');
     expect(screen.getByTestId('cost-after-applications').textContent).toBe('28件');
     expect(screen.getByTestId('cost-before-billing').textContent).toBe('¥28,000');
@@ -208,21 +207,14 @@ describe('出来事の前後4週の課金と応募1件あたり', () => {
 });
 
 describe('週ごとの表の変更の印の番号', () => {
-  it('番号の書き方: 1件・2件・3件以上', () => {
-    expect(changeMarkerNumbers([{ n: 4 }])).toBe('4');
-    expect(changeMarkerNumbers([{ n: 4 }, { n: 7 }])).toBe('4・7');
-    expect(changeMarkerNumbers([{ n: 4 }, { n: 7 }, { n: 9 }])).toBe('4ほか2');
-  });
-  it('印の番号は、出来事の一覧の番号と同じ（8/05 の給与の変更は 3、9/12 の本文の変更は 5）', () => {
-    const lifeline = buildLifeline(job, events, billing, new Date('2026-10-09T03:00:00Z'));
-    if (!lifeline) throw new Error('ライフラインが作れません');
-    render(<LifelineChart lifeline={lifeline} job={job} selectedWeek={null} onSelect={() => undefined} />);
-    expect(screen.getAllByTestId('lifeline-change-num').map(element => element.textContent)).toEqual(['3', '5']);
-    expect(screen.getByRole('button', { name: /^出来事3 2026-08-05 給与を変更/u })).toBeTruthy();
-    cleanup();
-    render(<ListingOverview job={job} events={events} billing={billing} market={{ state: 'unset' }} selectedId={null} onSelect={() => undefined} onCompare={() => undefined} onOpenDrawer={() => undefined} />);
-    const listed = [...document.querySelectorAll('.lo-event')].map(element => [element.querySelector('.lo-num')?.textContent, element.querySelector('.lo-date')?.textContent]);
-    expect(listed).toContainEqual(['3', '8/05']);
-    expect(listed).toContainEqual(['5', '9/12']);
+  it('出来事の番号は、週ごとの出来事から開いた詳細の番号と同じ（8/05 の給与の変更は 3、9/12 の本文の変更は 5）', () => {
+    for (const [index, date, title] of [[3, '8/05', '給与'], [5, '9/12', '本文']] as const) {
+      const event = at(index);
+      render(<ListingOverview job={job} events={events} billing={billing} market={{ state: 'unset' }} selectedId={event.id} onSelect={() => undefined} onCompare={() => undefined} onOpenDrawer={() => undefined} pane="trend" />);
+      const open = document.querySelector('.lo-event.lo-open');
+      expect([open?.querySelector('.lo-num')?.textContent, open?.querySelector('.lo-date')?.textContent]).toEqual([String(index), date]);
+      expect(open?.querySelector('.lo-title')?.textContent).toContain(title);
+      cleanup();
+    }
   });
 });

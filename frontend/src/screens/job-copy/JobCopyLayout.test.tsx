@@ -27,8 +27,10 @@ describe('job copy layout', () => {
     vi.stubGlobal('fetch', fetchSpy);
     render(<JobCopyScreen />);
     // 初期表示は「週ごとの応募」と「出来事」。旧タブは主領域に出ない。
-    expect(screen.getByRole('heading', { name: '求人のライフライン' })).toBeTruthy();
-    expect(screen.getByRole('heading', { name: '出来事（新しい順）' })).toBeTruthy();
+    expect(screen.getByRole('tab', { name: '求人の内容' }).getAttribute('aria-selected')).toBe('true');
+    fireEvent.click(screen.getByRole('tab', { name: '推移' }));
+    expect(screen.getByRole('heading', { name: '週ごとの応募' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: /^週ごとの数字と出来事/ })).toBeTruthy();
     expect(screen.queryByRole('tablist', { name: '求人管理の機能' })).toBeNull();
     expect(screen.queryByRole('dialog', { name: 'くわしい分析' })).toBeNull();
     // タイムラインはページのライフラインと重なるのでタブから外した。URL で開くと、見出しと戻る操作だけを出す。

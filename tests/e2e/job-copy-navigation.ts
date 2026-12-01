@@ -40,20 +40,27 @@ export function jobFeaturePanel(page: Page, key: JobFeature) {
 }
 
 /**
- * 求人の画面の「この求人でやること」の札を開く（2026-11-15 まで一番下の畳んだ「作業」だったもの）。
- * task: 文面を手直しする / リクロジ向けの案を作る / 電話ヒアリングを見る。すでに開いていれば何もしない。
+ * 求人の画面の見出しの右のボタンから作業の欄を開く（手直し・リクロジ向けの案）。電話ヒアリングは「応募者」タブの畳んだ記録を開く。
+ * すでに開いていれば何もしない。
  */
 export async function openWork(page: Page, task: '文面を手直しする' | 'リクロジ向けの案を作る' | '電話ヒアリングを見る' = '文面を手直しする') {
-  const card = page.locator('.lt-card', { hasText: task });
-  await card.waitFor({ state: 'visible' });
-  if (await card.getAttribute('aria-pressed') !== 'true') await card.click();
+  if (task === '電話ヒアリングを見る') {
+    await page.getByRole('tab', { name: /^応募者/ }).click();
+    const record = page.locator('details.lo-hearing');
+    await record.waitFor({ state: 'visible' });
+    if (!await record.evaluate(element => (element as HTMLDetailsElement).open)) await record.locator('summary').click();
+    return;
+  }
+  const button = page.getByRole('button', { name: task === '文面を手直しする' ? '文面を手直しする' : 'リクロジ向けの案', exact: true });
+  await button.waitFor({ state: 'visible' });
+  if (await button.getAttribute('aria-pressed') !== 'true') await button.click();
   await page.getByRole('region', { name: task, exact: true }).waitFor({ state: 'visible' });
 }
 
-/** 「くわしい分析」を指定機能で表示する。「この求人でやること」の札で横画面を開き、タブで切り替える。タブに無い機能は URL の feature で開く。 */
+/** 「くわしい分析」を指定機能で表示する。見出しの右のボタンで横画面を開き、タブで切り替える。タブに無い機能は URL の feature で開く。 */
 export async function openOtherAnalysis(page: Page, label = 'タイムライン') {
   const dialog = page.getByRole('dialog', { name: 'くわしい分析', exact: true });
-  const card = page.locator('.lt-card', { hasText: 'くわしい分析を開く' });
+  const card = page.getByRole('button', { name: /^くわしい分析を開く/ });
   // 求人の非同期読込を待つ。URL から analysis=1 を復元する場合や、すでにドロワーが開いている場合は、背後の札は押せない。
   await dialog.or(card).first().waitFor({ state: 'visible' });
   const feature = Object.entries(jobFeatures).find(([, item]) => item.label === label);

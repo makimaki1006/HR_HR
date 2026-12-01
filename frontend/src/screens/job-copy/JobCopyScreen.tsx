@@ -75,9 +75,10 @@ import { billingEntries, billingEntriesByJob, realBilling } from './timelineMode
 import { DetailBand, MarketNowBar } from './DetailBand';
 import { ListingParents } from './ListingParents';
 import { CompetitorHistory } from './CompetitorHistory';
-import type { ListingTask } from './ListingTasks';
+import { ListingAnalysisLink, ListingTaskButtons } from './ListingTasks';
+import type { ListingTask, ListingTaskOptions } from './ListingTasks';
 import { ListingOverview, useListingMarket } from './ListingOverview';
-import type { ListingDrawerKind } from './ListingOverview';
+import type { ListingDrawerKind, ListingPane } from './ListingOverview';
 import { ListingDrawer } from './ListingDrawer';
 import { buildListingEvents, eventCounts, listingPeriodOf, md } from './listingEventsModel';
 import type { ListingEvent } from './listingEventsModel';
@@ -187,6 +188,7 @@ function CopyDetail({ job, records, comparisonSource, popupNavigation, onAdd, on
   const [selected, setSelected] = useState(current?.id ?? '');
   const [editing, setEditing] = useState<CopyVersion | null>(null);
   // 「この求人でやること」で開いている札（求人ごと）。
+  const [pane, setPane] = useState<ListingPane>('content');
   const [taskState, setTaskState] = useState<{ jobId: string; task: ListingTask | null }>({ jobId: job.id, task: null });
   const task = taskState.jobId === job.id ? taskState.task : null;
   const setTask = (next: ListingTask | null) => { setTaskState({ jobId: job.id, task: next }); };
@@ -261,9 +263,27 @@ function CopyDetail({ job, records, comparisonSource, popupNavigation, onAdd, on
   const rikuroziReady = job.id.startsWith('hubspot-history-') && job.media === 'HRハッカー' && Boolean(job.hubspotId);
   const fromHubSpot = job.id.startsWith('hubspot-history-') && current?.source !== 'HubSpotの現在の本文';
   const versionInfo = current ? { label: current.label, detail: <><p>{fromHubSpot ? 'HubSpotに記録された日時' : '本文を確認した日時'}：{date(current.observedAt)}</p><p>{current.source === 'HubSpotの現在の本文' ? '今回本文を確認した日時です。本文が記録された日時は不明です。' : job.id.startsWith('hubspot-history-') ? '本文がHubSpotに記録された日時です。' : 'ファイルの本文を確認した日時です。'}{listingStartSentence(listingPeriod.start)}</p></> } : null;
+  const tasks: ListingTaskOptions = {
+    active: task, onChange: setTask,
+    edit: {
+      disabled: job.hubspotId ? null : 'HubSpot の求人と結び付いた求人だけで使えます',
+      onOpen: () => { if (!editing && current && canStartEdit) { setEditing(current); setTab('body'); requestAnimationFrame(() => { document.getElementById('jc-manual-editor')?.scrollIntoView({ block: 'start' }); }); } },
+      panel: <>
+        {!current?.body && <p>今の本文が取れていないため、手直しを保存できません。求人を読み込み直して内容を確認してください。</p>}
+        {!job.canWriteDrafts && <p>案を保存する権限または利用設定がありません。</p>}
+        <div className="jc-flow-actions">{!editing && <button className="jc-button" disabled={!canStartEdit} onClick={() => { if (current) { setEditing(current); setTab('body'); } }}>今の文面を手直しする</button>}{draft && <button className="jc-button" disabled={!job.canWriteDrafts || !current?.body || editing?.id === draft.id} onClick={() => { setEditing(draft); setTab('body'); }}>保存済みの案を手直しする</button>}<button className="jc-button" onClick={() => { setBefore(current?.id ?? ''); setAfter(draft?.id ?? current?.id ?? ''); openFeatureFromContent('diff'); }}>今の文面と案を比べる</button>{draft?.draft?.review_status === 'adopted' && <button className="jc-button" onClick={() => { setSelected(draft.id); openFeatureFromContent('body'); }}>採用した案を求人票で見る</button>}</div>
+        {editing && current && <div id="jc-manual-editor"><ManualDraftEditor key={editing.id} job={job} current={current} base={editing} onCancel={() => { setEditing(null); }} onSaved={(saved, revision) => { onDraftSaved(saved, revision); setEditing(null); setBefore(current.id); setAfter(`hubspot-draft-${saved.draft_id}`); openFeatureFromContent('diff'); }} /></div>}
+      </>,
+    },
+    rikurozi: {
+      disabled: rikuroziReady ? null : 'HRハッカーの求人だけで作れます',
+      panel: rikuroziReady && job.hubspotId ? <RikuroziDraftPanel listingId={job.hubspotId} /> : null,
+    },
+    onAnalysis: () => { openFeatureFromContent(jobFeatureMenu.some(feature => feature.id === tab) ? tab : 'body'); },
+  };
   return <article ref={detailElement} className="jc-detail" id="job-details" tabIndex={-1}>
-    <DetailBand job={job} billing={realBillingEntries} listingStart={listingPeriod.start} listingEnd={listingPeriod.end} onOpenFullCompare={() => { setBandCompareOpen(true); }} latestEvent={latestChange} onOpenLatest={() => { if (latestChange) setSelectedEventId(latestChange.id); }} version={versionInfo}
-      onOpenListing={() => { setListingPopupOpen(true); }} reportHref={job.dataSource === 'hubspot' && job.hubspotId && /^\d+$/.test(job.hubspotId) ? reportUrl({ scope: 'listing', id: job.hubspotId }) : null} bodyState={statusLabels[changeStatus(job)]} />
+    <DetailBand job={job} billing={realBillingEntries} listingStart={listingPeriod.start} listingEnd={listingPeriod.end} actions={<ListingTaskButtons options={tasks} />} lastAction={<ListingAnalysisLink options={tasks} />} latestEvent={latestChange} onOpenLatest={() => { if (latestChange) { setSelectedEventId(latestChange.id); setPane('trend'); } }} version={versionInfo}
+      reportHref={job.dataSource === 'hubspot' && job.hubspotId && /^\d+$/.test(job.hubspotId) ? reportUrl({ scope: 'listing', id: job.hubspotId }) : null} bodyState={statusLabels[changeStatus(job)]} />
     <FullTextCompareDialog record={job} open={bandCompareOpen} onClose={() => { setBandCompareOpen(false); }} />
     <FullTextCompareDialog record={job} open={eventCompare !== null} onClose={() => { setEventCompare(null); }} initialLeft={eventCompare?.left} initialRight={eventCompare?.right} />
     <div className="jc-detail-cols"><div className="jc-detail-content">
@@ -272,29 +292,13 @@ function CopyDetail({ job, records, comparisonSource, popupNavigation, onAdd, on
     {!job.hubspotId && <div className="jc-record-meta"><InfoTip className="jc-infotip-left" label="HubSpotの求人と未連携"><p>この求人は、HubSpot の求人レコードとまだつながっていません。つながると、応募の件数と HubSpot へのリンクが表示されます。</p></InfoTip></div>}
     {draft && <p className="jc-notice lo-draft-notice" role="status">確認待ちの案があります。<button type="button" className="jc-button" onClick={() => { openFeatureFromContent('diff'); }}>案の確認・比較を開く</button></p>}
     {message && <p className="jc-message" role="status">{message}</p>}
-    <ListingGist job={job} version={version} onOpenListing={() => { setListingPopupOpen(true); }} />
     <ListingOverview job={job} events={listingEvents} billing={realBillingEntries} market={listingMarket} selectedId={selectedEventId} onSelect={setSelectedEventId}
       onCompare={(left, right) => { setEventCompare({ left, right }); }}
       onOpenDrawer={(kind, event) => { setWhoSelection(event?.previousVersionId && event.versionId ? [event.previousVersionId, event.versionId] : undefined); setDrawer({ kind, event }); }}
       marketSlot={<div className="lo-pair"><MarketNowBar job={job} mode={demo ? 'demo' : 'api'} onIndeedTitleChanged={onIndeedTitleChanged} onOpenMarket={() => { setDrawer({ kind: 'market', event: null }); }} /><CompetitorHistory job={job} /></div>}
-      tasks={{
-        active: task, onChange: setTask,
-        edit: {
-          disabled: job.hubspotId ? null : 'HubSpot の求人と結び付いた求人だけで使えます',
-          onOpen: () => { if (!editing && current && canStartEdit) { setEditing(current); setTab('body'); requestAnimationFrame(() => { document.getElementById('jc-manual-editor')?.scrollIntoView({ block: 'start' }); }); } },
-          panel: <>
-            {!current?.body && <p>今の本文が取れていないため、手直しを保存できません。求人を読み込み直して内容を確認してください。</p>}
-            {!job.canWriteDrafts && <p>案を保存する権限または利用設定がありません。</p>}
-            <div className="jc-flow-actions">{!editing && <button className="jc-button" disabled={!canStartEdit} onClick={() => { if (current) { setEditing(current); setTab('body'); } }}>今の文面を手直しする</button>}{draft && <button className="jc-button" disabled={!job.canWriteDrafts || !current?.body || editing?.id === draft.id} onClick={() => { setEditing(draft); setTab('body'); }}>保存済みの案を手直しする</button>}<button className="jc-button" onClick={() => { setBefore(current?.id ?? ''); setAfter(draft?.id ?? current?.id ?? ''); openFeatureFromContent('diff'); }}>今の文面と案を比べる</button>{draft?.draft?.review_status === 'adopted' && <button className="jc-button" onClick={() => { setSelected(draft.id); openFeatureFromContent('body'); }}>採用した案を求人票で見る</button>}</div>
-            {editing && current && <div id="jc-manual-editor"><ManualDraftEditor key={editing.id} job={job} current={current} base={editing} onCancel={() => { setEditing(null); }} onSaved={(saved, revision) => { onDraftSaved(saved, revision); setEditing(null); setBefore(current.id); setAfter(`hubspot-draft-${saved.draft_id}`); openFeatureFromContent('diff'); }} /></div>}
-          </>,
-        },
-        rikurozi: {
-          disabled: rikuroziReady ? null : 'HRハッカーの求人だけで作れます',
-          panel: rikuroziReady && job.hubspotId ? <RikuroziDraftPanel listingId={job.hubspotId} /> : null,
-        },
-        onAnalysis: () => { openFeatureFromContent(jobFeatureMenu.some(feature => feature.id === tab) ? tab : 'body'); },
-      }} />
+      tasks={tasks} pane={pane} onPaneChange={setPane}
+      contentSlot={<ListingGist job={job} version={version} onOpenListing={() => { setListingPopupOpen(true); }} onCompare={() => { setBandCompareOpen(true); }} />}
+      />
     {drawer && <ListingDrawer wide={drawer.kind === 'billing'} title={drawer.kind === 'who' ? '応募者・応募理由の前後' : drawer.kind === 'market' ? '市場の推移' : '課金・クリック'} onClose={() => { setDrawer(null); }}>
       {drawer.event && <p className="lo-drawer-context">{drawerContext(job, drawer.event, listingEvents, drawer.kind)}</p>}
       {drawer.kind === 'who' && <><ApplicantComposition job={job} {...(whoSelection ? { selection: whoSelection } : {})} onSelectionChange={setWhoSelection} billing={billing} /></>}

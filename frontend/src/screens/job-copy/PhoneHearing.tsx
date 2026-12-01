@@ -21,7 +21,7 @@ export function PhoneHearingContent({ data, loading = false, applicationRows = [
       {data.items.map(card => {
         const attributes = applicantAttributes(applicationRows, card.applicant) || [card.gender, card.age, [card.prefecture, card.municipality].filter(Boolean).join('')].filter(Boolean).join('・');
         return <article className="ph-card" id={`hearing-${card.applicant}`} key={card.applicant} tabIndex={-1}>
-          {onApplication && applicationRows.some(row => row.key === card.applicant && row.date) && <button type="button" className="jc-button" onClick={() => { onApplication(card.applicant); }}>タイムラインのこの応募へ</button>}
+          {onApplication && applicationRows.some(row => row.key === card.applicant && row.date) && <button type="button" className="jc-button" onClick={() => { onApplication(card.applicant); }}>一覧のこの応募へ</button>}
           {attributes && <h3>応募者：{attributes}</h3>}
           <p>応募日：{formatDateJst(card.application_date, '不明')} / 応募媒体：{card.media ?? '記録なし'}</p>
           {card.multi_listing && <p className="lo-note">ほかの求人にも関連する応募</p>}
