@@ -88,7 +88,9 @@ fn sheets() -> Sheets {
     Sheets {
         pending_recordings: None,
         mail_history: crate::handlers::cs_dashboard::empty_history_sheet(),
-        zoom_mtg: crate::handlers::cs_dashboard::empty_history_sheet(),
+        zoom_last_success_at: None,
+        zoom_stale: false,
+        zoom_mtg: tiny(&["deal_id", "date", "kind"], &[]),
         deal: load_tsv("CS_取引"),
         call: load_tsv("CS_通話明細"),
         mtg: load_tsv("CS_MTG"),
@@ -537,9 +539,10 @@ fn リスク2軸の帯が実データと一致する() {
     //   動いたのは1件で、UTC の日付だと契約開始の前日になっていた通話が、日本時間では
     //   開始日当日になり「契約後に一度も接触していない（赤）」から白に移った
     //   （Python で別に数えて一致を確認）。
-    assert_eq!(v["risk"]["ax3"]["白"], 401);
-    assert_eq!(v["risk"]["ax3"]["赤"], 139);
-    assert_eq!(v["risk"]["ax3"]["未測定"], 54);
+    // 2026-12-03: 同一拠点の当日契約へ付け直す。開始前の契約の接触軸は未測定。
+    assert_eq!(v["risk"]["ax3"]["白"], 404);
+    assert_eq!(v["risk"]["ax3"]["赤"], 84);
+    assert_eq!(v["risk"]["ax3"]["未測定"], 106);
 
     // 2026-09-21: 白 548 -> 547 / 未測定 1 -> 2。
     //   金額 0 を「入っていない」扱いに変えたため（0円の契約は存在しない）。
@@ -548,12 +551,12 @@ fn リスク2軸の帯が実データと一致する() {
     assert_eq!(v["risk"]["ax4"]["赤"], 154);
     assert_eq!(v["risk"]["ax4"]["未測定"], 2);
 
-    assert_eq!(band_n(&v, "0＝安定"), 327);
-    assert_eq!(band_n(&v, "1＝要注意"), 241);
-    assert_eq!(band_n(&v, "2＝最優先"), 26);
+    assert_eq!(band_n(&v, "0＝安定"), 384);
+    assert_eq!(band_n(&v, "1＝要注意"), 182);
+    assert_eq!(band_n(&v, "2＝最優先"), 28);
 
     let top = v["risk"]["top"].as_array().unwrap();
-    assert_eq!(top.len(), 26, "最優先の明細が帯の件数と合っていない");
+    assert_eq!(top.len(), 28, "最優先の明細が帯の件数と合っていない");
 }
 
 /// 🔴 「接触の記録が1つも無い」を赤にしないこと。
@@ -565,7 +568,7 @@ fn リスク2軸の帯が実データと一致する() {
 fn 接触の記録が無いものは赤にしない() {
     let v = build_outcome(&sheets(), fixture_day());
     let unmeasured = v["risk"]["ax3"]["未測定"].as_i64().unwrap();
-    assert_eq!(unmeasured, 54);
+    assert_eq!(unmeasured, 106);
 
     // 未測定は帯の計算にも入らない（3軸目が赤でないので、2軸目だけでは最優先にならない）
     let top = v["risk"]["top"].as_array().unwrap();
@@ -625,7 +628,13 @@ fn 開始日が空の取引を契約後に接触ゼロと言い切らない() {
     contacts.insert("空".to_string(), vec![d("2026-03-01"), d("2026-08-01")]);
     contacts.insert("前だけ".to_string(), vec![d("2026-03-01")]);
 
-    let v = super::routes::risk(&[&no_start, &before], &contacts, today);
+    let v = super::routes::risk(
+        &[&no_start, &before],
+        &std::collections::HashMap::new(),
+        &contacts,
+        today,
+        true,
+    );
     let top = v["top"].as_array().unwrap();
     let row = |id: &str| top.iter().find(|r| r["deal_id"] == id).unwrap().clone();
 
@@ -2891,7 +2900,7 @@ fn 今日動く先の並びは名札の本数が先() {
 }
 
 /// D-1a（2026-09-28 藤巻さんの判断）: 今日動く先を担当で絞れるように、名札2本以上の全候補を
-/// `candidates` で返し、`rows` はその先頭 `meta.keep` 件のまま。fixture では候補 243 件・23 名に
+/// `candidates` で返し、`rows` はその先頭 `meta.keep` 件のまま。変更前の fixture では候補 243 件・23 名に
 /// 対して 24 件には 11 名しか出ず、12 名は自分の案件が 1 件も 24 件に入らなかった（08_UIUX改善案 M-4。
 /// 候補を 1 件も持たない 4 名を足すと 27 名中 16 名）。
 /// 画面は担当を選んだときだけ candidates から出す（選んでいないときの見え方は変えない）。
@@ -2902,8 +2911,8 @@ fn 今日動く先は名札2本以上の全候補も返す() {
     let rows = v["rows"].as_array().unwrap();
     assert_eq!(v["meta"]["keep"], 24, "meta.keep");
     // 売上回数を未取得の fixture では初回契約を推定しない。注意2つ以上243件 + 満足度だけで4以下8件。
-    assert_eq!(cand.len(), 251, "売上回数未取得時の候補の件数");
-    assert_eq!(v["meta"]["n_hit"], 251, "n_hit は候補の件数");
+    assert_eq!(cand.len(), 258, "売上回数未取得時の候補の件数");
+    assert_eq!(v["meta"]["n_hit"], 258, "n_hit は候補の件数");
     assert_eq!(rows.len(), 24, "rows は今までどおり keep 件");
     assert_eq!(
         &cand[..rows.len()],
@@ -2929,10 +2938,10 @@ fn 今日動く先は名札2本以上の全候補も返す() {
         }
     }
     assert_eq!(one_flag_low, 8, "注意1本で満足度が低いだけの候補");
-    assert_eq!(v["meta"]["n_flags2"], 243);
+    assert_eq!(v["meta"]["n_flags2"], 250);
     assert_eq!(v["meta"]["n_low_only"], 8);
     assert_eq!(v["meta"]["n_first_overdue"], 0);
-    assert_eq!(v["meta"]["n_hit"], 251);
+    assert_eq!(v["meta"]["n_hit"], 258);
     // 全社の表（rows 24 件）に入らなかった満足度が低い案件は、同じ並びで後ろに続く
     let rows = v["rows"].as_array().unwrap();
     let extra = v["extra_low_satisfaction"].as_array().unwrap();
@@ -2967,14 +2976,14 @@ fn 今日動く先は名札2本以上の全候補も返す() {
     );
     assert!(extra.iter().all(|r| pos(r) >= 24), "上位24件と重なっている");
     let rule = v["meta"]["filter_rule"].as_str().unwrap();
-    assert!(rule.contains("243 件") && rule.contains("8 件"), "{rule}");
+    assert!(rule.contains("250 件") && rule.contains("8 件"), "{rule}");
     let owners = |rs: &[Value]| -> std::collections::BTreeSet<String> {
         rs.iter()
             .map(|r| r["consultant"].as_str().unwrap_or("").to_string())
             .collect()
     };
     let (o24, oall) = (owners(rows), owners(cand));
-    assert_eq!(o24.len(), 11, "24 件に出る担当者の数");
+    assert_eq!(o24.len(), 12, "24 件に出る担当者の数");
     assert_eq!(oall.len(), 23, "売上回数未取得時に候補に出る担当者の数");
     assert!(
         o24.is_subset(&oall),
@@ -3106,8 +3115,8 @@ fn 今日の接触の記録が無いの札は名札と同じ集合を開始済�
         "札の件数が案件一覧の注意の件数と違う"
     );
     assert_eq!(
-        flag_n, 51,
-        "fixture の開始済み・接触ゼロの稼働中（routes.rs の注意の注記と同じ 61 件）"
+        flag_n, 87,
+        "契約への帰属を判定した後の開始済み・接触ゼロの稼働中"
     );
     let started = rows.iter().filter(|r| r["not_started"] != true).count() as u64;
     assert_eq!(
@@ -3527,8 +3536,8 @@ fn 接触の記録が無い名札は開始済みで接触ゼロのときだけ()
             tagged += 1;
         }
     }
-    // fixture で開始済み・接触ゼロの稼働中は 61件（2026-09-18 時点）
-    assert_eq!(tagged, 51);
+    // fixture で開始済み・接触ゼロの稼働中は 87件（2026-09-18 時点）
+    assert_eq!(tagged, 87);
 }
 
 /// N19: 拠点キーが空の取引は採用単価の悪化の判定に使わない（法人で1本にまとめない）。
@@ -3958,7 +3967,9 @@ fn trend_tiny(meta_asof: &str) -> Sheets {
     Sheets {
         pending_recordings: None,
         mail_history: crate::handlers::cs_dashboard::empty_history_sheet(),
-        zoom_mtg: crate::handlers::cs_dashboard::empty_history_sheet(),
+        zoom_last_success_at: None,
+        zoom_stale: false,
+        zoom_mtg: tiny(&["deal_id", "date", "kind"], &[]),
         deal: tiny(
             &[
                 "deal_id",
@@ -4225,7 +4236,9 @@ fn trend_sites() -> Sheets {
     Sheets {
         pending_recordings: None,
         mail_history: crate::handlers::cs_dashboard::empty_history_sheet(),
-        zoom_mtg: crate::handlers::cs_dashboard::empty_history_sheet(),
+        zoom_last_success_at: None,
+        zoom_stale: false,
+        zoom_mtg: tiny(&["deal_id", "date", "kind"], &[]),
         deal: tiny(
             &[
                 "deal_id",
@@ -4592,7 +4605,9 @@ fn handover_tiny() -> Sheets {
     Sheets {
         pending_recordings: None,
         mail_history: crate::handlers::cs_dashboard::empty_history_sheet(),
-        zoom_mtg: crate::handlers::cs_dashboard::empty_history_sheet(),
+        zoom_last_success_at: None,
+        zoom_stale: false,
+        zoom_mtg: tiny(&["deal_id", "date", "kind"], &[]),
         deal: tiny(
             &dh,
             &[
@@ -5455,7 +5470,7 @@ fn 案件の詳細は電話_mtg_交代を新しい順に1本で並べる() {
     assert_eq!(v["meta"]["summary_sheet"], "ok");
     let c = &v["counts"];
     assert_eq!(c["call"], 38, "電話");
-    assert_eq!(c["call_contact"], 24, "60秒超");
+    assert_eq!(c["call_contact"], 13, "契約内の60秒超");
     assert_eq!(c["call_summarized"], 3, "要約あり");
     assert_eq!(c["call_moved_in"], 2, "付け直して来た電話");
     assert_eq!(c["call_outside"], 19, "この取引に付いているが契約期間の外");
@@ -5727,7 +5742,9 @@ fn 案件の詳細の付け直しの印と要約の結合を小さなシート�
     let sh = Sheets {
         pending_recordings: None,
         mail_history: crate::handlers::cs_dashboard::empty_history_sheet(),
-        zoom_mtg: crate::handlers::cs_dashboard::empty_history_sheet(),
+        zoom_last_success_at: None,
+        zoom_stale: false,
+        zoom_mtg: tiny(&["deal_id", "date", "kind"], &[]),
         deal: tiny(
             &[
                 "deal_id",
@@ -6109,7 +6126,7 @@ fn team_status_matches_today_and_board() {
         flags2_in_cands,
         "注意2つ以上の合計が今日動く先の候補（注意2つ以上）と違う"
     );
-    assert_eq!(today["meta"]["n_hit"], 251);
+    assert_eq!(today["meta"]["n_hit"], 258);
     let sum = |k: &str| rows.iter().map(|r| r[k].as_u64().unwrap()).sum::<u64>();
     assert_eq!(
         sum("n_active") + st["meta"]["unknown"]["n_active"].as_u64().unwrap(),
@@ -6420,8 +6437,8 @@ fn act_view_diff_counts_on_fixture() {
     };
     // (新しい件数, 前の件数, 残った, 外れた, 入った)
     let want = [
-        ("top", 35, 26, 26, 0, 9),
-        ("silent", 68, 107, 68, 39, 0),
+        ("top", 36, 28, 28, 0, 8),
+        ("silent", 93, 107, 62, 45, 31),
         ("no_mtg", 11, 104, 11, 93, 0),
     ];
     for (k, n, old, kept, dropped, added) in want {
@@ -6465,7 +6482,7 @@ fn act_view_diff_counts_on_fixture() {
     let r = get("mtg_risk");
     assert!(r["old"].is_null());
     assert_eq!(r["n"], 0);
-    // 外れた理由の内訳（fixture）。接触90日超: 開始前 8・MTG を含めると90日以内 31
+    // 外れた理由の内訳（fixture）。接触90日超: 開始前 8・契約への付け直し後は90日以内 37
     let reasons = |k: &str, pat: &str| {
         get(k)["old"]["dropped_rows"]
             .as_array()
@@ -6475,7 +6492,7 @@ fn act_view_diff_counts_on_fixture() {
             .count()
     };
     assert_eq!(reasons("silent", "契約開始前"), 8);
-    assert_eq!(reasons("silent", "90日以内"), 31);
+    assert_eq!(reasons("silent", "90日以内"), 37);
     // 初回MTG無し: 立ち上がり期 38・メール由来の実施日がある 55
     assert_eq!(reasons("no_mtg", "立ち上がり期"), 38);
     assert_eq!(reasons("no_mtg", "メール由来"), 55);
@@ -6636,7 +6653,9 @@ fn deal_rows_memo_matches_uncached_and_follows_refetch() {
     let flip = Sheets {
         pending_recordings: None,
         mail_history: crate::handlers::cs_dashboard::empty_history_sheet(),
-        zoom_mtg: crate::handlers::cs_dashboard::empty_history_sheet(),
+        zoom_last_success_at: None,
+        zoom_stale: false,
+        zoom_mtg: tiny(&["deal_id", "date", "kind"], &[]),
         all_cached: !sh.all_cached,
         deal: sh.deal.clone(),
         call: sh.call.clone(),
@@ -6716,7 +6735,9 @@ fn act_view_diff_memo_reuses_only_for_the_same_sheets_and_day() {
     let sh2 = Sheets {
         pending_recordings: None,
         mail_history: crate::handlers::cs_dashboard::empty_history_sheet(),
-        zoom_mtg: crate::handlers::cs_dashboard::empty_history_sheet(),
+        zoom_last_success_at: None,
+        zoom_stale: false,
+        zoom_mtg: tiny(&["deal_id", "date", "kind"], &[]),
         deal: sh.deal.clone(),
         call: Arc::new(SheetData {
             header: sh.call.header.clone(),
@@ -7278,10 +7299,10 @@ fn team_without_audit_keeps_counts_and_omits_comparison() {
     assert_eq!(team, before);
     assert!(team["comparison"].is_null());
     assert_eq!(team["status"]["meta"]["n_active"], 594);
-    assert_eq!(team["status"]["meta"]["n_flags2"], 243);
+    assert_eq!(team["status"]["meta"]["n_flags2"], 250);
     // チームの注意2つ以上は243件。売上回数未取得の今日の候補は満足度だけ8件を加えた251件。
     let today = build_today_board(&sh, fixture_day());
-    assert_eq!(today["meta"]["n_hit"], 251);
+    assert_eq!(today["meta"]["n_hit"], 258);
     assert_eq!(
         team["status"]["meta"]["n_flags2"].as_u64().unwrap() as usize,
         today["candidates"]
@@ -7978,4 +7999,209 @@ fn 初回契約は売上回数で決まる() {
         .unwrap()
         .iter()
         .all(|r| !r["reason"].as_str().unwrap().contains("初回契約ではない")));
+}
+
+#[test]
+fn contact_contract_edges_and_30_day_flag_agree_across_views() {
+    let day = super::date10("2026-06-20").unwrap();
+    let mut sh = trend_tiny("2026-06-20");
+    sh.deal = tiny(
+        &[
+            "deal_id",
+            "kyoten_key",
+            "contract_start_date",
+            "contract_expiration_date",
+            "is_active",
+        ],
+        &[
+            &["old", "A", "2026-05-01", "2026-06-09", "TRUE"],
+            &["new", "A", "2026-06-10", "2026-06-19", "TRUE"],
+            &["other", "B", "2026-05-01", "2026-06-30", "TRUE"],
+        ],
+    );
+    sh.owner_hist = tiny(
+        &["deal_id", "owner", "date"],
+        &[&["old", "A", "2026-05-01"], &["new", "B", "2026-06-01"]],
+    );
+    sh.mtg = tiny(&["deal_id", "開催日"], &[]);
+    sh.call = tiny(
+        &["deal_id", "ts", "duration_sec", "call_id"],
+        &[
+            &["new", "2026-05-21", "61", "1"], // 前契約へ一意に帰属（30日ちょうど）
+            &["new", "2026-06-10", "60", "2"],
+            &["new", "2026-06-20", "61", "3"],   // 満了の翌日
+            &["other", "2026-06-21", "61", "4"], // 契約中だが基準日の後
+            &["new", "2026-06-19", "NaN", "5"],
+        ],
+    );
+    let get_row = |id: &str, sh: &Sheets, at| {
+        super::routes::deal_rows(sh, at)
+            .0
+            .into_iter()
+            .find(|r| r["deal_id"] == id)
+            .unwrap()
+    };
+    let flag = |r: &Value, text: &str| r["flags"].as_array().unwrap().iter().any(|f| f == text);
+    let old = get_row("old", &sh, day);
+    assert_eq!(
+        (
+            old["n_contact"].as_u64(),
+            old["days_since_contact"].as_i64()
+        ),
+        (Some(1), Some(30))
+    );
+    for (offset, expected) in [(-1, false), (0, true), (1, true)] {
+        assert_eq!(
+            flag(
+                &get_row("old", &sh, day + chrono::Duration::days(offset)),
+                "接触が30日以上空いている"
+            ),
+            expected
+        );
+    }
+    for id in ["new", "other"] {
+        let row = get_row(id, &sh, day);
+        assert_eq!(row["contact_rate"], 0.0);
+        assert_eq!(row["n_contact"], 0);
+        assert!(row["days_since_contact"].is_null());
+        assert!(flag(&row, "接触の記録が無い"));
+    }
+    let detail = super::deal_detail::build_deal_detail(&sh, None, Some("old"), None, day);
+    assert!(detail["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["call_id"] == "1"
+            && e["attach"]["state"] == "moved_in"
+            && e["contact"] == true));
+    sh.mtg = tiny(
+        &["deal_id", "開催日"],
+        &[&["new", "2026-06-10"], &["new", "2026-06-19"]],
+    );
+    let current = get_row("new", &sh, day);
+    assert_eq!(current["n_contact"], 2);
+    assert_eq!(current["days_since_contact"], 1);
+    assert_eq!(current["contact_rate"], 100.0);
+}
+
+#[tokio::test]
+async fn zoom_failures_keep_latest_success_time_backoff_and_true_empty() {
+    use crate::handlers::call_quality::sheets::{SheetStore, CACHE_TTL};
+    let store = SheetStore::new();
+    let name = super::SHEET_ZOOM_MTG;
+    let retry = super::CALL_SUMMARY_RETRY;
+    let fail = || async { Err(anyhow::anyhow!("unavailable")) };
+    assert!(store.refresh_from(name, fail()).await.is_err());
+    let cold = store.snapshot(name).await;
+    assert!(cold.data.is_none() && cold.last_success_at.is_none());
+    assert!(!cold.needs_refresh(false, retry) && cold.needs_refresh(true, retry));
+    let mut previous = None;
+    let mut cached = true;
+    for date in ["2026-06-10", "2026-06-12"] {
+        let mut sheet = (*tiny(&["deal_id", "date", "kind"], &[&["new", date, "実施"]])).clone();
+        sheet.fetched_at = Instant::now() - CACHE_TTL * 2;
+        let good = store.refresh_from(name, async { Ok(sheet) }).await.unwrap();
+        let saved = store.snapshot(name).await.last_success_at.unwrap();
+        assert!(chrono::Utc::now() - saved >= chrono::Duration::from_std(CACHE_TTL * 2).unwrap());
+        if let Some(old) = previous {
+            assert!(saved >= old);
+        }
+        previous = Some(saved);
+        for _ in 0..2 {
+            assert!(store.refresh_from(name, fail()).await.is_err());
+            let fallback = store.snapshot(name).await;
+            assert!(Arc::ptr_eq(&good, fallback.data.as_ref().unwrap()));
+            assert_eq!(fallback.last_success_at, Some(saved));
+            assert!(fallback.needs_refresh(false, std::time::Duration::ZERO));
+            assert!(!fallback.needs_refresh(false, retry));
+        }
+    }
+    // 背景の通常要求は待機中に再取得しない。ユーザーの読み直しは即座に上書きできる。
+    let skipped = super::optional_sheet_from(&store, name, false, &mut cached, async {
+        panic!("backoff skipped")
+    })
+    .await;
+    assert_eq!(skipped.last_success_at, previous);
+    assert!(!cached);
+    let empty = super::optional_sheet_from(
+        &store,
+        name,
+        true,
+        &mut cached,
+        store.refresh_from(name, async {
+            Ok((*tiny(&["deal_id", "date", "kind"], &[])).clone())
+        }),
+    )
+    .await;
+    assert!(empty.data.unwrap().rows.is_empty() && empty.last_failure.is_none());
+}
+
+#[test]
+fn zoom_partial_does_not_create_contact_alerts_or_zeroes() {
+    let day = super::date10("2026-09-18").unwrap();
+    let mut sh = trend_tiny("2026-09-18");
+    sh.call = tiny(&[], &[]);
+    sh.mtg = tiny(&[], &[]);
+    sh.zoom_mtg = tiny(
+        &["deal_id", "date", "kind"],
+        &[&["d1", "2026-08-05", "実施"]],
+    );
+    sh.zoom_last_success_at = Some("2026-09-17T08:15:00Z".parse().unwrap());
+    let row = |sh: &Sheets, id: &str| {
+        super::routes::deal_rows(sh, day)
+            .0
+            .into_iter()
+            .find(|r| r["deal_id"] == id)
+            .unwrap()
+    };
+    assert_eq!(row(&sh, "d1")["days_since_contact"], 44);
+    sh.zoom_stale = true;
+    let stale = row(&sh, "d1");
+    assert_eq!(stale["n_contact"], 1);
+    assert_eq!(stale["days_since_contact"], 44);
+    assert_eq!(stale["contact_rate"], 50.0);
+    assert!(!stale["flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f == "接触が30日以上空いている"));
+    let meta = super::routes::freshen(serde_json::json!({"meta":{}}), &sh, day);
+    assert_eq!(meta["meta"]["zoom_status"], "stale");
+    assert_eq!(meta["meta"]["zoom_last_success_at"], "2026-09-17T08:15:00Z");
+    assert!(row(&sh, "d2")["n_contact"].is_null());
+    sh.zoom_mtg = super::empty_history_sheet();
+    sh.zoom_last_success_at = None;
+    let cold = row(&sh, "d1");
+    for key in [
+        "days_since_contact",
+        "contact_rate",
+        "n_contact",
+        "contact_touched",
+    ] {
+        assert!(cold[key].is_null(), "{key}: {cold}");
+    }
+    assert_eq!(cold["contact_months"], 2);
+    assert!(!cold["flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f == "接触の記録が無い"));
+    let team = super::routes::build_team(&sh, day);
+    assert!(team["status"]["rows"][0]["no_contact"].is_null());
+    assert!(team["contact"]["month"]["team"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["contacts"]
+        .is_null());
+    sh.zoom_mtg = tiny(&["deal_id", "date", "kind"], &[]);
+    sh.zoom_stale = false;
+    let recovered = row(&sh, "d1");
+    assert_eq!(recovered["n_contact"], 0);
+    assert_eq!(recovered["contact_rate"], 0.0);
+    assert!(recovered["flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f == "接触の記録が無い"));
 }

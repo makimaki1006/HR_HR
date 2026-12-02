@@ -45,7 +45,8 @@ for (const withDifference of [true, false]) {
     await expect(page.locator('#cs-error')).toBeHidden();
     await expect(page.locator('#cs-side button').nth(0)).toHaveText('チームと担当');
     await expect(page.locator('#cs-side button').nth(1)).toHaveText('今日');
-    await expect(page.locator('#cs-side button').nth(2)).toHaveText('案件一覧');
+    await expect(page.locator('#cs-side button').nth(2)).toHaveText('初回契約');
+    await expect(page.locator('#cs-side button').nth(3)).toHaveText('案件一覧');
     const cells = page.locator('#team-tbl tbody tr').first().locator('td');
     await expect(cells.nth(3)).toHaveText(withDifference ? '5+3' : '5');
     await expect(cells.nth(4)).toHaveText(withDifference ? '1−2' : '1');

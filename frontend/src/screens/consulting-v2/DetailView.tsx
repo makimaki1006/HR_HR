@@ -245,20 +245,26 @@ function countsText(c: DetailResponse['counts']): string {
 function Search({ go }: { go: (r: Partial<Route>) => void }) {
   const [q, setQ] = useState('');
   const [submitted, setSubmitted] = useState('');
+  const [reload, setReload] = useState(0);
   const path = submitted === '' ? null : `/api/consulting/deal-detail?q=${encodeURIComponent(submitted)}`;
-  const result = useApi<{ search?: { n_match?: number; rows?: { deal_id: string; name?: string; site?: string; stage?: string; consultant?: string | null; is_active?: boolean }[] } }>(path);
+  const result = useApi<{ search?: { n_match?: number; rows?: { deal_id: string; name?: string; site?: string; stage?: string; consultant?: string | null; is_active?: boolean }[] } }>(path, reload);
+  const submitSearch = (): void => {
+    const query = q.trim();
+    if (query && query === submitted && result.state !== 'loading') setReload((n) => n + 1);
+    else setSubmitted(query);
+  };
   return (
     <Section title="案件を探す">
       <div className="cv2-filters">
         <label className="cv2-field">
           案件名・拠点名の一部
-          <input value={q} onChange={(e) => { setQ(e.target.value); }} onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) setSubmitted(q.trim()); }} />
+          <input value={q} onChange={(e) => { setQ(e.target.value); }} onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) submitSearch(); }} />
         </label>
-        <button type="button" onClick={() => { setSubmitted(q.trim()); }}>探す</button>
+        <button type="button" onClick={submitSearch}>探す</button>
       </div>
       <p className="cv2-dim">案件一覧や今日の画面で案件名を押しても開けます。</p>
       {path !== null && (
-        <Async result={result} onRetry={() => { setSubmitted(`${submitted} `.trim()); }}>
+        <Async result={result} onRetry={() => { setReload((n) => n + 1); }}>
           {(d) => {
             const rows = d.search?.rows ?? [];
             return rows.length === 0 ? (
@@ -290,6 +296,7 @@ function Body({ d, go }: { d: DetailResponse; go: (r: Partial<Route>) => void })
   const today = d.meta.today ?? '';
   const events = d.events ?? [];
   const ownEvents = events.filter(isOwn);
+  const zoomIncomplete = d.meta.zoom_status === 'missing' || d.meta.zoom_status === 'stale';
   const ct = ownEvents.find((e) => e.kind === 'mtg' || e.kind === 'zoom_mtg' || (e.kind === 'call' && e.contact === true));
   const mt = ownEvents.find((e) => e.kind === 'mtg' || e.kind === 'zoom_mtg' || e.kind === 'mail_mtg');
   const sm = ownEvents.find(
@@ -343,12 +350,12 @@ function Body({ d, go }: { d: DetailResponse; go: (r: Partial<Route>) => void })
 
       <div className="cv2-facts">
         <div>
-          <span>最後の接触（MTG・60秒超の電話）</span>
-          {ct ? <><b>{ct.date}</b>{ago(ct.date)} {ct.kind === 'mtg' ? 'MTG（録画）' : ct.kind === 'zoom_mtg' ? 'MTG（Zoom 開催記録）' : `電話 ${durText(ct.duration_sec)}`}</> : <small>この契約の期間に接触の記録が見つかりません（接触していないとは限りません）</small>}
+          <span>{zoomIncomplete ? '確認できた最後の接触' : '最後の接触'}（MTG・60秒超の電話）</span>
+          {ct ? <><b>{ct.date}</b>{ago(ct.date)} {ct.kind === 'mtg' ? 'MTG（録画）' : ct.kind === 'zoom_mtg' ? 'MTG（Zoom 開催記録）' : `電話 ${durText(ct.duration_sec)}`}</> : zoomIncomplete ? <small>最新の Zoom 開催記録を取得できず判定できません</small> : <small>この契約の期間に接触の記録が見つかりません（接触していないとは限りません）</small>}
         </div>
         <div>
-          <span>最後のMTG</span>
-          {mt ? <><b>{mt.date}</b>{ago(mt.date)} {mt.kind === 'mtg' ? '録画（事実）' : mt.kind === 'zoom_mtg' ? 'Zoom 開催記録（事実）' : 'メール由来（推定）'}</> : <small>この契約の期間にMTGの記録が見つかりません（MTGをしていないとは限りません）</small>}
+          <span>{zoomIncomplete ? '確認できた最後のMTG' : '最後のMTG'}</span>
+          {mt ? <><b>{mt.date}</b>{ago(mt.date)} {mt.kind === 'mtg' ? '録画（事実）' : mt.kind === 'zoom_mtg' ? 'Zoom 開催記録（事実）' : 'メール由来（推定）'}</> : zoomIncomplete ? <small>最新の Zoom 開催記録を取得できず判定できません</small> : <small>この契約の期間にMTGの記録が見つかりません（MTGをしていないとは限りません）</small>}
         </div>
         <div>
           <span>満了まで</span>

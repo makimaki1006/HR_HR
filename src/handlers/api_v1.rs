@@ -30,7 +30,7 @@ pub async fn search_companies(
     State(state): State<Arc<AppState>>,
     Query(params): Query<SearchParams>,
 ) -> Json<Value> {
-    if params.q.trim().len() < 2 {
+    if !fetch::valid_search_query(&params.q) {
         return Json(json!({"error": "2文字以上入力してください", "results": [], "count": 0}));
     }
     let sn_db = match &state.salesnow_db {
@@ -38,9 +38,11 @@ pub async fn search_companies(
         None => return Json(json!({"error": "企業DB未接続", "results": [], "count": 0})),
     };
     let q = params.q.clone();
-    let results = tokio::task::spawn_blocking(move || fetch::search_companies(&sn_db, &q))
-        .await
-        .unwrap_or_default();
+    let Ok(results) = fetch::read(move || fetch::search_companies(&sn_db, &q)).await else {
+        return Json(
+            json!({"error": "企業データベースの読み取りに失敗しました", "results": [], "count": 0}),
+        );
+    };
 
     let items: Vec<Value> = results
         .iter()
@@ -80,15 +82,14 @@ pub async fn company_profile(
     };
     let ext_db = state.turso_db.clone();
     let corp = corporate_number.clone();
-    let ctx = tokio::task::spawn_blocking(move || {
-        fetch::build_company_context(&sn_db, ext_db.as_ref(), &db, &corp)
-    })
-    .await
-    .unwrap_or(None);
+    let ctx =
+        fetch::read(move || fetch::build_company_context(&sn_db, ext_db.as_ref(), &db, &corp))
+            .await;
 
     match ctx {
-        Some(ctx) => Json(context_to_json(&ctx)),
-        None => Json(json!({"error": "企業が見つかりません"})),
+        Ok(Some(ctx)) => Json(context_to_json(&ctx)),
+        Ok(None) => Json(json!({"error": "企業が見つかりません"})),
+        Err(()) => Json(json!({"error": "企業データベースの読み取りに失敗しました"})),
     }
 }
 
@@ -106,21 +107,22 @@ pub async fn nearby_companies(
         None => return Json(json!({"error": "求人DB未接続"})),
     };
     let corp = corporate_number.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let detail = fetch::fetch_company_detail(&sn_db, &corp)?;
+    let result = fetch::read(move || {
+        let Some(detail) = fetch::fetch_company_detail(&sn_db, &corp)? else {
+            return Ok(None);
+        };
         let postal = get_str(&detail, "postal_code");
         let pref = get_str(&detail, "prefecture");
         if postal.is_empty() {
-            return None;
+            return Ok(None);
         }
         let nearby = fetch::fetch_nearby_companies(&sn_db, &db, &postal, &corp, &pref);
-        Some((postal, nearby))
+        Ok(Some((postal, nearby)))
     })
-    .await
-    .unwrap_or(None);
+    .await;
 
     match result {
-        Some((postal, nearby)) => {
+        Ok(Some((postal, nearby))) => {
             // 郵便番号は ASCII 数字想定だが、入力経路次第で非 ASCII が混入する可能性があるため
             // char 単位で先頭 3 文字を切り出し (byte slice の UTF-8 panic を回避)。
             let prefix_owned: String = postal.chars().take(3).collect();
@@ -147,7 +149,10 @@ pub async fn nearby_companies(
             let count = items.len();
             Json(json!({"postal_prefix": prefix, "companies": items, "count": count}))
         }
-        None => Json(json!({"error": "企業が見つかりません", "companies": []})),
+        Ok(None) => Json(json!({"error": "企業が見つかりません", "companies": []})),
+        Err(()) => {
+            Json(json!({"error": "企業データベースの読み取りに失敗しました", "companies": []}))
+        }
     }
 }
 
@@ -165,19 +170,20 @@ pub async fn company_postings(
         None => return Json(json!({"error": "求人DB未接続"})),
     };
     let corp = corporate_number.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let detail = fetch::fetch_company_detail(&sn_db, &corp)?;
+    let result = fetch::read(move || {
+        let Some(detail) = fetch::fetch_company_detail(&sn_db, &corp)? else {
+            return Ok(None);
+        };
         let name = get_str(&detail, "company_name");
         let pref = get_str(&detail, "prefecture");
         let total_count = fetch::count_hw_postings(&db, &name, &pref);
         let postings = fetch::fetch_hw_postings_for_company(&db, &name, &pref);
-        Some((name, total_count, postings))
+        Ok(Some((name, total_count, postings)))
     })
-    .await
-    .unwrap_or(None);
+    .await;
 
     match result {
-        Some((name, total_count, postings)) => {
+        Ok(Some((name, total_count, postings))) => {
             let items: Vec<Value> = postings
                 .iter()
                 .map(|r| {
@@ -197,7 +203,10 @@ pub async fn company_postings(
                 json!({"company_name": name, "postings": items, "count": total_count, "shown": items.len()}),
             )
         }
-        None => Json(json!({"error": "企業が見つかりません", "postings": []})),
+        Ok(None) => Json(json!({"error": "企業が見つかりません", "postings": []})),
+        Err(()) => {
+            Json(json!({"error": "企業データベースの読み取りに失敗しました", "postings": []}))
+        }
     }
 }
 

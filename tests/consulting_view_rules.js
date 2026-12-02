@@ -2050,7 +2050,7 @@ check("記録と数字の信頼度: データ品質・MTG の品質・定義と�
   ok(/\.toc\{/.test(html) && /h2\.sec\.mincho\.mid\{/.test(html), "目次（.toc）・節の見出し（h2.sec.mincho.mid）の CSS が無い");
   // MTG の品質の応答が無いとき（形の違う応答）は、黙って節を消さず、無いと書く
   const h2 = run("viewOf('monthly', 'trust').render(__DQ)");
-  ok(h2.includes('id="trust-mtgq"') && h2.includes("MTG の品質 のデータがありません"), "MTG の品質の応答が無いのに黙って節を消している");
+  ok(h2.includes('id="trust-mtgq"') && h2.includes("MTG の品質 のデータは未取得です"), "MTG の品質の応答が無いのに黙って節を消している");
 });
 
 // 2026-09-29 組み替え 段A の検証: 前の画面を節として並べた画面（顧客・チームと担当・成果と継続・記録と数字の信頼度）で、
@@ -4518,7 +4518,7 @@ check("段2 A: 今日動く先の注意は短い書き方（正式名は title �
   const rs = fs.readFileSync(path.join(__dirname, "..", "src/handlers/cs_dashboard/routes.rs"), "utf-8");
   const md = fs.readFileSync(path.join(__dirname, "..", "src/handlers/cs_dashboard/mod.rs"), "utf-8");
   const labels = [...rs.matchAll(/flags\.push\("([^"]+)"\)/g)].map((m) => m[1])
-    .concat([...rs.matchAll(/const TEAM_FLAG_NPS_LOW: &str = "([^"]+)";/g)].map((m) => m[1]))
+    .concat([...rs.matchAll(/const (?:TEAM_FLAG_NPS_LOW|TEAM_FLAG_NO_CONTACT|FLAG_CONTACT_GAP30): &str = "([^"]+)";/g)].map((m) => m[1]))
     .concat([...md.matchAll(/MtgBand::(?:Critical|Yellow) => "([^"]+)"/g)].map((m) => m[1]));
   ok(labels.length >= 10, "Rust から注意の文が拾えない（形が変わった？）: " + labels.length);
   const missing = labels.filter((l) => !run("FLAG_SHORT[" + JSON.stringify(l) + "]"));
@@ -4758,7 +4758,7 @@ check("09 の 6 チームと担当: 表の数は押すとその担当とその�
   /* 属性の中なので & は &amp;（esc） */
   const href = (v, p) => run("esc(hashFor(" + JSON.stringify(v) + ", " + JSON.stringify(p) + "))");
   ok(h.includes('href="' + href("byowner", { c: who }) + '"'), "担当者名が担当者ごとの案件（その担当）へのリンクでない");
-  ok(row.includes('<a class="drill" href="' + href("today", { c: who }) + '"') && row.includes(">3</a>"), "注意2つ以上が今日動く先（その担当）へのリンクでない: " + row);
+  ok(row.includes('<a class="drill" href="' + href("today", { c: who, flags2: "1" }) + '"') && row.includes(">3</a>"), "注意2つ以上が今日動く先（その担当）へのリンクでない: " + row);
   ok(row.includes('href="' + href("byowner", { band: "critical", c: who }) + '"'), "MTGが空いている期間がその担当・重大の区分へのリンクでない");
   ok(row.includes('href="' + href("byowner", { c: who, flag: "接触の記録が無い" }) + '"'), "接触の記録が無いが注意で絞ったリンクでない");
   ok(row.includes('href="' + href("byowner", { c: who, flag: "満足度が4以下" }) + '"'), "NPS 4以下が注意で絞ったリンクでない");
@@ -4985,6 +4985,19 @@ check("09 の 7 成果と継続: 満了月ごとの約60行の表の代わりの
   const sr = (fg.match(/<ul class="sr">([\s\S]*?)<\/ul>/) || [])[1] || "";
   ok((sr.match(/<li>/g) || []).length === n, "読み上げの一覧が満了月ごとでない");
   ok((fg.match(/class="fold figsay"/g) || []).length === 1 && (fg.match(/<ul class="sr">/g) || []).length === 1, "「数字で読む」が二重に出ている");
+});
+
+check("採用目標あり・実績未入力と、本当に達成0件の契約を区別する", () => {
+  const card = (both) => run('resultsKpis({outcome:{goal_act:{has_goal:1,pop:1,both:' + both + ',bands:[{label:"100%以上",n:0}]}}})').split("採用目標に届いた稼働中の契約")[1];
+  ok(card(0).includes("目標あり 1 件") && card(0).includes("承諾数未入力 1 件") && !card(0).includes('class="big">0'), "実績未入力を0件と表示した");
+  ok(card(1).includes('class="big">0') && card(1).includes("承諾数未入力 0 件"), "測定済みの0件がない");
+});
+
+check("Zoom取得失敗では週・月の接触セルと未接触の札を未取得にする", () => {
+  ok(run("contactCell({deals:3, contacts:null, avg:null})").includes("未取得（持ち案件 3 件）"), "欠測の分母を消した");
+  ok(run("contactCell({deals:3, contacts:0, avg:0})").includes("0.00"), "実測ゼロが欠測になった");
+  const html = run('todayNoContactKpi({meta:{no_contact:{label:"接触の記録が無い", n:null, base:3}}}, "")');
+  ok(html.includes("未取得") && !html.includes("0%"), "欠測を0%にした");
 });
 
 check("09 の 7 成果と継続: 札（月次の継続率は結果がそろった月で分母つき・採用目標に届いた件数は対象つき）。money の無い応答では金額の札を出さない", () => {

@@ -119,8 +119,9 @@ it.each([
   vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(JSON.stringify({ ...response, ...state, rows: [], not_started: [] }), { headers: { 'Content-Type': 'application/json' } }))));
   render(<FirstContractView route={parseRoute('?view=first')} go={vi.fn()} />);
   expect(await screen.findByText(state.message)).toBeTruthy();
-  expect(screen.getByRole('heading', { name: '初回契約（0 件）' })).toBeTruthy();
-  expect(screen.getByRole('heading', { name: '開始前の初回契約（0 件）' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: '初回契約（未取得）' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: '開始前の初回契約（未取得）' })).toBeTruthy();
+  expect(screen.queryByText('該当する契約は0件です。')).toBeNull();
   if (state.sales_empty_count) expect(screen.getByText('売上回数が空の稼働中の契約 3 件')).toBeTruthy();
 });
 
@@ -136,4 +137,16 @@ it('関門の言葉は間に合う最後の日・開始前・開始前のMTGを�
   expect(firstGateStatus({ ...base, last_day: '2026-05-01', overdue: true })).toEqual({ text: '期限超過（5/1）', tone: 'overdue' });
   expect(firstGateStatus({ ...base, not_started: true })).toEqual({ text: '開始前', tone: 'unknown' });
   expect(firstGateStatus({ ...base, label: '初回MTGの記録', check: true })).toEqual({ text: '確かめてください（開始前のMTGあり）', tone: 'unknown' });
+});
+
+it('売上回数が一部未取得でも確認済みの行を残し、再取得後の空は0件と表示する', async () => {
+  vi.stubGlobal('fetch', vi.fn()
+    .mockResolvedValueOnce(new Response(JSON.stringify({ ...response, sales_failed_count: 1 }), { headers: { 'Content-Type': 'application/json' } }))
+    .mockResolvedValueOnce(new Response(JSON.stringify({ ...response, rows: [], not_started: [] }), { headers: { 'Content-Type': 'application/json' } })));
+  render(<FirstContractView route={parseRoute('?view=first')} go={vi.fn()} />);
+  expect(await screen.findByRole('heading', { name: '初回契約（確認済み 2 件）' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: '架空の契約甲' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'もう一度読み込む' }));
+  expect(await screen.findByRole('heading', { name: '初回契約（0 件）' })).toBeTruthy();
+  expect(screen.getAllByText('該当する契約は0件です。')).toHaveLength(2);
 });

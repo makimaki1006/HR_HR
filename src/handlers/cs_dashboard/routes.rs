@@ -118,12 +118,16 @@ struct RenewalQuery {
 async fn renewal(Query(q): Query<RenewalQuery>, session: Session) -> Result<Response, CqError> {
     let _ = session;
     let state = cq_state()?;
-    if q.refresh.as_deref() == Some("1") {
-        state.store.invalidate(Some(super::SHEET_DEAL)).await;
-    }
-    let sheets = load(&state.client, &state.store)
-        .await
-        .map_err(|e| CqError::from_anyhow("consulting", e))?;
+    let sheets = super::load_with_refresh(
+        &state.client,
+        &state.store,
+        requested_sheets(
+            q.refresh.as_deref(),
+            &[super::SHEET_DEAL, super::SHEET_META],
+        ),
+    )
+    .await
+    .map_err(|e| CqError::from_anyhow("consulting", e))?;
     let excl = q.exclude_right_censored.as_deref() == Some("1");
     Ok(Json(freshen(build_renewal(&sheets, excl), &sheets, today_jst())).into_response())
 }
@@ -136,14 +140,22 @@ struct OutcomeQuery {
 async fn outcome(Query(q): Query<OutcomeQuery>, session: Session) -> Result<Response, CqError> {
     let _ = session;
     let state = cq_state()?;
-    if q.refresh.as_deref() == Some("1") {
-        for name in [super::SHEET_DEAL, super::SHEET_CALL, super::SHEET_MTG] {
-            state.store.invalidate(Some(name)).await;
-        }
-    }
-    let sheets = load(&state.client, &state.store)
-        .await
-        .map_err(|e| CqError::from_anyhow("consulting", e))?;
+    let sheets = super::load_with_refresh(
+        &state.client,
+        &state.store,
+        requested_sheets(
+            q.refresh.as_deref(),
+            &[
+                super::SHEET_DEAL,
+                super::SHEET_CALL,
+                super::SHEET_MTG,
+                super::SHEET_ZOOM_MTG,
+                super::SHEET_META,
+            ],
+        ),
+    )
+    .await
+    .map_err(|e| CqError::from_anyhow("consulting", e))?;
     Ok(Json(freshen(
         build_outcome(&sheets, today_jst()),
         &sheets,
@@ -203,24 +215,35 @@ struct FocusQuery {
     refresh: Option<String>,
 }
 
+const FOCUS_SHEETS: &[&str] = &[
+    super::SHEET_DEAL,
+    super::SHEET_CALL,
+    super::SHEET_MTG,
+    super::SHEET_HISTORY,
+    super::SHEET_CUSTOMER,
+    super::SHEET_MAIL_MTG,
+    super::SHEET_ZOOM_MTG,
+    super::SHEET_META,
+];
+
+fn requested_sheets<'a>(refresh: Option<&str>, names: &'a [&'a str]) -> &'a [&'a str] {
+    if refresh == Some("1") {
+        names
+    } else {
+        &[]
+    }
+}
+
 async fn focus(Query(q): Query<FocusQuery>, session: Session) -> Result<Response, CqError> {
     let _ = session;
     let state = cq_state()?;
-    if q.refresh.as_deref() == Some("1") {
-        for name in [
-            super::SHEET_DEAL,
-            super::SHEET_CALL,
-            super::SHEET_MTG,
-            super::SHEET_HISTORY,
-            super::SHEET_CUSTOMER,
-            super::SHEET_MAIL_MTG,
-        ] {
-            state.store.invalidate(Some(name)).await;
-        }
-    }
-    let sheets = load(&state.client, &state.store)
-        .await
-        .map_err(|e| CqError::from_anyhow("consulting", e))?;
+    let sheets = super::load_with_refresh(
+        &state.client,
+        &state.store,
+        requested_sheets(q.refresh.as_deref(), FOCUS_SHEETS),
+    )
+    .await
+    .map_err(|e| CqError::from_anyhow("consulting", e))?;
     Ok(Json(freshen(
         build_focus(&sheets, today_jst()),
         &sheets,
@@ -234,17 +257,13 @@ macro_rules! simple_handler {
         async fn $name(Query(q): Query<FocusQuery>, session: Session) -> Result<Response, CqError> {
             let _ = session;
             let state = cq_state()?;
-            if q.refresh.as_deref() == Some("1") {
-                // 🔴 `invalidate(None)` にしない。SheetStore は架電クオリティ・営業KPI と
-                //    共有で、None だと**あちらのキャッシュまで丸ごと消える**。
-                //    捨てるのはこの画面が読むシートだけ。
-                for name in super::SHEETS {
-                    state.store.invalidate(Some(name)).await;
-                }
-            }
-            let sheets = load(&state.client, &state.store)
-                .await
-                .map_err(|e| CqError::from_anyhow("consulting", e))?;
+            let sheets = super::load_with_refresh(
+                &state.client,
+                &state.store,
+                requested_sheets(q.refresh.as_deref(), super::SHEETS),
+            )
+            .await
+            .map_err(|e| CqError::from_anyhow("consulting", e))?;
             Ok(Json(freshen($build(&sheets, today_jst()), &sheets, today_jst())).into_response())
         }
     };
@@ -269,14 +288,13 @@ macro_rules! sales_handler {
         ) -> Result<Response, CqError> {
             let _ = session;
             let state = cq_state()?;
-            if q.refresh.as_deref() == Some("1") {
-                for name in super::SHEETS {
-                    state.store.invalidate(Some(name)).await;
-                }
-            }
-            let sheets = load(&state.client, &state.store)
-                .await
-                .map_err(|e| CqError::from_anyhow("consulting", e))?;
+            let sheets = super::load_with_refresh(
+                &state.client,
+                &state.store,
+                requested_sheets(q.refresh.as_deref(), super::SHEETS),
+            )
+            .await
+            .map_err(|e| CqError::from_anyhow("consulting", e))?;
             let client = app.crm_hubspot();
             let sales = super::first_contract::read_sales(&sheets, client.as_deref()).await;
             let today = today_jst();
@@ -294,14 +312,13 @@ async fn today_board(
 ) -> Result<Response, CqError> {
     let _ = session;
     let state = cq_state()?;
-    if q.refresh.as_deref() == Some("1") {
-        for name in super::SHEETS {
-            state.store.invalidate(Some(name)).await;
-        }
-    }
-    let sheets = load(&state.client, &state.store)
-        .await
-        .map_err(|e| CqError::from_anyhow("consulting", e))?;
+    let sheets = super::load_with_refresh(
+        &state.client,
+        &state.store,
+        requested_sheets(q.refresh.as_deref(), super::SHEETS),
+    )
+    .await
+    .map_err(|e| CqError::from_anyhow("consulting", e))?;
     let client = app.crm_hubspot();
     let sales = super::first_contract::read_sales(&sheets, client.as_deref()).await;
     let today = today_jst();
@@ -326,14 +343,13 @@ async fn first_contract(
     .await
     .map(|_| ());
     let state = cq_state()?;
-    if q.refresh.as_deref() == Some("1") {
-        for name in super::SHEETS {
-            state.store.invalidate(Some(name)).await;
-        }
-    }
-    let sheets = load(&state.client, &state.store)
-        .await
-        .map_err(|e| CqError::from_anyhow("consulting", e))?;
+    let sheets = super::load_with_refresh(
+        &state.client,
+        &state.store,
+        requested_sheets(q.refresh.as_deref(), super::SHEETS),
+    )
+    .await
+    .map_err(|e| CqError::from_anyhow("consulting", e))?;
     let today = today_jst();
     let client = app.crm_hubspot();
     let sales = super::first_contract::read_sales(&sheets, client.as_deref()).await;
@@ -355,14 +371,13 @@ async fn team(
     Query(q): Query<FocusQuery>,
 ) -> Result<Response, CqError> {
     let state = cq_state()?;
-    if q.refresh.as_deref() == Some("1") {
-        for name in super::SHEETS {
-            state.store.invalidate(Some(name)).await;
-        }
-    }
-    let sheets = load(&state.client, &state.store)
-        .await
-        .map_err(|e| CqError::from_anyhow("consulting", e))?;
+    let sheets = super::load_with_refresh(
+        &state.client,
+        &state.store,
+        requested_sheets(q.refresh.as_deref(), super::SHEETS),
+    )
+    .await
+    .map_err(|e| CqError::from_anyhow("consulting", e))?;
     let (value, sheets) = tokio::task::spawn_blocking(move || {
         let today = today_jst();
         (freshen(build_team(&sheets, today), &sheets, today), sheets)
@@ -383,15 +398,13 @@ async fn results(
 ) -> Result<Response, CqError> {
     let _ = session;
     let state = cq_state()?;
-    if q.refresh.as_deref() == Some("1") {
-        // 🔴 `invalidate(None)` にしない（架電クオリティ・営業KPI のキャッシュまで消える）
-        for name in super::SHEETS {
-            state.store.invalidate(Some(name)).await;
-        }
-    }
-    let sheets = load(&state.client, &state.store)
-        .await
-        .map_err(|e| CqError::from_anyhow("consulting", e))?;
+    let sheets = super::load_with_refresh(
+        &state.client,
+        &state.store,
+        requested_sheets(q.refresh.as_deref(), super::SHEETS),
+    )
+    .await
+    .map_err(|e| CqError::from_anyhow("consulting", e))?;
     let excl = q.exclude_right_censored.as_deref() == Some("1");
     let client = app.crm_hubspot();
     let sales = super::first_contract::read_sales(&sheets, client.as_deref()).await;
@@ -406,6 +419,7 @@ async fn results(
 
 #[derive(Debug, Deserialize)]
 struct CustomerQuery {
+    refresh: Option<String>,
     /// 法人番号。**1社1つ。** 複数候補があるときは選ばない（突合情報が悪い）。
     houjin: Option<String>,
 }
@@ -417,9 +431,13 @@ async fn customer_detail(
 ) -> Result<Response, CqError> {
     let _ = session;
     let state = cq_state()?;
-    let sheets = load(&state.client, &state.store)
-        .await
-        .map_err(|e| CqError::from_anyhow("consulting", e))?;
+    let sheets = super::load_with_refresh(
+        &state.client,
+        &state.store,
+        requested_sheets(q.refresh.as_deref(), super::SHEETS),
+    )
+    .await
+    .map_err(|e| CqError::from_anyhow("consulting", e))?;
     let v = build_customer(&sheets, q.houjin.as_deref(), today_jst());
     Ok(Json(freshen(v, &sheets, today_jst())).into_response())
 }
@@ -443,15 +461,13 @@ async fn deal_detail(
 ) -> Result<Response, CqError> {
     let _ = session;
     let state = cq_state()?;
-    if q.refresh.as_deref() == Some("1") {
-        // 🔴 `invalidate(None)` にしない（架電クオリティ・営業KPI のキャッシュまで消える）
-        for name in super::SHEETS.iter().chain([&super::SHEET_CALL_SUMMARY]) {
-            state.store.invalidate(Some(name)).await;
-        }
-    }
-    let sheets = load(&state.client, &state.store)
-        .await
-        .map_err(|e| CqError::from_anyhow("consulting", e))?;
+    let sheets = super::load_with_refresh(
+        &state.client,
+        &state.store,
+        requested_sheets(q.refresh.as_deref(), super::SHEETS),
+    )
+    .await
+    .map_err(|e| CqError::from_anyhow("consulting", e))?;
     let force = q.refresh.as_deref() == Some("1");
     let summary = super::load_call_summary(&state.client, &state.store, force).await;
     let mut v = super::deal_detail::build_deal_detail(
@@ -502,6 +518,11 @@ pub(crate) fn freshen(mut v: Value, sheets: &Sheets, today: NaiveDate) -> Value 
         super::freshness_watchdog::add_meta(m);
         // 依頼日を全画面で同じJSTの今日と比べられるようにする。
         m.insert("today".into(), json!(today.to_string()));
+        m.insert("zoom_status".into(), json!(sheets.zoom_status()));
+        m.insert(
+            "zoom_last_success_at".into(),
+            json!(sheets.zoom_last_success_at),
+        );
         m.insert(
             "generated_at".into(),
             at.map(Value::String).unwrap_or(Value::Null),
@@ -929,7 +950,9 @@ fn efficiency(deals: &[Deal], act: &[&Deal]) -> Value {
 pub(super) fn risk(
     act: &[&Deal],
     contacts: &HashMap<String, Vec<NaiveDate>>,
+    raw: &HashMap<String, Vec<NaiveDate>>,
     today: NaiveDate,
+    complete: bool,
 ) -> Value {
     let mut rows = Vec::new();
     // (白, 赤, 未測定)
@@ -939,14 +962,21 @@ pub(super) fn risk(
 
     for d in act {
         let start = date10(&d.contract_start_date);
-        let all = contacts.get(&d.id);
-        let n_contact = all.map(|v| v.len()).unwrap_or(0);
-        let last_post = match (all, start) {
-            (Some(v), Some(st)) => v.iter().filter(|x| **x >= st).max().copied(),
-            _ => None,
-        };
-
-        let (ax3, ax3w) = if n_contact == 0 {
+        let last_post = contacts.get(&d.id).and_then(|v| v.last().copied());
+        let before = raw
+            .get(&d.id)
+            .into_iter()
+            .flatten()
+            .filter(|&&day| day <= today && start.is_none_or(|st| day < st))
+            .count();
+        let n_contact = contacts.get(&d.id).map_or(0, Vec::len);
+        let (ax3, ax3w) = if !complete {
+            a3.2 += 1;
+            ("未測定", "接触の記録を取得中".to_string())
+        } else if start.is_some_and(|st| st > today) {
+            a3.2 += 1;
+            ("未測定", "契約開始前".to_string())
+        } else if n_contact == 0 && before == 0 {
             a3.2 += 1;
             ("未測定", "接触の記録が1つも無い".to_string())
         } else if start.is_none() {
@@ -963,7 +993,7 @@ pub(super) fn risk(
             ("赤", "契約後に一度も接触していない".to_string())
         } else {
             let dd = (today - last_post.expect("直前で None を除いている")).num_days();
-            if dd > 30 {
+            if dd >= 30 {
                 a3.1 += 1;
                 ("赤", format!("契約後の最終接触から {dd}日"))
             } else {
@@ -1001,10 +1031,10 @@ pub(super) fn risk(
                 "amount": d.amount,
                 "days_to_expiry": days_to_expiry,
                 "ax3w": ax3w,
-                "n_contact": n_contact,
+                "n_contact": if last_post.is_none() { before } else { n_contact },
                 // 契約後ゼロは別に立てる。いちばん拾うべきもの
                 // 開始日が空の行は「契約後」を判定できないので立てない（no_start で別に立てる）
-                "never_after_start": start.is_some() && last_post.is_none() && n_contact > 0,
+                "never_after_start": start.is_some() && last_post.is_none() && before > 0,
                 "no_start": start.is_none(),
             }));
         }
@@ -1023,7 +1053,7 @@ pub(super) fn risk(
         "n_act": act.len(),
         "ax3": {
             "白": a3.0, "赤": a3.1, "未測定": a3.2,
-            "rule": "契約後の最終接触から30日超。接触＝MTG または60秒超の通話（メールは数えない）",
+            "rule": "契約後の最終接触から30日以上。接触＝MTG または60秒超の通話（メールは数えない）",
         },
         "ax4": {
             "白": a4.0, "赤": a4.1, "未測定": a4.2,
@@ -1047,7 +1077,9 @@ pub fn build_outcome(sheets: &Sheets, today: NaiveDate) -> Value {
     let deals = deals_of(&sheets.deal);
     let act: Vec<&Deal> = deals.iter().filter(|d| d.is_active).collect();
     let all: Vec<&Deal> = deals.iter().collect();
-    let (contacts, n_call, n_mtg) = contacts_by_deal(&sheets.call, &sheets.factual_mtg());
+    let factual = sheets.factual_mtg();
+    let (raw, n_call, n_mtg) = contacts_by_deal(&sheets.call, &factual);
+    let contacts = super::assigned_dates(&sheets.deal, &raw, today);
 
     json!({
         "meta": {
@@ -1058,14 +1090,14 @@ pub fn build_outcome(sheets: &Sheets, today: NaiveDate) -> Value {
         },
         "contact_source": {
             "calls_over_threshold": n_call,
-            "mtgs_linked": n_mtg,
-            "deals_with_contact": contacts.len(),
+            "mtgs_linked": sheets.contact_count(n_mtg),
+            "deals_with_contact": sheets.contact_count(raw.len()),
             "threshold_sec": super::CONTACT_SEC,
         },
         "goal_all": goal_of(&all),
         "goal_act": goal_of(&act),
         "efficiency": efficiency(&deals, &act),
-        "risk": risk(&act, &contacts, today),
+        "risk": risk(&act, &contacts, &raw, today, sheets.contact_alerts_available()),
     })
 }
 
@@ -1106,6 +1138,7 @@ fn nps_low(
     nps: &HashMap<String, (String, f64)>,
     contacts: &HashMap<String, Vec<NaiveDate>>,
     today: NaiveDate,
+    sheets: &Sheets,
 ) -> Value {
     let mut rows = Vec::new();
     let mut have = 0usize;
@@ -1130,9 +1163,9 @@ fn nps_low(
             "nps_month": month,
             "amount": d.amount,
             "days_to_expiry": days_to_expiry,
-            "n_contact": n_contact,
+            "n_contact": sheets.contact_count(n_contact),
             // 接触の記録が1つも無いものは別に立てる（赤ではなく未測定）
-            "no_contact_record": n_contact == 0,
+            "no_contact_record": sheets.contact_alerts_available().then_some(n_contact == 0),
         }));
     }
     rows.sort_by(|a, b| {
@@ -1309,7 +1342,8 @@ pub fn build_focus(sheets: &Sheets, today: NaiveDate) -> Value {
     let deals = deals_of(&sheets.deal);
     let act: Vec<&Deal> = deals.iter().filter(|d| d.is_active).collect();
     let cust = customers_of(&sheets.customer);
-    let (contacts, _, _) = contacts_by_deal(&sheets.call, &sheets.factual_mtg());
+    let contacts =
+        super::contract_contacts(&sheets.deal, &sheets.call, &sheets.factual_mtg(), today);
     let nps = latest_nps(&sheets.history);
 
     json!({
@@ -1320,7 +1354,7 @@ pub fn build_focus(sheets: &Sheets, today: NaiveDate) -> Value {
             "all_cached": sheets.all_cached,
         },
         "shape": shape(&cust, &super::houjin_population(&sheets.deal)),
-        "nps_low": nps_low(&act, &nps, &contacts, today),
+        "nps_low": nps_low(&act, &nps, &contacts, today, sheets),
         "cpa": cpa_worsening(&deals),
         "mtg_layers": mtg_layers(&act, &sheets.mtg, &sheets.mail_mtg),
     })
@@ -2943,14 +2977,14 @@ pub fn build_customer(sheets: &Sheets, houjin: Option<&str>, today: NaiveDate) -
         })
         .collect();
 
-    let (cmap, _, _) = contacts_by_deal(&sheets.call, &sheets.factual_mtg());
+    let cmap = super::contract_contacts(&sheets.deal, &sheets.call, &sheets.factual_mtg(), today);
     let contacts: Vec<Value> = ds
         .iter()
         .map(|d| {
+            let dates = cmap.get(&d.id).map(Vec::as_slice).unwrap_or_default();
             json!({
                 "deal_id": d.id,
-                "dates": cmap.get(&d.id).map(|v| v.iter().map(|x| x.to_string())
-                    .collect::<Vec<_>>()).unwrap_or_default(),
+                "dates": sheets.contact_count(dates.len()).map(|_| dates),
             })
         })
         .collect();
@@ -3045,7 +3079,8 @@ pub fn build_consultants(sheets: &Sheets, today: NaiveDate) -> Value {
     let act: Vec<&Deal> = deals.iter().filter(|d| d.is_active).collect();
     let who = consultant_of(&sheets.owner_hist);
     let focus = focus_of(&sheets.customer);
-    let (contacts, _, _) = contacts_by_deal(&sheets.call, &sheets.factual_mtg());
+    let contacts =
+        super::contract_contacts(&sheets.deal, &sheets.call, &sheets.factual_mtg(), today);
     let nps = latest_nps(&sheets.history);
 
     struct Agg {
@@ -3092,7 +3127,7 @@ pub fn build_consultants(sheets: &Sheets, today: NaiveDate) -> Value {
         let (touched, months) = super::contact_rate_of(d, &contacts, today);
         e.months += months;
         e.touched += touched;
-        if !contacts.contains_key(&d.id) {
+        if contacts.get(&d.id).is_none_or(Vec::is_empty) {
             e.no_contact += 1;
         }
 
@@ -3120,14 +3155,14 @@ pub fn build_consultants(sheets: &Sheets, today: NaiveDate) -> Value {
                 "consultant": name,
                 "n_active": a.n,
                 // 🔴 率だけ出さない。分子と分母を必ず添える
-                "contact_touched": a.touched,
+                "contact_touched": sheets.contact_count(a.touched),
                 "contact_months": a.months,
-                "contact_rate": rate(a.touched as f64, a.months as f64),
+                "contact_rate": sheets.contact_count(a.touched).and_then(|n| rate(n as f64, a.months as f64)),
                 "atv_max": a.atv_max,
                 "focus": a.focus,
                 "expiring": a.expiring,
                 "nps_low": a.nps_low,
-                "no_contact": a.no_contact,
+                "no_contact": sheets.contact_alerts_available().then_some(a.no_contact),
                 "retired": a.retired,
                 // 🔴 母数（案件×経過月）が小さい担当者は、図に載せると誤読を生む。
                 //    1案件・5か月で 0% の人が、33案件で 24.4% の人より「悪い」位置に並ぶ。
@@ -3404,7 +3439,8 @@ pub(super) fn act_view_diff(
     let want = |k: &str| only.is_none_or(|o| o == k);
     let deals = deals_of(&sheets.deal);
     let act: Vec<&Deal> = deals.iter().filter(|d| d.is_active).collect();
-    let (contacts, _, _) = contacts_by_deal(&sheets.call, &sheets.factual_mtg());
+    let (raw, _, _) = contacts_by_deal(&sheets.call, &sheets.factual_mtg());
+    let contacts = super::assigned_dates(&sheets.deal, &raw, today);
     let ids = |v: &Value| -> Vec<String> {
         v.as_array()
             .map(|a| {
@@ -3415,7 +3451,13 @@ pub(super) fn act_view_diff(
             .unwrap_or_default()
     };
     let old_top = if want("top") {
-        ids(&risk(&act, &contacts, today)["top"])
+        ids(&risk(
+            &act,
+            &contacts,
+            &raw,
+            today,
+            sheets.contact_alerts_available(),
+        )["top"])
     } else {
         Vec::new()
     };
@@ -3587,7 +3629,8 @@ pub(super) fn deal_rows_uncached(sheets: &Sheets, today: NaiveDate) -> (Vec<Valu
     let act: Vec<&Deal> = deals.iter().filter(|d| d.is_active).collect();
     let who = consultant_of(&sheets.owner_hist);
     let focus = focus_of(&sheets.customer);
-    let (contacts, _, _) = contacts_by_deal(&sheets.call, &sheets.factual_mtg());
+    let contacts =
+        super::contract_contacts(&sheets.deal, &sheets.call, &sheets.factual_mtg(), today);
     let nps = latest_nps(&sheets.history);
     let series = super::series_of(&sheets.history);
     let until = today.format("%Y-%m").to_string();
@@ -3667,7 +3710,11 @@ pub(super) fn deal_rows_uncached(sheets: &Sheets, today: NaiveDate) -> (Vec<Valu
         //    実測（fixture・基準日 2026-09-18）で案件一覧の稼働中604件のうち20件
         let past_expiry = matches!(days_left, Some(x) if x < 0);
         let last_contact = contacts.get(&d.id).and_then(|v| v.iter().max().copied());
-        let days_since = last_contact.map(|l| (today - l).num_days());
+        let days_since = sheets
+            .contact_counts_available()
+            .then_some(last_contact)
+            .flatten()
+            .map(|l| (today - l).num_days());
         let n_contact = contacts.get(&d.id).map(|v| v.len()).unwrap_or(0);
         // 接触率。🔴 ②コンサルタント一覧と同じ関数。計算を2つ持たない
         let (touched_m, elapsed_m) = super::contact_rate_of(d, &contacts, today);
@@ -3727,14 +3774,13 @@ pub(super) fn deal_rows_uncached(sheets: &Sheets, today: NaiveDate) -> (Vec<Valu
         //    担当者一覧も「1案件でも接触ゼロなら拾いたい」としている。どちらに揃えるかは
         //    藤巻さんの判断待ち。一度ここで名札を外したが、方向を決めないまま
         //    今日動く先（名札2本以上）から案件が落ちるので戻した
-        //    （fixture で開始済み・接触ゼロの稼働中は61件）。
-        //    開始日が空のものは「開始前」とは分からないので、開始済みと同じに扱う（N6）
-        if not_started {
-            // 開始前。ここでは接触の名札を立てない
-        } else if n_contact == 0 {
-            flags.push("接触の記録が無い");
-        } else if matches!(days_since, Some(x) if x > 30) {
-            flags.push("接触が30日以上空いている");
+        //    期間を確定できる開始済みの契約だけで判定する。
+        if elapsed_m > 0 && sheets.contact_alerts_available() {
+            if n_contact == 0 {
+                flags.push(TEAM_FLAG_NO_CONTACT);
+            } else if days_since.is_some_and(|days| days >= 30) {
+                flags.push(FLAG_CONTACT_GAP30);
+            }
         }
         if super::high_cpa(mycpa, bmed) {
             flags.push("採用単価が同じ進捗の区分の1.5倍以上");
@@ -3745,9 +3791,9 @@ pub(super) fn deal_rows_uncached(sheets: &Sheets, today: NaiveDate) -> (Vec<Valu
         // 🔴 MTG途絶の名札。**記録が無いものには立てない**（そのまま赤にしない）。
         //    接触の名札（MTG＋60秒超の通話）とは別に立つので、同じ案件に2本つくことがある。
         //    向いている先が違う（あちらは電話も含む「連絡そのもの」、こちらは MTG だけ）。
-        if gap.forced_by_expiry {
+        if sheets.contact_alerts_available() && gap.forced_by_expiry {
             flags.push("満了90日前でMTGが30日以上空いている");
-        } else if gap.band.is_alert() {
+        } else if sheets.contact_alerts_available() && gap.band.is_alert() {
             flags.push(gap.band.label());
         }
         if super::below_half_target(d) {
@@ -3759,7 +3805,7 @@ pub(super) fn deal_rows_uncached(sheets: &Sheets, today: NaiveDate) -> (Vec<Valu
 
         // ---- 見方の印（段B、09 の 10 章②）。🔴 上の名札と帯から作る。名札の本数（n_flags）には入れない ----
         let mrisk = mtg_risk.get(d.id.as_str());
-        let views = act_views_of(&ActFacts {
+        let mut views = act_views_of(&ActFacts {
             flags: &flags,
             amount: d.amount,
             not_started,
@@ -3769,6 +3815,9 @@ pub(super) fn deal_rows_uncached(sheets: &Sheets, today: NaiveDate) -> (Vec<Valu
             stay_long: stay_long.contains(&d.id),
             stay_esc: stay_esc.contains(&d.id),
         });
+        if !sheets.contact_alerts_available() {
+            views.retain(|&view| view != "no_mtg");
+        }
         for v in &views {
             *view_count.entry(v).or_insert(0) += 1;
         }
@@ -3812,7 +3861,7 @@ pub(super) fn deal_rows_uncached(sheets: &Sheets, today: NaiveDate) -> (Vec<Valu
             "nps": np.map(|(_, v)| *v),
             "nps_month": np.map(|(m, _)| m.clone()),
             "days_since_contact": days_since,
-            "n_contact": n_contact,
+            "n_contact": sheets.contact_count(n_contact),
             // 🔴 現在値ではなくプロパティ履歴の最新。carry は「その月に書き換えが無い」
             "oubo": oubo.as_ref().map(|x| x.1), "oubo_carry": oubo.as_ref().map(|x| x.2),
             "mensetu": mensetu.as_ref().map(|x| x.1),
@@ -3820,9 +3869,9 @@ pub(super) fn deal_rows_uncached(sheets: &Sheets, today: NaiveDate) -> (Vec<Valu
             "syoudaku": syoudaku.as_ref().map(|x| x.1),
             "syoudaku_carry": syoudaku.as_ref().map(|x| x.2),
             // 接触率。🔴 ②と同じ定義・同じ関数。分子と分母を必ず一緒に返す
-            "contact_touched": touched_m,
+            "contact_touched": sheets.contact_count(touched_m),
             "contact_months": elapsed_m,
-            "contact_rate": rate(touched_m as f64, elapsed_m as f64),
+            "contact_rate": sheets.contact_count(touched_m).and_then(|n| rate(n as f64, elapsed_m as f64)),
             // MTG途絶。🔴 **出どころを行ごとに出す**（録画は事実、メールは推定）
             "mtg_band": gap.band,
             "mtg_band_label": gap.band.label(),
@@ -3986,7 +4035,7 @@ pub(super) fn build_deal_board_with_sales(
 /// 🔴 シートは `SheetStore` がキャッシュした `Arc` をそのまま渡してくるので、取り直すまでは同じ `Arc` になる。
 ///    `Weak` で持つのは、覚えている間にシートの割り当てが解放されて同じ番地が別のシートに使われ、
 ///    違うデータを同じ鍵と見なすのを防ぐため（`Weak` は中身を持ち続けない。取り直した後の古い中身は解放される）。
-pub(super) type DiffKey = (NaiveDate, [std::sync::Weak<SheetData>; 12]);
+pub(super) type DiffKey = (NaiveDate, [std::sync::Weak<SheetData>; 12], bool);
 
 fn diff_key(sheets: &Sheets, today: NaiveDate) -> DiffKey {
     let w = std::sync::Arc::downgrade;
@@ -4011,6 +4060,7 @@ fn diff_key(sheets: &Sheets, today: NaiveDate) -> DiffKey {
                 .map(w)
                 .unwrap_or_default(),
         ],
+        sheets.contact_alerts_available(),
     )
 }
 
@@ -4040,7 +4090,7 @@ pub(super) fn act_view_diff_memo_in<T: Clone>(
 ) -> T {
     let key = diff_key(sheets, today);
     let same = |a: &DiffKey, b: &DiffKey| {
-        a.0 == b.0 && a.1.iter().zip(b.1.iter()).all(|(x, y)| x.ptr_eq(y))
+        a.0 == b.0 && a.2 == b.2 && a.1.iter().zip(b.1.iter()).all(|(x, y)| x.ptr_eq(y))
     };
     if let Ok(g) = memo.lock() {
         if let Some((k, v)) = g.as_ref() {
@@ -4231,10 +4281,10 @@ pub(super) fn build_today_board_with_sales(
             "no_contact".into(),
             json!({
                 "label": TEAM_FLAG_NO_CONTACT,
-                "n": no_contact_n,
+                "n": sheets.contact_alerts_available().then_some(no_contact_n),
                 "base": no_contact_base,
                 "by_consultant": no_contact_by.iter()
-                    .map(|(k, (n, base))| (k.to_string(), json!({"n": n, "base": base})))
+                    .map(|(k, (n, base))| (k.to_string(), json!({"n": sheets.contact_alerts_available().then_some(n), "base": base})))
                     .collect::<serde_json::Map<String, Value>>(),
             }),
         );
@@ -4381,7 +4431,7 @@ pub fn build_team(sheets: &Sheets, today: NaiveDate) -> Value {
                 "n_flags2": s.flags2,
                 "unattended": s.unattended,
                 "mtg_critical": s.critical,
-                "no_contact": s.no_contact,
+                "no_contact": sheets.contact_alerts_available().then_some(s.no_contact),
                 "expiring60": s.expiring60,
                 "expiring_week": s.expiring_week,
                 "nps_low": s.nps_low,
@@ -4405,7 +4455,7 @@ pub fn build_team(sheets: &Sheets, today: NaiveDate) -> Value {
                 "mtg_critical_days": super::MTG_GAP_CRITICAL_DAYS,
                 // 担当が取れない行の数（人の行には入れていない）
                 "unknown": { "n_active": unknown.n, "n_flags2": unknown.flags2, "unattended": unknown.unattended,
-                             "mtg_critical": unknown.critical, "no_contact": unknown.no_contact,
+                             "mtg_critical": unknown.critical, "no_contact": sheets.contact_alerts_available().then_some(unknown.no_contact),
                              "expiring60": unknown.expiring60, "expiring_week": unknown.expiring_week, "nps_low": unknown.nps_low },
                 // 画面が案件そのものを絞るときの名札の文字（画面に直書きしない）
                 "flag_labels": { "no_contact": TEAM_FLAG_NO_CONTACT, "expiring60": TEAM_FLAG_EXPIRY60,
@@ -4454,4 +4504,27 @@ pub(super) fn build_results_with_sales(
         // 金額の札（稼働中の合計・今月〜再来月に満了する金額・金額で見た継続率）。会社全体だけ（10 章④。段B）
         "money": build_money(sheets, today),
     })
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    #[test]
+    fn customer_and_focus_force_their_contact_sources_and_meta() {
+        let q: CustomerQuery =
+            serde_json::from_value(json!({"houjin":"123","refresh":"1"})).unwrap();
+        for list in [
+            requested_sheets(q.refresh.as_deref(), super::super::SHEETS),
+            requested_sheets(Some("1"), FOCUS_SHEETS),
+        ] {
+            for name in FOCUS_SHEETS {
+                assert!(list.contains(name), "{name}");
+            }
+            assert!(
+                list.contains(&super::super::SHEET_ZOOM_MTG)
+                    && list.contains(&super::super::SHEET_META)
+            );
+        }
+        assert!(requested_sheets(None, FOCUS_SHEETS).is_empty());
+    }
 }

@@ -187,12 +187,15 @@ export function Fresh({ meta }: { meta: FreshMeta }) {
   const gen = meta.generated_at ?? '';
   const age = meta.source_age_days ?? null;
   const when = src === '' ? gen : src;
+  const zoomNote = meta.zoom_status === 'stale' ? `Zoom 開催記録は前回取得分を表示しています${meta.zoom_last_success_at ? `（最終取得 ${meta.zoom_last_success_at}）` : ''}。`
+    : meta.zoom_status === 'missing' ? 'Zoom 開催記録は未取得です。接触回数・接触率は判定できません。' : '';
   const auto = autoRefreshText(meta, age);
   if (when === '') {
     return (
       <div className="cv2-fresh cv2-fresh-bad" role="status">
         <b>このデータがいつのものか分かりません。</b>
         {meta.today ? <span className="cv2-dim"> 計算の基準日 {meta.today}</span> : null}
+        {zoomNote}
       </div>
     );
   }
@@ -208,6 +211,7 @@ export function Fresh({ meta }: { meta: FreshMeta }) {
       ) : (
         <b>{word === '' ? '取得日が分からない' : `${word}の`}データです（{stamp}）。</b>
       )}
+      {zoomNote}
       <details className="cv2-more">
         <summary>ほかの時刻</summary>
         <p className="cv2-dim">

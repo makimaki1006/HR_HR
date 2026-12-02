@@ -59,6 +59,7 @@ pub(super) async fn read(
         .map_err(|_| ReadError(StatusCode::SERVICE_UNAVAILABLE, "consulting_unavailable"))?;
     let day = cs::data_as_of(&sheets.meta).and_then(|d| cs::date10(&d));
     let today = day.unwrap_or_else(|| owner_todo::today(chrono::Utc::now()));
+    let complete = sheets.contact_alerts_available();
     let snapshot_copy = snapshot.clone();
     let rows = tokio::task::spawn_blocking(move || rows(&sheets, today, &snapshot_copy))
         .await
@@ -80,8 +81,11 @@ pub(super) async fn read(
         })
         .collect();
     let day = day.map(|d| d.to_string());
-    let comparison =
-        consultant_flags::comparison(state.audit.clone(), day.clone(), all_flags).await;
+    let comparison = if complete {
+        consultant_flags::comparison(state.audit.clone(), day.clone(), all_flags).await
+    } else {
+        None
+    };
     let previous_day = comparison.as_ref().and_then(|c| c.previous_day.clone());
     let (owner, _) = snapshot.selection(&query, &email);
     let empty = Comparison::default();
@@ -147,7 +151,9 @@ mod tests {
         let mut sheets = cs::Sheets {
             pending_recordings: None,
             mail_history: crate::handlers::cs_dashboard::empty_history_sheet(),
-            zoom_mtg: crate::handlers::cs_dashboard::empty_history_sheet(),
+            zoom_last_success_at: None,
+            zoom_stale: false,
+            zoom_mtg: sheet(&["deal_id", "date", "kind"], &[]),
             deal: sheet(
                 &[
                     "deal_id",

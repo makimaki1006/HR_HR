@@ -165,6 +165,9 @@ pub(super) async fn enrich_response(value: Value, sheets: Sheets, audit: Option<
 }
 
 pub(super) fn enrich(value: &mut Value, sheets: &Sheets, audit: Option<&AuditDb>) {
+    if !sheets.contact_alerts_available() {
+        return;
+    }
     let Some(audit) = audit else { return };
     let Some(day) = super::data_as_of(&sheets.meta).and_then(|s| date10(&s)) else {
         return;

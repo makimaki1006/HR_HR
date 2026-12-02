@@ -6,7 +6,7 @@
 //! - 外部統計 (e-Stat / 国勢調査 / 公的統計) を Turso 優先で取得。
 
 use crate::handlers::competitive::escape_html;
-use crate::handlers::helpers::{normalize_muni_for_external, strip_county_prefix};
+use crate::handlers::helpers::{normalize_muni_for_external, strip_county_prefix, Row};
 use crate::AppState;
 
 /// 地域フィルタ。
@@ -172,55 +172,59 @@ pub(crate) struct IndustryStructure {
 // --- カスケードフィルタ用一覧取得 ---
 
 /// 都道府県一覧 (municipality_code_master から取得)。
-pub(crate) fn fetch_prefectures(state: &AppState) -> Vec<String> {
+pub(crate) fn fetch_prefectures(state: &AppState) -> Result<Vec<String>, String> {
     // Turso 優先 → ローカル hw_db フォールバック。
     let sql = "SELECT DISTINCT prefecture FROM municipality_code_master \
                WHERE prefecture IS NOT NULL AND prefecture != '' ORDER BY prefecture";
-    let rows = query_external(state, sql, &[]);
-    rows.iter()
+    let rows = try_query_external(state, sql, &[])?;
+    Ok(rows
+        .iter()
         .filter_map(|r| {
             r.get("prefecture")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
         })
         .filter(|s| !s.is_empty())
-        .collect()
+        .collect())
 }
 
 /// 指定都道府県の市区町村一覧 (municipality_code_master から取得)。
-pub(crate) fn fetch_municipalities(state: &AppState, pref: &str) -> Vec<String> {
+pub(crate) fn fetch_municipalities(state: &AppState, pref: &str) -> Result<Vec<String>, String> {
     if pref.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let sql = "SELECT DISTINCT municipality_name FROM municipality_code_master \
                WHERE prefecture = ? AND municipality_name IS NOT NULL AND municipality_name != '' \
                ORDER BY municipality_name";
-    let rows = query_external(state, sql, &[pref.to_string()]);
-    rows.iter()
+    let rows = try_query_external(state, sql, &[pref.to_string()])?;
+    Ok(rows
+        .iter()
         .filter_map(|r| {
             r.get("municipality_name")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
         })
         .filter(|s| !s.is_empty())
-        .collect()
+        .collect())
 }
 
 // --- 外部統計クエリ共通ヘルパ ---
 
 /// 外部統計クエリ (Turso 優先 → ローカル hw_db フォールバック)。
-pub(crate) fn query_external(
-    state: &AppState,
-    sql: &str,
-    params: &[String],
-) -> Vec<std::collections::HashMap<String, serde_json::Value>> {
+pub(crate) fn query_external(state: &AppState, sql: &str, params: &[String]) -> Vec<Row> {
+    try_query_external(state, sql, params).unwrap_or_default()
+}
+
+fn try_query_external(state: &AppState, sql: &str, params: &[String]) -> Result<Vec<Row>, String> {
+    let mut external_result = Err("地域データベース未接続".to_string());
     if let Some(tdb) = state.turso_db.as_ref() {
         let p: Vec<&dyn crate::db::turso_http::ToSqlTurso> = params
             .iter()
             .map(|s| s as &dyn crate::db::turso_http::ToSqlTurso)
             .collect();
-        match tdb.query(sql, &p) {
-            Ok(rows) if !rows.is_empty() => return rows,
+        external_result = tdb.query(sql, &p);
+        match &external_result {
+            Ok(rows) if !rows.is_empty() => return external_result,
             Ok(_) => {}
             Err(e) => {
                 tracing::warn!(
@@ -234,9 +238,14 @@ pub(crate) fn query_external(
             .iter()
             .map(|s| s as &dyn rusqlite::types::ToSql)
             .collect();
-        return db.query(sql, &p).unwrap_or_default();
+        match db.query(sql, &p) {
+            Ok(rows) => return Ok(rows),
+            // 外部DBが正常な0件を返した場合は、ローカルの未収録テーブルで失敗に変えない。
+            Err(_) if external_result.is_ok() => return external_result,
+            Err(e) => return Err(e),
+        }
     }
-    Vec::new()
+    external_result
 }
 
 /// JSON セル値を i64 として取得する。

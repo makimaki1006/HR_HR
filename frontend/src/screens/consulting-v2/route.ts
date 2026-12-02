@@ -1,7 +1,10 @@
 // URL の状態: ?view=team|today|board|detail&c=担当&flag=名札&band=区分&id=取引ID
 export type View = 'first' | 'team' | 'today' | 'board' | 'detail' | 'customer' | 'renewal' | 'results';
 
+export type TodayFilter = '' | 'today' | 'soon' | 'started' | 'before' | 'flags2';
+
 export interface Route {
+  todayFilter?: TodayFilter;
   view: View;
   /** 担当 (コンサル担当者) で絞る */
   c: string;
@@ -30,12 +33,15 @@ export function parseRoute(search: string): Route {
   const q = new URLSearchParams(search);
   const v = q.get('view');
   const view: View = v === 'first' || v === 'today' || v === 'board' || v === 'detail' || v === 'customer' || v === 'renewal' || v === 'results' ? v : 'team';
-  return { view, c: q.get('c') ?? '', flag: q.get('flag') ?? '', band: q.get('band') ?? '', id: q.get('id') ?? '', houjin: q.get('houjin') ?? '' };
+  const filter = q.get('todayFilter');
+  const todayFilter = filter === 'today' || filter === 'soon' || filter === 'started' || filter === 'before' || filter === 'flags2' ? filter : '';
+  return { view, todayFilter, c: q.get('c') ?? '', flag: q.get('flag') ?? '', band: q.get('band') ?? '', id: q.get('id') ?? '', houjin: q.get('houjin') ?? '' };
 }
 
 export function routeHref(route: Route): string {
   const q = new URLSearchParams();
   if (route.view !== 'team') q.set('view', route.view);
+  if (route.view === 'today' && route.todayFilter) q.set('todayFilter', route.todayFilter);
   if (route.c !== '') q.set('c', route.c);
   if (route.flag !== '') q.set('flag', route.flag);
   if (route.band !== '') q.set('band', route.band);

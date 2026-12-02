@@ -53,9 +53,13 @@ export function FirstContractView({ route, go }: { route: Route; go: (r: Partial
   const result = useApi<FirstResponse>('/api/consulting/first-contract', reload);
   return <Async result={result} onRetry={() => { setReload((n) => n + 1); }}>
     {(d) => {
+      const salesMissing = d.sales_unavailable === true || (d.sales_failed_count ?? 0) > 0;
+      const incomplete = salesMissing || (d.sales_empty_count ?? 0) > 0;
       const table = (source: FirstRow[], title: string) => {
         const rows = source.filter((r) => route.c === '' || r.consultant === route.c);
-        return <Section title={`${title}（${String(rows.length)} 件）`}>
+        const count = incomplete && rows.length === 0 ? (salesMissing ? '未取得' : '対象未確定')
+          : `${incomplete ? '確認済み ' : ''}${String(rows.length)} 件`;
+        return <Section title={`${title}（${count}）`}>
           <div className='cv2-table-wrap'><table className='cv2-table' aria-label={title}>
             <thead><tr><th>案件</th><th>担当</th><th>開始〜満了</th>{FIRST_GATE_HEADERS.map((label) => <th key={label}>{label}</th>)}<th>初回MTGの目標</th></tr></thead>
             <tbody>{rows.map((r) => <tr key={r.deal_id} onClick={() => { go({ view: 'detail', id: r.deal_id }); }}>
@@ -68,7 +72,7 @@ export function FirstContractView({ route, go }: { route: Route; go: (r: Partial
               <td>{d.goals_available === false ? '—' : !r.goals || r.goals.failed ? '読めませんでした' : <>{r.goals.draft && <span>案 · </span>}マインド：{r.goals.ideal}<br />コミット：{r.goals.minimum}</>}</td>
             </tr>)}</tbody>
           </table></div>
-          {rows.length === 0 && <p>該当する契約は0件です。</p>}
+          {!incomplete && rows.length === 0 && <p>該当する契約は0件です。</p>}
         </Section>;
       };
       return <>
@@ -81,6 +85,7 @@ export function FirstContractView({ route, go }: { route: Route; go: (r: Partial
         <p className='cv2-dim cv2-first-note'>期限は暫定です。</p>
         <p className='cv2-dim'>期限超過が多い順、同じなら開始日が古い順です。</p>
         {d.goals_available === false && <p className='cv2-note'>目標は社内の Google ログインで見られます</p>}
+        {salesMissing && <button type='button' onClick={() => { setReload((n) => n + 1); }}>もう一度読み込む</button>}
         {table(d.rows, '初回契約')}
         {table(d.not_started, '開始前の初回契約')}
       </>;

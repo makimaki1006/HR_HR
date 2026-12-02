@@ -336,6 +336,9 @@ pub fn build_deal_detail(
         let Some(day) = date10(g("開催日")) else {
             continue;
         };
+        if day > today {
+            continue;
+        }
         let Some(attach) = pick(g("deal_id").trim(), day) else {
             continue;
         };
@@ -397,6 +400,9 @@ pub fn build_deal_detail(
         let Some(day) = date10(zoom.get(r, "date")) else {
             continue;
         };
+        if day > today {
+            continue;
+        }
         let in_contract = super::zoom_in_contract(zoom, r);
         let attach = if in_contract {
             let Some(attach) = pick(zoom.get(r, "deal_id").trim(), day) else {
@@ -571,7 +577,9 @@ pub fn build_deal_detail(
             continue; // 同じ通話を2回出さない
         }
         let secs = opt_num(g("duration_sec"));
-        let contact = secs.is_some_and(|s| s > CONTACT_SEC);
+        let contact = day <= today
+            && attach["in_span"] == true
+            && secs.is_some_and(|s| s.is_finite() && s > CONTACT_SEC);
         let transcript = flag_true(g("has_transcript"));
         let sm = sidx.get(cid).and_then(|v| {
             v.iter()
@@ -724,7 +732,7 @@ pub fn build_deal_detail(
             // 取引への結び付けの確度が「高」ではない録画 MTG
             "mtg_link_not_high": n_mtg_link_not_high,
             "mtg_moved_in": n_mtg_moved_in, "mtg_outside": n_mtg_outside,
-            "zoom_mtg": n_zoom, "zoom_moved_in": n_zoom_moved_in, "zoom_outside": n_zoom_outside,
+            "zoom_mtg": sheets.contact_counts_available().then_some(n_zoom), "zoom_moved_in": n_zoom_moved_in, "zoom_outside": n_zoom_outside,
             "email": n_email, "email_kinds": email_kinds.iter().map(|(k,n)| json!({"kind": k, "n": n})).collect::<Vec<_>>(),
             "email_moved_in": n_email_moved_in, "email_outside": n_email_outside,
             "mail_mtg": n_mail,

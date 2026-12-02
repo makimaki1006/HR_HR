@@ -136,7 +136,7 @@ function Contact({ r }: { r: DealRow }) {
   if (r.n_contact === 0) return <b className="cv2-red">記録が見つからない</b>;
   const d = r.days_since_contact;
   if (d === null || d === undefined) return <span className="cv2-dim">{DASH}</span>;
-  const cls = d > 30 ? 'cv2-red' : d > 14 ? 'cv2-amber' : '';
+  const cls = d >= 30 ? 'cv2-red' : d > 14 ? 'cv2-amber' : '';
   return (
     <>
       <b className={cls}>{num(d)}日</b>
