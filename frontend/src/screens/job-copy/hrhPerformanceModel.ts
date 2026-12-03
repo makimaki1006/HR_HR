@@ -18,6 +18,8 @@ export interface HrhPerformanceCollection {
   schema_version: 1 | 2; source: 'hrhacker' | 'airwork'; job_id: string; captured_at: string; rows: HrhPerformanceRow[];
   /** 無ければ媒体で決める（Indeed は合計、AirWork は有料だけ）。parse は必ず入れる。 */
   basis?: PerformanceBasis | undefined;
+  /** 日付が読めなくて使わなかった週の数（無ければ 0 とみなす）。 */
+  unreadable_weeks?: number | undefined;
 }
 /** 画面で見る範囲。 */
 export type PerformanceView = 'total' | 'sponsored' | 'organic';
@@ -60,10 +62,11 @@ export function parseHrhPerformance(value: unknown, jobId: string, source: 'hrha
     try {
       const row = object(raw);
       const start = metricDate(row.period_start); const end = metricDate(row.period_end);
-      if (!('impressions' in row) || !('clicks' in row) || !('cost_yen' in row) || !('applications' in row)) return invalid();
-      const impressions = metric(row.impressions); const clicks = metric(row.clicks);
-      if (start > end || (impressions !== null && clicks !== null && clicks > impressions)) return invalid();
-      const parsed: HrhPerformanceRow = { period_start: start, period_end: end, impressions, clicks, cost_yen: metric(row.cost_yen, false), applications: metric(row.applications) };
+      if (start > end) return invalid();
+      // 上の数は、壊れた項目だけ null にして、行（課金）は残す
+      const impressions = optional(() => metric(row.impressions)) ?? null; let clicks = optional(() => metric(row.clicks)) ?? null;
+      if (impressions !== null && clicks !== null && clicks > impressions) clicks = null;
+      const parsed: HrhPerformanceRow = { period_start: start, period_end: end, impressions, clicks, cost_yen: optional(() => metric(row.cost_yen, false)) ?? null, applications: optional(() => metric(row.applications)) ?? null };
       // 次の項目は新しい形（schema_version 2）で増えた。読めないものは無視する
       const applyStarts = 'apply_starts' in row ? optional(() => metric(row.apply_starts)) : undefined;
       if (applyStarts !== undefined) parsed.apply_starts = applyStarts;
@@ -81,7 +84,7 @@ export function parseHrhPerformance(value: unknown, jobId: string, source: 'hrha
     const current = rows[index]; const previous = rows[index - 1];
     if (current && previous && current.period_start <= previous.period_end) return invalid();
   }
-  return { schema_version: data.schema_version, source, job_id: data.job_id, captured_at: data.captured_at, rows, basis };
+  return { schema_version: data.schema_version, source, job_id: data.job_id, captured_at: data.captured_at, rows, basis, ...(broken > 0 ? { unreadable_weeks: broken } : {}) };
 }
 /** 記録の上の数の範囲（basis が無ければ媒体で決める）。 */
 export const performanceBasis = (collection: Pick<HrhPerformanceCollection, 'basis' | 'source'>): PerformanceBasis => collection.basis ?? defaultBasis(collection.source);

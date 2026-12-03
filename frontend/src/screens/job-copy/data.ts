@@ -330,7 +330,7 @@ export const demoPerformanceV2Job: JobCopyRecord = {
     id: 'demo-job-009', indeedTitle: '受付事務', indeedTitleState: 'set', title: '受付補助スタッフ（応募の流れの例）', company: 'デモサービスC',
     media: 'HRハッカー', mediaJobId: 'DEMO-HRH-009', accountId: 'DEMO-SHOP-01', location: '大分県大分市',
     attributionUnknown: 0,
-    overallApplications: { total: 33, missingDate: 0, fetchedAt: '2026-10-12T09:00:00+09:00', distributions: {}, byDate: { '2026-08-12': 2, '2026-08-19': 3, '2026-08-27': 3, '2026-09-02': 4, '2026-09-09': 3, '2026-09-16': 3, '2026-09-23': 3, '2026-09-30': 2, '2026-10-06': 2, '2026-10-09': 1 } },
+    overallApplications: { total: 33, missingDate: 0, fetchedAt: '2026-10-11T09:00:00+09:00', distributions: {}, byDate: { '2026-08-12': 2, '2026-08-19': 3, '2026-08-27': 3, '2026-09-02': 4, '2026-09-09': 3, '2026-09-16': 3, '2026-09-23': 3, '2026-09-30': 2, '2026-10-06': 2, '2026-10-09': 1 } },
     // 新しい形（応募開始・有料と無料の内訳つき）の週ごとの実績（全件架空）
     hrhPerformance: { schema_version: 2, basis: 'total', source: 'hrhacker', job_id: 'DEMO-HRH-009', captured_at: '2026-10-12T00:00:00Z', rows: [
       { period_start: '2026-08-10', period_end: '2026-08-16', impressions: 3520, clicks: 150, apply_starts: 17, applications: 7, cost_yen: 4560,

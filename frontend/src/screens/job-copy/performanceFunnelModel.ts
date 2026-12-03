@@ -1,21 +1,29 @@
 /**
- * 推移タブの上に出す「直近4週の流れ」（表示 → クリック → 応募開始 → 応募）。
+ * 推移タブの上に出す「直近4週の流れ」（表示 → クリック → 応募開始 → 応募（媒体））。
  * 4週は、実績のある最新の週から数える。比べる相手は、その前の4週。
+ * 率は、分子と分母の両方が記録された週だけで計算する（古い形の週と新しい形の週が混ざっても崩れない）。
  */
-import { percentOf, performanceSlice } from './hrhPerformanceModel';
+import { performanceSlice } from './hrhPerformanceModel';
 import type { PerformanceSlice, PerformanceView } from './hrhPerformanceModel';
 import type { LifelineWeek } from './lifelineModel';
 
 export const FUNNEL_WEEKS = 4;
-export interface FunnelCounts { impressions: number | null; clicks: number | null; applyStarts: number | null; applications: number | null }
-export interface FunnelWindow { start: string; end: string; counts: FunnelCounts; previous: FunnelCounts | null }
+export type FunnelKey = 'impressions' | 'clicks' | 'applyStarts' | 'applications';
+export interface FunnelCounts { values: Record<FunnelKey, number | null>; /** 4週のうち、その数が記録されていた週の数。 */ weeks: Record<FunnelKey, number>; total: number }
+export interface FunnelWindow { start: string; end: string; counts: FunnelCounts; previous: FunnelCounts | null; slices: (PerformanceSlice | null)[]; previousSlices: (PerformanceSlice | null)[] | null }
 
-type Key = keyof PerformanceSlice;
-const sum = (slices: readonly (PerformanceSlice | null)[], key: Key): number | null => {
-  const known = slices.flatMap(slice => slice && slice[key] !== null ? [slice[key]] : []);
-  return known.length === 0 ? null : known.reduce((a, b) => a + b, 0);
+const FIELD: Record<FunnelKey, keyof PerformanceSlice> = { impressions: 'impressions', clicks: 'clicks', applyStarts: 'apply_starts', applications: 'applications' };
+const KEYS = Object.keys(FIELD) as FunnelKey[];
+const known = (slices: readonly (PerformanceSlice | null)[], key: FunnelKey): number[] => {
+  const list: number[] = [];
+  for (const slice of slices) { const value = slice?.[FIELD[key]]; if (value != null) list.push(value); }
+  return list;
 };
-const countsOf = (slices: readonly (PerformanceSlice | null)[]): FunnelCounts => ({ impressions: sum(slices, 'impressions'), clicks: sum(slices, 'clicks'), applyStarts: sum(slices, 'apply_starts'), applications: sum(slices, 'applications') });
+function countsOf(slices: readonly (PerformanceSlice | null)[]): FunnelCounts {
+  const values = {} as Record<FunnelKey, number | null>; const weeks = {} as Record<FunnelKey, number>;
+  for (const key of KEYS) { const list = known(slices, key); weeks[key] = list.length; values[key] = list.length === 0 ? null : list.reduce((a, b) => a + b, 0); }
+  return { values, weeks, total: slices.length };
+}
 
 /** 見る範囲の実績がある最新の週を終わりとする4週。実績が1つも無ければ null。 */
 export function funnelWindow(weeks: readonly LifelineWeek[], view: PerformanceView): FunnelWindow | null {
@@ -23,22 +31,24 @@ export function funnelWindow(weeks: readonly LifelineWeek[], view: PerformanceVi
   const last = slices.reduce((found, slice, index) => slice !== null ? index : found, -1);
   if (last < 0) return null;
   const from = Math.max(0, last - FUNNEL_WEEKS + 1);
+  const current = slices.slice(from, last + 1);
   const before = slices.slice(Math.max(0, from - FUNNEL_WEEKS), from);
-  const start = weeks[from]?.start ?? '';
-  const end = weeks[last]?.start ?? start;
-  return { start, end, counts: countsOf(slices.slice(from, last + 1)), previous: before.some(slice => slice !== null) ? countsOf(before) : null };
+  const hasBefore = before.some(slice => slice !== null);
+  return { start: weeks[from]?.start ?? '', end: weeks[last]?.start ?? '', counts: countsOf(current), previous: hasBefore ? countsOf(before) : null, slices: current, previousSlices: hasBefore ? before : null };
 }
 
 export interface FunnelRate { label: string; rate: number | null; previous: number | null; /** 前の4週より、割合で1割以上下がった。 */ down: boolean; up: boolean }
-/** 段から段へ進んだ率。応募開始が記録されていない（古い形）ときは、応募開始の前後の率を出さない。 */
-export function funnelRates(counts: FunnelCounts, previous: FunnelCounts | null): FunnelRate[] {
-  const pairs: [string, (c: FunnelCounts) => number | null][] = [
-    ['クリック率', c => percentOf(c.clicks, c.impressions)],
-    ['応募開始率', c => percentOf(c.applyStarts, c.clicks)],
-    ['応募完了率', c => percentOf(c.applications, c.applyStarts)],
-  ];
-  return pairs.map(([label, calc]) => {
-    const rate = calc(counts); const before = previous ? calc(previous) : null;
+/** 分子・分母の両方がある週だけで計算した率（%）。 */
+function pairRate(slices: readonly (PerformanceSlice | null)[] | null, num: keyof PerformanceSlice, den: keyof PerformanceSlice): number | null {
+  if (!slices) return null;
+  let a = 0; let b = 0;
+  for (const slice of slices) { const n = slice?.[num]; const d = slice?.[den]; if (n != null && d != null) { a += n; b += d; } }
+  return b > 0 ? a / b * 100 : null;
+}
+export function funnelRates(window: Pick<FunnelWindow, 'slices' | 'previousSlices'>): FunnelRate[] {
+  const pairs: [string, keyof PerformanceSlice, keyof PerformanceSlice][] = [['クリック率', 'clicks', 'impressions'], ['応募開始率', 'apply_starts', 'clicks'], ['応募完了率', 'applications', 'apply_starts']];
+  return pairs.map(([label, num, den]) => {
+    const rate = pairRate(window.slices, num, den); const before = pairRate(window.previousSlices, num, den);
     const change = rate !== null && before !== null && before > 0 ? rate / before - 1 : null;
     return { label, rate, previous: before, down: change !== null && change <= -0.1, up: change !== null && change >= 0.1 };
   });
