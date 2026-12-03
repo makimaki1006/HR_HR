@@ -40,11 +40,11 @@ export function contractDay(contract: { start: string | null; end: string | null
 export function WeeklyApplications(props: WeeklyProps) {
   const { noun, series, cumulative, contract, today, titleOf, colorOf, eventLines, contractLoading, billing, shared } = props;
   const [mode, setMode] = useState<Mode>('cumulative');
-  const noCounts = series.perListing.every(row => row.counts === null);
+  const noCounts = mode === 'table' ? series.perListing.every(row => row.counts === null) : series.total.every(n => n === null);
   const progress = contractDay(contract, today);
   const progressText = progress ? `今日 ${String(progress.day)}日目 / ${String(progress.total)}日` : null;
   const labels = series.weeks.map(monthDay);
-  const maxTotal = Math.max(0, ...series.total);
+  const maxTotal = Math.max(0, ...series.total.filter((n): n is number => n !== null));
   const eventTexts = new Map<string, string[]>();
   for (const line of eventLines) { const week = weekStart(line.date); eventTexts.set(week, [...(eventTexts.get(week) ?? []), line.text]); }
   const shownFrom = (mode === 'cumulative' ? cumulative.weeks[0] : series.weeks[0]) ?? '';
@@ -54,7 +54,7 @@ export function WeeklyApplications(props: WeeklyProps) {
 
   const cumulativeOption: EChartsCoreOption = {
     animation: false,
-    aria: { enabled: true, description: `${noun}の応募の累計。いまは${String(cumulative.cumulative.at(-1) ?? 0)}件` },
+    aria: { enabled: true, description: `${noun}の応募の累計。${cumulative.cumulative.at(-1) == null ? "未取得" : `${String(cumulative.cumulative.at(-1))}件`}` },
     grid: { left: 40, right: 64, top: 32, bottom: 24 },
     tooltip: { trigger: 'axis', confine: true, valueFormatter: (value: unknown) => `${String(value)}件` },
     xAxis: { type: 'category', data: cumulative.weeks.map(monthDay), axisLabel: { fontSize: 10 } },
@@ -107,7 +107,7 @@ export function WeeklyApplications(props: WeeklyProps) {
           {rows.map(row => <tr key={row.id}><td className="ds-weekly-name"><i style={{ background: colorOf(row.id) }} aria-hidden="true" />{titleOf(row.id)}</td>
             {series.weeks.map((week, index) => { const n = row.counts?.[index]; return <td key={week} style={n === undefined ? undefined : shade(n, maxCell)}>{n === undefined ? '—' : n > 0 ? n : '·'}</td>; })}
             <td><b>{row.counts ? row.counts.reduce((a, b) => a + b, 0) : '—'}</b></td></tr>)}
-          <tr className="ds-weekly-sum"><td className="ds-weekly-name">合計</td>{series.total.map((n, index) => <td key={series.weeks[index]} style={shade(n, maxSum)}>{n > 0 ? n : '·'}</td>)}<td><b>{series.total.reduce((a, b) => a + b, 0)}</b></td></tr>
+          <tr className="ds-weekly-sum"><td className="ds-weekly-name">合計</td>{series.total.map((n, index) => <td key={series.weeks[index]} style={n === null ? undefined : shade(n, maxSum)}>{n === null ? "未取得" : n > 0 ? n : '·'}</td>)}<td><b>{series.total.some(n => n === null) ? "未取得" : series.total.reduce<number>((a, b) => a + (b ?? 0), 0)}</b></td></tr>
           <tr className="ds-weekly-ev"><td className="ds-weekly-name">出来事</td>{series.weeks.map(week => { const texts = eventTexts.get(week); return <td key={week} title={texts?.join('\n')}>{texts?.length ? <span aria-label={`出来事 ${String(texts.length)}件：${texts.join('、')}`}>▲</span> : ''}</td>; })}<td /></tr>
         </tbody></table>
         {eventNote}</div>}

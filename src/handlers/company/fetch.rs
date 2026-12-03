@@ -118,16 +118,30 @@ pub struct CompanyContext {
     pub sales_pitches: Vec<(String, String)>,
 }
 
+pub fn valid_search_query(query: &str) -> bool {
+    query.trim().chars().count() >= 2
+}
+
+/// 同期DBの読取エラーとワーカーの終了を、呼び出し元で空の結果と区別する。
+pub(crate) async fn read<T: Send + 'static>(
+    query: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, ()> {
+    tokio::task::spawn_blocking(query)
+        .await
+        .map_err(|err| tracing::error!("企業データ読取タスクの失敗: {err}"))?
+        .map_err(|err| tracing::warn!("企業データの読取失敗: {err}"))
+}
+
 /// Turso: 企業名で検索（タイプアヘッド）
-pub fn search_companies(turso: &TursoDb, query: &str) -> Vec<Row> {
+pub fn search_companies(turso: &TursoDb, query: &str) -> Result<Vec<Row>, String> {
     let trimmed = query.trim();
     // Team H-Fix-2 (2026-06-08): 1 文字 query ("株" / "会" 等) は LIKE で 198K 社の
     // 大半にマッチして Turso reads を浪費し、しかも低シグナルな結果しか返さない。
     // helpers.rs / fetch.rs 内 facility_name 系経路 (fetch_hw_postings_for_company:609 等)
     // と同じ早期 return ガードを揃える。chars().count() で multibyte (kanji) も
     // 1 文字として扱う (".len() < 2" は 3-byte kanji を通してしまう)。
-    if trimmed.chars().count() < 2 {
-        return vec![];
+    if !valid_search_query(trimmed) {
+        return Ok(vec![]);
     }
     let like_pattern = format!("%{}%", trimmed);
     let sql = r#"
@@ -140,11 +154,14 @@ pub fn search_companies(turso: &TursoDb, query: &str) -> Vec<Row> {
         LIMIT 20
     "#;
     let params: Vec<&dyn crate::db::turso_http::ToSqlTurso> = vec![&like_pattern];
-    turso.query(sql, &params).unwrap_or_default()
+    turso.query(sql, &params)
 }
 
 /// Turso: 法人番号で企業詳細取得
-pub fn fetch_company_detail(turso: &TursoDb, corporate_number: &str) -> Option<Row> {
+pub fn fetch_company_detail(
+    turso: &TursoDb,
+    corporate_number: &str,
+) -> Result<Option<Row>, String> {
     let sql = r#"
         SELECT corporate_number, company_name, employee_count, employee_range,
                employee_delta_1y, sales_range, sn_industry, sn_industry2,
@@ -157,7 +174,7 @@ pub fn fetch_company_detail(turso: &TursoDb, corporate_number: &str) -> Option<R
         WHERE corporate_number = ?1
     "#;
     let params: Vec<&dyn crate::db::turso_http::ToSqlTurso> = vec![&corporate_number];
-    turso.query(sql, &params).ok()?.into_iter().next()
+    Ok(turso.query(sql, &params)?.into_iter().next())
 }
 
 /// Turso: 業界マッピング取得
@@ -221,8 +238,10 @@ pub fn build_company_context(
     ext_db: Option<&TursoDb>,
     db: &crate::db::local_sqlite::LocalDb,
     corporate_number: &str,
-) -> Option<CompanyContext> {
-    let row = fetch_company_detail(sn_db, corporate_number)?;
+) -> Result<Option<CompanyContext>, String> {
+    let Some(row) = fetch_company_detail(sn_db, corporate_number)? else {
+        return Ok(None);
+    };
 
     let mut ctx = CompanyContext {
         corporate_number: get_str(&row, "corporate_number"),
@@ -422,7 +441,7 @@ pub fn build_company_context(
     // 提案%ポイント生成
     ctx.sales_pitches = generate_sales_pitches(&ctx);
 
-    Some(ctx)
+    Ok(Some(ctx))
 }
 
 /// HW基本統計（求人数、事業所数、平均給与、正社員率、欠員率）

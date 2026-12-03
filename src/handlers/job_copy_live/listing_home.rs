@@ -41,6 +41,9 @@ const COMPANY_TTL: Duration = Duration::from_secs(30 * 60);
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct PerfDigest {
     pub(super) latest_end: NaiveDate,
+    /// Compact billing periods for the customer window. Older snapshots have unknown costs.
+    #[serde(default)]
+    pub(super) costs: Vec<(NaiveDate, NaiveDate, Option<f64>)>,
     /// 求人比較の最新の連続4週。旧キャッシュの5週集計は再利用しない。
     /// 古い保存済み索引は未取得扱い。新しい永続化先は増やさない。
     #[serde(default)]
@@ -68,14 +71,16 @@ impl PerfDigest {
         Self::from_json_on(perf, today)
     }
     fn from_json_on(perf: &Value, today: NaiveDate) -> Option<Self> {
-        let rows: Vec<(NaiveDate, NaiveDate, i64, i64)> = perf["rows"]
+        let rows: Vec<(NaiveDate, NaiveDate, Option<f64>, i64)> = perf["rows"]
             .as_array()?
             .iter()
             .filter_map(|row| {
                 Some((
                     day(&row["period_start"])?,
                     day(&row["period_end"])?,
-                    whole(&row["cost_yen"]),
+                    row["cost_yen"]
+                        .as_f64()
+                        .filter(|v| v.is_finite() && *v >= 0.0),
                     whole(&row["applications"]),
                 ))
             })
@@ -83,6 +88,13 @@ impl PerfDigest {
         let (latest_start, latest_end, _, _) = rows.iter().max_by_key(|row| row.0).copied()?;
         let mut digest = Self {
             latest_end,
+            costs: rows
+                .iter()
+                .filter(|(start, end, _, _)| {
+                    end >= start && *end >= today - chrono::Duration::days(27)
+                })
+                .map(|&(start, end, cost, _)| (start, end, cost))
+                .collect(),
             comparison_recent: comparison_recent(perf, today),
             recent_apps: 0,
             recent_cost: 0,
@@ -92,7 +104,7 @@ impl PerfDigest {
             let age = (latest_start - start).num_days();
             if (0..28).contains(&age) {
                 digest.recent_apps += apps;
-                digest.recent_cost += cost;
+                digest.recent_cost += cost.map_or(0, |v| v.round() as i64);
             } else if (28..56).contains(&age) {
                 digest.prev_apps += apps;
             }
@@ -116,6 +128,7 @@ impl PerfDigest {
         });
         if perf["job_id"].as_str() != id {
             digest.comparison_recent = None;
+            digest.costs.clear();
         }
         Some(digest)
     }
@@ -231,14 +244,17 @@ pub(super) struct Customer {
     pub(super) live_listings: usize,
     /// 掲載中・掲載終了などを合わせた、結び付いた求人の数。
     pub(super) total_listings: usize,
-    pub(super) recent_apps: i64,
-    pub(super) prev_apps: i64,
-    pub(super) recent_cost: i64,
+    pub(super) recent_apps: Option<i64>,
+    pub(super) prev_apps: Option<i64>,
+    pub(super) missing_date: Option<usize>,
+    pub(super) recent_cost: Option<i64>,
     /// 応募 1 件あたりの課金（円）。応募が 0 件なら null。
     pub(super) cost_per_app: Option<i64>,
 }
 #[derive(Serialize, Debug, PartialEq)]
 pub(super) struct Home {
+    pub(super) missing_date: usize,
+    pub(super) unknown_applications: usize,
     pub(super) cards: Vec<Card>,
     pub(super) customers: Vec<Customer>,
     /// 取引に結び付いていない（または事業所が分からない）掲載中の求人の数。
@@ -316,6 +332,31 @@ fn median(mut values: Vec<i64>) -> Option<i64> {
     } else {
         (values[mid - 1] + values[mid]) / 2
     })
+}
+/// Prorate each recorded period, requiring exactly one amount for every day.
+impl Listing {
+    pub(super) fn cost_on(&self, end: NaiveDate) -> Option<i64> {
+        let start = end - chrono::Duration::days(27);
+        let mut total = 0.0;
+        let mut mask = 0_u32;
+        for &(a, b, cost) in &self.perf.as_ref()?.costs {
+            if a > end || b < start {
+                continue;
+            }
+            if a > b {
+                return None;
+            }
+            let first = (a.max(start) - start).num_days();
+            let days = (b.min(end) - a.max(start)).num_days() + 1;
+            let bits = ((1_u32 << days) - 1) << first;
+            if mask & bits != 0 {
+                return None;
+            }
+            mask |= bits;
+            total += cost? * days as f64 / ((b - a).num_days() + 1) as f64;
+        }
+        (mask == (1 << 28) - 1 && total <= 9_007_199_254_740_991.0).then(|| total.round() as i64)
+    }
 }
 fn cost_per_app(perf: &PerfDigest) -> Option<i64> {
     (perf.recent_apps > 0).then(|| perf.recent_cost / perf.recent_apps)
@@ -447,7 +488,12 @@ pub(super) fn enrich_recent_changes(
         json!({"key":key,"title":title,"rule":rule,"count":counts.get(key).copied().unwrap_or(0)})).collect::<Vec<_>>()});
 }
 
+#[cfg(test)]
 pub(super) fn compute(records: &[Listing], map: &CompanyMap, today: NaiveDate) -> Home {
+    compute_on(records, map, today, today)
+}
+
+fn compute_on(records: &[Listing], map: &CompanyMap, today: NaiveDate, as_of: NaiveDate) -> Home {
     let company_of = |row: &Listing| -> Option<String> {
         row.deal_ids
             .iter()
@@ -509,13 +555,11 @@ pub(super) fn compute(records: &[Listing], map: &CompanyMap, today: NaiveDate) -
         .collect();
 
     #[derive(Default)]
-    struct Agg {
+    struct Agg<'a> {
         deals: BTreeSet<String>,
         live: usize,
         total: usize,
-        recent: i64,
-        prev: i64,
-        cost: i64,
+        rows: Vec<&'a Listing>,
     }
     let mut by_company: BTreeMap<String, Agg> = BTreeMap::new();
     let mut live_without_company = 0;
@@ -539,11 +583,7 @@ pub(super) fn compute(records: &[Listing], map: &CompanyMap, today: NaiveDate) -
             agg.total += 1;
             if is_live(row) {
                 agg.live += 1;
-                if let Some(perf) = &row.perf {
-                    agg.recent += perf.recent_apps;
-                    agg.prev += perf.prev_apps;
-                    agg.cost += perf.recent_cost;
-                }
+                agg.rows.push(row);
             }
         }
     }
@@ -570,6 +610,17 @@ pub(super) fn compute(records: &[Listing], map: &CompanyMap, today: NaiveDate) -
                         .then_with(|| b.0.cmp(a.0))
                 })
                 .map(|(_, info)| info.clone());
+            let apps = super::super::deal_summary::window_counts(
+                agg.rows.iter().map(|row| row.applications.as_deref()),
+                as_of,
+            );
+            let cost = (!agg.rows.is_empty())
+                .then(|| {
+                    agg.rows
+                        .iter()
+                        .try_fold(0_i64, |sum, row| sum.checked_add(row.cost_on(as_of)?))
+                })
+                .flatten();
             Customer {
                 name: map.names.get(&id).cloned().flatten(),
                 company_id: id,
@@ -578,10 +629,14 @@ pub(super) fn compute(records: &[Listing], map: &CompanyMap, today: NaiveDate) -
                 latest_deal,
                 live_listings: agg.live,
                 total_listings: agg.total,
-                recent_apps: agg.recent,
-                prev_apps: agg.prev,
-                recent_cost: agg.cost,
-                cost_per_app: (agg.recent > 0).then(|| agg.cost / agg.recent),
+                recent_apps: apps.map(|a| a.recent),
+                missing_date: apps.map(|a| a.missing_date),
+                prev_apps: apps.map(|a| a.previous),
+                recent_cost: cost,
+                cost_per_app: apps
+                    .filter(|a| a.recent > 0)
+                    .zip(cost)
+                    .map(|(a, c)| (c as f64 / a.recent as f64).round() as i64),
             }
         })
         .collect();
@@ -598,6 +653,17 @@ pub(super) fn compute(records: &[Listing], map: &CompanyMap, today: NaiveDate) -
             .then_with(|| a.company_id.cmp(&b.company_id))
     });
     Home {
+        missing_date: live
+            .iter()
+            .filter_map(|r| r.applications.as_deref())
+            .flat_map(|apps| {
+                apps.iter()
+                    .filter(|(_, date)| date.is_none())
+                    .map(|(id, _)| id)
+            })
+            .collect::<BTreeSet<_>>()
+            .len(),
+        unknown_applications: live.iter().filter(|r| r.applications.is_none()).count(),
         cards,
         customers,
         live_without_company,
@@ -621,11 +687,18 @@ fn scoped(
         .retain(|deal, _| snapshot.matches(deal, field, owner));
     let records = records
         .iter()
-        .filter_map(|row| {
+        .filter(|row| {
+            owner.is_none()
+                || row
+                    .deal_ids
+                    .iter()
+                    .any(|deal| snapshot.matches(deal, field, owner))
+        })
+        .map(|row| {
             let mut row = row.clone();
             row.deal_ids
                 .retain(|deal| snapshot.matches(deal, field, owner));
-            (owner.is_none() || !row.deal_ids.is_empty()).then_some(row)
+            row
         })
         .collect();
     (records, map)
@@ -851,7 +924,7 @@ async fn answer(
         }
     }
     let stage = StdInstant::now();
-    let home = compute(&index.records, &map, today);
+    let home = compute_on(&index.records, &map, today, index.as_of(today));
     tracing::info!(
         count = index.records.len(),
         elapsed_ms = stage.elapsed().as_millis() as u64,
@@ -859,7 +932,7 @@ async fn answer(
     );
     let stage = StdInstant::now();
     let body = axum::body::Bytes::from(serde_json::to_vec(&json!({
-        "status":"ready", "index_built_at":index.built_at, "today":today.to_string(), "companies_ok":companies_ok,
+        "status":"ready", "index_built_at":index.built_at, "today":index.as_of(today).to_string(), "companies_ok":companies_ok,
         "rules": {"trend_min_diff":TREND_MIN_DIFF, "trend_min_percent":TREND_MIN_PERCENT, "cost_floor_yen":COST_FLOOR_YEN, "cost_per_app_times":COST_PER_APP_TIMES, "stale_days":STALE_DAYS, "list_cap":LIST_CAP, "delivery_pipelines":super::pipelines::DELIVERY_PIPELINES.iter().map(|(id, label)| json!({"id":id,"label":label})).collect::<Vec<_>>()},
         "home": home,
     })).expect("home response contains only JSON-safe values"));
@@ -973,16 +1046,19 @@ pub(in crate::handlers::job_copy_live) async fn read(
             let mut data: Value = serde_json::from_slice(&base).expect("home JSON");
             if let Some(work_snapshot) = work.snapshot {
                 let (owner, _) = work_snapshot.selection(&query, &email);
-                let map = load_companies(service, &index).await.unwrap_or_default();
-                let (records, map) = scoped(
-                    &index.records,
-                    &map,
-                    &work_snapshot,
-                    query.field(),
-                    owner.as_deref(),
-                );
-                data["home"] =
-                    serde_json::to_value(compute(&records, &map, today)).expect("home values");
+                if owner.is_some() {
+                    let map = load_companies(service, &index).await.unwrap_or_default();
+                    let (records, map) = scoped(
+                        &index.records,
+                        &map,
+                        &work_snapshot,
+                        query.field(),
+                        owner.as_deref(),
+                    );
+                    data["home"] =
+                        serde_json::to_value(compute_on(&records, &map, today, index.as_of(today)))
+                            .expect("home values");
+                }
                 let meetings = super::deal_board::MeetingData::cached().await;
                 data["work"] = work_snapshot.report_with_metrics(
                     &query,
@@ -1023,7 +1099,7 @@ pub(in crate::handlers::job_copy_live) async fn read(
 
 #[cfg(test)]
 #[path = "listing_home_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(test)]
 #[path = "listing_home_loading_tests.rs"]

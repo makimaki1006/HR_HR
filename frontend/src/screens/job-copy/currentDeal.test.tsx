@@ -70,5 +70,5 @@ it('今の案件では左の一覧も顧客の全部の案件の求人にそろ�
   // 掲載状況の切り替えは本文の表の 1 つだけ（左は件数の文だけ）。
   expect(screen.getAllByRole('group', { name: '掲載状況で絞り込む' })).toHaveLength(1);
   // 課金の記録が無い求人の「—」には理由を添える。
-  expect(screen.getAllByText('直近4週の課金の記録なし').length).toBeGreaterThan(0);
+  expect(screen.getAllByText('課金実績未取得').length).toBeGreaterThan(0);
 });

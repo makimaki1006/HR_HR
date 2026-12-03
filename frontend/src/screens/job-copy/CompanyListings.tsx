@@ -98,7 +98,7 @@ export function CompanyListings({ companyId, deals, billingByJob, onOpenDeal, on
   }, [companyId, deals, ownerQuery, reload]);
   if (error && loadedQuery === ownerQuery) return <p role="alert">求人を読み込めませんでした。時間を置いて画面を開き直してください。</p>;
   if (!rows || loadedQuery !== ownerQuery) return <p role="status">求人を読み込んでいます…</p>;
-  const model = companyListingsModel(rows, source.status === 'ready' ? source.datas : partial, deals, billingByJob, flagState.status === 'ready' ? flagState.flags : {}, sort);
+  const model = companyListingsModel(rows, source.status === 'ready' ? source.datas : partial, deals, billingByJob, flagState.status === 'ready' ? flagState.flags : {}, sort, source.status === 'ready' ? source : {});
   const ruleOf = (key: string) => flagState.status === 'ready' ? flagState.cards.find(card => card.key === key)?.rule : undefined;
   /** タグの説明: 基準の文と、この求人の判定に使った数字。 */
   const flagTitle = (key: string, id: string) => [ruleOf(key), flagState.status === 'ready' ? flagNumbersLabel(flagState.numbers[id]) : undefined].filter(Boolean).join('\n');
@@ -111,16 +111,23 @@ export function CompanyListings({ companyId, deals, billingByJob, onOpenDeal, on
     </tr></thead><tbody>{view.items.map(item => <tr key={item.row.id} onClick={event => { if (!(event.target as HTMLElement).closest('button, a')) onOpenListing(item.row); }}>
       <th scope="row"><button type="button" className="jc-go" onClick={() => { onOpenListing(item.row); }}>{item.row.title ?? '求人名なし'}</button><div className="jh-listing-deals">{item.deals.map(deal => <small key={deal.id}><button type="button" className="jc-go" onClick={() => { onOpenDeal({ id: deal.id, name: dealName(deal) }); }}>{dealName(deal)}</button> · {deal.stage_label ?? 'ステージ不明'}</small>)}</div></th>
       <td className="cl-tags">{item.flags.length ? item.flags.map(key => <span key={key} className="jh-change-chip" title={flagTitle(key, item.row.id)}>{FLAG_LABELS[key]}</span>) : '—'}</td>
-      <td className="cl-nowrap">{mediaLabel(item.row.media)}</td><td className="cl-nowrap">{companyListingPeriod(item.row)}{!item.live && publicationLabel(item.row.publication_status) !== '掲載終了' && <small>掲載状況：{publicationLabel(item.row.publication_status)}</small>}</td>
-      {item.numbers === null && missing ? <><td className="num jh-missing">{missing}</td><td className="num jh-missing">{missing}</td><td className="num jh-missing">{missing}</td></> : <><td className="num">{appsChange(item.numbers?.previous ?? null, item.numbers?.recent ?? null)}</td><td className="num">{yen(item.numbers?.billing ?? null)}</td><td className="num">{perApplicationLabel(item.numbers, yen)}</td></>}
+      <td className="cl-nowrap">{mediaLabel(item.row.media)}</td><td className="cl-nowrap">{companyListingPeriod(item.row)}{!item.live && <small>掲載状況：{publicationLabel(item.row.publication_status)}</small>}</td>
+      {item.numbers === null && missing ? <><td className="num jh-missing">{missing}</td><td className="num jh-missing">{missing}</td><td className="num jh-missing">{missing}</td></> : <><td className="num">{item.numbers?.recent == null ? '応募実績未取得' : appsChange(item.numbers.previous, item.numbers.recent)}{!!item.missingDate && <small>日付不明 {item.missingDate}件を除く</small>}</td><td className="num">{item.numbers?.billing == null ? '課金実績未取得' : yen(item.numbers.billing)}</td><td className="num">{perApplicationLabel(item.numbers, yen)}</td></>}
       <td className="cl-nowrap">{item.changedAt ? <>本文を変更<small>{formatDateTimeJst(item.changedAt, '日時不明')}</small></> : '変更日不明'}</td>
     </tr>)}</tbody></table></div> : <p>{label}の求人はありません。</p>}
     {items.length > PAGE_SIZE && <PageNav className="jh-pages" label={`${label}のページ`} size={PAGE_SIZE} hasPrev={view.pageIndex > 0} hasNext={view.pageIndex + 1 < view.pages} onPrev={() => { setPage(page - 1); }} onNext={() => { setPage(page + 1); }}>{String(view.from)}〜{String(view.to)} / {String(items.length)}件</PageNav>}
   </>; };
   return <>
     {source.status === 'error' && <div role="alert" className="jc-load-band"><span>応募・課金を読み込めませんでした。表の「不明」は応募なしではありません。</span><button type="button" className="jc-button" onClick={() => { setReload(count => count + 1); }}>もう一度読み込む</button></div>}
-    <div className="cl-toolbar"><div className="jh-note jh-listings-scope">納品管理の求人です。応募・課金は {formatDay(model.asOf)} までの4週間{source.status === 'loading' && <span role="status">（応募・課金を読み込んでいます…）</span>}
-      <InfoTip className="jc-infotip-left" iconFirst label="数え方"><p>応募・課金は {formatDay(model.asOf)} までの4週間と、その前の4週間です。取得できなかった数字は「—」です。</p><p>応募1件あたり＝今の課金 ÷ 直近4週の応募。最後の変更は本文の変更だけです。案件名から求人を比べられます。</p>{source.status === 'ready' && source.datas.some(data => data.capped || data.rows.length > 30) && <p>応募・課金は各案件で取得できた求人の分だけ表示しています。</p>}{source.status === 'ready' && source.notes?.map(note => <p key={note}>応募・課金：{note}</p>)}</InfoTip></div>
+    {source.status === 'ready' && rows.length > 0 && <p className="jh-note" role="group" aria-label="事業所の合計">
+      事業所全体のHubSpot応募（直近4週） <strong>{model.totals.recent === null ? '応募実績未取得' : `${String(model.totals.recent)}件`}</strong>
+      {model.totals.previous !== null && <>（前の4週 {model.totals.previous}件）</>}
+      {!!model.missingDates && <> ／ 日付不明の応募 {model.missingDates}件を除く</>}
+      {' ／ 課金 '}{model.totals.billing === null ? '課金実績未取得' : yen(model.totals.billing)}
+      {' ／ 応募1件あたり '}{perApplicationLabel(model.totals, yen)}
+    </p>}
+    <div className="cl-toolbar"><div className="jh-note jh-listings-scope">納品管理の求人です。応募・課金は基準日 {model.asOf ? formatDay(model.asOf) : '未取得'} までの4週間{source.status === 'loading' && <span role="status">（応募・課金を読み込んでいます…）</span>}
+      <InfoTip className="jc-infotip-left" iconFirst label="数え方"><p>応募・課金は基準日 {model.asOf ? formatDay(model.asOf) : '未取得'} までの4週間と、その前の4週間です。対象の28日分がそろわない課金は「課金実績未取得」と表示します。</p><p>応募1件あたり＝今の課金 ÷ 直近4週の応募。最後の変更は本文の変更だけです。案件名から求人を比べられます。</p>{source.status === 'ready' && source.notes?.map(note => <p key={note}>応募・課金：{note}</p>)}</InfoTip></div>
     <div className="jh-listing-tools">
       <label>並べ替え <select value={sort} onChange={event => { setSort(event.target.value as ListingSort); setLivePage(0); setPastPage(0); }}>{LISTING_SORTS.map(option => <option key={option.key} value={option.key}>{option.label}</option>)}</select></label>
       {flagState.status === 'loading' && <span role="status">タグを読み込んでいます…</span>}
@@ -131,9 +138,9 @@ export function CompanyListings({ companyId, deals, billingByJob, onOpenDeal, on
       {flagState.status === 'ready' && <div className="jh-note jh-flag-summary">{flagCounts.length ? <>タグ：{flagCounts.map(entry => <span key={entry.key} className="jh-change-chip" title={ruleOf(entry.key)}>{FLAG_LABELS[entry.key]} {String(entry.count)}件</span>)}<InfoTip className="jc-infotip-left jh-flag-basis" iconFirst label="表の数字と合わないとき"><p>タグはホームのカードと同じ基準です。タグにマウスを置くと、判定に使った数字が出ます。次の3つの数え方が違うため、表の数字と合わないことがあります。</p><ul>
         <li>応募：タグは週ごとの実績の応募数。表は応募日ごとの件数。</li>
         <li>課金：タグは週ごとの実績の課金だけ。表は週ごとの実績の課金と、取り込んだ課金CSV（HRハッカーの求人）を合わせ、日割りにしたもの。</li>
-        <li>期間：タグは週ごとの実績の最新の週までの4週間。表は応募を取得した日までの4週間。</li>
+        <li>期間：タグは週ごとの実績の最新の週までの4週間。表はHubSpot応募の集計基準日までの28日間。</li>
       </ul></InfoTip></> : 'タグが付いた掲載中の求人はありません。'}</div>}
       {table(model.live, livePage, setLivePage, '掲載中')}</section>
-    <details className="jh-past-listings"><summary>過去（掲載終了） {String(model.past.length)}件</summary><p className="jh-note">掲載前・掲載状況が分からない求人も含みます。</p>{table(model.past, pastPage, setPastPage, '過去')}</details>
+    <details className="jh-past-listings"><summary>掲載中以外 {String(model.past.length)}件</summary><p className="jh-note">掲載終了・掲載前・掲載状況が分からない求人です。</p>{table(model.past, pastPage, setPastPage, '掲載中以外')}</details>
   </>;
 }

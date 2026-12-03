@@ -156,8 +156,12 @@ export function ListingCheckScreen() {
   const [category, setCategory] = useState<string>("");
 
   const apply = useCallback((result: ApiResult<SalaryCheckResponse>) => {
-    if (result.ok) setData(result.data);
-    else setError(errorMessage(result.error));
+    if (result.ok) {
+      setData(result.data);
+      setCategory((current) => result.data.counts.some((c) => c.category === current) ? current : "");
+    } else {
+      setError(errorMessage(result.error));
+    }
     setLoading(false);
   }, []);
 

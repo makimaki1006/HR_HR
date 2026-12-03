@@ -124,30 +124,26 @@ pub(super) fn sort_deals(deals: &mut [DealRow]) {
 }
 
 type Counts = (Option<usize>, Option<usize>, Option<i64>, Option<i64>);
-fn counts(records: Option<&[Listing]>, deal: &str) -> Counts {
-    let Some(records) = records else {
+fn counts(linked: Option<&[&Listing]>, as_of: chrono::NaiveDate) -> Counts {
+    let Some(linked) = linked else {
         return (None, None, None, None);
     };
-    let linked: Vec<&Listing> = records
+    let live = linked
         .iter()
-        .filter(|row| row.deal_ids.iter().any(|id| id == deal))
-        .collect();
-    let live: Vec<&Listing> = linked
-        .iter()
-        .copied()
         .filter(|row| row.publication_status.as_deref() == Some("掲載中"))
-        .collect();
-    let with_perf: Vec<&home::PerfDigest> =
-        live.iter().filter_map(|row| row.perf.as_ref()).collect();
-    let sum = |f: fn(&home::PerfDigest) -> i64| {
-        (!with_perf.is_empty()).then(|| with_perf.iter().map(|p| f(p)).sum())
-    };
-    (
-        Some(linked.len()),
-        Some(live.len()),
-        sum(|p| p.recent_apps),
-        sum(|p| p.recent_cost),
-    )
+        .count();
+    let apps = super::super::deal_summary::window_counts(
+        linked.iter().map(|r| r.applications.as_deref()),
+        as_of,
+    );
+    let cost = (!linked.is_empty())
+        .then(|| {
+            linked
+                .iter()
+                .try_fold(0_i64, |sum, r| sum.checked_add(r.cost_on(as_of)?))
+        })
+        .flatten();
+    (Some(linked.len()), Some(live), apps.map(|a| a.recent), cost)
 }
 
 fn date_part(value: Option<&str>) -> Option<String> {
@@ -177,7 +173,21 @@ pub(super) fn build_rows(
     records: &[Record],
     defs: &Defs,
     listings: Option<&[Listing]>,
+    as_of: chrono::NaiveDate,
 ) -> Vec<DealRow> {
+    let mut linked = BTreeMap::new();
+    if let Some(listings) = listings {
+        for deal in records.iter().filter(|r| is_delivery(r.value("pipeline"))) {
+            linked.insert(deal.id.as_str(), Vec::new());
+        }
+        for listing in listings {
+            for deal in &listing.deal_ids {
+                if let Some(group) = linked.get_mut(deal.as_str()) {
+                    group.push(listing);
+                }
+            }
+        }
+    }
     let mut rows: Vec<DealRow> = records
         .iter()
         .filter(|record| is_delivery(record.value("pipeline")))
@@ -186,7 +196,8 @@ pub(super) fn build_rows(
             let known = defs.pipelines.get(pipeline);
             let (stage_label, active) =
                 stage_state(defs, Some(pipeline), record.value("dealstage"));
-            let (total, live, apps, cost) = counts(listings, &record.id);
+            let (total, live, apps, cost) =
+                counts(linked.get(record.id.as_str()).map(Vec::as_slice), as_of);
             Some(DealRow {
                 id: record.id.clone(),
                 name: record.value("dealname").map(str::to_owned),
@@ -265,16 +276,24 @@ pub(in crate::handlers::job_copy_live) async fn company_deals(
     }
     let defs = load_defs(service).await;
     let snapshot = service.listing_index.state.read().await.snapshot.clone();
+    let now = owner_todo::today(chrono::Utc::now());
+    let as_of = snapshot.as_ref().map_or(now, |i| i.as_of(now));
     let deals = build_rows(
         &records,
         &defs,
         snapshot.as_ref().map(|i| i.records.as_slice()),
+        as_of,
     );
     let name = service
         .batch("companies", std::slice::from_ref(&query.company), &["name"])
-        .await?
-        .first()
-        .and_then(|record| record.value("name").map(str::to_owned));
+        .await
+        .map_err(|error| tracing::warn!(code = error.1, "job-copy company name unavailable"))
+        .ok()
+        .and_then(|records| {
+            records
+                .into_iter()
+                .find_map(|record| record.value("name").map(str::to_owned))
+        });
     let pipelines: Vec<Value> = DELIVERY_PIPELINES
         .iter()
         .map(|(id, label)| json!({"id": id, "label": label}))
@@ -284,6 +303,7 @@ pub(in crate::handlers::job_copy_live) async fn company_deals(
         Json(json!({
             "company": {"id": query.company, "name": name},
             "deals": deals,
+            "applications_as_of": as_of,
             "delivery_pipelines": pipelines,
             "index_ready": snapshot.is_some(),
         })),

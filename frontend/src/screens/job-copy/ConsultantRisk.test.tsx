@@ -233,3 +233,17 @@ it('小窓は次へ進むボタンを記録の上に出し、記録は最新3件
   fireEvent.click(within(dialog).getByRole('button', { name: '残りを見る（2件） ▾' }));
   expect(within(dialog).getAllByRole('article')).toHaveLength(5);
 });
+
+it.each([
+  [{ contact_status: 'ready' as const, days_since_contact: 35 }, '35日前'],
+  [{ contact_status: 'unavailable' as const, days_since_contact: null }, '未取得'],
+  [{ n_contact: null, days_since_contact: null }, '未取得'],
+  [{ n_contact: 0, days_since_contact: null }, '記録なし'],
+  [{ contact_status: 'ready' as const, days_since_contact: 0 }, '0日前'],
+])('要対応の小窓は対象接触の集計を使い、未取得を記録なしと表示しない', async (contact, label) => {
+  mock();
+  render(<RiskDetail row={{ ...riskRow, ...contact }} onClose={vi.fn()} onSaved={vi.fn()} />);
+  const dialog = await screen.findByRole('dialog');
+  await within(dialog).findByText('採用状況を確認し、次の打ち合わせを決めた。');
+  expect(fact(dialog, '最後の接触')).toBe(label);
+});

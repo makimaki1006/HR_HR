@@ -154,7 +154,9 @@ impl Evidence {
         }
         Self {
             dates: super::contacts_by_deal(&super::empty_history_sheet(), &mtg).0,
-            mtg_known: mtg.col("deal_id").is_some() && mtg.col("開催日").is_some(),
+            mtg_known: sheets.contact_alerts_available()
+                && mtg.col("deal_id").is_some()
+                && mtg.col("開催日").is_some(),
             nps,
             nps_undated,
             nps_known: ["deal_id", "prop", "ts", "v"]
@@ -168,11 +170,11 @@ impl Evidence {
         }
         let start = date10(&d.contract_start_date);
         let mtg = start.and_then(|s| {
-            self.mtg_known.then(|| {
-                self.dates
-                    .get(&d.id)
-                    .is_some_and(|ds| ds.iter().any(|dt| *dt >= s && *dt <= today))
-            })
+            let held = self
+                .dates
+                .get(&d.id)
+                .is_some_and(|ds| ds.iter().any(|dt| *dt >= s && *dt <= today));
+            (held || self.mtg_known).then_some(held)
         });
         let nps = start.and_then(|s| {
             if !self.nps_known {
@@ -694,7 +696,9 @@ mod tests {
             customer: empty.clone(),
             mail_mtg: empty.clone(),
             mail_history: empty.clone(),
-            zoom_mtg: empty.clone(),
+            zoom_last_success_at: None,
+            zoom_stale: false,
+            zoom_mtg: sheet(&["deal_id", "date", "kind"], &[]),
             handover: empty.clone(),
             owner_hist: empty.clone(),
             meta: empty,

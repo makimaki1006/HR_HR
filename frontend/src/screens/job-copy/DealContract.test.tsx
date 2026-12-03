@@ -15,7 +15,7 @@ function mockApi(status = 200, error = '', pipeline = '21596025', enabled = true
   let values = { ...contractValues };
   const fetch = vi.fn((url: string, options?: RequestInit) => {
     if (url.includes('/api/job-copy/company-deals')) return Promise.resolve(response({ company: { id: '501', name: '合成事業所' }, deals: [{ id: '901', name: '合成案件', current: false, active: true, pipeline_id: pipeline, pipeline_label: '合成', stage_label: '合成・契約中', created_at: '2026-10-01', contract_start: values.contract_start_date.slice(0, 10), contract_end: values.contract_expiration_date }] }));
-    if (url.includes('/api/job-copy/listings?')) return Promise.resolve(response({ listings: [{ id: '301', title: '合成求人', media: 'hrh', publication_status: '掲載中' }], next_offset: null }));
+    if (url.includes('/api/job-copy/listings?')) return Promise.resolve(response({ status: 'ready', total: 1, listings: [{ id: '301', title: '合成求人', media: 'hrh', publication_status: '掲載中' }], next_offset: null }));
     if (url.includes('/api/job-copy/deal-applications')) return Promise.resolve(response({ listings: [{ listing_id: '301', by_date: {} }], shared_applications: 0, company: { id: '501', name: '合成事業所' } }));
     if (url.includes('listing-body-dates')) return Promise.resolve(response({ dates: {} }));
     if (url.includes('property-catalog')) return Promise.resolve(response(contractCatalog));

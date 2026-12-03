@@ -1641,6 +1641,8 @@ async fn job_copy_listings_auth_and_mock_contract() {
                 let body: Value = serde_json::from_slice(&to_bytes(req.into_body(), 4096).await.unwrap()).unwrap();
                 assert_eq!(body, json!({"inputs":[{"id":"10"},{"id":"11"},{"id":"12"}]}));
                 json!({"results":[{"from":{"id":"10"},"to":[{"toObjectId":21},{"toObjectId":22}]},{"from":{"id":"11"},"to":[]},{"from":{"id":"12"},"to":[]}]})
+            } else if path == "/crm/v3/objects/0-421/batch/read" {
+                json!({"results":[{"id":"21","properties":{}},{"id":"22","properties":{"yingmuri":"2026-12-03"}}]})
             } else if path == "/crm/v3/objects/0-420/11" {
                 assert!(query.contains("kinmujikan"));
                 assert!(query.contains("fukurikousei"));
@@ -1751,7 +1753,7 @@ async fn job_copy_listings_auth_and_mock_contract() {
             )
             .await
             .unwrap();
-            assert_eq!(calls.lock().unwrap().len(), 5);
+            assert_eq!(calls.lock().unwrap().len(), 6);
         }
         let response = app.clone().oneshot(Request::builder().uri("/api/job-copy/listings?prefecture=%E5%A4%A7%E5%88%86%E7%9C%8C&title=%E3%83%89%E3%83%A9%E3%82%A4%E3%83%90%E3%83%BC&media=hrh").header("cookie", format!("id={}", session.id().unwrap())).body(Body::empty()).unwrap()).await.unwrap();
         if method == "password" {
@@ -1766,7 +1768,7 @@ async fn job_copy_listings_auth_and_mock_contract() {
         );
         let data: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
-        assert_eq!(calls.lock().unwrap().len(), 5); // filters/pages use the index only
+        assert_eq!(calls.lock().unwrap().len(), 6); // filters/pages use the index only
         assert_eq!(data["listings"].as_array().unwrap().len(), 1);
         assert_eq!(data["listings"][0]["media_job_id"], "HR-10");
         assert_eq!(data["listings"][0]["category"], "ドライバー");
@@ -1846,7 +1848,7 @@ async fn job_copy_listings_auth_and_mock_contract() {
     assert_eq!(data["drafts"][1]["review_status"], "pending");
     assert_eq!(data["draft_revision"].as_str().unwrap().len(), 64);
     assert_eq!(data["can_write_drafts"], false);
-    assert_eq!(calls.lock().unwrap().len(), 7); // index + association batches and history; the company name is a separate request now
+    assert_eq!(calls.lock().unwrap().len(), 8); // index + association batches and history; the company name is a separate request now
     for ids in ["10", "10,10", "10,11,12,13,14,15", "10,not-an-id"] {
         let response = app
             .clone()
@@ -1860,7 +1862,7 @@ async fn job_copy_listings_auth_and_mock_contract() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(calls.lock().unwrap().len(), 7);
+        assert_eq!(calls.lock().unwrap().len(), 8);
     }
     let response = app
         .clone()
@@ -1884,7 +1886,7 @@ async fn job_copy_listings_auth_and_mock_contract() {
     assert_eq!(data["jobs"][0]["listing"]["media"], "hrh");
     assert_eq!(data["jobs"][1]["listing"]["media"], "airwork");
     assert_eq!(data["jobs"][1]["body"], "合成AirWorkの本文");
-    assert_eq!(calls.lock().unwrap().len(), 8); // one read for selected jobs
+    assert_eq!(calls.lock().unwrap().len(), 9); // one read for selected jobs
     session
         .insert(SESSION_USER_KEY, "outside@other.test")
         .await
@@ -1901,7 +1903,7 @@ async fn job_copy_listings_auth_and_mock_contract() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert_eq!(calls.lock().unwrap().len(), 8);
+    assert_eq!(calls.lock().unwrap().len(), 9);
     task.abort();
 }
 
@@ -1953,4 +1955,187 @@ async fn the_same_person_applying_twice_counts_once_on_the_listing_page() {
             "{secret} must not be in the response"
         );
     }
+}
+
+#[tokio::test]
+async fn deal_and_company_api_count_all_51_listings_31_listings_and_the_eleventh_deal_with_empty_deals(
+) {
+    let upstream = Router::new().fallback(any(|req: Request<Body>| async move {
+        let path = req.uri().path().to_owned();
+        let body: Value = serde_json::from_slice(&to_bytes(req.into_body(), 32_768).await.unwrap()).unwrap();
+        let rows: Vec<Value> = body["inputs"].as_array().unwrap().iter().map(|v| {
+            let id = v["id"].as_str().unwrap();
+            let n = id.parse::<u64>().unwrap();
+            match path.as_str() {
+                "/crm/v4/associations/0-420/deals/batch/read" => json!({"from":{"id":id},"to":[{"toObjectId":if n<=51 {1} else if n<=82 {2} else {11}}]}),
+                "/crm/v4/associations/0-420/0-421/batch/read" => json!({"from":{"id":id},"to":[{"toObjectId":1000+n},{"toObjectId":9999},{"toObjectId":9998}]}),
+                "/crm/v3/objects/0-421/batch/read" => json!({"id":id,"properties":{"hs_createdate":(n != 9998).then_some("2026-12-02T15:00:00Z")}}),
+                "/crm/v3/objects/0-420/batch/read" => json!({"id":id,"properties":{}}),
+                _ => panic!("unexpected path {path}"),
+            }
+        }).collect();
+        Json(json!({"results":rows}))
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut access = progressive_access();
+    access.service = Some(Arc::new(JobReadService::for_test(format!(
+        "http://{}",
+        listener.local_addr().unwrap()
+    ))));
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let mut groups: BTreeMap<String, Vec<String>> =
+        (1..=11).map(|id| (id.to_string(), vec![])).collect();
+    for (deal, ids) in [(1, 1..=51), (2, 52..=82), (11, 83..=83)] {
+        groups.insert(deal.to_string(), ids.map(|n| n.to_string()).collect());
+    }
+    let query = serde_json::from_value(json!({"groups":groups})).unwrap();
+    let response = deal_summary::read_groups(
+        State(moc_state()),
+        Extension(access),
+        progressive_session().await,
+        Json(query),
+    )
+    .await
+    .unwrap()
+    .into_response();
+    let data: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 100_000).await.unwrap()).unwrap();
+    assert_eq!(data["by_date"], json!({"2026-12-03":84}));
+    for (deal, count) in [("1", 51), ("2", 31), ("3", 0), ("11", 1)] {
+        let extra = if count == 0 { 0 } else { 2 };
+        assert_eq!(data["groups"][deal]["total"], count + extra);
+        assert_eq!(data["groups"][deal]["missing_date"], usize::from(count > 0));
+    }
+    assert_eq!(data["missing_date"], 1);
+    assert_eq!(data["shared_by_date"], json!({"2026-12-03":82}));
+    assert_eq!(data["shared_missing_date"], 82);
+    assert_eq!(data["listings"].as_array().unwrap().len(), 83);
+    assert!(data.get("company").is_none());
+    assert!(data.get("company_lookup_failed").is_none());
+    server.abort();
+}
+
+#[tokio::test]
+async fn deal_summary_company_resolution_keeps_counts_for_both_read_methods() {
+    let upstream = Router::new().fallback(any(|req: Request<Body>| async move {
+        let path = req.uri().path().to_owned();
+        let data = match path.as_str() {
+            "/crm/v4/objects/deals/1/associations/companies" => return StatusCode::FORBIDDEN.into_response(),
+            "/crm/v4/objects/deals/2/associations/companies" => json!({"results":[]}),
+            "/crm/v4/objects/deals/3/associations/companies" => json!({"results":[{"toObjectId":7},{"toObjectId":8}]}),
+            "/crm/v4/objects/deals/4/associations/companies" => json!({"results":[{"toObjectId":7}]}),
+            "/crm/v4/objects/deals/5/associations/companies" => json!({"results":[{"toObjectId":8}]}),
+            "/crm/v4/objects/deals/6/associations/companies" => json!({"results":[{"toObjectId":9}]}),
+            "/crm/v3/objects/companies/batch/read" => {
+                let body: Value = serde_json::from_slice(&to_bytes(req.into_body(), 2048).await.unwrap()).unwrap();
+                match body["inputs"][0]["id"].as_str().unwrap() {
+                    "7" => json!({"results":[{"id":"7","properties":{"name":"合成事業所"}}]}),
+                    "8" => json!({"results":[{"id":"8","properties":{"name":" "}}]}),
+                    "9" => return StatusCode::FORBIDDEN.into_response(),
+                    other => panic!("unexpected company {other}"),
+                }
+            }
+            "/crm/v4/objects/0-420/10/associations/deals" => json!({"results":(1..=6).map(|id|json!({"toObjectId":id})).collect::<Vec<_>>()}),
+            "/crm/v4/objects/0-420/10/associations/0-421" => json!({"results":[{"toObjectId":20}]}),
+            "/crm/v4/associations/0-420/deals/batch/read" => json!({"results":[{"from":{"id":"10"},"to":(1..=6).map(|id|json!({"toObjectId":id})).collect::<Vec<_>>()}]}),
+            "/crm/v4/associations/0-420/0-421/batch/read" => json!({"results":[{"from":{"id":"10"},"to":[{"toObjectId":20}]}]}),
+            "/crm/v3/objects/0-421/batch/read" => json!({"results":[{"id":"20","properties":{"yingmuri":"2026-10-10"}}]}),
+            "/crm/v3/objects/0-420/batch/read" => json!({"results":[{"id":"10","properties":{}}]}),
+            _ => panic!("unexpected path {path}"),
+        };
+        Json(data).into_response()
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut access = progressive_access();
+    access.service = Some(Arc::new(JobReadService::for_test(format!(
+        "http://{}",
+        listener.local_addr().unwrap()
+    ))));
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let session = progressive_session().await;
+    for (deal, failed, company) in [
+        ("1", true, Value::Null),
+        ("2", false, Value::Null),
+        ("3", false, Value::Null),
+        ("4", false, json!({"id":"7","name":"合成事業所"})),
+        ("5", false, json!({"id":"8","name":"事業所 8"})),
+        ("6", false, json!({"id":"9","name":"事業所 9"})),
+    ] {
+        let get = serde_json::from_value(json!({"deal":deal,"ids":"10"})).unwrap();
+        let post = serde_json::from_value(json!({"groups":{(deal):["10"]}})).unwrap();
+        let retry = serde_json::from_value(json!({"deal":deal,"ids":""})).unwrap();
+        let retry = deal_summary::read(
+            State(moc_state()),
+            Extension(access.clone()),
+            session.clone(),
+            Query(retry),
+        )
+        .await
+        .unwrap()
+        .into_response();
+        let retry: Value =
+            serde_json::from_slice(&to_bytes(retry.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(retry["company_lookup_failed"], failed);
+        assert_eq!(retry["company"], company);
+        assert!(retry.get("total").is_none());
+        let responses = [
+            deal_summary::read(
+                State(moc_state()),
+                Extension(access.clone()),
+                session.clone(),
+                Query(get),
+            )
+            .await
+            .unwrap()
+            .into_response(),
+            deal_summary::read_groups(
+                State(moc_state()),
+                Extension(access.clone()),
+                session.clone(),
+                Json(post),
+            )
+            .await
+            .unwrap()
+            .into_response(),
+        ];
+        for response in responses {
+            assert_eq!(response.status(), StatusCode::OK);
+            let data: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(data["company_lookup_failed"], failed, "deal {deal}");
+            assert_eq!(data["company"], company, "deal {deal}");
+            assert_eq!(data["groups"][deal]["by_date"], json!({"2026-10-10":1}));
+            assert_eq!(data["listings"][0]["total"], 1);
+            assert_eq!(data["total"], 1);
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn company_associations_follow_more_than_twenty_pages_and_treat_cursors_as_opaque() {
+    let app = Router::new().fallback(any(
+        |Query(q): Query<BTreeMap<String, String>>| async move {
+            let n = q
+                .get("after")
+                .map(|s| s.strip_prefix("cursor-").unwrap().parse::<u32>().unwrap())
+                .unwrap_or(1);
+            let mut page = json!({"results":[{"toObjectId":n}]});
+            if n < 23 {
+                page["paging"] = json!({"next":{"after":format!("cursor-{}",n+1)}});
+            }
+            Json(page)
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = JobReadService::for_test(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let ids = service
+        .all_associations("companies", "1", "deals")
+        .await
+        .unwrap();
+    assert_eq!(ids.len(), 23);
+    assert!(ids.contains(&"23".to_owned()));
+    server.abort();
 }

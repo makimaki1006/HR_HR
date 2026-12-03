@@ -45,7 +45,7 @@ export function ListingTrend({ lifeline, events, noApplications, selectedId, onS
   const [allWeeksOpen, setAllWeeks] = useState(false);
   const weeks = useMemo(() => lifeline?.weeks ?? [], [lifeline]);
   const recent = weeks.slice(-RECENT_WEEKS);
-  const cumulative = useMemo(() => weeks.reduce<number[]>((list, week) => [...list, (list.at(-1) ?? 0) + (week.hubspotApplications ?? 0)], []), [weeks]);
+  const cumulative = useMemo(() => weeks.reduce<(number | null)[]>((list, week) => [...list, week.hubspotApplications === null ? null : (list.at(-1) ?? 0) + week.hubspotApplications], []), [weeks]);
   if (!lifeline) return <p className="lo-note" role="status">掲載の開始日が分からないため、週ごとの推移は出せません。</p>;
   const hasCounts = weeks.some(week => week.hubspotApplications !== null);
   const shownFrom = (mode === 'cumulative' ? weeks[0]?.start : recent[0]?.start) ?? '';
@@ -55,7 +55,7 @@ export function ListingTrend({ lifeline, events, noApplications, selectedId, onS
 
   const cumulativeOption: EChartsCoreOption = {
     animation: false,
-    aria: { enabled: true, description: `応募の累計。いまは${String(cumulative.at(-1) ?? 0)}件` },
+    aria: { enabled: true, description: `応募の累計。いまは${String(cumulative.filter(value => value !== null).at(-1) ?? 0)}件` },
     grid: { left: 40, right: 64, top: 28, bottom: 24 },
     tooltip: { trigger: 'axis', confine: true, valueFormatter: (value: unknown) => `${String(value)}件` },
     xAxis: { type: 'category', data: weeks.map(week => md(week.start)), axisLabel: { fontSize: 11 } },
@@ -75,14 +75,15 @@ export function ListingTrend({ lifeline, events, noApplications, selectedId, onS
     xAxis: { type: 'category', data: recent.map(week => md(week.start)), axisLabel: { fontSize: 11 } },
     yAxis: { type: 'value', minInterval: 1, min: 0, max: Math.max(5, maxWeek + 2) },
     series: [{
-      type: 'bar', name: '応募', data: recent.map(week => week.hubspotApplications ?? 0), barWidth: '55%', itemStyle: { color: BAR },
+      type: 'bar', name: '応募', data: recent.map(week => week.hubspotApplications), barWidth: '55%', itemStyle: { color: BAR },
       label: { show: true, position: 'top', fontSize: 13, fontWeight: 700, formatter: (item: { value?: unknown }) => Number(item.value) > 0 ? String(item.value) : '' },
     }],
   };
 
   const maxOf = (pick: (week: LifelineWeek) => number | null) => Math.max(0, ...recent.map(week => pick(week) ?? 0));
   const metrics: { label: string; pick: (week: LifelineWeek) => number | null; text: (value: number | null) => string }[] = [
-    { label: '応募', pick: week => week.hubspotApplications, text: num },
+    { label: '応募（HubSpot）', pick: week => week.hubspotApplications, text: num },
+    { label: `応募（${lifeline.mediaLabel}の週次実績）`, pick: week => week.mediaApplications, text: num },
     { label: '閲覧', pick: week => week.impressions, text: num },
     { label: 'クリック', pick: week => week.clicks, text: num },
     { label: '課金', pick: week => week.billing, text: yen },
@@ -101,7 +102,8 @@ export function ListingTrend({ lifeline, events, noApplications, selectedId, onS
   return <div className="lt-trend">
     <div className="lt-head"><h2>週ごとの応募</h2>
       <ChoiceSwitch label="グラフの見かた" value={mode} onChange={setMode} options={[{ key: 'cumulative', label: '累計' }, { key: 'weekly', label: '週ごと' }, { key: 'table', label: '表' }]} /></div>
-    {!hasCounts ? <p className="lo-note" role="status">{noApplications ?? '応募日別の件数を取得できませんでした。'}</p>
+    {lifeline.applicationCutoff && <p className="lo-note">HubSpot応募の集計基準日 {lifeline.applicationCutoff.replaceAll('-', '/')}</p>}
+    {mode !== 'table' && !hasCounts ? <p className="lo-note" role="status">{noApplications ?? '応募日別の件数を取得できませんでした。'}</p>
       : mode === 'cumulative' ? <><EChart option={cumulativeOption} testId="lt-applications" height={260} renderer="svg" /><p className="lo-note">掲載開始（{md(weeks[0]?.start ?? '')} の週）からの累計です。</p>{eventNote}</>
       : mode === 'weekly' ? <><EChart option={weeklyOption} testId="lt-applications" height={260} renderer="svg" /><p className="lo-note">直近{String(recent.length)}週の応募です。</p>{eventNote}</>
       : <><div className="lt-heat-scroll"><table className="lt-heat" aria-label="週ごとの応募・閲覧・クリック・課金">

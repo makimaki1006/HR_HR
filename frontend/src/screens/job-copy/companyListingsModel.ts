@@ -1,26 +1,24 @@
 import type { CompanyDeal } from './companyDeals';
-import { dealInputs } from './dealSummaryLoad';
-import type { DealData } from './dealSummaryLoad';
-import { companyRollup, dealCutoff, listingNumbers } from './dealSummaryModel';
+import { scopeSummary } from './dealSummaryLoad';
+import type { DealData, ScopeResult } from './dealSummaryLoad';
+import { listingNumbers } from './dealSummaryModel';
 import type { ListingNumbers } from './dealSummaryModel';
 import type { Billing } from './DealSummary';
 import { publicationLabel } from './hubspotListings';
 import type { HubSpotListing } from './hubspotListings';
 import { formatDateJst } from './format';
-import { todayJst } from './timelineModel';
 
 /** 求人は顧客内で1回。公開状況は kyuujin_status から正規化済みの索引の値を使う。 */
-export function companyListingsModel(rows: readonly HubSpotListing[], datas: readonly DealData[], deals: readonly CompanyDeal[], billing: Billing, flags: ListingFlags = {}, sort: ListingSort = 'changed') {
-  const inputs = companyRollup(datas.map(data => ({ id: data.id, name: data.name, inputs: dealInputs(data, billing), overlap: data.overlap }))).inputs;
-  const asOf = dealCutoff(inputs) ?? todayJst();
+export function companyListingsModel(rows: readonly HubSpotListing[], datas: readonly DealData[], deals: readonly CompanyDeal[], billing: Billing, flags: ListingFlags = {}, sort: ListingSort = 'changed', scope: ScopeResult = {}) {
+  const { inputs, cutoff: asOf, totals, missingDates } = scopeSummary(datas, billing, scope);
   const items = [...new Map(rows.map(row => [row.id, row])).values()].map(row => {
     const input = inputs.find(input => input.id === row.id);
     const changedAt = row.summary?.body_changed_at ?? datas.map(data => data.bodyDates[row.id]).find(Boolean) ?? null;
-    return { row, changedAt, live: publicationLabel(row.publication_status) === '掲載中', numbers: input ? listingNumbers(input, asOf) : null, flags: shownFlags(flags[row.id]),
+    return { row, changedAt, live: publicationLabel(row.publication_status) === '掲載中', missingDate: datas.find(data => data.missingDates?.has(row.id))?.missingDates?.get(row.id), numbers: input && asOf ? listingNumbers(input, asOf) : null, flags: shownFlags(flags[row.id]),
       deals: deals.filter(deal => row.deal_ids?.includes(deal.id) === true || datas.some(data => data.id === deal.id && data.rows.some(item => item.id === row.id))) };
   });
   const sorted = sortListingItems(items, sort);
-  return { live: sorted.filter(item => item.live), past: sorted.filter(item => !item.live), asOf };
+  return { live: sorted.filter(item => item.live), past: sorted.filter(item => !item.live), asOf, totals, missingDates };
 }
 
 /** ホーム（listing_home.rs の classify）が求人ごとに付けた分類のキー。求人 ID → キーの並び。 */
@@ -89,7 +87,8 @@ export function sortListingItems<T extends SortItem>(items: readonly T[], sort: 
 /** 応募1件あたり。課金があって応募が0件なら「応募0件」と書き、0円と区別する。 */
 export function perApplicationLabel(numbers: { recent: number | null; billing: number | null; perApplication: number | null } | null, yen: (value: number | null) => string): string {
   if (numbers?.perApplication != null) return yen(numbers.perApplication);
-  return numbers?.billing && numbers.recent === 0 ? '応募0件' : '—';
+  if (numbers?.billing == null) return '課金実績未取得';
+  return numbers.recent === null ? '応募実績未取得' : '算出不可（応募0件）';
 }
 
 /** 掲載終了日を優先。終了予定日時は予定と明記し、実際の終了日と区別する。 */

@@ -24,6 +24,7 @@
 
 import { test, expect, Page } from '@playwright/test';
 import { login } from './helpers/session';
+import { serveLegacyCdnLocally } from './pr/helpers/legacy_cdn';
 
 const BASE = process.env.BASE_URL ?? 'http://localhost:9216';
 
@@ -53,7 +54,8 @@ async function chartState(page: Page): Promise<{ total: number; dead: number }> 
 }
 
 test.describe('採用市場タブ', () => {
-  test.beforeEach(async ({ page }) => {
+  test.beforeEach(async ({ page, context }) => {
+    await serveLegacyCdnLocally(context);
     await login(page, BASE);
   });
 
@@ -119,6 +121,7 @@ test.describe('採用市場タブ', () => {
       viewport: { width: 1280, height: 900 },
       storageState: await page.context().storageState(),
     });
+    await serveLegacyCdnLocally(ctx);
     const fresh = await ctx.newPage();
     await fresh.goto(url, { waitUntil: 'networkidle' });
     await fresh.waitForTimeout(3500);
@@ -198,12 +201,11 @@ test.describe('採用市場タブ', () => {
   });
 
   test('職種詳細に、打たれている語と求人票の職種名の食い違いが出る', async ({ page }) => {
-    // 「ホールスタッフ」は実データで 2.0% しか打たれておらず、
-    // 「カフェ」が 10.8% ある。そのズレが画面に出ることを見る。
-    await page.goto(`${BASE}/tab/indeed/title?name=${encodeURIComponent('ホールスタッフ')}`, {
+    // 同梱 Indeed DB の「経理事務」は職種名で探され、実際に監査指摘がある。
+    await page.goto(`${BASE}/tab/indeed/title?name=${encodeURIComponent('経理事務')}`, {
       waitUntil: 'networkidle',
     });
-    await page.waitForTimeout(2200);
+    await expect(page.getByText('探され方: 職種名で探される', { exact: true })).toBeVisible();
 
     const card = page.locator('h3:has-text("求人票の職種名を決めるための語")');
     await expect(card).toBeVisible({ timeout: 30_000 });

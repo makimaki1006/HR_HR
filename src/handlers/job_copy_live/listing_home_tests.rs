@@ -36,7 +36,27 @@ fn weeks(recent: [(i64, i64); 4], prev: [(i64, i64); 4]) -> Value {
             )
         })
         .collect();
-    json!({"rows": rows.iter().map(|(s, e, c, a)| json!({"period_start":s,"period_end":e,"cost_yen":c,"applications":a})).collect::<Vec<_>>()})
+    json!({"test_previous": prev.iter().map(|r| r.1).sum::<i64>(), "test_recent":recent.iter().map(|r|r.1).sum::<i64>(), "rows": rows.iter().map(|(s, e, c, a)| json!({"period_start":s,"period_end":e,"cost_yen":c,"applications":a})).collect::<Vec<_>>()})
+}
+pub(crate) fn fixture_apps(
+    id: &str,
+    prev: i64,
+    recent: i64,
+    as_of: NaiveDate,
+) -> Arc<crate::handlers::job_copy_live::deal_summary::Applications> {
+    Arc::new(
+        [(prev, 40), (recent, 14)]
+            .into_iter()
+            .flat_map(|(n, days)| {
+                (0..n).map(move |i| {
+                    (
+                        format!("{id}-{days}-{i}"),
+                        Some((as_of - chrono::Duration::days(days), false)),
+                    )
+                })
+            })
+            .collect(),
+    )
 }
 pub(super) fn listing(
     id: &str,
@@ -65,8 +85,16 @@ pub(super) fn listing(
         deal_ids: deals.iter().map(|d| d.to_string()).collect(),
         summary: Summary::default(),
         body_summary: None,
+        applications: perf.map(|p| {
+            fixture_apps(
+                id,
+                p["test_previous"].as_i64().unwrap_or(0),
+                p["test_recent"].as_i64().unwrap_or(0),
+                date("2026-10-16"),
+            )
+        }),
         indexed_application_count: None,
-        perf: perf.and_then(PerfDigest::from_json),
+        perf: perf.and_then(|p| PerfDigest::from_json_on(p, date("2026-10-04"))),
     }
 }
 fn map() -> CompanyMap {
@@ -225,7 +253,7 @@ fn customer_table_adds_up_live_listings_per_company() {
         listing("4", &["d1"], "掲載終了", "set", Some(&a)),
         listing("5", &["d3"], "掲載中", "set", None),
     ];
-    let home = compute(&rows, &map(), date("2026-10-06"));
+    let home = compute(&rows, &map(), date("2026-10-04"));
     let c1 = home
         .customers
         .iter()
@@ -242,8 +270,11 @@ fn customer_table_adds_up_live_listings_per_company() {
     assert_eq!(latest.name.as_deref(), Some("合成運輸 2026年案件"));
     assert_eq!(latest.stage_label.as_deref(), Some("契約中"));
     assert_eq!(latest.created_at.as_deref(), Some("2026-03-01"));
-    assert_eq!((c1.recent_apps, c1.prev_apps, c1.recent_cost), (8, 3, 5500));
-    assert_eq!(c1.cost_per_app, Some(687));
+    assert_eq!(
+        (c1.recent_apps, c1.prev_apps, c1.recent_cost),
+        (Some(8), Some(3), Some(5500))
+    );
+    assert_eq!(c1.cost_per_app, Some(688));
     let c2 = home
         .customers
         .iter()
@@ -251,7 +282,7 @@ fn customer_table_adds_up_live_listings_per_company() {
         .unwrap();
     assert_eq!(
         (c2.deals, c2.live_listings, c2.recent_apps, c2.cost_per_app),
-        (1, 1, 0, None)
+        (1, 1, None, None)
     );
     // c2 の案件は契約終了だけ（進行中 0）。
     assert_eq!((c2.active_deals, c2.total_listings), (0, 1));
@@ -445,6 +476,7 @@ fn zero_stay_is_first_and_sorted_by_recent_cost_before_capping() {
 #[test]
 fn trend_percentage_multiplication_handles_large_integer_counts() {
     let perf = PerfDigest {
+        costs: vec![],
         comparison_recent: None,
         latest_end: date("2026-10-04"),
         recent_apps: i64::MAX - 1,
@@ -590,6 +622,7 @@ fn recent_breakdown_counts_jobs_and_matches_home_rules_and_membership() {
     ] {
         let mut row = listing(id, &["d1", "d2"], "掲載中", "unset", None);
         row.perf = Some(PerfDigest {
+            costs: vec![],
             latest_end: date(end),
             recent_apps: recent,
             prev_apps: prev,
@@ -688,6 +721,7 @@ fn recent_breakdown_is_not_limited_by_home_card_list_cap() {
         .map(|i| {
             let mut row = listing(&i.to_string(), &["d1"], "掲載中", "unset", None);
             row.perf = Some(PerfDigest {
+                costs: vec![],
                 latest_end: date("2026-10-15"),
                 recent_apps: 0,
                 prev_apps: 0,
@@ -782,6 +816,7 @@ async fn customer_listing_flags_match_home_cards_with_and_without_owner_scope() 
     ] {
         let mut row = listing(id, &[deal], "掲載中", "unset", None);
         row.perf = Some(PerfDigest {
+            costs: vec![],
             latest_end: date("2026-10-15"),
             recent_apps: recent,
             prev_apps: prev,
@@ -974,4 +1009,87 @@ fn media_weeks_tie_picks_the_newer_week_and_keep_a_media_without_data() {
             },
         ]
     );
+}
+#[test]
+fn home_counts_only_live_hubspot_records_and_requires_all_28_billing_days() {
+    let today = date("2026-10-04");
+    let start = today - chrono::Duration::days(27);
+    let perf = weeks([(0, 3), (0, 0), (0, 0), (0, 0)], [(0, 0); 4]);
+    let mut a = listing("1", &["d1"], "掲載中", "set", Some(&perf));
+    a.applications = Some(fixture_apps("source", 0, 5, today));
+    let mut b = a.clone();
+    b.id = "2".into();
+    b.deal_ids = vec!["d2".into()];
+    let mut ended = listing("3", &["d2"], "掲載終了", "set", None);
+    ended.applications = Some(fixture_apps("ended", 0, 7, today));
+    for (periods, cost, cpa) in [
+        (
+            vec![(start, today, Some(10_000.0))],
+            Some(10_000),
+            Some(2000),
+        ),
+        (vec![(start, today, Some(0.0))], Some(0), Some(0)),
+        (
+            vec![(
+                start.pred_opt().unwrap(),
+                start.pred_opt().unwrap(),
+                Some(10_000.0),
+            )],
+            None,
+            None,
+        ),
+        (
+            vec![(start, today.pred_opt().unwrap(), Some(10_000.0))],
+            None,
+            None,
+        ),
+        (vec![(start, today, None)], None, None),
+        (
+            vec![(
+                today.succ_opt().unwrap(),
+                today + chrono::Duration::days(7),
+                Some(10000.0),
+            )],
+            None,
+            None,
+        ),
+        (
+            vec![(start, today, Some(10_000.0)), (start, start, Some(0.0))],
+            None,
+            None,
+        ),
+    ] {
+        a.perf.as_mut().unwrap().costs = periods;
+        let home = compute(&[a.clone(), b.clone(), ended.clone()], &map(), today);
+        let company = &home.customers[0];
+        assert_eq!(company.recent_apps, Some(5));
+        let media_card = home.cards.iter().find(|c| c.key == "more").unwrap();
+        assert!(media_card
+            .listings
+            .iter()
+            .all(|row| row.recent_apps == Some(3)));
+        assert_eq!(company.recent_cost, cost);
+        assert_eq!(company.cost_per_app, cpa);
+        assert_eq!(
+            home.cards.iter().find(|c| c.key == "more").unwrap().count,
+            2
+        );
+    }
+    a.applications = Some(Arc::default());
+    a.perf.as_mut().unwrap().costs = vec![(start, today, Some(1200.0))];
+    let home = compute(&[a.clone()], &map(), today);
+    let customer = &home.customers[0];
+    assert_eq!(
+        (
+            customer.recent_apps,
+            customer.recent_cost,
+            customer.cost_per_app
+        ),
+        (Some(0), Some(1200), None)
+    );
+    a.applications = None;
+    let home = compute(&[a], &map(), today);
+    assert_eq!(home.unknown_applications, 1);
+    assert_eq!(home.customers[0].recent_apps, None);
+    assert_eq!(home.customers[0].recent_cost, Some(1200));
 }

@@ -195,9 +195,69 @@ impl SheetData {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct SheetSnapshot {
+    pub data: Option<Arc<SheetData>>,
+    pub last_success_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_failure: Option<Instant>,
+    success_started: Option<Instant>,
+    failure_started: Option<Instant>,
+}
+
+impl SheetSnapshot {
+    pub fn is_stale(&self) -> bool {
+        self.last_failure.is_some()
+            || self
+                .data
+                .as_ref()
+                .is_some_and(|d| d.fetched_at.elapsed() >= CACHE_TTL)
+    }
+
+    fn fresh(&self) -> Option<Arc<SheetData>> {
+        self.data.as_ref().filter(|_| !self.is_stale()).cloned()
+    }
+
+    fn finish(&mut self, started: Instant, result: Result<SheetData>) -> Result<Arc<SheetData>> {
+        // 遅れて完了した古い要求は、後の要求が取得した値・失敗状態を上書きしない。
+        if self.success_started.is_some_and(|t| t > started) {
+            if let Some(data) = &self.data {
+                return Ok(data.clone());
+            }
+        }
+        let data = match result {
+            Ok(data) => Arc::new(data),
+            Err(err) => {
+                if self.failure_started.is_none_or(|t| started >= t) {
+                    self.last_failure = Some(Instant::now());
+                    self.failure_started = Some(started);
+                }
+                return Err(err);
+            }
+        };
+        self.data = Some(data.clone());
+        self.success_started = Some(started);
+        self.last_success_at = chrono::Duration::from_std(data.fetched_at.elapsed())
+            .ok()
+            .and_then(|age| chrono::Utc::now().checked_sub_signed(age));
+        if self.failure_started.is_none_or(|t| started >= t) {
+            self.last_failure = None;
+            self.failure_started = None;
+        }
+        Ok(data)
+    }
+
+    pub fn needs_refresh(&self, force: bool, retry: Duration) -> bool {
+        force
+            || match self.last_failure {
+                Some(miss) => miss.elapsed() >= retry,
+                None => self.fresh().is_none(),
+            }
+    }
+}
+
 /// 全シートの常駐キャッシュ。シート単位で TTL を持つ。
 pub struct SheetStore {
-    inner: RwLock<HashMap<String, Arc<SheetData>>>,
+    inner: RwLock<HashMap<String, SheetSnapshot>>,
 }
 
 impl SheetStore {
@@ -213,27 +273,19 @@ impl SheetStore {
     /// 画面に「いつ取得したデータか」を出すために使う
     /// （GAS 版で「読んだ時刻」を「更新時刻」と誤表示していた問題への対応）。
     pub async fn get(&self, client: &SheetsClient, sheet: &str) -> Result<(Arc<SheetData>, bool)> {
-        {
-            let g = self.inner.read().await;
-            if let Some(d) = g.get(sheet) {
-                if d.fetched_at.elapsed() < CACHE_TTL {
-                    return Ok((Arc::clone(d), true));
-                }
-            }
+        if let Some(data) = self.fresh(sheet).await {
+            return Ok((data, true));
         }
-        // 書き込みロックを取り直して再確認（同時リクエストで二重fetchしない）
-        let mut g = self.inner.write().await;
-        if let Some(d) = g.get(sheet) {
-            if d.fetched_at.elapsed() < CACHE_TTL {
-                return Ok((Arc::clone(d), true));
-            }
+        let mut entries = self.inner.write().await;
+        let entry = entries.entry(sheet.to_owned()).or_default();
+        if let Some(data) = entry.fresh() {
+            return Ok((data, true));
         }
-        let data = fetch_sheet(client, sheet)
-            .await
-            .with_context(|| format!("シート「{sheet}」の取得に失敗"))?;
-        let arc = Arc::new(data);
-        g.insert(sheet.to_string(), Arc::clone(&arc));
-        Ok((arc, false))
+        let started = Instant::now();
+        entry
+            .finish(started, fetch_sheet(client, sheet).await)
+            .map(|data| (data, false))
+            .with_context(|| format!("シート「{sheet}」の取得に失敗"))
     }
 
     /// キャッシュが生きていれば返す。**取りに行かない**（読み取りロックだけ）。
@@ -241,29 +293,32 @@ impl SheetStore {
     /// 先読み（`SHEETS`）に入れないシートを、`get` の「書き込みロックを持ったまま取りに行く」経路に
     /// 乗せないために使う。無ければ呼ぶ側が `refresh`（取得中にロックを持たない）で取る。
     pub async fn fresh(&self, sheet: &str) -> Option<Arc<SheetData>> {
-        let g = self.inner.read().await;
-        g.get(sheet)
-            .filter(|d| d.fetched_at.elapsed() < CACHE_TTL)
-            .map(Arc::clone)
+        self.inner.read().await.get(sheet)?.fresh()
     }
 
-    /// 手元にある最後の値を返す。**期限 (TTL) を過ぎていても返し、取りに行かない。**
-    ///
-    /// 期限を過ぎた枚もメモリから消していない (取り直しの `refresh`・`get` で差し替えるか、
-    /// `invalidate` で消すまで残る) ので、これで返しても持つ量は増えない。
-    /// 案件管理の画面は読み込みを待たない作りなので、夜のあいだ取り直さず期限が切れていても
-    /// 前回の値で答える (2026-11-16。取り直しは `cs_dashboard::note_view` が裏で始める)。
+    /// 最後に成功した値と取得日時。失敗や TTL 切れの後も同じ値を返す。
+    pub async fn snapshot(&self, sheet: &str) -> SheetSnapshot {
+        self.inner
+            .read()
+            .await
+            .get(sheet)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub async fn latest(&self, sheet: &str) -> Option<Arc<SheetData>> {
-        self.inner.read().await.get(sheet).map(Arc::clone)
+        self.snapshot(sheet).await.data
     }
 
-    /// テスト用: 取得したことにして入れる
     #[cfg(test)]
     pub async fn put_for_test(&self, sheet: &str, data: SheetData) {
         self.inner
             .write()
             .await
-            .insert(sheet.to_string(), Arc::new(data));
+            .entry(sheet.to_owned())
+            .or_default()
+            .finish(Instant::now(), Ok(data))
+            .unwrap();
     }
 
     /// 取り直して差し替える。**取得のあいだロックを持たない。**
@@ -273,15 +328,21 @@ impl SheetStore {
     /// 一瞬だけロックを取って入れ替えるので、取得中も古いデータを返し続けられる。
     /// 先読みの定期更新（`cs_dashboard::prefetch`）が、TTL が切れる前に呼ぶ。
     pub async fn refresh(&self, client: &SheetsClient, sheet: &str) -> Result<Arc<SheetData>> {
-        let data = fetch_sheet(client, sheet)
-            .await
-            .with_context(|| format!("シート「{sheet}」の取得に失敗"))?;
-        let arc = Arc::new(data);
-        self.inner
-            .write()
-            .await
-            .insert(sheet.to_string(), Arc::clone(&arc));
-        Ok(arc)
+        self.refresh_from(sheet, fetch_sheet(client, sheet)).await
+    }
+
+    pub(crate) async fn refresh_from(
+        &self,
+        sheet: &str,
+        fetch: impl std::future::Future<Output = Result<SheetData>>,
+    ) -> Result<Arc<SheetData>> {
+        let started = Instant::now();
+        let result = fetch.await;
+        let mut entries = self.inner.write().await;
+        let entry = entries.entry(sheet.to_owned()).or_default();
+        entry
+            .finish(started, result)
+            .with_context(|| format!("シート「{sheet}」の取得に失敗"))
     }
 
     /// 明示的に破棄する（GAS の `?refresh=1` 相当）。
@@ -300,7 +361,10 @@ impl SheetStore {
         let g = self.inner.read().await;
         let mut v: Vec<_> = g
             .iter()
-            .map(|(k, d)| (k.clone(), d.rows.len(), d.fetched_at.elapsed().as_secs()))
+            .filter_map(|(k, e)| {
+                let d = e.data.as_ref()?;
+                Some((k.clone(), d.rows.len(), d.fetched_at.elapsed().as_secs()))
+            })
             .collect();
         v.sort_by(|a, b| b.1.cmp(&a.1));
         v

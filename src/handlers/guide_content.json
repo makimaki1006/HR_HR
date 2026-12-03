@@ -13,7 +13,7 @@
      "style": "intro",
      "spans": [
       {
-       "text": "求人分析ダッシュボード（最終更新: 2026年3月24日）",
+       "text": "「調べる」を開くと、地図・地域分析・企業検索・職種辞典・資格辞書・採用市場を選べます。表示される機能はログイン方法や利用環境によって異なります。",
        "style": "plain"
       }
      ]
@@ -23,7 +23,7 @@
      "style": "warn_tight",
      "spans": [
       {
-       "text": "⚠️ このダッシュボードはHW掲載求人のみが対象です。民間サイト（Indeed等）の求人は含まれません。",
+       "text": "地図の求人とHW求人統計はハローワーク掲載分が対象です。「採用市場」はIndeedの集計データ、「媒体分析」はアップロードしたIndeed・求人ボックス等のCSVを使います。地域分析では項目ごとに公的統計などの出典も確認できます。",
        "style": "plain"
       }
      ]
@@ -53,7 +53,7 @@
         "style": "plain",
         "spans": [
          {
-          "text": "この地域の求人市場の全体像",
+          "text": "地域の求人・賃金・人口の統計を見る",
           "style": "plain"
          }
         ]
@@ -62,7 +62,7 @@
         "style": "white",
         "spans": [
          {
-          "text": "📊 地域概況",
+          "text": "調べる → 地域分析",
           "style": "plain"
          }
         ]
@@ -73,7 +73,7 @@
         "style": "plain",
         "spans": [
          {
-          "text": "どんな企業が求人を出しているか",
+          "text": "企業名からプロフィールや求人を調べる",
           "style": "plain"
          }
         ]
@@ -82,7 +82,7 @@
         "style": "white",
         "spans": [
          {
-          "text": "🏢 企業分析",
+          "text": "調べる → 企業検索",
           "style": "plain"
          }
         ]
@@ -93,7 +93,7 @@
         "style": "plain",
         "spans": [
          {
-          "text": "給与・休日・賞与の相場",
+          "text": "地域・職種別にIndeedの採用状況を見る",
           "style": "plain"
          }
         ]
@@ -102,7 +102,7 @@
         "style": "white",
         "spans": [
          {
-          "text": "💰 求人条件",
+          "text": "調べる → 採用市場",
           "style": "plain"
          }
         ]
@@ -113,7 +113,7 @@
         "style": "plain",
         "spans": [
          {
-          "text": "欠員補充が多い産業、採用理由の傾向",
+          "text": "媒体から出力したCSVを分析する",
           "style": "plain"
          }
         ]
@@ -122,7 +122,7 @@
         "style": "white",
         "spans": [
          {
-          "text": "📋 採用動向",
+          "text": "媒体分析",
           "style": "plain"
          }
         ]
@@ -133,7 +133,7 @@
         "style": "plain",
         "spans": [
          {
-          "text": "求人の地理的分布、地図上で確認",
+          "text": "ハローワーク求人の募集場所を地図で見る",
           "style": "plain"
          }
         ]
@@ -142,7 +142,7 @@
         "style": "white",
         "spans": [
          {
-          "text": "🗺️ 求人地図",
+          "text": "調べる → 地図",
           "style": "plain"
          }
         ]
@@ -153,7 +153,7 @@
         "style": "plain",
         "spans": [
          {
-          "text": "給与構造、テキスト分析、異常値、外部統計",
+          "text": "競合求人の条件と採用市場を比較する",
           "style": "plain"
          }
         ]
@@ -162,7 +162,7 @@
         "style": "white",
         "spans": [
          {
-          "text": "📈 市場分析",
+          "text": "競合調査",
           "style": "plain"
          }
         ]
@@ -173,7 +173,7 @@
         "style": "plain",
         "spans": [
          {
-          "text": "条件を指定して個別求人を探す",
+          "text": "職業の仕事内容や関連資格を調べる",
           "style": "plain"
          }
         ]
@@ -182,7 +182,7 @@
         "style": "white",
         "spans": [
          {
-          "text": "🔍 詳細検索",
+          "text": "調べる → 職種辞典",
           "style": "plain"
          }
         ]
@@ -193,7 +193,7 @@
         "style": "plain",
         "spans": [
          {
-          "text": "自社の求人条件が市場でどの位置か",
+          "text": "資格の内容や関連職業を調べる",
           "style": "plain"
          }
         ]
@@ -202,7 +202,7 @@
         "style": "white",
         "spans": [
          {
-          "text": "🩺 市場診断",
+          "text": "調べる → 資格辞書",
           "style": "plain"
          }
         ]
@@ -213,7 +213,7 @@
         "style": "plain",
         "spans": [
          {
-          "text": "求人数・給与・離職率の時系列変化",
+          "text": "検索キーワードの需要を調べる",
           "style": "plain"
          }
         ]
@@ -222,7 +222,7 @@
         "style": "white",
         "spans": [
          {
-          "text": "📈 トレンド",
+          "text": "キーワード需要",
           "style": "plain"
          }
         ]
@@ -233,7 +233,7 @@
         "style": "plain",
         "spans": [
          {
-          "text": "外部統計（求人倍率・賃金）とHWデータの比較",
+          "text": "求人票の原稿を作成する",
           "style": "plain"
          }
         ]
@@ -242,7 +242,7 @@
         "style": "white",
         "spans": [
          {
-          "text": "📈 トレンド → 外部比較",
+          "text": "求人票作成",
           "style": "plain"
          }
         ]
@@ -279,13 +279,13 @@
            "items": [
             [
              {
-              "text": "メールアドレスとパスワードを入力してログイン",
+              "text": "社内利用では、ログイン画面に表示される Google Workspace のボタンから会社のアカウントでログインします。",
               "style": "plain"
              }
             ],
             [
              {
-              "text": "許可ドメイン: @f-a-c.co.jp",
+              "text": "パスワードが発行されている場合は、指定されたメールアドレスとパスワードでログインできます。",
               "style": "plain"
              }
             ]
@@ -336,7 +336,7 @@
               "style": "plain",
               "spans": [
                {
-                "text": "全タブのデータが選択した都道府県に切り替わる",
+                "text": "地域フィルタに対応する画面を選択した都道府県に絞り込み",
                 "style": "plain"
                }
               ]
@@ -426,7 +426,7 @@
     {
      "kind": "details",
      "style": "card",
-     "summary": "📑 タブ別ガイド（全9タブの読み方）",
+     "summary": "従来の求人分析画面の読み方（現在のナビに表示されない画面を含みます）",
      "blocks": [
       {
        "kind": "group",
@@ -435,7 +435,7 @@
         {
          "kind": "details",
          "style": "tab",
-         "summary": "📊 Tab 1: 地域概況 ― 「この地域の求人市場はどんな状態か？」",
+         "summary": "📊 地域概況 ― 「この地域の求人市場はどんな状態か？」",
          "blocks": [
           {
            "kind": "group",
@@ -587,7 +587,7 @@
         {
          "kind": "details",
          "style": "tab",
-         "summary": "🏢 Tab 2: 企業分析 ― 「どんな企業が求人を出しているか？」",
+         "summary": "🏢 企業分析 ― 「どんな企業が求人を出しているか？」",
          "blocks": [
           {
            "kind": "group",
@@ -700,7 +700,7 @@
         {
          "kind": "details",
          "style": "tab",
-         "summary": "💰 Tab 3: 求人条件 ― 「この地域の求人条件の相場はどのくらいか？」",
+         "summary": "💰 求人条件 ― 「この地域の求人条件の相場はどのくらいか？」",
          "blocks": [
           {
            "kind": "group",
@@ -852,7 +852,7 @@
         {
          "kind": "details",
          "style": "tab",
-         "summary": "📋 Tab 4: 採用動向 ― 「企業はなぜ求人を出しているのか？」",
+         "summary": "📋 採用動向 ― 「企業はなぜ求人を出しているのか？」",
          "blocks": [
           {
            "kind": "group",
@@ -1004,7 +1004,7 @@
         {
          "kind": "details",
          "style": "tab",
-         "summary": "🗺️ Tab 5: 求人地図 ― 「求人はどこに集中しているか？」",
+         "summary": "🗺️ 求人地図 ― 「求人はどこに集中しているか？」",
          "blocks": [
           {
            "kind": "group",
@@ -1099,7 +1099,7 @@
         {
          "kind": "details",
          "style": "tab",
-         "summary": "📈 Tab 6: 市場分析 ― 「市場の構造と外部環境はどうなっているか？」",
+         "summary": "📈 市場分析 ― 「市場の構造と外部環境はどうなっているか？」",
          "blocks": [
           {
            "kind": "group",
@@ -1910,7 +1910,7 @@
         {
          "kind": "details",
          "style": "tab",
-         "summary": "🔍 Tab 7: 詳細検索 ― 「条件に合う個別の求人を探したい」",
+         "summary": "🔍 詳細検索 ― 「条件に合う個別の求人を探したい」",
          "blocks": [
           {
            "kind": "group",
@@ -1933,7 +1933,7 @@
         {
          "kind": "details",
          "style": "tab",
-         "summary": "🩺 Tab 8: 市場診断 ― 「自社の求人条件は市場でどのくらいの競争力があるか？」",
+         "summary": "🩺 市場診断 ― 「自社の求人条件は市場でどのくらいの競争力があるか？」",
          "blocks": [
           {
            "kind": "group",
@@ -2038,7 +2038,7 @@
         {
          "kind": "details",
          "style": "tab",
-         "summary": "📈 Tab 9: トレンド ― 「求人市場はどう変化しているか？」",
+         "summary": "📈 トレンド ― 「求人市場はどう変化しているか？」",
          "blocks": [
           {
            "kind": "group",
@@ -3647,7 +3647,7 @@
            "style": "desc",
            "spans": [
             {
-             "text": "A: 🔍 詳細検索タブで企業名をキーワード検索してください。",
+             "text": "A: 「調べる」の「企業検索」で企業名を検索し、プロフィールの求人情報を確認します。",
              "style": "plain"
             }
            ]

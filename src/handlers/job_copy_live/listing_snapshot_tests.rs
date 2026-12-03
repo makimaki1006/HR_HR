@@ -18,6 +18,7 @@ fn fixture(count: usize) -> Index {
         row.indexed_application_count = Some(n % 31);
         row.body_summary = Some(row.summary.clone());
         row.perf = Some(home::PerfDigest {
+            costs: vec![],
             comparison_recent: None,
             latest_end: chrono::NaiveDate::from_ymd_opt(2026, 10, 15).unwrap(),
             recent_apps: (n % 20) as i64,
@@ -468,4 +469,49 @@ async fn skipping_the_startup_build_drops_queued_updates() {
         1,
         "索引そのものは変えない"
     );
+}
+
+#[tokio::test]
+async fn restored_application_series_reloads_only_nonempty_listings_and_keeps_the_jst_cutoff() {
+    let mut original = fixture(2);
+    let clock = chrono::DateTime::parse_from_rfc3339("2026-12-03T15:05:00Z")
+        .unwrap()
+        .to_utc();
+    // Within the snapshot TTL but the wall clock has already crossed JST midnight.
+    original.built_at = "2026-12-03T14:59:59Z".into();
+    let (bytes, _) = encode(&original).unwrap();
+    let (restored, _) = decode(&bytes, clock, None).unwrap();
+    assert_eq!(
+        restored.as_of(owner_todo::today(clock)).to_string(),
+        "2026-12-03"
+    );
+    assert!(restored.records[0]
+        .applications
+        .as_ref()
+        .unwrap()
+        .is_empty());
+    assert!(restored.records[1].applications.is_none());
+    let app=Router::new().fallback(axum::routing::any(|req: axum::http::Request<axum::body::Body>| async move {
+        let path=req.uri().path().to_owned();
+        let body:Value=serde_json::from_slice(&axum::body::to_bytes(req.into_body(),8192).await.unwrap()).unwrap();
+        axum::Json(match path.as_str() {
+            "/crm/v4/associations/0-420/0-421/batch/read" => {
+                assert_eq!(body["inputs"],json!([{"id":"101"}]));
+                json!({"results":[{"from":{"id":"101"},"to":[{"toObjectId":500}]}]})
+            },
+            "/crm/v3/objects/0-421/batch/read" => json!({"results":[{"id":"500","properties":{"hs_createdate":"2026-12-02T15:00:00Z"}}]}),
+            _ => panic!("unexpected {path}"),
+        })
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = JobReadService::for_test(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    service.listing_index.state.write().await.snapshot = Some(Arc::new(restored));
+    restore_application_dates(&service.listing_index, &service.hs).await;
+    let (apps, _, as_of) = cached_applications(&service, &["100".into(), "101".into()])
+        .await
+        .unwrap();
+    assert_eq!(as_of.to_string(), "2026-12-03");
+    assert_eq!(apps["101"]["500"], Some((as_of, true)));
+    server.abort();
 }

@@ -119,6 +119,14 @@ pub(crate) fn render_posting_table(
     stype: &str,
     ftype: &str,
 ) -> Html<String> {
+    if total == 0 {
+        return Html(
+            r#"<p class="text-slate-400">条件に該当する求人はありません（0件）。</p>"#.to_string(),
+        );
+    }
+    if postings.is_empty() {
+        return Html(r#"<p class="text-amber-300">このページの求人を取得できませんでした。もう一度検索してください。</p>"#.to_string());
+    }
     let show_distance = nearby && postings.iter().any(|p| p.distance_km.is_some());
 
     let mut html = String::new();

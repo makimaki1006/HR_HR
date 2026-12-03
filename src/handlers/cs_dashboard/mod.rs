@@ -650,6 +650,8 @@ pub struct Sheets {
     pub mail_mtg: Arc<SheetData>,
     pub mail_history: Arc<SheetData>,
     pub zoom_mtg: Arc<SheetData>,
+    pub zoom_last_success_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub zoom_stale: bool,
     pub handover: Arc<SheetData>,
     pub owner_hist: Arc<SheetData>,
     /// 生成時刻。シートが無い環境もあるので、読めなくても画面は出す。
@@ -658,37 +660,34 @@ pub struct Sheets {
     pub all_cached: bool,
 }
 
-/// 未作成タブは空として扱い、失敗を10分覚えて全画面からの再試行を抑える。
+/// 失敗後も最終成功値・取得時刻を保ち、手動の読み直しでは待機期間を飛ばす。
 async fn optional_sheet(
     client: &SheetsClient,
     store: &SheetStore,
-    name: &'static str,
+    name: &str,
+    force: bool,
     cached: &mut bool,
-) -> Arc<SheetData> {
-    static MISSES: std::sync::Mutex<Vec<(&'static str, std::time::Instant)>> =
-        std::sync::Mutex::new(Vec::new());
-    if let Some(data) = store.fresh(name).await {
-        return data;
+) -> crate::handlers::call_quality::sheets::SheetSnapshot {
+    optional_sheet_from(store, name, force, cached, store.refresh(client, name)).await
+}
+
+async fn optional_sheet_from(
+    store: &SheetStore,
+    name: &str,
+    force: bool,
+    cached: &mut bool,
+    fetch: impl std::future::Future<Output = Result<Arc<SheetData>>>,
+) -> crate::handlers::call_quality::sheets::SheetSnapshot {
+    let snapshot = store.snapshot(name).await;
+    if !snapshot.needs_refresh(force, CALL_SUMMARY_RETRY) {
+        *cached &= snapshot.last_failure.is_none();
+        return snapshot;
     }
-    let missed = MISSES.lock().ok().is_some_and(|g| {
-        g.iter()
-            .any(|(n, t)| *n == name && t.elapsed() < CALL_SUMMARY_RETRY)
-    });
-    if !missed {
-        *cached = false;
-        if let Ok(data) = store.refresh(client, name).await {
-            if let Ok(mut g) = MISSES.lock() {
-                g.retain(|(n, _)| *n != name);
-            }
-            return data;
-        }
-        if let Ok(mut g) = MISSES.lock() {
-            g.retain(|(n, _)| *n != name);
-            g.push((name, std::time::Instant::now()));
-        }
-        tracing::warn!("コンサルの追加シートを読めません: {name}");
+    *cached = false;
+    if let Err(err) = fetch.await {
+        tracing::warn!("コンサルの追加シートを読めません: {name}: {err:#}");
     }
-    empty_history_sheet()
+    store.snapshot(name).await
 }
 
 pub(crate) fn empty_history_sheet() -> Arc<SheetData> {
@@ -705,6 +704,33 @@ pub(crate) fn empty_history_sheet() -> Arc<SheetData> {
 }
 
 impl Sheets {
+    pub fn zoom_status(&self) -> &'static str {
+        if Arc::ptr_eq(&self.zoom_mtg, &empty_history_sheet()) {
+            "missing"
+        } else if self.zoom_stale {
+            "stale"
+        } else {
+            "ready"
+        }
+    }
+
+    pub fn contact_counts_available(&self) -> bool {
+        self.zoom_status() != "missing"
+    }
+
+    /// 部分取得で観測できなかった件数をゼロと断定しない。
+    pub fn contact_count(&self, n: usize) -> Option<usize> {
+        match self.zoom_status() {
+            "ready" => Some(n),
+            "stale" if n > 0 => Some(n),
+            _ => None,
+        }
+    }
+
+    pub fn contact_alerts_available(&self) -> bool {
+        self.zoom_status() == "ready"
+    }
+
     /// 録画を優先し、同じ取引・同じ日のZoom開催記録を1回だけ加える。
     /// メール履歴・メール推定はここには渡さない。
     pub fn factual_mtg(&self) -> std::borrow::Cow<'_, SheetData> {
@@ -775,18 +801,40 @@ pub(crate) fn factual_mtg<'a>(
 }
 
 pub async fn load(client: &SheetsClient, store: &SheetStore) -> Result<Sheets> {
+    load_with_refresh(client, store, &[]).await
+}
+
+pub(super) async fn load_with_refresh(
+    client: &SheetsClient,
+    store: &SheetStore,
+    refresh: &[&str],
+) -> Result<Sheets> {
     let mut cached = true;
+    let read = |name: &'static str| async move {
+        if refresh.contains(&name) {
+            store.refresh(client, name).await.map(|data| (data, false))
+        } else {
+            store.get(client, name).await
+        }
+    };
     macro_rules! fetch {
         ($name:expr) => {{
-            let (data, hit) = store
-                .get(client, $name)
+            let (data, hit) = read($name)
                 .await
                 .with_context(|| format!("シート「{}」が読めません", $name))?;
             cached &= hit;
             data
         }};
     }
-    let pending_recordings = match store.get(client, SHEET_PENDING_RECORDINGS).await {
+    let zoom = optional_sheet(
+        client,
+        store,
+        SHEET_ZOOM_MTG,
+        refresh.contains(&SHEET_ZOOM_MTG),
+        &mut cached,
+    )
+    .await;
+    let pending_recordings = match read(SHEET_PENDING_RECORDINGS).await {
         Ok((data, hit)) => {
             cached &= hit;
             Some(data)
@@ -801,13 +849,24 @@ pub async fn load(client: &SheetsClient, store: &SheetStore) -> Result<Sheets> {
         history: fetch!(SHEET_HISTORY),
         customer: fetch!(SHEET_CUSTOMER),
         mail_mtg: fetch!(SHEET_MAIL_MTG),
-        mail_history: optional_sheet(client, store, SHEET_MAIL_HISTORY, &mut cached).await,
-        zoom_mtg: optional_sheet(client, store, SHEET_ZOOM_MTG, &mut cached).await,
+        mail_history: optional_sheet(
+            client,
+            store,
+            SHEET_MAIL_HISTORY,
+            refresh.contains(&SHEET_MAIL_HISTORY),
+            &mut cached,
+        )
+        .await
+        .data
+        .unwrap_or_else(empty_history_sheet),
+        zoom_mtg: zoom.data.unwrap_or_else(empty_history_sheet),
+        zoom_last_success_at: zoom.last_success_at,
+        zoom_stale: zoom.last_failure.is_some(),
         handover: fetch!(SHEET_HANDOVER),
         owner_hist: fetch!(SHEET_OWNER_HIST),
         // 🔴 これだけは**読めなくても落とさない**。鮮度が出ないだけで、
         //    画面そのものは開けるべきなので、失敗したら空のシートとして扱う。
-        meta: match store.get(client, SHEET_META).await {
+        meta: match read(SHEET_META).await {
             Ok((data, hit)) => {
                 cached &= hit;
                 data
@@ -900,7 +959,7 @@ pub fn contacts_by_deal(
 
     for row in &call.rows {
         let secs = opt_num(call.get(row, "duration_sec")).unwrap_or(0.0);
-        if secs <= CONTACT_SEC {
+        if !secs.is_finite() || secs <= CONTACT_SEC {
             continue;
         }
         let deal = call.get(row, "deal_id");
@@ -930,6 +989,40 @@ pub fn contacts_by_deal(
         v.sort();
     }
     (by, n_call, n_mtg)
+}
+
+/// 一覧・案件管理・推移で同じ契約への付け直しを使う。日付は両端を含む。
+pub(crate) fn contract_contacts(
+    deal: &SheetData,
+    call: &SheetData,
+    mtg: &SheetData,
+    today: NaiveDate,
+) -> HashMap<String, Vec<NaiveDate>> {
+    let (raw, _, _) = contacts_by_deal(call, mtg);
+    assigned_dates(deal, &raw, today)
+}
+
+fn assigned_dates(
+    deal: &SheetData,
+    raw: &HashMap<String, Vec<NaiveDate>>,
+    today: NaiveDate,
+) -> HashMap<String, Vec<NaiveDate>> {
+    let all = deals_all_of(deal);
+    let (spans, _) = contact_trend::main_spans(all.iter().filter(|d| !d.is_excluded()));
+    let (mut attached, _) = contact_trend::attach_contacts(raw, &all, &spans);
+    spans
+        .into_iter()
+        .map(|(id, _, _)| {
+            let days = attached
+                .remove(id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(day, _)| day)
+                .take_while(|d| *d <= today)
+                .collect();
+            (id.to_owned(), days)
+        })
+        .collect()
 }
 
 /// `yyyy-MM-dd…` の先頭10文字だけ見る。時刻とタイムゾーンは落とす。
@@ -2059,9 +2152,9 @@ pub fn elapsed_months(d: &Deal, today: NaiveDate) -> Vec<String> {
     let Some(st) = date10(&d.contract_start_date) else {
         return Vec::new();
     };
-    let end = date10(&d.contract_expiration_date)
-        .map(|e| if e < today { e } else { today })
-        .unwrap_or(today);
+    let Some(end) = date10(&d.contract_expiration_date).map(|e| e.min(today)) else {
+        return Vec::new();
+    };
     if end < st {
         return Vec::new();
     }
@@ -2098,8 +2191,11 @@ pub fn contact_rate_of(
     let Some(dates) = contacts.get(&d.id) else {
         return (0, ms.len());
     };
+    let start = date10(&d.contract_start_date);
+    let end = date10(&d.contract_expiration_date).map(|e| e.min(today));
     let hit: HashSet<String> = dates
         .iter()
+        .filter(|&&day| matches!((start, end), (Some(st), Some(en)) if st <= day && day <= en))
         .map(|x| x.format("%Y-%m").to_string())
         .collect();
     (ms.iter().filter(|m| hit.contains(*m)).count(), ms.len())

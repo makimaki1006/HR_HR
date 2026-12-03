@@ -77,6 +77,27 @@ impl IntoResponse for ReadError {
 fn fail(code: &'static str) -> ReadError {
     ReadError(StatusCode::BAD_GATEWAY, code)
 }
+fn batch_records(data: &Value, chunk: &[String]) -> Result<Vec<Record>, ReadError> {
+    if data.get("status").is_some_and(|s| s != "COMPLETE") {
+        return Err(fail("hubspot_partial_read"));
+    }
+    if data
+        .get("errors")
+        .and_then(Value::as_array)
+        .is_some_and(|v| !v.is_empty())
+    {
+        return Err(fail("hubspot_partial_read"));
+    }
+    let rows: Vec<Record> = serde::Deserialize::deserialize(&data["results"])
+        .map_err(|_| fail("hubspot_invalid_response"))?;
+    let expected: BTreeSet<_> = chunk.iter().cloned().collect();
+    let actual: BTreeSet<_> = rows.iter().map(|r| r.id.clone()).collect();
+    if expected != actual || rows.len() != expected.len() {
+        return Err(fail("hubspot_partial_read"));
+    }
+    Ok(rows)
+}
+
 fn valid_id(id: &str) -> Result<(), ReadError> {
     if id.is_empty() || id.len() > 30 || !id.bytes().all(|b| b.is_ascii_digit()) {
         return Err(ReadError(StatusCode::BAD_REQUEST, "invalid_record_id"));
@@ -344,7 +365,9 @@ impl JobReadService {
         valid_id(id)?;
         let mut query = vec![("limit", "100".into())];
         if let Some(after) = after {
-            valid_id(after)?;
+            if after.is_empty() {
+                return Err(fail("association_paging_invalid"));
+            }
             query.push(("after", after.into()));
         }
         let data = self
@@ -368,6 +391,7 @@ impl JobReadService {
             ids.insert(id);
         }
         let next = match data.pointer("/paging/next") {
+            None if data.get("paging").is_some() => return Err(fail("association_paging_invalid")),
             None => None,
             Some(next) => Some(
                 next.get("after")
@@ -390,7 +414,7 @@ impl JobReadService {
         let mut ids = BTreeSet::new();
         let mut after = None;
         let mut seen = BTreeSet::new();
-        for _ in 0..20 {
+        loop {
             let (page, next) = self.associations(from, id, to, after.as_deref()).await?;
             ids.extend(page);
             match next {
@@ -399,10 +423,6 @@ impl JobReadService {
                 _ => return Err(fail("association_paging_invalid")),
             }
         }
-        Err(ReadError(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "association_scope_too_large",
-        ))
     }
     async fn batch(
         &self,
@@ -416,20 +436,7 @@ impl JobReadService {
         let mut records = Vec::new();
         for chunk in ids.chunks(100) {
             let data=self.request(&format!("/crm/v3/objects/{object}/batch/read"), &[], Some(json!({"properties":properties,"inputs":chunk.iter().map(|id|json!({"id":id})).collect::<Vec<_>>()}))).await?;
-            if data
-                .get("errors")
-                .and_then(Value::as_array)
-                .is_some_and(|v| !v.is_empty())
-            {
-                return Err(fail("hubspot_partial_read"));
-            }
-            let rows: Vec<Record> = serde::Deserialize::deserialize(&data["results"])
-                .map_err(|_| fail("hubspot_invalid_response"))?;
-            let expected: BTreeSet<_> = chunk.iter().cloned().collect();
-            let actual: BTreeSet<_> = rows.iter().map(|r| r.id.clone()).collect();
-            if expected != actual || rows.len() != expected.len() {
-                return Err(fail("hubspot_partial_read"));
-            }
+            let rows = batch_records(&data, chunk)?;
             records.extend(rows);
         }
         Ok(records)
@@ -2256,7 +2263,10 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         .route("/api/job-copy/snapshot-image", get(snapshot_image))
         .route("/api/job-copy/market", get(super::job_copy_market::read))
         .route("/api/job-copy/listing-status", get(listing_status::read))
-        .route("/api/job-copy/deal-applications", get(deal_summary::read))
+        .route(
+            "/api/job-copy/deal-applications",
+            get(deal_summary::read).post(deal_summary::read_groups),
+        )
         .route("/api/job-copy/company-deals", get(listings::company_deals))
         .route(
             "/api/job-copy/deals/{id}/refresh",

@@ -11,6 +11,7 @@
 
 import { test, expect, Page } from '@playwright/test';
 import { login } from './helpers/session';
+import { serveLegacyCdnLocally } from './pr/helpers/legacy_cdn';
 
 const BASE = process.env.BASE_URL ?? 'http://localhost:9216';
 
@@ -41,7 +42,8 @@ async function auditCount(page: Page): Promise<number> {
 }
 
 test.describe('職種詳細に足した軸', () => {
-  test.beforeEach(async ({ page }) => {
+  test.beforeEach(async ({ page, context }) => {
+    await serveLegacyCdnLocally(context);
     await login(page, BASE);
   });
 
@@ -57,7 +59,7 @@ test.describe('職種詳細に足した軸', () => {
     await openTitle(page, '事務');
     const s2 = await styleOf(page);
     expect(s2).toContain('探され方:');
-    expect(s2).not.toContain('条件で探される');
+    expect(s2).toContain('職種名と条件が混ざる');
     expect(await auditCount(page), '監査が出るべき職種で出ていない').toBeGreaterThan(0);
   });
 

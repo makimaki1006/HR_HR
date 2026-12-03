@@ -3,8 +3,8 @@
   <!-- タイトル -->
   <div class="stat-card">
     <h2 class="text-xl font-bold text-white mb-2">📖 取扱説明書</h2>
-    <p class="text-slate-400 text-sm">求人分析ダッシュボード（最終更新: 2026年3月24日）</p>
-    <p class="text-amber-400 text-xs mt-1">⚠️ このダッシュボードはHW掲載求人のみが対象です。民間サイト（Indeed等）の求人は含まれません。</p>
+    <p class="text-slate-400 text-sm">「調べる」を開くと、地図・地域分析・企業検索・職種辞典・資格辞書・採用市場を選べます。表示される機能はログイン方法や利用環境によって異なります。</p>
+    <p class="text-amber-400 text-xs mt-1">地図の求人とHW求人統計はハローワーク掲載分が対象です。「採用市場」はIndeedの集計データ、「媒体分析」はアップロードしたIndeed・求人ボックス等のCSVを使います。地域分析では項目ごとに公的統計などの出典も確認できます。</p>
   </div>
 
   <!-- 逆引きインデックス（常に展開） -->
@@ -18,16 +18,16 @@
         </tr>
       </thead>
       <tbody class="text-slate-400">
-        <tr class="border-b border-slate-800"><td class="py-2 px-3">この地域の求人市場の全体像</td><td class="py-2 px-3 text-white">📊 地域概況</td></tr>
-        <tr class="border-b border-slate-800"><td class="py-2 px-3">どんな企業が求人を出しているか</td><td class="py-2 px-3 text-white">🏢 企業分析</td></tr>
-        <tr class="border-b border-slate-800"><td class="py-2 px-3">給与・休日・賞与の相場</td><td class="py-2 px-3 text-white">💰 求人条件</td></tr>
-        <tr class="border-b border-slate-800"><td class="py-2 px-3">欠員補充が多い産業、採用理由の傾向</td><td class="py-2 px-3 text-white">📋 採用動向</td></tr>
-        <tr class="border-b border-slate-800"><td class="py-2 px-3">求人の地理的分布、地図上で確認</td><td class="py-2 px-3 text-white">🗺️ 求人地図</td></tr>
-        <tr class="border-b border-slate-800"><td class="py-2 px-3">給与構造、テキスト分析、異常値、外部統計</td><td class="py-2 px-3 text-white">📈 市場分析</td></tr>
-        <tr class="border-b border-slate-800"><td class="py-2 px-3">条件を指定して個別求人を探す</td><td class="py-2 px-3 text-white">🔍 詳細検索</td></tr>
-        <tr class="border-b border-slate-800"><td class="py-2 px-3">自社の求人条件が市場でどの位置か</td><td class="py-2 px-3 text-white">🩺 市場診断</td></tr>
-        <tr class="border-b border-slate-800"><td class="py-2 px-3">求人数・給与・離職率の時系列変化</td><td class="py-2 px-3 text-white">📈 トレンド</td></tr>
-        <tr><td class="py-2 px-3">外部統計（求人倍率・賃金）とHWデータの比較</td><td class="py-2 px-3 text-white">📈 トレンド → 外部比較</td></tr>
+        <tr class="border-b border-slate-800"><td class="py-2 px-3">地域の求人・賃金・人口の統計を見る</td><td class="py-2 px-3 text-white">調べる → 地域分析</td></tr>
+        <tr class="border-b border-slate-800"><td class="py-2 px-3">企業名からプロフィールや求人を調べる</td><td class="py-2 px-3 text-white">調べる → 企業検索</td></tr>
+        <tr class="border-b border-slate-800"><td class="py-2 px-3">地域・職種別にIndeedの採用状況を見る</td><td class="py-2 px-3 text-white">調べる → 採用市場</td></tr>
+        <tr class="border-b border-slate-800"><td class="py-2 px-3">媒体から出力したCSVを分析する</td><td class="py-2 px-3 text-white">媒体分析</td></tr>
+        <tr class="border-b border-slate-800"><td class="py-2 px-3">ハローワーク求人の募集場所を地図で見る</td><td class="py-2 px-3 text-white">調べる → 地図</td></tr>
+        <tr class="border-b border-slate-800"><td class="py-2 px-3">競合求人の条件と採用市場を比較する</td><td class="py-2 px-3 text-white">競合調査</td></tr>
+        <tr class="border-b border-slate-800"><td class="py-2 px-3">職業の仕事内容や関連資格を調べる</td><td class="py-2 px-3 text-white">調べる → 職種辞典</td></tr>
+        <tr class="border-b border-slate-800"><td class="py-2 px-3">資格の内容や関連職業を調べる</td><td class="py-2 px-3 text-white">調べる → 資格辞書</td></tr>
+        <tr class="border-b border-slate-800"><td class="py-2 px-3">検索キーワードの需要を調べる</td><td class="py-2 px-3 text-white">キーワード需要</td></tr>
+        <tr><td class="py-2 px-3">求人票の原稿を作成する</td><td class="py-2 px-3 text-white">求人票作成</td></tr>
       </tbody>
     </table>
   </div>
@@ -40,8 +40,8 @@
         <div>
           <h4 class="text-white font-semibold mb-1">ログイン</h4>
           <ul class="list-disc list-inside ml-2">
-            <li>メールアドレスとパスワードを入力してログイン</li>
-            <li>許可ドメイン: @f-a-c.co.jp</li>
+            <li>社内利用では、ログイン画面に表示される Google Workspace のボタンから会社のアカウントでログインします。</li>
+            <li>パスワードが発行されている場合は、指定されたメールアドレスとパスワードでログインできます。</li>
           </ul>
         </div>
         <div>
@@ -55,7 +55,7 @@
               </tr>
             </thead>
             <tbody>
-              <tr class="border-b border-slate-800"><td class="py-2 px-3 text-white font-semibold">都道府県</td><td class="py-2 px-3">プルダウンで選択</td><td class="py-2 px-3">全タブのデータが選択した都道府県に切り替わる</td></tr>
+              <tr class="border-b border-slate-800"><td class="py-2 px-3 text-white font-semibold">都道府県</td><td class="py-2 px-3">プルダウンで選択</td><td class="py-2 px-3">地域フィルタに対応する画面を選択した都道府県に絞り込み</td></tr>
               <tr class="border-b border-slate-800"><td class="py-2 px-3 text-white font-semibold">市区町村</td><td class="py-2 px-3">都道府県選択後に表示される</td><td class="py-2 px-3">さらに絞り込み。「すべて」で都道府県全体</td></tr>
               <tr><td class="py-2 px-3 text-white font-semibold">産業</td><td class="py-2 px-3">ドロップダウンで選択</td><td class="py-2 px-3">産業分類でフィルタ</td></tr>
             </tbody>
@@ -69,12 +69,12 @@
   <!-- タブ別ガイド -->
   <div class="stat-card">
     <details>
-      <summary class="text-lg font-bold text-cyan-400 cursor-pointer hover:text-cyan-300">📑 タブ別ガイド（全9タブの読み方）</summary>
+      <summary class="text-lg font-bold text-cyan-400 cursor-pointer hover:text-cyan-300">従来の求人分析画面の読み方（現在のナビに表示されない画面を含みます）</summary>
       <div class="mt-3 space-y-4">
 
         <!-- Tab 1: 地域概況 -->
         <details class="ml-2">
-          <summary class="text-white font-semibold cursor-pointer hover:text-cyan-300">📊 Tab 1: 地域概況 ― 「この地域の求人市場はどんな状態か？」</summary>
+          <summary class="text-white font-semibold cursor-pointer hover:text-cyan-300">📊 地域概況 ― 「この地域の求人市場はどんな状態か？」</summary>
           <div class="mt-2 ml-4">
             <table class="w-full text-sm">
               <thead><tr class="border-b border-slate-700"><th class="text-left py-2 px-3 text-slate-300">セクション</th><th class="text-left py-2 px-3 text-slate-300">見るべきポイント</th><th class="text-left py-2 px-3 text-slate-300">判断基準</th></tr></thead>
@@ -91,7 +91,7 @@
 
         <!-- Tab 2: 企業分析 -->
         <details class="ml-2">
-          <summary class="text-white font-semibold cursor-pointer hover:text-cyan-300">🏢 Tab 2: 企業分析 ― 「どんな企業が求人を出しているか？」</summary>
+          <summary class="text-white font-semibold cursor-pointer hover:text-cyan-300">🏢 企業分析 ― 「どんな企業が求人を出しているか？」</summary>
           <div class="mt-2 ml-4">
             <table class="w-full text-sm">
               <thead><tr class="border-b border-slate-700"><th class="text-left py-2 px-3 text-slate-300">セクション</th><th class="text-left py-2 px-3 text-slate-300">見るべきポイント</th><th class="text-left py-2 px-3 text-slate-300">判断基準</th></tr></thead>
@@ -106,7 +106,7 @@
 
         <!-- Tab 3: 求人条件 -->
         <details class="ml-2">
-          <summary class="text-white font-semibold cursor-pointer hover:text-cyan-300">💰 Tab 3: 求人条件 ― 「この地域の求人条件の相場はどのくらいか？」</summary>
+          <summary class="text-white font-semibold cursor-pointer hover:text-cyan-300">💰 求人条件 ― 「この地域の求人条件の相場はどのくらいか？」</summary>
           <div class="mt-2 ml-4">
             <table class="w-full text-sm">
               <thead><tr class="border-b border-slate-700"><th class="text-left py-2 px-3 text-slate-300">セクション</th><th class="text-left py-2 px-3 text-slate-300">見るべきポイント</th><th class="text-left py-2 px-3 text-slate-300">判断基準</th></tr></thead>
@@ -123,7 +123,7 @@
 
         <!-- Tab 4: 採用動向 -->
         <details class="ml-2">
-          <summary class="text-white font-semibold cursor-pointer hover:text-cyan-300">📋 Tab 4: 採用動向 ― 「企業はなぜ求人を出しているのか？」</summary>
+          <summary class="text-white font-semibold cursor-pointer hover:text-cyan-300">📋 採用動向 ― 「企業はなぜ求人を出しているのか？」</summary>
           <div class="mt-2 ml-4">
             <table class="w-full text-sm">
               <thead><tr class="border-b border-slate-700"><th class="text-left py-2 px-3 text-slate-300">セクション</th><th class="text-left py-2 px-3 text-slate-300">見るべきポイント</th><th class="text-left py-2 px-3 text-slate-300">判断基準</th></tr></thead>
@@ -140,7 +140,7 @@
 
         <!-- Tab 5: 求人地図 -->
         <details class="ml-2">
-          <summary class="text-white font-semibold cursor-pointer hover:text-cyan-300">🗺️ Tab 5: 求人地図 ― 「求人はどこに集中しているか？」</summary>
+          <summary class="text-white font-semibold cursor-pointer hover:text-cyan-300">🗺️ 求人地図 ― 「求人はどこに集中しているか？」</summary>
           <div class="mt-2 ml-4">
             <table class="w-full text-sm">
               <thead><tr class="border-b border-slate-700"><th class="text-left py-2 px-3 text-slate-300">操作</th><th class="text-left py-2 px-3 text-slate-300">説明</th></tr></thead>
@@ -156,7 +156,7 @@
 
         <!-- Tab 6: 市場分析 -->
         <details class="ml-2">
-          <summary class="text-white font-semibold cursor-pointer hover:text-cyan-300">📈 Tab 6: 市場分析 ― 「市場の構造と外部環境はどうなっているか？」</summary>
+          <summary class="text-white font-semibold cursor-pointer hover:text-cyan-300">📈 市場分析 ― 「市場の構造と外部環境はどうなっているか？」</summary>
           <div class="mt-2 ml-4 space-y-3">
             <p class="text-slate-400 text-sm">6つのサブタブがあります。</p>
 
@@ -240,7 +240,7 @@
 
         <!-- Tab 7: 詳細検索 -->
         <details class="ml-2">
-          <summary class="text-white font-semibold cursor-pointer hover:text-cyan-300">🔍 Tab 7: 詳細検索 ― 「条件に合う個別の求人を探したい」</summary>
+          <summary class="text-white font-semibold cursor-pointer hover:text-cyan-300">🔍 詳細検索 ― 「条件に合う個別の求人を探したい」</summary>
           <div class="mt-2 ml-4">
             <p class="text-slate-400 text-sm">キーワードや条件で求人を検索し、個別の求人票を閲覧できます。</p>
           </div>
@@ -248,7 +248,7 @@
 
         <!-- Tab 8: 市場診断 -->
         <details class="ml-2">
-          <summary class="text-white font-semibold cursor-pointer hover:text-cyan-300">🩺 Tab 8: 市場診断 ― 「自社の求人条件は市場でどのくらいの競争力があるか？」</summary>
+          <summary class="text-white font-semibold cursor-pointer hover:text-cyan-300">🩺 市場診断 ― 「自社の求人条件は市場でどのくらいの競争力があるか？」</summary>
           <div class="mt-2 ml-4">
             <table class="w-full text-sm">
               <thead><tr class="border-b border-slate-700"><th class="text-left py-2 px-3 text-slate-300">操作</th><th class="text-left py-2 px-3 text-slate-300">説明</th></tr></thead>
@@ -265,7 +265,7 @@
 
         <!-- Tab 9: トレンド -->
         <details class="ml-2">
-          <summary class="text-white font-semibold cursor-pointer hover:text-cyan-300">📈 Tab 9: トレンド ― 「求人市場はどう変化しているか？」</summary>
+          <summary class="text-white font-semibold cursor-pointer hover:text-cyan-300">📈 トレンド ― 「求人市場はどう変化しているか？」</summary>
           <div class="mt-2 ml-4">
             <p class="text-slate-400 text-sm mb-2">HW過去データ（約20ヶ月分のスナップショット）を時系列で分析し、求人市場の変化を可視化します。</p>
             <table class="w-full text-sm">
@@ -462,7 +462,7 @@
 
         <div class="bg-slate-800/50 rounded p-3">
           <p class="text-white font-semibold">Q: 特定の企業の求人を探すにはどうすればよいですか？</p>
-          <p class="text-slate-400 mt-1">A: 🔍 詳細検索タブで企業名をキーワード検索してください。</p>
+          <p class="text-slate-400 mt-1">A: 「調べる」の「企業検索」で企業名を検索し、プロフィールの求人情報を確認します。</p>
         </div>
 
         <div class="bg-slate-800/50 rounded p-3">

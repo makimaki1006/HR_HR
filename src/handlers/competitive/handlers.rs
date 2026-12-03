@@ -110,8 +110,8 @@ pub async fn comp_filter(
         } else {
             (total - 1) / page_size + 1
         };
+        let page = page.min(total_pages);
         let start = ((page - 1) * page_size) as usize;
-        let start = start.min(postings.len());
         let end = (start + page_size as usize).min(postings.len());
         let page_data = &postings[start..end];
         let salary_stats = calc_salary_stats(&postings);
@@ -139,6 +139,7 @@ pub async fn comp_filter(
     } else {
         (total - 1) / page_size + 1
     };
+    let page = page.min(total_pages);
     let postings = fetch_postings(
         db,
         &filters,

@@ -3,7 +3,7 @@ import { sortRows } from './sharedTableModel';
 export type { DealBoardRow as DealRow } from '../../generated/DealBoardRow';
 import type { DealBoardRow as DealRow } from '../../generated/DealBoardRow';
 export type DealBoardResponse = { status: 'preparing' | 'failed' } | {
-  status: 'ready'; hubspot_portal_id: string; rows: DealRow[]; work: WorkReady; sheet_as_of: string | null; refreshing: boolean; facts_built_at?: string | null; facts_stale?: boolean; refresh_failed: boolean; applications_status: 'ready' | 'preparing' | 'unavailable';
+  status: 'ready'; hubspot_portal_id: string; rows: DealRow[]; work: WorkReady; sheet_as_of: string | null; applications_as_of?: string | null; recent_applications_status?: 'ready' | 'preparing' | 'unavailable'; refreshing: boolean; facts_built_at?: string | null; facts_stale?: boolean; refresh_failed: boolean; applications_status: 'ready' | 'preparing' | 'unavailable';
 };
 export const dealSorts = [
   ['priority', 'タグが多い順 → 金額が多い順'], ['name', '案件名'], ['company', '顧客名'], ['reasons', 'タグ'],

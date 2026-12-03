@@ -51,7 +51,7 @@ describe('案件の求人の表', () => {
     const band = await screen.findByRole('group', { name: '案件の合計' });
     fireEvent.click(screen.getByRole('tab', { name: '求人' }));
     await waitFor(() => { expect(titles()).toEqual(['求人A', '求人B', '求人C']); });
-    expect(band.textContent).toContain('掲載中 4 ・ 終了 2');
+    expect(band.textContent).toContain('掲載中 3 ・ 終了 2');
     const filter = screen.getByRole('group', { name: '掲載状況で絞り込む' });
     expect(within(filter).getByRole('button', { name: /掲載中\s*3/ }).getAttribute('aria-pressed')).toBe('true');
     expect(within(filter).getByRole('button', { name: /掲載終了\s*2/ })).toBeTruthy();
@@ -63,7 +63,7 @@ describe('案件の求人の表', () => {
     fireEvent.click(within(filter).getByRole('button', { name: /掲載終了\s*2/ }));
     expect(titles()).toEqual(['求人D', '求人E']);
     expect(window.location.search).toBe('?status=ended');
-    expect(band.textContent).toContain('掲載中 4 ・ 終了 2');
+    expect(band.textContent).toContain('掲載中 3 ・ 終了 2');
 
     fireEvent.click(within(filter).getByRole('button', { name: /すべて\s*6/ }));
     expect(titles()).toEqual(['求人A', '求人B', '求人C', '求人D', '求人E', '求人F']);

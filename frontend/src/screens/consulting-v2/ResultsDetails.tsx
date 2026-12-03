@@ -73,7 +73,7 @@ export function ResultsDetails({ d, go }: { d: ResultsResponse; go: (r: Partial<
           <text x="10" y="230" fontSize="11">0</text><text x="5" y="35" fontSize="11">{yen(Math.max(1, ...risk.top.map((r) => r.amount ?? 0)))}</text>
           {risk.top.filter((r) => r.amount !== null && r.days_to_expiry !== null).map((r) => <circle key={r.deal_id} cx={70 + (r.days_to_expiry ?? 0) / 60 * 590} cy={230 - (r.amount ?? 0) / Math.max(1, ...risk.top.map((a) => a.amount ?? 0)) * 195} r="6" stroke={r.no_start || r.never_after_start ? '#ab2f26' : '#8b541b'} fill={r.no_start && !r.never_after_start ? 'white' : r.never_after_start ? '#ab2f26' : '#8b541b'}><title>{r.name}: {yen(r.amount)}、満了まで{r.days_to_expiry}日。{r.ax3w}</title></circle>)}
         </svg>
-        <p className="cv2-dim">赤: 契約後に一度も接触なし。茶: 接触から30日超。赤の中空: 開始日が空で、契約後を切り出せない（赤に数えています）。</p>
+        <p className="cv2-dim">赤: 契約後に一度も接触なし。茶: 接触から30日以上。赤の中空: 開始日が空で、契約後を切り出せない（赤に数えています）。</p>
         <details className="cv2-more"><summary>最優先の案件（{num(risk.top.length)}件）</summary><p>{risk.order_note}</p><DataTable title="2軸とも赤の案件" heads={['案件', '金額', '満了まで（日）', '接触の状況']} rows={risk.top.map((r) => [<button className="cv2-link" type="button" onClick={() => { go({ view: 'detail', id: r.deal_id }); }}>{r.name ?? '取引名なし'}</button>, yen(r.amount), nz(r.days_to_expiry), r.ax3w ?? DASH])} /></details>
       </> : <NoData label="リスクの2軸" />}
     </Section>

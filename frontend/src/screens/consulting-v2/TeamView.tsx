@@ -1,4 +1,4 @@
-import { DASH, num, pct1 } from './format';
+import { DASH, num, nz, pct1 } from './format';
 import { ContactTrend } from './ContactTrend';
 import { Async, Fresh, Kpi, Section } from './parts';
 import type { Route } from './route';
@@ -72,8 +72,9 @@ export function TeamView({ go }: { go: (r: Partial<Route>) => void }) {
         const deltas = d.comparison?.totals ?? {};
         const total = (k: keyof TeamStatusRow): number =>
           rows.reduce((s, r) => s + (Number(r[k]) || 0), sm.unknown?.[k as string] ?? 0);
-        const drill = (n: number, to: Partial<Route>, what: string) =>
-          n > 0 ? (
+        const noContactKnown = sm.unknown?.no_contact !== null && rows.every((r) => r.no_contact !== null);
+        const drill = (n: number | null, to: Partial<Route>, what: string) =>
+          n === null ? DASH : n > 0 ? (
             <button type="button" className="cv2-drill" title={what} onClick={() => { go(to); }}>
               {num(n)}
             </button>
@@ -109,7 +110,7 @@ export function TeamView({ go }: { go: (r: Partial<Route>) => void }) {
                 unit="件"
                 delta={<Delta v={deltas.n_flags2} />}
                 note={`稼働中 ${num(sm.n_active)} 件のうち`}
-                onClick={() => { go({ view: 'today' }); }}
+                onClick={() => { go({ view: 'today', c: '', todayFilter: 'flags2' }); }}
               />
               <Kpi label="今週満了" value={num(sm.expiring_week)} unit="件" delta={<Delta v={deltas.expiring_week} />} note={`満了まで ${num(sm.week_days)} 日以内`} />
               <Kpi
@@ -154,7 +155,7 @@ export function TeamView({ go }: { go: (r: Partial<Route>) => void }) {
                         <td className="cv2-num">{num(r.n_active)}<Delta v={r.delta?.n_active} /></td>
                         <td className="cv2-num">{num(r.unattended)}</td>
                         <td className="cv2-num">
-                          {drill(r.n_flags2, { view: 'today', c: r.consultant }, 'この担当で「今日」を開く')}
+                          {drill(r.n_flags2, { view: 'today', c: r.consultant, todayFilter: 'flags2' }, 'この担当の注意2つ以上の案件を開く')}
                           <Delta v={r.delta?.n_flags2} />
                         </td>
                         <td className="cv2-num">
@@ -163,7 +164,7 @@ export function TeamView({ go }: { go: (r: Partial<Route>) => void }) {
                         </td>
                         <td className="cv2-num">
                           {drill(r.no_contact, { view: 'board', c: r.consultant, flag: labels.no_contact ?? '' }, 'この担当の接触の記録が無い案件を開く')}
-                          <Delta v={r.delta?.no_contact} />
+                          {r.no_contact !== null && <Delta v={r.delta?.no_contact} />}
                         </td>
                         <td className="cv2-num">
                           {drill(r.expiring60, { view: 'board', c: r.consultant, flag: labels.expiring60 ?? '' }, 'この担当の満了が近い案件を開く')}
@@ -175,7 +176,7 @@ export function TeamView({ go }: { go: (r: Partial<Route>) => void }) {
                         </td>
                         <td className="cv2-num">{num(r.expiring_week)}<Delta v={r.delta?.expiring_week} /></td>
                         <td className="cv2-num">
-                          {r.contact_rate === null ? DASH : (
+                          {r.contact_rate === null ? <>{DASH}{r.contact_months != null && <small> 対象 {num(r.contact_months)} か月</small>}</> : (
                             <>
                               <b className={r.contact_rate < 40 ? 'cv2-red' : r.contact_rate < 70 ? 'cv2-amber' : 'cv2-green'}>
                                 {r.contact_rate < 40 ? '▼ ' : ''}{pct1(r.contact_rate)}
@@ -188,8 +189,8 @@ export function TeamView({ go }: { go: (r: Partial<Route>) => void }) {
                         <td className="cv2-num">
                           {r.cell?.deals ? (
                             <>
-                              {num(r.cell.avg ?? null, 2)}
-                              <small> {num(r.cell.contacts ?? null)}/{num(r.cell.deals)}件</small>
+                              {r.cell.avg == null ? '未取得' : num(r.cell.avg, 2)}
+                              <small> {nz(r.cell.contacts)}/{num(r.cell.deals)}件</small>
                               {r.cell.small_n === true ? <span className="cv2-tag">少</span> : null}
                             </>
                           ) : DASH}
@@ -205,7 +206,7 @@ export function TeamView({ go }: { go: (r: Partial<Route>) => void }) {
                       <td className="cv2-num">{num(total('unattended'))}</td>
                       <td className="cv2-num">{num(total('n_flags2'))}<Delta v={deltas.n_flags2} /></td>
                       <td className="cv2-num">{num(total('mtg_critical'))}<Delta v={deltas.mtg_critical} /></td>
-                      <td className="cv2-num">{num(total('no_contact'))}<Delta v={deltas.no_contact} /></td>
+                      <td className="cv2-num">{noContactKnown ? <>{num(total('no_contact'))}<Delta v={deltas.no_contact} /></> : DASH}</td>
                       <td className="cv2-num">{num(total('expiring60'))}<Delta v={deltas.expiring60} /></td>
                       <td className="cv2-num">{num(total('nps_low'))}<Delta v={deltas.nps_low} /></td>
                       <td className="cv2-num">{num(total('expiring_week'))}<Delta v={deltas.expiring_week} /></td>

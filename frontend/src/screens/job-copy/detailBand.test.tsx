@@ -24,8 +24,8 @@ describe('案件の上の帯の数字', () => {
     const n = bandNumbers(job, [bill('2026-09-08', '2026-10-05', 30000)]);
     expect(n).toMatchObject({ recent: 20, previous: 13, billingRecentYen: 30000, perApplicationYen: 1500, lastApplicationDate: '2026-10-05', lastBillingDate: '2026-10-05' });
   });
-  it('14日の課金は4週あたりに直さず、直近4週に入る分だけ足す', () => {
-    expect(bandNumbers(job, [bill('2026-09-22', '2026-10-05', 15000)]).billingRecentYen).toBe(15000);
+  it('14日分だけでは直近28日の費用は未取得', () => {
+    expect(bandNumbers(job, [bill('2026-09-22', '2026-10-05', 15000)]).billingRecentYen).toBeNull();
   });
   it('課金が無い・金額が空なら応募1件あたりも課金も不明', () => {
     expect(bandNumbers(job, undefined)).toMatchObject({ perApplicationYen: null, billingRecentYen: null, lastBillingDate: null });
@@ -57,12 +57,12 @@ describe('基準日と窓の課金', () => {
     expect(applicationsCutoffDate(j)).toBeNull();
     expect(bandNumbers(j, [bill('2026-09-01', '2026-09-30', 30000)])).toMatchObject({ asOf: null, recent: null, previous: null, perApplicationYen: null });
   });
-  it('9月30,000円は、取得日10-13の窓（09-16〜10-13）では15,000円', () => {
-    expect(billingInWindow([bill('2026-09-01', '2026-09-30', 30000)], '2026-09-16', '2026-10-13')).toBe(15000);
+  it('9月30,000円は、基準日10-13の窓（09-16〜10-13）を満たさない', () => {
+    expect(billingInWindow([bill('2026-09-01', '2026-09-30', 30000)], '2026-09-16', '2026-10-13')).toBeNull();
   });
   it('1件あたりは窓の課金15,000円÷窓の応募で、最後に1回だけ丸める', () => {
     const j = withApps('2026-10-13T09:00:00+09:00', { '2026-10-01': 7 });
-    expect(bandNumbers(j, [bill('2026-09-01', '2026-09-30', 30000)]).perApplicationYen).toBe(2143);
+    expect(bandNumbers(j, [bill('2026-09-01', '2026-09-30', 30000), bill('2026-10-01', '2026-10-13', 0)]).perApplicationYen).toBe(2143);
   });
   it('窓の中に金額不明または重なる課金があれば不明', () => {
     expect(billingInWindow([bill('2026-09-01', '2026-09-30', 30000), bill('2026-10-01', '2026-10-31', null)], '2026-09-16', '2026-10-13')).toBeNull();
@@ -102,9 +102,9 @@ describe('求人のページの上の帯の表示', () => {
   });
   it('課金が不明なら「—」を出す', () => {
     render(<DetailBand job={job} billing={undefined} />);
-    expect(screen.getByTestId('band-per-application').textContent).toBe('—課金データなし');
+    expect(screen.getByTestId('band-per-application').textContent).toBe('—課金実績未取得');
     expect(screen.getByText('課金（直近4週）')).toBeTruthy();
-    expect(screen.getByTestId('band-billing').textContent).toBe('—課金データなし');
+    expect(screen.getByTestId('band-billing').textContent).toBe('—直近4週の課金実績未取得');
     expect(screen.getByTestId('rail-last-billing').textContent).toBe('最後の課金：なし');
   });
   it('「市場の今」に指定した職種・地域を出す', async () => {
@@ -128,4 +128,12 @@ describe('応募を読み込めなかったとき', () => {
     window.removeEventListener('jobcopy:retry-applicants', listen);
     expect(heard).toHaveBeenCalledWith('555');
   });
+});
+
+it('取得日の翌日分を混ぜず、同じ基準日から前後28日を数え、日付不明を別記する', () => {
+  const listing = { ...job, overallApplications: { asOf: '2026-10-11', fetchedAt: '2026-10-12T12:00:00+09:00', total: 14, missingDate: 2, distributions: {},
+    byDate: { '2026-08-16': 1, '2026-08-17': 1, '2026-09-13': 3, '2026-09-14': 3, '2026-10-11': 2, '2026-10-12': 2 } } };
+  expect(bandNumbers(listing, [])).toMatchObject({ recent: 5, previous: 4, lastApplicationDate: '2026-10-11' });
+  render(<DetailBand job={listing} billing={[]} />);
+  expect(screen.getByTestId('band-data').textContent).toContain('日付不明の応募 2件を除く');
 });

@@ -319,12 +319,12 @@ struct Cell {
 }
 
 impl Cell {
-    fn json(self) -> Value {
+    fn json(self, sheets: &Sheets) -> Value {
         json!({
             "deals": self.deals,
-            "contacts": self.contacts,
+            "contacts": sheets.contact_count(self.contacts),
             // 🔴 分母0は空。0 にしない
-            "avg": (self.deals > 0).then(|| self.contacts as f64 / self.deals as f64),
+            "avg": sheets.contact_count(self.contacts).filter(|_| self.deals > 0).map(|n| n as f64 / self.deals as f64),
             "small_n": self.deals > 0 && self.deals < MIN_DEALS,
         })
     }
@@ -335,10 +335,12 @@ impl Cell {
 ///
 /// 🔴 「担当者ごとの接触」と「担当の交代」の前後比較は、**同じこの期間で**接触を付け直す
 ///    （`attach_contacts`）。画面ごとに契約期間の読み方を作り直さない。
-pub fn main_spans(deals: &[Deal]) -> (Vec<(&str, NaiveDate, NaiveDate)>, usize) {
+pub fn main_spans<'a>(
+    deals: impl IntoIterator<Item = &'a Deal>,
+) -> (Vec<(&'a str, NaiveDate, NaiveDate)>, usize) {
     let mut no_span = 0usize;
     let spans = deals
-        .iter()
+        .into_iter()
         .filter_map(|d| {
             match (
                 date10(&d.contract_start_date),
@@ -415,6 +417,7 @@ fn period_json(unit: Unit, p: &Period, cutoff: NaiveDate, calls: Option<NaiveDat
 
 /// 期間の単位ひとつぶん。
 fn unit_json(
+    sheets: &Sheets,
     unit: Unit,
     spans: &[(&str, NaiveDate, NaiveDate)],
     contacts: &Attached,
@@ -506,7 +509,7 @@ fn unit_json(
             json!({
                 "consultant": nm,
                 "retired": retired.get(**nm).copied().unwrap_or(false),
-                "cells": cells.iter().map(|c| c.json()).collect::<Vec<_>>(),
+                "cells": cells.iter().map(|c| c.json(sheets)).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -514,15 +517,15 @@ fn unit_json(
     json!({
         "periods": pjs,
         "rows": rows,
-        "team": team.iter().map(|c| c.json()).collect::<Vec<_>>(),
+        "team": team.iter().map(|c| c.json(sheets)).collect::<Vec<_>>(),
         "undetermined": (0..n).map(|i| json!({
             "deals": und_deals[i],
-            "contacts": und_contacts[i],
+            "contacts": sheets.contact_count(und_contacts[i]),
         })).collect::<Vec<_>>(),
         "shared": shared,
         // 付いていた取引から、その日に動いていた同じ拠点の本体案件へ付け直して数えた接触
         //（担当が決まった分。上の team.contacts の内数）
-        "moved": moved,
+        "moved": moved.into_iter().map(|n| sheets.contact_count(n)).collect::<Vec<_>>(),
     })
 }
 
@@ -586,7 +589,7 @@ pub fn build_contact_trend(sheets: &Sheets, today: NaiveDate) -> Value {
     データを取った日がそれより前なら、その日を含む期間から先も未確定にしています",
         "calls_missing_rule": "通話の記録が始まる前の期間は、MTG しか数えられないので出していません。\
     出すと、データの範囲が変わっただけなのに接触が増えたように見えるためです",
-        "month": unit_json(Unit::Month, &spans, &contacts, &tl, today, cutoff, calls),
-        "week": unit_json(Unit::Week, &spans, &contacts, &tl, today, cutoff, calls),
+        "month": unit_json(sheets, Unit::Month, &spans, &contacts, &tl, today, cutoff, calls),
+        "week": unit_json(sheets, Unit::Week, &spans, &contacts, &tl, today, cutoff, calls),
     })
 }

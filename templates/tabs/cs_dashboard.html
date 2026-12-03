@@ -3599,6 +3599,7 @@ function teamRows(D) {
 
 /** 表の数を押したときの行き先。0 件はリンクにしない（押しても空の表になるだけ） */
 function teamDrill(n, href, what) {
+  if (n == null) return DASH;
   if (!n) return num(n);
   return '<a class="drill" href="' + esc(href) + '" title="' + esc(what) + '">' + num(n) + "</a>";
 }
@@ -3625,7 +3626,7 @@ const TEAM_COLS = [
   { k: "n_active", t: "持ち件数", n: 1, fmt: (r) => num(r.n_active) },
   { k: "unattended", t: "手が回っていない案件", n: 1, fmt: (r) => num(r.unattended) },
   { k: "n_flags2", t: "注意2つ以上", n: 1, fmt: (r, L) =>
-      teamDrill(r.n_flags2, hashFor("today", { c: r.consultant }), "この担当で「今日」を開く（注意2つ以上の全件）") },
+      teamDrill(r.n_flags2, hashFor("today", { c: r.consultant, flags2: "1" }), "この担当で「今日」を開く（注意2つ以上の全件）") },
   { k: "mtg_critical", t: "MTG 60日以上空いている", n: 1, fmt: (r) =>
       teamDrill(r.mtg_critical, hashFor("byowner", { band: "critical", c: r.consultant }), "この担当の MTGが空いている期間（重大）の案件を開く") },
   { k: "no_contact", t: "接触の記録が無い", n: 1, fmt: (r, L) =>
@@ -3640,7 +3641,7 @@ const TEAM_COLS = [
       ? DASH
       : '<b style="color:' + (r.contact_rate < 40 ? "var(--hi)" : r.contact_rate < 70 ? "var(--ki)" : "var(--midori)") + '">' +
         (r.contact_rate < 40 ? "&#9660; " : "") + pct1(r.contact_rate) + "</b>") +
-      ' <span class="muted small">' + num(r.contact_touched) + "/" + num(r.contact_months) + " か月</span>" +
+      ' <span class="muted small">' + nz(r.contact_touched) + "/" + num(r.contact_months) + " か月</span>" +
       /* 「母数が小さい」の印は 2 行目（2026-09-29 実測 1440px: 1 行に並べると列が広がり、10 列目の「1件あたり」が枠の外だった） */
       (r.small_n ? '<br><span class="tag" title="分母（案件 × 経過月）が小さく、たまたまで大きく振れます">対象が小さい</span>' : "") },
   /* 人ごとの接触 定義2。前の担当者ごとの接触の値（いちばん新しい確定した月）。どの月の値かは、列の見出しではなく
@@ -3744,12 +3745,16 @@ function renderTeam(D) {
   t += "</tr></thead><tbody>";
   for (const r of rows) {
     t += "<tr>";
-    for (const c of TEAM_COLS) t += "<td" + (c.k === "consultant" ? ' title="' + esc(r.consultant) + '"' : "") + (colClass(c) ? ' class="' + colClass(c) + '"' : "") + ">" + c.fmt(r, L) + teamDelta((r.delta || {})[c.k]) + "</td>";
+    for (const c of TEAM_COLS) t += "<td" + (c.k === "consultant" ? ' title="' + esc(r.consultant) + '"' : "") + (colClass(c) ? ' class="' + colClass(c) + '"' : "") + ">" + c.fmt(r, L) + (r[c.k] == null ? "" : teamDelta((r.delta || {})[c.k])) + "</td>";
     t += "</tr>";
   }
   // 全体は担当不明の分も含める。割合・平均はここで足し合わせない。
   const total = { n_active: SM.n_active };
   ["unattended", "n_flags2", "mtg_critical", "no_contact", "expiring60", "nps_low", "expiring_week"].forEach((key) => {
+    if (key === "no_contact" && ((SM.unknown || {})[key] === null || rows.some((r) => r[key] === null))) {
+      total[key] = null;
+      return;
+    }
     total[key] = rows.reduce((sum, row) => sum + (row[key] || 0), (SM.unknown || {})[key] || 0);
   });
   t += '</tbody><tfoot><tr><th scope="row">全体</th>';
@@ -3764,7 +3769,7 @@ function renderTeam(D) {
   }
   /* 🔴 人ごとの接触の 2 つの定義（09 の判断③）。1つにまとめず、名前で区別して並べる。違いを表の直下で必ず言う */
   const low = pickLowContact(rows);
-  h += '<p class="muted small">いま 40% 未満の担当者は ' + num(low.n) + ' 名です' + (low.n ? '（持ち案件 ' + num(low.deals) + ' 件）' : '') + '。対象が小さい ' + num(low.skipped) + ' 名は数えていません。</p>';
+  if ((D.meta || {}).zoom_status !== "missing") h += '<p class="muted small">いま 40% 未満の担当者は ' + num(low.n) + ' 名です' + (low.n ? '（持ち案件 ' + num(low.deals) + ' 件）' : '') + '。対象が小さい ' + num(low.skipped) + ' 名は数えていません。</p>';
   if (C.meta && C.meta.owner_ties) h += '<p class="muted small">担当が割れている稼働中の案件が ' + num(C.meta.owner_ties) + ' 件。</p>';
   h += '<p class="muted small">接触した月の割合 ＝ 接触があった月 ÷（持ち案件 × 経過月）。1件あたりの接触回数 ＝ その月の接触回数 ÷ その月の持ち案件数。接触 ＝ MTG または60秒超の通話。</p>';
 
@@ -3836,6 +3841,7 @@ function contactPts(cells, idx, periods, top, who) {
 /** 表のひとます。1件あたり（2桁）と、分子/分母。分母0は —、小さい分母は印 */
 function contactCell(c) {
   if (!c || !c.deals) return DASH;
+  if (c.avg == null || c.contacts == null) return "未取得（持ち案件 " + num(c.deals) + " 件）";
   return num(c.avg, 2) + ' <span class="muted small">' + num(c.contacts) + "/" + num(c.deals) + "件</span>" +
     (c.small_n ? ' <span class="tag" title="持ち案件が少ないので図には点を打っていません">少</span>' : "");
 }
@@ -3936,7 +3942,7 @@ function teamContact(D) {
   trs.push(['<span class="muted">担当が決められない</span>'].concat(idx.map((i) => {
     const u = (U.undetermined || [])[i];
     return u && (u.deals || u.contacts)
-      ? '<span class="muted small">案件 ' + num(u.deals) + " 件・接触 " + num(u.contacts) + " 回</span>" : DASH;
+      ? '<span class="muted small">案件 ' + num(u.deals) + " 件・接触 " + nz(u.contacts) + " 回</span>" : DASH;
   })));
   h += scroll(table(cols, trs, "", "ct-tbl"), 680);
   h += '<p class="muted small">ひとますは「1件あたりの接触　接触の回数/持ち案件」。<b>—</b> はその' + what +
@@ -4030,7 +4036,7 @@ function focusNpsTable(n) {
       yen(r.amount),
       r.days_to_expiry == null ? DASH : num(r.days_to_expiry) + "日",
       /* 記録について言う（接触していないとは限らない）。案件一覧の「最後の接触」と同じ言い方 */
-      r.no_contact_record ? '<span class="n0">記録が見つからない</span>' : num(r.n_contact) + "件",
+      r.no_contact_record ? '<span class="n0">記録が見つからない</span>' : r.n_contact == null ? DASH : num(r.n_contact) + "件",
     ])), 420, n.rows.length);   /* 200 件で切るので元の件数を渡す（V12） */
   return h;
 }
@@ -4303,7 +4309,10 @@ function resultsKpis(D) {
   const ga = (D.outcome || {}).goal_act || {};
   /* 🔴 中央値（fixture 0.0%）は札にしない。稼働中の半分以上が「実績ゼロ」（始まったばかりの契約を含む）で、
      大きな 0.0% は「達成できていない」と読める（2026-09-29 撮影）。届いた件数と母数（目標・承諾数が入っている件数）を出す */
-  const reached = ga.both ? (ga.bands || []).find((b) => String(b.label).startsWith("100%")) || { n: 0 } : null;
+  const reached = ga.both > 0 && (ga.bands || []).find((b) => String(b.label).startsWith("100%"));
+  const goalNote = ga.has_goal == null || ga.both == null ? "採用目標の集計は未取得です"
+    : ga.has_goal === 0 ? "目標が入っている稼働中の契約がありません"
+    : "目標あり " + num(ga.has_goal) + " 件。目標・承諾数あり " + num(ga.both) + " 件（途中）、承諾数未入力 " + num(ga.has_goal - ga.both) + " 件";
   return '<div class="kpis">' + resultsMoneyKpis(D.money, last, "before") +
     (last
       ? kpi("月次の継続率（" + last.month + " に満了）", pct1(last.rate),
@@ -4315,8 +4324,8 @@ function resultsKpis(D) {
     resultsMoneyKpis(D.money, last, "rate") +
     (reached
       ? kpi("採用目標に届いた稼働中の契約", num(reached.n) + '<span class="u">件</span>',
-          "目標・承諾数あり " + num(ga.both) + " 件（途中）", "", { jump: "rs-outcome", text: "区分の図へ" })
-      : kpi("採用目標に届いた稼働中の契約", DASH, "目標が入っている稼働中の契約がありません")) +
+          goalNote, "", { jump: "rs-outcome", text: "区分の図へ" })
+      : kpi("採用目標に届いた稼働中の契約", DASH, goalNote)) +
     "</div>" +
     '<div class="muted small">' +
     (last ? '<span>月次の継続率は、結果がそろった最新の満了月。' + num(last.denom) + "件" +
@@ -6032,7 +6041,7 @@ function outcomeRisk(R, cs, h) {
           xFmt: F.int, yFmt: F.man, xLab: "満了まで（日）", yLab: "金額（万円）",
           alt: "最優先の広がり" })
       : '<div class="empty">最優先に当たる取引がありません。</div>',
-    lg("dot", C.hi, "契約後に一度も接触していない", PT_OP) + lg("dot", C.ki, "接触から30日超", PT_OP) +
+    lg("dot", C.hi, "契約後に一度も接触していない", PT_OP) + lg("dot", C.ki, "接触から30日以上", PT_OP) +
     (R.top.some((r) => r.no_start) ? lg("openpt", C.hi, "契約開始日が空（契約後を切り出せない）。赤に数えています") : ""));
   /* 🔴 ここにも並びの注記（order_note）を出していて、下の表の頭と同じ文が2回出ていた
      （2026-09-23 実機, V21 の残り）。散布図には並びが無いので、表の側だけに出す */
@@ -6215,7 +6224,7 @@ function touchCell(r) {
      名札「接触の記録が無い」は拾いたい印（継続の期間は本当に接触していないこともある）なので、赤の太字はそのまま */
   if (r.n_contact === 0) return '<b style="color:var(--hi)">記録が見つからない</b>';
   if (r.days_since_contact == null) return DASH;
-  const col = r.days_since_contact > 30 ? "hi" : r.days_since_contact > 14 ? "ki" : "ink-2";
+  const col = r.days_since_contact >= 30 ? "hi" : r.days_since_contact > 14 ? "ki" : "ink-2";
   return '<b style="color:var(--' + col + ')">' + num(r.days_since_contact) +
     "日</b>" + '<span class="muted small"> 前</span>';
 }
@@ -6904,6 +6913,7 @@ let todayConsultant = loadTodayConsultant();
       端末の記憶をわざと書き換えないのでずれるのが正しく、保存できる端末でも・同じ URL を開き直しても同じ担当なのに
       事実と違う文が出た（2026-09-29 検証 Playwright: #deal/today?c=… を再読込、localStorage は書ける端末） */
 let todayFromUrl = false;
+let todayFlags2 = false;
 /* 「今週始まった契約」の畳みを開いているか。描き直し（並び替え・担当の切り替え）で閉じないように覚える */
 let todayStartedOpen = false;
 /** 「絞った条件」の文。サーバの文（routes.rs filter_rule）には画面名を入れず、全件への行き先はここで
@@ -6927,11 +6937,11 @@ function todayFilterRule(meta) {
 function todayScope(D) {
   const c = todayConsultant;
   /* 担当を選ばない全社の表は、上位 keep 件の後ろに、入らなかった満足度が低い案件を同じ並びで続ける（サーバの extra_low_satisfaction） */
-  if (!c) return Object.assign({}, D, { extra: D.extra_low_satisfaction || [] });
-  const mine = (rs) => (rs || []).filter((r) => (r.consultant || "") === c);
+  if (!c && !todayFlags2) return Object.assign({}, D, { extra: D.extra_low_satisfaction || [] });
+  const mine = (rs) => (rs || []).filter((r) => !c || (r.consultant || "") === c);
   return Object.assign({}, D, {
     extra: [],
-    rows: mine(D.candidates || D.rows),
+    rows: mine(D.candidates || D.rows).filter((r) => !todayFlags2 || r.n_flags >= 2),
     expiring_this_week: mine(D.expiring_this_week),
     started_this_week: mine(D.started_this_week),
   });
@@ -7026,7 +7036,10 @@ function renderFirstContract(D) {
   if (D.goals_available === false) h += '<p>目標は社内の Google ログインで見られます</p>';
   const table = (source, title) => {
     const rows = (source || []).filter((r) => !owner || r.consultant === owner);
-    let t = '<h2>' + title + '（' + num(rows.length) + ' 件）</h2><div class="scroll"><table><caption>' + title + '</caption><thead><tr><th>案件</th><th>担当</th><th>開始〜満了</th>' + FIRST_GATE_HEADERS.map((label) => '<th>' + label + '</th>').join('') + '<th>初回MTGの目標</th></tr></thead><tbody>';
+    const incomplete = D.sales_unavailable || D.sales_failed_count > 0 || D.sales_empty_count > 0;
+    const count = incomplete && !rows.length ? (D.sales_unavailable || D.sales_failed_count > 0 ? "未取得" : "対象未確定")
+      : (incomplete ? "確認済み " : "") + num(rows.length) + " 件";
+    let t = '<h2>' + title + '（' + count + '）</h2><div class="scroll"><table><caption>' + title + '</caption><thead><tr><th>案件</th><th>担当</th><th>開始〜満了</th>' + FIRST_GATE_HEADERS.map((label) => '<th>' + label + '</th>').join('') + '<th>初回MTGの目標</th></tr></thead><tbody>';
     t += rows.map((r) => {
       const gs = r.goals || { failed: true };
       const goals = D.goals_available === false ? '—' : gs.failed ? '読めませんでした' : (gs.draft ? '案 · ' : '') + 'マインド：' + esc(gs.ideal) + '<br>コミット：' + esc(gs.minimum);
@@ -7038,7 +7051,7 @@ function renderFirstContract(D) {
       }).join('');
       return '<tr data-first-deal="' + esc(r.deal_id) + '"><td>' + dealLink(r.deal_id, r.name) + '</td><td>' + esc(r.consultant || '担当未設定') + '</td><td>' + esc(r.start || '開始日不明') + '〜' + esc(r.expiry || '満了日不明') + '</td>' + gates + '<td>' + goals + '</td></tr>';
     }).join('');
-    return t + '</tbody></table></div>' + (rows.length ? '' : '<p>該当する契約は0件です。</p>');
+    return t + '</tbody></table></div>' + (rows.length || incomplete ? '' : '<p>該当する契約は0件です。</p>');
   };
   return h + table(D.rows, '初回契約') + table(D.not_started, '開始前の初回契約');
 }
@@ -7065,6 +7078,7 @@ function renderToday(D0) {
     '<span class="pconly">案件名は Ctrl+クリック（Mac は &#8984;+クリック）で別のタブに開けます。</span></div>';
   /* 欄の顔ぶれは絞る前の応答（D0）から。絞った後の D を渡すと、選んだ担当以外が欄から消える（todayOwnerBar） */
   h += todayOwnerBar(D0);
+  if (todayFlags2) h += '<p role="status">注意2つ以上で絞り込み中 · <a href="' + esc(hashFor("today", { c })) + '">解除</a></p>';
 
   /* ---------------- 今日の数字（KPI）。押せる札は表へ（S-2） ----------------
      🔴 2026-09-28 診断（08 の S-1・S-2）: 赤の札が 2 枚（今日出す先・MTG 途絶）あって「増えるとまずい件数」が
@@ -7077,7 +7091,7 @@ function renderToday(D0) {
   const crit = !c ? bandN("critical") : CB ? (CB[c] || 0) : D.rows.filter((r) => r.mtg_band === "critical").length;
   h += '<div class="kpis">' +
     kpi("今日出す先", num(D.rows.length + extra.length) + '<span class="u">件</span>',
-        c ? "注意が2つ以上、満足度4以下、初回契約の期限超過の候補のうち、この担当のもの。全社は " + num(D.meta.n_hit) + " 件から " + num(D.meta.n_shown) + " 件"
+        todayFlags2 ? "注意が2つ以上の案件" : c ? "注意が2つ以上、満足度4以下、初回契約の期限超過の候補のうち、この担当のもの。全社は " + num(D.meta.n_hit) + " 件から " + num(D.meta.n_shown) + " 件"
           : "注意が2つ以上 " + num(D.meta.n_flags2) + " 件と、満足度が低いだけの " + num(D.meta.n_low_only) + " 件と、初回契約の期限超過 " + num(D.meta.n_first_overdue || 0) + " 件から（重複を含みます）" +
             (extra.length ? "（満足度4以下・初回契約の期限超過 " + num(extra.length) + " 件を表の後ろに続けています）" : ""),
         "", { jump: "td-today-h", text: "表へ" }) +
@@ -7110,8 +7124,9 @@ function renderToday(D0) {
      畳みと案内は scroll() の side で同じ 1 行（.caprow）に並べる。
      担当を選んでいるときは、絞った条件（サーバの filter_rule は全社の説明）の前に、この表が何かを 1 文書く */
   const rule = "";
-  if (c && !D.rows.length) h += '<div class="empty">この担当には注意が2つ以上、または満足度が低い案件がありません。</div>';
-  h += scroll(boardTable(D.rows.concat(extra), todaySort["today-tbl"], "today-tbl", TODAY_COLS), "none", c ? null : D.meta.n_hit, rule);
+  if (todayFlags2 && !D.rows.length) h += '<div class="empty">注意が2つ以上の案件はありません。</div>';
+  else if (c && !D.rows.length) h += '<div class="empty">この担当には注意が2つ以上、または満足度が低い案件がありません。</div>';
+  h += scroll(boardTable(D.rows.concat(extra), todaySort["today-tbl"], "today-tbl", TODAY_COLS), "none", c || todayFlags2 ? null : D.meta.n_hit, rule);
 
   /* ---------------- 今週満了（行動。名札に関わらず出す。開いたまま） ---------------- */
   h += sec("表", "今週満了（" + num(soon.length) + " 件）", "td-soon-h");
@@ -7158,8 +7173,10 @@ function renderToday(D0) {
 function todayNoContactKpi(D0, c) {
   const nc = (D0.meta || {}).no_contact;
   if (!nc || !nc.label) return "";
+  if (nc.n == null) return kpi(nc.label, DASH, "接触記録の集計は未取得です");
   const mine = c ? ((nc.by_consultant || {})[c] || { n: 0, base: 0 }) : null;
   const n = mine ? mine.n : nc.n, base = mine ? mine.base : nc.base;
+  if (n == null) return kpi(nc.label, DASH, "接触記録の集計は未取得です");
   return kpi(nc.label, num(n) + '<span class="u">件</span>',
     (mine ? "この担当の" : "") + "開始済みの稼働中 " + num(base) + " 件のうち" +
       (base ? "（" + pct1(n / base * 100) + "）" : "") + "。" +
@@ -8123,6 +8140,7 @@ function detailNext(D) {
   const d = D.deal, ev = D.events || [], today = D.meta.today;
   const own = (e) => !e.attach || e.attach.state === "own" || e.attach.state === "moved_in";
   const ago = (dt) => { const n = dayDiff(dt, today); return n == null ? "" : n <= 0 ? "（今日）" : "（" + num(n) + "日前）"; };
+  const zoomIncomplete = D.meta.zoom_status === "missing" || D.meta.zoom_status === "stale";
   const ct = ev.find((e) => own(e) && ((e.kind === "mtg" || e.kind === "zoom_mtg") || (e.kind === "call" && e.contact)));
   const mt = ev.find((e) => own(e) && (e.kind === "mtg" || e.kind === "zoom_mtg" || e.kind === "mail_mtg"));
   const sm = ev.find((e) => own(e) && ((e.kind === "call" && e.summary && (e.summary.next_action || e.summary.concern)) ||
@@ -8147,14 +8165,16 @@ function detailNext(D) {
       : '<span class="muted small">なし</span>')];
   let h = '<div class="dd-status"><div class="lede" id="dd-attr">' + attr.join(sepA) + "</div>" +
     '<div class="dd-kv">' +
-    kv("最後の接触（MTG・60秒超の電話）", ct
+    kv(zoomIncomplete ? "確認できた最後の接触（MTG・60秒超の電話）" : "最後の接触（MTG・60秒超の電話）", ct
       ? "<b>" + esc(ct.date) + "</b>" + ago(ct.date) + " " + (ct.kind === "mtg" ? "MTG（録画）" : ct.kind === "zoom_mtg" ? "MTG（Zoom 開催記録）" : "電話 " + durText(ct.duration_sec))
       /* 🔴 2026-09-30 検証: 「記録がありません」は、帯・見方の「記録が見つからない」と言い方が違い、MTG・接触が無いと読めた。
          初回契約で MTG をしないことは実務上ない（2026-09-29 藤巻さん）。継続の期間はしていないこともあるので、
          「していない」とも「していた」とも言い切らず、欠ける理由の候補を添える */
+      : zoomIncomplete ? "最新の Zoom 開催記録を取得できず判定できません"
       : '<span class="muted small">この契約の期間に接触の記録が見つかりません（接触していないとは限りません）</span>') +
-    kv("最後の MTG", mt
+    kv(zoomIncomplete ? "確認できた最後の MTG" : "最後の MTG", mt
       ? "<b>" + esc(mt.date) + "</b>" + ago(mt.date) + " " + (mt.kind === "mtg" ? "録画（事実）" : mt.kind === "zoom_mtg" ? "Zoom 開催記録（事実）" : "メール由来（推定）")
+      : zoomIncomplete ? "最新の Zoom 開催記録を取得できず判定できません"
       : '<span class="muted small">この契約の期間に MTG の記録が見つかりません（MTG をしていないとは限りません。' +
         "欠ける理由の候補: MTG 台帳への反映の遅れ・録画なし・録画が取引に紐づいていない）</span>") +
     kv("満了まで", left == null ? DASH : left >= 0 ? "<b>" + num(left) + "日</b>" + exp : "満了日を過ぎています" + exp) +
@@ -8346,6 +8366,9 @@ function autoRefreshText(meta, age) {
 function setFresh(meta) {
   const box = document.getElementById("cs-fresh");
   if (!box) return;
+  const zoomNote = meta && meta.zoom_status === "stale" ? "Zoom 開催記録は前回取得分を表示しています" +
+    (meta.zoom_last_success_at ? "（最終取得 " + esc(meta.zoom_last_success_at) + "）" : "") + "。"
+    : meta && meta.zoom_status === "missing" ? "Zoom 開催記録は未取得です。接触回数・接触率は判定できません。" : "";
   const src = meta && meta.source_as_of;      /* HubSpot から落とした時刻 */
   const srcAge = meta && meta.source_age_days;
   const gen = meta && meta.generated_at;      /* シートを作り直した時刻 */
@@ -8356,7 +8379,7 @@ function setFresh(meta) {
   if (!src && !gen) {
     box.className = "fresh bad";
     box.innerHTML = "<b>このデータがいつのものか分かりません。</b>" +
-      (base ? '　<span class="muted">計算の基準日 ' + esc(base) + "</span>" : "");
+      (base ? '　<span class="muted">計算の基準日 ' + esc(base) + "</span>" : "") + zoomNote;
     return;
   }
 
@@ -8407,7 +8430,7 @@ function setFresh(meta) {
     ? "元データが4日以上前なので、この案内を赤くしています（" +
       (sched ? "予定「" + esc(sched) + "」の更新が入っていません" : "更新が止まっている可能性があります") + "）。"
     : "更新が止まると、この案内が赤くなります（元データが4日以上前）。") + "</span></details>";
-  box.innerHTML = h;
+  box.innerHTML = h + zoomNote;
 }
 
 /* ================================================================ 複数の画面を 1 つにした画面（段A、2026-09-29）
@@ -8441,7 +8464,7 @@ function wireToc() {
 /** more で取った応答（load が _more に付ける）。無い（古いキャッシュ・テストの偽の応答）ときは null */
 const moreOf = (D, k) => (D && D._more && D._more[k]) || null;
 /** more が無いときの節（load は more の失敗で画面ごと失敗にするので、ここに来るのは応答の形が違うときだけ） */
-const missingPart = (name) => '<div class="err">' + esc(name) + " のデータがありません。「読み直す」を押してください。</div>";
+const missingPart = (name) => '<div class="err">' + esc(name) + " のデータは未取得です。「読み直す」を押してください。</div>";
 
 /* ---------------------------------------------------------------- 8 記録と数字の信頼度（09 の 3章 8）
    前の「データ品質」「MTG の品質」「定義と検証」を 1 画面に。🔴 中身は全部残す（どの節も前の描画そのまま）。
@@ -8665,7 +8688,7 @@ function renderOverdue(D) {
 
    ---- 1 つの画面が複数の API を読むとき（more） ----
    { path: 主の API, more: { 名前: API, … } }。load() が全部を並べて取りに行き、主の応答に _more.名前 で付けて render に渡す。
-   どれか 1 つでも失敗したら画面ごと失敗にする（サーバの失敗を空の図にすり替えない、と同じ）。
+   成果画面の補助 API は個別に扱い、取得できなかった節には再取得を案内する。
 
    ---- 各画面の描画（段A の統合 2026-09-29） ----
    顧客は renderCustomer、チームと担当は renderTeam（/api/consulting/team の束）、成果と継続は renderResults
@@ -8970,7 +8993,7 @@ const sortState = (get, set, cols, def) => ({
 });
 const boardState = (k) => ({ kind: "filter", get: () => boardFilter[k] || "", set: (v) => { boardFilter[k] = k === "flag" ? (LEGACY_FLAGS[v] || v) : v; },
                              reset: () => { boardFilter[k] = ""; } });
-const flagState = (get, set) => ({ kind: "ctx", get: () => (get() ? "1" : ""), set: (v) => set(v === "1"), reset: () => set(false) });
+const flagState = (get, set, kind = "ctx") => ({ kind, get: () => (get() ? "1" : ""), set: (v) => set(v === "1"), reset: () => set(false) });
 const BOARD_URL_STATE = {
   c: boardState("consultant"), flag: boardState("flag"), band: boardState("band"), view: boardState("view"),
   expiry: { kind: "filter", get: () => boardFilter.expiry || "",
@@ -9000,6 +9023,7 @@ const URL_STATE = {
        （書き換えるのは人が欄で選んだとき＝wireToday。貼られた「あなたの分」のリンクを開いた人の端末を、他人の担当で上書きしない） */
     c: { kind: "ctx", get: () => todayConsultant, set: (v) => { todayConsultant = v; todayFromUrl = true; },
          reset: () => { todayConsultant = loadTodayConsultant(); todayFromUrl = false; } },
+    flags2: flagState(() => todayFlags2, (b) => { todayFlags2 = b; }, "filter"),
     sort: sortState(() => todaySort["today-tbl"], (s) => { todaySort["today-tbl"] = s; }, TODAY_COLS, { key: "n_flags", asc: false }),
   },
   first: { c: boardState("consultant") },
@@ -9526,51 +9550,53 @@ async function load(refresh, opts) {
     loadCtl = ctl;
     /* 60 秒で打ち切る（M-7）。前は打ち切りが無く、応答が来ないと「読み込み中」のまま何もできなかった */
     const killer = ctl && typeof setTimeout === "function" ? setTimeout(() => ctl.abort(), LOAD_TIMEOUT_MS) : 0;
-    let res, more = null, customerIndexRes = null;
+    let body, partial = false;
     try {
       /* 主と more を並べて取りに行く。🔴 「読み直す」（refresh=1）は主の 1 本だけに付け、more は主が返ってから取る。
          サーバの読み直しは共有キャッシュを全部捨てるので（routes.rs）、more にも付けると同じ読み直しを 2〜3 回重ねて待ちが延び、
          同時に出すと more が読み直す前の古いキャッシュを読む。読み直さないときは同時に出す */
       const opt = { credentials: "same-origin", signal: ctl ? ctl.signal : undefined };
-      const rest = parts.slice(1);
-      if (refresh || !rest.length) {
-        res = await fetch(urlOf(v.path, refresh), opt);
-        if (rest.length) more = await Promise.all(rest.map((p) => fetch(urlOf(p[1], false), opt)));
+      const read = async (url) => {
+        const res = await fetch(url, opt);
+        const data = await readJson(res);
+        if (!res.ok || data.error) throw new Error(data.message || "HTTP " + res.status);
+        return data;
+      };
+      const readMore = () => Promise.all(parts.slice(1).map(async ([key, path]) => {
+        try {
+          return [key, await read(urlOf(path, false))];
+        } catch (e) {
+          if (v.key !== "results") {
+            if (e.loginExpired || e.name === "AbortError") throw e;
+            throw new Error("（" + path + "）" + e.message);
+          }
+          partial = true;
+          return [key, null];
+        }
+      }));
+      const mainRequest = read(urlOf(v.path, refresh));
+      let more;
+      if (refresh) {
+        body = await mainRequest;
+        more = await readMore();
       } else {
-        const all = await Promise.all(parts.map((p) => fetch(urlOf(p[1], false), opt)));
-        res = all[0];
-        more = all.slice(1);
+        [body, more] = await Promise.all([mainRequest, readMore()]);
       }
-      /* 法人指定の共有URL・再読込でも一覧を一度そろえる。条件入力では取得しない。 */
-      if (v.key === "customer" && customerHoujin && (!customerIndex || refresh))
-        customerIndexRes = await fetch("/api/consulting/customer?", opt);
+      if (my !== loadSeq) return;
+      if (more.length) body = Object.assign({}, body, { _more: Object.fromEntries(more) });
+      if (v.key === "customer" && customerHoujin && (!customerIndex || refresh)) {
+        const indexBody = await read("/api/consulting/customer?");
+        if (!Array.isArray(indexBody.index)) throw new Error("顧客の一覧を読み込めませんでした。もう一度読み込んでください。");
+        if (my !== loadSeq) return;
+        customerIndex = indexBody.index;
+      }
     } catch (e) {
-      /* 打ち切り（60 秒か、新しい要求が出た）。新しい要求が出たときは下の loadSeq の確かめで抜ける */
+      if (ctl) ctl.abort();
       if (e && e.name === "AbortError") throw new Error("60 秒待っても応答がありませんでした。サーバが混んでいるか、HubSpot のシートの読み直しに時間がかかっています。");
       throw e;
     } finally { if (killer) clearTimeout(killer); if (loadCtl === ctl) loadCtl = null; }
-    let body = await readJson(res);
-    if (customerIndexRes) {
-      const indexBody = await readJson(customerIndexRes);
-      if (!customerIndexRes.ok || indexBody.error || !Array.isArray(indexBody.index)) throw new Error("顧客の一覧を読み込めませんでした。もう一度読み込んでください。");
-      if (my !== loadSeq) return;
-      customerIndex = indexBody.index;
-    }
-    if (my !== loadSeq) return;   /* 後から別の画面を頼んでいる。古い応答は描かない */
-    /* サーバは失敗を空配列にすり替えない。error が立っていれば中身を出す */
-    if (!res.ok || body.error) throw new Error(body.message || "HTTP " + res.status);
-    if (more) {
-      /* more のどれかが失敗したら画面ごと失敗にする（空の節にすり替えない）。どの API かを文に書く */
-      const got = {};
-      for (let i = 0; i < more.length; i++) {
-        const b = await readJson(more[i]);
-        if (my !== loadSeq) return;
-        if (!more[i].ok || b.error) throw new Error("（" + parts[i + 1][1] + "）" + (b.message || "HTTP " + more[i].status));
-        got[parts[i + 1][0]] = b;
-      }
-      body = Object.assign({}, body, { _more: got });
-    }
-    pageCache[cacheKey] = { body: body, at: Date.now() };
+    if (partial) delete pageCache[cacheKey];
+    else pageCache[cacheKey] = { body: body, at: Date.now() };
     show(body, false);
   } catch (e) {
     if (my !== loadSeq) return;   /* 古い要求の失敗で、いまの画面を消さない */

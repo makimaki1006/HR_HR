@@ -26,44 +26,83 @@ pub async fn tab_company(State(_state): State<Arc<AppState>>, _session: Session)
     Html(render::render_search_page())
 }
 
+/// HTMX は通常 5xx の本文を差し込まない。画面には再試行可能なパーシャルを返す。
+fn read_failure(headers: &HeaderMap, message: &str, retry_url: &str) -> Response {
+    let status = if headers.get("hx-request").and_then(|v| v.to_str().ok()) == Some("true") {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let html = format!(
+        r#"<div role="alert" class="stat-card"><p>{message}</p><a class="text-blue-400 underline"
+        href="{retry_url}" hx-get="{retry_url}" hx-target="closest [role='alert']" hx-swap="outerHTML">再試行</a></div>"#
+    );
+    (
+        status,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::VARY, "HX-Request"),
+        ],
+        Html(html),
+    )
+        .into_response()
+}
+
 /// API: 企業名タイプアヘッド検索
 pub async fn company_search(
     State(state): State<Arc<AppState>>,
     _session: Session,
+    headers: HeaderMap,
     Query(params): Query<SearchQuery>,
-) -> Html<String> {
+) -> Response {
     let query = params.q.trim().to_string();
-    if query.len() < 2 {
-        return Html(
-            r#"<p class="text-slate-500 text-sm py-2">2文字以上入力してください</p>"#.to_string(),
-        );
+    if !fetch::valid_search_query(&query) {
+        return Html(r#"<p class="text-slate-500 text-sm py-2">2文字以上入力してください</p>"#)
+            .into_response();
     }
-
-    let sn_db = match &state.salesnow_db {
-        Some(t) => t.clone(),
-        None => {
-            return Html(
-                r#"<p class="text-slate-500 text-sm py-2">企業データベース未接続</p>"#.to_string(),
-            );
-        }
+    let retry = format!("/api/company/search?q={}", urlencoding::encode(&query));
+    let Some(sn_db) = state.salesnow_db.clone() else {
+        return read_failure(&headers, "企業データベース未接続です。", &retry);
     };
+    match fetch::read(move || fetch::search_companies(&sn_db, &query)).await {
+        Ok(results) => Html(render::render_search_results(&results)).into_response(),
+        Err(()) => read_failure(
+            &headers,
+            "企業データベースから検索結果を取得できませんでした。",
+            &retry,
+        ),
+    }
+}
 
-    let results = tokio::task::spawn_blocking(move || fetch::search_companies(&sn_db, &query))
+/// プロフィールと印刷レポートは同じ企業基本情報を必要とする。
+async fn company_context(
+    state: &AppState,
+    corp: String,
+) -> Result<Option<fetch::CompanyContext>, &'static str> {
+    let sn_db = state
+        .salesnow_db
+        .clone()
+        .ok_or("企業データベース未接続です。")?;
+    let db = state
+        .hw_db
+        .clone()
+        .ok_or("求人データベースが読み込まれていません。")?;
+    let ext_db = state.turso_db.clone();
+    fetch::read(move || fetch::build_company_context(&sn_db, ext_db.as_ref(), &db, &corp))
         .await
-        .unwrap_or_default();
-
-    Html(render::render_search_results(&results))
+        .map_err(|()| "企業データベースからプロフィールを取得できませんでした。")
 }
 
 /// API: 企業プロフィール（HTMXパーシャル）
 /// キャッシュ: build_company_context は 15+ 個の Turso/SQLite クエリを直列実行するため
 /// 初回生成に 30〜100秒かかるケースがある。同じ corporate_number への再アクセスは
-/// 高速化のため生成済み HTML を AppCache に 15分 TTL で保持する。
+/// 高速化のため生成済み HTML を AppCache の TTL まで保持する。
 pub async fn company_profile(
     State(state): State<Arc<AppState>>,
     session: Session,
+    headers: HeaderMap,
     Path(corporate_number): Path<String>,
-) -> Html<String> {
+) -> Response {
     // 監査: 企業プロフィール閲覧を記録
     crate::audit::record_event(
         &state.audit,
@@ -78,84 +117,43 @@ pub async fn company_profile(
     let cache_key = format!("company_profile_html_{}", corporate_number);
     if let Some(cached) = state.cache.get(&cache_key) {
         if let Some(s) = cached.as_str() {
-            return Html(s.to_string());
+            return Html(s.to_string()).into_response();
         }
     }
 
-    let sn_db = match &state.salesnow_db {
-        Some(t) => t.clone(),
-        None => {
-            return Html(r#"<p class="text-red-400">企業データベース未接続</p>"#.to_string());
+    match company_context(&state, corporate_number.clone()).await {
+        Ok(Some(ctx)) => {
+            let html = render::render_company_profile(&ctx);
+            state.cache.set(cache_key, serde_json::Value::String(html.clone()));
+            Html(html).into_response()
         }
-    };
-
-    let db = match &state.hw_db {
-        Some(db) => db.clone(),
-        None => {
-            return Html(
-                r#"<p class="text-red-400">求人データベースが読み込まれていません</p>"#.to_string(),
-            );
-        }
-    };
-
-    let ext_db = state.turso_db.clone();
-    let corp = corporate_number.clone();
-    let ctx = tokio::task::spawn_blocking(move || {
-        fetch::build_company_context(&sn_db, ext_db.as_ref(), &db, &corp)
-    })
-    .await
-    .unwrap_or(None);
-
-    let html = match ctx {
-        Some(ctx) => render::render_company_profile(&ctx),
-        None => format!(
+        Ok(None) => Html(format!(
             r#"<div class="stat-card"><p class="text-slate-400 text-center py-8">企業が見つかりません: {}</p></div>"#,
             crate::handlers::helpers::escape_html(&corporate_number)
-        ),
-    };
-    state
-        .cache
-        .set(cache_key, serde_json::Value::String(html.clone()));
-    Html(html)
+        )).into_response(),
+        Err(message) => read_failure(&headers, message, &format!("/api/company/profile/{}", urlencoding::encode(&corporate_number))),
+    }
 }
 
 /// レポート: 印刷用フルHTML
 pub async fn company_report(
     State(state): State<Arc<AppState>>,
     _session: Session,
+    headers: HeaderMap,
     Path(corporate_number): Path<String>,
-) -> Html<String> {
-    let sn_db = match &state.salesnow_db {
-        Some(t) => t.clone(),
-        None => {
-            return Html("<html><body><h1>企業データベース未接続</h1></body></html>".to_string());
-        }
-    };
-
-    let db = match &state.hw_db {
-        Some(db) => db.clone(),
-        None => {
-            return Html(
-                "<html><body><h1>求人データベースが読み込まれていません</h1></body></html>"
-                    .to_string(),
-            );
-        }
-    };
-
-    let ext_db = state.turso_db.clone();
-    let corp = corporate_number.clone();
-    let ctx = tokio::task::spawn_blocking(move || {
-        fetch::build_company_context(&sn_db, ext_db.as_ref(), &db, &corp)
-    })
-    .await
-    .unwrap_or(None);
-
-    match ctx {
-        Some(ctx) => Html(render::render_company_report(&ctx)),
-        None => Html(format!(
+) -> Response {
+    match company_context(&state, corporate_number.clone()).await {
+        Ok(Some(ctx)) => Html(render::render_company_report(&ctx)).into_response(),
+        Ok(None) => Html(format!(
             "<html><body><h1>企業が見つかりません: {}</h1></body></html>",
             crate::handlers::helpers::escape_html(&corporate_number)
-        )),
+        ))
+        .into_response(),
+        Err(message) => read_failure(
+            &headers,
+            message,
+            &format!("/report/company/{}", urlencoding::encode(&corporate_number)),
+        ),
     }
 }
 
@@ -201,12 +199,9 @@ pub async fn bulk_csv(
         }
     };
 
-    let corp_list_clone = corp_list.clone();
-    let rows = tokio::task::spawn_blocking(move || {
+    let rows = fetch::read(move || {
         // IN句生成: ?1, ?2, ... （パラメータ化で安全）
-        let placeholders: Vec<String> = (1..=corp_list_clone.len())
-            .map(|i| format!("?{i}"))
-            .collect();
+        let placeholders: Vec<String> = (1..=corp_list.len()).map(|i| format!("?{i}")).collect();
         let sql = format!(
             "SELECT corporate_number, company_name, prefecture, address, \
              sn_industry, employee_count, employee_delta_1y, employee_delta_3m, \
@@ -215,16 +210,28 @@ pub async fn bulk_csv(
              FROM v2_salesnow_companies WHERE corporate_number IN ({})",
             placeholders.join(",")
         );
-        let params: Vec<Box<dyn crate::db::turso_http::ToSqlTurso>> = corp_list_clone
+        let params: Vec<Box<dyn crate::db::turso_http::ToSqlTurso>> = corp_list
             .iter()
             .map(|s| Box::new(s.clone()) as Box<dyn crate::db::turso_http::ToSqlTurso>)
             .collect();
         let param_refs: Vec<&dyn crate::db::turso_http::ToSqlTurso> =
             params.iter().map(|p| p.as_ref()).collect();
-        sn_db.query(&sql, &param_refs).unwrap_or_default()
+        sn_db.query(&sql, &param_refs)
     })
-    .await
-    .unwrap_or_default();
+    .await;
+    let rows = match rows {
+        Ok(rows) if rows.is_empty() => {
+            return (StatusCode::NOT_FOUND, "選択した企業が見つかりません。").into_response()
+        }
+        Ok(rows) => rows,
+        Err(()) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "企業データベースからCSVのデータを取得できませんでした。",
+            )
+                .into_response()
+        }
+    };
 
     // UTF-8 BOM 付きCSV（Excel互換）
     use crate::handlers::helpers::{get_f64, get_i64, get_str};

@@ -651,12 +651,31 @@ fn build_survey_extension_data(
     }
 }
 
-/// 分析実行（予備エンドポイント）
+/// アップロード時に保存した集計から媒体分析の画面を再表示する。
 pub async fn analyze_survey(
-    State(_state): State<Arc<AppState>>,
-    _session: Session,
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<IntegrateQuery>,
 ) -> Html<String> {
-    Html(r#"<p class="text-slate-400 text-sm">CSVをアップロードしてください</p>"#.to_string())
+    let Some(id) = query.session_id.filter(|id| !id.is_empty()) else {
+        return Html(
+            r#"<p class="text-slate-400 text-sm">CSVをアップロードしてください</p>"#.into(),
+        );
+    };
+    let (Some(aggregation), Some(seeker)) = (
+        state.cache.get(&format!("survey_agg_{id}")),
+        state.cache.get(&format!("survey_seeker_{id}")),
+    ) else {
+        return Html("<p>集計の保持期限が切れました。CSVを再アップロードしてください。</p>".into());
+    };
+    match (
+        serde_json::from_value(aggregation),
+        serde_json::from_value(seeker),
+    ) {
+        (Ok(aggregation), Ok(seeker)) => Html(render_analysis_result(&aggregation, &seeker, &id)),
+        _ => Html(
+            "<p>保存した集計を読み込めませんでした。CSVを再アップロードしてください。</p>".into(),
+        ),
+    }
 }
 
 /// レポートJSON API — アップロード済みCSVの集計結果を返す。

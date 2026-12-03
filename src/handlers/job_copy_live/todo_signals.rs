@@ -5,8 +5,8 @@ use chrono::NaiveDate;
 
 // ユーザー決定 2026-10-16。判定に使う閾値の正本。
 pub(super) const EXPIRATION_DAYS: i64 = 60;
-/// 接触が空いている: 最後の接触からこの日数を**超えた**とき（31日以上）。危ない案件の名札
-/// 「接触が30日以上空いている」（`cs_dashboard::routes`、`days_since > 30`）と同じ境目にする。
+/// 接触が空いている: 最後の接触からこの日数以上（30日以上）。危ない案件の名札
+/// 「接触が30日以上空いている」（`cs_dashboard::routes`、`days_since >= 30`）と同じ境目にする。
 pub(super) const CONTACT_GAP_DAYS: i64 = 30;
 /// 接触の記録が無いと言うのは、契約開始からこの日数が過ぎてから（立ち上がり直後は言わない）。
 const NO_CONTACT_START_DAYS: i64 = 30;
@@ -190,7 +190,7 @@ pub(super) fn reasons(
         .and_then(date)
         .map(|d| (today - d).num_days());
     match contact {
-        Contact::Last(Some(last)) if (today - last).num_days() > CONTACT_GAP_DAYS => add(
+        Contact::Last(Some(last)) if (today - last).num_days() >= CONTACT_GAP_DAYS => add(
             "contact",
             format!("最後の接触から {} 日", (today - last).num_days()),
         ),
@@ -696,10 +696,10 @@ mod tests {
                 has
             );
         }
-        // 今日は 10/16。危ない案件と同じく 30 日を超えたら（31 日から）印。
+        // 今日は 10/16。危ない案件と同じく 30 日ちょうどから印。
         for (contact, has) in [
             ("2026-09-15", true),
-            ("2026-09-16", false),
+            ("2026-09-16", true),
             ("2026-10-16", false),
             ("2026-10-17", false),
         ] {

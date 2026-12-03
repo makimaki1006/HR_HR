@@ -16,7 +16,8 @@
 //! | GET /api/regional/occupation             | 職業別就業者 (国勢調査)           |
 
 use axum::extract::{Query, State};
-use axum::response::Html;
+use axum::http::StatusCode;
+use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
 use std::sync::Arc;
 use tower_sessions::Session;
@@ -46,15 +47,27 @@ pub async fn tab_regional_analysis(
     State(state): State<Arc<AppState>>,
     _session: Session,
 ) -> Html<String> {
-    // 都道府県一覧 (municipality_code_master ベース)
-    let prefs = fetch_prefectures(&state);
+    let result = tokio::task::spawn_blocking(move || fetch_prefectures(&state)).await;
+    let (prefs, notice) = match result {
+        Ok(Ok(prefs)) if prefs.is_empty() => (prefs, "登録されている都道府県はありません。"),
+        Ok(Ok(prefs)) => (prefs, ""),
+        err => {
+            tracing::warn!("地域分析 都道府県一覧の取得失敗: {err:?}");
+            (
+                vec![],
+                r##"<span role="alert">地域データベースから都道府県一覧を取得できませんでした。</span>
+                <a class="text-blue-400 underline" href="/?tab=/tab/regional_analysis">再試行</a>"##,
+            )
+        }
+    };
     let pref_options: String = prefs
         .iter()
         .map(|p| format!(r#"<option value="{v}">{v}</option>"#, v = escape_html(p)))
         .collect();
 
     let html = include_str!("../../../templates/tabs/regional_analysis.html")
-        .replace("{{PREF_OPTIONS}}", &pref_options);
+        .replace("{{PREF_OPTIONS}}", &pref_options)
+        .replace("{{PREF_NOTICE}}", notice);
     Html(html)
 }
 
@@ -81,12 +94,26 @@ pub async fn regional_municipalities(
     State(state): State<Arc<AppState>>,
     _session: Session,
     Query(params): Query<RegionalParams>,
-) -> Html<String> {
+) -> Response {
     let pref = params.prefecture.unwrap_or_default();
     if pref.is_empty() {
-        return Html(r#"<option value="">全て</option>"#.to_string());
+        return Html(r#"<option value="">全て</option>"#).into_response();
     }
-    let munis = fetch_municipalities(&state, &pref);
+    let munis = match tokio::task::spawn_blocking(move || fetch_municipalities(&state, &pref)).await
+    {
+        Ok(Ok(munis)) if munis.is_empty() => {
+            return Html(r#"<option value="">全て（登録市区町村なし）</option>"#).into_response()
+        }
+        Ok(Ok(munis)) => munis,
+        err => {
+            tracing::warn!("地域分析 市区町村一覧の取得失敗: {err:?}");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "地域データベースから市区町村一覧を取得できませんでした。",
+            )
+                .into_response();
+        }
+    };
     let mut html = String::from(r#"<option value="">全て</option>"#);
     for m in &munis {
         html.push_str(&format!(
@@ -94,7 +121,7 @@ pub async fn regional_municipalities(
             v = escape_html(m)
         ));
     }
-    Html(html)
+    Html(html).into_response()
 }
 
 /// 都道府県未選択時の共通レスポンス。
