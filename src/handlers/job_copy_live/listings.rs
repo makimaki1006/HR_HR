@@ -1,5 +1,6 @@
 //! Complete in-memory index: deal associations and structured comparison summaries.
-//! Bodies/history are transient; applicant properties are never read or stored.
+//! Bodies and version histories are transient. The index keeps application record IDs and
+//! dates. It discards applicant identity fields after checking for repeat applications.
 use super::listing_retry::IndexReader;
 use super::*;
 use axum::extract::Path as AxumPath;
@@ -300,6 +301,9 @@ struct Listing {
     body_summary: Option<Summary>,
     #[serde(skip)]
     indexed_application_count: Option<usize>,
+    /// In-memory only. The snapshot retains the count, without applicant identifiers.
+    #[serde(skip)]
+    applications: Option<Arc<super::deal_summary::Applications>>,
     /// 週ごとの実績の要約（ホーム用）。週ごとの JSON そのものは索引に残さない。
     #[serde(skip)]
     perf: Option<home::PerfDigest>,
@@ -377,6 +381,7 @@ fn listing(record: &Record) -> Option<Listing> {
         summary: summary(record, media),
         body_summary: None,
         indexed_application_count: None,
+        applications: None,
         perf: home::PerfDigest::from_record(record, media),
         draft_status: record
             .value("jobgen_draft_status")
@@ -744,7 +749,7 @@ async fn build_index(
     titles: Vec<String>,
     pause: Duration,
     range_count: usize,
-) -> Result<Index, ReadError> {
+) -> Result<(Index, BTreeMap<String, Vec<String>>), ReadError> {
     let started = std::time::Instant::now();
     let reader = IndexReader::new(&service.hs.background());
     // Pin the last complete (possibly restored) generation throughout this build.
@@ -768,6 +773,7 @@ async fn build_index(
     }
     let mut ids = BTreeSet::new();
     let mut records = Vec::new();
+    let mut application_links = BTreeMap::new();
     let mut counted = 0;
     let mut mapping = BTreeMap::new();
     while let Some(result) = tasks.join_next().await {
@@ -781,9 +787,17 @@ async fn build_index(
         mapping.extend(index_associations(&reader, &listing_ids, "deals").await?);
         for group in rows.chunks_mut(4000) {
             let ids: Vec<_> = group.iter().map(|r| r.id.clone()).collect();
-            let counts = index_associations(&reader, &ids, "0-421").await?;
+            let mut links = index_associations(&reader, &ids, "0-421").await?;
             for row in group {
-                row.indexed_application_count = counts.get(&row.id).map(Vec::len);
+                let ids = links
+                    .remove(&row.id)
+                    .ok_or_else(|| fail("hubspot_partial_read"))?;
+                row.indexed_application_count = Some(ids.len());
+                if ids.is_empty() {
+                    row.applications = Some(Arc::default());
+                } else {
+                    application_links.insert(row.id.clone(), ids);
+                }
             }
         }
         tracing::info!(
@@ -881,12 +895,15 @@ async fn build_index(
         })
         .collect();
     records.shrink_to_fit();
-    Ok(Index {
-        records,
-        titles,
-        built_at: chrono::Utc::now().to_rfc3339(),
-        deals,
-    })
+    Ok((
+        Index {
+            records,
+            titles,
+            built_at: chrono::Utc::now().to_rfc3339(),
+            deals,
+        },
+        application_links,
+    ))
 }
 pub(super) async fn refresh(
     cache: &Cache,
@@ -905,14 +922,39 @@ pub(super) async fn refresh(
         state.read_count = 0;
     }
     let result = build_index(cache, service, titles, pause, INDEX_RANGE_COUNT).await;
-    let mut state = cache.state.write().await;
-    state.refreshing = false;
-    state.refresh_failed = result.is_err();
     match result {
-        Ok(mut index) => {
-            // 求人の差し替えを先に当て、その後で案の状態を当てる (差し替えた行にも案の状態が乗るように)。
+        Ok((index, links)) => {
+            // On cold start make the listings usable before the application date batches finish.
+            // A later refresh serves the last generation until both reads finish.
+            let mut generation = Arc::new(index);
+            if !links.is_empty() {
+                let mut state = cache.state.write().await;
+                if state.snapshot.is_none() {
+                    state.snapshot = Some(generation.clone());
+                }
+            }
+            let reader = IndexReader::new(&service.hs.background());
+            let mut dates = super::deal_summary::index_dates(&reader, links).await;
+            let mut state = cache.state.write().await;
+            // Use the live copy on cold start so edits made during the date reads survive.
+            if state
+                .snapshot
+                .as_ref()
+                .is_some_and(|index| index.built_at == generation.built_at)
+            {
+                generation = state
+                    .snapshot
+                    .take()
+                    .expect("current cold-start generation");
+            }
+            let index = Arc::make_mut(&mut generation);
+            for row in &mut index.records {
+                if let Some(applications) = dates.remove(&row.id) {
+                    row.applications = Some(applications);
+                }
+            }
             for (id, update) in std::mem::take(&mut state.listing_updates) {
-                upsert::apply(&mut index, &id, &update);
+                upsert::apply(index, &id, &update);
             }
             for row in &mut index.records {
                 if let Some(status) = state.draft_updates.get(&row.id) {
@@ -920,18 +962,21 @@ pub(super) async fn refresh(
                 }
             }
             state.draft_updates.clear();
-            let index = Arc::new(index);
             tracing::info!(
                 count = index.records.len(),
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "job-copy index build"
             );
-            state.snapshot = Some(index);
+            state.snapshot = Some(generation);
+            state.refreshing = false;
+            state.refresh_failed = false;
             state.consecutive_failures = 0;
             state.estimated_total = Some(state.read_count);
             Ok(())
         }
         Err(error) => {
+            let mut state = cache.state.write().await;
+            state.refreshing = false;
             tracing::warn!(
                 count = state.read_count,
                 elapsed_ms = started.elapsed().as_millis() as u64,
@@ -976,6 +1021,54 @@ async fn skip_startup_build(cache: &Cache, hs: crate::hubspot::HubSpotClient) ->
     home::prefetch(&home_service, &index.0).await;
     Some(index.1)
 }
+/// The persisted listing index excludes applicant identifiers. After restoring a recent
+/// generation, fill just its nonempty application series, without re-reading the listings.
+async fn restore_application_dates(cache: &Cache, hs: &crate::hubspot::HubSpotClient) {
+    let Some(index) = cache.state.read().await.snapshot.clone() else {
+        return;
+    };
+    let ids: Vec<_> = index
+        .records
+        .iter()
+        .filter(|row| {
+            row.applications.is_none() && row.indexed_application_count.is_some_and(|n| n > 0)
+        })
+        .map(|r| r.id.clone())
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let reader = IndexReader::new(hs);
+    let mut dates = BTreeMap::new();
+    for chunk in ids.chunks(1000) {
+        let links = match index_associations(&reader, chunk, "0-421").await {
+            Ok(links) => links,
+            Err(error) => {
+                tracing::warn!(
+                    code = error.1,
+                    "job-copy restored application links unavailable"
+                );
+                break;
+            }
+        };
+        dates.extend(super::deal_summary::index_dates(&reader, links).await);
+    }
+    let mut state = cache.state.write().await;
+    if let Some(current) = state
+        .snapshot
+        .as_mut()
+        .filter(|s| s.built_at == index.built_at)
+    {
+        // A listing upsert can complete while the date batches are in flight.
+        drop(index);
+        for row in &mut Arc::make_mut(current).records {
+            if row.applications.is_none() {
+                row.applications = dates.remove(&row.id);
+            }
+        }
+    }
+}
+
 /// Runs at startup (unless the saved copy is recent) and every six hours, even when no one opens the screen.
 /// The worker holds only a Weak cache so dropping the router/service cancels it.
 pub(super) fn start_worker(
@@ -1009,7 +1102,11 @@ pub(super) fn start_worker(
         // 順番を待つのは作り直し (と保存) だけ。控えが新しく作り直さないときは待たない。
         let mut turn = match restored_wait {
             Some(wait) => {
-                tokio::time::sleep(wait).await;
+                let next_build = tokio::time::Instant::now() + wait;
+                if let Some(cache) = weak.upgrade() {
+                    restore_application_dates(&cache, &hs).await;
+                }
+                tokio::time::sleep_until(next_build).await;
                 None
             }
             None => crate::startup_queue::turn("job_copy.index_build").await,
@@ -1117,9 +1214,10 @@ fn matches_except_state(row: &Listing, query: &ListingsQuery) -> bool {
         })
         && query.publication.as_ref().is_none_or(|v| {
             if v == "unknown" {
-                row.publication_status
-                    .as_deref()
-                    .is_none_or(|status| status == "不明")
+                !matches!(
+                    row.publication_status.as_deref(),
+                    Some("掲載中" | "掲載終了" | "掲載前")
+                )
             } else {
                 Some(v) == row.publication_status.as_ref()
             }
@@ -1553,7 +1651,7 @@ pub(super) async fn read(
         [(header::CACHE_CONTROL, "private, no-store")],
         Json(json!({
             "publication_statuses": index.records.iter().filter_map(|r| r.publication_status.clone()).collect::<BTreeSet<_>>(),
-            "status":"ready", "listings":rows, "total":total, "index_built_at":index.built_at,
+            "status":"ready", "listings":rows, "total":total, "index_built_at":index.built_at, "applications_as_of":index.as_of(owner_todo::today(chrono::Utc::now())),
             "offset":query.offset, "next_offset":next_offset, "titles":index.titles,
             "publication_counts": publication_counts,
             "indeed_title_counts":{"set":counts.0,"none":counts.1,"unset":counts.2},
@@ -1619,10 +1717,9 @@ pub(super) async fn read_application_dates(
                 .flatten()
         }
     };
-    Ok((
-        [(header::CACHE_CONTROL, "private, no-store")],
-        Json(application_dates_body(&id, &rows, labels.as_ref())),
-    ))
+    let mut body = application_dates_body(&id, &rows, labels.as_ref());
+    body["applications_as_of"] = json!(applications_as_of(service).await);
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(body)))
 }
 /// 求人の応募の日別・応募者構成・応募の理由の応答。`rows` は同じ人の 2 件目以降を除いた応募。
 /// 同じ人の見分けに読んだ氏名・電話・メール・生年月日は応答に入れない。
@@ -2300,6 +2397,7 @@ mod publication_count_tests {
             summary: Summary::default(),
             body_summary: None,
             indexed_application_count: None,
+            applications: None,
             perf: None,
         }
     }
@@ -2328,6 +2426,7 @@ mod publication_count_tests {
                 r.prefecture = Some("大分県".into());
                 r.indexed_application_count = Some(1000 - id as usize);
                 r.perf = Some(home::PerfDigest {
+                    costs: vec![],
                     latest_end: today,
                     comparison_recent: Some(home::ComparisonRecent {
                         period_start: today - chrono::Duration::days(27),
@@ -2782,6 +2881,7 @@ mod tests {
             let mut row = listing(&record).unwrap();
             row.indexed_application_count = Some(total);
             row.perf = recent.map(|apps| home::PerfDigest {
+                costs: vec![],
                 latest_end: today,
                 comparison_recent: Some(home::ComparisonRecent {
                     period_start: today - chrono::Duration::days(27),
@@ -3403,6 +3503,13 @@ mod tests {
                     let errors: Vec<Value> = empty.chunks(50).map(|ids| json!({"status":"error","category":"OBJECT_NOT_FOUND","subCategory":"crm.associations.NO_ASSOCIATIONS_FOUND","context":{"fromObjectId":ids,"fromObjectType":["listing"],"toObjectType":["deal"]}})).collect();
                     return Json(json!({"status":"COMPLETE","results":results,"errors":errors})).into_response();
                 }
+                if path == "/crm/v3/objects/0-421/batch/read" {
+                    calls.lock().unwrap().push(path);
+                    let bytes = axum::body::to_bytes(req.into_body(), 4096).await.unwrap();
+                    let input: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(input["inputs"],json!([{"id":"7001"},{"id":"7002"}]));
+                    return Json(json!({"results":[{"id":"7001","properties":{}},{"id":"7002","properties":{"yingmuri":"2026-10-03"}}]})).into_response();
+                }
                 if path == "/crm/v3/objects/0-420/batch/read" {
                     let bytes = axum::body::to_bytes(req.into_body(), 100000).await.unwrap();
                     let input: Value = serde_json::from_slice(&bytes).unwrap();
@@ -3484,7 +3591,11 @@ mod tests {
             .records
             .iter()
             .all(|row| row.publication_status.as_deref() == Some("掲載中")));
-        assert_eq!(seen.lock().unwrap().len(), 27);
+        assert_eq!(seen.lock().unwrap().len(), 28);
+        assert!(old
+            .records
+            .iter()
+            .all(|row| row.applications.as_ref().unwrap().len() == 2));
         assert_eq!(
             old.records.iter().find(|r| r.id == "1").unwrap().deal_ids,
             vec!["901", "902"]
@@ -3831,4 +3942,51 @@ fn application_totals(records: &[Listing]) -> BTreeMap<String, (i64, i64)> {
         }
     }
     totals
+}
+
+/// The JST cutoff is shared with the board and home, even when a detail re-reads
+/// applicant properties after midnight. fetched_at is still the actual read timestamp.
+pub(super) async fn applications_as_of(service: &JobReadService) -> chrono::NaiveDate {
+    let now = owner_todo::today(chrono::Utc::now());
+    service
+        .listing_index
+        .state
+        .read()
+        .await
+        .snapshot
+        .as_ref()
+        .map_or(now, |i| i.as_of(now))
+}
+
+impl Index {
+    fn as_of(&self, fallback: chrono::NaiveDate) -> chrono::NaiveDate {
+        super::deal_summary::jst_day(&self.built_at)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(fallback)
+    }
+}
+
+pub(super) async fn cached_applications(
+    service: &JobReadService,
+    ids: &[String],
+) -> Option<(
+    super::deal_summary::ListingApplications,
+    String,
+    chrono::NaiveDate,
+)> {
+    let index = service.listing_index.state.read().await.snapshot.clone()?;
+    let wanted = ids.iter().collect::<BTreeSet<_>>();
+    let selected: super::deal_summary::ListingApplications = index
+        .records
+        .iter()
+        .filter(|r| wanted.contains(&r.id))
+        .map(|r| Some((r.id.clone(), r.applications.clone()?)))
+        .collect::<Option<_>>()?;
+    (selected.len() == ids.len()).then(|| {
+        (
+            selected,
+            index.built_at.clone(),
+            index.as_of(owner_todo::today(chrono::Utc::now())),
+        )
+    })
 }

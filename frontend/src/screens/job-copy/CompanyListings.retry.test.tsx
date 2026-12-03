@@ -31,6 +31,7 @@ it('応募・課金が読めなかったら「読み込み中」で止まらず�
   expect(screen.queryByText('応募・課金を読み込んでいます…')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'もう一度読み込む' }));
   await waitFor(() => { expect(screen.getByText('0 → 4 件')).toBeTruthy(); });
+  expect(screen.getByRole('group', { name: '事業所の合計' }).textContent).toContain('4件（前の4週 0件）');
   expect(load).toHaveBeenCalledTimes(2);
   expect(screen.queryByRole('alert')).toBeNull();
 });

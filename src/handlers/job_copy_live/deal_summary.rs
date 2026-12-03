@@ -23,6 +23,172 @@ use tower_sessions::Session;
 
 const MAX_LISTINGS: usize = 30;
 
+/// Applicant IDs stay in process memory. Only aggregated dates and counts leave Rust.
+pub(super) type Applications = BTreeMap<String, Option<(NaiveDate, bool)>>;
+pub(super) type ListingApplications = BTreeMap<String, Arc<Applications>>;
+
+fn application_properties() -> Vec<&'static str> {
+    DATE_PROPERTIES
+        .into_iter()
+        .chain(IDENTITY_PROPERTIES)
+        .collect()
+}
+
+/// Apply the same per-listing repeat-applicant rule as the listing detail, then drop
+/// all identity properties. Different listings only share an application by its record ID.
+fn application_series(rows: Vec<Record>) -> Arc<Applications> {
+    let repeats = if rows.len() > 1 {
+        repeat_applications(&rows)
+    } else {
+        BTreeSet::new()
+    };
+    Arc::new(
+        rows.into_iter()
+            .filter(|row| !repeats.contains(&row.id))
+            .map(|row| {
+                let day = row
+                    .application_day()
+                    .and_then(|(date, fallback)| Some((date.parse().ok()?, fallback)));
+                (row.id, day)
+            })
+            .collect(),
+    )
+}
+
+/// An omitted object invalidates its listing. A returned object without a date is undated.
+fn by_listing(
+    links: BTreeMap<String, Vec<String>>,
+    records: &BTreeMap<String, Record>,
+) -> ListingApplications {
+    links
+        .into_iter()
+        .filter_map(|(listing, ids)| {
+            let rows = ids
+                .iter()
+                .map(|id| records.get(id).cloned())
+                .collect::<Option<Vec<_>>>()?;
+            Some((listing, application_series(rows)))
+        })
+        .collect()
+}
+
+fn unique_ids(links: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+    links
+        .values()
+        .flatten()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+async fn read_dates(
+    service: &super::JobReadService,
+    links: BTreeMap<String, Vec<String>>,
+) -> Result<ListingApplications, ReadError> {
+    let rows = service
+        .batch("0-421", &unique_ids(&links), &application_properties())
+        .await?;
+    let records = rows.into_iter().map(|row| (row.id.clone(), row)).collect();
+    Ok(by_listing(links, &records))
+}
+
+/// Batch all distinct IDs once at background priority. A rejected batch leaves related
+/// listings unavailable. Stop issuing calls after an upstream failure.
+pub(super) async fn index_dates(
+    reader: &super::listing_retry::IndexReader,
+    links: BTreeMap<String, Vec<String>>,
+) -> ListingApplications {
+    let mut owners = BTreeMap::<&str, Vec<&str>>::new();
+    let mut ordered = Vec::new();
+    let mut series = ListingApplications::new();
+    for (listing, ids) in &links {
+        if ids.is_empty() {
+            series.insert(listing.clone(), Arc::default());
+        }
+        for id in ids {
+            let listings = owners.entry(id).or_default();
+            if listings.is_empty() {
+                ordered.push(id.clone());
+            }
+            listings.push(listing);
+        }
+    }
+    // Read in listing order so a completed listing releases all of its applicant properties.
+    // Shared records are fetched once even when many listings reference them.
+    let mut pending = BTreeMap::<&str, Vec<Record>>::new();
+    let properties = application_properties();
+    for chunk in ordered.chunks(100) {
+        let body = json!({"properties":properties,"inputs":chunk.iter().map(|id|json!({"id":id})).collect::<Vec<_>>()});
+        let read = reader
+            .read(
+                "/crm/v3/objects/0-421/batch/read",
+                &[],
+                Some(&body),
+                &super::listing_retry::DELAYS,
+            )
+            .await
+            .and_then(|data| super::batch_records(&data, chunk));
+        let rows = match read {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(
+                    code = error.1,
+                    "job-copy index application dates unavailable"
+                );
+                break;
+            }
+        };
+        for row in rows {
+            for &listing in &owners[row.id.as_str()] {
+                let pending_rows = pending.entry(listing).or_default();
+                pending_rows.push(row.clone());
+                if pending_rows.len() == links[listing].len() {
+                    let completed = pending
+                        .remove(listing)
+                        .expect("completed application series");
+                    series.insert(listing.to_owned(), application_series(completed));
+                }
+            }
+        }
+    }
+    series
+}
+
+#[derive(Debug, PartialEq, Default, Clone, Copy)]
+pub(super) struct WindowCounts {
+    pub(super) previous: i64,
+    pub(super) recent: i64,
+    pub(super) missing_date: usize,
+}
+
+pub(super) fn window_counts<'a>(
+    records: impl IntoIterator<Item = Option<&'a Applications>>,
+    as_of: NaiveDate,
+) -> Option<WindowCounts> {
+    let mut seen = BTreeSet::new();
+    let mut counts = WindowCounts::default();
+    for record in records {
+        for (id, day) in record? {
+            if !seen.insert(id) {
+                continue;
+            }
+            match day.map(|(day, _)| (as_of - day).num_days()) {
+                Some(0..28) => counts.recent += 1,
+                Some(28..56) => counts.previous += 1,
+                None => counts.missing_date += 1,
+                _ => {}
+            }
+        }
+    }
+    Some(counts)
+}
+
+#[derive(Deserialize)]
+pub(super) struct ApplicationGroups {
+    groups: BTreeMap<String, BTreeSet<String>>,
+}
+
 #[derive(Deserialize)]
 pub(super) struct DealSummaryQuery {
     deal: String,
@@ -288,30 +454,33 @@ pub(super) fn count_by_date(days: &[Option<String>]) -> (BTreeMap<String, usize>
     (by_date, missing)
 }
 
-/// Applications linked to more than one of the requested listings. Each is counted once per
-/// listing in the listing's own series, so the deal total must subtract the extra copies:
-/// (number of such applications, extra copies by day, extra copies without a date).
-fn shared_overlap(
-    per_listing: &[Vec<(String, Option<String>)>],
-) -> (usize, BTreeMap<String, usize>, usize) {
-    let mut seen = BTreeMap::<&str, (usize, Option<&str>)>::new();
-    for listing in per_listing {
-        for (id, day) in listing {
-            let entry = seen.entry(id.as_str()).or_insert((0, day.as_deref()));
-            entry.0 += 1;
+/// Count each application once in the selected scope. Overlap fields are the extra
+/// per-listing copies retained for callers that draw the individual listing series.
+fn summarize<'a>(listings: impl Iterator<Item = &'a Applications>) -> Value {
+    let mut seen = BTreeMap::new();
+    let mut by_date = BTreeMap::new();
+    let mut shared_by_date = BTreeMap::new();
+    let (mut missing, mut shared, mut shared_missing, mut created) = (0, 0, 0, 0);
+    for listing in listings {
+        for (id, date) in listing {
+            let copies = seen.entry(id).or_insert(0);
+            *copies += 1;
+            if *copies == 2 {
+                shared += 1;
+            }
+            match (date, *copies) {
+                (Some((day, fallback)), 1) => {
+                    *by_date.entry(day).or_insert(0) += 1;
+                    created += usize::from(*fallback);
+                }
+                (None, 1) => missing += 1,
+                (Some((day, _)), _) => *shared_by_date.entry(day).or_insert(0) += 1,
+                (None, _) => shared_missing += 1,
+            }
         }
     }
-    let mut by_day = BTreeMap::new();
-    let mut undated = 0;
-    let mut shared = 0;
-    for (times, day) in seen.values().filter(|(times, _)| *times > 1) {
-        shared += 1;
-        match day {
-            Some(day) => *by_day.entry((*day).to_owned()).or_insert(0) += times - 1,
-            None => undated += times - 1,
-        }
-    }
-    (shared, by_day, undated)
+    json!({"total":seen.len(),"by_date":by_date,"missing_date":missing,"created_date_count":created,
+           "shared_applications":shared,"shared_by_date":shared_by_date,"shared_missing_date":shared_missing})
 }
 
 /// The weekly results (Indeed for HRハッカー, AirWork for AirWork) of each listing, read for all of
@@ -321,13 +490,15 @@ fn perf_by_listing(records: &[Record]) -> BTreeMap<String, (&'static str, Value)
     records
         .iter()
         .filter_map(|record| {
-            if let Some(v) = indeed_weekly_perf(record) {
-                return Some((record.id.clone(), ("indeed_weekly_perf", v)));
-            }
-            Some((
-                record.id.clone(),
-                ("airwork_weekly_perf", airwork_weekly_perf(record)?),
-            ))
+            let (key, value) = match (record.value("id_hrhakkaa"), record.value("id_airwork")) {
+                (Some(id), None) => (
+                    "indeed_weekly_perf",
+                    indeed_weekly_perf(record).filter(|p| p["job_id"].as_str() == Some(id))?,
+                ),
+                (None, Some(_)) => ("airwork_weekly_perf", airwork_weekly_perf(record)?),
+                _ => return None,
+            };
+            Some((record.id.clone(), (key, value)))
         })
         .collect()
 }
@@ -341,13 +512,22 @@ async fn deal_company(
     let [company] = companies.as_slice() else {
         return Ok(None);
     };
-    let records = service
+    let label = match service
         .batch("companies", std::slice::from_ref(company), &["name"])
-        .await?;
-    Ok(records
-        .first()
-        .and_then(|record| record.value("name"))
-        .map(|name| (company.clone(), name.to_owned())))
+        .await
+    {
+        Ok(records) => records
+            .first()
+            .and_then(|row| row.value("name").map(str::to_owned)),
+        Err(error) => {
+            tracing::warn!(code = error.1, "job-copy deal company name unavailable");
+            None
+        }
+    };
+    Ok(Some((
+        company.clone(),
+        label.unwrap_or_else(|| format!("事業所 {company}")),
+    )))
 }
 
 /// 事業所の画面は求人 30 件ぶんをまとめて読む。この時間を超えた求人は「読めなかった」にする。
@@ -357,64 +537,34 @@ async fn read_listing(
     service: &super::JobReadService,
     deal: &str,
     id: &str,
-) -> Result<(Value, Vec<(String, Option<String>)>), ReadError> {
+) -> Result<Arc<Applications>, ReadError> {
     let deals = service.all_associations("0-420", id, "deals").await?;
     if !deals.iter().any(|d| d == deal) {
         return Err(ReadError(StatusCode::FORBIDDEN, "listing_not_in_deal"));
     }
     let applications = service.all_associations("0-420", id, "0-421").await?;
-    let properties: Vec<_> = DATE_PROPERTIES
-        .into_iter()
-        .chain(IDENTITY_PROPERTIES)
-        .collect();
-    let rows = first_applications(service.batch("0-421", &applications, &properties).await?);
-    let (days, from_created) = days_of(&rows);
-    let (by_date, missing) = count_by_date(&days);
-    let pairs = rows.iter().map(|r| r.id.clone()).zip(days).collect();
-    Ok((
-        json!({"listing_id":id,"total":rows.len(),"missing_date":missing,"created_date_count":from_created,"by_date":by_date,
-            "fetched_at":chrono::Utc::now().to_rfc3339()}),
-        pairs,
-    ))
+    read_dates(service, BTreeMap::from([(id.to_owned(), applications)]))
+        .await?
+        .remove(id)
+        .ok_or_else(|| super::fail("hubspot_partial_read"))
 }
 
-pub(super) async fn read(
-    State(state): State<Arc<AppState>>,
-    Extension(access): Extension<Access>,
-    session: Session,
-    Query(query): Query<DealSummaryQuery>,
-) -> Result<impl IntoResponse, ReadError> {
-    authorized_user(&state, &access, &session).await?;
-    let service = access.service.as_ref().ok_or(ReadError(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "hubspot_not_configured",
-    ))?;
-    valid_id(&query.deal)?;
-    let ids: Vec<String> = query
-        .ids
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    if ids.is_empty() || ids.len() > MAX_LISTINGS {
-        return Err(ReadError(StatusCode::BAD_REQUEST, "invalid_listing_ids"));
-    }
-    for id in &ids {
-        valid_id(id)?;
-    }
-    // 求人ごとの読み取りは同時に 4 本まで進め、全体の締め切り (`DEAL_DEADLINE`) を超えた求人は
-    // 「読めなかった」として返す（画面は「—」にし、残りの求人の数字は出す）。
+type Reads = BTreeMap<String, Result<Arc<Applications>, ReadError>>;
+
+async fn read_individually(
+    service: &Arc<super::JobReadService>,
+    deal: &str,
+    ids: &[String],
+) -> Result<Reads, ReadError> {
     let deadline = tokio::time::Instant::now() + DEAL_DEADLINE;
     let limit = Arc::new(tokio::sync::Semaphore::new(4));
     let mut tasks = tokio::task::JoinSet::new();
-    for (index, id) in ids.iter().enumerate() {
+    for id in ids {
         let (service, limit, id, deal) = (
             Arc::clone(service),
             Arc::clone(&limit),
             id.clone(),
-            query.deal.clone(),
+            deal.to_owned(),
         );
         tasks.spawn(async move {
             let read = tokio::time::timeout_at(deadline, async {
@@ -426,36 +576,217 @@ pub(super) async fn read(
                 StatusCode::GATEWAY_TIMEOUT,
                 "applications_timeout",
             )));
-            (index, id, read)
+            (id, read)
         });
     }
-    let mut results = Vec::new();
-    while let Some(joined) = tasks.join_next().await {
-        if let Ok(item) = joined {
-            results.push(item);
-        }
-    }
-    results.sort_by_key(|(index, ..)| *index);
-    let mut listings = Vec::new();
-    let mut linked = Vec::new();
-    for (_, id, read) in results {
-        match read {
-            Ok((value, pairs)) => {
-                listings.push(value);
-                linked.push(pairs);
+    let mut reads = BTreeMap::new();
+    while let Some(result) = tasks.join_next().await {
+        let (id, read) = result.map_err(|_| super::fail("hubspot_read_failed"))?;
+        if let Err(error) = &read {
+            if error.0 == StatusCode::FORBIDDEN {
+                return Err(ReadError(error.0, error.1));
             }
-            // The deal relation is a permission check: fail the whole request.
-            Err(error) if error.0 == StatusCode::FORBIDDEN => return Err(error),
-            Err(error) => listings.push(json!({"listing_id":id,"error":error.1})),
         }
+        reads.insert(id, read);
     }
-    let (shared, shared_by_date, shared_missing_date) = shared_overlap(&linked);
+    Ok(reads)
+}
+
+pub(super) async fn read(
+    State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
+    session: Session,
+    Query(query): Query<DealSummaryQuery>,
+) -> Result<impl IntoResponse, ReadError> {
+    authorized_user(&state, &access, &session).await?;
+    let ids: BTreeSet<String> = query
+        .ids
+        .split(',')
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if ids.len() > MAX_LISTINGS {
+        return Err(ReadError(StatusCode::BAD_REQUEST, "invalid_listing_ids"));
+    }
+    answer(
+        access.service.as_ref().ok_or(ReadError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "hubspot_not_configured",
+        ))?,
+        BTreeMap::from([(query.deal, ids)]),
+        true,
+    )
+    .await
+}
+
+pub(super) async fn read_groups(
+    State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
+    session: Session,
+    Json(query): Json<ApplicationGroups>,
+) -> Result<impl IntoResponse, ReadError> {
+    authorized_user(&state, &access, &session).await?;
+    answer(
+        access.service.as_ref().ok_or(ReadError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "hubspot_not_configured",
+        ))?,
+        query.groups,
+        false,
+    )
+    .await
+}
+
+fn scope<'a>(mut ids: impl Iterator<Item = &'a String>, reads: &'a Reads) -> Value {
+    match ids.try_fold(Vec::new(), |mut records, id| {
+        records.push(reads.get(id)?.as_ref().ok()?.as_ref());
+        Some(records)
+    }) {
+        Some(records) => summarize(records.into_iter()),
+        None => json!({"total":null,"by_date":null,"missing_date":null,"created_date_count":null,
+                        "shared_applications":null,"shared_by_date":null,"shared_missing_date":null}),
+    }
+}
+
+async fn attach_company(service: &super::JobReadService, deal: &str, result: &mut Value) {
+    result["deal_id"] = json!(deal);
+    let company = deal_company(service, deal).await;
+    result["company_lookup_failed"] = json!(company.is_err());
+    result["company"] = match company {
+        Ok(Some((id, name))) => json!({"id":id,"name":name}),
+        Ok(None) => Value::Null,
+        Err(error) => {
+            tracing::warn!(
+                code = error.1,
+                "job-copy deal company association unavailable"
+            );
+            Value::Null
+        }
+    };
+}
+
+async fn answer(
+    service: &Arc<super::JobReadService>,
+    groups: BTreeMap<String, BTreeSet<String>>,
+    small_get: bool,
+) -> Result<impl IntoResponse, ReadError> {
+    if groups.is_empty() {
+        return Err(ReadError(StatusCode::BAD_REQUEST, "invalid_listing_ids"));
+    }
+    let ids: Vec<String> = groups
+        .values()
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    for id in ids.iter().chain(groups.keys()) {
+        valid_id(id)?;
+    }
+    if small_get && ids.is_empty() {
+        let mut relation = json!({});
+        attach_company(service, groups.keys().next().unwrap(), &mut relation).await;
+        return Ok((
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(relation),
+        ));
+    }
+    // The relationship and its optional label may time out independently. Do not extend
+    // the duration of an otherwise successful listing request by starting this after billing.
+    let relation = async {
+        let mut relation = json!({});
+        if groups.len() == 1 {
+            attach_company(service, groups.keys().next().unwrap(), &mut relation).await;
+        }
+        relation
+    };
+    let (body, relation) = tokio::join!(
+        application_body(service, &groups, &ids, small_get),
+        relation
+    );
+    let mut body = body?;
+    body.as_object_mut()
+        .unwrap()
+        .extend(relation.as_object().unwrap().clone());
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(body)))
+}
+
+async fn application_body(
+    service: &Arc<super::JobReadService>,
+    groups: &BTreeMap<String, BTreeSet<String>>,
+    ids: &[String],
+    small_get: bool,
+) -> Result<Value, ReadError> {
+    let cached = super::listings::cached_applications(service, ids).await;
+    let (reads, fetched_at, as_of) = if small_get && cached.is_none() {
+        let reads = read_individually(service, groups.keys().next().unwrap(), ids).await?;
+        (
+            reads,
+            chrono::Utc::now().to_rfc3339(),
+            super::listings::applications_as_of(service).await,
+        )
+    } else {
+        let relations = service.association_map("0-420", ids, "deals").await?;
+        for (deal, group) in groups {
+            if !group
+                .iter()
+                .all(|id| relations.get(id).is_some_and(|deals| deals.contains(deal)))
+            {
+                return Err(ReadError(StatusCode::FORBIDDEN, "listing_not_in_deal"));
+            }
+        }
+        let (mut apps, at, day) = match cached {
+            Some((apps, at, day)) => (apps, at, day),
+            None => {
+                let links = service.association_map("0-420", ids, "0-421").await?;
+                (
+                    read_dates(service, links).await?,
+                    chrono::Utc::now().to_rfc3339(),
+                    super::listings::applications_as_of(service).await,
+                )
+            }
+        };
+        let reads = ids
+            .iter()
+            .map(|id| {
+                (
+                    id.clone(),
+                    apps.remove(id)
+                        .ok_or_else(|| super::fail("hubspot_partial_read")),
+                )
+            })
+            .collect();
+        (reads, at, day)
+    };
+    let mut result = scope(ids.iter(), &reads);
+    result["groups"] = json!(groups
+        .iter()
+        .map(|(deal, group)| (deal, scope(group.iter(), &reads)))
+        .collect::<BTreeMap<_, _>>());
+    let mut listings: Vec<_> = reads
+        .iter()
+        .map(|(id, read)| {
+            let mut entry = match read {
+                Ok(records) => summarize(std::iter::once(records.as_ref())),
+                Err(error) => json!({"error":error.1}),
+            };
+            entry["listing_id"] = json!(id);
+            entry["applications_as_of"] = json!(as_of);
+            entry["fetched_at"] = json!(fetched_at);
+            entry
+        })
+        .collect();
     // One batch call for every listing's weekly results; a failure only hides billing.
     let perf = match service
         .batch(
             "0-420",
-            &ids,
-            &[INDEED_WEEKLY_PERF, AIRWORK_WEEKLY_PERF, "id_airwork"],
+            ids,
+            &[
+                INDEED_WEEKLY_PERF,
+                AIRWORK_WEEKLY_PERF,
+                "id_hrhakkaa",
+                "id_airwork",
+            ],
         )
         .await
     {
@@ -473,19 +804,10 @@ pub(super) async fn read(
             entry[*key] = value.clone();
         }
     }
-    let company = deal_company(service, &query.deal).await.ok().flatten();
-    Ok((
-        [(header::CACHE_CONTROL, "private, no-store")],
-        Json(json!({
-            "deal_id": query.deal,
-            "company": company.map(|(id, name)| json!({"id": id, "name": name})),
-            "fetched_at": chrono::Utc::now().to_rfc3339(),
-            "listings": listings,
-            "shared_applications": shared,
-            "shared_by_date": shared_by_date,
-            "shared_missing_date": shared_missing_date,
-        })),
-    ))
+    result["listings"] = json!(listings);
+    result["fetched_at"] = json!(fetched_at);
+    result["applications_as_of"] = json!(as_of);
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -526,7 +848,8 @@ mod tests {
     #[tokio::test]
     async fn one_listing_counts_its_applications_by_day() {
         let (service, server) = mock("10").await;
-        let (value, pairs) = read_listing(&service, "10", "7").await.unwrap();
+        let pairs = read_listing(&service, "10", "7").await.unwrap();
+        let value = summarize(std::iter::once(pairs.as_ref()));
         // 同じ人の 2 件目（503）は数えない。
         assert_eq!(value["total"], 2);
         assert_eq!(value["by_date"], json!({"2026-10-01":2}));
@@ -849,7 +1172,10 @@ mod tests {
     #[test]
     fn perf_is_taken_from_valid_json_and_bad_values_are_ignored() {
         let rec = |id: &str, v: Value| -> Record {
-            serde_json::from_value(json!({"id":id,"properties":{"indeed_weekly_perf":v}})).unwrap()
+            serde_json::from_value(
+                json!({"id":id,"properties":{"id_hrhakkaa":"1234567","indeed_weekly_perf":v}}),
+            )
+            .unwrap()
         };
         let good = json!({"schema_version":1,"source":"hrhacker","job_id":"1234567","captured_at":"2026-10-05T00:00:00Z",
             "rows":[{"period_start":"2026-09-28","period_end":"2026-10-04","impressions":100,"clicks":5,"cost_yen":12345.5,"applications":2}]})
@@ -969,20 +1295,68 @@ mod tests {
     }
 
     #[test]
+    fn window_counts_include_day_27_and_day_55_exclude_future_and_deduplicate_undated_ids() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let mut apps: Applications = [-1, 0, 27, 28, 55, 56]
+            .into_iter()
+            .map(|age| {
+                (
+                    format!("a{age}"),
+                    Some((today - chrono::Duration::days(age), false)),
+                )
+            })
+            .collect();
+        apps.insert("missing".into(), None);
+        assert_eq!(
+            window_counts([Some(&apps), Some(&apps)], today),
+            Some(WindowCounts {
+                recent: 2,
+                previous: 2,
+                missing_date: 1
+            })
+        );
+        assert_eq!(window_counts([Some(&apps), None], today), None);
+        assert_eq!(window_counts([], today), Some(WindowCounts::default()));
+    }
+
+    #[test]
+    fn a_partial_listing_invalidates_only_its_group_and_the_global_scope() {
+        let reads = Reads::from([
+            (
+                "1".into(),
+                Ok(Arc::new(Applications::from([("a".into(), None)]))),
+            ),
+            ("2".into(), Err(super::super::fail("hubspot_partial_read"))),
+        ]);
+        let ids: Vec<String> = reads.keys().cloned().collect();
+        let partial = scope(ids.iter(), &reads);
+        for key in ["by_date", "missing_date", "total", "shared_by_date"] {
+            assert!(partial[key].is_null());
+        }
+        assert_eq!(scope(ids.iter().take(1), &reads)["missing_date"], 1);
+        assert_eq!(scope(std::iter::empty(), &reads)["by_date"], json!({}));
+    }
+
+    #[test]
     fn shared_applications_are_subtracted_by_day() {
-        let app = |id: &str, day: Option<&str>| (id.to_owned(), day.map(str::to_owned));
-        let a = vec![
-            app("1", Some("2026-10-01")),
-            app("2", Some("2026-10-02")),
-            app("3", None),
-        ];
-        let b = vec![app("3", None), app("4", Some("2026-10-01"))];
-        let c = vec![app("2", Some("2026-10-02")), app("3", None)];
-        let (shared, by_day, undated) = shared_overlap(&[a, b, c]);
-        // 2 is in a and c (1 extra on 10-02); 3 is in a, b and c (2 extra, undated).
-        assert_eq!(shared, 2);
-        assert_eq!(by_day.get("2026-10-02"), Some(&1));
-        assert_eq!(by_day.len(), 1);
-        assert_eq!(undated, 2);
+        let apps = |ids: &[(&str, Option<&str>)]| -> Applications {
+            ids.iter()
+                .map(|(id, day)| (id.to_string(), day.map(|d| (d.parse().unwrap(), false))))
+                .collect()
+        };
+        let a = apps(&[("X", Some("2026-10-01")), ("?", None)]);
+        let b = apps(&[("Y", Some("2026-10-01")), ("?", None)]);
+        let summary = summarize([&a, &a, &b, &b].into_iter());
+        assert_eq!(summary["total"], 3);
+        assert_eq!(summary["by_date"], json!({"2026-10-01":2}));
+        assert_eq!(summary["missing_date"], 1);
+        assert_eq!(summary["shared_by_date"], json!({"2026-10-01":2}));
+        assert_eq!(summary["shared_missing_date"], 3);
+        for deal in [&a, &b] {
+            assert_eq!(
+                summarize([deal, deal].into_iter())["by_date"],
+                json!({"2026-10-01":1})
+            );
+        }
     }
 }

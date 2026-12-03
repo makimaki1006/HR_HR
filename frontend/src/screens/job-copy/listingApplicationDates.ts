@@ -11,7 +11,7 @@ import { buildDistribution } from './applicantCompositionModel';
 import { roundJointDemographics } from './applicantArea';
 import type { ApplicationRow, JobCopyRecord, RepeatApplicationRow, SelectionOptions } from './data';
 
-interface ApplicationDates { selection_options?: SelectionOptions | null; created_date_count?: number; listing_id: string; total: number; missing_date: number; by_date: Record<string, number>; fetched_at: string; applications?: ApplicationRow[]; repeat_entries?: unknown; applicant_reasons?: unknown; phone_hearing?: unknown }
+interface ApplicationDates { selection_options?: SelectionOptions | null; created_date_count?: number; listing_id: string; total: number; missing_date: number; by_date: Record<string, number>; fetched_at: string; applications_as_of?: string; applications?: ApplicationRow[]; repeat_entries?: unknown; applicant_reasons?: unknown; phone_hearing?: unknown }
 
 export interface LoadedApplications {
   overall: NonNullable<JobCopyRecord['overallApplications']>;
@@ -62,6 +62,7 @@ export async function loadApplicationDates(id: string, signal?: AbortSignal): Pr
   if (!result.ok || result.data.listing_id !== id) return null;
   const overall = overallFromLiveSummary({ total: result.data.total, missing_date: result.data.missing_date, created_date_count: result.data.created_date_count, by_date: result.data.by_date, dimensions: {} }, result.data.fetched_at);
   if (!overall) return null;
+  if (result.data.applications_as_of) overall.asOf = result.data.applications_as_of;
   let reasons: JobCopyRecord['applicantReasons'];
   try { reasons = parseApplicantReasons(result.data.applicant_reasons, result.data.total, []); } catch { return null; }
   const rows = applicationRows(result.data.applications);

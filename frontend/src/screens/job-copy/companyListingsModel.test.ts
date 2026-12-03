@@ -45,9 +45,9 @@ it('前4週・直近4週・応募1件あたりは案件の画面と同じ計算�
   const numbers = companyListingsModel(rows, [data], deals, billing).live[0]?.numbers ?? null;
   expect(numbers).toMatchObject({ previous: 3, recent: 7, billing: 28000, perApplication: 4000 });
   expect(perApplicationLabel(numbers, yen)).toBe('¥4,000');
-  expect(perApplicationLabel({ recent: 0, billing: 12000, perApplication: null }, yen)).toBe('応募0件');
-  expect(perApplicationLabel({ recent: 0, billing: 0, perApplication: null }, yen)).toBe('—');
-  expect(perApplicationLabel(null, yen)).toBe('—');
+  expect(perApplicationLabel({ recent: 0, billing: 12000, perApplication: null }, yen)).toBe('算出不可（応募0件）');
+  expect(perApplicationLabel({ recent: 0, billing: 0, perApplication: null }, yen)).toBe('算出不可（応募0件）');
+  expect(perApplicationLabel(null, yen)).toBe('課金実績未取得');
 });
 
 it('ホームの分類を求人に付け、対象外・判定できないは出さず、ホームのカードの順に並べる', () => {

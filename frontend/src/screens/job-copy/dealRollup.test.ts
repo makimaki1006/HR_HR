@@ -3,8 +3,8 @@ import { billingEvents, companyRollup, dealTotals, perfBillingEntries, shortYen,
 import { addDays } from './timelineModel';
 import type { DealListingInput } from './dealSummaryModel';
 
-const ASOF = '2026-10-12';
-// 直近4週 = 2026-09-15〜2026-10-12。週ごとの実績は 9/14〜10/11 の 4 週で、窓の中は 27 日分 (10/12 は実績なし)。
+const ASOF = '2026-10-11';
+// 直近4週 = 2026-09-14〜2026-10-11 の 28 日間。
 const week = (start: string, end: string, cost: number | null) => ({ period_start: start, period_end: end, cost_yen: cost });
 const hrh = (id: string, recent: number, weeklyCost: number, extra: Partial<DealListingInput> = {}): DealListingInput => ({
   id, title: `求人${id}`, media: 'hrh', ended: false, fetchedDate: ASOF, byDate: recent ? { '2026-10-01': recent } : {},
@@ -14,21 +14,20 @@ const hrh = (id: string, recent: number, weeklyCost: number, extra: Partial<Deal
 const air = (id: string, recent: number): DealListingInput => ({ id, title: `求人${id}`, media: 'airwork', ended: false, fetchedDate: ASOF, byDate: { '2026-10-01': recent }, billing: [], billingUnavailable: true });
 
 describe('週ごとの実績から作る課金と、AirWork の扱い', () => {
-  it('HRハッカー 2 件: 週 7,000 円 (1日 1,000 円) と週 3,500 円 (1日 500 円) を 27 日分', () => {
+  it('HRハッカー 2 件: 週 7,000 円 (1日 1,000 円) と週 3,500 円 (1日 500 円) を 28 日分', () => {
     const totals = dealTotals([hrh('a', 10, 7000), hrh('b', 5, 3500)], ASOF);
-    expect(totals.billing).toBe(27000 + 13500);
+    expect(totals.billing).toBe(28000 + 14000);
     expect(totals.recent).toBe(15);
-    expect(totals.perApplication).toBe(Math.round(40500 / 15));
+    expect(totals.perApplication).toBe(2800);
   });
 
-  it('AirWork は課金の合計・1件あたりに入れない (応募は数える)', () => {
+  it('AirWorkの課金未取得は全求人の課金と単価を未取得にする', () => {
     const totals = dealTotals([hrh('a', 10, 7000), air('w', 90)], ASOF);
     expect(totals.recent).toBe(100);
-    expect(totals.billing).toBe(27000);
+    expect(totals.billing).toBeNull();
     expect(totals.excludedBilling).toBe(1);
-    expect(totals.unknownBilling).toBe(0);
-    // 課金のある求人の応募 10 件だけで割る: 27,000 ÷ 10 = 2,700 (100 件で割ると 270 円になってしまう)
-    expect(totals.perApplication).toBe(2700);
+    expect(totals.unknownBilling).toBe(1);
+    expect(totals.perApplication).toBeNull();
   });
 
   it('AirWork だけの案件は課金の合計を出さない', () => {
@@ -43,28 +42,27 @@ describe('週ごとの実績から作る課金と、AirWork の扱い', () => {
     expect(dealTotals([hrh('a', 10, 7000), none], ASOF).billing).toBeNull();
   });
 
-  it('週ごとの課金の帯に AirWork を足さない', () => {
+  it('AirWorkの週次課金が欠けると全体の課金を表示しない', () => {
     const series = weeklySeries([hrh('a', 1, 7000), air('w', 1)], ASOF);
-    const index = series.weeks.indexOf('2026-09-21');
-    expect(series.billing?.[index]).toBe(7000);
+    expect(series.billing).toBeNull();
   });
 });
 
 describe('AirWork の週ごとの実績', () => {
   const awPerf = (id: string, weeklyCost: number) => perfBillingEntries({ source: 'airwork', rows: [week('2026-09-14', '2026-09-20', weeklyCost), week('2026-09-21', '2026-09-27', weeklyCost), week('2026-09-28', '2026-10-04', weeklyCost), week('2026-10-05', '2026-10-11', weeklyCost)] }, id);
   const airBilled = (id: string, recent: number, weeklyCost: number): DealListingInput => ({ ...air(id, recent), billing: awPerf(id, weeklyCost), billingUnavailable: false });
-  it('実績のある AirWork は合計と 1件あたりに入る (週 3,500 円 = 1日 500 円 × 27 日)', () => {
+  it('実績のある AirWork は合計と 1件あたりに入る (週 3,500 円 = 1日 500 円 × 28 日)', () => {
     const totals = dealTotals([airBilled('w', 5, 3500)], ASOF);
-    expect(totals.billing).toBe(13500);
+    expect(totals.billing).toBe(14000);
     expect(totals.excludedBilling).toBe(0);
-    expect(totals.perApplication).toBe(2700);
+    expect(totals.perApplication).toBe(2800);
     expect(awPerf('w', 3500)[0]?.media).toBe('AirWork');
   });
-  it('混ざった案件: 実績のない AirWork だけが外れる', () => {
+  it('混ざった案件: 実績のない AirWork があれば課金は未取得', () => {
     const totals = dealTotals([hrh('a', 10, 7000), airBilled('w', 5, 3500), air('x', 50)], ASOF);
-    expect(totals.billing).toBe(27000 + 13500);
+    expect(totals.billing).toBeNull();
     expect(totals.excludedBilling).toBe(1);
-    expect(totals.perApplication).toBe(Math.round(40500 / 15));
+    expect(totals.perApplication).toBeNull();
   });
 });
 
@@ -105,15 +103,15 @@ describe('事業所の集計', () => {
     const totals = dealTotals(company.inputs, ASOF, company.overlap);
     expect(totals.recent).toBe(17);
     expect(totals.listings).toBe(3);
-    // 課金も 1 回だけ: 27,000 + 13,500 + 5,400
-    expect(totals.billing).toBe(27000 + 13500 + 5400);
+    // 課金も 1 回だけ: 28,000 + 14,000 + 5,600
+    expect(totals.billing).toBe(28000 + 14000 + 5600);
   });
 
-  it('重なる応募は日ごとに案件のうち大きいほうを使う (二重に引かない)', () => {
+  it('重なる応募は事業所全体の重複数を使う', () => {
     const rollup = companyRollup([
       { id: 'd1', name: '', inputs: [], overlap: { '2026-10-01': 2, '2026-10-02': 1 } },
       { id: 'd2', name: '', inputs: [], overlap: { '2026-10-01': 1 } },
-    ]);
-    expect(rollup.overlap).toEqual({ '2026-10-01': 2, '2026-10-02': 1 });
+    ], { '2026-10-01': 3, '2026-10-02': 1 });
+    expect(rollup.overlap).toEqual({ '2026-10-01': 3, '2026-10-02': 1 });
   });
 });

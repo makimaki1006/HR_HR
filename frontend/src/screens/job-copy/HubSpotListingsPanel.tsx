@@ -4,8 +4,6 @@ import { useJobCopySearch } from './navigation';
 import { ListingPreparationNotice } from './ListingPreparationNotice';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiGet, AuthRequiredError } from '../../api/client';
-import { loadApplicationDates, RETRY_APPLICANTS_EVENT } from './listingApplicationDates';
-import type { LoadedApplications } from './listingApplicationDates';
 import { loadCompanies, loadVersions, prefetchNeighbors } from './listingDetailCache';
 import type { JobCopyRecord } from './data';
 import { listingRecord, mediaLabel, publicationLabel, draftStateLabel } from './hubspotListings';
@@ -17,7 +15,7 @@ import { StatusFilter } from './StatusSwitch';
 import { STATUS_LABEL, STATUS_PUBLICATION, countsFromServer, useStatusFilter } from './statusFilter';
 import { useCompanyScope } from './companyScope';
 
-export function HubSpotListingsPanel({ onOpen, onVisibleRows, active = true, onLoading, onFailure, initialListingId, resolvedListingId, onShowDeal, onApplicationsLoaded, onApplicationDates, revision = 0, scopeDeal, autoLoad = true }: { onOpen: (job: JobCopyRecord) => void; onVisibleRows?: (rows: HubSpotListing[]) => void; active?: boolean; onLoading?: () => void; onFailure?: (message: string) => void; initialListingId?: string | undefined; resolvedListingId?: string | undefined; onShowDeal?: (deal: DealSelection) => void; onApplicationsLoaded?: (id: string, count: number) => void; /** 応募日ごとの件数が読めたとき（null は読めなかった）。 */ onApplicationDates?: (id: string, loaded: LoadedApplications | null) => void; revision?: number; /** 案件の求人だけを出す。指定すると案件の選択は出さない。 */ scopeDeal?: { id: string; name: string } | undefined; /** false の間は一覧を読まず、隠しておく（求人を探すを押すまで） */ autoLoad?: boolean }) {
+export function HubSpotListingsPanel({ onOpen, onVisibleRows, active = true, onLoading, onFailure, initialListingId, resolvedListingId, onShowDeal, onApplicationsLoaded, revision = 0, scopeDeal, autoLoad = true }: { onOpen: (job: JobCopyRecord) => void; onVisibleRows?: (rows: HubSpotListing[]) => void; active?: boolean; onLoading?: () => void; onFailure?: (message: string) => void; initialListingId?: string | undefined; resolvedListingId?: string | undefined; onShowDeal?: (deal: DealSelection) => void; onApplicationsLoaded?: (id: string, count: number) => void; revision?: number; /** 案件の求人だけを出す。指定すると案件の選択は出さない。 */ scopeDeal?: { id: string; name: string } | undefined; /** false の間は一覧を読まず、隠しておく（求人を探すを押すまで） */ autoLoad?: boolean }) {
   const ownerQuery = ownerParams(useJobCopySearch()) || 'owner=me';
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [prefecture, setPrefecture] = useState('');
@@ -46,8 +44,7 @@ export function HubSpotListingsPanel({ onOpen, onVisibleRows, active = true, onL
   const listRequest = useRef<AbortController | null>(null);
   const detailRequest = useRef<AbortController | null>(null);
   const countRequest = useRef<{ key: string; controller: AbortController } | null>(null);
-  const datesRequest = useRef<AbortController | null>(null);
-  useEffect(() => () => { countRequest.current?.controller.abort(); datesRequest.current?.abort(); }, []);
+  useEffect(() => () => { countRequest.current?.controller.abort(); }, []);
   const message = (error: Error) => error instanceof AuthRequiredError ? 'Googleでログインしてから再取得してください。' : isHubSpotBusy(error) ? HUBSPOT_BUSY_MESSAGE : '求人を読み込めませんでした。時間を置いて再取得してください。';
   const load = useCallback(async (offset = 0) => {
     listRequest.current?.abort(); const controller = new AbortController(); listRequest.current = controller;
@@ -76,17 +73,6 @@ export function HubSpotListingsPanel({ onOpen, onVisibleRows, active = true, onL
   const orderRef = useRef<string[]>([]);
   const opened = useRef('');
   const restored = useRef('');
-  // 「もう一度読み込む」: 開いている求人の応募だけを読み直す（本文は読み直さない）。
-  useEffect(() => {
-    const retry = (event: Event) => {
-      const id = (event as CustomEvent<string>).detail;
-      if (id !== opened.current) return;
-      datesRequest.current?.abort(); const dates = new AbortController(); datesRequest.current = dates;
-      void loadApplicationDates(id, dates.signal).then(loaded => { if (!dates.signal.aborted) onApplicationDates?.(id, loaded); });
-    };
-    window.addEventListener(RETRY_APPLICANTS_EVENT, retry);
-    return () => { window.removeEventListener(RETRY_APPLICANTS_EVENT, retry); };
-  }, [onApplicationDates]);
   const openId = useCallback(async (id: string, listedRow?: HubSpotListing) => {
     opened.current = id; loadedRecord.current = null;
     countRequest.current?.controller.abort(); countRequest.current = null;
@@ -97,14 +83,11 @@ export function HubSpotListingsPanel({ onOpen, onVisibleRows, active = true, onL
     if (result.ok) {
       const record = listingRecord(result.data, listedRow ?? pageRef.current?.listings.find(row => row.id === id));
       loadedRecord.current = record; onOpen(record);
-      // 応募日ごとの件数は別に読む（本文を待たせない）。0件の求人も、0件として届く。
-      datesRequest.current?.abort(); const dates = new AbortController(); datesRequest.current = dates;
-      void loadApplicationDates(id, dates.signal).then(loaded => { if (!dates.signal.aborted) onApplicationDates?.(id, loaded); });
       // 表示が済んだあとで、前後の求人を裏で読んでおく。
       prefetchNeighbors(orderRef.current, id);
     }
     else { const text = message(result.error); setError(text); onFailure?.(text); }
-  }, [onOpen, onLoading, onFailure, onApplicationDates]);
+  }, [onOpen, onLoading, onFailure]);
   useEffect(() => {
     const record = loadedRecord.current;
     if (!active || page?.status !== 'ready' || !record?.hubspotId || record.hubspotId !== opened.current || record.listingApplicationCount != null) return;

@@ -411,3 +411,22 @@ it('本人の判定が作り直し中（preparing）のあいだは担当者名�
   expect(screen.getByRole('button', { name: '自分' }).getAttribute('aria-pressed')).toBe('true');
   expect(document.querySelector('.jh-scope-banner')).toBeNull();
 });
+
+it('顧客別の応募は基準日を示し、費用の未取得・0円・応募0件を区別する', async () => {
+  const base = at(customers, 0);
+  api.mockResolvedValue({ ok: true, data: { ...response, home: { ...response.home, customers: [
+    { ...base, name: '未取得社', recent_apps: null, recent_cost: null, cost_per_app: null },
+    { ...base, name: '費用0社', company_id: '22', recent_apps: 5, prev_apps: 0, missing_date: 2, recent_cost: 0, cost_per_app: 0 },
+    { ...base, name: '応募0社', company_id: '33', recent_apps: 0, recent_cost: 0, cost_per_app: null },
+  ] } } });
+  renderHome();
+  fireEvent.click(await screen.findByRole('button', { name: '顧客の一覧を開く ▾' }));
+  expect(screen.getByText(/HubSpot応募と媒体の課金を、集計基準日 2026\/10\/14/)).toBeTruthy();
+  const unknown = within(screen.getByRole('row', { name: /未取得社/ }));
+  expect(unknown.getByText('応募実績未取得')).toBeTruthy();
+  expect(unknown.getAllByText('課金実績未取得')).toHaveLength(2);
+  const free = within(screen.getByRole('row', { name: /費用0社/ }));
+  expect(free.getByText('日付不明 2件を除く')).toBeTruthy();
+  expect(free.getAllByText('¥0')).toHaveLength(2);
+  expect(within(screen.getByRole('row', { name: /応募0社/ })).getByText('算出不可')).toBeTruthy();
+});

@@ -4,7 +4,7 @@
  * 0 は 0 として出す。データの元が無い行だけ null（画面では「—」か「データなし」）。
  */
 import type { JobCopyRecord } from './data';
-import { billingInWindow } from './detailBandModel';
+import { applicationsCutoffDate, billingInWindow } from './detailBandModel';
 import type { ListingEvent } from './listingEventsModel';
 import { addDays, countApplications, daysBetween, todayJst } from './timelineModel';
 import type { BillingEntry } from './timelineModel';
@@ -24,6 +24,7 @@ export interface LifelineWeek {
 }
 export interface Lifeline {
   weeks: LifelineWeek[];
+  applicationCutoff?: string | null;
   /** 掲載開始・掲載終了・今日の列（無ければ null）。 */
   startIndex: number | null;
   endIndex: number | null;
@@ -49,28 +50,31 @@ export function buildLifeline(job: JobCopyRecord, events: readonly ListingEvent[
   const mediaLabel = job.media === 'リクロジ' ? 'リクロジ' : job.media === 'AirWork' || job.media === 'Airワーク' ? 'AirWork' : 'HRハッカー（Indeed）';
   const startEvent = events.find(event => event.kind === 'start');
   const first = startEvent?.date ?? events.map(event => event.date).sort()[0];
-  if (!first) return null;
-  const lastState = [...events].reverse().find(event => event.kind === 'end' || event.kind === 'revive');
+  if (!first || first > today) return null;
+  const lastState = [...events].reverse().find(event => event.date <= today && (event.kind === 'end' || event.kind === 'revive'));
   const endDate = lastState?.kind === 'end' ? lastState.date : today;
   const lastDay = endDate < first ? first : endDate;
   const firstMonday = mondayOf(first);
   const weeks: LifelineWeek[] = [];
   const perf = job.hrhPerformance?.rows ?? [];
   const byDate = job.overallApplications?.byDate;
+  const applicationCutoff = applicationsCutoffDate(job);
   for (let monday = firstMonday; monday <= lastDay; monday = addDays(monday, 7)) {
     const sunday = addDays(monday, 6);
-    const row = perf.find(item => item.period_start <= monday && monday <= item.period_end);
+    const through = sunday < lastDay ? sunday : lastDay;
+    const appEnd = applicationCutoff && applicationCutoff < through ? applicationCutoff : through;
+    const row = perf.find(item => item.period_start <= monday && monday <= item.period_end && item.period_end <= today);
     weeks.push({
       start: monday,
-      changes: events.filter(event => (event.kind === 'content' || event.kind === 'image') && event.previousVersionId !== null && event.date >= monday && event.date <= sunday),
-      billing: billingInWindow(billing, monday, sunday),
+      changes: events.filter(event => (event.kind === 'content' || event.kind === 'image') && event.previousVersionId !== null && event.date >= monday && event.date <= through),
+      billing: billingInWindow(billing, monday, through),
       impressions: row ? row.impressions : null,
       clicks: row ? row.clicks : null,
-      hubspotApplications: byDate ? countApplications(byDate, monday, addDays(sunday, 1)) : null,
+      hubspotApplications: byDate && applicationCutoff && monday <= appEnd ? countApplications(byDate, monday, addDays(appEnd, 1)) : null,
       mediaApplications: row ? row.applications : null,
     });
   }
-  const lifeline: Lifeline = { weeks, startIndex: null, endIndex: null, todayIndex: null, hasPerformance: perf.length > 0, mediaLabel };
+  const lifeline: Lifeline = { weeks, applicationCutoff, startIndex: null, endIndex: null, todayIndex: null, hasPerformance: perf.length > 0, mediaLabel };
   lifeline.startIndex = startEvent ? weekIndex(lifeline, startEvent.date) : null;
   lifeline.endIndex = lastState?.kind === 'end' ? weekIndex(lifeline, lastState.date) : null;
   lifeline.todayIndex = lastState?.kind === 'end' ? null : weekIndex(lifeline, today);

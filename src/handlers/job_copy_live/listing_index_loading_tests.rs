@@ -222,7 +222,7 @@ fn probe_tracing() {
 }
 async fn serial_probe(f: &Fixture, ids: &[u128]) -> u128 {
     let started = std::time::Instant::now();
-    let index = build_index(
+    let (index, _) = build_index(
         &f.service.listing_index,
         &f.service,
         vec![],
@@ -667,7 +667,7 @@ async fn inclusive_fixture_and_serial_paging_preserve_sparse_ids() {
     assert_eq!(first["results"][0]["id"], ids[0].to_string());
     assert_eq!(first["paging"]["next"]["after"], (ids[99] + 1).to_string());
     assert_ne!(ids[99] + 1, ids[100]);
-    let index = build_index(
+    let (index, _) = build_index(
         &f.service.listing_index,
         &f.service,
         vec![],

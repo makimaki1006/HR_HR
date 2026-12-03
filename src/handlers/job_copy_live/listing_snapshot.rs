@@ -152,6 +152,9 @@ fn decode(
     drop(json);
     for (row, private) in saved.index.records.iter_mut().zip(saved.listings) {
         row.indexed_application_count = private.applications;
+        if private.applications == Some(0) {
+            row.applications = Some(Arc::default());
+        }
         row.body_summary = private.body_summary;
         row.perf = private.perf;
     }

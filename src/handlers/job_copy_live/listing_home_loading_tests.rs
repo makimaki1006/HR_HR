@@ -484,6 +484,7 @@ async fn cached_and_background_answers_keep_all_five_trend_buckets() {
     let index = Arc::make_mut(&mut f.index);
     for (row, &(prev, recent, _)) in index.records.iter_mut().zip(&examples) {
         row.perf = Some(PerfDigest {
+            costs: vec![],
             comparison_recent: None,
             latest_end: today,
             prev_apps: prev,
@@ -647,6 +648,7 @@ async fn recent_costly_uses_home_owner_scope_median_including_unchanged_jobs() {
     .map(|(id, deal, cost)| {
         let mut row = tests::listing(id, &[deal], "掲載中", "unset", None);
         row.perf = Some(PerfDigest {
+            costs: vec![],
             latest_end: today,
             prev_apps: 1,
             recent_apps: 1,

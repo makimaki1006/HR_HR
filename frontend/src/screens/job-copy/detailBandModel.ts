@@ -4,11 +4,11 @@
  * 増えた・減ったの判定語は付けず、件数と差だけを出す。
  */
 import type { JobCopyRecord } from './data';
-import { addDays, countApplications, daysBetween, jstDate } from './timelineModel';
+import { addDays, countApplications, jstDate } from './timelineModel';
+import { billingInRange, windows } from './dealSummaryModel';
 import type { BillingEntry } from './timelineModel';
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
-const WINDOW_DAYS = 28;
 
 export interface BandNumbers {
   /** 応募を確認した日（直近4週の最後の日）。 */
@@ -43,8 +43,8 @@ function lastBillingDay(entries: readonly BillingEntry[]): string | null {
  * 応募件数を取得した日（JST の日付）。「直近4週」の最後の日。
  * 取得日が分からないときは今日で代用せず null を返す。案件の画面でも同じ基準を使う。
  */
-export function applicationsCutoffDate(job: { overallApplications?: { fetchedAt?: string | null | undefined } | undefined }): string | null {
-  return jstDate(job.overallApplications?.fetchedAt);
+export function applicationsCutoffDate(job: { overallApplications?: { asOf?: string | undefined; fetchedAt?: string | null | undefined } | undefined }): string | null {
+  return jstDate(job.overallApplications?.asOf ?? job.overallApplications?.fetchedAt);
 }
 
 /**
@@ -53,29 +53,17 @@ export function applicationsCutoffDate(job: { overallApplications?: { fetchedAt?
  * 丸めは最後に1回だけ。
  */
 export function billingInWindow(entries: readonly BillingEntry[], start: string, end: string): number | null {
-  const inside = entries.filter(entry => DATE.test(entry.start) && DATE.test(entry.end) && entry.start <= entry.end && entry.start <= end && entry.end >= start);
-  if (!inside.length) return null;
-  if (inside.some(entry => entry.amountYen === null)) return null;
-  const sorted = [...inside].sort((a, b) => a.start.localeCompare(b.start));
-  if (sorted.some((entry, index) => index > 0 && entry.start <= (sorted[index - 1]?.end ?? ''))) return null;
-  let total = 0;
-  for (const entry of inside) {
-    const days = daysBetween(entry.start, entry.end) + 1;
-    const overlapStart = entry.start > start ? entry.start : start;
-    const overlapEnd = entry.end < end ? entry.end : end;
-    total += (entry.amountYen ?? 0) * (daysBetween(overlapStart, overlapEnd) + 1) / days;
-  }
-  return Math.round(total);
+  return billingInRange(entries, start, addDays(end, 1));
+
 }
 
 export function bandNumbers(job: JobCopyRecord, billing: readonly BillingEntry[] | undefined): BandNumbers {
   const asOf = applicationsCutoffDate(job);
   const byDate = job.overallApplications?.byDate;
-  const dates = Object.keys(byDate ?? {}).filter(date => DATE.test(date)).sort();
+  const dates = Object.entries(byDate ?? {}).filter(([date, count]) => DATE.test(date) && count > 0 && (!asOf || date <= asOf)).map(([date]) => date).sort();
   const base = { asOf, lastApplicationDate: dates.at(-1) ?? null, lastBillingDate: lastBillingDay(billing ?? []) };
   if (!asOf) return { ...base, recentStart: null, recent: null, previous: null, perApplicationYen: null, billingRecentYen: null };
-  const recentStart = addDays(asOf, -(WINDOW_DAYS - 1));
-  const previousStart = addDays(recentStart, -WINDOW_DAYS);
+  const { recentStart, previousStart } = windows(asOf);
   const recent = byDate ? countApplications(byDate, recentStart, addDays(asOf, 1)) : null;
   const previous = byDate ? countApplications(byDate, previousStart, recentStart) : null;
   const windowBilling = billingInWindow(billing ?? [], recentStart, asOf);

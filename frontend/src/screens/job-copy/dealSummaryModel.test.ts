@@ -20,7 +20,7 @@ describe('dealSummaryModel', () => {
     listing('a', 20, 10, [bill('2026-09-15', '2026-10-12', 28000)]),
     listing('b', 9, 11, [bill('2026-09-15', '2026-10-12', 14000)]),
     listing('c', 10, 10, [bill('2026-09-15', '2026-10-12', 18000)]),
-    listing('d', 0, 0, [bill('2026-01-01', '2026-01-31', 5000)], true),
+    listing('d', 0, 0, [bill('2026-01-01', '2026-01-31', 5000), bill('2026-09-15', '2026-10-12', 0)], true),
   ];
 
   it('合計: 20/9/10/0 → 39件、前は31件、課金6万円 → 1件あたり1,538円', () => {
@@ -39,10 +39,10 @@ describe('dealSummaryModel', () => {
     expect(n.perApplication).toBe(2800);
   });
 
-  it('応募日が未取得の求人は 0 にせず、合計に入れない', () => {
+  it('応募数を取得できない求人があれば合計は未取得', () => {
     const unknown: DealListingInput = { ...listing('x', 5, 0), byDate: null };
     const totals = dealTotals([listing('a', 4, 2), unknown], ASOF);
-    expect(totals.recent).toBe(4);
+    expect(totals.recent).toBeNull();
     expect(totals.unknownApplications).toBe(1);
     expect(dealTotals([unknown], ASOF).recent).toBeNull();
   });
@@ -127,7 +127,7 @@ describe('dealSummaryModel', () => {
     expect(event?.before).toBe(36);
   });
 
-  it('課金の不明: 終了した求人の課金が分からなければ合計は null。窓の外にしか課金が無い求人は 0円', () => {
+  it('課金の不明: 終了した求人の課金が分からなければ合計は null。28日分の課金が0円の求人は0円', () => {
     const noBilling = [...listings.slice(0, 3), listing('d', 0, 0, [], true)];
     const flagged = dealTotals(noBilling, ASOF);
     expect(flagged.unknownBilling).toBe(1);

@@ -39,7 +39,7 @@ export function CompanyView({ company, billingByJob, onName, onOpenDeal, onOpenL
     void loadCompanyDeals(company.id).then(result => {
       if (controller.signal.aborted) return;
       setLoadedScope(scope);
-      if (result.ok) { setDeals(result.data); setError(''); if (result.data.company.name) report.current(result.data.company.name); } else setError(failure(result.error));
+      if (result.ok) { setDeals(result.data); setError(''); if (result.data.company.name) report.current(result.data.company.name); } else { setDeals(null); setError(failure(result.error)); }
     });
     return () => { controller.abort(); };
   }, [company.id, scope]);
@@ -52,9 +52,10 @@ export function CompanyView({ company, billingByJob, onName, onOpenDeal, onOpenL
     setBusy(false);
   };
   const visibleDeals = loadedScope === scope ? deals : null;
+  const displayName = [visibleDeals?.company.name, company.name].find(name => name?.trim()) ?? `事業所 ${company.id}`;
   const Container = embedded ? 'div' : 'main';
   return <Container className="jc-detail jh-home cl-view" id={embedded ? undefined : "job-details"} tabIndex={-1}>
-    <header className="jh-head"><div>{embedded ? <h3>{company.name || (visibleDeals?.company.name ?? '顧客')}</h3> : <h1>{company.name || (visibleDeals?.company.name ?? '顧客')}</h1>}</div></header>
+    <header className="jh-head"><div>{embedded ? <h3>{displayName}</h3> : <h1>{displayName}</h1>}</div></header>
     {error && loadedScope === scope && <p role="alert">{error}</p>}{busy && <p role="status">選んだ求人を読み込んでいます…</p>}
     {!visibleDeals && (!error || loadedScope !== scope) && <p role="status">求人を読み込んでいます…</p>}
     {visibleDeals && <CompanyListings companyId={company.id} deals={visibleDeals.deals} billingByJob={billingByJob} onOpenDeal={onOpenDeal} onOpenListing={row => { void open(row); }} />}

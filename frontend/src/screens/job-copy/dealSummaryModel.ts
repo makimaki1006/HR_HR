@@ -17,6 +17,7 @@ export interface DealListingInput {
   media: 'hrh' | 'airwork' | 'reclogi';
   /** 掲載終了。終了した求人は、掲載していた間の応募と課金を合計に含める。 */
   ended: boolean;
+  live?: boolean;
   /** 応募日別の件数。取得できていないときは null。 */
   byDate: Record<string, number> | null;
   /** この求人の課金 (課金CSV)。取り込みが無ければ空。 */
@@ -38,7 +39,7 @@ function overlapIn(overlap: Overlap, from: string, toExclusive: string): number 
 /**
  * 案件の「直近4週」の終わりの日。応募データがある求人の取得日のうち、いちばん早い日
  * (全部の求人のデータがそろっている最後の日)。ひとつも無ければ null。
- * 求人の取得日は record.overallApplications.fetchedAt の JST の日 (#185 の帯と同じ定義)。
+ * 索引の集計基準日を使う。旧形式の応答は応募を取得したJSTの日を使う。
  */
 export function dealCutoff(listings: readonly DealListingInput[]): string | null {
   const dates = listings.filter(listing => listing.byDate && listing.fetchedDate).map(listing => listing.fetchedDate ?? '');
@@ -54,7 +55,7 @@ export interface ListingNumbers {
   perApplication: number | null;
 }
 
-/** [asOf の 28 日前, asOf] が直近4週、その前の 28 日が前の4週。asOf は今日。 */
+/** [asOf の 27 日前, asOf] が直近4週、その前の 28 日が前の4週。asOf は集計基準日。 */
 export function windows(asOf: string): { recentStart: string; previousStart: string; end: string } {
   return { recentStart: addDays(asOf, -(WINDOW_DAYS - 1)), previousStart: addDays(asOf, -(2 * WINDOW_DAYS - 1)), end: addDays(asOf, 1) };
 }
@@ -68,15 +69,17 @@ function overlapDays(start: string, end: string, from: string, toExclusive: stri
 
 /** from〜toExclusive にかかった課金 (期間の金額を日割り)。足せない・金額なし・課金データなしは null。 */
 export function billingInRange(entries: readonly BillingEntry[], from: string, toExclusive: string): number | null {
-  if (!entries.length || billingOverlaps(entries)) return null;
+  const relevant = entries.filter(entry => /^\d{4}-\d{2}-\d{2}$/.test(entry.start) && /^\d{4}-\d{2}-\d{2}$/.test(entry.end) && entry.start <= entry.end && entry.start < toExclusive && entry.end >= from);
+  if (!relevant.length || billingOverlaps(relevant)) return null;
+  let covered = 0;
   let total = 0;
-  for (const entry of entries) {
+  for (const entry of relevant) {
     const days = overlapDays(entry.start, entry.end, from, toExclusive);
-    if (days === 0) continue;
+    covered += days;
     if (entry.amountYen === null) return null;
     total += entry.amountYen * days / (daysBetween(entry.start, entry.end) + 1);
   }
-  return Math.round(total);
+  return covered === daysBetween(from, toExclusive) ? Math.round(total) : null;
 }
 
 export function listingNumbers(listing: DealListingInput, asOf: string): ListingNumbers {
@@ -104,31 +107,26 @@ export interface DealTotals {
   excludedBilling: number;
 }
 
-export function dealTotals(listings: readonly DealListingInput[], asOf: string, overlap: Overlap = {}): DealTotals {
+export function dealTotals(listings: readonly DealListingInput[], asOf: string, overlap: Overlap = {}, scopeDates?: Record<string, number> | null): DealTotals {
   const { recentStart, previousStart, end } = windows(asOf);
   const numbers = listings.map(listing => listingNumbers(listing, asOf));
   const known = numbers.filter(n => n.recent !== null);
   const sum = (values: (number | null)[]) => values.reduce<number>((total, value) => total + (value ?? 0), 0);
-  const recent = known.length ? sum(known.map(n => n.recent)) - overlapIn(overlap, recentStart, end) : null;
-  const billed = listings.map((listing, index) => ({ listing, n: numbers[index] })).filter(item => !item.listing.billingUnavailable);
-  const excludedBilling = listings.length - billed.length;
-  const unknownBilling = billed.filter(item => item.n?.billing === null).length;
+  const recent = dealApplicationsBetween(listings, recentStart, end, overlap, scopeDates);
+  const unknownBilling = numbers.filter(n => n.billing === null).length;
   const unknownApplications = numbers.length - known.length;
-  const billedUnknownApps = billed.filter(item => item.n?.recent === null).length;
-  const billing = billed.length && unknownBilling === 0 ? sum(billed.map(item => item.n?.billing ?? null)) : null;
-  // 課金のない求人があるときは、課金のある求人だけの応募で割る (重なる応募の引き算は求人を絞れないので使わない)。
-  const billedRecent = excludedBilling === 0 ? recent : billedUnknownApps === billed.length ? null : sum(billed.map(item => item.n?.recent ?? null));
+  const billing = numbers.length && !unknownBilling ? sum(numbers.map(n => n.billing)) : null;
   return {
     recent,
-    previous: known.length ? sum(known.map(n => n.previous)) - overlapIn(overlap, previousStart, recentStart) : null,
+    previous: dealApplicationsBetween(listings, previousStart, recentStart, overlap, scopeDates),
     unknownApplications,
     billing,
     unknownBilling,
-    perApplication: billing !== null && billedRecent && billedUnknownApps === 0 ? Math.round(billing / billedRecent) : null,
+    perApplication: billing !== null && recent && !unknownApplications ? Math.round(billing / recent) : null,
     listings: listings.length,
-    live: listings.filter(listing => !listing.ended).length,
+    live: listings.filter(listing => listing.live ?? !listing.ended).length,
     ended: listings.filter(listing => listing.ended).length,
-    excludedBilling,
+    excludedBilling: listings.filter(listing => listing.billingUnavailable).length,
   };
 }
 
@@ -149,29 +147,29 @@ export interface WeeklySeries {
   /** 求人ごとの週ごとの応募。応募日が未取得の求人は counts が null。 */
   perListing: { id: string; counts: number[] | null }[];
   /** 案件の合計の週ごとの応募 (応募日が分かる求人だけ。重なる応募は1回だけ)。 */
-  total: number[];
+  total: (number | null)[];
   /** 週ごとの課金の合計 (日割り)。課金が分からない求人がひとつでもあれば null。 */
-  billing: number[] | null;
+  billing: (number | null)[] | null;
 }
 
-export function weeklySeries(listings: readonly DealListingInput[], asOf: string, overlap: Overlap = {}, weekCount = 12): WeeklySeries {
+export function weeklySeries(listings: readonly DealListingInput[], asOf: string, overlap: Overlap = {}, weekCount = 12, scopeDates?: Record<string, number> | null): WeeklySeries {
   const last = weekStart(asOf);
   const weeks = Array.from({ length: weekCount }, (_, i) => addDays(last, -7 * (weekCount - 1 - i)));
+  const weekEnd = (week: string) => week === last ? addDays(asOf, 1) : addDays(week, 7);
   const perListing = listings.map(listing => ({
     id: listing.id,
-    counts: listing.byDate ? weeks.map(week => countApplications(listing.byDate ?? undefined, week, addDays(week, 7))) : null,
+    counts: listing.byDate ? weeks.map(week => countApplications(listing.byDate ?? undefined, week, weekEnd(week))) : null,
   }));
-  const total = weeks.map((week, i) => perListing.reduce((sum, row) => sum + (row.counts?.[i] ?? 0), 0) - overlapIn(overlap, week, addDays(week, 7)));
-  const billedListings = listings.filter(listing => !listing.billingUnavailable);
-  const cells = weeks.map(week => billedListings.map(listing => billingInRange(listing.billing, week, addDays(week, 7))));
-  const billing = billedListings.length > 0 && cells.every(row => row.every(cell => cell !== null)) ? cells.map(row => row.reduce<number>((sum, cell) => sum + cell, 0)) : null;
+  const total = weeks.map(week => dealApplicationsBetween(listings, week, weekEnd(week), overlap, scopeDates));
+  const cells = weeks.map(week => listings.map(listing => listing.billingUnavailable ? null : billingInRange(listing.billing, week, weekEnd(week))));
+  const billing = listings.length > 0 && cells.some(row => row.every(cell => cell !== null)) ? cells.map(row => row.every(cell => cell !== null) ? row.reduce((sum, cell) => sum + cell, 0) : null) : null;
   return { weeks, perListing, total, billing };
 }
 
 export interface CumulativeSeries {
   weeks: string[];
   /** 各週の終わりまでの応募の累計（案件の合計。重なる応募は1回だけ）。 */
-  cumulative: number[];
+  cumulative: (number | null)[];
   /** 起点: 契約開始から／契約開始が分からず直近の週／長すぎて直近の上限の週。 */
   basis: 'contract' | 'recent' | 'limit';
 }
@@ -180,7 +178,7 @@ export interface CumulativeSeries {
 const CUMULATIVE_MAX_WEEKS = 104;
 
 /** 契約開始からの応募の累計。契約開始が分からなければ、週ごとの応募と同じ12週の累計。 */
-export function cumulativeSeries(listings: readonly DealListingInput[], asOf: string, overlap: Overlap, contractStart: string | null, fallbackWeeks: readonly string[]): CumulativeSeries {
+export function cumulativeSeries(listings: readonly DealListingInput[], asOf: string, overlap: Overlap, contractStart: string | null, fallbackWeeks: readonly string[], scopeDates?: Record<string, number> | null): CumulativeSeries {
   const last = weekStart(asOf);
   const known = contractStart !== null && contractStart <= asOf;
   const first = known ? weekStart(contractStart) : fallbackWeeks[0] ?? last;
@@ -190,8 +188,10 @@ export function cumulativeSeries(listings: readonly DealListingInput[], asOf: st
   let running = 0;
   const cumulative = weeks.map(week => {
     const from = known && contractStart > week ? contractStart : week;
-    const to = addDays(week, 7);
-    running += listings.reduce((sum, listing) => sum + countApplications(listing.byDate ?? undefined, from, to), 0) - overlapIn(overlap, from, to);
+    const to = week === last ? addDays(asOf, 1) : addDays(week, 7);
+    const total = dealApplicationsBetween(listings, from, to, overlap, scopeDates);
+    if (total === null) return null;
+    running += total;
     return running;
   });
   return { weeks, cumulative, basis: !known ? 'recent' : first < floor ? 'limit' : 'contract' };
@@ -214,15 +214,15 @@ export interface DealEvent {
 }
 
 /** 案件の応募の合計 (応募日が分かる求人だけ) の [from, toExclusive)。 */
-export function dealApplicationsBetween(listings: readonly DealListingInput[], from: string, toExclusive: string, overlap: Overlap = {}): number | null {
-  const known = listings.filter(listing => listing.byDate);
-  if (!known.length) return null;
-  return known.reduce((sum, listing) => sum + countApplications(listing.byDate ?? undefined, from, toExclusive), 0) - overlapIn(overlap, from, toExclusive);
+export function dealApplicationsBetween(listings: readonly DealListingInput[], from: string, toExclusive: string, overlap: Overlap = {}, scopeDates?: Record<string, number> | null): number | null {
+  if (scopeDates === null || !listings.length || listings.some(listing => listing.byDate === null)) return null;
+  if (scopeDates) return countApplications(scopeDates, from, toExclusive);
+  return listings.reduce((sum, listing) => sum + countApplications(listing.byDate ?? undefined, from, toExclusive), 0) - overlapIn(overlap, from, toExclusive);
 }
 
 /** 応募データの最初の日 (どの求人でもいちばん古い応募の日)。 */
-export function firstDataDate(listings: readonly DealListingInput[]): string | null {
-  const dates = listings.flatMap(listing => Object.entries(listing.byDate ?? {}).filter(([, count]) => count > 0).map(([date]) => date));
+export function firstDataDate(listings: readonly DealListingInput[], asOf?: string): string | null {
+  const dates = listings.flatMap(listing => Object.entries(listing.byDate ?? {}).filter(([day, count]) => count > 0 && (!asOf || day <= asOf)).map(([date]) => date));
   return dates.length ? dates.reduce((a, b) => a < b ? a : b) : null;
 }
 
@@ -303,9 +303,9 @@ const KIND_ORDER: Record<DealEventKind, number> = { start: 0, body: 1, image: 1,
  * 古い順に番号を付け、新しい順で返す。課金は期間の開始・停止。本文・画像は変えた日のすべて
  * （HubSpot の履歴は新しい 20 件までなので、それより前の変更は出ない）。掲載の開始・終了・再開も出す。
  */
-export function dealEvents(listings: readonly DealListingInput[], sources: readonly EventSource[], asOf: string, titleOf: (id: string) => string, formatYen: (value: number) => string, overlap: Overlap = {}, only?: ReadonlySet<string>): DealEvent[] {
+export function dealEvents(listings: readonly DealListingInput[], sources: readonly EventSource[], asOf: string, titleOf: (id: string) => string, formatYen: (value: number) => string, overlap: Overlap = {}, only?: ReadonlySet<string>, scopeDates?: Record<string, number> | null): DealEvent[] {
   const events: Omit<DealEvent, 'n' | 'before' | 'after' | 'beforeIncomplete'>[] = [];
-  const first = firstDataDate(listings);
+  const first = firstDataDate(listings, asOf);
   // only: 出来事を出す求人（応募・課金を読んだ先頭の求人）。応募の前後の数は全部の求人で数える。
   const included = (id: string) => !only || only.has(id);
   for (const listing of listings.filter(item => included(item.id))) {
@@ -338,9 +338,9 @@ export function dealEvents(listings: readonly DealListingInput[], sources: reado
     return {
       ...event,
       n: index + 1,
-      before: beforeIncomplete ? null : dealApplicationsBetween(listings, beforeStart, event.date, overlap),
+      before: beforeIncomplete ? null : dealApplicationsBetween(listings, beforeStart, event.date, overlap, scopeDates),
       beforeIncomplete,
-      after: complete ? dealApplicationsBetween(listings, event.date, afterEnd, overlap) : null,
+      after: complete ? dealApplicationsBetween(listings, event.date, afterEnd, overlap, scopeDates) : null,
     };
   }).reverse();
 }
@@ -365,10 +365,10 @@ export function eventWeekMarks(events: readonly Pick<DealEvent, 'n' | 'date' | '
 export interface MediaCutoff { media: 'hrh' | 'airwork' | 'reclogi'; lastApplication: string | null; lastBilling: string | null; /** 応募の記録を取得できた求人がある（最後の応募が無ければ「なし」、取得できていなければ「不明」）。 */ fetched: boolean }
 
 /** 媒体ごとの、応募と課金がどの日まであるか。 */
-export function mediaCutoffs(listings: readonly DealListingInput[]): MediaCutoff[] {
+export function mediaCutoffs(listings: readonly DealListingInput[], asOf?: string): MediaCutoff[] {
   return (['hrh', 'airwork', 'reclogi'] as const).filter(media => listings.some(listing => listing.media === media)).map(media => {
     const own = listings.filter(listing => listing.media === media);
-    const dates = own.flatMap(listing => Object.entries(listing.byDate ?? {}).filter(([, count]) => count > 0).map(([date]) => date));
+    const dates = own.flatMap(listing => Object.entries(listing.byDate ?? {}).filter(([day, count]) => count > 0 && (!asOf || day <= asOf)).map(([date]) => date));
     const ends = own.flatMap(listing => listing.billing.map(entry => entry.end));
     return { media, lastApplication: dates.length ? dates.reduce((a, b) => a > b ? a : b) : null, lastBilling: ends.length ? ends.reduce((a, b) => a > b ? a : b) : null, fetched: own.some(listing => listing.byDate !== null) };
   });
@@ -388,19 +388,19 @@ export const ROLLUP_RULES = {
   period: '契約期間では絞らず、取得できている全期間',
   /** 事業所 = 案件に結び付いた会社。 */
   company: '事業所は、案件に結び付いた会社',
-  /** 案件が多い事業所は先頭だけ集計する。 */
-  maxDeals: 10,
 } as const;
 
 export interface DealGroup { id: string; name: string; inputs: DealListingInput[]; overlap: Overlap }
 
 /** 事業所の集計に使う求人 (同じ求人は1回だけ) と、重なる応募 (日ごとに、案件のうち最大のもの)。 */
-export function companyRollup(groups: readonly DealGroup[]): { inputs: DealListingInput[]; overlap: Overlap } {
+export function companyRollup(groups: readonly DealGroup[], scopeOverlap: Overlap = groups.length === 1 ? groups[0]?.overlap ?? {} : {}): { inputs: DealListingInput[]; overlap: Overlap } {
   const byId = new Map<string, DealListingInput>();
-  for (const group of groups) for (const input of group.inputs) if (!byId.has(input.id)) byId.set(input.id, input);
-  const overlap: Record<string, number> = {};
-  for (const group of groups) for (const [day, value] of Object.entries(group.overlap)) overlap[day] = Math.max(overlap[day] ?? 0, value);
-  return { inputs: [...byId.values()], overlap };
+  for (const group of groups) for (const input of group.inputs) {
+    const prior = byId.get(input.id);
+    if (!prior) byId.set(input.id, input);
+    else if (!prior.inOtherDeals) byId.set(input.id, { ...prior, inOtherDeals: true });
+  }
+  return { inputs: [...byId.values()], overlap: scopeOverlap };
 }
 
 /** 求人の「比べる Indeed 職種」の指定状況。どの求人にも状態が無い（古い応答）ときは null。 */

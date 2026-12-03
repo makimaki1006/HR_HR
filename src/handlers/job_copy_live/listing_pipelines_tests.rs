@@ -14,6 +14,9 @@ fn defs() -> Defs {
         {"id":"22417753","label":"商談管理_計上","stages":[{"id":"x","label":"計上済","metadata":{"isClosed":"true"}}]}
     ]}))
 }
+fn day() -> chrono::NaiveDate {
+    chrono::NaiveDate::from_ymd_opt(2026, 10, 4).unwrap()
+}
 fn listing(id: &str, deals: &[&str], status: &str, apps: Option<(i64, i64)>) -> Listing {
     Listing {
         id: id.into(),
@@ -35,13 +38,15 @@ fn listing(id: &str, deals: &[&str], status: &str, apps: Option<(i64, i64)>) -> 
         deal_ids: deals.iter().map(|d| d.to_string()).collect(),
         summary: Summary::default(),
         body_summary: None,
+        applications: apps.map(|(n, _)| home::tests::fixture_apps(id, 0, n, day())),
         indexed_application_count: None,
-        perf: apps.map(|(a, c)| home::PerfDigest {
+        perf: apps.map(|(_, c)| home::PerfDigest {
+            costs: vec![(day() - chrono::Duration::days(27), day(), Some(c as f64))],
+            recent_cost: c,
+            recent_apps: 99,
+            prev_apps: 0,
             comparison_recent: None,
             latest_end: chrono::NaiveDate::from_ymd_opt(2026, 10, 4).unwrap(),
-            recent_apps: a,
-            recent_cost: c,
-            prev_apps: 0,
         }),
     }
 }
@@ -69,7 +74,7 @@ fn deals_in_other_pipelines_are_dropped_and_names_come_from_definitions() {
         deal("2", "22417753", "x", "2026-09-02T00:00:00Z"),
         deal("3", "743961896", "zz", "2026-09-03T00:00:00Z"),
     ];
-    let rows = build_rows(&records, &defs(), None);
+    let rows = build_rows(&records, &defs(), None, day());
     assert_eq!(
         rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
         ["3", "1"]
@@ -94,7 +99,7 @@ fn active_deals_come_first_then_newest_created() {
         deal("2", "21596025", "s1", "2026-05-01T00:00:00Z"),
         deal("3", "21596025", "s1", "2026-08-01T00:00:00Z"),
     ];
-    let rows = build_rows(&records, &defs(), None);
+    let rows = build_rows(&records, &defs(), None, day());
     assert_eq!(
         rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
         ["3", "2", "1"]
@@ -103,10 +108,11 @@ fn active_deals_come_first_then_newest_created() {
 }
 
 #[test]
-fn listing_counts_use_live_listings_and_their_four_weeks() {
+fn deal_counts_include_ended_listings_and_distinguish_empty_from_unavailable() {
     let records = vec![
         deal("1", "21596025", "s1", "2026-09-01T00:00:00Z"),
         deal("2", "21596025", "s1", "2026-08-01T00:00:00Z"),
+        deal("3", "21596025", "s1", "2026-07-01T00:00:00Z"),
     ];
     let listings = vec![
         listing("a", &["1"], "掲載中", Some((3, 12_000))),
@@ -114,14 +120,27 @@ fn listing_counts_use_live_listings_and_their_four_weeks() {
         listing("c", &["1"], "掲載終了", Some((9, 99_000))),
         listing("d", &["2"], "掲載中", None),
     ];
-    let rows = build_rows(&records, &defs(), Some(&listings));
+    let rows = build_rows(&records, &defs(), Some(&listings), day());
     let one = rows.iter().find(|r| r.id == "1").unwrap();
     assert_eq!((one.listings_total, one.listings_live), (Some(3), Some(2)));
-    assert_eq!((one.recent_apps, one.recent_cost), (Some(5), Some(20_000)));
+    assert_eq!(
+        (one.recent_apps, one.recent_cost),
+        (Some(14), Some(119_000))
+    );
     let two = rows.iter().find(|r| r.id == "2").unwrap();
     assert_eq!((two.listings_total, two.listings_live), (Some(2), Some(2)));
-    // 週ごとの実績のある掲載中の求人が b だけ。
-    assert_eq!((two.recent_apps, two.recent_cost), (Some(2), Some(8_000)));
+    // One unavailable listing makes the second deal incomplete.
+    assert_eq!((two.recent_apps, two.recent_cost), (None, None));
+    let three = rows.iter().find(|r| r.id == "3").unwrap();
+    assert_eq!(
+        (
+            three.listings_total,
+            three.listings_live,
+            three.recent_apps,
+            three.recent_cost
+        ),
+        (Some(0), Some(0), Some(0), None)
+    );
 }
 
 #[test]
@@ -132,7 +151,7 @@ fn current_deal_is_the_newest_active_one_or_else_the_newest_overall() {
         deal("2", "21596025", "s1", "2026-05-01T00:00:00Z"),
         deal("3", "21596025", "s1", "2026-08-01T00:00:00Z"),
     ];
-    let rows = build_rows(&mixed, &defs(), None);
+    let rows = build_rows(&mixed, &defs(), None, day());
     let current = |rows: &[DealRow]| {
         rows.iter()
             .filter(|r| r.current)
@@ -146,6 +165,6 @@ fn current_deal_is_the_newest_active_one_or_else_the_newest_overall() {
         deal("1", "21596025", "s9", "2026-10-01T00:00:00Z"),
         deal("5", "21596025", "s9", "2025-01-01T00:00:00Z"),
     ];
-    assert_eq!(current(&build_rows(&closed, &defs(), None)), ["1"]);
-    assert!(build_rows(&[], &defs(), None).is_empty());
+    assert_eq!(current(&build_rows(&closed, &defs(), None, day())), ["1"]);
+    assert!(build_rows(&[], &defs(), None, day()).is_empty());
 }

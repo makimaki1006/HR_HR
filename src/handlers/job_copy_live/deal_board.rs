@@ -366,6 +366,7 @@ fn nps(record: &Record) -> Option<f64> {
     })
 }
 pub(super) struct Metrics<'a> {
+    applications_as_of: NaiveDate,
     deals: BTreeMap<String, cs::Deal>,
     medians: [(Option<f64>, usize); 3],
     meetings: &'a MeetingData,
@@ -385,6 +386,7 @@ impl<'a> Metrics<'a> {
             .cloned()
             .collect();
         Self {
+            applications_as_of: today,
             medians: cpa_band_medians(&population, today),
             deals,
             meetings,
@@ -500,7 +502,7 @@ impl<'a> Metrics<'a> {
     ) -> Vec<DealBoardRow> {
         let (owner, _) = snapshot.selection(query, email);
         snapshot.deals.iter().filter(|(id, work)| snapshot.matches(id, query.field(), owner.as_deref()) && listings::is_delivery(work.record.value("pipeline")) && !cs::is_excluded_deal(work.record.value("dealname").unwrap_or(""), work.record.value("dealstage").unwrap_or(""))).map(|(id, work)| {
-            let windows = application_windows(snapshot.facts.get(id), today);
+            let windows = application_windows(snapshot.facts.get(id), self.applications_as_of);
             let d = &self.deals[id];
             let company = snapshot.companies.get(id);
             let consultant = snapshot.owners.iter().find(|o| Some(o.id.as_str()) == work.assignment.consultant.as_deref());
@@ -530,7 +532,7 @@ impl<'a> Metrics<'a> {
                 "previous_application_ids":windows.as_ref().map(|w| &w.previous),
                 "unknown_application_ids":windows.as_ref().map(|w| &w.unknown),
                 "media_recent_applications":null,
-                "applications_out_of_scope":!super::todo_signals::eligible(work, today),
+                "applications_out_of_scope":!super::todo_signals::eligible(work, self.applications_as_of),
                 "first_contract": super::todo_signals::is_first_contract(&work.record),
                 "contract_count": super::todo_signals::contract_count(&work.record),
                 "recontract": super::todo_signals::is_recontract(&work.record),
@@ -559,8 +561,10 @@ pub(super) async fn read(
         let today = owner_todo::today(chrono::Utc::now());
         let meetings = MeetingData::cached().await;
         let options = super::apply_reasons::read_options(listings::service(&access)?).await;
-        let metrics = Metrics::new(&snapshot, &meetings, today)
+        let mut metrics = Metrics::new(&snapshot, &meetings, today)
             .with_selection_options(options.map(|o| o.definitions));
+        metrics.applications_as_of =
+            listings::applications_as_of(listings::service(&access)?).await;
         let mut rows = metrics.rows_in(&snapshot, &query, &email, today, period);
         for row in &mut rows {
             row.media_recent_applications = apps
@@ -568,7 +572,7 @@ pub(super) async fn read(
                 .and_then(|(counts, _, _)| counts.get(&row.id))
                 .map(|(_, recent)| *recent);
         }
-        json!({"status":"ready","rows":rows,"hubspot_portal_id":crate::hubspot::deep_link::hubspot_portal_id(),"sheet_as_of":meetings.as_of,
+        json!({"status":"ready","rows":rows,"applications_as_of":metrics.applications_as_of,"hubspot_portal_id":crate::hubspot::deep_link::hubspot_portal_id(),"sheet_as_of":meetings.as_of,
             "refreshing":view.refreshing,"refresh_failed":view.failed,
             "facts_built_at":view.facts_built_at,"facts_stale":view.facts_stale,
             "applications_status": if view.partial { if view.failed { "unavailable" } else { "preparing" } } else { "ready" },

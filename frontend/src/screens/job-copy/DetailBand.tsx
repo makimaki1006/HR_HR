@@ -28,14 +28,15 @@ function DataLine({ job, n }: { job: JobCopyRecord; n: ReturnType<typeof bandNum
       ? <span role={job.applicationDates === 'failed' ? 'alert' : 'status'} data-testid="band-application-state">{noApplicationDatesText(job)}{job.applicationDates === 'failed' && <RetryApplicants id={job.hubspotId} />}</span>
       : <span data-testid="rail-last-application">最後の応募：{application}</span>}
     <span aria-hidden="true"> ／ </span><span data-testid="rail-last-billing">最後の課金：{n.lastBillingDate ? shortDay(n.lastBillingDate) : 'なし'}</span>
-    {n.asOf && <><span aria-hidden="true"> ／ </span><span data-testid="rail-fetched">取り込み {shortDay(n.asOf)} 時点</span></>}
-    {n.asOf && <InfoTip className="jc-infotip-left" iconFirst label="4週の数え方"><p>直近4週は、応募を取得した{shortDay(n.asOf)}までの28日、前の4週はその前の28日です。上の応募・応募1件の費用・課金は、どれもこの同じ28日で数えます。</p><p>応募は HubSpot に記録された応募日で数えます。課金はこの28日に入る分を日割りで足します。</p><p>「今日」の画面や顧客の求人の表の分類は、媒体の週ごとの実績（応募・課金とも媒体の集計）の最新の週までの4週で数えるため、ここの数字と違うことがあります。</p></InfoTip>}
+    {n.asOf && <><span aria-hidden="true"> ／ </span><span data-testid="rail-fetched">集計基準日 {shortDay(n.asOf)}</span></>}
+    {(job.overallApplications?.missingDate ?? 0) > 0 && <span> ／ 日付不明の応募 {job.overallApplications?.missingDate}件を除く</span>}
+    {n.asOf && <InfoTip className="jc-infotip-left" iconFirst label="4週の数え方"><p>直近4週は、集計基準日 {shortDay(n.asOf)}までの28日、前の4週はその前の28日です。上の応募・応募1件の費用・課金は、どれもこの同じ28日で数えます。</p><p>応募は HubSpot に記録された応募日で数えます。課金はこの28日に入る分を日割りで足します。</p><p>「今日」の気になる求人と顧客の求人のタグは、媒体の週ごとの実績（応募・課金とも媒体の集計）の最新の週までの4週で数えるため、ここの数字と違うことがあります。</p></InfoTip>}
   </p>;
 }
 
 /** 課金のカードの小さな文字。直近4週の途中までしか課金の記録が無いときは、記録の最後の日を添える。 */
 function billingNote(n: ReturnType<typeof bandNumbers>): string {
-  if (n.billingRecentYen === null) return n.lastBillingDate && n.recentStart && n.lastBillingDate < n.recentStart ? '直近4週の課金の記録なし' : '課金データなし';
+  if (n.billingRecentYen === null) return n.lastBillingDate && n.recentStart && n.lastBillingDate < n.recentStart ? '直近4週の課金の記録なし' : '直近4週の課金実績未取得';
   return n.lastBillingDate && n.asOf && n.lastBillingDate < n.asOf ? `課金の記録は${shortDay(n.lastBillingDate)}まで` : '';
 }
 
@@ -89,7 +90,7 @@ export function DetailBand({ job, billing, actions, lastAction, latestEvent, onO
     <div className="jc-band-stats">
     <dl className="jc-band-numbers">
       <div><dt>応募（直近4週）</dt><dd data-testid="band-recent">{n.recent === null ? '—' : `${String(n.recent)}件`}<small>{n.recent === null ? '' : [n.recentStart && n.asOf ? `${shortDay(n.recentStart)}〜${shortDay(n.asOf)}` : '', n.previous === null ? '' : `前の4週は${String(n.previous)}件`].filter(Boolean).join('・')}</small></dd></div>
-      <div><dt>応募1件の費用</dt><dd data-testid="band-per-application">{formatBandYen(n.perApplicationYen)}<small>{n.perApplicationYen === null ? n.billingRecentYen === null ? '課金データなし' : n.recent === 0 ? '応募なし' : '' : '直近4週の課金 ÷ 応募'}</small></dd></div>
+      <div><dt>応募1件の費用</dt><dd data-testid="band-per-application">{formatBandYen(n.perApplicationYen)}<small>{n.perApplicationYen === null ? n.billingRecentYen === null ? '課金実績未取得' : n.recent === 0 ? '算出不可（応募0件）' : '応募実績未取得' : '直近4週の課金 ÷ 応募'}</small></dd></div>
       <div><dt>課金（直近4週）</dt><dd data-testid="band-billing">{formatBandYen(n.billingRecentYen)}<small>{billingNote(n)}</small></dd></div>
     </dl>
     {latestEvent && onOpenLatest && <button type="button" className="jc-band-latest jc-open" data-testid="band-latest-event" title={`最新の変更：${shortDay(latestEvent.date)} ${latestEvent.title}`} onClick={onOpenLatest}><span>最新の変更：{shortDay(latestEvent.date)} {latestEvent.title}</span><span aria-hidden="true" className="jc-band-latest-cue">見る ›</span></button>}

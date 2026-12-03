@@ -230,12 +230,15 @@ mod tests {
         let mut old_rows: Vec<_> = expected.iter().map(|r| listing(r).unwrap()).collect();
         for row in old_rows.iter_mut().chain(rows.iter_mut()) {
             row.deal_ids = vec!["901".into()];
+            let day = chrono::NaiveDate::from_ymd_opt(2026, 10, 16).unwrap();
+            row.applications = Some(super::super::home::tests::fixture_apps(&row.id, 3, 5, day));
             row.perf = Some(super::super::home::PerfDigest {
+                costs: vec![(day - chrono::Duration::days(27), day, Some(12000.0))],
                 comparison_recent: None,
-                latest_end: chrono::NaiveDate::from_ymd_opt(2026, 10, 11).unwrap(),
-                recent_apps: 5,
-                prev_apps: 3,
                 recent_cost: 12000,
+                prev_apps: 3,
+                recent_apps: 5,
+                latest_end: chrono::NaiveDate::from_ymd_opt(2026, 10, 11).unwrap(),
             });
         }
         let mut map = super::super::home::CompanyMap::default();
@@ -247,9 +250,9 @@ mod tests {
         assert_eq!(home.customers.len(), 1);
         assert_eq!(home.customers[0].total_listings, 6);
         assert_eq!(home.customers[0].live_listings, 2);
-        assert_eq!(home.customers[0].recent_apps, 10);
-        assert_eq!(home.customers[0].prev_apps, 6);
-        assert_eq!(home.customers[0].recent_cost, 24000);
+        assert_eq!(home.customers[0].recent_apps, Some(10));
+        assert_eq!(home.customers[0].prev_apps, Some(6));
+        assert_eq!(home.customers[0].recent_cost, Some(24000));
         assert_eq!(
             home.cards.iter().find(|c| c.key == "more").unwrap().count,
             2

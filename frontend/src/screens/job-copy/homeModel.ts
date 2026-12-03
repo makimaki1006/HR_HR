@@ -4,8 +4,8 @@ export type CardKey = 'zero_stay' | 'to_zero' | 'less' | 'more' | 'flat' | 'cost
 export interface HomeRowData { id: string; title: string | null; company: string | null; media: 'hrh' | 'airwork'; recent_apps: number | null; prev_apps: number | null; recent_cost: number | null; latest_week_end: string | null }
 export interface HomeCard { key: CardKey; title: string; rule: string; count: number; listings: HomeRowData[] }
 export interface LatestDeal { name: string | null; stage_label: string | null; active: boolean; created_at: string | null }
-export interface HomeCustomer { company_id: string; name: string | null; deals: number; active_deals: number; latest_deal: LatestDeal | null; live_listings: number; total_listings: number; recent_apps: number; prev_apps: number; recent_cost: number; cost_per_app: number | null }
-export interface HomeData { cards: HomeCard[]; customers: HomeCustomer[]; live_without_company: number; median_cost_per_app: number | null; media_weeks?: MediaWeek[] }
+export interface HomeCustomer { company_id: string; name: string | null; deals: number; active_deals: number; latest_deal: LatestDeal | null; live_listings: number; total_listings: number; missing_date?: number | null; recent_apps: number | null; prev_apps: number | null; recent_cost: number | null; cost_per_app: number | null }
+export interface HomeData { missing_date?: number | null; cards: HomeCard[]; customers: HomeCustomer[]; live_without_company: number; median_cost_per_app: number | null; media_weeks?: MediaWeek[] }
 /** 媒体ごとの実績の時点。最新の週が同じ求人が最も多い週と、それより新しい・古い・実績なしの件数（掲載中の求人）。 */
 export interface MediaWeek { label: string; week_end: string | null; listings: number; newer: number; older: number; no_data: number; total: number }
 /** 例「Indeed：最新の週が 10/11 の求人が最も多い（98件）・それより新しい 12件・実績なし 10件」。 */

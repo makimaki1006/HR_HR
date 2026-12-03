@@ -19,7 +19,7 @@ it('求人ゼロの案件を除き、21案件は20+1に分けて索引を読む'
   expect(api.mock.calls.map(call => new URL(call[0] as string, 'http://localhost').searchParams.get('deal'))).toEqual([
     Array.from({ length: 20 }, (_, i) => String(i + 1)).join(','), '21',
   ]);
-  expect(screen.getByText('過去（掲載終了） 0件')).toBeTruthy();
+  expect(screen.getByText('掲載中以外 0件')).toBeTruthy();
 });
 it('求人がない顧客は索引を呼ばず、空の区分を表示する', async () => {
   render(<CompanyListings {...props} deals={[]} />);
@@ -80,7 +80,7 @@ it('掲載中の求人だけをホームと同じタグで読み、タグを先�
   expect(titles()).toEqual(['合成求人・古い', '合成求人・新しい']);
   const zeroChip = [...liveTable.querySelectorAll('.jh-change-chip')].find(chip => chip.textContent === '応募がゼロになった');
   expect(zeroChip?.getAttribute('title')).toBe('掲載中で、前の4週に応募が1件以上あり、直近4週は0件になった求人。\n判定に使った数字: 前4週 3件 → 直近4週 0件、課金 ¥20,000、〜11/02 の週まで');
-  expect(screen.getByText('期間：タグは週ごとの実績の最新の週までの4週間。表は応募を取得した日までの4週間。')).toBeTruthy();
+  expect(screen.getByText('期間：タグは週ごとの実績の最新の週までの4週間。表はHubSpot応募の集計基準日までの28日間。')).toBeTruthy();
   fireEvent.change(screen.getByRole('combobox', { name: '並べ替え' }), { target: { value: 'changed' } });
   expect(titles()).toEqual(['合成求人・新しい', '合成求人・古い']);
 });

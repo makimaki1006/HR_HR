@@ -53,7 +53,7 @@ export function todayJst(now: Date = new Date()): string {
 }
 /** The day the application counts were taken (falls back to today). */
 export function asOfDate(job: JobCopyRecord, now?: Date  ): string {
-  return jstDate(job.overallApplications?.fetchedAt) ?? todayJst(now);
+  return jstDate(job.overallApplications?.asOf ?? job.overallApplications?.fetchedAt) ?? todayJst(now);
 }
 
 /**

@@ -104,12 +104,11 @@ pub(in crate::handlers::job_copy_live) async fn refresh_listing(
             .into_iter()
             .collect();
         deal_ids.extend(linked_deals.iter().cloned());
-        row.indexed_application_count = Some(
-            index_associations(&reader, &ids, "0-421")
-                .await?
-                .remove(id)
-                .map_or(0, |v| v.len()),
-        );
+        let links = index_associations(&reader, &ids, "0-421").await?;
+        row.indexed_application_count = links.get(id).map(Vec::len);
+        row.applications = super::super::deal_summary::index_dates(&reader, links)
+            .await
+            .remove(id);
         row.deal_ids = deal_ids.into_iter().collect();
         let known: BTreeSet<String> = service
             .listing_index
@@ -328,6 +327,10 @@ mod tests {
                     (Method::POST, "/crm/v4/associations/0-420/0-421/batch/read") => {
                         json!({"results":[{"from":{"id":"900"},"to":[{"toObjectId":1},{"toObjectId":2}]}]})
                     }
+                    (Method::POST, "/crm/v3/objects/0-421/batch/read") => {
+                        assert_eq!(body["inputs"],json!([{"id":"1"},{"id":"2"}]));
+                        json!({"results":[{"id":"1","properties":{"yingmuri":"2026-11-01"}},{"id":"2","properties":{}}]})
+                    }
                     (Method::POST, "/crm/v3/objects/deals/batch/read") => {
                         assert_eq!(body["inputs"], json!([{"id":"30"}]));
                         json!({"results":[{"id":"30","properties":{
@@ -374,7 +377,8 @@ mod tests {
         let new = index.deals.iter().find(|d| d.id == "30").unwrap();
         assert_eq!(new.name.as_deref(), Some("新しい取引"));
         assert_eq!(new.created_at.as_deref(), Some("2026-11-01"));
-        assert_eq!(calls.lock().unwrap().len(), 4);
+        assert_eq!(row.applications.as_ref().unwrap().len(), 2);
+        assert_eq!(calls.lock().unwrap().len(), 5);
     }
 
     #[tokio::test]

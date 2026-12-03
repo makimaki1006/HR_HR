@@ -5,7 +5,7 @@ import { DealSummary } from './DealSummary';
 import type { HubSpotListing } from './hubspotListings';
 import { addDays, todayJst } from './timelineModel';
 const api = vi.hoisted(() => vi.fn());
-vi.mock('../../api/client', async original => ({ ...await original<typeof import('../../api/client')>(), apiGet: api }));
+vi.mock('../../api/client', async original => ({ ...await original<typeof import('../../api/client')>(), apiGet: api, apiPost: api }));
 const charts = vi.hoisted(() => new Map<string, unknown>());
 vi.mock('../../components/EChart', () => ({ EChart: ({ testId, option }: { testId: string; option: unknown }) => { charts.set(testId, option); return <div data-testid={testId} />; } }));
 afterEach(() => { cleanup(); vi.resetAllMocks(); });
@@ -15,7 +15,7 @@ it('案件の合計: 20/9/10/0 → 39件、前の4週31件、課金6万円 → 1
   const day = addDays(todayJst(), -5); const before = addDays(todayJst(), -40);
   const rows = [row('1', '求人A', '公開'), row('2', '求人B', '公開'), row('3', '求人C', '公開'), row('4', '求人D', '公開終了')];
   api.mockImplementation((url: string) => {
-    if (url.includes('deal-applications')) return Promise.resolve({ ok: true, data: { shared_applications: 0, listings: [
+    if (url.includes('deal-applications')) return Promise.resolve({ ok: true, data: { applications_as_of: todayJst(), shared_applications: 0, listings: [
       { listing_id: '1', by_date: { [day]: 20, [before]: 10 } }, { listing_id: '2', by_date: { [day]: 9, [before]: 11 } },
       { listing_id: '3', by_date: { [day]: 10, [before]: 10 } }, { listing_id: '4', by_date: {} }] } });
     if (url.includes('listing-body-dates')) return Promise.resolve({ ok: true, data: { dates: {} } });
@@ -23,7 +23,7 @@ it('案件の合計: 20/9/10/0 → 39件、前の4週31件、課金6万円 → 1
   });
   const start = addDays(todayJst(), -27); const end = todayJst();
   const csv = (amountYen: number) => [{ source: 'csv' as const, start, end, amountYen }];
-  render(<DealSummary deal={{ id: '9', name: '案件', prefecture: '', title: '', media: '' }} billingByJob={{ 'hubspot-history-1': csv(30000), 'hubspot-history-2': csv(15000), 'hubspot-history-3': csv(15000), 'hubspot-history-4': [{ source: 'csv' as const, start: '2026-01-01', end: '2026-01-31', amountYen: 5000 }] }} onOpenListing={vi.fn()} />);
+  render(<DealSummary deal={{ id: '9', name: '案件', prefecture: '', title: '', media: '' }} billingByJob={{ 'hubspot-history-1': csv(30000), 'hubspot-history-2': csv(15000), 'hubspot-history-3': csv(15000), 'hubspot-history-4': csv(0) }} onOpenListing={vi.fn()} />);
   const band = await screen.findByRole('group', { name: '案件の合計' });
   await waitFor(() => { expect(band.textContent).toContain('39件'); });
   expect(band.textContent).toContain('前の4週 31件');
@@ -42,7 +42,7 @@ it('表の上に職種の指定状況・地域・一括指定へのリンク、�
   ];
   const day = addDays(todayJst(), -10);
   api.mockImplementation((url: string) => {
-    if (url.includes('deal-applications')) return Promise.resolve({ ok: true, data: { shared_applications: 0, listings: rows.map(item => ({ listing_id: item.id, by_date: { [day]: 1 } })) } });
+    if (url.includes('deal-applications')) return Promise.resolve({ ok: true, data: { applications_as_of: todayJst(), shared_applications: 0, listings: rows.map(item => ({ listing_id: item.id, by_date: { [day]: 1 } })) } });
     if (url.includes('listing-body-dates')) return Promise.resolve({ ok: true, data: { dates: {}, changes: {
       '12': { body: [`${addDays(todayJst(), -30)}T00:00:00Z`, `${day}T00:00:00Z`], images: [], status: {}, started_on: null },
     } } });
@@ -74,18 +74,18 @@ it('表の上に職種の指定状況・地域・一括指定へのリンク、�
   expect(screen.queryByText('求人の変更は先頭30件の求人の分です。')).toBeNull();
 });
 
-it('求人が31件以上の案件では、出来事は先頭30件の求人の分だと断る', async () => {
+it('31件目の求人の応募も出来事も一覧に含める', async () => {
   const rows = Array.from({ length: 31 }, (_, i) => row(String(200 + i), `求人${String(i)}`, '公開'));
   api.mockImplementation((url: string) => {
-    if (url.includes('deal-applications')) return Promise.resolve({ ok: true, data: { shared_applications: 0, listings: rows.slice(0, 30).map(item => ({ listing_id: item.id, by_date: {} })) } });
+    if (url.includes('deal-applications')) return Promise.resolve({ ok: true, data: { applications_as_of: todayJst(), shared_applications: 0, listings: rows.map((item, i) => ({ listing_id: item.id, by_date: { [todayJst()]: i === 30 ? 5 : 0 } })) } });
     if (url.includes('listing-body-dates')) return Promise.resolve({ ok: true, data: { dates: {}, changes: Object.fromEntries(rows.map(item => [item.id, { body: ['2026-10-01T00:00:00Z'], images: [], status: {}, started_on: null }])) } });
     return Promise.resolve({ ok: true, data: { status: 'ready', total: 31, listings: rows, titles: [], offset: 0, next_offset: null, refreshing: false, refresh_failed: false, index_built_at: '2026-10-12T00:00:00Z' } });
   });
   render(<DealSummary deal={{ id: '8', name: '案件', prefecture: '', title: '', media: '' }} billingByJob={{}} onOpenListing={vi.fn()} />);
   fireEvent.click(await screen.findByRole('tab', { name: '出来事' }));
-  expect(await screen.findByText('求人の変更は先頭30件の求人の分です。')).toBeTruthy();
-  // 31件目（求人30）の本文の変更は出さない。出来事は30件
-  expect(screen.getByRole('button', { name: 'すべて表示（30件）' })).toBeTruthy();
+  expect(screen.getByRole('group', { name: '案件の合計' }).textContent).toContain('5件');
+  fireEvent.click(screen.getByRole('button', { name: 'すべて表示（31件）' }));
+  expect(screen.getByRole('button', { name: /求人30：本文を変えました/ })).toBeTruthy();
 });
 
 it('案件の求人を読めなかったら、色付きの帯と「もう一度読み込む」を出す', async () => {
