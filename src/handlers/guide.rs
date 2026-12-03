@@ -548,7 +548,10 @@ mod tests {
         assert_eq!(t.headers, vec!["知りたいこと", "見るべきタブ"]);
         assert!(t.wide_first_col);
         assert_eq!(t.rows.len(), 10);
-        assert_eq!(t.rows[0][0].spans[0].text, "地域の求人・賃金・人口の統計を見る");
+        assert_eq!(
+            t.rows[0][0].spans[0].text,
+            "地域の求人・賃金・人口の統計を見る"
+        );
         assert_eq!(t.rows[0][1].spans[0].text, "調べる → 地域分析");
         assert_eq!(t.rows[9][1].spans[0].text, "求人票作成");
     }
