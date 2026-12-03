@@ -4,6 +4,7 @@
  * 0 は 0 として出す。データの元が無い行だけ null（画面では「—」か「データなし」）。
  */
 import type { JobCopyRecord } from './data';
+import type { HrhPerformanceRow } from './hrhPerformanceModel';
 import { billingInWindow } from './detailBandModel';
 import type { ListingEvent } from './listingEventsModel';
 import { addDays, countApplications, daysBetween, todayJst } from './timelineModel';
@@ -21,6 +22,8 @@ export interface LifelineWeek {
   hubspotApplications: number | null;
   /** 媒体（Indeed / AirWork）の集計の応募数。 */
   mediaApplications: number | null;
+  /** 週ごとの実績の元の行（応募開始・有料と無料の内訳を含む）。この週に実績が無ければ null。 */
+  perf: HrhPerformanceRow | null;
 }
 export interface Lifeline {
   weeks: LifelineWeek[];
@@ -68,6 +71,7 @@ export function buildLifeline(job: JobCopyRecord, events: readonly ListingEvent[
       clicks: row ? row.clicks : null,
       hubspotApplications: byDate ? countApplications(byDate, monday, addDays(sunday, 1)) : null,
       mediaApplications: row ? row.applications : null,
+      perf: row ?? null,
     });
   }
   const lifeline: Lifeline = { weeks, startIndex: null, endIndex: null, todayIndex: null, hasPerformance: perf.length > 0, mediaLabel };

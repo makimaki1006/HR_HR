@@ -3,9 +3,12 @@
 // shared App Shell (which needs /api/nav from Rust). Sends no request to the backend.
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
+import { demoPerformanceV2Job, jobs } from '../screens/job-copy/data';
 import { JobCopyScreen } from '../screens/job-copy/JobCopyScreen';
 import '../styles/app.css';
 
+// 新しい形の実績を持つ架空の求人を足して、推移タブの見た目を確かめられるようにする
+if (!jobs.includes(demoPerformanceV2Job)) jobs.push(demoPerformanceV2Job);
 const url = new URL(window.location.href);
 if (url.searchParams.get('demo') !== '1') {
   url.searchParams.set('demo', '1');

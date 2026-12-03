@@ -1,0 +1,35 @@
+import { md } from './listingEventsModel';
+import { funnelRates, FUNNEL_WEEKS } from './performanceFunnelModel';
+import type { FunnelCounts, FunnelWindow } from './performanceFunnelModel';
+import { addDays } from './timelineModel';
+
+const num = (value: number | null) => value === null ? '記録なし' : value.toLocaleString('ja-JP');
+const pct = (value: number | null) => value === null ? '—' : `${value.toFixed(1)}%`;
+
+/** 直近4週の「表示 → クリック → 応募開始 → 応募」を1段で見せる。段の間に、次へ進んだ率と前の4週との比べを置く。 */
+export function PerformanceFunnel({ window: win, scope }: { window: FunnelWindow | null; scope: string }) {
+  if (!win) return <p className="lo-note" role="status">{scope}の週ごとの実績がまだ記録されていません。</p>;
+  const { counts, previous } = win;
+  const stages: { label: string; key: keyof FunnelCounts }[] = [
+    { label: '表示', key: 'impressions' }, { label: 'クリック', key: 'clicks' }, { label: '応募開始', key: 'applyStarts' }, { label: '応募', key: 'applications' },
+  ];
+  const rates = funnelRates(counts, previous);
+  const worst = rates.reduce<number>((pick, rate, index) => rate.down && (pick < 0 || (rate.rate ?? 0) / (rate.previous ?? 1) < (rates[pick]?.rate ?? 0) / (rates[pick]?.previous ?? 1)) ? index : pick, -1);
+  return <div className="lt-funnel" role="group" aria-label={`直近${String(FUNNEL_WEEKS)}週の流れ（${scope}）`}>
+    <p className="lt-funnel-range">{md(win.start)}〜{md(addDays(win.end, 6))}の{String(FUNNEL_WEEKS)}週{previous ? '（小さい数字は、その前の4週）' : '（その前の4週の実績は記録がありません）'}</p>
+    <ol className="lt-funnel-row">
+      {stages.flatMap((stage, index) => {
+        const value = counts[stage.key]; const before = previous?.[stage.key] ?? null;
+        const items = [<li key={stage.key} className="lt-fstage"><span className="lt-flabel">{stage.label}</span><b className={value === null ? 'lt-fnone' : undefined}>{num(value)}</b>{before !== null && <small>前4週 {num(before)}</small>}</li>];
+        const rate = rates[index];
+        if (rate) items.push(<li key={`${stage.key}-rate`} className={`lt-frate${rate.down ? ' lt-down' : rate.up ? ' lt-up' : ''}${worst === index ? ' lt-worst' : ''}`} aria-label={`${rate.label} ${pct(rate.rate)}${rate.previous !== null ? `、前の4週は${pct(rate.previous)}` : ''}`}>
+          <span className="lt-flabel">{rate.label}</span><b>{pct(rate.rate)}</b>
+          {rate.previous !== null && <small>{rate.down ? '▼ ' : rate.up ? '▲ ' : ''}前4週 {pct(rate.previous)}</small>}
+          {rate.rate === null && index === 1 && counts.applyStarts === null && <small>応募開始の記録なし</small>}
+        </li>);
+        return items;
+      })}
+    </ol>
+    {worst >= 0 && <p className="lt-funnel-hint">前の4週より落ちているのは「{rates[worst]?.label}」です。</p>}
+  </div>;
+}

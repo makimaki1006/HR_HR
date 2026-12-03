@@ -118,10 +118,10 @@ describe('画面', () => {
   it('週ごとの数字と出来事は 週・応募・課金・閲覧・クリック・出来事 の列で、表のグラフは4つの行と出来事の行', () => {
     view();
     fireEvent.click(screen.getByRole('tab', { name: '推移' }));
-    expect(within(screen.getByRole('table', { name: '週ごとの数字と出来事' })).getAllByRole('columnheader').map(cell => cell.textContent)).toEqual(['週', '応募', '課金', '閲覧', 'クリック', '出来事']);
+    expect(within(screen.getByRole('table', { name: '週ごとの数字と出来事' })).getAllByRole('columnheader').map(cell => cell.textContent)).toEqual(['週', '応募', '課金', '閲覧', 'クリック', '応募開始', '応募（媒体）', '出来事']);
     fireEvent.click(screen.getByRole('button', { name: '表' }));
     const heat = screen.getByRole('table', { name: '週ごとの応募・閲覧・クリック・課金' });
-    expect([...heat.querySelectorAll('tbody th')].map(cell => cell.textContent)).toEqual(['応募', '閲覧', 'クリック', '課金', '出来事']);
+    expect([...heat.querySelectorAll('tbody th')].map(cell => cell.textContent)).toEqual(['応募（HubSpot）', '応募（HRハッカー（Indeed）の週次実績）', '閲覧', 'クリック', '応募開始', '課金', '出来事']);
   });
   it('応募者タブに、その人の応募理由が出る', () => {
     const reasons = { ...job, applicantReasons: { available: true, basis: 'b', fetchedAt: '2026-07-13T00:00:00Z', totalApplicants: 3, totalSourceValues: 0, sourceCounts: {}, missing: 0, blank: 0, truncated: false, selections: [], optionLabels: 'read' as const,

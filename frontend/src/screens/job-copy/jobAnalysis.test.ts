@@ -21,8 +21,14 @@ describe('HR Hacker period metrics', () => {
   it('rejects numeric/wrong job IDs, ambiguous overlapping periods and impossible counts', () => {
     expect(() => parseHrhPerformance(payload(), '1234567')).toThrow();
     expect(() => parseHrhPerformance({ ...payload(), job_id: 1234567 }, '01234567')).toThrow();
-    for (const bad of [{ ...row, clicks: 1001 }, { ...row, cost_yen: -1 }, { ...row, period_start: '2026-02-30' }, { ...row, applications: 1.5 }, { ...row, secret: 'extra' }]) expect(() => parseHrhPerformance({ ...payload(), rows: [bad] }, '01234567')).toThrow();
+    for (const bad of [{ ...row, clicks: 1001 }, { ...row, cost_yen: -1 }, { ...row, period_start: '2026-02-30' }, { ...row, applications: 1.5 }]) expect(() => parseHrhPerformance({ ...payload(), rows: [bad] }, '01234567')).toThrow();
     expect(() => parseHrhPerformance({ ...payload(), rows: [row, { ...row, period_start: '2026-09-10' }] }, '01234567')).toThrow();
+  });
+  it('知らない項目があっても行を捨てず、新しい形（応募開始・有料と無料）も読む', () => {
+    const v2 = parseHrhPerformance({ ...payload(), schema_version: 2, basis: 'total', future: 1, rows: [{ ...row, secret: 'extra', apply_starts: 3, no_paid_ads: false, sponsored: { impressions: 5, clicks: 1, apply_starts: 1, applications: 0, cost_yen: 100 }, organic: 'broken' }] }, '01234567');
+    expect(v2.rows).toHaveLength(1);
+    expect(v2.rows[0]).toMatchObject({ cost_yen: row.cost_yen, apply_starts: 3, sponsored: { cost_yen: 100 } });
+    expect(v2.rows[0]?.organic).toBeUndefined();
   });
 });
 describe('joint demographic reverse search', () => {
