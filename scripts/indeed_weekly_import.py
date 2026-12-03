@@ -11,7 +11,9 @@ sponsored/organic file), and basis "total". Files per week:
   JobsCampaigns_<start>_<end>.csv or ..._total.csv   total (トラフィック「合計」)
   JobsCampaigns_<start>_<end>_sponsored.csv          トラフィック「スポンサー」
   JobsCampaigns_<start>_<end>_organic.csv            トラフィック「オーガニック」 (cost is always 0)
-sponsored + organic must equal total per reference and week; a reference with a mismatch is not written.
+sponsored + organic must equal total per reference and week; for a week that differs, sponsored/organic are written as null (the total is kept) and the count is reported.
+In the default (schema 1) mode a Listing whose stored record is already schema 2 is not written (skipped_v2_record).
+If both X.csv and X_total.csv exist for a week the run stops with an error.
 With --schema 2 the summary properties indeed_apply_starts_last4w / indeed_organic_applications_last4w are
 also written (create them first with scripts/ensure_media_summary_properties.py).
 
@@ -120,8 +122,21 @@ def read_week(path, kind='total'):
     return totals
 
 
+def check_no_duplicate_total(directory):
+    """X.csv and X_total.csv of the same week together: stop instead of silently using one."""
+    seen = {}
+    for path in sorted(Path(directory).iterdir()):
+        week = week_of(path.name)
+        if week is None or kind_of(path.name) != 'total':
+            continue
+        if week in seen:
+            raise RuntimeError('duplicate_total_file_for_week_' + week[0])
+        seen[week] = path
+
+
 def load_dir(directory):
     """-> ({ref: {period_start: row}}, file_count). Only weeks with impressions > 0 or cost > 0 are kept."""
+    check_no_duplicate_total(directory)
     weeks = {}
     files = 0
     for path in sorted(Path(directory).iterdir()):
@@ -149,7 +164,9 @@ def load_dir_v2(directory):
     """-> ({ref: {period_start: v2 row}}, file_count, stats). The row's top numbers come from the total file.
     A week without a total file is skipped. When a sponsored/organic file exists for a week but lacks a
     reference, that reference counts as 0 there. A reference whose sponsored + organic differs from the total
-    in any week is dropped completely (stats: mismatch_ref_weeks / mismatch_refs)."""
+    in a week keeps the total but gets sponsored/organic = null for that week (stats: mismatch_ref_weeks /
+    mismatch_refs)."""
+    check_no_duplicate_total(directory)
     found = {}
     files = 0
     for path in sorted(Path(directory).iterdir()):
@@ -176,7 +193,7 @@ def load_dir_v2(directory):
                 if not breakdown_matches(total, sponsored, organic):
                     stats['mismatch_ref_weeks'] += 1
                     bad.add(ref)
-                    continue
+                    sponsored = organic = None
             if not ((total['impressions'] or 0) > 0 or (total['cost_yen'] or 0) > 0):
                 continue
             weeks.setdefault(ref, {})[start] = {
@@ -184,8 +201,6 @@ def load_dir_v2(directory):
                 **{key: total[key] for key in FIELDS},
                 'sponsored': dict(sponsored) if sponsored is not None else None,
                 'organic': dict(organic) if organic is not None else None}
-    for ref in bad:
-        weeks.pop(ref, None)
     stats['mismatch_refs'] = len(bad)
     return weeks, files, stats
 
@@ -206,8 +221,8 @@ def parse_existing(raw):
 
 
 def shape_row(row, schema):
-    """schema 1: the 6 old keys only. schema 2: the full v2 key set; numbers a v1 record never had are null
-    (apply_starts, sponsored, organic) and the 4 old numbers are kept."""
+    """schema 1: the 6 old keys (a v2 record is never rewritten as v1, see run). schema 2: the full v2 key set;
+    numbers a v1 record never had are null (apply_starts, sponsored, organic) and the 4 old numbers are kept."""
     if schema == 1:
         return {key: row.get(key) for key in V1_KEYS if key in row}
     shaped = {'period_start': row['period_start'], 'period_end': row.get('period_end')}
@@ -349,6 +364,13 @@ class HubSpotClient:
                     break
         return found
 
+    def missing_properties(self, names):
+        response = self.call('GET', f'/crm/v3/properties/{LISTINGS}')
+        if response.status_code != 200:
+            raise RuntimeError('hubspot_properties_failed_%d' % response.status_code)
+        have = {p.get('name') for p in response.json().get('results', [])}
+        return [name for name in names if name not in have]
+
     def batch_update(self, inputs):
         response = self.call('POST', f'/crm/v3/objects/{LISTINGS}/batch/update', {'inputs': inputs})
         if response.status_code == 207:
@@ -358,6 +380,10 @@ class HubSpotClient:
 
 def run(hubspot, directory, apply=False, only_refs=None, limit=None, now=None, schema=1):
     v2_stats = collections.Counter()
+    if schema == 2 and hasattr(hubspot, 'missing_properties'):
+        missing = hubspot.missing_properties(SUMMARY_V2[-2:])
+        if missing:
+            raise RuntimeError('missing_summary_properties: 先に scripts/ensure_media_summary_properties.py --apply が要る')
     if schema == 2:
         weeks, files, v2_stats = load_dir_v2(directory)
     else:
@@ -386,6 +412,11 @@ def run(hubspot, directory, apply=False, only_refs=None, limit=None, now=None, s
             continue
         stats['matched'] += 1
         record = records[0]
+        if schema == 1:
+            stored = parse_existing((record.get('properties') or {}).get(PERF))
+            if stored and stored.get('schema_version') == 2:
+                stats['skipped_v2_record'] += 1
+                continue
         wanted, _ = plan_listing(record['id'], ref, record.get('properties') or {}, list(weeks[ref].values()), captured_at, schema)
         if wanted is None:
             stats['skipped_same'] += 1
@@ -406,7 +437,7 @@ def run(hubspot, directory, apply=False, only_refs=None, limit=None, now=None, s
         extra = {k: v2_stats[k] for k in ('weeks_without_total', 'checked_ref_weeks', 'mismatch_ref_weeks', 'mismatch_refs')}
     return {'mode': 'apply' if apply else 'dry-run', 'schema': schema, **extra, 'files': stats['files'], 'refs': stats['refs'],
             'matched': stats['matched'], 'unmatched': stats['unmatched'], 'to_write': stats['to_write'],
-            'written': stats['written'], 'skipped_same': stats['skipped_same'], 'errors': dict(errors),
+            'written': stats['written'], 'skipped_v2_record': stats['skipped_v2_record'], 'skipped_same': stats['skipped_same'], 'errors': dict(errors),
             'listing_ids': [item['id'] for item in pending] if limit is not None else None}
 
 
