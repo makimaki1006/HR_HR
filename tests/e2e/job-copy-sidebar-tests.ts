@@ -27,7 +27,7 @@ export function sidebarTests() {
       expect((await page.locator('.jc-main').boundingBox())!.width).toBe(width - 48);
       await trigger.click();
       await expect(trigger).toHaveAttribute('aria-expanded', 'true');
-      expect((await page.locator('.jc-list').boundingBox())!.width).toBe(width === 1440 ? 360 : 320);
+      await expect(page.locator('.jc-list')).toHaveCSS('width', width === 1440 ? '360px' : '320px');
       expect((await page.locator('.jc-main').boundingBox())!.width).toBe(width - 48);
     });
   }

@@ -1,13 +1,15 @@
 import { expect, test } from '@playwright/test';
+import { serveLegacyCdnLocally } from './helpers/legacy_cdn';
 import { login } from './helpers/login';
 import { applyReasonFixture } from '../../../frontend/src/screens/job-copy/applyReason.testFixtures';
 import { riskFixture, scopeFixture } from '../../../frontend/src/screens/job-copy/consultantRisk.testFixtures';
 
-test('応募理由の画面: 求人のメニューから開き、期間・地域・表の切り替えで値が変わる', async ({ page }) => {
+test('応募理由の画面: 求人のメニューから開き、期間・地域・表の切り替えで値が変わる', async ({ page, context }) => {
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
   await page.route('**/api/job-copy/consultant-scope?*', route => route.fulfill({ json: scopeFixture }));
   await page.route('**/api/job-copy/consultant-risk?*', route => route.fulfill({ json: riskFixture }));
   await page.route('**/api/job-copy/apply-reasons?*', route => route.fulfill({ json: applyReasonFixture }));
+  await serveLegacyCdnLocally(context);
   await login(page);
   await page.goto('/app/job-copy?view=risk&owner=11&owner_field=consultant');
   const menu = page.getByRole('navigation', { name: '案件管理のメニュー' });
