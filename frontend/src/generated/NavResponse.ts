@@ -7,7 +7,7 @@ import type { NavItem } from "./NavItem";
  */
 export type NavResponse = { user_email: string, is_admin: boolean, 
 /**
- * ヘッダー右側: ガイド (?) / 管理 (admin のみ) / 設定 / ログアウト。
+ * ヘッダー右側: 管理 (admin のみ) / 設定 / ログアウト。
  */
 header_links: Array<NavItem>, 
 /**
