@@ -336,6 +336,27 @@ export function bpoInner(a: Counts, k: 'apo' | 'pool' | '実施' | 'cyomi'): Bpo
 export const denOf = (c: Counts): number =>
   (c['実施'] ?? 0) + (c['未実施'] ?? 0) + (c['未処理'] ?? 0) + (c['要判定'] ?? 0);
 
+/** BPO 経由分の ④ 日が過ぎた分 (旧画面と同じ数え方)。 */
+const bpoDenOf = (c: Counts): number =>
+  (c['bpo_実施'] ?? 0) + (c['bpo_未実施'] ?? 0) + (c['bpo_未処理'] ?? 0) + (c['bpo_要判定'] ?? 0);
+
+/**
+ * ⑥ 商談化率を FS (BPO 経由でない取引) と BPO 経由に分けた 1 行。
+ * BPO 経由の判定はサーバの bpo_rule (BPOアポ取得日が当月か前月) と同じ。FS = 全体 − BPO。
+ * FS と BPO は改行で 2 行に分ける。分母が 0 の側は「—」。全体の分母が 0 なら出さない。
+ */
+export function rateSplit(a: Counts): string | null {
+  const den = denOf(a);
+  if (!den) return null;
+  const bDen = bpoDenOf(a);
+  const bNum = a['bpo_実施'] ?? 0;
+  const fDen = den - bDen;
+  const fNum = (a['実施'] ?? 0) - bNum;
+  const one = (lab: string, n: number, d: number): string =>
+    lab + ' ' + pct(d ? (n / d) * 100 : null) + '（' + fmt(n) + ' ÷ ' + fmt(d) + '）';
+  return one('FS', fNum, fDen) + '\n' + one('BPO', bNum, bDen);
+}
+
 export interface CardSpec {
   key: string;
   lab: string;
@@ -411,6 +432,7 @@ export function monthView(d: SalesKpiData, scope: Scope, teamOf: Record<string, 
       val: rate,
       isPct: true,
       hint: fmt(a['実施'] ?? 0) + ' ÷ ' + fmt(den) + ' 件',
+      sub2: rateSplit(a) ?? undefined,
     },
     {
       key: 'anqrate',

@@ -891,6 +891,13 @@ function render(){
   const rate=den?(a['実施']||0)/den*100:null;
   // BPO経由の内訳（BPOアポ取得日に値があるもの）
   const bpoOf=k=>a['bpo_'+k]||0;
+  // ⑥ 商談化率を FS (BPO 経由でない取引) と BPO 経由に分けた 1 行。FS = 全体 − BPO。
+  // React 画面の calc.ts の rateSplit と同じ。
+  const rateSplit=()=>{if(!den)return '';
+    const bDen=bpoOf('実施')+bpoOf('未実施')+bpoOf('未処理')+bpoOf('要判定'), bNum=bpoOf('実施');
+    const fDen=den-bDen, fNum=(a['実施']||0)-bNum;
+    const one=(lab,n,d)=>lab+' '+pct(d?n/d*100:null)+'（'+fmt(n)+' ÷ '+fmt(d)+'）';
+    return '<span style="color:var(--sub)">'+one('FS',fNum,fDen)+'<br>'+one('BPO',bNum,bDen)+'</span>';};
   const oi=k=>{const v=bpoOf(k),t=k==='apo'?(a.apo||0):(k==='cyomi'?(a.cyomi||0):(a[k]||0));
     return v?'<span style="color:var(--sub)">内 BPO '+fmt(v)+'件'+
       (t?'（'+(v/t*100).toFixed(0)+'%）':'')+'</span>':'';};
@@ -941,7 +948,7 @@ function render(){
      avg:avgLine(AB,tden)},
     {key:'done',lab:'② やった商談',val:a['実施']||0,unit:'件',hint:'ステージが先へ進んだ数',sub2:oi('実施'),
      avg:avgLine(AB,TT['実施']||0)},
-    {key:'rate',lab:'⑥ 商談化率',val:rate,pct:true,hint:fmt(a['実施']||0)+' ÷ '+fmt(den)+' 件'},
+    {key:'rate',lab:'⑥ 商談化率',val:rate,pct:true,hint:fmt(a['実施']||0)+' ÷ '+fmt(den)+' 件',sub2:rateSplit()},
     {key:'anqrate',lab:'⑤ アンケート回収率',val:anqDen?anqNum/anqDen*100:null,pct:true,
      hint:fmt(anqNum)+' ÷ '+fmt(anqDen)+' 件（④ 日が過ぎた分と同じ母数）'},
     {key:'cyomi',lab:'⑨ 持っているCヨミ',val:a.cyomi||0,unit:'件',hint:'決定者と合意できた案件',sub2:oi('cyomi'),
