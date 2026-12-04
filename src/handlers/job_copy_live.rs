@@ -33,6 +33,7 @@ mod consultant_flags;
 mod consultant_good;
 mod consultant_houjin;
 mod consultant_risk;
+mod weekly_benchmark;
 mod deal_application_reasons;
 mod deal_board;
 mod deal_summary;
@@ -2184,6 +2185,10 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         .route("/api/job-copy/home", get(listings::read_home))
         .route("/api/job-copy/deals/{id}/todo", get(owner_todo::read_deal))
         .route("/api/job-copy/recent-changes", get(recent_changes::read))
+        .route(
+            "/api/job-copy/weekly-benchmark",
+            get(weekly_benchmark::read),
+        )
         .route("/api/job-copy/listing-flags", get(listing_flags::read))
         .route("/api/job-copy/apply-reasons", get(apply_reasons::read))
         .route(

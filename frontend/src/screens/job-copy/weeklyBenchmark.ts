@@ -1,0 +1,161 @@
+/**
+ * 「週ごとの応募」の累計グラフに重ねる比べる線と、閲覧数からの予想応募数。
+ * 数え方はユーザー未合意の案（サーバー側は src/handlers/job_copy_live/weekly_benchmark.rs）:
+ *  - 起点: 案件の詳細は契約開始日、求人のページは掲載開始日を 0 日目にして、7 日ごとの経過週でそろえる。
+ *  - 平均の単位: 求人 1 件あたりの累計応募数。案件の詳細では「この案件の求人数 × 1 件あたり平均」にして同じ軸に重ねる。
+ *  - 母数が 5 未満の週は線を切る。同じ職種の求人が 5 件未満なら線を出さない。
+ *  - 予想応募数: 閲覧数の累計 × 応募 ÷ 閲覧（全求人の合計どうし。同じ職種が 5 件以上あればそちらを優先）。
+ */
+import { useEffect, useState } from 'react';
+import { apiGet } from '../../api/client';
+import { performanceBasis } from './hrhPerformanceModel';
+import type { HrhPerformanceCollection, HrhPerformanceRow, PerformanceBasis } from './hrhPerformanceModel';
+import { addDays, countApplications } from './timelineModel';
+import { weekStart } from './dealSummaryModel';
+
+export interface BenchPoint { mean: number | null; n: number }
+export interface BenchRate { apps: number; views: number; listings: number; per_view: number | null }
+export interface WeeklyBenchmark {
+  status: 'ready';
+  min_n: number;
+  /** 案件ごと（契約開始から）の、求人 1 件あたりの累計の平均。 */
+  deals_all: BenchPoint[];
+  /** 求人ごと（掲載開始から）の累計の平均。 */
+  listings_all: BenchPoint[];
+  /** 同じ職種。職種が付いていなければ null。 */
+  title: { name: string; listings: number; enough: boolean; line: BenchPoint[] | null; rate: BenchRate } | null;
+  rate_all: BenchRate;
+}
+export type BenchmarkState = { status: 'loading' } | { status: 'preparing' } | { status: 'failed' } | { status: 'off' } | { status: 'ready'; data: WeeklyBenchmark };
+
+/** 比べる線をサーバーから読む。職種が分からなければ全体の線だけ。 */
+export function useWeeklyBenchmark(title: string | null, enabled: boolean): BenchmarkState {
+  const [state, setState] = useState<{ key: string; value: BenchmarkState } | null>(null);
+  const key = `${enabled ? '1' : '0'}|${title ?? ''}`;
+  useEffect(() => {
+    if (!enabled) return undefined;
+    const controller = new AbortController();
+    const query = title ? `?${new URLSearchParams({ title }).toString()}` : '';
+    void apiGet<WeeklyBenchmark | { status: 'preparing' | 'failed' }>(`/api/job-copy/weekly-benchmark${query}`, { signal: controller.signal, timeoutMs: 30_000 }).then(result => {
+      if (controller.signal.aborted) return;
+      const data = result.ok ? result.data : null;
+      const valid = data !== null && data.status === 'ready' && 'deals_all' in data && Array.isArray(data.deals_all) && Array.isArray(data.listings_all) && typeof data.rate_all === 'object';
+      const value: BenchmarkState = data === null ? { status: 'failed' } : valid ? { status: 'ready', data: data } : data.status === 'preparing' ? { status: 'preparing' } : { status: 'failed' };
+      setState({ key, value });
+    });
+    return () => { controller.abort(); };
+  }, [key, enabled, title]);
+  if (!enabled) return { status: 'off' };
+  return state?.key === key ? state.value : { status: 'loading' };
+}
+
+export interface BenchLines {
+  /** 弊社の全案件（求人）の平均。経過週ごと。 */
+  all: (number | null)[];
+  /** 同じ職種の平均。出せないとき null。 */
+  same: (number | null)[] | null;
+  /** 同じ職種の線を出していない理由（線を出しているときは null）。 */
+  sameNote: string | null;
+}
+
+const align = (points: readonly BenchPoint[], length: number, scale: number): (number | null)[] =>
+  Array.from({ length }, (_, week) => { const mean = points[week]?.mean; return mean === null || mean === undefined ? null : Math.round(mean * scale * 100) / 100; });
+
+/**
+ * 比べる線を、グラフの週（先頭が起点の週）にそろえる。
+ * kind: 'deal' は契約開始から・求人 1 件あたり × scale（この案件の求人数）、'listing' は掲載開始から・そのまま。
+ */
+export function benchLines(data: WeeklyBenchmark, kind: 'deal' | 'listing', length: number, scale: number): BenchLines {
+  const factor = kind === 'deal' ? scale : 1;
+  const all = align(kind === 'deal' ? data.deals_all : data.listings_all, length, factor);
+  const title = data.title;
+  if (!title) return { all, same: null, sameNote: '比べる職種が指定されていないため、同じ職種の線は出していません。' };
+  if (!title.enough || !title.line) return { all, same: null, sameNote: `同じ職種（${title.name}）の求人が少ないため出していません。` };
+  return { all, same: align(title.line, length, factor), sameNote: null };
+}
+
+/** 閲覧数。合計の記録はそのまま、有料だけの記録は有料と無料の内訳が両方あるときだけ足す（サーバーと同じ決まり）。 */
+export function rowViews(row: Pick<HrhPerformanceRow, 'impressions' | 'sponsored' | 'organic'>, basis: PerformanceBasis): number | null {
+  if (basis === 'total') return row.impressions;
+  const sponsored = row.sponsored?.impressions ?? null;
+  const organic = row.organic?.impressions ?? null;
+  return sponsored === null || organic === null ? null : sponsored + organic;
+}
+
+export interface ExpectedView {
+  /** 閲覧数の累計 × 率（閲覧数のある週だけ積み上げる）。 */
+  expected: number[];
+  /** 同じ週だけの実際の応募の累計。 */
+  actual: number[];
+  perView: number;
+  /** 使った率の名前。 */
+  basis: string;
+  weeksWithViews: number;
+  views: number;
+}
+
+/** 使う率。同じ職種で閲覧数のある求人が 5 件以上あればそちら、無ければ全体。 */
+export function pickRate(data: WeeklyBenchmark): { perView: number; label: string; listings: number } | null {
+  const own = data.title?.rate;
+  if (data.title && own?.per_view != null && own.listings >= data.min_n) return { perView: own.per_view, label: `同じ職種（${data.title.name}）`, listings: own.listings };
+  const all = data.rate_all;
+  return all.per_view != null && all.per_view > 0 ? { perView: all.per_view, label: '弊社の全求人', listings: all.listings } : null;
+}
+
+/** 週ごとの閲覧数と応募（閲覧数のある週だけ値を持つ）から、予想と実際の累計を作る。 */
+export function expectedFrom(views: readonly (number | null)[], apps: readonly (number | null)[], perView: number, basis: string): ExpectedView | null {
+  let expected = 0; let actual = 0; let withViews = 0; let total = 0;
+  const e: number[] = []; const a: number[] = [];
+  views.forEach((view, index) => {
+    const app = apps[index];
+    if (view !== null && view > 0 && app !== null && app !== undefined) { expected += view * perView; actual += app; withViews += 1; total += view; }
+    e.push(Math.round(expected * 10) / 10); a.push(actual);
+  });
+  return withViews === 0 ? null : { expected: e, actual: a, perView, basis, weeksWithViews: withViews, views: total };
+}
+
+/** 予想より多い・少ないの言い方。差が 1 件未満・2 割未満のときは「ほぼ同じ」。 */
+export function expectedVerdict(view: ExpectedView): string {
+  const last = view.expected.at(-1) ?? 0;
+  const actual = view.actual.at(-1) ?? 0;
+  const diff = actual - last;
+  if (Math.abs(diff) < 1 || Math.abs(diff) < last * 0.2) return 'ほぼ予想どおりです';
+  return diff > 0 ? '予想より多く応募が来ています' : '予想より応募が少なめです';
+}
+
+/** 求人の「比べる職種」のうち、いちばん多く付いているもの（同じ求人は 1 回だけ）。付いていなければ null。 */
+export function dominantTitle(rows: readonly { id: string; indeed_title?: string | null | undefined; indeed_title_state?: string | undefined }[]): string | null {
+  const counts = new Map<string, number>();
+  for (const row of new Map(rows.map(item => [item.id, item] as const)).values()) {
+    const title = row.indeed_title_state === 'set' ? row.indeed_title?.trim() : undefined;
+    if (title) counts.set(title, (counts.get(title) ?? 0) + 1);
+  }
+  return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'ja'))[0]?.[0] ?? null;
+}
+
+/**
+ * 案件の累計の週ごとに、閲覧数と応募を求人ごとに突き合わせて足す。
+ * 閲覧数が記録されている求人・週だけ数える（その求人のその週の応募を、その週の閲覧数と対にする）。
+ */
+export function dealViewPairs(weeks: readonly string[], contractStart: string | null, inputs: readonly { id: string; byDate: Record<string, number> | null }[], perf: ReadonlyMap<string, HrhPerformanceCollection | undefined>): { views: (number | null)[]; apps: (number | null)[] } {
+  const views: (number | null)[] = weeks.map(() => null);
+  const apps: (number | null)[] = weeks.map(() => null);
+  for (const input of inputs) {
+    const collection = perf.get(input.id);
+    if (!collection || !input.byDate) continue;
+    const basis = performanceBasis(collection);
+    const byWeek = new Map<string, number>();
+    for (const row of collection.rows) {
+      const view = rowViews(row, basis);
+      if (view !== null) byWeek.set(weekStart(row.period_start), (byWeek.get(weekStart(row.period_start)) ?? 0) + view);
+    }
+    weeks.forEach((week, index) => {
+      const view = byWeek.get(week);
+      if (view === undefined) return;
+      const from = contractStart !== null && contractStart > week ? contractStart : week;
+      views[index] = (views[index] ?? 0) + view;
+      apps[index] = (apps[index] ?? 0) + countApplications(input.byDate ?? undefined, from, addDays(week, 7));
+    });
+  }
+  return { views, apps };
+}

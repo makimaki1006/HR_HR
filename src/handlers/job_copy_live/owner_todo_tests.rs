@@ -842,6 +842,7 @@ async fn restored_facts_keep_their_age_and_remain_visible_during_refresh() {
             unknown_dates: 0,
             days: vec![today(built)],
             listings: None,
+            curves: None,
         },
     )]);
     report_snapshot::persist(
@@ -934,6 +935,7 @@ fn measure_synthetic_facts_500_deals_30000_applications() {
                     unknown_dates: 0,
                     days: (0..60).map(|j| day - chrono::Duration::days(j)).collect(),
                     listings: Some(1),
+                    curves: None,
                 },
             )
         })

@@ -12,6 +12,7 @@ import { clearCompanyDealsCache, loadCompanyDeals } from './companyDeals';
 import type { CompanyDeal } from './companyDeals';
 import { StatusFilter } from './StatusSwitch';
 import { WeeklyApplications } from './DealWeekly';
+import { dealViewPairs, dominantTitle, useWeeklyBenchmark } from './weeklyBenchmark';
 import { day as asDay, INTERACTION_LABEL, loadDealInteractions } from './dealInteractions';
 import type { DealInteraction, DealInteractionData } from './dealInteractions';
 import type { DealEvent } from './dealSummaryModel';
@@ -101,6 +102,8 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
   const [showAllEvents, setShowAllEvents] = useState(false);
   const [status, setStatus] = useStatusFilter();
   const noun = scope === 'deal' ? '案件' : '事業所';
+  const benchTitle = useMemo(() => source.status === 'ready' ? dominantTitle(source.datas.flatMap(data => data.rows)) : null, [source]);
+  const benchmark = useWeeklyBenchmark(benchTitle, scope === 'deal' && source.status === 'ready');
   const flat = scope === 'company' || wide;
   const aria = `${noun}のまとめ`;
 
@@ -190,6 +193,7 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
     ...(interactions?.items ?? []).map(contact => ({ date: contact.date, contact })),
   ].sort((a, b) => b.date.localeCompare(a.date));
   const eventLines = merged.map(item => ({ date: item.date, text: item.event ? item.event.text : item.contact ? `${INTERACTION_LABEL[item.contact.kind]}${item.contact.text ? ` ${item.contact.text}` : ''}` : '' })).reverse();
+  const cumulative = cumulativeSeries(inputs, asOf, model.overlap, contract.start, series.weeks);
   return <section className="ds-root" aria-label={aria}>
     {scope === 'deal' && (dealInfo !== null || (model.company !== null && onOpenCompany !== undefined)) && <div className="ds-deal-facts">
       {dealInfo && <p className="ds-note ds-contract">案件の状態：<strong>{dealInfo.active ? '契約中' : '契約終了'}</strong>（{dealInfo.stage_label ?? 'ステージ不明'}）{dealInfo.current ? ' ・ この顧客の今の案件' : ' ・ 過去の案件'} ・ 作成 {formatDateJst(dealInfo.created_at, '—')}</p>}
@@ -220,7 +224,7 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
           onClick={() => { setPart(item.key); }}>{item.label}</button>)}
       </div>
       {part === 'weekly' && <section className="ds-card" role="tabpanel" id="ds-panel-weekly" aria-labelledby="ds-tab-weekly">
-        <WeeklyApplications noun={noun} series={series} cumulative={cumulativeSeries(inputs, asOf, model.overlap, contract.start, series.weeks)} contract={contract} today={todayJst()} titleOf={model.titleOf} colorOf={colorOf} eventLines={eventLines} contractLoading={interactionsLoading} shared={shared}
+        <WeeklyApplications noun={noun} series={series} cumulative={cumulative} benchmark={benchmark} listingCount={inputs.length} viewPairs={dealViewPairs(cumulative.weeks, contract.start, inputs, new Map(source.datas.flatMap(data => [...data.perf])))} contract={contract} today={todayJst()} titleOf={model.titleOf} colorOf={colorOf} eventLines={eventLines} contractLoading={interactionsLoading} shared={shared}
           billing={billingOption ? <><p className="ds-note ds-billing-label">課金（求人の合計、日割り）</p><EChart option={billingOption} testId="ds-billing" height={84} renderer="svg" /></> : <p className="ds-note">課金の合計は出せません（課金が分からない求人があるか、課金のある求人がありません）。</p>} />
       </section>}
 
