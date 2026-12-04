@@ -162,7 +162,15 @@ function Card({ o, open, onClick }: { o: CardSpec; open?: boolean; onClick?: () 
       ) : null}
       {o.sub2 ? (
         <div className="sub2">
-          <span style={sub}>{o.sub2}</span>
+          <span style={sub}>
+            {/* 改行は旧画面と同じく <br> (表示一致テストが textContent で比べる) */}
+            {o.sub2.split('\n').map((line, i) => (
+              <Fragment key={i}>
+                {i ? <br /> : null}
+                {line}
+              </Fragment>
+            ))}
+          </span>
         </div>
       ) : null}
       {o.avg ? (
