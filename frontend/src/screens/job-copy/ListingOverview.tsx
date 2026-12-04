@@ -23,6 +23,7 @@ import { ListingTaskPanels } from './ListingTasks';
 import { ListingTrend } from './ListingTrend';
 import type { ListingTaskOptions } from './ListingTasks';
 import { BILLING_EVENT_MIN_PCT, MARKET_CAUTION_PCT } from './listingEventsModel';
+import { useWeeklyBenchmark } from './weeklyBenchmark';
 import './listing-overview.css';
 
 /** 出来事の「数え方」（見出しの ⓘ に畳む）。 */
@@ -194,6 +195,8 @@ export function ListingOverview({ job, events, billing, market, selectedId, onSe
   const listingStart = events.find(event => event.kind === 'start')?.date ?? null;
   const selected = events.find(event => event.id === selectedId && event.kind !== 'application') ?? null;
   const lifeline = useMemo(() => buildLifeline(job, events, billing), [job, events, billing]);
+  // 比べる線は、HubSpot の求人だけ（操作デモの求人は読まない）。累計の線を出す推移タブを開いているときだけ読む。
+  const benchmark = useWeeklyBenchmark(designatedTitle(job) ?? null, job.dataSource === 'hubspot' && pane === 'trend');
   // 同じ方の2回目以降の応募は件数に入れない。
   const applicantTotal = job.applicationRows?.length ?? 0;
   const card = useRef<HTMLElement | null>(null);
@@ -257,7 +260,7 @@ export function ListingOverview({ job, events, billing, market, selectedId, onSe
     </div>
     <section className="lo-panel" role="tabpanel" id={`lo-panel-${pane}`} aria-labelledby={`lo-tab-${pane}`}>
       {pane === 'content' && contentSlot}
-      {pane === 'trend' && (events.length > 0 ? <ListingTrend lifeline={lifeline} events={events} noApplications={job.overallApplications ? null : noApplicationDatesText(job)} selectedId={selected?.id ?? null} onSelect={onSelect} detail={detail} ruleNote={<EventRules />} /> : <><h2>出来事</h2><p className="lo-note" role="status">掲載の開始や変更の記録がないため、出来事は出せません。</p></>)}
+      {pane === 'trend' && (events.length > 0 ? <ListingTrend lifeline={lifeline} events={events} noApplications={job.overallApplications ? null : noApplicationDatesText(job)} selectedId={selected?.id ?? null} onSelect={onSelect} detail={detail} ruleNote={<EventRules />} benchmark={benchmark} /> : <><h2>出来事</h2><p className="lo-note" role="status">掲載の開始や変更の記録がないため、出来事は出せません。</p></>)}
       {pane === 'applicants' && <>
         <h2>応募者<small>{applicantTotal}件（同じ方の2回目以降は数えない）</small></h2>
         <ApplicantTable job={job} hearing={hearing.data} loading={hearing.loading} openKey={openKey} onToggle={setOpenKey} onShowHearing={showHearing} />

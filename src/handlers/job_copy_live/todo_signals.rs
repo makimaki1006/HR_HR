@@ -25,6 +25,9 @@ pub(super) struct Facts {
     // 取引に付いた求人票の数（掲載の有無を問わない）。古い保存データでは不明。
     #[serde(default)]
     pub(super) listings: Option<usize>,
+    // 求人ごとの累計の要約（週ごとの応募のグラフの比べる線用）。古い保存データでは無い。
+    #[serde(default)]
+    pub(super) curves: Option<Vec<super::weekly_benchmark::ListingCurve>>,
 }
 
 /// 求人票が付いているのに、全期間で応募が 1 件も無い取引。
@@ -275,7 +278,7 @@ pub(super) async fn fetch(
         "job-copy todo facts stage"
     );
     let phase = std::time::Instant::now();
-    let live = listings::todo_publications(service, &listing_ids).await?;
+    let (live, metas) = listings::todo_publications(service, &listing_ids).await?;
     tracing::info!(
         stage = "publications",
         count = listing_ids.len(),
@@ -360,6 +363,8 @@ pub(super) async fn fetch(
         &dates,
         &live,
         &selections,
+        &metas,
+        today,
     ))
 }
 
@@ -392,6 +397,8 @@ fn assemble(
     dates: &BTreeMap<String, Option<NaiveDate>>,
     live: &BTreeSet<String>,
     selections: &BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    metas: &BTreeMap<String, super::weekly_benchmark::ListingMeta>,
+    today: NaiveDate,
 ) -> BTreeMap<String, Facts> {
     relations
         .into_iter()
@@ -416,6 +423,20 @@ fn assemble(
                     .count(),
                 live: listings.iter().filter(|id| live.contains(*id)).count(),
                 listings: Some(listings.len()),
+                curves: Some(
+                    listings
+                        .iter()
+                        .filter_map(|id| {
+                            let days: Vec<NaiveDate> = applications
+                                .get(id)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|app| dates.get(app).copied().flatten())
+                                .collect();
+                            super::weekly_benchmark::curve(id, metas.get(id)?, &days, today)
+                        })
+                        .collect(),
+                ),
                 days: apps
                     .into_iter()
                     .filter_map(|id| dates.get(id).copied().flatten())
@@ -522,6 +543,7 @@ mod tests {
                 live: 2,
                 unknown_dates: 0,
                 listings: None,
+                curves: None,
                 days: vec![today; count],
             };
             facts.days.push(today - chrono::Duration::days(age + 1));
@@ -583,6 +605,7 @@ mod tests {
             live: 3,
             unknown_dates: 0,
             listings: None,
+            curves: None,
             days: vec![
                 parse("2026-10-01T14:59:59Z"),
                 parse("2026-10-01T15:00:00Z"),
@@ -648,6 +671,8 @@ mod tests {
             &dates,
             &BTreeSet::new(),
             &BTreeMap::new(),
+            &BTreeMap::new(),
+            day("2026-10-16"),
         );
         assert_eq!(
             facts["1"].application_days.keys().collect::<Vec<_>>(),
@@ -676,6 +701,8 @@ mod tests {
                 "100".into(),
                 BTreeMap::from([("oubodouki_1".into(), vec!["給与".into()])]),
             )]),
+            &BTreeMap::new(),
+            day("2026-10-16"),
         );
         assert_eq!(facts["1"].application_days, dates);
         assert_eq!(facts["1"].selections.as_ref().unwrap().len(), 1);
@@ -766,6 +793,7 @@ mod tests {
             application_days: BTreeMap::new(),
             unknown_dates: 0,
             listings: None,
+            curves: None,
             live: 2,
             days: vec![],
         };
@@ -803,6 +831,7 @@ mod tests {
                 application_days: BTreeMap::new(),
                 unknown_dates: 0,
                 listings: None,
+                curves: None,
                 live: 1,
                 days: vec![day("2026-10-16"); total],
             };
@@ -818,6 +847,7 @@ mod tests {
             application_days: BTreeMap::new(),
             unknown_dates: 0,
             listings: None,
+            curves: None,
             live: 1,
             days: vec![],
         };

@@ -111,22 +111,30 @@ pub(super) async fn todo_companies(
 pub(super) async fn todo_publications(
     service: &JobReadService,
     ids: &[String],
-) -> Result<BTreeSet<String>, ReadError> {
+) -> Result<
+    (
+        BTreeSet<String>,
+        BTreeMap<String, super::weekly_benchmark::ListingMeta>,
+    ),
+    ReadError,
+> {
     let mut live = BTreeSet::new();
-    for r in service
-        .batch(
-            "0-420",
-            ids,
-            &[
-                "id_hrhakkaa",
-                "id_airwork",
-                "kyuujin_status",
-                "baitai_genjoukyou_hrhakkaa",
-                "baitai_genjoukyou_airwork",
-            ],
-        )
-        .await?
-    {
+    let mut metas = BTreeMap::new();
+    let properties: Vec<&str> = [
+        "id_hrhakkaa",
+        "id_airwork",
+        "kyuujin_status",
+        "baitai_genjoukyou_hrhakkaa",
+        "baitai_genjoukyou_airwork",
+    ]
+    .into_iter()
+    .chain(super::weekly_benchmark::META_PROPERTIES)
+    .collect();
+    for r in service.batch("0-420", ids, &properties).await? {
+        metas.insert(
+            r.id.clone(),
+            super::weekly_benchmark::ListingMeta::from_record(&r),
+        );
         if ["hrh", "airwork"]
             .iter()
             .any(|media| publication(&r, media).as_deref() == Some("掲載中"))
@@ -134,7 +142,7 @@ pub(super) async fn todo_publications(
             live.insert(r.id);
         }
     }
-    Ok(live)
+    Ok((live, metas))
 }
 pub(super) fn is_delivery(pipeline: Option<&str>) -> bool {
     pipelines::is_delivery(pipeline)

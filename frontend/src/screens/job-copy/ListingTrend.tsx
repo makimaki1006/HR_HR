@@ -12,6 +12,10 @@ import { hasPerformanceSplit, percentOf, performanceSlice } from './hrhPerforman
 import type { PerformanceView } from './hrhPerformanceModel';
 import { PerformanceFunnel } from './PerformanceFunnel';
 import { funnelWindow } from './performanceFunnelModel';
+import { benchLines, expectedFrom, pickRate, rowViews } from './weeklyBenchmark';
+import type { BenchmarkState } from './weeklyBenchmark';
+import { benchmarkSeries, BenchmarkLegend, ExpectedBlock } from './WeeklyBenchmarkParts';
+import './weekly-benchmark.css';
 
 type Mode = 'cumulative' | 'weekly' | 'table';
 const LINE = '#0d6e7a';
@@ -37,7 +41,9 @@ const eventsOf = (events: readonly ListingEvent[], week: LifelineWeek) => events
  * 推移：週ごとの応募のグラフ（累計・週ごと・表の3種類）と、週を縦に並べた「週ごとの数字と出来事」。
  * 応募は HubSpot に記録された応募日で数える。出来事を押すと、下に詳細（detail）が開く。
  */
-export function ListingTrend({ lifeline, events, noApplications, selectedId, onSelect, detail, ruleNote }: {
+export function ListingTrend({ lifeline, events, noApplications, selectedId, onSelect, detail, ruleNote, benchmark = { status: 'off' } }: {
+  /** 比べる線（弊社の全求人・同じ職種の平均）。無ければ線を出さない。 */
+  benchmark?: BenchmarkState;
   lifeline: Lifeline | null;
   events: readonly ListingEvent[];
   /** 応募の日別データを取得できていない。 */
@@ -67,6 +73,11 @@ export function ListingTrend({ lifeline, events, noApplications, selectedId, onS
   const shownFrom = (mode === 'cumulative' ? weeks[0]?.start : recent[0]?.start) ?? '';
   const lines = events.filter(event => event.kind !== 'application' && event.date >= shownFrom);
   const eventNote = lines.length > 0 ? <p className="lt-events">{lines.slice(-LINE_MAX).map(event => <span key={event.id}>▲ {md(event.date)} {event.title}</span>)}{lines.length > LINE_MAX ? <span>（ほか{String(lines.length - LINE_MAX)}件は下の表で見られます）</span> : null}</p> : null;
+  const bench = benchmark.status === 'ready' ? benchLines(benchmark.data, 'listing', weeks.length, 1) : null;
+  const rate = benchmark.status === 'ready' ? pickRate(benchmark.data) : null;
+  const pairBasis = lifeline.performanceBasis ?? 'total';
+  const viewList = weeks.map(week => week.perf ? rowViews(week.perf, pairBasis) : null);
+  const expected = rate ? expectedFrom(viewList, weeks.map((week, index) => viewList[index] === null ? null : week.hubspotApplications), rate.perView, rate.label) : null;
   const todayLabel = lifeline.todayIndex !== null ? md(weeks[lifeline.todayIndex]?.start ?? '') : null;
 
   const cumulativeOption: EChartsCoreOption = {
@@ -76,8 +87,8 @@ export function ListingTrend({ lifeline, events, noApplications, selectedId, onS
     tooltip: { trigger: 'axis', confine: true, valueFormatter: (value: unknown) => `${String(value)}件` },
     xAxis: { type: 'category', data: weeks.map(week => md(week.start)), axisLabel: { fontSize: 11 } },
     yAxis: { type: 'value', minInterval: 1, min: 0 },
-    series: [{
-      type: 'line', name: '応募の累計', data: cumulative, symbolSize: 6, lineStyle: { width: 3, color: LINE }, itemStyle: { color: LINE },
+    series: [...benchmarkSeries(bench, ''), {
+      type: 'line', name: '応募の累計', z: 3, data: cumulative, symbolSize: 6, lineStyle: { width: 3, color: LINE }, itemStyle: { color: LINE },
       endLabel: { show: true, formatter: (item: { value?: unknown }) => `${String(item.value)}件`, fontWeight: 700, fontSize: 14, color: LINE },
       ...(todayLabel && lifeline.todayIndex !== null ? { markLine: { silent: true, symbol: 'none', animation: false, lineStyle: { color: TODAY, width: 1.5, type: 'solid' }, label: { show: true, position: 'end', formatter: '今日', color: TODAY, fontSize: 12 }, data: [{ xAxis: lifeline.todayIndex }] } } : {}),
     }],
@@ -130,7 +141,7 @@ export function ListingTrend({ lifeline, events, noApplications, selectedId, onS
     <div className="lt-head lt-head-week"><h2>週ごとの応募{mode === 'table' && <small>{scope}を表示中</small>}</h2>
       <ChoiceSwitch label="グラフの見かた" value={mode} onChange={setMode} options={[{ key: 'cumulative', label: '累計' }, { key: 'weekly', label: '週ごと' }, { key: 'table', label: '表' }]} /></div>
     {!hasCounts ? <p className="lo-note" role="status">{noApplications ?? '応募日別の件数を取得できませんでした。'}</p>
-      : mode === 'cumulative' ? <><EChart option={cumulativeOption} testId="lt-applications" height={260} renderer="svg" /><p className="lo-note">掲載開始（{md(weeks[0]?.start ?? '')} の週）からの累計です。</p>{eventNote}</>
+      : mode === 'cumulative' ? <><EChart option={cumulativeOption} testId="lt-applications" height={260} renderer="svg" /><p className="lo-note">掲載開始（{md(weeks[0]?.start ?? '')} の週）からの累計です。</p><BenchmarkLegend state={benchmark} lines={bench} scaleText="求人" className="lo-note wb-note" />{bench && <p className="lo-note wb-note">比べる線は、同じ経過週（掲載開始から 7 日ごと）の求人 1 件あたりの累計応募の平均です。{String(benchmark.status === 'ready' ? benchmark.data.min_n : 5)}件より少ない週は線を切っています。</p>}{eventNote}{benchmark.status === 'ready' && <ExpectedBlock view={expected} labels={weeks.map(week => md(week.start))} noun="求人" testId="lt-expected" className="wb-expected" />}</>
       : mode === 'weekly' ? <><EChart option={weeklyOption} testId="lt-applications" height={260} renderer="svg" /><p className="lo-note">直近{String(recent.length)}週の応募です。</p>{eventNote}</>
       : <>{split && <p className="lo-note">HubSpot の応募は有料・無料に分けられません。</p>}<div className="lt-heat-scroll"><table className="lt-heat" aria-label="週ごとの応募・閲覧・クリック・課金">
         <thead><tr><th scope="col"><span className="jc-visually-hidden">項目</span></th>{recent.map(week => <th key={week.start} scope="col">{md(week.start)}</th>)}</tr></thead>

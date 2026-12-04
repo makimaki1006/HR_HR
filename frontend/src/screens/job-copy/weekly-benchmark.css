@@ -1,0 +1,11 @@
+.wb-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0 0 4px; }
+.wb-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.wb-key { display: inline-block; width: 26px; height: 0; border-top: 3px solid currentColor; }
+.wb-own { color: #0d6e7a; }
+.wb-all { color: #9a9a9a; border-top-style: dotted; }
+.wb-same { color: #b8860b; border-top-style: dashed; }
+.wb-note { margin: 2px 0; }
+.wb-expected { margin-top: 18px; padding-top: 10px; border-top: 1px solid rgba(128, 128, 128, 0.3); }
+.wb-heading { margin: 0 0 4px; font-size: 1rem; }
+.wb-sentence { margin: 6px 0 2px; }
+.wb-small { margin: 2px 0; font-size: 0.85rem; opacity: 0.8; }
