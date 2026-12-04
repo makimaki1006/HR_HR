@@ -33,7 +33,6 @@ mod consultant_flags;
 mod consultant_good;
 mod consultant_houjin;
 mod consultant_risk;
-mod weekly_benchmark;
 mod deal_application_reasons;
 mod deal_board;
 mod deal_summary;
@@ -54,6 +53,7 @@ pub mod salary_check;
 mod saved_notes;
 mod todo_signals;
 mod unlinked_mtg;
+mod weekly_benchmark;
 
 #[derive(Debug)]
 pub struct ReadError(pub(super) StatusCode, pub(super) &'static str);

@@ -107,7 +107,11 @@ impl ListingMeta {
 
 /// 起点から 7 日ごとの累計。終わりの日まで通して経過した週だけ（途中の週は出さない）。
 /// 起点より前の応募は数えない。
-pub(super) fn weekly_cumulative(start: NaiveDate, until: NaiveDate, days: &[NaiveDate]) -> Vec<u32> {
+pub(super) fn weekly_cumulative(
+    start: NaiveDate,
+    until: NaiveDate,
+    days: &[NaiveDate],
+) -> Vec<u32> {
     if until < start {
         return vec![];
     }
