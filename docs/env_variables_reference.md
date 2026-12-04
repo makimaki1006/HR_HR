@@ -78,6 +78,11 @@
 | 27 | `PORTAL_STORE_SPREADSHEET_ID` | `""` | 顧客向け応募者画面のアプリの情報 (顧客・シート・項目・アカウント・招待・端末・ログイン・操作の記録) を置く社内用スプレッドシートの ID (計画 `customer-applicant-portal-plan.html` 9 章) | 28 と両方そろうまで保存先は無効 (社内の管理 `/api/admin/portal/*` も顧客の `/api/portal/*` も 503) | `src/portal/mod.rs` / `src/portal/sheet_store.rs` |
 | 28 | `PORTAL_STORE_SA_KEY_B64` | `""` | 社内用シートを読み書きするサービスアカウントの鍵 (base64 の JSON)。顧客のシート用・既存の `GOOGLE_SA_KEY_B64` とは別にする。社内用シートにこのアドレスを編集者として共有する。中身はログに出さない | 同上 | `src/portal/sheets.rs` |
 | 29 | `PORTAL_GOOGLE_SA_KEY_B64` | `""` | 顧客のシートを読み書きするサービスアカウントの鍵 (base64 の JSON)。PR1 では社内の管理画面の「試しに読む」に使う。対象のシートにこのアドレスを編集者として共有する | 「試しに読む」・シートの登録ができない (管理画面に案内を出す) | `src/portal/sheets.rs` |
+| 29a | `SHEET_SYNC_ENABLED` | 未設定 | `1` で採用管理表 → HubSpot の応募の同期の worker を動かす (計画 12.1) | 動かない | `src/sheet_sync/` |
+| 29b | `SHEET_SYNC_WRITE` | 未設定 | `1` でシートの応募 ID の列と HubSpot の応募に書く。無い間は計画の件数をログに出すだけ | 書かない | `src/sheet_sync/worker.rs` |
+| 29c | `SHEET_SYNC_SPREADSHEETS` | `""` | 対象のスプレッドシート ID (カンマ区切り)。`PORTAL_GOOGLE_SA_KEY_B64` のアドレスを編集者に足しておく | 空なら起動しない | `src/sheet_sync/mod.rs` |
+| 29d | `SHEET_SYNC_INTERVAL_SECS` | `300` | Drive の変更一覧を見る間隔 (60〜3600 秒) | 既定 | `src/sheet_sync/mod.rs` |
+| 29e | `SHEET_SYNC_SHEETS_PER_MIN` | `15` | 1 分に読むシートの枚数の上限 (1〜25。1 枚 = Sheets の読み取り 2 回) | 既定 | `src/sheet_sync/mod.rs` |
 | 30 | `PORTAL_MAIL_SENDER` | `""` | 顧客向け応募者画面の確認コードのメールの送信元にする社員のメールアドレス (公開リポなので値は書かない)。その人の Gmail から送る。許可は社内の管理画面 `/app/portal-admin?view=mail` で送信元本人が押して取る (gmail.send だけ。監査 Turso の `portal_mail_grants`、ADR-036)。CRM のメール送信の許可 (`crm_gmail_grants`) は使わない。31・`CRM_EMAIL_TOKEN_KEY`・Google の設定・`AUDIT_TURSO_*` も必要 (`CRM_EMAIL_ENABLED` は要らない)。ログにはアドレス・トークンを出さない | 確認コードを送れないので、顧客の `/api/portal/*` は 503。設定はあるが許可が無い・取り消された・切れた・送信元が HR_HR で無効化されたときは、確認コードを送る操作 (新しい端末のログイン・送り直し) だけを 503 `mail_failed` で断り、ログイン中の画面・覚えた端末のログインは使える。確認コードはアカウントごとに 1 時間 5 回・全体で 1 時間 200 通まで | `src/portal/mail.rs` (`GmailMailer`) |
 | 31 | `PORTAL_MAIL_REDIRECT_URL` | `""` | 送信元の Gmail の許可の戻り先。パスは `/api/admin/portal/mail/callback` 固定、HTTPS 必須 (localhost は HTTP 可)。例 `https://hr-hw.onrender.com/api/admin/portal/mail/callback`。使う Google の OAuth クライアント (`CRM_EMAIL_GOOGLE_CLIENT_ID` があればそれ、無ければ `GOOGLE_OIDC_CLIENT_ID`) の承認済みリダイレクト URI に登録する | 30 と同じ (送信の設定がそろわない扱い) | `src/portal/mail_grant.rs` |
 
