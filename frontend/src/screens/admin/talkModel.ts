@@ -292,14 +292,15 @@ export function sortPeople(people: TalkPersonRow[], sort: TalkSort | null): Talk
 // ------------------------------------------------------------ 架空データ (mode=fixture と試験)
 
 export const FIXTURE_CHECKS: TalkCheckDef[] = [
-  { id: "reception_name", stage: "受付", title: "受付で担当者を名前で呼ぶ", rule: "受付(担当者以外)が出たとき、営業が担当者を「〇〇様」と名前で呼んだか。名前が分からず「採用のご担当者様」と聞いた場合は、つながった後に名前を聞いていればできたとする。", baseline_pct: null, baseline_basis: null, answers: [] },
-  { id: "no_demand_question", stage: "日付の前", title: "日付の前に需要を聞かない", rule: "最初に日付(週・曜日・日)を出すより前に、営業が「今は募集していないですか」「充足していますか」「採用の予定はありますか」など、募集・需要の有無を聞いたら、できていない。", baseline_pct: 10, baseline_basis: "話せた電話のうち", answers: [] },
-  { id: "early_date", stage: "日付の前", title: "早く日付を出す", rule: "担当者が出て営業が名乗ってから、営業の発言2〜3回以内に、具体的な週・曜日・日(「来週の水曜か木曜あたり」など)を出したか。「お話しする機会をいただけませんか」のような日付なしの依頼は日付を出したことにしない。", baseline_pct: 81, baseline_basis: "話せた電話のうち", answers: [] },
-  { id: "no_content_before_date", stage: "日付の前", title: "日程を切るとき「サービスの中身」「〇〇職の件」と言わない", rule: "最初に日程を切る一言、またはその直前に、「採用サービスの中身をお伝えしたく」「〇〇職の採用の件で」など、中身・用件を営業から言ったら、できていない。先方に「何の件ですか」と聞かれて答えた場合は対象外(できたとする)。", baseline_pct: 42, baseline_basis: "日程を切った電話のうち", answers: [] },
-  { id: "kizonkan", stage: "日付の前", title: "既存感(前回のこと・改めた理由・覚えていますか)", rule: "日付の前に、①前回の電話に触れる(「前回〇月にお電話した」)②改めた理由を添える(「タイミングが合わなかったので」)③覚えているかを確かめる、のうち①と②があればできた。どれもなければできていない。", baseline_pct: null, baseline_basis: null, answers: [] },
-  { id: "what_is_it_handled", stage: "日付の前", title: "「何の件ですか」と聞かれたら1〜2文で答えて日付に戻る", rule: "先方に「何の件ですか」「覚えていない」と聞かれたとき、営業が1〜2文で用件を答え、すぐ日付を出し直したらできた。説明を長く続けて日付に戻らなければできていない。", baseline_pct: null, baseline_basis: null, answers: [] },
-  { id: "busy_reoffer", stage: "断られた後", title: "「忙しい」「その日は無理」で引かない", rule: "日付に対して「忙しい」「その日は無理」など予定の理由で断られたとき、営業がそのまま「また改めます」と引き下がったら、できていない。別の日を出し直したか、聞き返したならこの項目はできた。", baseline_pct: 11, baseline_basis: "「忙しい」と言われた電話のうち", answers: [] },
-  { id: "busy_concrete_day", stage: "断られた後", title: "「忙しい」の後に具体的な日を出す", rule: "予定の理由で断られた後、営業がこちらから具体的な別の週・曜日・日を出したらできた。「いつ頃ならよろしいですか」と先方に選ばせた、または引き下がった場合はできていない。", baseline_pct: 67, baseline_basis: "「忙しい」と言われた電話のうち", answers: [] },
+  { id: "intro_prev_and_purpose", stage: "入り", title: "前回の時期と用件を言う", rule: "最初に日付を出すまでに、営業が前回の接点の時期（「9月に」「夏頃に」「先日」など）と、その時の用件（「採用の件で」「中途採用の件で」など）の両方を言ったらできた。どちらかが無い、または前回に触れていなければできていない。「改めて中身をお伝えできれば」のような改めた理由は、言っても言わなくてもよい。", baseline_pct: null, baseline_basis: null, answers: [] },
+  { id: "intro_no_job_type", stage: "入り", title: "職種は言わない（直近の接点・募集中と分かっているときは言ってよい）", rule: "最初に日付を出すまでに、営業が職種（「ドライバーさんの」「製造スタッフの」など）を言ったらできていない。ただし、営業が直近の電話（今週・先週など間が空いていない）に触れている、または今出ている募集・求人を見たと言っている（「ドライバーさんの募集を出されていると拝見して」など）ときは、職種を言ってもできたとする。「採用の件で」「改めて中身をお伝えできれば」は職種ではないので問題ない。職種を言わなければできた。", baseline_pct: null, baseline_basis: null, answers: [] },
+  { id: "first_offer_near", stage: "最初の打診", title: "最初の打診は近々の日で出す", rule: "営業が最初に出した日程が、電話の日から1週間以内の具体的な日（「明日」「明後日」「今週金曜」「来週月曜」など）ならできた。「来週あたり」「来月」「年明け」のような週・月だけのぼかした出し方、1週間より先の日、日を出さずに「ご都合のいい日はありますか」と先方に選ばせた打診はできていない。営業が日程を一度も出さなかった場合もできていない。", baseline_pct: null, baseline_basis: null, answers: [] },
+  { id: "first_offer_time", stage: "最初の打診", title: "最初の打診は時刻まで出す", rule: "最初の打診で近々の具体的な日を出したとき、時刻（「15時か16時」「午後1時」「午前10時」など）まで添えたらできた。日だけ（「明日か明後日で」）ならできていない。「午前中」「午後」のような時間帯だけは時刻とみなさない。", baseline_pct: null, baseline_basis: null, answers: [] },
+  { id: "no_demand_question", stage: "最初の打診", title: "日付の前に需要を聞かない", rule: "最初に日付（週・曜日・日）を出すより前に、営業が「今は募集していないですか」「充足していますか」「採用の予定はありますか」など、募集・需要の有無を聞いたら、できていない。", baseline_pct: null, baseline_basis: null, answers: [] },
+  { id: "specific_no_reoffer", stage: "断られた後", title: "「その日は無理」と断られたら、すぐ近い別の日を出す", rule: "先方が出した日・時間だけを断った（「その日は会議」「午前は無理」「今日は外出」など、日や時間を指定した断り）とき、営業がすぐ近い別の日・時間を出したらできた。別の日を出さずに「また改めます」と引いた、または「いつ頃ならよろしいですか」と先方に選ばせただけなら、できていない。", baseline_pct: null, baseline_basis: null, answers: [] },
+  { id: "vague_busy_reoffer", stage: "断られた後", title: "漠然と「忙しい」と言われても、引かずに直近の日を時刻まで出す", rule: "先方が日を指定せず漠然と断った（「忙しい」「立て込んでて」「今月バタバタしてて」）とき、営業が直近の別の日を時刻まで出したらできた。引いた（「また改めます」）、「来週あたり」「落ち着いた頃」とぼかした、日だけで時刻を出さなかった場合はできていない。こちらから2〜3回日時を出しても合わず、そのうえで「ご都合のいい日を言っていただければ合わせます」と先方に決めてもらうのはできたとする。", baseline_pct: null, baseline_basis: null, answers: [] },
+  { id: "nanno_return", stage: "何の件", title: "「何の件ですか」に答えたら、電話を終えるまでに日程に戻る", rule: "先方に「何の件ですか」「どういったサービスですか」「どちら様ですか」「広告屋さんですか」「お金かかるの」など、用件・中身・相手・料金を聞かれたとき、営業が答えたあと、電話を終えるまでに具体的な日（できれば時刻まで）を出したらできた。説明の長さは問わない（中身を聞かれたらしっかり説明してよい）。答えたまま日程を出さずに電話を終えたらできていない。先方に切られて日程を出せなかった場合もできていないとする。", baseline_pct: null, baseline_basis: null, answers: [] },
+  { id: "nanno_content", stage: "何の件", title: "「何の件ですか」に「採用の件で」とだけ返さない", rule: "先方に「何の件ですか」「ご用件は」と用件を聞かれたとき、営業が何の会社で何をしてほしいか（「物流・製造に特化した採用支援のリクロジです」「一度合うか合わないかご判断いただければ」など）まで答えたらできた。「採用の件で」「前回の件で」とだけ返した、または職種だけ（「ドライバーさんの募集の件で」）を返した場合はできていない。", baseline_pct: null, baseline_basis: null, answers: [] },
   { id: "demand_denied_short", stage: "断られた後", title: "「募集していない」と言われたら短く終える", rule: "先方が需要を否定した(「今は募集していない」「充足している」)後、営業が「本当にないですか」と何度も聞き直したらできていない。次の時期・担当者名を聞いて短く終えたらできた。", baseline_pct: null, baseline_basis: null, answers: [] },
   { id: "aq_timing", stage: "日程が決まった後", title: "入社時期", rule: "質問: 採用した人にいつまでに入社してほしいかを営業が聞いたか。 期間は電話をした日から数える。 相応しい答え: 「3か月以内」「4か月以上」と分かる時期、または「未定」「いい人がいれば」と時期を決めていないことの明言。", baseline_pct: null, baseline_basis: null, answers: ["3か月以内", "4か月以上", "未定", "不明"] },
   { id: "aq_job", stage: "日程が決まった後", title: "募集の職種", rule: "質問: 今回募集している職種を営業が聞いたか。 相応しい答え: 職種の名前。製造・倉庫(軽作業を含む)・ドライバーだけを「現場系」とし、建設・施工管理・介護・営業・事務・技術職などは「それ以外」。", baseline_pct: null, baseline_basis: null, answers: ["現場系", "それ以外", "不明"] },
@@ -320,14 +321,15 @@ const rate = (id: string, nd: number, ap: number, flagged = false): TalkItemRate
 
 // 項目ごとの [できていない本数, 該当した本数] を 花子・二郎・三郎・四郎 の順に
 const FIXTURE_COUNTS: Record<string, [number, number][]> = {
-  reception_name: [[6, 38], [10, 40], [5, 30], [2, 9]],
+  intro_prev_and_purpose: [[6, 38], [10, 40], [5, 30], [2, 9]],
+  intro_no_job_type: [[8, 25], [12, 28], [9, 20], [3, 6]],
+  first_offer_near: [[20, 40], [36, 45], [10, 30], [5, 10]],
+  first_offer_time: [[12, 40], [20, 45], [9, 30], [4, 10]],
   no_demand_question: [[3, 40], [14, 45], [4, 30], [1, 10]],
-  early_date: [[20, 40], [36, 45], [10, 30], [5, 10]],
-  no_content_before_date: [[8, 25], [12, 28], [9, 20], [3, 6]],
-  kizonkan: [[12, 40], [20, 45], [9, 30], [4, 10]],
-  what_is_it_handled: [[2, 8], [6, 12], [1, 6], [0, 3]],
-  busy_reoffer: [[1, 9], [4, 10], [1, 8], [1, 2]],
-  busy_concrete_day: [[6, 9], [7, 10], [3, 8], [2, 2]],
+  specific_no_reoffer: [[1, 9], [4, 10], [1, 8], [1, 2]],
+  vague_busy_reoffer: [[6, 9], [7, 10], [3, 8], [2, 2]],
+  nanno_return: [[2, 8], [6, 12], [1, 6], [0, 3]],
+  nanno_content: [[1, 6], [3, 8], [0, 5], [1, 2]],
   demand_denied_short: [[2, 7], [3, 9], [6, 7], [1, 2]],
   aq_timing: [[1, 5], [1, 2], [0, 4], [1, 1]],
   aq_job: [[0, 5], [0, 2], [1, 4], [0, 1]],
@@ -453,9 +455,9 @@ export function fixtureCalls(ownerId: string, from: string, to: string): TalkCal
   return {
     owner_id: ownerId, name, from, to, checks: FIXTURE_CHECKS,
     calls: [
-      mk(1, '15:42', 212, 'judged', '日程が決まらなかった', 'dxxxd-xx-------', '日程の前に「今は募集していないですか」と聞き、「忙しい」と言われて引き下がっています。'),
-      mk(2, '14:20', 95, 'judged', '日程が決まった', 'dddddd---dddxd-', '予算を金額で聞けていません。', FIXTURE_AGREED_ANSWERS),
-      mk(3, '13:05', 48, 'judged', '担当者不在', 'x--------', '受付で担当者を名前で呼ばず、用件だけを伝えています。'),
+      mk(1, '15:42', 212, 'judged', '日程が決まらなかった', 'xdx-x-x---------', '前回の時期と用件を言っていません。'),
+      mk(2, '14:20', 95, 'judged', '日程が決まった', 'ddddd-d-dddddxd-', '予算を金額で聞けていません。', FIXTURE_AGREED_ANSWERS),
+      mk(3, '13:05', 48, 'judged', '担当者不在', '----------------', null),
       mk(4, '11:30', 130, 'waiting', null, '', null),
       mk(5, '10:12', 0, 'unavailable', null, '', null),
       mk(6, '09:48', 77, 'failed', null, '', null),
@@ -475,17 +477,18 @@ export function fixtureDetail(callId: string): TalkCallDetailResponse {
   const base = { call, owner_id: ownerId, rep_name: rep, checks: FIXTURE_CHECKS, reached_person: true, reception: true, first_date_turn: null, hubspot_url: `https://app.hubspot.com/contacts/0/record/0-48/${callId}`, model: '架空モデル', checks_version: 'fixture' };
   const it = (id: string, status: string, evidence: number[], quote: string | null, advice: string | null, note: string | null = null) => ({ id, status, evidence, quote, advice, note, answer: null, asked: null, answered: null });
   const na = (id: string, note: string) => it(id, 'na', [], null, null, note);
-  const A: Record<string, string> = {"reception_name": "「〇〇様いらっしゃいますか」と名前で呼ぶ。名前が分からないときだけ「採用のご担当者様」と聞き、つながったら名前を聞いて記録する。", "no_demand_question": "需要には触れずに日付を出す。冒頭で聞くと「していない」という断り文句をこちらから言わせることになる。", "early_date": "前回のことに一言触れ、改めた理由を添えて、すぐ「来週の水曜か木曜あたりはいかがですか」と日付を出す。", "no_content_before_date": "中身・用件は言わず、前回のことと改めた理由を一言添えて日付を出す。用件は聞かれたら1〜2文で答えて日付に戻る。", "kizonkan": "「覚えていただけてますか? 前回〇月にお電話したんですけど、タイミングが合わなかったので」と、前回のことと改めた理由をセットで言う。", "what_is_it_handled": "「採用のご支援の件です。求人媒体の選び方から運用までをまとめてお手伝いしています」と1〜2文で答え、すぐ日付を出す。", "busy_reoffer": "「そうですよね、失礼しました。では再来週の火曜か水曜あたりはいかがですか」と別の週・日をもう1回出す。", "busy_concrete_day": "「いつ頃なら」と聞き返さず、こちらから別の日を出す。", "demand_denied_short": "「次に採用を考えられるのはどのあたりになりそうですか」と次の時期だけ聞いて、丁寧に短く終える。"};
+  const A: Record<string, string> = {"intro_prev_and_purpose": "「前回 9月に採用の件でお電話のご対応いただき、ありがとうございました」と、前回の時期と用件を両方言う。", "intro_no_job_type": "前回から間が空いているときは職種を出さず「採用の件で」と言う。今募集していると分かっているときだけ「ドライバーさんの募集を拝見して」と具体的に言う。", "first_offer_near": "最初は「明日」「明後日」など近い日から出す。2回目、3回目で少しずつ遠くする。", "first_offer_time": "「明日の 15 時か 16 時、30 分ほどいかがですか」と時刻まで出す。", "no_demand_question": "需要には触れずに日付を出す。冒頭で聞くと「していない」という断り文句をこちらから言わせることになる。", "specific_no_reoffer": "「そうですよね、急に失礼しました。では明日の 13 時か 14 時はいかがですか」と、近い別の日をすぐ出す。", "vague_busy_reoffer": "「お忙しいところすみません。では明日の 13 時か 14 時はいかがですか。30 分で終わるようにします」と、ぼかさず時刻まで出す。", "nanno_return": "答えたら必ず「明日の 13 時か 14 時、30 分ほどいかがですか」と日程に戻る。", "nanno_content": "「物流・製造に特化した採用支援のリクロジです。前回 9 月に採用の件でお話しして、改めて合うか合わないかご判断いただければと思ってのご連絡です」と、何の会社で何をしてほしいかまで言う。", "demand_denied_short": "「次に採用を考えられるのはどのあたりになりそうですか」と次の時期だけ聞いて、丁寧に短く終える。"};
   const items: TalkCallDetailResponse['items'] = [
-    it('reception_name', 'done', [2], '総務の佐藤様はいらっしゃいますか。', null),
+    it('intro_prev_and_purpose', 'not_done', [4], '以前お電話した、架空エージェントの者です。前回はタイミングが合わなかったので、改めてお電話しました。', A.intro_prev_and_purpose ?? null),
+    it('intro_no_job_type', 'done', [], null, null),
+    it('first_offer_near', 'not_done', [7], '採用サービスの中身をお伝えしたく、一度お時間をいただけませんか。', A.first_offer_near ?? null),
+    it('first_offer_time', 'na', [7], '採用サービスの中身をお伝えしたく、一度お時間をいただけませんか。', null, '最初の打診が近々の具体的な日ではない'),
     it('no_demand_question', 'not_done', [5], '今は採用を募集されていないですか。', A.no_demand_question ?? null),
-    it('early_date', 'not_done', [7], '一度お時間をいただけませんか。', A.early_date ?? null, '日付(週・曜日)を出していない'),
-    it('no_content_before_date', 'not_done', [7], '採用サービスの中身をお伝えしたく', A.no_content_before_date ?? null),
-    it('kizonkan', 'done', [4], '以前お電話した、架空エージェントの者です。前回はタイミングが合わなかったので', null),
-    it('what_is_it_handled', 'na', [], null, null, '「何の件ですか」と聞かれていない'),
-    it('busy_reoffer', 'not_done', [9], 'では、また改めてお電話します。', A.busy_reoffer ?? null),
-    it('busy_concrete_day', 'not_done', [9], 'では、また改めてお電話します。', A.busy_concrete_day ?? null),
-    it('demand_denied_short', 'na', [], null, null, '需要を否定されていない'),
+    na('specific_no_reoffer', '日や時間を指定した断りが無い'),
+    it('vague_busy_reoffer', 'not_done', [7, 8, 9], '採用サービスの中身をお伝えしたく、一度お時間をいただけませんか。／うーん、今月はちょっと忙しくて。／そうですか、では、また改めてお電話します。', A.vague_busy_reoffer ?? null),
+    na('nanno_return', '用件・中身・相手・料金を聞かれていない'),
+    na('nanno_content', '用件を聞かれていない'),
+    na('demand_denied_short', '需要を否定されていない'),
     ...['aq_timing', 'aq_job', 'aq_reason', 'aq_budget', 'aq_decider', 'aq_attend'].map(id => na(id, '日程が決まらなかった電話')),
   ];
   if (n === 2) {

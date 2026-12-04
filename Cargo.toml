@@ -95,6 +95,8 @@ unicode-normalization = "0.1"
 # 求人票生成 (job_gen、2026-07-24 統合)
 calamine = "0.26"
 pdf-extract = { version = "0.7", optional = true }
+# トークの振り返りの判定 (src/crm/talk_review/graph.rs) の先読み付きの正規表現。試作 (Python の re) と同じ動きにするため
+fancy-regex = "0.14"
 
 [features]
 default = ["pdf"]

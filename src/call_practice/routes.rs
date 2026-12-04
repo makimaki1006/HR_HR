@@ -936,7 +936,7 @@ mod tests {
         );
         // 助言・要約はモデルの文ではなく checks.json の決まった言い方 (要約は最初の「できていない」項目)
         let kz = a.checks.iter().find(|c| c.id == "kizonkan").unwrap();
-        let kz_advice = crate::crm::talk_review::checks::loaded()
+        let kz_advice = crate::crm::talk_review::checks::practice()
             .checks
             .checks
             .iter()

@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::persona::{self, Persona, Range, NEVER_END_OFFERS, SLOTS};
 use super::types::*;
-use crate::crm::talk_review::checks::loaded;
+use crate::crm::talk_review::checks::practice as loaded;
 use crate::crm::talk_review::judge::{
     is_hearing, judge_main_via, Completer, JudgeError, StoredItem,
 };

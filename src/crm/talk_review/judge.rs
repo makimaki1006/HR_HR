@@ -76,10 +76,12 @@ pub enum JudgeError {
 }
 
 pub trait Judge: Send + Sync {
+    /// `call_ms` は電話の時刻 (エポックミリ秒)。打診の日が何日後か・前回の時期をこの日から数える
     fn judge(
         &self,
         checks: &Checks,
         turns: &[TalkTurn],
+        call_ms: i64,
     ) -> impl std::future::Future<Output = Result<JudgeOutput, JudgeError>> + Send;
 
     /// ヒアリングだけ (呼び出し 1 回)。ヒアリングの項目を checks の順で返す。
@@ -333,7 +335,7 @@ pub(super) fn number_of(v: &Value) -> Option<u32> {
     }
 }
 
-fn na_item(c: &Check, note: Option<&str>) -> StoredItem {
+pub(super) fn na_item(c: &Check, note: Option<&str>) -> StoredItem {
     StoredItem {
         id: c.id.clone(),
         status: "na".into(),
@@ -375,7 +377,7 @@ pub fn quote_from(turns: &[TalkTurn], evidence: &[u32]) -> Option<String> {
 }
 
 /// できていない項目の助言は checks.json の決まった言い方
-fn advice_for(c: &Check, status: &str) -> Option<String> {
+pub(super) fn advice_for(c: &Check, status: &str) -> Option<String> {
     (status == "not_done" && !c.advice.trim().is_empty()).then(|| c.advice.clone())
 }
 
@@ -739,6 +741,54 @@ impl MiniMaxJudge {
     }
 }
 
+impl super::graph::Chat for MiniMaxJudge {
+    /// 判定の段 (`graph`) の 1 回の呼び出し。中で送り直さない (やり直しは `graph` が決める)。
+    /// 1 回の上限は `graph::CALL_TIMEOUT_SECS`
+    async fn chat(
+        &self,
+        messages: &[(String, String)],
+        max_tokens: u32,
+    ) -> Result<String, super::graph::ChatError> {
+        use super::graph::ChatError;
+        let msgs: Vec<Value> = messages
+            .iter()
+            .map(|(r, c)| json!({"role": r, "content": c}))
+            .collect();
+        let body = json!({"model": self.model, "temperature": 0, "max_tokens": max_tokens, "messages": msgs});
+        let r = self
+            .http
+            .post(format!("{}/chat/completions", self.base_url))
+            .bearer_auth(&self.api_key)
+            .timeout(Duration::from_secs(super::graph::CALL_TIMEOUT_SECS))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    ChatError::Timeout
+                } else {
+                    ChatError::Transport(format!("send: {}", e.without_url()))
+                }
+            })?;
+        let st = r.status().as_u16();
+        if st == 429 {
+            return Err(ChatError::Rate);
+        }
+        if !r.status().is_success() {
+            return Err(ChatError::Transport(format!("http {st}")));
+        }
+        let b = crate::mem_watch::read_body(crate::mem_watch::Peer::MiniMax, r)
+            .await
+            .map_err(|_| ChatError::Transport("body".into()))?;
+        let v: Value =
+            serde_json::from_slice(&b).map_err(|_| ChatError::Transport("body".into()))?;
+        Ok(v.pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string())
+    }
+}
+
 impl Completer for MiniMaxJudge {
     async fn complete(&self, prompt: &str) -> Result<Value, JudgeError> {
         self.complete_json(prompt).await
@@ -746,9 +796,18 @@ impl Completer for MiniMaxJudge {
 }
 
 impl Judge for MiniMaxJudge {
-    /// 今の判定だけ。ヒアリングは、HubSpot のアポの記録と突き合わせてから worker が別に付ける (`apo_link`)
-    async fn judge(&self, checks: &Checks, turns: &[TalkTurn]) -> Result<JudgeOutput, JudgeError> {
-        judge_main_via(self, checks, turns).await
+    /// 段の順番を決めた判定 (`graph`、10 項目)。ヒアリングは、HubSpot のアポの記録と突き合わせてから
+    /// worker が別に付ける (`apo_link`)。通信が続けて失敗したら Transient (行ごと後で再試行)
+    async fn judge(
+        &self,
+        checks: &Checks,
+        turns: &[TalkTurn],
+        call_ms: i64,
+    ) -> Result<JudgeOutput, JudgeError> {
+        match super::graph::run(self, turns, call_ms).await {
+            Ok(g) => Ok(super::graph::to_output(&g, checks, turns)),
+            Err(e) => Err(JudgeError::Transient(e.0)),
+        }
     }
 
     async fn hearing(
@@ -764,7 +823,7 @@ impl Judge for MiniMaxJudge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crm::talk_review::checks::loaded;
+    use crate::crm::talk_review::checks::practice as loaded;
 
     #[test]
     fn extract_json_handles_think_and_fences() {
@@ -1215,7 +1274,7 @@ mod tests {
         );
         let checks = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/src/crm/talk_review/checks.json"
+            "/src/crm/talk_review/checks_practice.json"
         );
         let code = format!(
             "import json,sys,importlib.util\n\
