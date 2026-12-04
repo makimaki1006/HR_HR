@@ -390,6 +390,7 @@ export function monthView(d: SalesKpiData, scope: Scope, teamOf: Record<string, 
   const tden = denOf(tt);
   const anqDen = a.anq_den ?? 0;
   const anqNum = a.anq_num ?? 0;
+  const split = rateSplit(a);
   const cards: CardSpec[] = [
     {
       key: 'apo',
@@ -432,7 +433,7 @@ export function monthView(d: SalesKpiData, scope: Scope, teamOf: Record<string, 
       val: rate,
       isPct: true,
       hint: fmt(a['実施'] ?? 0) + ' ÷ ' + fmt(den) + ' 件',
-      sub2: rateSplit(a) ?? undefined,
+      ...(split ? { sub2: split } : {}),
     },
     {
       key: 'anqrate',
