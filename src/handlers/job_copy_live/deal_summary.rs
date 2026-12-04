@@ -860,7 +860,7 @@ mod tests {
             rec("3", json!(null)),
             rec(
                 "4",
-                json!(r#"{"schema_version":2,"source":"hrhacker","rows":[]}"#),
+                json!(r#"{"schema_version":3,"source":"hrhacker","rows":[]}"#),
             ),
         ];
         let map = perf_by_listing(&records);
