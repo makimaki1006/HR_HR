@@ -56,7 +56,7 @@ describe('求人の画面（案3-2）', () => {
     fireEvent.click(within(group).getByRole('button', { name: '表' }));
     expect(screen.getByRole('table', { name: '週ごとの応募・閲覧・クリック・課金' })).toBeTruthy();
     const weeks = screen.getByRole('table', { name: '週ごとの数字と出来事' });
-    expect(within(weeks).getAllByRole('columnheader').map(cell => cell.textContent)).toEqual(['週', '応募', '課金', '閲覧', 'クリック', '出来事']);
+    expect(within(weeks).getAllByRole('columnheader').map(cell => cell.textContent)).toEqual(['週', '応募（HubSpot）', '課金', '閲覧', 'クリック', '応募開始', '応募（媒体）', '出来事']);
     const rows = within(weeks).getAllByRole('row').slice(1).map(row => row.querySelector('th')?.textContent ?? '');
     expect(rows.length).toBe(12);
     const days = rows.map(label => { const [m, d] = label.split('/'); return Number(m) * 100 + Number(d); });

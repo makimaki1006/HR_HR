@@ -8,6 +8,10 @@ import { md } from './listingEventsModel';
 import type { ListingEvent } from './listingEventsModel';
 import type { Lifeline, LifelineWeek } from './lifelineModel';
 import { InfoTip } from './InfoTip';
+import { hasPerformanceSplit, percentOf, performanceSlice } from './hrhPerformanceModel';
+import type { PerformanceView } from './hrhPerformanceModel';
+import { PerformanceFunnel } from './PerformanceFunnel';
+import { funnelWindow } from './performanceFunnelModel';
 
 type Mode = 'cumulative' | 'weekly' | 'table';
 const LINE = '#0d6e7a';
@@ -21,6 +25,9 @@ const TABLE_WEEKS = 12;
 const LINE_MAX = 8;
 
 const num = (value: number | null) => value === null ? '—' : value.toLocaleString('ja-JP');
+const pct = (value: number | null) => value === null ? '—' : `${value.toFixed(1)}%`;
+const VIEW_LABEL: Record<PerformanceView, string> = { total: '合計（有料＋無料）', sponsored: '有料の分', organic: '無料の分' };
+const rateSub = (value: number | null) => value === null ? null : <small className="lt-sub">{pct(value)}</small>;
 const yen = (value: number | null) => value === null ? '—' : `¥${Math.round(value).toLocaleString('ja-JP')}`;
 const shade = (n: number | null, max: number) => n !== null && n > 0 ? { background: `rgba(13,110,122,${(Math.min(1, n / Math.max(1, max)) * 0.55).toFixed(2)})` } : undefined;
 /** この週（月曜はじまり）に入る出来事。応募そのものは出来事に数えない。 */
@@ -43,10 +50,19 @@ export function ListingTrend({ lifeline, events, noApplications, selectedId, onS
 }) {
   const [mode, setMode] = useState<Mode>('cumulative');
   const [allWeeksOpen, setAllWeeks] = useState(false);
+  const [view, setView] = useState<PerformanceView>('total');
   const weeks = useMemo(() => lifeline?.weeks ?? [], [lifeline]);
   const recent = weeks.slice(-RECENT_WEEKS);
   const cumulative = useMemo(() => weeks.reduce<number[]>((list, week) => [...list, (list.at(-1) ?? 0) + (week.hubspotApplications ?? 0)], []), [weeks]);
   if (!lifeline) return <p className="lo-note" role="status">掲載の開始日が分からないため、週ごとの推移は出せません。</p>;
+  // 有料・無料の内訳が記録されているときだけ、切り替えを出す
+  const split = hasPerformanceSplit(weeks.flatMap(week => week.perf ? [week.perf] : []));
+  const activeView: PerformanceView = split ? view : 'total';
+  // 内訳が無い記録は、上の数の範囲（basis）で名前を決める（AirWork の古い形は有料だけ）
+  const scope = split ? VIEW_LABEL[activeView] : lifeline.performanceBasis === 'sponsored' ? VIEW_LABEL.sponsored : VIEW_LABEL.total;
+  const paidOnly = !split && lifeline.performanceBasis === 'sponsored';
+  const sliceOf = (week: LifelineWeek) => week.perf ? performanceSlice(week.perf, activeView) : null;
+  const billingOf = (week: LifelineWeek) => activeView === 'total' ? week.billing : sliceOf(week)?.cost_yen ?? null;
   const hasCounts = weeks.some(week => week.hubspotApplications !== null);
   const shownFrom = (mode === 'cumulative' ? weeks[0]?.start : recent[0]?.start) ?? '';
   const lines = events.filter(event => event.kind !== 'application' && event.date >= shownFrom);
@@ -82,10 +98,16 @@ export function ListingTrend({ lifeline, events, noApplications, selectedId, onS
 
   const maxOf = (pick: (week: LifelineWeek) => number | null) => Math.max(0, ...recent.map(week => pick(week) ?? 0));
   const metrics: { label: string; pick: (week: LifelineWeek) => number | null; text: (value: number | null) => string }[] = [
-    { label: '応募', pick: week => week.hubspotApplications, text: num },
-    { label: '閲覧', pick: week => week.impressions, text: num },
-    { label: 'クリック', pick: week => week.clicks, text: num },
-    { label: '課金', pick: week => week.billing, text: yen },
+    { label: '応募（HubSpot）', pick: week => week.hubspotApplications, text: num },
+    { label: `応募（${lifeline.mediaLabel}の週次実績）`, pick: week => sliceOf(week)?.applications ?? null, text: num },
+    { label: '閲覧', pick: week => sliceOf(week)?.impressions ?? null, text: num },
+    { label: 'クリック', pick: week => sliceOf(week)?.clicks ?? null, text: num },
+    { label: '応募開始', pick: week => sliceOf(week)?.apply_starts ?? null, text: num },
+    { label: '課金', pick: week => billingOf(week), text: yen },
+  ];
+  const rateMetrics: { label: string; pick: (week: LifelineWeek) => number | null }[] = [
+    { label: '応募開始率（開始÷クリック）', pick: week => percentOf(sliceOf(week)?.apply_starts, sliceOf(week)?.clicks) },
+    { label: '応募完了率（応募÷開始）', pick: week => percentOf(sliceOf(week)?.applications, sliceOf(week)?.apply_starts) },
   ];
   const newestFirst = [...weeks].reverse();
   const selected = events.find(event => event.id === selectedId) ?? null;
@@ -99,25 +121,35 @@ export function ListingTrend({ lifeline, events, noApplications, selectedId, onS
   const outside = events.filter(event => event.kind !== 'application' && (event.date < firstStart || event.date > lastEnd));
 
   return <div className="lt-trend">
-    <div className="lt-head"><h2>週ごとの応募</h2>
+    {lifeline.hasPerformance && <section className="lt-funnel-wrap" aria-label="直近4週の流れ">
+      <div className="lt-head"><h2>直近4週の流れ<small>表示から応募まで{paidOnly ? '・有料の分' : ''}</small></h2>
+        {split && <ChoiceSwitch label="数える範囲" value={activeView} onChange={setView} options={[{ key: 'total', label: '合計' }, { key: 'sponsored', label: '有料' }, { key: 'organic', label: '無料' }]} />}</div>
+      <PerformanceFunnel window={funnelWindow(weeks, activeView)} scope={scope} />
+      {lifeline.unreadableWeeks > 0 && <p className="lo-note">読めなかった週が{String(lifeline.unreadableWeeks)}週分あります（期間の日付が読めないため使っていません）。</p>}
+    </section>}
+    <div className="lt-head lt-head-week"><h2>週ごとの応募{mode === 'table' && <small>{scope}を表示中</small>}</h2>
       <ChoiceSwitch label="グラフの見かた" value={mode} onChange={setMode} options={[{ key: 'cumulative', label: '累計' }, { key: 'weekly', label: '週ごと' }, { key: 'table', label: '表' }]} /></div>
     {!hasCounts ? <p className="lo-note" role="status">{noApplications ?? '応募日別の件数を取得できませんでした。'}</p>
       : mode === 'cumulative' ? <><EChart option={cumulativeOption} testId="lt-applications" height={260} renderer="svg" /><p className="lo-note">掲載開始（{md(weeks[0]?.start ?? '')} の週）からの累計です。</p>{eventNote}</>
       : mode === 'weekly' ? <><EChart option={weeklyOption} testId="lt-applications" height={260} renderer="svg" /><p className="lo-note">直近{String(recent.length)}週の応募です。</p>{eventNote}</>
-      : <><div className="lt-heat-scroll"><table className="lt-heat" aria-label="週ごとの応募・閲覧・クリック・課金">
+      : <>{split && <p className="lo-note">HubSpot の応募は有料・無料に分けられません。</p>}<div className="lt-heat-scroll"><table className="lt-heat" aria-label="週ごとの応募・閲覧・クリック・課金">
         <thead><tr><th scope="col"><span className="jc-visually-hidden">項目</span></th>{recent.map(week => <th key={week.start} scope="col">{md(week.start)}</th>)}</tr></thead>
         <tbody>
           {metrics.map(metric => { const max = maxOf(metric.pick); return <tr key={metric.label}><th scope="row">{metric.label}</th>{recent.map(week => { const value = metric.pick(week); return <td key={week.start} style={shade(value, max)}>{metric.text(value)}</td>; })}</tr>; })}
+          {rateMetrics.filter(metric => recent.some(week => metric.pick(week) !== null)).map(metric => <tr key={metric.label} className="lt-heat-rate"><th scope="row">{metric.label}</th>{recent.map(week => <td key={week.start}>{pct(metric.pick(week))}</td>)}</tr>)}
           <tr className="lt-heat-events"><th scope="row">出来事</th>{recent.map(week => { const found = eventsOf(events, week); return <td key={week.start} title={found.map(event => event.title).join('\n')}>{found.length > 0 ? <span aria-label={`出来事 ${String(found.length)}件：${found.map(event => event.title).join('、')}`}>▲</span> : ''}</td>; })}</tr>
         </tbody></table></div>{eventNote}</>}
-    <div className="lt-head lt-head-week"><h2>週ごとの数字と出来事<small>新しい週が上</small></h2>{ruleNote && <InfoTip className="jc-infotip-left" iconFirst label="出来事の数え方">{ruleNote}</InfoTip>}</div>
-    <table className="lt-weeks" aria-label="週ごとの数字と出来事"><thead><tr><th scope="col">週</th><th scope="col" className="lt-n">応募</th><th scope="col" className="lt-n">課金</th><th scope="col" className="lt-n">閲覧</th><th scope="col" className="lt-n">クリック</th><th scope="col">出来事</th></tr></thead>
+    <div className="lt-head lt-head-week"><h2>週ごとの数字と出来事<small>新しい週が上・{scope}を表示中</small></h2>{ruleNote && <InfoTip className="jc-infotip-left" iconFirst label="出来事の数え方">{ruleNote}</InfoTip>}</div>
+    {split && <p className="lo-note">HubSpot の応募は有料・無料に分けられません。</p>}
+    <table className="lt-weeks" aria-label="週ごとの数字と出来事"><thead><tr><th scope="col">週</th><th scope="col" className="lt-n">応募（HubSpot）</th><th scope="col" className="lt-n">課金</th><th scope="col" className="lt-n">閲覧</th><th scope="col" className="lt-n">クリック</th><th scope="col" className="lt-n">応募開始</th><th scope="col" className="lt-n">応募（媒体）</th><th scope="col">出来事</th></tr></thead>
       <tbody>{shownWeeks.map(week => { const found = eventsOf(events, week); return <tr key={week.start} className={found.length > 0 ? 'lt-has-event' : undefined}>
-        <th scope="row">{md(week.start)}</th><td className="lt-n">{num(week.hubspotApplications)}</td><td className="lt-n">{yen(week.billing)}</td><td className="lt-n">{num(week.impressions)}</td><td className="lt-n">{num(week.clicks)}</td>
+        <th scope="row">{md(week.start)}</th><td className="lt-n">{num(week.hubspotApplications)}</td><td className="lt-n">{yen(billingOf(week))}</td><td className="lt-n">{num(sliceOf(week)?.impressions ?? null)}</td><td className="lt-n">{num(sliceOf(week)?.clicks ?? null)}</td>
+        <td className="lt-n">{num(sliceOf(week)?.apply_starts ?? null)}{rateSub(percentOf(sliceOf(week)?.apply_starts, sliceOf(week)?.clicks))}</td>
+        <td className="lt-n">{num(sliceOf(week)?.applications ?? null)}{rateSub(percentOf(sliceOf(week)?.applications, sliceOf(week)?.apply_starts))}</td>
         <td className="lt-ev">{found.map(event => <button key={event.id} type="button" className="lt-ev-button jc-open" aria-pressed={event.id === selected?.id} onClick={() => { onSelect(event.id === selected?.id ? null : event.id); }}><span className="lt-ev-date">{md(event.date)}</span>{event.title}</button>)}</td></tr>; })}</tbody></table>
     {outside.length > 0 && <table className="lt-weeks lt-outside" aria-label="掲載期間の外の出来事"><tbody><tr className="lt-has-event"><th scope="row">掲載期間の外</th><td className="lt-ev">{outside.map(event => <button key={event.id} type="button" className="lt-ev-button jc-open" aria-pressed={event.id === selected?.id} onClick={() => { onSelect(event.id === selected?.id ? null : event.id); }}><span className="lt-ev-date">{md(event.date)}</span>{event.title}</button>)}</td></tr></tbody></table>}
     {weeks.length > TABLE_WEEKS && <p className="lo-more-events"><span>{allWeeks ? `${String(weeks.length)}週すべてを表示しています。` : `新しい週から${String(TABLE_WEEKS)}週を表示しています（全${String(weeks.length)}週）。`}</span><button type="button" className="jc-open" onClick={() => { setAllWeeks(!allWeeksOpen); }}>{allWeeksOpen ? '新しい週だけにする ▴' : 'すべての週を出す ▾'}</button></p>}
-    <p className="lo-note">「—」はデータを取れていない週です。出来事を押すと、変更の中身が下に開きます。</p>
+    <p className="lo-note">「—」はデータを取れていない週です。応募開始は、記録を始めた週から出ます。応募開始の下の数字は応募開始率（開始÷クリック）、応募（媒体）の下の数字は応募完了率（応募÷開始）です。出来事を押すと、変更の中身が下に開きます。</p>
     {detail}
   </div>;
 }

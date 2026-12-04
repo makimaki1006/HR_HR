@@ -192,8 +192,11 @@ fn weekly_perf(
         return None;
     }
     let value: Value = serde_json::from_str(raw).ok()?;
-    (value.get("schema_version").and_then(Value::as_u64) == Some(1)
-        && value.get("source").and_then(Value::as_str) == Some(source)
+    // 形式 1（古い形）と 2（応募開始・有料と無料の内訳つき）の両方を読む。行の細かい検査は画面側で項目ごとに行う
+    (matches!(
+        value.get("schema_version").and_then(Value::as_u64),
+        Some(1 | 2)
+    ) && value.get("source").and_then(Value::as_str) == Some(source)
         && job_id.is_none_or(|id| value.get("job_id").and_then(Value::as_str) == Some(id))
         && value.get("rows").is_some_and(Value::is_array))
     .then_some(value)
@@ -3165,9 +3168,14 @@ mod tests {
         assert_eq!(value["rows"][0]["cost_yen"], 1500);
         assert!(indeed_weekly_perf(&rec(json!("not json"))).is_none());
         assert!(indeed_weekly_perf(&rec(json!(
-            r#"{"schema_version":2,"source":"hrhacker","rows":[]}"#
+            r#"{"schema_version":3,"source":"hrhacker","rows":[]}"#
         )))
         .is_none());
+        // 形式 2（応募開始・有料と無料の内訳つき）は読める
+        assert!(indeed_weekly_perf(&rec(json!(
+            r#"{"schema_version":2,"source":"hrhacker","basis":"total","rows":[{"period_start":"2026-10-05","period_end":"2026-10-11","apply_starts":1}]}"#
+        )))
+        .is_some());
         assert!(indeed_weekly_perf(&rec(json!(null))).is_none());
         assert!(indeed_weekly_perf(&rec(json!(" "))).is_none());
     }

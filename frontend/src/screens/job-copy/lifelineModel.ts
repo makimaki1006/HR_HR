@@ -4,6 +4,8 @@
  * 0 は 0 として出す。データの元が無い行だけ null（画面では「—」か「データなし」）。
  */
 import type { JobCopyRecord } from './data';
+import { performanceBasis } from './hrhPerformanceModel';
+import type { HrhPerformanceRow, PerformanceBasis } from './hrhPerformanceModel';
 import { billingInWindow } from './detailBandModel';
 import type { ListingEvent } from './listingEventsModel';
 import { addDays, countApplications, daysBetween, todayJst } from './timelineModel';
@@ -21,6 +23,8 @@ export interface LifelineWeek {
   hubspotApplications: number | null;
   /** 媒体（Indeed / AirWork）の集計の応募数。 */
   mediaApplications: number | null;
+  /** 週ごとの実績の元の行（応募開始・有料と無料の内訳を含む）。この週に実績が無ければ null。 */
+  perf: HrhPerformanceRow | null;
 }
 export interface Lifeline {
   weeks: LifelineWeek[];
@@ -32,6 +36,10 @@ export interface Lifeline {
   hasPerformance: boolean;
   /** HRハッカーの求人は Indeed に出ているので、実績は「HRハッカー（Indeed）」と書く。 */
   mediaLabel: 'HRハッカー（Indeed）' | 'AirWork' | 'リクロジ';
+  /** 週ごとの実績の上の数の範囲（合計か有料だけ）。実績が無ければ null。 */
+  performanceBasis: PerformanceBasis | null;
+  /** 読めなくて使わなかった週の数。 */
+  unreadableWeeks: number;
 }
 
 export const mondayOf = (date: string) => addDays(date, -((new Date(`${date}T00:00:00Z`).getUTCDay() + 6) % 7));
@@ -68,9 +76,10 @@ export function buildLifeline(job: JobCopyRecord, events: readonly ListingEvent[
       clicks: row ? row.clicks : null,
       hubspotApplications: byDate ? countApplications(byDate, monday, addDays(sunday, 1)) : null,
       mediaApplications: row ? row.applications : null,
+      perf: row ?? null,
     });
   }
-  const lifeline: Lifeline = { weeks, startIndex: null, endIndex: null, todayIndex: null, hasPerformance: perf.length > 0, mediaLabel };
+  const lifeline: Lifeline = { weeks, startIndex: null, endIndex: null, todayIndex: null, hasPerformance: perf.length > 0, mediaLabel, performanceBasis: job.hrhPerformance ? performanceBasis(job.hrhPerformance) : null, unreadableWeeks: job.hrhPerformance?.unreadable_weeks ?? 0 };
   lifeline.startIndex = startEvent ? weekIndex(lifeline, startEvent.date) : null;
   lifeline.endIndex = lastState?.kind === 'end' ? weekIndex(lifeline, lastState.date) : null;
   lifeline.todayIndex = lastState?.kind === 'end' ? null : weekIndex(lifeline, today);

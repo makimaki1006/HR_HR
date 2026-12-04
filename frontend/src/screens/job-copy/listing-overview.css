@@ -331,3 +331,25 @@ dialog.lo-drawer::backdrop { background: rgb(15 23 42 / 35%); }
 /* 帯の高さを測り合う循環を避ける（帯の高さは中身で決める） */
 .jc-detail .jc-band { min-height: 0; }
 @media (max-width: 800px) { .lo-tabs, .ds-main > .ab-tabs { top: 0; } }
+
+/* 2026-12-04 推移タブ: 直近4週の流れ（表示→クリック→応募開始→応募） */
+.lt-head small { margin-left: 10px; font-size: 12px; font-weight: 400; color: var(--jc-muted); }
+.lt-funnel-wrap { margin-bottom: 8px; }
+.lt-funnel-range { margin: 4px 0 8px; font-size: 12px; color: var(--jc-muted); }
+.lt-funnel-row { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(76px, auto) minmax(0, 1fr) minmax(76px, auto) minmax(0, 1fr) minmax(76px, auto) minmax(0, 1fr); align-items: stretch; gap: 0; }
+.lt-funnel-row > li { display: flex; flex-direction: column; justify-content: center; text-align: center; padding: 10px 6px; min-width: 0; }
+.lt-fstage { border: 1px solid #d5dde5; border-radius: 8px; background: #f7f9fb; }
+.lt-fstage b { font-size: 22px; font-variant-numeric: tabular-nums; }
+.lt-fstage b.lt-fnone { font-size: 14px; color: var(--jc-muted); font-weight: 600; }
+.lt-flabel { font-size: 12px; color: var(--jc-muted); }
+.lt-funnel-row small { font-size: 11px; color: var(--jc-muted); font-variant-numeric: tabular-nums; }
+.lt-frate b { font-size: 16px; font-variant-numeric: tabular-nums; }
+.lt-frate::before { content: '→'; color: #9aa7b4; font-size: 14px; line-height: 1; }
+.lt-frate.lt-down b, .lt-frate.lt-down small { color: #b03a2e; }
+.lt-frate.lt-up b, .lt-frate.lt-up small { color: #1f7a4d; }
+.lt-frate.lt-worst { background: #fdf1ee; border-radius: 8px; }
+.lt-funnel-hint { margin: 8px 0 0; font-size: 13px; color: #b03a2e; }
+.lt-heat-rate th, .lt-heat-rate td { color: var(--jc-muted); font-size: 12px; }
+.lt-sub { display: block; font-size: 11px; color: var(--jc-muted); font-weight: 400; }
+.lt-weeks .lt-n { width: 84px; }
+.lt-weeks thead .lt-n { white-space: nowrap; }
