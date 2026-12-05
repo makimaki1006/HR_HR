@@ -343,7 +343,7 @@ fn parse_owners(data: &Value, archived: bool) -> Result<Vec<Owner>, ReadError> {
         })
         .collect()
 }
-async fn owners(service: &JobReadService) -> Result<Vec<Owner>, ReadError> {
+pub(super) async fn owners(service: &JobReadService) -> Result<Vec<Owner>, ReadError> {
     let mut cache = service.owner_todo.owners.lock().await;
     if let Some((at, owners)) = cache.as_ref() {
         if at.elapsed() < OWNER_TTL {

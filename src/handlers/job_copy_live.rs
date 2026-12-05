@@ -41,6 +41,7 @@ mod hrh_copy;
 mod indeed_title;
 mod listing_cache;
 mod listing_flags;
+pub mod listing_patrol;
 mod listing_retry;
 mod listing_status;
 mod listings;
@@ -2127,6 +2128,9 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
             service.audit = state.and_then(|state| state.audit.clone());
             Arc::new(service)
         });
+    if let (Some(service), Some(_)) = (&service, state) {
+        listing_patrol::start_worker(service);
+    }
     if let Some(service) = &service {
         let service = service.clone();
         tokio::spawn(async move {

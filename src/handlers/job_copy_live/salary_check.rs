@@ -28,20 +28,20 @@ const AW_BODY: &str = "aw_kyuujinhyou_honbun";
 const AW_PROPERTIES: [&str; 4] = ["id_airwork", "url_airwork", "hs_name", AW_BODY];
 
 /// 掲載している媒体。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Media {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Media {
     HrHacker,
     AirWork,
 }
 
 impl Media {
-    fn key(self) -> &'static str {
+    pub(super) fn key(self) -> &'static str {
         match self {
             Media::HrHacker => "hrhacker",
             Media::AirWork => "airwork",
         }
     }
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Media::HrHacker => "HRハッカー",
             Media::AirWork => "AirWork",
@@ -127,10 +127,10 @@ pub struct SalaryCheckFinding {
     pub detail: String,
 }
 
-struct Listing {
-    id: String,
-    media: Media,
-    properties: BTreeMap<String, Option<String>>,
+pub(super) struct Listing {
+    pub(super) id: String,
+    pub(super) media: Media,
+    pub(super) properties: BTreeMap<String, Option<String>>,
 }
 
 type Slot = tokio::sync::Mutex<Option<(Instant, Arc<SalaryCheckResponse>)>>;
@@ -144,7 +144,11 @@ fn http_url(value: &str) -> Option<String> {
     (value.starts_with("https://") || value.starts_with("http://")).then(|| value.to_string())
 }
 
-fn build(listings: &[Listing], portal_id: &str, checked_at: String) -> SalaryCheckResponse {
+pub(super) fn build(
+    listings: &[Listing],
+    portal_id: &str,
+    checked_at: String,
+) -> SalaryCheckResponse {
     let mut findings = Vec::new();
     let mut flagged = 0;
     for listing in listings {
@@ -291,11 +295,12 @@ fn drop_ended(data: &mut SalaryCheckResponse, ended: &BTreeSet<String>) {
 
 /// 指摘のあった HRハッカーの求人のページを開き、掲載が終わっていた求人を一覧から除く。
 /// HubSpot の「公開」は同期の時点の値で、掲載が終わったあとも残ることがあるため。
-async fn keep_live_only(data: &mut SalaryCheckResponse) {
+/// 掲載が終わっていた求人 (HubSpot の求人票の ID) を返す。
+pub(super) async fn keep_live_only(data: &mut SalaryCheckResponse) -> BTreeSet<String> {
     use futures::StreamExt;
     let targets = flagged_pages(data, Media::HrHacker);
     if targets.is_empty() {
-        return;
+        return BTreeSet::new();
     }
     let Ok(http) = reqwest::Client::builder()
         .timeout(PAGE_TIMEOUT)
@@ -303,7 +308,7 @@ async fn keep_live_only(data: &mut SalaryCheckResponse) {
         .build()
     else {
         data.unconfirmed_listings += targets.len() as u32;
-        return;
+        return BTreeSet::new();
     };
     let states: Vec<(String, Page)> = futures::stream::iter(targets)
         .map(|(id, url)| {
@@ -323,10 +328,11 @@ async fn keep_live_only(data: &mut SalaryCheckResponse) {
         .collect();
     data.unconfirmed_listings += states.iter().filter(|(_, s)| *s == Page::Unknown).count() as u32;
     drop_ended(data, &ended);
+    ended
 }
 
 /// HRハッカーの求人ID があり、HRハッカーで公開中の求人票をすべて読む（背景の優先度）。
-async fn load_hrhacker(service: &JobReadService) -> Result<Vec<Listing>, ReadError> {
+pub(super) async fn load_hrhacker(service: &JobReadService) -> Result<Vec<Listing>, ReadError> {
     load(
         service,
         Media::HrHacker,
@@ -341,7 +347,7 @@ async fn load_hrhacker(service: &JobReadService) -> Result<Vec<Listing>, ReadErr
 
 /// AirWork の求人ID があり、公開中で、本文が入っている求人票をすべて読む（背景の優先度）。
 /// 本文のプロパティがまだ HubSpot に無いときは（Search が 400 になるため）、先に定義を確かめて 0 件にする。
-async fn load_airwork(service: &JobReadService) -> Result<Vec<Listing>, ReadError> {
+pub(super) async fn load_airwork(service: &JobReadService) -> Result<Vec<Listing>, ReadError> {
     let hs = service.hs.background();
     let path = format!("/crm/v3/properties/0-420/{AW_BODY}");
     match hs.read_raw(false, &path, &[], None).await {
@@ -366,7 +372,7 @@ async fn load_airwork(service: &JobReadService) -> Result<Vec<Listing>, ReadErro
     .await
 }
 
-async fn load(
+pub(super) async fn load(
     service: &JobReadService,
     media: Media,
     filters: Value,
@@ -446,7 +452,7 @@ pub(super) async fn read(
         &crate::hubspot::deep_link::hubspot_portal_id(),
         chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     );
-    keep_live_only(&mut data).await;
+    let _ = keep_live_only(&mut data).await;
     let pending = airwork::apply_known(&mut data);
     let data = Arc::new(data);
     *held = Some((Instant::now(), data.clone()));
