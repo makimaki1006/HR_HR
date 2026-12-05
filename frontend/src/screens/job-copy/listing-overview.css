@@ -5,6 +5,9 @@
 .lo-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
 .lo-head span { color: var(--jc-muted); font-size: 12px; }
 .lo-note { margin: 4px 0 10px; color: var(--jc-muted); font-size: 12px; }
+.lo-days { display: flex; gap: 10px; align-items: baseline; margin: 0 0 8px; font-size: 13px; }
+.lo-days strong { font-size: 15px; }
+.lo-days span { color: var(--jc-muted); font-size: 12px; }
 .lo-chart { display: grid; grid-template-columns: 48px minmax(0, 1fr); margin-top: 12px; }
 .lo-y { position: relative; }
 .lo-y span { position: absolute; right: 8px; transform: translateY(50%); font-size: 11px; color: var(--jc-muted); white-space: nowrap; }

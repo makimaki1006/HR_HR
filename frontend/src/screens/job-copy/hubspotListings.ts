@@ -106,7 +106,7 @@ export function listingRecord(data: HubSpotVersions, listedRow?: HubSpotListing)
     id: `hubspot-history-${row.id}`, hubspotId: row.id, historyMayBeIncomplete: data.history_may_be_incomplete, dataSource: 'hubspot',
     currentDraftRow: data.current_row ?? undefined, draftRevision: data.draft_revision, canWriteDrafts: data.can_write_drafts, draftHistoryMayBeIncomplete: data.draft_history_may_be_incomplete, latestDraftId: data.drafts?.at(-1)?.draft_id,
     ...(data.current_fields ? { currentListingFields: data.current_fields } : {}),
-    listingStartedOn: data.listing_started_on ?? row.listing_started_on ?? null, applicationDates: 'loading', statusHistory: statusEntries(data, row.media),
+    listingStartedOn: data.listing_started_on ?? row.listing_started_on ?? null, listingEndedOn: data.listing_ended_on ?? row.listing_ended_on ?? null, applicationDates: 'loading', statusHistory: statusEntries(data, row.media),
     listingPublicationStatus: row.publication_status, listingApplicationCount: row.application_count ?? (listedRow?.id === row.id ? listedRow.application_count : null),
     title: row.title ?? '求人名なし', company: data.company_name ?? '', media: mediaLabel(row.media),
     mediaJobId: row.media_job_id, ...(row.account_id ? { accountId: row.account_id } : {}),

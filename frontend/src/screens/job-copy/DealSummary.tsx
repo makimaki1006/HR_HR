@@ -12,7 +12,7 @@ import { clearCompanyDealsCache, loadCompanyDeals } from './companyDeals';
 import type { CompanyDeal } from './companyDeals';
 import { StatusFilter } from './StatusSwitch';
 import { WeeklyApplications } from './DealWeekly';
-import { dealViewPairs, dominantTitle, useWeeklyBenchmark } from './weeklyBenchmark';
+import { dealViewPairs } from './weeklyBenchmark';
 import { day as asDay, INTERACTION_LABEL, loadDealInteractions } from './dealInteractions';
 import type { DealInteraction, DealInteractionData } from './dealInteractions';
 import type { DealEvent } from './dealSummaryModel';
@@ -102,8 +102,6 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
   const [showAllEvents, setShowAllEvents] = useState(false);
   const [status, setStatus] = useStatusFilter();
   const noun = scope === 'deal' ? '案件' : '事業所';
-  const benchTitle = useMemo(() => source.status === 'ready' ? dominantTitle(source.datas.flatMap(data => data.rows)) : null, [source]);
-  const benchmark = useWeeklyBenchmark(benchTitle, scope === 'deal' && source.status === 'ready');
   const flat = scope === 'company' || wide;
   const aria = `${noun}のまとめ`;
 
@@ -224,7 +222,7 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
           onClick={() => { setPart(item.key); }}>{item.label}</button>)}
       </div>
       {part === 'weekly' && <section className="ds-card" role="tabpanel" id="ds-panel-weekly" aria-labelledby="ds-tab-weekly">
-        <WeeklyApplications noun={noun} series={series} cumulative={cumulative} benchmark={benchmark} listingCount={inputs.length} viewPairs={dealViewPairs(cumulative.weeks, contract.start, inputs, new Map(source.datas.flatMap(data => [...data.perf])))} contract={contract} today={todayJst()} titleOf={model.titleOf} colorOf={colorOf} eventLines={eventLines} contractLoading={interactionsLoading} shared={shared}
+        <WeeklyApplications noun={noun} series={series} cumulative={cumulative} benchTarget={scope === 'deal' && dealId ? { deal: dealId } : null} listingCount={inputs.length} viewPairs={dealViewPairs(cumulative.weeks, contract.start, inputs, new Map(source.datas.flatMap(data => [...data.perf])))} contract={contract} today={todayJst()} titleOf={model.titleOf} colorOf={colorOf} eventLines={eventLines} contractLoading={interactionsLoading} shared={shared}
           billing={billingOption ? <><p className="ds-note ds-billing-label">課金（求人の合計、日割り）</p><EChart option={billingOption} testId="ds-billing" height={84} renderer="svg" /></> : <p className="ds-note">課金の合計は出せません（課金が分からない求人があるか、課金のある求人がありません）。</p>} />
       </section>}
 

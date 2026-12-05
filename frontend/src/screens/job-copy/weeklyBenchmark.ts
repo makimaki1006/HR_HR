@@ -3,7 +3,8 @@
  * 数え方はユーザー未合意の案（サーバー側は src/handlers/job_copy_live/weekly_benchmark.rs）:
  *  - 起点: 案件の詳細は契約開始日、求人のページは掲載開始日を 0 日目にして、7 日ごとの経過週でそろえる。
  *  - 平均の単位: 求人 1 件あたりの累計応募数。案件の詳細では「この案件の求人数 × 1 件あたり平均」にして同じ軸に重ねる。
- *  - 母数が 5 未満の週は線を切る。同じ職種の求人が 5 件未満なら線を出さない。
+ *  - 平均はグラフの週数まで通して記録のある集まりだけで出す。足りなければ線を短くする。同じ職種の求人が 5 件未満なら線を出さない。
+ *  - 同じ職種: 求人の職種（HRハッカーは Indeed表示職種名、AirWork は職種）を応募の分析と同じ区分に寄せる。案件はその求人で一番多い区分。
  *  - 予想応募数: 閲覧数の累計 × 応募 ÷ 閲覧（全求人の合計どうし。同じ職種が 5 件以上あればそちらを優先）。
  */
 import { useEffect, useState } from 'react';
@@ -22,21 +23,28 @@ export interface WeeklyBenchmark {
   deals_all: BenchPoint[];
   /** 求人ごと（掲載開始から）の累計の平均。 */
   listings_all: BenchPoint[];
-  /** 同じ職種。職種が付いていなければ null。 */
+  /** 同じ職種（求人の職種から自動で決めた区分）。職種が分からなければ null。 */
   title: { name: string; listings: number; enough: boolean; line: BenchPoint[] | null; rate: BenchRate } | null;
   rate_all: BenchRate;
 }
 export type BenchmarkState = { status: 'loading' } | { status: 'preparing' } | { status: 'failed' } | { status: 'off' } | { status: 'ready'; data: WeeklyBenchmark };
 
-/** 比べる線をサーバーから読む。職種が分からなければ全体の線だけ。 */
-export function useWeeklyBenchmark(title: string | null, enabled: boolean): BenchmarkState {
+/** 比べる相手。案件の詳細は案件、求人のページは求人。 */
+export type BenchTarget = { deal: string } | { listing: string };
+
+/**
+ * 比べる線をサーバーから読む。同じ職種はサーバーが求人の職種から自動で決める（案件は一番多い区分）。
+ * weeks はグラフの週の数。平均は、その週数まで通して記録のある集まりだけで出す（週で母数が入れ替わらない）。
+ */
+export function useWeeklyBenchmark(target: BenchTarget | null, weeks: number, enabled: boolean): BenchmarkState {
   const [state, setState] = useState<{ key: string; value: BenchmarkState } | null>(null);
-  const key = `${enabled ? '1' : '0'}|${title ?? ''}`;
+  const on = enabled && target !== null && weeks > 0;
+  const params = target === null ? '' : new URLSearchParams({ ...('deal' in target ? { deal: target.deal } : { listing: target.listing }), weeks: String(weeks) }).toString();
+  const key = `${on ? '1' : '0'}|${params}`;
   useEffect(() => {
-    if (!enabled) return undefined;
+    if (!on) return undefined;
     const controller = new AbortController();
-    const query = title ? `?${new URLSearchParams({ title }).toString()}` : '';
-    void apiGet<WeeklyBenchmark | { status: 'preparing' | 'failed' }>(`/api/job-copy/weekly-benchmark${query}`, { signal: controller.signal, timeoutMs: 30_000 }).then(result => {
+    void apiGet<WeeklyBenchmark | { status: 'preparing' | 'failed' }>(`/api/job-copy/weekly-benchmark?${params}`, { signal: controller.signal, timeoutMs: 30_000 }).then(result => {
       if (controller.signal.aborted) return;
       const data = result.ok ? result.data : null;
       const valid = data !== null && data.status === 'ready' && 'deals_all' in data && Array.isArray(data.deals_all) && Array.isArray(data.listings_all) && typeof data.rate_all === 'object';
@@ -44,8 +52,8 @@ export function useWeeklyBenchmark(title: string | null, enabled: boolean): Benc
       setState({ key, value });
     });
     return () => { controller.abort(); };
-  }, [key, enabled, title]);
-  if (!enabled) return { status: 'off' };
+  }, [key, on, params]);
+  if (!on) return { status: 'off' };
   return state?.key === key ? state.value : { status: 'loading' };
 }
 
@@ -58,8 +66,12 @@ export interface BenchLines {
   sameNote: string | null;
 }
 
-const align = (points: readonly BenchPoint[], length: number, scale: number): (number | null)[] =>
-  Array.from({ length }, (_, week) => { const mean = points[week]?.mean; return mean === null || mean === undefined ? null : Math.round(mean * scale * 100) / 100; });
+/** グラフの週にそろえる。線の終わりに値を添えるため、後ろの空きは詰める。 */
+const align = (points: readonly BenchPoint[], length: number, scale: number): (number | null)[] => {
+  const out = Array.from({ length }, (_, week) => { const mean = points[week]?.mean; return mean === null || mean === undefined ? null : Math.round(mean * scale * 100) / 100; });
+  while (out.length > 0 && out.at(-1) === null) out.pop();
+  return out;
+};
 
 /**
  * 比べる線を、グラフの週（先頭が起点の週）にそろえる。
@@ -69,8 +81,8 @@ export function benchLines(data: WeeklyBenchmark, kind: 'deal' | 'listing', leng
   const factor = kind === 'deal' ? scale : 1;
   const all = align(kind === 'deal' ? data.deals_all : data.listings_all, length, factor);
   const title = data.title;
-  if (!title) return { all, same: null, sameNote: '比べる職種が指定されていないため、同じ職種の線は出していません。' };
-  if (!title.enough || !title.line) return { all, same: null, sameNote: `同じ職種（${title.name}）の求人が少ないため出していません。` };
+  if (!title) return { all, same: null, sameNote: '求人の職種が分からないため、同じ職種の線は出していません。' };
+  if (!title.enough || !title.line) return { all, same: null, sameNote: `同じ職種（${title.name}）の求人が少ないため、同じ職種の線は出していません。` };
   return { all, same: align(title.line, length, factor), sameNote: null };
 }
 
@@ -121,16 +133,6 @@ export function expectedVerdict(view: ExpectedView): string {
   const diff = actual - last;
   if (Math.abs(diff) < 1 || Math.abs(diff) < last * 0.2) return 'ほぼ予想どおりです';
   return diff > 0 ? '予想より多く応募が来ています' : '予想より応募が少なめです';
-}
-
-/** 求人の「比べる職種」のうち、いちばん多く付いているもの（同じ求人は 1 回だけ）。付いていなければ null。 */
-export function dominantTitle(rows: readonly { id: string; indeed_title?: string | null | undefined; indeed_title_state?: string | undefined }[]): string | null {
-  const counts = new Map<string, number>();
-  for (const row of new Map(rows.map(item => [item.id, item] as const)).values()) {
-    const title = row.indeed_title_state === 'set' ? row.indeed_title?.trim() : undefined;
-    if (title) counts.set(title, (counts.get(title) ?? 0) + 1);
-  }
-  return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'ja'))[0]?.[0] ?? null;
 }
 
 /**

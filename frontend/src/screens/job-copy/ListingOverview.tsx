@@ -19,11 +19,11 @@ import { marketRows } from './marketChartModel';
 import type { MarketRow } from './marketChartModel';
 import { useMarketFetch } from './marketSource';
 import type { BillingEntry } from './timelineModel';
+import { daysBetween, todayJst } from './timelineModel';
 import { ListingTaskPanels } from './ListingTasks';
 import { ListingTrend } from './ListingTrend';
 import type { ListingTaskOptions } from './ListingTasks';
 import { BILLING_EVENT_MIN_PCT, MARKET_CAUTION_PCT } from './listingEventsModel';
-import { useWeeklyBenchmark } from './weeklyBenchmark';
 import './listing-overview.css';
 
 /** 出来事の「数え方」（見出しの ⓘ に畳む）。 */
@@ -187,6 +187,15 @@ function ApplicantTable({ job, hearing, loading, openKey, onToggle, onShowHearin
       })}</tbody></table></>;
 }
 
+/** 掲載日数。開始日から終了日（掲載中なら今日）まで、両端を含む。終了日は公開終了に変わった日（12-04 決定）。 */
+export function listingDays(start: string | null, end: string | null, today: string): { days: number; text: string } | null {
+  if (!start) return null;
+  const last = end ?? today;
+  if (last < start) return null;
+  const md = (date: string) => date.slice(0, 10).replace(/-/g, '/');
+  return { days: daysBetween(start, last) + 1, text: end ? `${md(start)}〜${md(end)}（掲載終了）` : `${md(start)}〜 掲載中` };
+}
+
 export function ListingOverview({ job, events, billing, market, selectedId, onSelect, onCompare, onOpenDrawer, tasks, marketSlot, contentSlot, pane: paneProp, onPaneChange }: Props) {
   const [ownPane, setOwnPane] = useState<ListingPane>('content');
   const pane = paneProp ?? ownPane;
@@ -195,8 +204,8 @@ export function ListingOverview({ job, events, billing, market, selectedId, onSe
   const listingStart = events.find(event => event.kind === 'start')?.date ?? null;
   const selected = events.find(event => event.id === selectedId && event.kind !== 'application') ?? null;
   const lifeline = useMemo(() => buildLifeline(job, events, billing), [job, events, billing]);
-  // 比べる線は、HubSpot の求人だけ（操作デモの求人は読まない）。累計の線を出す推移タブを開いているときだけ読む。
-  const benchmark = useWeeklyBenchmark(designatedTitle(job) ?? null, job.dataSource === 'hubspot' && pane === 'trend');
+  // 比べる線は、HubSpot の求人だけ（操作デモの求人は読まない）。推移タブの中で読む。
+  const benchTarget = job.dataSource === 'hubspot' && job.hubspotId ? { listing: job.hubspotId } : null;
   // 同じ方の2回目以降の応募は件数に入れない。
   const applicantTotal = job.applicationRows?.length ?? 0;
   const card = useRef<HTMLElement | null>(null);
@@ -251,8 +260,10 @@ export function ListingOverview({ job, events, billing, market, selectedId, onSe
     </article>;
   }
   const move = (next: ListingPane) => { setOwnPane(next); onPaneChange?.(next); };
+  const days = listingDays(job.listingStartedOn ?? listingStart, job.listingEndedOn ?? null, todayJst());
   return <div className="lo-main">
     {tasks && <ListingTaskPanels options={tasks} />}
+    {days && <p className="lo-days"><strong>掲載日数 {String(days.days)}日</strong><span>{days.text}</span></p>}
     <div className="lo-tabs" role="tablist" aria-label="求人のページの見出し">
       {PANES.map(item => <button key={item.key} type="button" role="tab" id={`lo-tab-${item.key}`} aria-selected={pane === item.key} aria-controls={`lo-panel-${item.key}`} tabIndex={pane === item.key ? 0 : -1}
         onKeyDown={event => { if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') { event.preventDefault(); const at = PANES.findIndex(entry => entry.key === item.key); const next = PANES[(at + (event.key === 'ArrowRight' ? 1 : PANES.length - 1)) % PANES.length]; if (next) { move(next.key); document.getElementById(`lo-tab-${next.key}`)?.focus(); } } }}
@@ -260,7 +271,7 @@ export function ListingOverview({ job, events, billing, market, selectedId, onSe
     </div>
     <section className="lo-panel" role="tabpanel" id={`lo-panel-${pane}`} aria-labelledby={`lo-tab-${pane}`}>
       {pane === 'content' && contentSlot}
-      {pane === 'trend' && (events.length > 0 ? <ListingTrend lifeline={lifeline} events={events} noApplications={job.overallApplications ? null : noApplicationDatesText(job)} selectedId={selected?.id ?? null} onSelect={onSelect} detail={detail} ruleNote={<EventRules />} benchmark={benchmark} /> : <><h2>出来事</h2><p className="lo-note" role="status">掲載の開始や変更の記録がないため、出来事は出せません。</p></>)}
+      {pane === 'trend' && (events.length > 0 ? <ListingTrend lifeline={lifeline} events={events} noApplications={job.overallApplications ? null : noApplicationDatesText(job)} selectedId={selected?.id ?? null} onSelect={onSelect} detail={detail} ruleNote={<EventRules />} benchTarget={benchTarget} /> : <><h2>出来事</h2><p className="lo-note" role="status">掲載の開始や変更の記録がないため、出来事は出せません。</p></>)}
       {pane === 'applicants' && <>
         <h2>応募者<small>{applicantTotal}件（同じ方の2回目以降は数えない）</small></h2>
         <ApplicantTable job={job} hearing={hearing.data} loading={hearing.loading} openKey={openKey} onToggle={setOpenKey} onShowHearing={showHearing} />

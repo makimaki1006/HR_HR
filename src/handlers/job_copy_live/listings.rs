@@ -144,6 +144,25 @@ pub(super) async fn todo_publications(
     }
     Ok((live, metas))
 }
+/// 求人ごとの職種の区分（応募の分析と同じ区分 `apply_reasons::classify`）。索引にある分だけ。
+/// HRハッカーは本文の「Indeed表示職種名」、AirWork は項目「職種」。HubSpot は読まない。
+pub(super) async fn occupation_groups(service: &JobReadService) -> BTreeMap<String, &'static str> {
+    let Some(index) = service.listing_index.state.read().await.snapshot.clone() else {
+        return BTreeMap::new();
+    };
+    index
+        .records
+        .iter()
+        .filter_map(|row| {
+            let text = row
+                .summary
+                .occupation
+                .as_deref()
+                .or(row.summary.job_kind.as_deref())?;
+            Some((row.id.clone(), super::apply_reasons::classify(text)?))
+        })
+        .collect()
+}
 pub(super) fn is_delivery(pipeline: Option<&str>) -> bool {
     pipelines::is_delivery(pipeline)
 }
