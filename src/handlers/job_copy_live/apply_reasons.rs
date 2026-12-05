@@ -142,7 +142,7 @@ fn table() -> &'static [(String, Vec<String>)] {
     })
 }
 /// 職種の文字から区分。当たらなければ None。
-fn classify(text: &str) -> Option<&'static str> {
+pub(super) fn classify(text: &str) -> Option<&'static str> {
     let lower = text.trim().to_lowercase();
     let lower = lower.strip_prefix("その他").unwrap_or(&lower);
     table()

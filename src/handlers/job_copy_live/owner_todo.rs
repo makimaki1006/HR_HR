@@ -275,10 +275,11 @@ async fn view_inner(service: &JobReadService, include_facts: bool) -> View {
 fn refresh_facts_on_request(service: &JobReadService, state: &mut CacheState) {
     if state.refreshing
         || state.facts_refreshing
-        || state
-            .facts_snapshot
-            .as_ref()
-            .is_some_and(|(at, _)| at.elapsed() < FACTS_TTL)
+        || state.facts_snapshot.as_ref().is_some_and(|(at, facts)| {
+            // 比べる線の要約 (curves) が無い古い形の集計は、期限内でもすぐ作り直す。
+            at.elapsed() < FACTS_TTL
+                && (facts.is_empty() || facts.values().any(|f| f.curves.is_some()))
+        })
         || state.facts_failed_at.is_some_and(|at| at.elapsed() < RETRY)
     {
         return;

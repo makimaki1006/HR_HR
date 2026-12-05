@@ -162,11 +162,28 @@ pub(super) fn curve(
 }
 
 /// 週ごとの平均。母数が `MIN_N` 未満の週は None（線を切る）。
-fn averages(lines: &[Vec<f64>]) -> Vec<Value> {
-    let longest = lines.iter().map(Vec::len).max().unwrap_or(0);
+/// `weeks` があれば、その週数まで通して記録のある集まりだけで平均する（週によって母数が入れ替わらない）。
+/// その週数まで通して記録のあるものが `MIN_N` に満たなければ、満たす最も長い週数まで縮める。
+fn averages(lines: &[Vec<f64>], weeks: Option<usize>) -> Vec<Value> {
+    let (members, longest): (Vec<&Vec<f64>>, usize) = match weeks {
+        Some(want) => {
+            let reach = (1..=want.min(MAX_WEEKS))
+                .rev()
+                .find(|w| lines.iter().filter(|l| l.len() >= *w).count() >= MIN_N)
+                .unwrap_or(0);
+            (lines.iter().filter(|l| l.len() >= reach).collect(), reach)
+        }
+        None => (
+            lines.iter().collect(),
+            lines.iter().map(Vec::len).max().unwrap_or(0),
+        ),
+    };
     let mut out: Vec<Value> = (0..longest)
         .map(|week| {
-            let values: Vec<f64> = lines.iter().filter_map(|c| c.get(week).copied()).collect();
+            let values: Vec<f64> = members
+                .iter()
+                .filter_map(|c| c.get(week).copied())
+                .collect();
             if values.len() < MIN_N {
                 json!({"mean": null, "n": values.len()})
             } else {
@@ -193,8 +210,19 @@ fn rate(curves: &[&ListingCurve]) -> Value {
 
 #[derive(Deserialize)]
 pub(super) struct Query {
-    /// 同じ職種の平均に使う「比べる職種」。
-    title: Option<String>,
+    /// 案件の詳細から見るときの案件 ID。同じ職種は、その案件の求人で一番多い区分。
+    deal: Option<String>,
+    /// 求人のページから見るときの求人 ID。同じ職種は、その求人の区分。
+    listing: Option<String>,
+    /// グラフの週の数。平均を、この週数まで通して記録のある集まりだけで出す。
+    weeks: Option<usize>,
+}
+
+/// 比べる相手。
+pub(super) enum Target<'a> {
+    Deal(&'a str),
+    Listing(&'a str),
+    None,
 }
 
 pub(super) async fn read(
@@ -204,31 +232,59 @@ pub(super) async fn read(
     axum::extract::Query(query): axum::extract::Query<Query>,
 ) -> Result<impl IntoResponse, ReadError> {
     authorized_user(&state, &access, &session).await?;
-    let view = owner_todo::work_view(listings::service(&access)?).await;
+    let service = listings::service(&access)?;
+    let view = owner_todo::work_view(service).await;
+    let target = match (query.deal.as_deref(), query.listing.as_deref()) {
+        (_, Some(id)) if !id.trim().is_empty() => Target::Listing(id.trim()),
+        (Some(id), _) if !id.trim().is_empty() => Target::Deal(id.trim()),
+        _ => Target::None,
+    };
     let body = match view.snapshot {
-        Some(snapshot) if snapshot.facts.values().any(|f| f.curves.is_some()) => compute(
-            &snapshot,
-            query
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty()),
-            today(chrono::Utc::now()),
-            view.facts_built_at,
-        ),
+        Some(snapshot) if snapshot.facts.values().any(|f| f.curves.is_some()) => {
+            let (groups, deal_groups) = listings::occupation_groups(service).await;
+            compute(
+                &snapshot,
+                &groups,
+                &deal_groups,
+                &target,
+                query.weeks.filter(|w| *w > 0),
+                today(chrono::Utc::now()),
+                view.facts_built_at,
+            )
+        }
         _ => json!({"status": if view.failed {"failed"} else {"preparing"}}),
     };
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(body)))
 }
 
+/// 同じ職種の区分。求人ならその求人の区分、案件ならその案件の求人で一番多い区分（同数なら名前順で先）。
+fn target_group(
+    groups: &BTreeMap<String, &'static str>,
+    deal_groups: &BTreeMap<String, BTreeMap<&'static str, usize>>,
+    target: &Target,
+) -> Option<&'static str> {
+    match target {
+        Target::Listing(id) => groups.get(*id).copied(),
+        Target::Deal(id) => deal_groups
+            .get(*id)?
+            .iter()
+            .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
+            .map(|(group, _)| *group),
+        Target::None => None,
+    }
+}
+
 pub(super) fn compute(
     snapshot: &owner_todo::Snapshot,
-    title: Option<&str>,
+    groups: &BTreeMap<String, &'static str>,
+    deal_groups: &BTreeMap<String, BTreeMap<&'static str, usize>>,
+    target: &Target,
+    weeks: Option<usize>,
     today: NaiveDate,
     built_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Value {
     // 案件ごと: 契約開始を 0 日目にした、求人 1 件あたりの応募の累計。
-    let deal_lines: Vec<Vec<f64>> = snapshot
+    let deal_lines: Vec<(&str, Vec<f64>)> = snapshot
         .facts
         .iter()
         .filter_map(|(id, facts)| {
@@ -245,7 +301,12 @@ pub(super) fn compute(
                 .filter(|end| *end < today)
                 .unwrap_or(today);
             let weeks = weekly_cumulative(start, until, &facts.days);
-            (!weeks.is_empty()).then(|| weeks.iter().map(|n| f64::from(*n) / per).collect())
+            (!weeks.is_empty()).then(|| {
+                (
+                    id.as_str(),
+                    weeks.iter().map(|n| f64::from(*n) / per).collect(),
+                )
+            })
         })
         .collect();
     // 求人ごと（同じ求人は複数の案件にまたがるので 1 回だけ）。
@@ -265,27 +326,39 @@ pub(super) fn compute(
             .map(|c| c.cumulative.iter().map(|n| f64::from(*n)).collect())
             .collect()
     };
-    let same: Vec<&ListingCurve> = title
-        .map(|t| {
+    let group = target_group(groups, deal_groups, target);
+    let same: Vec<&ListingCurve> = group
+        .map(|g| {
             all.iter()
                 .copied()
-                .filter(|c| c.title.as_deref() == Some(t))
+                .filter(|c| groups.get(&c.id).copied() == Some(g))
                 .collect()
         })
         .unwrap_or_default();
-    let same_lines = lines(&same);
+    // 案件の詳細は、同じ職種も案件どうし（契約開始から・求人 1 件あたり）で比べる。
+    // 案件の職種はその案件の求人で一番多い区分。求人のページは求人どうし（掲載開始から）。
+    let same_lines: Vec<Vec<f64>> = match (target, group) {
+        (Target::Deal(_), Some(g)) => deal_lines
+            .iter()
+            .filter(|(id, _)| target_group(groups, deal_groups, &Target::Deal(id)) == Some(g))
+            .map(|(_, line)| line.clone())
+            .collect(),
+        _ => lines(&same),
+    };
     let enough = same_lines.len() >= MIN_N;
+    let deal_lines: Vec<Vec<f64>> = deal_lines.into_iter().map(|(_, line)| line).collect();
     json!({
         "status": "ready",
         "built_at": built_at,
         "min_n": MIN_N,
-        "deals_all": averages(&deal_lines),
-        "listings_all": averages(&lines(&all)),
-        "title": title.map(|name| json!({
+        "deals_all": averages(&deal_lines, weeks),
+        "listings_all": averages(&lines(&all), weeks),
+        "title": group.map(|name| json!({
             "name": name,
-            "listings": same_lines.len(),
+            "listings": same.len(),
+            "lines": same_lines.len(),
             "enough": enough,
-            "line": enough.then(|| averages(&same_lines)),
+            "line": enough.then(|| averages(&same_lines, weeks)),
             "rate": rate(&same),
         })),
         "rate_all": rate(&all),

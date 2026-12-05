@@ -160,6 +160,8 @@ async fn run_with_limit(
         .facts_pending
         .clone()
         .filter(|p| resumable(p, Utc::now()))
+        // 比べる線の要約 (curves) が無い古い形の途中経過は引き継がない。
+        .filter(|p| p.facts.is_empty() || p.facts.values().any(|f| f.curves.is_some()))
         .unwrap_or_else(|| Progress {
             started_at: Utc::now(),
             saved_at: None,
@@ -410,6 +412,7 @@ mod tests {
                         id.clone(),
                         Facts {
                             live: 4,
+                            curves: Some(vec![]),
                             ..Facts::default()
                         },
                     )
