@@ -82,7 +82,7 @@ export function benchLines(data: WeeklyBenchmark, kind: 'deal' | 'listing', leng
   const all = align(kind === 'deal' ? data.deals_all : data.listings_all, length, factor);
   const title = data.title;
   if (!title) return { all, same: null, sameNote: '求人の職種が分からないため、同じ職種の線は出していません。' };
-  if (!title.enough || !title.line) return { all, same: null, sameNote: `同じ職種（${title.name}）の求人が少ないため、同じ職種の線は出していません。` };
+  if (!title.enough || !title.line) return { all, same: null, sameNote: `同じ職種（${title.name}）で比べられる${kind === 'deal' ? '案件' : '求人'}が少ないため、同じ職種の線は出していません。` };
   return { all, same: align(title.line, length, factor), sameNote: null };
 }
 

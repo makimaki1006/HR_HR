@@ -87,7 +87,7 @@ export function WeeklyApplications(props: WeeklyProps) {
     yAxis: { type: 'value', minInterval: 1, min: 0 },
     series: [...benchmarkSeries(bench, listingCount > 1 && !per ? `（${String(listingCount)}件分）` : ''), {
       type: 'line', name: per ? '応募の累計（求人 1 件あたり）' : '応募の累計', z: 3, data: ownLine, symbolSize: 6, lineStyle: { width: 3, color: LINE }, itemStyle: { color: LINE },
-      endLabel: { show: true, formatter: (item: { value?: unknown }) => `${String(item.value)}件`, fontWeight: 700, fontSize: 13, color: LINE },
+      labelLayout: { moveOverlap: 'shiftY' }, endLabel: { show: true, formatter: (item: { value?: unknown }) => `${String(item.value)}件`, fontWeight: 700, fontSize: 13, color: LINE },
       ...(progressText ? { markLine: { silent: true, symbol: 'none', animation: false, lineStyle: { color: TODAY, width: 1.5, type: 'solid' }, label: { show: true, position: 'end', formatter: progressText, color: TODAY, fontSize: 12 }, data: [{ xAxis: cumulative.weeks.length - 1 }] } } : {}),
     }],
   };

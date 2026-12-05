@@ -90,7 +90,7 @@ export function ListingTrend({ lifeline, events, noApplications, selectedId, onS
     yAxis: { type: 'value', minInterval: 1, min: 0 },
     series: [...benchmarkSeries(bench, ''), {
       type: 'line', name: '応募の累計', z: 3, data: cumulative, symbolSize: 6, lineStyle: { width: 3, color: LINE }, itemStyle: { color: LINE },
-      endLabel: { show: true, formatter: (item: { value?: unknown }) => `${String(item.value)}件`, fontWeight: 700, fontSize: 14, color: LINE },
+      labelLayout: { moveOverlap: 'shiftY' }, endLabel: { show: true, formatter: (item: { value?: unknown }) => `${String(item.value)}件`, fontWeight: 700, fontSize: 14, color: LINE },
       ...(todayLabel && lifeline.todayIndex !== null ? { markLine: { silent: true, symbol: 'none', animation: false, lineStyle: { color: TODAY, width: 1.5, type: 'solid' }, label: { show: true, position: 'end', formatter: '今日', color: TODAY, fontSize: 12 }, data: [{ xAxis: lifeline.todayIndex }] } } : {}),
     }],
   };

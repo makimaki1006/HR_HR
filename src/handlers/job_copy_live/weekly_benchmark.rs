@@ -241,10 +241,11 @@ pub(super) async fn read(
     };
     let body = match view.snapshot {
         Some(snapshot) if snapshot.facts.values().any(|f| f.curves.is_some()) => {
-            let groups = listings::occupation_groups(service).await;
+            let (groups, deal_groups) = listings::occupation_groups(service).await;
             compute(
                 &snapshot,
                 &groups,
+                &deal_groups,
                 &target,
                 query.weeks.filter(|w| *w > 0),
                 today(chrono::Utc::now()),
@@ -258,30 +259,17 @@ pub(super) async fn read(
 
 /// 同じ職種の区分。求人ならその求人の区分、案件ならその案件の求人で一番多い区分（同数なら名前順で先）。
 fn target_group(
-    snapshot: &owner_todo::Snapshot,
     groups: &BTreeMap<String, &'static str>,
+    deal_groups: &BTreeMap<String, BTreeMap<&'static str, usize>>,
     target: &Target,
 ) -> Option<&'static str> {
     match target {
         Target::Listing(id) => groups.get(*id).copied(),
-        Target::Deal(id) => {
-            let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-            let ids: BTreeSet<&str> = snapshot
-                .facts
-                .get(*id)?
-                .curves
-                .as_ref()?
-                .iter()
-                .map(|c| c.id.as_str())
-                .collect();
-            for group in ids.iter().filter_map(|i| groups.get(*i)) {
-                *counts.entry(group).or_default() += 1;
-            }
-            counts
-                .into_iter()
-                .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(a.0)))
-                .map(|(group, _)| group)
-        }
+        Target::Deal(id) => deal_groups
+            .get(*id)?
+            .iter()
+            .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
+            .map(|(group, _)| *group),
         Target::None => None,
     }
 }
@@ -289,13 +277,14 @@ fn target_group(
 pub(super) fn compute(
     snapshot: &owner_todo::Snapshot,
     groups: &BTreeMap<String, &'static str>,
+    deal_groups: &BTreeMap<String, BTreeMap<&'static str, usize>>,
     target: &Target,
     weeks: Option<usize>,
     today: NaiveDate,
     built_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Value {
     // 案件ごと: 契約開始を 0 日目にした、求人 1 件あたりの応募の累計。
-    let deal_lines: Vec<Vec<f64>> = snapshot
+    let deal_lines: Vec<(&str, Vec<f64>)> = snapshot
         .facts
         .iter()
         .filter_map(|(id, facts)| {
@@ -312,7 +301,12 @@ pub(super) fn compute(
                 .filter(|end| *end < today)
                 .unwrap_or(today);
             let weeks = weekly_cumulative(start, until, &facts.days);
-            (!weeks.is_empty()).then(|| weeks.iter().map(|n| f64::from(*n) / per).collect())
+            (!weeks.is_empty()).then(|| {
+                (
+                    id.as_str(),
+                    weeks.iter().map(|n| f64::from(*n) / per).collect(),
+                )
+            })
         })
         .collect();
     // 求人ごと（同じ求人は複数の案件にまたがるので 1 回だけ）。
@@ -332,7 +326,7 @@ pub(super) fn compute(
             .map(|c| c.cumulative.iter().map(|n| f64::from(*n)).collect())
             .collect()
     };
-    let group = target_group(snapshot, groups, target);
+    let group = target_group(groups, deal_groups, target);
     let same: Vec<&ListingCurve> = group
         .map(|g| {
             all.iter()
@@ -341,8 +335,18 @@ pub(super) fn compute(
                 .collect()
         })
         .unwrap_or_default();
-    let same_lines = lines(&same);
+    // 案件の詳細は、同じ職種も案件どうし（契約開始から・求人 1 件あたり）で比べる。
+    // 案件の職種はその案件の求人で一番多い区分。求人のページは求人どうし（掲載開始から）。
+    let same_lines: Vec<Vec<f64>> = match (target, group) {
+        (Target::Deal(_), Some(g)) => deal_lines
+            .iter()
+            .filter(|(id, _)| target_group(groups, deal_groups, &Target::Deal(id)) == Some(g))
+            .map(|(_, line)| line.clone())
+            .collect(),
+        _ => lines(&same),
+    };
     let enough = same_lines.len() >= MIN_N;
+    let deal_lines: Vec<Vec<f64>> = deal_lines.into_iter().map(|(_, line)| line).collect();
     json!({
         "status": "ready",
         "built_at": built_at,
@@ -351,7 +355,8 @@ pub(super) fn compute(
         "listings_all": averages(&lines(&all), weeks),
         "title": group.map(|name| json!({
             "name": name,
-            "listings": same_lines.len(),
+            "listings": same.len(),
+            "lines": same_lines.len(),
             "enough": enough,
             "line": enough.then(|| averages(&same_lines, weeks)),
             "rate": rate(&same),

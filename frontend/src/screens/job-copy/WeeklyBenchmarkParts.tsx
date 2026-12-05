@@ -15,6 +15,7 @@ export function benchmarkSeries(lines: BenchLines | null, scaleNote: string): ob
     type: 'line', name, data, symbol: 'none', connectNulls: false, silent: false, z: 2,
     lineStyle: { width: 2.5, color, type: dash }, itemStyle: { color }, tooltip: { valueFormatter: (value: unknown) => typeof value === 'number' ? `${String(value)}件` : '—' },
     endLabel: { show: true, formatter: (item: { value?: unknown }) => `${short} ${String(Math.round(Number(item.value) * 10) / 10)}件`, fontSize: 11, color },
+    labelLayout: { moveOverlap: 'shiftY' },
   });
   return [
     dotted(`弊社の全案件の平均${scaleNote}`, '平均', lines.all, ALL_COLOR, 'dotted'),
@@ -33,8 +34,8 @@ export function BenchmarkLegend({ state, lines, scaleText, className }: { state:
   return <div className={className}>
     <p className="wb-legend" aria-label="線の見分け">
       <span><i className="wb-key wb-own" aria-hidden="true" />この{scaleText}の応募（累計）</span>
-      <span><i className="wb-key wb-all" aria-hidden="true" />弊社の全案件の平均</span>
-      {lines.same && <span><i className="wb-key wb-same" aria-hidden="true" />同じ職種（{sameName}）の求人の平均</span>}
+      <span><i className="wb-key wb-all" aria-hidden="true" />弊社の全{scaleText === '求人' ? '求人' : '案件'}の平均</span>
+      {lines.same && <span><i className="wb-key wb-same" aria-hidden="true" />同じ職種（{sameName}）の{scaleText}の平均</span>}
     </p>
     {!hasAll && <p>比べられる案件がまだ少ないため、平均の線は出していません。</p>}
     {lines.sameNote && <p>{lines.sameNote}</p>}
