@@ -8,18 +8,47 @@ export const ALL_COLOR = '#9a9a9a';
 export const SAME_COLOR = '#b8860b';
 const GUESS_COLOR = '#3f6fb0';
 
+/** 件数の表示用の丸め。1 未満は小数第 2 位まで残す（0.03 件を「0件」と見せない）。 */
+export function roundCount(value: number): number {
+  return Math.abs(value) >= 1 ? Math.round(value * 10) / 10 : Math.round(value * 100) / 100;
+}
+
+/**
+ * 線の終わりの値の文字を、0 付近で軸や日付と重ならないよう上へずらす量（px、負は上）。
+ * 最後の値がグラフの最大の 8% 以下の線を、並べた順に 12px ずつ積む。
+ */
+export function nearZeroOffsets(lasts: readonly (number | null | undefined)[], max: number): number[] {
+  const threshold = max > 0 ? max * 0.08 : 0;
+  let stacked = 0;
+  return lasts.map(value => {
+    if (value === null || value === undefined || value > threshold) return 0;
+    stacked += 1;
+    return -10 - (stacked - 1) * 14;
+  });
+}
+
+const lastOf = (data: readonly (number | null)[]) => { for (let index = data.length - 1; index >= 0; index -= 1) { const value = data[index]; if (value !== null && value !== undefined) return value; } return null; };
+
+/** 自分の線・平均・同職種の線の終わりの文字のずらし量（0 付近で軸や日付と重ならないように）。 */
+export function endLabelOffsets(own: readonly (number | null)[], lines: BenchLines | null): { own: number; all: number; same: number } {
+  const max = Math.max(0, ...[own, lines?.all ?? [], lines?.same ?? []].flatMap(data => data.filter((value): value is number => typeof value === 'number')));
+  const [ownOffset = 0, all = 0, same = 0] = nearZeroOffsets([lastOf(own), lines ? lastOf(lines.all) : null, lines?.same ? lastOf(lines.same) : null], max);
+  return { own: ownOffset, all, same };
+}
+
 /** 累計グラフに足す、比べる線 2 本（点線）。線の終わりに値を添えて、低い所にあっても見分けられるようにする。 */
-export function benchmarkSeries(lines: BenchLines | null, scaleNote: string): object[] {
+export function benchmarkSeries(lines: BenchLines | null, scaleNote: string, own: readonly (number | null)[] = []): object[] {
   if (!lines) return [];
-  const dotted = (name: string, short: string, data: (number | null)[], color: string, dash: 'dotted' | 'dashed') => ({
+  const offsets = endLabelOffsets(own, lines);
+  const dotted = (name: string, short: string, data: (number | null)[], color: string, dash: 'dotted' | 'dashed', offset: number) => ({
     type: 'line', name, data, symbol: 'none', connectNulls: false, silent: false, z: 2,
-    lineStyle: { width: 2.5, color, type: dash }, itemStyle: { color }, tooltip: { valueFormatter: (value: unknown) => typeof value === 'number' ? `${String(value)}件` : '—' },
-    endLabel: { show: true, formatter: (item: { value?: unknown }) => `${short} ${String(Math.round(Number(item.value) * 10) / 10)}件`, fontSize: 11, color },
+    lineStyle: { width: 2.5, color, type: dash }, itemStyle: { color }, tooltip: { valueFormatter: (value: unknown) => typeof value === 'number' ? `${String(roundCount(value))}件` : '—' },
+    endLabel: { show: true, formatter: (item: { value?: unknown }) => `${short} ${String(roundCount(Number(item.value)))}件`, fontSize: 11, color, ...(offset ? { offset: [0, offset] } : {}) },
     labelLayout: { moveOverlap: 'shiftY' },
   });
   return [
-    dotted(`弊社の全案件の平均${scaleNote}`, '平均', lines.all, ALL_COLOR, 'dotted'),
-    ...(lines.same ? [dotted(`同じ職種の平均${scaleNote}`, '同職種', lines.same, SAME_COLOR, 'dashed')] : []),
+    dotted(`弊社の全案件の平均${scaleNote}`, '平均', lines.all, ALL_COLOR, 'dotted', offsets.all),
+    ...(lines.same ? [dotted(`同じ職種の平均${scaleNote}`, '同職種', lines.same, SAME_COLOR, 'dashed', offsets.same)] : []),
   ];
 }
 
@@ -45,6 +74,11 @@ export function BenchmarkLegend({ state, lines, scaleText, className }: { state:
 /** 閲覧数からの予想応募数。予想と実際の累計を並べて、多いか少ないかを言葉で添える。 */
 export function ExpectedBlock({ view, labels, noun, testId, className, total }: { view: ExpectedView | null; labels: string[]; noun: string; testId: string; className: string; /** 累計グラフの応募（閲覧数の記録がない週も含む）。 */ total?: number }) {
   if (!view) return <p className={className}>閲覧数の記録がある週がないため、予想応募数は出せません。</p>;
+  // 予想と実際の最後の値が近いと、線の終わりの文字が重なる。近いときは予想を上、実際を下へずらす。
+  const lastExpected = view.expected.at(-1) ?? 0;
+  const lastActual = view.actual.at(-1) ?? 0;
+  const top = Math.max(0, ...view.expected, ...view.actual);
+  const close = Math.abs(lastExpected - lastActual) <= Math.max(top * 0.08, 0.5);
   const option: EChartsCoreOption = {
     animation: false,
     aria: { enabled: true, description: `閲覧数から見た予想の応募数と、実際の応募数（累計）。予想 ${String(Math.round(view.expected.at(-1) ?? 0))}件、実際 ${String(view.actual.at(-1) ?? 0)}件` },
@@ -53,8 +87,8 @@ export function ExpectedBlock({ view, labels, noun, testId, className, total }: 
     xAxis: { type: 'category', data: labels, axisLabel: { fontSize: 10 } },
     yAxis: { type: 'value', min: 0 },
     series: [
-      { type: 'line', name: '閲覧数からの予想', data: view.expected, symbol: 'none', lineStyle: { width: 2, color: GUESS_COLOR, type: 'dashed' }, itemStyle: { color: GUESS_COLOR }, endLabel: { show: true, formatter: (item: { value?: unknown }) => `予想 ${String(Math.round(Number(item.value)))}件`, fontSize: 12, color: GUESS_COLOR } },
-      { type: 'line', name: '実際の応募（閲覧数のある週）', data: view.actual, symbolSize: 5, lineStyle: { width: 3, color: OWN_COLOR }, itemStyle: { color: OWN_COLOR }, endLabel: { show: true, formatter: (item: { value?: unknown }) => `実際 ${String(item.value)}件（同じ週）`, fontSize: 12, fontWeight: 700, color: OWN_COLOR } },
+      { type: 'line', name: '閲覧数からの予想', data: view.expected, symbol: 'none', lineStyle: { width: 2, color: GUESS_COLOR, type: 'dashed' }, itemStyle: { color: GUESS_COLOR }, endLabel: { show: true, formatter: (item: { value?: unknown }) => `予想 ${String(Math.round(Number(item.value)))}件`, fontSize: 12, color: GUESS_COLOR, ...(close ? { offset: [0, -9] } : {}) } },
+      { type: 'line', name: '実際の応募（閲覧数のある週）', data: view.actual, symbolSize: 5, lineStyle: { width: 3, color: OWN_COLOR }, itemStyle: { color: OWN_COLOR }, endLabel: { show: true, formatter: (item: { value?: unknown }) => `実際 ${String(item.value)}件（同じ週）`, fontSize: 12, fontWeight: 700, color: OWN_COLOR, ...(close ? { offset: [0, lastActual === 0 && lastExpected === 0 ? -24 : 9] } : {}) } },
     ],
   };
   const expected = Math.round(view.expected.at(-1) ?? 0);

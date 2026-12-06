@@ -11,8 +11,7 @@ import { useEffect, useState } from 'react';
 import { apiGet } from '../../api/client';
 import { performanceBasis } from './hrhPerformanceModel';
 import type { HrhPerformanceCollection, HrhPerformanceRow, PerformanceBasis } from './hrhPerformanceModel';
-import { addDays, countApplications } from './timelineModel';
-import { weekStart } from './dealSummaryModel';
+import { addDays, countApplications, daysBetween } from './timelineModel';
 
 export interface BenchPoint { mean: number | null; n: number }
 export interface BenchRate { apps: number; views: number; listings: number; per_view: number | null }
@@ -146,18 +145,18 @@ export function dealViewPairs(weeks: readonly string[], contractStart: string | 
     const collection = perf.get(input.id);
     if (!collection || !input.byDate) continue;
     const basis = performanceBasis(collection);
-    const byWeek = new Map<string, number>();
+    // 累計の区切り（契約開始から 7 日ごと、または月曜始まり）のうち、実績の週の始まりが入る区切りに置く。
+    // 応募はその実績の週と同じ 7 日で数える（閲覧数と応募の期間をそろえる）。
+    const first = weeks[0];
     for (const row of collection.rows) {
       const view = rowViews(row, basis);
-      if (view !== null) byWeek.set(weekStart(row.period_start), (byWeek.get(weekStart(row.period_start)) ?? 0) + view);
-    }
-    weeks.forEach((week, index) => {
-      const view = byWeek.get(week);
-      if (view === undefined) return;
-      const from = contractStart !== null && contractStart > week ? contractStart : week;
+      if (view === null || first === undefined || row.period_start < first) continue;
+      const index = Math.floor(daysBetween(first, row.period_start) / 7);
+      if (index >= weeks.length) continue;
+      const from = contractStart !== null && contractStart > row.period_start ? contractStart : row.period_start;
       views[index] = (views[index] ?? 0) + view;
-      apps[index] = (apps[index] ?? 0) + countApplications(input.byDate ?? undefined, from, addDays(week, 7));
-    });
+      apps[index] = (apps[index] ?? 0) + countApplications(input.byDate, from, addDays(row.period_start, 7));
+    }
   }
   return { views, apps };
 }

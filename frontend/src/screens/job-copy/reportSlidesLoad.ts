@@ -120,7 +120,7 @@ async function loadDeal(id: string, signal: AbortSignal, onUpdate: OnUpdate): Pr
     listings, overlap: data.overlap, asOf: dealCutoff(inputs) ?? todayJst(),
     outcomes: values ? { interviews: count(values.mensetu), hires: count(values.syoudaku), readOn: todayJst() } : null, outcomesFailed: !values,
     applicants: APPLICANTS_LOADING,
-    partial: data.capped ? ['求人が多いため、先頭の50件までしか読んでいません'] : [],
+    partial: data.capped ? ['求人が多いため、先頭の3000件までしか読んでいません'] : [],
     mtgDates,
   };
   // 求人ごとの応募者は時間がかかるので待たずに画面を出し、読み終えたら入れ替える。

@@ -114,7 +114,7 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
     const titleOf = (id: string) => inputs.find(input => input.id === id)?.title ?? '求人';
     const rows = new Map(source.datas.flatMap(data => data.rows.map(row => [row.id, row] as const)));
     const bodyDates: Record<string, string | null> = Object.assign({}, ...source.datas.map(data => data.bodyDates)) as Record<string, string | null>;
-    // 応募と課金を読むのは案件ごとに先頭の30件。出来事もその求人の分だけにそろえる。
+    // 出来事は案件ごとに先頭の求人だけに絞る（求人が多い案件で出来事が長くなりすぎないように）。応募と課金は全部の求人で数える。
     const eventIds = new Set(source.datas.flatMap(data => data.rows.slice(0, EVENT_LISTING_LIMIT).map(row => row.id)));
     const changes: NonNullable<DealData['changes']> = Object.assign({}, ...source.datas.map(data => data.changes ?? {})) as NonNullable<DealData['changes']>;
     const totals = dealTotals(inputs, asOf, rollup.overlap);
@@ -191,7 +191,13 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
     ...(interactions?.items ?? []).map(contact => ({ date: contact.date, contact })),
   ].sort((a, b) => b.date.localeCompare(a.date));
   const eventLines = merged.map(item => ({ date: item.date, text: item.event ? item.event.text : item.contact ? `${INTERACTION_LABEL[item.contact.kind]}${item.contact.text ? ` ${item.contact.text}` : ''}` : '' })).reverse();
-  const cumulative = cumulativeSeries(inputs, asOf, model.overlap, contract.start, series.weeks);
+  // 今の案件で顧客の全求人を出しているときも、累計と比べる線はこの案件の求人だけで数える（比べる線は案件の契約開始と求人数で作るため）。
+  const ownData = wide && dealId ? source.datas.find(data => data.id === dealId) : undefined;
+  const ownIds = ownData ? new Set(ownData.rows.map(row => row.id)) : null;
+  const cumulativeInputs = ownIds ? inputs.filter(input => ownIds.has(input.id)) : inputs;
+  const cumulative = cumulativeSeries(cumulativeInputs, asOf, ownData ? ownData.overlap : model.overlap, contract.start, series.weeks, contract.end);
+  // 1 件あたりの分母は、応募を読めた求人の数（読めなかった求人で割らない）。
+  const countedListings = cumulativeInputs.filter(input => input.byDate !== null).length;
   return <section className="ds-root" aria-label={aria}>
     {scope === 'deal' && (dealInfo !== null || (model.company !== null && onOpenCompany !== undefined)) && <div className="ds-deal-facts">
       {dealInfo && <p className="ds-note ds-contract">案件の状態：<strong>{dealInfo.active ? '契約中' : '契約終了'}</strong>（{dealInfo.stage_label ?? 'ステージ不明'}）{dealInfo.current ? ' ・ この顧客の今の案件' : ' ・ 過去の案件'} ・ 作成 {formatDateJst(dealInfo.created_at, '—')}</p>}
@@ -213,7 +219,7 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
           <p>{noun}の画面では市場の数字を合計しません。求人ごとに職種が違うことがあるためです。</p>
         </InfoTip></div>
     </div>
-    {capped && <p className="ds-note">求人が多いため、先頭の50件までで集計しています。</p>}
+    {capped && <p className="ds-note">求人が多いため、先頭の3000件までで集計しています。</p>}
     {source.notes?.map(note => <p className="ds-note" key={note}>{note}</p>)}
     <div className="ds-main">
       <div className="ab-tabs" role="tablist" aria-label={`${noun}の詳細の見出し`}>
@@ -222,7 +228,7 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
           onClick={() => { setPart(item.key); }}>{item.label}</button>)}
       </div>
       {part === 'weekly' && <section className="ds-card" role="tabpanel" id="ds-panel-weekly" aria-labelledby="ds-tab-weekly">
-        <WeeklyApplications noun={noun} series={series} cumulative={cumulative} benchTarget={scope === 'deal' && dealId ? { deal: dealId } : null} listingCount={inputs.length} viewPairs={dealViewPairs(cumulative.weeks, contract.start, inputs, new Map(source.datas.flatMap(data => [...data.perf])))} contract={contract} today={todayJst()} titleOf={model.titleOf} colorOf={colorOf} eventLines={eventLines} contractLoading={interactionsLoading} shared={shared}
+        <WeeklyApplications noun={noun} series={series} cumulative={cumulative} benchTarget={scope === 'deal' && dealId ? { deal: dealId } : null} listingCount={countedListings || cumulativeInputs.length} ownOnly={ownIds !== null} viewPairs={dealViewPairs(cumulative.weeks, contract.start, cumulativeInputs, new Map(source.datas.flatMap(data => [...data.perf])))} contract={contract} today={todayJst()} titleOf={model.titleOf} colorOf={colorOf} eventLines={eventLines} contractLoading={interactionsLoading} shared={shared}
           billing={billingOption ? <><p className="ds-note ds-billing-label">課金（求人の合計、日割り）</p><EChart option={billingOption} testId="ds-billing" height={84} renderer="svg" /></> : <p className="ds-note">課金の合計は出せません（課金が分からない求人があるか、課金のある求人がありません）。</p>} />
       </section>}
 

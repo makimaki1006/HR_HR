@@ -52,12 +52,13 @@ const attached = (row: DealRow) => (row.listing_count ?? 0) >= 1;
 /** 応募が1件も無い案件か。期間を指定したときは、その期間の応募日が0件の案件（求人票が付いていない案件は出さない）。 */
 export function isZeroApplicant(row: DealRow, mode: ZeroPeriod): boolean {
   if (mode === 'all') return row.zero_applicants;
-  if (!row.active || !attached(row)) return false;
+  // 終わった案件は「終わった案件も出す」のとき呼び出し側が残す。満了から8週を過ぎた終了案件は応募を数えていないので出さない。
+  if (row.applications_out_of_scope || !attached(row)) return false;
   return mode === 'contract' ? row.first_contract && row.contract_applications === 0 : row.period_applications === 0;
 }
 /** 期間の応募数を数えられない案件（求人票はあるが応募日も作成日も分からない応募がある）。 */
 export function periodUnknown(row: DealRow, mode: ZeroPeriod): boolean {
-  if (mode === 'all' || !row.active || !attached(row)) return false;
+  if (mode === 'all' || row.applications_out_of_scope || !attached(row)) return false;
   return mode === 'contract' ? row.first_contract && row.contract_applications == null : row.period_applications == null;
 }
 /** 面接の件数が 0 の案件。空（数字なし）は 0 に混ぜない。 */
