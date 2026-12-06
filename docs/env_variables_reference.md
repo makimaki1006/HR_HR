@@ -362,6 +362,25 @@ HubSpot・Zoom (`ZOOM_*`)・MiniMax (`MINIMAX_API_KEY` / `MINIMAX_BASE_URL`) の
 
 Google Cloud のプロジェクト (使う OAuth クライアントのもの) で Google Calendar API を有効にしておく。
 
+### 商談後メモの自動投稿 (既定 OFF、GAS `deal_note` の移植、2026-12-06)
+
+Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_note/`)。判定とメモの中身は本番の GAS と同じ。状態は GAS と同じ状態シートに置く。`ZOOM_ACCOUNT_ID` / `_CLIENT_ID` / `_CLIENT_SECRET`・`MINIMAX_API_KEY`・HubSpot の鍵 (CRM の鍵、無ければ共通の鍵) は他の worker と共通。
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `DEAL_NOTE_ENABLED` | 未設定 | `1` のときだけ周回が動く |
+| `DEAL_NOTE_MODE` | 読むだけ | `live` のときだけ HubSpot にメモを書き、状態シートを更新する (GAS のトリガーを止めてから)。それ以外は HubSpot にも GAS のシートにも書かず、結果をタブ `hrhr_dryrun` に出す |
+| `DEAL_NOTE_SPREADSHEET_ID` | 未設定 (必須) | 状態シートの ID (公開リポなので値は書かない) |
+| `DEAL_NOTE_SA_KEY_B64` | 未設定 | 状態シートを読み書きするサービスアカウントの鍵 (base64 の JSON)。無ければ `GOOGLE_SA_KEY_B64`。起動ログの `sheet_account` のアドレスを状態シートの編集者に共有する |
+| `DEAL_NOTE_SEARCH_PIPELINES_JSON` | 未設定 (必須) | 取引を探す範囲 `{パイプラインID: 名前}` (GAS のスクリプトプロパティと同じ値) |
+| `DEAL_NOTE_WRITE_PIPELINES_JSON` | 未設定 (必須) | メモを書く範囲。探す範囲の部分集合でなければ起動しない |
+| `DEAL_NOTE_OUT_OF_SCOPE_STAGES_JSON` | 未設定 (必須) | 書かないステージ `{ステージID: 名前}` |
+| `DEAL_NOTE_TARGET_ROLES_JSON` | 未設定 (必須) | 対象の役割 `{role: 名前}` (状態シート roster の role) |
+| `DEAL_NOTE_SLACK_WEBHOOK_URL` | 未設定 | 手当てが要るものの知らせ先 (Incoming Webhook)。無ければ log シートにだけ書く |
+| `DEAL_NOTE_CONCURRENCY` | `2` | 同時に処理する録画の数 (1〜8)。MiniMax の枠をトークの振り返りと分け合う |
+| `DEAL_NOTE_DISCOVER_SECS` | `600` | 録画を見つける間隔 (秒、60〜3600)。処理する録画が残っていれば待たずに続け、無ければ 1 分待つ |
+| `DEAL_NOTE_NOTIFY_SECS` | `1800` | 知らせをまとめる間隔 (秒、300〜86400) |
+
 ### 架電の練習 (`/app/call-practice`、管理者だけ、第 1 段。設計書 `docs/architecture/call-practice-design.md`)
 
 | 変数 | 既定 | 用途 |

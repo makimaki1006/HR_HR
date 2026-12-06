@@ -6,6 +6,7 @@ pub mod call_practice;
 pub mod config;
 pub mod crm;
 pub mod db;
+pub mod deal_note;
 pub mod gemini;
 pub mod geo;
 pub mod handlers;
