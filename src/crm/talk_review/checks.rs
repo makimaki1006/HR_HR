@@ -1,4 +1,6 @@
-//! 判定項目の定義。`checks.json` が唯一の定義 (試作 `scripts/call_advice/call_advice.py` も同じファイルを読む)。
+//! 判定項目の定義。`checks.json` がトークの振り返りの唯一の定義 (判定は `graph`、試作 graph_judge.py v12)。
+//! 電話の練習 (`call_practice`) は前の 9 項目の 1 回呼び出しの判定のまま残すので、その定義は `checks_practice.json`
+//! (2026-12-04 にトークの振り返りを 10 項目へ替えたときの前の `checks.json`)。
 
 use std::sync::OnceLock;
 
@@ -8,6 +10,7 @@ use sha2::{Digest, Sha256};
 use super::types::TalkCheckDef;
 
 const RAW: &str = include_str!("checks.json");
+const RAW_PRACTICE: &str = include_str!("checks_practice.json");
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Baseline {
@@ -56,6 +59,15 @@ pub fn loaded() -> &'static Loaded {
     })
 }
 
+/// 電話の練習の判定項目 (前の 9 項目 + ヒアリング)
+pub fn practice() -> &'static Loaded {
+    static L: OnceLock<Loaded> = OnceLock::new();
+    L.get_or_init(|| Loaded {
+        checks: serde_json::from_str(RAW_PRACTICE).expect("checks_practice.json が読めない"),
+        version: version_of(RAW_PRACTICE),
+    })
+}
+
 pub fn defs() -> Vec<TalkCheckDef> {
     loaded()
         .checks
@@ -81,15 +93,24 @@ mod tests {
     fn checks_json_is_the_single_definition() {
         let l = loaded();
         assert_eq!(l.checks.min_talk_sec, 70);
-        assert_eq!(l.checks.checks.len(), 15);
+        assert_eq!(l.checks.checks.len(), 16);
         // 時期改めの項目は本番から外した (呼び出しが増えるため)
         assert!(l.checks.checks.iter().all(|c| c.stage != "時期改め"));
         assert!(l.checks.checks.iter().all(|c| !c.advice.is_empty()));
-        assert_eq!(l.checks.checks[0].id, "reception_name");
+        assert_eq!(l.checks.checks[0].id, "intro_prev_and_purpose");
         let d = defs();
-        assert_eq!(d[2].id, "early_date");
-        assert_eq!(d[2].baseline_pct, Some(81.0));
+        assert_eq!(d[2].id, "first_offer_near");
         assert_eq!(d[0].baseline_pct, None);
+        // 判定 (`graph`) の 10 項目と同じ順
+        let ids: Vec<&str> = l
+            .checks
+            .checks
+            .iter()
+            .filter(|c| c.answers.is_empty())
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(ids, super::super::graph::ITEMS);
+        assert_eq!(practice().checks.checks[0].id, "reception_name");
         assert_eq!(l.version.len(), 8);
     }
 

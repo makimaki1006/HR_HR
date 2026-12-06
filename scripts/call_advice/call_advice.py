@@ -2,8 +2,10 @@
 """アポ取りの電話を、アポ取りトーク(apo-talk-v1.html)の項目で評価する試作。
 
 HubSpot の取引・通話を渡すと、純正連携の通話記録の本文にある録音 URL から
-Zoom の通話記録 ID を取り、Zoom の文字起こしを読んで、checks.json の項目ごとに
+Zoom の通話記録 ID を取り、Zoom の文字起こしを読んで、checks_practice.json の項目ごとに
 MiniMax で判定する。結果は複数の電話を並べた HTML で出す。
+トークの振り返りの本番の判定は 2026-12-04 から段の順番を決めた判定 (src/crm/talk_review/graph.rs) で、
+この試作の形 (1 回の呼び出し・前の 9 項目) は電話の練習の判定 (judge_main_via) と同じ。
 
 使い方:
   python3 scripts/call_advice/call_advice.py <取引ID|通話ID|HubSpotのURL> ...
@@ -417,7 +419,7 @@ def main():
     ap.add_argument('--env', default=os.path.expanduser('~/Downloads/env'))
     ap.add_argument('--out', default=os.path.expanduser('~/call_advice_reports'))
     ap.add_argument('--model', default='MiniMax-M3')
-    ap.add_argument('--checks', default=str(HERE.parent.parent / 'src/crm/talk_review/checks.json'))
+    ap.add_argument('--checks', default=str(HERE.parent.parent / 'src/crm/talk_review/checks_practice.json'))
     ap.add_argument('--refresh', action='store_true', help='判定のキャッシュを使わずに判定し直す')
     a = ap.parse_args()
     deals, calls = parse_targets(a)

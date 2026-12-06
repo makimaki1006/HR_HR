@@ -58,7 +58,7 @@ describe('選んだ人の合計', () => {
     expect(s.contacts).toBe(340);
     expect(s.contact_rate_pct).toBeCloseTo((340 / 1219) * 100, 9);
     // 日程を早く出す: できていない 20 + 36 = 56 / 該当 40 + 45 = 85
-    const early = must(s.items.find(i => i.id === 'early_date'));
+    const early = must(s.items.find(i => i.id === 'first_offer_near'));
     expect([early.not_done, early.applicable]).toEqual([56, 85]);
   });
 });
@@ -71,7 +71,7 @@ describe('差', () => {
     expect(metricDiff(cur, prev, 'appointments', '', FIXTURE_RULES)?.text).toBe('+1'); // 5 - 4
     expect(metricDiff(cur, prev, 'appointmentRate', '', FIXTURE_RULES)?.text).toBe('+0.3pt'); // 2.2727 - 2.0202
     // 日程を早く出す: できた率 50% と、前は 22/40 できていない = 45%
-    const d = must(metricDiff(cur, prev, 'item', 'early_date', FIXTURE_RULES));
+    const d = must(metricDiff(cur, prev, 'item', 'first_offer_near', FIXTURE_RULES));
     expect(d.text).toBe('+5.0pt');
     expect(d.dir).toBe('up');
     expect(diffClass(d)).toBe('talk-diff talk-diff-good');
@@ -79,25 +79,25 @@ describe('差', () => {
   it('悪くなったら bad、同じなら色なし', () => {
     const cur = person(prior, '9001');
     const prev = person(now, '9001');
-    const d = must(metricDiff(cur, prev, 'item', 'early_date', FIXTURE_RULES));
+    const d = must(metricDiff(cur, prev, 'item', 'first_offer_near', FIXTURE_RULES));
     expect(d.text).toBe('−5.0pt');
     expect(diffClass(d)).toBe('talk-diff talk-diff-bad');
-    const same = must(metricDiff(cur, cur, 'item', 'early_date', FIXTURE_RULES));
+    const same = must(metricDiff(cur, cur, 'item', 'first_offer_near', FIXTURE_RULES));
     expect(same.text).toBe('±0pt');
     expect(diffClass(same)).toBe('talk-diff');
   });
   it('チームとの差: そのチームの人の件数を合わせた全体との差', () => {
     const bpo = must(now.team_totals.find(t => t.name === '架空BPOチーム'));
-    const early = must(bpo.items.find(i => i.id === 'early_date'));
+    const early = must(bpo.items.find(i => i.id === 'first_offer_near'));
     expect([early.not_done, early.applicable]).toEqual([56, 85]);
     // 花子の「できた」50% - チーム (85-56)/85 = 34.1% = +15.9pt
-    expect(metricDiff(person(now, '9001'), bpo, 'item', 'early_date', FIXTURE_RULES)?.text).toBe('+15.9pt');
+    expect(metricDiff(person(now, '9001'), bpo, 'item', 'first_offer_near', FIXTURE_RULES)?.text).toBe('+15.9pt');
     expect(bpo.dials).toBe(530);
   });
   it('件数が少ない割合の差は薄く出す (色を付けない)', () => {
     // 四郎の該当は 10 本で十分。当てはまる電話を 3 本に減らした行と比べる
     const few = { ...person(now, '9004'), items: person(now, '9004').items.map(i => ({ ...i, applicable: 3, not_done: 1 })) };
-    const d = must(metricDiff(few, person(now, '9001'), 'item', 'early_date', FIXTURE_RULES));
+    const d = must(metricDiff(few, person(now, '9001'), 'item', 'first_offer_near', FIXTURE_RULES));
     expect(d.faint).toBe(true);
     expect(diffClass(d)).toBe('talk-diff talk-diff-faint');
     // アポ率: 架電数が下限 (100 本) 未満

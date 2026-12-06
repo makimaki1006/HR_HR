@@ -1215,7 +1215,7 @@ mod tests {
             reception: None,
             first_date_turn: None,
             items: vec![StoredItem {
-                id: "early_date".into(),
+                id: "first_offer_near".into(),
                 status: "not_done".into(),
                 evidence: vec![],
                 quote: None,
@@ -1232,10 +1232,10 @@ mod tests {
         let ids = check_ids();
         let c = call_row(&r, &ids);
         assert_eq!(c.status, "judged");
-        assert_eq!(c.items.len(), 15);
+        assert_eq!(c.items.len(), 16);
         assert_eq!(
             (c.items[2].id.as_str(), c.items[2].status.as_str()),
-            ("early_date", "not_done")
+            ("first_offer_near", "not_done")
         );
         assert_eq!(c.items[0].status, "na");
         assert_eq!(c.items[2].answer, None);
@@ -1449,10 +1449,10 @@ mod tests {
             (Some("2026-10-01"), Some("2026-10-02"))
         );
         assert_eq!(v["people"], json!([]));
-        assert_eq!(v["checks"].as_array().unwrap().len(), 15);
+        assert_eq!(v["checks"].as_array().unwrap().len(), 16);
         assert_eq!(v["rules"]["item_min_applicable"], json!(5));
         assert_eq!(v["rules"]["appointment_min_dials"], json!(100));
-        assert_eq!(v["total"]["items"].as_array().unwrap().len(), 15);
+        assert_eq!(v["total"]["items"].as_array().unwrap().len(), 16);
         let (s, v) = get(
             &app,
             "/api/crm/talk-review/calls?from=2026-10-01&to=2026-10-02",
@@ -1719,14 +1719,14 @@ mod tests {
         }
     }
 
-    /// 15 項目すべての判定。`early_date` だけ指定の判定、ほかは done / not_done / na を順に回す
+    /// 16 項目すべての判定。`first_offer_near` だけ指定の判定、ほかは done / not_done / na を順に回す
     fn all_items(early: &str) -> String {
         let defs = defs();
         let items: Vec<StoredItem> = defs
             .iter()
             .enumerate()
             .map(|(i, d)| {
-                let status = if d.id == "early_date" {
+                let status = if d.id == "first_offer_near" {
                     early
                 } else {
                     ["done", "not_done", "na"][i % 3]
@@ -1892,11 +1892,11 @@ mod tests {
                 ),
                 (5, 1, 2, 9)
             );
-            // early_date のできていない割合は 5 本中 2 本 (r1・r5) = 40%
+            // first_offer_near のできていない割合は 5 本中 2 本 (r1・r5) = 40%
             let early = |row: &TalkPersonRow| {
                 row.items
                     .iter()
-                    .find(|i| i.id == "early_date")
+                    .find(|i| i.id == "first_offer_near")
                     .unwrap()
                     .clone()
             };
@@ -1946,7 +1946,11 @@ mod tests {
                 ("r1", "judged", Some("決まらなかった"))
             );
             assert_eq!(r1.summary.as_deref(), Some("r1 のまとめ"));
-            let early_mark = r1.items.iter().find(|i| i.id == "early_date").unwrap();
+            let early_mark = r1
+                .items
+                .iter()
+                .find(|i| i.id == "first_offer_near")
+                .unwrap();
             assert_eq!(early_mark.status, "not_done");
             // 判定前の行は項目も要約も出さない
             let r4 = &rows[0];

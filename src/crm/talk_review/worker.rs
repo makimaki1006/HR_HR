@@ -327,7 +327,12 @@ pub async fn process_one<Z: TranscriptSource, J: Judge>(
     if !has_both_sides(&turns) {
         return Outcome::Unavailable("speakers_not_separated");
     }
-    match judge.judge(&loaded().checks, &turns).await {
+    // 文字起こしが日本語になっていない (英語として起こされた) 電話は判定しない。集計からも外れる (2026-12-04 ユーザー決定)
+    if super::graph::ja_ratio(&turns) < 0.5 {
+        return Outcome::Unavailable("not_japanese");
+    }
+    let call_ms = DateTime::parse_from_rfc3339(&row.call_at).map_or(0, |t| t.timestamp_millis());
+    match judge.judge(&loaded().checks, &turns, call_ms).await {
         Ok(o) => Outcome::Judged(o),
         Err(JudgeError::Transient(reason)) => {
             // 理由は短い記号だけ (http 429・json・send: 接続の種類)。本文・鍵は含まない
@@ -1197,7 +1202,7 @@ impl<Z: TranscriptSource + 'static, J: Judge + 'static> Worker<Z, J> {
 
     /// ヒアリングの周回: 決めていない行を HubSpot のアポの記録と突き合わせ、記録のある行にヒアリングだけを付ける
     /// (1 周に MiniMax は上限本数まで)。記録が無いまま待つ期間が過ぎた行は、付いていたヒアリングを対象外にする。
-    /// 今の判定 (9 項目・outcome) は変えない。録音が取れない行はあきらめ、一時的な失敗は後で確かめ直す。
+    /// 今の判定 (10 項目・outcome) は変えない。録音が取れない行はあきらめ、一時的な失敗は後で確かめ直す。
     /// 付ける・外すときは、書く直前に行を読み直し、今の項目に足す (`rewrite_hearing`)
     async fn process_hearing(&mut self) {
         let now = Utc::now();
@@ -2245,6 +2250,7 @@ mod tests {
             &self,
             _: &super::super::checks::Checks,
             _: &[TalkTurn],
+            _: i64,
         ) -> Result<JudgeOutput, JudgeError> {
             self.0.clone()
         }
@@ -2273,12 +2279,12 @@ mod tests {
             TalkTurn {
                 n: 1,
                 speaker: "rep".into(),
-                text: "a".into(),
+                text: "お世話になっております".into(),
             },
             TalkTurn {
                 n: 2,
                 speaker: "customer".into(),
-                text: "b".into(),
+                text: "はい".into(),
             },
         ]
     }
@@ -2858,7 +2864,7 @@ mod tests {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
     }
 
-    /// ヒアリング以外の 9 項目 (checks の順)。引用・メモは `tag` の入った文、助言は「できていない」のときだけ
+    /// ヒアリング以外の 10 項目 (checks の順)。引用・メモは `tag` の入った文、助言は「できていない」のときだけ
     fn main_items(tag: &str, status: &str) -> Vec<StoredItem> {
         loaded()
             .checks
@@ -2994,6 +3000,7 @@ mod tests {
             &self,
             _: &super::super::checks::Checks,
             _: &[TalkTurn],
+            _: i64,
         ) -> Result<JudgeOutput, JudgeError> {
             Err(JudgeError::NotConfigured)
         }
@@ -3499,8 +3506,13 @@ mod tests {
         change: Option<(SharedConn, String, Vec<StoredItem>, &'static str)>,
     }
     impl Judge for RehearingJudge {
-        async fn judge(&self, _: &Checks, _: &[TalkTurn]) -> Result<JudgeOutput, JudgeError> {
-            panic!("今の 9 項目は判定し直さない");
+        async fn judge(
+            &self,
+            _: &Checks,
+            _: &[TalkTurn],
+            _: i64,
+        ) -> Result<JudgeOutput, JudgeError> {
+            panic!("今の 10 項目は判定し直さない");
         }
         async fn hearing(
             &self,
@@ -3538,7 +3550,7 @@ mod tests {
         let (audit, conn, queries) = start_sqlite_audit_with_queries().await;
         let now = Utc::now();
         let main = main_items("保持する項目", "not_done");
-        assert_eq!(main.len(), 9);
+        assert_eq!(main.len(), 10);
         let old = [main.clone(), hearing_items("not_done")].concat();
         seed_row(
             &conn,
@@ -3587,7 +3599,7 @@ mod tests {
         assert!(w.rehearing.is_empty());
         assert_eq!(updates(&queries), 1);
         let row = get_row(&audit, "rehear").await.unwrap();
-        assert_eq!(row.items[..9], main);
+        assert_eq!(row.items[..10], main);
         assert_eq!(row.outcome, missed().map(str::to_string));
         assert_eq!(
             row.items
@@ -3599,7 +3611,7 @@ mod tests {
             Some("4か月以上")
         );
         let date = super::super::judge::jst_date(now.timestamp_millis());
-        assert!(row.items[9..].iter().all(|i| i.counted_from == date));
+        assert!(row.items[10..].iter().all(|i| i.counted_from == date));
         assert_eq!(*calls.lock().unwrap(), vec![date]);
         assert_eq!(posts.load(std::sync::atomic::Ordering::SeqCst), 0);
         // 同じ設定で通知できることも確かめる (この行は 4か月以上 = S・A でないので送らない。時期を 3か月以内にすると送る)
@@ -3818,7 +3830,7 @@ mod tests {
         let startup_row = get_row(&audit, "c1").await.unwrap();
         let candidate = HearingCandidate::from_row(&startup_row, c, now).unwrap();
         assert!(candidate.has_hearing);
-        // そのあとに項目が書き換わる (判定し直しなど): 9 項目が「できていない」になり、助言とまとめが付く。ヒアリングは付いたまま
+        // そのあとに項目が書き換わる (判定し直しなど): 10 項目が「できていない」になり、助言とまとめが付く。ヒアリングは付いたまま
         let in_db_now = [main_items("今", "not_done"), hearing_items("done")].concat();
         rewrite_items(&conn, "c1", &in_db_now, Some("今のまとめ"));
         queries.lock().unwrap().clear();
@@ -3841,12 +3853,12 @@ mod tests {
             row.items,
             merge_hearing(c, &in_db_now, hearing_na(c, NO_APO_NOTE))
         );
-        // 9 項目は DB にあった今のもの
+        // 10 項目は DB にあった今のもの
         assert_eq!(row.items[0].quote.as_deref(), Some("今の引用0"));
         assert_eq!(row.items[0].advice.as_deref(), Some("今の助言0"));
         assert_eq!(row.items[8].note.as_deref(), Some("今のメモ8"));
         // ヒアリングの 6 項目は該当なし (メモ付き)
-        let hearing: Vec<&StoredItem> = row.items[9..].iter().collect();
+        let hearing: Vec<&StoredItem> = row.items[10..].iter().collect();
         assert_eq!(hearing.len(), 6);
         assert!(hearing
             .iter()
@@ -3854,7 +3866,7 @@ mod tests {
         assert!(!has_hearing(&row, c));
         // まとめは書き込み後の項目から (最初の「できていない」項目の助言)
         assert_eq!(row.summary.as_deref(), Some("今の助言0"));
-        // 9 項目の判定・outcome・状態は変えない
+        // 10 項目の判定・outcome・状態は変えない
         assert_eq!(
             (row.outcome.as_deref(), row.status.as_str()),
             (Some("決まらなかった"), "judged")
@@ -3901,10 +3913,10 @@ mod tests {
         assert_eq!(
             row.items[0].quote.as_deref(),
             Some("今の引用0"),
-            "9 項目は DB にあった今のもの"
+            "10 項目は DB にあった今のもの"
         );
         assert_eq!(row.items[0].advice.as_deref(), Some("今の助言0"));
-        let (first, fourth) = (&row.items[9], &row.items[12]);
+        let (first, fourth) = (&row.items[10], &row.items[13]);
         assert_eq!(
             (first.status.as_str(), first.answer.as_deref()),
             ("done", Some("3か月以内"))
