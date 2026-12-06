@@ -38,28 +38,38 @@ export interface DealData {
 /** 案件ひとつの 1 回の読み取りの待ち。サーバーの締め切り（40 秒）より少し長い。 */
 const DEAL_STEP_TIMEOUT_MS = 60_000;
 /** 事業所ぜんぶの読み込みの待ち。これを過ぎた案件は「読み込めなかった」として数える。 */
-export const COMPANY_LOAD_TIMEOUT_MS = 120_000;
+export const COMPANY_LOAD_TIMEOUT_MS = 240_000;
 /** 事業所の案件を同時に読む数。HubSpot の呼び出しは関所が順番に通す。 */
 const COMPANY_PARALLEL = 3;
 
+/** 案件の求人を読む上限（ページ 50 件 × 60）。サーバーの応募の読み取り上限（3000 件）と同じ。 */
+const MAX_DEAL_LISTINGS = 3000;
+
 export async function loadDealData(dealId: string, name: string, signal: AbortSignal): Promise<DealData | null> {
-  const page = await apiGet<HubSpotListingPage>(`/api/job-copy/listings?${new URLSearchParams({ deal: dealId, offset: '0', sort: 'title', descending: 'false' }).toString()}`, { signal, timeoutMs: DEAL_STEP_TIMEOUT_MS });
-  if (signal.aborted || !page.ok) return null;
-  const rows = page.data.listings;
+  // 求人は 50 件ずつ返るので、最後のページまで読む。
+  const rows: HubSpotListing[] = [];
+  let offset: number | null = 0;
+  while (offset !== null && rows.length < MAX_DEAL_LISTINGS) {
+    const page: Awaited<ReturnType<typeof apiGet<HubSpotListingPage>>> = await apiGet<HubSpotListingPage>(`/api/job-copy/listings?${new URLSearchParams({ deal: dealId, offset: String(offset), sort: 'title', descending: 'false' }).toString()}`, { signal, timeoutMs: DEAL_STEP_TIMEOUT_MS });
+    if (signal.aborted || !page.ok) return null;
+    rows.push(...page.data.listings);
+    offset = page.data.next_offset !== null && page.data.next_offset > offset ? page.data.next_offset : null;
+  }
   const data: DealData = {
-    id: dealId, name, rows, capped: page.data.next_offset !== null,
+    id: dealId, name, rows, capped: offset !== null,
     applications: new Map(rows.map(row => [row.id, null])), shared: 0, overlap: {}, fetched: new Map(), bodyDates: {}, changes: {}, perf: new Map(), company: null,
   };
   if (!rows.length) return data;
-  const ids = rows.slice(0, 30).map(row => encodeURIComponent(row.id)).join(',');
+  // 応募は案件に結び付いた全部の求人をサーバーがまとめて読む（ids を付けない）。
   const [apps, dates] = await Promise.all([
-    apiGet<DealApplications>(`/api/job-copy/deal-applications?deal=${encodeURIComponent(dealId)}&ids=${ids}`, { signal, timeoutMs: DEAL_STEP_TIMEOUT_MS }),
-    fetchBodyDates(rows.map(row => row.id)),
+    apiGet<DealApplications>(`/api/job-copy/deal-applications?deal=${encodeURIComponent(dealId)}`, { signal, timeoutMs: DEAL_STEP_TIMEOUT_MS }),
+    // 本文の日付の API は 1 回 50 件まで。
+    Promise.all(Array.from({ length: Math.ceil(rows.length / 50) }, (_, index) => fetchBodyDates(rows.slice(index * 50, index * 50 + 50).map(row => row.id)))),
   ]);
-  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- aborted can change while awaiting
   if (signal.aborted) return null;
   if (apps.ok) {
-    const find = (id: string) => apps.data.listings.find(item => item.listing_id === id);
+    const byId = new Map(apps.data.listings.map(item => [item.listing_id, item]));
+    const find = (id: string) => byId.get(id);
     data.applications = new Map(rows.map(row => { const found = find(row.id); return [row.id, found?.by_date && !found.error ? found.by_date : null]; }));
     data.shared = apps.data.shared_applications;
     data.overlap = apps.data.shared_by_date ?? {};
@@ -67,8 +77,10 @@ export async function loadDealData(dealId: string, name: string, signal: AbortSi
     data.perf = new Map(rows.map(row => [row.id, indeedWeeklyPerformance(weeklyPerfRaw(find(row.id) ?? {}, row.media), row.media, row.media_job_id)]));
     data.company = apps.data.company ?? null;
   }
-  if (dates.ok && dates.data.dates) data.bodyDates = dates.data.dates;
-  if (dates.ok && dates.data.changes) data.changes = dates.data.changes;
+  for (const part of dates) {
+    if (part.ok && part.data.dates) Object.assign(data.bodyDates, part.data.dates);
+    if (part.ok && part.data.changes) Object.assign(data.changes ?? {}, part.data.changes);
+  }
   return data;
 }
 

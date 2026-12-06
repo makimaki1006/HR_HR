@@ -177,12 +177,28 @@ export interface CumulativeSeries {
 }
 
 /** 累計の最大の週の数（契約が長くても、直近の分だけ出す）。 */
-const CUMULATIVE_MAX_WEEKS = 104;
+export const CUMULATIVE_LIMIT_WEEKS = 104;
+const CUMULATIVE_MAX_WEEKS = CUMULATIVE_LIMIT_WEEKS;
 
-/** 契約開始からの応募の累計。契約開始が分からなければ、週ごとの応募と同じ12週の累計。 */
-export function cumulativeSeries(listings: readonly DealListingInput[], asOf: string, overlap: Overlap, contractStart: string | null, fallbackWeeks: readonly string[]): CumulativeSeries {
+/**
+ * 契約開始からの応募の累計。契約開始が分かれば、契約開始の日から 7 日ごとに区切る（比べる線と同じ区切り）。
+ * 満了した契約は満了日まで（満了後の応募は数えない）。契約開始が分からなければ、週ごとの応募と同じ12週の累計。
+ */
+export function cumulativeSeries(listings: readonly DealListingInput[], asOf: string, overlap: Overlap, contractStart: string | null, fallbackWeeks: readonly string[], contractEnd: string | null = null): CumulativeSeries {
   const last = weekStart(asOf);
   const known = contractStart !== null && contractStart <= asOf;
+  const count = (from: string, to: string) => listings.reduce((sum, listing) => sum + countApplications(listing.byDate ?? undefined, from, to), 0) - overlapIn(overlap, from, to);
+  if (known) {
+    const stop = contractEnd !== null && contractEnd >= contractStart && contractEnd < asOf ? contractEnd : asOf;
+    const periods = Math.floor(daysBetween(contractStart, stop) / 7) + 1;
+    if (periods <= CUMULATIVE_MAX_WEEKS) {
+      const weeks = Array.from({ length: periods }, (_, index) => addDays(contractStart, index * 7));
+      const end = addDays(stop, 1);
+      let running = 0;
+      const cumulative = weeks.map(week => { const to = addDays(week, 7); running += count(week, to < end ? to : end); return running; });
+      return { weeks, cumulative, basis: 'contract' };
+    }
+  }
   const first = known ? weekStart(contractStart) : fallbackWeeks[0] ?? last;
   const floor = addDays(last, -7 * (CUMULATIVE_MAX_WEEKS - 1));
   const weeks: string[] = [];
@@ -190,11 +206,10 @@ export function cumulativeSeries(listings: readonly DealListingInput[], asOf: st
   let running = 0;
   const cumulative = weeks.map(week => {
     const from = known && contractStart > week ? contractStart : week;
-    const to = addDays(week, 7);
-    running += listings.reduce((sum, listing) => sum + countApplications(listing.byDate ?? undefined, from, to), 0) - overlapIn(overlap, from, to);
+    running += count(from, addDays(week, 7));
     return running;
   });
-  return { weeks, cumulative, basis: !known ? 'recent' : first < floor ? 'limit' : 'contract' };
+  return { weeks, cumulative, basis: !known ? 'recent' : 'limit' };
 }
 
 export type DealEventKind = 'billing_start' | 'billing_end' | 'body' | 'image' | 'start' | 'end' | 'revive';
@@ -389,7 +404,7 @@ export const ROLLUP_RULES = {
   /** 事業所 = 案件に結び付いた会社。 */
   company: '事業所は、案件に結び付いた会社',
   /** 案件が多い事業所は先頭だけ集計する。 */
-  maxDeals: 10,
+  maxDeals: 50,
 } as const;
 
 export interface DealGroup { id: string; name: string; inputs: DealListingInput[]; overlap: Overlap }
