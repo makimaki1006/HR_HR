@@ -68,7 +68,7 @@ pub struct SheetSyncConfig {
     pub interval: Duration,
     /// 対象のスプレッドシート ID
     pub spreadsheets: Vec<String>,
-    /// 1 分あたりに読むシートの枚数の上限 (Sheets の読み取りの枠 60 回/分の半分ほど。1 枚 = 2 回)
+    /// 1 分あたりに読むシートの枚数の上限 (1 枚 = 2 回)。既定 15 は案 (未合意): Sheets の読み取りの枠 60 回/分の半分ほど
     pub sheets_per_min: u32,
 }
 
