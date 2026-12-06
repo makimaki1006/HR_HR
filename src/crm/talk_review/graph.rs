@@ -183,6 +183,11 @@ regex!(
     NO_DEMAND,
     r"(募集|募所|採用|求人)(は|を|も|って)?(特に)?(して|しており|しとら|やって|出して|かけて)?(い)?(ない|ません|おりません|おらん|ないです)|充足|足りて(る|い|ます)|(採用|募集).{0,4}予定(は|も)?(ない|無い|ありません|ございません)"
 );
+// 合意の発言に入っていたら断りとみなす言葉 (N6)
+regex!(
+    N6_REFUSE,
+    r"間に合って|いらな|いりません|要らな|不要|お断り|難しい|無理|ので結構|から結構|けど結構"
+);
 regex!(
     DAY_NAMED,
     r"今日|本日|明日|明後日|あさって|[月火水木金土日]曜|月火|火水|水木|木金|午前|午後|その日|その時間"
@@ -1162,6 +1167,14 @@ impl<'c, C: Chat> Harness<'c, C> {
             move |c: &Ctx, o: &mut Value, rep: &mut Vec<String>| n5_check(c, o, rep, start);
         self.ask("N5 何の件", &prompt, 24000, &mut check).await
     }
+
+    // ---- N6 結果 ----
+    async fn n6(&mut self, start: i64) -> Result<Option<Value>, Abort> {
+        let prompt = n6_prompt(&self.ctx, start);
+        let mut check =
+            move |c: &Ctx, o: &mut Value, rep: &mut Vec<String>| n6_check(c, o, rep, start);
+        self.ask("N6 結果", &prompt, 16000, &mut check).await
+    }
 }
 
 // ---- N1 ----
@@ -1971,6 +1984,79 @@ fn n5_check(
     Ok(json!({"asks": asks, "demand_denied": den}))
 }
 
+// ---- N6 ----
+
+const RESULTS: [&str; 2] = [SCHEDULED, "決まらなかった"];
+
+fn n6_prompt(c: &Ctx, start: i64) -> String {
+    let shape = r#"{"result": "…", "agree_turn": n または null, "agree_quote": "…" または null, "when": "…" または null}"#;
+    format!(
+        r#"あなたは営業電話の文字起こしを読む係です。営=営業、先=先方。この電話で、商談（打ち合わせ）の日時が決まったかを答えてください。
+- result: 次のどちらか。
+  - "日程が決まった": この電話で、営業と先方が商談の日時に合意した。日時は営業が出しても先方が出してもよい。合意が何回かのやり取りに分かれていてもよい（例: 先「木曜なら空いてます」→ 営「では木曜の14時でいかがですか」→ 先「大丈夫です」）。決まっていた商談を別の日に決め直した電話、流れた商談を新しい日時で取り直した電話も入れる。
+  - "決まらなかった": 日時に合意しなかった。断られた、「検討します」「また連絡します」「こちらから電話します」で終わった、日時を出したが返事が無いまま終わった電話。次に電話する時期を決めただけ（「また14日あたりに」「来週またお電話ください」）も商談の日時ではないのでこちら。すでに決まっていた日程を確認するだけ、同じ日のまま時刻だけを変えるだけ、お礼を言うだけの電話もこちら。
+- agree_turn: "日程が決まった" のとき、日時に合意した発言の番号（「大丈夫です」「それでお願いします」「その日で」など）。「結構です」「大丈夫です」は了承にも断りにも使う。「間に合ってるので結構です」「今は大丈夫です」のように断っているなら合意ではない。日時の後に復唱・Zoom・メールアドレスの確認が続くことが多いので、その確認より前の合意の発言にする。"決まらなかった" なら null。
+- agree_quote: agree_turn の発言の文字を一字も変えずに写した短い一部。"決まらなかった" なら null。
+- when: "日程が決まった" のとき、決まった日時を文字起こしの言葉のまま短く（例「来週月曜の14時」）。"決まらなかった" なら null。
+決まり:
+- 事実を抜き出すだけ。良い悪いの評価はしない。発言番号は渡した範囲の中の番号だけを使う。
+- 選択肢は書いた文字列をそのまま使う。JSON だけを返す（説明・コードブロック無し）。
+
+{block}
+
+次の形の JSON だけを返す:
+{shape}"#,
+        block = c.block(start, c.last),
+    )
+}
+
+fn n6_check(
+    c: &Ctx,
+    o: &mut Value,
+    rep: &mut Vec<String>,
+    start: i64,
+) -> Result<Value, Vec<String>> {
+    let mut e = c.keys(o, &["result", "agree_turn", "agree_quote", "when"], "答え");
+    if !e.is_empty() {
+        return Err(e);
+    }
+    fix_enum(o, "result", &RESULTS, "result", rep);
+    e.extend(enum_err(o.get("result"), &RESULTS, "result"));
+    if !e.is_empty() {
+        return Err(e);
+    }
+    if s_of(o, "result") == SCHEDULED {
+        e.extend(c.turn_ref(o.get("agree_turn"), start, c.last, "", "agree_turn"));
+        if e.is_empty() {
+            e.extend(c.quote_ok(o.get("agree_turn"), o.get("agree_quote"), "agree_turn", rep));
+            let n = o.get("agree_turn").and_then(as_int).unwrap_or(0);
+            let t = c.text(n);
+            if hit(&N6_REFUSE, t) || hit(&NO_DEMAND, t) {
+                e.push(format!(
+                    "agree_turn の発言 {n} は断りの言葉を含む。先方が日時を了承した発言を選ぶ。了承した発言が無ければ result は「決まらなかった」"
+                ));
+            }
+        }
+        if o.get("when")
+            .and_then(Value::as_str)
+            .is_none_or(|w| w.trim().is_empty())
+        {
+            e.push("result が「日程が決まった」なら when に決まった日時を書く".into());
+        }
+        if !e.is_empty() {
+            return Err(e);
+        }
+        return Ok(
+            json!({"result": SCHEDULED, "agree_turn": o["agree_turn"].clone(),
+            "quote": o["agree_quote"].clone(), "when": o["when"].clone()}),
+        );
+    }
+    if !o["agree_turn"].is_null() || !o["when"].is_null() {
+        rep.push("決まらなかったので agree_turn・when を外した".into());
+    }
+    Ok(json!({"result": "決まらなかった", "agree_turn": null, "quote": null, "when": null}))
+}
+
 // ---------------------------------------------------------------------------
 // 全体
 // ---------------------------------------------------------------------------
@@ -2050,6 +2136,8 @@ pub async fn run<C: Chat>(
     facts.insert("N4".into(), replies.clone().unwrap_or(Value::Null));
     let n5 = h.n5(start).await?;
     facts.insert("N5".into(), n5.unwrap_or(Value::Null));
+    let n6 = h.n6(start).await?;
+    facts.insert("N6".into(), n6.unwrap_or(Value::Null));
     let facts = Value::Object(facts);
     let (items, why) = derive(&facts, &h.ctx);
     Ok(GraphResult {
@@ -2338,7 +2426,7 @@ fn evidence(facts: &Value, id: &str) -> Vec<u32> {
 }
 
 /// 判定の結果 → 表に残す形。checks の順。ヒアリングの項目は該当なし (後で `apo_link` が付ける)。
-/// - reached_person / reception: N1。outcome: 担当者に届かなければ「担当者不在」、N4 で日程が決まった打診があれば「日程が決まった」、無ければ「決まらなかった」(N1・N4 を判定できなければ None)
+/// - reached_person / reception: N1。outcome: 担当者に届かなければ「担当者不在」、届いたら N6 結果の答え。\n///   N6 を判定できなかったときだけ、N4 で日程が決まった打診があれば「日程が決まった」、無ければ「決まらなかった」(N1・N4 も判定できなければ None)
 /// - first_date_turn: 日まで出した最初の打診
 pub fn to_output(
     g: &GraphResult,
@@ -2387,8 +2475,10 @@ pub fn to_output(
     let n1 = get(&g.facts, "N1");
     let reached = n1.map(|n| n["reached"] == json!(true));
     let replies = get(&g.facts, "N4").and_then(Value::as_array);
+    let n6 = get(&g.facts, "N6").filter(|v| !v.is_null());
     let outcome = match (reached, replies) {
         (Some(false), _) => Some("担当者不在".to_string()),
+        (Some(true), _) if n6.is_some() => n6.map(|n| s_of(n, "result").to_string()),
         (Some(true), Some(r)) => Some(
             if r.iter().any(|x| s_of(x, "action") == SCHEDULED) {
                 SCHEDULED
@@ -2553,6 +2643,18 @@ pub fn recheck_code_parts(facts: &Value, turns: &[TalkTurn], call_ms: i64) -> Ve
     diffs
 }
 
+/// 照合用: N6 結果だけを回す (担当者が出た発言 start から)。
+pub async fn outcome_only<C: Chat>(
+    chat: &C,
+    turns: &[TalkTurn],
+    call_ms: i64,
+    start: i64,
+) -> Result<(Option<Value>, Vec<NodeLog>), Abort> {
+    let mut h = Harness::new(chat, turns, jst_day(call_ms));
+    let r = h.n6(start).await?;
+    Ok((r, h.log))
+}
+
 /// 照合用: 各段のプロンプト (N1・N2・N3・N4・N5)。N4 は渡した打診 (試作の事実の N2) で作る
 pub fn prompts_for_check(
     turns: &[TalkTurn],
@@ -2599,6 +2701,7 @@ mod tests {
             &*ABSENT_FIX,
             &*MONTH_RE,
             &*NO_DEMAND,
+            &*N6_REFUSE,
             &*CHANGED_STRONG,
         ] {
             let _ = r.is_match("テスト");
