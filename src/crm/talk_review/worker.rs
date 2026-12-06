@@ -1075,6 +1075,34 @@ pub fn merge_hearing(
     out
 }
 
+/// 一度きりの判定し直し (2026-12-07 ユーザー決定「12 月から」「今から 6 時間は 50 並列で」):
+/// 12/1 (JST) 以降の判定済みの行のうち、前の 9 項目で判定した行を、新しい 10 項目 + 結果の段で判定し直す。
+/// 終わったら (ログの「bulk rejudge 終わり」) この処理を外す PR を出す。
+const BULK_REJUDGE_FROM: &str = "2026-11-30T15:00:00Z"; // 2026-12-01 00:00 JST
+const BULK_REJUDGE_UNTIL: &str = "2026-12-06T21:00:00Z"; // 2026-12-07 06:00 JST
+const BULK_REJUDGE_CONCURRENCY: usize = 50;
+
+/// 新しい 10 項目で判定した行か (前の 9 項目の行には無い項目で見る)
+fn judged_with_current_checks(row: &ReviewRow) -> bool {
+    row.items.iter().any(|i| i.id == "intro_prev_and_purpose")
+}
+
+/// 判定し直した結果に、行にあったヒアリングの項目を残す (付け直しの MiniMax と Slack の送り直しを起こさない)
+fn keep_hearing(row: &ReviewRow, mut o: JudgeOutput) -> JudgeOutput {
+    let checks = &loaded().checks;
+    let old: Vec<StoredItem> = row
+        .items
+        .iter()
+        .filter(|i| checks.checks.iter().any(|c| c.id == i.id && is_hearing(c)))
+        .cloned()
+        .collect();
+    if !old.is_empty() {
+        o.items = merge_hearing(checks, &o.items, old);
+        o.summary = summary_of(&o.items);
+    }
+    o
+}
+
 /// 1 周に判定し直す行の上限 (同時に判定する本数の 2 倍。既定 8 本)
 fn rejudge_limit(concurrency: usize) -> usize {
     (concurrency * 2).max(1)
@@ -1138,6 +1166,106 @@ impl<Z: TranscriptSource + 'static, J: Judge + 'static> Worker<Z, J> {
                 tracing::info!(result, "talk review: rehear");
             }
         }
+    }
+
+    /// 一度きりの判定し直しを、周回とは別のタスクで始める (`BULK_REJUDGE_*`)。期限を過ぎていれば何もしない
+    fn spawn_bulk_rejudge(&self) {
+        let Ok(until) = DateTime::parse_from_rfc3339(BULK_REJUDGE_UNTIL) else {
+            return;
+        };
+        let until = until.with_timezone(&Utc);
+        if Utc::now() >= until {
+            return;
+        }
+        let (zoom, judge, audit, model, pending) = (
+            self.zoom.clone(),
+            self.judge.clone(),
+            self.audit.clone(),
+            self.cfg.model.clone(),
+            self.pending.clone(),
+        );
+        tokio::spawn(async move {
+            let ids = match store::blocking(&audit, |t| {
+                let mut v = Vec::new();
+                store::for_each_judged_page(t, BULK_REJUDGE_FROM, store::ROWS_PAGE, |rows| {
+                    v.extend(
+                        rows.into_iter()
+                            .filter(|r| !judged_with_current_checks(r))
+                            .map(|r| r.hubspot_call_id),
+                    );
+                })?;
+                Ok(v)
+            })
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(error = %e, "talk review: bulk rejudge scan failed");
+                    return;
+                }
+            };
+            let total = ids.len();
+            tracing::info!(total, "talk review: bulk rejudge start");
+            let sem = Arc::new(tokio::sync::Semaphore::new(BULK_REJUDGE_CONCURRENCY));
+            let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut set = tokio::task::JoinSet::new();
+            let mut stopped = 0usize;
+            for id in ids {
+                let Ok(permit) = sem.clone().acquire_owned().await else {
+                    break;
+                };
+                if Utc::now() >= until {
+                    stopped += 1;
+                    continue;
+                }
+                let (zoom, judge, audit, model, pending, done) = (
+                    zoom.clone(),
+                    judge.clone(),
+                    audit.clone(),
+                    model.clone(),
+                    pending.clone(),
+                    done.clone(),
+                );
+                set.spawn(async move {
+                    let _permit = permit;
+                    let key = id.clone();
+                    let row = match store::blocking(&audit, move |t| store::get(t, &key)).await {
+                        Ok(Some(r))
+                            if r.status == store::ST_JUDGED && !judged_with_current_checks(&r) =>
+                        {
+                            r
+                        }
+                        Ok(_) => return,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "talk review: bulk rejudge read failed");
+                            return;
+                        }
+                    };
+                    match process_one(&*zoom, &*judge, &row, Utc::now()).await {
+                        Outcome::Judged(o) => {
+                            let o = keep_hearing(&row, o);
+                            apply(&audit, &pending, id, Update::Judged(o, row.attempts), model)
+                                .await;
+                        }
+                        Outcome::Unavailable(note) | Outcome::Retry(note) => {
+                            tracing::info!(note, "talk review: bulk rejudge skipped");
+                        }
+                    }
+                    let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n % 100 == 0 {
+                        tracing::info!(done = n, total, "talk review: bulk rejudge progress");
+                    }
+                });
+                while set.try_join_next().is_some() {}
+            }
+            while set.join_next().await.is_some() {}
+            tracing::info!(
+                done = done.load(std::sync::atomic::Ordering::Relaxed),
+                total,
+                stopped_by_deadline = stopped,
+                "talk review: bulk rejudge 終わり"
+            );
+        });
     }
 
     /// 文章が不合格の行を、1 周に上限本数だけ判定し直す。録音が消えた行は文章だけ取り除く。
@@ -2087,6 +2215,7 @@ impl<Z: TranscriptSource + 'static, J: Judge + 'static> Worker<Z, J> {
         self.process_apo_events(Utc::now()).await;
         self.adopt_backlog().await;
         self.find_rejudge().await;
+        self.spawn_bulk_rejudge();
         loop {
             let now = Utc::now();
             self.ingest_ok = match self.discover(now).await {
