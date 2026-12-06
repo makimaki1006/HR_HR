@@ -70,9 +70,9 @@ async fn main() {
             .and_then(Value::as_str)
             .and_then(|r| r.rsplit_once('!'))
             .map(|(t, _)| t.trim_matches('\'').to_string())
-            .unwrap_or_else(|| sheet_sync::TAB_PREFIX.to_string());
+            .unwrap_or_else(|| "採用管理表".to_string());
         let grid = normalize::grid_from_json(v.get("values").unwrap_or(&Value::Null));
-        let prepared = sheet_sync::prepare(&[(tab, grid)]);
+        let prepared = sheet_sync::prepare(&[(tab, grid)], today);
         for (t, e) in &prepared.skipped {
             println!("{sid}: タブ「{t}」は対象外 ({e})");
         }

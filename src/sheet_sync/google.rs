@@ -102,11 +102,11 @@ impl SyncGoogle {
         Err(GoogleError::Network)
     }
 
-    /// 名前が `prefix` で始まるタブをすべて読む。Sheets の読み取りは 2 回 (タブの一覧 + 値をまとめて)
+    /// 名前が `is_target` に当たるタブをすべて読む。Sheets の読み取りは 2 回 (タブの一覧 + 値をまとめて)
     pub async fn read_tabs(
         &self,
         spreadsheet: &str,
-        prefix: &str,
+        is_target: impl Fn(&str) -> bool,
     ) -> Result<Vec<Tab>, GoogleError> {
         let meta = self
             .sa
@@ -126,7 +126,7 @@ impl SyncGoogle {
             .filter_map(|s| {
                 let p = s.get("properties")?;
                 let title = p.get("title")?.as_str()?.to_string();
-                title.starts_with(prefix).then(|| Tab {
+                is_target(&title).then(|| Tab {
                     sheet_id: p.get("sheetId").and_then(Value::as_i64).unwrap_or(0),
                     column_count: p
                         .pointer("/gridProperties/columnCount")

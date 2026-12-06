@@ -16,7 +16,7 @@ use chrono::{NaiveDate, Utc};
 use super::google::SyncGoogle;
 use super::normalize::{Field, Hold};
 use super::plan::{self, SheetPlan};
-use super::{candidates, prepare, SheetSyncConfig, ENV_SA_KEY, TAB_PREFIX};
+use super::{candidates, prepare, SheetSyncConfig, ENV_SA_KEY};
 use crate::hubspot::HubSpotClient;
 use crate::AppState;
 
@@ -71,7 +71,7 @@ pub async fn sync_one(
     write: bool,
 ) -> Result<Report, String> {
     let tabs = google
-        .read_tabs(spreadsheet, TAB_PREFIX)
+        .read_tabs(spreadsheet, super::normalize::is_target_tab)
         .await
         .map_err(|e| format!("シートを読めません ({e:?})"))?;
     if tabs.is_empty() {
@@ -81,9 +81,15 @@ pub async fn sync_one(
         .iter()
         .map(|t| (t.title.clone(), t.grid.clone()))
         .collect();
-    let prepared = prepare(&grids);
+    let prepared = prepare(&grids, today_jst());
     for (tab, e) in &prepared.skipped {
         tracing::warn!(spreadsheet, tab = %tab, reason = %e, "sheet sync: タブを対象外にしました");
+    }
+    for (tab, layout) in &prepared.layouts {
+        if !layout.ambiguous.is_empty() {
+            let fields: Vec<&str> = layout.ambiguous.iter().map(|f| f.label()).collect();
+            tracing::warn!(spreadsheet, tab = %tab, ?fields, "sheet sync: 見出しが2か所以上あるので読まなかった項目があります");
+        }
     }
     let written: HashSet<String> = prepared
         .rows

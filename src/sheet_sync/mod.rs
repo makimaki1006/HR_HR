@@ -41,11 +41,18 @@ pub const PROP_SHEET_URL: &str = "customer_sheet_url_synced";
 const PROP_PHONE: &str = "denwabangou";
 const PROP_NAME: &str = "ouboshashimei";
 const PROP_APPLIED: &str = "yingmuri";
+/// 氏名の読み (カナ) と年齢。氏名の表記が違うとき (ローマ字・カナ) の結び付けに使う。HubSpot には書かない
+const PROP_KANA: &str = "ouboshashimei_kana";
+const PROP_KANA_NORM: &str = "shimeikanaseikika";
+const PROP_AGE: &str = "nenrei";
 
-const READ_PROPS: [&str; 9] = [
+const READ_PROPS: [&str; 12] = [
     PROP_PHONE,
     PROP_NAME,
     PROP_APPLIED,
+    PROP_KANA,
+    PROP_KANA_NORM,
+    PROP_AGE,
     PROP_PIPELINE,
     PROP_STAGE,
     PROP_INTERVIEW1,
@@ -56,8 +63,6 @@ const READ_PROPS: [&str; 9] = [
 
 /// 顧客のシート用のサービスアカウントの鍵 (顧客向け応募者画面と同じ)
 pub const ENV_SA_KEY: &str = crate::portal::sheets::ENV_CUSTOMER_KEY;
-/// 採用管理表のタブ名の頭 (「採用管理表（2026年9月29日～）」のように後ろが付くタブも読む)
-pub const TAB_PREFIX: &str = "採用管理表";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SheetSyncConfig {
@@ -108,8 +113,25 @@ impl SheetSyncConfig {
 
 fn applicant_from(id: String, props: &HashMap<String, String>) -> plan::Applicant {
     let get = |k: &str| props.get(k).map(String::as_str).unwrap_or("");
+    let mut reading_keys = Vec::new();
+    for k in [PROP_NAME, PROP_KANA, PROP_KANA_NORM]
+        .iter()
+        .flat_map(|p| normalize::reading_keys(get(p)))
+    {
+        if !reading_keys.contains(&k) {
+            reading_keys.push(k);
+        }
+    }
     plan::Applicant {
         name_key: normalize::name_key(get(PROP_NAME)),
+        reading_keys,
+        age: get(PROP_AGE)
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|n| (15.0..100.0).contains(n))
+            .map(|n| n as u32),
+        name_has_kanji: normalize::has_kanji(get(PROP_NAME)),
         phone_key: normalize::phone_key(get(PROP_PHONE)),
         applied: chrono::NaiveDate::parse_from_str(
             get(PROP_APPLIED).get(..10).unwrap_or(""),
@@ -199,13 +221,14 @@ pub struct Prepared {
     pub skipped: Vec<(String, normalize::LayoutError)>,
 }
 
-/// タブの表から行を読み替える
-pub fn prepare(tabs: &[(String, Vec<Vec<normalize::Cell>>)]) -> Prepared {
+/// タブの表から行を読み替える。`today` (日本時間) は年の無い日付の年を決めるのに使う
+pub fn prepare(tabs: &[(String, Vec<Vec<normalize::Cell>>)], today: chrono::NaiveDate) -> Prepared {
     let mut p = Prepared::default();
     for (title, grid) in tabs {
         match normalize::detect_layout(grid) {
             Ok(layout) => {
-                p.rows.extend(normalize::read_rows(title, grid, &layout));
+                p.rows
+                    .extend(normalize::read_rows(title, grid, &layout, today));
                 p.layouts.push((title.clone(), layout));
             }
             Err(e) => p.skipped.push((title.clone(), e)),

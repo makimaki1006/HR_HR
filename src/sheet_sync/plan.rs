@@ -1,7 +1,7 @@
 //! 読み替えた行と HubSpot の応募を突き合わせ、「シートに書く応募 ID」と「HubSpot に送る差分」を決める。
 //!
-//! - 行に応募 ID があればそれを使う。無ければ、同じシートに結び付いた応募のうち電話番号 (下 9 桁) と氏名が
-//!   一致するものを探す。候補が複数なら応募受付日と応募日が同じものに絞る。1 件に決まらなければ結び付けない
+//! - 行に応募 ID があればそれを使う。無ければ、同じシートに結び付いた応募のうち電話番号 (下 9 桁) が同じで、
+//!   氏名か読み (カナ・ローマ字) が同じものを探す。氏名の表記が比べられないときは年齢 (1 歳差まで) で確かめる。候補が複数なら応募受付日と応募日が同じものに絞る。1 件に決まらなければ結び付けない
 //!   (人が管理画面で選ぶ)。同じ応募 ID を 2 行に付けない。
 //! - シートを優先する。シートに値がある項目は、HubSpot と違えばシートの値で上書きする。
 //!   シートが空の項目は HubSpot を消さない (案。未合意。BPO が入れた面接予定日などを消さないため)。
@@ -40,6 +40,12 @@ pub mod stage {
 pub struct Applicant {
     pub id: String,
     pub name_key: Option<String>,
+    /// 氏名とカナの読みの鍵 (`normalize::reading_keys`)
+    pub reading_keys: Vec<String>,
+    /// 年齢 (`nenrei`)
+    pub age: Option<u32>,
+    /// 氏名が漢字か
+    pub name_has_kanji: bool,
     pub phone_key: Option<String>,
     /// 応募日 (`yingmuri`)
     pub applied: Option<NaiveDate>,
@@ -62,13 +68,18 @@ pub fn cs_stage(row: &SheetRow, today: NaiveDate) -> Option<&'static str> {
             Some(true) => stage::INTERVIEWING,
             None => stage::DOC_SCREENING,
         },
+        SheetStatus::InterviewFixed => stage::INTERVIEW_FIXED,
+        SheetStatus::Interviewed => stage::INTERVIEWING,
         SheetStatus::WaitingAcceptance => stage::OFFER,
         SheetStatus::Hired => stage::HIRED,
         SheetStatus::Rejected => match interview {
             Some(_) => stage::INTERVIEW_REJECTED,
             None => stage::DOC_REJECTED,
         },
-        SheetStatus::Declined => {
+        SheetStatus::DocRejected => stage::DOC_REJECTED,
+        SheetStatus::InterviewRejected => stage::INTERVIEW_REJECTED,
+        // 連絡がつかないのは辞退と同じに扱う (案。未合意)
+        SheetStatus::Declined | SheetStatus::NoResponse => {
             if row.offer.is_some() {
                 stage::OFFER_DECLINED
             } else if past == Some(true) {
@@ -78,6 +89,8 @@ pub fn cs_stage(row: &SheetRow, today: NaiveDate) -> Option<&'static str> {
             }
         }
         SheetStatus::InterviewDeclined => stage::DECLINED_BEFORE,
+        SheetStatus::DeclinedAfterInterview => stage::DECLINED_AFTER,
+        SheetStatus::OfferDeclined => stage::OFFER_DECLINED,
         SheetStatus::OutOfPersona => stage::OUT_OF_PERSONA,
     })
 }
@@ -141,7 +154,7 @@ pub enum Unresolved {
 impl Unresolved {
     pub fn label(self) -> &'static str {
         match self {
-            Unresolved::NoCandidate => "電話番号と氏名の一致する応募がありません",
+            Unresolved::NoCandidate => "電話番号と氏名（読み・年齢）の一致する応募がありません",
             Unresolved::Ambiguous => "一致する応募が複数あります",
             Unresolved::IdTaken => "同じ応募IDが別の行にあります",
             Unresolved::UnknownId => "書かれた応募IDが HubSpot にありません",
@@ -204,10 +217,7 @@ fn resolve(rows: &[SheetRow], apps: &[Applicant]) -> Vec<Result<(String, bool), 
             let mut cands: Vec<&Applicant> = apps
                 .iter()
                 .filter(|a| {
-                    r.phone_key.is_some()
-                        && a.phone_key == r.phone_key
-                        && r.name_key.is_some()
-                        && a.name_key == r.name_key
+                    r.phone_key.is_some() && a.phone_key == r.phone_key && same_person(r, a)
                 })
                 .collect();
             if cands.len() > 1 {
@@ -227,6 +237,25 @@ fn resolve(rows: &[SheetRow], apps: &[Applicant]) -> Vec<Result<(String, bool), 
             }
         })
         .collect()
+}
+
+/// 電話番号が同じ応募が、同じ人か。
+/// 氏名が同じ、または読み (カナ・ローマ字) が同じなら同じ人。
+/// 氏名の表記が比べられない (片方がローマ字・カナで、もう片方に読みが無い) ときは、年齢が 1 歳差以内なら同じ人とみなす。
+/// 両方が漢字で違うときは、年齢では代えない (家族が同じ電話番号で応募することがある)
+fn same_person(r: &SheetRow, a: &Applicant) -> bool {
+    if r.name_key.is_some() && r.name_key == a.name_key {
+        return true;
+    }
+    if r.reading_keys.iter().any(|k| a.reading_keys.contains(k)) {
+        return true;
+    }
+    let comparable = (r.name_has_kanji && a.name_has_kanji)
+        || (!r.reading_keys.is_empty() && !a.reading_keys.is_empty());
+    match (comparable, r.age, a.age) {
+        (false, Some(x), Some(y)) => x.abs_diff(y) <= 1,
+        _ => false,
+    }
 }
 
 /// シートの 1 行から、HubSpot に送る差分を作る (同じなら空)
