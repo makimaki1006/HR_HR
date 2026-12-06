@@ -21,12 +21,17 @@ use std::{
 };
 use tower_sessions::Session;
 
+/// `ids` を指定するときの上限。指定しないときは案件の全求人を読む（上限 `MAX_DEAL_LISTINGS`）。
 const MAX_LISTINGS: usize = 30;
+/// 案件の全求人を読むときの上限。これを超える案件は 422 で断る（黙って切らない）。
+const MAX_DEAL_LISTINGS: usize = 3000;
 
 #[derive(Deserialize)]
 pub(super) struct DealSummaryQuery {
     deal: String,
-    ids: String,
+    /// 指定しなければ、案件に結び付いた全部の求人を読む。
+    #[serde(default)]
+    ids: Option<String>,
 }
 
 /// The calendar day (JST) of an application date: a plain `YYYY-MM-DD`, or a timestamp
@@ -353,29 +358,65 @@ async fn deal_company(
 /// 事業所の画面は求人 30 件ぶんをまとめて読む。この時間を超えた求人は「読めなかった」にする。
 const DEAL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(40);
 
-async fn read_listing(
+/// 指定された求人が、すべてこの案件に結び付いているかを確かめる（権限の確認）。
+async fn check_in_deal(
     service: &super::JobReadService,
     deal: &str,
-    id: &str,
-) -> Result<(Value, Vec<(String, Option<String>)>), ReadError> {
-    let deals = service.all_associations("0-420", id, "deals").await?;
-    if !deals.iter().any(|d| d == deal) {
+    ids: &[String],
+) -> Result<(), ReadError> {
+    let deals_of = service.association_map("0-420", ids, "deals").await?;
+    if ids.iter().any(|id| {
+        !deals_of
+            .get(id)
+            .is_some_and(|d| d.iter().any(|d| d == deal))
+    }) {
         return Err(ReadError(StatusCode::FORBIDDEN, "listing_not_in_deal"));
     }
-    let applications = service.all_associations("0-420", id, "0-421").await?;
+    Ok(())
+}
+
+/// 求人ごとの応募（同じ人の 2 件目以降を除く）を、まとめ読みで集める。
+/// HubSpot の呼び出しは、求人 100 件ごとに関連 1 回 + 応募 100 件ごとに 1 回。
+async fn read_listings(
+    service: &super::JobReadService,
+    ids: &[String],
+) -> Result<(Vec<Value>, Vec<Vec<(String, Option<String>)>>), ReadError> {
+    let apps_of = service.association_map("0-420", ids, "0-421").await?;
+    let all: Vec<String> = apps_of
+        .values()
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     let properties: Vec<_> = DATE_PROPERTIES
         .into_iter()
         .chain(IDENTITY_PROPERTIES)
         .collect();
-    let rows = first_applications(service.batch("0-421", &applications, &properties).await?);
-    let (days, from_created) = days_of(&rows);
-    let (by_date, missing) = count_by_date(&days);
-    let pairs = rows.iter().map(|r| r.id.clone()).zip(days).collect();
-    Ok((
-        json!({"listing_id":id,"total":rows.len(),"missing_date":missing,"created_date_count":from_created,"by_date":by_date,
-            "fetched_at":chrono::Utc::now().to_rfc3339()}),
-        pairs,
-    ))
+    let records: BTreeMap<String, Record> = service
+        .batch("0-421", &all, &properties)
+        .await?
+        .into_iter()
+        .map(|r| (r.id.clone(), r))
+        .collect();
+    let fetched_at = chrono::Utc::now().to_rfc3339();
+    let mut listings = Vec::new();
+    let mut linked = Vec::new();
+    for id in ids {
+        let rows: Vec<Record> = apps_of
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter_map(|app| records.get(app).cloned())
+            .collect();
+        let rows = first_applications(rows);
+        let (days, from_created) = days_of(&rows);
+        let (by_date, missing) = count_by_date(&days);
+        linked.push(rows.iter().map(|r| r.id.clone()).zip(days).collect());
+        listings.push(json!({"listing_id":id,"total":rows.len(),"missing_date":missing,"created_date_count":from_created,"by_date":by_date,
+            "fetched_at":fetched_at}));
+    }
+    Ok((listings, linked))
 }
 
 pub(super) async fn read(
@@ -390,65 +431,51 @@ pub(super) async fn read(
         "hubspot_not_configured",
     ))?;
     valid_id(&query.deal)?;
-    let ids: Vec<String> = query
-        .ids
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    if ids.is_empty() || ids.len() > MAX_LISTINGS {
-        return Err(ReadError(StatusCode::BAD_REQUEST, "invalid_listing_ids"));
-    }
-    for id in &ids {
-        valid_id(id)?;
-    }
-    // 求人ごとの読み取りは同時に 4 本まで進め、全体の締め切り (`DEAL_DEADLINE`) を超えた求人は
-    // 「読めなかった」として返す（画面は「—」にし、残りの求人の数字は出す）。
     let deadline = tokio::time::Instant::now() + DEAL_DEADLINE;
-    let limit = Arc::new(tokio::sync::Semaphore::new(4));
-    let mut tasks = tokio::task::JoinSet::new();
-    for (index, id) in ids.iter().enumerate() {
-        let (service, limit, id, deal) = (
-            Arc::clone(service),
-            Arc::clone(&limit),
-            id.clone(),
-            query.deal.clone(),
-        );
-        tasks.spawn(async move {
-            let read = tokio::time::timeout_at(deadline, async {
-                let _permit = limit.acquire().await.ok();
-                read_listing(&service, &deal, &id).await
-            })
-            .await
-            .unwrap_or(Err(ReadError(
-                StatusCode::GATEWAY_TIMEOUT,
-                "applications_timeout",
-            )));
-            (index, id, read)
-        });
-    }
-    let mut results = Vec::new();
-    while let Some(joined) = tasks.join_next().await {
-        if let Ok(item) = joined {
-            results.push(item);
-        }
-    }
-    results.sort_by_key(|(index, ..)| *index);
-    let mut listings = Vec::new();
-    let mut linked = Vec::new();
-    for (_, id, read) in results {
-        match read {
-            Ok((value, pairs)) => {
-                listings.push(value);
-                linked.push(pairs);
+    let within = |error: &'static str| ReadError(StatusCode::GATEWAY_TIMEOUT, error);
+    let ids: Vec<String> = match query.ids.as_deref() {
+        Some(raw) => {
+            let ids: Vec<String> = raw
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if ids.is_empty() || ids.len() > MAX_LISTINGS {
+                return Err(ReadError(StatusCode::BAD_REQUEST, "invalid_listing_ids"));
             }
-            // The deal relation is a permission check: fail the whole request.
-            Err(error) if error.0 == StatusCode::FORBIDDEN => return Err(error),
-            Err(error) => listings.push(json!({"listing_id":id,"error":error.1})),
+            for id in &ids {
+                valid_id(id)?;
+            }
+            tokio::time::timeout_at(deadline, check_in_deal(service, &query.deal, &ids))
+                .await
+                .map_err(|_| within("applications_timeout"))??;
+            ids
         }
-    }
+        None => {
+            let ids = tokio::time::timeout_at(
+                deadline,
+                service.all_associations("deals", &query.deal, "0-420"),
+            )
+            .await
+            .map_err(|_| within("applications_timeout"))??;
+            if ids.len() > MAX_DEAL_LISTINGS {
+                return Err(ReadError(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "too_many_listings",
+                ));
+            }
+            ids
+        }
+    };
+    let (mut listings, linked) = if ids.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        tokio::time::timeout_at(deadline, read_listings(service, &ids))
+            .await
+            .map_err(|_| within("applications_timeout"))??
+    };
     let (shared, shared_by_date, shared_missing_date) = shared_overlap(&linked);
     // One batch call for every listing's weekly results; a failure only hides billing.
     let perf = match service
@@ -497,10 +524,10 @@ mod tests {
         let app = axum::Router::new().fallback(axum::routing::any(
             move |uri: axum::http::Uri, _body: axum::body::Bytes| async move {
                 let path = uri.path().to_owned();
-                axum::Json(if path.ends_with("/associations/deals") {
-                    json!({"results":[{"toObjectId":extra_deal.parse::<u64>().unwrap()}]})
-                } else if path.ends_with("/associations/0-421") {
-                    json!({"results":[{"toObjectId":501},{"toObjectId":502},{"toObjectId":503}]})
+                axum::Json(if path == "/crm/v4/associations/0-420/deals/batch/read" {
+                    json!({"results":[{"from":{"id":"7"},"to":[{"toObjectId":extra_deal.parse::<u64>().unwrap()}]}]})
+                } else if path == "/crm/v4/associations/0-420/0-421/batch/read" {
+                    json!({"results":[{"from":{"id":"7"},"to":[{"toObjectId":501},{"toObjectId":502},{"toObjectId":503}]}]})
                 } else if path == "/crm/v3/objects/0-421/batch/read" {
                     // 503 は 501 と同じ人（電話の書き方だけ違う）。
                     json!({"results":[
@@ -526,7 +553,8 @@ mod tests {
     #[tokio::test]
     async fn one_listing_counts_its_applications_by_day() {
         let (service, server) = mock("10").await;
-        let (value, pairs) = read_listing(&service, "10", "7").await.unwrap();
+        let (values, linked) = read_listings(&service, &["7".to_owned()]).await.unwrap();
+        let (value, pairs) = (&values[0], &linked[0]);
         // 同じ人の 2 件目（503）は数えない。
         assert_eq!(value["total"], 2);
         assert_eq!(value["by_date"], json!({"2026-10-01":2}));
@@ -820,7 +848,9 @@ mod tests {
     #[tokio::test]
     async fn a_listing_of_another_deal_is_refused_not_counted() {
         let (service, server) = mock("99").await;
-        let error = read_listing(&service, "10", "7").await.unwrap_err();
+        let error = check_in_deal(&service, "10", &["7".to_owned()])
+            .await
+            .unwrap_err();
         assert_eq!(
             (error.0, error.1),
             (StatusCode::FORBIDDEN, "listing_not_in_deal")

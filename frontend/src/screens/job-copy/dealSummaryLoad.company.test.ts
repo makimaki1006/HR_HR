@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { loadCompanyDatas } from './dealSummaryLoad';
+import { COMPANY_LOAD_TIMEOUT_MS, loadCompanyDatas } from './dealSummaryLoad';
 import type { CompanyDeal } from './companyDeals';
 
 const api = vi.hoisted(() => vi.fn());
@@ -58,7 +58,7 @@ it('全体の待ちを過ぎたら、まだ終わらない案件を待たずに�
       return Promise.resolve({ ok: true, data: { deal_id: deal, listings: [{ listing_id: `L${deal}`, total: 1, by_date: { '2026-10-01': 1 }, fetched_at: '2026-10-02T00:00:00Z' }], shared_applications: 0 } });
     });
     const pending = loadCompanyDatas('1', new AbortController().signal, deals(['1', '2']));
-    await vi.advanceTimersByTimeAsync(120_001);
+    await vi.advanceTimersByTimeAsync(COMPANY_LOAD_TIMEOUT_MS + 1);
     const result = await pending;
     expect(result.status).toBe('ready');
     if (result.status !== 'ready') return;

@@ -52,7 +52,8 @@ it('応募ゼロは期間ごとに、求人票が付いた案件だけを数え�
   expect(isZeroApplicant({ ...deal, period_applications: 1 }, 'dates')).toBe(false);
   expect(isZeroApplicant({ ...deal, listing_count: 0 }, 'weeks')).toBe(false);
   expect(isZeroApplicant({ ...deal, listing_count: null }, 'weeks')).toBe(false);
-  expect(isZeroApplicant({ ...deal, active: false }, 'weeks')).toBe(false);
+  expect(isZeroApplicant({ ...deal, active: false }, 'weeks')).toBe(true);
+  expect(isZeroApplicant({ ...deal, active: false, applications_out_of_scope: true }, 'weeks')).toBe(false);
   expect(isZeroApplicant({ ...deal, period_applications: null }, 'weeks')).toBe(false);
   expect(periodUnknown({ ...deal, period_applications: null }, 'weeks')).toBe(true);
   expect(periodUnknown({ ...deal, listing_count: 0, period_applications: null }, 'weeks')).toBe(false);

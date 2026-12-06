@@ -76,10 +76,11 @@ describe('ライフラインの行', () => {
       [5000, 800, 30, 1, 1], [7500, 900, 35, 0, 0], [0, 0, 0, 0, 0], [7500, 700, 20, 2, 2], [null, null, null, null, 0],
     ]);
   });
-  it('終了のまま（復活なし）なら、終了の週まで。今日の線は出さない', () => {
+  it('終了のまま（復活なし）なら、終了の週まで（終了後に応募があればその週まで）。今日の線は出さない', () => {
     const ended = { ...job, statusHistory: [{ at: '2026-06-15T00:00:00Z', value: '公開' }, { at: '2026-07-01T03:00:00Z', value: '非公開' }] };
     const result = buildLifeline(ended, buildListingEvents(ended, billing), billing, new Date('2026-07-13T12:00:00+09:00'));
-    expect(result?.weeks).toHaveLength(3);
+    // 終了（07/01 の週）の後、07/06 の週に応募が 2 件あるので、その週まで出す。
+    expect(result?.weeks).toHaveLength(4);
     expect(result?.endIndex).toBe(2);
     expect(result?.todayIndex).toBeNull();
   });

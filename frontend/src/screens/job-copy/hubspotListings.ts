@@ -93,7 +93,16 @@ export function statusEntries(data: Pick<HubSpotVersions, 'status_history'>, med
   const history = data.status_history ?? {};
   const own = media === 'reclogi' ? [] : history[media === 'hrh' ? 'baitai_genjoukyou_hrhakkaa' : 'baitai_genjoukyou_airwork'] ?? [];
   const list = own.length ? own : history.kyuujin_status ?? [];
-  return list.map(entry => ({ at: entry.timestamp, value: entry.value }));
+  // AirWork の状況欄は媒体の符号（02 = 掲載中、01 = 掲載終了）で入る。サーバーの変換（publication.rs）と同じに読み替える。
+  const airworkCode = (value: string) => {
+    if (media !== 'airwork' || list !== own) return value;
+    switch (value.trim()) {
+      case '02': return '掲載中';
+      case '01': case '未掲載': case '掲載停止': case '停止中': return '掲載終了';
+      default: return value;
+    }
+  };
+  return list.map(entry => ({ at: entry.timestamp, value: airworkCode(entry.value) }));
 }
 export function listingRecord(data: HubSpotVersions, listedRow?: HubSpotListing): JobCopyRecord {
   const row = data.listing;
