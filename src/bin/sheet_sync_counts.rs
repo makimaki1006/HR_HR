@@ -19,8 +19,8 @@ fn date(v: &Value) -> Option<NaiveDate> {
 
 fn show(c: &counts::Counts) -> String {
     format!(
-        "応募 {} / 面接 {} / 内定 {} / 採用 {}",
-        c.applications, c.interviews, c.offers, c.hires
+        "応募 {} / 面接設定 {} / 面接 {} / 内定 {} / 採用 {}",
+        c.applications, c.interviews_set, c.interviews, c.offers, c.hires
     )
 }
 
