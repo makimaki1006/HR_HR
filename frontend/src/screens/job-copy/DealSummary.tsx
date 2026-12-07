@@ -41,6 +41,7 @@ const EVENT_LIMIT = 10;
 const PARTS = [{ key: 'weekly', label: '週ごとの応募' }, { key: 'listings', label: '求人' }, { key: 'events', label: '出来事' }] as const;
 const yen = (value: number | null) => value === null ? '—' : formatYen(value);
 const count = (value: number | null) => value === null ? '—' : `${String(value)}件`;
+const times = (value: number | null) => value === null ? '—' : `${value.toLocaleString('ja-JP')}回`;
 const indeedCell = (row: HubSpotListing) => row.indeed_title_state === 'set' && row.indeed_title?.trim() ? row.indeed_title.trim() : row.indeed_title_state === 'none' ? '市場と比べない' : <span className="ds-unset">未指定</span>;
 
 export function DealSummary({ deal, billingByJob, onOpenListing, onOpenCompany, onWide, onContractSaved, onDetail, onCompanyKnown }: { onContractSaved?: (() => void) | undefined; /** 契約・成果の欄が読んだ案件の値（見出しに使う） */ onDetail?: ((detail: WorkspaceResponse) => void) | undefined; /** 案件の顧客が分かったとき（見出しとパンくずに使う） */ onCompanyKnown?: ((company: { id: string; name: string }) => void) | undefined; deal: DealSelection; billingByJob: Billing; onOpenListing: (row: HubSpotListing, opener?: HTMLElement) => void; onOpenCompany?: (company: { id: string; name: string }) => void; /** 顧客の全求人を出しているか（今の案件のとき true）を知らせる */ onWide?: (wide: boolean) => void }) {
@@ -175,6 +176,7 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
       <td>{status}{row.last_csv_detected_at ? <small>最後に確認 {formatDay(jstDate(row.last_csv_detected_at) ?? '—')}</small> : <small>開始日・終了日は分かりません</small>}</td>
       <td>{count(n?.recent ?? null)}（{count(n?.previous ?? null)}）</td>
       <td>{share === null ? '—' : <><span className="ds-bar" aria-hidden="true"><i style={{ width: `${String(share)}%`, background: colorOf(row.id) }} /></span> {String(share)}%</>}</td>
+      <td>{n?.views == null ? <>—<small>{input?.ended ? '掲載終了' : '閲覧の記録なし'}</small></> : times(n.views)}</td>
       <td>{input?.billingUnavailable ? <small>課金データなし</small> : n?.billing == null ? <>—<small>直近4週の課金の記録なし</small></> : yen(n.billing)}</td>
       <td>{input?.billingUnavailable ? <>—<small>課金データなし</small></> : n?.perApplication == null ? <>—<small>{n?.billing == null ? '課金の記録なし' : '応募なし'}</small></> : yen(n.perApplication)}</td>
       {showIndeed && <td>{indeedCell(row)}</td>}
@@ -206,7 +208,8 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
     <div className="ds-band" role="group" aria-label={`${noun}の合計`}>
       <div><span>直近4週の応募（{noun}の合計）</span><strong>{count(totals.recent)}</strong><small>前の4週 {count(totals.previous)}</small></div>
       <div><span>応募1件あたり</span><strong>{yen(totals.perApplication)}</strong><small>課金の合計 ÷ 応募の合計</small></div>
-      <div><span>今の課金（求人の合計）/4週</span><strong>{yen(totals.billing)}</strong>{totals.unknownBilling > 0 && <small>課金が分からない求人が {String(totals.unknownBilling)}件あるため、合計は出していません</small>}{totals.excludedBilling > 0 && <small>課金データのない求人 {String(totals.excludedBilling)}件（AirWork）は含みません</small>}</div>
+      <div><span>閲覧（求人の合計）/4週</span><strong>{times(totals.views)}</strong>{totals.unknownViews > 0 && <small>閲覧の記録が無い掲載中の求人 {String(totals.unknownViews)}件は含みません</small>}</div>
+      <div><span>今の課金（求人の合計）/4週</span><strong>{yen(totals.billing)}</strong>{totals.unknownBilling > 0 && <small>課金が分からない求人が {String(totals.unknownBilling)}件あるため、合計は出していません</small>}{totals.excludedBilling > 0 && <small>課金データのない求人 {String(totals.excludedBilling)}件（AirWork の実績が無い求人・実績を集める前に終わった求人）は含みません</small>}</div>
       <div><span>求人 {String(totals.listings)} 件{flat ? ` ・ 案件 ${String(source.datas.length)} 件` : ''}</span><strong>掲載中 {String(totals.live)} ・ 終了 {String(totals.ended)}</strong>{totals.unknownApplications > 0 && <small>応募日が分からない求人 {String(totals.unknownApplications)}件は含みません</small>}</div>
       <div className="ds-dataline" data-testid="ds-dataline">応募の取り込み {formatDay(asOf)} 時点（直近4週はこの日まで）<span aria-hidden="true"> ／ </span>最後の応募：{cutoffs.map((cutoff, index) => <span key={cutoff.media}>{index > 0 && '、'}{mediaLabel(cutoff.media)} {cutoff.lastApplication ? formatDay(cutoff.lastApplication) : cutoff.fetched ? 'なし' : '分かりません'}</span>)}<span aria-hidden="true"> ／ </span>最後の課金：{cutoffs.map((cutoff, index) => <span key={cutoff.media}>{index > 0 && '、'}{mediaLabel(cutoff.media)} {cutoff.lastBilling ? formatDay(cutoff.lastBilling) : cutoff.media === 'airwork' ? 'なし' : '未取り込み'}</span>)}
         <InfoTip className="jc-infotip-left" iconFirst label="数え方">
@@ -240,7 +243,7 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
           {wide && <p className="ds-note">顧客の全求人を出しています（過去の案件に結び付いた求人も含みます）。</p>}
           <div className="ds-filter-line"><StatusFilter status={status} counts={statusCounts} onChange={setStatus} />
             <InfoTip className="jc-infotip-left" iconFirst label="絞り込みの範囲"><p>表の求人だけを掲載状況で絞り込みます。ページ上部の合計と「週ごとの応募」は、掲載を終えた求人の掲載していた間の応募・課金も含みます（絞り込みの影響を受けません）。</p>{wide && <p>今の案件（契約中で最新の案件）なので、この顧客の納品管理のどの案件に結び付いた求人も出します。過去の案件にだけ結び付いた求人も含みます。</p>}</InfoTip></div>
-          <div className="jc-deal-table-scroll"><table className="jc-deal-table ds-table"><thead><tr><th>求人</th><th>媒体</th><th>掲載期間</th><th>直近4週の応募（前の4週）</th><th>{noun}の応募に占める割合</th><th>課金/4週</th><th>応募1件あたり</th>{showIndeed && <th>市場の職種</th>}</tr></thead>
+          <div className="jc-deal-table-scroll"><table className="jc-deal-table ds-table"><thead><tr><th>求人</th><th>媒体</th><th>掲載期間</th><th>直近4週の応募（前の4週）</th><th>{noun}の応募に占める割合</th><th>閲覧/4週</th><th>課金/4週</th><th>応募1件あたり</th>{showIndeed && <th>市場の職種</th>}</tr></thead>
             <tbody>{shown(allRows).length ? shown(allRows).map(listingRow) : emptyRow}</tbody>
           </table></div>
         </section>}

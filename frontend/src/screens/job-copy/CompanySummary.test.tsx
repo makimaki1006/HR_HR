@@ -38,7 +38,7 @@ it('事業所: 求人は 1 回だけ数える (10 + 90 + 4 = 104件)、案件ご
   fireEvent.click(await screen.findByRole('tab', { name: '求人' }));
   await waitFor(() => { expect(band.textContent).toContain('104件'); });
   expect(band.textContent).toContain('求人 3 件 ・ 案件 2 件');
-  expect(band.textContent).toContain('課金データのない求人 1件（AirWork）は含みません');
+  expect(band.textContent).toContain('課金データのない求人 1件（AirWork の実績が無い求人・実績を集める前に終わった求人）は含みません');
   // 顧客の全求人は 1 か所の表に、同じ求人は 1 回だけ出る（求人1 は案件1・案件2 の両方に付いている）。
   expect(screen.getAllByRole('button', { name: /^求人\d$/ }).map(b => b.textContent)).toEqual(['求人1', '求人2', '求人3']);
   expect(screen.getByText('案件：案件1、案件2')).toBeTruthy();
