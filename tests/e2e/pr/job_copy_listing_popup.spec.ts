@@ -129,7 +129,8 @@ for (const viewport of [{ width: 1440, height: 742 }, { width: 1920, height: 108
   await page.locator('.jc-job').filter({ hasText: '倉庫内ピッキングスタッフ' }).click();
   expect(await page.locator('.jc-main').evaluate(element => element.scrollTop)).toBe(0);
   await page.setViewportSize(viewport);
-  const switched = (await opener.boundingBox())!;
+  // 切り替えた求人のページの上（最初に開くまとめのタブ）が見えている。
+  const switched = (await page.getByRole('tab', { name: 'まとめ', exact: true }).boundingBox())!;
   expect(switched.y).toBeGreaterThanOrEqual(0); expect(switched.y + switched.height).toBeLessThan(viewport.height);
 });
 
