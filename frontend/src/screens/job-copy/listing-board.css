@@ -12,6 +12,10 @@
 /* 行を詰め、求人名を太く、決まっていない欄は薄くして、指定済みの欄が目に入るようにする。 */
 .lb-table th[scope=row], .lb-table td { padding-top: 7px; padding-bottom: 7px; }
 .lb-table .lb-title { width: 30%; }
+/* 数字の列を足しても名前・勤務地・職種が縦に潰れないよう、最小の幅を持たせる（表は横にスクロールする） */
+.lb-table .lb-title { min-width: 220px; }
+.lb-table .lb-place { min-width: 104px; }
+.lb-table .lb-compare { min-width: 128px; }
 .lb-table .jc-row-name { font-weight: 600; font-size: 14px; color: #0f172a; }
 .lb-table .ob-sub { margin-top: 2px; }
 .lb-table td.lb-nowrap { white-space: nowrap; }
