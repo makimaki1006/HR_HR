@@ -2184,6 +2184,10 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         .route("/api/job-copy/live", get(read))
         .route("/api/job-copy/listings", get(listings::read))
         .route(
+            "/api/job-copy/listings/by-deal",
+            get(listings::read_deal_metrics),
+        )
+        .route(
             "/api/job-copy/listings/{id}/phone-hearing",
             get(phone_hearing::read),
         )

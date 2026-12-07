@@ -1606,6 +1606,174 @@ pub(super) async fn read(
         })),
     ))
 }
+/// 求人一覧の「案件ごと」: 案件に結び付いた求人の媒体の実績（連続した最新 4 週と、その前の 4 週）を足す。
+/// 求人ごとに最新の 4 週が違う（掲載終了・取り込みの遅れ）ので、案件の中でいちばん新しい 4 週に
+/// そろっている求人だけを足し、そろわない求人の数を返す。HubSpot の応募は今日までの 28 日（案件一覧と同じ）。
+/// 索引と担当の情報だけから作り、HubSpot は呼ばない。
+pub(super) async fn read_deal_metrics(
+    State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
+    session: Session,
+    Query(query): Query<owner_todo::OwnerQuery>,
+) -> Result<impl IntoResponse, ReadError> {
+    let email = authorized_user(&state, &access, &session).await?;
+    query.validate()?;
+    let service = service(&access)?;
+    let index = service.listing_index.state.read().await.snapshot.clone();
+    let view = owner_todo::work_view(service).await;
+    let (Some(index), Some(snapshot)) = (index, view.snapshot) else {
+        return Ok((
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(json!({"status": if view.failed {"failed"} else {"preparing"}, "rows": []})),
+        ));
+    };
+    let today = owner_todo::today(chrono::Utc::now());
+    let (owner, _) = snapshot.selection(&query, &email);
+    let rows = deal_metric_rows(&index, &snapshot, query.field(), owner.as_deref(), today);
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(
+            json!({"status":"ready","rows":rows,"index_built_at":index.built_at,
+            "applications_status": if view.partial { "preparing" } else { "ready" }}),
+        ),
+    ))
+}
+#[derive(Serialize, Debug, PartialEq)]
+pub(super) struct DealMetricRow {
+    id: String,
+    name: Option<String>,
+    company: Option<String>,
+    /// 案件に結び付いた求人の数。
+    listings: usize,
+    /// 足した求人の数（最新の 4 週がそろう求人）。
+    included: usize,
+    /// 実績はあるが最新の 4 週が古い求人（掲載終了・取り込みの遅れ）。
+    older: usize,
+    /// 媒体の実績が無い求人。
+    no_perf: usize,
+    period_start: Option<chrono::NaiveDate>,
+    period_end: Option<chrono::NaiveDate>,
+    recent: home::PerfWindow,
+    previous: home::PerfWindow,
+    /// 足した求人のうち、その数を持たない求人があった項目（recent.clicks など）。
+    partial: Vec<String>,
+    hubspot_recent: Option<i64>,
+    hubspot_previous: Option<i64>,
+}
+fn add_window(
+    total: &mut home::PerfWindow,
+    add: Option<&home::PerfWindow>,
+    label: &str,
+    partial: &mut BTreeSet<String>,
+) {
+    let w = add.cloned().unwrap_or_default();
+    let mut count = |sum: &mut Option<i64>, v: Option<i64>, key: &str| match v {
+        Some(v) => *sum = Some(sum.unwrap_or(0).saturating_add(v)),
+        None => {
+            partial.insert(format!("{label}.{key}"));
+        }
+    };
+    count(&mut total.applications, w.applications, "applications");
+    count(&mut total.impressions, w.impressions, "impressions");
+    count(&mut total.clicks, w.clicks, "clicks");
+    count(&mut total.apply_starts, w.apply_starts, "apply_starts");
+    match w.cost_yen {
+        Some(v) => total.cost_yen = Some(total.cost_yen.unwrap_or(0.0) + v),
+        None => {
+            partial.insert(format!("{label}.cost_yen"));
+        }
+    }
+}
+fn deal_metric_rows(
+    index: &Index,
+    snapshot: &owner_todo::Snapshot,
+    field: &str,
+    owner: Option<&str>,
+    today: chrono::NaiveDate,
+) -> Vec<DealMetricRow> {
+    let mut by_deal: BTreeMap<&str, Vec<&Listing>> = BTreeMap::new();
+    for row in &index.records {
+        let mut seen = BTreeSet::new();
+        for id in &row.deal_ids {
+            if seen.insert(id.as_str()) {
+                by_deal.entry(id.as_str()).or_default().push(row);
+            }
+        }
+    }
+    by_deal
+        .into_iter()
+        .filter_map(|(id, rows)| {
+            let work = snapshot.deals.get(id)?;
+            if !is_delivery(work.record.value("pipeline")) || !snapshot.matches(id, field, owner) {
+                return None;
+            }
+            fn recent_of(
+                row: &Listing,
+                today: chrono::NaiveDate,
+            ) -> Option<&home::ComparisonRecent> {
+                row.perf
+                    .as_ref()
+                    .and_then(|p| p.comparison_recent.as_ref())
+                    .filter(|p| p.period_end <= today)
+            }
+            let end = rows
+                .iter()
+                .filter_map(|r| recent_of(r, today))
+                .map(|p| p.period_end)
+                .max();
+            let mut out = DealMetricRow {
+                id: id.to_owned(),
+                name: work.record.value("dealname").map(str::to_owned),
+                company: snapshot.companies.get(id).and_then(|c| c.1.clone()),
+                listings: rows.len(),
+                included: 0,
+                older: 0,
+                no_perf: 0,
+                period_start: end.map(|e| e - chrono::Duration::days(27)),
+                period_end: end,
+                recent: home::PerfWindow::default(),
+                previous: home::PerfWindow::default(),
+                partial: vec![],
+                hubspot_recent: super::deal_board::applications_between(
+                    snapshot.facts.get(id),
+                    today - chrono::Duration::days(27),
+                    today,
+                ),
+                hubspot_previous: super::deal_board::applications_between(
+                    snapshot.facts.get(id),
+                    today - chrono::Duration::days(55),
+                    today - chrono::Duration::days(28),
+                ),
+            };
+            let mut partial = BTreeSet::new();
+            for row in &rows {
+                match recent_of(row, today) {
+                    Some(p) if Some(p.period_end) == end => {
+                        out.included += 1;
+                        let now = home::PerfWindow {
+                            applications: p.applications,
+                            cost_yen: p.cost_yen,
+                            impressions: p.impressions,
+                            clicks: p.clicks,
+                            apply_starts: p.apply_starts,
+                        };
+                        add_window(&mut out.recent, Some(&now), "recent", &mut partial);
+                        add_window(
+                            &mut out.previous,
+                            p.previous.as_ref(),
+                            "previous",
+                            &mut partial,
+                        );
+                    }
+                    Some(_) => out.older += 1,
+                    None => out.no_perf += 1,
+                }
+            }
+            out.partial = partial.into_iter().collect();
+            Some(out)
+        })
+        .collect()
+}
 /// Re-read acquired counts after index preparation, without fetching bodies or HubSpot.
 pub(super) async fn read_applications(
     State(state): State<Arc<AppState>>,
@@ -2379,6 +2547,10 @@ mod publication_count_tests {
                         period_end: today,
                         applications: Some(id),
                         cost_yen: Some(id as f64 * 1000.0),
+                        impressions: None,
+                        clicks: None,
+                        apply_starts: None,
+                        previous: None,
                     }),
                     recent_apps: id,
                     recent_cost: 0,
@@ -2833,6 +3005,10 @@ mod tests {
                     period_end: today,
                     applications: Some(apps),
                     cost_yen: None,
+                    impressions: None,
+                    clicks: None,
+                    apply_starts: None,
+                    previous: None,
                 }),
                 recent_apps: apps,
                 recent_cost: 0,

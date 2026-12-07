@@ -23,8 +23,11 @@ import columns from '../../generated/jobgen/columns.json';
 import { hrhCopySections, composeHrhBody } from './hrhCopy';
 import type { JobCopyRecord } from './data';
 import type { IndeedTitleState } from './marketMatch';
+/** 媒体の実績の 4 週の合計（応募は媒体の数）。 */
+export interface PerfWindow { applications: number | null; cost_yen: number | null; impressions?: number | null; clicks?: number | null; apply_starts?: number | null }
 export interface HubSpotListing {
-  recent_performance?: { period_start: string; period_end: string; applications: number | null; cost_yen: number | null } | null;
+  /** 媒体の実績の、連続した最新 4 週の合計と、その前の 4 週。値が無い週がある項目は null。 */
+  recent_performance?: (PerfWindow & { period_start: string; period_end: string; previous?: PerfWindow | null }) | null;
   id: string; media: 'hrh' | 'airwork' | 'reclogi'; media_job_id: string; account_id: string | null;
   title: string | null; prefecture: string | null; municipality: string | null; category: string | null;
   /** 人が指定した「比べる Indeed 職種」。state: set / none（市場と比べない）/ unset。古い応答には無い。 */
