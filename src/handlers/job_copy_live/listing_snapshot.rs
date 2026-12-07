@@ -5,7 +5,8 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use std::io::{Read, Write};
 
 // v4: リクロジ（公開前を含む）を索引に追加。欠落する旧索引は復元しない。
-const VERSION: i64 = 4;
+// v5: 求人ごとの最新 4 週に閲覧・クリック・応募開始と前の 4 週を足した (2026-12-08)。古い控えには無いので作り直させる。
+const VERSION: i64 = 5;
 // Base64 text stays at 1,000,000 bytes, leaving room for the pipeline envelope.
 const CHUNK_BYTES: usize = 750_000;
 const MAX_PARTS: usize = 128;
