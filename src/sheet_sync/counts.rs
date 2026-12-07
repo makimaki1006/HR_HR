@@ -113,7 +113,9 @@ pub fn count(rows: &[SheetRow], period: Option<(NaiveDate, NaiveDate)>, today: N
 
 /// 取引の応募者管理シート URL から (スプレッドシート ID, タブの gid) を取り出す
 pub fn parse_sheet_url(url: &str) -> Option<(String, Option<i64>)> {
-    let rest = url.split("/spreadsheets/d/").nth(1)?;
+    // 「/spreadsheets/d/<ID>」と、ログイン中のアカウント番号が入った「/spreadsheets/u/1/d/<ID>」の両方
+    let after = url.split("/spreadsheets/").nth(1)?;
+    let rest = after.split("d/").nth(1)?;
     let id: String = rest
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
