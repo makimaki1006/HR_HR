@@ -64,9 +64,10 @@ export function WeeklyApplications(props: WeeklyProps) {
   const ownOffset = endLabelOffsets(ownLine, bench).own;
   const avgAtEnd = bench?.all[lastIndex0] ?? null;
   const ownAtEnd = ownLine[lastIndex0] ?? null;
-  // 応募が 0 件のときは「約 0.0 倍」と言わず、平均の件数を添えて伝える。
+  // 応募が 0 件・平均の 1 割に届かないときは「約 0.0 倍」と言わず、件数どうしで伝える。
   const ratioText = avgAtEnd === null || avgAtEnd <= 0 || ownAtEnd === null ? null
     : ownAtEnd === 0 ? `まだ応募がありません（同じ週の弊社の全案件の平均は約 ${String(per ? roundCount(avgAtEnd) : Math.round(avgAtEnd * 10) / 10)} 件）。`
+    : ownAtEnd / avgAtEnd < 0.1 ? `いまの累計は ${String(ownAtEnd)} 件で、同じ週の弊社の全案件の平均（約 ${String(per ? roundCount(avgAtEnd) : Math.round(avgAtEnd * 10) / 10)} 件）の 1 割に届いていません。`
     : `いまの累計は、同じ週の弊社の全案件の平均の約 ${(ownAtEnd / avgAtEnd).toFixed(1)} 倍です。`;
   const benchState: BenchmarkState = benchmark.status === 'ready' && !bench ? { status: 'off' } : benchmark;
   const rate = benchmark.status === 'ready' ? pickRate(benchmark.data) : null;
@@ -74,6 +75,7 @@ export function WeeklyApplications(props: WeeklyProps) {
   const [mode, setMode] = useState<Mode>('cumulative');
   const noCounts = series.perListing.every(row => row.counts === null);
   const progress = contractDay(contract, today);
+  const expiryIndex = cumulative.basis === 'contract' ? cumulative.expiryIndex ?? null : null;
   const progressText = progress ? `今日 ${String(progress.day)}日目 / ${String(progress.total)}日` : null;
   const labels = series.weeks.map(monthDay);
   const maxTotal = Math.max(0, ...series.total);
@@ -94,7 +96,8 @@ export function WeeklyApplications(props: WeeklyProps) {
     series: [...benchmarkSeries(bench, listingCount > 1 && !per ? `（${String(listingCount)}件分）` : '', ownLine), {
       type: 'line', name: per ? '応募の累計（求人 1 件あたり）' : '応募の累計', z: 3, data: ownLine, symbolSize: 6, lineStyle: { width: 3, color: LINE }, itemStyle: { color: LINE },
       labelLayout: { moveOverlap: 'shiftY' }, endLabel: { show: true, formatter: (item: { value?: unknown }) => `${String(item.value)}件`, fontWeight: 700, fontSize: 13, color: LINE, distance: 8, ...(ownOffset ? { offset: [0, ownOffset] } : {}) },
-      ...(progressText ? { markLine: { silent: true, symbol: 'none', animation: false, lineStyle: { color: TODAY, width: 1.5, type: 'solid' }, label: { show: true, position: 'end', formatter: progressText, color: TODAY, fontSize: 12 }, data: [{ xAxis: cumulative.weeks.length - 1 }] } } : {}),
+      ...(progressText ? { markLine: { silent: true, symbol: 'none', animation: false, lineStyle: { color: TODAY, width: 1.5, type: 'solid' }, label: { show: true, position: 'end', formatter: progressText, color: TODAY, fontSize: 12 }, data: [{ xAxis: cumulative.weeks.length - 1 }] } }
+        : expiryIndex !== null && contract.end ? { markLine: { silent: true, symbol: 'none', animation: false, lineStyle: { color: TODAY, width: 1.5, type: 'dashed' }, label: { show: true, position: 'end', formatter: `満了 ${formatDay(contract.end)}`, color: TODAY, fontSize: 12 }, data: [{ xAxis: expiryIndex }] } } : {}),
     }],
   };
 
@@ -131,7 +134,7 @@ export function WeeklyApplications(props: WeeklyProps) {
         {listingCount > 1 && bench && <ChoiceSwitch label="累計の見かた" value={scale} onChange={setScale} options={[{ key: 'total', label: `${noun}全体（求人${String(listingCount)}件）` }, { key: 'per', label: '求人 1 件あたり' }]} />}
         <EChart option={cumulativeOption} testId="ds-applications" height={240} renderer="svg" />
         {ratioText && <p className="ds-note wb-sentence"><strong>{ratioText}</strong></p>}
-        <p className="ds-note">{cumulative.basis === 'contract' && contract.start ? `契約開始 ${formatDay(contract.start)} から 7 日ごとの累計です${contract.end && contract.end < today ? `（満了日 ${formatDay(contract.end)} まで）` : ''}。` : cumulative.basis === 'limit' ? `契約開始がかなり前のため、直近${String(cumulative.weeks.length)}週の累計です。` : `契約開始が分からないため、直近${String(cumulative.weeks.length)}週の累計です。`}</p>
+        <p className="ds-note">{cumulative.basis === 'contract' && contract.start ? `契約開始 ${formatDay(contract.start)} から 7 日ごとの累計です${contract.end && contract.end < today ? expiryIndex !== null ? `。満了日 ${formatDay(contract.end)} のあとも応募が続いているため、${cumulative.weeks.length >= CUMULATIVE_LIMIT_WEEKS ? `契約開始から${String(CUMULATIVE_LIMIT_WEEKS)}週まで` : '最後の応募があった週まで'}数えています（点線が満了日）` : `（満了日 ${formatDay(contract.end)} まで）` : ''}。` : cumulative.basis === 'limit' ? `契約開始がかなり前のため、直近${String(cumulative.weeks.length)}週の累計です。` : `契約開始が分からないため、直近${String(cumulative.weeks.length)}週の累計です。`}</p>
         <BenchmarkLegend state={benchState} lines={bench} scaleText={noun} className="ds-note wb-note" />
         {!contractBasis && props.benchTarget && <p className="ds-note wb-note">{cumulative.basis === 'limit' ? `契約が${String(CUMULATIVE_LIMIT_WEEKS)}週より長いため、比べる線は出していません（比べる線は${String(CUMULATIVE_LIMIT_WEEKS)}週までです）。` : '契約開始が分からないため、比べる線は出していません（契約開始を 0 日目にそろえて比べるため）。'}</p>}
         {bench && <p className="ds-note wb-note">{`比べる線は、同じ経過週の求人 1 件あたりの累計応募の平均${per ? '' : `に、この${noun}の求人数（${String(listingCount)}件）を掛けたもの`}です。平均は、グラフの週数まで通して記録のある案件・求人だけで出しています（週によって比べる相手が入れ替わらないように）。そろう数が${String(benchmark.status === 'ready' ? benchmark.data.min_n : 5)}件に満たない所から先は線を出していません。`}</p>}

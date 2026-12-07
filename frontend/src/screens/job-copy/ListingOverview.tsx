@@ -8,6 +8,7 @@ import type { ApplicationRow, JobCopyRecord, RepeatApplicationRow } from './data
 import { RetryApplicants } from './RetryApplicants';
 import { applicationsCutoffDate, noApplicationDatesText } from './detailBandModel';
 import { buildLifeline } from './lifelineModel';
+import { publicationLabel } from './hubspotListings';
 import { HEARING_TEXT_SOURCES, reasonSourceLabels } from './applicantReasonsModel';
 import { ReasonCategorySummary } from './ReasonCategorySummary';
 import { maskPersonalDetails } from './personalText';
@@ -188,12 +189,24 @@ function ApplicantTable({ job, hearing, loading, openKey, onToggle, onShowHearin
 }
 
 /** 掲載日数。開始日から終了日（掲載中なら今日）まで、両端を含む。終了日は公開終了に変わった日（12-04 決定）。 */
-export function listingDays(start: string | null, end: string | null, today: string): { days: number; text: string } | null {
+export function listingDays(start: string | null, end: string | null, today: string, ended = false): { days: number | null; text: string } | null {
   if (!start) return null;
+  const md = (date: string) => date.slice(0, 10).replace(/-/g, '/');
+  // 掲載終了なのに終了日が分からないときは、日数を出さずに終了だけ伝える。
+  if (ended && !end) return { days: null, text: `${md(start)}〜（掲載終了・終了日の記録なし）` };
   const last = end ?? today;
   if (last < start) return null;
-  const md = (date: string) => date.slice(0, 10).replace(/-/g, '/');
   return { days: daysBetween(start, last) + 1, text: end ? `${md(start)}〜${md(end)}（掲載終了）` : `${md(start)}〜 掲載中` };
+}
+
+/**
+ * 見出しの掲載終了日。HubSpot の掲載終了日が空でも、状況の履歴で最後の動きが「掲載を終了」ならその日。
+ * 最後の動きが開始・復活なら null（掲載中）。
+ */
+export function endedOnFromEvents(endedOn: string | null, events: readonly ListingEvent[]): string | null {
+  if (endedOn) return endedOn;
+  const lastMove = events.filter(event => event.kind === 'start' || event.kind === 'end' || event.kind === 'revive').reduce<ListingEvent | null>((latest, event) => latest === null || event.date >= latest.date ? event : latest, null);
+  return lastMove?.kind === 'end' ? lastMove.date.slice(0, 10) : null;
 }
 
 export function ListingOverview({ job, events, billing, market, selectedId, onSelect, onCompare, onOpenDrawer, tasks, marketSlot, contentSlot, pane: paneProp, onPaneChange }: Props) {
@@ -260,10 +273,10 @@ export function ListingOverview({ job, events, billing, market, selectedId, onSe
     </article>;
   }
   const move = (next: ListingPane) => { setOwnPane(next); onPaneChange?.(next); };
-  const days = listingDays(job.listingStartedOn ?? listingStart, job.listingEndedOn ?? null, todayJst());
+  const days = listingDays(job.listingStartedOn ?? listingStart, endedOnFromEvents(job.listingEndedOn ?? null, events), todayJst(), publicationLabel(job.listingPublicationStatus ?? null) === '掲載終了');
   return <div className="lo-main">
     {tasks && <ListingTaskPanels options={tasks} />}
-    {days && <p className="lo-days"><strong>掲載日数 {String(days.days)}日</strong><span>{days.text}</span></p>}
+    {days && <p className="lo-days"><strong>{days.days === null ? '掲載日数 不明' : `掲載日数 ${String(days.days)}日`}</strong><span>{days.text}</span></p>}
     <div className="lo-tabs" role="tablist" aria-label="求人のページの見出し">
       {PANES.map(item => <button key={item.key} type="button" role="tab" id={`lo-tab-${item.key}`} aria-selected={pane === item.key} aria-controls={`lo-panel-${item.key}`} tabIndex={pane === item.key ? 0 : -1}
         onKeyDown={event => { if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') { event.preventDefault(); const at = PANES.findIndex(entry => entry.key === item.key); const next = PANES[(at + (event.key === 'ArrowRight' ? 1 : PANES.length - 1)) % PANES.length]; if (next) { move(next.key); document.getElementById(`lo-tab-${next.key}`)?.focus(); } } }}
