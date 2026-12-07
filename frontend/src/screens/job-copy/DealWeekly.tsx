@@ -2,7 +2,7 @@ import { useState } from 'react';
 import type { EChartsCoreOption } from 'echarts/core';
 import { EChart } from '../../components/EChart';
 import { ChoiceSwitch } from './StatusSwitch';
-import { addDays, daysBetween, formatDay } from './timelineModel';
+import { addDays, axisDates, daysBetween, formatDay } from './timelineModel';
 import { CUMULATIVE_LIMIT_WEEKS, weekStart } from './dealSummaryModel';
 import type { CumulativeSeries, WeeklySeries } from './dealSummaryModel';
 import { benchLines, expectedFrom, pickRate, useWeeklyBenchmark } from './weeklyBenchmark';
@@ -77,7 +77,7 @@ export function WeeklyApplications(props: WeeklyProps) {
   const progress = contractDay(contract, today);
   const expiryIndex = cumulative.basis === 'contract' ? cumulative.expiryIndex ?? null : null;
   const progressText = progress ? `今日 ${String(progress.day)}日目 / ${String(progress.total)}日` : null;
-  const labels = series.weeks.map(monthDay);
+  const labels = axisDates(series.weeks, monthDay);
   const maxTotal = Math.max(0, ...series.total);
   const eventTexts = new Map<string, string[]>();
   for (const line of eventLines) { const week = weekStart(line.date); eventTexts.set(week, [...(eventTexts.get(week) ?? []), line.text]); }
@@ -91,7 +91,7 @@ export function WeeklyApplications(props: WeeklyProps) {
     aria: { enabled: true, description: `${noun}の応募の累計。いまは${String(cumulative.cumulative.at(-1) ?? 0)}件` },
     grid: { left: 40, right: 104, top: 32, bottom: 24 },
     tooltip: { trigger: 'axis', confine: true, valueFormatter: (value: unknown) => `${String(value)}件` },
-    xAxis: { type: 'category', data: cumulative.weeks.map(monthDay), axisLabel: { fontSize: 10 } },
+    xAxis: { type: 'category', data: axisDates(cumulative.weeks, monthDay), axisLabel: { fontSize: 10 } },
     yAxis: { type: 'value', minInterval: 1, min: 0 },
     series: [...benchmarkSeries(bench, listingCount > 1 && !per ? `（${String(listingCount)}件分）` : '', ownLine), {
       type: 'line', name: per ? '応募の累計（求人 1 件あたり）' : '応募の累計', z: 3, data: ownLine, symbolSize: 6, lineStyle: { width: 3, color: LINE }, itemStyle: { color: LINE },
@@ -140,7 +140,7 @@ export function WeeklyApplications(props: WeeklyProps) {
         {bench && <p className="ds-note wb-note">{`比べる線は、同じ経過週の求人 1 件あたりの累計応募の平均${per ? '' : `に、この${noun}の求人数（${String(listingCount)}件）を掛けたもの`}です。平均は、グラフの週数まで通して記録のある案件・求人だけで出しています（週によって比べる相手が入れ替わらないように）。そろう数が${String(benchmark.status === 'ready' ? benchmark.data.min_n : 5)}件に満たない所から先は線を出していません。`}</p>}
         {props.ownOnly && <p className="ds-note wb-note">累計と比べる線は、この案件に結び付いた求人（{String(listingCount)}件）だけで数えています。表と合計は顧客の全求人です。</p>}
         {eventNote}
-        {benchmark.status === 'ready' && cumulative.basis === 'contract' && <ExpectedBlock view={expected} labels={cumulative.weeks.map(monthDay)} noun={noun} testId="ds-expected" className="wb-expected" total={cumulative.cumulative.at(-1) ?? 0} />}
+        {benchmark.status === 'ready' && cumulative.basis === 'contract' && <ExpectedBlock view={expected} labels={axisDates(cumulative.weeks, monthDay)} noun={noun} testId="ds-expected" className="wb-expected" total={cumulative.cumulative.at(-1) ?? 0} />}
       </>)
       : mode === 'weekly' ? <><EChart option={weeklyOption} testId="ds-applications" height={240} renderer="svg" />{eventNote}</>
       : <div className="jc-deal-table-scroll"><table className="jc-deal-table ds-weekly-table" aria-label="求人ごとの週の応募">

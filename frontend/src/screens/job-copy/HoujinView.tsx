@@ -305,7 +305,7 @@ export function HoujinView() {
                     <option value="">顧客を選ぶ</option>
                     {rows.map((r) => (
                       <option key={r.houjin} value={r.houjin}>
-                        {r.name}（案件{r.deals ?? "—"} / 事業所{r.sites ?? "—"}）
+                        {r.name}（案件{r.deals ?? "—"}・追加契約を含む / 事業所{r.sites ?? "—"}）
                       </option>
                     ))}
                   </select>
@@ -473,7 +473,7 @@ export function HoujinView() {
                       <tr>
                         {[
                           "顧客",
-                          "案件",
+                          "案件（追加契約を含む）",
                           "事業所",
                           "従業員数",
                           "月額（最大）",

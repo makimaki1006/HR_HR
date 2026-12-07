@@ -44,8 +44,10 @@ export function overdueDays(due: string | null | undefined, today = todayJst()):
   return days > 0 ? days : null;
 }
 /** 過ぎた予定の赤い札「◯日過ぎています」。 */
-export function OverdueBadge({ due }: { due: string | null | undefined }) {
+export function OverdueBadge({ due, expiration = null }: { due: string | null | undefined; /** 契約満了日。満了から8週を過ぎた案件は、やることに出さないので赤い札にしない。 */ expiration?: string | null }) {
   const days = overdueDays(due);
+  const sinceEnd = overdueDays(expiration);
+  if (days !== null && sinceEnd !== null && sinceEnd >= 56) return <span className="nt-note">（満了から{sinceEnd}日たった案件のため、やることには出していません）</span>;
   return days === null ? null : <span className="nt-overdue">{days}日過ぎています</span>;
 }
 /** compact: 表の中に置くときの短い文字。読み上げと title は全文のまま。 */
@@ -133,12 +135,12 @@ export function DealNextTodo({ dealId, onSaved }: { dealId: string; onSaved: () 
   const refresh = useCallback(() => { onSaved(); setRevision(n => n + 1); }, [onSaved]);
   useEffect(() => {
     const ctl = new AbortController();
-    void apiGet<WorkspaceResponse>(`/api/crm/workspace/deals/${encodeURIComponent(dealId)}?deal_props=${FIELDS.join(',')}&fresh=1`, { signal: ctl.signal }).then(r => {
+    void apiGet<WorkspaceResponse>(`/api/crm/workspace/deals/${encodeURIComponent(dealId)}?deal_props=${[...FIELDS, 'contract_expiration_date'].join(',')}&fresh=1`, { signal: ctl.signal }).then(r => {
       if (!ctl.signal.aborted) { if (r.ok && Object.hasOwn(r.data, 'selected') && !r.data.partial.some(p => p.part === 'selected_properties')) setData(r.data); else setError('予定を取得できませんでした。'); }
     });
     void contractWriteApi.editSchema(dealId, ctl.signal).then(r => { if (r.ok && !ctl.signal.aborted) setProps((Array.isArray(r.data.editable) ? r.data.editable : []).find(p => p.name === 'actionnaiyou')?.options ?? []); });
     return () => { ctl.abort(); };
   }, [dealId, revision]);
   const values = data?.selected.deal;
-  return <section className="dc-root nt-deal" aria-label="次の予定"><h2>次の予定</h2>{error && <p role="alert">{error}</p>}{data ? <dl className="nt-plan"><div><dt>日付</dt><dd>{formatDateJst(values?.actionyotei ?? null, '予定なし')}<OverdueBadge due={values?.actionyotei ?? null} /></dd></div><div><dt>内容</dt><dd>{props.find(o => o.value === values?.actionnaiyou)?.label ?? (values?.actionnaiyou && !props.length ? '内容を読み込んでいます…' : '内容未登録')}</dd></div></dl> : !error && <p role="status" className="nt-note">次の予定を読み込んでいます…</p>}<NextTodoButton dealId={dealId} hasPlan={!!values?.actionyotei} onSaved={refresh} /></section>;
+  return <section className="dc-root nt-deal" aria-label="次の予定"><h2>次の予定</h2>{error && <p role="alert">{error}</p>}{data ? <dl className="nt-plan"><div><dt>日付</dt><dd>{formatDateJst(values?.actionyotei ?? null, '予定なし')}<OverdueBadge due={values?.actionyotei ?? null} expiration={values?.contract_expiration_date ?? null} /></dd></div><div><dt>内容</dt><dd>{props.find(o => o.value === values?.actionnaiyou)?.label ?? (values?.actionnaiyou && !props.length ? '内容を読み込んでいます…' : '内容未登録')}</dd></div></dl> : !error && <p role="status" className="nt-note">次の予定を読み込んでいます…</p>}<NextTodoButton dealId={dealId} hasPlan={!!values?.actionyotei} onSaved={refresh} /></section>;
 }

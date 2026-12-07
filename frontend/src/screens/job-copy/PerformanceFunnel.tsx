@@ -9,7 +9,7 @@ const pct = (value: number | null) => value === null ? '—' : `${value.toFixed(
 const partial = (counts: FunnelCounts, key: FunnelKey) => counts.weeks[key] > 0 && counts.weeks[key] < counts.total ? `${String(counts.total)}週のうち${String(counts.weeks[key])}週分` : null;
 
 /** 直近4週の「表示 → クリック → 応募開始 → 応募（媒体）」を1段で見せる。段の間に、次へ進んだ率と前の4週との比べを置く。 */
-export function PerformanceFunnel({ window: win, scope }: { window: FunnelWindow | null; scope: string }) {
+export function PerformanceFunnel({ window: win, scope, stale = false }: { window: FunnelWindow | null; scope: string; /** 媒体の実績が今より前で止まっている。 */ stale?: boolean }) {
   if (!win) return <p className="lo-note" role="status">{scope}の週ごとの実績がまだ記録されていません。</p>;
   const { counts, previous } = win;
   const stages: { label: string; key: FunnelKey }[] = [
@@ -17,8 +17,8 @@ export function PerformanceFunnel({ window: win, scope }: { window: FunnelWindow
   ];
   const rates = funnelRates(win);
   const worst = rates.reduce<number>((pick, rate, index) => rate.down && (pick < 0 || (rate.rate ?? 0) / (rate.previous ?? 1) < (rates[pick]?.rate ?? 0) / (rates[pick]?.previous ?? 1)) ? index : pick, -1);
-  return <div className="lt-funnel" role="group" aria-label={`直近${String(FUNNEL_WEEKS)}週の流れ（${scope}）`}>
-    <p className="lt-funnel-range">{md(win.start)}〜{md(addDays(win.end, 6))}の{String(FUNNEL_WEEKS)}週・{scope}。上の帯の応募（HubSpot）とは期間が少しずれます{previous ? '（小さい数字は、その前の4週）' : '（その前の4週の実績は記録がありません）'}</p>
+  return <div className="lt-funnel" role="group" aria-label={`${stale ? '実績がある最後の' : '直近'}${String(FUNNEL_WEEKS)}週の流れ（${scope}）`}>
+    <p className="lt-funnel-range">{md(win.start)}〜{md(addDays(win.end, 6))}の{String(FUNNEL_WEEKS)}週・{scope}。{stale ? `媒体の実績は${md(addDays(win.end, 6))}までで止まっています（掲載終了など）。上の帯の応募（HubSpot）は今日までの直近4週なので、期間が違います` : '上の帯の応募（HubSpot）とは期間が少しずれます'}{previous ? '（小さい数字は、その前の4週）' : '（その前の4週の実績は記録がありません）'}</p>
     <ol className="lt-funnel-row">
       {stages.flatMap((stage, index) => {
         const value = counts.values[stage.key]; const before = previous?.values[stage.key] ?? null;

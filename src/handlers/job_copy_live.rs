@@ -2135,6 +2135,7 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         let service = service.clone();
         tokio::spawn(async move {
             report_snapshot::ensure_restored(&service).await;
+            owner_todo::start_keep_fresh(&service);
             recent_changes::start_refresh(&service).await;
         });
     }

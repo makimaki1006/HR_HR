@@ -48,6 +48,12 @@ export function nextMonth(month: string): string {
   return `${String(value === 12 ? year + 1 : year).padStart(4, '0')}-${String(value === 12 ? 1 : value + 1).padStart(2, '0')}`;
 }
 /** Today in Japan time. */
+/** グラフの横軸の日付。年をまたぐときだけ「24/01/29」のように年を付ける（どの年の 01/29 か分かるように）。 */
+export function axisDates(dates: readonly string[], short: (date: string) => string): string[] {
+  const years = new Set(dates.map(date => date.slice(0, 4)));
+  return years.size > 1 ? dates.map(date => `${date.slice(2, 4)}/${date.slice(5, 7)}/${date.slice(8, 10)}`) : dates.map(short);
+}
+
 export function todayJst(now: Date = new Date()): string {
   return new Date(now.getTime() + JST_OFFSET_MS).toISOString().slice(0, 10);
 }
