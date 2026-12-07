@@ -92,7 +92,7 @@ for (const viewport of [{ width: 1440, height: 742 }, { width: 1920, height: 108
   await opener.click(); await expect(dialog).toContainText('以前の本文の最後の文章です。'); await expect(dialog).not.toContainText('最後の作業では翌日の出荷予定を確認');
   await dialog.getByRole('button', { name: '求人の内容を閉じる' }).click(); await expect(opener).toBeFocused();
   await opener.click(); await page.mouse.click(20, 20); await expect(dialog).toHaveCount(0); await expect(opener).toBeFocused();
-  await panel.getByRole('button', { name: `${aw.title}の本文を見る` }).click(); await opener.click();
+  await panel.getByRole('button', { name: `${aw.title}の本文を見る` }).click(); await page.getByRole('tab', { name: '求人の内容', exact: true }).click(); await opener.click();
   const awDialog = page.getByRole('dialog', { name: aw.title });
   expect(await awDialog.locator('.jc-listing-comparison-row').first().locator('.jc-listing-popup-section').last().locator('p').textContent()).toBe(awDescription);
   await expect(awDialog.locator('.jc-listing-popup-summary')).toContainText('月給 金額は不明');
@@ -117,7 +117,7 @@ for (const viewport of [{ width: 1440, height: 742 }, { width: 1920, height: 108
     }
     await page.keyboard.press('Escape'); await expect(rowOpener).toBeFocused(); await expect(table).toBeVisible();
   }
-  await table.getByRole('button', { name: hrh.title, exact: true }).click(); await expect(opener).toBeVisible();
+  await table.getByRole('button', { name: hrh.title, exact: true }).click(); await page.getByRole('tab', { name: '求人の内容', exact: true }).click(); await expect(opener).toBeVisible();
   await opener.click(); await expect(dialog.locator('.jc-listing-popup-summary')).toContainText('0件');
   await page.keyboard.press('Escape');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
