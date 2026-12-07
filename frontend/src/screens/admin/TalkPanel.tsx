@@ -281,7 +281,7 @@ function PersonRowView({ p, checks, total, totalRow, rules, breakdownPending, on
       {tab !== 'numbers' && <>
       {checks.map(c => {
         const it = p.items.find(i => i.id === c.id);
-        const j = total ? null : judgeItem(it, totalRow.items.find(i => i.id === c.id), rules);
+        const j = total ? null : judgeItem(it, rules);
         return (
           <Cell key={c.id} j={j} className="w8-right">
             {fmtPct(donePct(it))}
@@ -455,7 +455,7 @@ export function TalkSummaryTable({ data, onOpen, view, tab = 'numbers', onTab, a
         </div>
       )}
       <p className="talk-legend" data-testid="talk-legend">
-        <span><i className="talk-swatch red" />赤: この表の全体より {rules.item_excess_pct} ポイント以上できていない（当てはまる電話が {rules.item_min_applicable} 本以上の人だけ）</span>
+        <span><i className="talk-swatch red" />赤: できた割合が {rules.item_done_below_pct}% 未満（当てはまる電話が {rules.item_min_applicable} 本以上の人だけ）</span>
         <span><i className="talk-swatch grey" />灰色: 本数が少ないので色を付けていない</span>
         <span>アポ率の赤: 架電数 {rules.appointment_min_dials} 本以上で、全体のアポ率の{ratioText(rules.appointment_rate_ratio)}未満</span>
       </p>

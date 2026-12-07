@@ -122,7 +122,7 @@ describe('トークの振り返り: 人ごとの表', () => {
   it('色の凡例を表の上に出し、割合はできた割合だと書く', () => {
     render(<TalkSummaryTable data={summary} onOpen={() => undefined} />);
     const legend = screen.getByTestId('talk-legend').textContent;
-    expect(legend).toContain('20 ポイント以上できていない');
+    expect(legend).toContain('できた割合が 50% 未満');
     expect(legend).toContain('5 本以上の人だけ');
     expect(legend).toContain('本数が少ないので色を付けていない');
     expect(legend).toContain('架電数 100 本以上');
@@ -461,9 +461,8 @@ describe('トークの振り返り: 集計中と未設定', () => {
 });
 
 describe('トークの振り返り: 並べ替えと色の決まり (具体値)', () => {
-  const rules = { item_min_applicable: 5, item_excess_pct: 20, appointment_min_dials: 100, appointment_rate_ratio: 0.5 };
+  const rules = { item_min_applicable: 5, item_done_below_pct: 50, appointment_min_dials: 100, appointment_rate_ratio: 0.5 };
   const ri = (nd: number, ap: number) => ({ id: 'x', not_done: nd, applicable: ap, rate_pct: ap === 0 ? null : (nd / ap) * 100, flagged: false });
-  const tot = ri(39, 100); // できた 61%
 
   it('できた割合は (該当 - できていない) ÷ 該当', () => {
     expect(donePct(ri(7, 9))).toBeCloseTo(22.22, 1);
@@ -472,23 +471,22 @@ describe('トークの振り返り: 並べ替えと色の決まり (具体値)',
   });
 
   it('1/1本は灰色、9本で22%は赤、5本で80%は色なし', () => {
-    expect(judgeItem(ri(0, 1), tot, rules)).toMatchObject({ state: 'grey' });
-    expect(judgeItem(ri(0, 1), tot, rules).reason).toBe('当てはまる電話が 1 本で、5 本未満なので色を付けていません。');
-    const red = judgeItem(ri(7, 9), tot, rules);
+    expect(judgeItem(ri(0, 1), rules)).toMatchObject({ state: 'grey' });
+    expect(judgeItem(ri(0, 1), rules).reason).toBe('当てはまる電話が 1 本で、5 本未満なので色を付けていません。');
+    const red = judgeItem(ri(7, 9), rules);
     expect(red.state).toBe('red');
-    expect(red.reason).toBe('できた 2/9本（22%）。この表の全体 61% より 39 ポイント低いので赤。');
-    const none = judgeItem(ri(1, 5), tot, rules);
+    expect(red.reason).toBe('できた 2/9本（22%）。50% 未満なので赤。');
+    const none = judgeItem(ri(1, 5), rules);
     expect(none.state).toBe('none');
-    expect(none.reason).toBe('できた 4/5本（80%）。この表の全体との差が 20 ポイント未満。');
+    expect(none.reason).toBe('できた 4/5本（80%）。50% 以上。');
   });
 
-  it('境界: 差がちょうど20は赤、19は色なし、該当ちょうど5本は判定する、4本は灰色', () => {
-    const t = ri(0, 100); // 全体 100%
-    expect(judgeItem(ri(1, 5), t, rules).state).toBe('red'); // 80% → 差 20
-    expect(judgeItem(ri(19, 100), ri(0, 100), rules).state).toBe('none'); // 81% → 差 19
-    expect(judgeItem(ri(20, 100), ri(0, 100), rules).state).toBe('red'); // 80% → 差 20
-    expect(judgeItem(ri(1, 4), t, rules).state).toBe('grey');
-    expect(judgeItem(ri(0, 0), t, rules).state).toBe('empty');
+  it('境界: できたちょうど50%は色なし、49%は赤、該当ちょうど5本は判定する、4本は灰色', () => {
+    expect(judgeItem(ri(50, 100), rules).state).toBe('none');
+    expect(judgeItem(ri(51, 100), rules).state).toBe('red');
+    expect(judgeItem(ri(3, 5), rules).state).toBe('red'); // 40%
+    expect(judgeItem(ri(4, 4), rules).state).toBe('grey');
+    expect(judgeItem(ri(0, 0), rules).state).toBe('empty');
   });
 
   const person = (dials: number | null, rate: number | null) => ({ ...summary.total, dials, appointment_rate_pct: rate });

@@ -8,7 +8,7 @@ use super::types::{TalkAlertRules, TalkApoRanks, TalkItemRate, TalkPersonRow};
 /// 印の決まり (1 か所。画面の下の説明にもこの値が出る)
 pub const ALERT_RULES: TalkAlertRules = TalkAlertRules {
     item_min_applicable: 5,
-    item_excess_pct: 20.0,
+    item_done_below_pct: 50.0,
     appointment_min_dials: 100,
     appointment_rate_ratio: 0.5,
 };
@@ -179,14 +179,12 @@ pub fn build(
             }
             _ => false,
         };
-        for (it, t) in p.items.iter_mut().zip(&total.items) {
-            it.flagged = match (it.rate_pct, t.rate_pct) {
-                (Some(mine), Some(team)) => {
-                    it.applicable >= rules.item_min_applicable
-                        && mine - team >= rules.item_excess_pct
-                }
-                _ => false,
-            };
+        for it in &mut p.items {
+            // できた割合 = 100 − できていない割合。ちょうど基準の値は印にしない
+            it.flagged = it.rate_pct.is_some_and(|not_done| {
+                it.applicable >= rules.item_min_applicable
+                    && 100.0 - not_done < rules.item_done_below_pct - 1e-9
+            });
         }
     }
     (people, total)
@@ -276,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn flags_item_when_five_or_more_and_twenty_points_above_team() {
+    fn flags_item_when_five_or_more_and_done_under_half() {
         // A: 該当 5 本のうち 5 本できていない(100%)。B: 10 本のうち 2 本(20%)。C: 10 本のうち 0 本。
         let mut rows = vec![];
         for i in 0..5 {
@@ -308,15 +306,15 @@ mod tests {
         assert_eq!(total.items[0].applicable, 25);
         assert!((total.items[0].rate_pct.unwrap() - 28.0).abs() < 1e-9);
         let by = |n: &str| people.iter().find(|p| p.name == n).unwrap();
-        assert!(by("あ").items[0].flagged, "100% - 28% = 72 >= 20");
-        assert!(!by("い").items[0].flagged, "20% は全体より少ない");
+        assert!(by("あ").items[0].flagged, "できた 0% < 50%");
+        assert!(!by("い").items[0].flagged, "できた 80%");
         assert!(!by("う").items[0].flagged);
         assert!(!total.items[0].flagged);
     }
 
     #[test]
-    fn item_not_flagged_below_min_applicable_or_gap() {
-        // 該当 4 本は 100% でも印なし。差が 19.9 ポイントでも印なし
+    fn item_not_flagged_below_min_applicable_or_half_done() {
+        // 該当 4 本はできた 0% でも印なし。できたがちょうど 50% は印なし
         let mut rows = vec![];
         for i in 0..4 {
             rows.push(row(&format!("a{i}"), "A", "judged", Some("not_done")));
@@ -339,19 +337,18 @@ mod tests {
             &ALERT_RULES,
         );
         assert!(!people.iter().find(|p| p.name == "あ").unwrap().items[0].flagged);
-        // B: 40%、全体 44/104=42.3%。B は全体より少ない
+        // B: できた 60%
         assert!(!people.iter().find(|p| p.name == "い").unwrap().items[0].flagged);
         let exactly = TalkAlertRules {
             item_min_applicable: 1,
-            item_excess_pct: 20.0,
             ..ALERT_RULES
         };
-        // 全体 50%(2/4)、A 100% → 差 50 で印、B(0%) は印なし
+        // A: できた 1/2 = 50% は印なし。B: できた 0/2 は印
         let rows2 = vec![
             row("1", "A", "judged", Some("not_done")),
-            row("2", "A", "judged", Some("not_done")),
-            row("3", "B", "judged", Some("done")),
-            row("4", "B", "judged", Some("done")),
+            row("2", "A", "judged", Some("done")),
+            row("3", "B", "judged", Some("not_done")),
+            row("4", "B", "judged", Some("not_done")),
         ];
         let (p2, _) = build(
             &[m("A", "あ"), m("B", "い")],
@@ -362,7 +359,9 @@ mod tests {
             &["early_date".to_string()],
             &exactly,
         );
-        assert!(p2[0].items[0].flagged ^ p2[1].items[0].flagged);
+        let by2 = |n: &str| p2.iter().find(|p| p.name == n).unwrap();
+        assert!(!by2("あ").items[0].flagged);
+        assert!(by2("い").items[0].flagged);
     }
 
     #[test]

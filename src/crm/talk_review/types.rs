@@ -124,8 +124,8 @@ impl TalkApoRanks {
 pub struct TalkAlertRules {
     /// 項目の印: 該当がこの本数以上
     pub item_min_applicable: u32,
-    /// 項目の印: 本人のできていない割合がチーム全体よりこの % 以上多い
-    pub item_excess_pct: f64,
+    /// 項目の印: 本人のできた割合がこの % 未満 (チーム全体とは比べない。2026-12-07 ユーザー決定)
+    pub item_done_below_pct: f64,
     /// アポ率の印: 架電数がこの本数以上
     pub appointment_min_dials: u32,
     /// アポ率の印: チーム全体のアポ率のこの割合未満 (0.5 = 半分)
