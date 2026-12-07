@@ -442,9 +442,9 @@ export function mediaCutoffs(listings: readonly DealListingInput[]): MediaCutoff
 }
 
 /** 課金の週ごとの行 (HRハッカー実績) を、日割りの計算に使う期間に直す。 */
-export function perfBillingEntries(perf: { source?: 'hrhacker' | 'airwork'; rows: readonly { period_start: string; period_end: string; cost_yen: number | null; impressions?: number | null }[] } | undefined, mediaJobId: string): BillingEntry[] {
-  // 表示回数も渡す（掲載を始めた日を「表示か課金のある最初の週」で数えるため。求人の画面と同じ）。
-  return (perf?.rows ?? []).map(row => ({ source: 'hrhacker' as const, start: row.period_start, end: row.period_end, amountYen: row.cost_yen, taxIncluded: null, media: perf?.source === 'airwork' ? 'AirWork' : 'HRハッカー', mediaJobId, impressions: row.impressions ?? null }));
+export function perfBillingEntries(perf: { source?: 'hrhacker' | 'airwork'; rows: readonly { period_start: string; period_end: string; cost_yen: number | null; impressions?: number | null; clicks?: number | null }[] } | undefined, mediaJobId: string): BillingEntry[] {
+  // 表示回数も渡す（掲載を始めた日を「表示か課金のある最初の週」で数えるため。求人の画面と同じ）。クリック数は案件の合計に使う。
+  return (perf?.rows ?? []).map(row => ({ source: 'hrhacker' as const, start: row.period_start, end: row.period_end, amountYen: row.cost_yen, taxIncluded: null, media: perf?.source === 'airwork' ? 'AirWork' : 'HRハッカー', mediaJobId, impressions: row.impressions ?? null, clicks: row.clicks ?? null }));
 }
 
 /** 事業所（会社）の集計で、どの求人を何回数えるかを決める1か所の規則。 */
