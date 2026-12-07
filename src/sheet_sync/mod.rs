@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use crate::hubspot::{HubSpotClient, HubSpotError};
 
+pub mod counts;
 pub mod google;
 pub mod normalize;
 pub mod plan;
