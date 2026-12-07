@@ -84,7 +84,7 @@ export function billingInRange(entries: readonly BillingEntry[], from: string, t
 /** from〜toExclusive にかかった閲覧数 (期間の数を日割り)。記録が無い・かかる週の閲覧数が分からないときは null。 */
 export function viewsInRange(entries: readonly BillingEntry[], from: string, toExclusive: string): number | null {
   // 閲覧数を持つ記録（媒体の週ごとの実績）だけを使う。課金だけの記録（CSV など）は閲覧の計算に入れない。
-  const withViews = entries.flatMap(entry => entry.impressions === null ? [] : [{ ...entry, impressions: entry.impressions }]);
+  const withViews = entries.flatMap(entry => entry.impressions == null ? [] : [{ ...entry, impressions: entry.impressions }]);
   if (!withViews.length || billingOverlaps(withViews)) return null;
   let total = 0; let covered = false;
   for (const entry of withViews) {
