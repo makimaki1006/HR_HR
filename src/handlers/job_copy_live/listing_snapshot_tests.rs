@@ -336,7 +336,7 @@ fn reclogi_snapshot_round_trip_and_v3_rejection_without_network() {
         .read_to_end(&mut raw)
         .unwrap();
     let mut saved: Value = serde_json::from_slice(&raw).unwrap();
-    assert_eq!(saved["version"], 4);
+    assert_eq!(saved["version"], 5);
     saved["version"] = json!(3);
     let mut old = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     old.write_all(&serde_json::to_vec(&saved).unwrap()).unwrap();
