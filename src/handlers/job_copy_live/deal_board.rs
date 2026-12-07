@@ -255,7 +255,7 @@ impl PeriodQuery {
 
 /// 求人票が付いていて応募日がすべて分かる取引だけ、期間内の応募数を返す。
 /// 求人票が無い、または応募日が分からない応募がある取引は数えられないので None。
-fn applications_between(
+pub(super) fn applications_between(
     facts: Option<&super::todo_signals::Facts>,
     from: NaiveDate,
     to: NaiveDate,

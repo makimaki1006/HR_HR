@@ -21,3 +21,15 @@
 /* 2026-12-01 縦にスクロールしても、求人のメニューの切り替えを上のメニュー（.cm-menu、高さ約49px）の下に見せ続ける */
 .lb-tabs { position: sticky; top: var(--cm-menu-h, 49px); z-index: 15; background: #f4f8fb; }
 .lb-screen .lb-tabs { padding: 6px 0; }
+
+/* 2026-12-08 求人一覧の数字の列（求人ごと・案件ごと）。小さい数字は前の 4 週、1 割以上動いたら色を付ける。 */
+.lb-head .sf-group { margin-left: auto; }
+.lm-wrap, .lb-screen .ob-table-wrap { overflow-x: auto; }
+.lb-table td.lm-cell { white-space: nowrap; }
+.lb-table td.lm-cell small { display: block; font-size: 11px; color: #8a99a6; }
+.lb-table td.lm-good small { color: #1f7a4d; }
+.lb-table td.lm-bad small { color: #b42318; }
+.lb-table td.lm-period { color: #647381; font-size: 12px; }
+.lm-mark { font-size: 11px; color: #8a99a6; margin-left: 2px; }
+.lm-note { display: block; font-size: 11px; color: #8a99a6; }
+.lm-sort { background: none; border: 0; padding: 0; font: inherit; color: inherit; cursor: pointer; white-space: nowrap; }

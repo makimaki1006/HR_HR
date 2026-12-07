@@ -521,6 +521,10 @@ fn comparison_recent_uses_exactly_four_completed_week_rows_and_nullable_metrics(
         period_end: date("2026-10-11"),
         applications: Some(10),
         cost_yen: Some(1000.0),
+        impressions: None,
+        clicks: None,
+        apply_starts: None,
+        previous: None,
     };
     assert_eq!(
         PerfDigest::from_json_on(&full, today)
@@ -544,7 +548,7 @@ fn comparison_recent_uses_exactly_four_completed_week_rows_and_nullable_metrics(
             .comparison_recent,
         Some(ComparisonRecent {
             applications: None,
-            ..expected
+            ..expected.clone()
         })
     );
     null["rows"][0]["cost_yen"] = Value::Null;
@@ -566,7 +570,11 @@ fn comparison_recent_uses_exactly_four_completed_week_rows_and_nullable_metrics(
             period_start: date("2026-09-21"),
             period_end: date("2026-10-18"),
             applications: Some(14),
-            cost_yen: Some(1400.0)
+            cost_yen: Some(1400.0),
+            impressions: None,
+            clicks: None,
+            apply_starts: None,
+            previous: None,
         })
     );
     // 旧5週集計は、新しい4週集計と解釈しない。保存形式の後方互換。

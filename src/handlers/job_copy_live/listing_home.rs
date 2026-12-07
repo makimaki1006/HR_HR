@@ -128,6 +128,51 @@ pub(super) struct ComparisonRecent {
     pub(super) period_end: NaiveDate,
     pub(super) applications: Option<i64>,
     pub(super) cost_yen: Option<f64>,
+    /// 同じ 4 週の閲覧（媒体の表示回数）・クリック・応募開始。どれかの週が空なら null。古い保存済み索引も null。
+    #[serde(default)]
+    pub(super) impressions: Option<i64>,
+    #[serde(default)]
+    pub(super) clicks: Option<i64>,
+    #[serde(default)]
+    pub(super) apply_starts: Option<i64>,
+    /// 直前の 4 週（連続した 4 週がそろうときだけ）。前の 4 週との比べに使う。
+    #[serde(default)]
+    pub(super) previous: Option<PerfWindow>,
+}
+/// 連続した 4 週の合計。値は 4 週すべてにあるときだけ足す（無い週を 0 にしない）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct PerfWindow {
+    pub(super) applications: Option<i64>,
+    pub(super) cost_yen: Option<f64>,
+    pub(super) impressions: Option<i64>,
+    pub(super) clicks: Option<i64>,
+    pub(super) apply_starts: Option<i64>,
+}
+const SAFE_MAX: i64 = 9_007_199_254_740_991;
+fn sum_count(rows: &[&Value], key: &str) -> Option<i64> {
+    rows.iter()
+        .try_fold(0_i64, |sum, r| {
+            sum.checked_add(r[key].as_i64().filter(|v| *v >= 0)?)
+        })
+        .filter(|v| *v <= SAFE_MAX)
+}
+fn sum_window(rows: &[&Value]) -> PerfWindow {
+    PerfWindow {
+        applications: sum_count(rows, "applications"),
+        cost_yen: rows
+            .iter()
+            .try_fold(0.0_f64, |sum, r| {
+                Some(
+                    sum + r["cost_yen"]
+                        .as_f64()
+                        .filter(|v| v.is_finite() && *v >= 0.0)?,
+                )
+            })
+            .filter(|v| v.is_finite() && *v <= SAFE_MAX as f64),
+        impressions: sum_count(rows, "impressions"),
+        clicks: sum_count(rows, "clicks"),
+        apply_starts: sum_count(rows, "apply_starts"),
+    }
 }
 fn comparison_recent(perf: &Value, today: NaiveDate) -> Option<ComparisonRecent> {
     let mut rows: Vec<_> = perf["rows"]
@@ -140,41 +185,33 @@ fn comparison_recent(perf: &Value, today: NaiveDate) -> Option<ComparisonRecent>
         })
         .collect();
     rows.sort_by_key(|r| r.0);
-    for (_, end, _) in rows.iter().rev() {
-        let start = *end - chrono::Duration::days(27);
+    // end で終わる連続した 4 週の行。そろわなければ None。
+    let four = |end: NaiveDate| -> Option<Vec<&Value>> {
+        let start = end - chrono::Duration::days(27);
         let selected: Vec<_> = rows
             .iter()
-            .filter(|(a, b, _)| *a >= start && b <= end)
+            .filter(|(a, b, _)| *a >= start && *b <= end)
             .collect();
-        if selected.len() != 4
-            || !selected
+        (selected.len() == 4
+            && selected
                 .iter()
                 .enumerate()
-                .all(|(i, (a, _, _))| *a == start + chrono::Duration::days(i as i64 * 7))
-        {
-            continue;
-        }
-        let applications = selected
-            .iter()
-            .try_fold(0_i64, |sum, (_, _, r)| {
-                sum.checked_add(r["applications"].as_i64().filter(|v| *v >= 0)?)
-            })
-            .filter(|v| *v <= 9_007_199_254_740_991);
-        let cost_yen = selected
-            .iter()
-            .try_fold(0.0_f64, |sum, (_, _, r)| {
-                Some(
-                    sum + r["cost_yen"]
-                        .as_f64()
-                        .filter(|v| v.is_finite() && *v >= 0.0)?,
-                )
-            })
-            .filter(|v| v.is_finite() && *v <= 9_007_199_254_740_991.0);
+                .all(|(i, (a, _, _))| *a == start + chrono::Duration::days(i as i64 * 7)))
+        .then(|| selected.iter().map(|(_, _, r)| *r).collect())
+    };
+    for (_, end, _) in rows.iter().rev() {
+        let Some(selected) = four(*end) else { continue };
+        let start = *end - chrono::Duration::days(27);
+        let recent = sum_window(&selected);
         return Some(ComparisonRecent {
             period_start: start,
             period_end: *end,
-            applications,
-            cost_yen,
+            applications: recent.applications,
+            cost_yen: recent.cost_yen,
+            impressions: recent.impressions,
+            clicks: recent.clicks,
+            apply_starts: recent.apply_starts,
+            previous: four(start - chrono::Duration::days(1)).map(|rows| sum_window(&rows)),
         });
     }
     None

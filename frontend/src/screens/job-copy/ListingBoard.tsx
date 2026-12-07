@@ -6,10 +6,10 @@ import { draftStateLabel, mediaLabel, publicationLabel } from './hubspotListings
 import type { HubSpotListingPage } from './hubspotListings';
 import { loadCompanies, peekCompany } from './listingDetailCache';
 import { navigateJobCopy, updateJobCopyQuery, useJobCopySearch } from './navigation';
-import { periodLabel } from './OccupationBulk';
 import { ownerParams } from './OwnerTodo';
 import { PageNav } from './SharedTable';
 import { ChoiceSwitch, StatusFilter } from './StatusSwitch';
+import { DealMetricsTable, ListingMetricCells, METRIC_HEADS } from './ListingMetrics';
 import { STATUS_PUBLICATION, countsFromServer, useStatusFilter } from './statusFilter';
 import './occupation-bulk.css';
 import './listing-board.css';
@@ -71,8 +71,15 @@ export function ListingBoard() {
   const rows = page?.listings ?? [];
   const total = page?.status === 'ready' ? page.total : 0;
   const open = (id: string) => { navigateJobCopy(new URL(jobsHref(search, null, id), window.location.origin)); };
+  const byDeal = new URLSearchParams(search).get('by') === 'deal';
+  const unitSwitch = <ChoiceSwitch label="まとめる単位" value={byDeal ? 'deal' : 'listing'} options={[{ key: 'listing', label: '求人ごと' }, { key: 'deal', label: '案件ごと' }]} onChange={unit => { updateJobCopyQuery({ by: unit === 'deal' ? 'deal' : null }); }} />;
+  if (byDeal) return <div className="ob-screen lb-screen" id="job-details">
+    <header className="lb-head"><h1>求人一覧</h1>{unitSwitch}</header>
+    <ListingTabs current="listings" />
+    <DealMetricsTable search={search} ownerQuery={ownerQuery} />
+  </div>;
   return <div className="ob-screen lb-screen" id="job-details">
-    <header className="lb-head"><h1>求人一覧{page?.status === 'ready' && <small> {total.toLocaleString('ja-JP')}件</small>}</h1><button type="button" className="jc-button" onClick={() => { setReload(n => n + 1); }}>再読み込み</button></header>
+    <header className="lb-head"><h1>求人一覧{page?.status === 'ready' && <small> {total.toLocaleString('ja-JP')}件</small>}</h1>{unitSwitch}<button type="button" className="jc-button" onClick={() => { setReload(n => n + 1); }}>再読み込み</button></header>
     <ListingTabs current="listings" />
     <div className="ob-controls">
       <StatusFilter status={status} counts={countsFromServer(page?.publication_counts)} onChange={next => { setStatus(next); setOffset(0); }} />
@@ -82,7 +89,7 @@ export function ListingBoard() {
     {page?.status === 'preparing' && <p role="status">求人の一覧を準備しています。しばらくお待ちください。</p>}
     <section className="ob-table-wrap" aria-label="求人の一覧" aria-busy={busy}>
       <table className="ob-table lb-table">
-        <thead><tr><th scope="col" className="lb-title">求人 ／ 顧客</th><th scope="col">媒体</th><th scope="col">状況</th><th scope="col">勤務地</th><th scope="col" className="ob-num">応募（HubSpot）</th><th scope="col" className="ob-num">媒体の応募（実績の最新 4 週）</th><th scope="col">比べる職種</th><th scope="col">求人の案</th></tr></thead>
+        <thead><tr><th scope="col" className="lb-title">求人 ／ 顧客</th><th scope="col">媒体</th><th scope="col">状況</th><th scope="col">勤務地</th><th scope="col" className="ob-num">応募（HubSpot・全期間）</th><th scope="col">媒体の実績の期間</th>{METRIC_HEADS.map(label => <th scope="col" className="ob-num" key={label}>{label}</th>)}<th scope="col">比べる職種</th><th scope="col">求人の案</th></tr></thead>
         <tbody>
           {rows.map(row => {
             const recent = row.recent_performance;
@@ -92,17 +99,17 @@ export function ListingBoard() {
               <td className="lb-nowrap">{publicationLabel(row.publication_status)}</td>
               <td>{row.prefecture ?? '不明'}{row.municipality ?? ''}</td>
               <td className="ob-num">{row.application_count === null ? '不明' : `${String(row.application_count)} 件`}</td>
-              <td className="ob-num lb-media">{recent?.applications == null ? '—' : <>{String(recent.applications)} 件<span className="ob-period">（{periodLabel(recent.period_start, recent.period_end)}）</span></>}</td>
+              <ListingMetricCells recent={recent} />
               <td className={row.indeed_title_state === 'set' ? undefined : 'lb-muted'}>{row.indeed_title_state === 'set' ? row.indeed_title : row.indeed_title_state === 'none' ? '市場と比べない' : '未指定'}</td>
               <td className={row.draft_status ? 'lb-nowrap' : 'lb-muted'}>{row.draft_status ? draftStateLabel(row.draft_status) : '—'}</td>
             </tr>;
           })}
-          {!rows.length && page?.status === 'ready' && !busy && <tr><td colSpan={8} className="ob-empty">{q ? '一致する求人はありません。' : '担当の求人はありません。'}</td></tr>}
-          {!page && !error && <tr><td colSpan={8} className="ob-empty" role="status">読み込み中…</td></tr>}
+          {!rows.length && page?.status === 'ready' && !busy && <tr><td colSpan={8 + METRIC_HEADS.length} className="ob-empty">{q ? '一致する求人はありません。' : '担当の求人はありません。'}</td></tr>}
+          {!page && !error && <tr><td colSpan={8 + METRIC_HEADS.length} className="ob-empty" role="status">読み込み中…</td></tr>}
         </tbody>
       </table>
     </section>
     <PageNav className="ob-paging" label="求人のページ送り" size={PAGE} hasPrev={!busy && offset > 0} hasNext={!busy && page?.status === 'ready' && page.next_offset !== null} onPrev={() => { setOffset(Math.max(0, offset - PAGE)); }} onNext={() => { if (page?.status === 'ready' && page.next_offset !== null) setOffset(page.next_offset); }}>{page?.status === 'ready' ? total ? `${String(offset + 1)}〜${String(offset + rows.length)} 件目 ／ ${String(total)} 件` : '0 件' : ''}</PageNav>
-    <p className="ob-note">応募（HubSpot）は、求人に記録された応募の全期間の件数です。媒体の応募は HRハッカー（Indeed）・AirWork の週ごとの実績で、参考に出しています。並びは掲載中の求人を先に、媒体の実績の最新 4 週の応募が多い順です。掲載が終わった求人は、実績が止まった時点の 4 週（括弧の期間）です。</p>
+    <p className="ob-note">応募（HubSpot）は、求人に記録された応募の全期間の件数です。閲覧（媒体で求人が表示された回数）・クリック・応募開始・応募（媒体）・課金は HRハッカー（Indeed）・AirWork の週ごとの実績の、連続した最新 4 週の合計です（小さい数字はその前の 4 週）。並びは掲載中の求人を先に、媒体の実績の最新 4 週の応募が多い順です。掲載が終わった求人は、実績が止まった時点の 4 週（括弧の期間）です。</p>
   </div>;
 }
