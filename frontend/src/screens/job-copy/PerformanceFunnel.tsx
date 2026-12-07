@@ -8,12 +8,12 @@ const pct = (value: number | null) => value === null ? '—' : `${value.toFixed(
 /** 4週のうち一部の週にしか記録が無いときの添え書き。 */
 const partial = (counts: FunnelCounts, key: FunnelKey) => counts.weeks[key] > 0 && counts.weeks[key] < counts.total ? `${String(counts.total)}週のうち${String(counts.weeks[key])}週分` : null;
 
-/** 直近4週の「表示 → クリック → 応募開始 → 応募（媒体）」を1段で見せる。段の間に、次へ進んだ率と前の4週との比べを置く。 */
+/** 直近4週の「閲覧 → クリック → 応募開始 → 応募（媒体）」を1段で見せる。段の間に、次へ進んだ率と前の4週との比べを置く。 */
 export function PerformanceFunnel({ window: win, scope, stale = false }: { window: FunnelWindow | null; scope: string; /** 媒体の実績が今より前で止まっている。 */ stale?: boolean }) {
   if (!win) return <p className="lo-note" role="status">{scope}の週ごとの実績がまだ記録されていません。</p>;
   const { counts, previous } = win;
   const stages: { label: string; key: FunnelKey }[] = [
-    { label: '表示', key: 'impressions' }, { label: 'クリック', key: 'clicks' }, { label: '応募開始', key: 'applyStarts' }, { label: '応募（媒体）', key: 'applications' },
+    { label: '閲覧', key: 'impressions' }, { label: 'クリック', key: 'clicks' }, { label: '応募開始', key: 'applyStarts' }, { label: '応募（媒体）', key: 'applications' },
   ];
   const rates = funnelRates(win);
   const worst = rates.reduce<number>((pick, rate, index) => rate.down && (pick < 0 || (rate.rate ?? 0) / (rate.previous ?? 1) < (rates[pick]?.rate ?? 0) / (rates[pick]?.previous ?? 1)) ? index : pick, -1);

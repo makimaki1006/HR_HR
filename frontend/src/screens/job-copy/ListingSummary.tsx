@@ -53,7 +53,7 @@ function funnelTiles(win: FunnelWindow): Tile[] {
   };
   const cpc = costPerClick(win.slices); const cpcBefore = costPerClick(win.previousSlices);
   return [
-    count('impressions', '表示'),
+    count('impressions', '閲覧'),
     rate('ctr', ctr),
     count('clicks', 'クリック'),
     rate('start', startRate),
@@ -74,7 +74,7 @@ function TileView({ tile }: { tile: Tile }) {
 
 /**
  * 求人ページの最初に出すまとめ。帯（応募・応募1件の費用・課金）に出ていない数だけを、同じ形のカードで並べる。
- * 先頭の文は、応募のペース（平均と比べて）・表示から応募までで落ちている所・直近の変更のその後を、数字から決めて書く。
+ * 先頭の文は、応募のペース（平均と比べて）・閲覧から応募までで落ちている所・直近の変更のその後を、数字から決めて書く。
  */
 export function ListingSummary({ job, events, lifeline, benchTarget, onOpenTrend }: {
   job: JobCopyRecord;
@@ -103,7 +103,7 @@ export function ListingSummary({ job, events, lifeline, benchTarget, onOpenTrend
   }
   const paceWord = pace === null ? null : pace.mean <= 0 ? (pace.own > 0 ? '平均より多い' : '平均と同じ') : pace.own >= pace.mean * (1 + PACE) ? '平均より多い' : pace.own <= pace.mean * (1 - PACE) ? '平均より少ない' : '平均とほぼ同じ';
 
-  // 表示から応募まで（合計。古い形の AirWork は有料の分）
+  // 閲覧から応募まで（合計。古い形の AirWork は有料の分）
   const win = lifeline.hasPerformance ? funnelWindow(lifeline.weeks, 'total') : null;
   const stale = win !== null && addDays(win.end, 6) < addDays(todayJst(), -14);
   const rates = win ? funnelRates(win) : [];
@@ -123,7 +123,7 @@ export function ListingSummary({ job, events, lifeline, benchTarget, onOpenTrend
   // 平均の線は、比べられる求人がそろう週までしか無い。今より前の週で比べたときは、その週の数だと分かるように書く。
   const atNow = pace !== null && cumulative !== null && pace.weeks === cumulative.length;
   if (pace && paceWord) lines.push(atNow ? `掲載から${String(pace.weeks)}週で応募 ${String(pace.own)}件。${pace.label}（${avg(pace.mean)}件）${paceTail}です。` : `応募の累計は ${num(total)}件。平均と比べられる掲載${String(pace.weeks)}週目の時点では ${String(pace.own)}件で、${pace.label}（${avg(pace.mean)}件）${paceTail}でした。`);
-  if (win) lines.push(worst >= 0 ? `表示から応募までで、前の4週より落ちているのは「${rates[worst]?.label ?? ''}」です。` : rates.some(rate => rate.up) ? `表示から応募まで、前の4週より上がった率があり、落ちた率はありません。` : '表示から応募までの率に、前の4週より大きく落ちた所はありません。');
+  if (win) lines.push(worst >= 0 ? `閲覧から応募までで、前の4週より落ちているのは「${rates[worst]?.label ?? ''}」です。` : rates.some(rate => rate.up) ? `閲覧から応募まで、前の4週より上がった率があり、落ちた率はありません。` : '閲覧から応募までの率に、前の4週より大きく落ちた所はありません。');
   if (latest) lines.push(`直近の変更は ${md(latest.date)}「${latest.title}」${afterText ? `。${afterText}` : ''}。`);
 
   const tiles: Tile[] = [];
@@ -135,7 +135,7 @@ export function ListingSummary({ job, events, lifeline, benchTarget, onOpenTrend
     {lines.length > 0 && <ul className="ls-lines">{lines.map(line => <li key={line}>{line}</li>)}</ul>}
     {tiles.length > 0 && <ol className="ls-tiles">{tiles.map(tile => <TileView key={tile.key} tile={tile} />)}</ol>}
     <p className="ls-foot">
-      {win ? `表示・クリックと率は ${md(win.start)}〜${md(addDays(win.end, 6))} の4週${paidOnly ? '（有料の分）' : ''}${stale ? '。媒体の実績はこの週で止まっています' : ''}。` : `${lifeline.mediaLabel}の週ごとの実績がまだ記録されていません。`}
+      {win ? `閲覧（媒体で求人が表示された回数）・クリックと率は ${md(win.start)}〜${md(addDays(win.end, 6))} の4週${paidOnly ? '（有料の分）' : ''}${stale ? '。媒体の実績はこの週で止まっています' : ''}。` : `${lifeline.mediaLabel}の週ごとの実績がまだ記録されていません。`}
       {benchmark.status === 'loading' && '平均と比べる数を読み込んでいます。'}
       <button type="button" className="jc-open" onClick={() => { onOpenTrend(); }}>推移を詳しく見る ›</button>
       {latest && <button type="button" className="jc-open" onClick={() => { onOpenTrend(latest.id); }}>直近の変更の前後を見る ›</button>}
