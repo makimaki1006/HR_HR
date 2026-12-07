@@ -59,7 +59,7 @@ it('ホームの分類を求人に付け、対象外・判定できないは出�
 
 const item = (id: string, changedAt: string | null, flags: string[], recent: number | null, billing: number | null) => ({
   row: row(id, '公開中', changedAt), changedAt, flags,
-  numbers: { id, recent, previous: 0, billing, views: null, perApplication: billing !== null && recent ? Math.round(billing / recent) : null },
+  numbers: { id, recent, previous: 0, billing, views: null, clicks: null, perApplication: billing !== null && recent ? Math.round(billing / recent) : null },
 });
 const ids = (items: readonly { row: { id: string } }[]) => items.map(i => i.row.id);
 const items = [

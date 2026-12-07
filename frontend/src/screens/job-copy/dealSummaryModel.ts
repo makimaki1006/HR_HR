@@ -54,6 +54,8 @@ export interface ListingNumbers {
   perApplication: number | null;
   /** 直近4週の期間にかかる閲覧数 (媒体の週ごとの実績を日割り)。記録が無いときは null。 */
   views: number | null;
+  /** 同じ期間のクリック数 (閲覧とは別の数)。記録が無いときは null。 */
+  clicks: number | null;
 }
 
 /** [asOf の 28 日前, asOf] が直近4週、その前の 28 日が前の4週。asOf は今日。 */
@@ -83,15 +85,24 @@ export function billingInRange(entries: readonly BillingEntry[], from: string, t
 
 /** from〜toExclusive にかかった閲覧数 (期間の数を日割り)。記録が無い・かかる週の閲覧数が分からないときは null。 */
 export function viewsInRange(entries: readonly BillingEntry[], from: string, toExclusive: string): number | null {
-  // 閲覧数を持つ記録（媒体の週ごとの実績）だけを使う。課金だけの記録（CSV など）は閲覧の計算に入れない。
-  const withViews = entries.flatMap(entry => entry.impressions == null ? [] : [{ ...entry, impressions: entry.impressions }]);
-  if (!withViews.length || billingOverlaps(withViews)) return null;
+  return countInRange(entries, 'impressions', from, toExclusive);
+}
+
+/** from〜toExclusive にかかったクリック数 (閲覧と同じく日割り)。閲覧とは別の数。 */
+export function clicksInRange(entries: readonly BillingEntry[], from: string, toExclusive: string): number | null {
+  return countInRange(entries, 'clicks', from, toExclusive);
+}
+
+function countInRange(entries: readonly BillingEntry[], key: 'impressions' | 'clicks', from: string, toExclusive: string): number | null {
+  // その数を持つ記録（媒体の週ごとの実績）だけを使う。課金だけの記録（CSV など）は計算に入れない。
+  const withValue = entries.flatMap(entry => { const value = entry[key]; return value == null ? [] : [{ ...entry, value }]; });
+  if (!withValue.length || billingOverlaps(withValue)) return null;
   let total = 0; let covered = false;
-  for (const entry of withViews) {
+  for (const entry of withValue) {
     const days = overlapDays(entry.start, entry.end, from, toExclusive);
     if (days === 0) continue;
     covered = true;
-    total += entry.impressions * days / (daysBetween(entry.start, entry.end) + 1);
+    total += entry.value * days / (daysBetween(entry.start, entry.end) + 1);
   }
   return covered ? Math.round(total) : null;
 }
@@ -101,7 +112,7 @@ export function listingNumbers(listing: DealListingInput, asOf: string): Listing
   const recent = listing.byDate ? countApplications(listing.byDate, recentStart, end) : null;
   const previous = listing.byDate ? countApplications(listing.byDate, previousStart, recentStart) : null;
   const billing = listing.billingUnavailable ? null : billingInRange(listing.billing, recentStart, end);
-  return { id: listing.id, recent, previous, billing, perApplication: billing !== null && recent ? Math.round(billing / recent) : null, views: viewsInRange(listing.billing, recentStart, end) };
+  return { id: listing.id, recent, previous, billing, perApplication: billing !== null && recent ? Math.round(billing / recent) : null, views: viewsInRange(listing.billing, recentStart, end), clicks: clicksInRange(listing.billing, recentStart, end) };
 }
 
 export interface DealTotals {
@@ -123,6 +134,8 @@ export interface DealTotals {
   views: number | null;
   /** 閲覧の記録が無く、閲覧の合計に入っていない掲載中の求人の数。 */
   unknownViews: number;
+  /** 直近4週のクリック数の合計（クリックの記録がある求人の分）。閲覧とは別の数。どの求人にも記録が無ければ null。 */
+  clicks: number | null;
 }
 
 export function dealTotals(listings: readonly DealListingInput[], asOf: string, overlap: Overlap = {}): DealTotals {
@@ -153,6 +166,7 @@ export function dealTotals(listings: readonly DealListingInput[], asOf: string, 
     views: numbers.some(n => n.views !== null) ? sum(numbers.map(n => n.views)) : null,
     // 掲載を終えた求人は直近4週に掲載していないことが多いので、記録が無くても数えない。
     unknownViews: numbers.filter((n, index) => n.views === null && !listings[index]?.ended).length,
+    clicks: numbers.some(n => n.clicks !== null) ? sum(numbers.map(n => n.clicks)) : null,
   };
 }
 

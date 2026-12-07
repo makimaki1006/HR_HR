@@ -142,7 +142,7 @@ export function ListingTrend({ lifeline, events, noApplications, selectedId, onS
   const funnelTitle = funnelStale ? '実績がある最後の4週の流れ' : '直近4週の流れ';
   return <div className="lt-trend">
     {lifeline.hasPerformance && <section className="lt-funnel-wrap" aria-label={funnelTitle}>
-      <div className="lt-head"><h2>{funnelTitle}<small>表示から応募まで{paidOnly ? '・有料の分' : ''}</small></h2>
+      <div className="lt-head"><h2>{funnelTitle}<small>閲覧（媒体の表示回数）から応募まで{paidOnly ? '・有料の分' : ''}</small></h2>
         {split && <ChoiceSwitch label="数える範囲" value={activeView} onChange={setView} options={[{ key: 'total', label: '合計' }, { key: 'sponsored', label: '有料' }, { key: 'organic', label: '無料' }]} />}</div>
       <PerformanceFunnel window={funnel} scope={scope} stale={funnelStale} />
       {lifeline.unreadableWeeks > 0 && <p className="lo-note">読めなかった週が{String(lifeline.unreadableWeeks)}週分あります（期間の日付が読めないため使っていません）。</p>}

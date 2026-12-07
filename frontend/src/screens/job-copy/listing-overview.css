@@ -335,7 +335,7 @@ dialog.lo-drawer::backdrop { background: rgb(15 23 42 / 35%); }
 .jc-detail .jc-band { min-height: 0; }
 @media (max-width: 800px) { .lo-tabs, .ds-main > .ab-tabs { top: 0; } }
 
-/* 2026-12-04 推移タブ: 直近4週の流れ（表示→クリック→応募開始→応募） */
+/* 2026-12-04 推移タブ: 直近4週の流れ（閲覧→クリック→応募開始→応募） */
 .lt-head small { margin-left: 10px; font-size: 12px; font-weight: 400; color: var(--jc-muted); }
 .lt-funnel-wrap { margin-bottom: 8px; }
 .lt-funnel-range { margin: 4px 0 8px; font-size: 12px; color: var(--jc-muted); }
