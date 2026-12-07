@@ -138,7 +138,7 @@ export function ListingTrend({ lifeline, events, noApplications, selectedId, onS
 
   // 媒体の実績が止まっている（掲載終了など）ときは「直近4週」と言わず、実績がある最後の4週と書く。
   const funnel = lifeline.hasPerformance ? funnelWindow(weeks, activeView) : null;
-  const funnelStale = funnel !== null && addDays(funnel.end, 6) < addDays(todayJst(), -7);
+  const funnelStale = funnel !== null && addDays(funnel.end, 6) < addDays(todayJst(), -14);
   const funnelTitle = funnelStale ? '実績がある最後の4週の流れ' : '直近4週の流れ';
   return <div className="lt-trend">
     {lifeline.hasPerformance && <section className="lt-funnel-wrap" aria-label={funnelTitle}>

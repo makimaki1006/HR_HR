@@ -23,6 +23,7 @@ import type { BillingEntry } from './timelineModel';
 import { daysBetween, todayJst } from './timelineModel';
 import { ListingTaskPanels } from './ListingTasks';
 import { ListingTrend } from './ListingTrend';
+import { ListingSummary } from './ListingSummary';
 import type { ListingTaskOptions } from './ListingTasks';
 import { BILLING_EVENT_MIN_PCT, MARKET_CAUTION_PCT } from './listingEventsModel';
 import './listing-overview.css';
@@ -127,8 +128,9 @@ export function ListingReasons({ job }: { job: JobCopyRecord }) {
   return <section className="lo-card" aria-labelledby="lo-reasons-title" data-testid="listing-reasons"><div className="lo-head"><h2 id="lo-reasons-title">応募理由（ヒアリング内容）</h2></div>{body}</section>;
 }
 
-export type ListingPane = 'content' | 'trend' | 'applicants' | 'market';
-const PANES: { key: ListingPane; label: string }[] = [{ key: 'content', label: '求人の内容' }, { key: 'trend', label: '推移' }, { key: 'applicants', label: '応募者' }, { key: 'market', label: '市場' }];
+export type ListingPane = 'summary' | 'content' | 'trend' | 'applicants' | 'market';
+/** 最初はまとめ。求人の文面は確かめたいときに開く（最後）。 */
+const PANES: { key: ListingPane; label: string }[] = [{ key: 'summary', label: 'まとめ' }, { key: 'trend', label: '推移' }, { key: 'applicants', label: '応募者' }, { key: 'market', label: '市場' }, { key: 'content', label: '求人の内容' }];
 
 function ApplicationDetails({ job, row, hearing, loading, onShowHearing }: { job: JobCopyRecord; row: ApplicationRow; hearing: Hearing | null; loading: boolean; onShowHearing: (applicant: string) => void }) {
   const collection = job.applicantReasons;
@@ -194,6 +196,8 @@ export function listingDays(start: string | null, end: string | null, today: str
   const md = (date: string) => date.slice(0, 10).replace(/-/g, '/');
   // 掲載終了なのに終了日が分からないときは、日数を出さずに終了だけ伝える。
   if (ended && !end) return { days: null, text: `${md(start)}〜（掲載終了・終了日の記録なし）` };
+  // 今日より後の終了日は予定日なので、まだ掲載中として数える。
+  if (end && end.slice(0, 10) > today) end = null;
   const last = end ?? today;
   if (last < start) return null;
   return { days: daysBetween(start, last) + 1, text: end ? `${md(start)}〜${md(end)}（掲載終了）` : `${md(start)}〜 掲載中` };
@@ -203,14 +207,15 @@ export function listingDays(start: string | null, end: string | null, today: str
  * 見出しの掲載終了日。HubSpot の掲載終了日が空でも、状況の履歴で最後の動きが「掲載を終了」ならその日。
  * 最後の動きが開始・復活なら null（掲載中）。
  */
-export function endedOnFromEvents(endedOn: string | null, events: readonly ListingEvent[]): string | null {
-  if (endedOn) return endedOn;
+export function endedOnFromEvents(endedOn: string | null, events: readonly ListingEvent[], today: string = todayJst()): string | null {
+  // HubSpot の終了日が今日より後なのは予定日（公開終了日時）で、まだ終わっていない。終了日として使わない。
+  if (endedOn && endedOn.slice(0, 10) <= today) return endedOn;
   const lastMove = events.filter(event => event.kind === 'start' || event.kind === 'end' || event.kind === 'revive').reduce<ListingEvent | null>((latest, event) => latest === null || event.date >= latest.date ? event : latest, null);
   return lastMove?.kind === 'end' ? lastMove.date.slice(0, 10) : null;
 }
 
 export function ListingOverview({ job, events, billing, market, selectedId, onSelect, onCompare, onOpenDrawer, tasks, marketSlot, contentSlot, pane: paneProp, onPaneChange }: Props) {
-  const [ownPane, setOwnPane] = useState<ListingPane>('content');
+  const [ownPane, setOwnPane] = useState<ListingPane>('summary');
   const pane = paneProp ?? ownPane;
   const hearing = usePhoneHearing(job);
   const asOf = applicationsCutoffDate(job);
@@ -283,6 +288,7 @@ export function ListingOverview({ job, events, billing, market, selectedId, onSe
         onClick={() => { move(item.key); }}>{item.label}{item.key === 'applicants' && applicantTotal > 0 && <small>{applicantTotal}</small>}</button>)}
     </div>
     <section className="lo-panel" role="tabpanel" id={`lo-panel-${pane}`} aria-labelledby={`lo-tab-${pane}`}>
+      {pane === 'summary' && <ListingSummary job={job} events={events} lifeline={lifeline} benchTarget={benchTarget} onOpenTrend={eventId => { if (eventId) onSelect(eventId); move('trend'); }} />}
       {pane === 'content' && contentSlot}
       {pane === 'trend' && (events.length > 0 ? <ListingTrend lifeline={lifeline} events={events} noApplications={job.overallApplications ? null : noApplicationDatesText(job)} selectedId={selected?.id ?? null} onSelect={onSelect} detail={detail} ruleNote={<EventRules />} benchTarget={benchTarget} /> : <><h2>出来事</h2><p className="lo-note" role="status">掲載の開始や変更の記録がないため、出来事は出せません。</p></>)}
       {pane === 'applicants' && <>

@@ -189,7 +189,7 @@ function CopyDetail({ job, records, comparisonSource, popupNavigation, onAdd, on
   const [selected, setSelected] = useState(current?.id ?? '');
   const [editing, setEditing] = useState<CopyVersion | null>(null);
   // 「この求人でやること」で開いている札（求人ごと）。
-  const [pane, setPane] = useState<ListingPane>('content');
+  const [pane, setPane] = useState<ListingPane>('summary');
   const [taskState, setTaskState] = useState<{ jobId: string; task: ListingTask | null }>({ jobId: job.id, task: null });
   const task = taskState.jobId === job.id ? taskState.task : null;
   const setTask = (next: ListingTask | null) => { setTaskState({ jobId: job.id, task: next }); };
