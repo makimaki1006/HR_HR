@@ -174,7 +174,7 @@ export function HubSpotListingsPanel({ onOpen, onVisibleRows, active = true, onL
       {page.refreshing && <p role="status">{formatDateTimeJst(page.index_built_at, '日時不明')}時点の一覧を表示しています。最新の一覧を読み込み中です</p>}
       {page.refresh_failed && <p role="status">一覧を更新できませんでした。表示している時点の一覧を利用しています。</p>}
       <div className="jc-list-scroll" aria-label="HubSpotの求人一覧">{rows.map(row => <button type="button" className="jc-job jc-hubspot-job" key={row.id} aria-pressed={row.id === selected} aria-label={`${row.title ?? '求人'}の本文を見る`} onClick={() => { void openId(row.id, row); }}>
-        <strong>{row.title ?? '求人名なし'}</strong><span className="jc-job-company"><span className="jc-publication">{publicationLabel(row.publication_status)}</span><span>案：{row.draft_status ? draftStateLabel(row.draft_status) : '案なし・確認状態は不明'}</span></span>
+        <strong>{row.title ?? '求人名なし'}</strong><span className="jc-job-company"><span className="jc-publication">{publicationLabel(row.publication_status)}</span>{row.draft_status && <span>案：{draftStateLabel(row.draft_status)}</span>}</span>
         <span className="jc-job-location" title={`${row.prefecture ?? '不明'}${row.municipality ?? ''} · ${mediaLabel(row.media)} · ${row.category ?? '職種不明'}`}>{row.prefecture ?? '不明'}{row.municipality ?? ''} · {mediaLabel(row.media)} · {row.category ?? '職種不明'}</span>
         <span className="jc-job-bottom"><small title="同じ人がもう一度応募した分も含む件数です。求人を開くと、同じ人の2件目以降を除いた件数を出します。">応募の記録 {row.application_count === null ? '不明' : `${String(row.application_count)}件`}</small></span>
         <span className="jc-visually-hidden">媒体の一覧で最後に確認した日：{formatDateTimeJst(row.last_csv_detected_at, '不明')}</span>

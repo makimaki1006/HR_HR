@@ -263,9 +263,9 @@ test("顧客の値と図・採用単価の並び・4メニューの担当引き�
     ).toHaveValue("架空の担当B");
     await expect(page).toHaveURL(/owner=22/);
     if (label === "法人管理") {
-      await expect(page.getByText("条件に合う顧客がありません")).toBeVisible();
-      await expect(page.getByRole("region", { name: "顧客の数字" })).toHaveCount(0);
-      await expect(page.getByRole("table", { name: "MTGの履歴" })).toHaveCount(0);
+      // メニューで移ると、前の法人管理の絞り込み（事業所が少ない）は消え、担当の顧客がそのまま出る。
+      expect(new URL(page.url()).searchParams.has("houjin_sites_max")).toBe(false);
+      await expect(page.getByRole("region", { name: "顧客の数字" })).toContainText("架空の顧客わかば");
     } else
       await expect(
         page.getByText("該当する案件はありません。").first(),
@@ -276,8 +276,6 @@ test("顧客の値と図・採用単価の並び・4メニューの担当引き�
   await expect(
     page.getByRole("combobox", { name: "担当者", exact: true }),
   ).toHaveValue("架空の担当B");
-  await expect(page.getByText("条件に合う顧客がありません")).toBeVisible();
-  await page.getByRole("button", { name: "条件を戻す", exact: true }).click();
   await expect(page.getByRole("region", { name: "顧客の数字" })).toContainText("架空の顧客わかば");
   await page.goto("/app/job-copy?view=houjin&owner=11&owner_field=consultant&houjin=sample-a&houjin_site=east");
   await page.getByRole("textbox", { name: "顧客の検索" }).fill("わかば");

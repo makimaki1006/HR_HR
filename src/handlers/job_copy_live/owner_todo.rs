@@ -271,6 +271,28 @@ async fn view_inner(service: &JobReadService, include_facts: bool) -> View {
         facts_stale,
     }
 }
+/// 画面が開かれない時間（夜など）も、やること・案件一覧の集計を作り直しておく。
+/// 集計は画面の要求のときだけ作り直していたため、朝いちばんに開いた人に何時間も前の集計が出ていた。
+/// 30 分おきに取引を読み直し、読み終わってから求人・応募の集計（60 分の期限）を確かめる。
+pub(super) fn start_keep_fresh(service: &std::sync::Arc<JobReadService>) {
+    let service = service.clone();
+    tokio::spawn(async move {
+        // 起動直後の重い処理（索引の作成など）と重ならないよう、少し待ってから始める。
+        tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+        loop {
+            let _ = work_view(&service).await;
+            // 取引の読み直しが終わるまで待つ（読み直し中は求人・応募の集計を始めないため）。
+            for _ in 0..40 {
+                if !service.owner_todo.state.lock().await.refreshing {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            let _ = work_view(&service).await;
+            tokio::time::sleep(Duration::from_secs(30 * 60)).await;
+        }
+    });
+}
 /// 求人・応募は別の単一実行枠で更新する。取引の5分更新を待たせない。
 fn refresh_facts_on_request(service: &JobReadService, state: &mut CacheState) {
     if state.refreshing
@@ -603,7 +625,19 @@ impl Snapshot {
                     json!(a.actionnaiyou.as_deref().and_then(|v| self.labels.get(v)));
                 signals.push(signal);
             }
-            if let Some(due) = a.actionyotei.as_deref().and_then(date) {
+            // 満了から 8 週を過ぎた案件の予定は、やること（期限切れ・今日・7日以内など）に入れない。
+            // ステージが直っていない終わった案件が、何百日も前の予定で期限切れを埋めていたため。
+            let long_expired = a
+                .contract_expiration_date
+                .as_deref()
+                .and_then(date)
+                .is_some_and(|end| (today - end).num_days() >= 56);
+            if let Some(due) = a
+                .actionyotei
+                .as_deref()
+                .and_then(date)
+                .filter(|_| !long_expired)
+            {
                 let key = bucket(today, due);
                 actions.get_mut(key).unwrap().push(row(
                     due,

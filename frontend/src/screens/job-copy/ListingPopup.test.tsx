@@ -103,6 +103,7 @@ it('opens the selected timeline version from the detail heading, initially the l
   window.history.replaceState(null, '', '/app/job-copy?demo=1');
   localStorage.setItem('hrhr-job-copy-sidebar-pinned', 'true');
   render(<JobCopyScreen />);
+  fireEvent.click(screen.getByRole('tab', { name: '求人の内容' }));
   const opener = screen.getByRole('button', { name: '本文をすべて見る' });
   opener.focus(); fireEvent.click(opener);
   expect(screen.getByRole('dialog').textContent).toContain(jobs[0]?.versions[2]?.body);
@@ -167,6 +168,7 @@ it.each(['list-first', 'detail-first'])('shows zero applications from a direct l
   await waitFor(() => { expect(api.mock.calls.some(call => String(call[0]).includes('/listings?'))).toBe(true); });
   if (order === 'list-first') await act(async () => { resolveList(listResult); await listResponse; });
   await act(async () => { resolveDetail(detailResult); await detailResponse; });
+  fireEvent.click(await screen.findByRole('tab', { name: '求人の内容' }));
   fireEvent.click(await screen.findByRole('button', { name: '本文をすべて見る' }));
   const applications = () => screen.getByRole('dialog', { name: listing.title }).querySelector('.jc-listing-popup-summary')?.textContent;
   if (order === 'detail-first') {
@@ -186,6 +188,7 @@ it.each([0, 7, null])('uses the detail count %s for a direct link outside the fi
   fireEvent.click(await screen.findByRole('button', { name: '求人を探す' }));
   await screen.findByRole('button', { name: '架空求人2の本文を見る' });
   expect(screen.queryByRole('button', { name: `${listing.title}の本文を見る` })).toBeNull();
+  fireEvent.click(await screen.findByRole('tab', { name: '求人の内容' }));
   fireEvent.click(await screen.findByRole('button', { name: '本文をすべて見る' }));
   expect(screen.getByRole('dialog', { name: listing.title }).querySelector('.jc-listing-popup-summary')?.textContent).toContain(`応募数${count === null ? '不明' : `${String(count)}件`}`);
 });
@@ -208,6 +211,7 @@ it.each([0, 7, null])('refreshes only the acquired count %s after a cold index i
   render(<JobCopyScreen />);
   fireEvent.click(await screen.findByRole('button', { name: '求人を探す' }));
   await screen.findByText('求人の一覧を準備しています');
+  fireEvent.click(await screen.findByRole('tab', { name: '求人の内容' }));
   const opener = await screen.findByRole('button', { name: '本文をすべて見る' });
   fireEvent.click(opener);
   const dialog = screen.getByRole('dialog', { name: listing.title });

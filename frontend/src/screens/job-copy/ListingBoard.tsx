@@ -82,7 +82,7 @@ export function ListingBoard() {
     {page?.status === 'preparing' && <p role="status">求人の一覧を準備しています。しばらくお待ちください。</p>}
     <section className="ob-table-wrap" aria-label="求人の一覧" aria-busy={busy}>
       <table className="ob-table lb-table">
-        <thead><tr><th scope="col" className="lb-title">求人 ／ 顧客</th><th scope="col">媒体</th><th scope="col">状況</th><th scope="col">勤務地</th><th scope="col" className="ob-num">応募（HubSpot）</th><th scope="col" className="ob-num">媒体の応募（直近 4 週）</th><th scope="col">比べる職種</th><th scope="col">求人の案</th></tr></thead>
+        <thead><tr><th scope="col" className="lb-title">求人 ／ 顧客</th><th scope="col">媒体</th><th scope="col">状況</th><th scope="col">勤務地</th><th scope="col" className="ob-num">応募（HubSpot）</th><th scope="col" className="ob-num">媒体の応募（実績の最新 4 週）</th><th scope="col">比べる職種</th><th scope="col">求人の案</th></tr></thead>
         <tbody>
           {rows.map(row => {
             const recent = row.recent_performance;
@@ -103,6 +103,6 @@ export function ListingBoard() {
       </table>
     </section>
     <PageNav className="ob-paging" label="求人のページ送り" size={PAGE} hasPrev={!busy && offset > 0} hasNext={!busy && page?.status === 'ready' && page.next_offset !== null} onPrev={() => { setOffset(Math.max(0, offset - PAGE)); }} onNext={() => { if (page?.status === 'ready' && page.next_offset !== null) setOffset(page.next_offset); }}>{page?.status === 'ready' ? total ? `${String(offset + 1)}〜${String(offset + rows.length)} 件目 ／ ${String(total)} 件` : '0 件' : ''}</PageNav>
-    <p className="ob-note">応募（HubSpot）は、求人に記録された応募の全期間の件数です。媒体の応募は HRハッカー（Indeed）・AirWork の週ごとの実績で、参考に出しています。並びは掲載中の求人を先に、媒体の直近 4 週の応募が多い順です。</p>
+    <p className="ob-note">応募（HubSpot）は、求人に記録された応募の全期間の件数です。媒体の応募は HRハッカー（Indeed）・AirWork の週ごとの実績で、参考に出しています。並びは掲載中の求人を先に、媒体の実績の最新 4 週の応募が多い順です。掲載が終わった求人は、実績が止まった時点の 4 週（括弧の期間）です。</p>
   </div>;
 }

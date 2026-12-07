@@ -78,7 +78,7 @@ import { ListingParents } from './ListingParents';
 import { CompetitorHistory } from './CompetitorHistory';
 import { ListingAnalysisLink, ListingTaskButtons } from './ListingTasks';
 import type { ListingTask, ListingTaskOptions } from './ListingTasks';
-import { ListingOverview, useListingMarket } from './ListingOverview';
+import { ListingOverview, endedOnFromEvents, useListingMarket } from './ListingOverview';
 import type { ListingDrawerKind, ListingPane } from './ListingOverview';
 import { ListingDrawer } from './ListingDrawer';
 import { buildListingEvents, eventCounts, listingPeriodOf, md } from './listingEventsModel';
@@ -189,7 +189,7 @@ function CopyDetail({ job, records, comparisonSource, popupNavigation, onAdd, on
   const [selected, setSelected] = useState(current?.id ?? '');
   const [editing, setEditing] = useState<CopyVersion | null>(null);
   // 「この求人でやること」で開いている札（求人ごと）。
-  const [pane, setPane] = useState<ListingPane>('content');
+  const [pane, setPane] = useState<ListingPane>('summary');
   const [taskState, setTaskState] = useState<{ jobId: string; task: ListingTask | null }>({ jobId: job.id, task: null });
   const task = taskState.jobId === job.id ? taskState.task : null;
   const setTask = (next: ListingTask | null) => { setTaskState({ jobId: job.id, task: next }); };
@@ -283,7 +283,7 @@ function CopyDetail({ job, records, comparisonSource, popupNavigation, onAdd, on
     onAnalysis: () => { openFeatureFromContent(jobFeatureMenu.some(feature => feature.id === tab) ? tab : 'body'); },
   };
   return <article ref={detailElement} className="jc-detail" id="job-details" tabIndex={-1}>
-    <DetailBand job={job} billing={realBillingEntries} listingStart={listingPeriod.start} listingEnd={listingPeriod.end} actions={<ListingTaskButtons options={tasks} />} lastAction={<ListingAnalysisLink options={tasks} />} latestEvent={latestChange} onOpenLatest={() => { if (latestChange) { setSelectedEventId(latestChange.id); setPane('trend'); } }} version={versionInfo}
+    <DetailBand job={job} billing={realBillingEntries} listingStart={job.listingStartedOn ?? listingPeriod.start} listingEnd={endedOnFromEvents(job.listingEndedOn ?? null, listingEvents)} actions={<ListingTaskButtons options={tasks} />} lastAction={<ListingAnalysisLink options={tasks} />} latestEvent={latestChange} onOpenLatest={() => { if (latestChange) { setSelectedEventId(latestChange.id); setPane('trend'); } }} version={versionInfo}
       reportHref={job.dataSource === 'hubspot' && job.hubspotId && /^\d+$/.test(job.hubspotId) ? reportUrl({ scope: 'listing', id: job.hubspotId }) : null} bodyState={statusLabels[changeStatus(job)]} />
     <FullTextCompareDialog record={job} open={bandCompareOpen} onClose={() => { setBandCompareOpen(false); }} />
     <FullTextCompareDialog record={job} open={eventCompare !== null} onClose={() => { setEventCompare(null); }} initialLeft={eventCompare?.left} initialRight={eventCompare?.right} />

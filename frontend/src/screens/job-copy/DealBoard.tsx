@@ -146,6 +146,8 @@ export function DealBoard() {
   const applications = summarizeApplications(filtered);
   const selected = ready?.rows.find(row => row.id === query.get('risk_deal'));
   const preparing = ready?.applications_status === 'preparing';
+  // 集計中、またはすべての案件の応募が分からないときだけ合計を伏せる。一部だけ分からないときは分かる分を出して件数を添える。
+  const summaryHidden = applications.missing > 0 && (preparing || applications.missing >= filtered.length - applications.outOfScope);
   const summaryPending = preparing ? '集計中' : '不明';
   const pages = pageCount(rows.length, PAGE_SIZE);
   const requested = query.get('deals_page') ?? '1';
@@ -186,9 +188,10 @@ export function DealBoard() {
       {firstOnly && <><div className="db-reason-filters db-launch-summary" role="group" aria-label="初回案件の応募で絞る"><button type="button" aria-pressed={!launchGroup} onClick={() => { change({ deals_launch: null }); }}>初回案件 <strong>{marked.length}件</strong>：</button>{launchGroups.map(([key, label]) => <button type="button" key={key} aria-pressed={launchGroup === key} onClick={() => { change({ deals_launch: launchGroup === key ? null : key }); }}>{label} <strong>{marked.filter(row => row.launch.status === key).length}</strong></button>)}</div><p className="jh-note">応募は契約開始日から今日まで（日本時間）。約60分ごとに更新します。棒は開始日から7日ごと・最初の8週で、始まっていない週は表示しません。応募日も作成日も分からないときは「不明」と出します（0件とは数えません）。</p></>}
       <section className="db-application-summary" aria-label="絞り込み中の応募数">
         <h2>応募のまとめ</h2>
-        <p>直近4週 <strong>{applications.missing ? summaryPending : `${String(applications.recent)}件`}</strong> ／ 前の4週 <strong>{applications.missing ? summaryPending : `${String(applications.previous)}件`}</strong> ／ 差 <strong>{applications.missing ? summaryPending : applicationChange(applications.change)}</strong></p>
+        {filtered.length === 0 ? <p>対象の案件がありません。</p>
+          : <p>直近4週 <strong>{summaryHidden ? summaryPending : `${String(applications.recent)}件`}</strong> ／ 前の4週 <strong>{summaryHidden ? summaryPending : `${String(applications.previous)}件`}</strong> ／ 差 <strong>{summaryHidden ? summaryPending : applicationChange(applications.change)}</strong></p>}
         {(() => { const left = [applications.unknown > 0 ? `日付不明の応募 ${String(applications.unknown)}件` : '', applications.outOfScope > 0 ? `満了から8週を過ぎた終了済みの案件 ${String(applications.outOfScope)}件` : ''].filter(text => text !== ''); return left.length > 0 && <p className="jh-note">含めていないもの：{left.join('・')}</p>; })()}
-        {applications.missing > 0 && !preparing && <p className="jh-note">応募数が分からない案件が {String(applications.missing)} 件あるため、合計は出していません。</p>}
+        {applications.missing > 0 && !summaryHidden && <p className="jh-note">新しく加わった案件など {String(applications.missing)} 件は、次の集計（約60分ごと）まで応募を数えていません。合計はそれ以外の案件の分です。</p>}
       </section>
       <div className="db-list-meta"><p aria-live="polite">{rows.length}件・{page} / {pages}ページ</p><p className="jh-note">並び: {sort === 'priority' ? firstOnly ? '目安より少ない → 開始から日数の長い順' : 'タグが多い順' : `${dealSorts.find(([key]) => key === sort)?.[1] ?? ''}の${descending ? '多い・新しい順' : '少ない・古い順'}`} {sort !== 'priority' && <button type="button" className="jh-link" onClick={() => { change({ deals_sort: null, deals_direction: null }); }}>標準の並びに戻す</button>}</p></div>
       <div className={`db-scroll-frame${moreRight ? ' db-more-right' : ''}`}><div className="db-board-scroll" ref={scrollRef} onScroll={checkScroll} tabIndex={0} role="region" aria-label="案件一覧（横スクロール）"><table className={`db-table${firstOnly ? ' db-launch-table' : ''}`}><thead><tr>{(firstOnly || zeroOnly ? columns.slice(0, 1) : columns).map(([key, label], index) => <Fragment key={key}><SortHeader label={label} active={sort === key} descending={descending} onSort={() => { changeSort(key); }} />{!firstOnly && !zeroOnly && index === 0 && <th scope="col">契約回数</th>}{!firstOnly && !zeroOnly && index === 2 && <th scope="col">契約期間・経過日数</th>}</Fragment>)}{zeroOnly && ['担当', '契約期間', 'ステージ', '求人票の数', 'HubSpot'].map(label => <th scope="col" key={label}>{label}</th>)}{firstOnly && ['担当', '契約開始日', '開始からの応募数', '目安との比較', '最初の応募', '週ごとの応募', '掲載中の求人数'].map(label => <th scope="col" key={label}>{label}</th>)}<th scope="col" className="db-toggle-column">詳しい数字・詳細</th></tr></thead><tbody>

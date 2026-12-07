@@ -3,7 +3,7 @@ import type { ReactNode } from 'react';
 import type { EChartsCoreOption } from 'echarts/core';
 import { EChart } from '../../components/EChart';
 import { ChoiceSwitch } from './StatusSwitch';
-import { addDays } from './timelineModel';
+import { addDays, axisDates, todayJst } from './timelineModel';
 import { md } from './listingEventsModel';
 import type { ListingEvent } from './listingEventsModel';
 import type { Lifeline, LifelineWeek } from './lifelineModel';
@@ -90,7 +90,7 @@ export function ListingTrend({ lifeline, events, noApplications, selectedId, onS
     aria: { enabled: true, description: `応募の累計。いまは${String(cumulative.at(-1) ?? 0)}件` },
     grid: { left: 40, right: 104, top: 28, bottom: 24 },
     tooltip: { trigger: 'axis', confine: true, valueFormatter: (value: unknown) => `${String(value)}件` },
-    xAxis: { type: 'category', data: cumulativeLabels.map(md), axisLabel: { fontSize: 11 } },
+    xAxis: { type: 'category', data: axisDates(cumulativeLabels, md), axisLabel: { fontSize: 11 } },
     yAxis: { type: 'value', minInterval: 1, min: 0 },
     series: [...benchmarkSeries(bench, '', cumulative), {
       type: 'line', name: '応募の累計', z: 3, data: cumulative, symbolSize: 6, lineStyle: { width: 3, color: LINE }, itemStyle: { color: LINE },
@@ -104,7 +104,7 @@ export function ListingTrend({ lifeline, events, noApplications, selectedId, onS
     aria: { enabled: true, description: '週ごとの応募件数' },
     grid: { left: 36, right: 8, top: 24, bottom: 24 },
     tooltip: { trigger: 'axis', confine: true, axisPointer: { type: 'shadow' }, valueFormatter: (value: unknown) => `${String(value)}件` },
-    xAxis: { type: 'category', data: recent.map(week => md(week.start)), axisLabel: { fontSize: 11 } },
+    xAxis: { type: 'category', data: axisDates(recent.map(week => week.start), md), axisLabel: { fontSize: 11 } },
     yAxis: { type: 'value', minInterval: 1, min: 0, max: Math.max(5, maxWeek + 2) },
     series: [{
       type: 'bar', name: '応募', data: recent.map(week => week.hubspotApplications ?? 0), barWidth: '55%', itemStyle: { color: BAR },
@@ -136,17 +136,21 @@ export function ListingTrend({ lifeline, events, noApplications, selectedId, onS
   const lastEnd = addDays(weeks.at(-1)?.start ?? firstStart, 6);
   const outside = events.filter(event => event.kind !== 'application' && (event.date < firstStart || event.date > lastEnd));
 
+  // 媒体の実績が止まっている（掲載終了など）ときは「直近4週」と言わず、実績がある最後の4週と書く。
+  const funnel = lifeline.hasPerformance ? funnelWindow(weeks, activeView) : null;
+  const funnelStale = funnel !== null && addDays(funnel.end, 6) < addDays(todayJst(), -14);
+  const funnelTitle = funnelStale ? '実績がある最後の4週の流れ' : '直近4週の流れ';
   return <div className="lt-trend">
-    {lifeline.hasPerformance && <section className="lt-funnel-wrap" aria-label="直近4週の流れ">
-      <div className="lt-head"><h2>直近4週の流れ<small>表示から応募まで{paidOnly ? '・有料の分' : ''}</small></h2>
+    {lifeline.hasPerformance && <section className="lt-funnel-wrap" aria-label={funnelTitle}>
+      <div className="lt-head"><h2>{funnelTitle}<small>表示から応募まで{paidOnly ? '・有料の分' : ''}</small></h2>
         {split && <ChoiceSwitch label="数える範囲" value={activeView} onChange={setView} options={[{ key: 'total', label: '合計' }, { key: 'sponsored', label: '有料' }, { key: 'organic', label: '無料' }]} />}</div>
-      <PerformanceFunnel window={funnelWindow(weeks, activeView)} scope={scope} />
+      <PerformanceFunnel window={funnel} scope={scope} stale={funnelStale} />
       {lifeline.unreadableWeeks > 0 && <p className="lo-note">読めなかった週が{String(lifeline.unreadableWeeks)}週分あります（期間の日付が読めないため使っていません）。</p>}
     </section>}
     <div className="lt-head lt-head-week"><h2>週ごとの応募{mode === 'table' && <small>{scope}を表示中</small>}</h2>
       <ChoiceSwitch label="グラフの見かた" value={mode} onChange={setMode} options={[{ key: 'cumulative', label: '累計' }, { key: 'weekly', label: '週ごと' }, { key: 'table', label: '表' }]} /></div>
     {!hasCounts ? <p className="lo-note" role="status">{noApplications ?? '応募日別の件数を取得できませんでした。'}</p>
-      : mode === 'cumulative' ? <><EChart option={cumulativeOption} testId="lt-applications" height={260} renderer="svg" /><p className="lo-note">{periods ? `掲載開始 ${md(periods.starts[0] ?? '')} から 7 日ごとの累計です。` : `掲載開始（${md(weeks[0]?.start ?? '')} の週）からの累計です。`}{periods && periods.before > 0 ? `掲載開始より前の応募 ${String(periods.before)}件を最初の点に含めています。` : ''}{periods && periods.after > 0 ? `掲載終了より後の応募 ${String(periods.after)}件も含めています。` : ''}</p><BenchmarkLegend state={benchmark} lines={bench} scaleText="求人" className="lo-note wb-note" />{bench && <p className="lo-note wb-note">比べる線は、同じ経過週（掲載開始から 7 日ごと）の求人 1 件あたりの累計応募の平均です{periods && periods.before > 0 ? '（比べる線には、掲載開始より前の応募は入っていません）' : ''}。平均は、グラフの週数まで通して記録のある求人だけで出しています。そろう数が{String(benchmark.status === 'ready' ? benchmark.data.min_n : 5)}件に満たない所から先は線を出していません。</p>}{eventNote}{benchmark.status === 'ready' && <ExpectedBlock view={expected} labels={weeks.map(week => md(week.start))} noun="求人" testId="lt-expected" className="wb-expected" total={cumulative.at(-1) ?? 0} />}</>
+      : mode === 'cumulative' ? <><EChart option={cumulativeOption} testId="lt-applications" height={260} renderer="svg" /><p className="lo-note">{periods ? `掲載開始 ${md(periods.starts[0] ?? '')} から 7 日ごとの累計です。` : `掲載開始（${md(weeks[0]?.start ?? '')} の週）からの累計です。`}{periods && periods.before > 0 ? `掲載開始より前の応募 ${String(periods.before)}件を最初の点に含めています。` : ''}{periods && periods.after > 0 ? `掲載終了より後の応募 ${String(periods.after)}件も含めています。` : ''}</p><BenchmarkLegend state={benchmark} lines={bench} scaleText="求人" className="lo-note wb-note" />{bench && <p className="lo-note wb-note">比べる線は、同じ経過週（掲載開始から 7 日ごと）の求人 1 件あたりの累計応募の平均です{periods && periods.before > 0 ? '（比べる線には、掲載開始より前の応募は入っていません）' : ''}。平均は、グラフの週数まで通して記録のある求人だけで出しています。そろう数が{String(benchmark.status === 'ready' ? benchmark.data.min_n : 5)}件に満たない所から先は線を出していません。</p>}{eventNote}{benchmark.status === 'ready' && <ExpectedBlock view={expected} labels={axisDates(weeks.map(week => week.start), md)} noun="求人" testId="lt-expected" className="wb-expected" total={cumulative.at(-1) ?? 0} />}</>
       : mode === 'weekly' ? <><EChart option={weeklyOption} testId="lt-applications" height={260} renderer="svg" /><p className="lo-note">直近{String(recent.length)}週の応募です。</p>{eventNote}</>
       : <>{split && <p className="lo-note">HubSpot の応募は有料・無料に分けられません。</p>}<div className="lt-heat-scroll"><table className="lt-heat" aria-label="週ごとの応募・閲覧・クリック・課金">
         <thead><tr><th scope="col"><span className="jc-visually-hidden">項目</span></th>{recent.map(week => <th key={week.start} scope="col">{md(week.start)}</th>)}</tr></thead>

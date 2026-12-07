@@ -73,10 +73,12 @@ export function ConsultantMenu({ children, inlineHeader = false, onNavigate }: {
     apply();
     return () => { observer.disconnect(); host.style.removeProperty('--cm-menu-h'); };
   }, []);
-  const goHome = (fixed: boolean) => { updateJobCopyQuery({ view: null, company: null, deal: null, listing: null, job: null, risk_deal: null, report: null, from: null, source: fixed ? 'fixed' : null, data: null, demo: null }); onNavigate?.(); };
+  // 画面ごとの条件（サマリーの開いたカード、法人管理の検索・並び、案件一覧の絞り込みなど）は、メニューで移るときに消す。
+  const viewParams = () => Object.fromEntries([...query.keys()].filter(key => key === 'card' || key === 'risk_all' || key.startsWith('houjin') || key.startsWith('deals_')).map(key => [key, null]));
+  const goHome = (fixed: boolean) => { updateJobCopyQuery({ ...viewParams(), view: null, company: null, deal: null, listing: null, job: null, risk_deal: null, report: null, from: null, source: fixed ? 'fixed' : null, data: null, demo: null }); onNavigate?.(); };
   const owner = nativeOwner ? <div ref={setOwnerTarget} className="cm-owner" /> : dealOnly ? <DisabledOwnerFilter reason="案件で絞っている間は担当で絞りません" /> : <ConsultantScopeFilter />;
   const menu = <OwnerFilterPlacement value={undefined}><div className="cm-menu">{owner}<nav aria-label="案件管理のメニュー">
-    {MENU_ITEMS.map(([view, label]) => <button type="button" key={label} aria-current={!query.has('report') && highlighted === view ? 'page' : undefined} onClick={() => { updateJobCopyQuery({ view, company: null, deal: null, listing: null, job: null, risk_deal: null, report: null, from: null, ...(view === null ? { source: null, data: null, demo: null } : {}) }); onNavigate?.(); }}>{label}</button>)}
+    {MENU_ITEMS.map(([view, label]) => <button type="button" key={label} aria-current={!query.has('report') && highlighted === view ? 'page' : undefined} onClick={() => { updateJobCopyQuery({ ...viewParams(), view, company: null, deal: null, listing: null, job: null, risk_deal: null, report: null, from: null, ...(view === null ? { source: null, data: null, demo: null } : {}) }); onNavigate?.(); }}>{label}</button>)}
   </nav><div className="cm-right"><MoreMenu actions={moreActions} onGoHome={goHome} /></div></div></OwnerFilterPlacement>;
   return <div className="jc-app cm-shell" ref={shell}><MoreActionsProvider value={setMoreActions}><ConsultantHeaderContent value={inlineHeader ? menu : null}>{!inlineHeader && menu}<OwnerFilterPlacement value={nativeOwner ? ownerTarget : null}>{children}</OwnerFilterPlacement></ConsultantHeaderContent></MoreActionsProvider></div>;
 }

@@ -48,6 +48,7 @@ for (const viewport of [{ width: 1440, height: 742 }, { width: 1920, height: 108
   await page.goto('/app/job-copy?listing=1');
   await findListings(page);
   const panel = page.getByRole('region', { name: 'HubSpot の求人' });
+  await page.getByRole('tab', { name: '求人の内容', exact: true }).click();
   const opener = page.getByRole('button', { name: '本文をすべて見る', exact: true });
   await expect(opener).toBeVisible();
   const bounds = (await opener.boundingBox())!;
@@ -91,7 +92,7 @@ for (const viewport of [{ width: 1440, height: 742 }, { width: 1920, height: 108
   await opener.click(); await expect(dialog).toContainText('以前の本文の最後の文章です。'); await expect(dialog).not.toContainText('最後の作業では翌日の出荷予定を確認');
   await dialog.getByRole('button', { name: '求人の内容を閉じる' }).click(); await expect(opener).toBeFocused();
   await opener.click(); await page.mouse.click(20, 20); await expect(dialog).toHaveCount(0); await expect(opener).toBeFocused();
-  await panel.getByRole('button', { name: `${aw.title}の本文を見る` }).click(); await opener.click();
+  await panel.getByRole('button', { name: `${aw.title}の本文を見る` }).click(); await page.getByRole('tab', { name: '求人の内容', exact: true }).click(); await opener.click();
   const awDialog = page.getByRole('dialog', { name: aw.title });
   expect(await awDialog.locator('.jc-listing-comparison-row').first().locator('.jc-listing-popup-section').last().locator('p').textContent()).toBe(awDescription);
   await expect(awDialog.locator('.jc-listing-popup-summary')).toContainText('月給 金額は不明');
@@ -116,7 +117,7 @@ for (const viewport of [{ width: 1440, height: 742 }, { width: 1920, height: 108
     }
     await page.keyboard.press('Escape'); await expect(rowOpener).toBeFocused(); await expect(table).toBeVisible();
   }
-  await table.getByRole('button', { name: hrh.title, exact: true }).click(); await expect(opener).toBeVisible();
+  await table.getByRole('button', { name: hrh.title, exact: true }).click(); await page.getByRole('tab', { name: '求人の内容', exact: true }).click(); await expect(opener).toBeVisible();
   await opener.click(); await expect(dialog.locator('.jc-listing-popup-summary')).toContainText('0件');
   await page.keyboard.press('Escape');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -128,7 +129,8 @@ for (const viewport of [{ width: 1440, height: 742 }, { width: 1920, height: 108
   await page.locator('.jc-job').filter({ hasText: '倉庫内ピッキングスタッフ' }).click();
   expect(await page.locator('.jc-main').evaluate(element => element.scrollTop)).toBe(0);
   await page.setViewportSize(viewport);
-  const switched = (await opener.boundingBox())!;
+  // 切り替えた求人のページの上（最初に開くまとめのタブ）が見えている。
+  const switched = (await page.getByRole('tab', { name: 'まとめ', exact: true }).boundingBox())!;
   expect(switched.y).toBeGreaterThanOrEqual(0); expect(switched.y + switched.height).toBeLessThan(viewport.height);
 });
 
@@ -151,6 +153,7 @@ for (const viewport of [{ width: 1440, height: 742 }, { width: 1920, height: 108
   await expect(panel.locator('.jc-hubspot-job')).toHaveCount(50);
   await expect(panel.getByRole('button', { name: `${hrh.title}の本文を見る` })).toHaveCount(0);
   await expect(panel).toContainText('応募の記録 99件');
+  await page.getByRole('tab', { name: '求人の内容', exact: true }).click();
   await page.getByRole('button', { name: '本文をすべて見る', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: hrh.title });
   await expect(dialog.locator('.jc-listing-popup-summary')).toContainText('0件');
@@ -187,6 +190,7 @@ for (const viewport of [{ width: 1440, height: 742 }, { width: 1920, height: 108
   await findListings(page);
   const panel = page.getByRole('region', { name: 'HubSpot の求人' });
   await expect(panel.getByText('求人の一覧を準備しています', { exact: true })).toBeVisible();
+  await page.getByRole('tab', { name: '求人の内容', exact: true }).click();
   await page.getByRole('button', { name: '本文をすべて見る', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: hrh.title });
   const applications = dialog.locator('.jc-listing-popup-summary > div').filter({ has: page.locator('dt', { hasText: '応募数' }) }).locator('dd');

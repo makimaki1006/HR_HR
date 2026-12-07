@@ -43,6 +43,7 @@ for (const width of [1440, 1920]) test(`公開状況・空白だけの本文比�
   expect(new URL(page.url()).searchParams.get('status')).toBe('all');
   await expect(page.getByTestId('band-status')).toContainText('掲載中');
   await expect(page.getByTestId('band-body-state')).toHaveText('本文：前の本文と同じ');
+  await page.getByRole('tab', { name: '求人の内容', exact: true }).click();
   await page.getByRole('button', { name: '本文をすべて見る', exact: true }).click();
   const dialog = page.getByRole('dialog');
   await expect(dialog.locator('.jc-listing-popup-summary > div').filter({ has: page.locator('dt', { hasText: '公開状況' }) }).locator('dd')).toHaveText('掲載中');
@@ -69,6 +70,7 @@ for (const width of [1440, 1920]) test(`公開状況・空白だけの本文比�
   await page.keyboard.press('Escape');
   single = true;
   await page.reload();
+  await page.getByRole('tab', { name: '求人の内容', exact: true }).click();
   await page.getByRole('button', { name: '本文をすべて見る', exact: true }).click();
   await expect(dialog.locator('.jc-listing-two-columns')).toHaveCount(0);
   await expect(dialog.getByRole('button', { name: '前の本文と全文を比べる' })).toHaveCount(0);
@@ -102,6 +104,7 @@ for (const width of [1440, 1920]) test(`AirWorkの改行コードと空白だけ
       await mkdir(shots, { recursive: true });
       await page.screenshot({ path: `${shots}/06-airwork-body-summary.png` });
     }
+    await page.getByRole('tab', { name: '求人の内容', exact: true }).click();
     await page.getByRole('button', { name: '本文をすべて見る', exact: true }).click();
     const dialog = page.getByRole('dialog');
     await expect(dialog.locator('.jc-listing-change-dot, mark')).toHaveCount(0);
@@ -122,6 +125,7 @@ for (const width of [1440, 1920]) test(`AirWorkの改行コードと空白だけ
   await page.goto('/app/job-copy?listing=1');
   await findListings(page);
   await expect(page.getByTestId('band-body-state')).toHaveText('本文：前の本文から内容が変わっています');
+  await page.getByRole('tab', { name: '求人の内容', exact: true }).click();
   await page.getByRole('button', { name: '本文をすべて見る', exact: true }).click();
   const dialog = page.getByRole('dialog');
   await dialog.getByRole('button', { name: '前の本文と全文を比べる' }).click();

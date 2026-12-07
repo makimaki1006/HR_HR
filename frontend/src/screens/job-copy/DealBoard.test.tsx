@@ -112,13 +112,13 @@ it('まとめは案件をまたぐ応募を1回に数え、絞り込みに従い
   expect(summary().getByText(/直近4週/u).textContent).toBe('直近4週 1件 ／ 前の4週 1件 ／ 差 0件');
 });
 
-it('日付不明を添えて負の差を表示し、未取得の案件があればまとめを0件にしない', async () => {
+it('日付不明を添えて負の差を表示し、未取得の案件があれば分かる分の合計と件数を添える', async () => {
   stub([], [{ ...row(0), recent_applications: 1, previous_applications: 3, applications_change: -2, unknown_application_ids: ['u'] }, { ...row(1), recent_applications: null, recent_application_ids: null, previous_applications: null, previous_application_ids: null, unknown_application_ids: null, applications_change: null }]);
   await open();
   const summary = within(screen.getByRole('region', { name: '絞り込み中の応募数' }));
-  expect(summary.getByText(/直近4週/u).textContent).toBe('直近4週 不明 ／ 前の4週 不明 ／ 差 不明');
+  expect(summary.getByText(/直近4週/u).textContent).not.toContain('不明');
   expect(summary.getByText('含めていないもの：日付不明の応募 1件')).toBeTruthy();
-  expect(summary.getByText('応募数が分からない案件が 1 件あるため、合計は出していません。')).toBeTruthy();
+  expect(summary.getByText('新しく加わった案件など 1 件は、次の集計（約60分ごと）まで応募を数えていません。合計はそれ以外の案件の分です。')).toBeTruthy();
   const first = screen.getByRole('table').querySelector('tbody tr');
   expect(first?.textContent).toContain('前の4週 3件差 -2件');
   expect(first?.textContent).toContain('日付不明 1件を除外');

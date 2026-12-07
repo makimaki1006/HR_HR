@@ -192,7 +192,7 @@ await audit(page, `${prefix}-sort`);
     return;
   }
   await page.goto('/app/job-copy?listing=1');
-  await expect(page.getByRole('tab', { name: '求人の内容', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('tab', { name: 'まとめ', exact: true })).toHaveAttribute('aria-selected', 'true');
   await audit(page, `${prefix}-listing`);
   await page.getByRole('tab', { name: '推移', exact: true }).click();
   await expect(page.locator('.lt-weeks')).toBeVisible();

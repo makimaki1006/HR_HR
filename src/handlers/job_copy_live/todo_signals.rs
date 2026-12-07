@@ -219,7 +219,9 @@ pub(super) fn reasons(
             );
         }
         let launch = launch(&deal.record, Some(facts), today);
-        if is_first_contract(&deal.record) && launch.status == "below" {
+        // 求人票が 1 件も付いていないと分かっている案件（note の記事作成など）は、応募を数えられないので付けない。
+        if is_first_contract(&deal.record) && launch.status == "below" && facts.listings != Some(0)
+        {
             let total = launch.total.unwrap_or(0);
             add(
                 "first_contract",

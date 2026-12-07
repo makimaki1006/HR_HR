@@ -52,6 +52,8 @@ export interface ListingNumbers {
   /** 直近4週の期間にかかる課金 (日割り)。分からないときは null。 */
   billing: number | null;
   perApplication: number | null;
+  /** 直近4週の期間にかかる閲覧数 (媒体の週ごとの実績を日割り)。記録が無いときは null。 */
+  views: number | null;
 }
 
 /** [asOf の 28 日前, asOf] が直近4週、その前の 28 日が前の4週。asOf は今日。 */
@@ -79,12 +81,27 @@ export function billingInRange(entries: readonly BillingEntry[], from: string, t
   return Math.round(total);
 }
 
+/** from〜toExclusive にかかった閲覧数 (期間の数を日割り)。記録が無い・かかる週の閲覧数が分からないときは null。 */
+export function viewsInRange(entries: readonly BillingEntry[], from: string, toExclusive: string): number | null {
+  // 閲覧数を持つ記録（媒体の週ごとの実績）だけを使う。課金だけの記録（CSV など）は閲覧の計算に入れない。
+  const withViews = entries.flatMap(entry => entry.impressions == null ? [] : [{ ...entry, impressions: entry.impressions }]);
+  if (!withViews.length || billingOverlaps(withViews)) return null;
+  let total = 0; let covered = false;
+  for (const entry of withViews) {
+    const days = overlapDays(entry.start, entry.end, from, toExclusive);
+    if (days === 0) continue;
+    covered = true;
+    total += entry.impressions * days / (daysBetween(entry.start, entry.end) + 1);
+  }
+  return covered ? Math.round(total) : null;
+}
+
 export function listingNumbers(listing: DealListingInput, asOf: string): ListingNumbers {
   const { recentStart, previousStart, end } = windows(asOf);
   const recent = listing.byDate ? countApplications(listing.byDate, recentStart, end) : null;
   const previous = listing.byDate ? countApplications(listing.byDate, previousStart, recentStart) : null;
   const billing = listing.billingUnavailable ? null : billingInRange(listing.billing, recentStart, end);
-  return { id: listing.id, recent, previous, billing, perApplication: billing !== null && recent ? Math.round(billing / recent) : null };
+  return { id: listing.id, recent, previous, billing, perApplication: billing !== null && recent ? Math.round(billing / recent) : null, views: viewsInRange(listing.billing, recentStart, end) };
 }
 
 export interface DealTotals {
@@ -102,6 +119,10 @@ export interface DealTotals {
   ended: number;
   /** 課金データがないため、課金の合計・1件あたりに入れていない求人の数 (AirWork)。 */
   excludedBilling: number;
+  /** 直近4週の閲覧数の合計（閲覧の記録がある求人の分）。どの求人にも記録が無ければ null。 */
+  views: number | null;
+  /** 閲覧の記録が無く、閲覧の合計に入っていない掲載中の求人の数。 */
+  unknownViews: number;
 }
 
 export function dealTotals(listings: readonly DealListingInput[], asOf: string, overlap: Overlap = {}): DealTotals {
@@ -129,6 +150,9 @@ export function dealTotals(listings: readonly DealListingInput[], asOf: string, 
     live: listings.filter(listing => !listing.ended).length,
     ended: listings.filter(listing => listing.ended).length,
     excludedBilling,
+    views: numbers.some(n => n.views !== null) ? sum(numbers.map(n => n.views)) : null,
+    // 掲載を終えた求人は直近4週に掲載していないことが多いので、記録が無くても数えない。
+    unknownViews: numbers.filter((n, index) => n.views === null && !listings[index]?.ended).length,
   };
 }
 
@@ -174,6 +198,15 @@ export interface CumulativeSeries {
   cumulative: number[];
   /** 起点: 契約開始から／契約開始が分からず直近の週／長すぎて直近の上限の週。 */
   basis: 'contract' | 'recent' | 'limit';
+  /** 満了後も応募が続いていて、満了日より先まで数えたとき、満了日を含む週の位置。それ以外は null。 */
+  expiryIndex?: number | null;
+}
+
+/** 満了日より後（asOf まで）で、最後に応募があった日。無ければ null。 */
+function lastApplicationAfter(listings: readonly DealListingInput[], after: string, asOf: string): string | null {
+  let last: string | null = null;
+  for (const listing of listings) for (const [date, n] of Object.entries(listing.byDate ?? {})) if (n > 0 && date > after && date <= asOf && (last === null || date > last)) last = date;
+  return last;
 }
 
 /** 累計の最大の週の数（契約が長くても、直近の分だけ出す）。 */
@@ -182,21 +215,26 @@ const CUMULATIVE_MAX_WEEKS = CUMULATIVE_LIMIT_WEEKS;
 
 /**
  * 契約開始からの応募の累計。契約開始が分かれば、契約開始の日から 7 日ごとに区切る（比べる線と同じ区切り）。
- * 満了した契約は満了日まで（満了後の応募は数えない）。契約開始が分からなければ、週ごとの応募と同じ12週の累計。
+ * 満了した契約は満了日まで。ただし満了後も応募が続いていれば、最後の応募があった日まで数える（上限の週まで）。契約開始が分からなければ、週ごとの応募と同じ12週の累計。
  */
 export function cumulativeSeries(listings: readonly DealListingInput[], asOf: string, overlap: Overlap, contractStart: string | null, fallbackWeeks: readonly string[], contractEnd: string | null = null): CumulativeSeries {
   const last = weekStart(asOf);
   const known = contractStart !== null && contractStart <= asOf;
   const count = (from: string, to: string) => listings.reduce((sum, listing) => sum + countApplications(listing.byDate ?? undefined, from, to), 0) - overlapIn(overlap, from, to);
   if (known) {
-    const stop = contractEnd !== null && contractEnd >= contractStart && contractEnd < asOf ? contractEnd : asOf;
+    const expired = contractEnd !== null && contractEnd >= contractStart && contractEnd < asOf;
+    // 満了後も応募が続いていれば、最後の応募があった日まで数える（満了の週に印を付ける）。上限の週は超えない。
+    const after = expired ? lastApplicationAfter(listings, contractEnd, asOf) : null;
+    const cap = addDays(contractStart, 7 * CUMULATIVE_MAX_WEEKS - 1);
+    const stop = !expired ? asOf : after === null ? contractEnd : after < cap ? after : cap < contractEnd ? contractEnd : cap;
     const periods = Math.floor(daysBetween(contractStart, stop) / 7) + 1;
     if (periods <= CUMULATIVE_MAX_WEEKS) {
       const weeks = Array.from({ length: periods }, (_, index) => addDays(contractStart, index * 7));
       const end = addDays(stop, 1);
       let running = 0;
       const cumulative = weeks.map(week => { const to = addDays(week, 7); running += count(week, to < end ? to : end); return running; });
-      return { weeks, cumulative, basis: 'contract' };
+      const expiryIndex = expired && stop > contractEnd ? Math.floor(daysBetween(contractStart, contractEnd) / 7) : null;
+      return { weeks, cumulative, basis: 'contract', expiryIndex };
     }
   }
   const first = known ? weekStart(contractStart) : fallbackWeeks[0] ?? last;

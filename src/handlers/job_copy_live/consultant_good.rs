@@ -45,7 +45,10 @@ fn signals(
     };
     if let Some(&(prev, recent)) = applications {
         if listings::application_trend(prev, recent) == "more" {
-            add("applications", format!("応募 {prev} → {recent}"));
+            add(
+                "applications",
+                format!("応募 前の4週 {prev} → 直近4週 {recent}"),
+            );
         }
     }
     // These values already use cpa_band_medians and cpa_band_of in deal_rows.
@@ -83,7 +86,12 @@ fn good_rows(
         row["good_flags"] = json!(flags);
         row["risk_flags"] = json!([]);
     }
-    rows.retain(|r| r["good_flags"].as_array().is_some_and(|f| !f.is_empty()));
+    // 満了を過ぎた案件と、アラート案件に出る案件（危ないタグが 2 つ以上）は「順調」に入れない。
+    rows.retain(|r| {
+        r["good_flags"].as_array().is_some_and(|f| !f.is_empty())
+            && !r["days_left"].as_i64().is_some_and(|d| d < 0)
+            && r["flags"].as_array().map_or(0, Vec::len) < 2
+    });
     rows.sort_by(|a, b| {
         b["good_flags"]
             .as_array()
@@ -202,7 +210,7 @@ mod tests {
                 .map(|f| f["label"].as_str().unwrap())
                 .collect::<Vec<_>>(),
             vec![
-                "応募 3 → 7",
+                "応募 前の4週 3 → 直近4週 7",
                 "採用単価 5.0万円（区分の中央値 10.0万円）",
                 &format!("MTG：{}…", text.chars().take(30).collect::<String>())
             ]

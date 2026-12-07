@@ -36,10 +36,11 @@ describe('求人の画面（案3-2）', () => {
     expect(query('.lo-event.lo-open .lo-num').textContent).toBe('5');
   });
 
-  it('タブは 求人の内容・推移・応募者・市場 の順で、はじめは求人の内容。求人の内容に本文をすべて見る・前の本文と比べるがある', () => {
+  it('タブは まとめ・推移・応募者・市場・求人の内容 の順で、はじめはまとめ。求人の内容に本文をすべて見る・前の本文と比べるがある', () => {
     render(<JobCopyScreen />);
-    expect(within(screen.getByRole('tablist', { name: '求人のページの見出し' })).getAllByRole('tab').map(tab => tab.firstChild?.textContent)).toEqual(['求人の内容', '推移', '応募者', '市場']);
-    expect(screen.getByRole('tab', { name: '求人の内容' }).getAttribute('aria-selected')).toBe('true');
+    expect(within(screen.getByRole('tablist', { name: '求人のページの見出し' })).getAllByRole('tab').map(tab => tab.firstChild?.textContent)).toEqual(['まとめ', '推移', '応募者', '市場', '求人の内容']);
+    expect(screen.getByRole('tab', { name: 'まとめ' }).getAttribute('aria-selected')).toBe('true');
+    fireEvent.click(screen.getByRole('tab', { name: '求人の内容' }));
     const panel = screen.getByRole('tabpanel');
     expect(within(panel).getByRole('button', { name: '本文をすべて見る' })).toBeTruthy();
     expect(within(panel).getByRole('button', { name: '前の本文と比べる' })).toBeTruthy();

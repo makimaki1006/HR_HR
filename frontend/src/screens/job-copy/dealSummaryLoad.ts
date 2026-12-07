@@ -86,14 +86,20 @@ export async function loadDealData(dealId: string, name: string, signal: AbortSi
 
 /** 計算に渡す求人。HRハッカーは HubSpot の週ごとの実績 (と取り込んだ課金CSV)、AirWork は HubSpot の週ごとの実績があるものだけ (無い求人は課金データなし)。 */
 export function dealInputs(data: DealData, billingByJob: Readonly<Record<string, readonly BillingEntry[]>>): DealListingInput[] {
-  return data.rows.map(row => ({
-    id: row.id, title: row.title ?? '求人名なし', media: row.media, ended: publicationLabel(row.publication_status) === '掲載終了',
-    byDate: data.applications.get(row.id) ?? null,
-    billing: row.media === 'airwork' ? perfBillingEntries(data.perf.get(row.id), row.media_job_id) : [...perfBillingEntries(data.perf.get(row.id), row.media_job_id), ...(billingByJob[`hubspot-history-${row.id}`] ?? [])],
-    fetchedDate: data.fetched.get(row.id) ?? null,
-    billingUnavailable: row.media === 'airwork' && data.perf.get(row.id) === undefined,
-    inOtherDeals: (row.deal_ids?.length ?? 0) > 1,
-  }));
+  return data.rows.map(row => {
+    const ended = publicationLabel(row.publication_status) === '掲載終了';
+    const billing = row.media === 'airwork' ? perfBillingEntries(data.perf.get(row.id), row.media_job_id) : [...perfBillingEntries(data.perf.get(row.id), row.media_job_id), ...(billingByJob[`hubspot-history-${row.id}`] ?? [])];
+    return {
+      id: row.id, title: row.title ?? '求人名なし', media: row.media, ended,
+      byDate: data.applications.get(row.id) ?? null,
+      billing,
+      fetchedDate: data.fetched.get(row.id) ?? null,
+      // AirWork の実績が無い求人と、掲載を終えていて課金の記録が 1 つも無い求人（実績を集める前に終わった古い求人など）は、
+      // 課金データなしとして課金の合計から外す（1 件でも「分からない」にすると案件の合計が出なくなるため）。
+      billingUnavailable: (row.media === 'airwork' && data.perf.get(row.id) === undefined) || (ended && billing.length === 0),
+      inOtherDeals: (row.deal_ids?.length ?? 0) > 1,
+    };
+  });
 }
 
 export function dealGroup(data: DealData, billingByJob: Readonly<Record<string, readonly BillingEntry[]>>): DealGroup {
