@@ -128,10 +128,11 @@ export function DealMetricsTable({ search, ownerQuery }: { search: string; owner
         <tbody>
           {shown.map(row => {
             const metrics = metricsOf(row.recent, row.previous);
-            const isPartial = (metric: Metric) => {
-              const keys: Record<string, string[]> = { ctr: ['clicks', 'impressions'], start_rate: ['apply_starts', 'clicks'], cpc: ['cost_yen', 'clicks'], cpa: ['cost_yen', 'applications'] };
-              return (keys[metric.key] ?? [metric.key]).some(k => row.partial.includes(`recent.${k}`));
-            };
+            const keys: Record<string, string[]> = { ctr: ['clicks', 'impressions'], start_rate: ['apply_starts', 'clicks'], cpc: ['cost_yen', 'clicks'], cpa: ['cost_yen', 'applications'] };
+            const partialIn = (metric: Metric, side: 'recent' | 'previous') => (keys[metric.key] ?? [metric.key]).some(k => row.partial.includes(`${side}.${k}`));
+            const isPartial = (metric: Metric) => partialIn(metric, 'recent');
+            // 前の 4 週が一部の求人だけの合計なら、比べる相手が違うので前の数を出さない。
+            for (const metric of metrics) if (partialIn(metric, 'previous') || partialIn(metric, 'recent')) metric.before = null;
             return <tr key={row.id} onClick={event => { if (!(event.target as HTMLElement).closest('button, a')) open(row.id); }}>
               <th scope="row"><button type="button" className="jc-row-name" onClick={() => { open(row.id); }}>{row.name ?? '案件名なし'}</button><div className="ob-sub">{row.company ?? '顧客名なし'}</div></th>
               <td className="lb-nowrap">{row.included}／{row.listings} 件{(row.older > 0 || row.no_perf > 0) && <small className="lm-note">{row.older > 0 ? `期間が古い ${String(row.older)}件` : ''}{row.older > 0 && row.no_perf > 0 ? '・' : ''}{row.no_perf > 0 ? `実績なし ${String(row.no_perf)}件` : ''}</small>}</td>
@@ -146,7 +147,7 @@ export function DealMetricsTable({ search, ownerQuery }: { search: string; owner
       </table>
     </section>
     <PageNav className="ob-paging" label="案件のページ送り" size={PAGE} hasPrev={offset > 0} hasNext={offset + PAGE < rows.length} onPrev={() => { setOffset(Math.max(0, offset - PAGE)); }} onNext={() => { setOffset(offset + PAGE); }}>{rows.length ? `${String(offset + 1)}〜${String(offset + shown.length)} 件目 ／ ${String(rows.length)} 件` : '0 件'}</PageNav>
-    <p className="ob-note">媒体の数字（閲覧＝媒体で求人が表示された回数・クリック・応募開始・応募（媒体）・課金）は、HRハッカー（Indeed）・AirWork の週ごとの実績を、案件に結び付いた求人で足したものです。求人ごとに実績の最新の週が違うので、案件の中でいちばん新しい 4 週がそろう求人だけを足しています（そろわない求人は「期間が古い」に数えます）。小さい数字は、その前の 4 週です。※ は、その数を持たない求人を除いた合計です。応募（HubSpot）は、案件に記録された応募の今日までの 4 週で、媒体の期間とは違います。列の見出しを押すと並べ替えます。</p>
+    <p className="ob-note">媒体の数字（閲覧＝媒体で求人が表示された回数・クリック・応募開始・応募（媒体）・課金）は、HRハッカー（Indeed）・AirWork の週ごとの実績を、案件に結び付いた求人で足したものです。求人ごとに実績の最新の週が違うので、案件の中でいちばん新しい 4 週がそろう求人だけを足しています（そろわない求人は「期間が古い」に数えます）。小さい数字は、その前の 4 週です（足した求人のどれかでその数が無い週があるときは出しません）。※ は、その数を持たない求人を除いた合計です。応募（HubSpot）は、案件に記録された応募の今日までの 4 週で、媒体の期間とは違います。列の見出しを押すと並べ替えます。</p>
   </>;
 }
 
