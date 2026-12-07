@@ -1,8 +1,8 @@
-//! 読み替えた行と HubSpot の応募を突き合わせ、「シートに書く応募 ID」と「HubSpot に送る差分」を決める。
+//! 応募 ID が書いてある行と HubSpot の応募を突き合わせ、「HubSpot に送る差分」を決める。
 //!
-//! - 行に応募 ID があればそれを使う。無ければ、同じシートに結び付いた応募のうち電話番号 (下 9 桁) が同じで、
-//!   氏名か読み (カナ・ローマ字) が同じものを探す。氏名の表記が比べられないときは年齢 (1 歳差まで) で確かめる。候補が複数なら応募受付日と応募日が同じものに絞る。1 件に決まらなければ結び付けない
-//!   (人が管理画面で選ぶ)。同じ応募 ID を 2 行に付けない。
+//! - 行に書かれた応募 ID だけでつなぐ。ID の無い行は扱わない (電話番号・氏名では探さない。
+//!   同じ人が別の求人に同時に応募することがあり、重複応募の扱いは決まっていないため。2026-12-07 ユーザー指示)。
+//!   同じ応募 ID が 2 行にあれば、どちらも使わない。シートには書かない。
 //! - シートを優先する。シートに値がある項目は、HubSpot と違えばシートの値で上書きする。
 //!   シートが空の項目は HubSpot を消さない (案。未合意。BPO が入れた面接予定日などを消さないため)。
 //! - ステージは一次対応_CS のステージへ移す (2026-12-04 ユーザー決定の対応表)。一次対応_BPO にいる応募で
@@ -35,20 +35,10 @@ pub mod stage {
     pub const HIRED: &str = "1430498870"; // 採用
 }
 
-/// HubSpot の応募 (突き合わせに使う項目だけ)
+/// HubSpot の応募
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Applicant {
     pub id: String,
-    pub name_key: Option<String>,
-    /// 氏名とカナの読みの鍵 (`normalize::reading_keys`)
-    pub reading_keys: Vec<String>,
-    /// 年齢 (`nenrei`)
-    pub age: Option<u32>,
-    /// 氏名が漢字か
-    pub name_has_kanji: bool,
-    pub phone_key: Option<String>,
-    /// 応募日 (`yingmuri`)
-    pub applied: Option<NaiveDate>,
     /// 同期する項目の今の値 (HubSpot の返したまま)
     pub props: HashMap<String, String>,
 }
@@ -141,11 +131,7 @@ pub struct Patch {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unresolved {
-    /// 電話番号・氏名の一致する応募が無い
-    NoCandidate,
-    /// 一致する応募が複数あり、応募日でも 1 件に決まらない
-    Ambiguous,
-    /// 決まった応募 ID が、別の行ですでに使われている
+    /// 同じ応募 ID が別の行にもある
     IdTaken,
     /// 行に書かれた応募 ID が HubSpot に無い
     UnknownId,
@@ -154,8 +140,6 @@ pub enum Unresolved {
 impl Unresolved {
     pub fn label(self) -> &'static str {
         match self {
-            Unresolved::NoCandidate => "電話番号と氏名（読み・年齢）の一致する応募がありません",
-            Unresolved::Ambiguous => "一致する応募が複数あります",
             Unresolved::IdTaken => "同じ応募IDが別の行にあります",
             Unresolved::UnknownId => "書かれた応募IDが HubSpot にありません",
         }
@@ -182,80 +166,37 @@ impl RowRef {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SheetPlan {
     pub rows: usize,
-    /// シートの ID の列に書く (行, 応募 ID)
-    pub id_writes: Vec<(RowRef, String)>,
     pub patches: Vec<Patch>,
     pub holds: Vec<(RowRef, Hold)>,
-    /// 結び付かない行と理由
+    /// 応募 ID の無い行の数 (扱わない)
+    pub no_id: usize,
+    /// 応募 ID はあるが使えない行と理由
     pub unresolved: Vec<(RowRef, Unresolved)>,
     /// 結び付いていて、HubSpot と同じだった行の数
     pub unchanged: usize,
 }
 
-/// 行ごとに結び付ける応募 ID を決める。返り値は行の並びと同じ長さ
-fn resolve(rows: &[SheetRow], apps: &[Applicant]) -> Vec<Result<(String, bool), Unresolved>> {
+/// 行ごとに応募 ID を決める。返り値は行の並びと同じ長さ。ID の無い行は None
+fn resolve(rows: &[SheetRow], apps: &[Applicant]) -> Vec<Option<Result<String, Unresolved>>> {
     let known: HashSet<&str> = apps.iter().map(|a| a.id.as_str()).collect();
-    // 行に書かれた ID は先に押さえる (2 行に同じ ID があれば両方とも使わない)
     let mut written: HashMap<&str, usize> = HashMap::new();
     for r in rows {
         if let Some(id) = r.applicant_id.as_deref() {
             *written.entry(id).or_default() += 1;
         }
     }
-    let mut taken: HashSet<String> = written.keys().map(|s| s.to_string()).collect();
     rows.iter()
         .map(|r| {
-            if let Some(id) = r.applicant_id.as_deref() {
-                if written.get(id).copied().unwrap_or(0) > 1 {
-                    return Err(Unresolved::IdTaken);
-                }
-                if !known.contains(id) {
-                    return Err(Unresolved::UnknownId);
-                }
-                return Ok((id.to_string(), false));
-            }
-            let mut cands: Vec<&Applicant> = apps
-                .iter()
-                .filter(|a| {
-                    r.phone_key.is_some() && a.phone_key == r.phone_key && same_person(r, a)
-                })
-                .collect();
-            if cands.len() > 1 {
-                cands.retain(|a| r.received.is_some() && a.applied == r.received);
-            }
-            match cands.as_slice() {
-                [] => Err(Unresolved::NoCandidate),
-                [one] => {
-                    if taken.contains(&one.id) {
-                        Err(Unresolved::IdTaken)
-                    } else {
-                        taken.insert(one.id.clone());
-                        Ok((one.id.clone(), true))
-                    }
-                }
-                _ => Err(Unresolved::Ambiguous),
-            }
+            let id = r.applicant_id.as_deref()?;
+            Some(if written.get(id).copied().unwrap_or(0) > 1 {
+                Err(Unresolved::IdTaken)
+            } else if !known.contains(id) {
+                Err(Unresolved::UnknownId)
+            } else {
+                Ok(id.to_string())
+            })
         })
         .collect()
-}
-
-/// 電話番号が同じ応募が、同じ人か。
-/// 氏名が同じ、または読み (カナ・ローマ字) が同じなら同じ人。
-/// 氏名の表記が比べられない (片方がローマ字・カナで、もう片方に読みが無い) ときは、年齢が 1 歳差以内なら同じ人とみなす。
-/// 両方が漢字で違うときは、年齢では代えない (家族が同じ電話番号で応募することがある)
-fn same_person(r: &SheetRow, a: &Applicant) -> bool {
-    if r.name_key.is_some() && r.name_key == a.name_key {
-        return true;
-    }
-    if r.reading_keys.iter().any(|k| a.reading_keys.contains(k)) {
-        return true;
-    }
-    let comparable = (r.name_has_kanji && a.name_has_kanji)
-        || (!r.reading_keys.is_empty() && !a.reading_keys.is_empty());
-    match (comparable, r.age, a.age) {
-        (false, Some(x), Some(y)) => x.abs_diff(y) <= 1,
-        _ => false,
-    }
 }
 
 /// シートの 1 行から、HubSpot に送る差分を作る (同じなら空)
@@ -292,7 +233,7 @@ pub fn diff(row: &SheetRow, app: &Applicant, today: NaiveDate) -> BTreeMap<Strin
     out
 }
 
-/// 1 枚のスプレッドシートの計画を作る (タブをまたいで同じ応募 ID を付けない)
+/// 1 枚のスプレッドシートの計画を作る
 pub fn plan(rows: &[SheetRow], apps: &[Applicant], today: NaiveDate) -> SheetPlan {
     let by_id: HashMap<&str, &Applicant> = apps.iter().map(|a| (a.id.as_str(), a)).collect();
     let mut p = SheetPlan {
@@ -304,11 +245,9 @@ pub fn plan(rows: &[SheetRow], apps: &[Applicant], today: NaiveDate) -> SheetPla
             p.holds.push((RowRef::of(row), h.clone()));
         }
         match res {
-            Err(u) => p.unresolved.push((RowRef::of(row), u)),
-            Ok((id, new)) => {
-                if new {
-                    p.id_writes.push((RowRef::of(row), id.clone()));
-                }
+            None => p.no_id += 1,
+            Some(Err(u)) => p.unresolved.push((RowRef::of(row), u)),
+            Some(Ok(id)) => {
                 let Some(app) = by_id.get(id.as_str()) else {
                     continue;
                 };

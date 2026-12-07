@@ -6,11 +6,11 @@
 //!
 //! サービスアカウントが編集者として共有されたシートだけが変更一覧に出る・読める。
 
-use serde_json::{json, Value};
+use serde_json::Value;
 
-use super::normalize::{grid_from_json, Cell, ID_HEADER};
+use super::normalize::{grid_from_json, Cell};
 use crate::handlers::portal_test::google::{GoogleError, GoogleSa, SHEETS_API};
-use crate::portal::sheets::{a1, col_letter};
+use crate::portal::sheets::a1;
 
 const CHANGES_API: &str = "https://www.googleapis.com/drive/v3/changes";
 /// 読む列の上限 (A〜BZ)
@@ -168,63 +168,5 @@ impl SyncGoogle {
             t.grid = grid_from_json(vr.get("values").unwrap_or(&Value::Null));
         }
         Ok(tabs)
-    }
-
-    /// 右端に応募 ID の列を 1 列足して隠し、見出しを書く。足した列の番号 (0 始まり) を返す。
-    /// Sheets の書き込み 1 回 (batchUpdate にまとめる)
-    pub async fn add_id_column(
-        &self,
-        spreadsheet: &str,
-        tab: &Tab,
-        header_row: usize,
-    ) -> Result<usize, GoogleError> {
-        let col = tab.column_count;
-        let body = json!({ "requests": [
-            { "appendDimension": { "sheetId": tab.sheet_id, "dimension": "COLUMNS", "length": 1 } },
-            { "updateDimensionProperties": {
-                "range": { "sheetId": tab.sheet_id, "dimension": "COLUMNS", "startIndex": col, "endIndex": col + 1 },
-                "properties": { "hiddenByUser": true },
-                "fields": "hiddenByUser" } },
-            { "updateCells": {
-                "start": { "sheetId": tab.sheet_id, "rowIndex": header_row, "columnIndex": col },
-                "rows": [ { "values": [ { "userEnteredValue": { "stringValue": ID_HEADER } } ] } ],
-                "fields": "userEnteredValue" } },
-        ]});
-        self.sa
-            .post(
-                &format!("{SHEETS_API}/{spreadsheet}:batchUpdate"),
-                &[],
-                &body,
-            )
-            .await?;
-        Ok(col)
-    }
-
-    /// 応募 ID をマスに書く (RAW = 文字のまま。数として丸められない)。Sheets の書き込み 1 回
-    pub async fn write_ids(
-        &self,
-        spreadsheet: &str,
-        tab: &str,
-        col: usize,
-        cells: &[(usize, String)],
-    ) -> Result<(), GoogleError> {
-        if cells.is_empty() {
-            return Ok(());
-        }
-        let letter = col_letter(col);
-        let data: Vec<Value> = cells
-            .iter()
-            .map(|(row, id)| {
-                json!({ "range": a1(tab, &format!("{letter}{row}")), "values": [[id]] })
-            })
-            .collect();
-        self.sa
-            .post(
-                &format!("{SHEETS_API}/{spreadsheet}/values:batchUpdate"),
-                &[],
-                &json!({ "valueInputOption": "RAW", "data": data }),
-            )
-            .await?;
-        Ok(())
     }
 }

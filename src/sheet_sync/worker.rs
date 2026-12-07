@@ -5,7 +5,6 @@
 //! `SHEET_SYNC_SHEETS_PER_MIN` 枚 (既定 15 枚 = Sheets の読み取り 30 回) までに抑える。
 //! 失敗したシートは次の周回で読み直す (5 回まで)。HubSpot の呼び出しはすべて背景の優先度 (関所、§18)。
 //!
-//! 自分が応募 ID を書いたシートも変更一覧に出るので、次の周回でもう 1 回読む (差分が無いので何も書かない)。
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -27,8 +26,7 @@ const MAX_RETRIES: u32 = 5;
 pub struct Report {
     pub rows: usize,
     pub skipped_tabs: usize,
-    pub id_writes: usize,
-    pub ids_written: usize,
+    pub no_id: usize,
     pub patches: usize,
     pub patched: usize,
     pub patch_failed: usize,
@@ -48,7 +46,7 @@ impl Report {
         Self {
             rows,
             skipped_tabs,
-            id_writes: p.id_writes.len(),
+            no_id: p.no_id,
             patches: p.patches.len(),
             unchanged: p.unchanged,
             unresolved: p.unresolved.len(),
@@ -96,7 +94,7 @@ pub async fn sync_one(
         .iter()
         .filter_map(|r| r.applicant_id.clone())
         .collect();
-    let apps = candidates(client, spreadsheet, &written)
+    let apps = candidates(client, &written)
         .await
         .map_err(|e| format!("HubSpot の応募を読めません ({e})"))?;
     let p = plan::plan(&prepared.rows, &apps, today_jst());
@@ -105,44 +103,7 @@ pub async fn sync_one(
         return Ok(report);
     }
 
-    // 応募 ID をシートに書く (タブごとに 1 回。列が無ければ先に足す)
-    let mut by_tab: HashMap<&str, Vec<(usize, String)>> = HashMap::new();
-    for (at, id) in &p.id_writes {
-        by_tab
-            .entry(at.tab.as_str())
-            .or_default()
-            .push((at.row, id.clone()));
-    }
     let mut errors = Vec::new();
-    for (tab_title, cells) in by_tab {
-        let Some(tab) = tabs.iter().find(|t| t.title == tab_title) else {
-            continue;
-        };
-        let Some((_, layout)) = prepared.layouts.iter().find(|(t, _)| t == tab_title) else {
-            continue;
-        };
-        // 応募 ID の見出しが 2 か所あると、どちらに書くか決められない。列を足し続けないよう書かない
-        if layout.ambiguous.contains(&Field::ApplicantId) {
-            errors.push(format!("タブ「{tab_title}」に応募IDの列が 2 つあるため、応募IDを書きません"));
-            continue;
-        }
-        let col = match layout.cols.get(&Field::ApplicantId) {
-            Some(&c) => Ok(c),
-            None => {
-                google
-                    .add_id_column(spreadsheet, tab, layout.header_row)
-                    .await
-            }
-        };
-        match col {
-            Ok(col) => match google.write_ids(spreadsheet, tab_title, col, &cells).await {
-                Ok(()) => report.ids_written += cells.len(),
-                Err(e) => errors.push(format!("応募IDを書けません ({e:?})")),
-            },
-            Err(e) => errors.push(format!("応募IDの列を足せません ({e:?})")),
-        }
-    }
-
     // HubSpot に差分を書く (1 件 1 回の PATCH)
     for patch in &p.patches {
         match client
@@ -222,8 +183,7 @@ pub fn spawn_worker(state: Arc<AppState>) {
                             spreadsheet = %sid,
                             write = cfg.write,
                             rows = r.rows,
-                            id_writes = r.id_writes,
-                            ids_written = r.ids_written,
+                            no_id = r.no_id,
                             patches = r.patches,
                             patched = r.patched,
                             unchanged = r.unchanged,

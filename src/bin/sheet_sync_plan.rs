@@ -81,7 +81,7 @@ async fn main() {
             .iter()
             .filter_map(|r| r.applicant_id.clone())
             .collect();
-        let apps = match sheet_sync::candidates(&client, &sid, &written).await {
+        let apps = match sheet_sync::candidates(&client, &written).await {
             Ok(a) => a,
             Err(e) => {
                 println!("{sid}: HubSpot を読めません ({e})");
@@ -90,10 +90,10 @@ async fn main() {
         };
         let p = plan::plan(&prepared.rows, &apps, today);
         println!(
-            "{sid}: 行 {} / 応募 {} / ID を書く {} / 差分 {} / 同じ {} / 結び付かない {} / 保留 {}",
+            "{sid}: 行 {} / 応募 {} / IDなし {} / 差分 {} / 同じ {} / IDが使えない {} / 保留 {}",
             p.rows,
             apps.len(),
-            p.id_writes.len(),
+            p.no_id,
             p.patches.len(),
             p.unchanged,
             p.unresolved.len(),
@@ -139,10 +139,10 @@ async fn main() {
         for (k, n) in [
             ("行", p.rows),
             ("HubSpotの応募", apps.len()),
-            ("IDを書く", p.id_writes.len()),
+            ("IDなし", p.no_id),
             ("差分のある応募", p.patches.len()),
             ("同じ", p.unchanged),
-            ("結び付かない", p.unresolved.len()),
+            ("IDが使えない", p.unresolved.len()),
             ("保留", p.holds.len()),
         ] {
             *total.entry(k).or_default() += n;

@@ -4,17 +4,16 @@
 //! 流れ:
 //! 1. 変わったシートを Drive の変更一覧で見つける (シートの枚数によらず 1 回。`google`)
 //! 2. 採用管理表のタブを読み、読み替えの層でシートの書き方の違いをそろえる (`normalize`)
-//! 3. 行と HubSpot の応募を電話番号・氏名で結び付け、シートを優先して差分を決める (`plan`)
-//! 4. 新しく結び付いた行の応募 ID を、採用管理表の右端の隠し列に書く。差分を HubSpot に PATCH する (`worker`)
+//! 3. 応募 ID が書いてある行だけを HubSpot の応募と突き合わせ、シートを優先して差分を決める (`plan`)
+//! 4. 差分を HubSpot に PATCH する (`worker`)。シートには書かない
 //!
 //! 既定 OFF (`SHEET_SYNC_ENABLED=1` で動く)。`SHEET_SYNC_WRITE=1` が無い間は計画を作ってログに件数を出すだけで、
-//! シートにも HubSpot にも書かない。対象は `SHEET_SYNC_SPREADSHEETS` に並べたシートだけ (数社で試す)。
+//! HubSpot に書かない。対象は `SHEET_SYNC_SPREADSHEETS` に並べたシートだけ (数社で試す)。
 //! **単一インスタンス前提** (他の worker と同じ)。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::Duration;
 
-use serde_json::{json, Value};
 
 use crate::hubspot::{HubSpotClient, HubSpotError};
 
@@ -36,23 +35,7 @@ pub const PROP_OFFER: &str = "naiteinichi";
 pub const PROP_JOIN: &str = "nyuushabi";
 pub const PROP_PIPELINE: &str = "hs_pipeline";
 pub const PROP_STAGE: &str = "hs_pipeline_stage";
-/// 応募が転記されたシートの URL (外部バッチ `customer_sheet_sync.py` が書く)
-pub const PROP_SHEET_URL: &str = "customer_sheet_url_synced";
-const PROP_PHONE: &str = "denwabangou";
-const PROP_NAME: &str = "ouboshashimei";
-const PROP_APPLIED: &str = "yingmuri";
-/// 氏名の読み (カナ) と年齢。氏名の表記が違うとき (ローマ字・カナ) の結び付けに使う。HubSpot には書かない
-const PROP_KANA: &str = "ouboshashimei_kana";
-const PROP_KANA_NORM: &str = "shimeikanaseikika";
-const PROP_AGE: &str = "nenrei";
-
-const READ_PROPS: [&str; 12] = [
-    PROP_PHONE,
-    PROP_NAME,
-    PROP_APPLIED,
-    PROP_KANA,
-    PROP_KANA_NORM,
-    PROP_AGE,
+const READ_PROPS: [&str; 6] = [
     PROP_PIPELINE,
     PROP_STAGE,
     PROP_INTERVIEW1,
@@ -111,104 +94,28 @@ impl SheetSyncConfig {
     }
 }
 
-fn applicant_from(id: String, props: &HashMap<String, String>) -> plan::Applicant {
-    let get = |k: &str| props.get(k).map(String::as_str).unwrap_or("");
-    let mut reading_keys = Vec::new();
-    for k in [PROP_NAME, PROP_KANA, PROP_KANA_NORM]
-        .iter()
-        .flat_map(|p| normalize::reading_keys(get(p)))
-    {
-        if !reading_keys.contains(&k) {
-            reading_keys.push(k);
-        }
-    }
-    plan::Applicant {
-        name_key: normalize::name_key(get(PROP_NAME)),
-        reading_keys,
-        age: get(PROP_AGE)
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|n| (15.0..100.0).contains(n))
-            .map(|n| n as u32),
-        name_has_kanji: normalize::has_kanji(get(PROP_NAME)),
-        phone_key: normalize::phone_key(get(PROP_PHONE)),
-        applied: chrono::NaiveDate::parse_from_str(
-            get(PROP_APPLIED).get(..10).unwrap_or(""),
-            "%Y-%m-%d",
-        )
-        .ok(),
-        id,
-        props: props.clone(),
-    }
-}
-
-/// シートに結び付く応募を集める: シートの URL を持つ応募 (Search) と、シートに ID が書かれた応募 (batch read)
+/// シートに書かれた応募 ID の応募を読む (batch read。HubSpot に無い ID は返らない)
 pub async fn candidates(
     client: &HubSpotClient,
-    spreadsheet: &str,
     written_ids: &HashSet<String>,
 ) -> Result<Vec<plan::Applicant>, HubSpotError> {
-    let mut out: Vec<plan::Applicant> = Vec::new();
-    let mut after: Option<String> = None;
-    // 安全装置: 1 枚のシートで 2,000 件まで
-    for _ in 0..20 {
-        let mut body = json!({
-            "filterGroups": [{ "filters": [{
-                "propertyName": PROP_SHEET_URL, "operator": "CONTAINS_TOKEN", "value": format!("*{spreadsheet}*")
-            }]}],
-            "properties": READ_PROPS,
-            "limit": 100,
-        });
-        if let Some(a) = &after {
-            body["after"] = json!(a);
-        }
-        let v = client.search("0-421", body).await?;
-        for r in v
-            .get("results")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let Some(id) = r.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            let props: HashMap<String, String> = r
-                .get("properties")
-                .and_then(Value::as_object)
-                .map(|m| {
-                    m.iter()
-                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                        .collect()
-                })
-                .unwrap_or_default();
-            out.push(applicant_from(id.to_string(), &props));
-        }
-        after = v
-            .pointer("/paging/next/after")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        if after.is_none() {
-            break;
-        }
+    if written_ids.is_empty() {
+        return Ok(Vec::new());
     }
-    let have: HashSet<String> = out.iter().map(|a| a.id.clone()).collect();
-    let missing: Vec<String> = written_ids
-        .iter()
-        .filter(|id| !have.contains(*id))
-        .cloned()
-        .collect();
-    if !missing.is_empty() {
-        for r in client.batch_read("0-421", &missing, &READ_PROPS).await? {
-            let props: HashMap<String, String> = r
+    let ids: Vec<String> = written_ids.iter().cloned().collect();
+    Ok(client
+        .batch_read("0-421", &ids, &READ_PROPS)
+        .await?
+        .into_iter()
+        .map(|r| plan::Applicant {
+            id: r.id,
+            props: r
                 .properties
                 .into_iter()
                 .filter_map(|(k, v)| v.map(|v| (k, v)))
-                .collect();
-            out.push(applicant_from(r.id, &props));
-        }
-    }
-    Ok(out)
+                .collect(),
+        })
+        .collect())
 }
 
 /// 1 枚のスプレッドシートの読み替え結果
