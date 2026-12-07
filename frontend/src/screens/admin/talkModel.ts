@@ -237,8 +237,8 @@ export interface CellJudgement { state: CellState; reason: string }
 const EPS = 1e-9;
 const pt0 = (v: number): string => String(Math.round(v));
 
-/** 項目のセル: 赤 / 色なし / 灰色。total はこの表の全体の行の同じ項目 */
-export function judgeItem(it: TalkItemRate | undefined, total: TalkItemRate | undefined, rules: TalkSummaryResponse['rules']): CellJudgement {
+/** 項目のセル: 赤 / 色なし / 灰色 */
+export function judgeItem(it: TalkItemRate | undefined, rules: TalkSummaryResponse['rules']): CellJudgement {
   const done = donePct(it);
   if (it === undefined || done === null) return { state: 'empty', reason: '当てはまる電話がありません。' };
   const doneN = it.applicable - it.not_done;
@@ -246,13 +246,11 @@ export function judgeItem(it: TalkItemRate | undefined, total: TalkItemRate | un
   if (it.applicable < rules.item_min_applicable) {
     return { state: 'grey', reason: `当てはまる電話が ${String(it.applicable)} 本で、${String(rules.item_min_applicable)} 本未満なので色を付けていません。` };
   }
-  const base = donePct(total);
-  if (base === null) return { state: 'none', reason: `${head}この表の全体と比べられません。` };
-  const diff = base - done;
-  if (diff >= rules.item_excess_pct - EPS) {
-    return { state: 'red', reason: `${head}この表の全体 ${pt0(base)}% より ${pt0(diff)} ポイント低いので赤。` };
+  // 赤はできた割合だけで決める (この表の全体とは比べない)。ちょうど基準の値は赤にしない
+  if (done < rules.item_done_below_pct - EPS) {
+    return { state: 'red', reason: `${head}${String(rules.item_done_below_pct)}% 未満なので赤。` };
   }
-  return { state: 'none', reason: `${head}この表の全体との差が ${String(rules.item_excess_pct)} ポイント未満。` };
+  return { state: 'none', reason: `${head}${String(rules.item_done_below_pct)}% 以上。` };
 }
 
 /** アポ率のセル。total はこの表の全体の行 */
@@ -312,7 +310,7 @@ export const FIXTURE_CHECKS: TalkCheckDef[] = [
 
 export const FIXTURE_RULES: TalkSummaryResponse['rules'] = {
   item_min_applicable: 5,
-  item_excess_pct: 20,
+  item_done_below_pct: 50,
   appointment_min_dials: 100,
   appointment_rate_ratio: 0.5,
 };
@@ -350,10 +348,7 @@ function person(idx: number, id: string, name: string, team: string, dials: numb
   const [contacts, proposalCalls, proposals, pending] = contact;
   const items = FIXTURE_CHECKS.map(c => {
     const [nd, ap] = FIXTURE_COUNTS[c.id]?.[idx] ?? [0, 0];
-    const all = FIXTURE_COUNTS[c.id] ?? [];
-    const tnd = all.reduce((a, x) => a + x[0], 0);
-    const tap = all.reduce((a, x) => a + x[1], 0);
-    const hit = ap >= FIXTURE_RULES.item_min_applicable && tap > 0 && (nd / ap) * 100 >= (tnd / tap) * 100 + FIXTURE_RULES.item_excess_pct;
+    const hit = ap >= FIXTURE_RULES.item_min_applicable && ((ap - nd) / ap) * 100 < FIXTURE_RULES.item_done_below_pct;
     return rate(c.id, nd, ap, hit);
   });
   return { owner_id: id, name, team, outbound, dial_breakdown, dials, appointments: appts, appointment_rate_pct: dials === 0 ? null : (appts / dials) * 100, appointment_rate_flagged: flagged, contacts, contact_rate_pct: (contacts / outbound) * 100, date_proposal_calls: proposalCalls, date_proposal_rate_pct: (proposalCalls / outbound) * 100, proposals_per_contact: contacts === 0 ? null : proposals / contacts, contact_pending: pending, eligible: reviewed + waiting + unavailable + Math.round(reviewed / 2), reviewed, waiting, unavailable, items, apo_ranks: fixtureRanks(idx, appts) };

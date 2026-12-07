@@ -9,9 +9,9 @@ export type TalkAlertRules = {
  */
 item_min_applicable: number, 
 /**
- * 項目の印: 本人のできていない割合がチーム全体よりこの % 以上多い
+ * 項目の印: 本人のできた割合がこの % 未満 (チーム全体とは比べない。2026-12-07 ユーザー決定)
  */
-item_excess_pct: number, 
+item_done_below_pct: number, 
 /**
  * アポ率の印: 架電数がこの本数以上
  */
