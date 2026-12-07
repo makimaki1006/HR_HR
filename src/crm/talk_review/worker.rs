@@ -1077,10 +1077,12 @@ pub fn merge_hearing(
 
 /// 一度きりの判定し直し (2026-12-07 ユーザー決定「12 月から」「今から 6 時間は 50 並列で」):
 /// 12/1 (JST) 以降の判定済みの行のうち、前の 9 項目で判定した行を、新しい 10 項目 + 結果の段で判定し直す。
+/// 1 回目 (〜12/7 06:00) で残った行 (期限切れ・MiniMax の 402・時間切れ) を、2 回目 (12/7 日中、ユーザー「続けて」) で判定し直す。
+/// 平日の周回の判定と MiniMax の枠を分け合うので、2 回目は 20 本同時にする。
 /// 終わったら (ログの「bulk rejudge 終わり」) この処理を外す PR を出す。
 const BULK_REJUDGE_FROM: &str = "2026-11-30T15:00:00Z"; // 2026-12-01 00:00 JST
-const BULK_REJUDGE_UNTIL: &str = "2026-12-06T21:00:00Z"; // 2026-12-07 06:00 JST
-const BULK_REJUDGE_CONCURRENCY: usize = 50;
+const BULK_REJUDGE_UNTIL: &str = "2026-12-07T07:00:00Z"; // 2026-12-07 16:00 JST
+const BULK_REJUDGE_CONCURRENCY: usize = 20;
 
 /// 新しい 10 項目で判定した行か (前の 9 項目の行には無い項目で見る)
 fn judged_with_current_checks(row: &ReviewRow) -> bool {
