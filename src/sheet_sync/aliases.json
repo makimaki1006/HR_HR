@@ -12,7 +12,7 @@
     "offer": ["内定", "内定日", "内定通知日"],
     "join": ["入社", "入社日", "入社予定日"],
     "time": ["時間", "時刻", "面接時間", "開始時間"],
-    "applicant_id": ["HubSpot応募ID"]
+    "applicant_id": ["HubSpot応募ID", "応募ID"]
   },
   "status": {
     "exact": {

@@ -121,6 +121,11 @@ pub async fn sync_one(
         let Some((_, layout)) = prepared.layouts.iter().find(|(t, _)| t == tab_title) else {
             continue;
         };
+        // 応募 ID の見出しが 2 か所あると、どちらに書くか決められない。列を足し続けないよう書かない
+        if layout.ambiguous.contains(&Field::ApplicantId) {
+            errors.push(format!("タブ「{tab_title}」に応募IDの列が 2 つあるため、応募IDを書きません"));
+            continue;
+        }
         let col = match layout.cols.get(&Field::ApplicantId) {
             Some(&c) => Ok(c),
             None => {
