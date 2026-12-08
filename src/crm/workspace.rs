@@ -501,6 +501,9 @@ pub(super) struct WorkspaceQuery {
     fresh: Option<String>,
     /// 先読み (次の行・ポインタを置いた行)。画面の操作ではないので関所の背景の優先度で読む。キャッシュの鍵は変えない
     prefetch: Option<String>,
+    /// 取引の項目だけを読む（担当者・会社・電話・メモ・メール・MTG を読まない）。案件管理の契約・予定・目標の欄のように
+    /// 取引の項目しか使わない画面で、HubSpot の呼び出しを 1 回にする（2026-12-08 負荷試験の結果から）
+    deal_only: Option<String>,
 }
 
 /// 先読みが読み取りの枠から取らずに残す数 (画面の操作が枠待ちにならないように)
@@ -513,6 +516,14 @@ impl WorkspaceQuery {
     fn prefetch(&self) -> bool {
         matches!(
             self.prefetch.as_deref().map(str::trim),
+            Some("1") | Some("true")
+        )
+    }
+
+    /// `deal_only=1` / `deal_only=true` だけを真とみなす
+    fn deal_only(&self) -> bool {
+        matches!(
+            self.deal_only.as_deref().map(str::trim),
             Some("1") | Some("true")
         )
     }
@@ -615,7 +626,9 @@ pub(super) async fn get_workspace_deal(
     };
     // 4) キャッシュ。`fresh` ならその案件の全キーを捨てて読み直す (画面の「最新にする」・通話が終わった後)。
     //    レコード単位の関門が要る人 (役割が決まっていない最小権限) には、関門を通してからでないと返さない
-    let key = WorkspaceCacheKey::new(&id, &selected.deal, &selected.contact, &selected.company);
+    let deal_only = query.deal_only();
+    let key = WorkspaceCacheKey::new(&id, &selected.deal, &selected.contact, &selected.company)
+        .deal_only(deal_only);
     let gated = !role.reads_all_records();
     let cached = if query.fresh() {
         ctx.workspace_cache.invalidate_deal(&id);
@@ -675,7 +688,7 @@ pub(super) async fn get_workspace_deal(
             return Ok(cached_response(hit));
         }
         let read_epoch = ctx.workspace_cache.epoch();
-        let (body, deal) = build(&client, &ctx, owner.as_deref(), &id, selected).await?;
+        let (body, deal) = build(&client, &ctx, owner.as_deref(), &id, selected, deal_only).await?;
         // 欠けの無い成功した応答だけを入れる (読んでいる間に捨てる操作があれば入れない)
         if body.partial.is_empty() {
             ctx.workspace_cache
@@ -782,6 +795,7 @@ async fn build(
     gate_owner: Option<&str>,
     id: &str,
     mut selected: SelectedProps,
+    deal_only: bool,
 ) -> Result<(WorkspaceResponse, HubSpotRecord), Response> {
     let is_gated = gate_owner.is_some();
     let mut partials: Vec<WorkspacePartial> = Vec::new();
@@ -814,8 +828,15 @@ async fn build(
 
     // 1) 案件の本体 + 活動・担当者・会社の関連 ID (1 回)。関連ラベルの定義とステージ名 (どちらもキャッシュ) と並列。
     //    メールのスコープが無く 401/403 になったときだけ、メール抜きで読み直す
-    let mut all_types: Vec<&str> = ENGAGEMENTS.iter().map(|e| e.api_name()).collect();
-    all_types.extend(["contacts", "companies"]);
+    // 取引の項目だけのときは関連を読まない（本体とステージ名だけ）
+    let mut all_types: Vec<&str> = if deal_only {
+        Vec::new()
+    } else {
+        ENGAGEMENTS.iter().map(|e| e.api_name()).collect()
+    };
+    if !deal_only {
+        all_types.extend(["contacts", "companies"]);
+    }
     let read_deal = async {
         match client
             .get_object_with_associations("deals", id, &deal_props, &all_types)
@@ -864,6 +885,39 @@ async fn build(
             HashMap::new()
         }
     };
+    if deal_only {
+        // 取引の項目だけ: 担当者・会社・活動は読まない（空で返す）
+        let _ = label_defs;
+        let body = WorkspaceResponse {
+            deal: deal_view(&deal, &stage_labels, &portal),
+            dial: nz(&deal, "bpo_29").map(|number| WorkspaceDial {
+                number,
+                source: "deal".to_string(),
+            }),
+            contacts: Vec::new(),
+            contacts_total: 0,
+            companies: Vec::new(),
+            companies_total: 0,
+            activities: Vec::new(),
+            activities_truncated: false,
+            activity_scope: ACTIVITY_SCOPE.to_string(),
+            partial: partials,
+            selected: WorkspaceSelected {
+                deal: selected_values(Some(&deal), &selected.deal),
+                contact: selected_values(None, &selected.contact),
+                company: selected_values(None, &selected.company),
+            },
+            hubspot_portal_id: portal,
+            data_scope: DATA_SCOPE.to_string(),
+            generated_at: ctx.queue.now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            fetched_at: ctx
+                .workspace_cache
+                .now()
+                .to_rfc3339_opts(SecondsFormat::Secs, true),
+            cached: false,
+        };
+        return Ok((body, deal));
+    }
 
     // 担当者・会社の関連 (#1 で読んだ ID)。ラベルは定義から付ける (直せなければ v4 を読み直す)
     let (mut contact_refs, contacts_more) = assocs.remove("contacts").unwrap_or_default();
@@ -1120,31 +1174,7 @@ async fn build(
         contact: selected_values(primary_contact, &selected.contact),
         company: selected_values(primary_company, &selected.company),
     };
-    let stage_id = nz(&deal, "dealstage");
-    let wdeal = WorkspaceDeal {
-        id: deal.id.clone(),
-        name: nz(&deal, "dealname"),
-        stage_label: stage_id.as_ref().and_then(|s| stage_labels.get(s).cloned()),
-        stage_id,
-        pipeline_id: nz(&deal, "pipeline"),
-        owner_id: nz(&deal, "hubspot_owner_id"),
-        amount: nz(&deal, "amount"),
-        close_date: nz(&deal, "closedate"),
-        next_call_date: nz(&deal, "bpo_13"),
-        next_call_time: nz(&deal, "bpo_14"),
-        last_call_date: nz(&deal, "bpo_20"),
-        stop: WorkspaceStop {
-            prohibited_reason: nz(&deal, "bpo_3"),
-            block_reason: nz(&deal, "bpo_4"),
-            unreachable_check: nz(&deal, "bpo_10"),
-        },
-        bpo_phone: nz(&deal, "bpo_29"),
-        job_search_url: nz(&deal, "bpo_32"),
-        homepage_url: nz(&deal, "website_url"),
-        media_job_urls: nz(&deal, "recruit_media_observed_urls"),
-        job_posting_url: nz(&deal, "risuto_jigyousyokibo"),
-        deep_link: record_url(&portal, RecordType::Deal, &deal.id),
-    };
+    let wdeal = deal_view(&deal, &stage_labels, &portal);
     let fetched_at = ctx
         .workspace_cache
         .now()
@@ -1168,6 +1198,39 @@ async fn build(
         cached: false,
     };
     Ok((body, deal))
+}
+
+/// 取引の本体から画面に返す取引の項目を作る（重い応答と、取引の項目だけの軽い応答で共用）
+fn deal_view(
+    deal: &HubSpotRecord,
+    stage_labels: &HashMap<String, String>,
+    portal: &str,
+) -> WorkspaceDeal {
+    let stage_id = nz(deal, "dealstage");
+    WorkspaceDeal {
+        id: deal.id.clone(),
+        name: nz(deal, "dealname"),
+        stage_label: stage_id.as_ref().and_then(|s| stage_labels.get(s).cloned()),
+        stage_id,
+        pipeline_id: nz(deal, "pipeline"),
+        owner_id: nz(deal, "hubspot_owner_id"),
+        amount: nz(deal, "amount"),
+        close_date: nz(deal, "closedate"),
+        next_call_date: nz(deal, "bpo_13"),
+        next_call_time: nz(deal, "bpo_14"),
+        last_call_date: nz(deal, "bpo_20"),
+        stop: WorkspaceStop {
+            prohibited_reason: nz(deal, "bpo_3"),
+            block_reason: nz(deal, "bpo_4"),
+            unreachable_check: nz(deal, "bpo_10"),
+        },
+        bpo_phone: nz(deal, "bpo_29"),
+        job_search_url: nz(deal, "bpo_32"),
+        homepage_url: nz(deal, "website_url"),
+        media_job_urls: nz(deal, "recruit_media_observed_urls"),
+        job_posting_url: nz(deal, "risuto_jigyousyokibo"),
+        deep_link: record_url(&portal, RecordType::Deal, &deal.id),
+    }
 }
 
 /// 案件の取得の失敗を応答にする。関門のある人には「存在しない」も「担当外」も同じ 403 (id の存在を探らせない)

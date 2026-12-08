@@ -27,7 +27,7 @@ export function ProposalMemo({ dealId }: { dealId: string }) {
   const write = useCrmWrite({ dealId, api: contractWriteApi, onSaved: () => { setRevision(n => n + 1); } });
   useEffect(() => {
     const ctl = new AbortController();
-    void apiGet<WorkspaceResponse>(`/api/crm/workspace/deals/${encodeURIComponent(dealId)}?deal_props=teian&fresh=1`, { signal: ctl.signal }).then(r => {
+    void apiGet<WorkspaceResponse>(`/api/crm/workspace/deals/${encodeURIComponent(dealId)}?deal_props=teian&fresh=1&deal_only=1`, { signal: ctl.signal }).then(r => {
       if (ctl.signal.aborted) return;
       if (r.ok && !r.data.partial.some(p => p.part === 'selected_properties')) {
         setBase(r.data.selected.deal.teian ?? null); setLoaded(true); setError('');
