@@ -11,6 +11,14 @@ import {
 } from "../../api/client";
 import type { SalaryCheckFinding } from "../../generated/SalaryCheckFinding";
 import type { SalaryCheckResponse } from "../../generated/SalaryCheckResponse";
+import { FixesView } from "./FixesView";
+
+type View = "fixes" | "now";
+function viewFromUrl(): View {
+  return new URLSearchParams(window.location.search).get("view") === "now"
+    ? "now"
+    : "fixes";
+}
 
 /** 全件を読むので、最初の 1 回は時間がかかる。 */
 const LOAD_TIMEOUT_MS = 180_000;
@@ -238,6 +246,14 @@ export function ListingCheckScreen() {
   const [data, setData] = useState<SalaryCheckResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [view, setView] = useState<View>(viewFromUrl);
+  const switchView = (v: View): void => {
+    setView(v);
+    const url = new URL(window.location.href);
+    if (v === "now") url.searchParams.set("view", "now");
+    else url.searchParams.delete("view");
+    window.history.replaceState(null, "", url);
+  };
   const [category, setCategory] = useState<string>("");
   const [checks, setChecks] = useState<Map<string, CheckMark>>(new Map());
   const [checksReady, setChecksReady] = useState(false);
@@ -314,7 +330,9 @@ export function ListingCheckScreen() {
     setLoading(false);
   }, []);
 
+  // 今の求人の点検は HubSpot を全件読むので、そのタブを開いたときだけ読む
   useEffect(() => {
+    if (view !== "now" || data !== null) return;
     const controller = new AbortController();
     void fetchCheck(false, controller.signal).then((result) => {
       if (!controller.signal.aborted) apply(result);
@@ -322,7 +340,7 @@ export function ListingCheckScreen() {
     return () => {
       controller.abort();
     };
-  }, [apply]);
+  }, [apply, view, data]);
 
   // AirWork の求人ページは 1 秒に 1 件ずつ確かめるので、終わるまで結果を読み直す。
   const pending = data?.airwork_pending ?? 0;
@@ -387,218 +405,256 @@ export function ListingCheckScreen() {
           <div>
             <h1>求人チェック</h1>
             <p className="lc-lead">
-              HRハッカーと AirWork
-              に掲載中の求人の、給与の入力・最低賃金・記載の誤り
+              {view === "fixes"
+                ? "HRハッカー・AirWork・ブルルの直すところと、その対応"
+                : "HRハッカーと AirWork に掲載中の求人の、給与の入力・最低賃金・記載の誤り（いまの HubSpot の値）"}
             </p>
           </div>
+          {view === "now" && (
+            <button
+              type="button"
+              className="lc-reload"
+              disabled={loading}
+              onClick={reload}
+            >
+              {loading ? "読み込み中…" : "最新にする"}
+            </button>
+          )}
+        </header>
+        <div className="fx-tabs" role="tablist" aria-label="表示の切り替え">
           <button
             type="button"
-            className="lc-reload"
-            disabled={loading}
-            onClick={reload}
+            role="tab"
+            aria-selected={view === "fixes"}
+            onClick={() => {
+              switchView("fixes");
+            }}
           >
-            {loading ? "読み込み中…" : "最新にする"}
+            修正箇所（巡回の結果）
           </button>
-        </header>
-        {data !== null && (
-          <p className="lc-meta">
-            {formatTime(data.checked_at)} 時点
-            <span aria-hidden="true">｜</span>
-            HubSpot で公開中 {data.total_listings.toLocaleString("ja-JP")}{" "}
-            件（HRハッカー {data.hrh_listings.toLocaleString("ja-JP")}{" "}
-            件・AirWork {data.airwork_listings.toLocaleString("ja-JP")}{" "}
-            件）のうち指摘あり {data.flagged_listings.toLocaleString("ja-JP")}{" "}
-            件<span aria-hidden="true">｜</span>
-            最低賃金：{data.min_wage_source}
-          </p>
-        )}
-
-        {data !== null &&
-          (data.ended_listings > 0 || data.unconfirmed_listings > 0) && (
-            <p className="lc-meta">
-              {data.ended_listings > 0 && (
-                <>
-                  求人ページが無くなっていた {data.ended_listings}{" "}
-                  件は、掲載が終わったものとして除いています。
-                </>
-              )}
-              {data.unconfirmed_listings > 0 && (
-                <>
-                  求人ページを開けず、掲載中かを確かめられなかった求人が{" "}
-                  {data.unconfirmed_listings} 件含まれます。
-                </>
-              )}
-            </p>
-          )}
-
-        {data !== null && data.airwork_listings === 0 && (
-          <p className="lc-meta">
-            AirWork の求人の本文がまだ HubSpot に入っていないため、AirWork
-            の求人は点検していません。
-          </p>
-        )}
-
-        {data !== null && data.airwork_pending > 0 && (
-          <p className="lc-meta" role="status">
-            AirWork の求人ページを順に確かめています（残り{" "}
-            {data.airwork_pending}{" "}
-            件）。掲載が終わっていた求人は、確かめ終わると一覧から外れます。
-          </p>
-        )}
-
-        {error !== null && (
-          <p className="lc-error" role="alert">
-            {error}
-          </p>
-        )}
-        {data === null && loading && (
-          <p className="lc-loading" role="status">
-            掲載中の求人を読んでいます。1 分ほどかかることがあります。
-          </p>
-        )}
-
-        {data !== null && (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={view === "now"}
+            onClick={() => {
+              switchView("now");
+            }}
+          >
+            いまの求人の点検
+          </button>
+        </div>
+        {view === "fixes" ? (
+          <FixesView />
+        ) : (
           <>
-            <section className="lc-summary" aria-label="件数">
-              <div className="lc-figure lc-figure-strong">
-                <span className="lc-figure-label">桁の誤り・最低賃金</span>
-                <strong>{total("strong")}</strong>
-                <span className="lc-figure-unit">件</span>
-              </div>
-              <div className="lc-figure lc-figure-mismatch">
-                <span className="lc-figure-label">本文との食い違い</span>
-                <strong>{total("mismatch")}</strong>
-                <span className="lc-figure-unit">件</span>
-              </div>
-              <div className="lc-figure lc-figure-text">
-                <span className="lc-figure-label">記載の誤り</span>
-                <strong>{total("text")}</strong>
-                <span className="lc-figure-unit">件</span>
-              </div>
-              <div className="lc-figure lc-figure-unknown">
-                <span className="lc-figure-label">判断できないもの</span>
-                <strong>{total("unknown")}</strong>
-                <span className="lc-figure-unit">件</span>
-              </div>
-            </section>
+            {data !== null && (
+              <p className="lc-meta">
+                {formatTime(data.checked_at)} 時点
+                <span aria-hidden="true">｜</span>
+                HubSpot で公開中 {data.total_listings.toLocaleString(
+                  "ja-JP",
+                )}{" "}
+                件（HRハッカー {data.hrh_listings.toLocaleString("ja-JP")}{" "}
+                件・AirWork {data.airwork_listings.toLocaleString("ja-JP")}{" "}
+                件）のうち指摘あり{" "}
+                {data.flagged_listings.toLocaleString("ja-JP")} 件
+                <span aria-hidden="true">｜</span>
+                最低賃金：{data.min_wage_source}
+              </p>
+            )}
 
-            <div className="lc-filter" role="group" aria-label="区分で絞り込む">
-              <button
-                type="button"
-                aria-pressed={category === ""}
-                onClick={() => {
-                  setCategory("");
-                }}
-              >
-                すべて
-              </button>
-              {data.counts.map((c) => (
-                <button
-                  key={c.category}
-                  type="button"
-                  aria-pressed={category === c.category}
-                  onClick={() => {
-                    setCategory(c.category);
-                  }}
-                >
-                  {c.label}
-                  <span className="lc-filter-count">{c.count}</span>
-                </button>
-              ))}
-            </div>
-
-            <div className="lc-check-bar">
-              <label>
-                <input
-                  type="checkbox"
-                  checked={onlyOpen}
-                  onChange={(e) => {
-                    setOnlyOpen(e.target.checked);
-                  }}
-                />
-                まだ手を付けていない指摘だけ出す
-              </label>
-              <span className="lc-note">
-                「直した」「問題ない」は巡回のシート（修正箇所
-                一覧）と同じ記録です。どちらで付けても両方に出ます。
-              </span>
-              {checkError !== null && (
-                <span className="lc-error" role="alert">
-                  {checkError}
-                </span>
+            {data !== null &&
+              (data.ended_listings > 0 || data.unconfirmed_listings > 0) && (
+                <p className="lc-meta">
+                  {data.ended_listings > 0 && (
+                    <>
+                      求人ページが無くなっていた {data.ended_listings}{" "}
+                      件は、掲載が終わったものとして除いています。
+                    </>
+                  )}
+                  {data.unconfirmed_listings > 0 && (
+                    <>
+                      求人ページを開けず、掲載中かを確かめられなかった求人が{" "}
+                      {data.unconfirmed_listings} 件含まれます。
+                    </>
+                  )}
+                </p>
               )}
-            </div>
 
-            {data.findings.length === 0 && (
-              <p className="lc-empty">指摘はありません。</p>
+            {data !== null && data.airwork_listings === 0 && (
+              <p className="lc-meta">
+                AirWork の求人の本文がまだ HubSpot に入っていないため、AirWork
+                の求人は点検していません。
+              </p>
             )}
 
-            {tiers.strong.length > 0 && (
-              <section className="lc-section lc-section-strong">
-                <h2>桁の誤り・最低賃金</h2>
-                <p className="lc-note">
-                  額の桁が給与の種類と合わないもの、時給に直すと都道府県の最低賃金を下回るもの。
-                </p>
-                <Rows
-                  groups={tiers.strong}
-                  tier="strong"
-                  checks={checks}
-                  onSet={checksReady ? setCheck : null}
-                />
-              </section>
+            {data !== null && data.airwork_pending > 0 && (
+              <p className="lc-meta" role="status">
+                AirWork の求人ページを順に確かめています（残り{" "}
+                {data.airwork_pending}{" "}
+                件）。掲載が終わっていた求人は、確かめ終わると一覧から外れます。
+              </p>
             )}
 
-            {tiers.mismatch.length > 0 && (
-              <section className="lc-section lc-section-mismatch">
-                <h2>本文との食い違い</h2>
-                <p className="lc-note">
-                  入力した額と、給与補足の文に書いた額が違うもの。AirWork
-                  は、固定残業代の「あり／なし」と給与の詳細の文が合わないもの。
-                </p>
-                <Rows
-                  groups={tiers.mismatch}
-                  tier="mismatch"
-                  checks={checks}
-                  onSet={checksReady ? setCheck : null}
-                />
-              </section>
+            {error !== null && (
+              <p className="lc-error" role="alert">
+                {error}
+              </p>
+            )}
+            {data === null && loading && (
+              <p className="lc-loading" role="status">
+                掲載中の求人を読んでいます。1 分ほどかかることがあります。
+              </p>
             )}
 
-            {tiers.text.length > 0 && (
-              <section className="lc-section lc-section-text">
-                <h2>記載の誤り</h2>
-                <p className="lc-note">
-                  書きかけの語、文字化け、金額の書き間違い、空の欄、題名・キャッチコピーと入力した給与の食い違い、年間休日の食い違い。
-                </p>
-                <Rows
-                  groups={tiers.text}
-                  tier="text"
-                  checks={checks}
-                  onSet={checksReady ? setCheck : null}
-                />
-              </section>
-            )}
+            {data !== null && (
+              <>
+                <section className="lc-summary" aria-label="件数">
+                  <div className="lc-figure lc-figure-strong">
+                    <span className="lc-figure-label">桁の誤り・最低賃金</span>
+                    <strong>{total("strong")}</strong>
+                    <span className="lc-figure-unit">件</span>
+                  </div>
+                  <div className="lc-figure lc-figure-mismatch">
+                    <span className="lc-figure-label">本文との食い違い</span>
+                    <strong>{total("mismatch")}</strong>
+                    <span className="lc-figure-unit">件</span>
+                  </div>
+                  <div className="lc-figure lc-figure-text">
+                    <span className="lc-figure-label">記載の誤り</span>
+                    <strong>{total("text")}</strong>
+                    <span className="lc-figure-unit">件</span>
+                  </div>
+                  <div className="lc-figure lc-figure-unknown">
+                    <span className="lc-figure-label">判断できないもの</span>
+                    <strong>{total("unknown")}</strong>
+                    <span className="lc-figure-unit">件</span>
+                  </div>
+                </section>
 
-            {tiers.unknown.length > 0 && (
-              <details className="lc-section lc-section-unknown">
-                <summary>
-                  判断できないもの（
-                  {tiers.unknown.reduce(
-                    (sum, g) => sum + g.items.length,
-                    0,
-                  )}{" "}
-                  件）
-                </summary>
-                <p className="lc-note">
-                  働く時間や日数が分からず、最低賃金と比べられなかった求人。
-                </p>
-                <Rows
-                  groups={tiers.unknown}
-                  tier="unknown"
-                  checks={checks}
-                  onSet={checksReady ? setCheck : null}
-                />
-              </details>
+                <div
+                  className="lc-filter"
+                  role="group"
+                  aria-label="区分で絞り込む"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={category === ""}
+                    onClick={() => {
+                      setCategory("");
+                    }}
+                  >
+                    すべて
+                  </button>
+                  {data.counts.map((c) => (
+                    <button
+                      key={c.category}
+                      type="button"
+                      aria-pressed={category === c.category}
+                      onClick={() => {
+                        setCategory(c.category);
+                      }}
+                    >
+                      {c.label}
+                      <span className="lc-filter-count">{c.count}</span>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="lc-check-bar">
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={onlyOpen}
+                      onChange={(e) => {
+                        setOnlyOpen(e.target.checked);
+                      }}
+                    />
+                    まだ手を付けていない指摘だけ出す
+                  </label>
+                  <span className="lc-note">
+                    「直した」「問題ない」は巡回のシート（修正箇所
+                    一覧）と同じ記録です。どちらで付けても両方に出ます。
+                  </span>
+                  {checkError !== null && (
+                    <span className="lc-error" role="alert">
+                      {checkError}
+                    </span>
+                  )}
+                </div>
+
+                {data.findings.length === 0 && (
+                  <p className="lc-empty">指摘はありません。</p>
+                )}
+
+                {tiers.strong.length > 0 && (
+                  <section className="lc-section lc-section-strong">
+                    <h2>桁の誤り・最低賃金</h2>
+                    <p className="lc-note">
+                      額の桁が給与の種類と合わないもの、時給に直すと都道府県の最低賃金を下回るもの。
+                    </p>
+                    <Rows
+                      groups={tiers.strong}
+                      tier="strong"
+                      checks={checks}
+                      onSet={checksReady ? setCheck : null}
+                    />
+                  </section>
+                )}
+
+                {tiers.mismatch.length > 0 && (
+                  <section className="lc-section lc-section-mismatch">
+                    <h2>本文との食い違い</h2>
+                    <p className="lc-note">
+                      入力した額と、給与補足の文に書いた額が違うもの。AirWork
+                      は、固定残業代の「あり／なし」と給与の詳細の文が合わないもの。
+                    </p>
+                    <Rows
+                      groups={tiers.mismatch}
+                      tier="mismatch"
+                      checks={checks}
+                      onSet={checksReady ? setCheck : null}
+                    />
+                  </section>
+                )}
+
+                {tiers.text.length > 0 && (
+                  <section className="lc-section lc-section-text">
+                    <h2>記載の誤り</h2>
+                    <p className="lc-note">
+                      書きかけの語、文字化け、金額の書き間違い、空の欄、題名・キャッチコピーと入力した給与の食い違い、年間休日の食い違い。
+                    </p>
+                    <Rows
+                      groups={tiers.text}
+                      tier="text"
+                      checks={checks}
+                      onSet={checksReady ? setCheck : null}
+                    />
+                  </section>
+                )}
+
+                {tiers.unknown.length > 0 && (
+                  <details className="lc-section lc-section-unknown">
+                    <summary>
+                      判断できないもの（
+                      {tiers.unknown.reduce(
+                        (sum, g) => sum + g.items.length,
+                        0,
+                      )}{" "}
+                      件）
+                    </summary>
+                    <p className="lc-note">
+                      働く時間や日数が分からず、最低賃金と比べられなかった求人。
+                    </p>
+                    <Rows
+                      groups={tiers.unknown}
+                      tier="unknown"
+                      checks={checks}
+                      onSet={checksReady ? setCheck : null}
+                    />
+                  </details>
+                )}
+              </>
             )}
           </>
         )}

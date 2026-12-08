@@ -314,3 +314,30 @@
 .lc-check-by { color: #888; font-size: 11px; }
 .lc-check-bar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 8px 0 12px; font-size: 13px; }
 .lc-check-bar label { display: inline-flex; gap: 4px; align-items: center; }
+
+/* 表示の切り替え（修正箇所 / いまの求人の点検） */
+.fx-tabs { display: flex; gap: 0; border-bottom: 1px solid #cfc9bd; margin: 4px 0 14px; }
+.fx-tabs button { background: none; border: none; border-bottom: 3px solid transparent; padding: 8px 16px; font-size: 14px; color: #555; cursor: pointer; }
+.fx-tabs button[aria-selected="true"] { border-bottom-color: #8a2a1f; color: #222; font-weight: 700; }
+
+/* 修正箇所 */
+.fx-summary { display: flex; flex-wrap: wrap; gap: 24px; align-items: stretch; margin: 10px 0 16px; }
+.fx-total { display: flex; flex-direction: column; justify-content: center; padding: 12px 20px; border: 1px solid #cfc9bd; background: #fbfaf7; min-width: 220px; }
+.fx-total-label { font-size: 12px; color: #555; }
+.fx-total strong { font-size: 40px; line-height: 1.1; color: #8a2a1f; }
+.fx-total-unit { font-size: 12px; color: #555; }
+.fx-media { border-collapse: collapse; font-size: 13px; }
+.fx-media th, .fx-media td { border: 1px solid #cfc9bd; padding: 6px 14px; text-align: center; }
+.fx-media thead th { background: #ece8df; }
+.fx-media tbody th { text-align: left; font-weight: 600; }
+.fx-media td.fx-open { color: #8a2a1f; font-weight: 700; }
+.fx-filters { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin-bottom: 14px; font-size: 13px; }
+.fx-filters label { display: inline-flex; gap: 6px; align-items: center; }
+.fx-filters select { font-size: 13px; padding: 3px 6px; }
+.fx-owner h2 { font-size: 15px; margin: 18px 0 6px; padding-bottom: 4px; border-bottom: 2px solid #222; }
+.fx-owner-count { font-size: 12px; font-weight: 400; color: #666; margin-left: 10px; }
+.fx-state { white-space: nowrap; font-size: 12px; }
+.fx-state label { display: flex; gap: 4px; align-items: center; cursor: pointer; margin-bottom: 2px; }
+.fx-row-done { background: #e6efe1; }
+.fx-row-fine { color: #888; }
+.fx-table .lc-tag { display: inline-block; margin-right: 8px; }

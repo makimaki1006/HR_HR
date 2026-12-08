@@ -31,7 +31,7 @@ const NOT_COVERED: [(&str, &str); 2] = [
     ),
     ("リクロジメディア", "巡回の対象に入っていない"),
 ];
-const LIST_HEADER: [&str; 16] = [
+const LIST_HEADER: [&str; 17] = [
     "担当",
     "会社名・事業所名",
     "媒体",
@@ -48,8 +48,9 @@ const LIST_HEADER: [&str; 16] = [
     "案件名・題名",
     "メモ",
     "求人の鍵",
+    "求人ページのURL",
 ];
-const LIST_WIDTHS: [(&str, i64); 16] = [
+const LIST_WIDTHS: [(&str, i64); 17] = [
     ("担当", 100),
     ("会社名・事業所名", 190),
     ("媒体", 80),
@@ -66,6 +67,7 @@ const LIST_WIDTHS: [(&str, i64); 16] = [
     ("問題ない", 64),
     ("メモ", 200),
     ("求人の鍵", 110),
+    ("求人ページのURL", 110),
 ];
 const WEEK_WIDTHS: [(&str, i64); 20] = [
     ("状態", 120),
@@ -200,6 +202,7 @@ impl Item {
             "案件名・題名" => &self.title,
             "メモ" => &self.memo,
             "求人の鍵" => &self.key,
+            "求人ページのURL" => &self.page,
             _ => "",
         };
         v.to_string()
@@ -1010,7 +1013,7 @@ pub(super) async fn rebuild(sa: &GoogleSa, sheet: &str) -> Result<String, String
         .position(|x| *x == "求人の鍵")
         .expect("列");
     reqs.push(cell_fmt(
-        rng(lw, 1, items.len() + 1, kc, kc + 1),
+        rng(lw, 1, items.len() + 1, kc, kc + 2),
         json!({"textFormat": {"foregroundColor": gray(), "fontSize": 8}}),
         "userEnteredFormat.textFormat",
     ));

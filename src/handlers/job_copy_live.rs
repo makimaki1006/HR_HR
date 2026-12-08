@@ -2286,6 +2286,7 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
             "/api/listing-check/checks",
             get(listing_checks::read_checks).post(listing_checks::write_check),
         )
+        .route("/api/listing-check/fixes", get(listing_checks::read_fixes))
         .merge(drafts::router(state, access.clone()))
         .merge(saved_notes::router())
         .layer(Extension(access))

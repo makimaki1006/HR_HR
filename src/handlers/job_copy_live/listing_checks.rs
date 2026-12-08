@@ -389,6 +389,7 @@ pub(super) async fn write_check(
     // 鍵の順（読む側は キャッシュ → 記録）と逆にならないよう、記録の鍵を放してからキャッシュを捨てる
     drop(_guard);
     *cache().lock().await = None;
+    *fixes_cache().lock().await = None;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(json!({"ok": true, "at": at, "by": actor})),
@@ -435,4 +436,68 @@ async fn write_list_cells(
     .await
     .map(|_| ())
     .map_err(|e| format!("一覧のチェックボックスを書けなかった ({e:?})"))
+}
+
+/// `GET /api/listing-check/fixes`: 巡回のシートの「修正箇所 一覧」をアプリで見るための行（3 媒体）。
+/// 対応（直した・問題ない）は記録の値。シートで付けた分は先に記録へ写す（20 秒共有、付けたら捨てる）。
+pub(super) async fn read_fixes(
+    State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
+    session: Session,
+) -> Result<Response, ReadError> {
+    authorized_user(&state, &access, &session).await?;
+    let (sa, sheet) = patrol().ok_or(unavailable())?;
+    let mut held = fixes_cache().lock().await;
+    if let Some((at, v)) = held.as_ref() {
+        if at.elapsed() < CACHE_TTL {
+            return Ok(([(header::CACHE_CONTROL, "no-store")], Json(v.clone())).into_response());
+        }
+    }
+    let guard = lock().lock().await;
+    let fail = |e: String| {
+        tracing::warn!("修正箇所の一覧: {e}");
+        unavailable()
+    };
+    let mut rec = read(sa, sheet).await.map_err(fail)?;
+    if let Err(e) = pull_sheet_edits(sa, sheet, &mut rec).await {
+        tracing::warn!("修正箇所の一覧: シートの一覧を読めなかった（{e}）");
+    }
+    let values = fix::read_values(sa, sheet, LIST_TAB).await.map_err(fail)?;
+    let made = fix::read_values(sa, sheet, fix::SUM_TAB)
+        .await
+        .ok()
+        .and_then(|v| v.first().and_then(|r| r.first()).cloned())
+        .unwrap_or_default();
+    drop(guard);
+    let head = values.first().cloned().unwrap_or_default();
+    let col = |r: &[String], name: &str| {
+        head.iter()
+            .position(|h| h == name)
+            .and_then(|i| r.get(i))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let rows: Vec<Value> = values
+        .iter()
+        .skip(1)
+        .filter_map(|r| {
+            let key = key_of_list_row(&head, r)?;
+            let m = rec.marks.get(&key).cloned().unwrap_or_default();
+            Some(json!({
+                "owner": col(r, "担当"), "company": col(r, "会社名・事業所名"), "media": key.0,
+                "listing_id": key.1, "category": key.2, "detail": col(r, "直すところ（内容）"),
+                "status": col(r, "状態"), "severity": col(r, "強さ"), "first_seen": col(r, "初めて出た日"),
+                "job_id": col(r, "求人ID"), "title": col(r, "案件名・題名"), "page": col(r, "求人ページのURL"),
+                "state": m.state, "at": m.at, "by": m.by,
+            }))
+        })
+        .collect();
+    let v = json!({ "made": made.trim_start_matches("修正箇所の集計").trim(), "rows": rows });
+    *held = Some((Instant::now(), v.clone()));
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(v)).into_response())
+}
+
+fn fixes_cache() -> &'static Mutex<Option<(Instant, Value)>> {
+    static C: OnceLock<Mutex<Option<(Instant, Value)>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(None))
 }
