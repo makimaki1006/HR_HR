@@ -13,7 +13,7 @@ import { publicationLabel } from './hubspotListings';
 import type { BillingEntry } from './timelineModel';
 
 interface DealApplications {
-  listings: { listing_id: string; total?: number; by_date?: Record<string, number>; fetched_at?: string; error?: string; indeed_weekly_perf?: unknown; airwork_weekly_perf?: unknown }[];
+  listings: { listing_id: string; total?: number; missing_date?: number; by_date?: Record<string, number>; fetched_at?: string; error?: string; indeed_weekly_perf?: unknown; airwork_weekly_perf?: unknown }[];
   shared_applications: number;
   shared_by_date?: Record<string, number>;
   company?: { id: string; name: string } | null;
@@ -32,6 +32,8 @@ export interface DealData {
   /** 求人ごとの本文・画像・公開状況の履歴。古い応答には無い。 */
   changes?: Record<string, ListingChanges> | undefined;
   perf: Map<string, HrhPerformanceCollection | undefined>;
+  /** 求人ごとの、応募日も作成日も分からない応募の数（取得できた応募のうち）。 */
+  undated?: Map<string, number> | undefined;
   company: { id: string; name: string } | null;
 }
 
@@ -76,6 +78,7 @@ export async function loadDealData(dealId: string, name: string, signal: AbortSi
     data.shared = apps.data.shared_applications;
     data.overlap = apps.data.shared_by_date ?? {};
     data.fetched = new Map(rows.map(row => [row.id, applicationsCutoffDate({ overallApplications: { fetchedAt: find(row.id)?.fetched_at } })]));
+    data.undated = new Map(rows.map(row => [row.id, find(row.id)?.missing_date ?? 0]));
     data.perf = new Map(rows.map(row => [row.id, indeedWeeklyPerformance(weeklyPerfRaw(find(row.id) ?? {}, row.media), row.media, row.media_job_id)]));
     data.company = apps.data.company ?? null;
   }
@@ -94,6 +97,7 @@ export function dealInputs(data: DealData, billingByJob: Readonly<Record<string,
     return {
       id: row.id, title: row.title ?? '求人名なし', media: row.media, ended,
       byDate: data.applications.get(row.id) ?? null,
+      undated: data.undated?.get(row.id) ?? 0,
       billing,
       fetchedDate: data.fetched.get(row.id) ?? null,
       // AirWork の実績が無い求人と、掲載を終えていて課金の記録が 1 つも無い求人（実績を集める前に終わった古い求人など）は、

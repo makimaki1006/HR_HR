@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import type { EChartsCoreOption } from 'echarts/core';
 import { EChart } from '../../components/EChart';
 import { mediaLabel } from './hubspotListings';
@@ -7,6 +7,7 @@ import type { HrhPerformanceCollection } from './hrhPerformanceModel';
 import { weekStart } from './dealSummaryModel';
 import { ChoiceSwitch } from './StatusSwitch';
 import { addDays, formatDay } from './timelineModel';
+import { isIsoDay, useDealViewChoice, useDealViewList, useDealViewText } from './dealViewState';
 
 /** 案件ページの「媒体ごと」。AirWork と HRハッカーの週ごとの実績を、媒体ごとに足して見せる。 */
 type Media = 'airwork' | 'hrh';
@@ -190,12 +191,13 @@ function OccupationPicker({ names, counts, total, picked, onChange }: { names: r
 }
 type Row = Pick<HubSpotListing, 'id' | 'media' | 'summary'>;
 
-export function MediaPerformance({ rows: allRows, perf, contract, today }: { rows: readonly Row[]; perf: ReadonlyMap<string, HrhPerformanceCollection | undefined>; contract: { start: string | null; end: string | null }; today: string }) {
-  const [view, setView] = useState<View>('contract');
-  const [occupations, setOccupations] = useState<string[]>([]);
-  const [customFrom, setCustomFrom] = useState<string>('');
-  const [customTo, setCustomTo] = useState<string>('');
-  const [mediaFilter, setMediaFilter] = useState<'all' | Media>('all');
+export function MediaPerformance({ viewOwner = 'none', rows: allRows, perf, contract, today }: { /** URL に残す状態の持ち主（案件 ID など）。 */ viewOwner?: string; rows: readonly Row[]; perf: ReadonlyMap<string, HrhPerformanceCollection | undefined>; contract: { start: string | null; end: string | null }; today: string }) {
+  // 選んだ期間・媒体・職種は URL に残す（タブの行き来・戻る・再読み込みで同じ状態に戻る）。
+  const [view, setView] = useDealViewChoice<View>(viewOwner, 'ds_mp', 'contract', VIEWS.map(item => item.key));
+  const [occupations, setOccupations] = useDealViewList(viewOwner, 'ds_occ');
+  const [customFrom, setCustomFrom] = useDealViewText(viewOwner, 'ds_mfrom', isIsoDay);
+  const [customTo, setCustomTo] = useDealViewText(viewOwner, 'ds_mto', isIsoDay);
+  const [mediaFilter, setMediaFilter] = useDealViewChoice<'all' | Media>(viewOwner, 'ds_mpm', 'all', ['all', 'hrh', 'airwork']);
   const mediaRows = allRows.filter(row => (row.media === 'airwork' || row.media === 'hrh') && (mediaFilter === 'all' || row.media === mediaFilter));
   const mediaSwitch = <ChoiceSwitch label="媒体" value={mediaFilter} options={[{ key: 'all', label: 'すべての媒体' }, { key: 'hrh', label: 'HRハッカー' }, { key: 'airwork', label: 'AirWork' }]} onChange={setMediaFilter} />;
   const counts = new Map<string, number>();
@@ -204,6 +206,9 @@ export function MediaPerformance({ rows: allRows, perf, contract, today }: { row
   const picked = occupations.filter(name => counts.has(name));
   const rows = picked.length === 0 ? mediaRows : mediaRows.filter(row => picked.includes(occupationOf(row)));
   const data = mediaWeeks(rows, perf);
+  // 週ごとの実績が 1 週も無い求人（取り込めていない・読めない）は合計に入らない。数を出して黙って外さない。
+  const noPerf = rows.filter(row => (row.media === 'airwork' || row.media === 'hrh') && (perf.get(row.id)?.rows.length ?? 0) === 0);
+  const noPerfText = noPerf.length ? `週ごとの実績が無い求人 ${String(noPerf.length)}件（${MEDIA.flatMap(m => { const n = noPerf.filter(row => row.media === m).length; return n ? [`${mediaLabel(m)} ${String(n)}件`] : []; }).join('・')}）は、合計に入っていません。` : null;
   const present = MEDIA.filter(m => data.byMedia[m]);
   const occupationSelect = names.length > 1 && <OccupationPicker names={names} counts={counts} total={mediaRows.length} picked={picked} onChange={setOccupations} />;
   if (!present.length) return <div className="mp-root"><div className="mp-head">{mediaSwitch}{occupationSelect}</div><p className="ds-note">{picked.length === 0 ? '' : `「${picked.join('」「')}」の求人に、`}AirWork・HRハッカーの週ごとの実績がある求人がありません。</p></div>;
@@ -269,7 +274,9 @@ export function MediaPerformance({ rows: allRows, perf, contract, today }: { row
     <div className="mp-head"><ChoiceSwitch label="期間" value={view} options={VIEWS} onChange={setView} />{mediaSwitch}{occupationSelect}</div>
     {view === 'custom' && <div className="mp-custom"><input type="date" aria-label="期間の始まりの日" value={customFrom} max={customTo || today} onChange={event => { setCustomFrom(event.target.value); }} /><span aria-hidden="true">〜</span><input type="date" aria-label="期間の終わりの日" value={customTo} min={customFrom || undefined} max={today} onChange={event => { setCustomTo(event.target.value); }} /></div>}
     {range && <p className="ds-note mp-range">{range}</p>}
+    {noPerfText && view !== 'weekly' && <p className="ds-note mp-range">{noPerfText}</p>}
     {view === 'contract' && !contract.start ? <p className="ds-note">この案件の契約開始日が分からないため、契約期間の合計は出せません。「契約・成果」で契約開始日を入れると出ます。</p>
+      : view === 'contract' && contract.start && contract.start > today ? <p className="ds-note">契約は {formatDay(contract.start)} に始まります。まだ契約期間の数字はありません。前の実績は「今までの合計」で見られます。</p>
       : view === 'custom' && !customReady ? <p className="ds-note">{customFrom !== '' && customTo !== '' ? '始まりの日を、終わりの日より前にしてください。' : '始まりと終わりの日を選ぶと、その期間にかかる週を足して出します。'}</p>
       : view !== 'weekly' && usedWeeks.length === 0 ? <p className="ds-note">この期間に、AirWork・HRハッカーの週ごとの実績が入っている週がありません。</p>
       : view === 'weekly' ? <div className="mp-grid">{CHARTS.map(chart => <div key={chart.key}><p className="mp-label">{chart.label}（週）</p><EChart option={weeklyOption(data, chart)} testId={`mp-weekly-${chart.key}`} height={180} renderer="svg" /></div>)}</div>

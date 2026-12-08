@@ -19,6 +19,8 @@ export interface DealListingInput {
   ended: boolean;
   /** 応募日別の件数。取得できていないときは null。 */
   byDate: Record<string, number> | null;
+  /** 応募日も作成日も分からず、byDate に入っていない応募の数（取得できた応募のうち）。 */
+  undated?: number;
   /** この求人の課金 (課金CSV)。取り込みが無ければ空。 */
   billing: readonly BillingEntry[];
   /** この求人の応募データを取得した日 (JST)。分からないときは null。 */
@@ -432,7 +434,7 @@ export function eventWeekMarks(events: readonly Pick<DealEvent, 'n' | 'date' | '
   return [...marks.values()].sort((a, b) => a.index - b.index).map(mark => ({ ...mark, numbers: [...mark.numbers].sort((a, b) => a - b) }));
 }
 
-export interface MediaCutoff { media: 'hrh' | 'airwork' | 'reclogi'; lastApplication: string | null; lastBilling: string | null; /** 応募の記録を取得できた求人がある（最後の応募が無ければ「なし」、取得できていなければ「不明」）。 */ fetched: boolean }
+export interface MediaCutoff { media: 'hrh' | 'airwork' | 'reclogi'; lastApplication: string | null; lastBilling: string | null; /** 応募日の分からない応募の数。 */ undated: number; /** 応募の記録を取得できた求人がある（最後の応募が無ければ「なし」、取得できていなければ「不明」）。 */ fetched: boolean }
 
 /** 媒体ごとの、応募と課金がどの日まであるか。 */
 export function mediaCutoffs(listings: readonly DealListingInput[]): MediaCutoff[] {
@@ -440,7 +442,7 @@ export function mediaCutoffs(listings: readonly DealListingInput[]): MediaCutoff
     const own = listings.filter(listing => listing.media === media);
     const dates = own.flatMap(listing => Object.entries(listing.byDate ?? {}).filter(([, count]) => count > 0).map(([date]) => date));
     const ends = own.flatMap(listing => listing.billing.map(entry => entry.end));
-    return { media, lastApplication: dates.length ? dates.reduce((a, b) => a > b ? a : b) : null, lastBilling: ends.length ? ends.reduce((a, b) => a > b ? a : b) : null, fetched: own.some(listing => listing.byDate !== null) };
+    return { media, lastApplication: dates.length ? dates.reduce((a, b) => a > b ? a : b) : null, lastBilling: ends.length ? ends.reduce((a, b) => a > b ? a : b) : null, undated: own.reduce((sum, listing) => sum + (listing.undated ?? 0), 0), fetched: own.some(listing => listing.byDate !== null) };
   });
 }
 

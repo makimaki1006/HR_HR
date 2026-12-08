@@ -8,7 +8,8 @@ const api = vi.hoisted(() => vi.fn());
 vi.mock('../../api/client', async original => ({ ...await original<typeof import('../../api/client')>(), apiGet: api }));
 const charts = vi.hoisted(() => new Map<string, unknown>());
 vi.mock('../../components/EChart', () => ({ EChart: ({ testId, option }: { testId: string; option: unknown }) => { charts.set(testId, option); return <div data-testid={testId} />; } }));
-afterEach(() => { cleanup(); vi.resetAllMocks(); });
+// 選んだタブなどは URL に残るので、テストごとに URL を戻す。
+afterEach(() => { cleanup(); vi.resetAllMocks(); window.history.replaceState(null, '', '/'); });
 const row = (id: string, title: string, status: string): HubSpotListing => ({ id, media: 'hrh', media_job_id: `m${id}`, account_id: null, title, prefecture: null, municipality: null, category: null, publication_status: status, last_csv_detected_at: null, application_count: null });
 
 it('案件の合計: 20/9/10/0 → 39件、前の4週31件、課金6万円 → 1件あたり1,538円', async () => {

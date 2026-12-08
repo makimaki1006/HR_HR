@@ -10,15 +10,20 @@ import type { DealViewPairs } from './weeklyBenchmark';
 import type { BenchmarkState, BenchTarget } from './weeklyBenchmark';
 import { benchmarkSeries, BenchmarkLegend, endLabelOffsets, ExpectedBlock, roundCount } from './WeeklyBenchmarkParts';
 import './weekly-benchmark.css';
+import { useDealViewChoice } from './dealViewState';
 
 type Mode = 'cumulative' | 'weekly' | 'table';
+const MODES: readonly Mode[] = ['cumulative', 'weekly', 'table'];
 type Scale = 'total' | 'per';
+const SCALES: readonly Scale[] = ['total', 'per'];
 const LINE = '#0d6e7a';
 const BAR = '#3f6fb0';
 const TODAY = '#c0392b';
 const monthDay = (date: string) => formatDay(date).slice(5);
 
 export interface WeeklyProps {
+  /** URL に残す状態の持ち主（案件 ID など）。 */
+  viewOwner?: string;
   noun: string;
   series: WeeklySeries;
   cumulative: CumulativeSeries;
@@ -59,25 +64,32 @@ export function WeeklyApplications(props: WeeklyProps) {
   const benchmark: BenchmarkState = useWeeklyBenchmark(props.benchTarget ?? null, contractBasis ? cumulative.weeks.length : 0, !contractLoading);
   const listingCount = props.listingCount ?? 1;
   // 案件全体で見るか、求人 1 件あたりで見るか。応募の多い案件でも平均の線と比べやすくする。
-  const [scale, setScale] = useState<Scale>('total');
+  const [scale, setScale] = useDealViewChoice<Scale>(props.viewOwner ?? 'none', 'ds_scale', 'total', SCALES);
   const per = scale === 'per' && listingCount > 1;
   const bench = benchmark.status === 'ready' && contractBasis ? benchLines(benchmark.data, 'deal', cumulative.weeks.length, per ? 1 : listingCount) : null;
   const ownLine = per ? cumulative.cumulative.map(n => roundCount(n / listingCount)) : cumulative.cumulative;
   const lastIndex0 = ownLine.length - 1;
   const ownOffset = endLabelOffsets(ownLine, bench).own;
-  const avgAtEnd = bench?.all[lastIndex0] ?? null;
-  const ownAtEnd = ownLine[lastIndex0] ?? null;
+  // 最後の 7 日がまだ途中（今日を含む）なら、平均（7 日そろった週だけで作る）とは直前のそろった週で比べる。
+  const lastWeek = cumulative.weeks.at(-1);
+  const partialLast = contractBasis && lastWeek !== undefined && addDays(lastWeek, 6) > today;
+  const compareIndex = partialLast ? lastIndex0 - 1 : lastIndex0;
+  const avgAtEnd = compareIndex >= 0 ? bench?.all[compareIndex] ?? null : null;
+  const ownAtEnd = compareIndex >= 0 ? ownLine[compareIndex] ?? null : null;
+  const partialNote = partialLast && bench ? compareIndex >= 0 ? '（今の週はまだ途中なので、その前の週までの累計で比べています）' : '（最初の 7 日がたつと、平均と比べます）' : '';
   // 応募が 0 件・平均の 1 割に届かないときは「約 0.0 倍」と言わず、件数どうしで伝える。
   const ratioText = avgAtEnd === null || avgAtEnd <= 0 || ownAtEnd === null ? null
     : ownAtEnd === 0 ? `まだ応募がありません（同じ週の弊社の全案件の平均は約 ${String(per ? roundCount(avgAtEnd) : Math.round(avgAtEnd * 10) / 10)} 件）。`
     : ownAtEnd / avgAtEnd < 0.1 ? `いまの累計は ${String(ownAtEnd)} 件で、同じ週の弊社の全案件の平均（約 ${String(per ? roundCount(avgAtEnd) : Math.round(avgAtEnd * 10) / 10)} 件）の 1 割に届いていません。`
     : ownAtEnd / avgAtEnd < 0.95 ? `いまの累計は、同じ週の弊社の全案件の平均の約 ${String(Math.round(ownAtEnd / avgAtEnd * 10))} 割です。`
     : `いまの累計は、同じ週の弊社の全案件の平均の約 ${(ownAtEnd / avgAtEnd).toFixed(1)} 倍です。`;
+  const ratioLine = ratioText === null ? (partialNote ? partialNote.replace(/^（|）$/g, '') + '。' : null) : ratioText + partialNote;
   const benchState: BenchmarkState = benchmark.status === 'ready' && !bench ? { status: 'off' } : benchmark;
   const rate = benchmark.status === 'ready' ? pickRate(benchmark.data) : null;
   const expected = rate && props.viewPairs && cumulative.basis === 'contract' ? expectedFrom(props.viewPairs.views, props.viewPairs.apps, rate.perView, rate.label) : null;
-  const gap = expectedGap(props.viewPairs?.byMedia ?? [], (cumulative.cumulative.at(-1) ?? 0) - (expected?.actual.at(-1) ?? 0));
-  const [mode, setMode] = useState<Mode>('cumulative');
+  const perListingTotal = props.viewPairs ? props.viewPairs.byMedia.reduce((sum, item) => sum + item.all, 0) : undefined;
+  const gap = expectedGap(props.viewPairs?.byMedia ?? [], (perListingTotal ?? cumulative.cumulative.at(-1) ?? 0) - (expected?.actual.at(-1) ?? 0));
+  const [mode, setMode] = useDealViewChoice<Mode>(props.viewOwner ?? 'none', 'ds_wk', 'cumulative', MODES);
   const noCounts = series.perListing.every(row => row.counts === null);
   const progress = contractDay(contract, today);
   const expiryIndex = cumulative.basis === 'contract' ? cumulative.expiryIndex ?? null : null;
@@ -146,14 +158,14 @@ export function WeeklyApplications(props: WeeklyProps) {
       : mode === 'cumulative' ? (contractLoading ? <p className="ds-note" role="status">契約の情報を読み込んでいます…</p> : <>
         {listingCount > 1 && bench && <ChoiceSwitch label="累計の見かた" value={scale} onChange={setScale} options={[{ key: 'total', label: `${noun}全体（求人${String(listingCount)}件）` }, { key: 'per', label: '求人 1 件あたり' }]} />}
         <EChart option={cumulativeOption} testId="ds-applications" height={240} renderer="svg" />
-        {ratioText && <p className="ds-note wb-sentence"><strong>{ratioText}</strong></p>}
+        {ratioLine && <p className="ds-note wb-sentence"><strong>{ratioLine}</strong></p>}
         <p className="ds-note">{cumulative.basis === 'contract' && contract.start ? `契約開始 ${formatDay(contract.start)} から 7 日ごとの累計です${contract.end && contract.end < today ? expiryIndex !== null ? `。満了日 ${formatDay(contract.end)} のあとも応募が続いているため、${cumulative.weeks.length >= CUMULATIVE_LIMIT_WEEKS ? `契約開始から${String(CUMULATIVE_LIMIT_WEEKS)}週まで` : '最後の応募があった週まで'}数えています（点線が満了日）` : `（満了日 ${formatDay(contract.end)} まで）` : ''}。` : cumulative.basis === 'limit' ? `契約開始がかなり前のため、直近${String(cumulative.weeks.length)}週の累計です。` : contract.start && contract.start > today ? `契約は ${formatDay(contract.start)} に始まります。それまでの直近${String(cumulative.weeks.length)}週の累計です（前の契約の応募も入ります）。` : `契約開始が分からないため、直近${String(cumulative.weeks.length)}週の累計です。`}</p>
         <BenchmarkLegend state={benchState} lines={bench} scaleText={noun} className="ds-note wb-note" />
         {!contractBasis && props.benchTarget && <p className="ds-note wb-note">{cumulative.basis === 'limit' ? `契約が${String(CUMULATIVE_LIMIT_WEEKS)}週より長いため、比べる線は出していません（比べる線は${String(CUMULATIVE_LIMIT_WEEKS)}週までです）。` : contract.start && contract.start > today ? '契約が始まる前なので、比べる線は出していません（契約開始を 0 日目にそろえて比べるため）。' : '契約開始が分からないため、比べる線は出していません（契約開始を 0 日目にそろえて比べるため）。'}</p>}
         {bench && <p className="ds-note wb-note">{`比べる線は、同じ経過週の求人 1 件あたりの累計応募の平均${per ? '' : `に、この${noun}の求人数（${String(listingCount)}件）を掛けたもの`}です。平均は、グラフの週数まで通して記録のある案件・求人だけで出しています（週によって比べる相手が入れ替わらないように）。そろう数が${String(benchmark.status === 'ready' ? benchmark.data.min_n : 5)}件に満たない所から先は線を出していません。`}</p>}
 
         {eventNote}
-        {benchmark.status === 'ready' && cumulative.basis === 'contract' && <ExpectedBlock view={expected} labels={axisDates(cumulative.weeks, monthDay)} noun={noun} testId="ds-expected" className="wb-expected" total={cumulative.cumulative.at(-1) ?? 0} totalSeries={cumulative.cumulative} gap={gap} />}
+        {benchmark.status === 'ready' && cumulative.basis === 'contract' && <ExpectedBlock view={expected} labels={axisDates(cumulative.weeks, monthDay)} noun={noun} testId="ds-expected" className="wb-expected" total={cumulative.cumulative.at(-1) ?? 0} totalSeries={cumulative.cumulative} gap={gap} perListingTotal={perListingTotal} />}
       </>)
       : mode === 'weekly' ? <><EChart option={weeklyOption} testId="ds-applications" height={240} renderer="svg" />{eventNote}</>
       : <><p className="ds-note">直近{String(series.weeks.length)}週（{formatDay(series.weeks[0] ?? '')}〜{formatDay(addDays(series.weeks.at(-1) ?? '', 6))}）の、週ごと（月〜日）の応募です。累計のグラフは{cumulative.basis === 'contract' ? '契約開始から' : '表示している期間'}の数なので、合計が違うことがあります。</p><div className="jc-deal-table-scroll"><table className="jc-deal-table ds-weekly-table" aria-label="求人ごとの週の応募">

@@ -23,7 +23,7 @@ import { recheckSelfOwner } from './selfOwner';
 import { ContractCountMark } from './ContractCountMark';
 const PAGE_SIZE = 20;
 // 案件一覧だけのタグ。「MTGが60日以上空いている」（60日以上）の手前の30〜59日を分けて数える。今日の画面には出さない。
-const boardSignalCards: (readonly [string, string, string])[] = signalCards.flatMap((card): (readonly [string, string, string])[] => card[0] === 'mtg' ? [card, ['mtg_gap', 'MTGが30〜59日空いている', '最後のMTGから30〜59日']] : [card]);
+const boardSignalCards: (readonly [string, string, string])[] = signalCards.flatMap((card): (readonly [string, string, string])[] => card[0] === 'mtg' ? [card, ['mtg_gap', 'MTGが30〜59日', '最後のMTGから30〜59日']] : [card]);
 // 一覧のタグは短い名前で出す。日数などの長い文は、指を乗せたときと「数字を見る」で見られる（日数の多くは右の列にもある）。
 const shortReasonLabels: Record<DealBoardReason['kind'], string> = {
   expiration: '満了間近', expired: '満了後も稼働', contact: '接触が空いている', stalled: '応募が止まっている', first_contract: '初回の応募が少ない',
@@ -72,6 +72,8 @@ function LaunchCells({ row, preparing }: { row: DealRow; preparing: boolean }) {
 export function DealBoard() {
   const search = useJobCopySearch(); const query = new URLSearchParams(search); const ownerQuery = ownerParams(search);
   const [data, setData] = useState<DealBoardResponse | null>(null); const [error, setError] = useState(''); const [reload, setReload] = useState(0);
+  // 読んだときの条件（担当・期間）。今の条件と違う応答は、その条件の結果として出さない（期間を変えた直後に前の期間の結果を見せない）。
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string[]>([]);
   const side = useSideDetail();
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -97,14 +99,15 @@ export function DealBoard() {
     void apiGet<DealBoardResponse>(`/api/job-copy/deals?${ownerQuery}${rangeQuery}`, { signal: controller.signal }).then(result => {
       if (controller.signal.aborted) return;
       if (!result.ok) { setError('案件一覧を読み込めませんでした。時間を置いて再読み込みしてください。'); return; }
-      setData(result.data); setError('');
+      setData(result.data); setLoadedKey(`${ownerQuery}${rangeQuery}`); setError('');
       if (result.data.status === 'ready') recheckSelfOwner();
       if (result.data.status === 'ready' && !result.data.work.notice && [null, 'me'].includes(new URLSearchParams(ownerQuery).get('owner'))) updateJobCopyQuery({ owner: result.data.work.owner, owner_field: result.data.work.owner_field }, 'replace');
     });
     return () => { controller.abort(); };
   }, [ownerQuery, rangeQuery, reload]);
   usePreparingRetry(data?.status === 'preparing' || (data?.status === 'ready' && data.refreshing), 2_000, data, () => { setReload(n => n + 1); }, `${ownerQuery}${rangeQuery}`);
-  const ready = data?.status === 'ready' ? data : null;
+  const current = loadedKey === `${ownerQuery}${rangeQuery}`;
+  const ready = data?.status === 'ready' && current ? data : null;
   const isReady = !!ready;
   // 「いい」のタグは、いい案件の集計（応募が増えた・採用単価が中央値より低い・MTGで前向きな話）を使う。取れなければタグだけ件数なしにする。
   const [goodState, setGood] = useState<{ key: string; value: Map<string, NonNullable<RiskRow['good_flags']>> | 'failed' } | null>(null);
@@ -159,6 +162,7 @@ export function DealBoard() {
     <header className="jh-head"><div><h1>案件一覧</h1>{firstOnly && <p>初回案件の応募の立ち上がりを確認できます。</p>}</div><button className="jc-button" onClick={() => { setReload(n => n + 1); }}>再読み込み</button></header>
     {error && <p role="alert">{error}</p>}
     {(!data || data.status === 'preparing') && <p role="status">案件を集計しています…</p>}
+    {data?.status === 'ready' && !current && !error && <p role="status">{range ? `${range.from.slice(5).replace('-', '/')}〜${range.to.slice(5).replace('-', '/')} の応募を読み込んでいます…` : '案件を読み込んでいます…'}</p>}
     {data?.status === 'failed' && <p role="alert">案件を読み込めませんでした。再読み込みしてください。</p>}
     {ready && <>
       <ReportFreshness builtAt={ready.facts_built_at} stale={ready.facts_stale} refreshing={ready.refreshing} />

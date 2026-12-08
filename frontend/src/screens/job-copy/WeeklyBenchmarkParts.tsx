@@ -89,22 +89,27 @@ function separateEndLabels(values: readonly number[], top: number, plot: number,
 export interface ExpectedGap { label: string; count: number }
 
 /** 閲覧数からの予想応募数。予想と実際の累計を並べて、多いか少ないかを言葉で添える。 */
-export function ExpectedBlock({ view, labels, noun, testId, className, total, totalSeries, gap }: {
+export function ExpectedBlock({ view, labels, noun, testId, className, total, totalSeries, gap, perListingTotal }: {
   view: ExpectedView | null; labels: string[]; noun: string; testId: string; className: string;
   /** 累計グラフの応募（閲覧数の記録がない週も含む）。 */
   total?: number;
   /** 累計グラフと同じ応募すべての累計（labels と同じ長さのときだけ線を出す）。 */
   totalSeries?: readonly number[];
-  /** 比べていない応募の媒体ごとの内訳。合計が total − 実際と合うときだけ渡す。 */
+  /** 比べていない応募の媒体ごとの内訳。合計が（求人ごとの応募 − 実際）と合うときだけ渡す。 */
   gap?: readonly ExpectedGap[] | undefined;
+  /** 求人ごとに数えた応募（同じ応募が複数の求人に結び付いていれば重ねて数える）。実際と同じ単位。無ければ total を使う。 */
+  perListingTotal?: number | undefined;
 }) {
   if (!view) return <p className={className}>閲覧数の記録がある週がないため、予想応募数は出せません。</p>;
   // 10 件未満は小数 1 位まで出す（丸めると「予想 2件・実際 1件」で「ほぼ予想どおり」に見えるため）。
   const guess = (value: number) => value < 10 ? (Math.round(value * 10) / 10).toFixed(1) : String(Math.round(value));
   const expected = guess(view.expected.at(-1) ?? 0);
   const actual = view.actual.at(-1) ?? 0;
-  const missing = total !== undefined && total > actual ? total - actual : 0;
-  const allLine = missing > 0 && totalSeries?.length === labels.length ? totalSeries : null;
+  // 内訳は、実際（求人ごと・実績の週ごとに数えた応募）と同じ単位の「求人ごとの応募」から引く（重複を除いた累計と混ぜない）。
+  const base = perListingTotal ?? total;
+  const missing = base !== undefined && base > actual ? base - actual : 0;
+  const sameUnit = base === total;
+  const allLine = missing > 0 && sameUnit && totalSeries?.length === labels.length ? totalSeries : null;
   const lastExpected = view.expected.at(-1) ?? 0;
   const lasts = allLine ? [lastExpected, actual, allLine.at(-1) ?? 0] : [lastExpected, actual];
   const top = Math.max(1, ...view.expected, ...view.actual, ...(allLine ?? []));
@@ -125,10 +130,10 @@ export function ExpectedBlock({ view, labels, noun, testId, className, total, to
   const gapText = gap && gap.length > 0 ? `（${gap.map(item => `${item.label} ${String(item.count)}件`).join('、')}）` : '';
   return <div className={className}>
     <h3 className="wb-heading">閲覧数から見た、予想の応募数</h3>
-    {missing > 0 && <p className="wb-breakdown" data-testid={`${testId}-breakdown`}>応募 <strong>{String(total)} 件</strong>のうち、閲覧数の記録がある <strong>{String(actual)} 件</strong>で予想と比べています。<br />残りの {String(missing)} 件は、閲覧数の記録が無い求人・週の応募です{gapText}。</p>}
+    {missing > 0 && <p className="wb-breakdown" data-testid={`${testId}-breakdown`}>{sameUnit ? '応募' : '求人ごとに数えた応募'} <strong>{String(base)} 件</strong>{sameUnit ? '' : `（同じ応募が複数の求人に結び付いているため、上の累計 ${String(total)} 件より多くなります）`}のうち、閲覧数の記録がある <strong>{String(actual)} 件</strong>で予想と比べています。<br />残りの {String(missing)} 件は、閲覧数の記録が無い求人・週の応募です{gapText}。</p>}
     <p className="wb-sentence"><strong>{expectedVerdict(view)}。</strong>閲覧数が記録されている{String(view.weeksWithViews)}週の閲覧は {view.views.toLocaleString('ja-JP')} 回で、{view.basis}の「応募 ÷ 閲覧」（{(view.perView * 100).toFixed(2)}%）で見ると応募は約 {expected} 件、同じ週の実際は {String(actual)} 件です。</p>
     <EChart option={option} testId={testId} height={200} renderer="svg" />
-    {total !== undefined && actual > total && <p className="wb-small">比べた応募（{String(actual)} 件）が、上の累計（{String(total)} 件）より多くなっています。ここでは求人ごと・実績の週（月〜日）ごとに数えるため、複数の求人に結び付いた同じ応募や、累計の最後の日より後の応募も入ることがあります。</p>}
+    {base !== undefined && actual > base && <p className="wb-small">比べた応募（{String(actual)} 件）が、求人ごとの応募（{String(base)} 件）より多くなっています。ここでは求人ごと・実績の週（月〜日）ごとに数えるため、複数の求人に結び付いた同じ応募や、累計の最後の日より後の応募も入ることがあります。</p>}
     {allLine && <p className="wb-small">薄い線は上のグラフと同じ応募すべての累計です。薄い線と濃い線の間が、閲覧数の記録が無いため比べていない応募です。</p>}
     <p className="wb-small">この{noun}の閲覧数（Indeed・AirWork の週ごとの実績）が記録されている週だけを積み上げています。応募は HubSpot の応募の記録です。</p>
   </div>;

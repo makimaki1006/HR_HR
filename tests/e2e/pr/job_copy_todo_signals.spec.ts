@@ -40,14 +40,14 @@ test('要対応の理由をまとめ、予定をvalueで保存し、ホームと
   const dir = process.env.TODO_SIGNALS_SCREENSHOT_DIR;
   await login(page); await page.goto('/app/job-copy');
   await expect(page.locator('.jh-todo-cards .jh-card')).toHaveCount(7);
-  for (const card of ['満了まで60日以内', '接触が空いている', '応募が止まっている']) {
+  for (const card of ['満了間近', '接触が空いている', '応募が止まっている']) {
     const button = page.getByRole('button', { name: new RegExp(card) });
     await expect(button.locator('.jh-count')).toHaveText('1件');
     // タグが付いた案件は注意（橙）。
     await expect(button).toHaveClass(/jh-warn/);
   }
   // 初回で成果が出ていないは別の画面（案件一覧）で見るので、「→ 案件一覧で見る」の行にする。
-  await expect(page.locator('.jh-go-line')).toHaveText('初回で成果が出ていない 1件→ 案件一覧で見る');
+  await expect(page.locator('.jh-go-line')).toHaveText('初回の応募が少ない 1件→ 案件一覧で見る');
   if (dir) await page.locator('.jc-main').screenshot({ path: `${dir}/home.png` });
   await page.getByRole('button', { name: /接触が空いている/ }).click();
   const list = page.getByRole('region', { name: '接触が空いているの一覧' });

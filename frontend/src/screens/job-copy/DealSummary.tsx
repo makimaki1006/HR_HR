@@ -4,7 +4,7 @@ import { EChart } from '../../components/EChart';
 import { mediaLabel, publicationLabel } from './hubspotListings';
 import type { DealSelection, HubSpotListing } from './hubspotListings';
 import { companyRollup, dealCutoff, dealEvents, dealTotals, eventSourceOf, cumulativeSeries, listingNumbers, mediaCutoffs, occupationStatus, regionText, ROLLUP_RULES, shareOfDeal, shortYen, weeklySeries } from './dealSummaryModel';
-import { dealGroup, loadCompanyDatas, loadDealData } from './dealSummaryLoad';
+import { dealGroup, loadDealData } from './dealSummaryLoad';
 import { DealNextTodo } from './NextTodo';
 import { DealContract } from './DealContract';
 import { DealFirstGoals } from './DealFirstGoals';
@@ -20,6 +20,7 @@ import type { DealEvent } from './dealSummaryModel';
 import { InfoTip } from './InfoTip';
 import { formatDateJst } from './format';
 import { setCompanyScope } from './companyScope';
+import { useDealViewChoice } from './dealViewState';
 import { countStatuses, matchesStatus, useStatusFilter } from './statusFilter';
 import type { DealData } from './dealSummaryLoad';
 import type { WorkspaceResponse } from '../../generated/WorkspaceResponse';
@@ -40,6 +41,7 @@ const ENDED_MARK = '#6b6b6b';
 const EVENT_LISTING_LIMIT = 30;
 const EVENT_LIMIT = 10;
 const PARTS = [{ key: 'weekly', label: '週ごとの応募' }, { key: 'media', label: '媒体ごと' }, { key: 'listings', label: '求人' }, { key: 'events', label: '出来事' }] as const;
+const PART_KEYS = PARTS.map(item => item.key);
 const yen = (value: number | null) => value === null ? '—' : formatYen(value);
 const count = (value: number | null) => value === null ? '—' : `${String(value)}件`;
 const times = (value: number | null) => value === null ? '—' : `${value.toLocaleString('ja-JP')}回`;
@@ -62,7 +64,8 @@ export function DealSummary({ deal, billingByJob, onOpenListing, onOpenCompany, 
       setInfo(null);
       // 表を途中で別の表に入れ替えないよう、顧客の全求人を出すかどうかが決まってから表を出す。
       const dealOnly = () => { setSource(data ? { status: 'ready', datas: [data] } : { status: 'error', message: 'この案件の求人を読み込めませんでした。時間を置いて再取得してください。' }); onWideRef.current?.(false); };
-      // 顧客の「今の案件」なら、その顧客の全求人（過去の案件に結び付いたものを含む）を 1 か所に出す。
+      // 案件ページの数字は、この案件の求人だけで数える（契約期間とそろえるため。2026-12-08 ユーザー決定）。
+      // 顧客の全案件の合計は「（顧客名）の合計を見る」の画面で見る。ここでは案件の状態（今の案件か）だけ読む。
       const company = data?.company;
       if (!company) { dealOnly(); return; }
       onCompanyRef.current?.(company);
@@ -70,18 +73,8 @@ export function DealSummary({ deal, billingByJob, onOpenListing, onOpenCompany, 
       const mine = deals.ok ? deals.data.deals.find(item => item.id === deal.id) : undefined;
       // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- aborted can change while awaiting
       if (controller.signal.aborted) return;
-      if (!mine) { dealOnly(); return; }
-      setInfo(mine);
-      if (!mine.current) { dealOnly(); return; }
-      setSource({ status: 'loading', message: 'この顧客の全部の求人を読み込んでいます…' });
-      const all = await loadCompanyDatas(company.id, controller.signal);
-      // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- aborted can change while awaiting
-      if (controller.signal.aborted) return;
-      if (all.status !== 'ready') { dealOnly(); return; }
-      setSource(all);
-      setWide(true);
-      onWideRef.current?.(true);
-      setCompanyScope({ dealId: deal.id, dealIds: all.datas.map(item => item.id) });
+      if (mine) setInfo(mine);
+      dealOnly();
     });
     return () => { controller.abort(); setCompanyScope(null); onWideRef.current?.(false); };
   }, [deal.id, deal.name, revision]);
@@ -91,7 +84,9 @@ export function DealSummary({ deal, billingByJob, onOpenListing, onOpenCompany, 
 }
 
 export function SummaryView({ scope, dealId, wide = false, dealInfo = null, source, billingByJob, onOpenListing, onOpenCompany, onRetry }: { /** 読み込みに失敗したとき「もう一度読み込む」で呼ぶ */ onRetry?: () => void; scope: 'deal' | 'company'; /** 案件の画面のときの案件 ID（職種の一括指定へのリンクに使う） */ dealId?: string; /** 今の案件の画面で、顧客の全求人を出しているとき */ wide?: boolean; /** 案件の画面で、この案件の契約状態（契約中かどうか）。分からなければ null */ dealInfo?: CompanyDeal | null; source: Source; billingByJob: Billing; onOpenListing: (row: HubSpotListing, opener?: HTMLElement) => void; onOpenCompany?: (company: { id: string; name: string }) => void }) {
-  const [part, setPart] = useState<'weekly' | 'media' | 'listings' | 'events'>('weekly');
+  // 選んだタブ・見かたは URL に残す（タブの行き来・戻る・再読み込みで同じ状態に戻る）。案件ごとに分ける。
+  const viewOwner = scope === 'deal' && dealId ? dealId : `company:${source.status === 'ready' ? source.datas[0]?.company?.id ?? '' : ''}`;
+  const [part, setPart] = useDealViewChoice(viewOwner, 'ds_tab', 'weekly', PART_KEYS);
   const [loaded, setLoaded] = useState<{ dealId: string; data: DealInteractionData | null } | null>(null);
   const interactions = loaded && loaded.dealId === dealId ? loaded.data : null;
   // 顧客とのやり取り（電話・メール・MTG）と契約期間は、案件の詳細を開いたときに 1 回だけ読む。
@@ -193,7 +188,7 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
     ...events.map(event => ({ date: event.date, event })),
     ...(interactions?.items ?? []).map(contact => ({ date: contact.date, contact })),
   ].sort((a, b) => b.date.localeCompare(a.date));
-  const eventLines = merged.map(item => ({ date: item.date, text: item.event ? item.event.text : item.contact ? `${INTERACTION_LABEL[item.contact.kind]}${item.contact.text ? ` ${item.contact.text}` : ''}` : '' })).reverse();
+  const eventLines = merged.map(item => ({ date: item.date, text: item.event ? item.event.text : item.contact ? `${INTERACTION_LABEL[item.contact.kind]}${item.contact.line ? ` ${item.contact.line}` : ''}` : '' })).reverse();
   // 今の案件で顧客の全求人を出しているときも、累計と比べる線はこの案件の求人だけで数える（比べる線は案件の契約開始と求人数で作るため）。
   const ownData = wide && dealId ? source.datas.find(data => data.id === dealId) : undefined;
   const ownIds = ownData ? new Set(ownData.rows.map(row => row.id)) : null;
@@ -201,20 +196,19 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
   const cumulative = cumulativeSeries(cumulativeInputs, asOf, ownData ? ownData.overlap : model.overlap, contract.start, series.weeks, contract.end);
   // 1 件あたりの分母は、応募を読めた求人の数（読めなかった求人で割らない）。
   const countedListings = cumulativeInputs.filter(input => input.byDate !== null).length;
-  // 今の案件で、顧客の全案件の求人を合計して出しているとき。
-  const wideDeal = scope === 'deal' && ownIds !== null && source.datas.length > 1;
+  const undatedTotal = inputs.reduce((sum, input) => sum + (input.undated ?? 0), 0);
   return <section className="ds-root" aria-label={aria}>
     {scope === 'deal' && (dealInfo !== null || (model.company !== null && onOpenCompany !== undefined)) && <div className="ds-deal-facts">
       {dealInfo && <p className="ds-note ds-contract">案件の状態：<strong>{dealInfo.active ? '契約中' : '契約終了'}</strong>（{dealInfo.stage_label ?? 'ステージ不明'}）{dealInfo.active && dealInfo.contract_end && dealInfo.contract_end < todayJst() ? '（満了日を過ぎています）' : ''}{dealInfo.current ? ' ・ この顧客の今の案件' : ' ・ この顧客には新しい案件があります'} ・ 作成 {formatDateJst(dealInfo.created_at, '—')}</p>}
       {model.company && onOpenCompany && <p className="ds-note ds-company-link">この案件の事業所：<button type="button" className="jc-button" onClick={() => { if (model.company) onOpenCompany(model.company); }}>{model.company.name}の合計を見る</button></p>}
     </div>}
     <div className="ds-band" role="group" aria-label={`${noun}の合計`}>
-      <div><span>直近4週の応募（{wideDeal ? `顧客の全案件 ${String(source.datas.length)}件` : noun}の合計）</span><strong>{count(totals.recent)}</strong><small>前の4週 {count(totals.previous)}</small></div>
+      <div><span>直近4週の応募（{noun}の合計）</span><strong>{count(totals.recent)}</strong><small>前の4週 {count(totals.previous)}</small>{undatedTotal > 0 && <small>応募日の分からない応募 {String(undatedTotal)}件は含みません</small>}</div>
       <div><span>応募1件あたり</span><strong>{yen(totals.perApplication)}</strong><small>{totals.perApplication !== null && totals.billedApplications !== null && totals.billedApplications !== totals.recent ? `課金の合計 ÷ 課金のある求人の応募 ${String(totals.billedApplications)}件` : '課金の合計 ÷ 応募の合計'}</small></div>
       <div><span>閲覧（媒体の表示回数・求人の合計）/4週</span><strong>{times(totals.views)}</strong>{totals.clicks !== null && <small>クリック {times(totals.clicks)}</small>}{totals.unknownViews > 0 && <small>閲覧の記録が無い掲載中の求人 {String(totals.unknownViews)}件は含みません</small>}</div>
       <div><span>今の課金（求人の合計）/4週</span><strong>{yen(totals.billing)}</strong>{totals.unknownBilling > 0 && <small>課金が分からない求人が {String(totals.unknownBilling)}件あるため、合計は出していません</small>}{totals.excludedBilling > 0 && <small>課金データのない求人 {String(totals.excludedBilling)}件（AirWork の実績が無い求人・実績を集める前に終わった求人）は含みません</small>}</div>
       <div><span>求人 {String(totals.listings)} 件{flat ? ` ・ 案件 ${String(source.datas.length)} 件` : ''}</span><strong>掲載中 {String(totals.live)} ・ 終了 {String(totals.ended)}</strong>{totals.unknownApplications > 0 && <small>応募日が分からない求人 {String(totals.unknownApplications)}件は含みません</small>}</div>
-      <div className="ds-dataline" data-testid="ds-dataline">応募の取り込み {formatDay(asOf)} 時点（直近4週はこの日まで）<span aria-hidden="true"> ／ </span>最後の応募：{cutoffs.map((cutoff, index) => <span key={cutoff.media}>{index > 0 && '、'}{mediaLabel(cutoff.media)} {cutoff.lastApplication ? formatDay(cutoff.lastApplication) : cutoff.fetched ? 'なし' : '分かりません'}</span>)}<span aria-hidden="true"> ／ </span>最後の課金：{cutoffs.map((cutoff, index) => <span key={cutoff.media}>{index > 0 && '、'}{mediaLabel(cutoff.media)} {cutoff.lastBilling ? formatDay(cutoff.lastBilling) : cutoff.media === 'airwork' ? 'なし' : '未取り込み'}</span>)}
+      <div className="ds-dataline" data-testid="ds-dataline">応募の取り込み {formatDay(asOf)} 時点（直近4週はこの日まで）<span aria-hidden="true"> ／ </span>最後の応募：{cutoffs.map((cutoff, index) => <span key={cutoff.media}>{index > 0 && '、'}{mediaLabel(cutoff.media)} {cutoff.lastApplication ? formatDay(cutoff.lastApplication) : cutoff.undated > 0 ? '応募日が分かりません' : cutoff.fetched ? 'なし' : '分かりません'}</span>)}<span aria-hidden="true"> ／ </span>最後の課金：{cutoffs.map((cutoff, index) => <span key={cutoff.media}>{index > 0 && '、'}{mediaLabel(cutoff.media)} {cutoff.lastBilling ? formatDay(cutoff.lastBilling) : cutoff.media === 'airwork' ? 'なし' : '未取り込み'}</span>)}
         <InfoTip className="jc-infotip-left" iconFirst label="数え方">
           <p>直近4週は{formatDay(asOf)}（全部の求人の応募データがそろっている最後の日）までの28日間、前の4週はその前の28日間です。{ROLLUP_RULES.period}。</p>
           {lastBilling !== null && lastBilling < asOf && <p>課金は {formatDay(lastBilling)} までの週の分です。それより後の日は課金に含まれません。</p>}
@@ -225,7 +219,6 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
           <p>{noun}の画面では市場の数字を合計しません。求人ごとに職種が違うことがあるためです。</p>
         </InfoTip></div>
     </div>
-    {wideDeal && <p className="ds-note ds-wide-note">この案件はこの顧客の今の案件なので、上の数字・「週ごと」・「求人ごとの表」・「媒体ごと」・「求人」は、顧客の全案件（{String(source.datas.length)}件・求人 {String(totals.listings)}件）の合計です。累計のグラフと「閲覧数から見た、予想の応募数」は、この案件の求人（{String(cumulativeInputs.length)}件）だけで数えます。</p>}
     {capped && <p className="ds-note">求人が多いため、先頭の3000件までで集計しています。</p>}
     {source.notes?.map(note => <p className="ds-note" key={note}>{note}</p>)}
     <div className="ds-main">
@@ -235,12 +228,12 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
           onClick={() => { setPart(item.key); }}>{item.label}</button>)}
       </div>
       {part === 'weekly' && <section className="ds-card" role="tabpanel" id="ds-panel-weekly" aria-labelledby="ds-tab-weekly">
-        <WeeklyApplications noun={noun} series={series} cumulative={cumulative} benchTarget={scope === 'deal' && dealId ? { deal: dealId } : null} listingCount={countedListings || cumulativeInputs.length} ownOnly={wideDeal} viewPairs={dealViewPairs(cumulative.weeks, contract.start, cumulativeInputs, new Map(source.datas.flatMap(data => [...data.perf])))} contract={contract} today={todayJst()} titleOf={model.titleOf} colorOf={colorOf} infoOf={(id: string) => { const input = inputs.find(item => item.id === id); return input ? { media: mediaLabel(input.media), ended: input.ended } : undefined; }} eventLines={eventLines} contractLoading={interactionsLoading} shared={shared}
+        <WeeklyApplications viewOwner={viewOwner} noun={noun} series={series} cumulative={cumulative} benchTarget={scope === 'deal' && dealId ? { deal: dealId } : null} listingCount={countedListings || cumulativeInputs.length} ownOnly={false} viewPairs={dealViewPairs(cumulative.weeks, contract.start, cumulativeInputs, new Map(source.datas.flatMap(data => [...data.perf])))} contract={contract} today={todayJst()} titleOf={model.titleOf} colorOf={colorOf} infoOf={(id: string) => { const input = inputs.find(item => item.id === id); return input ? { media: mediaLabel(input.media), ended: input.ended } : undefined; }} eventLines={eventLines} contractLoading={interactionsLoading} shared={shared}
           billing={billingOption ? <><p className="ds-note ds-billing-label">課金（求人の合計、日割り）</p><EChart option={billingOption} testId="ds-billing" height={84} renderer="svg" /></> : <p className="ds-note">課金の合計は出せません（課金が分からない求人があるか、課金のある求人がありません）。</p>} />
       </section>}
 
       {part === 'media' && <section className="ds-card" role="tabpanel" id="ds-panel-media" aria-labelledby="ds-tab-media">
-        <MediaPerformance rows={allRows} perf={new Map(source.datas.flatMap(data => [...data.perf]))} contract={contract} today={todayJst()} />
+        <MediaPerformance viewOwner={viewOwner} rows={allRows} perf={new Map(source.datas.flatMap(data => [...data.perf]))} contract={contract} today={todayJst()} />
       </section>}
 
       {part === 'listings' && <section className="ds-card" role="tabpanel" id="ds-panel-listings" aria-labelledby="ds-tab-listings">
@@ -264,6 +257,8 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
           </li>
           : <li key={`${item.date}-${item.contact?.kind ?? ''}-${String(index)}`}>
             <time>{formatDay(item.date)}{item.contact?.time ? ` ${item.contact.time}` : ''}</time><span><b className="ds-kind">{item.contact ? INTERACTION_LABEL[item.contact.kind] : ''}</b>{item.contact?.text}</span>
+            {item.contact && item.contact.details.length > 0 && <dl className="ds-contact-details">{item.contact.details.map(detail => <div key={detail.label}><dt>{detail.label}</dt><dd>{detail.text}</dd></div>)}{item.contact.ai && <p className="ds-note">{item.contact.kind === 'call' ? 'AI の要約です。誤りを含むことがあります。' : '録画から抜き出した項目です。誤りを含むことがあります。'}</p>}</dl>}
+            {item.contact?.kind === 'call' && item.contact.details.length === 0 && <small>要約なし</small>}
             {item.contact?.outside && <small>契約期間の外の日です。</small>}
           </li>)}</ol> : <p className="ds-note">記録できる出来事はまだありません。</p>}
         {merged.length > EVENT_LIMIT && <button type="button" className="jc-button" onClick={() => { setShowAllEvents(value => !value); }}>{showAllEvents ? '新しい10件だけにする' : `すべて表示（${String(merged.length)}件）`}</button>}

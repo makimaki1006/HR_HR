@@ -131,15 +131,15 @@ export function OwnerScopeBanner({ work }: { work: OwnerWork }) {
     <button type="button" className="jc-button" onClick={() => { changeOwner('me'); }}>自分の担当分に戻す</button></p>;
 }
 export const signalCards = [
-  ['expiration', '満了まで60日以内', '今日から60日後まで'],
-  ['expired', '満了後も稼働中', '満了日が今日より前で、終了していないステージ（ステージはHubSpotで直す）'],
+  ['expiration', '満了間近', '今日から60日後まで'],
+  ['expired', '満了後も稼働', '満了日が今日より前で、終了していないステージ（ステージはHubSpotで直す）'],
   ['contact', '接触が空いている', '最後の接触から31日以上（MTGか60秒を超える電話。メールは数えない）'],
   ['stalled', '応募が止まっている', '掲載中の求人があり、直近14日の応募が0件'],
-  ['first_contract', '初回で成果が出ていない', '開始30日で5件未満、または60日で10件未満'],
-  ['nps', '定期の満足度が低い', '定期の満足度が4以下'],
-  ['target', '採用目標に届いていない', '開始30日を過ぎ、採用目標の半分未満'],
+  ['first_contract', '初回の応募が少ない', '開始30日で5件未満、または60日で10件未満'],
+  ['nps', '満足度が低い', '定期の満足度が4以下'],
+  ['target', '採用目標の半分未満', '開始30日を過ぎ、採用目標の半分未満'],
   ['cpa', '採用単価が高い', '同じ進捗帯の中央値の1.5倍以上'],
-  ['mtg', 'MTGが60日以上空いている', '最後のMTGから60日以上'],
+  ['mtg', 'MTGが60日以上', '最後のMTGから60日以上'],
 ] as const;
 const planCards = [
   ['overdue', '期限切れ', '今日より前の予定', 'urgent'],
