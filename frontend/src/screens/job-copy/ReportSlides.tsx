@@ -265,13 +265,14 @@ export function SlideView({ slide, page }: { slide: Slide; page: number | null }
     {slide.addressee && <div className="rs-to">{slide.addressee}</div>}
     <div className="rs-title">{slide.title}</div>
     <div className="rs-sub">{slide.subtitle}</div>
+    <div className="rs-cover-period">{slide.period}</div>
   </div><div className="rs-cover-foot">{slide.footer}</div></div>;
   return <div className="rs-slide" data-slide={slide.id} data-name={slide.name}><div className="rs-in">
     <div className="rs-kicker">{slide.kicker}</div>
     <div className="rs-msg">{slide.headline}</div>
     <div className="rs-body">{body(slide)}</div>
     {slide.note && <div className="rs-note">{slide.note}</div>}
-  </div><div className="rs-foot"><span>{DECK_NAME}</span><span>{page === null ? '' : String(page)}</span></div></div>;
+  </div><div className="rs-foot"><span>{DECK_NAME}{slide.period && <span className="rs-foot-period">{slide.period}</span>}</span><span>{page === null ? '' : String(page)}</span></div></div>;
 }
 
 function body(slide: Slide) {

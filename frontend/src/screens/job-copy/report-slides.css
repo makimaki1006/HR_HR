@@ -51,11 +51,14 @@
 .rs-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .rs-note { font-size: max(9px, 1.2cqw); color: #5b6570; margin-top: .5em; }
 .rs-foot { position: absolute; left: 6%; right: 6%; bottom: 3.5%; display: flex; justify-content: space-between; font-size: max(9px, 1.2cqw); color: #7a8590; border-top: 1px solid #e1e5e9; padding-top: .4em; }
+.rs-foot > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rs-foot-period { margin-left: 1.5em; }
 .rs-cover { background: #16324a; color: #fff; }
 .rs-cover .rs-in { justify-content: center; }
 .rs-to { font-size: max(12px, 2cqw); opacity: .85; }
 .rs-title { font-size: max(22px, 5cqw); font-weight: 700; margin: .3em 0; }
 .rs-sub { font-size: max(11px, 1.8cqw); opacity: .85; }
+.rs-cover-period { font-size: max(10px, 1.5cqw); opacity: .85; margin-top: .4em; }
 .rs-cover-foot { position: absolute; left: 6%; bottom: 8%; font-size: max(10px, 1.5cqw); opacity: .8; }
 .rs-kp { display: flex; gap: 2.5%; }
 .rs-kp div { flex: 1; min-width: 0; border-top: 4px solid #3d6e8f; background: #f4f7fa; padding: .6em .8em; }
