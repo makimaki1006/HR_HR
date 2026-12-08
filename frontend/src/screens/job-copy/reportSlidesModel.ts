@@ -207,7 +207,7 @@ export interface ListingWeek { start: string; label: string; impressions: number
 export interface FunnelStep { label: string; value: number | null; partial: boolean }
 /** 段から次の段へ進んだ割合。 */
 export interface FunnelRate { label: string; value: string | null; partial: boolean }
-export interface FunnelMedia { name: string; steps: FunnelStep[]; rates: FunnelRate[]; /** 「—」にした段の理由。 */ missing: string[] }
+export interface FunnelMedia { name: string; steps: FunnelStep[]; rates: FunnelRate[]; /** 「—」にした段の理由。 */ missing: string[]; /** 同じ週に当社で記録した応募（この媒体の求人、応募日で数える）。応募日を読めない求人だけなら null。 */ ours: number | null }
 
 interface NumbersSlide { kind: 'numbers'; hasPerf: boolean; /** 応募開始数の列を出すか（記録のある求人があるとき）。 */ hasStarts: boolean; groups: NumberGroup[]; /** ご契約からの合計（面接・採用）。期間の数字とは別の段に出す。 */ totals: { heading: string; kpis: Kpi[] } | null }
 /** blank: 文章が未記入のスライド。画面には書く場所として出すが、PDF・目次には入れない。 */
@@ -620,11 +620,16 @@ const FUNNEL_RATES = ['クリック率', '応募開始率', '応募率'] as cons
  * 閲覧から応募まで（媒体ごと）。案件ページの「媒体ごと」の閲覧から応募までと同じ数え方: 求人の週の記録を足し、数字が空の週は足さずに ※ を付ける。
  * 足す週は、期間にすっぽり入る週（数字の表と同じ）。応募は媒体の記録の応募。記録の週が無い媒体は入れない。
  */
-export function funnelMedia(listings: readonly Pick<ReportListing, 'media' | 'perf'>[], from: string, to: string): FunnelMedia[] {
+export function funnelMedia(listings: readonly Pick<ReportListing, 'media' | 'perf' | 'byDate'>[], from: string, to: string): FunnelMedia[] {
   const out: FunnelMedia[] = [];
   for (const media of ['hrh', 'airwork'] as const) {
-    const rows = listings.filter(listing => listing.media === media).flatMap(listing => (listing.perf ?? []).filter(row => row.period_start >= from && row.period_end <= to));
+    const mine = listings.filter(listing => listing.media === media);
+    const rows = mine.flatMap(listing => (listing.perf ?? []).filter(row => row.period_start >= from && row.period_end <= to));
     if (!rows.length) continue;
+    // 当社の記録は、媒体の記録がある週（期間にすっぽり入る週）と同じ日で数える。
+    const weeks = [...new Map(rows.map(row => [row.period_start, row.period_end])).entries()];
+    const known = mine.filter(listing => listing.byDate);
+    const ours = known.length ? weeks.reduce((sum, [start, end]) => sum + known.reduce((acc, listing) => acc + countApplications(listing.byDate ?? undefined, start, addDays(end, 1)), 0), 0) : null;
     const steps: FunnelStep[] = FUNNEL_STEPS.map(step => {
       let value: number | null = null;
       let partial = false;
@@ -642,7 +647,7 @@ export function funnelMedia(listings: readonly Pick<ReportListing, 'media' | 'pe
       return { label, value, partial: value !== null && (top?.partial === true || bottom?.partial === true) };
     });
     const missing = steps.filter(step => step.value === null).map(step => step.label);
-    out.push({ name: MEDIA_LABELS[media], steps, rates, missing });
+    out.push({ name: MEDIA_LABELS[media], steps, rates, missing, ours });
   }
   return out;
 }
@@ -775,7 +780,7 @@ export function buildReport(input: ReportInput, options: ReportOptions): ReportR
       slides.push({
         id: 'funnel', kind: 'funnel', name: SLIDE_NAMES.funnel, kicker: SECTIONS.results, headline: '閲覧から応募まで',
         note: [
-          `媒体の週ごとの記録（期間にすっぽり入る週）を媒体ごとに足しています。応募は媒体の記録の数で、数字の表の応募数（当社で記録した応募日）とは数え方が違います。棒の高さは 1・10・100… と桁ごとの目盛りです。`,
+          `媒体の週ごとの記録（期間にすっぽり入る週）を媒体ごとに足しています。棒の「応募」は媒体の記録の数です。下の「当社で記録した応募」は、同じ週に当社で記録した応募日で数えた数で、数字の表の応募数と同じ数え方です（媒体は応募の操作を、当社は届いた応募を数えるため、数が違うことがあります）。棒の高さは 1・10・100… と桁ごとの目盛りです。`,
           ...notes.map(text => `${text}。`),
           marked ? '※ は、その数字が空の週を足さずに出した合計です。' : '',
         ].join(''),

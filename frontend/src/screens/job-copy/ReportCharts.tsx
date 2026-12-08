@@ -102,7 +102,7 @@ export function WeekChart({ weeks, kind }: { weeks: readonly ListingWeek[]; kind
 /** 閲覧から応募まで（1つの媒体）。表示回数 → クリック → 応募開始 → 応募 の縦棒と、棒の間に次の段へ進んだ割合。高さは桁ごとの目盛り。 */
 export function FunnelChart({ media }: { media: FunnelMedia }) {
   const FW = 460;
-  const FH = 280;
+  const FH = 306;
   const top = 34;
   const bottom = 236;
   const floor = Math.log10(0.5);
@@ -134,5 +134,6 @@ export function FunnelChart({ media }: { media: FunnelMedia }) {
         <text x={x} y={mid + 14} textAnchor="middle" fontSize={10.5} fill={MUTED}>{rate.label}</text>
       </g>;
     })}
+    <text x={FW - 10} y={FH - 6} textAnchor="end" fontSize={14} fill={INK}>当社で記録した応募 <tspan fontWeight={700}>{media.ours === null ? '—' : fmt(media.ours)}</tspan></text>
   </svg>;
 }
