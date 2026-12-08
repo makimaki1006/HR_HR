@@ -1,0 +1,1937 @@
+//! 周回。GAS の `Main.gs` / `Sync.gs` の流れを、時間の打ち切りなしで並列に回す。
+//!
+//! - 毎朝 7 時 (JST) に 1 回: 取引と会議IDの対応 (mapping) を作り直す (`runDealNoteMappingDaily`)
+//! - `discover_every` ごと: 録画を見つけて行列 (rec_queue) に積む (`discoverRecordingsHs_`)
+//! - 行列に残りがあれば続けて、無ければ `idle` 待って: 1 件ずつ (同時に `concurrency` 本) 処理する
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use futures::StreamExt;
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use tokio::sync::Mutex;
+
+use super::link::{self, Cand, LinkInput, LinkResult};
+use super::note::{self, Judged, Meta, NoteRow, Stage, M3_MODEL};
+use super::sheet::{self, a1, Sheet};
+use super::zoom::{self, Zoom};
+use super::{Config, Mode};
+use crate::handlers::portal_test::google::GoogleSa;
+use crate::hubspot::HubSpotClient;
+use crate::AppState;
+
+const RECENT_DAYS: i64 = 4;
+const WINDOW_DAYS: i64 = 60;
+const DONE_MAX_ATTEMPTS: i64 = 3;
+const RELINK_MAX_TIMES: i64 = 1;
+const BACKLOG_WARN: usize = 100;
+const MAPPING_CHUNK: usize = 150;
+const M3_MAX_RETRIES: u32 = 5;
+
+// ─── 状態の値 ─────────────────────────────
+
+fn retriable(st: &str) -> bool {
+    matches!(
+        st,
+        "extract_failed" | "stage1_failed" | "fetch_failed" | "error" | "no_recording_files"
+    )
+}
+
+fn hold_relinkable(st: &str) -> bool {
+    st == "hold:中" || st == "hold:低"
+}
+
+#[derive(Debug, Clone, Default)]
+struct DoneRec {
+    row: usize,
+    status: String,
+    attempts: i64,
+}
+
+/// 済みか (`doneIsTerminalGas_`)
+fn done_terminal(rec: Option<&DoneRec>, queue_status: &str) -> bool {
+    let Some(rec) = rec else { return false };
+    if rec.status == "extract_failed" {
+        return rec.attempts >= DONE_MAX_ATTEMPTS;
+    }
+    if hold_relinkable(&rec.status)
+        && (queue_status == "relink" || queue_status == "s1_done" || retriable(queue_status))
+    {
+        return false;
+    }
+    true
+}
+
+#[derive(Debug, Clone)]
+struct QItem {
+    /// 状態シートの行 (読むだけのときは 0)
+    row: usize,
+    uuid: String,
+    meeting_id: String,
+    start_jst: String,
+    host_email: String,
+    topic: String,
+    attempts: i64,
+    status: String,
+    stage1: String,
+}
+
+#[derive(Default, Clone)]
+struct Roster {
+    role: HashMap<String, String>,
+    name: HashMap<String, String>,
+    owner: HashMap<String, String>,
+}
+
+/// 1 件の処理の結果 (`settleQueueResultGas_` に渡すもの)
+#[derive(Default)]
+struct Outcome {
+    /// 行列への写し・成功の数え上げをするか (社外商談でない・録画詳細が取れないものは GAS も数えない)
+    settle: bool,
+    success: bool,
+    note: String,
+    /// 行列に書く状態 (done に書いた状態。無ければ success で ok / extract_failed)
+    status: Option<String>,
+    /// 読むだけの出力
+    dry: Option<DryRow>,
+}
+
+#[derive(Default, Clone)]
+struct DryRow {
+    kind: String,
+    link: Option<LinkResult>,
+    has_note: bool,
+    vtt_chars: usize,
+    model: String,
+    html: String,
+}
+
+struct Ctx {
+    cfg: Config,
+    sheet: Sheet,
+    zoom: Zoom,
+    hs: HubSpotClient,
+    http: reqwest::Client,
+    minimax_key: String,
+    /// done シート (uuid → 行・状態)。live のときだけ使う
+    done: Mutex<HashMap<String, DoneRec>>,
+    /// この周回で積み上げる log シートの行
+    logs: Mutex<Vec<String>>,
+    /// まとめて知らせる「手当てが要るもの」(uuid → 文)
+    fails: Mutex<HashMap<String, String>>,
+    ok_count: Mutex<usize>,
+    /// 読むだけ: 見つけた録画と、処理を終えた録画
+    dry_queue: Mutex<HashMap<String, QItem>>,
+    dry_done: Mutex<HashSet<String>>,
+    /// 読むだけ: メモリに持つ mapping
+    dry_zmap: Mutex<HashMap<String, Vec<Cand>>>,
+}
+
+impl Ctx {
+    fn live(&self) -> bool {
+        self.cfg.mode == Mode::Live
+    }
+
+    async fn log(&self, msg: String) {
+        tracing::info!(target: "deal_note", "{msg}");
+        if self.live() {
+            self.logs.lock().await.push(msg);
+        }
+    }
+
+    async fn flush_logs(&self) {
+        let lines: Vec<String> = std::mem::take(&mut *self.logs.lock().await);
+        if lines.is_empty() {
+            return;
+        }
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let rows = lines
+            .into_iter()
+            .map(|m| {
+                vec![
+                    json!(now),
+                    json!("INFO"),
+                    json!(m.chars().take(8000).collect::<String>()),
+                ]
+            })
+            .collect();
+        if let Err(e) = self.sheet.append(sheet::LOG, rows).await {
+            tracing::warn!(error = ?e, "deal note: log シートに書けない");
+        }
+    }
+
+    async fn beat(&self, func: &str, phase: &str, detail: &str) {
+        if !self.live() {
+            return;
+        }
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let _ = self
+            .sheet
+            .update(vec![(
+                a1(sheet::HEARTBEAT, "A2:D2"),
+                vec![vec![json!(now), json!(func), json!(phase), json!(detail)]],
+            )])
+            .await;
+    }
+
+    // ─── HubSpot の読み取り (`_hsFetch_`: 429・5xx は 1・2・3 秒待って最大 3 回) ─────
+
+    async fn hs_read(
+        &self,
+        post: bool,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&Value>,
+    ) -> Option<Value> {
+        for i in 0..3u64 {
+            match self.hs.read_raw(post, path, query, body).await {
+                Ok(r) if r.status == 200 => return r.body,
+                Ok(r) if r.status == 429 || r.status >= 500 => {}
+                Ok(_) => return None,
+                Err(crate::hubspot::HubSpotError::Busy)
+                | Err(crate::hubspot::HubSpotError::Timeout) => {}
+                Err(_) => return None,
+            }
+            tokio::time::sleep(Duration::from_secs(i + 1)).await;
+        }
+        None
+    }
+
+    async fn roster(&self) -> Roster {
+        let mut r = Roster::default();
+        let Ok(rows) = self.sheet.read(sheet::ROSTER, 4).await else {
+            return r;
+        };
+        for row in rows {
+            let e = row[0].trim().to_lowercase();
+            if e.is_empty() {
+                continue;
+            }
+            r.role.insert(e.clone(), row[1].trim().to_string());
+            if !row[2].trim().is_empty() {
+                r.name.insert(e.clone(), row[2].trim().to_string());
+            }
+            if !row[3].trim().is_empty() {
+                r.owner.insert(e, row[3].trim().to_string());
+            }
+        }
+        r
+    }
+
+    // ─── MiniMax (`callM3_`) ─────────────────────────────
+
+    /// (出力, 最後の失敗の理由)
+    async fn call_m3(
+        &self,
+        stage: Stage,
+        body: String,
+        lang_source: Option<&str>,
+    ) -> (Option<Value>, String) {
+        let keys = stage.keys();
+        let mut content = body.clone();
+        let mut last_err = String::new();
+        let mut lang_obj: Option<Value> = None;
+        let url = format!("{}/chat/completions", self.cfg.minimax_base_url);
+        for attempt in 0..M3_MAX_RETRIES {
+            let resp = self
+                .http
+                .post(&url)
+                .bearer_auth(&self.minimax_key)
+                .json(&note::m3_payload(&content))
+                .send()
+                .await;
+            let r = match resp {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = format!("接続エラー {}", e.without_url());
+                    tokio::time::sleep(Duration::from_millis(
+                        (2000 * (attempt as u64 + 1)).min(20000),
+                    ))
+                    .await;
+                    continue;
+                }
+            };
+            let code = r.status().as_u16();
+            if matches!(code, 429 | 500 | 502 | 503 | 504) {
+                last_err = format!("HTTP {code}");
+                tokio::time::sleep(Duration::from_millis(
+                    (3000 * (attempt as u64 + 1)).min(20000),
+                ))
+                .await;
+                continue;
+            }
+            let text = match crate::mem_watch::read_body(crate::mem_watch::Peer::MiniMax, r).await {
+                Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                Err(_) => {
+                    last_err = "PARSE_RESP".into();
+                    continue;
+                }
+            };
+            if code != 200 {
+                self.log(format!(
+                    "M3 HTTP {code} {}",
+                    text.chars().take(200).collect::<String>()
+                ))
+                .await;
+                return (None, format!("HTTP {code}"));
+            }
+            match note::judge_response(&text, &body, &keys, lang_source) {
+                Judged::Ok(v) => {
+                    if attempt > 0 {
+                        self.log(format!(
+                            "M3 {}回目で成功(直前の失敗: {last_err})",
+                            attempt + 1
+                        ))
+                        .await;
+                    }
+                    return (Some(v), String::new());
+                }
+                Judged::Fail {
+                    err,
+                    retry_body,
+                    lang_obj: lo,
+                } => {
+                    last_err = err;
+                    if lo.is_some() {
+                        lang_obj = lo;
+                    }
+                    if let Some(b) = retry_body {
+                        content = b;
+                    }
+                }
+            }
+        }
+        if let Some(v) = lang_obj {
+            self.log(format!(
+                "M3 {M3_MAX_RETRIES}回とも日本語以外が混入。混ざった項目を外して書く: {last_err}"
+            ))
+            .await;
+            return (Some(v), last_err);
+        }
+        self.log(format!("M3 {M3_MAX_RETRIES}回失敗: {last_err}"))
+            .await;
+        (None, last_err)
+    }
+
+    // ─── 状態シートの書き込み ─────────────────────────────
+
+    /// 行列の状態を書く (`markRecordingQueueGas_`)。processing は回数を変えず、再挑戦できる失敗は +1、それ以外は 0
+    async fn mark_queue(&self, item: &QItem, status: &str, err: &str) {
+        if !self.live() {
+            return;
+        }
+        let at = if status == "processing" {
+            item.attempts
+        } else if retriable(status) {
+            item.attempts + 1
+        } else {
+            0
+        };
+        let r = item.row;
+        let res = self
+            .sheet
+            .update(vec![
+                (
+                    a1(sheet::REC_QUEUE, &format!("F{r}:G{r}")),
+                    vec![vec![json!(status), json!(at)]],
+                ),
+                (
+                    a1(sheet::REC_QUEUE, &format!("I{r}")),
+                    vec![vec![json!(err.chars().take(300).collect::<String>())]],
+                ),
+            ])
+            .await;
+        if let Err(e) = res {
+            tracing::warn!(error = ?e, uuid = %item.uuid, "deal note: rec_queue に書けない");
+        }
+    }
+
+    async fn give_up(&self, item: &QItem, err: &str) {
+        if !self.live() {
+            return;
+        }
+        let r = item.row;
+        let _ = self
+            .sheet
+            .update(vec![
+                (
+                    a1(sheet::REC_QUEUE, &format!("F{r}:G{r}")),
+                    vec![vec![json!("no_recording_files"), json!(DONE_MAX_ATTEMPTS)]],
+                ),
+                (
+                    a1(sheet::REC_QUEUE, &format!("I{r}")),
+                    vec![vec![json!(err.chars().take(300).collect::<String>())]],
+                ),
+            ])
+            .await;
+    }
+
+    /// done に書く (`appendDoneGas_`)。uuid で上書き、無ければ追記。extract_failed 以外の行を extract_failed で塗り替えない
+    #[allow(clippy::too_many_arguments)]
+    async fn append_done(
+        &self,
+        uuid: &str,
+        deal_id: &str,
+        dealname: &str,
+        note_id: &str,
+        start_jst: &str,
+        model: &str,
+        status: &str,
+    ) {
+        if !self.live() || uuid.is_empty() {
+            return;
+        }
+        let mut done = self.done.lock().await;
+        let prev = done.get(uuid).cloned();
+        let attempts = if status == "extract_failed" {
+            prev.as_ref().map(|p| p.attempts).unwrap_or(0) + 1
+        } else {
+            0
+        };
+        if let Some(p) = &prev {
+            if status == "extract_failed" && !p.status.is_empty() && p.status != "extract_failed" {
+                return;
+            }
+        }
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let row: Vec<Value> = vec![
+            json!(uuid),
+            json!(deal_id),
+            json!(dealname),
+            json!(note_id),
+            json!(start_jst),
+            json!(model),
+            json!(now),
+            json!(status),
+            json!(attempts),
+        ];
+        let written = match &prev {
+            Some(p) if p.row > 0 => self
+                .sheet
+                .update(vec![(
+                    a1(sheet::DONE, &format!("A{0}:I{0}", p.row)),
+                    vec![row],
+                )])
+                .await
+                .map(|_| Some(p.row)),
+            _ => self.sheet.append(sheet::DONE, vec![row]).await,
+        };
+        match written {
+            Ok(r) => {
+                done.insert(
+                    uuid.to_string(),
+                    DoneRec {
+                        row: r.unwrap_or(0),
+                        status: status.into(),
+                        attempts,
+                    },
+                );
+            }
+            Err(e) => tracing::warn!(error = ?e, %uuid, "deal note: done に書けない"),
+        }
+    }
+
+    async fn done_status(&self, uuid: &str) -> Option<String> {
+        self.done.lock().await.get(uuid).map(|d| d.status.clone())
+    }
+
+    // ─── ① 取引と会議IDの対応 ─────────────────────────────
+
+    async fn search_deals(
+        &self,
+        pid: &str,
+        since_ms: i64,
+        until_ms: i64,
+    ) -> Vec<Map<String, Value>> {
+        let mut out = Vec::new();
+        let mut after: Option<String> = None;
+        for _ in 0..50 {
+            let mut body = json!({
+                "filterGroups": [{"filters": [
+                    {"propertyName": "pipeline", "operator": "EQ", "value": pid},
+                    {"propertyName": "scheduled_business_meeting_date", "operator": "BETWEEN",
+                     "value": since_ms.to_string(), "highValue": until_ms.to_string()}]}],
+                "properties": ["dealname", "scheduled_business_meeting_date", "jikan", "hubspot_owner_id", "dealstage", "pipeline", "hs_lastmodifieddate"],
+                "limit": 100,
+            });
+            if let Some(a) = &after {
+                body["after"] = json!(a);
+            }
+            let Some(v) = self
+                .hs_read(true, "/crm/v3/objects/deals/search", &[], Some(&body))
+                .await
+            else {
+                break;
+            };
+            for r in v
+                .get("results")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+            {
+                let mut m = r
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                m.insert(
+                    "deal_id".into(),
+                    r.get("id").cloned().unwrap_or(Value::Null),
+                );
+                out.push(m);
+            }
+            let next = v
+                .pointer("/paging/next/after")
+                .and_then(Value::as_str)
+                .map(String::from);
+            if next.is_none() || next == after {
+                break;
+            }
+            after = next;
+        }
+        out
+    }
+
+    /// 取引のメールから会議ID・宛名・件名を取る (`processMappingChunkHs_` の 1 件)
+    async fn deal_meeting_ids(&self, deal_id: &str) -> (Vec<String>, Vec<String>) {
+        if deal_id.is_empty() || !deal_id.bytes().all(|b| b.is_ascii_digit()) {
+            return (Vec::new(), Vec::new());
+        }
+        let path = format!("/crm/v4/objects/deals/{deal_id}/associations/emails");
+        let Some(v) = self
+            .hs_read(false, &path, &[("limit", "100".into())], None)
+            .await
+        else {
+            return (Vec::new(), Vec::new());
+        };
+        let ids: Vec<String> = v
+            .get("results")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.get("toObjectId").map(sheet_str))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut meeting: Vec<String> = Vec::new();
+        let mut persons: Vec<String> = Vec::new();
+        for chunk in ids.chunks(100) {
+            let body = json!({
+                "properties": ["hs_email_text", "hs_email_html", "hs_email_subject", "hs_timestamp", "hs_email_direction"],
+                "inputs": chunk.iter().map(|id| json!({"id": id})).collect::<Vec<_>>(),
+            });
+            let Some(v) = self
+                .hs_read(true, "/crm/v3/objects/emails/batch/read", &[], Some(&body))
+                .await
+            else {
+                continue;
+            };
+            for e in v
+                .get("results")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+            {
+                let p = e.get("properties").cloned().unwrap_or(Value::Null);
+                let g = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                let blob = format!(
+                    "{} {} {}",
+                    g("hs_email_text"),
+                    g("hs_email_html"),
+                    g("hs_email_subject")
+                );
+                for id in find_zoom_ids(&blob) {
+                    if !meeting.contains(&id) {
+                        meeting.push(id);
+                    }
+                }
+                if meeting.is_empty() || g("hs_email_direction") != "EMAIL" {
+                    continue;
+                }
+                let src = if g("hs_email_text").is_empty() {
+                    g("hs_email_html")
+                } else {
+                    g("hs_email_text")
+                };
+                let text = TAG_RE.replace_all(&src, " ");
+                let head = js_slice(&text, 400);
+                if let Some(c) = ATENA_RE.captures(&head).and_then(|c| c.get(2)) {
+                    let n = c.as_str().to_string();
+                    if !persons.contains(&n) {
+                        persons.push(n);
+                    }
+                }
+            }
+        }
+        (meeting, persons)
+    }
+
+    async fn run_mapping(&self, now: DateTime<Utc>) -> Result<(), String> {
+        self.log("① 開始".into()).await;
+        self.beat("runDealNoteMappingDaily", "行列を作る", "").await;
+        let since = (now - chrono::Duration::days(WINDOW_DAYS)).timestamp_millis();
+        let until = (now + chrono::Duration::days(1)).timestamp_millis();
+        let mut deals: Vec<Map<String, Value>> = Vec::new();
+        let mut seen = HashSet::new();
+        for pid in self.cfg.search_pipelines.keys() {
+            for d in self.search_deals(pid, since, until).await {
+                let id = sheet_str(d.get("deal_id").unwrap_or(&Value::Null));
+                if seen.insert(id) {
+                    deals.push(d);
+                }
+            }
+        }
+        let g = |d: &Map<String, Value>, k: &str| d.get(k).map(sheet_str).unwrap_or_default();
+        let queue_rows: Vec<Vec<Value>> = deals
+            .iter()
+            .map(|d| {
+                vec![
+                    json!(g(d, "deal_id")),
+                    json!(g(d, "dealname")),
+                    json!(g(d, "pipeline")),
+                    json!(g(d, "scheduled_business_meeting_date")),
+                    json!(""),
+                    json!(""),
+                    json!(g(d, "hubspot_owner_id")),
+                    json!(g(d, "dealstage")),
+                    json!(g(d, "jikan")),
+                ]
+            })
+            .collect();
+        if self.live() {
+            self.sheet
+                .clear(vec![a1(sheet::QUEUE, "A2:I")])
+                .await
+                .map_err(|e| format!("queue を消せない {e:?}"))?;
+            if !queue_rows.is_empty() {
+                let end = queue_rows.len() + 1;
+                self.sheet
+                    .update(vec![(
+                        a1(sheet::QUEUE, &format!("A2:I{end}")),
+                        queue_rows.clone(),
+                    )])
+                    .await
+                    .map_err(|e| format!("queue に書けない {e:?}"))?;
+            }
+        }
+        self.log(format!("① 行列を作成: {}件", deals.len())).await;
+
+        // mapping の既存の行 (deal_id|meeting_id → 行)
+        let mut existing: HashMap<String, usize> = HashMap::new();
+        if self.live() {
+            if let Ok(rows) = self.sheet.read(sheet::MAPPING, 11).await {
+                for (i, r) in rows.iter().enumerate() {
+                    let k = format!("{}|{}", r[0], r[4]);
+                    if k != "|" {
+                        existing.insert(k, i + 2);
+                    }
+                }
+            }
+        }
+        let mut dry_zmap: HashMap<String, Vec<Cand>> = HashMap::new();
+        let mut found_total = 0usize;
+        for (ci, chunk) in deals.chunks(MAPPING_CHUNK).enumerate() {
+            let stamp = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let ids: Vec<String> = chunk.iter().map(|d| g(d, "deal_id")).collect();
+            let results: Vec<(Vec<String>, Vec<String>)> = futures::stream::iter(ids)
+                .map(|id| async move { self.deal_meeting_ids(&id).await })
+                .buffered(4)
+                .collect()
+                .await;
+            let mut updates: Vec<(String, Vec<Vec<Value>>)> = Vec::new();
+            let mut appends: Vec<Vec<Value>> = Vec::new();
+            for (d, (ids, persons)) in chunk.iter().zip(results) {
+                if ids.is_empty() {
+                    continue;
+                }
+                found_total += 1;
+                for mid in &ids {
+                    let row = vec![
+                        json!(g(d, "deal_id")),
+                        json!(g(d, "dealname")),
+                        json!(g(d, "scheduled_business_meeting_date")),
+                        json!(g(d, "pipeline")),
+                        json!(mid),
+                        json!(persons.join(",")),
+                        json!(g(d, "dealname")),
+                        json!(stamp),
+                        json!(g(d, "hubspot_owner_id")),
+                        json!(g(d, "dealstage")),
+                        json!(g(d, "jikan")),
+                    ];
+                    let k = format!("{}|{}", g(d, "deal_id"), mid);
+                    match existing.get(&k) {
+                        Some(r) => {
+                            updates.push((a1(sheet::MAPPING, &format!("A{r}:K{r}")), vec![row]))
+                        }
+                        None => appends.push(row),
+                    }
+                    dry_zmap.entry(mid.clone()).or_default().push(Cand {
+                        deal_id: g(d, "deal_id"),
+                        dealname: g(d, "dealname"),
+                        meeting_date: g(d, "scheduled_business_meeting_date"),
+                        pipeline: g(d, "pipeline"),
+                        mail_persons: persons.clone(),
+                        owner_id: g(d, "hubspot_owner_id"),
+                        dealstage: g(d, "dealstage"),
+                        jikan: g(d, "jikan"),
+                    });
+                }
+            }
+            if self.live() {
+                let start = ci * MAPPING_CHUNK + 2;
+                let end = start + chunk.len() - 1;
+                let done_cells: Vec<Vec<Value>> = chunk
+                    .iter()
+                    .map(|_| vec![json!("done"), json!(stamp)])
+                    .collect();
+                updates.push((a1(sheet::QUEUE, &format!("E{start}:F{end}")), done_cells));
+                self.sheet
+                    .update(updates)
+                    .await
+                    .map_err(|e| format!("mapping に書けない {e:?}"))?;
+                if let Ok(Some(first)) = self.sheet.append(sheet::MAPPING, appends.clone()).await {
+                    for (i, r) in appends.iter().enumerate() {
+                        existing.insert(
+                            format!("{}|{}", sheet_str(&r[0]), sheet_str(&r[4])),
+                            first + i,
+                        );
+                    }
+                }
+            }
+            let done_n = ci * MAPPING_CHUNK + chunk.len();
+            self.log(format!(
+                "① 処理 {done_n}件(Zoom ID あり {found_total}件) / 残り {}件",
+                deals.len() - done_n
+            ))
+            .await;
+        }
+        if !self.live() {
+            *self.dry_zmap.lock().await = dry_zmap;
+            return Ok(());
+        }
+        // ①-C 再突合待ち (relink) にする
+        let min_day = zoom::jst_day(now, -WINDOW_DAYS);
+        let stamp = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let rows = self
+            .sheet
+            .read(sheet::REC_QUEUE, 14)
+            .await
+            .map_err(|e| format!("rec_queue を読めない {e:?}"))?;
+        let (mut flipped, mut old, mut skipped) = (0, 0, 0);
+        let mut ups = Vec::new();
+        for (i, r) in rows.iter().enumerate() {
+            let st = r[5].as_str();
+            if !hold_relinkable(st) {
+                continue;
+            }
+            let cnt: i64 = r[12].trim().parse().unwrap_or(0);
+            if cnt >= RELINK_MAX_TIMES {
+                skipped += 1;
+                continue;
+            }
+            let day: String = zoom::queue_time(&r[2]).chars().take(10).collect();
+            if !day.is_empty() && day < min_day {
+                old += 1;
+                continue;
+            }
+            let n = i + 2;
+            ups.push((
+                a1(sheet::REC_QUEUE, &format!("F{n}:G{n}")),
+                vec![vec![json!("relink"), json!(0)]],
+            ));
+            ups.push((
+                a1(sheet::REC_QUEUE, &format!("I{n}")),
+                vec![vec![json!(format!(
+                    "mapping更新({stamp})後の再突合待ち(元 {st})"
+                ))]],
+            ));
+            ups.push((
+                a1(sheet::REC_QUEUE, &format!("L{n}:M{n}")),
+                vec![vec![json!(stamp), json!(cnt + 1)]],
+            ));
+            flipped += 1;
+        }
+        for chunk in ups.chunks(300) {
+            self.sheet
+                .update(chunk.to_vec())
+                .await
+                .map_err(|e| format!("relink を書けない {e:?}"))?;
+        }
+        self.log(format!(
+            "① 完了。hold:中/低 {flipped}件を再突合待ち(relink)にした{}{}",
+            if old > 0 {
+                format!(" / 窓の外で対象外 {old}件")
+            } else {
+                String::new()
+            },
+            if skipped > 0 {
+                format!(" / 再突合済みで打ち切り {skipped}件")
+            } else {
+                String::new()
+            }
+        ))
+        .await;
+        Ok(())
+    }
+
+    // ─── ② 録画を見つける ─────────────────────────────
+
+    async fn discover(&self, now: DateTime<Utc>, roster: &Roster) -> Result<(), String> {
+        if roster.role.is_empty() {
+            return Err("roster シートが空です。email / role を入れてください / 空のまま通すとコンサル・BPO の商談も処理してしまいます".into());
+        }
+        let users = self.zoom.users().await;
+        let targets: Vec<&Value> = users
+            .iter()
+            .filter(|u| {
+                let em = u
+                    .get("email")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase();
+                roster
+                    .role
+                    .get(&em)
+                    .is_some_and(|r| self.cfg.target_roles.contains(r))
+            })
+            .collect();
+        let from = zoom::jst_day(now, -RECENT_DAYS);
+        let to = zoom::jst_day(now, RECENT_DAYS);
+        let owned: Vec<(String, String)> = targets
+            .iter()
+            .map(|u| {
+                let g = |k: &str| u.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                (g("email"), g("id"))
+            })
+            .collect();
+        let lists: Vec<(String, Result<Vec<Value>, String>)> = futures::stream::iter(owned)
+            .map(|(email, id)| {
+                let (from, to) = (from.clone(), to.clone());
+                async move {
+                    let r = self.zoom.user_recordings(&id, &from, &to).await;
+                    (email, r)
+                }
+            })
+            .buffered(4)
+            .collect()
+            .await;
+        let mut all: Vec<(Value, String)> = Vec::new();
+        let mut processing = 0;
+        for (email, r) in lists {
+            match r {
+                Ok(ms) => {
+                    for m in ms {
+                        if zoom::listing_still_processing(&m) {
+                            processing += 1;
+                        } else {
+                            all.push((m, email.clone()));
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.log(format!("Zoom 録画一覧を取れず: {email} {e}"))
+                        .await
+                }
+            }
+        }
+        let stamp = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let item_of = |m: &Value, email: &str| {
+            let g = |k: &str| m.get(k).map(sheet_str).unwrap_or_default();
+            QItem {
+                row: 0,
+                uuid: g("uuid"),
+                meeting_id: g("id"),
+                start_jst: zoom::to_jst_minute(&g("start_time")),
+                host_email: email.to_string(),
+                topic: g("topic").chars().take(120).collect(),
+                attempts: 0,
+                status: String::new(),
+                stage1: String::new(),
+            }
+        };
+        let added = if self.live() {
+            let known: HashSet<String> = self
+                .sheet
+                .read(sheet::REC_QUEUE, 1)
+                .await
+                .map_err(|e| format!("rec_queue を読めない {e:?}"))?
+                .into_iter()
+                .map(|r| r[0].clone())
+                .collect();
+            let mut seen = known;
+            let mut add = Vec::new();
+            for (m, email) in &all {
+                let it = item_of(m, email);
+                if it.uuid.is_empty() || !seen.insert(it.uuid.clone()) {
+                    continue;
+                }
+                add.push(vec![
+                    json!(it.uuid),
+                    json!(it.meeting_id),
+                    json!(it.start_jst),
+                    json!(it.host_email),
+                    json!(it.topic),
+                    json!(""),
+                    json!(0),
+                    json!(stamp),
+                    json!(""),
+                ]);
+            }
+            let n = add.len();
+            self.sheet
+                .append(sheet::REC_QUEUE, add)
+                .await
+                .map_err(|e| format!("rec_queue に積めない {e:?}"))?;
+            n
+        } else {
+            let done = self.dry_done.lock().await;
+            let mut q = self.dry_queue.lock().await;
+            let mut n = 0;
+            for (m, email) in &all {
+                let it = item_of(m, email);
+                if it.uuid.is_empty() || done.contains(&it.uuid) || q.contains_key(&it.uuid) {
+                    continue;
+                }
+                q.insert(it.uuid.clone(), it);
+                n += 1;
+            }
+            n
+        };
+        self.log(format!(
+            "② 発見: {}名 / 録画 {}件 → 行列に新規 {added}件{}",
+            targets.len(),
+            all.len() + processing,
+            if processing > 0 {
+                format!(" / 処理中 {processing}件は次回")
+            } else {
+                String::new()
+            }
+        ))
+        .await;
+        Ok(())
+    }
+
+    // ─── ③④ 1 件を処理する ─────────────────────────────
+
+    async fn process_item(
+        &self,
+        item: QItem,
+        zmap: &HashMap<String, Vec<Cand>>,
+        roster: &Roster,
+        now: DateTime<Utc>,
+    ) -> Option<Outcome> {
+        // 録画の詳細 (`materializeQueueItemHs_`)
+        let one = self
+            .zoom
+            .get(
+                &format!("/meetings/{}/recordings", zoom::encode_uuid(&item.uuid)),
+                &[],
+            )
+            .await;
+        let (files, duration, topic, start_time) = match &one {
+            Some(r) if r.status == 200 => {
+                let b = &r.body;
+                (
+                    b.get("recording_files")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default(),
+                    b.get("duration").and_then(Value::as_i64).unwrap_or(0),
+                    b.get("topic")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                        .unwrap_or(item.topic.clone()),
+                    b.get("start_time")
+                        .and_then(Value::as_str)
+                        .map(String::from),
+                )
+            }
+            _ if zoom::is_processing_404(&one) => {
+                let min_day = zoom::jst_day(now, -RECENT_DAYS);
+                let day: String = item.start_jst.chars().take(10).collect();
+                if !day.is_empty() && day < min_day {
+                    self.give_up(&item, &format!(
+                        "処理中(HTTP 404 code {})のまま発見窓 {RECENT_DAYS}日を過ぎた({day} < {min_day})ので諦めた",
+                        zoom::CODE_PROCESSING
+                    ))
+                    .await;
+                } else {
+                    self.mark_queue(
+                        &item,
+                        "processing",
+                        &format!(
+                            "Zoom が処理中(HTTP 404 code {})。次の回に持ち越し",
+                            zoom::CODE_PROCESSING
+                        ),
+                    )
+                    .await;
+                }
+                return None;
+            }
+            _ => {
+                self.mark_queue(&item, "no_recording_files", &zoom::error_text(&one))
+                    .await;
+                return Some(Outcome {
+                    settle: false,
+                    status: Some("no_recording_files".into()),
+                    dry: Some(DryRow {
+                        kind: "録画詳細なし".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+            }
+        };
+        let participants = self.zoom.participants(&item.uuid).await;
+        let (kind, _reason) = zoom::classify(&topic, duration, &participants);
+        let (vtt, _vtt_state) = self.zoom.transcript(&files).await;
+        let start_jst = start_time
+            .map(|s| zoom::to_jst_minute(&s))
+            .unwrap_or(item.start_jst.clone());
+        let vtt_chars = vtt.as_deref().map(note::js_len).unwrap_or(0);
+        if kind != "社外商談" {
+            self.mark_queue(&item, &format!("skipped:{kind}"), "").await;
+            return Some(Outcome {
+                settle: false,
+                success: true,
+                status: Some(format!("skipped:{kind}")),
+                dry: Some(DryRow {
+                    kind,
+                    vtt_chars,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        if self.live() && done_terminal(self.done.lock().await.get(&item.uuid), &item.status) {
+            self.mark_queue(&item, "already_done", "").await;
+            return None;
+        }
+        let mut dry = DryRow {
+            kind: kind.clone(),
+            vtt_chars,
+            ..Default::default()
+        };
+
+        // 仕分け (`prepareTargetGas_`)
+        let uuid = item.uuid.as_str();
+        let uuid12: String = uuid.chars().take(12).collect();
+        let host_email = item.host_email.to_lowercase();
+        let mut host_name = roster.name.get(&host_email).cloned().unwrap_or_default();
+        let guest_names: Vec<String> = participants
+            .iter()
+            .filter(|(_, e)| e.is_empty())
+            .map(|(n, _)| n.trim().to_string())
+            .collect();
+        let link = link::link_one(
+            &LinkInput {
+                meeting_id: &item.meeting_id,
+                start_jst: &start_jst,
+                guest_names,
+                host_owner_id: roster
+                    .owner
+                    .get(&host_email)
+                    .map(String::as_str)
+                    .unwrap_or(""),
+            },
+            zmap,
+        );
+        dry.link = Some(link.clone());
+        let held: Option<String> = if link.confidence != "高" {
+            Some(format!("hold:{}", link.confidence))
+        } else if !link.pipeline_id.is_empty()
+            && !self.cfg.write_pipelines.contains(&link.pipeline_id)
+        {
+            Some("hold:out_of_pipeline".into())
+        } else if !link.dealstage.is_empty()
+            && self.cfg.out_of_scope_stages.contains(&link.dealstage)
+        {
+            Some("hold:out_of_stage".into())
+        } else {
+            None
+        };
+        if let Some(st) = held {
+            self.append_done(
+                uuid,
+                &link.deal_id,
+                &link.dealname,
+                "",
+                &start_jst,
+                M3_MODEL,
+                &st,
+            )
+            .await;
+            return Some(Outcome {
+                settle: true,
+                success: true,
+                status: Some(st),
+                dry: Some(dry),
+                ..Default::default()
+            });
+        }
+        let deal_id = link.deal_id.clone();
+        let has_note = self.deal_has_note(&deal_id, &uuid12).await;
+        dry.has_note = has_note;
+        if has_note && self.live() {
+            self.append_done(
+                uuid,
+                &deal_id,
+                &link.dealname,
+                "",
+                &start_jst,
+                M3_MODEL,
+                "already_has_note",
+            )
+            .await;
+            return Some(Outcome {
+                settle: true,
+                success: true,
+                status: Some("already_has_note".into()),
+                dry: Some(dry),
+                ..Default::default()
+            });
+        }
+        let Some(vtt) = vtt.filter(|_| vtt_chars >= 200) else {
+            self.append_done(
+                uuid,
+                &deal_id,
+                &link.dealname,
+                "",
+                &start_jst,
+                M3_MODEL,
+                "no_vtt",
+            )
+            .await;
+            return Some(Outcome {
+                settle: true,
+                success: true,
+                note: format!(
+                    "VTT無し/短すぎ: {}",
+                    topic.chars().take(30).collect::<String>()
+                ),
+                status: Some("no_vtt".into()),
+                dry: Some(dry),
+            });
+        };
+        let meta = Meta {
+            topic: topic.clone(),
+            start_jst: start_jst.clone(),
+            duration_min: duration,
+            participants: participants.clone(),
+        };
+
+        // 前段 (行列に前段の結果があれば使う)
+        let mut s1 = serde_json::from_str::<Value>(&item.stage1)
+            .ok()
+            .filter(Value::is_object);
+        if s1.is_none() {
+            let (out, err) = self
+                .call_m3(Stage::One, note::stage1_body(&meta, &vtt), None)
+                .await;
+            let Some(out) = out else {
+                // GAS は stage1_failed (+1) の後に extract_failed (+1) で上書きしていた。ここは stage1_failed だけにする
+                self.mark_queue(&item, "stage1_failed", "読み解きに失敗")
+                    .await;
+                dry.model = M3_MODEL.into();
+                return Some(Outcome {
+                    settle: true,
+                    success: false,
+                    note: format!(
+                        "前段(読み解き)に失敗: {} {err}",
+                        topic.chars().take(30).collect::<String>()
+                    ),
+                    status: Some("stage1_failed".into()),
+                    dry: Some(dry),
+                });
+            };
+            if self.live() {
+                let r = item.row;
+                let at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let _ = self
+                    .sheet
+                    .update(vec![
+                        (
+                            a1(sheet::REC_QUEUE, &format!("F{r}:G{r}")),
+                            vec![vec![json!("s1_done"), json!(0)]],
+                        ),
+                        (
+                            a1(sheet::REC_QUEUE, &format!("J{r}:K{r}")),
+                            vec![vec![json!(note::stage1_for_sheet(&out)), json!(at)]],
+                        ),
+                        (
+                            a1(sheet::REC_QUEUE, &format!("N{r}")),
+                            vec![vec![json!(M3_MODEL)]],
+                        ),
+                    ])
+                    .await;
+            }
+            s1 = Some(out);
+        }
+        let s1 = s1.unwrap_or(Value::Null);
+
+        // 後段
+        let (out, _err) = self
+            .call_m3(Stage::Two, note::stage2_body(&meta, &vtt, &s1), Some(&vtt))
+            .await;
+        dry.model = M3_MODEL.into();
+        let Some(mut out) = out.filter(Value::is_object) else {
+            self.append_done(
+                uuid,
+                &deal_id,
+                &link.dealname,
+                "",
+                &start_jst,
+                M3_MODEL,
+                "extract_failed",
+            )
+            .await;
+            return Some(Outcome {
+                settle: true,
+                success: false,
+                note: format!(
+                    "5回抽出失敗: {}",
+                    topic.chars().take(30).collect::<String>()
+                ),
+                status: None,
+                dry: Some(dry),
+            });
+        };
+        note::verify(&mut out, &vtt);
+        let cc = note::js_str(s1.get("customer_company"));
+        if note::js_str(out.get("customer_name")).is_empty() && !cc.is_empty() {
+            out["customer_name"] = json!(cc);
+        }
+        let ms = note::js_str(s1.get("main_speaker"));
+        if !ms.is_empty() && note::find_foreign(&ms, &vtt).is_none() {
+            host_name = ms;
+        }
+        let dropped = note::drop_foreign(&mut out, &vtt);
+        if !dropped.is_empty() {
+            self.log(format!(
+                "日本語以外が混入した項目を外した: {} / {}",
+                dropped.join("、"),
+                if link.dealname.is_empty() {
+                    &deal_id
+                } else {
+                    &link.dealname
+                }
+            ))
+            .await;
+        }
+        let html = note::render_note_html(
+            &NoteRow {
+                uuid,
+                start_jst: &start_jst,
+                duration_min: duration,
+                host_name: &host_name,
+                vtt_chars,
+            },
+            out.as_object().unwrap_or(&Map::new()),
+            &link.confidence,
+            &link.reason,
+            M3_MODEL,
+            &dropped,
+        );
+        if !self.live() {
+            dry.html = html;
+            return Some(Outcome {
+                settle: true,
+                success: true,
+                status: Some("ok(読むだけ)".into()),
+                dry: Some(dry),
+                ..Default::default()
+            });
+        }
+        let label = if link.dealname.is_empty() {
+            deal_id.clone()
+        } else {
+            link.dealname.clone()
+        };
+        let ts = zoom::jst_to_utc(&start_jst)
+            .unwrap_or_else(Utc::now)
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let Some(note_id) = self.create_note(&html, &ts).await else {
+            return Some(Outcome {
+                settle: true,
+                success: false,
+                note: format!("Note作成失敗: {label}"),
+                ..Default::default()
+            });
+        };
+        if !self.associate_note(&note_id, &deal_id).await {
+            let _ = self.hs.delete_note(&note_id).await;
+            return Some(Outcome {
+                settle: true,
+                success: false,
+                note: format!("紐付け失敗(メモ削除): {label}"),
+                ..Default::default()
+            });
+        }
+        self.append_done(
+            uuid,
+            &deal_id,
+            &link.dealname,
+            &note_id,
+            &start_jst,
+            M3_MODEL,
+            "ok",
+        )
+        .await;
+        Some(Outcome {
+            settle: true,
+            success: true,
+            ..Default::default()
+        })
+    }
+
+    /// 取引の Note 本文に録画 UUID の先頭12字があるか (`dealHasNoteForHs_`。関連は 100 件まで、確かめられなければ「無い」)
+    async fn deal_has_note(&self, deal_id: &str, uuid12: &str) -> bool {
+        if deal_id.is_empty() || !deal_id.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let path = format!("/crm/v4/objects/deals/{deal_id}/associations/notes");
+        let Some(v) = self
+            .hs_read(false, &path, &[("limit", "100".into())], None)
+            .await
+        else {
+            return false;
+        };
+        let ids: Vec<String> = v
+            .get("results")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.get("toObjectId").map(sheet_str))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for chunk in ids.chunks(100) {
+            let body = json!({"properties": ["hs_note_body"], "inputs": chunk.iter().map(|id| json!({"id": id})).collect::<Vec<_>>()});
+            let Some(v) = self
+                .hs_read(true, "/crm/v3/objects/notes/batch/read", &[], Some(&body))
+                .await
+            else {
+                continue;
+            };
+            for n in v
+                .get("results")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+            {
+                let t = n
+                    .pointer("/properties/hs_note_body")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !uuid12.is_empty() && t.contains(uuid12) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Note を作る。429 だけは待ってもう一度 (5xx・通信の失敗は作られたか分からないので送り直さない)
+    async fn create_note(&self, html: &str, ts: &str) -> Option<String> {
+        for i in 0..3u64 {
+            match self.hs.create_note(html, ts).await {
+                Ok(r) if r.status == 200 || r.status == 201 => {
+                    return r
+                        .body
+                        .and_then(|b| b.get("id").map(sheet_str))
+                        .filter(|s| !s.is_empty());
+                }
+                Ok(r) if r.status == 429 => {}
+                Err(crate::hubspot::HubSpotError::Busy) => {}
+                Ok(r) => {
+                    self.log(format!("NOTE_FAIL {}", r.status)).await;
+                    return None;
+                }
+                Err(e) => {
+                    self.log(format!("NOTE_FAIL {e}")).await;
+                    return None;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(i + 1)).await;
+        }
+        None
+    }
+
+    async fn associate_note(&self, note_id: &str, deal_id: &str) -> bool {
+        for i in 0..3u64 {
+            match self.hs.associate_note_to_deal(note_id, deal_id).await {
+                Ok(r) if matches!(r.status, 200 | 201 | 204) => return true,
+                Ok(r) if r.status == 429 || r.status >= 500 => {}
+                Err(crate::hubspot::HubSpotError::Busy)
+                | Err(crate::hubspot::HubSpotError::Timeout) => {}
+                Ok(r) => {
+                    self.log(format!(
+                        "ASSOC_FAIL {} deal={deal_id} note={note_id}",
+                        r.status
+                    ))
+                    .await;
+                    return false;
+                }
+                Err(e) => {
+                    self.log(format!("ASSOC_FAIL {e} deal={deal_id} note={note_id}"))
+                        .await;
+                    return false;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(i + 1)).await;
+        }
+        false
+    }
+
+    // ─── 1 周 ─────────────────────────────
+
+    async fn load_zmap(&self) -> HashMap<String, Vec<Cand>> {
+        let sheet_rows = self.read_mapping_sheet().await;
+        if self.live() {
+            return sheet_rows.unwrap_or_default();
+        }
+        // 読むだけ: 本番と同じく状態シートの mapping (前の日に取った行も残る) を読み、
+        // 今日取り直した行で (取引ID, 会議ID) ごとに上書きする (本番の ① の upsert と同じ結果)
+        let mut out = sheet_rows.unwrap_or_default();
+        for (mid, fresh) in self.dry_zmap.lock().await.iter() {
+            let list = out.entry(mid.clone()).or_default();
+            for c in fresh {
+                match list.iter_mut().find(|x| x.deal_id == c.deal_id) {
+                    Some(x) => *x = c.clone(),
+                    None => list.push(c.clone()),
+                }
+            }
+        }
+        out
+    }
+
+    async fn read_mapping_sheet(&self) -> Option<HashMap<String, Vec<Cand>>> {
+        let mut out: HashMap<String, Vec<Cand>> = HashMap::new();
+        let Ok(rows) = self.sheet.read(sheet::MAPPING, 11).await else {
+            return None;
+        };
+        for r in rows {
+            if r[4].is_empty() {
+                continue;
+            }
+            out.entry(r[4].clone()).or_default().push(Cand {
+                deal_id: r[0].clone(),
+                dealname: r[1].clone(),
+                meeting_date: r[2].clone(),
+                pipeline: r[3].clone(),
+                mail_persons: r[5]
+                    .split(['、', ',', ' ', '\t', '\n'])
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect(),
+                owner_id: r[8].clone(),
+                dealstage: r[9].clone(),
+                jikan: r[10].clone(),
+            });
+        }
+        Some(out)
+    }
+
+    async fn load_done(&self) -> Result<(), String> {
+        let rows = self
+            .sheet
+            .read(sheet::DONE, 9)
+            .await
+            .map_err(|e| format!("done を読めない {e:?}"))?;
+        let mut m = HashMap::new();
+        for (i, r) in rows.iter().enumerate() {
+            if r[0].is_empty() {
+                continue;
+            }
+            m.insert(
+                r[0].clone(),
+                DoneRec {
+                    row: i + 2,
+                    status: r[7].clone(),
+                    attempts: r[8].trim().parse().unwrap_or(0),
+                },
+            );
+        }
+        *self.done.lock().await = m;
+        Ok(())
+    }
+
+    /// 行列から処理する録画を取り出す (`takeRecordingQueueGas_`)。(処理するもの, 未処理の数)
+    async fn take_queue(&self) -> Result<(Vec<QItem>, usize, usize), String> {
+        if !self.live() {
+            let q = self.dry_queue.lock().await;
+            let mut v: Vec<QItem> = q.values().cloned().collect();
+            v.sort_by(|a, b| a.start_jst.cmp(&b.start_jst));
+            let n = v.len();
+            return Ok((v, n, 0));
+        }
+        let rows = self
+            .sheet
+            .read(sheet::REC_QUEUE, 11)
+            .await
+            .map_err(|e| format!("rec_queue を読めない {e:?}"))?;
+        let (mut pend, mut relinks) = (Vec::new(), Vec::new());
+        for (i, r) in rows.iter().enumerate() {
+            let st = r[5].clone();
+            let at: i64 = r[6].trim().parse().unwrap_or(0);
+            let pending = st.is_empty()
+                || st == "s1_done"
+                || st == "processing"
+                || (retriable(&st) && at < DONE_MAX_ATTEMPTS);
+            let relink = st == "relink";
+            if !pending && !relink {
+                continue;
+            }
+            let it = QItem {
+                row: i + 2,
+                uuid: r[0].clone(),
+                meeting_id: r[1].clone(),
+                start_jst: zoom::queue_time(&r[2]),
+                host_email: r[3].clone(),
+                topic: r[4].clone(),
+                attempts: at,
+                status: st,
+                stage1: r[9].clone(),
+            };
+            if relink {
+                relinks.push(it)
+            } else {
+                pend.push(it)
+            }
+        }
+        pend.sort_by(|a, b| a.start_jst.cmp(&b.start_jst));
+        relinks.sort_by(|a, b| a.start_jst.cmp(&b.start_jst));
+        let (np, nr) = (pend.len(), relinks.len());
+        pend.extend(relinks);
+        Ok((pend, np, nr))
+    }
+
+    /// 1 周。処理した件数を返す
+    async fn process_once(&self, now: DateTime<Utc>, roster: &Roster) -> Result<usize, String> {
+        if self.live() {
+            self.load_done().await?;
+        }
+        let (items, np, nr) = self.take_queue().await?;
+        // processing (Zoom の処理待ち) だけが残っているときは、毎分は叩かず発見の周回に合わせる
+        let items: Vec<QItem> = items
+            .into_iter()
+            .filter(|i| i.status != "processing" || self.due_processing())
+            .collect();
+        if items.is_empty() {
+            return Ok(0);
+        }
+        self.log(format!(
+            "② 行列: 未処理 {np}件 / 再突合待ち {nr}件 / 最古 {} / 今回 {}件",
+            items.first().map(|i| i.start_jst.as_str()).unwrap_or("-"),
+            items.len()
+        ))
+        .await;
+        self.beat(
+            "runDealNoteProcess",
+            "録画を処理",
+            &format!("{}件", items.len()),
+        )
+        .await;
+        let zmap = self.load_zmap().await;
+        let n = items.len();
+        futures::stream::iter(items)
+            .for_each_concurrent(self.cfg.concurrency, |item| {
+                let zmap = &zmap;
+                async move {
+                    let uuid = item.uuid.clone();
+                    let out = self.process_item(item.clone(), zmap, roster, now).await;
+                    let Some(out) = out else {
+                        // Zoom がまだ処理中など。読むだけのときは発見の周回まで待つ
+                        if !self.live() {
+                            if let Some(q) = self.dry_queue.lock().await.get_mut(&uuid) {
+                                q.status = "processing".into();
+                            }
+                        }
+                        return;
+                    };
+                    if self.live() {
+                        if !out.settle {
+                            return;
+                        }
+                        // 結果を行列に写す (`settleQueueResultGas_`)。前段の失敗は stage1_failed を書いてある
+                        if out.status.as_deref() != Some("stage1_failed") {
+                            let st = self.done_status(&uuid).await.unwrap_or_else(|| {
+                                if out.success {
+                                    "ok".into()
+                                } else {
+                                    "extract_failed".into()
+                                }
+                            });
+                            self.mark_queue(&item, &st, &out.note).await;
+                        }
+                        if out.success {
+                            *self.ok_count.lock().await += 1;
+                            self.fails.lock().await.remove(&uuid);
+                        }
+                        if !out.note.is_empty() {
+                            self.fails
+                                .lock()
+                                .await
+                                .insert(uuid.clone(), out.note.clone());
+                        }
+                    } else {
+                        self.write_dry(&item, &out).await;
+                    }
+                }
+            })
+            .await;
+        self.log(format!("② 完了: {n}件を処理")).await;
+        Ok(n)
+    }
+
+    fn due_processing(&self) -> bool {
+        // 発見の直後の周回だけ processing の行も見る (呼び出し側で発見の直後に true にする)
+        PROCESSING_TICK.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    async fn write_dry(&self, item: &QItem, out: &Outcome) {
+        let d = out.dry.clone().unwrap_or_default();
+        let l = d.link.clone().unwrap_or_default();
+        let status = out.status.clone().unwrap_or_else(|| {
+            if out.success {
+                "ok".into()
+            } else {
+                "extract_failed".into()
+            }
+        });
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let row = vec![
+            json!(now),
+            json!(item.uuid),
+            json!(item.start_jst),
+            json!(item.host_email),
+            json!(item.topic),
+            json!(d.kind),
+            json!(status),
+            json!(l.deal_id),
+            json!(l.dealname),
+            json!(l.confidence),
+            json!(l.zoom_id_check),
+            json!(l.reason),
+            json!(l.candidates),
+            json!(if d.has_note { "あり" } else { "" }),
+            json!(d.vtt_chars),
+            json!(d.model),
+            json!(out.note),
+            json!(d.html.chars().take(45000).collect::<String>()),
+        ];
+        if let Err(e) = self.sheet.append(sheet::DRYRUN, vec![row]).await {
+            tracing::warn!(error = ?e, "deal note: hrhr_dryrun に書けない");
+            return;
+        }
+        // 前段に失敗したものは次の周回でもう一度 (回数は数えない)。それ以外は済み
+        if status != "stage1_failed" && status != "extract_failed" {
+            self.dry_queue.lock().await.remove(&item.uuid);
+            self.dry_done.lock().await.insert(item.uuid.clone());
+        }
+    }
+
+    /// ⑤ 録画が無い商談 (`recordMissingRecordingsHs_`)。GAS は見つかった会議IDを渡していない (空) ので、
+    /// 窓の中の取引を全部「録画なし」に upsert する。移すだけなので同じにする
+    async fn record_missing(&self, now: DateTime<Utc>, zmap: &HashMap<String, Vec<Cand>>) {
+        if !self.live() {
+            return;
+        }
+        let min_day = zoom::jst_day(now, -RECENT_DAYS);
+        let max_day = zoom::jst_day(now, 0);
+        let Ok(rows) = self.sheet.read(sheet::NO_REC, 5).await else {
+            return;
+        };
+        let mut idx: HashMap<String, usize> = HashMap::new();
+        for (i, r) in rows.iter().enumerate() {
+            idx.insert(format!("{}|{}", r[1], r[3]), i + 2);
+        }
+        let stamp = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let (mut ups, mut adds) = (Vec::new(), Vec::new());
+        for (mid, deals) in zmap {
+            for d in deals {
+                if d.meeting_date.is_empty() {
+                    continue;
+                }
+                let day: String = d.meeting_date.chars().take(10).collect();
+                if day < min_day || day > max_day {
+                    continue;
+                }
+                let row = vec![
+                    json!(d.meeting_date),
+                    json!(d.deal_id),
+                    json!(d.dealname),
+                    json!(mid),
+                    json!(stamp),
+                ];
+                match idx.get(&format!("{}|{}", d.deal_id, mid)) {
+                    Some(r) => ups.push((a1(sheet::NO_REC, &format!("A{r}:E{r}")), vec![row])),
+                    None => adds.push(row),
+                }
+            }
+        }
+        for chunk in ups.chunks(300) {
+            let _ = self.sheet.update(chunk.to_vec()).await;
+        }
+        let _ = self.sheet.append(sheet::NO_REC, adds).await;
+    }
+
+    async fn notify(&self, pending_after: usize, oldest: &str) {
+        let mut lines: Vec<String> = self.fails.lock().await.drain().map(|(_, v)| v).collect();
+        let ok = std::mem::take(&mut *self.ok_count.lock().await);
+        if pending_after > BACKLOG_WARN {
+            lines.push(format!("⚠️ 行列が {pending_after}件たまっています(最古 {oldest})。処理が追いついていません"));
+        }
+        self.log(format!(
+            "② まとめ: 成功 {ok}件 / 手当て要 {}件 / 行列の残り {pending_after}件",
+            lines.len()
+        ))
+        .await;
+        if lines.is_empty() || !self.live() {
+            return;
+        }
+        let Some(url) = &self.cfg.slack_webhook else {
+            self.log(format!(
+                "[slack] Webhook 未設定のため投稿しません: 商談後メモ: 手当てが要るもの {}件",
+                lines.len()
+            ))
+            .await;
+            return;
+        };
+        let head: Vec<String> = lines
+            .iter()
+            .take(10)
+            .enumerate()
+            .map(|(i, l)| format!("{}. {l}", i + 1))
+            .collect();
+        let mut text = format!(
+            "商談後メモ: 手当てが要るもの\n書き込み成功 *{ok}件* / 手当てが要るもの *{}件*\n{}",
+            lines.len(),
+            head.join("\n")
+        );
+        if lines.len() > 10 {
+            text += &format!("\n…ほか {}件", lines.len() - 10);
+        }
+        if let Err(e) = self
+            .http
+            .post(url)
+            .json(&json!({"text": text}))
+            .send()
+            .await
+        {
+            self.log(format!("[slack] 投稿失敗: {}", e.without_url()))
+                .await;
+        }
+    }
+}
+
+static PROCESSING_TICK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+static ZOOM_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:[a-z0-9-]+\.)?zoom\.us/(?:j|w|s)/(\d{9,12})").unwrap());
+static TAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").unwrap());
+static ATENA_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^[　\s]*((?:株式会社|有限会社|合同会社|医療法人|社会福祉法人|一般社団法人|協同組合).{0,20}?)?[　\s]*([^\s　]{1,12})(様|御中)").unwrap()
+});
+
+/// メール本文から Zoom 会議IDを全部取る (500 件まで)
+pub fn find_zoom_ids(blob: &str) -> Vec<String> {
+    ZOOM_ID_RE
+        .captures_iter(blob)
+        .take(500)
+        .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
+        .collect()
+}
+
+/// JS の `slice(0, n)` (UTF-16 で n 個)
+fn js_slice(s: &str, n: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0;
+    for c in s.chars() {
+        count += c.len_utf16();
+        if count > n {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// JSON の値をシートの文字列に (数値の ID も文字列にする)
+fn sheet_str(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn jst_now_hour(now: DateTime<Utc>) -> u32 {
+    use chrono::Timelike;
+    (now + chrono::Duration::hours(9)).hour()
+}
+
+pub fn spawn_worker(state: Arc<AppState>) {
+    let cfg = match Config::from_env() {
+        Ok(Some(c)) => c,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!("deal note: 設定が足りないため起動しません: {e}");
+            return;
+        }
+    };
+    let Some(hs) = state.crm_hubspot() else {
+        tracing::warn!("deal note: HubSpot が未接続のため起動しません");
+        return;
+    };
+    let Some(zoom) = Zoom::from_env() else {
+        tracing::warn!("deal note: ZOOM_ACCOUNT_ID / ZOOM_CLIENT_ID / ZOOM_CLIENT_SECRET が未設定のため起動しません");
+        return;
+    };
+    let Some(minimax_key) = std::env::var("MINIMAX_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        tracing::warn!("deal note: MINIMAX_API_KEY が未設定のため起動しません");
+        return;
+    };
+    let Some(sa) = GoogleSa::from_env_var("DEAL_NOTE_SA_KEY_B64")
+        .or_else(|| GoogleSa::from_env_var("GOOGLE_SA_KEY_B64"))
+    else {
+        tracing::warn!(
+            "deal note: DEAL_NOTE_SA_KEY_B64 (または GOOGLE_SA_KEY_B64) が未設定のため起動しません"
+        );
+        return;
+    };
+    let Ok(http) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .build()
+    else {
+        return;
+    };
+    let ctx = Arc::new(Ctx {
+        sheet: Sheet::new(sa, cfg.spreadsheet_id.clone()),
+        zoom,
+        hs: hs.background(),
+        http,
+        minimax_key,
+        done: Mutex::new(HashMap::new()),
+        logs: Mutex::new(Vec::new()),
+        fails: Mutex::new(HashMap::new()),
+        ok_count: Mutex::new(0),
+        dry_queue: Mutex::new(HashMap::new()),
+        dry_done: Mutex::new(HashSet::new()),
+        dry_zmap: Mutex::new(HashMap::new()),
+        cfg,
+    });
+    tracing::info!(
+        mode = ?ctx.cfg.mode,
+        concurrency = ctx.cfg.concurrency,
+        sheet_account = %ctx.sheet.client_email(),
+        "deal note worker started (状態シートにこのアドレスを編集者で共有する)"
+    );
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        run(ctx).await;
+    });
+}
+
+async fn run(ctx: Arc<Ctx>) {
+    // シートの準備
+    let mut defs = sheet::defs();
+    if !ctx.live() {
+        defs = vec![(sheet::DRYRUN, sheet::DRYRUN_HEADERS.to_vec())];
+    }
+    if let Err(e) = ctx.sheet.ensure(&defs).await {
+        tracing::warn!(error = ?e, "deal note: 状態シートを開けない。止めます (サービスアカウントを編集者で共有しているか)");
+        return;
+    }
+    // 読むだけ: 前に出した録画は飛ばす
+    if !ctx.live() {
+        if let Ok(rows) = ctx.sheet.read(sheet::DRYRUN, 7).await {
+            let mut d = ctx.dry_done.lock().await;
+            for r in rows {
+                if r[6] != "stage1_failed" && r[6] != "extract_failed" && !r[1].is_empty() {
+                    d.insert(r[1].clone());
+                }
+            }
+        }
+    }
+    let mut last_mapping_day: Option<String> = if ctx.live() {
+        mapping_done_today(&ctx).await
+    } else {
+        None
+    };
+    let mut next_discover = Instant::now();
+    let mut next_notify = Instant::now() + ctx.cfg.notify_every;
+    loop {
+        let now = Utc::now();
+        let today = zoom::jst_day(now, 0);
+        // ① 毎朝 7 時に 1 回 (読むだけのときは起動直後にも作る)
+        let need_map = last_mapping_day.as_deref() != Some(today.as_str())
+            && (jst_now_hour(now) >= 7 || (!ctx.live() && last_mapping_day.is_none()));
+        if need_map {
+            match ctx.run_mapping(now).await {
+                Ok(()) => last_mapping_day = Some(today.clone()),
+                Err(e) => ctx.log(format!("① 失敗: {e}")).await,
+            }
+            ctx.flush_logs().await;
+        }
+        let roster = ctx.roster().await;
+        let discovered = Instant::now() >= next_discover;
+        if discovered {
+            next_discover = Instant::now() + ctx.cfg.discover_every;
+            if let Err(e) = ctx.discover(now, &roster).await {
+                ctx.log(format!("② 発見に失敗: {e}")).await;
+            }
+        }
+        PROCESSING_TICK.store(discovered, std::sync::atomic::Ordering::Relaxed);
+        let processed = match ctx.process_once(now, &roster).await {
+            Ok(n) => n,
+            Err(e) => {
+                ctx.log(format!("② 失敗: {e}")).await;
+                0
+            }
+        };
+        if discovered {
+            let zmap = ctx.load_zmap().await;
+            ctx.record_missing(now, &zmap).await;
+        }
+        if Instant::now() >= next_notify {
+            next_notify = Instant::now() + ctx.cfg.notify_every;
+            let (pending, oldest) = match ctx.take_queue().await {
+                Ok((v, np, _)) => (
+                    np,
+                    v.first().map(|i| i.start_jst.clone()).unwrap_or("-".into()),
+                ),
+                Err(_) => (0, "-".into()),
+            };
+            ctx.notify(pending, &oldest).await;
+        }
+        ctx.beat("runDealNoteProcess", "終了", &format!("{processed}件"))
+            .await;
+        ctx.flush_logs().await;
+        if processed == 0 {
+            tokio::time::sleep(ctx.cfg.idle).await;
+        }
+    }
+}
+
+/// queue シートが全部 done で、最後の checked_at が今日 (JST) なら、今日の ① は済んでいる
+async fn mapping_done_today(ctx: &Ctx) -> Option<String> {
+    let rows = ctx.sheet.read(sheet::QUEUE, 9).await.ok()?;
+    if rows.is_empty() || rows.iter().any(|r| !r[0].is_empty() && r[4] != "done") {
+        return None;
+    }
+    let last = rows.iter().map(|r| r[5].clone()).max()?;
+    let d = DateTime::parse_from_rfc3339(&last)
+        .ok()?
+        .with_timezone(&Utc);
+    Some(zoom::jst_day(d, 0))
+}

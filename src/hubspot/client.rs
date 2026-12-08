@@ -957,6 +957,47 @@ impl HubSpotClient {
             .map(str::to_string)
             .ok_or(HubSpotError::Decode("missing email id".into()))
     }
+
+    /// 商談後メモ (`deal_note`) の Note を作る。**1 回だけ送る** (retry は呼び出し側。二重作成を避けるため)。
+    /// 状態と本文 (成功時) をそのまま返す
+    pub async fn create_note(
+        &self,
+        body_html: &str,
+        timestamp_iso: &str,
+    ) -> Result<RawReply, HubSpotError> {
+        let body =
+            json!({"properties": {"hs_note_body": body_html, "hs_timestamp": timestamp_iso}});
+        self.raw_once_with(
+            self.priority,
+            &Method::POST,
+            "/crm/v3/objects/notes",
+            &[],
+            Some(&body),
+        )
+        .await
+    }
+
+    /// Note を取引に関連付ける (`PUT /crm/v4/objects/notes/{id}/associations/default/deals/{deal}`、本文なし)
+    pub async fn associate_note_to_deal(
+        &self,
+        note_id: &str,
+        deal_id: &str,
+    ) -> Result<RawReply, HubSpotError> {
+        check_id(note_id)?;
+        check_id(deal_id)?;
+        let path = format!("/crm/v4/objects/notes/{note_id}/associations/default/deals/{deal_id}");
+        self.raw_once_with(self.priority, &Method::PUT, &path, &[], None)
+            .await
+    }
+
+    /// 関連付けに失敗した Note を消す (孤児の掃除だけに使う)
+    pub async fn delete_note(&self, note_id: &str) -> Result<RawReply, HubSpotError> {
+        check_id(note_id)?;
+        let path = format!("/crm/v3/objects/notes/{note_id}");
+        self.raw_once_with(self.priority, &Method::DELETE, &path, &[], None)
+            .await
+    }
+
     pub async fn associate_email(
         &self,
         email_id: &str,
