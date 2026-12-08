@@ -1391,12 +1391,29 @@ impl Ctx {
     // ─── 1 周 ─────────────────────────────
 
     async fn load_zmap(&self) -> HashMap<String, Vec<Cand>> {
-        if !self.live() {
-            return self.dry_zmap.lock().await.clone();
+        let sheet_rows = self.read_mapping_sheet().await;
+        if self.live() {
+            return sheet_rows.unwrap_or_default();
         }
+        // 読むだけ: 本番と同じく状態シートの mapping (前の日に取った行も残る) を読み、
+        // 今日取り直した行で (取引ID, 会議ID) ごとに上書きする (本番の ① の upsert と同じ結果)
+        let mut out = sheet_rows.unwrap_or_default();
+        for (mid, fresh) in self.dry_zmap.lock().await.iter() {
+            let list = out.entry(mid.clone()).or_default();
+            for c in fresh {
+                match list.iter_mut().find(|x| x.deal_id == c.deal_id) {
+                    Some(x) => *x = c.clone(),
+                    None => list.push(c.clone()),
+                }
+            }
+        }
+        out
+    }
+
+    async fn read_mapping_sheet(&self) -> Option<HashMap<String, Vec<Cand>>> {
         let mut out: HashMap<String, Vec<Cand>> = HashMap::new();
         let Ok(rows) = self.sheet.read(sheet::MAPPING, 11).await else {
-            return out;
+            return None;
         };
         for r in rows {
             if r[4].is_empty() {
@@ -1417,7 +1434,7 @@ impl Ctx {
                 jikan: r[10].clone(),
             });
         }
-        out
+        Some(out)
     }
 
     async fn load_done(&self) -> Result<(), String> {
