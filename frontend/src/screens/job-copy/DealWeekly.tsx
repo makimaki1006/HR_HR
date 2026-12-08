@@ -5,7 +5,8 @@ import { ChoiceSwitch } from './StatusSwitch';
 import { addDays, axisDates, daysBetween, formatDay } from './timelineModel';
 import { CUMULATIVE_LIMIT_WEEKS, weekStart } from './dealSummaryModel';
 import type { CumulativeSeries, WeeklySeries } from './dealSummaryModel';
-import { benchLines, expectedFrom, pickRate, useWeeklyBenchmark } from './weeklyBenchmark';
+import { benchLines, expectedFrom, expectedGap, pickRate, useWeeklyBenchmark } from './weeklyBenchmark';
+import type { DealViewPairs } from './weeklyBenchmark';
 import type { BenchmarkState, BenchTarget } from './weeklyBenchmark';
 import { benchmarkSeries, BenchmarkLegend, endLabelOffsets, ExpectedBlock, roundCount } from './WeeklyBenchmarkParts';
 import './weekly-benchmark.css';
@@ -36,7 +37,7 @@ export interface WeeklyProps {
   /** 比べる線（弊社の全案件・同じ職種の平均）を読む相手。無ければ線を出さない。 */
   benchTarget?: BenchTarget | null;
   /** 累計の週ごとの、閲覧数と応募（閲覧数のある求人・週だけ値を持つ）。予想応募数に使う。 */
-  viewPairs?: { views: (number | null)[]; apps: (number | null)[] } | null;
+  viewPairs?: DealViewPairs | null;
   /** いま出している求人の数。平均（求人 1 件あたり）をこの数で掛けて同じ軸に重ねる。 */
   listingCount?: number;
   /** 顧客の全求人を出している画面で、累計だけをこの案件の求人で数えているとき。 */
@@ -72,6 +73,7 @@ export function WeeklyApplications(props: WeeklyProps) {
   const benchState: BenchmarkState = benchmark.status === 'ready' && !bench ? { status: 'off' } : benchmark;
   const rate = benchmark.status === 'ready' ? pickRate(benchmark.data) : null;
   const expected = rate && props.viewPairs && cumulative.basis === 'contract' ? expectedFrom(props.viewPairs.views, props.viewPairs.apps, rate.perView, rate.label) : null;
+  const gap = expectedGap(props.viewPairs?.byMedia ?? [], (cumulative.cumulative.at(-1) ?? 0) - (expected?.actual.at(-1) ?? 0));
   const [mode, setMode] = useState<Mode>('cumulative');
   const noCounts = series.perListing.every(row => row.counts === null);
   const progress = contractDay(contract, today);
@@ -140,7 +142,7 @@ export function WeeklyApplications(props: WeeklyProps) {
         {bench && <p className="ds-note wb-note">{`比べる線は、同じ経過週の求人 1 件あたりの累計応募の平均${per ? '' : `に、この${noun}の求人数（${String(listingCount)}件）を掛けたもの`}です。平均は、グラフの週数まで通して記録のある案件・求人だけで出しています（週によって比べる相手が入れ替わらないように）。そろう数が${String(benchmark.status === 'ready' ? benchmark.data.min_n : 5)}件に満たない所から先は線を出していません。`}</p>}
         {props.ownOnly && <p className="ds-note wb-note">累計と比べる線は、この案件に結び付いた求人（{String(listingCount)}件）だけで数えています。表と合計は顧客の全求人です。</p>}
         {eventNote}
-        {benchmark.status === 'ready' && cumulative.basis === 'contract' && <ExpectedBlock view={expected} labels={axisDates(cumulative.weeks, monthDay)} noun={noun} testId="ds-expected" className="wb-expected" total={cumulative.cumulative.at(-1) ?? 0} />}
+        {benchmark.status === 'ready' && cumulative.basis === 'contract' && <ExpectedBlock view={expected} labels={axisDates(cumulative.weeks, monthDay)} noun={noun} testId="ds-expected" className="wb-expected" total={cumulative.cumulative.at(-1) ?? 0} totalSeries={cumulative.cumulative} gap={gap} />}
       </>)
       : mode === 'weekly' ? <><EChart option={weeklyOption} testId="ds-applications" height={240} renderer="svg" />{eventNote}</>
       : <div className="jc-deal-table-scroll"><table className="jc-deal-table ds-weekly-table" aria-label="求人ごとの週の応募">
