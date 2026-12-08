@@ -12,6 +12,7 @@ import { clearCompanyDealsCache, loadCompanyDeals } from './companyDeals';
 import type { CompanyDeal } from './companyDeals';
 import { StatusFilter } from './StatusSwitch';
 import { WeeklyApplications } from './DealWeekly';
+import { MediaPerformance } from './MediaPerformance';
 import { dealViewPairs } from './weeklyBenchmark';
 import { day as asDay, INTERACTION_LABEL, loadDealInteractions } from './dealInteractions';
 import type { DealInteraction, DealInteractionData } from './dealInteractions';
@@ -38,7 +39,7 @@ const ENDED_MARK = '#6b6b6b';
 /** 求人ごとの出来事・応募を読む求人の数（案件ごとの先頭。dealSummaryLoad と同じ）。 */
 const EVENT_LISTING_LIMIT = 30;
 const EVENT_LIMIT = 10;
-const PARTS = [{ key: 'weekly', label: '週ごとの応募' }, { key: 'listings', label: '求人' }, { key: 'events', label: '出来事' }] as const;
+const PARTS = [{ key: 'weekly', label: '週ごとの応募' }, { key: 'media', label: '媒体ごと' }, { key: 'listings', label: '求人' }, { key: 'events', label: '出来事' }] as const;
 const yen = (value: number | null) => value === null ? '—' : formatYen(value);
 const count = (value: number | null) => value === null ? '—' : `${String(value)}件`;
 const times = (value: number | null) => value === null ? '—' : `${value.toLocaleString('ja-JP')}回`;
@@ -90,7 +91,7 @@ export function DealSummary({ deal, billingByJob, onOpenListing, onOpenCompany, 
 }
 
 export function SummaryView({ scope, dealId, wide = false, dealInfo = null, source, billingByJob, onOpenListing, onOpenCompany, onRetry }: { /** 読み込みに失敗したとき「もう一度読み込む」で呼ぶ */ onRetry?: () => void; scope: 'deal' | 'company'; /** 案件の画面のときの案件 ID（職種の一括指定へのリンクに使う） */ dealId?: string; /** 今の案件の画面で、顧客の全求人を出しているとき */ wide?: boolean; /** 案件の画面で、この案件の契約状態（契約中かどうか）。分からなければ null */ dealInfo?: CompanyDeal | null; source: Source; billingByJob: Billing; onOpenListing: (row: HubSpotListing, opener?: HTMLElement) => void; onOpenCompany?: (company: { id: string; name: string }) => void }) {
-  const [part, setPart] = useState<'weekly' | 'listings' | 'events'>('weekly');
+  const [part, setPart] = useState<'weekly' | 'media' | 'listings' | 'events'>('weekly');
   const [loaded, setLoaded] = useState<{ dealId: string; data: DealInteractionData | null } | null>(null);
   const interactions = loaded && loaded.dealId === dealId ? loaded.data : null;
   // 顧客とのやり取り（電話・メール・MTG）と契約期間は、案件の詳細を開いたときに 1 回だけ読む。
@@ -233,6 +234,10 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
       {part === 'weekly' && <section className="ds-card" role="tabpanel" id="ds-panel-weekly" aria-labelledby="ds-tab-weekly">
         <WeeklyApplications noun={noun} series={series} cumulative={cumulative} benchTarget={scope === 'deal' && dealId ? { deal: dealId } : null} listingCount={countedListings || cumulativeInputs.length} ownOnly={ownIds !== null} viewPairs={dealViewPairs(cumulative.weeks, contract.start, cumulativeInputs, new Map(source.datas.flatMap(data => [...data.perf])))} contract={contract} today={todayJst()} titleOf={model.titleOf} colorOf={colorOf} eventLines={eventLines} contractLoading={interactionsLoading} shared={shared}
           billing={billingOption ? <><p className="ds-note ds-billing-label">課金（求人の合計、日割り）</p><EChart option={billingOption} testId="ds-billing" height={84} renderer="svg" /></> : <p className="ds-note">課金の合計は出せません（課金が分からない求人があるか、課金のある求人がありません）。</p>} />
+      </section>}
+
+      {part === 'media' && <section className="ds-card" role="tabpanel" id="ds-panel-media" aria-labelledby="ds-tab-media">
+        <MediaPerformance rows={allRows} perf={new Map(source.datas.flatMap(data => [...data.perf]))} contract={contract} today={todayJst()} />
       </section>}
 
       {part === 'listings' && <section className="ds-card" role="tabpanel" id="ds-panel-listings" aria-labelledby="ds-tab-listings">
