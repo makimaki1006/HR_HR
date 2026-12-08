@@ -10,7 +10,8 @@ import { formatDay } from './timelineModel';
 
 /** 案件ページの「媒体ごと」。AirWork と HRハッカーの週ごとの実績を、媒体ごとに足して見せる。 */
 type Media = 'airwork' | 'hrh';
-const MEDIA: readonly Media[] = ['airwork', 'hrh'];
+/** 並びは HRハッカー → AirWork。 */
+const MEDIA: readonly Media[] = ['hrh', 'airwork'];
 const COLOR: Record<Media, string> = { airwork: '#c2571a', hrh: '#1f6f8b' };
 type Key = 'impressions' | 'clicks' | 'apply_starts' | 'applications' | 'cost_yen';
 const KEYS: readonly Key[] = ['impressions', 'clicks', 'apply_starts', 'applications', 'cost_yen'];
@@ -119,6 +120,37 @@ function occupationOption(groups: readonly OccupationTotal[], chart: typeof CHAR
   };
 }
 
+const STEPS: readonly { key: Key; label: string }[] = [{ key: 'impressions', label: '閲覧' }, { key: 'clicks', label: 'クリック' }, { key: 'apply_starts', label: '応募開始' }, { key: 'applications', label: '応募' }];
+const RATE_LABELS = ['クリック率', '応募開始率', '応募率'];
+/** 閲覧 → クリック → 応募開始 → 応募 の縦棒。棒の間に、次の段へ進んだ割合を置く。 */
+function funnelOption(w: Window, color: string): EChartsCoreOption {
+  const values = STEPS.map(step => w[step.key].value);
+  const categories = STEPS.flatMap((step, i) => i === 0 ? [step.label] : [RATE_LABELS[i - 1] ?? '', step.label]);
+  // 目盛りは桁ごと。0 は棒を出さず、数だけ書く。
+  const bar = (v: number | null) => v !== null && v > 0 ? v : null;
+  const bars = STEPS.flatMap((_, i) => i === 0 ? [bar(values[0] ?? null)] : [null, bar(values[i] ?? null)]);
+  const rates = STEPS.flatMap((_, i) => {
+    if (i === 0) return [null];
+    const top = values[i] ?? null; const bottom = values[i - 1] ?? null;
+    const r = ratio(top, bottom);
+    // 両隣の棒の真ん中あたりの高さに置く。
+    const a = bar(bottom) ?? 1; const b = bar(top) ?? 1;
+    return [r === null ? null : { value: Math.sqrt(a * b), rate: r * 100 }, null];
+  });
+  return {
+    animation: false,
+    aria: { enabled: true, description: '閲覧・クリック・応募開始・応募の数と、それぞれの段へ進んだ割合' },
+    grid: { left: 8, right: 8, top: 28, bottom: 24, containLabel: true },
+    xAxis: { type: 'category', data: categories, axisTick: { show: false }, axisLabel: { fontSize: 11, interval: 0, formatter: (label: string) => RATE_LABELS.includes(label) ? '' : label } },
+    yAxis: { type: 'log', min: 0.5, logBase: 10, axisLabel: { fontSize: 10, formatter: (v: number) => v < 1 ? '' : v.toLocaleString('ja-JP') }, splitLine: { lineStyle: { color: '#eef1f4' } } },
+    tooltip: { show: false },
+    series: [
+      { type: 'bar', barWidth: '70%', itemStyle: { color }, data: bars, label: { show: true, position: 'top', fontSize: 11, color: '#243746', formatter: (item: { dataIndex: number }) => { const step = Math.ceil(item.dataIndex / 2); return num(values[step] ?? null); } } },
+      { type: 'scatter', symbolSize: 0, data: rates.map(r => r ? r.value : null), label: { show: true, position: 'inside', fontSize: 11, color: '#5b6b78', formatter: (item: { dataIndex: number }) => { const r = rates[item.dataIndex]; return r ? `→ ${r.rate.toFixed(1)}%` : ''; } } },
+    ],
+  };
+}
+
 /** 求人の職種。HRハッカーは本文の「Indeed表示職種名」、AirWork は項目「職種」（サーバの職種の区分と同じ順で読む）。 */
 export const occupationOf = (row: Pick<HubSpotListing, 'summary'>) => { const text = (row.summary?.occupation ?? row.summary?.job_kind)?.trim(); return text !== undefined && text !== '' ? text : NO_OCCUPATION; };
 const NO_OCCUPATION = '職種なし';
@@ -148,6 +180,7 @@ export function MediaPerformance({ rows: allRows, perf, contract, today }: { row
   const to = view === 'contract' ? contract.end && contract.end < today ? contract.end : today : null;
   const totals: Partial<Record<Media, Window>> = {};
   for (const m of present) { const t = mediaTotal(data, m, from, to); if (t) totals[m] = t; }
+  const windows = new Map<Media | 'sum', Window>();
   const column = (m: Media | 'sum') => {
     const pick = (k: Key): Sum => {
       if (m !== 'sum') return totals[m]?.[k] ?? { value: null, partial: false };
@@ -156,6 +189,7 @@ export function MediaPerformance({ rows: allRows, perf, contract, today }: { row
       return { value: values.length ? values.reduce((a, b) => a + b, 0) : null, partial: parts.some(p => !p || p.partial || p.value === null) };
     };
     const w = Object.fromEntries(KEYS.map(k => [k, pick(k)])) as Window;
+    windows.set(m, w);
     return [
       { label: '閲覧', text: num(w.impressions.value), partial: w.impressions.partial },
       { label: 'クリック', text: num(w.clicks.value), partial: w.clicks.partial },
@@ -163,6 +197,7 @@ export function MediaPerformance({ rows: allRows, perf, contract, today }: { row
       { label: '応募開始', text: num(w.apply_starts.value), partial: w.apply_starts.partial },
       { label: '応募開始率', text: pct(ratio(w.apply_starts.value, w.clicks.value) === null ? null : (ratio(w.apply_starts.value, w.clicks.value) ?? 0) * 100), partial: w.apply_starts.partial || w.clicks.partial },
       { label: '応募（媒体）', text: num(w.applications.value), partial: w.applications.partial },
+      { label: '応募率', text: pct(ratio(w.applications.value, w.apply_starts.value) === null ? null : (ratio(w.applications.value, w.apply_starts.value) ?? 0) * 100), partial: w.applications.partial || w.apply_starts.partial },
       { label: '課金', text: yen(w.cost_yen.value), partial: w.cost_yen.partial },
       { label: 'クリック1回の課金', text: yen(ratio(w.cost_yen.value, w.clicks.value)), partial: w.cost_yen.partial || w.clicks.partial },
       { label: '応募1件あたり（媒体）', text: yen(ratio(w.cost_yen.value, w.applications.value)), partial: w.cost_yen.partial || w.applications.partial },
@@ -188,9 +223,12 @@ export function MediaPerformance({ rows: allRows, perf, contract, today }: { row
       : view === 'weekly' ? <div className="mp-grid">{CHARTS.map(chart => <div key={chart.key}><p className="mp-label">{chart.label}（週）</p><EChart option={weeklyOption(data, chart)} testId={`mp-weekly-${chart.key}`} height={180} renderer="svg" /></div>)}</div>
         : <>
           <div className="mp-grid">{CHARTS.map(chart => <div key={chart.key}><p className="mp-label">{chart.label}</p><EChart option={totalOption(totals, chart)} testId={`mp-total-${chart.key}`} height={24 + present.length * 28} renderer="svg" /></div>)}</div>
-          <div className="jc-deal-table-scroll"><table className="jc-deal-table mp-table"><thead><tr><th>項目</th>{columns.map(c => <th key={c}>{c === 'sum' ? '合計' : mediaLabel(c)}</th>)}</tr></thead>
-            <tbody>{(cells[0] ?? []).map((row, i) => <tr key={row.label}><th scope="row">{row.label}</th>{cells.map((col, j) => { const cell = col[i]; return <td key={columns[j]}>{cell?.text}{cell && cell.partial && cell.text !== '—' && <span className="mp-mark">※</span>}</td>; })}</tr>)}</tbody>
+          <div className="jc-deal-table-scroll"><table className="jc-deal-table mp-table"><thead><tr><th>媒体</th>{(cells[0] ?? []).map(item => <th key={item.label}>{item.label}</th>)}</tr></thead>
+            <tbody>{columns.map((c, j) => <tr key={c}><th scope="row">{c === 'sum' ? '合計' : mediaLabel(c)}</th>{(cells[j] ?? []).map(cell => <td key={cell.label}>{cell.text}{cell.partial && cell.text !== '—' && <span className="mp-mark">※</span>}</td>)}</tr>)}</tbody>
           </table></div>
+          <p className="mp-label mp-funnel-head">閲覧から応募まで</p>
+          <div className={columns.length > 2 ? 'mp-grid mp-grid3' : 'mp-grid'}>{columns.map(c => { const w = windows.get(c); return w ? <div key={c}><p className="mp-label">{c === 'sum' ? '合計' : mediaLabel(c)}</p><EChart option={funnelOption(w, c === 'sum' ? '#5b6b78' : COLOR[c])} testId={`mp-funnel-${c}`} height={240} renderer="svg" /></div> : null; })}</div>
+          <p className="ds-note">棒の高さの目盛りは 1・10・100… と桁ごとに上がります（応募のように小さい数も見えるようにするため）。棒の間の % は、左の段から右の段へ進んだ割合です。</p>
           {groups.length > 0 && <section className="mp-occupations" aria-label="職種ごとの集計">
             <h3 className="mp-label">職種ごと（AirWork と HRハッカーの合計）</h3>
             <div className="mp-grid">{CHARTS.map(chart => <div key={chart.key}><p className="mp-label">{chart.label}</p><EChart option={occupationOption(groups, chart)} testId={`mp-occupation-${chart.key}`} height={32 + groups.length * 24} renderer="svg" /></div>)}</div>
