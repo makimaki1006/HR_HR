@@ -9,7 +9,8 @@ import { closeReport } from './navigation';
 import { GoLink } from './Pressable';
 import { loadReportInput } from './reportSlidesLoad';
 import type { ReportTarget } from './reportSlidesLoad';
-import { alignedPeriod, buildReport, DECK_NAME, DEFAULT_TITLE, emptyListingText, emptyTexts, initialPeriods, periodsFromMtg, REPORT_SENDER, shortDay, SUPPLEMENT_SLIDES, usableMtgDates } from './reportSlidesModel';
+import { alignedPeriod, buildReport, DECK_NAME, DEFAULT_TITLE, DETAIL_LISTINGS_LIMIT, emptyListingText, emptyTexts, initialPeriods, MAX_DETAIL_LISTINGS, periodsFromMtg, REPORT_SENDER, shortDay, SUPPLEMENT_SLIDES, usableMtgDates } from './reportSlidesModel';
+import { FunnelChart, WeekChart } from './ReportCharts';
 import type { ListingText, NumberRow, ReportDraft, ReportInput, ReportTexts, Slide, TextBox } from './reportSlidesModel';
 import { addDays, todayJst } from './timelineModel';
 import './report-slides.css';
@@ -87,6 +88,7 @@ function ReportEditor({ input, back, onRefresh }: { input: ReportInput; back: Re
   const result = useMemo(() => buildReport(input, {
     from: period.from, to: period.to, previousFrom: validPeriod && validPrevious ? draft.previousFrom : undefined, previousTo: validPeriod && validPrevious ? draft.previousTo : undefined,
     addressee: draft.addressee, subject: draft.subject, owner: draft.owner, sender: REPORT_SENDER, createdOn: meetingOn, texts: draft.texts, off: draft.off, include: { outcomes: draft.outcomes !== false },
+    detailCount: draft.detailCount ?? MAX_DETAIL_LISTINGS, chart: draft.chart ?? 'line',
   }), [input, period, validPeriod, validPrevious, meetingOn, draft]);
   const included = result.slides.filter(slide => !draft.off.includes(slide.id) && !slide.blank);
   const shown = result.slides.find(slide => slide.id === current) ?? result.slides[0];
@@ -149,6 +151,16 @@ function ReportEditor({ input, back, onRefresh }: { input: ReportInput; back: Re
         <label className="rs-field">題（空欄なら「{DEFAULT_TITLE}」）<input value={draft.subject} maxLength={100} onChange={event => { change({ subject: event.target.value }); }} /></label>
         <label className="rs-field">定期MTGの日<input type="date" value={draft.meetingOn} onChange={event => { change({ meetingOn: event.target.value }); }} /></label>
         <label className="rs-field">担当者名<input value={draft.owner} maxLength={50} onChange={event => { change({ owner: event.target.value }); }} /></label>
+        {result.detailAvailable > 0 && <>
+          <h2>求人ごとのスライド</h2>
+          <label className="rs-field">スライドの数（応募の多い順）<select value={String(Math.min(draft.detailCount ?? MAX_DETAIL_LISTINGS, result.detailAvailable, DETAIL_LISTINGS_LIMIT))} onChange={event => { change({ detailCount: Number(event.target.value) }); }}>
+            {Array.from({ length: Math.min(result.detailAvailable, DETAIL_LISTINGS_LIMIT) }, (_, i) => i + 1).map(n => <option key={n} value={String(n)}>{n === result.detailAvailable ? `全部（${String(n)}件）` : `${String(n)}件`}</option>)}
+          </select></label>
+          {result.detailAvailable > DETAIL_LISTINGS_LIMIT && <p className="rs-basis">求人は {String(result.detailAvailable)}件あります。スライドは {String(DETAIL_LISTINGS_LIMIT)}件までです。</p>}
+          <div className="rs-chart-kind" role="radiogroup" aria-label="グラフの形">グラフの形
+            {(['line', 'bar'] as const).map(kind => <label key={kind}><input type="radio" name="rs-chart-kind" checked={(draft.chart ?? 'line') === kind} onChange={() => { change({ chart: kind }); }} />{kind === 'line' ? '折れ線' : '棒'}</label>)}
+          </div>
+        </>}
         <h2>スライド</h2>
         <ol className="rs-thumbs">{result.slides.map(slide => {
           const on = !draft.off.includes(slide.id);
@@ -254,9 +266,10 @@ function Boxes({ boxes, numbered = false }: { boxes: readonly TextBox[]; numbere
   </div>)}</div>;
 }
 const numberCell = (value: number | null) => value === null ? '—' : value.toLocaleString('ja-JP');
-function NumberRowView({ row, hasPerf, total = false }: { row: NumberRow; hasPerf: boolean; total?: boolean }) {
+function NumberRowView({ row, hasPerf, hasStarts, total = false }: { row: NumberRow; hasPerf: boolean; hasStarts: boolean; total?: boolean }) {
   return <tr className={total ? 'rs-total' : undefined}><th scope="row">{row.label}</th>
     {hasPerf && <><td>{numberCell(row.impressions)}</td><td>{row.ctr ?? '—'}</td><td>{numberCell(row.clicks)}</td></>}
+    {hasStarts && <td>{numberCell(row.applyStarts)}</td>}
     <td>{numberCell(row.applications)}</td></tr>;
 }
 
@@ -292,11 +305,11 @@ function body(slide: Slide) {
     </>;
     case 'numbers': return <>
       <table className="rs-table">
-        <thead><tr><th scope="col">求人</th>{slide.hasPerf && <><th scope="col">表示回数</th><th scope="col">クリック率</th><th scope="col">クリック数</th></>}<th scope="col">応募数</th></tr></thead>
+        <thead><tr><th scope="col">求人</th>{slide.hasPerf && <><th scope="col">表示回数</th><th scope="col">クリック率</th><th scope="col">クリック数</th></>}{slide.hasStarts && <th scope="col">応募開始数</th>}<th scope="col">応募数</th></tr></thead>
         {slide.groups.map((group, i) => <tbody key={i}>
-          {group.name && <tr className="rs-group"><th scope="rowgroup" colSpan={slide.hasPerf ? 5 : 2}>{group.name}</th></tr>}
-          {group.rows.map((row, n) => <NumberRowView key={n} row={row} hasPerf={slide.hasPerf} />)}
-          {group.total && <NumberRowView row={group.total} hasPerf={slide.hasPerf} total />}
+          {group.name && <tr className="rs-group"><th scope="rowgroup" colSpan={(slide.hasPerf ? 5 : 2) + (slide.hasStarts ? 1 : 0)}>{group.name}</th></tr>}
+          {group.rows.map((row, n) => <NumberRowView key={n} row={row} hasPerf={slide.hasPerf} hasStarts={slide.hasStarts} />)}
+          {group.total && <NumberRowView row={group.total} hasPerf={slide.hasPerf} hasStarts={slide.hasStarts} total />}
         </tbody>)}
       </table>
       {slide.totals && <div className="rs-totals"><div className="rs-totals-h">{slide.totals.heading}</div><div className="rs-kp">{slide.totals.kpis.map(kpi => <div key={kpi.label}><span>{kpi.label}</span><b>{kpi.value}</b></div>)}</div></div>}
@@ -311,10 +324,16 @@ function body(slide: Slide) {
         <tbody>{slide.compare.map((row, i) => <tr key={i} className={row.label === '全体' ? 'rs-total' : undefined}><th scope="row">{row.label}</th>{row.cells.map((cell, n) => <td key={n}>{cell}</td>)}</tr>)}</tbody>
       </table></div>}
     </div>;
-    case 'listing': return <div className="rs-split">
-      <div><h3 className="rs-h">現状</h3><div className="rs-facts">{slide.facts.map(fact => <div key={fact.label}><span>{fact.label}</span><b>{fact.value}</b>{fact.sub && <small>{fact.sub}</small>}</div>)}</div></div>
-      <div><h3 className="rs-h">課題仮説</h3><ul className="rs-points">{slide.hypothesis.map((line, i) => <li key={i}>{line}</li>)}</ul></div>
+    case 'listing': return <div className="rs-listing">
+      <div className="rs-facts">{slide.facts.map(fact => <div key={fact.label}><span>{fact.label}</span><b>{fact.value}</b>{fact.sub && <small>{fact.sub}</small>}</div>)}</div>
+      <div className="rs-listing-main">
+        <div className="rs-chart"><h3 className="rs-h">週ごとの推移</h3><div className="rs-chart-box"><WeekChart weeks={slide.weeks} kind={slide.chart} /></div></div>
+        <div><h3 className="rs-h">課題仮説</h3><ul className="rs-points">{slide.hypothesis.map((line, i) => <li key={i}>{line}</li>)}</ul></div>
+      </div>
     </div>;
+    case 'funnel': return <div className="rs-funnel" style={{ gridTemplateColumns: `repeat(${String(Math.max(1, slide.media.length))}, 1fr)` }}>{slide.media.map(item => <div className="rs-chart" key={item.name}>
+      <h3 className="rs-h">{item.name}</h3><div className="rs-chart-box"><FunnelChart media={item} /></div>
+    </div>)}</div>;
     case 'trend': {
       const max = Math.max(0, ...slide.bars.map(bar => bar.count));
       return <div className="rs-vbars">{slide.bars.map((bar, i) => <div className={bar.marks.length ? 'rs-c rs-ev' : 'rs-c'} key={i}>
