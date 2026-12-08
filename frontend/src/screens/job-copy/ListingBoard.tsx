@@ -89,7 +89,7 @@ export function ListingBoard() {
     {page?.status === 'preparing' && <p role="status">求人の一覧を準備しています。しばらくお待ちください。</p>}
     <section className="ob-table-wrap" aria-label="求人の一覧" aria-busy={busy}>
       <table className="ob-table lb-table">
-        <thead><tr><th scope="col" className="lb-title">求人 ／ 顧客</th><th scope="col">媒体</th><th scope="col">状況</th><th scope="col">勤務地</th><th scope="col" className="ob-num">応募（HubSpot・全期間）</th><th scope="col">媒体の実績の期間</th>{METRIC_HEADS.map(label => <th scope="col" className="ob-num" key={label}>{label}</th>)}<th scope="col">比べる職種</th><th scope="col">求人の案</th></tr></thead>
+        <thead><tr><th scope="col" className="lb-title">求人 ／ 顧客</th><th scope="col">媒体</th><th scope="col">状況</th><th scope="col" className="lb-place">勤務地</th><th scope="col" className="ob-num">応募（HubSpot・全期間）</th><th scope="col">媒体の実績の期間</th>{METRIC_HEADS.map(label => <th scope="col" className="ob-num" key={label}>{label}</th>)}<th scope="col" className="lb-compare">比べる職種</th><th scope="col">求人の案</th></tr></thead>
         <tbody>
           {rows.map(row => {
             const recent = row.recent_performance;
