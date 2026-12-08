@@ -83,3 +83,10 @@
 .ds-weekly-name i { display: inline-block; width: 10px; height: 10px; margin-right: 6px; }
 .ds-weekly-sum td { font-weight: 700; border-top: 2px solid #333; }
 .ds-weekly-ev td { color: #c0392b; }
+/* 媒体ごと（AirWork / HRハッカー）の合計と週ごとの推移 */
+.mp-head { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 14px; }
+.mp-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 24px; margin-bottom: 16px; }
+.mp-label { margin: 0 0 4px; font-size: 13px; font-weight: 600; color: #243746; }
+.mp-table td { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.mp-table th[scope=row] { text-align: left; font-weight: normal; white-space: nowrap; }
+.mp-mark { font-size: 11px; color: #8a99a6; margin-left: 2px; }

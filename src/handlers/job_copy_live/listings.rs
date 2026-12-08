@@ -1606,7 +1606,7 @@ pub(super) async fn read(
         })),
     ))
 }
-/// 求人一覧の「案件ごと」: 案件に結び付いた求人の媒体の実績（連続した最新 4 週と、その前の 4 週）を足す。
+/// 求人一覧の「案件ごと」: 案件に結び付いた求人の媒体の実績（連続した最新 4 週と、その前の 4 週）を、案件と媒体の組ごとに足す。
 /// 求人ごとに最新の 4 週が違う（掲載終了・取り込みの遅れ）ので、案件の中でいちばん新しい 4 週に
 /// そろっている求人だけを足し、そろわない求人の数を返す。HubSpot の応募は今日までの 28 日（案件一覧と同じ）。
 /// 索引と担当の情報だけから作り、HubSpot は呼ばない。
@@ -1641,9 +1641,11 @@ pub(super) async fn read_deal_metrics(
 #[derive(Serialize, Debug, PartialEq)]
 pub(super) struct DealMetricRow {
     id: String,
+    /// 媒体（hrh / airwork / reclogi）。案件の行は媒体ごとに分ける。
+    media: &'static str,
     name: Option<String>,
     company: Option<String>,
-    /// 案件に結び付いた求人の数。
+    /// 案件に結び付いた、この媒体の求人の数。
     listings: usize,
     /// 足した求人の数（最新の 4 週がそろう求人）。
     included: usize,
@@ -1691,18 +1693,21 @@ fn deal_metric_rows(
     owner: Option<&str>,
     today: chrono::NaiveDate,
 ) -> Vec<DealMetricRow> {
-    let mut by_deal: BTreeMap<&str, Vec<&Listing>> = BTreeMap::new();
+    let mut by_deal: BTreeMap<(&str, &'static str), Vec<&Listing>> = BTreeMap::new();
     for row in &index.records {
         let mut seen = BTreeSet::new();
         for id in &row.deal_ids {
             if seen.insert(id.as_str()) {
-                by_deal.entry(id.as_str()).or_default().push(row);
+                by_deal
+                    .entry((id.as_str(), row.media))
+                    .or_default()
+                    .push(row);
             }
         }
     }
     by_deal
         .into_iter()
-        .filter_map(|(id, rows)| {
+        .filter_map(|((id, media), rows)| {
             let work = snapshot.deals.get(id)?;
             if !is_delivery(work.record.value("pipeline")) || !snapshot.matches(id, field, owner) {
                 return None;
@@ -1723,6 +1728,7 @@ fn deal_metric_rows(
                 .max();
             let mut out = DealMetricRow {
                 id: id.to_owned(),
+                media,
                 name: work.record.value("dealname").map(str::to_owned),
                 company: snapshot.companies.get(id).and_then(|c| c.1.clone()),
                 listings: rows.len(),
