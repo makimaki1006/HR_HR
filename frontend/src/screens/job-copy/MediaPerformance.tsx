@@ -163,7 +163,9 @@ type Row = Pick<HubSpotListing, 'id' | 'media' | 'summary'>;
 export function MediaPerformance({ rows: allRows, perf, contract, today }: { rows: readonly Row[]; perf: ReadonlyMap<string, HrhPerformanceCollection | undefined>; contract: { start: string | null; end: string | null }; today: string }) {
   const [view, setView] = useState<View>('contract');
   const [occupation, setOccupation] = useState<string>(ALL);
-  const mediaRows = allRows.filter(row => row.media === 'airwork' || row.media === 'hrh');
+  const [mediaFilter, setMediaFilter] = useState<'all' | Media>('all');
+  const mediaRows = allRows.filter(row => (row.media === 'airwork' || row.media === 'hrh') && (mediaFilter === 'all' || row.media === mediaFilter));
+  const mediaSwitch = <ChoiceSwitch label="媒体" value={mediaFilter} options={[{ key: 'all', label: 'すべての媒体' }, { key: 'hrh', label: 'HRハッカー' }, { key: 'airwork', label: 'AirWork' }]} onChange={setMediaFilter} />;
   const counts = new Map<string, number>();
   for (const row of mediaRows) counts.set(occupationOf(row), (counts.get(occupationOf(row)) ?? 0) + 1);
   const names = [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'ja')).map(([name]) => name);
@@ -175,7 +177,7 @@ export function MediaPerformance({ rows: allRows, perf, contract, today }: { row
     <option value={ALL}>すべての職種（{String(mediaRows.length)}件）</option>
     {names.map(name => <option key={name} value={name}>{name}（{String(counts.get(name) ?? 0)}件）</option>)}
   </select></label>;
-  if (!present.length) return <div className="mp-root">{occupationSelect}<p className="ds-note">{picked === ALL ? '' : `「${picked}」の求人に、`}AirWork・HRハッカーの週ごとの実績がある求人がありません。</p></div>;
+  if (!present.length) return <div className="mp-root"><div className="mp-head">{mediaSwitch}{occupationSelect}</div><p className="ds-note">{picked === ALL ? '' : `「${picked}」の求人に、`}AirWork・HRハッカーの週ごとの実績がある求人がありません。</p></div>;
   const from = view === 'contract' ? contract.start && weekStart(contract.start) : null;
   const to = view === 'contract' ? contract.end && contract.end < today ? contract.end : today : null;
   const totals: Partial<Record<Media, Window>> = {};
@@ -218,7 +220,7 @@ export function MediaPerformance({ rows: allRows, perf, contract, today }: { row
     ? contract.start ? `契約期間 ${formatDay(contract.start)}〜${contract.end ? formatDay(contract.end) : '満了日なし'}${contract.end && contract.end > today ? `（${formatDay(today)} まで）` : ''}` : null
     : view === 'all' && data.weeks.length ? `今まで（${formatDay(data.weeks[0] ?? '')} の週から）` : null;
   return <div className="mp-root">
-    <div className="mp-head"><ChoiceSwitch label="期間" value={view} options={[{ key: 'contract', label: '契約期間の合計' }, { key: 'all', label: '今までの合計' }, { key: 'weekly', label: '1週間ごと' }]} onChange={setView} />{occupationSelect}{range && <span className="ds-note">{range}</span>}</div>
+    <div className="mp-head"><ChoiceSwitch label="期間" value={view} options={[{ key: 'contract', label: '契約期間の合計' }, { key: 'all', label: '今までの合計' }, { key: 'weekly', label: '1週間ごと' }]} onChange={setView} />{mediaSwitch}{occupationSelect}{range && <span className="ds-note">{range}</span>}</div>
     {view === 'contract' && !contract.start ? <p className="ds-note">この案件の契約開始日が分からないため、契約期間の合計は出せません。「契約・成果」で契約開始日を入れると出ます。</p>
       : view === 'weekly' ? <div className="mp-grid">{CHARTS.map(chart => <div key={chart.key}><p className="mp-label">{chart.label}（週）</p><EChart option={weeklyOption(data, chart)} testId={`mp-weekly-${chart.key}`} height={180} renderer="svg" /></div>)}</div>
         : <>
@@ -231,7 +233,7 @@ export function MediaPerformance({ rows: allRows, perf, contract, today }: { row
           <div className={columns.length > 2 ? 'mp-grid mp-grid3' : 'mp-grid'}>{columns.map(c => { const w = windows.get(c); return w ? <div key={c}><p className="mp-label">{c === 'sum' ? '合計' : mediaLabel(c)}</p><EChart option={funnelOption(w, c === 'sum' ? '#5b6b78' : COLOR[c])} testId={`mp-funnel-${c}`} height={240} renderer="svg" /></div> : null; })}</div>
           <p className="ds-note">棒の高さの目盛りは 1・10・100… と桁ごとに上がります（応募のように小さい数も見えるようにするため）。棒の間の % は、左の段から右の段へ進んだ割合です。</p>
           {groups.length > 0 && <section className="mp-occupations" aria-label="職種ごとの集計">
-            <h3 className="mp-label">職種ごと（AirWork と HRハッカーの合計）</h3>
+            <h3 className="mp-label">職種ごと（{mediaFilter === 'all' ? 'HRハッカーと AirWork の合計' : mediaLabel(mediaFilter)}）</h3>
             <div className="mp-grid">{CHARTS.map(chart => <div key={chart.key}><p className="mp-label">{chart.label}</p><EChart option={occupationOption(groups, chart)} testId={`mp-occupation-${chart.key}`} height={32 + groups.length * 24} renderer="svg" /></div>)}</div>
             <div className="jc-deal-table-scroll"><table className="jc-deal-table mp-table"><thead><tr><th>職種</th><th>求人</th><th>閲覧</th><th>クリック</th><th>応募（媒体）</th><th>課金</th><th>応募1件あたり（媒体）</th></tr></thead>
               <tbody>{groups.map(g => <tr key={g.name}><th scope="row"><button type="button" className="mp-link" onClick={() => { setOccupation(g.name); }}>{g.name}</button></th><td>{String(g.listings)}件</td><td>{num(g.sum.impressions)}</td><td>{num(g.sum.clicks)}</td><td>{num(g.sum.applications)}</td><td>{yen(g.sum.cost_yen)}</td><td>{yen(ratio(g.sum.cost_yen, g.sum.applications))}</td></tr>)}</tbody>
