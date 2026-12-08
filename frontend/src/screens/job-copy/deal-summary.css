@@ -87,6 +87,11 @@
 .mp-head { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 14px; }
 .mp-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 24px; margin-bottom: 16px; }
 .mp-label { margin: 0 0 4px; font-size: 13px; font-weight: 600; color: #243746; }
-.mp-table td { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.mp-table th[scope=row] { text-align: left; font-weight: normal; white-space: nowrap; }
+/* 共通の表（固定幅・1 列目 44px）を、項目名が読める自動幅に戻す */
+.jc-deal-table.mp-table { table-layout: auto; width: auto; min-width: 560px; }
+.jc-deal-table.mp-table th, .jc-deal-table.mp-table td { padding: 8px 14px; overflow-wrap: normal; }
+.jc-deal-table.mp-table th:first-child { width: auto; text-align: left; font-weight: normal; white-space: nowrap; }
+.jc-deal-table.mp-table thead th { text-align: right; white-space: nowrap; }
+.jc-deal-table.mp-table thead th:first-child { text-align: left; }
+.jc-deal-table.mp-table td { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .mp-mark { font-size: 11px; color: #8a99a6; margin-left: 2px; }
