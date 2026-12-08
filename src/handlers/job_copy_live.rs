@@ -28,6 +28,7 @@ use std::{
 use tower_sessions::Session;
 mod applicant_extensions;
 pub mod applicant_reasons;
+pub mod bruru_patrol;
 pub mod competitor_record;
 mod consultant_flags;
 mod consultant_good;
@@ -40,6 +41,7 @@ mod drafts;
 mod hrh_copy;
 mod indeed_title;
 mod listing_cache;
+pub mod listing_fix_list;
 mod listing_flags;
 pub mod listing_patrol;
 mod listing_retry;
@@ -2130,6 +2132,7 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         });
     if let (Some(service), Some(_)) = (&service, state) {
         listing_patrol::start_worker(service);
+        bruru_patrol::start_worker();
     }
     if let Some(service) = &service {
         let service = service.clone();

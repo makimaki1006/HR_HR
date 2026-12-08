@@ -168,7 +168,7 @@ export function WeeklyApplications(props: WeeklyProps) {
         {eventNote}
         {benchmark.status === 'ready' && cumulative.basis === 'contract' && <ExpectedBlock view={expected} labels={axisDates(cumulative.weeks, monthDay)} noun={noun} testId="ds-expected" className="wb-expected" total={cumulative.cumulative.at(-1) ?? 0} totalSeries={cumulative.cumulative} gap={gap} perListingTotal={perListingTotal} />}
       </>)
-      : mode === 'weekly' ? <><EChart option={weeklyOption} testId="ds-applications" height={240} renderer="svg" />{eventNote}</>
+      : mode === 'weekly' ? <><p className="ds-note">直近{String(series.weeks.length)}週（{formatDay(series.weeks[0] ?? '')}〜{formatDay(addDays(series.weeks.at(-1) ?? '', 6))}）の、週ごと（月〜日）の応募です。</p><EChart option={weeklyOption} testId="ds-applications" height={240} renderer="svg" />{eventNote}</>
       : <><p className="ds-note">直近{String(series.weeks.length)}週（{formatDay(series.weeks[0] ?? '')}〜{formatDay(addDays(series.weeks.at(-1) ?? '', 6))}）の、週ごと（月〜日）の応募です。累計のグラフは{cumulative.basis === 'contract' ? '契約開始から' : '表示している期間'}の数なので、合計が違うことがあります。</p><div className="jc-deal-table-scroll"><table className="jc-deal-table ds-weekly-table" aria-label="求人ごとの週の応募">
         <thead><tr><th>求人</th>{labels.map(label => <th key={label}>{label}</th>)}<th>{String(series.weeks.length)}週の計</th></tr></thead>
         <tbody>

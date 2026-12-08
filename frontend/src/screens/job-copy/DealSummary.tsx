@@ -83,6 +83,15 @@ export function DealSummary({ deal, billingByJob, onOpenListing, onOpenCompany, 
   return <><div className="nt-contract-grid ds-top"><DealContract key={deal.id} dealId={deal.id} onSaved={saved} onQueued={saved} onDetail={onDetail} /><div className="ds-side"><DealNextTodo key={`todo-${deal.id}`} dealId={deal.id} onSaved={saved} /><DealFirstGoals key={`goals-${deal.id}`} dealId={deal.id} /></div></div><SummaryView scope="deal" dealId={deal.id} wide={wide} dealInfo={info} source={source} billingByJob={billingByJob} onOpenListing={onOpenListing} onRetry={retry} {...(onOpenCompany ? { onOpenCompany } : {})} /></>;
 }
 
+/** 出来事の 1 件（電話・メール・MTG）の中身。札・1 行・要約の欄（AI の要約には断り書き）。 */
+function ContactBody({ contact }: { contact: DealInteraction }) {
+  return <>
+    <span><b className="ds-kind">{INTERACTION_LABEL[contact.kind]}</b>{contact.text}</span>
+    {contact.details.length > 0 && <dl className="ds-contact-details">{contact.details.map(detail => <div key={detail.label}><dt>{detail.label}</dt><dd>{detail.text}</dd></div>)}{contact.ai && <p className="ds-note">{contact.kind === 'call' ? 'AI の要約です。誤りを含むことがあります。' : '録画から抜き出した項目です。誤りを含むことがあります。'}</p>}</dl>}
+    {contact.kind === 'call' && contact.details.length === 0 && <small>要約なし</small>}
+  </>;
+}
+
 export function SummaryView({ scope, dealId, wide = false, dealInfo = null, source, billingByJob, onOpenListing, onOpenCompany, onRetry }: { /** 読み込みに失敗したとき「もう一度読み込む」で呼ぶ */ onRetry?: () => void; scope: 'deal' | 'company'; /** 案件の画面のときの案件 ID（職種の一括指定へのリンクに使う） */ dealId?: string; /** 今の案件の画面で、顧客の全求人を出しているとき */ wide?: boolean; /** 案件の画面で、この案件の契約状態（契約中かどうか）。分からなければ null */ dealInfo?: CompanyDeal | null; source: Source; billingByJob: Billing; onOpenListing: (row: HubSpotListing, opener?: HTMLElement) => void; onOpenCompany?: (company: { id: string; name: string }) => void }) {
   // 選んだタブ・見かたは URL に残す（タブの行き来・戻る・再読み込みで同じ状態に戻る）。案件ごとに分ける。
   const viewOwner = scope === 'deal' && dealId ? dealId : `company:${source.status === 'ready' ? source.datas[0]?.company?.id ?? '' : ''}`;
@@ -129,7 +138,20 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
 
   if (source.status === 'loading') return <section className="ds-root" aria-label={aria}><p role="status">{source.message ?? `${noun}のまとめを読み込んでいます…`}</p></section>;
   if (source.status === 'error') return <section className="ds-root" aria-label={aria}><div role="alert" className="jc-load-band"><span>{source.message}</span>{onRetry && <button type="button" className="jc-button" onClick={onRetry}>もう一度読み込む</button>}</div></section>;
-  if (!model?.inputs.length) return <section className="ds-root" aria-label={aria}><p>この{noun}の求人はありません。</p></section>;
+  if (!model?.inputs.length) {
+    // 求人が無い案件でも、電話・メール・MTG の出来事は案件に付くので出す。
+    const items = scope === 'deal' && dealId ? interactions?.items ?? [] : [];
+    const waiting = scope === 'deal' && !!dealId && loaded?.dealId !== dealId;
+    return <section className="ds-root" aria-label={aria}><p>この{noun}の求人はありません。応募・閲覧・課金の数字は、求人が結び付くと出ます。</p>
+      {scope === 'deal' && !!dealId && <section className="ds-card" aria-label="電話・メール・MTG">
+        <h3 className="wb-heading">電話・メール・MTG</h3>
+        {waiting ? <p className="ds-note" role="status">電話・メール・MTGの記録を読み込んでいます…</p>
+          : interactions === null ? <p className="ds-note" role="alert">電話・メール・MTGの記録を読み込めませんでした。</p>
+            : items.length === 0 ? <p className="ds-note">記録はありません。</p>
+              : <ol className="ds-events">{[...items].sort((a, b) => b.date.localeCompare(a.date)).map((contact, index) => <li key={`${contact.date}-${contact.kind}-${String(index)}`}><time>{formatDay(contact.date)}{contact.time ? ` ${contact.time}` : ''}</time><ContactBody contact={contact} />{contact.outside && <small>契約期間の外の日です。</small>}</li>)}</ol>}
+      </section>}
+    </section>;
+  }
 
   const { inputs, totals, series, numbers, events, cutoffs, asOf } = model;
   const colorOf = (id: string) => { const index = inputs.findIndex(input => input.id === id); return inputs[index]?.ended ? ENDED_GRAY : PALETTE[index % PALETTE.length] ?? ENDED_GRAY; };
@@ -256,9 +278,7 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
             {!(item.event.before === 0 && item.event.after === 0 && !item.event.beforeIncomplete) && <small>{noun}の応募：前の4週 {item.event.beforeIncomplete ? '（前の期間がそろっていません）' : count(item.event.before)} → 後の4週 {item.event.after === null ? '（まだ4週たっていません）' : count(item.event.after)}</small>}
           </li>
           : <li key={`${item.date}-${item.contact?.kind ?? ''}-${String(index)}`}>
-            <time>{formatDay(item.date)}{item.contact?.time ? ` ${item.contact.time}` : ''}</time><span><b className="ds-kind">{item.contact ? INTERACTION_LABEL[item.contact.kind] : ''}</b>{item.contact?.text}</span>
-            {item.contact && item.contact.details.length > 0 && <dl className="ds-contact-details">{item.contact.details.map(detail => <div key={detail.label}><dt>{detail.label}</dt><dd>{detail.text}</dd></div>)}{item.contact.ai && <p className="ds-note">{item.contact.kind === 'call' ? 'AI の要約です。誤りを含むことがあります。' : '録画から抜き出した項目です。誤りを含むことがあります。'}</p>}</dl>}
-            {item.contact?.kind === 'call' && item.contact.details.length === 0 && <small>要約なし</small>}
+            <time>{formatDay(item.date)}{item.contact?.time ? ` ${item.contact.time}` : ''}</time>{item.contact && <ContactBody contact={item.contact} />}
             {item.contact?.outside && <small>契約期間の外の日です。</small>}
           </li>)}</ol> : <p className="ds-note">記録できる出来事はまだありません。</p>}
         {merged.length > EVENT_LIMIT && <button type="button" className="jc-button" onClick={() => { setShowAllEvents(value => !value); }}>{showAllEvents ? '新しい10件だけにする' : `すべて表示（${String(merged.length)}件）`}</button>}

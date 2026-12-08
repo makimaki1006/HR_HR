@@ -102,7 +102,7 @@ fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
 }
 
 /// 全角の数字・カンマ・ピリオドを半角に、「～」を「〜」にそろえる（1 文字ずつ置き換える）。
-fn z2h(s: &str) -> String {
+pub(crate) fn z2h(s: &str) -> String {
     convert(s, true)
 }
 
@@ -124,14 +124,14 @@ fn convert(s: &str, comma: bool) -> String {
 }
 
 /// `byte` の位置から後ろ `n` 文字。
-fn after(s: &str, byte: usize, n: usize) -> &str {
+pub(crate) fn after(s: &str, byte: usize, n: usize) -> &str {
     let rest = &s[byte..];
     let end = rest.char_indices().nth(n).map_or(rest.len(), |(i, _)| i);
     &rest[..end]
 }
 
 /// `byte` の位置より前 `n` 文字。
-fn before(s: &str, byte: usize, n: usize) -> &str {
+pub(crate) fn before(s: &str, byte: usize, n: usize) -> &str {
     let head = &s[..byte];
     let start = if n == 0 {
         byte
@@ -142,7 +142,7 @@ fn before(s: &str, byte: usize, n: usize) -> &str {
 }
 
 /// 説明文に載せる、`byte` の前後 14 文字。
-fn snippet(s: &str, byte: usize) -> String {
+pub(crate) fn snippet(s: &str, byte: usize) -> String {
     format!("{}{}", before(s, byte, 14), after(s, byte, 14)).replace('\n', " ")
 }
 
@@ -199,7 +199,7 @@ pub fn parse_body(body: &str) -> Vec<(&'static str, String)> {
 }
 
 /// 「22万710円」「1,200円」「26万円」→ 円。
-fn yen_jp(s: &str) -> Option<f64> {
+pub(crate) fn yen_jp(s: &str) -> Option<f64> {
     static PAT: OnceLock<Regex> = OnceLock::new();
     let s = z2h(s).replace([',', ' '], "");
     let c = re(&PAT, r"^(?:(\d+(?:\.\d+)?)万)?(\d+)?円?$").captures(&s)?;
@@ -218,7 +218,7 @@ fn yen_jp(s: &str) -> Option<f64> {
 }
 
 /// 給与の種類（年俸は年収にそろえる）。
-fn kind_of(word: &str) -> &'static str {
+pub(crate) fn kind_of(word: &str) -> &'static str {
     match word {
         "時給" => "時給",
         "日給" => "日給",
@@ -250,18 +250,18 @@ fn parse_structured(s: &str) -> Option<Pay> {
 }
 
 /// 文中の「月給 25万円」などの額。
-struct Amount {
-    kind: &'static str,
-    yen: f64,
+pub(crate) struct Amount {
+    pub(crate) kind: &'static str,
+    pub(crate) yen: f64,
     /// 書いた桁の分の丸め（「25万円」なら 1 万円）。
-    tol: f64,
+    pub(crate) tol: f64,
     /// 「以上」「〜」が続く。
-    at_least: bool,
-    around: String,
-    text: String,
+    pub(crate) at_least: bool,
+    pub(crate) around: String,
+    pub(crate) text: String,
 }
 
-fn free_amounts(text: &str) -> Vec<Amount> {
+pub(crate) fn free_amounts(text: &str) -> Vec<Amount> {
     static PAT: OnceLock<Regex> = OnceLock::new();
     static RANGE_MAN: OnceLock<Regex> = OnceLock::new();
     let t = z2h(text);
@@ -325,7 +325,7 @@ fn free_amounts(text: &str) -> Vec<Amount> {
 }
 
 /// 3 桁ごとでないカンマ（金額か賞与の月数のものだけ）。
-fn comma_bad(text: &str) -> Vec<String> {
+pub(crate) fn comma_bad(text: &str) -> Vec<String> {
     static NUM: OnceLock<Regex> = OnceLock::new();
     static PREV: OnceLock<Regex> = OnceLock::new();
     static UNIT: OnceLock<Regex> = OnceLock::new();
@@ -359,7 +359,7 @@ fn comma_bad(text: &str) -> Vec<String> {
     bad
 }
 
-fn places(items: Vec<String>) -> String {
+pub(crate) fn places(items: Vec<String>) -> String {
     let mut seen = Vec::new();
     for i in items {
         if !seen.contains(&i) {
@@ -376,12 +376,12 @@ fn places(items: Vec<String>) -> String {
 }
 
 /// 円の額を表示用に（小数は四捨五入）。
-fn yen_f(v: f64) -> String {
+pub(crate) fn yen_f(v: f64) -> String {
     yen(v.round() as i64)
 }
 
 /// 有効 4 桁ほどで、末尾の 0 を落とす（8 / 7.75 / 173.3）。
-fn short(v: f64) -> String {
+pub(crate) fn short(v: f64) -> String {
     let s = format!("{v:.2}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
