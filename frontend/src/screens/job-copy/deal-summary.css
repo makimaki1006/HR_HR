@@ -101,3 +101,4 @@
 .mp-link { border: 0; background: none; padding: 0; color: #1f5f7a; text-decoration: underline; cursor: pointer; font: inherit; }
 .mp-grid.mp-grid3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .mp-funnel-head { margin-top: 20px; }
+.mp-week-note { margin: 0 0 8px; }
