@@ -93,7 +93,8 @@ export function WeeklyApplications(props: WeeklyProps) {
   const noCounts = series.perListing.every(row => row.counts === null);
   const progress = contractDay(contract, today);
   const expiryIndex = cumulative.basis === 'contract' ? cumulative.expiryIndex ?? null : null;
-  const progressText = progress ? `今日 ${String(progress.day)}日目 / ${String(progress.total)}日` : null;
+  // 上の見出し（「開始から N 日」「満了まで N 日」）と同じ数え方にそろえる（開始日は 0 日目）。
+  const progressText = progress ? `今日：開始から ${String(progress.day - 1)}日・満了まで ${String(progress.total - progress.day)}日` : null;
   const labels = axisDates(series.weeks, monthDay);
   const maxTotal = Math.max(0, ...series.total);
   const eventTexts = new Map<string, string[]>();

@@ -156,7 +156,7 @@ function funnelOption(w: Window, color: string): EChartsCoreOption {
 /** 求人の職種。HRハッカーは本文の「Indeed表示職種名」、AirWork は項目「職種」（サーバの職種の区分と同じ順で読む）。 */
 export const occupationOf = (row: Pick<HubSpotListing, 'summary'>) => { const text = (row.summary?.occupation ?? row.summary?.job_kind)?.trim(); return text !== undefined && text !== '' ? text : NO_OCCUPATION; };
 const NO_OCCUPATION = '職種なし';
-interface OccupationTotal { name: string; listings: number; totals: Partial<Record<Media, Window>>; sum: Record<Key, number | null> }
+interface OccupationTotal { name: string; listings: number; /** 週ごとの実績がある求人の数（合計に入る求人）。 */ withPerf: number; totals: Partial<Record<Media, Window>>; sum: Record<Key, number | null> }
 
 type View = 'contract' | 'all' | 'thisMonth' | 'lastMonth' | 'custom' | 'weekly';
 const VIEWS: readonly { key: View; label: string }[] = [
@@ -251,7 +251,7 @@ export function MediaPerformance({ viewOwner = 'none', rows: allRows, perf, cont
     const totals: Partial<Record<Media, Window>> = {};
     for (const m of MEDIA) { const t = mediaTotal(d, m, from, to); if (t) totals[m] = t; }
     const sum = Object.fromEntries(KEYS.map(k => { const vs = MEDIA.flatMap(m => { const v = totals[m]?.[k].value; return v == null ? [] : [v]; }); return [k, vs.length ? vs.reduce((a, b) => a + b, 0) : null]; })) as Record<Key, number | null>;
-    return { name, listings: own.length, totals, sum };
+    return { name, listings: own.length, withPerf: own.filter(row => (perf.get(row.id)?.rows.length ?? 0) > 0).length, totals, sum };
   }) : [];
   const columns: (Media | 'sum')[] = present.length > 1 ? [...present, 'sum'] : present;
   const cells = columns.map(column);
@@ -293,7 +293,7 @@ export function MediaPerformance({ viewOwner = 'none', rows: allRows, perf, cont
             <h3 className="mp-label">職種ごと（{mediaFilter === 'all' ? 'HRハッカーと AirWork の合計' : mediaLabel(mediaFilter)}{picked.length > 1 ? '・選んだ職種' : ''}）</h3>
             <div className="mp-grid">{CHARTS.map(chart => <div key={chart.key}><p className="mp-label">{chart.label}</p><EChart option={occupationOption(groups, chart)} testId={`mp-occupation-${chart.key}`} height={32 + groups.length * 24} renderer="svg" /></div>)}</div>
             <div className="jc-deal-table-scroll"><table className="jc-deal-table mp-table"><thead><tr><th>職種</th><th>求人</th><th>閲覧</th><th>クリック</th><th>応募（媒体）</th><th>課金</th><th>応募1件あたり（媒体）</th></tr></thead>
-              <tbody>{groups.map(g => <tr key={g.name}><th scope="row"><button type="button" className="mp-link" onClick={() => { setOccupations([g.name]); }}>{g.name}</button></th><td>{String(g.listings)}件</td><td>{num(g.sum.impressions)}</td><td>{num(g.sum.clicks)}</td><td>{num(g.sum.applications)}</td><td>{yen(g.sum.cost_yen)}</td><td>{yen(ratio(g.sum.cost_yen, g.sum.applications))}</td></tr>)}</tbody>
+              <tbody>{groups.map(g => <tr key={g.name}><th scope="row"><button type="button" className="mp-link" onClick={() => { setOccupations([g.name]); }}>{g.name}</button></th><td>{String(g.listings)}件{g.withPerf < g.listings && <small className="mp-sub">実績あり {String(g.withPerf)}件</small>}</td><td>{num(g.sum.impressions)}</td><td>{num(g.sum.clicks)}</td><td>{num(g.sum.applications)}</td><td>{yen(g.sum.cost_yen)}</td><td>{yen(ratio(g.sum.cost_yen, g.sum.applications))}</td></tr>)}</tbody>
             </table></div>
             <p className="ds-note">職種の名前を押すと、その職種だけの数字に切り替わります。</p>
           </section>}

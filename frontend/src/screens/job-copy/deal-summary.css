@@ -140,3 +140,4 @@
 .ds-contact-details .ds-note { margin: 4px 0 0; }
 /* 出来事の行（日付の列 ／ 中身の列）で、要約の欄と「要約なし」は中身の列に置く */
 .ds-events li > .ds-contact-details, .ds-events li > small { grid-column: 2; }
+.mp-sub { display: block; font-size: 11px; color: var(--jc-muted, #5b5b5b); }
