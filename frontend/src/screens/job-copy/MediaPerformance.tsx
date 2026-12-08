@@ -6,7 +6,7 @@ import type { HubSpotListing } from './hubspotListings';
 import type { HrhPerformanceCollection } from './hrhPerformanceModel';
 import { weekStart } from './dealSummaryModel';
 import { ChoiceSwitch } from './StatusSwitch';
-import { formatDay } from './timelineModel';
+import { addDays, formatDay } from './timelineModel';
 
 /** 案件ページの「媒体ごと」。AirWork と HRハッカーの週ごとの実績を、媒体ごとに足して見せる。 */
 type Media = 'airwork' | 'hrh';
@@ -219,7 +219,13 @@ export function MediaPerformance({ rows: allRows, perf, contract, today }: { row
   const range = view === 'contract'
     ? contract.start ? `契約期間 ${formatDay(contract.start)}〜${contract.end ? formatDay(contract.end) : '満了日なし'}${contract.end && contract.end > today ? `（${formatDay(today)} まで）` : ''}` : null
     : view === 'all' && data.weeks.length ? `今まで（${formatDay(data.weeks[0] ?? '')} の週から）` : null;
+  // 媒体ごとに入っている最新の週。週は月曜〜日曜。
+  const latest = present.map(m => { const weeks = [...(data.byMedia[m]?.keys() ?? [])].sort(); const last = weeks[weeks.length - 1]; return last ? { m, last } : null; }).flatMap(x => x ? [x] : []);
+  const weekText = (w: string) => `${formatDay(w).slice(5)}〜${formatDay(addDays(w, 6)).slice(5)}`;
+  const sameLatest = latest.every(x => x.last === latest[0]?.last);
+  const latestText = !latest.length ? null : sameLatest ? weekText(latest[0]?.last ?? '') : latest.map(x => `${mediaLabel(x.m)} ${weekText(x.last)}`).join('・');
   return <div className="mp-root">
+    {latestText && <p className="ds-note mp-week-note">週は月曜〜日曜で区切っています。入っている最新の週：{latestText}</p>}
     <div className="mp-head"><ChoiceSwitch label="期間" value={view} options={[{ key: 'contract', label: '契約期間の合計' }, { key: 'all', label: '今までの合計' }, { key: 'weekly', label: '1週間ごと' }]} onChange={setView} />{mediaSwitch}{occupationSelect}{range && <span className="ds-note">{range}</span>}</div>
     {view === 'contract' && !contract.start ? <p className="ds-note">この案件の契約開始日が分からないため、契約期間の合計は出せません。「契約・成果」で契約開始日を入れると出ます。</p>
       : view === 'weekly' ? <div className="mp-grid">{CHARTS.map(chart => <div key={chart.key}><p className="mp-label">{chart.label}（週）</p><EChart option={weeklyOption(data, chart)} testId={`mp-weekly-${chart.key}`} height={180} renderer="svg" /></div>)}</div>
