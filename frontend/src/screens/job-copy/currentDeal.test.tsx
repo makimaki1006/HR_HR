@@ -48,7 +48,7 @@ it('今の案件でない古い案件の画面は、その案件の求人だけ�
   await waitFor(() => { expect(titles()).toEqual(['求人2', '求人3']); });
   await new Promise(resolve => setTimeout(resolve, 50));
   expect(titles()).toEqual(['求人2', '求人3']);
-  expect(document.querySelector('.ds-contract')?.textContent).toContain('案件の状態：契約終了（契約終了） ・ 過去の案件');
+  expect(document.querySelector('.ds-contract')?.textContent).toContain('案件の状態：契約終了（契約終了） ・ この顧客には新しい案件があります');
 });
 
 it('契約中の案件が無い顧客は、最新の案件（current）の画面が顧客の全求人を出す', async () => {

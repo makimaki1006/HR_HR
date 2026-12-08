@@ -8,7 +8,7 @@ import { loadApplicationDates, RETRY_APPLICANTS_EVENT } from './listingApplicati
 import type { LoadedApplications } from './listingApplicationDates';
 import { loadCompanies, loadVersions, prefetchNeighbors } from './listingDetailCache';
 import type { JobCopyRecord } from './data';
-import { listingRecord, mediaLabel, publicationLabel, draftStateLabel } from './hubspotListings';
+import { emptyListingPage, isDealWithoutListings, listingRecord, mediaLabel, publicationLabel, draftStateLabel } from './hubspotListings';
 import type { HubSpotListingPage, HubSpotListing, DealSelection } from './hubspotListings';
 import { formatDateTimeJst } from './format';
 import { isHubSpotBusy, HUBSPOT_BUSY_MESSAGE } from './SnapshotErrorNotice';
@@ -63,7 +63,7 @@ export function HubSpotListingsPanel({ onOpen, onVisibleRows, active = true, onL
     if (draftStatus) query.set('draft_status', draftStatus);
     const result = await apiGet<HubSpotListingPage>(`/api/job-copy/listings?${query.toString()}`, { signal: controller.signal, timeoutMs: 120_000 });
     if (controller.signal.aborted) return;
-    if (result.ok) { pageRef.current = result.data; setPage(result.data); if (result.data.titles.length) setTitles(result.data.titles); } else setError(message(result.error));
+    if (result.ok) { pageRef.current = result.data; setPage(result.data); if (result.data.titles.length) setTitles(result.data.titles); } else if (deal && deal !== 'none' && isDealWithoutListings(result.error)) { const empty = emptyListingPage(); pageRef.current = empty; setPage(empty); } else setError(message(result.error));
     setBusy(false);
   }, [prefecture, title, media, sort, deal, dealSearch, nameSearch, publication, draftStatus, ownerQuery]);
   useEffect(() => {

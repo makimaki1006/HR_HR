@@ -48,7 +48,7 @@ export function benchmarkSeries(lines: BenchLines | null, scaleNote: string, own
   });
   return [
     dotted(`弊社の全案件の平均${scaleNote}`, '平均', lines.all, ALL_COLOR, 'dotted', offsets.all),
-    ...(lines.same ? [dotted(`同じ職種の平均${scaleNote}`, '同職種', lines.same, SAME_COLOR, 'dashed', offsets.same)] : []),
+    ...(lines.same ? [dotted(`同じ職種の平均${scaleNote}`, '同じ職種', lines.same, SAME_COLOR, 'dashed', offsets.same)] : []),
   ];
 }
 
@@ -99,7 +99,9 @@ export function ExpectedBlock({ view, labels, noun, testId, className, total, to
   gap?: readonly ExpectedGap[] | undefined;
 }) {
   if (!view) return <p className={className}>閲覧数の記録がある週がないため、予想応募数は出せません。</p>;
-  const expected = Math.round(view.expected.at(-1) ?? 0);
+  // 10 件未満は小数 1 位まで出す（丸めると「予想 2件・実際 1件」で「ほぼ予想どおり」に見えるため）。
+  const guess = (value: number) => value < 10 ? (Math.round(value * 10) / 10).toFixed(1) : String(Math.round(value));
+  const expected = guess(view.expected.at(-1) ?? 0);
   const actual = view.actual.at(-1) ?? 0;
   const missing = total !== undefined && total > actual ? total - actual : 0;
   const allLine = missing > 0 && totalSeries?.length === labels.length ? totalSeries : null;
@@ -109,14 +111,14 @@ export function ExpectedBlock({ view, labels, noun, testId, className, total, to
   const [offExpected = 0, offActual = 0, offAll = 0] = separateEndLabels(lasts, top, 152);
   const option: EChartsCoreOption = {
     animation: false,
-    aria: { enabled: true, description: `閲覧数から見た予想の応募数と、実際の応募数（累計）。予想 ${String(expected)}件、実際 ${String(actual)}件${allLine ? `、応募すべて ${String(total)}件` : ''}` },
+    aria: { enabled: true, description: `閲覧数から見た予想の応募数と、実際の応募数（累計）。予想 ${expected}件、実際 ${String(actual)}件${allLine ? `、応募すべて ${String(total)}件` : ''}` },
     grid: { left: 40, right: 112, top: 24, bottom: 24 },
     tooltip: { trigger: 'axis', confine: true, valueFormatter: (value: unknown) => `${String(value)}件` },
     xAxis: { type: 'category', data: labels, axisLabel: { fontSize: 10 } },
     yAxis: { type: 'value', min: 0 },
     series: [
       ...(allLine ? [{ type: 'line', name: '応募すべて（上のグラフと同じ）', data: allLine, symbol: 'none', lineStyle: { width: 1.5, color: OWN_COLOR, opacity: 0.4 }, itemStyle: { color: OWN_COLOR, opacity: 0.4 }, endLabel: { show: true, formatter: (item: { value?: unknown }) => `すべて ${String(item.value)}件`, fontSize: 12, color: '#5f6b6d', offset: [0, offAll] } }] : []),
-      { type: 'line', name: '閲覧数からの予想', data: view.expected, symbol: 'none', lineStyle: { width: 2, color: GUESS_COLOR, type: 'dashed' }, itemStyle: { color: GUESS_COLOR }, endLabel: { show: true, formatter: (item: { value?: unknown }) => `予想 ${String(Math.round(Number(item.value)))}件`, fontSize: 12, color: GUESS_COLOR, offset: [0, offExpected] } },
+      { type: 'line', name: '閲覧数からの予想', data: view.expected, symbol: 'none', lineStyle: { width: 2, color: GUESS_COLOR, type: 'dashed' }, itemStyle: { color: GUESS_COLOR }, endLabel: { show: true, formatter: (item: { value?: unknown }) => `予想 ${guess(Number(item.value))}件`, fontSize: 12, color: GUESS_COLOR, offset: [0, offExpected] } },
       { type: 'line', name: '実際の応募（閲覧数のある週）', data: view.actual, symbolSize: 5, lineStyle: { width: 3, color: OWN_COLOR }, itemStyle: { color: OWN_COLOR }, endLabel: { show: true, formatter: (item: { value?: unknown }) => allLine ? `比べた ${String(item.value)}件` : `実際 ${String(item.value)}件（同じ週）`, fontSize: 12, fontWeight: 700, color: OWN_COLOR, offset: [0, offActual] } },
     ],
   };
@@ -124,8 +126,9 @@ export function ExpectedBlock({ view, labels, noun, testId, className, total, to
   return <div className={className}>
     <h3 className="wb-heading">閲覧数から見た、予想の応募数</h3>
     {missing > 0 && <p className="wb-breakdown" data-testid={`${testId}-breakdown`}>応募 <strong>{String(total)} 件</strong>のうち、閲覧数の記録がある <strong>{String(actual)} 件</strong>で予想と比べています。<br />残りの {String(missing)} 件は、閲覧数の記録が無い求人・週の応募です{gapText}。</p>}
-    <p className="wb-sentence"><strong>{expectedVerdict(view)}。</strong>閲覧数が記録されている{String(view.weeksWithViews)}週の閲覧は {view.views.toLocaleString('ja-JP')} 回で、{view.basis}の「応募 ÷ 閲覧」（{(view.perView * 100).toFixed(2)}%）で見ると応募は約 {String(expected)} 件、同じ週の実際は {String(actual)} 件です。</p>
+    <p className="wb-sentence"><strong>{expectedVerdict(view)}。</strong>閲覧数が記録されている{String(view.weeksWithViews)}週の閲覧は {view.views.toLocaleString('ja-JP')} 回で、{view.basis}の「応募 ÷ 閲覧」（{(view.perView * 100).toFixed(2)}%）で見ると応募は約 {expected} 件、同じ週の実際は {String(actual)} 件です。</p>
     <EChart option={option} testId={testId} height={200} renderer="svg" />
+    {total !== undefined && actual > total && <p className="wb-small">比べた応募（{String(actual)} 件）が、上の累計（{String(total)} 件）より多くなっています。ここでは求人ごと・実績の週（月〜日）ごとに数えるため、複数の求人に結び付いた同じ応募や、累計の最後の日より後の応募も入ることがあります。</p>}
     {allLine && <p className="wb-small">薄い線は上のグラフと同じ応募すべての累計です。薄い線と濃い線の間が、閲覧数の記録が無いため比べていない応募です。</p>}
     <p className="wb-small">この{noun}の閲覧数（Indeed・AirWork の週ごとの実績）が記録されている週だけを積み上げています。応募は HubSpot の応募の記録です。</p>
   </div>;

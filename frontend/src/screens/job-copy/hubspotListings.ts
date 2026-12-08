@@ -1,3 +1,4 @@
+import { ApiHttpError } from '../../api/client';
 import type { IndexProgress } from './ListingPreparationNotice';
 import { formatDateTimeJst } from './format';
 
@@ -53,6 +54,17 @@ export type HubSpotListingPage = ListingPageBase & (
   { status: 'ready'; total: number; index_built_at: string } |
   { status: 'preparing'; total: null; index_built_at: null }
 );
+/**
+ * 案件で絞った求人の一覧で、サーバーが「索引に無い取引」（求人が 1 件も結び付いていない案件）と答えたか。
+ * 案件ページでは読み込みの失敗ではなく、求人 0 件として扱う。
+ */
+export function isDealWithoutListings(error: unknown): boolean {
+  if (!(error instanceof ApiHttpError) || error.status !== 400) return false;
+  const body = error.body;
+  return typeof body === 'object' && body !== null && 'code' in body && (body as { code?: unknown }).code === 'listing_deal_not_found';
+}
+/** 求人 0 件の一覧（求人の無い案件を開いたとき）。 */
+export const emptyListingPage = (): HubSpotListingPage => ({ status: 'ready', total: 0, index_built_at: new Date().toISOString(), listings: [], titles: [], offset: 0, next_offset: null, refreshing: false, refresh_failed: false });
 export interface HubSpotVersions {
   current_fields?: Record<string, string>;
   current_row?: Record<string, string> | null;

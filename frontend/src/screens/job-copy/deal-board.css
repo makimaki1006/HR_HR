@@ -124,3 +124,8 @@
 .db-board .db-table>tbody>tr:not(.db-detail):not(.cr-row-open):has(.jc-row-name):hover{background:#f6fafb}
 .db-board .db-table>tbody>tr:has(.jc-row-name){cursor:pointer}
 .db-first-mark{display:inline-block;padding:0 6px;border:1px solid #007c91;border-radius:4px;color:#005a6b;background:#eaf5f7;font-size:11px;font-weight:700;line-height:1.5}
+/* 1280〜1600px でも操作の列（数字を見る・詳細）が隠れないよう右に固定する（タグの列は行の高さを増やさないため 340px のまま） */
+.db-board .db-board-scroll>.db-table>thead>tr>th.db-toggle-column,.db-board .db-board-scroll>.db-table>tbody>tr>td.db-toggle-cell{position:sticky;right:0;z-index:1;background:#fff;box-shadow:-4px 0 6px -2px rgb(22 38 49 / 14%)}
+.db-board .db-board-scroll>.db-table>thead>tr>th.db-toggle-column{background:#f1f5f9;z-index:2}
+/* 「数字を見る」で開いた中身は、表を横に動かしても左が切れないよう、見えている幅に収めて左に留める */
+.db-board .db-board-scroll tr.db-detail>td>*{position:sticky;left:8px;max-width:calc(100vw - 160px);box-sizing:border-box}

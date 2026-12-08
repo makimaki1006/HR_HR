@@ -2,7 +2,7 @@
 import { apiGet } from '../../api/client';
 import { fetchBodyDates } from './bodyDatesShared';
 import { applicationsCutoffDate } from './detailBandModel';
-import { indeedWeeklyPerformance, weeklyPerfRaw } from './hubspotListings';
+import { indeedWeeklyPerformance, isDealWithoutListings, weeklyPerfRaw } from './hubspotListings';
 import type { HubSpotListing, HubSpotListingPage } from './hubspotListings';
 import type { HrhPerformanceCollection } from './hrhPerformanceModel';
 import { perfBillingEntries, ROLLUP_RULES } from './dealSummaryModel';
@@ -51,7 +51,9 @@ export async function loadDealData(dealId: string, name: string, signal: AbortSi
   let offset: number | null = 0;
   while (offset !== null && rows.length < MAX_DEAL_LISTINGS) {
     const page: Awaited<ReturnType<typeof apiGet<HubSpotListingPage>>> = await apiGet<HubSpotListingPage>(`/api/job-copy/listings?${new URLSearchParams({ deal: dealId, offset: String(offset), sort: 'title', descending: 'false' }).toString()}`, { signal, timeoutMs: DEAL_STEP_TIMEOUT_MS });
-    if (signal.aborted || !page.ok) return null;
+    if (signal.aborted) return null;
+    // 求人が 1 件も結び付いていない案件は、失敗ではなく求人 0 件。
+    if (!page.ok) { if (offset === 0 && isDealWithoutListings(page.error)) break; return null; }
     rows.push(...page.data.listings);
     offset = page.data.next_offset !== null && page.data.next_offset > offset ? page.data.next_offset : null;
   }

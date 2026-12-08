@@ -78,8 +78,13 @@
 /* 週ごとの応募・求人・出来事のタブ（2026-11-30） */
 .ds-kind { display: inline-block; margin-right: 8px; padding: 0 6px; border: 1px solid #c4ced8; border-radius: 3px; font-size: 12px; font-weight: 600; color: #3a4a58; background: #f4f7f9; }
 .ds-weekly-table { font-size: 13px; text-align: center; }
-.ds-weekly-table th, .ds-weekly-table td { text-align: center; padding: 5px 4px; }
-.ds-weekly-table .ds-weekly-name { text-align: left; white-space: nowrap; }
+/* 共通の表（列幅固定・1 列目 44px）を、求人名が読める幅に戻す。名前は 2 行まで（全文は title）、横に長いときは表の中でスクロールし、名前の列は左に残す。 */
+.jc-deal-table.ds-weekly-table { table-layout: auto; width: max-content; min-width: 100%; }
+.ds-weekly-table th, .ds-weekly-table td { text-align: center; padding: 5px 6px; min-width: 44px; white-space: nowrap; }
+.jc-deal-table.ds-weekly-table th:first-child, .ds-weekly-table .ds-weekly-name { width: 260px; min-width: 200px; max-width: 280px; white-space: normal; text-align: left; position: sticky; left: 0; z-index: 1; background: #fff; box-shadow: 2px 0 3px rgb(22 38 49 / 10%); }
+.jc-deal-table.ds-weekly-table thead th:first-child { z-index: 2; background: #edf3f8; }
+.ds-weekly-title { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; line-height: 1.35; }
+.ds-weekly-zero { color: #b3bec8; }
 .ds-weekly-name i { display: inline-block; width: 10px; height: 10px; margin-right: 6px; }
 .ds-weekly-sum td { font-weight: 700; border-top: 2px solid #333; }
 .ds-weekly-ev td { color: #c0392b; }
@@ -96,9 +101,35 @@
 .jc-deal-table.mp-table td { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .mp-mark { font-size: 11px; color: #8a99a6; margin-left: 2px; }
 .mp-occupation { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #243746; }
-.mp-occupation select { max-width: 320px; }
 .mp-occupations { margin-top: 20px; }
 .mp-link { border: 0; background: none; padding: 0; color: #1f5f7a; text-decoration: underline; cursor: pointer; font: inherit; }
 .mp-grid.mp-grid3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .mp-funnel-head { margin-top: 20px; }
 .mp-week-note { margin: 0 0 8px; }
+/* 媒体ごと：職種を複数選ぶ欄・期間を指定 */
+.mp-pick { position: relative; }
+.mp-pick > summary { list-style: none; cursor: pointer; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 4px 26px 4px 10px; border: 1px solid #c4ced8; border-radius: 6px; background: #fff; position: relative; }
+.mp-pick > summary::-webkit-details-marker { display: none; }
+.mp-pick > summary::after { content: '▾'; position: absolute; right: 9px; top: 50%; transform: translateY(-50%); color: #5b6b78; }
+.mp-pick-list { position: absolute; z-index: 20; top: calc(100% + 4px); left: 0; min-width: 280px; max-width: 420px; max-height: 320px; overflow: auto; padding: 6px 0; border: 1px solid #c4ced8; border-radius: 6px; background: #fff; box-shadow: 0 6px 18px rgb(22 38 49 / 16%); }
+.mp-pick-list label { display: flex; align-items: flex-start; gap: 8px; padding: 5px 12px; cursor: pointer; line-height: 1.4; }
+.mp-pick-list label:hover { background: #f1f5f8; }
+.mp-pick-list input { margin-top: 2px; }
+.mp-pick-all { border-bottom: 1px solid #e3e8ed; margin-bottom: 4px; }
+.mp-custom { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: -6px 0 10px; font-size: 13px; }
+.mp-custom input { padding: 3px 6px; border: 1px solid #c4ced8; border-radius: 6px; }
+.mp-range { margin: -4px 0 12px; }
+/* アプリ全体の .jc-app label（縦並び・太字）と .jc-app *（最小幅 0）より強く指定する */
+.jc-app .mp-pick-list { min-width: 280px; }
+.jc-app .mp-pick-list label { flex-direction: row; gap: 8px; font-size: 13px; font-weight: normal; }
+.jc-app .mp-custom input[type="date"] { width: auto; flex: none; }
+.jc-app .mp-pick-list label { justify-content: flex-start; text-align: left; }
+.jc-app .mp-pick-list input[type="checkbox"] { flex: none; width: auto; min-width: 0; height: auto; margin: 2px 0 0; padding: 0; }
+.ds-weekly-meta { display: block; margin-top: 2px; font-size: 11px; color: var(--jc-muted, #5b5b5b); }
+.jc-deal-table.ds-weekly-table .ds-weekly-fold td { position: static; max-width: none; width: auto; text-align: left; box-shadow: none; }
+.ds-event-list { margin: 8px 0 0; }
+.ds-event-list ul { margin: 2px 0 0; padding: 0; list-style: none; font-size: 12px; color: var(--jc-muted, #5b5b5b); }
+.ds-event-list li { display: flex; gap: 10px; padding: 2px 0; line-height: 1.45; }
+.ds-event-list li span { flex: none; width: 54px; white-space: nowrap; color: #c0392b; font-variant-numeric: tabular-nums; }
+.ds-event-list li span::before { content: '▲ '; font-size: 9px; }
+.jc-deal-table.ds-table thead th.ds-nowrap { white-space: nowrap; word-break: normal; }

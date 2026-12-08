@@ -25,7 +25,7 @@ export function countDealReasons(rows: readonly DealRow[]): Record<string, numbe
   return counts;
 }
 
-export const launchGroups = [['warming', '立ち上がり中'], ['on_track', '目安どおり'], ['below', '目安より少ない'], ['unavailable', '不明']] as const;
+export const launchGroups = [['warming', '立ち上がり中'], ['on_track', '目安どおり'], ['below', '目安より少ない'], ['no_listings', '求人なし'], ['unavailable', '不明']] as const;
 export function launchLabel(row: DealRow, preparing: boolean): string {
   if (row.launch.status === 'unavailable') return preparing ? '集計中' : '不明';
   return (launchGroups.find(([key]) => key === row.launch.status)?.[1] ?? '不明') + (row.launch.status === 'below' ? `（あと${String(row.launch.remaining)}件）` : '');

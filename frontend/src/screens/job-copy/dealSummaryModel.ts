@@ -121,6 +121,8 @@ export interface DealTotals {
   /** 応募日が分からず合計に入っていない求人の数。 */
   unknownApplications: number;
   billing: number | null;
+  /** 応募1件あたりの分母（課金のある求人の直近4週の応募）。 */
+  billedApplications: number | null;
   /** 課金が分からない求人の数 (終了した求人を含む)。ひとつでもあれば課金の合計は出さない。 */
   unknownBilling: number;
   /** 課金の合計 ÷ 応募の合計。全部の求人の課金と応募が分かるときだけ出す。 */
@@ -157,6 +159,7 @@ export function dealTotals(listings: readonly DealListingInput[], asOf: string, 
     previous: known.length ? sum(known.map(n => n.previous)) - overlapIn(overlap, previousStart, recentStart) : null,
     unknownApplications,
     billing,
+    billedApplications: billedRecent,
     unknownBilling,
     perApplication: billing !== null && billedRecent && billedUnknownApps === 0 ? Math.round(billing / billedRecent) : null,
     listings: listings.length,

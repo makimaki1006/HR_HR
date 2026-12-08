@@ -69,7 +69,7 @@ pub(super) struct Launch {
     start: Option<String>,
     #[ts(type = "number | null")]
     elapsed: Option<i64>,
-    #[ts(type = "'warming' | 'on_track' | 'below' | 'unavailable'")]
+    #[ts(type = "'warming' | 'on_track' | 'below' | 'no_listings' | 'unavailable'")]
     status: String,
     #[ts(type = "number | null")]
     total: Option<usize>,
@@ -100,6 +100,11 @@ pub(super) fn launch(record: &Record, facts: Option<&Facts>, today: NaiveDate) -
     };
     if let (Some(start), Some(age), Some(facts)) = (start, elapsed, facts) {
         if facts.unknown_dates > 0 {
+            return result;
+        }
+        // 求人票が 1 件も付いていない案件は、応募が少ないのではなく数える求人が無い（「目安より少ない」に入れない）。
+        if facts.listings == Some(0) {
+            result.status = "no_listings".into();
             return result;
         }
         let days: Vec<_> = facts
