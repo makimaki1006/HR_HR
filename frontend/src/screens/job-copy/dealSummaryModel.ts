@@ -21,6 +21,8 @@ export interface DealListingInput {
   byDate: Record<string, number> | null;
   /** 応募日も作成日も分からず、byDate に入っていない応募の数（取得できた応募のうち）。 */
   undated?: number;
+  /** 応募の ID → 数える日（日付が分からなければ null）。byDate と同じ応募。複数の求人に結び付いた同じ応募を見分けるのに使う。 */
+  applicationDays?: Readonly<Record<string, string | null>> | undefined;
   /** この求人の課金 (課金CSV)。取り込みが無ければ空。 */
   billing: readonly BillingEntry[];
   /** この求人の応募データを取得した日 (JST)。分からないときは null。 */
@@ -35,6 +37,27 @@ export interface DealListingInput {
 export type Overlap = Readonly<Record<string, number>>;
 function overlapIn(overlap: Overlap, from: string, toExclusive: string): number {
   return countApplications(overlap, from, toExclusive);
+}
+
+/**
+ * 渡した求人のあいだで、同じ応募（応募の ID が同じ）が複数の求人に結び付いている分の「余分な写し」を日ごとに数える。
+ * 同じ求人は 1 回だけ見る。応募日別の件数がある求人のどれかに応募の ID が無い（古い応答）ときは null。
+ */
+export function overlapFromIds(listings: readonly DealListingInput[]): Record<string, number> | null {
+  const seen = new Set<string>();
+  const times = new Map<string, { count: number; day: string | null }>();
+  for (const listing of listings) {
+    if (seen.has(listing.id) || !listing.byDate) continue;
+    seen.add(listing.id);
+    if (!listing.applicationDays) return null;
+    for (const [id, day] of Object.entries(listing.applicationDays)) {
+      const entry = times.get(id);
+      if (entry) entry.count += 1; else times.set(id, { count: 1, day });
+    }
+  }
+  const overlap: Record<string, number> = {};
+  for (const { count, day } of times.values()) if (count > 1 && day !== null) overlap[day] = (overlap[day] ?? 0) + count - 1;
+  return overlap;
 }
 
 /**
@@ -154,8 +177,10 @@ export function dealTotals(listings: readonly DealListingInput[], asOf: string, 
   const unknownApplications = numbers.length - known.length;
   const billedUnknownApps = billed.filter(item => item.n?.recent === null).length;
   const billing = billed.length && unknownBilling === 0 ? sum(billed.map(item => item.n?.billing ?? null)) : null;
-  // 課金のない求人があるときは、課金のある求人だけの応募で割る (重なる応募の引き算は求人を絞れないので使わない)。
-  const billedRecent = excludedBilling === 0 ? recent : billedUnknownApps === billed.length ? null : sum(billed.map(item => item.n?.recent ?? null));
+  // 課金のない求人があるときは、課金のある求人だけの応募で割る。応募の ID があれば、その求人のあいだで重なる応募を 1 回だけ数える
+  // (ID が無い古い応答では、重なる応募の引き算は求人を絞れないので使わない)。
+  const billedOverlap = excludedBilling === 0 ? null : overlapFromIds(billed.map(item => item.listing));
+  const billedRecent = excludedBilling === 0 ? recent : billedUnknownApps === billed.length ? null : sum(billed.map(item => item.n?.recent ?? null)) - overlapIn(billedOverlap ?? {}, recentStart, end);
   return {
     recent,
     previous: known.length ? sum(known.map(n => n.previous)) - overlapIn(overlap, previousStart, recentStart) : null,
@@ -466,13 +491,20 @@ export const ROLLUP_RULES = {
 
 export interface DealGroup { id: string; name: string; inputs: DealListingInput[]; overlap: Overlap }
 
-/** 事業所の集計に使う求人 (同じ求人は1回だけ) と、重なる応募 (日ごとに、案件のうち最大のもの)。 */
+/**
+ * 事業所の集計に使う求人 (同じ求人は1回だけ) と、重なる応募。
+ * 重なる応募は、1回だけ数えた求人ぜんぶの応募の ID から数える（案件の中の重複・別々の案件の重複・案件をまたぐ同じ応募を、どれも 1 回にする）。
+ * 応募の ID が無い（古い応答の）求人があるときだけ、前の数え方（日ごとに、案件のうち最大のもの）を使う。
+ */
 export function companyRollup(groups: readonly DealGroup[]): { inputs: DealListingInput[]; overlap: Overlap } {
   const byId = new Map<string, DealListingInput>();
   for (const group of groups) for (const input of group.inputs) if (!byId.has(input.id)) byId.set(input.id, input);
+  const inputs = [...byId.values()];
+  const exact = overlapFromIds(inputs);
+  if (exact) return { inputs, overlap: exact };
   const overlap: Record<string, number> = {};
   for (const group of groups) for (const [day, value] of Object.entries(group.overlap)) overlap[day] = Math.max(overlap[day] ?? 0, value);
-  return { inputs: [...byId.values()], overlap };
+  return { inputs, overlap };
 }
 
 /** 求人の「比べる Indeed 職種」の指定状況。どの求人にも状態が無い（古い応答）ときは null。 */
