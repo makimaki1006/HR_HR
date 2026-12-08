@@ -47,6 +47,9 @@ fn main() {
     let mut header_cells: BTreeMap<String, usize> = BTreeMap::new();
     let mut ok_detail: BTreeMap<String, usize> = BTreeMap::new();
     let mut per_deal = String::new();
+    let mut counts_tsv = String::from(
+        "取引ID\tタブ\t契約開始\t契約満了\t期間_応募\t期間_面接設定\t期間_面接\t期間_内定\t期間_採用\t受付日なし\t全_応募\t全_面接設定\t全_面接\t全_内定\t全_採用\tHS_応募\tHS_面接\tHS_内定\tHS_採用\n",
+    );
     let (mut rows_total, mut rows_status_none, mut rows_received_none) = (0usize, 0usize, 0usize);
     let mut match_all = 0usize;
 
@@ -102,26 +105,26 @@ fn main() {
                     grid: normalize::grid_from_json(vr.get("values").unwrap_or(&Value::Null)),
                 });
             }
-            let chosen: &TabData = match gid {
-                Some(g) => {
-                    let Some((_, title)) = tabs.iter().find(|(id, _)| *id == g) else {
-                        break 'v "3. URL のタブ (gid) がシートに無い".into();
-                    };
-                    match data.iter().find(|t| &t.title == title) {
-                        Some(t) => t,
-                        None => break 'v "0. 未取得".into(),
-                    }
-                }
+            // URL のタブ (gid) が採用管理表でない・シートに無いときは、シートの採用管理表のタブで数える
+            let targets: Vec<&TabData> = data
+                .iter()
+                .filter(|t| normalize::is_target_tab(&t.title))
+                .collect();
+            let gid_tab = gid.and_then(|g| tabs.iter().find(|(id, _)| *id == g).map(|(_, t)| t.clone()));
+            let mut fallback = false;
+            let chosen: &TabData = match gid_tab.as_ref().and_then(|t| data.iter().find(|d| &d.title == t)) {
+                Some(t) => t,
                 None => {
-                    let targets: Vec<&TabData> = data
-                        .iter()
-                        .filter(|t| normalize::is_target_tab(&t.title))
-                        .collect();
+                    fallback = gid.is_some();
                     match targets.as_slice() {
-                        [] => break 'v "3. URL にタブの指定が無く、採用管理表のタブも無い".into(),
+                        [] => break 'v "3. 採用管理表のタブが無い".into(),
                         [one] => one,
                         _ => {
-                            break 'v "3. URL にタブの指定が無く、採用管理表のタブが 2 つ以上".into()
+                            break 'v if gid.is_some() {
+                                "3. URL のタブが採用管理表でなく、採用管理表のタブが 2 つ以上".into()
+                            } else {
+                                "3. URL にタブの指定が無く、採用管理表のタブが 2 つ以上".into()
+                            }
                         }
                     }
                 }
@@ -177,7 +180,22 @@ fn main() {
             if rows.is_empty() {
                 break 'v "5. 読めたが応募者の行が 0".into();
             }
-            if let Some(c) = counts::count(&rows, period, today).period {
+            let dc = counts::count(&rows, period, today);
+            let f = |c: &counts::Counts| {
+                format!("{}\t{}\t{}\t{}\t{}", c.applications, c.interviews_set, c.interviews, c.offers, c.hires)
+            };
+            counts_tsv.push_str(&format!(
+                "{id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                if fallback { "採用管理表で代用" } else { "" },
+                s(d, "contract_start_date").get(..10).unwrap_or(""),
+                s(d, "contract_expiration_date").get(..10).unwrap_or(""),
+                dc.period.as_ref().map(f).unwrap_or_else(|| "\t\t\t\t".into()),
+                dc.no_received,
+                f(&dc.all),
+                s(d, "oubo"), s(d, "mensetu"),
+                format!("{}\t{}", s(d, "naite"), s(d, "syoudaku")),
+            ));
+            if let Some(c) = dc.period {
                 let hs = |k: &str| s(d, k).parse::<usize>().ok();
                 if hs("oubo") == Some(c.applications)
                     && hs("mensetu") == Some(c.interviews)
@@ -194,6 +212,7 @@ fn main() {
     }
 
     std::fs::write(format!("{dir}/per_deal.tsv"), per_deal).unwrap();
+    std::fs::write(format!("{dir}/counts.tsv"), counts_tsv).unwrap();
     println!("取引 {} 件", deals.len());
     println!("\n== 止まる段階 ==");
     for (k, c) in &stage {
