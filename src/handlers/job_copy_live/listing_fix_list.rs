@@ -3,6 +3,7 @@
 //! 元にするのは同じシートの一番新しい「巡回 YYYY-MM-DD」（HRハッカー・AirWork、週 1 回）と「ブルル 取得」（毎朝）。
 //! 書き換えるのはこの 2 つのタブだけ（ほかのタブは見た目を整えるだけで値は変えない）。
 //! 1 件 = 直すところ 1 つ。担当が分からない求人は「（担当なし）」とし、HubSpot への紐付けは求めない（2026-12-08 ユーザー）。
+use super::listing_checks as checks;
 use crate::handlers::portal_test::google::{GoogleSa, SHEETS_API};
 use crate::portal::sheets::{a1, col_letter};
 use chrono::Utc;
@@ -30,12 +31,14 @@ const NOT_COVERED: [(&str, &str); 2] = [
     ),
     ("リクロジメディア", "巡回の対象に入っていない"),
 ];
-const LIST_HEADER: [&str; 14] = [
+const LIST_HEADER: [&str; 17] = [
     "担当",
     "会社名・事業所名",
     "媒体",
     "区分",
     "直すところ（内容）",
+    "直した",
+    "問題ない",
     "求人ページ",
     "HubSpot",
     "状態",
@@ -43,10 +46,11 @@ const LIST_HEADER: [&str; 14] = [
     "初めて出た日",
     "求人ID",
     "案件名・題名",
-    "チェック",
     "メモ",
+    "求人の鍵",
+    "求人ページのURL",
 ];
-const LIST_WIDTHS: [(&str, i64); 14] = [
+const LIST_WIDTHS: [(&str, i64); 17] = [
     ("担当", 100),
     ("会社名・事業所名", 190),
     ("媒体", 80),
@@ -59,8 +63,11 @@ const LIST_WIDTHS: [(&str, i64); 14] = [
     ("初めて出た日", 92),
     ("求人ID", 96),
     ("案件名・題名", 220),
-    ("チェック", 64),
+    ("直した", 56),
+    ("問題ない", 64),
     ("メモ", 200),
+    ("求人の鍵", 110),
+    ("求人ページのURL", 110),
 ];
 const WEEK_WIDTHS: [(&str, i64); 20] = [
     ("状態", 120),
@@ -167,10 +174,15 @@ struct Item {
     detail: String,
     status: String,
     first_seen: String,
+    /// 巡回のタブに人が書いた「チェック」（記録へ最初の 1 回だけ写す）。
     check: String,
     memo: String,
     page: String,
     hubspot: String,
+    /// チェックの記録の鍵（HRハッカー・AirWork は HubSpot の求人票 ID、ブルルは求人 ID）。
+    key: String,
+    /// 直した / 問題ない / 空。
+    state: String,
 }
 
 impl Item {
@@ -188,8 +200,9 @@ impl Item {
             "初めて出た日" => &self.first_seen,
             "求人ID" => &self.job_id,
             "案件名・題名" => &self.title,
-            "チェック" => &self.check,
             "メモ" => &self.memo,
+            "求人の鍵" => &self.key,
+            "求人ページのURL" => &self.page,
             _ => "",
         };
         v.to_string()
@@ -200,6 +213,8 @@ struct Summary {
     cat: BTreeMap<(String, String), i64>,
     owner: BTreeMap<(String, String), i64>,
     status: BTreeMap<String, BTreeMap<String, i64>>,
+    /// 媒体ごとの [手つかず, 直した, 問題ない]（一覧の行の数）。
+    handled: BTreeMap<String, [i64; 3]>,
     week: Option<String>,
 }
 
@@ -241,6 +256,13 @@ fn build(
                 memo: val(r, "メモ").into(),
                 page: val(r, "求人ページ").into(),
                 hubspot: val(r, "HubSpot").into(),
+                key: match val(r, "HubSpot の求人票ID") {
+                    "" => {
+                        super::listing_checks::listing_id_of(val(r, "HubSpot")).unwrap_or_default()
+                    }
+                    k => k.to_string(),
+                },
+                state: String::new(),
             });
         } else if st == LOGIN_STOP {
             let why = match val(r, "状態の理由") {
@@ -286,6 +308,7 @@ fn build(
             detail: val(r, "指摘の内容").into(),
             status: "未修正（毎朝の取得）".into(),
             page: val(r, "URL").into(),
+            key: val(r, "求人ID").into(),
             ..Item::default()
         });
     }
@@ -320,6 +343,7 @@ fn build(
             cat,
             owner,
             status,
+            handled: BTreeMap::new(),
             week: week_title,
         },
     )
@@ -343,7 +367,7 @@ fn summary_grid(
     let mut g: Vec<Vec<Value>> = vec![
         vec![s(&format!("修正箇所の集計　{made_at} 作成"))],
         vec![s(&format!(
-            "元: {}（HRハッカー・AirWork、毎週月曜）と {BRURU_TAB}（毎朝）。1 件 = 直すところ 1 つ。ブルルは事業所名。チェック・メモは「巡回 …」のタブに書く。",
+            "元: {}（HRハッカー・AirWork、毎週月曜）と {BRURU_TAB}（毎朝）。1 件 = 直すところ 1 つ。ブルルは事業所名。「直した」「問題ない」は一覧か、アプリの求人チェックの画面で付ける（どちらで付けても同じ記録に残る）。メモは「巡回 …」のタブに書く。",
             sm.week.as_deref().unwrap_or("巡回のタブなし")
         ))],
     ];
@@ -418,9 +442,13 @@ fn summary_grid(
         .map(|m| {
             let c = &sm.status[*m];
             let n = |k: &str| c.get(k).copied().unwrap_or(0);
+            let h = sm.handled.get(*m).copied().unwrap_or([0; 3]);
             vec![
                 s(m),
                 num(OPEN.iter().map(|k| n(k)).sum()),
+                num(h[0]),
+                num(h[1]),
+                num(h[2]),
                 num(n("新しく出た指摘")),
                 num(n(LOGIN_STOP)),
                 num(n("直った") + n("中身は同じで指摘が消えた")),
@@ -434,6 +462,9 @@ fn summary_grid(
         [
             "媒体",
             "直すもの",
+            "うち手つかず",
+            "うち直した",
+            "うち問題ない",
             "うち新しく出た",
             "ログインで止まっている",
             "直った",
@@ -621,6 +652,22 @@ fn status_rules(col: &str) -> Vec<(String, Value)> {
             json!({"textFormat": {"foregroundColor": gray()}}),
         ),
     ]
+}
+
+/// 一覧の行の色: 問題ない → 薄い字、直した → 緑、あとは状態の色。
+fn list_rules() -> Vec<(String, Value)> {
+    let mut r = vec![
+        (
+            "${問題ない}2=TRUE".to_string(),
+            json!({"textFormat": {"foregroundColor": gray()}}),
+        ),
+        (
+            "${直した}2=TRUE".to_string(),
+            json!({"backgroundColor": row_done()}),
+        ),
+    ];
+    r.extend(status_rules("状態"));
+    r
 }
 
 /// URL の列を「開く」のリンクにする（2 行目から）。
@@ -849,11 +896,48 @@ pub(super) async fn rebuild(sa: &GoogleSa, sheet: &str) -> Result<String, String
     } else {
         Vec::new()
     };
-    let (items, esc, sm) = build(
+    let (mut items, esc, mut sm) = build(
         week_title.clone(),
         &rows_of(&week_values),
         &rows_of(&bruru_values),
     );
+    // 「直した」「問題ない」: シートの一覧で付けた分を記録に写してから、記録の値を一覧に載せる
+    let _guard = checks::lock().lock().await;
+    let mut rec = checks::read(sa, sheet).await?;
+    let pulled = checks::pull_sheet_edits(sa, sheet, &mut rec).await?;
+    let mut seeded = 0;
+    for x in &mut items {
+        let k = (x.media.clone(), x.key.clone(), x.category.clone());
+        if x.key.is_empty() {
+            continue;
+        }
+        if !rec.marks.contains_key(&k) && !x.check.trim().is_empty() {
+            // 巡回のタブに書いてあった「済」などを、最初の 1 回だけ「直した」として写す
+            checks::set(
+                sa,
+                sheet,
+                &mut rec,
+                &k,
+                checks::DONE,
+                "巡回のタブのチェック",
+                &x.company,
+                &x.detail,
+            )
+            .await?;
+            seeded += 1;
+        }
+        x.state = rec
+            .marks
+            .get(&k)
+            .map(|m| m.state.clone())
+            .unwrap_or_default();
+        let h = sm.handled.entry(x.media.clone()).or_insert([0; 3]);
+        match x.state.as_str() {
+            checks::DONE => h[1] += 1,
+            checks::FINE => h[2] += 1,
+            _ => h[0] += 1,
+        }
+    }
     let (grid, tables, (chart_head, chart_n)) = summary_grid(&sm, &esc, &jst_now());
 
     let sw = rewrite_tab(
@@ -868,11 +952,16 @@ pub(super) async fn rebuild(sa: &GoogleSa, sheet: &str) -> Result<String, String
     )
     .await?;
     let mut list: Vec<Vec<Value>> = vec![LIST_HEADER.iter().map(|h| s(h)).collect()];
-    list.extend(
-        items
+    list.extend(items.iter().map(|x| {
+        LIST_HEADER
             .iter()
-            .map(|x| LIST_HEADER.iter().map(|h| s(&x.cell(h))).collect()),
-    );
+            .map(|h| match *h {
+                "直した" => json!(x.state == checks::DONE),
+                "問題ない" => json!(x.state == checks::FINE),
+                _ => s(&x.cell(h)),
+            })
+            .collect()
+    }));
     let lw = rewrite_tab(
         sa,
         sheet,
@@ -902,9 +991,32 @@ pub(super) async fn rebuild(sa: &GoogleSa, sheet: &str) -> Result<String, String
         &LIST_WIDTHS,
         &["直すところ（内容）", "メモ"],
         2,
-        &status_rules("状態"),
+        &list_rules(),
         Some("強さ"),
     );
+    // 「直した」「問題ない」はチェックボックス、求人の鍵は薄く（前の回の入力規則は先に外す）
+    reqs.push(json!({"setDataValidation": {"range": rng(lw, 0, items.len() + 200, 0, LIST_HEADER.len())}}));
+    for h in [checks::DONE, checks::FINE] {
+        let col = LIST_HEADER.iter().position(|x| *x == h).expect("列");
+        reqs.push(
+            json!({"setDataValidation": {"range": rng(lw, 1, items.len() + 1, col, col + 1),
+                         "rule": {"condition": {"type": "BOOLEAN"}, "strict": true}}}),
+        );
+        reqs.push(cell_fmt(
+            rng(lw, 1, items.len() + 1, col, col + 1),
+            json!({"horizontalAlignment": "CENTER"}),
+            "userEnteredFormat.horizontalAlignment",
+        ));
+    }
+    let kc = LIST_HEADER
+        .iter()
+        .position(|x| *x == "求人の鍵")
+        .expect("列");
+    reqs.push(cell_fmt(
+        rng(lw, 1, items.len() + 1, kc, kc + 2),
+        json!({"textFormat": {"foregroundColor": gray(), "fontSize": 8}}),
+        "userEnteredFormat.textFormat",
+    ));
     reqs.extend(group_bands(
         lw,
         &items.iter().map(|x| x.owner.clone()).collect::<Vec<_>>(),
@@ -987,7 +1099,7 @@ pub(super) async fn rebuild(sa: &GoogleSa, sheet: &str) -> Result<String, String
                                     "axis": [{"position": "BOTTOM_AXIS", "title": "件数"}, {"position": "LEFT_AXIS", "title": ""}],
                                     "domains": [{"domain": src(0)}],
                                     "series": series}},
-            "position": {"overlayPosition": {"anchorCell": {"sheetId": sw, "rowIndex": 2, "columnIndex": 7},
+            "position": {"overlayPosition": {"anchorCell": {"sheetId": sw, "rowIndex": 2, "columnIndex": n_cols + 1},
                                              "widthPixels": 640, "heightPixels": 26 * chart_n + 110}}}}}));
     }
 
@@ -1006,6 +1118,43 @@ pub(super) async fn rebuild(sa: &GoogleSa, sheet: &str) -> Result<String, String
             Some("強さ"),
         ));
     }
+    // チェックの記録（値は変えない）
+    let rm = meta(checks::RECORD_TAB);
+    if !rm.is_null() {
+        let head: Vec<String> = checks::RECORD_HEADER
+            .iter()
+            .map(|h| h.to_string())
+            .collect();
+        reqs.extend(style_table(
+            sid_of(&rm),
+            &rm,
+            &head,
+            rec.marks.len() + 1,
+            &[
+                ("媒体", 80),
+                ("求人の鍵", 110),
+                ("区分", 150),
+                ("対応", 70),
+                ("更新日時", 120),
+                ("更新した人", 200),
+                ("会社名・事業所名", 190),
+                ("直すところ（内容）", 400),
+            ],
+            &["直すところ（内容）"],
+            0,
+            &[
+                (
+                    "${対応}2=\"問題ない\"".to_string(),
+                    json!({"textFormat": {"foregroundColor": gray()}}),
+                ),
+                (
+                    "${対応}2=\"直した\"".to_string(),
+                    json!({"backgroundColor": row_done()}),
+                ),
+            ],
+            None,
+        ));
+    }
     if let Some(head) = bruru_values.first() {
         let m = meta(BRURU_TAB);
         reqs.extend(bruru_style(sid_of(&m), &m, head, bruru_values.len()));
@@ -1017,7 +1166,7 @@ pub(super) async fn rebuild(sa: &GoogleSa, sheet: &str) -> Result<String, String
         *by_media.entry(x.media.as_str()).or_default() += 1;
     }
     Ok(format!(
-        "一覧 {} 件 {:?} / エスカレーション {} 件 / 元の週のタブ {}",
+        "一覧 {} 件 {:?} / エスカレーション {} 件 / 元の週のタブ {} / シートで付けたチェックを記録へ {pulled} 件・巡回のタブから {seeded} 件",
         items.len(),
         by_media,
         esc.len(),

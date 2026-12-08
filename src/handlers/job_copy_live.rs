@@ -41,6 +41,7 @@ mod drafts;
 mod hrh_copy;
 mod indeed_title;
 mod listing_cache;
+pub mod listing_checks;
 pub mod listing_fix_list;
 mod listing_flags;
 pub mod listing_patrol;
@@ -2281,6 +2282,11 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         )
         // 求人チェック（/app/listing-check）。認可は案件管理と同じ。
         .route("/api/listing-check/salary", get(salary_check::read))
+        .route(
+            "/api/listing-check/checks",
+            get(listing_checks::read_checks).post(listing_checks::write_check),
+        )
+        .route("/api/listing-check/fixes", get(listing_checks::read_fixes))
         .merge(drafts::router(state, access.clone()))
         .merge(saved_notes::router())
         .layer(Extension(access))
