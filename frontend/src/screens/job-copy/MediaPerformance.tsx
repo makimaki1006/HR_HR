@@ -226,6 +226,7 @@ export function MediaPerformance({ rows: allRows, perf, contract, today }: { row
           <div className="jc-deal-table-scroll"><table className="jc-deal-table mp-table"><thead><tr><th>媒体</th>{(cells[0] ?? []).map(item => <th key={item.label}>{item.label}</th>)}</tr></thead>
             <tbody>{columns.map((c, j) => <tr key={c}><th scope="row">{c === 'sum' ? '合計' : mediaLabel(c)}</th>{(cells[j] ?? []).map(cell => <td key={cell.label}>{cell.text}{cell.partial && cell.text !== '—' && <span className="mp-mark">※</span>}</td>)}</tr>)}</tbody>
           </table></div>
+          {cells.some(col => col.some(cell => cell.partial && cell.text !== '—')) && <p className="ds-note"><span className="mp-mark">※</span> その項目の数字が空の週があり、その週を足さずに出した合計です（AirWork は有料広告を出していない週の閲覧・クリック・応募開始・応募が空になります）。率は、元の数字のどちらかに ※ があると ※ が付きます。</p>}
           <p className="mp-label mp-funnel-head">閲覧から応募まで</p>
           <div className={columns.length > 2 ? 'mp-grid mp-grid3' : 'mp-grid'}>{columns.map(c => { const w = windows.get(c); return w ? <div key={c}><p className="mp-label">{c === 'sum' ? '合計' : mediaLabel(c)}</p><EChart option={funnelOption(w, c === 'sum' ? '#5b6b78' : COLOR[c])} testId={`mp-funnel-${c}`} height={240} renderer="svg" /></div> : null; })}</div>
           <p className="ds-note">棒の高さの目盛りは 1・10・100… と桁ごとに上がります（応募のように小さい数も見えるようにするため）。棒の間の % は、左の段から右の段へ進んだ割合です。</p>
@@ -238,6 +239,6 @@ export function MediaPerformance({ rows: allRows, perf, contract, today }: { row
             <p className="ds-note">職種の名前を押すと、その職種だけの数字に切り替わります。</p>
           </section>}
         </>}
-    <p className="ds-note">AirWork と HRハッカー（Indeed）の週ごとの実績を、この画面の求人で媒体ごとに足しています。{view === 'contract' ? '契約期間は、契約開始日を含む週から満了日（満了前は今日）までに始まった週を足します（境目の週は丸ごと入ります）。' : ''}職種は、HRハッカーは本文の「Indeed表示職種名」、AirWork は求人票の「職種」です。閲覧は媒体で求人が表示された回数です。AirWork は有料広告の実績だけで、広告を出していない週の閲覧は入りません。※ は、その数が無い週がある求人を除いた合計です。</p>
+    <p className="ds-note">AirWork と HRハッカー（Indeed）の週ごとの実績を、この画面の求人で媒体ごとに足しています。{view === 'contract' ? '契約期間は、契約開始日を含む週から満了日（満了前は今日）までに始まった週を足します（境目の週は丸ごと入ります）。' : ''}職種は、HRハッカーは本文の「Indeed表示職種名」、AirWork は求人票の「職種」です。閲覧は媒体で求人が表示された回数です。AirWork は有料広告の実績だけで、広告を出していない週の閲覧は入りません。※ は、その数字が空の週を足さずに出した合計です。</p>
   </div>;
 }
