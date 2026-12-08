@@ -307,3 +307,10 @@
 .lc-links a {
   display: block;
 }
+
+/* 「直した」「問題ない」（巡回のシートと共有） */
+.lc-checks { display: inline-flex; gap: 10px; align-items: center; margin-left: 10px; font-size: 12px; white-space: nowrap; }
+.lc-checks label { display: inline-flex; gap: 3px; align-items: center; cursor: pointer; }
+.lc-check-by { color: #888; font-size: 11px; }
+.lc-check-bar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 8px 0 12px; font-size: 13px; }
+.lc-check-bar label { display: inline-flex; gap: 4px; align-items: center; }

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   apiGet,
+  apiPost,
   ApiHttpError,
   AuthRequiredError,
   type ApiError,
@@ -28,6 +29,32 @@ function fetchCheck(
     },
   );
 }
+
+/** 「直した」「問題ない」（巡回のシートの「チェックの記録」と共有。シートで付けても同じ）。 */
+export type CheckState = "直した" | "問題ない" | "";
+export interface CheckMark {
+  state: CheckState;
+  at: string;
+  by: string;
+}
+interface ChecksResponse {
+  checks: {
+    media: string;
+    listing_id: string;
+    category: string;
+    state: CheckState;
+    at: string;
+    by: string;
+  }[];
+}
+export function checkKey(
+  media: string,
+  listingId: string,
+  category: string,
+): string {
+  return `${media}|${listingId}|${category}`;
+}
+type SetCheck = (f: SalaryCheckFinding, state: CheckState) => void;
 
 type Tier = "strong" | "mismatch" | "text" | "unknown";
 
@@ -101,7 +128,54 @@ function errorMessage(error: ApiError): string {
   return "求人を読み込めませんでした。少し待ってから、もう一度読み込んでください。";
 }
 
-function Rows({ groups, tier }: { groups: ListingGroup[]; tier: Tier }) {
+function CheckBoxes({
+  f,
+  mark,
+  onSet,
+}: {
+  f: SalaryCheckFinding;
+  mark: CheckMark | undefined;
+  onSet: SetCheck | null;
+}) {
+  const state = mark?.state ?? "";
+  const toggle = (s: Exclude<CheckState, "">) => {
+    onSet?.(f, state === s ? "" : s);
+  };
+  return (
+    <span className="lc-checks">
+      {(["直した", "問題ない"] as const).map((s) => (
+        <label key={s}>
+          <input
+            type="checkbox"
+            checked={state === s}
+            disabled={onSet === null}
+            onChange={() => {
+              toggle(s);
+            }}
+          />
+          {s}
+        </label>
+      ))}
+      {mark && mark.state !== "" && (
+        <span className="lc-check-by">
+          {mark.by}・{mark.at}
+        </span>
+      )}
+    </span>
+  );
+}
+
+function Rows({
+  groups,
+  tier,
+  checks,
+  onSet,
+}: {
+  groups: ListingGroup[];
+  tier: Tier;
+  checks: Map<string, CheckMark>;
+  onSet: SetCheck | null;
+}) {
   return (
     <table className={`lc-table lc-table-${tier}`}>
       <thead>
@@ -132,6 +206,13 @@ function Rows({ groups, tier }: { groups: ListingGroup[]; tier: Tier }) {
                       {f.category_label}
                     </span>
                     <span className="lc-detail">{f.detail}</span>
+                    <CheckBoxes
+                      f={f}
+                      mark={checks.get(
+                        checkKey(f.media_label, f.listing_id, f.category_label),
+                      )}
+                      onSet={onSet}
+                    />
                   </li>
                 ))}
               </ul>
@@ -158,6 +239,74 @@ export function ListingCheckScreen() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [category, setCategory] = useState<string>("");
+  const [checks, setChecks] = useState<Map<string, CheckMark>>(new Map());
+  const [checksReady, setChecksReady] = useState(false);
+  const [checkError, setCheckError] = useState<string | null>(null);
+  const [onlyOpen, setOnlyOpen] = useState(false);
+
+  // 「直した」「問題ない」は巡回のシートと共有。シートで付けた分もここに出る。
+  useEffect(() => {
+    const controller = new AbortController();
+    void apiGet<ChecksResponse>("/api/listing-check/checks", {
+      signal: controller.signal,
+    }).then((result) => {
+      if (controller.signal.aborted) return;
+      if (result.ok) {
+        setChecks(
+          new Map(
+            result.data.checks.map((c) => [
+              checkKey(c.media, c.listing_id, c.category),
+              { state: c.state, at: c.at, by: c.by },
+            ]),
+          ),
+        );
+        setChecksReady(true);
+      } else {
+        setCheckError(
+          "「直した」「問題ない」の記録を読めませんでした。いまは付けられません。",
+        );
+      }
+    });
+    return () => {
+      controller.abort();
+    };
+  }, []);
+
+  const setCheck = useCallback<SetCheck>((f, state) => {
+    const key = checkKey(f.media_label, f.listing_id, f.category_label);
+    let before: CheckMark | undefined;
+    setChecks((prev) => {
+      before = prev.get(key);
+      const next = new Map(prev);
+      next.set(key, { state, at: "保存中…", by: "" });
+      return next;
+    });
+    setCheckError(null);
+    void apiPost<{ ok: boolean; at: string; by: string }>(
+      "/api/listing-check/checks",
+      {
+        media: f.media_label,
+        listing_id: f.listing_id,
+        category: f.category_label,
+        state,
+        company: f.name,
+        detail: f.detail,
+      },
+    ).then((result) => {
+      setChecks((prev) => {
+        const next = new Map(prev);
+        if (result.ok)
+          next.set(key, { state, at: result.data.at, by: result.data.by });
+        else if (before) next.set(key, before);
+        else next.delete(key);
+        return next;
+      });
+      if (!result.ok)
+        setCheckError(
+          "保存できませんでした。少し待ってから、もう一度付けてください。",
+        );
+    });
+  }, []);
 
   const apply = useCallback((result: ApiResult<SalaryCheckResponse>) => {
     if (result.ok) setData(result.data);
@@ -202,9 +351,14 @@ export function ListingCheckScreen() {
       data === null
         ? []
         : data.findings.filter(
-            (f) => category === "" || f.category === category,
+            (f) =>
+              (category === "" || f.category === category) &&
+              (!onlyOpen ||
+                (checks.get(
+                  checkKey(f.media_label, f.listing_id, f.category_label),
+                )?.state ?? "") === ""),
           ),
-    [data, category],
+    [data, category, onlyOpen, checks],
   );
   const tiers = useMemo(() => {
     const pick = (tier: Tier): ListingGroup[] =>
@@ -353,6 +507,28 @@ export function ListingCheckScreen() {
               ))}
             </div>
 
+            <div className="lc-check-bar">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={onlyOpen}
+                  onChange={(e) => {
+                    setOnlyOpen(e.target.checked);
+                  }}
+                />
+                まだ手を付けていない指摘だけ出す
+              </label>
+              <span className="lc-note">
+                「直した」「問題ない」は巡回のシート（修正箇所
+                一覧）と同じ記録です。どちらで付けても両方に出ます。
+              </span>
+              {checkError !== null && (
+                <span className="lc-error" role="alert">
+                  {checkError}
+                </span>
+              )}
+            </div>
+
             {data.findings.length === 0 && (
               <p className="lc-empty">指摘はありません。</p>
             )}
@@ -363,7 +539,12 @@ export function ListingCheckScreen() {
                 <p className="lc-note">
                   額の桁が給与の種類と合わないもの、時給に直すと都道府県の最低賃金を下回るもの。
                 </p>
-                <Rows groups={tiers.strong} tier="strong" />
+                <Rows
+                  groups={tiers.strong}
+                  tier="strong"
+                  checks={checks}
+                  onSet={checksReady ? setCheck : null}
+                />
               </section>
             )}
 
@@ -374,7 +555,12 @@ export function ListingCheckScreen() {
                   入力した額と、給与補足の文に書いた額が違うもの。AirWork
                   は、固定残業代の「あり／なし」と給与の詳細の文が合わないもの。
                 </p>
-                <Rows groups={tiers.mismatch} tier="mismatch" />
+                <Rows
+                  groups={tiers.mismatch}
+                  tier="mismatch"
+                  checks={checks}
+                  onSet={checksReady ? setCheck : null}
+                />
               </section>
             )}
 
@@ -384,7 +570,12 @@ export function ListingCheckScreen() {
                 <p className="lc-note">
                   書きかけの語、文字化け、金額の書き間違い、空の欄、題名・キャッチコピーと入力した給与の食い違い、年間休日の食い違い。
                 </p>
-                <Rows groups={tiers.text} tier="text" />
+                <Rows
+                  groups={tiers.text}
+                  tier="text"
+                  checks={checks}
+                  onSet={checksReady ? setCheck : null}
+                />
               </section>
             )}
 
@@ -401,7 +592,12 @@ export function ListingCheckScreen() {
                 <p className="lc-note">
                   働く時間や日数が分からず、最低賃金と比べられなかった求人。
                 </p>
-                <Rows groups={tiers.unknown} tier="unknown" />
+                <Rows
+                  groups={tiers.unknown}
+                  tier="unknown"
+                  checks={checks}
+                  onSet={checksReady ? setCheck : null}
+                />
               </details>
             )}
           </>

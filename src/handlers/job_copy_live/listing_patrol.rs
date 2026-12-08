@@ -778,6 +778,17 @@ async fn run(
                 "HubSpot で掲載中でなくなった".into()
             };
         } else if let Some(fs) = current.get(&key) {
+            // 求人ID・求人ページ・題名は今週の読み取りで上書きする（前の週に空だった欄を空のまま引き継がない）
+            let f = fs[0];
+            if !f.media_id.is_empty() {
+                row.media_id = f.media_id.clone();
+            }
+            if let Some(url) = &f.media_url {
+                row.page = url.clone();
+            }
+            if !f.name.is_empty() {
+                row.name = f.name.clone();
+            }
             row.detail = detail_of(fs);
             row.severity = severity_label(&fs[0].severity).into();
             if change.is_some() {
