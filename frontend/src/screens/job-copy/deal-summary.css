@@ -95,3 +95,9 @@
 .jc-deal-table.mp-table thead th:first-child { text-align: left; }
 .jc-deal-table.mp-table td { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .mp-mark { font-size: 11px; color: #8a99a6; margin-left: 2px; }
+.mp-occupation { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #243746; }
+.mp-occupation select { max-width: 320px; }
+.mp-occupations { margin-top: 20px; }
+.mp-link { border: 0; background: none; padding: 0; color: #1f5f7a; text-decoration: underline; cursor: pointer; font: inherit; }
+.mp-grid.mp-grid3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.mp-funnel-head { margin-top: 20px; }
