@@ -241,7 +241,14 @@ pub(super) fn start_worker(service: &Arc<JobReadService>) {
             match done(api.as_ref(), &sheet, &title).await {
                 Ok(true) => {}
                 Ok(false) => match run(&service, api.as_ref(), &sheet, &title).await {
-                    Ok(summary) => tracing::info!("求人修正巡回: 「{title}」を書いた（{summary}）"),
+                    Ok(summary) => {
+                        tracing::info!("求人修正巡回: 「{title}」を書いた（{summary}）");
+                        // 新しい週の分で「修正箇所 一覧・集計」を作り直す（ブルルの毎朝の分と合わせる）
+                        match super::bruru_patrol::rebuild_lists_from_env().await {
+                            Ok(s) => tracing::info!("求人修正巡回: 修正箇所の一覧を作り直した（{s}）"),
+                            Err(e) => tracing::warn!("求人修正巡回: 修正箇所の一覧を作り直せなかった（{e}）"),
+                        }
+                    }
                     Err(e) => tracing::warn!("求人修正巡回: 「{title}」を作れなかった（{e}）。30 分後にやり直す"),
                 },
                 Err(e) => tracing::warn!(
