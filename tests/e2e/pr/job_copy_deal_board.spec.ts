@@ -50,16 +50,16 @@ test('案件一覧の印・日付・並べ替え・絞り込み・20件送りと
   const dir = process.env.BOARD_SCREENSHOT_DIR;
   if (dir) await page.screenshot({ path: `${dir}/deals-1440.png`, fullPage: true });
   const marks = page.getByRole('group', { name: 'タグで絞る' });
-  const nps = marks.getByRole('button', { name: '定期の満足度が低い 1', exact: true });
+  const nps = marks.getByRole('button', { name: '満足度が低い 1', exact: true });
   await nps.click();
   await expect(nps).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByText('1件・1 / 1ページ')).toBeVisible();
   await expect(table.locator('tbody > tr')).toHaveCount(1);
-  await expect(marks.getByRole('button', { name: 'MTGが60日以上空いている 1', exact: true })).toBeVisible();
+  await expect(marks.getByRole('button', { name: 'MTGが60日以上 1', exact: true })).toBeVisible();
   if (dir) await page.screenshot({ path: `${dir}/deals-filtered.png`, fullPage: true });
   await nps.click();
   await expect(page.getByText('23件・1 / 2ページ')).toBeVisible();
-  await marks.getByRole('button', { name: '定期の満足度が低い 1', exact: true }).click();
+  await marks.getByRole('button', { name: '満足度が低い 1', exact: true }).click();
   await marks.getByRole('button', { name: 'すべて 23', exact: true }).click();
   const zero = marks.getByRole('button', { name: '採用単価が高い 0', exact: true });
   await expect(zero).toHaveClass(/db-zero/);
@@ -168,13 +168,13 @@ test('初回案件の立ち上がり・要約・URL・ホームのカード', as
   await expect(page.getByText('2件・1 / 1ページ', { exact: true })).toBeVisible();
   await page.reload();
   await expect(page.getByText('2件・1 / 1ページ', { exact: true })).toBeVisible();
-  await page.getByRole('group', { name: 'タグで絞る' }).getByRole('button', { name: '定期の満足度が低い 1', exact: true }).click();
+  await page.getByRole('group', { name: 'タグで絞る' }).getByRole('button', { name: '満足度が低い 1', exact: true }).click();
   await expect(page.getByText('1件・1 / 1ページ', { exact: true })).toBeVisible();
   await page.getByRole('combobox', { name: 'パイプライン', exact: true }).selectOption('743961896');
   await expect(table).toContainText('条件に合う案件はありません');
   await page.goto('/app/job-copy?owner=11');
   // 別の画面（案件一覧）へ移るものは「→ 案件一覧で見る」の青い下線。
-  await expect(page.locator('.jh-go-line')).toHaveText('初回で成果が出ていない 2件→ 案件一覧で見る');
+  await expect(page.locator('.jh-go-line')).toHaveText('初回の応募が少ない 2件→ 案件一覧で見る');
   await page.locator('.jh-go-line').getByRole('button', { name: '案件一覧で見る', exact: true }).click();
   await expect(page).toHaveURL(/view=deals/);
   await expect(page.getByRole('group', { name: '表示を切り替える' }).getByRole('button', { name: '初回案件の立ち上がり', exact: true })).toHaveAttribute('aria-pressed', 'true');
@@ -206,7 +206,7 @@ test('求人と応募の前回集計をやることと案件一覧に残して�
   await login(page);
   await page.goto('/app/job-copy?owner=11&owner_field=consultant');
   await expect(page.getByText('2026/10/16 00:10 時点の集計です。新しい集計を作っています。')).toBeVisible();
-  await expect(page.locator('.jh-todo-cards').getByRole('button', { name: /満了まで60日以内/ }).locator('.jh-count')).toHaveText('1件');
+  await expect(page.locator('.jh-todo-cards').getByRole('button', { name: /満了間近/ }).locator('.jh-count')).toHaveText('1件');
   await page.getByRole('navigation', { name: '案件管理のメニュー' }).getByRole('button', { name: '案件一覧', exact: true }).click();
   await expect(page.getByText('2026/10/16 00:10 時点の集計です。新しい集計を作っています。')).toBeVisible();
   await expect(page.locator('.db-table tbody > tr')).toHaveCount(20);

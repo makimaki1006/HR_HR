@@ -27,16 +27,18 @@ function mock(currentIsD1: boolean) {
 }
 const titles = () => screen.queryAllByRole('button', { name: /^求人\d$/ }).map(b => b.textContent);
 
-it('今の案件の画面には、過去の案件にだけ結び付いた求人も出て、同じ求人は 1 回だけ数える', async () => {
+it('今の案件の画面も、その案件の求人だけを出して数える（顧客の全案件は「合計を見る」の画面）', async () => {
   mock(true);
   render(<DealSummary deal={{ id: 'd1', name: '今の案件', prefecture: '', title: '', media: '' }} billingByJob={{}} onOpenListing={vi.fn()} />);
   fireEvent.click(await screen.findByRole('tab', { name: '求人' }));
-  await waitFor(() => { expect(titles()).toEqual(['求人1', '求人2', '求人3']); });
+  await waitFor(() => { expect(titles()).toEqual(['求人1', '求人2']); });
+  await new Promise(resolve => setTimeout(resolve, 50));
+  expect(titles()).toEqual(['求人1', '求人2']);
   const band = screen.getByRole('group', { name: '案件の合計' });
-  // 求人 2 は d1・d2 の両方に付いているが 1 件。求人は 3 件（掲載中 2・終了 1）、案件は 2 件。
-  expect(band.textContent).toContain('求人 3 件 ・ 案件 2 件');
-  expect(band.textContent).toContain('掲載中 2 ・ 終了 1');
-  expect(screen.getByText('案件：今の案件、過去の案件')).toBeTruthy();
+  // 過去の案件にだけ結び付いた求人 3 は入れない。案件の数も出さない。
+  expect(band.textContent).toContain('求人 2 件');
+  expect(band.textContent).not.toContain('案件 2 件');
+  expect(band.textContent).toContain('掲載中 2 ・ 終了 0');
   // 案件の軸（契約中か）は、求人の軸（掲載中か）とは別に出る。
   await waitFor(() => { expect(document.querySelector('.ds-contract')?.textContent).toContain('案件の状態：契約中（契約中） ・ この顧客の今の案件 ・ 作成 2026/09/01'); });
 });
@@ -48,25 +50,25 @@ it('今の案件でない古い案件の画面は、その案件の求人だけ�
   await waitFor(() => { expect(titles()).toEqual(['求人2', '求人3']); });
   await new Promise(resolve => setTimeout(resolve, 50));
   expect(titles()).toEqual(['求人2', '求人3']);
-  expect(document.querySelector('.ds-contract')?.textContent).toContain('案件の状態：契約終了（契約終了） ・ 過去の案件');
+  expect(document.querySelector('.ds-contract')?.textContent).toContain('案件の状態：契約終了（契約終了） ・ この顧客には新しい案件があります');
 });
 
-it('契約中の案件が無い顧客は、最新の案件（current）の画面が顧客の全求人を出す', async () => {
+it('契約中の案件が無い顧客でも、最新の案件（current）の画面はその案件の求人だけを出す', async () => {
   mock(false); // d2 が current（契約中が無いので最新の案件）
   render(<DealSummary deal={{ id: 'd2', name: '過去の案件', prefecture: '', title: '', media: '' }} billingByJob={{}} onOpenListing={vi.fn()} />);
   fireEvent.click(await screen.findByRole('tab', { name: '求人' }));
-  await waitFor(() => { expect(titles()).toEqual(['求人1', '求人2', '求人3']); });
+  await waitFor(() => { expect(titles()).toEqual(['求人2', '求人3']); });
 });
 
-it('今の案件では左の一覧も顧客の全部の案件の求人にそろい、掲載状況のボタンは本文の表だけに出る。課金が無い列には理由が出る', async () => {
+it('今の案件でも左の一覧はその案件の求人を読み、掲載状況のボタンは本文の表だけに出る。課金が無い列には理由が出る', async () => {
   mock(true);
   const urls: string[] = [];
   const base = api.getMockImplementation();
   api.mockImplementation((url: string, ...rest: unknown[]) => { if (url.startsWith('/api/job-copy/listings?')) urls.push(url); return (base as (u: string, ...r: unknown[]) => Promise<unknown>)(url, ...rest); });
   render(<><DealSummary deal={{ id: 'd1', name: '今の案件', prefecture: '', title: '', media: '' }} billingByJob={{}} onOpenListing={vi.fn()} /><HubSpotListingsPanel onOpen={vi.fn()} scopeDeal={{ id: 'd1', name: '今の案件' }} /></>);
-  await waitFor(() => { expect(screen.getByRole('heading', { name: 'この顧客の求人' })).toBeTruthy(); });
   fireEvent.click(await screen.findByRole('tab', { name: '求人' }));
-  await waitFor(() => { expect(urls.some(url => new URLSearchParams(url.split('?')[1]).get('deal') === 'd1,d2')).toBe(true); });
+  await waitFor(() => { expect(urls.some(url => new URLSearchParams(url.split('?')[1]).get('deal') === 'd1')).toBe(true); });
+  expect(urls.some(url => new URLSearchParams(url.split('?')[1]).get('deal') === 'd1,d2')).toBe(false);
   // 掲載状況の切り替えは本文の表の 1 つだけ（左は件数の文だけ）。
   expect(screen.getAllByRole('group', { name: '掲載状況で絞り込む' })).toHaveLength(1);
   // 課金の記録が無い求人の「—」には理由を添える。

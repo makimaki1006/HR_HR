@@ -58,19 +58,20 @@ describe('案件の求人の表', () => {
     expect(within(filter).getByRole('button', { name: /状態不明\s*1/ })).toBeTruthy();
     expect(within(filter).getByRole('button', { name: /すべて\s*6/ })).toBeTruthy();
     expect(screen.getByText(/絞り込みの影響を受けません/)).toBeTruthy();
-    expect(window.location.search).toBe('');
+    // 掲載状況の既定は URL に書かない（開いたタブだけが残る）。
+    expect(new URLSearchParams(window.location.search).get('status')).toBeNull();
 
     fireEvent.click(within(filter).getByRole('button', { name: /掲載終了\s*2/ }));
     expect(titles()).toEqual(['求人D', '求人E']);
-    expect(window.location.search).toBe('?status=ended');
+    expect(new URLSearchParams(window.location.search).get('status')).toBe('ended');
     expect(band.textContent).toContain('掲載中 4 ・ 終了 2');
 
     fireEvent.click(within(filter).getByRole('button', { name: /すべて\s*6/ }));
     expect(titles()).toEqual(['求人A', '求人B', '求人C', '求人D', '求人E', '求人F']);
-    expect(window.location.search).toBe('?status=all');
+    expect(new URLSearchParams(window.location.search).get('status')).toBe('all');
 
     fireEvent.click(within(filter).getByRole('button', { name: /掲載中\s*3/ }));
-    expect(window.location.search).toBe('');
+    expect(new URLSearchParams(window.location.search).get('status')).toBeNull();
   });
   it('URL に status=ended があれば最初から掲載終了だけを出す', async () => {
     mockDeal();

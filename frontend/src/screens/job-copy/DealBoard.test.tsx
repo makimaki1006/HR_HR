@@ -108,7 +108,7 @@ it('まとめは案件をまたぐ応募を1回に数え、絞り込みに従い
   expect(first?.textContent).toContain('前の4週 1件差 0件');
   fireEvent.click(screen.getByRole('checkbox', { name: '面接が1件も無い案件だけ' }));
   expect(summary().getByText(/直近4週/u).textContent).toBe('直近4週 3件 ／ 前の4週 1件 ／ 差 +2件');
-  fireEvent.click(screen.getByRole('button', { name: '定期の満足度が低い 1' }));
+  fireEvent.click(screen.getByRole('button', { name: '満足度が低い 1' }));
   expect(summary().getByText(/直近4週/u).textContent).toBe('直近4週 1件 ／ 前の4週 1件 ／ 差 0件');
 });
 
@@ -141,11 +141,11 @@ it('MTGが60日以上空いている（60日以上）と MTGが30〜59日空い�
   stub(['101'], [row(0), { ...row(1), reasons: [{ kind: 'mtg_gap', text: 'MTGが30〜59日空いている（最後のMTGから 45 日）' }] }, row(2), { ...row(23), active: true }]);
   await open('&deals_ended=yes');
   const filters = screen.getByRole('group', { name: 'タグで絞る' });
-  expect(within(filters).getByRole('button', { name: 'MTGが60日以上空いている 1' })).toBeTruthy();
-  expect(within(filters).getByRole('button', { name: 'MTGが30〜59日空いている 1' })).toBeTruthy();
-  fireEvent.click(within(filters).getByRole('button', { name: 'MTGが30〜59日空いている 1' }));
+  expect(within(filters).getByRole('button', { name: 'MTGが60日以上 1' })).toBeTruthy();
+  expect(within(filters).getByRole('button', { name: 'MTGが30〜59日 1' })).toBeTruthy();
+  fireEvent.click(within(filters).getByRole('button', { name: 'MTGが30〜59日 1' }));
   await waitFor(() => { expect(names()).toEqual([row(1).name]); });
-  fireEvent.click(within(filters).getByRole('button', { name: 'MTGが30〜59日空いている 1' }));
+  fireEvent.click(within(filters).getByRole('button', { name: 'MTGが30〜59日 1' }));
   await waitFor(() => { expect(names()).toHaveLength(4); });
   const cell = (r: DealRow) => screen.getByRole('link', { name: r.name ?? '' }).closest('tr')?.querySelectorAll('td')[5]?.textContent;
   expect(cell(row(0))).toBe('2026/10/12最後のメール 2026/10/14');

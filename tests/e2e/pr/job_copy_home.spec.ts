@@ -200,7 +200,7 @@ test('本人が解決できる既定画面と、198件の期限切れを20件ず
   const cards = page.locator('.jh-todo-cards .jh-card');
   await expect(cards).toHaveCount(7);
   for (const [index, count] of [198, 95, 112, 1, 1, 1, 0].entries()) await expect(cards.nth(index).locator('.jh-count')).toHaveText(`${count}件`);
-  await expect(page.locator('.jh-go-line')).toHaveText('初回で成果が出ていない 1件→ 案件一覧で見る');
+  await expect(page.locator('.jh-go-line')).toHaveText('初回の応募が少ない 1件→ 案件一覧で見る');
   await expect(page.locator('.jh-todo-table')).toHaveCount(0);
   await expect(page.getByRole('heading', { name: '気になる求人' })).toBeInViewport();
   const boxes = await cards.evaluateAll(elements => elements.map(el => ({ top: el.getBoundingClientRect().top, height: el.getBoundingClientRect().height })));
@@ -229,8 +229,8 @@ test('本人が解決できる既定画面と、198件の期限切れを20件ず
   await expect(page.locator('.jh-todo-table')).toHaveCount(0);
   await page.goForward();
   await expect(list.locator('tbody tr')).toHaveCount(20);
-  await page.locator('.jh-todo-cards').getByRole('button', { name: /満了まで60日以内/ }).click();
-  const expiration = page.getByRole('region', { name: '満了まで60日以内の一覧' });
+  await page.locator('.jh-todo-cards').getByRole('button', { name: /満了間近/ }).click();
+  const expiration = page.getByRole('region', { name: '満了間近の一覧' });
   await expect(expiration.locator('tbody tr')).toHaveCount(1);
   await expect(expiration).toContainText('2026/11/15');
   await page.getByRole('button', { name: 'それ以降の予定 154件' }).click();

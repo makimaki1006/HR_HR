@@ -138,25 +138,52 @@ export function expectedVerdict(view: ExpectedView): string {
  * 案件の累計の週ごとに、閲覧数と応募を求人ごとに突き合わせて足す。
  * 閲覧数が記録されている求人・週だけ数える（その求人のその週の応募を、その週の閲覧数と対にする）。
  */
-export function dealViewPairs(weeks: readonly string[], contractStart: string | null, inputs: readonly { id: string; byDate: Record<string, number> | null }[], perf: ReadonlyMap<string, HrhPerformanceCollection | undefined>): { views: (number | null)[]; apps: (number | null)[] } {
+export interface DealViewPairs {
+  views: (number | null)[];
+  apps: (number | null)[];
+  /** 媒体ごとの、累計の期間の応募すべて（all）と、閲覧数と対にできた応募（counted）。 */
+  byMedia: { media: string; all: number; counted: number }[];
+}
+
+export function dealViewPairs(weeks: readonly string[], contractStart: string | null, inputs: readonly { id: string; media?: string; byDate: Record<string, number> | null }[], perf: ReadonlyMap<string, HrhPerformanceCollection | undefined>): DealViewPairs {
   const views: (number | null)[] = weeks.map(() => null);
   const apps: (number | null)[] = weeks.map(() => null);
+  const media = new Map<string, { all: number; counted: number }>();
+  const first = weeks[0];
+  const last = weeks.at(-1);
   for (const input of inputs) {
+    if (!input.byDate || first === undefined || last === undefined) continue;
+    const own = media.get(input.media ?? '') ?? { all: 0, counted: 0 };
+    media.set(input.media ?? '', own);
+    own.all += countApplications(input.byDate, contractStart !== null && contractStart > first ? contractStart : first, addDays(last, 7));
     const collection = perf.get(input.id);
-    if (!collection || !input.byDate) continue;
+    if (!collection) continue;
     const basis = performanceBasis(collection);
     // 累計の区切り（契約開始から 7 日ごと、または月曜始まり）のうち、実績の週の始まりが入る区切りに置く。
     // 応募はその実績の週と同じ 7 日で数える（閲覧数と応募の期間をそろえる）。
-    const first = weeks[0];
     for (const row of collection.rows) {
       const view = rowViews(row, basis);
-      if (view === null || first === undefined || row.period_start < first) continue;
+      if (view === null || row.period_start < first) continue;
       const index = Math.floor(daysBetween(first, row.period_start) / 7);
       if (index >= weeks.length) continue;
       const from = contractStart !== null && contractStart > row.period_start ? contractStart : row.period_start;
+      const counted = countApplications(input.byDate, from, addDays(row.period_start, 7));
       views[index] = (views[index] ?? 0) + view;
-      apps[index] = (apps[index] ?? 0) + countApplications(input.byDate, from, addDays(row.period_start, 7));
+      apps[index] = (apps[index] ?? 0) + counted;
+      if (view > 0) own.counted += counted;
     }
   }
-  return { views, apps };
+  return { views, apps, byMedia: [...media].map(([key, value]) => ({ media: key, ...value })) };
+}
+
+const GAP_LABELS: Record<string, string> = { hrh: 'HRハッカー', airwork: 'AirWork', reclogi: 'リクロジ' };
+
+/**
+ * 予想と比べていない応募（missing = 応募すべて − 比べた応募）の媒体ごとの内訳。
+ * 媒体ごとの差の合計が missing と合うときだけ返す（合わなければ内訳を出さず件数だけにする）。
+ */
+export function expectedGap(byMedia: readonly { media: string; all: number; counted: number }[], missing: number): { label: string; count: number }[] | undefined {
+  if (missing <= 0) return undefined;
+  const parts = byMedia.map(item => ({ label: GAP_LABELS[item.media] ?? 'その他', count: item.all - item.counted })).filter(item => item.count > 0);
+  return parts.reduce((sum, item) => sum + item.count, 0) === missing ? parts : undefined;
 }

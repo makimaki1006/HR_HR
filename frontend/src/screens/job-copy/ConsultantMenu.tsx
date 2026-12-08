@@ -74,7 +74,7 @@ export function ConsultantMenu({ children, inlineHeader = false, onNavigate }: {
     return () => { observer.disconnect(); host.style.removeProperty('--cm-menu-h'); };
   }, []);
   // 画面ごとの条件（サマリーの開いたカード、法人管理の検索・並び、案件一覧の絞り込みなど）は、メニューで移るときに消す。
-  const viewParams = () => Object.fromEntries([...query.keys()].filter(key => key === 'card' || key === 'risk_all' || key.startsWith('houjin') || key.startsWith('deals_')).map(key => [key, null]));
+  const viewParams = () => Object.fromEntries([...query.keys()].filter(key => key === 'card' || key === 'risk_all' || key.startsWith('houjin') || key.startsWith('deals_') || key.startsWith('ds_')).map(key => [key, null]));
   const goHome = (fixed: boolean) => { updateJobCopyQuery({ ...viewParams(), view: null, company: null, deal: null, listing: null, job: null, risk_deal: null, report: null, from: null, source: fixed ? 'fixed' : null, data: null, demo: null }); onNavigate?.(); };
   const owner = nativeOwner ? <div ref={setOwnerTarget} className="cm-owner" /> : dealOnly ? <DisabledOwnerFilter reason="案件で絞っている間は担当で絞りません" /> : <ConsultantScopeFilter />;
   const menu = <OwnerFilterPlacement value={undefined}><div className="cm-menu">{owner}<nav aria-label="案件管理のメニュー">

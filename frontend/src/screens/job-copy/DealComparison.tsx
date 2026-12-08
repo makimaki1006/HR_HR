@@ -12,7 +12,7 @@ import { useEffect, useRef, useState } from 'react';
 import { apiGet, AuthRequiredError } from '../../api/client';
 import { formatDateTimeJst } from './format';
 import { HUBSPOT_BUSY_MESSAGE, isHubSpotBusy } from './SnapshotErrorNotice';
-import { listingRecord, mediaLabel, publicationLabel } from './hubspotListings';
+import { emptyListingPage, isDealWithoutListings, listingRecord, mediaLabel, publicationLabel } from './hubspotListings';
 import type { DealSelection, HubSpotListingPage, HubSpotListing } from './hubspotListings';
 import type { JobCopyRecord } from './data';
 import { compareJobs, comparisonValue, salaryAmount } from './dealComparisonModel';
@@ -104,7 +104,7 @@ export function DealComparison({ deal, onOpen, billingByJob, onOpenCompany, onCo
         if (controller.signal.aborted) return;
         if (history.ok && history.data.dates) { const dates = history.data.dates; setPage(current => current === result.data ? { ...current, listings: current.listings.map(row => ({ ...row, ...(row.summary ? { summary: { ...row.summary, body_changed_at: dates[row.id] ?? null } } : {}) })) } : current); }
       });
-    } else setError(failure(result.error)); });
+    } else if (isDealWithoutListings(result.error)) { setPage(emptyListingPage()); setError(''); } else setError(failure(result.error)); });
     return () => { controller.abort(); };
   }, [deal, media, publication, sort, descending, offset, reload]);
   useEffect(() => () => { action.current?.abort(); }, []);

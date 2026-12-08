@@ -9,3 +9,4 @@
 .wb-heading { margin: 0 0 4px; font-size: 1rem; }
 .wb-sentence { margin: 6px 0 2px; }
 .wb-small { margin: 2px 0; font-size: 0.85rem; opacity: 0.8; }
+.wb-breakdown { margin: 6px 0; padding: 6px 10px; border-left: 4px solid #0d6e7a; background: rgba(13, 110, 122, 0.07); }
