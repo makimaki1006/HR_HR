@@ -412,9 +412,17 @@ async fn read_listings(
         let rows = first_applications(rows);
         let (days, from_created) = days_of(&rows);
         let (by_date, missing) = count_by_date(&days);
-        linked.push(rows.iter().map(|r| r.id.clone()).zip(days).collect());
+        let pairs: Vec<(String, Option<String>)> =
+            rows.iter().map(|r| r.id.clone()).zip(days).collect();
+        // 応募の ID → 数える日。顧客の合計の画面が、案件をまたいで同じ応募を 1 回だけ数えるのに使う
+        // （ID と日付だけ。応募者の項目は返さない）。
+        let application_days: BTreeMap<&str, Option<&str>> = pairs
+            .iter()
+            .map(|(app, day)| (app.as_str(), day.as_deref()))
+            .collect();
         listings.push(json!({"listing_id":id,"total":rows.len(),"missing_date":missing,"created_date_count":from_created,"by_date":by_date,
-            "fetched_at":fetched_at}));
+            "application_days":application_days,"fetched_at":fetched_at}));
+        linked.push(pairs);
     }
     Ok((listings, linked))
 }
@@ -559,6 +567,10 @@ mod tests {
         assert_eq!(value["total"], 2);
         assert_eq!(value["by_date"], json!({"2026-10-01":2}));
         assert_eq!(pairs.len(), 2);
+        assert_eq!(
+            value["application_days"],
+            json!({"501":"2026-10-01","502":"2026-10-01"})
+        );
         let text = value.to_string();
         for secret in [
             "架空",

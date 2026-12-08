@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { billingEvents, companyRollup, dealTotals, perfBillingEntries, shortYen, weeklySeries } from './dealSummaryModel';
+import { billingEvents, companyRollup, cumulativeSeries, dealTotals, perfBillingEntries, shortYen, weeklySeries } from './dealSummaryModel';
 import { addDays } from './timelineModel';
 import type { DealListingInput } from './dealSummaryModel';
 
@@ -109,11 +109,81 @@ describe('事業所の集計', () => {
     expect(totals.billing).toBe(27000 + 13500 + 5400);
   });
 
-  it('重なる応募は日ごとに案件のうち大きいほうを使う (二重に引かない)', () => {
+  it('応募の ID が無い（古い応答の）ときは、重なる応募は日ごとに案件のうち大きいほうを使う (二重に引かない)', () => {
     const rollup = companyRollup([
-      { id: 'd1', name: '', inputs: [], overlap: { '2026-10-01': 2, '2026-10-02': 1 } },
-      { id: 'd2', name: '', inputs: [], overlap: { '2026-10-01': 1 } },
+      { id: 'd1', name: '', inputs: [hrh('a', 5, 7000)], overlap: { '2026-10-01': 2, '2026-10-02': 1 } },
+      { id: 'd2', name: '', inputs: [hrh('b', 5, 7000)], overlap: { '2026-10-01': 1 } },
     ]);
     expect(rollup.overlap).toEqual({ '2026-10-01': 2, '2026-10-02': 1 });
+  });
+
+  describe('応募の ID があるとき、同じ応募を 1 回だけ数える', () => {
+    const DAY = '2026-10-01';
+    /** 応募の ID を持つ求人。apps は 応募ID → 日。 */
+    const withIds = (id: string, apps: Record<string, string | null>, extra: Partial<DealListingInput> = {}): DealListingInput => {
+      const byDate: Record<string, number> = {};
+      for (const day of Object.values(apps)) if (day) byDate[day] = (byDate[day] ?? 0) + 1;
+      return { ...hrh(id, 0, 7000), byDate, applicationDays: apps, ...extra };
+    };
+    const total = (groups: Parameters<typeof companyRollup>[0]) => { const rollup = companyRollup(groups); return dealTotals(rollup.inputs, ASOF, rollup.overlap); };
+
+    it('別々の案件の別々の重複（同じ日）: 案件Aの求人1・2に応募X、案件Bの求人3・4に応募Y → 2 件', () => {
+      const groups = [
+        { id: 'A', name: '', inputs: [withIds('1', { X: DAY }), withIds('2', { X: DAY })], overlap: { [DAY]: 1 } },
+        { id: 'B', name: '', inputs: [withIds('3', { Y: DAY }), withIds('4', { Y: DAY })], overlap: { [DAY]: 1 } },
+      ];
+      expect(total(groups).recent).toBe(2);
+      const rollup = companyRollup(groups);
+      expect(weeklySeries(rollup.inputs, ASOF, rollup.overlap).total.reduce((a, b) => a + b, 0)).toBe(2);
+      expect(cumulativeSeries(rollup.inputs, ASOF, rollup.overlap, '2026-09-01', []).cumulative.at(-1)).toBe(2);
+    });
+
+    it('同じ求人が 2 つの案件にあり、どちらの案件でも同じ応募が重なる → 引きすぎない', () => {
+      // 求人 s は両方の案件。応募 X は s と a、応募 Z は s だけ、応募 W は b だけ。実数は X・Z・W の 3 件。
+      const s = withIds('s', { X: DAY, Z: DAY }, { inOtherDeals: true });
+      const groups = [
+        { id: 'A', name: '', inputs: [s, withIds('a', { X: DAY })], overlap: { [DAY]: 1 } },
+        { id: 'B', name: '', inputs: [s, withIds('b', { W: DAY })], overlap: {} },
+      ];
+      expect(total(groups).recent).toBe(3);
+    });
+
+    it('案件をまたぐ同じ応募（どの案件の中でも重なっていない）→ 1 件', () => {
+      const groups = [
+        { id: 'A', name: '', inputs: [withIds('1', { X: DAY })], overlap: {} },
+        { id: 'B', name: '', inputs: [withIds('3', { X: DAY })], overlap: {} },
+      ];
+      expect(total(groups).recent).toBe(1);
+    });
+
+    it('組み合わせ: 案件内の重複・案件をまたぐ応募・3 つの求人に付いた応募・前の4週・日付なし', () => {
+      const OLD = '2026-09-01';
+      const groups = [
+        // X: 1・2（案件A の中）、T: 1・2・3（A と B をまたいで 3 求人）、P: 2 だけ（前の4週）、N: 日付なしで 1・2
+        { id: 'A', name: '', inputs: [withIds('1', { X: DAY, T: '2026-10-02', N: null }), withIds('2', { X: DAY, T: '2026-10-02', P: OLD, N: null })], overlap: { [DAY]: 1, '2026-10-02': 1 } },
+        // Y: 3・4（案件B の中）、Q: 4 と 1…ではなく 4 だけ（前の4週で 3 にも付く）
+        { id: 'B', name: '', inputs: [withIds('3', { Y: DAY, T: '2026-10-02', Q: OLD }), withIds('4', { Y: DAY, Q: OLD })], overlap: { [DAY]: 1, [OLD]: 1 } },
+      ];
+      const totals = total(groups);
+      // 直近4週: X・Y・T の 3 件。前の4週: P・Q の 2 件。
+      expect(totals.recent).toBe(3);
+      expect(totals.previous).toBe(2);
+    });
+
+    it('応募1件あたりの分母: 課金のない求人を除いた求人のあいだでも 1 回だけ数える', () => {
+      // 課金のある 1・2 に応募 X、課金のない AirWork の w に応募 V。分母は X の 1 件。
+      const w: DealListingInput = { ...air('w', 0), byDate: { [DAY]: 1 }, applicationDays: { V: DAY } };
+      const totals = total([{ id: 'A', name: '', inputs: [withIds('1', { X: DAY }), withIds('2', { X: DAY }), w], overlap: { [DAY]: 1 } }]);
+      expect(totals.recent).toBe(2);
+      expect(totals.billedApplications).toBe(1);
+    });
+
+    it('応募の ID が無い求人が混ざるときは、前の数え方（日ごとに案件のうち最大）に戻る', () => {
+      const groups = [
+        { id: 'A', name: '', inputs: [withIds('1', { X: DAY }), hrh('2', 1, 7000)], overlap: { [DAY]: 1 } },
+        { id: 'B', name: '', inputs: [withIds('3', { Y: DAY })], overlap: {} },
+      ];
+      expect(companyRollup(groups).overlap).toEqual({ [DAY]: 1 });
+    });
   });
 });
