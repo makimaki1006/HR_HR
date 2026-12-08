@@ -23,7 +23,7 @@ function write(owner: string, values: Record<string, string | null>) {
   const params = new URLSearchParams(window.location.search);
   const update: Record<string, string | null> = { ...values, [OWNER_KEY]: owner };
   if (params.get(OWNER_KEY) !== owner) {
-    for (const key of params.keys()) if (key.startsWith(DEAL_VIEW_PREFIX) && !(key in values)) update[key] = null;
+    for (const key of params.keys()) if (key.startsWith(DEAL_VIEW_PREFIX) && key !== OWNER_KEY && !(key in values)) update[key] = null;
   }
   updateJobCopyQuery(update, 'replace');
 }

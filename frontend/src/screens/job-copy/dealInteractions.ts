@@ -78,6 +78,8 @@ export function interactionsFromDetail(detail: RawDetail | undefined): DealInter
 /** 案件ひとつのやり取りと契約期間を 1 回だけ読む。読めなければ null。 */
 export async function loadDealInteractions(dealId: string, signal: AbortSignal): Promise<DealInteractionData | null> {
   const result = await apiGet<RawDetail>(`/api/consulting/deal-detail?deal_id=${encodeURIComponent(dealId)}`, { signal, timeoutMs: DETAIL_TIMEOUT_MS });
-  if (signal.aborted || !result.ok || result.data.meta?.found !== true) return null;
+  if (signal.aborted || !result.ok) return null;
+  // 案件がコンサルKPIの記録にまだ無いときは、読み込みの失敗ではなく「記録なし」（出来事 0 件・契約期間は分からない）。
+  if (result.data.meta?.found !== true) return { contract: { start: null, end: null }, items: [] };
   return interactionsFromDetail(result.data);
 }
