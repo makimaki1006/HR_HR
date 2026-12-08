@@ -31,6 +31,8 @@ pub struct WorkspaceCacheKey {
     deal_props: Vec<String>,
     contact_props: Vec<String>,
     company_props: Vec<String>,
+    /// 取引の項目だけを読んだ軽い応答（担当者・会社・活動なし）か。同じ項目でも重い応答とは別に持つ
+    deal_only: bool,
 }
 
 impl WorkspaceCacheKey {
@@ -47,7 +49,14 @@ impl WorkspaceCacheKey {
             deal_props: norm(deal),
             contact_props: norm(contact),
             company_props: norm(company),
+            deal_only: false,
         }
+    }
+
+    /// 取引の項目だけを読んだ軽い応答の鍵
+    pub fn deal_only(mut self, deal_only: bool) -> Self {
+        self.deal_only = deal_only;
+        self
     }
 }
 

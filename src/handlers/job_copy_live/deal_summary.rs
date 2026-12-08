@@ -439,6 +439,17 @@ pub(super) async fn read(
         "hubspot_not_configured",
     ))?;
     valid_id(&query.deal)?;
+    // 案件の全求人の分（ids の指定なし）は、5 分だけ全員で共有する（案件を開き直す・タブの行き来で HubSpot を読まない）
+    let cache_key = query
+        .ids
+        .is_none()
+        .then(|| format!("deal-applications:{}", query.deal));
+    if let Some(body) = cache_key
+        .as_deref()
+        .and_then(|key| service.page_cache.get(key))
+    {
+        return Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(body)));
+    }
     let deadline = tokio::time::Instant::now() + DEAL_DEADLINE;
     let within = |error: &'static str| ReadError(StatusCode::GATEWAY_TIMEOUT, error);
     let ids: Vec<String> = match query.ids.as_deref() {
@@ -509,18 +520,19 @@ pub(super) async fn read(
         }
     }
     let company = deal_company(service, &query.deal).await.ok().flatten();
-    Ok((
-        [(header::CACHE_CONTROL, "private, no-store")],
-        Json(json!({
-            "deal_id": query.deal,
-            "company": company.map(|(id, name)| json!({"id": id, "name": name})),
-            "fetched_at": chrono::Utc::now().to_rfc3339(),
-            "listings": listings,
-            "shared_applications": shared,
-            "shared_by_date": shared_by_date,
-            "shared_missing_date": shared_missing_date,
-        })),
-    ))
+    let body = json!({
+        "deal_id": query.deal,
+        "company": company.map(|(id, name)| json!({"id": id, "name": name})),
+        "fetched_at": chrono::Utc::now().to_rfc3339(),
+        "listings": listings,
+        "shared_applications": shared,
+        "shared_by_date": shared_by_date,
+        "shared_missing_date": shared_missing_date,
+    });
+    if let Some(key) = cache_key {
+        service.page_cache.put(key, body.clone());
+    }
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(body)))
 }
 
 #[cfg(test)]

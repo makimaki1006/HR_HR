@@ -19,7 +19,7 @@ import './unlinked-mtg.css';
 type Chosen = { deal_id: string; deal_name: string; pending: boolean } | null;
 
 async function readLinks(dealId: string): Promise<{ ok: true; base: string | null } | { ok: false }> {
-  const r = await apiGet<WorkspaceResponse>(`/api/crm/workspace/deals/${encodeURIComponent(dealId)}?deal_props=${MANUAL_LINKS_FIELD}&fresh=1`);
+  const r = await apiGet<WorkspaceResponse>(`/api/crm/workspace/deals/${encodeURIComponent(dealId)}?deal_props=${MANUAL_LINKS_FIELD}&fresh=1&deal_only=1`);
   if (!r.ok || r.data.partial.some(p => p.part === 'selected_properties')) return { ok: false };
   const v = r.data.selected.deal[MANUAL_LINKS_FIELD];
   return { ok: true, base: typeof v === 'string' ? v : null };

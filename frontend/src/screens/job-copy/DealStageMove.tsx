@@ -43,7 +43,7 @@ export function DealStageMove({ dealId, write, detail, props, request, locked, o
     const current: PropValues = {};
     // 最新の元値を取得する。契約欄で変更した項目は、編集開始時の元値を優先する。
     for (let offset = 0; offset < defs.length; offset += 50) {
-      const query = new URLSearchParams({ deal_props: defs.slice(offset, offset + 50).map(d => d.name).join(','), fresh: '1' });
+      const query = new URLSearchParams({ deal_props: defs.slice(offset, offset + 50).map(d => d.name).join(','), fresh: '1', deal_only: '1' });
       const res = await apiGet<WorkspaceResponse>(`/api/crm/workspace/deals/${encodeURIComponent(dealId)}?${query}`, { timeoutMs: 35_000 });
       if (!res.ok || res.data.partial.some(p => p.part === 'selected_properties') || defs.slice(offset, offset + 50).some(d => !(d.name in res.data.selected.deal))) {
         setError('移動に必要な現在の値を取得できませんでした。もう一度ステージを選んでください。'); setLoading(false); return;

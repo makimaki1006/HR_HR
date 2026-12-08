@@ -103,7 +103,7 @@ const APPLICANTS_LOADING: ReportApplicants = { rows: null, reasons: null, missin
 async function loadDeal(id: string, signal: AbortSignal, onUpdate: OnUpdate): Promise<LoadResult> {
   const [data, detail, mtgDates] = await Promise.all([
     loadDealData(id, '', signal),
-    apiGet<WorkspaceResponse>(`/api/crm/workspace/deals/${encodeURIComponent(id)}?${new URLSearchParams({ deal_props: 'mensetu,syoudaku' }).toString()}`, { signal, timeoutMs: 35_000 }),
+    apiGet<WorkspaceResponse>(`/api/crm/workspace/deals/${encodeURIComponent(id)}?${new URLSearchParams({ deal_props: 'mensetu,syoudaku', deal_only: '1' }).toString()}`, { signal, timeoutMs: 35_000 }),
     loadMtgDates(id, signal),
   ]);
   if (!data) return { ok: false, message: 'この案件の求人を読み込めませんでした。時間を置いてもう一度開いてください。' };
