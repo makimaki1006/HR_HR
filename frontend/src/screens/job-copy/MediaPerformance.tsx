@@ -100,13 +100,50 @@ function totalOption(totals: Partial<Record<Media, Window>>, chart: typeof CHART
   };
 }
 
-type View = 'weekly' | 'contract' | 'all';
+/** 職種ごとの合計の横棒。媒体ごとに積み上げる。 */
+function occupationOption(groups: readonly OccupationTotal[], chart: typeof CHARTS[number]): EChartsCoreOption {
+  return {
+    animation: false,
+    aria: { enabled: true, description: `${chart.label}の合計（職種ごと、媒体ごとに積み上げ）` },
+    grid: { left: 8, right: 72, top: 24, bottom: 4, containLabel: true },
+    legend: { top: 0, right: 0, itemWidth: 14, textStyle: { fontSize: 11 } },
+    tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' }, confine: true, valueFormatter: (v: unknown) => v == null ? '—' : chart.yen ? yen(Number(v)) : num(Number(v)) },
+    xAxis: { type: 'value', show: false, min: 0 },
+    yAxis: { type: 'category', data: groups.map(g => g.name), inverse: true, axisTick: { show: false }, axisLine: { show: false }, axisLabel: { fontSize: 11, width: 120, overflow: 'truncate' } },
+    series: MEDIA.map((m, i) => ({
+      type: 'bar', name: mediaLabel(m), stack: 'media', barWidth: 14, itemStyle: { color: COLOR[m] },
+      data: groups.map(g => g.totals[m]?.[chart.key].value ?? 0),
+      // 合計の数は一番右の棒にだけ付ける。
+      label: i === MEDIA.length - 1 ? { show: true, position: 'right', fontSize: 11, formatter: (item: { dataIndex: number }) => { const sum = groups[item.dataIndex]?.sum[chart.key] ?? null; return chart.yen ? yen(sum) : num(sum); } } : { show: false },
+    })),
+  };
+}
 
-export function MediaPerformance({ rows, perf, contract, today }: { rows: readonly Pick<HubSpotListing, 'id' | 'media'>[]; perf: ReadonlyMap<string, HrhPerformanceCollection | undefined>; contract: { start: string | null; end: string | null }; today: string }) {
+/** 求人の職種。HRハッカーは本文の「Indeed表示職種名」、AirWork は項目「職種」（サーバの職種の区分と同じ順で読む）。 */
+export const occupationOf = (row: Pick<HubSpotListing, 'summary'>) => { const text = (row.summary?.occupation ?? row.summary?.job_kind)?.trim(); return text !== undefined && text !== '' ? text : NO_OCCUPATION; };
+const NO_OCCUPATION = '職種なし';
+const ALL = '';
+interface OccupationTotal { name: string; listings: number; totals: Partial<Record<Media, Window>>; sum: Record<Key, number | null> }
+
+type View = 'weekly' | 'contract' | 'all';
+type Row = Pick<HubSpotListing, 'id' | 'media' | 'summary'>;
+
+export function MediaPerformance({ rows: allRows, perf, contract, today }: { rows: readonly Row[]; perf: ReadonlyMap<string, HrhPerformanceCollection | undefined>; contract: { start: string | null; end: string | null }; today: string }) {
   const [view, setView] = useState<View>('contract');
+  const [occupation, setOccupation] = useState<string>(ALL);
+  const mediaRows = allRows.filter(row => row.media === 'airwork' || row.media === 'hrh');
+  const counts = new Map<string, number>();
+  for (const row of mediaRows) counts.set(occupationOf(row), (counts.get(occupationOf(row)) ?? 0) + 1);
+  const names = [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'ja')).map(([name]) => name);
+  const picked = occupation !== ALL && counts.has(occupation) ? occupation : ALL;
+  const rows = picked === ALL ? mediaRows : mediaRows.filter(row => occupationOf(row) === picked);
   const data = mediaWeeks(rows, perf);
   const present = MEDIA.filter(m => data.byMedia[m]);
-  if (!present.length) return <p className="ds-note">AirWork・HRハッカーの週ごとの実績がある求人がありません。</p>;
+  const occupationSelect = names.length > 1 && <label className="mp-occupation">職種<select value={picked} onChange={event => { setOccupation(event.target.value); }}>
+    <option value={ALL}>すべての職種（{String(mediaRows.length)}件）</option>
+    {names.map(name => <option key={name} value={name}>{name}（{String(counts.get(name) ?? 0)}件）</option>)}
+  </select></label>;
+  if (!present.length) return <div className="mp-root">{occupationSelect}<p className="ds-note">{picked === ALL ? '' : `「${picked}」の求人に、`}AirWork・HRハッカーの週ごとの実績がある求人がありません。</p></div>;
   const from = view === 'contract' ? contract.start && weekStart(contract.start) : null;
   const to = view === 'contract' ? contract.end && contract.end < today ? contract.end : today : null;
   const totals: Partial<Record<Media, Window>> = {};
@@ -131,13 +168,22 @@ export function MediaPerformance({ rows, perf, contract, today }: { rows: readon
       { label: '応募1件あたり（媒体）', text: yen(ratio(w.cost_yen.value, w.applications.value)), partial: w.cost_yen.partial || w.applications.partial },
     ];
   };
+  // 職種ごとの合計（「すべての職種」で、職種が 2 つ以上あるときだけ）。
+  const groups: OccupationTotal[] = picked === ALL && names.length > 1 && view !== 'weekly' ? names.map(name => {
+    const own = mediaRows.filter(row => occupationOf(row) === name);
+    const d = mediaWeeks(own, perf);
+    const totals: Partial<Record<Media, Window>> = {};
+    for (const m of MEDIA) { const t = mediaTotal(d, m, from, to); if (t) totals[m] = t; }
+    const sum = Object.fromEntries(KEYS.map(k => { const vs = MEDIA.flatMap(m => { const v = totals[m]?.[k].value; return v == null ? [] : [v]; }); return [k, vs.length ? vs.reduce((a, b) => a + b, 0) : null]; })) as Record<Key, number | null>;
+    return { name, listings: own.length, totals, sum };
+  }) : [];
   const columns: (Media | 'sum')[] = present.length > 1 ? [...present, 'sum'] : present;
   const cells = columns.map(column);
   const range = view === 'contract'
     ? contract.start ? `契約期間 ${formatDay(contract.start)}〜${contract.end ? formatDay(contract.end) : '満了日なし'}${contract.end && contract.end > today ? `（${formatDay(today)} まで）` : ''}` : null
     : view === 'all' && data.weeks.length ? `今まで（${formatDay(data.weeks[0] ?? '')} の週から）` : null;
   return <div className="mp-root">
-    <div className="mp-head"><ChoiceSwitch label="期間" value={view} options={[{ key: 'contract', label: '契約期間の合計' }, { key: 'all', label: '今までの合計' }, { key: 'weekly', label: '1週間ごと' }]} onChange={setView} />{range && <span className="ds-note">{range}</span>}</div>
+    <div className="mp-head"><ChoiceSwitch label="期間" value={view} options={[{ key: 'contract', label: '契約期間の合計' }, { key: 'all', label: '今までの合計' }, { key: 'weekly', label: '1週間ごと' }]} onChange={setView} />{occupationSelect}{range && <span className="ds-note">{range}</span>}</div>
     {view === 'contract' && !contract.start ? <p className="ds-note">この案件の契約開始日が分からないため、契約期間の合計は出せません。「契約・成果」で契約開始日を入れると出ます。</p>
       : view === 'weekly' ? <div className="mp-grid">{CHARTS.map(chart => <div key={chart.key}><p className="mp-label">{chart.label}（週）</p><EChart option={weeklyOption(data, chart)} testId={`mp-weekly-${chart.key}`} height={180} renderer="svg" /></div>)}</div>
         : <>
@@ -145,7 +191,15 @@ export function MediaPerformance({ rows, perf, contract, today }: { rows: readon
           <div className="jc-deal-table-scroll"><table className="jc-deal-table mp-table"><thead><tr><th>項目</th>{columns.map(c => <th key={c}>{c === 'sum' ? '合計' : mediaLabel(c)}</th>)}</tr></thead>
             <tbody>{(cells[0] ?? []).map((row, i) => <tr key={row.label}><th scope="row">{row.label}</th>{cells.map((col, j) => { const cell = col[i]; return <td key={columns[j]}>{cell?.text}{cell && cell.partial && cell.text !== '—' && <span className="mp-mark">※</span>}</td>; })}</tr>)}</tbody>
           </table></div>
+          {groups.length > 0 && <section className="mp-occupations" aria-label="職種ごとの集計">
+            <h3 className="mp-label">職種ごと（AirWork と HRハッカーの合計）</h3>
+            <div className="mp-grid">{CHARTS.map(chart => <div key={chart.key}><p className="mp-label">{chart.label}</p><EChart option={occupationOption(groups, chart)} testId={`mp-occupation-${chart.key}`} height={32 + groups.length * 24} renderer="svg" /></div>)}</div>
+            <div className="jc-deal-table-scroll"><table className="jc-deal-table mp-table"><thead><tr><th>職種</th><th>求人</th><th>閲覧</th><th>クリック</th><th>応募（媒体）</th><th>課金</th><th>応募1件あたり（媒体）</th></tr></thead>
+              <tbody>{groups.map(g => <tr key={g.name}><th scope="row"><button type="button" className="mp-link" onClick={() => { setOccupation(g.name); }}>{g.name}</button></th><td>{String(g.listings)}件</td><td>{num(g.sum.impressions)}</td><td>{num(g.sum.clicks)}</td><td>{num(g.sum.applications)}</td><td>{yen(g.sum.cost_yen)}</td><td>{yen(ratio(g.sum.cost_yen, g.sum.applications))}</td></tr>)}</tbody>
+            </table></div>
+            <p className="ds-note">職種の名前を押すと、その職種だけの数字に切り替わります。</p>
+          </section>}
         </>}
-    <p className="ds-note">AirWork と HRハッカー（Indeed）の週ごとの実績を、この画面の求人で媒体ごとに足しています。{view === 'contract' ? '契約期間は、契約開始日を含む週から満了日（満了前は今日）までに始まった週を足します（境目の週は丸ごと入ります）。' : ''}閲覧は媒体で求人が表示された回数です。AirWork は有料広告の実績だけで、広告を出していない週の閲覧は入りません。※ は、その数が無い週がある求人を除いた合計です。</p>
+    <p className="ds-note">AirWork と HRハッカー（Indeed）の週ごとの実績を、この画面の求人で媒体ごとに足しています。{view === 'contract' ? '契約期間は、契約開始日を含む週から満了日（満了前は今日）までに始まった週を足します（境目の週は丸ごと入ります）。' : ''}職種は、HRハッカーは本文の「Indeed表示職種名」、AirWork は求人票の「職種」です。閲覧は媒体で求人が表示された回数です。AirWork は有料広告の実績だけで、広告を出していない週の閲覧は入りません。※ は、その数が無い週がある求人を除いた合計です。</p>
   </div>;
 }
