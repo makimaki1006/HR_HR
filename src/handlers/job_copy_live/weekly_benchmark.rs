@@ -9,6 +9,13 @@ use chrono::NaiveDate;
 
 /// 平均に入れる最小の母数。これ未満の週は線を切る。
 pub(super) const MIN_N: usize = 5;
+/// 「ふつうの求人 1 件」の線に使う求人は、この日以降に掲載を始めたものだけ
+/// （2026-12-10 ユーザー決定: 直近半年ほどの求人からデータが正しい）。
+const RELIABLE_FROM: (i32, u32, u32) = (2026, 6, 10);
+/// 「ふつうの求人 1 件」の線の各週に要る求人の数。これ未満の週から先は最後の値のまま。
+const EXPECT_MIN_N: usize = 30;
+/// 通しで見るとき、前の契約の満了から次の契約の開始までこの日数以内なら続いているとみなす。
+const CHAIN_GAP_DAYS: i64 = 31;
 /// 累計を持つ最大の週の数。
 const MAX_WEEKS: usize = 104;
 
@@ -16,6 +23,9 @@ const MAX_WEEKS: usize = 104;
 #[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub(super) struct ListingCurve {
     pub(super) id: String,
+    /// 掲載開始日（空なら HubSpot に入った日、それより前に応募があれば最初の応募日）。古い保存データでは無い。
+    #[serde(default)]
+    pub(super) start: Option<NaiveDate>,
     /// 人が付けた「比べる職種」。付いていない・「市場と比べない」は None。
     pub(super) title: Option<String>,
     /// 各週の終わり（開始から 7 日ごと）までの応募の累計。終わりまで通して経過した週だけ。
@@ -30,7 +40,8 @@ pub(super) struct ListingCurve {
 pub(super) struct ListingMeta {
     pub(super) title: Option<String>,
     pub(super) start: Option<NaiveDate>,
-    pub(super) end: Option<NaiveDate>,
+    /// HubSpot に求人が入った日（日本時間）。
+    pub(super) created: Option<NaiveDate>,
     /// 閲覧数のある週（開始日, 終了日, 閲覧数）。
     pub(super) views: Vec<(NaiveDate, NaiveDate, u64)>,
 }
@@ -38,8 +49,8 @@ pub(super) struct ListingMeta {
 /// 求人の読み取りで頼む項目（`todo_publications` の項目に足す）。
 pub(super) const META_PROPERTIES: [&str; 5] = [
     "jobcopy_indeed_title",
+    "hs_createdate",
     "koukai_kaishi_nichiji",
-    "keisaishuuryounichi",
     listings::INDEED_WEEKLY_PERF,
     listings::AIRWORK_WEEKLY_PERF,
 ];
@@ -99,7 +110,8 @@ impl ListingMeta {
         Self {
             title,
             start: day("koukai_kaishi_nichiji"),
-            end: day("keisaishuuryounichi"),
+            created: super::deal_summary::application_day_of(None, record.value("hs_createdate"))
+                .and_then(|(d, _)| date(&d)),
             views,
         }
     }
@@ -131,21 +143,28 @@ pub(super) fn weekly_cumulative(
     weeks
 }
 
-/// 求人ひとつの要約。掲載開始が無ければ、最初の応募か最初の閲覧実績の日を起点にする。
+/// 求人の起点（2026-12-09 ユーザー決定）: 掲載開始日、空なら HubSpot に入った日。
+/// それより前に応募が来ていれば最初の応募日。どれも無ければ最初の閲覧実績の日。
+pub(super) fn listing_start(meta: &ListingMeta, days: &[NaiveDate]) -> Option<NaiveDate> {
+    let first_app = days.iter().copied().min();
+    match (meta.start.or(meta.created), first_app) {
+        (Some(s), Some(a)) => Some(s.min(a)),
+        (Some(s), None) => Some(s),
+        (None, Some(a)) => Some(a),
+        (None, None) => meta.views.iter().map(|v| v.0).min(),
+    }
+}
+
+/// 求人ひとつの要約。累計は掲載を終えた後も今日まで数える（終わった後の 0 件も平均に入れるため、
+/// 2026-12-09 ユーザー決定）。
 pub(super) fn curve(
     id: &str,
     meta: &ListingMeta,
     days: &[NaiveDate],
     today: NaiveDate,
 ) -> Option<ListingCurve> {
-    let start = meta.start.or_else(|| {
-        days.iter()
-            .copied()
-            .chain(meta.views.iter().map(|v| v.0))
-            .min()
-    })?;
-    let until = meta.end.filter(|end| *end < today).unwrap_or(today);
-    let cumulative = weekly_cumulative(start, until, days);
+    let start = listing_start(meta, days)?;
+    let cumulative = weekly_cumulative(start, today, days);
     let mut views_apps = 0u32;
     let mut views = 0u64;
     for (from, to, n) in &meta.views {
@@ -154,6 +173,7 @@ pub(super) fn curve(
     }
     Some(ListingCurve {
         id: id.to_owned(),
+        start: Some(start),
         title: meta.title.clone(),
         cumulative,
         views_apps,
@@ -346,6 +366,10 @@ pub(super) fn compute(
         _ => lines(&same),
     };
     let enough = same_lines.len() >= MIN_N;
+    let deal_expected = match target {
+        Target::Deal(id) => expected_for_deal(snapshot, &all, id, today),
+        _ => Value::Null,
+    };
     let deal_lines: Vec<Vec<f64>> = deal_lines.into_iter().map(|(_, line)| line).collect();
     json!({
         "status": "ready",
@@ -362,5 +386,171 @@ pub(super) fn compute(
             "rate": rate(&same),
         })),
         "rate_all": rate(&all),
+        "deal_expected": deal_expected,
+    })
+}
+
+/// 「ふつうの求人 1 件」が掲載開始から w 週で集める応募の累計（w = 0, 1, 2, ...）。
+/// `RELIABLE_FROM` 以降に始まった求人だけで、w 週以上たった求人の平均。求人が `EXPECT_MIN_N` に
+/// 満たない週で止める。週を進めて求人の顔ぶれが変わっても下がらないよう、前の値以上にそろえる。
+pub(super) fn listing_expectation(curves: &[&ListingCurve]) -> (Vec<f64>, usize) {
+    let from = NaiveDate::from_ymd_opt(RELIABLE_FROM.0, RELIABLE_FROM.1, RELIABLE_FROM.2);
+    let pop: Vec<&ListingCurve> = curves
+        .iter()
+        .copied()
+        .filter(|c| c.start.is_some_and(|s| Some(s) >= from))
+        .collect();
+    let mut out = vec![0.0];
+    let mut best: f64 = 0.0;
+    for week in 1..=MAX_WEEKS {
+        let values: Vec<f64> = pop
+            .iter()
+            .filter_map(|c| c.cumulative.get(week - 1).map(|n| f64::from(*n)))
+            .collect();
+        if values.len() < EXPECT_MIN_N {
+            break;
+        }
+        best = best.max(values.iter().sum::<f64>() / values.len() as f64);
+        out.push(best);
+    }
+    (out, pop.len())
+}
+
+/// 週数（小数）での値。線の間は直線でつなぎ、最後より先は最後の値。
+fn expectation_at(curve: &[f64], weeks: f64) -> f64 {
+    if weeks <= 0.0 || curve.len() < 2 {
+        return 0.0;
+    }
+    let i = weeks.floor() as usize;
+    if i >= curve.len() - 1 {
+        return curve[curve.len() - 1];
+    }
+    curve[i] + (curve[i + 1] - curve[i]) * (weeks - i as f64)
+}
+
+/// 同じ会社の納品管理の取引のうち、この案件まで間を空けずに続いている契約（古い順）。
+/// 続いている = 前の契約の満了から次の契約の開始まで `CHAIN_GAP_DAYS` 日以内。
+pub(super) fn contract_chain<'a>(
+    snapshot: &'a owner_todo::Snapshot,
+    id: &'a str,
+) -> Vec<(&'a str, NaiveDate)> {
+    let start_of = |deal: &str| {
+        snapshot
+            .deals
+            .get(deal)?
+            .record
+            .value("contract_start_date")
+            .and_then(date)
+    };
+    let end_of = |deal: &str| {
+        snapshot
+            .deals
+            .get(deal)?
+            .record
+            .value("contract_expiration_date")
+            .and_then(date)
+    };
+    let Some(own_start) = start_of(id) else {
+        return vec![];
+    };
+    let company = snapshot.companies.get(id).map(|c| c.0.as_str());
+    let mut same: Vec<(&str, NaiveDate)> = match company {
+        Some(company) => snapshot
+            .deals
+            .iter()
+            .filter(|(other, deal)| {
+                snapshot.companies.get(*other).map(|c| c.0.as_str()) == Some(company)
+                    && listings::is_delivery(deal.record.value("pipeline"))
+            })
+            .filter_map(|(other, _)| Some((other.as_str(), start_of(other)?)))
+            .filter(|(_, start)| *start <= own_start)
+            .collect(),
+        None => vec![],
+    };
+    if !same.iter().any(|(other, _)| *other == id) {
+        same.push((id, own_start));
+    }
+    same.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(b.0)));
+    let Some(at) = same.iter().position(|(other, _)| *other == id) else {
+        return vec![];
+    };
+    // この案件からさかのぼって、間が空いた所で切る。
+    let mut chain = vec![same[at]];
+    let mut next_start = own_start;
+    for &(deal, start) in same[..at].iter().rev() {
+        let Some(end) = end_of(deal) else { break };
+        if (next_start - end).num_days() > CHAIN_GAP_DAYS {
+            break;
+        }
+        chain.push((deal, start));
+        next_start = start;
+    }
+    chain.reverse();
+    chain
+}
+
+/// 案件の比べる線（2026-12-09 ユーザー決定）: 契約の更新をまたいで通しで、この案件の求人それぞれの
+/// 掲載開始からの日数に「ふつうの求人 1 件」の累計を当てはめて足す。通しの開始より前から出ていた求人は、
+/// 通しの開始より後に増える分だけを足す。`expected[k]` は通しの開始から 7×k 日目までの累計。
+fn expected_for_deal(
+    snapshot: &owner_todo::Snapshot,
+    all: &[&ListingCurve],
+    id: &str,
+    today: NaiveDate,
+) -> Value {
+    let chain = contract_chain(snapshot, id);
+    let Some(&(_, start)) = chain.first() else {
+        return Value::Null;
+    };
+    if start > today {
+        return Value::Null;
+    }
+    let mut curves: BTreeMap<&str, &ListingCurve> = BTreeMap::new();
+    for (deal, _) in &chain {
+        for c in snapshot
+            .facts
+            .get(*deal)
+            .and_then(|f| f.curves.as_ref())
+            .into_iter()
+            .flatten()
+        {
+            curves.entry(c.id.as_str()).or_insert(c);
+        }
+    }
+    if curves.is_empty()
+        || curves
+            .values()
+            .any(|c| c.start.is_none() && !c.cumulative.is_empty())
+    {
+        // 古い形の保存データ（求人の起点を持たない）。作り直しを待つ。
+        return Value::Null;
+    }
+    let (expectation, population) = listing_expectation(all);
+    if expectation.len() < 2 {
+        return Value::Null;
+    }
+    let weeks = (((today - start).num_days()) / 7) as usize;
+    let starts: Vec<NaiveDate> = curves.values().filter_map(|c| c.start).collect();
+    let expected: Vec<f64> = (0..=weeks.min(MAX_WEEKS))
+        .map(|k| {
+            let t = start + chrono::Duration::days(7 * k as i64);
+            let sum: f64 = starts
+                .iter()
+                .map(|s| {
+                    expectation_at(&expectation, (t - *s).num_days() as f64 / 7.0)
+                        - expectation_at(&expectation, (start - *s).num_days() as f64 / 7.0)
+                })
+                .sum();
+            (sum * 100.0).round() / 100.0
+        })
+        .collect();
+    json!({
+        "start": start.to_string(),
+        "deals": chain.iter().map(|(d, s)| json!({"id": d, "start": s.to_string()})).collect::<Vec<_>>(),
+        "expected": expected,
+        "listings": curves.len(),
+        "before_start": starts.iter().filter(|s| **s < start).count(),
+        "population": population,
+        "curve": expectation.iter().map(|v| (v * 1000.0).round() / 1000.0).collect::<Vec<_>>(),
     })
 }
