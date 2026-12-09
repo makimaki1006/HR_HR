@@ -40,7 +40,6 @@ pub(super) struct ListingCurve {
 pub(super) struct ListingMeta {
     pub(super) title: Option<String>,
     pub(super) start: Option<NaiveDate>,
-    pub(super) end: Option<NaiveDate>,
     /// HubSpot に求人が入った日（日本時間）。
     pub(super) created: Option<NaiveDate>,
     /// 閲覧数のある週（開始日, 終了日, 閲覧数）。
@@ -48,11 +47,10 @@ pub(super) struct ListingMeta {
 }
 
 /// 求人の読み取りで頼む項目（`todo_publications` の項目に足す）。
-pub(super) const META_PROPERTIES: [&str; 6] = [
+pub(super) const META_PROPERTIES: [&str; 5] = [
     "jobcopy_indeed_title",
     "hs_createdate",
     "koukai_kaishi_nichiji",
-    "keisaishuuryounichi",
     listings::INDEED_WEEKLY_PERF,
     listings::AIRWORK_WEEKLY_PERF,
 ];
@@ -112,7 +110,6 @@ impl ListingMeta {
         Self {
             title,
             start: day("koukai_kaishi_nichiji"),
-            end: day("keisaishuuryounichi"),
             created: super::deal_summary::application_day_of(None, record.value("hs_createdate"))
                 .and_then(|(d, _)| date(&d)),
             views,
