@@ -492,6 +492,8 @@ pub(super) async fn read_fixes(
             }))
         })
         .collect();
+    let mut rows = rows;
+    fill_urls(&access, &mut rows).await;
     let v = json!({ "made": made.trim_start_matches("修正箇所の集計").trim(), "rows": rows });
     *held = Some((Instant::now(), v.clone()));
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(v)).into_response())
@@ -500,4 +502,62 @@ pub(super) async fn read_fixes(
 fn fixes_cache() -> &'static Mutex<Option<(Instant, Value)>> {
     static C: OnceLock<Mutex<Option<(Instant, Value)>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(None))
+}
+
+/// 一覧に URL が無い HRハッカー・AirWork の行は、HubSpot の求人票の URL で補う（読めなければ空のまま）。
+async fn fill_urls(access: &Access, rows: &mut [Value]) {
+    let Some(service) = access.service.as_ref() else {
+        return;
+    };
+    let missing: Vec<String> = rows
+        .iter()
+        .filter(|r| {
+            !r["page"].as_str().unwrap_or("").starts_with("http")
+                && matches!(r["media"].as_str(), Some("HRハッカー" | "AirWork"))
+        })
+        .filter_map(|r| r["listing_id"].as_str().map(str::to_string))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let records = match service
+        .batch(
+            "0-420",
+            &missing,
+            &["url_hrhakkaa", "id_hrhakkaa", "url_airwork"],
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("修正箇所の一覧: HubSpot から URL を読めなかった ({})", e.1);
+            return;
+        }
+    };
+    let url_of: HashMap<String, String> = records
+        .iter()
+        .filter_map(|r| {
+            let get = |k: &str| r.properties.get(k).cloned().flatten().unwrap_or_default();
+            let url = [get("url_hrhakkaa"), get("url_airwork")]
+                .into_iter()
+                .find(|u| u.starts_with("http"))
+                .or_else(|| {
+                    let id = get("id_hrhakkaa");
+                    (!id.is_empty()).then(|| {
+                        format!("https://hr-hacker.com/f-a-c-rikurozi/job-offers/show/{id}")
+                    })
+                })?;
+            Some((r.id.clone(), url))
+        })
+        .collect();
+    for r in rows.iter_mut() {
+        if r["page"].as_str().unwrap_or("").starts_with("http") {
+            continue;
+        }
+        if let Some(u) = r["listing_id"].as_str().and_then(|id| url_of.get(id)) {
+            r["page"] = json!(u);
+        }
+    }
 }

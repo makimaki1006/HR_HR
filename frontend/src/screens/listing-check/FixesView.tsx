@@ -266,7 +266,7 @@ export function FixesView() {
                 <th scope="col">会社・事業所</th>
                 <th scope="col">直すところ</th>
                 <th scope="col">対応</th>
-                <th scope="col">開く</th>
+                <th scope="col">求人のURL</th>
               </tr>
             </thead>
             <tbody>
@@ -318,11 +318,15 @@ export function FixesView() {
                       </span>
                     )}
                   </td>
-                  <td className="lc-links">
-                    {r.page.startsWith("http") && (
+                  <td className="fx-url">
+                    {r.page.startsWith("http") ? (
                       <a href={r.page} target="_blank" rel="noreferrer">
-                        求人ページ
+                        {r.page}
                       </a>
+                    ) : (
+                      <span className="fx-url-none">
+                        URL が登録されていない
+                      </span>
                     )}
                   </td>
                 </tr>

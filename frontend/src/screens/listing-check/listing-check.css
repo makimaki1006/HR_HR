@@ -341,3 +341,6 @@
 .fx-row-done { background: #e6efe1; }
 .fx-row-fine { color: #888; }
 .fx-table .lc-tag { display: inline-block; margin-right: 8px; }
+.fx-url { width: 210px; font-size: 11px; word-break: break-all; }
+.fx-url a { color: #2b5a7a; }
+.fx-url-none { color: #999; }
