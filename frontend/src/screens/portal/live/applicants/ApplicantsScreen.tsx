@@ -269,8 +269,9 @@ export function ApplicantsScreen({ me, onSignedOut, onLogout }: { me: PortalMe; 
     setCheckProblem(false);
     setLoad({ sheet: id, state: 'gone' });
     setGoneSheet((prev) => ({ id, label: sheetsRef.current?.find((s) => s.id === id)?.label ?? prev?.label ?? 'シート' }));
-    window.history.replaceState(null, '', urlFor(PATH, id, null, 'dashboard'));
-    setUrl({ sheet: id, row: null, tab: 'dashboard' });
+    // 見られなくなったことは一覧の側で知らせる
+    window.history.replaceState(null, '', urlFor(PATH, id, null));
+    setUrl({ sheet: id, row: null, tab: 'list' });
     setListKey((k) => k + 1);
   }, []);
 
@@ -357,17 +358,11 @@ export function ApplicantsScreen({ me, onSignedOut, onLogout }: { me: PortalMe; 
   if (listProblem) body = <Notice tone="warn">{listProblem}</Notice>;
   else if (!sheets) body = <p className="py-12 text-center text-[13px] text-pt-muted">読み込んでいます…</p>;
   else if (sheets.length === 0) body = <Notice tone="info" title="見られるシートがまだありません">準備ができたら、弊社の担当者からご案内します。</Notice>;
+  else if (url.tab === 'dashboard') body = <DashboardView sheets={sheets} onSignedOut={onSignedOut} onShowList={() => { go(sheetId, null, true, 'list'); }} />;
   else if (load.state === 'loading') body = <p className="py-12 text-center text-[13px] text-pt-muted">応募者を読み込んでいます…</p>;
   else if (load.state === 'gone') body = <Notice tone="warn" title="このシートは見られなくなりました" action={sheetId ? <Button size="sm" onClick={() => { setLoad({ sheet: sheetId, state: 'loading' }); setGoneSheet(null); reload(sheetId, false); }}>読み直す</Button> : undefined}>表示していた応募者の内容は消しました。続けてご覧になるときは、弊社の担当者にご連絡ください。</Notice>;
   else if (load.state === 'failed') body = <Notice tone="warn" action={sheetId ? <Button size="sm" onClick={() => { setLoad({ sheet: sheetId, state: 'loading' }); reload(sheetId, false); }}>読み直す</Button> : undefined}>{load.message}</Notice>;
-  else if (data && layout && url.tab === 'dashboard') {
-    body = (
-      <>
-        <div className="mb-3 flex justify-end"><SyncLine data={data} problem={checkProblem} onReload={() => { if (sheetId) reload(sheetId, true); }} /></div>
-        <DashboardView data={data} onShowList={() => { go(sheetId, null, true, 'list'); }} />
-      </>
-    );
-  } else if (data && layout) {
+  else if (data && layout) {
     body = (
       <>
         <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2">
@@ -402,7 +397,7 @@ export function ApplicantsScreen({ me, onSignedOut, onLogout }: { me: PortalMe; 
             <span className="flex size-6 items-center justify-center rounded bg-pt-brand text-white"><IconSheet size={13} /></span>
             <span className="hidden sm:inline">応募者の管理</span>
           </span>
-          {sheets && <div className="flex min-w-0 flex-1 items-center"><SheetSwitch sheets={sheets} current={sheetId} onSelect={(id) => { go(id, null, false); setQuery(''); setGoneSheet(null); }} /></div>}
+          {sheets && url.tab === 'list' && <div className="flex min-w-0 flex-1 items-center"><SheetSwitch sheets={sheets} current={sheetId} onSelect={(id) => { go(id, null, false); setQuery(''); setGoneSheet(null); }} /></div>}
           <span className="ml-auto hidden max-w-[240px] truncate text-xs text-pt-muted md:inline" title={me.email}>{me.email}</span>
           <IconButton label="ログアウト" onClick={onLogout} className="ml-auto md:ml-0"><IconLogout size={16} /></IconButton>
         </div>

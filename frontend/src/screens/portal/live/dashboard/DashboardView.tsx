@@ -1,9 +1,12 @@
 // 採用のダッシュボード（ログイン後の最初の画面）。表示中のシートの応募者から、期間ごとの人数と進み具合を出す。
 // 数え方は model.ts。応募者の名前・連絡先は出さない（人数だけ）。
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import type { PortalSheet } from '../../../../generated/PortalSheet';
 import type { PortalSheetRows } from '../../../../generated/PortalSheetRows';
-import { cx } from '../../ui/kit';
-import { breakdown, current, CURRENT_DAYS, funnel, monthly, pct, PERIODS, rangeOf, readPeople, todayNum, type Breakdown, type Funnel, type PeriodKey } from './model';
+import { IconChevronDown } from '../../ui/icons';
+import { Button, cx, formatTime, Notice } from '../../ui/kit';
+import { call, NETWORK } from '../api';
+import { breakdown, current, CURRENT_DAYS, funnel, monthly, pct, PERIODS, rangeOf, readAll, todayNum, type Breakdown, type Funnel, type PeriodKey } from './model';
 
 const STEPS: { key: keyof Funnel; label: string; from?: keyof Funnel; fromLabel?: string }[] = [
   { key: 'applied', label: '応募' },
@@ -137,28 +140,69 @@ function NowTile({ label, value, note }: { label: string; value: number; note: s
   );
 }
 
-export function DashboardView({ data, onShowList }: { data: PortalSheetRows; onShowList: () => void }) {
+/** シートごとの読み込みの結果 */
+type SheetLoad = { sheet: PortalSheet; state: 'loading' } | { sheet: PortalSheet; state: 'ready'; data: PortalSheetRows } | { sheet: PortalSheet; state: 'failed'; message: string };
+
+/**
+ * 顧客のシートを全部読む（ダッシュボードはまとめて数える）。1 枚が読めなくても、読めた分で数える。
+ * 401 はログアウト扱い。読み直しは key を変えて呼ぶ。
+ */
+function useAllSheets(sheets: PortalSheet[], key: number, onSignedOut: () => void): SheetLoad[] {
+  // シートの番号ごとの結果。読み直しの間は前の結果を残し、届いたものから入れ替える
+  const [got, setGot] = useState<Record<string, SheetLoad>>({});
+  useEffect(() => {
+    let live = true;
+    for (const sheet of sheets) {
+      void call<PortalSheetRows>('GET', `/api/portal/sheets/${encodeURIComponent(sheet.id)}/rows`).then((r) => {
+        if (!live) return;
+        if (!r.ok && r.status === 401) { onSignedOut(); return; }
+        const next: SheetLoad = r.ok
+          ? { sheet, state: 'ready', data: r.data }
+          : { sheet, state: 'failed', message: r.error === NETWORK ? '通信できませんでした' : r.message || '読めませんでした' };
+        setGot((prev) => ({ ...prev, [sheet.id]: next }));
+      });
+    }
+    return () => { live = false; };
+  }, [sheets, key, onSignedOut]);
+  return useMemo(() => sheets.map((sheet) => got[sheet.id] ?? { sheet, state: 'loading' }), [sheets, got]);
+}
+
+export function DashboardView({ sheets, onShowList, onSignedOut }: { sheets: PortalSheet[]; onShowList: () => void; onSignedOut: () => void }) {
   const today = useMemo(() => todayNum(), []);
   const [period, setPeriod] = useState<PeriodKey>('3_months');
-  const { people, cols } = useMemo(() => readPeople(data, today), [data, today]);
-  const hasDate = cols.received !== undefined;
+  const [only, setOnly] = useState<string>('');
+  const [reloadKey, setReloadKey] = useState(0);
+  const loads = useAllSheets(sheets, reloadKey, onSignedOut);
+  const ready = useMemo(() => loads.flatMap((l) => (l.state === 'ready' ? [l.data] : [])), [loads]);
+  const failed = loads.filter((l) => l.state === 'failed');
+  const loading = loads.some((l) => l.state === 'loading');
+  const target = useMemo(() => (only === '' ? ready : ready.filter((d) => d.sheet.id === only)), [ready, only]);
+  const { people, found } = useMemo(() => readAll(target, today), [target, today]);
+  const hasDate = found.received;
   const key: PeriodKey = hasDate ? period : 'all';
   const { cur, prev } = rangeOf(key, today);
   const f = funnel(people, cur);
   const pf = prev ? funnel(people, prev) : null;
   const now = current(people, today);
   const months = hasDate ? monthly(people, today) : [];
-  const media = cols.media !== undefined ? breakdown(people, cur, 'media') : [];
-  const jobs = cols.job !== undefined ? breakdown(people, cur, 'job') : [];
-  const unread = cols.status === undefined ? 0 : people.filter((p) => p.status !== '' && p.stage === null).length;
+  const media = found.media ? breakdown(people, cur, 'media') : [];
+  const jobs = found.job ? breakdown(people, cur, 'job') : [];
+  const unread = found.status ? people.filter((p) => p.status !== '' && p.stage === null).length : 0;
   const noDate = hasDate ? people.filter((p) => p.received === null).length : 0;
+  const readAt = ready.map((d) => d.read_at).sort()[0];
 
-  if (data.applicants.length === 0) {
-    return <p className="rounded-lg border border-pt-line bg-pt-surface px-4 py-12 text-center text-[13px] text-pt-muted">まだ応募者はいません。応募が入ると、ここに人数と進み具合が出ます。</p>;
+  if (loading && ready.length === 0) return <p className="py-12 text-center text-[13px] text-pt-muted">応募者を読み込んでいます…</p>;
+  if (ready.length === 0) {
+    return <Notice tone="warn" action={<Button size="sm" onClick={() => { setReloadKey((k) => k + 1); }}>読み直す</Button>}>シートを読めませんでした。少し待ってからもう一度お試しください。</Notice>;
   }
 
   return (
     <div className="flex flex-col gap-4">
+      {failed.length > 0 && (
+        <Notice tone="warn" action={<Button size="sm" variant="ghost" onClick={() => { setReloadKey((k) => k + 1); }}>読み直す</Button>}>
+          {failed.map((l) => `「${l.sheet.label}」`).join('')}を読めなかったため、ほかのシートだけで数えています。
+        </Notice>
+      )}
       <div className="flex flex-wrap items-center gap-2">
         <div className="inline-flex flex-wrap gap-0.5 rounded-md bg-pt-sunken p-0.5" role="tablist" aria-label="期間">
           {PERIODS.map((p) => (
@@ -175,9 +219,46 @@ export function DashboardView({ data, onShowList }: { data: PortalSheetRows; onS
             </button>
           ))}
         </div>
-        <span className="text-xs text-pt-faint">応募日で数えています</span>
+        {sheets.length > 1 && (
+          <label className="relative flex h-9 items-center">
+            <span className="sr-only">数えるシート</span>
+            <select value={only} onChange={(e) => { setOnly(e.target.value); }} className="h-9 appearance-none rounded-md border border-pt-line-strong bg-pt-surface pr-8 pl-3 text-[13px] text-pt-ink">
+              <option value="">すべてのシート（{sheets.length} 枚）</option>
+              {sheets.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
+            </select>
+            <IconChevronDown size={14} className="pointer-events-none absolute right-2.5 text-pt-faint" />
+          </label>
+        )}
+        <span className="text-xs text-pt-faint">応募日で数えています{readAt ? `・${formatTime(readAt)} 時点` : ''}</span>
       </div>
 
+      {people.length === 0 ? (
+        <p className="rounded-lg border border-pt-line bg-pt-surface px-4 py-12 text-center text-[13px] text-pt-muted">まだ応募者はいません。応募が入ると、ここに人数と進み具合が出ます。</p>
+      ) : (
+        <Body f={f} pf={pf} now={now} months={months} media={media} jobs={jobs} onShowList={onShowList} />
+      )}
+
+      <details className="text-xs text-pt-muted">
+        <summary className="cursor-pointer">数え方</summary>
+        <ul className="mt-2 list-disc space-y-0.5 pl-5">
+          <li>{sheets.length > 1 ? 'すべてのシートの応募者をまとめて' : 'このシートの応募者を'}、応募日の期間で数えています。弊社がお繋ぎした方だけが載るため、媒体の管理画面の応募数とは合わないことがあります。</li>
+          <li>面接設定・面接実施・内定・採用は、その段階まで進んだ方の人数です（途中で辞退・不採用になった方も、進んだところまで数えます）。</li>
+          <li>状況の欄の書き方から段階を読み取ります。面接日が入っていて今日より前なら面接実施、入社日が入っていれば採用として数えます。</li>
+          <li>「前の期間」は同じ長さのひとつ前の期間です（今月は先月の同じ日まで）。</li>
+          {!hasDate && <li>応募日の列が見つからないため、期間で絞れません。すべての応募者で数えています。</li>}
+          {noDate > 0 && <li>応募日が読み取れない方が {noDate} 人います。期間で絞ったときは数えていません。</li>}
+          {unread > 0 && <li>状況の書き方を読み取れなかった方が {unread} 人います。応募として数え、段階には入れていません。</li>}
+        </ul>
+      </details>
+    </div>
+  );
+}
+
+function Body({ f, pf, now, months, media, jobs, onShowList }: {
+  f: Funnel; pf: Funnel | null; now: ReturnType<typeof current>; months: ReturnType<typeof monthly>; media: Breakdown[]; jobs: Breakdown[]; onShowList: () => void;
+}) {
+  return (
+    <>
       <Kpis cur={f} prev={pf} />
 
       <div className="grid gap-4 lg:grid-cols-2">
@@ -208,19 +289,6 @@ export function DashboardView({ data, onShowList }: { data: PortalSheetRows; onS
           {jobs.length > 0 && <Card title="職種別"><BreakdownTable rows={jobs} /></Card>}
         </div>
       )}
-
-      <details className="text-xs text-pt-muted">
-        <summary className="cursor-pointer">数え方</summary>
-        <ul className="mt-2 list-disc space-y-0.5 pl-5">
-          <li>このシートに載っている応募者を、応募日の期間で数えています。弊社がお繋ぎした方だけが載るため、媒体の管理画面の応募数とは合わないことがあります。</li>
-          <li>面接設定・面接実施・内定・採用は、その段階まで進んだ方の人数です（途中で辞退・不採用になった方も、進んだところまで数えます）。</li>
-          <li>状況の欄の書き方から段階を読み取ります。面接日が入っていて今日より前なら面接実施、入社日が入っていれば採用として数えます。</li>
-          <li>「前の期間」は同じ長さのひとつ前の期間です（今月は先月の同じ日まで）。</li>
-          {!hasDate && <li>応募日の列が見つからないため、期間で絞れません。すべての応募者で数えています。</li>}
-          {noDate > 0 && <li>応募日が読み取れない方が {noDate} 人います。期間で絞ったときは数えていません。</li>}
-          {unread > 0 && <li>状況の書き方を読み取れなかった方が {unread} 人います。応募として数え、段階には入れていません。</li>}
-        </ul>
-      </details>
-    </div>
+    </>
   );
 }

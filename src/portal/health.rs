@@ -5,15 +5,15 @@
 //!
 //! 材料:
 //! - ログイン: 社内用シートの「ログイン」の表 (セッションの開始時刻)。保存先に全件ある
-//! - 応募者の一覧を開いた記録 (`view`、1 人・1 シートにつき 30 分に 1 件): プロセス内に残る直近 500 件だけ。
-//!   再起動すると数え直しになるので、点数への重みを小さくしている
+//! - 応募者の一覧を開いた回数: 社内用シートの「利用の記録」の表 (アカウント・日ごと。同じ人・同じシートは 30 分に 1 回まで数える)。
+//!   再起動しても残る
 use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Duration, FixedOffset, NaiveDate, Utc};
 use serde::Serialize;
 use ts_rs::TS;
 
-use super::store::{Account, AccountStatus, Customer, CustomerStage, LogEntry, Session};
+use super::store::{Account, AccountStatus, Customer, CustomerStage, Session, UsageDay};
 
 /// 点数の決まり (仮)。
 pub struct Rules {
@@ -65,7 +65,7 @@ pub struct PortalCustomerHealth {
     pub logins: u32,
     /// 期間内にログインした人数
     pub active_users: u32,
-    /// 期間内に応募者の一覧を開いた回数 (プロセス内に残る記録だけ)
+    /// 期間内に応募者の一覧を開いた回数 (同じ人・同じシートは 30 分に 1 回まで)
     pub views: u32,
     /// 点が下がった理由 (平易な文)
     pub reasons: Vec<String>,
@@ -88,7 +88,7 @@ pub fn compute(
     customers: &[Customer],
     accounts: &[Account],
     sessions: &[Session],
-    logs: &[LogEntry],
+    usage: &[UsageDay],
     now: DateTime<Utc>,
 ) -> Vec<PortalCustomerHealth> {
     let since = now - Duration::days(RULES.window_days);
@@ -119,10 +119,17 @@ pub fn compute(
                 days.insert(jst_day(s.created_at));
                 users.insert(a.id.as_str());
             }
-            let views = logs
+            let since_day = jst_day(since).format("%Y-%m-%d").to_string();
+            let views = usage
                 .iter()
-                .filter(|e| e.kind == "view" && e.customer_id == c.id && e.at >= since)
-                .count() as u32;
+                .filter(|u| {
+                    u.day >= since_day
+                        && owner
+                            .get(u.account_id.as_str())
+                            .is_some_and(|a| a.customer_id == c.id)
+                })
+                .map(|u| u.views)
+                .sum::<u32>();
             let last = mine
                 .iter()
                 .filter_map(|a| a.last_login_at)

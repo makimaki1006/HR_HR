@@ -1450,7 +1450,7 @@ async fn health(
         &store.customers(),
         &store.accounts(),
         &store.sessions(),
-        &store.recent_logs(super::store::RECENT_LOGS),
+        &store.usage(),
         now,
     );
     Json(super::health::PortalHealthList {

@@ -116,6 +116,8 @@ const CLOSED = new Set<Stage>(['hired', 'rejected', 'doc_rejected', 'interview_r
 // ---- 1 人ごとの読み取り ----
 
 export interface Person {
+  /** どのシートの人か（登録の番号） */
+  sheet: string;
   row: number;
   received: number | null;
   status: string;
@@ -145,7 +147,7 @@ export function readPeople(data: PortalSheetRows, today: number): { people: Pers
     if (interview !== null) reach = Math.max(reach, interview <= today && stage !== 'interview_declined' ? 3 : 2);
     if (join !== null && !out) reach = 5;
     return {
-      row: a.row, received, status, stage, reach,
+      sheet: data.sheet.id, row: a.row, received, status, stage, reach,
       closed: (stage !== null && CLOSED.has(stage)) || reach === 5,
       interview, join, media: cell(a.cells, 'media'), job: cell(a.cells, 'job'),
     };
@@ -259,3 +261,26 @@ export function current(people: Person[], today: number): Now {
 
 /** 割合（分母 0 は null） */
 export const pct = (num: number, den: number): number | null => (den === 0 ? null : Math.round((num / den) * 1000) / 10);
+
+/** 列の見つかり方（どれか 1 枚でも見つかれば、その数え方を使う） */
+export interface Found {
+  received: boolean;
+  status: boolean;
+  media: boolean;
+  job: boolean;
+}
+
+/** 複数のシートをまとめて読む。シートごとに見出しが違ってよい */
+export function readAll(list: PortalSheetRows[], today: number): { people: Person[]; found: Found } {
+  const people: Person[] = [];
+  const found: Found = { received: false, status: false, media: false, job: false };
+  for (const data of list) {
+    const r = readPeople(data, today);
+    people.push(...r.people);
+    found.received ||= r.cols.received !== undefined;
+    found.status ||= r.cols.status !== undefined;
+    found.media ||= r.cols.media !== undefined;
+    found.job ||= r.cols.job !== undefined;
+  }
+  return { people, found };
+}
