@@ -22,6 +22,17 @@ interface FixRow {
   state: State;
   at: string;
   by: string;
+  /** 顧客とのやり取りから作った直し方（毎朝 9 時以降。まだ作っていない・指摘の内容が変わったときは null）。 */
+  hint: FixHint | null;
+}
+interface FixHint {
+  confidence: string;
+  how: string;
+  value: string;
+  basis: string[];
+  related: { date: string; kind: string; line: string }[];
+  made: string;
+  has_deal: boolean;
 }
 interface FixesResponse {
   made: string;
@@ -296,6 +307,7 @@ export function FixesView() {
                       {r.status}
                       {r.first_seen !== "" && <>・{r.first_seen} から</>}
                     </div>
+                    {r.hint !== null && <HintBlock hint={r.hint} />}
                   </td>
                   <td className="fx-state">
                     {(["直した", "問題ない"] as const).map((s) => (
@@ -335,6 +347,70 @@ export function FixesView() {
           </table>
         </section>
       ))}
+    </div>
+  );
+}
+
+const CONFIDENCE_CLASS: Record<string, string> = {
+  確定: "fx-conf-sure",
+  かもしれない: "fx-conf-maybe",
+  一応情報はあった: "fx-conf-some",
+  全くない: "fx-conf-none",
+};
+
+/** やり取りから: 確度・正しい値・直し方・根拠は常に出し、関係するやり取りの一覧は畳む。 */
+function HintBlock({ hint }: { hint: FixHint }) {
+  if (!hint.has_deal)
+    return (
+      <div className="fx-hint fx-hint-empty">
+        求人票が取引につながっていないため、やり取りをたどれません
+      </div>
+    );
+  const related = Array.isArray(hint.related) ? hint.related : [];
+  if (hint.how === "" && hint.value === "" && related.length === 0)
+    return (
+      <div className="fx-hint fx-hint-empty">
+        この指摘に関係するやり取りは見つかりませんでした
+      </div>
+    );
+  return (
+    <div className="fx-hint">
+      <div className="fx-hint-head">
+        やり取りから
+        {hint.confidence !== "" && (
+          <span
+            className={`fx-conf ${CONFIDENCE_CLASS[hint.confidence] ?? "fx-conf-none"}`}
+          >
+            {hint.confidence}
+          </span>
+        )}
+      </div>
+      {hint.value !== "" && (
+        <div className="fx-hint-value">正しい値: {hint.value}</div>
+      )}
+      {hint.how !== "" && <p className="fx-hint-how">{hint.how}</p>}
+      {hint.basis.length > 0 && (
+        <ul className="fx-hint-basis">
+          {hint.basis.map((b) => (
+            <li key={b}>{b}</li>
+          ))}
+        </ul>
+      )}
+      {related.length > 0 && (
+        <details className="fx-hint-related">
+          <summary>関係するやり取り {related.length} 件</summary>
+          <ul>
+            {related.map((x) => (
+              <li key={`${x.date}|${x.kind}|${x.line}`}>
+                <span className="fx-hint-date">
+                  {x.date} {x.kind}
+                </span>
+                {x.line}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
     </div>
   );
 }

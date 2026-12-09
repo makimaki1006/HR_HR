@@ -42,6 +42,7 @@ mod hrh_copy;
 mod indeed_title;
 mod listing_cache;
 pub mod listing_checks;
+mod listing_fix_hints;
 pub mod listing_fix_list;
 mod listing_flags;
 pub mod listing_patrol;
@@ -2174,6 +2175,7 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
     if let (Some(service), Some(_)) = (&service, state) {
         listing_patrol::start_worker(service);
         bruru_patrol::start_worker();
+        listing_fix_hints::start_worker(service);
     }
     if let Some(service) = &service {
         let service = service.clone();
