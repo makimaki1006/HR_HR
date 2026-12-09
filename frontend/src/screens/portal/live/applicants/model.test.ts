@@ -41,10 +41,12 @@ it('電話とメールのリンクは形が合うときだけ作る', () => {
 });
 
 it('URL のシートと行を読み書きする', () => {
-  expect(readUrl('?sheet=s1&row=3')).toEqual({ sheet: 's1', row: 3 });
-  expect(readUrl('?row=-1')).toEqual({ sheet: null, row: null });
+  expect(readUrl('?sheet=s1&row=3')).toEqual({ sheet: 's1', row: 3, tab: 'list' });
+  expect(readUrl('?row=-1')).toEqual({ sheet: null, row: null, tab: 'dashboard' });
+  expect(readUrl('?tab=list')).toEqual({ sheet: null, row: null, tab: 'list' });
   expect(urlFor('/portal', 's1', 3)).toBe('/portal?sheet=s1&row=3');
-  expect(urlFor('/portal', null, null)).toBe('/portal');
+  expect(urlFor('/portal', null, null, 'dashboard')).toBe('/portal');
+  expect(urlFor('/portal', 's1', null)).toBe('/portal?sheet=s1&tab=list');
 });
 
 it('見られなくなったかは 404 と 503 sheet_unavailable だけ', () => {

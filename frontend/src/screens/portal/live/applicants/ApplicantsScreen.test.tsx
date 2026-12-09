@@ -31,7 +31,8 @@ function reply(path: string, status: number, body: unknown) {
 beforeEach(() => {
   replies = {};
   calls = [];
-  window.history.replaceState(null, '', '/portal');
+  // 一覧の動きを確かめる (最初の画面はダッシュボード)
+  window.history.replaceState(null, '', '/portal?tab=list');
   Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
   vi.stubGlobal('fetch', vi.fn((input: string) => {
     calls.push(input);

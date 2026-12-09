@@ -10,7 +10,8 @@ import type { PortalSheetVersion } from '../../../../generated/PortalSheetVersio
 import { IconChevronDown, IconChevronRight, IconLogout, IconMail, IconPhone, IconSearch, IconSheet, IconX } from '../../ui/icons';
 import { Badge, Button, cx, formatTime, IconButton, Notice } from '../../ui/kit';
 import { call, NETWORK } from '../api';
-import { DETAIL_GROUPS, GROUP_TITLE, groupOf, isGone, listLayout, mailHref, matches, newestFirst, readUrl, statusTone, telHref, urlFor, type ListLayout } from './model';
+import { DashboardView } from '../dashboard/DashboardView';
+import { DETAIL_GROUPS, GROUP_TITLE, groupOf, isGone, listLayout, mailHref, matches, newestFirst, readUrl, statusTone, telHref, urlFor, type ListLayout, type Tab } from './model';
 
 const CHECK_EVERY_MS = 30_000;
 const PATH = '/portal';
@@ -268,8 +269,8 @@ export function ApplicantsScreen({ me, onSignedOut, onLogout }: { me: PortalMe; 
     setCheckProblem(false);
     setLoad({ sheet: id, state: 'gone' });
     setGoneSheet((prev) => ({ id, label: sheetsRef.current?.find((s) => s.id === id)?.label ?? prev?.label ?? 'シート' }));
-    window.history.replaceState(null, '', urlFor(PATH, id, null));
-    setUrl({ sheet: id, row: null });
+    window.history.replaceState(null, '', urlFor(PATH, id, null, 'dashboard'));
+    setUrl({ sheet: id, row: null, tab: 'dashboard' });
     setListKey((k) => k + 1);
   }, []);
 
@@ -330,11 +331,11 @@ export function ApplicantsScreen({ me, onSignedOut, onLogout }: { me: PortalMe; 
     return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', onVisible); };
   }, [sheetId, reload, onSignedOut, markGone]);
 
-  const go = (sheet: string | null, row: number | null, push: boolean) => {
-    const next = urlFor(PATH, sheet, row);
+  const go = (sheet: string | null, row: number | null, push: boolean, tab: Tab = url.tab) => {
+    const next = urlFor(PATH, sheet, row, tab);
     if (push) window.history.pushState(null, '', next);
     else window.history.replaceState(null, '', next);
-    setUrl({ sheet, row });
+    setUrl({ sheet, row, tab: row !== null ? 'list' : tab });
   };
 
   const load: Load = rawLoad.sheet === sheetId ? rawLoad : { sheet: sheetId, state: 'loading' };
@@ -345,11 +346,11 @@ export function ApplicantsScreen({ me, onSignedOut, onLogout }: { me: PortalMe; 
   const closeDetail = useCallback(() => {
     // 詳細を開いたときに履歴を 1 つ積んでいるので、戻るで閉じる (直接開いた URL なら置き換える)
     if (window.history.state === 'portal-detail') window.history.back();
-    else { window.history.replaceState(null, '', urlFor(PATH, sheetId, null)); setUrl({ sheet: sheetId, row: null }); }
+    else { window.history.replaceState(null, '', urlFor(PATH, sheetId, null)); setUrl({ sheet: sheetId, row: null, tab: 'list' }); }
   }, [sheetId]);
   const openRow = (row: number) => {
     window.history.pushState('portal-detail', '', urlFor(PATH, sheetId, row));
-    setUrl({ sheet: sheetId, row });
+    setUrl({ sheet: sheetId, row, tab: 'list' });
   };
 
   let body: ReactNode;
@@ -359,7 +360,14 @@ export function ApplicantsScreen({ me, onSignedOut, onLogout }: { me: PortalMe; 
   else if (load.state === 'loading') body = <p className="py-12 text-center text-[13px] text-pt-muted">応募者を読み込んでいます…</p>;
   else if (load.state === 'gone') body = <Notice tone="warn" title="このシートは見られなくなりました" action={sheetId ? <Button size="sm" onClick={() => { setLoad({ sheet: sheetId, state: 'loading' }); setGoneSheet(null); reload(sheetId, false); }}>読み直す</Button> : undefined}>表示していた応募者の内容は消しました。続けてご覧になるときは、弊社の担当者にご連絡ください。</Notice>;
   else if (load.state === 'failed') body = <Notice tone="warn" action={sheetId ? <Button size="sm" onClick={() => { setLoad({ sheet: sheetId, state: 'loading' }); reload(sheetId, false); }}>読み直す</Button> : undefined}>{load.message}</Notice>;
-  else if (data && layout) {
+  else if (data && layout && url.tab === 'dashboard') {
+    body = (
+      <>
+        <div className="mb-3 flex justify-end"><SyncLine data={data} problem={checkProblem} onReload={() => { if (sheetId) reload(sheetId, true); }} /></div>
+        <DashboardView data={data} onShowList={() => { go(sheetId, null, true, 'list'); }} />
+      </>
+    );
+  } else if (data && layout) {
     body = (
       <>
         <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2">
@@ -400,6 +408,21 @@ export function ApplicantsScreen({ me, onSignedOut, onLogout }: { me: PortalMe; 
         </div>
       </header>
       <main className="mx-auto max-w-[1280px] px-4 py-4 lg:py-5">
+        {sheets && sheets.length > 0 && (
+          <nav className="mb-4 flex gap-5 border-b border-pt-line" aria-label="画面">
+            {([['dashboard', 'ダッシュボード'], ['list', '応募者の一覧']] as const).map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                aria-current={url.tab === k ? 'page' : undefined}
+                onClick={() => { if (url.tab !== k) go(sheetId, null, true, k); }}
+                className={cx('-mb-px h-10 border-b-2 px-0.5 text-[14px]', url.tab === k ? 'border-pt-primary font-semibold text-pt-ink' : 'border-transparent text-pt-muted hover:text-pt-ink')}
+              >
+                {label}
+              </button>
+            ))}
+          </nav>
+        )}
         {goneSheet && goneSheet.id !== sheetId && (
           <div className="mb-3"><Notice tone="warn" action={<Button size="sm" variant="ghost" onClick={() => { setGoneSheet(null); }}>閉じる</Button>}>「{goneSheet.label}」は見られなくなりました。続けてご覧になるときは、弊社の担当者にご連絡ください。</Notice></div>
         )}

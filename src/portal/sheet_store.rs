@@ -1379,6 +1379,9 @@ impl PortalStore for SheetStore {
         }
         self.notify.notify_one();
     }
+    fn sessions(&self) -> Vec<Session> {
+        self.lock().t.sessions.values().cloned().collect()
+    }
     fn recent_logs(&self, limit: usize) -> Vec<LogEntry> {
         self.lock().t.recent_logs(limit)
     }

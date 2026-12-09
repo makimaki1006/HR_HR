@@ -370,6 +370,10 @@ pub trait PortalStore: Send + Sync {
     fn session(&self, token_hash: &str) -> Option<Session>;
     fn end_session(&self, token_hash: &str, now: DateTime<Utc>);
     fn end_sessions(&self, account_id: &str, now: DateTime<Utc>);
+    /// ログインの記録 (ヘルススコアで数える)。並びは決めない
+    fn sessions(&self) -> Vec<Session> {
+        Vec::new()
+    }
 
     fn customers(&self) -> Vec<Customer>;
     fn customer(&self, id: &str) -> Option<Customer>;
@@ -775,6 +779,9 @@ impl PortalStore for MemoryStore {
 
     fn append_log(&self, entry: LogEntry) {
         self.lock().push_log(entry);
+    }
+    fn sessions(&self) -> Vec<Session> {
+        self.lock().sessions.values().cloned().collect()
     }
     fn recent_logs(&self, limit: usize) -> Vec<LogEntry> {
         self.lock().recent_logs(limit)
