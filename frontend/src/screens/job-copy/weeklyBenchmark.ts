@@ -25,6 +25,23 @@ export interface WeeklyBenchmark {
   /** 同じ職種（求人の職種から自動で決めた区分）。職種が分からなければ null。 */
   title: { name: string; listings: number; enough: boolean; line: BenchPoint[] | null; rate: BenchRate } | null;
   rate_all: BenchRate;
+  /**
+   * 案件の比べる線（2026-12-09 決定）: 契約の更新をまたいで通しで、この案件の求人それぞれの掲載開始からの日数に
+   * 「ふつうの求人 1 件」の累計を当てはめて足したもの。expected[k] は通しの開始から 7×k 日目までの累計。
+   * 案件で見ていない・出せないときは null（古いサーバーの応答には無い）。
+   */
+  deal_expected?: DealExpected | null;
+}
+export interface DealExpected {
+  /** 通しの開始日（最初の契約の開始日）。 */
+  start: string;
+  deals: { id: string; start: string }[];
+  expected: number[];
+  listings: number;
+  before_start: number;
+  /** 「ふつうの求人 1 件」の線を作った求人の数と、その線（掲載から w 週の累計）。 */
+  population: number;
+  curve: number[];
 }
 export type BenchmarkState = { status: 'loading' } | { status: 'preparing' } | { status: 'failed' } | { status: 'off' } | { status: 'ready'; data: WeeklyBenchmark };
 
@@ -63,6 +80,8 @@ export interface BenchLines {
   same: (number | null)[] | null;
   /** 同じ職種の線を出していない理由（線を出しているときは null）。 */
   sameNote: string | null;
+  /** all が「この案件の求人がふつうに応募を集めた場合」の線のとき true（無ければ平均の線）。 */
+  expected?: boolean;
 }
 
 /** グラフの週にそろえる。線の終わりに値を添えるため、後ろの空きは詰める。 */
@@ -71,6 +90,16 @@ const align = (points: readonly BenchPoint[], length: number, scale: number): (n
   while (out.length > 0 && out.at(-1) === null) out.pop();
   return out;
 };
+
+/**
+ * 案件の比べる線を、グラフの週にそろえる。グラフの i 番目の点は通しの開始から 7×(i+1) 日目までの累計なので、
+ * expected の i+1 番目を使う。scale は 1 件あたりで見るときの割る数。
+ */
+export function expectedLines(expected: DealExpected, length: number, divide: number): BenchLines {
+  const all = Array.from({ length }, (_, index) => { const value = expected.expected[index + 1]; return value === undefined ? null : Math.round(value / divide * 100) / 100; });
+  while (all.length > 0 && all.at(-1) === null) all.pop();
+  return { all, same: null, sameNote: null, expected: true };
+}
 
 /**
  * 比べる線を、グラフの週（先頭が起点の週）にそろえる。
