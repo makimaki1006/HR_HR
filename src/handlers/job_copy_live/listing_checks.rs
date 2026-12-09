@@ -463,6 +463,7 @@ pub(super) async fn read_fixes(
         tracing::warn!("修正箇所の一覧: シートの一覧を読めなかった（{e}）");
     }
     let values = fix::read_values(sa, sheet, LIST_TAB).await.map_err(fail)?;
+    let hints = super::listing_fix_hints::read_hints(sa, sheet).await;
     let made = fix::read_values(sa, sheet, fix::SUM_TAB)
         .await
         .ok()
@@ -483,12 +484,19 @@ pub(super) async fn read_fixes(
         .filter_map(|r| {
             let key = key_of_list_row(&head, r)?;
             let m = rec.marks.get(&key).cloned().unwrap_or_default();
+            let detail = col(r, "直すところ（内容）");
+            // 指摘の内容が変わっていれば、前の内容で作った直し方は出さない
+            let hint = hints
+                .get(&key)
+                .filter(|h| h["detail"].as_str() == Some(detail.as_str()))
+                .cloned()
+                .unwrap_or(Value::Null);
             Some(json!({
                 "owner": col(r, "担当"), "company": col(r, "会社名・事業所名"), "media": key.0,
                 "listing_id": key.1, "category": key.2, "detail": col(r, "直すところ（内容）"),
                 "status": col(r, "状態"), "severity": col(r, "強さ"), "first_seen": col(r, "初めて出た日"),
                 "job_id": col(r, "求人ID"), "title": col(r, "案件名・題名"), "page": col(r, "求人ページのURL"),
-                "state": m.state, "at": m.at, "by": m.by,
+                "state": m.state, "at": m.at, "by": m.by, "hint": hint,
             }))
         })
         .collect();
