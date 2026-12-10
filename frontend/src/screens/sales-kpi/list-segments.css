@@ -1,4 +1,6 @@
-.ls-dialog { width: min(1120px, calc(100vw - 32px)); }
+.ls-panel { margin-top: 8px; }
+.ls-refresh { padding: 5px 12px; border: 1px solid #c3ccd5; border-radius: 4px; background: #fff; font-size: 13px; cursor: pointer; }
+.ls-refresh:disabled { opacity: .5; cursor: default; }
 .ls-filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 16px; margin: 12px 0 16px; font-size: 13px; }
 .ls-tri { display: flex; gap: 10px; margin: 0; padding: 4px 10px 6px; border: 1px solid #dfe4ea; border-radius: 4px; }
 .ls-tri legend { padding: 0 4px; font-size: 12px; color: #5b6b7a; }
