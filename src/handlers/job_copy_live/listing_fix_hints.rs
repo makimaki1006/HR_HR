@@ -811,7 +811,7 @@ pub(super) async fn run(
                 rows.push(row.clone());
                 n_reused += 1;
                 *by_conf
-                    .entry(p.row[5].as_str().unwrap_or("").to_string())
+                    .entry(row[5].as_str().unwrap_or("").to_string())
                     .or_default() += 1;
                 continue;
             }
