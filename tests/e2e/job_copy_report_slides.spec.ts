@@ -81,8 +81,8 @@ test('案件の報告のスライド: 左で選び、未記入・外したもの
   const side = page.getByRole('complementary', { name: '報告の設定' });
   const stage = page.getByRole('region', { name: 'スライド', exact: true });
   const printed = page.locator('.rs-print-deck');
-  // 定期ミーティングの資料の並び: 表紙・目次・掲載求人・導線・進捗・数字の表・総評・求人ごと2枚・補足4枚・対応方針・施策2枚・行動計画・アンケート
-  await expect(side.locator('.rs-thumbs').getByRole('checkbox')).toHaveCount(18);
+  // 定期ミーティングの資料の並び: 表紙・目次・掲載求人・導線・進捗・数字の表・総評・求人ごと2枚・補足4枚・出来事・対応方針・施策2枚・行動計画・アンケート
+  await expect(side.locator('.rs-thumbs').getByRole('checkbox')).toHaveCount(19);
   await expect(side.getByRole('checkbox', { name: /面接・採用を出す/ })).toBeChecked();
   // 期間は前回の MTG の記録から決まる
   await expect(side).toContainText('前回のMTG（10/19 の記録）');
@@ -92,14 +92,14 @@ test('案件の報告のスライド: 左で選び、未記入・外したもの
   await expect(side.getByLabel('前回の終了')).toHaveValue('2026-10-18');
   // 文章が未記入のスライドと補足のスライドは、最初は紙に入らない（応募の推移の図だけは最初から入る）
   await expect(page.getByRole('region', { name: '外したもの' })).toContainText('次回までの目標と行動計画：共通目標・行動計画が未記入のため');
-  await expect(printed.locator('.rs-slide')).toHaveCount(10);
+  await expect(printed.locator('.rs-slide')).toHaveCount(11);
   await expect(printed.locator('[data-slide="plan"], [data-slide="reasons"]')).toHaveCount(0);
   await expect(printed.locator('[data-slide="trend"]')).toHaveCount(1);
   await side.getByRole('button', { name: /次回までの目標と行動計画/ }).click();
   await page.getByRole('textbox', { name: '次回の定期MTGまでの共通目標', exact: true }).fill('内定 1名の獲得');
   await fillPlan(page, SHORT);
-  await expect(side.locator('.rs-thumbs').getByRole('checkbox')).toHaveCount(18);
-  await expect(printed.locator('.rs-slide')).toHaveCount(11);
+  await expect(side.locator('.rs-thumbs').getByRole('checkbox')).toHaveCount(19);
+  await expect(printed.locator('.rs-slide')).toHaveCount(12);
   await expect(printed.locator('[data-slide="plan"]')).toContainText('内定 1名の獲得');
   // 数字の表: 求人ごとの応募数と合計。面接・採用は期間の数字とは別の段に、案件を読んだ日つきの見出しで出す（2026-11-16 利用者決定）
   await side.getByRole('button', { name: /数字の表/ }).click();
@@ -123,7 +123,7 @@ test('案件の報告のスライド: 左で選び、未記入・外したもの
   await expect(printed.locator('.rs-totals .rs-kp > div')).toHaveText(['面接4件', '採用1名']);
   // 補足の応募理由は左で選ぶと入る。電話でうかがった分類の件数、どのスライドも枠からはみ出さない
   await side.getByRole('checkbox', { name: '応募理由を入れる' }).check();
-  await expect(printed.locator('.rs-slide')).toHaveCount(12);
+  await expect(printed.locator('.rs-slide')).toHaveCount(13);
   await side.getByRole('button', { name: /応募理由/ }).click();
   await expect(stage).toContainText('お電話で応募理由をうかがえた 7件の内訳');
   await expect(page.getByRole('region', { name: 'はみ出し' })).toHaveCount(0);
@@ -139,13 +139,13 @@ test('案件の報告のスライド: 左で選び、未記入・外したもの
   await side.getByLabel('開始', { exact: true }).fill('2026-10-19');
   await expect(page.getByRole('button', { name: 'PDF に出す' })).toBeEnabled();
   if (SHOTS) await page.screenshot({ path: `${SHOTS}/report-slides-screen.png` });
-  if (SHOTS) for (let n = 0; n < 18; n += 1) {
+  if (SHOTS) for (let n = 0; n < 19; n += 1) {
     await side.locator('.rs-thumbs li').nth(n).getByRole('button').click();
     await page.locator('.rs-big .rs-slide').screenshot({ path: `${SHOTS}/slide-${String(n + 1).padStart(2, '0')}.png` });
   }
   // 入れるスライドを外すと、印刷にも出ない。
   await side.getByRole('checkbox', { name: '応募理由を入れる' }).uncheck();
-  await expect(printed.locator('.rs-slide')).toHaveCount(11);
+  await expect(printed.locator('.rs-slide')).toHaveCount(12);
   await side.getByRole('checkbox', { name: '応募理由を入れる' }).check();
   // 印刷では画面の他の部分を出さず、スライドだけを横長1枚ずつ。
   await page.emulateMedia({ media: 'print' });
@@ -153,7 +153,7 @@ test('案件の報告のスライド: 左で選び、未記入・外したもの
   await expect(printed.locator('.rs-slide').first()).toBeVisible();
   const pdf = await page.pdf({ preferCSSPageSize: true, printBackground: true });
   const pages = pdf.toString('latin1').match(/\/Type\s*\/Page[^s]/g) ?? [];
-  expect(pages).toHaveLength(12);
+  expect(pages).toHaveLength(13);
   const box = pdf.toString('latin1').match(/\/MediaBox\s*\[\s*0\s+0\s+([\d.]+)\s+([\d.]+)\s*\]/);
   // 10in × 5.625in = 720pt × 405pt（16:9 の横長）
   expect(Number(box?.[1])).toBeCloseTo(720, 0);

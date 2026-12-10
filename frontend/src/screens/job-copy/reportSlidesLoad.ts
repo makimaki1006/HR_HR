@@ -24,7 +24,8 @@ import type { BillingEntry } from './timelineModel';
 import type { EventSource, ListingChanges } from './dealSummaryModel';
 import { APPLICANT_LISTING_LIMIT } from './reportSlidesModel';
 import type { ReportApplicants, ReportInput, ReportListing } from './reportSlidesModel';
-import type { DealExpected } from './weeklyBenchmark';
+import { pickRate } from './weeklyBenchmark';
+import type { DealExpected, WeeklyBenchmark } from './weeklyBenchmark';
 
 export interface ReportTarget { scope: 'deal' | 'listing'; id: string }
 const ID = /^\d{1,30}$/;
@@ -36,6 +37,12 @@ export function parseReportTarget(value: string | null): ReportTarget | null {
 }
 export const reportParam = (target: ReportTarget) => `${target.scope}:${target.id}`;
 
+/** 職種（案件ページの媒体ごとと同じ: HRハッカーは本文の Indeed表示職種名、AirWork は求人票の職種）。 */
+function occupationOf(row: HubSpotListing): string | null {
+  const text = (row.summary?.occupation ?? row.summary?.job_kind)?.trim() ?? '';
+  return text === '' ? null : text;
+}
+
 function reportListing(row: HubSpotListing, byDate: Record<string, number> | null, perf: HrhPerformanceCollection | undefined, bodyChangedAt: string | null, changes: ListingChanges | undefined): ReportListing {
   const billing: BillingEntry[] = perfBillingEntries(perf, row.media_job_id);
   const events: EventSource = eventSourceOf(row, bodyChangedAt, changes, billing);
@@ -43,6 +50,7 @@ function reportListing(row: HubSpotListing, byDate: Record<string, number> | nul
   return {
     id: row.id, title: row.title ?? '求人', media: row.media, place: [row.prefecture, row.municipality].filter(Boolean).join('') || null,
     ended: publicationLabel(row.publication_status) === '掲載終了', endedOn: row.listing_ended_on ?? ends.at(-1) ?? null, byDate, events, perf: perf?.rows ?? null,
+    occupation: occupationOf(row),
   };
 }
 
@@ -99,13 +107,16 @@ export type LoadResult = { ok: true; input: ReportInput } | { ok: false; message
 /** 先に出した後で読み終えた分（案件の応募者）。読み終えた入力を渡す。 */
 type OnUpdate = (input: ReportInput) => void;
 /** 案件ページの「週ごとの応募」と同じ比べる線（サーバーの集計）。準備中・失敗は理由を返す。 */
-async function loadBench(id: string, signal: AbortSignal): Promise<{ value: ReportInput['bench']; missing: string | undefined }> {
-  const result = await apiGet<{ status?: string; deal_expected?: DealExpected | null }>(`/api/job-copy/weekly-benchmark?${new URLSearchParams({ deal: id, weeks: '26' }).toString()}`, { signal, timeoutMs: 30_000 }).catch(() => null);
-  if (!result?.ok) return { value: null, missing: '比べる線を読み込めなかったため' };
-  if (result.data.status === 'preparing') return { value: null, missing: '比べる線の集計を作っている途中のため（少し待って「最新にする」を押すと入ります）' };
-  const d = result.data.deal_expected;
-  if (!d || !Array.isArray(d.expected) || d.expected.length < 2) return { value: null, missing: '比べる線を出せない案件のため（求人の掲載開始日が分からない・契約の開始が先など）' };
-  return { value: { start: d.start, expected: d.expected, contracts: d.deals.length, population: d.population, populationFrom: d.population_from ?? null }, missing: undefined };
+async function loadBench(id: string, signal: AbortSignal): Promise<{ value: ReportInput['bench']; missing: string | undefined; rate: ReportInput['viewRate'] }> {
+  const result = await apiGet<{ status?: string; deal_expected?: DealExpected | null; rate_all?: unknown; min_n?: unknown }>(`/api/job-copy/weekly-benchmark?${new URLSearchParams({ deal: id, weeks: '26' }).toString()}`, { signal, timeoutMs: 30_000 }).catch(() => null);
+  if (!result?.ok) return { value: null, missing: '比べる線を読み込めなかったため', rate: null };
+  if (result.data.status === 'preparing') return { value: null, missing: '比べる線の集計を作っている途中のため（少し待って「最新にする」を押すと入ります）', rate: null };
+  const data = result.data;
+  const picked = data.status === 'ready' && data.rate_all && typeof data.min_n === 'number' ? pickRate(data as unknown as WeeklyBenchmark) : null;
+  const rate = picked ? { perView: picked.perView, label: picked.label } : null;
+  const d = data.deal_expected;
+  if (!d || !Array.isArray(d.expected) || d.expected.length < 2) return { value: null, missing: '比べる線を出せない案件のため（求人の掲載開始日が分からない・契約の開始が先など）', rate };
+  return { value: { start: d.start, expected: d.expected, contracts: d.deals.length, population: d.population, populationFrom: d.population_from ?? null }, missing: undefined, rate };
 }
 
 /** 応募者を読んでいる間の値。応募者を使うのは最初は入れない補足のスライドだけなので、先に画面を出す。 */
@@ -134,7 +145,7 @@ async function loadDeal(id: string, signal: AbortSignal, onUpdate: OnUpdate): Pr
     applicants: APPLICANTS_LOADING,
     partial: data.capped ? ['求人が多いため、先頭の3000件までしか読んでいません'] : [],
     mtgDates,
-    bench: bench.value, benchMissing: bench.missing,
+    bench: bench.value, benchMissing: bench.missing, viewRate: bench.rate,
   };
   // 求人ごとの応募者は時間がかかるので待たずに画面を出し、読み終えたら入れ替える。
   if (wanted.length > APPLICANT_LISTING_LIMIT) return { ok: true, input: { ...input, applicants: combineApplicants([], wanted.length, 'deal') } };
