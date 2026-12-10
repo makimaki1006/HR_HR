@@ -2,7 +2,7 @@
  * 報告のスライドのグラフ（SVG）。印刷でも同じに出るよう、外の部品（ECharts）は使わず、スライドの幅に合わせて伸び縮みする SVG で描く。
  * 色はスライドの棒と同じ（青 #3d6e8f、見直しの印の橙 #d9822b）。
  */
-import type { FunnelMedia, ListingChart, ListingWeek } from './reportSlidesModel';
+import type { BenchPoint, FunnelMedia, ListingChart, ListingWeek } from './reportSlidesModel';
 
 const BLUE = '#3d6e8f';
 const ORANGE = '#d9822b';
@@ -135,5 +135,34 @@ export function FunnelChart({ media }: { media: FunnelMedia }) {
       </g>;
     })}
     <text x={FW - 10} y={FH - 6} textAnchor="end" fontSize={14} fill={INK}>当社で記録した応募 <tspan fontWeight={700}>{media.ours === null ? '—' : fmt(media.ours)}</tspan></text>
+  </svg>;
+}
+
+/** ふつうの場合との比べ。応募の累計（青の実線）と、ふつうに応募を集めた場合（橙の破線）。 */
+export function BenchChart({ points }: { points: readonly BenchPoint[] }) {
+  const H = 230;
+  const top = 26;
+  const height = 168;
+  const n = points.length;
+  const width = W - LEFT - RIGHT;
+  const slot = width / Math.max(1, n);
+  const max = niceMax(Math.max(1, ...points.map(p => Math.max(p.actual, p.expected ?? 0))));
+  const x = (i: number) => LEFT + slot * (i + 0.5);
+  const y = (value: number) => top + height - value / max * height;
+  const every = Math.max(1, Math.ceil(n / 10));
+  const expected = points.map(p => p.expected);
+  const last = points.at(-1);
+  return <svg className="rs-chart-svg" preserveAspectRatio="xMinYMin meet" viewBox={`0 0 ${String(W)} ${String(H)}`} role="img" aria-label="応募の累計と、ふつうに応募を集めた場合">
+    <Legend x={LEFT} y={11} items={[{ name: '応募の累計', color: BLUE }, { name: 'ふつうに応募を集めた場合', color: ORANGE }]} />
+    {[0, 0.5, 1].map(f => <g key={f}>
+      <line x1={LEFT} x2={W - RIGHT} y1={y(max * f)} y2={y(max * f)} stroke={f === 0 ? AXIS : GRID} strokeWidth={1} />
+      <text x={LEFT - 5} y={y(max * f) + 4} textAnchor="end" fontSize={11} fill={MUTED}>{fmt(max * f)}</text>
+    </g>)}
+    {segments(expected).map((part, k) => <polyline key={`e${String(k)}`} fill="none" stroke={ORANGE} strokeWidth={2} strokeDasharray="5 4" points={part.map(i => `${String(x(i))},${String(y(expected[i] ?? 0))}`).join(' ')} />)}
+    <polyline fill="none" stroke={BLUE} strokeWidth={2.2} points={points.map((p, i) => `${String(x(i))},${String(y(p.actual))}`).join(' ')} />
+    {n <= 30 && points.map((p, i) => <circle key={i} cx={x(i)} cy={y(p.actual)} r={2.2} fill={BLUE} />)}
+    {last && <text x={x(n - 1)} y={y(last.actual) - 6} textAnchor="end" fontSize={12} fill={INK}>{fmt(last.actual)}件</text>}
+    {last?.expected != null && <text x={x(n - 1)} y={y(last.expected) - 6} textAnchor="end" fontSize={12} fill="#9a5b10">{(Math.round(last.expected * 10) / 10).toFixed(1)}件</text>}
+    {points.map((p, i) => i % every === 0 ? <text key={p.label + String(i)} x={x(i)} y={H - 6} textAnchor="middle" fontSize={11} fill={MUTED}>{p.label}</text> : null)}
   </svg>;
 }

@@ -8,9 +8,10 @@ import { createPortal } from 'react-dom';
 import { closeReport } from './navigation';
 import { GoLink } from './Pressable';
 import { loadReportInput } from './reportSlidesLoad';
+import { ReportSave } from './ReportSave';
 import type { ReportTarget } from './reportSlidesLoad';
 import { alignedPeriod, buildReport, DECK_NAME, DEFAULT_TITLE, DETAIL_LISTINGS_LIMIT, emptyListingText, emptyTexts, initialPeriods, MAX_DETAIL_LISTINGS, periodsFromMtg, REPORT_SENDER, shortDay, SUPPLEMENT_SLIDES, usableMtgDates } from './reportSlidesModel';
-import { FunnelChart, WeekChart } from './ReportCharts';
+import { BenchChart, FunnelChart, WeekChart } from './ReportCharts';
 import type { ListingText, NumberRow, ReportDraft, ReportInput, ReportTexts, Slide, TextBox } from './reportSlidesModel';
 import { addDays, todayJst } from './timelineModel';
 import './report-slides.css';
@@ -43,14 +44,12 @@ export function ReportSlides({ target }: { target: ReportTarget }) {
 
 function initialDraft(input: ReportInput): ReportDraft {
   const today = todayJst();
-  // 表紙の題の既定は空（空なら「運用戦略」）。補足のスライドは最初は入れない。
-  return { ...initialPeriods(input.mtgDates, input.asOf, today), addressee: input.company ?? '', subject: '', owner: '', meetingOn: today, off: [...SUPPLEMENT_SLIDES], texts: emptyTexts() };
+  // 表紙の題の既定は空（空なら「運用戦略」）。補足のスライドは最初は入れない。ただし応募の推移（図）は最初から入れる。
+  return { ...initialPeriods(input.mtgDates, input.asOf, today), addressee: input.company ?? '', subject: '', owner: '', meetingOn: today, off: SUPPLEMENT_SLIDES.filter(id => id !== 'trend'), texts: emptyTexts() };
 }
 /**
- * 下書き（期間・表紙・入れるスライド・書いた文章）はこの画面の中だけに持つ。保存には対応していない。
- * 既存の記録欄の保存先（job_copy_listing_notes）は欄の種類が固定（表の CHECK 制約）で求人ごとの表のため、
- * 報告の文章を載せるには表の作り直しが要る。新しい保存先は作らない（2026-11-20 利用者決定）。
- * 同じタブで報告の画面を閉じて開き直したときだけ残る（再読み込みで消える）。
+ * 下書き（期間・表紙・入れるスライド・書いた文章）は、この画面の中に持つ。案件の報告書は「保存」で HubSpot の取引に
+ * 直近3件まで残せる（2026-12-09 ユーザー決定、ReportSave）。保存していない変更は、同じタブで開き直したときだけ残る。
  */
 const drafts = new Map<string, ReportDraft>();
 
@@ -88,7 +87,7 @@ function ReportEditor({ input, back, onRefresh }: { input: ReportInput; back: Re
   const result = useMemo(() => buildReport(input, {
     from: period.from, to: period.to, previousFrom: validPeriod && validPrevious ? draft.previousFrom : undefined, previousTo: validPeriod && validPrevious ? draft.previousTo : undefined,
     addressee: draft.addressee, subject: draft.subject, owner: draft.owner, sender: REPORT_SENDER, createdOn: meetingOn, texts: draft.texts, off: draft.off, include: { outcomes: draft.outcomes !== false },
-    detailCount: draft.detailCount ?? MAX_DETAIL_LISTINGS, chart: draft.chart ?? 'line',
+    detailCount: draft.detailCount ?? MAX_DETAIL_LISTINGS, chart: draft.chart ?? 'line', benchChart: draft.benchChart ?? 'line',
   }), [input, period, validPeriod, validPrevious, meetingOn, draft]);
   const included = result.slides.filter(slide => !draft.off.includes(slide.id) && !slide.blank);
   const shown = result.slides.find(slide => slide.id === current) ?? result.slides[0];
@@ -117,12 +116,13 @@ function ReportEditor({ input, back, onRefresh }: { input: ReportInput; back: Re
         <button type="button" className="jc-button jc-primary rs-print-button" disabled={!included.length || !validPeriod} onClick={() => { window.print(); }}>PDF に出す</button>
       </div>
     </div>
-    <p className="rs-save-status">期間・表紙・入れるスライド・書いた文章は、この画面の中だけに残ります（再読み込みで消えます）。保存には対応していません。HubSpot には書きません。</p>
+    <p className="rs-save-status">{input.scope === 'deal' ? '期間・表紙・入れるスライド・書いた文章は、左の「保存」で HubSpot の取引に残せます。保存していない変更は、再読み込みで消えます。' : '求人の報告書は保存できません。期間・表紙・入れるスライド・書いた文章は、この画面の中だけに残ります（再読み込みで消えます）。'}</p>
     <p className="rs-hint">数字は集計から入ります。文章は、スライドを選んで下の欄に書きます。「PDF に出す」で印刷の画面が開き、送り先を「PDF に保存」にすると横長のスライドが1枚ずつのPDFになります。</p>
     <div className="rs-deck">
       <aside className="rs-side" aria-label="報告の設定">
         <h2>範囲</h2>
         <p className="rs-scope">{input.scope === 'deal' ? '案件' : '求人'}：{input.name ?? (input.scope === 'deal' ? '案件名を読み込めませんでした' : '求人名を読み込めませんでした')}{input.scope === 'deal' && <small>この案件の求人 {String(input.listings.length)}件をまとめます</small>}</p>
+        {input.scope === 'deal' && <ReportSave dealId={input.id} draft={draft} onOpen={opened => { drafts.set(draftKey, opened); setDraft(opened); }} />}
         <h2>期間</h2>
         {mtgDates.length > 0 && <label className="rs-field">前回のMTG（記録から）<select value={draft.mtg ?? ''} onChange={event => { chooseMtg(event.target.value); }}>
           {mtgDates.slice(0, 8).map(date => <option key={date} value={date}>{date.replaceAll('-', '/')}</option>)}
@@ -159,6 +159,12 @@ function ReportEditor({ input, back, onRefresh }: { input: ReportInput; back: Re
           {result.detailAvailable > DETAIL_LISTINGS_LIMIT && <p className="rs-basis">求人は {String(result.detailAvailable)}件あります。スライドは {String(DETAIL_LISTINGS_LIMIT)}件までです。</p>}
           <div className="rs-chart-kind" role="radiogroup" aria-label="グラフの形">グラフの形
             {(['line', 'bar'] as const).map(kind => <label key={kind}><input type="radio" name="rs-chart-kind" checked={(draft.chart ?? 'line') === kind} onChange={() => { change({ chart: kind }); }} />{kind === 'line' ? '折れ線' : '棒'}</label>)}
+          </div>
+        </>}
+        {result.slides.some(slide => slide.kind === 'bench') && <>
+          <h2>ふつうの場合との比べ</h2>
+          <div className="rs-chart-kind" role="radiogroup" aria-label="ふつうの場合との比べの形">形
+            {(['line', 'number'] as const).map(kind => <label key={kind}><input type="radio" name="rs-bench-kind" checked={(draft.benchChart ?? 'line') === kind} onChange={() => { change({ benchChart: kind }); }} />{kind === 'line' ? '累計の折れ線と比べる線' : '数字だけ'}</label>)}
           </div>
         </>}
         <h2>スライド</h2>
@@ -330,6 +336,10 @@ function body(slide: Slide) {
         <div className="rs-chart"><h3 className="rs-h">週ごとの推移</h3><div className="rs-chart-box"><WeekChart weeks={slide.weeks} kind={slide.chart} /></div></div>
         <div><h3 className="rs-h">課題仮説</h3><ul className="rs-points">{slide.hypothesis.map((line, i) => <li key={i}>{line}</li>)}</ul></div>
       </div>
+    </div>;
+    case 'bench': return <div className="rs-listing">
+      <div className="rs-facts">{slide.kpis.map(fact => <div key={fact.label}><span>{fact.label}</span><b>{fact.value}</b>{fact.sub && <small>{fact.sub}</small>}</div>)}</div>
+      {slide.chart === 'line' && <div className="rs-chart rs-bench"><div className="rs-chart-box"><BenchChart points={slide.points} /></div></div>}
     </div>;
     case 'funnel': return <div className="rs-funnel" style={{ gridTemplateColumns: `repeat(${String(Math.max(1, slide.media.length))}, 1fr)` }}>{slide.media.map(item => <div className="rs-chart" key={item.name}>
       <h3 className="rs-h">{item.name}</h3><div className="rs-chart-box"><FunnelChart media={item} /></div>

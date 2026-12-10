@@ -44,11 +44,11 @@ export const HEARING_CATEGORY_SOURCE = 'ouboriyuukategori_hiaringu';
 
 export type ReportScope = 'deal' | 'listing';
 /** 決まった名前のスライド。求人ごとのスライドは `listing:<求人ID>`（現状と課題仮説）・`measure:<求人ID>`（次の施策）。数字の表の続きは `numbers:<枚目>`。 */
-export type FixedSlideId = 'cover' | 'toc' | 'listings' | 'route' | 'goals' | 'numbers' | 'funnel' | 'review' | 'trend' | 'changes' | 'applicants' | 'reasons' | 'around' | 'policy' | 'plan' | 'closing';
+export type FixedSlideId = 'cover' | 'toc' | 'listings' | 'route' | 'goals' | 'numbers' | 'funnel' | 'review' | 'trend' | 'bench' | 'changes' | 'applicants' | 'reasons' | 'around' | 'policy' | 'plan' | 'closing';
 export type SlideId = FixedSlideId | `numbers:${string}` | `listing:${string}` | `measure:${string}`;
 export const SLIDE_NAMES: Record<FixedSlideId, string> = {
   cover: '表紙', toc: '目次', listings: '掲載求人', route: '採用の導線', goals: '採用手法別の進捗', numbers: '数字の表', funnel: '閲覧から応募まで', review: '総評と前回との比較',
-  trend: '応募の推移', changes: '変えたことと前後の応募', applicants: '応募者の傾向', reasons: '応募理由', around: '周りの求人の様子',
+  trend: '応募の推移', bench: 'ふつうの場合との比べ', changes: '変えたことと前後の応募', applicants: '応募者の傾向', reasons: '応募理由', around: '周りの求人の様子',
   policy: '応募者への対応方針', plan: '次回までの目標と行動計画', closing: 'アンケートと次回の日程',
 };
 /** 定期ミーティングの資料の並びに無い、補足のスライド。画面では最初は入れない（左で選べば入る）。 */
@@ -138,6 +138,12 @@ export interface ReportInput {
   /** 案件の面接・採用を読み込めなかった（未入力とは区別して、外した理由に書く）。 */
   outcomesFailed?: boolean | undefined;
   applicants: ReportApplicants;
+  /**
+   * 案件ページの「週ごとの応募」の比べる線（この案件の求人がふつうに応募を集めた場合の累計）。start は通しの開始日、
+   * expected[k] は start から 7×k 日目までの予想。案件の報告だけ。読めなかったときは null と理由（benchMissing）。
+   */
+  bench?: { start: string; expected: number[]; contracts: number; population: number; populationFrom: string | null } | null | undefined;
+  benchMissing?: string | undefined;
   /** 競合調査の月ごとの記録（求人の報告だけ。案件の報告では読まない）。 */
   competitor?: readonly CompetitorMonth[] | undefined;
   /** 求人の一部しか数えていない理由（求人が多くて切った等）。あれば件数を使うスライドを外す。 */
@@ -191,7 +197,14 @@ export interface ReportOptions {
   detailCount?: number | undefined;
   /** 求人ごとのスライドのグラフの形。省くと折れ線。 */
   chart?: ListingChart | undefined;
+  /** ふつうの場合との比べの形（累計の折れ線と比べる線／数字だけ）。省くと折れ線。 */
+  benchChart?: BenchChart | undefined;
 }
+
+/** ふつうの場合との比べの形。 */
+export type BenchChart = 'line' | 'number';
+/** ふつうの場合との比べの1点（週の終わりまでの累計）。 */
+export interface BenchPoint { label: string; actual: number; expected: number | null }
 
 export interface Bar { label: string; count: number }
 export interface TrendBar extends Bar { marks: string[] }
@@ -227,6 +240,7 @@ export type Slide = SlideBase & (
   | { id: `listing:${string}`; kind: 'listing'; facts: Kpi[]; hypothesis: string[]; chart: ListingChart; weeks: ListingWeek[] }
   | { id: 'funnel'; kind: 'funnel'; media: FunnelMedia[] }
   | { id: 'trend'; kind: 'trend'; unit: 'week' | 'month'; bars: TrendBar[] }
+  | { id: 'bench'; kind: 'bench'; chart: BenchChart; points: BenchPoint[]; kpis: Kpi[] }
   | { id: 'changes'; kind: 'changes'; cards: ChangeCard[] }
   | { id: 'applicants'; kind: 'applicants'; total: number; groups: { title: string; rows: Bar[] }[] }
   | { id: 'reasons'; kind: 'reasons'; n: number; bars: Bar[] }
@@ -837,6 +851,17 @@ export function buildReport(input: ReportInput, options: ReportOptions): ReportR
       const trend = trendBars(input, from, to, changes.map(change => ({ date: change.date, what: change.what })));
       slides.push({ id: 'trend', kind: 'trend', name: SLIDE_NAMES.trend, kicker: SLIDE_NAMES.trend, headline: trendHeadline(trend.bars, trend.unit, trend.starts, trend.full), note: `${trend.unit === 'week' ? '週' : '月'}ごとの応募件数（当社で記録した応募日）。応募は掲載の時期やほかの求人の動きでも変わります。`, period: periodFoot, unit: trend.unit, bars: trend.bars });
     }
+    // ふつうの場合との比べ（案件ページの「週ごとの応募」と同じ比べる線と数え方。累計は通しの開始日から）
+    if (input.scope === 'deal') {
+      const bench = input.bench;
+      if (!bench) exclude('bench', input.benchMissing ?? '比べる線を読み込めなかったため');
+      else if (partial.length) exclude('bench', `求人の一部しか数えられないため（${partial.join('。')}）`);
+      else if (input.listings.some(listing => listing.byDate === null)) exclude('bench', '応募日別の件数を読み込めない求人があるため');
+      else {
+        const slide = benchSlide(input, bench, options.benchChart ?? 'line');
+        if (slide) slides.push(slide); else exclude('bench', '通しの開始から1週たっていないため');
+      }
+    }
     // 変えたことと前後の応募（求人ごとの数なので、ほかの求人が数えられなくても出せる）
     if (completeCards.length) {
       const shown = completeCards.slice(-MAX_CHANGE_CARDS);
@@ -929,7 +954,7 @@ export function buildReport(input: ReportInput, options: ReportOptions): ReportR
   const on = (test: (slide: Slide) => boolean) => slides.some(slide => !off.has(slide.id) && !slide.blank && test(slide));
   const items = [
     on(slide => ['listings', 'route', 'goals'].includes(slide.kind)) ? SECTIONS.listings : null,
-    on(slide => ['numbers', 'funnel', 'review', 'listing', 'trend', 'changes', 'applicants', 'reasons', 'around'].includes(slide.kind)) ? SECTIONS.results : null,
+    on(slide => ['numbers', 'funnel', 'review', 'listing', 'trend', 'bench', 'changes', 'applicants', 'reasons', 'around'].includes(slide.kind)) ? SECTIONS.results : null,
     on(slide => ['policy', 'measure', 'plan'].includes(slide.kind)) ? SECTIONS.proposal : null,
     on(slide => slide.kind === 'closing') ? SECTIONS.survey : null,
   ].filter((item): item is NonNullable<typeof item> => item !== null);
@@ -962,5 +987,49 @@ export interface ReportDraft {
   detailCount?: number | undefined;
   /** 求人ごとのスライドのグラフの形。未指定は折れ線。 */
   chart?: ListingChart | undefined;
+  /** ふつうの場合との比べの形。未指定は折れ線。 */
+  benchChart?: BenchChart | undefined;
   texts: ReportTexts;
+}
+
+/** 「いまの累計は、ふつうに応募を集めた場合の約 N 割／約 X 倍」（案件ページの言い方と同じ）。比べられないときは null。 */
+export function benchRatioText(actual: number, expected: number): string | null {
+  if (!(expected > 0)) return null;
+  const r = actual / expected;
+  return r < 0.95 ? `約 ${String(Math.round(r * 10))} 割` : `約 ${r.toFixed(1)} 倍`;
+}
+
+/**
+ * ふつうの場合との比べのスライド。案件ページの「週ごとの応募」（累計）と同じく、通しの開始日から 7 日ごとの累計と、
+ * 比べる線（expected）を並べる。今の週は途中なので、比べる言葉はその前の週までの累計で出す。
+ */
+function benchSlide(input: ReportInput, bench: NonNullable<ReportInput['bench']>, chart: BenchChart): Slide | null {
+  const { start } = bench;
+  if (start > input.asOf) return null;
+  const end = addDays(input.asOf, 1);
+  const n = Math.floor(daysBetween(start, input.asOf) / 7) + 1;
+  const points: BenchPoint[] = [];
+  for (let i = 0; i < n; i++) {
+    const to = addDays(start, 7 * (i + 1));
+    const actual = applicationsBetween(input.listings, start, to < end ? to : end, input.overlap) ?? 0;
+    const value = bench.expected[i + 1] ?? bench.expected.at(-1);
+    points.push({ label: shortDay(addDays(start, 7 * i)), actual, expected: value ?? null });
+  }
+  const full = Math.floor((daysBetween(start, input.asOf) + 1) / 7);
+  const basis = points[full - 1] ?? null;
+  const last = points.at(-1);
+  if (!last) return null;
+  const ratio = basis && basis.expected !== null ? benchRatioText(basis.actual, basis.expected) : null;
+  const kpis: Kpi[] = [
+    { label: '応募の累計', value: `${String(last.actual)}件`, sub: `${shortDay(start)}〜${shortDay(input.asOf)}` },
+    ...(last.expected !== null ? [{ label: 'ふつうなら', value: `${(Math.round(last.expected * 10) / 10).toFixed(1)}件`, sub: 'この案件の求人がふつうに応募を集めた場合' }] : []),
+    ...(ratio ? [{ label: '比べると', value: ratio, sub: full < n ? '前の週までの累計で比べています' : null }] : []),
+  ];
+  const from = bench.populationFrom ? bench.populationFrom.replaceAll('-', '/') : null;
+  return {
+    id: 'bench', kind: 'bench', name: SLIDE_NAMES.bench, kicker: SECTIONS.results,
+    headline: ratio ? `応募の累計は、ふつうに応募を集めた場合の${ratio}です` : '応募の累計と、ふつうに応募を集めた場合',
+    note: `比べる線は、この案件の求人それぞれについて、掲載を始めてからの日数に「弊社が扱う求人1件が集める応募の累計の平均」${from ? `（${from} 以降に掲載を始めた求人 ${bench.population.toLocaleString('ja-JP')}件）` : ''}を当てはめて足したものです。応募は当社で記録した応募日で数えています。${bench.contracts > 1 ? `契約の更新をまたいで通しで数えています（契約 ${String(bench.contracts)}回）。` : ''}`,
+    period: `期間 ${rangeText(start, input.asOf)}（通しの累計）`, chart, points, kpis,
+  };
 }

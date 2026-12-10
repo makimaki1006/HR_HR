@@ -23,11 +23,11 @@ describe('報告のスライドを作る画面', () => {
       '応募の推移を入れる', '応募者への対応方針を入れる', '次の施策：合成の配送求人を入れる', '次回までの目標と行動計画を入れる', 'アンケートと次回の日程を入れる',
     ]);
     expect(within(screen.getByRole('region', { name: '外したもの' })).getAllByRole('listitem').map(item => item.textContent)).toContain('応募者の傾向：応募者を読み込めなかったため');
-    // 補足のスライド（応募の推移）は最初は入れない。文章が未記入のスライドも出力しない。
+    // 応募の推移（図）は最初から入れる。ほかの補足のスライドと、文章が未記入のスライドは出力しない。
     const ids = () => [...document.querySelectorAll<HTMLElement>('.rs-print-deck .rs-slide')].map(item => item.dataset.slide);
-    expect(ids()).toEqual(['cover', 'toc', 'listings', 'route', 'numbers', 'review', 'listing:501', 'closing']);
+    expect(ids()).toEqual(['cover', 'toc', 'listings', 'route', 'numbers', 'review', 'listing:501', 'trend', 'closing']);
     fireEvent.click(within(side).getByRole('checkbox', { name: '応募の推移を入れる' }));
-    expect(ids()).toContain('trend');
+    expect(ids()).not.toContain('trend');
     fireEvent.click(within(side).getByRole('button', { name: /次回までの目標と行動計画/ }));
     fireEvent.change(screen.getByRole('textbox', { name: '次回の定期MTGまでの共通目標' }), { target: { value: '内定 1名の獲得' } });
     expect(document.querySelector('.rs-print-deck [data-slide="plan"]')?.textContent).toContain('内定 1名の獲得');

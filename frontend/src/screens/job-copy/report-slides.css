@@ -163,3 +163,7 @@
 /* 案件のページの入口 */
 .ds-report-entry { margin: 0 0 8px; display: flex; justify-content: flex-end; }
 .rs-overflow ul { color: #b42318; }
+.rs-saved { margin-bottom: 12px; }
+.rs-saved-list { list-style: none; margin: 6px 0 0; padding: 0; }
+.rs-saved-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 0; border-top: 1px solid var(--jc-border); font-size: 13px; }
+.rs-saved-list small { display: block; color: var(--jc-muted); }
