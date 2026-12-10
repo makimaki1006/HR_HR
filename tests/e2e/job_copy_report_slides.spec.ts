@@ -153,7 +153,7 @@ test('案件の報告のスライド: 左で選び、未記入・外したもの
   await expect(printed.locator('.rs-slide').first()).toBeVisible();
   const pdf = await page.pdf({ preferCSSPageSize: true, printBackground: true });
   const pages = pdf.toString('latin1').match(/\/Type\s*\/Page[^s]/g) ?? [];
-  expect(pages).toHaveLength(11);
+  expect(pages).toHaveLength(12);
   const box = pdf.toString('latin1').match(/\/MediaBox\s*\[\s*0\s+0\s+([\d.]+)\s+([\d.]+)\s*\]/);
   // 10in × 5.625in = 720pt × 405pt（16:9 の横長）
   expect(Number(box?.[1])).toBeCloseTo(720, 0);
