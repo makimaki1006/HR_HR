@@ -162,6 +162,7 @@ export function BenchChart({ points, names = ['応募の累計', 'ふつうに�
     </g>)}
     {segments(expected).map((part, k) => <polyline key={`e${String(k)}`} fill="none" stroke={ORANGE} strokeWidth={2} strokeDasharray="5 4" points={part.map(i => `${String(x(i))},${String(y(expected[i] ?? 0))}`).join(' ')} />)}
     <polyline fill="none" stroke={BLUE} strokeWidth={2.2} points={points.map((p, i) => `${String(x(i))},${String(y(p.actual))}`).join(' ')} />
+    {n <= 30 && points.map((p, i) => p.expected === null ? null : <circle key={`e${String(i)}`} cx={x(i)} cy={y(p.expected)} r={2.2} fill={ORANGE} />)}
     {n <= 30 && points.map((p, i) => <circle key={i} cx={x(i)} cy={y(p.actual)} r={2.2} fill={BLUE} />)}
     {last && <text x={x(n - 1)} y={y(last.actual) - 6} textAnchor="end" fontSize={12} fill={INK}>{fmt(last.actual)}件</text>}
     {last?.expected != null && <text x={x(n - 1)} y={y(last.expected) - 6} textAnchor="end" fontSize={12} fill="#9a5b10">{(Math.round(last.expected * 10) / 10).toFixed(1)}件</text>}

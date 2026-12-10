@@ -45,7 +45,7 @@ export const HEARING_CATEGORY_SOURCE = 'ouboriyuukategori_hiaringu';
 export type ReportScope = 'deal' | 'listing';
 /** 決まった名前のスライド。求人ごとのスライドは `listing:<求人ID>`（現状と課題仮説）・`measure:<求人ID>`（次の施策）。数字の表の続きは `numbers:<枚目>`。 */
 export type FixedSlideId = 'cover' | 'toc' | 'listings' | 'route' | 'goals' | 'numbers' | 'funnel' | 'review' | 'trend' | 'bench' | 'viewexp' | 'occupation' | 'events' | 'changes' | 'applicants' | 'reasons' | 'around' | 'policy' | 'plan' | 'closing';
-export type SlideId = FixedSlideId | `numbers:${string}` | `funnel:${string}` | `listing:${string}` | `measure:${string}`;
+export type SlideId = FixedSlideId | `numbers:${string}` | `funnel:${string}` | `events:${string}` | `listing:${string}` | `measure:${string}`;
 export const SLIDE_NAMES: Record<FixedSlideId, string> = {
   cover: '表紙', toc: '目次', listings: '掲載求人', route: '採用の導線', goals: '採用手法別の進捗', numbers: '数字の表', funnel: '閲覧から応募まで', review: '総評と前回との比較',
   trend: '応募の推移', bench: 'ふつうの場合との比べ', viewexp: '閲覧数から見た予想', occupation: '職種ごと', events: '出来事', changes: '変えたことと前後の応募', applicants: '応募者の傾向', reasons: '応募理由', around: '周りの求人の様子',
@@ -256,7 +256,8 @@ export type Slide = SlideBase & (
   /** 閲覧数から見た予想（points の expected は予想、actual は実際の、閲覧数のある週の累計）。 */
   | { id: 'viewexp'; kind: 'viewexp'; chart: BenchChart; points: BenchPoint[]; kpis: Kpi[] }
   | { id: 'occupation'; kind: 'occupation'; chart: OccupationChart; rows: OccupationRow[] }
-  | { id: 'events'; kind: 'events'; items: EventItem[]; more: number }
+  /** 出来事。1枚に入る行の数で分ける（2枚目からは `events:<枚目>`）。 */
+  | { id: 'events' | `events:${string}`; kind: 'events'; items: EventItem[]; more: number }
   | { id: 'changes'; kind: 'changes'; cards: ChangeCard[] }
   | { id: 'applicants'; kind: 'applicants'; total: number; groups: { title: string; rows: Bar[] }[] }
   | { id: 'reasons'; kind: 'reasons'; n: number; bars: Bar[] }
@@ -891,7 +892,14 @@ export function buildReport(input: ReportInput, options: ReportOptions): ReportR
     {
       const all = eventItems(input.listings, from, to, labels);
       if (!all.length) exclude('events', '期間中に求人の変更・掲載の開始と終了が無いため');
-      else slides.push({ id: 'events', kind: 'events', name: SLIDE_NAMES.events, kicker: SECTIONS.results, headline: `期間中の求人の動き（${String(all.length)}件）`, note: '求人の本文・画像を変えた日と、掲載を始めた日・終えた日です。', period: periodFoot, items: all.slice(0, MAX_EVENT_ROWS), more: Math.max(0, all.length - MAX_EVENT_ROWS) });
+      else {
+        const pages = eventPages(all);
+        const shown = pages.reduce((sum, page) => sum + page.length, 0);
+        pages.forEach((items, i) => {
+          const more = pages.length > 1 ? `（${String(i + 1)}/${String(pages.length)}）` : '';
+          slides.push({ id: i === 0 ? 'events' : `events:${String(i + 1)}`, kind: 'events', name: `${SLIDE_NAMES.events}${more}`, kicker: SECTIONS.results, headline: `期間中の求人の動き（${String(all.length)}件）${more}`, note: '求人の本文・画像を変えた日と、掲載を始めた日・終えた日です。', period: periodFoot, items, more: i === pages.length - 1 ? all.length - shown : 0 });
+        });
+      }
     }
     // ふつうの場合との比べ（案件ページの「週ごとの応募」と同じ比べる線と数え方。累計は通しの開始日から）
     if (input.scope === 'deal') {
@@ -1080,8 +1088,27 @@ function benchSlide(input: ReportInput, bench: NonNullable<ReportInput['bench']>
   };
 }
 
-/** 出来事の行の数（1枚に入る分）。 */
-const MAX_EVENT_ROWS = 12;
+/**
+ * 出来事を、1枚に入る行の数で分ける。求人名が長い行は折り返す分も数える（印刷の大きさで 9 行が入る）。
+ * 4枚まで。入りきらない分は最後の1枚に「ほか N件」と書く。
+ */
+const EVENT_LINES_PER_SLIDE = 9;
+const EVENT_LABEL_CHARS = 46;
+const MAX_EVENT_PAGES = 4;
+function eventPages(items: readonly EventItem[]): EventItem[][] {
+  const pages: EventItem[][] = [[]];
+  let used = 0;
+  for (const item of items) {
+    const cost = Math.max(1, Math.ceil(Array.from(item.label).length / EVENT_LABEL_CHARS));
+    if (used + cost > EVENT_LINES_PER_SLIDE) {
+      if (pages.length >= MAX_EVENT_PAGES) break;
+      pages.push([]); used = 0;
+    }
+    pages[pages.length - 1]?.push(item);
+    used += cost;
+  }
+  return pages;
+}
 
 /** 閲覧数から見た予想のスライド。週は媒体の週（月〜日）で、期間にすっぽり入る週だけ。 */
 function viewexpSlide(input: ReportInput, from: string, to: string, rate: { perView: number; label: string }, chart: BenchChart, period: string): Slide | null {
