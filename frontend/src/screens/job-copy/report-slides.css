@@ -168,3 +168,6 @@
 .rs-saved-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 0; border-top: 1px solid var(--jc-border); font-size: 13px; }
 .rs-saved-list small { display: block; color: var(--jc-muted); }
 .rs-bench { flex: 1; min-height: 0; }
+.rs-events th, .rs-events td { text-align: left; white-space: normal; }
+.rs-events td:first-child { white-space: nowrap; width: 4em; }
+.rs-events td:last-child { white-space: nowrap; }
