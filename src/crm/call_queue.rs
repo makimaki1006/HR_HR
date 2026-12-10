@@ -91,6 +91,10 @@ use crate::AppState;
 mod stage_breakdown;
 pub(super) use stage_breakdown::get_stage_breakdown;
 pub use stage_breakdown::StageBreakdownResponse;
+#[path = "list_segments.rs"]
+mod list_segments;
+pub(super) use list_segments::get_list_segments;
+pub use list_segments::ListSegmentsResponse;
 
 pub const DEFAULT_LIMIT: u32 = 25;
 pub const MAX_LIMIT: u32 = 50;
@@ -142,6 +146,8 @@ pub struct CallQueueState {
     labels_refreshing: RefreshGate,
     /// ステージの内訳と推移の計算結果 (10 分)
     breakdowns: stage_breakdown::BreakdownStore,
+    /// リストの母数 (2 つのパイプラインの取引。1 時間)
+    segments: list_segments::SegmentStore,
 }
 
 impl CallQueueState {
@@ -167,6 +173,7 @@ impl CallQueueState {
             counts: TtlCache::new(QUEUE_COUNT_TTL, QUEUE_COUNT_MAX),
             labels_refreshing: RefreshGate::new(),
             breakdowns: stage_breakdown::BreakdownStore::new(),
+            segments: list_segments::SegmentStore::new(),
         }
     }
 

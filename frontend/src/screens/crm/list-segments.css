@@ -1,0 +1,16 @@
+.ls-dialog { width: min(1120px, calc(100vw - 32px)); }
+.ls-filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 16px; margin: 12px 0 16px; font-size: 13px; }
+.ls-tri { display: flex; gap: 10px; margin: 0; padding: 4px 10px 6px; border: 1px solid #dfe4ea; border-radius: 4px; }
+.ls-tri legend { padding: 0 4px; font-size: 12px; color: #5b6b7a; }
+.ls-tri label { display: inline-flex; align-items: center; gap: 3px; }
+.ls-industry select { margin-left: 4px; max-width: 280px; padding: 4px 6px; border: 1px solid #c3ccd5; border-radius: 4px; }
+.ls-focus { display: flex; flex-wrap: wrap; gap: 12px; }
+.ls-card { flex: 1 1 280px; }
+.ls-tabs { display: flex; gap: 4px; margin: 20px 0 8px; border-bottom: 1px solid #dfe4ea; }
+.ls-tabs button { padding: 6px 14px; border: 1px solid transparent; border-bottom: none; border-radius: 4px 4px 0 0; background: none; font-size: 13px; color: #5b6b7a; cursor: pointer; }
+.ls-tabs button.is-on { border-color: #dfe4ea; background: #fff; color: #1f2a35; font-weight: 600; margin-bottom: -1px; }
+.ls-scroll { max-height: 460px; }
+.ls-table .ls-n { min-width: 64px; }
+.ls-table tr.ls-focus-row th, .ls-table tr.ls-focus-row td { background: #f4f8fb; font-weight: 600; border-bottom: 2px solid #c3ccd5; }
+.ls-table tr.ls-muted th, .ls-table tr.ls-muted td { color: #8795a3; }
+.ls-table tr.ls-all-row th, .ls-table tr.ls-all-row td { font-weight: 600; border-top: 2px solid #c3ccd5; }
