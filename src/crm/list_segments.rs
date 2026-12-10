@@ -20,6 +20,8 @@ use super::*;
 
 const PIPELINES: [&str; 2] = ["753186575", "default"];
 const PAGE: u32 = 200;
+/// 1 ページの一時的な失敗をやり直す回数 (10・20・…・60 秒あけて)
+const PAGE_RETRIES: u32 = 8;
 /// 前の読み込みから、この時間を過ぎた要求で読み直す
 const STALE_AFTER: Duration = Duration::from_secs(60 * 60);
 /// 「最新にする」で読み直せる間隔
@@ -427,7 +429,18 @@ async fn read_pipeline(
             "properties": PROPS,
             "limit": PAGE,
         });
-        let v = client.search("deals", body).await?;
+        // 一時的な失敗 (関所の混雑・429・5xx など) はそのページだけやり直す (読み込み全体を捨てない)
+        let mut attempt = 0u32;
+        let v = loop {
+            match client.search("deals", body.clone()).await {
+                Ok(v) => break v,
+                Err(e) if e.is_transient() && attempt < PAGE_RETRIES => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_secs(u64::from(attempt.min(6)) * 10)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        };
         if first {
             let total = v.get("total").and_then(Value::as_u64).unwrap_or(0);
             store.expected.fetch_add(total, Ordering::Relaxed);
