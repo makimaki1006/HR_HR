@@ -44,11 +44,11 @@ export const HEARING_CATEGORY_SOURCE = 'ouboriyuukategori_hiaringu';
 
 export type ReportScope = 'deal' | 'listing';
 /** 決まった名前のスライド。求人ごとのスライドは `listing:<求人ID>`（現状と課題仮説）・`measure:<求人ID>`（次の施策）。数字の表の続きは `numbers:<枚目>`。 */
-export type FixedSlideId = 'cover' | 'toc' | 'listings' | 'route' | 'goals' | 'numbers' | 'review' | 'trend' | 'changes' | 'applicants' | 'reasons' | 'around' | 'policy' | 'plan' | 'closing';
+export type FixedSlideId = 'cover' | 'toc' | 'listings' | 'route' | 'goals' | 'numbers' | 'funnel' | 'review' | 'trend' | 'bench' | 'changes' | 'applicants' | 'reasons' | 'around' | 'policy' | 'plan' | 'closing';
 export type SlideId = FixedSlideId | `numbers:${string}` | `listing:${string}` | `measure:${string}`;
 export const SLIDE_NAMES: Record<FixedSlideId, string> = {
-  cover: '表紙', toc: '目次', listings: '掲載求人', route: '採用の導線', goals: '採用手法別の進捗', numbers: '数字の表', review: '総評と前回との比較',
-  trend: '応募の推移', changes: '変えたことと前後の応募', applicants: '応募者の傾向', reasons: '応募理由', around: '周りの求人の様子',
+  cover: '表紙', toc: '目次', listings: '掲載求人', route: '採用の導線', goals: '採用手法別の進捗', numbers: '数字の表', funnel: '閲覧から応募まで', review: '総評と前回との比較',
+  trend: '応募の推移', bench: 'ふつうの場合との比べ', changes: '変えたことと前後の応募', applicants: '応募者の傾向', reasons: '応募理由', around: '周りの求人の様子',
   policy: '応募者への対応方針', plan: '次回までの目標と行動計画', closing: 'アンケートと次回の日程',
 };
 /** 定期ミーティングの資料の並びに無い、補足のスライド。画面では最初は入れない（左で選べば入る）。 */
@@ -73,10 +73,14 @@ const MAX_AIRWORK_ROWS = 4;
 const NUMBER_LINES_PER_SLIDE = 9;
 /** ご契約からの合計（面接・採用）の段が使う行の数。 */
 const TOTALS_LINES = 4;
-/** 求人名が折り返さずに入る文字数（表示回数などの列があるとき／応募数だけのとき）。 */
-const NUMBER_LABEL_CHARS = { perf: 35, plain: 55 } as const;
-/** 求人ごとのスライド（現状と課題仮説）を作る求人の数。 */
+/** 求人名が折り返さずに入る文字数（応募開始数の列もあるとき／表示回数などの列があるとき／応募数だけのとき）。 */
+const NUMBER_LABEL_CHARS = { starts: 30, perf: 35, plain: 55 } as const;
+/** 求人ごとのスライド（現状と課題仮説）を作る求人の数（既定）。 */
 export const MAX_DETAIL_LISTINGS = 6;
+/** 求人ごとのスライドの数を選べる上限（「全部」が多いときもここまで）。 */
+export const DETAIL_LISTINGS_LIMIT = 30;
+/** 求人ごとのスライドのグラフの形。 */
+export type ListingChart = 'line' | 'bar';
 /** 掲載求人のスライドに並べる求人名の数。 */
 const MAX_LISTING_NAMES = 10;
 /** 職種ごとの目標・対応方針の場合分けの欄の数。 */
@@ -134,6 +138,12 @@ export interface ReportInput {
   /** 案件の面接・採用を読み込めなかった（未入力とは区別して、外した理由に書く）。 */
   outcomesFailed?: boolean | undefined;
   applicants: ReportApplicants;
+  /**
+   * 案件ページの「週ごとの応募」の比べる線（この案件の求人がふつうに応募を集めた場合の累計）。start は通しの開始日、
+   * expected[k] は start から 7×k 日目までの予想。案件の報告だけ。読めなかったときは null と理由（benchMissing）。
+   */
+  bench?: { start: string; expected: number[]; contracts: number; population: number; populationFrom: string | null } | null | undefined;
+  benchMissing?: string | undefined;
   /** 競合調査の月ごとの記録（求人の報告だけ。案件の報告では読まない）。 */
   competitor?: readonly CompetitorMonth[] | undefined;
   /** 求人の一部しか数えていない理由（求人が多くて切った等）。あれば件数を使うスライドを外す。 */
@@ -183,22 +193,42 @@ export interface ReportOptions {
   off?: readonly string[] | undefined;
   /** 面接・採用（案件に手入力した累計）を出すか。既定は出す（2026-11-16 利用者決定）。媒体の費用は報告に書かない。 */
   include?: { outcomes?: boolean } | undefined;
+  /** 求人ごとのスライドを作る求人の数（応募の多い順）。省くと 6。1〜30。 */
+  detailCount?: number | undefined;
+  /** 求人ごとのスライドのグラフの形。省くと折れ線。 */
+  chart?: ListingChart | undefined;
+  /** ふつうの場合との比べの形（累計の折れ線と比べる線／数字だけ）。省くと折れ線。 */
+  benchChart?: BenchChart | undefined;
 }
+
+/** ふつうの場合との比べの形。 */
+export type BenchChart = 'line' | 'number';
+/** ふつうの場合との比べの1点（週の終わりまでの累計）。 */
+export interface BenchPoint { label: string; actual: number; expected: number | null }
 
 export interface Bar { label: string; count: number }
 export interface TrendBar extends Bar { marks: string[] }
 export interface ChangeCard { date: string; listingId: string; title: string; what: string; before: number; after: number }
 export interface Kpi { label: string; value: string; sub: string | null }
 /** 数字の表の1行。分からない数は null（紙では「—」）。 */
-export interface NumberRow { label: string; impressions: number | null; clicks: number | null; ctr: string | null; applications: number | null }
+export interface NumberRow { label: string; impressions: number | null; clicks: number | null; ctr: string | null; applyStarts: number | null; applications: number | null }
 export interface NumberGroup { name: string | null; period: string | null; rows: NumberRow[]; total: NumberRow | null }
 export interface TextBox { title: string; lines: string[] }
+/** 求人ごとのグラフの1週（月〜日）。分からない数は null。 */
+export interface ListingWeek { start: string; label: string; impressions: number | null; clicks: number | null; applications: number | null }
+/** 閲覧から応募までの1段。value が null なら「—」。partial: 数字が空の週を足さずに出した合計（※）。 */
+export interface FunnelStep { label: string; value: number | null; partial: boolean }
+/** 段から次の段へ進んだ割合。 */
+export interface FunnelRate { label: string; value: string | null; partial: boolean }
+export interface FunnelMedia { name: string; steps: FunnelStep[]; rates: FunnelRate[]; /** 「—」にした段の理由。 */ missing: string[]; /** 同じ週に当社で記録した応募（この媒体の求人、応募日で数える）。応募日を読めない求人だけなら null。 */ ours: number | null }
 
-interface NumbersSlide { kind: 'numbers'; hasPerf: boolean; groups: NumberGroup[]; /** ご契約からの合計（面接・採用）。期間の数字とは別の段に出す。 */ totals: { heading: string; kpis: Kpi[] } | null }
+interface NumbersSlide { kind: 'numbers'; hasPerf: boolean; /** 応募開始数の列を出すか（記録のある求人があるとき）。 */ hasStarts: boolean; groups: NumberGroup[]; /** ご契約からの合計（面接・採用）。期間の数字とは別の段に出す。 */ totals: { heading: string; kpis: Kpi[] } | null }
 /** blank: 文章が未記入のスライド。画面には書く場所として出すが、PDF・目次には入れない。 */
-interface SlideBase { name: string; kicker: string; headline: string; note: string | null; blank?: boolean | undefined }
+/** period: 下の帯に小さく出す、そのスライドが数に使った期間（期間を使わないスライドは無し）。 */
+interface SlideBase { name: string; kicker: string; headline: string; note: string | null; blank?: boolean | undefined; period?: string | null | undefined }
 export type Slide = SlideBase & (
-  | { id: 'cover'; kind: 'cover'; addressee: string; title: string; subtitle: string; footer: string }
+  /** period: 報告期間（比べる期間を使うスライドを出すときは、それも添える）。 */
+  | { id: 'cover'; kind: 'cover'; addressee: string; title: string; subtitle: string; period: string; footer: string }
   | { id: 'toc'; kind: 'toc'; items: string[] }
   | { id: 'listings'; kind: 'listings'; names: string[]; total: number }
   | { id: 'route'; kind: 'route'; nodes: string[]; message: string }
@@ -207,8 +237,10 @@ export type Slide = SlideBase & (
   /** 数字の表の続き（行が多くて1枚に入らない分）。 */
   | ({ id: `numbers:${string}` } & NumbersSlide)
   | { id: 'review'; kind: 'review'; points: string[]; columns: string[]; compare: { label: string; cells: string[] }[]; outlook: string[] }
-  | { id: `listing:${string}`; kind: 'listing'; facts: Kpi[]; hypothesis: string[] }
+  | { id: `listing:${string}`; kind: 'listing'; facts: Kpi[]; hypothesis: string[]; chart: ListingChart; weeks: ListingWeek[] }
+  | { id: 'funnel'; kind: 'funnel'; media: FunnelMedia[] }
   | { id: 'trend'; kind: 'trend'; unit: 'week' | 'month'; bars: TrendBar[] }
+  | { id: 'bench'; kind: 'bench'; chart: BenchChart; points: BenchPoint[]; kpis: Kpi[] }
   | { id: 'changes'; kind: 'changes'; cards: ChangeCard[] }
   | { id: 'applicants'; kind: 'applicants'; total: number; groups: { title: string; rows: Bar[] }[] }
   | { id: 'reasons'; kind: 'reasons'; n: number; bars: Bar[] }
@@ -225,6 +257,8 @@ export interface ReportResult {
   period: { from: string; to: string; previousFrom: string; previousTo: string; clamped: boolean };
   /** 求人ごとのスライドを作った求人（文章を書く欄に使う）。 */
   detailListings: { id: string; title: string }[];
+  /** 求人ごとのスライドを作れる求人の数（スライドの数を選ぶ欄に使う）。 */
+  detailAvailable: number;
 }
 
 const num = (value: string) => String(Number(value));
@@ -486,7 +520,7 @@ export function initialPeriods(mtgDates: readonly string[] | null | undefined, a
 
 // ---- 媒体の数字（表示回数・クリック数） ----
 
-export interface PerfSum { impressions: number; clicks: number; from: string; to: string }
+export interface PerfSum { impressions: number; clicks: number; /** 応募開始数。記録の無い週が1つでもあれば null。 */ applyStarts: number | null; from: string; to: string }
 /**
  * 期間にすっぽり入る週の記録を足す。期間をまたぐ週は入れない（どちらの期間の数か分けられないため）。
  * 入る週が無い・数が空の週がある・週が途中で欠けているときは null（一部だけの数を出さない）。from〜to は実際に足した週の範囲。
@@ -498,13 +532,15 @@ export function perfBetween(rows: readonly HrhPerformanceRow[] | null | undefine
   if (!first || !last) return null;
   let impressions = 0;
   let clicks = 0;
+  let applyStarts: number | null = 0;
   for (const [index, row] of inside.entries()) {
     const before = inside[index - 1];
     if (row.impressions === null || row.clicks === null || (before && addDays(before.period_end, 1) !== row.period_start)) return null;
     impressions += row.impressions;
     clicks += row.clicks;
+    applyStarts = applyStarts === null || row.apply_starts == null ? null : applyStarts + row.apply_starts;
   }
-  return { impressions, clicks, from: first.period_start, to: last.period_end };
+  return { impressions, clicks, applyStarts, from: first.period_start, to: last.period_end };
 }
 const count = (value: number) => value.toLocaleString('ja-JP');
 /** クリック率（クリック数 ÷ 表示回数）。小数1桁。 */
@@ -517,11 +553,15 @@ const rangeText = (from: string, to: string) => `${slashDay(from)}〜${slashDay(
 export const lines = (text: string | undefined) => (text ?? '').split('\n').map(line => line.trim()).filter(Boolean);
 
 interface Counted { listing: ReportListing; label: string; cur: PerfSum | null; prev: PerfSum | null; apps: number | null; prevApps: number | null }
-const sumPerf = (list: readonly Counted[], key: 'cur' | 'prev'): { impressions: number; clicks: number } | null =>
-  list.length && list.every(item => item[key]) ? { impressions: list.reduce((sum, item) => sum + (item[key]?.impressions ?? 0), 0), clicks: list.reduce((sum, item) => sum + (item[key]?.clicks ?? 0), 0) } : null;
+interface PerfCells { impressions: number; clicks: number; applyStarts: number | null }
+const sumPerf = (list: readonly Counted[], key: 'cur' | 'prev'): PerfCells | null =>
+  list.length && list.every(item => item[key]) ? {
+    impressions: list.reduce((sum, item) => sum + (item[key]?.impressions ?? 0), 0), clicks: list.reduce((sum, item) => sum + (item[key]?.clicks ?? 0), 0),
+    applyStarts: list.every(item => item[key]?.applyStarts != null) ? list.reduce((sum, item) => sum + (item[key]?.applyStarts ?? 0), 0) : null,
+  } : null;
 const sumApps = (list: readonly Counted[]): number | null => list.every(item => item.apps !== null) ? list.reduce((sum, item) => sum + (item.apps ?? 0), 0) : null;
-function numberRow(label: string, perf: { impressions: number; clicks: number } | null, applications: number | null): NumberRow {
-  return { label, impressions: perf?.impressions ?? null, clicks: perf?.clicks ?? null, ctr: ctrText(perf), applications };
+function numberRow(label: string, perf: PerfCells | null, applications: number | null): NumberRow {
+  return { label, impressions: perf?.impressions ?? null, clicks: perf?.clicks ?? null, ctr: ctrText(perf), applyStarts: perf?.applyStarts ?? null, applications };
 }
 /** 表の1つのまとまり（AirWork 以外／AirWork）。行が多いときは残りを1行にまとめる。 */
 function numberGroup(name: string | null, list: readonly Counted[], limit: number, withTotal: boolean): NumberGroup | null {
@@ -536,8 +576,8 @@ function numberGroup(name: string | null, list: readonly Counted[], limit: numbe
   return { name, period: from && to ? rangeText(from, to) : null, rows, total: withTotal && list.length > 1 ? numberRow('合計', sumPerf(list, 'cur'), sumApps(list)) : null };
 }
 /** 数字の表を、1枚に入る行の数で分ける。媒体の途中で分けたときは、次の1枚の見出しに「（続き）」を付ける。長い求人名は折り返す分も数える。 */
-function paginateNumbers(groups: readonly NumberGroup[], hasPerf: boolean, withTotals: boolean): NumberGroup[][] {
-  const width = hasPerf ? NUMBER_LABEL_CHARS.perf : NUMBER_LABEL_CHARS.plain;
+function paginateNumbers(groups: readonly NumberGroup[], hasPerf: boolean, hasStarts: boolean, withTotals: boolean): NumberGroup[][] {
+  const width = hasStarts ? NUMBER_LABEL_CHARS.starts : hasPerf ? NUMBER_LABEL_CHARS.perf : NUMBER_LABEL_CHARS.plain;
   const cost = (row: NumberRow) => Math.max(1, Math.ceil(Array.from(row.label).length / width));
   const pages: NumberGroup[][] = [[]];
   let used = 0;
@@ -565,6 +605,66 @@ function paginateNumbers(groups: readonly NumberGroup[], hasPerf: boolean, withT
 }
 const arrow = (before: string | null, after: string | null) => before === null && after === null ? '—' : `${before ?? '—'} → ${after ?? '—'}`;
 const countOrNull = (value: number | null | undefined, unit = '') => value == null ? null : `${count(value)}${unit}`;
+
+/**
+ * 求人ごとのグラフの週（月〜日）。期間にかかる週を並べる。
+ * 表示回数・クリック数は媒体の週の記録のうち、期間にすっぽり入る週だけ（数字の表と同じ）。応募は当社で記録した応募日で、期間の中の日だけ数える。
+ */
+export function listingWeeks(listing: Pick<ReportListing, 'byDate' | 'perf'>, from: string, to: string): ListingWeek[] {
+  const end = addDays(to, 1);
+  const weeks: ListingWeek[] = [];
+  for (let week = weekStart(from); week <= to; week = addDays(week, 7)) {
+    const start = week < from ? from : week;
+    const stop = addDays(week, 7) < end ? addDays(week, 7) : end;
+    const row = (listing.perf ?? []).find(item => weekStart(item.period_start) === week && item.period_start >= from && item.period_end <= to);
+    weeks.push({
+      start: week, label: shortDay(week),
+      impressions: row?.impressions ?? null, clicks: row?.clicks ?? null,
+      applications: listing.byDate ? countApplications(listing.byDate, start, stop) : null,
+    });
+  }
+  return weeks;
+}
+
+const FUNNEL_STEPS = [
+  { key: 'impressions', label: '表示回数' }, { key: 'clicks', label: 'クリック' }, { key: 'apply_starts', label: '応募開始' }, { key: 'applications', label: '応募' },
+] as const;
+const FUNNEL_RATES = ['クリック率', '応募開始率', '応募率'] as const;
+/**
+ * 閲覧から応募まで（媒体ごと）。案件ページの「媒体ごと」の閲覧から応募までと同じ数え方: 求人の週の記録を足し、数字が空の週は足さずに ※ を付ける。
+ * 足す週は、期間にすっぽり入る週（数字の表と同じ）。応募は媒体の記録の応募。記録の週が無い媒体は入れない。
+ */
+export function funnelMedia(listings: readonly Pick<ReportListing, 'media' | 'perf' | 'byDate'>[], from: string, to: string): FunnelMedia[] {
+  const out: FunnelMedia[] = [];
+  for (const media of ['hrh', 'airwork'] as const) {
+    const mine = listings.filter(listing => listing.media === media);
+    const rows = mine.flatMap(listing => (listing.perf ?? []).filter(row => row.period_start >= from && row.period_end <= to));
+    if (!rows.length) continue;
+    // 当社の記録は、媒体の記録がある週（期間にすっぽり入る週）と同じ日で数える。
+    const weeks = [...new Map(rows.map(row => [row.period_start, row.period_end])).entries()];
+    const known = mine.filter(listing => listing.byDate);
+    const ours = known.length ? weeks.reduce((sum, [start, end]) => sum + known.reduce((acc, listing) => acc + countApplications(listing.byDate ?? undefined, start, addDays(end, 1)), 0), 0) : null;
+    const steps: FunnelStep[] = FUNNEL_STEPS.map(step => {
+      let value: number | null = null;
+      let partial = false;
+      for (const row of rows) {
+        const v = row[step.key];
+        if (v == null) partial = true;
+        else value = (value ?? 0) + v;
+      }
+      return { label: step.label, value, partial: partial && value !== null };
+    });
+    const rates: FunnelRate[] = FUNNEL_RATES.map((label, i) => {
+      const top = steps[i + 1];
+      const bottom = steps[i];
+      const value = top?.value != null && bottom?.value ? `${(top.value / bottom.value * 100).toFixed(1)}%` : null;
+      return { label, value, partial: value !== null && (top?.partial === true || bottom?.partial === true) };
+    });
+    const missing = steps.filter(step => step.value === null).map(step => step.label);
+    out.push({ name: MEDIA_LABELS[media], steps, rates, missing, ours });
+  }
+  return out;
+}
 
 export function buildReport(input: ReportInput, options: ReportOptions): ReportResult {
   const { from, to, clamped } = clampPeriod(options.from, options.to, input.asOf);
@@ -607,13 +707,15 @@ export function buildReport(input: ReportInput, options: ReportOptions): ReportR
   const airwork = counted.filter(item => item.listing.media === 'airwork');
   const hasPerf = counted.some(item => item.cur !== null);
   const hasNumbers = counted.length > 0 && (hasPerf || counted.some(item => item.apps !== null));
-  const detail = hasNumbers ? counted.slice(0, MAX_DETAIL_LISTINGS) : [];
+  const detailCount = Math.min(DETAIL_LISTINGS_LIMIT, Math.max(1, Math.floor(options.detailCount ?? MAX_DETAIL_LISTINGS)));
+  const detail = hasNumbers ? counted.slice(0, detailCount) : [];
+  const chart: ListingChart = options.chart ?? 'line';
 
   // 表紙
   const footer = [options.sender.trim(), options.owner.trim() ? `担当：${options.owner.trim()}` : ''].filter(Boolean).join(' ／ ');
   const addressee = options.addressee.trim();
   const title = options.subject.trim() || DEFAULT_TITLE;
-  slides.push({ id: 'cover', kind: 'cover', name: SLIDE_NAMES.cover, kicker: '', headline: title, note: null, addressee: addressee ? `${addressee} 御中` : '', title, subtitle: `定期MTG ${slashDay(options.createdOn)}`, footer });
+  slides.push({ id: 'cover', kind: 'cover', name: SLIDE_NAMES.cover, kicker: '', headline: title, note: null, addressee: addressee ? `${addressee} 御中` : '', title, subtitle: `定期MTG ${slashDay(options.createdOn)}`, period: `報告期間 ${rangeText(from, to)}`, footer });
 
   // 掲載求人
   const live = input.listings.filter(listing => !listing.ended);
@@ -640,11 +742,16 @@ export function buildReport(input: ReportInput, options: ReportOptions): ReportR
 
   // 数字の表
   const periodNote = `期間：${rangeText(from, to)}`;
+  // 下の帯の期間。今回だけ使うスライドと、前回と比べるスライド。
+  const periodFoot = `期間 ${rangeText(from, to)}`;
+  const compareFoot = `${periodFoot}（比べる期間 ${rangeText(previousFrom, previousTo)}）`;
   if (!hasNumbers) {
     exclude('numbers', counted.length ? '応募日別の件数も、媒体の週ごとの記録も読み込めなかったため' : '期間中に掲載していた求人が無いため');
     exclude('review', '数字の表を作れないため');
   } else {
-    excluded.push({ name: '数字の表（応募開始数）', reason: '応募開始数は案件管理に記録が無いため、表に入れていません' });
+    const hasStarts = counted.some(item => item.cur?.applyStarts != null);
+    if (hasPerf && !hasStarts) excluded.push({ name: '数字の表（応募開始数）', reason: 'この期間の週の記録に応募開始数が無いため、表に入れていません' });
+    else if (hasStarts && counted.some(item => item.cur !== null && item.cur.applyStarts === null)) excluded.push({ name: '数字の表（応募開始数）', reason: '応募開始数の記録が無い週を含む求人は「—」にしています' });
     if (!hasPerf) excluded.push({ name: '数字の表（表示回数・クリック数）', reason: 'この期間にすっぽり入る週の記録がまだ取れていないため、応募数だけの表にしています' });
     else {
       const missing = counted.filter(item => item.cur === null);
@@ -667,15 +774,33 @@ export function buildReport(input: ReportInput, options: ReportOptions): ReportR
     const totals = totalKpis.length && input.outcomes ? { heading: `ご契約からの合計（${shortDay(input.outcomes.readOn)} 時点）`, kpis: totalKpis } : null;
     const perfPeriods = groups.filter(group => group.period && group.period !== rangeText(from, to)).map(group => `${group.name ?? '表示回数・クリック数'}：${group.period ?? ''}`);
     // 行が多いときは次の1枚に分ける（枠からはみ出して下の帯と重ならないように）。合計の段は最後の1枚に入れる。
-    const pages = paginateNumbers(groups, hasPerf, totals !== null);
+    const pages = paginateNumbers(groups, hasPerf, hasStarts, totals !== null);
     pages.forEach((pageGroups, i) => {
       const last = i === pages.length - 1;
       const more = pages.length > 1 ? `（${String(i + 1)}/${String(pages.length)}）` : '';
       slides.push({
         id: i === 0 ? 'numbers' : `numbers:${String(i + 1)}`, kind: 'numbers', name: `${SLIDE_NAMES.numbers}${more}`, kicker: SECTIONS.results, headline: `期間中の数字${more}`,
-        note: `${[periodNote, ...perfPeriods].join('\u3000')}。応募数は当社で記録した応募日で数えています。`, hasPerf, groups: pageGroups, totals: last ? totals : null,
+        note: `${[periodNote, ...perfPeriods].join('\u3000')}。応募数は当社で記録した応募日で数えています。`, period: periodFoot, hasPerf, hasStarts, groups: pageGroups, totals: last ? totals : null,
       });
     });
+
+    // 閲覧から応募まで（媒体ごと）
+    const funnel = funnelMedia(input.listings, from, to);
+    if (partial.length) exclude('funnel', `求人の一部しか数えられないため（${partial.join('。')}）`);
+    else if (!funnel.length) exclude('funnel', 'この期間にすっぽり入る週の、媒体の記録がまだ取れていないため');
+    else {
+      const notes = funnel.filter(item => item.missing.length).map(item => `${item.name}の${item.missing.join('・')}は記録が無いため「—」です`);
+      const marked = funnel.some(item => item.steps.some(step => step.partial));
+      slides.push({
+        id: 'funnel', kind: 'funnel', name: SLIDE_NAMES.funnel, kicker: SECTIONS.results, headline: '閲覧から応募まで',
+        note: [
+          `媒体の週ごとの記録（期間にすっぽり入る週）を媒体ごとに足しています。棒の「応募」は媒体の記録の数です。下の「当社で記録した応募」は、同じ週に当社で記録した応募日で数えた数で、数字の表の応募数と同じ数え方です（媒体は応募の操作を、当社は届いた応募を数えるため、数が違うことがあります）。棒の高さは 1・10・100… と桁ごとの目盛りです。`,
+          ...notes.map(text => `${text}。`),
+          marked ? '※ は、その数字が空の週を足さずに出した合計です。' : '',
+        ].join(''),
+        period: periodFoot, media: funnel,
+      });
+    }
 
     // 総評と前回との比較
     const points = lines(texts.overall);
@@ -691,7 +816,7 @@ export function buildReport(input: ReportInput, options: ReportOptions): ReportR
     if (!points.length) excluded.push({ name: '総評', reason: '総評が未記入のため、前回との比較だけを出しています' });
     slides.push({
       id: 'review', kind: 'review', name: SLIDE_NAMES.review, kicker: SECTIONS.results, headline: '総評と前回との比較',
-      note: `前回：${rangeText(previousFrom, previousTo)}（${String(daysBetween(previousFrom, previousEnd))}日間）\u3000今回：${rangeText(from, to)}（${String(length)}日間）。「前回 → 今回」の順です。`, points, columns, compare, outlook,
+      note: `前回：${rangeText(previousFrom, previousTo)}（${String(daysBetween(previousFrom, previousEnd))}日間）\u3000今回：${rangeText(from, to)}（${String(length)}日間）。「前回 → 今回」の順です。`, period: compareFoot, points, columns, compare, outlook,
     });
 
     // 求人ごとの現状と課題仮説
@@ -706,12 +831,15 @@ export function buildReport(input: ReportInput, options: ReportOptions): ReportR
       }
       if (item.apps !== null) facts.push({ label: '応募数', value: `${count(item.apps)}件`, sub: item.prevApps === null ? null : `前回 ${count(item.prevApps)}件` });
       const name = item.label;
+      const weeks = listingWeeks(item.listing, from, to);
       slides.push({
         id: `listing:${item.listing.id}`, kind: 'listing', name: `現状と課題仮説：${name}`, kicker: SECTIONS.results,
-        headline: text.catch.trim() ? `${name}｜${text.catch.trim()}` : name, note: periodNote, facts, hypothesis: lines(text.hypothesis),
+        headline: text.catch.trim() ? `${name}｜${text.catch.trim()}` : name,
+        note: weeks.some(week => week.impressions !== null) ? '週ごとの推移（月〜日）。表示回数・クリック数は媒体の週の記録（期間にすっぽり入る週）、応募数は当社で記録した応募日で数えています。' : '週ごとの応募数（月〜日、当社で記録した応募日）。表示回数・クリック数は、この期間にすっぽり入る週の記録がまだありません。',
+        period: item.prev !== null || item.prevApps !== null ? compareFoot : periodFoot, facts, hypothesis: lines(text.hypothesis), chart, weeks,
       });
     }
-    if (counted.length > detail.length) excluded.push({ name: '求人ごとのスライド', reason: `求人ごとのスライドは応募の多い ${String(MAX_DETAIL_LISTINGS)}件までです（ほか ${String(counted.length - detail.length)}件は数字の表だけ）` });
+    if (counted.length > detail.length) excluded.push({ name: '求人ごとのスライド', reason: `求人ごとのスライドは応募の多い ${String(detail.length)}件にしています（ほか ${String(counted.length - detail.length)}件は数字の表だけ）` });
   }
 
   // ---- 補足（定期ミーティングの資料の並びには無い。画面で選んだときだけ入れる） ----
@@ -721,12 +849,25 @@ export function buildReport(input: ReportInput, options: ReportOptions): ReportR
     if (partial.length) exclude('trend', `求人の一部しか数えられないため（${partial.join('。')}）`);
     else {
       const trend = trendBars(input, from, to, changes.map(change => ({ date: change.date, what: change.what })));
-      slides.push({ id: 'trend', kind: 'trend', name: SLIDE_NAMES.trend, kicker: SLIDE_NAMES.trend, headline: trendHeadline(trend.bars, trend.unit, trend.starts, trend.full), note: `${trend.unit === 'week' ? '週' : '月'}ごとの応募件数（当社で記録した応募日）。応募は掲載の時期やほかの求人の動きでも変わります。`, unit: trend.unit, bars: trend.bars });
+      slides.push({ id: 'trend', kind: 'trend', name: SLIDE_NAMES.trend, kicker: SLIDE_NAMES.trend, headline: trendHeadline(trend.bars, trend.unit, trend.starts, trend.full), note: `${trend.unit === 'week' ? '週' : '月'}ごとの応募件数（当社で記録した応募日）。応募は掲載の時期やほかの求人の動きでも変わります。`, period: periodFoot, unit: trend.unit, bars: trend.bars });
+    }
+    // ふつうの場合との比べ（案件ページの「週ごとの応募」と同じ比べる線と数え方。累計は通しの開始日から）
+    if (input.scope === 'deal') {
+      const bench = input.bench;
+      if (!bench) exclude('bench', input.benchMissing ?? '比べる線を読み込めなかったため');
+      else if (partial.length) exclude('bench', `求人の一部しか数えられないため（${partial.join('。')}）`);
+      else if (input.listings.some(listing => listing.byDate === null)) exclude('bench', '応募日別の件数を読み込めない求人があるため');
+      else {
+        const slide = benchSlide(input, bench, options.benchChart ?? 'line');
+        if (slide) slides.push(slide); else exclude('bench', '通しの開始から1週たっていないため');
+      }
     }
     // 変えたことと前後の応募（求人ごとの数なので、ほかの求人が数えられなくても出せる）
     if (completeCards.length) {
       const shown = completeCards.slice(-MAX_CHANGE_CARDS);
-      slides.push({ id: 'changes', kind: 'changes', name: SLIDE_NAMES.changes, kicker: SLIDE_NAMES.changes, headline: changesHeadline(shown), note: '前後の4週の応募件数。応募は掲載の時期やほかの求人の動きでも変わるため、変更だけが理由とは限りません。', cards: shown });
+      // 見直しの日は期間内でも、数えた応募は前後4週。実際に数えた範囲を帯に書く。
+      const span = rangeText(addDays(shown[0]?.date ?? from, -WINDOW_DAYS), addDays(shown.at(-1)?.date ?? to, WINDOW_DAYS - 1));
+      slides.push({ id: 'changes', kind: 'changes', name: SLIDE_NAMES.changes, kicker: SLIDE_NAMES.changes, headline: changesHeadline(shown), note: '前後の4週の応募件数。応募は掲載の時期やほかの求人の動きでも変わるため、変更だけが理由とは限りません。', period: `応募を数えた期間 ${span}（見直しの前後4週）`, cards: shown });
       if (completeCards.length < changes.length) excluded.push({ name: SLIDE_NAMES.changes, reason: `前後4週の応募データがそろっていない見直し ${String(changes.length - completeCards.length)}件は外しています` });
     } else exclude('changes', changes.length ? '期間中の見直しは、どれも前後4週の応募データがそろっていないため' : '期間中に本文・画像の見直しが無いため');
   }
@@ -739,14 +880,14 @@ export function buildReport(input: ReportInput, options: ReportOptions): ReportR
     const groups = applicantGroups(rowsInPeriod);
     const total = rowsInPeriod.length;
     const prefix = current !== null && !partial.length && total === current ? `期間中の応募 ${String(total)}件の内訳（件）。` : `期間中の応募のうち ${String(total)}件の内訳（件）。`;
-    slides.push({ id: 'applicants', kind: 'applicants', name: SLIDE_NAMES.applicants, kicker: SLIDE_NAMES.applicants, headline: applicantsHeadline(groups, total), note: `${prefix}3件未満の都道府県は「その他」にまとめています。`, total, groups });
+    slides.push({ id: 'applicants', kind: 'applicants', name: SLIDE_NAMES.applicants, kicker: SLIDE_NAMES.applicants, headline: applicantsHeadline(groups, total), note: `${prefix}3件未満の都道府県は「その他」にまとめています。`, period: periodFoot, total, groups });
   }
 
   // 応募理由
   if (!reasons) exclude('reasons', input.applicants.missingReason ?? '応募理由を読み込めなかったため');
   else if (!reasons.ok) exclude('reasons', reasons.reason);
   else if (reasons.n === 0) exclude('reasons', '期間中に、お電話で応募理由をうかがって分類した応募が無いため');
-  else slides.push({ id: 'reasons', kind: 'reasons', name: SLIDE_NAMES.reasons, kicker: SLIDE_NAMES.reasons, headline: reasonsHeadline(reasons.bars), note: `お電話で応募理由をうかがえた ${String(reasons.n)}件の内訳。1件で複数の理由をうかがった場合は、それぞれに数えています。`, n: reasons.n, bars: reasons.bars });
+  else slides.push({ id: 'reasons', kind: 'reasons', name: SLIDE_NAMES.reasons, kicker: SLIDE_NAMES.reasons, headline: reasonsHeadline(reasons.bars), note: `お電話で応募理由をうかがえた ${String(reasons.n)}件の内訳。1件で複数の理由をうかがった場合は、それぞれに数えています。`, period: periodFoot, n: reasons.n, bars: reasons.bars });
 
   // 周りの求人の様子（競合調査の記録。期間の終わりまでに記録した、いちばん新しい月を 1 枚に写す。判定は付けない）
   if (input.scope === 'deal') exclude('around', '競合調査は求人ごとの記録のため、案件の報告には入れていません（求人の報告で出せます）');
@@ -770,6 +911,7 @@ export function buildReport(input: ReportInput, options: ReportOptions): ReportR
         id: 'around', kind: 'around', name: SLIDE_NAMES.around, kicker: before ? `${SLIDE_NAMES.around}（${num(record.month.slice(5, 7))}月の調査・期間より前）` : SLIDE_NAMES.around,
         headline: median === null ? `${when}に調べた周りの求人は ${String(record.count.total)}件でした` : `${when}に調べた周りの求人は ${String(record.count.total)}件、給与の下限の中央値は ${salaryText(median, unit)}でした`,
         note: `${fullDayJa(day)}に Indeed で調べた周りの求人（${place}）${before ? '。報告の期間より前の調査です' : ''}。下の棒は、求人票によく出てくる言葉と、その言葉がある求人の件数です。`,
+        period: `調査日 ${slashDay(day)}`,
         kpis, bars: record.keywords_top5.map(([word, n]) => ({ label: word, count: n })),
       });
     }
@@ -812,13 +954,16 @@ export function buildReport(input: ReportInput, options: ReportOptions): ReportR
   const on = (test: (slide: Slide) => boolean) => slides.some(slide => !off.has(slide.id) && !slide.blank && test(slide));
   const items = [
     on(slide => ['listings', 'route', 'goals'].includes(slide.kind)) ? SECTIONS.listings : null,
-    on(slide => ['numbers', 'review', 'listing', 'trend', 'changes', 'applicants', 'reasons', 'around'].includes(slide.kind)) ? SECTIONS.results : null,
+    on(slide => ['numbers', 'funnel', 'review', 'listing', 'trend', 'bench', 'changes', 'applicants', 'reasons', 'around'].includes(slide.kind)) ? SECTIONS.results : null,
     on(slide => ['policy', 'measure', 'plan'].includes(slide.kind)) ? SECTIONS.proposal : null,
     on(slide => slide.kind === 'closing') ? SECTIONS.survey : null,
   ].filter((item): item is NonNullable<typeof item> => item !== null);
+  // 表紙の報告期間。前回と比べるスライドを出すときだけ、比べる期間も添える。
+  const cover = slides[0];
+  if (cover?.kind === 'cover' && on(slide => slide.kind === 'review' || (slide.kind === 'listing' && slide.period === compareFoot))) cover.period = `報告期間 ${rangeText(from, to)}（比べる期間 ${rangeText(previousFrom, previousTo)}）`;
   slides.splice(1, 0, { id: 'toc', kind: 'toc', name: SLIDE_NAMES.toc, kicker: '', headline: '目次', note: null, items });
 
-  return { slides, excluded, period: { from, to, previousFrom, previousTo, clamped }, detailListings: detail.map(item => ({ id: item.listing.id, title: item.listing.title })) };
+  return { slides, excluded, period: { from, to, previousFrom, previousTo, clamped }, detailListings: detail.map(item => ({ id: item.listing.id, title: item.listing.title })), detailAvailable: hasNumbers ? counted.length : 0 };
 }
 
 // ---- 下書き（期間・表紙・入れるスライド・書いた文章）。画面の中だけに持つ ----
@@ -838,5 +983,53 @@ export interface ReportDraft {
   off: string[];
   /** 面接・採用（ご契約からの合計）を出すか。未指定は出す。 */
   outcomes?: boolean | undefined;
+  /** 求人ごとのスライドの数。未指定は 6。 */
+  detailCount?: number | undefined;
+  /** 求人ごとのスライドのグラフの形。未指定は折れ線。 */
+  chart?: ListingChart | undefined;
+  /** ふつうの場合との比べの形。未指定は折れ線。 */
+  benchChart?: BenchChart | undefined;
   texts: ReportTexts;
+}
+
+/** 「いまの累計は、ふつうに応募を集めた場合の約 N 割／約 X 倍」（案件ページの言い方と同じ）。比べられないときは null。 */
+export function benchRatioText(actual: number, expected: number): string | null {
+  if (!(expected > 0)) return null;
+  const r = actual / expected;
+  return r < 0.95 ? `約 ${String(Math.round(r * 10))} 割` : `約 ${r.toFixed(1)} 倍`;
+}
+
+/**
+ * ふつうの場合との比べのスライド。案件ページの「週ごとの応募」（累計）と同じく、通しの開始日から 7 日ごとの累計と、
+ * 比べる線（expected）を並べる。今の週は途中なので、比べる言葉はその前の週までの累計で出す。
+ */
+function benchSlide(input: ReportInput, bench: NonNullable<ReportInput['bench']>, chart: BenchChart): Slide | null {
+  const { start } = bench;
+  if (start > input.asOf) return null;
+  const end = addDays(input.asOf, 1);
+  const n = Math.floor(daysBetween(start, input.asOf) / 7) + 1;
+  const points: BenchPoint[] = [];
+  for (let i = 0; i < n; i++) {
+    const to = addDays(start, 7 * (i + 1));
+    const actual = applicationsBetween(input.listings, start, to < end ? to : end, input.overlap) ?? 0;
+    const value = bench.expected[i + 1] ?? bench.expected.at(-1);
+    points.push({ label: shortDay(addDays(start, 7 * i)), actual, expected: value ?? null });
+  }
+  const full = Math.floor((daysBetween(start, input.asOf) + 1) / 7);
+  const basis = points[full - 1] ?? null;
+  const last = points.at(-1);
+  if (!last) return null;
+  const ratio = basis && basis.expected !== null ? benchRatioText(basis.actual, basis.expected) : null;
+  const kpis: Kpi[] = [
+    { label: '応募の累計', value: `${String(last.actual)}件`, sub: `${shortDay(start)}〜${shortDay(input.asOf)}` },
+    ...(last.expected !== null ? [{ label: 'ふつうなら', value: `${(Math.round(last.expected * 10) / 10).toFixed(1)}件`, sub: 'この案件の求人がふつうに応募を集めた場合' }] : []),
+    ...(ratio ? [{ label: '比べると', value: ratio, sub: full < n ? '前の週までの累計で比べています' : null }] : []),
+  ];
+  const from = bench.populationFrom ? bench.populationFrom.replaceAll('-', '/') : null;
+  return {
+    id: 'bench', kind: 'bench', name: SLIDE_NAMES.bench, kicker: SECTIONS.results,
+    headline: ratio ? `応募の累計は、ふつうに応募を集めた場合の${ratio}です` : '応募の累計と、ふつうに応募を集めた場合',
+    note: `比べる線は、この案件の求人それぞれについて、掲載を始めてからの日数に「弊社が扱う求人1件が集める応募の累計の平均」${from ? `（${from} 以降に掲載を始めた求人 ${bench.population.toLocaleString('ja-JP')}件）` : ''}を当てはめて足したものです。応募は当社で記録した応募日で数えています。${bench.contracts > 1 ? `契約の更新をまたいで通しで数えています（契約 ${String(bench.contracts)}回）。` : ''}`,
+    period: `期間 ${rangeText(start, input.asOf)}（通しの累計）`, chart, points, kpis,
+  };
 }

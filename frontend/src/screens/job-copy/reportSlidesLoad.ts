@@ -24,6 +24,7 @@ import type { BillingEntry } from './timelineModel';
 import type { EventSource, ListingChanges } from './dealSummaryModel';
 import { APPLICANT_LISTING_LIMIT } from './reportSlidesModel';
 import type { ReportApplicants, ReportInput, ReportListing } from './reportSlidesModel';
+import type { DealExpected } from './weeklyBenchmark';
 
 export interface ReportTarget { scope: 'deal' | 'listing'; id: string }
 const ID = /^\d{1,30}$/;
@@ -97,14 +98,25 @@ async function loadMtgDates(id: string, signal: AbortSignal): Promise<string[] |
 export type LoadResult = { ok: true; input: ReportInput } | { ok: false; message: string };
 /** 先に出した後で読み終えた分（案件の応募者）。読み終えた入力を渡す。 */
 type OnUpdate = (input: ReportInput) => void;
+/** 案件ページの「週ごとの応募」と同じ比べる線（サーバーの集計）。準備中・失敗は理由を返す。 */
+async function loadBench(id: string, signal: AbortSignal): Promise<{ value: ReportInput['bench']; missing: string | undefined }> {
+  const result = await apiGet<{ status?: string; deal_expected?: DealExpected | null }>(`/api/job-copy/weekly-benchmark?${new URLSearchParams({ deal: id, weeks: '26' }).toString()}`, { signal, timeoutMs: 30_000 }).catch(() => null);
+  if (!result?.ok) return { value: null, missing: '比べる線を読み込めなかったため' };
+  if (result.data.status === 'preparing') return { value: null, missing: '比べる線の集計を作っている途中のため（少し待って「最新にする」を押すと入ります）' };
+  const d = result.data.deal_expected;
+  if (!d || !Array.isArray(d.expected) || d.expected.length < 2) return { value: null, missing: '比べる線を出せない案件のため（求人の掲載開始日が分からない・契約の開始が先など）' };
+  return { value: { start: d.start, expected: d.expected, contracts: d.deals.length, population: d.population, populationFrom: d.population_from ?? null }, missing: undefined };
+}
+
 /** 応募者を読んでいる間の値。応募者を使うのは最初は入れない補足のスライドだけなので、先に画面を出す。 */
 const APPLICANTS_LOADING: ReportApplicants = { rows: null, reasons: null, missingReason: '応募者を読み込んでいる途中のため（少し待つと入ります）' };
 
 async function loadDeal(id: string, signal: AbortSignal, onUpdate: OnUpdate): Promise<LoadResult> {
-  const [data, detail, mtgDates] = await Promise.all([
+  const [data, detail, mtgDates, bench] = await Promise.all([
     loadDealData(id, '', signal),
     apiGet<WorkspaceResponse>(`/api/crm/workspace/deals/${encodeURIComponent(id)}?${new URLSearchParams({ deal_props: 'mensetu,syoudaku', deal_only: '1' }).toString()}`, { signal, timeoutMs: 35_000 }),
     loadMtgDates(id, signal),
+    loadBench(id, signal),
   ]);
   if (!data) return { ok: false, message: 'この案件の求人を読み込めませんでした。時間を置いてもう一度開いてください。' };
   const listings = data.rows.map(row => {
@@ -122,6 +134,7 @@ async function loadDeal(id: string, signal: AbortSignal, onUpdate: OnUpdate): Pr
     applicants: APPLICANTS_LOADING,
     partial: data.capped ? ['求人が多いため、先頭の3000件までしか読んでいません'] : [],
     mtgDates,
+    bench: bench.value, benchMissing: bench.missing,
   };
   // 求人ごとの応募者は時間がかかるので待たずに画面を出し、読み終えたら入れ替える。
   if (wanted.length > APPLICANT_LISTING_LIMIT) return { ok: true, input: { ...input, applicants: combineApplicants([], wanted.length, 'deal') } };

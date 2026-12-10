@@ -91,9 +91,9 @@ describe('案件の単位のまとめ', () => {
     // 今の期間: 合成トラック 5、合成ルート配送 2。媒体の週ごとの記録が無いので、表は応募数だけ。
     expect(numbers?.hasPerf).toBe(false);
     expect(numbers?.groups).toEqual([{ name: null, period: null, rows: [
-      { label: '合成トラックドライバー', impressions: null, clicks: null, ctr: null, applications: 5 },
-      { label: '合成ルート配送（11/5 終了）', impressions: null, clicks: null, ctr: null, applications: 2 },
-    ], total: { label: '合計', impressions: null, clicks: null, ctr: null, applications: 7 } }]);
+      { label: '合成トラックドライバー', impressions: null, clicks: null, ctr: null, applyStarts: null, applications: 5 },
+      { label: '合成ルート配送（11/5 終了）', impressions: null, clicks: null, ctr: null, applyStarts: null, applications: 2 },
+    ], total: { label: '合計', impressions: null, clicks: null, ctr: null, applyStarts: null, applications: 7 } }]);
     // 面接・採用は期間の数ではないので、期間の数字とは別の段。見出しに案件を読んだ日を書く。
     expect(numbers?.totals).toEqual({ heading: 'ご契約からの合計（11/16 時点）', kpis: [{ label: '面接', value: '4件', sub: null }, { label: '採用', value: '1名', sub: null }] });
     expect(result.excluded.some(item => item.name.includes('面接'))).toBe(false);
