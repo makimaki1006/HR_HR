@@ -52,6 +52,7 @@ mod listings;
 mod manual_edit;
 mod owner_todo;
 pub mod phone_hearing;
+mod report_slides;
 mod rikurozi;
 mod rikurozi_listing;
 pub mod salary_check;
@@ -2331,6 +2332,7 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         .route("/api/listing-check/fixes", get(listing_checks::read_fixes))
         .merge(drafts::router(state, access.clone()))
         .merge(saved_notes::router())
+        .merge(report_slides::router())
         .layer(Extension(access))
 }
 
