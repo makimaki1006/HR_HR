@@ -421,6 +421,19 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 - ログインできない会社は「ログインで止まっている」としてエスカレーションに出す (実行の失敗にはしない)。403・429 が返ったら残りの会社は回さずに止める。
 - 手で 1 回回す: `cargo run --bin bruru_patrol_once`。
 
+### 取引の担当コンサルを求人・アポへ写す webhook (既定 OFF、ADR-039、2026-12-10)
+
+HubSpot の webhook (取引のプロパティ `consultant` の変更) を `POST /api/hubspot/webhooks` で受け、関連する求人 (0-420) の `tantou_consultant` とアポ (0-421) の `dandangkonsarutanto` を書く (`src/hubspot/consultant_webhook.rs`)。HubSpot の読み書きは共通の鍵 `HUBSPOT_ACCESS_TOKEN` (背景の優先度で関所を通る)。
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `HUBSPOT_WEBHOOK_CLIENT_SECRET` | 未設定 | webhook を登録した HubSpot のアプリの client secret。署名 v3 (`X-HubSpot-Signature-v3`) の検証に使う。値はログに出さない。未設定なら受け口は 404 (機能 OFF) |
+| `HUBSPOT_WEBHOOK_PUBLIC_URL` | 未設定 | HubSpot に登録した宛先の URL そのもの (例 `https://hr-hw.onrender.com/api/hubspot/webhooks`)。署名の URI に使う (Render の proxy の内側では Host を信用しない)。`https://` で始まらない・未設定なら機能 OFF (404) |
+
+- 署名の時刻 (`X-HubSpot-Request-Timestamp`) が 5 分より古い・署名が合わない要求は 401。受け付けたら処理を待たずに 200 を返す。
+- `HUBSPOT_ACCESS_TOKEN` の private app に要るスコープ: `crm.objects.deals.read`・`crm.objects.owners.read`・`crm.objects.listings.read` / `crm.objects.listings.write`・`crm.objects.appointments.read` / `crm.objects.appointments.write`。
+- 取りこぼし (失敗・再起動・曖昧なアポ) は別の PC の夜間の `sync_consultant.py` が直す。止めるときは `HUBSPOT_WEBHOOK_CLIENT_SECRET` を外して再起動する。
+
 ### コンサルKPIの鮮度の見張り
 
 | 変数 | 既定値 | 用途・未設定時の挙動 |

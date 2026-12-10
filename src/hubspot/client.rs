@@ -601,6 +601,23 @@ impl HubSpotClient {
         self.send(Method::GET, "/crm/v3/owners", &query, None).await
     }
 
+    /// `GET /crm/v3/owners/{id}?idProperty=id&archived=..` (読み取り)。担当者 1 人の JSON をそのまま返す。
+    /// 無ければ `Err(NotFound)`。退職者は `archived=true` でしか返らない (呼び出し側で読み直す)。
+    pub async fn owner_by_id(&self, id: &str, archived: bool) -> Result<Value, HubSpotError> {
+        check_id(id)?;
+        let path = format!("/crm/v3/owners/{id}");
+        self.send(
+            Method::GET,
+            &path,
+            &[
+                ("idProperty", "id".to_string()),
+                ("archived", archived.to_string()),
+            ],
+            None,
+        )
+        .await
+    }
+
     /// `GET /crm/v3/objects/{object}/{id}?properties=...`
     /// `object` は `RecordType::api_name()` / `EngagementType::api_name()`。
     pub async fn get_object(
@@ -834,7 +851,10 @@ impl HubSpotClient {
         id: &str,
         properties: &BTreeMap<String, Option<String>>,
     ) -> Result<HubSpotRecord, HubSpotError> {
-        if object != "0-421" && !RecordType::ALL.iter().any(|t| t.api_name() == object) {
+        // 0-420 (求人) は担当コンサルの webhook (`consultant_webhook`) が `tantou_consultant` を書く
+        if !matches!(object, "0-420" | "0-421")
+            && !RecordType::ALL.iter().any(|t| t.api_name() == object)
+        {
             return Err(HubSpotError::Decode("invalid object".into()));
         }
         self.patch_object_inner(object, id, properties).await

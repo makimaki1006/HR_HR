@@ -959,6 +959,9 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         // Only the two opaque email measurement GETs are public. The summary handler
         // applies CRM OIDC/RBAC itself, like the other JSON CRM endpoints.
         .merge(crm::email::tracking::router_for_state(&state))
+        // HubSpot の webhook (取引の担当コンサル → 求人・アポ、ADR-039)。HubSpot から呼ばれるのでログイン・CSRF の外。
+        // 署名 v3 で確かめる。HUBSPOT_WEBHOOK_CLIENT_SECRET / _PUBLIC_URL が無ければ 404
+        .merge(hubspot::consultant_webhook::router_from_env(state.hubspot.clone()))
         // Job-copy private reads return JSON401; OIDC/allowlist authorization stays in Rust.
         .merge(handlers::job_copy_live::router_for_state(&state))
         .merge(api_v1)
