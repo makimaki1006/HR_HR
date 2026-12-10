@@ -41,6 +41,8 @@ export interface DealExpected {
   before_start: number;
   /** 「ふつうの求人 1 件」の線を作った求人の数と、その線（掲載から w 週の累計）。 */
   population: number;
+  /** 線を作った求人の掲載開始の下限（YYYY-MM-DD）。古い応答では無い。 */
+  population_from?: string;
   curve: number[];
 }
 export type BenchmarkState = { status: 'loading' } | { status: 'preparing' } | { status: 'failed' } | { status: 'off' } | { status: 'ready'; data: WeeklyBenchmark };

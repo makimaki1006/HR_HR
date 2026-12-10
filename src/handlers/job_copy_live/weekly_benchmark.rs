@@ -12,8 +12,9 @@ pub(super) const MIN_N: usize = 5;
 /// 「ふつうの求人 1 件」の線に使う求人は、この日以降に掲載を始めたものだけ
 /// （2026-12-10 ユーザー決定: 直近半年ほどの求人からデータが正しい）。
 const RELIABLE_FROM: (i32, u32, u32) = (2026, 6, 10);
-/// 「ふつうの求人 1 件」の線の各週に要る求人の数。これ未満の週から先は最後の値のまま。
-const EXPECT_MIN_N: usize = 30;
+/// 「ふつうの求人 1 件」の線の各週に要る求人の数。これ未満の週から先は最後の値のまま
+/// （2026-12-10 ユーザー決定）。
+const EXPECT_MIN_N: usize = 100;
 /// 通しで見るとき、前の契約の満了から次の契約の開始までこの日数以内なら続いているとみなす。
 const CHAIN_GAP_DAYS: i64 = 31;
 /// 累計を持つ最大の週の数。
@@ -399,8 +400,9 @@ pub(super) fn compute(
 }
 
 /// 「ふつうの求人 1 件」が掲載開始から w 週で集める応募の累計（w = 0, 1, 2, ...）。
-/// `RELIABLE_FROM` 以降に始まった求人だけで、w 週以上たった求人の平均。求人が `EXPECT_MIN_N` に
-/// 満たない週で止める。週を進めて求人の顔ぶれが変わっても下がらないよう、前の値以上にそろえる。
+/// `RELIABLE_FROM` 以降に始まった求人で、週ごとに「その週に増えた応募」を w 週以上たった求人全部で平均し、
+/// 1 週目から足していく（2026-12-10 ユーザー決定）。週を進めて求人の顔ぶれが変わっても、
+/// 増え分は 0 以上なので線は下がらない。求人が `EXPECT_MIN_N` に満たない週で止める。
 pub(super) fn listing_expectation(curves: &[&ListingCurve]) -> (Vec<f64>, usize) {
     let from = NaiveDate::from_ymd_opt(RELIABLE_FROM.0, RELIABLE_FROM.1, RELIABLE_FROM.2);
     let pop: Vec<&ListingCurve> = curves
@@ -409,17 +411,21 @@ pub(super) fn listing_expectation(curves: &[&ListingCurve]) -> (Vec<f64>, usize)
         .filter(|c| !c.unlisted && c.start.is_some_and(|s| Some(s) >= from))
         .collect();
     let mut out = vec![0.0];
-    let mut best: f64 = 0.0;
+    let mut total = 0.0;
     for week in 1..=MAX_WEEKS {
-        let values: Vec<f64> = pop
+        let increments: Vec<f64> = pop
             .iter()
-            .filter_map(|c| c.cumulative.get(week - 1).map(|n| f64::from(*n)))
+            .filter_map(|c| {
+                let now = *c.cumulative.get(week - 1)?;
+                let before = if week >= 2 { c.cumulative[week - 2] } else { 0 };
+                Some(f64::from(now.saturating_sub(before)))
+            })
             .collect();
-        if values.len() < EXPECT_MIN_N {
+        if increments.len() < EXPECT_MIN_N {
             break;
         }
-        best = best.max(values.iter().sum::<f64>() / values.len() as f64);
-        out.push(best);
+        total += increments.iter().sum::<f64>() / increments.len() as f64;
+        out.push(total);
     }
     (out, pop.len())
 }
@@ -566,6 +572,7 @@ fn expected_for_deal(
         "listings": starts.len(),
         "before_start": starts.iter().filter(|s| **s < start).count(),
         "population": population,
+        "population_from": NaiveDate::from_ymd_opt(RELIABLE_FROM.0, RELIABLE_FROM.1, RELIABLE_FROM.2).map(|d| d.to_string()),
         "curve": expectation.iter().map(|v| (v * 1000.0).round() / 1000.0).collect::<Vec<_>>(),
     })
 }
