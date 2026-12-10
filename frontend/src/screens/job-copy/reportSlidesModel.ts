@@ -45,7 +45,7 @@ export const HEARING_CATEGORY_SOURCE = 'ouboriyuukategori_hiaringu';
 export type ReportScope = 'deal' | 'listing';
 /** 決まった名前のスライド。求人ごとのスライドは `listing:<求人ID>`（現状と課題仮説）・`measure:<求人ID>`（次の施策）。数字の表の続きは `numbers:<枚目>`。 */
 export type FixedSlideId = 'cover' | 'toc' | 'listings' | 'route' | 'goals' | 'numbers' | 'funnel' | 'review' | 'trend' | 'bench' | 'changes' | 'applicants' | 'reasons' | 'around' | 'policy' | 'plan' | 'closing';
-export type SlideId = FixedSlideId | `numbers:${string}` | `listing:${string}` | `measure:${string}`;
+export type SlideId = FixedSlideId | `numbers:${string}` | `funnel:${string}` | `listing:${string}` | `measure:${string}`;
 export const SLIDE_NAMES: Record<FixedSlideId, string> = {
   cover: '表紙', toc: '目次', listings: '掲載求人', route: '採用の導線', goals: '採用手法別の進捗', numbers: '数字の表', funnel: '閲覧から応募まで', review: '総評と前回との比較',
   trend: '応募の推移', bench: 'ふつうの場合との比べ', changes: '変えたことと前後の応募', applicants: '応募者の傾向', reasons: '応募理由', around: '周りの求人の様子',
@@ -238,7 +238,8 @@ export type Slide = SlideBase & (
   | ({ id: `numbers:${string}` } & NumbersSlide)
   | { id: 'review'; kind: 'review'; points: string[]; columns: string[]; compare: { label: string; cells: string[] }[]; outlook: string[] }
   | { id: `listing:${string}`; kind: 'listing'; facts: Kpi[]; hypothesis: string[]; chart: ListingChart; weeks: ListingWeek[] }
-  | { id: 'funnel'; kind: 'funnel'; media: FunnelMedia[] }
+  /** 閲覧から応募まで。媒体ごとに1枚（2026-12-10 ユーザー決定）。2枚目からは `funnel:<媒体>`。 */
+  | { id: 'funnel' | `funnel:${string}`; kind: 'funnel'; media: FunnelMedia[] }
   | { id: 'trend'; kind: 'trend'; unit: 'week' | 'month'; bars: TrendBar[] }
   | { id: 'bench'; kind: 'bench'; chart: BenchChart; points: BenchPoint[]; kpis: Kpi[] }
   | { id: 'changes'; kind: 'changes'; cards: ChangeCard[] }
@@ -575,7 +576,10 @@ function numberGroup(name: string | null, list: readonly Counted[], limit: numbe
   const to = ranges.map(perf => perf.to).sort().at(-1);
   return { name, period: from && to ? rangeText(from, to) : null, rows, total: withTotal && list.length > 1 ? numberRow('合計', sumPerf(list, 'cur'), sumApps(list)) : null };
 }
-/** 数字の表を、1枚に入る行の数で分ける。媒体の途中で分けたときは、次の1枚の見出しに「（続き）」を付ける。長い求人名は折り返す分も数える。 */
+/**
+ * 数字の表を、1枚に入る行の数で分ける。媒体ごとに別の1枚にする（HRハッカーと AirWork を同じ1枚に混ぜない。2026-12-10 ユーザー決定）。
+ * 媒体の途中で分けたときは、次の1枚の見出しに「（続き）」を付ける。長い求人名は折り返す分も数える。
+ */
 function paginateNumbers(groups: readonly NumberGroup[], hasPerf: boolean, hasStarts: boolean, withTotals: boolean): NumberGroup[][] {
   const width = hasStarts ? NUMBER_LABEL_CHARS.starts : hasPerf ? NUMBER_LABEL_CHARS.perf : NUMBER_LABEL_CHARS.plain;
   const cost = (row: NumberRow) => Math.max(1, Math.ceil(Array.from(row.label).length / width));
@@ -583,6 +587,7 @@ function paginateNumbers(groups: readonly NumberGroup[], hasPerf: boolean, hasSt
   let used = 0;
   const newPage = () => { pages.push([]); used = 0; };
   for (const group of groups) {
+    if (used > 0) newPage();
     const items = [...group.rows.map(row => ({ row, total: false })), ...(group.total ? [{ row: group.total, total: true }] : [])];
     const head = group.name ? 1 : 0;
     let start = 0;
@@ -778,8 +783,9 @@ export function buildReport(input: ReportInput, options: ReportOptions): ReportR
     pages.forEach((pageGroups, i) => {
       const last = i === pages.length - 1;
       const more = pages.length > 1 ? `（${String(i + 1)}/${String(pages.length)}）` : '';
+      const media = [...new Set(pageGroups.map(group => group.name?.replace(/（続き）$/, '')).filter((name): name is string => !!name))];
       slides.push({
-        id: i === 0 ? 'numbers' : `numbers:${String(i + 1)}`, kind: 'numbers', name: `${SLIDE_NAMES.numbers}${more}`, kicker: SECTIONS.results, headline: `期間中の数字${more}`,
+        id: i === 0 ? 'numbers' : `numbers:${String(i + 1)}`, kind: 'numbers', name: `${SLIDE_NAMES.numbers}${media.length ? `：${media.join('・')}` : ''}${more}`, kicker: SECTIONS.results, headline: `期間中の数字${media.length ? `（${media.join('・')}）` : ''}${more}`,
         note: `${[periodNote, ...perfPeriods].join('\u3000')}。応募数は当社で記録した応募日で数えています。`, period: periodFoot, hasPerf, hasStarts, groups: pageGroups, totals: last ? totals : null,
       });
     });
@@ -789,16 +795,18 @@ export function buildReport(input: ReportInput, options: ReportOptions): ReportR
     if (partial.length) exclude('funnel', `求人の一部しか数えられないため（${partial.join('。')}）`);
     else if (!funnel.length) exclude('funnel', 'この期間にすっぽり入る週の、媒体の記録がまだ取れていないため');
     else {
-      const notes = funnel.filter(item => item.missing.length).map(item => `${item.name}の${item.missing.join('・')}は記録が無いため「—」です`);
-      const marked = funnel.some(item => item.steps.some(step => step.partial));
+      funnel.forEach((item, i) => {
+      const notes = item.missing.length ? [`${item.name}の${item.missing.join('・')}は記録が無いため「—」です`] : [];
+      const marked = item.steps.some(step => step.partial);
       slides.push({
-        id: 'funnel', kind: 'funnel', name: SLIDE_NAMES.funnel, kicker: SECTIONS.results, headline: '閲覧から応募まで',
+        id: i === 0 ? 'funnel' : `funnel:${item.name}`, kind: 'funnel', name: `${SLIDE_NAMES.funnel}：${item.name}`, kicker: SECTIONS.results, headline: `閲覧から応募まで（${item.name}）`,
         note: [
           `媒体の週ごとの記録（期間にすっぽり入る週）を媒体ごとに足しています。棒の「応募」は媒体の記録の数です。下の「当社で記録した応募」は、同じ週に当社で記録した応募日で数えた数で、数字の表の応募数と同じ数え方です（媒体は応募の操作を、当社は届いた応募を数えるため、数が違うことがあります）。棒の高さは 1・10・100… と桁ごとの目盛りです。`,
           ...notes.map(text => `${text}。`),
           marked ? '※ は、その数字が空の週を足さずに出した合計です。' : '',
         ].join(''),
-        period: periodFoot, media: funnel,
+        period: periodFoot, media: [item],
+      });
       });
     }
 
