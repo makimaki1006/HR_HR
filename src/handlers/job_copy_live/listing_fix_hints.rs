@@ -502,6 +502,27 @@ fn build_prompt(f: &Finding, sources: &[Source]) -> String {
     s
 }
 
+/// 確度と正しい値の抑え（書くときと読むときの両方で使う）。
+/// - 「確定」は顧客の言葉（顧客から届いたメール・電話や MTG の要約）が根拠にあるときだけ。弊社のメモ・弊社が送ったメールだけなら「かもしれない」
+/// - 空欄・書きかけの指摘は、文面の案であって正しい値ではないので値を出さず、「確定」にしない
+fn capped(category: &str, confidence: &str, value: &str, basis: &[String]) -> (String, String) {
+    let mut confidence = confidence.to_string();
+    let mut value = value.to_string();
+    let from_customer = basis
+        .iter()
+        .any(|b| b.contains("顧客から届いた") || b.contains("（要約）"));
+    if confidence == "確定" && !from_customer {
+        confidence = "かもしれない".into();
+    }
+    if matches!(category, "必要な欄が空" | "書きかけの語") {
+        value.clear();
+        if confidence == "確定" {
+            confidence = "かもしれない".into();
+        }
+    }
+    (confidence, value)
+}
+
 fn norm_ws(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
@@ -517,7 +538,7 @@ pub(super) struct Hint {
 }
 
 /// 答えを確かめる: 確度は 4 つのどれか、引用は元の文にそのまま有るものだけ。根拠が残らない「確定」「かもしれない」は下げる。
-fn check_answer(v: &Value, sources: &[Source]) -> Hint {
+fn check_answer(category: &str, v: &Value, sources: &[Source]) -> Hint {
     let mut confidence = v["confidence"].as_str().unwrap_or("").trim().to_string();
     if !CONFIDENCE.contains(&confidence.as_str()) {
         confidence = "全くない".into();
@@ -554,6 +575,8 @@ fn check_answer(v: &Value, sources: &[Source]) -> Hint {
     if confidence == "全くない" {
         value.clear();
     }
+    let labels: Vec<String> = basis.iter().map(|(_, l, _)| l.clone()).collect();
+    let (confidence, value) = capped(category, &confidence, &value, &labels);
     Hint {
         confidence,
         how: short(&how, 200),
@@ -770,10 +793,25 @@ pub(super) async fn run(
                 && p.latest == job.latest
                 && days_old(&p.made, today) < REUSE_DAYS
             {
-                rows.push(p.row.clone());
+                let mut row = p.row.clone();
+                let basis: Vec<String> = row[8]
+                    .as_str()
+                    .unwrap_or("")
+                    .lines()
+                    .map(str::to_string)
+                    .collect();
+                let (c, v) = capped(
+                    &job.f.key.2,
+                    row[5].as_str().unwrap_or(""),
+                    row[7].as_str().unwrap_or(""),
+                    &basis,
+                );
+                row[5] = json!(c);
+                row[7] = json!(v);
+                rows.push(row.clone());
                 n_reused += 1;
                 *by_conf
-                    .entry(p.row[5].as_str().unwrap_or("").to_string())
+                    .entry(row[5].as_str().unwrap_or("").to_string())
                     .or_default() += 1;
                 continue;
             }
@@ -809,7 +847,7 @@ pub(super) async fn run(
                 .complete_json(&build_prompt(&job.f, &job.sources))
                 .await
             {
-                Ok(v) => Some(check_answer(&v, &job.sources)),
+                Ok(v) => Some(check_answer(&job.f.key.2, &v, &job.sources)),
                 Err(e) => {
                     tracing::warn!("やり取りからの直し方: MiniMax の答えを得られなかった（{e:?}）");
                     None
@@ -936,16 +974,18 @@ pub(super) async fn read_hints(sa: &GoogleSa, sheet: &str) -> HashMap<Key, Value
             }
             let related: Value =
                 serde_json::from_str(&c("関係するやり取り")).unwrap_or_else(|_| json!([]));
-            let basis: Vec<Value> = c("根拠")
+            let basis: Vec<String> = c("根拠")
                 .lines()
                 .filter(|l| !l.trim().is_empty())
-                .map(|l| json!(l.trim()))
+                .map(|l| l.trim().to_string())
                 .collect();
+            // 前に作った行にも同じ抑えをかける（作り直しを待たない）
+            let (confidence, value) = capped(&key.2, &c("確度"), &c("正しい値"), &basis);
             Some((
                 key,
                 json!({
                     "detail": c("直すところ（内容）"),
-                    "confidence": c("確度"), "how": c("直し方"), "value": c("正しい値"),
+                    "confidence": confidence, "how": c("直し方"), "value": value,
                     "basis": basis, "related": related, "made": c("作った日時"),
                     "has_deal": !c("取引").is_empty(),
                 }),
