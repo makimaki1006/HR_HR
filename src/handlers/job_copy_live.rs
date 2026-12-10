@@ -42,6 +42,7 @@ mod hrh_copy;
 mod indeed_title;
 mod listing_cache;
 pub mod listing_checks;
+mod listing_fix_hints;
 pub mod listing_fix_list;
 mod listing_flags;
 pub mod listing_patrol;
@@ -237,6 +238,45 @@ pub struct JobReadService {
     detail_cache: Arc<listing_cache::DetailCaches>,
     /// 求人ごとの応募の束（60 秒、全員で共有）。
     applicants: Arc<phone_hearing::ApplicantCache>,
+    /// 案件ページの応募の読み込み（案件の全求人の分）と会社の案件の応答（5 分、全員で共有）。
+    /// 案件を開き直す・タブを行き来するたびに HubSpot を読まない（2026-12-08 負荷試験の結果から）。
+    pub(super) page_cache: Arc<PageCache>,
+}
+
+/// 案件ページの読み取りの短いキャッシュ（鍵 → 読んだ時刻と応答）。単一インスタンス前提。
+#[derive(Default)]
+pub(super) struct PageCache {
+    entries: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Value)>>,
+}
+
+impl PageCache {
+    /// 有効期間
+    pub(super) const TTL: Duration = Duration::from_secs(5 * 60);
+    /// 持つ数の上限（超えたら古いものから捨てる）
+    const MAX: usize = 500;
+
+    pub(super) fn get(&self, key: &str) -> Option<Value> {
+        let entries = self.entries.lock().ok()?;
+        let (at, value) = entries.get(key)?;
+        (at.elapsed() < Self::TTL).then(|| value.clone())
+    }
+
+    pub(super) fn put(&self, key: String, value: Value) {
+        let Ok(mut entries) = self.entries.lock() else {
+            return;
+        };
+        entries.retain(|_, (at, _)| at.elapsed() < Self::TTL);
+        if entries.len() >= Self::MAX {
+            if let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| k.clone())
+            {
+                entries.remove(&oldest);
+            }
+        }
+        entries.insert(key, (std::time::Instant::now(), value));
+    }
 }
 /// Maps a client failure (nothing usable came back from HubSpot) to this API's codes.
 fn client_error(e: crate::hubspot::HubSpotError) -> ReadError {
@@ -287,6 +327,7 @@ impl JobReadService {
             listing_index: Arc::default(),
             detail_cache: Arc::default(),
             applicants: Arc::default(),
+            page_cache: Arc::default(),
         }
     }
     /// The HubSpot client (the image bridge's operator writes wait on its gateway too).
@@ -2134,6 +2175,7 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
     if let (Some(service), Some(_)) = (&service, state) {
         listing_patrol::start_worker(service);
         bruru_patrol::start_worker();
+        listing_fix_hints::start_worker(service);
     }
     if let Some(service) = &service {
         let service = service.clone();

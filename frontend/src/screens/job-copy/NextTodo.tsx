@@ -72,7 +72,7 @@ export function NextTodoDialog({ dealId, hasPlan = false, onClose, onSaved }: { 
   useEffect(() => { const el = dialog.current; el?.showModal(); return () => { el?.close(); }; }, []);
   useEffect(() => {
     const ctl = new AbortController();
-    void apiGet<WorkspaceResponse>(`/api/crm/workspace/deals/${encodeURIComponent(dealId)}?deal_props=${FIELDS.join(',')}&fresh=1`, { signal: ctl.signal }).then(r => {
+    void apiGet<WorkspaceResponse>(`/api/crm/workspace/deals/${encodeURIComponent(dealId)}?deal_props=${FIELDS.join(',')}&fresh=1&deal_only=1`, { signal: ctl.signal }).then(r => {
       if (ctl.signal.aborted) return;
       if (r.ok && !r.data.partial.some(p => p.part === 'selected_properties')) { setBase(r.data.selected.deal); setError(''); } else setError('予定を取得できませんでした。開き直してください。');
     });
@@ -135,7 +135,7 @@ export function DealNextTodo({ dealId, onSaved }: { dealId: string; onSaved: () 
   const refresh = useCallback(() => { onSaved(); setRevision(n => n + 1); }, [onSaved]);
   useEffect(() => {
     const ctl = new AbortController();
-    void apiGet<WorkspaceResponse>(`/api/crm/workspace/deals/${encodeURIComponent(dealId)}?deal_props=${[...FIELDS, 'contract_expiration_date'].join(',')}&fresh=1`, { signal: ctl.signal }).then(r => {
+    void apiGet<WorkspaceResponse>(`/api/crm/workspace/deals/${encodeURIComponent(dealId)}?deal_props=${[...FIELDS, 'contract_expiration_date'].join(',')}&fresh=1&deal_only=1`, { signal: ctl.signal }).then(r => {
       if (!ctl.signal.aborted) { if (r.ok && Object.hasOwn(r.data, 'selected') && !r.data.partial.some(p => p.part === 'selected_properties')) setData(r.data); else setError('予定を取得できませんでした。'); }
     });
     void contractWriteApi.editSchema(dealId, ctl.signal).then(r => { if (r.ok && !ctl.signal.aborted) setProps((Array.isArray(r.data.editable) ? r.data.editable : []).find(p => p.name === 'actionnaiyou')?.options ?? []); });

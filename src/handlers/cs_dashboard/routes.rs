@@ -4455,3 +4455,36 @@ pub(super) fn build_results_with_sales(
         "money": build_money(sheets, today),
     })
 }
+
+/// 取引ごとの「案件の詳細」の出来事（電話・メール・MTG。新しい順）を、画面を通さずに読む。
+/// 求人チェックの「やり取りからの直し方」（`job_copy_live::listing_fix_hints`）が、コンサルKPI v2・案件管理と同じ元を使うため。
+pub(crate) async fn deal_events(
+    deal_ids: &[String],
+) -> Result<HashMap<String, Vec<Value>>, String> {
+    let state = cq_state().map_err(|_| "コンサルKPIのシートが未設定".to_string())?;
+    let sheets = load(&state.client, &state.store)
+        .await
+        .map_err(|e| format!("コンサルKPIのシートを読めない（{e:#}）"))?;
+    let summary = super::load_call_summary(&state.client, &state.store, false).await;
+    let today = today_jst();
+    Ok(deal_ids
+        .iter()
+        .map(|id| {
+            let v = super::deal_detail::build_deal_detail(
+                &sheets,
+                summary.as_deref(),
+                Some(id),
+                None,
+                today,
+            );
+            let found = v["meta"]["found"].as_bool() == Some(true)
+                && v["deal"]["deal_id"].as_str() == Some(id.as_str());
+            let events = if found {
+                v["events"].as_array().cloned().unwrap_or_default()
+            } else {
+                vec![]
+            };
+            (id.clone(), events)
+        })
+        .collect())
+}

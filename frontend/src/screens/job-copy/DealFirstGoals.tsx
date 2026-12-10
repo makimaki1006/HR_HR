@@ -85,7 +85,7 @@ export function DealFirstGoals({ dealId, onSaved, refreshMs = GOALS_REFRESH_MS }
         }
         propsRef.current = { dealId, props };
       }
-      const query = new URLSearchParams({ deal_props: props.join(','), ...(fresh ? { fresh: '1' } : {}) });
+      const query = new URLSearchParams({ deal_props: props.join(','), deal_only: '1', ...(fresh ? { fresh: '1' } : {}) });
       const detail = await apiGet<WorkspaceResponse>(`/api/crm/workspace/deals/${encodeURIComponent(dealId)}?${query}`, { signal: ctl.signal, timeoutMs: 35_000 });
       if (ctl.signal.aborted) return null;
       if (!detail.ok || detail.data.partial.some(part => part.part === 'selected_properties')) return fail();

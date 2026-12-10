@@ -47,7 +47,8 @@ export function benchmarkSeries(lines: BenchLines | null, scaleNote: string, own
     labelLayout: { moveOverlap: 'shiftY' },
   });
   return [
-    dotted(`弊社の全案件の平均${scaleNote}`, '平均', lines.all, ALL_COLOR, 'dotted', offsets.all),
+    lines.expected ? dotted(`この案件の求人がふつうに応募を集めた場合${scaleNote}`, 'ふつうなら', lines.all, SAME_COLOR, 'dashed', offsets.all)
+      : dotted(`弊社の全案件の平均${scaleNote}`, '平均', lines.all, ALL_COLOR, 'dotted', offsets.all),
     ...(lines.same ? [dotted(`同じ職種の平均${scaleNote}`, '同じ職種', lines.same, SAME_COLOR, 'dashed', offsets.same)] : []),
   ];
 }
@@ -63,10 +64,11 @@ export function BenchmarkLegend({ state, lines, scaleText, className }: { state:
   return <div className={className}>
     <p className="wb-legend" aria-label="線の見分け">
       <span><i className="wb-key wb-own" aria-hidden="true" />この{scaleText}の応募（累計）</span>
-      <span><i className="wb-key wb-all" aria-hidden="true" />弊社の全{scaleText === '求人' ? '求人' : '案件'}の平均</span>
+      {lines.expected ? <span><i className="wb-key wb-same" aria-hidden="true" />この{scaleText}の求人がふつうに応募を集めた場合</span>
+        : <span><i className="wb-key wb-all" aria-hidden="true" />弊社の全{scaleText === '求人' ? '求人' : '案件'}の平均</span>}
       {lines.same && <span><i className="wb-key wb-same" aria-hidden="true" />同じ職種（{sameName}）の{scaleText}の平均</span>}
     </p>
-    {!hasAll && <p>比べられる案件がまだ少ないため、平均の線は出していません。</p>}
+    {!hasAll && <p>{lines.expected ? '比べる線を作れる求人がまだ少ないため、線は出していません。' : '比べられる案件がまだ少ないため、平均の線は出していません。'}</p>}
     {lines.sameNote && <p>{lines.sameNote}</p>}
   </div>;
 }
