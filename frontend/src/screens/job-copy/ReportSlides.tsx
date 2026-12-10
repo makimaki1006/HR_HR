@@ -9,6 +9,7 @@ import { closeReport } from './navigation';
 import { GoLink } from './Pressable';
 import { loadReportInput } from './reportSlidesLoad';
 import { ReportSave } from './ReportSave';
+import { startSlidesExport } from './reportSlidesExport';
 import type { ReportTarget } from './reportSlidesLoad';
 import { alignedPeriod, buildReport, DECK_NAME, DEFAULT_TITLE, DETAIL_LISTINGS_LIMIT, emptyListingText, emptyTexts, initialPeriods, MAX_DETAIL_LISTINGS, periodsFromMtg, REPORT_SENDER, shortDay, SUPPLEMENT_SLIDES, usableMtgDates } from './reportSlidesModel';
 import { BenchChart, FunnelChart, WeekChart } from './ReportCharts';
@@ -74,6 +75,7 @@ function ReportEditor({ input, back, onRefresh }: { input: ReportInput; back: Re
   const [draft, setDraft] = useState<ReportDraft>(() => drafts.get(draftKey) ?? initialDraft(input));
   const [current, setCurrent] = useState<string>('cover');
   const [overflow, setOverflow] = useState<string[]>([]);
+  const [exporting, setExporting] = useState<'idle' | 'busy' | { error: string }>('idle');
   const deck = useRef<HTMLDivElement>(null);
   const change = (update: Partial<ReportDraft>) => { setDraft(value => { const next = { ...value, ...update }; drafts.set(draftKey, next); return next; }); };
   const setTexts = (update: Partial<ReportTexts>) => { setDraft(value => { const next = { ...value, texts: { ...value.texts, ...update } }; drafts.set(draftKey, next); return next; }); };
@@ -105,6 +107,17 @@ function ReportEditor({ input, back, onRefresh }: { input: ReportInput; back: Re
     const frame = requestAnimationFrame(() => { setOverflow(overflowing(deck.current)); });
     return () => { cancelAnimationFrame(frame); };
   }, [result, draft.off]);
+  // Google スライドに出す。許可の画面は新しいタブで開く（押したときに開いておかないと、ブラウザが止める）。
+  const exportSlides = () => {
+    if (!deck.current) return;
+    const tab = window.open('about:blank', '_blank');
+    setExporting('busy');
+    const title = `${draft.addressee ? `${draft.addressee} ` : ''}${draft.subject.trim() || DEFAULT_TITLE} ${DECK_NAME} ${meetingOn.replaceAll('-', '/')}`;
+    void startSlidesExport(title, deck.current).then(result => {
+      if (result.ok) { if (tab) tab.location.href = result.url; else window.location.href = result.url; setExporting('idle'); }
+      else { tab?.close(); setExporting({ error: result.message }); }
+    });
+  };
   // 下の表示は左の番号・スライド右下の番号と同じ、PDF のページ番号にする。
   const shownPage = shown ? pageOf(shown) : null;
   const status = shown ? draft.off.includes(shown.id) ? '（出力しない）' : shown.blank ? '（未記入のため出力しない）' : '' : '';
@@ -114,10 +127,12 @@ function ReportEditor({ input, back, onRefresh }: { input: ReportInput; back: Re
       <div className="rs-actions">
         <button type="button" className="jc-button" onClick={onRefresh}>最新にする</button>
         <button type="button" className="jc-button jc-primary rs-print-button" disabled={!included.length || !validPeriod} onClick={() => { window.print(); }}>PDF に出す</button>
+        <button type="button" className="jc-button jc-primary" disabled={!included.length || !validPeriod || exporting === 'busy' || overflow.length > 0} title={overflow.length > 0 ? '枠からはみ出しているスライドを直してから出してください' : undefined} onClick={exportSlides}>{exporting === 'busy' ? 'Google スライドを作っています…' : 'Google スライドに出す'}</button>
       </div>
     </div>
     <p className="rs-save-status">{input.scope === 'deal' ? '期間・表紙・入れるスライド・書いた文章は、左の「保存」で HubSpot の取引に残せます。保存していない変更は、再読み込みで消えます。' : '求人の報告書は保存できません。期間・表紙・入れるスライド・書いた文章は、この画面の中だけに残ります（再読み込みで消えます）。'}</p>
-    <p className="rs-hint">数字は集計から入ります。文章は、スライドを選んで下の欄に書きます。「PDF に出す」で印刷の画面が開き、送り先を「PDF に保存」にすると横長のスライドが1枚ずつのPDFになります。</p>
+    {typeof exporting === 'object' && <p className="jc-error" role="alert">{exporting.error}</p>}
+    <p className="rs-hint">「Google スライドに出す」は、新しいタブで Google の確認を通したあと、あなたの Google ドライブに新しいスライドを作って開きます（文字と表はスライドの上で直せます。図は画像です）。数字は集計から入ります。文章は、スライドを選んで下の欄に書きます。「PDF に出す」で印刷の画面が開き、送り先を「PDF に保存」にすると横長のスライドが1枚ずつのPDFになります。</p>
     <div className="rs-deck">
       <aside className="rs-side" aria-label="報告の設定">
         <h2>範囲</h2>

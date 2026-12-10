@@ -153,7 +153,10 @@ describe('案件の単位のまとめ', () => {
   });
   it('同じ求人名は媒体と勤務地で区別する', () => {
     const twin = buildReport(input({ listings: [{ ...truck, place: '神奈川県横浜市' }, { ...route, title: '合成トラックドライバー', ended: false, place: '東京都新宿区', media: 'airwork' }] }), options());
-    expect(slide(twin.slides, 'numbers')?.groups.flatMap(group => group.rows.map(row => row.label))).toEqual(['合成トラックドライバー［HRハッカー・神奈川県横浜市］', '合成トラックドライバー［AirWork・東京都新宿区］']);
+    // 媒体ごとに別の1枚（HRハッカー → AirWork）
+    const tables = twin.slides.flatMap(item => item.kind === 'numbers' ? [item] : []);
+    expect(tables.map(item => item.id)).toEqual(['numbers', 'numbers:2']);
+    expect(tables.flatMap(item => item.groups.flatMap(group => group.rows.map(row => row.label)))).toEqual(['合成トラックドライバー［HRハッカー・神奈川県横浜市］', '合成トラックドライバー［AirWork・東京都新宿区］']);
   });
   it('変えたことと前後は、前後4週がそろった見直しだけ', () => {
     expect(slide(result.slides, 'changes')?.cards).toEqual([{ date: '2026-10-19', listingId: '101', title: '合成トラックドライバー', what: '本文を見直し', before: 1, after: 5 }]);
