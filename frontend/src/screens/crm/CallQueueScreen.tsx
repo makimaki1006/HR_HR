@@ -10,7 +10,6 @@ import { queueQuery, selectedViewId, viewSearch } from './savedViewsModel';
 import { useDismiss } from './useDismiss';
 import { QueueSortDialog } from './QueueSortDialog';
 import { StageBreakdownDialog } from './StageBreakdown';
-import { ListSegmentsDialog } from './ListSegments';
 import { QueueGroupEditor, PropertySortPicker } from './QueueConditionGroups';
 import { groupsOf, groupPatch } from './queueModel';
 import { leavesQueue } from './queueDrop';
@@ -299,7 +298,6 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
   const [mode, setMode] = useState<QueueMode>(() => parseMode(search));
   const [filters, setFilters] = useState<QueueFilters>(() => parseFilters(search));
   const [breakdownOpen, setBreakdownOpen] = useState(false);
-  const [segmentsOpen, setSegmentsOpen] = useState(false);
   const [initialQueue] = useState(() => queueQuery(search));
   const [initialQueueKey] = useState(() => filtersKey(filters));
   const [initialMode] = useState(mode);
@@ -879,9 +877,6 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
             {state.phase === 'ready' && mode === 'live' && <button type="button" className="cq-btn cq-breakdown-btn" data-testid="open-stage-breakdown"
               title="いまの条件に合う取引が、どのステージに何件いるか（未済の残りと日ごとの推移）" onClick={() => { setBreakdownOpen(true); }}>ステージの内訳</button>}
             {breakdownOpen && <StageBreakdownDialog filters={filters} onClose={() => { setBreakdownOpen(false); }} />}
-            {state.phase === 'ready' && mode === 'live' && <button type="button" className="cq-btn cq-breakdown-btn" data-testid="open-list-segments"
-              title="bpo_リクロジ と リクロジ受注管理_アポ前 の取引を、従業員数の帯と担当者名の有無で数えます（未済の残りも）" onClick={() => { setSegmentsOpen(true); }}>リストの母数</button>}
-            {segmentsOpen && <ListSegmentsDialog onClose={() => { setSegmentsOpen(false); }} />}
             {state.phase === 'ready' && notes.length > 0 && <details className="cq-notes-mini" role="status" data-testid="queue-notes"><summary title="一部の情報が欠けています" aria-label={`一部の情報が欠けています(${String(notes.length)} 項目)`}><span aria-hidden="true">⚠{notes.length}</span></summary>
               <div className="cq-notes-pop"><strong>一部の情報が欠けています</strong><small>（{notes.length} 項目）</small><ul>{notes.map(n => <li key={n}>{n}</li>)}</ul></div></details>}
             {mode === 'live' && state.last !== null && <p className="cq-scope-note cq-info" data-testid="scope-note" tabIndex={0}

@@ -3,14 +3,14 @@ import { apiGet } from '../../api/client';
 import type { ListSegmentsResponse } from '../../generated/ListSegmentsResponse';
 import type { ListSegmentPipeline } from '../../generated/ListSegmentPipeline';
 import type { ListSegmentRow } from '../../generated/ListSegmentRow';
-import './stage-breakdown.css';
+import '../crm/stage-breakdown.css';
 import './list-segments.css';
 
 const POLL_MS = 5_000;
 type Tri = 'has' | 'none' | 'any';
 const TRI: { v: Tri; label: string }[] = [{ v: 'has', label: 'あり' }, { v: 'none', label: 'なし' }, { v: 'any', label: '問わない' }];
-/** 業種の選択: '' = すべて、'\u0000' = 業種なし、それ以外 = その文字 */
-const NO_INDUSTRY = '\u0000';
+/** 業種の選択: '' = すべて、'__none__' = 業種なし、それ以外 = その文字 */
+const NO_INDUSTRY = '__none__';
 
 export function segmentsPath(name: Tri, job: Tri, industry: string, fresh: boolean): string {
   const p = new URLSearchParams();
@@ -27,9 +27,8 @@ const pct = (n: number, total: number) => (total > 0 ? `${((n / total) * 100).to
 
 type Load = { phase: 'loading'; read: number; expected: number } | { phase: 'error'; message: string } | { phase: 'done'; data: ListSegmentsResponse };
 
-/** リストの母数: 従業員数の帯 × 担当者名の有無などで、2 つのパイプラインの取引を数える */
-export function ListSegmentsDialog({ onClose }: { onClose: () => void }) {
-  const ref = useRef<HTMLDialogElement>(null);
+/** リストの消化 (営業KPI のタブ): 従業員数の帯 × 担当者名の有無などで、2 つのパイプラインの取引と未済の残りを数える */
+export function ListSegmentsPanel() {
   const [name, setName] = useState<Tri>('has');
   const [job, setJob] = useState<Tri>('any');
   const [industry, setIndustry] = useState('');
@@ -37,8 +36,6 @@ export function ListSegmentsDialog({ onClose }: { onClose: () => void }) {
   const [load, setLoad] = useState<Load>({ phase: 'loading', read: 0, expected: 0 });
   const [nonce, setNonce] = useState(0);
   const fresh = useRef(false);
-  useEffect(() => { const d = ref.current; d?.showModal(); return () => { d?.close(); }; }, []);
-
   useEffect(() => {
     const ctl = new AbortController();
     let timer: number | undefined;
@@ -65,14 +62,7 @@ export function ListSegmentsDialog({ onClose }: { onClose: () => void }) {
   const refresh = useCallback(() => { fresh.current = true; setNonce(n => n + 1); }, []);
   const data = load.phase === 'done' ? load.data : null;
 
-  return <dialog ref={ref} className="sb-dialog ls-dialog" aria-label="リストの母数" onCancel={e => { e.preventDefault(); onClose(); }}>
-    <div className="sb-head">
-      <h2>リストの母数</h2>
-      <div className="sb-head-actions">
-        <button type="button" className="cq-btn" onClick={refresh} disabled={load.phase !== 'done' || data?.refreshing === true}>最新にする</button>
-        <button type="button" className="cq-btn" onClick={onClose}>閉じる</button>
-      </div>
-    </div>
+  return <div className="ls-panel" aria-label="リストの消化">
     <div className="ls-filters">
       <TriPick label="担当者名" value={name} onChange={setName} />
       <TriPick label="募集職種" value={job} onChange={setJob} />
@@ -82,12 +72,13 @@ export function ListSegmentsDialog({ onClose }: { onClose: () => void }) {
           {i.value === '' ? '業種なし' : i.value}（{num(i.count)}）</option>)}
         {industry !== '' && !data?.industries.some(i => (i.value === '' ? NO_INDUSTRY : i.value) === industry) && <option value={industry}>{industry === NO_INDUSTRY ? '業種なし' : industry}</option>}
       </select></label>
+      <button type="button" className="ls-refresh" onClick={refresh} disabled={load.phase !== 'done' || data?.refreshing === true}>最新にする</button>
     </div>
     {load.phase === 'loading' && <p role="status" className="sb-status">HubSpot から取引を読んでいます…
-      {load.expected > 0 && `（${num(load.read)} / 約 ${num(load.expected)} 件）`}<br />初めて開いたときは 10 分ほどかかります。閉じても読み込みは続きます。</p>}
+      {load.expected > 0 && `（${num(load.read)} / 約 ${num(load.expected)} 件）`}<br />アプリが再起動したあと最初に開いたときは 10 分ほどかかります。ほかのタブに移っても読み込みは続きます。</p>}
     {load.phase === 'error' && <p role="alert" className="sb-status sb-error">{load.message}</p>}
     {data && <Body data={data} pipe={Math.min(pipe, data.pipelines.length - 1)} setPipe={setPipe} />}
-  </dialog>;
+  </div>;
 }
 
 function TriPick({ label, value, onChange }: { label: string; value: Tri; onChange: (v: Tri) => void }) {

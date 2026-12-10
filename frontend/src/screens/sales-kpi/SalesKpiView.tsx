@@ -2,6 +2,7 @@
 // (renderToStaticMarkup で値を検証できるように、描画中に DOM を触らない)。
 // 文言・並び・色分けは旧画面 templates/tabs/sales_kpi.html と同じにする。
 import { Fragment, useState, type ReactNode } from 'react';
+import { ListSegmentsPanel } from './ListSegments';
 import {
   ALL_TEAMS,
   CALL_PERIODS,
@@ -1763,6 +1764,15 @@ export function SalesKpiView({ data, ui, actions, directExhausted }: SalesKpiVie
 
       {haveKettei && ui.tab === 'kettei' ? <KetteiTab data={data} ui={ui} /> : null}
       {tabs.some((t) => t.key === 'stock') && ui.tab === 'stock' ? <StockTab data={data} /> : null}
+      {ui.tab === 'consume' ? (
+        <div id="tab-consume" role="tabpanel">
+          <h2>リストの消化</h2>
+          <p className="lead">
+            bpo_リクロジ と リクロジ受注管理_アポ前 の取引を、企業人数の帯ごとに数え、<b>未済にいくつ残っているか（消化の割合）</b>とステージの内訳を出します。HubSpot から読み直した数で、1 時間おきに更新します。
+          </p>
+          <ListSegmentsPanel />
+        </div>
+      ) : null}
     </div>
   );
 }
