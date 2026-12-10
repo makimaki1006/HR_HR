@@ -2,7 +2,7 @@
 .ls-filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 16px; margin: 12px 0 16px; font-size: 13px; }
 .ls-tri { display: flex; gap: 10px; margin: 0; padding: 4px 10px 6px; border: 1px solid #dfe4ea; border-radius: 4px; }
 .ls-tri legend { padding: 0 4px; font-size: 12px; color: #5b6b7a; }
-.ls-tri label { display: inline-flex; align-items: center; gap: 3px; }
+.ls-tri label { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
 .ls-industry select { margin-left: 4px; max-width: 280px; padding: 4px 6px; border: 1px solid #c3ccd5; border-radius: 4px; }
 .ls-focus { display: flex; flex-wrap: wrap; gap: 12px; }
 .ls-card { flex: 1 1 280px; }

@@ -130,7 +130,9 @@ function FocusCard({ p }: { p: ListSegmentPipeline }) {
 function SegmentTable({ p }: { p: ListSegmentPipeline }) {
   // 合計で 1 件以上いるステージだけ列にする (未済を先に)
   const cols = p.stages.map((s, i) => ({ s, i })).filter(({ i }) => (p.all.by_stage[i] ?? 0) > 0);
-  const ordered = [...cols.filter(c => c.s.unconsumed), ...cols.filter(c => !c.s.unconsumed)];
+  // 未済のステージが 1 つだけなら「未済」の列と同じ数になるので、ステージの列には出さない
+  const un = cols.filter(c => c.s.unconsumed);
+  const ordered = [...(un.length > 1 ? un : []), ...cols.filter(c => !c.s.unconsumed)];
   const row = (r: ListSegmentRow, cls?: string) => <tr key={r.key} className={cls}>
     <th scope="row">{r.label}</th>
     <td className="ls-n">{num(r.total)}</td>
@@ -140,7 +142,7 @@ function SegmentTable({ p }: { p: ListSegmentPipeline }) {
   </tr>;
   return <div className="sb-trend-scroll ls-scroll">
     <table className="sb-trend ls-table">
-      <thead><tr><th scope="col">従業員数</th><th scope="col">母数</th><th scope="col" className="sb-un">未済</th><th scope="col">消化</th>
+      <thead><tr><th scope="col">従業員数</th><th scope="col">母数</th><th scope="col" className="sb-un">{un.length > 1 ? '未済（計）' : '未済'}</th><th scope="col">消化</th>
         {ordered.map(({ s }) => <th key={s.id || 'other'} scope="col" className={s.unconsumed ? 'sb-un' : undefined}>{s.label}</th>)}</tr></thead>
       <tbody>
         {row(p.focus, 'ls-focus-row')}
