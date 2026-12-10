@@ -23,9 +23,13 @@ const MAX_WEEKS: usize = 104;
 #[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub(super) struct ListingCurve {
     pub(super) id: String,
-    /// 掲載開始日（空なら HubSpot に入った日、それより前に応募があれば最初の応募日）。古い保存データでは無い。
+    /// 求人の起点（`listing_start`）。古い保存データでは無い。
     #[serde(default)]
     pub(super) start: Option<NaiveDate>,
+    /// 掲載開始日が空で応募も無い求人（掲載されていないとみなす）。「ふつうの求人 1 件」の線にも
+    /// 案件の予想にも入れない（2026-12-10 ユーザー決定）。古い保存データでは false。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) unlisted: bool,
     /// 人が付けた「比べる職種」。付いていない・「市場と比べない」は None。
     pub(super) title: Option<String>,
     /// 各週の終わり（開始から 7 日ごと）までの応募の累計。終わりまで通して経過した週だけ。
@@ -143,15 +147,18 @@ pub(super) fn weekly_cumulative(
     weeks
 }
 
-/// 求人の起点（2026-12-09 ユーザー決定）: 掲載開始日、空なら HubSpot に入った日。
-/// それより前に応募が来ていれば最初の応募日。どれも無ければ最初の閲覧実績の日。
+/// 求人の起点（2026-12-09・12-10 ユーザー決定）: 掲載開始日。それより前に応募が来ていれば最初の応募日。
+/// 掲載開始日が空なら最初の応募日。応募も無ければ HubSpot に入った日（この求人は `unlisted`）。
+/// どれも無ければ最初の閲覧実績の日。
 pub(super) fn listing_start(meta: &ListingMeta, days: &[NaiveDate]) -> Option<NaiveDate> {
     let first_app = days.iter().copied().min();
-    match (meta.start.or(meta.created), first_app) {
+    match (meta.start, first_app) {
         (Some(s), Some(a)) => Some(s.min(a)),
         (Some(s), None) => Some(s),
         (None, Some(a)) => Some(a),
-        (None, None) => meta.views.iter().map(|v| v.0).min(),
+        (None, None) => meta
+            .created
+            .or_else(|| meta.views.iter().map(|v| v.0).min()),
     }
 }
 
@@ -174,6 +181,7 @@ pub(super) fn curve(
     Some(ListingCurve {
         id: id.to_owned(),
         start: Some(start),
+        unlisted: meta.start.is_none() && days.is_empty(),
         title: meta.title.clone(),
         cumulative,
         views_apps,
@@ -398,7 +406,7 @@ pub(super) fn listing_expectation(curves: &[&ListingCurve]) -> (Vec<f64>, usize)
     let pop: Vec<&ListingCurve> = curves
         .iter()
         .copied()
-        .filter(|c| c.start.is_some_and(|s| Some(s) >= from))
+        .filter(|c| !c.unlisted && c.start.is_some_and(|s| Some(s) >= from))
         .collect();
     let mut out = vec![0.0];
     let mut best: f64 = 0.0;
@@ -530,7 +538,14 @@ fn expected_for_deal(
         return Value::Null;
     }
     let weeks = (((today - start).num_days()) / 7) as usize;
-    let starts: Vec<NaiveDate> = curves.values().filter_map(|c| c.start).collect();
+    let starts: Vec<NaiveDate> = curves
+        .values()
+        .filter(|c| !c.unlisted)
+        .filter_map(|c| c.start)
+        .collect();
+    if starts.is_empty() {
+        return Value::Null;
+    }
     let expected: Vec<f64> = (0..=weeks.min(MAX_WEEKS))
         .map(|k| {
             let t = start + chrono::Duration::days(7 * k as i64);
@@ -548,7 +563,7 @@ fn expected_for_deal(
         "start": start.to_string(),
         "deals": chain.iter().map(|(d, s)| json!({"id": d, "start": s.to_string()})).collect::<Vec<_>>(),
         "expected": expected,
-        "listings": curves.len(),
+        "listings": starts.len(),
         "before_start": starts.iter().filter(|s| **s < start).count(),
         "population": population,
         "curve": expectation.iter().map(|v| (v * 1000.0).round() / 1000.0).collect::<Vec<_>>(),
