@@ -92,6 +92,7 @@ function ReportEditor({ input, back, onRefresh }: { input: ReportInput; back: Re
     from: period.from, to: period.to, previousFrom: validPeriod && validPrevious ? draft.previousFrom : undefined, previousTo: validPeriod && validPrevious ? draft.previousTo : undefined,
     addressee: draft.addressee, subject: draft.subject, owner: draft.owner, sender: REPORT_SENDER, createdOn: meetingOn, texts: draft.texts, off: draft.off, include: { outcomes: draft.outcomes !== false },
     detailCount: draft.detailCount ?? MAX_DETAIL_LISTINGS, chart: draft.chart ?? 'line', benchChart: draft.benchChart ?? 'line',
+    viewexpChart: draft.viewexpChart ?? 'line', occupationChart: draft.occupationChart ?? 'table',
   }), [input, period, validPeriod, validPrevious, meetingOn, draft]);
   const included = result.slides.filter(slide => !draft.off.includes(slide.id) && !slide.blank);
   const shown = result.slides.find(slide => slide.id === current) ?? result.slides[0];
@@ -190,6 +191,18 @@ function ReportEditor({ input, back, onRefresh }: { input: ReportInput; back: Re
           <h2>ふつうの場合との比べ</h2>
           <div className="rs-chart-kind" role="radiogroup" aria-label="ふつうの場合との比べの形">形
             {(['line', 'number'] as const).map(kind => <label key={kind}><input type="radio" name="rs-bench-kind" checked={(draft.benchChart ?? 'line') === kind} onChange={() => { change({ benchChart: kind }); }} />{kind === 'line' ? '累計の折れ線と比べる線' : '数字だけ'}</label>)}
+          </div>
+        </>}
+        {result.slides.some(slide => slide.kind === 'viewexp') && <>
+          <h2>閲覧数から見た予想</h2>
+          <div className="rs-chart-kind" role="radiogroup" aria-label="閲覧数から見た予想の形">形
+            {(['line', 'number'] as const).map(kind => <label key={kind}><input type="radio" name="rs-viewexp-kind" checked={(draft.viewexpChart ?? 'line') === kind} onChange={() => { change({ viewexpChart: kind }); }} />{kind === 'line' ? '予想と実際の累計の折れ線' : '数字だけ'}</label>)}
+          </div>
+        </>}
+        {result.slides.some(slide => slide.kind === 'occupation') && <>
+          <h2>職種ごと</h2>
+          <div className="rs-chart-kind" role="radiogroup" aria-label="職種ごとの形">形
+            {(['table', 'bars'] as const).map(kind => <label key={kind}><input type="radio" name="rs-occupation-kind" checked={(draft.occupationChart ?? 'table') === kind} onChange={() => { change({ occupationChart: kind }); }} />{kind === 'table' ? '表' : '応募数の横棒'}</label>)}
           </div>
         </>}
         <h2>スライド</h2>
@@ -366,6 +379,17 @@ function body(slide: Slide) {
       <div className="rs-facts">{slide.kpis.map(fact => <div key={fact.label}><span>{fact.label}</span><b>{fact.value}</b>{fact.sub && <small>{fact.sub}</small>}</div>)}</div>
       {slide.chart === 'line' && <div className="rs-chart rs-bench"><div className="rs-chart-box"><BenchChart points={slide.points} /></div></div>}
     </div>;
+    case 'viewexp': return <div className="rs-listing">
+      <div className="rs-facts">{slide.kpis.map(fact => <div key={fact.label}><span>{fact.label}</span><b>{fact.value}</b>{fact.sub && <small>{fact.sub}</small>}</div>)}</div>
+      {slide.chart === 'line' && <div className="rs-chart rs-bench"><div className="rs-chart-box"><BenchChart points={slide.points} names={['実際の応募（累計）', '閲覧数から見た予想（累計）']} /></div></div>}
+    </div>;
+    case 'occupation': return slide.chart === 'bars'
+      ? <HBars rows={slide.rows.map(row => ({ label: `${row.name}（${String(row.listings)}件）`, count: row.applications }))} />
+      : <table className="rs-table"><thead><tr><th scope="col">職種</th><th scope="col">求人</th><th scope="col">表示回数</th><th scope="col">クリック数</th><th scope="col">応募数</th></tr></thead>
+        <tbody>{slide.rows.map(row => <tr key={row.name}><th scope="row">{row.name}</th><td>{String(row.listings)}件</td><td>{row.impressions === null ? '—' : row.impressions.toLocaleString('ja-JP')}</td><td>{row.clicks === null ? '—' : row.clicks.toLocaleString('ja-JP')}</td><td>{String(row.applications)}</td></tr>)}</tbody></table>;
+    case 'events': return <><table className="rs-table rs-events"><thead><tr><th scope="col">日付</th><th scope="col">求人</th><th scope="col">内容</th></tr></thead>
+      <tbody>{slide.items.map((item, i) => <tr key={i}><td>{item.date.slice(5).replace('-', '/')}</td><th scope="row">{item.label}</th><td>{item.what}</td></tr>)}</tbody></table>
+      {slide.more > 0 && <p className="rs-basis">ほか {String(slide.more)}件</p>}</>;
     case 'funnel': return <div className="rs-funnel" style={{ gridTemplateColumns: `repeat(${String(Math.max(1, slide.media.length))}, 1fr)` }}>{slide.media.map(item => <div className="rs-chart" key={item.name}>
       <h3 className="rs-h">{item.name}</h3><div className="rs-chart-box"><FunnelChart media={item} /></div>
     </div>)}</div>;

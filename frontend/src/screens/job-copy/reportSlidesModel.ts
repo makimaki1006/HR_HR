@@ -44,11 +44,11 @@ export const HEARING_CATEGORY_SOURCE = 'ouboriyuukategori_hiaringu';
 
 export type ReportScope = 'deal' | 'listing';
 /** 決まった名前のスライド。求人ごとのスライドは `listing:<求人ID>`（現状と課題仮説）・`measure:<求人ID>`（次の施策）。数字の表の続きは `numbers:<枚目>`。 */
-export type FixedSlideId = 'cover' | 'toc' | 'listings' | 'route' | 'goals' | 'numbers' | 'funnel' | 'review' | 'trend' | 'bench' | 'changes' | 'applicants' | 'reasons' | 'around' | 'policy' | 'plan' | 'closing';
+export type FixedSlideId = 'cover' | 'toc' | 'listings' | 'route' | 'goals' | 'numbers' | 'funnel' | 'review' | 'trend' | 'bench' | 'viewexp' | 'occupation' | 'events' | 'changes' | 'applicants' | 'reasons' | 'around' | 'policy' | 'plan' | 'closing';
 export type SlideId = FixedSlideId | `numbers:${string}` | `funnel:${string}` | `listing:${string}` | `measure:${string}`;
 export const SLIDE_NAMES: Record<FixedSlideId, string> = {
   cover: '表紙', toc: '目次', listings: '掲載求人', route: '採用の導線', goals: '採用手法別の進捗', numbers: '数字の表', funnel: '閲覧から応募まで', review: '総評と前回との比較',
-  trend: '応募の推移', bench: 'ふつうの場合との比べ', changes: '変えたことと前後の応募', applicants: '応募者の傾向', reasons: '応募理由', around: '周りの求人の様子',
+  trend: '応募の推移', bench: 'ふつうの場合との比べ', viewexp: '閲覧数から見た予想', occupation: '職種ごと', events: '出来事', changes: '変えたことと前後の応募', applicants: '応募者の傾向', reasons: '応募理由', around: '周りの求人の様子',
   policy: '応募者への対応方針', plan: '次回までの目標と行動計画', closing: 'アンケートと次回の日程',
 };
 /** 定期ミーティングの資料の並びに無い、補足のスライド。画面では最初は入れない（左で選べば入る）。 */
@@ -104,6 +104,8 @@ export interface ReportListing {
   events: EventSource | null;
   /** 媒体の週ごとの実績（表示回数・クリック数）。HRハッカーは Indeed、AirWork は AirWork。記録が無いときは null。費用は紙に出さない。 */
   perf?: readonly HrhPerformanceRow[] | null | undefined;
+  /** 職種（HRハッカーは本文の「Indeed表示職種名」、AirWork は求人票の「職種」。案件ページの媒体ごとと同じ）。分からないときは null。 */
+  occupation?: string | null | undefined;
 }
 
 export interface ReportApplicants {
@@ -144,6 +146,8 @@ export interface ReportInput {
    */
   bench?: { start: string; expected: number[]; contracts: number; population: number; populationFrom: string | null } | null | undefined;
   benchMissing?: string | undefined;
+  /** 閲覧数から見た予想に使う「応募 ÷ 閲覧」の率（案件ページと同じ。同じ職種、無ければ弊社の全求人）。 */
+  viewRate?: { perView: number; label: string } | null | undefined;
   /** 競合調査の月ごとの記録（求人の報告だけ。案件の報告では読まない）。 */
   competitor?: readonly CompetitorMonth[] | undefined;
   /** 求人の一部しか数えていない理由（求人が多くて切った等）。あれば件数を使うスライドを外す。 */
@@ -199,7 +203,14 @@ export interface ReportOptions {
   chart?: ListingChart | undefined;
   /** ふつうの場合との比べの形（累計の折れ線と比べる線／数字だけ）。省くと折れ線。 */
   benchChart?: BenchChart | undefined;
+  /** 閲覧数から見た予想の形。省くと折れ線。 */
+  viewexpChart?: BenchChart | undefined;
+  /** 職種ごとの形（表／横棒）。省くと表。 */
+  occupationChart?: OccupationChart | undefined;
 }
+export type OccupationChart = 'table' | 'bars';
+export interface OccupationRow { name: string; listings: number; impressions: number | null; clicks: number | null; applications: number }
+export interface EventItem { date: string; label: string; what: string }
 
 /** ふつうの場合との比べの形。 */
 export type BenchChart = 'line' | 'number';
@@ -242,6 +253,10 @@ export type Slide = SlideBase & (
   | { id: 'funnel' | `funnel:${string}`; kind: 'funnel'; media: FunnelMedia[] }
   | { id: 'trend'; kind: 'trend'; unit: 'week' | 'month'; bars: TrendBar[] }
   | { id: 'bench'; kind: 'bench'; chart: BenchChart; points: BenchPoint[]; kpis: Kpi[] }
+  /** 閲覧数から見た予想（points の expected は予想、actual は実際の、閲覧数のある週の累計）。 */
+  | { id: 'viewexp'; kind: 'viewexp'; chart: BenchChart; points: BenchPoint[]; kpis: Kpi[] }
+  | { id: 'occupation'; kind: 'occupation'; chart: OccupationChart; rows: OccupationRow[] }
+  | { id: 'events'; kind: 'events'; items: EventItem[]; more: number }
   | { id: 'changes'; kind: 'changes'; cards: ChangeCard[] }
   | { id: 'applicants'; kind: 'applicants'; total: number; groups: { title: string; rows: Bar[] }[] }
   | { id: 'reasons'; kind: 'reasons'; n: number; bars: Bar[] }
@@ -859,6 +874,25 @@ export function buildReport(input: ReportInput, options: ReportOptions): ReportR
       const trend = trendBars(input, from, to, changes.map(change => ({ date: change.date, what: change.what })));
       slides.push({ id: 'trend', kind: 'trend', name: SLIDE_NAMES.trend, kicker: SLIDE_NAMES.trend, headline: trendHeadline(trend.bars, trend.unit, trend.starts, trend.full), note: `${trend.unit === 'week' ? '週' : '月'}ごとの応募件数（当社で記録した応募日）。応募は掲載の時期やほかの求人の動きでも変わります。`, period: periodFoot, unit: trend.unit, bars: trend.bars });
     }
+    // 閲覧数から見た予想（案件ページと同じ率。期間にすっぽり入る週の閲覧数 × 率と、同じ週の実際の応募）
+    if (partial.length) exclude('viewexp', `求人の一部しか数えられないため（${partial.join('。')}）`);
+    else if (!input.viewRate) exclude('viewexp', '「応募 ÷ 閲覧」の率を読み込めなかったため');
+    else {
+      const slide = viewexpSlide(input, from, to, input.viewRate, options.viewexpChart ?? 'line', periodFoot);
+      if (slide) slides.push(slide); else exclude('viewexp', 'この期間にすっぽり入る週の、閲覧数の記録がまだ取れていないため');
+    }
+    // 職種ごと（職種が 2 つ以上のときだけ）
+    {
+      const rows = occupationRows(input.listings, from, to, end);
+      if (rows.length < 2) exclude('occupation', rows.length ? '職種が1つだけのため' : '職種の分かる求人が無いため');
+      else slides.push({ id: 'occupation', kind: 'occupation', name: SLIDE_NAMES.occupation, kicker: SECTIONS.results, headline: occupationHeadline(rows), note: '職種は、HRハッカーは本文の「Indeed表示職種名」、AirWork は求人票の「職種」です。表示回数・クリック数は媒体の週の記録（期間にすっぽり入る週）、応募数は当社で記録した応募日で数えています。', period: periodFoot, chart: options.occupationChart ?? 'table', rows });
+    }
+    // 出来事（顧客に見せてよい種類だけ: 求人の変更と掲載の開始・終了。電話・メール・MTG は入れない）
+    {
+      const all = eventItems(input.listings, from, to, labels);
+      if (!all.length) exclude('events', '期間中に求人の変更・掲載の開始と終了が無いため');
+      else slides.push({ id: 'events', kind: 'events', name: SLIDE_NAMES.events, kicker: SECTIONS.results, headline: `期間中の求人の動き（${String(all.length)}件）`, note: '求人の本文・画像を変えた日と、掲載を始めた日・終えた日です。', period: periodFoot, items: all.slice(0, MAX_EVENT_ROWS), more: Math.max(0, all.length - MAX_EVENT_ROWS) });
+    }
     // ふつうの場合との比べ（案件ページの「週ごとの応募」と同じ比べる線と数え方。累計は通しの開始日から）
     if (input.scope === 'deal') {
       const bench = input.bench;
@@ -962,7 +996,7 @@ export function buildReport(input: ReportInput, options: ReportOptions): ReportR
   const on = (test: (slide: Slide) => boolean) => slides.some(slide => !off.has(slide.id) && !slide.blank && test(slide));
   const items = [
     on(slide => ['listings', 'route', 'goals'].includes(slide.kind)) ? SECTIONS.listings : null,
-    on(slide => ['numbers', 'funnel', 'review', 'listing', 'trend', 'bench', 'changes', 'applicants', 'reasons', 'around'].includes(slide.kind)) ? SECTIONS.results : null,
+    on(slide => ['numbers', 'funnel', 'review', 'listing', 'trend', 'bench', 'viewexp', 'occupation', 'events', 'changes', 'applicants', 'reasons', 'around'].includes(slide.kind)) ? SECTIONS.results : null,
     on(slide => ['policy', 'measure', 'plan'].includes(slide.kind)) ? SECTIONS.proposal : null,
     on(slide => slide.kind === 'closing') ? SECTIONS.survey : null,
   ].filter((item): item is NonNullable<typeof item> => item !== null);
@@ -997,6 +1031,10 @@ export interface ReportDraft {
   chart?: ListingChart | undefined;
   /** ふつうの場合との比べの形。未指定は折れ線。 */
   benchChart?: BenchChart | undefined;
+  /** 閲覧数から見た予想の形。未指定は折れ線。 */
+  viewexpChart?: BenchChart | undefined;
+  /** 職種ごとの形。未指定は表。 */
+  occupationChart?: OccupationChart | undefined;
   texts: ReportTexts;
 }
 
@@ -1040,4 +1078,84 @@ function benchSlide(input: ReportInput, bench: NonNullable<ReportInput['bench']>
     note: `比べる線は、この案件の求人それぞれについて、掲載を始めてからの日数に「弊社が扱う求人1件が集める応募の累計の平均」${from ? `（${from} 以降に掲載を始めた求人 ${bench.population.toLocaleString('ja-JP')}件）` : ''}を当てはめて足したものです。応募は当社で記録した応募日で数えています。${bench.contracts > 1 ? `契約の更新をまたいで通しで数えています（契約 ${String(bench.contracts)}回）。` : ''}`,
     period: `期間 ${rangeText(start, input.asOf)}（通しの累計）`, chart, points, kpis,
   };
+}
+
+/** 出来事の行の数（1枚に入る分）。 */
+const MAX_EVENT_ROWS = 12;
+
+/** 閲覧数から見た予想のスライド。週は媒体の週（月〜日）で、期間にすっぽり入る週だけ。 */
+function viewexpSlide(input: ReportInput, from: string, to: string, rate: { perView: number; label: string }, chart: BenchChart, period: string): Slide | null {
+  const weeks = new Map<string, { views: number; apps: number }>();
+  for (const listing of input.listings) {
+    if (!listing.byDate) continue;
+    for (const row of listing.perf ?? []) {
+      if (row.period_start < from || row.period_end > to || row.impressions === null || row.impressions <= 0) continue;
+      const week = weeks.get(row.period_start) ?? { views: 0, apps: 0 };
+      week.views += row.impressions;
+      week.apps += countApplications(listing.byDate, row.period_start, addDays(row.period_end, 1));
+      weeks.set(row.period_start, week);
+    }
+  }
+  if (!weeks.size) return null;
+  let views = 0; let expected = 0; let actual = 0;
+  const points: BenchPoint[] = [...weeks].sort(([a], [b]) => a.localeCompare(b)).map(([start, week]) => {
+    views += week.views; expected += week.views * rate.perView; actual += week.apps;
+    return { label: shortDay(start), actual, expected: Math.round(expected * 10) / 10 };
+  });
+  const last = points.at(-1);
+  if (!last) return null;
+  const e = last.expected ?? 0;
+  const diff = actual - e;
+  const verdict = Math.abs(diff) < 1 || Math.abs(diff) < e * 0.2 ? 'ほぼ予想どおりです' : diff > 0 ? '予想より多く応募が来ています' : '予想より応募が少なめです';
+  return {
+    id: 'viewexp', kind: 'viewexp', name: SLIDE_NAMES.viewexp, kicker: SECTIONS.results, headline: `閲覧数から見ると、${verdict}`,
+    note: `閲覧数が記録されている ${String(weeks.size)}週の閲覧（${views.toLocaleString('ja-JP')}回）に、${rate.label}の「応募 ÷ 閲覧」（${(rate.perView * 100).toFixed(2)}%）を掛けた予想と、同じ週の実際の応募（当社で記録した応募日）を並べています。`,
+    period, chart, points,
+    kpis: [
+      { label: '閲覧', value: `${views.toLocaleString('ja-JP')}回`, sub: `${String(weeks.size)}週` },
+      { label: '予想の応募', value: `${e.toFixed(1)}件`, sub: `閲覧 × ${(rate.perView * 100).toFixed(2)}%` },
+      { label: '実際の応募', value: `${String(actual)}件`, sub: '同じ週の応募' },
+    ],
+  };
+}
+
+/** 職種ごとの、求人数・表示回数・クリック数（期間にすっぽり入る週）・応募数（期間の応募日）。多い順。 */
+function occupationRows(listings: readonly ReportListing[], from: string, to: string, end: string): OccupationRow[] {
+  const map = new Map<string, OccupationRow>();
+  for (const listing of listings) {
+    const name = listing.occupation?.trim();
+    if (!name) continue;
+    const apps = listing.byDate ? countApplications(listing.byDate, from, end) : 0;
+    const perf = perfBetween(listing.perf, from, to);
+    if (listing.ended && apps === 0 && perf === null) continue;
+    const row = map.get(name) ?? { name, listings: 0, impressions: null, clicks: null, applications: 0 };
+    row.listings += 1;
+    row.applications += apps;
+    if (perf) { row.impressions = (row.impressions ?? 0) + perf.impressions; row.clicks = (row.clicks ?? 0) + perf.clicks; }
+    map.set(name, row);
+  }
+  return [...map.values()].sort((a, b) => b.applications - a.applications || (b.impressions ?? 0) - (a.impressions ?? 0) || a.name.localeCompare(b.name));
+}
+function occupationHeadline(rows: readonly OccupationRow[]): string {
+  const top = rows[0];
+  return top && top.applications > 0 ? `応募が最も多かった職種は「${clip(top.name, 20)}」で、${String(top.applications)}件です` : '職種ごとの数字';
+}
+
+/** 期間中の出来事（本文・画像の変更、掲載の開始・終了）。新しい順。 */
+function eventItems(listings: readonly ReportListing[], from: string, to: string, labels: ReadonlyMap<string, string>): EventItem[] {
+  const out: EventItem[] = [];
+  const inside = (date: string | null | undefined): date is string => !!date && date >= from && date <= to;
+  for (const listing of listings) {
+    const ev = listing.events;
+    if (!ev) continue;
+    const label = labels.get(listing.id) ?? listing.title;
+    const body = new Set((ev.bodyChanges ?? (ev.bodyChangedAt ? [ev.bodyChangedAt] : [])).map(d => d.slice(0, 10)));
+    const image = new Set((ev.imageChanges ?? []).map(d => d.slice(0, 10)));
+    for (const date of new Set([...body, ...image])) {
+      if (inside(date)) out.push({ date, label, what: body.has(date) && image.has(date) ? '本文と画像を変更' : body.has(date) ? '本文を変更' : '画像を変更' });
+    }
+    if (inside(ev.startOn)) out.push({ date: ev.startOn, label, what: '掲載を開始' });
+    for (const status of ev.statusEvents ?? []) if (inside(status.date)) out.push({ date: status.date, label, what: status.kind === 'end' ? '掲載を終了' : '掲載を再開' });
+  }
+  return out.sort((a, b) => b.date.localeCompare(a.date) || a.label.localeCompare(b.label));
 }

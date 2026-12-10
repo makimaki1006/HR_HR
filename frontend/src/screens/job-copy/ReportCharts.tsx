@@ -139,7 +139,7 @@ export function FunnelChart({ media }: { media: FunnelMedia }) {
 }
 
 /** ふつうの場合との比べ。応募の累計（青の実線）と、ふつうに応募を集めた場合（橙の破線）。 */
-export function BenchChart({ points }: { points: readonly BenchPoint[] }) {
+export function BenchChart({ points, names = ['応募の累計', 'ふつうに応募を集めた場合'] }: { points: readonly BenchPoint[]; names?: readonly [string, string] }) {
   // 横長のスライドいっぱいに描く（ほかの図より横に広い）
   const BW = 880;
   const H = 260;
@@ -154,8 +154,8 @@ export function BenchChart({ points }: { points: readonly BenchPoint[] }) {
   const every = Math.max(1, Math.ceil(n / 10));
   const expected = points.map(p => p.expected);
   const last = points.at(-1);
-  return <svg className="rs-chart-svg" preserveAspectRatio="xMinYMin meet" viewBox={`0 0 ${String(BW)} ${String(H)}`} role="img" aria-label="応募の累計と、ふつうに応募を集めた場合">
-    <Legend x={LEFT} y={11} items={[{ name: '応募の累計', color: BLUE }, { name: 'ふつうに応募を集めた場合', color: ORANGE }]} />
+  return <svg className="rs-chart-svg" preserveAspectRatio="xMinYMin meet" viewBox={`0 0 ${String(BW)} ${String(H)}`} role="img" aria-label={`${names[0]}と、${names[1]}`}>
+    <Legend x={LEFT} y={11} items={[{ name: names[0], color: BLUE }, { name: names[1], color: ORANGE }]} />
     {[0, 0.5, 1].map(f => <g key={f}>
       <line x1={LEFT} x2={BW - RIGHT} y1={y(max * f)} y2={y(max * f)} stroke={f === 0 ? AXIS : GRID} strokeWidth={1} />
       <text x={LEFT - 5} y={y(max * f) + 4} textAnchor="end" fontSize={11} fill={MUTED}>{fmt(max * f)}</text>

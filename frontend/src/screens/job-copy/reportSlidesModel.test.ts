@@ -181,7 +181,7 @@ describe('案件の単位のまとめ', () => {
     expect(reasons?.note).toBe('お電話で応募理由をうかがえた 5件の内訳。1件で複数の理由をうかがった場合は、それぞれに数えています。');
   });
   it('紙に社内の言葉・判定の言葉を出さない', () => {
-    expect(result.slides.map(item => item.id)).toEqual(['cover', 'toc', 'listings', 'route', 'goals', 'numbers', 'review', 'listing:101', 'listing:102', 'trend', 'changes', 'applicants', 'reasons', 'policy', 'measure:101', 'measure:102', 'plan', 'closing']);
+    expect(result.slides.map(item => item.id)).toEqual(['cover', 'toc', 'listings', 'route', 'goals', 'numbers', 'review', 'listing:101', 'listing:102', 'trend', 'events', 'changes', 'applicants', 'reasons', 'policy', 'measure:101', 'measure:102', 'plan', 'closing']);
     // 文章が未記入のスライドは、書く場所として返すが出力しない
     expect(result.slides.filter(item => item.blank).map(item => item.id)).toEqual(['goals', 'policy', 'measure:101', 'measure:102', 'plan']);
     expect(JSON.stringify(result.slides)).not.toMatch(/未取得|HubSpot|pt|効果|合成・定期採用/);
@@ -215,7 +215,7 @@ describe('外す判定', () => {
   });
   it('求人の単位では面接・採用を出さない', () => {
     const result = buildReport(input({ scope: 'listing', listings: [truck], overlap: {}, outcomes: null, applicants: combineApplicants([loaded(truckRows, truckReasons)], 0, 'listing') }), options());
-    expect(result.slides.map(item => item.id)).toEqual(['cover', 'toc', 'listings', 'route', 'goals', 'numbers', 'review', 'listing:101', 'trend', 'changes', 'applicants', 'reasons', 'policy', 'measure:101', 'plan', 'closing']);
+    expect(result.slides.map(item => item.id)).toEqual(['cover', 'toc', 'listings', 'route', 'goals', 'numbers', 'review', 'listing:101', 'trend', 'events', 'changes', 'applicants', 'reasons', 'policy', 'measure:101', 'plan', 'closing']);
     expect(slide(result.slides, 'numbers')?.totals).toBeNull();
     // 求人の単位でも、ほかの求人に結び付いた応募の理由は外す（求人の画面と同じ）
     expect(slide(result.slides, 'reasons')?.bars).toEqual([{ label: '給与・手当', count: 3 }, { label: '勤務地・通勤', count: 2 }]);
