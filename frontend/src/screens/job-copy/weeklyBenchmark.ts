@@ -43,6 +43,8 @@ export interface DealExpected {
   population: number;
   /** 線を作った求人の掲載開始の下限（YYYY-MM-DD）。古い応答では無い。 */
   population_from?: string;
+  /** 6/10 以降の求人だけでは足りない週から先を延ばした内訳（延ばした最初の週・下限の日・求人の数）。 */
+  tail?: { week: number; from: string; listings: number } | null;
   curve: number[];
 }
 export type BenchmarkState = { status: 'loading' } | { status: 'preparing' } | { status: 'failed' } | { status: 'off' } | { status: 'ready'; data: WeeklyBenchmark };

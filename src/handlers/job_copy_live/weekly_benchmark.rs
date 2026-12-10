@@ -12,6 +12,9 @@ pub(super) const MIN_N: usize = 5;
 /// 「ふつうの求人 1 件」の線に使う求人は、この日以降に掲載を始めたものだけ
 /// （2026-12-10 ユーザー決定: 直近半年ほどの求人からデータが正しい）。
 const RELIABLE_FROM: (i32, u32, u32) = (2026, 6, 10);
+/// `RELIABLE_FROM` 以降の求人だけでは `EXPECT_MIN_N` に満たない週から先は、この日以降に掲載を始めた求人の
+/// 増え分で延ばす（2026-12-10 ユーザー決定: 4〜5 月は掲載開始日の記録と応募の記録が 6 月以降に近い）。
+const TAIL_FROM: (i32, u32, u32) = (2026, 4, 1);
 /// 「ふつうの求人 1 件」の線の各週に要る求人の数。これ未満の週から先は最後の値のまま
 /// （2026-12-10 ユーザー決定）。
 const EXPECT_MIN_N: usize = 100;
@@ -399,21 +402,36 @@ pub(super) fn compute(
     })
 }
 
-/// 「ふつうの求人 1 件」が掲載開始から w 週で集める応募の累計（w = 0, 1, 2, ...）。
-/// `RELIABLE_FROM` 以降に始まった求人で、週ごとに「その週に増えた応募」を w 週以上たった求人全部で平均し、
-/// 1 週目から足していく（2026-12-10 ユーザー決定）。週を進めて求人の顔ぶれが変わっても、
-/// 増え分は 0 以上なので線は下がらない。求人が `EXPECT_MIN_N` に満たない週で止める。
-pub(super) fn listing_expectation(curves: &[&ListingCurve]) -> (Vec<f64>, usize) {
-    let from = NaiveDate::from_ymd_opt(RELIABLE_FROM.0, RELIABLE_FROM.1, RELIABLE_FROM.2);
-    let pop: Vec<&ListingCurve> = curves
-        .iter()
-        .copied()
-        .filter(|c| !c.unlisted && c.start.is_some_and(|s| Some(s) >= from))
-        .collect();
-    let mut out = vec![0.0];
-    let mut total = 0.0;
-    for week in 1..=MAX_WEEKS {
-        let increments: Vec<f64> = pop
+/// 「ふつうの求人 1 件」の線と、その作り方の内訳。
+pub(super) struct Expectation {
+    /// 掲載開始から w 週で集める応募の累計（w = 0, 1, 2, ...）。
+    pub(super) curve: Vec<f64>,
+    /// `RELIABLE_FROM` 以降に始まった求人の数。
+    pub(super) population: usize,
+    /// `TAIL_FROM` 以降の求人で延ばし始めた週と、その求人の数。延ばしていなければ None。
+    pub(super) tail: Option<(usize, usize)>,
+}
+
+fn ymd(d: (i32, u32, u32)) -> Option<NaiveDate> {
+    NaiveDate::from_ymd_opt(d.0, d.1, d.2)
+}
+
+/// 「ふつうの求人 1 件」が掲載開始から w 週で集める応募の累計。週ごとに「その週に増えた応募」を
+/// w 週以上たった求人全部で平均し、1 週目から足していく（2026-12-10 ユーザー決定）。増え分は 0 以上なので
+/// 線は下がらない。求人は `RELIABLE_FROM` 以降に始まったもの。それが `EXPECT_MIN_N` に満たない週から先は
+/// `TAIL_FROM` 以降に始まったもので延ばし、それも満たない週で止める。
+pub(super) fn listing_expectation(curves: &[&ListingCurve]) -> Expectation {
+    let since = |from: Option<NaiveDate>| -> Vec<&ListingCurve> {
+        curves
+            .iter()
+            .copied()
+            .filter(|c| !c.unlisted && c.start.is_some_and(|s| Some(s) >= from))
+            .collect()
+    };
+    let main = since(ymd(RELIABLE_FROM));
+    let tail_pop = since(ymd(TAIL_FROM));
+    let increments = |pop: &[&ListingCurve], week: usize| -> Option<f64> {
+        let values: Vec<f64> = pop
             .iter()
             .filter_map(|c| {
                 let now = *c.cumulative.get(week - 1)?;
@@ -421,13 +439,34 @@ pub(super) fn listing_expectation(curves: &[&ListingCurve]) -> (Vec<f64>, usize)
                 Some(f64::from(now.saturating_sub(before)))
             })
             .collect();
-        if increments.len() < EXPECT_MIN_N {
-            break;
-        }
-        total += increments.iter().sum::<f64>() / increments.len() as f64;
-        out.push(total);
+        (values.len() >= EXPECT_MIN_N).then(|| values.iter().sum::<f64>() / values.len() as f64)
+    };
+    let mut curve = vec![0.0];
+    let mut total = 0.0;
+    let mut tail = None;
+    for week in 1..=MAX_WEEKS {
+        let step = match tail {
+            None => match increments(&main, week) {
+                Some(v) => Some(v),
+                None => {
+                    let v = increments(&tail_pop, week);
+                    if v.is_some() {
+                        tail = Some((week, tail_pop.len()));
+                    }
+                    v
+                }
+            },
+            Some(_) => increments(&tail_pop, week),
+        };
+        let Some(step) = step else { break };
+        total += step;
+        curve.push(total);
     }
-    (out, pop.len())
+    Expectation {
+        curve,
+        population: main.len(),
+        tail,
+    }
 }
 
 /// 週数（小数）での値。線の間は直線でつなぎ、最後より先は最後の値。
@@ -539,7 +578,11 @@ fn expected_for_deal(
         // 古い形の保存データ（求人の起点を持たない）。作り直しを待つ。
         return Value::Null;
     }
-    let (expectation, population) = listing_expectation(all);
+    let Expectation {
+        curve: expectation,
+        population,
+        tail,
+    } = listing_expectation(all);
     if expectation.len() < 2 {
         return Value::Null;
     }
@@ -572,7 +615,12 @@ fn expected_for_deal(
         "listings": starts.len(),
         "before_start": starts.iter().filter(|s| **s < start).count(),
         "population": population,
-        "population_from": NaiveDate::from_ymd_opt(RELIABLE_FROM.0, RELIABLE_FROM.1, RELIABLE_FROM.2).map(|d| d.to_string()),
+        "population_from": ymd(RELIABLE_FROM).map(|d| d.to_string()),
+        "tail": tail.map(|(week, listings)| json!({
+            "week": week,
+            "from": ymd(TAIL_FROM).map(|d| d.to_string()),
+            "listings": listings,
+        })),
         "curve": expectation.iter().map(|v| (v * 1000.0).round() / 1000.0).collect::<Vec<_>>(),
     })
 }
