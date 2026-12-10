@@ -1,9 +1,12 @@
 //! 状態シート (「商談後メモ自動投稿 状態管理」) の読み書き。GAS と同じ9枚のシートを同じ列で使う。
 //! 書き込みは値をそのまま (RAW) 入れる (日時の文字列を日付に変換させない)。書き込みは1本ずつに並べる。
 
+use std::collections::HashMap;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use crate::handlers::portal_test::google::{GoogleError, GoogleSa, SHEETS_API};
@@ -18,6 +21,32 @@ pub const HEARTBEAT: &str = "heartbeat";
 pub const REC_QUEUE: &str = "rec_queue";
 /// 読むだけの試し (HubSpot にも GAS のシートにも書かない) の結果を出すタブ
 pub const DRYRUN: &str = "hrhr_dryrun";
+
+const NOTE_RESERVATION_KEY: &str = "hrhr_deal_note_reservation";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoteReservation {
+    pub uuid: String,
+    pub deal_id: String,
+    pub reserved_at: i64,
+    attempt_id: String,
+}
+
+impl NoteReservation {
+    pub fn new(uuid: &str, deal_id: &str) -> Self {
+        Self {
+            uuid: uuid.to_string(),
+            deal_id: deal_id.to_string(),
+            reserved_at: chrono::Utc::now().timestamp(),
+            attempt_id: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
+    fn metadata_id(&self) -> u32 {
+        let digest = Sha256::digest(format!("{NOTE_RESERVATION_KEY}:{}", self.uuid));
+        u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % (i32::MAX as u32) + 1
+    }
+}
 
 pub const REC_QUEUE_HEADERS: &[&str] = &[
     "uuid",
@@ -275,6 +304,77 @@ impl Sheet {
         });
         let url = self.url("/values:batchUpdate");
         let _g = self.write.lock().await;
+        self.retry(|| self.sa.post(&url, &[], &body))
+            .await
+            .map(drop)
+    }
+
+    /// 既存タブの status は人が見る状態。先着1件の判定は、シート全体で一意な metadataId に任せる。
+    /// 応答が不明なら読み直しに回すため、ここでの再送はしない。ID が衝突した場合も作成を止める。
+    pub async fn reserve_note(&self, reservation: &NoteReservation) -> Result<(), GoogleError> {
+        let id = reservation.metadata_id();
+        let value = serde_json::to_string(reservation).map_err(|_| GoogleError::Network)?;
+        let body = json!({"requests": [{"createDeveloperMetadata": {"developerMetadata": {
+            "metadataId": id,
+            "metadataKey": NOTE_RESERVATION_KEY,
+            "metadataValue": value,
+            "location": {"spreadsheet": true},
+            "visibility": "DOCUMENT"
+        }}}]});
+        let _guard = self.write.lock().await;
+        let reply = self.sa.post(&self.url(":batchUpdate"), &[], &body).await?;
+        let created = reply
+            .pointer("/replies/0/createDeveloperMetadata/developerMetadata")
+            .ok_or(GoogleError::Network)?;
+        if created["metadataId"].as_u64() != Some(u64::from(id))
+            || created["metadataValue"].as_str() != Some(value.as_str())
+        {
+            return Err(GoogleError::Network);
+        }
+        Ok(())
+    }
+
+    pub async fn note_reservations(&self) -> Result<HashMap<String, NoteReservation>, GoogleError> {
+        let url = self.url("/developerMetadata:search");
+        let body = json!({"dataFilters": [{"developerMetadataLookup": {
+            "metadataKey": NOTE_RESERVATION_KEY
+        }}]});
+        let reply = self.retry(|| self.sa.post(&url, &[], &body)).await?;
+        let matches = match reply.get("matchedDeveloperMetadata") {
+            Some(rows) => rows.as_array().ok_or(GoogleError::Network)?.as_slice(),
+            None if reply.is_object() => &[],
+            None => return Err(GoogleError::Network),
+        };
+        let mut reservations = HashMap::new();
+        for item in matches {
+            let metadata = &item["developerMetadata"];
+            let value = metadata["metadataValue"]
+                .as_str()
+                .ok_or(GoogleError::Network)?;
+            let reservation: NoteReservation =
+                serde_json::from_str(value).map_err(|_| GoogleError::Network)?;
+            if metadata["metadataId"].as_u64() != Some(u64::from(reservation.metadata_id()))
+                || reservations
+                    .insert(reservation.uuid.clone(), reservation)
+                    .is_some()
+            {
+                return Err(GoogleError::Network);
+            }
+        }
+        Ok(reservations)
+    }
+
+    /// 試行IDも一致させる。古い処理が新しい予約を消すことを防ぐ。
+    pub async fn release_note(&self, reservation: &NoteReservation) -> Result<(), GoogleError> {
+        let body = json!({"requests": [{"deleteDeveloperMetadata": {"dataFilter": {
+            "developerMetadataLookup": {
+                "metadataId": reservation.metadata_id(),
+                "metadataKey": NOTE_RESERVATION_KEY,
+                "metadataValue": serde_json::to_string(reservation).map_err(|_| GoogleError::Network)?
+            }
+        }}}]});
+        let url = self.url(":batchUpdate");
+        let _guard = self.write.lock().await;
         self.retry(|| self.sa.post(&url, &[], &body))
             .await
             .map(drop)

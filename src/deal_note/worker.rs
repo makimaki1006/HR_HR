@@ -16,11 +16,11 @@ use tokio::sync::Mutex;
 
 use super::link::{self, Cand, LinkInput, LinkResult};
 use super::note::{self, Judged, Meta, NoteRow, Stage, M3_MODEL};
-use super::sheet::{self, a1, Sheet};
+use super::sheet::{self, a1, NoteReservation, Sheet};
 use super::zoom::{self, Zoom};
 use super::{Config, Mode};
 use crate::handlers::portal_test::google::GoogleSa;
-use crate::hubspot::HubSpotClient;
+use crate::hubspot::{HubSpotClient, HubSpotError};
 use crate::AppState;
 
 const RECENT_DAYS: i64 = 4;
@@ -30,6 +30,10 @@ const RELINK_MAX_TIMES: i64 = 1;
 const BACKLOG_WARN: usize = 100;
 const MAPPING_CHUNK: usize = 150;
 const M3_MAX_RETRIES: u32 = 5;
+const NOTE_CHECK_WAIT: &str = "note_check_wait";
+const NOTE_WRITE_PENDING: &str = "note_write_pending";
+const NOTE_WRITE_REVIEW: &str = "note_write_review";
+const NOTE_RECHECK_SECS: i64 = 60;
 
 // ─── 状態の値 ─────────────────────────────
 
@@ -49,6 +53,7 @@ struct DoneRec {
     row: usize,
     status: String,
     attempts: i64,
+    note_id: String,
 }
 
 /// 済みか (`doneIsTerminalGas_`)
@@ -58,7 +63,8 @@ fn done_terminal(rec: Option<&DoneRec>, queue_status: &str) -> bool {
         return rec.attempts >= DONE_MAX_ATTEMPTS;
     }
     if hold_relinkable(&rec.status)
-        && (queue_status == "relink" || queue_status == "s1_done" || retriable(queue_status))
+        && (matches!(queue_status, "relink" | "s1_done" | NOTE_CHECK_WAIT)
+            || retriable(queue_status))
     {
         return false;
     }
@@ -76,6 +82,7 @@ struct QItem {
     topic: String,
     attempts: i64,
     status: String,
+    last_error: String,
     stage1: String,
 }
 
@@ -318,12 +325,15 @@ impl Ctx {
 
     // ─── 状態シートの書き込み ─────────────────────────────
 
-    /// 行列の状態を書く (`markRecordingQueueGas_`)。processing は回数を変えず、再挑戦できる失敗は +1、それ以外は 0
-    async fn mark_queue(&self, item: &QItem, status: &str, err: &str) {
+    /// 行列の状態を書く。Zoom の処理中・メモの確認待ちは回数を維持し、再挑戦できる失敗は +1。
+    async fn mark_queue(&self, item: &QItem, status: &str, err: &str) -> bool {
         if !self.live() {
-            return;
+            return false;
         }
-        let at = if status == "processing" {
+        let at = if matches!(
+            status,
+            "processing" | NOTE_CHECK_WAIT | NOTE_WRITE_PENDING | NOTE_WRITE_REVIEW
+        ) {
             item.attempts
         } else if retriable(status) {
             item.attempts + 1
@@ -346,7 +356,9 @@ impl Ctx {
             .await;
         if let Err(e) = res {
             tracing::warn!(error = ?e, uuid = %item.uuid, "deal note: rec_queue に書けない");
+            return false;
         }
+        true
     }
 
     async fn give_up(&self, item: &QItem, err: &str) {
@@ -380,9 +392,9 @@ impl Ctx {
         start_jst: &str,
         model: &str,
         status: &str,
-    ) {
+    ) -> bool {
         if !self.live() || uuid.is_empty() {
-            return;
+            return false;
         }
         let mut done = self.done.lock().await;
         let prev = done.get(uuid).cloned();
@@ -392,8 +404,11 @@ impl Ctx {
             0
         };
         if let Some(p) = &prev {
+            if matches!(p.status.as_str(), "ok" | "already_has_note") {
+                return !note_id.is_empty() && p.note_id == note_id;
+            }
             if status == "extract_failed" && !p.status.is_empty() && p.status != "extract_failed" {
-                return;
+                return false;
             }
         }
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -427,10 +442,15 @@ impl Ctx {
                         row: r.unwrap_or(0),
                         status: status.into(),
                         attempts,
+                        note_id: note_id.to_string(),
                     },
                 );
+                true
             }
-            Err(e) => tracing::warn!(error = ?e, %uuid, "deal note: done に書けない"),
+            Err(e) => {
+                tracing::warn!(error = ?e, %uuid, "deal note: done に書けない");
+                false
+            }
         }
     }
 
@@ -851,6 +871,7 @@ impl Ctx {
                 topic: g("topic").chars().take(120).collect(),
                 attempts: 0,
                 status: String::new(),
+                last_error: String::new(),
                 stage1: String::new(),
             }
         };
@@ -1075,26 +1096,47 @@ impl Ctx {
             });
         }
         let deal_id = link.deal_id.clone();
-        let has_note = self.deal_has_note(&deal_id, &uuid12).await;
-        dry.has_note = has_note;
-        if has_note && self.live() {
-            self.append_done(
-                uuid,
-                &deal_id,
-                &link.dealname,
-                "",
-                &start_jst,
-                M3_MODEL,
-                "already_has_note",
-            )
-            .await;
-            return Some(Outcome {
-                settle: true,
-                success: true,
-                status: Some("already_has_note".into()),
-                dry: Some(dry),
-                ..Default::default()
-            });
+        match self.deal_note_ids(&deal_id, &uuid12).await {
+            Ok(ids) if ids.is_empty() => {}
+            Ok(ids) if ids.len() == 1 => {
+                dry.has_note = true;
+                let status = "already_has_note";
+                let settle = !self.live()
+                    || self
+                        .append_done(
+                            uuid,
+                            &deal_id,
+                            &link.dealname,
+                            &ids[0],
+                            &start_jst,
+                            M3_MODEL,
+                            status,
+                        )
+                        .await;
+                return Some(Outcome {
+                    settle,
+                    success: true,
+                    status: Some(status.into()),
+                    dry: Some(dry),
+                    ..Default::default()
+                });
+            }
+            result => {
+                let (status, reason) = match result {
+                    Ok(_) => {
+                        dry.has_note = true;
+                        (NOTE_WRITE_REVIEW, "同じ録画の既存メモが複数")
+                    }
+                    Err(reason) => (NOTE_CHECK_WAIT, reason),
+                };
+                self.mark_queue(&item, status, reason).await;
+                return Some(Outcome {
+                    status: Some(status.into()),
+                    note: reason.into(),
+                    dry: Some(dry),
+                    ..Default::default()
+                });
+            }
         }
         let Some(vtt) = vtt.filter(|_| vtt_chars >= 200) else {
             self.append_done(
@@ -1247,145 +1289,308 @@ impl Ctx {
                 ..Default::default()
             });
         }
-        let label = if link.dealname.is_empty() {
-            deal_id.clone()
-        } else {
-            link.dealname.clone()
-        };
         let ts = zoom::jst_to_utc(&start_jst)
             .unwrap_or_else(Utc::now)
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let Some(note_id) = self.create_note(&html, &ts).await else {
-            return Some(Outcome {
-                settle: true,
-                success: false,
-                note: format!("Note作成失敗: {label}"),
-                ..Default::default()
-            });
-        };
-        if !self.associate_note(&note_id, &deal_id).await {
-            let _ = self.hs.delete_note(&note_id).await;
-            return Some(Outcome {
-                settle: true,
-                success: false,
-                note: format!("紐付け失敗(メモ削除): {label}"),
-                ..Default::default()
-            });
-        }
-        self.append_done(
-            uuid,
-            &deal_id,
-            &link.dealname,
-            &note_id,
-            &start_jst,
-            M3_MODEL,
-            "ok",
-        )
-        .await;
-        Some(Outcome {
-            settle: true,
-            success: true,
-            ..Default::default()
-        })
-    }
-
-    /// 取引の Note 本文に録画 UUID の先頭12字があるか (`dealHasNoteForHs_`。関連は 100 件まで、確かめられなければ「無い」)
-    async fn deal_has_note(&self, deal_id: &str, uuid12: &str) -> bool {
-        if deal_id.is_empty() || !deal_id.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-        let path = format!("/crm/v4/objects/deals/{deal_id}/associations/notes");
-        let Some(v) = self
-            .hs_read(false, &path, &[("limit", "100".into())], None)
-            .await
-        else {
-            return false;
-        };
-        let ids: Vec<String> = v
-            .get("results")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.get("toObjectId").map(sheet_str))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for chunk in ids.chunks(100) {
-            let body = json!({"properties": ["hs_note_body"], "inputs": chunk.iter().map(|id| json!({"id": id})).collect::<Vec<_>>()});
-            let Some(v) = self
-                .hs_read(true, "/crm/v3/objects/notes/batch/read", &[], Some(&body))
-                .await
-            else {
-                continue;
-            };
-            for n in v
-                .get("results")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
-            {
-                let t = n
-                    .pointer("/properties/hs_note_body")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if !uuid12.is_empty() && t.contains(uuid12) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    /// Note を作る。429 だけは待ってもう一度 (5xx・通信の失敗は作られたか分からないので送り直さない)
-    async fn create_note(&self, html: &str, ts: &str) -> Option<String> {
-        for i in 0..3u64 {
-            match self.hs.create_note(html, ts).await {
-                Ok(r) if r.status == 200 || r.status == 201 => {
-                    return r
-                        .body
-                        .and_then(|b| b.get("id").map(sheet_str))
-                        .filter(|s| !s.is_empty());
-                }
-                Ok(r) if r.status == 429 => {}
-                Err(crate::hubspot::HubSpotError::Busy) => {}
-                Ok(r) => {
-                    self.log(format!("NOTE_FAIL {}", r.status)).await;
-                    return None;
-                }
-                Err(e) => {
-                    self.log(format!("NOTE_FAIL {e}")).await;
-                    return None;
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(i + 1)).await;
+        let reservation = NoteReservation::new(uuid, &deal_id);
+        let saved = self
+            .publish_note(&item, &reservation, &link.dealname, &start_jst, &html, &ts)
+            .await;
+        if saved {
+            *self.ok_count.lock().await += 1;
+            self.fails.lock().await.remove(uuid);
         }
         None
     }
 
-    async fn associate_note(&self, note_id: &str, deal_id: &str) -> bool {
-        for i in 0..3u64 {
-            match self.hs.associate_note_to_deal(note_id, deal_id).await {
-                Ok(r) if matches!(r.status, 200 | 201 | 204) => return true,
-                Ok(r) if r.status == 429 || r.status >= 500 => {}
-                Err(crate::hubspot::HubSpotError::Busy)
-                | Err(crate::hubspot::HubSpotError::Timeout) => {}
-                Ok(r) => {
-                    self.log(format!(
-                        "ASSOC_FAIL {} deal={deal_id} note={note_id}",
-                        r.status
-                    ))
-                    .await;
-                    return false;
+    /// GAS と同じ録画の印で照合する。一覧の全ページとすべての本文を確認してから結果を返す。
+    async fn deal_note_ids(
+        &self,
+        deal_id: &str,
+        uuid12: &str,
+    ) -> Result<Vec<String>, &'static str> {
+        const RELATIONS: &str = "HubSpot のメモ関連を確認できない";
+        const BODIES: &str = "HubSpot のメモ本文を確認できない";
+        if uuid12.is_empty() || numeric_id(deal_id).is_none() {
+            return Err(RELATIONS);
+        }
+        let path = format!("/crm/v4/objects/deals/{deal_id}/associations/notes");
+        let mut query = vec![("limit", "100".into())];
+        let mut cursors = HashSet::new();
+        let mut ids = HashSet::new();
+        loop {
+            let page = self
+                .hs_read(false, &path, &query, None)
+                .await
+                .ok_or(RELATIONS)?;
+            let results = page["results"].as_array().ok_or(RELATIONS)?;
+            for row in results {
+                let id = sheet_str(&row["toObjectId"]);
+                ids.insert(numeric_id(&id).ok_or(RELATIONS)?.to_string());
+            }
+            let Some(next) = page.pointer("/paging/next") else {
+                break;
+            };
+            let cursor = sheet_str(&next["after"]);
+            if cursor.is_empty() || !cursors.insert(cursor.clone()) {
+                return Err(RELATIONS);
+            }
+            query.truncate(1);
+            query.push(("after", cursor));
+        }
+        let mut ids: Vec<_> = ids.into_iter().collect();
+        ids.sort_unstable();
+        let mut matching = Vec::new();
+        for chunk in ids.chunks(100) {
+            let body = json!({"properties": ["hs_note_body"], "inputs": chunk.iter().map(|id| json!({"id": id})).collect::<Vec<_>>()});
+            let page = self
+                .hs_read(true, "/crm/v3/objects/notes/batch/read", &[], Some(&body))
+                .await
+                .ok_or(BODIES)?;
+            if page["status"].as_str().is_some_and(|s| s != "COMPLETE")
+                || page["numErrors"].as_u64().unwrap_or(0) != 0
+                || page["errors"].as_array().is_some_and(|e| !e.is_empty())
+            {
+                return Err(BODIES);
+            }
+            let mut missing: HashSet<_> = chunk.iter().cloned().collect();
+            for note in page["results"].as_array().ok_or(BODIES)? {
+                let id = sheet_str(&note["id"]);
+                if !missing.remove(&id) {
+                    return Err(BODIES);
                 }
-                Err(e) => {
-                    self.log(format!("ASSOC_FAIL {e} deal={deal_id} note={note_id}"))
-                        .await;
-                    return false;
+                match note.pointer("/properties/hs_note_body") {
+                    Some(Value::String(text)) if text.contains(uuid12) => matching.push(id),
+                    Some(Value::String(_) | Value::Null) => {}
+                    _ => return Err(BODIES),
                 }
             }
-            tokio::time::sleep(Duration::from_secs(i + 1)).await;
+            if !missing.is_empty() {
+                return Err(BODIES);
+            }
         }
+        Ok(matching)
+    }
+
+    /// 予約を取った処理だけが送信する。応答不明の POST はここからも次の周回からも再送しない。
+    async fn publish_note(
+        &self,
+        item: &QItem,
+        reservation: &NoteReservation,
+        dealname: &str,
+        start_jst: &str,
+        html: &str,
+        ts: &str,
+    ) -> bool {
+        let deal_id = &reservation.deal_id;
+        if let Err(error) = self.sheet.reserve_note(reservation).await {
+            tracing::warn!(?error, uuid = %item.uuid, "deal note: 送信予約を取れない");
+            self.mark_queue(item, NOTE_CHECK_WAIT, "送信予約を確認できない")
+                .await;
+            return false;
+        }
+
+        // 別プロセスが古い行列を読んでいた場合も、予約後に完了済みと既存メモを確かめる。
+        let Ok(done) = self.sheet.read(sheet::DONE, 9).await else {
+            self.defer_note(item, reservation, "done を読み直せない")
+                .await;
+            return false;
+        };
+        if done.iter().any(|r| {
+            r[0] == item.uuid
+                && (matches!(r[7].as_str(), "ok" | "already_has_note") || !r[3].is_empty())
+        }) {
+            if self.mark_queue(item, "already_done", "").await {
+                self.release_note(reservation).await;
+            }
+            return false;
+        }
+        let uuid12: String = item.uuid.chars().take(12).collect();
+        match self.deal_note_ids(deal_id, &uuid12).await {
+            Ok(ids) if ids.is_empty() => {}
+            Ok(ids) if ids.len() == 1 => {
+                self.finish_note(
+                    item,
+                    reservation,
+                    dealname,
+                    start_jst,
+                    &ids[0],
+                    "already_has_note",
+                )
+                .await;
+                return false;
+            }
+            Ok(_) => {
+                self.review_note(item, reservation, "同じ録画の既存メモが複数")
+                    .await;
+                return false;
+            }
+            Err(reason) => {
+                self.defer_note(item, reservation, reason).await;
+                return false;
+            }
+        }
+        if Utc::now()
+            .timestamp()
+            .saturating_sub(reservation.reserved_at)
+            >= NOTE_RECHECK_SECS
+        {
+            self.defer_note(item, reservation, "送信前の再確認に時間がかかった")
+                .await;
+            return false;
+        }
+        if !self
+            .mark_queue(
+                item,
+                NOTE_WRITE_PENDING,
+                &format!("取引 {deal_id} のメモ送信を予約"),
+            )
+            .await
+        {
+            return false;
+        }
+
+        let response = self.hs.create_note(html, ts, deal_id).await;
+        let reason = match response {
+            Ok(r) if matches!(r.status, 200 | 201) => {
+                let id = r
+                    .body
+                    .as_ref()
+                    .map(|b| sheet_str(&b["id"]))
+                    .unwrap_or_default();
+                if numeric_id(&id).is_some() && self.note_is_associated(&id, deal_id).await {
+                    return self
+                        .finish_note(item, reservation, dealname, start_jst, &id, "ok")
+                        .await;
+                }
+                if numeric_id(&id).is_some() {
+                    format!("メモ作成後の取引への関連を確認できない (Note {id})")
+                } else {
+                    "メモ作成後の ID を確認できない".into()
+                }
+            }
+            Ok(r) if r.status == 429 => {
+                self.defer_note(item, reservation, "HubSpot HTTP 429。次の巡回で確認")
+                    .await;
+                return false;
+            }
+            Err(HubSpotError::Busy) => {
+                self.defer_note(item, reservation, "HubSpot 混雑。次の巡回で確認")
+                    .await;
+                return false;
+            }
+            Ok(r) => format!("メモの作成結果を確認できない (HTTP {})", r.status),
+            Err(_) => "メモの作成結果を確認できない (通信・応答)".to_string(),
+        };
+        self.mark_queue(
+            item,
+            NOTE_WRITE_PENDING,
+            &format!("{reason} / 取引 {deal_id}"),
+        )
+        .await;
         false
+    }
+
+    async fn note_is_associated(&self, note_id: &str, deal_id: &str) -> bool {
+        let path = format!("/crm/v3/objects/notes/{note_id}");
+        self.hs_read(false, &path, &[("associations", "deals".into())], None)
+            .await
+            .is_some_and(|note| {
+                sheet_str(&note["id"]) == note_id
+                    && note
+                        .pointer("/associations/deals/results")
+                        .and_then(Value::as_array)
+                        .is_some_and(|rows| rows.iter().any(|r| sheet_str(&r["id"]) == deal_id))
+            })
+    }
+
+    async fn reconcile_note(&self, item: &QItem, reservation: &NoteReservation) {
+        let uuid12: String = item.uuid.chars().take(12).collect();
+        match self.deal_note_ids(&reservation.deal_id, &uuid12).await {
+            Ok(ids) if ids.len() == 1 => {
+                let dealname = self
+                    .hs_read(
+                        false,
+                        &format!("/crm/v3/objects/deals/{}", reservation.deal_id),
+                        &[("properties", "dealname".into())],
+                        None,
+                    )
+                    .await
+                    .map(|d| sheet_str(&d["properties"]["dealname"]))
+                    .unwrap_or_default();
+                if self
+                    .finish_note(item, reservation, &dealname, &item.start_jst, &ids[0], "ok")
+                    .await
+                {
+                    *self.ok_count.lock().await += 1;
+                }
+            }
+            Ok(ids) => {
+                let reason = if ids.is_empty() {
+                    "送信予約後のメモを取引で確認できない"
+                } else {
+                    "同じ録画の既存メモが複数"
+                };
+                self.review_note(item, reservation, reason).await;
+            }
+            Err(reason) => {
+                self.review_note(item, reservation, reason).await;
+            }
+        }
+    }
+
+    async fn finish_note(
+        &self,
+        item: &QItem,
+        reservation: &NoteReservation,
+        dealname: &str,
+        start_jst: &str,
+        note_id: &str,
+        status: &str,
+    ) -> bool {
+        if !self
+            .append_done(
+                &item.uuid,
+                &reservation.deal_id,
+                dealname,
+                note_id,
+                start_jst,
+                M3_MODEL,
+                status,
+            )
+            .await
+            || !self.mark_queue(item, status, "").await
+        {
+            return false;
+        }
+        self.release_note(reservation).await;
+        true
+    }
+
+    async fn defer_note(&self, item: &QItem, reservation: &NoteReservation, reason: &str) {
+        if self.mark_queue(item, NOTE_CHECK_WAIT, reason).await {
+            self.release_note(reservation).await;
+        }
+    }
+
+    async fn review_note(&self, item: &QItem, reservation: &NoteReservation, reason: &str) {
+        let mut detail = format!("{reason} / 取引 {}", reservation.deal_id);
+        if item.status == NOTE_WRITE_PENDING && !item.last_error.is_empty() {
+            detail.push_str(" / 前回 ");
+            detail.push_str(&item.last_error);
+        }
+        self.mark_queue(item, NOTE_WRITE_REVIEW, &detail).await;
+        self.log(format!(
+            "NOTE_REVIEW uuid={} deal={} {reason}",
+            item.uuid, reservation.deal_id
+        ))
+        .await;
+    }
+
+    async fn release_note(&self, reservation: &NoteReservation) {
+        if let Err(error) = self.sheet.release_note(reservation).await {
+            tracing::warn!(?error, uuid = %reservation.uuid, "deal note: 送信予約を解除できない");
+        }
     }
 
     // ─── 1 周 ─────────────────────────────
@@ -1454,6 +1659,7 @@ impl Ctx {
                     row: i + 2,
                     status: r[7].clone(),
                     attempts: r[8].trim().parse().unwrap_or(0),
+                    note_id: r[3].clone(),
                 },
             );
         }
@@ -1462,7 +1668,10 @@ impl Ctx {
     }
 
     /// 行列から処理する録画を取り出す (`takeRecordingQueueGas_`)。(処理するもの, 未処理の数)
-    async fn take_queue(&self) -> Result<(Vec<QItem>, usize, usize), String> {
+    async fn take_queue(
+        &self,
+        reservations: &HashMap<String, NoteReservation>,
+    ) -> Result<(Vec<QItem>, usize, usize), String> {
         if !self.live() {
             let q = self.dry_queue.lock().await;
             let mut v: Vec<QItem> = q.values().cloned().collect();
@@ -1476,12 +1685,19 @@ impl Ctx {
             .await
             .map_err(|e| format!("rec_queue を読めない {e:?}"))?;
         let (mut pend, mut relinks) = (Vec::new(), Vec::new());
+        let mut seen = HashSet::new();
         for (i, r) in rows.iter().enumerate() {
+            if r[0].is_empty() || !seen.insert(&r[0]) {
+                continue;
+            }
             let st = r[5].clone();
             let at: i64 = r[6].trim().parse().unwrap_or(0);
-            let pending = st.is_empty()
-                || st == "s1_done"
-                || st == "processing"
+            let pending = (st != NOTE_WRITE_REVIEW && reservations.contains_key(&r[0]))
+                || st.is_empty()
+                || matches!(
+                    st.as_str(),
+                    "s1_done" | "processing" | NOTE_CHECK_WAIT | NOTE_WRITE_PENDING
+                )
                 || (retriable(&st) && at < DONE_MAX_ATTEMPTS);
             let relink = st == "relink";
             if !pending && !relink {
@@ -1496,6 +1712,7 @@ impl Ctx {
                 topic: r[4].clone(),
                 attempts: at,
                 status: st,
+                last_error: r[8].clone(),
                 stage1: r[9].clone(),
             };
             if relink {
@@ -1513,14 +1730,29 @@ impl Ctx {
 
     /// 1 周。処理した件数を返す
     async fn process_once(&self, now: DateTime<Utc>, roster: &Roster) -> Result<usize, String> {
-        if self.live() {
+        let reservations = if self.live() {
             self.load_done().await?;
-        }
-        let (items, np, nr) = self.take_queue().await?;
-        // processing (Zoom の処理待ち) だけが残っているときは、毎分は叩かず発見の周回に合わせる
+            self.sheet
+                .note_reservations()
+                .await
+                .map_err(|e| format!("メモ送信予約を読めない {e:?}"))?
+        } else {
+            HashMap::new()
+        };
+        let (items, np, nr) = self.take_queue(&reservations).await?;
+        // 照会待ちは発見の周回に合わせる。直前に入った予約には送信側が書き戻す時間を置く。
         let items: Vec<QItem> = items
             .into_iter()
-            .filter(|i| i.status != "processing" || self.due_processing())
+            .filter(|item| {
+                if let Some(reservation) = reservations.get(&item.uuid) {
+                    return now.timestamp().saturating_sub(reservation.reserved_at)
+                        >= NOTE_RECHECK_SECS
+                        && self.due_processing();
+                }
+                item.status != NOTE_WRITE_PENDING
+                    && (!matches!(item.status.as_str(), "processing" | NOTE_CHECK_WAIT)
+                        || self.due_processing())
+            })
             .collect();
         if items.is_empty() {
             return Ok(0);
@@ -1542,8 +1774,13 @@ impl Ctx {
         futures::stream::iter(items)
             .for_each_concurrent(self.cfg.concurrency, |item| {
                 let zmap = &zmap;
+                let reservations = &reservations;
                 async move {
                     let uuid = item.uuid.clone();
+                    if let Some(reservation) = reservations.get(&uuid) {
+                        self.reconcile_note(&item, reservation).await;
+                        return;
+                    }
                     let out = self.process_item(item.clone(), zmap, roster, now).await;
                     let Some(out) = out else {
                         // Zoom がまだ処理中など。読むだけのときは発見の周回まで待つ
@@ -1625,12 +1862,20 @@ impl Ctx {
             json!(out.note),
             json!(d.html.chars().take(45000).collect::<String>()),
         ];
+        if status == NOTE_CHECK_WAIT {
+            if let Some(pending) = self.dry_queue.lock().await.get_mut(&item.uuid) {
+                pending.status = status.clone();
+            }
+        }
         if let Err(e) = self.sheet.append(sheet::DRYRUN, vec![row]).await {
             tracing::warn!(error = ?e, "deal note: hrhr_dryrun に書けない");
             return;
         }
         // 前段に失敗したものは次の周回でもう一度 (回数は数えない)。それ以外は済み
-        if status != "stage1_failed" && status != "extract_failed" {
+        if !matches!(
+            status.as_str(),
+            "stage1_failed" | "extract_failed" | NOTE_CHECK_WAIT
+        ) {
             self.dry_queue.lock().await.remove(&item.uuid);
             self.dry_done.lock().await.insert(item.uuid.clone());
         }
@@ -1771,6 +2016,10 @@ fn sheet_str(v: &Value) -> String {
     }
 }
 
+fn numeric_id(value: &str) -> Option<&str> {
+    (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())).then_some(value)
+}
+
 fn jst_now_hour(now: DateTime<Utc>) -> u32 {
     use chrono::Timelike;
     (now + chrono::Duration::hours(9)).hour()
@@ -1857,7 +2106,11 @@ async fn run(ctx: Arc<Ctx>) {
         if let Ok(rows) = ctx.sheet.read(sheet::DRYRUN, 7).await {
             let mut d = ctx.dry_done.lock().await;
             for r in rows {
-                if r[6] != "stage1_failed" && r[6] != "extract_failed" && !r[1].is_empty() {
+                if !matches!(
+                    r[6].as_str(),
+                    "stage1_failed" | "extract_failed" | NOTE_CHECK_WAIT
+                ) && !r[1].is_empty()
+                {
                     d.insert(r[1].clone());
                 }
             }
@@ -1905,7 +2158,7 @@ async fn run(ctx: Arc<Ctx>) {
         }
         if Instant::now() >= next_notify {
             next_notify = Instant::now() + ctx.cfg.notify_every;
-            let (pending, oldest) = match ctx.take_queue().await {
+            let (pending, oldest) = match ctx.take_queue(&HashMap::new()).await {
                 Ok((v, np, _)) => (
                     np,
                     v.first().map(|i| i.start_jst.clone()).unwrap_or("-".into()),
