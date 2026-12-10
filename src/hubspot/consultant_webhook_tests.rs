@@ -11,7 +11,6 @@ use axum::{
     response::Response,
     Router,
 };
-use base64::Engine as _;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
