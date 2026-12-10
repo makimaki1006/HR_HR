@@ -90,15 +90,16 @@ test('案件の報告のスライド: 左で選び、未記入・外したもの
   await expect(side.getByLabel('終了', { exact: true })).toHaveValue('2026-11-15');
   await expect(side.getByLabel('前回の開始')).toHaveValue('2026-09-21');
   await expect(side.getByLabel('前回の終了')).toHaveValue('2026-10-18');
-  // 文章が未記入のスライドと補足のスライドは、最初は紙に入らない
+  // 文章が未記入のスライドと補足のスライドは、最初は紙に入らない（応募の推移の図だけは最初から入る）
   await expect(page.getByRole('region', { name: '外したもの' })).toContainText('次回までの目標と行動計画：共通目標・行動計画が未記入のため');
-  await expect(printed.locator('.rs-slide')).toHaveCount(9);
-  await expect(printed.locator('[data-slide="plan"], [data-slide="trend"], [data-slide="reasons"]')).toHaveCount(0);
+  await expect(printed.locator('.rs-slide')).toHaveCount(10);
+  await expect(printed.locator('[data-slide="plan"], [data-slide="reasons"]')).toHaveCount(0);
+  await expect(printed.locator('[data-slide="trend"]')).toHaveCount(1);
   await side.getByRole('button', { name: /次回までの目標と行動計画/ }).click();
   await page.getByRole('textbox', { name: '次回の定期MTGまでの共通目標', exact: true }).fill('内定 1名の獲得');
   await fillPlan(page, SHORT);
   await expect(side.locator('.rs-thumbs').getByRole('checkbox')).toHaveCount(18);
-  await expect(printed.locator('.rs-slide')).toHaveCount(10);
+  await expect(printed.locator('.rs-slide')).toHaveCount(11);
   await expect(printed.locator('[data-slide="plan"]')).toContainText('内定 1名の獲得');
   // 数字の表: 求人ごとの応募数と合計。面接・採用は期間の数字とは別の段に、案件を読んだ日つきの見出しで出す（2026-11-16 利用者決定）
   await side.getByRole('button', { name: /数字の表/ }).click();
@@ -122,7 +123,7 @@ test('案件の報告のスライド: 左で選び、未記入・外したもの
   await expect(printed.locator('.rs-totals .rs-kp > div')).toHaveText(['面接4件', '採用1名']);
   // 補足の応募理由は左で選ぶと入る。電話でうかがった分類の件数、どのスライドも枠からはみ出さない
   await side.getByRole('checkbox', { name: '応募理由を入れる' }).check();
-  await expect(printed.locator('.rs-slide')).toHaveCount(11);
+  await expect(printed.locator('.rs-slide')).toHaveCount(12);
   await side.getByRole('button', { name: /応募理由/ }).click();
   await expect(stage).toContainText('お電話で応募理由をうかがえた 7件の内訳');
   await expect(page.getByRole('region', { name: 'はみ出し' })).toHaveCount(0);
@@ -144,7 +145,7 @@ test('案件の報告のスライド: 左で選び、未記入・外したもの
   }
   // 入れるスライドを外すと、印刷にも出ない。
   await side.getByRole('checkbox', { name: '応募理由を入れる' }).uncheck();
-  await expect(printed.locator('.rs-slide')).toHaveCount(10);
+  await expect(printed.locator('.rs-slide')).toHaveCount(11);
   await side.getByRole('checkbox', { name: '応募理由を入れる' }).check();
   // 印刷では画面の他の部分を出さず、スライドだけを横長1枚ずつ。
   await page.emulateMedia({ media: 'print' });
