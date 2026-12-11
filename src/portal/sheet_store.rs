@@ -34,6 +34,7 @@ pub const TAB_ACCOUNTS: &str = "アカウント";
 pub const TAB_INVITES: &str = "招待";
 pub const TAB_DEVICES: &str = "端末";
 pub const TAB_SESSIONS: &str = "ログイン";
+pub const TAB_USAGE: &str = "利用の記録";
 pub const TAB_LOG: &str = "操作の記録";
 
 pub const H_CUSTOMERS: &[&str] = &[
@@ -98,6 +99,13 @@ pub const H_DEVICES: &[&str] = &[
     "取り消し",
 ];
 pub const H_SESSIONS: &[&str] = &["セッションのハッシュ", "アカウントの番号", "開始", "終了"];
+pub const H_USAGE: &[&str] = &[
+    "アカウントの番号",
+    "日付",
+    "顧客の番号",
+    "一覧を開いた回数",
+    "最後の時刻",
+];
 pub const H_LOG: &[&str] = &[
     "日時",
     "操作者",
@@ -163,6 +171,12 @@ const TABS: &[TabDef] = &[
         title: TAB_SESSIONS,
         headers: H_SESSIONS,
         key_cols: 1,
+    },
+    TabDef {
+        table: Table::Usage,
+        title: TAB_USAGE,
+        headers: H_USAGE,
+        key_cols: 2,
     },
 ];
 
@@ -337,6 +351,16 @@ fn encode(t: &Tables, table: Table, key: &str) -> Option<Vec<String>> {
                 s.account_id.clone(),
                 fmt_time(s.created_at),
                 fmt_opt(s.ended_at),
+            ]
+        }
+        Table::Usage => {
+            let u = t.usage.get(key)?;
+            vec![
+                u.account_id.clone(),
+                u.day.clone(),
+                u.customer_id.clone(),
+                u.views.to_string(),
+                fmt_time(u.last_at),
             ]
         }
     };
@@ -540,6 +564,28 @@ fn decode_into(t: &mut Tables, table: Table, r: &[String]) -> bool {
                     created_at,
                     // 読めない終了日時は終わった扱い
                     ended_at: opt_str(ended).map(|e| parse_time(&e).unwrap_or_else(epoch)),
+                },
+            );
+        }
+        Table::Usage => {
+            let day = cell(r, 1).trim().to_string();
+            let key = usage_key(&id, &day);
+            if chrono::NaiveDate::parse_from_str(&day, "%Y-%m-%d").is_err()
+                || t.usage.contains_key(&key)
+            {
+                return false;
+            }
+            let Some(last_at) = parse_time(cell(r, 4)) else {
+                return false;
+            };
+            t.usage.insert(
+                key,
+                UsageDay {
+                    account_id: id,
+                    day,
+                    customer_id: cell(r, 2).trim().into(),
+                    views: cell(r, 3).trim().parse().unwrap_or(0),
+                    last_at,
                 },
             );
         }
@@ -960,6 +1006,7 @@ impl SheetStore {
         keep(&mut fresh.invites, &old.invites, Table::Invites, dirty);
         keep(&mut fresh.devices, &old.devices, Table::Devices, dirty);
         keep(&mut fresh.sessions, &old.sessions, Table::Sessions, dirty);
+        keep(&mut fresh.usage, &old.usage, Table::Usage, dirty);
         fresh.logs = std::mem::take(&mut st.t.logs);
         // 保存待ちの行でも、社内の人がシートで止めたものは取り込む (停止は「どちらかが止めていれば停止」)
         let now = Utc::now();
@@ -1378,6 +1425,16 @@ impl PortalStore for SheetStore {
             st.logs.push((g, entry));
         }
         self.notify.notify_one();
+    }
+    fn sessions(&self) -> Vec<Session> {
+        self.lock().t.sessions.values().cloned().collect()
+    }
+    fn record_view(&self, account_id: &str, customer_id: &str, now: DateTime<Utc>) {
+        let c = self.lock().t.record_view(account_id, customer_id, now);
+        self.mark(c);
+    }
+    fn usage(&self) -> Vec<UsageDay> {
+        self.lock().t.usage.values().cloned().collect()
     }
     fn recent_logs(&self, limit: usize) -> Vec<LogEntry> {
         self.lock().t.recent_logs(limit)

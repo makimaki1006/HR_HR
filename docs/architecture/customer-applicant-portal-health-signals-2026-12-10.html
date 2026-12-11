@@ -1,0 +1,98 @@
+<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>利用状況の点数 材料の一覧</title><style>
+:root{--ink:#222;--mut:#6b6b6b;--line:#d8d3ca;--acc:#3b5b7a;--bg:#fbfaf7}
+body{margin:0;background:#ece9e3;color:var(--ink);font-family:"Hiragino Mincho ProN","Yu Mincho",serif;line-height:1.8}
+.page{max-width:920px;margin:24px auto;background:var(--bg);padding:48px 56px;box-shadow:0 1px 3px rgba(0,0,0,.12)}
+h1{font-size:24px;margin:0 0 4px} .sub{color:var(--mut);font-size:13px;margin-bottom:28px;border-bottom:2px solid var(--ink);padding-bottom:10px}
+h2{font-size:17px;margin:36px 0 10px;border-bottom:1px solid var(--line);padding-bottom:4px}
+p,li{font-size:14px} .cap{font-size:12px;color:var(--mut);margin:2px 0 18px}
+svg{width:100%;height:auto;font-family:"Hiragino Sans","Yu Gothic",sans-serif}
+table{border-collapse:collapse;width:100%;font-size:12.5px;margin:8px 0 6px;font-family:"Hiragino Sans","Yu Gothic",sans-serif}
+th,td{border-bottom:1px solid var(--line);padding:5px 7px;text-align:left;vertical-align:top} th{border-bottom:1.5px solid var(--ink);font-weight:600;white-space:nowrap}
+blockquote{margin:8px 0;padding:6px 14px;border-left:3px solid var(--acc);background:#f2efe9;font-size:14px}
+.note{font-size:12px;color:var(--mut)}
+@media (max-width:640px){.page{padding:24px 16px;margin:0}}
+@media print{body{background:#fff}.page{box-shadow:none;margin:0;max-width:none}}
+</style></head><body><div class="page">
+<h1>利用状況の点数 材料の一覧</h1>
+<div class="sub">顧客向け応募者画面のヘルススコアに使える材料（2026-12-10）。重み・しきい値はこの一覧を見て決める（2026-12-10 ユーザー決定）。今の点数（PR #555）は仮</div>
+
+<h2>要点</h2>
+<blockquote>今すぐ数えられるのは、ログイン（いつ・誰が・何日）と、応募者の一覧を開いた回数（2026-12-10 から再起動しても残る記録にした）。<br>
+顧客の状態をよく表すのは「画面を開いたか」より「応募者に対して手を動かしたか」（状況の更新・面接結果の記入・連絡までの日数）。これらはシートの中身から読めるものと、書く画面（PR5）ができてから記録できるものがある。<br>
+応募が少ない顧客は使う用事自体が少ないので、回数をそのまま比べると不公平になる。応募数で割る・応募が無い期間を除くなどの補正が要る。</blockquote>
+
+<h2>材料の地図</h2>
+<svg viewBox="0 0 820 230" role="img" aria-label="材料の取りやすさと、顧客の状態をどれだけ表すか">
+<line x1="60" y1="200" x2="800" y2="200" stroke="#222"/><line x1="60" y1="200" x2="60" y2="20" stroke="#222"/>
+<text x="430" y="224" font-size="11" text-anchor="middle" fill="#6b6b6b">取りやすさ（右ほど今すぐ数えられる）</text>
+<text x="18" y="110" font-size="11" fill="#6b6b6b" transform="rotate(-90 18 110)" text-anchor="middle">採用への手の動き（上ほど強い）</text>
+<circle cx="720" cy="160" r="7" fill="#3b5b7a"/><text x="732" y="164" font-size="11">ログインした日数</text>
+<circle cx="700" cy="140" r="7" fill="#3b5b7a"/><text x="560" y="134" font-size="11">一覧を開いた回数</text>
+<circle cx="740" cy="182" r="7" fill="#3b5b7a"/><text x="600" y="186" font-size="11">招待の受け入れ</text>
+<circle cx="520" cy="90" r="7" fill="#8fa6bb"/><text x="532" y="94" font-size="11">状況の空欄・放置（シートの中身）</text>
+<circle cx="480" cy="62" r="7" fill="#8fa6bb"/><text x="492" y="66" font-size="11">最初の連絡までの日数（シート）</text>
+<circle cx="300" cy="40" r="7" fill="#c9a24a"/><text x="312" y="44" font-size="11">画面での書き込み（PR5 の後）</text>
+<circle cx="250" cy="120" r="7" fill="#9a958c"/><text x="262" y="124" font-size="11">HubSpot・コンサルの記録とつなぐ</text>
+</svg>
+<p class="cap">濃い青は今すぐ数えられる。薄い青はシートの中身から読める（読み取りが増える）。黄は書く画面ができてから。灰は別のデータとつなぐ。位置は目安。</p>
+
+<h2>1. 今すぐ数えられるもの（記録がある）</h2>
+<table>
+<tr><th>材料</th><th>中身</th><th>記録の場所</th><th>注意</th></tr>
+<tr><td>最後のログインからの日数</td><td>顧客の誰かが最後にログインした日</td><td>「アカウント」の最後のログイン、「ログイン」の表</td><td>覚えた端末でのログインも数える</td></tr>
+<tr><td>ログインした日数</td><td>期間内に誰か 1 人でもログインした日の数</td><td>「ログイン」の表（全件）</td><td>12 時間はログインしたままなので、毎日開いても 1 日 1 回に近い</td></tr>
+<tr><td>ログインの回数</td><td>期間内のログインの数</td><td>同上</td><td>日数とほぼ同じ動きをする</td></tr>
+<tr><td>使った人の割合</td><td>使えるアカウントのうち期間内にログインした人</td><td>同上</td><td>1 人だけの顧客は 0% か 100% になる</td></tr>
+<tr><td>一覧を開いた回数・日数</td><td>応募者の一覧を開いた回数（同じ人・同じシートは 30 分に 1 回まで）</td><td>「利用の記録」の表（2026-12-10 追加、アカウント・日ごと）</td><td>ダッシュボードを開くと全部のシートを読むので、シートの枚数だけ増える。この日より前の分は無い</td></tr>
+<tr><td>開いたシートの広がり</td><td>登録したシートのうち、開かれたシートの割合</td><td>今は残していない（「利用の記録」にシートの列を足せば取れる）</td><td>去年のシートは開かなくて当然</td></tr>
+<tr><td>招待の受け入れ</td><td>招待したのにパスワードを決めていない人の数・日数</td><td>「アカウント」「招待」の表</td><td>導入直後の詰まりを見つける</td></tr>
+<tr><td>覚えた端末の数</td><td>PC とスマホの両方で使っているか（端末の数で推し量る）</td><td>「端末」の表</td><td>端末の種類は残していないので、2 台以上かどうかまで</td></tr>
+<tr><td>使える状態か</td><td>顧客の段階（シートだけ・両方・画面だけ）、止めたアカウント</td><td>「顧客」「アカウント」の表</td><td>「シートだけ」は点数の外にする（今の仮の作りと同じ）</td></tr>
+</table>
+
+<h2>2. 少し足せば数えられるもの</h2>
+<table>
+<tr><th>材料</th><th>中身</th><th>足すもの</th><th>注意</th></tr>
+<tr><td>ログインの失敗・ロック</td><td>パスワードの間違い・ロックの回数</td><td>今は「操作の記録」タブに追記だけ。「利用の記録」に数を足す</td><td>使いこなせていない兆し。点数よりも「困っている」印に向く</td></tr>
+<tr><td>確認コードの再送</td><td>メールが届かない・遅い兆し</td><td>同上</td><td>顧客のメール環境の問題を早く見つける</td></tr>
+<tr><td>詳細・ダッシュボードを開いた回数</td><td>一覧より深く見たか</td><td>画面から軽い記録の API を呼ぶ（新しい書き込み）</td><td>回数が増えるほど社内用シートへの書き込みが増える。日ごとにまとめる</td></tr>
+<tr><td>時間帯</td><td>業務時間内か・夜か</td><td>「ログイン」の表の開始時刻から計算（今あるものから出せる）</td><td>状態の判断には弱い。参考</td></tr>
+</table>
+
+<h2>3. シートの中身から読めるもの（採用への手の動き）</h2>
+<table>
+<tr><th>材料</th><th>中身</th><th>読み方</th><th>注意</th></tr>
+<tr><td>状況が空欄の応募者の割合</td><td>応募から 3 日以上たっても状況が空・未対応の人</td><td>ダッシュボードと同じ読み取り（応募日・状況）</td><td>弊社が状況を書く運用の顧客もある（誰が書く列か）</td></tr>
+<tr><td>止まっている応募者</td><td>面接日を過ぎたのに状況が面接設定のまま、内定のまま長い、など</td><td>同上</td><td>状況の書き方のばらつき（言い換えの表で 5% ほど読めない）</td></tr>
+<tr><td>最初の連絡までの日数</td><td>応募日から連絡済みになるまで</td><td>状況が変わった日が要る。シートには残らないので、画面で書いたとき（PR5）か、読み取りの差分を毎日残すしかない</td><td>差分を残すと新しい記録が増える</td></tr>
+<tr><td>応募の量</td><td>期間内の応募数</td><td>ダッシュボードと同じ</td><td>点数そのものではなく、「応募が無いから開かない」を見分ける補正に使う</td></tr>
+<tr><td>シートを直接さわっているか</td><td>移行期間（両方）に、顧客がまだシートに書いているか</td><td>Drive の最終更新時刻は読んでいる。誰が書いたかは Drive の版の一覧（今の鍵の範囲では読めない見込み、未確認）</td><td>画面を開いていなくても、シートで仕事をしている顧客を「危ない」と誤らない</td></tr>
+</table>
+
+<h2>4. 書く画面（PR5）ができてから数えられるもの</h2>
+<ul>
+<li>状況・面接日・備考などを画面で書いた回数と、書いた人。</li>
+<li>面接の結果の記入率（面接日を過ぎた人のうち、結果が入った割合）。</li>
+<li>状況が変わるまでの日数（応募から連絡済み、面接から合否まで）。</li>
+</ul>
+
+<h2>5. 別のデータとつなぐもの（画面の外）</h2>
+<table>
+<tr><th>材料</th><th>どこにあるか</th><th>使い方の案</th></tr>
+<tr><td>契約の状態・更新日</td><td>HubSpot の取引（契約開始日・満了日）</td><td>更新が近い顧客の点数を上に並べる。点数には入れない</td></tr>
+<tr><td>顧客の満足度</td><td>コンサルKPI（顧客の回答）</td><td>使っていないのに満足度が低い、を重ねて見る</td></tr>
+<tr><td>コンサルとの接触</td><td>案件管理の MTG・電話・メールの記録</td><td>接触が少ない × 利用が少ない を危ない顧客の候補にする</td></tr>
+<tr><td>採用の成果</td><td>HubSpot の取引の面接数・採用数</td><td>成果が出ている顧客は使う頻度が低くても問題ないことがある</td></tr>
+</table>
+
+<h2>決めること</h2>
+<ol>
+<li>点数に入れる材料（上のどれを使うか）と、それぞれの重み。</li>
+<li>応募が少ない顧客の扱い（応募数で割る・応募が無い期間を除く・点数を出さない）。</li>
+<li>区分のしきい値と、区分の名前（危ない・注意・良い）。</li>
+<li>点数とは別に出す「困っている印」（ログインの失敗が続く、招待を受け入れていない、確認コードが届かない）を分けるか。</li>
+<li>3 の「最初の連絡までの日数」のために、シートの読み取りの差分を毎日残すか（新しい記録が増える）。</li>
+</ol>
+<p class="note">今の仮の点数（直近 30 日・ログインした日数 40・最後のログイン 30・使った人の割合 20・一覧を開いた記録 10）は src/portal/health.rs の RULES。決まったらここを直す。</p>
+</div></body></html>

@@ -72,6 +72,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
             get(get_columns).put(put_columns),
         )
         .route("/api/admin/portal/activity", get(activity))
+        .route("/api/admin/portal/health", get(health))
 }
 
 // ---- 応答の型 (ts-rs) ----
@@ -1434,4 +1435,28 @@ async fn activity(
         })
         .collect();
     Json(PortalAdminLogs { entries }).into_response()
+}
+
+/// 顧客の利用状況の点数 (ヘルススコア)。社内だけ。点数の付け方は `health.rs` の RULES (仮)
+async fn health(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+) -> Response {
+    let (auth, _) = gate!(session, state, ctx);
+    let store = auth.store();
+    let now = Utc::now();
+    let customers = super::health::compute(
+        &store.customers(),
+        &store.accounts(),
+        &store.sessions(),
+        &store.usage(),
+        now,
+    );
+    Json(super::health::PortalHealthList {
+        window_days: super::health::RULES.window_days as u32,
+        as_of: now.to_rfc3339(),
+        customers,
+    })
+    .into_response()
 }

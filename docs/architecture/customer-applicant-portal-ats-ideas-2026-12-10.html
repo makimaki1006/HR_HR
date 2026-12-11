@@ -1,0 +1,137 @@
+<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>顧客向け応募者画面 追加機能の案</title><style>
+:root{--ink:#222;--mut:#6b6b6b;--line:#d8d3ca;--acc:#3b5b7a;--red:#9c3b2e;--bg:#fbfaf7}
+body{margin:0;background:#ece9e3;color:var(--ink);font-family:"Hiragino Mincho ProN","Yu Mincho",serif;line-height:1.8}
+.page{max-width:900px;margin:24px auto;background:var(--bg);padding:48px 56px;box-shadow:0 1px 3px rgba(0,0,0,.12)}
+h1{font-size:24px;margin:0 0 4px} .sub{color:var(--mut);font-size:13px;margin-bottom:28px;border-bottom:2px solid var(--ink);padding-bottom:10px}
+h2{font-size:17px;margin:36px 0 10px;border-bottom:1px solid var(--line);padding-bottom:4px}
+p,li{font-size:14px} .cap{font-size:12px;color:var(--mut);margin:2px 0 18px}
+svg{width:100%;height:auto;font-family:"Hiragino Sans","Yu Gothic",sans-serif}
+table{border-collapse:collapse;width:100%;font-size:12.5px;margin:8px 0 6px;font-family:"Hiragino Sans","Yu Gothic",sans-serif}
+th,td{border-bottom:1px solid var(--line);padding:5px 7px;text-align:left;vertical-align:top} th{border-bottom:1.5px solid var(--ink);font-weight:600;white-space:nowrap}
+blockquote{margin:8px 0;padding:6px 14px;border-left:3px solid var(--acc);background:#f2efe9;font-size:14px}
+.tag{font-size:11px;padding:0 5px;border:1px solid var(--line);border-radius:3px;white-space:nowrap}
+.note{font-size:12px;color:var(--mut)}
+@media (max-width:640px){.page{padding:24px 16px;margin:0}}
+@media print{body{background:#fff}.page{box-shadow:none;margin:0;max-width:none}}
+</style></head><body><div class="page">
+<h1>顧客向け応募者画面 追加機能の案</h1>
+<div class="sub">一般的な採用管理システム（ATS）の機能を下敷きにした洗い出し（2026-12-10）。すべて案で、合意したものはまだ無い。関連: customer-applicant-portal-plan.html</div>
+
+<h2>その後の決定</h2>
+<p>2026-12-10 ユーザー決定: 3 章の「顧客の利用状況」は、ログイン・操作の記録をカスタマーサクセスのヘルススコアとして管理する形で導入する（中身は未定）。顧客に出す機能の続きは customer-applicant-portal-customer-features-2026-12-10.html。</p>
+
+<h2>要点</h2>
+<blockquote>3 か月でシートから抜けるには、機能を増やすより先に「シートでできていたことが画面でもできる」状態を作る必要がある。そのうえで、シートには無い「知らせが来る」「弊社のヒアリング内容が見える」「面接の結果が 30 秒で入る」の 3 つが、顧客が自分から画面に移る理由になる。<br>
+社内にとっては、面接数・採用数の手入力が無くなること、顧客が動いているかが見えること（解約の前触れ）が大きい。</blockquote>
+
+<h2>試作に既にある機能</h2>
+<p>一覧（PC は表でその場で編集、スマホはカード）・検索と絞り込み・並べ替え・状況のタブ・今日の面接・列の表示の選択・詳細（電話・メール・面接をカレンダーに追加）・応募者ごとの変更の記録・数字（期間比較・内訳・月ごと）・操作の記録・項目の設定・CSV 書き出し・同時編集で上書きしない仕組み・社内の管理画面。以下ではこれらを重ねて挙げない。</p>
+<p>試作に無いもの: 応募者の行を足す、項目（列）を足す、印刷、まとめての状況変更、通知、添付。</p>
+
+<h2>全体の見取り図</h2>
+<svg viewBox="0 0 820 300" role="img" aria-label="段階ごとの案の配置">
+<text x="200" y="20" font-size="12" text-anchor="middle" fill="#6b6b6b">段階 1（シートが正本）</text>
+<text x="500" y="20" font-size="12" text-anchor="middle" fill="#6b6b6b">段階 2（HubSpot と結び付け）</text>
+<text x="720" y="20" font-size="12" text-anchor="middle" fill="#6b6b6b">段階 3 以降</text>
+<line x1="380" y1="28" x2="380" y2="290" stroke="#d8d3ca"/><line x1="620" y1="28" x2="620" y2="290" stroke="#d8d3ca"/>
+<text x="4" y="58" font-size="12" font-weight="600">乗り換えの</text><text x="4" y="74" font-size="12" font-weight="600">最低限</text>
+<rect x="80" y="40" width="290" height="70" fill="#e4e9ee"/>
+<text x="90" y="60" font-size="11.5">応募者を足す・列を足す・メモの追記・印刷</text>
+<text x="90" y="78" font-size="11.5">まとめて状況変更・Excel 向け書き出し</text>
+<text x="90" y="96" font-size="11.5">状況の書き方の統一・応募の通知（決定済み）</text>
+<text x="4" y="148" font-size="12" font-weight="600">乗り換え</text><text x="4" y="164" font-size="12" font-weight="600">たくなる理由</text>
+<rect x="80" y="128" width="290" height="70" fill="#c9d4df"/>
+<text x="90" y="148" font-size="11.5">面接の前日・当日の知らせ・止まっている人の知らせ</text>
+<text x="90" y="166" font-size="11.5">面接結果を 1 回で入力・2 回目の応募の印</text>
+<text x="90" y="184" font-size="11.5">媒体別の数字・対応日数・月次のまとめ</text>
+<rect x="390" y="128" width="220" height="70" fill="#a9bccd"/>
+<text x="400" y="148" font-size="11.5">弊社のヒアリング内容を表示</text>
+<text x="400" y="166" font-size="11.5">弊社の対応状況（連絡中など）</text>
+<text x="400" y="184" font-size="11.5">求人別の数字・求人の中身</text>
+<text x="4" y="238" font-size="12" font-weight="600">社内</text>
+<rect x="80" y="216" width="290" height="70" fill="#e8e1d3"/>
+<text x="90" y="236" font-size="11.5">顧客の利用状況（解約の前触れ）</text>
+<text x="90" y="254" font-size="11.5">通知を架電画面から送る・状況の点検</text>
+<text x="90" y="272" font-size="11.5">顧客と同じ画面を開いて話す</text>
+<rect x="390" y="216" width="220" height="70" fill="#d8ccb4"/>
+<text x="400" y="236" font-size="11.5">面接数・採用数を手入力しない</text>
+<text x="400" y="254" font-size="11.5">ヒアリングの転記が無くなる</text>
+<rect x="630" y="216" width="180" height="70" fill="#c9bb9e"/>
+<text x="640" y="236" font-size="11.5">シートの直し仕事が無くなる</text>
+<text x="640" y="254" font-size="11.5">添付・日程調整（後で）</text>
+</svg>
+<p class="cap">最低限と通知・面接まわりは、段階 1（今の仕組み）のまま作れる。HubSpot の情報を見せる案は、行と応募を確実に結び付ける段階 2 を待つ。</p>
+
+<h2>1. 乗り換えに最低限要るもの</h2>
+<table>
+<tr><th>機能</th><th>理由</th><th>データ</th><th>段階</th><th>大きさ</th></tr>
+<tr><td>応募者を 1 人足す</td><td>紹介・直接応募を顧客が書き足しているシートがあるはず（推測）。無いとその顧客は移れない</td><td>シート</td><td>1</td><td>中</td></tr>
+<tr><td>項目（列）を足す</td><td>顧客ごとの独自の列はシートの一番の自由。右端に足すだけに絞れば小さめ</td><td>シート＋項目の設定</td><td>1</td><td>中</td></tr>
+<tr><td>メモの追記</td><td>備考を社内と顧客が両方書くと保存がぶつかる。日付つきで末尾に足す形（CRM と同じ）</td><td>シートの備考</td><td>1</td><td>小</td></tr>
+<tr><td>印刷（一覧・1 人分）</td><td>面接の場に紙で持つ顧客がいる（推測）</td><td>画面の値</td><td>1</td><td>小</td></tr>
+<tr><td>Excel 向けの書き出し</td><td>文字化けせず Excel で開ける形。上長への報告に使う</td><td>画面の値</td><td>1</td><td>小</td></tr>
+<tr><td>まとめて状況変更</td><td>「この 5 人を不採用」をシートは範囲貼りで一度にできる</td><td>シート</td><td>1</td><td>小〜中</td></tr>
+<tr><td>状況の書き方の統一</td><td>調査で 19,644 行中 1,082 行（5.5%）の状況が読めなかった。顧客の言葉は残し、裏の段階だけ揃える</td><td>シート＋項目の設定</td><td>1</td><td>中</td></tr>
+<tr><td>応募の通知</td><td>計画 14 章で決定済み・未実装。画面に替える一番分かりやすい理由</td><td>シート＋アカウント</td><td>1</td><td>中</td></tr>
+<tr><td>使い方の案内と窓口</td><td>「前はシートのどこに書いていたか」の対応。1 回つまずくと戻る</td><td>文面</td><td>1</td><td>小</td></tr>
+</table>
+
+<h2>2. 乗り換えたくなる理由になるもの</h2>
+<table>
+<tr><th>機能</th><th>顧客の価値</th><th>弊社の価値</th><th>データ</th><th>段階</th><th>大きさ</th></tr>
+<tr><td>面接の前日・当日の知らせ</td><td>面接を忘れない</td><td>面接の実施が増える（推測）</td><td>面接予定日・時間</td><td>1</td><td>小</td></tr>
+<tr><td>止まっている応募者の知らせ</td><td>連絡漏れが減る</td><td>コンサルの催促が減る</td><td>状況・応募日・記録</td><td>1</td><td>小〜中</td></tr>
+<tr><td>面接の結果を 1 回で入力</td><td>面接後にスマホで 30 秒</td><td>面接数・内定数が正しく入る（HubSpot と 4 つとも合う取引は 334 件中 42 件だった）</td><td>シート</td><td>1</td><td>小〜中</td></tr>
+<tr><td>2 回目の応募の印</td><td>過去に辞退した人だと気づける</td><td>問い合わせが減る</td><td>電話・メール</td><td>1</td><td>小</td></tr>
+<tr><td>媒体別の数字</td><td>どこから採れているか分かる</td><td>提案の数字が顧客と揃う</td><td>応募発生媒体の列</td><td>1</td><td>小</td></tr>
+<tr><td>応募から面接・採用までの日数</td><td>対応の速さが見える</td><td>遅い顧客へ声をかける根拠</td><td>日付＋記録</td><td>1</td><td>小</td></tr>
+<tr><td>月次のまとめ 1 枚</td><td>上長への報告に使える</td><td>報告づくりが減る</td><td>数字の画面</td><td>1</td><td>中</td></tr>
+<tr><td>弊社のヒアリング内容</td><td>面接前に就業状況・入社希望時期・所感が読める</td><td>転記が無くなる。一次対応の仕事が見える</td><td>HubSpot の応募（ichijitaiou_*）</td><td>2</td><td>中</td></tr>
+<tr><td>弊社の対応状況</td><td>「あの人どうなった」の問い合わせが要らない</td><td>電話が減る</td><td>HubSpot の応募のステージ</td><td>2</td><td>中</td></tr>
+<tr><td>求人別の数字・求人の中身</td><td>何の条件で応募したかを面接前に確かめられる</td><td>条件違いのクレームが減る（推測）</td><td>HubSpot の求人票</td><td>2</td><td>小〜中</td></tr>
+</table>
+<p class="note">注意: 個人情報はメールの本文に入れない（計画どおり）。シートには弊社が選んだ応募者だけが載るので、媒体別の応募数は媒体の管理画面の数と合わない。画面に書き添える。</p>
+
+<h2>3. 社内でできるようになること</h2>
+<table>
+<tr><th>できること</th><th>中身</th><th>段階</th></tr>
+<tr><td>顧客の利用状況</td><td>最後のログイン・未対応の人数・面接結果の未記入を顧客ごとに並べる。動いていない顧客は解約の前触れ（推測）</td><td>1</td></tr>
+<tr><td>通知を架電画面から送る</td><td>計画 14 章のとおり、開いた応募から送り先を選ぶ</td><td>1</td></tr>
+<tr><td>状況の書き方の点検</td><td>段階が付いていない選択肢・読めない日付を顧客横断で一覧にする</td><td>1</td></tr>
+<tr><td>顧客と同じ画面で話す</td><td>電話しながら同じ画面を開く（社内には全機能が出る作りは既にある）</td><td>1</td></tr>
+<tr><td>面接数・採用数を手入力しない</td><td>画面の値から取引の 4 つの数を出す（sheet_sync と同じ数え方）</td><td>2</td></tr>
+<tr><td>ヒアリングの転記が無くなる</td><td>架電画面で書いた内容が顧客の画面に出る</td><td>2</td></tr>
+</table>
+
+<h2>4. 後でよいもの・やらない方がよいもの</h2>
+<table>
+<tr><th>機能</th><th>扱い</th><th>理由</th></tr>
+<tr><td>日程調整（候補日を応募者に選ばせる）</td><td>後で</td><td>応募者向けの入口が要り大きい。応募者との連絡は一次対応が電話でしている</td></tr>
+<tr><td>応募者へのメール送信・ひな形</td><td>後で</td><td>送信元・届かないときの責任・個人情報の扱いが増える</td></tr>
+<tr><td>履歴書の添付</td><td>段階 3 以降</td><td>置き場所が無く、個人情報がいちばん重い</td></tr>
+<tr><td>面接官ごとの評価表</td><td>やらない</td><td>中小企業は面接官が 1〜2 人で使われない（推測）</td></tr>
+<tr><td>選考の流れを顧客が自由に作る</td><td>やらない</td><td>選択肢の編集で足りる。裏の段階は固定の方が数字が揃う</td></tr>
+<tr><td>カード式の進行表（ドラッグで移す）</td><td>後で</td><td>スマホで使いにくい。状況のタブで代わりになる</td></tr>
+<tr><td>部署ごとに見える応募者を変える</td><td>後で</td><td>求める顧客が出てから</td></tr>
+<tr><td>カレンダーの自動連携・LINE・プッシュ通知</td><td>後で</td><td>.ics とメールで足りる。別サービスを使わない決定がある</td></tr>
+<tr><td>AI による応募者の点数づけ</td><td>やらない</td><td>採否に関わる判断を機械が出すと説明の負担が大きい</td></tr>
+</table>
+
+<h2>5. 決めないと進めない論点</h2>
+<ol>
+<li><b>顧客が応募者を足せるようにするか。</b>足せると HubSpot に無い人がシートにだけいる状態になる。足せないと紹介・直接応募を書く顧客が移れない。</li>
+<li><b>列を足す自由をどこまで許すか。</b>右端だけ・社内に頼む・決まった追加項目から選ぶ、のどれか。自由にするほど段階 3 で持って行き場が無くなる。</li>
+<li><b>状況の言葉。</b>顧客ごとの言葉を残して裏の段階だけ揃えるか（試作はこちら）。「退職」「重複応募」「保留」の置き場所と、面接数の数え方（暫定のまま）も一緒に決める。</li>
+<li><b>弊社のヒアリング・対応状況をどこまで見せるか。</b>項目ごとの線引きと、所感の書き方の決まり。</li>
+<li><b>知らせの自動化。</b>面接の前日・止まっている人の知らせを、アカウントごとの入り切りだけで自動にしてよいか。送信元が社員 1 人の Gmail で、全体 1 時間 200 通の上限がある。</li>
+<li><b>「抜ける」の範囲。</b>全シート（779 枚）か、直近に応募のある約 95 枚か、契約中の取引か。SharePoint の Excel（25 件）の扱いも含む。</li>
+</ol>
+
+<h2>確かめ方と次の手</h2>
+<ul>
+<li>案の洗い出しは、計画書・試作の画面・シートの読み取り調査（2026-12-07）・CRM の応募の設計（§21）を読んで行った。現場への聞き取りはしていない。「推測」と書いたものは確かめていない。</li>
+<li>2026-12-09 時点で、サービスアカウントに共有できたシートは 779 枚中 696 枚（共有できなかった 83 枚は別の一覧）。この 696 枚を読めば、論点 1・2 の根拠になる次の数を実データで数えられる: 顧客が足した行（弊社の一次対応を通っていない応募者）、顧客が足した列、緑の列以外への書き込み、応募発生媒体の列があるシートの数。読むだけで、書き込みは無い。</li>
+<li>資料には会社名・応募者の値を載せていない。</li>
+</ul>
+</div></body></html>

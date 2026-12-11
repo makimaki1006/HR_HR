@@ -156,6 +156,7 @@ mod tests {
         crate::portal::PortalAdminInvite::export_all(&cfg).unwrap();
         crate::portal::PortalAdminAccount::export_all(&cfg).unwrap();
         crate::portal::admin::PortalAdminStatus::export_all(&cfg).unwrap();
+        crate::portal::health::PortalHealthList::export_all(&cfg).unwrap();
         crate::portal::mail_grant::PortalAdminMail::export_all(&cfg).unwrap();
         crate::crm::applicant_calendar::routes::ApplicantCalendarStatus::export_all(&cfg).unwrap();
         crate::portal::admin::PortalAdminCustomers::export_all(&cfg).unwrap();
