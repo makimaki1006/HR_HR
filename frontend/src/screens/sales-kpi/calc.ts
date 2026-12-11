@@ -1561,13 +1561,13 @@ export function stockOverview(ls: ListStock): StockOverview {
 
 // ---------------------------------------------------------------- タブ
 
-export type TabKey = 'kpi' | 'kettei' | 'stock' | 'consume';
+export type TabKey = 'kpi' | 'kettei' | 'stock';
 
 export function tabsOf(d: Pick<SalesKpiData, 'kettei' | 'list_stock'>): { key: TabKey; label: string }[] {
   const tabs: { key: TabKey; label: string }[] = [{ key: 'kpi', label: '営業KPI' }];
   if (hasKettei(d)) tabs.push({ key: 'kettei', label: '決定者・決裁者' });
-  if (d.list_stock.lists.length) tabs.push({ key: 'stock', label: 'リストの在庫' });
-  tabs.push({ key: 'consume', label: 'リストの消化' });
+  // 帯ごとの件数と消化は HubSpot を直接読むので、シートが無くてもタブは出す (2026-12-11)
+  tabs.push({ key: 'stock', label: 'リスト' });
   return tabs;
 }
 
