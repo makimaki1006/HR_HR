@@ -321,6 +321,8 @@ Cookie は保持して回復後に再試行できる。認証 Cookie を使っ�
 | `TALK_REVIEW_SLACK_ROUTING_SHEET_ID` | 未設定 | 新規営業の Slack の宛先を引くスプレッドシート「新規営業組織指定（Slack通知設定）」の ID。`GOOGLE_SA_KEY_B64` のサービスアカウントで読み取りのみ (シートを共有しておく)。タブ「①チーム設定_入力」(チーム名・Slack user ID・有効・アポ通知先チャンネルID)、「②メンバー配置_入力」(所属チームを選択・HubSpot ID・有効)、「社員マスタ_API」(HubSpot owner ID・Slack user ID) を見出し名で読み、10 分キャッシュする。アポ通知先チャンネルIDが空・無いチームには送らない。未設定なら新規営業の通知は無効 |
 | `TALK_REVIEW_APP_URL` | `https://hr-hw.onrender.com` | Slack の文に入れる振り返りの画面のリンクの頭 |
 | `APPLICANT_CALLBACK_SLACK_CHANNEL_ID` | 未設定 | CRM の応募の画面の「折り返しを知らせる」ボタンの送り先の Slack チャンネル ID (`C…`)。投稿は `TALK_REVIEW_SLACK_BOT_TOKEN` の Bot が `chat.postMessage` で行う (`CALL_REVIEW_ENABLED` には依らない)。Bot を送り先のチャンネルに入れておく。この変数か Bot のトークンが未設定ならボタンは押せず、理由を出す。HR_HR のリンクの頭は `TALK_REVIEW_APP_URL` (`src/crm/applicant_callback.rs`) |
+| `APPLICANT_FORM_URL_TEMPLATE` | 未設定 | CRM の応募の画面の「フォームのリンクをコピー」で使う、選考フォーム (Google フォーム) の事前入力リンクのひな形。受付番号の入る所が `HRHRTOKEN`。フォームの Apps Script の `showLinkSettings` がログに出す値を入れる。`https://docs.google.com/forms/` で始まらない・`HRHRTOKEN` が 1 つでないときは未設定と同じ (`src/crm/applicant_form.rs`) |
+| `APPLICANT_FORM_SIGNING_KEY` | 未設定 | 受付番号 (`<応募のレコードID>-<署名>`) の署名の鍵。フォームの Apps Script のスクリプト プロパティ `LINK_SIGNING_KEY` と同じ値。この変数かひな形が未設定ならボタンは押せず、理由を出す。回答の HubSpot への書き込みは Apps Script が行い、HR_HR は扱わない |
 | `ZOOM_ACCOUNT_ID` | 未設定 | Zoom Server-to-Server OAuth のアカウント ID。Zoom Phone の録音・文字起こしの読み取りに使う |
 | `ZOOM_CLIENT_ID` | 未設定 | 同 OAuth のクライアント ID |
 | `ZOOM_CLIENT_SECRET` | 未設定 | 同 OAuth のクライアント secret。サーバだけが使い、ブラウザ・ログには出さない |
