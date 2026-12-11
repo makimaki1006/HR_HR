@@ -1781,7 +1781,7 @@ const TABS=[{key:'kpi',label:'営業KPI',el:'tab-kpi'}];
 if(HAVE_KETTEI) TABS.push({key:'kettei',label:'決定者・決裁者',el:'tab-kettei'});
 // リストの在庫のシートがまだ無いときも、タブごと出さない（決定者と同じ扱い）。
 // 帯ごとの件数と消化は HubSpot を直接読むので、シートが無くてもタブは出す（開いたときだけ読む。2026-12-11）
-TABS.push({key:'stock',label:'リストの在庫',el:'tab-stock'});
+TABS.push({key:'stock',label:'リスト',el:'tab-stock'});
 let tab='kpi';
 if(TABS.length>1){
   const tbar=$('tabs'); tbar.hidden=false;
