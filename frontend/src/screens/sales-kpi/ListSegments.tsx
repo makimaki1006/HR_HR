@@ -23,6 +23,8 @@ export function segmentsPath(name: Tri, job: Tri, industry: string, fresh: boole
 }
 
 const num = (n: number) => n.toLocaleString('ja-JP');
+/** 呼び方は「リストの在庫」の表と同じ (大分 = bpo_リクロジ、リクロジ = アポ前) */
+const pipeName = (p: { id: string; label: string }) => (p.id === '753186575' ? '大分' : p.id === 'default' ? 'リクロジ' : p.label);
 const pct = (n: number, total: number) => (total > 0 ? `${((n / total) * 100).toFixed(1)}%` : '—');
 
 type Load = { phase: 'loading'; read: number; expected: number } | { phase: 'error'; message: string } | { phase: 'done'; data: ListSegmentsResponse };
@@ -74,8 +76,8 @@ export function ListSegmentsPanel() {
       </select></label>
       <button type="button" className="ls-refresh" onClick={refresh} disabled={load.phase !== 'done' || data?.refreshing === true}>最新にする</button>
     </div>
-    {load.phase === 'loading' && <p role="status" className="sb-status">HubSpot から取引を読んでいます…
-      {load.expected > 0 && `（${num(load.read)} / 約 ${num(load.expected)} 件）`}<br />アプリが再起動したあと最初に開いたときは 10 分ほどかかります。ほかのタブに移っても読み込みは続きます。</p>}
+    {load.phase === 'loading' && <p role="status" className="sb-status">HubSpot から取引を読み込んでいます…
+      {load.expected > 0 && `（${num(load.read)} / 約 ${num(load.expected)} 件）`}<br />アプリの再起動後、最初に開いたときは10分ほどかかります。ほかのタブに移っても読み込みは続きます。</p>}
     {load.phase === 'error' && <p role="alert" className="sb-status sb-error">{load.message}</p>}
     {data && <Body data={data} pipe={Math.min(pipe, data.pipelines.length - 1)} setPipe={setPipe} />}
   </div>;
@@ -95,26 +97,20 @@ function Body({ data, pipe, setPipe }: { data: ListSegmentsResponse; pipe: numbe
       {data.pipelines.map(x => <FocusCard key={x.id} p={x} />)}
     </section>
     <div className="ls-tabs" role="tablist">
-      {data.pipelines.map((x, i) => <button key={x.id} type="button" role="tab" aria-selected={i === pipe} className={i === pipe ? 'is-on' : undefined} onClick={() => { setPipe(i); }}>{x.label}</button>)}
+      {data.pipelines.map((x, i) => <button key={x.id} type="button" role="tab" aria-selected={i === pipe} className={i === pipe ? 'is-on' : undefined} onClick={() => { setPipe(i); }}>{pipeName(x)}</button>)}
     </div>
     <SegmentTable p={p} />
-    <details className="sb-notes"><summary>数え方</summary><ul>
-      <li>担当者名あり: 「担当者名」に値があり、「不明」「担当者」「採用担当」を含まない取引。</li>
-      <li>募集職種あり: 「募集職種（リストデータ）」に文字がある取引（暫定）。</li>
-      <li>業種: 「業種_大分類」の文字をそのまま数えています（「製造」と「製造業」は別の行）。</li>
-      <li>従業員数: 「企業全体人数（従業員数）」。未済: 表示名に「未済」を含むステージ。消化 = 未済にいない割合。</li>
-      <li>{data.built_at ? `${new Date(data.built_at).toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo' })} 時点の集計です（1 時間おきに読み直します）。` : ''}
-        {data.refreshing ? ' いま読み直しています。' : ''}{data.message ?? ''}</li>
-    </ul></details>
+    <p className="sb-notes">{data.built_at ? `${new Date(data.built_at).toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo' })} 時点の数です。` : ''}
+      {data.refreshing ? 'いま数え直しています。' : ''}{data.message ?? ''}</p>
   </div>;
 }
 
 function FocusCard({ p }: { p: ListSegmentPipeline }) {
   const f = p.focus;
   return <div className="sb-summary ls-card">
-    <div className="sb-big"><span className="sb-big-label">{p.label} ・ 30〜299名</span>
-      <strong>{num(f.total)}<small> 件</small></strong>
-      <span className="sb-big-sub">未済 {num(f.unconsumed)} 件・消化 {pct(f.total - f.unconsumed, f.total)}</span></div>
+    <div className="sb-big"><span className="sb-big-label">{pipeName(p)}（30〜299名）</span>
+      <strong>{num(f.total)}<small>件</small></strong>
+      <span className="sb-big-sub">うち未済 {num(f.unconsumed)}件・消化 {pct(f.total - f.unconsumed, f.total)}</span></div>
   </div>;
 }
 
@@ -133,7 +129,7 @@ function SegmentTable({ p }: { p: ListSegmentPipeline }) {
   </tr>;
   return <div className="sb-trend-scroll ls-scroll">
     <table className="sb-trend ls-table">
-      <thead><tr><th scope="col">従業員数</th><th scope="col">母数</th><th scope="col" className="sb-un">{un.length > 1 ? '未済（計）' : '未済'}</th><th scope="col">消化</th>
+      <thead><tr><th scope="col">企業人数</th><th scope="col">リスト数</th><th scope="col" className="sb-un">{un.length > 1 ? '未済（計）' : '未済'}</th><th scope="col">消化</th>
         {ordered.map(({ s }) => <th key={s.id || 'other'} scope="col" className={s.unconsumed ? 'sb-un' : undefined}>{s.label}</th>)}</tr></thead>
       <tbody>
         {row(p.focus, 'ls-focus-row')}

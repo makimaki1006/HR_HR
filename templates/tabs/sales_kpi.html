@@ -313,22 +313,24 @@ th.grp{text-align:center; color:var(--accent); background:var(--accent-soft)}
 </div>
 
 <div id="tab-stock" role="tabpanel" hidden>
-<h2>リストの在庫</h2>
+<h2>企業人数の帯ごとの件数と消化</h2>
+<p class="lead">企業人数の帯ごとに、リストの件数と、そのうち<b>未済のステージに残っている件数</b>を数えています。消化は、未済のステージにいない取引の割合です。
+HubSpot から直接読み、1時間ごとに数え直します。上のチーム・個人の絞り込みは、この表には効きません。<br>
+<span style="color:var(--sub)"><b>大分</b> = パイプライン「bpo_リクロジ」、<b>リクロジ</b> = パイプライン「リクロジ受注管理_アポ前」です。
+「担当者名あり」は、担当者名に値が入っていて「不明」「担当者」「採用担当」を含まない取引です。「募集職種あり」は、「募集職種（リストデータ）」に値が入っている取引です。業種は「業種_大分類」の値をそのまま選べます（表記の揺れはまだ揃えていません）。</span></p>
+<div class="cs-filters" id="csfilters"></div>
+<div id="consumebox"></div>
+
+<div id="stocksheet">
+<h2>リストの在庫（区分ごと）</h2>
 <p class="lead" id="lead6"></p>
 <div id="stockbox"></div>
 
-<h2>企業人数の帯ごと</h2>
+<h2>企業人数の帯ごと（区分ごと）</h2>
 <p class="lead" id="lead7"></p>
 <div id="stockbybands"></div>
 </div>
-
-<div id="tab-consume" role="tabpanel" hidden>
-<h2>リストの消化</h2>
-<p class="lead">bpo_リクロジ と リクロジ受注管理_アポ前 の取引を企業人数の帯ごとに数え、<b>未済にいくつ残っているか（消化の割合）</b>とステージの内訳を出します。
-HubSpot から直接読んだ数で、1 時間おきに読み直します（上のチーム・個人の絞り込みは効きません）。<br>
-<span class="hint">担当者名あり = 「担当者名」に値があり「不明」「担当者」「採用担当」を含まない。募集職種あり = 「募集職種（リストデータ）」に文字がある。業種 = 「業種_大分類」の文字そのまま。未済 = 名前に「未済」を含むステージ、消化 = 未済にいない割合。</span></p>
-<div class="cs-filters" id="csfilters"></div>
-<div id="consumebox"></div>
+</div>
 </div>
 
 </div>
@@ -1778,9 +1780,8 @@ const TABS=[{key:'kpi',label:'営業KPI',el:'tab-kpi'}];
 // 空の表を出しても読む人が判断できないため。
 if(HAVE_KETTEI) TABS.push({key:'kettei',label:'決定者・決裁者',el:'tab-kettei'});
 // リストの在庫のシートがまだ無いときも、タブごと出さない（決定者と同じ扱い）。
-if(LS_LISTS.length) TABS.push({key:'stock',label:'リストの在庫',el:'tab-stock'});
-// リストの消化は HubSpot を直接読むので、シートの有無によらず出す（開いたときだけ読む。2026-12-10）
-TABS.push({key:'consume',label:'リストの消化',el:'tab-consume'});
+// 帯ごとの件数と消化は HubSpot を直接読むので、シートが無くてもタブは出す（開いたときだけ読む。2026-12-11）
+TABS.push({key:'stock',label:'リストの在庫',el:'tab-stock'});
 let tab='kpi';
 if(TABS.length>1){
   const tbar=$('tabs'); tbar.hidden=false;
@@ -1797,13 +1798,15 @@ function drawTabs(){
     b.classList.toggle('on',on);
     b.setAttribute('aria-selected',on?'true':'false');});
   TABS.forEach(function(t){$(t.el).hidden=(t.key!==tab);});
-  if(tab==='consume') csStart();
+  if(tab==='stock') csStart();
 }
 
 // ---- リストの消化（/api/crm/call-queue/list-segments） -------------------------
 // 文言・数え方は frontend/src/screens/sales-kpi/ListSegments.tsx と同じ。
 const esc=v=>String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const csPct=(n,t)=>t>0?(n/t*100).toFixed(1)+'%':'—';
+// 呼び方は「リストの在庫」の表と同じ（大分 = bpo_リクロジ、リクロジ = アポ前）
+const csName_=p=>p.id==='753186575'?'大分':p.id==='default'?'リクロジ':p.label;
 let csName='has', csJob='any', csInd='', csPipe=0, csTimer=null, csSeq=0, csStarted=false, csData=null;
 function csStart(){ if(csStarted) return; csStarted=true; csDrawFilters(); csLoad(false); }
 function csDrawFilters(){
@@ -1833,9 +1836,9 @@ function csLoad(fresh){
     .then(function(j){
       if(seq!==csSeq) return;
       if(j.status==='loading'){
-        $('consumebox').innerHTML='<p class="hint">HubSpot から取引を読んでいます…'+
+        $('consumebox').innerHTML='<p class="hint">HubSpot から取引を読み込んでいます…'+
           (j.progress_expected>0?'（'+fmt(j.progress_read)+' / 約 '+fmt(j.progress_expected)+' 件）':'')+
-          '<br>アプリが再起動したあと最初に開いたときは 10 分ほどかかります。ほかのタブに移っても読み込みは続きます。</p>';
+          '<br>アプリの再起動後、最初に開いたときは10分ほどかかります。ほかのタブに移っても読み込みは続きます。</p>';
         csTimer=setTimeout(function(){csLoad(false);},5000); return;
       }
       if(j.status!=='ready'){ $('consumebox').innerHTML='<p class="hint">'+esc(j.message||'集計できませんでした。')+'</p>'; return; }
@@ -1849,10 +1852,10 @@ function csRender(){
   const d=csData; if(!d) return;
   if(csPipe>=d.pipelines.length) csPipe=0;
   let h='<div class="cs-cards">'+d.pipelines.map(function(p){const f=p.focus;
-    return '<div class="cs-card">'+esc(p.label)+'　30〜299名<b class="big">'+fmt(f.total)+' 件</b>'+
-      '未済 '+fmt(f.unconsumed)+' 件・消化 '+csPct(f.total-f.unconsumed,f.total)+'</div>';}).join('')+'</div>';
+    return '<div class="cs-card">'+esc(csName_(p))+'（30〜299名）<b class="big">'+fmt(f.total)+'件</b>'+
+      'うち未済 '+fmt(f.unconsumed)+'件・消化 '+csPct(f.total-f.unconsumed,f.total)+'</div>';}).join('')+'</div>';
   h+='<div class="tabs" style="display:flex">'+d.pipelines.map(function(p,i){
-    return '<button type="button" class="tab'+(i===csPipe?' on':'')+'" data-cs-pipe="'+i+'">'+esc(p.label)+'</button>';}).join('')+'</div>';
+    return '<button type="button" class="tab'+(i===csPipe?' on':'')+'" data-cs-pipe="'+i+'">'+esc(csName_(p))+'</button>';}).join('')+'</div>';
   const p=d.pipelines[csPipe];
   const cols=p.stages.map(function(s,i){return {s:s,i:i};}).filter(function(c){return (p.all.by_stage[c.i]||0)>0;});
   const un=cols.filter(function(c){return c.s.unconsumed;});
@@ -1861,20 +1864,20 @@ function csRender(){
     return '<tr'+(cls?' class="'+cls+'"':'')+'><td class="fc">'+esc(r.label)+'</td><td class="n">'+fmt(r.total)+'</td>'+
       '<td class="n cs-un">'+fmt(r.unconsumed)+'</td><td class="n">'+csPct(r.total-r.unconsumed,r.total)+'</td>'+
       ord.map(function(c){return '<td class="n'+(c.s.unconsumed?' cs-un':'')+'">'+fmt(r.by_stage[c.i]||0)+'</td>';}).join('')+'</tr>';};
-  h+='<div class="c"><div class="tw" style="max-height:none"><table class="stk"><thead><tr><th class="fc">企業人数</th><th class="n">母数</th>'+
+  h+='<div class="c"><div class="tw" style="max-height:none"><table class="stk"><thead><tr><th class="fc">企業人数</th><th class="n">リスト数</th>'+
     '<th class="n cs-un">'+(un.length>1?'未済（計）':'未済')+'</th><th class="n">消化</th>'+
     ord.map(function(c){return '<th class="n'+(c.s.unconsumed?' cs-un':'')+'">'+esc(c.s.label)+'</th>';}).join('')+'</tr></thead><tbody>'+
     row(p.focus,'cs-focus')+p.rows.map(function(r){return row(r,(r.key==='lt10'||r.key==='none')?'cs-muted':'');}).join('')+
     '</tbody><tfoot>'+row(p.all,'')+'</tfoot></table></div>'+
-    '<div class="hint" style="margin-top:8px">'+(d.built_at?new Date(d.built_at).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'})+' 時点の集計です。':'')+
-    (d.refreshing?' いま読み直しています。':'')+esc(d.message||'')+'</div></div>';
+    '<div class="hint" style="margin-top:8px">'+(d.built_at?new Date(d.built_at).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'})+' 時点の数です。':'')+
+    (d.refreshing?' いま数え直しています。':'')+esc(d.message||'')+'</div></div>';
   $('consumebox').innerHTML=h;
   document.querySelectorAll('[data-cs-pipe]').forEach(function(b){b.onclick=function(){csPipe=Number(b.getAttribute('data-cs-pipe'));csRender();};});
 }
 
 render();
 // リストの在庫は上の絞り込みに連動しないので、render() の外で1回だけ描く。
-if(LS_LISTS.length) renderStock();
+if(LS_LISTS.length) renderStock(); else $('stocksheet').hidden=true;
 drawTabs();
 
 $('foot').innerHTML=
