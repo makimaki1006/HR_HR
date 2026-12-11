@@ -421,6 +421,20 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 - ログインできない会社は「ログインで止まっている」としてエスカレーションに出す (実行の失敗にはしない)。403・429 が返ったら残りの会社は回さずに止める。
 - 手で 1 回回す: `cargo run --bin bruru_patrol_once`。
 
+### 取引の担当コンサルを求人・アポへ写す周回 (既定 ON、ADR-039 追記、2026-12-11)
+
+HR_HR が 1 分おきに HubSpot の取引を読み、`consultant` (コンサル担当) が変わった取引の求人 (0-420) の `tantou_consultant` とアポ (0-421) の `dandangkonsarutanto` を書く (`src/hubspot/consultant_poll.rs`。1 取引の処理は下の webhook と同じ)。共通の鍵 `HUBSPOT_ACCESS_TOKEN` があるときだけ動く (背景の優先度)。
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `HUBSPOT_CONSULTANT_POLL` | 未設定 (ON) | `0` / `false` / `off` / `no` で周回を止める (再起動が要る)。それ以外の値・未設定は ON |
+| `HUBSPOT_CONSULTANT_POLL_SECS` | `60` | 周回の間隔 (秒)。30 未満は 30、数でなければ 60 |
+
+- 1 回の周回で、取引の Search 1 回 (変更が 100 件を超えれば 100 件ごとに 1 回、最大 20 回) と、見つかった取引の履歴の読み取り (50 件ごとに 1 回)。担当が変わった取引ごとに、取引・担当者・求人の Search・関連・batch read と、変わった件数分の書き込み。
+- 位置は起動時刻 - 10 分から始まり、プロセス内にだけある。止まっていた間 (10 分より前) の取りこぼしは、別の PC の夜間の `sync_consultant.py` が直す。
+- ログは担当の変わった取引があった周回だけ 1 行 (件数だけ)。失敗したときは位置を進めずに次の周回でやり直す。
+- スコープは下の webhook と同じ (`crm.objects.deals.read`・`crm.objects.owners.read`・listings / appointments の read と write)。
+
 ### 取引の担当コンサルを求人・アポへ写す webhook (既定 OFF、ADR-039、2026-12-10)
 
 HubSpot の webhook (取引のプロパティ `consultant` の変更) を `POST /api/hubspot/webhooks` で受け、関連する求人 (0-420) の `tantou_consultant` とアポ (0-421) の `dandangkonsarutanto` を書く (`src/hubspot/consultant_webhook.rs`)。HubSpot の読み書きは共通の鍵 `HUBSPOT_ACCESS_TOKEN` (背景の優先度で関所を通る)。
