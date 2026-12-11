@@ -425,6 +425,7 @@ async fn main() {
     rust_dashboard::crm::talk_review::spawn_worker(state.clone());
     // アポの自動判定 (APO_JUDGE_ENABLED=1 のときだけ。ADR-035)
     rust_dashboard::crm::apo_judge::spawn_worker(state.clone());
+    rust_dashboard::sheet_sync::spawn_worker(state.clone());
     // 応募の日付を管理用カレンダーに載せる (APPLICANT_CALENDAR_ENABLED=1 のときだけ。ADR-037)
     rust_dashboard::crm::applicant_calendar::spawn_worker(state.clone());
     // 商談後メモの自動投稿 (GAS から移したもの。DEAL_NOTE_ENABLED=1 のときだけ。既定は読むだけ)
