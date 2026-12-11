@@ -12,12 +12,13 @@ const TRI: { v: Tri; label: string }[] = [{ v: 'has', label: 'あり' }, { v: 'n
 /** 業種の選択: '' = すべて、'__none__' = 業種なし、それ以外 = その文字 */
 const NO_INDUSTRY = '__none__';
 
-export function segmentsPath(name: Tri, job: Tri, industry: string, fresh: boolean): string {
+export function segmentsPath(name: Tri, job: Tri, industry: string, fresh: boolean, source = ''): string {
   const p = new URLSearchParams();
   p.set('name', name);
   p.set('job', job);
   if (industry === NO_INDUSTRY) p.set('industry_none', '1');
   else if (industry !== '') p.set('industry', industry);
+  if (source !== '') p.set('source', source);
   if (fresh) p.set('fresh', '1');
   return `/api/crm/call-queue/list-segments?${p.toString()}`;
 }
@@ -34,6 +35,7 @@ export function ListSegmentsPanel() {
   const [name, setName] = useState<Tri>('has');
   const [job, setJob] = useState<Tri>('any');
   const [industry, setIndustry] = useState('');
+  const [source, setSource] = useState('');
   const [pipe, setPipe] = useState(0);
   const [load, setLoad] = useState<Load>({ phase: 'loading', read: 0, expected: 0 });
   const [nonce, setNonce] = useState(0);
@@ -42,7 +44,7 @@ export function ListSegmentsPanel() {
     const ctl = new AbortController();
     let timer: number | undefined;
     const run = async (useFresh: boolean) => {
-      const r = await apiGet<ListSegmentsResponse>(segmentsPath(name, job, industry, useFresh), { signal: ctl.signal, timeoutMs: 35_000 });
+      const r = await apiGet<ListSegmentsResponse>(segmentsPath(name, job, industry, useFresh, source), { signal: ctl.signal, timeoutMs: 35_000 });
       if (ctl.signal.aborted) return;
       if (!r.ok) { setLoad({ phase: 'error', message: '読み込めませんでした。少し待ってから開き直してください。' }); return; }
       if (r.data.status === 'loading') {
@@ -59,7 +61,7 @@ export function ListSegmentsPanel() {
     fresh.current = false;
     void run(useFresh);
     return () => { ctl.abort(); if (timer !== undefined) window.clearTimeout(timer); };
-  }, [name, job, industry, nonce]);
+  }, [name, job, industry, source, nonce]);
 
   const refresh = useCallback(() => { fresh.current = true; setNonce(n => n + 1); }, []);
   const data = load.phase === 'done' ? load.data : null;
@@ -73,6 +75,11 @@ export function ListSegmentsPanel() {
         {data?.industries.map(i => <option key={i.value === '' ? NO_INDUSTRY : i.value} value={i.value === '' ? NO_INDUSTRY : i.value}>
           {i.value === '' ? '業種なし' : i.value}（{num(i.count)}）</option>)}
         {industry !== '' && !data?.industries.some(i => (i.value === '' ? NO_INDUSTRY : i.value) === industry) && <option value={industry}>{industry === NO_INDUSTRY ? '業種なし' : industry}</option>}
+      </select></label>
+      <label className="ls-industry">取り込み <select value={source} onChange={e => { setSource(e.target.value); }}>
+        <option value="">すべて</option>
+        {data?.sources.map(x => <option key={x.value} value={x.value}>{x.label}（{num(x.count)}）</option>)}
+        {source !== '' && !data?.sources.some(x => x.value === source) && <option value={source}>{source}</option>}
       </select></label>
       <button type="button" className="ls-refresh" onClick={refresh} disabled={load.phase !== 'done' || data?.refreshing === true}>最新にする</button>
     </div>
