@@ -7,8 +7,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { JobCopyScreen } from './JobCopyScreen';
 
 vi.mock('../../components/EChart', () => ({ EChart: () => <div>グラフ</div> }));
-beforeEach(() => { window.history.replaceState(null, '', '/app/job-copy?demo=1'); });
-afterEach(() => { cleanup(); });
+// 操作デモの出来事は 9 月の固定の日付。推移は今日から 12 週前までを出すので、今日の日付を固定する
+// （固定しないと 2026-12-14 以降は出来事が表から外れる）。
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2026-12-01T12:00:00+09:00'));
+  window.history.replaceState(null, '', '/app/job-copy?demo=1');
+});
+afterEach(() => { cleanup(); vi.useRealTimers(); });
 function query(selector: string): HTMLElement {
   const element = document.querySelector<HTMLElement>(selector);
   if (!element) throw new Error(`${selector} が見つかりません`);
