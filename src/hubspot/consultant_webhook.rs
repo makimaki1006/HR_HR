@@ -14,7 +14,7 @@
 //! - 重複イベントの除外と取引ごとのまとめはプロセス内のメモリ (単一インスタンス前提)
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -506,7 +506,7 @@ async fn patch_one(
     }
 }
 
-fn upstream_status(e: &HubSpotError) -> u16 {
+pub(crate) fn upstream_status(e: &HubSpotError) -> u16 {
     match e {
         HubSpotError::Auth { status } | HubSpotError::Upstream { status } => *status,
         HubSpotError::NotFound => 404,
@@ -690,11 +690,81 @@ impl DealRuns {
     }
 }
 
+/// 取引ごとの処理を背景で回す役。webhook と定期の読み取り (`consultant_poll`) で共有し、
+/// 同じ取引の処理が同時に 2 本走らないようにする (処理中に来た分は終わってから 1 回だけやり直す)
+#[derive(Default)]
+pub(crate) struct DealRunner {
+    runs: Mutex<DealRuns>,
+}
+
+impl DealRunner {
+    /// プロセスで 1 つ (単一インスタンス前提)
+    pub(crate) fn global() -> Arc<DealRunner> {
+        static RUNNER: OnceLock<Arc<DealRunner>> = OnceLock::new();
+        RUNNER.get_or_init(Arc::default).clone()
+    }
+
+    /// 背景で 1 取引を処理する。`source` はログ用 (`webhook` / `poll`)
+    pub(crate) fn spawn(
+        self: &Arc<Self>,
+        client: HubSpotClient,
+        deal_id: String,
+        source: &'static str,
+    ) {
+        if !self
+            .runs
+            .lock()
+            .map(|mut r| r.start(&deal_id))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let runner = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let started = Instant::now();
+                match sync_deal(&client, &deal_id).await {
+                    Ok(s) => tracing::info!(
+                        source,
+                        deal_id = deal_id.as_str(),
+                        listings_found = s.listings_found,
+                        listings_written = s.listings_written,
+                        listings_failed = s.listings_failed,
+                        appointments_found = s.appointments_found,
+                        appointments_written = s.appointments_written,
+                        appointments_unchanged = s.appointments_unchanged,
+                        appointments_ambiguous = s.appointments_ambiguous,
+                        appointments_failed = s.appointments_failed,
+                        appointments_skipped_no_name = s.appointments_skipped_no_name,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "HubSpot 担当コンサル: 求人・アポへ写しました"
+                    ),
+                    Err(e) => tracing::warn!(
+                        source,
+                        deal_id = deal_id.as_str(),
+                        error_kind = e.error_kind(),
+                        status = upstream_status(&e),
+                        "HubSpot 担当コンサル: 写せませんでした (夜間の突き合わせに任せます)"
+                    ),
+                }
+                let again = runner
+                    .runs
+                    .lock()
+                    .map(|mut r| r.finish(&deal_id))
+                    .unwrap_or(false);
+                if !again {
+                    break;
+                }
+            }
+        });
+    }
+}
+
 pub struct WebhookContext {
     cfg: Option<WebhookConfig>,
     client: Option<Arc<HubSpotClient>>,
     seen: Mutex<SeenEvents>,
-    runs: Mutex<DealRuns>,
+    runner: Arc<DealRunner>,
 }
 
 impl WebhookContext {
@@ -703,56 +773,9 @@ impl WebhookContext {
             cfg,
             client,
             seen: Mutex::default(),
-            runs: Mutex::default(),
+            runner: DealRunner::global(),
         }
     }
-}
-
-/// 背景で 1 取引を処理する (処理中に来たイベントの分も続けて回す)
-fn spawn_deal(ctx: Arc<WebhookContext>, client: HubSpotClient, deal_id: String) {
-    if !ctx
-        .runs
-        .lock()
-        .map(|mut r| r.start(&deal_id))
-        .unwrap_or(false)
-    {
-        return;
-    }
-    tokio::spawn(async move {
-        loop {
-            let started = Instant::now();
-            match sync_deal(&client, &deal_id).await {
-                Ok(s) => tracing::info!(
-                    deal_id = deal_id.as_str(),
-                    listings_found = s.listings_found,
-                    listings_written = s.listings_written,
-                    listings_failed = s.listings_failed,
-                    appointments_found = s.appointments_found,
-                    appointments_written = s.appointments_written,
-                    appointments_unchanged = s.appointments_unchanged,
-                    appointments_ambiguous = s.appointments_ambiguous,
-                    appointments_failed = s.appointments_failed,
-                    appointments_skipped_no_name = s.appointments_skipped_no_name,
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    "HubSpot webhook: 担当コンサルを写しました"
-                ),
-                Err(e) => tracing::warn!(
-                    deal_id = deal_id.as_str(),
-                    error_kind = e.error_kind(),
-                    status = upstream_status(&e),
-                    "HubSpot webhook: 担当コンサルを写せませんでした (夜間の突き合わせに任せます)"
-                ),
-            }
-            let again = ctx
-                .runs
-                .lock()
-                .map(|mut r| r.finish(&deal_id))
-                .unwrap_or(false);
-            if !again {
-                break;
-            }
-        }
-    });
 }
 
 fn now_ms() -> i64 {
@@ -802,7 +825,7 @@ async fn receive(
     // 人が待っていない処理なので関所では画面の操作より後ろに並ぶ
     let client = client.background();
     for deal_id in deals {
-        spawn_deal(ctx.clone(), client.clone(), deal_id);
+        ctx.runner.spawn(client.clone(), deal_id, "webhook");
     }
     StatusCode::OK.into_response()
 }

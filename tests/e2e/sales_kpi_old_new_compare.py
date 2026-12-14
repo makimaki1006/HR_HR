@@ -153,7 +153,7 @@ def collect(page: Page, url: str, shots: str | None, tag: str) -> dict[str, dict
     tabs = chip_labels(page, "#tabs [role=tab]")
     for label, regions, key in (
         ("決定者・決裁者", KETTEI_REGIONS, "kettei"),
-        ("リストの在庫", STOCK_REGIONS, "stock"),
+        ("リスト", STOCK_REGIONS, "stock"),
     ):
         if label in tabs:
             click_chip(page, "#tabs [role=tab]", label)

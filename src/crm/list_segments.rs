@@ -39,7 +39,33 @@ const PROPS: &[&str] = &[
     "tanntousya",
     "syokusyu_risuto",
     "gyoukai",
+    "hs_object_source",
+    "hs_object_source_detail_1",
 ];
+
+/// 取り込み (`hs_object_source` = IMPORT) の名前の末尾に HubSpot が付ける「 (31-40)」のような分割の印を外す
+fn import_name(source: Option<&str>, detail: Option<&str>) -> String {
+    if source != Some("IMPORT") {
+        return String::new();
+    }
+    let t = detail.unwrap_or("").trim();
+    match t.rfind(" (") {
+        Some(i)
+            if t.ends_with(')')
+                && t[i + 2..t.len() - 1]
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '-') =>
+        {
+            t[..i].trim().to_string()
+        }
+        _ => t.to_string(),
+    }
+}
+
+/// 専用 PC のスクレイピングから取り込んだ取引の取り込み名の頭
+const SCRAPE_PREFIX: &str = "新規リード_";
+/// 取り込みの絞り込みで「スクレイピングの新規リード (全部)」を表す値
+const SOURCE_SCRAPE: &str = "__scrape__";
 
 /// 従業員数の帯 (表の行の並び)
 const BANDS: &[(&str, &str)] = &[
@@ -87,6 +113,8 @@ struct Row {
     job: bool,
     /// 0 = 業種なし
     industry: u32,
+    /// 0 = 取り込みでない
+    source: u32,
 }
 
 struct Snapshot {
@@ -94,6 +122,8 @@ struct Snapshot {
     stages: Vec<String>,
     /// 先頭は "" (業種なし)
     industries: Vec<String>,
+    /// 先頭は "" (取り込みでない)
+    sources: Vec<String>,
     built_at: DateTime<Utc>,
 }
 
@@ -191,11 +221,22 @@ pub struct ListSegmentIndustry {
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
+pub struct ListSegmentSource {
+    /// 絞り込みに渡す値 (`__scrape__` = スクレイピングの新規リードの全部)
+    pub value: String,
+    pub label: String,
+    /// 2 つのパイプラインの取引のうち、この取り込みの件数 (絞り込み前)
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
 pub struct ListSegmentsResponse {
     /// `ready` / `loading` / `failed`
     pub status: String,
     pub pipelines: Vec<ListSegmentPipeline>,
     pub industries: Vec<ListSegmentIndustry>,
+    /// 取り込みの選択肢 (件数の多い順。先頭はスクレイピングの新規リードの全部)
+    pub sources: Vec<ListSegmentSource>,
     /// 集計した時点
     pub built_at: Option<String>,
     /// 裏で読み直している
@@ -236,6 +277,8 @@ struct Filters {
     job: Tri,
     /// None = 問わない。Some("") = 業種なし
     industry: Option<String>,
+    /// None = 問わない
+    source: Option<String>,
 }
 
 fn parse_filters(raw: &str) -> Result<(Filters, bool), &'static str> {
@@ -243,6 +286,7 @@ fn parse_filters(raw: &str) -> Result<(Filters, bool), &'static str> {
     let mut name = None;
     let mut job = None;
     let mut industry = None;
+    let mut source = None;
     let mut fresh = false;
     for (k, v) in url.query_pairs() {
         match k.as_ref() {
@@ -255,6 +299,14 @@ fn parse_filters(raw: &str) -> Result<(Filters, bool), &'static str> {
                 industry = Some(v.to_string());
             }
             "industry_none" if v == "1" => industry = Some(String::new()),
+            "source" => {
+                if v.chars().count() > MAX_INDUSTRY_CHARS {
+                    return Err("source");
+                }
+                if !v.is_empty() {
+                    source = Some(v.to_string());
+                }
+            }
             "fresh" => fresh = v == "1",
             _ => return Err("query"),
         }
@@ -264,6 +316,7 @@ fn parse_filters(raw: &str) -> Result<(Filters, bool), &'static str> {
             name: tri(name.as_deref(), Tri::Has).map_err(|_| "name")?,
             job: tri(job.as_deref(), Tri::Any).map_err(|_| "job")?,
             industry,
+            source,
         },
         fresh,
     ))
@@ -359,6 +412,7 @@ pub(in crate::crm) async fn get_list_segments(
             status: if refreshing { "loading" } else { "failed" }.to_string(),
             pipelines: Vec::new(),
             industries: Vec::new(),
+            sources: Vec::new(),
             built_at: None,
             refreshing,
             progress_read: progress.0,
@@ -379,6 +433,7 @@ async fn build(client: &HubSpotClient, store: &SegmentStore) -> Result<Snapshot,
     );
     let mut stages = Interner::default();
     let mut industries = Interner::with_empty();
+    let mut sources = Interner::with_empty();
     let mut rows = Vec::new();
     for (pi, list) in [a?, b?].into_iter().enumerate() {
         rows.reserve(list.len());
@@ -390,6 +445,7 @@ async fn build(client: &HubSpotClient, store: &SegmentStore) -> Result<Snapshot,
                 name: d.name,
                 job: d.job,
                 industry: industries.id(d.industry.trim()),
+                source: sources.id(&d.source),
             });
         }
     }
@@ -397,6 +453,7 @@ async fn build(client: &HubSpotClient, store: &SegmentStore) -> Result<Snapshot,
         rows,
         stages: stages.list,
         industries: industries.list,
+        sources: sources.list,
         built_at: Utc::now(),
     })
 }
@@ -407,6 +464,7 @@ struct RawDeal {
     name: bool,
     job: bool,
     industry: String,
+    source: String,
 }
 
 /// 1 つのパイプラインの取引を ID 順に読む (`hs_object_id > 前のページの最後` で、Search の 1 万件の上限を避ける)
@@ -470,6 +528,7 @@ async fn read_pipeline(
                 name: has_person_name(p("tanntousya")),
                 job: has_text(p("syokusyu_risuto")),
                 industry: p("gyoukai").unwrap_or("").to_string(),
+                source: import_name(p("hs_object_source"), p("hs_object_source_detail_1")),
             });
         }
         store.read.fetch_add(n as u64, Ordering::Relaxed);
@@ -540,9 +599,32 @@ fn tally(s: &Snapshot, defs: &[CrmPipeline], f: &Filters) -> ListSegmentsRespons
             .position(|x| x == v.trim())
             .map(|i| i as u32)
     });
+    let scrape: Vec<bool> = s
+        .sources
+        .iter()
+        .map(|v| v.starts_with(SCRAPE_PREFIX))
+        .collect();
+    // None = 問わない。Some(None) = 当たる取り込みが無い
+    let source_ok: Option<Option<Vec<bool>>> = f.source.as_ref().map(|v| {
+        if v == SOURCE_SCRAPE {
+            Some(scrape.clone())
+        } else {
+            s.sources
+                .iter()
+                .position(|x| x == v.trim())
+                .map(|i| (0..s.sources.len()).map(|j| j == i).collect())
+        }
+    });
     let mut ind_count = vec![0u32; s.industries.len()];
+    let mut src_count = vec![0u32; s.sources.len()];
     for r in &s.rows {
         ind_count[r.industry as usize] += 1;
+        src_count[r.source as usize] += 1;
+        match &source_ok {
+            Some(None) => continue,
+            Some(Some(m)) if !m[r.source as usize] => continue,
+            _ => {}
+        }
         if !ok_tri(f.name, r.name) || !ok_tri(f.job, r.job) {
             continue;
         }
@@ -578,10 +660,40 @@ fn tally(s: &Snapshot, defs: &[CrmPipeline], f: &Filters) -> ListSegmentsRespons
         })
         .collect();
     industries.sort_by(|a, b| b.count.cmp(&a.count).then(a.value.cmp(&b.value)));
+    let mut sources: Vec<ListSegmentSource> = s
+        .sources
+        .iter()
+        .zip(src_count.iter())
+        .skip(1)
+        .filter(|(_, c)| **c > 0)
+        .map(|(v, c)| ListSegmentSource {
+            value: v.clone(),
+            label: v.clone(),
+            count: *c,
+        })
+        .collect();
+    sources.sort_by(|a, b| b.count.cmp(&a.count).then(a.value.cmp(&b.value)));
+    let scraped: u32 = src_count
+        .iter()
+        .zip(&scrape)
+        .filter(|(_, sc)| **sc)
+        .map(|(c, _)| *c)
+        .sum();
+    if scraped > 0 {
+        sources.insert(
+            0,
+            ListSegmentSource {
+                value: SOURCE_SCRAPE.to_string(),
+                label: "スクレイピングの新規リード（全部）".to_string(),
+                count: scraped,
+            },
+        );
+    }
     ListSegmentsResponse {
         status: "ready".to_string(),
         pipelines: out,
         industries,
+        sources,
         built_at: Some(s.built_at.to_rfc3339_opts(SecondsFormat::Secs, true)),
         refreshing: false,
         progress_read: 0,

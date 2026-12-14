@@ -1375,6 +1375,23 @@ function NamedLine({ named, n, show }: { named: number; n: number; show: boolean
   );
 }
 
+/** 企業人数の帯ごとの件数と消化 (HubSpot を直接読む。文言は旧画面 templates/tabs/sales_kpi.html と同じ) */
+function ConsumeSection() {
+  return (
+    <>
+      <h2>企業人数の帯ごとの件数と消化</h2>
+      <p className="lead">
+        企業人数の帯ごとに、リストの件数と、そのうち<b>未済のステージに残っている件数</b>を数えています。消化は、未済のステージにいない取引の割合です。HubSpot から直接読み、1時間ごとに数え直します。上のチーム・個人の絞り込みは、この表には効きません。
+        <br />
+        <span style={faint}>
+          <b>大分</b> = パイプライン「bpo_リクロジ」、<b>リクロジ</b> = パイプライン「リクロジ受注管理_アポ前」です。「担当者名あり」は、担当者名に値が入っていて「不明」「担当者」「採用担当」を含まない取引です。「募集職種あり」は、「募集職種（リストデータ）」に値が入っている取引です。業種は「業種_大分類」の値をそのまま選べます（表記の揺れはまだ揃えていません）。
+        </span>
+      </p>
+      <ListSegmentsPanel />
+    </>
+  );
+}
+
 function StockTab({ data }: { data: SalesKpiData }) {
   const so: StockOverview = stockOverview(data.list_stock);
   const per = so.named ? 2 : 1;
@@ -1432,7 +1449,8 @@ function StockTab({ data }: { data: SalesKpiData }) {
   const cols = [...so.bands, so.allBand];
   return (
     <div id="tab-stock" role="tabpanel">
-      <h2>リストの在庫</h2>
+      <ConsumeSection />
+      <h2>リストの在庫（区分ごと）</h2>
       <p className="lead" id="lead6">
         新規営業のリストが<b>全体でどれだけあり、どれだけアクティブに回していて、どれだけ保管しているか</b>を数えたものです。<b>毎朝6:30 に取り直した数</b>（{data.generated_at} 時点）で、日中に動かしたぶんは翌朝に載ります。
         <br />
@@ -1515,7 +1533,7 @@ function StockTab({ data }: { data: SalesKpiData }) {
         </div>
       </div>
 
-      <h2>企業人数の帯ごと</h2>
+      <h2>企業人数の帯ごと（区分ごと）</h2>
       <p className="lead" id="lead7">
         上の表を、企業人数（企業全体人数）の帯に分けたものです。リストごとに1つの表で、<b>帯を横に並べて</b>見比べられるようにしています。
         <br />
@@ -1763,15 +1781,14 @@ export function SalesKpiView({ data, ui, actions, directExhausted }: SalesKpiVie
       </div>
 
       {haveKettei && ui.tab === 'kettei' ? <KetteiTab data={data} ui={ui} /> : null}
-      {tabs.some((t) => t.key === 'stock') && ui.tab === 'stock' ? <StockTab data={data} /> : null}
-      {ui.tab === 'consume' ? (
-        <div id="tab-consume" role="tabpanel">
-          <h2>リストの消化</h2>
-          <p className="lead">
-            bpo_リクロジ と リクロジ受注管理_アポ前 の取引を、企業人数の帯ごとに数え、<b>未済にいくつ残っているか（消化の割合）</b>とステージの内訳を出します。HubSpot から読み直した数で、1 時間おきに更新します。
-          </p>
-          <ListSegmentsPanel />
-        </div>
+      {ui.tab === 'stock' ? (
+        data.list_stock.lists.length ? (
+          <StockTab data={data} />
+        ) : (
+          <div id="tab-stock" role="tabpanel">
+            <ConsumeSection />
+          </div>
+        )
       ) : null}
     </div>
   );

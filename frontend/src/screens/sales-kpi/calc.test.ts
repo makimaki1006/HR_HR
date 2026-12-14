@@ -326,13 +326,13 @@ describe('決定者・決裁者', () => {
     expect(kv.grew).toBe(31);
     expect(kv.who).toBe('第1チーム');
   });
-  it('タブ: 決定者とリストの在庫があるので 3 つ (リストの消化は常に出す)', () => {
-    expect(tabsOf(D).map((t) => t.key)).toEqual(['kpi', 'kettei', 'stock', 'consume']);
+  it('タブ: 決定者とリストの在庫があるので 3 つ (リストの在庫は常に出す)', () => {
+    expect(tabsOf(D).map((t) => t.key)).toEqual(['kpi', 'kettei', 'stock']);
     const d2 = loadFixture();
     d2.kettei.rows = [];
     d2.kettei.no_owner = null;
     d2.list_stock.lists = [];
-    expect(tabsOf(d2).map((t) => t.key)).toEqual(['kpi', 'consume']);
+    expect(tabsOf(d2).map((t) => t.key)).toEqual(['kpi', 'stock']);
   });
 });
 
