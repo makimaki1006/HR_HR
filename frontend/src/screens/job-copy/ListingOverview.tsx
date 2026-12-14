@@ -23,6 +23,7 @@ import type { BillingEntry } from './timelineModel';
 import { daysBetween, todayJst } from './timelineModel';
 import { ListingTaskPanels } from './ListingTasks';
 import { ListingTrend } from './ListingTrend';
+import { competitorRows } from './competitorHistoryModel';
 import { ListingSummary } from './ListingSummary';
 import type { ListingTaskOptions } from './ListingTasks';
 import { BILLING_EVENT_MIN_PCT, MARKET_CAUTION_PCT } from './listingEventsModel';
@@ -290,7 +291,7 @@ export function ListingOverview({ job, events, billing, market, selectedId, onSe
     <section className="lo-panel" role="tabpanel" id={`lo-panel-${pane}`} aria-labelledby={`lo-tab-${pane}`}>
       {pane === 'summary' && <ListingSummary job={job} events={events} lifeline={lifeline} benchTarget={benchTarget} onOpenTrend={eventId => { if (eventId) onSelect(eventId); move('trend'); }} />}
       {pane === 'content' && contentSlot}
-      {pane === 'trend' && (events.length > 0 ? <ListingTrend lifeline={lifeline} events={events} noApplications={job.overallApplications ? null : noApplicationDatesText(job)} selectedId={selected?.id ?? null} onSelect={onSelect} detail={detail} ruleNote={<EventRules />} benchTarget={benchTarget} /> : <><h2>出来事</h2><p className="lo-note" role="status">掲載の開始や変更の記録がないため、出来事は出せません。</p></>)}
+      {pane === 'trend' && (events.length > 0 ? <ListingTrend lifeline={lifeline} events={events} noApplications={job.overallApplications ? null : noApplicationDatesText(job)} selectedId={selected?.id ?? null} onSelect={onSelect} detail={detail} ruleNote={<EventRules />} benchTarget={benchTarget} competitor={competitorRows(job)} /> : <><h2>出来事</h2><p className="lo-note" role="status">掲載の開始や変更の記録がないため、出来事は出せません。</p></>)}
       {pane === 'applicants' && <>
         <h2>応募者<small>{applicantTotal}件（同じ方の2回目以降は数えない）</small></h2>
         <ApplicantTable job={job} hearing={hearing.data} loading={hearing.loading} openKey={openKey} onToggle={setOpenKey} onShowHearing={showHearing} />

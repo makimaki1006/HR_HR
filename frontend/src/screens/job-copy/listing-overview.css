@@ -371,3 +371,9 @@ dialog.lo-drawer::backdrop { background: rgb(15 23 42 / 35%); }
 .ls-tile.ls-bad small { color: #b03a2e; }
 .ls-foot { margin: 0; font-size: 12px; color: var(--jc-muted); display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; }
 .ls-foot .jc-open { font-size: 13px; }
+.lo-competitor-upload { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; font-size: 13px; }
+.lo-competitor-upload label { display: inline-flex; align-items: center; gap: 4px; }
+.lo-upload-status { color: var(--jc-muted); }
+.lo-upload-error { color: #b3261e; font-weight: 600; }
+.lo-verdict-high { color: #1f6f43; font-weight: 600; }
+.lo-verdict-low { color: #b3261e; font-weight: 600; }
