@@ -182,8 +182,46 @@ fn form_action(html: &str) -> Option<String> {
     re.captures(html).map(|c| decode_entities(&c[1]))
 }
 
-/// 共通の認証画面でログインし、トップ画面まで進む。
-async fn login(client: &reqwest::Client, cfg: &Config) -> Result<(), FetchError> {
+/// `<input ... name="name" ... value="...">` の値（属性の順は問わない）。
+fn input_value(html: &str, name: &str) -> Option<String> {
+    let tag = regex::Regex::new(r#"(?is)<input\b[^>]*>"#).expect("input");
+    let attr = |t: &str, a: &str| {
+        regex::Regex::new(&format!(r#"(?is)\b{a}\s*=\s*["']([^"']*)["']"#))
+            .expect("attr")
+            .captures(t)
+            .map(|c| decode_entities(&c[1]))
+    };
+    let found = tag
+        .find_iter(html)
+        .map(|m| m.as_str())
+        .find(|t| attr(t, "name").as_deref() == Some(name))
+        .map(|t| attr(t, "value").unwrap_or_default());
+    found
+}
+
+/// `<select name="name">` の、値が空でない選択肢の値。
+fn select_values(html: &str, name: &str) -> Vec<String> {
+    let sel = regex::Regex::new(&format!(
+        r#"(?is)<select\b[^>]*\bname\s*=\s*["']{name}["'][^>]*>(.*?)</select>"#
+    ))
+    .expect("select");
+    let opt =
+        regex::Regex::new(r#"(?is)<option\b[^>]*\bvalue\s*=\s*["']([^"']*)["']"#).expect("option");
+    sel.captures(html)
+        .map(|c| {
+            opt.captures_iter(&c[1])
+                .map(|o| decode_entities(&o[1]))
+                .filter(|v| !v.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 共通の認証画面でログインし、トップ画面まで進む。トップ画面の (URL, HTML) を返す。
+async fn login(
+    client: &reqwest::Client,
+    cfg: &Config,
+) -> Result<(reqwest::Url, String), FetchError> {
     let r = client
         .get(cfg.login_url())
         .send()
@@ -209,7 +247,8 @@ async fn login(client: &reqwest::Client, cfg: &Config) -> Result<(), FetchError>
         .await
         .map_err(|_| FetchError::Other("ログインの通信に失敗".into()))?;
     let code = r.status().as_u16();
-    let path = r.url().path().to_string();
+    let top = r.url().clone();
+    let path = top.path().to_string();
     let body = r.text().await.unwrap_or_default();
     check_code(code).map_err(|e| match e {
         FetchError::Other(_) => FetchError::Other(format!("ログインの応答 {code}")),
@@ -230,7 +269,7 @@ async fn login(client: &reqwest::Client, cfg: &Config) -> Result<(), FetchError>
             }
         }));
     }
-    Ok(())
+    Ok((top, body))
 }
 
 async fn fetch_csv(cfg: &Config) -> Result<Vec<u8>, FetchError> {
@@ -240,13 +279,95 @@ async fn fetch_csv(cfg: &Config) -> Result<Vec<u8>, FetchError> {
         .timeout(TIMEOUT)
         .build()
         .map_err(|_| FetchError::Other("HTTP の準備に失敗".into()))?;
-    login(&client, cfg).await?;
-    download_csv(&client, cfg).await
+    let (top, html) = login(&client, cfg).await?;
+    download_csv(&client, &top, &html).await
 }
 
-/// トップ → 求人情報一覧 → 媒体別求人CSVダウンロード → CSVダウンロード。
-async fn download_csv(_client: &reqwest::Client, _cfg: &Config) -> Result<Vec<u8>, FetchError> {
-    Err(FetchError::Other("CSV の取り方がまだ無い".into()))
+async fn get_page(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+) -> Result<(reqwest::Url, String), FetchError> {
+    let r = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| FetchError::Other("画面を開けない（通信に失敗）".into()))?;
+    check_code(r.status().as_u16())?;
+    let url = r.url().clone();
+    Ok((url, r.text().await.unwrap_or_default()))
+}
+
+/// トップ → 求人情報一覧 → 媒体別求人CSVダウンロード（条件の画面）→ CSVダウンロード。
+/// 画面のボタンと同じ動き（2026-12-14 にブラウザで確かめた）:
+/// - 「媒体別求人CSVダウンロード」は `21mediumJobListCsv.jsp?a_agency_id=…&a_joblist_page=<一覧の URL>` を開くだけ
+/// - 「CSVダウンロード」は条件の画面の form1 を `a_cmd=download` にして POST する（掲載期間・状態は空 = 全件）
+async fn download_csv(
+    client: &reqwest::Client,
+    top: &reqwest::Url,
+    top_html: &str,
+) -> Result<Vec<u8>, FetchError> {
+    let changed = |what: &str| FetchError::Other(format!("{what}（画面が変わった見込み）"));
+    let href = regex::Regex::new(r#"(?is)href\s*=\s*["']([^"']*10jobList\.jsp[^"']*)["']"#)
+        .expect("href")
+        .captures(top_html)
+        .map(|c| decode_entities(&c[1]))
+        .ok_or_else(|| changed("トップ画面に求人情報一覧へのリンクが無い"))?;
+    let list = top
+        .join(&href)
+        .map_err(|_| changed("求人情報一覧の URL が読めない"))?;
+    let agency = list
+        .query_pairs()
+        .find(|(k, _)| k == "a960ClientId")
+        .map(|(_, v)| v.into_owned())
+        .ok_or_else(|| changed("求人情報一覧の URL に会社の番号が無い"))?;
+    let page = format!("10jobList.jsp?{}", list.query().unwrap_or_default());
+    let (list, _) = get_page(client, list).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut cond = list
+        .join("21mediumJobListCsv.jsp")
+        .map_err(|_| changed("条件の画面の URL が作れない"))?;
+    cond.query_pairs_mut()
+        .append_pair("a_agency_id", &agency)
+        .append_pair("a_joblist_page", &page);
+    let (cond, html) = get_page(client, cond).await?;
+    let a_page = input_value(&html, "a_joblist_page")
+        .ok_or_else(|| changed("条件の画面に一覧の戻り先が無い"))?;
+    let a_agency =
+        input_value(&html, "a_agency_id").ok_or_else(|| changed("条件の画面に会社の番号が無い"))?;
+    let media = select_values(&html, "medium_select");
+    let [medium] = media.as_slice() else {
+        return Err(changed(&format!(
+            "契約媒体を 1 つに決められない（{} 件）",
+            media.len()
+        )));
+    };
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let r = client
+        .post(
+            cond.join("21mediumJobListCsv.jsp")
+                .map_err(|_| changed("CSV の送り先が作れない"))?,
+        )
+        .form(&[
+            ("a_cmd", "download"),
+            ("a_joblist_page", a_page.as_str()),
+            ("a_agency_id", a_agency.as_str()),
+            ("medium_select", medium.as_str()),
+            ("start_date", ""),
+            ("end_date", ""),
+        ])
+        .send()
+        .await
+        .map_err(|_| FetchError::Other("CSV の通信に失敗".into()))?;
+    check_code(r.status().as_u16())?;
+    let raw = r
+        .bytes()
+        .await
+        .map_err(|_| FetchError::Other("CSV を読み切れない（通信に失敗）".into()))?
+        .to_vec();
+    if raw.is_empty() {
+        return Err(FetchError::Other("CSV が空".into()));
+    }
+    Ok(raw)
 }
 
 // ---- 「アイデム 取得」の行 ----
