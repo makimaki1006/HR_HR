@@ -40,6 +40,7 @@ mod deal_summary;
 mod drafts;
 mod hrh_copy;
 mod indeed_title;
+pub mod jobgear_patrol;
 mod listing_cache;
 pub mod listing_checks;
 mod listing_fix_hints;
@@ -2176,6 +2177,7 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
     if let (Some(service), Some(_)) = (&service, state) {
         listing_patrol::start_worker(service);
         bruru_patrol::start_worker();
+        jobgear_patrol::start_worker();
         listing_fix_hints::start_worker(service);
     }
     if let Some(service) = &service {

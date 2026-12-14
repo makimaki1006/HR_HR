@@ -423,6 +423,19 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 - ログインできない会社は「ログインで止まっている」としてエスカレーションに出す (実行の失敗にはしない)。403・429 が返ったら残りの会社は回さずに止める。
 - 手で 1 回回す: `cargo run --bin bruru_patrol_once`。
 
+### アイデム（jobギア求人管理）の毎朝の取得 (既定 OFF、2026-12-14)
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `JOBGEAR_LOGIN_ID` | 未設定 | jobギア求人管理のログイン ID (全顧客で 1 つ)。ログ・シートには出さない |
+| `JOBGEAR_PASSWORD` | 未設定 | そのパスワード。ログ・シートには出さない |
+| `JOBGEAR_BASE_URL` | 未設定 | jobギア求人管理の URL (`https://ss.` から始まるトップ)。このリポジトリは公開のため、ホストをコードに書かない |
+
+- 上の 3 つと `LISTING_PATROL_SHEET_ID`・`GOOGLE_SA_KEY_B64` がそろったときだけ動く (`src/handlers/job_copy_live/jobgear_patrol.rs`)。専用PC の Playwright (recruit-media-pipeline の a01) を移したもの。
+- 毎朝 8:00 (日本時間) を過ぎ、「アイデム 取得」のタブの取得日時が今日でなければ、ログイン (共通の認証画面) → トップ → 求人情報一覧 → 媒体別求人CSVダウンロードの条件の画面 → CSVダウンロード (全件) の順に進む。送るのはログイン・CSVダウンロードの 2 つだけで、一覧の確定・非公開・削除・CSVアップロードには触れない。
+- 読み取りと点検は `src/listing_jobgear.rs` (点検はブルルと同じ決まり。給与は CSV の給与種別・下限・上限の数値から読む)。結果を「アイデム 取得」に書き直し、「修正箇所 一覧・集計」を作り直す。
+- ログインできない・403/429 はその日はやり直さず、タブに 1 行で出す。通信・画面の一時的な失敗はタブを書き換えず 30 分後にやり直す。手で回すときは `cargo run --bin jobgear_patrol_once`。
+
 ### 取引の担当コンサルを求人・アポへ写す周回 (既定 ON、ADR-039 追記、2026-12-11)
 
 HR_HR が 1 分おきに HubSpot の取引を読み、`consultant` (コンサル担当) が変わった取引の求人 (0-420) の `tantou_consultant` とアポ (0-421) の `dandangkonsarutanto` を書く (`src/hubspot/consultant_poll.rs`。1 取引の処理は下の webhook と同じ)。共通の鍵 `HUBSPOT_ACCESS_TOKEN` があるときだけ動く (背景の優先度)。
