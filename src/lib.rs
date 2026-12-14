@@ -988,6 +988,9 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             crm::applicant_calendar::ApplicantCalendar::global(state.audit.clone()),
             crm::rbac::CrmAccess::from_env(),
         ))
+        // 商談メモの保留の録画の取引を人が選ぶ (/api/admin/deal-note/holds*)。管理者だけ。
+        // 認可は各ハンドラ (CRM と同じ + 管理者だけ)、書き込みの CSRF も各ハンドラで行う
+        .merge(deal_note::holds::router(crm::rbac::CrmAccess::from_env()))
         .merge(protected_routes)
         .merge(admin_routes)
         .merge(jobgen_routes)

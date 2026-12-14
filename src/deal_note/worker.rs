@@ -14,6 +14,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
 
+use super::holds::{self, HoldApi, HoldRow};
 use super::link::{self, Cand, LinkInput, LinkResult};
 use super::note::{self, Judged, Meta, NoteRow, Stage, M3_MODEL};
 use super::sheet::{self, a1, NoteReservation, Sheet};
@@ -135,7 +136,10 @@ struct DryRow {
 
 struct Ctx {
     cfg: Config,
-    sheet: Sheet,
+    sheet: Arc<Sheet>,
+    /// 保留の録画と人が選んだ取引 (タブ `hrhr_hold_pick`、uuid → 行)。周回の初めに読み直す
+    holds: Mutex<HashMap<String, HoldRow>>,
+    hold_api: Arc<HoldApi>,
     zoom: Zoom,
     hs: HubSpotClient,
     http: reqwest::Client,
@@ -1120,6 +1124,17 @@ impl Ctx {
             None
         };
         if let Some(st) = held {
+            if st == "hold:中" {
+                // 候補のある保留は、管理画面で人が取引を選べるようにタブに足す
+                let guests: Vec<&str> = participants
+                    .iter()
+                    .filter(|(_, e)| e.is_empty())
+                    .map(|(n, _)| n.trim())
+                    .filter(|n| !n.is_empty())
+                    .collect();
+                self.add_hold(&item, &start_jst, &topic, &guests.join("、"), &link.reason)
+                    .await;
+            }
             self.append_done(
                 uuid,
                 &link.deal_id,
@@ -1731,11 +1746,16 @@ impl Ctx {
             .map_err(|e| format!("rec_queue を読めない {e:?}"))?;
         let (mut pend, mut relinks) = (Vec::new(), Vec::new());
         let mut seen = HashSet::new();
+        let picked = self.picked_uuids().await;
         for (i, r) in rows.iter().enumerate() {
             if r[0].is_empty() || !seen.insert(&r[0]) {
                 continue;
             }
-            let st = r[5].clone();
+            let mut st = r[5].clone();
+            // 管理画面で取引を選んだ保留は、再突合と同じに扱う (done が hold:中 のままでも済みにしない)
+            if picked.contains(&r[0]) && hold_relinkable(&st) {
+                st = "relink".into();
+            }
             let at: i64 = r[6].trim().parse().unwrap_or(0);
             let pending = (st != NOTE_WRITE_REVIEW && reservations.contains_key(&r[0]))
                 || st.is_empty()
@@ -1773,6 +1793,131 @@ impl Ctx {
         Ok((pend, np, nr))
     }
 
+    // ─── 保留を人が選ぶ (タブ hrhr_hold_pick) ─────────────────────────────
+
+    /// 取引を選ばれ、まだ反映していない録画
+    async fn picked_uuids(&self) -> HashSet<String> {
+        self.holds
+            .lock()
+            .await
+            .values()
+            .filter(|h| h.waiting() && h.pick != holds::PICK_NONE)
+            .map(|h| h.uuid.clone())
+            .collect()
+    }
+
+    /// 周回の初めにタブを読み直す。「付けない」はここで反映済みにし、
+    /// 読むだけのときは取引を選ばれた録画を行列に戻す (本番は take_queue が再突合として拾う)。
+    async fn load_holds(&self) {
+        let rows = match holds::read_rows(&self.sheet).await {
+            Ok(r) => r,
+            Err(e) => {
+                // 読めなければ前の周回の分で続ける (選んだ取引の反映が次の周回に延びるだけ)
+                self.log(format!("保留の一覧を読めない: {e}")).await;
+                return;
+            }
+        };
+        let mut m = HashMap::new();
+        for mut h in rows {
+            if h.waiting() && h.pick == holds::PICK_NONE {
+                let text = "付けない (人が選んだ)";
+                if holds::mark_applied(&self.sheet, h.row, text).await.is_ok() {
+                    h.applied_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                    h.result = text.into();
+                }
+            }
+            // 本番: 前の周回で処理は済んだのに反映済みを書けなかった行は、done の状態で済みにする
+            if self.live() && h.waiting() && h.pick != holds::PICK_NONE {
+                let st = self.done_status(&h.uuid).await.unwrap_or_default();
+                if !st.is_empty() && !hold_relinkable(&st) && !holds::transient(&st) {
+                    let text = holds::result_text(&st, true, true);
+                    if holds::mark_applied(&self.sheet, h.row, &text).await.is_ok() {
+                        h.applied_at =
+                            Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                        h.result = text;
+                    }
+                }
+            }
+            if !self.live() && h.waiting() && h.pick != holds::PICK_NONE {
+                self.dry_done.lock().await.remove(&h.uuid);
+                self.dry_queue
+                    .lock()
+                    .await
+                    .entry(h.uuid.clone())
+                    .or_insert_with(|| QItem {
+                        row: 0,
+                        uuid: h.uuid.clone(),
+                        meeting_id: h.meeting_id.clone(),
+                        start_jst: h.start_jst.clone(),
+                        host_email: h.host_email.clone(),
+                        topic: h.topic.clone(),
+                        attempts: 0,
+                        status: "relink".into(),
+                        last_error: String::new(),
+                        stage1: String::new(),
+                    });
+            }
+            m.insert(h.uuid.clone(), h);
+        }
+        *self.holds.lock().await = m;
+    }
+
+    /// hold:中 にした録画をタブに足す (すでにあれば何もしない)
+    async fn add_hold(
+        &self,
+        item: &QItem,
+        start_jst: &str,
+        topic: &str,
+        guests: &str,
+        reason: &str,
+    ) {
+        if self.holds.lock().await.contains_key(&item.uuid) {
+            return;
+        }
+        let mut h = HoldRow {
+            uuid: item.uuid.clone(),
+            start_jst: start_jst.to_string(),
+            meeting_id: item.meeting_id.clone(),
+            host_email: item.host_email.clone(),
+            topic: topic.to_string(),
+            guests: guests.to_string(),
+            reason: reason.to_string(),
+            held_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            ..Default::default()
+        };
+        match holds::append_row(&self.sheet, &h).await {
+            Ok(row) => {
+                h.row = row.unwrap_or(0);
+                self.holds.lock().await.insert(h.uuid.clone(), h);
+            }
+            Err(e) => tracing::warn!("deal note: {e}"),
+        }
+    }
+
+    /// 処理を終えた録画がタブにあれば、反映した時刻と結果を書く。
+    /// 選ばれた録画は一時的な失敗以外で、選ばれていない録画は保留以外の結果になったら (自動で結び付いた等) 済みにする
+    async fn settle_hold(&self, uuid: &str, status: &str) {
+        let Some(h) = self.holds.lock().await.get(uuid).cloned() else {
+            return;
+        };
+        if !h.applied_at.is_empty() || h.row == 0 || holds::transient(status) {
+            return;
+        }
+        let picked = !h.pick.is_empty() && h.pick != holds::PICK_NONE;
+        if !picked && matches!(status, "hold:中" | "hold:低") {
+            return;
+        }
+        let text = holds::result_text(status, self.live(), picked);
+        if let Err(e) = holds::mark_applied(&self.sheet, h.row, &text).await {
+            tracing::warn!("deal note: {e}");
+            return;
+        }
+        if let Some(x) = self.holds.lock().await.get_mut(uuid) {
+            x.applied_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            x.result = text;
+        }
+    }
+
     /// 1 周。処理した件数を返す
     async fn process_once(&self, now: DateTime<Utc>, roster: &Roster) -> Result<usize, String> {
         let reservations = if self.live() {
@@ -1784,6 +1929,8 @@ impl Ctx {
         } else {
             HashMap::new()
         };
+        // done を読んだ後に読む (反映済みを書けなかった行を done の状態で直すため)
+        self.load_holds().await;
         let (items, np, nr) = self.take_queue(&reservations).await?;
         // 照会待ちは発見の周回に合わせる。直前に入った予約には送信側が書き戻す時間を置く。
         let items: Vec<QItem> = items
@@ -1815,6 +1962,16 @@ impl Ctx {
         )
         .await;
         let zmap = self.load_zmap().await;
+        // 管理画面に出す候補を、周回が結び付けに使う表とそろえる
+        self.hold_api.set_zmap(&zmap).await;
+        let picks: HashMap<String, HoldRow> = self
+            .holds
+            .lock()
+            .await
+            .values()
+            .filter(|h| h.waiting() && h.pick != holds::PICK_NONE)
+            .map(|h| (h.uuid.clone(), h.clone()))
+            .collect();
         let n = items.len();
         let (recon, work): (Vec<QItem>, Vec<QItem>) = items
             .into_iter()
@@ -1843,7 +2000,10 @@ impl Ctx {
             .map(|(item, f)| match f {
                 Ok(f) if f.kind == "社外商談" => Some((
                     link::day_of(&f.start_jst).unwrap_or_default(),
-                    Self::link_for(item, f, &zmap),
+                    match picks.get(&item.uuid) {
+                        Some(h) => holds::picked_link(&item.meeting_id, h, &zmap),
+                        None => Self::link_for(item, f, &zmap),
+                    },
                 )),
                 _ => None,
             })
@@ -1864,9 +2024,12 @@ impl Ctx {
                 })
                 .map(|(_, d)| (d.deal_id.clone(), d.day.clone()))
                 .collect();
+            // 人が選んだ録画は、同じ日・同じ取引の重なりを解く対象から外す (選んだとおりにする)
             let mut refs: Vec<(String, &mut LinkResult)> = links
                 .iter_mut()
-                .filter_map(|x| x.as_mut().map(|(day, l)| (day.clone(), l)))
+                .zip(fetched.iter())
+                .filter(|(_, (item, _))| !picks.contains_key(&item.uuid))
+                .filter_map(|(x, _)| x.as_mut().map(|(day, l)| (day.clone(), l)))
                 .collect();
             link::resolve_same_day(&mut refs, &existing);
         }
@@ -1892,6 +2055,17 @@ impl Ctx {
                         }
                         return;
                     };
+                    {
+                        let raw = out.status.clone().unwrap_or_else(|| {
+                            if out.success { "ok" } else { "extract_failed" }.into()
+                        });
+                        let st = if holds::transient(&raw) || !self.live() {
+                            raw
+                        } else {
+                            self.done_status(&uuid).await.unwrap_or(raw)
+                        };
+                        self.settle_hold(&uuid, &st).await;
+                    }
                     if self.live() {
                         if !out.settle {
                             return;
@@ -2165,8 +2339,12 @@ pub fn spawn_worker(state: Arc<AppState>) {
     else {
         return;
     };
+    let sheet = Arc::new(Sheet::new(sa, cfg.spreadsheet_id.clone()));
+    let hold_api = HoldApi::install(sheet.clone(), cfg.mode == Mode::Live);
     let ctx = Arc::new(Ctx {
-        sheet: Sheet::new(sa, cfg.spreadsheet_id.clone()),
+        sheet,
+        holds: Mutex::new(HashMap::new()),
+        hold_api,
         zoom,
         hs: hs.background(),
         http,
@@ -2198,6 +2376,8 @@ async fn run(ctx: Arc<Ctx>) {
     if !ctx.live() {
         defs = vec![(sheet::DRYRUN, sheet::DRYRUN_HEADERS.to_vec())];
     }
+    // 保留を人が選ぶタブ (HR_HR だけが使う。読むだけのときも使う)
+    defs.push((holds::TAB, holds::HEADERS.to_vec()));
     if let Err(e) = ctx.sheet.ensure(&defs).await {
         tracing::warn!(error = ?e, "deal note: 状態シートを開けない。止めます (サービスアカウントを編集者で共有しているか)");
         return;
