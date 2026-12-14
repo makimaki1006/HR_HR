@@ -39,6 +39,10 @@ pub struct SurveyRecord {
     pub high_reply: bool,
     /// 同じく印「カンタン応募」。
     pub easy_apply: bool,
+    /// 人気の印を、ページに埋め込まれたデータ (超調査の `indeed_人気の印` 列) から読めた。
+    /// PC 版の一覧は画面に人気の印が出ないので、この列がある求人だけを、スマホ版と同じく
+    /// 人気の集計に入れる (2026-12-14)。
+    pub popularity_from_page: bool,
     pub url: Option<String>,
     pub is_new: bool,
     /// 掲載日数 (Indeed SP の「N日前」「30+日前」「新着」。「新着」は 0)。読めなければ None。
@@ -69,6 +73,13 @@ pub struct SurveyRecord {
     /// 週休形態。enum 値のみ: "完全週休2日"/"週休2日"/"シフト制"/"その他"。
     pub ai_weekly_holiday_type: Option<String>,
     pub ai_overtime_hours_monthly: Option<i64>,
+}
+
+impl SurveyRecord {
+    /// 人気の集計に入れる求人: スマホ版 (画面に人気の印が出る) か、ページのデータで人気の印を読めた求人。
+    pub fn popularity_known(&self) -> bool {
+        matches!(self.source, CsvSource::IndeedSp) || self.popularity_from_page
+    }
 }
 
 // ======== CSVヘッダー検出 ========
@@ -400,6 +411,15 @@ fn parse_csv_bytes_inner(
         .map(|(i, _)| i)
         .collect();
 
+    // 2026-12-14: 超調査 (12/13 の版) が足す、ページに埋め込まれたデータの列 (`indeed_` で始まる)。
+    // 列名は Indeed の画面のクラス名と違って変わらない。無い CSV では何もしない。
+    let embedded_col = |name: &str| headers.iter().position(|h| h.trim() == name);
+    let emb_popularity = embedded_col("indeed_人気の印");
+    let emb_job_key = embedded_col("indeed_求人番号");
+    let emb_new = embedded_col("indeed_新着");
+    let emb_published = embedded_col("indeed_公開日");
+    let today_jst = (chrono::Utc::now() + chrono::Duration::hours(9)).date_naive();
+
     let mut records: Vec<SurveyRecord> = Vec::new();
     let mut skipped_metadata = 0_usize;
     let mut skipped_incomplete = 0_usize;
@@ -560,10 +580,36 @@ fn parse_csv_bytes_inner(
                 }
             }
         }
+        let embedded = |col: Option<usize>| col.and_then(|i| row.get(i)).unwrap_or("").trim();
+        // ページのデータの人気の印 (「人気」「超人気」「印なし」)。人気・超人気は画面のタグと同じく tags_raw に足す。
+        let popularity_mark = embedded(emb_popularity);
+        let popularity_from_page = matches!(popularity_mark, "人気" | "超人気" | "印なし");
+        if matches!(popularity_mark, "人気" | "超人気")
+            && !tags_raw.split(',').any(|t| t == popularity_mark)
+        {
+            if !tags_raw.is_empty() {
+                tags_raw.push(',');
+            }
+            tags_raw.push_str(popularity_mark);
+        }
         // Indeed が求人カードに付ける印。どの列に入っていても、セルが完全一致したときだけ真。
         let high_reply = row.iter().any(|c| c.trim() == "高返信率");
         let easy_apply = row.iter().any(|c| c.trim() == "カンタン応募");
-        let (posted_days, posted_plus) = parse_posted_age(row.iter());
+        let (mut posted_days, mut posted_plus) = parse_posted_age(row.iter());
+        // 画面から掲載日数が読めないときは、ページのデータの公開日から数える (取り込んだ日の日本時間で。
+        // 30 日以上は画面の「30+日前」と同じく 30 と「以上」の印)。
+        if posted_days.is_none() {
+            if let Ok(published) =
+                chrono::NaiveDate::parse_from_str(embedded(emb_published), "%Y-%m-%d")
+            {
+                let days = (today_jst - published).num_days().max(0) as u32;
+                (posted_days, posted_plus) = if days >= 30 {
+                    (Some(30), true)
+                } else {
+                    (Some(days), false)
+                };
+            }
+        }
         let url = {
             let u = get("url");
             if u.is_empty() {
@@ -574,7 +620,10 @@ fn parse_csv_bytes_inner(
         };
         let is_new = {
             let v = get("is_new");
-            v.contains("新着") || v.contains("NEW") || v.contains("new")
+            v.contains("新着")
+                || v.contains("NEW")
+                || v.contains("new")
+                || embedded(emb_new) == "はい"
         };
 
         let description = get("description");
@@ -620,7 +669,13 @@ fn parse_csv_bytes_inner(
             location_raw.hash(&mut hasher);
             salary_raw.hash(&mut hasher);
             employment_type.hash(&mut hasher);
-            if let Some(job_key) = url.as_deref().and_then(extract_indeed_job_key) {
+            // 広告のリンク (pagead/clk) は jk= を持たないので、ページのデータの求人番号を使う。
+            let page_job_key = Some(embedded(emb_job_key)).filter(|key| !key.is_empty());
+            if let Some(job_key) = url
+                .as_deref()
+                .and_then(extract_indeed_job_key)
+                .or(page_job_key)
+            {
                 job_key.hash(&mut hasher);
             }
             let row_hash = hasher.finish();
@@ -628,6 +683,7 @@ fn parse_csv_bytes_inner(
                 // 重複行は捨てるが、印は最初の行に OR で統合する。
                 records[first].high_reply |= high_reply;
                 records[first].easy_apply |= easy_apply;
+                records[first].popularity_from_page |= popularity_from_page;
                 duplicates_removed += 1;
                 continue;
             }
@@ -646,6 +702,7 @@ fn parse_csv_bytes_inner(
             tags_raw,
             high_reply,
             easy_apply,
+            popularity_from_page,
             url,
             is_new,
             posted_days,
@@ -2909,6 +2966,7 @@ mod gemini_fallback_tests {
             ai_overtime_hours_monthly: None,
             high_reply: false,
             easy_apply: false,
+            popularity_from_page: false,
         }
     }
 
