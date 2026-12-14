@@ -70,25 +70,24 @@ describe('競合の推移のデータ', () => {
 });
 
 describe('競合の推移の表', () => {
-  it('月ごとに件数・給与の中央値・自社の給与・応募を並べ、条件が違う月に印を付ける', () => {
+  it('月ごとに件数・自社の給与・基準 3 つと自社との差・応募を並べ、条件が違う月に印を付ける', () => {
     render(<CompetitorHistory job={job()} />);
     const cells = (m: string) => [...screen.getByTestId(`competitor-row-${m}`).querySelectorAll('th,td')].map(cell => cell.textContent);
-    expect(cells('2026-09')).toEqual(['2026年9月', '78件', '22.5万円（68件から）', '20.1万円', '3件', '最初の記録']);
-    expect(cells('2026-10')).toEqual(['2026年10月', '80件', '—', '—', '0件', '前の月と同じ']);
-    expect(cells('2026-11')).toEqual(['2026年11月', '86件', '23.5万円（76件から）', '22万円', '3件（途中）', '前の月と違う：地域・上位の件数']);
-    expect(screen.getByTestId('competitor-history').textContent).toContain('AirWork・リクロジの求人は本文から給与を読まないため空になります');
-    const link = screen.getByRole('link', { name: /この求人で競合調査をする/ });
+    expect(cells('2026-09')).toEqual(['2026年9月', '78件（給与 68件から）', '20.1万円', '22.5万円自社 −2.4万円（低い）', '22.8万円自社 −2.7万円（低い）', '24万円自社 −3.9万円（低い）', '3件', '最初の記録']);
+    expect(cells('2026-10')).toEqual(['2026年10月', '80件（給与 70件から）', '—', '—', '22.8万円', '24万円', '0件', '前の月と同じ']);
+    expect(cells('2026-11')).toEqual(['2026年11月', '86件（給与 76件から）', '22万円', '23.5万円自社 −1.5万円（低い）', '22.8万円自社 −0.8万円（低い）', '24万円自社 −2万円（低い）', '3件（途中）', '前の月と違う：地域・上位の件数']);
+    expect(screen.getByTestId('competitor-history').textContent).toContain('AirWork・リクロジの求人は本文から給与を読まないため空になり、差も出ません');
+    const link = screen.getByRole('link', { name: /競合調査の画面で詳しく見る/ });
     expect(link.getAttribute('href')).toBe(competitorEntryUrl(job()));
     expect(link.getAttribute('target')).toBe('_blank');
-    // 判定の言葉は出さない。
-    expect(screen.getByTestId('competitor-history').textContent).not.toMatch(/高い|低い|良い|悪い|上回|下回/);
   });
-  it('記録が無ければ 1 行だけ出す（入口は残す）', () => {
+  it('記録が無ければ 1 行と CSV の入れ口だけ出す（入口は残す）', () => {
     render(<CompetitorHistory job={job({ competitorMonthly: [] })} />);
     const card = screen.getByTestId('competitor-history');
-    expect(within(card).getByRole('status').textContent).toBe('まだ競合調査の記録はありません');
+    expect(within(card).getByText('まだ競合調査の記録はありません')).toBeTruthy();
+    expect(within(card).getByTestId('competitor-upload')).toBeTruthy();
     expect(card.querySelector('table')).toBeNull();
-    expect(within(card).getByRole('link', { name: /この求人で競合調査をする/ })).toBeTruthy();
+    expect(within(card).getByRole('link', { name: /競合調査の画面で詳しく見る/ })).toBeTruthy();
   });
   it('その月の記録は、件数・給与・よく出る言葉 5 つ・条件を出す', () => {
     render(<CompetitorMonthDetails entry={latest} />);
