@@ -30,7 +30,7 @@ login_days: number, logins: number,
  */
 active_users: number, 
 /**
- * 期間内に応募者の一覧を開いた回数 (プロセス内に残る記録だけ)
+ * 期間内に応募者の一覧を開いた回数 (同じ人・同じシートは 30 分に 1 回まで)
  */
 views: number, 
 /**
