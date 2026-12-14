@@ -26,8 +26,7 @@ export function ApplicantFormLink({ url }: { url: string | null }) {
           ? { kind: 'ok', text: 'この応募専用のリンクをコピーしました。応募者に送ってください。' }
           : { kind: 'error', text: 'コピーできませんでした。下のリンクを選んでコピーしてください。' });
       });
-    }}>フォームのリンクをコピー</button>
-    <span className="applicant-callback-note">回答は HubSpot のこの応募に入ります。</span>
+    }} title="応募者がこのリンクから回答すると、HubSpot のこの応募に入ります。">フォームのリンクをコピー</button>
     {result && <p className={`wr-status ${result.kind === 'ok' ? 'wr-saved' : 'wr-error'}`} role={result.kind === 'ok' ? 'status' : 'alert'}>{result.text}</p>}
     {result?.kind === 'error' && <input className="applicant-form-link-url" type="text" readOnly value={url} aria-label="フォームのリンク" onFocus={e => { e.currentTarget.select(); }} />}
   </div>;
