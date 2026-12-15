@@ -316,3 +316,29 @@ pub struct TalkApoResponse {
     /// 今回入った時刻の新しい順
     pub deals: Vec<TalkApoDeal>,
 }
+
+/// 時間帯・曜日・月の傾向の 1 人
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+pub struct TalkTimeseriesPerson {
+    pub id: String,
+    pub name: String,
+    pub team: Option<String>,
+}
+
+/// GET /api/crm/talk-review/timeseries?from=&to=
+/// 人 x 日 x 時間帯 の [発信数, 架電数, アポ数]。発信数・架電数は Zoom の通話ログ (発信数・架電数の列と同じ数え方)、
+/// アポ数はアポ日確定に入った時刻 (アポ数の列と同じ付け先)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+pub struct TalkTimeseriesResponse {
+    pub from: String,
+    pub to: String,
+    pub people: Vec<TalkTimeseriesPerson>,
+    /// [担当者, 日付 (JST), 時 (JST), 発信数, 架電数, アポ数]。全部 0 の時間帯は入れない
+    pub cells: Vec<(String, String, u8, u32, u32, u32)>,
+    /// 過去の日の発信を Zoom から取り込み中 (発信数・架電数がまだ入っていない)
+    pub dials_pending: bool,
+    /// Zoom から発信を読めない (未設定・失敗)
+    pub dials_unavailable: bool,
+    /// アポを数え終わっていない日 (その日のアポは入っていない)
+    pub counting_days: Vec<String>,
+}

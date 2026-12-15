@@ -32,6 +32,8 @@ pub struct LiveToday {
     pub calls_by_owner: HashMap<String, u32>,
     /// 発信の内訳 (Zoom の記録から直接数えたもの)
     pub breakdown_by_owner: HashMap<String, DialBreakdown>,
+    /// 時間帯 (JST の時) ごとの [発信数, 架電数]
+    pub hourly_by_owner: HashMap<String, Hourly>,
     pub fetched_at: String,
 }
 
@@ -61,12 +63,17 @@ pub fn owner_by_email(owners: &[CrmOwner]) -> HashMap<String, String> {
     m
 }
 
+/// 時間帯 (JST の 0〜23 時) ごとの (発信数, 架電数)
+pub type Hourly = [(u32, u32); 24];
+
 /// 人ごとの発信数と架電数
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Counts {
     pub calls: HashMap<String, u32>,
     pub connected: HashMap<String, u32>,
     pub breakdown: HashMap<String, DialBreakdown>,
+    /// 時間帯ごとの (発信数, 架電数)。発信数・架電数と同じ数え方
+    pub hourly: HashMap<String, Hourly>,
 }
 
 /// 通話ログのページから、JST の `day` の人ごとの発信数と架電数。
@@ -81,7 +88,7 @@ pub fn count_calls(
     let start = day.and_hms_opt(0, 0, 0).expect("midnight").and_utc() - ChronoDuration::hours(9);
     let end = start + ChronoDuration::days(1);
     let mut seen = std::collections::HashSet::new();
-    let mut per_user: HashMap<String, (u32, u32, DialBreakdown)> = HashMap::new();
+    let mut per_user: HashMap<String, (u32, u32, DialBreakdown, Hourly)> = HashMap::new();
     for log in logs {
         if log.direction.as_deref() != Some("outbound") {
             continue;
@@ -115,22 +122,33 @@ pub fn count_calls(
         let Some(uid) = log.user_id.as_deref().filter(|s| !s.is_empty()) else {
             continue;
         };
-        let e = per_user
-            .entry(uid.to_string())
-            .or_insert((0, 0, DialBreakdown::default()));
+        let e = per_user.entry(uid.to_string()).or_insert((
+            0,
+            0,
+            DialBreakdown::default(),
+            [(0, 0); 24],
+        ));
+        let hour = ((when - start).num_hours().clamp(0, 23)) as usize;
         e.0 += 1;
+        e.3[hour].0 += 1;
         if log.result.as_deref().filter(|s| !s.is_empty()) == Some("Auto Recorded") {
             e.1 += 1;
+            e.3[hour].1 += 1;
         }
         e.2.add(classify(log));
     }
     let mut out = Counts::default();
-    for (uid, (c, k, b)) in per_user {
+    for (uid, (c, k, b, h)) in per_user {
         if let Some(owner) = user_email.get(&uid).and_then(|e| email_owner.get(e)) {
             *out.calls.entry(owner.clone()).or_insert(0) += c;
             *out.connected.entry(owner.clone()).or_insert(0) += k;
             let e = out.breakdown.entry(owner.clone()).or_default();
             *e = e.plus(&b);
+            let hs = out.hourly.entry(owner.clone()).or_insert([(0, 0); 24]);
+            for (slot, add) in hs.iter_mut().zip(h.iter()) {
+                slot.0 += add.0;
+                slot.1 += add.1;
+            }
         }
     }
     out
@@ -198,6 +216,7 @@ async fn refresh(zoom: Arc<ZoomClient>, owner_map: HashMap<String, String>, day:
                     by_owner: counts.connected,
                     calls_by_owner: counts.calls,
                     breakdown_by_owner: counts.breakdown,
+                    hourly_by_owner: counts.hourly,
                     fetched_at: jst_text(Utc::now()),
                 }),
             ));
