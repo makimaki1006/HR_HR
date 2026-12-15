@@ -1,0 +1,883 @@
+//! 求人の自動作成 (2026-12-15、設計: `docs/architecture/jobgen-auto-draft-plan.html`)。
+//!
+//! 決定 (12-15 ユーザー): 2 段 (顧客の求人票だけで初稿 → 初回MTGを経て完全体)。完全体は初稿を土台に MTG で直す。
+//! 裏で回し、結果は既存の監査 Turso の表 `jobgen_auto_runs` に置く。モデルは MiniMax (今の求人票生成の画面は Gemini のまま)。
+//! 作るのは HRハッカー84列の本文だけ。速さは問わず、分担と再レビューで呼び出しを使ってよい。
+//!
+//! 工程: ①抜き書き (MTG を 1 万字ずつ並列) → ②事実 (8 項目、引用をコードで照合) → ③条件の言葉を整える・訴求 5 列を書く
+//! → ④再レビュー (コードの検査 + LLM の指摘、引っかかった列は 2 回まで書き直す) → ⑤保存。
+//! MiniMax は JSON の形を守らず、答える前に長く考えるので、答えは「行の形」で受け、上限を大きく取る (比較の実測、12-15)。
+//! 単一インスタンス前提 (進み具合・同時実行の枠はプロセス内)。
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use chrono::Utc;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::{Mutex, Semaphore};
+use tower_sessions::Session;
+
+use super::{fact_extract, hrhacker, mtg_digest, types as job_types};
+use crate::{audit::AuditDb, crm::pending, AppState};
+
+const BASE_URL: &str = "https://api.minimax.io/v1";
+const DEFAULT_MODEL: &str = "MiniMax-M3";
+/// MiniMax-M3 は答える前に 1 万トークン以上考えることがある。上限が小さいと考えるだけで尽きて答えが空になる (12-15 実測)。
+const MAX_TOKENS: u32 = 40_000;
+const CALL_TIMEOUT: Duration = Duration::from_secs(900);
+const CHUNK_CHARS: usize = 10_000;
+const MAX_REWRITES: usize = 2;
+/// 同時に回す件数 (MiniMax の枠を食い尽くさないように)。
+const CONCURRENT_RUNS: usize = 2;
+const POSTING_LIMIT: usize = 30_000;
+const MTG_LIMIT: usize = 200_000;
+const TITLE_LIMIT: usize = 60;
+
+const FACT_LABELS: [(&str, &str); 8] = [
+    ("salary", "給与・賃金"),
+    ("working_hours", "勤務時間・就業時間"),
+    ("holidays", "休日"),
+    ("work_location", "所在地・就業場所"),
+    ("employment_type", "雇用形態"),
+    ("insurance", "保険"),
+    ("allowances", "手当"),
+    ("required_qualifications", "必須資格・応募資格"),
+];
+
+// ───────── MiniMax ─────────
+
+struct MiniMax {
+    http: reqwest::Client,
+    key: String,
+    model: String,
+}
+
+impl MiniMax {
+    fn from_env() -> Option<Self> {
+        let key = std::env::var("MINIMAX_API_KEY").ok()?.trim().to_string();
+        if key.is_empty() {
+            return None;
+        }
+        Some(Self {
+            http: reqwest::Client::builder()
+                .timeout(CALL_TIMEOUT)
+                .build()
+                .ok()?,
+            key,
+            model: std::env::var("JOBGEN_AUTO_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into()),
+        })
+    }
+
+    /// 1 回の呼び出し。混雑・通信の失敗・空の答えは 3 回まで間を空けて試し直す。考えた部分 (<think>) は捨てる。
+    async fn chat(&self, prompt: &str) -> Result<String, String> {
+        let body = json!({"model": self.model, "temperature": 0, "max_tokens": MAX_TOKENS,
+            "messages": [{"role": "user", "content": prompt}]});
+        let mut last = String::new();
+        for attempt in 0..3u64 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_secs(10 * attempt)).await;
+            }
+            let r = match self
+                .http
+                .post(format!("{BASE_URL}/chat/completions"))
+                .bearer_auth(&self.key)
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    last = format!("通信: {}", e.without_url());
+                    continue;
+                }
+            };
+            let st = r.status().as_u16();
+            if !r.status().is_success() {
+                last = format!("http {st}");
+                if matches!(st, 429 | 500 | 502 | 503 | 504) {
+                    continue;
+                }
+                return Err(last);
+            }
+            let v: Value = match r.json().await {
+                Ok(v) => v,
+                Err(_) => {
+                    last = "応答を読めない".into();
+                    continue;
+                }
+            };
+            let content = v
+                .pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let text = strip_think(content);
+            if text.trim().is_empty() {
+                last = "答えが空".into();
+                continue;
+            }
+            return Ok(text);
+        }
+        Err(last)
+    }
+}
+
+fn strip_think(s: &str) -> String {
+    let mut out = s.to_string();
+    while let Some(a) = out.find("<think>") {
+        match out[a..].find("</think>") {
+            Some(b) => out.replace_range(a..a + b + "</think>".len(), ""),
+            None => out.truncate(a),
+        }
+    }
+    out
+}
+
+/// 「a<TAB>b<TAB>c」の行を分ける (前後の説明・コードブロックの行は捨てる)。
+fn tab_lines(text: &str, min_cols: usize) -> Vec<Vec<String>> {
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with("```"))
+        .map(|l| {
+            l.split('\t')
+                .map(|c| c.trim().to_string())
+                .collect::<Vec<_>>()
+        })
+        .filter(|cols| cols.len() >= min_cols && !cols[0].is_empty())
+        .collect()
+}
+
+// ───────── 工程 ─────────
+
+/// ① 抜き書き: MTG の記録を 1 万字ずつ (行の切れ目で) 分けて並列に抜き出し、記録にある引用だけ残す。
+async fn digest(mm: &MiniMax, mtg: &str) -> Result<mtg_digest::Digest, String> {
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    for line in mtg.lines() {
+        if !cur.is_empty() && cur.chars().count() + line.chars().count() > CHUNK_CHARS {
+            chunks.push(std::mem::take(&mut cur));
+        }
+        cur.push_str(line);
+        cur.push('\n');
+    }
+    if !cur.trim().is_empty() {
+        chunks.push(cur);
+    }
+    let topics = mtg_digest::TOPICS.join(" / ");
+    let calls = chunks.iter().map(|c| {
+        let prompt = format!(
+            "次は、採用支援の担当者と顧客企業の初回打ち合わせの記録の一部です。\n\
+この記録から、求人票を作るのに使える発言だけを抜き出してください。\n\n\
+ルール:\n\
+- 引用は記録から一字一句そのまま抜き出す。要約・言い換え・つなぎ合わせは禁止。\n\
+- 1 つの引用は記録の連続した一節にする (長くても 200 字まで)。話し手の名前は含めない。\n\
+- 顧客企業の側が言った事実・条件・希望を優先する。担当者の提案は、顧客が受け入れた発言があるときだけ入れる。\n\
+- 雑談・あいさつ・日程調整・料金の話は入れない。\n\
+- 話題は次から選ぶ: {topics}\n\
+- 多くても 15 件まで。\n\n\
+出力の形: 1 行に 1 件、「話題<TAB>引用」。前置きや説明は書かない。\n\n【打ち合わせの記録】\n{c}"
+        );
+        async move { mm.chat(&prompt).await }
+    });
+    let outs = futures::future::join_all(calls).await;
+    let ok: Vec<String> = outs
+        .iter()
+        .filter_map(|r| r.as_ref().ok().cloned())
+        .collect();
+    if ok.is_empty() {
+        let why = outs.into_iter().find_map(Result::err).unwrap_or_default();
+        return Err(format!("初回MTGの記録を読めませんでした（{why}）"));
+    }
+    let items: Vec<Value> = ok
+        .iter()
+        .flat_map(|t| tab_lines(t, 2))
+        .map(|c| json!({"topic": c[0], "quote": c[1]}))
+        .collect();
+    let d = mtg_digest::verify(mtg, &json!({ "items": items }));
+    if d.quoted == 0 {
+        return Err("初回MTGの記録から、求人に使える発言を抜き出せませんでした".into());
+    }
+    Ok(d)
+}
+
+/// ② 事実: 8 項目を「項目<TAB>値<TAB>引用」で受け、引用が原文にあるかをコードで照合する。
+async fn facts(mm: &MiniMax, source: &str) -> Result<job_types::ExtractedFacts, String> {
+    let labels = FACT_LABELS
+        .iter()
+        .map(|(k, l)| format!("- {k}: {l}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let prompt = format!(
+        "次の求人の資料から、労働条件の項目だけを抜き出してください。\n\n\
+ルール:\n\
+- 各項目について、根拠になる資料の一節を 1 か所だけ書く (一字一句そのまま、連続した一節。離れた行や箇条書きをつなげない)。\n\
+- 値は、その一節の中から一字一句そのまま写す (要約・言い換えをしない。言葉を整えるのは別の工程で行う)。\n\
+- 【初回MTGで話したこと】の段落があり、上の求人と食い違うときは、MTG で話した内容を選ぶ。\n\
+- 資料に根拠のない項目は書かない。推測・数字の追加は禁止。\n\n\
+項目:\n{labels}\n\n\
+出力の形: 1 行に 1 項目、「項目のキー<TAB>値<TAB>根拠の一節」。前置きや説明は書かない。\n\n\
+【資料】\n{}",
+        source.chars().take(40_000).collect::<String>()
+    );
+    let text = mm.chat(&prompt).await?;
+    let mut raw = serde_json::Map::new();
+    for c in tab_lines(&text, 3) {
+        if FACT_LABELS.iter().any(|(k, _)| *k == c[0]) && !raw.contains_key(&c[0]) {
+            raw.insert(c[0].clone(), json!({"value": c[1], "evidence_quote": c[2]}));
+        }
+    }
+    Ok(fact_extract::verify(source, &Value::Object(raw)))
+}
+
+/// コードの検査に足す 3 つ: 中国語・作り方の説明の漏れ・NGワード (年齢・性別など、既存の規則)。
+fn extra_issues(text: &str, ng: &super::ng_words::NgRules) -> Vec<String> {
+    let mut out = Vec::new();
+    // 日本語では使わない簡体字だけ (「将」「与」など日本語でも使う字は入れない)。
+    const ZH: &str = "岗们这还说对时间过没让给从样么为发经实现问题关见观务边";
+    let zh: String = text.chars().filter(|c| ZH.contains(*c)).collect();
+    if !zh.is_empty() {
+        out.push(format!("中国語の字: {zh}"));
+    }
+    for leak in [
+        "検証済み",
+        "記載はありません",
+        "未設定",
+        "確認できます",
+        "判断する材料",
+        "資料には",
+        "原文に",
+    ] {
+        if text.contains(leak) {
+            out.push(format!("作り方の説明: {leak}"));
+        }
+    }
+    for v in ng.detect(text) {
+        out.push(format!("NGワード: {}（{}）", v.matched, v.reason));
+    }
+    if let Some(w) = age_or_gender(text) {
+        out.push(format!("年齢・性別の条件: {w}"));
+    }
+    out
+}
+
+/// 年齢・性別の条件 (既存の NGワードの規則は「〇歳まで」などの形しか見ないため、自動作成では広く止める)。
+/// 「年齢、経験により変動」のような給与の決め方は止めない。
+fn age_or_gender(text: &str) -> Option<String> {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"[0-9０-９一二三四五六七八九十]+\s*(歳|才|代)|若い方|若手限定|年齢(上限|制限|不問ではない)|男性|女性")
+            .expect("regex")
+    });
+    re.find(text).map(|m| m.as_str().to_string())
+}
+
+/// ③-1 条件の言葉を整える: 事実の値 (会話の言葉のことがある) を求人の言葉にする。数字は値・原文にあるものだけ。
+/// 検査に落ちた値は元のまま残し、理由を返す (人が確かめる)。
+async fn tidy_facts(
+    mm: &MiniMax,
+    source: &str,
+    facts: &mut job_types::ExtractedFacts,
+    ng: &super::ng_words::NgRules,
+) -> Vec<String> {
+    let targets: Vec<(String, String)> = FACT_LABELS
+        .iter()
+        .filter_map(|(k, _)| {
+            let f = facts.get(*k)?;
+            (f.status == "verified" && !f.value.trim().is_empty())
+                .then(|| (k.to_string(), f.value.clone()))
+        })
+        .collect();
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let list = targets
+        .iter()
+        .map(|(k, v)| format!("{k}\t{}", v.replace('\n', " ")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let prompt = format!(
+        "次は求人の労働条件の項目です。会話の言葉や崩れた言い回しを、求人票にそのまま載せられる簡潔な書き言葉に直してください。\n\n\
+ルール:\n\
+- 意味・条件を変えない。数字はそのまま使い、新しい数字を足さない。\n\
+- 年齢・性別の条件や希望 (「若い方」「男性」「〇歳まで」など) は書かない。\n\
+- 書き言葉にできない項目は元のまま書く。\n\n\
+出力の形: 1 行に 1 項目、「項目のキー<TAB>直した値」。値の中の改行は「／」にする。前置きや説明は書かない。\n\n{list}"
+    );
+    let mut issues = Vec::new();
+    let Ok(text) = mm.chat(&prompt).await else {
+        issues.push("条件の言葉を整えられませんでした（元の値のまま）".into());
+        return issues;
+    };
+    for c in tab_lines(&text, 2) {
+        let Some(f) = facts.get_mut(&c[0]) else {
+            continue;
+        };
+        if f.status != "verified" {
+            continue;
+        }
+        let new = c[1].replace('／', "\n");
+        let mut why = extra_issues(&new, ng);
+        let nums = super::validate::find_unsupported_numbers(source, &new);
+        if !nums.is_empty() {
+            why.push(format!("原文に無い数字: {}", nums.join(",")));
+        }
+        if new.trim().is_empty() || !why.is_empty() {
+            issues.push(format!("{}: {}", c[0], why.join(" / ")));
+            continue;
+        }
+        f.value = new;
+    }
+    // 元の値そのものに NGワード (年齢など) があれば、写す前に外す。
+    for (k, _) in FACT_LABELS {
+        if let Some(f) = facts.get_mut(k) {
+            let bad = ng
+                .detect(&f.value)
+                .first()
+                .map(|v| v.matched.clone())
+                .or_else(|| age_or_gender(&f.value));
+            if f.status == "verified" {
+                if let Some(w) = bad {
+                    issues.push(format!("{k}: 年齢・性別などの条件のため外しました（{w}）"));
+                    f.status = "rejected".into();
+                    f.value.clear();
+                }
+            }
+        }
+    }
+    issues
+}
+
+/// ③-2 訴求 5 列を書く。`base` は完全体の段の土台 (初稿の 5 列)、`notes` は前回の問題点。
+async fn write_appeal(
+    mm: &MiniMax,
+    source: &str,
+    facts_text: &str,
+    digest_text: &str,
+    base: &BTreeMap<String, String>,
+    notes: &[String],
+) -> Result<Value, String> {
+    let mut hint = format!(
+        "書き方:\n\
+- 案件名と Indeed表示職種名は職種で書く (会社名だけにしない)。\n\
+- 仕事内容は、どんな仕事を・どんな流れで・誰と行うか、この求人ならではの魅力 (未経験からの育て方、資格取得の支援など、資料にあるもの) を書く。給与・休日・保険などの条件の列挙は別の列にあるので書かない。\n\
+- メリットは求職者にとっての良さを短く並べる。\n\n\
+【資料 (訴求の材料。事実・数字は資料にあるものだけを使う)】\n{}\n\n",
+        source.chars().take(15_000).collect::<String>()
+    );
+    if !digest_text.is_empty() && !source.contains(digest_text) {
+        hint.push_str(&format!(
+            "初回MTGで話したこと (求める人物・職場の様子・採用の背景・魅力を訴求に生かす。年齢・性別の希望は書かない):\n{digest_text}\n"
+        ));
+    }
+    if !base.is_empty() {
+        let b = base
+            .iter()
+            .map(|(k, v)| format!("{k}: {}", v.replace('\n', " ")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        hint.push_str(&format!(
+            "\n初稿 (これを土台に、MTG で分かったことを反映して直す。初稿の良い部分は残す):\n{b}\n"
+        ));
+    }
+    if !notes.is_empty() {
+        hint.push_str(&format!(
+            "\n# 前回の問題点 (必ず直すこと)\n{}\n",
+            notes.join("\n")
+        ));
+    }
+    let keys: Vec<String> = hrhacker::response_schema()["properties"]
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default();
+    let prompt = hrhacker::build_generation_prompt(facts_text, &hint).replace(
+        "- JSONのみ出力。",
+        &format!(
+            "- 年齢・性別の条件や希望を書かない。作り方の説明 (「資料には」「確認できます」など) を書かない。日本語だけで書く。\n\
+- 出力の形: 1 行に 1 項目、「キー<TAB>本文」。キーは {}。本文の改行は「／」にする。前置きや説明は書かない。",
+            keys.join(" / ")
+        ),
+    );
+    let text = mm.chat(&prompt).await?;
+    let mut raw = serde_json::Map::new();
+    for c in tab_lines(&text, 2) {
+        if keys.contains(&c[0]) {
+            raw.insert(c[0].clone(), Value::String(c[1].replace('／', "\n")));
+        }
+    }
+    Ok(Value::Object(raw))
+}
+
+/// ④-2 LLM の再レビュー: 原文と照らして根拠の無い記述・不自然な文を指摘させる (「キー<TAB>問題」)。
+async fn llm_review(
+    mm: &MiniMax,
+    source: &str,
+    generated: &BTreeMap<String, hrhacker::GeneratedField>,
+) -> HashMap<String, String> {
+    let body = generated
+        .iter()
+        .filter(|(_, g)| g.status == "generated_verified")
+        .map(|(k, g)| format!("{k}\t{}", g.value.replace('\n', "／")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if body.is_empty() {
+        return HashMap::new();
+    }
+    let prompt = format!(
+        "次の求人の文章を、元の資料と照らして点検してください。\n\n\
+指摘すること:\n\
+- 資料に根拠の無い事実・待遇・数字\n\
+- 資料と食い違う内容\n\
+- 年齢・性別の条件や希望\n\
+- 求人票として不自然な文 (会話の言葉のまま、同じことの繰り返し、作り方の説明)\n\
+- 元の資料の言い回し・案件名と違うことは問題にしない (求人として書き直すのが目的)。\n\n\
+問題のある項目だけを、1 行に 1 件「キー<TAB>問題 (短く)」で書く。問題が無ければ「なし」とだけ書く。\n\n\
+【元の資料】\n{}\n\n【点検する文章】\n{body}",
+        source.chars().take(40_000).collect::<String>()
+    );
+    let Ok(text) = mm.chat(&prompt).await else {
+        return HashMap::new();
+    };
+    tab_lines(&text, 2)
+        .into_iter()
+        .filter(|c| generated.contains_key(&c[0]))
+        .map(|c| (c[0].clone(), c[1].clone()))
+        .collect()
+}
+
+pub struct RunInput {
+    pub stage: String,
+    pub title: String,
+    pub posting: String,
+    pub mtg: String,
+    /// 完全体の段の土台 (初稿の結果)
+    pub base: Option<Value>,
+}
+
+async fn run_pipeline(
+    mm: &MiniMax,
+    input: &RunInput,
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> Result<Value, String> {
+    let t0 = Instant::now();
+    let ng =
+        super::handlers::load_ng_rules().map_err(|e| format!("NGワードの規則を読めません: {e}"))?;
+    let base_source = input
+        .base
+        .as_ref()
+        .and_then(|b| b.get("source_text"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let posting = if input.posting.trim().is_empty() {
+        base_source
+    } else {
+        input.posting.clone()
+    };
+
+    let mut digest_text = String::new();
+    let mut digest_info = Value::Null;
+    if !input.mtg.trim().is_empty() {
+        progress("初回MTGの記録から抜き書き");
+        let d = digest(mm, &input.mtg).await?;
+        digest_info = json!({"quoted": d.quoted, "dropped": d.dropped});
+        digest_text = d.text;
+    }
+    let source = [posting.trim(), digest_text.trim()]
+        .iter()
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if source.is_empty() {
+        return Err("顧客の求人票か初回MTGの記録が必要です".into());
+    }
+
+    progress("労働条件の抜き出し");
+    let mut facts = facts(mm, &source).await?;
+    progress("条件の言葉を整える");
+    let tidy_notes = tidy_facts(mm, &source, &mut facts, &ng).await;
+    let facts_text = job_types::facts_to_text(&facts);
+
+    let base_appeal: BTreeMap<String, String> = input
+        .base
+        .as_ref()
+        .and_then(|b| b.pointer("/hrhacker/generated_fields"))
+        .and_then(Value::as_object)
+        .map(|o| {
+            o.iter()
+                .filter_map(|(k, g)| {
+                    let v = g.get("value")?.as_str()?;
+                    (!v.trim().is_empty()).then(|| (k.clone(), v.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // 列ごとに、検査と再レビューを通った版を残す。残りの列だけ理由を添えて書き直す (最大 MAX_REWRITES 回)。
+    let mut accepted: BTreeMap<String, hrhacker::GeneratedField> = BTreeMap::new();
+    let mut last: BTreeMap<String, hrhacker::GeneratedField> = BTreeMap::new();
+    let mut notes: Vec<String> = Vec::new();
+    let mut review_notes: HashMap<String, String> = HashMap::new();
+    for round in 0..=MAX_REWRITES {
+        progress(if round == 0 {
+            "求人の文章を書く"
+        } else {
+            "指摘を直して書き直す"
+        });
+        let raw =
+            write_appeal(mm, &source, &facts_text, &digest_text, &base_appeal, &notes).await?;
+        let mut generated = hrhacker::validate_generated(&source, &raw, &ng);
+        for g in generated.values_mut() {
+            let more = extra_issues(&g.value, &ng);
+            if g.status == "generated_verified" && !more.is_empty() {
+                g.status = "review_required".into();
+                g.issues.extend(more);
+                g.value.clear();
+            }
+        }
+        progress("再レビュー");
+        let pending_review: BTreeMap<String, hrhacker::GeneratedField> = generated
+            .iter()
+            .filter(|(k, _)| !accepted.contains_key(*k))
+            .map(|(k, g)| (k.clone(), g.clone()))
+            .collect();
+        let found = llm_review(mm, &source, &pending_review).await;
+        for (k, why) in &found {
+            if let Some(g) = generated.get_mut(k) {
+                if g.status == "generated_verified" {
+                    g.issues.push(format!("再レビュー: {why}"));
+                }
+            }
+            review_notes.insert(k.clone(), why.clone());
+        }
+        for (k, g) in &generated {
+            if !accepted.contains_key(k) && g.status == "generated_verified" && g.issues.is_empty()
+            {
+                accepted.insert(k.clone(), g.clone());
+                review_notes.remove(k);
+            }
+        }
+        last = generated;
+        if accepted.len() == last.len() {
+            break;
+        }
+        notes = last
+            .iter()
+            .filter(|(k, _)| !accepted.contains_key(*k))
+            .flat_map(|(k, g)| g.issues.iter().map(move |i| format!("{k}: {i}")))
+            .collect();
+        if !accepted.is_empty() {
+            notes.push(format!(
+                "次の項目は今の案で確定 (書き直さなくてよい): {}",
+                accepted.keys().cloned().collect::<Vec<_>>().join(" / ")
+            ));
+        }
+    }
+    // 書き直しても通らなかった列は、空欄にして人が確かめる (それっぽい値で埋めない)。
+    let mut generated = last;
+    for (k, g) in generated.iter_mut() {
+        if let Some(ok) = accepted.get(k) {
+            *g = ok.clone();
+        } else {
+            g.status = "review_required".into();
+            g.value.clear();
+        }
+    }
+    let hr = super::handlers::hrhacker_ok_response(&source, &facts, &generated, 1);
+    Ok(json!({
+        "stage": input.stage,
+        "source_text": source,
+        "facts": facts,
+        "facts_text": facts_text,
+        "digest": digest_info,
+        "tidy_notes": tidy_notes,
+        "review_notes": review_notes,
+        "hrhacker": hr,
+        "elapsed_sec": t0.elapsed().as_secs(),
+    }))
+}
+
+// ───────── 保存 (監査 Turso の表 jobgen_auto_runs) と HTTP ─────────
+
+fn progress_map() -> &'static std::sync::Mutex<HashMap<String, String>> {
+    static P: OnceLock<std::sync::Mutex<HashMap<String, String>>> = OnceLock::new();
+    P.get_or_init(Default::default)
+}
+fn slots() -> &'static Semaphore {
+    static S: OnceLock<Semaphore> = OnceLock::new();
+    S.get_or_init(|| Semaphore::new(CONCURRENT_RUNS))
+}
+static LIST_CACHE: OnceLock<Mutex<Option<(Instant, Value)>>> = OnceLock::new();
+fn list_cache() -> &'static Mutex<Option<(Instant, Value)>> {
+    LIST_CACHE.get_or_init(Default::default)
+}
+
+fn err(status: StatusCode, msg: &str) -> Response {
+    (status, Json(json!({"status": "error", "message": msg}))).into_response()
+}
+
+async fn session_email(session: &Session) -> Option<String> {
+    session
+        .get::<String>(crate::auth::SESSION_USER_KEY)
+        .await
+        .ok()
+        .flatten()
+        .map(|e| e.to_lowercase())
+}
+
+async fn load_run(audit: &AuditDb, id: &str) -> Result<Option<HashMap<String, Value>>, String> {
+    let id = id.to_string();
+    pending::blocking(audit, move |db| {
+        db.query(
+            "SELECT id,stage,title,created_by,created_at,updated_at,status,base_run_id,error,result FROM jobgen_auto_runs WHERE id=?1",
+            &[&id],
+        )
+    })
+    .await?
+    .map(|mut rows| rows.pop())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartBody {
+    stage: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    posting_text: String,
+    #[serde(default)]
+    mtg_text: String,
+    #[serde(default)]
+    base_run_id: String,
+}
+
+/// `POST /api/jobgen/auto/runs` — 裏で作り始める。すぐ id を返す。
+pub async fn api_start(
+    State(state): State<Arc<AppState>>,
+    session: Session,
+    headers: HeaderMap,
+    Json(body): Json<StartBody>,
+) -> Response {
+    if headers
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        != Some("fetch")
+    {
+        return err(StatusCode::FORBIDDEN, "csrf_required");
+    }
+    let Some(email) = session_email(&session).await else {
+        return err(StatusCode::UNAUTHORIZED, "ログインしてください");
+    };
+    let Some(audit) = state.audit.clone() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "結果の置き場 (監査DB) が使えません",
+        );
+    };
+    let Some(mm) = MiniMax::from_env() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "MINIMAX_API_KEY が設定されていません",
+        );
+    };
+    if body.title.chars().count() > TITLE_LIMIT
+        || body.posting_text.chars().count() > POSTING_LIMIT
+        || body.mtg_text.chars().count() > MTG_LIMIT
+    {
+        return err(StatusCode::PAYLOAD_TOO_LARGE, "入力が長すぎます");
+    }
+    let mut base = None;
+    match body.stage.as_str() {
+        "first" => {
+            if body.posting_text.trim().is_empty() {
+                return err(StatusCode::BAD_REQUEST, "顧客の求人票を貼ってください");
+            }
+        }
+        "full" => {
+            if body.mtg_text.trim().is_empty() {
+                return err(StatusCode::BAD_REQUEST, "初回MTGの記録を貼ってください");
+            }
+            if !body.base_run_id.is_empty() {
+                let row = match load_run(&audit, &body.base_run_id).await {
+                    Ok(Some(r)) => r,
+                    Ok(None) => return err(StatusCode::NOT_FOUND, "土台の初稿が見つかりません"),
+                    Err(_) => return err(StatusCode::SERVICE_UNAVAILABLE, "監査DBを読めません"),
+                };
+                let result = row.get("result").and_then(Value::as_str).unwrap_or("");
+                match serde_json::from_str::<Value>(result) {
+                    Ok(v) if v.get("hrhacker").is_some() => base = Some(v),
+                    _ => return err(StatusCode::BAD_REQUEST, "土台の初稿がまだできていません"),
+                }
+            }
+        }
+        _ => return err(StatusCode::BAD_REQUEST, "stage は first か full"),
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+    let title: String = body.title.trim().chars().take(TITLE_LIMIT).collect();
+    let (rid, rstage, rtitle, remail, rnow, rbase) = (
+        id.clone(),
+        body.stage.clone(),
+        title.clone(),
+        email.clone(),
+        now.clone(),
+        body.base_run_id.clone(),
+    );
+    let inserted = pending::blocking(&audit, move |db| {
+        db.execute(
+            "INSERT INTO jobgen_auto_runs(id,stage,title,created_by,created_at,updated_at,status,base_run_id,error,result) VALUES(?1,?2,?3,?4,?5,?5,'running',?6,'','')",
+            &[&rid, &rstage, &rtitle, &remail, &rnow, &rbase],
+        )
+    })
+    .await;
+    if !matches!(inserted, Ok(Ok(()))) {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "監査DBに書けません");
+    }
+    *list_cache().lock().await = None;
+    progress_map()
+        .lock()
+        .unwrap()
+        .insert(id.clone(), "順番待ち".into());
+    let input = RunInput {
+        stage: body.stage,
+        title,
+        posting: body.posting_text,
+        mtg: body.mtg_text,
+        base,
+    };
+    let rid = id.clone();
+    tokio::spawn(async move {
+        let _permit = slots().acquire().await;
+        let pid = rid.clone();
+        let progress = move |step: &str| {
+            progress_map()
+                .lock()
+                .unwrap()
+                .insert(pid.clone(), step.to_string());
+        };
+        let outcome = run_pipeline(&mm, &input, &progress).await;
+        let (status, error, result) = match outcome {
+            Ok(v) => ("done", String::new(), v.to_string()),
+            Err(e) => {
+                tracing::warn!(target: "jobgen_auto", run = %rid, "failed: {e}");
+                ("failed", e, String::new())
+            }
+        };
+        let now = Utc::now().to_rfc3339();
+        let wid = rid.clone();
+        let saved = pending::blocking(&audit, move |db| {
+            db.execute(
+                "UPDATE jobgen_auto_runs SET status=?1,error=?2,result=?3,updated_at=?4 WHERE id=?5",
+                &[&status.to_string(), &error, &result, &now, &wid],
+            )
+        })
+        .await;
+        if !matches!(saved, Ok(Ok(()))) {
+            tracing::warn!(target: "jobgen_auto", run = %rid, "結果を監査DBに書けませんでした");
+        }
+        progress_map().lock().unwrap().remove(&rid);
+        *list_cache().lock().await = None;
+    });
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({"status": "ok", "id": id})),
+    )
+        .into_response()
+}
+
+/// `GET /api/jobgen/auto/runs` — 直近 50 件 (全員分)。結果の本文は含めない。
+pub async fn api_list(State(state): State<Arc<AppState>>) -> Response {
+    let Some(audit) = state.audit.clone() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "結果の置き場 (監査DB) が使えません",
+        );
+    };
+    let cached = list_cache().lock().await.clone();
+    let rows = match cached {
+        Some((at, v)) if at.elapsed() < Duration::from_secs(10) => v,
+        _ => {
+            let r = pending::blocking(&audit, |db| {
+                db.query(
+                    "SELECT id,stage,title,created_by,created_at,updated_at,status,base_run_id,error FROM jobgen_auto_runs ORDER BY created_at DESC LIMIT 50",
+                    &[],
+                )
+            })
+            .await;
+            let Ok(Ok(rows)) = r else {
+                return err(StatusCode::SERVICE_UNAVAILABLE, "監査DBを読めません");
+            };
+            let v = json!(rows);
+            *list_cache().lock().await = Some((Instant::now(), v.clone()));
+            v
+        }
+    };
+    let progress = progress_map().lock().unwrap().clone();
+    let runs: Vec<Value> = rows
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut r| {
+            if let Some(id) = r.get("id").and_then(Value::as_str) {
+                if let Some(p) = progress.get(id) {
+                    r["step"] = json!(p);
+                }
+            }
+            r
+        })
+        .collect();
+    Json(json!({"status": "ok", "runs": runs})).into_response()
+}
+
+/// `GET /api/jobgen/auto/runs/{id}` — 1 件の結果。
+pub async fn api_get(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    if uuid::Uuid::parse_str(&id).is_err() {
+        return err(StatusCode::BAD_REQUEST, "id が不正です");
+    }
+    let Some(audit) = state.audit.clone() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "結果の置き場 (監査DB) が使えません",
+        );
+    };
+    match load_run(&audit, &id).await {
+        Ok(Some(mut row)) => {
+            let result = row
+                .remove("result")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .unwrap_or(Value::Null);
+            let mut v = json!(row);
+            v["result"] = result;
+            if let Some(p) = progress_map().lock().unwrap().get(&id) {
+                v["step"] = json!(p);
+            }
+            Json(json!({"status": "ok", "run": v})).into_response()
+        }
+        Ok(None) => err(StatusCode::NOT_FOUND, "見つかりません"),
+        Err(_) => err(StatusCode::SERVICE_UNAVAILABLE, "監査DBを読めません"),
+    }
+}
+
+/// 起動時: 前のプロセスで作成中のまま止まった行を「止まった」にする (再起動で裏の処理は消えるため)。
+pub fn spawn_recover(state: Arc<AppState>) {
+    let Some(audit) = state.audit.clone() else {
+        return;
+    };
+    tokio::spawn(async move {
+        let now = Utc::now().to_rfc3339();
+        let _ = pending::blocking(&audit, move |db| {
+            db.execute(
+                "UPDATE jobgen_auto_runs SET status='failed',error='アプリの再起動で止まりました。もう一度作ってください。',updated_at=?1 WHERE status='running'",
+                &[&now],
+            )
+        })
+        .await;
+    });
+}

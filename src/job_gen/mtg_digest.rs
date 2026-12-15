@@ -26,7 +26,7 @@ const MIN_QUOTE_CHARS: usize = 10;
 pub const BLOCK_HEADING: &str = "【初回MTGで話したこと】";
 
 /// 抜き出す話題。見出しとして抜き書きに付ける。
-const TOPICS: [&str; 10] = [
+pub(crate) const TOPICS: [&str; 10] = [
     "仕事内容",
     "給与・手当",
     "勤務時間・休日",
@@ -105,7 +105,7 @@ pub fn as_is(mtg: &str) -> Digest {
 /// LLM の応答を記録と照合して抜き書きにする。話題の並びは [`TOPICS`] の順、同じ話題の中は記録の順。
 /// 各行の頭の話し手の名前 (「名前: 」) を除く。Zoom の文字起こしは発言ごとに名前が付くので、
 /// 行をまたぐ引用は名前をはさんで記録と一致しなくなる。照合と抜き書きはこの形で行う。
-fn strip_speakers(s: &str) -> String {
+pub(crate) fn strip_speakers(s: &str) -> String {
     s.lines()
         .map(|line| {
             let head: String = line.chars().take(31).collect();

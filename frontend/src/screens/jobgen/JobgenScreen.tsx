@@ -5,6 +5,7 @@ import { type ChangeEvent, type ReactNode, useEffect, useMemo, useState, useSync
 import type { NormalizeRequest } from '../../generated/NormalizeRequest';
 import { postJobgen, type PostFn } from './api';
 import './jobgen.css';
+import { AutoDraftPanel, type AutoResult, type AutoRun } from './AutoDraftPanel';
 import { DraftSavePanel } from './DraftSavePanel';
 import { createPipelineController, type PipelineController } from './pipeline';
 import { FailBody, StaleBar } from './parts';
@@ -18,9 +19,12 @@ import { MobileSection } from './sections/MobileSection';
 import { PersonasSection } from './sections/PersonasSection';
 import {
   canRunAll,
+  type Facts,
+  type HrhackerResult,
   initialState,
   type InputKind,
   type PipelineState,
+  resetResults,
   type StepKey,
   STEPS,
   stepView,
@@ -420,7 +424,15 @@ function ResultSection({
   );
 }
 
-export function JobgenView({ s, ctl }: { s: PipelineState; ctl: PipelineController }) {
+export function JobgenView({
+  s,
+  ctl,
+  onOpenAuto,
+}: {
+  s: PipelineState;
+  ctl: PipelineController;
+  onOpenAuto?: (run: AutoRun, result: AutoResult) => void;
+}) {
   const [elapsed, setElapsed] = useState(0);
   const busy = s.running || s.normalizing;
   useEffect(() => {
@@ -476,6 +488,7 @@ export function JobgenView({ s, ctl }: { s: PipelineState; ctl: PipelineControll
           </div>
         </header>
 
+        {onOpenAuto ? <AutoDraftPanel onOpen={onOpenAuto} /> : null}
         <InputPanel s={s} ctl={ctl} />
         <StepsPanel s={s} ctl={ctl} />
 
@@ -560,5 +573,29 @@ export function JobgenScreen({ post = postJobgen }: { post?: PostFn }) {
   const store: Store<PipelineState> = useMemo(() => createStore(initialState()), []);
   const ctl = useMemo(() => createPipelineController({ store, post }), [store, post]);
   const s = useSyncExternalStore(store.subscribe, store.get, store.get);
-  return <JobgenView s={s} ctl={ctl} />;
+  // 裏で作った結果を、この画面の事実・84列の表示に読み込む (案の保存・CSV も今のまま使える)。
+  const onOpenAuto = (run: AutoRun, result: AutoResult) => {
+    const h = result.hrhacker as HrhackerResult;
+    const review = h.review_required_fields.length > 0 || h.unsupported_numbers.length > 0;
+    store.set((prev) => {
+      const base = resetResults(prev);
+      return {
+        ...base,
+        sourceKind: 'free_text',
+        sourceText: result.source_text,
+        rawSourceText: result.source_text,
+        titleHint: run.title,
+        jobTitle: run.title,
+        jobs: [],
+        facts: result.facts as Facts,
+        factsText: result.facts_text,
+        hrhacker: h,
+        hrhackerCreatedAt: run.updated_at,
+        status: { ...base.status, extract: 'done', hrhacker: review ? 'review' : 'done' },
+        resultReady: { ...base.resultReady, extract: true, hrhacker: true },
+        statusMessage: null,
+      };
+    });
+  };
+  return <JobgenView s={s} ctl={ctl} onOpenAuto={onOpenAuto} />;
 }
