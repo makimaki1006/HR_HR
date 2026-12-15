@@ -73,10 +73,13 @@ function useTalkGet<T>(path: string | null): TalkState<T> {
     const ctl = new AbortController();
     let timer: ReturnType<typeof setTimeout> | null = null;
     const put = (state: TalkState<T>) => { setResult({ path, state }); };
+    // 一度表示できたあとの読み直し (数えている途中の取り直し) が失敗しても、表示中の数字は消さずに次の読み直しを待つ
+    let shown = false;
     const load = (n: number): void => {
       void apiGet<T>(path, { signal: ctl.signal, timeoutMs: 30_000 }).then(r => {
         if (ctl.signal.aborted) return;
         if (r.ok) {
+          shown = true;
           put({ status: 'ok', data: r.data });
           if ((countingDaysOf(r.data).length > 0 || breakdownPendingOf(r.data)) && n < TALK_RECOUNT_MAX_TRIES) {
             timer = setTimeout(() => { load(n + 1); }, TALK_RECOUNT_MS);
@@ -85,6 +88,10 @@ function useTalkGet<T>(path: string | null): TalkState<T> {
         }
         if (r.error instanceof AuthRequiredError) { redirectToLogin(); return; }
         if (r.error instanceof ApiAbortedError) return;
+        if (shown) {
+          if (n < TALK_RECOUNT_MAX_TRIES) timer = setTimeout(() => { load(n + 1); }, TALK_RECOUNT_MS);
+          return;
+        }
         const kind = errorKind(r.error);
         if (kind === 'not_configured') { put({ status: 'not_configured' }); return; }
         if (kind === 'counting' && n < TALK_COUNTING_MAX_TRIES) {

@@ -300,7 +300,7 @@ export function TalkTrendTab({ team, from, to }: { team: string; from: string; t
     <div className="talk-viz" data-testid="talk-trend">
       <p className="w8-subtle">{data.from} 〜 {data.to} の架電とアポを、週・時間帯・曜日・月の中の位置で分けています（上の期間とチームの絞り込みが効きます。週・月の中の位置は、期間を長くすると比べやすくなります）。どこに架電を寄せるとアポが取れやすいかを見るためのものです。</p>
       <Pending data={data} />
-      <Panels data={data} series={series} minBucket={500} minSlot={300} />
+      {!data.dials_pending && <Panels data={data} series={series} minBucket={500} minSlot={300} />}
       {NOTE(data)}
     </div>
   );
@@ -324,7 +324,7 @@ export function TalkPersonTrend({ ownerId, from, to, peers, show }: { ownerId: s
     <div className="talk-viz" data-testid="talk-person-trend">
       {show === 'trend' && <Pending data={data} />}
       {show === 'compare' && <TalkPeerScores ownerId={ownerId} peers={peers} from={from} to={to} />}
-      {show === 'trend' && <Panels data={data} series={series} minBucket={100} minSlot={60} />}
+      {show === 'trend' && !data.dials_pending && <Panels data={data} series={series} minBucket={100} minSlot={60} />}
       {show === 'trend' && NOTE(data)}
     </div>
   );
