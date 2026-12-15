@@ -21,6 +21,7 @@
 //! (ユニットテスト可能)、ライブ HTTP は [`crate::media_engine::gemini`] 経由のみ
 //! (HR_HR 統合でプロセス共通レートリミッタを共有)。
 
+pub mod auto;
 pub mod claim_audit;
 pub mod commute;
 pub mod contract;

@@ -846,6 +846,11 @@ pub fn build_app(state: Arc<AppState>) -> Router {
                 .layer(DefaultBodyLimit::max(JOBGEN_NORMALIZE_BODY_LIMIT_BYTES)),
         )
         .route(
+            "/api/jobgen/auto/runs",
+            get(job_gen::auto::api_list).post(job_gen::auto::api_start),
+        )
+        .route("/api/jobgen/auto/runs/{id}", get(job_gen::auto::api_get))
+        .route(
             "/api/jobgen/mtg_digest",
             post(job_gen::handlers::jobgen_mtg_digest),
         )

@@ -506,6 +506,7 @@ turso db shell salesnow "SELECT COUNT(*) FROM v2_salesnow_companies"
 
 - [CRM 画面 案内と操作マニュアル](docs/crm/manual/index.html) — BPO アポインター（取引）と一次対応（応募）向け。「この画面について」（趣旨・HubSpot との関係）と「操作マニュアル」のタブ。ファイル 1 つで開ける
 - [リクロジメディア向け求人案の計画](docs/architecture/rikurozi-draft-plan.md)
+- [`docs/architecture/jobgen-auto-draft-plan.html`](docs/architecture/jobgen-auto-draft-plan.html) — 求人の自動作成（顧客の求人票で初稿→初回MTGで完全体、MiniMax で裏で回す。Gemini との比較・決定・工程。ADR-040）
 - [`docs/job_copy/rikurozi-expression-types-2026-11-11.html`](docs/job_copy/rikurozi-expression-types-2026-11-11.html) — リクロジメディア向け求人の条件の書き方の型（給与・勤務時間・休日など。求人サイトの詳細ページ853件から）
 - [`docs/job_copy/rikurozi-column-mapping-2026-11-11.html`](docs/job_copy/rikurozi-column-mapping-2026-11-11.html) — 上の型と HRハッカーの列の対応（案。未決定の点あり、別途議論）
 - [`docs/architecture/customer-applicant-portal-plan.html`](docs/architecture/customer-applicant-portal-plan.html) — 顧客向け応募者画面の計画（シートと 1 分以内で連動・メールとパスワードのログイン・アプリの情報も社内用シート）
