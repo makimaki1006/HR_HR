@@ -406,6 +406,22 @@ fn router_full(
             get(super::talk_review::routes::get_summary),
         )
         .route(
+            "/api/crm/talk-review/list-coverage",
+            get(super::talk_review::list_coverage::get_coverage),
+        )
+        .route(
+            "/api/crm/talk-review/list-coverage/props",
+            get(super::talk_review::list_coverage::get_defs),
+        )
+        .route(
+            "/api/crm/talk-review/list-coverage/values",
+            get(super::talk_review::list_coverage::get_values),
+        )
+        .route(
+            "/api/crm/talk-review/timeseries",
+            get(super::talk_review::routes::get_timeseries),
+        )
+        .route(
             "/api/crm/talk-review/appointments",
             get(super::talk_review::routes::get_appointments),
         )

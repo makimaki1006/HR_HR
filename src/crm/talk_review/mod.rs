@@ -19,6 +19,7 @@
 //! - `summary`: 集計と印 (純粋な計算)
 //! - `transcript_backfill`: #442 より前に判定した電話の文字起こしを、Zoom の録音が消える前に HubSpot の通話へ一度だけ移す (移行。終わったら外す)
 //! - `worker`: 背景で対象の Call を見つけて判定する (`CALL_REVIEW_ENABLED=1` のときだけ)
+//! - `list_coverage`: リストの架電状況 (直近 90 日の Zoom の発信を取引に結び付け、項目で絞ったリストの消化を数える)
 //! - `routes`: `/api/crm/talk-review/*` (Google ログインした社内の人なら誰でも)
 //!
 //! **単一インスタンス前提** (他の worker と同じ)。
@@ -40,6 +41,7 @@ pub mod graph;
 pub mod hs_store;
 pub mod judge;
 pub mod lang;
+pub mod list_coverage;
 pub mod live_dials;
 /// 行・印の読み込みのメモリ計測 (`#[ignore]` のテストだけ。手順は中のコメント)
 #[cfg(test)]

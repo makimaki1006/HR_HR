@@ -1201,6 +1201,46 @@ impl HubSpotClient {
         Ok(out)
     }
 
+    /// `POST /crm/v4/associations/{from}/{to}/batch/read` を 500 件ずつ (読み取り)。関連先の ID だけを返す。
+    /// 大量の ID の関連をまとめて読むとき用 (リストの架電状況)。1 from あたりの関連の次ページは追わない。
+    pub async fn batch_association_ids(
+        &self,
+        from: &str,
+        to: &str,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<String>>, HubSpotError> {
+        check_object(from)?;
+        check_object(to)?;
+        for id in ids {
+            check_id(id)?;
+        }
+        let path = format!("/crm/v4/associations/{from}/{to}/batch/read");
+        let mut out: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for chunk in ids.chunks(500) {
+            let body = json!({
+                "inputs": chunk.iter().map(|id| json!({ "id": id })).collect::<Vec<_>>(),
+            });
+            let v = self.send(Method::POST, &path, &[], Some(&body)).await?;
+            for r in batch_results(&v, "batch association ids")? {
+                let Some(from_id) = r.pointer("/from/id").and_then(id_string) else {
+                    continue;
+                };
+                let tos = r
+                    .get("to")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|t| t.get("toObjectId").and_then(id_string))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                out.entry(from_id).or_default().extend(tos);
+            }
+        }
+        Ok(out)
+    }
+
     /// `GET /crm/v4/associations/{from}/{to}/labels` (関連ラベルの定義。読み取り)。
     /// `results[]` の `category` / `typeId` / `label` (null は無ラベル)。typeId の無い 1 件は飛ばす。
     pub async fn association_labels(
