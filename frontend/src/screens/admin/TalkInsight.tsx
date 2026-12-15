@@ -510,6 +510,8 @@ function Duration({ calls }: { calls: TalkCallsResponse }) {
 // ------------------------------------------------------------ 全員の表の上
 
 export function TalkTeamScatter({ data, onOpen }: { data: TalkSummaryResponse; onOpen: (ownerId: string) => void }) {
+  // アポを数えている途中はアポ率が低く出るので描かない (数え終わると集計の読み直しで出る)
+  if (data.counting_days.length > 0) return <p className="w8-subtle" data-testid="talk-scatter-counting">接触率とアポ率の散らばりは、アポを数え終わってから出します。</p>;
   const people = data.people.filter(p => p.owner_id !== null && (p.outbound ?? 0) >= 50 && p.contact_rate_pct !== null && p.appointment_rate_pct !== null);
   if (people.length < 3) return null;
   const teams = [...new Set(people.map(p => p.team ?? 'チームなし'))];
