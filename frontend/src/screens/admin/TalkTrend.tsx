@@ -147,7 +147,9 @@ function bestSays<K>(main: Map<K, Sum>, keys: K[], labels: string[], minDials: n
   const worst = [...rows].sort((a, b) => (pct(a.s) ?? 0) - (pct(b.s) ?? 0))[0];
   if (best === undefined || worst === undefined) return '';
   const share = Math.round((best.s.dial / total.dial) * 100);
-  return `アポ率がいちばん高い${unit}は ${best.label}（${fmtP(pct(best.s))}、平均 ${fmtP(avg)}）で、架電はその${unit}に全体の ${String(share)}% しか回っていません。いちばん低いのは ${worst.label}（${fmtP(pct(worst.s))}）。`;
+  // 「しか」は、均等に分けたときの割合より少ないときだけ付ける
+  const few = share < 100 / rows.length;
+  return `アポ率がいちばん高い${unit}は ${best.label}（${fmtP(pct(best.s))}、平均 ${fmtP(avg)}）で、架電はその${unit}に全体の ${String(share)}% ${few ? 'しか回っていません' : '回っています'}。いちばん低いのは ${worst.label}（${fmtP(pct(worst.s))}）。`;
 }
 
 function WeeklyChart({ cells, series, title }: { cells: TrendData['cells']; series: Series[]; title: string }) {
@@ -300,7 +302,7 @@ export function TalkTrendTab({ team, from, to }: { team: string; from: string; t
     <div className="talk-viz" data-testid="talk-trend">
       <p className="w8-subtle">{data.from} 〜 {data.to} の架電とアポを、週・時間帯・曜日・月の中の位置で分けています（上の期間とチームの絞り込みが効きます。週・月の中の位置は、期間を長くすると比べやすくなります）。どこに架電を寄せるとアポが取れやすいかを見るためのものです。</p>
       <Pending data={data} />
-      <Panels data={data} series={series} minBucket={500} minSlot={300} />
+      {!data.dials_pending && <Panels data={data} series={series} minBucket={500} minSlot={300} />}
       {NOTE(data)}
     </div>
   );
@@ -324,7 +326,7 @@ export function TalkPersonTrend({ ownerId, from, to, peers, show }: { ownerId: s
     <div className="talk-viz" data-testid="talk-person-trend">
       {show === 'trend' && <Pending data={data} />}
       {show === 'compare' && <TalkPeerScores ownerId={ownerId} peers={peers} from={from} to={to} />}
-      {show === 'trend' && <Panels data={data} series={series} minBucket={100} minSlot={60} />}
+      {show === 'trend' && !data.dials_pending && <Panels data={data} series={series} minBucket={100} minSlot={60} />}
       {show === 'trend' && NOTE(data)}
     </div>
   );

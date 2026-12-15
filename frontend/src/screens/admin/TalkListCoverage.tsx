@@ -196,7 +196,7 @@ export function TalkListCoverage() {
       {err !== '' && <p className="w8-alert w8-alert-red">{err}</p>}
       {cov === null && err === '' && <p className="w8-subtle">数えています…</p>}
       {cov?.status === 'loading' && (cov.progress_step === 'calls'
-        ? <p className="w8-subtle" role="status">直近 90 日の発信を HubSpot から読んでいます（{fmtN(cov.progress_done)} / {fmtN(cov.progress_total)} 日）。初めて開いたときだけ時間がかかります（10〜20 分）。</p>
+        ? <p className="w8-subtle" role="status">直近 90 日の発信を HubSpot から読んでいます（{fmtN(cov.progress_done)} / {fmtN(cov.progress_total)} 日）。サーバーの再起動のあと初めて開いたときだけ時間がかかります（40 分ほど）。</p>
         : <p className="w8-subtle" role="status">条件に合う取引を読んでいます（{fmtN(cov.progress_done)} / {fmtN(cov.progress_total)} 件）。初めての条件だけ時間がかかります（1万件で約1分）。</p>)}
       {cov?.status === 'ready' && <Result cov={cov} />}
     </div>
