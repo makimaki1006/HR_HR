@@ -25,9 +25,9 @@ describe('顧客資料と確認画面', () => {
     const result = await buildNormalizeRequest({ kind: 'csv', file: new File([bytes], 'customer.csv'), freeText: '', url: '', pasteText: '' });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.body.text).toContain('配送スタッフ');
-    expect(result.body.text).toContain('月給300,000円');
-    expect(result.body.text).not.toContain('�');
+    expect(result.body?.text).toContain('配送スタッフ');
+    expect(result.body?.text).toContain('月給300,000円');
+    expect(result.body?.text).not.toContain('�');
   });
 
   it('84列CSVは応答のキー順や不足列に左右されず、正本の順序で空欄を出す', () => {
