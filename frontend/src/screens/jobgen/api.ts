@@ -17,6 +17,8 @@ import type { AnalyzeResponse } from '../../generated/AnalyzeResponse';
 import type { CopyRequest } from '../../generated/CopyRequest';
 import type { CopyResponse } from '../../generated/CopyResponse';
 import type { ExtractRequest } from '../../generated/ExtractRequest';
+import type { MtgDigestRequest } from '../../generated/MtgDigestRequest';
+import type { MtgDigestResponse } from '../../generated/MtgDigestResponse';
 import type { ExtractResponse } from '../../generated/ExtractResponse';
 import type { HrhackerRequest } from '../../generated/HrhackerRequest';
 import type { HrhackerResponse } from '../../generated/HrhackerResponse';
@@ -34,6 +36,7 @@ import type { PersonasResponse } from '../../generated/PersonasResponse';
 /** 画面が呼ぶ API と要求/応答の対応。キーがパス。 */
 export interface JobgenEndpoints {
   '/api/jobgen/normalize': { req: NormalizeRequest; res: NormalizeResponse };
+  '/api/jobgen/mtg_digest': { req: MtgDigestRequest; res: MtgDigestResponse };
   '/api/jobgen/extract': { req: ExtractRequest; res: ExtractResponse };
   '/api/jobgen/analyze': { req: AnalyzeRequest; res: AnalyzeResponse };
   '/api/jobgen/personas': { req: PersonasRequest; res: PersonasResponse };

@@ -73,6 +73,7 @@ src/job_gen/
 | POST | 工程 | リクエスト | レスポンス (status:"ok" 時) |
 |---|---|---|---|
 | /api/jobgen/normalize | 入力 | {kind, text?, url?, data_base64?} | {jobs:[{title_hint, source_text}]} |
+| /api/jobgen/mtg_digest | 入力 (初回MTG) | {mtg_text} | {digest_text, quoted, dropped, shortened} |
 | /api/jobgen/extract | ① | {source_text} | {facts, facts_text} |
 | /api/jobgen/analyze | ② | {source_text, job_title} | {category, knowledge_used, analysis} |
 | /api/jobgen/personas | ③ | {source_text, analysis, count?(3-5)} | {personas:[...]} |
@@ -85,6 +86,18 @@ src/job_gen/
 | /api/jobgen/ng_check | 点検 | {items:[{key, text}]} (最大50,000件) | {checked, flagged, results} |
 
 エラー時は常に `{status:"error", message}` (HTTP 200)。
+
+### 4.1 初回MTGの記録を足す (2026-12-15)
+
+求人自動作成 = 顧客からもらった求人 + 初回MTGの記録 → 求人の初稿 (HRハッカー84列)。ユーザー決定 (2026-12-15):
+初回MTGの記録は人が画面に貼る、出力は HRハッカー84列、顧客の求人が無い場合もある。
+
+- 画面: 取り込み欄に「初回MTGの文字起こし・メモ（任意）」。取り込むとき、顧客の求人の後ろに `【初回MTGで話したこと】` の段落を付けて 1 つの原文にする。顧客の求人が空なら MTG の段落だけで原文にする。以降の工程・照合は変えない。
+- `/api/jobgen/mtg_digest` (`src/job_gen/mtg_digest.rs`): 4,000 字以下はそのまま使う。長い記録は LLM に求人に関わる発言を原文のまま抜き出させ、記録に一字一句ある引用だけを残す (行頭の話し手の名前を除き、空白を無視して照合。10 字未満は捨てる)。話題の順に並べ、合計 6,000 字まで。1 件も残らなければエラーにして、メモにして貼り直すよう案内する。
+- 工程①の原文の上限を 8,000 → 16,000 字に上げた (顧客の求人 + 抜き書きが切れないように)。
+- 案の保存で残す元の原文は、貼った記録そのものでなく抜き書き (長い文字起こしで HubSpot の項目の上限を超えないように)。
+- 顧客の求人と MTG の話が違うとき、どちらを採るかは決めていない (未決)。両方を原文に残す。
+- 実測 (2026-12-15、実在の初回MTG 1 件、5.1 万字、MiniMax-M3 で試行): 抜き出し 36 件のうち照合を通ったのは 28 件 (話し手の名前を除く前は 16 件)。落ちたのは言い換え・作り話・相づち。本番の Gemini での実測は本番に入れてから行う。
 
 ## 5. 認証 (二段構え)
 

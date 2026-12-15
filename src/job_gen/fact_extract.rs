@@ -40,8 +40,10 @@ const FIELD_LABELS: [(&str, &str); 8] = [
 /// 数値+単位ペアでの補完照合を許す項目(Python `fact_validation.NUMERIC_FACT_FIELDS`)。
 const NUMERIC_FACT_FIELDS: [&str; 4] = ["salary", "working_hours", "holidays", "allowances"];
 
-/// 原文長の上限(Python `source_text[:8000]` と同じ「文字数」でのカット)。
-const SOURCE_LIMIT_CHARS: usize = 8000;
+/// 原文長の上限(文字数でのカット)。
+/// 2026-12-15: 8000 → 16000。顧客の求人に初回MTGの抜き書き (最大 6000 字、`mtg_digest`) を付けても
+/// MTG の部分が切れないようにする。求人 1 件だけの原文は 8000 字に届かないことが多く、従来の結果は変わらない。
+const SOURCE_LIMIT_CHARS: usize = 16000;
 
 /// 抽出プロンプトを組み立てる(純粋)。Python `build_extract_prompt` の忠実移植。
 ///
@@ -282,7 +284,7 @@ pub fn verify_conflicts(source_text: &str, raw: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-fn normalize_text(s: &str) -> String {
+pub(crate) fn normalize_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         let mapped = match ch {
@@ -795,11 +797,11 @@ mod tests {
     }
 
     #[test]
-    fn プロンプトは8000文字で原文を切る() {
-        let long = "あ".repeat(9000);
+    fn プロンプトは16000文字で原文を切る() {
+        let long = "あ".repeat(17000);
         let p = build_extract_prompt(&long);
         let count = p.matches('あ').count();
-        assert_eq!(count, 8000);
+        assert_eq!(count, 16000);
     }
 
     #[test]
