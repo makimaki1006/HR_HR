@@ -147,7 +147,9 @@ function bestSays<K>(main: Map<K, Sum>, keys: K[], labels: string[], minDials: n
   const worst = [...rows].sort((a, b) => (pct(a.s) ?? 0) - (pct(b.s) ?? 0))[0];
   if (best === undefined || worst === undefined) return '';
   const share = Math.round((best.s.dial / total.dial) * 100);
-  return `アポ率がいちばん高い${unit}は ${best.label}（${fmtP(pct(best.s))}、平均 ${fmtP(avg)}）で、架電はその${unit}に全体の ${String(share)}% しか回っていません。いちばん低いのは ${worst.label}（${fmtP(pct(worst.s))}）。`;
+  // 「しか」は、均等に分けたときの割合より少ないときだけ付ける
+  const few = share < 100 / rows.length;
+  return `アポ率がいちばん高い${unit}は ${best.label}（${fmtP(pct(best.s))}、平均 ${fmtP(avg)}）で、架電はその${unit}に全体の ${String(share)}% ${few ? 'しか回っていません' : '回っています'}。いちばん低いのは ${worst.label}（${fmtP(pct(worst.s))}）。`;
 }
 
 function WeeklyChart({ cells, series, title }: { cells: TrendData['cells']; series: Series[]; title: string }) {
