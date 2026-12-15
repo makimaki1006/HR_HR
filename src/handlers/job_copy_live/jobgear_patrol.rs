@@ -1,4 +1,10 @@
-//! アイデム（jobギア求人管理）の求人を毎朝アプリの中で取り、巡回のシートのタブ「アイデム 取得」に書いて、「修正箇所 一覧・集計」を作り直す（2026-12-14）。
+//! アイデム（jobギア求人管理）の求人を毎朝点検し、巡回のシートのタブ「アイデム 取得」に書いて、「修正箇所 一覧・集計」を作り直す（2026-12-14）。
+//!
+//! CSV の元は 2 通り（2026-12-15）:
+//! - 専用PC が毎朝 6:00 に取った CSV を、巡回のシートの隠しタブ「アイデム 元データ」（1 行目 = 取得日時、2 行目から CSV そのもの）に写す。
+//!   このタブがあればそれを読む（Render からは媒体に 403 で弾かれたため。2026-12-14 ユーザー「専用PC でやるならそれで構わない、求人チェックに載ってないのが問題」）。
+//!   今日の分が届いていなければ、最後に届いた CSV で点検し、届いていないことを 1 行添える。
+//! - タブが無く、`JOBGEAR_*` がそろっていれば、アプリが自分で取りに行く（下の流れ）。
 //!
 //! recruit-media-pipeline の `jobgear_fetch.py`・`jobgear_parse.py`・`check.py`（a01、専用PC で Playwright）を移したもの。
 //! ブルルと同じく、GitHub Actions・専用PC・手元では回さない（2026-12-08 ユーザー）。
@@ -31,6 +37,9 @@ const FIRST_WAIT: Duration = Duration::from_secs(14 * 60);
 const TIMEOUT: Duration = Duration::from_secs(90);
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 const LOGIN_STOP: &str = "ログインで止まっている";
+const NOT_FETCHED: &str = "取得できない";
+/// 専用PC が CSV を写すタブ（recruit-media-pipeline の `scripts/listing_monitor/jobgear_to_sheet.py`）。
+pub(super) const SOURCE_TAB: &str = "アイデム 元データ";
 const HEADER: [&str; 10] = [
     "取得日時",
     "掲載社名",
@@ -55,27 +64,43 @@ fn jst_text(t: DateTime<Utc>) -> String {
 #[derive(Clone)]
 struct Config {
     sheet: String,
+    /// アプリが自分で取りに行くときだけ（専用PC のタブが無いとき）。
+    fetch: Option<FetchCfg>,
+}
+
+#[derive(Clone)]
+struct FetchCfg {
     login_id: String,
     password: String,
     base: String,
 }
 
+fn env(k: &str) -> Result<String, String> {
+    std::env::var(k)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or(format!("{k} が未設定"))
+}
+
 impl Config {
     fn from_env() -> Result<Config, String> {
-        let get = |k: &str| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .ok_or(format!("{k} が未設定"))
+        let fetch = match (env(ENV_ID), env(ENV_PASSWORD), env(ENV_BASE)) {
+            (Ok(login_id), Ok(password), Ok(base)) => Some(FetchCfg {
+                login_id,
+                password,
+                base: base.trim_end_matches('/').to_string(),
+            }),
+            _ => None,
         };
         Ok(Config {
-            sheet: get(ENV_SHEET)?,
-            login_id: get(ENV_ID)?,
-            password: get(ENV_PASSWORD)?,
-            base: get(ENV_BASE)?.trim_end_matches('/').to_string(),
+            sheet: env(ENV_SHEET)?,
+            fetch,
         })
     }
+}
+
+impl FetchCfg {
     fn login_url(&self) -> String {
         format!("{}/jobgear/jsp/input/login.jsp", self.base)
     }
@@ -101,9 +126,9 @@ pub(super) fn start_worker() {
             let due = (now.hour(), now.minute()) >= (RUN_HOUR, RUN_MINUTE);
             let today = now.format("%Y-%m-%d").to_string();
             if due {
-                match done_on(&sa, &cfg.sheet).await {
-                    Ok(Some(d)) if d == today => {}
-                    Ok(_) => match run(&sa, &cfg).await {
+                match next_job(&sa, &cfg, &today).await {
+                    Ok(None) => {}
+                    Ok(Some(job)) => match run(&sa, &cfg, job).await {
                         Ok(summary) => tracing::info!("アイデムの毎朝の取得: {summary}"),
                         Err(e) => tracing::warn!(
                             "アイデムの毎朝の取得: できなかった（{e}）。30 分後にやり直す"
@@ -123,23 +148,92 @@ pub(super) fn start_worker() {
 pub async fn run_once_from_env() -> Result<String, String> {
     let cfg = Config::from_env()?;
     let sa = GoogleSa::from_env_var(ENV_KEY).ok_or(format!("{ENV_KEY} を読めない"))?;
-    run(&sa, &cfg).await
+    let today = jst_text(Utc::now())[..10].to_string();
+    let job = match next_job(&sa, &cfg, &today).await? {
+        Some(j) => j,
+        // 手で回すときは、今日の分が済んでいてもやり直す
+        None => source_job(&sa, &cfg, &today, true)
+            .await?
+            .ok_or("専用PC のタブ「アイデム 元データ」が無く、JOBGEAR_* もそろっていない")?,
+    };
+    run(&sa, &cfg, job).await
 }
 
-/// 「アイデム 取得」の最後の取得日（2 行目の取得日時の日付）。
-async fn done_on(sa: &GoogleSa, sheet: &str) -> Result<Option<String>, String> {
-    let metas = fix::sheets_meta(sa, sheet).await?;
-    if !metas
-        .iter()
-        .any(|m| m["properties"]["title"].as_str() == Some(JOBGEAR_TAB))
-    {
-        return Ok(None);
+/// 何から点検するか。
+#[derive(Debug, PartialEq)]
+enum Job {
+    /// 専用PC が今日写した CSV（取得日時）。
+    FromPc(String),
+    /// 専用PC の CSV が今日はまだ届いていない（最後に届いた取得日時）。最後の CSV で点検し、届いていないことを添える。
+    Stale(String),
+    /// アプリが自分で取りに行く。
+    Fetch,
+}
+
+/// 今やることがあれば返す（今日の分が済んでいれば None）。
+async fn next_job(sa: &GoogleSa, cfg: &Config, today: &str) -> Result<Option<Job>, String> {
+    source_job(sa, cfg, today, false).await
+}
+
+async fn source_job(
+    sa: &GoogleSa,
+    cfg: &Config,
+    today: &str,
+    force: bool,
+) -> Result<Option<Job>, String> {
+    let metas = fix::sheets_meta(sa, &cfg.sheet).await?;
+    let has = |t: &str| {
+        metas
+            .iter()
+            .any(|m| m["properties"]["title"].as_str() == Some(t))
+    };
+    // 「アイデム 取得」の 2 行目の取得日時（一番上の行）
+    let current = if has(JOBGEAR_TAB) {
+        fix::read_range(sa, &cfg.sheet, JOBGEAR_TAB, "A2:A2")
+            .await?
+            .first()
+            .and_then(|r| r.first())
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let stamp = if has(SOURCE_TAB) {
+        let head = fix::read_range(sa, &cfg.sheet, SOURCE_TAB, "A1:B1").await?;
+        let row = head.first().cloned().unwrap_or_default();
+        Some(match row.as_slice() {
+            [k, v, ..] if k == "取得日時" => v.trim().to_string(),
+            _ => String::new(),
+        })
+    } else {
+        None
+    };
+    Ok(decide(
+        stamp.as_deref(),
+        cfg.fetch.is_some(),
+        &current,
+        today,
+        force,
+    ))
+}
+
+/// `stamp` = 専用PC のタブの取得日時（タブが無ければ None）、`current` = 「アイデム 取得」の一番上の行の取得日時。
+fn decide(
+    stamp: Option<&str>,
+    can_fetch: bool,
+    current: &str,
+    today: &str,
+    force: bool,
+) -> Option<Job> {
+    match stamp {
+        Some(s) if s.starts_with(today) => {
+            (force || current != s).then(|| Job::FromPc(s.to_string()))
+        }
+        // 届いていない日: 届いていないことを書いた行は取得日時が今日になる
+        Some(s) => (force || !current.starts_with(today)).then(|| Job::Stale(s.to_string())),
+        None if can_fetch => (force || !current.starts_with(today)).then_some(Job::Fetch),
+        None => None,
     }
-    let v = fix::read_values(sa, sheet, JOBGEAR_TAB).await?;
-    Ok(v.get(1)
-        .and_then(|r| r.first())
-        .and_then(|c| c.get(..10))
-        .map(str::to_string))
 }
 
 // ---- 取得 ----
@@ -220,7 +314,7 @@ fn select_values(html: &str, name: &str) -> Vec<String> {
 /// 共通の認証画面でログインし、トップ画面まで進む。トップ画面の (URL, HTML) を返す。
 async fn login(
     client: &reqwest::Client,
-    cfg: &Config,
+    cfg: &FetchCfg,
 ) -> Result<(reqwest::Url, String), FetchError> {
     let r = client
         .get(cfg.login_url())
@@ -272,7 +366,7 @@ async fn login(
     Ok((top, body))
 }
 
-async fn fetch_csv(cfg: &Config) -> Result<Vec<u8>, FetchError> {
+async fn fetch_csv(cfg: &FetchCfg) -> Result<Vec<u8>, FetchError> {
     let client = reqwest::Client::builder()
         .cookie_store(true)
         .user_agent(UA)
@@ -424,48 +518,110 @@ fn stop_row(observed_at: &str, state: &str, why: &str) -> Vec<String> {
     r
 }
 
-async fn run(sa: &GoogleSa, cfg: &Config) -> Result<String, String> {
-    let observed_at = jst_text(Utc::now());
-    let (rows, summary) = match fetch_csv(cfg).await {
-        Ok(raw) => {
-            let listings = parse::parse_csv(&raw)?;
-            let codes: std::collections::BTreeSet<&str> =
-                listings.iter().map(|l| l.media_code.as_str()).collect();
-            if codes.len() > 1 {
-                tracing::warn!(
-                    "アイデムの毎朝の取得: CSV に契約媒体が {} つ入っている",
-                    codes.len()
-                );
-            }
-            let live = listings.iter().filter(|l| l.state == LIVE).count();
-            let with = listings
-                .iter()
-                .filter(|l| !parse::check(l).is_empty())
-                .count();
-            let rows = build_rows(&listings, &observed_at);
-            let s = format!(
-                "求人 {} 件（掲載中 {live}・指摘のある求人 {with}）、CSV {} バイト",
-                listings.len(),
-                raw.len()
-            );
-            (rows, s)
-        }
-        // ログインできない・弾かれたときは、その日はやり直さない（シートに 1 行で出す）。
-        // それ以外（通信・画面の一時的な失敗）はシートを書き換えず、30 分後にやり直す（前の日の結果を残す）。
-        Err(e @ (FetchError::Login(_) | FetchError::Blocked(_))) => {
-            let state = if matches!(e, FetchError::Login(_)) {
-                LOGIN_STOP
-            } else {
-                "取得できない"
-            };
-            let t = e.text();
-            (
-                vec![stop_row(&observed_at, state, &t)],
-                format!("取得できない（{t}）"),
+/// CSV を読んだ結果から行と要約を作る。読めなければ理由の 1 行（取得日時は `at`）。
+fn checked(
+    parsed: Result<Vec<Listing>, String>,
+    at: &str,
+    what: &str,
+) -> (Vec<Vec<String>>, String) {
+    let listings = match parsed {
+        Ok(l) => l,
+        Err(e) => {
+            return (
+                vec![stop_row(
+                    at,
+                    NOT_FETCHED,
+                    &format!("{what}を読めない（{e}）"),
+                )],
+                format!("{what}を読めない（{e}）"),
             )
         }
-        Err(e) => return Err(e.text()),
     };
+    let codes: std::collections::BTreeSet<&str> =
+        listings.iter().map(|l| l.media_code.as_str()).collect();
+    if codes.len() > 1 {
+        tracing::warn!(
+            "アイデムの毎朝の取得: CSV に契約媒体が {} つ入っている",
+            codes.len()
+        );
+    }
+    let live = listings.iter().filter(|l| l.state == LIVE).count();
+    let with = listings
+        .iter()
+        .filter(|l| !parse::check(l).is_empty())
+        .count();
+    let rows = build_rows(&listings, at);
+    let s = format!(
+        "{what}: 求人 {} 件（掲載中 {live}・指摘のある求人 {with}）",
+        listings.len()
+    );
+    (rows, s)
+}
+
+async fn run(sa: &GoogleSa, cfg: &Config, job: Job) -> Result<String, String> {
+    let now = jst_text(Utc::now());
+    let (rows, summary) = match job {
+        Job::Fetch => {
+            let f = cfg.fetch.as_ref().ok_or("JOBGEAR_* がそろっていない")?;
+            match fetch_csv(f).await {
+                Ok(raw) => {
+                    let (rows, s) = checked(parse::parse_csv(&raw), &now, "取った CSV");
+                    (rows, format!("{s}、CSV {} バイト", raw.len()))
+                }
+                // ログインできない・弾かれたときは、その日はやり直さない（シートに 1 行で出す）。
+                // それ以外（通信・画面の一時的な失敗）はシートを書き換えず、30 分後にやり直す（前の日の結果を残す）。
+                Err(e @ (FetchError::Login(_) | FetchError::Blocked(_))) => {
+                    let state = if matches!(e, FetchError::Login(_)) {
+                        LOGIN_STOP
+                    } else {
+                        NOT_FETCHED
+                    };
+                    let t = e.text();
+                    (
+                        vec![stop_row(&now, state, &t)],
+                        format!("取得できない（{t}）"),
+                    )
+                }
+                Err(e) => return Err(e.text()),
+            }
+        }
+        Job::FromPc(at) => from_pc(sa, cfg, at, false, &now).await?,
+        Job::Stale(at) => from_pc(sa, cfg, at, true, &now).await?,
+    };
+    write_and_rebuild(sa, cfg, rows, summary).await
+}
+
+/// 専用PC が写した CSV で点検する。`stale` なら今日の分が届いていないことを一番上に添える。
+async fn from_pc(
+    sa: &GoogleSa,
+    cfg: &Config,
+    at: String,
+    stale: bool,
+    now: &str,
+) -> Result<(Vec<Vec<String>>, String), String> {
+    let csv = fix::read_range(sa, &cfg.sheet, SOURCE_TAB, "A2:ZZ").await?;
+    let (mut rows, s) = checked(parse::parse_rows(csv), &at, "専用PC の CSV");
+    if !stale {
+        return Ok((rows, s));
+    }
+    let last = if at.is_empty() { "不明" } else { at.as_str() };
+    rows.insert(
+        0,
+        stop_row(
+            now,
+            NOT_FETCHED,
+            &format!("専用PC から今日の CSV が届いていない（最後に届いたのは {last}）。下の行は最後に届いた CSV の点検。専用PC の毎朝 6:00 の取得を確かめる"),
+        ),
+    );
+    Ok((rows, format!("{s}（今日の分は届いていない）")))
+}
+
+async fn write_and_rebuild(
+    sa: &GoogleSa,
+    cfg: &Config,
+    rows: Vec<Vec<String>>,
+    summary: String,
+) -> Result<String, String> {
     let mut values: Vec<Vec<Value>> = vec![HEADER.iter().map(|h| json!(h)).collect()];
     values.extend(rows.iter().map(|r| r.iter().map(|c| json!(c)).collect()));
     let metas = fix::sheets_meta(sa, &cfg.sheet).await?;
