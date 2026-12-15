@@ -111,6 +111,8 @@ export interface NormalizeInputs {
   url: string;
   file: File | null;
   pasteText: string;
+  /** 初回MTGの文字起こし・メモ (任意)。 */
+  mtgText?: string;
 }
 
 /**
@@ -119,11 +121,22 @@ export interface NormalizeInputs {
  */
 export async function buildNormalizeRequest(
   inp: NormalizeInputs,
-): Promise<{ ok: true; body: NormalizeRequest } | { ok: false; message: string }> {
+): Promise<{ ok: true; body: NormalizeRequest | null; mtgText?: string } | { ok: false; message: string }> {
+  const mtgText = (inp.mtgText ?? '').trim();
+  const r = await buildPostingRequest(inp, mtgText !== '');
+  if (!r.ok) return r;
+  return mtgText ? { ...r, mtgText } : r;
+}
+
+/** 顧客の求人の取り込み。初回MTGの記録があれば、自由文章の求人は空でもよい (MTG だけから作る)。 */
+async function buildPostingRequest(
+  inp: NormalizeInputs,
+  hasMtg: boolean,
+): Promise<{ ok: true; body: NormalizeRequest | null } | { ok: false; message: string }> {
   const k = inp.kind;
   if (k === 'free_text') {
     const t = inp.freeText.trim();
-    if (!t) return { ok: false, message: '求人原文を入力してください。' };
+    if (!t) return hasMtg ? { ok: true, body: null } : { ok: false, message: '求人原文を入力してください。' };
     return { ok: true, body: { kind: k, text: inp.freeText } };
   }
   if (k === 'url') {
@@ -166,6 +179,7 @@ function InputPanel({ s, ctl }: { s: PipelineState; ctl: PipelineController }) {
       url: q('urlInput')?.value ?? '',
       file: fileEl?.files?.[0] ?? null,
       pasteText: q('pasteArea')?.value ?? '',
+      mtgText: q('mtgText')?.value ?? '',
     };
     void ctl.normalize(() => buildNormalizeRequest(inputs));
   };
@@ -220,6 +234,17 @@ function InputPanel({ s, ctl }: { s: PipelineState; ctl: PipelineController }) {
         >
           <label htmlFor="pasteArea">またはテキストを貼り付け</label>
           <textarea id="pasteArea" disabled={busy} placeholder="CSV／HTMLのテキストを直接貼り付けても構いません。" />
+        </div>
+      </div>
+      <div className="in-block" id="in-mtg">
+        <label htmlFor="mtgText">初回MTGの文字起こし・メモ（任意）</label>
+        <textarea
+          id="mtgText"
+          disabled={busy}
+          placeholder={'初回MTGの文字起こしやメモを貼り付けてください。\n顧客の求人に、MTGで話した条件・魅力・求める人物を加えて初稿を作ります。'}
+        />
+        <div className="hint">
+          長い文字起こしは、求人に関わる発言だけを原文のまま抜き出して使います。顧客の求人が無いときは、こちらだけでも作れます。
         </div>
       </div>
       <div style={{ marginTop: '8px' }}>

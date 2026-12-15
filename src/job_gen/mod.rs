@@ -34,6 +34,7 @@ pub mod hrhacker;
 pub mod inputs;
 pub mod journey;
 pub mod knowledge;
+pub mod mtg_digest;
 pub mod ng_words;
 pub mod publication;
 pub mod review_roles;

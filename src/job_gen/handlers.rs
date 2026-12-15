@@ -3044,6 +3044,37 @@ pub(crate) fn normalize_ok_response(jobs: &[inputs::NormalizedJob]) -> Value {
     })
 }
 
+/// `POST /api/jobgen/mtg_digest` — 初回MTGの記録から求人に関わる発言を原文のまま抜き出す。
+/// 短い記録 (メモ) はそのまま返す。長い記録は LLM で抜き出し、記録にある引用だけを残す。
+pub async fn jobgen_mtg_digest(Json(body): Json<Value>) -> Json<Value> {
+    let mtg = body_str(&body, "mtg_text");
+    if mtg.trim().is_empty() {
+        return Json(json!({"status":"error","message":"mtg_text が必要です"}));
+    }
+    if mtg.trim().chars().count() <= super::mtg_digest::SHORT_LIMIT_CHARS {
+        return Json(mtg_digest_ok_response(&super::mtg_digest::as_is(&mtg)));
+    }
+    let prompt = super::mtg_digest::build_prompt(&mtg);
+    match jobgen_llm(&prompt, &super::mtg_digest::response_schema(), 0.0).await {
+        Ok(raw) => {
+            let digest = super::mtg_digest::verify(&mtg, &raw);
+            if digest.quoted == 0 {
+                return Json(
+                    json!({"status":"error","message":"初回MTGの記録から、求人に使える発言を抜き出せませんでした。要点をメモにして貼り直してください。"}),
+                );
+            }
+            Json(mtg_digest_ok_response(&digest))
+        }
+        Err(e) => Json(
+            json!({"status":"error","message": format!("初回MTGの記録を読めませんでした: {e}")}),
+        ),
+    }
+}
+
+pub(crate) fn mtg_digest_ok_response(d: &super::mtg_digest::Digest) -> Value {
+    json!({"status":"ok","digest_text": d.text, "quoted": d.quoted, "dropped": d.dropped, "shortened": d.shortened})
+}
+
 /// `POST /api/jobgen/extract` — 工程①: 事実抽出+引用実在チェック (コード照合)。
 pub async fn jobgen_extract(Json(body): Json<Value>) -> Json<Value> {
     let source = body_str(&body, "source_text");
