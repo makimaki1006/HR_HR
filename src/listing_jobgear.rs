@@ -98,12 +98,22 @@ pub fn parse_csv(raw: &[u8]) -> Result<Vec<Listing>, String> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     for r in rdr.records() {
         let r = r.map_err(|e| format!("CSV を読めない（{e}）"))?;
-        rows.push(
-            r.iter()
-                .map(|c| c.replace("\r\n", "\n").replace('\r', "\n"))
-                .collect(),
-        );
+        rows.push(r.iter().map(str::to_string).collect());
     }
+    parse_rows(rows)
+}
+
+/// CSV を行に分けたもの（1 行目 = 画面の列名、2 行目 = 内部の項目名、3 行目から求人）を読む。
+/// 専用PC が巡回のシートに写した CSV もこれで読む。シートは行末の空のセルを返さないので、短い行は空で埋める。
+pub fn parse_rows(rows: Vec<Vec<String>>) -> Result<Vec<Listing>, String> {
+    let rows: Vec<Vec<String>> = rows
+        .into_iter()
+        .map(|r| {
+            r.into_iter()
+                .map(|c| c.replace("\r\n", "\n").replace('\r', "\n"))
+                .collect()
+        })
+        .collect();
     if rows.len() < 2
         || rows[0].first().map(String::as_str) != Some(EXPECTED_FIRST.0)
         || rows[1].first().map(String::as_str) != Some(EXPECTED_FIRST.1)
@@ -138,6 +148,10 @@ pub fn parse_csv(raw: &[u8]) -> Result<Vec<Listing>, String> {
     for r in &rows[2..] {
         if r.iter().all(|c| c.trim().is_empty()) {
             continue;
+        }
+        let mut r = r.clone();
+        if r.len() < names.len() {
+            r.resize(names.len(), String::new());
         }
         if r.len() != names.len() {
             return Err(format!(

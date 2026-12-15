@@ -324,8 +324,9 @@ fn build(
     for r in jobgear {
         let st = val(r, "状態");
         let c = status.get_mut("アイデム").expect("アイデム");
-        if st == LOGIN_STOP {
-            *c.entry(LOGIN_STOP.into()).or_default() += 1;
+        // 取れなかった・専用PC から届いていない日も、アプリのエスカレーションに出す（2026-12-15）
+        if st == LOGIN_STOP || st == "取得できない" {
+            *c.entry(st.into()).or_default() += 1;
             esc.push([
                 "アイデム".into(),
                 String::new(),
@@ -781,8 +782,18 @@ pub(super) async fn read_values(
     sheet: &str,
     title: &str,
 ) -> Result<Vec<Vec<String>>, String> {
+    read_range(sa, sheet, title, "A1:Z").await
+}
+
+/// タブの決まった範囲を読む（行末の空のセルは返らない）。
+pub(super) async fn read_range(
+    sa: &GoogleSa,
+    sheet: &str,
+    title: &str,
+    cells: &str,
+) -> Result<Vec<Vec<String>>, String> {
     let url = format!("{SHEETS_API}/{sheet}/values:batchGet");
-    let range = a1(title, "A1:Z");
+    let range = a1(title, cells);
     let v = sa
         .get(
             &url,
