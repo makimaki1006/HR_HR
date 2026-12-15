@@ -54,7 +54,7 @@ pub async fn ui_jobgen_applicant_journey_beta() -> axum::response::Html<&'static
 /// 各ツールの画面・API・認証は一切変更しない (iframe はセッション Cookie を共有)。
 /// 全画面で使いたい場合のために「別ウィンドウで開く」も残す。
 pub async fn tab_jobgen_tools() -> axum::response::Html<&'static str> {
-    // iframe は3枚を hidden で切り替える (2026-08-04 レビュー指摘の修正)。
+    // iframe は4枚を hidden で切り替える (2026-08-04 レビュー指摘の修正。12-15 に自動作成を足した)。
     // 単一 iframe の src 差し替えだと、切り替えのたびにページが再ロードされ
     // 入力途中の求人票や診断結果が消える (旧・別ブラウザタブ時代からの機能後退)。
     // src は初回表示時にだけ data-src から設定する遅延ロード。
@@ -71,6 +71,7 @@ pub async fn tab_jobgen_tools() -> axum::response::Html<&'static str> {
     <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-frame="jt-frame-0" data-src="/jobgen" onclick="jobtoolsSwitch(this)">求人票生成</button>
     <button type="button" class="tab-btn" role="tab" aria-selected="false" data-frame="jt-frame-1" data-src="/jobgen/competitive-beta" onclick="jobtoolsSwitch(this)">競合比較から求人作成</button>
     <button type="button" class="tab-btn" role="tab" aria-selected="false" data-frame="jt-frame-2" data-src="/jobgen/applicant-journey-beta" onclick="jobtoolsSwitch(this)">応募者ジャーニー診断</button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-frame="jt-frame-3" data-src="/app/jobgen" onclick="jobtoolsSwitch(this)">自動作成（MiniMax）</button>
   </div>
   <div id="jobtools-frames">
     <iframe id="jt-frame-0" src="/jobgen" title="求人票生成"
@@ -78,6 +79,9 @@ pub async fn tab_jobgen_tools() -> axum::response::Html<&'static str> {
     <iframe id="jt-frame-1" data-src="/jobgen/competitive-beta" title="競合比較から求人作成" hidden
             onload="jobtoolsFit(this)" style="width:100%;height:560px;min-height:560px;border:0;border-radius:12px;background:#fff"></iframe>
     <iframe id="jt-frame-2" data-src="/jobgen/applicant-journey-beta" title="応募者ジャーニー診断" hidden
+            onload="jobtoolsFit(this)" style="width:100%;height:560px;min-height:560px;border:0;border-radius:12px;background:#fff"></iframe>
+    <!-- 2026-12-15 ADR-040: 求人の自動作成 (React の /app/jobgen の上の「裏で作る」)。今の 3 つのタブは変えない。 -->
+    <iframe id="jt-frame-3" data-src="/app/jobgen" title="自動作成（MiniMax）" hidden
             onload="jobtoolsFit(this)" style="width:100%;height:560px;min-height:560px;border:0;border-radius:12px;background:#fff"></iframe>
   </div>
   <script>
