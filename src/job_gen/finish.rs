@@ -559,6 +559,11 @@ mod tests {
                 "仕事内容に書かない",
             ),
             ("catch_copy", "大型车で生コンを配送する仕事", "日本語以外"),
+            (
+                "job_description",
+                "荷物は女性でも運べる重さです。",
+                "使えない言葉",
+            ),
         ];
         for (kind, text, want) in cases {
             let got = check(kind, kind, text, Some(2000), SRC, &ng, &x);
