@@ -30,6 +30,7 @@ pub mod coverage_gate;
 pub mod customer_report;
 pub mod drafts;
 pub mod fact_extract;
+pub mod finish;
 pub mod handlers;
 pub mod hrhacker;
 pub mod inputs;
