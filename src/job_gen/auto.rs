@@ -243,6 +243,39 @@ async fn digest(mm: &MiniMax, mtg: &str) -> Result<mtg_digest::Digest, String> {
     Ok(d)
 }
 
+/// ①-2 MTG の要点 (12-16)。聞き間違いの多い会話の抜き書きから直接書かせると、主語や場所を取り違えた。
+/// 先に「誰が・何を・どこで」をはっきりさせた仕事の要点を、根拠の発言付きで整理させ、文章はこの要点から書かせる。
+async fn mtg_points(mm: &MiniMax, digest_text: &str) -> Result<String, String> {
+    let prompt = format!(
+        "次は、採用支援の担当者と顧客企業の初回打ち合わせから抜き出した発言です (文字起こしなので聞き間違いがある)。\n\
+求人票を書くための「仕事の要点」を整理してください。\n\n\
+ルール:\n\
+- 1 行に 1 つ。誰が (乗務員・作業者・配送先など)・何を・どこで・どのくらい、が分かる短い文にする。\n\
+- 発言からはっきり言える事実だけを書く。推測・言い換えで意味を変えない。否定 (〜しない) は否定のまま書く。\n\
+- 聞き間違いは、前後から明らかな場合だけ直す (例: 会場コンテナ→海上コンテナ)。明らかでなければその点は書かない。\n\
+- 料金・契約・社内の人事・採用の課題の話は書かない。年齢・性別の希望は書かない。\n\
+- 出力の形: 1 行に 1 件、「要点の文<TAB>根拠の発言 (抜き出しから短く)」。例: 「コイルは天井クレーンで積み込む<TAB>天井クレーンで積んでくれる」。「要点」という語は書かない。前置きは書かない。\n\n\
+【抜き出した発言】\n{digest_text}"
+    );
+    let text = mm.chat(&prompt, Think::High).await?;
+    let points: Vec<String> = tab_lines(&text, 2)
+        .into_iter()
+        .filter(|c| !c[0].is_empty())
+        .map(|c| {
+            // 「要点<TAB>本文」と項目名を書いてきたときは、2 列目を要点として使う。
+            if c[0].trim_matches(['・', ' ']) == "要点" {
+                format!("・{}", c[1])
+            } else {
+                format!("・{}（根拠: {}）", c[0], c[1])
+            }
+        })
+        .collect();
+    if points.is_empty() {
+        return Err("MTG の要点を整理できなかった".into());
+    }
+    Ok(points.join("\n"))
+}
+
 /// ② 事実: 8 項目を「項目<TAB>値<TAB>引用」で受け、引用が原文にあるかをコードで照合する。
 async fn facts(mm: &MiniMax, source: &str) -> Result<job_types::ExtractedFacts, String> {
     let labels = FACT_LABELS
@@ -306,6 +339,64 @@ fn extra_issues(text: &str, source: &str, ng: &super::ng_words::NgRules) -> Vec<
         out.push(format!("年齢・性別の条件: {w}"));
     }
     out
+}
+
+/// 訴求の列のコードの検査 (日本語以外・記号・NGワード・繰り返し・仕事内容に書かせないもの)。
+fn appeal_issues(
+    key: &str,
+    text: &str,
+    source: &str,
+    ng: &super::ng_words::NgRules,
+) -> Vec<String> {
+    let mut more = extra_issues(text, source, ng);
+    if let Some(r) = repeated(text) {
+        more.push(format!("同じ言い回しの繰り返し: 「{r}」"));
+    }
+    if key == "job_description" {
+        for w in ["変更範囲", "所在地は", "勤務地は", "〒"] {
+            if text.contains(w) {
+                more.push(format!("仕事内容に書かない内容: {w}"));
+            }
+        }
+    }
+    more
+}
+
+/// 1 回目の文章の候補の点数 (検査で引っかかった列の数。少ないほど良い)。
+fn appeal_score(raw: &Value, source: &str, ng: &super::ng_words::NgRules) -> usize {
+    hrhacker::validate_generated(source, raw, ng)
+        .iter()
+        .filter(|(k, g)| {
+            g.status != "generated_verified" || !appeal_issues(k, &g.value, source, ng).is_empty()
+        })
+        .count()
+}
+
+/// 同じ言い回しの繰り返し (12-16: 仕事内容で「シートがけが重いコイル」を 3 回書く等)。
+/// 同じ文が 2 回、または同じ 12 字の並びが 3 回以上あれば、その並びを返す。
+fn repeated(text: &str) -> Option<String> {
+    let sentences: Vec<String> = text
+        .split(['。', '\n'])
+        .map(|t| t.trim().to_string())
+        .filter(|t| t.chars().count() >= 10)
+        .collect();
+    for (i, a) in sentences.iter().enumerate() {
+        if sentences[i + 1..].contains(a) {
+            return Some(a.clone());
+        }
+    }
+    let chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    const N: usize = 12;
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for w in chars.windows(N) {
+        let k: String = w.iter().collect();
+        let c = seen.entry(k.clone()).or_insert(0);
+        *c += 1;
+        if *c >= 3 {
+            return Some(k);
+        }
+    }
+    None
 }
 
 /// 年齢・性別の条件 (既存の NGワードの規則は「〇歳まで」などの形しか見ないため、自動作成では広く止める)。
@@ -380,6 +471,9 @@ async fn tidy_facts(
             "みたいな",
             "かなと",
             "っていう",
+            "としては",
+            "ですね",
+            "んですよ",
         ] {
             if new.contains(w) {
                 why.push(format!("会話の言葉: {w}"));
@@ -402,10 +496,16 @@ async fn tidy_facts(
             "みたいな",
             "かなと",
             "っていう",
+            "としては",
+            "ですね",
+            "んですよ",
         ]
         .iter()
         .any(|w| f.value.contains(*w));
-        if !has_filler && new.chars().count() * 10 < f.value.chars().count() * 6 {
+        if !has_filler
+            && f.value.chars().count() >= 15
+            && new.chars().count() * 10 < f.value.chars().count() * 6
+        {
             why.push("短くしすぎ（名前を略した疑い）".into());
         }
         // 整えた値の「〜保険」「〜手当」の名前が原文に無ければ使わない (「公災保険」「厚生保険」のように作ってしまう)。
@@ -472,6 +572,9 @@ async fn tidy_facts(
                         "みたいな",
                         "かなと",
                         "っていう",
+                        "としては",
+                        "ですね",
+                        "んですよ",
                     ]
                     .iter()
                     .find(|w| f.value.contains(**w))
@@ -506,9 +609,14 @@ async fn write_appeal(
 - 初回MTGの話から書くときは、顧客がはっきり言った事実だけを書く。割合や数字は、何を指すかが資料で分かるときだけ書く。否定 (〜しない・〜ではない) を肯定に言い換えない。分からないことは書かない。\n\
 - キャッチコピーは、求職者が読んで自然な求人の言葉にする (「〜が主仕事」のような崩れた言い方をしない)。\n\
 - 募集と関係の薄い話 (組織の役職の名前の並び、ほかの部署の話など) や、求職者向けでない社内の話 (採用の課題、配車の偏り、社内の人数構成など) は書かない。\n\
-- メリットは 1 行に 1 つ、行の頭に「・」を付ける。応募条件 (必須の免許など)・選考・休日などの条件・社内の役職の話はメリットに書かない。\n\
+- メリットは 1 行に 1 つ、行の頭に「・」を付け、項目ごとに改行で区切る (1 行に「・」で項目を続けて並べない)。応募条件 (必須の免許など)・選考・休日などの条件・社内の役職の話はメリットに書かない。\n\
+- 文末は「です・ます」にそろえる。話し言葉 (「ポンと」「〜してくれる」「〜っていう」) は書き言葉に直す。文頭の飾り (「舞台は」など) は使わない。\n\
+- メリットは仕事内容と食い違わないようにする (誰が何をするかを仕事内容と同じにする)。\n\
+- 地名は、資料に勤務地として書かれているものだけを勤務地として書く (「〇〇から通勤」の〇〇を勤務地にしない)。\n\
 - 仕事内容は段落の文章で書き、1 文ごとに改行しない。応募条件 (必須の免許、経験不問など) は仕事内容に書かない。\n\
-- 仕事内容は資料にある情報だけで 300〜600 字程度にする。同じことを繰り返して字数を埋めない。\n\
+- 仕事内容は資料にある情報だけで 300〜600 字程度にする。同じことを繰り返して字数を埋めない。同じ言葉 (「確認する」など) を何度も使わない。\n\
+- 年数・期間・人数は、資料 (要点) に、その意味ではっきり書かれているものだけを使う。\n\
+- 研修・見学など入社後の流れは、仕事の中身と分けて書く (「見学する仕事」のように読めないようにする)。\n\
 - 初回MTGの文字起こしには聞き間違いがある。前後から明らかな場合だけ直す (例: 「会場コンテナ」→「海上コンテナ」)。明らかでなければその語は使わない。\n\
 - 何が・誰が・何をするか (主語と対象) は資料どおりにする。会社全体の話を、この職種の話に言い換えない。\n\
 - メリットは求職者にとっての良さを短く並べる。\n\n\
@@ -517,7 +625,8 @@ async fn write_appeal(
     );
     if !digest_text.is_empty() && !source.contains(digest_text) {
         hint.push_str(&format!(
-            "初回MTGで話したこと (求める人物・職場の様子・採用の背景・魅力を訴求に生かす。年齢・性別の希望は書かない):\n{digest_text}\n"
+            "初回MTGで話したこと (求める人物・職場の様子・採用の背景・魅力を訴求に生かす。年齢・性別の希望は書かない。\
+仕事の要点があるときは、MTG から書く内容は要点に書かれたことだけにし、資料の発言を自分で読み替えない):\n{digest_text}\n"
         ));
     }
     if !base.is_empty() {
@@ -662,7 +771,8 @@ async fn llm_review(
 - 年齢・性別の条件や希望\n\
 - 何を指すか分からない数字・割合、資料の話の意味の取り違え、場所や主語の取り違え (積む場所・誰がするか)\n\
 - 会話の言葉のまま、作り方の説明、文字化け・崩れた語 (「マンツーン」のような語の崩れ、不要な記号)\n\
-- (軽微) 同じことの繰り返し、硬い・不自然な言い回し、1 文ごとの改行\n\
+- (軽微) 同じことの繰り返し、硬い・不自然な言い回し、話し言葉 (「ポンと」「〜してくれる」)、1 文ごとの改行\n\
+- メリットと仕事内容の食い違い (誰が何をするか) は重大\n\
 - (軽微) 仕事内容に応募条件 (必須の免許・経験不問) が入っている、メリットに休日などの条件や社内の役職の話が入っている\n\
 - 元の資料の言い回し・案件名と違うことは問題にしない (求人として書き直すのが目的)。\n\n\
 問題のある項目だけを、1 行に 1 件「キー<TAB>重さ<TAB>問題 (短く)」で書く。重さは、事実の誤り・資料との食い違い・意味や場所・主語の取り違え・文字化け・載せられない言葉なら「重大」、上の (軽微) なら「軽微」。問題が無ければ「なし」とだけ書く。\n\n\
@@ -686,6 +796,80 @@ async fn llm_review(
             (c[0].clone(), (!minor, why))
         })
         .collect()
+}
+
+/// ⑤ Gemini の仕上げ (12-16 藤巻さん提案: 作るのは MiniMax、最後の確認だけ Gemini。Gemini は無料の枠の内)。
+/// 中国語などの混じり・不自然な日本語・話し言葉・繰り返し・資料との食い違いだけを直させる。事実・数字は変えさせない。
+/// 直した文はコードの検査をもう一度通し、通った列だけ差し替える。Gemini が使えないとき (鍵が無い・枠の上限・混雑) は飛ばす。
+async fn gemini_polish(
+    source: &str,
+    generated: &mut BTreeMap<String, hrhacker::GeneratedField>,
+    ng: &super::ng_words::NgRules,
+) -> Value {
+    if std::env::var("JOBGEN_AUTO_GEMINI_POLISH")
+        .map(|v| v == "0")
+        .unwrap_or(false)
+        || crate::media_engine::config::gemini_api_key().is_empty()
+    {
+        return json!({"used": false, "reason": "off"});
+    }
+    let targets: BTreeMap<String, String> = generated
+        .iter()
+        .filter(|(_, g)| g.status == "generated_verified" && !g.value.trim().is_empty())
+        .map(|(k, g)| (k.clone(), g.value.clone()))
+        .collect();
+    if targets.is_empty() {
+        return json!({"used": false, "reason": "empty"});
+    }
+    let body = targets
+        .iter()
+        .map(|(k, v)| format!("■{k}\n{v}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let prompt = format!(
+        "次は求人票の各項目の文章です。元の資料と照らして、次の点だけを直してください。\n\
+- 中国語・韓国語・意味のない英語などの混じり\n\
+- 不自然な日本語、話し言葉、同じ内容の繰り返し\n\
+- 元の資料と食い違う箇所 (資料に合わせて直すか削る)\n\n\
+守ること: 事実・数字・条件は変えない、足さない。問題の無い文はそのまま残す。年齢・性別の条件や作り方の説明は書かない。\n\
+各項目の文字数は今より大きく増やさない。項目ごとに直した全文を返す (直す所が無ければ元の文のまま)。\n\n\
+【元の資料】\n{}\n\n【文章】\n{body}",
+        source.chars().take(15_000).collect::<String>()
+    );
+    let mut props = serde_json::Map::new();
+    for k in targets.keys() {
+        props.insert(k.clone(), json!({"type": "string"}));
+    }
+    let schema = json!({"type": "object", "properties": props, "required": targets.keys().collect::<Vec<_>>()});
+    let raw = match super::handlers::jobgen_llm(&prompt, &schema, 0.0).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(target: "jobgen_auto", "Gemini の仕上げを飛ばした: {e}");
+            return json!({"used": false, "reason": "unavailable"});
+        }
+    };
+    // 直した文もコードの検査 (数字・文字数・NGワード・日本語以外・繰り返し) を通ったものだけ使う。
+    let checked = hrhacker::validate_generated(source, &raw, ng);
+    let mut changed = Vec::new();
+    let mut rejected = Vec::new();
+    for (k, old) in &targets {
+        let Some(c) = checked.get(k) else { continue };
+        if c.status != "generated_verified" || c.value.trim() == old.trim() {
+            if c.status != "generated_verified" {
+                rejected.push(k.clone());
+            }
+            continue;
+        }
+        if !appeal_issues(k, &c.value, source, ng).is_empty() {
+            rejected.push(k.clone());
+            continue;
+        }
+        if let Some(g) = generated.get_mut(k) {
+            g.value = c.value.clone();
+            changed.push(k.clone());
+        }
+    }
+    json!({"used": true, "changed": changed, "rejected": rejected})
 }
 
 pub struct RunInput {
@@ -745,8 +929,39 @@ async fn run_pipeline(
     }
 
     progress("労働条件の抜き出し");
-    let mut facts = facts(mm, &source).await?;
-    lap("労働条件の抜き出し", &mut timings);
+    // 労働条件の抜き出しは同じ依頼を 2 本同時に回し、照合を通った項目を合わせる (12-16: 求人票の PDF の表から
+    // 読むと、回ごとに雇用形態・勤務時間が抜けたり入ったりした)。同時なので時間は増えない。
+    let (facts_r, facts_r2, points) = tokio::join!(facts(mm, &source), facts(mm, &source), async {
+        if digest_text.is_empty() {
+            String::new()
+        } else {
+            mtg_points(mm, &digest_text).await.unwrap_or_default()
+        }
+    });
+    let mut facts = match (facts_r, facts_r2) {
+        (Ok(a), Ok(b)) => {
+            let mut merged = a;
+            for (k, f) in b {
+                let take = merged
+                    .get(&k)
+                    .map(|m| m.status != "verified")
+                    .unwrap_or(true);
+                if take && f.status == "verified" {
+                    merged.insert(k, f);
+                }
+            }
+            merged
+        }
+        (Ok(a), Err(_)) | (Err(_), Ok(a)) => a,
+        (Err(e), Err(_)) => return Err(e),
+    };
+    lap("労働条件の抜き出し・MTG の要点", &mut timings);
+    // 文章の工程には、抜き書きの代わりに整理した要点を渡す (要点が作れなければ抜き書きのまま)。
+    let digest_for_writing = if points.is_empty() {
+        digest_text.clone()
+    } else {
+        format!("【初回MTGで分かった仕事の要点】\n{points}")
+    };
 
     let base_appeal: BTreeMap<String, String> = input
         .base
@@ -768,7 +983,8 @@ async fn run_pipeline(
     progress("条件の言葉を整える・求人の文章を書く");
     let raw_facts_text = job_types::facts_to_text(&facts);
     let mut tidied = facts.clone();
-    let (tidy_notes, first_raw) = tokio::join!(
+    // 1 回目の文章は 2 本同時に作り、検査で引っかかる列が少ない方を使う (12-16: 回ごとのぶれが大きい)。
+    let (tidy_notes, first_raw, second_raw) = tokio::join!(
         async {
             let mut notes = tidy_facts(mm, &source, &mut tidied, &ng).await;
             for (k, why) in review_conditions(mm, &source, &tidied).await {
@@ -786,14 +1002,33 @@ async fn run_pipeline(
             mm,
             &source,
             &raw_facts_text,
-            &digest_text,
+            &digest_for_writing,
+            &base_appeal,
+            &[]
+        ),
+        write_appeal(
+            mm,
+            &source,
+            &raw_facts_text,
+            &digest_for_writing,
             &base_appeal,
             &[]
         ),
     );
     facts = tidied;
     let facts_text = job_types::facts_to_text(&facts);
-    let mut first_raw = Some(first_raw?);
+    let first_raw = match (first_raw, second_raw) {
+        (Ok(a), Ok(b)) => {
+            if appeal_score(&b, &source, &ng) < appeal_score(&a, &source, &ng) {
+                b
+            } else {
+                a
+            }
+        }
+        (Ok(a), Err(_)) | (Err(_), Ok(a)) => a,
+        (Err(e), Err(_)) => return Err(e),
+    };
+    let mut first_raw = Some(first_raw);
     lap("条件を整える・文章を書く（同時）", &mut timings);
 
     // 列ごとに、検査と再レビューを通った版を残す。残りの列だけ理由を添えて書き直す (最大 MAX_REWRITES 回)。
@@ -836,8 +1071,15 @@ async fn run_pipeline(
                         merged
                     }
                     Err(_) => {
-                        write_appeal(mm, &source, &facts_text, &digest_text, &base_appeal, &notes)
-                            .await?
+                        write_appeal(
+                            mm,
+                            &source,
+                            &facts_text,
+                            &digest_for_writing,
+                            &base_appeal,
+                            &notes,
+                        )
+                        .await?
                     }
                 };
                 lap(&format!("指摘の箇所を直す{round}回目"), &mut timings);
@@ -846,8 +1088,8 @@ async fn run_pipeline(
         };
         last_raw = raw.clone();
         let mut generated = hrhacker::validate_generated(&source, &raw, &ng);
-        for g in generated.values_mut() {
-            let more = extra_issues(&g.value, &source, &ng);
+        for (k, g) in generated.iter_mut() {
+            let more = appeal_issues(k, &g.value, &source, &ng);
             if g.status == "generated_verified" && !more.is_empty() {
                 g.status = "review_required".into();
                 g.issues.extend(more);
@@ -913,6 +1155,27 @@ async fn run_pipeline(
             g.value.clear();
         }
     }
+    progress("仕上げ (Gemini)");
+    let polish = gemini_polish(&source, &mut generated, &ng).await;
+    lap("仕上げ（Gemini）", &mut timings);
+    // メリットは 1 行に 1 つ、行の頭に「・」をそろえる (最初の行にしか付かないことがあった)。
+    if let Some(g) = generated.get_mut("merit") {
+        if g.status == "generated_verified" {
+            g.value = g
+                .value
+                .lines()
+                .map(|l| {
+                    l.trim()
+                        .trim_start_matches(['・', '-', '●', '■'])
+                        .trim()
+                        .to_string()
+                })
+                .filter(|l| !l.is_empty())
+                .map(|l| format!("・{l}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+    }
     let hr = super::handlers::hrhacker_ok_response(&source, &facts, &generated, 1);
     Ok(json!({
         "stage": input.stage,
@@ -920,6 +1183,8 @@ async fn run_pipeline(
         "facts": facts,
         "facts_text": facts_text,
         "digest": digest_info,
+        "mtg_points": points,
+        "polish": polish,
         "tidy_notes": tidy_notes,
         "review_notes": review_notes,
         "hrhacker": hr,
