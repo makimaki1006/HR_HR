@@ -68,7 +68,7 @@ function transient(error: unknown): boolean {
   return error instanceof ApiNetworkError || error instanceof ApiInvalidResponseError || error instanceof ApiTimeoutError || (error instanceof ApiHttpError && errorCode(error) === '');
 }
 const POLL_INTERVAL_MS = 3_000;
-const POLL_LIMIT_MS = 1_020_000;
+const POLL_LIMIT_MS = 1_620_000;
 const POLL_TRANSIENT_MAX = 5;
 /** 出来上がるまで数秒おきに確かめる。一時的な失敗は続けて5回までは待ち続ける。 */
 async function waitDraft(jobId: string, signal: AbortSignal, now: () => number = Date.now): Promise<ApiResult<DraftJob> | 'gave_up'> {
