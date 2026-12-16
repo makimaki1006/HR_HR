@@ -487,6 +487,15 @@ pub(super) fn appeal_issues(
             more.push(format!("求人広告に使えない言葉: {w}"));
         }
     }
+    // キャッチコピー・メリットに給与の数字を入れない (条件は別の欄にある)。
+    if key == "catch_copy" || key == "merit" {
+        for w in ["月給", "日給", "時給", "年収", "万円", "000円"] {
+            if text.contains(w) {
+                more.push(format!("キャッチコピー・メリットに給与を書かない: {w}"));
+                break;
+            }
+        }
+    }
     if key == "job_description" {
         for w in [
             "変更範囲",
@@ -502,6 +511,12 @@ pub(super) fn appeal_issues(
             "試用期間",
             "面接",
             "応募は",
+            "賞与",
+            "残業",
+            "週休",
+            "年間休日",
+            "社会保険",
+            "手当",
         ] {
             if text.contains(w) {
                 more.push(format!("仕事内容に書かない内容: {w}"));

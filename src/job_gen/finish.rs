@@ -49,6 +49,14 @@ impl Slot {
                 .any(|w| self.label.contains(w))
         {
             "job_description"
+        } else if self.key == "merit" || self.label.contains("メリット") {
+            "merit"
+        } else if self.key == "catch_copy"
+            || ["キャッチ", "見出し", "タイトル", "冒頭"]
+                .iter()
+                .any(|w| self.label.contains(w))
+        {
+            "catch_copy"
         } else {
             self.key.as_str()
         }
@@ -261,6 +269,16 @@ pub async fn rewrite_for_persona(
                 proposed.push((i, align_month_form(&c[1].replace('／', "\n"), source)));
             }
         }
+        if proposed.is_empty() {
+            last_rejected = vec![format!(
+                "答えが読めない: {}",
+                text.chars()
+                    .take(200)
+                    .collect::<String>()
+                    .replace('\n', " ")
+            )];
+            continue;
+        }
         let mut rejected: Vec<(usize, String)> = Vec::new();
         let mut passed: Vec<(usize, String)> = Vec::new();
         for (i, t) in proposed {
@@ -384,19 +402,27 @@ pub async fn polish(
     json!({"used": true, "changed": changed, "rejected": rejected})
 }
 
-/// 主な対象の説明を作る。呼び出し側が選んだペルソナ・戦略があればそれを使い、無ければ市場分析とペルソナを作る。
-pub async fn brief_for(mm: &MiniMax, source: &str, title: &str, given: &str) -> (String, Value) {
-    if !given.trim().is_empty() {
-        return (
-            format!(
-                "【主な対象・打ち出し (画面で選んだもの)】\n{}\n",
-                given.trim()
-            ),
-            json!({"given": true}),
-        );
+/// 主な対象の説明を作る。`given_has_persona` が false なら (画面が強みだけを渡すとき)、ペルソナを作って画面の打ち出しと合わせる。
+pub async fn brief_for(
+    mm: &MiniMax,
+    source: &str,
+    title: &str,
+    given: &str,
+    given_has_persona: bool,
+) -> (String, Value) {
+    let given_text = if given.trim().is_empty() {
+        String::new()
+    } else {
+        format!("【画面で選んだ打ち出し】\n{}\n", given.trim())
+    };
+    if given_has_persona && !given_text.is_empty() {
+        return (given_text, json!({"given": true}));
     }
     let strategy = auto::analysis_and_persona(mm, source, title).await;
-    (auto::strategy_brief(&strategy), strategy)
+    (
+        format!("{given_text}{}", auto::strategy_brief(&strategy)),
+        strategy,
+    )
 }
 
 /// 84列の生成の列 (キャッチコピーなど) を仕上げの単位にする。
@@ -501,6 +527,17 @@ mod tests {
                 "仕事内容に書かない",
             ),
             ("catch_copy", "今の文: 大型車で配送する仕事", "作り方の言葉"),
+            (
+                "catch_copy",
+                "月給280,000円の大型ドライバー",
+                "給与を書かない",
+            ),
+            ("merit", "・月給280,000円で安定", "給与を書かない"),
+            (
+                "job_description",
+                "生コンを配送します。賞与もあります。",
+                "仕事内容に書かない",
+            ),
             ("catch_copy", "大型车で生コンを配送する仕事", "日本語以外"),
         ];
         for (kind, text, want) in cases {
