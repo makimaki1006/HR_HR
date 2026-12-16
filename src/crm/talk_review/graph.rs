@@ -158,17 +158,48 @@ static ABSENT_FIX: LazyLock<Regex> =
     LazyLock::new(|| re(&ABSENT_WORD_SRC.replace("|いません|", "|(?<![すさ])いません|")));
 regex!(HOLD_HELLO, r"もしもし|です|と申します");
 // 受付の止め (2026-12-16 ユーザー決定: 受付が名乗らず・取り次がずに会社として答えた電話は「担当者と話せていない」)
+// 言葉は 2026-12-17 に本番の 12/16 の 1,039 本で読み合わせて足した (`reception_gate`)
 regex!(
     REQ_PERSON,
-    r"いらっしゃ|おられ|お手すき|手すき|ご在席|在席|おつなぎ|お繋ぎ|戻り(ありました|ですか|でしょうか|あります)|(様|さま|さん|担当[^。？?]{0,6})を?お願い(でき|いたし|します|致し)"
+    r"いらっしゃ|おられ|お手すき|手すき|お手数き|お手つき|ご在席|在席|おつなぎ|お繋ぎ|戻り(ありました|ですか|でしょうか|あります)|お戻り|戻られ|(さん|様|さま|方|社長|部長|課長|所長|専務|常務)[はって]?[^。？?]{0,6}(いますか|おりますか|お見えですか)|(様|さま|さん|担当[^。？?]{0,6})を?お願い(でき|いたし|します|致し)|宛て(に|で)"
 );
+// 名乗り (最初の返事以外)
 regex!(
     SELF_ID,
-    r"(私|わたし|わたくし|僕)(?!ども|では|の方|から|が(お伝え|伝え|確認|代わり|お預か|預か))|本人です|^(はい[、。]?\s*)?(です|でございます)(けれども|けれど|けど|が)"
+    r"(私|わたし|わたくし|僕|自分)(?!ども|では|の方|から|が(お伝え|伝え|確認|代わり|お預か|預か))|本人です"
+);
+// 名乗り (最初の返事。「ですけれども、どういったご用件でしょうか」も本人)
+regex!(
+    SELF_ID_FIRST,
+    r"(私|わたし|わたくし|僕|自分)(?!ども|では|の方|から|が(お伝え|伝え|確認|代わり|お預か|預か))|本人です|^(はい[、。]?\s*)?(です|でございます)(けれども|けれど|けど|が)"
 );
 regex!(
     ASK_YOUKEN,
-    r"用件|どういう件|どういった件|どのような件|どういったこと|何の件|何のですか|何の(お電話|ご用)|どちら様|どういうご用|どういった内容|どのような内容"
+    r"用件|どういう件|どういった件|どのような件|どういったこと|何の件|何のですか|何の(お電話|ご用)|どちら様|どういうご用|どういった内容|どのような内容|ご相談|ご提案|(営業|セールス)の?お電話|お電話でしょうか|件(とか)?でしょうか|ご伝言|どういう(お話|こと)|どういった(お話|こと)|どのような(お話|こと)|どういった(ご意見|ご用)|(ご用件|内容|件)を.{0,8}(お伺い|お聞き|伺)"
+);
+// 受付が伝える不在 (「申し訳ございません」は不在にしない)
+regex!(
+    GATE_ABSENT,
+    r"出社|営業所|別の(事務所|拠点|店)|席を?外|外し|会議|外出|出て(おり|い|る)|休み|不在|(?<![すさざ])いません|いない|おりません|おらない|戻り|戻って(い|な|お)|戻らな|出張|手が離せ|対応中|電話中|接客|打ち合わせ|現場|育休|産休|在宅|休暇|休職|葬儀|帰宅|退社|退職|異動|移動に|辞め|来客|講習|研修|面接中|商談中|出ない|出られ(ない|ません)|つながらない|繋がらない|つながりません"
+);
+// 名前・社名の聞き直し (最初の返事なら次の返事を見る)
+regex!(NAME_Q, r"もう一度|お名前|御社名|社名|会社名");
+// 営業が「お声で気づかず」= 出た人が本人だった
+regex!(RECOG, r"お声(で|に)?(気づ|気付|きづ|聞か|聞き)|お声だけで");
+// 取り次ぎ (受付の止めで使う。過去の「確認しましたところ」は入れない)
+regex!(
+    GATE_HANDOFF,
+    r"待ち|待って|待たせ|確認(いた)?しま(す|すね|すので)|確認して(き|まい|参)|代わ|変わ|かわり|替わ|つな|繋|呼んで|お呼び|回し|転送"
+);
+// 取り次ぎの後に飛ばす発言 (句読点を除いて見る)
+regex!(
+    GATE_SKIP,
+    r"よろしい(です|でしょう)か|お待ち|少々|様ですね|でお間違い|失礼(します|いたします)|よろし(く)?(お願い)?いたします|シンギング|ボウ"
+);
+// 取り次ぎの後に出た人の名乗り
+regex!(
+    GATE_HELLO,
+    r"もしもし|[^様]です[。、！!]?$|と申します|でございます[。、]?$"
 );
 regex!(JA, r"[぀-ヿ一-鿿]");
 regex!(
@@ -1344,33 +1375,82 @@ enum Gate {
 /// 用件の聞き返しか不在で、名乗りも無い電話を受付とみなす。その後に名乗り・取り次ぎがあればそこから担当者。
 /// どちらも無ければ受付で止まった。MiniMax の答えによらずコードで決める。人を呼んでいない電話は None (N1 のまま)。
 fn reception_gate(c: &Ctx, hi: i64) -> Option<Gate> {
-    let req = c
+    let ei: Vec<&GTurn> = c
         .turns
         .iter()
         .filter(|t| t.sp == "営" && t.n <= hi)
-        .take(2)
-        .find(|t| hit(&REQ_PERSON, &t.text))?
-        .n;
+        .collect();
+    let req = ei.iter().take(2).find(|t| hit(&REQ_PERSON, &t.text))?;
+    if hit(&RECOG, &req.text) {
+        return None;
+    }
+    let req = req.n;
     let sen: Vec<&GTurn> = c
         .turns
         .iter()
         .filter(|t| t.sp == "先" && t.n > req && t.n <= hi)
         .collect();
-    let g = sen.first()?;
-    if hit(&SELF_ID, &g.text) || !(hit(&ASK_YOUKEN, &g.text) || hit(&ABSENT_FIX, &g.text)) {
+    // 営業がこの発言の直後に「お声で気づかず」と言った
+    let recog_after = |n: i64| {
+        ei.iter()
+            .find(|u| u.n > n)
+            .is_some_and(|u| hit(&RECOG, &u.text))
+    };
+    let mut gi = 0;
+    if let Some(f) = sen.first() {
+        if hit(&NAME_Q, &f.text) && !hit(&ASK_YOUKEN, &f.text) && !hit(&GATE_ABSENT, &f.text) {
+            gi = 1;
+        }
+    }
+    let g = sen.get(gi)?;
+    if hit(&SELF_ID_FIRST, &g.text)
+        || recog_after(g.n)
+        || !(hit(&ASK_YOUKEN, &g.text) || hit(&GATE_ABSENT, &g.text))
+    {
         return None;
     }
-    for (i, t) in sen.iter().enumerate().skip(1) {
-        if hit(&SELF_ID, &t.text) || hit(&CHANGED_STRONG, &t.text) {
+    let absent_next = |j: usize| {
+        sen.iter()
+            .skip(j + 1)
+            .take(2)
+            .any(|u| hit(&GATE_ABSENT, &u.text))
+    };
+    for (i, t) in sen.iter().enumerate().skip(gi + 1) {
+        if hit(&SELF_ID, &t.text) || hit(&CHANGED_STRONG, &t.text) || recog_after(t.n) {
             return Some(Gate::PersonAt(t.n));
         }
-        if hit(&HANDOFF_WORD, &t.text) {
-            let next: Vec<&&GTurn> = sen.iter().skip(i + 1).take(2).collect();
-            if next.iter().any(|u| hit(&ABSENT_FIX, &u.text)) {
+        if !hit(&GATE_HANDOFF, &t.text) {
+            continue;
+        }
+        // 取り次ぎの後: 不在なら受付、名乗り・代わりましたなら担当者、名前の確かめ・保留・相づちは飛ばす
+        for (j, u) in sen.iter().enumerate().skip(i + 1) {
+            let n: String = u
+                .text
+                .chars()
+                .filter(|ch| !matches!(ch, '、' | '。' | ' ' | '　'))
+                .collect();
+            if hit(&GATE_ABSENT, &u.text) {
                 return Some(Gate::Reception);
             }
-            return Some(Gate::PersonAt(next.first().map_or(t.n, |u| u.n)));
+            if hit(&SELF_ID, &u.text) || hit(&CHANGED_STRONG, &u.text) || recog_after(u.n) {
+                return Some(Gate::PersonAt(u.n));
+            }
+            if hit(&GATE_SKIP, &n) {
+                continue;
+            }
+            let hello = hit(&GATE_HELLO, &u.text);
+            if !hello
+                && (hit(&GATE_HANDOFF, &u.text) || hit(&NAME_Q, &u.text) || n.chars().count() < 6)
+            {
+                continue;
+            }
+            return Some(if absent_next(j) {
+                Gate::Reception
+            } else {
+                Gate::PersonAt(u.n)
+            });
         }
+        return Some(Gate::Reception);
     }
     Some(Gate::Reception)
 }
