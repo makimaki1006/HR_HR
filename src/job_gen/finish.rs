@@ -183,6 +183,22 @@ pub async fn finish(
     let rewrite = rewrite_for_persona(mm, source, brief, slots, ng, extra).await;
     // ⑤ Gemini の仕上げ
     let polish = polish(source, slots, ng, extra).await;
+    // メリットは 1 行に 1 つ、行の頭に「・」をそろえる (「- 」や頭の無い行が混じることがある)。
+    for s in slots.iter_mut().filter(|s| s.kind() == "merit") {
+        s.text = s
+            .text
+            .lines()
+            .map(|l| {
+                l.trim()
+                    .trim_start_matches(['・', '-', '●', '■', '*'])
+                    .trim()
+                    .to_string()
+            })
+            .filter(|l| !l.is_empty())
+            .map(|l| format!("・{l}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
     json!({
         "fixed_rounds": fixed_rounds,
         "restored": restored,
