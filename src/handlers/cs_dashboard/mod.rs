@@ -57,6 +57,7 @@ pub mod first_contract;
 pub mod freshness_watchdog;
 pub mod handover_contact;
 pub mod money;
+pub mod monthly_apps;
 pub mod phase;
 pub mod routes;
 pub mod stage_stay;

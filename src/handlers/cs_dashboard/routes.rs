@@ -79,6 +79,8 @@ pub fn router() -> Router<std::sync::Arc<AppState>> {
         .route("/api/consulting/results", get(results))
         // 満了と継続（09 の 5、段B）。今月・来月・再来月に満了する稼働中の契約の件数・金額・ステージ
         .route("/api/consulting/renewal-pipe", get(renewal_pipe))
+        // 月ごとの応募（担当ごと・案件ごとの応募数と HRハッカーの掲載求人数）
+        .route("/api/consulting/monthly-apps", get(monthly_apps))
         // 見ている人がいる間だけシートを取り直す (`super::note_view`、2026-11-16 ユーザー決定)
         .layer(axum::middleware::from_fn(note_view_layer))
 }
@@ -373,6 +375,47 @@ async fn team(
     Ok(Json(value).into_response())
 }
 simple_handler!(renewal_pipe, build_renewal_pipe);
+
+#[derive(Debug, Deserialize)]
+struct MonthlyAppsQuery {
+    /// `yyyy-MM`。選べる月でなければ先月
+    month: Option<String>,
+    refresh: Option<String>,
+}
+
+/// 「月ごとの応募」。応募数はシート、掲載求人数は案件管理の索引（HubSpot は呼ばない）。
+async fn monthly_apps(Query(q): Query<MonthlyAppsQuery>) -> Result<Response, CqError> {
+    let state = cq_state()?;
+    if q.refresh.as_deref() == Some("1") {
+        for name in [
+            super::SHEET_DEAL,
+            super::SHEET_HISTORY,
+            super::SHEET_OWNER_HIST,
+        ] {
+            state.store.invalidate(Some(name)).await;
+        }
+    }
+    let sheets = load(&state.client, &state.store)
+        .await
+        .map_err(|e| CqError::from_anyhow("consulting", e))?;
+    let periods = crate::handlers::job_copy_live::hrh_listing_periods().await;
+    let value = tokio::task::spawn_blocking(move || {
+        let today = today_jst();
+        freshen(
+            super::monthly_apps::build_monthly_apps(
+                &sheets,
+                today,
+                q.month.as_deref(),
+                periods.as_deref(),
+            ),
+            &sheets,
+            today,
+        )
+    })
+    .await
+    .map_err(|e| CqError::from_anyhow("consulting", e.into()))?;
+    Ok(Json(value).into_response())
+}
 
 /// 「成果と継続」。継続回数 × 成果の右側打ち切りの切り替え（`exclude_right_censored`）を受け取るので
 /// `simple_handler!` ではなく `renewal()` と同じ形にしている。読むシートは全部（束ねた6つの集計が全部を使う）

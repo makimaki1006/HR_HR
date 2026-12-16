@@ -1,5 +1,5 @@
-// URL の状態: ?view=team|today|board|detail&c=担当&flag=名札&band=区分&id=取引ID
-export type View = 'first' | 'team' | 'today' | 'board' | 'detail' | 'customer' | 'renewal' | 'results';
+// URL の状態: ?view=team|today|board|detail|monthly&c=担当&flag=名札&band=区分&id=取引ID&month=yyyy-MM
+export type View = 'first' | 'team' | 'today' | 'board' | 'detail' | 'customer' | 'renewal' | 'results' | 'monthly';
 
 export interface Route {
   view: View;
@@ -13,6 +13,8 @@ export interface Route {
   id: string;
   /** 顧客と拠点で開く法人番号 */
   houjin: string;
+  /** 月ごとの応募で開く月 `yyyy-MM` */
+  month?: string;
 }
 
 export const VIEWS: { key: View; label: string; note: string; group: string }[] = [
@@ -24,13 +26,14 @@ export const VIEWS: { key: View; label: string; note: string; group: string }[] 
   { key: 'customer', label: '顧客と拠点', note: '法人から拠点、契約へ。継続の経緯と成果', group: '顧客と契約' },
   { key: 'renewal', label: '満了と継続', note: '今月・来月・再来月に満了する契約', group: '顧客と契約' },
   { key: 'results', label: '成果と継続', note: '月に1回、継続・成果・記録の確認', group: '月1の確認' },
+  { key: 'monthly', label: '月ごとの応募', note: '担当ごと・案件ごとの月の応募数と掲載求人数', group: '月1の確認' },
 ];
 
 export function parseRoute(search: string): Route {
   const q = new URLSearchParams(search);
   const v = q.get('view');
-  const view: View = v === 'first' || v === 'today' || v === 'board' || v === 'detail' || v === 'customer' || v === 'renewal' || v === 'results' ? v : 'team';
-  return { view, c: q.get('c') ?? '', flag: q.get('flag') ?? '', band: q.get('band') ?? '', id: q.get('id') ?? '', houjin: q.get('houjin') ?? '' };
+  const view: View = v === 'first' || v === 'today' || v === 'board' || v === 'detail' || v === 'customer' || v === 'renewal' || v === 'results' || v === 'monthly' ? v : 'team';
+  return { view, c: q.get('c') ?? '', flag: q.get('flag') ?? '', band: q.get('band') ?? '', id: q.get('id') ?? '', houjin: q.get('houjin') ?? '', month: q.get('month') ?? '' };
 }
 
 export function routeHref(route: Route): string {
@@ -41,6 +44,7 @@ export function routeHref(route: Route): string {
   if (route.band !== '') q.set('band', route.band);
   if (route.id !== '') q.set('id', route.id);
   if (route.houjin !== '') q.set('houjin', route.houjin);
+  if (route.month !== undefined && route.month !== '') q.set('month', route.month);
   const s = q.toString();
   return s === '' ? window.location.pathname : `?${s}`;
 }

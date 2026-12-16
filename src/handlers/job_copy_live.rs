@@ -2163,6 +2163,14 @@ async fn image(
 pub fn router() -> Router<Arc<AppState>> {
     router_with_index(None)
 }
+/// コンサルKPI の「月ごとの応募」が案件管理の索引を読むため。本番の router で 1 回だけ入れる。
+static SHARED: std::sync::OnceLock<Arc<JobReadService>> = std::sync::OnceLock::new();
+
+/// HRハッカーの求人の掲載期間と紐づく取引（案件管理の索引から）。案件管理が動いていない・索引がまだ無ければ None。
+pub(crate) async fn hrh_listing_periods(
+) -> Option<Vec<crate::handlers::cs_dashboard::monthly_apps::ListingPeriod>> {
+    listings::hrh_periods(SHARED.get()?).await
+}
 pub fn router_for_state(state: &Arc<AppState>) -> Router<Arc<AppState>> {
     router_with_index(Some(state))
 }
@@ -2175,6 +2183,7 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
             Arc::new(service)
         });
     if let (Some(service), Some(_)) = (&service, state) {
+        let _ = SHARED.set(service.clone());
         listing_patrol::start_worker(service);
         bruru_patrol::start_worker();
         jobgear_patrol::start_worker();
