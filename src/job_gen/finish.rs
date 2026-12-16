@@ -131,6 +131,7 @@ pub async fn finish(
     ng: &NgRules,
     extra: ExtraCheck<'_>,
 ) -> Value {
+    let originals: Vec<String> = slots.iter().map(|s| s.text.clone()).collect();
     // ①②③ 検査・再レビュー・直し
     let mut fixed_rounds = 0;
     for round in 0..3 {
@@ -170,12 +171,21 @@ pub async fn finish(
             }
         }
     }
+    // 直しきれなかった文章は、仕上げる前の文章に戻す (直しの途中で英単語などが混じったまま残さない)。
+    let mut restored = Vec::new();
+    for (s, orig) in slots.iter_mut().zip(originals.iter()) {
+        if !s.issues.is_empty() && s.text != *orig {
+            s.text = orig.clone();
+            restored.push(s.key.clone());
+        }
+    }
     // ④ ペルソナ向けの書き直し
     let rewrite = rewrite_for_persona(mm, source, brief, slots, ng, extra).await;
     // ⑤ Gemini の仕上げ
     let polish = polish(source, slots, ng, extra).await;
     json!({
         "fixed_rounds": fixed_rounds,
+        "restored": restored,
         "persona_rewrite": rewrite,
         "polish": polish,
         "remaining": slots
@@ -268,8 +278,15 @@ pub async fn rewrite_for_persona(
             break;
         };
         let mut proposed: Vec<(usize, String)> = Vec::new();
-        for c in auto::tab_lines(&text, 2) {
-            if let Some(&i) = current.iter().find(|&&i| slots[i].label == c[0]) {
+        let lines = auto::tab_lines(&text, 2);
+        for c in &lines {
+            if let Some(&i) = current.iter().find(|&&i| slots[i].label == c[0].trim()) {
+                proposed.push((i, align_month_form(&c[1].replace('／', "\n"), source)));
+            }
+        }
+        // 項目名が崩れても (MiniMax が意味の無い語を付けることがある)、行の数が合えば頼んだ順に読む。
+        if proposed.is_empty() && lines.len() == current.len() {
+            for (c, &i) in lines.iter().zip(current.iter()) {
                 proposed.push((i, align_month_form(&c[1].replace('／', "\n"), source)));
             }
         }
