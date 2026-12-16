@@ -627,6 +627,47 @@ pub fn finish(
         csv,
     })
 }
+/// 共通の仕上げ (finish.rs) を通す。MiniMax の鍵が無ければ何もしない (None)。
+async fn finish_common(
+    source: &Source,
+    raw: &Value,
+    threshold: f64,
+    min_chars: usize,
+) -> Option<Value> {
+    let mm = super::finish::minimax()?;
+    let ng = handlers::load_ng_rules().ok()?;
+    let title = source.row.get("案件名").cloned().unwrap_or_default();
+    let (brief, _) = super::finish::brief_for(&mm, &source.body, &title, "").await;
+    let bodies: Vec<String> = std::iter::once(source.body.clone())
+        .chain(source.comparisons.iter().map(|c| c.body.clone()))
+        .collect();
+    let extra = move |_key: &str, text: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        for b in &bodies {
+            let (ratio, whole, _) = sentence_overlap(text, b, min_chars);
+            if whole || ratio.is_some_and(|r| r >= threshold) {
+                out.push("基準の求人か掲載中の AirWork と文が重なる".to_string());
+                break;
+            }
+        }
+        out
+    };
+    let mut slots: Vec<super::finish::Slot> = GENERATED
+        .iter()
+        .filter_map(|(key, column, _)| {
+            let t = raw.get(*key).and_then(Value::as_str)?;
+            let persona = matches!(*key, "catch_copy" | "job_description" | "merit");
+            (!t.trim().is_empty()).then(|| super::finish::Slot::new(key, column, t, None, persona))
+        })
+        .collect();
+    super::finish::finish(&mm, &source.body, &brief, &mut slots, &ng, &extra).await;
+    let mut out = raw.clone();
+    for sl in &slots {
+        out[sl.key.as_str()] = Value::String(sl.text.clone());
+    }
+    Some(out)
+}
+
 /// 1回の作成で同時に頼む項目の数（いまは全項目）。
 pub const FIELD_CONCURRENCY: usize = GENERATED.len();
 /// 1回の作成全体の上限（作り直し2回を含む）。画面は裏で作るのを待つだけなので長めに取る。
@@ -706,6 +747,13 @@ where
         let mut result = finish(source, &raw, threshold, min_chars)?;
         result.regeneration_count = regeneration_count;
         if regeneration_count == 2 || !result.comparisons.iter().any(|c| c.too_similar) {
+            // 仕上げの一連 (12-17: 自動作成と同じ)。仕上げで基準・AirWork と重なる文にならないよう、重なりも検査に入れる。
+            let finished = finish_common(source, &raw, threshold, min_chars).await;
+            if let Some(raw2) = finished {
+                let mut result2 = finish(source, &raw2, threshold, min_chars)?;
+                result2.regeneration_count = regeneration_count;
+                return Ok(result2);
+            }
             return Ok(result);
         }
         let matches: Vec<_> = result

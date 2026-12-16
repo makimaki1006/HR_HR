@@ -114,14 +114,14 @@ pub const HRHACKER_COLUMNS: [&str; 84] = [
 /// 生成フィールドのスペック。(内部キー, 列名, 文字数上限, 目安)。
 /// `hrhacker_columns.py` の `GENERATION_FIELD_SPECS` と同値・同順。
 /// 上限は公開1,394件の実測最大値を丸めた運用制約。
-struct GenSpec {
-    key: &'static str,
-    column: &'static str,
-    max_len: usize,
+pub(crate) struct GenSpec {
+    pub(crate) key: &'static str,
+    pub(crate) column: &'static str,
+    pub(crate) max_len: usize,
     guide: &'static str,
 }
 
-const GENERATION_FIELD_SPECS: [GenSpec; 5] = [
+pub(crate) const GENERATION_FIELD_SPECS: [GenSpec; 5] = [
     GenSpec {
         key: "job_title",
         column: "案件名",
