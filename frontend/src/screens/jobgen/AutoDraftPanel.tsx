@@ -2,6 +2,9 @@
 // 初稿 = 顧客の求人票だけ、完全体 = 初稿を土台に初回MTGの記録で直す。作っている間は画面を閉じてよい。
 // 「開く」と結果をこの画面の84列の表示・案の保存・CSVに読み込む。
 import { useCallback, useEffect, useState } from "react";
+import type { NormalizedJob } from "../../generated/NormalizedJob";
+import { buildNormalizeRequest } from "./JobgenScreen";
+import type { InputKind } from "./state";
 
 export interface AutoRun {
   id: string;
@@ -57,6 +60,31 @@ function when(iso: string): string {
       });
 }
 
+/** 求人票の入れ方。ファイルは拡張子で種類を決め、求人票生成の取り込み (/api/jobgen/normalize) で文字にする。 */
+type Source = "paste" | "url" | "file";
+const FILE_ACCEPT = ".pdf,.html,.htm,.xlsx,.csv,.txt";
+function fileKind(name: string): InputKind | null {
+  if (/\.pdf$/i.test(name)) return "pdf";
+  if (/\.html?$/i.test(name)) return "html";
+  if (/\.xlsx$/i.test(name)) return "excel";
+  if (/\.csv$/i.test(name)) return "csv";
+  if (/\.txt$/i.test(name)) return "free_text";
+  return null;
+}
+/** Zoom の文字起こし (.vtt) から時刻と番号の行を除く。 */
+function vttToText(text: string): string {
+  return text
+    .split(/\r?\n/)
+    .filter(
+      (l) =>
+        l.trim() &&
+        !l.startsWith("WEBVTT") &&
+        !l.includes("-->") &&
+        !/^\d+$/.test(l.trim()),
+    )
+    .join("\n");
+}
+
 const STAGE_LABEL = { first: "初稿", full: "完全体" } as const;
 
 export function AutoDraftPanel({
@@ -73,6 +101,57 @@ export function AutoDraftPanel({
   const [fullMtg, setFullMtg] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+  const [source, setSource] = useState<Source>("paste");
+  const [url, setUrl] = useState("");
+  const [file, setFile] = useState<File | null>(null);
+  const [jobs, setJobs] = useState<NormalizedJob[]>([]);
+  const [pick, setPick] = useState(0);
+
+  /** 求人票の本文を用意する。複数の求人が入ったファイルは、選んでもらってから使う (null を返す)。 */
+  const resolvePosting = async (): Promise<string | null> => {
+    if (source === "paste") return posting;
+    if (jobs.length > 1) return jobs[pick]?.source_text ?? null;
+    let kind: InputKind = "url";
+    if (source === "file") {
+      if (!file) throw new Error("ファイルを選んでください。");
+      const k = fileKind(file.name);
+      if (!k)
+        throw new Error(
+          "PDF・HTML・Excel（.xlsx）・CSV・テキストのファイルを選んでください。",
+        );
+      if (k === "free_text") return await file.text();
+      kind = k;
+    }
+    const prepared = await buildNormalizeRequest({
+      kind,
+      freeText: "",
+      url,
+      file,
+      pasteText: "",
+    });
+    if (!prepared.ok) throw new Error(prepared.message);
+    if (!prepared.body) throw new Error("求人票を読み取れませんでした。");
+    const r = await call<{ jobs: NormalizedJob[] }>("/api/jobgen/normalize", {
+      method: "POST",
+      body: JSON.stringify(prepared.body),
+    });
+    const found = r.jobs.filter((j) => j.source_text.trim());
+    if (!found.length)
+      throw new Error(
+        "求人票の本文を読み取れませんでした。画像だけのPDFなら、本文を貼り付けてください。",
+      );
+    if (found.length === 1) return found[0]?.source_text ?? null;
+    setJobs(found);
+    setPick(0);
+    setMessage(
+      "このファイルには求人が複数あります。下で選んでから、もう一度押してください。",
+    );
+    return null;
+  };
+  const clearSource = () => {
+    setJobs([]);
+    setPick(0);
+  };
 
   const load = useCallback(
     () =>
@@ -118,7 +197,9 @@ export function AutoDraftPanel({
         body: JSON.stringify(body),
       });
       setMessage(
-        "作り始めました。数十分かかります。この画面を閉じても裏で進みます。",
+        body.mtg_text?.trim()
+          ? "作り始めました。MTGの記録を読むので10〜15分ほどかかります。この画面を閉じても裏で進みます。"
+          : "作り始めました。初稿は数分でできます。この画面を閉じても裏で進みます。",
       );
       await load();
       return true;
@@ -149,7 +230,7 @@ export function AutoDraftPanel({
       <h2>裏で作る（MiniMax）</h2>
       <p className="note">
         顧客の求人票だけなら初稿、初回MTGの記録もあれば MTG
-        を反映して作ります。作るのは84列の本文で、数十分かかります。閉じても裏で進み、下の一覧から開けます。
+        を反映して作ります。作るのは84列の本文です。初稿は数分、MTGの記録を入れると10〜15分ほどかかります。閉じても裏で進み、下の一覧から開けます。
       </p>
       <label htmlFor="autoTitle">職種名</label>
       <input
@@ -162,16 +243,95 @@ export function AutoDraftPanel({
         }}
         disabled={busy}
       />
-      <label htmlFor="autoPosting">顧客の求人票</label>
-      <textarea
-        id="autoPosting"
-        value={posting}
-        onChange={(e) => {
-          setPosting(e.target.value);
-        }}
-        disabled={busy}
-        placeholder="顧客からもらった求人票の本文を貼り付けてください。"
-      />
+      <label>顧客の求人票</label>
+      <div className="tabs" role="tablist" aria-label="求人票の入れ方">
+        {(
+          [
+            ["paste", "貼り付け"],
+            ["url", "URL"],
+            ["file", "ファイル（PDF・HTML・Excel・CSV）"],
+          ] as const
+        ).map(([k, label]) => (
+          <button
+            key={k}
+            type="button"
+            role="tab"
+            aria-selected={source === k}
+            className={`tab${source === k ? " on" : ""}`}
+            disabled={busy}
+            onClick={() => {
+              setSource(k);
+              clearSource();
+            }}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {source === "paste" ? (
+        <textarea
+          id="autoPosting"
+          aria-label="顧客の求人票"
+          value={posting}
+          onChange={(e) => {
+            setPosting(e.target.value);
+          }}
+          disabled={busy}
+          placeholder="顧客からもらった求人票の本文を貼り付けてください。"
+        />
+      ) : null}
+      {source === "url" ? (
+        <input
+          id="autoUrl"
+          type="url"
+          aria-label="求人票のURL"
+          value={url}
+          onChange={(e) => {
+            setUrl(e.target.value);
+            clearSource();
+          }}
+          disabled={busy}
+          placeholder="https://…（他の媒体の掲載ページなど）"
+        />
+      ) : null}
+      {source === "file" ? (
+        <>
+          <input
+            id="autoFile"
+            type="file"
+            aria-label="求人票のファイル"
+            accept={FILE_ACCEPT}
+            onChange={(e) => {
+              setFile(e.target.files?.[0] ?? null);
+              clearSource();
+            }}
+            disabled={busy}
+          />
+          <div className="hint">
+            ハローワークの求人票などの PDF（文字の入ったもの）、求人ページの
+            HTML、Excel（.xlsx）・CSV（1行1求人）が読めます。
+          </div>
+        </>
+      ) : null}
+      {jobs.length > 1 ? (
+        <div>
+          <label htmlFor="autoPick">使う求人</label>
+          <select
+            id="autoPick"
+            value={pick}
+            onChange={(e) => {
+              setPick(Number(e.target.value));
+            }}
+            disabled={busy}
+          >
+            {jobs.map((j, i) => (
+              <option key={i} value={i}>
+                {j.title_hint || `求人 ${String(i + 1)}`}
+              </option>
+            ))}
+          </select>
+        </div>
+      ) : null}
       <label htmlFor="autoMtg">初回MTGの文字起こし・メモ（任意）</label>
       <textarea
         id="autoMtg"
@@ -182,24 +342,75 @@ export function AutoDraftPanel({
         disabled={busy}
         placeholder="MTG の後なら貼り付けてください。求人票が無くても作れます。"
       />
+      <input
+        id="autoMtgFile"
+        type="file"
+        aria-label="初回MTGの文字起こしのファイル"
+        accept=".vtt,.txt"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (!f) return;
+          void f.text().then((t) => {
+            setMtg(/\.vtt$/i.test(f.name) ? vttToText(t) : t);
+          });
+        }}
+        disabled={busy}
+      />
+      <div className="hint">
+        Zoom
+        の文字起こしのファイル（.vtt）やテキスト（.txt）を選ぶと、上の欄に読み込みます。
+      </div>
       <div style={{ marginTop: "8px" }}>
         <button
           type="button"
           className="btn"
-          disabled={busy || (!posting.trim() && !mtg.trim())}
+          disabled={
+            busy ||
+            (!mtg.trim() &&
+              ((source === "paste" && !posting.trim()) ||
+                (source === "url" && !url.trim()) ||
+                (source === "file" && !file)))
+          }
           onClick={() => {
-            const stage = mtg.trim() ? "full" : "first";
-            void start({
-              stage,
-              title,
-              posting_text: posting,
-              mtg_text: mtg,
-            }).then((ok) => {
+            void (async () => {
+              setBusy(true);
+              setMessage("");
+              let text: string | null = "";
+              try {
+                const hasPosting =
+                  (source === "paste" && posting.trim()) ||
+                  (source === "url" && url.trim()) ||
+                  (source === "file" && file);
+                if (hasPosting) {
+                  setMessage("求人票を読み取っています…");
+                  text = await resolvePosting();
+                }
+              } catch (e) {
+                setMessage(
+                  e instanceof Error
+                    ? e.message
+                    : "求人票を読み取れませんでした。",
+                );
+                setBusy(false);
+                return;
+              }
+              setBusy(false);
+              if (text === null) return;
+              const stage = mtg.trim() ? "full" : "first";
+              const ok = await start({
+                stage,
+                title,
+                posting_text: text,
+                mtg_text: mtg,
+              });
               if (ok) {
                 setPosting("");
                 setMtg("");
+                setUrl("");
+                setFile(null);
+                clearSource();
               }
-            });
+            })();
           }}
         >
           {mtg.trim() ? "MTGを反映して作る" : "初稿を作る"}
