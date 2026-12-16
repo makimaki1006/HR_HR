@@ -637,7 +637,7 @@ async fn finish_common(
     let mm = super::finish::minimax()?;
     let ng = handlers::load_ng_rules().ok()?;
     let title = source.row.get("案件名").cloned().unwrap_or_default();
-    let (brief, _) = super::finish::brief_for(&mm, &source.body, &title, "").await;
+    let (brief, _) = super::finish::brief_for(&mm, &source.body, &title, "", false).await;
     let bodies: Vec<String> = std::iter::once(source.body.clone())
         .chain(source.comparisons.iter().map(|c| c.body.clone()))
         .collect();

@@ -677,7 +677,8 @@ avoided_overlap には、競合と重なるため主軸にしなかった訴求�
                         .unwrap_or(""),
                     result.get("persona").and_then(Value::as_str).unwrap_or("")
                 );
-                let (brief, _) = crate::job_gen::finish::brief_for(&mm, &client, "", &given).await;
+                let (brief, _) =
+                    crate::job_gen::finish::brief_for(&mm, &client, "", &given, true).await;
                 let fields = vec![
                     (
                         "/title".to_string(),
@@ -3478,6 +3479,7 @@ pub async fn jobgen_hrhacker(Json(body): Json<Value>) -> Json<Value> {
             &source,
             &body_str(&body, "job_title"),
             &strategy_hint,
+            false,
         )
         .await;
         let mut slots = crate::job_gen::finish::hrhacker_slots(&best_raw);
