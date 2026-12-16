@@ -276,6 +276,116 @@ async fn mtg_points(mm: &MiniMax, digest_text: &str) -> Result<String, String> {
     Ok(points.join("\n"))
 }
 
+/// MiniMax に JSON で答えさせる (既存の求人票生成の指示をそのまま使うため)。答えから JSON を取り出し、
+/// 必要なキーがそろわなければ 1 回だけやり直す。
+async fn minimax_json(mm: &MiniMax, prompt: &str, schema: &Value) -> Result<Value, String> {
+    let full = format!(
+        "{prompt}\n\n# 出力の形 (JSON Schema。キー名は 1 文字も変えない)\n{}\n説明やコードブロックは付けず、JSON だけを出力してください。",
+        serde_json::to_string(schema).unwrap_or_default()
+    );
+    let required: Vec<String> = schema["required"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut last = String::new();
+    for _ in 0..2 {
+        let text = mm.chat(&full, Think::High).await?;
+        match crate::crm::talk_review::judge::extract_json(&text) {
+            Some(v) if required.iter().all(|k| v.get(k).is_some()) => return Ok(v),
+            Some(v) => {
+                last = format!(
+                    "答えの形が崩れた (キー: {})",
+                    v.as_object()
+                        .map(|o| o.keys().cloned().collect::<Vec<_>>().join(","))
+                        .unwrap_or_default()
+                )
+            }
+            None => {
+                last = format!(
+                    "JSON が読めない: {}",
+                    text.chars().take(200).collect::<String>()
+                )
+            }
+        }
+    }
+    Err(last)
+}
+
+/// ②-2 市場分析とペルソナ (12-16 藤巻さん: 既存の求人票生成のように、ペルソナに合わせて打ち出しを変えるくらいは変えてよい)。
+/// 今の求人票生成の指示 (strategy.rs) と職種ごとの知識をそのまま使い、MiniMax で答えさせる。
+/// 失敗しても作成は止めない (分析なしで書く)。
+async fn analysis_and_persona(mm: &MiniMax, source: &str, title: &str) -> Value {
+    let bundle = super::knowledge::lookup_default(title).ok();
+    let knowledge = bundle
+        .as_ref()
+        .filter(|b| !b.sections.is_empty())
+        .map(super::knowledge::bundle_to_text)
+        .unwrap_or_default();
+    let analysis = match minimax_json(
+        mm,
+        &super::strategy::build_analyze_prompt(source, &knowledge),
+        &super::strategy::analyze_schema(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return json!({"error": format!("市場分析: {e}")}),
+    };
+    let personas = minimax_json(
+        mm,
+        &super::strategy::build_personas_prompt(source, &analysis, 3),
+        &super::strategy::personas_schema(),
+    )
+    .await
+    .map(|v| v["personas"].clone())
+    .unwrap_or(Value::Null);
+    json!({
+        "category": bundle.map(|b| b.category).unwrap_or_default(),
+        "knowledge_used": !knowledge.is_empty(),
+        "analysis": analysis,
+        "personas": personas,
+    })
+}
+
+/// 文章の工程に渡す、市場分析と主な対象のペルソナの説明。
+fn strategy_brief(strategy: &Value) -> String {
+    let list = |k: &str| {
+        strategy["analysis"][k]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|t| format!("・{t}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    };
+    if strategy.get("analysis").is_none() {
+        return String::new();
+    }
+    let mut out = format!(
+        "【市場分析】\n目に見える強み:\n{}\n隠れた強み (求職者にとっての本当の価値):\n{}\n応募をためらわせそうな点:\n{}\n",
+        list("surface_strengths"),
+        list("hidden_strengths"),
+        list("bottlenecks")
+    );
+    if let Some(p) = strategy["personas"].as_array().and_then(|a| a.first()) {
+        out.push_str(&format!(
+            "\n【主な対象 (ペルソナ)】{}\n人物像: {}\n今の不満: {}\n悩み: {}\n",
+            p["label"].as_str().unwrap_or(""),
+            p["profile"].as_str().unwrap_or(""),
+            p["dissatisfaction"].as_str().unwrap_or(""),
+            p["pain"].as_str().unwrap_or("")
+        ));
+    }
+    out
+}
+
 /// ② 事実: 8 項目を「項目<TAB>値<TAB>引用」で受け、引用が原文にあるかをコードで照合する。
 async fn facts(mm: &MiniMax, source: &str) -> Result<job_types::ExtractedFacts, String> {
     let labels = FACT_LABELS
@@ -352,8 +462,47 @@ fn appeal_issues(
     if let Some(r) = repeated(text) {
         more.push(format!("同じ言い回しの繰り返し: 「{r}」"));
     }
+    for w in ["承担", "，承", "的工作", "岗位"] {
+        if text.contains(w) {
+            more.push(format!("日本語以外の混じり: {w}"));
+        }
+    }
+    for w in ["今の文", "指摘:", "ペルソナ", "主な対象"] {
+        if text.contains(w) {
+            more.push(format!("作り方の言葉が混じった: {w}"));
+        }
+    }
+    // 採用の法令で求人広告に使えない言葉のうち、共通の NG 一覧に無いもの (12-16 藤巻さん指定のページから)。
+    for w in [
+        "若者",
+        "若い方",
+        "ミセス",
+        "外国人不可",
+        "日本国籍",
+        "在住の方",
+        "身長",
+        "根性",
+    ] {
+        if text.contains(w) {
+            more.push(format!("求人広告に使えない言葉: {w}"));
+        }
+    }
     if key == "job_description" {
-        for w in ["変更範囲", "所在地は", "勤務地は", "〒"] {
+        for w in [
+            "変更範囲",
+            "担当範囲は",
+            "会社の定める",
+            "所在地は",
+            "勤務地は",
+            "〒",
+            "月給",
+            "日給",
+            "時給",
+            "年収",
+            "試用期間",
+            "面接",
+            "応募は",
+        ] {
             if text.contains(w) {
                 more.push(format!("仕事内容に書かない内容: {w}"));
             }
@@ -598,6 +747,7 @@ async fn write_appeal(
     source: &str,
     facts_text: &str,
     digest_text: &str,
+    brief: &str,
     base: &BTreeMap<String, String>,
     notes: &[String],
 ) -> Result<Value, String> {
@@ -614,7 +764,7 @@ async fn write_appeal(
 - メリットは仕事内容と食い違わないようにする (誰が何をするかを仕事内容と同じにする)。\n\
 - 地名は、資料に勤務地として書かれているものだけを勤務地として書く (「〇〇から通勤」の〇〇を勤務地にしない)。\n\
 - 仕事内容は段落の文章で書き、1 文ごとに改行しない。応募条件 (必須の免許、経験不問など) は仕事内容に書かない。\n\
-- 仕事内容は資料にある情報だけで 300〜600 字程度にする。同じことを繰り返して字数を埋めない。同じ言葉 (「確認する」など) を何度も使わない。\n\
+- 仕事内容は 400〜800 字程度にする。同じことを繰り返して字数を埋めない。同じ言葉 (「確認する」など) を何度も使わない。\n\
 - 年数・期間・人数は、資料 (要点) に、その意味ではっきり書かれているものだけを使う。\n\
 - 研修・見学など入社後の流れは、仕事の中身と分けて書く (「見学する仕事」のように読めないようにする)。\n\
 - 初回MTGの文字起こしには聞き間違いがある。前後から明らかな場合だけ直す (例: 「会場コンテナ」→「海上コンテナ」)。明らかでなければその語は使わない。\n\
@@ -623,6 +773,18 @@ async fn write_appeal(
 【資料 (訴求の材料。事実・数字は資料にあるものだけを使う)】\n{}\n\n",
         source.chars().take(15_000).collect::<String>()
     );
+    if !brief.is_empty() {
+        hint.push_str(&format!(
+            "{brief}\n上の市場分析と主な対象に向けて書く (12-16: 元の求人を並べ替えただけにしない)。\n\
+- 求職者の目線で書く (「会社が何をするか」ではなく「どんな仕事で、何が得られ、どんな人に合うか」)。\n\
+- 主な対象の悩みに答える打ち出しにし、隠れた強みを言葉にする。応募をためらわせそうな点には、資料にある事実で安心材料を示す。\n\
+- 仕事内容は、どんな仕事か・1日や入社後の流れ・向いている人、のように区切って書く (資料にある範囲で)。\n\
+- 市場分析とペルソナは打ち出しの方向にだけ使う。資料に無い事実・数字・待遇は足さない。\n\
+- ペルソナの年齢・性別・家族構成・国籍・住んでいる所は文章に書かない (「20代の」「主婦の方」「ママ」「若い方」「男性が活躍」なども不可。法令で求人広告に使えない)。\
+ペルソナには、年齢や性別ではなく、悩み・今の状況・得たいもの (例: 未経験から手に職をつけたい、夜勤をやめたい、大型免許を活かしたい) で語りかける。\n\
+- 「明るい方」「元気な方」「体力に自信」「やりがい」「成長できる環境」「福利厚生充実」のような抽象的な言葉は使わず、具体的な仕事・制度で書く。\n\n"
+        ));
+    }
     if !digest_text.is_empty() && !source.contains(digest_text) {
         hint.push_str(&format!(
             "初回MTGで話したこと (求める人物・職場の様子・採用の背景・魅力を訴求に生かす。年齢・性別の希望は書かない。\
@@ -798,6 +960,124 @@ async fn llm_review(
         .collect()
 }
 
+/// ④-2 ペルソナ向けの書き直し (12-16 藤巻さん: 元の求人を少し変えただけでは AI を通した意味が無い。ペルソナに向けて言葉の向きを合わせる)。
+/// 事実の確かめが済んだ本文 3 列 (キャッチコピー・仕事内容・メリット) を、主な対象に向けて書き直させる。
+/// 書き直した列は、コードの検査と再レビューで重大な指摘が無いものだけ差し替える (だめなら元の版を残す)。
+async fn persona_rewrite(
+    mm: &MiniMax,
+    source: &str,
+    brief: &str,
+    generated: &mut BTreeMap<String, hrhacker::GeneratedField>,
+    ng: &super::ng_words::NgRules,
+) -> Value {
+    const KEYS: [&str; 3] = ["catch_copy", "job_description", "merit"];
+    if brief.is_empty() {
+        return json!({"used": false, "reason": "no_persona"});
+    }
+    let current: Vec<(String, String)> = KEYS
+        .iter()
+        .filter_map(|k| {
+            generated
+                .get(*k)
+                .filter(|g| g.status == "generated_verified" && !g.value.trim().is_empty())
+                .map(|g| (k.to_string(), g.value.clone()))
+        })
+        .collect();
+    if current.is_empty() {
+        return json!({"used": false, "reason": "empty"});
+    }
+    let mut current = current;
+    let mut changed: Vec<String> = Vec::new();
+    let mut last_rejected: Vec<String> = Vec::new();
+    let mut notes = String::new();
+    // 検査で外れた列は、理由を添えて 1 回だけ書き直させる。
+    for _attempt in 0..2 {
+        if current.is_empty() {
+            break;
+        }
+        let body = current
+            .iter()
+            .map(|(k, v)| format!("{k}\t{}", v.replace('\n', "／")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let prompt = format!(
+            "次は求人票の文章です。事実の確認は済んでいます。これを、下の主な対象 (ペルソナ) に届くように書き直してください。\n\n\
+    {brief}\n\
+    書き直し方:\n\
+    - 会社の説明から始めない。対象の悩みや望みに応える一言から始め、「どんな仕事か」「入社後の流れ」「こんな方に合います」の順に、【】の小見出しを付けて区切る (資料に材料が無い見出しは作らない)。\n\
+    - 求職者に語りかける書き方 (です・ます) にする。応募をためらわせそうな点には、資料にある事実を安心材料として添える。\n\
+    - キャッチコピーは対象の望みに刺さる短い一文 (40 字程度) にする。給与・金額・日数などの数字はキャッチコピーとメリットに入れない。\n\
+    - メリットは 3〜4 行、1 行 30 字程度まで (全体で 130 字以内)、1 行 1 つ、行の頭に「・」、対象にとっての良さが分かる言い方にする。\n\
+    - 期間・人数などの数字は、今の文章と同じ書き方のまま使う (「3カ月」を「3か月」にしない)。今の文章に無い数字を作らない。\n\
+    守ること:\n\
+    - 事実・数字・条件は今の文章と元の資料にあるものだけ。足さない・変えない・大げさにしない (「必ず」「誰でも」「日本一」なども書かない)。\n\
+    - ペルソナの年齢・性別・家族構成・国籍・住んでいる所は書かない (「20代」「主婦」「ママ」「若い方」「男性」なども不可)。年齢・性別ではなく、悩み・状況・望みで語りかける。\n\
+    - メリットには、雇用形態・給与・手当・賞与・昇給・休日・休暇・定年・再雇用などの条件を書かない (条件は別の欄にある)。仕事の中身・育ち方・働き方の良さを書く。定年・年齢に触れない。\n\
+    - 「明るい方」「元気な方」「やりがい」「成長できる環境」のような抽象的な言葉は使わない。給与・休日・保険・会社の住所・業務の変更範囲は仕事内容に書かない。日本語だけで書く。\n\
+    - 出力の形: 1 行に 1 項目、「キー<TAB>本文」。キーは {}。本文の改行は「／」にする。前置きや説明は書かない。\n\n\
+    {notes}【元の資料】\n{}\n\n【今の文章】\n{body}",
+            current.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(" / "),
+            source.chars().take(30_000).collect::<String>()
+        );
+        let Ok(text) = mm.chat(&prompt, Think::High).await else {
+            break;
+        };
+        let mut raw = serde_json::Map::new();
+        for c in tab_lines(&text, 2) {
+            if current.iter().any(|(k, _)| *k == c[0]) {
+                raw.insert(c[0].clone(), Value::String(c[1].replace('／', "\n")));
+            }
+        }
+        // 「か月」「ヶ月」の書き方の揺れは、元の資料の書き方にそろえる (数字の照合で外れないように)。
+        for v in raw.values_mut() {
+            if let Value::String(t) = v {
+                for form in ["カ月", "ヶ月", "か月", "ケ月"] {
+                    if source.contains(form) {
+                        for other in ["カ月", "ヶ月", "か月", "ケ月"] {
+                            if other != form && !source.contains(other) {
+                                *t = t.replace(other, form);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        let mut checked = hrhacker::validate_generated(source, &Value::Object(raw), ng);
+        let mut rejected: Vec<(String, String)> = Vec::new();
+        checked.retain(|k, g| {
+            let ok = current.iter().any(|(c, _)| c == k)
+                && g.status == "generated_verified"
+                && !g.value.trim().is_empty()
+                && appeal_issues(k, &g.value, source, ng).is_empty();
+            if !ok && current.iter().any(|(c, _)| c == k) {
+                let mut why = g.issues.clone();
+                why.extend(appeal_issues(k, &g.value, source, ng));
+                rejected.push((k.clone(), why.join(" / ")));
+            }
+            ok
+        });
+        let found = llm_review(mm, source, &checked).await;
+        for (k, g) in checked {
+            if let Some((true, why)) = found.get(&k) {
+                rejected.push((k, format!("再レビュー {why}")));
+                continue;
+            }
+            if let Some(slot) = generated.get_mut(&k) {
+                slot.value = g.value;
+                changed.push(k);
+            }
+        }
+        last_rejected = rejected.iter().map(|(k, w)| format!("{k}: {w}")).collect();
+        current.retain(|(k, _)| rejected.iter().any(|(r, _)| r == k));
+        notes = format!(
+            "# 前回の書き直しで外れた理由 (必ず直す)\n{}\n\n",
+            last_rejected.join("\n")
+        );
+    }
+    json!({"used": true, "changed": changed, "rejected": last_rejected})
+}
+
 /// ⑤ Gemini の仕上げ (12-16 藤巻さん提案: 作るのは MiniMax、最後の確認だけ Gemini。Gemini は無料の枠の内)。
 /// 中国語などの混じり・不自然な日本語・話し言葉・繰り返し・資料との食い違いだけを直させる。事実・数字は変えさせない。
 /// 直した文はコードの検査をもう一度通し、通った列だけ差し替える。Gemini が使えないとき (鍵が無い・枠の上限・混雑) は飛ばす。
@@ -931,13 +1211,18 @@ async fn run_pipeline(
     progress("労働条件の抜き出し");
     // 労働条件の抜き出しは同じ依頼を 2 本同時に回し、照合を通った項目を合わせる (12-16: 求人票の PDF の表から
     // 読むと、回ごとに雇用形態・勤務時間が抜けたり入ったりした)。同時なので時間は増えない。
-    let (facts_r, facts_r2, points) = tokio::join!(facts(mm, &source), facts(mm, &source), async {
-        if digest_text.is_empty() {
-            String::new()
-        } else {
-            mtg_points(mm, &digest_text).await.unwrap_or_default()
+    let (facts_r, facts_r2, strategy, points) = tokio::join!(
+        facts(mm, &source),
+        facts(mm, &source),
+        analysis_and_persona(mm, &source, &input.title),
+        async {
+            if digest_text.is_empty() {
+                String::new()
+            } else {
+                mtg_points(mm, &digest_text).await.unwrap_or_default()
+            }
         }
-    });
+    );
     let mut facts = match (facts_r, facts_r2) {
         (Ok(a), Ok(b)) => {
             let mut merged = a;
@@ -956,6 +1241,7 @@ async fn run_pipeline(
         (Err(e), Err(_)) => return Err(e),
     };
     lap("労働条件の抜き出し・MTG の要点", &mut timings);
+    let brief = strategy_brief(&strategy);
     // 文章の工程には、抜き書きの代わりに整理した要点を渡す (要点が作れなければ抜き書きのまま)。
     let digest_for_writing = if points.is_empty() {
         digest_text.clone()
@@ -1003,6 +1289,7 @@ async fn run_pipeline(
             &source,
             &raw_facts_text,
             &digest_for_writing,
+            &brief,
             &base_appeal,
             &[]
         ),
@@ -1011,6 +1298,7 @@ async fn run_pipeline(
             &source,
             &raw_facts_text,
             &digest_for_writing,
+            &brief,
             &base_appeal,
             &[]
         ),
@@ -1076,6 +1364,7 @@ async fn run_pipeline(
                             &source,
                             &facts_text,
                             &digest_for_writing,
+                            &brief,
                             &base_appeal,
                             &notes,
                         )
@@ -1155,6 +1444,9 @@ async fn run_pipeline(
             g.value.clear();
         }
     }
+    progress("ペルソナ向けに書き直す");
+    let rewrite = persona_rewrite(mm, &source, &brief, &mut generated, &ng).await;
+    lap("ペルソナ向けに書き直す", &mut timings);
     progress("仕上げ (Gemini)");
     let polish = gemini_polish(&source, &mut generated, &ng).await;
     lap("仕上げ（Gemini）", &mut timings);
@@ -1185,6 +1477,8 @@ async fn run_pipeline(
         "digest": digest_info,
         "mtg_points": points,
         "polish": polish,
+        "strategy": strategy,
+        "persona_rewrite": rewrite,
         "tidy_notes": tidy_notes,
         "review_notes": review_notes,
         "hrhacker": hr,
