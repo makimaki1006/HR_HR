@@ -157,6 +157,19 @@ regex!(HOLD, r"シンギング|ボウル");
 static ABSENT_FIX: LazyLock<Regex> =
     LazyLock::new(|| re(&ABSENT_WORD_SRC.replace("|いません|", "|(?<![すさ])いません|")));
 regex!(HOLD_HELLO, r"もしもし|です|と申します");
+// 受付の止め (2026-12-16 ユーザー決定: 受付が名乗らず・取り次がずに会社として答えた電話は「担当者と話せていない」)
+regex!(
+    REQ_PERSON,
+    r"いらっしゃ|おられ|お手すき|手すき|ご在席|在席|おつなぎ|お繋ぎ|戻り(ありました|ですか|でしょうか|あります)|(様|さま|さん|担当[^。？?]{0,6})を?お願い(でき|いたし|します|致し)"
+);
+regex!(
+    SELF_ID,
+    r"私(?!ども)|わたし(?!ども)|わたくし(?!ども)|僕|本人|^(はい[、。]?\s*)?(です|でございます)(けれども|けれど|けど|が)"
+);
+regex!(
+    ASK_YOUKEN,
+    r"用件|どういう件|どういった件|どのような件|どういったこと|何の件|何のですか|何の(お電話|ご用)|どちら様|どういうご用|どういった内容|どのような内容"
+);
 regex!(JA, r"[぀-ヿ一-鿿]");
 regex!(
     EMPLOY_ONLY,
@@ -1318,6 +1331,73 @@ fn n1_check(
     )
 }
 
+/// 受付の止めの結果
+#[derive(Debug, Clone, PartialEq)]
+enum Gate {
+    /// 取り次がれず、受付で止まった
+    Reception,
+    /// 受付のあと、この発言で担当者が出た (名乗った・取り次がれた)
+    PersonAt(i64),
+}
+
+/// 営業が冒頭で人を呼んだ (「○○さん／担当の方いらっしゃいますか」) のに、直後の先方の返事が
+/// 用件の聞き返しか不在で、名乗りも無い電話を受付とみなす。その後に名乗り・取り次ぎがあればそこから担当者。
+/// どちらも無ければ受付で止まった。MiniMax の答えによらずコードで決める。人を呼んでいない電話は None (N1 のまま)。
+fn reception_gate(c: &Ctx, hi: i64) -> Option<Gate> {
+    let req = c
+        .turns
+        .iter()
+        .filter(|t| t.sp == "営" && t.n <= hi)
+        .take(2)
+        .find(|t| hit(&REQ_PERSON, &t.text))?
+        .n;
+    let sen: Vec<&GTurn> = c
+        .turns
+        .iter()
+        .filter(|t| t.sp == "先" && t.n > req && t.n <= hi)
+        .collect();
+    let g = sen.first()?;
+    if hit(&SELF_ID, &g.text) || !(hit(&ASK_YOUKEN, &g.text) || hit(&ABSENT_FIX, &g.text)) {
+        return None;
+    }
+    for (i, t) in sen.iter().enumerate().skip(1) {
+        if hit(&SELF_ID, &t.text) || hit(&CHANGED_STRONG, &t.text) {
+            return Some(Gate::PersonAt(t.n));
+        }
+        if hit(&HANDOFF_WORD, &t.text) {
+            let next: Vec<&&GTurn> = sen.iter().skip(i + 1).take(2).collect();
+            if next.iter().any(|u| hit(&ABSENT_FIX, &u.text)) {
+                return Some(Gate::Reception);
+            }
+            return Some(Gate::PersonAt(next.first().map_or(t.n, |u| u.n)));
+        }
+    }
+    Some(Gate::Reception)
+}
+
+/// N1 の答えに受付の止めを当てる
+fn apply_gate(c: &Ctx, mut n1: Value) -> Value {
+    let hi = c.last.min(40);
+    match reception_gate(c, hi) {
+        None => {}
+        Some(Gate::Reception) => {
+            n1["gate"] = json!("受付で止まった");
+            n1["reached"] = json!(false);
+            n1["reached_turn"] = Value::Null;
+            n1["person"] = json!(PERSON_KINDS[2]);
+            n1["reception"] = json!(true);
+        }
+        Some(Gate::PersonAt(t)) => {
+            n1["gate"] = json!(format!("受付のあと {t} で担当者"));
+            n1["reached"] = json!(true);
+            n1["reached_turn"] = json!(t);
+            n1["person"] = json!(PERSON_KINDS[0]);
+            n1["reception"] = json!(true);
+        }
+    }
+    n1
+}
+
 // ---- N2 ----
 
 fn n2_prompt(c: &Ctx, start: i64) -> String {
@@ -2099,7 +2179,7 @@ pub async fn run<C: Chat>(
     }
     let mut h = Harness::new(chat, turns, jst_day(call_ms));
     let mut facts = Map::new();
-    let n1 = h.n1().await?;
+    let n1 = h.n1().await?.map(|v| apply_gate(&h.ctx, v));
     facts.insert("N1".into(), n1.clone().unwrap_or(Value::Null));
     let Some(n1) = n1 else {
         return Ok(GraphResult {
