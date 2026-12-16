@@ -627,6 +627,20 @@ pub fn finish(
         csv,
     })
 }
+/// 仕上げに使う時間の上限。
+const FINISH_LIMIT: std::time::Duration = std::time::Duration::from_secs(480);
+/// 仕上げる項目 (訴求の主な項目だけ。26 項目すべてだと時間がかかりすぎる)。
+const FINISH_KEYS: [&str; 8] = [
+    "job_title",
+    "catch_copy",
+    "job_description",
+    "merit",
+    "supplement_1_body",
+    "supplement_2_body",
+    "supplement_3_body",
+    "supplement_4_body",
+];
+
 /// 共通の仕上げ (finish.rs) を通す。MiniMax の鍵が無ければ何もしない (None)。
 async fn finish_common(
     source: &Source,
@@ -654,6 +668,7 @@ async fn finish_common(
     };
     let mut slots: Vec<super::finish::Slot> = GENERATED
         .iter()
+        .filter(|(key, _, _)| FINISH_KEYS.contains(key))
         .filter_map(|(key, column, _)| {
             let t = raw.get(*key).and_then(Value::as_str)?;
             let persona = matches!(*key, "catch_copy" | "job_description" | "merit");
@@ -698,6 +713,7 @@ where
     F: Fn(String, Value, f64) -> Fut,
     Fut: Future<Output = anyhow::Result<Value>>,
 {
+    let started = std::time::Instant::now();
     let instructions: BTreeMap<String, String> =
         serde_json::from_str(include_str!("rikurozi_instructions.json"))?;
     let comparisons: Vec<_> = source
@@ -748,7 +764,20 @@ where
         result.regeneration_count = regeneration_count;
         if regeneration_count == 2 || !result.comparisons.iter().any(|c| c.too_similar) {
             // 仕上げの一連 (12-17: 自動作成と同じ)。仕上げで基準・AirWork と重なる文にならないよう、重なりも検査に入れる。
-            let finished = finish_common(source, &raw, threshold, min_chars).await;
+            // 案の作成の上限 (RUN_LIMIT) の残りの中だけで仕上げる。間に合わなければ仕上げる前の案を返す
+            // (12-17 本番: 26 項目すべてを仕上げて上限を超え、案が作れなくなった)。
+            let left = RUN_LIMIT
+                .saturating_sub(started.elapsed())
+                .saturating_sub(std::time::Duration::from_secs(90))
+                .min(FINISH_LIMIT);
+            let finished = if left < std::time::Duration::from_secs(120) {
+                None
+            } else {
+                tokio::time::timeout(left, finish_common(source, &raw, threshold, min_chars))
+                    .await
+                    .ok()
+                    .flatten()
+            };
             if let Some(raw2) = finished {
                 let mut result2 = finish(source, &raw2, threshold, min_chars)?;
                 result2.regeneration_count = regeneration_count;

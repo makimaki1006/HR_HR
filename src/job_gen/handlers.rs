@@ -687,7 +687,12 @@ avoided_overlap には、競合と重なるため主軸にしなかった訴求�
                         true,
                     ),
                     ("/lead".to_string(), "冒頭文".to_string(), None, true),
-                    ("/job_body".to_string(), "求人本文".to_string(), None, true),
+                    (
+                        "/job_body".to_string(),
+                        "求人本文 (条件の節を含む)".to_string(),
+                        None,
+                        true,
+                    ),
                 ];
                 let no_extra = crate::job_gen::finish::no_extra();
                 finish_info = crate::job_gen::finish::finish_json(
