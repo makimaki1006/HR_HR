@@ -6,7 +6,7 @@
 use super::{cli, db, readonly, time};
 use rusqlite::types::Value;
 use rusqlite::Connection;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const NOW: &str = "2027-01-31T00:00:00Z";
 
@@ -107,10 +107,10 @@ fn sorted(mut rows: Vec<Vec<String>>) -> Vec<Vec<String>> {
     rows
 }
 
-fn object_exists(conn: &Connection, name: &str) -> bool {
+fn object_exists(conn: &Connection, kind: &str, name: &str) -> bool {
     conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = ?1)",
-        [name],
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2)",
+        [kind, name],
         |row| row.get(0),
     )
     .unwrap()
@@ -128,17 +128,19 @@ fn member_row(conn: &Connection, day: &str, member_id: &str) -> Option<Vec<Strin
     .next()
 }
 
-/// `ops_v_unit_daily_metrics` の calls。
+/// `ops_v_unit_daily_metrics` の calls（同じ日・ユニットに重複行があれば見分ける）。
 fn unit_calls(conn: &Connection, day: &str, unit_id: &str) -> Option<String> {
-    rows(
+    let found = rows(
         conn,
         &format!(
             "SELECT calls FROM ops_v_unit_daily_metrics WHERE day = '{day}' AND unit_id = '{unit_id}'"
         ),
-    )
-    .into_iter()
-    .next()
-    .map(|row| row[0].clone())
+    );
+    assert!(
+        found.len() <= 1,
+        "同じ日・ユニットに重複行がある: {found:?}"
+    );
+    found.into_iter().next().map(|row| row[0].clone())
 }
 
 /// rusqlite のエラーの文言（トリガーの RAISE の文言を含む）。
@@ -173,6 +175,17 @@ fn parse_utc_accepts_only_utc_with_seconds() {
         "2027-01-05T01:30:00+09:00",
         "2027-01-05T01:30Z",
         "",
+        // 桁がそろっていないもの（Chrono 単体では読めてしまう）
+        "2027-1-5T1:30:00Z",
+        "2027-01-5T01:30:00Z",
+        "2027-01-05T1:30:00Z",
+        "2027-01-05T01:30:0Z",
+        // 区切り・末尾が違うもの
+        "2027-01-05t01:30:00Z",
+        "2027-01-05T01:30:00z",
+        "2027/01/05T01:30:00Z",
+        "2027-01-05T01:30:00Z ",
+        " 2027-01-05T01:30:00Z",
     ] {
         assert!(time::parse_utc(bad).is_err(), "{bad} はエラーになるはず");
     }
@@ -205,9 +218,39 @@ fn migrate_applies_only_once() {
 
 #[test]
 fn migrate_rejects_bad_now_without_creating_table() {
-    let mut conn = db::open_in_memory().unwrap();
-    assert!(db::migrate(&mut conn, "2027-01-31 00:00:00").is_err());
-    assert!(!object_exists(&conn, "ops_schema_migrations"));
+    for bad in [
+        "2027-01-31 00:00:00",
+        // 桁不足の --now（レビュー指摘: 適用されて applied_at に入力がそのまま保存されていた）
+        "2027-1-5T1:30:00Z",
+        "2027-01-31T00:00:00",
+    ] {
+        let mut conn = db::open_in_memory().unwrap();
+        assert!(
+            db::migrate(&mut conn, bad).is_err(),
+            "{bad} はエラーになるはず"
+        );
+        assert!(
+            !object_exists(&conn, "table", "ops_schema_migrations"),
+            "{bad} で履歴テーブルが作られてしまった"
+        );
+    }
+}
+
+#[test]
+fn cli_init_db_rejects_short_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ops.db");
+    let (code, out, err) = run_cli(
+        &["init-db", "--db", path.to_str().unwrap()],
+        "2027-1-5T1:30:00Z",
+    );
+    assert_eq!(code, 1);
+    assert!(out.is_empty());
+    assert!(!err.contains("2027-1-5"), "入力の本文が出ている: {err}");
+
+    // 履歴テーブルは作られていない（適用もされていない）
+    let conn = db::open(&path).unwrap();
+    assert!(!object_exists(&conn, "table", "ops_schema_migrations"));
 }
 
 #[test]
@@ -250,7 +293,7 @@ fn migrate_with_rolls_back_failed_file() {
         "SELECT version FROM ops_schema_migrations ORDER BY version",
     );
     assert_eq!(versions, vec![vec!["0001_ok".to_string()]]);
-    assert!(!object_exists(&conn, "bad_t"));
+    assert!(!object_exists(&conn, "table", "bad_t"));
 }
 
 // ---------------------------------------------------------------------
@@ -261,10 +304,21 @@ fn migrate_with_rolls_back_failed_file() {
 fn schema_has_all_tables_and_views() {
     let conn = migrated();
     for name in TABLES {
-        assert!(object_exists(&conn, name), "{name} が無い");
+        assert!(
+            object_exists(&conn, "table", name),
+            "テーブル {name} が無い"
+        );
+        assert!(
+            !object_exists(&conn, "view", name),
+            "{name} がビューになっている"
+        );
     }
     for name in VIEWS {
-        assert!(object_exists(&conn, name), "{name} が無い");
+        assert!(object_exists(&conn, "view", name), "ビュー {name} が無い");
+        assert!(
+            !object_exists(&conn, "table", name),
+            "{name} がテーブルになっている"
+        );
     }
     let settings = rows(&conn, "SELECT key, value FROM ops_settings");
     assert_eq!(
@@ -495,6 +549,104 @@ fn member_daily_metrics_match_expected_rows() {
 #[test]
 fn unit_daily_metrics_sum_members_of_the_day() {
     let conn = with_sample();
+    // 全行で比べる（列の順は day, unit_id, 9 指標）。
+    let actual = rows(&conn, "SELECT * FROM ops_v_unit_daily_metrics");
+    let expected = to_strings(&[
+        vec![
+            "2027-01-05",
+            "u-bpo-1",
+            "8",
+            "2",
+            "1",
+            "1",
+            "1",
+            "0",
+            "0",
+            "0",
+            "0",
+        ],
+        vec![
+            "2027-01-05",
+            "u-fs-1",
+            "10",
+            "3",
+            "2",
+            "1",
+            "1",
+            "0",
+            "0",
+            "0",
+            "0",
+        ],
+        vec![
+            "2027-01-06",
+            "u-fs-1",
+            "6",
+            "1",
+            "0",
+            "0",
+            "0",
+            "0",
+            "0",
+            "0",
+            "0",
+        ],
+        vec![
+            "2027-01-07",
+            "u-fs-2",
+            "4",
+            "0",
+            "0",
+            "0",
+            "0",
+            "0",
+            "0",
+            "0",
+            "0",
+        ],
+        vec![
+            "2027-01-08",
+            "u-fs-1",
+            "0",
+            "0",
+            "0",
+            "0",
+            "0",
+            "2",
+            "1",
+            "0",
+            "0",
+        ],
+        vec![
+            "2027-01-20",
+            "u-fs-1",
+            "0",
+            "0",
+            "0",
+            "0",
+            "0",
+            "0",
+            "0",
+            "1",
+            "0",
+        ],
+        vec![
+            "2027-02-01",
+            "u-fs-1",
+            "1",
+            "1",
+            "0",
+            "0",
+            "0",
+            "0",
+            "0",
+            "0",
+            "0",
+        ],
+    ]);
+    assert_eq!(sorted(actual), sorted(expected));
+
+    // 仕様書の個別の期待値も同じ
     assert_eq!(
         unit_calls(&conn, "2027-01-06", "u-fs-1").as_deref(),
         Some("6")
@@ -771,11 +923,11 @@ fn cli_init_db_is_idempotent() {
 
     let (code, out, _) = run_cli(&["init-db", "--db", path_str], NOW);
     assert_eq!(code, 0);
-    assert_eq!(out.trim(), "0001_init");
+    assert_eq!(out, "0001_init\n");
 
     let (code, out, _) = run_cli(&["init-db", "--db", path_str], NOW);
     assert_eq!(code, 0);
-    assert_eq!(out.trim(), "適用するマイグレーションはありません");
+    assert_eq!(out, "適用するマイグレーションはありません\n");
 }
 
 #[test]
@@ -808,7 +960,7 @@ fn cli_query_prints_rows() {
         NOW,
     );
     assert_eq!(code, 0);
-    assert_eq!(out.trim(), "10");
+    assert_eq!(out, "10\n");
 
     let (code, _, err) = run_cli(&["query", "--db", path_str, "DELETE FROM ops_members"], NOW);
     assert_eq!(code, 1);
@@ -820,4 +972,232 @@ fn cli_unknown_command_returns_two() {
     let (code, _, err) = run_cli(&["no-such-command"], NOW);
     assert_eq!(code, 2);
     assert!(err.contains("使い方"), "{err}");
+}
+
+// ---------------------------------------------------------------------
+// PR #604 のレビュー指摘の再現テスト
+// ---------------------------------------------------------------------
+
+/// 指標の版: 終了月が開始月以前の版（該当する月が 1 つもない版）は INSERT で拒否する。
+#[test]
+fn metric_definition_rejects_end_month_before_start() {
+    let conn = with_sample();
+    // 版 1 を閉じてから、終了月が開始月以前の版を入れようとする（版の重なりではない）
+    conn.execute(
+        "UPDATE ops_metric_definitions SET valid_to_month = '2027-02'
+           WHERE metric = 'won' AND version = 1",
+        [],
+    )
+    .unwrap();
+
+    for (from, to) in [("2027-03", "2027-02"), ("2027-03", "2027-03")] {
+        let e = error_text(conn.execute(
+            "INSERT INTO ops_metric_definitions (metric, version, source, valid_from_month, valid_to_month)
+               VALUES ('won', 2, 'hubspot', ?1, ?2)",
+            [from, to],
+        ));
+        assert!(e.contains("ops_metric_definition_"), "{from}〜{to}: {e}");
+    }
+
+    // 終了月が開始月より後なら入る
+    conn.execute(
+        "INSERT INTO ops_metric_definitions (metric, version, source, valid_from_month, valid_to_month)
+           VALUES ('won', 2, 'hubspot', '2027-02', '2027-03')",
+        [],
+    )
+    .unwrap();
+}
+
+/// 出来事の版の設定が壊れているとき、過少集計をそのまま返さない。
+///
+/// レビュー指摘の再現: v1 のアポを 1 件足すと正常な設定では 2 件。設定を消しても不正値にしても、
+/// 修正前は終了 0 で 1 件（過少集計）を返していた。
+#[test]
+fn broken_rule_version_is_detected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sample_db(&dir);
+    let path_str = path.to_str().unwrap();
+    let sql = "SELECT appointments FROM ops_v_member_daily_metrics WHERE day='2027-01-05' AND member_id='m-002'";
+
+    // v1 のアポを 1 件足す（手で入れた 1 件と合わせて、正常な設定なら 2 件）
+    let conn = db::open(&path).unwrap();
+    conn.execute(
+        "INSERT INTO ops_funnel_events (deal_id, member_id, event_type, occurred_at, occurred_date, source, source_event_key)
+           VALUES (1, 'm-002', 'appointment', '2027-01-05T02:00:00Z', '2027-01-05', 'hubspot',
+                   'derive:v1:appointment:sample-d-1:2027-01-05')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let (code, out, _) = run_cli(&["query", "--db", path_str, sql], NOW);
+    assert_eq!(code, 0);
+    assert_eq!(out, "2\n");
+
+    // 設定を消すと、CLI は数字を返す前にエラー。ビューは 0 行。
+    let conn = db::open(&path).unwrap();
+    conn.execute(
+        "DELETE FROM ops_settings WHERE key = 'funnel.rule_version'",
+        [],
+    )
+    .unwrap();
+    assert!(rows(&conn, "SELECT * FROM ops_v_member_daily_metrics").is_empty());
+    assert!(rows(&conn, "SELECT * FROM ops_v_unit_daily_metrics").is_empty());
+    drop(conn);
+
+    let (code, out, err) = run_cli(&["query", "--db", path_str, sql], NOW);
+    assert_eq!(code, 1);
+    assert!(out.is_empty(), "数字を返してはいけない: {out}");
+    assert!(err.contains("funnel.rule_version"), "{err}");
+
+    // 形が違う値（整数でない・0・先頭 0・空文字・空白入り）も同じ
+    for bad in ["abc", "0", "01", "", "9 "] {
+        let conn = db::open(&path).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO ops_settings (key, value) VALUES ('funnel.rule_version', ?1)",
+            [bad],
+        )
+        .unwrap();
+        assert!(
+            rows(&conn, "SELECT * FROM ops_v_member_daily_metrics").is_empty(),
+            "{bad:?} のとき 0 行のはず"
+        );
+        drop(conn);
+
+        let (code, out, err) = run_cli(&["query", "--db", path_str, sql], NOW);
+        assert_eq!(code, 1, "{bad:?}");
+        assert!(out.is_empty(), "{bad:?}: {out}");
+        if !bad.is_empty() {
+            assert!(!err.contains(bad), "入力の本文が出ている: {err}");
+        }
+    }
+
+    // 正常な値に戻すと 2 件に戻る
+    let conn = db::open(&path).unwrap();
+    conn.execute(
+        "UPDATE ops_settings SET value = '1' WHERE key = 'funnel.rule_version'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(member_row(&conn, "2027-01-05", "m-002").unwrap()[7], "2");
+}
+
+/// エラーに CLI の入力本文（サブコマンド名・パス）を出さない。
+#[test]
+fn errors_do_not_echo_input() {
+    // 未知のサブコマンド: 入力した名前は出ない
+    let marker = "しらないサブコマンド-サンプルA-0123";
+    let (code, _, err) = run_cli(&[marker], NOW);
+    assert_eq!(code, 2);
+    assert!(!err.contains(marker), "入力の本文が出ている: {err}");
+    assert!(err.contains("使い方"), "{err}");
+
+    // 存在しない --db: 入力したパスは出ない（query / init-db とも）
+    let dir = tempfile::tempdir().unwrap();
+    let marker_path = dir.path().join("架空のパス-サンプルA-0123.db");
+    let marker_str = marker_path.to_str().unwrap();
+    let (code, _, err) = run_cli(&["query", "--db", marker_str, "SELECT 1"], NOW);
+    assert_eq!(code, 1);
+    assert!(!err.contains("架空のパス"), "入力の本文が出ている: {err}");
+
+    let e = readonly::query_readonly(&marker_path, "SELECT 1").unwrap_err();
+    let text = format!("{e:#}");
+    assert!(!text.contains("架空のパス"), "入力の本文が出ている: {text}");
+    assert!(!marker_path.exists(), "ファイルが作られてしまった");
+
+    // 親ディレクトリを作れないパスでも出ない
+    let blocker = dir.path().join("マーカーの名前");
+    std::fs::write(&blocker, "x").unwrap();
+    let blocked = blocker.join("ops.db");
+    let (code, _, err) = run_cli(&["init-db", "--db", blocked.to_str().unwrap()], NOW);
+    assert_eq!(code, 1);
+    assert!(
+        !err.contains("マーカーの名前"),
+        "入力の本文が出ている: {err}"
+    );
+}
+
+/// 読み取り専用の接続でも `PRAGMA foreign_keys = ON` と `PRAGMA query_only = ON` が立っている。
+#[test]
+fn readonly_connection_sets_pragmas() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sample_db(&dir);
+
+    let conn = readonly::open_readonly(&path).unwrap();
+    let foreign_keys: i64 = conn
+        .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+        .unwrap();
+    let query_only: i64 = conn
+        .query_row("PRAGMA query_only", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(foreign_keys, 1);
+    assert_eq!(query_only, 1);
+    // 書き込みはできない
+    assert!(conn.execute("DELETE FROM ops_members", []).is_err());
+}
+
+/// 子プロセスで走らせる目印（相対パスの検証を CWD を変えて行うため）。
+const CHILD_ENV: &str = "RIKUROZI_OPS_TEST_CHILD";
+
+/// 存在確認と SQLite のオープンが同じファイルを開く（URI として解釈させない）。
+///
+/// 相対パス `file:...` は CWD 基準なので、この検証だけ一時ディレクトリを CWD にして
+/// テストバイナリ自身を子プロセスで走らせる（並列のテストの CWD は変えない）。
+#[test]
+fn readonly_opens_the_same_file_as_the_existence_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "rikurozi_ops::tests_rl01::readonly_relative_file_prefix_in_cwd",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .current_dir(dir.path())
+        .status()
+        .unwrap();
+    assert!(status.success(), "子プロセスの検証が失敗した");
+}
+
+/// 子プロセス専用（`RIKUROZI_OPS_TEST_CHILD=1` のときだけ本体を走らせる）。
+#[test]
+fn readonly_relative_file_prefix_in_cwd() {
+    if std::env::var(CHILD_ENV).is_err() {
+        return;
+    }
+
+    // URI として解釈されると開く先
+    let mut conn = db::open(Path::new("sample.db")).unwrap();
+    db::migrate(&mut conn, NOW).unwrap();
+    conn.execute(
+        "INSERT INTO ops_metrics (metric, label) VALUES ('marker', 'URI 側')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    // 存在確認が見る、名前が file: で始まる実在ファイル
+    let mut conn = db::open(Path::new("file:sample.db")).unwrap();
+    db::migrate(&mut conn, NOW).unwrap();
+    conn.execute(
+        "INSERT INTO ops_metrics (metric, label) VALUES ('marker', '実在ファイル側')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    assert!(Path::new("file:sample.db").exists());
+
+    // 存在確認が成功したファイルをそのまま読む（URI 側の値が出たら不一致）
+    let r = readonly::query_readonly(
+        Path::new("file:sample.db"),
+        "SELECT label FROM ops_metrics WHERE metric = 'marker'",
+    )
+    .unwrap();
+    assert_eq!(r, vec![vec!["実在ファイル側".to_string()]]);
+
+    // URI 写法（file:<絶対パス>）は、名前が file: で始まるファイルが無いのでエラー。ファイルも作らない。
+    let abs = std::fs::canonicalize("sample.db").unwrap();
+    let uri_style = format!("file:{}", abs.display());
+    assert!(readonly::query_readonly(Path::new(&uri_style), "SELECT 1").is_err());
+    assert!(!Path::new(&uri_style).exists());
 }
