@@ -1,0 +1,239 @@
+//! 読み取り専用の query（レビュー指摘 必-8、PR #602 レビュー 必-5）。
+//!
+//! 受け付けるのは SELECT / WITH と、許可した PRAGMA の 1 文だけ。
+//! rusqlite 0.32 の `prepare` は後ろの文を黙って捨てるので、1 文かどうかは自前の検査で確かめる。
+
+use anyhow::{anyhow, bail, Context, Result};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OpenFlags};
+use std::path::Path;
+
+/// 受け付ける PRAGMA の名前（大文字小文字は問わない）。
+const ALLOWED_PRAGMAS: [&str; 5] = [
+    "FOREIGN_KEY_CHECK",
+    "TABLE_INFO",
+    "TABLE_LIST",
+    "INDEX_LIST",
+    "INDEX_INFO",
+];
+
+const READONLY_MESSAGE: &str = "読み取り以外の SQL は受け付けません";
+const SINGLE_MESSAGE: &str = "1 つの文だけ受け付けます";
+
+/// 読み取り専用で開き、1 文だけ流し、結果を文字列で返す。
+///
+/// - `path` が無ければエラー（ファイルを作らない）。
+/// - 読み取り以外の SQL・2 文以上はエラー。エラーに SQL の本文は出さない。
+pub fn query_readonly(path: &Path, sql: &str) -> Result<Vec<Vec<String>>> {
+    if !path.exists() {
+        bail!("DB ファイルがありません: {}", path.display());
+    }
+    // URI フラグは付けない（パスをそのままファイル名として扱う）。
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("DB を読み取り専用で開けません: {}", path.display()))?;
+    conn.execute_batch("PRAGMA query_only = ON;")?;
+
+    let words = leading_words(sql);
+    match words.first().map(String::as_str) {
+        Some("SELECT") | Some("WITH") => {}
+        Some("PRAGMA") => {
+            let name = words.get(1).map(String::as_str).unwrap_or("");
+            if !ALLOWED_PRAGMAS.contains(&name) || sql.contains('=') {
+                bail!(READONLY_MESSAGE);
+            }
+        }
+        _ => bail!(READONLY_MESSAGE),
+    }
+
+    if !single_statement(sql) {
+        bail!(SINGLE_MESSAGE);
+    }
+
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|e| anyhow!("SQL を準備できません（{}）", sqlite_reason(&e)))?;
+    if !stmt.readonly() {
+        bail!(READONLY_MESSAGE);
+    }
+
+    let column_count = stmt.column_count();
+    let mut rows = stmt
+        .query(rusqlite::params![])
+        .map_err(|e| anyhow!("SQL を実行できません（{}）", sqlite_reason(&e)))?;
+
+    let mut result = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| anyhow!("結果を読めません（{}）", sqlite_reason(&e)))?
+    {
+        let mut values = Vec::with_capacity(column_count);
+        for i in 0..column_count {
+            let value = row
+                .get_ref(i)
+                .map_err(|e| anyhow!("結果を読めません（{}）", sqlite_reason(&e)))?;
+            values.push(match value {
+                ValueRef::Null => String::new(),
+                ValueRef::Integer(n) => n.to_string(),
+                ValueRef::Real(f) => f.to_string(),
+                ValueRef::Text(bytes) => String::from_utf8(bytes.to_vec())
+                    .map_err(|_| anyhow!("文字列が UTF-8 ではありません"))?,
+                ValueRef::Blob(_) => bail!("BLOB は表示できません"),
+            });
+        }
+        result.push(values);
+    }
+    Ok(result)
+}
+
+/// 先頭の空白と注釈（`--` 行と `/* */`）を飛ばして、最初の 2 語を大文字で返す。
+///
+/// 語は英数字と `_` の並び。それ以外の文字に当たったら止める。
+fn leading_words(sql: &str) -> Vec<String> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < chars.len() && words.len() < 2 {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == '-' && chars.get(i + 1) == Some(&'-') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'*') {
+            match skip_block_comment(&chars, i) {
+                Some(next) => {
+                    i = next;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        if c.is_ascii_alphanumeric() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            words.push(chars[start..i].iter().collect::<String>().to_uppercase());
+            continue;
+        }
+        break;
+    }
+    words
+}
+
+/// SQL が 1 文だけかを自前の検査で確かめる。
+///
+/// - `'…'`（中の `''` は 1 文字）・`"…"`・`` `…` ``・`[…]` の中と、`--` から行末、`/* … */` の中は読み飛ばす。
+/// - それ以外で最初に出た `;` の後ろに、空白と注釈以外の文字が 1 つでもあれば偽。
+/// - `;` が無い、または `;` の後ろが空白と注釈だけなら真。
+/// - 閉じていない引用・注釈は偽。
+pub(super) fn single_statement(sql: &str) -> bool {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut i = 0;
+    let mut seen_semicolon = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == '-' && chars.get(i + 1) == Some(&'-') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'*') {
+            match skip_block_comment(&chars, i) {
+                Some(next) => {
+                    i = next;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+
+        // ここから先は「文字」。`;` の後ろなら 2 文目。
+        if seen_semicolon {
+            return false;
+        }
+        if c == ';' {
+            seen_semicolon = true;
+            i += 1;
+            continue;
+        }
+        if c == '\'' || c == '"' || c == '`' {
+            match skip_quoted(&chars, i, c) {
+                Some(next) => {
+                    i = next;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        if c == '[' {
+            match skip_bracketed(&chars, i) {
+                Some(next) => {
+                    i = next;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `/*` の次から `*/` の後ろまでの位置を返す。閉じていなければ `None`。
+fn skip_block_comment(chars: &[char], start: usize) -> Option<usize> {
+    let mut i = start + 2;
+    while i + 1 < chars.len() {
+        if chars[i] == '*' && chars[i + 1] == '/' {
+            return Some(i + 2);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 引用符の次から、閉じる引用符の後ろまでの位置を返す（中の 2 連続は 1 文字）。
+fn skip_quoted(chars: &[char], start: usize, quote: char) -> Option<usize> {
+    let mut i = start + 1;
+    while i < chars.len() {
+        if chars[i] == quote {
+            if chars.get(i + 1) == Some(&quote) {
+                i += 2;
+                continue;
+            }
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `[` の次から `]` の後ろまでの位置を返す。
+fn skip_bracketed(chars: &[char], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    while i < chars.len() {
+        if chars[i] == ']' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// rusqlite のエラーを理由コードだけにまとめる（SQL の本文や SQLite のメッセージは出さない）。
+fn sqlite_reason(e: &rusqlite::Error) -> String {
+    match e.sqlite_error_code() {
+        Some(code) => format!("SQLite のエラーコード {code:?}"),
+        None => "SQLite のエラー".to_string(),
+    }
+}
