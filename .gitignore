@@ -162,3 +162,11 @@ test-results-pr/
 test-results-job-copy/
 test-results-crm-write-live/
 dist/
+
+# リクロジ FS・CS データ基盤（モック版）の手元の DB。架空のサンプルは src/rikurozi_ops/fixtures/ に置いて追跡する
+data/rikurozi_ops/
+*.sqlite
+*.sqlite3
+*-wal
+*-shm
+*-journal

@@ -38,6 +38,21 @@ Before changing Frontend architecture or implementing the Headless CRM, read:
     - benefit of keeping current decision
     - migration/reversal cost
 
+## Rikurozi FS / CS data foundation (`src/rikurozi_ops/`)
+
+Implementation agents working on this module (task IDs `RL01`〜`RL07`) must read, in this order:
+
+1. `docs/rikurozi_ops/tasks/README.md` (rules for implementers: allowed files, commands, branch / commit / PR format, what to do when unsure)
+2. The task spec itself (`docs/rikurozi_ops/tasks/RLxx-*.md`)
+3. `docs/architecture/rikurozi-ops-data-foundation.md` and ADR-041 in `docs/architecture/architecture-decisions.md`
+
+Key rules (details in the README):
+
+- Do not call HubSpot / Zoom / Google / Slack or any external service. Use only the fictional fixtures in `src/rikurozi_ops/fixtures/`.
+- This repository is public. Never commit real customer names, employee names, internal figures, or HubSpot data.
+- Do not wire the module into the app router, `main.rs`, the Dockerfile, or CI. Touch only the files listed in the task spec.
+- Do not merge or force-push. If an acceptance condition cannot be met as written, open the PR as a draft and ask; do not change the spec yourself.
+
 ## Workflow before implementation
 
 For a substantial CRM or frontend architecture task:
