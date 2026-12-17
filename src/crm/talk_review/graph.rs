@@ -209,6 +209,8 @@ regex!(
     HOLD_THEN_HELLO,
     r"(待って|待ち|お待ち)[^。？?]*[。？?、]\s*(あ、?\s*)?もしもし"
 );
+// 取り次ぎの後に受付が戻って会社として断った (2026-12-17 の 7 版目)
+regex!(GATE_REFUSE, r"お断り(する|して|させ)");
 // 取り次ぎの後に出た人の名乗り
 regex!(
     GATE_HELLO,
@@ -1393,8 +1395,8 @@ fn reception_gate(c: &Ctx, hi: i64) -> Option<Gate> {
         .iter()
         .filter(|t| t.sp == "営" && t.n <= hi)
         .collect();
-    // 出だしが聞き取れず発言が増えることがあるので、営業の最初の 3 発言まで見る
-    let req = ei.iter().take(3).find(|t| hit(&REQ_PERSON, &t.text))?;
+    // 出だしが聞き取れず発言が増えることがあるので、営業の最初の 4 発言まで見る
+    let req = ei.iter().take(4).find(|t| hit(&REQ_PERSON, &t.text))?;
     if hit(&RECOG, &req.text) {
         return None;
     }
@@ -1464,6 +1466,10 @@ fn reception_gate(c: &Ctx, hi: i64) -> Option<Gate> {
                 && (hit(&GATE_HANDOFF, &u.text) || hit(&NAME_Q, &u.text) || n.chars().count() < 6)
             {
                 continue;
+            }
+            // 取り次ぎの後に名乗らず「お断りしております」と会社として断った = 受付が戻ってきた
+            if !hello && hit(&GATE_REFUSE, &u.text) {
+                return Some(Gate::Reception);
             }
             return Some(if absent_next(j) {
                 Gate::Reception
