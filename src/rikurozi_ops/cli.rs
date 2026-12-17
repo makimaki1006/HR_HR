@@ -6,7 +6,7 @@ use anyhow::Result;
 use std::io::Write;
 use std::path::PathBuf;
 
-use super::{db, readonly};
+use super::{db, readonly, time};
 
 /// `--db` を省略したときの DB の場所。
 const DEFAULT_DB_PATH: &str = "data/rikurozi_ops/mock.db";
@@ -47,6 +47,8 @@ fn init_db(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
     let path = db_path(db_arg);
 
     let result = (|| -> Result<Vec<String>> {
+        // ファイルを開く前に時刻の形を検査する（形が違えば、空の DB ファイルも親ディレクトリも残さない）。
+        time::parse_utc(now)?;
         let mut conn = db::open(&path)?;
         db::migrate(&mut conn, now)
     })();
@@ -79,6 +81,8 @@ fn load_sample(args: &[String], now: &str, err: &mut dyn Write) -> i32 {
     let path = db_path(db_arg);
 
     let result = (|| -> Result<()> {
+        // ファイルを開く前に時刻の形を検査する（形が違えば、空の DB ファイルも親ディレクトリも残さない）。
+        time::parse_utc(now)?;
         let mut conn = db::open(&path)?;
         db::migrate(&mut conn, now)?;
         db::load_sample(&mut conn)
@@ -102,11 +106,7 @@ fn query(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     }
     let path = db_path(db_arg);
 
-    let result = (|| -> Result<Vec<Vec<String>>> {
-        // 集計に必須の設定が壊れているときは、数字を返す前に止める（設計 §3.1）。
-        readonly::check_settings(&path)?;
-        readonly::query_readonly(&path, &positional[0])
-    })();
+    let result = run_query(&path, &positional[0]);
 
     match result {
         Ok(rows) => {
@@ -119,6 +119,20 @@ fn query(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             let _ = writeln!(err, "{e:#}");
             1
         }
+    }
+}
+
+/// 読み取り専用の SQL を流す。失敗したら、設定の不備を調べる。
+///
+/// ビューは設定 `funnel.rule_version` が壊れていると読んだ時点でエラーになるので、
+/// そのときは `check_settings` の理由に置き換える（設定を見る SQL はそのまま通せる）。
+fn run_query(path: &std::path::Path, sql: &str) -> Result<Vec<Vec<String>>> {
+    match readonly::query_readonly(path, sql) {
+        Ok(rows) => Ok(rows),
+        Err(e) => match readonly::check_settings(path) {
+            Err(settings_error) => Err(settings_error),
+            Ok(()) => Err(e),
+        },
     }
 }
 

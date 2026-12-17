@@ -347,16 +347,19 @@ INSERT OR IGNORE INTO ops_settings (key, value, note) VALUES
 -- 数える元（source）は ops_metric_definitions の、その業務日の月に有効な版から引く。
 -- 出来事の版（PR #602 レビュー 必-3）: 手で入れた出来事と、
 -- ops_settings の funnel.rule_version と同じ版で作った出来事だけを数える。
--- 設定 funnel.rule_version が無い・形が違う（1 以上の整数でない）ときは、
--- 過少集計をそのまま返さず、集計の行を 0 行にする（設計 §3.1。CLI の query は実行前に設定の検査で止める）。
+-- 設定 funnel.rule_version が無い・形が違う（1 以上の整数でない）ときは、黙って 0 行にせず、
+-- ビューを読んだ時点でエラーにする（設計 §3.1「値が無い・形が違うときはエラーにする」）。
+-- SQLite のビューでは RAISE が使えないので、json() に壊れた値を渡してエラーを起こす。
 CREATE VIEW ops_v_member_daily_metrics AS
-WITH settings_ok AS (
-  SELECT 1 AS ok
-  FROM ops_settings
-  WHERE key = 'funnel.rule_version'
-    AND length(value) > 0
-    AND value NOT GLOB '*[^0-9]*'
-    AND value NOT GLOB '0*'
+WITH settings_guard AS (
+  SELECT json(
+    CASE WHEN EXISTS (
+      SELECT 1 FROM ops_settings
+      WHERE key = 'funnel.rule_version'
+        AND value GLOB '[1-9]*'
+        AND value NOT GLOB '*[^0-9]*'
+    ) THEN '1' ELSE 'ops_setting_invalid' END
+  ) AS ok
 ),
 activity_counts AS (
   SELECT
@@ -453,8 +456,8 @@ SELECT
   daily.yomi AS yomi,
   daily.won AS won,
   daily.lost AS lost
-FROM daily
-WHERE (SELECT COUNT(*) FROM settings_ok) = 1
+FROM daily, settings_guard
+WHERE settings_guard.ok = '1'
   AND daily.calls + daily.connected_calls + daily.contacts + daily.decision_maker_contacts
   + daily.appointments + daily.meetings_held + daily.yomi + daily.won + daily.lost > 0;
 

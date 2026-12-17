@@ -151,6 +151,25 @@ fn error_text<T>(result: rusqlite::Result<T>) -> String {
     }
 }
 
+/// SELECT がエラーになるなら、その文言を返す（ビューが設定の不備で失敗するかどうか用）。
+fn select_fails(conn: &Connection, sql: &str) -> Option<String> {
+    let mut stmt = match conn.prepare(sql) {
+        Ok(stmt) => stmt,
+        Err(e) => return Some(format!("{e}")),
+    };
+    let mut query = match stmt.query(rusqlite::params![]) {
+        Ok(query) => query,
+        Err(e) => return Some(format!("{e}")),
+    };
+    loop {
+        match query.next() {
+            Ok(Some(_)) => continue,
+            Ok(None) => return None,
+            Err(e) => return Some(format!("{e}")),
+        }
+    }
+}
+
 fn run_cli(args: &[&str], now: &str) -> (i32, String, String) {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     let mut out = Vec::new();
@@ -239,17 +258,28 @@ fn migrate_rejects_bad_now_without_creating_table() {
 #[test]
 fn cli_init_db_rejects_short_now() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("ops.db");
-    let (code, out, err) = run_cli(
-        &["init-db", "--db", path.to_str().unwrap()],
-        "2027-1-5T1:30:00Z",
-    );
-    assert_eq!(code, 1);
-    assert!(out.is_empty());
-    assert!(!err.contains("2027-1-5"), "入力の本文が出ている: {err}");
+    // 親ディレクトリも DB ファイルも作られないことを確かめるため、まだ無い場所を指す
+    let path = dir.path().join("sub").join("ops.db");
+    let path_str = path.to_str().unwrap();
 
-    // 履歴テーブルは作られていない（適用もされていない）
-    let conn = db::open(&path).unwrap();
+    for subcommand in ["init-db", "load-sample"] {
+        let (code, out, err) = run_cli(&[subcommand, "--db", path_str], "2027-1-5T1:30:00Z");
+        assert_eq!(code, 1, "{subcommand}");
+        assert!(out.is_empty(), "{subcommand}: {out}");
+        assert!(!err.contains("2027-1-5"), "入力の本文が出ている: {err}");
+        assert!(
+            !path.exists(),
+            "{subcommand}: DB ファイルが作られてしまった"
+        );
+        assert!(
+            !dir.path().join("sub").exists(),
+            "{subcommand}: 親ディレクトリが作られてしまった"
+        );
+    }
+
+    // 履歴テーブルも作られていない（適用もされていない）
+    let mut conn = db::open_in_memory().unwrap();
+    assert!(db::migrate(&mut conn, "2027-1-5T1:30:00Z").is_err());
     assert!(!object_exists(&conn, "table", "ops_schema_migrations"));
 }
 
@@ -1008,7 +1038,7 @@ fn metric_definition_rejects_end_month_before_start() {
     .unwrap();
 }
 
-/// 出来事の版の設定が壊れているとき、過少集計をそのまま返さない。
+/// 出来事の版の設定が壊れているとき、ビューを読んだ時点でエラーになる。
 ///
 /// レビュー指摘の再現: v1 のアポを 1 件足すと正常な設定では 2 件。設定を消しても不正値にしても、
 /// 修正前は終了 0 で 1 件（過少集計）を返していた。
@@ -1034,21 +1064,37 @@ fn broken_rule_version_is_detected() {
     assert_eq!(code, 0);
     assert_eq!(out, "2\n");
 
-    // 設定を消すと、CLI は数字を返す前にエラー。ビューは 0 行。
+    // 設定を消すと、ビューを読んだ時点でエラー（0 行を黙って返さない）。CLI も終了 1。
     let conn = db::open(&path).unwrap();
     conn.execute(
         "DELETE FROM ops_settings WHERE key = 'funnel.rule_version'",
         [],
     )
     .unwrap();
-    assert!(rows(&conn, "SELECT * FROM ops_v_member_daily_metrics").is_empty());
-    assert!(rows(&conn, "SELECT * FROM ops_v_unit_daily_metrics").is_empty());
+    let member_error = select_fails(&conn, "SELECT * FROM ops_v_member_daily_metrics")
+        .expect("ビューの SELECT がエラーになるはず");
+    assert!(
+        member_error.to_lowercase().contains("json"),
+        "{member_error}"
+    );
+    assert!(select_fails(&conn, "SELECT * FROM ops_v_unit_daily_metrics").is_some());
+    // 設定を直接読む SQL は通る（原因を調べられる）
+    assert_eq!(
+        rows(&conn, "SELECT key FROM ops_settings"),
+        Vec::<Vec<String>>::new()
+    );
     drop(conn);
 
     let (code, out, err) = run_cli(&["query", "--db", path_str, sql], NOW);
     assert_eq!(code, 1);
     assert!(out.is_empty(), "数字を返してはいけない: {out}");
     assert!(err.contains("funnel.rule_version"), "{err}");
+    let (code, out, _) = run_cli(
+        &["query", "--db", path_str, "SELECT key FROM ops_settings"],
+        NOW,
+    );
+    assert_eq!(code, 0, "設定を調べる SQL は通るはず");
+    assert!(out.is_empty());
 
     // 形が違う値（整数でない・0・先頭 0・空文字・空白入り）も同じ
     for bad in ["abc", "0", "01", "", "9 "] {
@@ -1059,8 +1105,12 @@ fn broken_rule_version_is_detected() {
         )
         .unwrap();
         assert!(
-            rows(&conn, "SELECT * FROM ops_v_member_daily_metrics").is_empty(),
-            "{bad:?} のとき 0 行のはず"
+            select_fails(&conn, "SELECT * FROM ops_v_member_daily_metrics").is_some(),
+            "{bad:?} のときエラーになるはず"
+        );
+        assert!(
+            select_fails(&conn, "SELECT * FROM ops_v_unit_daily_metrics").is_some(),
+            "{bad:?} のときエラーになるはず"
         );
         drop(conn);
 
@@ -1114,6 +1164,41 @@ fn errors_do_not_echo_input() {
     assert!(
         !err.contains("マーカーの名前"),
         "入力の本文が出ている: {err}"
+    );
+
+    // ファイルはあるが開けない（ディレクトリ）: rusqlite の CannotOpen の文に付くパスを出さない
+    // （権限を落とす方法は root で動く CI だと通ってしまうので、ディレクトリを使う）
+    let marker_dir = dir.path().join("架空のフォルダ_secret.db");
+    std::fs::create_dir(&marker_dir).unwrap();
+    let (code, _, err) = run_cli(&["init-db", "--db", marker_dir.to_str().unwrap()], NOW);
+    assert_eq!(code, 1);
+    assert!(
+        !err.contains("架空のフォルダ"),
+        "入力の本文が出ている: {err}"
+    );
+
+    let (code, _, err) = run_cli(&["load-sample", "--db", marker_dir.to_str().unwrap()], NOW);
+    assert_eq!(code, 1);
+    assert!(
+        !err.contains("架空のフォルダ"),
+        "入力の本文が出ている: {err}"
+    );
+
+    let (code, _, err) = run_cli(
+        &["query", "--db", marker_dir.to_str().unwrap(), "SELECT 1"],
+        NOW,
+    );
+    assert_eq!(code, 1);
+    assert!(
+        !err.contains("架空のフォルダ"),
+        "入力の本文が出ている: {err}"
+    );
+
+    let e = readonly::query_readonly(&marker_dir, "SELECT 1").unwrap_err();
+    let text = format!("{e:#}");
+    assert!(
+        !text.contains("架空のフォルダ"),
+        "入力の本文が出ている: {text}"
     );
 }
 
