@@ -14,16 +14,17 @@ pub const MIGRATIONS: &[(&str, &str)] = &[("0001_init", include_str!("migrations
 const SAMPLE_SQL: &str = include_str!("fixtures/sample.sql");
 
 /// ファイルを開いて `PRAGMA foreign_keys = ON`。親ディレクトリが無ければ作る。
+///
+/// エラーにパス（入力）は出さない。SQLite が `file:...` を URI と解釈して別のファイルを開かないよう、
+/// 絶対パスにしてから開く。
 pub fn open(path: &Path) -> Result<Connection> {
+    let path = std::path::absolute(path).context("DB の場所を絶対パスにできません")?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).with_context(|| {
-                format!("DB の親ディレクトリを作成できません: {}", path.display())
-            })?;
+            fs::create_dir_all(parent).context("DB の親ディレクトリを作成できません")?;
         }
     }
-    let conn =
-        Connection::open(path).with_context(|| format!("DB を開けません: {}", path.display()))?;
+    let conn = Connection::open(&path).context("DB を開けません")?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     Ok(conn)
 }

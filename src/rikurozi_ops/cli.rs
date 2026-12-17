@@ -30,7 +30,8 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "load-sample" => load_sample(&args[1..], now, err),
         "query" => query(&args[1..], out, err),
         _ => {
-            let _ = writeln!(err, "知らないサブコマンドです: {subcommand}");
+            // 入力されたサブコマンド名（入力の本文）は出さない。
+            let _ = writeln!(err, "知らないサブコマンドです");
             usage(err)
         }
     }
@@ -101,7 +102,13 @@ fn query(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     }
     let path = db_path(db_arg);
 
-    match readonly::query_readonly(&path, &positional[0]) {
+    let result = (|| -> Result<Vec<Vec<String>>> {
+        // 集計に必須の設定が壊れているときは、数字を返す前に止める（設計 §3.1）。
+        readonly::check_settings(&path)?;
+        readonly::query_readonly(&path, &positional[0])
+    })();
+
+    match result {
         Ok(rows) => {
             for row in rows {
                 let _ = writeln!(out, "{}", row.join("|"));

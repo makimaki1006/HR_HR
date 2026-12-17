@@ -5,7 +5,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::path::Path;
 
 /// 受け付ける PRAGMA の名前（大文字小文字は問わない）。
@@ -23,15 +23,9 @@ const SINGLE_MESSAGE: &str = "1 つの文だけ受け付けます";
 /// 読み取り専用で開き、1 文だけ流し、結果を文字列で返す。
 ///
 /// - `path` が無ければエラー（ファイルを作らない）。
-/// - 読み取り以外の SQL・2 文以上はエラー。エラーに SQL の本文は出さない。
+/// - 読み取り以外の SQL・2 文以上はエラー。エラーに SQL の本文やパスは出さない。
 pub fn query_readonly(path: &Path, sql: &str) -> Result<Vec<Vec<String>>> {
-    if !path.exists() {
-        bail!("DB ファイルがありません: {}", path.display());
-    }
-    // URI フラグは付けない（パスをそのままファイル名として扱う）。
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("DB を読み取り専用で開けません: {}", path.display()))?;
-    conn.execute_batch("PRAGMA query_only = ON;")?;
+    let conn = open_readonly(path)?;
 
     let words = leading_words(sql);
     match words.first().map(String::as_str) {
@@ -83,6 +77,48 @@ pub fn query_readonly(path: &Path, sql: &str) -> Result<Vec<Vec<String>>> {
         result.push(values);
     }
     Ok(result)
+}
+
+/// 読み取り専用で `PRAGMA foreign_keys = ON` と `PRAGMA query_only = ON` を立てた接続を返す。
+///
+/// - 実在する絶対パスへ解決してから開く。存在確認と SQLite のオープンが同じファイルを指すようにし、
+///   `file:...` という相対ファイル名を URI として解釈させない（同梱 SQLite は URI 解釈が有効）。
+/// - URI フラグは付けない。エラーにパス（入力）は出さない。
+pub(super) fn open_readonly(path: &Path) -> Result<Connection> {
+    let real = path
+        .canonicalize()
+        .map_err(|_| anyhow!("DB ファイルがありません"))?;
+    let conn = Connection::open_with_flags(&real, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .context("DB を読み取り専用で開けません")?;
+    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA query_only = ON;")?;
+    Ok(conn)
+}
+
+/// 集計に必須の設定を確かめる（設計 §3.1: 値が無い・形が違うときはエラーにする）。
+///
+/// `funnel.rule_version` は 1 以上の整数（先頭 0 なし）でなければエラー。
+/// ビュー側も同じ条件で見る（設定が壊れているときは集計の行を 0 行にする）。
+pub fn check_settings(path: &Path) -> Result<()> {
+    let conn = open_readonly(path)?;
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM ops_settings WHERE key = 'funnel.rule_version'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| anyhow!("設定を読み込めません（{}）", sqlite_reason(&e)))?;
+    match value {
+        Some(v) if is_rule_version(&v) => Ok(()),
+        _ => bail!(
+            "設定 funnel.rule_version が無い、または形が違います（1 以上の整数で指定してください）"
+        ),
+    }
+}
+
+/// `funnel.rule_version` の形（1 以上の整数。先頭 0 なし）か。ビュー（SQL）の条件と同じ。
+fn is_rule_version(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) && !value.starts_with('0')
 }
 
 /// 先頭の空白と注釈（`--` 行と `/* */`）を飛ばして、最初の 2 語を大文字で返す。

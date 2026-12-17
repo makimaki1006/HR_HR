@@ -126,6 +126,14 @@ BEGIN
   SELECT RAISE(ABORT, 'ops_metric_definition_immutable');
 END;
 
+-- 終了月が開始月以前の版（該当する月が 1 つもない版）は入れられない。UPDATE で閉じるときの規則と揃える。
+CREATE TRIGGER ops_metric_definitions_month_order_ins
+BEFORE INSERT ON ops_metric_definitions
+WHEN NEW.valid_to_month IS NOT NULL AND NEW.valid_to_month <= NEW.valid_from_month
+BEGIN
+  SELECT RAISE(ABORT, 'ops_metric_definition_month_order');
+END;
+
 CREATE TABLE ops_settings (
   key TEXT PRIMARY KEY NOT NULL,
   value TEXT NOT NULL,
@@ -338,9 +346,19 @@ INSERT OR IGNORE INTO ops_settings (key, value, note) VALUES
 -- 日は暦から作らず、活動・出来事の業務日から作る（レビュー指摘 必-5）。
 -- 数える元（source）は ops_metric_definitions の、その業務日の月に有効な版から引く。
 -- 出来事の版（PR #602 レビュー 必-3）: 手で入れた出来事と、
--- ops_settings の funnel.rule_version と同じ版で 만든出来事だけを数える。
+-- ops_settings の funnel.rule_version と同じ版で作った出来事だけを数える。
+-- 設定 funnel.rule_version が無い・形が違う（1 以上の整数でない）ときは、
+-- 過少集計をそのまま返さず、集計の行を 0 行にする（設計 §3.1。CLI の query は実行前に設定の検査で止める）。
 CREATE VIEW ops_v_member_daily_metrics AS
-WITH activity_counts AS (
+WITH settings_ok AS (
+  SELECT 1 AS ok
+  FROM ops_settings
+  WHERE key = 'funnel.rule_version'
+    AND length(value) > 0
+    AND value NOT GLOB '*[^0-9]*'
+    AND value NOT GLOB '0*'
+),
+activity_counts AS (
   SELECT
     a.occurred_date AS day,
     a.member_id AS member_id,
@@ -436,7 +454,8 @@ SELECT
   daily.won AS won,
   daily.lost AS lost
 FROM daily
-WHERE daily.calls + daily.connected_calls + daily.contacts + daily.decision_maker_contacts
+WHERE (SELECT COUNT(*) FROM settings_ok) = 1
+  AND daily.calls + daily.connected_calls + daily.contacts + daily.decision_maker_contacts
   + daily.appointments + daily.meetings_held + daily.yomi + daily.won + daily.lost > 0;
 
 -- 業務日 × ユニット（その日の所属で合計。所属が決まらない日は除く）。
