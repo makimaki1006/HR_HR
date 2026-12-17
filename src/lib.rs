@@ -25,6 +25,7 @@ pub mod mem_watch;
 pub mod minimum_wage;
 pub mod models;
 pub mod portal;
+pub mod rikurozi_ops;
 pub mod scout;
 pub mod startup_queue;
 pub mod text_util;

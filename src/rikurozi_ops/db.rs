@@ -1,0 +1,109 @@
+//! 接続・マイグレーション・サンプルの読み込み。
+
+use anyhow::{bail, Context, Result};
+use rusqlite::{params, Connection};
+use std::fs;
+use std::path::Path;
+
+use super::time;
+
+/// マイグレーションの一覧。後のタスクが 1 行ずつ足す（番号の順に並べる）。
+pub const MIGRATIONS: &[(&str, &str)] = &[("0001_init", include_str!("migrations/0001_init.sql"))];
+
+/// 架空のサンプル（`src/rikurozi_ops/fixtures/sample.sql`）。
+const SAMPLE_SQL: &str = include_str!("fixtures/sample.sql");
+
+/// ファイルを開いて `PRAGMA foreign_keys = ON`。親ディレクトリが無ければ作る。
+pub fn open(path: &Path) -> Result<Connection> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("DB の親ディレクトリを作成できません: {}", path.display())
+            })?;
+        }
+    }
+    let conn =
+        Connection::open(path).with_context(|| format!("DB を開けません: {}", path.display()))?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    Ok(conn)
+}
+
+/// メモリ上で開く（テスト用）。同じく `PRAGMA foreign_keys = ON`。
+pub fn open_in_memory() -> Result<Connection> {
+    let conn = Connection::open_in_memory()?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    Ok(conn)
+}
+
+/// 未適用のマイグレーションを当てて、今回当てた `version` の一覧を返す。
+pub fn migrate(conn: &mut Connection, now: &str) -> Result<Vec<String>> {
+    migrate_with(conn, MIGRATIONS, now)
+}
+
+/// `migrations` のうち未適用のものだけを、名前の順に 1 つ 1 つトランザクションで当てる。
+///
+/// - `now` は `time::parse_utc` で検査する（形が違えばエラーで、何もしない）。
+/// - 番号の大きいものが先に当たっていても、未適用の小さい番号は当てる。
+/// - 途中で失敗したら、そのファイルの変更は残さない。
+pub fn migrate_with(
+    conn: &mut Connection,
+    migrations: &[(&str, &str)],
+    now: &str,
+) -> Result<Vec<String>> {
+    // 形が違えば、ops_schema_migrations を作る前に止める。
+    time::parse_utc(now)?;
+
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ops_schema_migrations (
+           version TEXT PRIMARY KEY NOT NULL,
+           applied_at TEXT NOT NULL
+         ) STRICT;",
+    )?;
+
+    let mut names: Vec<&str> = migrations.iter().map(|(name, _)| *name).collect();
+    names.sort_unstable();
+
+    let mut applied = Vec::new();
+    for name in names {
+        let already: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM ops_schema_migrations WHERE version = ?1)",
+            params![name],
+            |row| row.get(0),
+        )?;
+        if already {
+            continue;
+        }
+        let sql = migrations
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, sql)| *sql)
+            .unwrap_or_default();
+
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)
+            .with_context(|| format!("マイグレーション {name} を当てられません"))?;
+        tx.execute(
+            "INSERT INTO ops_schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![name, now],
+        )?;
+        tx.commit()?;
+        applied.push(name.to_string());
+    }
+    Ok(applied)
+}
+
+/// 架空のサンプルを 1 トランザクションで入れる。
+///
+/// `ops_members` に 1 行でもあれば何もせず、エラーにする。
+pub fn load_sample(conn: &mut Connection) -> Result<()> {
+    let members: i64 = conn.query_row("SELECT COUNT(*) FROM ops_members", [], |row| row.get(0))?;
+    if members > 0 {
+        bail!("既にデータがあります（ops_members に {members} 行）");
+    }
+
+    let tx = conn.transaction()?;
+    tx.execute_batch(SAMPLE_SQL)
+        .context("サンプルを読み込めません")?;
+    tx.commit()?;
+    Ok(())
+}
