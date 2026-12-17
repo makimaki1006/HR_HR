@@ -38,7 +38,7 @@
 ### 2. `migrations/0001_init.sql`
 
 設計 §3.1〜§3.4 の **全テーブル** を、表の列・型・制約どおりに作る。対象:
-`ops_units`、`ops_members`、`ops_member_identities`、`ops_unit_memberships`、`ops_calendar_days`、`ops_metrics`、`ops_metric_definitions`、`ops_monthly_targets`、`ops_raw_records`、`ops_companies`、`ops_lists`、`ops_list_sources`、`ops_list_batches`、`ops_list_batch_deals`、`ops_deals`、`ops_deal_stage_history`、`ops_deal_roles`、`ops_deal_links`、`ops_funnel_events`、`ops_activities`、`ops_activity_bodies`、`ops_call_matches`。
+`ops_units`、`ops_members`、`ops_member_identities`、`ops_unit_memberships`、`ops_calendar_days`、`ops_metrics`、`ops_metric_definitions`、`ops_settings`、`ops_monthly_targets`、`ops_raw_records`、`ops_companies`、`ops_lists`、`ops_list_sources`、`ops_list_batches`、`ops_list_batch_deals`、`ops_deals`、`ops_deal_stage_history`、`ops_deal_roles`、`ops_deal_links`、`ops_funnel_events`、`ops_activities`、`ops_activity_bodies`、`ops_call_matches`。
 
 - すべて `STRICT`。外部キーを張る。
 - INDEX: `ops_activities(occurred_date, member_id)`、`ops_activities(deal_id)`、`ops_funnel_events(occurred_date, member_id)`、`ops_funnel_events(deal_id)`、`ops_deal_roles(deal_id, role)`。
@@ -51,10 +51,12 @@
 - 初期値:
   - `ops_metrics` に設計 §3.1 の 9 指標（`metric`・`label`）。
   - `ops_metric_definitions` に各指標の版 1（`valid_from_month = '2026-01'`、`valid_to_month` NULL、`source` は設計の表どおり。`reference` は空でよい）。
+  - `ops_settings` に (`funnel.rule_version`, `1`, `集計に使う出来事の決まりの版`) の 1 行だけ。
 - ビュー（設計 §4 の RL01 の 4 本）。**数える元は `ops_metric_definitions` を引いて決める**（SQL に `'zoom_phone'` などを直書きしない）。版は「出来事の業務日の月（`substr(day,1,7)`）が `valid_from_month` 以上かつ（`valid_to_month` が NULL か、それより前）」のものを使う。
   - `ops_v_member_daily_metrics(day, member_id, unit_id, calls, connected_calls, contacts, decision_maker_contacts, appointments, meetings_held, yomi, won, lost)`:
     - `ops_activities`（`member_id` が NULL でないもの）と `ops_funnel_events`（同じ）から、業務日（`occurred_date`）× メンバーで数える。**暦（`ops_calendar_days`）から日を作らない**。
     - 各指標の定義は設計 §3.1 の表のとおり（`appointment_cancelled` はどの指標にも入らない）。
+    - 出来事は、`source_event_key` が `derive:v` で始まらないもの（手で入れたもの・サンプル）と、`derive:v{funnel.rule_version}:` で始まるもの（`ops_settings` の値）だけを数える。ほかの版で作った出来事は数えない（版を切り替えても 2 重に数えない。PR #602 レビュー 必-3）。
     - 9 指標のどれかが 1 以上の (day, member_id) だけを行にする。
     - `unit_id` はその日の所属（`ops_unit_memberships` を設計 §3.1 の条件で引く。無ければ NULL）。
   - `ops_v_unit_daily_metrics(day, unit_id, 同じ 9 指標)`: 上を `unit_id` ごとに合計。`unit_id` が NULL の行は除く。
@@ -84,7 +86,11 @@
    - `SELECT` か `WITH` → 次へ。
    - `PRAGMA` → 名前が `foreign_key_check`・`table_info`・`table_list`・`index_list`・`index_info` のどれかで、文に `=` を含まないときだけ次へ。
    - それ以外 → エラー（`読み取り以外の SQL は受け付けません`）。
-3. `prepare` する。複数の文（`;` の後に文がある）はエラー（rusqlite の `MultipleStatement` をそのまま断る理由にする）。
+3. **1 文だけか** を自前の検査で確かめる（rusqlite 0.32 の `prepare` は後ろの文を黙って捨てるので頼らない。PR #602 レビュー 必-5）。`readonly.rs` に `fn single_statement(sql: &str) -> bool` を書く:
+   - 左から 1 文字ずつ読み、`'…'`（中の `''` は 1 文字）・`"…"`（中の `""` も同じ）・`` `…` ``・`[…]` の中と、`--` から行末、`/* … */` の中は読み飛ばす。
+   - それ以外で最初に出た `;` の後ろに、空白と注釈以外の文字が 1 つでもあれば偽。`;` が無い、または `;` の後ろが空白と注釈だけなら真。
+   - 閉じていない引用・注釈は偽。
+   偽ならエラー（`1 つの文だけ受け付けます`）。真なら `prepare` する。
 4. `Statement::readonly()` が偽ならエラー。
 5. 結果を行ごとに、列の値を文字列にして返す（NULL は空文字、整数・実数はそのまま、文字列はそのまま、BLOB はエラー）。
 
@@ -140,7 +146,7 @@
 | 3 | 3 | 有限会社サンプル倉庫 | 21596025 | 52016153 | m-002 |
 | 4 | NULL | サンプル候補4 | default | decisionmakerboughtin | m-003 |
 | 5 | NULL | サンプル候補5 | default | appointmentscheduled | m-003 |
-| 6 | 3 | サブスク新規_有限会社サンプル倉庫 | 22417753 | 53282375 | m-002 |
+| 6 | 3 | サブスク新規_有限会社サンプル倉庫 | 22417753 | sample-stage-acct-1 | m-002 |
 
 **取引のつながりと役割**:
 - `ops_deal_links`: (3 → 6, `accounting`, source `hubspot`)。
@@ -163,7 +169,7 @@
 - `ops_list_batches`: 1（list 1、batch_key `2027-01`、distributed_on `2027-01-04`、closes_on `2027-02-01`）、2（list 2、`2027-01`、`2027-01-04`、`2027-02-01`）。
 - `ops_list_batch_deals`: (1, 1, m-002)、(1, 2, m-002)、(1, 4, m-003)、(1, 5, m-003)、(2, 3, m-004)。
 
-**活動**（`activity_type='call'`。`source_activity_id` は重ならない任意の文字列。時刻は各業務日の日本時間 10:00〜17:00 の範囲で任意。`counterpart_tail` は NULL でよい）:
+**活動**（`activity_type='call'`。`source_activity_id` は重ならない任意の文字列。時刻は各業務日の日本時間 10:00〜17:00 の範囲で任意。`counterpart_tail` は NULL でよい。`deal_via` は `deal_id` があれば `direct`、無ければ NULL）:
 
 | source | member_id | 業務日 | 件数 | direction | call_result の内訳 | deal_id の内訳 |
 |---|---|---|---|---|---|---|
@@ -211,7 +217,7 @@
 - 壊れたマイグレーション: `[("0001_ok", "CREATE TABLE ok_t(x INTEGER) STRICT;"), ("0002_bad", "CREATE TABLE bad_t(x INTEGER) STRICT; SELECT * FROM no_such_table;")]` を当てるとエラー。`ops_schema_migrations` に `0002_bad` が無く、`bad_t` も無い。`0001_ok` は記録されている。
 
 **スキーマと制約**（`migrate` のあと。サンプルは入れない）
-- 上の 22 テーブルと 4 ビューが `sqlite_master` にある。
+- 上の 23 テーブルと 4 ビューが `sqlite_master` にある。`ops_settings` は `funnel.rule_version` の 1 行だけ。
 - 次はどれもエラーになる: `ops_units.department` に `'sales'`。存在しない `member_id` の `ops_activities`。同じ `(source, source_activity_id)` の `ops_activities` を 2 回。`ops_funnel_events.decision_level` に `'boss'`。`ops_raw_records.payload_json` に `'{not json'`。`ops_deal_links` で `from_deal_id = to_deal_id`。存在しない `deal_id` の `ops_list_batch_deals`。
 - `ops_raw_records` に `source='zoom_phone'`・`status='applied'`・正しい JSON の行は入る（レビュー指摘 必-3）。
 
@@ -243,10 +249,13 @@
     - (2027-01-05, m-002) の calls は 10、connected_calls は 3（1 月は版 1 のまま）。(2027-01-05, m-004) の calls は 8。
     - (2027-02-01, m-002) の行は無い（2 月は HubSpot で数え、HubSpot の 2 月の通話は無い）。
   - 次はどれもエラー（文言に `ops_metric_definition_` を含む）: 版 1 の `source` を `'hubspot'` に UPDATE。閉じた版 1 の `valid_to_month` を `'2027-03'` に UPDATE。`calls` の版 3（valid_from_month `'2027-03'`、valid_to_month NULL）を INSERT（版 2 と重なる）。
+- 出来事の版（PR #602 レビュー 必-3）: (2027-01-05, m-002) の appointments は 1。`ops_funnel_events` に取引 1・m-002・`appointment`・2027-01-05・`source_event_key='derive:v2:appointment:sample-d-1:2027-01-05'` を足しても 1 のまま。`ops_settings` の `funnel.rule_version` を `2` にすると 2（手で入れた出来事と v2 の出来事）。`derive:v1:` で始まる出来事を足しても、版が 2 の間は数えない。
 - `load_sample` を 2 回目に呼ぶとエラー、`ops_members` は 7 行のまま。
 
 **読み取り専用の query**（一時ディレクトリの DB に `migrate` → `load_sample` してから `query_readonly` を呼ぶ）
 - 通る: `SELECT calls FROM ops_v_member_daily_metrics WHERE day='2027-01-05' AND member_id='m-002'` → `[["10"]]`。`-- メモ\n select 1` → `[["1"]]`。`WITH x AS (SELECT 2 AS n) SELECT n FROM x` → `[["2"]]`。`PRAGMA foreign_key_check` → 空。
+- 1 文の検査（`single_statement` の単体）: 真 `SELECT 1`、`SELECT 1;`、`SELECT 1; -- メモ`、`SELECT 1;/* x */ `、`SELECT ';' AS x`、`SELECT "a;b" FROM (SELECT 1 AS "a;b")`、`SELECT 1 -- ; SELECT 2`。偽 `SELECT 1; SELECT 2`、`SELECT 1;;`、`SELECT 'abc`、`SELECT 1 /* x`。
+- 読み取りだけの 2 文も断る: `query_readonly(P, "SELECT 1; SELECT 2")` はエラー（文言に `1 つの文だけ` を含む）。
 - エラー: `DELETE FROM ops_members`、`INSERT INTO ops_metrics VALUES ('x','x')`、`ATTACH DATABASE '<一時ディレクトリ>/other.db' AS o`、`PRAGMA writable_schema = 1`、`PRAGMA journal_mode`、`SELECT 1; DELETE FROM ops_members`、`VACUUM INTO '<一時ディレクトリ>/copy.db'`、`WITH x AS (SELECT 1) DELETE FROM ops_members`。
 - 上のエラーのあと、`ops_members` は 7 行のまま。`other.db`・`copy.db` は作られていない。
 - 存在しないパスはエラーで、ファイルが作られていない。

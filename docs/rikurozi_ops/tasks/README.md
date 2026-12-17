@@ -14,8 +14,16 @@
 | [RL05](RL05-cs-engagement-classification-assignment.md) | CS の案件・案件分類・割り振り | RL04（成約の出来事を使う） | 触らない | `0005` |
 | [RL06](RL06-cs-meeting-minutes-followups.md) | CS の MTG・準備・議事データ・宿題タスク | RL05 | 触らない | `0006` |
 | [RL07](RL07-recording-deal-linking.md) | 録画と取引の結び付け | RL06、HR_HR PR #577 のマージ | 触らない | `0007` |
+| [RL08](RL08-list-batches-from-owner-history.md) | 配布の回を取引担当の付け替えの履歴から作る | RL03 | 触らない | `0008` |
 
-- RL02 と RL03 は RL01 のマージ後に並べて進められる。RL04 からは RL04 → RL05 → RL06 → RL07 の順（前のタスクのサンプルと出来事を使う）。RL07 は HR_HR PR #577 のマージも待つ。
+- RL02 と RL03 は RL01 のマージ後に並べて進められる。RL04 からは RL04 → RL05 → RL06 → RL07 の順（前のタスクのサンプルと出来事を使う）。RL07 は HR_HR PR #577 のマージも待つ。RL08 は RL03 のあと、RL04〜RL07 と並べて進められる。
+- [仮] と書いた値（進め方の型・割り振りの重み・配布の件数・回の結果を見る日数など）は、`ops_settings` などの表の行で持ち、コードに書かない。オーナーの業務に合わせて後で行を変えて直す前提。
+
+### モック版の完了条件（PR #602 レビュー 直-1）
+
+RL01〜RL08 がすべてマージされたら、**1 つの DB で** 次を通して流し、各段の出力が各仕様書の受け入れ条件と同じになることを確かめる（設計役が流し、結果を設計 §10 に書く）:
+`load-sample` → `ingest`（RL03 の batch1〜3、RL04〜RL06・RL08 の jsonl）→ `derive-events` → `match-calls` → `detect-batches` → `report`（RL02）→ `cs-sync` → `cs-classify` → `cs-status` → `cs-suggest` → `cs-meetings-sync` → `cs-meeting-add`〜`cs-followup-set` → `load-sample-rl07` → `link-recordings`。
+これはモック版（架空のデータ）の完了条件。本番のデータでの照合（既存の画面の数字と合うか。設計 §1.1）は、§9 の承認のあとの別のタスク。
 - HubSpot・Zoom から実際に読むタスクは、オーナーが読む範囲と個人情報の範囲を承認してから作る（設計 §9）。
 
 ---
@@ -61,8 +69,8 @@ HR_HR は大きい。**タスクの「触るファイル」以外は読まなく
 | マイグレーション | `src/rikurozi_ops/migrations/NNNN_名前.sql`（番号は仕様書が決める）。`src/rikurozi_ops/db.rs` の `MIGRATIONS` に 1 行足して `include_str!` で埋め込む |
 | サンプル | `src/rikurozi_ops/fixtures/`（架空の値だけ。追跡する） |
 | テスト | 各ファイルの `#[cfg(test)] mod tests`、またはタスクごとの `src/rikurozi_ops/tests_rlxx.rs`（仕様書が決める） |
-| CLI | `src/bin/rikurozi_ops.rs`（サブコマンドを 1 つずつ足す。既存のサブコマンドは変えない） |
-| 手元の DB | `data/rikurozi_ops/`（コミットしない。`.gitignore` 済み） |
+| CLI | 中身は `src/rikurozi_ops/cli.rs`（`cli::run`。サブコマンドを 1 つずつ足す。既存のサブコマンドは変えない）。`src/bin/rikurozi_ops.rs` は `--now` を決めて `cli::run` を呼ぶだけで、変えない |
+| 手元の DB・取り込みのファイル | `data/rikurozi_ops/`（コミットしない。`.gitignore` 済み）。本物のデータから作った JSONL・DB はここ以外に置かない |
 
 ### コードの決まり
 
@@ -79,7 +87,7 @@ HR_HR は大きい。**タスクの「触るファイル」以外は読まなく
 
 - `src/rikurozi_ops/mod.rs`: `pub mod xxx;` を 1 行
 - `src/rikurozi_ops/db.rs` の `MIGRATIONS`: `("000N_name", include_str!("migrations/000N_name.sql"))` を 1 行（番号の順に並べる）
-- `src/bin/rikurozi_ops.rs`: サブコマンドの分岐を足す（既存の分岐は変えない）
+- `src/rikurozi_ops/cli.rs`: サブコマンドの分岐を足す（既存の分岐は変えない）
 
 ほかのタスクが先にマージされて衝突したら、`origin/main` に rebase して自分の 1 行を足し直す。
 
@@ -94,6 +102,7 @@ HR_HR は大きい。**タスクの「触るファイル」以外は読まなく
   4. 質問（分からなかったこと）
   5. 気づいたこと
 - 「触るファイル」以外を変えていないことは `git diff --stat $(git merge-base origin/main HEAD)` で確かめる（`main` との単純な diff だと、分岐後に入った他のタスクの変更を拾うため）。
+- コミットの前に `git status --porcelain` を見て、`src/rikurozi_ops/fixtures/` の外に `.db`・`.sqlite`・`.jsonl` があれば止める（手元の DB・本物のデータを公開のリポジトリに入れないため。PR #602 レビュー 直-4）。`git add -A`・`git add .` は使わず、ファイル名を指定する。
 - PR を出す前に受け入れ条件のコマンドを **全部** 自分で流す。
 
 ### 受け入れ条件と CI
@@ -101,6 +110,8 @@ HR_HR は大きい。**タスクの「触るファイル」以外は読まなく
 - 受け入れ条件のテストに `#[ignore]` を付けない。`#[ignore]` で CI を緑にしても受け入れにはならない。
 - 仕様の食い違いで受け入れ条件を満たせないときは、PR を **下書き（draft）** で出し、本文の先頭に「受け入れ保留: 理由」と書く。
 - CI（GitHub Actions の `CI`）が緑になるまで直す（日付で落ちる既知の 2 本は除く。名前を PR に書く）。
+  - 通す必要があるジョブ: `rust-test`・`frontend`・`lint-*`・`docker-context-check`・`e2e-pr`・`offline-images`。
+  - `security-audit`（依存の監査）は main でも失敗している既知のもので、`continue-on-error` になっている。このジョブだけが赤でも、このタスクでは直さない（PR に「既知」と書く）。
 
 ### 分からないとき
 

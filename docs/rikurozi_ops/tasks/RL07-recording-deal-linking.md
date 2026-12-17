@@ -2,6 +2,7 @@
 
 - ブランチ: `task/RL07-recording-linking`
 - 前提: RL06 がマージ済み、**HR_HR PR #577（商談メモの結び付けの作り直し）がマージ済み**。マージ前に着手しない
+- 着手条件（#577 のマージ後に確かめる）: `src/deal_note/link.rs` に `pub struct Cand`・`pub struct LinkInput`・`pub struct LinkResult`・`pub fn link_one`・`pub fn resolve_same_day` があり、`LinkResult.zoom_id_check` の文言が下の「読み替えの表」の 14 個と同じ。違っていたら実装せず、PR を下書きにして違いを書いて質問する
 - 外部サービス: **触らない**（録画・案内は架空のサンプル SQL から入れる）
 - マイグレーション番号: `0007`
 - 決まり: [`README.md`](README.md)。設計: [`rikurozi-ops-data-foundation.md`](../../architecture/rikurozi-ops-data-foundation.md) §3.6・§5
@@ -25,7 +26,7 @@
 | `src/rikurozi_ops/cli.rs` | サブコマンド `load-sample-rl07`・`link-recordings`・`link-set` を足す |
 | `src/rikurozi_ops/tests_rl07.rs` | 新規 |
 
-`src/deal_note/` は **変えない**。社名の正規化など使い回せる関数があれば `pub` のものだけを呼ぶ。`pub` でなければ同じ決まりを `link.rs` に書き、PR の本文に「どの関数と同じ決まりか」を書く。
+`src/deal_note/` は **変えない**。判定は `crate::deal_note::link::{link_one, resolve_same_day}` を **そのまま呼ぶ**（設計 §5。社名の比べ方・予定の 30 分・宛名の決まりを `link.rs` に書き写さない。PR #602 レビュー 必-7）。この基盤の `link.rs` に書くのは、表から入力を作ること、結果を読み替えること、この基盤が足す 3 つの決まりだけ。
 
 ## やること
 
@@ -36,10 +37,10 @@
 | `ops_meeting_recordings` | recording_id INTEGER PK / zoom_meeting_uuid TEXT NOT NULL UNIQUE（回ごとに違う。キー）/ zoom_meeting_id TEXT NOT NULL（部屋の番号。キーにしない）/ host_member_id TEXT NULL FK / topic TEXT NULL 🔒 / start_at TEXT NOT NULL / start_date TEXT NOT NULL / duration_sec INTEGER NULL CHECK (>= 0) / participants_status TEXT NOT NULL CHECK IN (`fetched`,`not_fetched`) / raw_id INTEGER NULL FK |
 | `ops_meeting_participants` | recording_id FK / seq INTEGER / display_name TEXT NULL 🔒 / is_internal INTEGER NOT NULL CHECK IN (0,1) / PK (recording_id, seq) |
 | `ops_meeting_segments` | segment_id INTEGER PK / recording_id FK / seq INTEGER NOT NULL / start_offset_sec INTEGER NOT NULL DEFAULT 0 / end_offset_sec INTEGER NULL / UNIQUE (recording_id, seq) |
-| `ops_meeting_invitations` | invitation_id INTEGER PK / deal_id FK NOT NULL / zoom_meeting_id TEXT NOT NULL / scheduled_at TEXT NOT NULL / scheduled_date TEXT NOT NULL / sent_at TEXT NULL / source_updated_at TEXT NULL / source TEXT NOT NULL / source_key TEXT NOT NULL / UNIQUE (source, source_key) |
+| `ops_meeting_invitations` | invitation_id INTEGER PK / deal_id FK NOT NULL / zoom_meeting_id TEXT NOT NULL / occurrence_key TEXT NOT NULL（会議の **回** のキー。HubSpot の会議の ID。再送・日程変更は同じ回）/ scheduled_at TEXT NOT NULL / scheduled_date TEXT NOT NULL / recipient_names TEXT NULL 🔒（案内の宛名。`、` 区切り）/ sent_at TEXT NULL / source_updated_at TEXT NULL / source TEXT NOT NULL / source_key TEXT NOT NULL / UNIQUE (source, source_key) |
 | `ops_segment_links` | segment_id PK FK / deal_id NULL FK / status TEXT NOT NULL CHECK IN (`linked`,`pending`,`internal_only`) / reason_code TEXT NOT NULL / method TEXT NOT NULL CHECK IN (`auto`,`manual`) / rule TEXT NOT NULL / decided_by TEXT NOT NULL / decided_at TEXT NOT NULL / CHECK ((status = 'linked') = (deal_id IS NOT NULL)) |
 | `ops_segment_link_candidates` | segment_id FK / deal_id FK / PK (segment_id, deal_id) |
-| `ops_cs_meeting_segments` | cs_meeting_id FK / segment_id FK / PK (cs_meeting_id, segment_id) |
+| `ops_cs_meeting_segments` | segment_id PK FK（1 つの区切りは 1 つの MTG にだけ）/ cs_meeting_id FK NOT NULL |
 
 ビュー:
 - `ops_v_segment_link_queue(segment_id, recording_id, start_at, reason_code, candidate_deal_ids)`: `status='pending'` の区切り。`candidate_deal_ids` は候補の deal_id を小さい順に `,` でつないだ文字列（候補が無ければ NULL）。
@@ -47,35 +48,42 @@
 
 モック版は 1 本の録画に区切り 1 つ（seq 1、offset 0、end NULL）。サンプルで入れる。
 
-### 2. 結び付けの決まり（`link.rs`、版 `link:v1`）
+### 2. 結び付け（`link.rs`、版 `link:v1`）
 
-`pub fn link_segments(conn: &mut Connection, now: &str) -> anyhow::Result<LinkSummary>`（件数: linked・pending・internal_only）
+`pub fn link_segments(conn: &mut Connection, now: &str) -> anyhow::Result<LinkSummary>`（件数: linked・pending・internal_only・cs_meeting_ambiguous）
 
 - **1 トランザクションで、`method='auto'` の結び付けとその候補を全部消してから作り直す**。`method='manual'` の区切りには触らない（候補も消さない）。
-- 案内は、同じ (取引, zoom_meeting_id) のうち **最新の 1 通** だけを使う（`source_updated_at`、無ければ `sent_at`、無ければ `invitation_id` が最大のもの。レビュー指摘 必-6）。以下「案内」はこの最新のものだけ。
-- 区切りごとに、その録画について次の集合を作る:
-  - **社名** C: `ops_companies.name` を正規化（NFKC、空白を除く、`株式会社`・`有限会社`・`合同会社` を除く）して 2 文字以上のもののうち、正規化した `topic` に含まれる会社。その会社の取引のうち、同じ `zoom_meeting_id` の案内がある取引。会社に案内のある取引が 1 つも無ければ、その会社の取引全部。
-  - **予定** S: 同じ `zoom_meeting_id` の案内で、`scheduled_date` が録画の `start_date` と同じで、`scheduled_at` と `start_at` の差が 30 分以内（ちょうど 30 分は入る）の取引。
-  - **同じ日** D: 同じ `zoom_meeting_id` の案内で、`scheduled_date` が録画の `start_date` と同じ取引。
-  - **同じ部屋** M: 同じ `zoom_meeting_id` の案内がある取引全部。
-- 判定（上から順に、最初に当たったもの）:
+- 手順（区切りごと）:
+  1. **社内だけ**（この基盤の決まり。`link_one` より先）: `participants_status='fetched'` で、参加者が 1 人以上いて全員 `is_internal=1` なら internal_only（`internal_only`）。`link_one` は呼ばない。
+  2. **回を選ぶ**（設計 §3.6、PR #602 レビュー 必-8）: 同じ `zoom_meeting_id` の案内を (取引, `occurrence_key`) ごとにまとめ、各回は案内のうち **最新の 1 通**（`source_updated_at`、無ければ `sent_at`、無ければ `invitation_id` が最大）を使う。取引ごとに、その録画に当てる回を 1 つ選ぶ: 録画と同じ業務日の回があれば、そのうち予定の時刻が録画の開始にいちばん近い回（同じなら `occurrence_key` の順）。無ければ予定がいちばん新しい回。別の回（翌週の定例など）の案内が来ても、前の回は残る。
+  3. **`link_one` の入力を作る**:
+     - `Cand`: `deal_id` ＝ この基盤の deal_id を 10 進の文字列、`dealname` ＝ `ops_deals.name`、`meeting_date` ＝ 選んだ回の `scheduled_date`、`jikan` ＝ 選んだ回の `scheduled_at` の日本時間の `HH:MM`、`mail_persons` ＝ 選んだ回の `recipient_names`（無ければ空）、`pipeline`・`dealstage` ＝ `ops_deals` の今の値、`owner_id` ＝ 空文字。`zmap` は `zoom_meeting_id` → その部屋の取引の `Cand`（deal_id の順）。
+     - `LinkInput`: `meeting_id` ＝ `zoom_meeting_id`、`start_jst` ＝ 録画の `start_at` の日本時間の `YYYY-MM-DDTHH:MM`、`topic` ＝ `topic`（NULL は空文字）、`guest_names` ＝ `is_internal=0` の参加者の `display_name`（`not_fetched` は空）。
+  4. `link_one` を呼ぶ。
+  5. **社名だけで同じ日の案内が無い**（この基盤の決まり。必-7）: 結果が `社名で特定` で、その取引の選んだ回の `scheduled_date` が録画の `start_date` と違えば、pending（`company_without_same_day_invitation`）、候補はその取引 1 つ。件名を使い回した部屋で、昔の案内の取引に付けないため。
+  6. **参加者を取れていない**（この基盤の決まり。必-7）: `participants_status='not_fetched'` で、ここまでの結果が保留なら、reason_code を `participants_not_fetched` にする（候補は `link_one` の候補のまま）。結び付いていれば変えない。
+- 同じ日の重複: 全部の区切りの結果（社内だけを除く）を `resolve_same_day` にまとめて渡す（日付は録画の `start_date`）。`existing` には、手で決めた linked の (deal_id, `start_date`) を入れる（手で決めた結び付けは常に残し、同じ日・同じ取引の弱い自動の結び付けを保留にする。#577 の「前の周回」と同じ扱い）。
+- 読み替えの表（`zoom_id_check` → この基盤の値。表に無い文言が来たらエラーで何も書かない。#577 の文言が変わったことに気づくため）:
 
-| # | 条件 | 結果 | reason_code | 候補 |
-|---|---|---|---|---|
-| 1 | `participants_status='fetched'` で、参加者が 1 人以上いて全員 `is_internal=1` | internal_only | `internal_only` | なし |
-| 2 | \|C\| = 1、その取引が S にある | linked | `company_schedule` | |
-| 3 | \|C\| = 1、S が空でない（C の取引は S に無い） | pending | `company_schedule_conflict` | C ∪ S |
-| 4 | \|C\| = 1、その取引が D にある | linked | `company_same_day` | |
-| 5 | \|C\| = 1 | pending | `company_without_same_day_invitation`（必-7） | C |
-| 6 | \|C\| ≥ 2、C ∩ S がちょうど 1 | linked | `company_schedule` | |
-| 7 | \|C\| ≥ 2 | pending | `company_multiple` | C |
-| 8 | \|S\| = 1 | linked | `schedule` | |
-| 9 | \|S\| ≥ 2 | pending | `schedule_multiple` | S |
-| 10 | `participants_status='not_fetched'` | pending | `participants_not_fetched`（必-7。「社内だけ」にしない） | D、空なら M |
-| 11 | D か M が空でない | pending | `no_schedule` | D、空なら M |
-| 12 | どれでもない | pending | `no_candidate` | なし（サンプルには無い。単体テストで 1 件確かめる） |
+| `zoom_id_check` | status | reason_code |
+|---|---|---|
+| 社名で特定 | linked | `company` |
+| 社名と予定で特定 | linked | `company_schedule` |
+| 予定と宛名で特定 | linked | `schedule_recipient` |
+| 予定で特定 | linked | `schedule` |
+| 同日と宛名で特定 | linked | `same_day_recipient` |
+| 会議IDが表に無い | pending | `no_invitation` |
+| 社名と予定が別の取引 | pending | `company_schedule_conflict` |
+| 社名が複数 | pending | `company_multiple` |
+| 同じ社名の取引が複数 | pending | `same_company_multiple` |
+| 社名が候補に無い | pending | `company_not_in_candidates` |
+| 予定と宛名が別の取引 | pending | `schedule_recipient_conflict` |
+| 同じ時刻の候補が複数 | pending | `schedule_multiple` |
+| 決め手が無い | pending | `no_decisive_clue` |
+| 同じ取引に別の録画 | pending | `same_day_duplicate` |
 
-- 同じ日の重複: 上の判定のあと、auto の linked のうち同じ取引・同じ `start_date` のものが 2 つ以上あれば、強さ（`company_schedule` 3、`company_same_day` 2、`schedule` 1）がいちばん強いものだけを残す。ほかは pending・`same_day_duplicate`・候補はその取引。いちばん強いものが 2 つ以上なら全部 pending（`same_day_duplicate`）。**手で決めた linked は比べ合いに入れず、常に残す**。
+- linked かどうかは `LinkResult::linked()`（`confidence` が `高`）で決め、上の表の status と食い違えばエラー。linked の取引は `LinkResult.deal_id` を数に戻したもの。
+- 保留の候補（必-6）: `LinkResult.candidates`（`"id:取引名 / id:取引名"`、#577 の決まりで 5 件まで）を ` / ` で分け、最初の `:` の前を deal_id として読む。読めない・知らない取引ならエラー。上の 5 で付けた候補はその取引だけ。社内だけ・`no_invitation` は候補なし。
 - 書く値: `method='auto'`、`rule='link:v1'`、`decided_by='auto:link:v1'`、`decided_at=now`。
 
 `pub fn set_link_manual(conn, segment_id, deal_id: Option<i64>, member_id, now) -> anyhow::Result<()>`
@@ -83,30 +91,30 @@
 
 ### 3. CS の MTG と区切りの対応
 
-`link_segments` の最後に、`ops_cs_meeting_segments` を作り直す（全部消してから作る）: linked の区切り（auto・manual とも）の取引に CS の案件があり、その案件の MTG で `held_date` が録画の `start_date` と同じものがあれば対応させる。
+`link_segments` の最後に、`ops_cs_meeting_segments` を作り直す（全部消してから作る。設計 §3.6）: linked の区切り（auto・manual とも）の取引に CS の案件があれば、その案件の MTG のうち `held_date` が録画の `start_date` と同じで、`held_at` と録画の `start_at` の差が **2 時間以内**（ちょうど 2 時間は入る）のもののうち、いちばん近いもの。同じ近さの MTG が 2 つ以上なら付けず、`cs_meeting_ambiguous` に数える。
 
 ### 4. CLI
 
 - `load-sample-rl07 [--db PATH]`: `migrate` してから `fixtures/sample_rl07.sql` を当てる。`ops_members` が空ならエラー（先に `load-sample`）。既に録画があればエラー。
-- `link-recordings [--db PATH]`: `linked=N pending=N internal_only=N`。
+- `link-recordings [--db PATH]`: `linked=N pending=N internal_only=N`（`cs_meeting_ambiguous` は 0 のとき出さない。1 以上なら同じ行の末尾に ` cs_meeting_ambiguous=N`）。
 - `link-set [--db PATH] --segment N (--deal N | --internal) --member M`: 手で決める。
 
 ## サンプル `fixtures/sample_rl07.sql`（架空。RL01 の `load_sample` の上）
 
-RL01 の会社: 1 `株式会社サンプル物流`（取引 1）、2 `サンプル運輸株式会社`（取引 2）、3 `有限会社サンプル倉庫`（取引 3 と 6）。正規化すると `サンプル物流`・`サンプル運輸`・`サンプル倉庫`。
+RL01 の取引名と、`link_one` の社名の部分（`company_key`）: 取引 1 `株式会社サンプル物流_本社` → `サンプル物流`、取引 2 `サンプル運輸株式会社` → `サンプル運輸`、取引 3 `有限会社サンプル倉庫` → `サンプル倉庫`。
 
-部屋の番号はすべて `90000000001`、主催者はすべて m-002。録画ごとに区切り 1 つ（segment_id は録画と同じ番号）。
+部屋の番号はすべて `sample-room-1`、主催者はすべて m-002。録画ごとに区切り 1 つ（segment_id は録画と同じ番号）。時刻は UTC で書く（日本時間は +9 時間。どれも同じ業務日に収まる）。
 
-**案内**（source `hubspot`、source_key は `sample-inv-{invitation_id}`。sent_at は NULL）
+**案内**（source `hubspot`、source_key は `sample-inv-{invitation_id}`。sent_at・recipient_names は NULL）
 
-| invitation_id | 取引 | scheduled_at | source_updated_at | 使われるか |
-|---|---|---|---|---|
-| 1 | 1 | 2027-01-08T01:10:00Z | 2027-01-05T00:00:00Z | 使わない（取引 1 の古い案内） |
-| 2 | 2 | 2027-01-08T05:20:00Z | 2027-01-05T00:00:00Z | 使わない（取引 2 の古い案内） |
-| 3 | 3 | 2027-01-09T01:00:00Z | 2027-01-02T00:00:00Z | 使わない（日程を変える前の案内） |
-| 4 | 3 | 2027-01-15T01:00:00Z | 2027-01-07T00:00:00Z | 使う |
-| 5 | 1 | 2027-01-12T01:05:00Z | 2027-01-10T00:00:00Z | 使う |
-| 6 | 2 | 2027-01-13T01:15:00Z | 2027-01-11T00:00:00Z | 使う |
+| invitation_id | 取引 | occurrence_key | scheduled_at | source_updated_at | 扱い |
+|---|---|---|---|---|---|
+| 1 | 1 | `sample-occ-1a` | 2027-01-08T01:10:00Z | 2027-01-05T00:00:00Z | 取引 1 の前の回。01-12 の案内が来ても残る |
+| 2 | 2 | `sample-occ-2a` | 2027-01-08T05:20:00Z | 2027-01-05T00:00:00Z | 取引 2 の前の回 |
+| 3 | 3 | `sample-occ-3` | 2027-01-09T01:00:00Z | 2027-01-02T00:00:00Z | 使わない（同じ回の日程を変える前の案内） |
+| 4 | 3 | `sample-occ-3` | 2027-01-15T01:00:00Z | 2027-01-07T00:00:00Z | 取引 3 の回（日程を変えたあと） |
+| 5 | 1 | `sample-occ-1b` | 2027-01-12T01:05:00Z | 2027-01-10T00:00:00Z | 取引 1 の次の回 |
+| 6 | 2 | `sample-occ-2b` | 2027-01-13T01:15:00Z | 2027-01-11T00:00:00Z | 取引 2 の次の回 |
 
 **録画**
 
@@ -118,35 +126,46 @@ RL01 の会社: 1 `株式会社サンプル物流`（取引 1）、2 `サンプ�
 | 4 | `打ち合わせ` | 2027-01-11T02:00:00Z | not_fetched | なし |
 | 5 | `社内MTG` | 2027-01-11T05:00:00Z | fetched | 社内 2 |
 | 6 | `サンプル運輸様` | 2027-01-12T01:20:00Z | fetched | 社内 1・社外 1 |
-| 7 | `サンプル物流様 追加` | 2027-01-12T06:00:00Z | fetched | 社内 1・社外 1 |
+| 7 | `定例` | 2027-01-12T01:25:00Z | fetched | 社内 1・社外 1 |
 | 8 | `ご相談` | 2027-01-14T01:00:00Z | fetched | 社内 1・社外 1 |
+| 9 | `定例` | 2027-01-08T01:05:00Z | fetched | 社内 1・社外 1 |
+
+社外の参加者の `display_name` は `ゲスト`（社名・人名に当たらない）。
 
 **CS**: 取引 3 の案件（received 2027-01-08T00:00:00Z）と、その kickoff の MTG（held 2027-01-09T01:00:00Z、source `manual`、source_key `sample:kickoff-3`）。
 
 ## テスト（`tests_rl07.rs`。`migrate` → `load_sample` → `sample_rl07.sql` → `link_segments`、`now = 2027-01-16T00:00:00Z`）
 
-**判定**（`(区切り, status, deal_id, reason_code, 候補)`）
+**判定**（`(区切り, status, deal_id, reason_code, 候補)`。期待値は #577 の `link_one` の決まりで計算した）
 
 | 区切り | status | deal | reason_code | 候補 | 確かめていること |
 |---|---|---|---|---|---|
-| 1 | linked | 1 | company_schedule | | 社名と予定（差 5 分）が同じ取引 |
-| 2 | linked | 2 | schedule | | 社名なし・予定が 1 つ（差 15 分） |
-| 3 | pending | | company_without_same_day_invitation | 3 | 社名は取引 3 に当たるが、取引 3 の最新の案内は 01-15。古い 01-09 の案内では付けない（必-6・必-7） |
-| 4 | pending | | participants_not_fetched | 1,2,3 | 参加者を取れていない録画を「社内だけ」にしない。同じ日の案内が無いので同じ部屋の全部 |
-| 5 | internal_only | | internal_only | | |
+| 1 | linked | 1 | company | | 社名で 1 取引（予定も同じ取引で差 5 分） |
+| 2 | linked | 2 | schedule | | 社名なし・予定が 1 つ（取引 2 の次の回、差 15 分） |
+| 3 | pending | | company_without_same_day_invitation | 3 | 社名は取引 3 だが、取引 3 の回の最新の案内は 01-15。同じ回の古い 01-09 の案内では付けない（必-6・必-7） |
+| 4 | pending | | participants_not_fetched | 1,2,3 | 参加者を取れていない録画を「社内だけ」にしない。候補は `link_one` の候補（同じ日の回が無いので部屋の全部） |
+| 5 | internal_only | | internal_only | | `link_one` を呼ばない |
 | 6 | pending | | company_schedule_conflict | 1,2 | 社名は取引 2、予定（差 15 分）は取引 1 |
-| 7 | pending | | same_day_duplicate | 1 | 社名で取引 1 の同じ日（company_same_day）だが、同じ日に区切り 1（company_schedule）が取引 1 に付いている |
-| 8 | pending | | no_schedule | 1,2,3 | 社名なし・その日の案内なし・参加者は取れている。同じ部屋の案内はあるので候補はその全部 |
+| 7 | pending | | same_day_duplicate | 1 | 予定で取引 1（差 20 分）だが、同じ日に区切り 1 が社名（より強い）で取引 1 に付いている（`resolve_same_day`） |
+| 8 | pending | | no_decisive_clue | 1,2,3 | 社名なし・その日の回なし |
+| 9 | linked | 1 | schedule | | 取引 1 の前の回（01-08、差 5 分）。次の回の案内が来ても前の回で付けられる（必-8） |
 
-- `link_segments` の戻り値: linked 2・pending 5・internal_only 1。
+- `link_segments` の戻り値: linked 3・pending 5・internal_only 1・cs_meeting_ambiguous 0。
 - `ops_v_segment_link_queue` の区切り 4 の `candidate_deal_ids` が `1,2,3`。
 - `ops_v_recording_link_rate` の (2027-01-12, m-002): segments 3、linked 1、pending 2、internal_only 0。
+- 読み替えの表の単体: 14 個の文言がそれぞれ決まった値になる。表に無い文言（例 `新しい理由`）はエラー。
+- `link_one` の入力の単体: 区切り 1 の `LinkInput` が (`sample-room-1`, `2027-01-12T10:00`, `サンプル物流様 打ち合わせ`, [`ゲスト`])。取引 1 の `Cand` は `meeting_date` `2027-01-12`・`jikan` `10:05`、録画 9 に対しては `2027-01-08`・`10:10`。
 
 **手で決める**
 - `set_link_manual(3, Some(3), "m-006", ...)` のあと `link_segments` をもう一度流すと、区切り 3 は linked・deal 3・`manual` のまま。区切り 3 の候補は無い。
-- このとき `ops_cs_meeting_segments` に (取引 3 の kickoff, 区切り 3) が 1 行（MTG の held_date と録画の start_date が同じ 2027-01-09）。
-- `set_link_manual(7, Some(1), "m-002", ...)` のあと流し直すと、区切り 7 は manual のまま linked、区切り 1（auto、同じ取引・同じ日）も linked のまま（比べ合いは auto どうしだけ）。
+- このとき `ops_cs_meeting_segments` に (区切り 3, 取引 3 の kickoff) が 1 行（MTG の held_at と録画の start_at が同じ 2027-01-09T01:00:00Z）。
+- `set_link_manual(7, Some(1), "m-002", ...)` のあと流し直すと、区切り 7 は manual のまま linked、区切り 1（auto、社名）も linked のまま（社名で決めた結び付けは `existing` があっても残る）。
+- `set_link_manual(2, Some(2), "m-002", ...)` のあと流し直しても区切り 2 は manual のまま。
 - 知らない区切り・取引・メンバーはエラー。
+
+**CS の MTG の対応**（上の手で決めたあと）
+- 取引 3 の案件に MTG を 2 つ足す（held 2027-01-09T00:30:00Z と 2027-01-09T01:30:00Z、source `manual`）。元の kickoff（01:00）があるので区切り 3 は kickoff に付く。元の kickoff の held_at を NULL にして流し直すと、30 分前と 30 分後の 2 つが同じ近さなので付けず、`cs_meeting_ambiguous` が 1。
+- 差がちょうど 2 時間の MTG だけなら付き、2 時間 1 秒なら付かない。
 
 **冪等**
 - `link_segments` を同じ `now` で 2 回流しても、`ops_segment_links`・候補・`ops_cs_meeting_segments` の中身が同じ。
@@ -155,7 +174,7 @@ RL01 の会社: 1 `株式会社サンプル物流`（取引 1）、2 `サンプ�
 
 1. `cargo fmt -- --check` が通る。
 2. `cargo test --lib rikurozi_ops` が全部通る（`#[ignore]` なし）。`cargo test --lib` で落ちるのは既知の 2 本だけ。
-3. 次を流して、最後の出力が `linked=2 pending=5 internal_only=1`。
+3. 次を流して、最後の出力が `linked=3 pending=5 internal_only=1`。
    ```sh
    rm -f data/rikurozi_ops/rl07.db
    cargo run -q --bin rikurozi_ops -- load-sample --db data/rikurozi_ops/rl07.db
