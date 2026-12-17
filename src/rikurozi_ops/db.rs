@@ -1,6 +1,6 @@
 //! 接続・マイグレーション・サンプルの読み込み。
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use rusqlite::{params, Connection};
 use std::fs;
 use std::path::Path;
@@ -16,16 +16,19 @@ const SAMPLE_SQL: &str = include_str!("fixtures/sample.sql");
 /// ファイルを開いて `PRAGMA foreign_keys = ON`。親ディレクトリが無ければ作る。
 ///
 /// エラーにパス（入力）は出さない。SQLite が `file:...` を URI と解釈して別のファイルを開かないよう、
-/// 絶対パスにしてから開く。
+/// 絶対パスにしてから開く。rusqlite のエラー文にはパスが含まれるので、鎖につないで出力しない。
 pub fn open(path: &Path) -> Result<Connection> {
-    let path = std::path::absolute(path).context("DB の場所を絶対パスにできません")?;
+    let path = std::path::absolute(path).map_err(|_| anyhow!("DB の場所を絶対パスにできません"))?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).context("DB の親ディレクトリを作成できません")?;
+            fs::create_dir_all(parent)
+                .map_err(|_| anyhow!("DB の親ディレクトリを作成できません"))?;
         }
     }
-    let conn = Connection::open(&path).context("DB を開けません")?;
-    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    let conn =
+        Connection::open(&path).map_err(|e| anyhow!("DB を開けません（{}）", sqlite_reason(&e)))?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")
+        .map_err(|e| anyhow!("DB の初期設定に失敗しました（{}）", sqlite_reason(&e)))?;
     Ok(conn)
 }
 
@@ -81,8 +84,12 @@ pub fn migrate_with(
             .unwrap_or_default();
 
         let tx = conn.transaction()?;
-        tx.execute_batch(sql)
-            .with_context(|| format!("マイグレーション {name} を当てられません"))?;
+        tx.execute_batch(sql).map_err(|e| {
+            anyhow!(
+                "マイグレーション {name} を当てられません（{}）",
+                sqlite_reason(&e)
+            )
+        })?;
         tx.execute(
             "INSERT INTO ops_schema_migrations (version, applied_at) VALUES (?1, ?2)",
             params![name, now],
@@ -104,7 +111,28 @@ pub fn load_sample(conn: &mut Connection) -> Result<()> {
 
     let tx = conn.transaction()?;
     tx.execute_batch(SAMPLE_SQL)
-        .context("サンプルを読み込めません")?;
+        .map_err(|e| anyhow!("サンプルを読み込めません（{}）", sqlite_reason(&e)))?;
     tx.commit()?;
     Ok(())
+}
+
+/// rusqlite のエラーを定型の理由にする（SQL の本文・パス・SQLite のメッセージは出さない）。
+///
+/// SQLITE_ERROR（rusqlite の `Unknown`）は、入力の本文を出さずに「SQL の誤り」として種類だけを示す。
+pub(super) fn sqlite_reason(e: &rusqlite::Error) -> String {
+    use rusqlite::ErrorCode as Code;
+    match e.sqlite_error_code() {
+        Some(Code::Unknown) => "SQL の誤り（表・列の名前、構文）".to_string(),
+        Some(Code::NotFound) => "対象が見つかりません".to_string(),
+        Some(Code::CannotOpen) => "ファイルを開けません".to_string(),
+        Some(Code::NotADatabase) => "DB ファイルではありません".to_string(),
+        Some(Code::ReadOnly) => "読み取り専用です".to_string(),
+        Some(Code::PermissionDenied) => "権限がありません".to_string(),
+        Some(Code::ConstraintViolation) => "制約違反です".to_string(),
+        Some(Code::DatabaseBusy) | Some(Code::DatabaseLocked) => "DB が使用中です".to_string(),
+        Some(Code::DiskFull) => "ディスクの空きがありません".to_string(),
+        Some(Code::SystemIoFailure) => "入出力の失敗です".to_string(),
+        Some(_) => "SQLite のエラーです".to_string(),
+        None => "SQLite 以外の失敗です".to_string(),
+    }
 }

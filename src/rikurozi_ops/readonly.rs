@@ -3,10 +3,12 @@
 //! 受け付けるのは SELECT / WITH と、許可した PRAGMA の 1 文だけ。
 //! rusqlite 0.32 の `prepare` は後ろの文を黙って捨てるので、1 文かどうかは自前の検査で確かめる。
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::path::Path;
+
+use super::db::sqlite_reason;
 
 /// 受け付ける PRAGMA の名前（大文字小文字は問わない）。
 const ALLOWED_PRAGMAS: [&str; 5] = [
@@ -83,21 +85,23 @@ pub fn query_readonly(path: &Path, sql: &str) -> Result<Vec<Vec<String>>> {
 ///
 /// - 実在する絶対パスへ解決してから開く。存在確認と SQLite のオープンが同じファイルを指すようにし、
 ///   `file:...` という相対ファイル名を URI として解釈させない（同梱 SQLite は URI 解釈が有効）。
-/// - URI フラグは付けない。エラーにパス（入力）は出さない。
+/// - URI フラグは付けない。エラーにパス（入力）は出さない（rusqlite のエラー文は鎖につながらない）。
 pub(super) fn open_readonly(path: &Path) -> Result<Connection> {
     let real = path
         .canonicalize()
         .map_err(|_| anyhow!("DB ファイルがありません"))?;
     let conn = Connection::open_with_flags(&real, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .context("DB を読み取り専用で開けません")?;
-    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA query_only = ON;")?;
+        .map_err(|e| anyhow!("DB を読み取り専用で開けません（{}）", sqlite_reason(&e)))?;
+    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA query_only = ON;")
+        .map_err(|e| anyhow!("DB の初期設定に失敗しました（{}）", sqlite_reason(&e)))?;
     Ok(conn)
 }
 
 /// 集計に必須の設定を確かめる（設計 §3.1: 値が無い・形が違うときはエラーにする）。
 ///
 /// `funnel.rule_version` は 1 以上の整数（先頭 0 なし）でなければエラー。
-/// ビュー側も同じ条件で見る（設定が壊れているときは集計の行を 0 行にする）。
+/// ビューも同じ条件を見ており、設定が壊れているとビューを読んだ時点でエラーになる
+/// （`0001_init.sql` の `settings_guard`）。その理由を調べたいときに呼ぶ。
 pub fn check_settings(path: &Path) -> Result<()> {
     let conn = open_readonly(path)?;
     let value: Option<String> = conn
@@ -107,7 +111,9 @@ pub fn check_settings(path: &Path) -> Result<()> {
             |row| row.get(0),
         )
         .optional()
-        .map_err(|e| anyhow!("設定を読み込めません（{}）", sqlite_reason(&e)))?;
+        .map_err(|_| {
+            anyhow!("ops_settings を読めません（init-db をしていない DB かもしれません）")
+        })?;
     match value {
         Some(v) if is_rule_version(&v) => Ok(()),
         _ => bail!(
@@ -264,12 +270,4 @@ fn skip_bracketed(chars: &[char], start: usize) -> Option<usize> {
         i += 1;
     }
     None
-}
-
-/// rusqlite のエラーを理由コードだけにまとめる（SQL の本文や SQLite のメッセージは出さない）。
-fn sqlite_reason(e: &rusqlite::Error) -> String {
-    match e.sqlite_error_code() {
-        Some(code) => format!("SQLite のエラーコード {code:?}"),
-        None => "SQLite のエラー".to_string(),
-    }
 }
