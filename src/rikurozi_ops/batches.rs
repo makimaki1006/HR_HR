@@ -15,7 +15,7 @@
 
 use anyhow::{anyhow, bail, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::time;
 
@@ -61,8 +61,29 @@ pub(crate) struct Assignment {
 /// リストの出どころ（`ops_list_sources` の主キー）。
 type Source = (&'static str, String);
 
-/// まとまりのキー（業務日・人・リストの出どころ）。
-type GroupKey = (String, String, &'static str, String);
+/// 付け替え 1 件が紐づくリスト（まとめる前に決める）。
+///
+/// 出どころではまとめない。1 つのリストに出どころが 2 つ以上あっても、同じ日・同じ人へ
+/// 付け替えた取引は 1 つのまとまりになる（設計 §6.7「業務日 × 人 × リスト」）。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ListRef {
+    /// すでにあるリスト（`ops_list_sources` か `ops_lists` で引けた）。
+    Existing(i64),
+    /// まだ無いリスト。`list_key` は `{source}:{key}`（出どころから一意に決まる）。
+    New { source: String, key: String },
+}
+
+/// まとまりのキー（業務日・人・リスト）。
+type GroupKey = (String, String, ListRef);
+
+/// まとまり（同じ業務日・同じ人・同じリスト）。
+#[derive(Debug, Default)]
+struct Group {
+    /// 付け替えた取引。
+    deal_ids: Vec<i64>,
+    /// このまとまりで使った出どころ。`ops_list_sources` に無いものは、回を作るときに足す。
+    sources: BTreeSet<(String, String)>,
+}
 
 // ---------------------------------------------------------------------------
 // 公開する関数
@@ -71,9 +92,10 @@ type GroupKey = (String, String, &'static str, String);
 /// 取引担当の付け替えの履歴から、配布の回（`ops_list_batches`・`ops_list_batch_deals`）を作る。
 ///
 /// - 全部を 1 トランザクションで行う。設定が壊れていればエラーで、何も変えない。
+/// - 回は (業務日, 人, **リスト**) でまとめる。出どころではまとめない。
 /// - 同じ (list_id, batch_key) が既にあれば、その回も中身も変えない（何度流しても同じ）。
-/// - 自動で作った回（`batch_key` が `owner:` で始まる）の締め日は、毎回計算し直して書く。
-///   手で入れた回（`owner:` で始まらない）は変えない。
+/// - 自動で作った回（`batch_key` が `owner:` で始まる）の締め日は、毎回計算し直し、
+///   値が変わる行だけ書く。手で入れた回（`owner:` で始まらない）は変えない。
 pub fn detect_batches(conn: &mut Connection) -> Result<DetectSummary> {
     let tx = conn.transaction()?;
 
@@ -82,30 +104,46 @@ pub fn detect_batches(conn: &mut Connection) -> Result<DetectSummary> {
     let pipelines = read_pipelines(&tx)?;
 
     let mut summary = DetectSummary::default();
-    for (key, deal_ids) in collect_groups(&tx, &pipelines)? {
-        let (day, member_id, source, source_key) = key;
-        if (deal_ids.len() as i64) < min_deals {
+    for ((day, member_id, list_ref), group) in collect_groups(&tx, &pipelines)? {
+        if (group.deal_ids.len() as i64) < min_deals {
             summary.skipped_groups += 1;
             continue;
         }
-        // リストと出どころは、回を作るときにだけ作る（件数が足りないまとまりのためには作らない）。
-        let list_id = resolve_list(&tx, source, &source_key)?;
         let batch_key = format!("{AUTO_PREFIX}{day}:{member_id}");
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM ops_list_batches WHERE list_id = ?1 AND batch_key = ?2)",
-            params![list_id, batch_key],
-            |row| row.get(0),
-        )?;
-        if exists {
-            continue;
-        }
+
+        // リストと出どころの行は、回を作るときにだけ作る（件数が足りないまとまりのためには作らない）。
+        let list_id = match &list_ref {
+            ListRef::Existing(list_id) => {
+                // 既にある回なら、その回も中身も変えない（出どころの行も足さない）。
+                if batch_exists(&tx, *list_id, &batch_key)? {
+                    continue;
+                }
+                add_missing_sources(&tx, *list_id, &group.sources)?;
+                *list_id
+            }
+            ListRef::New { source, key } => {
+                // 同じ回の前のまとまりが、もうこのリストを作っていることがある（別の日・別の人）。
+                // 作り直さずに、もう一度引いてから作る。
+                match resolve_list_ref(&tx, source, key)? {
+                    ListRef::Existing(list_id) => {
+                        if batch_exists(&tx, list_id, &batch_key)? {
+                            continue;
+                        }
+                        add_missing_sources(&tx, list_id, &group.sources)?;
+                        list_id
+                    }
+                    ListRef::New { .. } => create_list(&tx, source, key)?,
+                }
+            }
+        };
+
         tx.execute(
             "INSERT INTO ops_list_batches (list_id, batch_key, distributed_on, closes_on)
              VALUES (?1, ?2, ?3, NULL)",
             params![list_id, batch_key, day],
         )?;
         let batch_id = tx.last_insert_rowid();
-        for deal_id in deal_ids {
+        for deal_id in group.deal_ids {
             tx.execute(
                 "INSERT INTO ops_list_batch_deals (batch_id, deal_id, member_id)
                  VALUES (?1, ?2, ?3)",
@@ -125,9 +163,10 @@ pub fn detect_batches(conn: &mut Connection) -> Result<DetectSummary> {
 // 純粋な計算（DB を使わない）
 // ---------------------------------------------------------------------------
 
-/// 取り込み名の末尾の分割の印（` (数字-数字)`。前の空白も含めて）を外す。
+/// 取り込み名の末尾の分割の印（`(数字-数字)` と、その前の空白の並び）を外す。
 ///
-/// - `架空 (1-10)` → `架空`、`架空(1-10)` → `架空`
+/// 空白は 0 個でも 2 個以上でもよい。
+/// - `架空 (1-10)` → `架空`、`架空(1-10)` → `架空`、`架空  (1-10)` → `架空`
 /// - `架空 (a-b)`・`架空 (10)` はそのまま（数字-数字でない）。
 pub(crate) fn strip_split_marker(name: &str) -> &str {
     let Some(without_close) = name.strip_suffix(')') else {
@@ -139,8 +178,7 @@ pub(crate) fn strip_split_marker(name: &str) -> &str {
     if !is_split_range(&without_close[open + 1..]) {
         return name;
     }
-    let base = &without_close[..open];
-    base.strip_suffix(' ').unwrap_or(base)
+    without_close[..open].trim_end()
 }
 
 /// `数字-数字`（どちらも 1 桁以上の ASCII 数字）か。
@@ -169,14 +207,21 @@ pub(crate) fn parse_min_deals(value: &str) -> Result<i64> {
     Ok(number)
 }
 
-/// 設定 `list_batch.pipelines` の値（`,` 区切り）を読む。前後の空白は取り、空の要素は捨てる。
-pub(crate) fn parse_pipelines(value: &str) -> Vec<String> {
-    value
+/// 設定 `list_batch.pipelines` の値（`,` 区切り）を読む。
+///
+/// 前後の空白は取り、空の要素は捨てる。1 つも無ければエラー（設定ミスに気づきにくいため、
+/// 行が無いときと同じくエラーで何も変えない）。
+pub(crate) fn parse_pipelines(value: &str) -> Result<Vec<String>> {
+    let pipelines: Vec<String> = value
         .split(',')
         .map(str::trim)
         .filter(|pipeline| !pipeline.is_empty())
         .map(str::to_string)
-        .collect()
+        .collect();
+    if pipelines.is_empty() {
+        bail!("設定 {KEY_PIPELINES} が空です");
+    }
+    Ok(pipelines)
 }
 
 /// 取引担当の履歴（`valid_from_at` の順）から、その日の付け替えを拾う。
@@ -250,13 +295,13 @@ fn read_pipelines(tx: &Transaction) -> Result<Vec<String>> {
     let Some(value) = setting(tx, KEY_PIPELINES)? else {
         bail!("設定 {KEY_PIPELINES} がありません");
     };
-    Ok(parse_pipelines(&value))
+    parse_pipelines(&value)
 }
 
-/// 付け替えを (業務日, 人, リストの出どころ) でまとめる。
+/// 付け替えを (業務日, 人, リスト) でまとめる。
 ///
 /// 対象にするパイプラインに無い付け替えは、回にも `skipped_groups` にも入れない。
-fn collect_groups(tx: &Transaction, pipelines: &[String]) -> Result<BTreeMap<GroupKey, Vec<i64>>> {
+fn collect_groups(tx: &Transaction, pipelines: &[String]) -> Result<BTreeMap<GroupKey, Group>> {
     let mut rows_by_deal: BTreeMap<i64, Vec<OwnerRow>> = BTreeMap::new();
     {
         let mut stmt = tx.prepare(
@@ -276,7 +321,7 @@ fn collect_groups(tx: &Transaction, pipelines: &[String]) -> Result<BTreeMap<Gro
         }
     }
 
-    let mut groups: BTreeMap<GroupKey, Vec<i64>> = BTreeMap::new();
+    let mut groups: BTreeMap<GroupKey, Group> = BTreeMap::new();
     for (deal_id, rows) in rows_by_deal {
         for assignment in assignments_of(&rows)? {
             let Some(pipeline) = pipeline_at(tx, deal_id, &assignment.at)? else {
@@ -285,11 +330,16 @@ fn collect_groups(tx: &Transaction, pipelines: &[String]) -> Result<BTreeMap<Gro
             if !pipelines.iter().any(|allowed| allowed == &pipeline) {
                 continue;
             }
+            // 出どころ → `list_key` → まだ無いリスト の順で、まとめる前にリストを決める。
             let (source, source_key) = list_source_of(tx, deal_id, &pipeline)?;
-            groups
-                .entry((assignment.day, assignment.member_id, source, source_key))
-                .or_default()
-                .push(deal_id);
+            let list_ref = resolve_list_ref(tx, source, &source_key)?;
+            let group = groups
+                .entry((assignment.day, assignment.member_id, list_ref))
+                .or_default();
+            group.deal_ids.push(deal_id);
+            group
+                .sources
+                .insert((source.to_string(), source_key.clone()));
         }
     }
     Ok(groups)
@@ -354,11 +404,12 @@ fn list_source_of(tx: &Transaction, deal_id: i64, pipeline: &str) -> Result<Sour
     Ok(("hubspot_pipeline", pipeline.to_string()))
 }
 
-/// 出どころからリストを決める。`ops_list_sources` に無ければ、リストと出どころの行を作る。
+/// 出どころからリストを引く（まとめる前）。行は作らない。
 ///
-/// `list_key`（`{source}:{source_key}`）のリストが既にあるときは、推測で寄せずにそのリストを使う
-/// （`list_key` が同じなら同じリスト。`ops_list_sources` の行だけ足す）。
-fn resolve_list(tx: &Transaction, source: &str, source_key: &str) -> Result<i64> {
+/// - (a) `ops_list_sources` に (source, key) があれば、その行の `list_id`。
+/// - (b) 無ければ、`ops_lists` に `list_key` が `{source}:{key}` のリストがあれば、その `list_id`。
+/// - (c) どちらも無ければ「まだ無いリスト `{source}:{key}`」。
+fn resolve_list_ref(tx: &Transaction, source: &str, source_key: &str) -> Result<ListRef> {
     let mapped: Option<i64> = tx
         .query_row(
             "SELECT list_id FROM ops_list_sources WHERE source = ?1 AND source_key = ?2",
@@ -367,30 +418,64 @@ fn resolve_list(tx: &Transaction, source: &str, source_key: &str) -> Result<i64>
         )
         .optional()?;
     if let Some(list_id) = mapped {
-        return Ok(list_id);
+        return Ok(ListRef::Existing(list_id));
     }
 
     let list_key = format!("{source}:{source_key}");
-    let existing: Option<i64> = tx
+    let by_key: Option<i64> = tx
         .query_row(
             "SELECT list_id FROM ops_lists WHERE list_key = ?1",
             [&list_key],
             |row| row.get(0),
         )
         .optional()?;
-    let list_id = match existing {
-        Some(list_id) => list_id,
-        None => {
-            tx.execute(
-                "INSERT INTO ops_lists (list_key, name, segment) VALUES (?1, ?2, NULL)",
-                params![list_key, source_key],
-            )?;
-            tx.last_insert_rowid()
-        }
-    };
+    if let Some(list_id) = by_key {
+        return Ok(ListRef::Existing(list_id));
+    }
+
+    Ok(ListRef::New {
+        source: source.to_string(),
+        key: source_key.to_string(),
+    })
+}
+
+/// 同じ (list_id, batch_key) の回が既にあるか。
+fn batch_exists(tx: &Transaction, list_id: i64, batch_key: &str) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM ops_list_batches WHERE list_id = ?1 AND batch_key = ?2)",
+        params![list_id, batch_key],
+        |row| row.get(0),
+    )?)
+}
+
+/// まとまりで使った出どころのうち、`ops_list_sources` に無い行を足す（あれば何もしない）。
+fn add_missing_sources(
+    tx: &Transaction,
+    list_id: i64,
+    sources: &BTreeSet<(String, String)>,
+) -> Result<()> {
+    for (source, source_key) in sources {
+        tx.execute(
+            "INSERT OR IGNORE INTO ops_list_sources (source, source_key, list_id)
+             VALUES (?1, ?2, ?3)",
+            params![source, source_key, list_id],
+        )?;
+    }
+    Ok(())
+}
+
+/// まだ無いリスト（`list_key` は `{source}:{key}`、`name` は key、`segment` は NULL）と、
+/// その出どころの行を作る。
+fn create_list(tx: &Transaction, source: &str, key: &str) -> Result<i64> {
+    let list_key = format!("{source}:{key}");
+    tx.execute(
+        "INSERT INTO ops_lists (list_key, name, segment) VALUES (?1, ?2, NULL)",
+        params![list_key, key],
+    )?;
+    let list_id = tx.last_insert_rowid();
     tx.execute(
         "INSERT INTO ops_list_sources (source, source_key, list_id) VALUES (?1, ?2, ?3)",
-        params![source, source_key, list_id],
+        params![source, key, list_id],
     )?;
     Ok(list_id)
 }
@@ -398,7 +483,7 @@ fn resolve_list(tx: &Transaction, source: &str, source_key: &str) -> Result<i64>
 /// 自動で作った回の締め日を、リスト × 人ごとに計算し直して書く。
 ///
 /// `distributed_on` の順に並べ、次の回の `distributed_on` を前の回の `closes_on` にする（最後は NULL）。
-/// 手で入れた回（`batch_key` が `owner:` で始まらない）は変えない。
+/// 値が変わる行だけ書く。手で入れた回（`batch_key` が `owner:` で始まらない）は変えない。
 fn recompute_closes_on(tx: &Transaction) -> Result<()> {
     let prefix_len = AUTO_PREFIX.len() as i64;
     let mut by_list_member: BTreeMap<(i64, String), Vec<(String, i64)>> = BTreeMap::new();
@@ -426,8 +511,11 @@ fn recompute_closes_on(tx: &Transaction) -> Result<()> {
         batches.sort();
         for index in 0..batches.len() {
             let closes_on = batches.get(index + 1).map(|(day, _)| day.as_str());
+            // 値が変わる行だけ書く（`IS NOT` は NULL 同士も「同じ」と見る）。
             tx.execute(
-                "UPDATE ops_list_batches SET closes_on = ?1 WHERE batch_id = ?2",
+                "UPDATE ops_list_batches
+                    SET closes_on = ?1
+                  WHERE batch_id = ?2 AND closes_on IS NOT ?1",
                 params![closes_on, batches[index].1],
             )?;
         }

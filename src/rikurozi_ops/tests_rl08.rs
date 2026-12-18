@@ -153,16 +153,14 @@ fn batch_deals(path: &Path, list_key: &str, batch_key: &str) -> Vec<Vec<String>>
     out
 }
 
-/// `migrate` だけした DB に、メンバーと取引 1 件と担当の履歴を直接入れる（`list_batch.min_deals` は 1）。
-///
-/// `roles` は (`member_id`, `external_owner_id`, `valid_from_at`)。
-fn direct_db(dir: &tempfile::TempDir, roles: &[(Option<&str>, Option<&str>, &str)]) -> PathBuf {
+/// `migrate` だけした DB に、メンバー（m-001〜m-003）を入れる。
+fn migrated_db_with_members(dir: &tempfile::TempDir, min_deals: &str) -> (PathBuf, Connection) {
     let path = dir.path().join("ops.db");
     let mut conn = db::open(&path).unwrap();
     db::migrate(&mut conn, NOW).unwrap();
     conn.execute(
-        "UPDATE ops_settings SET value = '1' WHERE key = 'list_batch.min_deals'",
-        [],
+        "UPDATE ops_settings SET value = ?1 WHERE key = 'list_batch.min_deals'",
+        [min_deals],
     )
     .unwrap();
     for (member_id, display_name) in [
@@ -177,6 +175,50 @@ fn direct_db(dir: &tempfile::TempDir, roles: &[(Option<&str>, Option<&str>, &str
         )
         .unwrap();
     }
+    (path, conn)
+}
+
+/// 取引 1 件と、その取引への付け替え（`member_id`・`valid_from_at`）を直接入れる。
+fn insert_deal_with_owner(
+    conn: &Connection,
+    deal_id: i64,
+    hubspot_deal_id: &str,
+    import_name: Option<&str>,
+    member_id: &str,
+    valid_from_at: &str,
+) {
+    conn.execute(
+        "INSERT INTO ops_deals (deal_id, hubspot_deal_id, name, pipeline, stage, created_at)
+         VALUES (?1, ?2, ?3, 'default', 'appointmentscheduled', '2027-01-25T00:00:00Z')",
+        params![deal_id, hubspot_deal_id, format!("架空取引_{deal_id:02}")],
+    )
+    .unwrap();
+    if let Some(import_name) = import_name {
+        conn.execute(
+            "INSERT INTO ops_deal_properties (deal_id, name, value)
+             VALUES (?1, 'hs_object_source', 'IMPORT'), (?1, 'hs_object_source_detail_1', ?2)",
+            params![deal_id, import_name],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO ops_deal_roles (deal_id, role, member_id, external_owner_id, valid_from_at)
+         VALUES (?1, 'owner', ?2, ?3, ?4)",
+        params![
+            deal_id,
+            member_id,
+            format!("hs-owner-{}", &member_id[2..]),
+            valid_from_at
+        ],
+    )
+    .unwrap();
+}
+
+/// `migrate` だけした DB に、メンバーと取引 1 件と担当の履歴を直接入れる（`list_batch.min_deals` は 1）。
+///
+/// `roles` は (`member_id`, `external_owner_id`, `valid_from_at`)。
+fn direct_db(dir: &tempfile::TempDir, roles: &[(Option<&str>, Option<&str>, &str)]) -> PathBuf {
+    let (path, conn) = migrated_db_with_members(dir, "1");
     conn.execute(
         "INSERT INTO ops_deals (deal_id, hubspot_deal_id, name, pipeline, stage, created_at)
          VALUES (1, 'direct-d-1', '架空取引_直接', 'default', 'appointmentscheduled', '2027-01-25T00:00:00Z')",
@@ -533,6 +575,31 @@ fn 設定の行が無ければエラーで何も変えない() {
     );
 }
 
+#[test]
+fn pipelines_が空ならエラーで何も変えない() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = ingested_db(&dir);
+    let batches_before = count(&path, "SELECT COUNT(*) FROM ops_list_batches");
+    let deals_before = count(&path, "SELECT COUNT(*) FROM ops_list_batch_deals");
+
+    for empty in ["", " , "] {
+        set_setting(&path, "list_batch.pipelines", empty);
+        let error = detect(&path).unwrap_err();
+        assert!(
+            error.contains("list_batch.pipelines"),
+            "エラーの理由が分かること: {error}"
+        );
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM ops_list_batches"),
+            batches_before
+        );
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM ops_list_batch_deals"),
+            deals_before
+        );
+    }
+}
+
 // ---------------------------------------------------------------------
 // 付け替えの拾い方（単体。必要な行をテストで直接入れる）
 // ---------------------------------------------------------------------
@@ -642,6 +709,124 @@ fn 担当を空にした行は数えないが_その後の付け替えは数え�
 }
 
 // ---------------------------------------------------------------------
+// リストの引き方（単体。必要な行をテストで直接入れる）
+// ---------------------------------------------------------------------
+
+#[test]
+fn 出どころが_2_つあるリストは_1_つの回になる() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, conn) = migrated_db_with_members(&dir, "10");
+    // 1 つのリストに出どころが 2 つ（取り込みを分けた名前を 1 つのリストにまとめる運用）。
+    conn.execute(
+        "INSERT INTO ops_lists (list_id, list_key, name, segment)
+         VALUES (1, 'L-two', '架空のリスト_出どころ2つ', NULL)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO ops_list_sources (source, source_key, list_id) VALUES
+           ('hubspot_import', '架空_A', 1),
+           ('hubspot_import', '架空_B', 1)",
+        [],
+    )
+    .unwrap();
+    // 同じ業務日に m-003 へ付け替えた取引 10 件（取り込み名 架空_A が 5 件、架空_B が 5 件）。
+    for i in 1..=10 {
+        let import_name = if i <= 5 {
+            "架空_A (1-5)"
+        } else {
+            "架空_B (1-5)"
+        };
+        insert_deal_with_owner(
+            &conn,
+            i,
+            &format!("two-d-{i:02}"),
+            Some(import_name),
+            "m-003",
+            "2027-02-01T01:00:00Z",
+        );
+    }
+    drop(conn);
+
+    // 出どころで分けると 5 件ずつに割れて、どちらも 10 件に足りない。
+    let summary = detect_ok(&path);
+    assert_eq!(
+        summary,
+        batches::DetectSummary {
+            created: 1,
+            skipped_groups: 0
+        }
+    );
+    assert_eq!(
+        query(&path, BATCHES_SQL),
+        to_strings(&[vec![
+            "L-two",
+            "owner:2027-02-01:m-003",
+            "2027-02-01",
+            "",
+            "10"
+        ]])
+    );
+    let expected: Vec<Vec<String>> = (1..=10)
+        .map(|n| vec![format!("two-d-{n:02}"), "m-003".to_string()])
+        .collect();
+    assert_eq!(
+        batch_deals(&path, "L-two", "owner:2027-02-01:m-003"),
+        expected
+    );
+    // 新しいリストは作らない（出どころの行も増えない）。
+    assert_eq!(count(&path, "SELECT COUNT(*) FROM ops_lists"), 1);
+    assert_eq!(count(&path, "SELECT COUNT(*) FROM ops_list_sources"), 2);
+}
+
+#[test]
+fn 出どころが無く_list_key_が同じリストがあれば_そのリストに回を作る() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, conn) = migrated_db_with_members(&dir, "1");
+    // 出どころの行が無いリスト（`list_key` だけ出どころと同じ）。
+    conn.execute(
+        "INSERT INTO ops_lists (list_id, list_key, name, segment)
+         VALUES (1, 'hubspot_pipeline:default', '架空のリスト_出どころ無し', NULL)",
+        [],
+    )
+    .unwrap();
+    insert_deal_with_owner(&conn, 1, "key-d-01", None, "m-003", "2027-02-01T01:00:00Z");
+    drop(conn);
+
+    let summary = detect_ok(&path);
+    assert_eq!(
+        summary,
+        batches::DetectSummary {
+            created: 1,
+            skipped_groups: 0
+        }
+    );
+    assert_eq!(
+        query(&path, BATCHES_SQL),
+        to_strings(&[vec![
+            "hubspot_pipeline:default",
+            "owner:2027-02-01:m-003",
+            "2027-02-01",
+            "",
+            "1"
+        ]])
+    );
+    // 新しいリストは作らず、出どころの行だけ足す。
+    assert_eq!(count(&path, "SELECT COUNT(*) FROM ops_lists"), 1);
+    assert_eq!(
+        query(
+            &path,
+            "SELECT source, source_key, list_id FROM ops_list_sources"
+        ),
+        to_strings(&[vec!["hubspot_pipeline", "default", "1"]])
+    );
+    assert_eq!(
+        batch_deals(&path, "hubspot_pipeline:default", "owner:2027-02-01:m-003"),
+        to_strings(&[vec!["key-d-01", "m-003"]])
+    );
+}
+
+// ---------------------------------------------------------------------
 // 純粋な計算
 // ---------------------------------------------------------------------
 
@@ -649,6 +834,8 @@ fn 担当を空にした行は数えないが_その後の付け替えは数え�
 fn 分割の印を外す() {
     assert_eq!(batches::strip_split_marker("架空 (1-10)"), "架空");
     assert_eq!(batches::strip_split_marker("架空(1-10)"), "架空");
+    // 空白は 2 個以上でも外す。
+    assert_eq!(batches::strip_split_marker("架空  (1-10)"), "架空");
     assert_eq!(batches::strip_split_marker("架空 (a-b)"), "架空 (a-b)");
     assert_eq!(batches::strip_split_marker("架空 (10)"), "架空 (10)");
 }
@@ -668,14 +855,20 @@ fn min_deals_は_1_以上の整数だけ() {
 #[test]
 fn パイプラインはカンマ区切りで読む() {
     assert_eq!(
-        batches::parse_pipelines("default,753186575"),
+        batches::parse_pipelines("default,753186575").unwrap(),
         vec!["default".to_string(), "753186575".to_string()]
     );
     assert_eq!(
-        batches::parse_pipelines(" default , 753186575 "),
+        batches::parse_pipelines(" default , 753186575 ").unwrap(),
         vec!["default".to_string(), "753186575".to_string()]
     );
-    assert!(batches::parse_pipelines("").is_empty());
+    // 空（空白とカンマだけ）は、行が無いときと同じくエラー。
+    for empty in ["", " ", ",", " , "] {
+        assert!(
+            batches::parse_pipelines(empty).is_err(),
+            "{empty:?} はエラーになること"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -707,4 +900,34 @@ fn cli_detect_batches_は位置引数を受け付けない() {
     );
     assert_eq!(code, 2);
     assert!(err.contains("detect-batches"), "使い方が出ること: {err}");
+}
+
+#[test]
+fn cli_detect_batches_はマイグレーションを当ててから流す() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    {
+        // RL08 より前に作った DB の代わり（`0008` が当たっていない）。
+        let mut conn = db::open(&path).unwrap();
+        db::migrate_with(&mut conn, &db::MIGRATIONS[..2], NOW).unwrap();
+    }
+    assert_eq!(
+        count(
+            &path,
+            "SELECT COUNT(*) FROM ops_settings WHERE key = 'list_batch.min_deals'"
+        ),
+        0,
+        "最初は設定の行が無い"
+    );
+
+    let (code, out, err) = run_cli(&["detect-batches", "--db", path.to_str().unwrap()], NOW);
+    assert_eq!(code, 0, "err: {err}");
+    assert_eq!(out, "created=0 skipped_groups=0\n");
+    assert_eq!(
+        query(
+            &path,
+            "SELECT value FROM ops_settings WHERE key = 'list_batch.min_deals'"
+        ),
+        to_strings(&[vec!["10"]])
+    );
 }

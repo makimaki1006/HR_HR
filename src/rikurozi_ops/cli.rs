@@ -38,7 +38,7 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "reprocess" => reprocess(&args[1..], now, out, err),
         "derive-events" => derive_events(&args[1..], now, out, err),
         "match-calls" => match_calls(&args[1..], now, out, err),
-        "detect-batches" => detect_batches(&args[1..], out, err),
+        "detect-batches" => detect_batches(&args[1..], now, out, err),
         _ => {
             // 入力されたサブコマンド名（入力の本文）は出さない。
             let _ = writeln!(err, "知らないサブコマンドです");
@@ -287,8 +287,8 @@ fn match_calls(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Wr
 
 /// `detect-batches [--db PATH]`: 取引担当の付け替えの履歴から配布の回を作る。
 ///
-/// マイグレーションは当てない（`load-sample`・`ingest` で当たっている前提。設定の行が無ければエラー）。
-fn detect_batches(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+/// ほかの書き込むサブコマンドと同じく、開いたあと `migrate` を当ててから流す。
+fn detect_batches(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let Some((db_arg, positional)) = parse_args(args) else {
         return usage(err);
     };
@@ -298,7 +298,10 @@ fn detect_batches(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> 
     let path = db_path(db_arg);
 
     let result = (|| -> Result<batches::DetectSummary> {
+        // ファイルを開く前に時刻の形を検査する（形が違えば、空の DB ファイルも親ディレクトリも残さない）。
+        time::parse_utc(now)?;
         let mut conn = db::open(&path)?;
+        db::migrate(&mut conn, now)?;
         batches::detect_batches(&mut conn)
     })();
 
