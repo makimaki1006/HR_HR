@@ -9,14 +9,16 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use super::{
-    batches, call_match, consumption, cs, cs_meetings, cs_steps, db, derive, ingest, org, readonly,
-    report, time,
+    batches, call_match, check, consumption, cs, cs_meetings, cs_steps, db, derive, ingest, org,
+    readonly, report, time,
 };
 
 /// `--db` を省略したときの DB の場所。
 const DEFAULT_DB_PATH: &str = "data/rikurozi_ops/mock.db";
 /// `--db` を省略したときに見る環境変数。
 const ENV_DB_PATH: &str = "RIKUROZI_OPS_DB_PATH";
+/// `ops-check` の `--min-calls` を省略したときの値。
+const DEFAULT_MIN_CALLS: i64 = 20;
 
 /// RL02 の架空のサンプル（`src/rikurozi_ops/fixtures/sample_rl02.sql`）。
 const SAMPLE_RL02_SQL: &str = include_str!("fixtures/sample_rl02.sql");
@@ -61,6 +63,7 @@ const USAGE: &str = "\
   consumption [--db PATH] --batch N --as-of D       配布の回の消化（scope|scope_id|deals_total|deals_called|deals_contact_only）
   cs-steps [--db PATH] --as-of D [--engagement N] [--open]  CS の業務の段階（チェック表と期限）を見る日の時点で出す
   cs-step-set [--db PATH] --engagement N --step K [--scope-ref R] --to done|skipped|todo --member M [--evidence-kind K] [--evidence-ref R]  段階に済み・対象外を付ける
+  ops-check [--db PATH] --from YYYY-MM-DD --to YYYY-MM-DD --out-dir DIR [--stages FILE] [--min-calls N]  取り込んだデータを点検する（欠けと食い違いの件数と一覧）
 --db を省略したときは環境変数 RIKUROZI_OPS_DB_PATH、無ければ data/rikurozi_ops/mock.db";
 
 /// サブコマンド以降（プログラム名を含まない）を受け取り、終了コードを返す。
@@ -99,6 +102,7 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "consumption" => consumption_command(&args[1..], out, err),
         "cs-steps" => cs_steps(&args[1..], now, out, err),
         "cs-step-set" => cs_step_set(&args[1..], now, out, err),
+        "ops-check" => ops_check(&args[1..], out, err),
         _ => {
             // 入力されたサブコマンド名（入力の本文）は出さない。
             let _ = writeln!(err, "知らないサブコマンドです");
@@ -1164,6 +1168,61 @@ fn cs_step_set(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Wr
     match result {
         Ok(()) => {
             let _ = writeln!(out, "state={to}");
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `ops-check [--db PATH] --from YYYY-MM-DD --to YYYY-MM-DD --out-dir DIR [--stages FILE] [--min-calls N]`:
+/// 取り込んだデータを点検して、欠けと食い違いの件数と一覧を `DIR` に書く。
+///
+/// - DB は読み取り専用で開き、マイグレーションも当てない（DB には何も書かない）。
+///   なので、点検より前に `init-db`・`ingest`・`org-import` などを流して DB を最新にしておく
+///   （RL10 の `ops_identity_exclusions` が無い DB ではエラーになる）。
+/// - 出力は `summary.csv` の中身（`item=value` を 1 行ずつ）。
+/// - エラー（引数の誤りを含む）は終了コード 1。
+fn ops_check(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(options) = parse_options(
+        args,
+        &["--from", "--to", "--out-dir", "--stages", "--min-calls"],
+    ) else {
+        return usage_error(err);
+    };
+    let path = db_path(options.db.clone());
+    let (Some(from), Some(to), Some(out_dir)) = (
+        options.text("--from"),
+        options.text("--to"),
+        options.text("--out-dir"),
+    ) else {
+        return usage_error(err);
+    };
+    let min_calls = match options.optional_int("--min-calls") {
+        Some(Some(value)) => value,
+        Some(None) => DEFAULT_MIN_CALLS,
+        None => return usage_error(err),
+    };
+    let stages_file = options.text("--stages").map(PathBuf::from);
+
+    let opts = check::CheckOptions {
+        from: from.to_string(),
+        to: to.to_string(),
+        min_calls,
+        stages_file,
+    };
+    let result = (|| -> Result<check::CheckSummary> {
+        let conn = readonly::open_readonly(&path)?;
+        check::run_check(&conn, &opts, std::path::Path::new(out_dir))
+    })();
+
+    match result {
+        Ok(summary) => {
+            for line in summary.to_lines() {
+                let _ = writeln!(out, "{line}");
+            }
             0
         }
         Err(e) => {
