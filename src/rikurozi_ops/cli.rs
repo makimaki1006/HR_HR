@@ -47,6 +47,7 @@ const USAGE: &str = "\
   cs-suggest [--db PATH] --as-of D  未割り振りの案件に担当の候補を出す
   cs-meetings-sync [--db PATH]  納品管理のステージの記録から MTG を作る
   cs-meeting-add [--db PATH] --engagement N --kind K [--seq N] --scheduled-at T --key K  MTG の予定を足す
+  cs-meeting-held [--db PATH] --meeting N --held-at T --member M  人が MTG を実施したと付ける
   cs-prep [--db PATH] --engagement N [--meeting N] --kind K --status S --external-kind K [--external-ref R] --member M  準備を作る・更新する
   cs-minutes-save [--db PATH] --meeting N --summary S --decisions D --risks R --by B  議事の下書きを書く
   cs-minutes-confirm [--db PATH] --meeting N --member M  議事を確定する
@@ -85,6 +86,7 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "cs-suggest" => cs_suggest(&args[1..], now, out, err),
         "cs-meetings-sync" => cs_meetings_sync(&args[1..], now, out, err),
         "cs-meeting-add" => cs_meeting_add(&args[1..], now, out, err),
+        "cs-meeting-held" => cs_meeting_held(&args[1..], now, out, err),
         "cs-prep" => cs_prep(&args[1..], now, out, err),
         "cs-minutes-save" => cs_minutes_save(&args[1..], now, out, err),
         "cs-minutes-confirm" => cs_minutes_confirm(&args[1..], now, out, err),
@@ -664,6 +666,40 @@ fn cs_meeting_add(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn
     match result {
         Ok(cs_meeting_id) => {
             let _ = writeln!(out, "cs_meeting_id={cs_meeting_id}");
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `cs-meeting-held [--db PATH] --meeting N --held-at T --member M`:
+/// 人が MTG を実施したと付ける。出力は `cs_meeting_id=N held_date=YYYY-MM-DD`。
+fn cs_meeting_held(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(options) = parse_options(args, &["--meeting", "--held-at", "--member"]) else {
+        return usage(err);
+    };
+    let path = db_path(options.db.clone());
+    let Some(cs_meeting_id) = options.int("--meeting") else {
+        return usage(err);
+    };
+    let Some(held_at) = options.text("--held-at") else {
+        return usage(err);
+    };
+    let Some(member_id) = options.text("--member") else {
+        return usage(err);
+    };
+
+    let result = (|| -> Result<String> {
+        let mut conn = open_migrated(&path, now)?;
+        cs_meetings::mark_meeting_held(&mut conn, cs_meeting_id, held_at, member_id, now)
+    })();
+
+    match result {
+        Ok(held_date) => {
+            let _ = writeln!(out, "cs_meeting_id={cs_meeting_id} held_date={held_date}");
             0
         }
         Err(e) => {
