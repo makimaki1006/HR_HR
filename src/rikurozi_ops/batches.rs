@@ -374,14 +374,19 @@ fn pipeline_at(tx: &Transaction, deal_id: i64, at: &str) -> Result<Option<String
 }
 
 /// 取引の項目の値（`ops_deal_properties`）。
+///
+/// 値は NULL になりうる（受け渡しのファイルで項目が `null` のものは、取り込みがそのまま行にする）。
+/// 行が無い・値が NULL のどちらも「値が無い」（`None`）として読む。空文字は値として返す
+/// （呼ぶ側の判定は変えない）。
 fn property(tx: &Transaction, deal_id: i64, name: &str) -> Result<Option<String>> {
     Ok(tx
         .query_row(
             "SELECT value FROM ops_deal_properties WHERE deal_id = ?1 AND name = ?2",
             params![deal_id, name],
-            |row| row.get(0),
+            |row| row.get::<_, Option<String>>(0),
         )
-        .optional()?)
+        .optional()?
+        .flatten())
 }
 
 /// リストの出どころを決める。

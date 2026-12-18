@@ -47,6 +47,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0012_ingest_gap_fixes",
         include_str!("migrations/0012_ingest_gap_fixes.sql"),
     ),
+    (
+        "0013_batch_outcomes_view",
+        include_str!("migrations/0013_batch_outcomes_view.sql"),
+    ),
 ];
 
 /// 架空のサンプル（`src/rikurozi_ops/fixtures/sample.sql`）。
