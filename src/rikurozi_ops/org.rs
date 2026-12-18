@@ -386,7 +386,8 @@ pub fn provisional_org(
     }
 
     // 同じメールの担当者が 2 人以上いるときは、archived が false の人、それでも複数なら
-    // owner_id の小さい人（文字列の順）に結ぶ。メールが空の担当者は結ばない。
+    // owner_id の小さい人（数として比べる。`9` が `10` より前。数でないときは文字列の順）に結ぶ。
+    // メールが空の担当者は結ばない。
     let mut by_email: BTreeMap<String, usize> = BTreeMap::new();
     for (index, owner) in owners.iter().enumerate() {
         let Some(email) = owner.email.as_deref() else {
@@ -488,9 +489,26 @@ struct ProvisionalOwner {
 
 impl ProvisionalOwner {
     /// 同じメールの候補として、新しい方が優先か（archived が false の人、次に owner_id の小さい人）。
+    ///
+    /// `owner_id` は数として比べる（`9` が `10` より前）。数でないときは文字列の順。
+    /// 数が同じ（`01` と `1` など）ときは、結果を毎回同じにするため文字列の順で決める。
     fn prefers_over(&self, other: &ProvisionalOwner) -> bool {
-        (self.archived, self.owner_id.as_str()) < (other.archived, other.owner_id.as_str())
+        if self.archived != other.archived {
+            return !self.archived;
+        }
+        match (owner_number(&self.owner_id), owner_number(&other.owner_id)) {
+            (Some(left), Some(right)) if left != right => left < right,
+            _ => self.owner_id.as_str() < other.owner_id.as_str(),
+        }
     }
+}
+
+/// `owner_id` を数として読む（数字だけ。`-1` や `1.5` は数でない）。読めなければ `None`。
+fn owner_number(owner_id: &str) -> Option<u128> {
+    if owner_id.is_empty() || !owner_id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    owner_id.parse().ok()
 }
 
 /// エラー文に出すファイル名（渡されたファイルの名前。取れなければ既定の名前）。
