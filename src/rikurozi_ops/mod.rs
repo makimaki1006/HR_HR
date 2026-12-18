@@ -35,6 +35,8 @@ mod tests_rl06;
 #[cfg(test)]
 mod tests_rl08;
 #[cfg(test)]
+mod tests_rl09;
+#[cfg(test)]
 mod tests_rl10;
 #[cfg(test)]
 mod tests_rl12;
