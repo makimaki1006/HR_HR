@@ -456,3 +456,37 @@ export interface FocusResponse {
   mtg_layers: { n_act: number; both: number; only_recording: number; only_mail: number; neither: number; note: string };
   shape: { n_display: number; multi_site: number; ltv: BoxStats | null; multi_site_note: string };
 }
+
+/** 月ごとの応募（/api/consulting/monthly-apps）の合計。担当ごと・全体で同じ形 */
+export interface MonthlyAppsSum {
+  deals: number;
+  apps: number;
+  /** 応募数を数えられた案件の数 */
+  apps_known: number;
+  /** その月に 1 日でも掲載していた HRハッカーの求人。求人の一覧がまだ読めなければ null */
+  hrh: number | null;
+  hrh_unknown: number;
+  per_listing: number | null;
+  /** 1 求人あたりを出した案件の数（掲載求人数が 1 以上で応募数が分かる） */
+  ratio_deals: number;
+}
+
+export interface MonthlyAppsDeal {
+  deal_id: string;
+  name: string;
+  start: string | null;
+  expiry: string | null;
+  apps: number | null;
+  apps_gap: string | null;
+  hrh: number | null;
+  hrh_unknown: number;
+  per_listing: number | null;
+}
+
+export interface MonthlyAppsResponse {
+  meta: FreshMeta & { month: string; months: string[]; partial: boolean; listings_ready: boolean };
+  total: MonthlyAppsSum;
+  members: (MonthlyAppsSum & { name: string; retired: boolean; deals_rows: MonthlyAppsDeal[] })[];
+  gaps: { label: string; n: number }[];
+  n_no_start: number;
+}
