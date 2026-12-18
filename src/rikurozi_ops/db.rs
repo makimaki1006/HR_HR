@@ -11,6 +11,10 @@ use super::time;
 pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0001_init", include_str!("migrations/0001_init.sql")),
     ("0003_ingest", include_str!("migrations/0003_ingest.sql")),
+    (
+        "0004_funnel_rules",
+        include_str!("migrations/0004_funnel_rules.sql"),
+    ),
 ];
 
 /// 架空のサンプル（`src/rikurozi_ops/fixtures/sample.sql`）。
