@@ -1,6 +1,7 @@
 //! CS の MTG・準備・議事データ・宿題タスク。
 //!
 //! 仕様: `docs/rikurozi_ops/tasks/RL06-cs-meeting-minutes-followups.md`
+//!       （人が「実施した」と付ける直し: `docs/rikurozi_ops/tasks/RL06a-meeting-held-mark.md`）
 //! 設計: `docs/architecture/rikurozi-ops-data-foundation.md` §3.5・§6.8
 //!
 //! CS の流れのうち「案件進行方法出し（MTG 資料・初稿）→ MTG 実施」と、その後の
@@ -38,7 +39,8 @@ const RECORD_KEY_PREFIX: &str = "stage";
 pub struct SyncMeetingsSummary {
     /// 新しく作った MTG の数。
     pub created: usize,
-    /// 人が入れた予定の行に、実施の記録を入れた数。
+    /// 実施の記録を入れた数（人が入れた予定の行に入れた数と、人が実施を付けた行に記録のキーを
+    /// 結び付けた数）。
     pub filled: usize,
 }
 
@@ -75,12 +77,18 @@ struct HeldRecord {
 ///
 /// - CS の案件がある取引の `ops_deal_stage_history` のうち、`ops_cs_meeting_stage_map` にある
 ///   ステージに入った記録ごとに 1 件。記録のキーは `stage:{hubspot_deal_id}:{stage}:{entered_at}`。
-/// - そのキーが既に使われている（`source = 'hubspot'` の `source_key`、または `held_source_key`）なら
-///   何もしない。
-/// - 使われていなければ、同じ案件・同じ `kind`・同じ `seq`（NULL どうしも同じとみなす）で
-///   `source = 'manual'`・`held_at` が NULL の予定の行を探す。あれば `scheduled_at` がいちばん早い行
-///   （同じなら `cs_meeting_id` の小さい行）に `held_at`・`held_date`・`held_source_key` を入れる（filled）。
-/// - 無ければ新しく作る（created）。`scheduled_at` は NULL、`source = 'hubspot'`、`source_key` は記録のキー。
+/// - 段の順:
+///   1. そのキーが既に使われている（`source = 'hubspot'` の `source_key`、または `held_source_key`）なら
+///      何もしない。
+///   2. 同じ案件・同じ `kind`・同じ `seq`（NULL どうしも同じとみなす）で、`held_at` が入っていて、
+///      `held_source_key` が NULL で、`ops_cs_meeting_held_marks` に行がある MTG を探す。あれば
+///      `held_at` のいちばん早い行（同じなら `cs_meeting_id` の小さい行）の `held_source_key` に
+///      記録のキーを入れる（filled）。`held_at`・`held_date` は人が入れた値のまま変えない
+///      （ステージは後でまとめて移すことが多いので、人の時刻を正とする）。
+///   3. 無ければ、同じ案件・同じ `kind`・同じ `seq` で `source = 'manual'`・`held_at` が NULL の
+///      予定の行を探す。あれば `scheduled_at` がいちばん早い行（同じなら `cs_meeting_id` の小さい行）に
+///      `held_at`・`held_date`・`held_source_key` を入れる（filled）。
+///   4. 無ければ新しく作る（created）。`scheduled_at` は NULL、`source = 'hubspot'`、`source_key` は記録のキー。
 /// - 既にある MTG のほかの列は変えない。何度流しても同じ。
 pub fn sync_meetings(conn: &mut Connection) -> Result<SyncMeetingsSummary> {
     let tx = conn.transaction()?;
@@ -91,8 +99,22 @@ pub fn sync_meetings(conn: &mut Connection) -> Result<SyncMeetingsSummary> {
         if key_used(&tx, &key)? {
             continue;
         }
-        let held_date = time::jst_date(&record.entered_at)?;
 
+        // 人が実施を付けた行には、記録のキーだけを結び付ける（実施の時刻は人が入れた値のまま）。
+        if let Some(cs_meeting_id) =
+            marked_meeting(&tx, record.engagement_id, &record.kind, record.seq)?
+        {
+            tx.execute(
+                "UPDATE ops_cs_meetings
+                    SET held_source_key = ?2
+                  WHERE cs_meeting_id = ?1",
+                params![cs_meeting_id, key],
+            )?;
+            summary.filled += 1;
+            continue;
+        }
+
+        let held_date = time::jst_date(&record.entered_at)?;
         match planned_meeting(&tx, record.engagement_id, &record.kind, record.seq)? {
             Some(cs_meeting_id) => {
                 tx.execute(
@@ -159,6 +181,56 @@ pub fn add_meeting(
     let cs_meeting_id = tx.last_insert_rowid();
     tx.commit()?;
     Ok(cs_meeting_id)
+}
+
+/// 人が「この MTG を実施した」と付ける。戻り値は実施の業務日（`held_date`）。
+///
+/// - `held_at`・`now` は `time::parse_utc` で検査する。`held_at > now` はエラー
+///   （「実施の時刻が今より後です」）。
+/// - 1 トランザクション。エラーのときは何も変えない。
+/// - MTG が無い、その MTG の `held_at` が既に入っている（上書きしない）、`member_id` が
+///   `ops_members` に無いときはエラー。
+/// - `ops_cs_meetings` の `held_at`・`held_date` を更新する。`held_source_key` は NULL のまま、
+///   `source`・`scheduled_at` は変えない。`ops_cs_meeting_held_marks` に 1 行入れる。
+/// - 予定なしで実施だけ付けたいときは、先に `add_meeting`（`scheduled_at` に実施の時刻を入れる）で
+///   行を作ってから呼ぶ。
+pub fn mark_meeting_held(
+    conn: &mut Connection,
+    cs_meeting_id: i64,
+    held_at: &str,
+    member_id: &str,
+    now: &str,
+) -> Result<String> {
+    let held = time::parse_utc(held_at)?;
+    let marked = time::parse_utc(now)?;
+    if held > marked {
+        bail!("実施の時刻が今より後です");
+    }
+    let held_date = time::jst_date(held_at)?;
+
+    let tx = conn.transaction()?;
+    match meeting_held_at(&tx, cs_meeting_id)? {
+        None => bail!("知らない MTG です（cs_meeting_id {cs_meeting_id}）"),
+        Some(Some(_)) => bail!("既に実施の記録があります"),
+        Some(None) => {}
+    }
+    if !member_exists(&tx, member_id)? {
+        bail!("知らないメンバーです");
+    }
+
+    tx.execute(
+        "UPDATE ops_cs_meetings
+            SET held_at = ?2, held_date = ?3
+          WHERE cs_meeting_id = ?1",
+        params![cs_meeting_id, held_at, held_date],
+    )?;
+    tx.execute(
+        "INSERT INTO ops_cs_meeting_held_marks (cs_meeting_id, member_id, held_at, marked_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![cs_meeting_id, member_id, held_at, now],
+    )?;
+    tx.commit()?;
+    Ok(held_date)
 }
 
 /// 準備（案件進行方法出し・引き継ぎの材料）を作る・更新する。`prep_id` を返す。
@@ -626,6 +698,30 @@ fn key_used(conn: &Connection, key: &str) -> Result<bool> {
     )?)
 }
 
+/// 同じ案件・種類・回で、人が実施を付けた行（`held_at` が入っていて、`held_source_key` が NULL で、
+/// `ops_cs_meeting_held_marks` に行があるもの）のうち、`held_at` がいちばん早い行。
+///
+/// `seq` は NULL どうしも同じとみなす。同じ `held_at` なら `cs_meeting_id` の小さい行。
+fn marked_meeting(
+    conn: &Connection,
+    engagement_id: i64,
+    kind: &str,
+    seq: Option<i64>,
+) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT m.cs_meeting_id FROM ops_cs_meetings m
+               JOIN ops_cs_meeting_held_marks k ON k.cs_meeting_id = m.cs_meeting_id
+              WHERE m.engagement_id = ?1 AND m.kind = ?2 AND m.seq IS ?3
+                AND m.held_at IS NOT NULL AND m.held_source_key IS NULL
+              ORDER BY m.held_at, m.cs_meeting_id
+              LIMIT 1",
+            params![engagement_id, kind, seq],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 /// 同じ案件・種類・回で、実施がまだ入っていない人の予定の行（`scheduled_at` がいちばん早い行）。
 ///
 /// `seq` は NULL どうしも同じとみなす。`scheduled_at` が NULL の行は後ろに回す。
@@ -681,6 +777,17 @@ fn meeting_engagement(conn: &Connection, cs_meeting_id: i64) -> Result<Option<i6
     Ok(conn
         .query_row(
             "SELECT engagement_id FROM ops_cs_meetings WHERE cs_meeting_id = ?1",
+            params![cs_meeting_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// MTG の `held_at`（知らない MTG なら `None`、実施がまだ入っていなければ `Some(None)`）。
+fn meeting_held_at(conn: &Connection, cs_meeting_id: i64) -> Result<Option<Option<String>>> {
+    Ok(conn
+        .query_row(
+            "SELECT held_at FROM ops_cs_meetings WHERE cs_meeting_id = ?1",
             params![cs_meeting_id],
             |row| row.get(0),
         )
