@@ -89,6 +89,7 @@ pub fn tail9(s: &str) -> Option<String> {
 /// - `call-logs-*.json` を名前の順に読む。読めないファイルはエラー（ファイル名だけ出す）。
 /// - `manifest.json` の `counts.calls` が `call_logs` の合計（重なりを含む）と合わないときはエラー。
 /// - 外向き（`outbound`）だけを出す。同じ `id` は最初のものだけを使う。
+/// - 外向きの行の 7 項目が `data-request.md` 4.2 の型と違えばエラー（ファイル名だけ出す。下の「質問」を参照）。
 /// - 並びは `start_time` の昇順、同じなら `id` の文字列の昇順。
 /// - 途中でエラーになったら `out` には何も書かない（全部読み終えてから書き始める）。
 pub fn export_dir(in_dir: &Path, out: &mut dyn Write) -> Result<ZoomExportSummary> {
@@ -225,7 +226,7 @@ fn read_json(path: &Path, name: &str) -> Result<Value> {
 fn required_string(object: &Map<String, Value>, key: &str, name: &str) -> Result<String> {
     match object.get(key) {
         Some(Value::String(text)) if !text.is_empty() => Ok(text.clone()),
-        _ => bail!("{name}: {key} がありません"),
+        _ => bail!("{name}: {key} がありません（空でない文字列で指定してください）"),
     }
 }
 
