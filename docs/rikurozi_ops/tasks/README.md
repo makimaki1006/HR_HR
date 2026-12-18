@@ -26,6 +26,7 @@
 | [RL16](RL16-ingest-gap-fixes.md) | 取り込みの補い（許可リスト・定義の消えたステージ・CS の流れの除外・指標の名前） | RL03・RL04 | 触らない | `0012` |
 | [RL17](RL17-jan-run-fixes.md) | 本物のデータで通したときに止まった所の直し（NULL の項目・配布の回の書き出しの重さ・設定の確認） | RL14・RL16 | 触らない | `0013` |
 | [RL18](RL18-provisional-decisions.md) | 2026-12-19 の仮決定（発信数の補い・一斉の接触と付け替え・仮のチーム・書き出しの説明・終了コード） | RL17 | 触らない | `0014` |
+| [RL19](RL19-consumption-by-batch-deals.md) | リストの消化を回の取引から架電を辿って読む（Zoom を入れると書き出しが終わらない所の直し） | RL18 | 触らない | なし |
 
 - RL02 と RL03 は RL01 のマージ後に並べて進められる。RL04 からは RL04 → RL05 → RL06 → RL07 の順（前のタスクのサンプルと出来事を使う）。RL07 は HR_HR PR #577 のマージも待つ。RL08 は RL03 のあと、RL04〜RL07 と並べて進められる。RL09 は RL06 のあと、RL07 と並べて進められる。
 - [仮] と書いた値（進め方の型・割り振りの重み・配布の件数・回の結果を見る日数など）は、`ops_settings` などの表の行で持ち、コードに書かない。オーナーの業務に合わせて後で行を変えて直す前提。
@@ -91,6 +92,7 @@ cargo run -q --bin rikurozi_ops -- export-summary --month <YYYY-MM> --as-of <日
 - Zoom の分が無いと、発信数・架電数（`calls`・`connected_calls`）とリストの消化の「架電した取引」は 0 になる（どちらも Zoom の通話だけを数える。RL02・RL02a・RL16）。`match-calls` も 0 件。RL18 のあとは、発信数だけ HubSpot の外向きの通話で補う（どちらから出したかは書き出しの `calls_source.csv`）。
 - 組織の対応表が無いときは、HubSpot の担当者 1 人を 1 メンバー・全員を 1 つの仮のユニットにした CSV で `org-import` すれば先へ進める。メンバー・ユニットの数はその仮の形の数になる（RL18 の `org-provisional` で作れる。対応表と目標はモック版の形が固まるまで現場に頼まない、2026-12-19 仮決定）。仮のチームには CS の人がいないので、CS の割り振り（RL05）は全部が未割り振りになる。
 - `detect-batches` は取引の項目に NULL の値があると止まり、`export-summary` は配布の回が多いと終わらない（直しは [RL17](RL17-jan-run-fixes.md)）。RL17 が入るまでは、`detect-batches` の前に `ops_deal_properties` の `hs_object_source`・`hs_object_source_detail_1` の NULL の行を消し、集計は `query` でビュー（`ops_v_member_daily_metrics` など）と `cs-status` を読む。
+- Zoom の分も入れると、`export-summary` の `batches.csv`（リストの消化）がまた終わらない（回ごとに期間の全架電を読むため。直しは [RL19](RL19-consumption-by-batch-deals.md)）。RL19 が入るまでは、DB を写して、写しから `ops_list_batch_deals` と `ops_list_batches` の行をこの順で消してから（`sqlite3 <写し> "DELETE FROM ops_list_batch_deals; DELETE FROM ops_list_batches;"`。`rikurozi_ops query` は読み取り専用で消せない）`export-summary` を流すと、`batches.csv` が空のまま他のファイル（`progress.csv`・`cs.csv`・`metrics.csv`・`calls_source.csv`）は書ける。元の DB の配布の回は消さない。
 
 ---
 
