@@ -1,0 +1,328 @@
+//! リストの消化（配布の回ごと・見る日ごと）。
+//!
+//! 消化は配布の回の対象（`ops_list_batch_deals`。配った時点の取引）で数える。
+//! 後から取引が増えたり、同じリストを翌月に配り直したりしても、
+//! 過去の回の母数と消化率は変わらない（設計 §3.3）。
+//!
+//! 架電と取引の引き方は `0002_fs_progress.sql` の `ops_v_batch_outcomes` と同じ:
+//! - 架電は外向きの `call` で、`source` はその架電の月に有効な `calls` の版のもの。
+//! - 架電の取引は、架電そのものの `deal_id`（`deal_via = 'direct'`）、
+//!   無ければ `ops_call_matches` で対応した HubSpot の通話の `deal_id`（その通話の `deal_via = 'direct'`）。
+//! - コンタクト経由だけで付く取引は消化に入れず、別の数（`deals_contact_only`）にする（設計 §1.1）。
+//!
+//! DB を読む処理と、数をまとめる純粋な計算（`build_rows`）を分ける。
+
+use anyhow::{anyhow, bail, Result};
+use chrono::{Duration, NaiveDate};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::db::sqlite_reason;
+
+/// 消化の 1 行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsumptionRow {
+    /// `"member"` / `"unit"` / `"total"`。
+    pub scope: String,
+    /// member_id / unit_id / `"total"`。
+    pub scope_id: String,
+    /// 母数（配った時点の取引の数）。
+    pub deals_total: i64,
+    /// 消化（期間内に架電があった取引の数）。
+    pub deals_called: i64,
+    /// 消化に入らず、コンタクト経由の架電だけがある取引。
+    pub deals_contact_only: i64,
+}
+
+/// 配布の回 `batch_id` の、見る日 `as_of` 時点の消化。
+///
+/// - `as_of` は業務日 `YYYY-MM-DD`（形が違えばエラー）。存在しない `batch_id` はエラー。
+/// - 数える期間: `distributed_on` 以上、かつ「`closes_on`（NULL なら無し）」と
+///   「`as_of` の翌日」の早い方より前。`as_of` が `distributed_on` より前なら期間は空。
+/// - 並びは scope の `member` → `unit` → `total`、同じ scope の中は `scope_id` の昇順。
+/// - 消化率は出さない（表示側で `deals_called / deals_total`）。
+pub fn list_consumption(
+    conn: &Connection,
+    batch_id: i64,
+    as_of: &str,
+) -> Result<Vec<ConsumptionRow>> {
+    let as_of = parse_day(as_of)?;
+
+    let batch: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT distributed_on, closes_on FROM ops_list_batches WHERE batch_id = ?1",
+            params![batch_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| anyhow!("配布の回を読めません（{}）", sqlite_reason(&e)))?;
+    let Some((distributed_on, closes_on)) = batch else {
+        bail!("指定された配布の回がありません（batch_id = {batch_id}）");
+    };
+    let distributed_on = parse_day(&distributed_on)
+        .map_err(|_| anyhow!("配布の回の distributed_on の形が違います"))?;
+    let closes_on = match closes_on {
+        Some(closes_on) => Some(
+            parse_day(&closes_on).map_err(|_| anyhow!("配布の回の closes_on の形が違います"))?,
+        ),
+        None => None,
+    };
+
+    // 期間の終わり（この日は含まない）: 締め日と「見る日の翌日」の早い方。
+    let next_day = as_of + Duration::days(1);
+    let period_end = match closes_on {
+        Some(closes_on) if closes_on < next_day => closes_on,
+        _ => next_day,
+    };
+
+    // 母数は配った時点の取引。期間とは関係なく、回に付いていれば数える。
+    let targets = deal_targets(conn, batch_id)?;
+    // 期間が空（配る前・締め日を過ぎた後）なら、架電は 1 件も入らない。
+    let calls = if period_end <= distributed_on {
+        Vec::new()
+    } else {
+        call_links(
+            conn,
+            &distributed_on.format("%Y-%m-%d").to_string(),
+            &period_end.format("%Y-%m-%d").to_string(),
+        )?
+    };
+
+    Ok(build_rows(&targets, &calls))
+}
+
+/// 業務日 `YYYY-MM-DD` の形だけを受け付ける。それ以外はエラー。
+///
+/// Chrono の `parse_from_str` は桁がそろっていない値も読むので、先に桁と区切りを確かめる。
+/// エラーに入力の本文は出さない（理由だけ）。
+pub(crate) fn parse_day(s: &str) -> Result<NaiveDate> {
+    let bytes = s.as_bytes();
+    let shape_ok = bytes.len() == 10
+        && [0, 1, 2, 3, 5, 6, 8, 9]
+            .iter()
+            .all(|&i| bytes[i].is_ascii_digit())
+        && bytes[4] == b'-'
+        && bytes[7] == b'-';
+    if !shape_ok {
+        bail!("業務日の形が違います（YYYY-MM-DD で指定してください）");
+    }
+    NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .map_err(|_| anyhow!("業務日の形が違います（YYYY-MM-DD で指定してください）"))
+}
+
+/// 回の対象 1 件（配った時点の取引・相手・その日の所属ユニット）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DealTarget {
+    pub(crate) deal_id: i64,
+    /// 配った相手（全体に配ったなら NULL）。
+    pub(crate) member_id: Option<String>,
+    /// 配った相手の `distributed_on` の日の所属ユニット（決まらなければ NULL）。
+    pub(crate) unit_id: Option<String>,
+}
+
+/// 期間内の架電 1 件が付ける取引。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CallLink {
+    /// 架電した人（対応表に無ければ NULL）。
+    pub(crate) member_id: Option<String>,
+    /// 消化に入る取引（直接の関連）。無ければ NULL。
+    pub(crate) direct_deal_id: Option<i64>,
+    /// コンタクト経由だけで付く取引。無ければ NULL。
+    pub(crate) contact_deal_id: Option<i64>,
+}
+
+/// 回の対象を読む（配った相手の `distributed_on` の日の所属ユニットつき）。
+fn deal_targets(conn: &Connection, batch_id: i64) -> Result<Vec<DealTarget>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT
+               bd.deal_id,
+               bd.member_id,
+               (
+                 SELECT m.unit_id
+                 FROM ops_unit_memberships m
+                 WHERE m.member_id = bd.member_id
+                   AND m.valid_from <= b.distributed_on
+                   AND (m.valid_to IS NULL OR b.distributed_on < m.valid_to)
+                 ORDER BY m.valid_from DESC
+                 LIMIT 1
+               ) AS unit_id
+             FROM ops_list_batch_deals bd
+             JOIN ops_list_batches b ON b.batch_id = bd.batch_id
+             WHERE bd.batch_id = ?1",
+        )
+        .map_err(|e| anyhow!("配布の対象を読めません（{}）", sqlite_reason(&e)))?;
+
+    let rows = stmt
+        .query_map(params![batch_id], |row| {
+            Ok(DealTarget {
+                deal_id: row.get(0)?,
+                member_id: row.get(1)?,
+                unit_id: row.get(2)?,
+            })
+        })
+        .map_err(|e| anyhow!("配布の対象を読めません（{}）", sqlite_reason(&e)))?;
+
+    let mut targets = Vec::new();
+    for row in rows {
+        targets.push(row.map_err(|e| anyhow!("配布の対象を読めません（{}）", sqlite_reason(&e)))?);
+    }
+    Ok(targets)
+}
+
+/// 期間 `[from, to)` の架電と、その架電が付ける取引を読む。
+fn call_links(conn: &Connection, from: &str, to: &str) -> Result<Vec<CallLink>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT
+               a.member_id,
+               CASE
+                 WHEN a.deal_id IS NOT NULL AND a.deal_via = 'direct' THEN a.deal_id
+                 WHEN h.deal_id IS NOT NULL AND h.deal_via = 'direct' THEN h.deal_id
+                 ELSE NULL
+               END AS direct_deal_id,
+               CASE
+                 WHEN a.deal_id IS NOT NULL AND a.deal_via = 'contact' THEN a.deal_id
+                 WHEN h.deal_id IS NOT NULL AND h.deal_via = 'contact' THEN h.deal_id
+                 ELSE NULL
+               END AS contact_deal_id
+             FROM ops_activities a
+             JOIN ops_metric_definitions d
+               ON d.metric = 'calls'
+              AND d.source = a.source
+              AND d.valid_from_month <= substr(a.occurred_date, 1, 7)
+              AND (d.valid_to_month IS NULL OR substr(a.occurred_date, 1, 7) < d.valid_to_month)
+             LEFT JOIN ops_call_matches m ON m.zoom_activity_id = a.activity_id
+             LEFT JOIN ops_activities h ON h.activity_id = m.hubspot_activity_id
+             WHERE a.activity_type = 'call'
+               AND a.direction = 'outbound'
+               AND a.occurred_date >= ?1
+               AND a.occurred_date < ?2",
+        )
+        .map_err(|e| anyhow!("架電を読めません（{}）", sqlite_reason(&e)))?;
+
+    let rows = stmt
+        .query_map(params![from, to], |row| {
+            Ok(CallLink {
+                member_id: row.get(0)?,
+                direct_deal_id: row.get(1)?,
+                contact_deal_id: row.get(2)?,
+            })
+        })
+        .map_err(|e| anyhow!("架電を読めません（{}）", sqlite_reason(&e)))?;
+
+    let mut calls = Vec::new();
+    for row in rows {
+        calls.push(row.map_err(|e| anyhow!("架電を読めません（{}）", sqlite_reason(&e)))?);
+    }
+    Ok(calls)
+}
+
+/// 回の対象と架電から、消化の行をまとめる（DB を使わない純粋な計算）。
+///
+/// - `member`: 配った相手ごと。母数はその人に配った取引、消化・コンタクト経由はその人の架電。
+///   `member_id` が NULL の対象は member の行に入れない。
+/// - `unit`: 配った相手の `distributed_on` の日の所属ユニットごと。母数はそのユニットの人に配った取引、
+///   消化・コンタクト経由は誰の架電でも（同じ取引に何人かけても 1 件）。
+/// - `total`: その回の全部の取引。消化は誰の架電でも（担当者が分からない架電も含む）。
+///
+/// コンタクト経由の数は、「架電があった取引」に入らず、コンタクト経由で同じ取引に付く架電がある取引の数。
+/// member の行は「その人の架電」で、unit・total は「誰の架電でも」で判定する。
+pub(crate) fn build_rows(targets: &[DealTarget], calls: &[CallLink]) -> Vec<ConsumptionRow> {
+    let deal_ids: BTreeSet<i64> = targets.iter().map(|t| t.deal_id).collect();
+
+    let mut called_any: BTreeSet<i64> = BTreeSet::new();
+    let mut contact_any: BTreeSet<i64> = BTreeSet::new();
+    let mut called_by_member: BTreeMap<&str, BTreeSet<i64>> = BTreeMap::new();
+    let mut contact_by_member: BTreeMap<&str, BTreeSet<i64>> = BTreeMap::new();
+
+    for call in calls {
+        if let Some(deal_id) = call.direct_deal_id.filter(|id| deal_ids.contains(id)) {
+            called_any.insert(deal_id);
+            if let Some(member_id) = call.member_id.as_deref() {
+                called_by_member
+                    .entry(member_id)
+                    .or_default()
+                    .insert(deal_id);
+            }
+        }
+        if let Some(deal_id) = call.contact_deal_id.filter(|id| deal_ids.contains(id)) {
+            contact_any.insert(deal_id);
+            if let Some(member_id) = call.member_id.as_deref() {
+                contact_by_member
+                    .entry(member_id)
+                    .or_default()
+                    .insert(deal_id);
+            }
+        }
+    }
+
+    let mut rows = Vec::new();
+
+    let mut by_member: BTreeMap<&str, BTreeSet<i64>> = BTreeMap::new();
+    for target in targets {
+        if let Some(member_id) = target.member_id.as_deref() {
+            by_member
+                .entry(member_id)
+                .or_default()
+                .insert(target.deal_id);
+        }
+    }
+    for (member_id, deals) in &by_member {
+        let called = called_by_member.get(member_id);
+        let contact = contact_by_member.get(member_id);
+        rows.push(row("member", member_id, deals, called, contact));
+    }
+
+    let mut by_unit: BTreeMap<&str, BTreeSet<i64>> = BTreeMap::new();
+    for target in targets {
+        if let Some(unit_id) = target.unit_id.as_deref() {
+            by_unit.entry(unit_id).or_default().insert(target.deal_id);
+        }
+    }
+    for (unit_id, deals) in &by_unit {
+        rows.push(row(
+            "unit",
+            unit_id,
+            deals,
+            Some(&called_any),
+            Some(&contact_any),
+        ));
+    }
+
+    rows.push(row(
+        "total",
+        "total",
+        &deal_ids,
+        Some(&called_any),
+        Some(&contact_any),
+    ));
+
+    rows
+}
+
+/// 1 行を作る。`deals` が母数、`called` が消化、`contact` がコンタクト経由の取引。
+fn row(
+    scope: &str,
+    scope_id: &str,
+    deals: &BTreeSet<i64>,
+    called: Option<&BTreeSet<i64>>,
+    contact: Option<&BTreeSet<i64>>,
+) -> ConsumptionRow {
+    let contains = |set: Option<&BTreeSet<i64>>, deal_id: &i64| {
+        set.map(|set| set.contains(deal_id)).unwrap_or(false)
+    };
+    let deals_called = deals.iter().filter(|id| contains(called, id)).count() as i64;
+    let deals_contact_only = deals
+        .iter()
+        .filter(|id| contains(contact, id) && !contains(called, id))
+        .count() as i64;
+
+    ConsumptionRow {
+        scope: scope.to_string(),
+        scope_id: scope_id.to_string(),
+        deals_total: deals.len() as i64,
+        deals_called,
+        deals_contact_only,
+    }
+}

@@ -2,18 +2,28 @@
 //!
 //! 現在時刻はここでは取らない（`src/bin/rikurozi_ops.rs` の入口が `--now` か `Utc::now()` を決める）。
 
-use anyhow::Result;
+use anyhow::{anyhow, bail, Result};
 use rusqlite::Connection;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 
-use super::{batches, call_match, cs, cs_meetings, db, derive, ingest, org, readonly, time};
+use super::{batches, call_match, consumption, cs, cs_meetings, db, derive, ingest, org, readonly, report, time};
 
 /// `--db` を省略したときの DB の場所。
 const DEFAULT_DB_PATH: &str = "data/rikurozi_ops/mock.db";
 /// `--db` を省略したときに見る環境変数。
 const ENV_DB_PATH: &str = "RIKUROZI_OPS_DB_PATH";
+
+/// RL02 の架空のサンプル（`src/rikurozi_ops/fixtures/sample_rl02.sql`）。
+const SAMPLE_RL02_SQL: &str = include_str!("fixtures/sample_rl02.sql");
+
+/// RL02 のサブコマンドの使い方（`USAGE` はほかのタスクと共有なので足さない）。
+const USAGE_RL02: &str = "\
+使い方: rikurozi_ops <サブコマンド> [--db PATH]
+  load-sample-rl02 [--db PATH]                      RL02 の架空のサンプルを足す（先に load-sample が必要）
+  report [--db PATH] --from D --to D [--member ID | --unit ID]   期間の合計（metric=値）
+  consumption [--db PATH] --batch N --as-of D       配布の回の消化（scope|scope_id|deals_total|deals_called|deals_contact_only）";
 
 const USAGE: &str = "\
 使い方: rikurozi_ops <サブコマンド> [--db PATH]
@@ -43,6 +53,12 @@ const USAGE: &str = "\
   org-import [--db PATH] --dir DIR  組織の対応表・月の目標を CSV から取り込む
   resolve-members [--db PATH]  取り込み済みのデータの人を対応表に合わせて付け直す
   calendar-fill [--db PATH] --from YYYY-MM --to YYYY-MM [--holidays FILE]  暦（営業日）を入れる
+  load-sample-rl02 [--db PATH]                      RL02 の架空のサンプルを足す（先に load-sample が必要）
+  report [--db PATH] --from D --to D [--member ID | --unit ID]   期間の合計（metric=値）
+  consumption [--db PATH] --batch N --as-of D       配布の回の消化（scope|scope_id|deals_total|deals_called|deals_contact_only）";
+  load-sample-rl02 [--db PATH]                      RL02 の架空のサンプルを足す（先に load-sample が必要）
+  report [--db PATH] --from D --to D [--member ID | --unit ID]   期間の合計（metric=値）
+  consumption [--db PATH] --batch N --as-of D       配布の回の消化（scope|scope_id|deals_total|deals_called|deals_contact_only）";
 --db を省略したときは環境変数 RIKUROZI_OPS_DB_PATH、無ければ data/rikurozi_ops/mock.db";
 
 /// サブコマンド以降（プログラム名を含まない）を受け取り、終了コードを返す。
@@ -76,6 +92,9 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "org-import" => org_import(&args[1..], now, out, err),
         "resolve-members" => resolve_members(&args[1..], now, out, err),
         "calendar-fill" => calendar_fill(&args[1..], now, out, err),
+        "load-sample-rl02" => load_sample_rl02_command(&args[1..], now, err),
+        "report" => report_command(&args[1..], out, err),
+        "consumption" => consumption_command(&args[1..], out, err),
         _ => {
             // 入力されたサブコマンド名（入力の本文）は出さない。
             let _ = writeln!(err, "知らないサブコマンドです");
@@ -1245,6 +1264,228 @@ fn parse_in_out_args(args: &[String]) -> Option<(String, String)> {
         i += 2;
     }
     Some((in_dir?, out_file?))
+}
+
+/// RL02 の架空のサンプルを足す（`migrate` してから `fixtures/sample_rl02.sql` を当てる）。
+fn load_sample_rl02_command(args: &[String], now: &str, err: &mut dyn Write) -> i32 {
+    let Some((db_arg, positional)) = parse_args(args) else {
+        return usage_rl02(err);
+    };
+    if !positional.is_empty() {
+        return usage_rl02(err);
+    }
+    let path = db_path(db_arg);
+
+    let result = (|| -> Result<()> {
+        // ファイルを開く前に時刻の形を検査する（形が違えば、空の DB ファイルも親ディレクトリも残さない）。
+        time::parse_utc(now)?;
+        let mut conn = db::open(&path)?;
+        db::migrate(&mut conn, now)?;
+        load_sample_rl02(&mut conn)
+    })();
+
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// RL02 の架空のサンプルを 1 トランザクションで足す。
+///
+/// - `ops_members` が空ならエラー（先に `load-sample` が必要）。
+/// - `source_activity_id = 'rl02-zp-1'` の活動が既にあればエラー（2 回目の実行）。
+pub fn load_sample_rl02(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+
+    let members: i64 = tx
+        .query_row("SELECT COUNT(*) FROM ops_members", [], |row| row.get(0))
+        .map_err(|e| anyhow!("ops_members を読めません（{}）", db::sqlite_reason(&e)))?;
+    if members == 0 {
+        bail!("先に load-sample を流してください");
+    }
+
+    let already: bool = tx
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM ops_activities WHERE source_activity_id = 'rl02-zp-1')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| anyhow!("ops_activities を読めません（{}）", db::sqlite_reason(&e)))?;
+    if already {
+        bail!("既に RL02 のサンプルが入っています");
+    }
+
+    tx.execute_batch(SAMPLE_RL02_SQL).map_err(|e| {
+        anyhow!(
+            "RL02 のサンプルを読み込めません（{}）",
+            db::sqlite_reason(&e)
+        )
+    })?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// 期間の合計（`metric=値` を 1 行ずつ）。
+fn report_command(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(parsed) = parse_named_args(args, &["--from", "--to", "--member", "--unit"]) else {
+        return usage_rl02(err);
+    };
+    if !parsed.positional.is_empty() {
+        return usage_rl02(err);
+    }
+    let options = &parsed.options;
+    let (Some(from), Some(to)) = (
+        option_value(options, "--from"),
+        option_value(options, "--to"),
+    ) else {
+        return usage_rl02(err);
+    };
+    let scope = match (
+        option_value(options, "--member"),
+        option_value(options, "--unit"),
+    ) {
+        (Some(member_id), None) => report::ReportScope::Member(member_id.to_string()),
+        (None, Some(unit_id)) => report::ReportScope::Unit(unit_id.to_string()),
+        (None, None) => report::ReportScope::All,
+        // `--member` と `--unit` は同時に指定できない。
+        (Some(_), Some(_)) => return usage_rl02(err),
+    };
+
+    let path = db_path(parsed.db);
+    let result = read_only(&path, |conn| report::period_totals(conn, from, to, scope));
+
+    match result {
+        Ok(totals) => {
+            for (metric, total) in totals {
+                let _ = writeln!(out, "{metric}={total}");
+            }
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// 配布の回の消化（`scope|scope_id|deals_total|deals_called|deals_contact_only` を 1 行ずつ）。
+fn consumption_command(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(parsed) = parse_named_args(args, &["--batch", "--as-of"]) else {
+        return usage_rl02(err);
+    };
+    if !parsed.positional.is_empty() {
+        return usage_rl02(err);
+    }
+    let options = &parsed.options;
+    let (Some(batch), Some(as_of)) = (
+        option_value(options, "--batch"),
+        option_value(options, "--as-of"),
+    ) else {
+        return usage_rl02(err);
+    };
+    // 入力の本文は出さない（形が違うときは使い方だけ）。
+    let Ok(batch_id) = batch.parse::<i64>() else {
+        return usage_rl02(err);
+    };
+
+    let path = db_path(parsed.db);
+    let result = read_only(&path, |conn| {
+        consumption::list_consumption(conn, batch_id, as_of)
+    });
+
+    match result {
+        Ok(rows) => {
+            for row in rows {
+                let _ = writeln!(
+                    out,
+                    "{}|{}|{}|{}|{}",
+                    row.scope,
+                    row.scope_id,
+                    row.deals_total,
+                    row.deals_called,
+                    row.deals_contact_only
+                );
+            }
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// 読み取り専用で開き、`f` を実行する。失敗したら、設定の不備を調べる（`run_query` と同じ）。
+fn read_only<T>(path: &std::path::Path, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let conn = readonly::open_readonly(path)?;
+    match f(&conn) {
+        Ok(value) => Ok(value),
+        Err(e) => match readonly::check_settings(path) {
+            Err(settings_error) => Err(settings_error),
+            Ok(()) => Err(e),
+        },
+    }
+}
+
+/// RL02 のサブコマンド用の引数読み取りの結果。
+struct NamedArgs {
+    /// `--db PATH`。
+    db: Option<String>,
+    /// 指定されたオプション（名前と値）。
+    options: Vec<(String, String)>,
+    /// 位置引数。
+    positional: Vec<String>,
+}
+
+/// RL02 のサブコマンド用の引数読み取り。
+///
+/// `--db PATH` と `names` に上げたオプション（`--from D` など）、位置引数を返す。
+/// 値が足りない・同じオプションが 2 回ある・知らないオプションがあるときは `None`。
+fn parse_named_args(args: &[String], names: &[&str]) -> Option<NamedArgs> {
+    let mut parsed = NamedArgs {
+        db: None,
+        options: Vec::new(),
+        positional: Vec::new(),
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--db" {
+            parsed.db = Some(args.get(i + 1)?.clone());
+            i += 2;
+        } else if let Some(name) = names.iter().find(|name| **name == arg) {
+            if parsed.options.iter().any(|(seen, _)| seen == name) {
+                return None;
+            }
+            parsed
+                .options
+                .push((name.to_string(), args.get(i + 1)?.clone()));
+            i += 2;
+        } else if arg.starts_with("--") {
+            return None;
+        } else {
+            parsed.positional.push(args[i].clone());
+            i += 1;
+        }
+    }
+    Some(parsed)
+}
+
+/// 読んだオプションの値（同じ名前は 1 つだけ）。
+fn option_value<'a>(options: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    options
+        .iter()
+        .find(|(option, _)| option == name)
+        .map(|(_, value)| value.as_str())
+}
+
+/// RL02 のサブコマンドの使い方を `err` に出して、終了コード 2 を返す。
+fn usage_rl02(err: &mut dyn Write) -> i32 {
+    let _ = writeln!(err, "{USAGE_RL02}");
+    2
 }
 
 /// `--db PATH` と位置引数を読む。`--db` の値が足りないときは `None`。
