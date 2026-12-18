@@ -15,3 +15,5 @@ pub mod time;
 mod tests_rl01;
 #[cfg(test)]
 mod tests_rl03;
+#[cfg(test)]
+mod tests_rl04;
