@@ -20,6 +20,8 @@
 -- MTG 1 回 ＝ 1 行。人が先に入れた予定（source = 'manual'）の行に、実施の記録が来たら
 -- 同じ行へ held_at・held_date・held_source_key を入れる（予定に付けた準備が実施の MTG に残る）。
 -- held_source_key は「予定の行に入れた実施の記録のキー」で、同じ記録を 2 度使わないためのもの。
+-- source は 'hubspot'（ステージの記録から作った行）と 'manual'（人が入れた予定）だけ
+-- （PR #612 のレビューで、ほかの表の source 列と揃えるため CHECK を足した）。
 CREATE TABLE ops_cs_meetings (
   cs_meeting_id INTEGER PRIMARY KEY,
   engagement_id INTEGER NOT NULL REFERENCES ops_cs_engagements (engagement_id),
@@ -28,7 +30,7 @@ CREATE TABLE ops_cs_meetings (
   scheduled_at TEXT,
   held_at TEXT,
   held_date TEXT,
-  source TEXT NOT NULL,
+  source TEXT NOT NULL CHECK (source IN ('hubspot', 'manual')),
   source_key TEXT NOT NULL,
   held_source_key TEXT UNIQUE,
   UNIQUE (source, source_key)

@@ -170,6 +170,8 @@ pub fn add_meeting(
 ///   始まる文字列だけ。`jobgen_auto_run`・`report_slides` なら空でない文字列。それ以外はエラー。
 /// - `cs_meeting_id` を渡すときは、同じ案件の MTG でなければエラー。
 /// - `kind` が `ops_cs_prep_kinds` に無ければエラー。
+/// - `member_id`（`updated_by`）は実在するメンバーだけ（PR #612 のレビューで足した。打ち間違いの
+///   `updated_by` が残ると、誰が準備を進めたかを後で辿れないため）。
 // 引数の数は仕様書の関数の形（`docs/rikurozi_ops/tasks/RL06-*.md`）で決まっている。
 #[allow(clippy::too_many_arguments)]
 pub fn upsert_prep(
@@ -189,6 +191,10 @@ pub fn upsert_prep(
     check_external(external_kind, external_ref)?;
 
     let tx = conn.transaction()?;
+    // 更新した人（updated_by）は実在するメンバーだけ。エラー文に ID は出さない。
+    if !member_exists(&tx, member_id)? {
+        bail!("知らないメンバーです");
+    }
     if !engagement_exists(&tx, engagement_id)? {
         bail!("知らない案件です（engagement_id {engagement_id}）");
     }

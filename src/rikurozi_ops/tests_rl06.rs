@@ -447,6 +447,19 @@ fn 予定を足せる_同じsource_keyはエラー() {
         count(&path, "SELECT COUNT(*) FROM ops_cs_meetings"),
         before + 1
     );
+
+    // 表の CHECK: source は hubspot / manual だけ（直接入れた行も入らない）。
+    assert!(conn
+        .execute(
+            "INSERT INTO ops_cs_meetings (engagement_id, kind, source, source_key)
+             VALUES (?1, 'kickoff', 'xyz', 'k-9')",
+            params![engagement_id],
+        )
+        .is_err());
+    assert_eq!(
+        count(&path, "SELECT COUNT(*) FROM ops_cs_meetings"),
+        before + 1
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -751,6 +764,63 @@ fn mtgなしの準備は1行() {
 }
 
 #[test]
+fn 準備を更新した人は実在するメンバーだけ() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = meetings_db(&dir);
+    let mut conn = db::open(&path).unwrap();
+    let engagement_id = engagement_id_of(&path, "r5-d-1");
+
+    // 知らないメンバーでは作れず、行も増えない。
+    assert!(cs_meetings::upsert_prep(
+        &mut conn,
+        engagement_id,
+        None,
+        "job_draft",
+        "not_started",
+        "none",
+        None,
+        "m-999",
+        "2027-01-20T06:00:00Z",
+    )
+    .is_err());
+    assert_eq!(count(&path, "SELECT COUNT(*) FROM ops_cs_prep_items"), 0);
+
+    // 実在するメンバーなら作れる。
+    let prep_id = cs_meetings::upsert_prep(
+        &mut conn,
+        engagement_id,
+        None,
+        "job_draft",
+        "not_started",
+        "none",
+        None,
+        "m-006",
+        "2027-01-20T06:00:00Z",
+    )
+    .unwrap();
+
+    // 既存の行の更新も、知らないメンバーならエラーで何も変わらない
+    // （メンバーの検査が働かなければ drafting に進んで、この行で落ちる）。
+    assert!(cs_meetings::upsert_prep(
+        &mut conn,
+        engagement_id,
+        None,
+        "job_draft",
+        "drafting",
+        "none",
+        None,
+        "m-999",
+        "2027-01-20T07:00:00Z",
+    )
+    .is_err());
+    assert_eq!(
+        prep_row(&path, prep_id),
+        row(&["not_started", "none", "", "2027-01-20T06:00:00Z", "m-006"])
+    );
+    assert_eq!(count(&path, "SELECT COUNT(*) FROM ops_cs_prep_items"), 1);
+}
+
+#[test]
 fn 準備の種類は表の行で足せる() {
     let dir = tempfile::tempdir().unwrap();
     let path = meetings_db(&dir);
@@ -978,10 +1048,69 @@ fn 議事のエラーは何も書かない() {
     .is_err());
     assert_eq!(count(&path, "SELECT COUNT(*) FROM ops_cs_minutes"), 0);
 
-    // 議事が無い MTG は確定できない。知らないメンバーも確定できない。
+    // 議事が無い MTG は確定できない（知らないメンバーの検査は下のテストで確かめる）。
     assert!(cs_meetings::confirm_minutes(&mut conn, cs_meeting_id, "m-006", now).is_err());
-    assert!(cs_meetings::confirm_minutes(&mut conn, other_meeting, "m-999", now).is_err());
+    assert!(cs_meetings::confirm_minutes(&mut conn, other_meeting, "m-006", now).is_err());
     assert_eq!(count(&path, "SELECT COUNT(*) FROM ops_cs_minutes"), 0);
+}
+
+#[test]
+fn 議事の確定は実在するメンバーだけ() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = meetings_db(&dir);
+    let mut conn = db::open(&path).unwrap();
+    let cs_meeting_id = meeting_id_of(&path, "r5-d-1", "kickoff", None);
+
+    cs_meetings::save_minutes_draft(
+        &mut conn,
+        cs_meeting_id,
+        "架空の要約",
+        "架空の決定",
+        "架空のリスク",
+        "m-006",
+        "2027-01-20T06:00:00Z",
+    )
+    .unwrap();
+
+    // 下書きのある MTG に知らないメンバーを渡すとエラーで、下書きのまま
+    // （メンバーの検査が働かなければ confirmed になって、この行で落ちる）。
+    assert!(cs_meetings::confirm_minutes(
+        &mut conn,
+        cs_meeting_id,
+        "m-999",
+        "2027-01-20T07:00:00Z"
+    )
+    .is_err());
+    assert_eq!(
+        minutes_row(&path, cs_meeting_id),
+        row(&[
+            "架空の要約",
+            "架空の決定",
+            "架空のリスク",
+            "draft",
+            "m-006",
+            "",
+            "",
+            "2027-01-20T06:00:00Z"
+        ])
+    );
+
+    // 実在するメンバーなら確定できる。
+    cs_meetings::confirm_minutes(&mut conn, cs_meeting_id, "m-007", "2027-01-20T08:00:00Z")
+        .unwrap();
+    assert_eq!(
+        minutes_row(&path, cs_meeting_id),
+        row(&[
+            "架空の要約",
+            "架空の決定",
+            "架空のリスク",
+            "confirmed",
+            "m-006",
+            "m-007",
+            "2027-01-20T08:00:00Z",
+            "2027-01-20T08:00:00Z"
+        ])
+    );
 }
 
 // ---------------------------------------------------------------------
