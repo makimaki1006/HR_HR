@@ -94,7 +94,7 @@ cargo run -q --bin rikurozi_ops -- export-summary --month <YYYY-MM> --as-of <日
 - 組織の対応表が無いときは、HubSpot の担当者 1 人を 1 メンバー・全員を 1 つの仮のユニットにした CSV で `org-import` すれば先へ進める。メンバー・ユニットの数はその仮の形の数になる（RL18 の `org-provisional` で作れる。対応表と目標はモック版の形が固まるまで現場に頼まない、2026-12-19 仮決定）。仮のチームには CS の人がいないので、CS の割り振り（RL05）は全部が未割り振りになる。
 - `detect-batches` は取引の項目に NULL の値があると止まり、`export-summary` は配布の回が多いと終わらない（直しは [RL17](RL17-jan-run-fixes.md)）。RL17 が入るまでは、`detect-batches` の前に `ops_deal_properties` の `hs_object_source`・`hs_object_source_detail_1` の NULL の行を消し、集計は `query` でビュー（`ops_v_member_daily_metrics` など）と `cs-status` を読む。
 - Zoom の分も入れると `export-summary` の `batches.csv`（リストの消化）が終わらなかったが、[RL19](RL19-consumption-by-batch-deals.md) で直った（手元の本物のデータで 1 か月 40 秒前後）。
-- `batches.csv` には、受け渡しの期間より前に配った回も出る（配布の回は 2023 年からの付け替えの履歴で作るが、架電は期間の分しか無い）。その行の `deals_called` は実際より少なく出るので、シートに貼るときは `distributed_on` が期間の始まりより前の行を外す。回に配った相手とリストの列も無い（直しは [RL20](RL20-batches-csv-member-and-data-from.md)。入ったあとは `export-summary` に `--data-from <期間の始まり>` を付ける）。
+- `batches.csv` には、受け渡しの期間より前に配った回も出る（配布の回は数年前からの付け替えの履歴で作るが、架電は期間の分しか無い）。その行の `deals_called` は実際より少なく出る。回に配った相手とリストの列も無い（直しは [RL20](RL20-batches-csv-member-and-data-from.md)）。古い回を外すかはオーナーに確認中で、外す形は設計役の案（[仮]）。外すなら、RL20 のあとに DB の設定 `list_batch.export_from` を期間の始まりにする（`sqlite3 <DB> "UPDATE ops_settings SET value = '<期間の始まり>' WHERE key = 'list_batch.export_from'"`。既定は空で外さない。`rikurozi_ops query` は読み取り専用で変えられない）。RL20 が入る前に外して貼るなら、`distributed_on` が期間の始まりより前の行を手で外す。
 
 ---
 
