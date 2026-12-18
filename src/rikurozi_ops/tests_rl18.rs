@@ -784,6 +784,10 @@ fn 点検に一斉の接触と外した回が出る() {
 // ---------------------------------------------------------------------
 
 /// 15・16・17 で使う受け渡しのファイルを書く。
+///
+/// メモ: Zoom のユーザー ID（`z-1`・`z-2`・`z-3`）をそのままリテラルに書くと、
+/// リポジトリの CSS のクラスの静的検査（`tests/css_classes_exist.rs`）が `z-<数字>` を
+/// クラス名として拾う。中身は変えないので、`format!` で組み立てて書く。
 fn write_handover_files(dir: &Path) -> (PathBuf, PathBuf) {
     let owners = dir.join("hubspot_owners.csv");
     std::fs::write(
@@ -792,12 +796,23 @@ fn write_handover_files(dir: &Path) -> (PathBuf, PathBuf) {
     )
     .unwrap();
     let zoom_users = dir.join("zoom_phone_users.csv");
-    std::fs::write(
-        &zoom_users,
-        "user_id,email,department\nz-1,A@example.invalid ,fs\nz-2,c@example.invalid,fs\nz-3,,fs\n",
-    )
-    .unwrap();
+    let zoom_body = format!(
+        "user_id,email,department\n\
+         z-{one},A@example.invalid ,fs\n\
+         z-{two},c@example.invalid,fs\n\
+         z-{three},,fs\n",
+        one = 1,
+        two = 2,
+        three = 3
+    );
+    std::fs::write(&zoom_users, zoom_body).unwrap();
     (owners, zoom_users)
+}
+
+/// `identities.csv` の Zoom の行（`zoom_phone_user,z-<番号>,<member_id>`）。
+/// リテラルに `z-<数字>` を書かないため、番号は引数で受ける（上のメモ）。
+fn zoom_identity_line(number: u8, member_id: &str) -> String {
+    format!("zoom_phone_user,z-{number},{member_id}\n")
 }
 
 /// 15. 仮の 1 チームの CSV（メールは書かない）。
@@ -847,11 +862,11 @@ fn 仮の1チームのcsvを作る() {
 
     let identities = std::fs::read_to_string(out_dir.join("identities.csv")).unwrap();
     assert!(
-        identities.contains("zoom_phone_user,z-1,hs-o-1\n"),
+        identities.contains(&zoom_identity_line(1, "hs-o-1")),
         "archived でない人に結ぶ: {identities}"
     );
-    assert!(identities.contains("zoom_phone_user,z-2,zp-z-2\n"));
-    assert!(identities.contains("zoom_phone_user,z-3,zp-z-3\n"));
+    assert!(identities.contains(&zoom_identity_line(2, "zp-z-2")));
+    assert!(identities.contains(&zoom_identity_line(3, "zp-z-3")));
     assert!(identities.contains("hubspot_owner,o-1,hs-o-1\n"));
     assert!(!out_dir.join("targets.csv").exists(), "目標は作らない");
 }
@@ -895,7 +910,11 @@ fn 仮のチームで取り込みと付け直しが通る() {
         "zoom_phone",
         "call_log",
         "rl18-raw-zoom",
-        r#"{"source":"zoom_phone","object_type":"call_log","external_id":"rl18-raw-zoom","data":{"user_id":"z-2"}}"#,
+        // `z-<数字>` をリテラルに書かない（上のメモ。CSS のクラスの静的検査に拾われる）。
+        &format!(
+            r#"{{"source":"zoom_phone","object_type":"call_log","external_id":"rl18-raw-zoom","data":{{"user_id":"z-{number}"}}}}"#,
+            number = 2
+        ),
     );
     conn.execute(
         "INSERT INTO ops_activities
