@@ -81,15 +81,17 @@ HubSpot・Zoom Phone から取った記録を、決まった形の JSONL ファ�
 | JSON として読めない | 入れない | 変えない | errors | `invalid_json` |
 | 必須の 4 項目が無い・型が違う | 入れない | 変えない | errors | `missing_field` |
 | 受け付けない (source, object_type) | 入れない | 変えない | errors | `unsupported_type` |
-| ★ の項目が無い（初めての取り込み）、値が不正（時刻の形・許可されない値・負の数・null にできない項目に null） | 既存が無い・`applied` でなければ `rejected` で保存（`error_code` に理由）。既存が `applied` なら **raw も core も `ops_raw_pending` も変えない** | 変えない | rejected | 同じ理由コード（`missing_required` / `invalid_time` / `invalid_value` / `null_not_allowed`） |
-| 参照先（取引・会社）が無い（`applied` の raw が無い） | `pending_ref` で保存（`error_code` = `missing_deal` / `missing_company`） | 変えない | pending_ref | 書かない |
+| ★ の項目が無い（下の「★ を確かめる版」で見る）、値が不正（時刻の形・許可されない値・負の数・null にできない項目に null） | 既存が無い・`rejected` なら `rejected` で保存（`error_code` に理由）。既存が `applied` か `pending_ref` なら **raw も core も `ops_raw_pending` も変えない**（不正な版で参照待ちの完全な版を消さない。設計 §3.2） | 変えない | rejected | 同じ理由コード（`missing_required` / `invalid_time` / `invalid_value` / `null_not_allowed`） |
+| 参照先（取引・会社）が無い（`applied` の raw が無い） | `pending_ref` で保存（`error_code` = `missing_deal` / `missing_company`）。既存が `pending_ref` なら、その `payload_json` の `data` に重ねた版で保存する（重ね方は下の `ops_raw_pending` と同じ。`properties` は名前ごと） | 変えない | pending_ref | 書かない |
 | 参照先が無い（`applied` の raw がある） | raw は変えず、`ops_raw_pending` に置く（既にあれば下の「重ねる」） | 変えない | pending_ref | 書かない |
 | `ops_raw_pending` がある記録に、それより新しい版（参照先があってもなくても） | `ops_raw_pending` の `payload_json` の `data` に項目ごとに重ねる（新しい版にある項目で上書き、無い項目は前の値を残す）。`source_updated_at` を新しい方にする。重ねた結果の参照先がそろえばその場で反映（下の行） | そろえば反映 | そろえば applied、そろわなければ pending_ref | 書かない |
 | `source_updated_at` が既存の raw（`ops_raw_pending` があればその版）より古い | 変えない | 変えない | stale | 書かない |
 | 上のどれでもない | 上書きして `applied`、`error_code` は NULL。`ops_raw_pending` があれば消す | 反映 | applied | 書かない |
 
 - 「既存より古い」は、既存の raw が `applied` か `pending_ref` で（`ops_raw_pending` があればその版と）、両方に `source_updated_at` があるときだけ比べる（`rejected` の raw とは比べない）。どちらかが無ければ新しいものとして扱う。同じ時刻（マイクロ秒まで同じ）は後に届いた方を新しいとして扱う（上書き）。
-- raw の `fetched_at` は取り込みの `now`。
+- ★ を確かめる版: `applied` の raw が無い記録では、既存の `pending_ref` の raw があればその `data` に今の行を重ねた版、無ければ今の行で ★ を確かめる（参照待ちの完全な版に部分の更新が来ても `missing_required` にしない）。`applied` の raw がある記録では ★ を求めない。
+- `deal_link` の `external_id` は `data` の `{from_deal_id}:{to_deal_id}:{link_type}` と同じでなければ `rejected`（`invalid_value`）。つながりを外す（消す）入力は扱わない（下の「やらないこと」）。
+- raw の `fetched_at` は、その版を取り込んだ回の `now`。参照待ちの版（`pending_ref` の raw・`ops_raw_pending`）を後の回で反映したときは、その版を最後に保存した（重ねた）回の `now` のまま（反映した回の `now` にしない）。
 - 反映:
   - 入力に **無い** 任意の項目は core の既存の値を残す。**null と書かれた** 任意の項目は空（NULL）にする。`properties` の中も同じ（無い名前は残す、null は値を NULL にする）。
   - 履歴（`deal_history`）・つながり（`deal_link`）は足すだけ（`INSERT OR IGNORE`）。元が新しい順に件数を切って返すので、入力に無い古い履歴は **消さない**。
@@ -98,6 +100,8 @@ HubSpot・Zoom Phone から取った記録を、決まった形の JSONL ファ�
   - 訂正で活動の `occurred_at`・`counterpart_tail`・`member_id` のどれかが変わったら、同じトランザクションでその活動が入っている `ops_call_matches` の行（Zoom 側・HubSpot 側のどちらでも）を消す。照合のやり直しは RL04 の `match_calls`（設計 §3.4、PR #602 レビュー 直-2）。3 つとも同じなら消さない。
 - 行を読み終えたら、`pending_ref` の raw と `ops_raw_pending` の版（今回のものに限らない）を `raw_id` の順に反映し直す。1 周で 1 件以上 `applied` になったらもう 1 周、増えなくなったら終える。`ops_raw_pending` の版は、受理した版より新しいときだけ反映して raw を置き換え、`ops_raw_pending` の行を消す（古ければ反映せずに消す）。
 - `ops_ingest_runs` の件数は、その回に読んだ行の **最後の状態** で数える（例: 参照待ちになったが、最後の反映し直しで `applied` になった行は applied。参照待ちの版に重ねた行は、その版が最後に反映されたら applied）。前の回からの `pending_ref` が反映されても、この回の件数には入れない。
+  - 「最後の状態」で数えるのは、版が受理した raw・参照待ちの版に入った（重ねた）行だけ。`rejected`・`stale`・`errors` の行は、その行の結果のまま数える（後の行で記録の状態が変わっても数え直さない）。
+  - これで、その回の `rejected` と `errors` の合計は、その回の `ops_ingest_errors` の行数と同じになる。
 
 ### 4. 関数と CLI
 
@@ -192,6 +196,14 @@ RL01 の `load_sample` の上に流す前提（メンバー・ID の対応表を
 - `reprocess` を参照待ちが無い状態で呼ぶと 0。
 - ファイルが無いとエラーで、`ops_ingest_runs` の行数が変わらない。
 
+**参照待ちの記録への部分の更新・つながりの ID・件数**（2026-12-18 追記。ファイルをテストの中で作る。`now` は `2027-01-14T00:00:00Z`）
+- 4 行: (1) hubspot deal `pt-d-1`（name・pipeline `default`・stage `appointmentscheduled`・created・company `pt-c-1`（まだ無い）、updated `2027-01-14T00:00:00Z`）、(2) 同じ取引で owner_id `hs-owner-002` だけ（updated `2027-01-14T00:00:01Z`）、(3) 同じ取引で created_at `2027/01/14`（updated `2027-01-14T00:00:02Z`）、(4) hubspot company `pt-c-1`（name `架空商会`）。
+- 件数: `lines=4 applied=3 rejected=1 pending_ref=0 stale=0 errors=0`。`ops_ingest_errors` はこの回 1 行（3, `invalid_time`）で、`rejected + errors` と同じ。
+- `pt-d-1` は applied で、stage `appointmentscheduled`（行 1）と owner_member_id `m-002`（行 2）の両方がある。行 2 は `missing_required` にならない。行 3 で raw は消えていない。
+- 行 2 の直後（行 3・4 の前で止めた状態）の raw は `pending_ref` で、`payload_json` の `data` に stage と owner_id の両方がある。
+- `deal_link` で `external_id` が `ing-d-1:ing-d-2:accounting`、`data` が from `ing-d-2`・to `ing-d-1` の行は `rejected`（`invalid_value`）。
+- 参照待ちの版を次の回で反映したとき、raw の `fetched_at` は前の回の `now`。
+
 ## 受け入れ条件
 
 1. `cargo fmt -- --check` が通る。
@@ -221,6 +233,7 @@ RL01 の `load_sample` の上に流す前提（メンバー・ID の対応表を
 - HubSpot・Zoom の API を呼ぶこと（後の別タスク。本番の読む範囲はオーナーの確認が要る。設計 §9）。
 - 出来事（接触・アポなど）を作ること（RL04）。CS の案件を作ること（RL05）。
 - 通話が複数の取引に付く場合の割り当て（今は付けない）。
+- つながり（`deal_link`）を外すこと。HubSpot で関連を外したことは、この形のファイルでは表さない。外された古いつながりは残る（本番の取り込みのタスクで、関連の一覧を丸ごと受け取る形などを決める）。
 - 本文・名前を暗号化・伏せ字にする処理（本番の決まりが決まってから）。
 
 ## 分からないとき
