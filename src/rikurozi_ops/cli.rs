@@ -6,7 +6,7 @@ use anyhow::Result;
 use std::io::Write;
 use std::path::PathBuf;
 
-use super::{batches, call_match, db, derive, ingest, readonly, time};
+use super::{batches, call_match, cs, db, derive, ingest, readonly, time};
 
 /// `--db` を省略したときの DB の場所。
 const DEFAULT_DB_PATH: &str = "data/rikurozi_ops/mock.db";
@@ -23,6 +23,11 @@ const USAGE: &str = "\
   derive-events [--db PATH] [--rule-version N]  ステージの記録から出来事を作る
   match-calls [--db PATH]  Zoom Phone の架電と HubSpot の通話を照合する
   detect-batches [--db PATH]  取引担当の付け替えの履歴から配布の回を作る
+  cs-sync [--db PATH]      成約の出来事から CS の案件を作る
+  cs-classify [--db PATH]  CS の案件を自動で分類する
+  cs-classify [--db PATH] --engagement N --axis A --value V --member M  人が分類する
+  cs-status [--db PATH] --as-of D  割り振りの状態を見る日の時点で出す
+  cs-suggest [--db PATH] --as-of D  未割り振りの案件に担当の候補を出す
 --db を省略したときは環境変数 RIKUROZI_OPS_DB_PATH、無ければ data/rikurozi_ops/mock.db";
 
 /// サブコマンド以降（プログラム名を含まない）を受け取り、終了コードを返す。
@@ -39,6 +44,10 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "derive-events" => derive_events(&args[1..], now, out, err),
         "match-calls" => match_calls(&args[1..], now, out, err),
         "detect-batches" => detect_batches(&args[1..], now, out, err),
+        "cs-sync" => cs_sync(&args[1..], now, out, err),
+        "cs-classify" => cs_classify(&args[1..], now, out, err),
+        "cs-status" => cs_status(&args[1..], now, out, err),
+        "cs-suggest" => cs_suggest(&args[1..], now, out, err),
         _ => {
             // 入力されたサブコマンド名（入力の本文）は出さない。
             let _ = writeln!(err, "知らないサブコマンドです");
@@ -319,6 +328,247 @@ fn detect_batches(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn
             1
         }
     }
+}
+
+/// `cs-sync [--db PATH]`: 成約の出来事から CS の案件を作る。出力は `created=件数`。
+fn cs_sync(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some((db_arg, positional)) = parse_args(args) else {
+        return usage(err);
+    };
+    if !positional.is_empty() {
+        return usage(err);
+    }
+    let path = db_path(db_arg);
+
+    let result = (|| -> Result<usize> {
+        // ファイルを開く前に時刻の形を検査する（形が違えば、空の DB ファイルも親ディレクトリも残さない）。
+        time::parse_utc(now)?;
+        let mut conn = db::open(&path)?;
+        db::migrate(&mut conn, now)?;
+        cs::sync_engagements(&mut conn)
+    })();
+
+    match result {
+        Ok(created) => {
+            let _ = writeln!(out, "created={created}");
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `cs-classify [--db PATH]`: 自動の分類。出力は `written=件数`。
+///
+/// `--engagement N --axis A --value V --member M` があれば人の分類（`written=1`）。
+/// 人の分類のエラーは終了コード 1。
+fn cs_classify(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some((db_arg, manual)) = parse_classify_args(args) else {
+        return usage(err);
+    };
+    let path = db_path(db_arg);
+
+    let result = (|| -> Result<usize> {
+        // ファイルを開く前に時刻の形を検査する（形が違えば、空の DB ファイルも親ディレクトリも残さない）。
+        time::parse_utc(now)?;
+        let mut conn = db::open(&path)?;
+        db::migrate(&mut conn, now)?;
+        match manual {
+            Some(manual) => {
+                cs::classify_manual(
+                    &mut conn,
+                    manual.engagement_id,
+                    &manual.axis,
+                    &manual.value,
+                    &manual.member_id,
+                    now,
+                )?;
+                Ok(1)
+            }
+            None => cs::classify_auto(&mut conn, now),
+        }
+    })();
+
+    match result {
+        Ok(written) => {
+            let _ = writeln!(out, "written={written}");
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `cs-status [--db PATH] --as-of D`: 割り振りの状態を見る日の時点で出す。
+///
+/// 出力は `engagement_id|state|consultant_member_id|first_assigned_date|days_to_first_assign` を
+/// `engagement_id` の順に 1 行ずつ（NULL は空）。
+fn cs_status(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some((db_arg, as_of)) = parse_as_of_args(args) else {
+        return usage(err);
+    };
+    let path = db_path(db_arg);
+
+    let result = (|| -> Result<Vec<cs::AssignmentStatusRow>> {
+        // ファイルを開く前に時刻と見る日の形を検査する（形が違えば、空の DB ファイルも親ディレクトリも残さない）。
+        time::parse_utc(now)?;
+        cs::check_as_of(&as_of)?;
+        let mut conn = db::open(&path)?;
+        db::migrate(&mut conn, now)?;
+        cs::assignment_status(&conn, &as_of)
+    })();
+
+    match result {
+        Ok(rows) => {
+            for row in rows {
+                let _ = writeln!(
+                    out,
+                    "{}|{}|{}|{}|{}",
+                    row.engagement_id,
+                    row.state.as_str(),
+                    row.consultant_member_id.as_deref().unwrap_or(""),
+                    row.first_assigned_date.as_deref().unwrap_or(""),
+                    row.days_to_first_assign
+                        .map(|days| days.to_string())
+                        .unwrap_or_default()
+                );
+            }
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `cs-suggest [--db PATH] --as-of D`: 未割り振りの案件に担当の候補を出す。
+///
+/// 出力は `engagements=件数`、続けて `engagement_id|rank|member_id|score|open_load|reason_code` を
+/// 案件・順位の順に 1 行ずつ（今回の `now` の分だけ）。
+fn cs_suggest(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some((db_arg, as_of)) = parse_as_of_args(args) else {
+        return usage(err);
+    };
+    let path = db_path(db_arg);
+
+    let result = (|| -> Result<(usize, Vec<cs::SuggestionRow>)> {
+        // ファイルを開く前に時刻と見る日の形を検査する（形が違えば、空の DB ファイルも親ディレクトリも残さない）。
+        time::parse_utc(now)?;
+        cs::check_as_of(&as_of)?;
+        let mut conn = db::open(&path)?;
+        db::migrate(&mut conn, now)?;
+        let engagements = cs::suggest_assignments(&mut conn, &as_of, now)?;
+        let rows = cs::suggestions_at(&conn, now)?;
+        Ok((engagements, rows))
+    })();
+
+    match result {
+        Ok((engagements, rows)) => {
+            let _ = writeln!(out, "engagements={engagements}");
+            for row in rows {
+                let _ = writeln!(
+                    out,
+                    "{}|{}|{}|{}|{}|{}",
+                    row.engagement_id,
+                    row.rank,
+                    row.member_id,
+                    row.score,
+                    row.open_load,
+                    row.reason_code
+                );
+            }
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// 人の分類の 4 項目。
+struct ManualClassification {
+    engagement_id: i64,
+    axis: String,
+    value: String,
+    member_id: String,
+}
+
+/// `--db PATH` と、人の分類の 4 項目（`--engagement N --axis A --value V --member M`）を読む。
+///
+/// 4 項目が 1 つも無ければ自動の分類（`None`）。4 項目の一部だけ・値が無い・`--engagement` が整数でない・
+/// 位置引数があるときは `None`。
+fn parse_classify_args(args: &[String]) -> Option<(Option<String>, Option<ManualClassification>)> {
+    let mut db = None;
+    let mut engagement = None;
+    let mut axis = None;
+    let mut value = None;
+    let mut member = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--db" => {
+                db = Some(args.get(i + 1)?.clone());
+                i += 2;
+            }
+            "--engagement" => {
+                engagement = Some(args.get(i + 1)?.parse::<i64>().ok()?);
+                i += 2;
+            }
+            "--axis" => {
+                axis = Some(args.get(i + 1)?.clone());
+                i += 2;
+            }
+            "--value" => {
+                value = Some(args.get(i + 1)?.clone());
+                i += 2;
+            }
+            "--member" => {
+                member = Some(args.get(i + 1)?.clone());
+                i += 2;
+            }
+            _ => return None,
+        }
+    }
+    let manual = match (engagement, axis, value, member) {
+        (None, None, None, None) => None,
+        (Some(engagement_id), Some(axis), Some(value), Some(member_id)) => {
+            Some(ManualClassification {
+                engagement_id,
+                axis,
+                value,
+                member_id,
+            })
+        }
+        _ => return None,
+    };
+    Some((db, manual))
+}
+
+/// `--db PATH` と `--as-of D` を読む。`--as-of` が無い・値が無い・位置引数があるときは `None`。
+fn parse_as_of_args(args: &[String]) -> Option<(Option<String>, String)> {
+    let mut db = None;
+    let mut as_of = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--db" => {
+                db = Some(args.get(i + 1)?.clone());
+                i += 2;
+            }
+            "--as-of" => {
+                as_of = Some(args.get(i + 1)?.clone());
+                i += 2;
+            }
+            _ => return None,
+        }
+    }
+    Some((db, as_of?))
 }
 
 /// `--db PATH` と `--rule-version N` を読む。
