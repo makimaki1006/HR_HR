@@ -10,7 +10,7 @@
 //! 照合で架電の `deal_id` は書き換えない（取引は照合の表からたどる。RL02 の消化もそうしている）。
 
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
 
@@ -72,12 +72,14 @@ pub fn match_calls(conn: &mut Connection, now: &str) -> Result<MatchSummary> {
     let hubspot = load_targets(&tx, "hubspot", false)?;
     let (matched, ambiguous) = decide(&candidate_pairs(&zoom, &hubspot));
 
-    for (zoom_activity_id, hubspot_activity_id) in &matched {
-        tx.execute(
+    {
+        let mut stmt = tx.prepare_cached(
             "INSERT INTO ops_call_matches (zoom_activity_id, hubspot_activity_id, method, matched_at)
              VALUES (?1, ?2, ?3, ?4)",
-            params![zoom_activity_id, hubspot_activity_id, METHOD, now],
         )?;
+        for (zoom_activity_id, hubspot_activity_id) in &matched {
+            stmt.execute(params![zoom_activity_id, hubspot_activity_id, METHOD, now])?;
+        }
     }
     tx.commit()?;
 
@@ -92,17 +94,33 @@ pub fn match_calls(conn: &mut Connection, now: &str) -> Result<MatchSummary> {
 // ---------------------------------------------------------------------------
 
 /// 候補の組を作る。差は絶対値（どちらが先でも同じ）。
+///
+/// 照合できない架電が溜まっても比べる組が増えすぎないよう、先に (member_id, counterpart_tail) で
+/// HubSpot 側をまとめ、その中を時刻順に並べてから、窓（前後 180 秒）に入る範囲だけを比べる。
+/// できる候補の組と並び順は、総当たりで比べたときと同じ。
 fn candidate_pairs(zoom: &[Call], hubspot: &[Call]) -> Vec<Pair> {
+    let mut by_key: HashMap<(&str, &str), Vec<&Call>> = HashMap::new();
+    for call in hubspot {
+        by_key
+            .entry((call.member_id.as_str(), call.tail.as_str()))
+            .or_default()
+            .push(call);
+    }
+    for list in by_key.values_mut() {
+        list.sort_by_key(|call| call.occurred_at);
+    }
+
+    let window = Duration::seconds(WINDOW_SEC);
     let mut pairs = Vec::new();
     for z in zoom {
-        for h in hubspot {
-            if z.member_id != h.member_id || z.tail != h.tail {
-                continue;
-            }
+        let Some(list) = by_key.get(&(z.member_id.as_str(), z.tail.as_str())) else {
+            continue;
+        };
+        // 時刻順に並んでいるので、窓に入る範囲（両端を含む）だけを比べる。
+        let start = list.partition_point(|call| call.occurred_at < z.occurred_at - window);
+        let end = list.partition_point(|call| call.occurred_at <= z.occurred_at + window);
+        for h in &list[start..end] {
             let diff = (z.occurred_at - h.occurred_at).num_seconds().abs();
-            if diff > WINDOW_SEC {
-                continue;
-            }
             pairs.push(Pair {
                 diff,
                 zoom_activity_id: z.activity_id,
@@ -192,7 +210,7 @@ fn load_targets(conn: &Connection, source: &str, zoom_side: bool) -> Result<Vec<
             )
           ORDER BY a.activity_id"
     };
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare_cached(sql)?;
     let rows = stmt.query_map(params![source], |row| {
         Ok((
             row.get::<_, i64>(0)?,
