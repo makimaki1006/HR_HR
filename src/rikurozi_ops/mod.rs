@@ -1,0 +1,12 @@
+//! リクロジ FS・CS データ基盤（モック版）。
+//!
+//! 設計: `docs/architecture/rikurozi-ops-data-foundation.md`、決まり: ADR-041。
+//! アプリ（`src/main.rs`・ルーター）にはつながない。DB は手元の SQLite。
+
+pub mod cli;
+pub mod db;
+pub mod readonly;
+pub mod time;
+
+#[cfg(test)]
+mod tests_rl01;
