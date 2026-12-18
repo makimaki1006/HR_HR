@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 
-use super::{batches, call_match, cs, cs_meetings, db, derive, ingest, readonly, time};
+use super::{batches, call_match, cs, cs_meetings, db, derive, ingest, org, readonly, time};
 
 /// `--db` を省略したときの DB の場所。
 const DEFAULT_DB_PATH: &str = "data/rikurozi_ops/mock.db";
@@ -40,6 +40,9 @@ const USAGE: &str = "\
   cs-followup-add [--db PATH] --meeting N --party P --title T [--detail D] [--due D] --key K  宿題を作る
   cs-followup-set [--db PATH] --task N --to issued|done|cancelled  宿題の状態を変える
   cs-followups [--db PATH] --as-of D  未完了の宿題を期限の早い順に出す
+  org-import [--db PATH] --dir DIR  組織の対応表・月の目標を CSV から取り込む
+  resolve-members [--db PATH]  取り込み済みのデータの人を対応表に合わせて付け直す
+  calendar-fill [--db PATH] --from YYYY-MM --to YYYY-MM [--holidays FILE]  暦（営業日）を入れる
 --db を省略したときは環境変数 RIKUROZI_OPS_DB_PATH、無ければ data/rikurozi_ops/mock.db";
 
 /// サブコマンド以降（プログラム名を含まない）を受け取り、終了コードを返す。
@@ -70,6 +73,9 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "cs-followup-add" => cs_followup_add(&args[1..], now, out, err),
         "cs-followup-set" => cs_followup_set(&args[1..], now, out, err),
         "cs-followups" => cs_followups(&args[1..], now, out, err),
+        "org-import" => org_import(&args[1..], now, out, err),
+        "resolve-members" => resolve_members(&args[1..], now, out, err),
+        "calendar-fill" => calendar_fill(&args[1..], now, out, err),
         _ => {
             // 入力されたサブコマンド名（入力の本文）は出さない。
             let _ = writeln!(err, "知らないサブコマンドです");
@@ -931,6 +937,95 @@ fn cs_followups(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn W
                     i32::from(row.overdue)
                 );
             }
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `org-import [--db PATH] --dir DIR`: 組織の対応表・月の目標を CSV から取り込む。
+///
+/// 出力は `key=value` を空白区切りで 1 行（`org::OrgImportSummary::to_line`）。
+fn org_import(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(options) = parse_options(args, &["--dir"]) else {
+        return usage(err);
+    };
+    let path = db_path(options.db.clone());
+    let Some(dir) = options.text("--dir") else {
+        return usage(err);
+    };
+
+    let result = (|| -> Result<org::OrgImportSummary> {
+        let mut conn = open_migrated(&path, now)?;
+        org::import_org(&mut conn, std::path::Path::new(dir))
+    })();
+
+    match result {
+        Ok(summary) => {
+            let _ = writeln!(out, "{}", summary.to_line());
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `resolve-members [--db PATH]`: 取り込み済みのデータの人を、対応表に合わせて付け直す。
+///
+/// 出力は 1 行目が `roles=N deals=N activities=N matches_removed=N`、2 行目が次に流すサブコマンド。
+fn resolve_members(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some((db_arg, positional)) = parse_args(args) else {
+        return usage(err);
+    };
+    if !positional.is_empty() {
+        return usage(err);
+    }
+    let path = db_path(db_arg);
+
+    let result = (|| -> Result<org::ResolveSummary> {
+        let mut conn = open_migrated(&path, now)?;
+        org::resolve_members(&mut conn)
+    })();
+
+    match result {
+        Ok(summary) => {
+            let _ = writeln!(out, "{}", summary.to_line());
+            let _ = writeln!(out, "{}", org::RESOLVE_NEXT_STEPS);
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `calendar-fill [--db PATH] --from YYYY-MM --to YYYY-MM [--holidays FILE]`: 暦（営業日）を入れる。
+///
+/// 出力は `days=N business_days=N holidays_outside=N`。
+fn calendar_fill(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(options) = parse_options(args, &["--from", "--to", "--holidays"]) else {
+        return usage(err);
+    };
+    let path = db_path(options.db.clone());
+    let (Some(from), Some(to)) = (options.text("--from"), options.text("--to")) else {
+        return usage(err);
+    };
+    let holidays = options.text("--holidays").map(std::path::Path::new);
+
+    let result = (|| -> Result<org::CalendarSummary> {
+        let mut conn = open_migrated(&path, now)?;
+        org::fill_calendar(&mut conn, from, to, holidays)
+    })();
+
+    match result {
+        Ok(summary) => {
+            let _ = writeln!(out, "{}", summary.to_line());
             0
         }
         Err(e) => {
