@@ -818,7 +818,7 @@ fn 候補は未割り振りの案件だけに出る() {
 }
 
 #[test]
-fn 同じnowで流し直すとその回の候補は置き換わる() {
+fn 同じnowで流し直しても候補は混ざらない() {
     let dir = tempfile::tempdir().unwrap();
     let path = specialty_db(&dir);
     let mut conn = db::open(&path).unwrap();
@@ -829,51 +829,46 @@ fn 同じnowで流し直すとその回の候補は置き換わる() {
         cs::suggest_assignments(&mut conn, "2027-01-15", NOW_SUGGEST).unwrap(),
         2
     );
+    let first = suggestion_rows(&path, NOW_SUGGEST);
     assert_eq!(
-        suggestion_rows(&path, NOW_SUGGEST),
+        first,
         to_strings(&[
             vec!["r4-d-1", "1", "m-006", "1", "0", "match:region", "score:v1"],
             vec!["r5-d-2", "1", "m-006", "0", "0", "match:none", "score:v1"],
         ])
     );
 
-    // 人数を 3 に戻して、同じ now で流し直す。前の計算の行は残らない（順位が混ざらない）。
+    // 人数を 3 に戻して、同じ now で流し直しても、2 回目は何もしない。
+    // 1 回目の候補のまま（主キーが空いている順位 2 に新しい計算の候補が足されない）。
     set_setting(&path, "cs_assign.max_candidates", "3");
     assert_eq!(
         cs::suggest_assignments(&mut conn, "2027-01-15", NOW_SUGGEST).unwrap(),
         2
     );
+    assert_eq!(suggestion_rows(&path, NOW_SUGGEST), first);
     assert_eq!(
-        suggestion_rows(&path, NOW_SUGGEST),
-        to_strings(&[
-            vec!["r4-d-1", "1", "m-006", "1", "0", "match:region", "score:v1"],
-            vec![
-                "r4-d-1",
-                "2",
-                "m-007",
-                "1",
-                "1",
-                "match:job_category",
-                "score:v1"
-            ],
-            vec!["r5-d-2", "1", "m-006", "0", "0", "match:none", "score:v1"],
-            vec!["r5-d-2", "2", "m-007", "-1", "1", "match:none", "score:v1"],
-        ])
+        count(&path, "SELECT COUNT(*) FROM ops_cs_assignment_suggestions"),
+        2
     );
 
-    // 別の now の候補は消さない。
+    // 別の now の候補は消さない（別の now なら、その時点の計算で出す）。
     set_setting(&path, "cs_assign.max_candidates", "1");
-    cs::suggest_assignments(&mut conn, "2027-01-15", "2027-01-15T03:00:00Z").unwrap();
+    assert_eq!(
+        cs::suggest_assignments(&mut conn, "2027-01-15", "2027-01-15T03:00:00Z").unwrap(),
+        2
+    );
     assert_eq!(
         count(&path, "SELECT COUNT(*) FROM ops_cs_assignment_suggestions"),
-        6
+        4
     );
     // 同じ now をもう一度流しても、別の now の行はそのまま。
-    set_setting(&path, "cs_assign.max_candidates", "3");
-    cs::suggest_assignments(&mut conn, "2027-01-15", NOW_SUGGEST).unwrap();
+    assert_eq!(
+        cs::suggest_assignments(&mut conn, "2027-01-15", NOW_SUGGEST).unwrap(),
+        2
+    );
     assert_eq!(
         count(&path, "SELECT COUNT(*) FROM ops_cs_assignment_suggestions"),
-        6
+        4
     );
     assert_eq!(
         suggestion_rows(&path, "2027-01-15T03:00:00Z"),
@@ -882,6 +877,64 @@ fn 同じnowで流し直すとその回の候補は置き換わる() {
             vec!["r5-d-2", "1", "m-006", "0", "0", "match:none", "score:v1"],
         ])
     );
+}
+
+#[test]
+fn 間に担当が付いた案件があっても2回目は何も変えない() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = engaged_db(&dir);
+    let mut conn = db::open(&path).unwrap();
+
+    assert_eq!(
+        cs::suggest_assignments(&mut conn, "2027-01-15", NOW_SUGGEST).unwrap(),
+        2
+    );
+    let first = suggestion_rows(&path, NOW_SUGGEST);
+    assert_eq!(
+        first,
+        to_strings(&[
+            vec!["r4-d-1", "1", "m-006", "0", "0", "match:none", "score:v1"],
+            vec!["r4-d-1", "2", "m-007", "-1", "1", "match:none", "score:v1"],
+            vec!["r5-d-2", "1", "m-006", "0", "0", "match:none", "score:v1"],
+            vec!["r5-d-2", "2", "m-007", "-1", "1", "match:none", "score:v1"],
+        ])
+    );
+
+    // 1 回目と 2 回目の間に、r4-d-1 に担当（m-007）が付く。
+    conn.execute(
+        "INSERT INTO ops_deal_roles (deal_id, role, member_id, external_owner_id, valid_from_at)
+         SELECT deal_id, 'consultant', 'm-007', 'hs-owner-007', '2027-01-15T01:00:00Z'
+           FROM ops_deals WHERE hubspot_deal_id = 'r4-d-1'",
+        [],
+    )
+    .unwrap();
+
+    // 同じ now で流し直しても、足さない・消さない（1 回目の候補のまま。違う時点の計算が混ざらない）。
+    // 戻り値はその now の候補がある案件の数で、出力される行（2 案件 4 行）とそろう。
+    assert_eq!(
+        cs::suggest_assignments(&mut conn, "2027-01-15", NOW_SUGGEST).unwrap(),
+        2
+    );
+    assert_eq!(suggestion_rows(&path, NOW_SUGGEST), first);
+    assert_eq!(
+        count(&path, "SELECT COUNT(*) FROM ops_cs_assignment_suggestions"),
+        4
+    );
+
+    // 別の now なら、その時点の計算で出す（r4-d-1 は担当が付いたので出ない。m-007 の負荷は 2）。
+    assert_eq!(
+        cs::suggest_assignments(&mut conn, "2027-01-15", "2027-01-15T03:00:00Z").unwrap(),
+        1
+    );
+    assert_eq!(
+        suggestion_rows(&path, "2027-01-15T03:00:00Z"),
+        to_strings(&[
+            vec!["r5-d-2", "1", "m-006", "0", "0", "match:none", "score:v1"],
+            vec!["r5-d-2", "2", "m-007", "-2", "2", "match:none", "score:v1"],
+        ])
+    );
+    // 1 回目の now の行は消さない。
+    assert_eq!(suggestion_rows(&path, NOW_SUGGEST), first);
 }
 
 #[test]

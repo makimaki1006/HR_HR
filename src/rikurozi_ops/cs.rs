@@ -326,7 +326,7 @@ pub fn check_as_of(as_of: &str) -> Result<()> {
     end_of_day_utc(as_of).map(|_| ())
 }
 
-/// 割り振りの候補を出す（候補を出した案件の数を返す）。
+/// 割り振りの候補を出す（その `now` の候補が 1 行でもある案件の数を返す）。
 ///
 /// - 対象: `assignment_status(as_of)` で `unassigned` の案件（`unmapped` は担当がいるので出さない）。
 /// - 候補になる人: `department = 'cs'`・`role = 'player'`・`as_of` に在籍。
@@ -334,76 +334,68 @@ pub fn check_as_of(as_of: &str) -> Result<()> {
 /// - 並び: 点数の高い順、同じなら負荷の少ない順、同じなら `member_id` の順。
 ///   上から `cs_assign.max_candidates` 人まで。
 /// - 同じ案件に前の候補があっても消さない（`generated_at` が違う行として足す）。
-/// - 同じ `now` で 2 回流したら、その回の候補は置き換える（案件ごとに、その `now` の行を
-///   入れ替える。順位が混ざらないように）。
+/// - 同じ `now` で 2 回流したら 2 回目は何もしない（候補を足さない・消さない）。
 /// - 候補は提案だけで、HubSpot にも `ops_deal_roles` にも書かない。
 pub fn suggest_assignments(conn: &mut Connection, as_of: &str, now: &str) -> Result<usize> {
     time::parse_utc(now)?;
+    check_as_of(as_of)?;
     let tx = conn.transaction()?;
 
-    // 状態・負荷・候補を同じ時点（as_of）で決める。設定が壊れていれば、何も書かずにエラー。
-    let status = assignment_status(&tx, as_of)?;
+    // 設定が壊れていれば、何も書かずにエラー。
     let max_candidates = max_candidates(&tx)?;
     let load_weight = setting_int(&tx, KEY_LOAD_WEIGHT)?;
     let weights = match_weights(&tx)?;
-    let members = candidate_members(&tx, as_of)?;
-    let specialties = load_specialties(&tx)?;
 
-    let mut engagements = 0usize;
-    for row in status
-        .iter()
-        .filter(|row| row.state == AssignmentState::Unassigned)
-    {
-        let current = current_values(&tx, row.engagement_id)?;
-        let mut candidates: Vec<Candidate> = members
+    // 同じ `now` の再実行では何もしない（候補を足さない・消さない）。
+    if !suggestions_exist_at(&tx, now)? {
+        // 状態・負荷・候補を同じ時点（as_of）で決める。
+        let status = assignment_status(&tx, as_of)?;
+        let members = candidate_members(&tx, as_of)?;
+        let specialties = load_specialties(&tx)?;
+
+        for row in status
             .iter()
-            .map(|member_id| {
-                candidate_of(
-                    member_id,
-                    &current,
-                    &weights,
-                    &specialties,
-                    &status,
-                    load_weight,
-                )
-            })
-            .collect();
-        rank_candidates(&mut candidates);
+            .filter(|row| row.state == AssignmentState::Unassigned)
+        {
+            let current = current_values(&tx, row.engagement_id)?;
+            let mut candidates: Vec<Candidate> = members
+                .iter()
+                .map(|member_id| {
+                    candidate_of(
+                        member_id,
+                        &current,
+                        &weights,
+                        &specialties,
+                        &status,
+                        load_weight,
+                    )
+                })
+                .collect();
+            rank_candidates(&mut candidates);
 
-        // 同じ `now` の再実行では、その回の候補を置き換える（前の計算の行が残って順位が
-        // 混ざらないように）。`generated_at` が違う行は消さない。
-        tx.execute(
-            "DELETE FROM ops_cs_assignment_suggestions
-              WHERE engagement_id = ?1 AND generated_at = ?2",
-            params![row.engagement_id, now],
-        )?;
-
-        let mut written = 0usize;
-        for (index, candidate) in candidates.iter().take(max_candidates as usize).enumerate() {
-            let rank = index as i64 + 1;
-            tx.execute(
-                "INSERT INTO ops_cs_assignment_suggestions
-                   (engagement_id, generated_at, rank, member_id, score, open_load, reason_code, rule)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    row.engagement_id,
-                    now,
-                    rank,
-                    candidate.member_id,
-                    candidate.score,
-                    candidate.open_load,
-                    reason_code(&candidate.matched_axes),
-                    SUGGESTION_RULE
-                ],
-            )?;
-            written += 1;
-        }
-
-        if written > 0 {
-            engagements += 1;
+            for (index, candidate) in candidates.iter().take(max_candidates as usize).enumerate() {
+                let rank = index as i64 + 1;
+                tx.execute(
+                    "INSERT INTO ops_cs_assignment_suggestions
+                       (engagement_id, generated_at, rank, member_id, score, open_load, reason_code, rule)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        row.engagement_id,
+                        now,
+                        rank,
+                        candidate.member_id,
+                        candidate.score,
+                        candidate.open_load,
+                        reason_code(&candidate.matched_axes),
+                        SUGGESTION_RULE
+                    ],
+                )?;
+            }
         }
     }
 
+    // 戻り値はその `now` の候補がある案件の数（CLI が出力する行とそろう）。
+    let engagements = engagements_with_suggestions(&tx, now)?;
     tx.commit()?;
     Ok(engagements)
 }
@@ -1006,6 +998,29 @@ fn load_specialties(conn: &Connection) -> Result<HashMap<String, HashSet<(String
         out.entry(member_id).or_default().insert((axis, value));
     }
     Ok(out)
+}
+
+/// `generated_at` の候補が 1 行でもあるか（同じ `now` の再実行かどうか）。
+fn suggestions_exist_at(conn: &Connection, generated_at: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (
+           SELECT 1 FROM ops_cs_assignment_suggestions WHERE generated_at = ?1
+         )",
+        params![generated_at],
+        |row| row.get(0),
+    )?)
+}
+
+/// `generated_at` の候補が 1 行でもある案件の数。
+fn engagements_with_suggestions(conn: &Connection, generated_at: &str) -> Result<usize> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(DISTINCT engagement_id)
+           FROM ops_cs_assignment_suggestions
+          WHERE generated_at = ?1",
+        params![generated_at],
+        |row| row.get(0),
+    )?;
+    Ok(count as usize)
 }
 
 // ---------------------------------------------------------------------------
