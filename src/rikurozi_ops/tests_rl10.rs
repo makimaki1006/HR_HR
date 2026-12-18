@@ -31,6 +31,9 @@ owners_unmapped=0 zoom_users_unmapped=0";
 /// テスト 14 の `resolve-members` の 1 行目。
 const RESOLVE_LINE: &str = "roles=1 deals=1 activities=2 matches_removed=0";
 
+/// テスト 15 の `resolve-members` の 1 行目。
+const REMAPPED_LINE: &str = "roles=1 deals=1 activities=1 matches_removed=1";
+
 /// テスト 17 の `calendar-fill` の出力。
 const CALENDAR_LINE: &str = "days=59 business_days=38 holidays_outside=0";
 
@@ -110,6 +113,20 @@ fn mapped_db(dir: &tempfile::TempDir) -> PathBuf {
     import(&path, &org).unwrap();
     assert_eq!(resolve(&path).unwrap().to_line(), RESOLVE_LINE);
     assert_eq!(match_calls(&path).matched, 1);
+    path
+}
+
+/// さらに `hs-905` を `m-903` に結び直して取り込み、`resolve_members` と `match_calls` まで済ませた DB
+/// （テスト 15 の終わりの状態）。
+fn remapped_db(dir: &tempfile::TempDir) -> PathBuf {
+    let path = mapped_db(dir);
+    let org = fixtures_with_identities(
+        dir,
+        ["hubspot_owner,hs-905,m-903", "zoom_phone_user,zu-905,m-904"],
+    );
+    import(&path, &org).unwrap();
+    assert_eq!(resolve(&path).unwrap().to_line(), REMAPPED_LINE);
+    assert_eq!(match_calls(&path).matched, 0);
     path
 }
 
@@ -356,6 +373,45 @@ fn duplicate_email_in_members_is_rejected() {
     assert_eq!(message, "members.csv 3 行目: duplicate_email");
 }
 
+/// 同じ `member_id` が 2 回あると（メールが無くても）黙って上書きしない。
+#[test]
+fn duplicate_member_id_in_members_is_rejected() {
+    let message = import_error_with(|org| {
+        append_line(
+            org,
+            "members.csv",
+            "m-904,サンプルZ,,manager,cs,,2026-06-01,",
+        )
+    });
+    assert_eq!(message, "members.csv 6 行目: bad_value");
+}
+
+/// 同じ `member_id` かつ同じメールのときは、仕様書の規則（メールの重複）が先に出る。
+#[test]
+fn duplicate_member_id_with_the_same_email_is_duplicate_email() {
+    let message = import_error_with(|org| {
+        append_line(
+            org,
+            "members.csv",
+            "m-901,サンプルK,sample-k@example.invalid,player,fs,2026,2026-04-01,",
+        )
+    });
+    assert_eq!(message, "members.csv 6 行目: duplicate_email");
+}
+
+/// 同じ `unit_id` が 2 回あると黙って上書きしない。
+#[test]
+fn duplicate_unit_id_in_units_is_rejected() {
+    let message = import_error_with(|org| {
+        append_line(
+            org,
+            "units.csv",
+            "u-fs-9,サンプルFS第9ユニット（改名）,fs,2026-04-01,",
+        )
+    });
+    assert_eq!(message, "units.csv 4 行目: bad_value");
+}
+
 #[test]
 fn excluded_identity_is_rejected() {
     let message =
@@ -419,6 +475,27 @@ fn error_messages_have_no_values() {
                 "members.csv",
                 "sample-l@example.invalid",
                 "SAMPLE-K@example.invalid",
+            )
+        }),
+        import_error_with(|org| {
+            append_line(
+                org,
+                "members.csv",
+                "m-904,サンプルZ,,manager,cs,,2026-06-01,",
+            )
+        }),
+        import_error_with(|org| {
+            append_line(
+                org,
+                "members.csv",
+                "m-901,サンプルK,sample-k@example.invalid,player,fs,2026,2026-04-01,",
+            )
+        }),
+        import_error_with(|org| {
+            append_line(
+                org,
+                "units.csv",
+                "u-fs-9,サンプルFS第9ユニット（改名）,fs,2026-04-01,",
             )
         }),
         import_error_with(|org| append_line(org, "exclusions.csv", "hubspot_owner,hs-902,pool")),
@@ -530,10 +607,7 @@ fn resolve_members_reassigns_and_removes_the_matches() {
     import(&path, &org).unwrap();
     let summary = resolve(&path).unwrap();
 
-    assert_eq!(
-        summary.to_line(),
-        "roles=1 deals=1 activities=1 matches_removed=1"
-    );
+    assert_eq!(summary.to_line(), REMAPPED_LINE);
     assert_eq!(
         rows(
             &path,
@@ -546,10 +620,11 @@ fn resolve_members_reassigns_and_removes_the_matches() {
     assert_eq!(match_calls(&path).matched, 0);
 }
 
+/// テスト 15 の続き: 結び直しと照合の削除のあとにもう一度流しても、何も変わらない。
 #[test]
 fn resolve_members_twice_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let path = mapped_db(&dir);
+    let path = remapped_db(&dir);
 
     let summary = resolve(&path).unwrap();
 
