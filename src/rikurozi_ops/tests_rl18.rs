@@ -950,6 +950,57 @@ fn 仮のチームで取り込みと付け直しが通る() {
     assert_eq!(role_member, Some("hs-o-3".to_string()));
 }
 
+/// CLI: `org-provisional`。`--owners` が無い・`--db` を渡したときは終了コード 2。
+#[test]
+fn cli_org_provisional() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owners, zoom_users) = write_handover_files(dir.path());
+    let out_dir = dir.path().join("org");
+
+    let (code, out, err) = run_cli(
+        &[
+            "org-provisional",
+            "--owners",
+            owners.to_str().unwrap(),
+            "--zoom-users",
+            zoom_users.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+        ],
+        NOW,
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "members=5 zoom_matched=1 zoom_only=2\n");
+    // `--from` を省くと既定の 2020-01-01。
+    let units = std::fs::read_to_string(out_dir.join("units.csv")).unwrap();
+    assert!(
+        units.contains("u-provisional,仮のチーム,fs,2020-01-01,"),
+        "{units}"
+    );
+
+    let (code, _, _) = run_cli(
+        &["org-provisional", "--out-dir", out_dir.to_str().unwrap()],
+        NOW,
+    );
+    assert_eq!(code, 2);
+
+    // DB は開かないので `--db` は受け付けない。
+    let (code, _, _) = run_cli(
+        &[
+            "org-provisional",
+            "--db",
+            "x",
+            "--owners",
+            owners.to_str().unwrap(),
+            "--out-dir",
+            dir.path().join("org2").to_str().unwrap(),
+        ],
+        NOW,
+    );
+    assert_eq!(code, 2);
+    assert!(!dir.path().join("org2").exists());
+}
+
 /// 17. `out_dir` が空でなければエラーで何も書かない。見出しが違えばエラーで、文にメールが出ない。
 #[test]
 fn 出力先が空でなければ何も書かない() {
