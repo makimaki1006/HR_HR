@@ -10,7 +10,7 @@
 
 use anyhow::{anyhow, bail, Result};
 use chrono::NaiveDate;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -152,7 +152,8 @@ pub fn export_summary(
     // 読む（ここでエラーになっても、まだ何も書いていない）。
     let (business_day_seq, business_days_in_month) = business_day_progress(conn, &as_of)?;
     let progress = read_progress(conn, &as_of, business_day_seq, business_days_in_month)?;
-    let batches = read_batches(conn, &as_of)?;
+    let month_first = month_day.format("%Y-%m-%d").to_string();
+    let batches = read_batches(conn, &as_of, &month_first)?;
     let cs_summary = read_cs(conn, &as_of, &month)?;
 
     // 書く。途中で失敗したら、書きかけのファイルを消す（自分で作ったディレクトリも消す）。
@@ -226,6 +227,14 @@ pub(crate) fn average_to_one_decimal(days: &[i64]) -> Option<String> {
     // -0.0 を出さない。
     let rounded = if rounded == 0.0 { 0.0 } else { rounded };
     Some(format!("{rounded:.1}"))
+}
+
+/// 0 以上の整数（数字だけ。空は含まない）か。
+///
+/// `ops_v_batch_outcomes` の `settings_guard`（`value GLOB '[0-9]*' AND value NOT GLOB '*[^0-9]*'`）
+/// と同じ形。
+pub(crate) fn is_non_negative_integer(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// CSV の 1 つの欄（カンマ・引用符・改行を含むときは引用符で囲み、引用符は 2 つにする）。
@@ -437,22 +446,64 @@ fn read_progress(
     Ok(rows)
 }
 
-/// 配布の回のうち `distributed_on <= as_of` の回（`batch_id` の順）。
+/// 設定 `list_batch.outcome_days` の値（RL02 の設定。[仮] の値）を読む。
 ///
+/// 行が無い・形が違う（0 以上の整数でない）ときはエラー。RL02 のビューと同じく、
+/// ここで止まったら何も書かない（呼び出し元の `export_summary` は、読む処理が全部終わってから書く）。
+fn read_outcome_days(conn: &Connection) -> Result<String> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM ops_settings WHERE key = 'list_batch.outcome_days'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| {
+            anyhow!(
+                "設定 list_batch.outcome_days を読めません（{}）",
+                sqlite_reason(&e)
+            )
+        })?;
+    match value {
+        Some(value) if is_non_negative_integer(&value) => Ok(value),
+        _ => bail!(
+            "設定 list_batch.outcome_days が無い、または形が違います（0 以上の整数で指定してください）"
+        ),
+    }
+}
+
+/// 配布の回のうち `batches.csv` に出す回（`batch_id` の順）。
+///
+/// - 行は `distributed_on <= as_of` で、次のどれかに当たる回だけ（M = `month_first`、`month` の 1 日）。
+///   - `distributed_on >= M − list_batch.outcome_days 日`（結果を見る期間が月に重なる。
+///     `appointments`・`meetings_held`・`won` が月の中で増えうる）
+///   - `closes_on IS NULL` または `closes_on > M`（架電を数える期間が月に重なる。
+///     `deals_called`・`deals_contact_only` が月の中で増えうる）
+///
+/// どれにも当たらない回は、その月の書き出しでは 9 列とも数が変わらないので外す
+/// （2026-12-19 RL17 で絞った。本物のデータで回が多く、書き出しが終わらなかったため）。
+/// - `list_batch.outcome_days` は RL02 の設定をそのまま読む。行が無い・形が違うときは、
+///   RL02 のビューと同じくエラーで何も書かない（新しい設定は足さない）。
 /// - `deals_*` は RL02（と RL02a）の `consumption` の、その回・`as_of` の `total` の行。
 /// - `appointments`・`meetings_held`・`won` は RL02 の `ops_v_batch_outcomes` の行のうち、
 ///   それぞれの日が NULL でなく `as_of` 以下のものの数。
-fn read_batches(conn: &Connection, as_of: &str) -> Result<Vec<BatchRow>> {
+fn read_batches(conn: &Connection, as_of: &str, month_first: &str) -> Result<Vec<BatchRow>> {
+    let outcome_days = read_outcome_days(conn)?;
     let mut stmt = conn
         .prepare(
             "SELECT batch_id, distributed_on, closes_on
                FROM ops_list_batches
               WHERE distributed_on <= ?1
+                AND (
+                  distributed_on >= date(?2, '-' || CAST(?3 AS INTEGER) || ' days')
+                  OR closes_on IS NULL
+                  OR closes_on > ?2
+                )
               ORDER BY batch_id",
         )
         .map_err(|e| anyhow!("配布の回を読めません（{}）", sqlite_reason(&e)))?;
     let found = stmt
-        .query_map(params![as_of], |row| {
+        .query_map(params![as_of, month_first, outcome_days], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
