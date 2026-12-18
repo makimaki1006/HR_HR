@@ -89,7 +89,7 @@ pub fn tail9(s: &str) -> Option<String> {
 /// - `call-logs-*.json` を名前の順に読む。読めないファイルはエラー（ファイル名だけ出す）。
 /// - `manifest.json` の `counts.calls` が `call_logs` の合計（重なりを含む）と合わないときはエラー。
 /// - 外向き（`outbound`）だけを出す。同じ `id` は最初のものだけを使う。
-/// - 外向きの行の 7 項目が `data-request.md` 4.2 の型と違えばエラー（ファイル名だけ出す。下の「質問」を参照）。
+/// - 外向きの行の 7 項目が `data-request.md` 4.2 の型と違えばエラー（ファイル名だけ出す。下の「決まり」を参照）。
 /// - 並びは `start_time` の昇順、同じなら `id` の文字列の昇順。
 /// - 途中でエラーになったら `out` には何も書かない（全部読み終えてから書き始める）。
 pub fn export_dir(in_dir: &Path, out: &mut dyn Write) -> Result<ZoomExportSummary> {
@@ -259,12 +259,15 @@ fn optional_duration(object: &Map<String, Value>, name: &str) -> Result<Option<i
     }
 }
 
-// 質問: 仕様書がエラーと書いているのは「manifest.json が無い・format が 1 でない・読めないファイル・
-// manifest の件数と合わない」だけ。出力する行（外向き）の 7 項目が data-request.md 4.2 の型
-// （文字列・0 以上の秒の整数）と違うとき、`id`・`start_time` が無いとき、`call_logs` が配列でないとき、
-// 行が JSON のオブジェクトでないときは、仕様書に扱いが無い。
-// ここでは推測で埋めずに、ファイル名だけを出してエラーにしている（1 行も書かない）。
-// もう 1 つの案は、そのまま出力して RL03 の取り込みの `rejected` に任せること。
-// `start_time` は README の時刻の決まり（`YYYY-MM-DDTHH:MM:SSZ`）だけを受け付ける。
-// ミリ秒付き（RL03 の取り込みは読める）を許すなら `start_time` の検査を直す。
-// `direction` が `outbound` でない行（無い・null・文字列でないを含む）は、仕様どおりに捨てる。
+// 決まり（レビューで確定 2026-12-18）:
+//
+// - 出力する行（外向き）の 7 項目が data-request.md 4.2 の型（文字列・0 以上の秒の整数）と違うとき、
+//   `id`・`start_time` が無いとき、`call_logs` が配列でないとき、行が JSON のオブジェクトでないときは、
+//   ファイル名だけを出してエラーにする（1 行も書かない）。
+//   途中で切れた・形の違う受け渡しを 1 件も取り込まないため（data-request.md 2 章の `counts` と同じ考え）。
+//   ここを通った行は RL03 の取り込みにそのまま入り、`calls=N` が取り込みに入る数になる。
+// - `start_time` は README の時刻の決まり（`YYYY-MM-DDTHH:MM:SSZ`）だけを受け付ける。
+//   形がそろっていれば文字列の並び＝時刻の並びになり、RL03 が読めない行を先に出さない。
+//   本物の受け渡しがミリ秒付きで、この検査でエラーになったときは、受け渡し側で直すか変換で受けるかを
+//   設計役に聞く（data-request.md 2 章の「Zoom が返した形のまま」との関係があるため）。
+// - `direction` が `outbound` でない行（無い・null・文字列でないを含む）は、仕様どおりに捨てる。
