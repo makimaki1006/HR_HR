@@ -89,7 +89,7 @@ cargo run -q --bin rikurozi_ops -- export-summary --month <YYYY-MM> --as-of <日
 - `cargo run` に `--release` を付ける（変換・取り込み・出来事の作成はデバッグビルドだと何倍も遅く、メモリも多く使う）。本物のデータから作る DB・JSONL・CSV は、`data/rikurozi_ops/` かリポジトリの外に置く（下の「置き場所」の表。外に置くときは `--db`・`--out`・`--out-dir` に外の場所を渡す）。
 - `--db` はサブコマンドの **後** に書く（`rikurozi_ops derive-events --db <DB>`）。`--now` はどこに書いても取り除かれるが、サブコマンドの前に書くと分かりやすい。
 - Zoom の分が無いと、発信数・架電数（`calls`・`connected_calls`）とリストの消化の「架電した取引」は 0 になる（どちらも Zoom の通話だけを数える。RL02・RL02a・RL16）。`match-calls` も 0 件。RL18 のあとは、発信数だけ HubSpot の外向きの通話で補う（どちらから出したかは書き出しの `calls_source.csv`）。
-- 組織の対応表が無いときは、HubSpot の担当者 1 人を 1 メンバー・全員を 1 つの仮のユニットにした CSV で `org-import` すれば先へ進める。メンバー・ユニットの数はその仮の形の数になる（RL18 の `org-provisional` で作れる。対応表と目標はモック版の形が固まるまで現場に頼まない、2026-12-19 仮決定）。
+- 組織の対応表が無いときは、HubSpot の担当者 1 人を 1 メンバー・全員を 1 つの仮のユニットにした CSV で `org-import` すれば先へ進める。メンバー・ユニットの数はその仮の形の数になる（RL18 の `org-provisional` で作れる。対応表と目標はモック版の形が固まるまで現場に頼まない、2026-12-19 仮決定）。仮のチームには CS の人がいないので、CS の割り振り（RL05）は全部が未割り振りになる。
 - `detect-batches` は取引の項目に NULL の値があると止まり、`export-summary` は配布の回が多いと終わらない（直しは [RL17](RL17-jan-run-fixes.md)）。RL17 が入るまでは、`detect-batches` の前に `ops_deal_properties` の `hs_object_source`・`hs_object_source_detail_1` の NULL の行を消し、集計は `query` でビュー（`ops_v_member_daily_metrics` など）と `cs-status` を読む。
 
 ---
@@ -125,7 +125,7 @@ HR_HR は大きい。**タスクの「触るファイル」以外は読まなく
   - 既存の main に、日付によって落ちるテストが 2 本ある（このタスクと無関係。落ちたテストの名前を PR に書く）。それ以外が落ちたら直す。
 - Clippy: `cargo clippy --all-targets` で `src/rikurozi_ops/` と `src/bin/rikurozi_ops.rs` に新しい警告を出さない
 - CLI: `cargo run --bin rikurozi_ops -- <サブコマンド> ...`
-- CLI の終了コード: 成功は 0、使い方の誤り（引数の不足・知らない引数・値の形の誤りで、何もしていないもの）は 2、動かしたあとのエラー（DB・ファイル・データの誤り）は 1（2026-12-19 RL18 で揃えた）
+- CLI の終了コード: 成功は 0。引数を読む段階で止まるもの（引数の不足・知らない引数・整数として読めない値）は 2。読んだあとの値の検査（日付の形・選択肢）とデータの誤り（DB・ファイル・中身）は 1（RL01・RL05・RL06 の決まり。2026-12-19 RL18 で全部のサブコマンドをこれに揃える。設計役の案）
 - DB は `rusqlite`（同期）。ORM は使わない。
 
 ### 置き場所

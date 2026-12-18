@@ -4,21 +4,28 @@
 - 前提: RL17 がマージ済み（`export-summary`・`check_settings` を同じ所で触るため）
 - 外部サービス: **触らない**
 - マイグレーション番号: `0014`
-- 決まり: [`README.md`](README.md)。決定: [`rikurozi-ops-jan-mock-plan.md`](../../architecture/rikurozi-ops-jan-mock-plan.md) §5 項目 12〜18（2026-12-19 オーナー:「いったんおすすめで。あとで振り返る」）
+- 決まり: [`README.md`](README.md)
+- 決定: [`rikurozi-ops-jan-mock-plan.md`](../../architecture/rikurozi-ops-jan-mock-plan.md) §5 項目 12〜16 の方針（2026-12-19 オーナー:「いったんおすすめで。あとで振り返る」。仮決定）
+- 案: 項目 14・15 のしきい値（100 件・2,000 件）と項目 17・18（設計役の案。オーナー未合意。あとで振り返る）
 
 ## 目的
 
 2026-12-19 に本物のデータを 1 つの DB に通した結果を見て、オーナーが **仮に** 決めたことを入れる。どれも「あとで振り返る」前提なので、値は `ops_settings` の行で持ち、行を変えれば戻せる形にする（コードに値を書かない）。
 
-1. **発信数を HubSpot の通話で補う**: Zoom のデータが無い日・Zoom の対応が無い人は、発信数（`calls`）を HubSpot の外向きの通話の数で出す。どちらから出した数かを、ビューと書き出しで分かるようにする。
-2. **一斉に付いた「接触あり」を数えない**: 接触の項目（`bpo_51`）が、同じ 1 分の間に大量の取引で `true` になった記録からは、接触の出来事を作らない。
-3. **担当の一斉付け替えを配布の回にしない**: 1 回の付け替えの件数が上限を超えるまとまりは回にせず、点検で見えるように別の表に残す。
-4. **仮の 1 チーム**: 組織の対応表と月の目標は、モック版の形が固まるまで現場に頼まない（決定 §5 項目 8 を仮に置き換える）。それまで、受け渡しの担当者の一覧から仮の 1 チームの対応表を作る CLI を足す。
-5. **書き出しで数え方を説明する**: 指標ごとの数え方（アポの数え方、発信数の補い）と、発信数の元の内訳を CSV に書き出す。
-6. **CLI の使い方の誤りの終了コードを 2 に揃える**（#615 のレビュー）。
-7. **週ごとの段階に `prep_ready` を付けられないようにする**（#615 のレビュー）。
+### オーナーの仮決定（§5 項目 12〜16）
 
-Zoom の部署（決定 §5 項目 12）は書き出し役が絞るので、このタスクでは触らない（部署の名前はこのリポジトリに書かない）。
+1. **発信数を HubSpot の通話で補う**（項目 13）: Zoom のデータが無い日・Zoom の対応が無い人は、発信数（`calls`）を HubSpot の外向きの通話の数で出す。どちらから出した数かを、ビューと書き出しで分かるようにする。
+2. **一斉に付いた「接触あり」を数えない**（項目 14）: 接触の項目（`bpo_51`）が、同じ 1 分の間に大量の取引で `true` になった記録からは、接触の出来事を作らない。外す条件（1 分・100 件）は設計役の案。
+3. **担当の一斉付け替えを配布の回にしない**（項目 15）: 1 回の付け替えの件数が上限を超えるまとまりは回にせず、点検で見えるように別の表に残す。上限（2,000 件）と残し方は設計役の案。
+4. **仮の 1 チーム**（項目 16）: 組織の対応表と月の目標は、モック版の形が固まるまで現場に頼まない（§5 項目 8 を仮に置き換える）。それまで、受け渡しの担当者の一覧から仮の 1 チームの対応表を作る CLI を足す。
+
+Zoom の部署（項目 12）は書き出し役が絞るので、このタスクでは触らない（部署の名前はこのリポジトリに書かない）。
+
+### 設計役の案（§5 項目 17・18。オーナー未合意）
+
+5. **書き出しで数え方を説明する**（項目 17）: 指標ごとの数え方（アポの数え方、発信数の補い）と、発信数の元の内訳を CSV に書き出す。
+6. **CLI の終了コードの決まりを揃える**（項目 18、#615 のレビュー）: 引数を読む段階で止まるもの（引数の不足・知らない引数・整数として読めない値）は 2、読んだあとの値の検査（日付の形・選択肢）とデータの誤りは 1。
+7. **週ごとの段階に `prep_ready` を付けられないようにする**（項目 18、#615 のレビュー）。
 
 ## 触るファイル
 
@@ -32,10 +39,10 @@ Zoom の部署（決定 §5 項目 12）は書き出し役が絞るので、こ�
 | `src/rikurozi_ops/check.rs` | 点検に 2 項目・2 ファイルを足す |
 | `src/rikurozi_ops/summary_export.rs` | `metrics.csv`・`calls_source.csv` を足す |
 | `src/rikurozi_ops/readonly.rs` | `check_settings` に設定 3 つを足す |
-| `src/rikurozi_ops/cli.rs` | サブコマンド `org-provisional`。`usage_error` を終了コード 2 に |
+| `src/rikurozi_ops/cli.rs` | サブコマンド `org-provisional`。引数を読む段階の終了コードを 2 に（下の 7） |
 | `src/rikurozi_ops/mod.rs` | `#[cfg(test)] mod tests_rl18;` |
 | `src/rikurozi_ops/tests_rl18.rs` | 新規 |
-| `src/rikurozi_ops/tests_rl09.rs`・`tests_rl13.rs`・`tests_rl14.rs` ほか | 使い方の誤りの終了コード 1 を 2 に直す所・点検と書き出しに足した行とファイルの所だけ |
+| `src/rikurozi_ops/tests_rl09.rs`・`tests_rl13.rs`・`tests_rl14.rs` | 下の受け入れ条件に挙げた所だけ（終了コード・点検と書き出しに足した行とファイル） |
 | `docs/rikurozi_ops/tasks/RL09-cs-workflow-steps.md`・`RL13-data-check.md`・`RL14-summary-export.md` | 終了コードの記述と、足した項目・ファイルを書き足す（「（2026-12-19 RL18 で追加）」と添える） |
 
 ## やること
@@ -54,7 +61,7 @@ Zoom の部署（決定 §5 項目 12）は書き出し役が絞るので、こ�
 - `calls_zoom`: その日・その人の外向きの通話のうち、`source` が `ops_metric_definitions` の `calls` のその月の版の `source`（今は `zoom_phone`）のものの数。
 - `calls_fallback`: 同じく、`source` が設定 `metrics.calls_fallback_source` の値のものの数（設定が空なら 0）。
 - `calls_source`: 次のどちらかなら `'fallback'`、それ以外は `'zoom'`。
-  - 設定が空でなく、その日に **だれの** `calls_zoom` の元の外向きの通話も 1 本も無い（Zoom のデータが無い日）。
+  - 設定が空でなく、その日に **だれの** `calls_zoom` の元の外向きの通話も 1 本も無い（Zoom のデータが無い日）。「だれの」には担当の分からない（`member_id` が NULL の）通話も含める（Zoom のデータがある日かどうかを見るため）。
   - 設定が空でなく、その人に `ops_member_identities` の `source = 'zoom_phone_user'` の行が 1 つも無い（Zoom の対応が無い人）。
 - `calls`: `calls_source = 'zoom'` なら `calls_zoom`、`'fallback'` なら `calls_fallback`。
 - 設定の行が無いときは、ほかのビューと同じく `settings_guard`（`json()` に壊れた値）で読んだ時点でエラーにする。
@@ -84,7 +91,9 @@ Zoom の部署（決定 §5 項目 12）は書き出し役が絞るので、こ�
 
 | key | value | note |
 |---|---|---|
-| `list_batch.max_deals` | `2000` | [仮] 1 回の付け替え（業務日 × 人 × リスト）の取引がこの件数より多ければ、配布の回にしない（一斉の付け替えとみなす）。`0` なら上限なし（2026-12-19 仮決定） |
+| `list_batch.max_deals` | `2000` | [仮] 1 回の付け替え（業務日 × 人 × リスト）の取引がこの件数より多ければ、配布の回にしない（一斉の付け替えとみなす）。`0` なら上限なし（2026-12-19 仮決定。値は設計役の案） |
+
+限り: 一斉の付け替えを数人に分けて、1 人あたりが上限以下になった場合は外れない（業務日 × 人 × リストのまとまりで見るため）。
 
 表 `ops_list_batch_skips` を作る:
 
@@ -103,6 +112,7 @@ Zoom の部署（決定 §5 項目 12）は書き出し役が絞るので、こ�
 - まとまりを作ったあと、取引の数が `list_batch.max_deals`（0 なら上限なし）より多いまとまりは回にせず、リストも作らない。
 - `ops_list_batch_skips` の行を **全部消してから**、今回外したまとまりを入れ直す（何度流しても同じ結果）。
 - すでにある自動の回（`batch_key` が `owner:` で始まる）のうち、取引の数が上限より多いものは、その回の `ops_list_batch_deals` と回を消し、`ops_list_batch_skips` に入れる（RL18 より前に作った回を外すため）。そのあと `recompute_closes_on` で `closes_on` を作り直す。
+- 同じ (業務日, 人, リスト) が、今回外したまとまりと、消したすでにある回の両方から出たときは 1 行にする。`deals` は今回のまとまりの数を使う（今の履歴から数えた数のため）。先に今回のまとまりを入れ、すでにある回の分は `INSERT OR IGNORE` で入れる。
 - `DetectSummary` と CLI の出力は変えない（外した数は点検で見る）。
 - 設定の行が無い・0 以上の整数でないときはエラーで何も変えない（`list_batch.min_deals` と同じ扱い）。
 
@@ -129,6 +139,7 @@ Zoom の部署（決定 §5 項目 12）は書き出し役が絞るので、こ�
 - 出力: `members=<行数> zoom_matched=<担当者に結んだ Zoom のユーザー数> zoom_only=<zp- の数>`。
 - 目標（`targets.csv`）は作らない（目標は空のまま。書き出しの `target`・`pace_target` は空）。
 - エラーの文に、メール・名前を出さない（ファイル名・行番号・理由だけ）。
+- 仮のチームでは全員が `department = fs`・`role = player` なので、CS の割り振りの候補（RL05: `department = 'cs'` かつ `role = 'player'`）が 1 人もいない。RL05 の割り振りと書き出しの `cs.csv` の `assigned` はすべて未割り振りになる（不具合ではない。CS の人を分けるのは、モック版の形が固まって対応表を受け取ってから）。
 
 ### 6. 書き出し（`summary_export.rs`・`0014`）
 
@@ -143,17 +154,32 @@ Zoom の部署（決定 §5 項目 12）は書き出し役が絞るので、こ�
 
 `export_summary` が書くファイルに 2 つ足す（`FILE_NAMES` に足し、途中で失敗したら消す対象にも入れる）:
 
-- `metrics.csv`: 見出し `metric,label,source,fallback_source,note`。9 指標を RL02 の `METRICS` の順に 1 行ずつ。`source` と `note` は `month` に有効な版の値（`note` が NULL なら空）。`fallback_source` は `calls` の行だけ設定 `metrics.calls_fallback_source` の値、ほかは空。
+- `metrics.csv`: 見出し `metric,label,source,fallback_source,note`。9 指標を `report.rs` の `METRICS` の順に 1 行ずつ。`source` と `note` は `month` に有効な版の値（`note` が NULL なら空）。`fallback_source` は `calls` の行だけ設定 `metrics.calls_fallback_source` の値、ほかは空。
 - `calls_source.csv`: 見出し `scope_type,scope_id,calls,calls_from_zoom,calls_from_fallback`。`month` の 1 日から `as_of` までの `ops_v_member_daily_calls_source` を合計する。`calls_from_zoom` = `calls_source = 'zoom'` の行の `calls`、`calls_from_fallback` = `'fallback'` の行の `calls`、`calls` = その和。`scope_type` は `member`・`unit`・`department`。unit はその日の所属（`ops_v_member_daily_metrics` の `unit_id` と同じ決め方）、department は RL02 の `ops_v_department_monthly_progress` と同じ決め方（unit の `department`、所属が無ければメンバーの `department`）。所属の無い人は member と department の行だけに入る。並びは `progress.csv` と同じ（`scope_type` → `scope_id`）。
 - `SummaryExport` と CLI の出力は変えない。`progress.csv`・`batches.csv`・`cs.csv` は変えない。
 
 画面（RL15、2 月以降）では、指標の名前の横に `note` を出し、発信数には補った分の割合を添える（`ops_v_member_daily_calls_source` を読む）。RL15 の仕様書を書くときにこの行を写す。
 
-### 7. 終了コード（`cli.rs`）
+### 7. 終了コード（`cli.rs`、設計役の案）
 
-- 使い方の誤り（引数の不足・知らない引数・値の形の誤りで、何もしていないもの）は **終了コード 2**、動かしたあとのエラー（DB・ファイル・データの誤り）は **1** に揃える（`src/bin/rikurozi_ops.rs` の `--now` の誤りも 2）。
-- `usage_error`（今は 1 を返す）を 2 を返すようにする。呼んでいる所（RL09・RL13・RL14 ほか）のテストで、使い方の誤りに 1 を期待しているものを 2 に直す。動かしたあとのエラーで 1 を期待しているものは変えない。
-- RL09・RL13・RL14 の仕様書の「使い方の誤りは終了コード 1」の記述を 2 に直し、「（2026-12-19 RL18 で 2 に揃えた）」と添える。README の「CLI」の決まりにも 1 行足す。
+決まり: **引数を読む段階で止まるもの（引数の不足・知らない引数・整数として読めない値）は 2**、**読んだあとの値の検査で止まるもの（日付の形・選択肢）とデータの誤り（DB・ファイル・中身）は 1**。今の RL01・RL05・RL06 の決まりと、`usage()` が 2 を返す今のコードの大半はこの形なので、それに揃える（`src/bin/rikurozi_ops.rs` の `--now` の値の不足も 2 のまま）。値の形の誤りで 1 を確かめている既存のテスト（`tests_rl05.rs`・`tests_rl06.rs`・`tests_rl09.rs` の「形が違うときは 1」）は変えない。
+
+直す所（引数を読む段階で 1 を返しているもの）:
+
+| 所 | 今 | 直したあと |
+|---|---|---|
+| `cli.rs` の `usage_error`（`cs-steps`・`cs-step-set`・`ops-check` が呼ぶ） | 1 | `usage()` を呼んで 2（`usage_error` は消す） |
+| `export_summary_command` の、`parse_named_args` が失敗・位置引数がある・`--month`/`--as-of`/`--out-dir` が無いときの `return 1`（3 か所） | 1 | 2 |
+| `cs-followup-set`・`cs-step-set` の `--to` の値が選択肢に無いときの `return 1` | 1 | 1 のまま（値の形の誤り） |
+| `ops-check` の `--min-calls`・`cs-step-set` の `--engagement` が整数として読めない（`optional_int`・`int` が `None`） | 1 | 2（引数を読む段階で止まるため。`usage_error` を `usage()` に替えると 2 になる） |
+
+期待値が変わる既存のテスト（これだけを直す）:
+
+- `tests_rl09.rs` の `cli_cs_stepsとcs_step_set`: 「必須の項目が足りない・知らないオプションがあるときは終了コード 1」の 3 か所（`cs-steps` の `--as-of` 無し・`--xyz`、`cs-step-set` の `--to` などが無いもの）を 2 に。コメントも直す。`--to` が違う・見る日の形が違う・月曜でない `--scope-ref` は 1 のまま。
+- `tests_rl13.rs` の `cli_ops_check`: `--from` が無いときの 1 を 2 に。
+- `tests_rl14.rs` の `cli_export_summary_prints_counts`: `--month` が無いときの 1 を 2 に。`--month` の形が違う（`2027-1`）ときの 1 はそのまま。
+
+仕様書の記述も直す: RL09 §6・RL13・RL14 の「引数の誤り（使い方の誤り）も終了コード 1」を「引数の不足・知らない引数・整数として読めない値は 2、日付の形・選択肢の誤りは 1」に直し、「（2026-12-19 RL18 で揃えた）」と添える。README の「CLI の終了コード」の決まりも同じ文にする。
 
 ### 8. 週ごとの段階の `prep_ready`（`0014`）
 
@@ -174,7 +200,7 @@ Zoom の部署（決定 §5 項目 12）は書き出し役が絞るので、こ�
 4. Zoom の対応がある（テストで `zoom_phone_user` の行を足す）`m-091` が `2027-01-12` に Zoom 0 本・HubSpot 2 本 → `zoom`・`calls` 0（補わない）。`ops_v_member_daily_metrics` には `m-091` の `2027-01-12` の行が無い。
 5. 設定を `''` にすると、2・3 の `calls` は 0、`calls_source` は `zoom`。
 6. 設定の行を消すと `SELECT * FROM ops_v_member_daily_metrics` がエラー。
-7. RL01・RL02・RL14・RL16 の既存のテストの期待値が変わらない（RL01 のサンプルの HubSpot の通話は、Zoom の対応がある人の Zoom のある日だけのため）。変わるものがあれば、その行が 2・3 の条件に当たることを確かめてから直し、PR に一覧を書く。
+7. RL01・RL02・RL04・RL14・RL16 の既存のテストの期待値が変わらない（サンプル（`sample.sql`・`sample_rl02.sql`）と `fixtures/ingest/*.jsonl` の HubSpot の通話は、Zoom の対応がある人の Zoom の発信がある日のものだけのため。ただし `batch1〜3.jsonl` には Zoom の無い日の HubSpot の通話が 1 本あるので、それを取り込んで日ごとの指標を読むテストがあれば変わる）。変わるものがあれば、その行が 2・3 の条件に当たることを確かめてから直し、PR に一覧を書く。
 
 **一斉の接触**
 8. 取引 120 件の `bpo_51` を同じ `2027-01-08T00:30:xxZ`（同じ 1 分）に `true` にし、別の取引 3 件を同じ日の別の分に `true` にする → `derive-events` で、120 件からは接触ができず、3 件からはできる。
@@ -199,15 +225,20 @@ Zoom の部署（決定 §5 項目 12）は書き出し役が絞るので、こ�
 19. RL14 の既存のテストの期待値は、ファイルの一覧（3 → 5）の所だけ直す。
 
 **終了コード・週の prep_ready**
-20. `cs-step-set` に月曜でない `--scope-ref` → 終了コード 1（動かしたあとのエラーのまま）。`ops-check` に `--from` が無い → 2。`export-summary` に `--month` が無い → 2。
+20. 終了コード: `ops-check` に `--from` が無い → 2。`export-summary` に `--month` が無い → 2、`--month` が `2027-1` → 1。`cs-steps` に知らないオプション → 2、`--as-of` の形が違う → 1。`cs-step-set` に月曜でない `--scope-ref`・選択肢に無い `--to` → 1。
 21. `ops_cs_step_defs` に `scope = 'week'`・`auto = 'prep_ready'` の行を INSERT するとエラー（`ops_cs_step_week_prep_ready`）。既存の週の行を `auto = 'prep_ready'` に UPDATE してもエラー。
 
 ## 受け入れ条件
 
 - `cargo fmt -- --check` が通る。
-- `cargo test --lib rikurozi_ops` が通る（期待値を直したテストは、上の 7・13・19・20 に当たるものだけ。PR に一覧を書く）。
+- `cargo test --lib rikurozi_ops` が通る。期待値を直してよい既存のテストは次だけ（PR に直した所の一覧を書く）:
+  - 発信数の補いで変わるもの（上の 7。2・3 の条件に当たることを確かめたもの）
+  - 点検に足した 2 行・2 ファイルで変わる `tests_rl13.rs` の `summary_csv_は仕様どおり`（`EXPECTED_SUMMARY` とファイルの一覧）・`stages_file_が無ければ定義の消えたステージは調べない`（ファイルの一覧）・`cli_ops_check`（出力の行数と `EXPECTED_SUMMARY`）
+  - 書き出しに足した 2 ファイルで変わる `tests_rl14.rs` の、ファイルの一覧や名前を並べて見るもの（`errors_write_nothing`・`files_start_with_bom` など）
+  - 終了コードで変わる 3 つ（上の 7 の「期待値が変わる既存のテスト」）
+  - RL08 の既存のテストは変えない（上の 13）
 - `cargo clippy --all-targets` で `src/rikurozi_ops/` と `src/bin/rikurozi_ops.rs` に新しい警告を出さない。
-- 設計役が手元の本物のデータの DB で流し、9/4 のような一斉の接触が外れること、上限を超えた回が `skipped_batches.csv` に出ること、Zoom の無い期間の発信数が HubSpot の通話の数と合うことを確かめる（結果は報告の中だけに書く）。
+- 設計役が手元の本物のデータの DB で流し、一斉の接触が外れること、上限を超えた回が `skipped_batches.csv` に出ること、Zoom の無い期間の発信数が HubSpot の通話の数と合うことを確かめる（結果は報告の中だけに書く）。
 
 ## やらないこと
 
