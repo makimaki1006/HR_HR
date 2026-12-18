@@ -14,6 +14,7 @@ pub mod ingest;
 pub mod readonly;
 pub mod stage_map;
 pub mod time;
+pub mod zoom_export;
 
 #[cfg(test)]
 mod tests_rl01;
@@ -27,5 +28,7 @@ mod tests_rl05;
 mod tests_rl06;
 #[cfg(test)]
 mod tests_rl08;
+#[cfg(test)]
+mod tests_rl12;
 #[cfg(test)]
 mod tests_rl16;
