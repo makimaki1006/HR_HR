@@ -69,7 +69,7 @@ RL01 の `load_sample` の上に、RL03 の `ingest_file` で流す前提。取�
 ## テスト（`tests_rl08.rs`。一時ディレクトリの DB に `migrate` → `load_sample` → `ingest_file(rl08.jsonl)` → `detect_batches`）
 
 **回**（RL01 のサンプルの回 2 つに加えて）
-- 戻り値: created 4・skipped_groups 1（`r8-d-11`・`12` の m-001 は 2 件で足りない）。
+- 戻り値: created 4・skipped_groups 2。足りないまとまりは (1) `r8-d-11`・`12` の m-001（2027-02-01、取り込みのリスト、2 件）と、(2) RL01 のサンプルの取引 4・5（ステージの履歴が無いので `ops_deals.pipeline` の `default`。最初の担当 m-003 が 2027-01-04 に入った行。2027-01-04、`hubspot_pipeline:default`、2 件）。最初の担当も付け替えに数える（設計 §6.7。担当を入れたままインポートするのも配布なので、作成と同時の行も数える）。RL01 の取引 1・2（`21724969`）・3（`21596025`）は `list_batch.pipelines` に無いので数えない。
 - 新しいリスト 1 つ: `list_key` `hubspot_import:架空取り込み_2027-02`（分割の印を外したので `(1-10)` と `(11-20)` は同じリスト）。出どころ (`hubspot_import`, `架空取り込み_2027-02`)。
 - 回（`(リスト, batch_key, distributed_on, closes_on, 取引の数)`）:
   - (取り込みのリスト, `owner:2027-02-01:m-003`, `2027-02-01`, `2027-03-15`, 10)
@@ -80,9 +80,9 @@ RL01 の `load_sample` の上に、RL03 の `ingest_file` で流す前提。取�
 - RL01 の回 2 つ（`2027-01`）は変わらない。
 
 **冪等・設定**
-- もう一度呼ぶと created 0・skipped_groups 1。回・回の取引の行数が変わらない。
-- `list_batch.min_deals` を `2` にして呼ぶと created 1（取り込みのリスト, `owner:2027-02-01:m-001`, 2 件）。
-- `list_batch.pipelines` を `default` だけにした新しい DB では created 3（`753186575` の回を作らない）。
+- もう一度呼ぶと created 0・skipped_groups 2。回・回の取引の行数が変わらない。
+- `list_batch.min_deals` を `2` にして呼ぶと created 2・skipped_groups 0: (取り込みのリスト, `owner:2027-02-01:m-001`, 2 件) と、新しく作るリスト `hubspot_pipeline:default`（出どころ (`hubspot_pipeline`, `default`)）の (`owner:2027-01-04:m-003`, `2027-01-04`, closes_on NULL, 取引 4・5)。RL01 の手で入れた回（リスト 1、`2027-01`）は変わらない。
+- `list_batch.pipelines` を `default` だけにした新しい DB では created 3・skipped_groups 2（`753186575` の回を作らない。足りないまとまりは上の 2 つ）。
 - `list_batch.min_deals` を `0`・`abc` にするとエラーで、回が増えない。
 
 **付け替えの拾い方**（単体。必要な行をテストで直接入れる）
@@ -95,7 +95,7 @@ RL01 の `load_sample` の上に、RL03 の `ingest_file` で流す前提。取�
 
 1. `cargo fmt -- --check` が通る。
 2. `cargo test --lib rikurozi_ops` が全部通る（`#[ignore]` なし）。`cargo test --lib` で落ちるのは既知の 2 本だけ。
-3. 次を流して、最後の 2 つの出力が `created=4 skipped_groups=1` と `created=0 skipped_groups=1`。
+3. 次を流して、最後の 2 つの出力が `created=4 skipped_groups=2` と `created=0 skipped_groups=2`。
    ```sh
    rm -f data/rikurozi_ops/rl08.db
    cargo run -q --bin rikurozi_ops -- load-sample --db data/rikurozi_ops/rl08.db
