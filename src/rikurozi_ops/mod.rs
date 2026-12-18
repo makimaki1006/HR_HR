@@ -20,4 +20,6 @@ mod tests_rl03;
 #[cfg(test)]
 mod tests_rl04;
 #[cfg(test)]
+mod tests_rl05;
+#[cfg(test)]
 mod tests_rl08;
