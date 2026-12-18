@@ -12,6 +12,7 @@ pub mod db;
 pub mod derive;
 pub mod ingest;
 pub mod readonly;
+pub mod stage_map;
 pub mod time;
 
 #[cfg(test)]
