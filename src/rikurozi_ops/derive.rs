@@ -17,13 +17,37 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::time;
 
+/// 出来事の種類（`ops_funnel_events.event_type` の CHECK と同じ。名前の順）。
+const EVENT_TYPES: [&str; 7] = [
+    "appointment",
+    "appointment_cancelled",
+    "contact",
+    "lost",
+    "meeting_held",
+    "won",
+    "yomi",
+];
+
 /// 作った出来事の件数。
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeriveSummary {
     /// 作った出来事の数。
     pub created: i64,
-    /// event_type ごとの数（名前の順）。
+    /// event_type ごとの数（名前の順。作らなかった種類も 0 で入れる）。
     pub by_event_type: BTreeMap<String, i64>,
+}
+
+impl DeriveSummary {
+    /// 何も作っていない状態（7 種類すべて 0 件）。
+    fn empty() -> Self {
+        Self {
+            created: 0,
+            by_event_type: EVENT_TYPES
+                .iter()
+                .map(|event_type| ((*event_type).to_string(), 0))
+                .collect(),
+        }
+    }
 }
 
 /// 決まりの表（`ops_stage_event_map`）の 1 行。
@@ -88,13 +112,19 @@ pub fn derive_funnel_events(conn: &mut Connection, rule_version: i64) -> Result<
     let events = choose_events(collect_candidates(&tx, &rules, rule_version)?);
 
     let prefix = format!("derive:v{rule_version}:");
-    tx.execute(
+    tx.prepare_cached(
         "DELETE FROM ops_funnel_events
           WHERE substr(source_event_key, 1, length(?1)) = ?1",
-        params![prefix],
-    )?;
+    )?
+    .execute(params![prefix])?;
 
-    let mut summary = DeriveSummary::default();
+    let mut summary = DeriveSummary::empty();
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO ops_funnel_events
+           (deal_id, member_id, event_type, occurred_at, occurred_date,
+            decision_level, agreed, detail, source, source_event_key)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'hubspot', ?9)",
+    )?;
     for event in events {
         let decision_level = match event.decision_level.as_deref() {
             Some("from_property") => {
@@ -105,26 +135,21 @@ pub fn derive_funnel_events(conn: &mut Connection, rule_version: i64) -> Result<
         };
         let member_id = credit_member(&tx, &event)?;
 
-        tx.execute(
-            "INSERT INTO ops_funnel_events
-               (deal_id, member_id, event_type, occurred_at, occurred_date,
-                decision_level, agreed, detail, source, source_event_key)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'hubspot', ?9)",
-            params![
-                event.deal_id,
-                member_id,
-                event.event_type,
-                event.occurred_at,
-                event.occurred_date,
-                decision_level,
-                event.agreed,
-                event.detail,
-                event.source_event_key
-            ],
-        )?;
+        insert.execute(params![
+            event.deal_id,
+            member_id,
+            event.event_type,
+            event.occurred_at,
+            event.occurred_date,
+            decision_level,
+            event.agreed,
+            event.detail,
+            event.source_event_key
+        ])?;
         summary.created += 1;
         *summary.by_event_type.entry(event.event_type).or_insert(0) += 1;
     }
+    drop(insert);
 
     tx.commit()?;
     Ok(summary)
@@ -291,7 +316,7 @@ fn choose_events(candidates: Vec<Candidate>) -> Vec<Candidate> {
 // ---------------------------------------------------------------------------
 
 fn load_rules(tx: &Transaction, rule_version: i64) -> Result<Vec<Rule>> {
-    let mut stmt = tx.prepare(
+    let mut stmt = tx.prepare_cached(
         "SELECT pipeline, stage, from_pipeline, event_type, decision_level, agreed, detail,
                 credit_role, credit_date_property, once_per
            FROM ops_stage_event_map
@@ -321,7 +346,7 @@ fn load_rules(tx: &Transaction, rule_version: i64) -> Result<Vec<Rule>> {
 
 /// 出来事を作る取引（計上の取引は除く。設計 §6.4）。`ops_deal_links` の `accounting` の `to` 側。
 fn load_deals(tx: &Transaction) -> Result<Vec<(i64, Option<String>)>> {
-    let mut stmt = tx.prepare(
+    let mut stmt = tx.prepare_cached(
         "SELECT d.deal_id, d.hubspot_deal_id
            FROM ops_deals d
           WHERE NOT EXISTS (
@@ -340,7 +365,7 @@ fn load_deals(tx: &Transaction) -> Result<Vec<(i64, Option<String>)>> {
 
 /// 取引のステージの記録（`entered_at` の順。同じ時刻はステージ ID の文字列順）。
 fn load_stage_history(tx: &Transaction, deal_id: i64) -> Result<Vec<StageRecord>> {
-    let mut stmt = tx.prepare(
+    let mut stmt = tx.prepare_cached(
         "SELECT pipeline, stage, entered_at
            FROM ops_deal_stage_history
           WHERE deal_id = ?1
@@ -362,7 +387,7 @@ fn load_stage_history(tx: &Transaction, deal_id: i64) -> Result<Vec<StageRecord>
 
 /// 項目の履歴 `bpo_51` が `true` になった記録の時刻（設計 §6.2）。
 fn load_contact_marks(tx: &Transaction, deal_id: i64) -> Result<Vec<String>> {
-    let mut stmt = tx.prepare(
+    let mut stmt = tx.prepare_cached(
         "SELECT changed_at
            FROM ops_deal_property_history
           WHERE deal_id = ?1 AND name = 'bpo_51' AND value = 'true'
@@ -452,23 +477,21 @@ fn collect_candidates(
 /// 履歴の行があって値が NULL のときは「空」（今の値には戻さない）。
 fn property_at(tx: &Transaction, deal_id: i64, name: &str, at: &str) -> Result<Option<String>> {
     let history: Option<Option<String>> = tx
-        .query_row(
+        .prepare_cached(
             "SELECT value FROM ops_deal_property_history
               WHERE deal_id = ?1 AND name = ?2 AND changed_at <= ?3
               ORDER BY changed_at DESC
               LIMIT 1",
-            params![deal_id, name, at],
-            |row| row.get(0),
-        )
+        )?
+        .query_row(params![deal_id, name, at], |row| row.get(0))
         .optional()?;
     match history {
         Some(value) => Ok(value),
         None => Ok(tx
-            .query_row(
+            .prepare_cached(
                 "SELECT value FROM ops_deal_properties WHERE deal_id = ?1 AND name = ?2",
-                params![deal_id, name],
-                |row| row.get(0),
-            )
+            )?
+            .query_row(params![deal_id, name], |row| row.get(0))
             .optional()?
             .flatten()),
     }
@@ -488,14 +511,15 @@ enum RoleState {
 
 fn role_state(tx: &Transaction, deal_id: i64, role: &str, at: &str) -> Result<RoleState> {
     let row: Option<(Option<String>, Option<String>)> = tx
-        .query_row(
+        .prepare_cached(
             "SELECT member_id, external_owner_id FROM ops_deal_roles
               WHERE deal_id = ?1 AND role = ?2 AND valid_from_at <= ?3
               ORDER BY valid_from_at DESC
               LIMIT 1",
-            params![deal_id, role, at],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+        )?
+        .query_row(params![deal_id, role, at], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
         .optional()?;
     Ok(match row {
         None => RoleState::Missing,
