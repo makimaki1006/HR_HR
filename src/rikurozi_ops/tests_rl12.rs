@@ -158,7 +158,7 @@ fn 外向きの通話だけを重なりを除いて出す() {
 }
 
 #[test]
-fn 出した行を_migrate_だけ当てた_DB_に取り込める() {
+fn 出した行を_migrate_だけ当てた_db_に取り込める() {
     let dir = tempfile::tempdir().unwrap();
     let jsonl = dir.path().join("zoom.jsonl");
     let mut out: Vec<u8> = Vec::new();
