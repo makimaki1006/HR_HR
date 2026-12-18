@@ -48,10 +48,15 @@
   - 出来事は RL01 のビューと同じく、集計に使う版（`funnel.rule_version`）のものだけ。
   - 0002 で `ops_settings` に (`list_batch.outcome_days`, `120`, `[仮] 回の結果を見る日数`) を `INSERT OR IGNORE` で入れる。
 
-**架電と取引**（このタスクのビュー・関数で共通。PR #602 レビュー 必-4）
+**架電と取引**（このタスクのビュー・関数で共通。PR #602 レビュー 必-4。2026-12-18 RL02a で変更）
 - 架電は外向きの `call` で、`source` はその架電の月に有効な `calls` の版のもの（RL01 のビューと同じ引き方）。
-- 架電の取引は、架電そのものの `deal_id`（`deal_via = 'direct'`）、無ければ `ops_call_matches` で対応した HubSpot の通話の `deal_id`（その通話の `deal_via = 'direct'`）。
-- コンタクト経由だけで付く取引（架電か対応した通話の `deal_via = 'contact'`）は、消化と最初の架電に **入れない**。消化では別の数（`deals_contact_only`）にする。トークの振り返りの「リストの架電状況」はコンタクト経由も数えるので、その差を出すため（設計 §1.1）。
+- 架電 1 本の取引は、次の **順** で最初に当たったもので決める（架電 1 本は取引 1 つにだけ付く）。
+  1. 架電そのものの `deal_id`（`deal_via = 'direct'`）→ 直接
+  2. `ops_call_matches` で対応した HubSpot の通話の `deal_id`（その通話の `deal_via = 'direct'`）→ 直接
+  3. 架電そのものの `deal_id`（`deal_via = 'contact'`）→ コンタクト経由
+  4. 対応した HubSpot の通話の `deal_id`（その通話の `deal_via = 'contact'`）→ コンタクト経由
+  5. どれも無ければ取引なし
+- コンタクト経由も消化に数える。`deals_contact_only` は消化のうちコンタクト経由だけの取引（内訳）。トークの振り返りの「リストの架電状況」もコンタクト経由を数えるので、数がそろう（設計 §1.1）。
 
 ### 2. リストの消化（`consumption.rs`）
 
@@ -127,7 +132,7 @@ pub fn list_consumption(conn: &Connection, batch_id: i64, as_of: &str) -> anyhow
 - 回 2、`2027-01-31`: `[(member,m-004,1,1), (unit,u-bpo-1,1,1), (total,total,1,1)]`。
 - 回 3、`2027-02-01`: `[(member,m-002,2,1,0), (unit,u-fs-1,2,1,0), (total,total,2,1,0)]`。回 3、`2027-01-31`（配る前）: `[(member,m-002,2,0,0), (unit,u-fs-1,2,0,0), (total,total,2,0,0)]`。
 - 行は `(scope, scope_id, deals_total, deals_called, deals_contact_only)` の 5 つ。上の回 1・回 2 の `deals_contact_only` はすべて 0。
-- 回 3、`2027-02-28`: `[(member,m-002,2,1,1), (unit,u-fs-1,2,1,1), (total,total,2,1,1)]`（取引 4 は、照合した HubSpot の通話がコンタクト経由だけなので消化に入らず `deals_contact_only` に入る）。
+- 回 3、`2027-02-28`: `[(member,m-002,2,2,1), (unit,u-fs-1,2,2,1), (total,total,2,2,1)]`（取引 4 は、照合した HubSpot の通話がコンタクト経由なので消化に入り、内訳のコンタクト経由にも入る。2026-12-18 RL02a で変更）。
 - 存在しない回 `99` はエラー。`as_of` が `2027/01/31` はエラー。
 
 **配布の後の結果**
@@ -135,7 +140,7 @@ pub fn list_consumption(conn: &Connection, batch_id: i64, as_of: &str) -> anyhow
 - **配り直し・担当替え・照合できない架電・計上の別取引・2 か月後の成約を通した確かめ**（PR #602 レビュー 必-1）:
   - 回 1・取引 1: first_call `2027-01-05`（回 1 の期間内。2 月の架電は回 1 に入らない）、appointment NULL（キャンセルしか無い）、**won NULL**（成約は配り直した回 3 に付く）。
   - 回 3・取引 1: first_call `2027-02-01`、won `2027-03-10`（担当が 02-15 に替わっても、回への付け方は変わらない）。
-  - 回 3・取引 4: first_call NULL（コンタクト経由だけの架電は入れない）。
+  - 回 3・取引 4: first_call `2027-02-02`（コンタクト経由の架電も最初の架電に入る。2026-12-18 RL02a で変更）。
   - 取引 7（計上）はどの回にも出ない。`won` を数えると、取引 1 の 1 件だけ（同じ受注を 2 回数えない）。
   - `list_batch.outcome_days` を `30` にすると、回 3・取引 1 の won は NULL（02-01 から 37 日後なので期間の外）、回 1 にも付かない。
 
