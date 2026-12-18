@@ -396,37 +396,50 @@ fn 設定が空なら補わない() {
     );
 }
 
+/// ビューの 0 列目（`day`）を文字列で読む。
+///
+/// 列の型を間違えて読むと、設定の行が無くても「読めない」ことになるので、型を合わせて読む。
+fn view_days(conn: &Connection, view: &str) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(&format!("SELECT * FROM {view}"))?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    rows.collect()
+}
+
 /// 6. 設定の行を消すと、ビューを読んだ時点でエラー。
 #[test]
 fn 設定の行が無ければビューがエラーになる() {
     let dir = tempfile::tempdir().unwrap();
     let path = calls_db(&dir);
     let conn = open(&path);
+
+    // 消す前は読めて、期待する日が入っている（実装が壊れていればここで落ちる）。
+    let days = view_days(&conn, "ops_v_member_daily_metrics").unwrap();
+    for expected in ["2027-01-12", "2027-01-16"] {
+        assert!(
+            days.iter().any(|day| day == expected),
+            "{expected} が無い: {days:?}"
+        );
+    }
+    let source_days = view_days(&conn, "ops_v_member_daily_calls_source").unwrap();
+    for expected in ["2027-01-12", "2027-01-16"] {
+        assert!(
+            source_days.iter().any(|day| day == expected),
+            "{expected} が無い: {source_days:?}"
+        );
+    }
+
     conn.execute(
         "DELETE FROM ops_settings WHERE key = 'metrics.calls_fallback_source'",
         [],
     )
     .unwrap();
 
-    let metrics = conn
-        .prepare("SELECT * FROM ops_v_member_daily_metrics")
-        .and_then(|mut stmt| {
-            let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
-            rows.collect::<Result<Vec<_>, _>>()
-        });
     assert!(
-        metrics.is_err(),
+        view_days(&conn, "ops_v_member_daily_metrics").is_err(),
         "ops_v_member_daily_metrics がエラーにならない"
     );
-
-    let source = conn
-        .prepare("SELECT * FROM ops_v_member_daily_calls_source")
-        .and_then(|mut stmt| {
-            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-            rows.collect::<Result<Vec<_>, _>>()
-        });
     assert!(
-        source.is_err(),
+        view_days(&conn, "ops_v_member_daily_calls_source").is_err(),
         "ops_v_member_daily_calls_source がエラーにならない"
     );
 }
@@ -869,6 +882,48 @@ fn 仮の1チームのcsvを作る() {
     assert!(identities.contains(&zoom_identity_line(3, "zp-z-3")));
     assert!(identities.contains("hubspot_owner,o-1,hs-o-1\n"));
     assert!(!out_dir.join("targets.csv").exists(), "目標は作らない");
+}
+
+/// 同じメールの担当者が複数いるときは、`owner_id` の小さい人（数として比べる）に結ぶ。
+///
+/// `9` は `10` より前（文字列の順だと後ろ）。`owner_id` が数でないときは文字列の順。
+#[test]
+fn 同じメールの担当者はowner_idの小さい方に結ぶ() {
+    let dir = tempfile::tempdir().unwrap();
+    let owners = dir.path().join("hubspot_owners.csv");
+    std::fs::write(
+        &owners,
+        "owner_id,email,archived\n\
+         10,num@example.invalid,false\n\
+         9,num@example.invalid,false\n\
+         b,alpha@example.invalid,false\n\
+         a,alpha@example.invalid,false\n",
+    )
+    .unwrap();
+    let zoom_users = dir.path().join("zoom_phone_users.csv");
+    // `z-<数字>` をリテラルに書かない（上のメモ。CSS のクラスの静的検査に拾われる）。
+    let zoom_body = format!(
+        "user_id,email,department\n\
+         z-{one},num@example.invalid,fs\n\
+         z-{two},alpha@example.invalid,fs\n",
+        one = 1,
+        two = 2
+    );
+    std::fs::write(&zoom_users, zoom_body).unwrap();
+
+    let out_dir = dir.path().join("org");
+    let summary = org::provisional_org(&owners, Some(&zoom_users), "2026-01-01", &out_dir).unwrap();
+    assert_eq!(summary.to_line(), "members=4 zoom_matched=2 zoom_only=0");
+
+    let identities = std::fs::read_to_string(out_dir.join("identities.csv")).unwrap();
+    assert!(
+        identities.contains(&zoom_identity_line(1, "hs-9")),
+        "数として比べるので 9 が 10 より前: {identities}"
+    );
+    assert!(
+        identities.contains(&zoom_identity_line(2, "hs-a")),
+        "数でないときは文字列の順: {identities}"
+    );
 }
 
 /// 16. 15 のファイルで `org-import` が通り、`resolve-members` で人に `member_id` が付く。
