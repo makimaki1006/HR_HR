@@ -5,8 +5,11 @@
 
 pub mod cli;
 pub mod db;
+pub mod ingest;
 pub mod readonly;
 pub mod time;
 
 #[cfg(test)]
 mod tests_rl01;
+#[cfg(test)]
+mod tests_rl03;
