@@ -11,6 +11,7 @@ pub mod cs_meetings;
 pub mod db;
 pub mod derive;
 pub mod ingest;
+pub mod org;
 pub mod readonly;
 pub mod stage_map;
 pub mod time;
@@ -28,6 +29,8 @@ mod tests_rl05;
 mod tests_rl06;
 #[cfg(test)]
 mod tests_rl08;
+#[cfg(test)]
+mod tests_rl10;
 #[cfg(test)]
 mod tests_rl12;
 #[cfg(test)]

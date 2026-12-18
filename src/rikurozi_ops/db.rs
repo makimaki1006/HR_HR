@@ -28,6 +28,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("migrations/0008_list_batch_detection.sql"),
     ),
     (
+        "0011_org_exclusions",
+        include_str!("migrations/0011_org_exclusions.sql"),
+    ),
+    (
         "0012_ingest_gap_fixes",
         include_str!("migrations/0012_ingest_gap_fixes.sql"),
     ),
