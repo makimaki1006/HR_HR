@@ -99,9 +99,13 @@ pub(super) fn open_readonly(path: &Path) -> Result<Connection> {
 
 /// 集計に必須の設定を確かめる（設計 §3.1: 値が無い・形が違うときはエラーにする）。
 ///
-/// `funnel.rule_version` は 1 以上の整数（先頭 0 なし）でなければエラー。
+/// - `funnel.rule_version` は 1 以上の整数（先頭 0 なし）でなければエラー。
+/// - `funnel.fs_exclude_contract_prefix` は行が要る（値は空でもよい。空なら外さない。RL16）。
+/// - `list_batch.outcome_days` は行が要り、0 以上の整数でなければならない（RL02）。
+///
 /// ビューも同じ条件を見ており、設定が壊れているとビューを読んだ時点でエラーになる
-/// （`0001_init.sql` の `settings_guard`）。その理由を調べたいときに呼ぶ。
+/// （`0001_init.sql`・`0012_ingest_gap_fixes.sql`・`0002_fs_progress.sql` の `settings_guard`）。
+/// その理由を調べたいときに呼ぶ。
 pub fn check_settings(path: &Path) -> Result<()> {
     let conn = open_readonly(path)?;
     let value: Option<String> = conn
@@ -115,9 +119,40 @@ pub fn check_settings(path: &Path) -> Result<()> {
             anyhow!("ops_settings を読めません（init-db をしていない DB かもしれません）")
         })?;
     match value {
-        Some(v) if is_rule_version(&v) => Ok(()),
+        Some(v) if is_rule_version(&v) => {}
         _ => bail!(
             "設定 funnel.rule_version が無い、または形が違います（1 以上の整数で指定してください）"
+        ),
+    }
+
+    // 行が要るだけ（値は空でもよい）。
+    let has_prefix: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM ops_settings WHERE key = 'funnel.fs_exclude_contract_prefix')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| {
+            anyhow!("ops_settings を読めません（init-db をしていない DB かもしれません）")
+        })?;
+    if !has_prefix {
+        bail!("設定 funnel.fs_exclude_contract_prefix がありません（migrate をしてください）");
+    }
+
+    let outcome_days: Option<String> = conn
+        .query_row(
+            "SELECT value FROM ops_settings WHERE key = 'list_batch.outcome_days'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| {
+            anyhow!("ops_settings を読めません（init-db をしていない DB かもしれません）")
+        })?;
+    match outcome_days {
+        Some(v) if is_non_negative_integer(&v) => Ok(()),
+        _ => bail!(
+            "設定 list_batch.outcome_days が無い、または形が違います（0 以上の整数で指定してください）"
         ),
     }
 }
@@ -125,6 +160,11 @@ pub fn check_settings(path: &Path) -> Result<()> {
 /// `funnel.rule_version` の形（1 以上の整数。先頭 0 なし）か。ビュー（SQL）の条件と同じ。
 fn is_rule_version(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) && !value.starts_with('0')
+}
+
+/// 0 以上の整数（数字だけ。空は含まない）か。`ops_v_batch_outcomes` の `settings_guard` と同じ形。
+fn is_non_negative_integer(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// 先頭の空白と注釈（`--` 行と `/* */`）を飛ばして、最初の 2 語を大文字で返す。
