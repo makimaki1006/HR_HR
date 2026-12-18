@@ -16,6 +16,11 @@
 //!   `deals_contact_only` は、消化のうちコンタクト経由の架電だけがある取引（内訳）。
 //!
 //! DB を読む処理と、数をまとめる純粋な計算（`build_rows`）を分ける。
+//!
+//! 架電の読み方（RL19）: 回の取引から辿る。回ごとに DB の中の Zoom の通話を全部読んでから
+//! 回の取引で絞る（旧い読み方）のではなく、初めに「架電そのものの取引が回の取引」と
+//! 「照合した HubSpot の通話の取引が回の取引」の 2 つの道で候補の架電を見つけ、
+//! その候補にだけ条件と式を当てる（`CALL_LINKS_SQL`）。`build_rows` が使う架電は変わらないので、結果は同じ。
 
 use anyhow::{anyhow, bail, Result};
 use chrono::{Duration, NaiveDate};
@@ -88,6 +93,7 @@ pub fn list_consumption(
     } else {
         call_links(
             conn,
+            batch_id,
             &distributed_on.format("%Y-%m-%d").to_string(),
             &period_end.format("%Y-%m-%d").to_string(),
         )?
@@ -137,7 +143,7 @@ pub(crate) struct CallLink {
 }
 
 /// 回の対象を読む（配った相手の `distributed_on` の日の所属ユニットつき）。
-fn deal_targets(conn: &Connection, batch_id: i64) -> Result<Vec<DealTarget>> {
+pub(crate) fn deal_targets(conn: &Connection, batch_id: i64) -> Result<Vec<DealTarget>> {
     let mut stmt = conn
         .prepare(
             "SELECT
@@ -175,41 +181,73 @@ fn deal_targets(conn: &Connection, batch_id: i64) -> Result<Vec<DealTarget>> {
     Ok(targets)
 }
 
-/// 期間 `[from, to)` の架電と、その架電が付ける取引を読む。
-fn call_links(conn: &Connection, from: &str, to: &str) -> Result<Vec<CallLink>> {
+/// 回 `batch_id` の取引から辿った、期間 `[from, to)` の架電と、その架電が付ける取引を読む SQL。
+///
+/// 束縛する値: `?1` = `batch_id`、`?2` = 期間の始まり `from`、`?3` = 期間の終わり `to`（この日は含まない）。
+///
+/// 候補（`ops_activities.activity_id`）は、次の 2 つの道で見つかる架電だけ（`UNION` で重なりは 1 本にする）:
+/// 1. 架電そのものの取引が回の取引（`a.deal_id IN (...)`。索引 `ops_activities_deal` で引く）
+/// 2. 照合した HubSpot の通話の取引が回の取引（回の取引に付いた HubSpot の通話 `h` を
+///    `ops_activities_deal` で引き、`ops_call_matches.hubspot_activity_id` の一意の索引で
+///    Zoom の通話 `m.zoom_activity_id` を引く）
+///
+/// 候補の 1 本ずつに、今と同じ条件と式を当てる:
+/// - 外向きの `call` で、期間は Zoom の通話 `a` の日で決める（`h` の日は見ない）。
+/// - `ops_metric_definitions` の `metric = 'calls'`・`source = a.source`・有効な月の条件。
+/// - `ops_call_matches` → `h` の LEFT JOIN と、`direct_deal_id`・`contact_deal_id` の `CASE`
+///   （`direct` を先に、`a` を `h` より先に見る）。候補に入った理由（1 か 2）によらず、付け先はこの `CASE` で決める。
+///
+/// 結ぶ順は `CROSS JOIN` で決める（SQLite は `CROSS JOIN` の左右を入れ替えない）。
+/// 候補 → `a` → `d` の順に後ろへ付ける。統計（`sqlite_stat1`）のある DB でも、回の取引から始まる計画になる
+/// （道 2 も `h` を左・`m` を右にして、`ops_call_matches` を全部読む計画にならないようにする）。
+pub(crate) const CALL_LINKS_SQL: &str = "WITH candidates AS (
+  SELECT a.activity_id AS activity_id
+  FROM ops_activities a
+  WHERE a.deal_id IN (SELECT deal_id FROM ops_list_batch_deals WHERE batch_id = ?1)
+  UNION
+  SELECT m.zoom_activity_id AS activity_id
+  FROM ops_activities h
+  CROSS JOIN ops_call_matches m ON m.hubspot_activity_id = h.activity_id
+  WHERE h.deal_id IN (SELECT deal_id FROM ops_list_batch_deals WHERE batch_id = ?1)
+)
+SELECT
+  a.member_id,
+  CASE
+    WHEN a.deal_id IS NOT NULL AND a.deal_via = 'direct' THEN a.deal_id
+    WHEN h.deal_id IS NOT NULL AND h.deal_via = 'direct' THEN h.deal_id
+    ELSE NULL
+  END AS direct_deal_id,
+  CASE
+    WHEN a.deal_id IS NOT NULL AND a.deal_via = 'direct' THEN NULL
+    WHEN h.deal_id IS NOT NULL AND h.deal_via = 'direct' THEN NULL
+    WHEN a.deal_id IS NOT NULL AND a.deal_via = 'contact' THEN a.deal_id
+    WHEN h.deal_id IS NOT NULL AND h.deal_via = 'contact' THEN h.deal_id
+    ELSE NULL
+  END AS contact_deal_id
+FROM candidates c
+CROSS JOIN ops_activities a ON a.activity_id = c.activity_id
+CROSS JOIN ops_metric_definitions d
+  ON d.metric = 'calls'
+ AND d.source = a.source
+ AND d.valid_from_month <= substr(a.occurred_date, 1, 7)
+ AND (d.valid_to_month IS NULL OR substr(a.occurred_date, 1, 7) < d.valid_to_month)
+LEFT JOIN ops_call_matches m ON m.zoom_activity_id = a.activity_id
+LEFT JOIN ops_activities h ON h.activity_id = m.hubspot_activity_id
+WHERE a.activity_type = 'call'
+  AND a.direction = 'outbound'
+  AND a.occurred_date >= ?2
+  AND a.occurred_date < ?3";
+
+/// 回 `batch_id` の取引に付く、期間 `[from, to)` の架電と、その架電が付ける取引を読む。
+///
+/// 回の取引に当たらない架電は読まない（`build_rows` が使う架電は変わらないので、結果は前と同じ）。
+fn call_links(conn: &Connection, batch_id: i64, from: &str, to: &str) -> Result<Vec<CallLink>> {
     let mut stmt = conn
-        .prepare(
-            "SELECT
-               a.member_id,
-               CASE
-                 WHEN a.deal_id IS NOT NULL AND a.deal_via = 'direct' THEN a.deal_id
-                 WHEN h.deal_id IS NOT NULL AND h.deal_via = 'direct' THEN h.deal_id
-                 ELSE NULL
-               END AS direct_deal_id,
-               CASE
-                 WHEN a.deal_id IS NOT NULL AND a.deal_via = 'direct' THEN NULL
-                 WHEN h.deal_id IS NOT NULL AND h.deal_via = 'direct' THEN NULL
-                 WHEN a.deal_id IS NOT NULL AND a.deal_via = 'contact' THEN a.deal_id
-                 WHEN h.deal_id IS NOT NULL AND h.deal_via = 'contact' THEN h.deal_id
-                 ELSE NULL
-               END AS contact_deal_id
-             FROM ops_activities a
-             JOIN ops_metric_definitions d
-               ON d.metric = 'calls'
-              AND d.source = a.source
-              AND d.valid_from_month <= substr(a.occurred_date, 1, 7)
-              AND (d.valid_to_month IS NULL OR substr(a.occurred_date, 1, 7) < d.valid_to_month)
-             LEFT JOIN ops_call_matches m ON m.zoom_activity_id = a.activity_id
-             LEFT JOIN ops_activities h ON h.activity_id = m.hubspot_activity_id
-             WHERE a.activity_type = 'call'
-               AND a.direction = 'outbound'
-               AND a.occurred_date >= ?1
-               AND a.occurred_date < ?2",
-        )
+        .prepare(CALL_LINKS_SQL)
         .map_err(|e| anyhow!("架電を読めません（{}）", sqlite_reason(&e)))?;
 
     let rows = stmt
-        .query_map(params![from, to], |row| {
+        .query_map(params![batch_id, from, to], |row| {
             Ok(CallLink {
                 member_id: row.get(0)?,
                 direct_deal_id: row.get(1)?,
