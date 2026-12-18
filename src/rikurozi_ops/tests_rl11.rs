@@ -199,6 +199,53 @@ fn manifest_and_broken_files_are_errors() {
 }
 
 #[test]
+fn assoc_errors_do_not_stop_the_export() {
+    // v4 の batch read は、関連が無い ID を errors（category は OBJECT_NOT_FOUND）で返す。
+    // errors があっても止めない。results が無いファイルは、errors があれば空として読む。
+    let dir = tempfile::tempdir().unwrap();
+    let copy = copy_fixtures(&dir);
+
+    let path = copy.join("assoc-calls-contacts-0001.json");
+    let mut assoc = read_json(&path);
+    assoc["errors"] = json!([{
+        "status": "error",
+        "category": "OBJECT_NOT_FOUND",
+        "message": "サンプル",
+        "context": {"id": ["999"]}
+    }]);
+    assoc["numErrors"] = json!(1);
+    write_json(&path, &assoc);
+
+    // results が無く、errors だけのファイル（全部が関連無し）。
+    write_json(
+        &copy.join("assoc-deals-deals-0002.json"),
+        &json!({"status":"COMPLETE","errors":[{
+            "status": "error",
+            "category": "OBJECT_NOT_FOUND",
+            "message": "サンプル",
+            "context": {"id": ["999"]}
+        }],"numErrors":1}),
+    );
+
+    let (rows, summary) = export(&copy);
+    assert_eq!(summary.to_string(), SUMMARY);
+    assert_eq!(rows, expected_rows());
+
+    // errors も results も無いファイルは、形の違うファイルとしてエラー（ファイル名だけ出す）。
+    let dir = tempfile::tempdir().unwrap();
+    let copy = copy_fixtures(&dir);
+    write_json(
+        &copy.join("assoc-deals-deals-0002.json"),
+        &json!({"status":"COMPLETE"}),
+    );
+    let error = export_error(&copy);
+    assert!(
+        error.contains("assoc-deals-deals-0002.json"),
+        "エラーの文: {error}"
+    );
+}
+
+#[test]
 fn no_row_has_a_dealname_key() {
     fn has_key(value: &Value, key: &str) -> bool {
         match value {

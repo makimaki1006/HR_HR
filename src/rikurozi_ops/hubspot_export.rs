@@ -152,7 +152,8 @@ pub fn tail9(number: &str) -> Option<String> {
 /// - `manifest.json` が無い・`format` が 1 でないときはエラー。
 /// - `counts.deals` / `counts.calls` が中身の合計と合わないときはエラー（途中で切れた受け渡しを取り込まない）。
 /// - JSON として読めないファイルがあるときはエラー（ファイル名だけ出す）。
-/// - 途中で失敗したときは、書きかけた行を `out` に残さない（すべての行を組み立ててから書く）。
+/// - すべてのファイルを読んでから 1 行目を書く（`manifest.json` の件数・JSON の形は、1 行も書く前に確かめる）。
+///   行は 1 つずつ `out` に書く（数十万件の取引・通話でも、行を全部メモリに持たない）。
 pub fn export_dir(in_dir: &Path, out: &mut dyn Write) -> Result<ExportSummary> {
     let manifest = read_manifest(in_dir)?;
     let stage_pipelines = read_stage_pipelines(in_dir)?;
@@ -194,18 +195,19 @@ pub fn export_dir(in_dir: &Path, out: &mut dyn Write) -> Result<ExportSummary> {
         company_of_deal.insert(deal.id.as_str(), company);
     }
 
-    let mut rows: Vec<Value> = Vec::new();
+    // ここから先は、行を 1 つずつ `out` に書く（行を全部メモリに持たない）。
+    // `out` がファイルでも小さく何度も書かないよう、中でまとめて書く。
+    let mut writer = std::io::BufWriter::new(out);
 
     // 会社（出した取引に出てくる会社だけ。ID の数値の昇順）。
     for id in sorted_ids(company_ids) {
         let mut data = Map::new();
         data.insert("name".to_string(), Value::String(format!("company-{id}")));
-        rows.push(envelope("company", &id, None, data));
+        write_row(&mut writer, &envelope("company", &id, None, data))?;
+        summary.companies += 1;
     }
-    summary.companies = rows.len();
 
     // 取引。
-    let deal_rows_start = rows.len();
     for deal in &kept {
         let company = company_of_deal
             .get(deal.id.as_str())
@@ -214,27 +216,22 @@ pub fn export_dir(in_dir: &Path, out: &mut dyn Write) -> Result<ExportSummary> {
             .map(Value::String)
             .unwrap_or(Value::Null);
         let data = deal_data(deal, company);
-        rows.push(envelope(
-            "deal",
-            &deal.id,
-            updated_of(&deal.properties),
-            data,
-        ));
+        write_row(
+            &mut writer,
+            &envelope("deal", &deal.id, updated_of(&deal.properties), data),
+        )?;
+        summary.deals += 1;
     }
-    summary.deals = rows.len() - deal_rows_start;
 
     // 取引の履歴（出した取引ごとに 1 行。履歴が空でも出す）。
-    let history_rows_start = rows.len();
     for deal in &kept {
         let data = history_data(deal, &stage_pipelines);
-        rows.push(envelope(
-            "deal_history",
-            &deal.id,
-            updated_of(&deal.properties),
-            data,
-        ));
+        write_row(
+            &mut writer,
+            &envelope("deal_history", &deal.id, updated_of(&deal.properties), data),
+        )?;
+        summary.deal_histories += 1;
     }
-    summary.deal_histories = rows.len() - history_rows_start;
 
     // 取引のつながり（B が計上のパイプライン・A がそれ以外。両方が出した取引）。
     let mut pairs: HashSet<(String, String)> = HashSet::new();
@@ -267,9 +264,12 @@ pub fn export_dir(in_dir: &Path, out: &mut dyn Write) -> Result<ExportSummary> {
             Value::String("accounting".to_string()),
         );
         let external_id = format!("{from}:{to}:accounting");
-        rows.push(envelope("deal_link", &external_id, None, data));
+        write_row(
+            &mut writer,
+            &envelope("deal_link", &external_id, None, data),
+        )?;
+        summary.deal_links += 1;
     }
-    summary.deal_links = pairs.len();
 
     // 通話（ID の数値の昇順）。
     let mut call_list: Vec<&CallRecord> = calls.values().collect();
@@ -313,18 +313,14 @@ pub fn export_dir(in_dir: &Path, out: &mut dyn Write) -> Result<ExportSummary> {
         }
 
         let data = call_data(call, direction, deal_ids, contact_deal_ids);
-        rows.push(envelope(
-            "call",
-            &call.id,
-            updated_of(&call.properties),
-            data,
-        ));
+        write_row(
+            &mut writer,
+            &envelope("call", &call.id, updated_of(&call.properties), data),
+        )?;
         summary.calls += 1;
     }
 
-    for row in &rows {
-        write_row(out, row)?;
-    }
+    writer.flush().map_err(|_| anyhow!("行を書き出せません"))?;
     Ok(summary)
 }
 
@@ -497,6 +493,7 @@ fn read_history(
 /// 関連（v4 の `{"results":[{"from":{"id"},"to":[{"toObjectId","associationTypes"}]}]}`）。
 ///
 /// 同じ `from` が複数のファイルに出たら、ファイルの名前の順に足す。
+/// `errors`（関連が無い ID。category は OBJECT_NOT_FOUND）は読まない。`errors` があっても止めない。
 struct ToRef {
     id: String,
     /// `associationTypes` に `typeId` 5（主の会社）があるか。
@@ -507,7 +504,7 @@ fn read_assoc(in_dir: &Path, prefix: &str) -> Result<HashMap<String, Vec<ToRef>>
     let mut out: HashMap<String, Vec<ToRef>> = HashMap::new();
     for name in list_files(in_dir, prefix)? {
         let value = read_json(in_dir, &name)?;
-        for (index, item) in results_of(&value, &name)?.iter().enumerate() {
+        for (index, item) in assoc_results(&value, &name)?.iter().enumerate() {
             let object = item
                 .as_object()
                 .ok_or_else(|| record_shape_error(&name, index))?;
@@ -599,6 +596,27 @@ fn results_of<'a>(value: &'a Value, file: &str) -> Result<&'a Vec<Value>> {
         .get("results")
         .and_then(Value::as_array)
         .ok_or_else(|| anyhow!("results がありません（{file}）"))
+}
+
+/// 関連ファイルの `results` の配列。
+///
+/// v4 の batch read は、関連が無い ID を `errors`（category は OBJECT_NOT_FOUND）で返す。
+/// そのため `errors` があるファイルは、`results` が無くても（全部が関連無しでも）空として読む。
+/// `errors` が無く `results` も無いファイルは、形の違うファイルとしてエラーにする。
+fn assoc_results<'a>(value: &'a Value, file: &str) -> Result<&'a [Value]> {
+    match value.get("results") {
+        Some(Value::Array(items)) => Ok(items),
+        None | Some(Value::Null) if has_errors(value) => Ok(&[]),
+        _ => bail!("results がありません（{file}）"),
+    }
+}
+
+/// `errors` に 1 件以上あるか。
+fn has_errors(value: &Value) -> bool {
+    value
+        .get("errors")
+        .and_then(Value::as_array)
+        .is_some_and(|errors| !errors.is_empty())
 }
 
 fn record_shape_error(file: &str, index: usize) -> anyhow::Error {
