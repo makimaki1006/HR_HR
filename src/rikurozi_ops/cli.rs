@@ -37,6 +37,7 @@ const USAGE: &str = "\
   query [--db PATH] SQL    読み取り専用の SQL を 1 文だけ流す
   ingest [--db PATH] --file PATH  JSONL ファイルを raw → core に取り込む
   zoom-export --in DIR --out FILE  受け渡しの Zoom Phone の通話ログを JSONL に変換する（--db は取らない）
+  hubspot-export --in DIR --out FILE  受け渡しの HubSpot のファイルを JSONL に変換する（--db は取らない）
   reprocess [--db PATH]    参照待ちの版を反映し直す
   derive-events [--db PATH] [--rule-version N]  ステージの記録から出来事を作る
   stage-map-version [--db PATH] --base N --new M --file CSV [--activate]  決まりの表の新しい版を作る
@@ -78,6 +79,7 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "query" => query(&args[1..], out, err),
         "ingest" => ingest(&args[1..], now, out, err),
         "zoom-export" => zoom_export(&args[1..], out, err),
+        "hubspot-export" => hubspot_export(&args[1..], out, err),
         "reprocess" => reprocess(&args[1..], now, out, err),
         "derive-events" => derive_events(&args[1..], now, out, err),
         "stage-map-version" => stage_map_version(&args[1..], now, out, err),
@@ -288,6 +290,68 @@ fn zoom_export(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32
             .map_err(|_| anyhow::anyhow!("出力先のファイルに書けません"))?;
         file.flush()
             .map_err(|_| anyhow::anyhow!("出力先のファイルに書けません"))?;
+        Ok(summary)
+    })();
+
+    match result {
+        Ok(summary) => {
+            let _ = writeln!(out, "{summary}");
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `hubspot-export --in DIR --out FILE`: 受け渡しの HubSpot のファイルを、RL03 の `ingest` に渡せる JSONL にする。
+///
+/// - `--db` は取らない（DB を使わない）。
+/// - `FILE` が既にあればエラー（上書きしない）。
+/// - 出力は `ExportSummary` の 1 行。
+/// - 行は 1 つずつ `FILE` に書く（数十万件の取引・通話でも、行を全部メモリに持たない）。
+///   途中で失敗したら、書きかけた `FILE` を消して残さない。
+fn hubspot_export(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some((in_dir, out_file)) = parse_in_out_args(args) else {
+        return usage(err);
+    };
+
+    let result = (|| -> Result<super::hubspot_export::ExportSummary> {
+        let out_path = std::path::Path::new(&out_file);
+        if out_path.exists() {
+            anyhow::bail!("出力先のファイルが既にあります（上書きしません）");
+        }
+
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|_| anyhow::anyhow!("出力先の親ディレクトリを作成できません"))?;
+            }
+        }
+        // `create_new` で、既にあるファイルを上書きしないことを確実にする。
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(out_path)
+            .map_err(|_| anyhow::anyhow!("出力先のファイルを作成できません"))?;
+
+        // すべてのファイルを読んでから 1 行目を書くのは変換の側（`export_dir`）。
+        // ここは、途中で失敗したときに書きかけたファイルを消すだけ。
+        let summary =
+            match super::hubspot_export::export_dir(std::path::Path::new(&in_dir), &mut file) {
+                Ok(summary) => summary,
+                Err(e) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(out_path);
+                    return Err(e);
+                }
+            };
+        if file.flush().is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(out_path);
+            anyhow::bail!("出力先のファイルに書けません");
+        }
         Ok(summary)
     })();
 
