@@ -54,6 +54,9 @@ struct DoneRec {
     status: String,
     attempts: i64,
     note_id: String,
+    deal_id: String,
+    /// 録画の日 (YYYY-MM-DD)
+    day: String,
 }
 
 /// 済みか (`doneIsTerminalGas_`)
@@ -90,8 +93,22 @@ struct QItem {
 struct Roster {
     role: HashMap<String, String>,
     name: HashMap<String, String>,
-    owner: HashMap<String, String>,
 }
+
+/// 録画の詳細と参加者 (周回の初めにまとめて取り、結び付けの重なりを解いてから処理する)
+struct Fetched {
+    files: Vec<Value>,
+    topic: String,
+    duration: i64,
+    start_jst: String,
+    /// 社外商談 / 社内MTG / 不成立 など
+    kind: String,
+    /// (表示名, メール)
+    participants: Vec<(String, String)>,
+}
+
+/// 録画の詳細の取得結果。Zoom がまだ処理中なら Err(None)、録画が取れなければ Err(Some(結果))
+type Fetch = Result<Fetched, Option<Box<Outcome>>>;
 
 /// 1 件の処理の結果 (`settleQueueResultGas_` に渡すもの)
 #[derive(Default)]
@@ -219,10 +236,7 @@ impl Ctx {
             }
             r.role.insert(e.clone(), row[1].trim().to_string());
             if !row[2].trim().is_empty() {
-                r.name.insert(e.clone(), row[2].trim().to_string());
-            }
-            if !row[3].trim().is_empty() {
-                r.owner.insert(e, row[3].trim().to_string());
+                r.name.insert(e, row[2].trim().to_string());
             }
         }
         r
@@ -443,6 +457,8 @@ impl Ctx {
                         status: status.into(),
                         attempts,
                         note_id: note_id.to_string(),
+                        deal_id: deal_id.to_string(),
+                        day: link::day_of(start_jst).unwrap_or_default(),
                     },
                 );
                 true
@@ -939,13 +955,8 @@ impl Ctx {
 
     // ─── ③④ 1 件を処理する ─────────────────────────────
 
-    async fn process_item(
-        &self,
-        item: QItem,
-        zmap: &HashMap<String, Vec<Cand>>,
-        roster: &Roster,
-        now: DateTime<Utc>,
-    ) -> Option<Outcome> {
+    /// 録画の詳細と参加者を取る
+    async fn fetch_meta(&self, item: &QItem, now: DateTime<Utc>) -> Fetch {
         // 録画の詳細 (`materializeQueueItemHs_`)
         let one = self
             .zoom
@@ -976,14 +987,14 @@ impl Ctx {
                 let min_day = zoom::jst_day(now, -RECENT_DAYS);
                 let day: String = item.start_jst.chars().take(10).collect();
                 if !day.is_empty() && day < min_day {
-                    self.give_up(&item, &format!(
+                    self.give_up(item, &format!(
                         "処理中(HTTP 404 code {})のまま発見窓 {RECENT_DAYS}日を過ぎた({day} < {min_day})ので諦めた",
                         zoom::CODE_PROCESSING
                     ))
                     .await;
                 } else {
                     self.mark_queue(
-                        &item,
+                        item,
                         "processing",
                         &format!(
                             "Zoom が処理中(HTTP 404 code {})。次の回に持ち越し",
@@ -992,12 +1003,12 @@ impl Ctx {
                     )
                     .await;
                 }
-                return None;
+                return Err(None);
             }
             _ => {
-                self.mark_queue(&item, "no_recording_files", &zoom::error_text(&one))
+                self.mark_queue(item, "no_recording_files", &zoom::error_text(&one))
                     .await;
-                return Some(Outcome {
+                return Err(Some(Box::new(Outcome {
                     settle: false,
                     status: Some("no_recording_files".into()),
                     dry: Some(DryRow {
@@ -1005,15 +1016,65 @@ impl Ctx {
                         ..Default::default()
                     }),
                     ..Default::default()
-                });
+                })));
             }
         };
         let participants = self.zoom.participants(&item.uuid).await;
-        let (kind, _reason) = zoom::classify(&topic, duration, &participants);
-        let (vtt, _vtt_state) = self.zoom.transcript(&files).await;
         let start_jst = start_time
             .map(|s| zoom::to_jst_minute(&s))
             .unwrap_or(item.start_jst.clone());
+        let (kind, _reason) = zoom::classify(&topic, duration, &participants);
+        Ok(Fetched {
+            files,
+            topic,
+            duration,
+            start_jst,
+            kind,
+            participants,
+        })
+    }
+
+    /// 録画を取引に結び付ける (社外商談だけ)
+    fn link_for(item: &QItem, f: &Fetched, zmap: &HashMap<String, Vec<Cand>>) -> LinkResult {
+        let guest_names: Vec<String> = f
+            .participants
+            .iter()
+            .filter(|(_, e)| e.is_empty())
+            .map(|(n, _)| n.trim().to_string())
+            .collect();
+        link::link_one(
+            &LinkInput {
+                meeting_id: &item.meeting_id,
+                start_jst: &f.start_jst,
+                topic: &f.topic,
+                guest_names,
+            },
+            zmap,
+        )
+    }
+
+    async fn process_item(
+        &self,
+        item: QItem,
+        fetched: Fetch,
+        link: Option<LinkResult>,
+        zmap: &HashMap<String, Vec<Cand>>,
+        roster: &Roster,
+    ) -> Option<Outcome> {
+        let f = match fetched {
+            Ok(f) => f,
+            Err(out) => return out.map(|b| *b),
+        };
+        let link = link.unwrap_or_else(|| Self::link_for(&item, &f, zmap));
+        let Fetched {
+            files,
+            topic,
+            duration,
+            start_jst,
+            kind,
+            participants,
+        } = f;
+        let (vtt, _vtt_state) = self.zoom.transcript(&files).await;
         let vtt_chars = vtt.as_deref().map(note::js_len).unwrap_or(0);
         if kind != "社外商談" {
             self.mark_queue(&item, &format!("skipped:{kind}"), "").await;
@@ -1044,26 +1105,8 @@ impl Ctx {
         let uuid12: String = uuid.chars().take(12).collect();
         let host_email = item.host_email.to_lowercase();
         let mut host_name = roster.name.get(&host_email).cloned().unwrap_or_default();
-        let guest_names: Vec<String> = participants
-            .iter()
-            .filter(|(_, e)| e.is_empty())
-            .map(|(n, _)| n.trim().to_string())
-            .collect();
-        let link = link::link_one(
-            &LinkInput {
-                meeting_id: &item.meeting_id,
-                start_jst: &start_jst,
-                guest_names,
-                host_owner_id: roster
-                    .owner
-                    .get(&host_email)
-                    .map(String::as_str)
-                    .unwrap_or(""),
-            },
-            zmap,
-        );
         dry.link = Some(link.clone());
-        let held: Option<String> = if link.confidence != "高" {
+        let held: Option<String> = if !link.linked() {
             Some(format!("hold:{}", link.confidence))
         } else if !link.pipeline_id.is_empty()
             && !self.cfg.write_pipelines.contains(&link.pipeline_id)
@@ -1660,6 +1703,8 @@ impl Ctx {
                     status: r[7].clone(),
                     attempts: r[8].trim().parse().unwrap_or(0),
                     note_id: r[3].clone(),
+                    deal_id: r[1].clone(),
+                    day: link::day_of(&r[4]).unwrap_or_default(),
                 },
             );
         }
@@ -1771,17 +1816,73 @@ impl Ctx {
         .await;
         let zmap = self.load_zmap().await;
         let n = items.len();
-        futures::stream::iter(items)
+        let (recon, work): (Vec<QItem>, Vec<QItem>) = items
+            .into_iter()
+            .partition(|i| reservations.contains_key(&i.uuid));
+        futures::stream::iter(recon)
             .for_each_concurrent(self.cfg.concurrency, |item| {
-                let zmap = &zmap;
                 let reservations = &reservations;
                 async move {
-                    let uuid = item.uuid.clone();
-                    if let Some(reservation) = reservations.get(&uuid) {
+                    if let Some(reservation) = reservations.get(&item.uuid) {
                         self.reconcile_note(&item, reservation).await;
-                        return;
                     }
-                    let out = self.process_item(item.clone(), zmap, roster, now).await;
+                }
+            })
+            .await;
+        // 結び付けの前に今回の録画の詳細と参加者をまとめて取り、同じ日・同じ取引への重なりを解く
+        let fetched: Vec<(QItem, Fetch)> = futures::stream::iter(work)
+            .map(|item| async move {
+                let f = self.fetch_meta(&item, now).await;
+                (item, f)
+            })
+            .buffered(self.cfg.concurrency.max(1))
+            .collect()
+            .await;
+        let mut links: Vec<Option<(String, LinkResult)>> = fetched
+            .iter()
+            .map(|(item, f)| match f {
+                Ok(f) if f.kind == "社外商談" => Some((
+                    link::day_of(&f.start_jst).unwrap_or_default(),
+                    Self::link_for(item, f, &zmap),
+                )),
+                _ => None,
+            })
+            .collect();
+        {
+            let here: HashSet<&str> = fetched.iter().map(|(i, _)| i.uuid.as_str()).collect();
+            let existing: HashSet<(String, String)> = self
+                .done
+                .lock()
+                .await
+                .iter()
+                .filter(|(u, d)| {
+                    !here.contains(u.as_str())
+                        && !d.deal_id.is_empty()
+                        && !d.day.is_empty()
+                        && !d.status.is_empty()
+                        && !d.status.starts_with("hold:")
+                })
+                .map(|(_, d)| (d.deal_id.clone(), d.day.clone()))
+                .collect();
+            let mut refs: Vec<(String, &mut LinkResult)> = links
+                .iter_mut()
+                .filter_map(|x| x.as_mut().map(|(day, l)| (day.clone(), l)))
+                .collect();
+            link::resolve_same_day(&mut refs, &existing);
+        }
+        let work: Vec<(QItem, Fetch, Option<LinkResult>)> = fetched
+            .into_iter()
+            .zip(links)
+            .map(|((item, f), l)| (item, f, l.map(|(_, l)| l)))
+            .collect();
+        futures::stream::iter(work)
+            .for_each_concurrent(self.cfg.concurrency, |(item, fetched, link)| {
+                let zmap = &zmap;
+                async move {
+                    let uuid = item.uuid.clone();
+                    let out = self
+                        .process_item(item.clone(), fetched, link, zmap, roster)
+                        .await;
                     let Some(out) = out else {
                         // Zoom がまだ処理中など。読むだけのときは発見の周回まで待つ
                         if !self.live() {
