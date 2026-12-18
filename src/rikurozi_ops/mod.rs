@@ -13,6 +13,7 @@ pub mod cs_meetings;
 pub mod cs_steps;
 pub mod db;
 pub mod derive;
+pub mod hubspot_export;
 pub mod ingest;
 pub mod org;
 pub mod readonly;
@@ -39,6 +40,8 @@ mod tests_rl08;
 mod tests_rl09;
 #[cfg(test)]
 mod tests_rl10;
+#[cfg(test)]
+mod tests_rl11;
 #[cfg(test)]
 mod tests_rl12;
 #[cfg(test)]
