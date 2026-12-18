@@ -244,7 +244,7 @@ fn process_line(
     // 既存の版（受理した版）と、参照待ちの版。
     let existing: Option<RawRow> = tx
         .query_row(
-            "SELECT raw_id, status, source_updated_at FROM ops_raw_records
+            "SELECT raw_id, status, source_updated_at, payload_json FROM ops_raw_records
               WHERE source = ?1 AND object_type = ?2 AND external_id = ?3",
             params![envelope.source, envelope.object_type, envelope.external_id],
             |row| {
@@ -252,6 +252,7 @@ fn process_line(
                     raw_id: row.get(0)?,
                     status: row.get(1)?,
                     source_updated_at: row.get(2)?,
+                    payload_json: row.get(3)?,
                 })
             },
         )
@@ -272,11 +273,20 @@ fn process_line(
             .optional()?,
         None => None,
     };
-    // ★ の項目は、受理した版が無いとき（初めての取り込み）だけ必須。
+    // ★ を確かめる版: `applied` の raw が無い記録では、既存の `pending_ref` の raw があれば
+    // その `data` に今の行を重ねた版、無ければ今の行。`applied` の raw がある記録では求めない。
     let has_applied = existing.as_ref().is_some_and(|raw| raw.status == "applied");
+    let has_pending_raw = existing
+        .as_ref()
+        .is_some_and(|raw| raw.status == "pending_ref");
 
-    // --- 値の検査（不正なら rejected。受理した版があるなら何も変えない）---
-    let normalized = match normalize(kind, &envelope.data, !has_applied) {
+    // --- `deal_link` の `external_id` と `data` の食い違い（参照先の確かめより前）---
+    if kind == Kind::DealLink && deal_link_id_mismatch(&envelope.external_id, &envelope.data) {
+        return reject_line(tx, &context, Reject::InvalidValue, existing.as_ref(), now);
+    }
+
+    // --- 行の中の値を確かめる（不正なら rejected。受理した版・参照待ちの版は変えない）---
+    let normalized = match normalize(kind, &envelope.data, !has_applied && !has_pending_raw) {
         Ok(normalized) => normalized,
         Err(reject) => return reject_line(tx, &context, reject, existing.as_ref(), now),
     };
@@ -353,6 +363,63 @@ fn process_line(
         };
     }
 
+    // --- 受理した版が無く、参照待ちの版が raw にある記録に、新しい版が来た（重ねる）---
+    if let Some(raw) = existing.as_ref().filter(|raw| raw.status == "pending_ref") {
+        let merged = merge_payload(&raw.payload_json, &value)?;
+        let merged_text = serde_json::to_string(&merged)?;
+        let merged_data = merged
+            .get("data")
+            .and_then(|data| data.as_object())
+            .cloned()
+            .unwrap_or_default();
+        // ★ は重ねた版で確かめる（参照待ちの完全な版に部分の更新が来ても `missing_required` にしない）。
+        let merged_normalized = match normalize(kind, &merged_data, true) {
+            Ok(normalized) => normalized,
+            Err(reject) => return reject_line(tx, &context, reject, existing.as_ref(), now),
+        };
+        // `source_updated_at` は新しい方にする（新しい版に無ければ前の版のまま）。
+        let merged_updated = updated.or_else(|| raw.source_updated_at.clone());
+
+        return match missing_ref(tx, &envelope.external_id, &merged_normalized)? {
+            None => {
+                save_raw(
+                    tx,
+                    Some(raw.raw_id),
+                    &envelope,
+                    RawVersion {
+                        payload: &merged_text,
+                        updated: merged_updated.as_deref(),
+                        status: "applied",
+                        error_code: None,
+                    },
+                    now,
+                )?;
+                apply_version(tx, raw.raw_id, &envelope.external_id, &merged_normalized)?;
+                delete_pending(tx, raw.raw_id)?;
+                Ok(Outcome::Applied)
+            }
+            Some(code) => {
+                save_raw(
+                    tx,
+                    Some(raw.raw_id),
+                    &envelope,
+                    RawVersion {
+                        payload: &merged_text,
+                        updated: merged_updated.as_deref(),
+                        status: "pending_ref",
+                        error_code: Some(code),
+                    },
+                    now,
+                )?;
+                Ok(Outcome::PendingRaw {
+                    source: envelope.source.clone(),
+                    object_type: envelope.object_type.clone(),
+                    external_id: envelope.external_id.clone(),
+                })
+            }
+        };
+    }
+
     // --- 参照先が無い・そろっている ---
     match missing_ref(tx, &envelope.external_id, &normalized)? {
         None => {
@@ -402,7 +469,11 @@ fn process_line(
     }
 }
 
-/// 不正な行。受理した版が無ければ `rejected` で保存し、あれば何も変えない（どちらでも理由は残す）。
+/// 不正な行。
+///
+/// 既存の raw が無い・`rejected` なら `rejected` で保存する。既存が `applied` か `pending_ref` なら
+/// **raw も core も `ops_raw_pending` も変えない**（不正な版で参照待ちの完全な版を消さない。設計 §3.2）。
+/// どちらでも、理由コードは `ops_ingest_errors` に残す。
 fn reject_line(
     tx: &Transaction,
     context: &LineContext,
@@ -411,8 +482,8 @@ fn reject_line(
     now: &str,
 ) -> Result<Outcome> {
     record_error(tx, context.run_id, context.line_no, reject.code())?;
-    let has_applied = existing.is_some_and(|raw| raw.status == "applied");
-    if !has_applied {
+    let overwrite = existing.is_none_or(|raw| raw.status == "rejected");
+    if overwrite {
         // 入力にあった時刻は残す（`rejected` の raw とは新旧を比べないので、動作は変わらない）。
         // 時刻の形が不正なときは NULL にする（列は 6 桁にそろえた形だけを持つ）。
         let updated = normalized_updated(&context.envelope.updated).ok().flatten();
@@ -432,11 +503,26 @@ fn reject_line(
     Ok(Outcome::Rejected)
 }
 
+/// `deal_link` の `external_id` が `data` から作った `{from_deal_id}:{to_deal_id}:{link_type}` と違うか。
+///
+/// 3 項目がそろっていないときは比べられないので、食い違いとはしない（`missing_required` などは別の検査が見る）。
+/// つながりを外す（消す）入力はこの形のファイルでは扱わない。
+fn deal_link_id_mismatch(external_id: &str, data: &Map<String, Value>) -> bool {
+    let (Some(from), Some(to), Some(link_type)) = (
+        data.get("from_deal_id").and_then(Value::as_str),
+        data.get("to_deal_id").and_then(Value::as_str),
+        data.get("link_type").and_then(Value::as_str),
+    ) else {
+        return false;
+    };
+    external_id != format!("{from}:{to}:{link_type}")
+}
+
 /// 行を読み終えたあと、参照待ちだった行を最後の状態で数え直す。
 ///
-/// - `pending_ref` の raw を置いた行: その記録の最後の状態（`applied` / `pending_ref` / `rejected`）で数える。
-///   同じ回の後の行が同じ記録を `rejected` で上書きしたときは、その版は raw に残っていないので `rejected` にする。
-/// - `ops_raw_pending` に置いた行: 参照待ちの版が消えていれば（反映されたなら）`applied`。
+/// 「最後の状態」で数え直すのは、版が受理した raw・参照待ちの版に入った（重ねた）行だけ。
+/// `rejected`・`stale`・`errors` の行は、その行の結果のまま数える（後の行で記録の状態が変わっても
+/// 数え直さない）。これで、その回の `rejected` と `errors` の合計が `ops_ingest_errors` の行数と同じになる。
 fn finalize_outcomes(conn: &Connection, outcomes: &mut [Outcome]) -> Result<()> {
     for outcome in outcomes.iter_mut() {
         match outcome {
@@ -453,10 +539,8 @@ fn finalize_outcomes(conn: &Connection, outcomes: &mut [Outcome]) -> Result<()> 
                         |row| row.get(0),
                     )
                     .optional()?;
-                match status.as_deref() {
-                    Some("applied") => *outcome = Outcome::Applied,
-                    Some("rejected") => *outcome = Outcome::Rejected,
-                    _ => {}
+                if status.as_deref() == Some("applied") {
+                    *outcome = Outcome::Applied;
                 }
             }
             Outcome::PendingVersion { raw_id } => {
@@ -606,6 +690,7 @@ struct RawRow {
     raw_id: i64,
     status: String,
     source_updated_at: Option<String>,
+    payload_json: String,
 }
 
 struct RawFull {

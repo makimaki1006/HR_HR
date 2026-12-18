@@ -1093,33 +1093,263 @@ fn 重ねた版でnullと書かれた名前はnullになる() {
 }
 
 // ---------------------------------------------------------------------
-// 件数の数え方（同じ回の後の行に上書きされた行）
+// 参照待ちの記録への部分の更新・つながりの ID・件数（仕様書 2026-12-18 追記）
 // ---------------------------------------------------------------------
 
+/// 仕様書の 4 行（(1) 完全な版・(2) 部分の更新・(3) 不正な版・(4) 参照先の会社）。
+const PARTIAL_UPDATE_LINES: [&str; 4] = [
+    "{\"source\":\"hubspot\",\"object_type\":\"deal\",\"external_id\":\"pt-d-1\",\"source_updated_at\":\"2027-01-14T00:00:00Z\",\"data\":{\"name\":\"架空商会_本社\",\"pipeline\":\"default\",\"stage\":\"appointmentscheduled\",\"created_at\":\"2027-01-10T00:00:00Z\",\"company_id\":\"pt-c-1\"}}",
+    "{\"source\":\"hubspot\",\"object_type\":\"deal\",\"external_id\":\"pt-d-1\",\"source_updated_at\":\"2027-01-14T00:00:01Z\",\"data\":{\"owner_id\":\"hs-owner-002\"}}",
+    "{\"source\":\"hubspot\",\"object_type\":\"deal\",\"external_id\":\"pt-d-1\",\"source_updated_at\":\"2027-01-14T00:00:02Z\",\"data\":{\"created_at\":\"2027/01/14\"}}",
+    "{\"source\":\"hubspot\",\"object_type\":\"company\",\"external_id\":\"pt-c-1\",\"data\":{\"name\":\"架空商会\"}}",
+];
+
+const NOW_PARTIAL: &str = "2027-01-14T00:00:00Z";
+
+fn write_lines(dir: &tempfile::TempDir, name: &str, lines: &[&str]) -> PathBuf {
+    let path = dir.path().join(name);
+    let mut text = String::new();
+    for line in lines {
+        text.push_str(line);
+        text.push('\n');
+    }
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+fn ingest_at(path: &Path, file: &Path, now: &str) -> ingest::IngestSummary {
+    let mut conn = db::open(path).unwrap();
+    ingest::ingest_file(&mut conn, file, now).unwrap()
+}
+
 #[test]
-fn 同じ回の後の行にrejectedで上書きされた行はrejectedで数える() {
+fn 参照待ちの記録への部分の更新() {
     let dir = tempfile::tempdir().unwrap();
     let path = sample_db(&dir);
-    let file = dir.path().join("overwrite.jsonl");
-    // 行 1: 会社 ing-c-99 がまだ無いので pending_ref で保存される。
-    // 行 2: 同じ記録の不正な版。受理した版が無いので、仕様どおり rejected で上書きされる。
-    std::fs::write(
-        &file,
-        concat!(
-            "{\"source\":\"hubspot\",\"object_type\":\"deal\",\"external_id\":\"ing-d-9\",\"data\":{\"name\":\"架空商事_支社\",\"pipeline\":\"default\",\"stage\":\"appointmentscheduled\",\"created_at\":\"2027-01-10T00:00:00Z\",\"company_id\":\"ing-c-99\"}}\n",
-            "{\"source\":\"hubspot\",\"object_type\":\"deal\",\"external_id\":\"ing-d-9\",\"data\":{\"name\":\"架空商事_支社\",\"pipeline\":\"default\",\"stage\":\"appointmentscheduled\",\"created_at\":\"2027/01/13\"}}\n",
+    let file = write_lines(&dir, "partial.jsonl", &PARTIAL_UPDATE_LINES);
+    let summary = ingest_at(&path, &file, NOW_PARTIAL);
+
+    assert_eq!(summary.lines_total, 4);
+    assert_eq!(summary.applied, 3);
+    assert_eq!(summary.rejected, 1);
+    assert_eq!(summary.pending_ref, 0);
+    assert_eq!(summary.stale, 0);
+    assert_eq!(summary.errors, 0);
+
+    // `ops_ingest_errors` はこの回 1 行（3, `invalid_time`）で、`rejected + errors` と同じ。
+    assert_eq!(
+        query(
+            &path,
+            &format!(
+                "SELECT line_no, error_code FROM ops_ingest_errors WHERE run_id = {}",
+                summary.run_id
+            )
         ),
-    )
-    .unwrap();
+        to_strings(&[vec!["3", "invalid_time"]])
+    );
+    assert_eq!(
+        count(
+            &path,
+            &format!(
+                "SELECT COUNT(*) FROM ops_ingest_errors WHERE run_id = {}",
+                summary.run_id
+            )
+        ),
+        summary.rejected + summary.errors
+    );
+
+    // 行 1 の stage と行 2 の owner の両方が入る。行 2 は `missing_required` にならない。
+    assert_eq!(
+        query(
+            &path,
+            "SELECT d.hubspot_deal_id, d.name, d.stage, COALESCE(d.owner_member_id, ''),
+                    COALESCE(c.hubspot_company_id, '')
+               FROM ops_deals d LEFT JOIN ops_companies c ON c.company_id = d.company_id
+              WHERE d.hubspot_deal_id = 'pt-d-1'"
+        ),
+        to_strings(&[vec![
+            "pt-d-1",
+            "架空商会_本社",
+            "appointmentscheduled",
+            "m-002",
+            "pt-c-1"
+        ]])
+    );
+    // 行 3（不正な版）で raw は消えていない。
+    assert_eq!(
+        query(
+            &path,
+            "SELECT status, COALESCE(error_code, '') FROM ops_raw_records
+              WHERE source = 'hubspot' AND object_type = 'deal' AND external_id = 'pt-d-1'"
+        ),
+        to_strings(&[vec!["applied", ""]])
+    );
+}
+
+#[test]
+fn 参照待ちの記録への部分の更新_途中で止めた状態() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sample_db(&dir);
+    let file = write_lines(&dir, "partial_head.jsonl", &PARTIAL_UPDATE_LINES[..2]);
+    let summary = ingest_at(&path, &file, NOW_PARTIAL);
+
+    assert_eq!(summary.lines_total, 2);
+    assert_eq!(summary.applied, 0);
+    assert_eq!(summary.pending_ref, 2);
+    assert_eq!(summary.rejected, 0);
+
+    // raw は `pending_ref` のままで、`data` に stage と owner_id の両方がある。
+    assert_eq!(
+        query(
+            &path,
+            "SELECT status, error_code,
+                    json_extract(payload_json, '$.data.stage'),
+                    json_extract(payload_json, '$.data.owner_id')
+               FROM ops_raw_records
+              WHERE source = 'hubspot' AND object_type = 'deal' AND external_id = 'pt-d-1'"
+        ),
+        to_strings(&[vec![
+            "pending_ref",
+            "missing_company",
+            "appointmentscheduled",
+            "hs-owner-002"
+        ]])
+    );
+    // core にはまだ入っていない。
+    assert_eq!(
+        count(
+            &path,
+            "SELECT COUNT(*) FROM ops_deals WHERE hubspot_deal_id = 'pt-d-1'"
+        ),
+        0
+    );
+}
+
+#[test]
+fn 参照待ちの版を次の回で反映したときのfetched_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sample_db(&dir);
+    let head = write_lines(&dir, "partial_head.jsonl", &PARTIAL_UPDATE_LINES[..2]);
+    ingest_at(&path, &head, NOW_PARTIAL);
+
+    // 次の回で参照先（会社）が来る。
+    let rest = write_lines(&dir, "partial_rest.jsonl", &PARTIAL_UPDATE_LINES[3..]);
+    let now = "2027-01-15T00:00:00Z";
+    let summary = ingest_at(&path, &rest, now);
+    assert_eq!(summary.applied, 1);
+
+    // 反映した回の `now` ではなく、その版を最後に保存した回の `now` のまま。
+    assert_eq!(
+        query(
+            &path,
+            "SELECT status, fetched_at FROM ops_raw_records
+              WHERE source = 'hubspot' AND object_type = 'deal' AND external_id = 'pt-d-1'"
+        ),
+        to_strings(&[vec!["applied", NOW_PARTIAL]])
+    );
+}
+
+#[test]
+fn deal_linkのexternal_idとdataの食い違いはrejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sample_db(&dir);
+    // `external_id` は `ing-d-1:ing-d-2:accounting` なのに、`data` は from と to が逆。
+    // 参照先（取引）がまだ無くても、参照先の確かめより前に `rejected` になる。
+    let file = write_lines(
+        &dir,
+        "mismatch.jsonl",
+        &["{\"source\":\"hubspot\",\"object_type\":\"deal_link\",\"external_id\":\"ing-d-1:ing-d-2:accounting\",\"data\":{\"from_deal_id\":\"ing-d-2\",\"to_deal_id\":\"ing-d-1\",\"link_type\":\"accounting\"}}"],
+    );
+    let summary = ingest_at(&path, &file, NOW_PARTIAL);
+
+    assert_eq!(summary.lines_total, 1);
+    assert_eq!(summary.rejected, 1);
+    assert_eq!(summary.pending_ref, 0);
+    assert_eq!(summary.applied, 0);
+    assert_eq!(
+        query(
+            &path,
+            &format!(
+                "SELECT line_no, error_code FROM ops_ingest_errors WHERE run_id = {}",
+                summary.run_id
+            )
+        ),
+        to_strings(&[vec!["1", "invalid_value"]])
+    );
+    // つながりは足されていない（RL01 のサンプル分の 1 行だけが残る）。
+    assert_eq!(
+        count(
+            &path,
+            "SELECT COUNT(*) FROM ops_deal_links l
+               JOIN ops_deals f ON f.deal_id = l.from_deal_id
+               JOIN ops_deals t ON t.deal_id = l.to_deal_id
+              WHERE f.hubspot_deal_id LIKE 'ing-%' OR t.hubspot_deal_id LIKE 'ing-%'"
+        ),
+        0
+    );
+}
+
+#[test]
+fn rejectedとerrorsの合計はops_ingest_errorsの行数と同じ() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sample_db(&dir);
+    for name in ["batch1.jsonl", "batch2.jsonl", "batch3.jsonl"] {
+        let summary = ingest_into(&path, &fixture(name));
+        assert_eq!(
+            count(
+                &path,
+                &format!(
+                    "SELECT COUNT(*) FROM ops_ingest_errors WHERE run_id = {}",
+                    summary.run_id
+                )
+            ),
+            summary.rejected + summary.errors,
+            "{name}"
+        );
+    }
+    // batch1: 2 + 3 = 5 行、batch2: 1 行、batch3: 1 行。
+    assert_eq!(
+        query(
+            &path,
+            "SELECT run_id, COUNT(*) FROM ops_ingest_errors GROUP BY run_id ORDER BY run_id"
+        ),
+        to_strings(&[vec!["1", "5"], vec!["2", "1"], vec!["3", "1"]])
+    );
+}
+
+#[test]
+fn 同じ回の後の行が不正でも参照待ちの版は消えない() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sample_db(&dir);
+    // 行 1: 会社 ing-c-99 がまだ無いので pending_ref で保存される。
+    // 行 2: 同じ記録の不正な版。受理した版が無くても、参照待ちの版は上書きしない。
+    let file = write_lines(
+        &dir,
+        "overwrite.jsonl",
+        &[
+            "{\"source\":\"hubspot\",\"object_type\":\"deal\",\"external_id\":\"ing-d-9\",\"data\":{\"name\":\"架空商事_支社\",\"pipeline\":\"default\",\"stage\":\"appointmentscheduled\",\"created_at\":\"2027-01-10T00:00:00Z\",\"company_id\":\"ing-c-99\"}}",
+            "{\"source\":\"hubspot\",\"object_type\":\"deal\",\"external_id\":\"ing-d-9\",\"data\":{\"name\":\"架空商事_支社\",\"pipeline\":\"default\",\"stage\":\"appointmentscheduled\",\"created_at\":\"2027/01/13\"}}",
+        ],
+    );
     let summary = ingest_into(&path, &file);
 
-    // 行 1 の版は raw に残っていないので、参照待ちの数には入れない（最後の状態で数える）。
+    // 行 1 は参照待ちのまま（後の行の結果で数え直さない）。行 2 は rejected。
     assert_eq!(summary.lines_total, 2);
-    assert_eq!(summary.pending_ref, 0);
-    assert_eq!(summary.rejected, 2);
+    assert_eq!(summary.pending_ref, 1);
+    assert_eq!(summary.rejected, 1);
     assert_eq!(summary.applied, 0);
     assert_eq!(summary.stale, 0);
     assert_eq!(summary.errors, 0);
+    assert_eq!(
+        count(
+            &path,
+            &format!(
+                "SELECT COUNT(*) FROM ops_ingest_errors WHERE run_id = {}",
+                summary.run_id
+            )
+        ),
+        summary.rejected + summary.errors
+    );
 
     // 理由コードは、不正な行（行 2）だけ。
     assert_eq!(
@@ -1132,13 +1362,19 @@ fn 同じ回の後の行にrejectedで上書きされた行はrejectedで数え�
         ),
         to_strings(&[vec!["2", "invalid_time"]])
     );
+    // 参照待ちの完全な版は残っている。
     assert_eq!(
         query(
             &path,
-            "SELECT status, error_code FROM ops_raw_records
+            "SELECT status, error_code, json_extract(payload_json, '$.data.created_at')
+               FROM ops_raw_records
               WHERE source = 'hubspot' AND object_type = 'deal' AND external_id = 'ing-d-9'"
         ),
-        to_strings(&[vec!["rejected", "invalid_time"]])
+        to_strings(&[vec![
+            "pending_ref",
+            "missing_company",
+            "2027-01-10T00:00:00Z"
+        ]])
     );
     // core には何も入っていない。
     assert_eq!(
