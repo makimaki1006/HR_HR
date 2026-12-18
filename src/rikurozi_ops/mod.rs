@@ -18,6 +18,7 @@ pub mod org;
 pub mod readonly;
 pub mod report;
 pub mod stage_map;
+pub mod summary_export;
 pub mod time;
 pub mod zoom_export;
 
