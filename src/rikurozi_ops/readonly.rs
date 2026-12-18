@@ -102,6 +102,9 @@ pub(super) fn open_readonly(path: &Path) -> Result<Connection> {
 /// - `funnel.rule_version` は 1 以上の整数（先頭 0 なし）でなければエラー。
 /// - `funnel.fs_exclude_contract_prefix` は行が要る（値は空でもよい。空なら外さない。RL16）。
 /// - `list_batch.outcome_days` は行が要り、0 以上の整数でなければならない（RL02）。
+/// - `metrics.calls_fallback_source` は行が要る（値は空でもよい。空なら補わない。RL18）。
+/// - `funnel.bulk_contact_min_per_minute`・`list_batch.max_deals` は行が要り、
+///   0 以上の整数でなければならない（RL18）。
 ///
 /// ビューも同じ条件を見ており、設定が壊れているとビューを読んだ時点でエラーになる
 /// （`0001_init.sql`・`0012_ingest_gap_fixes.sql`・`0002_fs_progress.sql` の `settings_guard`）。
@@ -150,11 +153,45 @@ pub fn check_settings(path: &Path) -> Result<()> {
             anyhow!("ops_settings を読めません（init-db をしていない DB かもしれません）")
         })?;
     match outcome_days {
-        Some(v) if is_non_negative_integer(&v) => Ok(()),
+        Some(v) if is_non_negative_integer(&v) => {}
         _ => bail!(
             "設定 list_batch.outcome_days が無い、または形が違います（0 以上の整数で指定してください）"
         ),
     }
+
+    // RL18: 発信数の補い。行が要るだけ（値は空でもよい。空なら補わない）。
+    let has_fallback: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM ops_settings WHERE key = 'metrics.calls_fallback_source')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| {
+            anyhow!("ops_settings を読めません（init-db をしていない DB かもしれません）")
+        })?;
+    if !has_fallback {
+        bail!("設定 metrics.calls_fallback_source がありません（migrate をしてください）");
+    }
+
+    // RL18: 一斉の接触と一斉の付け替え。行が要り、0 以上の整数（形は RL17 の `list_batch.outcome_days` と同じ）。
+    for key in ["funnel.bulk_contact_min_per_minute", "list_batch.max_deals"] {
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT value FROM ops_settings WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| {
+                anyhow!("ops_settings を読めません（init-db をしていない DB かもしれません）")
+            })?;
+        match value {
+            Some(v) if is_non_negative_integer(&v) => {}
+            _ => bail!("設定 {key} が無い、または形が違います（0 以上の整数で指定してください）"),
+        }
+    }
+
+    Ok(())
 }
 
 /// `funnel.rule_version` の形（1 以上の整数。先頭 0 なし）か。ビュー（SQL）の条件と同じ。

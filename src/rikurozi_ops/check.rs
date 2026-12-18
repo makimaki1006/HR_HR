@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::db;
+use super::derive;
 
 /// ステージの一覧の見出し（`data-request.md` 3.2）。
 const STAGES_HEADER: [&str; 3] = ["pipeline", "stage", "label"];
@@ -31,6 +32,8 @@ const SUMMARY_FILE: &str = "summary.csv";
 const MEMBER_DAY_CALLS_FILE: &str = "member_day_calls.csv";
 const UNMAPPED_IDS_FILE: &str = "unmapped_ids.csv";
 const UNKNOWN_STAGES_FILE: &str = "unknown_stages.csv";
+const BULK_CONTACT_MINUTES_FILE: &str = "bulk_contact_minutes.csv";
+const SKIPPED_BATCHES_FILE: &str = "skipped_batches.csv";
 
 /// 点検の条件。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +93,10 @@ pub struct CheckSummary {
     pub raw_pending: i64,
     /// 期間の各日のうち、暦（`ops_calendar_days`）に行が無い日の数。
     pub calendar_days_missing: i64,
+    /// 期間の中の業務日（日本時間）に当たる、一斉の更新として外れる `bpo_51` の記録の数（RL18）。
+    pub bulk_contact_marks: i64,
+    /// `ops_list_batch_skips` の行のうち `day` が期間の中のものの数（RL18）。
+    pub list_batch_skips: i64,
 }
 
 impl CheckSummary {
@@ -136,6 +143,8 @@ impl CheckSummary {
                 "calendar_days_missing",
                 self.calendar_days_missing.to_string(),
             ),
+            ("bulk_contact_marks", self.bulk_contact_marks.to_string()),
+            ("list_batch_skips", self.list_batch_skips.to_string()),
         ]
     }
 
@@ -194,6 +203,8 @@ pub fn run_check(conn: &Connection, opts: &CheckOptions, out_dir: &Path) -> Resu
     )?;
     let raw_pending = count(conn, "SELECT COUNT(*) FROM ops_raw_pending")?;
     let calendar_days_missing = count_missing_calendar_days(conn, from, to)?;
+    let bulk_minutes = load_bulk_contact_minutes(conn, &opts.from, &opts.to)?;
+    let skipped_batches = load_skipped_batches(conn, &opts.from, &opts.to)?;
 
     let stage_rows: i64 = stage_groups.iter().map(|group| group.rows).sum();
     let unknown: Vec<&StageGroup> = stage_groups
@@ -237,6 +248,8 @@ pub fn run_check(conn: &Connection, opts: &CheckOptions, out_dir: &Path) -> Resu
         raw_rejected,
         raw_pending,
         calendar_days_missing,
+        bulk_contact_marks: bulk_minutes.iter().map(|minute| minute.marks).sum(),
+        list_batch_skips: skipped_batches.len() as i64,
     };
 
     // 3. 出力（全部の計算が終わってから書く）。
@@ -245,6 +258,8 @@ pub fn run_check(conn: &Connection, opts: &CheckOptions, out_dir: &Path) -> Resu
         member_day_calls: member_day_calls_csv(&member_days),
         unmapped_ids: unmapped_ids_csv(&unmapped_ids),
         unknown_stages: known_stages.as_ref().map(|_| unknown_stages_csv(&unknown)),
+        bulk_contact_minutes: bulk_contact_minutes_csv(&bulk_minutes),
+        skipped_batches: skipped_batches_csv(&skipped_batches),
     };
     write_outputs(out_dir, &outputs)?;
 
@@ -479,6 +494,33 @@ fn unknown_stages_csv(rows: &[&StageGroup]) -> Vec<u8> {
     )
 }
 
+fn bulk_contact_minutes_csv(rows: &[BulkMinute]) -> Vec<u8> {
+    let records: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| vec![row.minute_utc.clone(), row.marks.to_string()])
+        .collect();
+    to_csv(&["minute_utc", "marks"], &records)
+}
+
+fn skipped_batches_csv(rows: &[SkippedBatch]) -> Vec<u8> {
+    let records: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| {
+            vec![
+                row.day.clone(),
+                row.member_id.clone(),
+                row.list_key.clone(),
+                row.deals.to_string(),
+                row.reason.clone(),
+            ]
+        })
+        .collect();
+    to_csv(
+        &["day", "member_id", "list_key", "deals", "reason"],
+        &records,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // DB からの読み込み（読むだけ）
 // ---------------------------------------------------------------------------
@@ -514,6 +556,25 @@ struct StageGroup {
     rows: i64,
     first_entered_date: String,
     last_entered_date: String,
+}
+
+/// `bulk_contact_minutes.csv` の 1 行（RL18）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BulkMinute {
+    /// 一斉の更新とみなした 1 分（UTC の `YYYY-MM-DDTHH:MM`）。
+    minute_utc: String,
+    /// その 1 分のうち、期間の中の業務日に当たる記録の数。
+    marks: i64,
+}
+
+/// `skipped_batches.csv` の 1 行（RL18）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SkippedBatch {
+    day: String,
+    member_id: String,
+    list_key: String,
+    deals: i64,
+    reason: String,
 }
 
 /// 外向きの通話の件数（`source` ごと）。
@@ -764,6 +825,82 @@ fn is_excluded(conn: &Connection, source: &str, external_id: &str) -> Result<boo
     .map_err(db_error)
 }
 
+/// 一斉の更新として外れる `bpo_51` の記録を、1 分ごとに数える（RL18）。
+///
+/// - 外すかどうかの判定は、期間に関係なく 1 分の記録の件数で行う（`derive-events` と同じ）。
+///   期間の中かどうかで絞るのは数の側（業務日が期間の中の記録だけを数える）。
+/// - 設定 `funnel.bulk_contact_min_per_minute` が無い・0 以上の整数でないときはエラー
+///   （黙って 0 件にしない）。`0` なら外さないので 0 行。
+fn load_bulk_contact_minutes(conn: &Connection, from: &str, to: &str) -> Result<Vec<BulkMinute>> {
+    let min = derive::bulk_contact_min_per_minute_setting(conn)?;
+    if min <= 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT substr(changed_at, 1, 16) AS minute_utc, COUNT(*)
+               FROM ops_deal_property_history
+              WHERE name = 'bpo_51' AND value = 'true'
+                AND substr(changed_at, 1, 16) IN (
+                  SELECT substr(changed_at, 1, 16)
+                    FROM ops_deal_property_history
+                   WHERE name = 'bpo_51' AND value = 'true'
+                   GROUP BY substr(changed_at, 1, 16)
+                  HAVING COUNT(*) >= ?1
+                )
+                AND date(changed_at, '+9 hours') >= ?2
+                AND date(changed_at, '+9 hours') <= ?3
+              GROUP BY minute_utc
+              ORDER BY minute_utc",
+        )
+        .map_err(db_error)?;
+    let rows = stmt
+        .query_map(params![min, from, to], |row| {
+            Ok(BulkMinute {
+                minute_utc: row.get(0)?,
+                marks: row.get(1)?,
+            })
+        })
+        .map_err(db_error)?;
+
+    let mut minutes = Vec::new();
+    for row in rows {
+        minutes.push(row.map_err(db_error)?);
+    }
+    Ok(minutes)
+}
+
+/// 期間の中の `ops_list_batch_skips` の行（`day`・`member_id`・`list_key` の順）。
+fn load_skipped_batches(conn: &Connection, from: &str, to: &str) -> Result<Vec<SkippedBatch>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT day, member_id, list_key, deals, reason
+               FROM ops_list_batch_skips
+              WHERE day >= ?1
+                AND day <= ?2
+              ORDER BY day, member_id, list_key",
+        )
+        .map_err(db_error)?;
+    let rows = stmt
+        .query_map(params![from, to], |row| {
+            Ok(SkippedBatch {
+                day: row.get(0)?,
+                member_id: row.get(1)?,
+                list_key: row.get(2)?,
+                deals: row.get(3)?,
+                reason: row.get(4)?,
+            })
+        })
+        .map_err(db_error)?;
+
+    let mut batches = Vec::new();
+    for row in rows {
+        batches.push(row.map_err(db_error)?);
+    }
+    Ok(batches)
+}
+
 /// 期間の各日のうち、暦に行が無い日の数。
 fn count_missing_calendar_days(conn: &Connection, from: NaiveDate, to: NaiveDate) -> Result<i64> {
     let from_text = from.format("%Y-%m-%d").to_string();
@@ -805,6 +942,8 @@ struct Outputs {
     member_day_calls: Vec<u8>,
     unmapped_ids: Vec<u8>,
     unknown_stages: Option<Vec<u8>>,
+    bulk_contact_minutes: Vec<u8>,
+    skipped_batches: Vec<u8>,
 }
 
 /// `out_dir` を作って、CSV を書く。途中で失敗したら、書いたファイルを消してエラーを返す。
@@ -816,6 +955,8 @@ fn write_outputs(out_dir: &Path, outputs: &Outputs) -> Result<()> {
         (SUMMARY_FILE, &outputs.summary),
         (MEMBER_DAY_CALLS_FILE, &outputs.member_day_calls),
         (UNMAPPED_IDS_FILE, &outputs.unmapped_ids),
+        (BULK_CONTACT_MINUTES_FILE, &outputs.bulk_contact_minutes),
+        (SKIPPED_BATCHES_FILE, &outputs.skipped_batches),
     ];
     if let Some(bytes) = &outputs.unknown_stages {
         files.push((UNKNOWN_STAGES_FILE, bytes));

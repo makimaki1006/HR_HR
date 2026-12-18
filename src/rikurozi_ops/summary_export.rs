@@ -11,7 +11,7 @@
 use anyhow::{anyhow, bail, Result};
 use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -30,8 +30,14 @@ pub struct SummaryExport {
     pub cs_received: usize,
 }
 
-/// 書くファイルの名前。途中で失敗したときに、この 3 つを消す。
-const FILE_NAMES: [&str; 3] = ["progress.csv", "batches.csv", "cs.csv"];
+/// 書くファイルの名前。途中で失敗したときに、この 5 つを消す。
+const FILE_NAMES: [&str; 5] = [
+    "progress.csv",
+    "batches.csv",
+    "cs.csv",
+    "metrics.csv",
+    "calls_source.csv",
+];
 
 /// 表計算で文字化けしないよう、ファイルの先頭に付ける BOM。
 const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
@@ -40,6 +46,11 @@ const PROGRESS_HEADER: &str = "scope_type,scope_id,metric,metric_label,actual,ta
 const BATCHES_HEADER: &str = "batch_id,distributed_on,closes_on,deals_total,deals_called,deals_contact_only,appointments,meetings_held,won";
 const CS_HEADER: &str =
     "received,assigned,unmapped,unassigned,first_assigned,avg_days_to_first_assign";
+const METRICS_HEADER: &str = "metric,label,source,fallback_source,note";
+const CALLS_SOURCE_HEADER: &str = "scope_type,scope_id,calls,calls_from_zoom,calls_from_fallback";
+
+/// 設定 `metrics.calls_fallback_source` のキー（RL18）。
+const KEY_CALLS_FALLBACK_SOURCE: &str = "metrics.calls_fallback_source";
 
 /// 予実の 3 つの範囲（`scope_type` の並びの順）。ビューの名前と、範囲の ID の列。
 ///
@@ -113,6 +124,28 @@ struct CsSummary {
     avg_days_to_first_assign: Option<String>,
 }
 
+/// `metrics.csv` の 1 行（RL18）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MetricRow {
+    metric: String,
+    label: String,
+    source: String,
+    /// `calls` の行だけ設定 `metrics.calls_fallback_source` の値。ほかは空。
+    fallback_source: String,
+    note: String,
+}
+
+/// `calls_source.csv` の 1 行（RL18）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CallsSourceRow {
+    scope_type: String,
+    /// 決まらないときは NULL（CSV では空。並びでは先頭）。
+    scope_id: Option<String>,
+    calls: i64,
+    calls_from_zoom: i64,
+    calls_from_fallback: i64,
+}
+
 /// 月の予実・配布の回・CS の割り振りを、`out_dir` に 3 つの CSV として書き出す。
 ///
 /// - `month` は `YYYY-MM`、`as_of` は `YYYY-MM-DD`。`as_of` が `month` の中でなければエラー。
@@ -155,10 +188,19 @@ pub fn export_summary(
     let month_first = month_day.format("%Y-%m-%d").to_string();
     let batches = read_batches(conn, &as_of, &month_first)?;
     let cs_summary = read_cs(conn, &as_of, &month)?;
+    let metrics = read_metrics(conn, &month)?;
+    let calls_source = read_calls_source(conn, &month, &as_of)?;
 
     // 書く。途中で失敗したら、書きかけのファイルを消す（自分で作ったディレクトリも消す）。
     let created_dir = !out_dir.exists();
-    if let Err(e) = write_all(out_dir, &progress, &batches, &cs_summary) {
+    if let Err(e) = write_all(
+        out_dir,
+        &progress,
+        &batches,
+        &cs_summary,
+        &metrics,
+        &calls_source,
+    ) {
         for name in FILE_NAMES {
             let _ = fs::remove_file(out_dir.join(name));
         }
@@ -335,6 +377,30 @@ fn cs_line(row: &CsSummary) -> String {
         &unassigned,
         &first_assigned,
         average,
+    ])
+}
+
+fn metric_line(row: &MetricRow) -> String {
+    csv_line(&[
+        &row.metric,
+        &row.label,
+        &row.source,
+        &row.fallback_source,
+        &row.note,
+    ])
+}
+
+fn calls_source_line(row: &CallsSourceRow) -> String {
+    let scope_id = row.scope_id.as_deref().unwrap_or("");
+    let calls = row.calls.to_string();
+    let from_zoom = row.calls_from_zoom.to_string();
+    let from_fallback = row.calls_from_fallback.to_string();
+    csv_line(&[
+        &row.scope_type,
+        scope_id,
+        &calls,
+        &from_zoom,
+        &from_fallback,
     ])
 }
 
@@ -585,16 +651,172 @@ fn read_cs(conn: &Connection, as_of: &str, month: &str) -> Result<CsSummary> {
     })
 }
 
+/// 指標ごとの数え方（`metrics.csv`）。9 指標を `METRIC_ORDER` の順に 1 行ずつ。
+///
+/// - `source` と `note` は `month` に有効な版の値（`note` が NULL なら空）。
+/// - `fallback_source` は `calls` の行だけ設定 `metrics.calls_fallback_source` の値。
+fn read_metrics(conn: &Connection, month: &str) -> Result<Vec<MetricRow>> {
+    let labels = metric_labels(conn)?;
+    let fallback_source: String = conn
+        .query_row(
+            "SELECT value FROM ops_settings WHERE key = ?1",
+            params![KEY_CALLS_FALLBACK_SOURCE],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| anyhow!("設定を読めません（{}）", sqlite_reason(&e)))?
+        .ok_or_else(|| anyhow!("設定 {KEY_CALLS_FALLBACK_SOURCE} がありません"))?;
+
+    let mut rows = Vec::with_capacity(METRIC_ORDER.len());
+    for metric in METRIC_ORDER {
+        let label = labels
+            .get(metric)
+            .cloned()
+            .ok_or_else(|| anyhow!("指標の名前が ops_metrics にありません（metric = {metric}）"))?;
+        let definition: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT source, note FROM ops_metric_definitions
+                  WHERE metric = ?1
+                    AND valid_from_month <= ?2
+                    AND (valid_to_month IS NULL OR ?2 < valid_to_month)",
+                params![metric, month],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| anyhow!("指標の定義を読めません（{}）", sqlite_reason(&e)))?;
+        let Some((source, note)) = definition else {
+            bail!("指標の定義が {month} に有効な版がありません（metric = {metric}）");
+        };
+        rows.push(MetricRow {
+            metric: metric.to_string(),
+            label,
+            source,
+            fallback_source: if metric == "calls" {
+                fallback_source.clone()
+            } else {
+                String::new()
+            },
+            note: note.unwrap_or_default(),
+        });
+    }
+    Ok(rows)
+}
+
+/// 発信数の元の内訳（`calls_source.csv`）。
+///
+/// `month` の 1 日から `as_of` までの `ops_v_member_daily_calls_source` を合計する。
+/// - `calls_from_zoom` = `calls_source = 'zoom'` の行の `calls`、
+///   `calls_from_fallback` = `'fallback'` の行の `calls`、`calls` = その和。
+/// - unit はその日の所属（`ops_v_member_daily_metrics` の `unit_id` と同じ決め方）、
+///   department は RL02 の `ops_v_department_monthly_progress` と同じ決め方
+///   （unit の `department`、所属が無ければメンバーの `department`）。
+/// - 所属の無い人は member と department の行だけに入る。
+/// - 並びは `progress.csv` と同じ（`scope_type` → `scope_id`）。
+fn read_calls_source(conn: &Connection, month: &str, as_of: &str) -> Result<Vec<CallsSourceRow>> {
+    let from = format!("{month}-01");
+
+    let mut stmt = conn
+        .prepare(
+            "WITH daily AS (
+               SELECT
+                 d.day AS day,
+                 d.member_id AS member_id,
+                 d.calls AS calls,
+                 d.calls_source AS calls_source,
+                 (
+                   SELECT m.unit_id
+                   FROM ops_unit_memberships m
+                   WHERE m.member_id = d.member_id
+                     AND m.valid_from <= d.day
+                     AND (m.valid_to IS NULL OR d.day < m.valid_to)
+                   ORDER BY m.valid_from DESC
+                   LIMIT 1
+                 ) AS unit_id
+               FROM ops_v_member_daily_calls_source d
+               WHERE d.day >= ?1
+                 AND d.day <= ?2
+             )
+             SELECT
+               daily.member_id,
+               daily.unit_id,
+               COALESCE(u.department, mb.department),
+               COALESCE(SUM(daily.calls), 0),
+               COALESCE(SUM(CASE WHEN daily.calls_source = 'zoom' THEN daily.calls END), 0),
+               COALESCE(SUM(CASE WHEN daily.calls_source = 'fallback' THEN daily.calls END), 0)
+             FROM daily
+             LEFT JOIN ops_units u ON u.unit_id = daily.unit_id
+             LEFT JOIN ops_members mb ON mb.member_id = daily.member_id
+             GROUP BY daily.member_id, daily.unit_id, COALESCE(u.department, mb.department)",
+        )
+        .map_err(|e| anyhow!("発信数の内訳を読めません（{}）", sqlite_reason(&e)))?;
+    let found = stmt
+        .query_map(params![from, as_of], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })
+        .map_err(|e| anyhow!("発信数の内訳を読めません（{}）", sqlite_reason(&e)))?;
+
+    // (scope_type, scope_id) → (calls, zoom, fallback)。
+    let mut totals: BTreeMap<(&'static str, Option<String>), (i64, i64, i64)> = BTreeMap::new();
+    for row in found {
+        let (member_id, unit_id, department, calls, from_zoom, from_fallback) =
+            row.map_err(|e| anyhow!("発信数の内訳を読めません（{}）", sqlite_reason(&e)))?;
+        let mut add = |scope_type: &'static str, scope_id: Option<String>| {
+            let entry = totals.entry((scope_type, scope_id)).or_insert((0, 0, 0));
+            entry.0 += calls;
+            entry.1 += from_zoom;
+            entry.2 += from_fallback;
+        };
+        add("member", member_id);
+        if unit_id.is_some() {
+            add("unit", unit_id);
+        }
+        add("department", department);
+    }
+
+    let mut rows: Vec<CallsSourceRow> = totals
+        .into_iter()
+        .map(
+            |((scope_type, scope_id), (calls, from_zoom, from_fallback))| CallsSourceRow {
+                scope_type: scope_type.to_string(),
+                scope_id,
+                calls,
+                calls_from_zoom: from_zoom,
+                calls_from_fallback: from_fallback,
+            },
+        )
+        .collect();
+    rows.sort_by(|a, b| {
+        scope_rank(&a.scope_type)
+            .cmp(&scope_rank(&b.scope_type))
+            .then_with(|| {
+                a.scope_id
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(b.scope_id.as_deref().unwrap_or(""))
+            })
+    });
+    Ok(rows)
+}
+
 // ---------------------------------------------------------------------------
 // ファイルを書く
 // ---------------------------------------------------------------------------
 
-/// 3 つのファイルを書く（見出し → 行の順。行の区切りは `\n`）。
+/// 5 つのファイルを書く（見出し → 行の順。行の区切りは `\n`）。
 fn write_all(
     out_dir: &Path,
     progress: &[ProgressRow],
     batches: &[BatchRow],
     cs_summary: &CsSummary,
+    metrics: &[MetricRow],
+    calls_source: &[CallsSourceRow],
 ) -> Result<()> {
     fs::create_dir_all(out_dir).map_err(|_| anyhow!("出力先を作成できません"))?;
 
@@ -609,7 +831,17 @@ fn write_all(
     write_csv(&out_dir.join(FILE_NAMES[1]), BATCHES_HEADER, &batch_lines)?;
 
     let cs_lines = vec![cs_line(cs_summary)];
-    write_csv(&out_dir.join(FILE_NAMES[2]), CS_HEADER, &cs_lines)
+    write_csv(&out_dir.join(FILE_NAMES[2]), CS_HEADER, &cs_lines)?;
+
+    let metric_lines: Vec<String> = metrics.iter().map(metric_line).collect();
+    write_csv(&out_dir.join(FILE_NAMES[3]), METRICS_HEADER, &metric_lines)?;
+
+    let calls_source_lines: Vec<String> = calls_source.iter().map(calls_source_line).collect();
+    write_csv(
+        &out_dir.join(FILE_NAMES[4]),
+        CALLS_SOURCE_HEADER,
+        &calls_source_lines,
+    )
 }
 
 /// BOM + 見出し + 行を 1 つのファイルに書く。エラーにパス（入力）は出さない。
