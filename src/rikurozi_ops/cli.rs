@@ -6,7 +6,7 @@ use anyhow::Result;
 use std::io::Write;
 use std::path::PathBuf;
 
-use super::{call_match, db, derive, ingest, readonly, time};
+use super::{batches, call_match, db, derive, ingest, readonly, time};
 
 /// `--db` を省略したときの DB の場所。
 const DEFAULT_DB_PATH: &str = "data/rikurozi_ops/mock.db";
@@ -22,6 +22,7 @@ const USAGE: &str = "\
   reprocess [--db PATH]    参照待ちの版を反映し直す
   derive-events [--db PATH] [--rule-version N]  ステージの記録から出来事を作る
   match-calls [--db PATH]  Zoom Phone の架電と HubSpot の通話を照合する
+  detect-batches [--db PATH]  取引担当の付け替えの履歴から配布の回を作る
 --db を省略したときは環境変数 RIKUROZI_OPS_DB_PATH、無ければ data/rikurozi_ops/mock.db";
 
 /// サブコマンド以降（プログラム名を含まない）を受け取り、終了コードを返す。
@@ -37,6 +38,7 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "reprocess" => reprocess(&args[1..], now, out, err),
         "derive-events" => derive_events(&args[1..], now, out, err),
         "match-calls" => match_calls(&args[1..], now, out, err),
+        "detect-batches" => detect_batches(&args[1..], now, out, err),
         _ => {
             // 入力されたサブコマンド名（入力の本文）は出さない。
             let _ = writeln!(err, "知らないサブコマンドです");
@@ -273,6 +275,42 @@ fn match_calls(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Wr
                 out,
                 "matched={} ambiguous={}",
                 summary.matched, summary.ambiguous
+            );
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `detect-batches [--db PATH]`: 取引担当の付け替えの履歴から配布の回を作る。
+///
+/// ほかの書き込むサブコマンドと同じく、開いたあと `migrate` を当ててから流す。
+fn detect_batches(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some((db_arg, positional)) = parse_args(args) else {
+        return usage(err);
+    };
+    if !positional.is_empty() {
+        return usage(err);
+    }
+    let path = db_path(db_arg);
+
+    let result = (|| -> Result<batches::DetectSummary> {
+        // ファイルを開く前に時刻の形を検査する（形が違えば、空の DB ファイルも親ディレクトリも残さない）。
+        time::parse_utc(now)?;
+        let mut conn = db::open(&path)?;
+        db::migrate(&mut conn, now)?;
+        batches::detect_batches(&mut conn)
+    })();
+
+    match result {
+        Ok(summary) => {
+            let _ = writeln!(
+                out,
+                "created={} skipped_groups={}",
+                summary.created, summary.skipped_groups
             );
             0
         }

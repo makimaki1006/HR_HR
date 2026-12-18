@@ -3,6 +3,7 @@
 //! 設計: `docs/architecture/rikurozi-ops-data-foundation.md`、決まり: ADR-041。
 //! アプリ（`src/main.rs`・ルーター）にはつながない。DB は手元の SQLite。
 
+pub mod batches;
 pub mod call_match;
 pub mod cli;
 pub mod db;
@@ -17,3 +18,5 @@ mod tests_rl01;
 mod tests_rl03;
 #[cfg(test)]
 mod tests_rl04;
+#[cfg(test)]
+mod tests_rl08;
