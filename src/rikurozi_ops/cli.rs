@@ -23,6 +23,7 @@ const USAGE: &str = "\
   ingest [--db PATH] --file PATH  JSONL ファイルを raw → core に取り込む
   reprocess [--db PATH]    参照待ちの版を反映し直す
   derive-events [--db PATH] [--rule-version N]  ステージの記録から出来事を作る
+  stage-map-version [--db PATH] --base N --new M --file CSV [--activate]  決まりの表の新しい版を作る
   match-calls [--db PATH]  Zoom Phone の架電と HubSpot の通話を照合する
   detect-batches [--db PATH]  取引担当の付け替えの履歴から配布の回を作る
   cs-sync [--db PATH]      成約の出来事から CS の案件を作る
@@ -52,6 +53,7 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "ingest" => ingest(&args[1..], now, out, err),
         "reprocess" => reprocess(&args[1..], now, out, err),
         "derive-events" => derive_events(&args[1..], now, out, err),
+        "stage-map-version" => stage_map_version(&args[1..], now, out, err),
         "match-calls" => match_calls(&args[1..], now, out, err),
         "detect-batches" => detect_batches(&args[1..], now, out, err),
         "cs-sync" => cs_sync(&args[1..], now, out, err),
@@ -1100,4 +1102,86 @@ fn db_path(explicit: Option<String>) -> PathBuf {
 fn usage(err: &mut dyn Write) -> i32 {
     let _ = writeln!(err, "{USAGE}");
     2
+}
+
+/// `stage-map-version [--db PATH] --base N --new M --file CSV [--activate]`:
+/// 決まりの表の新しい版を作る（`base` の版を写して、CSV の行を足す）。
+///
+/// ほかの書き込むサブコマンドと同じく、開いたあと `migrate` を当ててから流す。
+/// 出力は `copied=件数 added=件数 activated=0|1`。出来事を作り直すのは別に
+/// `derive-events --rule-version N` を流す。エラーは終了コード 1。
+fn stage_map_version(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some((db_arg, base, new, file, activate)) = parse_stage_map_args(args) else {
+        return usage(err);
+    };
+    let path = db_path(db_arg);
+
+    let result = (|| -> Result<super::stage_map::StageMapSummary> {
+        // ファイルを開く前に時刻の形を検査する（形が違えば、空の DB ファイルも親ディレクトリも残さない）。
+        time::parse_utc(now)?;
+        let mut conn = db::open(&path)?;
+        db::migrate(&mut conn, now)?;
+        super::stage_map::new_rule_version(
+            &mut conn,
+            base,
+            new,
+            std::path::Path::new(&file),
+            activate,
+        )
+    })();
+
+    match result {
+        Ok(summary) => {
+            let _ = writeln!(
+                out,
+                "copied={} added={} activated={}",
+                summary.copied,
+                summary.added,
+                i32::from(summary.activated)
+            );
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `--db PATH` と `--base N --new M --file CSV [--activate]` を読む。
+///
+/// 3 つの値のどれかが無い・整数の形が違う・値が無い・位置引数があるときは `None`。
+fn parse_stage_map_args(args: &[String]) -> Option<(Option<String>, i64, i64, String, bool)> {
+    let mut db = None;
+    let mut base = None;
+    let mut new = None;
+    let mut file = None;
+    let mut activate = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--db" => {
+                db = Some(args.get(i + 1)?.clone());
+                i += 2;
+            }
+            "--base" => {
+                base = Some(args.get(i + 1)?.parse::<i64>().ok()?);
+                i += 2;
+            }
+            "--new" => {
+                new = Some(args.get(i + 1)?.parse::<i64>().ok()?);
+                i += 2;
+            }
+            "--file" => {
+                file = Some(args.get(i + 1)?.clone());
+                i += 2;
+            }
+            "--activate" => {
+                activate = true;
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+    Some((db, base?, new?, file?, activate))
 }

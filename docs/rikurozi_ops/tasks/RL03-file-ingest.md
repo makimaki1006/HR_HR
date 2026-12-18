@@ -62,7 +62,7 @@ HubSpot・Zoom Phone から取った記録を、決まった形の JSONL ファ�
 
 - 値の変換:
   - `owner_id` → `ops_member_identities`（source `hubspot_owner`）で `member_id`。無ければ NULL（**推測で人に当てない**。参照待ちにもしない）。`user_id` は source `zoom_phone_user` で同じ。
-  - 取引の `properties` は許可した名前（`contract_type`・`number_of_sales`・`shoudanzokusei`・`hs_object_source`・`hs_object_source_detail_1`・`aposyutokubi`・`bpo_appo_date`）だけを `ops_deal_properties` に入れ、ほかは捨てる。`number_of_sales` は数字だけの文字列か整数（それ以外は不正）。値は文字列で持つ。
+  - 取引の `properties` は許可した名前（`contract_type`・`number_of_sales`・`shoudanzokusei`・`hs_object_source`・`hs_object_source_detail_1`・`aposyutokubi`・`bpo_appo_date`・`contract_start_date`・`scheduled_business_meeting_date`（最後の 2 つは 2026-12-18 RL16 で追加））だけを `ops_deal_properties` に入れ、ほかは捨てる。`number_of_sales` は数字だけの文字列か整数（それ以外は不正）。値は文字列で持つ。
   - `deal_history.roles` のキーと `ops_deal_roles.role`: `hubspot_owner_id`→`owner`、`consultant`→`consultant`、`aposyutokusya`→`appointment_setter`、`bpo_26`→`bpo_appointment_setter`、`bpo_56`→`contact_recorder`。ほかのキーは捨てる。`owner_id` が null の要素は「空にした」変更として `member_id`・`external_owner_id` が NULL の行にする。
   - `deal_history.properties` の許可した名前は `bpo_51`・`nitteigiri`・`shoudanzokusei`・`aposyutokubi`・`bpo_appo_date`。ほかは捨てる（取得日の 2 つは RL04 のアポの持ち主を決めるのに使う。設計 §6.3）。
   - 通話の `call_result`: HubSpot の `disposition` は `接続済み`→`connected`、`応答なし`→`no_answer`、`話し中`→`busy`、`留守録`・`伝言`→`voicemail`、それ以外・無し→`other`。Zoom の `result` は `Auto Recorded`→`connected`、`No Answer`→`no_answer`、`Busy`→`busy`、`Voicemail`→`voicemail`、それ以外・無し→`other`。

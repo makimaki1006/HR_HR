@@ -27,6 +27,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0008_list_batch_detection",
         include_str!("migrations/0008_list_batch_detection.sql"),
     ),
+    (
+        "0012_ingest_gap_fixes",
+        include_str!("migrations/0012_ingest_gap_fixes.sql"),
+    ),
 ];
 
 /// 架空のサンプル（`src/rikurozi_ops/fixtures/sample.sql`）。
