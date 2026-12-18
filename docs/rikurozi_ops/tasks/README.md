@@ -16,6 +16,14 @@
 | [RL07](RL07-recording-deal-linking.md) | 録画と取引の結び付け | RL06、HR_HR PR #577 のマージ | 触らない | `0007` |
 | [RL08](RL08-list-batches-from-owner-history.md) | 配布の回を取引担当の付け替えの履歴から作る | RL03 | 触らない | `0008` |
 | [RL09](RL09-cs-workflow-steps.md) | CS の業務の段階（チェック表と期限） | RL06 | 触らない | `0009` |
+| [RL02a](RL02a-consumption-contact-calls.md) | リストの消化にコンタクト経由の架電を数える（RL02 の直し） | PR #606 のブランチに足す | 触らない | なし（`0002` を直す） |
+| [RL06a](RL06a-meeting-held-mark.md) | 人が MTG を「実施した」と付ける（RL06 の直し） | RL06 | 触らない | `0010` |
+| [RL10](RL10-org-import.md) | 組織の対応表・月の目標・暦を CSV から取り込む | RL01・RL03 | 触らない | `0011` |
+| [RL11](RL11-hubspot-export.md) | 受け渡しの HubSpot のファイルを取り込みの形に変換する | RL03 | 触らない | なし |
+| [RL12](RL12-zoom-phone-export.md) | 受け渡しの Zoom Phone の通話ログを取り込みの形に変換する | RL03 | 触らない | なし |
+| [RL13](RL13-data-check.md) | 取り込んだ本物のデータを点検する（欠け・食い違いの件数と一覧） | RL10 | 触らない | なし |
+| [RL14](RL14-summary-export.md) | 月の予実・配布の回・CS の割り振りを CSV に書き出す | RL02＋RL02a・RL16 | 触らない | なし |
+| [RL16](RL16-ingest-gap-fixes.md) | 取り込みの補い（許可リスト・定義の消えたステージ・CS の流れの除外・指標の名前） | RL03・RL04 | 触らない | `0012` |
 
 - RL02 と RL03 は RL01 のマージ後に並べて進められる。RL04 からは RL04 → RL05 → RL06 → RL07 の順（前のタスクのサンプルと出来事を使う）。RL07 は HR_HR PR #577 のマージも待つ。RL08 は RL03 のあと、RL04〜RL07 と並べて進められる。RL09 は RL06 のあと、RL07 と並べて進められる。
 - [仮] と書いた値（進め方の型・割り振りの重み・配布の件数・回の結果を見る日数など）は、`ops_settings` などの表の行で持ち、コードに書かない。オーナーの業務に合わせて後で行を変えて直す前提。
@@ -25,8 +33,50 @@
 RL01〜RL09 がすべてマージされたら、**1 つの DB で** 次を通して流し、各段の出力が各仕様書の受け入れ条件と同じになることを確かめる（設計役が流し、結果を設計 §10 に書く）:
 `load-sample` → `ingest`（RL03 の batch1〜3、RL04〜RL06・RL08 の jsonl）→ `derive-events` → `match-calls` → `detect-batches` → `report`（RL02）→ `cs-sync` → `cs-classify` → `cs-status` → `cs-suggest` → `cs-meetings-sync` → `cs-meeting-add`〜`cs-followup-set` → `cs-steps` → `load-sample-rl07` → `link-recordings`。
 これはモック版（架空のデータ）の完了条件。本番のデータでの照合（既存の画面の数字と合うか。設計 §1.1）は、§9 の承認のあとの別のタスク。
-- HubSpot・Zoom から実際に読むタスクは、オーナーが読む範囲と個人情報の範囲を承認してから作る（設計 §9）。そのタスクでも、Zoom・HubSpot を新しく呼ぶ所は作らず、HR_HR の中の共有の読み口から書き出す（設計 §6.9。Zoom Phone の通話ログはすでに複数の所が別々に読んでいる）。
+- 本物のデータ（2026-12-18 オーナー決定）: 読み取り専用の鍵は発行しない。HubSpot・Zoom のデータは HR_HR を操作している別のセッションがファイルにして出し、rikurozi_ops はそのファイルを変換して取り込む（RL11・RL12）。rikurozi_ops のどのタスクも HubSpot・Zoom の API を呼ばない。受け渡しの形と依頼文の案は [`../data-request.md`](../data-request.md)。読む期間は 2026-09-01 から（受け渡しの側が `manifest.json` に書く）。
 - どのデータを入れるか・後にするか・持たないかは設計 §6.0・§6.10。応募・面接・採用の数は別の Turso にあるので、この基盤には持たない。
+
+## 1 月の進め方（2026-12-18 決定の道筋）
+
+決定は [`rikurozi-ops-jan-mock-plan.md`](../../architecture/rikurozi-ops-jan-mock-plan.md) §5。画面（RL15）は 2 月以降で、仕様書はまだ無い。
+
+### 依存と並べて進められる組
+
+| 波 | タスク（どれも並べて進められる） | 待つもの |
+|---|---|---|
+| 第 1 波 | RL02a（PR #606 のブランチに足す）・RL06a・RL09・RL10・RL11・RL12・RL16 | なし（RL01・RL03〜RL06・RL08 はマージ済み） |
+| 第 2 波 | RL13（RL10 のあと）・RL14（RL02＋RL02a と RL16 のあと） | 第 1 波のうち括弧の中のもの |
+| 後 | RL07（PR #577 のマージ待ち）・RL15（2 月以降） | |
+
+- 第 1 波のマイグレーション番号は重ならない（RL06a `0010`・RL10 `0011`・RL16 `0012`。RL09 は予約済みの `0009`）。番号の小さいものが後からマージされても、`migrate` は当たっていない番号を名前の順に当てる。
+- 第 1 波で同じファイルを触るのは共通ファイル（`mod.rs`・`db.rs` の `MIGRATIONS`・`cli.rs`）だけ。決まりどおり 1 行ずつ足し、衝突したら rebase して足し直す。
+- RL16 は `ops_v_member_daily_metrics` を作り直す（`0012`）。RL14 の期待値は RL16 のあとの数（契約種別 `CS-` の取引を外した数）。
+- RL09 は RL06a・RL16 が無くても動く（あれば実施と契約開始日が入る）。
+
+### 1 月の流し方（本物のデータ。手元で人が流す）
+
+```sh
+# 1. 受け渡しのファイルを変換して取り込む（data-request.md 5 章）
+cargo run -q --bin rikurozi_ops -- hubspot-export --in <受け渡し>/hubspot --out data/rikurozi_ops/jsonl/<日>-hubspot.jsonl
+cargo run -q --bin rikurozi_ops -- zoom-export --in <受け渡し>/zoom --out data/rikurozi_ops/jsonl/<日>-zoom.jsonl
+cargo run -q --bin rikurozi_ops -- ingest --file data/rikurozi_ops/jsonl/<日>-hubspot.jsonl
+cargo run -q --bin rikurozi_ops -- ingest --file data/rikurozi_ops/jsonl/<日>-zoom.jsonl
+# 2. 対応表・目標・暦（RL10。対応表の CSV は手元にだけ置く）
+cargo run -q --bin rikurozi_ops -- org-import --dir <対応表のディレクトリ>
+cargo run -q --bin rikurozi_ops -- resolve-members
+cargo run -q --bin rikurozi_ops -- calendar-fill --from 2026-09 --to 2027-01 --holidays <祝日の CSV>
+# 3. 出来事・照合・配布の回・CS
+cargo run -q --bin rikurozi_ops -- derive-events
+cargo run -q --bin rikurozi_ops -- match-calls
+cargo run -q --bin rikurozi_ops -- detect-batches
+cargo run -q --bin rikurozi_ops -- cs-sync
+# 4. 点検（RL13）→ 人が見て対応表・決まりの表を直す → 3 からやり直す
+cargo run -q --bin rikurozi_ops -- ops-check --from 2026-09-01 --to <日> --out-dir data/rikurozi_ops/check-<日> --stages <受け渡し>/hubspot/hubspot_stages.csv
+# 5. 集計の書き出し（RL14）→ シートに貼る
+cargo run -q --bin rikurozi_ops -- export-summary --month <YYYY-MM> --as-of <日> --out-dir data/rikurozi_ops/summary-<日>
+```
+
+`--db` を省くと既定の `data/rikurozi_ops/` の DB を使う（RL01）。本物のデータから作ったファイル・数は、PR・Issue・コミットに貼らない。
 
 ---
 
