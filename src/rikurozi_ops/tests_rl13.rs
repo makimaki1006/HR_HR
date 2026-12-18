@@ -40,6 +40,8 @@ unmapped_ids_excluded,0
 raw_rejected,0
 raw_pending,0
 calendar_days_missing,0
+bulk_contact_marks,0
+list_batch_skips,0
 ";
 
 const EXPECTED_MEMBER_DAY_CALLS: &str = "\
@@ -149,7 +151,9 @@ fn summary_csv_は仕様どおり() {
     assert_eq!(
         files(&out_dir),
         vec![
+            "bulk_contact_minutes.csv".to_string(),
             "member_day_calls.csv".to_string(),
+            "skipped_batches.csv".to_string(),
             "summary.csv".to_string(),
             "unknown_stages.csv".to_string(),
             "unmapped_ids.csv".to_string(),
@@ -248,7 +252,9 @@ fn stages_file_が無ければ定義の消えたステージは調べない() {
     assert_eq!(
         files(&out_dir),
         vec![
+            "bulk_contact_minutes.csv".to_string(),
             "member_day_calls.csv".to_string(),
+            "skipped_batches.csv".to_string(),
             "summary.csv".to_string(),
             "unmapped_ids.csv".to_string(),
         ]
@@ -380,7 +386,7 @@ fn 取り込み元のidが空文字でも1行にまとめる() {
     assert_eq!(summary.zoom_calls_unmapped, 2);
 }
 
-/// CLI: 出力の 4 行目が `zoom_calls=34`・終了コード 0。`--from` が無いと終了コード 1。
+/// CLI: 出力の 4 行目が `zoom_calls=34`・終了コード 0。`--from` が無いと終了コード 2。
 #[test]
 fn cli_ops_check() {
     let dir = tempfile::tempdir().unwrap();
@@ -422,11 +428,11 @@ fn cli_ops_check() {
         .lines()
         .map(str::to_string)
         .collect();
-    assert_eq!(lines.len(), 23);
+    assert_eq!(lines.len(), 25);
     assert_eq!(lines[3], "zoom_calls=34");
     assert_eq!(read(&out_dir.join("summary.csv")), EXPECTED_SUMMARY);
 
-    // `--from` が無いと終了コード 1。
+    // `--from` が無いと終了コード 2（引数を読む段階で止まる。2026-12-19 RL18 で揃えた）。
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = cli::run(
@@ -435,6 +441,6 @@ fn cli_ops_check() {
         &mut out,
         &mut err,
     );
-    assert_eq!(code, 1);
+    assert_eq!(code, 2);
     assert!(out.is_empty());
 }

@@ -399,7 +399,7 @@ fn errors_write_nothing() {
     assert_eq!(names, vec!["dummy.txt".to_string()]);
 }
 
-/// 6. 3 つのファイルの先頭 3 バイトが BOM。
+/// 6. 5 つのファイルの先頭 3 バイトが BOM。
 #[test]
 fn files_start_with_bom() {
     let dir = tempfile::tempdir().unwrap();
@@ -407,7 +407,13 @@ fn files_start_with_bom() {
     let out = dir.path().join("out");
     export(&path, "2027-01", "2027-01-14", &out);
 
-    for name in ["progress.csv", "batches.csv", "cs.csv"] {
+    for name in [
+        "progress.csv",
+        "batches.csv",
+        "cs.csv",
+        "metrics.csv",
+        "calls_source.csv",
+    ] {
         let bytes = fs::read(out.join(name)).unwrap();
         assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF], "{name}");
     }
@@ -551,7 +557,7 @@ fn cli_export_summary_prints_counts() {
     assert!(out.join("batches.csv").exists());
     assert!(out.join("cs.csv").exists());
 
-    // --month が無いと終了コード 1。
+    // --month が無いと終了コード 2（引数を読む段階で止まる。2026-12-19 RL18 で揃えた）。
     let (code, stdout, stderr) = run_cli(
         &[
             "export-summary",
@@ -564,7 +570,7 @@ fn cli_export_summary_prints_counts() {
         ],
         NOW,
     );
-    assert_eq!(code, 1);
+    assert_eq!(code, 2);
     assert!(stdout.is_empty(), "{stdout}");
     assert!(!stderr.is_empty());
 
