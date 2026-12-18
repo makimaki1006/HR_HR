@@ -88,7 +88,7 @@
 | `call-logs-YYYY-MM-DD-NNNN.json` | `{"call_logs":[{"id","user_id","direction","start_time","duration","result","callee_number"}]}`。日付は日本時間の日。欄はこの 7 つだけ（`caller_number`・名前の欄は書かない）。`callee_number` は末尾 9 桁 |
 | `manifest.json` | `{"format":1,"since":"YYYY-MM-DD","until":"YYYY-MM-DD","fetched_at":"<UTC の ISO 8601>","departments_filtered":true,"counts":{"days":<日数>,"calls":<call-logs の call_logs の合計（重なりを含む）>}}`。部署の名前は書かない |
 
-- Zoom の `call_logs` の行は、時刻が `date_time`、ID が `call_id` に入っていることがある（HR_HR の既存のコードはそれを読んでいる）。受け渡しでは、時刻を `start_time`（UTC の `YYYY-MM-DDTHH:MM:SSZ`、秒まで）、ID を `id` に入れ直す。変換は `start_time` と `id` だけを読み、無い・形が違う行があるとファイルごと止まる（黙って抜けない）。
+- Zoom の `call_logs` の行は、時刻が `date_time`、ID が `call_id` に入っていることがある（HR_HR の既存のコードはそれを読んでいる）。受け渡しでは、時刻を `start_time`（UTC の `YYYY-MM-DDTHH:MM:SSZ`、秒まで）、ID を `id` に入れ直す。変換は時刻と ID を `start_time` と `id` からだけ読む。無い・形が違う行が 1 行でもあると、変換全体が止まり 1 行も書かない（黙って抜けない）。
 - Zoom はページの境目で同じ行を返すことがある。そのまま出してよい（変換が ID で 1 つにする）。
 - Zoom の 1 日の呼び出しの上限はアカウントで共有し、HR_HR のアプリも使う。初回（2026-09-01 から）は月ごとに分けて、何日かに分けて出してよい（そのときは月ごとに別のディレクトリにし、それぞれに `manifest.json` を書く）。
 

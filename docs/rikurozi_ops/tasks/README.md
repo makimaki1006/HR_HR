@@ -82,8 +82,8 @@ cargo run -q --bin rikurozi_ops -- export-summary --month <YYYY-MM> --as-of <日
 
 2026-12-19 に本物のデータ（HubSpot の分だけ）で通したときの注意:
 
-- `cargo run` に `--release` を付ける（変換・取り込み・出来事の作成はデバッグビルドだと何倍も遅く、メモリも多く使う）。DB・JSONL・CSV はリポジトリの外に置いてよい（`--db`・`--out` に外の場所を渡す）。
-- `--db` はサブコマンドの **後** に書く（`rikurozi_ops derive-events --db <DB>`）。`--now` はサブコマンドの前。
+- `cargo run` に `--release` を付ける（変換・取り込み・出来事の作成はデバッグビルドだと何倍も遅く、メモリも多く使う）。本物のデータから作る DB・JSONL・CSV は、`data/rikurozi_ops/` かリポジトリの外に置く（下の「置き場所」の表。外に置くときは `--db`・`--out`・`--out-dir` に外の場所を渡す）。
+- `--db` はサブコマンドの **後** に書く（`rikurozi_ops derive-events --db <DB>`）。`--now` はどこに書いても取り除かれるが、サブコマンドの前に書くと分かりやすい。
 - Zoom の分が無いと、発信数・架電数（`calls`・`connected_calls`）とリストの消化の「架電した取引」は 0 になる（どちらも Zoom の通話だけを数える。RL02・RL02a・RL16）。`match-calls` も 0 件。
 - 組織の対応表が無いときは、HubSpot の担当者 1 人を 1 メンバー・全員を 1 つの仮のユニットにした CSV で `org-import` すれば先へ進める。メンバー・ユニットの数はその仮の形の数になる。
 - `detect-batches` は取引の項目に NULL の値があると止まり、`export-summary` は配布の回が多いと終わらない（直しは [RL17](RL17-jan-run-fixes.md)）。RL17 が入るまでは、`detect-batches` の前に `ops_deal_properties` の `hs_object_source`・`hs_object_source_detail_1` の NULL の行を消し、集計は `query` でビュー（`ops_v_member_daily_metrics` など）と `cs-status` を読む。
@@ -132,7 +132,7 @@ HR_HR は大きい。**タスクの「触るファイル」以外は読まなく
 | サンプル | `src/rikurozi_ops/fixtures/`（架空の値だけ。追跡する） |
 | テスト | 各ファイルの `#[cfg(test)] mod tests`、またはタスクごとの `src/rikurozi_ops/tests_rlxx.rs`（仕様書が決める） |
 | CLI | 中身は `src/rikurozi_ops/cli.rs`（`cli::run`。サブコマンドを 1 つずつ足す。既存のサブコマンドは変えない）。`src/bin/rikurozi_ops.rs` は `--now` を決めて `cli::run` を呼ぶだけで、変えない |
-| 手元の DB・取り込みのファイル | `data/rikurozi_ops/`（コミットしない。`.gitignore` 済み）。本物のデータから作った JSONL・DB はここ以外に置かない |
+| 手元の DB・取り込みのファイル | `data/rikurozi_ops/`（コミットしない。`.gitignore` 済み）またはリポジトリの外。本物のデータから作った JSONL・DB・CSV は、リポジトリの中のほかの場所に置かない |
 
 ### コードの決まり
 
