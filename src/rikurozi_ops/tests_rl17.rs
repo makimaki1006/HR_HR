@@ -175,6 +175,36 @@ fn insert_event(
     .unwrap();
 }
 
+/// 取引を 1 件入れて、`deal_id` を返す（架空の取引。会社も担当も付けない）。
+fn insert_new_deal(conn: &Connection, hubspot_deal_id: &str, name: &str) -> i64 {
+    conn.execute(
+        "INSERT INTO ops_deals (hubspot_deal_id, company_id, name, pipeline, stage, created_at)
+         VALUES (?1, NULL, ?2, 'default', 'appointmentscheduled', '2027-03-01T00:00:00Z')",
+        params![hubspot_deal_id, name],
+    )
+    .unwrap();
+    conn.last_insert_rowid()
+}
+
+/// 取引を回に入れる（配った相手は付けない）。
+fn insert_batch_deal(conn: &Connection, batch_id: i64, deal_id: i64) {
+    conn.execute(
+        "INSERT INTO ops_list_batch_deals (batch_id, deal_id, member_id) VALUES (?1, ?2, NULL)",
+        params![batch_id, deal_id],
+    )
+    .unwrap();
+}
+
+/// 外部 ID から取引の `deal_id` を引く。
+fn deal_id_of(conn: &Connection, hubspot_deal_id: &str) -> i64 {
+    conn.query_row(
+        "SELECT deal_id FROM ops_deals WHERE hubspot_deal_id = ?1",
+        params![hubspot_deal_id],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
 // ---------------------------------------------------------------------
 // 1・2. NULL の項目（detect-batches）
 // ---------------------------------------------------------------------
@@ -436,17 +466,19 @@ fn batches_csv_の行は数が月の中で変わりうる回だけ() {
 
     // 2026-10-03（121 日前）は出ない。2026-10-04（120 日前）は出る。
     // closes_on が NULL の回と、月初より後の回も出る。月初と同じ日の closes_on は出ない。
-    assert_eq!(batch_ids(&out), vec![2, 3, 5, 6, 7]);
-
-    // 回 3 の取引 3 への 2027-02-10 の架電は deals_called に数えられている。
-    let lines = read_csv(&out.join("batches.csv"));
-    let row = lines
-        .iter()
-        .skip(1)
-        .map(|line| fields(line))
-        .find(|f| f[0] == "3")
-        .expect("回 3 の行が無い");
-    assert_eq!(&row[1..6], &["2026-06-01", "", "1", "1", "0"]);
+    // 9 列とも見る（回 3 の取引 3 への 2027-02-10 の架電は deals_called に数えられている）。
+    assert_eq!(
+        read_csv(&out.join("batches.csv")),
+        vec![
+            "batch_id,distributed_on,closes_on,deals_total,deals_called,deals_contact_only,appointments,meetings_held,won"
+                .to_string(),
+            "2,2026-10-04,2026-11-01,1,0,0,0,0,0".to_string(),
+            "3,2026-06-01,,1,1,0,0,0,0".to_string(),
+            "5,2026-06-01,2027-02-02,1,0,0,0,0,0".to_string(),
+            "6,2027-01-01,2027-01-20,1,0,0,0,0,0".to_string(),
+            "7,2027-01-02,2027-01-20,1,0,0,0,0,0".to_string(),
+        ]
+    );
 }
 
 /// 4. `list_batch.outcome_days` = 30 のときの行の絞り込み。行を消すとエラーで何も書かない。
@@ -467,7 +499,16 @@ fn outcome_days_を変えると行の絞り込みが変わり_行が無ければ
     export(&path, "2027-02", "2027-02-28", &out);
     // 2027-01-01（31 日前）は出ない。2027-01-02（30 日前）は出る。
     // closes_on が NULL の回 3 と、月初より後の回 5 は残る。
-    assert_eq!(batch_ids(&out), vec![3, 5, 7]);
+    assert_eq!(
+        read_csv(&out.join("batches.csv")),
+        vec![
+            "batch_id,distributed_on,closes_on,deals_total,deals_called,deals_contact_only,appointments,meetings_held,won"
+                .to_string(),
+            "3,2026-06-01,,1,1,0,0,0,0".to_string(),
+            "5,2026-06-01,2027-02-02,1,0,0,0,0,0".to_string(),
+            "7,2027-01-02,2027-01-20,1,0,0,0,0,0".to_string(),
+        ]
+    );
 
     // 設定の行を消すとエラーで、何も書かない。
     {
@@ -501,37 +542,13 @@ fn old_view_sql() -> String {
 }
 
 /// 比べ用の DB に、仕様書の 4 つの場合の架空のデータを足す。
+///
+/// どの列も `MIN` で決まるので、足した行が効いていることを確かめられるよう、
+/// 足す取引は「ほかに架電・出来事が無い」ものにする（同じ取引にもっと早い日付があると、
+/// 条件を間違えても結果が変わらず、`EXCEPT` でも見つけられない）。
 fn add_outcome_cases(conn: &Connection) {
-    // (1) コンタクト経由の架電が、照合で HubSpot の通話の取引（直接）に付く。
-    //     架電そのものはコンタクト経由（取引 4）、照合した HubSpot の通話は直接（取引 1）。
-    //     直接が先なので、この架電は取引 1 にだけ付く（取引 4 には数えない）。
-    let zoom = insert_call(
-        conn,
-        "zoom_phone",
-        "rl17-zp-direct-wins",
-        Some("m-002"),
-        Some(4),
-        "2027-02-05",
-        Some("contact"),
-    );
-    let hubspot = insert_call(
-        conn,
-        "hubspot",
-        "rl17-hs-direct-wins",
-        Some("m-002"),
-        Some(1),
-        "2027-02-05",
-        Some("direct"),
-    );
-    conn.execute(
-        "INSERT INTO ops_call_matches (zoom_activity_id, hubspot_activity_id, method, matched_at)
-         VALUES (?1, ?2, 'tail9_3min:v1', '2027-02-06T00:00:00Z')",
-        params![zoom, hubspot],
-    )
-    .unwrap();
-
-    // (2) 配り直した取引 1（回 1 と回 3）の出来事。期間の中（2027-02-10）は回 3 に付く。
-    //     期間の外（回 3 の distributed_on + 120 日 = 2027-06-01 より後）はどの回にも付かない。
+    // 配り直し: 取引 1（RL02 のサンプル）は回 1 と回 3 に入っている。
+    // 期間の中の出来事（2027-02-10）は、後の回 3 にだけ付く。
     insert_event(
         conn,
         1,
@@ -540,48 +557,86 @@ fn add_outcome_cases(conn: &Connection) {
         "2027-02-10",
         "rl17-ev-in",
     );
-    insert_event(
-        conn,
-        1,
-        Some("m-002"),
-        "appointment",
-        "2027-06-15",
-        "rl17-ev-out",
-    );
 
-    // (3) closes_on の境目。締め日の前日の架電は数え、当日の架電は数えない。
+    // 2027-03-01 に配った回（締め日は付けない）。
     conn.execute(
         "INSERT INTO ops_lists (list_key, name, segment)
-         VALUES ('rl17-boundary', '架空のリスト_境目', NULL)",
+         VALUES ('rl17-cases', '架空のリスト_場合分け', NULL)",
         [],
     )
     .unwrap();
     let list_id = conn.last_insert_rowid();
     conn.execute(
-        "INSERT INTO ops_deals (hubspot_deal_id, name, pipeline, stage, created_at)
-         VALUES ('rl17-d-boundary', '架空取引_境目', 'default', 'appointmentscheduled', '2027-03-01T00:00:00Z')",
-        [],
+        "INSERT INTO ops_list_batches (list_id, batch_key, distributed_on, closes_on)
+         VALUES (?1, 'rl17-cases', '2027-03-01', NULL)",
+        params![list_id],
     )
     .unwrap();
-    let deal_id = conn.last_insert_rowid();
+    let open_batch_id = conn.last_insert_rowid();
+
+    // (1) direct と contact が両方ある通話。架電そのものはコンタクト経由（取引 contact）、
+    //     照合した HubSpot の通話は直接（取引 direct）。直接が先なので、direct の取引にだけ付く。
+    //     どちらの取引も、この通話以外に架電が無い。
+    let direct_deal = insert_new_deal(conn, "rl17-d-direct", "架空取引_直接");
+    let contact_deal = insert_new_deal(conn, "rl17-d-contact", "架空取引_コンタクト経由");
+    insert_batch_deal(conn, open_batch_id, direct_deal);
+    insert_batch_deal(conn, open_batch_id, contact_deal);
+    let zoom = insert_call(
+        conn,
+        "zoom_phone",
+        "rl17-zp-direct-wins",
+        Some("m-002"),
+        Some(contact_deal),
+        "2027-03-05",
+        Some("contact"),
+    );
+    let hubspot = insert_call(
+        conn,
+        "hubspot",
+        "rl17-hs-direct-wins",
+        Some("m-002"),
+        Some(direct_deal),
+        "2027-03-05",
+        Some("direct"),
+    );
+    conn.execute(
+        "INSERT INTO ops_call_matches (zoom_activity_id, hubspot_activity_id, method, matched_at)
+         VALUES (?1, ?2, 'tail9_3min:v1', '2027-03-06T00:00:00Z')",
+        params![zoom, hubspot],
+    )
+    .unwrap();
+
+    // (2) 結果を見る期間（distributed_on + 120 日 = 2027-06-29）の外の出来事だけを持つ取引。
+    let outside_deal = insert_new_deal(conn, "rl17-d-outside", "架空取引_期間の外");
+    insert_batch_deal(conn, open_batch_id, outside_deal);
+    insert_event(
+        conn,
+        outside_deal,
+        Some("m-002"),
+        "appointment",
+        "2027-07-15",
+        "rl17-ev-out",
+    );
+
+    // (3) closes_on の境目。締め日の前日の架電は数え、当日の架電は数えない。
+    //     2 つの取引に分けて、どちらの日付も MIN に隠れないようにする。
     conn.execute(
         "INSERT INTO ops_list_batches (list_id, batch_key, distributed_on, closes_on)
          VALUES (?1, 'rl17-boundary', '2027-03-01', '2027-03-15')",
         params![list_id],
     )
     .unwrap();
-    let batch_id = conn.last_insert_rowid();
-    conn.execute(
-        "INSERT INTO ops_list_batch_deals (batch_id, deal_id, member_id) VALUES (?1, ?2, NULL)",
-        params![batch_id, deal_id],
-    )
-    .unwrap();
+    let boundary_batch_id = conn.last_insert_rowid();
+    let before_deal = insert_new_deal(conn, "rl17-d-boundary-before", "架空取引_境目の前日");
+    let on_deal = insert_new_deal(conn, "rl17-d-boundary-on", "架空取引_境目の当日");
+    insert_batch_deal(conn, boundary_batch_id, before_deal);
+    insert_batch_deal(conn, boundary_batch_id, on_deal);
     insert_call(
         conn,
         "zoom_phone",
         "rl17-zp-boundary-before",
         None,
-        Some(deal_id),
+        Some(before_deal),
         "2027-03-14",
         Some("direct"),
     );
@@ -590,7 +645,7 @@ fn add_outcome_cases(conn: &Connection) {
         "zoom_phone",
         "rl17-zp-boundary-on",
         None,
-        Some(deal_id),
+        Some(on_deal),
         "2027-03-15",
         Some("direct"),
     );
@@ -620,7 +675,9 @@ fn 作り直したビューは_0002_の定義と同じ結果() {
     conn.execute_batch(&old_view_sql()).unwrap();
 
     // 比べる DB に、仕様書の 4 つの場合がそれぞれ入っていること。
-    // 配り直し: 取引 1 は回 1 と回 3 に入り、期間の中の出来事は回 3 に付く。
+    // どの場合も見たい行が MIN に隠れていないので、条件を間違えたらここで落ちる。
+    //
+    // 配り直し: 取引 1 は回 1 と回 3 に入り、期間の中の出来事は回 3 にだけ付く。
     assert_eq!(
         count(
             &conn,
@@ -636,16 +693,57 @@ fn 作り直したビューは_0002_の定義と同じ結果() {
         ),
         vec![vec!["3".to_string(), "2027-02-10".to_string()]]
     );
-    // 結果を見る期間（distributed_on + outcome_days 日）の外の出来事はどの回にも付かない。
+    // 結果を見る期間の外: その出来事だけを持つ取引の appointment_date は NULL。
+    let outside = deal_id_of(&conn, "rl17-d-outside");
+    assert_eq!(
+        rows(
+            &conn,
+            &format!("SELECT appointment_date FROM ops_v_batch_outcomes WHERE deal_id = {outside}")
+        ),
+        vec![vec![String::new()]]
+    );
     assert_eq!(
         count(
             &conn,
-            "SELECT COUNT(*) FROM ops_v_batch_outcomes WHERE appointment_date = '2027-06-15'"
+            "SELECT COUNT(*) FROM ops_v_batch_outcomes WHERE appointment_date = '2027-07-15'"
         ),
         0
     );
-    // コンタクト経由の架電（照合した HubSpot の通話がコンタクト経由）は取引 4 の最初の架電。
-    // 直接とコンタクトが両方ある通話（2027-02-05）は、直接の取引 1 にだけ付く。
+    // direct と contact が両方ある通話: 直接の取引にだけ付き、コンタクト経由の取引は付かない。
+    let direct = deal_id_of(&conn, "rl17-d-direct");
+    let contact = deal_id_of(&conn, "rl17-d-contact");
+    assert_eq!(
+        rows(
+            &conn,
+            &format!("SELECT first_call_date FROM ops_v_batch_outcomes WHERE deal_id = {direct}")
+        ),
+        vec![vec!["2027-03-05".to_string()]]
+    );
+    assert_eq!(
+        rows(
+            &conn,
+            &format!("SELECT first_call_date FROM ops_v_batch_outcomes WHERE deal_id = {contact}")
+        ),
+        vec![vec![String::new()]]
+    );
+    // closes_on の境目: 締め日の前日の架電は数え、当日の架電は数えない。
+    let before = deal_id_of(&conn, "rl17-d-boundary-before");
+    let on = deal_id_of(&conn, "rl17-d-boundary-on");
+    assert_eq!(
+        rows(
+            &conn,
+            &format!("SELECT first_call_date FROM ops_v_batch_outcomes WHERE deal_id = {before}")
+        ),
+        vec![vec!["2027-03-14".to_string()]]
+    );
+    assert_eq!(
+        rows(
+            &conn,
+            &format!("SELECT first_call_date FROM ops_v_batch_outcomes WHERE deal_id = {on}")
+        ),
+        vec![vec![String::new()]]
+    );
+    // RL02 のサンプル: 照合で付く通話（活動 46→47、コンタクト経由）は取引 4 の最初の架電。
     assert_eq!(
         rows(
             &conn,
@@ -659,20 +757,6 @@ fn 作り直したビューは_0002_の定義と同じ結果() {
             "SELECT first_call_date FROM ops_v_batch_outcomes WHERE batch_id = 3 AND deal_id = 1"
         ),
         vec![vec!["2027-02-01".to_string()]]
-    );
-    // closes_on の境目: 締め日の前日の架電は数え、当日の架電は数えない。
-    let boundary_batch = count(
-        &conn,
-        "SELECT batch_id FROM ops_list_batches WHERE batch_key = 'rl17-boundary'",
-    );
-    assert_eq!(
-        rows(
-            &conn,
-            &format!(
-                "SELECT first_call_date FROM ops_v_batch_outcomes WHERE batch_id = {boundary_batch}"
-            )
-        ),
-        vec![vec!["2027-03-14".to_string()]]
     );
 
     // 作り直す前と後とで、列・行・値が同じ。
@@ -701,7 +785,7 @@ fn 作り直したビューは_0002_の定義と同じ結果() {
 // 6. 既存の期待値
 // ---------------------------------------------------------------------
 
-/// 6. RL14 のテスト B と同じ DB で、`batches.csv` の回 3 の行が今も同じ。
+/// 6. RL14 のテスト B と同じ DB で、`batches.csv` の行（9 列とも）が今も同じ。
 #[test]
 fn rl14_の回_3_の行は変わらない() {
     let dir = tempfile::tempdir().unwrap();
@@ -722,13 +806,57 @@ fn rl14_の回_3_の行は変わらない() {
         "batch_id,distributed_on,closes_on,deals_total,deals_called,deals_contact_only,appointments,meetings_held,won"
     );
     assert_eq!(batch_ids(&out), vec![1, 2, 3]);
+
+    // どの行も、`deals_*` が `consumption` の `total` の行と同じ、
+    // `appointments`・`meetings_held`・`won` が `ops_v_batch_outcomes` を SQL で数えた値と同じ。
+    let conn = db::open(&path).unwrap();
+    for line in lines.iter().skip(1) {
+        let f = fields(line);
+        let batch_id: i64 = f[0].parse().unwrap();
+
+        let total = super::consumption::list_consumption(&conn, batch_id, "2027-02-28")
+            .unwrap()
+            .into_iter()
+            .find(|row| row.scope == "total")
+            .expect("total の行が無い");
+        assert_eq!(f[3].parse::<i64>().unwrap(), total.deals_total, "{line}");
+        assert_eq!(f[4].parse::<i64>().unwrap(), total.deals_called, "{line}");
+        assert_eq!(
+            f[5].parse::<i64>().unwrap(),
+            total.deals_contact_only,
+            "{line}"
+        );
+
+        for (column, date_column) in [
+            (6, "appointment_date"),
+            (7, "meeting_held_date"),
+            (8, "won_date"),
+        ] {
+            let expected = count(
+                &conn,
+                &format!(
+                    "SELECT COUNT(*) FROM ops_v_batch_outcomes
+                      WHERE batch_id = {batch_id}
+                        AND {date_column} IS NOT NULL
+                        AND {date_column} <= '2027-02-28'"
+                ),
+            );
+            assert_eq!(f[column].parse::<i64>().unwrap(), expected, "{line}");
+        }
+    }
+
+    // 回 3 の行は 9 列とも RL14 のテスト B の期待値のまま
+    // （`deals_total,deals_called,deals_contact_only` が `2,2,1`。結果の 3 列は 0）。
     let row = lines
         .iter()
         .skip(1)
         .map(|line| fields(line))
         .find(|f| f[0] == "3")
         .expect("回 3 の行が無い");
-    assert_eq!(&row[1..6], &["2027-02-01", "", "2", "2", "1"]);
+    assert_eq!(
+        row,
+        vec!["3", "2027-02-01", "", "2", "2", "1", "0", "0", "0"]
+    );
 }
 
 // ---------------------------------------------------------------------

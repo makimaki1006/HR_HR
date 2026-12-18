@@ -53,7 +53,7 @@ DROP VIEW ops_v_batch_outcomes;
 --     「照合した HubSpot の通話がこの取引に付いている」（HubSpot の通話から ops_call_matches の
 --     UNIQUE の索引で Zoom の通話へ戻す）の 2 つ。どちらの候補も、上の順で決まる取引が
 --     この取引のときだけ数える（候補に当たっただけで数えない。1 本の通話を 2 つの取引に数えない）。
---   - 出来事 likewise、その回・その取引の行ごとに、その取引の出来事だけを読む。
+--   - 出来事も同じく、その回・その取引の行ごとに、その取引の出来事だけを読む。
 CREATE VIEW ops_v_batch_outcomes AS
 WITH settings_guard AS (
   SELECT json(
