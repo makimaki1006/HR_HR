@@ -1,0 +1,857 @@
+//! CS の MTG・準備・議事データ・宿題タスク。
+//!
+//! 仕様: `docs/rikurozi_ops/tasks/RL06-cs-meeting-minutes-followups.md`
+//! 設計: `docs/architecture/rikurozi-ops-data-foundation.md` §3.5・§6.8
+//!
+//! CS の流れのうち「案件進行方法出し（MTG 資料・初稿）→ MTG 実施」と、その後の
+//! 「議事データ（社内向け）」「宿題（修正）タスク（対顧客）」の記録の置き場所と状態を支える。
+//!
+//! 構成:
+//! - 純粋な計算（準備の状態の順・外部の参照の形・期限切れの判定・一覧の並び）: DB を使わない。
+//!   単体テストで確かめる。
+//! - DB への読み書き: 1 トランザクション。途中で失敗したら何も残さない。
+//!
+//! 準備の種類（`ops_cs_prep_kinds`）と MTG のステージの対応（`ops_cs_meeting_stage_map`）は
+//! 表の行で持つ（種類・ステージを足すときは行を足すだけ）。
+//! 準備は中身を持たず、既存の成果物（求人の自動作成の実行・報告書のスライド・URL）を参照するだけ。
+//! 議事と宿題はモック版では下書きとしてこの DB に持つ。本番の置き場所は HubSpot のメモ・タスクを
+//! 第一候補にする（設計 §3.5）。HubSpot には書かない。
+//! エラーに、入力の本文や個人情報は出さない（出すのは ID と理由だけ）。
+
+use anyhow::{anyhow, bail, Result};
+use chrono::NaiveDate;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::cmp::Ordering;
+
+use super::db::sqlite_reason;
+use super::time;
+
+/// 実施の記録のキー（`stage:{hubspot_deal_id}:{stage}:{entered_at}`）。
+const RECORD_KEY_PREFIX: &str = "stage";
+
+// ---------------------------------------------------------------------------
+// 型
+// ---------------------------------------------------------------------------
+
+/// `sync_meetings` の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SyncMeetingsSummary {
+    /// 新しく作った MTG の数。
+    pub created: usize,
+    /// 人が入れた予定の行に、実施の記録を入れた数。
+    pub filled: usize,
+}
+
+/// 未完了の宿題 1 件（`ops_v_cs_open_followups` の行に、期限切れの印を付けたもの）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenFollowup {
+    pub task_id: i64,
+    pub engagement_id: i64,
+    pub cs_meeting_id: i64,
+    pub party: String,
+    pub title: String,
+    pub due_date: Option<String>,
+    pub status: String,
+    pub issued_at: Option<String>,
+    /// `due_date` があって `due_date < as_of` なら true（当日は期限切れでない）。
+    pub overdue: bool,
+}
+
+/// MTG の実施の記録 1 件（`ops_deal_stage_history` の行と、ステージの対応）。
+struct HeldRecord {
+    engagement_id: i64,
+    hubspot_deal_id: String,
+    stage: String,
+    entered_at: String,
+    kind: String,
+    seq: Option<i64>,
+}
+
+// ---------------------------------------------------------------------------
+// 公開する関数
+// ---------------------------------------------------------------------------
+
+/// 納品管理のステージの記録から、CS の MTG を作る。
+///
+/// - CS の案件がある取引の `ops_deal_stage_history` のうち、`ops_cs_meeting_stage_map` にある
+///   ステージに入った記録ごとに 1 件。記録のキーは `stage:{hubspot_deal_id}:{stage}:{entered_at}`。
+/// - そのキーが既に使われている（`source = 'hubspot'` の `source_key`、または `held_source_key`）なら
+///   何もしない。
+/// - 使われていなければ、同じ案件・同じ `kind`・同じ `seq`（NULL どうしも同じとみなす）で
+///   `source = 'manual'`・`held_at` が NULL の予定の行を探す。あれば `scheduled_at` がいちばん早い行
+///   （同じなら `cs_meeting_id` の小さい行）に `held_at`・`held_date`・`held_source_key` を入れる（filled）。
+/// - 無ければ新しく作る（created）。`scheduled_at` は NULL、`source = 'hubspot'`、`source_key` は記録のキー。
+/// - 既にある MTG のほかの列は変えない。何度流しても同じ。
+pub fn sync_meetings(conn: &mut Connection) -> Result<SyncMeetingsSummary> {
+    let tx = conn.transaction()?;
+    let mut summary = SyncMeetingsSummary::default();
+
+    for record in held_records(&tx)? {
+        let key = record_key(&record.hubspot_deal_id, &record.stage, &record.entered_at);
+        if key_used(&tx, &key)? {
+            continue;
+        }
+        let held_date = time::jst_date(&record.entered_at)?;
+
+        match planned_meeting(&tx, record.engagement_id, &record.kind, record.seq)? {
+            Some(cs_meeting_id) => {
+                tx.execute(
+                    "UPDATE ops_cs_meetings
+                        SET held_at = ?2, held_date = ?3, held_source_key = ?4
+                      WHERE cs_meeting_id = ?1",
+                    params![cs_meeting_id, record.entered_at, held_date, key],
+                )?;
+                summary.filled += 1;
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO ops_cs_meetings
+                       (engagement_id, kind, seq, scheduled_at, held_at, held_date,
+                        source, source_key, held_source_key)
+                     VALUES (?1, ?2, ?3, NULL, ?4, ?5, 'hubspot', ?6, NULL)",
+                    params![
+                        record.engagement_id,
+                        record.kind,
+                        record.seq,
+                        record.entered_at,
+                        held_date,
+                        key
+                    ],
+                )?;
+                summary.created += 1;
+            }
+        }
+    }
+
+    tx.commit()?;
+    Ok(summary)
+}
+
+/// 人が MTG の予定を足す（`source = 'manual'`、`held_at` は NULL）。`cs_meeting_id` を返す。
+///
+/// 同じ `source_key` が既にあればエラーで、何も足さない。
+pub fn add_meeting(
+    conn: &mut Connection,
+    engagement_id: i64,
+    kind: &str,
+    seq: Option<i64>,
+    scheduled_at: &str,
+    source_key: &str,
+) -> Result<i64> {
+    time::parse_utc(scheduled_at)?;
+
+    let tx = conn.transaction()?;
+    if !engagement_exists(&tx, engagement_id)? {
+        bail!("知らない案件です（engagement_id {engagement_id}）");
+    }
+    if manual_key_exists(&tx, source_key)? {
+        bail!("同じ source_key の予定がすでにあります");
+    }
+    // 種類（kind）は表の CHECK で確かめる（値の一覧をコードに書かない）。
+    tx.execute(
+        "INSERT INTO ops_cs_meetings
+           (engagement_id, kind, seq, scheduled_at, held_at, held_date,
+            source, source_key, held_source_key)
+         VALUES (?1, ?2, ?3, ?4, NULL, NULL, 'manual', ?5, NULL)",
+        params![engagement_id, kind, seq, scheduled_at, source_key],
+    )
+    .map_err(|e| anyhow!("予定を入れられません（{}）", sqlite_reason(&e)))?;
+    let cs_meeting_id = tx.last_insert_rowid();
+    tx.commit()?;
+    Ok(cs_meeting_id)
+}
+
+/// 準備（案件進行方法出し・引き継ぎの材料）を作る・更新する。`prep_id` を返す。
+///
+/// - (engagement_id, `COALESCE(cs_meeting_id, 0)`, kind) で 1 行。無ければ作り、あれば更新する。
+/// - 状態の順は `not_started` → `drafting` → `ready` → `used`。先へ進む（飛ばしてもよい）か同じ状態だけ。
+///   戻すとエラーで何も変えない。
+/// - `external_kind` と `external_ref`: `none` なら `external_ref` は NULL。`url` なら `https://` で
+///   始まる文字列だけ。`jobgen_auto_run`・`report_slides` なら空でない文字列。それ以外はエラー。
+/// - `cs_meeting_id` を渡すときは、同じ案件の MTG でなければエラー。
+/// - `kind` が `ops_cs_prep_kinds` に無ければエラー。
+/// - `member_id`（`updated_by`）は実在するメンバーだけ（PR #612 のレビューで足した。打ち間違いの
+///   `updated_by` が残ると、誰が準備を進めたかを後で辿れないため）。
+// 引数の数は仕様書の関数の形（`docs/rikurozi_ops/tasks/RL06-*.md`）で決まっている。
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_prep(
+    conn: &mut Connection,
+    engagement_id: i64,
+    cs_meeting_id: Option<i64>,
+    kind: &str,
+    status: &str,
+    external_kind: &str,
+    external_ref: Option<&str>,
+    member_id: &str,
+    now: &str,
+) -> Result<i64> {
+    time::parse_utc(now)?;
+    let new_rank = prep_status_rank(status)
+        .ok_or_else(|| anyhow!("準備の状態が違います（not_started / drafting / ready / used）"))?;
+    check_external(external_kind, external_ref)?;
+
+    let tx = conn.transaction()?;
+    // 更新した人（updated_by）は実在するメンバーだけ。エラー文に ID は出さない。
+    if !member_exists(&tx, member_id)? {
+        bail!("知らないメンバーです");
+    }
+    if !engagement_exists(&tx, engagement_id)? {
+        bail!("知らない案件です（engagement_id {engagement_id}）");
+    }
+    if !prep_kind_exists(&tx, kind)? {
+        bail!("準備の種類が ops_cs_prep_kinds にありません");
+    }
+    if let Some(meeting_id) = cs_meeting_id {
+        match meeting_engagement(&tx, meeting_id)? {
+            None => bail!("知らない MTG です（cs_meeting_id {meeting_id}）"),
+            Some(owner) if owner != engagement_id => {
+                bail!("別の案件の MTG です（cs_meeting_id {meeting_id}）")
+            }
+            Some(_) => {}
+        }
+    }
+
+    let current: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT prep_id, status FROM ops_cs_prep_items
+              WHERE engagement_id = ?1 AND COALESCE(cs_meeting_id, 0) = COALESCE(?2, 0) AND kind = ?3",
+            params![engagement_id, cs_meeting_id, kind],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+
+    let prep_id = match current {
+        Some((prep_id, current_status)) => {
+            let current_rank = prep_status_rank(&current_status).ok_or_else(|| {
+                anyhow!("保存済みの準備の状態が壊れています（prep_id {prep_id}）")
+            })?;
+            if new_rank < current_rank {
+                bail!("準備の状態は戻せません（prep_id {prep_id}）");
+            }
+            tx.execute(
+                "UPDATE ops_cs_prep_items
+                    SET status = ?2, external_kind = ?3, external_ref = ?4,
+                        updated_at = ?5, updated_by = ?6
+                  WHERE prep_id = ?1",
+                params![prep_id, status, external_kind, external_ref, now, member_id],
+            )?;
+            prep_id
+        }
+        None => {
+            tx.execute(
+                "INSERT INTO ops_cs_prep_items
+                   (engagement_id, cs_meeting_id, kind, status, external_kind, external_ref,
+                    updated_at, updated_by)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    engagement_id,
+                    cs_meeting_id,
+                    kind,
+                    status,
+                    external_kind,
+                    external_ref,
+                    now,
+                    member_id
+                ],
+            )?;
+            tx.last_insert_rowid()
+        }
+    };
+
+    tx.commit()?;
+    Ok(prep_id)
+}
+
+/// 議事データ（社内向け）の下書きを書く。
+///
+/// - 無ければ `draft` で作り、`draft` なら書き換える。`confirmed` ならエラーで変えない。
+/// - `produced_by` は member_id か `auto:v{数字}` の形だけ（それ以外はエラー）。
+pub fn save_minutes_draft(
+    conn: &mut Connection,
+    cs_meeting_id: i64,
+    summary: &str,
+    decisions: &str,
+    risks: &str,
+    produced_by: &str,
+    now: &str,
+) -> Result<()> {
+    time::parse_utc(now)?;
+
+    let tx = conn.transaction()?;
+    if !meeting_exists(&tx, cs_meeting_id)? {
+        bail!("知らない MTG です（cs_meeting_id {cs_meeting_id}）");
+    }
+    if !is_auto_produced_by(produced_by) && !member_exists(&tx, produced_by)? {
+        bail!("produced_by は member_id か auto:v{{数字}} の形で指定してください");
+    }
+
+    match minutes_status(&tx, cs_meeting_id)?.as_deref() {
+        None => {
+            tx.execute(
+                "INSERT INTO ops_cs_minutes
+                   (cs_meeting_id, summary, decisions, risks, status, produced_by,
+                    confirmed_by, confirmed_at, updated_at, hubspot_note_id)
+                 VALUES (?1, ?2, ?3, ?4, 'draft', ?5, NULL, NULL, ?6, NULL)",
+                params![cs_meeting_id, summary, decisions, risks, produced_by, now],
+            )?;
+        }
+        Some("draft") => {
+            tx.execute(
+                "UPDATE ops_cs_minutes
+                    SET summary = ?2, decisions = ?3, risks = ?4, produced_by = ?5, updated_at = ?6
+                  WHERE cs_meeting_id = ?1",
+                params![cs_meeting_id, summary, decisions, risks, produced_by, now],
+            )?;
+        }
+        Some(_) => bail!("確定済みの議事は書き換えられません（cs_meeting_id {cs_meeting_id}）"),
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
+/// 議事データを確定する（`draft` → `confirmed`）。
+///
+/// `confirmed_by` に `member_id`、`confirmed_at` に `now` を入れる。`produced_by` は書き換えない
+/// （作った人を残す）。`updated_at` は `now`。無い・既に確定・知らないメンバーはエラー。
+pub fn confirm_minutes(
+    conn: &mut Connection,
+    cs_meeting_id: i64,
+    member_id: &str,
+    now: &str,
+) -> Result<()> {
+    time::parse_utc(now)?;
+
+    let tx = conn.transaction()?;
+    if !member_exists(&tx, member_id)? {
+        bail!("知らないメンバーです");
+    }
+    match minutes_status(&tx, cs_meeting_id)?.as_deref() {
+        Some("draft") => {
+            tx.execute(
+                "UPDATE ops_cs_minutes
+                    SET status = 'confirmed', confirmed_by = ?2, confirmed_at = ?3, updated_at = ?3
+                  WHERE cs_meeting_id = ?1",
+                params![cs_meeting_id, member_id, now],
+            )?;
+        }
+        None => bail!("議事がありません（cs_meeting_id {cs_meeting_id}）"),
+        Some(_) => bail!("既に確定しています（cs_meeting_id {cs_meeting_id}）"),
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
+/// 宿題（修正）タスク（対顧客）を作る（`status = 'draft'`）。`task_id` を返す。
+///
+/// - `engagement_id` は MTG から決める。
+/// - 同じ `source_key` はエラー。`due_date` は業務日の形だけ。
+// 引数の数は仕様書の関数の形（`docs/rikurozi_ops/tasks/RL06-*.md`）で決まっている。
+#[allow(clippy::too_many_arguments)]
+pub fn create_followup(
+    conn: &mut Connection,
+    cs_meeting_id: i64,
+    party: &str,
+    title: &str,
+    detail: &str,
+    due_date: Option<&str>,
+    source_key: &str,
+    now: &str,
+) -> Result<i64> {
+    time::parse_utc(now)?;
+    if let Some(due_date) = due_date {
+        parse_business_date(due_date)?;
+    }
+
+    let tx = conn.transaction()?;
+    let Some(engagement_id) = meeting_engagement(&tx, cs_meeting_id)? else {
+        bail!("知らない MTG です（cs_meeting_id {cs_meeting_id}）");
+    };
+    if followup_key_exists(&tx, source_key)? {
+        bail!("同じ source_key の宿題がすでにあります");
+    }
+    // 相手（party）は表の CHECK で確かめる（値の一覧をコードに書かない）。
+    tx.execute(
+        "INSERT INTO ops_cs_followup_tasks
+           (cs_meeting_id, engagement_id, party, title, detail, due_date, status,
+            issued_at, closed_at, hubspot_task_id, source_key)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'draft', NULL, NULL, NULL, ?7)",
+        params![
+            cs_meeting_id,
+            engagement_id,
+            party,
+            title,
+            detail,
+            due_date,
+            source_key
+        ],
+    )
+    .map_err(|e| anyhow!("宿題を入れられません（{}）", sqlite_reason(&e)))?;
+    let task_id = tx.last_insert_rowid();
+    tx.commit()?;
+    Ok(task_id)
+}
+
+/// 宿題を発行する（`draft` → `issued`、`issued_at = now`）。
+pub fn issue_followup(conn: &mut Connection, task_id: i64, now: &str) -> Result<()> {
+    time::parse_utc(now)?;
+    change_followup_status(conn, task_id, &["draft"], "issued", Some(now), None)
+}
+
+/// 宿題を完了にする（`issued` → `done`、`closed_at = now`）。
+pub fn complete_followup(conn: &mut Connection, task_id: i64, now: &str) -> Result<()> {
+    time::parse_utc(now)?;
+    change_followup_status(conn, task_id, &["issued"], "done", None, Some(now))
+}
+
+/// 宿題を取りやめる（`draft`・`issued` → `cancelled`、`closed_at = now`）。
+pub fn cancel_followup(conn: &mut Connection, task_id: i64, now: &str) -> Result<()> {
+    time::parse_utc(now)?;
+    change_followup_status(
+        conn,
+        task_id,
+        &["draft", "issued"],
+        "cancelled",
+        None,
+        Some(now),
+    )
+}
+
+/// 下書き（`draft`）の宿題を書き換える。それ以外の状態・知らない宿題はエラーで何も変えない。
+pub fn edit_followup(
+    conn: &mut Connection,
+    task_id: i64,
+    title: &str,
+    detail: &str,
+    due_date: Option<&str>,
+) -> Result<()> {
+    if let Some(due_date) = due_date {
+        parse_business_date(due_date)?;
+    }
+
+    let tx = conn.transaction()?;
+    match followup_status(&tx, task_id)?.as_deref() {
+        Some("draft") => {
+            tx.execute(
+                "UPDATE ops_cs_followup_tasks SET title = ?2, detail = ?3, due_date = ?4
+                  WHERE task_id = ?1",
+                params![task_id, title, detail, due_date],
+            )?;
+        }
+        None => bail!("知らない宿題です（task_id {task_id}）"),
+        Some(_) => bail!("下書き以外の宿題は書き換えられません（task_id {task_id}）"),
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
+/// 未完了の宿題（`draft`・`issued`）に期限切れの印を付けて返す。
+///
+/// - `overdue`: `due_date` があって `due_date < as_of` なら true（当日は期限切れでない）。
+/// - 並び: `due_date` の早い順（NULL は最後）、同じなら `task_id` の順。
+pub fn open_followups(conn: &Connection, as_of: &str) -> Result<Vec<OpenFollowup>> {
+    parse_business_date(as_of)?;
+
+    let mut stmt = conn.prepare(
+        "SELECT task_id, engagement_id, cs_meeting_id, party, title, due_date, status, issued_at
+           FROM ops_v_cs_open_followups",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(OpenFollowup {
+            task_id: row.get(0)?,
+            engagement_id: row.get(1)?,
+            cs_meeting_id: row.get(2)?,
+            party: row.get(3)?,
+            title: row.get(4)?,
+            due_date: row.get(5)?,
+            status: row.get(6)?,
+            issued_at: row.get(7)?,
+            overdue: false,
+        })
+    })?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let mut item = row?;
+        item.overdue = is_overdue(item.due_date.as_deref(), as_of);
+        out.push(item);
+    }
+    sort_open_followups(&mut out);
+    Ok(out)
+}
+
+/// 見る日（`YYYY-MM-DD`）の形を検査する（CLI が DB を開く前に呼ぶ）。
+pub fn check_as_of(as_of: &str) -> Result<()> {
+    parse_business_date(as_of).map(|_| ())
+}
+
+// ---------------------------------------------------------------------------
+// 純粋な計算（DB を使わない）
+// ---------------------------------------------------------------------------
+
+/// 実施の記録のキー。
+fn record_key(hubspot_deal_id: &str, stage: &str, entered_at: &str) -> String {
+    format!("{RECORD_KEY_PREFIX}:{hubspot_deal_id}:{stage}:{entered_at}")
+}
+
+/// 準備の状態の順（小さい方が前）。知らない状態は `None`。
+fn prep_status_rank(status: &str) -> Option<u8> {
+    match status {
+        "not_started" => Some(0),
+        "drafting" => Some(1),
+        "ready" => Some(2),
+        "used" => Some(3),
+        _ => None,
+    }
+}
+
+/// 外部の参照（`external_kind` と `external_ref` の組み合わせ）が許されるか。
+///
+/// - `none`: `external_ref` は NULL。
+/// - `url`: `https://` で始まる文字列だけ。
+/// - `jobgen_auto_run`・`report_slides`: 空でない文字列。
+/// - それ以外の `external_kind` はエラー。
+fn check_external(external_kind: &str, external_ref: Option<&str>) -> Result<()> {
+    match external_kind {
+        "none" => {
+            if external_ref.is_some() {
+                bail!("external_kind が none のときは external_ref を渡せません");
+            }
+        }
+        "url" => {
+            if !external_ref.is_some_and(|reference| reference.starts_with("https://")) {
+                bail!("external_kind が url のときは https:// で始まる external_ref が必要です");
+            }
+        }
+        "jobgen_auto_run" | "report_slides" => {
+            if !external_ref.is_some_and(|reference| !reference.is_empty()) {
+                bail!("external_kind が jobgen_auto_run / report_slides のときは空でない external_ref が必要です");
+            }
+        }
+        _ => bail!("external_kind が違います（none / url / jobgen_auto_run / report_slides）"),
+    }
+    Ok(())
+}
+
+/// `auto:v{数字}` の形か（議事を作った人が自動の手順のとき）。
+fn is_auto_produced_by(value: &str) -> bool {
+    match value.strip_prefix("auto:v") {
+        Some(version) => !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()),
+        None => false,
+    }
+}
+
+/// `YYYY-MM-DD` の業務日として読む。それ以外はエラー（入力の本文は出さない）。
+fn parse_business_date(text: &str) -> Result<NaiveDate> {
+    let bytes = text.as_bytes();
+    let shape = bytes.len() == 10
+        && [0, 1, 2, 3, 5, 6, 8, 9]
+            .iter()
+            .all(|&i| bytes[i].is_ascii_digit())
+        && bytes[4] == b'-'
+        && bytes[7] == b'-';
+    if !shape {
+        return Err(anyhow!(
+            "業務日の形が違います（YYYY-MM-DD で指定してください）"
+        ));
+    }
+    NaiveDate::parse_from_str(text, "%Y-%m-%d")
+        .map_err(|_| anyhow!("業務日の形が違います（YYYY-MM-DD で指定してください）"))
+}
+
+/// 期限切れか。`due_date` があって `due_date < as_of` なら true（当日は期限切れでない）。
+///
+/// どちらも `YYYY-MM-DD` の形（`open_followups` が先に検査する）なので、文字列の比較でよい。
+fn is_overdue(due_date: Option<&str>, as_of: &str) -> bool {
+    due_date.is_some_and(|due_date| due_date < as_of)
+}
+
+/// `due_date` の早い順（NULL は最後）、同じなら `task_id` の順。
+fn sort_open_followups(rows: &mut [OpenFollowup]) {
+    rows.sort_by(|left, right| {
+        let by_due_date = match (&left.due_date, &right.due_date) {
+            (Some(left), Some(right)) => left.cmp(right),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        };
+        by_due_date.then_with(|| left.task_id.cmp(&right.task_id))
+    });
+}
+
+// ---------------------------------------------------------------------------
+// DB への読み書き
+// ---------------------------------------------------------------------------
+
+/// MTG の実施の記録（CS の案件がある取引の、ステージの対応があるもの）。
+///
+/// ステージ ID だけで見る（対応表にパイプラインの列が無い）。`engagement_id`・時刻・ステージの順。
+fn held_records(conn: &Connection) -> Result<Vec<HeldRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT e.engagement_id, d.hubspot_deal_id, h.stage, h.entered_at, m.kind, m.seq
+           FROM ops_deal_stage_history h
+           JOIN ops_cs_meeting_stage_map m ON m.stage = h.stage
+           JOIN ops_cs_engagements e ON e.deal_id = h.deal_id
+           JOIN ops_deals d ON d.deal_id = h.deal_id
+          ORDER BY e.engagement_id, h.entered_at, h.stage",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(HeldRecord {
+            engagement_id: row.get(0)?,
+            hubspot_deal_id: row.get(1)?,
+            stage: row.get(2)?,
+            entered_at: row.get(3)?,
+            kind: row.get(4)?,
+            seq: row.get(5)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// 実施の記録のキーが既に使われているか。
+fn key_used(conn: &Connection, key: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (
+           SELECT 1 FROM ops_cs_meetings
+            WHERE (source = 'hubspot' AND source_key = ?1) OR held_source_key = ?1
+         )",
+        params![key],
+        |row| row.get(0),
+    )?)
+}
+
+/// 同じ案件・種類・回で、実施がまだ入っていない人の予定の行（`scheduled_at` がいちばん早い行）。
+///
+/// `seq` は NULL どうしも同じとみなす。`scheduled_at` が NULL の行は後ろに回す。
+fn planned_meeting(
+    conn: &Connection,
+    engagement_id: i64,
+    kind: &str,
+    seq: Option<i64>,
+) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT cs_meeting_id FROM ops_cs_meetings
+              WHERE engagement_id = ?1 AND kind = ?2 AND seq IS ?3
+                AND source = 'manual' AND held_at IS NULL
+              ORDER BY scheduled_at IS NULL, scheduled_at, cs_meeting_id
+              LIMIT 1",
+            params![engagement_id, kind, seq],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn engagement_exists(conn: &Connection, engagement_id: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM ops_cs_engagements WHERE engagement_id = ?1)",
+        params![engagement_id],
+        |row| row.get(0),
+    )?)
+}
+
+fn member_exists(conn: &Connection, member_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM ops_members WHERE member_id = ?1)",
+        params![member_id],
+        |row| row.get(0),
+    )?)
+}
+
+fn prep_kind_exists(conn: &Connection, kind: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM ops_cs_prep_kinds WHERE kind = ?1)",
+        params![kind],
+        |row| row.get(0),
+    )?)
+}
+
+fn meeting_exists(conn: &Connection, cs_meeting_id: i64) -> Result<bool> {
+    Ok(meeting_engagement(conn, cs_meeting_id)?.is_some())
+}
+
+/// MTG が属する案件（知らない MTG なら `None`）。
+fn meeting_engagement(conn: &Connection, cs_meeting_id: i64) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT engagement_id FROM ops_cs_meetings WHERE cs_meeting_id = ?1",
+            params![cs_meeting_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn manual_key_exists(conn: &Connection, source_key: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (
+           SELECT 1 FROM ops_cs_meetings WHERE source = 'manual' AND source_key = ?1
+         )",
+        params![source_key],
+        |row| row.get(0),
+    )?)
+}
+
+fn followup_key_exists(conn: &Connection, source_key: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM ops_cs_followup_tasks WHERE source_key = ?1)",
+        params![source_key],
+        |row| row.get(0),
+    )?)
+}
+
+/// 議事の状態（議事が無ければ `None`）。
+fn minutes_status(conn: &Connection, cs_meeting_id: i64) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT status FROM ops_cs_minutes WHERE cs_meeting_id = ?1",
+            params![cs_meeting_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// 宿題の状態（宿題が無ければ `None`）。
+fn followup_status(conn: &Connection, task_id: i64) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT status FROM ops_cs_followup_tasks WHERE task_id = ?1",
+            params![task_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// 宿題の状態を変える（1 トランザクション）。許されない変更はエラーで何も変えない。
+///
+/// `issued_at`・`closed_at` は、渡したときだけ書き換える（渡さなければ今の値を残す）。
+fn change_followup_status(
+    conn: &mut Connection,
+    task_id: i64,
+    allowed_from: &[&str],
+    to: &str,
+    issued_at: Option<&str>,
+    closed_at: Option<&str>,
+) -> Result<()> {
+    let tx = conn.transaction()?;
+    let Some(current) = followup_status(&tx, task_id)? else {
+        bail!("知らない宿題です（task_id {task_id}）");
+    };
+    if !allowed_from.contains(&current.as_str()) {
+        bail!("この状態からは変更できません（task_id {task_id}・今の状態 {current}）");
+    }
+    tx.execute(
+        "UPDATE ops_cs_followup_tasks
+            SET status = ?2, issued_at = COALESCE(?3, issued_at), closed_at = COALESCE(?4, closed_at)
+          WHERE task_id = ?1",
+        params![task_id, to, issued_at, closed_at],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 単体テスト（DB を使わない純粋な計算）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn followup(task_id: i64, due_date: Option<&str>) -> OpenFollowup {
+        OpenFollowup {
+            task_id,
+            engagement_id: 1,
+            cs_meeting_id: 1,
+            party: "us".to_string(),
+            title: "架空の宿題".to_string(),
+            due_date: due_date.map(str::to_string),
+            status: "draft".to_string(),
+            issued_at: None,
+            overdue: false,
+        }
+    }
+
+    #[test]
+    fn 実施の記録のキーの形() {
+        assert_eq!(
+            record_key("r5-d-1", "52016154", "2027-01-20T05:00:00Z"),
+            "stage:r5-d-1:52016154:2027-01-20T05:00:00Z"
+        );
+    }
+
+    #[test]
+    fn 準備の状態の順() {
+        assert_eq!(prep_status_rank("not_started"), Some(0));
+        assert_eq!(prep_status_rank("drafting"), Some(1));
+        assert_eq!(prep_status_rank("ready"), Some(2));
+        assert_eq!(prep_status_rank("used"), Some(3));
+        assert_eq!(prep_status_rank("xyz"), None);
+        assert_eq!(prep_status_rank(""), None);
+    }
+
+    #[test]
+    fn 外部の参照の組み合わせ() {
+        assert!(check_external("none", None).is_ok());
+        assert!(check_external("none", Some("https://example.invalid/")).is_err());
+        assert!(check_external("url", Some("https://example.invalid/deck")).is_ok());
+        assert!(check_external("url", Some("http://example.invalid/")).is_err());
+        assert!(check_external("url", Some("")).is_err());
+        assert!(check_external("url", None).is_err());
+        assert!(check_external("jobgen_auto_run", Some("run-1")).is_ok());
+        assert!(check_external("jobgen_auto_run", Some("")).is_err());
+        assert!(check_external("jobgen_auto_run", None).is_err());
+        assert!(check_external("report_slides", Some("slides-1")).is_ok());
+        assert!(check_external("report_slides", Some("")).is_err());
+        assert!(check_external("xyz", None).is_err());
+    }
+
+    #[test]
+    fn 議事を作った人の形() {
+        assert!(is_auto_produced_by("auto:v1"));
+        assert!(is_auto_produced_by("auto:v12"));
+        assert!(!is_auto_produced_by("auto:v"));
+        assert!(!is_auto_produced_by("auto:v1a"));
+        assert!(!is_auto_produced_by("auto:1"));
+        assert!(!is_auto_produced_by("bot"));
+        assert!(!is_auto_produced_by("m-006"));
+    }
+
+    #[test]
+    fn 業務日の形() {
+        assert!(parse_business_date("2027-01-27").is_ok());
+        assert!(parse_business_date("2027-1-27").is_err());
+        assert!(parse_business_date("2027-02-30").is_err());
+        assert!(parse_business_date("2027-01-27T00:00:00Z").is_err());
+        assert!(parse_business_date("").is_err());
+    }
+
+    #[test]
+    fn 当日は期限切れでない() {
+        assert!(!is_overdue(Some("2027-01-27"), "2027-01-27"));
+        assert!(is_overdue(Some("2027-01-27"), "2027-01-28"));
+        assert!(!is_overdue(Some("2027-01-27"), "2027-01-26"));
+        assert!(!is_overdue(None, "2027-01-28"));
+    }
+
+    #[test]
+    fn 未完了の宿題は期限の早い順で期限なしは最後() {
+        let mut rows = vec![
+            followup(3, None),
+            followup(2, Some("2027-01-27")),
+            followup(1, Some("2027-01-27")),
+            followup(5, Some("2027-01-22")),
+            followup(4, None),
+        ];
+        sort_open_followups(&mut rows);
+        assert_eq!(
+            rows.iter().map(|row| row.task_id).collect::<Vec<_>>(),
+            vec![5, 1, 2, 3, 4]
+        );
+    }
+}
