@@ -1,0 +1,106 @@
+# RL14: 月の予実・配布の回・CS の割り振りを CSV に書き出す
+
+- ブランチ: `task/RL14-summary-export`（`origin/main` から）
+- 前提: RL02（#606）と RL02a、RL16 がマージ済み。RL05 は済み
+- 外部サービス: **触らない**（手元の DB を読んで CSV を書くだけ）
+- マイグレーション番号: なし（表・ビューを足さない）
+- 決まり: [`README.md`](README.md)。決定: [`rikurozi-ops-jan-mock-plan.md`](../../architecture/rikurozi-ops-jan-mock-plan.md) §2.2・§5（2026-12-18 オーナー: おすすめどおり）
+
+## 目的
+
+1 月のモック版では画面（RL15）はまだ無い（2 月以降）。マネジメントする人が本物のデータの数を見られるように、月の予実（メンバー・ユニット・部門）、配布の回の消化と結果、CS の割り振りの状態を、表計算で開ける CSV にする。数え方は RL02・RL02a・RL05・RL16 のビューと関数をそのまま使い、このタスクで新しい定義を作らない。
+
+- データの欠け（担当の分からない発信など）は RL13 の点検で別に出す。このタスクは数えられた分だけを出す。
+- 書き出したファイルは手元にだけ置く（`data/rikurozi_ops/` の下。コミットしない）。
+
+## 触るファイル
+
+| ファイル | 内容 |
+|---|---|
+| `src/rikurozi_ops/summary_export.rs` | 新規 |
+| `src/rikurozi_ops/mod.rs` | `pub mod summary_export;`・`#[cfg(test)] mod tests_rl14;` |
+| `src/rikurozi_ops/cli.rs` | サブコマンド `export-summary` を足す |
+| `src/rikurozi_ops/tests_rl14.rs` | 新規 |
+
+## やること
+
+`pub fn export_summary(conn: &Connection, month: &str, as_of: &str, out_dir: &Path) -> anyhow::Result<SummaryExport>`
+
+- `month` は `YYYY-MM`、`as_of` は `YYYY-MM-DD` で、`as_of` が `month` の中でなければエラー。`as_of` が `ops_calendar_days` に無ければエラー「暦に {as_of} がありません」。`out_dir` は無いか空のディレクトリ（ファイルがあればエラーで、何も書かない）。DB には書かない。
+- 3 つのファイルを書く（UTF-8・見出しあり・カンマ区切り。表計算で文字化けしないよう、先頭に BOM を付ける）。途中でエラーになったら、書きかけのファイルを消す。
+
+### 1. `progress.csv`（月の予実）
+
+見出し `scope_type,scope_id,metric,metric_label,actual,target,pace_target,business_day_seq,business_days_in_month`。
+
+- 行: RL02 の `ops_v_member_monthly_progress`（`scope_type` = `member`）・`ops_v_unit_monthly_progress`（`unit`）・`ops_v_department_monthly_progress`（`department`）の、`day = as_of` の行。
+- `metric_label`: `ops_metrics.label`（RL16 のあとは `calls` が「発信数」、`connected_calls` が「架電数」）。
+- `target`: ビューの値。NULL は空。
+- `business_day_seq`・`business_days_in_month`: RL02 の `ops_v_business_day_progress` の `as_of` の行。
+- `pace_target`: その日までに届いていたい数 = `target × business_day_seq ÷ business_days_in_month`（整数で割り、端数を切り捨て）。`target` が空・`business_days_in_month` が 0 なら空。
+- 並び: `scope_type`（`member`・`unit`・`department` の順）→ `scope_id` → `metric`（RL02 の `report.rs` の `METRICS` の順: `calls`・`connected_calls`・`contacts`・`decision_maker_contacts`・`appointments`・`meetings_held`・`yomi`・`won`・`lost`。`METRICS` を `pub` にして使ってよい）。
+
+### 2. `batches.csv`（配布の回）
+
+見出し `batch_id,distributed_on,closes_on,deals_total,deals_called,deals_contact_only,appointments,meetings_held,won`。
+
+- 行: `ops_list_batches` のうち `distributed_on <= as_of` の回。`batch_id` の順。月で絞らない（前の月に配った回も、まだ結果を見ている間は要るため）。
+- `deals_total`・`deals_called`・`deals_contact_only`: RL02（と RL02a）の `consumption` の、その回・`as_of` の `total` の行。
+- `appointments`・`meetings_held`・`won`: RL02 の `ops_v_batch_outcomes` のその回の行のうち、`appointment_date`・`meeting_held_date`・`won_date` がそれぞれ NULL でなく `as_of` 以下の行の数。
+- `closes_on` が NULL なら空。
+
+### 3. `cs.csv`（CS の割り振り）
+
+見出し `received,assigned,unmapped,unassigned,first_assigned,avg_days_to_first_assign` の 1 行。
+
+- 対象: RL05 の `assignment_status(conn, as_of)` の行のうち、`received_date` が `month` の中のもの。
+- `assigned`・`unmapped`・`unassigned`: `state` ごとの数。`first_assigned`: `days_to_first_assign` が NULL でない行の数。`avg_days_to_first_assign`: その平均（小数 1 桁に四捨五入、`first_assigned` が 0 なら空）。
+
+### CLI
+
+`export-summary [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR`。出力は `progress_rows=N batches=N cs_received=N`。エラーは終了コード 1。`USAGE` に 1 行足す。
+
+## テスト（`tests_rl14.rs`）
+
+**A. 予実と CS**: 一時ディレクトリの DB に `migrate` → `load_sample`（`now` = `2027-01-14T03:00:00Z`）→ `ingest_file(fixtures/ingest/rl04.jsonl)` → `ingest_file(fixtures/ingest/rl05.jsonl)` → `derive_funnel_events(1)` → `cs::sync_engagements`。`month` = `2027-01`、`as_of` = `2027-01-14`。
+
+1. `progress.csv` に次の行がある（ほかの行もある）。RL16 で契約種別 `CS-` の取引（2027-01-13 の商談・成約）は数えない:
+   ```
+   member,m-002,calls,発信数,13,400,168,8,19
+   member,m-002,appointments,アポ数,1,10,4,8,19
+   member,m-002,meetings_held,商談数,5,,,8,19
+   member,m-002,won,成約数,1,,,8,19
+   unit,u-fs-1,calls,発信数,18,1200,505,8,19
+   unit,u-fs-1,meetings_held,商談数,6,,,8,19
+   department,fs,appointments,アポ数,4,60,25,8,19
+   ```
+2. `progress.csv` の行の数が、3 つのビューの `day = '2027-01-14'` の行の数の合計と同じ（テストの中で SQL で数える）。並びが 1 の決まりのとおり（`member` の行がすべて `unit` より前、同じ `scope_id` の中で `calls` が `connected_calls` より前）。
+3. `cs.csv` が `received,assigned,unmapped,unassigned,first_assigned,avg_days_to_first_assign` / `4,1,1,2,3,0.0`。`as_of` = `2027-01-31` にすると `6,3,1,2,5,0.0`。
+4. 戻り値（CLI の出力）の `cs_received` が 4。
+5. エラー: `as_of` = `2027-02-01`（月の外）、`month` = `2027-1`、`as_of` を暦に無い日にする（`ops_calendar_days` から `2027-01-14` を消した写し）、`out_dir` にファイルがある。どれも `out_dir` に何も書かない。
+6. ファイルの先頭 3 バイトが BOM（`EF BB BF`）。
+
+**B. 配布の回**: 一時ディレクトリの DB に `migrate` → `load_sample` → RL02 の `cli::load_sample_rl02`。テストの中で 2027-02 の暦（28 日、土日を休み）を `ops_calendar_days` に足す。`month` = `2027-02`、`as_of` = `2027-02-28`。
+
+7. `batches.csv` の `batch_id` = 3 の行の `deals_total,deals_called,deals_contact_only` が `2,2,1`（RL02a の仕様の期待値と同じ）。
+8. どの行も、`deals_*` が `consumption` の `total` の行と同じ、`appointments`・`meetings_held`・`won` がテストの中で `ops_v_batch_outcomes` を SQL で数えた値と同じ。
+9. `distributed_on` が `as_of` より後の回は行に無い。
+
+**CLI**: A の DB で `export-summary --month 2027-01 --as-of 2027-01-14 --out-dir <一時ディレクトリ>` → 終了コード 0、出力の `cs_received=4`。`--month` が無いと終了コード 1。
+
+## 受け入れ条件
+
+1. `cargo fmt -- --check` が通る。
+2. `cargo test --lib rikurozi_ops` が全部通る。
+3. `git diff --stat $(git merge-base origin/main HEAD)` に「触るファイル」以外が出ない。
+4. 本物のデータで書き出したファイル・数を PR に貼らない。
+
+## やらないこと
+
+- 新しい数え方を作ること（ビューと関数をそのまま使う）。
+- 欠けの一覧（RL13 の担当）。
+- 画面（RL15、2 月以降）。Google スプレッドシートなど外への書き出し。
+
+## 分からないとき
+
+README の「分からないとき」に従う。RL02・RL02a のビューや関数の名前が、マージされたものとこの仕様書で違うときは、マージされたものに合わせ、PR に書く。

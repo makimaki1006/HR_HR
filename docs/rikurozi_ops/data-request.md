@@ -1,0 +1,100 @@
+# 本物のデータの受け渡し（1 月のモック版）
+
+- 作成: 2026-12-18
+- 対象: 1 月のモック版に入れる HubSpot と Zoom Phone のデータ。出すのは HR_HR を操作している別のセッション、受け取って取り込むのは rikurozi_ops（RL11・RL12 の変換 → RL03 の取り込み）
+- 決定（2026-12-18 オーナー）: 読む期間は 2026-09 から（直近 3 か月）。読み取り専用の鍵は発行しない。本物のデータは、HR_HR を操作している別のセッションがファイルにして出す。置き場所はリポジトリの外にし、実データはコミットしない
+
+この文書は、そのセッションに渡す依頼文の案（1 章）と、ファイルの形の決まり（2〜4 章）。変換（RL11・RL12）はこの形だけを読む。形を変えるときは、この文書と RL11・RL12 の仕様書を同じ PR で直す。
+
+## 1. 依頼文の案（そのまま渡せる形）
+
+> rikurozi_ops（リクロジ FS・CS のデータ基盤のモック版）に入れる本物のデータを、ファイルにして出してください。読むだけで、HubSpot・Zoom には何も書き込まないでください。
+>
+> **期間**: 2026-09-01 〜 依頼した日の前日（日本時間の日付、両端を含む）。2 回目からは、前回の終わりの翌日から依頼した日の前日まで。
+>
+> **置き場所**: `~/rikurozi-ops-handoff/<出した日 YYYY-MM-DD>/hubspot/` と `~/rikurozi-ops-handoff/<出した日 YYYY-MM-DD>/zoom/`。どの Git リポジトリの中にも置かないでください（HR_HR は公開リポジトリです）。ディレクトリは本人だけが読めるようにしてください（`chmod 700`）。
+>
+> **出すもの**: 下の「ファイルの形」（この文書の 2〜4 章）のとおり。HubSpot は取引・取引のステージと担当の履歴・許可した項目・通話（外向き）と、それらの関連の ID。Zoom Phone は外向きの通話ログ。どちらも、担当者・ユーザーの一覧（ID とメールだけ）。
+>
+> **出さないもの**: 取引名・会社名・コンタクトの名前と連絡先・担当者の名前・通話の本文・録音・文字起こし・メール・メモ・ミーティング・タスク。電話番号は末尾 9 桁だけにしてから書いてください。Zoom は他部署のユーザーの発信を除いてください（部署の名前の一覧はこちらから別に渡します。リポジトリには書きません）。
+>
+> **最後に**: 各ディレクトリの `manifest.json` を最後に書いてください（途中で止まったときは書かない）。終わったら、ディレクトリのパスと `manifest.json` の `counts` を返してください（件数は公開の場所に貼らないでください）。
+>
+> **分からないとき**: 形がこの文書のとおりに作れない所（API の応答の形が違う、項目が無いなど）は、推測で埋めずに、その所を返してください。
+
+## 2. 共通の決まり
+
+- 文字コードは UTF-8（BOM なし）。JSON は 1 ファイル 1 つの JSON。CSV は見出しの行あり・カンマ区切り。
+- 日時は HubSpot・Zoom が返した形のまま（UTC の ISO 8601）。
+- 期間の `since`・`until` は日本時間の日付 `YYYY-MM-DD`（両端を含む）。「期間の中」は `since` の日本時間 0 時から `until` の翌日の日本時間 0 時の前まで。
+- ファイル名の `NNNN` は 0001 からの通し番号（ページや 100 件ずつの束ごと）。変換は名前の順に読むので、番号は 4 桁で揃える。
+- `manifest.json` は最後に書く。変換は `manifest.json` が無いディレクトリを受け付けない。`counts` の数が中身と合わないときも受け付けない（途中で切れたファイルを取り込まないため）。
+- 個人情報の決まり（決定: §5 項目 5）: 名前・連絡先は書かない。電話番号は末尾 9 桁（数字だけを取り出し、9 桁以上なら末尾 9 桁、足りなければ null）。変換の側でも同じ処理をもう一度かけ、名前の項目は読まない（出し忘れがあっても取り込みには入らない）が、ファイルに書かないのが先。
+
+## 3. HubSpot（`hubspot/`）
+
+### 3.1 何を読むか
+
+| 対象 | 条件 |
+|---|---|
+| 取引 | パイプラインが下の「対象のパイプライン」のどれかで、`hs_lastmodifieddate` が期間の中。加えて、下の通話に関連する取引（通話 → 取引、通話 → コンタクト → 取引）。パイプラインが対象外の取引は、出しても変換で捨てる |
+| 通話 | `hs_timestamp` が期間の中、`hs_call_direction` が `OUTBOUND` |
+| 関連 | 通話 → 取引、通話 → コンタクト、コンタクト → 取引、取引 → 会社、取引 → 取引（ID だけ） |
+| 定義 | 取引のパイプラインとステージの定義、担当者の一覧（ID・メール・無効か） |
+
+**対象のパイプライン**（ID は main のコードにあるもの）: `default`（リクロジ受注管理_アポ前）、`753186575`（bpo_リクロジ）、`21724969`（リクロジ受注管理_商談）、`62583420`（リクロジ_商談済リード）、`913508269`（新 商談実施済リード）、`21596025`（リクロジ_納品管理）、`22417753`（商談管理_計上）。そのうち **計上のパイプライン** は `22417753`。
+
+**取引で読む項目**（`properties`）: `pipeline`・`dealstage`・`createdate`・`hs_lastmodifieddate`・`hubspot_owner_id`・`contract_type`・`number_of_sales`・`shoudanzokusei`・`hs_object_source`・`hs_object_source_detail_1`・`aposyutokubi`・`bpo_appo_date`・`contract_start_date`・`scheduled_business_meeting_date`。`dealname` は読まない。
+
+**取引で履歴を読む項目**（`propertiesWithHistory`）: `dealstage`・`pipeline`・`hubspot_owner_id`・`consultant`・`aposyutokusya`・`bpo_26`・`bpo_56`・`bpo_51`・`nitteigiri`・`shoudanzokusei`・`aposyutokubi`・`bpo_appo_date`。HubSpot は 1 項目あたり新しい順に 20 件までしか返さない。そのまま出してよい（2 回目以降を続けて出せば、取り込みの側で積み上がる）。
+
+**通話で読む項目**: `hs_timestamp`・`hs_call_direction`・`hubspot_owner_id`・`hs_call_duration`・`hs_call_to_number`（末尾 9 桁にしてから書く）・`hs_lastmodifieddate`。本文（`hs_call_body`）は読まない。
+
+### 3.2 ファイル
+
+| ファイル | 中身（HubSpot の API の応答と同じ形） |
+|---|---|
+| `pipelines.json` | `GET /crm/v3/pipelines/deals` の応答（`{"results":[{"id","label","stages":[{"id","label"}]}]}`） |
+| `hubspot_stages.csv` | 見出し `pipeline,stage,label`。`pipelines.json` の全ステージ（パイプライン ID・ステージ ID の順） |
+| `hubspot_owners.csv` | 見出し `owner_id,email,archived`（`archived` は `true`/`false`）。有効と無効の両方。名前は書かない |
+| `deals-batch-NNNN.json` | `POST /crm/v3/objects/deals/batch/read`（`properties` と `propertiesWithHistory` は 3.1 のとおり）の応答。`{"results":[{"id","properties":{…},"propertiesWithHistory":{…}}]}` |
+| `calls-search-NNNN.json` | `POST /crm/v3/objects/calls/search` の応答（`{"total","results":[{"id","properties":{…}}]}`）。`hs_call_to_number` は末尾 9 桁にしたもの |
+| `assoc-calls-deals-NNNN.json` | `POST /crm/v4/associations/calls/deals/batch/read` の応答（`{"results":[{"from":{"id"},"to":[{"toObjectId","associationTypes":[…]}]}]}`） |
+| `assoc-calls-contacts-NNNN.json` | 同じく通話 → コンタクト |
+| `assoc-contacts-deals-NNNN.json` | 同じくコンタクト → 取引（`assoc-calls-contacts` に出たコンタクトの分） |
+| `assoc-deals-companies-NNNN.json` | 同じく取引 → 会社（`deals-batch` の取引の分）。`associationTypes` は消さない（`typeId` 5 が主の会社） |
+| `assoc-deals-deals-NNNN.json` | 同じく取引 → 取引（`deals-batch` の取引の分） |
+| `manifest.json` | `{"format":1,"since":"YYYY-MM-DD","until":"YYYY-MM-DD","pipelines":[…],"accounting_pipelines":["22417753"],"fetched_at":"<UTC の ISO 8601>","counts":{"deals":<deals-batch の results の合計>,"calls":<calls-search の results の合計>}}` |
+
+- HubSpot の Search は 1 回の条件で 1 万件までしか返さない。超えるときは期間を分けて読み、ファイルの通し番号を続ける（同じ通話が 2 回出ても、変換は ID で 1 つにする）。
+- 同じ取引が 2 つの `deals-batch` に出たときは、変換は後のファイルのものを使う。
+
+## 4. Zoom Phone（`zoom/`）
+
+### 4.1 何を読むか
+
+- 通話ログ（`GET /v2/phone/call_logs`）: 期間の中の各日（日本時間）。`direction` が `outbound` のものだけ。部署の名前の一覧（別に渡す）にあるユーザーの発信だけ。ユーザーの一覧に無い `user_id` の発信は残す。
+- ユーザーの一覧（`GET /v2/phone/users`）: 部署の名前の一覧にあるユーザーだけ。
+
+### 4.2 ファイル
+
+| ファイル | 中身 |
+|---|---|
+| `zoom_phone_users.csv` | 見出し `user_id,email,department`。名前は書かない |
+| `call-logs-YYYY-MM-DD-NNNN.json` | `{"call_logs":[{"id","user_id","direction","start_time","duration","result","callee_number"}]}`。日付は日本時間の日。欄はこの 7 つだけ（`caller_number`・名前の欄は書かない）。`callee_number` は末尾 9 桁 |
+| `manifest.json` | `{"format":1,"since":"YYYY-MM-DD","until":"YYYY-MM-DD","fetched_at":"<UTC の ISO 8601>","departments_filtered":true,"counts":{"days":<日数>,"calls":<call-logs の call_logs の合計（重なりを含む）>}}`。部署の名前は書かない |
+
+- Zoom はページの境目で同じ行を返すことがある。そのまま出してよい（変換が ID で 1 つにする）。
+- Zoom の 1 日の呼び出しの上限はアカウントで共有し、HR_HR のアプリも使う。初回（2026-09-01 から）は月ごとに分けて、何日かに分けて出してよい（そのときは月ごとに別のディレクトリにし、それぞれに `manifest.json` を書く）。
+
+## 5. 受け取ったあと（rikurozi_ops の側）
+
+```sh
+cargo run -q --bin rikurozi_ops -- hubspot-export --in ~/rikurozi-ops-handoff/<日>/hubspot --out data/rikurozi_ops/jsonl/<日>-hubspot.jsonl
+cargo run -q --bin rikurozi_ops -- zoom-export --in ~/rikurozi-ops-handoff/<日>/zoom --out data/rikurozi_ops/jsonl/<日>-zoom.jsonl
+cargo run -q --bin rikurozi_ops -- ingest --file data/rikurozi_ops/jsonl/<日>-hubspot.jsonl
+cargo run -q --bin rikurozi_ops -- ingest --file data/rikurozi_ops/jsonl/<日>-zoom.jsonl
+cargo run -q --bin rikurozi_ops -- org-import --dir <対応表のディレクトリ>   # RL10。hubspot_owners.csv・zoom_phone_users.csv をここに写す
+```
+
+あとの順番（対応表 → 出来事 → 点検 → 集計の書き出し）は [`tasks/README.md`](tasks/README.md) の「1 月の流し方」。`data/rikurozi_ops/` はコミットしない（`.gitignore` 済み）。

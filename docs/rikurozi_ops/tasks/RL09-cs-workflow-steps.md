@@ -1,7 +1,8 @@
 # RL09: CS の業務の段階（チェック表と期限）
 
 - ブランチ: `task/RL09-cs-steps`
-- 前提: RL06 がマージ済み（MTG・準備・議事・宿題を使う）
+- 前提: RL06 がマージ済み（MTG・準備・議事・宿題を使う）。RL06a（人が「実施した」を付ける）は無くても動く（`ops_cs_meetings.held_date` を読むだけなので、RL06a の後はステージの記録と人の記録の両方から実施が入る）
+- 直し（2026-12-18、1 月の道筋の決定。[`rikurozi-ops-jan-mock-plan.md`](../../architecture/rikurozi-ops-jan-mock-plan.md) §4.1）: 初回 MTG の実施が無い案件で起点を代える設定 `cs_step.kickoff_fallback` を足した（既定は代えない）。契約開始日は RL16 で取り込みの許可リストに入る
 - 外部サービス: **触らない**
 - マイグレーション番号: `0009`
 - 決まり: [`README.md`](README.md)。設計: [`rikurozi-ops-data-foundation.md`](../../architecture/rikurozi-ops-data-foundation.md) §3.5「CS の業務の段階」・§6.8
@@ -113,6 +114,7 @@ CS の案件 1 件ごとに、受注から運用までの **業務の段階**（
 | key | value | note |
 |---|---|---|
 | `cs_step.contract_start_property` | `contract_start_date` | 契約開始日を読む取引の項目の名前 |
+| `cs_step.kickoff_fallback` | `none` | [仮] 初回 MTG の実施が無い案件で、`kickoff_held` の起点と週の行の始まりを何で代えるか。`none`（代えない）か `contract_start`（契約開始日。下の 3 の `contract_start` と同じ読み方）。2026-12-18 時点で未決なので既定は代えない |
 
 ### 2. どの行を出すか（`pub fn step_board(conn: &Connection, as_of: &str, engagement_id: Option<i64>) -> anyhow::Result<Vec<StepRow>>`）
 
@@ -121,7 +123,7 @@ CS の案件 1 件ごとに、受注から運用までの **業務の段階**（
 - 段階: `active=1` の定義。案件 × 定義で次の行を出す。
   - `scope='engagement'`: 1 行。`scope_ref` は空文字。
   - `scope='meeting'`: その案件の `ops_cs_meetings` のうち、`held_date <= as_of` か `scheduled_at` がある MTG ごとに 1 行（`meeting_kind` があればその種類だけ）。`scope_ref` は `cs_meeting_id`。
-  - `scope='week'`: 案件の初回 MTG の実施日（下の `kickoff_held`）を含む週の月曜から、`as_of` を含む週の月曜まで、週ごとに 1 行。`scope_ref` はその月曜。初回 MTG を実施していなければ出さない。
+  - `scope='week'`: 案件の初回 MTG の実施日（下の `kickoff_held` の起点。代わりの起点を含む）を含む週の月曜から、`as_of` を含む週の月曜まで、週ごとに 1 行。`scope_ref` はその月曜。起点が無ければ出さない。起点が `as_of` より後なら出さない。
 - 並び: engagement_id、定義の seq、MTG の段階は cs_meeting_id の順、週は古い順。
 
 ### 3. 期限（`due_date`）
@@ -132,13 +134,13 @@ CS の案件 1 件ごとに、受注から運用までの **業務の段階**（
 |---|---|
 | `received` | 案件の `received_date` |
 | `contract_start` | 取引の `ops_deal_properties` のうち、名前が `cs_step.contract_start_property` の値の先頭 10 文字（`YYYY-MM-DD` の日付として正しいときだけ。違えば起点なし） |
-| `kickoff_held` | その案件の `kind='kickoff'` の MTG のうち `held_date <= as_of` でいちばん早い `held_date` |
+| `kickoff_held` | その案件の `kind='kickoff'` の MTG のうち `held_date <= as_of` でいちばん早い `held_date`。無ければ `cs_step.kickoff_fallback` が `contract_start` のときだけ、上の `contract_start` の起点（`as_of` より後なら起点なし） |
 | `meeting` | その MTG の `scheduled_at` の業務日。無ければ `held_date` |
 | `meeting_held` | その MTG の `held_date`（`as_of` より後なら起点なし） |
 | `week` | その週の月曜 |
 
-- `cs_step.contract_start_property` の行が無いときはエラー（黙って既定に戻さない）。
-- 契約開始日の項目は、今の取り込み（RL03 の許可リスト）には入っていない。本番の取り込みで許可リストに足すまでは、起点なしになる（テストは `ops_deal_properties` に行を直接入れて確かめる）。
+- `cs_step.contract_start_property` の行が無いときはエラー（黙って既定に戻さない）。`cs_step.kickoff_fallback` の行が無い・値が `none`・`contract_start` のどちらでもないときもエラー。
+- 契約開始日の項目 `contract_start_date` は RL16 で取り込み（RL03）の許可リストに足す。RL16 より前の DB では起点なしになる（テストは `ops_deal_properties` に行を直接入れて確かめる）。
 
 ### 4. 状態（`state`）と出どころ（`source`）
 
@@ -219,6 +221,12 @@ CS の案件 1 件ごとに、受注から運用までの **業務の段階**（
 - `cs_step.contract_start_property` を `no_such_prop` に変えると、`start_call` の `due_date` が NULL。行を消すと `step_board` がエラー。
 - `ops_deal_properties` の `contract_start_date` を `2027/01/18` に変えると、`start_call` の `due_date` が NULL（エラーにしない）。
 
+**初回 MTG が無い案件の起点**（別のテスト。同じ準備。`r5-d-1` の初回 MTG は 01-20 実施なので、01-19 の時点では無い）
+- 既定（`none`）で `step_board("2027-01-19", Some(E))`: 14 行（案件の段階だけ。週の行は無い）。`job_publish` の `due_date` は NULL。
+- `cs_step.kickoff_fallback` を `contract_start` に UPDATE して `step_board("2027-01-19", Some(E))`: 16 行（案件 14・週 2: `weekly_review` と `application_follow` の `2027-01-18`）。`job_publish` の `due_date` は `2027-01-25`（契約開始日 01-18 + 7）、`job_advice` は `2027-01-21`。
+- 同じ設定で `step_board("2027-01-21", Some(E))` は、上の **`step_board("2027-01-21", Some(E))`** の表と同じ（初回 MTG があるので代わりの起点は使わない。`job_publish` は `2027-01-27`）。
+- `cs_step.kickoff_fallback` を `xyz` にすると `step_board` がエラー。行を消してもエラー。
+
 ## 受け入れ条件
 
 1. `cargo fmt -- --check` が通る。
@@ -235,7 +243,8 @@ CS の案件 1 件ごとに、受注から運用までの **業務の段階**（
 ## やらないこと
 
 - 段階の値・期限・担い手を業務に合わせて決め直すこと（[仮]。オーナーと後で改修する）。「LD」「一次対応」が誰・何かを決めること。
-- 契約開始日を取り込みの許可リストに足すこと（RL03 の範囲。本番の取り込みのタスクで足す）。
+- 契約開始日を取り込みの許可リストに足すこと（RL16 で足す）。
+- `cs_step.kickoff_fallback` の既定を決めること（オーナーの判断待ち。既定は `none`）。
 - 電話・メールの記録（`ops_activities`）から契約開始の連絡を自動で済みにすること（メールはまだ取り込まない。設計 §6.10）。
 - 求人 1 件ごと（求人票 0-420）・応募 1 件ごとの段階（求人・応募のデータはこの基盤に持たない。設計 §6.10）。
 - 週 1 の案件整理の中身（接触の仕方・数字の欄）の形を決めること。今は「済んだか」と証拠の URL・ID だけ。
