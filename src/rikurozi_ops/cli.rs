@@ -21,6 +21,7 @@ const USAGE: &str = "\
   load-sample [--db PATH]  架空のサンプルを入れる（マイグレーションも当てる）
   query [--db PATH] SQL    読み取り専用の SQL を 1 文だけ流す
   ingest [--db PATH] --file PATH  JSONL ファイルを raw → core に取り込む
+  zoom-export --in DIR --out FILE  受け渡しの Zoom Phone の通話ログを JSONL に変換する（--db は取らない）
   reprocess [--db PATH]    参照待ちの版を反映し直す
   derive-events [--db PATH] [--rule-version N]  ステージの記録から出来事を作る
   stage-map-version [--db PATH] --base N --new M --file CSV [--activate]  決まりの表の新しい版を作る
@@ -51,6 +52,7 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "load-sample" => load_sample(&args[1..], now, err),
         "query" => query(&args[1..], out, err),
         "ingest" => ingest(&args[1..], now, out, err),
+        "zoom-export" => zoom_export(&args[1..], out, err),
         "reprocess" => reprocess(&args[1..], now, out, err),
         "derive-events" => derive_events(&args[1..], now, out, err),
         "stage-map-version" => stage_map_version(&args[1..], now, out, err),
@@ -205,6 +207,58 @@ fn ingest(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) 
                 summary.stale,
                 summary.errors
             );
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `zoom-export --in DIR --out FILE`: 受け渡しの Zoom Phone の通話ログを、RL03 の `ingest` に渡せる JSONL にする。
+///
+/// - `--db` は取らない（DB を使わない）。
+/// - `FILE` が既にあればエラー（上書きしない）。
+/// - 出力は `calls=N duplicates=N skipped_calls=N` の 1 行。
+/// - 途中で失敗したら `FILE` を作らない（全部変換できてから書く）。
+fn zoom_export(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some((in_dir, out_file)) = parse_in_out_args(args) else {
+        return usage(err);
+    };
+
+    let result = (|| -> Result<super::zoom_export::ZoomExportSummary> {
+        let out_path = std::path::Path::new(&out_file);
+        if out_path.exists() {
+            anyhow::bail!("出力先のファイルが既にあります（上書きしません）");
+        }
+
+        // 出力先を作る前に、全部変換する（途中で失敗したら、出力先のファイルも親ディレクトリも残さない）。
+        let mut buffer: Vec<u8> = Vec::new();
+        let summary = super::zoom_export::export_dir(std::path::Path::new(&in_dir), &mut buffer)?;
+
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|_| anyhow::anyhow!("出力先の親ディレクトリを作成できません"))?;
+            }
+        }
+        // `create_new` で、既にあるファイルを上書きしないことを確実にする。
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(out_path)
+            .map_err(|_| anyhow::anyhow!("出力先のファイルを作成できません"))?;
+        file.write_all(&buffer)
+            .map_err(|_| anyhow::anyhow!("出力先のファイルに書けません"))?;
+        file.flush()
+            .map_err(|_| anyhow::anyhow!("出力先のファイルに書けません"))?;
+        Ok(summary)
+    })();
+
+    match result {
+        Ok(summary) => {
+            let _ = writeln!(out, "{summary}");
             0
         }
         Err(e) => {
@@ -1068,6 +1122,34 @@ fn parse_file_args(args: &[String]) -> Option<(Option<String>, String)> {
         }
     }
     Some((db, file?))
+}
+
+/// `--in DIR` と `--out FILE` を読む（`--db` は取らない）。
+/// どちらかが無い・値が無い・同じオプションが 2 回・ほかのオプションや位置引数があるときは `None`。
+fn parse_in_out_args(args: &[String]) -> Option<(String, String)> {
+    let mut in_dir = None;
+    let mut out_file = None;
+    let mut i = 0;
+    while i < args.len() {
+        let value = args.get(i + 1)?;
+        match args[i].as_str() {
+            "--in" => {
+                if in_dir.is_some() {
+                    return None;
+                }
+                in_dir = Some(value.clone());
+            }
+            "--out" => {
+                if out_file.is_some() {
+                    return None;
+                }
+                out_file = Some(value.clone());
+            }
+            _ => return None,
+        }
+        i += 2;
+    }
+    Some((in_dir?, out_file?))
 }
 
 /// `--db PATH` と位置引数を読む。`--db` の値が足りないときは `None`。
