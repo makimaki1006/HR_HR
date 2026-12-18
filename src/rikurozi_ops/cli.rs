@@ -6,7 +6,7 @@ use anyhow::Result;
 use std::io::Write;
 use std::path::PathBuf;
 
-use super::{db, readonly, time};
+use super::{db, ingest, readonly, time};
 
 /// `--db` を省略したときの DB の場所。
 const DEFAULT_DB_PATH: &str = "data/rikurozi_ops/mock.db";
@@ -18,6 +18,8 @@ const USAGE: &str = "\
   init-db [--db PATH]      未適用のマイグレーションを当てる
   load-sample [--db PATH]  架空のサンプルを入れる（マイグレーションも当てる）
   query [--db PATH] SQL    読み取り専用の SQL を 1 文だけ流す
+  ingest [--db PATH] --file PATH  JSONL ファイルを raw → core に取り込む
+  reprocess [--db PATH]    参照待ちの版を反映し直す
 --db を省略したときは環境変数 RIKUROZI_OPS_DB_PATH、無ければ data/rikurozi_ops/mock.db";
 
 /// サブコマンド以降（プログラム名を含まない）を受け取り、終了コードを返す。
@@ -29,6 +31,8 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "init-db" => init_db(&args[1..], now, out, err),
         "load-sample" => load_sample(&args[1..], now, err),
         "query" => query(&args[1..], out, err),
+        "ingest" => ingest(&args[1..], now, out, err),
+        "reprocess" => reprocess(&args[1..], now, out, err),
         _ => {
             // 入力されたサブコマンド名（入力の本文）は出さない。
             let _ = writeln!(err, "知らないサブコマンドです");
@@ -134,6 +138,96 @@ fn run_query(path: &std::path::Path, sql: &str) -> Result<Vec<Vec<String>>> {
             Ok(()) => Err(e),
         },
     }
+}
+
+/// `ingest [--db PATH] --file PATH`: マイグレーションを当ててから、JSONL ファイルを取り込む。
+///
+/// errors や rejected があっても終了コード 0（取り込み自体は終わっている）。ファイルが開けないときは 1。
+fn ingest(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some((db_arg, file)) = parse_file_args(args) else {
+        return usage(err);
+    };
+    let path = db_path(db_arg);
+
+    let result = (|| -> Result<ingest::IngestSummary> {
+        // ファイルを開く前に時刻の形を検査する（形が違えば、空の DB ファイルも親ディレクトリも残さない）。
+        time::parse_utc(now)?;
+        let mut conn = db::open(&path)?;
+        db::migrate(&mut conn, now)?;
+        ingest::ingest_file(&mut conn, std::path::Path::new(&file), now)
+    })();
+
+    match result {
+        Ok(summary) => {
+            let _ = writeln!(
+                out,
+                "run={} lines={} applied={} rejected={} pending_ref={} stale={} errors={}",
+                summary.run_id,
+                summary.lines_total,
+                summary.applied,
+                summary.rejected,
+                summary.pending_ref,
+                summary.stale,
+                summary.errors
+            );
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `reprocess [--db PATH]`: 参照待ちの版を反映し直す。
+fn reprocess(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some((db_arg, positional)) = parse_args(args) else {
+        return usage(err);
+    };
+    if !positional.is_empty() {
+        return usage(err);
+    }
+    let path = db_path(db_arg);
+
+    let result = (|| -> Result<usize> {
+        // ファイルを開く前に時刻の形を検査する（形が違えば、空の DB ファイルも親ディレクトリも残さない）。
+        time::parse_utc(now)?;
+        let mut conn = db::open(&path)?;
+        db::migrate(&mut conn, now)?;
+        ingest::reprocess(&mut conn, now)
+    })();
+
+    match result {
+        Ok(applied) => {
+            let _ = writeln!(out, "applied={applied}");
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `--db PATH` と `--file PATH` を読む。`--file` が無い・値が無い・位置引数があるときは `None`。
+fn parse_file_args(args: &[String]) -> Option<(Option<String>, String)> {
+    let mut db = None;
+    let mut file = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--db" => {
+                db = Some(args.get(i + 1)?.clone());
+                i += 2;
+            }
+            "--file" => {
+                file = Some(args.get(i + 1)?.clone());
+                i += 2;
+            }
+            _ => return None,
+        }
+    }
+    Some((db, file?))
 }
 
 /// `--db PATH` と位置引数を読む。`--db` の値が足りないときは `None`。

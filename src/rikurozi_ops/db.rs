@@ -8,7 +8,10 @@ use std::path::Path;
 use super::time;
 
 /// マイグレーションの一覧。後のタスクが 1 行ずつ足す（番号の順に並べる）。
-pub const MIGRATIONS: &[(&str, &str)] = &[("0001_init", include_str!("migrations/0001_init.sql"))];
+pub const MIGRATIONS: &[(&str, &str)] = &[
+    ("0001_init", include_str!("migrations/0001_init.sql")),
+    ("0003_ingest", include_str!("migrations/0003_ingest.sql")),
+];
 
 /// 架空のサンプル（`src/rikurozi_ops/fixtures/sample.sql`）。
 const SAMPLE_SQL: &str = include_str!("fixtures/sample.sql");
