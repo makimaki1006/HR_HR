@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use super::{
     batches, call_match, check, consumption, cs, cs_meetings, cs_steps, db, derive, ingest, org,
-    readonly, report, time,
+    readonly, report, summary_export, time,
 };
 
 /// `--db` を省略したときの DB の場所。
@@ -66,6 +66,7 @@ const USAGE: &str = "\
   cs-steps [--db PATH] --as-of D [--engagement N] [--open]  CS の業務の段階（チェック表と期限）を見る日の時点で出す
   cs-step-set [--db PATH] --engagement N --step K [--scope-ref R] --to done|skipped|todo --member M [--evidence-kind K] [--evidence-ref R]  段階に済み・対象外を付ける
   ops-check [--db PATH] --from YYYY-MM-DD --to YYYY-MM-DD --out-dir DIR [--stages FILE] [--min-calls N]  取り込んだデータを点検する（欠けと食い違いの件数と一覧）
+  export-summary [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR  月の予実・配布の回・CS の割り振りを CSV に書き出す
 --db を省略したときは環境変数 RIKUROZI_OPS_DB_PATH、無ければ data/rikurozi_ops/mock.db";
 
 /// サブコマンド以降（プログラム名を含まない）を受け取り、終了コードを返す。
@@ -107,6 +108,7 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "cs-steps" => cs_steps(&args[1..], now, out, err),
         "cs-step-set" => cs_step_set(&args[1..], now, out, err),
         "ops-check" => ops_check(&args[1..], out, err),
+        "export-summary" => export_summary_command(&args[1..], out, err),
         _ => {
             // 入力されたサブコマンド名（入力の本文）は出さない。
             let _ = writeln!(err, "知らないサブコマンドです");
@@ -1720,6 +1722,52 @@ fn consumption_command(args: &[String], out: &mut dyn Write, err: &mut dyn Write
                     row.deals_contact_only
                 );
             }
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// 月の予実・配布の回・CS の割り振りを CSV に書き出す。
+///
+/// 出力は `progress_rows=N batches=N cs_received=N`。
+/// 引数が違う・足りないときも、書き出しに失敗したときも終了コード 1（入力の本文は出さない）。
+fn export_summary_command(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let usage_message = "引数が違う・足りません（export-summary [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR）";
+    let Some(parsed) = parse_named_args(args, &["--month", "--as-of", "--out-dir"]) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 1;
+    };
+    if !parsed.positional.is_empty() {
+        let _ = writeln!(err, "{usage_message}");
+        return 1;
+    }
+    let options = &parsed.options;
+    let (Some(month), Some(as_of), Some(out_dir)) = (
+        option_value(options, "--month"),
+        option_value(options, "--as-of"),
+        option_value(options, "--out-dir"),
+    ) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 1;
+    };
+
+    // DB には書かないので、読み取り専用で開く。
+    let path = db_path(parsed.db);
+    let result = read_only(&path, |conn| {
+        summary_export::export_summary(conn, month, as_of, std::path::Path::new(out_dir))
+    });
+
+    match result {
+        Ok(summary) => {
+            let _ = writeln!(
+                out,
+                "progress_rows={} batches={} cs_received={}",
+                summary.progress_rows, summary.batches, summary.cs_received
+            );
             0
         }
         Err(e) => {

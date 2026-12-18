@@ -19,6 +19,7 @@ pub mod org;
 pub mod readonly;
 pub mod report;
 pub mod stage_map;
+pub mod summary_export;
 pub mod time;
 pub mod zoom_export;
 
@@ -48,5 +49,7 @@ mod tests_rl11;
 mod tests_rl12;
 #[cfg(test)]
 mod tests_rl13;
+#[cfg(test)]
+mod tests_rl14;
 #[cfg(test)]
 mod tests_rl16;
