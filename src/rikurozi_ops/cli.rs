@@ -3,10 +3,12 @@
 //! 現在時刻はここでは取らない（`src/bin/rikurozi_ops.rs` の入口が `--now` か `Utc::now()` を決める）。
 
 use anyhow::Result;
+use rusqlite::Connection;
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 
-use super::{batches, call_match, cs, db, derive, ingest, readonly, time};
+use super::{batches, call_match, cs, cs_meetings, db, derive, ingest, readonly, time};
 
 /// `--db` を省略したときの DB の場所。
 const DEFAULT_DB_PATH: &str = "data/rikurozi_ops/mock.db";
@@ -28,6 +30,14 @@ const USAGE: &str = "\
   cs-classify [--db PATH] --engagement N --axis A --value V --member M  人が分類する
   cs-status [--db PATH] --as-of D  割り振りの状態を見る日の時点で出す
   cs-suggest [--db PATH] --as-of D  未割り振りの案件に担当の候補を出す
+  cs-meetings-sync [--db PATH]  納品管理のステージの記録から MTG を作る
+  cs-meeting-add [--db PATH] --engagement N --kind K [--seq N] --scheduled-at T --key K  MTG の予定を足す
+  cs-prep [--db PATH] --engagement N [--meeting N] --kind K --status S --external-kind K [--external-ref R] --member M  準備を作る・更新する
+  cs-minutes-save [--db PATH] --meeting N --summary S --decisions D --risks R --by B  議事の下書きを書く
+  cs-minutes-confirm [--db PATH] --meeting N --member M  議事を確定する
+  cs-followup-add [--db PATH] --meeting N --party P --title T [--detail D] [--due D] --key K  宿題を作る
+  cs-followup-set [--db PATH] --task N --to issued|done|cancelled  宿題の状態を変える
+  cs-followups [--db PATH] --as-of D  未完了の宿題を期限の早い順に出す
 --db を省略したときは環境変数 RIKUROZI_OPS_DB_PATH、無ければ data/rikurozi_ops/mock.db";
 
 /// サブコマンド以降（プログラム名を含まない）を受け取り、終了コードを返す。
@@ -48,6 +58,14 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "cs-classify" => cs_classify(&args[1..], now, out, err),
         "cs-status" => cs_status(&args[1..], now, out, err),
         "cs-suggest" => cs_suggest(&args[1..], now, out, err),
+        "cs-meetings-sync" => cs_meetings_sync(&args[1..], now, out, err),
+        "cs-meeting-add" => cs_meeting_add(&args[1..], now, out, err),
+        "cs-prep" => cs_prep(&args[1..], now, out, err),
+        "cs-minutes-save" => cs_minutes_save(&args[1..], now, out, err),
+        "cs-minutes-confirm" => cs_minutes_confirm(&args[1..], now, out, err),
+        "cs-followup-add" => cs_followup_add(&args[1..], now, out, err),
+        "cs-followup-set" => cs_followup_set(&args[1..], now, out, err),
+        "cs-followups" => cs_followups(&args[1..], now, out, err),
         _ => {
             // 入力されたサブコマンド名（入力の本文）は出さない。
             let _ = writeln!(err, "知らないサブコマンドです");
@@ -489,6 +507,442 @@ fn cs_suggest(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Wri
             1
         }
     }
+}
+
+/// `cs-meetings-sync [--db PATH]`: 納品管理のステージの記録から MTG を作る。
+///
+/// 出力は `created=件数 filled=件数`。
+fn cs_meetings_sync(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some((db_arg, positional)) = parse_args(args) else {
+        return usage(err);
+    };
+    if !positional.is_empty() {
+        return usage(err);
+    }
+    let path = db_path(db_arg);
+
+    let result = (|| -> Result<cs_meetings::SyncMeetingsSummary> {
+        let mut conn = open_migrated(&path, now)?;
+        cs_meetings::sync_meetings(&mut conn)
+    })();
+
+    match result {
+        Ok(summary) => {
+            let _ = writeln!(out, "created={} filled={}", summary.created, summary.filled);
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `cs-meeting-add [--db PATH] --engagement N --kind K [--seq N] --scheduled-at T --key K`:
+/// 人が MTG の予定を足す。出力は `cs_meeting_id=N`。
+fn cs_meeting_add(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(options) = parse_options(
+        args,
+        &["--engagement", "--kind", "--seq", "--scheduled-at", "--key"],
+    ) else {
+        return usage(err);
+    };
+    let path = db_path(options.db.clone());
+    let Some(engagement_id) = options.int("--engagement") else {
+        return usage(err);
+    };
+    let Some(kind) = options.text("--kind") else {
+        return usage(err);
+    };
+    let Some(seq) = options.optional_int("--seq") else {
+        return usage(err);
+    };
+    let Some(scheduled_at) = options.text("--scheduled-at") else {
+        return usage(err);
+    };
+    let Some(source_key) = options.text("--key") else {
+        return usage(err);
+    };
+
+    let result = (|| -> Result<i64> {
+        let mut conn = open_migrated(&path, now)?;
+        cs_meetings::add_meeting(
+            &mut conn,
+            engagement_id,
+            kind,
+            seq,
+            scheduled_at,
+            source_key,
+        )
+    })();
+
+    match result {
+        Ok(cs_meeting_id) => {
+            let _ = writeln!(out, "cs_meeting_id={cs_meeting_id}");
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `cs-prep [--db PATH] --engagement N [--meeting N] --kind K --status S --external-kind K
+/// [--external-ref R] --member M`: 準備を作る・更新する。出力は `prep_id=N`。
+fn cs_prep(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(options) = parse_options(
+        args,
+        &[
+            "--engagement",
+            "--meeting",
+            "--kind",
+            "--status",
+            "--external-kind",
+            "--external-ref",
+            "--member",
+        ],
+    ) else {
+        return usage(err);
+    };
+    let path = db_path(options.db.clone());
+    let Some(engagement_id) = options.int("--engagement") else {
+        return usage(err);
+    };
+    let Some(cs_meeting_id) = options.optional_int("--meeting") else {
+        return usage(err);
+    };
+    let Some(kind) = options.text("--kind") else {
+        return usage(err);
+    };
+    let Some(status) = options.text("--status") else {
+        return usage(err);
+    };
+    let Some(external_kind) = options.text("--external-kind") else {
+        return usage(err);
+    };
+    let external_ref = options.text("--external-ref");
+    let Some(member_id) = options.text("--member") else {
+        return usage(err);
+    };
+
+    let result = (|| -> Result<i64> {
+        let mut conn = open_migrated(&path, now)?;
+        cs_meetings::upsert_prep(
+            &mut conn,
+            engagement_id,
+            cs_meeting_id,
+            kind,
+            status,
+            external_kind,
+            external_ref,
+            member_id,
+            now,
+        )
+    })();
+
+    match result {
+        Ok(prep_id) => {
+            let _ = writeln!(out, "prep_id={prep_id}");
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `cs-minutes-save [--db PATH] --meeting N --summary S --decisions D --risks R --by B`:
+/// 議事の下書きを書く。出力は `status=draft`（議事の中身は出さない）。
+fn cs_minutes_save(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(options) = parse_options(
+        args,
+        &["--meeting", "--summary", "--decisions", "--risks", "--by"],
+    ) else {
+        return usage(err);
+    };
+    let path = db_path(options.db.clone());
+    let Some(cs_meeting_id) = options.int("--meeting") else {
+        return usage(err);
+    };
+    let Some(summary) = options.text("--summary") else {
+        return usage(err);
+    };
+    let Some(decisions) = options.text("--decisions") else {
+        return usage(err);
+    };
+    let Some(risks) = options.text("--risks") else {
+        return usage(err);
+    };
+    let Some(produced_by) = options.text("--by") else {
+        return usage(err);
+    };
+
+    let result = (|| -> Result<()> {
+        let mut conn = open_migrated(&path, now)?;
+        cs_meetings::save_minutes_draft(
+            &mut conn,
+            cs_meeting_id,
+            summary,
+            decisions,
+            risks,
+            produced_by,
+            now,
+        )
+    })();
+
+    match result {
+        Ok(()) => {
+            let _ = writeln!(out, "status=draft");
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `cs-minutes-confirm [--db PATH] --meeting N --member M`: 議事を確定する。出力は `status=confirmed`。
+fn cs_minutes_confirm(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(options) = parse_options(args, &["--meeting", "--member"]) else {
+        return usage(err);
+    };
+    let path = db_path(options.db.clone());
+    let Some(cs_meeting_id) = options.int("--meeting") else {
+        return usage(err);
+    };
+    let Some(member_id) = options.text("--member") else {
+        return usage(err);
+    };
+
+    let result = (|| -> Result<()> {
+        let mut conn = open_migrated(&path, now)?;
+        cs_meetings::confirm_minutes(&mut conn, cs_meeting_id, member_id, now)
+    })();
+
+    match result {
+        Ok(()) => {
+            let _ = writeln!(out, "status=confirmed");
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `cs-followup-add [--db PATH] --meeting N --party P --title T [--detail D] [--due D] --key K`:
+/// 宿題を作る。出力は `task_id=N`（宿題の中身は出さない）。
+///
+/// `--detail` を省略したときは空の文字列（表の `detail` は NULL を許さない）。
+fn cs_followup_add(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(options) = parse_options(
+        args,
+        &[
+            "--meeting",
+            "--party",
+            "--title",
+            "--detail",
+            "--due",
+            "--key",
+        ],
+    ) else {
+        return usage(err);
+    };
+    let path = db_path(options.db.clone());
+    let Some(cs_meeting_id) = options.int("--meeting") else {
+        return usage(err);
+    };
+    let Some(party) = options.text("--party") else {
+        return usage(err);
+    };
+    let Some(title) = options.text("--title") else {
+        return usage(err);
+    };
+    let detail = options.text("--detail").unwrap_or("");
+    let due_date = options.text("--due");
+    let Some(source_key) = options.text("--key") else {
+        return usage(err);
+    };
+
+    let result = (|| -> Result<i64> {
+        let mut conn = open_migrated(&path, now)?;
+        cs_meetings::create_followup(
+            &mut conn,
+            cs_meeting_id,
+            party,
+            title,
+            detail,
+            due_date,
+            source_key,
+            now,
+        )
+    })();
+
+    match result {
+        Ok(task_id) => {
+            let _ = writeln!(out, "task_id={task_id}");
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `cs-followup-set [--db PATH] --task N --to issued|done|cancelled`: 宿題の状態を変える。
+///
+/// 出力は `status=...`（変わった後の状態）。
+fn cs_followup_set(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(options) = parse_options(args, &["--task", "--to"]) else {
+        return usage(err);
+    };
+    let path = db_path(options.db.clone());
+    let Some(task_id) = options.int("--task") else {
+        return usage(err);
+    };
+    let Some(to) = options.text("--to") else {
+        return usage(err);
+    };
+    // 入力された値（入力の本文）は出さない。
+    let to = match to {
+        "issued" => "issued",
+        "done" => "done",
+        "cancelled" => "cancelled",
+        _ => {
+            let _ = writeln!(
+                err,
+                "--to は issued / done / cancelled のどれかで指定してください"
+            );
+            return 1;
+        }
+    };
+
+    let result = (|| -> Result<()> {
+        let mut conn = open_migrated(&path, now)?;
+        match to {
+            "issued" => cs_meetings::issue_followup(&mut conn, task_id, now),
+            "done" => cs_meetings::complete_followup(&mut conn, task_id, now),
+            _ => cs_meetings::cancel_followup(&mut conn, task_id, now),
+        }
+    })();
+
+    match result {
+        Ok(()) => {
+            let _ = writeln!(out, "status={to}");
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `cs-followups [--db PATH] --as-of D`: 未完了の宿題を期限の早い順に出す。
+///
+/// 出力は `task_id|party|status|due_date|overdue` を 1 行ずつ
+/// （`due_date` が NULL なら空、`overdue` は 0/1）。宿題の中身（title）は出さない。
+fn cs_followups(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some((db_arg, as_of)) = parse_as_of_args(args) else {
+        return usage(err);
+    };
+    let path = db_path(db_arg);
+
+    let result = (|| -> Result<Vec<cs_meetings::OpenFollowup>> {
+        // ファイルを開く前に時刻と見る日の形を検査する（形が違えば、空の DB ファイルも残さない）。
+        time::parse_utc(now)?;
+        cs_meetings::check_as_of(&as_of)?;
+        let mut conn = db::open(&path)?;
+        db::migrate(&mut conn, now)?;
+        cs_meetings::open_followups(&conn, &as_of)
+    })();
+
+    match result {
+        Ok(rows) => {
+            for row in rows {
+                let _ = writeln!(
+                    out,
+                    "{}|{}|{}|{}|{}",
+                    row.task_id,
+                    row.party,
+                    row.status,
+                    row.due_date.as_deref().unwrap_or(""),
+                    i32::from(row.overdue)
+                );
+            }
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// 時刻の形を検査してから DB を開き、未適用のマイグレーションを当てる。
+fn open_migrated(path: &std::path::Path, now: &str) -> Result<Connection> {
+    // ファイルを開く前に時刻の形を検査する（形が違えば、空の DB ファイルも親ディレクトリも残さない）。
+    time::parse_utc(now)?;
+    let mut conn = db::open(path)?;
+    db::migrate(&mut conn, now)?;
+    Ok(conn)
+}
+
+/// `--db PATH` と、名前つきのオプション（`--名前 値`）の値。
+struct Options {
+    db: Option<String>,
+    values: HashMap<String, String>,
+}
+
+impl Options {
+    fn text(&self, name: &str) -> Option<&str> {
+        self.values.get(name).map(String::as_str)
+    }
+
+    /// 整数の値。無い・整数でないときは `None`。
+    fn int(&self, name: &str) -> Option<i64> {
+        self.values.get(name)?.parse::<i64>().ok()
+    }
+
+    /// 省略できる整数の値。値が無いときは `Some(None)`、整数でないときは `None`。
+    fn optional_int(&self, name: &str) -> Option<Option<i64>> {
+        match self.values.get(name) {
+            None => Some(None),
+            Some(value) => value.parse::<i64>().ok().map(Some),
+        }
+    }
+}
+
+/// `--db PATH` と、`names` に上げた名前のオプション（`--名前 値`）を読む。
+///
+/// `names` に無いオプション・値が無いオプション・同じオプションが 2 回・位置引数があるときは `None`。
+fn parse_options(args: &[String], names: &[&str]) -> Option<Options> {
+    let mut db = None;
+    let mut values = HashMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        let name = args[i].as_str();
+        let value = args.get(i + 1)?;
+        if name == "--db" {
+            if db.is_some() {
+                return None;
+            }
+            db = Some(value.clone());
+        } else if names.contains(&name) {
+            if values.insert(name.to_string(), value.clone()).is_some() {
+                return None;
+            }
+        } else {
+            return None;
+        }
+        i += 2;
+    }
+    Some(Options { db, values })
 }
 
 /// 人の分類の 4 項目。
