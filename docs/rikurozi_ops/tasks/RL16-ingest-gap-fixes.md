@@ -103,7 +103,7 @@ default,old-stage-1,,contact,person,,,owner,,deal_day
 3. 同じ DB で設定を `''` に UPDATE すると、同じ行が `2027-01-13|m-002|u-fs-1|2|0|0|0|0|1|0|1|0`（RL05 までと同じ）。
 4. `FS-新規契約` の `r4-d-1` の成約（2027-01-12、m-005）は設定によらず `won` 1。
 5. 出来事の表は設定によらず同じ: `SELECT COUNT(*) FROM ops_funnel_events WHERE event_type = 'won'` が両方で同じ（消していない）。`sync_engagements` の戻り値も両方で同じ。
-6. 設定の行を消すと、`SELECT * FROM ops_v_member_daily_metrics` がエラー（文に `ops_setting_invalid`）。
+6. 設定の行を消すと、`SELECT * FROM ops_v_member_daily_metrics` がエラーになる（0 行を黙って返さない）。ガードの式（`settings_guard`）が `ops_setting_invalid` を返すことを別に確かめる。（2026-12-19 直し: SQLite のエラーの文には `ops_setting_invalid` が出ないため。CLI の `query` で理由を出すのは RL17）
 
 **許可リスト**
 7. `rl16.jsonl` を `ingest_file` → applied 2。`ops_deal_properties` の `r16-d-1` に `contract_start_date` = `2027-02-01`、`scheduled_business_meeting_date` = `2027-01-20T05:00:00.000Z`。
