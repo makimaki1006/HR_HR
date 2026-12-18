@@ -1276,7 +1276,7 @@ fn deal_linkのexternal_idとdataの食い違いはrejected() {
         ),
         to_strings(&[vec!["1", "invalid_value"]])
     );
-    // つながりは足されていない（RL01 のサンプル分の 1 行だけが残る）。
+    // つながりは足されていない（`ing-%` の取引どうしのつながりは 0 行）。
     assert_eq!(
         count(
             &path,
@@ -1286,6 +1286,79 @@ fn deal_linkのexternal_idとdataの食い違いはrejected() {
               WHERE f.hubspot_deal_id LIKE 'ing-%' OR t.hubspot_deal_id LIKE 'ing-%'"
         ),
         0
+    );
+}
+
+#[test]
+fn 部分のdeal_linkが重なっても識別子と中身の違うつながりはできない() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sample_db(&dir);
+    ingest_into(&path, &fixture("batch1.jsonl"));
+    ingest_into(&path, &fixture("batch2.jsonl"));
+    ingest_into(&path, &fixture("batch3.jsonl"));
+
+    // 行 1: 相手の取引 pr-d-9 がまだ無いので pending_ref で保存される。
+    // 行 2: 部分の更新。重ねると link_type が renewal になり、external_id と食い違う。
+    // 行 3: 相手の取引（参照先がそろう）。
+    let file = write_lines(
+        &dir,
+        "partial_link.jsonl",
+        &[
+            "{\"source\":\"hubspot\",\"object_type\":\"deal_link\",\"external_id\":\"ing-d-1:pr-d-9:accounting\",\"data\":{\"from_deal_id\":\"ing-d-1\",\"to_deal_id\":\"pr-d-9\",\"link_type\":\"accounting\"}}",
+            "{\"source\":\"hubspot\",\"object_type\":\"deal_link\",\"external_id\":\"ing-d-1:pr-d-9:accounting\",\"data\":{\"link_type\":\"renewal\"}}",
+            "{\"source\":\"hubspot\",\"object_type\":\"deal\",\"external_id\":\"pr-d-9\",\"data\":{\"name\":\"架空物産_計上\",\"pipeline\":\"22417753\",\"stage\":\"sample-stage-acct-1\",\"created_at\":\"2027-01-14T00:00:00Z\"}}",
+        ],
+    );
+    let summary = ingest_into(&path, &file);
+
+    // 行 2 は重ねた版が食い違うので rejected。行 1 の版は消えず、参照先が来たので反映される。
+    assert_eq!(summary.lines_total, 3);
+    assert_eq!(summary.applied, 2);
+    assert_eq!(summary.rejected, 1);
+    assert_eq!(summary.pending_ref, 0);
+    assert_eq!(summary.stale, 0);
+    assert_eq!(summary.errors, 0);
+    assert_eq!(
+        query(
+            &path,
+            &format!(
+                "SELECT line_no, error_code FROM ops_ingest_errors WHERE run_id = {}",
+                summary.run_id
+            )
+        ),
+        to_strings(&[vec!["2", "invalid_value"]])
+    );
+
+    // つながりは external_id どおり（accounting）。renewal はできない。
+    assert_eq!(
+        query(
+            &path,
+            "SELECT f.hubspot_deal_id, t.hubspot_deal_id, l.link_type
+               FROM ops_deal_links l
+               JOIN ops_deals f ON f.deal_id = l.from_deal_id
+               JOIN ops_deals t ON t.deal_id = l.to_deal_id
+              WHERE f.hubspot_deal_id = 'ing-d-1' AND t.hubspot_deal_id = 'pr-d-9'"
+        ),
+        to_strings(&[vec!["ing-d-1", "pr-d-9", "accounting"]])
+    );
+    assert_eq!(
+        count(
+            &path,
+            "SELECT COUNT(*) FROM ops_deal_links WHERE link_type = 'renewal'"
+        ),
+        0
+    );
+
+    // 不正な版で前の raw は消えていない（行 1 の版の link_type のまま）。
+    assert_eq!(
+        query(
+            &path,
+            "SELECT status, json_extract(payload_json, '$.data.link_type')
+               FROM ops_raw_records
+              WHERE source = 'hubspot' AND object_type = 'deal_link'
+                AND external_id = 'ing-d-1:pr-d-9:accounting'"
+        ),
+        to_strings(&[vec!["applied", "accounting"]])
     );
 }
 

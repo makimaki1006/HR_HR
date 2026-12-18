@@ -319,6 +319,12 @@ fn process_line(
             .and_then(|data| data.as_object())
             .cloned()
             .unwrap_or_default();
+        // 重ねた版でも `deal_link` の `external_id` と `data` の一致を確かめる
+        // （部分の行が重なって 3 項目がそろったときに、ID と中身の違うつながりができないように）。
+        // 不正な版では、受理した版も参照待ちの版も変えない。
+        if kind == Kind::DealLink && deal_link_id_mismatch(&envelope.external_id, &merged_data) {
+            return reject_line(tx, &context, Reject::InvalidValue, existing.as_ref(), now);
+        }
         let merged_normalized = match normalize(kind, &merged_data, !has_applied) {
             Ok(normalized) => normalized,
             Err(reject) => {
@@ -372,6 +378,12 @@ fn process_line(
             .and_then(|data| data.as_object())
             .cloned()
             .unwrap_or_default();
+        // 重ねた版でも `deal_link` の `external_id` と `data` の一致を確かめる
+        // （部分の行が重なって 3 項目がそろったときに、ID と中身の違うつながりができないように）。
+        // 不正な版では、参照待ちの版（raw）を変えない。
+        if kind == Kind::DealLink && deal_link_id_mismatch(&envelope.external_id, &merged_data) {
+            return reject_line(tx, &context, Reject::InvalidValue, existing.as_ref(), now);
+        }
         // ★ は重ねた版で確かめる（参照待ちの完全な版に部分の更新が来ても `missing_required` にしない）。
         let merged_normalized = match normalize(kind, &merged_data, true) {
             Ok(normalized) => normalized,
