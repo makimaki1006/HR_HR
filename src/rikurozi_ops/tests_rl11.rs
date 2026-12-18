@@ -199,6 +199,53 @@ fn manifest_and_broken_files_are_errors() {
 }
 
 #[test]
+fn missing_pipelines_is_an_error() {
+    // pipelines.json を消した写しはエラー（無いまま進むと、すべてのステージが「定義の消えたステージ」に
+    // なり、履歴の pipeline が推定か unknown に変わったまま取り込みが通ってしまう）。
+    let dir = tempfile::tempdir().unwrap();
+    let copy = copy_fixtures(&dir);
+    std::fs::remove_file(copy.join("pipelines.json")).unwrap();
+    let error = export_error(&copy);
+    assert!(error.contains("pipelines.json"), "エラーの文: {error}");
+}
+
+#[test]
+fn overlapping_assoc_pairs_are_counted_once() {
+    // 同じ (from, to) の組が重なっても、捨てた関連は 1 回だけ数える（出す行は変わらない）。
+    let dir = tempfile::tempdir().unwrap();
+    let copy = copy_fixtures(&dir);
+
+    // 通話 → 取引: 0001 と同じ内容を 0002 にも置く（9002 → 103 が 2 回出る）。
+    let call_deals = read_json(&copy.join("assoc-calls-deals-0001.json"));
+    write_json(&copy.join("assoc-calls-deals-0002.json"), &call_deals);
+
+    // コンタクト → 取引: 801 → 103 を同じファイルに 2 回書く。
+    let path = copy.join("assoc-contacts-deals-0001.json");
+    let mut contact_deals = read_json(&path);
+    let entry = json!({
+        "from": {"id": "801"},
+        "to": [{
+            "toObjectId": 103,
+            "associationTypes": [{"category": "HUBSPOT_DEFINED", "typeId": 4, "label": null}]
+        }]
+    });
+    let results = contact_deals["results"].as_array_mut().unwrap();
+    results.push(entry.clone());
+    results.push(entry);
+    write_json(&path, &contact_deals);
+
+    let (rows, summary) = export(&copy);
+    // 9002 → 103（直接）と 801 → 103（コンタクト経由）で 2。重なった分は数えない。
+    assert_eq!(summary.dropped_deal_refs, 2);
+    assert_eq!(
+        summary.to_string(),
+        "companies=2 deals=3 deal_histories=3 deal_links=1 calls=2 dropped_deal_refs=2 excluded_deals=1 skipped_calls=0"
+    );
+    // 行は変わらない（9001 の contact_deal_ids は 101・104 のまま。103 は出していない取引）。
+    assert_eq!(rows, expected_rows());
+}
+
+#[test]
 fn assoc_errors_do_not_stop_the_export() {
     // v4 の batch read は、関連が無い ID を errors（category は OBJECT_NOT_FOUND）で返す。
     // errors があっても止めない。results が無いファイルは、errors があれば空として読む。

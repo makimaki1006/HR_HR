@@ -150,6 +150,7 @@ pub fn tail9(number: &str) -> Option<String> {
 /// 受け渡しのディレクトリ（`data-request.md` 3.2 の形）を読み、RL03 の取り込みの形の JSONL を `out` に書く。
 ///
 /// - `manifest.json` が無い・`format` が 1 でないときはエラー。
+/// - `pipelines.json` が無いときはエラー（無いまま進むと、履歴の `pipeline` が推定か `unknown` になる）。
 /// - `counts.deals` / `counts.calls` が中身の合計と合わないときはエラー（途中で切れた受け渡しを取り込まない）。
 /// - JSON として読めないファイルがあるときはエラー（ファイル名だけ出す）。
 /// - すべてのファイルを読んでから 1 行目を書く（`manifest.json` の件数・JSON の形は、1 行も書く前に確かめる）。
@@ -493,6 +494,8 @@ fn read_history(
 /// 関連（v4 の `{"results":[{"from":{"id"},"to":[{"toObjectId","associationTypes"}]}]}`）。
 ///
 /// 同じ `from` が複数のファイルに出たら、ファイルの名前の順に足す。
+/// ただし同じ (from, to) の組は 1 回だけ持つ（検索のページ・期間の重なりで同じ組が 2 回出ても、
+/// 捨てた関連を 2 倍に数えない）。
 /// `errors`（関連が無い ID。category は OBJECT_NOT_FOUND）は読まない。`errors` があっても止めない。
 struct ToRef {
     id: String,
@@ -515,7 +518,7 @@ fn read_assoc(in_dir: &Path, prefix: &str) -> Result<HashMap<String, Vec<ToRef>>
                 .ok_or_else(|| {
                     anyhow!("from の ID がありません（{name} の {} 件目）", index + 1)
                 })?;
-            let mut refs = Vec::new();
+            let refs = out.entry(from).or_default();
             if let Some(items) = object.get("to").and_then(Value::as_array) {
                 for target in items {
                     let Some(target) = target.as_object() else {
@@ -532,10 +535,13 @@ fn read_assoc(in_dir: &Path, prefix: &str) -> Result<HashMap<String, Vec<ToRef>>
                                 .iter()
                                 .any(|kind| kind.get("typeId").and_then(Value::as_i64) == Some(5))
                         });
-                    refs.push(ToRef { id, primary });
+                    // 同じ (from, to) の組は 1 回だけ持つ。どちらかに `typeId` 5 があれば主の会社。
+                    match refs.iter_mut().find(|existing| existing.id == id) {
+                        Some(existing) => existing.primary |= primary,
+                        None => refs.push(ToRef { id, primary }),
+                    }
                 }
             }
-            out.entry(from).or_default().extend(refs);
         }
     }
     Ok(out)
@@ -543,13 +549,15 @@ fn read_assoc(in_dir: &Path, prefix: &str) -> Result<HashMap<String, Vec<ToRef>>
 
 /// `pipelines.json` の ステージ ID → パイプライン ID（同じステージ ID が複数のパイプラインにあれば最初のもの）。
 ///
-/// ファイルが無いときは空（すべてのステージが「定義の消えたステージ」になる）。
+/// ファイルが無いときはエラー（`manifest.json` と同じく、途中で切れた受け渡しを受け付けない。
+/// 無いまま進むと、すべてのステージが「定義の消えたステージ」になり、履歴の `pipeline` が
+/// 推定か `unknown` に変わって、取り込みも通ってしまう）。
 fn read_stage_pipelines(in_dir: &Path) -> Result<HashMap<String, String>> {
     const NAME: &str = "pipelines.json";
-    let mut out: HashMap<String, String> = HashMap::new();
     if !in_dir.join(NAME).exists() {
-        return Ok(out);
+        bail!("{NAME} がありません");
     }
+    let mut out: HashMap<String, String> = HashMap::new();
     let value = read_json(in_dir, NAME)?;
     for pipeline in results_of(&value, NAME)? {
         let Some(pipeline_id) = pipeline.get("id").and_then(id_text) else {
