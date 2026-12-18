@@ -15,14 +15,15 @@
 | [RL06](RL06-cs-meeting-minutes-followups.md) | CS の MTG・準備・議事データ・宿題タスク | RL05 | 触らない | `0006` |
 | [RL07](RL07-recording-deal-linking.md) | 録画と取引の結び付け | RL06、HR_HR PR #577 のマージ | 触らない | `0007` |
 | [RL08](RL08-list-batches-from-owner-history.md) | 配布の回を取引担当の付け替えの履歴から作る | RL03 | 触らない | `0008` |
+| [RL09](RL09-cs-workflow-steps.md) | CS の業務の段階（チェック表と期限） | RL06 | 触らない | `0009` |
 
-- RL02 と RL03 は RL01 のマージ後に並べて進められる。RL04 からは RL04 → RL05 → RL06 → RL07 の順（前のタスクのサンプルと出来事を使う）。RL07 は HR_HR PR #577 のマージも待つ。RL08 は RL03 のあと、RL04〜RL07 と並べて進められる。
+- RL02 と RL03 は RL01 のマージ後に並べて進められる。RL04 からは RL04 → RL05 → RL06 → RL07 の順（前のタスクのサンプルと出来事を使う）。RL07 は HR_HR PR #577 のマージも待つ。RL08 は RL03 のあと、RL04〜RL07 と並べて進められる。RL09 は RL06 のあと、RL07 と並べて進められる。
 - [仮] と書いた値（進め方の型・割り振りの重み・配布の件数・回の結果を見る日数など）は、`ops_settings` などの表の行で持ち、コードに書かない。オーナーの業務に合わせて後で行を変えて直す前提。
 
 ### モック版の完了条件（PR #602 レビュー 直-1）
 
-RL01〜RL08 がすべてマージされたら、**1 つの DB で** 次を通して流し、各段の出力が各仕様書の受け入れ条件と同じになることを確かめる（設計役が流し、結果を設計 §10 に書く）:
-`load-sample` → `ingest`（RL03 の batch1〜3、RL04〜RL06・RL08 の jsonl）→ `derive-events` → `match-calls` → `detect-batches` → `report`（RL02）→ `cs-sync` → `cs-classify` → `cs-status` → `cs-suggest` → `cs-meetings-sync` → `cs-meeting-add`〜`cs-followup-set` → `load-sample-rl07` → `link-recordings`。
+RL01〜RL09 がすべてマージされたら、**1 つの DB で** 次を通して流し、各段の出力が各仕様書の受け入れ条件と同じになることを確かめる（設計役が流し、結果を設計 §10 に書く）:
+`load-sample` → `ingest`（RL03 の batch1〜3、RL04〜RL06・RL08 の jsonl）→ `derive-events` → `match-calls` → `detect-batches` → `report`（RL02）→ `cs-sync` → `cs-classify` → `cs-status` → `cs-suggest` → `cs-meetings-sync` → `cs-meeting-add`〜`cs-followup-set` → `cs-steps` → `load-sample-rl07` → `link-recordings`。
 これはモック版（架空のデータ）の完了条件。本番のデータでの照合（既存の画面の数字と合うか。設計 §1.1）は、§9 の承認のあとの別のタスク。
 - HubSpot・Zoom から実際に読むタスクは、オーナーが読む範囲と個人情報の範囲を承認してから作る（設計 §9）。そのタスクでも、Zoom・HubSpot を新しく呼ぶ所は作らず、HR_HR の中の共有の読み口から書き出す（設計 §6.9。Zoom Phone の通話ログはすでに複数の所が別々に読んでいる）。
 - どのデータを入れるか・後にするか・持たないかは設計 §6.0・§6.10。応募・面接・採用の数は別の Turso にあるので、この基盤には持たない。

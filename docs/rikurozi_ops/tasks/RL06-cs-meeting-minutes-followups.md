@@ -11,7 +11,7 @@
 CS の流れのうち「案件進行方法出し（MTG 資料・初稿）→ MTG 実施」と、その後の「議事データ（社内向け）」「宿題（修正）タスク（対顧客）」の記録の置き場所と状態の決まりを作る。
 
 - MTG の実施は、納品管理のステージの記録から作る。人が先に予定を足していれば、その行に実施の時刻を入れる（予定に付けた準備が実施の MTG に残る。PR #602 レビュー 必-7）。
-- 準備（MTG 資料・初稿）は中身を持たず、既存の成果物（求人の自動作成の実行・報告書のスライド・URL）を参照する。
+- 準備（MTG 資料・初稿、引き継ぎの材料のプラン・初回シート）は中身を持たず、既存の成果物（求人の自動作成の実行・報告書のスライド・URL）を参照する。準備の種類は表の行で持つ（後で足せる）。
 - 議事と宿題はモック版では下書きとしてこの DB に持つ。本番の置き場所は HubSpot のメモ・タスクを第一候補にする（設計 §3.5）。
 - 状態は決まった順にしか進まない。確定・発行したものは書き換えない。
 
@@ -19,7 +19,7 @@ CS の流れのうち「案件進行方法出し（MTG 資料・初稿）→ MTG
 
 | ファイル | 内容 |
 |---|---|
-| `src/rikurozi_ops/migrations/0006_cs_meetings.sql` | 新規。表 5 つ・初期の行・ビュー 1 本 |
+| `src/rikurozi_ops/migrations/0006_cs_meetings.sql` | 新規。表 6 つ・初期の行・ビュー 1 本 |
 | `src/rikurozi_ops/db.rs` | `MIGRATIONS` に 1 行足す |
 | `src/rikurozi_ops/cs_meetings.rs` | 新規 |
 | `src/rikurozi_ops/fixtures/ingest/rl06.jsonl` | 新規。架空 |
@@ -38,6 +38,17 @@ CS の流れのうち「案件進行方法出し（MTG 資料・初稿）→ MTG
 - `ops_cs_minutes` に `confirmed_by TEXT NULL`・`confirmed_at TEXT NULL`（確定した人と時刻。`produced_by` は作った人のまま）。
 
 加えて:
+
+- `ops_cs_prep_kinds`: kind TEXT PK / label TEXT NOT NULL。`ops_cs_prep_items.kind` はこの表への FK にする（設計 §3.5。CHECK にしない。種類を足すときは行を足すだけ）。初期の行（`INSERT OR IGNORE`）:
+
+| kind | label |
+|---|---|
+| `mtg_deck` | MTG の資料 |
+| `job_draft` | 求人の初稿 |
+| `handoff_sheet` | 初回シート（引き継ぎの材料）[仮] |
+| `plan` | プラン（契約の内容の整理。引き継ぎの材料）[仮] |
+
+  （`handoff_sheet`・`plan` は 2026-12-18 のオーナーのメモ「引き継ぎ準備（求人、プラン、初回シート）」から。RL09 の段階が使う）
 
 - `ops_cs_meeting_stage_map`: stage TEXT PK / kind TEXT NOT NULL（`ops_cs_meetings.kind` と同じ値）/ seq INTEGER NULL。初期の行 [案、設計 §6.8]:
 
@@ -71,6 +82,7 @@ CS の流れのうち「案件進行方法出し（MTG 資料・初稿）→ MTG
 - 状態の順は `not_started` → `drafting` → `ready` → `used`。**先へ進む（飛ばしてもよい）か同じ状態だけ**。戻すとエラーで何も変えない。
 - `external_kind` と `external_ref`: `none` なら `external_ref` は NULL。`url` なら `https://` で始まる文字列だけ。`jobgen_auto_run`・`report_slides` なら空でない文字列。それ以外はエラー。
 - `cs_meeting_id` を渡すときは、同じ案件の MTG でなければエラー。
+- `kind` が `ops_cs_prep_kinds` に無ければエラー。
 
 ### 4. 議事データ（社内向け）
 
@@ -129,6 +141,7 @@ RL05 のテストと同じ準備（`load_sample` → `rl04.jsonl` → `rl05.json
 - `url` に `http://example.invalid/` はエラー。`none` に external_ref を渡すとエラー。
 - `r4-d-1` の MTG の id を `r5-d-1` の案件の準備に渡すとエラー。
 - MTG なし（`cs_meeting_id` が None）で `job_draft` を 2 回 `upsert_prep` すると、行は 1 つ（2 回目は更新）。
+- MTG なしで `handoff_sheet`・`plan` を作れる（`not_started`・`none`）。`kind` に `xyz` はエラーで行が増えない。`ops_cs_prep_kinds` に (`xyz`, 試し) を足すと作れる（種類を表で足せる確かめ）。
 
 **議事**
 - `r5-d-1` の kickoff に `save_minutes_draft`（produced_by `auto:v1`）→ 同じ MTG にもう一度（`m-007`）で書き換わる → `confirm_minutes(m-006, 2027-01-21T00:00:00Z)` → status `confirmed`、produced_by は `m-007` のまま、confirmed_by `m-006`、confirmed_at `2027-01-21T00:00:00Z`。
