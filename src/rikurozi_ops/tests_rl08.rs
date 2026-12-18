@@ -14,6 +14,8 @@ const NOW: &str = "2027-03-20T03:00:00Z";
 const IMPORT_LIST_KEY: &str = "hubspot_import:架空取り込み_2027-02";
 /// RL01 のサンプルのリスト 2。
 const SAMPLE_PIPELINE_LIST_KEY: &str = "hubspot_pipeline:753186575";
+/// RL01 のサンプルの取引 4・5（pipeline `default`）から、min_deals を下げたときに新しくできるリスト。
+const SAMPLE_DEFAULT_LIST_KEY: &str = "hubspot_pipeline:default";
 
 // ---------------------------------------------------------------------
 // 道具
@@ -214,11 +216,13 @@ fn 付け替えのまとまりから回ができる() {
     let path = ingested_db(&dir);
 
     let summary = detect_ok(&path);
+    // 足りないまとまりは 2 つ: r8-d-11・12（m-001・2027-02-01）と、
+    // RL01 のサンプルの取引 4・5（最初の担当 m-003・2027-01-04・hubspot_pipeline:default）。
     assert_eq!(
         summary,
         batches::DetectSummary {
             created: 4,
-            skipped_groups: 1
+            skipped_groups: 2
         }
     );
 
@@ -343,7 +347,7 @@ fn 二度目は同じで何も増えない() {
         summary,
         batches::DetectSummary {
             created: 0,
-            skipped_groups: 1
+            skipped_groups: 2
         }
     );
     assert_eq!(
@@ -372,7 +376,7 @@ fn min_deals_が_2_なら足りなかったまとまりも回になる() {
     assert_eq!(
         summary,
         batches::DetectSummary {
-            created: 1,
+            created: 2,
             skipped_groups: 0
         }
     );
@@ -394,6 +398,58 @@ fn min_deals_が_2_なら足りなかったまとまりも回になる() {
         batch_deals(&path, IMPORT_LIST_KEY, "owner:2027-02-01:m-001"),
         to_strings(&[vec!["r8-d-11", "m-001"], vec!["r8-d-12", "m-001"]])
     );
+
+    // 2 つ目は RL01 のサンプルの取引 4・5 のまとまり。リストと出どころを新しく作る。
+    assert_eq!(
+        query(
+            &path,
+            &format!(
+                "SELECT l.list_key, l.name, l.segment, s.source, s.source_key
+                   FROM ops_lists l
+                   JOIN ops_list_sources s ON s.list_id = l.list_id
+                  WHERE l.list_key = '{SAMPLE_DEFAULT_LIST_KEY}'"
+            )
+        ),
+        to_strings(&[vec![
+            SAMPLE_DEFAULT_LIST_KEY,
+            "default",
+            "",
+            "hubspot_pipeline",
+            "default"
+        ]])
+    );
+    assert_eq!(
+        query(
+            &path,
+            &format!(
+                "SELECT b.batch_key, b.distributed_on, COALESCE(b.closes_on, ''), COUNT(d.deal_id)
+                   FROM ops_list_batches b
+                   JOIN ops_lists l ON l.list_id = b.list_id
+                   LEFT JOIN ops_list_batch_deals d ON d.batch_id = b.batch_id
+                  WHERE l.list_key = '{SAMPLE_DEFAULT_LIST_KEY}'
+                  GROUP BY b.batch_id"
+            )
+        ),
+        to_strings(&[vec!["owner:2027-01-04:m-003", "2027-01-04", "", "2"]])
+    );
+    assert_eq!(
+        batch_deals(&path, SAMPLE_DEFAULT_LIST_KEY, "owner:2027-01-04:m-003"),
+        to_strings(&[vec!["sample-d-4", "m-003"], vec!["sample-d-5", "m-003"]])
+    );
+
+    // RL01 の手で入れた回（リスト 1・2027-01）は変わらない。
+    assert_eq!(
+        query(
+            &path,
+            "SELECT b.batch_key, b.distributed_on, COALESCE(b.closes_on, ''), COUNT(d.deal_id)
+               FROM ops_list_batches b
+               JOIN ops_lists l ON l.list_id = b.list_id
+               LEFT JOIN ops_list_batch_deals d ON d.batch_id = b.batch_id
+              WHERE l.list_key = 'hubspot_import:サンプル取り込み_2027-01'
+              GROUP BY b.batch_id"
+        ),
+        to_strings(&[vec!["2027-01", "2027-01-04", "2027-02-01", "4"]])
+    );
 }
 
 #[test]
@@ -407,7 +463,14 @@ fn 対象のパイプラインが_default_だけなら_753186575_の回を作ら
     }
 
     let summary = detect_ok(&path);
-    assert_eq!(summary.created, 3);
+    // 足りないまとまりは 2 つ（r8-d-11・12 と、RL01 のサンプルの取引 4・5）。
+    assert_eq!(
+        summary,
+        batches::DetectSummary {
+            created: 3,
+            skipped_groups: 2
+        }
+    );
     assert_eq!(
         count(
             &path,
@@ -627,11 +690,11 @@ fn cli_detect_batches_は作った数と捨てた数を出力する() {
 
     let (code, out, err) = run_cli(&["detect-batches", "--db", db], NOW);
     assert_eq!(code, 0, "err: {err}");
-    assert_eq!(out, "created=4 skipped_groups=1\n");
+    assert_eq!(out, "created=4 skipped_groups=2\n");
 
     let (code, out, err) = run_cli(&["detect-batches", "--db", db], NOW);
     assert_eq!(code, 0, "err: {err}");
-    assert_eq!(out, "created=0 skipped_groups=1\n");
+    assert_eq!(out, "created=0 skipped_groups=2\n");
 }
 
 #[test]
