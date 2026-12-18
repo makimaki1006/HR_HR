@@ -6,6 +6,7 @@
 pub mod batches;
 pub mod call_match;
 pub mod cli;
+pub mod cs;
 pub mod db;
 pub mod derive;
 pub mod ingest;
