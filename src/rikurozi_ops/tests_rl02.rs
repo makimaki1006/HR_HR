@@ -478,6 +478,59 @@ fn call_links_prefers_direct_match_over_own_contact() {
     assert_eq!(outcome(&conn, 3, 4), strs(&["2027-02-02", "", "", ""]));
 }
 
+/// 架電 1 本は取引 1 つにだけ付く（直接に当たるなら、コンタクト経由の取引は数えない）。
+#[test]
+fn call_links_keeps_one_deal_per_call() {
+    let conn = with_sample();
+    // 架電そのものはコンタクト経由（取引 4）、照合した HubSpot の通話は直接（取引 2）。
+    // 直接が先に来るので、この架電は取引 2 にだけ付く。
+    let max_id: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(activity_id), 0) FROM ops_activities",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let zoom_id = max_id + 1;
+    let hubspot_id = max_id + 2;
+    conn.execute(
+        "INSERT INTO ops_activities
+           (activity_id, source, source_activity_id, activity_type, member_id, deal_id,
+            occurred_at, occurred_date, direction, call_result, deal_via)
+         VALUES (?1, 'zoom_phone', 'rl02a-zp-2', 'call', 'm-002', 4,
+                 '2027-01-05T02:00:00Z', '2027-01-05', 'outbound', 'no_answer', 'contact')",
+        rusqlite::params![zoom_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO ops_activities
+           (activity_id, source, source_activity_id, activity_type, member_id, deal_id,
+            occurred_at, occurred_date, direction, call_result, deal_via)
+         VALUES (?1, 'hubspot', 'rl02a-hs-2', 'call', 'm-002', 2,
+                 '2027-01-05T02:00:00Z', '2027-01-05', 'outbound', 'no_answer', 'direct')",
+        rusqlite::params![hubspot_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO ops_call_matches (zoom_activity_id, hubspot_activity_id, method, matched_at)
+         VALUES (?1, ?2, 'tail9_3min:v1', '2027-01-06T00:00:00Z')",
+        rusqlite::params![zoom_id, hubspot_id],
+    )
+    .unwrap();
+
+    // 取引 4（m-003 に配った取引）はコンタクト経由で数えない。
+    // `call_links` の「直接に当たるなら contact は NULL」の 2 行が無いと、unit・total が 4,3,1 になって落ちる。
+    assert_eq!(
+        consumption_rows(&conn, 1, "2027-01-05"),
+        vec![
+            tuple("member", "m-002", 2, 2, 0),
+            tuple("member", "m-003", 2, 0, 0),
+            tuple("unit", "u-fs-1", 4, 2, 0),
+            tuple("total", "total", 4, 2, 0),
+        ]
+    );
+}
+
 #[test]
 fn consumption_rejects_unknown_batch_and_bad_as_of() {
     let conn = with_sample();
