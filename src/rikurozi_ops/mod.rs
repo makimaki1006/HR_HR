@@ -6,6 +6,7 @@
 pub mod batches;
 pub mod call_match;
 pub mod cli;
+pub mod cs;
 pub mod db;
 pub mod derive;
 pub mod ingest;
@@ -18,5 +19,7 @@ mod tests_rl01;
 mod tests_rl03;
 #[cfg(test)]
 mod tests_rl04;
+#[cfg(test)]
+mod tests_rl05;
 #[cfg(test)]
 mod tests_rl08;
