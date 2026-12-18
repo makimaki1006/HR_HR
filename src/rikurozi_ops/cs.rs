@@ -177,7 +177,7 @@ pub fn sync_engagements(conn: &mut Connection) -> Result<usize> {
 /// - 軸 `support_pattern`: 上の 2 軸を書いたあと、決まりの表（`ops_cs_pattern_rules`）から決める。
 ///
 /// 次のときは書かない: その案件・軸の今の分類が `manual` / 今の分類と同じ値。
-/// 設定のキーが無い・値が候補に無いときはエラーで、何も書かない。
+/// 設定のキーが無い・値が候補に無い・設定の版の決まりの行が無いときはエラーで、何も書かない。
 pub fn classify_auto(conn: &mut Connection, now: &str) -> Result<usize> {
     time::parse_utc(now)?;
     let tx = conn.transaction()?;
@@ -864,7 +864,8 @@ fn pattern_default(conn: &Connection) -> Result<String> {
 
 /// 版の決まりの行（`priority` の小さい順）。
 ///
-/// `pattern` が `support_pattern` の候補に無ければエラー（黙って既定に戻さない）。
+/// その版の行が 1 つも無ければエラー。`pattern` が `support_pattern` の候補に無ければエラー
+/// （黙って既定に戻さない）。
 fn load_pattern_rules(conn: &Connection, rule_version: i64) -> Result<Vec<PatternRule>> {
     let mut stmt = conn.prepare(
         "SELECT priority, axis1, value1, axis2, value2, pattern
@@ -885,6 +886,10 @@ fn load_pattern_rules(conn: &Connection, rule_version: i64) -> Result<Vec<Patter
     let mut rules = Vec::new();
     for row in rows {
         rules.push(row?);
+    }
+    // 設定の版が行の無い版を指しているのは設定の誤り（RL04 の derive_funnel_events と同じ）。
+    if rules.is_empty() {
+        bail!("進め方の型の決まりに版 {rule_version} の行がありません");
     }
     for rule in &rules {
         if !class_value_exists(conn, AXIS_SUPPORT_PATTERN, &rule.pattern)? {
@@ -928,7 +933,10 @@ fn max_candidates(conn: &Connection) -> Result<i64> {
     Ok(value)
 }
 
-/// 得意で見る軸と重み（軸の名前の順）。重みは整数でなければエラー。
+/// 得意で見る軸と重み（軸の名前の順）。
+///
+/// 重みは整数でなければエラー。軸が `ops_cs_class_axes` に無ければエラー
+/// （キーの綴りを間違えたときに、黙って一致しないままにしない）。
 fn match_weights(conn: &Connection) -> Result<Vec<(String, i64)>> {
     let mut stmt = conn.prepare(
         "SELECT key, value FROM ops_settings
@@ -945,12 +953,24 @@ fn match_weights(conn: &Connection) -> Result<Vec<(String, i64)>> {
             .strip_prefix(MATCH_WEIGHT_PREFIX)
             .filter(|axis| !axis.is_empty())
             .ok_or_else(|| anyhow!("設定 {key} の軸の名前が空です"))?;
+        if !axis_exists(conn, axis)? {
+            bail!("設定 {key} の軸が ops_cs_class_axes にありません");
+        }
         let weight = value
             .parse::<i64>()
             .map_err(|_| anyhow!("設定 {key} が整数ではありません"))?;
         out.push((axis.to_string(), weight));
     }
     Ok(out)
+}
+
+/// 軸が `ops_cs_class_axes` にあるか。
+fn axis_exists(conn: &Connection, axis: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM ops_cs_class_axes WHERE axis = ?1)",
+        params![axis],
+        |row| row.get(0),
+    )?)
 }
 
 /// 候補になる人（CS の player で、`as_of` に在籍。`member_id` の順）。
@@ -1111,7 +1131,7 @@ mod tests {
             PatternDecision::None
         );
         assert_eq!(decide_pattern(&rules, &current(&[])), PatternDecision::None);
-        // 決まりが無い版では書かない。
+        // 決まりが無い版は DB 側でエラーにする（ここでは何も返さない）。
         assert_eq!(
             decide_pattern(&[], &current(&[("hiring_difficulty", "high")])),
             PatternDecision::None

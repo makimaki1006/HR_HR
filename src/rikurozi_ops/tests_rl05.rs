@@ -754,6 +754,26 @@ fn 表の行を変えると結果が変わる() {
     );
 }
 
+#[test]
+fn 決まりの版に行が無ければエラーで何も書かない() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = engaged_db(&dir);
+    let mut conn = db::open(&path).unwrap();
+
+    // 設定の版（1）の行を消すと、support_pattern が黙って書かれなくなるのでエラーにする。
+    conn.execute(
+        "DELETE FROM ops_cs_pattern_rules WHERE rule_version = 1",
+        [],
+    )
+    .unwrap();
+    let before = count(&path, "SELECT COUNT(*) FROM ops_cs_classifications");
+    assert!(cs::classify_auto(&mut conn, NOW_CLASSIFY).is_err());
+    assert_eq!(
+        count(&path, "SELECT COUNT(*) FROM ops_cs_classifications"),
+        before
+    );
+}
+
 // ---------------------------------------------------------------------
 // 割り振りの候補
 // ---------------------------------------------------------------------
@@ -861,6 +881,27 @@ fn 同じnowで流し直すとその回の候補は置き換わる() {
             vec!["r4-d-1", "1", "m-006", "1", "0", "match:region", "score:v1"],
             vec!["r5-d-2", "1", "m-006", "0", "0", "match:none", "score:v1"],
         ])
+    );
+}
+
+#[test]
+fn 得意の重みの軸が未知ならエラーで行が増えない() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = engaged_db(&dir);
+    let mut conn = db::open(&path).unwrap();
+    let before = count(&path, "SELECT COUNT(*) FROM ops_cs_assignment_suggestions");
+
+    // ops_cs_class_axes に無い軸の重みキーはエラー（黙って一致しないままにしない）。
+    conn.execute(
+        "INSERT INTO ops_settings (key, value, note)
+         VALUES ('cs_assign.match_weight.unknown_axis', '1', NULL)",
+        [],
+    )
+    .unwrap();
+    assert!(cs::suggest_assignments(&mut conn, "2027-01-15", NOW_SUGGEST).is_err());
+    assert_eq!(
+        count(&path, "SELECT COUNT(*) FROM ops_cs_assignment_suggestions"),
+        before
     );
 }
 
