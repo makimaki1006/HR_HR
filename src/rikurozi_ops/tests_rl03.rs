@@ -188,7 +188,7 @@ fn batch1_の件数と理由コード() {
 }
 
 #[test]
-fn batch1_のrawの상태() {
+fn batch1_のrawの状態() {
     let dir = tempfile::tempdir().unwrap();
     let path = sample_db(&dir);
     ingest_into(&path, &fixture("batch1.jsonl"));
@@ -426,7 +426,7 @@ fn batch1_のrawからcoreをたどれる() {
 }
 
 #[test]
-fn batch1_の未対応的活动が増える() {
+fn batch1_の未対応の活動が増える() {
     let dir = tempfile::tempdir().unwrap();
     let path = sample_db(&dir);
     let before = count(&path, "SELECT COUNT(*) FROM ops_v_unmapped_activities");
@@ -965,15 +965,187 @@ fn 空行は数えない() {
     let dir = tempfile::tempdir().unwrap();
     let path = sample_db(&dir);
     let file = dir.path().join("blank.jsonl");
+    // 1 行目と 3 行目は空行。4 行目は JSON として読めない。
     std::fs::write(
         &file,
-        "\n{\"source\":\"hubspot\",\"object_type\":\"company\",\"external_id\":\"ing-c-1\",\"data\":{\"name\":\"架空商事\"}}\n\n",
+        "\n{\"source\":\"hubspot\",\"object_type\":\"company\",\"external_id\":\"ing-c-1\",\"data\":{\"name\":\"架空商事\"}}\n\n{not json\n",
     )
     .unwrap();
 
     let summary = ingest_into(&path, &file);
-    assert_eq!(summary.lines_total, 1);
+    assert_eq!(summary.lines_total, 2);
     assert_eq!(summary.applied, 1);
-    // 2 行目は空行なので、番号だけ進む。
-    assert_eq!(count(&path, "SELECT COUNT(*) FROM ops_ingest_errors"), 0);
+    assert_eq!(summary.errors, 1);
+    // 空行は番号だけ進める（4 行目の行番号は 4）。
+    assert_eq!(
+        query(
+            &path,
+            &format!(
+                "SELECT run_id, line_no, error_code FROM ops_ingest_errors WHERE run_id = {}",
+                summary.run_id
+            )
+        ),
+        to_strings(&[vec![
+            summary.run_id.to_string().as_str(),
+            "4",
+            "invalid_json"
+        ]])
+    );
+}
+
+// ---------------------------------------------------------------------
+// 参照待ちの版を重ねるときの取引の項目（レビュー指摘の再現テスト）
+// ---------------------------------------------------------------------
+
+#[test]
+fn 参照待ちの版を重ねても項目は名前ごとに残る() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sample_db(&dir);
+    ingest_into(&path, &fixture("batch1.jsonl"));
+    ingest_into(&path, &fixture("batch2.jsonl"));
+    ingest_into(&path, &fixture("batch3.jsonl"));
+
+    // 参照先（会社 ing-c-77）がまだ無い版（contract_type の更新）のあとに、項目だけの更新が来る。
+    let file = dir.path().join("batch4.jsonl");
+    std::fs::write(
+        &file,
+        concat!(
+            "{\"source\":\"hubspot\",\"object_type\":\"deal\",\"external_id\":\"ing-d-1\",\"source_updated_at\":\"2027-01-14T00:00:00Z\",\"data\":{\"company_id\":\"ing-c-77\",\"properties\":{\"contract_type\":\"架空A\"}}}\n",
+            "{\"source\":\"hubspot\",\"object_type\":\"deal\",\"external_id\":\"ing-d-1\",\"source_updated_at\":\"2027-01-14T00:00:01Z\",\"data\":{\"properties\":{\"shoudanzokusei\":\"架空B\"}}}\n",
+            "{\"source\":\"hubspot\",\"object_type\":\"company\",\"external_id\":\"ing-c-77\",\"data\":{\"name\":\"架空会社\"}}\n",
+        ),
+    )
+    .unwrap();
+    let summary = ingest_into(&path, &file);
+
+    assert_eq!(summary.lines_total, 3);
+    assert_eq!(summary.applied, 3);
+    assert_eq!(count(&path, "SELECT COUNT(*) FROM ops_raw_pending"), 0);
+
+    // 前の版の項目の更新（contract_type）も、後の版の項目（shoudanzokusei）も両方入る。
+    // 重ねた版に無い名前（number_of_sales）は core の値のまま。
+    assert_eq!(
+        query(
+            &path,
+            "SELECT p.name, COALESCE(p.value, '') FROM ops_deal_properties p
+               JOIN ops_deals d ON d.deal_id = p.deal_id
+              WHERE d.hubspot_deal_id = 'ing-d-1' ORDER BY p.name"
+        ),
+        to_strings(&[
+            vec!["contract_type", "架空A"],
+            vec!["number_of_sales", ""],
+            vec!["shoudanzokusei", "架空B"],
+        ])
+    );
+    // 重ねた版（raw）の payload にも両方の名前が残る。
+    assert_eq!(
+        query(
+            &path,
+            "SELECT json_extract(payload_json, '$.data.properties.contract_type'),
+                    json_extract(payload_json, '$.data.properties.shoudanzokusei'),
+                    json_extract(payload_json, '$.data.company_id')
+               FROM ops_raw_records
+              WHERE source = 'hubspot' AND object_type = 'deal' AND external_id = 'ing-d-1'"
+        ),
+        to_strings(&[vec!["架空A", "架空B", "ing-c-77"]])
+    );
+    assert_eq!(
+        query(
+            &path,
+            "SELECT COALESCE(c.hubspot_company_id, '') FROM ops_deals d
+               LEFT JOIN ops_companies c ON c.company_id = d.company_id
+              WHERE d.hubspot_deal_id = 'ing-d-1'"
+        ),
+        to_strings(&[vec!["ing-c-77"]])
+    );
+}
+
+#[test]
+fn 重ねた版でnullと書かれた名前はnullになる() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sample_db(&dir);
+    ingest_into(&path, &fixture("batch1.jsonl"));
+    ingest_into(&path, &fixture("batch2.jsonl"));
+    ingest_into(&path, &fixture("batch3.jsonl"));
+
+    // 参照待ちの版に contract_type の更新を置き、次の版で同じ名前を null にする。
+    let file = dir.path().join("batch5.jsonl");
+    std::fs::write(
+        &file,
+        concat!(
+            "{\"source\":\"hubspot\",\"object_type\":\"deal\",\"external_id\":\"ing-d-1\",\"source_updated_at\":\"2027-01-14T00:00:00Z\",\"data\":{\"company_id\":\"ing-c-77\",\"properties\":{\"contract_type\":\"架空A\"}}}\n",
+            "{\"source\":\"hubspot\",\"object_type\":\"deal\",\"external_id\":\"ing-d-1\",\"source_updated_at\":\"2027-01-14T00:00:01Z\",\"data\":{\"properties\":{\"contract_type\":null}}}\n",
+            "{\"source\":\"hubspot\",\"object_type\":\"company\",\"external_id\":\"ing-c-77\",\"data\":{\"name\":\"架空会社\"}}\n",
+        ),
+    )
+    .unwrap();
+    ingest_into(&path, &file);
+
+    assert_eq!(
+        query(
+            &path,
+            "SELECT p.name, COALESCE(p.value, '') FROM ops_deal_properties p
+               JOIN ops_deals d ON d.deal_id = p.deal_id
+              WHERE d.hubspot_deal_id = 'ing-d-1' ORDER BY p.name"
+        ),
+        to_strings(&[vec!["contract_type", ""], vec!["number_of_sales", ""]])
+    );
+}
+
+// ---------------------------------------------------------------------
+// 件数の数え方（同じ回の後の行に上書きされた行）
+// ---------------------------------------------------------------------
+
+#[test]
+fn 同じ回の後の行にrejectedで上書きされた行はrejectedで数える() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sample_db(&dir);
+    let file = dir.path().join("overwrite.jsonl");
+    // 行 1: 会社 ing-c-99 がまだ無いので pending_ref で保存される。
+    // 行 2: 同じ記録の不正な版。受理した版が無いので、仕様どおり rejected で上書きされる。
+    std::fs::write(
+        &file,
+        concat!(
+            "{\"source\":\"hubspot\",\"object_type\":\"deal\",\"external_id\":\"ing-d-9\",\"data\":{\"name\":\"架空商事_支社\",\"pipeline\":\"default\",\"stage\":\"appointmentscheduled\",\"created_at\":\"2027-01-10T00:00:00Z\",\"company_id\":\"ing-c-99\"}}\n",
+            "{\"source\":\"hubspot\",\"object_type\":\"deal\",\"external_id\":\"ing-d-9\",\"data\":{\"name\":\"架空商事_支社\",\"pipeline\":\"default\",\"stage\":\"appointmentscheduled\",\"created_at\":\"2027/01/13\"}}\n",
+        ),
+    )
+    .unwrap();
+    let summary = ingest_into(&path, &file);
+
+    // 行 1 の版は raw に残っていないので、参照待ちの数には入れない（最後の状態で数える）。
+    assert_eq!(summary.lines_total, 2);
+    assert_eq!(summary.pending_ref, 0);
+    assert_eq!(summary.rejected, 2);
+    assert_eq!(summary.applied, 0);
+    assert_eq!(summary.stale, 0);
+    assert_eq!(summary.errors, 0);
+
+    // 理由コードは、不正な行（行 2）だけ。
+    assert_eq!(
+        query(
+            &path,
+            &format!(
+                "SELECT line_no, error_code FROM ops_ingest_errors WHERE run_id = {}",
+                summary.run_id
+            )
+        ),
+        to_strings(&[vec!["2", "invalid_time"]])
+    );
+    assert_eq!(
+        query(
+            &path,
+            "SELECT status, error_code FROM ops_raw_records
+              WHERE source = 'hubspot' AND object_type = 'deal' AND external_id = 'ing-d-9'"
+        ),
+        to_strings(&[vec!["rejected", "invalid_time"]])
+    );
+    // core には何も入っていない。
+    assert_eq!(
+        count(
+            &path,
+            "SELECT COUNT(*) FROM ops_deals WHERE hubspot_deal_id = 'ing-d-9'"
+        ),
+        0
+    );
 }

@@ -413,13 +413,16 @@ fn reject_line(
     record_error(tx, context.run_id, context.line_no, reject.code())?;
     let has_applied = existing.is_some_and(|raw| raw.status == "applied");
     if !has_applied {
+        // 入力にあった時刻は残す（`rejected` の raw とは新旧を比べないので、動作は変わらない）。
+        // 時刻の形が不正なときは NULL にする（列は 6 桁にそろえた形だけを持つ）。
+        let updated = normalized_updated(&context.envelope.updated).ok().flatten();
         save_raw(
             tx,
             existing.map(|raw| raw.raw_id),
             context.envelope,
             RawVersion {
                 payload: context.payload,
-                updated: None,
+                updated: updated.as_deref(),
                 status: "rejected",
                 error_code: Some(reject.code()),
             },
@@ -430,6 +433,10 @@ fn reject_line(
 }
 
 /// 行を読み終えたあと、参照待ちだった行を最後の状態で数え直す。
+///
+/// - `pending_ref` の raw を置いた行: その記録の最後の状態（`applied` / `pending_ref` / `rejected`）で数える。
+///   同じ回の後の行が同じ記録を `rejected` で上書きしたときは、その版は raw に残っていないので `rejected` にする。
+/// - `ops_raw_pending` に置いた行: 参照待ちの版が消えていれば（反映されたなら）`applied`。
 fn finalize_outcomes(conn: &Connection, outcomes: &mut [Outcome]) -> Result<()> {
     for outcome in outcomes.iter_mut() {
         match outcome {
@@ -446,8 +453,10 @@ fn finalize_outcomes(conn: &Connection, outcomes: &mut [Outcome]) -> Result<()> 
                         |row| row.get(0),
                     )
                     .optional()?;
-                if status.as_deref() == Some("applied") {
-                    *outcome = Outcome::Applied;
+                match status.as_deref() {
+                    Some("applied") => *outcome = Outcome::Applied,
+                    Some("rejected") => *outcome = Outcome::Rejected,
+                    _ => {}
                 }
             }
             Outcome::PendingVersion { raw_id } => {
@@ -724,6 +733,9 @@ fn delete_pending(tx: &Transaction, raw_id: i64) -> Result<()> {
 }
 
 /// 参照待ちの版の `data` に、新しい版の項目を 1 つずつ重ねる（新しい版に無い項目は前の値を残す）。
+///
+/// 取引の項目（`properties`）だけは名前ごとに重ねる（反映の「`properties` の中も同じ（無い名前は残す、
+/// null は値を NULL にする）」に合わせる）。配列（`deal_ids` など）は丸ごと置き換える。
 fn merge_payload(old: &str, new_line: &Value) -> Result<Value> {
     let mut base: Value = serde_json::from_str(old)?;
     let new_object = new_line
@@ -751,6 +763,23 @@ fn merge_payload(old: &str, new_line: &Value) -> Result<Value> {
         .as_object_mut()
         .ok_or_else(|| anyhow!("参照待ちの版の data がオブジェクトではありません"))?;
     for (key, value) in new_data {
+        // 取引の項目（`properties`）は名前ごとに重ねる（新しい版に無い名前は前の値を残す。
+        // 新しい版で null と書かれた名前は null にする）。
+        if key == "properties" {
+            match (base_data.get("properties"), value) {
+                // 新しい版が null（指定なし）なら、前の値を残す。
+                (_, Value::Null) => continue,
+                (Some(Value::Object(old)), Value::Object(new)) => {
+                    let mut merged = old.clone();
+                    for (name, item) in new {
+                        merged.insert(name.clone(), item.clone());
+                    }
+                    base_data.insert(key.clone(), Value::Object(merged));
+                    continue;
+                }
+                _ => {}
+            }
+        }
         base_data.insert(key.clone(), value.clone());
     }
     Ok(base)
@@ -1415,7 +1444,7 @@ const LINK_TYPES: [&str; 4] = ["accounting", "renewal", "option", "other"];
 // 値の検査（DB を使わない）
 // ---------------------------------------------------------------------------
 
-/// 受け付けない値的理由コード（`rejected` の `error_code`）。
+/// 受け付けない値の理由コード（`rejected` の `error_code`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reject {
     /// ★ の項目が無い（初めての取り込み）。
@@ -1625,6 +1654,9 @@ pub(crate) fn normalize(
                 Some(_) => return Err(Reject::InvalidValue),
             };
             // 外向きは相手（`to_number`）、内向きは HubSpot は NULL。
+            // 質問: 訂正で `direction` を書かずに `to_number` だけを送ると、向きが分からないので
+            // 末尾 9 桁は既存の値を残す（向きごとに相手番号が違うため）。仕様書にはこの場合の扱いが無い。
+            // 入力の形では `direction` が毎回来る想定なので、いまはこれで進めている。
             let tail = match &direction {
                 Field::Value(value) if value == "outbound" => {
                     tail_field(&opt_string(data, "to_number")?)
@@ -1813,10 +1845,14 @@ fn tail_field(number: &Field<String>) -> Field<String> {
     }
 }
 
-/// 文字列の配列。null は「指定なし」として扱う。
+/// 文字列の配列。
+///
+/// 入力に無いときは「指定なし」（更新のときは既存の値を残す）。null と書かれたときは空（`[]` と同じ。
+/// 取引を外す）として扱う（「null と書かれた任意の項目は空にする」に合わせる）。
 fn string_list(value: Option<&Value>) -> std::result::Result<Field<Vec<String>>, Reject> {
     match value {
-        None | Some(Value::Null) => Ok(Field::Absent),
+        None => Ok(Field::Absent),
+        Some(Value::Null) => Ok(Field::Value(Vec::new())),
         Some(Value::Array(items)) => {
             let mut list = Vec::with_capacity(items.len());
             for item in items {
