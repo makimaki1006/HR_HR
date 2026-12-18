@@ -9,6 +9,7 @@ pub mod cli;
 pub mod consumption;
 pub mod cs;
 pub mod cs_meetings;
+pub mod cs_steps;
 pub mod db;
 pub mod derive;
 pub mod ingest;
@@ -33,6 +34,8 @@ mod tests_rl05;
 mod tests_rl06;
 #[cfg(test)]
 mod tests_rl08;
+#[cfg(test)]
+mod tests_rl09;
 #[cfg(test)]
 mod tests_rl10;
 #[cfg(test)]
