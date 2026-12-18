@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>求人自動作成 設計案</title>
+<style>
+  :root { --paper:#fbfaf7; --ink:#1f1f1f; --muted:#5c5a55; --rule:#cfcac0; --head:#efece5; --accent:#2f4a6d; --warn:#8a3b12; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--paper); color:var(--ink); font:15px/1.75 "Hiragino Mincho ProN","Yu Mincho",serif; }
+  main { max-width:960px; margin:0 auto; padding:40px 16px 80px; }
+  h1,h2,h3 { font-family:"Hiragino Kaku Gothic ProN","Yu Gothic",sans-serif; font-weight:600; }
+  h1 { font-size:26px; margin:0 0 4px; }
+  h2 { font-size:19px; margin:44px 0 10px; padding-bottom:4px; border-bottom:2px solid var(--ink); }
+  h3 { font-size:16px; margin:26px 0 8px; }
+  .meta { color:var(--muted); font-size:13px; margin-bottom:24px; }
+  table { width:100%; border-collapse:collapse; margin:10px 0 18px; font-size:14px; }
+  th,td { border:1px solid var(--rule); padding:6px 9px; vertical-align:top; text-align:left; }
+  th { background:var(--head); font-family:"Hiragino Kaku Gothic ProN","Yu Gothic",sans-serif; font-weight:600; }
+  .scroll { overflow-x:auto; }
+  code { font-family:Menlo,Consolas,monospace; font-size:13px; background:var(--head); padding:0 3px; }
+  .box { border:1px solid var(--rule); background:#fff; padding:12px 16px; margin:12px 0; }
+  .warn { color:var(--warn); }
+  .tag { display:inline-block; font-size:12px; border:1px solid var(--rule); padding:0 6px; margin-right:4px; font-family:"Hiragino Kaku Gothic ProN","Yu Gothic",sans-serif; }
+  .decided { border-color:var(--accent); color:var(--accent); }
+  .draft { border-color:var(--warn); color:var(--warn); }
+  figure { margin:16px 0; }
+  figcaption { color:var(--muted); font-size:13px; text-align:center; }
+  svg text { font-family:"Hiragino Kaku Gothic ProN","Yu Gothic",sans-serif; }
+</style>
+</head>
+<body>
+<main>
+<h1>求人自動作成 設計案</h1>
+<div class="meta">2026-12-15 作成。<span class="tag decided">決定</span>はユーザーの発言、<span class="tag draft">案</span>は合意前の案。</div>
+
+<h2>1. 決まっていること</h2>
+<table>
+<tr><th>項目</th><th>内容</th><th>出どころ</th></tr>
+<tr><td>2つの段</td><td>① 顧客の求人票だけで初稿を作る。② 初回MTGを経て完全体の求人を作る。</td><td><span class="tag decided">決定</span> 12-15 ユーザー</td></tr>
+<tr><td>使う仕組み</td><td>HR_HR に元からある求人票生成（<code>/app/jobgen</code>）を活用する。</td><td><span class="tag decided">決定</span> 12-15</td></tr>
+<tr><td>MTG の記録</td><td>人が貼る。顧客の求人が無い場合もある。</td><td><span class="tag decided">決定</span> 12-15</td></tr>
+<tr><td>出力</td><td>HRハッカー84列。</td><td><span class="tag decided">決定</span> 12-15</td></tr>
+<tr><td>速さ</td><td>問わない。放っておけば終わるならよい。</td><td><span class="tag decided">決定</span> 12-15</td></tr>
+<tr><td>MiniMax の使い方</td><td>作業を分担して呼び出しを増やしてよい。事実の再レビューにトークンを使ってよい。</td><td><span class="tag decided">決定</span> 12-15</td></tr>
+<tr><td>Gemini</td><td>有料にしない。無料の枠の内で何度か実用に回す。</td><td><span class="tag decided">決定</span> 12-15</td></tr>
+<tr><td>進め方</td><td>MiniMax で拾い、書き直し、再レビューを回す方向で設計する。</td><td><span class="tag decided">決定</span> 12-15「OK」</td></tr>
+</table>
+
+<h2>2. 比較で分かったこと</h2>
+<p>実物10件（顧客の求人2件・初回MTG 8件）を、本番の Gemini と手元の MiniMax で通した。</p>
+<div class="scroll"><table>
+<tr><th></th><th>Gemini（flash-lite）</th><th>MiniMax-M3</th></tr>
+<tr><td>MTG から拾えた発言（平均）</td><td>約13件</td><td>約45件</td></tr>
+<tr><td>事実の引用が原文にあった数（MTG、平均）</td><td>1.1</td><td>4.3</td></tr>
+<tr><td>本文の分量（MTG、平均）</td><td>約190字</td><td>約650字</td></tr>
+<tr><td>文章</td><td>自然だが薄い。「検証済み事実に基づき…記載はありません」が本文に漏れる。</td><td>会話の言葉を項目にそのまま貼る。中国語が混じる。「〜を確認できます」が続く。</td></tr>
+<tr><td>年齢の条件</td><td colspan="2">どちらも求人に出た（例「50代前半55ぐらいまで」「年齢上限は40歳」）。今の検査は止めない。</td></tr>
+<tr><td>止まり方</td><td>混雑の 503（やり直しで通る）</td><td>JSON が壊れる・考えるだけで上限を使い切る</td></tr>
+</table></div>
+<p>拾う力は MiniMax が上。ただし今の求人票生成は「求人票の文」を入力に想定していて、条件の列は抜き出した事実の値をそのまま写す。会話を入れると会話の言葉が項目に入る。</p>
+
+<h2>3. 工程の案 <span class="tag draft">案</span></h2>
+<figure>
+<svg viewBox="0 0 920 250" width="100%" role="img" aria-label="工程の流れ">
+  <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#1f1f1f"/></marker></defs>
+  <g font-size="13" fill="#1f1f1f">
+    <rect x="10" y="20" width="150" height="56" fill="#fff" stroke="#cfcac0"/><text x="85" y="44" text-anchor="middle">顧客の求人票</text><text x="85" y="62" text-anchor="middle" fill="#5c5a55">（任意）</text>
+    <rect x="10" y="150" width="150" height="56" fill="#fff" stroke="#cfcac0"/><text x="85" y="174" text-anchor="middle">初回MTGの記録</text><text x="85" y="192" text-anchor="middle" fill="#5c5a55">（完全体の段）</text>
+    <rect x="200" y="150" width="130" height="56" fill="#efece5" stroke="#1f1f1f"/><text x="265" y="174" text-anchor="middle">① 抜き書き</text><text x="265" y="192" text-anchor="middle" fill="#5c5a55">1万字ずつ並列</text>
+    <rect x="370" y="85" width="130" height="56" fill="#efece5" stroke="#1f1f1f"/><text x="435" y="109" text-anchor="middle">② 事実の抜き出し</text><text x="435" y="127" text-anchor="middle" fill="#5c5a55">引用をコードで照合</text>
+    <rect x="540" y="85" width="130" height="56" fill="#efece5" stroke="#1f1f1f"/><text x="605" y="109" text-anchor="middle">③ 書く</text><text x="605" y="127" text-anchor="middle" fill="#5c5a55">列ごとに分担</text>
+    <rect x="710" y="85" width="130" height="56" fill="#efece5" stroke="#1f1f1f"/><text x="775" y="109" text-anchor="middle">④ 再レビュー</text><text x="775" y="127" text-anchor="middle" fill="#5c5a55">コード＋LLM</text>
+    <rect x="710" y="190" width="130" height="50" fill="#fff" stroke="#1f1f1f"/><text x="775" y="220" text-anchor="middle">⑤ 結果を残す</text>
+    <path d="M160,48 L360,105" stroke="#1f1f1f" fill="none" marker-end="url(#a)"/>
+    <path d="M160,178 L196,178" stroke="#1f1f1f" fill="none" marker-end="url(#a)"/>
+    <path d="M330,170 L366,125" stroke="#1f1f1f" fill="none" marker-end="url(#a)"/>
+    <path d="M500,113 L536,113" stroke="#1f1f1f" fill="none" marker-end="url(#a)"/>
+    <path d="M670,113 L706,113" stroke="#1f1f1f" fill="none" marker-end="url(#a)"/>
+    <path d="M775,141 L775,186" stroke="#1f1f1f" fill="none" marker-end="url(#a)"/>
+    <path d="M740,85 C740,45 630,45 615,80" stroke="#8a3b12" fill="none" stroke-dasharray="4 3" marker-end="url(#a)"/>
+    <text x="680" y="40" text-anchor="middle" fill="#8a3b12" font-size="12">引っかかれば書き直し（最大2回）</text>
+  </g>
+</svg>
+<figcaption>図1 工程の流れ。すべて裏で回し、画面の前で待たせない。</figcaption>
+</figure>
+<table>
+<tr><th>工程</th><th>中身</th><th>今の求人票生成からの変化</th></tr>
+<tr><td>① 抜き書き</td><td>MTG の記録を約1万字ずつに分け、並列に MiniMax へ。答えは「話題<code>TAB</code>引用」の行。記録に一字一句ある引用だけ残す（話し手の名前を除いて照合）。</td><td>PR #583 の抜き書きを分担・行の形に変える。比較で拾えた発言は 14〜68件。</td></tr>
+<tr><td>② 事実の抜き出し</td><td>給与・勤務時間・休日・勤務地・雇用形態・保険・手当・資格の8項目。引用をコードで照合。答えは行の形。</td><td>JSON をやめる（MiniMax で壊れるため）。照合は今のまま。</td></tr>
+<tr><td>③ 書く</td><td>訴求の5列（案件名・仕事内容・キャッチコピー・メリット・Indeed表示職種名）と、条件の列（給与補足・勤務時間・休日・福利厚生など）を、列ごとに分担して並列に書く。条件の列も、事実の値を写すのでなく「求人の言葉に整える」。数字は事実にあるものだけ。</td><td>条件の列を書く工程を足す（今は事実の値をそのまま写すので、会話の言葉が入る）。</td></tr>
+<tr><td>④ 再レビュー</td><td>コード: 数字の照合・NGワード・中国語・年齢と性別の条件・作り方の説明の漏れ・文字数。LLM: 原文と照らして根拠のない記述を指摘させる。引っかかった列だけ理由を添えて書き直し、2回で直らなければ空欄にして人が確かめる。</td><td>年齢・性別の条件と中国語、漏れの検査を足す。LLM の再レビューを足す。</td></tr>
+<tr><td>⑤ 結果を残す</td><td>画面で始めて、閉じても裏で進む。終わったら一覧に出し、開くと今の画面と同じ形で見られる。保存先の求人を選べば既存の「案を保存」で HubSpot に入る。</td><td>裏で回す仕組みと結果の置き場を足す（下の「決めること」）。</td></tr>
+</table>
+<p>ペルソナ・キャッチコピー案・スマホ原稿・画像・A/B 助言は、今の画面の手動の工程として残す <span class="tag draft">案</span>。自動作成は84列の本文に絞る。</p>
+
+<h2>4. 年齢・性別の条件 <span class="tag draft">案</span></h2>
+<p>MTG では「若い方がいい」「男性の方が」「40歳まで」が普通に出る。求人に載せると年齢・性別の制限になる。NGワードの検査に「数字＋歳・才・代」「若い方」「男性・女性のみ」などを足し、どちらのモデルを使っても止める。MTG の希望は抜き書きには残し、求人の本文に入れない。</p>
+
+<h2>5. 呼び出しの見積もり <span class="tag draft">案</span></h2>
+<table>
+<tr><th>工程</th><th>MiniMax の呼び出し（1件）</th></tr>
+<tr><td>① 抜き書き</td><td>4〜6回（並列）</td></tr>
+<tr><td>② 事実</td><td>1回</td></tr>
+<tr><td>③ 書く</td><td>列のまとまりごとに 4〜6回（並列）</td></tr>
+<tr><td>④ 再レビュー</td><td>1回＋書き直し 0〜4回</td></tr>
+<tr><td>合計</td><td>約10〜17回。比較の実測では1回 1〜5分、並列にすると1件 15〜30分の見込み。</td></tr>
+</table>
+
+<h2>6. 決めたこと（2026-12-15 ユーザー）</h2>
+<table>
+<tr><th>#</th><th>論点</th><th>決定</th></tr>
+<tr><td>1</td><td>完全体の段の土台</td><td><span class="tag decided">決定</span> 初稿の段で作った案を土台に、MTG で直す</td></tr>
+<tr><td>2</td><td>裏で回した結果の置き場</td><td><span class="tag decided">決定</span> 既存の監査 Turso に表を1つ</td></tr>
+<tr><td>3</td><td>Gemini の使いどころ</td><td><span class="tag decided">決定</span> 今の求人票生成の画面は Gemini のまま。新しい自動作成だけ MiniMax</td></tr>
+<tr><td>4</td><td>自動作成の範囲</td><td><span class="tag decided">決定</span> 84列の本文だけ。ペルソナ等は今の画面で手で回す</td></tr>
+</table>
+</main>
+</body>
+</html>

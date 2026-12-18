@@ -1,6 +1,6 @@
 //! 巡回のシートの「修正箇所 一覧」「修正箇所 集計」を作り直す（2026-12-08、recruit-media-pipeline の `fix_list.py`・`sheet_style.py` を移した）。
 //!
-//! 元にするのは同じシートの一番新しい「巡回 YYYY-MM-DD」（HRハッカー・AirWork、週 1 回）と「ブルル 取得」（毎朝）。
+//! 元にするのは同じシートの一番新しい「巡回 YYYY-MM-DD」（HRハッカー・AirWork、週 1 回）と「ブルル 取得」「アイデム 取得」（毎朝）。
 //! 書き換えるのはこの 2 つのタブだけ（ほかのタブは見た目を整えるだけで値は変えない）。
 //! 1 件 = 直すところ 1 つ。担当が分からない求人は「（担当なし）」とし、HubSpot への紐付けは求めない（2026-12-08 ユーザー）。
 use super::listing_checks as checks;
@@ -13,8 +13,9 @@ use std::collections::{BTreeMap, HashMap};
 pub(super) const LIST_TAB: &str = "修正箇所 一覧";
 pub(super) const SUM_TAB: &str = "修正箇所 集計";
 pub(super) const BRURU_TAB: &str = "ブルル 取得";
+pub(super) const JOBGEAR_TAB: &str = "アイデム 取得";
 const WEEK_PREFIX: &str = "巡回 ";
-const MEDIA: [&str; 3] = ["HRハッカー", "AirWork", "ブルル"];
+const MEDIA: [&str; 4] = ["HRハッカー", "AirWork", "ブルル", "アイデム"];
 /// 巡回のタブで、まだ直っていない（次の週も追いかける）状態。
 const OPEN: [&str; 4] = [
     "新しく出た指摘",
@@ -24,13 +25,7 @@ const OPEN: [&str; 4] = [
 ];
 const LOGIN_STOP: &str = "ログインで止まっている";
 const NO_OWNER: &str = "（担当なし）";
-const NOT_COVERED: [(&str, &str); 2] = [
-    (
-        "ジョブギア（アイデム）",
-        "専用PC で取得している。この一覧にはまだ入れていない",
-    ),
-    ("リクロジメディア", "巡回の対象に入っていない"),
-];
+const NOT_COVERED: [(&str, &str); 1] = [("リクロジメディア", "巡回の対象に入っていない")];
 const LIST_HEADER: [&str; 17] = [
     "担当",
     "会社名・事業所名",
@@ -91,6 +86,18 @@ const WEEK_WIDTHS: [(&str, i64); 20] = [
     ("HubSpot の求人票ID", 110),
     ("巡回の時刻", 120),
 ];
+pub(super) const JOBGEAR_WIDTHS: [(&str, i64); 10] = [
+    ("取得日時", 120),
+    ("掲載社名", 190),
+    ("仕事ID", 110),
+    ("状態", 120),
+    ("キャッチコピー", 260),
+    ("掲載開始", 90),
+    ("掲載終了", 90),
+    ("担当", 80),
+    ("指摘の区分", 180),
+    ("指摘の内容", 420),
+];
 pub(super) const BRURU_WIDTHS: [(&str, i64); 12] = [
     ("取得日時", 120),
     ("事業所名", 190),
@@ -132,6 +139,7 @@ fn media_color(m: &str) -> Value {
     match m {
         "HRハッカー" => rgb(0.29, 0.435, 0.54),
         "AirWork" => rgb(0.69, 0.475, 0.227),
+        "アイデム" => rgb(0.55, 0.36, 0.45),
         _ => rgb(0.42, 0.557, 0.353),
     }
 }
@@ -179,7 +187,7 @@ struct Item {
     memo: String,
     page: String,
     hubspot: String,
-    /// チェックの記録の鍵（HRハッカー・AirWork は HubSpot の求人票 ID、ブルルは求人 ID）。
+    /// チェックの記録の鍵（HRハッカー・AirWork は HubSpot の求人票 ID、ブルルは求人 ID、アイデムは仕事 ID）。
     key: String,
     /// 直した / 問題ない / 空。
     state: String,
@@ -223,6 +231,7 @@ fn build(
     week_title: Option<String>,
     week: &[Row],
     bruru: &[Row],
+    jobgear: &[Row],
 ) -> (Vec<Item>, Vec<[String; 4]>, Summary) {
     let mut items = Vec::new();
     let mut esc = Vec::new();
@@ -312,6 +321,40 @@ fn build(
             ..Item::default()
         });
     }
+    for r in jobgear {
+        let st = val(r, "状態");
+        let c = status.get_mut("アイデム").expect("アイデム");
+        // 取れなかった・専用PC から届いていない日も、アプリのエスカレーションに出す（2026-12-15）
+        if st == LOGIN_STOP || st == "取得できない" {
+            *c.entry(st.into()).or_default() += 1;
+            esc.push([
+                "アイデム".into(),
+                String::new(),
+                String::new(),
+                val(r, "指摘の内容").into(),
+            ]);
+            continue;
+        }
+        if st != super::jobgear_patrol::LIVE || val(r, "指摘の区分").is_empty() {
+            continue;
+        }
+        *c.entry("未修正".into()).or_default() += 1;
+        items.push(Item {
+            media: "アイデム".into(),
+            owner: match val(r, "担当") {
+                "" => NO_OWNER.to_string(),
+                o => o.to_string(),
+            },
+            company: val(r, "掲載社名").into(),
+            job_id: val(r, "仕事ID").into(),
+            title: val(r, "キャッチコピー").into(),
+            category: val(r, "指摘の区分").into(),
+            detail: val(r, "指摘の内容").into(),
+            status: "未修正（毎朝の取得）".into(),
+            key: val(r, "仕事ID").into(),
+            ..Item::default()
+        });
+    }
     let media_rank = |m: &str| MEDIA.iter().position(|x| *x == m).unwrap_or(9);
     items.sort_by(|a, b| {
         (
@@ -367,7 +410,7 @@ fn summary_grid(
     let mut g: Vec<Vec<Value>> = vec![
         vec![s(&format!("修正箇所の集計　{made_at} 作成"))],
         vec![s(&format!(
-            "元: {}（HRハッカー・AirWork、毎週月曜）と {BRURU_TAB}（毎朝）。1 件 = 直すところ 1 つ。ブルルは事業所名。「直した」「問題ない」は一覧か、アプリの求人チェックの画面で付ける（どちらで付けても同じ記録に残る）。メモは「巡回 …」のタブに書く。",
+            "元: {}（HRハッカー・AirWork、毎週月曜）と {BRURU_TAB}・{JOBGEAR_TAB}（毎朝）。1 件 = 直すところ 1 つ。ブルルは事業所名、アイデムは掲載社名。「直した」「問題ない」は一覧か、アプリの求人チェックの画面で付ける（どちらで付けても同じ記録に残る）。メモは「巡回 …」のタブに書く。",
             sm.week.as_deref().unwrap_or("巡回のタブなし")
         ))],
     ];
@@ -458,7 +501,7 @@ fn summary_grid(
         .collect();
     table(
         &mut g,
-        "媒体ごとの状態（HRハッカー・AirWork は巡回の週、ブルルは毎朝の取得）",
+        "媒体ごとの状態（HRハッカー・AirWork は巡回の週、ブルル・アイデムは毎朝の取得）",
         [
             "媒体",
             "直すもの",
@@ -739,8 +782,18 @@ pub(super) async fn read_values(
     sheet: &str,
     title: &str,
 ) -> Result<Vec<Vec<String>>, String> {
+    read_range(sa, sheet, title, "A1:Z").await
+}
+
+/// タブの決まった範囲を読む（行末の空のセルは返らない）。
+pub(super) async fn read_range(
+    sa: &GoogleSa,
+    sheet: &str,
+    title: &str,
+    cells: &str,
+) -> Result<Vec<Vec<String>>, String> {
     let url = format!("{SHEETS_API}/{sheet}/values:batchGet");
-    let range = a1(title, "A1:Z");
+    let range = a1(title, cells);
     let v = sa
         .get(
             &url,
@@ -874,6 +927,34 @@ pub(super) fn bruru_style(sid: i64, meta: &Value, header: &[String], n_rows: usi
     )
 }
 
+/// 「アイデム 取得」のタブの書式（取得のたびに付け直す）。
+fn jobgear_style(sid: i64, meta: &Value, header: &[String], n_rows: usize) -> Vec<Value> {
+    style_table(
+        sid,
+        meta,
+        header,
+        n_rows,
+        &JOBGEAR_WIDTHS,
+        &["指摘の内容"],
+        2,
+        &[
+            (
+                "AND(${状態}2=\"掲載中\",LEN(${指摘の区分}2)>0)".into(),
+                json!({"backgroundColor": row_new()}),
+            ),
+            (
+                "${状態}2=\"ログインで止まっている\"".into(),
+                json!({"backgroundColor": row_stop()}),
+            ),
+            (
+                "${状態}2<>\"掲載中\"".into(),
+                json!({"textFormat": {"foregroundColor": gray()}}),
+            ),
+        ],
+        None,
+    )
+}
+
 /// 一覧と集計を作り直す。戻り値はログ用の件数だけ（会社名・中身は入れない）。
 pub(super) async fn rebuild(sa: &GoogleSa, sheet: &str) -> Result<String, String> {
     let metas = sheets_meta(sa, sheet).await?;
@@ -896,10 +977,17 @@ pub(super) async fn rebuild(sa: &GoogleSa, sheet: &str) -> Result<String, String
     } else {
         Vec::new()
     };
+    let has_jobgear = metas.iter().any(|m| title_of(m) == JOBGEAR_TAB);
+    let jobgear_values = if has_jobgear {
+        read_values(sa, sheet, JOBGEAR_TAB).await?
+    } else {
+        Vec::new()
+    };
     let (mut items, esc, mut sm) = build(
         week_title.clone(),
         &rows_of(&week_values),
         &rows_of(&bruru_values),
+        &rows_of(&jobgear_values),
     );
     // 「直した」「問題ない」: シートの一覧で付けた分を記録に写してから、記録の値を一覧に載せる
     let _guard = checks::lock().lock().await;
@@ -1158,6 +1246,10 @@ pub(super) async fn rebuild(sa: &GoogleSa, sheet: &str) -> Result<String, String
     if let Some(head) = bruru_values.first() {
         let m = meta(BRURU_TAB);
         reqs.extend(bruru_style(sid_of(&m), &m, head, bruru_values.len()));
+    }
+    if let Some(head) = jobgear_values.first() {
+        let m = meta(JOBGEAR_TAB);
+        reqs.extend(jobgear_style(sid_of(&m), &m, head, jobgear_values.len()));
     }
     batch(sa, sheet, reqs).await?;
 

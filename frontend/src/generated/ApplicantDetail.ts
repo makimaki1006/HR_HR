@@ -18,6 +18,10 @@ job_pages: Array<ApplicantLink>, jobcopy_url: string | null, sheet_url: string |
  */
 callback_notify: boolean, 
 /**
+ * 応募者に送る選考フォームの、この応募専用のリンク (フォームのひな形と署名の鍵が未設定なら None)
+ */
+form_link: string | null, 
+/**
  * 地図のタブに出す求人の住所 (無ければ None)
  */
 job_address: ApplicantAddress | null, 

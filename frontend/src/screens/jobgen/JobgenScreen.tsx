@@ -5,6 +5,7 @@ import { type ChangeEvent, type ReactNode, useEffect, useMemo, useState, useSync
 import type { NormalizeRequest } from '../../generated/NormalizeRequest';
 import { postJobgen, type PostFn } from './api';
 import './jobgen.css';
+import { AutoDraftPanel, type AutoResult, type AutoRun } from './AutoDraftPanel';
 import { DraftSavePanel } from './DraftSavePanel';
 import { createPipelineController, type PipelineController } from './pipeline';
 import { FailBody, StaleBar } from './parts';
@@ -18,9 +19,12 @@ import { MobileSection } from './sections/MobileSection';
 import { PersonasSection } from './sections/PersonasSection';
 import {
   canRunAll,
+  type Facts,
+  type HrhackerResult,
   initialState,
   type InputKind,
   type PipelineState,
+  resetResults,
   type StepKey,
   STEPS,
   stepView,
@@ -111,6 +115,8 @@ export interface NormalizeInputs {
   url: string;
   file: File | null;
   pasteText: string;
+  /** 初回MTGの文字起こし・メモ (任意)。 */
+  mtgText?: string;
 }
 
 /**
@@ -119,11 +125,22 @@ export interface NormalizeInputs {
  */
 export async function buildNormalizeRequest(
   inp: NormalizeInputs,
-): Promise<{ ok: true; body: NormalizeRequest } | { ok: false; message: string }> {
+): Promise<{ ok: true; body: NormalizeRequest | null; mtgText?: string } | { ok: false; message: string }> {
+  const mtgText = (inp.mtgText ?? '').trim();
+  const r = await buildPostingRequest(inp, mtgText !== '');
+  if (!r.ok) return r;
+  return mtgText ? { ...r, mtgText } : r;
+}
+
+/** 顧客の求人の取り込み。初回MTGの記録があれば、自由文章の求人は空でもよい (MTG だけから作る)。 */
+async function buildPostingRequest(
+  inp: NormalizeInputs,
+  hasMtg: boolean,
+): Promise<{ ok: true; body: NormalizeRequest | null } | { ok: false; message: string }> {
   const k = inp.kind;
   if (k === 'free_text') {
     const t = inp.freeText.trim();
-    if (!t) return { ok: false, message: '求人原文を入力してください。' };
+    if (!t) return hasMtg ? { ok: true, body: null } : { ok: false, message: '求人原文を入力してください。' };
     return { ok: true, body: { kind: k, text: inp.freeText } };
   }
   if (k === 'url') {
@@ -166,6 +183,7 @@ function InputPanel({ s, ctl }: { s: PipelineState; ctl: PipelineController }) {
       url: q('urlInput')?.value ?? '',
       file: fileEl?.files?.[0] ?? null,
       pasteText: q('pasteArea')?.value ?? '',
+      mtgText: q('mtgText')?.value ?? '',
     };
     void ctl.normalize(() => buildNormalizeRequest(inputs));
   };
@@ -220,6 +238,17 @@ function InputPanel({ s, ctl }: { s: PipelineState; ctl: PipelineController }) {
         >
           <label htmlFor="pasteArea">またはテキストを貼り付け</label>
           <textarea id="pasteArea" disabled={busy} placeholder="CSV／HTMLのテキストを直接貼り付けても構いません。" />
+        </div>
+      </div>
+      <div className="in-block" id="in-mtg">
+        <label htmlFor="mtgText">初回MTGの文字起こし・メモ（任意）</label>
+        <textarea
+          id="mtgText"
+          disabled={busy}
+          placeholder={'初回MTGの文字起こしやメモを貼り付けてください。\n顧客の求人に、MTGで話した条件・魅力・求める人物を加えて初稿を作ります。'}
+        />
+        <div className="hint">
+          長い文字起こしは、求人に関わる発言だけを原文のまま抜き出して使います。顧客の求人が無いときは、こちらだけでも作れます。
         </div>
       </div>
       <div style={{ marginTop: '8px' }}>
@@ -395,7 +424,15 @@ function ResultSection({
   );
 }
 
-export function JobgenView({ s, ctl }: { s: PipelineState; ctl: PipelineController }) {
+export function JobgenView({
+  s,
+  ctl,
+  onOpenAuto,
+}: {
+  s: PipelineState;
+  ctl: PipelineController;
+  onOpenAuto?: (run: AutoRun, result: AutoResult) => void;
+}) {
   const [elapsed, setElapsed] = useState(0);
   const busy = s.running || s.normalizing;
   useEffect(() => {
@@ -451,6 +488,7 @@ export function JobgenView({ s, ctl }: { s: PipelineState; ctl: PipelineControll
           </div>
         </header>
 
+        {onOpenAuto ? <AutoDraftPanel onOpen={onOpenAuto} /> : null}
         <InputPanel s={s} ctl={ctl} />
         <StepsPanel s={s} ctl={ctl} />
 
@@ -535,5 +573,29 @@ export function JobgenScreen({ post = postJobgen }: { post?: PostFn }) {
   const store: Store<PipelineState> = useMemo(() => createStore(initialState()), []);
   const ctl = useMemo(() => createPipelineController({ store, post }), [store, post]);
   const s = useSyncExternalStore(store.subscribe, store.get, store.get);
-  return <JobgenView s={s} ctl={ctl} />;
+  // 裏で作った結果を、この画面の事実・84列の表示に読み込む (案の保存・CSV も今のまま使える)。
+  const onOpenAuto = (run: AutoRun, result: AutoResult) => {
+    const h = result.hrhacker as HrhackerResult;
+    const review = h.review_required_fields.length > 0 || h.unsupported_numbers.length > 0;
+    store.set((prev) => {
+      const base = resetResults(prev);
+      return {
+        ...base,
+        sourceKind: 'free_text',
+        sourceText: result.source_text,
+        rawSourceText: result.source_text,
+        titleHint: run.title,
+        jobTitle: run.title,
+        jobs: [],
+        facts: result.facts as Facts,
+        factsText: result.facts_text,
+        hrhacker: h,
+        hrhackerCreatedAt: run.updated_at,
+        status: { ...base.status, extract: 'done', hrhacker: review ? 'review' : 'done' },
+        resultReady: { ...base.resultReady, extract: true, hrhacker: true },
+        statusMessage: null,
+      };
+    });
+  };
+  return <JobgenView s={s} ctl={ctl} onOpenAuto={onOpenAuto} />;
 }

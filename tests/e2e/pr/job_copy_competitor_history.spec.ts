@@ -63,8 +63,9 @@ test('競合調査を求人に記録すると、案件管理の「競合の推�
   await page.goto('/app/job-copy?listing=30');
   await page.getByRole('tab', { name: '市場', exact: true }).click();
   const card = page.getByTestId('competitor-history');
-  await expect(card.getByRole('status')).toHaveText('まだ競合調査の記録はありません');
-  const entry = card.getByRole('link', { name: /この求人で競合調査をする/ });
+  await expect(card.getByText('まだ競合調査の記録はありません')).toBeVisible();
+  await expect(card.getByTestId('competitor-upload')).toBeVisible();
+  const entry = card.getByRole('link', { name: /競合調査の画面で詳しく見る/ });
   const href = await entry.getAttribute('href');
   expect(href).toBe(`/app/competitor?${new URLSearchParams({ listing: '30', listing_name: '顧客A 施設長', prefecture: '大阪府', municipality: '大阪市' }).toString()}`);
   await expect(entry).toHaveAttribute('target', '_blank');
@@ -90,12 +91,12 @@ test('競合調査を求人に記録すると、案件管理の「競合の推�
   expect(Object.keys(hubspot.saves[0] ?? {})).toEqual(['report_id']);
   expect(hubspot.stored).toHaveLength(1);
 
-  // 4. 案件管理に戻ると、その月の行に件数・給与の中央値（下限）・自社の給与が出る。
-  //    CSV は月給 25〜30 万円と 35〜40 万円の 2 件なので、下限の中央値は 30 万円。
+  // 4. 案件管理に戻ると、その月の行に件数・自社の給与・基準（中央値・平均・人気求人）と自社との差が出る。
+  //    CSV は月給 25〜30 万円と 35〜40 万円の 2 件なので、下限の中央値・平均は 30 万円。自社は 28 万円なので 2 万円低い。
   await page.goto('/app/job-copy?listing=30');
   await page.getByRole('tab', { name: '市場', exact: true }).click();
   const row = page.getByTestId(`competitor-row-${jstNow().slice(0, 7)}`);
-  await expect(row.locator('th,td')).toHaveText([monthJa, '2件', '30万円（2件から）', '28万円', /.*/, '最初の記録']);
+  await expect(row.locator('th,td')).toHaveText([monthJa, '2件（給与 2件から）', '28万円', '30万円自社 −2万円（低い）', '30万円自社 −2万円（低い）', /.*/, /.*/, '最初の記録']);
   await expect(page.getByTestId('competitor-history')).not.toContainText('まだ競合調査の記録はありません');
   // 出来事にも「競合調査」が出て、開くとその月の記録が見える。
   await page.getByRole('tab', { name: '推移', exact: true }).click();

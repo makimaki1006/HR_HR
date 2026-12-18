@@ -49,6 +49,7 @@ import { ApplicantComposition } from './ApplicantComposition';
 import { HrhPerformance } from './HrhPerformance';
 import { MarketContext } from './MarketContext';
 import type { IndeedTitleChange } from './MarketOccupationSlot';
+import type { CompetitorMonth } from '../../generated/CompetitorMonth';
 import { ApplicationTrend } from './ApplicationTrend';
 import { MarketFactors } from './MarketFactors';
 import { ApplicantReasonReview } from './ApplicantReasonReview';
@@ -139,7 +140,7 @@ function ApplicationSummary({ job, version, live = false, listingStart = null }:
 /** 画面の外（データ取込など）から、この求人の機能を開くための依頼。nonce が変わるたびに 1 回だけ開く。 */
 export interface FeatureRequest { feature: JobFeature; nonce: number }
 
-function CopyDetail({ job, records, comparisonSource, popupNavigation, onAdd, onDraftSaved, onIndeedTitleChanged, billing, demo = false, request = null, showDummyBilling = DUMMY_BILLING_ENABLED }: { job: JobCopyRecord; records: JobCopyRecord[]; comparisonSource: 'fixed' | 'hubspot'; popupNavigation: ListingNavigation; onAdd: (version: CopyVersion) => void; onDraftSaved: (draft: DraftSnapshot, revision: string) => void; onIndeedTitleChanged: (change: IndeedTitleChange) => void; billing?: readonly BillingEntry[] | undefined; demo?: boolean; request?: FeatureRequest | null; showDummyBilling?: boolean }) {
+function CopyDetail({ job, records, comparisonSource, popupNavigation, onAdd, onDraftSaved, onIndeedTitleChanged, onCompetitorRecorded, billing, demo = false, request = null, showDummyBilling = DUMMY_BILLING_ENABLED }: { job: JobCopyRecord; records: JobCopyRecord[]; comparisonSource: 'fixed' | 'hubspot'; popupNavigation: ListingNavigation; onAdd: (version: CopyVersion) => void; onDraftSaved: (draft: DraftSnapshot, revision: string) => void; onIndeedTitleChanged: (change: IndeedTitleChange) => void; onCompetitorRecorded?: (months: CompetitorMonth[]) => void; billing?: readonly BillingEntry[] | undefined; demo?: boolean; request?: FeatureRequest | null; showDummyBilling?: boolean }) {
   const detailElement = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
     const scroll = detailElement.current?.closest('.jc-main');
@@ -296,7 +297,7 @@ function CopyDetail({ job, records, comparisonSource, popupNavigation, onAdd, on
     <ListingOverview job={job} events={listingEvents} billing={realBillingEntries} market={listingMarket} selectedId={selectedEventId} onSelect={setSelectedEventId}
       onCompare={(left, right) => { setEventCompare({ left, right }); }}
       onOpenDrawer={(kind, event) => { setWhoSelection(event?.previousVersionId && event.versionId ? [event.previousVersionId, event.versionId] : undefined); setDrawer({ kind, event }); }}
-      marketSlot={<div className="lo-pair"><MarketNowBar job={job} mode={demo ? 'demo' : 'api'} onIndeedTitleChanged={onIndeedTitleChanged} onOpenMarket={() => { setDrawer({ kind: 'market', event: null }); }} /><CompetitorHistory job={job} /></div>}
+      marketSlot={<div className="lo-pair"><MarketNowBar job={job} mode={demo ? 'demo' : 'api'} onIndeedTitleChanged={onIndeedTitleChanged} onOpenMarket={() => { setDrawer({ kind: 'market', event: null }); }} /><CompetitorHistory job={job} onRecorded={onCompetitorRecorded} /></div>}
       tasks={tasks} pane={pane} onPaneChange={setPane}
       contentSlot={<ListingGist job={job} version={version} onOpenListing={() => { setListingPopupOpen(true); }} onCompare={() => { setBandCompareOpen(true); }} />}
       />
@@ -711,7 +712,7 @@ function JobCopyMain() {
         if (!signal.aborted) prefetchNeighbors(popupRows.map(item => item.id), row.id);
         return listingRecord(result.data, row);
       },
-    } : { ids: visible.map(item => item.id), load: id => { const next = visible.find(item => item.id === id); return next ? Promise.resolve(next) : Promise.reject(new Error('求人を取得できません')); } }} billing={billingByJob[selected.id]} showDummyBilling={showDummyBilling} demo={demoMode} request={featureRequest} onIndeedTitleChanged={change => { setRecords(items => items.map(item => item.id === selected.id ? { ...item, ...change } : item)); }} onDraftSaved={(draft, revision) => { setListingRevision(value => value + 1); setRecords(items => items.map(item => item.id === selected.id ? { ...item, draftRevision: revision, latestDraftId: draft.draft_id, versions: item.versions.some(version => version.draft?.draft_id === draft.draft_id) ? item.versions.map((version, index) => version.draft?.draft_id === draft.draft_id ? draftVersion(draft, item.versions.slice(0, index).filter(v => v.draft).length) : version) : [...item.versions, draftVersion(draft, item.versions.filter(v => v.draft).length)] } : item)); }} onAdd={version => { setRecords(items => items.map(job => job.id === selected.id ? { ...job, versions: [...job.versions, version] } : job)); }} /> : <main className="jc-detail jc-empty"><h1>{snapshotLoading ? '求人データを読み込んでいます' : records.length ? '一致する求人はありません' : '表示できる求人がありません'}</h1><p>{snapshotLoading ? '読み込み後に本文と応募集計を表示します。' : records.length ? '検索・顧客・媒体・変更判定の条件を見直すか、一覧の「検索条件をリセット」を押してください。' : 'データの取得状況と、画面上部の案内を確認してください。'}</p></main>}</>}</div></div>
+    } : { ids: visible.map(item => item.id), load: id => { const next = visible.find(item => item.id === id); return next ? Promise.resolve(next) : Promise.reject(new Error('求人を取得できません')); } }} billing={billingByJob[selected.id]} showDummyBilling={showDummyBilling} demo={demoMode} request={featureRequest} onIndeedTitleChanged={change => { setRecords(items => items.map(item => item.id === selected.id ? { ...item, ...change } : item)); }} onCompetitorRecorded={months => { setRecords(items => items.map(item => item.id === selected.id ? { ...item, competitorMonthly: months } : item)); }} onDraftSaved={(draft, revision) => { setListingRevision(value => value + 1); setRecords(items => items.map(item => item.id === selected.id ? { ...item, draftRevision: revision, latestDraftId: draft.draft_id, versions: item.versions.some(version => version.draft?.draft_id === draft.draft_id) ? item.versions.map((version, index) => version.draft?.draft_id === draft.draft_id ? draftVersion(draft, item.versions.slice(0, index).filter(v => v.draft).length) : version) : [...item.versions, draftVersion(draft, item.versions.filter(v => v.draft).length)] } : item)); }} onAdd={version => { setRecords(items => items.map(job => job.id === selected.id ? { ...job, versions: [...job.versions, version] } : job)); }} /> : <main className="jc-detail jc-empty"><h1>{snapshotLoading ? '求人データを読み込んでいます' : records.length ? '一致する求人はありません' : '表示できる求人がありません'}</h1><p>{snapshotLoading ? '読み込み後に本文と応募集計を表示します。' : records.length ? '検索・顧客・媒体・変更判定の条件を見直すか、一覧の「検索条件をリセット」を押してください。' : 'データの取得状況と、画面上部の案内を確認してください。'}</p></main>}</>}</div></div>
   </div></MarketCacheContext.Provider>;
 }
 

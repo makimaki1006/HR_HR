@@ -1,4 +1,4 @@
-// 求人チェックの「修正箇所」: 巡回の結果（HRハッカー・AirWork は週 1 回、ブルルは毎朝）の直すところを、担当ごとに並べる。
+// 求人チェックの「修正箇所」: 巡回の結果（HRハッカー・AirWork は週 1 回、ブルル・アイデムは毎朝）の直すところを、担当ごとに並べる。
 // データは GET /api/listing-check/fixes（巡回のシートの「修正箇所 一覧」と「チェックの記録」）。
 // 「直した」「問題ない」はシートと同じ記録に残る（POST /api/listing-check/checks）。
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -39,7 +39,7 @@ interface FixesResponse {
   rows: FixRow[];
 }
 
-const MEDIA = ["HRハッカー", "AirWork", "ブルル"] as const;
+const MEDIA = ["HRハッカー", "AirWork", "ブルル", "アイデム"] as const;
 const NO_OWNER = "（担当なし）";
 
 function keyOf(r: FixRow): string {
@@ -173,7 +173,7 @@ export function FixesView() {
         {made}
         <span aria-hidden="true">｜</span>
         HRハッカー・AirWork
-        は毎週月曜の巡回、ブルルは毎朝の取得。「直した」「問題ない」は巡回のシートと同じ記録です。
+        は毎週月曜の巡回、ブルル・アイデムは毎朝の取得。「直した」「問題ない」は巡回のシートと同じ記録です。
       </p>
 
       <section className="fx-summary" aria-label="対応の状況">

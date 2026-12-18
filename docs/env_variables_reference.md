@@ -321,6 +321,8 @@ Cookie は保持して回復後に再試行できる。認証 Cookie を使っ�
 | `TALK_REVIEW_SLACK_ROUTING_SHEET_ID` | 未設定 | 新規営業の Slack の宛先を引くスプレッドシート「新規営業組織指定（Slack通知設定）」の ID。`GOOGLE_SA_KEY_B64` のサービスアカウントで読み取りのみ (シートを共有しておく)。タブ「①チーム設定_入力」(チーム名・Slack user ID・有効・アポ通知先チャンネルID)、「②メンバー配置_入力」(所属チームを選択・HubSpot ID・有効)、「社員マスタ_API」(HubSpot owner ID・Slack user ID) を見出し名で読み、10 分キャッシュする。アポ通知先チャンネルIDが空・無いチームには送らない。未設定なら新規営業の通知は無効 |
 | `TALK_REVIEW_APP_URL` | `https://hr-hw.onrender.com` | Slack の文に入れる振り返りの画面のリンクの頭 |
 | `APPLICANT_CALLBACK_SLACK_CHANNEL_ID` | 未設定 | CRM の応募の画面の「折り返しを知らせる」ボタンの送り先の Slack チャンネル ID (`C…`)。投稿は `TALK_REVIEW_SLACK_BOT_TOKEN` の Bot が `chat.postMessage` で行う (`CALL_REVIEW_ENABLED` には依らない)。Bot を送り先のチャンネルに入れておく。この変数か Bot のトークンが未設定ならボタンは押せず、理由を出す。HR_HR のリンクの頭は `TALK_REVIEW_APP_URL` (`src/crm/applicant_callback.rs`) |
+| `APPLICANT_FORM_URL_TEMPLATE` | 未設定 | CRM の応募の画面の「フォームのリンクをコピー」で使う、選考フォーム (Google フォーム) の事前入力リンクのひな形。受付番号の入る所が `HRHRTOKEN`。フォームの Apps Script の `showLinkSettings` がログに出す値を入れる。`https://docs.google.com/forms/` で始まらない・`HRHRTOKEN` が 1 つでないときは未設定と同じ (`src/crm/applicant_form.rs`) |
+| `APPLICANT_FORM_SIGNING_KEY` | 未設定 | 受付番号 (`<応募のレコードID>-<署名>`) の署名の鍵。フォームの Apps Script のスクリプト プロパティ `LINK_SIGNING_KEY` と同じ値。この変数かひな形が未設定ならボタンは押せず、理由を出す。回答の HubSpot への書き込みは Apps Script が行い、HR_HR は扱わない |
 | `ZOOM_ACCOUNT_ID` | 未設定 | Zoom Server-to-Server OAuth のアカウント ID。Zoom Phone の録音・文字起こしの読み取りに使う |
 | `ZOOM_CLIENT_ID` | 未設定 | 同 OAuth のクライアント ID |
 | `ZOOM_CLIENT_SECRET` | 未設定 | 同 OAuth のクライアント secret。サーバだけが使い、ブラウザ・ログには出さない |
@@ -420,6 +422,22 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 - 点検は `src/listing_bruru.rs` (区分は求人チェックと共有)。結果を「ブルル 取得」に書き直し、「修正箇所 一覧・集計」を作り直す。
 - ログインできない会社は「ログインで止まっている」としてエスカレーションに出す (実行の失敗にはしない)。403・429 が返ったら残りの会社は回さずに止める。
 - 手で 1 回回す: `cargo run --bin bruru_patrol_once`。
+
+### アイデム（jobギア求人管理）の毎朝の点検 (2026-12-14、2026-12-15 に CSV の元を専用PC へ)
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `JOBGEAR_LOGIN_ID` | 未設定 | jobギア求人管理のログイン ID (全顧客で 1 つ)。ログ・シートには出さない |
+| `JOBGEAR_PASSWORD` | 未設定 | そのパスワード。ログ・シートには出さない |
+| `JOBGEAR_BASE_URL` | 未設定 | jobギア求人管理の URL (`https://ss.` から始まるトップ)。このリポジトリは公開のため、ホストをコードに書かない |
+
+- 2026-12-15〜 CSV の元は専用PC。専用PC (recruit-media-pipeline の `batch/06_listing.ps1`、毎朝 6:00) が取った CSV を、巡回のシートの隠しタブ「アイデム 元データ」(1 行目 = `取得日時`・日時、2 行目から CSV そのもの) に写す。アプリはこのタブがあればそれを読む (Render からは媒体に 403 で弾かれたため)。このとき上の 3 つは使わない (無くてよい)。
+- 動くのは `LISTING_PATROL_SHEET_ID`・`GOOGLE_SA_KEY_B64` があるとき (`src/handlers/job_copy_live/jobgear_patrol.rs`)。「アイデム 元データ」が無く、上の 3 つもそろっていなければ何もしない。
+- 「アイデム 元データ」の取得日時が今日なら、その CSV で点検する (取得日時が「アイデム 取得」の一番上の行と同じなら済み)。今日の分が届いていなければ、最後に届いた CSV で点検し、一番上に「専用PC から今日の CSV が届いていない」の行 (状態「取得できない」) を添える。この行は修正箇所のエスカレーションにも出る。
+- 「アイデム 元データ」が無く、上の 3 つがそろっていれば、アプリが自分で取りに行く (以下。専用PC の Playwright を移したもの)。
+- 毎朝 8:00 (日本時間) を過ぎ、「アイデム 取得」のタブの取得日時が今日でなければ、ログイン (共通の認証画面) → トップ → 求人情報一覧 → 媒体別求人CSVダウンロードの条件の画面 → CSVダウンロード (全件) の順に進む。送るのはログイン・CSVダウンロードの 2 つだけで、一覧の確定・非公開・削除・CSVアップロードには触れない。
+- 読み取りと点検は `src/listing_jobgear.rs` (点検はブルルと同じ決まり。給与は CSV の給与種別・下限・上限の数値から読む)。結果を「アイデム 取得」に書き直し、「修正箇所 一覧・集計」を作り直す。
+- ログインできない・403/429 はその日はやり直さず、タブに 1 行で出す。通信・画面の一時的な失敗はタブを書き換えず 30 分後にやり直す。手で回すときは `cargo run --bin jobgear_patrol_once`。
 
 ### 取引の担当コンサルを求人・アポへ写す周回 (既定 ON、ADR-039 追記、2026-12-11)
 

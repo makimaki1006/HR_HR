@@ -526,14 +526,15 @@ export function fixtureDetail(callId: string): TalkCallDetailResponse {
 // ------------------------------------------------------------ 表のタブ
 
 /** 人ごとの表のタブ。URL の `tab` (空 = 数字) */
-export type TalkTab = 'numbers' | 'talk' | 'after';
+export type TalkTab = 'numbers' | 'talk' | 'after' | 'judge';
 export const TALK_TABS: [TalkTab, string][] = [
   ['numbers', '数字'],
   ['talk', 'アポ前'],
   ['after', 'アポ後'],
+  ['judge', 'トークの判定（グラフ）'],
 ];
 export function parseTalkTab(v: string): TalkTab {
-  return v === 'talk' || v === 'after' ? v : 'numbers';
+  return v === 'talk' || v === 'after' || v === 'judge' ? v : 'numbers';
 }
 /** アポ後のタブに出す項目の場面 (日程が決まった後のヒアリング) */
 export const AFTER_STAGE = '日程が決まった後';

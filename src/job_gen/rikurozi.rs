@@ -121,6 +121,9 @@ pub struct Draft {
     pub generated: Vec<Check>,
     /// AIが書いた列（列名 → 文）。「この案でCSVを出す」で作る求人に使う。
     pub generated_values: BTreeMap<String, String>,
+    /// 共通の仕上げの記録 (直した回数・書き直し・仕上げ・残った指摘)。仕上げなかったときは理由。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish: Option<Value>,
     pub csv: String,
 }
 pub fn threshold(raw: Option<&str>) -> anyhow::Result<f64> {
@@ -625,12 +628,68 @@ pub fn finish(
             .collect(),
         generated,
         csv,
+        finish: None,
     })
 }
+/// 仕上げに使う時間の上限。
+const FINISH_LIMIT: std::time::Duration = std::time::Duration::from_secs(720);
+/// 仕上げる項目 (訴求の主な項目だけ。26 項目すべてだと時間がかかりすぎる)。
+const FINISH_KEYS: [&str; 8] = [
+    "job_title",
+    "catch_copy",
+    "job_description",
+    "merit",
+    "supplement_1_body",
+    "supplement_2_body",
+    "supplement_3_body",
+    "supplement_4_body",
+];
+
+/// 共通の仕上げ (finish.rs) を通す。MiniMax の鍵が無ければ何もしない (None)。
+async fn finish_common(
+    source: &Source,
+    raw: &Value,
+    brief: &str,
+    threshold: f64,
+    min_chars: usize,
+) -> Option<(Value, Value)> {
+    let mm = super::finish::minimax()?;
+    let ng = handlers::load_ng_rules().ok()?;
+    let bodies: Vec<String> = std::iter::once(source.body.clone())
+        .chain(source.comparisons.iter().map(|c| c.body.clone()))
+        .collect();
+    let extra = move |_key: &str, text: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        for b in &bodies {
+            let (ratio, whole, _) = sentence_overlap(text, b, min_chars);
+            if whole || ratio.is_some_and(|r| r >= threshold) {
+                out.push("基準の求人か掲載中の AirWork と文が重なる".to_string());
+                break;
+            }
+        }
+        out
+    };
+    let mut slots: Vec<super::finish::Slot> = GENERATED
+        .iter()
+        .filter(|(key, _, _)| FINISH_KEYS.contains(key))
+        .filter_map(|(key, column, _)| {
+            let t = raw.get(*key).and_then(Value::as_str)?;
+            let persona = matches!(*key, "catch_copy" | "job_description" | "merit");
+            (!t.trim().is_empty()).then(|| super::finish::Slot::new(key, column, t, None, persona))
+        })
+        .collect();
+    let info = super::finish::finish(&mm, &source.body, brief, &mut slots, &ng, &extra).await;
+    let mut out = raw.clone();
+    for sl in &slots {
+        out[sl.key.as_str()] = Value::String(sl.text.clone());
+    }
+    Some((out, info))
+}
+
 /// 1回の作成で同時に頼む項目の数（いまは全項目）。
 pub const FIELD_CONCURRENCY: usize = GENERATED.len();
 /// 1回の作成全体の上限（作り直し2回を含む）。画面は裏で作るのを待つだけなので長めに取る。
-pub const RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(900);
+pub const RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(1500);
 /// 同じプロンプト/スキーマで実行するモック可能なパイプライン。
 pub async fn run<F, Fut>(
     source: &Source,
@@ -657,6 +716,20 @@ where
     F: Fn(String, Value, f64) -> Fut,
     Fut: Future<Output = anyhow::Result<Value>>,
 {
+    let started = std::time::Instant::now();
+    // ペルソナ作りは案の作成と同時に始める (仕上げの時間を稼ぐ)。
+    let brief_task = {
+        let body = source.body.clone();
+        let title = source.row.get("案件名").cloned().unwrap_or_default();
+        tokio::spawn(async move {
+            let mm = super::finish::minimax()?;
+            Some(
+                super::finish::brief_for(&mm, &body, &title, "", false)
+                    .await
+                    .0,
+            )
+        })
+    };
     let instructions: BTreeMap<String, String> =
         serde_json::from_str(include_str!("rikurozi_instructions.json"))?;
     let comparisons: Vec<_> = source
@@ -706,7 +779,40 @@ where
         let mut result = finish(source, &raw, threshold, min_chars)?;
         result.regeneration_count = regeneration_count;
         if regeneration_count == 2 || !result.comparisons.iter().any(|c| c.too_similar) {
-            return Ok(result);
+            // 仕上げの一連 (12-17: 自動作成と同じ)。仕上げで基準・AirWork と重なる文にならないよう、重なりも検査に入れる。
+            // 案の作成の上限 (RUN_LIMIT) の残りの中だけで仕上げる。間に合わなければ仕上げる前の案を返す
+            // (12-17 本番: 26 項目すべてを仕上げて上限を超え、案が作れなくなった)。
+            let brief = brief_task.await.ok().flatten().unwrap_or_default();
+            let left = RUN_LIMIT
+                .saturating_sub(started.elapsed())
+                .saturating_sub(std::time::Duration::from_secs(90))
+                .min(FINISH_LIMIT);
+            let finished = if left < std::time::Duration::from_secs(120) {
+                Err("時間が足りないため仕上げなかった")
+            } else {
+                match tokio::time::timeout(
+                    left,
+                    finish_common(source, &raw, &brief, threshold, min_chars),
+                )
+                .await
+                {
+                    Ok(Some(v)) => Ok(v),
+                    Ok(None) => Err("MiniMax が使えないため仕上げなかった"),
+                    Err(_) => Err("仕上げが時間内に終わらなかった (仕上げる前の案)"),
+                }
+            };
+            match finished {
+                Ok((raw2, info)) => {
+                    let mut result2 = finish(source, &raw2, threshold, min_chars)?;
+                    result2.regeneration_count = regeneration_count;
+                    result2.finish = Some(info);
+                    return Ok(result2);
+                }
+                Err(why) => {
+                    result.finish = Some(serde_json::json!({"used": false, "reason": why}));
+                    return Ok(result);
+                }
+            }
         }
         let matches: Vec<_> = result
             .comparisons

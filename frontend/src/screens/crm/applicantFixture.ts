@@ -42,6 +42,7 @@ export function applicantDetailFixture(id: string, search = window.location.sear
       { id: '70002', title: 'サンプル物流の以前の契約', deep_link: 'https://app.hubspot.com/contacts/0/record/0-3/70002/', jobcopy_url: null, current: false, fields: [{ label: '取引ステージ', value: '解約済み' }] }],
     related_notice: null,
     callback_notify: new URLSearchParams(search).get('callback') !== 'off',
+    form_link: new URLSearchParams(search).get('form') === 'off' ? null : 'https://docs.google.com/forms/d/e/sample/viewform?usp=pp_url&entry.1=1001-0123456789abcdef',
     row, phone: row.phone, stop_reason: null, deep_link: `https://app.hubspot.com/contacts/0/record/0-421/${row.id}/`,
     jobs: [{ label: row.job, url: 'https://app.hubspot.com/contacts/0/record/0-420/80001/' }],
     sections: [

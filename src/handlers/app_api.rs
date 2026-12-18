@@ -123,6 +123,14 @@ mod tests {
             .expect("TalkCallDetailResponse の TS 型を書き出せない");
         crate::crm::talk_review::types::TalkApoResponse::export_all(&cfg)
             .expect("TalkApoResponse の TS 型を書き出せない");
+        crate::crm::talk_review::types::TalkTimeseriesResponse::export_all(&cfg)
+            .expect("TalkTimeseriesResponse の TS 型を書き出せない");
+        crate::crm::talk_review::list_coverage::ListCoverageDefs::export_all(&cfg)
+            .expect("ListCoverageDefs の TS 型を書き出せない");
+        crate::crm::talk_review::list_coverage::ListCoverageValues::export_all(&cfg)
+            .expect("ListCoverageValues の TS 型を書き出せない");
+        crate::crm::talk_review::list_coverage::ListCoverageResponse::export_all(&cfg)
+            .expect("ListCoverageResponse の TS 型を書き出せない");
         crate::crm::caller_metrics_month::MonthMetricsResponse::export_all(&cfg)
             .expect("MonthMetricsResponse の TS 型を書き出せない");
         crate::crm::caller_metrics_month::MonthAllResponse::export_all(&cfg)

@@ -1,0 +1,12 @@
+{"source":"hubspot","object_type":"company","external_id":"ing-c-1","source_updated_at":"2027-01-10T00:00:00Z","data":{"name":"架空商事"}}
+{"source":"hubspot","object_type":"call","external_id":"ing-call-1","data":{"occurred_at":"2027-01-11T01:00:00.123Z","direction":"OUTBOUND","owner_id":"hs-owner-002","duration_ms":65000,"disposition":"接続済み","to_number":"00-0000-0001","deal_ids":["ing-d-1"],"body":"架空の通話メモ"}}
+{"source":"hubspot","object_type":"deal","external_id":"ing-d-1","source_updated_at":"2027-01-10T00:00:00Z","data":{"name":"架空商事_本社","pipeline":"default","stage":"appointmentscheduled","created_at":"2027-01-10T00:00:00Z","owner_id":"hs-owner-002","company_id":"ing-c-1","properties":{"contract_type":"FS-新規契約","number_of_sales":"1","unknown_prop":"x"}}}
+{not json
+{"source":"zoom_phone","object_type":"call_log","data":{"start_time":"2027-01-11T01:00:00Z","direction":"outbound"}}
+{"source":"zoom_phone","object_type":"call_log","external_id":"zl-2","data":{"start_time":"2027-01-11T01:00:30Z","direction":"outbound","user_id":"zp-user-002","duration":65,"result":"Auto Recorded","callee_number":"00000000001"}}
+{"source":"zoom_phone","object_type":"call_log","external_id":"zl-3","data":{"start_time":"2027/01/11 10:00","direction":"outbound","user_id":"zp-user-003","result":"No Answer"}}
+{"source":"zoom_phone","object_type":"call_log","external_id":"zl-4","data":{"start_time":"2027-01-11T02:00:00Z","direction":"outbound","user_id":"zp-user-999","result":"No Answer","callee_number":"0000000002"}}
+{"source":"hubspot","object_type":"deal_history","external_id":"ing-d-1","source_updated_at":"2027-01-11T02:00:00Z","data":{"stages":[{"pipeline":"default","stage":"appointmentscheduled","entered_at":"2027-01-10T00:00:00Z"},{"pipeline":"default","stage":"1435377571","entered_at":"2027-01-11T01:05:00Z"}],"roles":{"hubspot_owner_id":[{"owner_id":"hs-owner-002","at":"2027-01-10T00:00:00Z"}],"unknown_role":[{"owner_id":"hs-owner-001","at":"2027-01-10T00:00:00Z"}]},"properties":{"bpo_51":[{"value":"true","at":"2027-01-11T01:06:00Z"}]}}}
+{"source":"hubspot","object_type":"deal_link","external_id":"ing-d-1:ing-d-2:accounting","data":{"from_deal_id":"ing-d-1","to_deal_id":"ing-d-2","link_type":"accounting"}}
+{"source":"hubspot","object_type":"call","external_id":"ing-call-2","data":{"occurred_at":"2027-01-11T03:00:00Z","direction":"SIDEWAYS"}}
+{"source":"slack","object_type":"message","external_id":"slack-m-1","data":{}}

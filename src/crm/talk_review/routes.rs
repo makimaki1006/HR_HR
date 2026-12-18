@@ -454,7 +454,7 @@ pub fn cacheable(r: &Result<Vec<TalkTurn>, ZoomError>) -> bool {
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::result_large_err)]
-async fn login_gate(
+pub(super) async fn login_gate(
     session: &Session,
     state: &Arc<AppState>,
     ctx: &CrmCtx,
@@ -873,6 +873,130 @@ pub(in crate::crm) async fn get_calls(
             .filter(|r| r.status != ST_QUEUED)
             .map(|r| call_row(r, &ids))
             .collect(),
+    })
+    .into_response()
+}
+
+/// GET /api/crm/talk-review/timeseries?from=&to=
+/// 時間帯・曜日・月の傾向のタブ用。人 x 日 x 時間帯 の [発信数, 架電数, アポ数]。
+/// 発信は Zoom の通話ログ (今日は live_dials、前の日は dial_breakdown のキャッシュ。足りない日は背景で取り込み)、
+/// アポは worker が数えたアポ日確定の取引 (アポ数の列と同じ)。HubSpot・Turso は待たない。
+pub(in crate::crm) async fn get_timeseries(
+    session: Session,
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<CrmCtx>>,
+    Query(q): Query<PeriodQuery>,
+) -> Response {
+    if let Err(r) = login_gate(&session, &state, &ctx).await {
+        return r;
+    }
+    let now = ctx.queue.now();
+    let (today, _, _) = jst_day(now);
+    let (from, to) = match parse_period(q.from.as_deref(), q.to.as_deref(), today) {
+        Ok(v) => v,
+        Err(e) => return period_error(e),
+    };
+    let cfg = TalkReviewConfig::from_env();
+    if !cfg.enabled || state.audit.is_none() {
+        return error_json(StatusCode::SERVICE_UNAVAILABLE, "not_configured");
+    }
+    let Some(client) = state.crm_hubspot() else {
+        return error_json(StatusCode::SERVICE_UNAVAILABLE, "not_configured");
+    };
+    let list = match owners_list(&ctx, &client).await {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
+    let all_members = team_members(&list.owners, &cfg.teams);
+    let st = shared();
+    let (apo_deals, counting) = st.counts.deals_in(from, to);
+    if !counting.is_empty() {
+        let team = TeamOwners {
+            bpo: all_members
+                .iter()
+                .filter(|m| TalkReviewConfig::is_bpo_team(&m.team))
+                .map(|m| m.id.clone())
+                .collect(),
+            sales: all_members
+                .iter()
+                .filter(|m| !TalkReviewConfig::is_bpo_team(&m.team))
+                .map(|m| m.id.clone())
+                .collect(),
+        };
+        let (st, client) = (st.clone(), client.clone());
+        tokio::spawn(async move {
+            if let Err(e) = st.counts.fill(&client, &team, from, to, now, false).await {
+                tracing::warn!(error = %e.error_kind(), "talk review: counting failed");
+            }
+        });
+    }
+    let owner_map = super::live_dials::owner_by_email(&list.owners);
+    let live = if from <= today && today <= to {
+        match st.zoom_client() {
+            Some(z) => super::live_dials::live_today(z, owner_map.clone(), today).await,
+            None => None,
+        }
+    } else {
+        None
+    };
+    let hourly = super::dial_breakdown::resolve_hourly(
+        st.zoom_client(),
+        owner_map,
+        from,
+        to,
+        today,
+        live.as_deref(),
+    );
+    let mut cells: std::collections::BTreeMap<(String, NaiveDate, u8), (u32, u32, u32)> =
+        std::collections::BTreeMap::new();
+    if let super::dial_breakdown::HourlyOutcome::Ready(v) = &hourly {
+        for (o, d, h, c, k) in v {
+            let e = cells.entry((o.clone(), *d, *h)).or_default();
+            e.0 += c;
+            e.1 += k;
+        }
+    }
+    // 時間帯は、worker がアポを取った電話を決めた取引ならその電話の時刻、まだなら アポ日確定に入った時刻。
+    // 日はアポ数の列と同じく入った日 (昼・終業前にまとめてステージを移す人の時刻のずれを電話の時刻で避ける)
+    let deal_ranks = st.apo_calls.ranks();
+    let to_jst =
+        |ms: i64| DateTime::from_timestamp_millis(ms).map(|t| t + ChronoDuration::hours(9));
+    for d in &apo_deals {
+        let Some(who) = d.who.first() else { continue };
+        let Some(entered) = to_jst(d.entered_ms) else {
+            continue;
+        };
+        let day = entered.date_naive();
+        if day < from || day > to {
+            continue;
+        }
+        let at = match deal_ranks.get(&super::apo_call::key(d)) {
+            Some(super::apo_call::DealRank::Ranked { call_ms, .. }) => {
+                to_jst(*call_ms).unwrap_or(entered)
+            }
+            _ => entered,
+        };
+        let hour = chrono::Timelike::hour(&at) as u8;
+        cells.entry((who.clone(), day, hour)).or_default().2 += 1;
+    }
+    Json(TalkTimeseriesResponse {
+        from: from.to_string(),
+        to: to.to_string(),
+        people: all_members
+            .into_iter()
+            .map(|m| TalkTimeseriesPerson {
+                id: m.id,
+                name: m.name,
+                team: Some(m.team),
+            })
+            .collect(),
+        cells: cells
+            .into_iter()
+            .map(|((o, d, h), (c, k, a))| (o, d.to_string(), h, c, k, a))
+            .collect(),
+        dials_pending: hourly == super::dial_breakdown::HourlyOutcome::Pending,
+        dials_unavailable: hourly == super::dial_breakdown::HourlyOutcome::Unavailable,
+        counting_days: counting.iter().map(NaiveDate::to_string).collect(),
     })
     .into_response()
 }

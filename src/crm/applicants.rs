@@ -14,6 +14,8 @@ pub use presence::{ApplicantPresence, ApplicantViewer};
 #[path = "applicant_callback.rs"]
 mod callback;
 pub(super) use callback::notify as callback_notify;
+#[path = "applicant_form.rs"]
+mod form_link;
 #[path = "applicant_related.rs"]
 mod related;
 #[path = "applicant_sheet.rs"]
@@ -218,6 +220,9 @@ pub struct ApplicantDetail {
     /// 折り返しの電話を Slack に知らせられるか (送り先のチャンネルと Bot のトークンが設定済み)
     #[serde(default)]
     pub callback_notify: bool,
+    /// 応募者に送る選考フォームの、この応募専用のリンク (フォームのひな形と署名の鍵が未設定なら None)
+    #[serde(default)]
+    pub form_link: Option<String>,
     /// 地図のタブに出す求人の住所 (無ければ None)
     #[serde(default)]
     pub job_address: Option<ApplicantAddress>,
@@ -1304,6 +1309,7 @@ pub(super) async fn detail(
             sheet_embed: sheet_embeddable(sheet_url.as_deref()),
             sheet_url,
             callback_notify: callback::configured(),
+            form_link: form_link::link_for(&record.id),
             job_address: job_address(p, &jobs),
             applicant_address: applicant_address(p),
         })
