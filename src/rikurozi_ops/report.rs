@@ -3,7 +3,7 @@
 //! RL01 のビュー（`ops_v_member_daily_metrics` / `ops_v_unit_daily_metrics`）の 9 指標を、
 //! 業務日の範囲（両端を含む）で合計する。
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use rusqlite::{Connection, ToSql};
 
 use super::consumption::parse_day;
@@ -35,7 +35,8 @@ const METRICS: [&str; 9] = [
 
 /// `from` から `to` まで（両端を含む）の 9 指標の合計を、RL01 のビューの列の順で返す。
 ///
-/// - `from`・`to` は業務日 `YYYY-MM-DD`（形が違えばエラー）。
+/// - `from`・`to` は業務日 `YYYY-MM-DD`（形が違えばエラー）。`from` が `to` より後ならエラー
+///   （範囲が逆になったまま全部 0 を返すと、入力の誤りに気づきにくいため）。
 /// - 範囲に行が無ければ 0 を返す（存在しないメンバー・ユニットも 0）。
 pub fn period_totals(
     conn: &Connection,
@@ -43,8 +44,13 @@ pub fn period_totals(
     to: &str,
     scope: ReportScope,
 ) -> Result<Vec<(String, i64)>> {
-    let from = parse_day(from)?.format("%Y-%m-%d").to_string();
-    let to = parse_day(to)?.format("%Y-%m-%d").to_string();
+    let from_day = parse_day(from)?;
+    let to_day = parse_day(to)?;
+    if from_day > to_day {
+        bail!("--from が --to より後です（from <= to で指定してください）");
+    }
+    let from = from_day.format("%Y-%m-%d").to_string();
+    let to = to_day.format("%Y-%m-%d").to_string();
 
     // ビューと列の名前はここで決めた固定の値だけ（入力は束縛変数で渡す）。
     let (view, scope_column, scope_id) = match &scope {

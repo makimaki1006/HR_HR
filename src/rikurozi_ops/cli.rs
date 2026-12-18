@@ -18,7 +18,7 @@ const ENV_DB_PATH: &str = "RIKUROZI_OPS_DB_PATH";
 /// RL02 の架空のサンプル（`src/rikurozi_ops/fixtures/sample_rl02.sql`）。
 const SAMPLE_RL02_SQL: &str = include_str!("fixtures/sample_rl02.sql");
 
-/// RL02 のサブコマンドの使い方（`USAGE` はほかのタスクと共有なので足さない）。
+/// RL02 のサブコマンドの詳しい使い方（引数が違うときにこちらを出す）。
 const USAGE_RL02: &str = "\
 使い方: rikurozi_ops <サブコマンド> [--db PATH]
   load-sample-rl02 [--db PATH]                      RL02 の架空のサンプルを足す（先に load-sample が必要）
@@ -53,12 +53,9 @@ const USAGE: &str = "\
   org-import [--db PATH] --dir DIR  組織の対応表・月の目標を CSV から取り込む
   resolve-members [--db PATH]  取り込み済みのデータの人を対応表に合わせて付け直す
   calendar-fill [--db PATH] --from YYYY-MM --to YYYY-MM [--holidays FILE]  暦（営業日）を入れる
-  load-sample-rl02 [--db PATH]                      RL02 の架空のサンプルを足す（先に load-sample が必要）
-  report [--db PATH] --from D --to D [--member ID | --unit ID]   期間の合計（metric=値）
-  consumption [--db PATH] --batch N --as-of D       配布の回の消化（scope|scope_id|deals_total|deals_called|deals_contact_only）";
-  load-sample-rl02 [--db PATH]                      RL02 の架空のサンプルを足す（先に load-sample が必要）
-  report [--db PATH] --from D --to D [--member ID | --unit ID]   期間の合計（metric=値）
-  consumption [--db PATH] --batch N --as-of D       配布の回の消化（scope|scope_id|deals_total|deals_called|deals_contact_only）";
+  load-sample-rl02 [--db PATH]  RL02 の架空のサンプルを足す（先に load-sample が必要）
+  report [--db PATH] --from D --to D [--member ID | --unit ID]  期間の合計（metric=値）
+  consumption [--db PATH] --batch N --as-of D       配布の回の消化（scope|scope_id|deals_total|deals_called|deals_contact_only）
 --db を省略したときは環境変数 RIKUROZI_OPS_DB_PATH、無ければ data/rikurozi_ops/mock.db";
 
 /// サブコマンド以降（プログラム名を含まない）を受け取り、終了コードを返す。
@@ -1454,6 +1451,10 @@ fn parse_named_args(args: &[String], names: &[&str]) -> Option<NamedArgs> {
     while i < args.len() {
         let arg = args[i].as_str();
         if arg == "--db" {
+            // ほかのオプションと同じく、2 回指定されたら使い方にする（後の値で黙って上書きしない）。
+            if parsed.db.is_some() {
+                return None;
+            }
             parsed.db = Some(args.get(i + 1)?.clone());
             i += 2;
         } else if let Some(name) = names.iter().find(|name| **name == arg) {

@@ -307,6 +307,8 @@ WHERE value >= 1;
 --     （同じ取引が何回配られても、1 つの出来事は 1 つの回にだけ付く。同じ日に 2 つの回があれば batch_id の大きい方）。
 --   - 出来事の日が distributed_on から list_batch.outcome_days 日以内（ちょうどその日数目は入る）。
 -- 出来事は RL01 のビューと同じく、集計に使う版（funnel.rule_version）のものだけ。
+-- さらに RL01 のビューと同じく、指標の定義（ops_metric_definitions の source と、その出来事の月に有効な版）
+-- にも合うものだけにする。回の結果と月次の予実が、同じ出来事の集合から作られるようにするため。
 -- 設定が壊れているときは、RL01 のビューと同じく黙って 0 行にせず、読んだ時点でエラーにする。
 --
 -- 架電と取引（このタスクのビューと Rust の関数で共通）:
@@ -371,15 +373,23 @@ events AS (
     e.event_type AS event_type,
     e.occurred_date AS day
   FROM ops_funnel_events e
-  WHERE e.event_type IN ('appointment', 'meeting_held', 'won')
-    AND (
-      substr(e.source_event_key, 1, 8) <> 'derive:v'
-      OR substr(
-        e.source_event_key,
-        1,
-        length('derive:v' || (SELECT value FROM ops_settings WHERE key = 'funnel.rule_version') || ':')
-      ) = 'derive:v' || (SELECT value FROM ops_settings WHERE key = 'funnel.rule_version') || ':'
-    )
+  JOIN ops_metric_definitions d
+    ON d.source = e.source
+   AND d.valid_from_month <= substr(e.occurred_date, 1, 7)
+   AND (d.valid_to_month IS NULL OR substr(e.occurred_date, 1, 7) < d.valid_to_month)
+   AND (
+     (d.metric = 'appointments' AND e.event_type = 'appointment')
+     OR (d.metric = 'meetings_held' AND e.event_type = 'meeting_held')
+     OR (d.metric = 'won' AND e.event_type = 'won')
+   )
+  WHERE (
+    substr(e.source_event_key, 1, 8) <> 'derive:v'
+    OR substr(
+      e.source_event_key,
+      1,
+      length('derive:v' || (SELECT value FROM ops_settings WHERE key = 'funnel.rule_version') || ':')
+    ) = 'derive:v' || (SELECT value FROM ops_settings WHERE key = 'funnel.rule_version') || ':'
+  )
 ),
 first_calls AS (
   SELECT

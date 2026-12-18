@@ -567,6 +567,51 @@ fn batch_outcomes_through_redistribution_role_change_and_accounting() {
 }
 
 #[test]
+fn batch_outcomes_uses_the_same_events_as_the_metrics() {
+    let conn = with_sample();
+    // 定義に無い source の won を、回 3 の結果の期間の中で一番早い日に足す。
+    // 月次の予実の won には入らないので、回の won_date にも付かない（RL01 のビューと同じ集合）。
+    conn.execute(
+        "INSERT INTO ops_funnel_events
+           (deal_id, member_id, event_type, occurred_at, occurred_date, source, source_event_key)
+         VALUES (1, 'm-002', 'won', '2027-02-20T02:00:00Z', '2027-02-20', 'manual', 'rl02-test-won-manual')",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        outcome(&conn, 3, 1),
+        strs(&["2027-02-01", "", "", "2027-03-10"])
+    );
+    assert_eq!(outcome(&conn, 1, 1), strs(&["2027-01-05", "", "", ""]));
+    // 予実側にも入っていない
+    assert!(rows(
+        &conn,
+        "SELECT * FROM ops_v_member_daily_metrics WHERE day = '2027-02-20'"
+    )
+    .is_empty());
+
+    // 定義の source（hubspot）の won を同じ日に足すと、予実にも入り、回の won_date はその日になる
+    conn.execute(
+        "INSERT INTO ops_funnel_events
+           (deal_id, member_id, event_type, occurred_at, occurred_date, source, source_event_key)
+         VALUES (1, 'm-002', 'won', '2027-02-20T02:00:00Z', '2027-02-20', 'hubspot', 'rl02-test-won-hubspot')",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        outcome(&conn, 3, 1),
+        strs(&["2027-02-01", "", "", "2027-02-20"])
+    );
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT won FROM ops_v_member_daily_metrics WHERE day = '2027-02-20' AND member_id = 'm-002'"
+        ),
+        to_strings(&[vec!["1"]])
+    );
+}
+
+#[test]
 fn batch_outcomes_respects_outcome_days() {
     let conn = with_sample();
     conn.execute(
@@ -745,6 +790,8 @@ fn period_totals_all_and_bad_days() {
         ("2027/01/01", "2027-01-31"),
         ("2027-01-01", "2027-1-31"),
         ("", "2027-01-31"),
+        // 範囲が逆（全部 0 を返さず、入力の誤りとして止める）
+        ("2027-01-31", "2027-01-01"),
     ] {
         assert!(
             report::period_totals(&conn, from, to, report::ReportScope::All).is_err(),
@@ -816,7 +863,7 @@ fn cli_report_prints_metric_values() {
          meetings_held=2\nyomi=1\nwon=1\nlost=0\n"
     );
 
-    // --member と --unit は同時に指定できない／--from・--to は要る
+    // --member と --unit は同時に指定できない／--from・--to は要る／同じオプションは 2 回指定できない
     for args in [
         vec![
             "report",
@@ -843,10 +890,65 @@ fn cli_report_prints_metric_values() {
             "--unknown",
             "x",
         ],
+        vec![
+            "report",
+            "--db",
+            path_str,
+            "--db",
+            path_str,
+            "--from",
+            "2027-01-01",
+            "--to",
+            "2027-01-31",
+        ],
+        vec![
+            "report",
+            "--db",
+            path_str,
+            "--from",
+            "2027-01-01",
+            "--from",
+            "2027-01-02",
+            "--to",
+            "2027-01-31",
+        ],
     ] {
         let (code, out, _) = run_cli(&args, NOW);
         assert_eq!(code, 2, "{args:?}");
         assert!(out.is_empty(), "{args:?}: {out}");
+    }
+
+    // 範囲が逆のときは終了コード 1（全部 0 を出さない）
+    let (code, out, err) = run_cli(
+        &[
+            "report",
+            "--db",
+            path_str,
+            "--from",
+            "2027-01-31",
+            "--to",
+            "2027-01-01",
+        ],
+        NOW,
+    );
+    assert_eq!(code, 1);
+    assert!(out.is_empty(), "{out}");
+    assert!(!err.trim().is_empty());
+}
+
+/// 引数なし・知らないサブコマンドのどちらでも、RL02 の 3 つが一覧に出る。
+#[test]
+fn cli_usage_lists_rl02_subcommands() {
+    let marker = "しらないサブコマンド-サンプルA-0123";
+    let none: Vec<&str> = Vec::new();
+    for args in [none, vec![marker]] {
+        let (code, out, err) = run_cli(&args, NOW);
+        assert_eq!(code, 2, "{args:?}");
+        assert!(out.is_empty(), "{args:?}: {out}");
+        for name in ["load-sample-rl02", "report", "consumption"] {
+            assert!(err.contains(name), "{args:?}: {name} が一覧に無い: {err}");
+        }
+        assert!(!err.contains(marker), "入力の本文が出ている: {err}");
     }
 }
 
