@@ -9,8 +9,8 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use super::{
-    batches, call_match, consumption, cs, cs_meetings, db, derive, ingest, org, readonly, report,
-    time,
+    batches, call_match, consumption, cs, cs_meetings, cs_steps, db, derive, ingest, org, readonly,
+    report, time,
 };
 
 /// `--db` を省略したときの DB の場所。
@@ -59,6 +59,8 @@ const USAGE: &str = "\
   load-sample-rl02 [--db PATH]  RL02 の架空のサンプルを足す（先に load-sample が必要）
   report [--db PATH] --from D --to D [--member ID | --unit ID]  期間の合計（metric=値）
   consumption [--db PATH] --batch N --as-of D       配布の回の消化（scope|scope_id|deals_total|deals_called|deals_contact_only）
+  cs-steps [--db PATH] --as-of D [--engagement N] [--open]  CS の業務の段階（チェック表と期限）を見る日の時点で出す
+  cs-step-set [--db PATH] --engagement N --step K [--scope-ref R] --to done|skipped|todo --member M [--evidence-kind K] [--evidence-ref R]  段階に済み・対象外を付ける
 --db を省略したときは環境変数 RIKUROZI_OPS_DB_PATH、無ければ data/rikurozi_ops/mock.db";
 
 /// サブコマンド以降（プログラム名を含まない）を受け取り、終了コードを返す。
@@ -95,6 +97,8 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "load-sample-rl02" => load_sample_rl02_command(&args[1..], now, err),
         "report" => report_command(&args[1..], out, err),
         "consumption" => consumption_command(&args[1..], out, err),
+        "cs-steps" => cs_steps(&args[1..], now, out, err),
+        "cs-step-set" => cs_step_set(&args[1..], now, out, err),
         _ => {
             // 入力されたサブコマンド名（入力の本文）は出さない。
             let _ = writeln!(err, "知らないサブコマンドです");
@@ -1024,6 +1028,49 @@ fn resolve_members(args: &[String], now: &str, out: &mut dyn Write, err: &mut dy
     }
 }
 
+/// `cs-steps [--db PATH] --as-of D [--engagement N] [--open]`:
+/// CS の業務の段階（チェック表と期限）を見る日の時点で出す。
+///
+/// 出力は `engagement_id|step_key|scope_ref|state|due_date|overdue` を並びの順に 1 行ずつ
+/// （`due_date` が NULL なら空、`overdue` は 0/1）。`--open` は `state = 'todo'` の行だけ。
+/// エラーは終了コード 1（仕様書の「どれもエラーは終了コード 1」。使い方の誤りも同じ）。
+fn cs_steps(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some((db_arg, as_of, engagement_id, open_only)) = parse_steps_args(args) else {
+        return usage_error(err);
+    };
+    let path = db_path(db_arg);
+
+    let result = (|| -> Result<Vec<cs_steps::StepRow>> {
+        // ファイルを開く前に時刻と見る日の形を検査する（形が違えば、空の DB ファイルも親ディレクトリも残さない）。
+        time::parse_utc(now)?;
+        cs_steps::check_as_of(&as_of)?;
+        let conn = open_migrated(&path, now)?;
+        cs_steps::step_board(&conn, &as_of, engagement_id)
+    })();
+
+    match result {
+        Ok(rows) => {
+            for row in rows.iter().filter(|row| !open_only || row.state == "todo") {
+                let _ = writeln!(
+                    out,
+                    "{}|{}|{}|{}|{}|{}",
+                    row.engagement_id,
+                    row.step_key,
+                    row.scope_ref,
+                    row.state,
+                    row.due_date.as_deref().unwrap_or(""),
+                    i32::from(row.overdue)
+                );
+            }
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
 /// `calendar-fill [--db PATH] --from YYYY-MM --to YYYY-MM [--holidays FILE]`: 暦（営業日）を入れる。
 ///
 /// 出力は `days=N business_days=N holidays_outside=N`。
@@ -1045,6 +1092,78 @@ fn calendar_fill(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn 
     match result {
         Ok(summary) => {
             let _ = writeln!(out, "{}", summary.to_line());
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `cs-step-set [--db PATH] --engagement N --step K [--scope-ref R] --to done|skipped|todo
+/// --member M [--evidence-kind K] [--evidence-ref R]`: 人が段階に「済み」「対象外」を付ける。
+///
+/// 出力は `state=...`（付けた状態）。`--scope-ref` の既定は空文字、`--evidence-kind` の既定は `none`。
+/// エラーは終了コード 1（仕様書の「どれもエラーは終了コード 1」。使い方の誤りも同じ）。
+fn cs_step_set(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(options) = parse_options(
+        args,
+        &[
+            "--engagement",
+            "--step",
+            "--scope-ref",
+            "--to",
+            "--member",
+            "--evidence-kind",
+            "--evidence-ref",
+        ],
+    ) else {
+        return usage_error(err);
+    };
+    let path = db_path(options.db.clone());
+    let Some(engagement_id) = options.int("--engagement") else {
+        return usage_error(err);
+    };
+    let Some(step_key) = options.text("--step") else {
+        return usage_error(err);
+    };
+    let scope_ref = options.text("--scope-ref").unwrap_or("");
+    let Some(to) = options.text("--to") else {
+        return usage_error(err);
+    };
+    let Some(member_id) = options.text("--member") else {
+        return usage_error(err);
+    };
+    let evidence_kind = options.text("--evidence-kind").unwrap_or("none");
+    let evidence_ref = options.text("--evidence-ref");
+    // 入力された値（入力の本文）は出さない。
+    if !matches!(to, "done" | "skipped" | "todo") {
+        let _ = writeln!(
+            err,
+            "--to は done / skipped / todo のどれかで指定してください"
+        );
+        return 1;
+    }
+
+    let result = (|| -> Result<()> {
+        let mut conn = open_migrated(&path, now)?;
+        cs_steps::set_step(
+            &mut conn,
+            engagement_id,
+            step_key,
+            scope_ref,
+            to,
+            member_id,
+            evidence_kind,
+            evidence_ref,
+            now,
+        )
+    })();
+
+    match result {
+        Ok(()) => {
+            let _ = writeln!(out, "state={to}");
             0
         }
         Err(e) => {
@@ -1193,6 +1312,39 @@ fn parse_as_of_args(args: &[String]) -> Option<(Option<String>, String)> {
         }
     }
     Some((db, as_of?))
+}
+
+/// `--db PATH` と `--as-of D [--engagement N] [--open]` を読む。
+///
+/// `--as-of` が無い・値が無い・`--engagement` が整数でない・位置引数や知らないオプションがあるときは `None`。
+fn parse_steps_args(args: &[String]) -> Option<(Option<String>, String, Option<i64>, bool)> {
+    let mut db = None;
+    let mut as_of = None;
+    let mut engagement = None;
+    let mut open = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--db" => {
+                db = Some(args.get(i + 1)?.clone());
+                i += 2;
+            }
+            "--as-of" => {
+                as_of = Some(args.get(i + 1)?.clone());
+                i += 2;
+            }
+            "--engagement" => {
+                engagement = Some(args.get(i + 1)?.parse::<i64>().ok()?);
+                i += 2;
+            }
+            "--open" => {
+                open = true;
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+    Some((db, as_of?, engagement, open))
 }
 
 /// `--db PATH` と `--rule-version N` を読む。
@@ -1606,4 +1758,10 @@ fn parse_stage_map_args(args: &[String]) -> Option<(Option<String>, i64, i64, St
         }
     }
     Some((db, base?, new?, file?, activate))
+}
+
+/// 使い方を `err` に出して、終了コード 1 を返す（RL09 の「どれもエラーは終了コード 1」）。
+fn usage_error(err: &mut dyn Write) -> i32 {
+    let _ = writeln!(err, "{USAGE}");
+    1
 }
