@@ -92,7 +92,7 @@ cargo run -q --bin rikurozi_ops -- export-summary --month <YYYY-MM> --as-of <日
 - Zoom の分が無いと、発信数・架電数（`calls`・`connected_calls`）とリストの消化の「架電した取引」は 0 になる（どちらも Zoom の通話だけを数える。RL02・RL02a・RL16）。`match-calls` も 0 件。RL18 のあとは、発信数だけ HubSpot の外向きの通話で補う（どちらから出したかは書き出しの `calls_source.csv`）。
 - 組織の対応表が無いときは、HubSpot の担当者 1 人を 1 メンバー・全員を 1 つの仮のユニットにした CSV で `org-import` すれば先へ進める。メンバー・ユニットの数はその仮の形の数になる（RL18 の `org-provisional` で作れる。対応表と目標はモック版の形が固まるまで現場に頼まない、2026-12-19 仮決定）。仮のチームには CS の人がいないので、CS の割り振り（RL05）は全部が未割り振りになる。
 - `detect-batches` は取引の項目に NULL の値があると止まり、`export-summary` は配布の回が多いと終わらない（直しは [RL17](RL17-jan-run-fixes.md)）。RL17 が入るまでは、`detect-batches` の前に `ops_deal_properties` の `hs_object_source`・`hs_object_source_detail_1` の NULL の行を消し、集計は `query` でビュー（`ops_v_member_daily_metrics` など）と `cs-status` を読む。
-- Zoom の分も入れると、`export-summary` の `batches.csv`（リストの消化）がまた終わらない（回ごとに期間の全架電を読むため。直しは [RL19](RL19-consumption-by-batch-deals.md)）。RL19 が入るまでは、DB を写して、写しから `ops_list_batch_deals` と `ops_list_batches` の行を消してから `export-summary` を流すと、`batches.csv` が空のまま他のファイル（`progress.csv`・`cs.csv`・`metrics.csv`・`calls_source.csv`）は書ける。元の DB の配布の回は消さない。
+- Zoom の分も入れると、`export-summary` の `batches.csv`（リストの消化）がまた終わらない（回ごとに期間の全架電を読むため。直しは [RL19](RL19-consumption-by-batch-deals.md)）。RL19 が入るまでは、DB を写して、写しから `ops_list_batch_deals` と `ops_list_batches` の行をこの順で消してから（`sqlite3 <写し> "DELETE FROM ops_list_batch_deals; DELETE FROM ops_list_batches;"`。`rikurozi_ops query` は読み取り専用で消せない）`export-summary` を流すと、`batches.csv` が空のまま他のファイル（`progress.csv`・`cs.csv`・`metrics.csv`・`calls_source.csv`）は書ける。元の DB の配布の回は消さない。
 
 ---
 
