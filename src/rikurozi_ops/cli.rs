@@ -6,7 +6,7 @@ use anyhow::Result;
 use std::io::Write;
 use std::path::PathBuf;
 
-use super::{db, ingest, readonly, time};
+use super::{call_match, db, derive, ingest, readonly, time};
 
 /// `--db` を省略したときの DB の場所。
 const DEFAULT_DB_PATH: &str = "data/rikurozi_ops/mock.db";
@@ -20,6 +20,8 @@ const USAGE: &str = "\
   query [--db PATH] SQL    読み取り専用の SQL を 1 文だけ流す
   ingest [--db PATH] --file PATH  JSONL ファイルを raw → core に取り込む
   reprocess [--db PATH]    参照待ちの版を反映し直す
+  derive-events [--db PATH] [--rule-version N]  ステージの記録から出来事を作る
+  match-calls [--db PATH]  Zoom Phone の架電と HubSpot の通話を照合する
 --db を省略したときは環境変数 RIKUROZI_OPS_DB_PATH、無ければ data/rikurozi_ops/mock.db";
 
 /// サブコマンド以降（プログラム名を含まない）を受け取り、終了コードを返す。
@@ -33,6 +35,8 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "query" => query(&args[1..], out, err),
         "ingest" => ingest(&args[1..], now, out, err),
         "reprocess" => reprocess(&args[1..], now, out, err),
+        "derive-events" => derive_events(&args[1..], now, out, err),
+        "match-calls" => match_calls(&args[1..], now, out, err),
         _ => {
             // 入力されたサブコマンド名（入力の本文）は出さない。
             let _ = writeln!(err, "知らないサブコマンドです");
@@ -207,6 +211,98 @@ fn reprocess(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Writ
             1
         }
     }
+}
+
+/// `derive-events [--db PATH] [--rule-version N]`: ステージの記録から出来事を作る。
+///
+/// `--rule-version` を省略したときは `ops_settings` の `funnel.rule_version` の版で作る。
+/// 出力は `event_type=件数` を event_type の名前の順に 1 行ずつ。
+fn derive_events(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some((db_arg, rule_version)) = parse_version_args(args) else {
+        return usage(err);
+    };
+    let path = db_path(db_arg);
+
+    let result = (|| -> Result<derive::DeriveSummary> {
+        // ファイルを開く前に時刻の形を検査する（形が違えば、空の DB ファイルも親ディレクトリも残さない）。
+        time::parse_utc(now)?;
+        let mut conn = db::open(&path)?;
+        db::migrate(&mut conn, now)?;
+        let version = match rule_version {
+            Some(version) => version,
+            None => derive::rule_version_setting(&conn)?,
+        };
+        derive::derive_funnel_events(&mut conn, version)
+    })();
+
+    match result {
+        Ok(summary) => {
+            for (event_type, count) in &summary.by_event_type {
+                let _ = writeln!(out, "{event_type}={count}");
+            }
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `match-calls [--db PATH]`: Zoom Phone の架電と HubSpot の通話を照合する。
+fn match_calls(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some((db_arg, positional)) = parse_args(args) else {
+        return usage(err);
+    };
+    if !positional.is_empty() {
+        return usage(err);
+    }
+    let path = db_path(db_arg);
+
+    let result = (|| -> Result<call_match::MatchSummary> {
+        // ファイルを開く前に時刻の形を検査する（形が違えば、空の DB ファイルも親ディレクトリも残さない）。
+        time::parse_utc(now)?;
+        let mut conn = db::open(&path)?;
+        db::migrate(&mut conn, now)?;
+        call_match::match_calls(&mut conn, now)
+    })();
+
+    match result {
+        Ok(summary) => {
+            let _ = writeln!(
+                out,
+                "matched={} ambiguous={}",
+                summary.matched, summary.ambiguous
+            );
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `--db PATH` と `--rule-version N` を読む。
+/// `--rule-version` の値が整数でない・値が無い・位置引数があるときは `None`。
+fn parse_version_args(args: &[String]) -> Option<(Option<String>, Option<i64>)> {
+    let mut db = None;
+    let mut version = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--db" => {
+                db = Some(args.get(i + 1)?.clone());
+                i += 2;
+            }
+            "--rule-version" => {
+                version = Some(args.get(i + 1)?.parse::<i64>().ok()?);
+                i += 2;
+            }
+            _ => return None,
+        }
+    }
+    Some((db, version))
 }
 
 /// `--db PATH` と `--file PATH` を読む。`--file` が無い・値が無い・位置引数があるときは `None`。
