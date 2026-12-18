@@ -55,3 +55,5 @@ mod tests_rl14;
 mod tests_rl16;
 #[cfg(test)]
 mod tests_rl17;
+#[cfg(test)]
+mod tests_rl18;
