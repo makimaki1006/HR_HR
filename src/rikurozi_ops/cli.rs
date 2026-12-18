@@ -19,6 +19,8 @@ const DEFAULT_DB_PATH: &str = "data/rikurozi_ops/mock.db";
 const ENV_DB_PATH: &str = "RIKUROZI_OPS_DB_PATH";
 /// `ops-check` の `--min-calls` を省略したときの値。
 const DEFAULT_MIN_CALLS: i64 = 20;
+/// `org-provisional` の `--from` を省略したときの値（過去の取引の担当も入るように）。
+const DEFAULT_PROVISIONAL_FROM: &str = "2020-01-01";
 
 /// RL02 の架空のサンプル（`src/rikurozi_ops/fixtures/sample_rl02.sql`）。
 const SAMPLE_RL02_SQL: &str = include_str!("fixtures/sample_rl02.sql");
@@ -58,6 +60,7 @@ const USAGE: &str = "\
   cs-followup-set [--db PATH] --task N --to issued|done|cancelled  宿題の状態を変える
   cs-followups [--db PATH] --as-of D  未完了の宿題を期限の早い順に出す
   org-import [--db PATH] --dir DIR  組織の対応表・月の目標を CSV から取り込む
+  org-provisional --owners FILE [--zoom-users FILE] [--from YYYY-MM-DD] --out-dir DIR  担当者の一覧から仮の 1 チームの対応表を作る（--db は取らない）
   resolve-members [--db PATH]  取り込み済みのデータの人を対応表に合わせて付け直す
   calendar-fill [--db PATH] --from YYYY-MM --to YYYY-MM [--holidays FILE]  暦（営業日）を入れる
   load-sample-rl02 [--db PATH]  RL02 の架空のサンプルを足す（先に load-sample が必要）
@@ -100,6 +103,7 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "cs-followup-set" => cs_followup_set(&args[1..], now, out, err),
         "cs-followups" => cs_followups(&args[1..], now, out, err),
         "org-import" => org_import(&args[1..], now, out, err),
+        "org-provisional" => org_provisional(&args[1..], out, err),
         "resolve-members" => resolve_members(&args[1..], now, out, err),
         "calendar-fill" => calendar_fill(&args[1..], now, out, err),
         "load-sample-rl02" => load_sample_rl02_command(&args[1..], now, err),
@@ -486,7 +490,7 @@ fn detect_batches(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn
         time::parse_utc(now)?;
         let mut conn = db::open(&path)?;
         db::migrate(&mut conn, now)?;
-        batches::detect_batches(&mut conn)
+        batches::detect_batches_at(&mut conn, now)
     })();
 
     match result {
@@ -1104,6 +1108,84 @@ fn org_import(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Wri
     }
 }
 
+/// `org-provisional --owners FILE [--zoom-users FILE] [--from YYYY-MM-DD] --out-dir DIR`:
+/// 受け渡しの担当者の一覧から、仮の 1 チームの対応表（RL10 の `org-import` に渡せる CSV）を作る。
+///
+/// - DB は開かない（`--db` は取らない）。
+/// - 出力は `members=N zoom_matched=N zoom_only=N` の 1 行。
+/// - 引数の誤り（足りない・知らない引数）は終了コード 2、`--from` の日付の形とデータの誤りは 1。
+fn org_provisional(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some((owners, zoom_users, from, out_dir)) = parse_provisional_args(args) else {
+        return usage(err);
+    };
+
+    let result = org::provisional_org(
+        std::path::Path::new(&owners),
+        zoom_users.as_deref().map(std::path::Path::new),
+        &from,
+        std::path::Path::new(&out_dir),
+    );
+
+    match result {
+        Ok(summary) => {
+            let _ = writeln!(out, "{}", summary.to_line());
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `--owners FILE [--zoom-users FILE] [--from YYYY-MM-DD] --out-dir DIR` を読む（`--db` は取らない）。
+///
+/// どれかが無い・値が無い・同じオプションが 2 回・ほかのオプションや位置引数があるときは `None`。
+fn parse_provisional_args(args: &[String]) -> Option<(String, Option<String>, String, String)> {
+    let mut owners = None;
+    let mut zoom_users = None;
+    let mut from = None;
+    let mut out_dir = None;
+    let mut i = 0;
+    while i < args.len() {
+        let value = args.get(i + 1)?;
+        match args[i].as_str() {
+            "--owners" => {
+                if owners.is_some() {
+                    return None;
+                }
+                owners = Some(value.clone());
+            }
+            "--zoom-users" => {
+                if zoom_users.is_some() {
+                    return None;
+                }
+                zoom_users = Some(value.clone());
+            }
+            "--from" => {
+                if from.is_some() {
+                    return None;
+                }
+                from = Some(value.clone());
+            }
+            "--out-dir" => {
+                if out_dir.is_some() {
+                    return None;
+                }
+                out_dir = Some(value.clone());
+            }
+            _ => return None,
+        }
+        i += 2;
+    }
+    Some((
+        owners?,
+        zoom_users,
+        from.unwrap_or_else(|| DEFAULT_PROVISIONAL_FROM.to_string()),
+        out_dir?,
+    ))
+}
+
 /// `resolve-members [--db PATH]`: 取り込み済みのデータの人を、対応表に合わせて付け直す。
 ///
 /// 出力は 1 行目が `roles=N deals=N activities=N matches_removed=N`、2 行目が次に流すサブコマンド。
@@ -1139,10 +1221,11 @@ fn resolve_members(args: &[String], now: &str, out: &mut dyn Write, err: &mut dy
 ///
 /// 出力は `engagement_id|step_key|scope_ref|state|due_date|overdue` を並びの順に 1 行ずつ
 /// （`due_date` が NULL なら空、`overdue` は 0/1）。`--open` は `state = 'todo'` の行だけ。
-/// エラーは終了コード 1（仕様書の「どれもエラーは終了コード 1」。使い方の誤りも同じ）。
+/// データと値の検査の誤りは終了コード 1。引数を読む段階で止まるもの（引数の不足・知らない引数・
+/// 整数として読めない値）は 2（2026-12-19 RL18 で揃えた）。
 fn cs_steps(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let Some((db_arg, as_of, engagement_id, open_only)) = parse_steps_args(args) else {
-        return usage_error(err);
+        return usage(err);
     };
     let path = db_path(db_arg);
 
@@ -1211,7 +1294,9 @@ fn calendar_fill(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn 
 /// --member M [--evidence-kind K] [--evidence-ref R]`: 人が段階に「済み」「対象外」を付ける。
 ///
 /// 出力は `state=...`（付けた状態）。`--scope-ref` の既定は空文字、`--evidence-kind` の既定は `none`。
-/// エラーは終了コード 1（仕様書の「どれもエラーは終了コード 1」。使い方の誤りも同じ）。
+/// データと値の検査（`--to` の選択肢・`--scope-ref` の曜日）の誤りは終了コード 1。
+/// 引数を読む段階で止まるもの（引数の不足・知らない引数・整数として読めない値）は 2
+/// （2026-12-19 RL18 で揃えた）。
 fn cs_step_set(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let Some(options) = parse_options(
         args,
@@ -1225,21 +1310,21 @@ fn cs_step_set(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Wr
             "--evidence-ref",
         ],
     ) else {
-        return usage_error(err);
+        return usage(err);
     };
     let path = db_path(options.db.clone());
     let Some(engagement_id) = options.int("--engagement") else {
-        return usage_error(err);
+        return usage(err);
     };
     let Some(step_key) = options.text("--step") else {
-        return usage_error(err);
+        return usage(err);
     };
     let scope_ref = options.text("--scope-ref").unwrap_or("");
     let Some(to) = options.text("--to") else {
-        return usage_error(err);
+        return usage(err);
     };
     let Some(member_id) = options.text("--member") else {
-        return usage_error(err);
+        return usage(err);
     };
     let evidence_kind = options.text("--evidence-kind").unwrap_or("none");
     let evidence_ref = options.text("--evidence-ref");
@@ -1286,13 +1371,14 @@ fn cs_step_set(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Wr
 ///   なので、点検より前に `init-db`・`ingest`・`org-import` などを流して DB を最新にしておく
 ///   （RL10 の `ops_identity_exclusions` が無い DB ではエラーになる）。
 /// - 出力は `summary.csv` の中身（`item=value` を 1 行ずつ）。
-/// - エラー（引数の誤りを含む）は終了コード 1。
+/// - データと値の検査（日付の形）の誤りは終了コード 1。引数を読む段階で止まるもの
+///   （引数の不足・知らない引数・整数として読めない値）は 2（2026-12-19 RL18 で揃えた）。
 fn ops_check(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let Some(options) = parse_options(
         args,
         &["--from", "--to", "--out-dir", "--stages", "--min-calls"],
     ) else {
-        return usage_error(err);
+        return usage(err);
     };
     let path = db_path(options.db.clone());
     let (Some(from), Some(to), Some(out_dir)) = (
@@ -1300,12 +1386,12 @@ fn ops_check(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         options.text("--to"),
         options.text("--out-dir"),
     ) else {
-        return usage_error(err);
+        return usage(err);
     };
     let min_calls = match options.optional_int("--min-calls") {
         Some(Some(value)) => value,
         Some(None) => DEFAULT_MIN_CALLS,
-        None => return usage_error(err),
+        None => return usage(err),
     };
     let stages_file = options.text("--stages").map(PathBuf::from);
 
@@ -1734,16 +1820,17 @@ fn consumption_command(args: &[String], out: &mut dyn Write, err: &mut dyn Write
 /// 月の予実・配布の回・CS の割り振りを CSV に書き出す。
 ///
 /// 出力は `progress_rows=N batches=N cs_received=N`。
-/// 引数が違う・足りないときも、書き出しに失敗したときも終了コード 1（入力の本文は出さない）。
+/// 書き出しに失敗したときは終了コード 1（入力の本文は出さない）。
+/// 引数を読む段階で止まるもの（引数の不足・知らない引数）は 2（2026-12-19 RL18 で揃えた）。
 fn export_summary_command(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let usage_message = "引数が違う・足りません（export-summary [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR）";
     let Some(parsed) = parse_named_args(args, &["--month", "--as-of", "--out-dir"]) else {
         let _ = writeln!(err, "{usage_message}");
-        return 1;
+        return 2;
     };
     if !parsed.positional.is_empty() {
         let _ = writeln!(err, "{usage_message}");
-        return 1;
+        return 2;
     }
     let options = &parsed.options;
     let (Some(month), Some(as_of), Some(out_dir)) = (
@@ -1752,7 +1839,7 @@ fn export_summary_command(args: &[String], out: &mut dyn Write, err: &mut dyn Wr
         option_value(options, "--out-dir"),
     ) else {
         let _ = writeln!(err, "{usage_message}");
-        return 1;
+        return 2;
     };
 
     // DB には書かないので、読み取り専用で開く。
@@ -1965,10 +2052,4 @@ fn parse_stage_map_args(args: &[String]) -> Option<(Option<String>, i64, i64, St
         }
     }
     Some((db, base?, new?, file?, activate))
-}
-
-/// 使い方を `err` に出して、終了コード 1 を返す（RL09 の「どれもエラーは終了コード 1」）。
-fn usage_error(err: &mut dyn Write) -> i32 {
-    let _ = writeln!(err, "{USAGE}");
-    1
 }

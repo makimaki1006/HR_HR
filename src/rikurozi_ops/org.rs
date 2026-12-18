@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use super::db;
+use super::summary_export::csv_line;
 
 // ---------------------------------------------------------------------------
 // 公開する型
@@ -120,6 +121,27 @@ impl CalendarSummary {
         format!(
             "days={} business_days={} holidays_outside={}",
             self.days, self.business_days, self.holidays_outside
+        )
+    }
+}
+
+/// `provisional_org` の結果。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProvisionalSummary {
+    /// `members.csv` の行数。
+    pub members: usize,
+    /// 担当者に結んだ Zoom のユーザー数。
+    pub zoom_matched: usize,
+    /// 担当者と結ばれず `zp-` のメンバーになった Zoom のユーザー数。
+    pub zoom_only: usize,
+}
+
+impl ProvisionalSummary {
+    /// CLI の 1 行目。
+    pub fn to_line(&self) -> String {
+        format!(
+            "members={} zoom_matched={} zoom_only={}",
+            self.members, self.zoom_matched, self.zoom_only
         )
     }
 }
@@ -309,6 +331,234 @@ pub fn fill_calendar(
         business_days,
         holidays_outside,
     })
+}
+
+// ---------------------------------------------------------------------------
+// 仮の 1 チーム（RL18）
+// ---------------------------------------------------------------------------
+
+/// 受け渡しの担当者の一覧から、仮の 1 チームの対応表（RL10 の `org-import` に渡せる CSV）を作る。
+///
+/// - DB は開かない。読むのは `hubspot_owners.csv`（見出し `owner_id,email,archived`）と、
+///   あれば `zoom_phone_users.csv`（見出し `user_id,email,department`）。
+/// - `from` は所属の始まり（`YYYY-MM-DD`）。`out_dir` は無いか空のディレクトリ。
+/// - 書くのは `units.csv`・`members.csv`・`memberships.csv`・`identities.csv` の 4 つ。
+///   目標（`targets.csv`）は作らない。
+/// - メールは対応を作るのに使うだけで、ファイルにも DB にも書かない。エラー文にも出さない
+///   （ファイル名・行番号・理由だけ）。
+/// - 全員が `department = fs`・`role = player` なので、CS の割り振りの候補（RL05）は 1 人もいない。
+pub fn provisional_org(
+    owners_csv: &Path,
+    zoom_users_csv: Option<&Path>,
+    from: &str,
+    out_dir: &Path,
+) -> Result<ProvisionalSummary> {
+    if !is_date(from) {
+        bail!("--from の日付の形が違います（YYYY-MM-DD で指定してください）");
+    }
+    // 出力先は何か書く前に確かめる（何かあればエラーで、何も書かない）。
+    check_out_dir(out_dir)?;
+
+    let owners_label = file_label(owners_csv, HUBSPOT_OWNERS);
+    let owners_table = read_csv(owners_csv, &owners_label, OWNERS_HEADER)?;
+    let zoom_table = match zoom_users_csv {
+        Some(path) => {
+            let label = file_label(path, ZOOM_PHONE_USERS);
+            let table = read_csv(path, &label, ZOOM_USERS_HEADER)?;
+            Some((label, table))
+        }
+        None => None,
+    };
+
+    let mut owners: Vec<ProvisionalOwner> = Vec::with_capacity(owners_table.rows.len());
+    for row in &owners_table.rows {
+        let owner_id = row.text(&owners_label, 0)?;
+        let archived = row.text(&owners_label, 2)?;
+        // 同じ決まり（RL10）。ここで見つけないと、書いたファイルを org-import が弾く。
+        if archived != "true" && archived != "false" {
+            return Err(row_error(&owners_label, row.line, "bad_value"));
+        }
+        owners.push(ProvisionalOwner {
+            owner_id: owner_id.to_string(),
+            email: row.opt(1).map(str::to_string),
+            archived: archived == "true",
+        });
+    }
+
+    // 同じメールの担当者が 2 人以上いるときは、archived が false の人、それでも複数なら
+    // owner_id の小さい人（数として比べる。`9` が `10` より前。数でないときは文字列の順）に結ぶ。
+    // メールが空の担当者は結ばない。
+    let mut by_email: BTreeMap<String, usize> = BTreeMap::new();
+    for (index, owner) in owners.iter().enumerate() {
+        let Some(email) = owner.email.as_deref() else {
+            continue;
+        };
+        let key = normalize_email(email);
+        match by_email.get(&key) {
+            Some(current) if !owner.prefers_over(&owners[*current]) => {}
+            _ => {
+                by_email.insert(key, index);
+            }
+        }
+    }
+
+    let mut members: Vec<(String, String)> = Vec::new(); // (member_id, display_name)
+    let mut identities: Vec<(String, String, String)> = Vec::new();
+    for owner in &owners {
+        let member_id = format!("hs-{}", owner.owner_id);
+        members.push((member_id.clone(), format!("担当 {}", owner.owner_id)));
+        identities.push((
+            "hubspot_owner".to_string(),
+            owner.owner_id.clone(),
+            member_id,
+        ));
+    }
+
+    let mut zoom_matched = 0usize;
+    let mut zoom_only = 0usize;
+    if let Some((label, table)) = &zoom_table {
+        for row in &table.rows {
+            let user_id = row.text(label, 0)?;
+            // メールが空のユーザーは一致させない。
+            let matched = row
+                .opt(1)
+                .map(normalize_email)
+                .and_then(|key| by_email.get(&key).copied());
+            let member_id = match matched {
+                Some(index) => {
+                    zoom_matched += 1;
+                    format!("hs-{}", owners[index].owner_id)
+                }
+                None => {
+                    zoom_only += 1;
+                    let member_id = format!("zp-{user_id}");
+                    members.push((member_id.clone(), format!("Zoom {user_id}")));
+                    member_id
+                }
+            };
+            identities.push((
+                "zoom_phone_user".to_string(),
+                user_id.to_string(),
+                member_id,
+            ));
+        }
+    }
+
+    let summary = ProvisionalSummary {
+        members: members.len(),
+        zoom_matched,
+        zoom_only,
+    };
+
+    // 全部の行を作ってから書く（途中で失敗したら、書いたファイルを消す）。
+    let unit_id = "u-provisional";
+    let units = vec![csv_line(&[unit_id, "仮のチーム", "fs", from, ""])];
+    let member_lines: Vec<String> = members
+        .iter()
+        .map(|(member_id, display_name)| {
+            // email は空（メールはファイルに書かない）。cohort・left_on も空。
+            csv_line(&[member_id, display_name, "", "player", "fs", "", from, ""])
+        })
+        .collect();
+    let membership_lines: Vec<String> = members
+        .iter()
+        .map(|(member_id, _)| csv_line(&[member_id, unit_id, from, ""]))
+        .collect();
+    let identity_lines: Vec<String> = identities
+        .iter()
+        .map(|(source, external_id, member_id)| csv_line(&[source, external_id, member_id]))
+        .collect();
+
+    let files: [(&str, &[&str], &[String]); 4] = [
+        (UNITS, UNITS_HEADER, &units),
+        (MEMBERS, MEMBERS_HEADER, &member_lines),
+        (MEMBERSHIPS, MEMBERSHIPS_HEADER, &membership_lines),
+        (IDENTITIES, IDENTITIES_HEADER, &identity_lines),
+    ];
+    write_provisional(out_dir, &files)?;
+
+    Ok(summary)
+}
+
+/// 仮のチームの担当者の 1 行。
+struct ProvisionalOwner {
+    owner_id: String,
+    email: Option<String>,
+    archived: bool,
+}
+
+impl ProvisionalOwner {
+    /// 同じメールの候補として、新しい方が優先か（archived が false の人、次に owner_id の小さい人）。
+    ///
+    /// `owner_id` は数として比べる（`9` が `10` より前）。数でないときは文字列の順。
+    /// 数が同じ（`01` と `1` など）ときは、結果を毎回同じにするため文字列の順で決める。
+    fn prefers_over(&self, other: &ProvisionalOwner) -> bool {
+        if self.archived != other.archived {
+            return !self.archived;
+        }
+        match (owner_number(&self.owner_id), owner_number(&other.owner_id)) {
+            (Some(left), Some(right)) if left != right => left < right,
+            _ => self.owner_id.as_str() < other.owner_id.as_str(),
+        }
+    }
+}
+
+/// `owner_id` を数として読む（数字だけ。`-1` や `1.5` は数でない）。読めなければ `None`。
+fn owner_number(owner_id: &str) -> Option<u128> {
+    if owner_id.is_empty() || !owner_id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    owner_id.parse().ok()
+}
+
+/// エラー文に出すファイル名（渡されたファイルの名前。取れなければ既定の名前）。
+fn file_label(path: &Path, default: &str) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| default.to_string())
+}
+
+/// 出力先の検査。存在しないか、空のディレクトリなら良い。何かあればエラー。
+fn check_out_dir(out_dir: &Path) -> Result<()> {
+    if !out_dir.exists() {
+        return Ok(());
+    }
+    if !out_dir.is_dir() {
+        bail!("出力先がディレクトリではありません");
+    }
+    let mut entries = std::fs::read_dir(out_dir).map_err(|_| anyhow!("出力先を読めません"))?;
+    if entries.next().is_some() {
+        bail!("出力先が空ではありません（すでにあるファイルは上書きしません）");
+    }
+    Ok(())
+}
+
+/// 4 つの CSV を書く。途中で失敗したら、書いたファイルを消してエラーを返す。
+///
+/// CSV の 1 行は `summary_export::csv_line` を借りる（カンマ・引用符・改行を含む欄は引用符で囲む）。
+fn write_provisional(out_dir: &Path, files: &[(&str, &[&str], &[String])]) -> Result<()> {
+    std::fs::create_dir_all(out_dir)
+        .map_err(|_| anyhow!("出力先のディレクトリを作成できません"))?;
+
+    let mut written: Vec<std::path::PathBuf> = Vec::with_capacity(files.len());
+    for (name, header, lines) in files {
+        let mut body = String::new();
+        body.push_str(&csv_line(header));
+        body.push('\n');
+        for line in *lines {
+            body.push_str(line);
+            body.push('\n');
+        }
+        let path = out_dir.join(name);
+        if std::fs::write(&path, body.as_bytes()).is_err() {
+            for path in &written {
+                let _ = std::fs::remove_file(path);
+            }
+            bail!("出力先に書けません");
+        }
+        written.push(path);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

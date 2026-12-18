@@ -21,6 +21,8 @@ use super::time;
 
 /// 設定 `list_batch.min_deals` のキー。
 const KEY_MIN_DEALS: &str = "list_batch.min_deals";
+/// 設定 `list_batch.max_deals` のキー（RL18）。
+const KEY_MAX_DEALS: &str = "list_batch.max_deals";
 /// 設定 `list_batch.pipelines` のキー。
 const KEY_PIPELINES: &str = "list_batch.pipelines";
 /// 自動で作った回の `batch_key` の接頭辞（`owner:{業務日}:{member_id}`）。
@@ -96,16 +98,48 @@ struct Group {
 /// - 同じ (list_id, batch_key) が既にあれば、その回も中身も変えない（何度流しても同じ）。
 /// - 自動で作った回（`batch_key` が `owner:` で始まる）の締め日は、毎回計算し直し、
 ///   値が変わる行だけ書く。手で入れた回（`owner:` で始まらない）は変えない。
+/// - 取引の数が `list_batch.max_deals` より多いまとまりは回にせず、`ops_list_batch_skips` に残す（RL18）。
+///
+/// 検出した時刻（`ops_list_batch_skips.detected_at`）を入れられないので、この関数では空文字になる。
+/// CLI（`detect-batches`）は `detect_batches_at` を使う。
 pub fn detect_batches(conn: &mut Connection) -> Result<DetectSummary> {
+    detect_batches_inner(conn, None)
+}
+
+/// `detect_batches` に、検出した時刻（`now`）を渡す形。
+///
+/// `now` は `time::parse_utc` で検査する（形が違えばエラーで、何もしない）。
+pub fn detect_batches_at(conn: &mut Connection, now: &str) -> Result<DetectSummary> {
+    time::parse_utc(now)?;
+    detect_batches_inner(conn, Some(now))
+}
+
+fn detect_batches_inner(conn: &mut Connection, now: Option<&str>) -> Result<DetectSummary> {
     let tx = conn.transaction()?;
 
     // 設定は、何かを書く前に読む（壊れていれば何も変えない）。
     let min_deals = read_min_deals(&tx)?;
     let pipelines = read_pipelines(&tx)?;
+    let max_deals = read_max_deals(&tx)?;
+    let detected_at = now.unwrap_or("");
 
     let mut summary = DetectSummary::default();
+
+    // 外したまとまりは、行を全部消してから入れ直す（何度流しても同じ結果）。
+    tx.execute("DELETE FROM ops_list_batch_skips", [])?;
+
     for ((day, member_id, list_ref), group) in collect_groups(&tx, &pipelines)? {
-        if (group.deal_ids.len() as i64) < min_deals {
+        let deals = group.deal_ids.len() as i64;
+
+        // 上限を超えるまとまり（一斉の付け替え）は回にせず、リストも作らない。
+        // 質問: 上限を超えたまとまりを `skipped_groups`（件数が足りずに回にしなかった数）に
+        // 数えるかは仕様書に無い。DetectSummary の意味を変えないよう、数えないでおいた。
+        if max_deals > 0 && deals > max_deals {
+            let list_key = list_key_of(&tx, &list_ref)?;
+            insert_skip(&tx, &day, &member_id, &list_key, deals, detected_at)?;
+            continue;
+        }
+        if deals < min_deals {
             summary.skipped_groups += 1;
             continue;
         }
@@ -152,6 +186,9 @@ pub fn detect_batches(conn: &mut Connection) -> Result<DetectSummary> {
         }
         summary.created += 1;
     }
+
+    // RL18 より前に作った回のうち、上限を超えるものを外す。
+    remove_over_limit_batches(&tx, max_deals, detected_at)?;
 
     recompute_closes_on(&tx)?;
 
@@ -205,6 +242,17 @@ pub(crate) fn parse_min_deals(value: &str) -> Result<i64> {
         return Err(invalid());
     }
     Ok(number)
+}
+
+/// 設定 `list_batch.max_deals` の値を検査する（0 以上の整数だけ。それ以外はエラー）。`0` は上限なし。
+///
+/// エラーに値は出さない（設定のキーと理由だけ）。
+pub(crate) fn parse_max_deals(value: &str) -> Result<i64> {
+    let invalid = || anyhow!("設定 {KEY_MAX_DEALS} が 0 以上の整数ではありません");
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    value.parse::<i64>().map_err(|_| invalid())
 }
 
 /// 設定 `list_batch.pipelines` の値（`,` 区切り）を読む。
@@ -291,11 +339,104 @@ fn read_min_deals(tx: &Transaction) -> Result<i64> {
     parse_min_deals(&value)
 }
 
+fn read_max_deals(tx: &Transaction) -> Result<i64> {
+    let Some(value) = setting(tx, KEY_MAX_DEALS)? else {
+        bail!("設定 {KEY_MAX_DEALS} がありません");
+    };
+    parse_max_deals(&value)
+}
+
 fn read_pipelines(tx: &Transaction) -> Result<Vec<String>> {
     let Some(value) = setting(tx, KEY_PIPELINES)? else {
         bail!("設定 {KEY_PIPELINES} がありません");
     };
     parse_pipelines(&value)
+}
+
+/// リストの `list_key`（既にあるリストは `ops_lists.list_key`、まだ無いリストは `{source}:{key}`）。
+fn list_key_of(tx: &Transaction, list_ref: &ListRef) -> Result<String> {
+    match list_ref {
+        ListRef::Existing(list_id) => tx
+            .query_row(
+                "SELECT list_key FROM ops_lists WHERE list_id = ?1",
+                params![list_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("リストが見つかりません")),
+        ListRef::New { source, key } => Ok(format!("{source}:{key}")),
+    }
+}
+
+/// 外したまとまりを `ops_list_batch_skips` に 1 行入れる。
+fn insert_skip(
+    tx: &Transaction,
+    day: &str,
+    member_id: &str,
+    list_key: &str,
+    deals: i64,
+    detected_at: &str,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO ops_list_batch_skips (day, member_id, list_key, deals, reason, detected_at)
+         VALUES (?1, ?2, ?3, ?4, 'too_many', ?5)",
+        params![day, member_id, list_key, deals, detected_at],
+    )?;
+    Ok(())
+}
+
+/// すでにある自動の回のうち、取引の数が上限より多いものを消して、`ops_list_batch_skips` に入れる。
+///
+/// RL18 より前に作った回を外すため。回の中身を消してから回を消す（外部キー）。
+/// 今回のまとまりと同じ (業務日, 人, リスト) がすでに入っていれば 1 行にまとめる
+/// （`deals` は今回のまとまりの数を使う。`INSERT OR IGNORE`）。
+fn remove_over_limit_batches(tx: &Transaction, max_deals: i64, detected_at: &str) -> Result<()> {
+    if max_deals <= 0 {
+        return Ok(());
+    }
+
+    let prefix_len = AUTO_PREFIX.len() as i64;
+    let mut targets: Vec<(i64, String, String, String, i64)> = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT b.batch_id, b.distributed_on, b.batch_key, l.list_key,
+                    (SELECT COUNT(*) FROM ops_list_batch_deals d WHERE d.batch_id = b.batch_id)
+               FROM ops_list_batches b
+               JOIN ops_lists l ON l.list_id = b.list_id
+              WHERE substr(b.batch_key, 1, ?1) = ?2",
+        )?;
+        let mut query = stmt.query(params![prefix_len, AUTO_PREFIX])?;
+        while let Some(row) = query.next()? {
+            let deals: i64 = row.get(4)?;
+            if deals > max_deals {
+                targets.push((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, deals));
+            }
+        }
+    }
+
+    for (batch_id, day, batch_key, list_key, deals) in targets {
+        tx.execute(
+            "DELETE FROM ops_list_batch_deals WHERE batch_id = ?1",
+            params![batch_id],
+        )?;
+        tx.execute(
+            "DELETE FROM ops_list_batches WHERE batch_id = ?1",
+            params![batch_id],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO ops_list_batch_skips
+               (day, member_id, list_key, deals, reason, detected_at)
+             VALUES (?1, ?2, ?3, ?4, 'too_many', ?5)",
+            params![
+                day,
+                member_of_batch_key(&batch_key),
+                list_key,
+                deals,
+                detected_at
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 /// 付け替えを (業務日, 人, リスト) でまとめる。

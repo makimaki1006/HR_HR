@@ -1175,14 +1175,15 @@ fn cli_cs_stepsとcs_step_set() {
     let (code, _, _) = run_cli(&["cs-steps", "--db", db, "--as-of", "2027-1-21"], now);
     assert_eq!(code, 1);
 
-    // 必須の項目が足りない・知らないオプションがあるときは終了コード 1。
+    // 必須の項目が足りない・知らないオプションがあるときは終了コード 2
+    // （引数を読む段階で止まる。2026-12-19 RL18 で揃えた）。
     let (code, _, _) = run_cli(&["cs-steps", "--db", db], now);
-    assert_eq!(code, 1);
+    assert_eq!(code, 2);
     let (code, _, _) = run_cli(
         &["cs-steps", "--db", db, "--as-of", "2027-01-21", "--xyz"],
         now,
     );
-    assert_eq!(code, 1);
+    assert_eq!(code, 2);
     let (code, _, _) = run_cli(
         &[
             "cs-step-set",
@@ -1195,7 +1196,7 @@ fn cli_cs_stepsとcs_step_set() {
         ],
         now,
     );
-    assert_eq!(code, 1);
+    assert_eq!(code, 2);
 }
 
 #[test]

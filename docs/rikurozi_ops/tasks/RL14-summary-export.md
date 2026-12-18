@@ -27,7 +27,7 @@
 `pub fn export_summary(conn: &Connection, month: &str, as_of: &str, out_dir: &Path) -> anyhow::Result<SummaryExport>`
 
 - `month` は `YYYY-MM`、`as_of` は `YYYY-MM-DD` で、`as_of` が `month` の中でなければエラー。`as_of` が `ops_calendar_days` に無ければエラー「暦に {as_of} がありません」。`out_dir` は無いか空のディレクトリ（ファイルがあればエラーで、何も書かない）。DB には書かない。
-- 3 つのファイルを書く（UTF-8・見出しあり・カンマ区切り。表計算で文字化けしないよう、先頭に BOM を付ける）。途中でエラーになったら、書きかけのファイルを消す。
+- 5 つのファイルを書く（UTF-8・見出しあり・カンマ区切り。表計算で文字化けしないよう、先頭に BOM を付ける）。途中でエラーになったら、書きかけのファイルを消す。
 
 ### 1. `progress.csv`（月の予実）
 
@@ -60,9 +60,24 @@
 - 対象: RL05 の `assignment_status(conn, as_of)` の行のうち、`received_date` が `month` の中のもの。
 - `assigned`・`unmapped`・`unassigned`: `state` ごとの数。`first_assigned`: `days_to_first_assign` が NULL でない行の数。`avg_days_to_first_assign`: その平均（小数 1 桁に四捨五入、`first_assigned` が 0 なら空）。
 
+### 4. `metrics.csv`（指標ごとの数え方。2026-12-19 RL18 で追加）
+
+見出し `metric,label,source,fallback_source,note`。9 指標を RL02 の `report.rs` の `METRICS` の順に 1 行ずつ。
+
+- `source` と `note`: `ops_metric_definitions` の `month` に有効な版の値（`note` が NULL なら空）。
+- `fallback_source`: `calls` の行だけ設定 `metrics.calls_fallback_source` の値、ほかは空。
+
+### 5. `calls_source.csv`（発信数の元の内訳。2026-12-19 RL18 で追加）
+
+見出し `scope_type,scope_id,calls,calls_from_zoom,calls_from_fallback`。
+
+- 行: `month` の 1 日から `as_of` までの `ops_v_member_daily_calls_source` を合計したもの。`calls_from_zoom` = `calls_source = 'zoom'` の行の `calls`、`calls_from_fallback` = `'fallback'` の行の `calls`、`calls` = その和。
+- `scope_type` は `member`・`unit`・`department`。unit はその日の所属（`ops_v_member_daily_metrics` の `unit_id` と同じ決め方）、department は RL02 の `ops_v_department_monthly_progress` と同じ決め方（unit の `department`、所属が無ければメンバーの `department`）。所属の無い人は member と department の行だけに入る。
+- 並びは `progress.csv` と同じ（`scope_type` → `scope_id`）。
+
 ### CLI
 
-`export-summary [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR`。出力は `progress_rows=N batches=N cs_received=N`。エラーは終了コード 1。`USAGE` に 1 行足す。
+`export-summary [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR`。出力は `progress_rows=N batches=N cs_received=N`。引数の不足・知らない引数は終了コード 2、日付の形とデータの誤りは終了コード 1（2026-12-19 RL18 で揃えた）。`USAGE` に 1 行足す。
 
 ## テスト（`tests_rl14.rs`）
 
@@ -90,7 +105,7 @@
 8. どの行も、`deals_*` が `consumption` の `total` の行と同じ、`appointments`・`meetings_held`・`won` がテストの中で `ops_v_batch_outcomes` を SQL で数えた値と同じ。
 9. `distributed_on` が `as_of` より後の回は行に無い。
 
-**CLI**: A の DB で `export-summary --month 2027-01 --as-of 2027-01-14 --out-dir <一時ディレクトリ>` → 終了コード 0、出力の `cs_received=4`。`--month` が無いと終了コード 1。
+**CLI**: A の DB で `export-summary --month 2027-01 --as-of 2027-01-14 --out-dir <一時ディレクトリ>` → 終了コード 0、出力の `cs_received=4`。`--month` が無いと終了コード 2（2026-12-19 RL18 で揃えた）。
 
 ## 受け入れ条件
 
