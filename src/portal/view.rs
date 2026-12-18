@@ -436,6 +436,7 @@ async fn rows(
         if stale {
             detail.push_str("。シートを確かめられず、前に読んだ内容");
         }
+        p.auth.store().record_view(&a.id, &a.customer_id, now());
         portal_log_sheet(&p, &a, &s, "view", &detail);
     }
     tracing::info!(
