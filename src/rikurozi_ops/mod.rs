@@ -22,6 +22,8 @@ pub mod zoom_export;
 #[cfg(test)]
 mod tests_rl01;
 #[cfg(test)]
+mod tests_rl02;
+#[cfg(test)]
 mod tests_rl03;
 #[cfg(test)]
 mod tests_rl04;
