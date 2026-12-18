@@ -13,9 +13,15 @@
 
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::time;
+
+/// 設定 `funnel.bulk_contact_min_per_minute` のキー（RL18）。
+const KEY_BULK_CONTACT: &str = "funnel.bulk_contact_min_per_minute";
+
+/// 一斉の更新とみなす 1 分の記録数（`YYYY-MM-DDTHH:MM` の先頭 16 文字）。
+const BULK_MINUTE_LEN: usize = 16;
 
 /// 出来事の種類（`ops_funnel_events.event_type` の CHECK と同じ。名前の順）。
 const EVENT_TYPES: [&str; 7] = [
@@ -100,6 +106,9 @@ struct Candidate {
 /// - `ops_stage_event_map` にその版の行が 1 つも無ければエラーで、何も消さない。
 /// - 同じ版の `derive:v{rule_version}:` で始まる出来事を全部消してから作り直す。
 ///   ほかのキーの出来事（手で入れたもの・ほかの版）には触らない。
+/// - 接触の項目（`bpo_51`）が同じ 1 分に設定の件数以上まとめて `true` になった記録からは
+///   接触を作らない（RL18。設定 `funnel.bulk_contact_min_per_minute`）。設定の行が無い・
+///   0 以上の整数でないときはエラーで、何も変えない。ステージから作る接触は外さない。
 pub fn derive_funnel_events(conn: &mut Connection, rule_version: i64) -> Result<DeriveSummary> {
     let tx = conn.transaction()?;
 
@@ -109,7 +118,16 @@ pub fn derive_funnel_events(conn: &mut Connection, rule_version: i64) -> Result<
         bail!("決まりの表に版 {rule_version} の行がありません");
     }
 
-    let events = choose_events(collect_candidates(&tx, &rules, rule_version)?);
+    // 設定は、候補を集める前に読む（壊れていれば何も変えない）。
+    let bulk_min = bulk_contact_min_per_minute_setting(&tx)?;
+    let bulk_minutes = load_bulk_minutes(&tx, bulk_min)?;
+
+    let events = choose_events(collect_candidates(
+        &tx,
+        &rules,
+        rule_version,
+        &bulk_minutes,
+    )?);
 
     let prefix = format!("derive:v{rule_version}:");
     tx.prepare_cached(
@@ -181,6 +199,33 @@ pub fn rule_version_setting(conn: &Connection) -> Result<i64> {
 /// `funnel.rule_version` の形（1 以上の整数。先頭 0 なし）か。ビュー（SQL）の条件と同じ。
 fn is_rule_version(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) && !value.starts_with('0')
+}
+
+/// 設定 `funnel.bulk_contact_min_per_minute`（0 以上の整数）。無い・形が違うときはエラー。
+///
+/// 値はエラー文に出さない（設定のキーと理由だけ）。`0` は「外さない」。
+pub fn bulk_contact_min_per_minute_setting(conn: &Connection) -> Result<i64> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM ops_settings WHERE key = ?1",
+            params![KEY_BULK_CONTACT],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match value.as_deref().and_then(parse_zero_or_more_integer) {
+        Some(min) => Ok(min),
+        None => bail!(
+            "設定 {KEY_BULK_CONTACT} が無い、または形が違います（0 以上の整数で指定してください）"
+        ),
+    }
+}
+
+/// 0 以上の整数（数字だけ。`+5` や `-0` は受け付けない）か。
+fn parse_zero_or_more_integer(value: &str) -> Option<i64> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -386,19 +431,56 @@ fn load_stage_history(tx: &Transaction, deal_id: i64) -> Result<Vec<StageRecord>
 }
 
 /// 項目の履歴 `bpo_51` が `true` になった記録の時刻（設計 §6.2）。
-fn load_contact_marks(tx: &Transaction, deal_id: i64) -> Result<Vec<String>> {
+///
+/// `bulk_minutes` にある 1 分（`changed_at` の先頭 16 文字）の記録は除く（RL18: 一斉の更新）。
+fn load_contact_marks(
+    tx: &Transaction,
+    deal_id: i64,
+    bulk_minutes: &HashSet<String>,
+) -> Result<Vec<String>> {
     let mut stmt = tx.prepare_cached(
         "SELECT changed_at
            FROM ops_deal_property_history
           WHERE deal_id = ?1 AND name = 'bpo_51' AND value = 'true'
           ORDER BY changed_at",
     )?;
-    let rows = stmt.query_map(params![deal_id], |row| row.get(0))?;
+    let rows = stmt.query_map(params![deal_id], |row| row.get::<_, String>(0))?;
     let mut marks = Vec::new();
-    for row in rows {
-        marks.push(row?);
+    for changed_at in rows {
+        let changed_at = changed_at?;
+        if bulk_minutes.contains(&minute_of(&changed_at)) {
+            continue;
+        }
+        marks.push(changed_at);
     }
     Ok(marks)
+}
+
+/// 時刻の 1 分（`YYYY-MM-DDTHH:MM`）。SQL の `substr(changed_at, 1, 16)` と同じ（文字数で数える）。
+fn minute_of(changed_at: &str) -> String {
+    changed_at.chars().take(BULK_MINUTE_LEN).collect()
+}
+
+/// 一斉の更新とみなす 1 分の集まり（`bpo_51` が `true` になった記録が 1 分に `min` 件以上）。
+///
+/// `min` が 0 以下なら何も外さない。1 回の SQL で読む。
+fn load_bulk_minutes(tx: &Transaction, min: i64) -> Result<HashSet<String>> {
+    if min <= 0 {
+        return Ok(HashSet::new());
+    }
+    let mut stmt = tx.prepare_cached(
+        "SELECT substr(changed_at, 1, 16)
+           FROM ops_deal_property_history
+          WHERE name = 'bpo_51' AND value = 'true'
+          GROUP BY substr(changed_at, 1, 16)
+         HAVING COUNT(*) >= ?1",
+    )?;
+    let rows = stmt.query_map(params![min], |row| row.get::<_, String>(0))?;
+    let mut minutes = HashSet::new();
+    for minute in rows {
+        minutes.insert(minute?);
+    }
+    Ok(minutes)
 }
 
 /// 出来事の候補を集める（まだ DB には書かない）。
@@ -406,6 +488,7 @@ fn collect_candidates(
     tx: &Transaction,
     rules: &[Rule],
     rule_version: i64,
+    bulk_minutes: &HashSet<String>,
 ) -> Result<Vec<Candidate>> {
     let mut candidates = Vec::new();
     for (deal_id, hubspot_deal_id) in load_deals(tx)? {
@@ -445,7 +528,8 @@ fn collect_candidates(
 
         // 接触はステージのほかに、項目の履歴 `bpo_51` が `true` になった記録からも作る。
         // ステージからの接触と同じ取引・同じ日なら作らない（`choose_events` がステージの候補を残す）。
-        for changed_at in load_contact_marks(tx, deal_id)? {
+        // 一斉の更新（同じ 1 分に設定の件数以上の記録）は除く。
+        for changed_at in load_contact_marks(tx, deal_id, bulk_minutes)? {
             let occurred_date = time::jst_date(&changed_at)?;
             candidates.push(Candidate {
                 source_event_key: source_event_key(
