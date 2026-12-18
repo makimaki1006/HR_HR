@@ -681,13 +681,15 @@ fn load_unmapped_ids(conn: &Connection, from: &str, to: &str) -> Result<Vec<Unma
 
     // 期間の中の外向きの発信のうち、担当が分からないもの。
     // external_id は取り込み元の行（raw_id）の `$.data.user_id`（Zoom）・`$.data.owner_id`（HubSpot）。
+    // 値が空文字のものも「値が無い」として NULL にまとめる（CSV では同じ空の欄で、
+    // 同じ行が 2 つに分かれて見えるため）。
     {
         let mut stmt = conn
             .prepare(
                 "SELECT CASE WHEN a.source = 'zoom_phone' THEN 'zoom_phone_user' ELSE 'hubspot_owner' END,
-                        CAST(CASE WHEN a.source = 'zoom_phone'
-                                  THEN json_extract(r.payload_json, '$.data.user_id')
-                                  ELSE json_extract(r.payload_json, '$.data.owner_id') END AS TEXT)
+                        NULLIF(CAST(CASE WHEN a.source = 'zoom_phone'
+                                         THEN json_extract(r.payload_json, '$.data.user_id')
+                                         ELSE json_extract(r.payload_json, '$.data.owner_id') END AS TEXT), '')
                    FROM ops_activities a
                    LEFT JOIN ops_raw_records r ON r.raw_id = a.raw_id
                   WHERE a.activity_type = 'call'

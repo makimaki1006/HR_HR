@@ -337,6 +337,49 @@ fn dbを変えない() {
     assert_eq!(before, after);
 }
 
+/// レビュー指摘: 取り込み元の ID が空文字のときも、値が無いものと同じ 1 行にまとめる。
+#[test]
+fn 取り込み元のidが空文字でも1行にまとめる() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = prepared_db(&dir);
+    let out_dir = dir.path().join("check");
+
+    let conn = db::open(&db_path).unwrap();
+    // 取り込み元の行の `data.user_id` が空文字の、担当が分からない発信を 1 件足す
+    // （サンプルの 1 件は取り込み元の行が無く、`external_id` が空）。
+    conn.execute(
+        "INSERT INTO ops_raw_records
+           (source, object_type, external_id, payload_json, source_updated_at, fetched_at, status, error_code)
+         VALUES ('zoom_phone', 'call_log', 'rl13-empty-user',
+                 '{\"source\":\"zoom_phone\",\"object_type\":\"call_log\",\"external_id\":\"rl13-empty-user\",\"data\":{\"user_id\":\"\"}}',
+                 NULL, ?1, 'applied', NULL)",
+        rusqlite::params![NOW],
+    )
+    .unwrap();
+    let raw_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO ops_activities
+           (source, source_activity_id, activity_type, member_id, occurred_at, occurred_date,
+            direction, call_result, raw_id)
+         VALUES ('zoom_phone', 'rl13-zc-empty', 'call', NULL, '2027-01-13T05:00:00Z', '2027-01-13',
+                 'outbound', 'no_answer', ?1)",
+        rusqlite::params![raw_id],
+    )
+    .unwrap();
+
+    let summary = check::run_check(&conn, &options(Some(stages_fixture())), &out_dir).unwrap();
+
+    assert_eq!(
+        read(&out_dir.join("unmapped_ids.csv")),
+        EXPECTED_UNMAPPED_IDS.replace(
+            "zoom_phone_user,,activity,1,0",
+            "zoom_phone_user,,activity,2,0"
+        )
+    );
+    assert_eq!(summary.unmapped_ids, 2);
+    assert_eq!(summary.zoom_calls_unmapped, 2);
+}
+
 /// CLI: 出力の 4 行目が `zoom_calls=34`・終了コード 0。`--from` が無いと終了コード 1。
 #[test]
 fn cli_ops_check() {

@@ -1181,6 +1181,8 @@ fn cs_step_set(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Wr
 /// 取り込んだデータを点検して、欠けと食い違いの件数と一覧を `DIR` に書く。
 ///
 /// - DB は読み取り専用で開き、マイグレーションも当てない（DB には何も書かない）。
+///   なので、点検より前に `init-db`・`ingest`・`org-import` などを流して DB を最新にしておく
+///   （RL10 の `ops_identity_exclusions` が無い DB ではエラーになる）。
 /// - 出力は `summary.csv` の中身（`item=value` を 1 行ずつ）。
 /// - エラー（引数の誤りを含む）は終了コード 1。
 fn ops_check(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
