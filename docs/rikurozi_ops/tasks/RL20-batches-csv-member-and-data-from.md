@@ -64,7 +64,7 @@
 |---|---|---|
 | `list_batch.export_from` | （空） | [仮] batches.csv に出す回の配った日の下限（YYYY-MM-DD）。空なら外さない。受け渡しの期間の始まりを入れると、架電のデータが無い時期に配った回を外せる。外すかはオーナーに確認中（2026-12-19 設計役の案） |
 
-- `export_summary` は `batches.csv` を書く前にこの行を読む。値が空なら今と同じ。`YYYY-MM-DD` なら、RL14 §2・RL17 の行の決まりに加えて `distributed_on >= 値` の回だけを書く。
+- `export_summary` は、どのファイルも書く前の読む段（`read_batches` など）でこの行を読む（`progress.csv` を書いたあとに設定の誤りで止まる作りにしない）。値が空なら今と同じ。`YYYY-MM-DD` なら、RL14 §2・RL17 の行の決まりに加えて `distributed_on >= 値` の回だけを書く。
 - 行が無い・値が空でも `YYYY-MM-DD` でもないときは、「設定 list_batch.export_from が無い、または形が違います（空か YYYY-MM-DD で指定してください）」で止め、何も書かない（`list_batch.outcome_days` と同じ扱い。CLI の終了コードは 1）。
 - 値が `as_of` より後でもエラーにしない（行が 0 になるだけ）。
 - `progress.csv`・`cs.csv`・`metrics.csv`・`calls_source.csv` には効かない。CLI の出力 `batches=N` は外したあとの行の数。
