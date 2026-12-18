@@ -350,11 +350,13 @@ fn schema_has_all_tables_and_views() {
             "{name} がテーブルになっている"
         );
     }
-    let settings = rows(&conn, "SELECT key, value FROM ops_settings");
-    assert_eq!(
-        settings,
-        vec![vec!["funnel.rule_version".to_string(), "1".to_string()]]
+    // ops_settings は、funnel.rule_version の行がちょうど 1 つあり、値が 1 であることだけを確かめる
+    // （後のタスクがほかの設定行を足しても落ちないように、行数全体では比べない）
+    let settings = rows(
+        &conn,
+        "SELECT value FROM ops_settings WHERE key = 'funnel.rule_version'",
     );
+    assert_eq!(settings, vec![vec!["1".to_string()]]);
 }
 
 #[test]
@@ -953,7 +955,8 @@ fn cli_init_db_is_idempotent() {
 
     let (code, out, _) = run_cli(&["init-db", "--db", path_str], NOW);
     assert_eq!(code, 0);
-    assert_eq!(out, "0001_init\n");
+    // 後のタスクがマイグレーションを足しても落ちないよう、1 回目は先頭の行だけを確かめる
+    assert_eq!(out.lines().next(), Some("0001_init"), "1 回目の出力: {out}");
 
     let (code, out, _) = run_cli(&["init-db", "--db", path_str], NOW);
     assert_eq!(code, 0);
@@ -1065,6 +1068,7 @@ fn broken_rule_version_is_detected() {
     assert_eq!(out, "2\n");
 
     // 設定を消すと、ビューを読んだ時点でエラー（0 行を黙って返さない）。CLI も終了 1。
+    // ほかの設定行は消さない（後のタスクが足した行があっても落ちないように、対象の行だけ）。
     let conn = db::open(&path).unwrap();
     conn.execute(
         "DELETE FROM ops_settings WHERE key = 'funnel.rule_version'",
@@ -1079,10 +1083,11 @@ fn broken_rule_version_is_detected() {
     );
     assert!(select_fails(&conn, "SELECT * FROM ops_v_unit_daily_metrics").is_some());
     // 設定を直接読む SQL は通る（原因を調べられる）
-    assert_eq!(
-        rows(&conn, "SELECT key FROM ops_settings"),
-        Vec::<Vec<String>>::new()
-    );
+    assert!(rows(
+        &conn,
+        "SELECT key FROM ops_settings WHERE key = 'funnel.rule_version'"
+    )
+    .is_empty());
     drop(conn);
 
     let (code, out, err) = run_cli(&["query", "--db", path_str, sql], NOW);
@@ -1090,7 +1095,12 @@ fn broken_rule_version_is_detected() {
     assert!(out.is_empty(), "数字を返してはいけない: {out}");
     assert!(err.contains("funnel.rule_version"), "{err}");
     let (code, out, _) = run_cli(
-        &["query", "--db", path_str, "SELECT key FROM ops_settings"],
+        &[
+            "query",
+            "--db",
+            path_str,
+            "SELECT key FROM ops_settings WHERE key = 'funnel.rule_version'",
+        ],
         NOW,
     );
     assert_eq!(code, 0, "設定を調べる SQL は通るはず");
