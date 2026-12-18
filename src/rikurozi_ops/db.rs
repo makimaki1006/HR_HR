@@ -15,6 +15,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0004_funnel_rules",
         include_str!("migrations/0004_funnel_rules.sql"),
     ),
+    (
+        "0008_list_batch_detection",
+        include_str!("migrations/0008_list_batch_detection.sql"),
+    ),
 ];
 
 /// 架空のサンプル（`src/rikurozi_ops/fixtures/sample.sql`）。
