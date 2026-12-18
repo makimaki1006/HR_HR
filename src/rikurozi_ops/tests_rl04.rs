@@ -6,8 +6,10 @@
 //! サンプルの値はすべて架空（仕様書の `fixtures/ingest/rl04.jsonl`）。
 
 use super::{call_match, cli, db, derive, ingest, time};
+use chrono::{DateTime, Utc};
 use rusqlite::types::Value;
 use rusqlite::{params, Connection};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const NOW: &str = "2027-01-13T03:00:00Z";
@@ -549,6 +551,44 @@ fn 版が無ければエラーで何も消さない() {
 }
 
 #[test]
+fn 作った出来事が無い種類も0件で出力する() {
+    // RL01 のサンプルだけ（ステージの記録も bpo_51 の履歴も無い）ので、出来事は 1 件もできない。
+    let dir = tempfile::tempdir().unwrap();
+    let path = sample_db(&dir);
+
+    {
+        let mut conn = db::open(&path).unwrap();
+        let summary = derive::derive_funnel_events(&mut conn, 1).unwrap();
+        assert_eq!(summary.created, 0);
+        // 7 種類すべてが 0 件で入る（作らなかった種類も出力する）。
+        assert_eq!(
+            summary
+                .by_event_type
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>(),
+            vec![
+                "appointment=0",
+                "appointment_cancelled=0",
+                "contact=0",
+                "lost=0",
+                "meeting_held=0",
+                "won=0",
+                "yomi=0",
+            ]
+        );
+    }
+
+    let db_arg = path.to_string_lossy().to_string();
+    let (code, out, err) = run_cli(&["derive-events", "--db", &db_arg], NOW);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out,
+        "appointment=0\nappointment_cancelled=0\ncontact=0\nlost=0\nmeeting_held=0\nwon=0\nyomi=0\n"
+    );
+}
+
+#[test]
 fn 別の版で作っても二重に数えない() {
     let dir = tempfile::tempdir().unwrap();
     let path = derived_db(&dir);
@@ -1046,4 +1086,197 @@ fn 時刻の形が違えば照合しない() {
     let error = call_match::match_calls(&mut conn, "2027-01-13 03:00:00").unwrap_err();
     assert!(format!("{error:#}").contains("時刻の形が違います"));
     assert_eq!(matched_pairs(&conn), Vec::new());
+}
+
+// ---------------------------------------------------------------------
+// 候補の組を絞っても結果が変わらないこと
+// ---------------------------------------------------------------------
+
+/// 照合の対象の通話（答え合わせ用）。
+struct RefCall {
+    activity_id: i64,
+    external_id: String,
+    member_id: String,
+    tail: String,
+    at: DateTime<Utc>,
+    deal_id: Option<i64>,
+}
+
+fn ref_calls(conn: &Connection, source: &str) -> Vec<RefCall> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT activity_id, source_activity_id, member_id, counterpart_tail, occurred_at, deal_id
+               FROM ops_activities
+              WHERE source = ?1 AND activity_type = 'call' AND direction = 'outbound'
+                AND member_id IS NOT NULL AND counterpart_tail IS NOT NULL
+              ORDER BY activity_id",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map(params![source], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+            ))
+        })
+        .unwrap();
+    let mut calls = Vec::new();
+    for row in rows {
+        let (activity_id, external_id, member_id, tail, occurred_at, deal_id) = row.unwrap();
+        calls.push(RefCall {
+            activity_id,
+            external_id,
+            member_id,
+            tail,
+            at: time::parse_utc(&occurred_at).unwrap(),
+            deal_id,
+        });
+    }
+    calls
+}
+
+/// 候補の組を **総当たり** で作って、仕様書の決め方で対応させた結果。
+/// `match_calls`（候補の組を絞る実装）の答え合わせ用。
+fn reference_result(conn: &Connection) -> (Vec<(String, String)>, usize) {
+    let zoom = ref_calls(conn, "zoom_phone");
+    let hubspot = ref_calls(conn, "hubspot");
+
+    // (差の秒数, Zoom 側の activity_id, HubSpot 側の activity_id, HubSpot 側の deal_id)
+    let mut pairs: Vec<(i64, i64, i64, Option<i64>)> = Vec::new();
+    for z in &zoom {
+        for h in &hubspot {
+            if z.member_id != h.member_id || z.tail != h.tail {
+                continue;
+            }
+            let diff = (z.at - h.at).num_seconds().abs();
+            if diff <= 180 {
+                pairs.push((diff, z.activity_id, h.activity_id, h.deal_id));
+            }
+        }
+    }
+    pairs.sort_by_key(|pair| (pair.0, pair.1, pair.2));
+
+    let mut used_zoom: HashSet<i64> = HashSet::new();
+    let mut used_hubspot: HashSet<i64> = HashSet::new();
+    let mut matched: Vec<(i64, i64)> = Vec::new();
+    let mut ambiguous = 0usize;
+    for (diff, z, h, deal) in &pairs {
+        if used_zoom.contains(z) || used_hubspot.contains(h) {
+            continue;
+        }
+        let conflict = pairs.iter().any(|other| {
+            other.1 == *z
+                && other.0 == *diff
+                && other.2 != *h
+                && !used_hubspot.contains(&other.2)
+                && other.3 != *deal
+        });
+        used_zoom.insert(*z);
+        if conflict {
+            ambiguous += 1;
+            continue;
+        }
+        used_hubspot.insert(*h);
+        matched.push((*z, *h));
+    }
+
+    let names: HashMap<i64, String> = zoom
+        .iter()
+        .chain(hubspot.iter())
+        .map(|call| (call.activity_id, call.external_id.clone()))
+        .collect();
+    let mut result: Vec<(String, String)> = matched
+        .into_iter()
+        .map(|(z, h)| (names[&z].clone(), names[&h].clone()))
+        .collect();
+    result.sort();
+    (result, ambiguous)
+}
+
+#[test]
+fn 候補の組を絞っても総当たりと同じ結果になる() {
+    let mut conn = memory_db();
+
+    // 5 人 × 4 番号 × 12 時刻。HubSpot に記録されない架電（照合できないまま溜まるもの）も混ぜる。
+    let members = ["m-001", "m-002", "m-003", "m-004", "m-005"];
+    let tails = ["000000001", "000000002", "000000003", "000000004"];
+    for member in members {
+        for tail in tails {
+            for hour in 1..=12 {
+                let deal = match hour % 3 {
+                    0 => Some(1),
+                    1 => Some(2),
+                    _ => None,
+                };
+                // 対応の組（差 30 秒）と、窓の端（差 180 秒）。
+                insert_call(
+                    &conn,
+                    "hubspot",
+                    &format!("h-{member}-{tail}-{hour}"),
+                    member,
+                    tail,
+                    &format!("2027-01-13T{hour:02}:00:00Z"),
+                    deal,
+                );
+                insert_call(
+                    &conn,
+                    "zoom_phone",
+                    &format!("z-{member}-{tail}-{hour}"),
+                    member,
+                    tail,
+                    &format!("2027-01-13T{hour:02}:00:30Z"),
+                    None,
+                );
+                insert_call(
+                    &conn,
+                    "zoom_phone",
+                    &format!("z2-{member}-{tail}-{hour}"),
+                    member,
+                    tail,
+                    &format!("2027-01-13T{hour:02}:03:00Z"),
+                    None,
+                );
+                // 4 時間に 1 度は、同じ差（30 秒）で取引が違う候補を足す（決めきれない組）。
+                if hour % 4 == 0 {
+                    insert_call(
+                        &conn,
+                        "hubspot",
+                        &format!("h2-{member}-{tail}-{hour}"),
+                        member,
+                        tail,
+                        &format!("2027-01-13T{hour:02}:01:00Z"),
+                        Some(3),
+                    );
+                }
+                // 照合できない架電（相手番号が同じでも窓の外）。
+                insert_call(
+                    &conn,
+                    "zoom_phone",
+                    &format!("zu-{member}-{tail}-{hour}"),
+                    member,
+                    tail,
+                    &format!("2027-01-13T{hour:02}:30:00Z"),
+                    None,
+                );
+            }
+        }
+    }
+
+    let (expected, expected_ambiguous) = reference_result(&conn);
+    // 答え合わせになる組が実際にあること。
+    assert!(
+        expected.len() > 100,
+        "対応した組が少なすぎます: {}",
+        expected.len()
+    );
+    assert!(expected_ambiguous > 0, "決めきれない組がありません");
+
+    let summary = call_match::match_calls(&mut conn, NOW).unwrap();
+    assert_eq!(summary.matched as usize, expected.len());
+    assert_eq!(summary.ambiguous as usize, expected_ambiguous);
+    assert_eq!(matched_pairs(&conn), expected);
 }
