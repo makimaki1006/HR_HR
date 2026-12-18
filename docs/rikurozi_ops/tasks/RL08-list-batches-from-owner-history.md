@@ -41,20 +41,21 @@ RL02 のリストの消化・回の結果は、この回を使って数える。
    - その日より前の最後の行が無い、または前の行と `member_id`・`external_owner_id` の組が違う。
 2. **リストを決める**（付け替えの時刻の時点で）:
    - パイプライン: その時刻以前で最新の `ops_deal_stage_history` の `pipeline`。無ければ `ops_deals.pipeline`。`list_batch.pipelines` に無ければ、この付け替えは回に入れない。
-   - 取り込み名: `ops_deal_properties` の `hs_object_source` が `IMPORT` で `hs_object_source_detail_1` に値があれば、末尾の分割の印（` (数字-数字)`。前の空白も含めて）を外したもの。リストの出どころは (`hubspot_import`, 取り込み名)。
+   - 取り込み名: `ops_deal_properties` の `hs_object_source` が `IMPORT` で `hs_object_source_detail_1` に値があれば、末尾の分割の印（`(数字-数字)` と、その前の空白の並び。空白は 0 個でも 2 個以上でもよい）を外したもの。リストの出どころは (`hubspot_import`, 取り込み名)。
    - 取り込み名が無ければ (`hubspot_pipeline`, パイプライン)。
-   - その出どころが `ops_list_sources` にあればそのリスト。無ければ、下の 3 で回を作るときにリスト（`list_key` は `{source}:{key}`、`name` は key、`segment` は NULL）と出どころの行を作る（件数が足りないまとまりのためには作らない）。
-3. **まとめる**: (業務日, member_id, リストの出どころ) でまとめ、取引の数が `list_batch.min_deals` 以上なら 1 回にする。
+   - リストは次の順で決める。(a) その出どころが `ops_list_sources` にあれば、その行の `list_id`。(b) 無ければ、`list_key` が `{source}:{key}` のリストが `ops_lists` にあればその `list_id`。(c) どちらも無ければ「まだ無いリスト `{source}:{key}`」。
+   - (b)・(c) のリストに回を作るときだけ、出どころの行を作る（(c) はリストの行も。`list_key` は `{source}:{key}`、`name` は key、`segment` は NULL）。件数が足りないまとまりのためには作らない。
+3. **まとめる**: (業務日, member_id, **リスト**) でまとめ、取引の数が `list_batch.min_deals` 以上なら 1 回にする。リストは 2 で決めたもの（(a)・(b) は `list_id`、(c) は `{source}:{key}`）。出どころではまとめない。1 つのリストに出どころが 2 つ以上あっても（取り込みを分けた名前を 1 つのリストにまとめる運用など）、同じ日・同じ人へ付け替えた取引は 1 つのまとまりになる（設計 §6.7「業務日 × 人 × リスト」）。
    - `batch_key` は `owner:{業務日}:{member_id}`、`distributed_on` は業務日、`closes_on` は下の 4。
    - `ops_list_batch_deals` に取引を入れる（`member_id` は付け替えた先の人）。
    - 同じ (list_id, batch_key) が既にあれば、その回も中身も変えない（何度流しても同じ）。
-   - 足りないまとまりは回にせず、`skipped_groups` に数える。
-4. **締め日**: 自動で作った回（`batch_key` が `owner:` で始まる）を、リスト × 人ごとに `distributed_on` の順に並べ、次の回の `distributed_on` を前の回の `closes_on` にする（最後の回は NULL）。毎回計算し直して書く。手で入れた回（`owner:` で始まらない）は変えない。
-- 全部を 1 トランザクションで行う。`list_batch.min_deals` が 1 以上の整数でない・`list_batch.pipelines` が無いときはエラーで何も変えない。
+   - 足りないまとまりは回にせず、`skipped_groups` に数える（数えるのはリスト単位のまとまり）。
+4. **締め日**: 自動で作った回（`batch_key` が `owner:` で始まる）を、リスト × 人ごとに `distributed_on` の順に並べ、次の回の `distributed_on` を前の回の `closes_on` にする（最後の回は NULL）。毎回計算し直し、値が変わる行だけ書く。手で入れた回（`owner:` で始まらない）は変えない。
+- 全部を 1 トランザクションで行う。`list_batch.min_deals` が 1 以上の整数でない・`list_batch.pipelines` が無い・空（空白とカンマだけを含む）ときはエラーで何も変えない。
 
 ### 3. CLI
 
-- `detect-batches [--db PATH]`: `created=N skipped_groups=N`。
+- `detect-batches [--db PATH]`: ほかの書き込むサブコマンドと同じく、開いたあと `migrate` を当ててから流す。出力は `created=N skipped_groups=N`。
 
 ## サンプル `fixtures/ingest/rl08.jsonl`（架空。RL03 の形）
 
@@ -89,7 +90,9 @@ RL01 の `load_sample` の上に、RL03 の `ingest_file` で流す前提。取�
 - 同じ日に m-003 → m-002 と替わった取引は、その日 m-002 への付け替えとして 1 回だけ数える。
 - 前の日と同じ人への行（担当が変わらない）は数えない。
 - 対応表に無い人（`member_id` NULL、`external_owner_id` だけ）への付け替えは数えない。
-- 分割の印の外し方: `架空 (1-10)` → `架空`、`架空(1-10)` → `架空`、`架空 (a-b)` → そのまま、`架空 (10)` → そのまま。
+- 分割の印の外し方: `架空 (1-10)` → `架空`、`架空(1-10)` → `架空`、`架空  (1-10)`（空白 2 つ）→ `架空`、`架空 (a-b)` → そのまま、`架空 (10)` → そのまま。
+- 出どころが 2 つあるリスト: リスト `L-two` に出どころ (`hubspot_import`, `架空_A`) と (`hubspot_import`, `架空_B`) を付け、同じ業務日に m-003 へ付け替えた取引 10 件（取り込み名 `架空_A (1-5)` が 5 件、`架空_B (1-5)` が 5 件、パイプライン `default`）を入れて、`list_batch.min_deals` 10 で流すと created 1・skipped_groups 0。`L-two` の回 `owner:{その日}:m-003` に 10 件。新しいリストは作らない。
+- 出どころが無く `list_key` が同じリストがあるとき: リスト `hubspot_pipeline:default` を出どころ無しで入れておくと、そのリストに回を作り、出どころ (`hubspot_pipeline`, `default`) の行を足す（新しいリストは作らない）。
 
 ## 受け入れ条件
 
