@@ -35,7 +35,7 @@ const KEY_PATTERN_VERSION: &str = "cs_pattern.rule_version";
 const KEY_PATTERN_DEFAULT: &str = "cs_pattern.default";
 const KEY_MAX_CANDIDATES: &str = "cs_assign.max_candidates";
 const KEY_LOAD_WEIGHT: &str = "cs_assign.load_weight";
-/// 得意で見る軸は、この前缀のキーで決まる（軸を足すときはキーを足すだけ）。
+/// 得意で見る軸は、この接頭辞で始まるキーで決まる（軸を足すときはキーを足すだけ）。
 const MATCH_WEIGHT_PREFIX: &str = "cs_assign.match_weight.";
 
 // ---------------------------------------------------------------------------
@@ -333,7 +333,9 @@ pub fn check_as_of(as_of: &str) -> Result<()> {
 /// - 点数 ＝ 一致の加点の合計 − `cs_assign.load_weight` × `open_load`。
 /// - 並び: 点数の高い順、同じなら負荷の少ない順、同じなら `member_id` の順。
 ///   上から `cs_assign.max_candidates` 人まで。
-/// - 同じ案件に前の候補があっても消さない。同じ `now` で 2 回流したら 2 回目は何もしない。
+/// - 同じ案件に前の候補があっても消さない（`generated_at` が違う行として足す）。
+/// - 同じ `now` で 2 回流したら、その回の候補は置き換える（案件ごとに、その `now` の行を
+///   入れ替える。順位が混ざらないように）。
 /// - 候補は提案だけで、HubSpot にも `ops_deal_roles` にも書かない。
 pub fn suggest_assignments(conn: &mut Connection, as_of: &str, now: &str) -> Result<usize> {
     time::parse_utc(now)?;
@@ -368,10 +370,19 @@ pub fn suggest_assignments(conn: &mut Connection, as_of: &str, now: &str) -> Res
             .collect();
         rank_candidates(&mut candidates);
 
+        // 同じ `now` の再実行では、その回の候補を置き換える（前の計算の行が残って順位が
+        // 混ざらないように）。`generated_at` が違う行は消さない。
+        tx.execute(
+            "DELETE FROM ops_cs_assignment_suggestions
+              WHERE engagement_id = ?1 AND generated_at = ?2",
+            params![row.engagement_id, now],
+        )?;
+
+        let mut written = 0usize;
         for (index, candidate) in candidates.iter().take(max_candidates as usize).enumerate() {
             let rank = index as i64 + 1;
             tx.execute(
-                "INSERT OR IGNORE INTO ops_cs_assignment_suggestions
+                "INSERT INTO ops_cs_assignment_suggestions
                    (engagement_id, generated_at, rank, member_id, score, open_load, reason_code, rule)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
@@ -385,9 +396,10 @@ pub fn suggest_assignments(conn: &mut Connection, as_of: &str, now: &str) -> Res
                     SUGGESTION_RULE
                 ],
             )?;
+            written += 1;
         }
 
-        if suggestions_exist(&tx, row.engagement_id, now)? {
+        if written > 0 {
             engagements += 1;
         }
     }
@@ -974,18 +986,6 @@ fn load_specialties(conn: &Connection) -> Result<HashMap<String, HashSet<(String
         out.entry(member_id).or_default().insert((axis, value));
     }
     Ok(out)
-}
-
-/// その案件に `generated_at` の候補が 1 行でもあるか。
-fn suggestions_exist(conn: &Connection, engagement_id: i64, generated_at: &str) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS (
-           SELECT 1 FROM ops_cs_assignment_suggestions
-            WHERE engagement_id = ?1 AND generated_at = ?2
-         )",
-        params![engagement_id, generated_at],
-        |row| row.get(0),
-    )?)
 }
 
 // ---------------------------------------------------------------------------

@@ -798,6 +798,73 @@ fn 候補は未割り振りの案件だけに出る() {
 }
 
 #[test]
+fn 同じnowで流し直すとその回の候補は置き換わる() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = specialty_db(&dir);
+    let mut conn = db::open(&path).unwrap();
+
+    // 候補の人数 1 で流す（r4-d-1 も r5-d-2 も 1 位は m-006）。
+    set_setting(&path, "cs_assign.max_candidates", "1");
+    assert_eq!(
+        cs::suggest_assignments(&mut conn, "2027-01-15", NOW_SUGGEST).unwrap(),
+        2
+    );
+    assert_eq!(
+        suggestion_rows(&path, NOW_SUGGEST),
+        to_strings(&[
+            vec!["r4-d-1", "1", "m-006", "1", "0", "match:region", "score:v1"],
+            vec!["r5-d-2", "1", "m-006", "0", "0", "match:none", "score:v1"],
+        ])
+    );
+
+    // 人数を 3 に戻して、同じ now で流し直す。前の計算の行は残らない（順位が混ざらない）。
+    set_setting(&path, "cs_assign.max_candidates", "3");
+    assert_eq!(
+        cs::suggest_assignments(&mut conn, "2027-01-15", NOW_SUGGEST).unwrap(),
+        2
+    );
+    assert_eq!(
+        suggestion_rows(&path, NOW_SUGGEST),
+        to_strings(&[
+            vec!["r4-d-1", "1", "m-006", "1", "0", "match:region", "score:v1"],
+            vec![
+                "r4-d-1",
+                "2",
+                "m-007",
+                "1",
+                "1",
+                "match:job_category",
+                "score:v1"
+            ],
+            vec!["r5-d-2", "1", "m-006", "0", "0", "match:none", "score:v1"],
+            vec!["r5-d-2", "2", "m-007", "-1", "1", "match:none", "score:v1"],
+        ])
+    );
+
+    // 別の now の候補は消さない。
+    set_setting(&path, "cs_assign.max_candidates", "1");
+    cs::suggest_assignments(&mut conn, "2027-01-15", "2027-01-15T03:00:00Z").unwrap();
+    assert_eq!(
+        count(&path, "SELECT COUNT(*) FROM ops_cs_assignment_suggestions"),
+        6
+    );
+    // 同じ now をもう一度流しても、別の now の行はそのまま。
+    set_setting(&path, "cs_assign.max_candidates", "3");
+    cs::suggest_assignments(&mut conn, "2027-01-15", NOW_SUGGEST).unwrap();
+    assert_eq!(
+        count(&path, "SELECT COUNT(*) FROM ops_cs_assignment_suggestions"),
+        6
+    );
+    assert_eq!(
+        suggestion_rows(&path, "2027-01-15T03:00:00Z"),
+        to_strings(&[
+            vec!["r4-d-1", "1", "m-006", "1", "0", "match:region", "score:v1"],
+            vec!["r5-d-2", "1", "m-006", "0", "0", "match:none", "score:v1"],
+        ])
+    );
+}
+
+#[test]
 fn 得意があると加点される() {
     let dir = tempfile::tempdir().unwrap();
     let path = specialty_db(&dir);
