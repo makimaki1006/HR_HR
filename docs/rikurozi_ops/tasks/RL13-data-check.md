@@ -57,6 +57,8 @@
 | `raw_rejected` | `ops_raw_records` の `status = 'rejected'` の数（期間に関係なく全部） |
 | `raw_pending` | `ops_raw_pending` の行の数（全部） |
 | `calendar_days_missing` | 期間の各日のうち、`ops_calendar_days` に行が無い日の数 |
+| `bulk_contact_marks` | 期間の中の業務日（日本時間）に当たる、設定 `funnel.bulk_contact_min_per_minute` で外れる `bpo_51` の記録の数（2026-12-19 RL18 で追加） |
+| `list_batch_skips` | `ops_list_batch_skips` の行のうち `day` が期間の中のものの数（2026-12-19 RL18 で追加） |
 
 2. **`member_day_calls.csv`**（見出し `day,member_id,zoom_calls,hubspot_calls,matched,zoom_only,hubspot_only,flag`）: RL04 の `ops_v_call_reconciliation` の期間の中の行。並びは `day`、`member_id`（NULL を先に）。`member_id` が NULL は空。`flag` は次の最初に当たるもの（当たらなければ空）:
    - `unmapped`: `member_id` が NULL
@@ -72,6 +74,8 @@
    - `where = 'deal_role'`: `ops_deal_roles` で `member_id` が NULL かつ `external_owner_id` が NULL でないもの（期間に関係なく全部）。`source` は `hubspot_owner`。
    - `excluded`: (source, external_id) が RL10 の `ops_identity_exclusions` にあれば 1、無ければ 0。
 4. **`unknown_stages.csv`**（`stages_file` があるときだけ。見出し `pipeline,stage,rows,first_entered_date,last_entered_date`）: 期間の中のステージの履歴のうち、`stages_file` に無い (pipeline, stage) ごと。並びは `pipeline`、`stage`。人が HubSpot の管理者に「何の段階だったか」を聞き、RL16 の `stage-map-version` の CSV にする元にする。
+5. **`bulk_contact_minutes.csv`**（見出し `minute_utc,marks`。2026-12-19 RL18 で追加）: 設定 `funnel.bulk_contact_min_per_minute` で外れる 1 分（UTC の `YYYY-MM-DDTHH:MM`）ごとの、期間の中の記録の数。並びは `minute_utc`。外すかどうかの判定は期間に関係なく 1 分の記録の件数で行い、期間の中かどうかで絞るのは数の側。
+6. **`skipped_batches.csv`**（見出し `day,member_id,list_key,deals,reason`。2026-12-19 RL18 で追加）: 期間の中の `ops_list_batch_skips` の行。並びは `day`、`member_id`、`list_key`。
 
 `stages_file` は受け渡しの `hubspot/hubspot_stages.csv`（[`data-request.md`](../data-request.md) 3.2。見出し `pipeline,stage,label`。`label` は読まない）。見出しが違えばエラー。
 
@@ -79,7 +83,7 @@
 
 ### CLI
 
-`ops-check [--db PATH] --from YYYY-MM-DD --to YYYY-MM-DD --out-dir DIR [--stages FILE] [--min-calls N]`（`--min-calls` の既定は 20）。エラーは終了コード 1。`USAGE` に 1 行足す。
+`ops-check [--db PATH] --from YYYY-MM-DD --to YYYY-MM-DD --out-dir DIR [--stages FILE] [--min-calls N]`（`--min-calls` の既定は 20）。引数の不足・知らない引数・整数として読めない値は終了コード 2、日付の形・選択肢の誤りとデータの誤りは終了コード 1（2026-12-19 RL18 で揃えた）。`USAGE` に 1 行足す。
 
 ## サンプル
 
@@ -161,7 +165,7 @@ default,appointmentscheduled,サンプル12
 9. エラー: `from` > `to`、`out_dir` にファイルがある、`stages_file` の見出しが `pipeline,stage` だけ。どれも `out_dir` に何も書かない（すでにあったファイルは変えない）。
 10. DB を変えない: 流す前後で `SELECT COUNT(*)` を `ops_funnel_events`・`ops_activities`・`ops_raw_records` で比べて同じ。
 
-**CLI**: 準備の DB で `ops-check --from 2027-01-01 --to 2027-01-31 --out-dir <一時ディレクトリ> --stages src/rikurozi_ops/fixtures/check/hubspot_stages.csv --min-calls 5` → 出力の 4 行目が `zoom_calls=34`・終了コード 0。`--from` が無いと終了コード 1。
+**CLI**: 準備の DB で `ops-check --from 2027-01-01 --to 2027-01-31 --out-dir <一時ディレクトリ> --stages src/rikurozi_ops/fixtures/check/hubspot_stages.csv --min-calls 5` → 出力の 4 行目が `zoom_calls=34`・終了コード 0。`--from` が無いと終了コード 2（2026-12-19 RL18 で揃えた）。
 
 ## 受け入れ条件
 

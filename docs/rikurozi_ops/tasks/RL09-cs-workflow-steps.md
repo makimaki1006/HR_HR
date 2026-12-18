@@ -108,6 +108,7 @@ CS の案件 1 件ごとに、受注から運用までの **業務の段階**（
 
 - `prep_deck` は種類を問わない（初回・定期・更新の MTG の資料。「定期 MTG の準備」もこれ）。
 - `job_advice` と `first_response_request` は分岐の段階で、要らない案件は人が「対象外」（`skipped`）にする。
+- 週の段階（`scope = 'week'`）に `auto = 'prep_ready'` を入れる・書き換えるのは拒否する（2026-12-19 RL18 で追加。トリガーで `ops_cs_step_week_prep_ready`）。週の段階は人が付けて済みにする。準備（`ops_cs_prep_items`）は案件か MTG に付くもので、週に結び付ける列が無いため。
 
 設定（`ops_settings`）:
 
@@ -165,7 +166,7 @@ CS の案件 1 件ごとに、受注から運用までの **業務の段階**（
 
 ### 6. CLI
 
-どれもエラーは終了コード 1。
+引数の不足・知らない引数・整数として読めない値は終了コード 2、日付の形・選択肢の誤りとデータの誤りは終了コード 1（2026-12-19 RL18 で揃えた）。
 
 - `cs-steps [--db PATH] --as-of D [--engagement N] [--open]`: `engagement_id|step_key|scope_ref|state|due_date|overdue` を並びの順に 1 行ずつ（`due_date` が NULL なら空、`overdue` は 0/1）。`--open` は `state='todo'` の行だけ。
 - `cs-step-set [--db PATH] --engagement N --step K [--scope-ref R] --to done|skipped|todo --member M [--evidence-kind K] [--evidence-ref R]`: `state=...`。`--scope-ref` の既定は空文字、`--evidence-kind` の既定は `none`。
