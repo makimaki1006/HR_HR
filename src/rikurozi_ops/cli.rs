@@ -8,7 +8,10 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 
-use super::{batches, call_match, consumption, cs, cs_meetings, db, derive, ingest, org, readonly, report, time};
+use super::{
+    batches, call_match, consumption, cs, cs_meetings, db, derive, ingest, org, readonly, report,
+    time,
+};
 
 /// `--db` を省略したときの DB の場所。
 const DEFAULT_DB_PATH: &str = "data/rikurozi_ops/mock.db";
