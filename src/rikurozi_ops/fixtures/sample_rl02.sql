@@ -7,7 +7,7 @@
 -- ===== 活動（通話） =====
 -- rl02-zp-1: 同じユニットの別の人が同じ取引に架電する（ユニット・全体では 1 件）
 -- rl02-zp-2 / rl02-hs-2: 架電そのものに取引が無く、HubSpot の通話との照合で付く
--- rl02-zp-3 / rl02-hs-3: 照合した HubSpot の通話がコンタクト経由だけ（消化に入らない）
+-- rl02-zp-3 / rl02-hs-3: 照合した HubSpot の通話がコンタクト経由だけ（消化に入り、内訳のコンタクト経由にも数える）
 INSERT INTO ops_activities
   (activity_id, source, source_activity_id, activity_type, member_id, deal_id, company_id,
    occurred_at, occurred_date, duration_sec, direction, call_result, counterpart_tail, deal_via, raw_id) VALUES

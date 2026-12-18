@@ -413,17 +413,69 @@ fn consumption_batch3_before_distribution() {
 }
 
 #[test]
-fn consumption_batch3_counts_contact_only_separately() {
+fn consumption_batch3_counts_contact_calls() {
     let conn = with_sample();
-    // 取引 4 は、照合した HubSpot の通話がコンタクト経由だけなので消化に入らず deals_contact_only に入る
+    // 取引 4 は、照合した HubSpot の通話がコンタクト経由なので消化に入り、内訳のコンタクト経由にも入る
     assert_eq!(
         consumption_rows(&conn, 3, "2027-02-28"),
         vec![
-            tuple("member", "m-002", 2, 1, 1),
-            tuple("unit", "u-fs-1", 2, 1, 1),
-            tuple("total", "total", 2, 1, 1),
+            tuple("member", "m-002", 2, 2, 1),
+            tuple("unit", "u-fs-1", 2, 2, 1),
+            tuple("total", "total", 2, 2, 1),
         ]
     );
+}
+
+#[test]
+fn call_links_prefers_direct_match_over_own_contact() {
+    let conn = with_sample();
+    // 架電そのものはコンタクト経由（取引 1）だが、照合した HubSpot の通話は直接（取引 4）
+    let max_id: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(activity_id), 0) FROM ops_activities",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let zoom_id = max_id + 1;
+    let hubspot_id = max_id + 2;
+    conn.execute(
+        "INSERT INTO ops_activities
+           (activity_id, source, source_activity_id, activity_type, member_id, deal_id,
+            occurred_at, occurred_date, direction, call_result, deal_via)
+         VALUES (?1, 'zoom_phone', 'rl02a-zp-1', 'call', 'm-002', 1,
+                 '2027-02-03T02:00:00Z', '2027-02-03', 'outbound', 'no_answer', 'contact')",
+        rusqlite::params![zoom_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO ops_activities
+           (activity_id, source, source_activity_id, activity_type, member_id, deal_id,
+            occurred_at, occurred_date, direction, call_result, deal_via)
+         VALUES (?1, 'hubspot', 'rl02a-hs-1', 'call', 'm-002', 4,
+                 '2027-02-03T02:00:00Z', '2027-02-03', 'outbound', 'no_answer', 'direct')",
+        rusqlite::params![hubspot_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO ops_call_matches (zoom_activity_id, hubspot_activity_id, method, matched_at)
+         VALUES (?1, ?2, 'tail9_3min:v1', '2027-02-04T00:00:00Z')",
+        rusqlite::params![zoom_id, hubspot_id],
+    )
+    .unwrap();
+
+    // 足した架電は、対応した通話の直接の取引 4 に付く。取引 4 に直接の架電ができたので、内訳のコンタクト経由は 0
+    // （架電そのもののコンタクト経由の取引 1 を先に使うと、取引 4 はコンタクト経由だけのままで 1 になる）
+    assert_eq!(
+        consumption_rows(&conn, 3, "2027-02-28"),
+        vec![
+            tuple("member", "m-002", 2, 2, 0),
+            tuple("unit", "u-fs-1", 2, 2, 0),
+            tuple("total", "total", 2, 2, 0),
+        ]
+    );
+    // 最初の架電は 2027-02-02 のまま（rl02-hs-3 の方が早い）
+    assert_eq!(outcome(&conn, 3, 4), strs(&["2027-02-02", "", "", ""]));
 }
 
 #[test]
@@ -507,9 +559,53 @@ fn build_rows_counts_deals_not_calls() {
             })
             .collect::<Vec<_>>(),
         vec![
-            tuple("member", "m-002", 2, 1, 1),
-            tuple("unit", "u-fs-1", 2, 1, 1),
-            tuple("total", "total", 3, 2, 1),
+            tuple("member", "m-002", 2, 2, 1),
+            tuple("unit", "u-fs-1", 2, 2, 1),
+            tuple("total", "total", 3, 3, 1),
+        ]
+    );
+}
+
+/// 直接の関連がコンタクト経由より先に来る（DB を使わない純粋な計算）。
+#[test]
+fn build_rows_direct_wins_over_contact() {
+    let targets = vec![DealTarget {
+        deal_id: 1,
+        member_id: Some("m-002".to_string()),
+        unit_id: Some("u-fs-1".to_string()),
+    }];
+    let calls = vec![
+        // m-002 はコンタクト経由だけ
+        CallLink {
+            member_id: Some("m-002".to_string()),
+            direct_deal_id: None,
+            contact_deal_id: Some(1),
+        },
+        // m-001 は直接
+        CallLink {
+            member_id: Some("m-001".to_string()),
+            direct_deal_id: Some(1),
+            contact_deal_id: None,
+        },
+    ];
+
+    assert_eq!(
+        consumption::build_rows(&targets, &calls)
+            .into_iter()
+            .map(|row| {
+                (
+                    row.scope,
+                    row.scope_id,
+                    row.deals_total,
+                    row.deals_called,
+                    row.deals_contact_only,
+                )
+            })
+            .collect::<Vec<_>>(),
+        vec![
+            tuple("member", "m-002", 1, 1, 1),
+            tuple("unit", "u-fs-1", 1, 1, 0),
+            tuple("total", "total", 1, 1, 0),
         ]
     );
 }
@@ -544,8 +640,8 @@ fn batch_outcomes_through_redistribution_role_change_and_accounting() {
         outcome(&conn, 3, 1),
         strs(&["2027-02-01", "", "", "2027-03-10"])
     );
-    // 回 3・取引 4: コンタクト経由だけの架電は入れない
-    assert_eq!(outcome(&conn, 3, 4), strs(&["", "", "", ""]));
+    // 回 3・取引 4: コンタクト経由の架電も最初の架電に入る
+    assert_eq!(outcome(&conn, 3, 4), strs(&["2027-02-02", "", "", ""]));
 
     // 計上の取引（取引 7）はどの回にも出ない
     assert_eq!(

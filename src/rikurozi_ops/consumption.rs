@@ -6,9 +6,14 @@
 //!
 //! 架電と取引の引き方は `0002_fs_progress.sql` の `ops_v_batch_outcomes` と同じ:
 //! - 架電は外向きの `call` で、`source` はその架電の月に有効な `calls` の版のもの。
-//! - 架電の取引は、架電そのものの `deal_id`（`deal_via = 'direct'`）、
-//!   無ければ `ops_call_matches` で対応した HubSpot の通話の `deal_id`（その通話の `deal_via = 'direct'`）。
-//! - コンタクト経由だけで付く取引は消化に入れず、別の数（`deals_contact_only`）にする（設計 §1.1）。
+//! - 架電 1 本の取引は、次の順で最初に当たったもので決める（架電 1 本は取引 1 つにだけ付く）:
+//!   1. 架電そのものの `deal_id`（`deal_via = 'direct'`）→ 直接
+//!   2. `ops_call_matches` で対応した HubSpot の通話の `deal_id`（その通話の `deal_via = 'direct'`）→ 直接
+//!   3. 架電そのものの `deal_id`（`deal_via = 'contact'`）→ コンタクト経由
+//!   4. 対応した HubSpot の通話の `deal_id`（その通話の `deal_via = 'contact'`）→ コンタクト経由
+//!   5. どれも無ければ取引なし
+//! - コンタクト経由の取引も消化に数える（2026-12-18 の決定。RL02a）。
+//!   `deals_contact_only` は、消化のうちコンタクト経由の架電だけがある取引（内訳）。
 //!
 //! DB を読む処理と、数をまとめる純粋な計算（`build_rows`）を分ける。
 
@@ -28,9 +33,9 @@ pub struct ConsumptionRow {
     pub scope_id: String,
     /// 母数（配った時点の取引の数）。
     pub deals_total: i64,
-    /// 消化（期間内に架電があった取引の数）。
+    /// 期間内に架電があった取引の数（直接・コンタクト経由の両方）。
     pub deals_called: i64,
-    /// 消化に入らず、コンタクト経由の架電だけがある取引。
+    /// `deals_called` のうち、コンタクト経由の架電だけがある取引の数（内訳）。
     pub deals_contact_only: i64,
 }
 
@@ -125,9 +130,9 @@ pub(crate) struct DealTarget {
 pub(crate) struct CallLink {
     /// 架電した人（対応表に無ければ NULL）。
     pub(crate) member_id: Option<String>,
-    /// 消化に入る取引（直接の関連）。無ければ NULL。
+    /// 直接の関連で付いた取引。無ければ NULL。
     pub(crate) direct_deal_id: Option<i64>,
-    /// コンタクト経由だけで付く取引。無ければ NULL。
+    /// コンタクト経由だけで付いた取引（直接の関連が無いとき）。無ければ NULL。
     pub(crate) contact_deal_id: Option<i64>,
 }
 
@@ -182,6 +187,8 @@ fn call_links(conn: &Connection, from: &str, to: &str) -> Result<Vec<CallLink>> 
                  ELSE NULL
                END AS direct_deal_id,
                CASE
+                 WHEN a.deal_id IS NOT NULL AND a.deal_via = 'direct' THEN NULL
+                 WHEN h.deal_id IS NOT NULL AND h.deal_via = 'direct' THEN NULL
                  WHEN a.deal_id IS NOT NULL AND a.deal_via = 'contact' THEN a.deal_id
                  WHEN h.deal_id IS NOT NULL AND h.deal_via = 'contact' THEN h.deal_id
                  ELSE NULL
@@ -226,18 +233,26 @@ fn call_links(conn: &Connection, from: &str, to: &str) -> Result<Vec<CallLink>> 
 ///   消化・コンタクト経由は誰の架電でも（同じ取引に何人かけても 1 件）。
 /// - `total`: その回の全部の取引。消化は誰の架電でも（担当者が分からない架電も含む）。
 ///
-/// コンタクト経由の数は、「架電があった取引」に入らず、コンタクト経由で同じ取引に付く架電がある取引の数。
-/// member の行は「その人の架電」で、unit・total は「誰の架電でも」で判定する。
+/// 消化（`deals_called`）は、直接の関連とコンタクト経由の **両方** の架電で数える（RL02a）。
+/// コンタクト経由の内訳（`deals_contact_only`）は、架電があった取引のうち、コンタクト経由の架電があり、
+/// 直接の関連の架電が無い取引の数。member の行は「その人の架電」で、unit・total は「誰の架電でも」で判定する。
+/// そのため member の行の合計は unit の行の数より大きくなりうる
+/// （同じ取引に、別の人が直接の架電をしているとき、その人の行ではコンタクト経由だけのまま）。
 pub(crate) fn build_rows(targets: &[DealTarget], calls: &[CallLink]) -> Vec<ConsumptionRow> {
     let deal_ids: BTreeSet<i64> = targets.iter().map(|t| t.deal_id).collect();
 
     let mut called_any: BTreeSet<i64> = BTreeSet::new();
     let mut contact_any: BTreeSet<i64> = BTreeSet::new();
+    let mut direct_any: BTreeSet<i64> = BTreeSet::new();
     let mut called_by_member: BTreeMap<&str, BTreeSet<i64>> = BTreeMap::new();
     let mut contact_by_member: BTreeMap<&str, BTreeSet<i64>> = BTreeMap::new();
+    let mut direct_by_member: BTreeMap<&str, BTreeSet<i64>> = BTreeMap::new();
 
     for call in calls {
-        if let Some(deal_id) = call.direct_deal_id.filter(|id| deal_ids.contains(id)) {
+        let direct = call.direct_deal_id.filter(|id| deal_ids.contains(id));
+        let contact = call.contact_deal_id.filter(|id| deal_ids.contains(id));
+        // 消化は直接・コンタクト経由の両方で数える。
+        for deal_id in [direct, contact].into_iter().flatten() {
             called_any.insert(deal_id);
             if let Some(member_id) = call.member_id.as_deref() {
                 called_by_member
@@ -246,10 +261,19 @@ pub(crate) fn build_rows(targets: &[DealTarget], calls: &[CallLink]) -> Vec<Cons
                     .insert(deal_id);
             }
         }
-        if let Some(deal_id) = call.contact_deal_id.filter(|id| deal_ids.contains(id)) {
+        if let Some(deal_id) = contact {
             contact_any.insert(deal_id);
             if let Some(member_id) = call.member_id.as_deref() {
                 contact_by_member
+                    .entry(member_id)
+                    .or_default()
+                    .insert(deal_id);
+            }
+        }
+        if let Some(deal_id) = direct {
+            direct_any.insert(deal_id);
+            if let Some(member_id) = call.member_id.as_deref() {
+                direct_by_member
                     .entry(member_id)
                     .or_default()
                     .insert(deal_id);
@@ -269,9 +293,14 @@ pub(crate) fn build_rows(targets: &[DealTarget], calls: &[CallLink]) -> Vec<Cons
         }
     }
     for (member_id, deals) in &by_member {
-        let called = called_by_member.get(member_id);
-        let contact = contact_by_member.get(member_id);
-        rows.push(row("member", member_id, deals, called, contact));
+        rows.push(row(
+            "member",
+            member_id,
+            deals,
+            called_by_member.get(member_id),
+            contact_by_member.get(member_id),
+            direct_by_member.get(member_id),
+        ));
     }
 
     let mut by_unit: BTreeMap<&str, BTreeSet<i64>> = BTreeMap::new();
@@ -287,6 +316,7 @@ pub(crate) fn build_rows(targets: &[DealTarget], calls: &[CallLink]) -> Vec<Cons
             deals,
             Some(&called_any),
             Some(&contact_any),
+            Some(&direct_any),
         ));
     }
 
@@ -296,26 +326,30 @@ pub(crate) fn build_rows(targets: &[DealTarget], calls: &[CallLink]) -> Vec<Cons
         &deal_ids,
         Some(&called_any),
         Some(&contact_any),
+        Some(&direct_any),
     ));
 
     rows
 }
 
-/// 1 行を作る。`deals` が母数、`called` が消化、`contact` がコンタクト経由の取引。
+/// 1 行を作る。`deals` が母数、`called` が架電があった取引、`contact` がコンタクト経由の取引、
+/// `direct` が直接の関連の取引。
 fn row(
     scope: &str,
     scope_id: &str,
     deals: &BTreeSet<i64>,
     called: Option<&BTreeSet<i64>>,
     contact: Option<&BTreeSet<i64>>,
+    direct: Option<&BTreeSet<i64>>,
 ) -> ConsumptionRow {
     let contains = |set: Option<&BTreeSet<i64>>, deal_id: &i64| {
         set.map(|set| set.contains(deal_id)).unwrap_or(false)
     };
     let deals_called = deals.iter().filter(|id| contains(called, id)).count() as i64;
+    // 内訳: 架電があった取引のうち、コンタクト経由の架電があり、直接の関連の架電が無いもの。
     let deals_contact_only = deals
         .iter()
-        .filter(|id| contains(contact, id) && !contains(called, id))
+        .filter(|id| contains(called, id) && contains(contact, id) && !contains(direct, id))
         .count() as i64;
 
     ConsumptionRow {

@@ -313,9 +313,13 @@ WHERE value >= 1;
 --
 -- 架電と取引（このタスクのビューと Rust の関数で共通）:
 --   - 架電は外向きの call で、source はその架電の月に有効な calls の版のもの（RL01 のビューと同じ引き方）。
---   - 架電の取引は、架電そのものの deal_id（deal_via = 'direct'）、
---     無ければ ops_call_matches で対応した HubSpot の通話の deal_id（その通話の deal_via = 'direct'）。
---   - コンタクト経由だけで付く取引（deal_via = 'contact'）は消化と最初の架電に入れない。
+--   - 架電 1 本の取引は、次の順で最初に当たったもので決める（架電 1 本は取引 1 つにだけ付く）:
+--     1. 架電そのものの deal_id（deal_via = 'direct'）
+--     2. ops_call_matches で対応した HubSpot の通話の deal_id（その通話の deal_via = 'direct'）
+--     3. 架電そのものの deal_id（deal_via = 'contact'）
+--     4. 対応した HubSpot の通話の deal_id（その通話の deal_via = 'contact'）
+--     5. どれも無ければ取引なし
+--   - コンタクト経由（deal_via = 'contact'）の取引も消化と最初の架電に入れる（2026-12-18 の決定。RL02a）。
 CREATE VIEW ops_v_batch_outcomes AS
 WITH settings_guard AS (
   SELECT json(
@@ -363,6 +367,8 @@ call_deals AS (
     CASE
       WHEN own_deal_id IS NOT NULL AND own_deal_via = 'direct' THEN own_deal_id
       WHEN matched_deal_id IS NOT NULL AND matched_deal_via = 'direct' THEN matched_deal_id
+      WHEN own_deal_id IS NOT NULL AND own_deal_via = 'contact' THEN own_deal_id
+      WHEN matched_deal_id IS NOT NULL AND matched_deal_via = 'contact' THEN matched_deal_id
       ELSE NULL
     END AS deal_id
   FROM calls
