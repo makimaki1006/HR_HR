@@ -37,7 +37,7 @@
 
 | 対象 | 条件 |
 |---|---|
-| 取引 | パイプラインが下の「対象のパイプライン」のどれかで、`hs_lastmodifieddate` が期間の中。加えて、下の通話に関連する取引（通話 → 取引、通話 → コンタクト → 取引）。パイプラインが対象外の取引は、出しても変換で捨てる |
+| 取引 | パイプラインが下の「対象のパイプライン」のどれかで、`hs_lastmodifieddate` が `since` の日本時間 0 時以降（**上限を付けない**。書き出しの当日に更新された取引も入れる）。加えて、下の通話に関連する取引（通話 → 取引、通話 → コンタクト → 取引）。パイプラインが対象外の取引は、出しても変換で捨てる |
 | 通話 | `hs_timestamp` が期間の中、`hs_call_direction` が `OUTBOUND` |
 | 関連 | 通話 → 取引、通話 → コンタクト、コンタクト → 取引、取引 → 会社、取引 → 取引（ID だけ） |
 | 定義 | 取引のパイプラインとステージの定義、担当者の一覧（ID・メール・無効か） |
@@ -66,7 +66,11 @@
 | `assoc-deals-deals-NNNN.json` | 同じく取引 → 取引（`deals-batch` の取引の分） |
 | `manifest.json` | `{"format":1,"since":"YYYY-MM-DD","until":"YYYY-MM-DD","pipelines":[…],"accounting_pipelines":["22417753"],"fetched_at":"<UTC の ISO 8601>","counts":{"deals":<deals-batch の results の合計>,"calls":<calls-search の results の合計>}}` |
 
-- HubSpot の Search は 1 回の条件で 1 万件までしか返さない。超えるときは期間を分けて読み、ファイルの通し番号を続ける（同じ通話が 2 回出ても、変換は ID で 1 つにする）。
+- HubSpot の Search は 1 回の条件で 1 万件までしか返さない。`hs_object_id` の昇順に並べ、前のページの最後の ID より大きいもの（`hs_object_id` GT）を続けて読む（keyset）。応答の `total` はその条件の残りの件数で、全体の件数ではない。期間を分けて読んでもよい。ファイルの通し番号は続ける（同じ通話が 2 回出ても、変換は ID で 1 つにする）。
+- 取引の `hs_lastmodifieddate` に上限を付けない理由（2026-12-19 の初回の取り込みで分かった）: 上限を `until` の翌日 0 時にすると、書き出しの当日に更新された取引が 1 件も入らない（その日に動いた CS の継続の取引などが、過去の成約ごと抜けた）。通話は `hs_timestamp` が期間の中のままでよい（通話は後から日時が変わらない）。
+- v4 の関連の batch read は、関連が無い ID を `errors`（category `OBJECT_NOT_FOUND` など）で返す。そのまま出してよい（変換は `errors` を読まない）。
+- 3.1 に無い項目が `properties` に入っていてもよい（変換は 3.1 の項目だけを読む）。ただし名前・連絡先の項目は書かない（2 章）。
+- 通話 → 取引・コンタクト → 取引の関連の先には、対象外のパイプラインの取引もある。それらの取引も `deals-batch` に入れてよい（変換が対象外として捨て、その関連の数を `dropped_deal_refs` に数える）。`createdate` が無い取引は取り込みで受け付けない（1 件ずつ記録に残る）。
 - 同じ取引が 2 つの `deals-batch` に出たときは、変換は後のファイルのものを使う。
 
 ## 4. Zoom Phone（`zoom/`）
@@ -84,6 +88,7 @@
 | `call-logs-YYYY-MM-DD-NNNN.json` | `{"call_logs":[{"id","user_id","direction","start_time","duration","result","callee_number"}]}`。日付は日本時間の日。欄はこの 7 つだけ（`caller_number`・名前の欄は書かない）。`callee_number` は末尾 9 桁 |
 | `manifest.json` | `{"format":1,"since":"YYYY-MM-DD","until":"YYYY-MM-DD","fetched_at":"<UTC の ISO 8601>","departments_filtered":true,"counts":{"days":<日数>,"calls":<call-logs の call_logs の合計（重なりを含む）>}}`。部署の名前は書かない |
 
+- Zoom の `call_logs` の行は、時刻が `date_time`、ID が `call_id` に入っていることがある（HR_HR の既存のコードはそれを読んでいる）。受け渡しでは、時刻を `start_time`（UTC の `YYYY-MM-DDTHH:MM:SSZ`、秒まで）、ID を `id` に入れ直す。変換は時刻と ID を `start_time` と `id` からだけ読む。無い・形が違う行が 1 行でもあると、変換全体が止まり 1 行も書かない（黙って抜けない）。
 - Zoom はページの境目で同じ行を返すことがある。そのまま出してよい（変換が ID で 1 つにする）。
 - Zoom の 1 日の呼び出しの上限はアカウントで共有し、HR_HR のアプリも使う。初回（2026-09-01 から）は月ごとに分けて、何日かに分けて出してよい（そのときは月ごとに別のディレクトリにし、それぞれに `manifest.json` を書く）。
 
