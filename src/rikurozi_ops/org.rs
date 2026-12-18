@@ -247,7 +247,14 @@ pub fn fill_calendar(
     }
 
     let holiday_rows = match holidays {
-        Some(path) => read_holidays(path)?,
+        Some(path) => {
+            // エラー文には、渡されたファイルの名前を出す（`holidays.csv` という決め打ちにしない）。
+            let label = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| HOLIDAYS.to_string());
+            read_holidays(path, &label)?
+        }
         None => Vec::new(),
     };
     let holiday_map: BTreeMap<&str, Option<&str>> = holiday_rows
@@ -335,6 +342,7 @@ fn import_into(tx: &Transaction, inputs: &Inputs) -> Result<OrgImportSummary> {
     };
 
     // 1. units.csv
+    let mut file_units: BTreeSet<String> = BTreeSet::new();
     for row in &inputs.units.rows {
         let unit_id = row.text(UNITS, 0)?;
         let name = row.text(UNITS, 1)?;
@@ -343,6 +351,11 @@ fn import_into(tx: &Transaction, inputs: &Inputs) -> Result<OrgImportSummary> {
         let active_from = row.text(UNITS, 3)?;
         check_date(UNITS, row, active_from)?;
         let active_to = row.optional_date(UNITS, 4)?;
+        if !file_units.insert(unit_id.to_string()) {
+            // レビュー指摘: 同じ unit_id が 2 回あると、黙って後の行で上書きになる。
+            // 仕様書には扱いが無いので、targets.csv・exclusions.csv の重複と同じ `bad_value` にする。
+            return Err(row_error(UNITS, row.line, "bad_value"));
+        }
         tx.execute(
             "INSERT INTO ops_units (unit_id, name, department, active_from, active_to)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -379,6 +392,13 @@ fn import_into(tx: &Transaction, inputs: &Inputs) -> Result<OrgImportSummary> {
             email_to_member.insert(key, member_id.to_string());
         }
 
+        if !file_members.insert(member_id.to_string()) {
+            // レビュー指摘: 同じ member_id が 2 回あると、黙って後の行で上書きになる（メールが無いとき）。
+            // 仕様書には扱いが無いので、targets.csv・exclusions.csv の重複と同じ `bad_value` にする。
+            // メールの重複（duplicate_email）は仕様書の規則なので、先にそちらを見る。
+            return Err(row_error(MEMBERS, row.line, "bad_value"));
+        }
+
         tx.execute(
             "INSERT INTO ops_members
                (member_id, display_name, role, department, cohort, joined_on, left_on)
@@ -401,7 +421,6 @@ fn import_into(tx: &Transaction, inputs: &Inputs) -> Result<OrgImportSummary> {
             ],
         )
         .map_err(|e| db_error(MEMBERS, &e))?;
-        file_members.insert(member_id.to_string());
     }
     summary.members_not_in_file = existing_members
         .iter()
@@ -995,12 +1014,7 @@ struct Table {
 }
 
 /// ディレクトリの CSV を読む。`required` が false でファイルが無ければ `None`。
-fn read_table(
-    dir: &Path,
-    file: &'static str,
-    header: &[&str],
-    required: bool,
-) -> Result<Option<Table>> {
+fn read_table(dir: &Path, file: &str, header: &[&str], required: bool) -> Result<Option<Table>> {
     let path = dir.join(file);
     if !path.exists() {
         if required {
@@ -1012,7 +1026,7 @@ fn read_table(
 }
 
 /// 必須の CSV を読む。
-fn read_required(dir: &Path, file: &'static str, header: &[&str]) -> Result<Table> {
+fn read_required(dir: &Path, file: &str, header: &[&str]) -> Result<Table> {
     read_csv(&dir.join(file), file, header)
 }
 
@@ -1021,7 +1035,7 @@ fn read_required(dir: &Path, file: &'static str, header: &[&str]) -> Result<Tabl
 /// - 文字コードは UTF-8。先頭の BOM は外す。
 /// - 1 行目は見出し。列名と順が `header` と違えば `bad_header`。
 /// - 欄の前後の空白は外し、空の欄は `None`。
-fn read_csv(path: &Path, file: &'static str, header: &[&str]) -> Result<Table> {
+fn read_csv(path: &Path, file: &str, header: &[&str]) -> Result<Table> {
     let bytes = std::fs::read(path).map_err(|_| file_error(file, "missing_file"))?;
     let text = String::from_utf8(bytes).map_err(|_| file_error(file, "bad_value"))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text.as_str());
@@ -1104,12 +1118,15 @@ fn line_of(text: &str, byte: u64) -> u64 {
 }
 
 /// 休日の CSV（列 `day,note`）を読む。行の並びのまま返す（`note` が空なら `None`）。
-fn read_holidays(path: &Path) -> Result<Vec<(String, Option<String>)>> {
-    let table = read_csv(path, HOLIDAYS, HOLIDAYS_HEADER)?;
+///
+/// `file` はエラー文に出す名前。`--holidays` で渡された名前を使う（`holidays.csv` 以外の名前を
+/// 渡したときに、エラー文が渡した名前と食い違わないように）。
+fn read_holidays(path: &Path, file: &str) -> Result<Vec<(String, Option<String>)>> {
+    let table = read_csv(path, file, HOLIDAYS_HEADER)?;
     let mut out = Vec::new();
     for row in &table.rows {
-        let day = row.text(HOLIDAYS, 0)?;
-        check_date(HOLIDAYS, row, day)?;
+        let day = row.text(file, 0)?;
+        check_date(file, row, day)?;
         out.push((day.to_string(), row.opt(1).map(str::to_string)));
     }
     Ok(out)
@@ -1204,14 +1221,12 @@ fn is_weekend(date: NaiveDate) -> bool {
     matches!(date.weekday(), Weekday::Sat | Weekday::Sun)
 }
 
-/// 0 以上の整数だけを受け付ける。
+/// 0 以上の整数だけを受け付ける（数字だけ。`+5` や `-0` は受け付けない）。
 fn parse_target_value(text: &str) -> Option<i64> {
-    let value: i64 = text.parse().ok()?;
-    if value >= 0 {
-        Some(value)
-    } else {
-        None
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
     }
+    text.parse().ok()
 }
 
 /// raw の `payload_json` の `data` の中の `key` を読む。
@@ -1341,7 +1356,10 @@ mod tests {
     fn parse_target_value_accepts_zero_or_more_integers() {
         assert_eq!(parse_target_value("0"), Some(0));
         assert_eq!(parse_target_value("300"), Some(300));
+        assert_eq!(parse_target_value("007"), Some(7));
         assert_eq!(parse_target_value("-1"), None);
+        assert_eq!(parse_target_value("-0"), None);
+        assert_eq!(parse_target_value("+5"), None);
         assert_eq!(parse_target_value("3.5"), None);
         assert_eq!(parse_target_value(""), None);
         assert_eq!(parse_target_value("多数"), None);
