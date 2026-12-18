@@ -229,14 +229,6 @@ pub(crate) fn average_to_one_decimal(days: &[i64]) -> Option<String> {
     Some(format!("{rounded:.1}"))
 }
 
-/// 0 以上の整数（数字だけ。空は含まない）か。
-///
-/// `ops_v_batch_outcomes` の `settings_guard`（`value GLOB '[0-9]*' AND value NOT GLOB '*[^0-9]*'`）
-/// と同じ形。
-pub(crate) fn is_non_negative_integer(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
-}
-
 /// CSV の 1 つの欄（カンマ・引用符・改行を含むときは引用符で囲み、引用符は 2 つにする）。
 pub(crate) fn csv_field(value: &str) -> String {
     if value.contains([',', '"', '\n', '\r']) {
@@ -450,6 +442,7 @@ fn read_progress(
 ///
 /// 行が無い・形が違う（0 以上の整数でない）ときはエラー。RL02 のビューと同じく、
 /// ここで止まったら何も書かない（呼び出し元の `export_summary` は、読む処理が全部終わってから書く）。
+/// 形の確かめは `readonly::is_non_negative_integer`（`check_settings` と同じ）を使い回す。
 fn read_outcome_days(conn: &Connection) -> Result<String> {
     let value: Option<String> = conn
         .query_row(
@@ -465,7 +458,7 @@ fn read_outcome_days(conn: &Connection) -> Result<String> {
             )
         })?;
     match value {
-        Some(value) if is_non_negative_integer(&value) => Ok(value),
+        Some(value) if super::readonly::is_non_negative_integer(&value) => Ok(value),
         _ => bail!(
             "設定 list_batch.outcome_days が無い、または形が違います（0 以上の整数で指定してください）"
         ),

@@ -163,7 +163,9 @@ fn is_rule_version(value: &str) -> bool {
 }
 
 /// 0 以上の整数（数字だけ。空は含まない）か。`ops_v_batch_outcomes` の `settings_guard` と同じ形。
-fn is_non_negative_integer(value: &str) -> bool {
+///
+/// `summary_export` の `batches.csv` の行の絞り込みも同じ形を使う（`read_outcome_days`）。
+pub(crate) fn is_non_negative_integer(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
 }
 
