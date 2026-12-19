@@ -45,7 +45,8 @@ INSERT OR IGNORE INTO ops_settings (key, value, note) VALUES
 - `pace.alert_metrics`: 遅れを判定する指標（カンマ区切り）。失注（`lost`）は多いほど悪いので入れない。
 - `benchmark.enabled`: `1` で比べる値を出す、`0` で出さない（見出しだけ）。
 - `benchmark.metrics`: 比べる値を出す指標（カンマ区切り）。
-- `benchmark.min_peers`: 比べる相手がこの人数より少なければ値を出さない（少ないと、中央の値が特定の人の数そのものになり、誰の数か推し量れるため）。1 以上の整数。
+- `benchmark.min_peers`: 比べる相手がこの人数より少なければ値を出さない。**5 以上の整数**。5 より小さい値は書き出しでエラーにする（設計役の案、オーナー未合意。PR #648 のレビュー）。理由: 2 人の部署では中央の値（2 人の平均）から自分の数を引くと相手の数が分かる。3 人の部署では中央の値が 2 番目の人の数そのもので、上位 4 分の 1 の値（2 番目と 3 番目の平均。小数 1 桁でも失われない）からほかの人の数が分かる。4 人でも 2 つの値と自分の数から残りの人の数を絞り込める。設定を下げただけで漏れないよう、下限そのものをコード（`MIN_PEERS_FLOOR` = 5）で決める。上げるのは自由。
+  - 注意（オーナーに聞く）: 5 人でも、中央の値は 3 番目の人の数そのもの、上位 4 分の 1 の値は 4 番目の人の数そのものになる（4k+1 人のときも同じ）。名前は出ないが、順位をお互いに知っている部署なら「2 番手の人の数」と読める。
 - 指標のリストは、前後の空白を除き、空の要素は無視する。`ops_metrics` に無い指標があればエラー。空のリストはよい（判定しない・出さない）。
 - 行が無ければエラー（「設定 … がありません。init-db を流してください」）。値の形が違えばエラー。
 
@@ -107,11 +108,12 @@ export-pace [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR
    - `pace_alerts.csv` に次の行がある: `member,m-002,calls,発信数,13,400,168,155,behind,8,19,`・`member,m-002,appointments,アポ数,1,10,4,3,behind,8,19,`・`member,m-002,meetings_held,商談数,5,,,,no_target,8,19,…`・`unit,u-fs-1,calls,発信数,18,1200,505,487,behind,8,19,`・`department,fs,appointments,アポ数,4,60,25,21,behind,8,19,`。`lost` の行は `not_checked`。
    - 行の数と並びが `export-summary` の `progress.csv` と同じ（`scope_type`〜`metric` の 4 列が一致）。
    - 目標をすべて消すと `behind` が 0 で、全部の行が `no_target` か `not_checked`。
-   - `benchmarks.csv`: `benchmark.min_peers = 1` にして、行が「progress に行のあるメンバー × 8 指標」で、`actual` が progress の値（無ければ 0）。`peer_count` が同じ部署の動いている人数。同じ部署の 2 人の `peer_median` が同じ。メンバー 1 人分の行に、ほかの人の ID が出ない。
+   - `benchmarks.csv`: fs に架空のメンバーを 4 人足して（`m-101`〜`m-104`、アポ 1〜4 件）動いている人を 5 人以上にし、既定の下限のまま、行が「progress に行のあるメンバー × 8 指標」で、`actual` が progress の値（無ければ 0）。`peer_count` が同じ部署の動いている人数。5 人以上の部署は中央の値・上位 4 分の 1 の値・差が DB から計算した値と一致し、5 人より少ない部署は空と注記。同じ部署の人の `peer_median` が同じ。
+   - 下限を 100 に上げると全部空で、注記の人数が 100 になる。
    - 既定（`min_peers = 5`）では、サンプルの部署は人数が少ないので値が空で `note` が入る。
    - `benchmark.enabled = 0` で見出しだけ。
-   - 設定の行を消すとエラーで `out_dir` に何も残らない。`benchmark.metrics` に知らない指標・`min_peers = 0` もエラー。
-3. 見せ分け: `export-views` に `pace` のディレクトリを渡すと、`members/m-002/benchmarks.csv` は `m-002` の行だけ、`all/benchmarks.csv` は全部の行。
+   - 設定の行を消すとエラーで `out_dir` に何も残らない。`benchmark.metrics` に知らない指標・`min_peers` が 0〜4 もエラー。
+3. 見せ分け: fs に 4 人足して `export-views` に `pace` のディレクトリを渡すと、`members/` の下の **全部の** フォルダで `benchmarks.csv`・`pace_alerts.csv` の行が本人の行だけ（ほかの人の ID がファイルのどこにも出ない）。progress に行のある全員のフォルダに本人の 8 行がある。ユニットのフォルダには `as_of` にそのユニットに所属する人の行だけ。`all/benchmarks.csv` は元とバイト一致。
 4. CLI: 成功で 0 と出力の形、引数の不足で 2、`as_of` が月の外で 1。
 5. マイグレーションのあとに 4 つの設定の行がある。
 

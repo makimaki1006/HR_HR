@@ -17,4 +17,4 @@ INSERT OR IGNORE INTO ops_settings (key, value, note) VALUES
   ('benchmark.metrics', 'calls,connected_calls,contacts,decision_maker_contacts,appointments,meetings_held,yomi,won',
    '[仮] export-pace で比べる値を出す指標（カンマ区切り。設計役の案、オーナー未合意）'),
   ('benchmark.min_peers', '5',
-   '[仮] 比べる相手がこの人数より少なければ比べる値を出さない（1 以上の整数。少ないと誰の数か推し量れるため。設計役の案、オーナー未合意）');
+   '[仮] 比べる相手がこの人数より少なければ比べる値を出さない（5 以上の整数。5 より小さい値は書き出しでエラー。4 人以下だと中央の値・上位 4 分の 1 の値と自分の数からほかの人の数が計算で分かるため。設計役の案、オーナー未合意）');

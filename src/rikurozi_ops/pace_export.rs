@@ -53,6 +53,16 @@ const KEY_BENCHMARK_ENABLED: &str = "benchmark.enabled";
 const KEY_BENCHMARK_METRICS: &str = "benchmark.metrics";
 const KEY_BENCHMARK_MIN_PEERS: &str = "benchmark.min_peers";
 
+/// `benchmark.min_peers` に入れられる最も小さい値（設計役の案、オーナー未合意。RL35 のレビュー）。
+///
+/// 2 人の部署では中央の値（2 人の平均）から自分の数を引くと相手の数が分かり、3 人の部署では
+/// 中央の値が 2 番目の人の数そのもので、上位 4 分の 1 の値（2 番目と 3 番目の平均）からほかの人の数が分かる。
+/// 4 人でも中央の値・上位 4 分の 1 の値と自分の数から残りの人の数を絞り込める。
+/// 設定を下げただけで漏れないよう、5 より小さい値はエラーにする（上げるのは自由）。
+/// 5 人でも中央の値は 3 番目の人の数そのもの、上位 4 分の 1 の値は 4 番目の人の数そのものになる
+/// （名前は出ないが、順位をお互いに知っている部署なら誰の数か読める）。この点はオーナーに聞く。
+pub(crate) const MIN_PEERS_FLOOR: usize = 5;
+
 /// `note` の文（設計役の案）。
 const NOTE_NOT_CHECKED: &str = "判定しない指標（設定 pace.alert_metrics）";
 const NOTE_NO_TARGET: &str = "月の目標が無いので判定しない（目標が入れば判定する）";
@@ -585,12 +595,17 @@ fn read_settings(conn: &Connection, known: &BTreeSet<String>) -> Result<PaceSett
     )?;
     let min_peers_raw = read_setting(conn, KEY_BENCHMARK_MIN_PEERS)?;
     let min_peers = if is_non_negative_integer(&min_peers_raw) {
-        min_peers_raw.parse::<usize>().ok().filter(|v| *v >= 1)
+        min_peers_raw
+            .parse::<usize>()
+            .ok()
+            .filter(|v| *v >= MIN_PEERS_FLOOR)
     } else {
         None
     };
     let Some(min_peers) = min_peers else {
-        bail!("設定 {KEY_BENCHMARK_MIN_PEERS} の形が違います（1 以上の整数で指定してください）");
+        bail!(
+            "設定 {KEY_BENCHMARK_MIN_PEERS} の形が違います（{MIN_PEERS_FLOOR} 以上の整数で指定してください。少ないとほかの人の数が計算で分かるため）"
+        );
     };
     Ok(PaceSettings {
         alert_metrics,
