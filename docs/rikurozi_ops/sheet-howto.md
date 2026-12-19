@@ -33,6 +33,8 @@
 | `calls_source` | `calls_source.csv` | `export-summary` | ○ | ○ | ○ |
 | `metrics` | `metrics.csv` | `export-summary` | ○ | ○ | ○ |
 | `cs` | `cs.csv` | `export-summary` | ○ | — | — |
+| `meetings_level` | `meetings_level.csv` | `export-summary`（RL25 のあと） | ○ | ○ | ○ |
+| `batches_old` | `batches_old.csv` | `export-summary`（RL26 のあと） | ○ | ○ | ○ |
 | `calls_check` | `calls_check.csv` | `export-calls-check`（RL22） | ○ | ○ | ○ |
 | `calls_check_days` | `calls_check_days.csv` | `export-calls-check` | ○ | ○ | ○ |
 | `stale_deals` | `stale_deals.csv` | `export-stale`（RL23） | ○ | ○ | ○ |
@@ -47,6 +49,9 @@
 - いつの数か（`as_of`。貼った日）と、どの月か。
 - 数の出どころ: HubSpot と Zoom Phone の記録から数えた数。名前・顧客名は入っていない（ID と数だけ）。
 - 指標の数え方は `metrics` のタブ（発信数・架電数・アポなど。アポは「取引がアポのステージに入った日ごとに 1 件」）。
+- リストの消化（`batches` の架電した取引）は Zoom Phone の架電だけで数え、HubSpot の通話では補わない。Zoom の記録が無い日・人の架電は入らない（2026-12-19 仮決定）。
+- `batches` は 2026-09-01 より前に配った回を外している。そのうち今月も架電したリストは `batches_old` に出る（消化の割合には入れない。2026-12-19 仮決定、RL26 のあと）。
+- 商談の数は `meetings_level` で決裁者・決裁者以外・役職不明に分かれる（2026-12-19 仮決定、RL25 のあと）。
 - `calls_source` の `calls_from_fallback` が 0 でない人は、Zoom のデータが無い日を HubSpot の通話で補っている（§5 の項目 13）。
 - 点検（`ops-check`、RL13）で欠けが大きいと分かった数は、そのことを 1 行書く。
 - 月の目標（`target`）は 1 月は空（§5 の項目 16）。

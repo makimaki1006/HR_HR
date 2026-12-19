@@ -32,6 +32,8 @@
 | [RL22](RL22-export-calls-check.md) | 架電数の照合（Zoom と HubSpot の差）を人・ユニット・部署ごとに書き出す | RL20 | 触らない | `0016` |
 | [RL23](RL23-export-stale-deals.md) | ステータスの更新漏れの候補（アポのあと商談の結果が無い取引）を書き出す | RL20 | 触らない | `0017` |
 | [RL24](RL24-run-daily.md) | 毎日の受け渡しを決まった順に取り込み、取り込んだ期間を台帳に残して抜けを止める | RL20 | 触らない | `0018` |
+| [RL25](RL25-meeting-levels-and-notes.md) | 商談の数を決裁者・決裁者以外・役職不明に分けて書き出す。回の列の数え方を `metrics.csv` に足す | RL20 | 触らない | `0019` |
+| [RL26](RL26-old-batches-breakdown.md) | 古いリストの回を消化の主の表から外し、その月に使った回を内訳として書き出す | RL25 | 触らない | `0020` |
 
 - RL02 と RL03 は RL01 のマージ後に並べて進められる。RL04 からは RL04 → RL05 → RL06 → RL07 の順（前のタスクのサンプルと出来事を使う）。RL07 は HR_HR PR #577 のマージも待つ。RL08 は RL03 のあと、RL04〜RL07 と並べて進められる。RL09 は RL06 のあと、RL07 と並べて進められる。
 - [仮] と書いた値（進め方の型・割り振りの重み・配布の件数・回の結果を見る日数など）は、`ops_settings` などの表の行で持ち、コードに書かない。オーナーの業務に合わせて後で行を変えて直す前提。
@@ -57,6 +59,7 @@ RL01〜RL09 がすべてマージされたら、**1 つの DB で** 次を通し
 | 第 3 波 | RL17（2026-12-19 の本物のデータの通しで見つかった直し） | なし（第 2 波はマージ済み） |
 | 第 4 波 | RL18（2026-12-19 の仮決定） | RL17 |
 | 第 5 波 | RL21・RL22・RL23・RL24（1 月のモック版の書き出しと毎日の流し方） | なし（RL20 はマージ済み） |
+| 第 6 波 | RL25（第 5 波と並べて進められる）→ RL26（RL25 のあと） | 2026-12-19 のオーナーの答え（jan-mock-plan §5 の項目 19〜22） |
 | 後 | RL07（PR #577 のマージ待ち）・RL15（2 月以降） | |
 
 - 第 1 波のマイグレーション番号は重ならない（RL06a `0010`・RL10 `0011`・RL16 `0012`。RL09 は予約済みの `0009`）。番号の小さいものが後からマージされても、`migrate` は当たっていない番号を名前の順に当てる。
@@ -65,6 +68,7 @@ RL01〜RL09 がすべてマージされたら、**1 つの DB で** 次を通し
 - RL09 は RL06a・RL16 が無くても動く（あれば実施と契約開始日が入る）。
 - 第 5 波の 4 本は互いを待たない。マイグレーション番号は RL22 `0016`・RL23 `0017`・RL24 `0018`（RL21 は無し）。同じファイルを触るのは共通ファイルだけで、4 本とも `mod.rs`（`pub mod` と `#[cfg(test)] mod tests_rlNN;` の 2 行）と `cli.rs`（分岐と `USAGE` の 1 行）、RL22〜RL24 は `db.rs` の `MIGRATIONS` に 1 行。RL22 は `check.rs` の `flag_of` を `pub(crate)` にする 1 か所も触る（ほかのタスクは `check.rs` を触らない）。RL24 は `cli.rs` の定数 `DEFAULT_MIN_CALLS`・`DEFAULT_PROVISIONAL_FROM` を `pub(crate)` にする（値は変えない。ほかのタスクはこの 2 行を触らない）。README はどのタスクも触らない（毎日の流し方の節は設計役が書いた）。
 - RL21 は列（`scope_type`/`scope_id`・`member_id`）で分けるので、RL22・RL23 の書き出しも、どちらが先にマージされてもコードを変えずに分けられる。RL24 は書き出しを流さないので、RL21〜RL23 と独立。
+- 第 6 波: RL25 と RL26 は `summary_export.rs`（`FILE_NAMES`・`metrics.csv` の行）と `tests_rl18.rs` の同じテストを触るので、RL26 は RL25 のマージのあとに始める。第 5 波（RL21〜RL24）とは `summary_export.rs` を共有しない（RL21〜RL24 はこのファイルを触らない）ので、RL25 は第 5 波と並べて進められる。共通ファイルは決まりどおり 1 行ずつ（RL25 `0019`・RL26 `0020`）。RL25・RL26 の新しいファイル（`meetings_level.csv` は `scope_type`/`scope_id`、`batches_old.csv` は `member_id`）は、RL21 の列の決まりでそのまま人・ユニットごとに分かれる。
 - 組織の対応表と月の目標は、モック版の形が固まるまで仮の 1 チーム（RL18）。第 5 波はどれも DB の所属（`ops_unit_memberships`）から人・ユニットを決めるので、対応表を `org-import` で入れ替えればコードを変えずに本当のユニットで分かれる。
 
 ### 1 月の流し方（本物のデータ。手元で人が流す）
@@ -104,7 +108,7 @@ cargo run -q --bin rikurozi_ops -- export-summary --month <YYYY-MM> --as-of <日
 - 組織の対応表が無いときは、HubSpot の担当者 1 人を 1 メンバー・全員を 1 つの仮のユニットにした CSV で `org-import` すれば先へ進める。メンバー・ユニットの数はその仮の形の数になる（RL18 の `org-provisional` で作れる。対応表と目標はモック版の形が固まるまで現場に頼まない、2026-12-19 仮決定）。仮のチームには CS の人がいないので、CS の割り振り（RL05）は全部が未割り振りになる。
 - `detect-batches` は取引の項目に NULL の値があると止まり、`export-summary` は配布の回が多いと終わらない（直しは [RL17](RL17-jan-run-fixes.md)）。RL17 が入るまでは、`detect-batches` の前に `ops_deal_properties` の `hs_object_source`・`hs_object_source_detail_1` の NULL の行を消し、集計は `query` でビュー（`ops_v_member_daily_metrics` など）と `cs-status` を読む。
 - Zoom の分も入れると `export-summary` の `batches.csv`（リストの消化）が終わらなかったが、[RL19](RL19-consumption-by-batch-deals.md) で直った（手元の本物のデータで 1 か月 40 秒前後）。
-- `batches.csv` には、受け渡しの期間より前に配った回も出る（配布の回は数年前からの付け替えの履歴で作るが、架電は期間の分しか無い）。その行の `deals_called` は実際より少なく出る。古い回を外すかはオーナーに確認中で、外す形は設計役の案（[仮]、[RL20](RL20-batches-csv-member-and-data-from.md)）。外すなら、DB の設定 `list_batch.export_from` を期間の始まりにする（`sqlite3 <DB> "UPDATE ops_settings SET value = '<期間の始まり>' WHERE key = 'list_batch.export_from'"`。既定は空で外さない。`rikurozi_ops query` は読み取り専用で変えられない）。RL20 より前に作った DB は、外すかどうかによらず、書き出しの前に `init-db` を 1 回流す（`export-summary` は読み取り専用で開き、マイグレーションを当てない。設定の行が無いと、設定が空のままでも「設定 list_batch.export_from が無い」で止まる。上の `UPDATE` も行が無いと 0 行で黙って終わる）。RL20 で `batches.csv` の後ろに、配った相手（`member_id`）とリスト（`list_key`）の列が付いた。
+- `batches.csv` には、受け渡しの期間より前に配った回も出る（配布の回は数年前からの付け替えの履歴で作るが、架電は期間の分しか無い）。その行の `deals_called` は実際より少なく出る。2026-12-19 のオーナーの答え（仮）は「主の表からは外し、使ったことは内訳で残す」（jan-mock-plan §5 の項目 22）。[RL26](RL26-old-batches-breakdown.md) で設定の既定が `2026-09-01` になり、外した回のうちその月に架電した回が `batches_old.csv` に出る。RL26 が入る前に外すなら、DB の設定 `list_batch.export_from` を期間の始まりにする（`sqlite3 <DB> "UPDATE ops_settings SET value = '<期間の始まり>' WHERE key = 'list_batch.export_from'"`。RL26 の前の既定は空で外さない。RL26 のあとは、`init-db` で既定が空の DB も `2026-09-01` になる。`rikurozi_ops query` は読み取り専用で変えられない）。RL20 より前に作った DB は、外すかどうかによらず、書き出しの前に `init-db` を 1 回流す（`export-summary` は読み取り専用で開き、マイグレーションを当てない。設定の行が無いと、設定が空のままでも「設定 list_batch.export_from が無い」で止まる。上の `UPDATE` も行が無いと 0 行で黙って終わる）。RL20 で `batches.csv` の後ろに、配った相手（`member_id`）とリスト（`list_key`）の列が付いた。
 
 ### 毎日の流し方（RL21〜RL24 のあと。案）
 
