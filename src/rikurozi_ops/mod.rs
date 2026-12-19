@@ -24,6 +24,7 @@ pub mod stage_map;
 pub mod stale_export;
 pub mod summary_export;
 pub mod time;
+pub mod views_export;
 pub mod zoom_export;
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use super::{
     batches, call_match, calls_check_export, check, consumption, cs, cs_meetings, cs_steps, daily,
-    db, derive, ingest, org, readonly, report, summary_export, time,
+    db, derive, ingest, org, readonly, report, summary_export, time, views_export,
 };
 
 /// `--db` を省略したときの DB の場所。
@@ -70,6 +70,7 @@ const USAGE: &str = "\
   cs-step-set [--db PATH] --engagement N --step K [--scope-ref R] --to done|skipped|todo --member M [--evidence-kind K] [--evidence-ref R]  段階に済み・対象外を付ける
   ops-check [--db PATH] --from YYYY-MM-DD --to YYYY-MM-DD --out-dir DIR [--stages FILE] [--min-calls N]  取り込んだデータを点検する（欠けと食い違いの件数と一覧）
   export-summary [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR  月の予実・配布の回・CS の割り振りを CSV に書き出す
+  export-views [--db PATH] --in-dir DIR --as-of YYYY-MM-DD --out-dir DIR  書き出した CSV を見る人（メンバー・ユニット・全体）ごとに分ける
   export-stale [--db PATH] --as-of YYYY-MM-DD --out-dir DIR  ステータスの更新漏れの候補を CSV に書き出す
   run-daily [--db PATH] [--hubspot DIR] [--zoom DIR] --work-dir DIR [--org-dir DIR | --org-provisional] [--holidays FILE] [--stages FILE] [--allow-gap]  毎日の受け渡しを決まった順に取り込み、期間を台帳に残す
   export-calls-check [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR  架電数の照合（Zoom と HubSpot の差）を人・ユニット・部署ごとに CSV に書き出す
@@ -116,6 +117,7 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "cs-step-set" => cs_step_set(&args[1..], now, out, err),
         "ops-check" => ops_check(&args[1..], out, err),
         "export-summary" => export_summary_command(&args[1..], out, err),
+        "export-views" => export_views_command(&args[1..], out, err),
         "export-stale" => export_stale_command(&args[1..], out, err),
         "run-daily" => run_daily_command(&args[1..], now, out, err),
         "export-calls-check" => export_calls_check_command(&args[1..], out, err),
@@ -2101,6 +2103,58 @@ fn parse_run_daily_args(args: &[String]) -> Option<RunDailyArgs> {
         i += 2;
     }
     Some(parsed)
+}
+
+/// 書き出した CSV を、見る人（メンバー・ユニット・全体）ごとのディレクトリに分ける。
+///
+/// 出力は `files=N members=N units=N`。
+/// 書き出しに失敗したときは終了コード 1（入力の本文は出さない）。
+/// 引数を読む段階で止まるもの（引数の不足・知らない引数）は 2（2026-12-19 RL18 で揃えた）。
+fn export_views_command(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let usage_message = "引数が違う・足りません（export-views [--db PATH] --in-dir DIR --as-of YYYY-MM-DD --out-dir DIR）";
+    let Some(parsed) = parse_named_args(args, &["--in-dir", "--as-of", "--out-dir"]) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+    if !parsed.positional.is_empty() {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    }
+    let options = &parsed.options;
+    let (Some(in_dir), Some(as_of), Some(out_dir)) = (
+        option_value(options, "--in-dir"),
+        option_value(options, "--as-of"),
+        option_value(options, "--out-dir"),
+    ) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+
+    // DB には書かないので、読み取り専用で開く。
+    let path = db_path(parsed.db);
+    let result = read_only(&path, |conn| {
+        views_export::export_views(
+            conn,
+            std::path::Path::new(in_dir),
+            as_of,
+            std::path::Path::new(out_dir),
+        )
+    });
+
+    match result {
+        Ok(views) => {
+            let _ = writeln!(
+                out,
+                "files={} members={} units={}",
+                views.files, views.members, views.units
+            );
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
 }
 
 /// 読み取り専用で開き、`f` を実行する。失敗したら、設定の不備を調べる（`run_query` と同じ）。
