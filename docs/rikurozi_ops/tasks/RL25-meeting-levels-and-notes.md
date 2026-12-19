@@ -70,11 +70,11 @@
 | `meetings_held.non_decision_maker` | 商談（決裁者以外） | `meetings_held` | 商談属性が「担当者商談」の商談。meetings_level.csv |
 | `meetings_held.unknown_level` | 商談（役職不明） | `meetings_held` | 商談属性が空か、上の 3 つのどれでもない商談。別に数える（2026-12-19 仮決定）。meetings_level.csv |
 | `batches.deals_total` | 配った取引 | なし（`source` は空） | 回で配った時点の取引の数。後から増えた取引は入れない。batches.csv |
-| `batches.deals_called` | 架電した取引 | `calls` | 配った取引のうち、配った日から締め日（無ければ見る日）までに Zoom Phone の外向きの架電があった取引の数。HubSpot の通話では補わない。Zoom の通話の記録が無い日・人の架電は入らない（2026-12-19 仮決定）。batches.csv |
+| `batches.deals_called` | 架電した取引 | `calls` | 配った取引のうち、配った日から、締め日の前日と見る日の早い方までに Zoom Phone の外向きの架電があった取引の数。HubSpot の通話では補わない。Zoom の通話の記録が無い日・人の架電は入らない（2026-12-19 仮決定）。batches.csv |
 | `batches.deals_contact_only` | うちコンタクト経由だけ | `calls` | 架電した取引のうち、コンタクトを通してだけ結び付いた取引の数。batches.csv |
-| `batches.appointments` | 回のアポ | `appointments` | 回の取引が、配った日から list_batch.outcome_days 日以内にアポのステージに入った数（ステージの記録から数え、架電の記録は使わない）。batches.csv |
-| `batches.meetings_held` | 回の商談 | `meetings_held` | 同じく商談の数。batches.csv |
-| `batches.won` | 回の成約 | `won` | 同じく成約の数。batches.csv |
+| `batches.appointments` | 回のアポ | `appointments` | 回の取引のうち、配った日から list_batch.outcome_days 日以内にアポのステージに入った取引の数（ステージの記録から数え、架電の記録は使わない）。同じ取引を後の回でも配ったときは、アポの日以前で最も新しい回に付く。そのため progress.csv のアポの数とは合わない。batches.csv |
+| `batches.meetings_held` | 回の商談 | `meetings_held` | 同じく商談をした取引の数（付く回の決め方も同じ）。batches.csv |
+| `batches.won` | 回の成約 | `won` | 同じく成約した取引の数（付く回の決め方も同じ）。batches.csv |
 
 - 文に `,` を含めない（含めるなら `csv_field` を通す）。今の 9 行と同じく `csv_field` を通す。
 - 9 指標の行は変えない。
@@ -86,7 +86,7 @@
 1. 同じメンバー・同じ日に、区分が `decider`・`approver`・`person`・NULL の商談の出来事（集計に使う版の `source_event_key`）を 1 件ずつ足すと、ビューのその行が `meetings_held = 4`・`decision_maker = 2`・`non_decision_maker = 1`・`unknown_level = 1`。
 2. ビューの `meetings_held` が、どの (業務日, メンバー) でも `ops_v_member_daily_metrics` の `meetings_held` と同じ（テストの DB の全部の行で比べる）。契約種別が `CS-` で始まる取引の商談・別の版の出来事は、どちらにも入らない。
 3. `meetings_level.csv`: 見出しが上のとおり。各行で `meetings_held = decision_maker + non_decision_maker + unknown_level`。`member` の行の `meetings_held` が、`progress.csv` の同じメンバーの `metric = 'meetings_held'` の `actual` と同じ（unit・department も同じ）。値は期待値として **値で** 書く。
-4. `metrics.csv` が 19 行（見出し + 18）。後ろの 9 行の `metric` の並びが上の表のとおり。`batches.deals_called` の `source` が `zoom_phone`、`fallback_source` が空。設定 `metrics.calls_fallback_source` を `hubspot` にしても、`batches.deals_called` の `fallback_source` は空のまま（`calls` の行は今のまま `hubspot`）。
+4. `metrics.csv` が 19 行（見出し + 18）。後ろの 9 行の `metric` の並びが上の表のとおり。`batches.deals_called` の `source` が `zoom_phone`、`fallback_source` が空。設定 `metrics.calls_fallback_source` が既定の `hubspot` のままでも、`''` にしても、`batches.deals_called` の `fallback_source` は空のまま（`calls` の行の `fallback_source` は設定の値）。
 5. `meetings_level.csv` の先頭が BOM。`out_dir` にファイルがあればエラーで何も足さない（RL14 のテストと同じ確かめ方）。
 
 ## 受け入れ条件
