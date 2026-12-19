@@ -1,9 +1,12 @@
-//! ステータスの更新漏れの候補を書き出す（RL23）。
+//! ステータスの更新漏れの候補を書き出す（RL23。RL27 で直近の日数に絞る）。
 //!
-//! 仕様: `docs/rikurozi_ops/tasks/RL23-export-stale-deals.md`
+//! 仕様: `docs/rikurozi_ops/tasks/RL23-export-stale-deals.md`・`docs/rikurozi_ops/tasks/RL27-stale-recent-days.md`
 //! 決定: `docs/architecture/rikurozi-ops-jan-mock-plan.md` §1.1（ユニット長・MGR に見せる「ステータスの更新の漏れの候補」）。
 //!       候補の決まりと日数（`stale.meeting_grace_days`・`stale.no_date_days`）は設計役の案（オーナー未合意）。
 //!       値の既定は `migrations/0017_stale_deals_export.sql` の設定の行（行を変えれば戻せる）。
+//!       直近の日数で絞ること（`stale.recent_days`）は §5 の項目 23（2026-12-19 オーナー、仮）。
+//!       どちらの日を見るかと、設定の組み合わせの検査は設計役の案（オーナー未合意）。
+//!       値の既定は `migrations/0021_stale_recent_days.sql` の設定の行（行を変えれば戻せる）。
 //!
 //! - アポのステージに入ったまま、商談予定日を過ぎても商談実施・失注などへ動いていない取引を、
 //!   取引の担当ごとに候補として出す。取引名・会社名は出さない（ID と数だけ。§5 の項目 5）。
@@ -44,6 +47,8 @@ const SUMMARY_HEADER: &str = "scope_type,scope_id,meeting_overdue,meeting_date_m
 const KEY_MEETING_GRACE_DAYS: &str = "stale.meeting_grace_days";
 /// 設定 `stale.no_date_days` のキー（[仮] の値。RL23）。
 const KEY_NO_DATE_DAYS: &str = "stale.no_date_days";
+/// 設定 `stale.recent_days` のキー（[仮] の値。RL27）。
+const KEY_RECENT_DAYS: &str = "stale.recent_days";
 /// 設定 `funnel.fs_exclude_contract_prefix` のキー（RL16。FS の数から外す契約種別の頭）。
 const KEY_FS_EXCLUDE_CONTRACT_PREFIX: &str = "funnel.fs_exclude_contract_prefix";
 
@@ -140,6 +145,7 @@ struct MemberScope {
 /// - `out_dir` は無いか空のディレクトリ（何かあればエラーで、何も書かない）。
 /// - DB には書かない。途中でエラーになったら、書きかけのファイルを消す。
 /// - 2 つのファイルは UTF-8・見出しあり・カンマ区切り。先頭に BOM を付ける。
+/// - 設定 `stale.recent_days` は `stale.meeting_grace_days` と `stale.no_date_days` より大きくないとエラー（RL27）。
 pub fn export_stale(conn: &Connection, as_of: &str, out_dir: &Path) -> Result<StaleExport> {
     let as_of_day = parse_day(as_of)?;
     let as_of = as_of_day.format("%Y-%m-%d").to_string();
@@ -150,6 +156,11 @@ pub fn export_stale(conn: &Connection, as_of: &str, out_dir: &Path) -> Result<St
     // 設定。行が無い・形が違えばエラー（ここで止まったら何も書かない）。
     let grace_days = read_non_negative_integer(conn, KEY_MEETING_GRACE_DAYS)?;
     let no_date_days = read_non_negative_integer(conn, KEY_NO_DATE_DAYS)?;
+    let recent_days = read_non_negative_integer(conn, KEY_RECENT_DAYS)?;
+    // 片方の種類の候補が必ず 0 件になる組み合わせは黙って通さない（RL27）。
+    if recent_days <= grace_days || recent_days <= no_date_days {
+        bail!("設定 {KEY_RECENT_DAYS} は {KEY_MEETING_GRACE_DAYS} と {KEY_NO_DATE_DAYS} より大きくしてください");
+    }
     let rule_version = derive::rule_version_setting(conn)?;
     let exclude_prefix = read_contract_prefix(conn)?;
 
@@ -157,7 +168,7 @@ pub fn export_stale(conn: &Connection, as_of: &str, out_dir: &Path) -> Result<St
     let deals = read_deals(conn, &as_of, rule_version, &exclude_prefix)?;
     let mut rows = Vec::new();
     for deal in &deals {
-        if let Some(row) = classify_deal(as_of_day, deal, grace_days, no_date_days)? {
+        if let Some(row) = classify_deal(as_of_day, deal, grace_days, no_date_days, recent_days)? {
             rows.push(row);
         }
     }
@@ -215,11 +226,15 @@ fn parse_meeting_date(raw: Option<&str>) -> Option<NaiveDate> {
 /// - 商談予定日が無い: 入った日 + `no_date_days` 日 < `as_of` なら `meeting_date_missing`
 ///   （日数は `as_of` − 入った日）。入った日が分からない取引は候補にしない。
 /// - 商談予定日が入った日より前（前の商談の日が残っている）でも、決まりどおりに扱う（取り除かない）。
+/// - RL27: どちらの種類も、日数（`days_overdue`）が `recent_days` 以下のものだけ候補にする
+///   （`days_overdue` > `recent_days` なら候補でない）。商談予定日がある取引は、入った日が新しくても
+///   商談予定日で判定する（RL23 で `meeting_overdue` を商談予定日だけで決めているのと揃える）。
 fn classify_deal(
     as_of: NaiveDate,
     deal: &DealRow,
     grace_days: i64,
     no_date_days: i64,
+    recent_days: i64,
 ) -> Result<Option<StaleRow>> {
     let entered_date = match deal.entered_at.as_deref() {
         Some(entered_at) => Some(jst_day(entered_at)?),
@@ -236,7 +251,7 @@ fn classify_deal(
         Some(meeting) => {
             // 商談予定日 + grace_days < as_of ⇔ as_of − 商談予定日 > grace_days。
             let days = (as_of - meeting).num_days();
-            if days <= grace_days {
+            if days <= grace_days || days > recent_days {
                 return Ok(None);
             }
             (Kind::MeetingOverdue, days)
@@ -246,7 +261,7 @@ fn classify_deal(
                 return Ok(None);
             };
             let days = (as_of - entered).num_days();
-            if days <= no_date_days {
+            if days <= no_date_days || days > recent_days {
                 return Ok(None);
             }
             (Kind::MeetingDateMissing, days)
