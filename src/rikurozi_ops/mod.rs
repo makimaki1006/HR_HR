@@ -94,6 +94,8 @@ mod tests_rl30;
 #[cfg(test)]
 mod tests_rl31;
 #[cfg(test)]
+mod tests_rl32;
+#[cfg(test)]
 mod tests_rl33;
 #[cfg(test)]
 mod tests_rl34;
