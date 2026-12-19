@@ -65,6 +65,8 @@
 
 （2026-12-19 追記: 商談の 3 行の文は [RL29](RL29-meeting-level-input-note.md) で「商談属性の入力は 2026-10 から。それより前は不明が多い。」を足した。下の表は足したあとの文。§5 の項目 24）
 
+（2026-12-19 追記: 配った回の 4 行（`batches.deals_total`・`batches.appointments`・`batches.meetings_held`・`batches.won`）の文は [RL30](RL30-batches-mismatch-note.md) で、表の範囲と今月の予実と合わない理由を足した。下の表は足したあとの文。§5 の項目 29）
+
 9 指標の行のあとに、次の 9 行をこの順で足す（見出しは変えない）。`label`・`note` の文はコードの定数で持つ（文は設計役の案。直すときはこの仕様書と同じ文にする）。`source` は、その行の「元の指標」の `ops_metric_definitions` の `month` に有効な版の `source`（元の指標が「なし」の行は空）。`fallback_source` はどの行も空。
 
 | metric | label | 元の指標 | note |
@@ -72,12 +74,12 @@
 | `meetings_held.decision_maker` | 商談（決裁者） | `meetings_held` | 商談属性が「決定者商談」か「決裁者商談」の商談。接触の「決定者以上」と同じ分け方。商談属性の入力は 2026-10 から。それより前は不明が多い。meetings_level.csv |
 | `meetings_held.non_decision_maker` | 商談（決裁者以外） | `meetings_held` | 商談属性が「担当者商談」の商談。商談属性の入力は 2026-10 から。それより前は不明が多い。meetings_level.csv |
 | `meetings_held.unknown_level` | 商談（役職不明） | `meetings_held` | 商談属性が空か、上の 3 つのどれでもない商談。別に数える（2026-12-19 仮決定）。商談属性の入力は 2026-10 から。それより前は不明が多い。meetings_level.csv |
-| `batches.deals_total` | 配った取引 | なし（`source` は空） | 回で配った時点の取引の数。後から増えた取引は入れない。batches.csv |
+| `batches.deals_total` | 配った取引 | なし（`source` は空） | batches.csv の行は list_batch.export_from（既定 2026-09-01）から見る日までに配った回のうち、今月に数が動きうる回（配った日が今月 1 日の list_batch.outcome_days 日前以後か、締め日が無いか今月 1 日より後の回）。締め日を過ぎた回も入る（今月配った回だけではない）。この列は回で配った時点の取引の数で、後から増えた取引は入れない。batches.csv |
 | `batches.deals_called` | 架電した取引 | `calls` | 配った取引のうち、配った日から、締め日の前日と見る日の早い方までに Zoom Phone の外向きの架電があった取引の数。HubSpot の通話では補わない。Zoom の通話の記録が無い日・人の架電は入らない（2026-12-19 仮決定）。batches.csv |
 | `batches.deals_contact_only` | うちコンタクト経由だけ | `calls` | 架電した取引のうち、コンタクトを通してだけ結び付いた取引の数。batches.csv |
-| `batches.appointments` | 回のアポ | `appointments` | 回の取引のうち、配った日から list_batch.outcome_days 日以内にアポのステージに入った取引の数（ステージの記録から数え、架電の記録は使わない）。同じ取引を後の回でも配ったときは、アポの日以前で最も新しい回に付く。そのため progress.csv のアポの数とは合わない。batches.csv |
-| `batches.meetings_held` | 回の商談 | `meetings_held` | 同じく商談をした取引の数（付く回の決め方も同じ）。batches.csv |
-| `batches.won` | 回の成約 | `won` | 同じく成約した取引の数（付く回の決め方も同じ）。batches.csv |
+| `batches.appointments` | 回のアポ | `appointments` | 回の取引のうち、配った日から list_batch.outcome_days 日以内にアポのステージに入った取引の数（ステージの記録から数え、架電の記録は使わない）。同じ取引を後の回でも配ったときは、アポの日以前で最も新しい回に付く。progress.csv のアポの数（今月アポのステージに入った取引）とは合わない。理由は 3 つ: 配った日から数えるので前の月に入ったアポも入る・回で配っていない取引のアポは入らない・list_batch.export_from より前に配った回のアポは入らない。batches.csv |
+| `batches.meetings_held` | 回の商談 | `meetings_held` | 同じく商談をした取引の数（付く回の決め方も同じ）。同じ理由で progress.csv の商談の数とは合わない。batches.csv |
+| `batches.won` | 回の成約 | `won` | 同じく成約した取引の数（付く回の決め方も同じ）。同じ理由で progress.csv の成約の数とは合わない。batches.csv |
 
 - 文に `,` を含めない（含めるなら `csv_field` を通す）。今の 9 行と同じく `csv_field` を通す。
 - 9 指標の行は変えない。
