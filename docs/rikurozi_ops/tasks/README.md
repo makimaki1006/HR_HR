@@ -37,6 +37,9 @@
 | [RL27](RL27-stale-recent-days.md) | 更新漏れの候補を直近の日数（既定 90 日）に絞る | RL23 | 触らない | `0021` |
 | [RL28](RL28-views-members-with-rows.md) | 見せ分けを行のある人だけにし、架電数の照合を管理向けだけにする | RL21・RL22 | 触らない | `0022` |
 | [RL29](RL29-meeting-level-input-note.md) | 商談の役職の内訳に、商談属性の入力が始まった月を注記する | RL25・RL26 | 触らない | なし |
+| [RL30](RL30-batches-mismatch-note.md) | 配った回の表に、範囲と今月の予実と合わない理由を注記する | RL25・RL26・RL29 | 触らない | なし |
+| [RL31](RL31-unit-members-wide.md) | ユニットのフォルダに、配下のメンバーを列に並べた横長の表を出す | RL21・RL28 | 触らない | なし |
+| [RL32](RL32-views-overview.md) | 見る人ごとのフォルダに、主な数だけのまとめを出す | RL31 | 触らない | なし |
 
 - RL02 と RL03 は RL01 のマージ後に並べて進められる。RL04 からは RL04 → RL05 → RL06 → RL07 の順（前のタスクのサンプルと出来事を使う）。RL07 は HR_HR PR #577 のマージも待つ。RL08 は RL03 のあと、RL04〜RL07 と並べて進められる。RL09 は RL06 のあと、RL07 と並べて進められる。
 - [仮] と書いた値（進め方の型・割り振りの重み・配布の件数・回の結果を見る日数など）は、`ops_settings` などの表の行で持ち、コードに書かない。オーナーの業務に合わせて後で行を変えて直す前提。
@@ -64,6 +67,7 @@ RL01〜RL09 がすべてマージされたら、**1 つの DB で** 次を通し
 | 第 5 波 | RL21・RL22・RL23・RL24（1 月のモック版の書き出しと毎日の流し方） | なし（RL20 はマージ済み） |
 | 第 6 波 | RL25（第 5 波と並べて進められる）→ RL26（RL25 のあと） | 2026-12-19 のオーナーの答え（jan-mock-plan §5 の項目 19〜22） |
 | 第 7 波 | RL27・RL28・RL29（3 本とも並べて進められる） | なし（第 6 波はマージ済み。2026-12-19 のオーナーの答え、jan-mock-plan §5 の項目 23〜26） |
+| 第 8 波 | RL30・RL31（並べて進められる）→ RL32（RL31 のあと） | なし（第 7 波はマージ済み。2026-12-19 のオーナーの答え、jan-mock-plan §5 の項目 27〜30） |
 | 後 | RL07（PR #577 のマージ待ち）・RL15（2 月以降） | |
 
 - 第 1 波のマイグレーション番号は重ならない（RL06a `0010`・RL10 `0011`・RL16 `0012`。RL09 は予約済みの `0009`）。番号の小さいものが後からマージされても、`migrate` は当たっていない番号を名前の順に当てる。
@@ -74,6 +78,7 @@ RL01〜RL09 がすべてマージされたら、**1 つの DB で** 次を通し
 - RL21 は列（`scope_type`/`scope_id`・`member_id`）で分けるので、RL22・RL23 の書き出しも、どちらが先にマージされてもコードを変えずに分けられる。RL24 は書き出しを流さないので、RL21〜RL23 と独立。
 - 第 6 波: RL25 と RL26 は `summary_export.rs`（`FILE_NAMES`・`metrics.csv` の行）と `tests_rl18.rs` の同じテストを触るので、RL26 は RL25 のマージのあとに始める。第 5 波（RL21〜RL24）とは `summary_export.rs` を共有しない（RL21〜RL24 はこのファイルを触らない）ので、RL25 は第 5 波と並べて進められる。共通ファイルは決まりどおり 1 行ずつ（RL25 `0019`・RL26 `0020`）。RL25・RL26 の新しいファイル（`meetings_level.csv` は `scope_type`/`scope_id`、`batches_old.csv` は `member_id`）は、RL21 の列の決まりでそのまま人・ユニットごとに分かれる。
 - 第 7 波の 3 本は互いを待たない。触るコードのファイルが重ならない（RL27 は `stale_export.rs`、RL28 は `views_export.rs` と `tests_rl21.rs`、RL29 は `summary_export.rs`）。共通ファイルは決まりどおり 1 行ずつ: 3 本とも `mod.rs`（`#[cfg(test)] mod tests_rlNN;` の 1 行）、RL27・RL28 は `db.rs` の `MIGRATIONS` に 1 行（RL27 `0021`・RL28 `0022`）。`cli.rs` はどれも触らない。
+- 第 8 波: RL30 と RL31 は触るコードのファイルが重ならない（RL30 は `summary_export.rs` と `tests_rl29.rs` の定数 1 つ、RL31 は `views_export.rs` と新しい `views_wide.rs`）。RL32 は RL31 が `pub(super)` にした `views_export.rs` の型と、RL31 が足した呼び出しの場所を使うので、RL31 のマージのあとに始める。RL32 と RL30 は重ならない。共通ファイルは `mod.rs` だけ（RL30 は `#[cfg(test)] mod tests_rl30;` の 1 行、RL31・RL32 は `mod views_wide;`・`mod views_overview;`（`pub` を付けない）とテストの 2 行）。マイグレーション・`cli.rs`・`db.rs` はどれも触らない。RL31・RL32 の新しいファイル（`members_wide.csv`・`overview.csv`）は `export-views` が書く出力で、`export-views` の入力の列の決まり（RL21）は変えない。
 - 組織の対応表と月の目標は、モック版の形が固まるまで仮の 1 チーム（RL18）。第 5 波はどれも DB の所属（`ops_unit_memberships`）から人・ユニットを決めるので、対応表を `org-import` で入れ替えればコードを変えずに本当のユニットで分かれる。
 
 ### 1 月の流し方（本物のデータ。手元で人が流す）
