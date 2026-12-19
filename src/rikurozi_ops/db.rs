@@ -80,6 +80,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("migrations/0020_old_batches.sql"),
     ),
     (
+        "0021_stale_recent_days",
+        include_str!("migrations/0021_stale_recent_days.sql"),
+    ),
+    (
         "0022_views_manage_only",
         include_str!("migrations/0022_views_manage_only.sql"),
     ),
