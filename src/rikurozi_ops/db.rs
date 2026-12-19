@@ -60,6 +60,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("migrations/0015_batches_export.sql"),
     ),
     (
+        "0018_handoff_imports",
+        include_str!("migrations/0018_handoff_imports.sql"),
+    ),
+    (
         "0019_meeting_levels",
         include_str!("migrations/0019_meeting_levels.sql"),
     ),

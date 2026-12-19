@@ -11,6 +11,7 @@ pub mod consumption;
 pub mod cs;
 pub mod cs_meetings;
 pub mod cs_steps;
+pub mod daily;
 pub mod db;
 pub mod derive;
 pub mod hubspot_export;
@@ -61,5 +62,7 @@ mod tests_rl18;
 mod tests_rl19;
 #[cfg(test)]
 mod tests_rl20;
+#[cfg(test)]
+mod tests_rl24;
 #[cfg(test)]
 mod tests_rl25;
