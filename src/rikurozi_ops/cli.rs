@@ -70,6 +70,7 @@ const USAGE: &str = "\
   cs-step-set [--db PATH] --engagement N --step K [--scope-ref R] --to done|skipped|todo --member M [--evidence-kind K] [--evidence-ref R]  段階に済み・対象外を付ける
   ops-check [--db PATH] --from YYYY-MM-DD --to YYYY-MM-DD --out-dir DIR [--stages FILE] [--min-calls N]  取り込んだデータを点検する（欠けと食い違いの件数と一覧）
   export-summary [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR  月の予実・配布の回・CS の割り振りを CSV に書き出す
+  export-stale [--db PATH] --as-of YYYY-MM-DD --out-dir DIR  ステータスの更新漏れの候補を CSV に書き出す
   run-daily [--db PATH] [--hubspot DIR] [--zoom DIR] --work-dir DIR [--org-dir DIR | --org-provisional] [--holidays FILE] [--stages FILE] [--allow-gap]  毎日の受け渡しを決まった順に取り込み、期間を台帳に残す
   export-calls-check [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR  架電数の照合（Zoom と HubSpot の差）を人・ユニット・部署ごとに CSV に書き出す
 --db を省略したときは環境変数 RIKUROZI_OPS_DB_PATH、無ければ data/rikurozi_ops/mock.db";
@@ -115,6 +116,7 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "cs-step-set" => cs_step_set(&args[1..], now, out, err),
         "ops-check" => ops_check(&args[1..], out, err),
         "export-summary" => export_summary_command(&args[1..], out, err),
+        "export-stale" => export_stale_command(&args[1..], out, err),
         "run-daily" => run_daily_command(&args[1..], now, out, err),
         "export-calls-check" => export_calls_check_command(&args[1..], out, err),
         _ => {
@@ -1978,6 +1980,49 @@ fn export_calls_check_command(args: &[String], out: &mut dyn Write, err: &mut dy
                 "rows={} flagged_days={}",
                 export.rows, export.flagged_days
             );
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// ステータスの更新漏れの候補を書き出す。
+///
+/// 出力は `deals=N`。
+/// 書き出しに失敗したときは終了コード 1（入力の本文は出さない）。
+/// 引数を読む段階で止まるもの（引数の不足・知らない引数）は 2（2026-12-19 RL18 の決まり）。
+fn export_stale_command(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let usage_message =
+        "引数が違う・足りません（export-stale [--db PATH] --as-of YYYY-MM-DD --out-dir DIR）";
+    let Some(parsed) = parse_named_args(args, &["--as-of", "--out-dir"]) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+    if !parsed.positional.is_empty() {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    }
+    let options = &parsed.options;
+    let (Some(as_of), Some(out_dir)) = (
+        option_value(options, "--as-of"),
+        option_value(options, "--out-dir"),
+    ) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+
+    // DB には書かないので、読み取り専用で開く。
+    let path = db_path(parsed.db);
+    let result = read_only(&path, |conn| {
+        super::stale_export::export_stale(conn, as_of, std::path::Path::new(out_dir))
+    });
+
+    match result {
+        Ok(summary) => {
+            let _ = writeln!(out, "deals={}", summary.deals);
             0
         }
         Err(e) => {
