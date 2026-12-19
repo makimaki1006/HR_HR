@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use super::consumption::parse_day;
 use super::db::sqlite_reason;
 use super::summary_export::csv_line;
+use super::views_wide;
 
 /// 分けた結果（CLI の出力に使う数）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,25 +112,27 @@ struct SourceRow {
 }
 
 /// 1 つの出力ファイルの中身。
+///
+/// `views_wide.rs`（RL31）からも使うので `pub(super)`（中身と意味は変えない）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Content {
+pub(super) struct Content {
     /// 見出しの行（元の CSV の 1 行目）。
-    header: String,
+    pub(super) header: String,
     /// 行（元の CSV の 1 行の文字列）。
-    rows: Vec<String>,
+    pub(super) rows: Vec<String>,
 }
 
 /// 出力先 1 つぶんの、ファイル名 → 中身。
-type Files = BTreeMap<String, Content>;
+pub(super) type Files = BTreeMap<String, Content>;
 
 /// 書くもの（出力先ごと）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Plan {
-    all: Files,
+pub(super) struct Plan {
+    pub(super) all: Files,
     /// `unit_id` → ファイル。
-    units: BTreeMap<String, Files>,
+    pub(super) units: BTreeMap<String, Files>,
     /// `member_id` → ファイル。
-    members: BTreeMap<String, Files>,
+    pub(super) members: BTreeMap<String, Files>,
 }
 
 /// `in_dir` の直下のサブディレクトリにある CSV を、見る人ごとのディレクトリに分けて `out_dir` に書く。
@@ -140,6 +143,7 @@ struct Plan {
 /// - 設定 `views.manage_only_files` の行が無ければエラー（`init-db` を流す）。値の形が違えばエラー。
 /// - 途中でエラーになったら、書きかけのものを消す（`export-summary` と同じ）。
 /// - 出力は `all/`・`units/<unit_id>/`・`members/<member_id>/` と `index.csv`。
+///   ユニットのフォルダには `members_wide.csv` も置く（RL31）。
 ///   ファイルは UTF-8・先頭に BOM・行の区切りは `\n`。
 pub fn export_views(
     conn: &Connection,
@@ -160,7 +164,10 @@ pub fn export_views(
     let member_units = read_memberships(conn, &as_of)?;
     let members_in_db = read_members(conn)?;
     let sources = read_sources(in_dir, &manage_only)?;
-    let plan = build_plan(&sources, &units, &member_units)?;
+    let mut plan = build_plan(&sources, &units, &member_units)?;
+    // ユニットのフォルダに、配下のメンバーを列に並べた横長の表を足す（RL31）。
+    // ここでエラーになっても、まだ何も書いていない。
+    views_wide::add_members_wide(&mut plan)?;
     let index = index_content(&plan, &units, &member_units, &members_in_db);
 
     // 書く。途中で失敗したら、書きかけたものを消す（自分で作ったディレクトリも消す）。
