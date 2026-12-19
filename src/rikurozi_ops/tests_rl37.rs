@@ -72,7 +72,7 @@ const NOTE_APPOINTMENTS: &str = "ランクは取引の今の値（同じ取引�
 const NOTE_RANK_UNKNOWN: &str =
     "ランクが空の取引・まだ受け渡しで項目を読んでいない取引（受け渡しに項目が無いときは全部）";
 const NOTE_ENGAGEMENTS: &str = "受注日が直近の案件（設定 cs_export.recent_days。既定 180 日）";
-const NOTE_UNASSIGNED: &str = "担当のいない案件（unmapped・unassigned）。管理のまとめにだけ出す";
+const NOTE_UNASSIGNED: &str = "担当のいない案件（unassigned。cs-suggest が割り振りの候補を出す対象と同じ）。HubSpot に担当はいるが対応表に無い案件（unmapped）は入れない。管理のまとめにだけ出す";
 const NOTE_OVERDUE_STEPS: &str =
     "1 月は段の済みを付けないので期限の来た段は全部期限切れに数える（§5 の項目 31）";
 
@@ -318,7 +318,8 @@ fn expected_all() -> Vec<String> {
     ));
     rows.extend([
         format!("cs_engagements,engagements,CS の案件,all,,4,,{NOTE_ENGAGEMENTS}"),
-        format!("cs_engagements,unassigned,割り振り待ちの案件,all,,2,,{NOTE_UNASSIGNED}"),
+        // 割り振り待ちは `unassigned` の e-3 だけ（`unmapped` の e-4 は入れない。RL37b）。
+        format!("cs_engagements,unassigned,割り振り待ちの案件,all,,1,,{NOTE_UNASSIGNED}"),
         "cs_engagements,with_overdue_steps,期限切れの段がある案件,all,,2,,".to_string(),
         "cs_steps,open_steps,まだ済んでいない段,all,,4,,".to_string(),
         format!("cs_steps,overdue_steps,期限切れの段,all,,3,,{NOTE_OVERDUE_STEPS}"),
@@ -369,21 +370,9 @@ fn ユニットのまとめは自分の範囲と配下の案件だけ() {
         ranks("unit", "u-fs-1", [""; 8])
     );
     assert!(section(&rows, "benchmarks").is_empty());
-    // 担当の案件が無いユニットは 0（割り振り待ちの行は出さない）。
-    assert_eq!(
-        section(&rows, "cs_engagements"),
-        vec![
-            format!("cs_engagements,engagements,CS の案件,unit,u-fs-1,0,,{NOTE_ENGAGEMENTS}"),
-            "cs_engagements,with_overdue_steps,期限切れの段がある案件,unit,u-fs-1,0,,".to_string(),
-        ]
-    );
-    assert_eq!(
-        section(&rows, "cs_steps"),
-        vec![
-            "cs_steps,open_steps,まだ済んでいない段,unit,u-fs-1,0,,".to_string(),
-            format!("cs_steps,overdue_steps,期限切れの段,unit,u-fs-1,0,,{NOTE_OVERDUE_STEPS}"),
-        ]
-    );
+    // CS の案件も段も無いユニットには CS の節を出さない（RL37b）。
+    assert!(section(&rows, "cs_engagements").is_empty());
+    assert!(section(&rows, "cs_steps").is_empty());
 
     // 行が 1 つも無いユニットも、同じ label の行が空で出る。
     let rows = overview(&out_dir, "units/u-fs-2");
@@ -564,11 +553,117 @@ fn 管理向けにしたファイルはユニットとメンバーのまとめ�
         );
         // 管理向けにしていないファイルの節はそのまま出る。
         assert!(!section(&rows, "yomi_level").is_empty(), "{relative}: yomi");
+    }
+    // CS の案件を担当しているフォルダには、管理向けにしていない cs_engagements の節が出る。
+    for relative in ["units/u-cs-1", "members/m-006"] {
+        let rows = overview(&out_dir, relative);
         assert!(
             !section(&rows, "cs_engagements").is_empty(),
             "{relative}: cs_engagements"
         );
     }
+}
+
+#[test]
+fn cs_の節は担当の案件か段のあるフォルダにだけ出る() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = sample_db(&dir);
+    let in_dir = dir.path().join("in");
+    write_inputs(&in_dir);
+    // m-007 は案件だけあって、まだ済んでいない段が無い。
+    let mut engagements = vec![ENGAGEMENTS_HEADER.to_string()];
+    engagements.extend(engagement_rows());
+    engagements.push(engagement("e-5", "m-007", "assigned", "0"));
+    write_csv(&in_dir.join("cs/cs_engagements.csv"), &engagements);
+    let out_dir = dir.path().join("views");
+
+    export_views(&db_path, &in_dir, &out_dir);
+
+    // FS の人・ユニットのまとめには CS の行が 1 つも無い（0 の行も出さない）。
+    for relative in [
+        "units/u-fs-1",
+        "units/u-fs-2",
+        "members/m-001",
+        "members/m-002",
+    ] {
+        let rows = overview(&out_dir, relative);
+        assert!(
+            section(&rows, "cs_engagements").is_empty(),
+            "{relative}: cs_engagements"
+        );
+        assert!(
+            section(&rows, "cs_steps").is_empty(),
+            "{relative}: cs_steps"
+        );
+        // CS のファイル自体は見出しだけで置かれている（見せ分けは変えない）。
+        assert!(out_dir.join(relative).join("cs_engagements.csv").exists());
+    }
+
+    // 案件があって段が無い CS の人は、段の節が 0 で出る（日によって形を変えない）。
+    let rows = overview(&out_dir, "members/m-007");
+    assert_eq!(
+        section(&rows, "cs_engagements"),
+        vec![
+            format!("cs_engagements,engagements,CS の案件,member,m-007,1,,{NOTE_ENGAGEMENTS}"),
+            "cs_engagements,with_overdue_steps,期限切れの段がある案件,member,m-007,0,,".to_string(),
+        ]
+    );
+    assert_eq!(
+        section(&rows, "cs_steps"),
+        vec![
+            "cs_steps,open_steps,まだ済んでいない段,member,m-007,0,,".to_string(),
+            format!("cs_steps,overdue_steps,期限切れの段,member,m-007,0,,{NOTE_OVERDUE_STEPS}"),
+        ]
+    );
+    // CS のユニットは配下 2 人の案件。
+    let rows = overview(&out_dir, "units/u-cs-1");
+    assert_eq!(
+        section(&rows, "cs_engagements")[0],
+        format!("cs_engagements,engagements,CS の案件,unit,u-cs-1,3,,{NOTE_ENGAGEMENTS}")
+    );
+}
+
+#[test]
+fn 割り振り待ちは_unassigned_だけを数え管理は案件が無くても_0_で出る() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = sample_db(&dir);
+    let in_dir = dir.path().join("in");
+    write_inputs(&in_dir);
+    // unmapped だけ（HubSpot に担当はいるが対応表に無い）なら割り振り待ちは 0。
+    let engagements = vec![
+        ENGAGEMENTS_HEADER.to_string(),
+        engagement("e-1", "", "unmapped", "0"),
+        engagement("e-2", "", "unmapped", "1"),
+    ];
+    write_csv(&in_dir.join("cs/cs_engagements.csv"), &engagements);
+    write_csv(&in_dir.join("cs/cs_steps.csv"), &[STEPS_HEADER.to_string()]);
+    let out_dir = dir.path().join("views");
+
+    export_views(&db_path, &in_dir, &out_dir);
+
+    let all = overview(&out_dir, "all");
+    assert_eq!(
+        section(&all, "cs_engagements"),
+        vec![
+            format!("cs_engagements,engagements,CS の案件,all,,2,,{NOTE_ENGAGEMENTS}"),
+            format!("cs_engagements,unassigned,割り振り待ちの案件,all,,0,,{NOTE_UNASSIGNED}"),
+            "cs_engagements,with_overdue_steps,期限切れの段がある案件,all,,1,,".to_string(),
+        ]
+    );
+    // 段が無くても all/ には 0 の行が出る。
+    assert_eq!(
+        section(&all, "cs_steps"),
+        vec![
+            "cs_steps,open_steps,まだ済んでいない段,all,,0,,".to_string(),
+            format!("cs_steps,overdue_steps,期限切れの段,all,,0,,{NOTE_OVERDUE_STEPS}"),
+        ]
+    );
+    // 担当が付いていない案件しか無いので、どのユニット・メンバーにも CS の節が無い。
+    for relative in ["units/u-cs-1", "units/u-fs-1"] {
+        let rows = overview(&out_dir, relative);
+        assert!(section(&rows, "cs_engagements").is_empty(), "{relative}");
+    }
+    assert!(!out_dir.join("members/m-006").exists());
 }
 
 #[test]

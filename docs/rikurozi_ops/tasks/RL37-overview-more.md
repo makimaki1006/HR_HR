@@ -51,7 +51,7 @@ RL32 の節の行の位置を変えないため、足す節はすべて後ろに
 | `yomi_level` | `yomi`・`yomi_a`・`yomi_b`・`yomi_c`・`yomi_d`・`yomi_unknown` | ヨミ（合計）・ヨミ A・ヨミ B・ヨミ C・ヨミ D・ヨミ（区分不明） | `yomi_level.csv` の自分の範囲の行 | その列 | `yomi` だけ: その月にヨミのステージに入った数（今ヨミにいる数ではない） |
 | `appointments_quality` | `appointments`・`rank_s`・`rank_a`・`rank_b`・`rank_c`・`rank_no_call`・`rank_unavailable`・`rank_unknown` | アポ（ランクの内訳の合計）・ランク S・ランク A・ランク B・ランク C・ランク 電話なし・ランク 取れない・ランク 不明 | `appointments_quality.csv` の自分の範囲の行 | その列 | `appointments`: ランクは取引の今の値（同じ取引の前のアポにも今のランクが付く）。`rank_unknown`: ランクが空の取引・まだ受け渡しで項目を読んでいない取引（受け渡しに項目が無いときは全部） |
 | `cs_engagements` | `engagements` | CS の案件 | `cs_engagements.csv`（フォルダの全部の行） | 行の数 | 受注日が直近の案件（設定 cs_export.recent_days。既定 180 日） |
-| `cs_engagements` | `unassigned` | 割り振り待ちの案件 | 同（**`all/` のまとめだけ**） | `assignment_state` が `unmapped`・`unassigned` の行の数 | 担当のいない案件（unmapped・unassigned）。管理のまとめにだけ出す |
+| `cs_engagements` | `unassigned` | 割り振り待ちの案件 | 同（**`all/` のまとめだけ**） | `assignment_state` が `unassigned` の行の数（RL37b） | 担当のいない案件（unassigned。cs-suggest が割り振りの候補を出す対象と同じ）。HubSpot に担当はいるが対応表に無い案件（unmapped）は入れない。管理のまとめにだけ出す |
 | `cs_engagements` | `with_overdue_steps` | 期限切れの段がある案件 | 同 | `steps_overdue` が 1 以上の行の数 | |
 | `cs_steps` | `open_steps` | まだ済んでいない段 | `cs_steps.csv`（フォルダの全部の行） | 行の数 | |
 | `cs_steps` | `overdue_steps` | 期限切れの段 | 同 | `overdue` の合計 | 1 月は段の済みを付けないので期限の来た段は全部期限切れに数える（§5 の項目 31） |
@@ -59,6 +59,8 @@ RL32 の節の行の位置を変えないため、足す節はすべて後ろに
 - `pace`: 自分の範囲の行が無ければ 3 行とも空。行があれば数える（0 も出す）。`not_checked`（判定しない指標）は出さない（3 つの数の和が指標の数より少ないことがある）。`status` が上の 4 つ以外ならエラー（「pace_alerts.csv の status に知らない値があります」）。同じ範囲と指標の行が 2 つあればエラー（RL32 の `progress.csv` と同じ）。
 - `benchmarks`: メンバーのまとめにだけ出す。`benchmarks.csv` は人ごとの比べる値で、ユニットの行・部署の行を持たない（RL35）。ユニット・管理のまとめに配下の人の値を並べると人ごとの表になり「主な数だけ」から外れるため（設計役の案）。指標は予実の 6 指標（RL32 の `progress` と同じ並び・同じ文）。本人の行が無い・値が空（比べる相手が少ない・`benchmark.enabled = 0` で見出しだけ）なら `value` は空で、12 行は必ず出す。
 - `yomi_level`・`appointments_quality`: RL32 の `meetings_level` と同じ作り（自分の範囲の 1 行。同じ範囲の行が 2 つあればエラー）。`decision_maker`（決定者以上のヨミ）と自動判定の区分（`ai_*`）は出さない（前者はヨミ A〜C の和、後者は §5 の項目 35 でこの計画から外したため。`appointments_quality` のタブには残る）。
+- CS の 2 節を出すフォルダ（RL37b。設計役の案、オーナー未合意）: `all/` はファイルがあればいつも出す。ユニット・メンバーは、そのフォルダの `cs_engagements.csv` か `cs_steps.csv` に行が 1 つ以上あるとき（CS の案件を担当している人・その人のユニット）だけ 2 節とも出す。`export-views` は行の無い人・ユニットのフォルダにも見出しだけのファイルを置くので、RL37 のままでは FS の人・ユニットのまとめに CS の 0 の行が必ず並んだ。行が 1 つも無いフォルダのファイルは「CS の案件を担当していない」とみなし、RL32 の「元のファイルがそのフォルダに無ければ、その節の行は出さない」と同じ扱いにする。案件があって段が無い CS の人には段の節を 0 で出す（担当がある間は日によって形を変えない）。担当の案件が受注日の範囲（設定 `cs_export.recent_days`）から全部外れると、その人のまとめから CS の節が消える。CS の人のまとめに FS の節（`progress` など）が空で並ぶのは RL32 のまま（この直しの外）。
+- 割り振り待ち（RL37b で直した）: `cs-suggest`（RL05）が割り振りの候補を出すのは `unassigned` の案件だけで、`unmapped`（HubSpot に担当はいるが組織の対応表に無い）は担当がいるので候補を出さない。`cs-status` も 2 つを分けて出し、`cs_steps`（RL09）も `unmapped` を担当が決まっている案件として扱う。まとめもこれに合わせ、`unassigned` だけを数える（RL37 では `unmapped` も数えていた）。`unmapped` の数は `cs` のタブ（`cs.csv` の `unmapped`）で見る。
 - `cs_engagements`: 割り振り待ちの案件は担当がいないので `all/` にだけ置かれる（RL33）。ユニット・メンバーのまとめではいつも 0 になり見る人に意味が無いので、行を出さない。`assignment_state` が `assigned`・`unmapped`・`unassigned` 以外ならエラー。`steps_overdue` は空を 0 とし、整数として読めなければエラー（RL32 の合計と同じ文）。
 - `cs_steps`: `overdue` は 0/1。空を 0 とし、整数として読めなければエラー。
 - 列が足りなければエラー（「<ファイル> に <列> の列がありません」）。どのエラーでも何も書かない（RL32 と同じ）。
@@ -78,14 +80,16 @@ RL32 の節の行の位置を変えないため、足す節はすべて後ろに
 - `cs/cs_engagements.csv`: `e-1`（`m-006`・`assigned`・期限切れ 2）・`e-2`（`m-006`・`assigned`・0）・`e-3`（担当なし・`unassigned`・1）・`e-4`（担当なし・`unmapped`・空）。
 - `cs/cs_steps.csv`: `e-1` の 3 行（期限切れ 1・1・0）と `e-3` の 1 行（1）。
 
-1. `all/overview.csv` が全部の行で期待どおり: RL32 の `progress` の組のあとに、`pace` が `1`・`1`・`1`（`not_checked` は数えない）、`yomi_level`・`appointments_quality` が部署 `fs` の値、`cs_engagements` が `4`・`2`・`2`、`cs_steps` が `4`・`3`（範囲 `all`・空）。`benchmarks` の節が無い。
-2. `units/u-fs-1/`: `pace` が `2`・`0`・`0`、ヨミが `u-fs-1` の値、アポのランクは行が無いので 8 行とも空。`benchmarks` が無い。CS は `0` で、割り振り待ちの行が無い。`units/u-fs-2/`（行が 1 つも無い）も同じ `label` の行が空で出る。`units/u-cs-1/` は担当の案件だけ（`2`・`1`、段 `3`・`2`）。
+1. `all/overview.csv` が全部の行で期待どおり: RL32 の `progress` の組のあとに、`pace` が `1`・`1`・`1`（`not_checked` は数えない）、`yomi_level`・`appointments_quality` が部署 `fs` の値、`cs_engagements` が `4`・`1`・`2`（割り振り待ちは `unassigned` の `e-3` だけ。RL37b）、`cs_steps` が `4`・`3`（範囲 `all`・空）。`benchmarks` の節が無い。
+2. `units/u-fs-1/`: `pace` が `2`・`0`・`0`、ヨミが `u-fs-1` の値、アポのランクは行が無いので 8 行とも空。`benchmarks` が無い。CS の節が無い（RL37b）。`units/u-fs-2/`（行が 1 つも無い）も同じ `label` の行が空で出る。`units/u-cs-1/` は担当の案件だけ（`2`・`1`、段 `3`・`2`）。
 3. `members/m-002/`: `pace` が `0`・`1`・`1`、`benchmarks` が 12 行（`calls` と `appointments` だけ値がある）、ヨミ・アポのランクが本人の値。`members/m-001/` は `benchmarks` の 12 行が全部空、`pace` は空。`members/m-006/` は CS が自分の案件だけ（`2`・`1`）。**全部の** メンバーのフォルダで、まとめに本人以外のメンバーの ID とユニットの ID が出ない。
 4. `benchmarks.csv` が見出しだけ（`benchmark.enabled = 0`）でも、メンバーのまとめに 12 行が空で出る。
 5. `yomi_level.csv` にだけ部署 `dept-b` があると、`all/` のどの節も `fs`・`dept-b` の順の組になる（`progress` も `dept-b` の組が空で出る）。
-6. 設定 `views.manage_only_files` に `pace_alerts.csv,cs_steps.csv` を足すと、`all/` の `pace`・`cs_steps` は 1. と同じで、ユニット・メンバーのまとめにはその 2 節が無い（ほかの節は出る）。
-7. RL33〜35 のファイルが無い入力では、6 つの節がどのまとめにも無い。
-8. エラーで出力先が作られない: `status` が知らない値・同じ範囲と指標の行が 2 つ・`yomi_level.csv` に `yomi_d` の列が無い・`assignment_state` が知らない値・`cs_steps.csv` の `overdue` が整数でない。
+6. （RL37b）FS の人・ユニット（`u-fs-1`・`u-fs-2`・`m-001`・`m-002`）のまとめには CS の 2 節が無い（フォルダには見出しだけの `cs_engagements.csv` がある）。案件があって段の無い `m-007` は段の節が `0`・`0` で出る。`u-cs-1` の案件は配下 2 人の分。
+7. （RL37b）`unmapped` の案件だけなら、`all/` の割り振り待ちは `0`。段が無くても `all/` の `cs_steps` は `0`・`0` で出る。担当の付いた案件が無ければ、どのユニット・メンバーにも CS の節が無い。
+8. 設定 `views.manage_only_files` に `pace_alerts.csv,cs_steps.csv` を足すと、`all/` の `pace`・`cs_steps` は 1. と同じで、ユニット・メンバーのまとめにはその 2 節が無い（ほかの節は出る。`cs_engagements` は CS の案件を担当しているフォルダだけ）。
+9. RL33〜35 のファイルが無い入力では、6 つの節がどのまとめにも無い。
+10. エラーで出力先が作られない: `status` が知らない値・同じ範囲と指標の行が 2 つ・`yomi_level.csv` に `yomi_d` の列が無い・`assignment_state` が知らない値・`cs_steps.csv` の `overdue` が整数でない。
 
 既存のテスト（`tests_rl32.rs` など）の期待値は変えない（入力に RL33〜35 のファイルが無いので、足した節は出ない）。
 

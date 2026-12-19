@@ -21,6 +21,9 @@
 //!   RL32 の節の後ろに足す（仕様: `docs/rikurozi_ops/tasks/RL37-overview-more.md`。足す数・
 //!   `label`・`note` の文は設計役の案（オーナー未合意））。比べる値はメンバーのまとめにだけ、
 //!   割り振り待ちの案件は `all/` のまとめにだけ出す。
+//! - RL37b: CS の 2 節は、ユニット・メンバーではそのフォルダに CS の案件か段の行があるときだけ出す
+//!   （FS の人・ユニットのまとめに CS の 0 の行を並べない）。割り振り待ちは `unassigned` だけを数える
+//!   （`cs-suggest` が候補を出す対象と同じ。`unmapped` は HubSpot に担当がいるので待ちに入れない）。
 
 use anyhow::{anyhow, bail, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -250,7 +253,7 @@ const LABEL_WITH_OVERDUE_STEPS: &str = "期限切れの段がある案件";
 const LABEL_OPEN_STEPS: &str = "まだ済んでいない段";
 const LABEL_OVERDUE_STEPS: &str = "期限切れの段";
 const NOTE_ENGAGEMENTS: &str = "受注日が直近の案件（設定 cs_export.recent_days。既定 180 日）";
-const NOTE_UNASSIGNED: &str = "担当のいない案件（unmapped・unassigned）。管理のまとめにだけ出す";
+const NOTE_UNASSIGNED: &str = "担当のいない案件（unassigned。cs-suggest が割り振りの候補を出す対象と同じ）。HubSpot に担当はいるが対応表に無い案件（unmapped）は入れない。管理のまとめにだけ出す";
 const NOTE_OVERDUE_STEPS: &str =
     "1 月は段の済みを付けないので期限の来た段は全部期限切れに数える（§5 の項目 31）";
 /// `cs_engagements.csv` の `assignment_state` の値。
@@ -456,8 +459,15 @@ fn overview_content(folder: Folder, id: &str, files: &Files, as_of: &str) -> Res
             items: &APPOINTMENT_RANK_ITEMS,
         },
     )?;
-    cs_engagements_rows(files, folder, folder_type, folder_id, &mut rows)?;
-    cs_steps_rows(files, folder_type, folder_id, &mut rows)?;
+    // ユニット・メンバーでは、CS の案件か段の行があるフォルダ（CS の案件を担当している人・ユニット）
+    // だけに CS の節を出す。`all/` はファイルがあればいつも出す。
+    if folder == Folder::All
+        || has_rows(files, CS_ENGAGEMENTS_FILE)
+        || has_rows(files, CS_STEPS_FILE)
+    {
+        cs_engagements_rows(files, folder, folder_type, folder_id, &mut rows)?;
+        cs_steps_rows(files, folder_type, folder_id, &mut rows)?;
+    }
 
     Ok(Content {
         header: HEADER.to_string(),
@@ -940,7 +950,7 @@ fn benchmarks_rows(files: &Files, member_id: &str, rows: &mut Vec<String>) -> Re
 /// CS の案件の節（`cs_engagements.csv`）。フォルダのファイルの全部の行を数える。
 ///
 /// - 元のファイルがそのフォルダに無ければ、何も足さない。
-/// - 割り振り待ちの案件は `all/` のまとめにだけ出す（担当のいない案件は `all/` にだけ置かれるので、
+/// - 割り振り待ちの案件（`unassigned`）は `all/` のまとめにだけ出す（担当のいない案件は `all/` にだけ置かれるので、
 ///   ユニット・メンバーではいつも 0 になり、見る人に意味が無い）。
 /// - `assignment_state` が知らない値ならエラー。`steps_overdue` が整数として読めなければエラー。
 fn cs_engagements_rows(
@@ -962,7 +972,9 @@ fn cs_engagements_rows(
     for record in &table.records {
         match field(record, state_index) {
             STATE_ASSIGNED => {}
-            STATE_UNMAPPED | STATE_UNASSIGNED => unassigned += 1,
+            // `unmapped` は HubSpot に担当がいるので割り振り待ちに入れない（`cs-suggest` と同じ）。
+            STATE_UNMAPPED => {}
+            STATE_UNASSIGNED => unassigned += 1,
             _ => bail!("{CS_ENGAGEMENTS_FILE} の {COLUMN_ASSIGNMENT_STATE} に知らない値があります"),
         }
         let overdue = sum_field(
@@ -1215,6 +1227,13 @@ impl CallsSource {
         let fallback = file.index(CALLS_SOURCE_FILE, COLUMN_CALLS_FROM_FALLBACK)?;
         Ok(CallsSource { file, fallback })
     }
+}
+
+/// そのフォルダにそのファイルがあり、行が 1 つ以上あるか。
+fn has_rows(files: &Files, file: &str) -> bool {
+    files
+        .get(file)
+        .is_some_and(|content| !content.rows.is_empty())
 }
 
 /// 合計に入れる 1 つの値（空は 0。整数として読めなければエラー）。
