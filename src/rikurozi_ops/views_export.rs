@@ -229,21 +229,22 @@ fn build_plan(
     member_units: &BTreeMap<String, String>,
 ) -> Result<Plan> {
     let mut member_ids: BTreeSet<String> = member_units.keys().cloned().collect();
+    // ID → 最初に見つかった CSV のファイル名（エラーの文に添える。DB から来た ID は無い）。
+    let mut origins: BTreeMap<String, String> = BTreeMap::new();
     for source in sources {
         for row in &source.rows {
             if let RowTarget::Member(member_id) = &row.target {
                 member_ids.insert(member_id.clone());
+                origins
+                    .entry(member_id.clone())
+                    .or_insert_with(|| source.name.clone());
             }
         }
     }
-    // 質問: 仕様書に無いが、CSV に出てくる ID で出力先の外へディレクトリを作らないよう、
-    // ディレクトリ名にできない ID（空・`.`・`..`・区切り文字）はエラーで止める。
-    for member_id in &member_ids {
-        check_dir_name(member_id)?;
-    }
-    for (unit_id, _) in units {
-        check_dir_name(unit_id)?;
-    }
+    // ディレクトリ名にできない ID と、大文字と小文字だけ違う ID はエラーで止める（仕様書 §3）。
+    check_ids(&member_ids, &origins)?;
+    let unit_ids: BTreeSet<String> = units.iter().map(|(unit_id, _)| unit_id.clone()).collect();
+    check_ids(&unit_ids, &BTreeMap::new())?;
 
     let mut plan = Plan {
         all: Files::new(),
@@ -366,10 +367,37 @@ fn index_content(
     }
 }
 
-/// ディレクトリ名にできない ID はエラー（出力先の外にディレクトリを作らない）。
-fn check_dir_name(id: &str) -> Result<()> {
-    if id.is_empty() || id == "." || id == ".." || id.contains(['/', '\\', '\0']) {
-        bail!("ID にディレクトリ名にできない文字があります");
+/// ディレクトリ名に使う ID の検査。
+///
+/// - ディレクトリ名にできない ID（空・`.`・`..`・区切り文字）はエラー（出力先の外に作らない）。
+/// - 大文字と小文字だけ違う ID（`M-001` と `m-001`）は、macOS・Windows のファイルシステムで
+///   同じディレクトリに重なるのでエラー（別の人の行が混ざる）。
+/// - エラーの文に ID そのものは出さない（出どころの CSV のファイル名だけ）。
+///
+/// `origins` は ID → 最初に見つかった CSV のファイル名（DB から来た ID は無い）。
+fn check_ids(ids: &BTreeSet<String>, origins: &BTreeMap<String, String>) -> Result<()> {
+    // 小文字にそろえた ID → 最初の ID。
+    let mut folded: BTreeMap<String, &str> = BTreeMap::new();
+    for id in ids {
+        let origin = origins.get(id).map(String::as_str).unwrap_or("");
+        let note = if origin.is_empty() {
+            String::new()
+        } else {
+            format!("（{origin}）")
+        };
+        if id.is_empty() || id == "." || id == ".." || id.contains(['/', '\\', '\0']) {
+            bail!("ID にディレクトリ名にできない文字があります{note}");
+        }
+        let key = id.to_lowercase();
+        match folded.get(&key) {
+            Some(first) if *first != id.as_str() => {
+                bail!("大文字と小文字だけ違う ID が重なっています{note}");
+            }
+            Some(_) => {}
+            None => {
+                folded.insert(key, id.as_str());
+            }
+        }
     }
     Ok(())
 }

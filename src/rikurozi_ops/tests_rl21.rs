@@ -50,6 +50,10 @@ const METRICS_ROWS: [&str; 2] = [
 /// `cs.csv` の行。
 const CS_ROWS: [&str; 1] = ["3,2,0,1,2,1.5"];
 
+/// `scope_type`/`scope_id` と `member_id` の両方を持つ CSV の見出しと行。
+const BOTH_HEADER: &str = "scope_type,scope_id,member_id,v";
+const BOTH_ROW: &str = "member,m-002,m-001,x";
+
 // ---------------------------------------------------------------------
 // 道具
 // ---------------------------------------------------------------------
@@ -209,6 +213,44 @@ fn progress_csv_がメンバーとユニットと全体に分かれる() {
     );
 }
 
+/// 1. `scope_type`/`scope_id` と `member_id` の両方を持つ CSV は、`scope_type`/`scope_id` が先に当たる。
+///    `member,m-002,m-001,x` の行は `members/m-002/` に入り、`members/m-001/` には入らない。
+#[test]
+fn scope_type_と_member_id_の両方があるときは_scope_type_が先に当たる() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = sample_db(&dir);
+    let in_dir = dir.path().join("in");
+    write_inputs(&in_dir);
+    write_csv(&in_dir.join("both/both.csv"), &[BOTH_HEADER, BOTH_ROW]);
+    let out_dir = dir.path().join("views");
+
+    let result = export_views(&db_path, &in_dir, &out_dir);
+    assert_eq!(result.files, 5);
+
+    // `scope_id`（m-002）で決まり、`member_id`（m-001）では決まらない。
+    assert_eq!(
+        read_csv(&out_dir.join("members/m-002/both.csv")),
+        expected(BOTH_HEADER, &[BOTH_ROW])
+    );
+    assert_eq!(
+        read_csv(&out_dir.join("members/m-001/both.csv")),
+        expected(BOTH_HEADER, &[])
+    );
+    // m-002 の `as_of` の所属は u-fs-1。
+    assert_eq!(
+        read_csv(&out_dir.join("units/u-fs-1/both.csv")),
+        expected(BOTH_HEADER, &[BOTH_ROW])
+    );
+    assert_eq!(
+        read_csv(&out_dir.join("units/u-fs-2/both.csv")),
+        expected(BOTH_HEADER, &[])
+    );
+    assert_eq!(
+        read_csv(&out_dir.join("all/both.csv")),
+        expected(BOTH_HEADER, &[BOTH_ROW])
+    );
+}
+
 // ---------------------------------------------------------------------
 // 2. stale.csv（member_id で分ける）
 // ---------------------------------------------------------------------
@@ -273,8 +315,6 @@ fn stale_csv_がmember_idで分かれる() {
     }
 }
 
-// ---------------------------------------------------------------------
-// 3. metrics.csv と cs.csv
 // ---------------------------------------------------------------------
 // 3. metrics.csv と cs.csv
 // ---------------------------------------------------------------------
@@ -516,6 +556,73 @@ fn 読むcsvが無ければエラー_日付の形が違えばエラー() {
     let error = views_export::export_views(&conn, &in_dir, "2027/01/14", &out_dir).unwrap_err();
     assert!(error.to_string().contains("YYYY-MM-DD"), "{error}");
     assert!(!out_dir.exists());
+}
+
+/// 6. `member_id` が `..` の行は「ID にディレクトリ名にできない文字があります」でエラーになり、
+///    `out_dir` は作られない（出力先の外にディレクトリを作らない）。エラーの文に ID は出ない。
+#[test]
+fn ディレクトリ名にできないidの行はエラーで出力先が作られない() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = sample_db(&dir);
+    let in_dir = dir.path().join("in");
+    write_inputs(&in_dir);
+    let mut stale = vec![STALE_HEADER];
+    stale.extend_from_slice(&STALE_ROWS);
+    stale.push("104,..,7,hubspot_import:サンプル");
+    write_csv(&in_dir.join("stale/stale.csv"), &stale);
+    let out_dir = dir.path().join("views");
+
+    let conn = readonly::open_readonly(&db_path).unwrap();
+    let error = views_export::export_views(&conn, &in_dir, AS_OF, &out_dir).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "ID にディレクトリ名にできない文字があります（stale.csv）"
+    );
+    assert!(!out_dir.exists(), "出力先が作られている");
+}
+
+/// 6. 大文字と小文字だけ違う ID（`M-001` と `m-001`）はエラーになり、`out_dir` は作られない
+///    （macOS・Windows では同じディレクトリに重なる）。エラーの文に ID は出ない。
+#[test]
+fn 大文字と小文字だけ違うidはエラーで出力先が作られない() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = sample_db(&dir);
+    let in_dir = dir.path().join("in");
+    write_inputs(&in_dir);
+    let mut stale = vec![STALE_HEADER];
+    stale.extend_from_slice(&STALE_ROWS);
+    stale.push("104,M-001,7,hubspot_import:サンプル");
+    write_csv(&in_dir.join("stale/stale.csv"), &stale);
+    let out_dir = dir.path().join("views");
+
+    let conn = readonly::open_readonly(&db_path).unwrap();
+    let error = views_export::export_views(&conn, &in_dir, AS_OF, &out_dir).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "大文字と小文字だけ違う ID が重なっています（stale.csv）"
+    );
+    assert!(!out_dir.exists(), "出力先が作られている");
+}
+
+/// 6. 見出しと列の数が違う行がある CSV はエラーになり、`out_dir` は作られない
+///    （列を緩めて読むと、`member_id` の位置がずれた行を別の人に振り分けるおそれがあるため）。
+#[test]
+fn 見出しと列の数が違う行はエラーで出力先が作られない() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = sample_db(&dir);
+    let in_dir = dir.path().join("in");
+    write_inputs(&in_dir);
+    // 見出しは 9 列、2 行目は 3 列。
+    write_csv(
+        &in_dir.join("summary/progress.csv"),
+        &[PROGRESS_HEADER, PROGRESS_ROWS[0], "member,m-002,calls"],
+    );
+    let out_dir = dir.path().join("views");
+
+    let conn = readonly::open_readonly(&db_path).unwrap();
+    let error = views_export::export_views(&conn, &in_dir, AS_OF, &out_dir).unwrap_err();
+    assert_eq!(error.to_string(), "CSV を読めません（progress.csv）");
+    assert!(!out_dir.exists(), "出力先が作られている");
 }
 
 // ---------------------------------------------------------------------
