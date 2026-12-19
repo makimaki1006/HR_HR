@@ -279,7 +279,9 @@ fn member_id_は1種類だけなら値_2種類以上と0種類なら空() {
 // 2. データの無い時期の回を外す（設定 `list_batch.export_from`、[仮]）
 // ---------------------------------------------------------------------
 
-/// 3. 設定が空（既定）のとき、行は回 1・2・3 とテスト 2 で足した回で、RL20 の前と同じ。
+/// 3. 設定を空にしたとき、行は回 1・2・3 とテスト 2 で足した回で、RL20 の前と同じ
+///    （RL26 で既定が `2026-09-01` になったので、テストの中で設定を空にする。既定の値は
+///    `tests_rl26.rs` のテスト 1 で確かめる）。
 #[test]
 fn 設定が空なら_行はrl20の前と同じ() {
     let dir = tempfile::tempdir().unwrap();
@@ -287,15 +289,11 @@ fn 設定が空なら_行はrl20の前と同じ() {
     {
         let conn = db::open(&path).unwrap();
         add_extra_batches(&conn);
-        assert_eq!(
-            conn.query_row(
-                "SELECT value FROM ops_settings WHERE key = ?1",
-                params![KEY_EXPORT_FROM],
-                |row| row.get::<_, String>(0)
-            )
-            .unwrap(),
-            ""
-        );
+        conn.execute(
+            "UPDATE ops_settings SET value = '' WHERE key = ?1",
+            params![KEY_EXPORT_FROM],
+        )
+        .unwrap();
     }
     let out = dir.path().join("out");
     let summary = export(&path, &out);

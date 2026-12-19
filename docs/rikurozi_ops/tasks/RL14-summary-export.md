@@ -50,6 +50,7 @@
   - どれにも当たらない回は、その月の書き出しでは 9 列とも数が変わらないので外す。
   - `list_batch.outcome_days` は RL02 の設定（今の値は [仮]）をそのまま読む。行が無い・形が違うときは、RL02 のビューと同じくエラーで何も書かない。新しい設定は足さない。
   - 設定 `list_batch.export_from`（[仮] の値。空なら外さない）は、上の決まりに加えて `distributed_on >= 値` の回だけを書く（2026-12-19 RL20 で追加。架電のデータが無い時期に配った回を外す。値が `as_of` より後でもエラーにしない）。行が無い・値が空でも `YYYY-MM-DD` でもないときはエラーで何も書かない（`list_batch.outcome_days` と同じ扱い。CLI の終了コードは 1）。`progress.csv`・`cs.csv`・`metrics.csv`・`calls_source.csv` には効かない。CLI の出力 `batches=N` は外したあとの行の数。外した回は DB から消さない（点検 RL13 にも足さない）。`readonly::check_settings` には足さない。
+  - 既定の値は `2026-09-01`（受け渡しの期間の始まり。2026-12-19 RL26 で追加。`0020_old_batches.sql`）。値が空の DB に `init-db` を流すと `2026-09-01` になり、人が値を入れた DB は変わらない（説明だけ書き換わる）。読み方・エラーは RL20 のまま。外した回のうち、その月に架電した回は `batches_old.csv`（§7）に出す。
 - `deals_total`・`deals_called`・`deals_contact_only`: RL02（と RL02a）の `consumption` の、その回・`as_of` の `total` の行。
 - `appointments`・`meetings_held`・`won`: RL02 の `ops_v_batch_outcomes` のその回の行のうち、`appointment_date`・`meeting_held_date`・`won_date` がそれぞれ NULL でなく `as_of` 以下の行の数。
 - `closes_on` が NULL なら空。
@@ -88,6 +89,15 @@
 - `source` は「元の指標」の `ops_metric_definitions` の `month` に有効な版の `source`（元の指標が「なし」の行は空）。`fallback_source` はどの行も空。
 - `note` の文に `,` を含めない（今の 9 行と同じく `csv_field` を通す）。
 
+その 9 行のあとに、次の 2 行をこの順で足す（2026-12-19 RL26 で追加。`label`・`note` の文はコードの定数で持つ）。
+
+| metric | label | 元の指標（`source` の出どころ） | note |
+|---|---|---|---|
+| `batches_old.deals_called` | 古い回の架電した取引 | `calls` | list_batch.export_from より前に配った回（消化の割合からは外す）の、配った取引のうち Zoom Phone の外向きの架電があった取引の数。架電はデータのある期間の分だけ。batches_old.csv |
+| `batches_old.deals_called_in_month` | 古い回のその月に架電した取引 | `calls` | 同じ回の、その月の 1 日から見る日までに架電があった取引の数。その月にこのリストを使ったことを示す。batches_old.csv |
+
+- この 2 行も、`source` は `calls` の `month` に有効な版の `source`、`fallback_source` は空（HubSpot の通話では補わない）。
+
 ### 5. `calls_source.csv`（発信数の元の内訳。2026-12-19 RL18 で追加）
 
 見出し `scope_type,scope_id,calls,calls_from_zoom,calls_from_fallback`。
@@ -104,6 +114,24 @@
 - `decision_maker` = 商談の区分（`ops_funnel_events.decision_level`）が `decider` か `approver`、`non_decision_maker` = `person`、`unknown_level` = NULL。どの行も `meetings_held` = 3 つの和。
 - `scope_type` の決め方・並び・所属の無い人の扱いは `calls_source.csv` と同じ。
 - 途中で失敗したら書きかけを消す（`FILE_NAMES` に足す）。
+
+### 7. `batches_old.csv`（古い回の内訳。2026-12-19 RL26 で追加）
+
+見出し `batch_id,distributed_on,closes_on,deals_total,deals_called,deals_called_in_month,member_id,list_key`。BOM 付き。
+
+- 行: 設定 `list_batch.export_from` が空でないとき、`ops_list_batches` のうち次の全部に当たる回（M = `month` の 1 日）。`batch_id` の順。
+  - `distributed_on < 設定の値`（主の表から外れた回）
+  - `distributed_on <= as_of`
+  - `closes_on IS NULL` または `closes_on > M`（月に架電を数える期間がある。先に SQL で絞り、消化を数える回を減らす）
+  - `deals_called_in_month >= 1`（その月に架電した回だけ）
+- 締め日のある古い回（`closes_on > M`）も入る（オーナー確認済み、2026-12-19、仮）。
+- 設定が空なら、見出しだけ（外した回が無い）。
+- `deals_called_in_month`: `consumption::list_consumption_from(conn, batch_id, M, as_of)`（RL26 で足した関数。数える期間の始まりを「`distributed_on` と `from` の遅い方」にする）の `total` の行の `deals_called`。0 の回はここで捨てる（消化を 2 回数えるのは当たった回だけ）。
+- `deals_total`・`deals_called`: `consumption::list_consumption(conn, batch_id, as_of)` の `total` の行（`batches.csv` と同じ数え方。架電はデータのある期間の分だけ）。
+- `member_id`・`list_key` は `batches.csv`（RL20）と同じ決め方。`csv_field` を通す。
+- 回の結果（アポ・商談・成約）の列は置かない（結果は配った日から `list_batch.outcome_days` 日以内だけを数えるので、古い回ではいつも 0 になる）。
+- 途中で失敗したら書きかけを消す（`FILE_NAMES` に足す）。
+- CLI の出力 `batches=N` は主の表（`batches.csv`）の行の数のまま（`batches_old.csv` の行は数えない）。
 
 ### CLI
 

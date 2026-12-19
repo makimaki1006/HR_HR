@@ -1112,7 +1112,7 @@ fn read_export(path: &Path) -> String {
     text.strip_prefix('\u{feff}').unwrap_or(&text).to_string()
 }
 
-/// 18. `metrics.csv` が 19 行、`calls_source.csv` の各行で calls = zoom + fallback。
+/// 18. `metrics.csv` が 21 行、`calls_source.csv` の各行で calls = zoom + fallback。
 #[test]
 fn 書き出しに数え方と内訳が出る() {
     let dir = tempfile::tempdir().unwrap();
@@ -1124,7 +1124,11 @@ fn 書き出しに数え方と内訳が出る() {
     let metrics = read_export(&out.join("metrics.csv"));
     let lines: Vec<&str> = metrics.lines().collect();
     assert_eq!(lines[0], "metric,label,source,fallback_source,note");
-    assert_eq!(lines.len(), 19, "見出し + 9 指標 + 9 行（RL25 で足した行）");
+    assert_eq!(
+        lines.len(),
+        21,
+        "見出し + 9 指標 + 9 行（RL25 で足した行）+ 2 行（RL26 で足した行）"
+    );
     let metric_names: Vec<&str> = lines[1..]
         .iter()
         .map(|line| line.split(',').next().unwrap())
@@ -1149,7 +1153,9 @@ fn 書き出しに数え方と内訳が出る() {
             "batches.deals_contact_only",
             "batches.appointments",
             "batches.meetings_held",
-            "batches.won"
+            "batches.won",
+            "batches_old.deals_called",
+            "batches_old.deals_called_in_month"
         ]
     );
     let calls_line = lines[1];

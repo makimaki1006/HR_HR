@@ -462,6 +462,15 @@ fn batches_csv_の行は数が月の中で変わりうる回だけ() {
     }
 
     let out = dir.path().join("out");
+    // RL26 で既定が 2026-09-01 になったので、このテストでは設定を空にして外さない（期待値は変えない）。
+    {
+        let conn = db::open(&path).unwrap();
+        conn.execute(
+            "UPDATE ops_settings SET value = '' WHERE key = 'list_batch.export_from'",
+            [],
+        )
+        .unwrap();
+    }
     export(&path, "2027-02", "2027-02-28", &out);
 
     // 2026-10-03（121 日前）は出ない。2026-10-04（120 日前）は出る。
@@ -496,6 +505,15 @@ fn outcome_days_を変えると行の絞り込みが変わり_行が無ければ
     }
 
     let out = dir.path().join("out");
+    // RL26 で既定が 2026-09-01 になったので、このテストでは設定を空にして外さない（期待値は変えない）。
+    {
+        let conn = db::open(&path).unwrap();
+        conn.execute(
+            "UPDATE ops_settings SET value = '' WHERE key = 'list_batch.export_from'",
+            [],
+        )
+        .unwrap();
+    }
     export(&path, "2027-02", "2027-02-28", &out);
     // 2027-01-01（31 日前）は出ない。2027-01-02（30 日前）は出る。
     // closes_on が NULL の回 3 と、月初より後の回 5 は残る。
