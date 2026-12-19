@@ -24,6 +24,7 @@ pub mod stage_map;
 pub mod stale_export;
 pub mod summary_export;
 pub mod time;
+pub mod views_export;
 pub mod zoom_export;
 
 #[cfg(test)]
@@ -64,6 +65,8 @@ mod tests_rl18;
 mod tests_rl19;
 #[cfg(test)]
 mod tests_rl20;
+#[cfg(test)]
+mod tests_rl21;
 #[cfg(test)]
 mod tests_rl22;
 #[cfg(test)]
