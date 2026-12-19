@@ -41,6 +41,8 @@
 | [RL31](RL31-unit-members-wide.md) | ユニットのフォルダに、配下のメンバーを列に並べた横長の表を出す | RL21・RL28 | 触らない | なし |
 | [RL32](RL32-views-overview.md) | 見る人ごとのフォルダに、主な数だけのまとめを出す | RL31 | 触らない | なし |
 | [RL33](RL33-cs-flow-export.md) | CS の流れをシートまで通す（案件の一覧・段階の進み・期限切れ・議事と宿題の状態） | RL05・RL06・RL06a・RL09・RL21・RL28 | 触らない | `0024` |
+| [RL34](RL34-apo-yomi-quality.md) | アポとヨミの質の内訳（アポのランク・アポの自動判定の区分・ヨミの区分）を書き出す | RL25 | 触らない | `0023` |
+| [RL35](RL35-pace-alerts-and-benchmarks.md) | 予実の遅れの印と、メンバーが自分の数と比べる値（部署の中央・上位 4 分の 1）を書き出す | RL14・RL21・RL28 | 触らない | `0025` |
 
 - RL02 と RL03 は RL01 のマージ後に並べて進められる。RL04 からは RL04 → RL05 → RL06 → RL07 の順（前のタスクのサンプルと出来事を使う）。RL07 は HR_HR PR #577 のマージも待つ。RL08 は RL03 のあと、RL04〜RL07 と並べて進められる。RL09 は RL06 のあと、RL07 と並べて進められる。
 - [仮] と書いた値（進め方の型・割り振りの重み・配布の件数・回の結果を見る日数など）は、`ops_settings` などの表の行で持ち、コードに書かない。オーナーの業務に合わせて後で行を変えて直す前提。
@@ -69,6 +71,7 @@ RL01〜RL09 がすべてマージされたら、**1 つの DB で** 次を通し
 | 第 6 波 | RL25（第 5 波と並べて進められる）→ RL26（RL25 のあと） | 2026-12-19 のオーナーの答え（jan-mock-plan §5 の項目 19〜22） |
 | 第 7 波 | RL27・RL28・RL29（3 本とも並べて進められる） | なし（第 6 波はマージ済み。2026-12-19 のオーナーの答え、jan-mock-plan §5 の項目 23〜26） |
 | 第 8 波 | RL30・RL31（並べて進められる）→ RL32（RL31 のあと） | なし（第 7 波はマージ済み。2026-12-19 のオーナーの答え、jan-mock-plan §5 の項目 27〜30） |
+| 流れを通す追加 | RL33・RL34・RL35（3 本とも並べて進められる） | なし（2026-12-19 のオーナーの方針「抜け漏れがあっても流れを最後まで通す」） |
 | 後 | RL07（PR #577 のマージ待ち）・RL15（2 月以降） | |
 
 - 第 1 波のマイグレーション番号は重ならない（RL06a `0010`・RL10 `0011`・RL16 `0012`。RL09 は予約済みの `0009`）。番号の小さいものが後からマージされても、`migrate` は当たっていない番号を名前の順に当てる。
@@ -137,6 +140,9 @@ cargo run -q --release --bin rikurozi_ops -- export-stale --as-of <日> --out-di
 cargo run -q --release --bin rikurozi_ops -- cs-classify --db <DB>
 cargo run -q --release --bin rikurozi_ops -- cs-meetings-sync --db <DB>
 cargo run -q --release --bin rikurozi_ops -- export-cs --as-of <日> --out-dir <作業>/<日>/export/cs --db <DB>
+# アポとヨミの質（RL34）・予実の遅れの印と比べる値（RL35）
+cargo run -q --release --bin rikurozi_ops -- export-quality --month <YYYY-MM> --as-of <日> --out-dir <作業>/<日>/export/quality --db <DB>
+cargo run -q --release --bin rikurozi_ops -- export-pace --month <YYYY-MM> --as-of <日> --out-dir <作業>/<日>/export/pace --db <DB>
 # 6. 見る人ごとに分けて、views/ の下だけをシートに貼る
 cargo run -q --release --bin rikurozi_ops -- export-views --in-dir <作業>/<日>/export --as-of <日> --out-dir <作業>/<日>/views --db <DB>
 ```
@@ -145,7 +151,7 @@ cargo run -q --release --bin rikurozi_ops -- export-views --in-dir <作業>/<日
 - `<作業>` はリポジトリの外か `data/rikurozi_ops/`。`views/index.csv` と `export/` は共有しない（全員の行や名前が入る）。
 - 抜けの確かめは、`run-daily` が書く台帳（RL24 の `ops_handoff_imports`）にある期間とだけ比べる。台帳の無い DB（「1 月の流し方」で作った DB）で最初に流す `run-daily` は、前回が分からないので抜けを確かめない。最初の回の `since` が、前に手で取り込んだ期間の終わりの翌日以前になっているかを人が見る。
 - 仮のチーム（`--org-provisional`）の所属は、`org-provisional` の既定と同じ `2020-01-01` から始まる。「1 月の流し方」で作った DB に流しても所属は変わらない。
-- `run-daily` は DB を書き込みで開いてマイグレーションを当てる。`run-daily` を通さずに書き出すときは、RL22・RL23・RL27・RL28・RL33 の設定の行を入れるため、先に `init-db` を 1 回流す（RL27・RL28 のあとは、`stale.recent_days`・`views.manage_only_files` の行が無いと `export-stale`・`export-views` が止まる。RL33 のあとは `cs_export.recent_days` の行が無いと `export-cs` が止まる）。
+- `run-daily` は DB を書き込みで開いてマイグレーションを当てる。`run-daily` を通さずに書き出すときは、RL22・RL23・RL27・RL28・RL33・RL35 の設定の行を入れるため、先に `init-db` を 1 回流す（RL27・RL28 のあとは、`stale.recent_days`・`views.manage_only_files` の行が無いと `export-stale`・`export-views` が止まる。RL33 のあとは `cs_export.recent_days` の行が無いと `export-cs` が止まる）。
 - 架電数の照合の境目（`calls_check.min_calls`）・更新漏れの日数（`stale.meeting_grace_days`・`stale.no_date_days`、RL27 のあとは `stale.recent_days`）・管理向けだけに置くファイル（RL28 のあとは `views.manage_only_files`）は [仮] の設定。変えるときは `list_batch.export_from` と同じく `sqlite3` で `ops_settings` を直す。
 
 ---
