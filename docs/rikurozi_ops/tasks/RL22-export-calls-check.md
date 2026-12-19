@@ -38,7 +38,7 @@
 `pub fn export_calls_check(conn: &Connection, month: &str, as_of: &str, out_dir: &Path) -> anyhow::Result<CallsCheckExport>`
 
 - 引数の検査・`out_dir` の決まり（無いか空。途中で失敗したら書きかけを消す）・暦（`as_of` が `ops_calendar_days` に無ければエラー）は RL14 の `export_summary` と同じ。DB には書かない。
-- 設定 `calls_check.min_calls` が無い・1 以上の整数でなければ（`ops-check` の `--min-calls` と同じく 1 以上）「設定 calls_check.min_calls が無い、または形が違います（1 以上の整数で指定してください）」で止め、何も書かない。
+- 設定 `calls_check.min_calls` が無い・1 以上の整数でなければ（`ops-check` の `--min-calls` と同じく 1 以上）「設定 calls_check.min_calls が無い、または形が違います（1 以上の整数で指定してください）」で止め、何も書かない。この設定は `readonly::check_settings` には足さない（`readonly.rs` は触らない。RL20 の `list_batch.export_from` と同じ扱い）。
 - 期間は `month` の 1 日から `as_of` まで（両端を含む）。元は RL04 の `ops_v_call_reconciliation` の、`day` が期間の中の行。
 - `CallsCheckExport` は `rows`（`calls_check.csv` の行の数）・`flagged_days`（`calls_check_days.csv` の行の数）。
 
@@ -70,10 +70,12 @@
 架空のデータだけで書く。DB は RL13 のテストと同じ並び（`tests_rl13.rs` の組み立ての関数は private なので並びを写す）で作り、`month` = `2027-01`・`as_of` = `2027-01-31`。期待値は RL13 のテストの `member_day_calls.csv` の値から手で足して、**値で** 書く（テストの中の SQL で引き直さない）。
 
 1. `calls_check.csv` の member・unit・department・unmapped の行の値。`m-003` の 2027-01-04〜06 の分は `u-fs-1`、07 日以降は `u-fs-2` に入る。
-2. `member_days_flagged` の合計と `calls_check_days.csv` の行の数が同じで、`calls_check_days.csv` の行が RL13 の `member_day_calls.csv` の `flag` が空でない行と同じ（`min_calls` = 20 のとき）。
-3. 設定を `1` にすると印の付く日が増え、`0016` の既定（`20`）に戻すと 2 と同じ。設定の行を消すとエラーで何も書かない。
-4. `zoom_calls` が 0 の人の `hubspot_per_zoom_pct` は空。
-5. `as_of` が暦に無ければエラー。`out_dir` にファイルがあればエラー。CLI の引数が足りなければ終了コード 2。
+2. 既定（`20`）: `calls_check_days.csv` は unmapped の 1 行（`2027-01-05`、`member_id` 空）だけ。`member_days_flagged` の合計も 1（RL13 のテスト `min_calls_を変えると印が変わる` と同じ）。
+3. 設定を `5` にすると、`calls_check_days.csv` は RL13 のテストの `EXPECTED_MEMBER_DAY_CALLS`（`min_calls` = 5 の値）の印の付いた 3 行と同じ（`2027-01-05` の unmapped、`2027-01-05` の `m-004` の `hubspot_missing`、`2027-01-06` の `m-003` の `hubspot_missing`）。
+4. 設定を `1` にすると 6 行: 3 の 3 行に、`2027-01-06` の `m-002`（`hubspot_missing`）、`2027-01-07` の `m-003`（`hubspot_missing`）、`2027-01-13` の `m-003`（Zoom 3・HubSpot 2 で `hubspot_low`）が加わる。どの設定でも `member_days_flagged` の合計と `calls_check_days.csv` の行の数が同じ。
+5. 設定の行を消す・`0` にするとエラーで何も書かない。
+6. `zoom_calls` が 0 の人の `hubspot_per_zoom_pct` は空。
+7. `as_of` が暦に無ければエラー。`out_dir` にファイルがあればエラー。CLI の引数が足りなければ終了コード 2。
 
 ## 受け入れ条件
 

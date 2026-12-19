@@ -63,7 +63,7 @@ RL01〜RL09 がすべてマージされたら、**1 つの DB で** 次を通し
 - 第 1 波で同じファイルを触るのは共通ファイル（`mod.rs`・`db.rs` の `MIGRATIONS`・`cli.rs`）だけ。決まりどおり 1 行ずつ足し、衝突したら rebase して足し直す。
 - RL16 は `ops_v_member_daily_metrics` を作り直す（`0012`）。RL14 の期待値は RL16 のあとの数（契約種別 `CS-` の取引を外した数）。
 - RL09 は RL06a・RL16 が無くても動く（あれば実施と契約開始日が入る）。
-- 第 5 波の 4 本は互いを待たない。マイグレーション番号は RL22 `0016`・RL23 `0017`・RL24 `0018`（RL21 は無し）。同じファイルを触るのは共通ファイルだけで、4 本とも `mod.rs`（`pub mod` と `#[cfg(test)] mod tests_rlNN;` の 2 行）と `cli.rs`（分岐と `USAGE` の 1 行）、RL22〜RL24 は `db.rs` の `MIGRATIONS` に 1 行。RL22 は `check.rs` の `flag_of` を `pub(crate)` にする 1 か所も触る（ほかのタスクは `check.rs` を触らない）。
+- 第 5 波の 4 本は互いを待たない。マイグレーション番号は RL22 `0016`・RL23 `0017`・RL24 `0018`（RL21 は無し）。同じファイルを触るのは共通ファイルだけで、4 本とも `mod.rs`（`pub mod` と `#[cfg(test)] mod tests_rlNN;` の 2 行）と `cli.rs`（分岐と `USAGE` の 1 行）、RL22〜RL24 は `db.rs` の `MIGRATIONS` に 1 行。RL22 は `check.rs` の `flag_of` を `pub(crate)` にする 1 か所も触る（ほかのタスクは `check.rs` を触らない）。RL24 は `cli.rs` の定数 `DEFAULT_MIN_CALLS`・`DEFAULT_PROVISIONAL_FROM` を `pub(crate)` にする（値は変えない。ほかのタスクはこの 2 行を触らない）。README はどのタスクも触らない（毎日の流し方の節は設計役が書いた）。
 - RL21 は列（`scope_type`/`scope_id`・`member_id`）で分けるので、RL22・RL23 の書き出しも、どちらが先にマージされてもコードを変えずに分けられる。RL24 は書き出しを流さないので、RL21〜RL23 と独立。
 - 組織の対応表と月の目標は、モック版の形が固まるまで仮の 1 チーム（RL18）。第 5 波はどれも DB の所属（`ops_unit_memberships`）から人・ユニットを決めるので、対応表を `org-import` で入れ替えればコードを変えずに本当のユニットで分かれる。
 
@@ -124,6 +124,8 @@ cargo run -q --release --bin rikurozi_ops -- export-views --in-dir <作業>/<日
 
 - 対応表が届いたら `--org-provisional` を `--org-dir <対応表のディレクトリ>` に替える（RL10）。
 - `<作業>` はリポジトリの外か `data/rikurozi_ops/`。`views/index.csv` と `export/` は共有しない（全員の行や名前が入る）。
+- 抜けの確かめは、`run-daily` が書く台帳（RL24 の `ops_handoff_imports`）にある期間とだけ比べる。台帳の無い DB（「1 月の流し方」で作った DB）で最初に流す `run-daily` は、前回が分からないので抜けを確かめない。最初の回の `since` が、前に手で取り込んだ期間の終わりの翌日以前になっているかを人が見る。
+- 仮のチーム（`--org-provisional`）の所属は、`org-provisional` の既定と同じ `2020-01-01` から始まる。「1 月の流し方」で作った DB に流しても所属は変わらない。
 - `run-daily` は DB を書き込みで開いてマイグレーションを当てる。`run-daily` を通さずに書き出すときは、RL22・RL23 の設定の行を入れるため、先に `init-db` を 1 回流す。
 - 架電数の照合の境目（`calls_check.min_calls`）・更新漏れの日数（`stale.meeting_grace_days`・`stale.no_date_days`）は [仮] の設定。変えるときは `list_batch.export_from` と同じく `sqlite3` で `ops_settings` を直す。
 

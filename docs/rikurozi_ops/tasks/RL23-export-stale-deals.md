@@ -34,7 +34,7 @@
 | `stale.meeting_grace_days` | `2` | [仮] 商談予定日の何日後までに商談の結果が付かなければ候補にするか（2026-12-19 設計役の案） |
 | `stale.no_date_days` | `14` | [仮] 商談予定日の無いアポを、アポのステージに入って何日たったら候補にするか（2026-12-19 設計役の案） |
 
-どちらも 0 以上の整数。行が無い・形が違えば「設定 {key} が無い、または形が違います（0 以上の整数で指定してください）」で止め、何も書かない。
+どちらも 0 以上の整数。行が無い・形が違えば「設定 {key} が無い、または形が違います（0 以上の整数で指定してください）」で止め、何も書かない。どちらの設定も `readonly::check_settings` には足さない（`readonly.rs` は触らない。RL20 の `list_batch.export_from` と同じ扱い）。
 
 ### 2. 候補の決まり
 
@@ -43,6 +43,7 @@
 - 今のステージ（`ops_deals.pipeline`・`ops_deals.stage`）が、有効な決まりの表の版（設定 `funnel.rule_version`）の `ops_stage_event_map` で `event_type = 'appointment'`・`from_pipeline IS NULL` の行に当たる（= 今もアポのステージにいる）。
 - 契約種別（`ops_deal_properties` の `contract_type`）が、設定 `funnel.fs_exclude_contract_prefix` の値で始まらない（RL16 と同じ。値が空なら外さない）。
 - 今のステージに入った時刻 = `ops_deal_stage_history` のその取引・今のステージの行の `entered_at` の最大。業務日 `stage_entered_date` はその日本時間の日付。`as_of` より後に入った取引は対象にしない。
+- `ops_deal_stage_history` に今のステージの行が無い取引（入った時刻が分からない）は、`stage_entered_date` を空にして対象に残す。`meeting_overdue` は商談予定日だけで決まるので同じ決まりで見る。`meeting_date_missing` は入った日から数えられないので候補にしない（入った時刻が分からないアポは点検で見る。ここでは数えない）。
 
 候補の種類（`kind`）:
 
@@ -98,10 +99,12 @@
 | F | `52035887`（決まりの表で `appointment` でないステージ） | 2027-01-10 | `2027-01-12` | m-002 | 候補でない（アポのステージにいない） |
 | G | アポ | 2027-01-10 | `2027-01-12` | m-002 | 候補でない（契約種別 `CS-継続`） |
 | H | アポ | 2027-01-10 | `不明` | 担当なし | `meeting_date_missing`、21 日。`member_id` 空 |
+| I | アポ | 記録なし（`ops_deal_stage_history` に今のステージの行を入れない） | `2027-01-20` | m-002 | `meeting_overdue`、11 日。`stage_entered_date` 空 |
+| J | アポ | 記録なし | 無い | m-002 | 候補でない（入った日が分からないので `meeting_date_missing` にしない） |
 
-1. `stale_deals.csv` が A・D・H の 3 行で、並びは A → D → H（`meeting_overdue` が先、同じ種類は日数の大きい順 → `deal_id`）。各列の値。
-2. `stale_summary.csv`: `member,m-002,1,0`・`member,m-005,0,1`・`unit,u-fs-1,1,0`・`unit,u-fs-2,0,1`・`department,,0,1`・`department,fs,1,1`（並びの決まりどおり）。
-3. `stale.meeting_grace_days` を `0` にすると B も `meeting_overdue`（2 日）になる。`stale.no_date_days` を消すとエラーで何も書かない。
+1. `stale_deals.csv` が A・I・D・H の 4 行で、並びは A → I → D → H（`meeting_overdue` が先、同じ種類は日数の大きい順 → `deal_id`。テストの `deal_id` は A〜J の順に振る）。各列の値。I の `stage_entered_date` は空。
+2. `stale_summary.csv`: `member,m-002,2,0`・`member,m-005,0,1`・`unit,u-fs-1,2,0`・`unit,u-fs-2,0,1`・`department,,0,1`・`department,fs,2,1`（並びの決まりどおり）。
+3. `stale.meeting_grace_days` を `0` にすると、B と C も `meeting_overdue`（どちらも日本時間 01-29 なので 2 日）になり、`stale_deals.csv` は 6 行。`stale.no_date_days` を消すとエラーで何も書かない。
 4. A の担当を 2027-02-05 に m-003 へ付け替える行を足しても、`as_of` = `2027-01-31` の `member_id` は m-002 のまま。
 5. CLI: 引数が足りなければ終了コード 2、`--as-of 2027/01/31` は 1。
 
