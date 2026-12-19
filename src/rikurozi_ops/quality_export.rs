@@ -77,13 +77,14 @@ pub const PROPERTY_GRADE: &str = "apo_ai_grade";
 pub const YOMI_NOTE: &str = "その月にヨミのステージに入った数（今ヨミにいる数ではない）。同じ取引が D から C へ進むと両方に数える。区分は決まりの表の版 1: A と B は決裁者・C は決定者・D は担当者との合意。decision_maker は決定者以上（A・B・C）";
 
 /// アポのランクの注記（項目があるとき）。
-pub const RANK_NOTE_PRESENT: &str =
-    "アポのランクは取引の今の値（同じ取引の前のアポにも今のランクが付く）。空は rank_unknown";
+///
+/// 受け渡しは差分で出すので、項目を足してしばらくは、まだ項目を読んでいない取引（行が無い）が残る。
+pub const RANK_NOTE_PRESENT: &str = "アポのランクは取引の今の値（同じ取引の前のアポにも今のランクが付く）。空の取引と、まだ受け渡しで項目を読んでいない取引は rank_unknown";
 /// アポのランクの注記（受け渡しに項目が無いとき）。
 pub const RANK_NOTE_MISSING: &str =
     "アポのランク（talk_apo_rank）が受け渡しに無いため全部 rank_unknown";
 /// 自動判定の注記（項目があるとき）。
-pub const GRADE_NOTE_PRESENT: &str = "アポの自動判定の区分は取引の今の値。空は ai_unknown";
+pub const GRADE_NOTE_PRESENT: &str = "アポの自動判定の区分は取引の今の値。空の取引と、まだ受け渡しで項目を読んでいない取引は ai_unknown";
 /// 自動判定の注記（受け渡しに項目が無いとき）。
 pub const GRADE_NOTE_MISSING: &str =
     "アポの自動判定の区分（apo_ai_grade）が受け渡しに無いため全部 ai_unknown";
