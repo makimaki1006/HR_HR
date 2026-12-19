@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use super::consumption::parse_day;
 use super::db::sqlite_reason;
 use super::summary_export::csv_line;
+use super::views_overview;
 use super::views_wide;
 
 /// 分けた結果（CLI の出力に使う数）。
@@ -144,6 +145,7 @@ pub(super) struct Plan {
 /// - 途中でエラーになったら、書きかけのものを消す（`export-summary` と同じ）。
 /// - 出力は `all/`・`units/<unit_id>/`・`members/<member_id>/` と `index.csv`。
 ///   ユニットのフォルダには `members_wide.csv` も置く（RL31）。
+///   どのフォルダにも `overview.csv` を置く（RL32）。
 ///   ファイルは UTF-8・先頭に BOM・行の区切りは `\n`。
 pub fn export_views(
     conn: &Connection,
@@ -165,6 +167,9 @@ pub fn export_views(
     let members_in_db = read_members(conn)?;
     let sources = read_sources(in_dir, &manage_only)?;
     let mut plan = build_plan(&sources, &units, &member_units)?;
+    // どのフォルダにも、主な数だけのまとめを足す（RL32。入力のファイルだけから作る）。
+    // ここでエラーになっても、まだ何も書いていない。
+    views_overview::add_overview(&mut plan, &as_of)?;
     // ユニットのフォルダに、配下のメンバーを列に並べた横長の表を足す（RL31）。
     // ここでエラーになっても、まだ何も書いていない。
     views_wide::add_members_wide(&mut plan)?;
