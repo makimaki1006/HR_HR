@@ -17,6 +17,10 @@
 //!   まとめに入れるとその判断が残らない）。
 //! - 値は元の文字列のまま（読み直して書き直さない）。合計だけ整数として足す。
 //! - 名前は一切出さない（名前は `index.csv` にあり、`index.csv` は共有しない決まり）。
+//! - RL37: RL33〜35 の書き出し（遅れの印・比べる値・ヨミの区分・アポのランク・CS の流れ）の主な数を
+//!   RL32 の節の後ろに足す（仕様: `docs/rikurozi_ops/tasks/RL37-overview-more.md`。足す数・
+//!   `label`・`note` の文は設計役の案（オーナー未合意））。比べる値はメンバーのまとめにだけ、
+//!   割り振り待ちの案件は `all/` のまとめにだけ出す。
 
 use anyhow::{anyhow, bail, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,14 +47,26 @@ const BATCHES_OLD_FILE: &str = "batches_old.csv";
 const CALLS_CHECK_FILE: &str = "calls_check.csv";
 const STALE_SUMMARY_FILE: &str = "stale_summary.csv";
 const CS_FILE: &str = "cs.csv";
+// RL37 で読むファイル（RL33〜35 の書き出し）。
+const PACE_ALERTS_FILE: &str = "pace_alerts.csv";
+const BENCHMARKS_FILE: &str = "benchmarks.csv";
+const YOMI_LEVEL_FILE: &str = "yomi_level.csv";
+const APPOINTMENTS_QUALITY_FILE: &str = "appointments_quality.csv";
+const CS_ENGAGEMENTS_FILE: &str = "cs_engagements.csv";
+const CS_STEPS_FILE: &str = "cs_steps.csv";
 
 /// `all/` の部署の集まりを読む順（この順に、初めて出てきた部署を並べる）。
-const DEPARTMENT_FILES: [&str; 5] = [
+///
+/// RL37 のファイルは RL32 のファイルの後ろ（RL32 の部署の順を変えない）。
+const DEPARTMENT_FILES: [&str; 8] = [
     PROGRESS_FILE,
     CALLS_SOURCE_FILE,
     MEETINGS_LEVEL_FILE,
     CALLS_CHECK_FILE,
     STALE_SUMMARY_FILE,
+    PACE_ALERTS_FILE,
+    YOMI_LEVEL_FILE,
+    APPOINTMENTS_QUALITY_FILE,
 ];
 
 const COLUMN_SCOPE_TYPE: &str = "scope_type";
@@ -69,6 +85,12 @@ const COLUMN_DEALS_CALLED_IN_MONTH: &str = "deals_called_in_month";
 const COLUMN_RECEIVED: &str = "received";
 const COLUMN_ASSIGNED: &str = "assigned";
 const COLUMN_AVG_DAYS_TO_FIRST_ASSIGN: &str = "avg_days_to_first_assign";
+const COLUMN_STATUS: &str = "status";
+const COLUMN_PEER_MEDIAN: &str = "peer_median";
+const COLUMN_PEER_TOP_QUARTILE: &str = "peer_top_quartile";
+const COLUMN_ASSIGNMENT_STATE: &str = "assignment_state";
+const COLUMN_STEPS_OVERDUE: &str = "steps_overdue";
+const COLUMN_OVERDUE: &str = "overdue";
 
 /// 範囲の種類（元の CSV の値と、まとめの `scope_type`）。
 const SCOPE_DEPARTMENT: &str = "department";
@@ -89,6 +111,12 @@ const SECTION_BATCHES_OLD: &str = "batches_old";
 const SECTION_CALLS_CHECK: &str = "calls_check";
 const SECTION_STALE: &str = "stale";
 const SECTION_CS: &str = "cs";
+const SECTION_PACE: &str = "pace";
+const SECTION_BENCHMARKS: &str = "benchmarks";
+const SECTION_YOMI_LEVEL: &str = "yomi_level";
+const SECTION_APPOINTMENTS_QUALITY: &str = "appointments_quality";
+const SECTION_CS_ENGAGEMENTS: &str = "cs_engagements";
+const SECTION_CS_STEPS: &str = "cs_steps";
 
 const ITEM_AS_OF: &str = "as_of";
 const ITEM_BUSINESS_DAY_SEQ: &str = "business_day_seq";
@@ -152,6 +180,83 @@ const NOTE_BATCH_WON: &str = "同じ理由で今月の予実の成約とは合�
 
 /// 古い回の `note`。
 const NOTE_OLD_BATCH_COUNT: &str = "消化の割合には入れない";
+
+/// 遅れの印の行（`status` の値 = `item`, `label`, `note`）。`not_checked`（判定しない指標）は出さない。
+const PACE_ITEMS: [(&str, &str, &str); 3] = [
+    (
+        "behind",
+        "遅れている指標",
+        "営業日の進みに対して実績が pace_target を下回った指標の数（判定するのは設定 pace.alert_metrics の指標）",
+    ),
+    ("on_pace", "進みどおりの指標", ""),
+    (
+        "no_target",
+        "目標が無く判定しない指標",
+        "月の目標が空の指標の数（目標が入れば判定する）",
+    ),
+];
+
+/// `pace_alerts.csv` の `status` に出てよい値（`PACE_ITEMS` と `not_checked`）。
+const PACE_STATUS_NOT_CHECKED: &str = "not_checked";
+
+/// 比べる値の行の `note`（中央の値・上位 4 分の 1）。
+const NOTE_PEER_MEDIAN: &str = "同じ部署の人の中央の値（名前なし）。比べる相手が少ないときと設定 benchmark.enabled が 0 のときは空";
+const NOTE_PEER_TOP_QUARTILE: &str = "同じ部署の人の上位 4 分の 1 の値（名前なし）";
+
+/// ヨミの区分の行（列の名前 = `item`, `label`, `note`）。
+const YOMI_ITEMS: [(&str, &str, &str); 6] = [
+    (
+        "yomi",
+        "ヨミ（合計）",
+        "その月にヨミのステージに入った数（今ヨミにいる数ではない）",
+    ),
+    ("yomi_a", "ヨミ A", ""),
+    ("yomi_b", "ヨミ B", ""),
+    ("yomi_c", "ヨミ C", ""),
+    ("yomi_d", "ヨミ D", ""),
+    ("yomi_unknown", "ヨミ（区分不明）", ""),
+];
+
+/// アポのランクの行（列の名前 = `item`, `label`, `note`）。自動判定の区分（`ai_*`）は出さない
+/// （モック版ではアポの質をランクで見る。§5 の項目 35）。
+const APPOINTMENT_RANK_ITEMS: [(&str, &str, &str); 8] = [
+    (
+        "appointments",
+        "アポ（ランクの内訳の合計）",
+        "ランクは取引の今の値（同じ取引の前のアポにも今のランクが付く）",
+    ),
+    ("rank_s", "ランク S", ""),
+    ("rank_a", "ランク A", ""),
+    ("rank_b", "ランク B", ""),
+    ("rank_c", "ランク C", ""),
+    ("rank_no_call", "ランク 電話なし", ""),
+    ("rank_unavailable", "ランク 取れない", ""),
+    (
+        "rank_unknown",
+        "ランク 不明",
+        "ランクが空の取引・まだ受け渡しで項目を読んでいない取引（受け渡しに項目が無いときは全部）",
+    ),
+];
+
+/// CS の流れの項目と文。
+const ITEM_ENGAGEMENTS: &str = "engagements";
+const ITEM_UNASSIGNED: &str = "unassigned";
+const ITEM_WITH_OVERDUE_STEPS: &str = "with_overdue_steps";
+const ITEM_OPEN_STEPS: &str = "open_steps";
+const ITEM_OVERDUE_STEPS: &str = "overdue_steps";
+const LABEL_ENGAGEMENTS: &str = "CS の案件";
+const LABEL_UNASSIGNED: &str = "割り振り待ちの案件";
+const LABEL_WITH_OVERDUE_STEPS: &str = "期限切れの段がある案件";
+const LABEL_OPEN_STEPS: &str = "まだ済んでいない段";
+const LABEL_OVERDUE_STEPS: &str = "期限切れの段";
+const NOTE_ENGAGEMENTS: &str = "受注日が直近の案件（設定 cs_export.recent_days。既定 180 日）";
+const NOTE_UNASSIGNED: &str = "担当のいない案件（unmapped・unassigned）。管理のまとめにだけ出す";
+const NOTE_OVERDUE_STEPS: &str =
+    "1 月は段の済みを付けないので期限の来た段は全部期限切れに数える（§5 の項目 31）";
+/// `cs_engagements.csv` の `assignment_state` の値。
+const STATE_ASSIGNED: &str = "assigned";
+const STATE_UNMAPPED: &str = "unmapped";
+const STATE_UNASSIGNED: &str = "unassigned";
 
 /// 架電数の照合の行（列の名前, `label`）。
 const CALLS_CHECK_ITEMS: [(&str, &str, &str); 4] = [
@@ -324,6 +429,35 @@ fn overview_content(folder: Folder, id: &str, files: &Files, as_of: &str) -> Res
         )?;
     }
     cs_rows(files, &mut rows)?;
+
+    // RL37: RL33〜35 の書き出しの主な数（RL32 の節の後ろ。RL32 の行の位置を変えない）。
+    pace_rows(files, &groups, &mut rows)?;
+    if folder == Folder::Member {
+        // 比べる値は見る人ごとの値なので、メンバーのまとめにだけ出す。
+        benchmarks_rows(files, folder_id, &mut rows)?;
+    }
+    scope_section_rows(
+        files,
+        &groups,
+        &mut rows,
+        &ScopeSection {
+            section: SECTION_YOMI_LEVEL,
+            file: YOMI_LEVEL_FILE,
+            items: &YOMI_ITEMS,
+        },
+    )?;
+    scope_section_rows(
+        files,
+        &groups,
+        &mut rows,
+        &ScopeSection {
+            section: SECTION_APPOINTMENTS_QUALITY,
+            file: APPOINTMENTS_QUALITY_FILE,
+            items: &APPOINTMENT_RANK_ITEMS,
+        },
+    )?;
+    cs_engagements_rows(files, folder, folder_type, folder_id, &mut rows)?;
+    cs_steps_rows(files, folder_type, folder_id, &mut rows)?;
 
     Ok(Content {
         header: HEADER.to_string(),
@@ -700,6 +834,226 @@ fn cs_rows(files: &Files, rows: &mut Vec<String>) -> Result<()> {
                 note: "",
             }
             .line(SCOPE_ALL, ""),
+        );
+    }
+    Ok(())
+}
+
+/// 遅れの印の節（`pace_alerts.csv`）。範囲ごとに `status` の数を数える。
+///
+/// - 元のファイルがそのフォルダに無ければ、何も足さない。
+/// - 自分の範囲の行が無ければ `value` は空（数えられる行があれば 0 も出す）。
+/// - `status` が知らない値ならエラー（黙って数えから落とさない）。
+fn pace_rows(files: &Files, groups: &[(String, String)], rows: &mut Vec<String>) -> Result<()> {
+    let Some(content) = files.get(PACE_ALERTS_FILE) else {
+        return Ok(());
+    };
+    let file = ScopedFile::parse(PACE_ALERTS_FILE, content, Some(COLUMN_METRIC))?;
+    let status_index = file.index(PACE_ALERTS_FILE, COLUMN_STATUS)?;
+    for record in &file.table.records {
+        let status = field(record, status_index);
+        let known = status == PACE_STATUS_NOT_CHECKED
+            || PACE_ITEMS.iter().any(|(item, _, _)| *item == status);
+        if !known {
+            bail!("{PACE_ALERTS_FILE} の {COLUMN_STATUS} に知らない値があります");
+        }
+    }
+
+    for (scope_type, scope_id) in groups {
+        let scope_rows = file.rows(scope_type, scope_id);
+        for (item, label, note) in PACE_ITEMS {
+            let value = if scope_rows.is_empty() {
+                String::new()
+            } else {
+                scope_rows
+                    .iter()
+                    .filter(|record| field(record, status_index) == item)
+                    .count()
+                    .to_string()
+            };
+            rows.push(
+                Fields {
+                    section: SECTION_PACE,
+                    item,
+                    label,
+                    value: &value,
+                    target: "",
+                    note,
+                }
+                .line(scope_type, scope_id),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// 比べる値の節（`benchmarks.csv`、メンバーのまとめだけ）。予実の 6 指標の中央の値と上位 4 分の 1。
+///
+/// 元のファイルがそのフォルダに無ければ、何も足さない。本人の行が無い・値が空なら `value` は空。
+fn benchmarks_rows(files: &Files, member_id: &str, rows: &mut Vec<String>) -> Result<()> {
+    let Some(content) = files.get(BENCHMARKS_FILE) else {
+        return Ok(());
+    };
+    let file = ScopedFile::parse(BENCHMARKS_FILE, content, Some(COLUMN_METRIC))?;
+    let metric_index = file.index(BENCHMARKS_FILE, COLUMN_METRIC)?;
+    let median_index = file.index(BENCHMARKS_FILE, COLUMN_PEER_MEDIAN)?;
+    let top_index = file.index(BENCHMARKS_FILE, COLUMN_PEER_TOP_QUARTILE)?;
+
+    let scope_rows = file.rows(SCOPE_MEMBER, member_id);
+    for (metric, label) in PROGRESS_METRICS {
+        let record = scope_rows
+            .iter()
+            .copied()
+            .find(|record| field(record, metric_index) == metric);
+        for (suffix, label_suffix, index, note) in [
+            (
+                "peer_median",
+                "部署の中央の値",
+                median_index,
+                NOTE_PEER_MEDIAN,
+            ),
+            (
+                "peer_top_quartile",
+                "部署の上位 4 分の 1",
+                top_index,
+                NOTE_PEER_TOP_QUARTILE,
+            ),
+        ] {
+            let item = format!("{metric}_{suffix}");
+            let row_label = format!("{label}（{label_suffix}）");
+            rows.push(
+                Fields {
+                    section: SECTION_BENCHMARKS,
+                    item: &item,
+                    label: &row_label,
+                    value: record.map(|record| field(record, index)).unwrap_or(""),
+                    target: "",
+                    note,
+                }
+                .line(SCOPE_MEMBER, member_id),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// CS の案件の節（`cs_engagements.csv`）。フォルダのファイルの全部の行を数える。
+///
+/// - 元のファイルがそのフォルダに無ければ、何も足さない。
+/// - 割り振り待ちの案件は `all/` のまとめにだけ出す（担当のいない案件は `all/` にだけ置かれるので、
+///   ユニット・メンバーではいつも 0 になり、見る人に意味が無い）。
+/// - `assignment_state` が知らない値ならエラー。`steps_overdue` が整数として読めなければエラー。
+fn cs_engagements_rows(
+    files: &Files,
+    folder: Folder,
+    scope_type: &str,
+    scope_id: &str,
+    rows: &mut Vec<String>,
+) -> Result<()> {
+    let Some(content) = files.get(CS_ENGAGEMENTS_FILE) else {
+        return Ok(());
+    };
+    let table = Table::parse(CS_ENGAGEMENTS_FILE, content)?;
+    let state_index = table.index(CS_ENGAGEMENTS_FILE, COLUMN_ASSIGNMENT_STATE)?;
+    let overdue_index = table.index(CS_ENGAGEMENTS_FILE, COLUMN_STEPS_OVERDUE)?;
+
+    let mut unassigned: usize = 0;
+    let mut with_overdue: usize = 0;
+    for record in &table.records {
+        match field(record, state_index) {
+            STATE_ASSIGNED => {}
+            STATE_UNMAPPED | STATE_UNASSIGNED => unassigned += 1,
+            _ => bail!("{CS_ENGAGEMENTS_FILE} の {COLUMN_ASSIGNMENT_STATE} に知らない値があります"),
+        }
+        let overdue = sum_field(
+            CS_ENGAGEMENTS_FILE,
+            COLUMN_STEPS_OVERDUE,
+            field(record, overdue_index),
+        )?;
+        if overdue > 0 {
+            with_overdue += 1;
+        }
+    }
+
+    let engagements_value = table.records.len().to_string();
+    let unassigned_value = unassigned.to_string();
+    let with_overdue_value = with_overdue.to_string();
+    let mut items: Vec<(&str, &str, &str, &str)> = vec![(
+        ITEM_ENGAGEMENTS,
+        LABEL_ENGAGEMENTS,
+        engagements_value.as_str(),
+        NOTE_ENGAGEMENTS,
+    )];
+    if folder == Folder::All {
+        items.push((
+            ITEM_UNASSIGNED,
+            LABEL_UNASSIGNED,
+            unassigned_value.as_str(),
+            NOTE_UNASSIGNED,
+        ));
+    }
+    items.push((
+        ITEM_WITH_OVERDUE_STEPS,
+        LABEL_WITH_OVERDUE_STEPS,
+        with_overdue_value.as_str(),
+        "",
+    ));
+    for (item, label, value, note) in items {
+        rows.push(
+            Fields {
+                section: SECTION_CS_ENGAGEMENTS,
+                item,
+                label,
+                value,
+                target: "",
+                note,
+            }
+            .line(scope_type, scope_id),
+        );
+    }
+    Ok(())
+}
+
+/// CS のまだ済んでいない段の節（`cs_steps.csv`）。フォルダのファイルの全部の行を数える。
+///
+/// 元のファイルがそのフォルダに無ければ、何も足さない。`overdue` は 0/1 を整数として足す。
+fn cs_steps_rows(
+    files: &Files,
+    scope_type: &str,
+    scope_id: &str,
+    rows: &mut Vec<String>,
+) -> Result<()> {
+    let Some(content) = files.get(CS_STEPS_FILE) else {
+        return Ok(());
+    };
+    let table = Table::parse(CS_STEPS_FILE, content)?;
+    let overdue_index = table.index(CS_STEPS_FILE, COLUMN_OVERDUE)?;
+    let mut overdue: i64 = 0;
+    for record in &table.records {
+        overdue += sum_field(CS_STEPS_FILE, COLUMN_OVERDUE, field(record, overdue_index))?;
+    }
+
+    let open_value = table.records.len().to_string();
+    let overdue_value = overdue.to_string();
+    for (item, label, value, note) in [
+        (ITEM_OPEN_STEPS, LABEL_OPEN_STEPS, open_value.as_str(), ""),
+        (
+            ITEM_OVERDUE_STEPS,
+            LABEL_OVERDUE_STEPS,
+            overdue_value.as_str(),
+            NOTE_OVERDUE_STEPS,
+        ),
+    ] {
+        rows.push(
+            Fields {
+                section: SECTION_CS_STEPS,
+                item,
+                label,
+                value,
+                target: "",
+                note,
+            }
+            .line(scope_type, scope_id),
         );
     }
     Ok(())
