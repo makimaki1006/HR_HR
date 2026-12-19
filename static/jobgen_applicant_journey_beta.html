@@ -399,6 +399,12 @@
         </div>
       </div>
     </details>
+    <details class="optional" id="competitorTextSection">
+      <summary><b>競合求人の本文（任意・最大10件）</b> — 競合CSVに入るのは一覧の短い説明だけです。仕事内容・入社後の流れ・教育・訴求の書き方まで比べたいときに、求人ページの本文を貼ってください</summary>
+      <p class="hint">人気かどうかは問いません。本文は他社の傾向として比べるだけに使い、顧客の求人の事実や数字の根拠にはしません。給与・件数の比較はこれまでどおり競合CSVから行います。HTML・テキストのファイルも読み込めます。</p>
+      <div id="competitorTextList"></div>
+      <button type="button" class="btn2" id="competitorTextAdd">＋本文を追加</button>
+    </details>
     <div class="actions"><button class="btn" id="diagnoseBtn">事実・比較母集団・6ペルソナを作成</button></div>
     <div class="status" id="diagnoseStatus" role="status" aria-live="polite"></div>
   </section>
@@ -511,6 +517,7 @@
     if(/^J\d+$/i.test(ref))return `顧客求人 ${ref.toUpperCase()}`;
     if(/^U\d+$/i.test(ref))return `顧客発言 ${ref.toUpperCase()}`;
     if(/^P\d+$/i.test(ref))return `人気求人 ${ref.toUpperCase()}`;
+    if(/^K\d+$/i.test(ref))return `競合求人の本文 ${ref.toUpperCase()}`;
     if(/^[a-z][a-z0-9_]*$/i.test(ref))return "顧客求人の確認項目";
     return "未確認の根拠";
   }
@@ -598,6 +605,25 @@
     if(!Number.isFinite(savedAt)||Date.now()-savedAt>HANDOFF_MAX_AGE_MS)return null;
     return {text:text,title:parsed&&typeof parsed.title==="string"?parsed.title:"",savedAt:savedAt};
   }
+
+  function addCompetitorText(){
+    const list=$("#competitorTextList");
+    const count=list.querySelectorAll(".competitor-text-entry").length;
+    if(count>=10)return;
+    const entry=document.createElement("div");
+    entry.className="popular-entry competitor-text-entry";
+    entry.innerHTML=`<label>競合求人の本文 ${count+1}</label>
+      <textarea class="competitorText" placeholder="求人ページの本文を貼り付け（30文字以上）"></textarea>
+      <input class="competitorTextFile" type="file" accept=".html,.htm,.txt">`;
+    entry.querySelector(".competitorTextFile").addEventListener("change",async event=>{
+      const file=event.target.files[0];
+      if(file)entry.querySelector(".competitorText").value=await file.text();
+    });
+    list.append(entry);
+    $("#competitorTextAdd").disabled=count+1>=10;
+  }
+  $("#competitorTextAdd").addEventListener("click",addCompetitorText);
+  addCompetitorText();
 
   function renderHandoff(){
     const box=$("#clientHandoff");
@@ -714,11 +740,12 @@
         customer_statement_speaker:$("#customerStatementSpeaker").value.trim(),
         customer_statement_date:$("#customerStatementDate").value,
         employer_note:$("#employerNote").value.trim(),
-        popular_jobs:$$(".popular-entry").map(entry=>({
+        popular_jobs:$$(".popular-entry[data-popular]").map(entry=>({
           content:entry.querySelector(".popularContent").value.trim(),
           tier:entry.querySelector(".popularTier").value,
           basis:entry.querySelector(".popularBasis").value.trim()
-        })).filter(item=>item.content||item.basis)
+        })).filter(item=>item.content||item.basis),
+        competitor_texts:$$(".competitorText").map(area=>area.value.trim()).filter(Boolean)
       });
       S.data=data;
       S.selected.clear();
@@ -819,7 +846,8 @@
       </div>
       ${renderFactLedgerSupplement(d)}
       ${renderConflicts(d)}
-      ${renderPopularAnalysis(d,r)}`;
+      ${renderPopularAnalysis(d,r)}
+      ${renderCompetitorTexts(d)}`;
     updateTableHints();
   }
 
@@ -882,6 +910,17 @@
 
   // 人気求人の逆算 (2026-08-06): 入力・警告・分類結果を工程2で開示する。
   // 「再現困難」(給与上位・ブランド等) は打ち手対象外であることを明示する。
+  // 競合求人の本文 (任意、2026-12-17): 使った本文と使えなかった理由を工程2で見せる。
+  function renderCompetitorTexts(d){
+    const warnings=(d.competitor_texts_warnings||[]).map(w=>`<div class="notice">${esc(w)}</div>`).join("");
+    const items=d.competitor_text_evidence||[];
+    if(!warnings&&!items.length)return "";
+    const note=d.competitor_text_source_note?`<p class="hint">${esc(d.competitor_text_source_note)}</p>`:"";
+    const rows=items.map(item=>`<div class="fact"><div class="flabel">${esc(humanizeRef(item.source_ref))}${item.csv_ref?`（競合CSV ${esc(item.csv_ref)}）`:"（貼り付け）"}</div>
+      <div class="fvalue">${esc(item.head)}…</div><div class="quote">${formatNumber(item.chars)}文字</div></div>`).join("");
+    return `<div class="box sectiongap"><h3>比べた競合求人の本文</h3>${note}${warnings}<div class="facts">${rows}</div>
+      <p class="hint sectiongap">ペルソナ・ジャーニー・求人票案で、仕事内容や訴求の比較の根拠として番号（K1など）で示します。</p></div>`;
+  }
   function renderPopularAnalysis(d,r){
     const warnings=(d.popular_jobs_warnings||[]).map(w=>`<div class="notice">${esc(w)}</div>`).join("");
     const evidence=d.popular_job_evidence||[];

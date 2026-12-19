@@ -2275,6 +2275,7 @@ pub fn build_detail_repair_prompt(
 
 # 前回出力の品質ゲート不合格
 次の問題だけでなく、全品質条件を満たす完全なJSONを最初から返してください。
+journey の各段階の evidence_refs は、その段階で離れる理由の根拠です。対策の根拠種別が「一般的な採用施策」でも、段階の evidence_refs は空にせず、離れる理由の根拠になる番号を付けてください。根拠番号を空にするのは、priority_actions のうち根拠種別が「一般的な採用施策」の対策だけです。
 <quality_issues>
 - {issues}
 </quality_issues>
@@ -3095,6 +3096,96 @@ pub fn playbook_practice_issues(
     }
 }
 
+/// `offset` (バイト位置) を含む1文 (「。」・改行で区切る) を返す。長ければ前後を切る。
+fn sentence_around(text: &str, offset: usize) -> String {
+    let offset = offset.min(text.len());
+    let start = text[..offset]
+        .rfind(['。', '\n'])
+        .map(|i| i + text[i..].chars().next().map(char::len_utf8).unwrap_or(1))
+        .unwrap_or(0);
+    let end = text[offset..]
+        .find(['。', '\n'])
+        .map(|i| {
+            offset
+                + i
+                + text[offset + i..]
+                    .chars()
+                    .next()
+                    .map(char::len_utf8)
+                    .unwrap_or(1)
+        })
+        .unwrap_or(text.len());
+    let sentence = text[start..end].trim();
+    if sentence.chars().count() > 80 {
+        sentence.chars().take(80).collect::<String>() + "…"
+    } else {
+        sentence.to_string()
+    }
+}
+
+/// 求人票案に取材項目があるのに本文に【取材で確認: 】が1つも無いとき、最後のセクションの末尾に
+/// 取材項目を【取材で確認: …】として足す (12-18 手元: 断定を消すときに確認の欄まで消され、直しても戻らなかった)。
+/// 取材項目そのものを書くだけなので、未確認の内容を本文に足すことにはならない。
+pub fn ensure_interview_placeholder(value: &mut Value) {
+    // 件数の上限を超えた一覧は先頭から上限までにする (検査の上限: 検索語6件・キャッチコピー4案)。
+    for (key, max) in [("seo_keywords", 6usize), ("catch_copy_options", 4usize)] {
+        if let Some(list) = value.get_mut(key).and_then(Value::as_array_mut) {
+            list.truncate(max);
+        }
+    }
+    let items: Vec<String> = value
+        .get("interview_items")
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if items.is_empty() {
+        return;
+    }
+    let Some(sections) = value.get_mut("sections").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let has_placeholder = sections.iter().any(|section| {
+        section
+            .get("body_markdown")
+            .and_then(Value::as_str)
+            .is_some_and(|body| body.contains(NOTE_INTERVIEW_PLACEHOLDER))
+    });
+    if has_placeholder {
+        return;
+    }
+    let Some(last) = sections.last_mut().and_then(Value::as_object_mut) else {
+        return;
+    };
+    let body = last
+        .get("body_markdown")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let added = items
+        .iter()
+        .take(3)
+        .map(|item| format!("{NOTE_INTERVIEW_PLACEHOLDER}{item}】"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    last.insert(
+        "body_markdown".to_string(),
+        Value::String(format!("{}\n\n{added}", body.trim_end())),
+    );
+}
+
+/// 漢字・カタカナ (複合語を作る字) か。
+fn is_compound_char(c: char) -> bool {
+    matches!(c as u32, 0x4E00..=0x9FFF | 0x30A0..=0x30FF | 0x3005)
+}
+
 /// P0-1 自己矛盾ゲート: 未確認トピックの断定を差し戻す。
 /// 実例: 「横乗り研修があるか取材で確認」と書きながらタイトルが「横乗り研修あり!」。
 ///
@@ -3127,13 +3218,44 @@ fn self_contradiction_issues(
             let mut search = cleaned.as_str();
             while let Some(pos) = search.find(term.as_str()) {
                 let after = &search[pos + term.len()..];
-                let window: String = after.chars().take(12).collect();
-                if ASSERTIVE_MARKERS
-                    .iter()
-                    .any(|marker| window.contains(marker))
+                // 語が長い複合語の一部で、その複合語が照合済みソースにそのまま有るなら断定扱いしない
+                // (12-18 手元: 未確認トピック「休日」が、求人票にある「休日出勤手当」の文で止められた)。
+                let tail: String = after
+                    .chars()
+                    .take_while(|c| is_compound_char(*c))
+                    .take(8)
+                    .collect();
+                if tail.chars().count() >= 2
+                    && verified_source_text.contains(&format!("{term}{tail}"))
                 {
+                    search = after;
+                    continue;
+                }
+                // 断定かどうかは、その語のすぐ後ろだけで見る。「、」「と」「や」「・」の先は別の語の
+                // 話なので見ない (12-19 手元: 「残業時間の実績と、残業代支給の運用」の「支給」で止められた)。
+                let window: String = after
+                    .chars()
+                    .take(12)
+                    .take_while(|c| !matches!(c, '、' | '。' | '\n' | 'と' | 'や' | '・'))
+                    .collect();
+                // 求人票の書き方やデータそのものについての文 (「〜の記載もありません」「〜を示すもの
+                // ではありません」) は、顧客の条件を断定していない (12-19 手元で止められた2文)。
+                // 「転勤の心配ありません」のような条件の打ち消しは断定なので、ここには入れない。
+                let rest_of_sentence: String =
+                    after.chars().take_while(|c| *c != '。').take(40).collect();
+                let negated = ["記載", "ではありません", "ではない", "示すもの"]
+                    .iter()
+                    .any(|marker| rest_of_sentence.contains(marker));
+                if !negated
+                    && ASSERTIVE_MARKERS
+                        .iter()
+                        .any(|marker| window.contains(marker))
+                {
+                    // 直す側が場所を探せるよう、断定している文を添える (12-18 手元: 語だけでは直らなかった)。
+                    let offset = cleaned.len() - search.len() + pos;
+                    let sentence = sentence_around(&cleaned, offset);
                     issues.push(format!(
-                        "{label}が取材項目のトピック「{term}」を断定しています。未確認事項は本文で断定せず、【取材で確認: 】プレースホルダに置いてください。"
+                        "{label}が取材項目のトピック「{term}」を断定しています。未確認事項は本文で断定せず、【取材で確認: 】プレースホルダに置いてください。該当の文:「{sentence}」"
                     ));
                     break;
                 }
@@ -4387,6 +4509,170 @@ pub fn build_popular_job_evidence(
     (evidence, warnings)
 }
 
+/// 競合求人の本文 (任意、2026-12-17)。競合CSVには一覧の短い説明しか入らないため、
+/// 仕事内容・入社後の流れ・教育・訴求の書き方を比べたいときに担当者が本文を貼る。
+/// 人気かどうかは問わない (人気の根拠が要る P 番号とは別の K 番号にする)。
+pub const COMPETITOR_TEXT_ITEMS_LIMIT: usize = 10;
+const COMPETITOR_FULLTEXT_MIN_CHARS: usize = 30;
+const COMPETITOR_FULLTEXT_LIMIT_CHARS: usize = 2_000;
+/// CSV の本文の列から足すのは5件まで (指示文が長いと MiniMax の答えが遅く、切れやすい)。
+const CSV_TEXT_FILL_LIMIT: usize = 5;
+
+/// 貼られた本文 (HTML は呼び出し側で本文にしておく) を K 番号の根拠にする。
+/// 短すぎるもの・上限を超えたものは止めずに理由を warning で返して除く。
+pub fn build_competitor_text_evidence(texts: &[String]) -> (Vec<Value>, Vec<String>) {
+    let mut evidence = Vec::new();
+    let mut warnings = Vec::new();
+    for (index, text) in texts.iter().enumerate() {
+        let position = index + 1;
+        let content = text.trim();
+        if content.is_empty() {
+            continue;
+        }
+        if content.chars().count() < COMPETITOR_FULLTEXT_MIN_CHARS {
+            warnings.push(format!(
+                "競合求人の本文{position}は{COMPETITOR_FULLTEXT_MIN_CHARS}文字未満のため使用しませんでした。"
+            ));
+            continue;
+        }
+        if evidence.len() >= COMPETITOR_TEXT_ITEMS_LIMIT {
+            warnings.push(format!(
+                "競合求人の本文は{COMPETITOR_TEXT_ITEMS_LIMIT}件まで使用します。本文{position}以降は使用しませんでした。"
+            ));
+            break;
+        }
+        let chars = content.chars().count();
+        if chars > COMPETITOR_FULLTEXT_LIMIT_CHARS {
+            warnings.push(format!(
+                "競合求人の本文{position}は{chars}文字あるため、先頭の{COMPETITOR_FULLTEXT_LIMIT_CHARS}文字だけを使いました。"
+            ));
+        }
+        evidence.push(json!({
+            "source_ref":format!("K{}", evidence.len() + 1),
+            "chars":chars,
+            "content":truncate_text_chars(content, COMPETITOR_FULLTEXT_LIMIT_CHARS)
+        }));
+    }
+    (evidence, warnings)
+}
+
+/// 競合CSVに求人の本文の列 (求人ページの詳細まで取った CSV) があれば、比べる範囲に入った
+/// 求人の本文を K 番号に足す (2026-12-17 藤巻さん決定)。手で貼った本文を先に置き、残りの枠を埋める。
+/// 列の名前は取得の道具の版で変わるので、中身 (長い本文が多く入っている列か) で見分ける。
+/// 足した件数の説明を返す (本文の列が無ければ None)。
+pub fn append_csv_competitor_texts(
+    evidence: &mut Vec<Value>,
+    bytes: &[u8],
+    competitor: &CompetitorSummary,
+) -> Option<String> {
+    let room = COMPETITOR_TEXT_ITEMS_LIMIT
+        .saturating_sub(evidence.len())
+        .min(CSV_TEXT_FILL_LIMIT);
+    if room == 0 || competitor.briefs.is_empty() {
+        return None;
+    }
+    let (decoded, _) = upload::decode_csv_bytes(bytes);
+    let rows: Vec<Option<csv::StringRecord>> = csv::ReaderBuilder::new()
+        .flexible(true)
+        .has_headers(true)
+        .from_reader(decoded.as_slice())
+        .records()
+        .map(Result::ok)
+        .collect();
+    let column = csv_body_column(&rows)?;
+    // C番号 = 元CSVのデータ行番号 (1始まり)。比べる範囲から等間隔に抜いた要約の行を使う。
+    let candidates: Vec<(String, String)> = competitor
+        .briefs
+        .iter()
+        .filter_map(|brief| {
+            let index = brief
+                .source_ref
+                .strip_prefix('C')?
+                .parse::<usize>()
+                .ok()?
+                .checked_sub(1)?;
+            let text = clean_csv_body(rows.get(index)?.as_ref()?.get(column)?);
+            (text.chars().count() >= 200).then(|| (brief.source_ref.clone(), text))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut used = Vec::new();
+    for index in sample_indices(candidates.len(), room) {
+        let (csv_ref, text) = &candidates[index];
+        let chars = text.chars().count();
+        evidence.push(json!({
+            "source_ref":format!("K{}", evidence.len() + 1),
+            "csv_ref":csv_ref,
+            "chars":chars,
+            "content":truncate_text_chars(text, COMPETITOR_FULLTEXT_LIMIT_CHARS)
+        }));
+        used.push(csv_ref.clone());
+    }
+    Some(format!(
+        "競合CSVの本文の列から、比べる範囲の求人{}件の本文を比較に使いました（{}）。",
+        used.len(),
+        used.join("・")
+    ))
+}
+
+/// 本文の列: 800文字以上の値が入っている行が最も多い列 (データ行の3分の1以上、3行以上)。
+fn csv_body_column(rows: &[Option<csv::StringRecord>]) -> Option<usize> {
+    let width = rows.iter().flatten().map(|row| row.len()).max()?;
+    let (column, count) = (0..width)
+        .map(|column| {
+            let count = rows
+                .iter()
+                .flatten()
+                .filter(|row| row.get(column).is_some_and(|v| v.chars().count() >= 800))
+                .count();
+            (column, count)
+        })
+        .max_by_key(|(_, count)| *count)?;
+    (count >= 3 && count * 3 >= rows.len()).then_some(column)
+}
+
+/// 画面の操作の文字 (写真の送り・ボタン) を除き、空行を詰める。
+fn clean_csv_body(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !matches!(
+                    *line,
+                    "表示を減らす" | "応募画面に進む" | "もっと見る" | "続きを読む"
+                )
+                && !(line.starts_with("slide") && line.contains(" of "))
+                && !(line.len() <= 7
+                    && line.contains(" / ")
+                    && line
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || c == ' ' || c == '/'))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// K 番号の本文を指示文の末尾に足す部分。本文が無ければ空文字 (従来どおりの指示文)。
+pub fn competitor_text_prompt_block(items: &[Value]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    format!(
+        r#"
+
+# 競合求人の本文 (K番号)
+<competitor_full_texts>{items}</competitor_full_texts>
+- K番号は担当者が貼り付けた他社の求人の本文で、人気かどうかは分からない。
+- 仕事内容・入社後の流れ・教育や支援・職場の様子・訴求の書き方を比べるときの根拠に使い、そうした比較を書いた項目では evidence_refs に K番号を入れる。
+- 顧客の求人の事実の根拠には使わない。K番号の数字 (給与・日数・人数など) を顧客の求人の条件として書かない。
+- 給与・件数・人気の比較は、これまでどおり C番号・競合条件集計・競合給与集計を優先する。
+- 他社の文をそのまま写さず、顧客の求人で差を付けられる点・重なる点として書く。"#,
+        items = prompt_json(items, "[]")
+    )
+}
+
 fn truncate_text_chars(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         text.to_string()
@@ -4442,6 +4728,24 @@ pub fn allowed_evidence_refs(
 ///
 /// 入力ブロック名は正規の根拠へ変換しない。意味の異なる参照を「補修」すると、
 /// 不正な根拠が品質ゲートを通過するため、そのまま validator で拒否する。
+/// 根拠種別が「一般的な採用施策」の優先対策は、根拠番号を空にする (検査が求める形)。
+/// 12-17 手元: MiniMax・Gemini に直させても番号を付けたまま返すことがあったので、コードで揃える。
+pub fn clear_general_action_refs(value: &mut Value) {
+    if let Some(actions) = value
+        .get_mut("priority_actions")
+        .and_then(Value::as_array_mut)
+    {
+        for action in actions {
+            if action.get("basis_type").and_then(Value::as_str) == Some("一般的な採用施策")
+            {
+                if let Some(object) = action.as_object_mut() {
+                    object.insert("evidence_refs".to_string(), Value::Array(Vec::new()));
+                }
+            }
+        }
+    }
+}
+
 pub fn normalize_evidence_aliases(value: &mut Value) {
     match value {
         Value::Object(map) => {

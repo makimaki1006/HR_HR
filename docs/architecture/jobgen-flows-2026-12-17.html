@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>求人作成の入口と流れ（2026-12-17 時点）</title>
+<style>
+  :root{--ink:#1f1f1f;--ink2:#555;--line:#c9c4b8;--paper:#fbfaf6;--blue:#0072B2;--orange:#E69F00;--green:#009E73;--sky:#56B4E9;--verm:#D55E00;--gray:#eeeae0}
+  *{box-sizing:border-box}
+  body{margin:0;background:#e9e6de;color:var(--ink);font:14px/1.7 "Hiragino Sans","Yu Gothic",sans-serif}
+  main{max-width:1320px;margin:24px auto;background:var(--paper);padding:40px 48px 56px;border:1px solid var(--line)}
+  h1{font-size:24px;margin:0 0 4px;font-weight:700}
+  .sub{color:var(--ink2);margin:0 0 28px;font-size:13px}
+  h2{font-size:17px;border-bottom:2px solid var(--ink);padding-bottom:4px;margin:40px 0 14px}
+  h3{font-size:15px;margin:0 0 6px}
+  p.note{color:var(--ink2);font-size:12.5px;margin:6px 0 0}
+  table{border-collapse:collapse;width:100%;font-size:13px;background:#fff}
+  th,td{border:1px solid var(--line);padding:7px 9px;vertical-align:top;text-align:left}
+  th{background:var(--gray);font-weight:700;white-space:nowrap}
+  td.num{white-space:nowrap}
+  /* 材料から入口を選ぶ図 */
+  .pick{display:grid;grid-template-columns:300px 40px 1fr;gap:10px 0;align-items:center}
+  .have{background:#fff;border:1.5px solid var(--ink);padding:8px 12px;border-radius:4px;font-size:13px}
+  .arrow{text-align:center;font-size:20px;color:var(--ink2)}
+  .go{padding:8px 12px;border-radius:4px;font-size:13px;border:1.5px solid;background:#fff}
+  .go b{display:inline-block;min-width:22px}
+  /* 経路ごとのフロー */
+  .lane{border:1px solid var(--line);background:#fff;padding:16px 18px;margin:0 0 18px;border-left:8px solid var(--c)}
+  .lane .head{display:flex;gap:12px;align-items:baseline;flex-wrap:wrap;margin-bottom:10px}
+  .tag{font-size:12px;font-weight:700;color:#fff;background:var(--c);padding:1px 8px;border-radius:3px}
+  .where{font-size:12px;color:var(--ink2)}
+  .flow{display:flex;flex-wrap:nowrap;align-items:stretch;gap:0}
+  .flow .step,.chain .step{flex:1 1 0;min-width:0;max-width:none}
+  .step{background:var(--paper);border:1px solid var(--line);padding:6px 10px;font-size:12.5px;min-width:96px;max-width:200px;border-radius:3px}
+  .step.in{border:1.5px dashed var(--ink);background:#fff}
+  .step.out{border:2px solid var(--ink);background:#fff;font-weight:700}
+  .step.fin{border:2px solid var(--blue);background:#eef5fa}
+  .step small{display:block;font-weight:400;color:var(--ink2);font-size:11.5px;line-height:1.45}
+  .flow .to{align-self:center;padding:0 5px;color:var(--ink2);font-size:16px}
+  .facts{display:flex;gap:18px;flex-wrap:wrap;margin-top:10px;font-size:12.5px;color:var(--ink2)}
+  .facts span b{color:var(--ink)}
+  .legend{display:flex;gap:18px;flex-wrap:wrap;font-size:12.5px;margin:0 0 14px}
+  .legend .step{display:inline-block;min-width:0;padding:2px 8px}
+  /* 仕上げ */
+  .chain{display:flex;flex-wrap:nowrap;gap:0;align-items:stretch}
+  .chain .step{max-width:230px}
+  .mark{font-weight:700}
+  .yes{color:var(--blue)} .no{color:var(--ink2)}
+  @media print{body{background:#fff}main{border:0;margin:0;padding:0 8mm}.lane{break-inside:avoid}}
+</style>
+</head>
+<body>
+<main>
+<h1>求人作成の入口と流れ</h1>
+<p class="sub">2026-12-17 時点の本番（6dcb4210）のコードから作成。手元にある材料ごとに、どの入口で何ができるかをまとめた。</p>
+
+<h2>1. 手元の材料から入口を選ぶ</h2>
+<div class="pick">
+  <div class="have">顧客の求人票だけ</div><div class="arrow">→</div>
+  <div class="go" style="border-color:var(--blue)"><b>A</b> 自動作成の初稿（84列を自動で作る）／ <b>C</b> 工程を一つずつ進める</div>
+  <div class="have">顧客の求人票 ＋ 初回MTGの記録</div><div class="arrow">→</div>
+  <div class="go" style="border-color:var(--blue)"><b>B</b> 自動作成の完全体（初稿を土台にMTGで直す）／ <b>C</b> でMTGの抜き書きを足す</div>
+  <div class="have">顧客の求人票 ＋ 競合求人の本文 3〜10件（貼り付け・HTML）</div><div class="arrow">→</div>
+  <div class="go" style="border-color:var(--orange)"><b>D</b> 競合比較から求人作成</div>
+  <div class="have">顧客の求人票 ＋ 競合求人のCSV（スクレイピング）<br><small>＋ 口コミCSV・顧客の発言・人気求人（どれも任意）</small></div><div class="arrow">→</div>
+  <div class="go" style="border-color:var(--green)"><b>E</b> 応募者ジャーニー診断 → 求人票案・note記事案・顧客向けレポート</div>
+  <div class="have">案件管理にある掲載中のHRハッカー求人</div><div class="arrow">→</div>
+  <div class="go" style="border-color:var(--verm)"><b>F</b> リクロジメディア向けの案（CSV 1行）</div>
+</div>
+<p class="note">C で取り込んだ求人票は、E の入力欄で「この求人を使う」を押すと選び直さずに使える。</p>
+
+<h2>2. 経路ごとの流れ</h2>
+<div class="legend">
+  <span><span class="step in">点線</span> 入れるもの</span>
+  <span><span class="step fin">青枠</span> 共通の仕上げ（3章）</span>
+  <span><span class="step out">太枠</span> できあがるもの</span>
+</div>
+
+<div class="lane" style="--c:var(--blue)">
+  <div class="head"><span class="tag">A</span><h3>自動作成の初稿</h3><span class="where">求人票作成 › 自動作成</span></div>
+  <div class="flow">
+    <div class="step in">顧客の求人票<small>貼り付け・ファイル</small></div><span class="to">→</span>
+    <div class="step">事実の抜き出し<small>給与・勤務地などを原文から</small></div><span class="to">→</span>
+    <div class="step">分析とペルソナ<small>既存の戦略の手順。並行して進む</small></div><span class="to">→</span>
+    <div class="step">84列の本文を作る<small>列ごとの再レビューと直し</small></div><span class="to">→</span>
+    <div class="step fin">共通の仕上げ</div><span class="to">→</span>
+    <div class="step out">HRハッカー84列（初稿）</div>
+  </div>
+  <div class="facts"><span><b>時間</b> 本番で約11分</span><span>画面を閉じても裏で進み、一覧から開ける</span></div>
+</div>
+
+<div class="lane" style="--c:var(--blue)">
+  <div class="head"><span class="tag">B</span><h3>自動作成の完全体</h3><span class="where">同じ画面。初稿の行の「初回MTGで完全体を作る」</span></div>
+  <div class="flow">
+    <div class="step in">初稿<small>A の結果</small></div><span class="to">＋</span>
+    <div class="step in">初回MTGの記録<small>文字起こしなど</small></div><span class="to">→</span>
+    <div class="step">MTGの抜き書き<small>原文を引用できた部分だけ残す</small></div><span class="to">→</span>
+    <div class="step">求人票＋抜き書きで作り直す<small>A と同じ工程</small></div><span class="to">→</span>
+    <div class="step fin">共通の仕上げ</div><span class="to">→</span>
+    <div class="step out">HRハッカー84列（完全体）</div>
+  </div>
+  <div class="facts"><span><b>時間</b> 画面の案内では10〜15分</span><span>実際の顧客の求人票とMTGの組での確認はまだ</span></div>
+</div>
+
+<div class="lane" style="--c:var(--sky)">
+  <div class="head"><span class="tag" style="color:#1f1f1f">C</span><h3>工程を一つずつ進める</h3><span class="where">求人票作成（/app/jobgen）</span></div>
+  <div class="flow">
+    <div class="step in">求人票<small>テキスト・URL・PDF・Excel・CSV・HTML（24MBまで）</small></div><span class="to">→</span>
+    <div class="step">取り込み<small>MTGの記録があれば抜き書きを足す</small></div><span class="to">→</span>
+    <div class="step">事実の抜き出し</div><span class="to">→</span>
+    <div class="step">分析</div><span class="to">→</span>
+    <div class="step">ペルソナ</div><span class="to">→</span>
+    <div class="step">ペルソナ別の文案</div><span class="to">→</span>
+    <div class="step out">この先は必要なものを選ぶ<small>画像の案・画像の指示文／スマホ表示／<b>84列</b>（ここだけ共通の仕上げを通る）／ABテスト案</small></div>
+  </div>
+  <div class="facts"><span><b>時間</b> 84列は本番で約7分（仕上げを入れて約1.5分から延びた）</span><span>各工程の結果を見て、直してから次へ進める</span></div>
+</div>
+
+<div class="lane" style="--c:var(--orange)">
+  <div class="head"><span class="tag">D</span><h3>競合比較から求人作成</h3><span class="where">求人票作成 › 「競合比較から求人作成」タブ</span></div>
+  <div class="flow">
+    <div class="step in">顧客の求人票<small>本文・HTML・テキスト</small></div><span class="to">＋</span>
+    <div class="step in">競合求人 3〜10件<small>本文を1件ずつ貼る・HTMLを読み込む</small></div><span class="to">→</span>
+    <div class="step">比較表<small>条件・仕事内容・訴求。強み・弱み・確認事項</small></div><span class="to">→</span>
+    <div class="step">変えてよい条件を選ぶ<small>給与・休日・勤務時間・応募条件・地域・求人の分割</small></div><span class="to">→</span>
+    <div class="step">働き方の好みを選ぶ<small>年齢・性別は使わない</small></div><span class="to">→</span>
+    <div class="step">戦略の候補から選ぶ<small>複数選べる</small></div><span class="to">→</span>
+    <div class="step fin">共通の仕上げ</div><span class="to">→</span>
+    <div class="step out">戦略ごとの求人<small>タイトル・冒頭文・本文、変更点の表、顧客への確認事項</small></div>
+  </div>
+  <div class="facts"><span><b>時間</b> 本番で約4〜5分（1案あたり）</span><span>事実の根拠は顧客の求人票だけ。競合は差別化と重複を避けるために使う</span></div>
+</div>
+
+<div class="lane" style="--c:var(--green)">
+  <div class="head"><span class="tag">E</span><h3>応募者ジャーニー診断</h3><span class="where">求人票作成 › 「応募者ジャーニー診断」タブ</span></div>
+  <div class="flow">
+    <div class="step in">顧客の求人票<small>HTML・テキスト・PDF</small></div><span class="to">＋</span>
+    <div class="step in">競合求人のCSV<small>媒体分析と同じ形（Indeed・求人ボックスの取得結果）。取得日。本文の列があれば、比べる範囲の求人から5件まで本文も読む</small></div><span class="to">＋</span>
+    <div class="step in">任意<small>口コミCSV／顧客から確認した発言／人気求人の本文（最大3件、人気の根拠つき）／競合求人の本文（最大10件。HTMLでも貼れる）</small></div><span class="to">→</span>
+    <div class="step">診断<small>事実の一覧、比べる求人の範囲（同じ市区町村→15件未満なら都道府県）、給与の位置、ペルソナ6案</small></div><span class="to">→</span>
+    <div class="step">ペルソナを選ぶ</div><span class="to">→</span>
+    <div class="step">検索の需要<small>ペルソナ別の検索語の検索数（Google広告）</small></div><span class="to">→</span>
+    <div class="step">8段階のジャーニー<small>どこで離れるか・対策・顧客への確認事項</small></div>
+  </div>
+  <div class="flow" style="margin-top:8px">
+    <span class="to" style="padding-left:0">└ この結果から作れるもの →</span>
+    <div class="step">ペルソナ別の求人票案</div><span class="to">→</span>
+    <div class="step fin">共通の仕上げ<small>ペルソナ向けの書き直しはしない（すでにペルソナ別のため）</small></div><span class="to">→</span>
+    <div class="step out">求人票案（Markdown）</div>
+    <span class="to">／</span>
+    <div class="step out">note記事案<small>論点ごと</small></div>
+    <span class="to">／</span>
+    <div class="step out">顧客提示用レポート</div>
+  </div>
+  <div class="facts"><span><b>時間</b> 約34分（ペルソナ1人で求人票案まで。12-19 手元の1回）</span><span>MiniMax-M4 が答えを小さく分けて下書きを作り、Gemini は下書きが崩れたとき・検査の指摘を直すとき・主張の点検に使う（混雑のときは20秒・60秒・120秒待ってやり直す）。競合の本文は仕事内容・研修・職場の比べ方に使い、給与・件数の比べ方は CSV の集計を使う</span></div>
+</div>
+
+<div class="lane" style="--c:var(--verm)">
+  <div class="head"><span class="tag">F</span><h3>リクロジメディア向けの案</h3><span class="where">案件管理 › 求人 › リクロジの案</span></div>
+  <div class="flow">
+    <div class="step in">掲載中のHRハッカー求人<small>HubSpot の求人レコード</small></div><span class="to">＋</span>
+    <div class="step in">同じ顧客の掲載中のAirWork<small>文章が重ならないように比べる</small></div><span class="to">→</span>
+    <div class="step">26項目を作る<small>原文に無い数字・AirWorkとの重なりを検査</small></div><span class="to">→</span>
+    <div class="step fin">共通の仕上げ<small>訴求の主な項目だけ。12分の枠の中で</small></div><span class="to">→</span>
+    <div class="step out">リクロジのCSV 1行<small>要確認の項目は人が見る</small></div>
+  </div>
+  <div class="facts"><span><b>時間</b> 本番で約14分（上限25分）</span><span>仕上げが時間内に終わらなければ、仕上げ前の案を理由つきで返す</span></div>
+</div>
+
+<h2>3. 共通の仕上げ</h2>
+<div class="chain">
+  <div class="step fin">決まりの検査<small>原文に無い数字、文字数、NGワード（年齢・性別など）、仕事内容に条件を書かない、キャッチ・メリットに給与を書かない、日本語以外の混じり</small></div><span class="to">→</span>
+  <div class="step fin">再レビュー（MiniMax）</div><span class="to">→</span>
+  <div class="step fin">直す<small>最大2回</small></div><span class="to">→</span>
+  <div class="step fin">直らない項目は元に戻す</div><span class="to">→</span>
+  <div class="step fin">ペルソナ向けに書き直す（MiniMax）<small>年齢・性別は書かず、悩みや望みで語りかける。検査に落ちたら採らない</small></div><span class="to">→</span>
+  <div class="step fin">最後の確認（Gemini）<small>無料の枠の中だけ。元の求人の文を写して戻さない</small></div>
+</div>
+<p class="note">作るのは MiniMax、Gemini は最後の確認だけ。Gemini の枠が無いときは確認を飛ばして返す。</p>
+
+<h2>4. 一覧</h2>
+<table>
+  <thead><tr><th></th><th>入口</th><th>入れるもの</th><th>できあがるもの</th><th>共通の仕上げ</th><th>本番の時間</th></tr></thead>
+  <tbody>
+    <tr><td>A</td><td>自動作成（初稿）</td><td>求人票</td><td>84列</td><td class="mark yes">通る</td><td class="num">約11分</td></tr>
+    <tr><td>B</td><td>自動作成（完全体）</td><td>初稿＋初回MTGの記録</td><td>84列</td><td class="mark yes">通る</td><td class="num">10〜15分（案内）</td></tr>
+    <tr><td>C</td><td>工程を一つずつ</td><td>求人票（各種ファイル・URL）、MTGの記録は任意</td><td>文案・画像の案・スマホ表示・84列・ABテスト案</td><td class="mark yes">84列だけ通る</td><td class="num">84列 約7分</td></tr>
+    <tr><td>D</td><td>競合比較</td><td>求人票＋競合求人の本文 3〜10件</td><td>戦略ごとのタイトル・冒頭文・本文</td><td class="mark yes">通る</td><td class="num">1案 約4〜5分</td></tr>
+    <tr><td>E</td><td>応募者ジャーニー診断</td><td>求人票＋競合CSV（口コミCSV・発言・人気求人は任意）</td><td>求人票案・note記事案・顧客向けレポート</td><td class="mark yes">求人票案だけ通る（書き直しなし）</td><td class="num">約34分</td></tr>
+    <tr><td>F</td><td>リクロジの案</td><td>掲載中のHRハッカー求人（AirWorkと比べる）</td><td>リクロジのCSV 1行</td><td class="mark yes">主な項目だけ通る</td><td class="num">約14分</td></tr>
+  </tbody>
+</table>
+<p class="note">時間は 12-16〜12-17 に本番で1回ずつ測ったもの。求人の長さで変わる。</p>
+</main>
+</body>
+</html>
