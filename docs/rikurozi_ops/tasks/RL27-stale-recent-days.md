@@ -50,7 +50,7 @@ RL23 の決まりはそのままにして、最後に 1 つ足す:
 ### 3. 設定の読み方
 
 - `stale.recent_days` は、ほかの 2 つ（`stale.meeting_grace_days`・`stale.no_date_days`）と同じ関数で読む（0 以上の整数。行が無い・形が違えばエラーで何も書かない）。
-- `stale.recent_days` が `stale.meeting_grace_days` 以下、または `stale.no_date_days` 以下ならエラーにして何も書かない（候補が必ず 0 件になる組み合わせを黙って通さないため）。エラーの文は「設定 stale.recent_days は stale.meeting_grace_days と stale.no_date_days より大きくしてください」。
+- `stale.recent_days` が `stale.meeting_grace_days` 以下、または `stale.no_date_days` 以下ならエラーにして何も書かない（片方の種類の候補が必ず 0 件になる組み合わせを黙って通さないため）。エラーの文は「設定 stale.recent_days は stale.meeting_grace_days と stale.no_date_days より大きくしてください」。
 - エラーは終了コード 1（RL18 の決まり）。
 
 ## テスト（`tests_rl27.rs`）
@@ -63,7 +63,7 @@ RL23 の決まりはそのままにして、最後に 1 つ足す:
 | B | 2027-01-20 | 2027-01-30 | 候補（`meeting_overdue`、90 日。ちょうど 90 は入る） |
 | C | 2027-01-20 | 2027-01-29 | 候補でない（91 日） |
 | D | 2027-04-20 | 2027-01-10 | 候補でない（入った日は新しいが、商談予定日が 110 日前） |
-| E | 2027-02-01 | 無い | 候補（`meeting_date_missing`、88 日） |
+| E | 2027-01-30 | 無い | 候補（`meeting_date_missing`、90 日。ちょうど 90 は入る） |
 | F | 2027-01-29 | 無い | 候補でない（91 日） |
 | G | 記録なし | 2027-04-10 | 候補（`meeting_overdue`、20 日、`stage_entered_date` は空） |
 

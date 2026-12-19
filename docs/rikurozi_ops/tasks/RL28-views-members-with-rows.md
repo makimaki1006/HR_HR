@@ -8,7 +8,7 @@
 - 決定（2026-12-19 オーナー、仮。[`rikurozi-ops-jan-mock-plan.md`](../../architecture/rikurozi-ops-jan-mock-plan.md) §5 の項目 25・26）:
   - 見せ分け（`export-views`）で、その月に行の無いメンバーのフォルダは作らない（行のある人だけ）。
   - HubSpot に記録が無い日が多い人の一覧（架電数の照合の `hubspot_missing`）は、まず管理向けだけに出す。ユニット長のフォルダには入れない。
-- 設計役の案（オーナー未合意）: 「行のある」の数え方（下の 2）、管理向けだけにするファイルを設定で持つこと、`calls_check.csv`（人ごとの照合の合計）も `calls_check_days.csv` と同じく管理向けだけにすること、メンバー本人のフォルダにも入れないこと（「まず管理向けだけ」と読んだ）
+- 設計役の案（オーナー未合意）: 「行のある」の数え方（下の 2）、管理向けだけにするファイルを設定で持つこと、`calls_check.csv`（人ごとの照合の合計）も `calls_check_days.csv` と同じく管理向けだけにすること、メンバー本人のフォルダにも入れないこと（「まず管理向けだけ」と読んだ）。`calls_check.csv` も入れる理由: そのメンバーの行に人ごとの `zoom_calls`・`hubspot_calls`・`member_days_flagged` があり、ユニット長のフォルダに入れると、誰の HubSpot の記録が欠けているかが `calls_check_days.csv` と同じように読めるため
 
 ## 目的
 
@@ -58,7 +58,7 @@ RL21 の §3 の表の前に、1 つ決まりを足す（上から順に最初�
 - **メンバー**: 読んだ CSV の、メンバーのフォルダに置く決まりのファイル（`scope_type`/`scope_id` か `member_id` で分けるファイル。管理向けだけのファイルと `metrics.csv` は除く）に、そのメンバーの行（`scope_type = 'member'` の `scope_id`、または `member_id` の値）が 1 行以上ある人だけ。`member_id` の順。
 - `as_of` の所属があっても行の無い人はフォルダを作らず、`index.csv` にも行を出さない。
 - ユニットのフォルダは今のまま（`as_of` に有効な全部のユニット。行が無くても見出しだけで作る）。ユニットに入れる行は今のまま（`as_of` の所属で決める。フォルダの無いメンバーでも、行があればそのメンバーのフォルダはあるので、この場合は起きない）。
-- ID の検査（ディレクトリ名にできない ID・大文字と小文字だけ違う ID）は、フォルダを作るメンバーの集まりに対して行う（RL21 のまま。`as_of` の所属だけの人は検査に入れなくてよい）。
+- ID の検査（ディレクトリ名にできない ID・大文字と小文字だけ違う ID）は、フォルダを作るメンバーの集まりだけに対して行う。`as_of` の所属だけの人（フォルダを作らない人）の ID は検査に **入れない**（その ID でディレクトリを作らないので、外に書くことは起きない。DB にだけある ID でエラーにしない）。ユニットの ID の検査は RL21 のまま。
 
 `ViewsExport.members` は作ったメンバーのフォルダの数。
 
@@ -70,8 +70,9 @@ RL21 のテストの入力（`write_inputs`）で行があるのは `m-001`〜`m
 - `index_csv_が_all_ユニット_メンバーの順`: メンバーの行を `m-001`〜`m-004` の 4 行にする（`m-005`〜`m-007` の行を消す）。
 - `index_csv_に_csv_だけのメンバーが足される`: `members` を `8` → `5`、`index.len()` を `1 + 1 + 4 + 5` にする。
 - `cli_の終了コード`: 出力を `files=4 members=4 units=4` にする。
+- `metrics_csv_はどこでも同じで_cs_csv_は_all_だけ`: `metrics.csv` の置かれる数 `placed.len()` を `12` → `9` にし、コメントを「all/ 1 つ + ユニット 4 つ + メンバー 4 つ」にする。
 
-直したテストの名前と、直した前後の値を PR に書く。上の 4 本のほかに期待値を変えたくなったら、変えずに設計役に聞く。
+直したテストの名前と、直した前後の値を PR に書く。上の 5 本のほかに期待値を変えたくなったら、変えずに設計役に聞く。
 
 ## テスト（`tests_rl28.rs`）
 
@@ -82,15 +83,15 @@ RL21 のテストの入力（`write_inputs`）で行があるのは `m-001`〜`m
    - `units/u-fs-1/` などのユニットのフォルダに `calls_check.csv`・`calls_check_days.csv` が無い。`members/m-002/` にも無い。
    - `all/calls_check.csv`・`all/calls_check_days.csv` は元とバイト単位で同じ。
    - `index.csv` のメンバーの行は `m-002` だけ。
-2. 設定を `''` にすると、照合のファイルは RL21 の決まりで分かれる（`members/m-005/calls_check.csv`・`members/m-006/calls_check_days.csv`・`units/u-fs-2/calls_check.csv` ができ、メンバーのフォルダは `m-002`・`m-005`・`m-006`）。
-3. 設定を ` progress.csv , ,calls_check.csv`（前後の空白と空の要素）にすると、`progress.csv` と `calls_check.csv` が `all/` だけになる。`calls_check_days.csv` は RL21 の決まりで分かれる。
+2. 設定を `''` にすると、照合のファイルは RL21 の決まりで分かれる（`members/m-005/calls_check.csv`・`members/m-006/calls_check_days.csv`・`units/u-fs-2/calls_check.csv` ができ、メンバーのフォルダは `m-002`・`m-005`・`m-006`）。`units/u-fs-2/calls_check.csv` は、ファイルがあるかだけでなく、行が元の順のまま `member,m-005,…`・`unit,u-fs-2,…` の 2 行であることまで比べる。
+3. 設定を ` progress.csv , ,calls_check.csv`（前後の空白と空の要素）にすると、`progress.csv` と `calls_check.csv` が `all/` だけになる。`calls_check_days.csv` は RL21 の決まりで分かれる。メンバーのフォルダは `m-006` だけになる（`m-002` の行は管理向けだけになった `progress.csv` にしか無いので、「行のある」の数え方から管理向けのファイルを外していることもここで確かめる）。
 4. 設定に `summary/progress.csv` か `progress` を入れるとエラーで、`out_dir` に何も残らない。設定の行を消してもエラー。
 5. マイグレーションのあとに `views.manage_only_files` の行が `calls_check.csv,calls_check_days.csv` である。
 
 ## 受け入れ条件
 
 - `cargo fmt -- --check` が通る。
-- `cargo test --lib rikurozi_ops` が通る（期待値を変えてよいのは上の 4 本だけ）。
+- `cargo test --lib rikurozi_ops` が通る（期待値を変えてよいのは上の 5 本だけ）。
 - `cargo clippy --all-targets` で `src/rikurozi_ops/` と `src/bin/rikurozi_ops.rs` に新しい警告を出さない（README の決まり）。
 - 設計役が手元の本物のデータの DB で 9〜12 月を分け、メンバーのフォルダが行のある人だけになったこと、照合の 2 ファイルが `all/` にだけあること、メンバーとユニットのファイルを合わせると `all/` の人の行（照合の 2 ファイルを除く）と同じになることを確かめる（結果は報告の中だけに書く）。
 

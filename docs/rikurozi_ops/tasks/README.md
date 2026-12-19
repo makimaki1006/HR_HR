@@ -135,7 +135,7 @@ cargo run -q --release --bin rikurozi_ops -- export-views --in-dir <作業>/<日
 - `<作業>` はリポジトリの外か `data/rikurozi_ops/`。`views/index.csv` と `export/` は共有しない（全員の行や名前が入る）。
 - 抜けの確かめは、`run-daily` が書く台帳（RL24 の `ops_handoff_imports`）にある期間とだけ比べる。台帳の無い DB（「1 月の流し方」で作った DB）で最初に流す `run-daily` は、前回が分からないので抜けを確かめない。最初の回の `since` が、前に手で取り込んだ期間の終わりの翌日以前になっているかを人が見る。
 - 仮のチーム（`--org-provisional`）の所属は、`org-provisional` の既定と同じ `2020-01-01` から始まる。「1 月の流し方」で作った DB に流しても所属は変わらない。
-- `run-daily` は DB を書き込みで開いてマイグレーションを当てる。`run-daily` を通さずに書き出すときは、RL22・RL23 の設定の行を入れるため、先に `init-db` を 1 回流す。
+- `run-daily` は DB を書き込みで開いてマイグレーションを当てる。`run-daily` を通さずに書き出すときは、RL22・RL23・RL27・RL28 の設定の行を入れるため、先に `init-db` を 1 回流す（RL27・RL28 のあとは、`stale.recent_days`・`views.manage_only_files` の行が無いと `export-stale`・`export-views` が止まる）。
 - 架電数の照合の境目（`calls_check.min_calls`）・更新漏れの日数（`stale.meeting_grace_days`・`stale.no_date_days`、RL27 のあとは `stale.recent_days`）・管理向けだけに置くファイル（RL28 のあとは `views.manage_only_files`）は [仮] の設定。変えるときは `list_batch.export_from` と同じく `sqlite3` で `ops_settings` を直す。
 
 ---
