@@ -99,6 +99,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0025_pace_alerts_benchmarks",
         include_str!("migrations/0025_pace_alerts_benchmarks.sql"),
     ),
+    (
+        "0026_fs_exclude_ignore_spaces",
+        include_str!("migrations/0026_fs_exclude_ignore_spaces.sql"),
+    ),
 ];
 
 /// 架空のサンプル（`src/rikurozi_ops/fixtures/sample.sql`）。

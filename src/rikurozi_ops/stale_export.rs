@@ -460,6 +460,7 @@ fn read_contract_prefix(conn: &Connection) -> Result<String> {
 ///   （設定 `funnel.rule_version`）の `ops_stage_event_map` で `event_type = 'appointment'`・
 ///   `from_pipeline IS NULL` の行に当たる。`stage` が NULL の行はパイプラインだけで当たる（RL04 と同じ）。
 /// - 契約種別が設定 `funnel.fs_exclude_contract_prefix` の値で始まる取引は外す（RL16 と同じ。空なら外さない）。
+///   取引の値と設定の値の両方から半角の空白を除いてから比べる（本物の書き方は「CS - 」。`0026` のビューと同じ）。
 /// - `member_id` は `ops_deal_roles` の `role = 'owner'` の行のうち、`valid_from_at` が
 ///   `as_of` の終わり（翌日の日本時間 0 時）より前で最新のものの `member_id`。
 ///   `as_of` の終わりは UTC ではその日の 15:00 なので、20 バイト固定の UTC 表記どうしの文字列比較で足りる。
@@ -526,8 +527,9 @@ fn read_deals(
                       FROM ops_deal_properties p
                      WHERE p.deal_id = d.deal_id
                        AND p.name = ?5
-                       AND ?2 <> ''
-                       AND substr(p.value, 1, length(?2)) = ?2
+                       AND replace(?2, ' ', '') <> ''
+                       AND substr(replace(p.value, ' ', ''), 1, length(replace(?2, ' ', '')))
+                           = replace(?2, ' ', '')
                   )
             ORDER BY d.deal_id",
         )
