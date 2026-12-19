@@ -5,7 +5,7 @@
 - 外部サービス: **触らない**
 - マイグレーション番号: なし（表・設定は足さない）
 - 決まり: [`README.md`](README.md)
-- 決定（2026-12-20 オーナー）: CS の分類（`cs-classify`）と MTG の取り込み（`cs-meetings-sync`）を、毎日の取り込み（`run-daily`）に入れる。
+- 決定（2026-12-20 オーナー。[`rikurozi-ops-jan-mock-plan.md`](../../architecture/rikurozi-ops-jan-mock-plan.md) §5 の項目 33）: CS の分類（`cs-classify`）と MTG の取り込み（`cs-meetings-sync`）を、毎日の取り込み（`run-daily`）に入れる。
 - 設計役の案（オーナー未合意）: 入れる順・片方が失敗したときに全体を止めること・台帳に何も足さないこと。どれも下に書いた。
 
 ## 目的
@@ -84,7 +84,11 @@ RL24 の `run-daily` は CS の案件を作る（`cs-sync` と同じ）ところ
 
 ## 本物のデータで見たこと（形だけ。2026-12-20、6 回目の通しの DB の写し）
 
-（下に書く）
+- 6 回目の通しの DB の写しを、手で `cs-classify`・`cs-meetings-sync` を流す前の状態（分類と MTG を消し、台帳も消した）に戻し、同じ受け渡しで `run-daily` を 2 回流した（2 回目の前にも台帳だけ消し、取り込みから流れるようにした）。
+- 1 回目: 両方の段が流れ、分類と MTG の数は、6 回目の通しで手で流したときと同じになった。分類の時刻はすべて `run-daily` の `now`。
+- 2 回目: `step=cs_classify written=0`・`step=cs_meetings created=0 filled=0`。分類と MTG の数は 1 回目と同じ。
+- 時間: 足した 2 段は、どちらも全体のごく一部（ログの時刻の刻みでほとんど差が出ない程度）。全体の時間は、ほぼ全部が取り込み（`ingest`）。
+- 契約種別（`contract_type`）は今までどおり付かない（RL33 の質問 2。分類の決まりは変えていない）。
 
 ## やらないこと
 
