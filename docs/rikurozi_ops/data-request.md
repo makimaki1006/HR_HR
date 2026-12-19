@@ -103,3 +103,13 @@ cargo run -q --bin rikurozi_ops -- org-import --dir <対応表のディレクト
 ```
 
 あとの順番（対応表 → 出来事 → 点検 → 集計の書き出し）は [`tasks/README.md`](tasks/README.md) の「1 月の流し方」。`data/rikurozi_ops/` はコミットしない（`.gitignore` 済み）。
+
+## 6. 毎日の受け渡し（案。オーナー・受け渡しの側と未合意）
+
+1 月以後は、上の形のまま毎日出してもらい、同じ DB に足していく（設計 §4.3「受け渡しのたびに足す」）。以下は設計役の案。
+
+- **期間**: `until` = 前の日（日本時間）、`since` = 前回の `until` の前日（前回の `until` の前日と当日の 2 日が重なる）。前回と 2 日重ねるのは、遅れて記録された通話・ステージの変更を拾い直すため（重なった分は取り込みの側で同じ版として扱い、二重に数えない）。
+- **形**: 1〜5 と同じ。ディレクトリは日ごとに分ける（例: `~/rikurozi-ops-handoff/<until>/hubspot`・`.../zoom`）。`manifest.json` の `fetched_at` は毎回変わる。同じ期間を出し直すときも `fetched_at` を変える（取り込みの側は、期間と `fetched_at` が同じで中身が違う受け渡しを止める）。
+- **抜け**: 出せなかった日があれば、次の回の `since` をその日まで戻す（期間が長くなるだけで形は同じ）。取り込みの側（RL24 の `run-daily`）は、前回の `until` の翌日より後から始まる受け渡しを止める。
+- **担当者・Zoom のユーザーの一覧**（`hubspot_owners.csv`・`zoom_phone_users.csv`）: 毎回、その時点の全員を出す。
+- **取り込み**: [`tasks/README.md`](tasks/README.md) の「毎日の流し方」（RL24 のあと）。
