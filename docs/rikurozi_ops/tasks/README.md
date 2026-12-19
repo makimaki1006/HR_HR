@@ -27,7 +27,7 @@
 | [RL17](RL17-jan-run-fixes.md) | 本物のデータで通したときに止まった所の直し（NULL の項目・配布の回の書き出しの重さ・設定の確認） | RL14・RL16 | 触らない | `0013` |
 | [RL18](RL18-provisional-decisions.md) | 2026-12-19 の仮決定（発信数の補い・一斉の接触と付け替え・仮のチーム・書き出しの説明・終了コード） | RL17 | 触らない | `0014` |
 | [RL19](RL19-consumption-by-batch-deals.md) | リストの消化を回の取引から架電を辿って読む（Zoom を入れると書き出しが終わらない所の直し） | RL18 | 触らない | なし |
-| [RL20](RL20-batches-csv-member-and-data-from.md) | 配布の回の書き出しに配った相手とリストを足し、データの無い時期の回を外せるようにする | RL19 | 触らない | なし |
+| [RL20](RL20-batches-csv-member-and-data-from.md) | 配布の回の書き出しに配った相手とリストを足し、データの無い時期の回を外せるようにする | RL19 | 触らない | `0015` |
 
 - RL02 と RL03 は RL01 のマージ後に並べて進められる。RL04 からは RL04 → RL05 → RL06 → RL07 の順（前のタスクのサンプルと出来事を使う）。RL07 は HR_HR PR #577 のマージも待つ。RL08 は RL03 のあと、RL04〜RL07 と並べて進められる。RL09 は RL06 のあと、RL07 と並べて進められる。
 - [仮] と書いた値（進め方の型・割り振りの重み・配布の件数・回の結果を見る日数など）は、`ops_settings` などの表の行で持ち、コードに書かない。オーナーの業務に合わせて後で行を変えて直す前提。
@@ -96,7 +96,7 @@ cargo run -q --bin rikurozi_ops -- export-summary --month <YYYY-MM> --as-of <日
 - 組織の対応表が無いときは、HubSpot の担当者 1 人を 1 メンバー・全員を 1 つの仮のユニットにした CSV で `org-import` すれば先へ進める。メンバー・ユニットの数はその仮の形の数になる（RL18 の `org-provisional` で作れる。対応表と目標はモック版の形が固まるまで現場に頼まない、2026-12-19 仮決定）。仮のチームには CS の人がいないので、CS の割り振り（RL05）は全部が未割り振りになる。
 - `detect-batches` は取引の項目に NULL の値があると止まり、`export-summary` は配布の回が多いと終わらない（直しは [RL17](RL17-jan-run-fixes.md)）。RL17 が入るまでは、`detect-batches` の前に `ops_deal_properties` の `hs_object_source`・`hs_object_source_detail_1` の NULL の行を消し、集計は `query` でビュー（`ops_v_member_daily_metrics` など）と `cs-status` を読む。
 - Zoom の分も入れると `export-summary` の `batches.csv`（リストの消化）が終わらなかったが、[RL19](RL19-consumption-by-batch-deals.md) で直った（手元の本物のデータで 1 か月 40 秒前後）。
-- `batches.csv` には、受け渡しの期間より前に配った回も出る（配布の回は数年前からの付け替えの履歴で作るが、架電は期間の分しか無い）。その行の `deals_called` は実際より少なく出る。回に配った相手とリストの列も無い（直しは [RL20](RL20-batches-csv-member-and-data-from.md)）。古い回を外すかはオーナーに確認中で、外す形は設計役の案（[仮]）。外すなら、RL20 のあとに DB の設定 `list_batch.export_from` を期間の始まりにする（`sqlite3 <DB> "UPDATE ops_settings SET value = '<期間の始まり>' WHERE key = 'list_batch.export_from'"`。既定は空で外さない。`rikurozi_ops query` は読み取り専用で変えられない）。RL20 のあとは、外すかどうかによらず、書き出しの前に `init-db` を 1 回流す（`export-summary` は読み取り専用で開き、マイグレーションを当てない。RL20 より前に作った DB には設定の行が無く、設定が空のままでも「設定 list_batch.export_from が無い」で止まる。上の `UPDATE` も行が無いと 0 行で黙って終わる）。RL20 が入る前に外して貼るなら、`distributed_on` が期間の始まりより前の行を手で外す。
+- `batches.csv` には、受け渡しの期間より前に配った回も出る（配布の回は数年前からの付け替えの履歴で作るが、架電は期間の分しか無い）。その行の `deals_called` は実際より少なく出る。古い回を外すかはオーナーに確認中で、外す形は設計役の案（[仮]、[RL20](RL20-batches-csv-member-and-data-from.md)）。外すなら、DB の設定 `list_batch.export_from` を期間の始まりにする（`sqlite3 <DB> "UPDATE ops_settings SET value = '<期間の始まり>' WHERE key = 'list_batch.export_from'"`。既定は空で外さない。`rikurozi_ops query` は読み取り専用で変えられない）。RL20 より前に作った DB は、外すかどうかによらず、書き出しの前に `init-db` を 1 回流す（`export-summary` は読み取り専用で開き、マイグレーションを当てない。設定の行が無いと、設定が空のままでも「設定 list_batch.export_from が無い」で止まる。上の `UPDATE` も行が無いと 0 行で黙って終わる）。RL20 で `batches.csv` の後ろに、配った相手（`member_id`）とリスト（`list_key`）の列が付いた。
 
 ---
 
