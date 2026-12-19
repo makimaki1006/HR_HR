@@ -87,6 +87,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0022_views_manage_only",
         include_str!("migrations/0022_views_manage_only.sql"),
     ),
+    (
+        "0025_pace_alerts_benchmarks",
+        include_str!("migrations/0025_pace_alerts_benchmarks.sql"),
+    ),
 ];
 
 /// 架空のサンプル（`src/rikurozi_ops/fixtures/sample.sql`）。

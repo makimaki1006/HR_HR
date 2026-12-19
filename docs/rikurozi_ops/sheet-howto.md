@@ -42,6 +42,8 @@
 | `stale_deals` | `stale_deals.csv` | `export-stale`（RL23） | ○ | ○ | ○ |
 | `stale_summary` | `stale_summary.csv` | `export-stale` | ○ | ○ | ○ |
 | `members_wide` | `members_wide.csv` | `export-views`（RL31 のあと） | — | ○ | — |
+| `pace_alerts` | `pace_alerts.csv` | `export-pace`（RL35） | ○ | ○ | ○ |
+| `benchmarks` | `benchmarks.csv` | `export-pace`（RL35。設計役の案、オーナー未合意） | ○ | ○ | ○ |
 
 - 「○」の列はどのディレクトリにそのファイルが置かれるか（RL21 の分け方）。RL22・RL23 がまだなら、そのタブは作らない。
 - 架電数の照合（`calls_check*`）は、まず管理向けだけに出す（2026-12-19 オーナー、仮。§5 の項目 26）。RL28 のあとは `all/` にだけ置かれる。RL28 が入るまでは、ユニット・メンバーのスプレッドシートに `calls_check*` のタブを作らない。
@@ -63,12 +65,14 @@
 - `calls_source` の `calls_from_fallback` が 0 でない人は、Zoom のデータが無い日を HubSpot の通話で補っている（§5 の項目 13）。
 - 点検（`ops-check`、RL13）で欠けが大きいと分かった数は、そのことを 1 行書く。
 - 月の目標（`target`）は 1 月は空（§5 の項目 16）。
+- 予実の遅れの印（`pace_alerts` の `status`）は、営業日の進みに対して実績が `pace_target` を下回ると `behind`。月の目標が空の間は印が出ず、全部 `no_target`（目標が入れば出る。RL35 のあと）。
+- `benchmarks` は、同じ部署の人（その月に数えられた実績が 1 以上ある人）の中央の値と上位 4 分の 1 の値。名前は入らない。比べる相手が少ないと値は空。止めるときは設定 `benchmark.enabled` を `0` にする（設計役の案、オーナー未合意。RL35 のあと）。
 
 ## 3. 書き出して分ける（担当の PC で）
 
 毎日の取り込み（RL24 の `run-daily`、[`tasks/README.md`](tasks/README.md) の「毎日の流し方」）が終わったあと、その日を `as_of` にして書き出す。コマンドの全体は README にある。要点:
 
-1. 書き出しのコマンドは、それぞれ別の空のディレクトリに書く（例: `<作業>/<日>/export/summary`・`.../calls_check`・`.../stale`）。どれも同じ親（`<作業>/<日>/export`）の直下にする。
+1. 書き出しのコマンドは、それぞれ別の空のディレクトリに書く（例: `<作業>/<日>/export/summary`・`.../calls_check`・`.../stale`・`.../pace`）。どれも同じ親（`<作業>/<日>/export`）の直下にする。
 2. `export-views --in-dir <作業>/<日>/export --as-of <日> --out-dir <作業>/<日>/views` で、見る人ごとに分ける。
 3. `views/` の下だけを貼る。`export/` の元のファイルは貼らない（全員の行が入っている）。
 

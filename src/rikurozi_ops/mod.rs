@@ -18,6 +18,7 @@ pub mod derive;
 pub mod hubspot_export;
 pub mod ingest;
 pub mod org;
+pub mod pace_export;
 pub mod readonly;
 pub mod report;
 pub mod stage_map;
@@ -89,3 +90,5 @@ mod tests_rl29;
 mod tests_rl30;
 #[cfg(test)]
 mod tests_rl31;
+#[cfg(test)]
+mod tests_rl35;
