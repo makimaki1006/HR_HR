@@ -30,14 +30,15 @@ pub struct SummaryExport {
     pub cs_received: usize,
 }
 
-/// 書くファイルの名前。途中で失敗したときに、この 6 つを消す。
-const FILE_NAMES: [&str; 6] = [
+/// 書くファイルの名前。途中で失敗したときに、この 7 つを消す。
+const FILE_NAMES: [&str; 7] = [
     "progress.csv",
     "batches.csv",
     "cs.csv",
     "metrics.csv",
     "calls_source.csv",
     "meetings_level.csv",
+    "batches_old.csv",
 ];
 
 /// 表計算で文字化けしないよう、ファイルの先頭に付ける BOM。
@@ -45,6 +46,7 @@ const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
 const PROGRESS_HEADER: &str = "scope_type,scope_id,metric,metric_label,actual,target,pace_target,business_day_seq,business_days_in_month";
 const BATCHES_HEADER: &str = "batch_id,distributed_on,closes_on,deals_total,deals_called,deals_contact_only,appointments,meetings_held,won,member_id,list_key";
+const BATCHES_OLD_HEADER: &str = "batch_id,distributed_on,closes_on,deals_total,deals_called,deals_called_in_month,member_id,list_key";
 const CS_HEADER: &str =
     "received,assigned,unmapped,unassigned,first_assigned,avg_days_to_first_assign";
 const METRICS_HEADER: &str = "metric,label,source,fallback_source,note";
@@ -86,13 +88,13 @@ pub(crate) const METRIC_ORDER: [&str; 9] = [
     "lost",
 ];
 
-/// `metrics.csv` の 9 指標の行のあとに足す行（RL25）。`metric`・`label`・元の指標・`note`。
+/// `metrics.csv` の 9 指標の行のあとに足す行（RL25・RL26）。`metric`・`label`・元の指標・`note`。
 ///
 /// - 元の指標がある行の `source` は、その指標の `month` に有効な版の `source`。無い行（`batches.deals_total`）は空。
 /// - `fallback_source` はどの行も空（HubSpot の通話では補わない。2026-12-19 仮決定）。
-/// - `note` の文は設計役の案（仕様書 `RL25-meeting-levels-and-notes.md` の表と同じ文）。
+/// - `note` の文は設計役の案（仕様書 `RL25-meeting-levels-and-notes.md`・`RL26-old-batches-breakdown.md` の表と同じ文）。
 ///   `,` を含まないので、引用符で囲まずに CSV の 1 行になる。
-const EXTRA_METRIC_ROWS: [(&str, &str, Option<&str>, &str); 9] = [
+const EXTRA_METRIC_ROWS: [(&str, &str, Option<&str>, &str); 11] = [
     (
         "meetings_held.decision_maker",
         "商談（決裁者）",
@@ -147,6 +149,18 @@ const EXTRA_METRIC_ROWS: [(&str, &str, Option<&str>, &str); 9] = [
         Some("won"),
         "同じく成約した取引の数（付く回の決め方も同じ）。batches.csv",
     ),
+    (
+        "batches_old.deals_called",
+        "古い回の架電した取引",
+        Some("calls"),
+        "list_batch.export_from より前に配った回（消化の割合からは外す）の、配った取引のうち Zoom Phone の外向きの架電があった取引の数。架電はデータのある期間の分だけ。batches_old.csv",
+    ),
+    (
+        "batches_old.deals_called_in_month",
+        "古い回のその月に架電した取引",
+        Some("calls"),
+        "同じ回の、その月の 1 日から見る日までに架電があった取引の数。その月にこのリストを使ったことを示す。batches_old.csv",
+    ),
 ];
 
 /// `progress.csv` の 1 行。
@@ -180,6 +194,22 @@ struct BatchRow {
     /// 1 種類だけならその値、0 種類・2 種類以上なら空。
     member_id: String,
     /// リストのキー（RL20 で追加）。`ops_list_batches.list_id` → `ops_lists.list_key`。
+    list_key: String,
+}
+
+/// `batches_old.csv` の 1 行（RL26）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BatchOldRow {
+    batch_id: i64,
+    distributed_on: String,
+    closes_on: Option<String>,
+    deals_total: i64,
+    deals_called: i64,
+    /// その月の 1 日から `as_of` までに架電があった取引の数。
+    deals_called_in_month: i64,
+    /// 配った相手（`batches.csv` と同じ決め方）。
+    member_id: String,
+    /// リストのキー（`batches.csv` と同じ決め方）。
     list_key: String,
 }
 
@@ -229,13 +259,13 @@ struct MeetingsLevelRow {
     unknown_level: i64,
 }
 
-/// 月の予実・配布の回・CS の割り振りを、`out_dir` に 6 つの CSV として書き出す。
+/// 月の予実・配布の回・CS の割り振りを、`out_dir` に 7 つの CSV として書き出す。
 ///
 /// - `month` は `YYYY-MM`、`as_of` は `YYYY-MM-DD`。`as_of` が `month` の中でなければエラー。
 ///   `as_of` が `ops_calendar_days` に無ければエラー。形が違えばエラー。
 /// - `out_dir` は無いか空のディレクトリ（何かあればエラーで、何も書かない）。
 /// - DB には書かない。途中でエラーになったら、書きかけのファイルを消す。
-/// - 6 つのファイルは UTF-8・見出しあり・カンマ区切り。先頭に BOM を付ける。
+/// - 7 つのファイルは UTF-8・見出しあり・カンマ区切り。先頭に BOM を付ける。
 pub fn export_summary(
     conn: &Connection,
     month: &str,
@@ -270,6 +300,7 @@ pub fn export_summary(
     let progress = read_progress(conn, &as_of, business_day_seq, business_days_in_month)?;
     let month_first = month_day.format("%Y-%m-%d").to_string();
     let batches = read_batches(conn, &as_of, &month_first)?;
+    let batches_old = read_batches_old(conn, &as_of, &month_first)?;
     let cs_summary = read_cs(conn, &as_of, &month)?;
     let metrics = read_metrics(conn, &month)?;
     let calls_source = read_calls_source(conn, &month, &as_of)?;
@@ -281,6 +312,7 @@ pub fn export_summary(
         out_dir,
         &progress,
         &batches,
+        &batches_old,
         &cs_summary,
         &metrics,
         &calls_source,
@@ -445,6 +477,24 @@ fn batch_line(row: &BatchRow) -> String {
         &appointments,
         &meetings_held,
         &won,
+        &row.member_id,
+        &row.list_key,
+    ])
+}
+
+fn batch_old_line(row: &BatchOldRow) -> String {
+    let batch_id = row.batch_id.to_string();
+    let closes_on = row.closes_on.as_deref().unwrap_or("");
+    let deals_total = row.deals_total.to_string();
+    let deals_called = row.deals_called.to_string();
+    let deals_called_in_month = row.deals_called_in_month.to_string();
+    csv_line(&[
+        &batch_id,
+        &row.distributed_on,
+        closes_on,
+        &deals_total,
+        &deals_called,
+        &deals_called_in_month,
         &row.member_id,
         &row.list_key,
     ])
@@ -765,6 +815,106 @@ fn read_batches(conn: &Connection, as_of: &str, month_first: &str) -> Result<Vec
     Ok(rows)
 }
 
+/// 主の表（`batches.csv`）から外した古い回のうち、その月に架電した回（`batches_old.csv`。RL26）。
+/// `batch_id` の順。
+///
+/// - 設定 `list_batch.export_from` が空なら外した回が無いので、行なし（見出しだけ）。
+///   行が無い・形が違うときは `batches.csv` と同じくエラーで何も書かない。
+/// - 行は `ops_list_batches` のうち次の全部に当たる回（M = `month` の 1 日）。
+///   - `distributed_on < 設定の値`（主の表から外れた回）
+///   - `distributed_on <= as_of`
+///   - `closes_on IS NULL` または `closes_on > M`（月に架電を数える期間がある。
+///     先に SQL で絞り、消化を数える回を減らす）
+///   - `deals_called_in_month >= 1`（その月に架電した回だけ）
+/// - 締め日のある古い回（`closes_on > M`）も入る（オーナー確認済み、2026-12-19、仮）。
+/// - 数える順番（本物のデータでは候補が数年分の付け替えの回になるので、消化を 2 回数えるのは当たった回だけにする）:
+///   1. SQL で上の最初の 3 つに当たる回を読む。
+///   2. 各回で `consumption::list_consumption_from(conn, batch_id, M, as_of)` だけを数え、
+///      `total` の行の `deals_called` を `deals_called_in_month` とする。0 の回はここで捨てる。
+///   3. 残った回にだけ `consumption::list_consumption(conn, batch_id, as_of)` を数え、
+///      `total` の行の `deals_total`・`deals_called` を使う（`batches.csv` と同じ数え方。
+///      架電はデータのある期間の分だけ）。
+/// - `member_id`・`list_key` は `batches.csv`（RL20）と同じ決め方。`csv_field` を通す。
+/// - 回の結果（アポ・商談・成約）の列は置かない（結果は配った日から `list_batch.outcome_days` 日以内だけを
+///   数えるので、古い回ではいつも 0 になる）。
+fn read_batches_old(conn: &Connection, as_of: &str, month_first: &str) -> Result<Vec<BatchOldRow>> {
+    let Some(export_from) = read_export_from(conn)? else {
+        return Ok(Vec::new());
+    };
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT
+               b.batch_id,
+               b.distributed_on,
+               b.closes_on,
+               l.list_key,
+               (
+                 SELECT CASE WHEN COUNT(DISTINCT bd.member_id) = 1 THEN MIN(bd.member_id) END
+                   FROM ops_list_batch_deals bd
+                  WHERE bd.batch_id = b.batch_id
+                    AND bd.member_id IS NOT NULL
+               ) AS member_id
+               FROM ops_list_batches b
+               JOIN ops_lists l ON l.list_id = b.list_id
+              WHERE b.distributed_on < ?1
+                AND b.distributed_on <= ?2
+                AND (b.closes_on IS NULL OR b.closes_on > ?3)
+              ORDER BY b.batch_id",
+        )
+        .map_err(|e| anyhow!("配布の回を読めません（{}）", sqlite_reason(&e)))?;
+    let found = stmt
+        .query_map(params![export_from, as_of, month_first], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })
+        .map_err(|e| anyhow!("配布の回を読めません（{}）", sqlite_reason(&e)))?;
+
+    let mut rows = Vec::new();
+    for row in found {
+        let (batch_id, distributed_on, closes_on, list_key, member_id) =
+            row.map_err(|e| anyhow!("配布の回を読めません（{}）", sqlite_reason(&e)))?;
+
+        // その月の 1 日から見る日までの架電だけを先に数え、0 の回はここで捨てる
+        // （消化を 2 回数えるのは、当たった回だけにする）。
+        let in_month = consumption::list_consumption_from(conn, batch_id, month_first, as_of)?;
+        let deals_called_in_month = in_month
+            .iter()
+            .find(|row| row.scope == "total")
+            .ok_or_else(|| {
+                anyhow!("配布の回の消化に total の行がありません（batch_id = {batch_id}）")
+            })?
+            .deals_called;
+        if deals_called_in_month < 1 {
+            continue;
+        }
+
+        let total = consumption::list_consumption(conn, batch_id, as_of)?;
+        let total = total
+            .iter()
+            .find(|row| row.scope == "total")
+            .ok_or_else(|| {
+                anyhow!("配布の回の消化に total の行がありません（batch_id = {batch_id}）")
+            })?;
+        rows.push(BatchOldRow {
+            batch_id,
+            distributed_on,
+            closes_on,
+            deals_total: total.deals_total,
+            deals_called: total.deals_called,
+            deals_called_in_month,
+            member_id: member_id.unwrap_or_default(),
+            list_key,
+        });
+    }
+    Ok(rows)
+}
+
 /// その回の結果のうち、`as_of` までに起きたアポ・商談・成約の数。
 fn batch_outcomes(conn: &Connection, batch_id: i64, as_of: &str) -> Result<(i64, i64, i64)> {
     conn.query_row(
@@ -817,7 +967,7 @@ fn read_cs(conn: &Connection, as_of: &str, month: &str) -> Result<CsSummary> {
 }
 
 /// 指標ごとの数え方（`metrics.csv`）。9 指標を `METRIC_ORDER` の順に 1 行ずつ、そのあとに
-/// `EXTRA_METRIC_ROWS` の 9 行（RL25）。
+/// `EXTRA_METRIC_ROWS` の 11 行（RL25・RL26）。
 ///
 /// - `source` と `note` は `month` に有効な版の値（`note` が NULL なら空）。
 /// - `fallback_source` は `calls` の行だけ設定 `metrics.calls_fallback_source` の値。
@@ -854,7 +1004,7 @@ fn read_metrics(conn: &Connection, month: &str) -> Result<Vec<MetricRow>> {
         });
     }
 
-    // 9 指標の行のあとに、回数え方の説明の行を足す（RL25）。
+    // 9 指標の行のあとに、回数え方の説明の行を足す（RL25・RL26）。
     for (metric, label, base_metric, note) in EXTRA_METRIC_ROWS {
         let source = match base_metric {
             Some(base) => metric_definition(conn, base, month)?.0,
@@ -1125,11 +1275,14 @@ fn read_meetings_level(
 // ファイルを書く
 // ---------------------------------------------------------------------------
 
-/// 6 つのファイルを書く（見出し → 行の順。行の区切りは `\n`）。
+/// 7 つのファイルを書く（見出し → 行の順。行の区切りは `\n`）。
+// 引数の数は書き出すファイルの数で決まっている（RL26 で batches_old.csv を足して 8 個になった）。
+#[allow(clippy::too_many_arguments)]
 fn write_all(
     out_dir: &Path,
     progress: &[ProgressRow],
     batches: &[BatchRow],
+    batches_old: &[BatchOldRow],
     cs_summary: &CsSummary,
     metrics: &[MetricRow],
     calls_source: &[CallsSourceRow],
@@ -1166,6 +1319,13 @@ fn write_all(
         &out_dir.join(FILE_NAMES[5]),
         MEETINGS_LEVEL_HEADER,
         &meetings_level_lines,
+    )?;
+
+    let batch_old_lines: Vec<String> = batches_old.iter().map(batch_old_line).collect();
+    write_csv(
+        &out_dir.join(FILE_NAMES[6]),
+        BATCHES_OLD_HEADER,
+        &batch_old_lines,
     )
 }
 
