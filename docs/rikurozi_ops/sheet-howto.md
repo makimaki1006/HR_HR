@@ -37,6 +37,8 @@
 | `cs` | `cs.csv` | `export-summary` | ○ | — | — |
 | `meetings_level` | `meetings_level.csv` | `export-summary`（RL25 のあと） | ○ | ○ | ○ |
 | `batches_old` | `batches_old.csv` | `export-summary`（RL26 のあと） | ○ | ○ | ○ |
+| `yomi_level` | `yomi_level.csv` | `export-quality`（RL34） | ○ | ○ | ○ |
+| `appointments_quality` | `appointments_quality.csv` | `export-quality`（RL34） | ○ | ○ | ○ |
 | `calls_check` | `calls_check.csv` | `export-calls-check`（RL22） | ○ | ○（RL28 のあとは —） | ○（RL28 のあとは —） |
 | `calls_check_days` | `calls_check_days.csv` | `export-calls-check` | ○ | ○（RL28 のあとは —） | ○（RL28 のあとは —） |
 | `stale_deals` | `stale_deals.csv` | `export-stale`（RL23） | ○ | ○ | ○ |
@@ -68,6 +70,7 @@
 - `calls_source` の `calls_from_fallback` が 0 でない人は、Zoom のデータが無い日を HubSpot の通話で補っている（§5 の項目 13）。
 - 点検（`ops-check`、RL13）で欠けが大きいと分かった数は、そのことを 1 行書く。
 - 月の目標（`target`）は 1 月は空（§5 の項目 16）。
+- ヨミの区分（`yomi_level`）は、その月にヨミのステージに入った数（今ヨミにいる数ではない）。アポの質（`appointments_quality`）のランクと自動判定の区分は取引の今の値で、空の取引は不明に数える（RL34 のあと）。
 - 予実の遅れの印（`pace_alerts` の `status`）は、営業日の進みに対して実績が `pace_target` を下回ると `behind`。月の目標が空の間は印が出ず、全部 `no_target`（目標が入れば出る。RL35 のあと）。
 - `benchmarks` は、同じ部署の人（その月に数えられた実績が 1 以上ある人）の中央の値と上位 4 分の 1 の値。名前は入らない。比べる相手が少ないと値は空。止めるときは設定 `benchmark.enabled` を `0` にする（設計役の案、オーナー未合意。RL35 のあと）。
 - CS の流れ（`cs_engagements`・`cs_steps`。RL33 のあと）: 受注日が直近 180 日の案件だけ（設定 `cs_export.recent_days`、仮）。段階の「済み」は多くを人が付ける（`cs-step-set`）。付け始めるまでは、引き継ぎ・契約開始・求人の掲載の段階が「未済」のまま並び、期限切れが多く出る。今いる段階（`current_phase`）は、まだ済んでいない最初の段階（週ごとの運用の段階は見ない）。分類・MTG は `cs-classify`・`cs-meetings-sync` を流した分だけ入る。準備と宿題の数は貼った時点の状態。担い手が FS・LD の段階も、担当の CS の行として出している（案。FS・LD の人に見せるかは後で決める）。
