@@ -20,6 +20,7 @@
 - 誰がどのユニット・メンバーかは `export-views` の `index.csv` で見る（`view_type`・`view_id`・`display_name`・`unit_id`・`role`）。`index.csv` は貼らない・共有しない（人の名前が入ることがある）。
 - 組織の対応表が来るまでは仮の 1 チーム（RL18 の `org-provisional`）なので、ユニットは 1 つで、`display_name` は「担当 <番号>」になる。対応表が来たら `index.csv` が本当のユニット・メンバーになるので、スプレッドシートをその分だけ作り直す（手順は 5）。
 - メンバーとユニットが多いうちは、全員分を作らず、見せる人の分から作ってよい。
+- RL28 のあとは、その月に行の無いメンバーのフォルダは作られず、`index.csv` にも出ない（§5 の項目 25）。前の月にあったメンバーのフォルダが無ければ、そのスプレッドシートは貼らずに置いておく。
 
 ## 2. 雛形（1 つのスプレッドシートのタブ）
 
@@ -35,13 +36,14 @@
 | `cs` | `cs.csv` | `export-summary` | ○ | — | — |
 | `meetings_level` | `meetings_level.csv` | `export-summary`（RL25 のあと） | ○ | ○ | ○ |
 | `batches_old` | `batches_old.csv` | `export-summary`（RL26 のあと） | ○ | ○ | ○ |
-| `calls_check` | `calls_check.csv` | `export-calls-check`（RL22） | ○ | ○ | ○ |
-| `calls_check_days` | `calls_check_days.csv` | `export-calls-check` | ○ | ○ | ○ |
+| `calls_check` | `calls_check.csv` | `export-calls-check`（RL22） | ○ | ○（RL28 のあとは —） | ○（RL28 のあとは —） |
+| `calls_check_days` | `calls_check_days.csv` | `export-calls-check` | ○ | ○（RL28 のあとは —） | ○（RL28 のあとは —） |
 | `stale_deals` | `stale_deals.csv` | `export-stale`（RL23） | ○ | ○ | ○ |
 | `stale_summary` | `stale_summary.csv` | `export-stale` | ○ | ○ | ○ |
 
 - 「○」の列はどのディレクトリにそのファイルが置かれるか（RL21 の分け方）。RL22・RL23 がまだなら、そのタブは作らない。
-- 架電数の照合（`calls_check*`）とステータスの更新漏れの候補（`stale_*`）は、元の計画ではユニット長・管理向け（[`rikurozi-ops-jan-mock-plan.md`](../architecture/rikurozi-ops-jan-mock-plan.md) §1.1）。メンバーのスプレッドシートにタブを作るかは見せる側で決める（作らなければ貼らない）。
+- 架電数の照合（`calls_check*`）は、まず管理向けだけに出す（2026-12-19 オーナー、仮。§5 の項目 26）。RL28 のあとは `all/` にだけ置かれる。RL28 が入るまでは、ユニット・メンバーのスプレッドシートに `calls_check*` のタブを作らない。
+- ステータスの更新漏れの候補（`stale_*`）は、元の計画ではユニット長・管理向け（[`rikurozi-ops-jan-mock-plan.md`](../architecture/rikurozi-ops-jan-mock-plan.md) §1.1）。メンバーのスプレッドシートにタブを作るかは見せる側で決める（作らなければ貼らない）。
 - 貼るタブ（上の表の `progress` 以下）は貼るたびに中身が丸ごと置き換わる。手で書き込まない。見やすくした表・グラフを作るときは、別のタブ（例: `まとめ`）に作り、貼るタブを数式（`=progress!A1` など）で参照する。
 
 `説明` のタブに書くこと（雛形の例）:
@@ -51,7 +53,8 @@
 - 指標の数え方は `metrics` のタブ（発信数・架電数・アポなど。アポは「取引がアポのステージに入った日ごとに 1 件」）。
 - リストの消化（`batches` の架電した取引）は Zoom Phone の架電だけで数え、HubSpot の通話では補わない。Zoom の記録が無い日・人の架電は入らない（2026-12-19 仮決定）。
 - `batches` は 2026-09-01 より前に配った回を外している。そのうち今月も架電したリストは `batches_old` に出る（消化の割合には入れない。2026-12-19 仮決定、RL26 のあと）。
-- 商談の数は `meetings_level` で決裁者・決裁者以外・役職不明に分かれる（2026-12-19 仮決定、RL25 のあと）。
+- 商談の数は `meetings_level` で決裁者・決裁者以外・役職不明に分かれる（2026-12-19 仮決定、RL25 のあと）。商談属性の入力は 2026-10 から。それより前（2026-09）は役職不明が多い（§5 の項目 24）。
+- ステータスの更新漏れの候補（`stale_deals`）は、商談予定日（無ければアポのステージに入った日）が直近 90 日の取引だけ（RL27 のあと。§5 の項目 23）。
 - `calls_source` の `calls_from_fallback` が 0 でない人は、Zoom のデータが無い日を HubSpot の通話で補っている（§5 の項目 13）。
 - 点検（`ops-check`、RL13）で欠けが大きいと分かった数は、そのことを 1 行書く。
 - 月の目標（`target`）は 1 月は空（§5 の項目 16）。

@@ -6,6 +6,7 @@
 - マイグレーション番号: `0016`
 - 決まり: [`README.md`](README.md)
 - 決定: 管理に「架電数の照合（Zoom Phone と HubSpot の差）」を見せることは設計 §1.1（[`rikurozi-ops-jan-mock-plan.md`](../../architecture/rikurozi-ops-jan-mock-plan.md)）の「事業部の管理」の中身。書き出しの形・印の境目は設計役の案（オーナー未合意）
+- 2026-12-19 追記（§5 の項目 26）: この書き出しの 2 ファイルは、まず管理向け（`export-views` の `all/`）だけに出す。ユニット長・メンバーのフォルダには入れない。直しは [RL28](RL28-views-members-with-rows.md)（このタスクの書き出しは変えない）
 
 ## 目的
 
