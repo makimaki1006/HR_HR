@@ -27,6 +27,8 @@ pub mod time;
 pub mod views_export;
 pub mod zoom_export;
 
+mod views_wide;
+
 #[cfg(test)]
 mod tests_rl01;
 #[cfg(test)]
@@ -85,3 +87,5 @@ mod tests_rl28;
 mod tests_rl29;
 #[cfg(test)]
 mod tests_rl30;
+#[cfg(test)]
+mod tests_rl31;
