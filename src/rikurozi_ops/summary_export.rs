@@ -95,6 +95,7 @@ pub(crate) const METRIC_ORDER: [&str; 9] = [
 /// - `note` の文は設計役の案（仕様書 `RL25-meeting-levels-and-notes.md`・`RL26-old-batches-breakdown.md` の表と同じ文）。
 ///   商談の 3 行は、RL29 で「商談属性の入力は 2026-10 から。それより前は不明が多い。」を足した
 ///   （`docs/rikurozi_ops/tasks/RL29-meeting-level-input-note.md`。どの月の書き出しにも同じ文を出す）。
+///   配った回の 4 行は RL30 で範囲と合わない理由を足した（`docs/rikurozi_ops/tasks/RL30-batches-mismatch-note.md`）。
 ///   `,` を含まないので、引用符で囲まずに CSV の 1 行になる。
 const EXTRA_METRIC_ROWS: [(&str, &str, Option<&str>, &str); 11] = [
     (
@@ -119,7 +120,7 @@ const EXTRA_METRIC_ROWS: [(&str, &str, Option<&str>, &str); 11] = [
         "batches.deals_total",
         "配った取引",
         None,
-        "回で配った時点の取引の数。後から増えた取引は入れない。batches.csv",
+        "batches.csv の行は list_batch.export_from（既定 2026-09-01）から見る日までに配った回のうち、今月に数が動きうる回（配った日が今月 1 日の list_batch.outcome_days 日前以後か、締め日が無いか今月 1 日より後の回）。締め日を過ぎた回も入る（今月配った回だけではない）。この列は回で配った時点の取引の数で、後から増えた取引は入れない。batches.csv",
     ),
     (
         "batches.deals_called",
@@ -137,19 +138,19 @@ const EXTRA_METRIC_ROWS: [(&str, &str, Option<&str>, &str); 11] = [
         "batches.appointments",
         "回のアポ",
         Some("appointments"),
-        "回の取引のうち、配った日から list_batch.outcome_days 日以内にアポのステージに入った取引の数（ステージの記録から数え、架電の記録は使わない）。同じ取引を後の回でも配ったときは、アポの日以前で最も新しい回に付く。そのため progress.csv のアポの数とは合わない。batches.csv",
+        "回の取引のうち、配った日から list_batch.outcome_days 日以内にアポのステージに入った取引の数（ステージの記録から数え、架電の記録は使わない）。同じ取引を後の回でも配ったときは、アポの日以前で最も新しい回に付く。progress.csv のアポの数（今月アポのステージに入った取引）とは合わない。理由は 3 つ: 配った日から数えるので前の月に入ったアポも入る・回で配っていない取引のアポは入らない・list_batch.export_from より前に配った回のアポは入らない。batches.csv",
     ),
     (
         "batches.meetings_held",
         "回の商談",
         Some("meetings_held"),
-        "同じく商談をした取引の数（付く回の決め方も同じ）。batches.csv",
+        "同じく商談をした取引の数（付く回の決め方も同じ）。同じ理由で progress.csv の商談の数とは合わない。batches.csv",
     ),
     (
         "batches.won",
         "回の成約",
         Some("won"),
-        "同じく成約した取引の数（付く回の決め方も同じ）。batches.csv",
+        "同じく成約した取引の数（付く回の決め方も同じ）。同じ理由で progress.csv の成約の数とは合わない。batches.csv",
     ),
     (
         "batches_old.deals_called",

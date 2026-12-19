@@ -32,7 +32,7 @@ const NON_DECISION_MAKER_NOTE: &str = "商談属性が「担当者商談」の�
 const UNKNOWN_LEVEL_NOTE: &str = "商談属性が空か、上の 3 つのどれでもない商談。別に数える（2026-12-19 仮決定）。商談属性の入力は 2026-10 から。それより前は不明が多い。meetings_level.csv";
 
 /// 変えない行の `note`（RL25 の表）。
-const DEALS_TOTAL_NOTE: &str = "回で配った時点の取引の数。後から増えた取引は入れない。batches.csv";
+const DEALS_TOTAL_NOTE: &str = "batches.csv の行は list_batch.export_from（既定 2026-09-01）から見る日までに配った回のうち、今月に数が動きうる回（配った日が今月 1 日の list_batch.outcome_days 日前以後か、締め日が無いか今月 1 日より後の回）。締め日を過ぎた回も入る（今月配った回だけではない）。この列は回で配った時点の取引の数で、後から増えた取引は入れない。batches.csv";
 
 /// 変えない行の `note`（RL26 の表）。
 const BATCHES_OLD_DEALS_CALLED_NOTE: &str = "list_batch.export_from より前に配った回（消化の割合からは外す）の、配った取引のうち Zoom Phone の外向きの架電があった取引の数。架電はデータのある期間の分だけ。batches_old.csv";
