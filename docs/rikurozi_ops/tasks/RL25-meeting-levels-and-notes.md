@@ -63,13 +63,15 @@
 
 ### 3. `metrics.csv` に足す行
 
+（2026-12-19 追記: 商談の 3 行の文は [RL29](RL29-meeting-level-input-note.md) で「商談属性の入力は 2026-10 から。それより前は不明が多い。」を足した。下の表は足したあとの文。§5 の項目 24）
+
 9 指標の行のあとに、次の 9 行をこの順で足す（見出しは変えない）。`label`・`note` の文はコードの定数で持つ（文は設計役の案。直すときはこの仕様書と同じ文にする）。`source` は、その行の「元の指標」の `ops_metric_definitions` の `month` に有効な版の `source`（元の指標が「なし」の行は空）。`fallback_source` はどの行も空。
 
 | metric | label | 元の指標 | note |
 |---|---|---|---|
-| `meetings_held.decision_maker` | 商談（決裁者） | `meetings_held` | 商談属性が「決定者商談」か「決裁者商談」の商談。接触の「決定者以上」と同じ分け方。meetings_level.csv |
-| `meetings_held.non_decision_maker` | 商談（決裁者以外） | `meetings_held` | 商談属性が「担当者商談」の商談。meetings_level.csv |
-| `meetings_held.unknown_level` | 商談（役職不明） | `meetings_held` | 商談属性が空か、上の 3 つのどれでもない商談。別に数える（2026-12-19 仮決定）。meetings_level.csv |
+| `meetings_held.decision_maker` | 商談（決裁者） | `meetings_held` | 商談属性が「決定者商談」か「決裁者商談」の商談。接触の「決定者以上」と同じ分け方。商談属性の入力は 2026-10 から。それより前は不明が多い。meetings_level.csv |
+| `meetings_held.non_decision_maker` | 商談（決裁者以外） | `meetings_held` | 商談属性が「担当者商談」の商談。商談属性の入力は 2026-10 から。それより前は不明が多い。meetings_level.csv |
+| `meetings_held.unknown_level` | 商談（役職不明） | `meetings_held` | 商談属性が空か、上の 3 つのどれでもない商談。別に数える（2026-12-19 仮決定）。商談属性の入力は 2026-10 から。それより前は不明が多い。meetings_level.csv |
 | `batches.deals_total` | 配った取引 | なし（`source` は空） | 回で配った時点の取引の数。後から増えた取引は入れない。batches.csv |
 | `batches.deals_called` | 架電した取引 | `calls` | 配った取引のうち、配った日から、締め日の前日と見る日の早い方までに Zoom Phone の外向きの架電があった取引の数。HubSpot の通話では補わない。Zoom の通話の記録が無い日・人の架電は入らない（2026-12-19 仮決定）。batches.csv |
 | `batches.deals_contact_only` | うちコンタクト経由だけ | `calls` | 架電した取引のうち、コンタクトを通してだけ結び付いた取引の数。batches.csv |
