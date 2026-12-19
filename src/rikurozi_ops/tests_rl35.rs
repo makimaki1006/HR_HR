@@ -130,6 +130,35 @@ fn member_progress(conn: &Connection) -> BTreeMap<String, BTreeMap<String, i64>>
     map
 }
 
+/// fs の比べる相手を人数の下限（5 人）以上にするため、架空のメンバーを 4 人足す
+/// （`m-101`〜`m-104`、`u-fs-1` に所属、2027-01-12 にアポをそれぞれ 1〜4 件。取引はサンプルの取引 1）。
+fn add_fs_peers(path: &Path) {
+    let conn = db::open(path).unwrap();
+    for (i, member_id) in ["m-101", "m-102", "m-103", "m-104"].iter().enumerate() {
+        conn.execute(
+            "INSERT INTO ops_members (member_id, display_name, role, department, cohort, joined_on, left_on)
+             VALUES (?1, ?2, 'player', 'fs', NULL, NULL, NULL)",
+            params![member_id, format!("サンプル追加{}", i + 1)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ops_unit_memberships (member_id, unit_id, valid_from, valid_to)
+             VALUES (?1, 'u-fs-1', '2026-12-01', NULL)",
+            params![member_id],
+        )
+        .unwrap();
+        for n in 0..=i {
+            conn.execute(
+                "INSERT INTO ops_funnel_events
+                   (deal_id, member_id, event_type, occurred_at, occurred_date, decision_level, agreed, detail, source, source_event_key)
+                 VALUES (1, ?1, 'appointment', '2027-01-12T02:00:00Z', '2027-01-12', NULL, NULL, NULL, 'hubspot', ?2)",
+                params![member_id, format!("rl35-extra-{member_id}-{n}")],
+            )
+            .unwrap();
+        }
+    }
+}
+
 fn member(id: &str, department: Option<&str>, actuals: &[(&str, i64)]) -> MemberActuals {
     MemberActuals {
         member_id: id.to_string(),
@@ -214,6 +243,7 @@ fn 比べる値は同じ部署の動いている人で数える() {
         // 部署の分からない人。
         member("m-g", None, &[("calls", 5)]),
     ];
+    // 純粋な計算は下限を受け取るだけ（5 より小さい値を拒むのは設定を読む所。テストでは計算を見るために 4 を渡す）。
     let rows = build_benchmarks(&members, &metric_set(&["appointments", "calls"]), 4);
     let labels: HashMap<String, String> = [
         ("calls".to_string(), "発信数".to_string()),
@@ -362,13 +392,15 @@ fn 目標が無ければ遅れの印は出ない() {
 fn benchmarks_csv_の行と値() {
     let dir = tempfile::tempdir().unwrap();
     let path = engaged_db(&dir);
-    set_setting(&path, "benchmark.min_peers", "1");
+    add_fs_peers(&path);
     let out = dir.path().join("out");
     let summary = export(&path, &out);
 
     let conn = db::open(&path).unwrap();
     let progress = member_progress(&conn);
-    assert!(progress.len() >= 2, "サンプルにメンバーの行が足りない");
+    for added in ["m-101", "m-102", "m-103", "m-104"] {
+        assert!(progress.contains_key(added), "{added} の行が無い");
+    }
 
     let lines = read_csv(&out.join("benchmarks.csv"));
     assert_eq!(lines[0], BENCHMARKS_HEADER);
@@ -401,7 +433,22 @@ fn benchmarks_csv_の行と値() {
             .count()
     };
 
+    // fs は足した 4 人とサンプルの人で 5 人以上になる。ほかの部署は 5 人より少ない。
+    assert!(active("fs") >= 5, "fs の動いている人が 5 人より少ない");
+
+    // 部署 × 指標の、動いている人の数の並び（中央の値・上位 4 分の 1 の値の期待値を作る）。
+    let peer_values = |department: &str, metric: &str| -> Vec<i64> {
+        progress
+            .iter()
+            .filter(|(id, actuals)| {
+                department_of[*id] == department && actuals.values().any(|v| *v >= 1)
+            })
+            .map(|(_, actuals)| actuals.get(metric).copied().unwrap_or(0))
+            .collect()
+    };
+
     let mut i = 0;
+    let mut with_values = 0;
     for (member_id, actuals) in &progress {
         for metric in BENCHMARK_METRICS {
             let f = fields(&rows[i]);
@@ -410,16 +457,27 @@ fn benchmarks_csv_の行と値() {
             assert_eq!(f[2], metric);
             let actual = actuals.get(metric).copied().unwrap_or(0);
             assert_eq!(f[4], actual.to_string(), "{}", rows[i]);
-            assert_eq!(f[5], department_of[member_id]);
-            assert_eq!(f[6], active(&department_of[member_id]).to_string());
-            // 下限 1 人なので値が入る（動いている人のいる部署）。
-            if active(&department_of[member_id]) >= 1 {
-                assert!(!f[7].is_empty() && !f[8].is_empty(), "{}", rows[i]);
+            let department = &department_of[member_id];
+            assert_eq!(f[5], department);
+            assert_eq!(f[6], active(department).to_string());
+            if active(department) >= 5 {
+                let values = peer_values(department, metric);
+                let median = quantile(&values, 0.5).unwrap();
+                let top = quantile(&values, 0.75).unwrap();
+                assert_eq!(f[7], one_decimal(median), "{}", rows[i]);
+                assert_eq!(f[8], one_decimal(top), "{}", rows[i]);
+                assert_eq!(f[9], one_decimal(actual as f64 - median), "{}", rows[i]);
+                assert_eq!(f[10], one_decimal(actual as f64 - top), "{}", rows[i]);
                 assert_eq!(f[11], "");
+                with_values += 1;
+            } else {
+                assert_eq!(f[7..11], ["", "", "", ""], "{}", rows[i]);
+                assert_eq!(f[11], "比べる相手が 5 人より少ないので出さない");
             }
             i += 1;
         }
     }
+    assert!(with_values > 0);
 
     // 同じ部署の人は、同じ指標の中央の値が同じ。
     let mut by_department_metric: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
@@ -454,6 +512,24 @@ fn 既定の人数の下限ではサンプルの部署は値が空() {
 }
 
 #[test]
+fn 人数の下限は上げられる() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = engaged_db(&dir);
+    add_fs_peers(&path);
+    set_setting(&path, "benchmark.min_peers", "100");
+    let out = dir.path().join("out");
+    export(&path, &out);
+
+    let lines = read_csv(&out.join("benchmarks.csv"));
+    assert!(lines.len() > 1);
+    for line in &lines[1..] {
+        let f = fields(line);
+        assert_eq!(f[7..11], ["", "", "", ""], "{line}");
+        assert_eq!(f[11], "比べる相手が 100 人より少ないので出さない");
+    }
+}
+
+#[test]
 fn 比べる値は設定で止められる() {
     let dir = tempfile::tempdir().unwrap();
     let path = engaged_db(&dir);
@@ -480,6 +556,11 @@ fn 設定が無い_形が違うとエラーで何も残らない() {
         ("benchmark.metrics", Some("calls,unknown_metric")),
         ("pace.alert_metrics", Some("unknown_metric")),
         ("benchmark.min_peers", Some("0")),
+        // 5 より小さい値は、ほかの人の数が計算で分かるのでエラー。
+        ("benchmark.min_peers", Some("1")),
+        ("benchmark.min_peers", Some("2")),
+        ("benchmark.min_peers", Some("3")),
+        ("benchmark.min_peers", Some("4")),
         ("benchmark.min_peers", Some("-1")),
         ("benchmark.min_peers", Some("")),
         ("benchmark.enabled", Some("yes")),
@@ -524,7 +605,8 @@ fn 出力先が空でないとエラー() {
 fn export_views_で比べる値は本人のフォルダにだけ入る() {
     let dir = tempfile::tempdir().unwrap();
     let path = engaged_db(&dir);
-    set_setting(&path, "benchmark.min_peers", "1");
+    // 既定の下限（5 人）で値が入るよう、fs に 4 人足す。
+    add_fs_peers(&path);
     let export_dir = dir.path().join("export");
     export(&path, &export_dir.join("pace"));
 
@@ -535,25 +617,71 @@ fn export_views_で比べる値は本人のフォルダにだけ入る() {
     let all = read_csv(&views.join("all/benchmarks.csv"));
     let source = read_csv(&export_dir.join("pace/benchmarks.csv"));
     assert_eq!(all, source);
+    // 値の入った行がある（下限を超える部署がある）。
+    assert!(all[1..].iter().any(|line| !fields(line)[7].is_empty()));
 
-    let m002 = read_csv(&views.join("members/m-002/benchmarks.csv"));
-    assert_eq!(m002[0], BENCHMARKS_HEADER);
-    assert_eq!(m002.len(), 1 + BENCHMARK_METRICS.len());
-    for line in &m002[1..] {
-        assert_eq!(fields(line)[1], "m-002", "{line}");
-    }
-    // ほかのメンバーの ID がファイルのどこにも出ない。
-    let text = m002.join("\n");
-    for other in member_progress(&conn).keys().filter(|id| *id != "m-002") {
-        assert!(!text.contains(other.as_str()), "{other} が出ている");
-    }
+    let progress = member_progress(&conn);
+    let ids: Vec<&String> = progress.keys().collect();
 
-    // pace_alerts.csv もメンバーの行は本人のフォルダにだけ。
-    let alerts = read_csv(&views.join("members/m-002/pace_alerts.csv"));
-    assert!(alerts.len() > 1);
-    for line in &alerts[1..] {
-        let f = fields(line);
-        assert_eq!((f[0], f[1]), ("member", "m-002"), "{line}");
+    // members/ の下の全部のフォルダで、benchmarks.csv・pace_alerts.csv の行が本人の行だけ。
+    let mut folders_with_benchmarks = BTreeSet::new();
+    for entry in fs::read_dir(views.join("members")).unwrap() {
+        let entry = entry.unwrap();
+        let folder = entry.file_name().into_string().unwrap();
+        for name in ["benchmarks.csv", "pace_alerts.csv"] {
+            let file = entry.path().join(name);
+            if !file.exists() {
+                continue;
+            }
+            let lines = read_csv(&file);
+            for line in &lines[1..] {
+                let f = fields(line);
+                assert_eq!(
+                    (f[0], f[1]),
+                    ("member", folder.as_str()),
+                    "{folder}/{name}: {line}"
+                );
+            }
+            // ほかのメンバーの ID がファイルのどこにも出ない。
+            let text = lines.join("\n");
+            for other in ids.iter().filter(|id| ***id != folder) {
+                assert!(
+                    !text.contains(other.as_str()),
+                    "{folder}/{name} に {other} が出ている"
+                );
+            }
+            if name == "benchmarks.csv" && lines.len() > 1 {
+                assert_eq!(lines.len(), 1 + BENCHMARK_METRICS.len(), "{folder}");
+                folders_with_benchmarks.insert(folder.clone());
+            }
+        }
+    }
+    // progress に行のあるメンバー全員のフォルダに、本人の比べる値がある。
+    let expected: BTreeSet<String> = ids.iter().map(|id| id.to_string()).collect();
+    assert_eq!(folders_with_benchmarks, expected);
+    assert!(folders_with_benchmarks.len() >= 5);
+
+    // ユニットのフォルダには、as_of にそのユニットに所属する人の行だけが入る。
+    for entry in fs::read_dir(views.join("units")).unwrap() {
+        let entry = entry.unwrap();
+        let unit = entry.file_name().into_string().unwrap();
+        let file = entry.path().join("benchmarks.csv");
+        if !file.exists() {
+            continue;
+        }
+        for line in &read_csv(&file)[1..] {
+            let member_id = fields(line)[1];
+            let in_unit: bool = conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM ops_unit_memberships
+                      WHERE member_id = ?1 AND unit_id = ?2 AND valid_from <= ?3
+                        AND (valid_to IS NULL OR valid_to > ?3))",
+                    params![member_id, unit, AS_OF],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(in_unit, "{unit} に {member_id} の行がある");
+        }
     }
 }
 
