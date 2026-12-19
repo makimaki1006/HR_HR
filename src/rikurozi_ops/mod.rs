@@ -34,6 +34,8 @@ mod views_overview;
 mod views_wide;
 
 #[cfg(test)]
+mod tests_fs_exclude;
+#[cfg(test)]
 mod tests_rl01;
 #[cfg(test)]
 mod tests_rl02;
