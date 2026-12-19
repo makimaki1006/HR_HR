@@ -56,6 +56,36 @@ pub fn list_consumption(
     batch_id: i64,
     as_of: &str,
 ) -> Result<Vec<ConsumptionRow>> {
+    list_consumption_inner(conn, batch_id, None, as_of)
+}
+
+/// 配布の回 `batch_id` の、数え始めの日 `from` から見る日 `as_of` までの消化（RL26）。
+///
+/// - `from` は業務日 `YYYY-MM-DD`（形が違えばエラー）。`as_of`・存在しない `batch_id` の扱いは
+///   `list_consumption` と同じ。
+/// - 数える期間の始まりは「`distributed_on` と `from` の遅い方」。終わりは `list_consumption` と同じ
+///   （`closes_on`（NULL なら無し）と `as_of` の翌日の早い方）。期間が空なら架電は 0。
+/// - 母数（`deals_total`）は `list_consumption` と同じく配った時点の取引（期間とは関係なく数える）。
+/// - `from` が `distributed_on` より前なら、`list_consumption(conn, batch_id, as_of)` と同じ結果。
+pub fn list_consumption_from(
+    conn: &Connection,
+    batch_id: i64,
+    from: &str,
+    as_of: &str,
+) -> Result<Vec<ConsumptionRow>> {
+    let from = parse_day(from)?;
+    list_consumption_inner(conn, batch_id, Some(from), as_of)
+}
+
+/// `list_consumption` と `list_consumption_from` の本体（数える期間の始まりを `from` で受ける）。
+///
+/// `from` が `None` のときは `distributed_on` から数える（`list_consumption` の結果）。
+fn list_consumption_inner(
+    conn: &Connection,
+    batch_id: i64,
+    from: Option<NaiveDate>,
+    as_of: &str,
+) -> Result<Vec<ConsumptionRow>> {
     let as_of = parse_day(as_of)?;
 
     let batch: Option<(String, Option<String>)> = conn
@@ -78,6 +108,12 @@ pub fn list_consumption(
         None => None,
     };
 
+    // 期間の始まり: distributed_on と from の遅い方（from が無ければ distributed_on）。
+    let period_start = match from {
+        Some(from) if from > distributed_on => from,
+        _ => distributed_on,
+    };
+
     // 期間の終わり（この日は含まない）: 締め日と「見る日の翌日」の早い方。
     let next_day = as_of + Duration::days(1);
     let period_end = match closes_on {
@@ -87,14 +123,14 @@ pub fn list_consumption(
 
     // 母数は配った時点の取引。期間とは関係なく、回に付いていれば数える。
     let targets = deal_targets(conn, batch_id)?;
-    // 期間が空（配る前・締め日を過ぎた後）なら、架電は 1 件も入らない。
-    let calls = if period_end <= distributed_on {
+    // 期間が空（配る前・締め日を過ぎた後・数え始めの日が終わる日より後）なら、架電は 1 件も入らない。
+    let calls = if period_end <= period_start {
         Vec::new()
     } else {
         call_links(
             conn,
             batch_id,
-            &distributed_on.format("%Y-%m-%d").to_string(),
+            &period_start.format("%Y-%m-%d").to_string(),
             &period_end.format("%Y-%m-%d").to_string(),
         )?
     };
