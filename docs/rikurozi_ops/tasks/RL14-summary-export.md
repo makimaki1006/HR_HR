@@ -42,16 +42,20 @@
 
 ### 2. `batches.csv`（配布の回）
 
-見出し `batch_id,distributed_on,closes_on,deals_total,deals_called,deals_contact_only,appointments,meetings_held,won`。
+見出し `batch_id,distributed_on,closes_on,deals_total,deals_called,deals_contact_only,appointments,meetings_held,won,member_id,list_key`（後ろの 2 列は 2026-12-19 RL20 で追加）。
 
 - 行: `ops_list_batches` のうち、`distributed_on <= as_of` で、次のどれかに当たる回（M = `month` の 1 日）。`batch_id` の順。（2026-12-19 RL17 で絞った。本物のデータで回が多く書き出しが終わらなかったため。数が月の中で変わりうる回は残す）
   - `distributed_on >= M − list_batch.outcome_days 日`（結果を見る期間が月に重なる。`appointments`・`meetings_held`・`won` が月の中で増えうる）
   - `closes_on IS NULL` または `closes_on > M`（架電を数える期間が月に重なる。`deals_called`・`deals_contact_only` が月の中で増えうる。`consumption::list_consumption` は架電を `distributed_on` から「`closes_on` と `as_of` の翌日の早い方」より前まで数え、`outcome_days` を見ない。RL08 はリスト × 人ごとの最後の回の `closes_on` を NULL にするので、半年前に配った回でも次の回が無ければここに入る）
   - どれにも当たらない回は、その月の書き出しでは 9 列とも数が変わらないので外す。
   - `list_batch.outcome_days` は RL02 の設定（今の値は [仮]）をそのまま読む。行が無い・形が違うときは、RL02 のビューと同じくエラーで何も書かない。新しい設定は足さない。
+  - 設定 `list_batch.export_from`（[仮] の値。空なら外さない）は、上の決まりに加えて `distributed_on >= 値` の回だけを書く（2026-12-19 RL20 で追加。架電のデータが無い時期に配った回を外す。値が `as_of` より後でもエラーにしない）。行が無い・値が空でも `YYYY-MM-DD` でもないときはエラーで何も書かない（`list_batch.outcome_days` と同じ扱い。CLI の終了コードは 1）。`progress.csv`・`cs.csv`・`metrics.csv`・`calls_source.csv` には効かない。CLI の出力 `batches=N` は外したあとの行の数。外した回は DB から消さない（点検 RL13 にも足さない）。`readonly::check_settings` には足さない。
 - `deals_total`・`deals_called`・`deals_contact_only`: RL02（と RL02a）の `consumption` の、その回・`as_of` の `total` の行。
 - `appointments`・`meetings_held`・`won`: RL02 の `ops_v_batch_outcomes` のその回の行のうち、`appointment_date`・`meeting_held_date`・`won_date` がそれぞれ NULL でなく `as_of` 以下の行の数。
 - `closes_on` が NULL なら空。
+- `member_id`（2026-12-19 RL20 で追加）: その回の `ops_list_batch_deals.member_id` のうち NULL でない値が 1 種類だけならその値（NULL の取引が混ざっていても、NULL でない値が 1 種類ならその値）。NULL でない値が 0 種類・2 種類以上なら空。
+- `list_key`（2026-12-19 RL20 で追加）: `ops_list_batches.list_id` → `ops_lists.list_key`。
+- `member_id`・`list_key` も、ほかの文字の列と同じく `csv_field` を通す（`,`・`"` を含む値は引用符で囲む）。
 
 ### 3. `cs.csv`（CS の割り振り）
 

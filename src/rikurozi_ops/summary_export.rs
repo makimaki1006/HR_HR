@@ -43,7 +43,7 @@ const FILE_NAMES: [&str; 5] = [
 const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
 const PROGRESS_HEADER: &str = "scope_type,scope_id,metric,metric_label,actual,target,pace_target,business_day_seq,business_days_in_month";
-const BATCHES_HEADER: &str = "batch_id,distributed_on,closes_on,deals_total,deals_called,deals_contact_only,appointments,meetings_held,won";
+const BATCHES_HEADER: &str = "batch_id,distributed_on,closes_on,deals_total,deals_called,deals_contact_only,appointments,meetings_held,won,member_id,list_key";
 const CS_HEADER: &str =
     "received,assigned,unmapped,unassigned,first_assigned,avg_days_to_first_assign";
 const METRICS_HEADER: &str = "metric,label,source,fallback_source,note";
@@ -110,6 +110,11 @@ struct BatchRow {
     appointments: i64,
     meetings_held: i64,
     won: i64,
+    /// 配った相手（RL20 で追加）。`ops_list_batch_deals.member_id` のうち NULL でない値が
+    /// 1 種類だけならその値、0 種類・2 種類以上なら空。
+    member_id: String,
+    /// リストのキー（RL20 で追加）。`ops_list_batches.list_id` → `ops_lists.list_key`。
+    list_key: String,
 }
 
 /// `cs.csv` の 1 行。
@@ -360,6 +365,8 @@ fn batch_line(row: &BatchRow) -> String {
         &appointments,
         &meetings_held,
         &won,
+        &row.member_id,
+        &row.list_key,
     ])
 }
 
@@ -531,6 +538,37 @@ fn read_outcome_days(conn: &Connection) -> Result<String> {
     }
 }
 
+/// 設定 `list_batch.export_from` の値（RL20 の [仮] の設定）を読む。
+///
+/// - 空なら `None`（回を外さない。今と同じ）。
+/// - `YYYY-MM-DD` ならその値（`distributed_on >= 値` の回だけを書く）。
+/// - 行が無い・値が空でも `YYYY-MM-DD` でもないときはエラー（`list_batch.outcome_days` と同じ扱い。
+///   ここで止まったら何も書かない。呼び出し元の `export_summary` は、読む処理が全部終わってから書く）。
+///
+/// 形の確かめは `consumption::parse_day`（`as_of` と同じ）を使い回す。
+fn read_export_from(conn: &Connection) -> Result<Option<String>> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM ops_settings WHERE key = 'list_batch.export_from'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| {
+            anyhow!(
+                "設定 list_batch.export_from を読めません（{}）",
+                sqlite_reason(&e)
+            )
+        })?;
+    match value {
+        Some(value) if value.is_empty() => Ok(None),
+        Some(value) if parse_day(&value).is_ok() => Ok(Some(value)),
+        _ => bail!(
+            "設定 list_batch.export_from が無い、または形が違います（空か YYYY-MM-DD で指定してください）"
+        ),
+    }
+}
+
 /// 配布の回のうち `batches.csv` に出す回（`batch_id` の順）。
 ///
 /// - 行は `distributed_on <= as_of` で、次のどれかに当たる回だけ（M = `month_first`、`month` の 1 日）。
@@ -543,37 +581,66 @@ fn read_outcome_days(conn: &Connection) -> Result<String> {
 /// （2026-12-19 RL17 で絞った。本物のデータで回が多く、書き出しが終わらなかったため）。
 /// - `list_batch.outcome_days` は RL02 の設定をそのまま読む。行が無い・形が違うときは、
 ///   RL02 のビューと同じくエラーで何も書かない（新しい設定は足さない）。
+/// - 設定 `list_batch.export_from`（RL20 の [仮] の設定）が `YYYY-MM-DD` なら、
+///   上の決まりに加えて `distributed_on >= 値` の回だけを書く（架電のデータが無い時期に配った回を外す。
+///   空なら外さない。行が無い・形が違うときはエラーで何も書かない。外した回は DB から消さない）。
 /// - `deals_*` は RL02（と RL02a）の `consumption` の、その回・`as_of` の `total` の行。
 /// - `appointments`・`meetings_held`・`won` は RL02 の `ops_v_batch_outcomes` の行のうち、
 ///   それぞれの日が NULL でなく `as_of` 以下のものの数。
+/// - `member_id`（RL20 で追加）は、その回の `ops_list_batch_deals.member_id` のうち NULL でない値が
+///   1 種類だけならその値（NULL の取引が混ざっていても、NULL でない値が 1 種類ならその値）、
+///   0 種類・2 種類以上なら空。`list_key`（RL20 で追加）は `ops_list_batches.list_id` → `ops_lists.list_key`。
 fn read_batches(conn: &Connection, as_of: &str, month_first: &str) -> Result<Vec<BatchRow>> {
     let outcome_days = read_outcome_days(conn)?;
+    let export_from = read_export_from(conn)?;
     let mut stmt = conn
         .prepare(
-            "SELECT batch_id, distributed_on, closes_on
-               FROM ops_list_batches
-              WHERE distributed_on <= ?1
+            "SELECT
+               b.batch_id,
+               b.distributed_on,
+               b.closes_on,
+               l.list_key,
+               (
+                 SELECT CASE WHEN COUNT(DISTINCT bd.member_id) = 1 THEN MIN(bd.member_id) END
+                   FROM ops_list_batch_deals bd
+                  WHERE bd.batch_id = b.batch_id
+                    AND bd.member_id IS NOT NULL
+               ) AS member_id
+               FROM ops_list_batches b
+               JOIN ops_lists l ON l.list_id = b.list_id
+              WHERE b.distributed_on <= ?1
                 AND (
-                  distributed_on >= date(?2, '-' || CAST(?3 AS INTEGER) || ' days')
-                  OR closes_on IS NULL
-                  OR closes_on > ?2
+                  b.distributed_on >= date(?2, '-' || CAST(?3 AS INTEGER) || ' days')
+                  OR b.closes_on IS NULL
+                  OR b.closes_on > ?2
                 )
-              ORDER BY batch_id",
+                AND (?4 = '' OR b.distributed_on >= ?4)
+              ORDER BY b.batch_id",
         )
         .map_err(|e| anyhow!("配布の回を読めません（{}）", sqlite_reason(&e)))?;
     let found = stmt
-        .query_map(params![as_of, month_first, outcome_days], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        })
+        .query_map(
+            params![
+                as_of,
+                month_first,
+                outcome_days,
+                export_from.as_deref().unwrap_or("")
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )
         .map_err(|e| anyhow!("配布の回を読めません（{}）", sqlite_reason(&e)))?;
 
     let mut rows = Vec::new();
     for row in found {
-        let (batch_id, distributed_on, closes_on) =
+        let (batch_id, distributed_on, closes_on, list_key, member_id) =
             row.map_err(|e| anyhow!("配布の回を読めません（{}）", sqlite_reason(&e)))?;
 
         let consumption_rows = consumption::list_consumption(conn, batch_id, as_of)?;
@@ -595,6 +662,8 @@ fn read_batches(conn: &Connection, as_of: &str, month_first: &str) -> Result<Vec
             appointments,
             meetings_held,
             won,
+            member_id: member_id.unwrap_or_default(),
+            list_key,
         });
     }
     Ok(rows)

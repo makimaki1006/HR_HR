@@ -55,6 +55,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0014_provisional_decisions",
         include_str!("migrations/0014_provisional_decisions.sql"),
     ),
+    (
+        "0015_batches_export",
+        include_str!("migrations/0015_batches_export.sql"),
+    ),
 ];
 
 /// 架空のサンプル（`src/rikurozi_ops/fixtures/sample.sql`）。

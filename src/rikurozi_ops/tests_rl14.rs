@@ -434,7 +434,7 @@ fn batches_csv_has_batch3_consumption() {
     let lines = read_csv(&out.join("batches.csv"));
     assert_eq!(
         lines[0],
-        "batch_id,distributed_on,closes_on,deals_total,deals_called,deals_contact_only,appointments,meetings_held,won"
+        "batch_id,distributed_on,closes_on,deals_total,deals_called,deals_contact_only,appointments,meetings_held,won,member_id,list_key"
     );
     let row = lines
         .iter()
