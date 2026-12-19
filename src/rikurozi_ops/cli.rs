@@ -75,6 +75,7 @@ const USAGE: &str = "\
   run-daily [--db PATH] [--hubspot DIR] [--zoom DIR] --work-dir DIR [--org-dir DIR | --org-provisional] [--holidays FILE] [--stages FILE] [--allow-gap]  毎日の受け渡しを決まった順に取り込み、期間を台帳に残す
   export-calls-check [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR  架電数の照合（Zoom と HubSpot の差）を人・ユニット・部署ごとに CSV に書き出す
   export-pace [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR  予実の遅れの印と、メンバーが自分の数と比べる値（名前なし）を CSV に書き出す
+  export-quality [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR  アポとヨミの質の内訳（ヨミの区分・アポのランク）を人・ユニット・部署ごとに CSV に書き出す
 --db を省略したときは環境変数 RIKUROZI_OPS_DB_PATH、無ければ data/rikurozi_ops/mock.db";
 
 /// サブコマンド以降（プログラム名を含まない）を受け取り、終了コードを返す。
@@ -123,6 +124,7 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "run-daily" => run_daily_command(&args[1..], now, out, err),
         "export-calls-check" => export_calls_check_command(&args[1..], out, err),
         "export-pace" => export_pace_command(&args[1..], out, err),
+        "export-quality" => export_quality_command(&args[1..], out, err),
         _ => {
             // 入力されたサブコマンド名（入力の本文）は出さない。
             let _ = writeln!(err, "知らないサブコマンドです");
@@ -1983,6 +1985,58 @@ fn export_calls_check_command(args: &[String], out: &mut dyn Write, err: &mut dy
                 out,
                 "rows={} flagged_days={}",
                 export.rows, export.flagged_days
+            );
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// アポとヨミの質の内訳を書き出す（RL34）。
+///
+/// 出力は `yomi_rows=N appointment_rows=N rank_column=yes|no ai_column=yes|no`
+/// （`*_column` は受け渡しにアポのランク・アポの自動判定の項目があったか）。
+/// 書き出しに失敗したときは終了コード 1（入力の本文は出さない）。
+/// 引数を読む段階で止まるもの（引数の不足・知らない引数）は 2（2026-12-19 RL18 の決まり）。
+fn export_quality_command(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let usage_message = "引数が違う・足りません（export-quality [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR）";
+    let Some(parsed) = parse_named_args(args, &["--month", "--as-of", "--out-dir"]) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+    if !parsed.positional.is_empty() {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    }
+    let options = &parsed.options;
+    let (Some(month), Some(as_of), Some(out_dir)) = (
+        option_value(options, "--month"),
+        option_value(options, "--as-of"),
+        option_value(options, "--out-dir"),
+    ) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+
+    // DB には書かないので、読み取り専用で開く。
+    let path = db_path(parsed.db);
+    let result = read_only(&path, |conn| {
+        super::quality_export::export_quality(conn, month, as_of, std::path::Path::new(out_dir))
+    });
+
+    match result {
+        Ok(export) => {
+            let yes_no = |b: bool| if b { "yes" } else { "no" };
+            let _ = writeln!(
+                out,
+                "yomi_rows={} appointment_rows={} rank_column={} ai_column={}",
+                export.yomi_rows,
+                export.appointment_rows,
+                yes_no(export.rank_present),
+                yes_no(export.grade_present)
             );
             0
         }

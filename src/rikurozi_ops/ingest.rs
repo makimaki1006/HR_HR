@@ -1506,7 +1506,7 @@ pub(crate) fn zoom_call_result(result: Option<&str>) -> &'static str {
 }
 
 /// 取引の項目のうち、`ops_deal_properties` に入れる名前。
-const DEAL_PROPERTIES: [&str; 9] = [
+const DEAL_PROPERTIES: [&str; 11] = [
     "contract_type",
     "number_of_sales",
     "shoudanzokusei",
@@ -1517,6 +1517,9 @@ const DEAL_PROPERTIES: [&str; 9] = [
     // 2026-12-18 RL16 で追加。値は文字列のまま持つ（日付の形は読む側が確かめる）。
     "contract_start_date",
     "scheduled_business_meeting_date",
+    // 2026-12-19 RL34 で追加（アポのランク・アポの自動判定の区分。値は文字列のまま持つ）。
+    "talk_apo_rank",
+    "apo_ai_grade",
 ];
 
 /// 取引の項目の変更履歴のうち、`ops_deal_property_history` に入れる名前。
