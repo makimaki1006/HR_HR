@@ -43,6 +43,7 @@
 | [RL33](RL33-cs-flow-export.md) | CS の流れをシートまで通す（案件の一覧・段階の進み・期限切れ・議事と宿題の状態） | RL05・RL06・RL06a・RL09・RL21・RL28 | 触らない | `0024` |
 | [RL34](RL34-apo-yomi-quality.md) | アポとヨミの質の内訳（アポのランク・アポの自動判定の区分・ヨミの区分）を書き出す | RL25 | 触らない | `0023` |
 | [RL35](RL35-pace-alerts-and-benchmarks.md) | 予実の遅れの印と、メンバーが自分の数と比べる値（部署の中央・上位 4 分の 1）を書き出す | RL14・RL21・RL28 | 触らない | `0025` |
+| [RL36](RL36-run-daily-cs.md) | 毎日の取り込み（`run-daily`）に CS の分類と MTG の取り込みを入れる | RL05・RL06・RL24 | 触らない | なし |
 
 - RL02 と RL03 は RL01 のマージ後に並べて進められる。RL04 からは RL04 → RL05 → RL06 → RL07 の順（前のタスクのサンプルと出来事を使う）。RL07 は HR_HR PR #577 のマージも待つ。RL08 は RL03 のあと、RL04〜RL07 と並べて進められる。RL09 は RL06 のあと、RL07 と並べて進められる。
 - [仮] と書いた値（進め方の型・割り振りの重み・配布の件数・回の結果を見る日数など）は、`ops_settings` などの表の行で持ち、コードに書かない。オーナーの業務に合わせて後で行を変えて直す前提。
@@ -72,6 +73,7 @@ RL01〜RL09 がすべてマージされたら、**1 つの DB で** 次を通し
 | 第 7 波 | RL27・RL28・RL29（3 本とも並べて進められる） | なし（第 6 波はマージ済み。2026-12-19 のオーナーの答え、jan-mock-plan §5 の項目 23〜26） |
 | 第 8 波 | RL30・RL31（並べて進められる）→ RL32（RL31 のあと） | なし（第 7 波はマージ済み。2026-12-19 のオーナーの答え、jan-mock-plan §5 の項目 27〜30） |
 | 流れを通す追加 | RL33・RL34・RL35（3 本とも並べて進められる） | なし（2026-12-19 のオーナーの方針「抜け漏れがあっても流れを最後まで通す」） |
+| 毎日の流れへ | RL36 | なし（2026-12-20 のオーナー決定「CS の分類と MTG の取り込みを run-daily に入れる」） |
 | 後 | RL07（PR #577 のマージ待ち）・RL15（2 月以降） | |
 
 - 第 1 波のマイグレーション番号は重ならない（RL06a `0010`・RL10 `0011`・RL16 `0012`。RL09 は予約済みの `0009`）。番号の小さいものが後からマージされても、`migrate` は当たっていない番号を名前の順に当てる。
@@ -126,7 +128,7 @@ cargo run -q --bin rikurozi_ops -- export-summary --month <YYYY-MM> --as-of <日
 
 ### 毎日の流し方（RL21〜RL24 のあと。案）
 
-毎日の受け渡し（[`../data-request.md`](../data-request.md) 6 章）が届いたら、同じ DB に足していく。1〜4 は `run-daily`（RL24）が 1 回で流す。シートの作り方と貼り方は [`../sheet-howto.md`](../sheet-howto.md)。
+毎日の受け渡し（[`../data-request.md`](../data-request.md) 6 章）が届いたら、同じ DB に足していく。1〜4 は `run-daily`（RL24）が 1 回で流す。RL36 のあとは、CS の案件（`cs-sync`）に続けて、CS の分類（`cs-classify` と同じ）と MTG の取り込み（`cs-meetings-sync` と同じ）も流す。シートの作り方と貼り方は [`../sheet-howto.md`](../sheet-howto.md)。
 
 ```sh
 # 1〜4 を 1 回で（<日> は受け渡しの until。抜けがあれば止まる）
@@ -136,9 +138,7 @@ cargo run -q --release --bin rikurozi_ops -- run-daily --hubspot <受け渡し>/
 cargo run -q --release --bin rikurozi_ops -- export-summary --month <YYYY-MM> --as-of <日> --out-dir <作業>/<日>/export/summary --db <DB>
 cargo run -q --release --bin rikurozi_ops -- export-calls-check --month <YYYY-MM> --as-of <日> --out-dir <作業>/<日>/export/calls_check --db <DB>
 cargo run -q --release --bin rikurozi_ops -- export-stale --as-of <日> --out-dir <作業>/<日>/export/stale --db <DB>
-# CS の流れ（RL33）。run-daily は cs-sync だけを流すので、分類と MTG を先に手で足す（案）
-cargo run -q --release --bin rikurozi_ops -- cs-classify --db <DB>
-cargo run -q --release --bin rikurozi_ops -- cs-meetings-sync --db <DB>
+# CS の流れ（RL33）。分類と MTG は run-daily が流す（RL36 のあと。前は cs-classify・cs-meetings-sync を手で流していた）
 cargo run -q --release --bin rikurozi_ops -- export-cs --as-of <日> --out-dir <作業>/<日>/export/cs --db <DB>
 # アポとヨミの質（RL34）・予実の遅れの印と比べる値（RL35）
 cargo run -q --release --bin rikurozi_ops -- export-quality --month <YYYY-MM> --as-of <日> --out-dir <作業>/<日>/export/quality --db <DB>
