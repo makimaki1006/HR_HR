@@ -702,6 +702,96 @@ fn 配布の回の検出の時刻はnowになる() {
 }
 
 // ---------------------------------------------------------------------
+// 11. 暦の段（`--holidays`）
+// ---------------------------------------------------------------------
+
+/// 暦の段は、今回の `since` の月から `until` の翌月まで入れる（祝日の CSV があるときだけ）。
+#[test]
+fn 暦はsinceの月からuntilの翌月まで入る() {
+    let dir = tempfile::tempdir().unwrap();
+    let hubspot = copy_handoff(&dir, "hubspot");
+    let zoom = copy_handoff(&dir, "zoom");
+
+    // 祝日の CSV が無ければ暦は入れない。
+    let mut without = open_db(&dir, "without.db");
+    let run = run_daily(
+        &mut without,
+        &options(&hubspot, &zoom, &dir.path().join("work-without")),
+    )
+    .unwrap();
+    assert!(run.summary.calendar.is_none(), "暦の段は流さない");
+    assert_eq!(count(&without, "ops_calendar_days"), 0);
+    assert!(!run.log.contains("step=calendar "), "{}", run.log);
+
+    // あれば、今回の since（2027-01-01）の月から until（2027-01-07）の翌月（2027-02）まで。
+    let mut conn = open_db(&dir, "with.db");
+    let mut opts = options(&hubspot, &zoom, &dir.path().join("work-with"));
+    opts.holidays = Some(fixture_dir("org").join("holidays.csv"));
+    let run = run_daily(&mut conn, &opts).unwrap();
+
+    // 2027-01（31 日）と 2027-02（28 日）。営業日は 19 + 19。
+    assert_eq!(
+        run.summary.calendar,
+        Some(org::CalendarSummary {
+            days: 59,
+            business_days: 38,
+            holidays_outside: 0,
+        })
+    );
+    assert!(
+        run.log
+            .contains("step=calendar days=59 business_days=38 holidays_outside=0"),
+        "{}",
+        run.log
+    );
+
+    let months: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT month FROM ops_calendar_days ORDER BY month")
+            .unwrap();
+        let rows = stmt.query_map([], |row| row.get(0)).unwrap();
+        rows.map(|row| row.unwrap()).collect()
+    };
+    assert_eq!(months, vec!["2027-01".to_string(), "2027-02".to_string()]);
+    assert_eq!(count(&conn, "ops_calendar_days"), 59);
+
+    let (first, last): (String, String) = conn
+        .query_row(
+            "SELECT MIN(day), MAX(day) FROM ops_calendar_days",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(first, "2027-01-01");
+    assert_eq!(last, "2027-02-28", "until の翌月まで。3 月以降は入らない");
+
+    // 祝日の行は CSV のとおり（`is_business_day = 0`・`note` 付き）。
+    let holiday_rows: Vec<(String, i64, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT day, is_business_day, note FROM ops_calendar_days
+                  WHERE note IS NOT NULL ORDER BY day",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap();
+        rows.map(|row| row.unwrap()).collect()
+    };
+    assert_eq!(
+        holiday_rows,
+        vec![
+            ("2027-01-01".to_string(), 0, "元日".to_string()),
+            ("2027-01-11".to_string(), 0, "成人の日".to_string()),
+            ("2027-02-11".to_string(), 0, "建国記念の日".to_string()),
+        ]
+    );
+
+    // 暦が入るので、点検の「暦の無い日」は 0。
+    assert_eq!(run.summary.check.unwrap().calendar_days_missing, 0);
+}
+
+// ---------------------------------------------------------------------
 // 10. CLI
 // ---------------------------------------------------------------------
 
@@ -764,6 +854,79 @@ fn cliの引数の誤りは終了コード2() {
 /// テスト用の DB ファイルが作られたか。
 fn db_path_exists(dir: &tempfile::TempDir) -> bool {
     dir.path().join("ops.db").exists()
+}
+
+/// `--org-provisional` のときは `--hubspot` と `--zoom` の両方が要る（片方なら終了コード 2）。
+///
+/// 片方だけの日に組織の段を流すと、`import_org` が対応表を入れ直して Zoom との対応と
+/// Zoom だけの人の所属が落ちるため（PR #637 のレビューで (a) に決定）。
+#[test]
+fn 仮のチームのときは両方の受け渡しが要る() {
+    let dir = tempfile::tempdir().unwrap();
+    let hubspot = copy_handoff(&dir, "hubspot");
+    let zoom = copy_handoff(&dir, "zoom");
+    let db = dir.path().join("ops.db");
+    let work = dir.path().join("work");
+    let (db, work) = (db.to_str().unwrap(), work.to_str().unwrap());
+    let (hubspot, zoom) = (hubspot.to_str().unwrap(), zoom.to_str().unwrap());
+
+    // `--zoom` だけ。
+    let (code, out, err) = run_cli(&[
+        "run-daily",
+        "--db",
+        db,
+        "--zoom",
+        zoom,
+        "--work-dir",
+        work,
+        "--org-provisional",
+    ]);
+    assert_eq!(code, 2, "{err}");
+    assert!(out.is_empty(), "何も流さない: {out}");
+    assert!(!db_path_exists(&dir), "DB を作らない");
+
+    // `--hubspot` だけ。
+    let (code, out, err) = run_cli(&[
+        "run-daily",
+        "--db",
+        db,
+        "--hubspot",
+        hubspot,
+        "--work-dir",
+        work,
+        "--org-provisional",
+    ]);
+    assert_eq!(code, 2, "{err}");
+    assert!(out.is_empty(), "何も流さない: {out}");
+    assert!(!db_path_exists(&dir), "DB を作らない");
+    assert!(
+        !dir.path().join("work").exists(),
+        "作業ディレクトリも作らない"
+    );
+
+    // 止めるのは `--org-provisional` のときだけ。`--org-dir` なら片方の受け渡しでも流れる。
+    let org_dir = dir.path().join("org-dir");
+    org::provisional_org(
+        &dir.path().join("hubspot").join("hubspot_owners.csv"),
+        Some(&dir.path().join("zoom").join("zoom_phone_users.csv")),
+        PROVISIONAL_FROM,
+        &org_dir,
+    )
+    .unwrap();
+    let (code, out, err) = run_cli(&[
+        "run-daily",
+        "--db",
+        db,
+        "--zoom",
+        zoom,
+        "--work-dir",
+        work,
+        "--org-dir",
+        org_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.lines().last(), Some("done"));
+    assert!(out.contains("step=record written=1"), "{out}");
 }
 
 #[test]
