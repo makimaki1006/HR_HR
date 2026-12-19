@@ -33,7 +33,7 @@
 | `batches.won` | 同じく成約した取引の数（付く回の決め方も同じ）。同じ理由で progress.csv の成約の数とは合わない。batches.csv |
 
 - 文に `,` を含めない（今の行と同じく `csv_field` を通す。`、` と `:` は使ってよい）。
-- 文は月・設定の値によって変えない（`2026-09-01` は既定の値として書く。設定を変えた DB でも同じ文）。
+- 文は月・設定の値によって変えない（`2026-09-01` は既定の値として書く。設定を変えた DB でも同じ文）。設定 `list_batch.export_from` が空の DB では回を外さないので、文の「list_batch.export_from（既定 2026-09-01）から」と「list_batch.export_from より前に配った回のアポは入らない」は当たらない。1 月は既定の値で使うので文を変えない（設計役の割り切り。空の DB で使うようになったら文を直す）。
 - 行の数（見出し + 20）・並び・`label`・`source`・`fallback_source`・ほかの行の文は変えない。`batches.csv` の行・列・数え方も変えない。
 - `summary_export.rs` の `EXTRA_METRIC_ROWS` の上の説明（`note` の文は設計役の案…）に「配った回の 4 行は RL30 で範囲と合わない理由を足した（`docs/rikurozi_ops/tasks/RL30-batches-mismatch-note.md`）」を 1 行足す。
 

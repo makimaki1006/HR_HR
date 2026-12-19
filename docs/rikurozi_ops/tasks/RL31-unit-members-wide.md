@@ -39,13 +39,13 @@
 
 - 入力に同じ名前のファイルがあればエラーで、何も書かない（「入力に members_wide.csv があります。export-views が作るファイルと同じ名前なので、入力から外してください」）。入力のファイルは全部 `all/` に置かれるので、`plan.all` に `members_wide.csv` があるかで見る。
 - 作るのは `units/<unit_id>/` だけ（`all/`・`members/` には置かない）。そのユニットのフォルダに `progress.csv` があるときだけ作る（`progress.csv` が入力に無い・設定 `views.manage_only_files` で管理向けだけになっているときは作らない）。
-- 元は、そのユニットのフォルダの `progress.csv` の行（RL21 の決まりで入った、`as_of` の所属で配下のメンバーの行と、そのユニットの行）。見出しの列の名前で読む（`scope_type`・`scope_id`・`metric`・`metric_label`・`actual`）。どれかの列が無ければエラー（「progress.csv に <列> の列がありません」）。
+- 元は、そのユニットのフォルダの `progress.csv` の行（RL21 の決まりで入った、`as_of` の所属で配下のメンバーの行と、そのユニットの行）。見出しの列の名前で読む（`scope_type`・`scope_id`・`metric`・`actual`）。どれかの列が無ければエラー（「progress.csv に <列> の列がありません」）。
 - 同じ範囲（`scope_type`・`scope_id`）で同じ `metric` の行が 2 つあればエラー（「progress.csv に同じ範囲と指標の行が 2 つあります」）。
 
 見出し:
 
 ```text
-metric,metric_label,unit_total,<member_id>,<member_id>,...
+metric,label,unit_total,<member_id>,<member_id>,...
 ```
 
 - `unit_total` は、そのユニットの行（`scope_type = 'unit'`・`scope_id` = そのユニット）の値。
@@ -54,17 +54,17 @@ metric,metric_label,unit_total,<member_id>,<member_id>,...
 
 行（この順で 7 行。元に行が無くても、行は必ず出す）:
 
-| `metric` | `metric_label` | 値 |
+| `metric` | `label` | 値 |
 |---|---|---|
-| `calls` | 下の決め方 | 各範囲の `calls` の `actual`（元の文字列のまま） |
-| `connected_calls` | 同 | 同 |
-| `contacts` | 同 | 同 |
-| `appointments` | 同 | 同 |
-| `meetings_held` | 同 | 同 |
-| `won` | 同 | 同 |
+| `calls` | `発信` | 各範囲の `calls` の `actual`（元の文字列のまま） |
+| `connected_calls` | `架電` | 同 |
+| `contacts` | `接触` | 同 |
+| `appointments` | `アポ` | 同 |
+| `meetings_held` | `商談` | 同 |
+| `won` | `成約` | 同 |
 | `appointments_per_connected_calls_pct` | `アポ ÷ 架電（%）` | `appointments` ÷ `connected_calls` × 100 を小数 1 桁 |
 
-- `metric_label` は、`plan.all` の `progress.csv`（全部の行）で、その `metric` が最初に出てくる行の `metric_label`。無ければ空。
+- `label` は上の表の固定の文（コードに定数で持つ。12 月の見本のユニット長向けの並びの見出しと同じ）。元の `metric_label` は使わない（行の有る日と無い日で形を変えないため。[RL32](RL32-views-overview.md) のまとめと同じ決め方。設計役の案）。
 - 値は、その範囲にその `metric` の行が無ければ空。
 - 割合の行は `calls_check_export::hubspot_per_zoom_pct(connected_calls, appointments)` を使う（`appointments ÷ connected_calls × 100` の小数 1 桁。0 で割るときは空）。どちらかの行が無い・空・整数として読めなければ空。
 - 書き方は既存の書き出しと同じ（UTF-8・先頭に BOM・行の区切りは `\n`。値に `,`・`"` があれば引用符で囲む）。`Content` の `header`・`rows` に 1 行ずつの文字列で入れ、書くのは今の `write_all` に任せる。
@@ -94,19 +94,19 @@ department,fs,connected_calls,架電数,42,,,9,20
 1. `units/u-fs-1/members_wide.csv` が次の 8 行と同じ（BOM のあと）:
 
    ```text
-   metric,metric_label,unit_total,m-002,m-001
-   calls,発信数,70,40,30
-   connected_calls,架電数,35,25,10
-   contacts,,,,
-   appointments,アポ数,3,2,1
-   meetings_held,,,,
-   won,,,,
+   metric,label,unit_total,m-002,m-001
+   calls,発信,70,40,30
+   connected_calls,架電,35,25,10
+   contacts,接触,,,
+   appointments,アポ,3,2,1
+   meetings_held,商談,,,
+   won,成約,,,
    appointments_per_connected_calls_pct,アポ ÷ 架電（%）,8.6,8.0,10.0
    ```
 
-2. `units/u-fs-2/members_wide.csv` の見出しが `metric,metric_label,unit_total,m-003`（`m-005` は行が無いので列も無い）。`connected_calls` の行が `connected_calls,架電数,,7`、割合の行が `appointments_per_connected_calls_pct,アポ ÷ 架電（%）,,`。
-3. `units/u-bpo-1/members_wide.csv`・`units/u-cs-1/members_wide.csv` は見出しが `metric,metric_label,unit_total` で 7 行（ラベルは 1. と同じ。値は空）。
-4. 同じ架電の数のときは `member_id` の順: `m-001` の `connected_calls` を `25` にすると、`u-fs-1` の見出しが `metric,metric_label,unit_total,m-001,m-002`。
+2. `units/u-fs-2/members_wide.csv` の見出しが `metric,label,unit_total,m-003`（`m-005` は行が無いので列も無い）。`connected_calls` の行が `connected_calls,架電,,7`、割合の行が `appointments_per_connected_calls_pct,アポ ÷ 架電（%）,,`。
+3. `units/u-bpo-1/members_wide.csv`・`units/u-cs-1/members_wide.csv` は見出しが `metric,label,unit_total` で 7 行（`label` は 1. と同じ。値は空）。
+4. 同じ架電の数のときは `member_id` の順: `m-001` の `connected_calls` を `25` にすると、`u-fs-1` の見出しが `metric,label,unit_total,m-001,m-002`。
 5. `all/`・`members/` の下に `members_wide.csv` が無い。`index.csv` と `ViewsExport` の数（`files`・`members`・`units`）は、RL31 の前と同じ値（このテストの入力で `files=1 members=3 units=4`）。
 6. 設定 `views.manage_only_files` に `progress.csv` を足すと、どのフォルダにも `members_wide.csv` が無い。入力に `progress.csv` が無いときも無い。
 7. 入力に `summary/members_wide.csv` があるとエラーで、`out_dir` に何も残らない。`progress.csv` から `actual` の列を除くとエラー。同じ `member,m-001,calls` の行を 2 つにするとエラー。
