@@ -1,19 +1,25 @@
 //! 書き出した CSV を、見る人（メンバー・ユニット・全体）ごとのディレクトリに分ける（RL21）。
 //!
 //! 仕様: `docs/rikurozi_ops/tasks/RL21-export-views.md`
+//!       `docs/rikurozi_ops/tasks/RL28-views-members-with-rows.md`（行のある人だけ・照合は管理向けだけ）
 //! 決定: `docs/architecture/rikurozi-ops-jan-mock-plan.md` §5 の項目 6（2026-12-18 オーナー:
-//! メンバーは自分、ユニット長は配下、管理は全体。案 C ではシートを見る人ごとに分ける）
+//! メンバーは自分、ユニット長は配下、管理は全体。案 C ではシートを見る人ごとに分ける）、
+//! §5 の項目 25・26（2026-12-19 オーナー、仮: 行の無いメンバーのフォルダは作らない。
+//! HubSpot に記録が無い日が多い人の一覧は、まず管理向けだけに出す）
 //!
 //! - 見せる範囲は DB の所属（`ops_unit_memberships`）から決める。対応表を差し替えれば、
 //!   コードを変えずに本当のユニットで分かれる。
 //! - 分け方はファイル名ではなく **列**（`scope_type`/`scope_id`・`member_id`）で決める。
 //!   RL22・RL23 の書き出しも同じ決まりで分かれる。
-//! - DB には書かない（読み取り専用で開いた接続で動く）。
+//! - メンバーのフォルダは、メンバーのフォルダに置く決まりのファイルに行のある人だけ作る（RL28）。
+//!   `as_of` の所属があっても行の無い人はフォルダも `index.csv` の行も作らない。
+//! - 設定 `views.manage_only_files` にあるファイル名のファイルは `all/` にだけ置く（RL28）。
+//! - DB には書かない（読み取り専用で開いた接続で動く。設定も読むだけ）。
 //! - `views/index.csv` には人の名前が入る。書き出しは手元にだけ置き、リポジトリ・PR に貼らない。
 //! - 行は元の CSV の 1 行の文字列をそのまま書く（読み直して書き直さない。引用符・小数の書き方を変えない）。
 
 use anyhow::{anyhow, bail, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
@@ -56,9 +62,14 @@ const SCOPE_UNIT: &str = "unit";
 /// どのディレクトリにも同じ中身で置くファイル（数え方の説明で、人の数を含まない）。
 const METRICS_FILE: &str = "metrics.csv";
 
+/// 設定 `views.manage_only_files` のキー（RL28）。`all/` にだけ置くファイルの名前（カンマ区切り）。
+const KEY_MANAGE_ONLY_FILES: &str = "views.manage_only_files";
+
 /// ファイルごとの分け方（見出しの列で決める。上から順に最初に当たるもの）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rule {
+    /// ファイル名が設定 `views.manage_only_files` にある（`all/` にだけ置く。RL28）。
+    ManageOnly,
     /// `scope_type` と `scope_id` がある。
     Scope,
     /// `member_id` がある。
@@ -126,6 +137,7 @@ struct Plan {
 /// - `as_of` は `YYYY-MM-DD`（形が違えばエラー）。DB には書かない。
 /// - `out_dir` は無いか空のディレクトリ（何かあればエラーで、何も書かない）。
 ///   `out_dir` が `in_dir` の中にあるときもエラー。
+/// - 設定 `views.manage_only_files` の行が無ければエラー（`init-db` を流す）。値の形が違えばエラー。
 /// - 途中でエラーになったら、書きかけのものを消す（`export-summary` と同じ）。
 /// - 出力は `all/`・`units/<unit_id>/`・`members/<member_id>/` と `index.csv`。
 ///   ファイルは UTF-8・先頭に BOM・行の区切りは `\n`。
@@ -143,10 +155,11 @@ pub fn export_views(
     check_not_inside(out_dir, in_dir)?;
 
     // 読む（ここでエラーになっても、まだ何も書いていない）。
+    let manage_only = read_manage_only_files(conn)?;
     let units = read_units(conn, &as_of)?;
     let member_units = read_memberships(conn, &as_of)?;
     let members_in_db = read_members(conn)?;
-    let sources = read_sources(in_dir)?;
+    let sources = read_sources(in_dir, &manage_only)?;
     let plan = build_plan(&sources, &units, &member_units)?;
     let index = index_content(&plan, &units, &member_units, &members_in_db);
 
@@ -169,9 +182,13 @@ pub fn export_views(
 // ---------------------------------------------------------------------------
 
 /// 見出しの列から分け方を決める（上から順に最初に当たるもの）。
-fn rule_of(name: &str, header: &[String]) -> Rule {
+///
+/// 設定 `views.manage_only_files` にあるファイル名は、列より先に当たる（RL28）。
+fn rule_of(name: &str, header: &[String], manage_only: &BTreeSet<String>) -> Rule {
     let has = |column: &str| header.iter().any(|field| field == column);
-    if has(COLUMN_SCOPE_TYPE) && has(COLUMN_SCOPE_ID) {
+    if manage_only.contains(name) {
+        Rule::ManageOnly
+    } else if has(COLUMN_SCOPE_TYPE) && has(COLUMN_SCOPE_ID) {
         Rule::Scope
     } else if has(COLUMN_MEMBER_ID) {
         Rule::MemberId
@@ -214,24 +231,31 @@ fn row_target(
                 RowTarget::Member(member_id.to_string())
             }
         }
-        Rule::Metrics | Rule::AllOnly => RowTarget::None,
+        // 管理向けだけのファイル・数え方の説明・どれでもないファイルは `all/` にだけ入る。
+        Rule::ManageOnly | Rule::Metrics | Rule::AllOnly => RowTarget::None,
     }
 }
 
 /// 読む CSV から、見る人の集まりと、出力先ごとの行を決める。
 ///
-/// - メンバー: `as_of` に有効な所属があるメンバーと、CSV の行に出てくるメンバーの和（`member_id` の順）。
-/// - ユニット: `as_of` に有効な `ops_units`（`unit_id` の順）。
+/// - メンバー: 読んだ CSV の、メンバーのフォルダに置く決まりのファイル（`scope_type`/`scope_id` か
+///   `member_id` で分けるファイル。管理向けだけのファイルと `metrics.csv` は除く）に、そのメンバーの行が
+///   1 行以上ある人だけ（`member_id` の順。RL28）。`as_of` の所属があっても行の無い人はフォルダを作らない。
+/// - ユニット: `as_of` に有効な `ops_units`（`unit_id` の順）。行が無くても見出しだけで作る。
 /// - 当てはまる行が 0 でも、置く決まりのファイルは見出しだけで書く。
 fn build_plan(
     sources: &[SourceFile],
     units: &[(String, String)],
     member_units: &BTreeMap<String, String>,
 ) -> Result<Plan> {
-    let mut member_ids: BTreeSet<String> = member_units.keys().cloned().collect();
-    // ID → 最初に見つかった CSV のファイル名（エラーの文に添える。DB から来た ID は無い）。
+    let mut member_ids: BTreeSet<String> = BTreeSet::new();
+    // ID → 最初に見つかった CSV のファイル名（エラーの文に添える）。
     let mut origins: BTreeMap<String, String> = BTreeMap::new();
     for source in sources {
+        // メンバーのフォルダに置く決まりのファイルだけが行の数え方に入る（RL28）。
+        if !matches!(source.rule, Rule::Scope | Rule::MemberId) {
+            continue;
+        }
         for row in &source.rows {
             if let RowTarget::Member(member_id) = &row.target {
                 member_ids.insert(member_id.clone());
@@ -242,6 +266,8 @@ fn build_plan(
         }
     }
     // ディレクトリ名にできない ID と、大文字と小文字だけ違う ID はエラーで止める（仕様書 §3）。
+    // フォルダを作るメンバーの集まりだけに対して行う（`as_of` の所属だけの人・DB にだけある ID は
+    // ディレクトリを作らないので検査に入れない。RL28）。ユニットの ID の検査は RL21 のまま。
     check_ids(&member_ids, &origins)?;
     let unit_ids: BTreeSet<String> = units.iter().map(|(unit_id, _)| unit_id.clone()).collect();
     check_ids(&unit_ids, &BTreeMap::new())?;
@@ -274,7 +300,8 @@ fn build_plan(
                     files.insert(source.name.clone(), empty());
                 }
             }
-            Rule::AllOnly => {}
+            // 管理向けだけのファイルと、どれでもないファイルは `all/` にだけ置く（RL28・RL21）。
+            Rule::ManageOnly | Rule::AllOnly => {}
         }
 
         for row in &source.rows {
@@ -324,6 +351,7 @@ fn build_plan(
                         content.rows.push(row.text.clone());
                     }
                 }
+                // 管理向けだけのファイルの行・`department` の行・ID が空の行は `all/` にだけ入る。
                 RowTarget::None => {}
             }
         }
@@ -374,7 +402,7 @@ fn index_content(
 ///   同じディレクトリに重なるのでエラー（別の人の行が混ざる）。
 /// - エラーの文に ID そのものは出さない（出どころの CSV のファイル名だけ）。
 ///
-/// `origins` は ID → 最初に見つかった CSV のファイル名（DB から来た ID は無い）。
+/// `origins` は ID → 最初に見つかった CSV のファイル名（ユニットの ID は空のマップを渡す）。
 fn check_ids(ids: &BTreeSet<String>, origins: &BTreeMap<String, String>) -> Result<()> {
     // 小文字にそろえた ID → 最初の ID。
     let mut folded: BTreeMap<String, &str> = BTreeMap::new();
@@ -452,6 +480,48 @@ fn resolve(path: &Path) -> Result<PathBuf> {
 // ---------------------------------------------------------------------------
 // DB を読む
 // ---------------------------------------------------------------------------
+
+/// 設定 `views.manage_only_files` の値（`all/` にだけ置くファイルの名前。RL28）。
+///
+/// - 行が無ければエラー（`init-db` を流す）。DB は読み取り専用のまま（読むだけ）。
+/// - 値はカンマで分け、前後の空白を除く。空の要素は無視する。空の値なら「管理向けだけのファイルは無い」。
+/// - 要素に `/`・`\` が入っているか、`.csv` で終わらなければエラー。
+/// - 設定に書いたファイルが入力に無くてもエラーにしない。
+fn read_manage_only_files(conn: &Connection) -> Result<BTreeSet<String>> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM ops_settings WHERE key = ?1",
+            params![KEY_MANAGE_ONLY_FILES],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| {
+            anyhow!(
+                "設定 {KEY_MANAGE_ONLY_FILES} を読めません（{}）",
+                sqlite_reason(&e)
+            )
+        })?;
+    let value = value.ok_or_else(|| {
+        anyhow!("設定 {KEY_MANAGE_ONLY_FILES} がありません。init-db を流してください")
+    })?;
+    parse_manage_only_files(&value)
+}
+
+/// 設定 `views.manage_only_files` の値を、ファイル名の集まりにする（純粋な計算）。
+fn parse_manage_only_files(value: &str) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    for part in value.split(',') {
+        let name = part.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if name.contains(['/', '\\']) || !name.ends_with(".csv") {
+            bail!("設定 {KEY_MANAGE_ONLY_FILES} にファイル名でない値があります");
+        }
+        names.insert(name.to_string());
+    }
+    Ok(names)
+}
 
 /// `as_of` に有効なユニット（`unit_id` の順）。
 fn read_units(conn: &Connection, as_of: &str) -> Result<Vec<(String, String)>> {
@@ -531,7 +601,7 @@ fn read_members(conn: &Connection) -> Result<BTreeMap<String, (String, String)>>
 /// - サブディレクトリの名前の順、同じ中はファイル名の順。
 /// - `in_dir` 直下のファイルと、2 段より深いものは読まない。
 /// - 同じファイル名が 2 つのサブディレクトリにあればエラー。CSV が 1 つも無ければエラー。
-fn read_sources(in_dir: &Path) -> Result<Vec<SourceFile>> {
+fn read_sources(in_dir: &Path, manage_only: &BTreeSet<String>) -> Result<Vec<SourceFile>> {
     let mut sub_dirs: Vec<PathBuf> = Vec::new();
     let entries = fs::read_dir(in_dir).map_err(|_| anyhow!("入力ディレクトリを読めません"))?;
     for entry in entries {
@@ -565,7 +635,7 @@ fn read_sources(in_dir: &Path) -> Result<Vec<SourceFile>> {
             if !seen.insert(name.clone()) {
                 bail!("同じ名前のファイルが 2 つあります（{name}）");
             }
-            sources.push(read_source(&path, &name)?);
+            sources.push(read_source(&path, &name, manage_only)?);
         }
     }
     if sources.is_empty() {
@@ -575,7 +645,7 @@ fn read_sources(in_dir: &Path) -> Result<Vec<SourceFile>> {
 }
 
 /// 1 つの CSV を読む（先頭の BOM は外す。1 行目は見出し。行の文字列は元のまま）。
-fn read_source(path: &Path, name: &str) -> Result<SourceFile> {
+fn read_source(path: &Path, name: &str, manage_only: &BTreeSet<String>) -> Result<SourceFile> {
     let bytes = fs::read(path).map_err(|_| anyhow!("CSV を読めません（{name}）"))?;
     let text =
         String::from_utf8(bytes).map_err(|_| anyhow!("CSV が UTF-8 ではありません（{name}）"))?;
@@ -609,7 +679,7 @@ fn read_source(path: &Path, name: &str) -> Result<SourceFile> {
     };
     let header_fields: Vec<String> = header_record.iter().map(str::to_string).collect();
     let header = raw_line(text, *header_start, *header_end, name)?.to_string();
-    let rule = rule_of(name, &header_fields);
+    let rule = rule_of(name, &header_fields, manage_only);
     let index_of = |column: &str| header_fields.iter().position(|field| field == column);
     let scope_type_index = index_of(COLUMN_SCOPE_TYPE);
     let scope_id_index = index_of(COLUMN_SCOPE_ID);

@@ -160,7 +160,7 @@ fn run_cli(args: &[&str], now: &str) -> (i32, String, String) {
 /// 1. `members/m-002/progress.csv` は `m-002` の 1 行だけ。`units/u-fs-1/progress.csv` は
 ///    `u-fs-1` と `m-002` の 2 行（`m-003` は `as_of` に `u-fs-2` なので入らない）。
 ///    `units/u-fs-2/progress.csv` は `u-fs-2` と `m-003` の 2 行。`all/progress.csv` は 5 行とも。
-///    `members/m-006/progress.csv` は見出しだけ。`department` の行は `all/` にだけ入る。
+///    `members/m-006/` は行が無いのでフォルダもファイルも無い（RL28）。`department` の行は `all/` にだけ入る。
 #[test]
 fn progress_csv_がメンバーとユニットと全体に分かれる() {
     let dir = tempfile::tempdir().unwrap();
@@ -173,7 +173,7 @@ fn progress_csv_がメンバーとユニットと全体に分かれる() {
     assert_eq!(
         result,
         views_export::ViewsExport {
-            members: 7,
+            members: 4,
             units: 4,
             files: 4,
         }
@@ -187,9 +187,9 @@ fn progress_csv_がメンバーとユニットと全体に分かれる() {
         read_csv(&out_dir.join("members/m-003/progress.csv")),
         expected(PROGRESS_HEADER, &PROGRESS_ROWS[1..2])
     );
-    assert_eq!(
-        read_csv(&out_dir.join("members/m-006/progress.csv")),
-        expected(PROGRESS_HEADER, &[])
+    assert!(
+        !out_dir.join("members/m-006").exists(),
+        "行の無いメンバーのフォルダが作られている"
     );
     assert_eq!(
         read_csv(&out_dir.join("units/u-fs-1/progress.csv")),
@@ -349,8 +349,8 @@ fn metrics_csv_はどこでも同じで_cs_csv_は_all_だけ() {
         assert_eq!(read_csv(&path), metrics, "{}", path.display());
         placed.push(path);
     }
-    // all/ 1 つ + ユニット 4 つ + メンバー 7 つ。
-    assert_eq!(placed.len(), 12);
+    // all/ 1 つ + ユニット 4 つ + メンバー 4 つ。
+    assert_eq!(placed.len(), 9);
 
     assert_eq!(
         read_csv(&out_dir.join("all/cs.csv")),
@@ -414,7 +414,8 @@ fn 行の文字列が元のままで_どのファイルも先頭がbom付き() {
 // 5. index.csv
 // ---------------------------------------------------------------------
 
-/// 5. `index.csv` が `all`・ユニット 4 行・メンバー 7 行の順で、`m-003` の `unit_id` は `u-fs-2`。
+/// 5. `index.csv` が `all`・ユニット 4 行・メンバー 4 行の順で、`m-003` の `unit_id` は `u-fs-2`。
+///    行の無い `m-005`〜`m-007` の行は出ない（RL28）。
 #[test]
 fn index_csv_が_all_ユニット_メンバーの順() {
     let dir = tempfile::tempdir().unwrap();
@@ -437,9 +438,6 @@ fn index_csv_が_all_ユニット_メンバーの順() {
             "member,m-002,サンプルB,u-fs-1,player",
             "member,m-003,サンプルC,u-fs-2,player",
             "member,m-004,サンプルD,u-bpo-1,player",
-            "member,m-005,サンプルE,u-fs-2,unit_lead",
-            "member,m-006,サンプルF,u-cs-1,player",
-            "member,m-007,サンプルG,u-cs-1,player",
         ]
     );
 }
@@ -459,10 +457,10 @@ fn index_csv_に_csv_だけのメンバーが足される() {
     let out_dir = dir.path().join("views");
 
     let result = export_views(&db_path, &in_dir, &out_dir);
-    assert_eq!(result.members, 8);
+    assert_eq!(result.members, 5);
 
     let index = read_csv(&out_dir.join("index.csv"));
-    assert_eq!(index.len(), 1 + 1 + 4 + 8);
+    assert_eq!(index.len(), 1 + 1 + 4 + 5);
     assert_eq!(index.last().unwrap(), "member,m-999,,,");
     assert_eq!(
         read_csv(&out_dir.join("members/m-999/stale.csv")),
@@ -699,6 +697,6 @@ fn cli_の終了コード() {
         NOW,
     );
     assert_eq!(code, 0, "{err}");
-    assert_eq!(out, "files=4 members=7 units=4\n");
+    assert_eq!(out, "files=4 members=4 units=4\n");
     assert!(Path::new(out_dir).join("index.csv").exists());
 }
