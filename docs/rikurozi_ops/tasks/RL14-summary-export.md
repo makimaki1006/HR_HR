@@ -71,6 +71,23 @@
 - `source` と `note`: `ops_metric_definitions` の `month` に有効な版の値（`note` が NULL なら空）。
 - `fallback_source`: `calls` の行だけ設定 `metrics.calls_fallback_source` の値、ほかは空。
 
+9 指標の行のあとに、次の 9 行をこの順で足す（2026-12-19 RL25 で追加。`label`・`note` の文はコードの定数で持つ）。
+
+| metric | label | 元の指標（`source` の出どころ） | note |
+|---|---|---|---|
+| `meetings_held.decision_maker` | 商談（決裁者） | `meetings_held` | 商談属性が「決定者商談」か「決裁者商談」の商談。接触の「決定者以上」と同じ分け方。meetings_level.csv |
+| `meetings_held.non_decision_maker` | 商談（決裁者以外） | `meetings_held` | 商談属性が「担当者商談」の商談。meetings_level.csv |
+| `meetings_held.unknown_level` | 商談（役職不明） | `meetings_held` | 商談属性が空か、上の 3 つのどれでもない商談。別に数える（2026-12-19 仮決定）。meetings_level.csv |
+| `batches.deals_total` | 配った取引 | なし（`source` は空） | 回で配った時点の取引の数。後から増えた取引は入れない。batches.csv |
+| `batches.deals_called` | 架電した取引 | `calls` | 配った取引のうち、配った日から、締め日の前日と見る日の早い方までに Zoom Phone の外向きの架電があった取引の数。HubSpot の通話では補わない。Zoom の通話の記録が無い日・人の架電は入らない（2026-12-19 仮決定）。batches.csv |
+| `batches.deals_contact_only` | うちコンタクト経由だけ | `calls` | 架電した取引のうち、コンタクトを通してだけ結び付いた取引の数。batches.csv |
+| `batches.appointments` | 回のアポ | `appointments` | 回の取引のうち、配った日から list_batch.outcome_days 日以内にアポのステージに入った取引の数（ステージの記録から数え、架電の記録は使わない）。同じ取引を後の回でも配ったときは、アポの日以前で最も新しい回に付く。そのため progress.csv のアポの数とは合わない。batches.csv |
+| `batches.meetings_held` | 回の商談 | `meetings_held` | 同じく商談をした取引の数（付く回の決め方も同じ）。batches.csv |
+| `batches.won` | 回の成約 | `won` | 同じく成約した取引の数（付く回の決め方も同じ）。batches.csv |
+
+- `source` は「元の指標」の `ops_metric_definitions` の `month` に有効な版の `source`（元の指標が「なし」の行は空）。`fallback_source` はどの行も空。
+- `note` の文に `,` を含めない（今の 9 行と同じく `csv_field` を通す）。
+
 ### 5. `calls_source.csv`（発信数の元の内訳。2026-12-19 RL18 で追加）
 
 見出し `scope_type,scope_id,calls,calls_from_zoom,calls_from_fallback`。
@@ -78,6 +95,15 @@
 - 行: `month` の 1 日から `as_of` までの `ops_v_member_daily_calls_source` を合計したもの。`calls_from_zoom` = `calls_source = 'zoom'` の行の `calls`、`calls_from_fallback` = `'fallback'` の行の `calls`、`calls` = その和。
 - `scope_type` は `member`・`unit`・`department`。unit はその日の所属（`ops_v_member_daily_metrics` の `unit_id` と同じ決め方）、department は RL02 の `ops_v_department_monthly_progress` と同じ決め方（unit の `department`、所属が無ければメンバーの `department`）。所属の無い人は member と department の行だけに入る。
 - 並びは `progress.csv` と同じ（`scope_type` → `scope_id`）。
+
+### 6. `meetings_level.csv`（商談の役職の内訳。2026-12-19 RL25 で追加）
+
+見出し `scope_type,scope_id,meetings_held,decision_maker,non_decision_maker,unknown_level`。BOM 付き。
+
+- 行: `month` の 1 日から `as_of` までの `ops_v_member_daily_meeting_levels`（RL25 の `0019`）を合計したもの。1 行も無ければ見出しだけ。
+- `decision_maker` = 商談の区分（`ops_funnel_events.decision_level`）が `decider` か `approver`、`non_decision_maker` = `person`、`unknown_level` = NULL。どの行も `meetings_held` = 3 つの和。
+- `scope_type` の決め方・並び・所属の無い人の扱いは `calls_source.csv` と同じ。
+- 途中で失敗したら書きかけを消す（`FILE_NAMES` に足す）。
 
 ### CLI
 
