@@ -30,13 +30,14 @@ pub struct SummaryExport {
     pub cs_received: usize,
 }
 
-/// 書くファイルの名前。途中で失敗したときに、この 5 つを消す。
-const FILE_NAMES: [&str; 5] = [
+/// 書くファイルの名前。途中で失敗したときに、この 6 つを消す。
+const FILE_NAMES: [&str; 6] = [
     "progress.csv",
     "batches.csv",
     "cs.csv",
     "metrics.csv",
     "calls_source.csv",
+    "meetings_level.csv",
 ];
 
 /// 表計算で文字化けしないよう、ファイルの先頭に付ける BOM。
@@ -48,6 +49,8 @@ const CS_HEADER: &str =
     "received,assigned,unmapped,unassigned,first_assigned,avg_days_to_first_assign";
 const METRICS_HEADER: &str = "metric,label,source,fallback_source,note";
 const CALLS_SOURCE_HEADER: &str = "scope_type,scope_id,calls,calls_from_zoom,calls_from_fallback";
+const MEETINGS_LEVEL_HEADER: &str =
+    "scope_type,scope_id,meetings_held,decision_maker,non_decision_maker,unknown_level";
 
 /// 設定 `metrics.calls_fallback_source` のキー（RL18）。
 const KEY_CALLS_FALLBACK_SOURCE: &str = "metrics.calls_fallback_source";
@@ -81,6 +84,69 @@ pub(crate) const METRIC_ORDER: [&str; 9] = [
     "yomi",
     "won",
     "lost",
+];
+
+/// `metrics.csv` の 9 指標の行のあとに足す行（RL25）。`metric`・`label`・元の指標・`note`。
+///
+/// - 元の指標がある行の `source` は、その指標の `month` に有効な版の `source`。無い行（`batches.deals_total`）は空。
+/// - `fallback_source` はどの行も空（HubSpot の通話では補わない。2026-12-19 仮決定）。
+/// - `note` の文は設計役の案（仕様書 `RL25-meeting-levels-and-notes.md` の表と同じ文）。
+///   `,` を含まないので、引用符で囲まずに CSV の 1 行になる。
+const EXTRA_METRIC_ROWS: [(&str, &str, Option<&str>, &str); 9] = [
+    (
+        "meetings_held.decision_maker",
+        "商談（決裁者）",
+        Some("meetings_held"),
+        "商談属性が「決定者商談」か「決裁者商談」の商談。接触の「決定者以上」と同じ分け方。meetings_level.csv",
+    ),
+    (
+        "meetings_held.non_decision_maker",
+        "商談（決裁者以外）",
+        Some("meetings_held"),
+        "商談属性が「担当者商談」の商談。meetings_level.csv",
+    ),
+    (
+        "meetings_held.unknown_level",
+        "商談（役職不明）",
+        Some("meetings_held"),
+        "商談属性が空か、上の 3 つのどれでもない商談。別に数える（2026-12-19 仮決定）。meetings_level.csv",
+    ),
+    (
+        "batches.deals_total",
+        "配った取引",
+        None,
+        "回で配った時点の取引の数。後から増えた取引は入れない。batches.csv",
+    ),
+    (
+        "batches.deals_called",
+        "架電した取引",
+        Some("calls"),
+        "配った取引のうち、配った日から、締め日の前日と見る日の早い方までに Zoom Phone の外向きの架電があった取引の数。HubSpot の通話では補わない。Zoom の通話の記録が無い日・人の架電は入らない（2026-12-19 仮決定）。batches.csv",
+    ),
+    (
+        "batches.deals_contact_only",
+        "うちコンタクト経由だけ",
+        Some("calls"),
+        "架電した取引のうち、コンタクトを通してだけ結び付いた取引の数。batches.csv",
+    ),
+    (
+        "batches.appointments",
+        "回のアポ",
+        Some("appointments"),
+        "回の取引のうち、配った日から list_batch.outcome_days 日以内にアポのステージに入った取引の数（ステージの記録から数え、架電の記録は使わない）。同じ取引を後の回でも配ったときは、アポの日以前で最も新しい回に付く。そのため progress.csv のアポの数とは合わない。batches.csv",
+    ),
+    (
+        "batches.meetings_held",
+        "回の商談",
+        Some("meetings_held"),
+        "同じく商談をした取引の数（付く回の決め方も同じ）。batches.csv",
+    ),
+    (
+        "batches.won",
+        "回の成約",
+        Some("won"),
+        "同じく成約した取引の数（付く回の決め方も同じ）。batches.csv",
+    ),
 ];
 
 /// `progress.csv` の 1 行。
@@ -151,13 +217,25 @@ struct CallsSourceRow {
     calls_from_fallback: i64,
 }
 
-/// 月の予実・配布の回・CS の割り振りを、`out_dir` に 3 つの CSV として書き出す。
+/// `meetings_level.csv` の 1 行（RL25）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MeetingsLevelRow {
+    scope_type: String,
+    /// 決まらないときは NULL（CSV では空。並びでは先頭）。
+    scope_id: Option<String>,
+    meetings_held: i64,
+    decision_maker: i64,
+    non_decision_maker: i64,
+    unknown_level: i64,
+}
+
+/// 月の予実・配布の回・CS の割り振りを、`out_dir` に 6 つの CSV として書き出す。
 ///
 /// - `month` は `YYYY-MM`、`as_of` は `YYYY-MM-DD`。`as_of` が `month` の中でなければエラー。
 ///   `as_of` が `ops_calendar_days` に無ければエラー。形が違えばエラー。
 /// - `out_dir` は無いか空のディレクトリ（何かあればエラーで、何も書かない）。
 /// - DB には書かない。途中でエラーになったら、書きかけのファイルを消す。
-/// - 3 つのファイルは UTF-8・見出しあり・カンマ区切り。先頭に BOM を付ける。
+/// - 6 つのファイルは UTF-8・見出しあり・カンマ区切り。先頭に BOM を付ける。
 pub fn export_summary(
     conn: &Connection,
     month: &str,
@@ -195,6 +273,7 @@ pub fn export_summary(
     let cs_summary = read_cs(conn, &as_of, &month)?;
     let metrics = read_metrics(conn, &month)?;
     let calls_source = read_calls_source(conn, &month, &as_of)?;
+    let meetings_level = read_meetings_level(conn, &month, &as_of)?;
 
     // 書く。途中で失敗したら、書きかけのファイルを消す（自分で作ったディレクトリも消す）。
     let created_dir = !out_dir.exists();
@@ -205,6 +284,7 @@ pub fn export_summary(
         &cs_summary,
         &metrics,
         &calls_source,
+        &meetings_level,
     ) {
         for name in FILE_NAMES {
             let _ = fs::remove_file(out_dir.join(name));
@@ -408,6 +488,22 @@ fn calls_source_line(row: &CallsSourceRow) -> String {
         &calls,
         &from_zoom,
         &from_fallback,
+    ])
+}
+
+fn meetings_level_line(row: &MeetingsLevelRow) -> String {
+    let scope_id = row.scope_id.as_deref().unwrap_or("");
+    let meetings_held = row.meetings_held.to_string();
+    let decision_maker = row.decision_maker.to_string();
+    let non_decision_maker = row.non_decision_maker.to_string();
+    let unknown_level = row.unknown_level.to_string();
+    csv_line(&[
+        &row.scope_type,
+        scope_id,
+        &meetings_held,
+        &decision_maker,
+        &non_decision_maker,
+        &unknown_level,
     ])
 }
 
@@ -720,10 +816,12 @@ fn read_cs(conn: &Connection, as_of: &str, month: &str) -> Result<CsSummary> {
     })
 }
 
-/// 指標ごとの数え方（`metrics.csv`）。9 指標を `METRIC_ORDER` の順に 1 行ずつ。
+/// 指標ごとの数え方（`metrics.csv`）。9 指標を `METRIC_ORDER` の順に 1 行ずつ、そのあとに
+/// `EXTRA_METRIC_ROWS` の 9 行（RL25）。
 ///
 /// - `source` と `note` は `month` に有効な版の値（`note` が NULL なら空）。
 /// - `fallback_source` は `calls` の行だけ設定 `metrics.calls_fallback_source` の値。
+///   `EXTRA_METRIC_ROWS` の行はどれも空（HubSpot の通話では補わない。2026-12-19 仮決定）。
 fn read_metrics(conn: &Connection, month: &str) -> Result<Vec<MetricRow>> {
     let labels = metric_labels(conn)?;
     let fallback_source: String = conn
@@ -736,26 +834,13 @@ fn read_metrics(conn: &Connection, month: &str) -> Result<Vec<MetricRow>> {
         .map_err(|e| anyhow!("設定を読めません（{}）", sqlite_reason(&e)))?
         .ok_or_else(|| anyhow!("設定 {KEY_CALLS_FALLBACK_SOURCE} がありません"))?;
 
-    let mut rows = Vec::with_capacity(METRIC_ORDER.len());
+    let mut rows = Vec::with_capacity(METRIC_ORDER.len() + EXTRA_METRIC_ROWS.len());
     for metric in METRIC_ORDER {
         let label = labels
             .get(metric)
             .cloned()
             .ok_or_else(|| anyhow!("指標の名前が ops_metrics にありません（metric = {metric}）"))?;
-        let definition: Option<(String, Option<String>)> = conn
-            .query_row(
-                "SELECT source, note FROM ops_metric_definitions
-                  WHERE metric = ?1
-                    AND valid_from_month <= ?2
-                    AND (valid_to_month IS NULL OR ?2 < valid_to_month)",
-                params![metric, month],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(|e| anyhow!("指標の定義を読めません（{}）", sqlite_reason(&e)))?;
-        let Some((source, note)) = definition else {
-            bail!("指標の定義が {month} に有効な版がありません（metric = {metric}）");
-        };
+        let (source, note) = metric_definition(conn, metric, month)?;
         rows.push(MetricRow {
             metric: metric.to_string(),
             label,
@@ -768,7 +853,45 @@ fn read_metrics(conn: &Connection, month: &str) -> Result<Vec<MetricRow>> {
             note: note.unwrap_or_default(),
         });
     }
+
+    // 9 指標の行のあとに、回数え方の説明の行を足す（RL25）。
+    for (metric, label, base_metric, note) in EXTRA_METRIC_ROWS {
+        let source = match base_metric {
+            Some(base) => metric_definition(conn, base, month)?.0,
+            None => String::new(),
+        };
+        rows.push(MetricRow {
+            metric: metric.to_string(),
+            label: label.to_string(),
+            source,
+            fallback_source: String::new(),
+            note: note.to_string(),
+        });
+    }
     Ok(rows)
+}
+
+/// `month` に有効な指標の定義（`source` と `note`）。有効な版が無ければエラー。
+fn metric_definition(
+    conn: &Connection,
+    metric: &str,
+    month: &str,
+) -> Result<(String, Option<String>)> {
+    let definition: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT source, note FROM ops_metric_definitions
+              WHERE metric = ?1
+                AND valid_from_month <= ?2
+                AND (valid_to_month IS NULL OR ?2 < valid_to_month)",
+            params![metric, month],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| anyhow!("指標の定義を読めません（{}）", sqlite_reason(&e)))?;
+    match definition {
+        Some(definition) => Ok(definition),
+        None => bail!("指標の定義が {month} に有効な版がありません（metric = {metric}）"),
+    }
 }
 
 /// 発信数の元の内訳（`calls_source.csv`）。
@@ -874,11 +997,135 @@ fn read_calls_source(conn: &Connection, month: &str, as_of: &str) -> Result<Vec<
     Ok(rows)
 }
 
+/// 商談の役職の内訳（`meetings_level.csv`。RL25）。
+///
+/// `month` の 1 日から `as_of` までの `ops_v_member_daily_meeting_levels` を合計する。
+/// - `meetings_held`・`decision_maker`・`non_decision_maker`・`unknown_level` は、
+///   それぞれビューの列の合計（どの行も `meetings_held` = 3 つの和）。
+/// - unit はその日の所属（`ops_v_member_daily_metrics` の `unit_id` と同じ決め方）、
+///   department は RL02 の `ops_v_department_monthly_progress` と同じ決め方
+///   （unit の `department`、所属が無ければメンバーの `department`）。`calls_source.csv` と同じ。
+/// - 所属の無い人は member と department の行だけに入る。
+/// - 並びは `progress.csv` と同じ（`scope_type` → `scope_id`）。1 行も無ければ見出しだけ。
+fn read_meetings_level(
+    conn: &Connection,
+    month: &str,
+    as_of: &str,
+) -> Result<Vec<MeetingsLevelRow>> {
+    let from = format!("{month}-01");
+
+    let mut stmt = conn
+        .prepare(
+            "WITH daily AS (
+               SELECT
+                 d.day AS day,
+                 d.member_id AS member_id,
+                 d.meetings_held AS meetings_held,
+                 d.decision_maker AS decision_maker,
+                 d.non_decision_maker AS non_decision_maker,
+                 d.unknown_level AS unknown_level,
+                 (
+                   SELECT m.unit_id
+                   FROM ops_unit_memberships m
+                   WHERE m.member_id = d.member_id
+                     AND m.valid_from <= d.day
+                     AND (m.valid_to IS NULL OR d.day < m.valid_to)
+                   ORDER BY m.valid_from DESC
+                   LIMIT 1
+                 ) AS unit_id
+               FROM ops_v_member_daily_meeting_levels d
+               WHERE d.day >= ?1
+                 AND d.day <= ?2
+             )
+             SELECT
+               daily.member_id,
+               daily.unit_id,
+               COALESCE(u.department, mb.department),
+               COALESCE(SUM(daily.meetings_held), 0),
+               COALESCE(SUM(daily.decision_maker), 0),
+               COALESCE(SUM(daily.non_decision_maker), 0),
+               COALESCE(SUM(daily.unknown_level), 0)
+             FROM daily
+             LEFT JOIN ops_units u ON u.unit_id = daily.unit_id
+             LEFT JOIN ops_members mb ON mb.member_id = daily.member_id
+             GROUP BY daily.member_id, daily.unit_id, COALESCE(u.department, mb.department)",
+        )
+        .map_err(|e| anyhow!("商談の役職の内訳を読めません（{}）", sqlite_reason(&e)))?;
+    let found = stmt
+        .query_map(params![from, as_of], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })
+        .map_err(|e| anyhow!("商談の役職の内訳を読めません（{}）", sqlite_reason(&e)))?;
+
+    // (scope_type, scope_id) → 4 つの列の合計。
+    let mut totals: BTreeMap<(&'static str, Option<String>), MeetingsLevelRow> = BTreeMap::new();
+    for row in found {
+        let (
+            member_id,
+            unit_id,
+            department,
+            meetings_held,
+            decision_maker,
+            non_decision_maker,
+            unknown_level,
+        ) = row.map_err(|e| anyhow!("商談の役職の内訳を読めません（{}）", sqlite_reason(&e)))?;
+        let mut add = |scope_type: &'static str, scope_id: Option<String>| {
+            let entry = totals
+                .entry((scope_type, scope_id))
+                .or_insert(MeetingsLevelRow {
+                    scope_type: scope_type.to_string(),
+                    scope_id: None,
+                    meetings_held: 0,
+                    decision_maker: 0,
+                    non_decision_maker: 0,
+                    unknown_level: 0,
+                });
+            entry.meetings_held += meetings_held;
+            entry.decision_maker += decision_maker;
+            entry.non_decision_maker += non_decision_maker;
+            entry.unknown_level += unknown_level;
+        };
+        add("member", member_id);
+        if unit_id.is_some() {
+            add("unit", unit_id);
+        }
+        add("department", department);
+    }
+
+    let mut rows: Vec<MeetingsLevelRow> = totals
+        .into_iter()
+        .map(|((scope_type, scope_id), mut row)| {
+            row.scope_type = scope_type.to_string();
+            row.scope_id = scope_id;
+            row
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        scope_rank(&a.scope_type)
+            .cmp(&scope_rank(&b.scope_type))
+            .then_with(|| {
+                a.scope_id
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(b.scope_id.as_deref().unwrap_or(""))
+            })
+    });
+    Ok(rows)
+}
+
 // ---------------------------------------------------------------------------
 // ファイルを書く
 // ---------------------------------------------------------------------------
 
-/// 5 つのファイルを書く（見出し → 行の順。行の区切りは `\n`）。
+/// 6 つのファイルを書く（見出し → 行の順。行の区切りは `\n`）。
 fn write_all(
     out_dir: &Path,
     progress: &[ProgressRow],
@@ -886,6 +1133,7 @@ fn write_all(
     cs_summary: &CsSummary,
     metrics: &[MetricRow],
     calls_source: &[CallsSourceRow],
+    meetings_level: &[MeetingsLevelRow],
 ) -> Result<()> {
     fs::create_dir_all(out_dir).map_err(|_| anyhow!("出力先を作成できません"))?;
 
@@ -910,6 +1158,14 @@ fn write_all(
         &out_dir.join(FILE_NAMES[4]),
         CALLS_SOURCE_HEADER,
         &calls_source_lines,
+    )?;
+
+    let meetings_level_lines: Vec<String> =
+        meetings_level.iter().map(meetings_level_line).collect();
+    write_csv(
+        &out_dir.join(FILE_NAMES[5]),
+        MEETINGS_LEVEL_HEADER,
+        &meetings_level_lines,
     )
 }
 
