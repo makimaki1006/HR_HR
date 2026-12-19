@@ -30,6 +30,7 @@ pub mod time;
 pub mod views_export;
 pub mod zoom_export;
 
+mod views_overview;
 mod views_wide;
 
 #[cfg(test)]
