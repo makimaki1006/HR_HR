@@ -446,3 +446,56 @@ fn マイグレーションで設定の行が入る() {
         .unwrap();
     assert_eq!(value, "calls_check.csv,calls_check_days.csv");
 }
+
+// ---------------------------------------------------------------------
+// 6. ID の検査の範囲
+// ---------------------------------------------------------------------
+
+/// 6. ID の検査は、フォルダを作るメンバーの集まりだけに行う。`as_of` の所属だけの人（行の無い人）の ID が
+///    ディレクトリ名にできない文字でも、エラーにならない（その ID でディレクトリを作らない）。
+///    同じ ID でも、行があってフォルダを作る集まりに入れば RL21 のとおりエラーになる。
+#[test]
+fn 所属だけで行の無い人のidは検査に入らない() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = sample_db(&dir);
+    // `as_of` の所属だけあって、行の無いメンバー（ID はディレクトリ名にできない）。
+    {
+        let conn = db::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO ops_members (member_id, display_name, role, department)
+             VALUES ('m/001', 'サンプルH', 'player', 'fs')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ops_unit_memberships (member_id, unit_id, valid_from, valid_to)
+             VALUES ('m/001', 'u-fs-1', '2026-12-01', NULL)",
+            [],
+        )
+        .unwrap();
+    }
+    let in_dir = dir.path().join("in");
+    write_inputs(&in_dir);
+    let out_dir = dir.path().join("views");
+
+    // エラーにならず、フォルダも `index.csv` の行も作らない。
+    let result = export_views(&db_path, &in_dir, &out_dir);
+    assert_eq!(result.members, 1);
+    assert_eq!(dir_names(&out_dir.join("members")), vec!["m-002"]);
+    let index = read_csv(&out_dir.join("index.csv"));
+    assert!(
+        !index.iter().any(|line| line.contains("m/001")),
+        "{index:?}"
+    );
+
+    // 同じ ID でも、行があってフォルダを作る集まりに入ればエラーになる（RL21 のまま）。
+    write_csv(&in_dir.join("extra/extra.csv"), &["member_id,v", "m/001,x"]);
+    let out_dir_with_row = dir.path().join("views-with-row");
+    let conn = readonly::open_readonly(&db_path).unwrap();
+    let error = views_export::export_views(&conn, &in_dir, AS_OF, &out_dir_with_row).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "ID にディレクトリ名にできない文字があります（extra.csv）"
+    );
+    assert!(!out_dir_with_row.exists(), "出力先が作られている");
+}
