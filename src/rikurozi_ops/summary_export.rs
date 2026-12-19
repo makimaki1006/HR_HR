@@ -93,25 +93,27 @@ pub(crate) const METRIC_ORDER: [&str; 9] = [
 /// - 元の指標がある行の `source` は、その指標の `month` に有効な版の `source`。無い行（`batches.deals_total`）は空。
 /// - `fallback_source` はどの行も空（HubSpot の通話では補わない。2026-12-19 仮決定）。
 /// - `note` の文は設計役の案（仕様書 `RL25-meeting-levels-and-notes.md`・`RL26-old-batches-breakdown.md` の表と同じ文）。
+///   商談の 3 行は、RL29 で「商談属性の入力は 2026-10 から。それより前は不明が多い。」を足した
+///   （`docs/rikurozi_ops/tasks/RL29-meeting-level-input-note.md`。どの月の書き出しにも同じ文を出す）。
 ///   `,` を含まないので、引用符で囲まずに CSV の 1 行になる。
 const EXTRA_METRIC_ROWS: [(&str, &str, Option<&str>, &str); 11] = [
     (
         "meetings_held.decision_maker",
         "商談（決裁者）",
         Some("meetings_held"),
-        "商談属性が「決定者商談」か「決裁者商談」の商談。接触の「決定者以上」と同じ分け方。meetings_level.csv",
+        "商談属性が「決定者商談」か「決裁者商談」の商談。接触の「決定者以上」と同じ分け方。商談属性の入力は 2026-10 から。それより前は不明が多い。meetings_level.csv",
     ),
     (
         "meetings_held.non_decision_maker",
         "商談（決裁者以外）",
         Some("meetings_held"),
-        "商談属性が「担当者商談」の商談。meetings_level.csv",
+        "商談属性が「担当者商談」の商談。商談属性の入力は 2026-10 から。それより前は不明が多い。meetings_level.csv",
     ),
     (
         "meetings_held.unknown_level",
         "商談（役職不明）",
         Some("meetings_held"),
-        "商談属性が空か、上の 3 つのどれでもない商談。別に数える（2026-12-19 仮決定）。meetings_level.csv",
+        "商談属性が空か、上の 3 つのどれでもない商談。別に数える（2026-12-19 仮決定）。商談属性の入力は 2026-10 から。それより前は不明が多い。meetings_level.csv",
     ),
     (
         "batches.deals_total",
