@@ -328,7 +328,7 @@ fn step_line(
     let label = infos
         .get(&step.step_key)
         .map(|info| info.label.as_str())
-        .unwrap_or("");
+        .unwrap_or(&step.step_key);
     let overdue = if step.overdue { "1" } else { "0" };
     let days = days_overdue(step, as_of)
         .map(|d| d.to_string())

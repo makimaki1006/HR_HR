@@ -79,7 +79,7 @@ CS の案件は終わりの決め方が未決で（RL05）、古い受注も `ac
 見出し `engagement_id,hubspot_deal_id,member_id,step_key,step_label,phase,actor,scope_ref,due_date,overdue,days_overdue,source`。
 
 - 対象の案件の RL09 の行のうち `state = 'todo'` の行だけ。並びは案件（上の一覧と同じ順）→ RL09 の並び。
-- `member_id` は案件の今の CS の担当（一覧と同じ。段階の担い手 `actor` が FS・LD でも、担当の CS の行として出す）。
+- `member_id` は案件の今の CS の担当（一覧と同じ。段階の担い手 `actor` が FS・LD でも、担当の CS の行として出す。設計役の案、オーナー未合意）。
 - `overdue` は 0/1、`days_overdue` は期限切れのとき `as_of` − 期限の日数（そうでなければ空）。`source` は RL09 のまま（`none` か、人が `todo` に戻した `manual`）。
 - 済みは人が付ける段階が多い（RL09）。付け始めるまでは、引き継ぎ・契約開始・求人の掲載の段階に「未済」が並び、期限切れも多く出る（下の「本物のデータで見たこと」）。
 
