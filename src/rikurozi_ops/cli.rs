@@ -1874,7 +1874,8 @@ fn export_summary_command(args: &[String], out: &mut dyn Write, err: &mut dyn Wr
 /// - 失敗は終了コード 1 で、どの段で止まったか（`step=<名前> failed: <理由>`）を標準エラーへ。
 ///   取り込んだファイルの中身・メール・名前はエラー文に出さない（既存の各段と同じ）。
 /// - 引数を読む段階で止まるもの（引数の不足・知らない引数・`--org-dir` と `--org-provisional` の両方・
-///   `--hubspot` も `--zoom` も無い）は終了コード 2。
+///   `--hubspot` も `--zoom` も無い・`--org-provisional` なのに `--hubspot` か `--zoom` の片方が無い）は
+///   終了コード 2。どれも DB を開く前に止める（何も作らない・何も取り込まない）。
 /// - DB は書き込みで開く（`init-db` と同じく、マイグレーションを当ててから流す）。
 fn run_daily_command(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let Some(parsed) = parse_run_daily_args(args) else {
@@ -1891,6 +1892,13 @@ fn run_daily_command(args: &[String], now: &str, out: &mut dyn Write, err: &mut 
         let _ = writeln!(
             err,
             "--hubspot か --zoom のどちらか（または両方）を指定してください"
+        );
+        return 2;
+    }
+    if parsed.org_provisional && (parsed.hubspot.is_none() || parsed.zoom.is_none()) {
+        let _ = writeln!(
+            err,
+            "--org-provisional のときは --hubspot と --zoom の両方が要ります（片方だけだと、Zoom との対応と Zoom だけの人の所属が落ちるため）"
         );
         return 2;
     }

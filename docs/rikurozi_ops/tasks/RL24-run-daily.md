@@ -78,6 +78,7 @@ CREATE TABLE ops_handoff_imports (
 `run-daily [--db PATH] [--hubspot DIR] [--zoom DIR] --work-dir DIR [--org-dir DIR | --org-provisional] [--holidays FILE] [--stages FILE] [--allow-gap]`
 
 - `--org-dir` と `--org-provisional` を両方渡したら終了コード 2。`--hubspot` も `--zoom` も無ければ 2。
+- `--org-provisional` のときは `--hubspot` と `--zoom` の両方が要る。片方なら 2（片方だけの日に組織の段を流すと、Zoom との対応と Zoom だけの人の所属が落ちるため。PR #637 のレビューで決定）。
 - 出力は `log` の行をそのまま標準出力へ、最後に `done` の 1 行。失敗は終了コード 1 で、どの段で止まったか（`step=<名前> failed: <理由>`）を標準エラーへ。取り込んだファイルの中身・メール・名前はエラー文に出さない（既存の各段と同じ）。
 - DB は書き込みで開く（`init-db` と同じく、マイグレーションを当ててから流す）。
 
