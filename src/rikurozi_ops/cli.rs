@@ -76,6 +76,7 @@ const USAGE: &str = "\
   export-calls-check [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR  架電数の照合（Zoom と HubSpot の差）を人・ユニット・部署ごとに CSV に書き出す
   export-pace [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR  予実の遅れの印と、メンバーが自分の数と比べる値（名前なし）を CSV に書き出す
   export-quality [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR  アポとヨミの質の内訳（ヨミの区分・アポのランク）を人・ユニット・部署ごとに CSV に書き出す
+  export-cs [--db PATH] --as-of YYYY-MM-DD --out-dir DIR  CS の流れ（案件の一覧と、まだ済んでいない段階）を CSV に書き出す
 --db を省略したときは環境変数 RIKUROZI_OPS_DB_PATH、無ければ data/rikurozi_ops/mock.db";
 
 /// サブコマンド以降（プログラム名を含まない）を受け取り、終了コードを返す。
@@ -125,6 +126,7 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "export-calls-check" => export_calls_check_command(&args[1..], out, err),
         "export-pace" => export_pace_command(&args[1..], out, err),
         "export-quality" => export_quality_command(&args[1..], out, err),
+        "export-cs" => export_cs_command(&args[1..], out, err),
         _ => {
             // 入力されたサブコマンド名（入力の本文）は出さない。
             let _ = writeln!(err, "知らないサブコマンドです");
@@ -2128,6 +2130,51 @@ fn export_stale_command(args: &[String], out: &mut dyn Write, err: &mut dyn Writ
     match result {
         Ok(summary) => {
             let _ = writeln!(out, "deals={}", summary.deals);
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `export-cs [--db PATH] --as-of YYYY-MM-DD --out-dir DIR`: CS の流れを CSV に書き出す（RL33）。
+///
+/// 出力は `engagements=N open_steps=N`。DB は読み取り専用で開く。引数を読む段階で止まるもの
+/// （不足・知らない引数・位置引数）は終了コード 2、読んだあとの値の誤りとデータの誤りは 1（RL18 の決まり）。
+fn export_cs_command(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let usage_message =
+        "引数が違う・足りません（export-cs [--db PATH] --as-of YYYY-MM-DD --out-dir DIR）";
+    let Some(parsed) = parse_named_args(args, &["--as-of", "--out-dir"]) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+    if !parsed.positional.is_empty() {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    }
+    let options = &parsed.options;
+    let (Some(as_of), Some(out_dir)) = (
+        option_value(options, "--as-of"),
+        option_value(options, "--out-dir"),
+    ) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+
+    let path = db_path(parsed.db);
+    let result = read_only(&path, |conn| {
+        super::cs_export::export_cs(conn, as_of, std::path::Path::new(out_dir))
+    });
+
+    match result {
+        Ok(summary) => {
+            let _ = writeln!(
+                out,
+                "engagements={} open_steps={}",
+                summary.engagements, summary.open_steps
+            );
             0
         }
         Err(e) => {

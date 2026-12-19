@@ -40,6 +40,7 @@
 | [RL30](RL30-batches-mismatch-note.md) | 配った回の表に、範囲と今月の予実と合わない理由を注記する | RL25・RL26・RL29 | 触らない | なし |
 | [RL31](RL31-unit-members-wide.md) | ユニットのフォルダに、配下のメンバーを列に並べた横長の表を出す | RL21・RL28 | 触らない | なし |
 | [RL32](RL32-views-overview.md) | 見る人ごとのフォルダに、主な数だけのまとめを出す | RL31 | 触らない | なし |
+| [RL33](RL33-cs-flow-export.md) | CS の流れをシートまで通す（案件の一覧・段階の進み・期限切れ・議事と宿題の状態） | RL05・RL06・RL06a・RL09・RL21・RL28 | 触らない | `0024` |
 
 - RL02 と RL03 は RL01 のマージ後に並べて進められる。RL04 からは RL04 → RL05 → RL06 → RL07 の順（前のタスクのサンプルと出来事を使う）。RL07 は HR_HR PR #577 のマージも待つ。RL08 は RL03 のあと、RL04〜RL07 と並べて進められる。RL09 は RL06 のあと、RL07 と並べて進められる。
 - [仮] と書いた値（進め方の型・割り振りの重み・配布の件数・回の結果を見る日数など）は、`ops_settings` などの表の行で持ち、コードに書かない。オーナーの業務に合わせて後で行を変えて直す前提。
@@ -132,6 +133,10 @@ cargo run -q --release --bin rikurozi_ops -- run-daily --hubspot <受け渡し>/
 cargo run -q --release --bin rikurozi_ops -- export-summary --month <YYYY-MM> --as-of <日> --out-dir <作業>/<日>/export/summary --db <DB>
 cargo run -q --release --bin rikurozi_ops -- export-calls-check --month <YYYY-MM> --as-of <日> --out-dir <作業>/<日>/export/calls_check --db <DB>
 cargo run -q --release --bin rikurozi_ops -- export-stale --as-of <日> --out-dir <作業>/<日>/export/stale --db <DB>
+# CS の流れ（RL33）。run-daily は cs-sync だけを流すので、分類と MTG を先に手で足す（案）
+cargo run -q --release --bin rikurozi_ops -- cs-classify --db <DB>
+cargo run -q --release --bin rikurozi_ops -- cs-meetings-sync --db <DB>
+cargo run -q --release --bin rikurozi_ops -- export-cs --as-of <日> --out-dir <作業>/<日>/export/cs --db <DB>
 # 6. 見る人ごとに分けて、views/ の下だけをシートに貼る
 cargo run -q --release --bin rikurozi_ops -- export-views --in-dir <作業>/<日>/export --as-of <日> --out-dir <作業>/<日>/views --db <DB>
 ```
@@ -140,7 +145,7 @@ cargo run -q --release --bin rikurozi_ops -- export-views --in-dir <作業>/<日
 - `<作業>` はリポジトリの外か `data/rikurozi_ops/`。`views/index.csv` と `export/` は共有しない（全員の行や名前が入る）。
 - 抜けの確かめは、`run-daily` が書く台帳（RL24 の `ops_handoff_imports`）にある期間とだけ比べる。台帳の無い DB（「1 月の流し方」で作った DB）で最初に流す `run-daily` は、前回が分からないので抜けを確かめない。最初の回の `since` が、前に手で取り込んだ期間の終わりの翌日以前になっているかを人が見る。
 - 仮のチーム（`--org-provisional`）の所属は、`org-provisional` の既定と同じ `2020-01-01` から始まる。「1 月の流し方」で作った DB に流しても所属は変わらない。
-- `run-daily` は DB を書き込みで開いてマイグレーションを当てる。`run-daily` を通さずに書き出すときは、RL22・RL23・RL27・RL28 の設定の行を入れるため、先に `init-db` を 1 回流す（RL27・RL28 のあとは、`stale.recent_days`・`views.manage_only_files` の行が無いと `export-stale`・`export-views` が止まる）。
+- `run-daily` は DB を書き込みで開いてマイグレーションを当てる。`run-daily` を通さずに書き出すときは、RL22・RL23・RL27・RL28・RL33 の設定の行を入れるため、先に `init-db` を 1 回流す（RL27・RL28 のあとは、`stale.recent_days`・`views.manage_only_files` の行が無いと `export-stale`・`export-views` が止まる。RL33 のあとは `cs_export.recent_days` の行が無いと `export-cs` が止まる）。
 - 架電数の照合の境目（`calls_check.min_calls`）・更新漏れの日数（`stale.meeting_grace_days`・`stale.no_date_days`、RL27 のあとは `stale.recent_days`）・管理向けだけに置くファイル（RL28 のあとは `views.manage_only_files`）は [仮] の設定。変えるときは `list_batch.export_from` と同じく `sqlite3` で `ops_settings` を直す。
 
 ---
