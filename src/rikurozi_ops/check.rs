@@ -297,7 +297,9 @@ fn parse_business_date(text: &str) -> Result<NaiveDate> {
 /// - `hubspot_high`: Zoom の発信が `min_calls` 以上で、HubSpot が 1.1 倍より多い。
 ///
 /// 境目は人が見て変える前提で、コードには書かない（引数の `min_calls` だけ）。
-fn flag_of(
+///
+/// RL22 の `calls_check_export` が同じ印を使う（RL22 で `pub(crate)` にした。中身は変えていない）。
+pub(crate) fn flag_of(
     member_id: Option<&str>,
     zoom_calls: i64,
     hubspot_calls: i64,
