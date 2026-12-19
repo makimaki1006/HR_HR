@@ -740,7 +740,7 @@
         customer_statement_speaker:$("#customerStatementSpeaker").value.trim(),
         customer_statement_date:$("#customerStatementDate").value,
         employer_note:$("#employerNote").value.trim(),
-        popular_jobs:$$(".popular-entry").map(entry=>({
+        popular_jobs:$$(".popular-entry[data-popular]").map(entry=>({
           content:entry.querySelector(".popularContent").value.trim(),
           tier:entry.querySelector(".popularTier").value,
           basis:entry.querySelector(".popularBasis").value.trim()
