@@ -358,7 +358,7 @@ fn meetings_level_csvの内訳が予実と合う() {
 // 4. metrics.csv
 // ---------------------------------------------------------------------
 
-/// 4. `metrics.csv` が 19 行（見出し + 18）。後ろの 9 行の並びと `source`・`fallback_source`。
+/// 4. `metrics.csv` が 21 行（見出し + 20）。後ろの 11 行の並びと `source`・`fallback_source`。
 #[test]
 fn metrics_csvに回数え方の説明が足る() {
     let dir = tempfile::tempdir().unwrap();
@@ -369,7 +369,11 @@ fn metrics_csvに回数え方の説明が足る() {
     let metrics = read_export(&out.join("metrics.csv"));
     let lines: Vec<&str> = metrics.lines().collect();
     assert_eq!(lines[0], "metric,label,source,fallback_source,note");
-    assert_eq!(lines.len(), 19, "見出し + 9 指標 + 9 行");
+    assert_eq!(
+        lines.len(),
+        21,
+        "見出し + 9 指標 + 9 行（RL25）+ 2 行（RL26）"
+    );
     let names: Vec<&str> = lines[1..]
         .iter()
         .map(|line| line.split(',').next().unwrap())
@@ -399,7 +403,9 @@ fn metrics_csvに回数え方の説明が足る() {
             "batches.deals_contact_only",
             "batches.appointments",
             "batches.meetings_held",
-            "batches.won"
+            "batches.won",
+            "batches_old.deals_called",
+            "batches_old.deals_called_in_month"
         ]
     );
 
@@ -444,7 +450,7 @@ fn metrics_csvに回数え方の説明が足る() {
     export(&path, &out_empty);
     let metrics = read_export(&out_empty.join("metrics.csv"));
     let lines: Vec<&str> = metrics.lines().collect();
-    assert_eq!(lines.len(), 19);
+    assert_eq!(lines.len(), 21);
     let calls_fields: Vec<&str> = lines[1].split(',').collect();
     assert_eq!(calls_fields[0], "calls");
     assert_eq!(calls_fields[3], "", "calls の行は設定の値");
