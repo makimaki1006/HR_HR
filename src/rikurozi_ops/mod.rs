@@ -11,6 +11,7 @@ pub mod consumption;
 pub mod cs;
 pub mod cs_meetings;
 pub mod cs_steps;
+pub mod daily;
 pub mod db;
 pub mod derive;
 pub mod hubspot_export;

@@ -9,8 +9,8 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use super::{
-    batches, call_match, check, consumption, cs, cs_meetings, cs_steps, db, derive, ingest, org,
-    readonly, report, summary_export, time,
+    batches, call_match, check, consumption, cs, cs_meetings, cs_steps, daily, db, derive, ingest,
+    org, readonly, report, summary_export, time,
 };
 
 /// `--db` を省略したときの DB の場所。
@@ -18,9 +18,9 @@ const DEFAULT_DB_PATH: &str = "data/rikurozi_ops/mock.db";
 /// `--db` を省略したときに見る環境変数。
 const ENV_DB_PATH: &str = "RIKUROZI_OPS_DB_PATH";
 /// `ops-check` の `--min-calls` を省略したときの値。
-const DEFAULT_MIN_CALLS: i64 = 20;
+pub(crate) const DEFAULT_MIN_CALLS: i64 = 20;
 /// `org-provisional` の `--from` を省略したときの値（過去の取引の担当も入るように）。
-const DEFAULT_PROVISIONAL_FROM: &str = "2020-01-01";
+pub(crate) const DEFAULT_PROVISIONAL_FROM: &str = "2020-01-01";
 
 /// RL02 の架空のサンプル（`src/rikurozi_ops/fixtures/sample_rl02.sql`）。
 const SAMPLE_RL02_SQL: &str = include_str!("fixtures/sample_rl02.sql");
@@ -70,6 +70,7 @@ const USAGE: &str = "\
   cs-step-set [--db PATH] --engagement N --step K [--scope-ref R] --to done|skipped|todo --member M [--evidence-kind K] [--evidence-ref R]  段階に済み・対象外を付ける
   ops-check [--db PATH] --from YYYY-MM-DD --to YYYY-MM-DD --out-dir DIR [--stages FILE] [--min-calls N]  取り込んだデータを点検する（欠けと食い違いの件数と一覧）
   export-summary [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR  月の予実・配布の回・CS の割り振りを CSV に書き出す
+  run-daily [--db PATH] [--hubspot DIR] [--zoom DIR] --work-dir DIR [--org-dir DIR | --org-provisional] [--holidays FILE] [--stages FILE] [--allow-gap]  毎日の受け渡しを決まった順に取り込み、期間を台帳に残す
 --db を省略したときは環境変数 RIKUROZI_OPS_DB_PATH、無ければ data/rikurozi_ops/mock.db";
 
 /// サブコマンド以降（プログラム名を含まない）を受け取り、終了コードを返す。
@@ -113,6 +114,7 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "cs-step-set" => cs_step_set(&args[1..], now, out, err),
         "ops-check" => ops_check(&args[1..], out, err),
         "export-summary" => export_summary_command(&args[1..], out, err),
+        "run-daily" => run_daily_command(&args[1..], now, out, err),
         _ => {
             // 入力されたサブコマンド名（入力の本文）は出さない。
             let _ = writeln!(err, "知らないサブコマンドです");
@@ -1862,6 +1864,141 @@ fn export_summary_command(args: &[String], out: &mut dyn Write, err: &mut dyn Wr
             1
         }
     }
+}
+
+/// `run-daily [--db PATH] [--hubspot DIR] [--zoom DIR] --work-dir DIR [--org-dir DIR | --org-provisional]
+/// [--holidays FILE] [--stages FILE] [--allow-gap]`:
+/// 毎日の受け渡しを、決まった順に 1 回で流し、取り込んだ期間を台帳（`ops_handoff_imports`）に残す。
+///
+/// - 出力は `run_daily` が `log` に書いた行をそのまま標準出力へ、最後に `done` の 1 行。
+/// - 失敗は終了コード 1 で、どの段で止まったか（`step=<名前> failed: <理由>`）を標準エラーへ。
+///   取り込んだファイルの中身・メール・名前はエラー文に出さない（既存の各段と同じ）。
+/// - 引数を読む段階で止まるもの（引数の不足・知らない引数・`--org-dir` と `--org-provisional` の両方・
+///   `--hubspot` も `--zoom` も無い）は終了コード 2。
+/// - DB は書き込みで開く（`init-db` と同じく、マイグレーションを当ててから流す）。
+fn run_daily_command(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(parsed) = parse_run_daily_args(args) else {
+        return usage(err);
+    };
+    if parsed.org_dir.is_some() && parsed.org_provisional {
+        let _ = writeln!(
+            err,
+            "--org-dir と --org-provisional は同時に指定できません（どちらか一方にしてください）"
+        );
+        return 2;
+    }
+    if parsed.hubspot.is_none() && parsed.zoom.is_none() {
+        let _ = writeln!(
+            err,
+            "--hubspot か --zoom のどちらか（または両方）を指定してください"
+        );
+        return 2;
+    }
+    let Some(work_dir) = parsed.work_dir else {
+        return usage(err);
+    };
+    let path = db_path(parsed.db);
+
+    let opts = daily::DailyOptions {
+        hubspot_dir: parsed.hubspot.map(PathBuf::from),
+        zoom_dir: parsed.zoom.map(PathBuf::from),
+        work_dir: PathBuf::from(work_dir),
+        org: match (parsed.org_dir, parsed.org_provisional) {
+            (Some(dir), false) => Some(daily::OrgSource::Dir(PathBuf::from(dir))),
+            (None, true) => Some(daily::OrgSource::Provisional),
+            _ => None,
+        },
+        holidays: parsed.holidays.map(PathBuf::from),
+        stages: parsed.stages.map(PathBuf::from),
+        allow_gap: parsed.allow_gap,
+    };
+
+    let result = (|| -> Result<daily::DailySummary> {
+        let mut conn = open_migrated(&path, now)?;
+        daily::run_daily(&mut conn, &opts, now, out)
+    })();
+
+    match result {
+        Ok(_) => {
+            let _ = writeln!(out, "done");
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `run-daily` の引数。
+struct RunDailyArgs {
+    db: Option<String>,
+    hubspot: Option<String>,
+    zoom: Option<String>,
+    work_dir: Option<String>,
+    org_dir: Option<String>,
+    org_provisional: bool,
+    holidays: Option<String>,
+    stages: Option<String>,
+    allow_gap: bool,
+}
+
+/// `--db PATH [--hubspot DIR] [--zoom DIR] --work-dir DIR [--org-dir DIR] [--org-provisional]
+/// [--holidays FILE] [--stages FILE] [--allow-gap]` を読む。
+///
+/// 値が無いオプション・同じオプションが 2 回・知らないオプション・位置引数があるときは `None`。
+/// `--work-dir` の不足・`--org-dir` と `--org-provisional` の両方・`--hubspot` と `--zoom` の
+/// どちらも無しは、読んだあとの検査（終了コード 2）。
+fn parse_run_daily_args(args: &[String]) -> Option<RunDailyArgs> {
+    let mut parsed = RunDailyArgs {
+        db: None,
+        hubspot: None,
+        zoom: None,
+        work_dir: None,
+        org_dir: None,
+        org_provisional: false,
+        holidays: None,
+        stages: None,
+        allow_gap: false,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let name = args[i].as_str();
+        // 値を取らないオプション。
+        if name == "--org-provisional" {
+            if parsed.org_provisional {
+                return None;
+            }
+            parsed.org_provisional = true;
+            i += 1;
+            continue;
+        }
+        if name == "--allow-gap" {
+            if parsed.allow_gap {
+                return None;
+            }
+            parsed.allow_gap = true;
+            i += 1;
+            continue;
+        }
+        let value = args.get(i + 1)?.clone();
+        let slot = match name {
+            "--db" => &mut parsed.db,
+            "--hubspot" => &mut parsed.hubspot,
+            "--zoom" => &mut parsed.zoom,
+            "--work-dir" => &mut parsed.work_dir,
+            "--org-dir" => &mut parsed.org_dir,
+            "--holidays" => &mut parsed.holidays,
+            "--stages" => &mut parsed.stages,
+            _ => return None,
+        };
+        if slot.is_some() {
+            return None;
+        }
+        *slot = Some(value);
+        i += 2;
+    }
+    Some(parsed)
 }
 
 /// 読み取り専用で開き、`f` を実行する。失敗したら、設定の不備を調べる（`run_query` と同じ）。
