@@ -10,6 +10,7 @@ pub mod check;
 pub mod cli;
 pub mod consumption;
 pub mod cs;
+pub mod cs_export;
 pub mod cs_meetings;
 pub mod cs_steps;
 pub mod daily;
@@ -91,6 +92,8 @@ mod tests_rl29;
 mod tests_rl30;
 #[cfg(test)]
 mod tests_rl31;
+#[cfg(test)]
+mod tests_rl33;
 #[cfg(test)]
 mod tests_rl34;
 #[cfg(test)]

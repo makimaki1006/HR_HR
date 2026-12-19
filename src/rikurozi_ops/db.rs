@@ -92,6 +92,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("migrations/0023_quality_breakdown.sql"),
     ),
     (
+        "0024_cs_export",
+        include_str!("migrations/0024_cs_export.sql"),
+    ),
+    (
         "0025_pace_alerts_benchmarks",
         include_str!("migrations/0025_pace_alerts_benchmarks.sql"),
     ),
