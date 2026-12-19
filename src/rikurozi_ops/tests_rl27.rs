@@ -29,6 +29,8 @@ const DEALS_HEADER: &str = "kind,deal_id,hubspot_deal_id,pipeline,stage,stage_en
 const SUMMARY_HEADER: &str = "scope_type,scope_id,meeting_overdue,meeting_date_missing";
 
 /// 設定のキー。
+const KEY_MEETING_GRACE_DAYS: &str = "stale.meeting_grace_days";
+const KEY_NO_DATE_DAYS: &str = "stale.no_date_days";
 const KEY_RECENT_DAYS: &str = "stale.recent_days";
 
 // ---------------------------------------------------------------------
@@ -350,6 +352,50 @@ fn 設定の組み合わせが不正なら_何も書かない() {
     assert!(stdout.is_empty(), "{stdout}");
     assert!(stderr.contains(expected), "{stderr}");
     assert!(!out_cli.exists(), "設定の組み合わせが不正なのに書いた");
+}
+
+/// 3-2. `stale.meeting_grace_days` が `stale.no_date_days` より大きい組み合わせ（`grace` 30・`no_date` 14）では、
+///      `stale.recent_days` が `stale.no_date_days` より大きくても `stale.meeting_grace_days` 以下ならエラー。
+///      `meeting_overdue` の候補が必ず 0 件になる組み合わせを黙って通さない（`grace` 側の条件が効くことを確かめる）。
+#[test]
+fn grace_days_が大きい組み合わせでも_組み合わせの検査が効く() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = stale_db(&dir);
+    let expected = "設定 stale.recent_days は stale.meeting_grace_days と stale.no_date_days より大きくしてください";
+
+    set_setting(&path, KEY_MEETING_GRACE_DAYS, "30");
+    set_setting(&path, KEY_NO_DATE_DAYS, "14");
+
+    // `20`（no_date より大きいが grace より小さい）・`30`（grace と同じ）。どちらも `no_date` 側の条件では止まらない。
+    for value in ["20", "30"] {
+        set_setting(&path, KEY_RECENT_DAYS, value);
+        let conn = db::open(&path).unwrap();
+        let out = dir.path().join(format!("out-grace-{value}"));
+        let error = stale_export::export_stale(&conn, AS_OF, &out)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, expected);
+        assert!(
+            !out.exists(),
+            "設定の組み合わせが不正なのに書いた（{value}）"
+        );
+    }
+
+    // `31`（grace より 1 日大きい）ならエラーにならず書き出せる。候補の条件は
+    // `meeting_overdue` が 30 日より大きく 31 日以下、`meeting_date_missing` が 14 日より大きく 31 日以下で、
+    // A〜G にその日数の取引は無いので、候補は 0 件（見出しだけのファイル）。
+    set_setting(&path, KEY_RECENT_DAYS, "31");
+    let out = dir.path().join("out-grace-31");
+    let summary = export(&path, &out);
+    assert_eq!(summary.deals, 0);
+    assert_eq!(
+        read_csv(&out.join("stale_deals.csv")),
+        vec![DEALS_HEADER.to_string()]
+    );
+    assert_eq!(
+        read_csv(&out.join("stale_summary.csv")),
+        vec![SUMMARY_HEADER.to_string()]
+    );
 }
 
 // ---------------------------------------------------------------------
