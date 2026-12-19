@@ -470,13 +470,13 @@ fn batches_csv_の行は数が月の中で変わりうる回だけ() {
     assert_eq!(
         read_csv(&out.join("batches.csv")),
         vec![
-            "batch_id,distributed_on,closes_on,deals_total,deals_called,deals_contact_only,appointments,meetings_held,won"
+            "batch_id,distributed_on,closes_on,deals_total,deals_called,deals_contact_only,appointments,meetings_held,won,member_id,list_key"
                 .to_string(),
-            "2,2026-10-04,2026-11-01,1,0,0,0,0,0".to_string(),
-            "3,2026-06-01,,1,1,0,0,0,0".to_string(),
-            "5,2026-06-01,2027-02-02,1,0,0,0,0,0".to_string(),
-            "6,2027-01-01,2027-01-20,1,0,0,0,0,0".to_string(),
-            "7,2027-01-02,2027-01-20,1,0,0,0,0,0".to_string(),
+            "2,2026-10-04,2026-11-01,1,0,0,0,0,0,,rl17-filter".to_string(),
+            "3,2026-06-01,,1,1,0,0,0,0,,rl17-filter".to_string(),
+            "5,2026-06-01,2027-02-02,1,0,0,0,0,0,,rl17-filter".to_string(),
+            "6,2027-01-01,2027-01-20,1,0,0,0,0,0,,rl17-filter".to_string(),
+            "7,2027-01-02,2027-01-20,1,0,0,0,0,0,,rl17-filter".to_string(),
         ]
     );
 }
@@ -502,11 +502,11 @@ fn outcome_days_を変えると行の絞り込みが変わり_行が無ければ
     assert_eq!(
         read_csv(&out.join("batches.csv")),
         vec![
-            "batch_id,distributed_on,closes_on,deals_total,deals_called,deals_contact_only,appointments,meetings_held,won"
+            "batch_id,distributed_on,closes_on,deals_total,deals_called,deals_contact_only,appointments,meetings_held,won,member_id,list_key"
                 .to_string(),
-            "3,2026-06-01,,1,1,0,0,0,0".to_string(),
-            "5,2026-06-01,2027-02-02,1,0,0,0,0,0".to_string(),
-            "7,2027-01-02,2027-01-20,1,0,0,0,0,0".to_string(),
+            "3,2026-06-01,,1,1,0,0,0,0,,rl17-filter".to_string(),
+            "5,2026-06-01,2027-02-02,1,0,0,0,0,0,,rl17-filter".to_string(),
+            "7,2027-01-02,2027-01-20,1,0,0,0,0,0,,rl17-filter".to_string(),
         ]
     );
 
@@ -803,7 +803,7 @@ fn rl14_の回_3_の行は変わらない() {
     let lines = read_csv(&out.join("batches.csv"));
     assert_eq!(
         lines[0],
-        "batch_id,distributed_on,closes_on,deals_total,deals_called,deals_contact_only,appointments,meetings_held,won"
+        "batch_id,distributed_on,closes_on,deals_total,deals_called,deals_contact_only,appointments,meetings_held,won,member_id,list_key"
     );
     assert_eq!(batch_ids(&out), vec![1, 2, 3]);
 
@@ -847,6 +847,7 @@ fn rl14_の回_3_の行は変わらない() {
 
     // 回 3 の行は 9 列とも RL14 のテスト B の期待値のまま
     // （`deals_total,deals_called,deals_contact_only` が `2,2,1`。結果の 3 列は 0）。
+    // 後ろの 2 列（配った相手・リスト）は RL20 で足した列。
     let row = lines
         .iter()
         .skip(1)
@@ -855,7 +856,19 @@ fn rl14_の回_3_の行は変わらない() {
         .expect("回 3 の行が無い");
     assert_eq!(
         row,
-        vec!["3", "2027-02-01", "", "2", "2", "1", "0", "0", "0"]
+        vec![
+            "3",
+            "2027-02-01",
+            "",
+            "2",
+            "2",
+            "1",
+            "0",
+            "0",
+            "0",
+            "m-002",
+            "hubspot_import:サンプル取り込み_2027-01"
+        ]
     );
 }
 
