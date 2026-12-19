@@ -5,6 +5,7 @@
 
 pub mod batches;
 pub mod call_match;
+pub mod calls_check_export;
 pub mod check;
 pub mod cli;
 pub mod consumption;
@@ -62,6 +63,8 @@ mod tests_rl18;
 mod tests_rl19;
 #[cfg(test)]
 mod tests_rl20;
+#[cfg(test)]
+mod tests_rl22;
 #[cfg(test)]
 mod tests_rl24;
 #[cfg(test)]
