@@ -498,7 +498,7 @@ fn cli_の終了コード() {
     assert_eq!(code, 2, "{stderr}");
     assert!(stdout.is_empty(), "{stdout}");
 
-    // 知らない引数 → 2。
+    // `--out-dir` の値が無い → 2（引数を読む段階で止まる）。
     let (code, _, stderr) = run_cli(
         &[
             "export-stale",
@@ -511,6 +511,26 @@ fn cli_の終了コード() {
         NOW,
     );
     assert_eq!(code, 2, "{stderr}");
+
+    // 知らない引数（`--foo x`）→ 2。
+    let out_unknown = dir.path().join("out-unknown");
+    let (code, stdout, stderr) = run_cli(
+        &[
+            "export-stale",
+            "--db",
+            db_path,
+            "--as-of",
+            AS_OF,
+            "--out-dir",
+            out_unknown.to_str().unwrap(),
+            "--foo",
+            "x",
+        ],
+        NOW,
+    );
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(!out_unknown.exists(), "知らない引数なのに書いた");
 
     // as_of の形が違う → 1（読んだあとの値の検査）。
     let out_bad = dir.path().join("out-bad");
@@ -689,4 +709,92 @@ fn as_of_の形と出力先の決まり() {
         "そのまま"
     );
     assert_eq!(fs::read_dir(&not_empty).unwrap().count(), 1);
+}
+
+/// 7. 日数の境目（`as_of` = 2027-01-31、設定は既定の 2・14）。
+///
+/// 仕様書の表には境目ちょうどの取引が無いため、1 日ずれた比較や日本時間への直し忘れでは
+/// 既存のテストは落ちない。ここで境目の両側を確かめる（既存の期待値は変えない）。
+///
+/// - 301: 商談予定日 2027-01-28（3 日）→ `meeting_overdue`（2 日では候補にならない側）。
+/// - 302: 商談予定日なし・入った日 2027-01-17（ちょうど 14 日）→ 候補でない。
+/// - 303: 商談予定日なし・入った日 2027-01-16（15 日）→ `meeting_date_missing`。
+/// - 304: 商談予定日なし・`entered_at` = 2027-01-16T15:30:00Z（日本時間 01-17、14 日）→ 候補でない。
+///   9 時間を足さないと 01-16（15 日）になり、候補になってしまう。
+#[test]
+fn 日数の境目と日本時間への直し() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ops.db");
+    {
+        let mut conn = db::open(&path).unwrap();
+        db::migrate(&mut conn, NOW).unwrap();
+        db::load_sample(&mut conn).unwrap();
+        add_deals(
+            &conn,
+            &[
+                DealSpec {
+                    deal_id: 301,
+                    hubspot_deal_id: "rl23-d-301",
+                    stage: APPOINTMENT_STAGE,
+                    entered_date: Some("2027-01-10"),
+                    meeting_date: Some("2027-01-28"),
+                    contract_type: None,
+                    owner: Some("m-002"),
+                },
+                DealSpec {
+                    deal_id: 302,
+                    hubspot_deal_id: "rl23-d-302",
+                    stage: APPOINTMENT_STAGE,
+                    entered_date: Some("2027-01-17"),
+                    meeting_date: None,
+                    contract_type: None,
+                    owner: Some("m-002"),
+                },
+                DealSpec {
+                    deal_id: 303,
+                    hubspot_deal_id: "rl23-d-303",
+                    stage: APPOINTMENT_STAGE,
+                    entered_date: Some("2027-01-16"),
+                    meeting_date: None,
+                    contract_type: None,
+                    owner: Some("m-002"),
+                },
+            ],
+        );
+
+        // 304: 入った時刻が UTC では 01-16 のまま、日本時間では 01-17 の 0 時 30 分。
+        conn.execute(
+            "INSERT INTO ops_deals
+               (deal_id, hubspot_deal_id, company_id, name, pipeline, stage, owner_member_id, created_at)
+             VALUES (304, 'rl23-d-304', NULL, '架空取引_rl23-d-304', ?1, ?2, 'm-002', '2027-01-04T00:00:00Z')",
+            params![APPOINTMENT_PIPELINE, APPOINTMENT_STAGE],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ops_deal_stage_history (deal_id, pipeline, stage, entered_at, entered_date)
+             VALUES (304, ?1, ?2, '2027-01-16T15:30:00Z', '2027-01-17')",
+            params![APPOINTMENT_PIPELINE, APPOINTMENT_STAGE],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ops_deal_roles (deal_id, role, member_id, external_owner_id, valid_from_at)
+             VALUES (304, 'owner', 'm-002', NULL, '2027-01-04T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let out = dir.path().join("out");
+    let summary = export(&path, &out);
+    assert_eq!(summary.deals, 2);
+    assert_eq!(
+        read_csv(&out.join("stale_deals.csv")),
+        vec![
+            DEALS_HEADER.to_string(),
+            "meeting_overdue,301,rl23-d-301,21724969,52035886,2027-01-10,2027-01-28,3,m-002,"
+                .to_string(),
+            "meeting_date_missing,303,rl23-d-303,21724969,52035886,2027-01-16,,15,m-002,"
+                .to_string(),
+        ]
+    );
 }
