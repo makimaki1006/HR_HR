@@ -30,7 +30,8 @@ use crate::{audit::AuditDb, crm::pending, AppState};
 const BASE_URL: &str = "https://api.minimax.io/v1";
 const DEFAULT_MODEL: &str = "MiniMax-M3";
 /// MiniMax-M3 は答える前に 1 万トークン以上考えることがある。上限が小さいと考えるだけで尽きて答えが空になる (12-15 実測)。
-const MAX_TOKENS: u32 = 40_000;
+/// 考えた分も含む上限。応募者ジャーニー診断の長い答え (ペルソナ6人分) が 4 万で切れた (12-17) ため 8 万にした。
+const MAX_TOKENS: u32 = 80_000;
 const CALL_TIMEOUT: Duration = Duration::from_secs(900);
 /// これを過ぎても返らない呼び出しは、同じ依頼をもう 1 本送って先に返った方を使う。
 const HEDGE_AFTER: Duration = Duration::from_secs(90);
@@ -72,6 +73,13 @@ pub(super) struct MiniMax {
 }
 
 impl MiniMax {
+    /// モデルだけを替える (応募者ジャーニー診断は MiniMax-M4 を使う。12-19 手元の比べ方で、
+    /// M3 は同じ依頼で3回とも韓国語・中国語が混じり、M4 は6回で簡体字1字だけだった)。
+    pub(super) fn with_model(mut self, model: &str) -> Self {
+        self.model = model.to_string();
+        self
+    }
+
     pub(super) fn from_env() -> Option<Self> {
         let key = std::env::var("MINIMAX_API_KEY").ok()?.trim().to_string();
         if key.is_empty() {
@@ -155,6 +163,12 @@ impl MiniMax {
                 .pointer("/choices/0/message/content")
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            if v.pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str)
+                == Some("length")
+            {
+                tracing::warn!(target: "jobgen_auto", "MiniMax の答えが長さの上限で切れた");
+            }
             let text = strip_think(content);
             if text.trim().is_empty() {
                 last = "答えが空".into();
@@ -313,6 +327,27 @@ async fn minimax_json(mm: &MiniMax, prompt: &str, schema: &Value) -> Result<Valu
         }
     }
     Err(last)
+}
+
+/// MiniMax に1回だけ答えさせ、読めた JSON (必要なキーがそろったもの) と答えの文をそのまま返す。
+/// 応募者ジャーニー診断で、崩れた答えを Gemini に直させるために使う (12-17)。
+pub(super) async fn minimax_draft(
+    mm: &MiniMax,
+    prompt: &str,
+    schema: &Value,
+) -> Result<(Option<Value>, String), String> {
+    let full = format!(
+        "{prompt}\n\n# 出力の形 (JSON Schema。キー名は 1 文字も変えない)\n{}\n説明やコードブロックは付けず、JSON だけを出力してください。",
+        serde_json::to_string(schema).unwrap_or_default()
+    );
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let text = mm.chat(&full, Think::High).await?;
+    let parsed = crate::crm::talk_review::judge::extract_json(&text)
+        .filter(|v| required.iter().all(|k| v.get(*k).is_some()));
+    Ok((parsed, text))
 }
 
 /// ②-2 市場分析とペルソナ (12-16 藤巻さん: 既存の求人票生成のように、ペルソナに合わせて打ち出しを変えるくらいは変えてよい)。
