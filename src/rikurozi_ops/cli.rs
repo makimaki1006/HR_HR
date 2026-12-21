@@ -2088,7 +2088,8 @@ fn export_quality_command(args: &[String], out: &mut dyn Write, err: &mut dyn Wr
 
 /// 予実の遅れの印と、メンバーが自分の数と比べる値を書き出す（RL35）。
 ///
-/// 出力は `rows=N behind=N no_target=N benchmarks=N`。
+/// 出力は `rows=N behind=N no_target=N benchmarks=N`。比べる値を出し、部署を部署分けの表から取るときは
+/// 末尾に ` not_in_table=N table_stale=N` を足す（RL38b。件数だけ）。
 /// 書き出しに失敗したときは終了コード 1（入力の本文は出さない）。
 /// 引数を読む段階で止まるもの（引数の不足・知らない引数）は 2（2026-12-19 RL18 の決まり）。
 fn export_pace_command(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
@@ -2121,8 +2122,15 @@ fn export_pace_command(args: &[String], out: &mut dyn Write, err: &mut dyn Write
         Ok(export) => {
             let _ = writeln!(
                 out,
-                "rows={} behind={} no_target={} benchmarks={}",
-                export.rows, export.behind, export.no_target, export.benchmarks
+                "rows={} behind={} no_target={} benchmarks={}{}",
+                export.rows,
+                export.behind,
+                export.no_target,
+                export.benchmarks,
+                export
+                    .departments_check
+                    .map(|check| check.to_suffix())
+                    .unwrap_or_default()
             );
             0
         }
@@ -2178,7 +2186,7 @@ fn export_stale_command(args: &[String], out: &mut dyn Write, err: &mut dyn Writ
 
 /// `export-cs [--db PATH] --as-of YYYY-MM-DD --out-dir DIR`: CS の流れを CSV に書き出す（RL33）。
 ///
-/// 出力は `engagements=N open_steps=N`。DB は読み取り専用で開く。引数を読む段階で止まるもの
+/// 出力は `engagements=N open_steps=N`。段の期限を出さないとき（RL38）は数えないので `open_steps=-`。DB は読み取り専用で開く。引数を読む段階で止まるもの
 /// （不足・知らない引数・位置引数）は終了コード 2、読んだあとの値の誤りとデータの誤りは 1（RL18 の決まり）。
 fn export_cs_command(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let usage_message =
@@ -2210,7 +2218,10 @@ fn export_cs_command(args: &[String], out: &mut dyn Write, err: &mut dyn Write) 
             let _ = writeln!(
                 out,
                 "engagements={} open_steps={}",
-                summary.engagements, summary.open_steps
+                summary.engagements,
+                summary
+                    .open_steps
+                    .map_or_else(|| "-".to_string(), |n| n.to_string())
             );
             0
         }

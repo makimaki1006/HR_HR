@@ -223,3 +223,18 @@ pub(crate) fn read_departments(conn: &Connection) -> Result<BTreeMap<String, Str
     }
     Ok(out)
 }
+
+/// 部署分けの表の人のうち、今の対応表（`ops_member_identities`）に 1 行も無い人の数（RL38b）。
+///
+/// 組織の対応表を入れ直して `member_id` が変わったときに、表が古い ID を指したまま残っていることに気づくため。
+pub(crate) fn count_stale(conn: &Connection) -> Result<usize> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM ops_benchmark_departments d \
+             WHERE NOT EXISTS (SELECT 1 FROM ops_member_identities i WHERE i.member_id = d.member_id)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| anyhow!("部署分けの表を読めません（{}）", sqlite_reason(&e)))?;
+    Ok(usize::try_from(count).unwrap_or(0))
+}
