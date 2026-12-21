@@ -357,11 +357,15 @@ pub fn run_daily(
     // 13. CS の MTG（RL36。CLI の `cs-meetings-sync` と同じ。記録のキーが使われていれば何もしないので、
     //     重ねて流しても行は増えない）。
     let meetings = cs_meetings::sync_meetings(conn).map_err(|e| step_error(STEP_CS_MEETINGS, e))?;
+    let duplicates =
+        cs_meetings::renewal_duplicates(conn).map_err(|e| step_error(STEP_CS_MEETINGS, e))?;
     log_line(
         log,
         &format!(
-            "step={STEP_CS_MEETINGS} created={} filled={}",
-            meetings.created, meetings.filled
+            "step={STEP_CS_MEETINGS} created={} filled={}{}",
+            meetings.created,
+            meetings.filled,
+            cs_meetings::duplicates_suffix(duplicates)
         ),
     );
     summary.meetings = Some(meetings);

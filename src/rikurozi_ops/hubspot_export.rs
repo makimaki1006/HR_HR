@@ -35,7 +35,7 @@ const DEAL_READ_PROPERTIES: [&str; 5] = [
 ];
 
 /// 取引の `properties` のうち、応答にキーがあるものだけを出す名前（RL03 と RL16 の許可リスト）。
-const DEAL_OUT_PROPERTIES: [&str; 15] = [
+const DEAL_OUT_PROPERTIES: [&str; 16] = [
     "contract_type",
     "number_of_sales",
     "shoudanzokusei",
@@ -53,6 +53,8 @@ const DEAL_OUT_PROPERTIES: [&str; 15] = [
     "mensetu",
     "naite",
     "syoudaku",
+    // 2026-12-21 RL42 で追加（契約満了日。HubSpot の型は date。値は文字列のまま持つ）。
+    "contract_expiration_date",
 ];
 
 /// 取引の `propertiesWithHistory` のうち、変換が読む名前。

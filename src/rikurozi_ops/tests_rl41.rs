@@ -28,15 +28,12 @@ const REGULAR_STAGES: [&str; 11] = [
     "1177549848",
 ];
 
-/// MTG として数えないステージ（求人出稿完了・継続MTG前_壁打ち済・ヨミ 4 段）。
-const NOT_MEETING_STAGES: [&str; 6] = [
-    "52016155",
-    "164378760",
-    "1216616080",
-    "1216616081",
-    "1216616082",
-    "1216616083",
-];
+/// MTG として数えないステージ（求人出稿完了・継続MTG前_壁打ち済・継続_定期実施前（早巻き））。
+/// ヨミ 4 段は RL42（0033）で継続 MTG のステージに入った。
+const NOT_MEETING_STAGES: [&str; 3] = ["52016155", "164378760", "1281184160"];
+
+/// ヨミ 4 段（RL42 で継続 MTG のステージに足した）。
+const YOMI_STAGES: [&str; 4] = ["1216616080", "1216616081", "1216616082", "1216616083"];
 
 // ---------------------------------------------------------------------
 // 道具
@@ -119,8 +116,8 @@ fn column(header: &str, line: &str, name: &str) -> String {
 // 1. 定期 MTG のステージの対応
 // ---------------------------------------------------------------------
 
-/// 1. 対応表: 初回MTG = 運用MTG実施済、定期MTG = 定期1〜11（回の番号なし）、継続MTG = 継続MTG。
-///    求人出稿完了・継続MTG前_壁打ち済・ヨミ 4 段は入っていない。
+/// 1. 対応表: 初回MTG = 運用MTG実施済、定期MTG = 定期1〜11（回の番号なし）、継続MTG = 継続MTG
+///    （RL42 でヨミ 4 段も継続 MTG）。求人出稿完了・継続MTG前_壁打ち済・早巻きは入っていない。
 #[test]
 fn 対応表は初回と定期1から11と継続の3つ() {
     let dir = tempfile::tempdir().unwrap();
@@ -144,6 +141,9 @@ fn 対応表は初回と定期1から11と継続の3つ() {
     for stage in REGULAR_STAGES {
         expected.push((stage.to_string(), "regular".to_string(), None));
     }
+    for stage in YOMI_STAGES {
+        expected.push((stage.to_string(), "renewal".to_string(), None));
+    }
     expected.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
     assert_eq!(rows, expected);
     for stage in NOT_MEETING_STAGES {
@@ -164,7 +164,7 @@ fn 定期3以降も定期mtgとして数え回で分けない() {
     add_stage(&conn, deal, "1177549848", "2027-11-17T05:00:00Z"); // 定期11
     add_stage(&conn, deal, "52016155", "2027-01-25T05:00:00Z"); // 求人出稿完了
     add_stage(&conn, deal, "164378760", "2027-12-01T05:00:00Z"); // 継続MTG前_壁打ち済
-    add_stage(&conn, deal, "1216616083", "2027-12-10T05:00:00Z"); // Bヨミ
+    add_stage(&conn, deal, "1281184160", "2027-12-10T05:00:00Z"); // 早巻き（ヨミは RL42 で継続 MTG）
 
     let first = cs_meetings::sync_meetings(&mut conn).unwrap();
     // rl06 の記録（初回 2 件・定期1 1 件）と、足した定期 3 件。
@@ -478,7 +478,7 @@ fn cs_の一覧に応募から採用の数が出る() {
     let rows = lines(&out.join("cs_engagements.csv"));
     let header = rows[0].clone();
     assert_eq!(header, cs_export::ENGAGEMENTS_BASIC_HEADER);
-    assert!(header.ends_with(",applications,interviews,offers,hires"));
+    assert!(header.contains(",applications,interviews,offers,hires"));
     let target = rows
         .iter()
         .find(|line| line.split(',').nth(1) == Some("r5-d-1"))

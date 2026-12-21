@@ -698,7 +698,8 @@ fn cs_suggest(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Wri
 
 /// `cs-meetings-sync [--db PATH]`: 納品管理のステージの記録から MTG を作る。
 ///
-/// 出力は `created=件数 filled=件数`。
+/// 出力は `created=件数 filled=件数`。同じ契約の回に継続 MTG が 2 件以上残った回があれば、
+/// 末尾に ` renewal_duplicates=回の数` を足す（RL42。0 のときは出さない）。
 fn cs_meetings_sync(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let Some((db_arg, positional)) = parse_args(args) else {
         return usage(err);
@@ -708,14 +709,22 @@ fn cs_meetings_sync(args: &[String], now: &str, out: &mut dyn Write, err: &mut d
     }
     let path = db_path(db_arg);
 
-    let result = (|| -> Result<cs_meetings::SyncMeetingsSummary> {
+    let result = (|| -> Result<(cs_meetings::SyncMeetingsSummary, usize)> {
         let mut conn = open_migrated(&path, now)?;
-        cs_meetings::sync_meetings(&mut conn)
+        let summary = cs_meetings::sync_meetings(&mut conn)?;
+        let duplicates = cs_meetings::renewal_duplicates(&conn)?;
+        Ok((summary, duplicates))
     })();
 
     match result {
-        Ok(summary) => {
-            let _ = writeln!(out, "created={} filled={}", summary.created, summary.filled);
+        Ok((summary, duplicates)) => {
+            let _ = writeln!(
+                out,
+                "created={} filled={}{}",
+                summary.created,
+                summary.filled,
+                cs_meetings::duplicates_suffix(duplicates)
+            );
             0
         }
         Err(e) => {

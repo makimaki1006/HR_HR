@@ -19,7 +19,7 @@ const NOW_RL06: &str = "2027-02-18T01:00:00Z";
 /// 見る日。
 const AS_OF: &str = "2027-01-20";
 
-const ENGAGEMENTS_HEADER: &str = "engagement_id,hubspot_deal_id,received_date,contract_start_date,contract_type,contract_round,support_pattern,member_id,assignment_state,first_assigned_date,days_to_first_assign,current_phase,next_step,next_due_date,steps_total,steps_done,steps_todo,steps_overdue,prep_ready,prep_total,kickoff_held_date,meetings_held,minutes_confirmed,minutes_unconfirmed,followups_open,followups_overdue,applications,interviews,offers,hires";
+const ENGAGEMENTS_HEADER: &str = "engagement_id,hubspot_deal_id,received_date,contract_start_date,contract_type,contract_round,support_pattern,member_id,assignment_state,first_assigned_date,days_to_first_assign,current_phase,next_step,next_due_date,steps_total,steps_done,steps_todo,steps_overdue,prep_ready,prep_total,kickoff_held_date,meetings_held,minutes_confirmed,minutes_unconfirmed,followups_open,followups_overdue,applications,interviews,offers,hires,contract_expiration_date";
 const STEPS_HEADER: &str = "engagement_id,hubspot_deal_id,member_id,step_key,step_label,phase,actor,scope_ref,due_date,overdue,days_overdue,source";
 
 // ---------------------------------------------------------------------
@@ -219,17 +219,17 @@ fn 一覧は案件1件1行で受注日の順() {
     // 次の段階はプラン（期限 01-16）。期限切れ 10（契約開始日の電話・メールを含む）。
     assert_eq!(
         rows[2],
-        "3,r5-d-1,2027-01-13,2027-01-18,CS-継続契約,repeat,,m-006,assigned,2027-01-13,0,handoff,引き継ぎの材料: プラン,2027-01-16,28,5,23,10,1,2,2027-01-20,1,0,1,1,1,,,,"
+        "3,r5-d-1,2027-01-13,2027-01-18,CS-継続契約,repeat,,m-006,assigned,2027-01-13,0,handoff,引き継ぎの材料: プラン,2027-01-16,28,5,23,10,1,2,2027-01-20,1,0,1,1,1,,,,,"
     );
     // r4-d-1: 担当なし → member_id は空、次は「担当を決める」。初回 MTG は 01-19 に実施。
     assert_eq!(
         rows[1],
-        "2,r4-d-1,2027-01-12,,FS-新規契約,first,,,unassigned,,,handoff,担当を決める,2027-01-14,28,1,27,11,0,0,2027-01-19,1,0,0,0,0,,,,"
+        "2,r4-d-1,2027-01-12,,FS-新規契約,first,,,unassigned,,,handoff,担当を決める,2027-01-14,28,1,27,11,0,0,2027-01-19,1,0,0,0,0,,,,,"
     );
     // r5-d-4: HubSpot に担当はいるが対応表に無い（unmapped）→ member_id は空。
     assert_eq!(
         rows[4],
-        "6,r5-d-4,2027-01-14,,,,,,unmapped,2027-01-14,0,handoff,引き継ぎの材料: 求人,2027-01-17,14,1,13,4,0,0,,0,0,0,0,0,,,,"
+        "6,r5-d-4,2027-01-14,,,,,,unmapped,2027-01-14,0,handoff,引き継ぎの材料: 求人,2027-01-17,14,1,13,4,0,0,,0,0,0,0,0,,,,,"
     );
 }
 

@@ -1506,7 +1506,7 @@ pub(crate) fn zoom_call_result(result: Option<&str>) -> &'static str {
 }
 
 /// 取引の項目のうち、`ops_deal_properties` に入れる名前。
-const DEAL_PROPERTIES: [&str; 15] = [
+const DEAL_PROPERTIES: [&str; 16] = [
     "contract_type",
     "number_of_sales",
     "shoudanzokusei",
@@ -1526,6 +1526,8 @@ const DEAL_PROPERTIES: [&str; 15] = [
     "mensetu",
     "naite",
     "syoudaku",
+    // 2026-12-21 RL42 で追加（契約満了日。HubSpot の型は date。値は文字列のまま持つ）。
+    "contract_expiration_date",
 ];
 
 /// 取引の項目の変更履歴のうち、`ops_deal_property_history` に入れる名前。
