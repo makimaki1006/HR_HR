@@ -46,7 +46,9 @@
 
 **対象のパイプライン**（ID は main のコードにあるもの）: `default`（リクロジ受注管理_アポ前）、`753186575`（bpo_リクロジ）、`21724969`（リクロジ受注管理_商談）、`62583420`（リクロジ_商談済リード）、`913508269`（新 商談実施済リード）、`21596025`（リクロジ_納品管理）、`22417753`（商談管理_計上）。そのうち **計上のパイプライン** は `22417753`。
 
-**取引で読む項目**（`properties`）: `pipeline`・`dealstage`・`createdate`・`hs_lastmodifieddate`・`hubspot_owner_id`・`contract_type`・`number_of_sales`・`shoudanzokusei`・`hs_object_source`・`hs_object_source_detail_1`・`aposyutokubi`・`bpo_appo_date`・`contract_start_date`・`scheduled_business_meeting_date`・`talk_apo_rank`・`apo_ai_grade`（この 2 つは 2026-12-19 RL34 で追加。アポのランクとアポの自動判定の区分）・`oubo`・`mensetu`・`naite`・`syoudaku`（この 4 つは 2026-12-21 RL41 で追加。CS の応募・面接・内定・採用の数、HubSpot の型は number）・`contract_expiration_date`（2026-12-21 RL42 で追加。契約満了日、HubSpot の型は date）。`dealname` は読まない。
+**取引で読む項目**（`properties`）: `pipeline`・`dealstage`・`createdate`・`hs_lastmodifieddate`・`hubspot_owner_id`・`contract_type`・`number_of_sales`・`shoudanzokusei`・`hs_object_source`・`hs_object_source_detail_1`・`aposyutokubi`・`bpo_appo_date`・`contract_start_date`・`scheduled_business_meeting_date`・`talk_apo_rank`・`apo_ai_grade`（この 2 つは 2026-12-19 RL34 で追加。アポのランクとアポの自動判定の区分）・`oubo`・`mensetu`・`naite`・`syoudaku`（この 4 つは 2026-12-21 RL41 で追加。CS の応募・面接・内定・採用の数、HubSpot の型は number）・`contract_expiration_date`（2026-12-21 RL42 で追加。契約満了日、HubSpot の型は date）・`teian`（2026-12-22 RL44 で追加。CS 提案内容メモ。変換で記入の有無だけにし、本文は DB に入れない）。`dealname` は読まない。
+
+**足せる項目**（RL44）: 見張りの項目（初回 MTG の予定日・同席など）が HubSpot にできたら、`manifest.json` に任意のキー `"extra_deal_properties":["<内部名>",…]`（英小文字・数字・`_`、20 個まで。上の項目と重ねない）を書き、その項目も `properties` で読む。キーが無ければ足さない。変換は `extra.<内部名>` として通す。見張りの設定に同じ内部名を入れて使う（[`tasks/RL44-watch-rules.md`](tasks/RL44-watch-rules.md) 3 章）。
 
 **取引で履歴を読む項目**（`propertiesWithHistory`）: `dealstage`・`pipeline`・`hubspot_owner_id`・`consultant`・`aposyutokusya`・`bpo_26`・`bpo_56`・`bpo_51`・`nitteigiri`・`shoudanzokusei`・`aposyutokubi`・`bpo_appo_date`・`oubo`・`mensetu`・`naite`・`syoudaku`（最後の 4 つは RL41 で追加）。HubSpot は 1 項目あたり新しい順に 20 件までしか返さない（応募〜採用の数も、20 件より前の変更と受け渡しを始める前の値は取れない）。そのまま出してよい（2 回目以降を続けて出せば、取り込みの側で積み上がる）。
 

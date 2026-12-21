@@ -1506,7 +1506,7 @@ pub(crate) fn zoom_call_result(result: Option<&str>) -> &'static str {
 }
 
 /// 取引の項目のうち、`ops_deal_properties` に入れる名前。
-const DEAL_PROPERTIES: [&str; 16] = [
+const DEAL_PROPERTIES: [&str; 17] = [
     "contract_type",
     "number_of_sales",
     "shoudanzokusei",
@@ -1528,6 +1528,8 @@ const DEAL_PROPERTIES: [&str; 16] = [
     "syoudaku",
     // 2026-12-21 RL42 で追加（契約満了日。HubSpot の型は date。値は文字列のまま持つ）。
     "contract_expiration_date",
+    // 2026-12-22 RL44 で追加（CS 提案内容メモ。変換が本文を外し、記入の有無 "1" だけを持つ）。
+    "teian",
 ];
 
 /// 取引の項目の変更履歴のうち、`ops_deal_property_history` に入れる名前。
@@ -2058,8 +2060,24 @@ fn deal_properties(
         }
         out.push((name.to_string(), text));
     }
+    // 受け渡しの側が足した項目（RL44）。`extra.<HubSpot の内部名>` の名前だけを、文字のまま持つ。
+    // 名前の順に並べる（取り込みの結果が JSON のキーの順で変わらないように）。
+    let mut extra: Vec<(&String, &Value)> = map
+        .iter()
+        .filter(|(name, _)| {
+            name.strip_prefix(EXTRA_PREFIX)
+                .is_some_and(super::hubspot_export::is_property_name)
+        })
+        .collect();
+    extra.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, item) in extra {
+        out.push((name.clone(), property_text(item)?));
+    }
     Ok(out)
 }
+
+/// 受け渡しの側が足した取引の項目の名前の頭（RL44。`hubspot_export::EXTRA_PREFIX` と同じ）。
+const EXTRA_PREFIX: &str = super::hubspot_export::EXTRA_PREFIX;
 
 /// `deal_history.stages`。
 fn stages(value: Option<&Value>) -> std::result::Result<Vec<StageRow>, Reject> {

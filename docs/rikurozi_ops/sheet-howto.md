@@ -52,6 +52,9 @@
 | `benchmarks` | `benchmarks.csv` | `export-pace`（RL35。メンバーに見せるのは 2026-12-20 オーナーの仮決定、§5 の項目 34。RL38 のあとは部署分けの表が入るまで見出しだけ、§5 の項目 37） | ○ | ○ | ○ |
 | `cs_engagements` | `cs_engagements.csv` | `export-cs`（RL33。RL38 のあとは 1 月は 13 列、§5 の項目 38） | ○ | ○（担当の CS の行） | ○（自分が担当の行） |
 | `cs_steps` | `cs_steps.csv` | `export-cs`（RL38 のあとは 1 月は書き出されない。タブを作らない） | ○ | ○（担当の CS の行） | ○（自分が担当の行） |
+| `watch_alerts`（見張り） | `watch_alerts.csv` | `export-watch`（RL44。`audience` の列で向け先を絞る。印は担当の人・ユニットのフォルダにも入る） | ○ | ○ | ○ |
+| `watch_summary`（見張りのまとめ） | `watch_summary.csv` | `export-watch`（見張りごとに 1 行。データ待ちは件数を空にする） | ○ | — | — |
+| `watch_feedback`（FB の記録） | `watch_feedback.csv` | `export-watch`（`feedback-import` で入れた記録。管理向けだけ） | ○ | — | — |
 
 - 「○」の列はどのディレクトリにそのファイルが置かれるか（RL21 の分け方）。RL22・RL23 がまだなら、そのタブは作らない。
 - 架電数の照合（`calls_check*`）は、まず管理向けだけに出す（2026-12-19 オーナー、仮。§5 の項目 26）。RL28 のあとは `all/` にだけ置かれる。RL28 が入るまでは、ユニット・メンバーのスプレッドシートに `calls_check*` のタブを作らない。
@@ -88,7 +91,7 @@
 
 毎日の取り込み（RL24 の `run-daily`、[`tasks/README.md`](tasks/README.md) の「毎日の流し方」）が終わったあと、その日を `as_of` にして書き出す。コマンドの全体は README にある。要点:
 
-1. 書き出しのコマンドは、それぞれ別の空のディレクトリに書く（例: `<作業>/<日>/export/summary`・`.../calls_check`・`.../stale`・`.../pace`・`.../cs`）。CS の流れ（`export-cs`、RL33）の分類と MTG は `run-daily` が入れる（RL36 のあと。前は先に `cs-classify` と `cs-meetings-sync` を手で流していた）。どれも同じ親（`<作業>/<日>/export`）の直下にする。
+1. 書き出しのコマンドは、それぞれ別の空のディレクトリに書く（例: `<作業>/<日>/export/summary`・`.../calls_check`・`.../stale`・`.../pace`・`.../cs`・`.../watch`）。CS の流れ（`export-cs`、RL33）の分類と MTG は `run-daily` が入れる（RL36 のあと。前は先に `cs-classify` と `cs-meetings-sync` を手で流していた）。どれも同じ親（`<作業>/<日>/export`）の直下にする。
 2. `export-views --in-dir <作業>/<日>/export --as-of <日> --out-dir <作業>/<日>/views` で、見る人ごとに分ける。
 3. `views/` の下だけを貼る。`export/` の元のファイルは貼らない（全員の行が入っている）。
 

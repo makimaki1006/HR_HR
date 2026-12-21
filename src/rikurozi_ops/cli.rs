@@ -83,6 +83,8 @@ const USAGE: &str = "\
   link-set [--db PATH] --segment N (--deal N | --internal) --member M  人が区切りの結び付けを決める
   export-links [--db PATH] --month YYYY-MM --out-dir DIR  録画と取引の結び付けの結果を CSV に書き出す（管理用）
   meetings-import [--db PATH] [--recordings DIR] [--invitations DIR]  録画と会議の案内の受け渡しを取り込む（結び付けは link-recordings）
+  export-watch [--db PATH] --as-of YYYY-MM-DD --out-dir DIR [--run-status FILE]  業務の決まりの見張り（R1〜R26 の 19 個）を CSV に書き出す
+  feedback-import [--db PATH] --file CSV [--allow-empty]  ユニット長の FB の記録（day,target_member_id,issue,next_action）を丸ごと入れ替える（0 件のファイルは --allow-empty のときだけ）
 --db を省略したときは環境変数 RIKUROZI_OPS_DB_PATH、無ければ data/rikurozi_ops/mock.db";
 
 /// サブコマンド以降（プログラム名を含まない）を受け取り、終了コードを返す。
@@ -139,6 +141,8 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "link-set" => link_set_command(&args[1..], now, out, err),
         "export-links" => export_links_command(&args[1..], out, err),
         "meetings-import" => meetings_import_command(&args[1..], now, out, err),
+        "export-watch" => export_watch_command(&args[1..], out, err),
+        "feedback-import" => feedback_import_command(&args[1..], now, out, err),
         _ => {
             // 入力されたサブコマンド名（入力の本文）は出さない。
             let _ = writeln!(err, "知らないサブコマンドです");
@@ -2242,6 +2246,98 @@ fn export_cs_command(args: &[String], out: &mut dyn Write, err: &mut dyn Write) 
                     .open_steps
                     .map_or_else(|| "-".to_string(), |n| n.to_string())
             );
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `export-watch [--db PATH] --as-of YYYY-MM-DD --out-dir DIR [--run-status FILE]`:
+/// 業務の決まりの見張りを CSV に書き出す（RL44）。
+fn export_watch_command(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let usage_message = "引数が違う・足りません（export-watch [--db PATH] --as-of YYYY-MM-DD --out-dir DIR [--run-status FILE]）";
+    let Some(parsed) = parse_named_args(args, &["--as-of", "--out-dir", "--run-status"]) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+    if !parsed.positional.is_empty() {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    }
+    let options = &parsed.options;
+    let (Some(as_of), Some(out_dir)) = (
+        option_value(options, "--as-of"),
+        option_value(options, "--out-dir"),
+    ) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+    let run_status = option_value(options, "--run-status").map(std::path::Path::new);
+
+    let path = db_path(parsed.db);
+    let result = read_only(&path, |conn| {
+        super::watch_export::export_watch(conn, as_of, run_status, std::path::Path::new(out_dir))
+    });
+
+    match result {
+        Ok(summary) => {
+            let _ = writeln!(
+                out,
+                "alerts={} rules_alert={} rules_data_pending={} feedback_rows={}",
+                summary.alerts,
+                summary.rules_alert,
+                summary.rules_data_pending,
+                summary.feedback_rows
+            );
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `feedback-import [--db PATH] --file CSV [--allow-empty]`: ユニット長の FB の記録を丸ごと入れ替える（RL44・R18）。
+///
+/// 出力は `rows=N`。相手がその日にどのユニットにも所属していない記録があれば ` no_unit=N` を足す。
+fn feedback_import_command(
+    args: &[String],
+    now: &str,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let flags = args.iter().filter(|a| *a == "--allow-empty").count();
+    if flags > 1 {
+        return usage(err);
+    }
+    let allow_empty = flags == 1;
+    let args: Vec<String> = args
+        .iter()
+        .filter(|a| *a != "--allow-empty")
+        .cloned()
+        .collect();
+    let Some(options) = parse_options(&args, &["--file"]) else {
+        return usage(err);
+    };
+    let path = db_path(options.db.clone());
+    let Some(file) = options.text("--file") else {
+        return usage(err);
+    };
+    let result = (|| -> Result<super::watch_export::FeedbackImport> {
+        let mut conn = open_migrated(&path, now)?;
+        super::watch_export::import_feedback(&mut conn, std::path::Path::new(file), allow_empty)
+    })();
+    match result {
+        Ok(summary) => {
+            if summary.no_unit > 0 {
+                let _ = writeln!(out, "rows={} no_unit={}", summary.rows, summary.no_unit);
+            } else {
+                let _ = writeln!(out, "rows={}", summary.rows);
+            }
             0
         }
         Err(e) => {
