@@ -350,7 +350,7 @@ fn 前からある継続mtgを早いヨミの記録に付け替える() {
 }
 
 /// 8. 前の数え方で同じ回に 2 件作った継続 MTG は、参照の無い方を消して 1 件にする。
-///    議事などから参照されている行は消さない。
+///    議事などから参照されている行を残し、回のいちばん早い記録に付け替える（同じ `cs_meeting_id`）。
 #[test]
 fn 同じ回の余分な継続mtgを消す() {
     let dir = tempfile::tempdir().unwrap();
@@ -401,8 +401,204 @@ fn 同じ回の余分な継続mtgを消す() {
     assert_eq!(cs_meetings::sync_meetings(&mut conn).unwrap(), no_change());
     assert_eq!(held_dates(&renewals_of(&conn, deal_a)), ["2027-08-05"]);
     assert_eq!(
-        held_dates(&renewals_of(&conn, deal_b)),
-        ["2027-08-05", "2027-08-25"]
+        renewals_of(&conn, deal_b),
+        vec![(
+            referenced,
+            "hubspot".to_string(),
+            Some("2027-08-05".to_string())
+        )]
+    );
+    assert_eq!(cs_meetings::renewal_duplicates(&conn).unwrap(), 0);
+}
+
+/// 前の数え方の形: 同じ回の 1 件目の継続MTG から作った行と、2 件目の継続MTG で埋まった人の予定の行。
+/// 人の予定の行の `cs_meeting_id` を返す。
+fn old_hubspot_and_manual(conn: &mut Connection, deal: i64, hubspot_id: &str) -> (i64, i64) {
+    let engagement_id = engagement_of(conn, deal);
+    add_stage(conn, deal, RENEWAL_MTG, "2027-08-05T05:00:00Z");
+    add_stage(conn, deal, RENEWAL_MTG, "2027-08-25T05:00:00Z");
+    conn.execute(
+        "INSERT INTO ops_cs_meetings
+           (engagement_id, kind, seq, scheduled_at, held_at, held_date,
+            source, source_key, held_source_key)
+         VALUES (?1, 'renewal', NULL, NULL, '2027-08-05T05:00:00Z', '2027-08-05',
+                 'hubspot', ?2, NULL)",
+        params![
+            engagement_id,
+            format!("stage:{hubspot_id}:{RENEWAL_MTG}:2027-08-05T05:00:00Z")
+        ],
+    )
+    .unwrap();
+    let hubspot_row = conn.last_insert_rowid();
+    let manual_row = cs_meetings::add_meeting(
+        conn,
+        engagement_id,
+        "renewal",
+        None,
+        "2027-08-24T04:00:00Z",
+        "manual:rl42-old",
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE ops_cs_meetings
+            SET held_at = '2027-08-25T05:00:00Z', held_date = '2027-08-25', held_source_key = ?2
+          WHERE cs_meeting_id = ?1",
+        params![
+            manual_row,
+            format!("stage:{hubspot_id}:{RENEWAL_MTG}:2027-08-25T05:00:00Z")
+        ],
+    )
+    .unwrap();
+    (hubspot_row, manual_row)
+}
+
+/// 9. 前の数え方で同じ回に hubspot の行と人の予定の行が残っていれば、人の予定の行を残して 1 件にする
+///    （参照の無い hubspot の行を消し、人の予定の行を回のいちばん早い記録に付け替える）。
+#[test]
+fn 同じ回の_hubspot_の行と人の予定の行は人の予定の行を残す() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = engaged_db(&dir);
+    let mut conn = db::open(&path).unwrap();
+    let deal = deal_id_of(&conn, "r5-d-1");
+    let (_, manual_row) = old_hubspot_and_manual(&mut conn, deal, "r5-d-1");
+
+    cs_meetings::sync_meetings(&mut conn).unwrap();
+    assert_eq!(cs_meetings::sync_meetings(&mut conn).unwrap(), no_change());
+    assert_eq!(
+        renewals_of(&conn, deal),
+        vec![(
+            manual_row,
+            "manual".to_string(),
+            Some("2027-08-05".to_string())
+        )]
+    );
+    let held_source_key: String = conn
+        .query_row(
+            "SELECT held_source_key FROM ops_cs_meetings WHERE cs_meeting_id = ?1",
+            params![manual_row],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        held_source_key.ends_with(":52016157:2027-08-05T05:00:00Z"),
+        "{held_source_key}"
+    );
+    assert_eq!(cs_meetings::renewal_duplicates(&conn).unwrap(), 0);
+}
+
+/// 10. 同じ形でも hubspot の行に議事があれば消さない。2 件のまま残り、残った回の数が出る。
+#[test]
+fn 参照のある行は消さず残った回を数える() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = engaged_db(&dir);
+    let mut conn = db::open(&path).unwrap();
+    let deal = deal_id_of(&conn, "r5-d-1");
+    let (hubspot_row, manual_row) = old_hubspot_and_manual(&mut conn, deal, "r5-d-1");
+    cs_meetings::save_minutes_draft(
+        &mut conn,
+        hubspot_row,
+        "架空の要約",
+        "架空の決定",
+        "架空のリスク",
+        "auto:v1",
+        NOW_MARK,
+    )
+    .unwrap();
+
+    cs_meetings::sync_meetings(&mut conn).unwrap();
+    assert_eq!(cs_meetings::sync_meetings(&mut conn).unwrap(), no_change());
+    let ids: Vec<i64> = renewals_of(&conn, deal).iter().map(|row| row.0).collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&hubspot_row) && ids.contains(&manual_row));
+    assert_eq!(cs_meetings::renewal_duplicates(&conn).unwrap(), 1);
+    assert_eq!(cs_meetings::duplicates_suffix(1), " renewal_duplicates=1");
+    assert_eq!(cs_meetings::duplicates_suffix(0), "");
+}
+
+/// 11. ヨミ → 定期 → ヨミと動いても（間に継続済が無ければ）同じ回の継続 MTG は 1 件。定期 MTG は別に作る。
+#[test]
+fn ヨミから定期に戻ってまたヨミでも1件() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = engaged_db(&dir);
+    let mut conn = db::open(&path).unwrap();
+    let deal = deal_id_of(&conn, "r5-d-1");
+    add_stage(&conn, deal, T_YOMI, "2027-09-01T05:00:00Z");
+    add_stage(&conn, deal, "52016156", "2027-09-15T05:00:00Z"); // 定期1
+    add_stage(&conn, deal, D_YOMI, "2027-10-01T05:00:00Z");
+
+    cs_meetings::sync_meetings(&mut conn).unwrap();
+    assert_eq!(cs_meetings::sync_meetings(&mut conn).unwrap(), no_change());
+    assert_eq!(held_dates(&renewals_of(&conn, deal)), ["2027-09-01"]);
+    let regular: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM ops_cs_meetings m
+               JOIN ops_cs_engagements e ON e.engagement_id = m.engagement_id
+              WHERE e.deal_id = ?1 AND m.kind = 'regular' AND m.held_date = '2027-09-15'",
+            params![deal],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(regular, 1);
+}
+
+/// 12. 人が実施を付けた継続 MTG の行は、早いヨミの記録に付け替えても人の実施の日のまま
+///     （`held_source_key` だけ変わる。新しい行は作らない）。
+#[test]
+fn 人が実施を付けた行の付け替えは実施の日を変えない() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = engaged_db(&dir);
+    let mut conn = db::open(&path).unwrap();
+    let deal = deal_id_of(&conn, "r5-d-1");
+    let engagement_id = engagement_of(&conn, deal);
+    let planned = cs_meetings::add_meeting(
+        &mut conn,
+        engagement_id,
+        "renewal",
+        None,
+        "2027-08-19T04:00:00Z",
+        "manual:rl42-mark",
+    )
+    .unwrap();
+    cs_meetings::mark_meeting_held(
+        &mut conn,
+        planned,
+        "2027-08-21T04:00:00Z",
+        "m-001",
+        NOW_MARK,
+    )
+    .unwrap();
+    add_stage(&conn, deal, RENEWAL_MTG, "2027-08-20T05:00:00Z");
+    cs_meetings::sync_meetings(&mut conn).unwrap();
+
+    add_stage(&conn, deal, T_YOMI, "2027-08-01T05:00:00Z");
+    let summary = cs_meetings::sync_meetings(&mut conn).unwrap();
+    assert_eq!(
+        summary,
+        cs_meetings::SyncMeetingsSummary {
+            created: 0,
+            filled: 1
+        }
+    );
+    assert_eq!(cs_meetings::sync_meetings(&mut conn).unwrap(), no_change());
+    assert_eq!(
+        renewals_of(&conn, deal),
+        vec![(
+            planned,
+            "manual".to_string(),
+            Some("2027-08-21".to_string())
+        )]
+    );
+    let (held_at, held_source_key): (String, String) = conn
+        .query_row(
+            "SELECT held_at, held_source_key FROM ops_cs_meetings WHERE cs_meeting_id = ?1",
+            params![planned],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(held_at, "2027-08-21T04:00:00Z");
+    assert!(
+        held_source_key.ends_with(":1216616080:2027-08-01T05:00:00Z"),
+        "{held_source_key}"
     );
 }
 
@@ -410,7 +606,7 @@ fn 同じ回の余分な継続mtgを消す() {
 // 4. 契約満了日
 // ---------------------------------------------------------------------
 
-/// 9. 書き出す文字: `YYYY-MM-DD` の正しい日付（時刻付きは先頭の日付）だけ。ほかは空。
+/// 13. 書き出す文字: `YYYY-MM-DD` の正しい日付（時刻付きは先頭の日付）だけ。ほかは空。
 #[test]
 fn 契約満了日の書き出す文字() {
     assert_eq!(cs_export::expiration_date(Some("2027-12-31")), "2027-12-31");
@@ -425,7 +621,7 @@ fn 契約満了日の書き出す文字() {
     assert_eq!(cs_export::expiration_date(None), "");
 }
 
-/// 10. 受け渡しの取引の契約満了日が、変換と取り込みを通って `ops_deal_properties` に入る（空は null）。
+/// 14. 受け渡しの取引の契約満了日が、変換と取り込みを通って `ops_deal_properties` に入る（空は null）。
 #[test]
 fn 契約満了日が取り込まれる() {
     let dir = tempfile::tempdir().unwrap();
@@ -484,7 +680,7 @@ fn 契約満了日が取り込まれる() {
     assert_eq!(value_of(&second_id), Some(None));
 }
 
-/// 11. `cs_engagements.csv` の末尾の列に契約満了日が出る（無い取引は空）。
+/// 15. `cs_engagements.csv` の末尾の列に契約満了日が出る（無い取引は空）。
 #[test]
 fn cs_の一覧に契約満了日が出る() {
     let dir = tempfile::tempdir().unwrap();
