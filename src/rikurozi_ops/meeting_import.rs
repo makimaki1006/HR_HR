@@ -59,7 +59,8 @@ pub struct ImportSummary {
     pub invitations: i64,
     /// 取引が DB に無くて入れなかった案内の行。
     pub invitations_missing_deal: i64,
-    /// 時刻が読めず、日本時間の 0 時にした案内の回（メールから作ったもの）。
+    /// 時刻が読めず、日本時間の 0 時にした案内の回（メールから作ったもの）。案内の行を入れた取引の回だけ数える
+    /// （DB に無い取引・会議 ID の無い取引の回は数えない。RL40b）。
     pub occurrences_without_time: i64,
     /// 書いた取引名（結び付けの判定にだけ使う。取引が DB に無いものは数えない）。
     pub deal_names: i64,
@@ -171,8 +172,9 @@ pub struct InvitationsHandoff {
     pub rows: Vec<InvitationRow>,
     /// (HubSpot の取引 ID, 取引名)。🔒 結び付けの判定にだけ使う。
     pub deal_names: Vec<(String, String)>,
-    /// 時刻が読めず 0 時にした回の数。
-    pub occurrences_without_time: i64,
+    /// (HubSpot の取引 ID, 時刻が読めず 0 時にした回の数)。案内の行ができる取引（`rooms` がある取引）だけ。
+    /// 取り込みでは、DB にある取引の分だけを `occurrences_without_time` に足す（RL40b）。
+    pub without_time_by_deal: Vec<(String, i64)>,
 }
 
 fn read_recordings_handoff(dir: &Path) -> Result<RecordingsHandoff> {
@@ -244,7 +246,7 @@ pub fn read_invitations_handoff(dir: &Path) -> Result<InvitationsHandoff> {
     check_count(&manifest, "meetings", meeting_count)?;
 
     let mut rows = Vec::new();
-    let mut occurrences_without_time = 0i64;
+    let mut without_time_by_deal = Vec::new();
     let deal_names = deals
         .values()
         .filter_map(|deal| {
@@ -256,7 +258,9 @@ pub fn read_invitations_handoff(dir: &Path) -> Result<InvitationsHandoff> {
     for deal in deals.values() {
         let (deal_rows, without_time) = email_invitations(deal);
         rows.extend(deal_rows);
-        occurrences_without_time += without_time;
+        if without_time > 0 {
+            without_time_by_deal.push((deal.deal_id.clone(), without_time));
+        }
     }
     for meeting in meetings.values() {
         rows.extend(meeting_invitations(meeting));
@@ -265,7 +269,7 @@ pub fn read_invitations_handoff(dir: &Path) -> Result<InvitationsHandoff> {
         manifest,
         rows,
         deal_names,
-        occurrences_without_time,
+        without_time_by_deal,
     })
 }
 
@@ -512,12 +516,16 @@ pub fn parse_deal(value: &Value) -> std::result::Result<DealIn, String> {
 ///   いちばん新しい時刻の記録。今の値ならいちばん新しい時刻の記録）。読めなければ日本時間の 0 時（数を返す）。
 /// - 回の新しさ（`source_updated_at`）＝ その日付が入った時刻。
 ///
+/// - 履歴の時刻が同じ記録どうしは、値の順に並べる（受け渡しのファイルの順で結果が変わらないように。RL40b）。
+///
 /// 戻り値は (日付, 予定の時刻 UTC, 時刻を読めたか, 日付が入った時刻)。日付の順。
 pub fn occurrences(deal: &DealIn) -> Vec<(String, String, bool, String)> {
+    let by_time_then_value =
+        |a: &(String, String), b: &(String, String)| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0));
     let mut schedule = deal.schedule.clone();
-    schedule.sort_by(|a, b| a.1.cmp(&b.1));
+    schedule.sort_by(by_time_then_value);
     let mut jikan = deal.jikan.clone();
-    jikan.sort_by(|a, b| a.1.cmp(&b.1));
+    jikan.sort_by(by_time_then_value);
     let mut by_date: BTreeMap<String, (String, bool, String)> = BTreeMap::new();
     for (index, (value, at)) in schedule.iter().enumerate() {
         if value.is_empty() {
@@ -549,7 +557,11 @@ pub fn occurrences(deal: &DealIn) -> Vec<(String, String, bool, String)> {
 }
 
 /// メールから作る案内の行（会議 ID × 回）と、時刻を読めなかった回の数。
+/// 会議 ID が無い（`rooms` が空の）取引は行ができないので、回の数も 0。
 pub fn email_invitations(deal: &DealIn) -> (Vec<InvitationRow>, i64) {
+    if deal.rooms.is_empty() {
+        return (Vec::new(), 0);
+    }
     let occurrences = occurrences(deal);
     let without_time = occurrences.iter().filter(|(_, _, timed, _)| !timed).count() as i64;
     let recipients = if deal.recipients.is_empty() {
@@ -908,7 +920,6 @@ fn write_invitations(
     summary: &mut ImportSummary,
 ) -> Result<()> {
     let err = |e: rusqlite::Error| anyhow!("案内を書けません（{}）", sqlite_reason(&e));
-    summary.occurrences_without_time += handoff.occurrences_without_time;
     for row in &handoff.rows {
         let deal_id: Option<i64> = tx
             .query_row(
@@ -967,6 +978,20 @@ fn write_invitations(
         )
         .map_err(err)?;
         summary.deal_names += 1;
+    }
+    // 時刻が読めず 0 時にした回は、案内の行を入れた取引（DB にある取引）の分だけ数える。
+    for (hubspot_deal_id, without_time) in &handoff.without_time_by_deal {
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT deal_id FROM ops_deals WHERE hubspot_deal_id = ?1",
+                params![hubspot_deal_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(err)?;
+        if exists.is_some() {
+            summary.occurrences_without_time += without_time;
+        }
     }
     Ok(())
 }

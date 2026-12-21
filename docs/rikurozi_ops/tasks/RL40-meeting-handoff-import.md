@@ -79,6 +79,9 @@ RL07 の結び付けは表（`ops_meeting_recordings`・`ops_meeting_participant
     - 回 ＝ 商談日の履歴の値（空でないもの）ごと。同じ日付が何度も出たら後の記録。`occurrence_key` = `hubspot_email:<取引>:<日付>`、`source_key` = `<取引>:<会議 ID>:<日付>`。
     - 回の時刻 ＝ その日付が有効だった間の最後の `jikan`（次の日付に変わった時点より **前** に入ったいちばん新しい記録。今の日付ならいちばん新しい記録）。`#577` の `parse_jikan` で読む。読めなければ日本時間の 0 時にする（`occurrences_without_time` に数える。0 時の予定は録画とほぼ重ならないので「予定が合う」にはならないが、同じ日の宛名の手がかりは使える）。
     - `scheduled_date` = 日付、`scheduled_at` = 日付と時刻（日本時間）の UTC、`recipient_names` = 宛名を `、` でつないだもの（無ければ NULL）、`sent_at` = 会議 ID を含む最後のメールの時刻、`source_updated_at` = その日付が入った時刻。
+    - `occurrences_without_time` は、案内の行を入れた取引の回だけ数える（DB に無い取引・会議 ID の無い取引の回は数えない。RL40b、PR #664 のレビュー）。
+    - 履歴の時刻（`at`）が同じ記録どうしは、値の順に並べてから決める（受け渡しのファイルの順で結果が変わらないように。RL40b）。
+    - 限界: 担当者が時刻を先に、日付を後に、別々の保存で変えると、新しい時刻が前の回の時刻として使われる（日付が変わった時点より前に入った時刻を、前の回のものとみなすため）。同じ保存で両方を変えたときは正しく分かれる。
     - 履歴から回を作る理由: #577 は毎日流すので今の値だけで足りるが、この基盤は 9/1 からまとめて取り込む。今の値だけだと、日程を変える前の回の録画に付けられない。
   - HubSpot の会議（`source = hubspot_meeting`）: 取引ごとに 1 行。`occurrence_key` = `hubspot_meeting:<会議の ID>`、`scheduled_at` = 会議の開始、`source_updated_at` = 会議の最終更新。
   - 前の受け渡しにあって今回無い案内は消さない（足していくだけ）。
@@ -136,6 +139,7 @@ RL07 の結び付けは表（`ops_meeting_recordings`・`ops_meeting_participant
 - 同じ受け渡しを 2 回: `skipped=zoom_meeting,hubspot_invitation`、表の中身は同じ。期間と `fetched_at` が同じで中身だけ違う: エラーで何も変わらない。
 - 入れ直し: 次の受け渡しで録画 c が `fetched`、録画 a が `not_fetched`（件名・分が変わる）→ `recordings_updated` 2・`participants` 2、録画・区切りは 6 のまま、a の参加者 2 人は残る。人が決めた c の結び付けは `link_segments` のあとも manual のまま。
 - 誤りで何も書かない: `manifest.json` が無い・`counts` が合わない・`kind` が違う・時刻の形が違う（「recordings-0002.json の 3 件目: start_time の形が違います」）・`not_fetched` なのに参加者がある。エラーの文に件名・名前・会議 ID が出ない。
+- 時刻が読めない回の数（RL40b）: DB に無い取引・会議 ID の無い取引の時刻なしの回を足した受け渡しでも `occurrences_without_time` は 1。履歴の時刻が同じ記録は、ファイルの順を逆にしても同じ回と時刻になる。会議 ID の無い取引は行も回の数も 0。
 - 純粋な計算: 回と時刻の決め方（日付を戻した・同じ時刻に変わった記録は次の値のもの・「9時」「13：30」を読む）、時刻が読めない回は 0 時、時刻を UTC の秒にそろえる。
 - CLI: 取り込み → `link-recordings` の出力 `linked=4 pending=1 internal_only=1`。2 回目は ` skipped=zoom_meeting`。引数の誤りは 2、受け渡しの誤りは 1。
 

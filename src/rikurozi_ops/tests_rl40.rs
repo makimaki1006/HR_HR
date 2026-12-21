@@ -726,6 +726,66 @@ fn occurrences_without_readable_time_use_midnight() {
 }
 
 #[test]
+fn deal_without_rooms_makes_no_rows_and_counts_no_occurrence() {
+    let mut d = deal(&[("2027-01-08", "2027-01-04T00:00:00Z")], &[]);
+    d.rooms.clear();
+    let (rows, without_time) = meeting_import::email_invitations(&d);
+    assert_eq!((rows.len(), without_time), (0, 0));
+}
+
+#[test]
+fn same_time_history_does_not_depend_on_file_order() {
+    let schedule = [
+        ("2027-01-08", "2027-01-04T00:00:00Z"),
+        ("2027-01-12", "2027-01-04T00:00:00Z"),
+    ];
+    let jikan = [
+        ("10:00", "2027-01-03T00:00:00Z"),
+        ("11:00", "2027-01-03T00:00:00Z"),
+    ];
+    let mut reversed_schedule = schedule;
+    reversed_schedule.reverse();
+    let mut reversed_jikan = jikan;
+    reversed_jikan.reverse();
+    assert_eq!(
+        meeting_import::occurrences(&deal(&schedule, &jikan)),
+        meeting_import::occurrences(&deal(&reversed_schedule, &reversed_jikan))
+    );
+}
+
+/// 時刻が読めない回は、案内の行を入れた取引の分だけ数える（RL40b）。
+/// DB に無い取引と、会議 ID の無い取引の回は数えない。
+#[test]
+fn occurrences_without_time_count_only_written_deals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("hubspot_invitations");
+    copy_dir(&fixture("hubspot_invitations"), &dir);
+    let invitations = json!({"deals": [
+        // DB にある・会議 ID あり・時刻なし → 数える（1 回）
+        {"deal_id": "sample-d-2", "rooms": [{"meeting_id": "91234567890", "last_email_at": null}],
+         "recipients": [], "schedule": [{"value": "2027-01-12", "at": "2027-01-06T00:00:00Z"}], "jikan": []},
+        // DB に無い取引・時刻なし → 数えない
+        {"deal_id": "sample-d-9", "rooms": [{"meeting_id": "91234567890", "last_email_at": null}],
+         "recipients": [], "schedule": [{"value": "2027-01-12", "at": "2027-01-07T00:00:00Z"}], "jikan": []},
+        // DB にある・会議 ID なし・時刻なし → 行ができないので数えない
+        {"deal_id": "sample-d-3", "rooms": [],
+         "recipients": [], "schedule": [{"value": "2027-01-13", "at": "2027-01-07T00:00:00Z"}], "jikan": []}
+    ]});
+    fs::write(dir.join("invitations-0001.json"), invitations.to_string()).unwrap();
+    let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    manifest["counts"]["deals"] = json!(3);
+    fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+
+    let mut conn = sample_conn();
+    let summary = meeting_import::import_meetings(&mut conn, None, Some(&dir), NOW).unwrap();
+    assert_eq!(summary.occurrences_without_time, 1);
+    // sample-d-2 の 1 行と HubSpot の会議の 1 行。sample-d-9 は DB に無い。
+    assert_eq!(summary.invitations, 2);
+    assert_eq!(summary.invitations_missing_deal, 1);
+}
+
+#[test]
 fn utc_seconds_normalizes() {
     assert_eq!(
         meeting_import::utc_seconds("2027-01-13T11:10:00.123+09:00").as_deref(),
