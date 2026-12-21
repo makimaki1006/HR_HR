@@ -27,6 +27,7 @@ const YOMI_B: (&str, &str) = ("21724969", "52035890");
 const YOMI_A: (&str, &str) = ("21724969", "52035891");
 const WON: (&str, &str) = ("21724969", "52017683");
 const LEAD: (&str, &str) = ("62583420", "rl39-lead");
+const NEW_LEAD: (&str, &str) = ("913508269", "rl39-new-lead");
 
 /// 取引（主キー, 作成時刻, 契約種別, ステージの記録 (pipeline, stage), 入った時刻）。
 type Deal = (
@@ -145,7 +146,7 @@ fn new_db(dir: &tempfile::TempDir) -> PathBuf {
     db::migrate(&mut conn, NOW).unwrap();
     db::load_sample(&mut conn).unwrap();
     add_calendar(&conn);
-    add_deals(&conn);
+    add_deals(&conn, &DEALS);
     path
 }
 
@@ -170,8 +171,8 @@ fn add_calendar(conn: &Connection) {
     }
 }
 
-fn add_deals(conn: &Connection) {
-    for (deal_id, created_at, contract_type, records) in DEALS {
+fn add_deals(conn: &Connection, deals: &[Deal]) {
+    for &(deal_id, created_at, contract_type, records) in deals {
         let (last_pipeline, last_stage) = records.last().unwrap().0;
         conn.execute(
             "INSERT INTO ops_deals
@@ -622,5 +623,145 @@ fn マイグレーションが設定の行を既定で入れる() {
                 row.get(0)
             });
         assert!(result.is_err(), "{view} が設定の行なしで読めた");
+    }
+}
+
+// ---------------------------------------------------------------------
+// 8. 境目（RL39b）: 日本時間の月・作成時の記録の 60 秒・商談済リードからの戻り
+// ---------------------------------------------------------------------
+
+/// 境目を確かめる取引。`new_db` の取引とは別に、このテストの DB にだけ足す。
+const EDGE_DEALS: [Deal; 6] = [
+    // 111: 2/28 16:00 UTC（日本時間 3/1 01:00）に商談実施 → 商談済リード → 3/10 にアポから入り直す。
+    // 日本時間の月なら 2 回とも 3 月なので 1 件。UTC の月で区切ると 2 月と 3 月の 2 件になる。
+    (
+        111,
+        "2027-02-01T01:00:00Z",
+        None,
+        &[
+            (APO, "2027-02-20T01:00:00Z"),
+            (MEETING, "2027-02-28T16:00:00Z"),
+            (LEAD, "2027-03-05T01:00:00Z"),
+            (APO, "2027-03-08T01:00:00Z"),
+            (MEETING, "2027-03-10T01:00:00Z"),
+        ],
+    ),
+    // 112〜114: 作成時刻の 59・60・61 秒後に商談実施で始まる。
+    (
+        112,
+        "2027-02-22T01:00:00Z",
+        None,
+        &[(MEETING, "2027-02-22T01:00:59Z")],
+    ),
+    (
+        113,
+        "2027-02-23T01:00:00Z",
+        None,
+        &[(MEETING, "2027-02-23T01:01:00Z")],
+    ),
+    (
+        114,
+        "2027-02-24T01:00:00Z",
+        None,
+        &[(MEETING, "2027-02-24T01:01:01Z")],
+    ),
+    // 115・116: 商談 → 商談済リード（失注）→ アポを通らずに商談の段へ戻る（オーナー確認中、項目 73）。
+    (
+        115,
+        "2027-02-01T00:00:00Z",
+        None,
+        &[
+            (APO, "2027-02-01T01:00:00Z"),
+            (MEETING, "2027-02-03T01:00:00Z"),
+            (LEAD, "2027-02-10T01:00:00Z"),
+            (MEETING, "2027-03-05T01:00:00Z"),
+        ],
+    ),
+    (
+        116,
+        "2027-02-01T00:00:00Z",
+        None,
+        &[
+            (APO, "2027-02-01T01:00:00Z"),
+            (MEETING, "2027-02-03T01:00:00Z"),
+            (NEW_LEAD, "2027-02-10T01:00:00Z"),
+            (YOMI_A, "2027-03-05T01:00:00Z"),
+        ],
+    ),
+];
+
+fn new_edge_db(dir: &tempfile::TempDir) -> PathBuf {
+    let path = new_db(dir);
+    add_deals(&db::open(&path).unwrap(), &EDGE_DEALS);
+    derive_v1(&path);
+    path
+}
+
+fn meeting_keys(conn: &Connection, deal_id: i64) -> Vec<String> {
+    conn.prepare(
+        "SELECT source_event_key FROM ops_funnel_events
+          WHERE deal_id = ?1 AND event_type = 'meeting_held' ORDER BY occurred_at",
+    )
+    .unwrap()
+    .query_map(params![deal_id], |row| row.get(0))
+    .unwrap()
+    .map(|row| row.unwrap())
+    .collect()
+}
+
+#[test]
+fn 再商談の月は日本時間で区切る() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = new_edge_db(&dir);
+    let conn = db::open(&path).unwrap();
+
+    // 2/28 16:00 UTC は日本時間 3/1。3/10 の入り直しと同じ月なので 1 件（いちばん早い 3/1）。
+    assert_eq!(
+        days_of(&conn, 111, "meeting_held"),
+        strings(&["2027-03-01"])
+    );
+    assert_eq!(
+        meeting_keys(&conn, 111),
+        strings(&["derive:v1:meeting_held:rl39-111:2027-03"])
+    );
+}
+
+#[test]
+fn 作成時の記録は60秒までで61秒からは数える() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = new_edge_db(&dir);
+    let conn = db::open(&path).unwrap();
+
+    // 59 秒・60 秒は作成時の記録なので商談に数えない。
+    assert_eq!(days_of(&conn, 112, "meeting_held"), Vec::<String>::new());
+    assert_eq!(days_of(&conn, 113, "meeting_held"), Vec::<String>::new());
+    // 61 秒は作成時の記録でないので数える。
+    assert_eq!(
+        days_of(&conn, 114, "meeting_held"),
+        strings(&["2027-02-24"])
+    );
+}
+
+#[test]
+fn 商談済リードからアポを通らずに戻った取引は今は再商談に数えない() {
+    // 今の動きを固定するテスト。オーナーに確かめている（計画書 §5 の項目 73）。
+    // 答えで「段の外」に商談済リード・新 商談実施済リードを入れることになったら、このテストを直す。
+    let dir = tempfile::tempdir().unwrap();
+    let path = new_edge_db(&dir);
+    let conn = db::open(&path).unwrap();
+
+    for deal_id in [115, 116] {
+        // 失注（商談パイプラインから商談済リードへ）は数える。
+        assert_eq!(
+            days_of(&conn, deal_id, "lost"),
+            strings(&["2027-02-10"]),
+            "{deal_id}"
+        );
+        // 3 月に商談の段へ戻っても、前の記録が商談の段（商談済リード）なので再商談にしない。
+        assert_eq!(
+            days_of(&conn, deal_id, "meeting_held"),
+            strings(&["2027-02-03"]),
+            "{deal_id}"
+        );
     }
 }
