@@ -58,7 +58,7 @@ export-pace [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR
 
 - `export-summary` と同じく、`as_of` が `month` の中にない・暦に無い・形が違えばエラー（終了コード 1）。引数の不足・知らない引数は 2。
 - DB は読み取り専用で開く。`out_dir` は無いか空のディレクトリ。途中で失敗したら書きかけを消す。
-- 出力は `rows=N behind=N no_target=N benchmarks=N`。
+- 出力は `rows=N behind=N no_target=N benchmarks=N`（RL38b のあとは、比べる値を出し部署を部署分けの表から取るとき、末尾に ` not_in_table=N table_stale=N` が付く）。
 - ファイルは UTF-8・先頭に BOM・見出しあり。書き出し先は `export/pace` のように、ほかの書き出しと同じ親の直下に置く。`export-views` は列（`scope_type`/`scope_id`）で人・ユニットに分けるので、`views_export.rs` を変えずに分かれる。
 
 ### 3. `pace_alerts.csv`（予実の遅れの印）

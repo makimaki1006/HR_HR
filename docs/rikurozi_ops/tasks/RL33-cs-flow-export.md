@@ -91,7 +91,7 @@ CS の案件は終わりの決め方が未決で（RL05）、古い受注も `ac
 
 ### 6. CLI
 
-`export-cs [--db PATH] --as-of YYYY-MM-DD --out-dir DIR`。出力は `engagements=N open_steps=N`。DB は読み取り専用で開く。引数を読む段階で止まるもの（不足・知らない引数・位置引数）は終了コード 2、読んだあとの値の誤りとデータの誤りは 1（RL18 の決まり）。
+`export-cs [--db PATH] --as-of YYYY-MM-DD --out-dir DIR`。出力は `engagements=N open_steps=N`（RL38b のあとは、段の期限を出さないとき `open_steps=-`）。DB は読み取り専用で開く。引数を読む段階で止まるもの（不足・知らない引数・位置引数）は終了コード 2、読んだあとの値の誤りとデータの誤りは 1（RL18 の決まり）。
 
 ## テスト（`tests_rl33.rs`）
 

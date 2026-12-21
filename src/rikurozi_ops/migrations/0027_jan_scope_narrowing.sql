@@ -1,7 +1,7 @@
 -- RL38: 業務フローのレビューで決まった 1 月の絞り込み（貼る範囲・比べる値・CS の期限・アポの数え方）。
 -- 仕様: docs/rikurozi_ops/tasks/RL38-jan-scope-narrowing.md
 -- 決定: 2026-12-21 オーナー決定（レビューの §5 を「全部おすすめどおり」）。
---       docs/architecture/rikurozi-ops-jan-mock-plan.md §5 の項目 36〜42。
+--       docs/architecture/rikurozi-ops-jan-mock-plan.md §5 の項目 36〜41。
 --       設定の名前と値・表の名前と列は設計役の案（オーナー未合意）。
 --
 -- 既存のマイグレーションは書き換えない。仕組みは消さず、設定の行で切り替える（行を変えれば今までの作りに戻る）。

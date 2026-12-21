@@ -70,6 +70,7 @@ benchmark-departments [--db PATH] --file CSV
 - 出力: `rows=N members=N unresolved=N fs=N bpo=N cs=N`。
 - 引数の不足・知らない引数は 2、データの誤りは 1。
 - RL38b（PR #658 のレビューの指摘）: 表は取り込んだ時点の `member_id` で持つので、組織の対応表を入れ直して `member_id` が変わると、新しい ID の人は黙って「表に無い」になる。`export-pace` は、比べる値を出し部署を表から取るときだけ、出力の末尾に ` not_in_table=N table_stale=N` を足す（`not_in_table` はこの月のメンバーの行がある人のうち表に無い人の数、`table_stale` は表の人のうち `ops_member_identities` に 1 行も無い人の数。件数だけで ID・名前は出さない）。対応表を入れ直したら部署分けの表も流し直す（sheet-howto に書く）。
+- `0027_jan_scope_narrowing.sql` の先頭コメントの「§5 の項目 36〜41」は「36〜42」の誤り。マージ済みのマイグレーションは書き換えないので、ここに書いておく。
 
 ### 3. 比べる値（`export-pace` の `benchmarks.csv`）
 
