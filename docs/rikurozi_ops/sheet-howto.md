@@ -40,6 +40,7 @@
 | `cs` | `cs.csv` | `export-summary` | ○ | — | — |
 | `meetings_level` | `meetings_level.csv` | `export-summary`（RL25 のあと） | ○ | ○ | ○ |
 | `batches_old` | `batches_old.csv` | `export-summary`（RL26 のあと） | ○ | ○ | ○ |
+| `won_renewal` | `won_renewal.csv` | `export-summary`（RL39 のあと） | ○ | ○ | ○ |
 | `yomi_level` | `yomi_level.csv` | `export-quality`（RL34） | ○ | ○ | ○ |
 | `appointments_quality` | `appointments_quality.csv` | `export-quality`（RL34） | ○ | ○ | ○ |
 | `calls_check` | `calls_check.csv` | `export-calls-check`（RL22） | ○ | ○（RL28 のあとは —） | ○（RL28 のあとは —） |
@@ -69,6 +70,8 @@
 - `batches` は今月配った回だけでなく、2026-09-01 から見る日までに配った回が並ぶ（締め日を過ぎた回も入る）。回のアポ・商談・成約は配った日から数えるので、`progress` の今月のアポ・商談・成約とは合わない（前の月に入ったアポも入る・回で配っていない取引は入らない。2026-12-19 オーナー: この見せ方でよい。§5 の項目 29。理由の全文は `metrics` の `batches.appointments` の行、RL30 のあと）。
 - `batches` は 2026-09-01 より前に配った回を外している。そのうち今月も架電したリストは `batches_old` に出る（消化の割合には入れない。2026-12-19 仮決定、RL26 のあと）。
 - 商談の数は `meetings_level` で決裁者・決裁者以外・役職不明に分かれる（2026-12-19 仮決定、RL25 のあと）。商談属性の入力は 2026-10 から。それより前（2026-09）は役職不明が多い（§5 の項目 24）。
+- 商談は、商談の段の外から入った記録を数える。同じ取引は同じ月に 1 件、別の月に入り直せば別に数える（再商談）。ヨミ・受注の段で直接作った取引と、商談のあとの段の進み（ヨミ → 受注など）は数えない（2026-12-21 オーナー決定、§5 の項目 43・44。RL39 のあと）。
+- 成約（`progress` の `won`）は新規の成約だけ。契約種別が継続契約・再契約の成約は `won_renewal` に別に出す。受注の段で直接作った取引は数えない（2026-12-21 オーナー決定、§5 の項目 44・45。RL39 のあと）。
 - ステータスの更新漏れの候補（`stale_deals`）は、商談予定日（無ければアポのステージに入った日）が直近 90 日の取引だけ（RL27 のあと。§5 の項目 23）。
 - `members_wide`（ユニット長のシート）の `unit_total` はユニットの日ごとの所属で数え、メンバーの列は見る日の所属で選ぶ。月の途中でユニットを移った人がいると、メンバーの列の合計と `unit_total` は合わない（RL31 のあと）。
 - `calls_source` の `calls_from_fallback` が 0 でない人は、Zoom のデータが無い日を HubSpot の通話で補っている（§5 の項目 13）。
