@@ -13,7 +13,7 @@
 | [RL04](RL04-funnel-derivation-and-call-matching.md) | ステージの記録から出来事を作る・通話の照合 | RL03 | 触らない | `0004` |
 | [RL05](RL05-cs-engagement-classification-assignment.md) | CS の案件・案件分類・割り振り | RL04（成約の出来事を使う） | 触らない | `0005` |
 | [RL06](RL06-cs-meeting-minutes-followups.md) | CS の MTG・準備・議事データ・宿題タスク | RL05 | 触らない | `0006` |
-| [RL07](RL07-recording-deal-linking.md) | 録画と取引の結び付け | RL06、HR_HR PR #577 のマージ | 触らない | `0007` |
+| [RL07](RL07-recording-deal-linking.md) | 録画と取引の結び付け | RL06、HR_HR PR #577 のマージ（マージ済み。1 月に入れる、2026-12-21 オーナー決定） | 触らない | `0007` |
 | [RL08](RL08-list-batches-from-owner-history.md) | 配布の回を取引担当の付け替えの履歴から作る | RL03 | 触らない | `0008` |
 | [RL09](RL09-cs-workflow-steps.md) | CS の業務の段階（チェック表と期限） | RL06 | 触らない | `0009` |
 | [RL02a](RL02a-consumption-contact-calls.md) | リストの消化にコンタクト経由の架電を数える（RL02 の直し） | PR #606 のブランチに足す | 触らない | なし（`0002` を直す） |
@@ -44,8 +44,9 @@
 | [RL34](RL34-apo-yomi-quality.md) | アポとヨミの質の内訳（アポのランク・アポの自動判定の区分・ヨミの区分）を書き出す | RL25 | 触らない | `0023` |
 | [RL35](RL35-pace-alerts-and-benchmarks.md) | 予実の遅れの印と、メンバーが自分の数と比べる値（部署の中央・上位 4 分の 1）を書き出す | RL14・RL21・RL28 | 触らない | `0025` |
 | [RL36](RL36-run-daily-cs.md) | 毎日の取り込み（`run-daily`）に CS の分類と MTG の取り込みを入れる | RL05・RL06・RL24 | 触らない | なし |
+| [RL38](RL38-jan-scope-narrowing.md) | 業務フローのレビューで決まった 1 月の絞り込み（貼る範囲・比べる値・CS の期限・アポの数え方） | RL21・RL28・RL33・RL35・RL37 | 触らない | `0027` |
 
-- RL02 と RL03 は RL01 のマージ後に並べて進められる。RL04 からは RL04 → RL05 → RL06 → RL07 の順（前のタスクのサンプルと出来事を使う）。RL07 は HR_HR PR #577 のマージも待つ。RL08 は RL03 のあと、RL04〜RL07 と並べて進められる。RL09 は RL06 のあと、RL07 と並べて進められる。
+- RL02 と RL03 は RL01 のマージ後に並べて進められる。RL04 からは RL04 → RL05 → RL06 → RL07 の順（前のタスクのサンプルと出来事を使う）。RL07 の前提の HR_HR PR #577 はマージ済みで、1 月に入れる（2026-12-21 オーナー決定）。RL08 は RL03 のあと、RL04〜RL07 と並べて進められる。RL09 は RL06 のあと、RL07 と並べて進められる。
 - [仮] と書いた値（進め方の型・割り振りの重み・配布の件数・回の結果を見る日数など）は、`ops_settings` などの表の行で持ち、コードに書かない。オーナーの業務に合わせて後で行を変えて直す前提。
 
 ### モック版の完了条件（PR #602 レビュー 直-1）
@@ -74,7 +75,8 @@ RL01〜RL09 がすべてマージされたら、**1 つの DB で** 次を通し
 | 第 8 波 | RL30・RL31（並べて進められる）→ RL32（RL31 のあと） | なし（第 7 波はマージ済み。2026-12-19 のオーナーの答え、jan-mock-plan §5 の項目 27〜30） |
 | 流れを通す追加 | RL33・RL34・RL35（3 本とも並べて進められる） | なし（2026-12-19 のオーナーの方針「抜け漏れがあっても流れを最後まで通す」） |
 | 毎日の流れへ | RL36 | なし（2026-12-20 のオーナー決定「CS の分類と MTG の取り込みを run-daily に入れる」） |
-| 後 | RL07（PR #577 のマージ待ち）・RL15（2 月以降） | |
+| 1 月の絞り込み | RL38・RL07（並べて進められる。共通ファイルは 1 行ずつ） | なし（2026-12-21 オーナー決定。RL07 の前提の PR #577 はマージ済み、1 月に入れる） |
+| 後 | RL15（2 月以降） | |
 
 - 第 1 波のマイグレーション番号は重ならない（RL06a `0010`・RL10 `0011`・RL16 `0012`。RL09 は予約済みの `0009`）。番号の小さいものが後からマージされても、`migrate` は当たっていない番号を名前の順に当てる。
 - 第 1 波で同じファイルを触るのは共通ファイル（`mod.rs`・`db.rs` の `MIGRATIONS`・`cli.rs`）だけ。決まりどおり 1 行ずつ足し、衝突したら rebase して足し直す。
@@ -85,7 +87,7 @@ RL01〜RL09 がすべてマージされたら、**1 つの DB で** 次を通し
 - 第 6 波: RL25 と RL26 は `summary_export.rs`（`FILE_NAMES`・`metrics.csv` の行）と `tests_rl18.rs` の同じテストを触るので、RL26 は RL25 のマージのあとに始める。第 5 波（RL21〜RL24）とは `summary_export.rs` を共有しない（RL21〜RL24 はこのファイルを触らない）ので、RL25 は第 5 波と並べて進められる。共通ファイルは決まりどおり 1 行ずつ（RL25 `0019`・RL26 `0020`）。RL25・RL26 の新しいファイル（`meetings_level.csv` は `scope_type`/`scope_id`、`batches_old.csv` は `member_id`）は、RL21 の列の決まりでそのまま人・ユニットごとに分かれる。
 - 第 7 波の 3 本は互いを待たない。触るコードのファイルが重ならない（RL27 は `stale_export.rs`、RL28 は `views_export.rs` と `tests_rl21.rs`、RL29 は `summary_export.rs`）。共通ファイルは決まりどおり 1 行ずつ: 3 本とも `mod.rs`（`#[cfg(test)] mod tests_rlNN;` の 1 行）、RL27・RL28 は `db.rs` の `MIGRATIONS` に 1 行（RL27 `0021`・RL28 `0022`）。`cli.rs` はどれも触らない。
 - 第 8 波: RL30 と RL31 は触るコードのファイルが重ならない（RL30 は `summary_export.rs` と `tests_rl29.rs` の定数 1 つ、RL31 は `views_export.rs` と新しい `views_wide.rs`）。RL32 は RL31 が `pub(super)` にした `views_export.rs` の型と、RL31 が足した呼び出しの場所を使うので、RL31 のマージのあとに始める。RL32 と RL30 は重ならない。共通ファイルは `mod.rs` だけ（RL30 は `#[cfg(test)] mod tests_rl30;` の 1 行、RL31・RL32 は `mod views_wide;`・`mod views_overview;`（`pub` を付けない）とテストの 2 行）。マイグレーション・`cli.rs`・`db.rs` はどれも触らない。RL31・RL32 の新しいファイル（`members_wide.csv`・`overview.csv`）は `export-views` が書く出力で、`export-views` の入力の列の決まり（RL21）は変えない。
-- マイグレーション `0026` は、決定 11 の比べ方の直し（契約種別の半角の空白を無視する。タスクの番号なし、2026-12-20）が使った。次のタスクは `0027` から。
+- マイグレーション `0026` は、決定 11 の比べ方の直し（契約種別の半角の空白を無視する。タスクの番号なし、2026-12-20）が使った。`0027` は RL38 が使った。次のタスクは `0028` から（RL07 は予約済みの `0007`）。
 - 組織の対応表と月の目標は、モック版の形が固まるまで仮の 1 チーム（RL18）。第 5 波はどれも DB の所属（`ops_unit_memberships`）から人・ユニットを決めるので、対応表を `org-import` で入れ替えればコードを変えずに本当のユニットで分かれる。
 
 ### 1 月の流し方（本物のデータ。手元で人が流す）
@@ -149,6 +151,13 @@ cargo run -q --release --bin rikurozi_ops -- export-views --in-dir <作業>/<日
 ```
 
 - 対応表が届いたら `--org-provisional` を `--org-dir <対応表のディレクトリ>` に替える（RL10）。
+- 1 月の絞り込み（RL38、2026-12-21 オーナー決定）: `export-views` は既定でメンバーのフォルダを作らない（`views.member_folders` = `0`）。比べる値（`benchmarks.csv`）は既定で見出しだけ（`benchmark.enabled` = `0`）で、部署は部署分けの表から取る（`benchmark.department_source` = `table`）。`export-cs` は既定で段の期限・期限切れ・準備・議事・宿題の列と `cs_steps.csv` を出さない（`cs_export.step_deadlines` = `0`）。どれも `ops_settings` の行を `1`（部署は `org`）にすれば前の作りに戻る。RL38 より前に作った DB は、`run-daily` か `init-db` を 1 回流すと行が入る（`benchmark.enabled` は `0025` の既定 `1` のままの DB だけ `0` になる）。
+- 部署分けの表（管理が作る FS・BPO・CS の 3 区分。現場には頼まない）が届いたら、次で入れてから `benchmark.enabled` を `1` にする。表は手元にだけ置く（コミットしない）。CSV は見出し `source,external_id,department`（`source` は `member`・`hubspot_owner`・`zoom_phone_user`、`department` は `fs`・`bpo`・`cs`）。流すたびに表が丸ごと入れ替わる。対応表に無い ID の行は飛ばし、`unresolved=` に数える。
+
+```sh
+cargo run -q --release --bin rikurozi_ops -- benchmark-departments --file <部署分けの表の CSV> --db <DB>
+sqlite3 <DB> "UPDATE ops_settings SET value = '1' WHERE key = 'benchmark.enabled'"
+```
 - `<作業>` はリポジトリの外か `data/rikurozi_ops/`。`views/index.csv` と `export/` は共有しない（全員の行や名前が入る）。
 - 抜けの確かめは、`run-daily` が書く台帳（RL24 の `ops_handoff_imports`）にある期間とだけ比べる。台帳の無い DB（「1 月の流し方」で作った DB）で最初に流す `run-daily` は、前回が分からないので抜けを確かめない。最初の回の `since` が、前に手で取り込んだ期間の終わりの翌日以前になっているかを人が見る。
 - 仮のチーム（`--org-provisional`）の所属は、`org-provisional` の既定と同じ `2020-01-01` から始まる。「1 月の流し方」で作った DB に流しても所属は変わらない。

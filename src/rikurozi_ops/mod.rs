@@ -4,6 +4,7 @@
 //! アプリ（`src/main.rs`・ルーター）にはつながない。DB は手元の SQLite。
 
 pub mod batches;
+pub mod benchmark_departments;
 pub mod call_match;
 pub mod calls_check_export;
 pub mod check;
@@ -107,3 +108,5 @@ mod tests_rl35;
 mod tests_rl36;
 #[cfg(test)]
 mod tests_rl37;
+#[cfg(test)]
+mod tests_rl38;

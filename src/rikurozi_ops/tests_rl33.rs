@@ -134,6 +134,14 @@ fn prepared(dir: &tempfile::TempDir) -> PathBuf {
     )
     .unwrap();
     cs_meetings::issue_followup(&mut conn, task_id, "2027-01-20T08:00:00Z").unwrap();
+    // RL38 で既定が「CS の段の期限を出さない・メンバーのフォルダを作らない」になった。
+    // このテストは今までの作り（RL33 の 26 列と cs_steps.csv、メンバーのフォルダ）で確かめる。
+    conn.execute(
+        "UPDATE ops_settings SET value = '1'
+          WHERE key IN ('cs_export.step_deadlines', 'views.member_folders')",
+        [],
+    )
+    .unwrap();
     path
 }
 
