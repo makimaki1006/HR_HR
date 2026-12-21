@@ -26,6 +26,10 @@
 //! 取引の項目 `oubo`・`mensetu`・`naite`・`syoudaku` の今の値（応募・面接・内定・採用の数）を 4 列足す。
 //! 数として読めない値・負の値・項目が無い取引は空（0 と見せない）。列の名前・今の値だけを出すことは
 //! 設計役の案（オーナー未合意）。
+//!
+//! RL42（2026-12-21 オーナー決定: 契約満了日を取り込む。読むだけで、満了前の継続 MTG の抜けを見るのに使う）:
+//! どちらの見出しにも、末尾に取引の項目 `contract_expiration_date` の今の値（契約満了日、`YYYY-MM-DD`）を
+//! 1 列足す。日付として読めない値・項目が無い取引は空。列の名前・位置は設計役の案（オーナー未合意）。
 
 use anyhow::{anyhow, bail, Result};
 use chrono::{Duration, NaiveDate};
@@ -57,10 +61,11 @@ pub(crate) const FILE_NAMES: [&str; 2] = ["cs_engagements.csv", "cs_steps.csv"];
 /// 表計算で文字化けしないよう、ファイルの先頭に付ける BOM。
 const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
-pub(crate) const ENGAGEMENTS_HEADER: &str = "engagement_id,hubspot_deal_id,received_date,contract_start_date,contract_type,contract_round,support_pattern,member_id,assignment_state,first_assigned_date,days_to_first_assign,current_phase,next_step,next_due_date,steps_total,steps_done,steps_todo,steps_overdue,prep_ready,prep_total,kickoff_held_date,meetings_held,minutes_confirmed,minutes_unconfirmed,followups_open,followups_overdue,applications,interviews,offers,hires";
+pub(crate) const ENGAGEMENTS_HEADER: &str = "engagement_id,hubspot_deal_id,received_date,contract_start_date,contract_type,contract_round,support_pattern,member_id,assignment_state,first_assigned_date,days_to_first_assign,current_phase,next_step,next_due_date,steps_total,steps_done,steps_todo,steps_overdue,prep_ready,prep_total,kickoff_held_date,meetings_held,minutes_confirmed,minutes_unconfirmed,followups_open,followups_overdue,applications,interviews,offers,hires,contract_expiration_date";
 /// 段の期限を出さないとき（RL38）の `cs_engagements.csv` の見出し。`ENGAGEMENTS_HEADER` の先頭 11 列と、
-/// `kickoff_held_date`・`meetings_held`（列の値は RL33 と同じ）と、末尾の応募〜採用の 4 列（RL41）。
-pub(crate) const ENGAGEMENTS_BASIC_HEADER: &str = "engagement_id,hubspot_deal_id,received_date,contract_start_date,contract_type,contract_round,support_pattern,member_id,assignment_state,first_assigned_date,days_to_first_assign,kickoff_held_date,meetings_held,applications,interviews,offers,hires";
+/// `kickoff_held_date`・`meetings_held`（列の値は RL33 と同じ）と、末尾の応募〜採用の 4 列（RL41）と
+/// 契約満了日（RL42）。
+pub(crate) const ENGAGEMENTS_BASIC_HEADER: &str = "engagement_id,hubspot_deal_id,received_date,contract_start_date,contract_type,contract_round,support_pattern,member_id,assignment_state,first_assigned_date,days_to_first_assign,kickoff_held_date,meetings_held,applications,interviews,offers,hires,contract_expiration_date";
 pub(crate) const STEPS_HEADER: &str = "engagement_id,hubspot_deal_id,member_id,step_key,step_label,phase,actor,scope_ref,due_date,overdue,days_overdue,source";
 
 /// 設定 `cs_export.recent_days` のキー（[仮] の値。RL33）。
@@ -73,6 +78,9 @@ const CLASS_AXES: [&str; 3] = ["contract_type", "contract_round", "support_patte
 
 /// 応募〜採用の数の取引の項目（RL41。列 `applications`・`interviews`・`offers`・`hires` の順）。
 pub(crate) const RESULT_PROPERTIES: [&str; 4] = ["oubo", "mensetu", "naite", "syoudaku"];
+
+/// 契約満了日の取引の項目（RL42。列 `contract_expiration_date`）。
+pub(crate) const EXPIRATION_PROPERTY: &str = "contract_expiration_date";
 
 /// 週ごとの段階（運用）の `scope`。今いる段階を決めるときは見ない（毎週増えるため）。
 const SCOPE_WEEK: &str = "week";
@@ -107,6 +115,8 @@ pub(crate) struct EngagementFacts {
     pub followups_overdue: i64,
     /// 応募・面接・内定・採用の数（`RESULT_PROPERTIES` の順。書き出す文字。読めなければ空）。RL41。
     pub results: [String; 4],
+    /// 契約満了日（`YYYY-MM-DD`。読めなければ空）。RL42。
+    pub contract_expiration_date: String,
 }
 
 /// 段階の行から数えた、案件 1 件の進み。
@@ -248,6 +258,29 @@ pub(crate) fn result_count(value: Option<&str>) -> String {
     text.to_string()
 }
 
+/// 契約満了日の書き出す文字（RL42）。前後の空白を除いた先頭 10 文字が `YYYY-MM-DD` の正しい日付なら
+/// その日付、それ以外（空・形が違う・項目が無い）は空。HubSpot の日付の項目は `YYYY-MM-DD` で返る
+/// （時刻付きで返っても先頭の日付を使う）。
+pub(crate) fn expiration_date(value: Option<&str>) -> String {
+    let Some(text) = value.map(str::trim) else {
+        return String::new();
+    };
+    let head: String = text.chars().take(10).collect();
+    let bytes = head.as_bytes();
+    let shape = bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
+    if shape && NaiveDate::parse_from_str(&head, "%Y-%m-%d").is_ok() {
+        head
+    } else {
+        String::new()
+    }
+}
+
 /// 一覧と段階の行に出す `member_id`（割り振り済み `assigned` のときの担当だけ。ほかは空）。
 ///
 /// `unmapped`（HubSpot に担当はいるが対応表に無い）と `unassigned` は空にして、全体（`all/`）にだけ出す。
@@ -369,6 +402,7 @@ fn engagement_line(
         &facts.results[1],
         &facts.results[2],
         &facts.results[3],
+        &facts.contract_expiration_date,
     ])
 }
 
@@ -404,6 +438,7 @@ fn engagement_basic_line(
         &facts.results[1],
         &facts.results[2],
         &facts.results[3],
+        &facts.contract_expiration_date,
     ])
 }
 
@@ -629,6 +664,17 @@ fn read_facts(
         *slot = result_count(value.as_deref());
     }
 
+    // 契約満了日: 取引の項目の今の値（RL42。見る日では絞らない）。
+    let expiration: Option<String> = conn
+        .query_row(
+            "SELECT value FROM ops_deal_properties WHERE deal_id = ?1 AND name = ?2",
+            params![deal_id, EXPIRATION_PROPERTY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(reason)?
+        .flatten();
+
     Ok(EngagementFacts {
         hubspot_deal_id: hubspot_deal_id.unwrap_or_default(),
         contract_start_date: cs_steps::contract_start_date(conn, deal_id)?,
@@ -642,6 +688,7 @@ fn read_facts(
         followups_open: 0,
         followups_overdue: 0,
         results,
+        contract_expiration_date: expiration_date(expiration.as_deref()),
     })
 }
 

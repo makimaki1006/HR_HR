@@ -19,7 +19,7 @@ const MONTH: &str = "2027-01";
 const AS_OF: &str = "2027-01-14";
 
 const BENCHMARKS_HEADER: &str = "scope_type,scope_id,metric,metric_label,actual,department,peer_count,peer_median,peer_top_quartile,gap_to_median,gap_to_top_quartile,note";
-const ENGAGEMENTS_BASIC_HEADER: &str = "engagement_id,hubspot_deal_id,received_date,contract_start_date,contract_type,contract_round,support_pattern,member_id,assignment_state,first_assigned_date,days_to_first_assign,kickoff_held_date,meetings_held,applications,interviews,offers,hires";
+const ENGAGEMENTS_BASIC_HEADER: &str = "engagement_id,hubspot_deal_id,received_date,contract_start_date,contract_type,contract_round,support_pattern,member_id,assignment_state,first_assigned_date,days_to_first_assign,kickoff_held_date,meetings_held,applications,interviews,offers,hires,contract_expiration_date";
 const NOT_IN_TABLE: &str = "部署分けの表に無いので出さない";
 /// `0014` で入れたアポの説明（RL18 のテストと同じ文）。
 const APPOINTMENTS_NOTE_0014: &str = "取引がアポのステージに入った日ごとに 1 件（同じ日に何度入っても 1 件。再アポ・再商談も入る）。トークの振り返りのアポ数と同じ数え方。HubSpot の取引の「ステージに入った日」は最後に入った日だけなので、HubSpot の一覧やレポートで数えた数より多くなることがある";

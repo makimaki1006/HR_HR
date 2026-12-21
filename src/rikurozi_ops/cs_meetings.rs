@@ -23,12 +23,16 @@ use anyhow::{anyhow, bail, Result};
 use chrono::NaiveDate;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 
 use super::db::sqlite_reason;
 use super::time;
 
 /// 実施の記録のキー（`stage:{hubspot_deal_id}:{stage}:{entered_at}`）。
 const RECORD_KEY_PREFIX: &str = "stage";
+
+/// 継続 MTG の種類（`ops_cs_meetings.kind`）。契約の回ごとに 1 件にする（RL42）。
+const KIND_RENEWAL: &str = "renewal";
 
 // ---------------------------------------------------------------------------
 // 型
@@ -91,14 +95,42 @@ struct HeldRecord {
 ///      `held_at`・`held_date`・`held_source_key` を入れる（filled）。
 ///   4. 無ければ新しく作る（created）。`scheduled_at` は NULL、`source = 'hubspot'`、`source_key` は記録のキー。
 /// - 既にある MTG のほかの列は変えない。何度流しても同じ。
+/// - 継続 MTG（`renewal`。継続MTG のステージとヨミ 4 段。RL42）は、契約の回ごとに 1 件だけ:
+///   - 契約の回は、`ops_cs_renewal_round_ends` のステージ（継続済・解約済）に入った記録で区切る。
+///     記録の時刻より前（同じ時刻は含めない）に入った回の終わりの数が、その記録の回の番号。
+///   - 同じ案件・同じ回の継続 MTG の記録のうち、いちばん早い 1 件だけを使う（ヨミが T→D→C→B と
+///     動いても、継続MTG とヨミの両方があっても 1 件）。
+///   - 上の段 1. の前に、同じ回の別の記録に結び付いた継続 MTG の行があれば、その行を早い記録に
+///     付け替える（filled。`source = 'hubspot'` の行は `source_key`・`held_at`・`held_date` を、
+///     人の行は `held_source_key` を。人が実施を付けた行の `held_at` は変えない）。新しい行は作らない。
+///   - 最後に、同じ回に 2 件以上残った継続 MTG のうち、使う記録に結び付いていない
+///     `source = 'hubspot'` の行を消す（準備・議事・宿題・実施の印・録画の区切り・MTG ごとの段階の
+///     記録から参照されている行は消さない）。前の数え方（RL41 まで）で作った行を直すため。
 pub fn sync_meetings(conn: &mut Connection) -> Result<SyncMeetingsSummary> {
     let tx = conn.transaction()?;
     let mut summary = SyncMeetingsSummary::default();
+    let ends = round_ends(&tx)?;
+    let records = first_renewal_per_round(held_records(&tx)?, &ends);
+    let chosen: HashSet<String> = records
+        .iter()
+        .filter(|r| r.kind == KIND_RENEWAL)
+        .map(|r| record_key(&r.hubspot_deal_id, &r.stage, &r.entered_at))
+        .collect();
 
-    for record in held_records(&tx)? {
+    for record in records {
         let key = record_key(&record.hubspot_deal_id, &record.stage, &record.entered_at);
         if key_used(&tx, &key)? {
             continue;
+        }
+
+        // 継続 MTG: 同じ回の別の記録に結び付いた行があれば、早い記録に付け替える（RL42）。
+        if record.kind == KIND_RENEWAL {
+            let no_ends = Vec::new();
+            let record_ends = ends.get(&record.engagement_id).unwrap_or(&no_ends);
+            if repoint_renewal(&tx, &record, record_ends, &key)? {
+                summary.filled += 1;
+                continue;
+            }
         }
 
         // 人が実施を付けた行には、記録のキーだけを結び付ける（実施の時刻は人が入れた値のまま）。
@@ -146,6 +178,7 @@ pub fn sync_meetings(conn: &mut Connection) -> Result<SyncMeetingsSummary> {
         }
     }
 
+    remove_extra_renewals(&tx, &ends, &chosen)?;
     tx.commit()?;
     Ok(summary)
 }
@@ -641,6 +674,50 @@ fn is_overdue(due_date: Option<&str>, as_of: &str) -> bool {
     due_date.is_some_and(|due_date| due_date < as_of)
 }
 
+/// 契約の回の番号 ＝ `entered_at` より前（同じ時刻は含めない）に入った回の終わりの数（RL42）。
+///
+/// 時刻はどちらも UTC の `YYYY-MM-DDTHH:MM:SSZ` なので、文字の順が時刻の順。
+fn round_index(ends: &[String], entered_at: &str) -> usize {
+    ends.iter().filter(|end| end.as_str() < entered_at).count()
+}
+
+/// 継続 MTG の記録を、同じ案件・同じ契約の回の中でいちばん早い 1 件だけにする（RL42）。
+///
+/// `records` は `engagement_id`・時刻・ステージの順（`held_records` の並び）。継続 MTG 以外は
+/// そのまま残す。並びは変えない。
+fn first_renewal_per_round(
+    records: Vec<HeldRecord>,
+    ends: &HashMap<i64, Vec<String>>,
+) -> Vec<HeldRecord> {
+    let no_ends = Vec::new();
+    let mut seen: HashSet<(i64, usize)> = HashSet::new();
+    records
+        .into_iter()
+        .filter(|record| {
+            if record.kind != KIND_RENEWAL {
+                return true;
+            }
+            let record_ends = ends.get(&record.engagement_id).unwrap_or(&no_ends);
+            seen.insert((
+                record.engagement_id,
+                round_index(record_ends, &record.entered_at),
+            ))
+        })
+        .collect()
+}
+
+/// 実施の記録のキーから入った時刻を取り出す（`stage:{deal}:{stage}:{entered_at}`）。
+/// 形が違えば `None`。
+fn key_entered_at(key: &str) -> Option<&str> {
+    let mut parts = key.splitn(4, ':');
+    if parts.next()? != RECORD_KEY_PREFIX {
+        return None;
+    }
+    parts.next()?;
+    parts.next()?;
+    parts.next()
+}
+
 /// `due_date` の早い順（NULL は最後）、同じなら `task_id` の順。
 fn sort_open_followups(rows: &mut [OpenFollowup]) {
     rows.sort_by(|left, right| {
@@ -685,6 +762,162 @@ fn held_records(conn: &Connection) -> Result<Vec<HeldRecord>> {
         out.push(row?);
     }
     Ok(out)
+}
+
+/// 契約の回の終わり（`ops_cs_renewal_round_ends` のステージに入った時刻）を案件ごとに、古い順に（RL42）。
+fn round_ends(conn: &Connection) -> Result<HashMap<i64, Vec<String>>> {
+    let mut stmt = conn.prepare(
+        "SELECT e.engagement_id, h.entered_at
+           FROM ops_deal_stage_history h
+           JOIN ops_cs_renewal_round_ends r ON r.stage = h.stage
+           JOIN ops_cs_engagements e ON e.deal_id = h.deal_id
+          ORDER BY e.engagement_id, h.entered_at",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut out: HashMap<i64, Vec<String>> = HashMap::new();
+    for row in rows {
+        let (engagement_id, entered_at) = row?;
+        out.entry(engagement_id).or_default().push(entered_at);
+    }
+    Ok(out)
+}
+
+/// 案件の継続 MTG のうち、ステージの記録に結び付いた行（`cs_meeting_id`・`source`・結び付いた記録のキー・
+/// 人の実施の印があるか）。`cs_meeting_id` の順。
+fn linked_renewals(
+    conn: &Connection,
+    engagement_id: i64,
+) -> Result<Vec<(i64, String, String, bool)>> {
+    let mut stmt = conn.prepare(
+        "SELECT m.cs_meeting_id, m.source,
+                CASE WHEN m.source = 'hubspot' THEN m.source_key ELSE m.held_source_key END,
+                EXISTS (SELECT 1 FROM ops_cs_meeting_held_marks k
+                         WHERE k.cs_meeting_id = m.cs_meeting_id)
+           FROM ops_cs_meetings m
+          WHERE m.engagement_id = ?1 AND m.kind = 'renewal'
+            AND (m.source = 'hubspot' OR m.held_source_key IS NOT NULL)
+          ORDER BY m.cs_meeting_id",
+    )?;
+    let rows = stmt.query_map(params![engagement_id], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// 同じ回の別の記録に結び付いた継続 MTG の行があれば、`key` の記録に付け替える（RL42）。
+/// 付け替えたら true。
+fn repoint_renewal(
+    conn: &Connection,
+    record: &HeldRecord,
+    ends: &[String],
+    key: &str,
+) -> Result<bool> {
+    let round = round_index(ends, &record.entered_at);
+    let target = linked_renewals(conn, record.engagement_id)?
+        .into_iter()
+        .find(|(_, _, link, _)| {
+            key_entered_at(link).is_some_and(|at| round_index(ends, at) == round)
+        });
+    let Some((cs_meeting_id, source, _, marked)) = target else {
+        return Ok(false);
+    };
+    let held_date = time::jst_date(&record.entered_at)?;
+    if source == "hubspot" {
+        conn.execute(
+            "UPDATE ops_cs_meetings
+                SET source_key = ?2, held_at = ?3, held_date = ?4
+              WHERE cs_meeting_id = ?1",
+            params![cs_meeting_id, key, record.entered_at, held_date],
+        )?;
+    } else if marked {
+        // 人が実施を付けた行は、人の時刻を正とする（記録のキーだけを付け替える）。
+        conn.execute(
+            "UPDATE ops_cs_meetings SET held_source_key = ?2 WHERE cs_meeting_id = ?1",
+            params![cs_meeting_id, key],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE ops_cs_meetings
+                SET held_source_key = ?2, held_at = ?3, held_date = ?4
+              WHERE cs_meeting_id = ?1",
+            params![cs_meeting_id, key, record.entered_at, held_date],
+        )?;
+    }
+    Ok(true)
+}
+
+/// 同じ契約の回に 2 件以上ある継続 MTG のうち、使う記録（`chosen`）に結び付いていない
+/// `source = 'hubspot'` の行を消す（どこからも参照されていない行だけ）。消した数を返す（RL42）。
+fn remove_extra_renewals(
+    conn: &Connection,
+    ends: &HashMap<i64, Vec<String>>,
+    chosen: &HashSet<String>,
+) -> Result<usize> {
+    let engagements: Vec<i64> = {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT engagement_id FROM ops_cs_meetings
+              WHERE kind = 'renewal' AND source = 'hubspot'
+              ORDER BY engagement_id",
+        )?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<i64>>>()?
+    };
+    let no_ends = Vec::new();
+    let mut removed = 0;
+    for engagement_id in engagements {
+        let record_ends = ends.get(&engagement_id).unwrap_or(&no_ends);
+        let mut by_round: HashMap<usize, Vec<(i64, String, String)>> = HashMap::new();
+        for (cs_meeting_id, source, link, _) in linked_renewals(conn, engagement_id)? {
+            if let Some(at) = key_entered_at(&link) {
+                by_round
+                    .entry(round_index(record_ends, at))
+                    .or_default()
+                    .push((cs_meeting_id, source, link));
+            }
+        }
+        for rows in by_round.values() {
+            if rows.len() < 2 {
+                continue;
+            }
+            for (cs_meeting_id, source, link) in rows {
+                if source != "hubspot" || chosen.contains(link) {
+                    continue;
+                }
+                if meeting_referenced(conn, engagement_id, *cs_meeting_id)? {
+                    continue;
+                }
+                conn.execute(
+                    "DELETE FROM ops_cs_meetings WHERE cs_meeting_id = ?1",
+                    params![cs_meeting_id],
+                )?;
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// MTG がほかの表から参照されているか（準備・議事・宿題・実施の印・録画の区切り・MTG ごとの段階の記録）。
+fn meeting_referenced(conn: &Connection, engagement_id: i64, cs_meeting_id: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM ops_cs_prep_items WHERE cs_meeting_id = ?1)
+             OR EXISTS (SELECT 1 FROM ops_cs_minutes WHERE cs_meeting_id = ?1)
+             OR EXISTS (SELECT 1 FROM ops_cs_followup_tasks WHERE cs_meeting_id = ?1)
+             OR EXISTS (SELECT 1 FROM ops_cs_meeting_held_marks WHERE cs_meeting_id = ?1)
+             OR EXISTS (SELECT 1 FROM ops_cs_meeting_segments WHERE cs_meeting_id = ?1)
+             OR EXISTS (SELECT 1 FROM ops_cs_step_marks s
+                          JOIN ops_cs_step_defs d ON d.step_key = s.step_key
+                         WHERE d.scope = 'meeting' AND s.engagement_id = ?2
+                           AND s.scope_ref = CAST(?1 AS TEXT))",
+        params![cs_meeting_id, engagement_id],
+        |row| row.get(0),
+    )?)
 }
 
 /// 実施の記録のキーが既に使われているか。
