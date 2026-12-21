@@ -13,6 +13,9 @@
 //!   行は `scope_type = member` なので、`export-views`（RL21）はその人のフォルダにだけ置く（ほかの人の ID は出ない）。
 //! - DB には書かない。書き出したファイルは手元にだけ置く（`data/rikurozi_ops/` の下かリポジトリの外。コミットしない）。
 //! - DB を読む処理と、純粋な計算（判定・分位・CSV の 1 行）を分ける。
+//! - RL38（2026-12-21 オーナー決定）: 比べる値は既定で止める（`benchmark.enabled` = `0`）。部署は
+//!   設定 `benchmark.department_source` で、部署分けの表（`table`。表に無い人は比べる相手に入れない）か
+//!   所属のユニットの部署（`org`、RL35 の作り）から取る。設定の名前は設計役の案（オーナー未合意）。
 
 use anyhow::{anyhow, bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -20,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
+use super::benchmark_departments;
 use super::consumption::parse_day;
 use super::db::sqlite_reason;
 use super::readonly::is_non_negative_integer;
@@ -52,6 +56,13 @@ const KEY_ALERT_METRICS: &str = "pace.alert_metrics";
 const KEY_BENCHMARK_ENABLED: &str = "benchmark.enabled";
 const KEY_BENCHMARK_METRICS: &str = "benchmark.metrics";
 const KEY_BENCHMARK_MIN_PEERS: &str = "benchmark.min_peers";
+/// 比べる値の部署をどこから取るか（RL38）。`table` は部署分けの表、`org` は所属のユニットの部署（RL35）。
+const KEY_BENCHMARK_DEPARTMENT_SOURCE: &str = "benchmark.department_source";
+
+/// 部署が分からない人の `note`（RL35）。
+const NOTE_NO_DEPARTMENT: &str = "部署が分からないので出さない";
+/// 部署分けの表に無い人の `note`（RL38。`benchmark.department_source = table` のとき）。
+const NOTE_NOT_IN_TABLE: &str = "部署分けの表に無いので出さない";
 
 /// `benchmark.min_peers` に入れられる最も小さい値（設計役の案、オーナー未合意。RL35 のレビュー）。
 ///
@@ -165,6 +176,8 @@ pub(crate) struct PaceSettings {
     pub(crate) benchmark_enabled: bool,
     pub(crate) benchmark_metrics: BTreeSet<String>,
     pub(crate) min_peers: usize,
+    /// 比べる値の部署を部署分けの表から取るか（RL38。`false` は所属のユニットの部署）。
+    pub(crate) departments_from_table: bool,
 }
 
 /// 予実の遅れの印と比べる値を、`out_dir` に 2 つの CSV として書き出す。
@@ -209,7 +222,14 @@ pub fn export_pace(
     let settings = read_settings(conn, &known)?;
     let (business_day_seq, business_days_in_month) = business_day_progress(conn, &as_of)?;
     let progress = read_progress(conn, &as_of)?;
-    let departments = read_member_departments(conn, &as_of)?;
+    // 比べる値の部署（RL38）: 部署分けの表か、所属のユニットの部署（RL35）。
+    let departments = if settings.departments_from_table {
+        benchmark_departments::read_departments(conn)?
+            .into_iter()
+            .collect::<HashMap<_, _>>()
+    } else {
+        read_member_departments(conn, &as_of)?
+    };
 
     // 計算する（純粋な計算）。
     let alert_lines = alert_lines(
@@ -220,10 +240,17 @@ pub fn export_pace(
         business_days_in_month,
     )?;
     let members = member_actuals(&progress, &departments);
-    let benchmarks = if settings.benchmark_enabled {
-        build_benchmarks(&members, &settings.benchmark_metrics, settings.min_peers)
-    } else {
+    let benchmarks = if !settings.benchmark_enabled {
         Vec::new()
+    } else if settings.departments_from_table {
+        build_benchmarks_with_note(
+            &members,
+            &settings.benchmark_metrics,
+            settings.min_peers,
+            NOTE_NOT_IN_TABLE,
+        )
+    } else {
+        build_benchmarks(&members, &settings.benchmark_metrics, settings.min_peers)
     };
     let benchmark_lines = benchmarks
         .iter()
@@ -435,6 +462,16 @@ pub(crate) fn build_benchmarks(
     metrics: &BTreeSet<String>,
     min_peers: usize,
 ) -> Vec<BenchmarkRow> {
+    build_benchmarks_with_note(members, metrics, min_peers, NOTE_NO_DEPARTMENT)
+}
+
+/// `build_benchmarks` と同じ。部署が分からない人の `note` を `missing_note` にする（RL38）。
+pub(crate) fn build_benchmarks_with_note(
+    members: &[MemberActuals],
+    metrics: &BTreeSet<String>,
+    min_peers: usize,
+    missing_note: &str,
+) -> Vec<BenchmarkRow> {
     let mut ordered: Vec<&String> = metrics.iter().collect();
     ordered.sort_by(|a, b| metric_rank(a).cmp(&metric_rank(b)).then_with(|| a.cmp(b)));
 
@@ -459,7 +496,7 @@ pub(crate) fn build_benchmarks(
         for metric in &ordered {
             let values: Vec<i64> = group.iter().map(|peer| peer.actual(metric)).collect();
             let (peer_median, peer_top_quartile, note) = if member.department.is_none() {
-                (None, None, "部署が分からないので出さない".to_string())
+                (None, None, missing_note.to_string())
             } else if values.len() < min_peers {
                 (
                     None,
@@ -607,11 +644,19 @@ fn read_settings(conn: &Connection, known: &BTreeSet<String>) -> Result<PaceSett
             "設定 {KEY_BENCHMARK_MIN_PEERS} の形が違います（{MIN_PEERS_FLOOR} 以上の整数で指定してください。少ないとほかの人の数が計算で分かるため）"
         );
     };
+    let departments_from_table = match read_setting(conn, KEY_BENCHMARK_DEPARTMENT_SOURCE)?.as_str() {
+        "table" => true,
+        "org" => false,
+        _ => bail!(
+            "設定 {KEY_BENCHMARK_DEPARTMENT_SOURCE} の形が違います（table か org で指定してください）"
+        ),
+    };
     Ok(PaceSettings {
         alert_metrics,
         benchmark_enabled,
         benchmark_metrics,
         min_peers,
+        departments_from_table,
     })
 }
 

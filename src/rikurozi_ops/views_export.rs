@@ -17,6 +17,9 @@
 //! - DB には書かない（読み取り専用で開いた接続で動く。設定も読むだけ）。
 //! - `views/index.csv` には人の名前が入る。書き出しは手元にだけ置き、リポジトリ・PR に貼らない。
 //! - 行は元の CSV の 1 行の文字列をそのまま書く（読み直して書き直さない。引用符・小数の書き方を変えない）。
+//! - RL38（2026-12-21 オーナー決定: 1 月は管理用とユニット長用だけ貼る。メンバー用は作らない）:
+//!   設定 `views.member_folders` が `0`（既定）なら `members/` を作らず、`index.csv` にもメンバーの行を出さない。
+//!   `1` で RL28 の作りに戻る。設定の名前は設計役の案（オーナー未合意）。
 
 use anyhow::{anyhow, bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -66,6 +69,9 @@ const METRICS_FILE: &str = "metrics.csv";
 
 /// 設定 `views.manage_only_files` のキー（RL28）。`all/` にだけ置くファイルの名前（カンマ区切り）。
 const KEY_MANAGE_ONLY_FILES: &str = "views.manage_only_files";
+
+/// 設定 `views.member_folders` のキー（RL38）。`1` でメンバーのフォルダを作る・`0` で作らない。
+const KEY_MEMBER_FOLDERS: &str = "views.member_folders";
 
 /// ファイルごとの分け方（見出しの列で決める。上から順に最初に当たるもの）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,11 +168,17 @@ pub fn export_views(
 
     // 読む（ここでエラーになっても、まだ何も書いていない）。
     let manage_only = read_manage_only_files(conn)?;
+    let member_folders = read_member_folders(conn)?;
     let units = read_units(conn, &as_of)?;
     let member_units = read_memberships(conn, &as_of)?;
     let members_in_db = read_members(conn)?;
     let sources = read_sources(in_dir, &manage_only)?;
     let mut plan = build_plan(&sources, &units, &member_units)?;
+    // メンバーのフォルダを作らない（RL38）。ユニット・全体のフォルダの中身は変わらない
+    // （行はユニットの所属で入れているので、メンバーのフォルダが無くてもユニットに入る）。
+    if !member_folders {
+        plan.members.clear();
+    }
     // どのフォルダにも、主な数だけのまとめを足す（RL32。入力のファイルだけから作る）。
     // ここでエラーになっても、まだ何も書いていない。
     views_overview::add_overview(&mut plan, &as_of)?;
@@ -517,6 +529,29 @@ fn read_manage_only_files(conn: &Connection) -> Result<BTreeSet<String>> {
         anyhow!("設定 {KEY_MANAGE_ONLY_FILES} がありません。init-db を流してください")
     })?;
     parse_manage_only_files(&value)
+}
+
+/// 設定 `views.member_folders` の値（RL38）。行が無ければエラー（`init-db` を流す）。`0`/`1` でなければエラー。
+fn read_member_folders(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM ops_settings WHERE key = ?1",
+            params![KEY_MEMBER_FOLDERS],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| {
+            anyhow!(
+                "設定 {KEY_MEMBER_FOLDERS} を読めません（{}）",
+                sqlite_reason(&e)
+            )
+        })?;
+    match value.as_deref() {
+        Some("1") => Ok(true),
+        Some("0") => Ok(false),
+        Some(_) => bail!("設定 {KEY_MEMBER_FOLDERS} の形が違います（0 か 1 で指定してください）"),
+        None => bail!("設定 {KEY_MEMBER_FOLDERS} がありません。init-db を流してください"),
+    }
 }
 
 /// 設定 `views.manage_only_files` の値を、ファイル名の集まりにする（純粋な計算）。

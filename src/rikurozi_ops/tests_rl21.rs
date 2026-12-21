@@ -64,6 +64,12 @@ fn sample_db(dir: &tempfile::TempDir) -> PathBuf {
         let mut conn = db::open(&path).unwrap();
         db::migrate(&mut conn, NOW).unwrap();
         db::load_sample(&mut conn).unwrap();
+        // RL38 で既定が「メンバーのフォルダを作らない」になった。このテストは今までの作り（作る）で確かめる。
+        conn.execute(
+            "UPDATE ops_settings SET value = '1' WHERE key = 'views.member_folders'",
+            [],
+        )
+        .unwrap();
     }
     path
 }

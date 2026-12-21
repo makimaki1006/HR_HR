@@ -77,6 +77,7 @@ const USAGE: &str = "\
   export-pace [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR  予実の遅れの印と、メンバーが自分の数と比べる値（名前なし）を CSV に書き出す
   export-quality [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR  アポとヨミの質の内訳（ヨミの区分・アポのランク）を人・ユニット・部署ごとに CSV に書き出す
   export-cs [--db PATH] --as-of YYYY-MM-DD --out-dir DIR  CS の流れ（案件の一覧と、まだ済んでいない段階）を CSV に書き出す
+  benchmark-departments [--db PATH] --file CSV  比べる値に使う部署分けの表（source,external_id,department）を丸ごと入れ替える
 --db を省略したときは環境変数 RIKUROZI_OPS_DB_PATH、無ければ data/rikurozi_ops/mock.db";
 
 /// サブコマンド以降（プログラム名を含まない）を受け取り、終了コードを返す。
@@ -127,6 +128,7 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "export-pace" => export_pace_command(&args[1..], out, err),
         "export-quality" => export_quality_command(&args[1..], out, err),
         "export-cs" => export_cs_command(&args[1..], out, err),
+        "benchmark-departments" => benchmark_departments_command(&args[1..], now, out, err),
         _ => {
             // 入力されたサブコマンド名（入力の本文）は出さない。
             let _ = writeln!(err, "知らないサブコマンドです");
@@ -1108,6 +1110,41 @@ fn org_import(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Wri
     let result = (|| -> Result<org::OrgImportSummary> {
         let mut conn = open_migrated(&path, now)?;
         org::import_org(&mut conn, std::path::Path::new(dir))
+    })();
+
+    match result {
+        Ok(summary) => {
+            let _ = writeln!(out, "{}", summary.to_line());
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `benchmark-departments [--db PATH] --file CSV`: 比べる値に使う部署分けの表を丸ごと入れ替える（RL38）。
+///
+/// - 出力は `rows=N members=N unresolved=N fs=N bpo=N cs=N` の 1 行。
+/// - 引数の誤り（足りない・知らない引数）は終了コード 2、データの誤りは 1。
+fn benchmark_departments_command(
+    args: &[String],
+    now: &str,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let Some(options) = parse_options(args, &["--file"]) else {
+        return usage(err);
+    };
+    let path = db_path(options.db.clone());
+    let Some(file) = options.text("--file") else {
+        return usage(err);
+    };
+
+    let result = (|| -> Result<super::benchmark_departments::DepartmentsImport> {
+        let mut conn = open_migrated(&path, now)?;
+        super::benchmark_departments::import_departments(&mut conn, std::path::Path::new(file), now)
     })();
 
     match result {

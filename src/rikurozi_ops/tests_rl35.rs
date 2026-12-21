@@ -57,6 +57,19 @@ fn engaged_db(dir: &tempfile::TempDir) -> PathBuf {
     ingest::ingest_file(&mut conn, &fixture("rl05.jsonl"), NOW).unwrap();
     derive::derive_funnel_events(&mut conn, 1).unwrap();
     cs::sync_engagements(&mut conn).unwrap();
+    // RL38 で既定が「比べる値を出さない・部署は部署分けの表・メンバーのフォルダを作らない」になった。
+    // このテストは今までの作り（RL35: 比べる値を所属のユニットの部署で出す）で確かめる。
+    for (key, value) in [
+        ("benchmark.enabled", "1"),
+        ("benchmark.department_source", "org"),
+        ("views.member_folders", "1"),
+    ] {
+        conn.execute(
+            "UPDATE ops_settings SET value = ?2 WHERE key = ?1",
+            params![key, value],
+        )
+        .unwrap();
+    }
     path
 }
 
@@ -777,6 +790,8 @@ fn マイグレーションで設定の行が入る() {
     };
     let eight = BENCHMARK_METRICS.join(",");
     assert_eq!(value("pace.alert_metrics"), eight);
+    // RL38 の前は `1`。このテストの DB は今までの作りに戻している（`engaged_db`）。
+    // マイグレーションの既定（`0`）は tests_rl38 で確かめる。
     assert_eq!(value("benchmark.enabled"), "1");
     assert_eq!(value("benchmark.metrics"), eight);
     assert_eq!(value("benchmark.min_peers"), "5");

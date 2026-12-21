@@ -16,6 +16,11 @@
 //! `export-views`（RL21・RL28）で担当本人・そのユニット・全体に分かれる。担当のいない行は全体だけ。
 //! 取引名・会社名は出さない（ID と数だけ。jan-mock-plan §5 の項目 5）。
 //! DB には書かない。書き出したファイルは手元にだけ置く（コミットしない）。
+//!
+//! RL38（2026-12-21 オーナー決定: CS の段の期限・期限切れの印は 1 月の書き出しに出さない。CS は割り振り・
+//! 初回 MTG の有無・MTG の数だけ出す）: 設定 `cs_export.step_deadlines` が `0`（既定）なら、
+//! `cs_engagements.csv` を 13 列（`ENGAGEMENTS_BASIC_HEADER`）にし、`cs_steps.csv` を書かない。
+//! `1` で RL33 の作りに戻る（仕組みは消さない）。設定の名前と残す列は設計役の案（オーナー未合意）。
 
 use anyhow::{anyhow, bail, Result};
 use chrono::{Duration, NaiveDate};
@@ -48,10 +53,15 @@ pub(crate) const FILE_NAMES: [&str; 2] = ["cs_engagements.csv", "cs_steps.csv"];
 const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
 pub(crate) const ENGAGEMENTS_HEADER: &str = "engagement_id,hubspot_deal_id,received_date,contract_start_date,contract_type,contract_round,support_pattern,member_id,assignment_state,first_assigned_date,days_to_first_assign,current_phase,next_step,next_due_date,steps_total,steps_done,steps_todo,steps_overdue,prep_ready,prep_total,kickoff_held_date,meetings_held,minutes_confirmed,minutes_unconfirmed,followups_open,followups_overdue";
+/// 段の期限を出さないとき（RL38）の `cs_engagements.csv` の見出し。`ENGAGEMENTS_HEADER` の先頭 11 列と、
+/// `kickoff_held_date`・`meetings_held`（列の値は RL33 と同じ）。
+pub(crate) const ENGAGEMENTS_BASIC_HEADER: &str = "engagement_id,hubspot_deal_id,received_date,contract_start_date,contract_type,contract_round,support_pattern,member_id,assignment_state,first_assigned_date,days_to_first_assign,kickoff_held_date,meetings_held";
 pub(crate) const STEPS_HEADER: &str = "engagement_id,hubspot_deal_id,member_id,step_key,step_label,phase,actor,scope_ref,due_date,overdue,days_overdue,source";
 
 /// 設定 `cs_export.recent_days` のキー（[仮] の値。RL33）。
 const KEY_RECENT_DAYS: &str = "cs_export.recent_days";
+/// 設定 `cs_export.step_deadlines` のキー（RL38）。`1` で段の期限などを出す・`0` で出さない。
+const KEY_STEP_DEADLINES: &str = "cs_export.step_deadlines";
 
 /// 一覧に出す分類の軸（列の順）。値は `ops_cs_class_values.value` のまま出す。
 const CLASS_AXES: [&str; 3] = ["contract_type", "contract_round", "support_pattern"];
@@ -123,6 +133,7 @@ pub fn export_cs(conn: &Connection, as_of: &str, out_dir: &Path) -> Result<CsExp
         )
         .ok_or_else(|| anyhow!("設定 {KEY_RECENT_DAYS} が大きすぎます"))?;
     let from = from_day.format("%Y-%m-%d").to_string();
+    let step_deadlines = read_step_deadlines(conn)?;
 
     check_out_dir(out_dir)?;
 
@@ -164,6 +175,11 @@ pub fn export_cs(conn: &Connection, as_of: &str, out_dir: &Path) -> Result<CsExp
             .unwrap_or(&[]);
         let progress = step_progress(steps, &infos);
         let member_id = member_of(row);
+        if !step_deadlines {
+            // 段の期限を出さない（RL38）。段の行も書かない。
+            engagement_lines.push(engagement_basic_line(row, &facts, member_id));
+            continue;
+        }
         engagement_lines.push(engagement_line(row, &facts, &progress, member_id));
         for step in steps.iter().filter(|step| step.state == "todo") {
             step_lines.push(step_line(
@@ -177,7 +193,12 @@ pub fn export_cs(conn: &Connection, as_of: &str, out_dir: &Path) -> Result<CsExp
     }
 
     let created_dir = !out_dir.exists();
-    if let Err(e) = write_all(out_dir, &engagement_lines, &step_lines) {
+    let written = if step_deadlines {
+        write_all(out_dir, &engagement_lines, &step_lines)
+    } else {
+        write_basic(out_dir, &engagement_lines)
+    };
+    if let Err(e) = written {
         for name in FILE_NAMES {
             let _ = fs::remove_file(out_dir.join(name));
         }
@@ -317,6 +338,37 @@ fn engagement_line(
     ])
 }
 
+/// 段の期限を出さないとき（RL38）の `cs_engagements.csv` の 1 行（`ENGAGEMENTS_BASIC_HEADER` の順）。
+/// 値は `engagement_line` の同じ列と同じ。
+fn engagement_basic_line(
+    row: &AssignmentStatusRow,
+    facts: &EngagementFacts,
+    member_id: &str,
+) -> String {
+    let engagement_id = row.engagement_id.to_string();
+    let days = row
+        .days_to_first_assign
+        .map(|d| d.to_string())
+        .unwrap_or_default();
+    let class = |axis: &str| facts.classes.get(axis).map(String::as_str).unwrap_or("");
+    let meetings_held = facts.meetings_held.to_string();
+    csv_line(&[
+        &engagement_id,
+        &facts.hubspot_deal_id,
+        &row.received_date,
+        opt(&facts.contract_start_date),
+        class(CLASS_AXES[0]),
+        class(CLASS_AXES[1]),
+        class(CLASS_AXES[2]),
+        member_id,
+        row.state.as_str(),
+        opt(&row.first_assigned_date),
+        &days,
+        opt(&facts.kickoff_held_date),
+        &meetings_held,
+    ])
+}
+
 fn step_line(
     step: &StepRow,
     hubspot_deal_id: &str,
@@ -387,6 +439,29 @@ fn read_non_negative_integer(conn: &Connection, key: &str) -> Result<i64> {
         None => bail!(
             "設定 {key} が無い、または形が違います（0 以上の整数で指定してください。init-db を流すと既定の行が入ります）"
         ),
+    }
+}
+
+/// 設定 `cs_export.step_deadlines` の値（RL38）。行が無い・`0`/`1` でなければエラー。
+fn read_step_deadlines(conn: &Connection) -> Result<bool> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM ops_settings WHERE key = ?1",
+            params![KEY_STEP_DEADLINES],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| {
+            anyhow!(
+                "設定 {KEY_STEP_DEADLINES} を読めません（{}）",
+                sqlite_reason(&e)
+            )
+        })?;
+    match value.as_deref() {
+        Some("1") => Ok(true),
+        Some("0") => Ok(false),
+        Some(_) => bail!("設定 {KEY_STEP_DEADLINES} の形が違います（0 か 1 で指定してください）"),
+        None => bail!("設定 {KEY_STEP_DEADLINES} がありません。init-db を流してください"),
     }
 }
 
@@ -528,6 +603,16 @@ fn write_all(out_dir: &Path, engagements: &[String], steps: &[String]) -> Result
         engagements,
     )?;
     write_csv(&out_dir.join(FILE_NAMES[1]), STEPS_HEADER, steps)
+}
+
+/// 段の期限を出さないとき（RL38）: `cs_engagements.csv` だけを書く。
+fn write_basic(out_dir: &Path, engagements: &[String]) -> Result<()> {
+    fs::create_dir_all(out_dir).map_err(|_| anyhow!("出力先を作成できません"))?;
+    write_csv(
+        &out_dir.join(FILE_NAMES[0]),
+        ENGAGEMENTS_BASIC_HEADER,
+        engagements,
+    )
 }
 
 /// BOM + 見出し + 行を 1 つのファイルに書く。エラーにパス（入力）は出さない。

@@ -953,6 +953,8 @@ fn benchmarks_rows(files: &Files, member_id: &str, rows: &mut Vec<String>) -> Re
 /// - 割り振り待ちの案件（`unassigned`）は `all/` のまとめにだけ出す（担当のいない案件は `all/` にだけ置かれるので、
 ///   ユニット・メンバーではいつも 0 になり、見る人に意味が無い）。
 /// - `assignment_state` が知らない値ならエラー。`steps_overdue` が整数として読めなければエラー。
+/// - `steps_overdue` の列が無い（RL38: `cs_export.step_deadlines` = `0` で段の期限を出さない書き出し）ときは、
+///   「期限切れの段がある案件」の行を出さない（0 と見せない）。
 fn cs_engagements_rows(
     files: &Files,
     folder: Folder,
@@ -965,7 +967,10 @@ fn cs_engagements_rows(
     };
     let table = Table::parse(CS_ENGAGEMENTS_FILE, content)?;
     let state_index = table.index(CS_ENGAGEMENTS_FILE, COLUMN_ASSIGNMENT_STATE)?;
-    let overdue_index = table.index(CS_ENGAGEMENTS_FILE, COLUMN_STEPS_OVERDUE)?;
+    let overdue_index = table
+        .headers
+        .iter()
+        .position(|header| header == COLUMN_STEPS_OVERDUE);
 
     let mut unassigned: usize = 0;
     let mut with_overdue: usize = 0;
@@ -977,13 +982,15 @@ fn cs_engagements_rows(
             STATE_UNASSIGNED => unassigned += 1,
             _ => bail!("{CS_ENGAGEMENTS_FILE} の {COLUMN_ASSIGNMENT_STATE} に知らない値があります"),
         }
-        let overdue = sum_field(
-            CS_ENGAGEMENTS_FILE,
-            COLUMN_STEPS_OVERDUE,
-            field(record, overdue_index),
-        )?;
-        if overdue > 0 {
-            with_overdue += 1;
+        if let Some(overdue_index) = overdue_index {
+            let overdue = sum_field(
+                CS_ENGAGEMENTS_FILE,
+                COLUMN_STEPS_OVERDUE,
+                field(record, overdue_index),
+            )?;
+            if overdue > 0 {
+                with_overdue += 1;
+            }
         }
     }
 
@@ -1004,12 +1011,14 @@ fn cs_engagements_rows(
             NOTE_UNASSIGNED,
         ));
     }
-    items.push((
-        ITEM_WITH_OVERDUE_STEPS,
-        LABEL_WITH_OVERDUE_STEPS,
-        with_overdue_value.as_str(),
-        "",
-    ));
+    if overdue_index.is_some() {
+        items.push((
+            ITEM_WITH_OVERDUE_STEPS,
+            LABEL_WITH_OVERDUE_STEPS,
+            with_overdue_value.as_str(),
+            "",
+        ));
+    }
     for (item, label, value, note) in items {
         rows.push(
             Fields {
