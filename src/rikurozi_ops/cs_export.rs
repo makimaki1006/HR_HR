@@ -42,8 +42,8 @@ use super::summary_export::csv_line;
 pub struct CsExport {
     /// `cs_engagements.csv` の行の数（見出しを除く）。
     pub engagements: usize,
-    /// `cs_steps.csv` の行の数（見出しを除く）。
-    pub open_steps: usize,
+    /// `cs_steps.csv` の行の数（見出しを除く）。段の期限を出さないとき（RL38）は数えないので `None`。
+    pub open_steps: Option<usize>,
 }
 
 /// 書くファイルの名前。途中で失敗したときに、この 2 つを消す。
@@ -210,7 +210,7 @@ pub fn export_cs(conn: &Connection, as_of: &str, out_dir: &Path) -> Result<CsExp
 
     Ok(CsExport {
         engagements: engagement_lines.len(),
-        open_steps: step_lines.len(),
+        open_steps: step_deadlines.then_some(step_lines.len()),
     })
 }
 

@@ -281,7 +281,7 @@ fn 段階の一覧は済んでいない行だけで数が一覧と合う() {
 
     let rows = lines(&out.join("cs_steps.csv"));
     assert_eq!(rows[0], STEPS_HEADER);
-    assert_eq!(summary.open_steps, rows.len() - 1);
+    assert_eq!(summary.open_steps, Some(rows.len() - 1));
 
     // 一覧の steps_todo の合計と同じ数。
     let engagements = lines(&out.join("cs_engagements.csv"));

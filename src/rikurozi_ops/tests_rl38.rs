@@ -10,7 +10,7 @@
 use super::{benchmark_departments, cli, cs, cs_export, db, derive, ingest};
 use super::{pace_export, summary_export, views_export};
 use rusqlite::{params, Connection};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -512,6 +512,97 @@ fn cli_の出力と終了コード() {
     assert_eq!(code, 1, "{err}");
 }
 
+/// `export-pace` の CLI の出力（1 行）。
+fn export_pace_line(path: &Path, out: &Path) -> String {
+    let db_arg = path.display().to_string();
+    let out_arg = out.display().to_string();
+    let (code, stdout, stderr) = run_cli(&[
+        "export-pace",
+        "--db",
+        &db_arg,
+        "--month",
+        MONTH,
+        "--as-of",
+        AS_OF,
+        "--out-dir",
+        &out_arg,
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    stdout
+}
+
+#[test]
+fn 書き出しで表に無い人と古い_id_の人の数を出す() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = engaged_db(&dir);
+
+    // 比べる値を止めているあいだ（既定）は、表を使わないので数を出さない。
+    let line = export_pace_line(&path, &dir.path().join("p0"));
+    assert!(!line.contains("not_in_table"), "{line}");
+
+    set_setting(&path, "benchmark.enabled", "1");
+    // この月にメンバーの行がある人の数（benchmarks.csv の member_id の種類）。
+    let members: BTreeSet<String> = benchmarks(&path, &dir.path().join("p1"))
+        .into_keys()
+        .map(|(member_id, _)| member_id)
+        .collect();
+    assert!(members.contains("m-002") && members.len() >= 2);
+    let n = members.len();
+
+    // 表が空なら、全員が表に無い。
+    let line = export_pace_line(&path, &dir.path().join("p2"));
+    assert!(
+        line.ends_with(&format!(" not_in_table={n} table_stale=0\n")),
+        "{line}"
+    );
+
+    // m-002 を表に入れると、表に無い人が 1 人減る。
+    import(
+        &path,
+        dir.path(),
+        "source,external_id,department\nhubspot_owner,hs-owner-002,fs\n",
+    );
+    let line = export_pace_line(&path, &dir.path().join("p3"));
+    assert!(
+        line.ends_with(&format!(" not_in_table={} table_stale=0\n", n - 1)),
+        "{line}"
+    );
+
+    // 組織の対応表を入れ直して、m-002 の担当の ID が別の member_id に移ったとき:
+    // 表は古い m-002 を指したまま残るので、table_stale が 1 になる。
+    {
+        let conn = db::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO ops_members (member_id, display_name, role, department, cohort, joined_on, left_on)
+             VALUES ('m-201', 'サンプル移し先', 'player', 'fs', NULL, NULL, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE ops_member_identities SET member_id = 'm-201' WHERE member_id = 'm-002'",
+            [],
+        )
+        .unwrap();
+    }
+    let line = export_pace_line(&path, &dir.path().join("p4"));
+    assert!(line.ends_with(" table_stale=1\n"), "{line}");
+
+    // 部署分けの表を流し直すと、新しい ID に結び直して古い人は残らない。
+    import(
+        &path,
+        dir.path(),
+        "source,external_id,department\nhubspot_owner,hs-owner-002,fs\n",
+    );
+    assert_eq!(table(&path).keys().collect::<Vec<_>>(), vec!["m-201"]);
+    let line = export_pace_line(&path, &dir.path().join("p5"));
+    assert!(line.ends_with(" table_stale=0\n"), "{line}");
+
+    // 組織の部署に戻すと、表を使わないので数を出さない。
+    set_setting(&path, "benchmark.department_source", "org");
+    let line = export_pace_line(&path, &dir.path().join("p6"));
+    assert!(!line.contains("not_in_table"), "{line}");
+}
+
 // ---------------------------------------------------------------------
 // 4. 見せ分け（メンバーのフォルダ）
 // ---------------------------------------------------------------------
@@ -595,11 +686,30 @@ fn cs_は既定で段の期限を出さない() {
         let conn = db::open(&path).unwrap();
         cs_export::export_cs(&conn, AS_OF, &basic).unwrap()
     };
-    assert_eq!(result.open_steps, 0);
+    assert_eq!(result.open_steps, None);
     assert!(!basic.join("cs_steps.csv").exists());
     let basic_lines = read_csv(&basic.join("cs_engagements.csv"));
     assert_eq!(basic_lines[0], ENGAGEMENTS_BASIC_HEADER);
     assert!(basic_lines.len() > 1, "サンプルに CS の案件がある");
+
+    // CLI の出力: 段を数えていないので open_steps は「-」（0 と見せない）。
+    let db_arg = path.display().to_string();
+    let cli_out = dir.path().join("cs-cli");
+    let cli_out_arg = cli_out.display().to_string();
+    let (code, stdout, stderr) = run_cli(&[
+        "export-cs",
+        "--db",
+        &db_arg,
+        "--as-of",
+        AS_OF,
+        "--out-dir",
+        &cli_out_arg,
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        stdout,
+        format!("engagements={} open_steps=-\n", result.engagements)
+    );
 
     set_setting(&path, "cs_export.step_deadlines", "1");
     let full = dir.path().join("cs-full");

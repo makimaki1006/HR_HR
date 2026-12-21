@@ -176,6 +176,7 @@ pub fn export_views(
     let mut plan = build_plan(&sources, &units, &member_units)?;
     // メンバーのフォルダを作らない（RL38）。ユニット・全体のフォルダの中身は変わらない
     // （行はユニットの所属で入れているので、メンバーのフォルダが無くてもユニットに入る）。
+    // メンバーの ID の検査（build_plan の中）は作らないときも通す。設定を 1 に戻す前に不備に気づけるように。
     if !member_folders {
         plan.members.clear();
     }

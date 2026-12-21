@@ -152,7 +152,7 @@ cargo run -q --release --bin rikurozi_ops -- export-views --in-dir <作業>/<日
 
 - 対応表が届いたら `--org-provisional` を `--org-dir <対応表のディレクトリ>` に替える（RL10）。
 - 1 月の絞り込み（RL38、2026-12-21 オーナー決定）: `export-views` は既定でメンバーのフォルダを作らない（`views.member_folders` = `0`）。比べる値（`benchmarks.csv`）は既定で見出しだけ（`benchmark.enabled` = `0`）で、部署は部署分けの表から取る（`benchmark.department_source` = `table`）。`export-cs` は既定で段の期限・期限切れ・準備・議事・宿題の列と `cs_steps.csv` を出さない（`cs_export.step_deadlines` = `0`）。どれも `ops_settings` の行を `1`（部署は `org`）にすれば前の作りに戻る。RL38 より前に作った DB は、`run-daily` か `init-db` を 1 回流すと行が入る（`benchmark.enabled` は `0025` の既定 `1` のままの DB だけ `0` になる）。
-- 部署分けの表（管理が作る FS・BPO・CS の 3 区分。現場には頼まない）が届いたら、次で入れてから `benchmark.enabled` を `1` にする。表は手元にだけ置く（コミットしない）。CSV は見出し `source,external_id,department`（`source` は `member`・`hubspot_owner`・`zoom_phone_user`、`department` は `fs`・`bpo`・`cs`）。流すたびに表が丸ごと入れ替わる。対応表に無い ID の行は飛ばし、`unresolved=` に数える。
+- 部署分けの表（管理が作る FS・BPO・CS の 3 区分。現場には頼まない）が届いたら、次で入れてから `benchmark.enabled` を `1` にする。表は手元にだけ置く（コミットしない）。CSV は見出し `source,external_id,department`（`source` は `member`・`hubspot_owner`・`zoom_phone_user`、`department` は `fs`・`bpo`・`cs`）。流すたびに表が丸ごと入れ替わる。対応表に無い ID の行は飛ばし、`unresolved=` に数える。表は取り込んだ時点の `member_id` で持つので、**組織の対応表を入れ直したら（`org-import`）、部署分けの表も流し直す**。`export-pace` は比べる値を出し部署を表から取るとき、出力の末尾に `not_in_table=N table_stale=N`（この月の人のうち表に無い人の数・表の人のうち今の対応表にいない人の数。件数だけ、RL38b）を足す。`table_stale` が 0 でなければ流し直す。`export-cs` は段の期限を出さないとき `open_steps=-` と出す（数えていないので 0 と見せない）。
 
 ```sh
 cargo run -q --release --bin rikurozi_ops -- benchmark-departments --file <部署分けの表の CSV> --db <DB>

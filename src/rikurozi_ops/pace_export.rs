@@ -40,6 +40,29 @@ pub struct PaceExport {
     pub no_target: usize,
     /// `benchmarks.csv` の行の数（見出しを除く）。
     pub benchmarks: usize,
+    /// 部署分けの表の確かめ（RL38b）。比べる値を出し、部署を表から取るときだけ `Some`。
+    pub departments_check: Option<DepartmentsCheck>,
+}
+
+/// 部署分けの表の確かめ（RL38b）。表は取り込んだ時点の `member_id` で持つので、
+/// 組織の対応表を入れ直して `member_id` が変わると、新しい ID の人は黙って「表に無い」になる。
+/// その食い違いに気づけるよう、件数だけを出す（名前・ID は出さない）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DepartmentsCheck {
+    /// この月のメンバーの行がある人のうち、部署分けの表に無い人の数。
+    pub not_in_table: usize,
+    /// 部署分けの表の人のうち、今の対応表（`ops_member_identities`）に 1 行も無い人の数。
+    pub table_stale: usize,
+}
+
+impl DepartmentsCheck {
+    /// CLI の出力に足す部分（先頭の空白つき）。
+    pub fn to_suffix(&self) -> String {
+        format!(
+            " not_in_table={} table_stale={}",
+            self.not_in_table, self.table_stale
+        )
+    }
 }
 
 /// 書くファイルの名前。途中で失敗したときに、この 2 つを消す。
@@ -252,6 +275,14 @@ pub fn export_pace(
     } else {
         build_benchmarks(&members, &settings.benchmark_metrics, settings.min_peers)
     };
+    let departments_check = if settings.benchmark_enabled && settings.departments_from_table {
+        Some(DepartmentsCheck {
+            not_in_table: members.iter().filter(|m| m.department.is_none()).count(),
+            table_stale: benchmark_departments::count_stale(conn)?,
+        })
+    } else {
+        None
+    };
     let benchmark_lines = benchmarks
         .iter()
         .map(|row| benchmark_line(row, &labels))
@@ -284,6 +315,7 @@ pub fn export_pace(
         behind,
         no_target,
         benchmarks: benchmark_lines.len(),
+        departments_check,
     })
 }
 

@@ -35,7 +35,7 @@
 | `src/rikurozi_ops/cli.rs` | `benchmark-departments` の分岐 1 行・`USAGE` 1 行・関数 1 つ |
 | `src/rikurozi_ops/mod.rs` | `pub mod benchmark_departments;` と `#[cfg(test)] mod tests_rl38;` |
 | `src/rikurozi_ops/tests_rl38.rs` | 新規 |
-| `src/rikurozi_ops/tests_rl21.rs`・`tests_rl28.rs`・`tests_rl31.rs`・`tests_rl32.rs`・`tests_rl33.rs`・`tests_rl35.rs`・`tests_rl37.rs` | DB を作る所で、今までの作りの設定（メンバーのフォルダを作る・比べる値を組織の部署で出す・CS の期限を出す）に戻す 1〜3 行。期待値は変えない（`tests_rl35` のマイグレーションのテストの `benchmark.enabled` の既定だけ `0` に直す） |
+| `src/rikurozi_ops/tests_rl21.rs`・`tests_rl28.rs`・`tests_rl31.rs`・`tests_rl32.rs`・`tests_rl33.rs`・`tests_rl35.rs`・`tests_rl37.rs` | DB を作る所で、今までの作りの設定（メンバーのフォルダを作る・比べる値を組織の部署で出す・CS の期限を出す）に戻す 1〜3 行。期待値は変えない（`tests_rl35` のマイグレーションのテストも、準備で `benchmark.enabled` を `1` に戻すので期待値は `1` のまま。マイグレーションの既定 `0` は `tests_rl38` で確かめる） |
 | `docs/rikurozi_ops/sheet-howto.md` | 貼るのは管理用とユニット長用だけ・取り込み操作の回数の目安・比べる値・CS・アポの説明 |
 | `docs/rikurozi_ops/tasks/README.md` | タスクの表に RL38、RL07 の状態、毎日の流し方の注意 |
 | `docs/architecture/rikurozi-ops-jan-mock-plan.md` | §5 に項目 36〜42 |
@@ -69,6 +69,7 @@ benchmark-departments [--db PATH] --file CSV
 - 同じ人に違う部署が 2 回出たらエラー（同じ部署なら 1 回に数える）。見出しが違う・`source`/`department` が知らない値・欄が空はエラー（ファイル名・行番号・理由だけを出し、値は出さない）。
 - 出力: `rows=N members=N unresolved=N fs=N bpo=N cs=N`。
 - 引数の不足・知らない引数は 2、データの誤りは 1。
+- RL38b（PR #658 のレビューの指摘）: 表は取り込んだ時点の `member_id` で持つので、組織の対応表を入れ直して `member_id` が変わると、新しい ID の人は黙って「表に無い」になる。`export-pace` は、比べる値を出し部署を表から取るときだけ、出力の末尾に ` not_in_table=N table_stale=N` を足す（`not_in_table` はこの月のメンバーの行がある人のうち表に無い人の数、`table_stale` は表の人のうち `ops_member_identities` に 1 行も無い人の数。件数だけで ID・名前は出さない）。対応表を入れ直したら部署分けの表も流し直す（sheet-howto に書く）。
 
 ### 3. 比べる値（`export-pace` の `benchmarks.csv`）
 
@@ -87,7 +88,7 @@ benchmark-departments [--db PATH] --file CSV
 `cs_export.step_deadlines = 0` のとき:
 
 - `cs_engagements.csv` の見出しは `engagement_id,hubspot_deal_id,received_date,contract_start_date,contract_type,contract_round,support_pattern,member_id,assignment_state,first_assigned_date,days_to_first_assign,kickoff_held_date,meetings_held`（今の段階・次の段階・段の数と期限切れ・準備・議事・宿題の列を出さない）。行と並び・残す列の値は RL33 のまま。初回 MTG の有無は `kickoff_held_date` が空かどうか。
-- `cs_steps.csv` は書かない。出力の `open_steps=` は 0。
+- `cs_steps.csv` は書かない。出力の `open_steps=` は `-`（数えていないので 0 と見せない。RL38b で 0 から変えた）。
 - `1` のときは RL33 のまま。
 
 ### 6. まとめ（`overview.csv`）
