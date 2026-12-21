@@ -102,7 +102,7 @@ const REASONS: [(&str, &str, &str); 20] = [
     (
         "pending",
         "same_day_duplicate",
-        "同じ日の同じ取引により強い手がかりの録画がある",
+        "同じ日の同じ取引に別の録画が付いている",
     ),
     (
         "pending",

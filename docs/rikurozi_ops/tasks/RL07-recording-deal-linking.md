@@ -64,7 +64,7 @@
      - `LinkInput`: `meeting_id` ＝ `zoom_meeting_id`、`start_jst` ＝ 録画の `start_at` の日本時間の `YYYY-MM-DDTHH:MM`、`topic` ＝ `topic`（NULL は空文字）、`guest_names` ＝ `is_internal=0` の参加者の `display_name`（`not_fetched` は空）。
   4. `link_one` を呼ぶ。
   5. **社名だけで同じ日の案内が無い**（この基盤の決まり。必-7）: 結果が `社名で特定` で、その取引の選んだ回の `scheduled_date` が録画の `start_date` と違えば、pending（`company_without_same_day_invitation`）、候補はその取引 1 つ。件名を使い回した部屋で、昔の案内の取引に付けないため。
-  6. **参加者を取れていない**（この基盤の決まり。必-7）: `participants_status='not_fetched'` で、ここまでの結果が保留なら、reason_code を `participants_not_fetched` にする（候補は `link_one` の候補のまま。5 で保留にしたときは 5 の候補）。結び付いていれば変えない。ただし `no_invitation`（部屋の案内が無い）は変えない（参加者を取れても取引は決まらないので、案内の無いことを理由に残す。2026-12-21 実装時の直し、設計役の案・オーナー未合意）。
+  6. **参加者を取れていない**（この基盤の決まり。必-7）: `participants_status='not_fetched'` で、ここまでの結果が保留なら、reason_code を `participants_not_fetched` にする（候補は `link_one` の候補のまま。5 で保留にしたときは 5 の候補）。結び付いていれば変えない。案内の無い部屋（`no_invitation`）も、参加者を取れていなければ `participants_not_fetched`（候補なし）にする（設計 §5 の 4 のとおり。参加者を取れば「社内だけ」になる場合があり、人が次にやることは参加者を取りに行くことなので。2026-12-21 PR #659 のレビューで、設計と食い違っていた案を直した）。
   - 5・6 で保留にした区切りは `resolve_same_day` に渡さない（`resolve_same_day` は結び付いた結果しか見ないので、渡しても同じ）。
 - 同じ日の重複: 全部の区切りの結果（社内だけを除く）を `resolve_same_day` にまとめて渡す（日付は録画の `start_date`）。`existing` には、手で決めた linked の (deal_id, `start_date`) を入れる（手で決めた結び付けは常に残し、同じ日・同じ取引の弱い自動の結び付けを保留にする。#577 の「前の周回」と同じ扱い）。
 - 読み替えの表（`zoom_id_check` → この基盤の値。表に無い文言が来たらエラーで何も書かない。#577 の文言が変わったことに気づくため）:
@@ -87,7 +87,7 @@
 | 同じ取引に別の録画 | pending | `same_day_duplicate` |
 
 - linked かどうかは `LinkResult::linked()`（`confidence` が `高`）で決め、上の表の status と食い違えばエラー。linked の取引は `LinkResult.deal_id` を数に戻したもの。
-- 保留の候補（必-6）: `LinkResult.candidates`（`"id:取引名 / id:取引名"`、#577 の決まりで 5 件まで）を ` / ` で分け、最初の `:` の前を deal_id として読む。読めない・知らない取引ならエラー。上の 5 で付けた候補はその取引だけ。社内だけ・`no_invitation` は候補なし。
+- 保留の候補（必-6）: `LinkResult.candidates`（`"id:取引名 / id:取引名"`、#577 の決まりで 5 件まで）を、その部屋の候補（`link_one` に渡した `Cand`）から #577 の `short_list` と同じ `id:取引名の先頭 20 文字` を作って先頭から順に当てて読む（取引名に ` / ` や `:` が入っていても読み違えない。` / ` で区切ると、取引名に ` / ` がある 1 件のせいで結び付けの全体が失敗するため）。当てはまる候補が無ければエラー。上の 5 で付けた候補はその取引だけ。社内だけ・`no_invitation` は候補なし。
 - 書く値: `method='auto'`、`rule='link:v1'`、`decided_by='auto:link:v1'`、`decided_at=now`。
 
 `pub fn set_link_manual(conn, segment_id, deal_id: Option<i64>, member_id, now) -> anyhow::Result<()>`
@@ -189,7 +189,9 @@ RL01 の取引名と、`link_one` の社名の部分（`company_key`）: 取引 
 
 **同じミーティング ID の別の形**（サンプルの外に、テストの中で足す。2026-12-21 に足した）
 - 同じ部屋で同じ日に 2 つの取引の予定があり、どちらも予定の時刻と 30 分以内 → pending（`schedule_multiple`）、候補は 2 つの取引。
-- 案内の無い部屋 → pending（`no_invitation`、候補なし）。参加者を取れていなくても `no_invitation` のまま。
+- 案内の無い部屋 → pending（`no_invitation`、候補なし）。参加者を取れていなければ `participants_not_fetched`（候補なし）。
+- 取引名に ` / ` が入っていても、結び付けの全体が止まらず、保留の候補を正しく読む。
+- 値の無い案内は値のある案内より古いとみなす（番号が大きくても、並びが逆でも）。
 - 人が別の録画をある取引に結び付けた日・取引と同じ日に、予定だけで付いた自動の区切り → pending（`same_day_duplicate`）。
 - 同じ回の案内の最新の選び方: `source_updated_at` → `sent_at` → `invitation_id`。
 

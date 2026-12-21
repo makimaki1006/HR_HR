@@ -8,7 +8,7 @@ use super::link::{self, LinkStatus, LinkSummary};
 use super::{cli, db, link_export};
 use crate::deal_note::link::Cand;
 use rusqlite::{params, Connection};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 const NOW: &str = "2027-01-16T00:00:00Z";
@@ -363,14 +363,38 @@ fn recipient_names_are_split_for_cand() {
 
 #[test]
 fn parse_candidates_reads_ids_and_rejects_unknown() {
-    let known: HashSet<i64> = HashSet::from([1, 2]);
+    let cand = |id: &str, name: &str| Cand {
+        deal_id: id.into(),
+        dealname: name.into(),
+        ..Cand::default()
+    };
+    let pool = [
+        cand("1", "取引A"),
+        cand("2", "取引:B"),
+        cand("3", "サンプル / 追加募集"),
+        cand("4", "とても長い取引名とても長い取引名とても長い取引名"),
+    ];
     assert_eq!(
-        link::parse_candidates("1:取引A / 2:取引:B", &known).unwrap(),
+        link::parse_candidates("1:取引A / 2:取引:B", &pool).unwrap(),
         BTreeSet::from([1, 2])
     );
-    assert!(link::parse_candidates("", &known).unwrap().is_empty());
-    assert!(link::parse_candidates("9:知らない", &known).is_err());
-    assert!(link::parse_candidates("x:読めない", &known).is_err());
+    // 取引名に " / " が入っていても読み違えない。
+    assert_eq!(
+        link::parse_candidates("3:サンプル / 追加募集 / 1:取引A", &pool).unwrap(),
+        BTreeSet::from([1, 3])
+    );
+    // 取引名は先頭 20 文字（#577 の short_list と同じ）。
+    let long: String = "とても長い取引名とても長い取引名とても長い取引名"
+        .chars()
+        .take(20)
+        .collect();
+    assert_eq!(
+        link::parse_candidates(&format!("4:{long}"), &pool).unwrap(),
+        BTreeSet::from([4])
+    );
+    assert!(link::parse_candidates("", &pool).unwrap().is_empty());
+    assert!(link::parse_candidates("9:知らない", &pool).is_err());
+    assert!(link::parse_candidates("1:取引A / ", &pool).is_err());
 }
 
 // ---------------------------------------------------------------------
@@ -400,9 +424,9 @@ fn same_room_two_deals_same_time_is_pending() {
     assert_eq!(got, row(20, "pending", None, "schedule_multiple", "4,5"));
 }
 
-/// 案内の無い部屋は no_invitation（候補なし）。参加者を取れていなくても理由を変えない（設計役の案）。
+/// 案内の無い部屋は no_invitation（候補なし）。参加者を取れていなければ participants_not_fetched（設計 §5 の 4）。
 #[test]
-fn room_without_invitation_stays_no_invitation() {
+fn room_without_invitation_is_no_invitation_unless_not_fetched() {
     let mut conn = sample_conn();
     conn.execute_batch(
         "INSERT INTO ops_meeting_recordings
@@ -420,7 +444,7 @@ fn room_without_invitation_stays_no_invitation() {
         got,
         vec![
             row(21, "pending", None, "no_invitation", ""),
-            row(22, "pending", None, "no_invitation", ""),
+            row(22, "pending", None, "participants_not_fetched", ""),
         ]
     );
 }
@@ -451,6 +475,41 @@ fn latest_invitation_falls_back_to_sent_at_and_id() {
         inv(2, Some("2027-01-04T00:00:00Z"), None),
     ];
     assert_eq!(latest_per_occurrence(&c)[0].invitation_id, 1);
+    // 値の無い案内は値のある案内より古い（番号が大きくても、並びが逆でも）。
+    let d = [
+        inv(1, Some("2027-01-05T00:00:00Z"), None),
+        inv(2, None, None),
+    ];
+    assert_eq!(latest_per_occurrence(&d)[0].invitation_id, 1);
+    let e = [
+        inv(2, None, None),
+        inv(1, None, Some("2027-01-01T00:00:00Z")),
+    ];
+    assert_eq!(latest_per_occurrence(&e)[0].invitation_id, 1);
+}
+
+/// 取引名に " / " が入っていても、結び付けの全体を止めない（保留の候補を正しく読む）。
+#[test]
+fn deal_name_with_slash_does_not_stop_linking() {
+    let mut conn = sample_conn();
+    conn.execute_batch(
+        "UPDATE ops_deals SET name = 'サンプル / 追加募集' WHERE deal_id = 4;
+         INSERT INTO ops_meeting_invitations
+           (invitation_id, deal_id, zoom_meeting_id, occurrence_key, scheduled_at, scheduled_date,
+            source, source_key) VALUES
+           (20, 4, 'sample-room-2', 'occ-a', '2027-01-20T01:00:00Z', '2027-01-20', 'hubspot', 'x-20'),
+           (21, 5, 'sample-room-2', 'occ-b', '2027-01-20T01:10:00Z', '2027-01-20', 'hubspot', 'x-21');
+         INSERT INTO ops_meeting_recordings
+           (recording_id, zoom_meeting_uuid, zoom_meeting_id, host_member_id, topic, start_at, start_date,
+            participants_status) VALUES
+           (20, 'u-20', 'sample-room-2', 'm-003', '定例', '2027-01-20T01:05:00Z', '2027-01-20', 'fetched');
+         INSERT INTO ops_meeting_participants VALUES (20, 1, 'ゲスト', 0);
+         INSERT INTO ops_meeting_segments (segment_id, recording_id, seq) VALUES (20, 20, 1);",
+    )
+    .unwrap();
+    link::link_segments(&mut conn, NOW).unwrap();
+    let got = rows(&conn).into_iter().find(|r| r.0 == 20).unwrap();
+    assert_eq!(got, row(20, "pending", None, "schedule_multiple", "4,5"));
 }
 
 // ---------------------------------------------------------------------

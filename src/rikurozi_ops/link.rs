@@ -260,7 +260,8 @@ fn freshness(inv: &Invitation) -> (Option<&str>, i64) {
 /// 1 つの取引の回（最新の案内）の中から、その録画に当てる回を 1 つ選ぶ。
 ///
 /// 録画と同じ業務日の回があれば、予定の時刻が録画の開始にいちばん近い回（同じなら `occurrence_key` の順）。
-/// 無ければ予定がいちばん新しい回（同じなら `occurrence_key` の順）。
+/// 無ければ予定がいちばん新しい回（同じなら `occurrence_key` の順）。録画より後の回が選ばれることもあるが、
+/// `link_one` は同じ日の回しか予定・宛名に使わず、決まり 5 も日付が違えば同じ結果になるので、結果は変わらない。
 pub(super) fn choose_occurrence<'a>(
     occurrences: &[&'a Invitation],
     start_at: &str,
@@ -348,25 +349,49 @@ pub(super) fn build_cand(deal_id: i64, deal: &DealInfo, occurrence: &Invitation)
 
 /// `LinkResult.candidates`（`"id:取引名 / id:取引名"`）から deal_id を読む。
 ///
-/// 最初の `:` の前を deal_id とする。読めない・知らない取引ならエラー（取引名はエラーに出さない）。
-pub fn parse_candidates(text: &str, known: &HashSet<i64>) -> Result<BTreeSet<i64>> {
+/// 文字列を ` / ` で区切らず、その部屋の候補 `pool`（`link_one` に渡した `Cand`）から
+/// #577 の `short_list` と同じ `id:取引名の先頭 20 文字` を作り、先頭から当てはまるものを順に取る
+/// （取引名に ` / ` や `:` が入っていても読み違えない）。当てはまる候補が無ければエラー（取引名はエラーに出さない）。
+pub fn parse_candidates(text: &str, pool: &[Cand]) -> Result<BTreeSet<i64>> {
     let mut out = BTreeSet::new();
-    if text.trim().is_empty() {
+    if text.is_empty() {
         return Ok(out);
     }
-    for part in text.split(" / ") {
-        let id_text = part
-            .split_once(':')
-            .map(|(id, _)| id)
-            .ok_or_else(|| anyhow!("結び付けの候補の形が違います"))?;
-        let id: i64 = id_text
-            .trim()
+    let labels: Vec<(String, &str)> = pool
+        .iter()
+        .map(|c| {
+            (
+                format!(
+                    "{}:{}",
+                    c.deal_id,
+                    c.dealname.chars().take(20).collect::<String>()
+                ),
+                c.deal_id.as_str(),
+            )
+        })
+        .collect();
+    let mut rest = text;
+    loop {
+        // 当てはまる候補のうち、いちばん長いもの（後ろが終わりか ` / `）。
+        let found = labels
+            .iter()
+            .filter(|(label, _)| {
+                rest.strip_prefix(label.as_str())
+                    .is_some_and(|after| after.is_empty() || after.starts_with(" / "))
+            })
+            .max_by_key(|(label, _)| label.len());
+        let Some((label, deal_id)) = found else {
+            bail!("結び付けの候補がこの部屋の取引に当てはまりません");
+        };
+        let id: i64 = deal_id
             .parse()
             .map_err(|_| anyhow!("結び付けの候補の取引 ID が読めません"))?;
-        if !known.contains(&id) {
-            bail!("結び付けの候補が知らない取引です（deal_id={id}）");
-        }
         out.insert(id);
+        rest = &rest[label.len()..];
+        match rest.strip_prefix(" / ") {
+            Some(next) => rest = next,
+            None => break,
+        }
     }
     Ok(out)
 }
@@ -379,6 +404,8 @@ enum Outcome {
         result: Box<LinkResult>,
         /// 上書き（この基盤の決まりで保留にしたときの理由と候補）。
         override_: Option<(String, BTreeSet<i64>)>,
+        /// その部屋の候補（`link_one` に渡した `Cand`。保留の候補を読むのに使う）。
+        pool: Vec<Cand>,
     },
 }
 
@@ -391,6 +418,7 @@ fn local_rules(
     chosen_date: Option<&str>,
     participants_fetched: bool,
     known: &HashSet<i64>,
+    pool: &[Cand],
 ) -> Result<Option<(String, BTreeSet<i64>)>> {
     let mut override_: Option<(String, BTreeSet<i64>)> = None;
     // 5. 社名だけで同じ日の案内が無い。
@@ -401,15 +429,13 @@ fn local_rules(
             BTreeSet::from([deal_id]),
         ));
     }
-    // 6. 参加者を取れていない（ここまでの結果が保留なら）。
-    //    案内が無い（no_invitation）は理由を変えない（参加者があっても決まらないため。設計役の案）。
+    // 6. 参加者を取れていない（ここまでの結果が保留なら。案内の無い部屋も含む。設計 §5 の 4）。
     if !participants_fetched {
         let pending_now = override_.is_some() || !result.linked();
-        let (_, reason) = map_check(&result.zoom_id_check)?;
-        if pending_now && (override_.is_some() || reason != REASON_NO_INVITATION) {
+        if pending_now {
             let candidates = match override_.take() {
                 Some((_, candidates)) => candidates,
-                None => parse_candidates(&result.candidates, known)?,
+                None => parse_candidates(&result.candidates, pool)?,
             };
             override_ = Some((REASON_PARTICIPANTS_NOT_FETCHED.to_string(), candidates));
         }
@@ -438,7 +464,11 @@ fn to_decision(segment_id: i64, outcome: &Outcome, known: &HashSet<i64>) -> Resu
             reason_code: REASON_INTERNAL_ONLY.to_string(),
             candidates: BTreeSet::new(),
         }),
-        Outcome::Linked { result, override_ } => {
+        Outcome::Linked {
+            result,
+            override_,
+            pool,
+        } => {
             let (status, reason) = map_check(&result.zoom_id_check)?;
             if (status == LinkStatus::Linked) != result.linked() {
                 bail!(
@@ -466,7 +496,7 @@ fn to_decision(segment_id: i64, outcome: &Outcome, known: &HashSet<i64>) -> Resu
             let candidates = if reason == REASON_NO_INVITATION {
                 BTreeSet::new()
             } else {
-                parse_candidates(&result.candidates, known)?
+                parse_candidates(&result.candidates, pool)?
             };
             Ok(Decision {
                 segment_id,
@@ -547,7 +577,7 @@ pub fn link_segments(conn: &mut Connection, now: &str) -> Result<LinkSummary> {
         }
         let mut zmap: HashMap<String, Vec<Cand>> = HashMap::new();
         if !cands.is_empty() {
-            zmap.insert(seg.zoom_meeting_id.clone(), cands);
+            zmap.insert(seg.zoom_meeting_id.clone(), cands.clone());
         }
         let parts = input_parts(
             &seg.zoom_meeting_id,
@@ -573,12 +603,14 @@ pub fn link_segments(conn: &mut Connection, now: &str) -> Result<LinkSummary> {
             chosen_date,
             seg.participants_fetched,
             &known,
+            &cands,
         )?;
         outcomes.push((
             seg,
             Outcome::Linked {
                 result: Box::new(result),
                 override_,
+                pool: cands,
             },
         ));
     }
@@ -591,6 +623,7 @@ pub fn link_segments(conn: &mut Connection, now: &str) -> Result<LinkSummary> {
                 Outcome::Linked {
                     result,
                     override_: None,
+                    ..
                 } => Some((seg.start_date.clone(), result.as_mut())),
                 _ => None,
             })
