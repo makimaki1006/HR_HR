@@ -27,6 +27,7 @@ const YOMI_B: (&str, &str) = ("21724969", "52035890");
 const YOMI_A: (&str, &str) = ("21724969", "52035891");
 const WON: (&str, &str) = ("21724969", "52017683");
 const LEAD: (&str, &str) = ("62583420", "rl39-lead");
+const NEW_LEAD: (&str, &str) = ("913508269", "rl39-new-lead");
 
 /// 取引（主キー, 作成時刻, 契約種別, ステージの記録 (pipeline, stage), 入った時刻）。
 type Deal = (
@@ -145,7 +146,7 @@ fn new_db(dir: &tempfile::TempDir) -> PathBuf {
     db::migrate(&mut conn, NOW).unwrap();
     db::load_sample(&mut conn).unwrap();
     add_calendar(&conn);
-    add_deals(&conn);
+    add_deals(&conn, &DEALS);
     path
 }
 
@@ -170,8 +171,8 @@ fn add_calendar(conn: &Connection) {
     }
 }
 
-fn add_deals(conn: &Connection) {
-    for (deal_id, created_at, contract_type, records) in DEALS {
+fn add_deals(conn: &Connection, deals: &[Deal]) {
+    for &(deal_id, created_at, contract_type, records) in deals {
         let (last_pipeline, last_stage) = records.last().unwrap().0;
         conn.execute(
             "INSERT INTO ops_deals
@@ -340,10 +341,10 @@ fn 直接作った取引は商談に数えず_受注で作った取引は成約�
     derive_v1(&path);
     let conn = db::open(&path).unwrap();
 
-    // 102: Aヨミで作って受注。商談 0 件、成約は受注に入った日の 1 件、ヨミは今までどおり。
+    // 102: Aヨミで作って受注。商談 0 件・ヨミ 0 件、成約は受注に入った日の 1 件。
     assert_eq!(days_of(&conn, 102, "meeting_held"), Vec::<String>::new());
     assert_eq!(days_of(&conn, 102, "won"), strings(&["2027-02-20"]));
-    assert_eq!(days_of(&conn, 102, "yomi"), strings(&["2027-02-15"]));
+    assert_eq!(days_of(&conn, 102, "yomi"), Vec::<String>::new());
     // 103: 受注で作った取引は商談も成約も 0 件。
     assert!(
         events_of(&conn, 103).is_empty(),
@@ -575,6 +576,59 @@ fn 設定の行が無いか形が違うと出来事を変えない() {
 // ---------------------------------------------------------------------
 
 #[test]
+fn 手で変えた設定は0032で値も説明も書き換えない() {
+    // 0031 まで当てた DB で継続・再契約の設定だけを手で変え、0032 を当てる。
+    let mut conn = db::open_in_memory().unwrap();
+    let before_0032: Vec<(&str, &str)> = db::MIGRATIONS
+        .iter()
+        .copied()
+        .filter(|(name, _)| *name < "0032")
+        .collect();
+    db::migrate_with(&mut conn, &before_0032, NOW).unwrap();
+    let hand_value = "継続契約,再契約,手で足した種別";
+    conn.execute(
+        "UPDATE ops_settings SET value = ?1, note = '手で書いた説明'
+          WHERE key = 'funnel.fs_renewal_contract_types'",
+        params![hand_value],
+    )
+    .unwrap();
+    let note_of = |conn: &Connection, metric: &str| -> String {
+        conn.query_row(
+            "SELECT COALESCE(note, '') FROM ops_metric_definitions
+              WHERE metric = ?1 AND valid_to_month IS NULL",
+            params![metric],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let won_note = note_of(&conn, "won");
+    db::migrate(&mut conn, NOW).unwrap();
+
+    let setting = |key: &str| -> (String, String) {
+        conn.query_row(
+            "SELECT value, note FROM ops_settings WHERE key = ?1",
+            params![key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    };
+    // 手で変えた行は値も説明も残る。成約の指標の説明も足さない。
+    assert_eq!(
+        setting("funnel.fs_renewal_contract_types"),
+        (hand_value.to_string(), "手で書いた説明".to_string())
+    );
+    assert_eq!(note_of(&conn, "won"), won_note);
+    // 既定のままの行は値と説明を新しい既定にする。
+    let (value, note) = setting("funnel.skip_created_stage");
+    assert_eq!(value, "meeting_held,yomi,won");
+    assert!(note.contains("2026-12-21 オーナー決定"), "{note}");
+    assert!(
+        note_of(&conn, "yomi").contains("作ったときの段のヨミは数えない"),
+        "yomi"
+    );
+}
+
+#[test]
 fn マイグレーションが設定の行を既定で入れる() {
     let conn = {
         let mut conn = db::open_in_memory().unwrap();
@@ -583,8 +637,11 @@ fn マイグレーションが設定の行を既定で入れる() {
     };
     for (key, value) in [
         ("funnel.meeting_held_count", "entry_month"),
-        ("funnel.skip_created_stage", "meeting_held,won"),
-        ("funnel.fs_renewal_contract_types", "継続契約,再契約"),
+        ("funnel.skip_created_stage", "meeting_held,yomi,won"),
+        (
+            "funnel.fs_renewal_contract_types",
+            "継続契約,再契約,FS - 再契約",
+        ),
     ] {
         let found: String = conn
             .query_row(
@@ -623,4 +680,202 @@ fn マイグレーションが設定の行を既定で入れる() {
             });
         assert!(result.is_err(), "{view} が設定の行なしで読めた");
     }
+}
+
+// ---------------------------------------------------------------------
+// 8. 境目（RL39b）: 日本時間の月・作成時の記録の 60 秒・商談済リードからの戻り
+// ---------------------------------------------------------------------
+
+/// 境目を確かめる取引。`new_db` の取引とは別に、このテストの DB にだけ足す。
+const EDGE_DEALS: [Deal; 9] = [
+    // 111: 2/28 16:00 UTC（日本時間 3/1 01:00）に商談実施 → 商談済リード → 3/10 にアポから入り直す。
+    // 日本時間の月なら 2 回とも 3 月なので 1 件。UTC の月で区切ると 2 月と 3 月の 2 件になる。
+    (
+        111,
+        "2027-02-01T01:00:00Z",
+        None,
+        &[
+            (APO, "2027-02-20T01:00:00Z"),
+            (MEETING, "2027-02-28T16:00:00Z"),
+            (LEAD, "2027-03-05T01:00:00Z"),
+            (APO, "2027-03-08T01:00:00Z"),
+            (MEETING, "2027-03-10T01:00:00Z"),
+        ],
+    ),
+    // 112〜114: 作成時刻の 59・60・61 秒後に商談実施で始まる。
+    (
+        112,
+        "2027-02-22T01:00:00Z",
+        None,
+        &[(MEETING, "2027-02-22T01:00:59Z")],
+    ),
+    (
+        113,
+        "2027-02-23T01:00:00Z",
+        None,
+        &[(MEETING, "2027-02-23T01:01:00Z")],
+    ),
+    (
+        114,
+        "2027-02-24T01:00:00Z",
+        None,
+        &[(MEETING, "2027-02-24T01:01:01Z")],
+    ),
+    // 115・116: 商談 → 商談済リード（失注）→ アポを通らずに商談の段へ戻る（2026-12-21 オーナー決定: 数える）。
+    (
+        115,
+        "2027-02-01T00:00:00Z",
+        None,
+        &[
+            (APO, "2027-02-01T01:00:00Z"),
+            (MEETING, "2027-02-03T01:00:00Z"),
+            (LEAD, "2027-02-10T01:00:00Z"),
+            (MEETING, "2027-03-05T01:00:00Z"),
+        ],
+    ),
+    (
+        116,
+        "2027-02-01T00:00:00Z",
+        None,
+        &[
+            (APO, "2027-02-01T01:00:00Z"),
+            (MEETING, "2027-02-03T01:00:00Z"),
+            (NEW_LEAD, "2027-02-10T01:00:00Z"),
+            // 商談済リードどうしの移りは戻りでない（数えると 3 月の 1 件が 3/2 になる）。
+            (LEAD, "2027-03-02T01:00:00Z"),
+            (YOMI_A, "2027-03-20T01:00:00Z"),
+        ],
+    ),
+    // 119: 商談 → 新 商談実施済リード（失注）→ アポを通らずに商談実施へ直接戻る。
+    (
+        119,
+        "2027-02-01T00:00:00Z",
+        None,
+        &[
+            (APO, "2027-02-01T01:00:00Z"),
+            (MEETING, "2027-02-03T01:00:00Z"),
+            (NEW_LEAD, "2027-02-10T01:00:00Z"),
+            (MEETING, "2027-03-05T01:00:00Z"),
+        ],
+    ),
+    // 117: Bヨミで作り、のちに Aヨミ。作成時の段の Bヨミは数えず、Aヨミは数える。
+    (
+        117,
+        "2027-02-26T01:00:00Z",
+        None,
+        &[
+            (YOMI_B, "2027-02-26T01:00:00Z"),
+            (YOMI_A, "2027-03-03T01:00:00Z"),
+        ],
+    ),
+    // 118: 契約種別の頭に「FS - 」の付いた再契約。
+    (
+        118,
+        "2027-02-25T00:00:00Z",
+        Some("FS - 再契約"),
+        &[
+            (MEETING, "2027-03-11T01:00:00Z"),
+            (WON, "2027-03-16T01:00:00Z"),
+        ],
+    ),
+];
+
+fn new_edge_db(dir: &tempfile::TempDir) -> PathBuf {
+    let path = new_db(dir);
+    add_deals(&db::open(&path).unwrap(), &EDGE_DEALS);
+    derive_v1(&path);
+    path
+}
+
+fn meeting_keys(conn: &Connection, deal_id: i64) -> Vec<String> {
+    conn.prepare(
+        "SELECT source_event_key FROM ops_funnel_events
+          WHERE deal_id = ?1 AND event_type = 'meeting_held' ORDER BY occurred_at",
+    )
+    .unwrap()
+    .query_map(params![deal_id], |row| row.get(0))
+    .unwrap()
+    .map(|row| row.unwrap())
+    .collect()
+}
+
+#[test]
+fn 再商談の月は日本時間で区切る() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = new_edge_db(&dir);
+    let conn = db::open(&path).unwrap();
+
+    // 2/28 16:00 UTC は日本時間 3/1。3/10 の入り直しと同じ月なので 1 件（いちばん早い 3/1）。
+    assert_eq!(
+        days_of(&conn, 111, "meeting_held"),
+        strings(&["2027-03-01"])
+    );
+    assert_eq!(
+        meeting_keys(&conn, 111),
+        strings(&["derive:v1:meeting_held:rl39-111:2027-03"])
+    );
+}
+
+#[test]
+fn 作成時の記録は60秒までで61秒からは数える() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = new_edge_db(&dir);
+    let conn = db::open(&path).unwrap();
+
+    // 59 秒・60 秒は作成時の記録なので商談に数えない。
+    assert_eq!(days_of(&conn, 112, "meeting_held"), Vec::<String>::new());
+    assert_eq!(days_of(&conn, 113, "meeting_held"), Vec::<String>::new());
+    // 61 秒は作成時の記録でないので数える。
+    assert_eq!(
+        days_of(&conn, 114, "meeting_held"),
+        strings(&["2027-02-24"])
+    );
+}
+
+#[test]
+fn 商談済リードからアポを通らずに戻った取引は再商談に数える() {
+    // 2026-12-21 オーナー決定。失注の行き先から失注の元のパイプラインへ戻った記録は段の外から入ったとみなす。
+    let dir = tempfile::tempdir().unwrap();
+    let path = new_edge_db(&dir);
+    let conn = db::open(&path).unwrap();
+
+    // 失注（商談パイプラインから商談済リード・新 商談実施済リードへ）は数える。
+    for deal_id in [115, 116, 119] {
+        assert_eq!(
+            days_of(&conn, deal_id, "lost"),
+            strings(&["2027-02-10"]),
+            "{deal_id}"
+        );
+    }
+    // 115: 商談済リード → 商談実施（3/5）は再商談。
+    assert_eq!(
+        days_of(&conn, 115, "meeting_held"),
+        strings(&["2027-02-03", "2027-03-05"])
+    );
+    // 119: 新 商談実施済リード → 商談実施（3/5）も再商談。
+    assert_eq!(
+        days_of(&conn, 119, "meeting_held"),
+        strings(&["2027-02-03", "2027-03-05"])
+    );
+    // 116: 新 商談実施済リード → 商談済リード（3/2）は戻りでなく、Aヨミ（3/20）が再商談。
+    assert_eq!(
+        days_of(&conn, 116, "meeting_held"),
+        strings(&["2027-02-03", "2027-03-20"])
+    );
+}
+
+#[test]
+fn 作成時の段のヨミは数えず_頭にエフエスの付いた再契約は成約から外す() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = new_edge_db(&dir);
+    let conn = db::open(&path).unwrap();
+
+    // 117: Bヨミで作った取引。作成時の Bヨミは数えず、のちの Aヨミは数える。
+    assert_eq!(days_of(&conn, 117, "yomi"), strings(&["2027-03-03"]));
+    // 118: 「FS - 再契約」の成約（3/16）は won に入らず、別に出す。
+    assert_eq!(days_of(&conn, 118, "won"), strings(&["2027-03-16"]));
+    let won = view_days(&conn, "ops_v_member_daily_metrics", "won");
+    assert_eq!(won.get("2027-03-16"), None, "{won:?}");
+    let renewals = view_days(&conn, "ops_v_member_daily_won_renewals", "won_renewal");
+    assert_eq!(renewals.get("2027-03-16"), Some(&1), "{renewals:?}");
 }

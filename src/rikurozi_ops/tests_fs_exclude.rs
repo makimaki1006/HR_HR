@@ -7,7 +7,8 @@
 //! - 取引 1: `CS-継続契約`（空白なし）→ 外す
 //! - 取引 2: `CS - 継続契約`（ハイフンの前後に半角の空白）→ 外す
 //! - 取引 3: `既存 CS - 継続契約`（頭が違う。前方一致でない）→ 外さない
-//! - 取引 4: `FS - 再契約`（別の頭）→ 外さない
+//! - 取引 4: `FS - 再契約`（別の頭）→ 外さない。ただし成約だけは再契約として外す
+//!   （`funnel.fs_renewal_contract_types`、2026-12-21 オーナー決定。RL39b）
 //!
 //! 比べ方を元に戻すと（空白を除かない）、取引 2 が外れなくなり、ここのテストが落ちる。
 
@@ -107,13 +108,19 @@ fn 予実のビューは空白の有無によらず頭で外す() {
     let conn = db::open(&new_db(&dir)).unwrap();
     add_cases(&conn);
 
-    for column in ["appointments", "meetings_held", "yomi", "won"] {
+    for column in ["appointments", "meetings_held", "yomi"] {
         assert_eq!(
             days(&conn, "ops_v_member_daily_metrics", column),
             expected(),
             "ops_v_member_daily_metrics の {column}"
         );
     }
+    // 成約: 取引 4（`FS - 再契約`）は再契約として外し、取引 3 だけ。
+    assert_eq!(
+        days(&conn, "ops_v_member_daily_metrics", "won"),
+        BTreeMap::from([("2027-03-03".to_string(), 1)]),
+        "ops_v_member_daily_metrics の won"
+    );
 }
 
 #[test]

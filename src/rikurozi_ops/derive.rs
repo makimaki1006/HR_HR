@@ -427,6 +427,19 @@ fn matches_event_type(
         .any(|rule| rule.event_type == event_type && rule_matches(rule, record, previous_pipeline))
 }
 
+/// 失注の行き先から、失注の元のパイプラインへ戻った移りか（RL39b）。
+///
+/// 決まりの表の `lost` の行（行き先 `pipeline`・元 `from_pipeline`）を逆向きに辿る。
+/// 版 1 では 商談済リード・新 商談実施済リード → 商談パイプライン。
+/// 行き先どうし（商談済リード → 新 商談実施済リード）の移りは当たらない。
+fn returns_from_lost(rules: &[Rule], previous: &StageRecord, record: &StageRecord) -> bool {
+    rules.iter().any(|rule| {
+        rule.event_type == "lost"
+            && rule.pipeline == previous.pipeline
+            && rule.from_pipeline.as_deref() == Some(record.pipeline.as_str())
+    })
+}
+
 /// 同じ月か（`YYYY-MM`）。
 fn same_month(date: &str, other: &str) -> bool {
     match (date.get(..7), other.get(..7)) {
@@ -625,9 +638,12 @@ fn collect_candidates(
             let occurred_date = time::jst_date(&record.entered_at)?;
             let created_stage = is_created_stage(index, &record.entered_at, &created_at);
             // 前の記録が商談の決まりに当たるか（RL39: 商談は段の外から入った記録だけ）。
+            // ただし失注の行き先（商談済リードなど）から、失注の元のパイプラインへ戻った記録は
+            // 段の外から入り直したとみなす（2026-12-21 オーナー決定: アポを通らずに戻った再商談も数える）。
             let previous_in_meeting = index.checked_sub(1).is_some_and(|i| {
                 let before = i.checked_sub(1).map(|j| records[j].pipeline.as_str());
                 matches_event_type(rules, "meeting_held", &records[i], before)
+                    && !returns_from_lost(rules, &records[i], record)
             });
             for rule in rules {
                 if !rule_matches(rule, record, previous) {
