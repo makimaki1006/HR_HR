@@ -29,6 +29,8 @@ pub mod apo_call;
 pub mod apo_events;
 pub mod apo_link;
 pub mod apo_rank;
+pub mod asr;
+pub mod asr_redo;
 pub mod checks;
 pub mod config;
 pub mod contact;
@@ -46,6 +48,7 @@ pub mod live_dials;
 /// 行・印の読み込みのメモリ計測 (`#[ignore]` のテストだけ。手順は中のコメント)
 #[cfg(test)]
 mod memory_bench;
+pub mod progress;
 pub mod routes;
 pub mod scope;
 pub mod slack;
