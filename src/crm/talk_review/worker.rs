@@ -1658,6 +1658,7 @@ impl<Z: TranscriptSource + 'static, J: Judge + 'static> Worker<Z, J> {
                     self.apo_scan_day = Some(today);
                     // 9/1 からそろったので画面に出してよい (書けていない分はメモリにあり、次の周回で書く)
                     st.counts.set_ready();
+                    st.counts.set_scanned();
                 }
                 Err(e) => {
                     tracing::warn!(error = %e.error_kind(), "talk review: apo events rescan failed")
