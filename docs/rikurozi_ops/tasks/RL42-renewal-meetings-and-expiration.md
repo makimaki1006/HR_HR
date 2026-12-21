@@ -8,7 +8,7 @@
   3. 契約満了日（取引の項目 `contract_expiration_date`）を受け渡しに足して取り込む。読むだけで、満了前の継続 MTG の抜けを見るのに使う。
 - 設計役の案（オーナー未合意）: 契約の回の区切り方（下の 2.）、継続MTG とヨミの両方があるときの扱いの細部、前の数え方で作った行の直し方、書き出しの列の名前と位置、「満了前の継続 MTG の抜け」の印（下の 5.、実装しない）。
 - 外部サービス: **リポジトリのコードは触らない**（受け渡しのファイルを読むだけ）。受け渡しを作るのはリポジトリの外のスクリプト（HubSpot を読むだけ）。
-- マイグレーション番号: `0032`（`0031` は RL41）
+- マイグレーション番号: `0033`（`0031` は RL41、`0032` は RL39b）
 - 決まり: [`README.md`](README.md)。受け渡しの形: [`data-request.md`](../data-request.md) 3 章
 
 ## 目的
@@ -21,7 +21,7 @@ RL41 で CS の MTG を初回・定期・継続の 3 つで数えるようにし
 
 | ファイル | 内容 |
 |---|---|
-| `src/rikurozi_ops/migrations/0032_cs_renewal_rounds.sql` | 新規。ヨミ 4 段を継続 MTG のステージに足す。契約の回の終わりの表 `ops_cs_renewal_round_ends` |
+| `src/rikurozi_ops/migrations/0033_cs_renewal_rounds.sql` | 新規。ヨミ 4 段を継続 MTG のステージに足す。契約の回の終わりの表 `ops_cs_renewal_round_ends` |
 | `src/rikurozi_ops/db.rs` | `MIGRATIONS` に 1 行 |
 | `src/rikurozi_ops/cs_meetings.rs` | `sync_meetings` で継続 MTG を契約の回ごとに 1 件にする。前の数え方で作った行の付け替えと余分な行の削除 |
 | `src/rikurozi_ops/hubspot_export.rs` | 取引の読む項目に `contract_expiration_date`（定数だけ） |
@@ -36,7 +36,7 @@ RL41 で CS の MTG を初回・定期・継続の 3 つで数えるようにし
 
 ## やること
 
-### 1. 継続 MTG のステージ（`0032`）
+### 1. 継続 MTG のステージ（`0033`）
 
 `ops_cs_meeting_stage_map` に、ヨミ 4 段を `renewal`・`seq` NULL で足す。
 
@@ -67,7 +67,7 @@ RL41 で CS の MTG を初回・定期・継続の 3 つで数えるようにし
 
 ### 3. 前の数え方（RL41 まで）で作った行の直し
 
-`0032` を当てた DB で `cs-meetings-sync` を流すと、次のように直す（何度流しても同じ）。
+`0033` を当てた DB で `cs-meetings-sync` を流すと、次のように直す（何度流しても同じ）。
 
 - 同じ回の別の記録に結び付いた継続 MTG の行（前の数え方で継続MTG のステージから作った行）があれば、その行を回のいちばん早い記録に **付け替える**（`cs_meeting_id` は変えない。準備・議事・宿題が残る）。
   - `source = 'hubspot'` の行: `source_key`・`held_at`・`held_date` を早い記録のものにする。
@@ -108,7 +108,7 @@ RL41 で CS の MTG を初回・定期・継続の 3 つで数えるようにし
 ## 受け入れ条件
 
 - `cargo test --lib rikurozi_ops` が通る（既存のテストは上の期待値の直しだけ）。
-- 本物のデータ（手元。件数は PR に書かない）で、`init-db`（`0032` が当たる）→ `contract_expiration_date` を足した受け渡しの `hubspot-export` → `ingest` → `cs-meetings-sync` → `export-cs` が通り、継続 MTG の月ごとの数が 2026-05 以降も出ること、契約満了日が入った CS の案件があることを確かめる。
+- 本物のデータ（手元。件数は PR に書かない）で、`init-db`（`0033` が当たる）→ `contract_expiration_date` を足した受け渡しの `hubspot-export` → `ingest` → `cs-meetings-sync` → `export-cs` が通り、継続 MTG の月ごとの数が 2026-05 以降も出ること、契約満了日が入った CS の案件があることを確かめる。
 
 ## やらないこと
 
