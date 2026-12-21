@@ -46,6 +46,7 @@
 | [RL36](RL36-run-daily-cs.md) | 毎日の取り込み（`run-daily`）に CS の分類と MTG の取り込みを入れる | RL05・RL06・RL24 | 触らない | なし |
 | [RL38](RL38-jan-scope-narrowing.md) | 業務フローのレビューで決まった 1 月の絞り込み（貼る範囲・比べる値・CS の期限・アポの数え方） | RL21・RL28・RL33・RL35・RL37 | 触らない | `0027` |
 | [RL39](RL39-meeting-won-counting.md) | 商談・成約の数え方を営業KPI にそろえる（再商談・直接作った取引・継続と再契約） | RL04・RL16・RL25・RL38 | 触らない | `0029` |
+| [RL40](RL40-meeting-handoff-import.md) | 録画と会議の案内の受け渡しを取り込む（RL07 の結び付けを本物のデータで流す） | RL07 | 触らない（受け渡しのファイルを読むだけ） | `0030` |
 
 - RL02 と RL03 は RL01 のマージ後に並べて進められる。RL04 からは RL04 → RL05 → RL06 → RL07 の順（前のタスクのサンプルと出来事を使う）。RL07 の前提の HR_HR PR #577 はマージ済みで、1 月に入れる（2026-12-21 オーナー決定）。RL08 は RL03 のあと、RL04〜RL07 と並べて進められる。RL09 は RL06 のあと、RL07 と並べて進められる。
 - [仮] と書いた値（進め方の型・割り振りの重み・配布の件数・回の結果を見る日数など）は、`ops_settings` などの表の行で持ち、コードに書かない。オーナーの業務に合わせて後で行を変えて直す前提。
@@ -89,7 +90,7 @@ RL01〜RL09 がすべてマージされたら、**1 つの DB で** 次を通し
 - 第 6 波: RL25 と RL26 は `summary_export.rs`（`FILE_NAMES`・`metrics.csv` の行）と `tests_rl18.rs` の同じテストを触るので、RL26 は RL25 のマージのあとに始める。第 5 波（RL21〜RL24）とは `summary_export.rs` を共有しない（RL21〜RL24 はこのファイルを触らない）ので、RL25 は第 5 波と並べて進められる。共通ファイルは決まりどおり 1 行ずつ（RL25 `0019`・RL26 `0020`）。RL25・RL26 の新しいファイル（`meetings_level.csv` は `scope_type`/`scope_id`、`batches_old.csv` は `member_id`）は、RL21 の列の決まりでそのまま人・ユニットごとに分かれる。
 - 第 7 波の 3 本は互いを待たない。触るコードのファイルが重ならない（RL27 は `stale_export.rs`、RL28 は `views_export.rs` と `tests_rl21.rs`、RL29 は `summary_export.rs`）。共通ファイルは決まりどおり 1 行ずつ: 3 本とも `mod.rs`（`#[cfg(test)] mod tests_rlNN;` の 1 行）、RL27・RL28 は `db.rs` の `MIGRATIONS` に 1 行（RL27 `0021`・RL28 `0022`）。`cli.rs` はどれも触らない。
 - 第 8 波: RL30 と RL31 は触るコードのファイルが重ならない（RL30 は `summary_export.rs` と `tests_rl29.rs` の定数 1 つ、RL31 は `views_export.rs` と新しい `views_wide.rs`）。RL32 は RL31 が `pub(super)` にした `views_export.rs` の型と、RL31 が足した呼び出しの場所を使うので、RL31 のマージのあとに始める。RL32 と RL30 は重ならない。共通ファイルは `mod.rs` だけ（RL30 は `#[cfg(test)] mod tests_rl30;` の 1 行、RL31・RL32 は `mod views_wide;`・`mod views_overview;`（`pub` を付けない）とテストの 2 行）。マイグレーション・`cli.rs`・`db.rs` はどれも触らない。RL31・RL32 の新しいファイル（`members_wide.csv`・`overview.csv`）は `export-views` が書く出力で、`export-views` の入力の列の決まり（RL21）は変えない。
-- マイグレーション `0026` は、決定 11 の比べ方の直し（契約種別の半角の空白を無視する。タスクの番号なし、2026-12-20）が使った。`0027` は RL38 が使った。RL07 は `0028`（予約していた `0007` は使わない）。`0029` は RL39 が使った。次のタスクは `0030` から。
+- マイグレーション `0026` は、決定 11 の比べ方の直し（契約種別の半角の空白を無視する。タスクの番号なし、2026-12-20）が使った。`0027` は RL38 が使った。RL07 は `0028`（予約していた `0007` は使わない）。`0029` は RL39 が使った。`0030` は RL40 が使った。次のタスクは `0031` から。
 - 組織の対応表と月の目標は、モック版の形が固まるまで仮の 1 チーム（RL18）。第 5 波はどれも DB の所属（`ops_unit_memberships`）から人・ユニットを決めるので、対応表を `org-import` で入れ替えればコードを変えずに本当のユニットで分かれる。
 
 ### 1 月の流し方（本物のデータ。手元で人が流す）
@@ -111,6 +112,9 @@ cargo run -q --bin rikurozi_ops -- derive-events
 cargo run -q --bin rikurozi_ops -- match-calls
 cargo run -q --bin rikurozi_ops -- detect-batches
 cargo run -q --bin rikurozi_ops -- cs-sync
+# 3b. 録画と取引の結び付け（RL40・RL07。受け渡しは data-request.md 7 章）
+cargo run -q --bin rikurozi_ops -- meetings-import --recordings <受け渡し>/zoom_meetings --invitations <受け渡し>/hubspot_invitations
+cargo run -q --bin rikurozi_ops -- link-recordings
 # 4. 点検（RL13）→ 人が見て対応表・決まりの表を直す → 3 からやり直す
 cargo run -q --bin rikurozi_ops -- ops-check --from 2026-09-01 --to <日> --out-dir data/rikurozi_ops/check-<日> --stages <受け渡し>/hubspot/hubspot_stages.csv
 # 5. 集計の書き出し（RL14）→ シートに貼る

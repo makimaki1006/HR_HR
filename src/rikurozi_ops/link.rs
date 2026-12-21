@@ -821,7 +821,12 @@ fn read_deals(
         .map(|inv| inv.deal_id)
         .collect();
     let mut stmt = tx
-        .prepare("SELECT name, pipeline, stage FROM ops_deals WHERE deal_id = ?1")
+        // RL40: 受け渡しの取引名（`ops_meeting_deal_names`）があればそれを使う。無ければ `ops_deals.name`。
+        .prepare(
+            "SELECT COALESCE(n.name, d.name), d.pipeline, d.stage
+               FROM ops_deals d LEFT JOIN ops_meeting_deal_names n ON n.deal_id = d.deal_id
+              WHERE d.deal_id = ?1",
+        )
         .map_err(|e| anyhow!("取引を読めません（{}）", sqlite_reason(&e)))?;
     let mut out = HashMap::with_capacity(ids.len());
     for id in ids {
