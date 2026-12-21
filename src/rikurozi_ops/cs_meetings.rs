@@ -80,7 +80,8 @@ struct HeldRecord {
 /// - 段の順:
 ///   1. そのキーが既に使われている（`source = 'hubspot'` の `source_key`、または `held_source_key`）なら
 ///      何もしない。
-///   2. 同じ案件・同じ `kind`・同じ `seq`（NULL どうしも同じとみなす）で、`held_at` が入っていて、
+///   2. 同じ案件・同じ `kind`・同じ `seq`（NULL どうしも同じとみなす。定期 MTG `regular` は
+///      回の番号を見ない。RL41）で、`held_at` が入っていて、
 ///      `held_source_key` が NULL で、`ops_cs_meeting_held_marks` に行がある MTG を探す。あれば
 ///      `held_at` のいちばん早い行（同じなら `cs_meeting_id` の小さい行）の `held_source_key` に
 ///      記録のキーを入れる（filled）。`held_at`・`held_date` は人が入れた値のまま変えない
@@ -701,7 +702,8 @@ fn key_used(conn: &Connection, key: &str) -> Result<bool> {
 /// 同じ案件・種類・回で、人が実施を付けた行（`held_at` が入っていて、`held_source_key` が NULL で、
 /// `ops_cs_meeting_held_marks` に行があるもの）のうち、`held_at` がいちばん早い行。
 ///
-/// `seq` は NULL どうしも同じとみなす。同じ `held_at` なら `cs_meeting_id` の小さい行。
+/// `seq` は NULL どうしも同じとみなす。定期 MTG（`regular`）は回の番号を見ない（RL41）。
+/// 同じ `held_at` なら `cs_meeting_id` の小さい行。
 fn marked_meeting(
     conn: &Connection,
     engagement_id: i64,
@@ -712,7 +714,7 @@ fn marked_meeting(
         .query_row(
             "SELECT m.cs_meeting_id FROM ops_cs_meetings m
                JOIN ops_cs_meeting_held_marks k ON k.cs_meeting_id = m.cs_meeting_id
-              WHERE m.engagement_id = ?1 AND m.kind = ?2 AND m.seq IS ?3
+              WHERE m.engagement_id = ?1 AND m.kind = ?2 AND (m.seq IS ?3 OR m.kind = 'regular')
                 AND m.held_at IS NOT NULL AND m.held_source_key IS NULL
               ORDER BY m.held_at, m.cs_meeting_id
               LIMIT 1",
@@ -724,7 +726,8 @@ fn marked_meeting(
 
 /// 同じ案件・種類・回で、実施がまだ入っていない人の予定の行（`scheduled_at` がいちばん早い行）。
 ///
-/// `seq` は NULL どうしも同じとみなす。`scheduled_at` が NULL の行は後ろに回す。
+/// `seq` は NULL どうしも同じとみなす。定期 MTG（`regular`）は回の番号を見ない（RL41）。
+/// `scheduled_at` が NULL の行は後ろに回す。
 fn planned_meeting(
     conn: &Connection,
     engagement_id: i64,
@@ -734,7 +737,7 @@ fn planned_meeting(
     Ok(conn
         .query_row(
             "SELECT cs_meeting_id FROM ops_cs_meetings
-              WHERE engagement_id = ?1 AND kind = ?2 AND seq IS ?3
+              WHERE engagement_id = ?1 AND kind = ?2 AND (seq IS ?3 OR kind = 'regular')
                 AND source = 'manual' AND held_at IS NULL
               ORDER BY scheduled_at IS NULL, scheduled_at, cs_meeting_id
               LIMIT 1",
