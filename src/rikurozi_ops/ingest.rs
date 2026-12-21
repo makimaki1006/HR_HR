@@ -2017,6 +2017,17 @@ fn property_text(value: &Value) -> std::result::Result<Option<String>, Reject> {
     }
 }
 
+/// 応募〜採用の数の項目（RL41）。数は整数でなくても文字にして持つ（形の違う値で取引ごと受け付けなくしない）。
+const RESULT_PROPERTIES: [&str; 4] = ["oubo", "mensetu", "naite", "syoudaku"];
+
+/// 項目の値を文字にする。応募〜採用の数（RL41）だけは、JSON の整数でない数も文字にする。
+fn property_text_of(name: &str, value: &Value) -> std::result::Result<Option<String>, Reject> {
+    match value {
+        Value::Number(number) if RESULT_PROPERTIES.contains(&name) => Ok(Some(number.to_string())),
+        _ => property_text(value),
+    }
+}
+
 /// 取引の `properties`（許可した名前だけ。ほかは捨てる）。
 fn deal_properties(
     value: Option<&Value>,
@@ -2034,7 +2045,7 @@ fn deal_properties(
         let Some(item) = map.get(name) else {
             continue;
         };
-        let text = property_text(item)?;
+        let text = property_text_of(name, item)?;
         if name == "number_of_sales" {
             // 数字だけの文字列か整数だけ。
             if let Some(text) = &text {
@@ -2128,7 +2139,7 @@ fn history_properties(value: Option<&Value>) -> std::result::Result<Vec<Property
             };
             out.push(PropertyRow {
                 name: name.to_string(),
-                value: property_text(value)?,
+                value: property_text_of(name, value)?,
                 at: elem_time(object, "at")?,
             });
         }

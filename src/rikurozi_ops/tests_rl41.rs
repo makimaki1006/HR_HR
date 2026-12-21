@@ -272,6 +272,14 @@ fn 前からある定期mtgの回の番号を外す() {
     .unwrap();
     conn.execute_batch(include_str!("migrations/0031_cs_regular_meetings.sql"))
         .unwrap();
+    // 当て直したあとにもう一度流しても、記録のキーで止まって増えない。
+    assert_eq!(
+        cs_meetings::sync_meetings(&mut conn).unwrap(),
+        cs_meetings::SyncMeetingsSummary {
+            created: 0,
+            filled: 0
+        }
+    );
     let mut stmt = conn
         .prepare("SELECT source, seq FROM ops_cs_meetings WHERE kind = 'regular' ORDER BY source")
         .unwrap();
@@ -486,4 +494,49 @@ fn cs_の一覧に応募から採用の数が出る() {
     for name in ["applications", "interviews", "offers", "hires"] {
         assert_eq!(column(&header, other, name), "", "{name}");
     }
+}
+
+/// 8. JSON の整数でない数（`2.5`）を直接取り込んでも取引ごと止まらず、文字で入る。
+///    ほかの項目（`number_of_sales`）の検査は変わらない。
+#[test]
+fn 整数でない数でも取引ごと止まらない() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("rl41-float.jsonl");
+    let line = json!({
+        "source": "hubspot",
+        "object_type": "deal",
+        "external_id": "rl41-d-1",
+        "source_updated_at": "2027-01-13T00:00:00Z",
+        "data": {
+            "name": "架空取引RL41",
+            "pipeline": "21596025",
+            "stage": "52016156",
+            "created_at": "2027-01-04T00:00:00Z",
+            "owner_id": null,
+            "properties": {"oubo": 2.5, "syoudaku": 1}
+        }
+    });
+    fs::write(&file, format!("{line}\n")).unwrap();
+    let mut conn = db::open(&dir.path().join("ops.db")).unwrap();
+    db::migrate(&mut conn, NOW_RL04).unwrap();
+    ingest::ingest_file(&mut conn, &file, NOW_RL04).unwrap();
+    let deal_id = deal_id_of(&conn, "rl41-d-1");
+    let mut stmt = conn
+        .prepare(
+            "SELECT name, value FROM ops_deal_properties WHERE deal_id = ?1
+              AND name IN ('oubo', 'syoudaku') ORDER BY name",
+        )
+        .unwrap();
+    let rows: Vec<(String, Option<String>)> = stmt
+        .query_map(params![deal_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("oubo".to_string(), Some("2.5".to_string())),
+            ("syoudaku".to_string(), Some("1".to_string())),
+        ]
+    );
 }
