@@ -107,6 +107,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0027_jan_scope_narrowing",
         include_str!("migrations/0027_jan_scope_narrowing.sql"),
     ),
+    (
+        "0028_recordings",
+        include_str!("migrations/0028_recordings.sql"),
+    ),
 ];
 
 /// 架空のサンプル（`src/rikurozi_ops/fixtures/sample.sql`）。

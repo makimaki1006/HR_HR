@@ -19,6 +19,8 @@ pub mod db;
 pub mod derive;
 pub mod hubspot_export;
 pub mod ingest;
+pub mod link;
+pub mod link_export;
 pub mod org;
 pub mod pace_export;
 pub mod quality_export;
@@ -50,6 +52,8 @@ mod tests_rl05;
 mod tests_rl06;
 #[cfg(test)]
 mod tests_rl06a;
+#[cfg(test)]
+mod tests_rl07;
 #[cfg(test)]
 mod tests_rl08;
 #[cfg(test)]

@@ -78,6 +78,10 @@ const USAGE: &str = "\
   export-quality [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR  アポとヨミの質の内訳（ヨミの区分・アポのランク）を人・ユニット・部署ごとに CSV に書き出す
   export-cs [--db PATH] --as-of YYYY-MM-DD --out-dir DIR  CS の流れ（案件の一覧と、まだ済んでいない段階）を CSV に書き出す
   benchmark-departments [--db PATH] --file CSV  比べる値に使う部署分けの表（source,external_id,department）を丸ごと入れ替える
+  load-sample-rl07 [--db PATH]  RL07 の架空の録画・案内を足す（先に load-sample が必要）
+  link-recordings [--db PATH]  録画の区切りを取引に結び付ける（人が決めたものは変えない）
+  link-set [--db PATH] --segment N (--deal N | --internal) --member M  人が区切りの結び付けを決める
+  export-links [--db PATH] --month YYYY-MM --out-dir DIR  録画と取引の結び付けの結果を CSV に書き出す（管理用）
 --db を省略したときは環境変数 RIKUROZI_OPS_DB_PATH、無ければ data/rikurozi_ops/mock.db";
 
 /// サブコマンド以降（プログラム名を含まない）を受け取り、終了コードを返す。
@@ -129,6 +133,10 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "export-quality" => export_quality_command(&args[1..], out, err),
         "export-cs" => export_cs_command(&args[1..], out, err),
         "benchmark-departments" => benchmark_departments_command(&args[1..], now, out, err),
+        "load-sample-rl07" => load_sample_rl07_command(&args[1..], now, err),
+        "link-recordings" => link_recordings_command(&args[1..], now, out, err),
+        "link-set" => link_set_command(&args[1..], now, out, err),
+        "export-links" => export_links_command(&args[1..], out, err),
         _ => {
             // 入力されたサブコマンド名（入力の本文）は出さない。
             let _ = writeln!(err, "知らないサブコマンドです");
@@ -2532,4 +2540,194 @@ fn parse_stage_map_args(args: &[String]) -> Option<(Option<String>, i64, i64, St
         }
     }
     Some((db, base?, new?, file?, activate))
+}
+
+/// `load-sample-rl07 [--db PATH]`: RL07 の架空のサンプルを足す（`migrate` してから `fixtures/sample_rl07.sql`）。
+fn load_sample_rl07_command(args: &[String], now: &str, err: &mut dyn Write) -> i32 {
+    let Some((db_arg, positional)) = parse_args(args) else {
+        return usage(err);
+    };
+    if !positional.is_empty() {
+        return usage(err);
+    }
+    let path = db_path(db_arg);
+    let result = (|| -> Result<()> {
+        let mut conn = open_migrated(&path, now)?;
+        super::link::load_sample_rl07(&mut conn)
+    })();
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `link-recordings [--db PATH]`: 録画の区切りを取引に結び付ける（RL07）。
+///
+/// 出力は `linked=N pending=N internal_only=N`（`cs_meeting_ambiguous` が 1 以上なら同じ行の末尾に足す）。
+fn link_recordings_command(
+    args: &[String],
+    now: &str,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let Some((db_arg, positional)) = parse_args(args) else {
+        return usage(err);
+    };
+    if !positional.is_empty() {
+        return usage(err);
+    }
+    let path = db_path(db_arg);
+    let result = (|| -> Result<super::link::LinkSummary> {
+        let mut conn = open_migrated(&path, now)?;
+        super::link::link_segments(&mut conn, now)
+    })();
+    match result {
+        Ok(summary) => {
+            let mut line = format!(
+                "linked={} pending={} internal_only={}",
+                summary.linked, summary.pending, summary.internal_only
+            );
+            if summary.cs_meeting_ambiguous > 0 {
+                line.push_str(&format!(
+                    " cs_meeting_ambiguous={}",
+                    summary.cs_meeting_ambiguous
+                ));
+            }
+            let _ = writeln!(out, "{line}");
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `link-set` の引数（`--internal` は値を取らない）。
+struct LinkSetArgs {
+    db: Option<String>,
+    segment_id: i64,
+    deal_id: Option<i64>,
+    member_id: String,
+}
+
+/// `link-set` の引数を読む。不足・重複・知らない引数・整数として読めない値・`--deal` と `--internal` の
+/// 両方（どちらも無い）は `None`。
+fn parse_link_set_args(args: &[String]) -> Option<LinkSetArgs> {
+    let mut db = None;
+    let mut segment = None;
+    let mut deal = None;
+    let mut internal = false;
+    let mut member = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--internal" => {
+                if internal {
+                    return None;
+                }
+                internal = true;
+                i += 1;
+                continue;
+            }
+            "--db" if db.is_none() => db = Some(args.get(i + 1)?.clone()),
+            "--segment" if segment.is_none() => {
+                segment = Some(args.get(i + 1)?.parse::<i64>().ok()?)
+            }
+            "--deal" if deal.is_none() => deal = Some(args.get(i + 1)?.parse::<i64>().ok()?),
+            "--member" if member.is_none() => member = Some(args.get(i + 1)?.clone()),
+            _ => return None,
+        }
+        i += 2;
+    }
+    if internal == deal.is_some() {
+        return None;
+    }
+    Some(LinkSetArgs {
+        db,
+        segment_id: segment?,
+        deal_id: deal,
+        member_id: member?,
+    })
+}
+
+/// `link-set [--db PATH] --segment N (--deal N | --internal) --member M`: 人が区切りの結び付けを決める。
+///
+/// 出力は `segment_id=N status=linked|internal_only`。
+fn link_set_command(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(parsed) = parse_link_set_args(args) else {
+        let _ = writeln!(
+            err,
+            "引数が違う・足りません（link-set [--db PATH] --segment N (--deal N | --internal) --member M）"
+        );
+        return 2;
+    };
+    let path = db_path(parsed.db.clone());
+    let result = (|| -> Result<()> {
+        let mut conn = open_migrated(&path, now)?;
+        super::link::set_link_manual(
+            &mut conn,
+            parsed.segment_id,
+            parsed.deal_id,
+            &parsed.member_id,
+            now,
+        )
+    })();
+    match result {
+        Ok(()) => {
+            let status = if parsed.deal_id.is_some() {
+                "linked"
+            } else {
+                "internal_only"
+            };
+            let _ = writeln!(out, "segment_id={} status={status}", parsed.segment_id);
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `export-links [--db PATH] --month YYYY-MM --out-dir DIR`: 録画と取引の結び付けの結果を書き出す（RL07）。
+///
+/// 出力は `segments=N deals=N`。DB は読み取り専用で開く。引数を読む段階で止まるものは 2、
+/// 読んだあとの値の誤りとデータの誤りは 1（RL18 の決まり）。
+fn export_links_command(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let usage_message =
+        "引数が違う・足りません（export-links [--db PATH] --month YYYY-MM --out-dir DIR）";
+    let Some(parsed) = parse_named_args(args, &["--month", "--out-dir"]) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+    if !parsed.positional.is_empty() {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    }
+    let options = &parsed.options;
+    let (Some(month), Some(out_dir)) = (
+        option_value(options, "--month"),
+        option_value(options, "--out-dir"),
+    ) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+    let path = db_path(parsed.db);
+    let result = read_only(&path, |conn| {
+        super::link_export::export_links(conn, month, std::path::Path::new(out_dir))
+    });
+    match result {
+        Ok(summary) => {
+            let _ = writeln!(out, "segments={} deals={}", summary.segments, summary.deals);
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
 }
