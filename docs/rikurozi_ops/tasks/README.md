@@ -45,7 +45,7 @@
 | [RL35](RL35-pace-alerts-and-benchmarks.md) | 予実の遅れの印と、メンバーが自分の数と比べる値（部署の中央・上位 4 分の 1）を書き出す | RL14・RL21・RL28 | 触らない | `0025` |
 | [RL36](RL36-run-daily-cs.md) | 毎日の取り込み（`run-daily`）に CS の分類と MTG の取り込みを入れる | RL05・RL06・RL24 | 触らない | なし |
 | [RL38](RL38-jan-scope-narrowing.md) | 業務フローのレビューで決まった 1 月の絞り込み（貼る範囲・比べる値・CS の期限・アポの数え方） | RL21・RL28・RL33・RL35・RL37 | 触らない | `0027` |
-| [RL39](RL39-meeting-won-counting.md) | 商談・成約の数え方を営業KPI にそろえる（再商談・直接作った取引・継続と再契約） | RL04・RL16・RL25・RL38 | 触らない | `0029` |
+| [RL39](RL39-meeting-won-counting.md) | 商談・成約の数え方を営業KPI にそろえる（再商談・直接作った取引・継続と再契約） | RL04・RL16・RL25・RL38 | 触らない | `0029`・`0032`（RL39b） |
 | [RL40](RL40-meeting-handoff-import.md) | 録画と会議の案内の受け渡しを取り込む（RL07 の結び付けを本物のデータで流す） | RL07 | 触らない（受け渡しのファイルを読むだけ） | `0030` |
 | [RL41](RL41-cs-results-and-regular-meetings.md) | CS の応募〜採用の数を取引の項目から取り込み、定期 MTG を定期1〜11 まとめて数える | RL06・RL11・RL33・RL38 | 触らない（受け渡しのファイルを読むだけ） | `0031` |
 
@@ -91,7 +91,7 @@ RL01〜RL09 がすべてマージされたら、**1 つの DB で** 次を通し
 - 第 6 波: RL25 と RL26 は `summary_export.rs`（`FILE_NAMES`・`metrics.csv` の行）と `tests_rl18.rs` の同じテストを触るので、RL26 は RL25 のマージのあとに始める。第 5 波（RL21〜RL24）とは `summary_export.rs` を共有しない（RL21〜RL24 はこのファイルを触らない）ので、RL25 は第 5 波と並べて進められる。共通ファイルは決まりどおり 1 行ずつ（RL25 `0019`・RL26 `0020`）。RL25・RL26 の新しいファイル（`meetings_level.csv` は `scope_type`/`scope_id`、`batches_old.csv` は `member_id`）は、RL21 の列の決まりでそのまま人・ユニットごとに分かれる。
 - 第 7 波の 3 本は互いを待たない。触るコードのファイルが重ならない（RL27 は `stale_export.rs`、RL28 は `views_export.rs` と `tests_rl21.rs`、RL29 は `summary_export.rs`）。共通ファイルは決まりどおり 1 行ずつ: 3 本とも `mod.rs`（`#[cfg(test)] mod tests_rlNN;` の 1 行）、RL27・RL28 は `db.rs` の `MIGRATIONS` に 1 行（RL27 `0021`・RL28 `0022`）。`cli.rs` はどれも触らない。
 - 第 8 波: RL30 と RL31 は触るコードのファイルが重ならない（RL30 は `summary_export.rs` と `tests_rl29.rs` の定数 1 つ、RL31 は `views_export.rs` と新しい `views_wide.rs`）。RL32 は RL31 が `pub(super)` にした `views_export.rs` の型と、RL31 が足した呼び出しの場所を使うので、RL31 のマージのあとに始める。RL32 と RL30 は重ならない。共通ファイルは `mod.rs` だけ（RL30 は `#[cfg(test)] mod tests_rl30;` の 1 行、RL31・RL32 は `mod views_wide;`・`mod views_overview;`（`pub` を付けない）とテストの 2 行）。マイグレーション・`cli.rs`・`db.rs` はどれも触らない。RL31・RL32 の新しいファイル（`members_wide.csv`・`overview.csv`）は `export-views` が書く出力で、`export-views` の入力の列の決まり（RL21）は変えない。
-- マイグレーション `0026` は、決定 11 の比べ方の直し（契約種別の半角の空白を無視する。タスクの番号なし、2026-12-20）が使った。`0027` は RL38 が使った。RL07 は `0028`（予約していた `0007` は使わない）。`0029` は RL39 が使った。`0030` は RL40 が使った。`0031` は RL41 が使った。次のタスクは `0032` から。
+- マイグレーション `0026` は、決定 11 の比べ方の直し（契約種別の半角の空白を無視する。タスクの番号なし、2026-12-20）が使った。`0027` は RL38 が使った。RL07 は `0028`（予約していた `0007` は使わない）。`0029` は RL39 が使った。`0030` は RL40 が使った。`0031` は RL41 が使った。`0032` は RL39b（RL39 の細部のオーナー決定）が使った。次のタスクは `0033` から。
 - 組織の対応表と月の目標は、モック版の形が固まるまで仮の 1 チーム（RL18）。第 5 波はどれも DB の所属（`ops_unit_memberships`）から人・ユニットを決めるので、対応表を `org-import` で入れ替えればコードを変えずに本当のユニットで分かれる。
 
 ### 1 月の流し方（本物のデータ。手元で人が流す）
@@ -158,7 +158,7 @@ cargo run -q --release --bin rikurozi_ops -- export-views --in-dir <作業>/<日
 ```
 
 - 対応表が届いたら `--org-provisional` を `--org-dir <対応表のディレクトリ>` に替える（RL10）。
-- 商談・成約の数え方（RL39、2026-12-21 オーナー決定）: 商談は段の外から入った記録だけを数え、同じ取引の同じ月は 1 件（再商談を数える）。作成時の記録は数えない（ヨミ・受注の段で直接作った取引は商談に、受注の段で作った取引は成約にも数えない）。継続契約・再契約の成約は `won` から外して `won_renewal.csv` に出す。設定は `funnel.meeting_held_count`（`entry_month`／今までの作りは `rule`）・`funnel.skip_created_stage`（`meeting_held,won`／空で外さない）・`funnel.fs_renewal_contract_types`（`継続契約,再契約`／空で外さない）。RL39 より前に作った DB は、`init-db`（か `run-daily`）のあと `derive-events` を流し直すまで、出来事は前の数え方のまま（成約から継続・再契約を外すのはビューなので、すぐ効く）。
+- 商談・成約の数え方（RL39、2026-12-21 オーナー決定）: 商談は段の外から入った記録だけを数え、同じ取引の同じ月は 1 件（再商談を数える）。商談済リード・新 商談実施済リードからアポを通らずに商談パイプラインへ戻った記録も、段の外から入ったとみなす。作成時の記録（作成時刻から 60 秒以内の最初の記録。60 秒は決まった値）は数えない（ヨミ・受注の段で直接作った取引は商談にもヨミにも、受注の段で作った取引は成約にも数えない）。継続契約・再契約（頭に「FS - 」の付いた再契約を含む）の成約は `won` から外して `won_renewal.csv` に出す。細部も 2026-12-21 オーナー決定（RL39b）。設定は `funnel.meeting_held_count`（`entry_month`／今までの作りは `rule`）・`funnel.skip_created_stage`（`meeting_held,yomi,won`／空で外さない）・`funnel.fs_renewal_contract_types`（`継続契約,再契約,FS - 再契約`／空で外さない）。RL39 より前に作った DB は、`init-db`（か `run-daily`）のあと `derive-events` を流し直すまで、出来事は前の数え方のまま（成約から継続・再契約を外すのはビューなので、すぐ効く）。
 - 1 月の絞り込み（RL38、2026-12-21 オーナー決定）: `export-views` は既定でメンバーのフォルダを作らない（`views.member_folders` = `0`）。比べる値（`benchmarks.csv`）は既定で見出しだけ（`benchmark.enabled` = `0`）で、部署は部署分けの表から取る（`benchmark.department_source` = `table`）。`export-cs` は既定で段の期限・期限切れ・準備・議事・宿題の列と `cs_steps.csv` を出さない（`cs_export.step_deadlines` = `0`）。どれも `ops_settings` の行を `1`（部署は `org`）にすれば前の作りに戻る。RL38 より前に作った DB は、`run-daily` か `init-db` を 1 回流すと行が入る（`benchmark.enabled` は `0025` の既定 `1` のままの DB だけ `0` になる）。
 - 部署分けの表（管理が作る FS・BPO・CS の 3 区分。現場には頼まない）が届いたら、次で入れてから `benchmark.enabled` を `1` にする。表は手元にだけ置く（コミットしない）。CSV は見出し `source,external_id,department`（`source` は `member`・`hubspot_owner`・`zoom_phone_user`、`department` は `fs`・`bpo`・`cs`）。流すたびに表が丸ごと入れ替わる。対応表に無い ID の行は飛ばし、`unresolved=` に数える。表は取り込んだ時点の `member_id` で持つので、**組織の対応表を入れ直したら（`org-import`）、部署分けの表も流し直す**。`export-pace` は比べる値を出し部署を表から取るとき、出力の末尾に `not_in_table=N table_stale=N`（この月の人のうち表に無い人の数・表の人のうち今の対応表にいない人の数。件数だけ、RL38b）を足す。`table_stale` が 0 でなければ流し直す。対応表に HubSpot・Zoom のどちらの ID も無い人を `member,<member_id>,…` で表に入れると、流し直しても `table_stale` に数えられ続ける（`org-import` は ID の無い人も受け付けるため）。その人の分は流し直しの目安から外して読む。`export-cs` は段の期限を出さないとき `open_steps=-` と出す（数えていないので 0 と見せない）。
 

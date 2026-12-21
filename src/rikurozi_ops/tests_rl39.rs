@@ -341,10 +341,10 @@ fn 直接作った取引は商談に数えず_受注で作った取引は成約�
     derive_v1(&path);
     let conn = db::open(&path).unwrap();
 
-    // 102: Aヨミで作って受注。商談 0 件、成約は受注に入った日の 1 件、ヨミは今までどおり。
+    // 102: Aヨミで作って受注。商談 0 件・ヨミ 0 件、成約は受注に入った日の 1 件。
     assert_eq!(days_of(&conn, 102, "meeting_held"), Vec::<String>::new());
     assert_eq!(days_of(&conn, 102, "won"), strings(&["2027-02-20"]));
-    assert_eq!(days_of(&conn, 102, "yomi"), strings(&["2027-02-15"]));
+    assert_eq!(days_of(&conn, 102, "yomi"), Vec::<String>::new());
     // 103: 受注で作った取引は商談も成約も 0 件。
     assert!(
         events_of(&conn, 103).is_empty(),
@@ -584,8 +584,11 @@ fn マイグレーションが設定の行を既定で入れる() {
     };
     for (key, value) in [
         ("funnel.meeting_held_count", "entry_month"),
-        ("funnel.skip_created_stage", "meeting_held,won"),
-        ("funnel.fs_renewal_contract_types", "継続契約,再契約"),
+        ("funnel.skip_created_stage", "meeting_held,yomi,won"),
+        (
+            "funnel.fs_renewal_contract_types",
+            "継続契約,再契約,FS - 再契約",
+        ),
     ] {
         let found: String = conn
             .query_row(
@@ -631,7 +634,7 @@ fn マイグレーションが設定の行を既定で入れる() {
 // ---------------------------------------------------------------------
 
 /// 境目を確かめる取引。`new_db` の取引とは別に、このテストの DB にだけ足す。
-const EDGE_DEALS: [Deal; 6] = [
+const EDGE_DEALS: [Deal; 8] = [
     // 111: 2/28 16:00 UTC（日本時間 3/1 01:00）に商談実施 → 商談済リード → 3/10 にアポから入り直す。
     // 日本時間の月なら 2 回とも 3 月なので 1 件。UTC の月で区切ると 2 月と 3 月の 2 件になる。
     (
@@ -665,7 +668,7 @@ const EDGE_DEALS: [Deal; 6] = [
         None,
         &[(MEETING, "2027-02-24T01:01:01Z")],
     ),
-    // 115・116: 商談 → 商談済リード（失注）→ アポを通らずに商談の段へ戻る（オーナー確認中、項目 73）。
+    // 115・116: 商談 → 商談済リード（失注）→ アポを通らずに商談の段へ戻る（2026-12-21 オーナー決定: 数える）。
     (
         115,
         "2027-02-01T00:00:00Z",
@@ -685,7 +688,29 @@ const EDGE_DEALS: [Deal; 6] = [
             (APO, "2027-02-01T01:00:00Z"),
             (MEETING, "2027-02-03T01:00:00Z"),
             (NEW_LEAD, "2027-02-10T01:00:00Z"),
-            (YOMI_A, "2027-03-05T01:00:00Z"),
+            // 商談済リードどうしの移りは戻りでない（数えると 3 月の 1 件が 3/2 になる）。
+            (LEAD, "2027-03-02T01:00:00Z"),
+            (YOMI_A, "2027-03-20T01:00:00Z"),
+        ],
+    ),
+    // 117: Bヨミで作り、のちに Aヨミ。作成時の段の Bヨミは数えず、Aヨミは数える。
+    (
+        117,
+        "2027-02-26T01:00:00Z",
+        None,
+        &[
+            (YOMI_B, "2027-02-26T01:00:00Z"),
+            (YOMI_A, "2027-03-03T01:00:00Z"),
+        ],
+    ),
+    // 118: 契約種別の頭に「FS - 」の付いた再契約。
+    (
+        118,
+        "2027-02-25T00:00:00Z",
+        Some("FS - 再契約"),
+        &[
+            (MEETING, "2027-03-11T01:00:00Z"),
+            (WON, "2027-03-16T01:00:00Z"),
         ],
     ),
 ];
@@ -743,25 +768,44 @@ fn 作成時の記録は60秒までで61秒からは数える() {
 }
 
 #[test]
-fn 商談済リードからアポを通らずに戻った取引は今は再商談に数えない() {
-    // 今の動きを固定するテスト。オーナーに確かめている（計画書 §5 の項目 73）。
-    // 答えで「段の外」に商談済リード・新 商談実施済リードを入れることになったら、このテストを直す。
+fn 商談済リードからアポを通らずに戻った取引は再商談に数える() {
+    // 2026-12-21 オーナー決定。失注の行き先から失注の元のパイプラインへ戻った記録は段の外から入ったとみなす。
     let dir = tempfile::tempdir().unwrap();
     let path = new_edge_db(&dir);
     let conn = db::open(&path).unwrap();
 
+    // 失注（商談パイプラインから商談済リード・新 商談実施済リードへ）は数える。
     for deal_id in [115, 116] {
-        // 失注（商談パイプラインから商談済リードへ）は数える。
         assert_eq!(
             days_of(&conn, deal_id, "lost"),
             strings(&["2027-02-10"]),
             "{deal_id}"
         );
-        // 3 月に商談の段へ戻っても、前の記録が商談の段（商談済リード）なので再商談にしない。
-        assert_eq!(
-            days_of(&conn, deal_id, "meeting_held"),
-            strings(&["2027-02-03"]),
-            "{deal_id}"
-        );
     }
+    // 115: 商談済リード → 商談実施（3/5）は再商談。
+    assert_eq!(
+        days_of(&conn, 115, "meeting_held"),
+        strings(&["2027-02-03", "2027-03-05"])
+    );
+    // 116: 新 商談実施済リード → 商談済リード（3/2）は戻りでなく、Aヨミ（3/20）が再商談。
+    assert_eq!(
+        days_of(&conn, 116, "meeting_held"),
+        strings(&["2027-02-03", "2027-03-20"])
+    );
+}
+
+#[test]
+fn 作成時の段のヨミは数えず_頭にエフエスの付いた再契約は成約から外す() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = new_edge_db(&dir);
+    let conn = db::open(&path).unwrap();
+
+    // 117: Bヨミで作った取引。作成時の Bヨミは数えず、のちの Aヨミは数える。
+    assert_eq!(days_of(&conn, 117, "yomi"), strings(&["2027-03-03"]));
+    // 118: 「FS - 再契約」の成約（3/16）は won に入らず、別に出す。
+    assert_eq!(days_of(&conn, 118, "won"), strings(&["2027-03-16"]));
+    let won = view_days(&conn, "ops_v_member_daily_metrics", "won");
+    assert_eq!(won.get("2027-03-16"), None, "{won:?}");
+    let renewals = view_days(&conn, "ops_v_member_daily_won_renewals", "won_renewal");
+    assert_eq!(renewals.get("2027-03-16"), Some(&1), "{renewals:?}");
 }
