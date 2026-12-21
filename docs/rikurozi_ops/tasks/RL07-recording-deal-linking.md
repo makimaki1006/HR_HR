@@ -5,7 +5,7 @@
 - 着手条件（#577 のマージ後に確かめる）: `src/deal_note/link.rs` に `pub struct Cand`・`pub struct LinkInput`・`pub struct LinkResult`・`pub fn link_one`・`pub fn resolve_same_day` があり、`LinkResult.zoom_id_check` の文言が下の「読み替えの表」の 14 個と同じ。違っていたら実装せず、PR を下書きにして違いを書いて質問する（2026-12-21 に確かめた: 5 つとも有り、文言も 14 個とも同じ）
 - 決定: 2026-12-21 オーナー「RL07 を 1 月に入れる」（業務フローと実装の突き合わせレビュー §5 の 5、おすすめどおり）。結び付けの結果は管理用のフォルダにだけ書き出す（メンバー用は作らない。RL38 と同じ決定）
 - 外部サービス: **触らない**（録画・案内は架空のサンプル SQL から入れる）
-- マイグレーション番号: `0027`（予約していた `0007` は使わない。RL07 は `0026` のあとに入るので、次の空き番号にした。`0007` にすると新しい DB では `0008`〜`0026` より先に当たる。RL38 と重なったら、後にマージされる方が番号をずらす）
+- マイグレーション番号: `0028`（予約していた `0007` は使わない。RL07 は RL38 の `0027` のあとに入るので、次の空き番号にした。`0007` にすると新しい DB では `0008`〜`0027` より先に当たる。2026-12-21 に RL38 が先にマージされて `0027` を使ったので、`0027` から `0028` にずらした）
 - 決まり: [`README.md`](README.md)。設計: [`rikurozi-ops-data-foundation.md`](../../architecture/rikurozi-ops-data-foundation.md) §3.6・§5
 
 ## 目的
@@ -19,7 +19,7 @@
 
 | ファイル | 内容 |
 |---|---|
-| `src/rikurozi_ops/migrations/0027_recordings.sql` | 新規。表 7 つ・ビュー 2 本 |
+| `src/rikurozi_ops/migrations/0028_recordings.sql` | 新規。表 7 つ・ビュー 2 本 |
 | `src/rikurozi_ops/db.rs` | `MIGRATIONS` に 1 行足す |
 | `src/rikurozi_ops/link.rs` | 新規。結び付け |
 | `src/rikurozi_ops/fixtures/sample_rl07.sql` | 新規。架空 |
@@ -33,7 +33,7 @@
 
 ## やること
 
-### 1. 表（`0027_recordings.sql`、すべて `STRICT`）
+### 1. 表（`0028_recordings.sql`、すべて `STRICT`）
 
 | 表 | 列 |
 |---|---|
