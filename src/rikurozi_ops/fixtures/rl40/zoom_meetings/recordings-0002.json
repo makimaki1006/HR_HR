@@ -1,0 +1,5 @@
+{"recordings":[
+ {"uuid":"sample-uuid-d","meeting_id":"95550001111","host_id":"sample-zoom-user-6","host_hubspot_owner_id":"hs-owner-006","topic":"ご相談","start_time":"2027-01-13T02:10:00.000Z","duration":60,"participants_status":"fetched","participants":[{"name":"サンプルF","internal":true},{"name":"ゲスト","internal":false}]},
+ {"uuid":"sample-uuid-f","meeting_id":"91234567890","host_id":"sample-zoom-user-2","host_hubspot_owner_id":"hs-owner-002","topic":"サンプル運輸様 ご相談","start_time":"2027-01-12T03:00:00Z","duration":40,"participants_status":"fetched","participants":[{"name":"サンプルB","internal":true},{"name":"ゲスト","internal":false}]},
+ {"uuid":"sample-uuid-e","meeting_id":"93334445555","host_id":"sample-zoom-user-2","host_hubspot_owner_id":"hs-owner-002","topic":"社内MTG","start_time":"2027-01-13T06:00:00Z","duration":30,"participants_status":"fetched","participants":[{"name":"サンプルB","internal":true},{"name":"サンプルA","internal":true}]}
+]}

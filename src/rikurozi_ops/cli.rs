@@ -82,6 +82,7 @@ const USAGE: &str = "\
   link-recordings [--db PATH]  録画の区切りを取引に結び付ける（人が決めたものは変えない）
   link-set [--db PATH] --segment N (--deal N | --internal) --member M  人が区切りの結び付けを決める
   export-links [--db PATH] --month YYYY-MM --out-dir DIR  録画と取引の結び付けの結果を CSV に書き出す（管理用）
+  meetings-import [--db PATH] [--recordings DIR] [--invitations DIR]  録画と会議の案内の受け渡しを取り込む（結び付けは link-recordings）
 --db を省略したときは環境変数 RIKUROZI_OPS_DB_PATH、無ければ data/rikurozi_ops/mock.db";
 
 /// サブコマンド以降（プログラム名を含まない）を受け取り、終了コードを返す。
@@ -137,6 +138,7 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "link-recordings" => link_recordings_command(&args[1..], now, out, err),
         "link-set" => link_set_command(&args[1..], now, out, err),
         "export-links" => export_links_command(&args[1..], out, err),
+        "meetings-import" => meetings_import_command(&args[1..], now, out, err),
         _ => {
             // 入力されたサブコマンド名（入力の本文）は出さない。
             let _ = writeln!(err, "知らないサブコマンドです");
@@ -2734,6 +2736,72 @@ fn export_links_command(args: &[String], out: &mut dyn Write, err: &mut dyn Writ
     match result {
         Ok(summary) => {
             let _ = writeln!(out, "segments={} deals={}", summary.segments, summary.deals);
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// 録画と会議の案内の受け渡しを取り込む（RL40）。
+///
+/// 出力は `recordings_new=N recordings_updated=N participants=N hosts_unmapped=N invitations=N
+/// invitations_missing_deal=N occurrences_without_time=N deal_names=N`（台帳にあって飛ばした受け渡しがあれば末尾に
+/// ` skipped=zoom_meeting,hubspot_invitation`）。
+/// 引数の不足・知らない引数・どちらのディレクトリも無いは 2、受け渡しの誤り・DB の誤りは 1（RL18 の決まり）。
+fn meetings_import_command(
+    args: &[String],
+    now: &str,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let usage_message = "引数が違う・足りません（meetings-import [--db PATH] [--recordings DIR] [--invitations DIR]）";
+    let Some(parsed) = parse_named_args(args, &["--recordings", "--invitations"]) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+    if !parsed.positional.is_empty() {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    }
+    let recordings = option_value(&parsed.options, "--recordings").map(PathBuf::from);
+    let invitations = option_value(&parsed.options, "--invitations").map(PathBuf::from);
+    if recordings.is_none() && invitations.is_none() {
+        let _ = writeln!(
+            err,
+            "--recordings か --invitations のどちらか（または両方）を指定してください"
+        );
+        return 2;
+    }
+    let path = db_path(parsed.db);
+    let result = (|| -> Result<super::meeting_import::ImportSummary> {
+        let mut conn = open_migrated(&path, now)?;
+        super::meeting_import::import_meetings(
+            &mut conn,
+            recordings.as_deref(),
+            invitations.as_deref(),
+            now,
+        )
+    })();
+    match result {
+        Ok(summary) => {
+            let mut line = format!(
+                "recordings_new={} recordings_updated={} participants={} hosts_unmapped={} invitations={} invitations_missing_deal={} occurrences_without_time={} deal_names={}",
+                summary.recordings_new,
+                summary.recordings_updated,
+                summary.participants,
+                summary.hosts_unmapped,
+                summary.invitations,
+                summary.invitations_missing_deal,
+                summary.occurrences_without_time,
+                summary.deal_names
+            );
+            if !summary.skipped.is_empty() {
+                line.push_str(&format!(" skipped={}", summary.skipped.join(",")));
+            }
+            let _ = writeln!(out, "{line}");
             0
         }
         Err(e) => {

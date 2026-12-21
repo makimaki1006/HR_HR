@@ -21,6 +21,7 @@ pub mod hubspot_export;
 pub mod ingest;
 pub mod link;
 pub mod link_export;
+pub mod meeting_import;
 pub mod org;
 pub mod pace_export;
 pub mod quality_export;
@@ -116,3 +117,5 @@ mod tests_rl37;
 mod tests_rl38;
 #[cfg(test)]
 mod tests_rl39;
+#[cfg(test)]
+mod tests_rl40;
