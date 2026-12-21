@@ -119,6 +119,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0030_meeting_handoff",
         include_str!("migrations/0030_meeting_handoff.sql"),
     ),
+    (
+        "0031_cs_regular_meetings",
+        include_str!("migrations/0031_cs_regular_meetings.sql"),
+    ),
 ];
 
 /// 架空のサンプル（`src/rikurozi_ops/fixtures/sample.sql`）。

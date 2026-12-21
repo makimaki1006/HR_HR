@@ -35,7 +35,7 @@ const DEAL_READ_PROPERTIES: [&str; 5] = [
 ];
 
 /// 取引の `properties` のうち、応答にキーがあるものだけを出す名前（RL03 と RL16 の許可リスト）。
-const DEAL_OUT_PROPERTIES: [&str; 11] = [
+const DEAL_OUT_PROPERTIES: [&str; 15] = [
     "contract_type",
     "number_of_sales",
     "shoudanzokusei",
@@ -48,10 +48,15 @@ const DEAL_OUT_PROPERTIES: [&str; 11] = [
     // 2026-12-19 RL34 で追加（アポのランク・アポの自動判定の区分。値は文字列のまま持つ）。
     "talk_apo_rank",
     "apo_ai_grade",
+    // 2026-12-21 RL41 で追加（CS の応募・面接・内定・採用の数。値は文字列のまま持つ）。
+    "oubo",
+    "mensetu",
+    "naite",
+    "syoudaku",
 ];
 
 /// 取引の `propertiesWithHistory` のうち、変換が読む名前。
-const HISTORY_KEYS: [&str; 12] = [
+const HISTORY_KEYS: [&str; 16] = [
     "dealstage",
     "pipeline",
     "hubspot_owner_id",
@@ -64,6 +69,11 @@ const HISTORY_KEYS: [&str; 12] = [
     "shoudanzokusei",
     "aposyutokubi",
     "bpo_appo_date",
+    // RL41（応募〜採用の数の変更履歴。HubSpot は 1 項目 20 件まで）。
+    "oubo",
+    "mensetu",
+    "naite",
+    "syoudaku",
 ];
 
 /// `deal_history.roles` に出すキー（この順）。
@@ -76,12 +86,17 @@ const ROLE_KEYS: [&str; 5] = [
 ];
 
 /// `deal_history.properties` に出すキー（この順）。
-const HISTORY_PROPERTY_KEYS: [&str; 5] = [
+const HISTORY_PROPERTY_KEYS: [&str; 9] = [
     "bpo_51",
     "nitteigiri",
     "shoudanzokusei",
     "aposyutokubi",
     "bpo_appo_date",
+    // RL41
+    "oubo",
+    "mensetu",
+    "naite",
+    "syoudaku",
 ];
 
 /// 通話の `properties` のうち、変換が読む名前（本文は読まない）。
