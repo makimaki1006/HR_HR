@@ -207,7 +207,7 @@ fn jst_day(entered_at: &str) -> Result<NaiveDate> {
 ///
 /// - `YYYY-MM-DD` ならその日。
 /// - ISO 8601 の日時（`Z` か時差付き。秒の端数ありも可）なら日本時間の日付。
-fn parse_meeting_date(raw: Option<&str>) -> Option<NaiveDate> {
+pub(crate) fn parse_meeting_date(raw: Option<&str>) -> Option<NaiveDate> {
     let text = raw?;
     if text.is_empty() {
         return None;

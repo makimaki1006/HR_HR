@@ -32,6 +32,7 @@ pub mod stale_export;
 pub mod summary_export;
 pub mod time;
 pub mod views_export;
+pub mod watch_export;
 pub mod zoom_export;
 
 mod views_overview;
@@ -123,3 +124,5 @@ mod tests_rl40;
 mod tests_rl41;
 #[cfg(test)]
 mod tests_rl42;
+#[cfg(test)]
+mod tests_rl44;

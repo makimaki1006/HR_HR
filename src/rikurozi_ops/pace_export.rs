@@ -405,6 +405,50 @@ pub(crate) fn sort_progress(rows: &mut [ProgressInput]) {
     });
 }
 
+/// 予実の遅れの判定の 1 行（RL44 の見張りが使う。`pace_alerts.csv` と同じ判定）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PaceRow {
+    pub(crate) scope_type: String,
+    pub(crate) scope_id: Option<String>,
+    pub(crate) metric: String,
+    pub(crate) metric_label: String,
+    pub(crate) actual: i64,
+    pub(crate) pace: Option<i64>,
+    pub(crate) status: PaceStatus,
+}
+
+/// `as_of` の予実の遅れの判定（RL44）。`export_pace` と同じ設定・同じ判定で、ファイルには書かない。
+///
+/// `as_of` が暦に無いときはエラー（`export_pace` と同じ）。
+pub(crate) fn pace_rows(conn: &Connection, as_of: &str) -> Result<Vec<PaceRow>> {
+    let labels = metric_labels(conn)?;
+    let known: BTreeSet<String> = labels.keys().cloned().collect();
+    let settings = read_settings(conn, &known)?;
+    let (business_day_seq, business_days_in_month) = business_day_progress(conn, as_of)?;
+    let progress = read_progress(conn, as_of)?;
+    let mut out = Vec::with_capacity(progress.len());
+    for row in progress {
+        let pace = pace_target(row.target, business_day_seq, business_days_in_month);
+        let status = pace_status(
+            settings.alert_metrics.contains(&row.metric),
+            row.actual,
+            row.target,
+            pace,
+        );
+        let metric_label = labels.get(&row.metric).cloned().unwrap_or_default();
+        out.push(PaceRow {
+            scope_type: row.scope_type,
+            scope_id: row.scope_id,
+            metric: row.metric,
+            metric_label,
+            actual: row.actual,
+            pace,
+            status,
+        });
+    }
+    Ok(out)
+}
+
 /// `pace_alerts.csv` の行（判定と、CSV の 1 行）。`progress` は並べ替え済みのもの。
 fn alert_lines(
     progress: &[ProgressInput],
@@ -753,7 +797,10 @@ fn read_progress(conn: &Connection, as_of: &str) -> Result<Vec<ProgressInput>> {
 /// メンバーの `as_of` の部署（所属のユニットの部署、所属が無ければメンバーの部署）。
 ///
 /// `ops_v_department_monthly_progress` と同じ決め方（`COALESCE(u.department, mb.department)`）。
-fn read_member_departments(conn: &Connection, as_of: &str) -> Result<HashMap<String, String>> {
+pub(crate) fn read_member_departments(
+    conn: &Connection,
+    as_of: &str,
+) -> Result<HashMap<String, String>> {
     let mut stmt = conn
         .prepare(
             "SELECT mb.member_id, COALESCE(u.department, mb.department)

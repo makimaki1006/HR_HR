@@ -49,6 +49,7 @@
 | [RL40](RL40-meeting-handoff-import.md) | 録画と会議の案内の受け渡しを取り込む（RL07 の結び付けを本物のデータで流す） | RL07 | 触らない（受け渡しのファイルを読むだけ） | `0030` |
 | [RL41](RL41-cs-results-and-regular-meetings.md) | CS の応募〜採用の数を取引の項目から取り込み、定期 MTG を定期1〜11 まとめて数える | RL06・RL11・RL33・RL38 | 触らない（受け渡しのファイルを読むだけ） | `0031` |
 | [RL42](RL42-renewal-meetings-and-expiration.md) | 継続 MTG をヨミ 4 段に初めて入った時点で数え（契約の回ごとに 1 件）、契約満了日を取り込む | RL06・RL11・RL33・RL38・RL41 | 触らない（受け渡しのファイルを読むだけ） | `0033` |
+| [RL44](RL44-watch-rules.md) | 業務の決まりの見張り 19 個を 1 つの表（向け先で絞れる）に書き出し、FB の記録を取り込む | RL14・RL19・RL21・RL22・RL33・RL35・RL40・RL42 | 触らない（受け渡しのファイルを読むだけ） | `0034` |
 
 - RL02 と RL03 は RL01 のマージ後に並べて進められる。RL04 からは RL04 → RL05 → RL06 → RL07 の順（前のタスクのサンプルと出来事を使う）。RL07 の前提の HR_HR PR #577 はマージ済みで、1 月に入れる（2026-12-21 オーナー決定）。RL08 は RL03 のあと、RL04〜RL07 と並べて進められる。RL09 は RL06 のあと、RL07 と並べて進められる。
 - [仮] と書いた値（進め方の型・割り振りの重み・配布の件数・回の結果を見る日数など）は、`ops_settings` などの表の行で持ち、コードに書かない。オーナーの業務に合わせて後で行を変えて直す前提。
@@ -93,7 +94,7 @@ RL01〜RL09 がすべてマージされたら、**1 つの DB で** 次を通し
 - 第 7 波の 3 本は互いを待たない。触るコードのファイルが重ならない（RL27 は `stale_export.rs`、RL28 は `views_export.rs` と `tests_rl21.rs`、RL29 は `summary_export.rs`）。共通ファイルは決まりどおり 1 行ずつ: 3 本とも `mod.rs`（`#[cfg(test)] mod tests_rlNN;` の 1 行）、RL27・RL28 は `db.rs` の `MIGRATIONS` に 1 行（RL27 `0021`・RL28 `0022`）。`cli.rs` はどれも触らない。
 - 第 8 波: RL30 と RL31 は触るコードのファイルが重ならない（RL30 は `summary_export.rs` と `tests_rl29.rs` の定数 1 つ、RL31 は `views_export.rs` と新しい `views_wide.rs`）。RL32 は RL31 が `pub(super)` にした `views_export.rs` の型と、RL31 が足した呼び出しの場所を使うので、RL31 のマージのあとに始める。RL32 と RL30 は重ならない。共通ファイルは `mod.rs` だけ（RL30 は `#[cfg(test)] mod tests_rl30;` の 1 行、RL31・RL32 は `mod views_wide;`・`mod views_overview;`（`pub` を付けない）とテストの 2 行）。マイグレーション・`cli.rs`・`db.rs` はどれも触らない。RL31・RL32 の新しいファイル（`members_wide.csv`・`overview.csv`）は `export-views` が書く出力で、`export-views` の入力の列の決まり（RL21）は変えない。
 - マイグレーション `0026` は、決定 11 の比べ方の直し（契約種別の半角の空白を無視する。タスクの番号なし、2026-12-20）が使った。`0027` は RL38 が使った。RL07 は `0028`（予約していた `0007` は使わない）。`0029` は RL39 が使った。`0030` は RL40 が使った。`0031` は RL41 が使った。`0032` は RL39b（RL39 の細部のオーナー決定）が使った。次のタスクは `0033` から。
-- マイグレーション `0033` は RL42 が使った。次のタスクは `0034` から。
+- マイグレーション `0033` は RL42 が使った。`0034` は RL44 が使った。次のタスクは `0035` から。
 - 組織の対応表と月の目標は、モック版の形が固まるまで仮の 1 チーム（RL18）。第 5 波はどれも DB の所属（`ops_unit_memberships`）から人・ユニットを決めるので、対応表を `org-import` で入れ替えればコードを変えずに本当のユニットで分かれる。
 
 ### 1 月の流し方（本物のデータ。手元で人が流す）
@@ -155,6 +156,8 @@ cargo run -q --release --bin rikurozi_ops -- export-cs --as-of <日> --out-dir <
 # アポとヨミの質（RL34）・予実の遅れの印と比べる値（RL35）
 cargo run -q --release --bin rikurozi_ops -- export-quality --month <YYYY-MM> --as-of <日> --out-dir <作業>/<日>/export/quality --db <DB>
 cargo run -q --release --bin rikurozi_ops -- export-pace --month <YYYY-MM> --as-of <日> --out-dir <作業>/<日>/export/pace --db <DB>
+# 業務の決まりの見張り（RL44）。RL43 の成否の CSV があれば --run-status で渡す（無ければ R5 はデータ待ち）
+cargo run -q --release --bin rikurozi_ops -- export-watch --as-of <日> --out-dir <作業>/<日>/export/watch --db <DB>
 # 6. 見る人ごとに分けて、views/ の下だけをシートに貼る
 cargo run -q --release --bin rikurozi_ops -- export-views --in-dir <作業>/<日>/export --as-of <日> --out-dir <作業>/<日>/views --db <DB>
 ```
