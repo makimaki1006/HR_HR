@@ -576,7 +576,7 @@ pub(crate) fn evaluate_all(
             "R11" => r11(s),
             "R12" => r12(conn, as_of, s)?,
             "R13" => r13(conn, &cal, as_of, s)?,
-            "R14" => r14(conn, as_of, s)?,
+            "R14" => r14(conn, &cal, as_of, s)?,
             "R15" => r15(conn, as_of, s)?,
             "R16" => r16(conn, as_of, s)?,
             "R18" => r18(conn, &cal, as_of)?,
@@ -875,9 +875,9 @@ fn r1(
     let from = recent_from(as_of, s.recent_days);
     let mut alerts = Vec::new();
     let mut no_date = 0usize;
-    for (deal_id, hubspot_id, owner, _) in
-        deals_in_stage(conn, PIPELINE_BPO, &[STAGE_BPO_APO_FIXED])?
-    {
+    let fixed = deals_in_stage(conn, PIPELINE_BPO, &[STAGE_BPO_APO_FIXED])?;
+    let fixed_count = fixed.len();
+    for (deal_id, hubspot_id, owner, _) in fixed {
         let meeting =
             parse_meeting_date(deal_property(conn, deal_id, PROP_MEETING_DATE)?.as_deref());
         let Some(meeting) = meeting else {
@@ -902,6 +902,12 @@ fn r1(
                 "商談日の後もアポ日確定のまま（商談実施処理・未実施処理が付いていない）",
             ));
         }
+    }
+    // アポ日確定の取引があるのに商談日がどれにも無いときは、見ていないので 0 件と書かない。
+    if fixed_count > 0 && no_date == fixed_count {
+        return Ok(Outcome::DataPending(format!(
+            "アポ日確定の取引 {fixed_count} 件のどれにも商談予定日（scheduled_business_meeting_date）がありません"
+        )));
     }
     let note = if no_date > 0 {
         format!("商談日が空のアポ日確定の取引 {no_date} 件は見ていない")
@@ -1380,25 +1386,29 @@ fn r8(
         let kickoff: bool = conn
             .query_row(
                 // 初回 MTG のステージを通らずに定期 MTG から記録する案件が多いので、
-                // 契約開始日以降に種類を問わず MTG が 1 件でもあれば初回は済んだとみなす（設計役の判断）。
+                // 種類を問わず MTG が 1 件でもあれば初回は済んだとみなす（設計役の判断）。
+                // MTG は受注した案件ごとの記録なので、契約開始日より前に開いた MTG も数える。
                 "SELECT EXISTS (SELECT 1 FROM ops_cs_meetings
                   WHERE engagement_id = ?1
-                    AND held_date IS NOT NULL AND held_date >= ?2 AND held_date <= ?3)",
-                params![row.engagement_id, ymd(start), as_of_text],
+                    AND held_date IS NOT NULL AND held_date <= ?2)",
+                params![row.engagement_id, as_of_text],
                 |r| r.get(0),
             )
             .map_err(reason("CS の MTG"))?;
-        let schedule_missing = match &schedule_name {
-            Some(name) => deal_property(conn, row.deal_id, name)?.is_none(),
-            None => false,
-        };
-        if kickoff && !schedule_missing {
+        if kickoff {
             continue;
         }
-        let note = match (kickoff, schedule_missing) {
-            (false, true) => "MTG の記録も予定日も無い",
-            (false, false) => "契約開始後の MTG の記録が無い",
-            _ => "初回 MTG の予定日が空",
+        // MTG が無く、予定日も無い（または予定日を過ぎた）取引に印。予定日が先にあれば待つ。
+        let note = match &schedule_name {
+            None => "MTG の記録が無い",
+            Some(name) => match deal_property(conn, row.deal_id, name)?.as_deref() {
+                None => "MTG の記録も予定日も無い",
+                Some(text) => match date_of(Some(text)) {
+                    Some(day) if day >= as_of => continue,
+                    Some(_) => "予定日を過ぎても MTG の記録が無い",
+                    None => "MTG の記録が無く、予定日が日付として読めない",
+                },
+            },
         };
         let (scope_type, scope_id) = member_scope(consultant_of(&row));
         alerts.push(days_alert(
@@ -1499,7 +1509,12 @@ fn r12(conn: &Connection, as_of: NaiveDate, s: &WatchSettings) -> Result<Outcome
 }
 
 /// R14: 見る日の Zoom の発信数と HubSpot の通話の数の差が 20 件以上の人 → ユニット長。
-fn r14(conn: &Connection, as_of: NaiveDate, s: &WatchSettings) -> Result<Outcome> {
+fn r14(
+    conn: &Connection,
+    cal: &BusinessCalendar,
+    as_of: NaiveDate,
+    s: &WatchSettings,
+) -> Result<Outcome> {
     let as_of_text = ymd(as_of);
     let any_zoom: bool = conn
         .query_row(
@@ -1532,6 +1547,20 @@ fn r14(conn: &Connection, as_of: NaiveDate, s: &WatchSettings) -> Result<Outcome
         .map_err(reason("活動"))?
         .collect::<rusqlite::Result<_>>()
         .map_err(reason("活動"))?;
+    // 見る日の Zoom の通話がまだ取り込まれていなければ、0 件と書かない。
+    if rows.iter().all(|(_, zoom, _)| *zoom == 0) {
+        if cal.is_business_day(as_of) {
+            return Ok(Outcome::DataPending(
+                "見る日の Zoom Phone の通話がまだ取り込まれていません".to_string(),
+            ));
+        }
+        return Ok(Outcome::Judged {
+            alerts: Vec::new(),
+            coverage: Coverage::Full,
+            period: as_of_text,
+            note: "休みの日で Zoom Phone の通話が無い".to_string(),
+        });
+    }
     let mut alerts = Vec::new();
     for (member_id, zoom, hubspot) in rows {
         let gap = (zoom - hubspot).abs();
@@ -1604,8 +1633,10 @@ fn r15(conn: &Connection, as_of: NaiveDate, s: &WatchSettings) -> Result<Outcome
         if total < s.r15_min_segments || total == 0 {
             continue;
         }
-        let pct = pending * 100 / total;
-        if pct > s.r15_max_pct {
+        // 「割合が境目を超えた」を切り捨てずに比べる（pending / total > pct / 100）。
+        if pending * 100 > s.r15_max_pct * total {
+            // 表示は小数 1 桁（切り捨て）。
+            let tenths = pending * 1000 / total;
             alerts.push(Alert {
                 scope_type: if unit.is_empty() {
                     String::new()
@@ -1614,7 +1645,7 @@ fn r15(conn: &Connection, as_of: NaiveDate, s: &WatchSettings) -> Result<Outcome
                 },
                 scope_id: unit,
                 since_date: from.clone(),
-                value: pct.to_string(),
+                value: format!("{}.{}", tenths / 10, tenths % 10),
                 threshold: s.r15_max_pct.to_string(),
                 unit: "%".to_string(),
                 note: format!("保留 {pending} / 結び付けた {linked}（社内だけの会議は除く）"),
@@ -1827,8 +1858,8 @@ fn r21(conn: &Connection, as_of: NaiveDate) -> Result<Outcome> {
     let as_of_text = ymd(as_of);
     let alerts = rows
         .iter()
+        // 事業部（`department`）・ユニット・個人の遅れ。事業部の行は `export-views` で `all/` にだけ入る。
         .filter(|row| row.status == PaceStatus::Behind)
-        .filter(|row| matches!(row.scope_type.as_str(), "unit" | "member"))
         .map(|row| pace_alert(row, &as_of_text))
         .collect();
     Ok(Outcome::judged(alerts))
@@ -1954,16 +1985,29 @@ fn r26() -> Outcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FeedbackImport {
     pub rows: usize,
+    /// 相手がその日にどのユニットにも所属していない記録の数（R18 でどこにも数えられない）。
+    pub no_unit: usize,
 }
 
 /// FB の記録の CSV（見出し `day,target_member_id,issue,next_action`）を取り込む（表を丸ごと入れ替える）。
 ///
 /// - 空行は読み飛ばす。欄の数が違う・空の欄・日付の形が違う・対応表に無い人はエラーで、何も変えない。
-pub fn import_feedback(conn: &mut Connection, path: &Path) -> Result<FeedbackImport> {
+/// - 行が 0 件（見出しだけ）のときは、`allow_empty` でなければエラーで、既存の記録を残す
+///   （タブの取り違え・空の書き出しで記録が全部消えないように）。
+pub fn import_feedback(
+    conn: &mut Connection,
+    path: &Path,
+    allow_empty: bool,
+) -> Result<FeedbackImport> {
     let bytes = fs::read(path).map_err(|_| anyhow!("FB の記録のファイルを読めません"))?;
     let text = String::from_utf8(bytes)
         .map_err(|_| anyhow!("FB の記録のファイルが UTF-8 ではありません"))?;
     let rows = parse_feedback(&text)?;
+    if rows.is_empty() && !allow_empty {
+        bail!(
+            "FB の記録の行が 0 件です。既存の記録は変えていません（全部消すときは --allow-empty を付ける）"
+        );
+    }
     let tx = conn
         .transaction()
         .map_err(|e| anyhow!("FB の記録を書けません（{}）", sqlite_reason(&e)))?;
@@ -1989,9 +2033,23 @@ pub fn import_feedback(conn: &mut Connection, path: &Path) -> Result<FeedbackImp
         )
         .map_err(|e| anyhow!("FB の記録を書けません（{}）", sqlite_reason(&e)))?;
     }
+    let no_unit: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM ops_unit_feedback_records f
+              WHERE NOT EXISTS (
+                SELECT 1 FROM ops_unit_memberships um
+                 WHERE um.member_id = f.target_member_id
+                   AND um.valid_from <= f.day AND (um.valid_to IS NULL OR um.valid_to > f.day))",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| anyhow!("FB の記録を読めません（{}）", sqlite_reason(&e)))?;
     tx.commit()
         .map_err(|e| anyhow!("FB の記録を書けません（{}）", sqlite_reason(&e)))?;
-    Ok(FeedbackImport { rows: rows.len() })
+    Ok(FeedbackImport {
+        rows: rows.len(),
+        no_unit: usize::try_from(no_unit).unwrap_or(0),
+    })
 }
 
 /// FB の記録の CSV を行にする（純粋な計算）。戻り値は（行番号, 行）。

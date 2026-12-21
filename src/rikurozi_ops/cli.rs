@@ -84,7 +84,7 @@ const USAGE: &str = "\
   export-links [--db PATH] --month YYYY-MM --out-dir DIR  録画と取引の結び付けの結果を CSV に書き出す（管理用）
   meetings-import [--db PATH] [--recordings DIR] [--invitations DIR]  録画と会議の案内の受け渡しを取り込む（結び付けは link-recordings）
   export-watch [--db PATH] --as-of YYYY-MM-DD --out-dir DIR [--run-status FILE]  業務の決まりの見張り（R1〜R26 の 19 個）を CSV に書き出す
-  feedback-import [--db PATH] --file CSV  ユニット長の FB の記録（day,target_member_id,issue,next_action）を丸ごと入れ替える
+  feedback-import [--db PATH] --file CSV [--allow-empty]  ユニット長の FB の記録（day,target_member_id,issue,next_action）を丸ごと入れ替える（0 件のファイルは --allow-empty のときだけ）
 --db を省略したときは環境変数 RIKUROZI_OPS_DB_PATH、無ければ data/rikurozi_ops/mock.db";
 
 /// サブコマンド以降（プログラム名を含まない）を受け取り、終了コードを返す。
@@ -2301,14 +2301,26 @@ fn export_watch_command(args: &[String], out: &mut dyn Write, err: &mut dyn Writ
     }
 }
 
-/// `feedback-import [--db PATH] --file CSV`: ユニット長の FB の記録を丸ごと入れ替える（RL44・R18）。
+/// `feedback-import [--db PATH] --file CSV [--allow-empty]`: ユニット長の FB の記録を丸ごと入れ替える（RL44・R18）。
+///
+/// 出力は `rows=N`。相手がその日にどのユニットにも所属していない記録があれば ` no_unit=N` を足す。
 fn feedback_import_command(
     args: &[String],
     now: &str,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    let Some(options) = parse_options(args, &["--file"]) else {
+    let flags = args.iter().filter(|a| *a == "--allow-empty").count();
+    if flags > 1 {
+        return usage(err);
+    }
+    let allow_empty = flags == 1;
+    let args: Vec<String> = args
+        .iter()
+        .filter(|a| *a != "--allow-empty")
+        .cloned()
+        .collect();
+    let Some(options) = parse_options(&args, &["--file"]) else {
         return usage(err);
     };
     let path = db_path(options.db.clone());
@@ -2317,11 +2329,15 @@ fn feedback_import_command(
     };
     let result = (|| -> Result<super::watch_export::FeedbackImport> {
         let mut conn = open_migrated(&path, now)?;
-        super::watch_export::import_feedback(&mut conn, std::path::Path::new(file))
+        super::watch_export::import_feedback(&mut conn, std::path::Path::new(file), allow_empty)
     })();
     match result {
         Ok(summary) => {
-            let _ = writeln!(out, "rows={}", summary.rows);
+            if summary.no_unit > 0 {
+                let _ = writeln!(out, "rows={} no_unit={}", summary.rows, summary.no_unit);
+            } else {
+                let _ = writeln!(out, "rows={}", summary.rows);
+            }
             0
         }
         Err(e) => {

@@ -312,6 +312,28 @@ fn r1_商談日を過ぎてもアポ日確定なら印() {
     );
 }
 
+/// R1: 金曜の商談は翌営業日の月曜から印（土日は数えない）。商談日がどの取引にも無ければデータ待ち。
+#[test]
+fn r1_週末をまたぐ商談と商談日の無い取引() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = base_db(&dir);
+    add_deal(&conn, 1, BPO, APO_FIXED, Some("m-b"));
+    // アポ日確定の取引があっても、商談日がどれにも無ければ見ていないので 0 件と書かない。
+    assert!(is_pending(&outcome(&conn, "2027-01-18", "R1")));
+    set_prop(
+        &conn,
+        1,
+        "scheduled_business_meeting_date",
+        Some("2027-01-15"), // 金曜
+    );
+    // 土日（01-16・01-17）は営業日でないので、まだ出ない。
+    assert!(alerts_of(&outcome(&conn, "2027-01-17", "R1")).is_empty());
+    assert_eq!(
+        alerts_of(&outcome(&conn, "2027-01-18", "R1")),
+        vec![("t-d-1".to_string(), "1".to_string())]
+    );
+}
+
 /// R6: アポ日確定に入ってから 1 営業日を超えても、担当がアポ獲得者（BPO）のままなら印。
 #[test]
 fn r6_担当がbpoのままなら印() {
@@ -399,12 +421,15 @@ fn r3_成約から1営業日でcsの担当が空なら印() {
     );
 }
 
-/// R8: 契約開始日から 3 営業日目を過ぎて初回 MTG が無ければ印。予定日の項目が無い間は一部だけ判定。
+/// R8: 契約開始日から 3 営業日目を過ぎて MTG が無ければ印。予定日の項目が無い間は一部だけ判定。
+///
+/// MTG は種類を問わず、契約開始日より前に開いたものも数える。予定日の項目を設定すると、
+/// 「MTG が無く、予定日も無い（または予定日を過ぎた）」取引だけに印（MTG が済んだ取引は出ない）。
 #[test]
 fn r8_初回mtgが無ければ印_予定日の項目は設定で足す() {
     let dir = tempfile::tempdir().unwrap();
     let conn = base_db(&dir);
-    for id in [1, 2, 3] {
+    for id in [1, 2, 3, 4, 5, 6] {
         add_deal(&conn, id, "21596025", "52016153", None);
         add_engagement(&conn, id, id, "2027-01-04");
         add_role(
@@ -420,11 +445,20 @@ fn r8_初回mtgが無ければ印_予定日の項目は設定で足す() {
     add_meeting(&conn, 2, "kickoff", "2027-01-06");
     // 初回 MTG のステージを通らず定期 MTG から記録した案件も、MTG があれば初回は済み。
     add_meeting(&conn, 3, "regular", "2027-01-05");
+    // 契約開始日より前に開いた初回 MTG も数える。
+    add_meeting(&conn, 4, "kickoff", "2026-12-28");
 
     // 01-04 を 1 営業日目として 3 営業日目は 01-06。01-06 まではまだ出ない。
     assert!(alerts_of(&outcome(&conn, "2027-01-06", "R8")).is_empty());
     let o = outcome(&conn, "2027-01-07", "R8");
-    assert_eq!(alerts_of(&o), vec![("t-d-1".to_string(), "1".to_string())]);
+    assert_eq!(
+        alerts_of(&o),
+        vec![
+            ("t-d-1".to_string(), "1".to_string()),
+            ("t-d-5".to_string(), "1".to_string()),
+            ("t-d-6".to_string(), "1".to_string()),
+        ]
+    );
     let Outcome::Judged {
         coverage, alerts, ..
     } = &o
@@ -432,15 +466,18 @@ fn r8_初回mtgが無ければ印_予定日の項目は設定で足す() {
         unreachable!()
     };
     assert_eq!(*coverage, Coverage::Partial);
+    assert_eq!(alerts[0].note, "MTG の記録が無い");
     assert_eq!(
         (alerts[0].scope_type.as_str(), alerts[0].scope_id.as_str()),
         ("member", "m-c")
     );
 
-    // 予定日の項目を設定すると、MTG があっても予定日が空の取引は印。全部判定になる。
+    // 予定日の項目を設定する。MTG の無い 1・5・6 のうち、予定日が先の 1 は待ち、
+    // 5（予定日が無い）と 6（予定日を過ぎた）に印。MTG が済んだ 2（予定日が空）は出ない。
     set_setting(&conn, "watch.r8_schedule_property", "sample_kickoff_date");
     set_prop(&conn, 1, "extra.sample_kickoff_date", Some("2027-01-15"));
     set_prop(&conn, 3, "extra.sample_kickoff_date", Some("2027-01-05"));
+    set_prop(&conn, 6, "extra.sample_kickoff_date", Some("2027-01-06"));
     let o = outcome(&conn, "2027-01-07", "R8");
     let Outcome::Judged {
         coverage, alerts, ..
@@ -456,9 +493,32 @@ fn r8_初回mtgが無ければ印_予定日の項目は設定で足す() {
     assert_eq!(
         notes,
         vec![
-            ("t-d-1", "契約開始後の MTG の記録が無い"),
-            ("t-d-2", "初回 MTG の予定日が空")
+            ("t-d-5", "MTG の記録も予定日も無い"),
+            ("t-d-6", "予定日を過ぎても MTG の記録が無い")
         ]
+    );
+    // 予定日の当日は待つ（過ぎていない）。
+    set_prop(&conn, 6, "extra.sample_kickoff_date", Some("2027-01-07"));
+    let got: Vec<String> = alerts_of(&outcome(&conn, "2027-01-07", "R8"))
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(got, vec!["t-d-5".to_string()]);
+}
+
+/// R8: 契約開始日が土曜なら、次の営業日を 1 営業日目として数える（祝日の月曜も飛ばす）。
+#[test]
+fn r8_契約開始日が土曜() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = base_db(&dir);
+    add_deal(&conn, 1, "21596025", "52016153", None);
+    add_engagement(&conn, 1, 1, "2027-01-08");
+    set_prop(&conn, 1, "contract_start_date", Some("2027-01-09")); // 土曜
+                                                                   // 01-11 は祝日。1 営業日目は 01-12、3 営業日目は 01-14。
+    assert!(alerts_of(&outcome(&conn, "2027-01-14", "R8")).is_empty());
+    assert_eq!(
+        alerts_of(&outcome(&conn, "2027-01-15", "R8")),
+        vec![("t-d-1".to_string(), "1".to_string())]
     );
 }
 
@@ -483,6 +543,19 @@ fn r12_満了前の継続mtgの抜け() {
     };
     assert_eq!(alerts[0].value, "48");
     assert_eq!(alerts[0].since_date, "2027-03-01");
+    // 60 日前の当日（12-31）はまだ出さない。
+    assert!(alerts_of(&outcome(&conn, "2026-12-31", "R12")).is_empty());
+    // 満了の 180 日前ちょうど（2026-09-02）の継続 MTG は数える。
+    add_meeting(&conn, 1, "renewal", "2026-09-02");
+    assert!(alerts_of(&outcome(&conn, "2027-01-12", "R12")).is_empty());
+    conn.execute("DELETE FROM ops_cs_meetings WHERE engagement_id = 1", [])
+        .unwrap();
+    // 181 日前（2026-09-01）は数えない。
+    add_meeting(&conn, 1, "renewal", "2026-09-01");
+    assert_eq!(
+        alerts_of(&outcome(&conn, "2027-01-12", "R12")),
+        vec![("t-d-1".to_string(), "12".to_string())]
+    );
     // 満了日の当日までは出し、満了日を過ぎたら出さない。
     assert_eq!(
         alerts_of(&outcome(&conn, "2027-03-01", "R12")),
@@ -511,6 +584,12 @@ fn r16_提案内容メモが空なら印() {
     assert_eq!(
         alerts_of(&outcome(&conn, "2027-01-12", "R16")),
         vec![("t-d-1".to_string(), "42".to_string())]
+    );
+    // 満了 90 日前の当日（2026-12-01）は出さず、翌日から出す。
+    assert!(alerts_of(&outcome(&conn, "2026-12-01", "R16")).is_empty());
+    assert_eq!(
+        alerts_of(&outcome(&conn, "2026-12-02", "R16")),
+        vec![("t-d-1".to_string(), "1".to_string())]
     );
 }
 
@@ -555,6 +634,84 @@ fn r14_発信数の差が20件以上の人() {
         .map(|a| (a.scope_id.as_str(), a.value.as_str()))
         .collect();
     assert_eq!(got, vec![("m-1", "20")]);
+
+    // 見る日の Zoom の通話がまだ無ければ（過去の通話はあっても）データ待ち。休みの日は印なし。
+    id += 1;
+    add_call(&conn, id, "hubspot", "m-1", "2027-01-06");
+    assert!(is_pending(&outcome(&conn, "2027-01-06", "R14")));
+    let Outcome::Judged { alerts, note, .. } = outcome(&conn, "2027-01-09", "R14") else {
+        panic!()
+    };
+    assert!(alerts.is_empty());
+    assert_eq!(note, "休みの日で Zoom Phone の通話が無い");
+}
+
+/// 録画の区切り 1 つ（ホスト・開いた日・結び付けの状態）。結び付いたものは取引 1 に付ける。
+fn add_segment(conn: &Connection, id: i64, host: &str, day: &str, status: &str) {
+    conn.execute(
+        "INSERT INTO ops_meeting_recordings (recording_id, zoom_meeting_uuid, zoom_meeting_id, host_member_id,
+           start_at, start_date, participants_status)
+         VALUES (?1, 'uuid-' || ?1, 'room-' || ?1, ?2, ?3 || 'T02:00:00Z', ?3, 'not_fetched')",
+        params![id, host, day],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO ops_meeting_segments (segment_id, recording_id, seq) VALUES (?1, ?1, 1)",
+        params![id],
+    )
+    .unwrap();
+    let deal: Option<i64> = (status == "linked").then_some(1);
+    conn.execute(
+        "INSERT INTO ops_segment_links (segment_id, deal_id, status, reason_code, method, rule, decided_by, decided_at)
+         VALUES (?1, ?2, ?3, 'sample', 'auto', 'sample', 'test', '2027-01-04T00:00:00Z')",
+        params![id, deal, status],
+    )
+    .unwrap();
+}
+
+/// R15: 直近 7 日の録画を、ホストのユニットごとに数える。保留の割合が 20% を超え、母数 5 以上のユニットに印。
+#[test]
+fn r15_録画の結び付けの保留の割合() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = base_db(&dir);
+    assert!(is_pending(&outcome(&conn, "2027-01-12", "R15")));
+    add_deal(&conn, 1, "default", "appointmentscheduled", Some("m-1"));
+    let mut id = 0;
+    let mut add = |host: &str, day: &str, linked: usize, pending: usize| {
+        for (n, status) in [(linked, "linked"), (pending, "pending")] {
+            for _ in 0..n {
+                id += 1;
+                add_segment(&conn, id, host, day, status);
+            }
+        }
+    };
+    // u-1: 母数 5・保留 1（20% ちょうど） → 印なし。
+    add("m-1", "2027-01-11", 4, 1);
+    // u-2: 母数 4・保留 2（50%） → 母数が足りないので見ない。
+    add("m-2", "2027-01-11", 2, 2);
+    // u-b: 保留 21 / 母数 104（20.19%） → 境目を少し超えたので印。
+    add("m-b", "2027-01-12", 83, 21);
+    // u-c: 7 日より前（01-05）の録画は数えない。
+    add("m-c", "2027-01-05", 0, 5);
+    let Outcome::Judged { alerts, period, .. } = outcome(&conn, "2027-01-12", "R15") else {
+        panic!()
+    };
+    assert_eq!(period, "2027-01-06〜2027-01-12");
+    let got: Vec<(&str, &str, &str)> = alerts
+        .iter()
+        .map(|a| (a.scope_type.as_str(), a.scope_id.as_str(), a.value.as_str()))
+        .collect();
+    assert_eq!(got, vec![("unit", "u-b", "20.1")]);
+    // u-2 に 1 本足して母数 5 にすると見る（保留 2 / 5 = 40%）。
+    add("m-2", "2027-01-12", 1, 0);
+    let Outcome::Judged { alerts, .. } = outcome(&conn, "2027-01-12", "R15") else {
+        panic!()
+    };
+    let got: Vec<(&str, &str)> = alerts
+        .iter()
+        .map(|a| (a.scope_id.as_str(), a.value.as_str()))
+        .collect();
+    assert_eq!(got, vec![("u-2", "40.0"), ("u-b", "20.1")]);
 }
 
 /// R21・R23: 月の目標が無い間はデータ待ち。目標を入れると遅れの印（BPO の人は R23 にも）。
@@ -567,17 +724,28 @@ fn r21_r23_予実の遅れ() {
     conn.execute_batch(
         "INSERT INTO ops_monthly_targets (month, scope_type, scope_id, metric, target_value) VALUES
            ('2027-01', 'member', 'm-1', 'calls', 190),
-           ('2027-01', 'member', 'm-b', 'calls', 190);",
+           ('2027-01', 'member', 'm-b', 'calls', 190),
+           ('2027-01', 'unit', 'u-1', 'calls', 190),
+           ('2027-01', 'department', 'fs', 'calls', 190);",
     )
     .unwrap();
     let Outcome::Judged { alerts, .. } = outcome(&conn, "2027-01-15", "R21") else {
         panic!()
     };
-    let got: Vec<(&str, &str)> = alerts
+    let got: Vec<(&str, &str, &str)> = alerts
         .iter()
-        .map(|a| (a.scope_id.as_str(), a.value.as_str()))
+        .map(|a| (a.scope_type.as_str(), a.scope_id.as_str(), a.value.as_str()))
         .collect();
-    assert_eq!(got, vec![("m-1", "0"), ("m-b", "0")]);
+    // 個人・ユニット・事業部の遅れ（事業部の行は export-views で all/ にだけ入る）。
+    assert_eq!(
+        got,
+        vec![
+            ("member", "m-1", "0"),
+            ("member", "m-b", "0"),
+            ("unit", "u-1", "0"),
+            ("department", "fs", "0")
+        ]
+    );
     let Outcome::Judged { alerts, .. } = outcome(&conn, "2027-01-15", "R23") else {
         panic!()
     };
@@ -634,6 +802,20 @@ fn r4_消化の少ない回と両方に入った先() {
         })
         .collect();
     assert_eq!(got, vec![("m-1", "0", ""), ("", "", "t-d-1")]);
+
+    // FS の回の 2 件のうち 1 件に架電すると 50% ちょうど → 消化の印は出ない（50% より少ないときだけ）。
+    conn.execute(
+        "INSERT INTO ops_activities (activity_id, source, source_activity_id, activity_type, member_id, deal_id,
+           occurred_at, occurred_date, direction, deal_via)
+         VALUES (2, 'zoom_phone', 'a-2', 'call', 'm-1', 1, '2027-01-05T01:00:00Z', '2027-01-05', 'outbound', 'direct')",
+        [],
+    )
+    .unwrap();
+    let Outcome::Judged { alerts, .. } = outcome(&conn, "2027-01-13", "R4") else {
+        panic!()
+    };
+    let got: Vec<&str> = alerts.iter().map(|a| a.hubspot_deal_id.as_str()).collect();
+    assert_eq!(got, vec!["t-d-1"], "両方に入った先だけ");
 }
 
 /// R24: 同席推奨で 7 日以内の商談。同席の項目が無い間は全部を出し、一部だけ判定。
@@ -646,6 +828,8 @@ fn r24_同席推奨の商談() {
         (1, "attend", "2027-01-14"),
         (2, "normal", "2027-01-14"),
         (3, "attend", "2027-01-25"),
+        (4, "attend", "2027-01-19"), // 7 日目（出す）
+        (5, "attend", "2027-01-20"), // 8 日目（出さない）
     ] {
         add_deal(&conn, id, "21724969", "52035886", Some("m-1"));
         set_prop(&conn, id, "apo_ai_grade", Some(grade));
@@ -663,7 +847,7 @@ fn r24_同席推奨の商談() {
         .iter()
         .map(|a| (a.hubspot_deal_id.as_str(), a.value.as_str()))
         .collect();
-    assert_eq!(got, vec![("t-d-1", "2")]);
+    assert_eq!(got, vec![("t-d-1", "2"), ("t-d-4", "7")]);
 }
 
 // ---------------------------------------------------------------------
@@ -739,7 +923,9 @@ fn r18_fbの記録が0件のユニット() {
     )
     .unwrap();
     assert_eq!(
-        watch_export::import_feedback(&mut conn, &csv).unwrap().rows,
+        watch_export::import_feedback(&mut conn, &csv, false)
+            .unwrap()
+            .rows,
         1
     );
     // 月末前（01-28）は前の月（12 月）を見る: 記録 0 件なので全ユニットに印。
@@ -771,7 +957,69 @@ fn fbの記録の取り込みの誤り() {
         "day,target_member_id,issue,next_action\n2027-01-02,m-9,a,b\n",
     )
     .unwrap();
-    assert!(watch_export::import_feedback(&mut conn, &csv).is_err());
+    assert!(watch_export::import_feedback(&mut conn, &csv, false).is_err());
+}
+
+/// 見出しだけ（行が 0 件）の CSV では既存の記録を消さない。`--allow-empty` のときだけ消す。
+/// 相手がその日にどのユニットにも所属していない記録は `no_unit` に数える。
+#[test]
+fn fbの記録の0件のファイルでは消さない() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("ops.db");
+    {
+        let conn = base_db(&dir);
+        conn.execute(
+            "UPDATE ops_unit_memberships SET valid_to = '2027-01-10' WHERE member_id = 'm-2'",
+            [],
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let mut full: Vec<String> = vec!["feedback-import".to_string()];
+        full.extend(args.iter().map(|s| s.to_string()));
+        full.extend(["--db".to_string(), db_path.to_str().unwrap().to_string()]);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = cli::run(&full, NOW, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    };
+    let count = || -> i64 {
+        Connection::open(&db_path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM ops_unit_feedback_records", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    let full = dir.path().join("fb.csv");
+    fs::write(
+        &full,
+        "day,target_member_id,issue,next_action
+2027-01-20,m-1,a,b
+2027-01-20,m-2,c,d
+",
+    )
+    .unwrap();
+    let (code, out, _) = run(&["--file", full.to_str().unwrap()]);
+    assert_eq!(code, 0);
+    assert_eq!(out, "rows=2 no_unit=1\n");
+    assert_eq!(count(), 2);
+
+    let empty = dir.path().join("empty.csv");
+    fs::write(&empty, "\u{feff}day,target_member_id,issue,next_action\n").unwrap();
+    let (code, out, err) = run(&["--file", empty.to_str().unwrap()]);
+    assert_eq!(code, 1);
+    assert!(out.is_empty());
+    assert!(err.contains("既存の記録は変えていません"), "{err}");
+    assert_eq!(count(), 2);
+
+    let (code, out, _) = run(&["--file", empty.to_str().unwrap(), "--allow-empty"]);
+    assert_eq!(code, 0);
+    assert_eq!(out, "rows=0\n");
+    assert_eq!(count(), 0);
 }
 
 // ---------------------------------------------------------------------
