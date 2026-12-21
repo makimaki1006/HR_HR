@@ -576,6 +576,59 @@ fn 設定の行が無いか形が違うと出来事を変えない() {
 // ---------------------------------------------------------------------
 
 #[test]
+fn 手で変えた設定は0032で値も説明も書き換えない() {
+    // 0031 まで当てた DB で継続・再契約の設定だけを手で変え、0032 を当てる。
+    let mut conn = db::open_in_memory().unwrap();
+    let before_0032: Vec<(&str, &str)> = db::MIGRATIONS
+        .iter()
+        .copied()
+        .filter(|(name, _)| *name < "0032")
+        .collect();
+    db::migrate_with(&mut conn, &before_0032, NOW).unwrap();
+    let hand_value = "継続契約,再契約,手で足した種別";
+    conn.execute(
+        "UPDATE ops_settings SET value = ?1, note = '手で書いた説明'
+          WHERE key = 'funnel.fs_renewal_contract_types'",
+        params![hand_value],
+    )
+    .unwrap();
+    let note_of = |conn: &Connection, metric: &str| -> String {
+        conn.query_row(
+            "SELECT COALESCE(note, '') FROM ops_metric_definitions
+              WHERE metric = ?1 AND valid_to_month IS NULL",
+            params![metric],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let won_note = note_of(&conn, "won");
+    db::migrate(&mut conn, NOW).unwrap();
+
+    let setting = |key: &str| -> (String, String) {
+        conn.query_row(
+            "SELECT value, note FROM ops_settings WHERE key = ?1",
+            params![key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    };
+    // 手で変えた行は値も説明も残る。成約の指標の説明も足さない。
+    assert_eq!(
+        setting("funnel.fs_renewal_contract_types"),
+        (hand_value.to_string(), "手で書いた説明".to_string())
+    );
+    assert_eq!(note_of(&conn, "won"), won_note);
+    // 既定のままの行は値と説明を新しい既定にする。
+    let (value, note) = setting("funnel.skip_created_stage");
+    assert_eq!(value, "meeting_held,yomi,won");
+    assert!(note.contains("2026-12-21 オーナー決定"), "{note}");
+    assert!(
+        note_of(&conn, "yomi").contains("作ったときの段のヨミは数えない"),
+        "yomi"
+    );
+}
+
+#[test]
 fn マイグレーションが設定の行を既定で入れる() {
     let conn = {
         let mut conn = db::open_in_memory().unwrap();
@@ -634,7 +687,7 @@ fn マイグレーションが設定の行を既定で入れる() {
 // ---------------------------------------------------------------------
 
 /// 境目を確かめる取引。`new_db` の取引とは別に、このテストの DB にだけ足す。
-const EDGE_DEALS: [Deal; 8] = [
+const EDGE_DEALS: [Deal; 9] = [
     // 111: 2/28 16:00 UTC（日本時間 3/1 01:00）に商談実施 → 商談済リード → 3/10 にアポから入り直す。
     // 日本時間の月なら 2 回とも 3 月なので 1 件。UTC の月で区切ると 2 月と 3 月の 2 件になる。
     (
@@ -691,6 +744,18 @@ const EDGE_DEALS: [Deal; 8] = [
             // 商談済リードどうしの移りは戻りでない（数えると 3 月の 1 件が 3/2 になる）。
             (LEAD, "2027-03-02T01:00:00Z"),
             (YOMI_A, "2027-03-20T01:00:00Z"),
+        ],
+    ),
+    // 119: 商談 → 新 商談実施済リード（失注）→ アポを通らずに商談実施へ直接戻る。
+    (
+        119,
+        "2027-02-01T00:00:00Z",
+        None,
+        &[
+            (APO, "2027-02-01T01:00:00Z"),
+            (MEETING, "2027-02-03T01:00:00Z"),
+            (NEW_LEAD, "2027-02-10T01:00:00Z"),
+            (MEETING, "2027-03-05T01:00:00Z"),
         ],
     ),
     // 117: Bヨミで作り、のちに Aヨミ。作成時の段の Bヨミは数えず、Aヨミは数える。
@@ -775,7 +840,7 @@ fn 商談済リードからアポを通らずに戻った取引は再商談に�
     let conn = db::open(&path).unwrap();
 
     // 失注（商談パイプラインから商談済リード・新 商談実施済リードへ）は数える。
-    for deal_id in [115, 116] {
+    for deal_id in [115, 116, 119] {
         assert_eq!(
             days_of(&conn, deal_id, "lost"),
             strings(&["2027-02-10"]),
@@ -785,6 +850,11 @@ fn 商談済リードからアポを通らずに戻った取引は再商談に�
     // 115: 商談済リード → 商談実施（3/5）は再商談。
     assert_eq!(
         days_of(&conn, 115, "meeting_held"),
+        strings(&["2027-02-03", "2027-03-05"])
+    );
+    // 119: 新 商談実施済リード → 商談実施（3/5）も再商談。
+    assert_eq!(
+        days_of(&conn, 119, "meeting_held"),
         strings(&["2027-02-03", "2027-03-05"])
     );
     // 116: 新 商談実施済リード → 商談済リード（3/2）は戻りでなく、Aヨミ（3/20）が再商談。
