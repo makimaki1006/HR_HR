@@ -30,8 +30,8 @@ pub struct SummaryExport {
     pub cs_received: usize,
 }
 
-/// 書くファイルの名前。途中で失敗したときに、この 7 つを消す。
-const FILE_NAMES: [&str; 7] = [
+/// 書くファイルの名前。途中で失敗したときに、この 8 つを消す。
+const FILE_NAMES: [&str; 8] = [
     "progress.csv",
     "batches.csv",
     "cs.csv",
@@ -39,6 +39,7 @@ const FILE_NAMES: [&str; 7] = [
     "calls_source.csv",
     "meetings_level.csv",
     "batches_old.csv",
+    "won_renewal.csv",
 ];
 
 /// 表計算で文字化けしないよう、ファイルの先頭に付ける BOM。
@@ -53,6 +54,7 @@ const METRICS_HEADER: &str = "metric,label,source,fallback_source,note";
 const CALLS_SOURCE_HEADER: &str = "scope_type,scope_id,calls,calls_from_zoom,calls_from_fallback";
 const MEETINGS_LEVEL_HEADER: &str =
     "scope_type,scope_id,meetings_held,decision_maker,non_decision_maker,unknown_level";
+const WON_RENEWAL_HEADER: &str = "scope_type,scope_id,won_renewal";
 
 /// 設定 `metrics.calls_fallback_source` のキー（RL18）。
 const KEY_CALLS_FALLBACK_SOURCE: &str = "metrics.calls_fallback_source";
@@ -262,13 +264,22 @@ struct MeetingsLevelRow {
     unknown_level: i64,
 }
 
-/// 月の予実・配布の回・CS の割り振りを、`out_dir` に 7 つの CSV として書き出す。
+/// `won_renewal.csv` の 1 行（RL39）。FS の成約から外した継続契約・再契約の成約の数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WonRenewalRow {
+    scope_type: String,
+    /// 決まらないときは NULL（CSV では空。並びでは先頭）。
+    scope_id: Option<String>,
+    won_renewal: i64,
+}
+
+/// 月の予実・配布の回・CS の割り振りを、`out_dir` に 8 つの CSV として書き出す。
 ///
 /// - `month` は `YYYY-MM`、`as_of` は `YYYY-MM-DD`。`as_of` が `month` の中でなければエラー。
 ///   `as_of` が `ops_calendar_days` に無ければエラー。形が違えばエラー。
 /// - `out_dir` は無いか空のディレクトリ（何かあればエラーで、何も書かない）。
 /// - DB には書かない。途中でエラーになったら、書きかけのファイルを消す。
-/// - 7 つのファイルは UTF-8・見出しあり・カンマ区切り。先頭に BOM を付ける。
+/// - 8 つのファイルは UTF-8・見出しあり・カンマ区切り。先頭に BOM を付ける。
 pub fn export_summary(
     conn: &Connection,
     month: &str,
@@ -308,6 +319,7 @@ pub fn export_summary(
     let metrics = read_metrics(conn, &month)?;
     let calls_source = read_calls_source(conn, &month, &as_of)?;
     let meetings_level = read_meetings_level(conn, &month, &as_of)?;
+    let won_renewal = read_won_renewal(conn, &month, &as_of)?;
 
     // 書く。途中で失敗したら、書きかけのファイルを消す（自分で作ったディレクトリも消す）。
     let created_dir = !out_dir.exists();
@@ -320,6 +332,7 @@ pub fn export_summary(
         &metrics,
         &calls_source,
         &meetings_level,
+        &won_renewal,
     ) {
         for name in FILE_NAMES {
             let _ = fs::remove_file(out_dir.join(name));
@@ -558,6 +571,12 @@ fn meetings_level_line(row: &MeetingsLevelRow) -> String {
         &non_decision_maker,
         &unknown_level,
     ])
+}
+
+fn won_renewal_line(row: &WonRenewalRow) -> String {
+    let scope_id = row.scope_id.as_deref().unwrap_or("");
+    let won_renewal = row.won_renewal.to_string();
+    csv_line(&[&row.scope_type, scope_id, &won_renewal])
 }
 
 // ---------------------------------------------------------------------------
@@ -1274,12 +1293,95 @@ fn read_meetings_level(
     Ok(rows)
 }
 
+/// 継続契約・再契約の成約（`won_renewal.csv`。RL39）。
+///
+/// `month` の 1 日から `as_of` までの `ops_v_member_daily_won_renewals` を合計する。
+/// 人・ユニット・部署の決め方と並びは `meetings_level.csv`（`read_meetings_level`）と同じ。
+/// 所属の無い人は member と department の行だけに入る。1 行も無ければ見出しだけ。
+fn read_won_renewal(conn: &Connection, month: &str, as_of: &str) -> Result<Vec<WonRenewalRow>> {
+    let from = format!("{month}-01");
+
+    let mut stmt = conn
+        .prepare(
+            "WITH daily AS (
+               SELECT
+                 d.day AS day,
+                 d.member_id AS member_id,
+                 d.won_renewal AS won_renewal,
+                 (
+                   SELECT m.unit_id
+                   FROM ops_unit_memberships m
+                   WHERE m.member_id = d.member_id
+                     AND m.valid_from <= d.day
+                     AND (m.valid_to IS NULL OR d.day < m.valid_to)
+                   ORDER BY m.valid_from DESC
+                   LIMIT 1
+                 ) AS unit_id
+               FROM ops_v_member_daily_won_renewals d
+               WHERE d.day >= ?1
+                 AND d.day <= ?2
+             )
+             SELECT
+               daily.member_id,
+               daily.unit_id,
+               COALESCE(u.department, mb.department),
+               COALESCE(SUM(daily.won_renewal), 0)
+             FROM daily
+             LEFT JOIN ops_units u ON u.unit_id = daily.unit_id
+             LEFT JOIN ops_members mb ON mb.member_id = daily.member_id
+             GROUP BY daily.member_id, daily.unit_id, COALESCE(u.department, mb.department)",
+        )
+        .map_err(|e| anyhow!("継続・再契約の成約を読めません（{}）", sqlite_reason(&e)))?;
+    let found = stmt
+        .query_map(params![from, as_of], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(|e| anyhow!("継続・再契約の成約を読めません（{}）", sqlite_reason(&e)))?;
+
+    // (scope_type, scope_id) → 合計。
+    let mut totals: BTreeMap<(&'static str, Option<String>), i64> = BTreeMap::new();
+    for row in found {
+        let (member_id, unit_id, department, won_renewal) =
+            row.map_err(|e| anyhow!("継続・再契約の成約を読めません（{}）", sqlite_reason(&e)))?;
+        *totals.entry(("member", member_id)).or_insert(0) += won_renewal;
+        if unit_id.is_some() {
+            *totals.entry(("unit", unit_id)).or_insert(0) += won_renewal;
+        }
+        *totals.entry(("department", department)).or_insert(0) += won_renewal;
+    }
+
+    let mut rows: Vec<WonRenewalRow> = totals
+        .into_iter()
+        .map(|((scope_type, scope_id), won_renewal)| WonRenewalRow {
+            scope_type: scope_type.to_string(),
+            scope_id,
+            won_renewal,
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        scope_rank(&a.scope_type)
+            .cmp(&scope_rank(&b.scope_type))
+            .then_with(|| {
+                a.scope_id
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(b.scope_id.as_deref().unwrap_or(""))
+            })
+    });
+    Ok(rows)
+}
+
 // ---------------------------------------------------------------------------
 // ファイルを書く
 // ---------------------------------------------------------------------------
 
-/// 7 つのファイルを書く（見出し → 行の順。行の区切りは `\n`）。
-// 引数の数は書き出すファイルの数で決まっている（RL26 で batches_old.csv を足して 8 個になった）。
+/// 8 つのファイルを書く（見出し → 行の順。行の区切りは `\n`）。
+// 引数の数は書き出すファイルの数で決まっている（RL26 で batches_old.csv を足して 8 個、RL39 で won_renewal.csv を足して 9 個になった）。
 #[allow(clippy::too_many_arguments)]
 fn write_all(
     out_dir: &Path,
@@ -1290,6 +1392,7 @@ fn write_all(
     metrics: &[MetricRow],
     calls_source: &[CallsSourceRow],
     meetings_level: &[MeetingsLevelRow],
+    won_renewal: &[WonRenewalRow],
 ) -> Result<()> {
     fs::create_dir_all(out_dir).map_err(|_| anyhow!("出力先を作成できません"))?;
 
@@ -1329,6 +1432,13 @@ fn write_all(
         &out_dir.join(FILE_NAMES[6]),
         BATCHES_OLD_HEADER,
         &batch_old_lines,
+    )?;
+
+    let won_renewal_lines: Vec<String> = won_renewal.iter().map(won_renewal_line).collect();
+    write_csv(
+        &out_dir.join(FILE_NAMES[7]),
+        WON_RENEWAL_HEADER,
+        &won_renewal_lines,
     )
 }
 
