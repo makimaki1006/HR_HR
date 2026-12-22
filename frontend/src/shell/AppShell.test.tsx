@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { useEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppShell } from './AppShell';
+import { useConsultingTester } from './consultingTester';
 import { useFilters } from './filters';
 import type { FiltersCurrent, NavItem, NavResponse } from './types';
 
@@ -31,6 +32,7 @@ const item = (
 const NAV: NavResponse = {
   user_email: 'sales@example.co.jp',
   is_admin: false,
+  consulting_tester: false,
   header_links: [
     item('settings', '設定', 'page', '/my/profile'),
     item('logout', 'ログアウト', 'page', '/logout'),
@@ -654,5 +656,32 @@ describe('AppShell filters', () => {
       expect(getCtx().syncing).toBe(false);
     });
     expect(new URLSearchParams(window.location.search).get('muni')).toBe('新宿区');
+  });
+});
+
+describe('コンサル自動化のテスター', () => {
+  const Gated = () => (useConsultingTester() ? <p>テスターの欄</p> : <p>欄なし</p>);
+  const show = () => render(<AppShell screen="x"><Gated /></AppShell>);
+  it('/api/nav がテスターと答えたときだけ見せる', async () => {
+    mockFetch({ nav: { ...NAV, consulting_tester: true } });
+    show();
+    expect(screen.getByText('欄なし')).toBeTruthy();
+    expect(await screen.findByText('テスターの欄')).toBeTruthy();
+  });
+  it.each<[string, () => void]>([
+    ['テスターでない', () => { mockFetch(); }],
+    ['項目が無い (前の版のサーバー)', () => { mockFetch({ nav: { ...NAV, consulting_tester: undefined } as unknown as NavResponse }); }],
+  ])('%sときは見せない', async (_, mock) => {
+    mock();
+    show();
+    await screen.findByText('ログイン: sales@example.co.jp');
+    expect(screen.getByText('欄なし')).toBeTruthy();
+  });
+  it('/api/nav を読めないときは見せない', async () => {
+    mockFetch({ override: (url) => (url === '/api/nav' ? new Response('{}', { status: 500 }) : undefined) });
+    show();
+    await waitFor(() => { expect(calls.some((c) => c.url === '/api/nav')).toBe(true); });
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.getByText('欄なし')).toBeTruthy();
   });
 });

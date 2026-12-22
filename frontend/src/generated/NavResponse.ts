@@ -7,6 +7,10 @@ import type { NavItem } from "./NavItem";
  */
 export type NavResponse = { user_email: string, is_admin: boolean, 
 /**
+ * コンサル側の自動化を見せてよいテスターか (`auth::consulting_testers`)。
+ */
+consulting_tester: boolean, 
+/**
  * ヘッダー右側: ガイド (?) / 管理 (admin のみ) / 設定 / ログアウト。
  */
 header_links: Array<NavItem>, 
