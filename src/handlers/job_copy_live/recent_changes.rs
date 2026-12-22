@@ -14,6 +14,8 @@ const PROPERTIES: &[&str] = &[
 ];
 /// 求人の状態（公開前 / 公開中 / 公開終了）。掲載の動き（listing_moves.rs）だけに使い、「変更」には数えない。
 const STATUS: &str = "kyuujin_status";
+pub(super) const LIVE: &str = "公開中";
+pub(super) const ENDED: &str = "公開終了";
 /// HubSpot が返す履歴の件数の上限。これに達していれば、一番古い記録は「最初の値」とは限らない。
 const HISTORY_LIMIT: usize = 20;
 // 本番読み取りで100件は400、50件は200を確認。履歴付きの要求は上限50件のところ、
@@ -34,10 +36,10 @@ struct CacheState {
     failed_at: Option<Instant>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct ChangedDeal {
-    pub id: String,
-    pub name: Option<String>,
-    pub company: Option<String>,
+struct ChangedDeal {
+    id: String,
+    name: Option<String>,
+    company: Option<String>,
 }
 /// 状態が変わった 1 回。`at` は HubSpot に記録された時刻。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -45,13 +47,12 @@ pub(super) struct StatusStep {
     pub at: DateTime<Utc>,
     pub value: String,
 }
-/// 直近7日に状態が変わった求人の記録（納品管理の案件に結び付くものだけ）。
+/// 直近7日に状態が変わった求人の記録。案件・会社は、使うときに求人の一覧（索引）から付ける（HubSpot を余計に読まない）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct StatusLog {
     pub id: String,
-    pub deals: Vec<ChangedDeal>,
-    /// 直近7日より前の最後の状態と、そうなった時刻。無ければ、直近7日に初めて取り込んだ求人。
-    pub before: Option<StatusStep>,
+    /// 直近7日より前の状態（古い順）。最後に公開中だったところから。空なら、直近7日に初めて取り込んだ求人。
+    pub before: Vec<StatusStep>,
     /// 直近7日の変化（古い順、1 つ以上）。
     pub steps: Vec<StatusStep>,
 }
@@ -106,15 +107,9 @@ pub(super) async fn restore(service: &JobReadService) {
         }
         let mut cache = service.recent_changes.state.lock().await;
         if cache.snapshot.is_none() {
-            // 状態の動きを持たない古い保存は、出しながらすぐ作り直す。
-            let at = if saved.data.report.statuses.is_some() {
-                saved.built_at
-            } else {
-                saved.built_at.min(Utc::now() - TTL)
-            };
             cache.snapshot = Some((
                 saved.data.day,
-                report_snapshot::instant(at, TTL),
+                report_snapshot::instant(saved.built_at, TTL),
                 Arc::new(saved.data.report),
             ));
             cache.built_at = Some(saved.built_at);
@@ -122,7 +117,7 @@ pub(super) async fn restore(service: &JobReadService) {
     }
 }
 pub(super) async fn start_refresh(service: &JobReadService) {
-    let _ = answer(service, owner_todo::today(Utc::now())).await;
+    let _ = answer(service, owner_todo::today(Utc::now()), false).await;
 }
 fn bounds(today: NaiveDate) -> (DateTime<Utc>, DateTime<Utc>) {
     let midnight = today.and_hms_opt(0, 0, 0).unwrap().and_utc() - chrono::Duration::hours(9);
@@ -228,13 +223,18 @@ fn detect(
     found
 }
 
-/// 直近7日に状態が変わっていれば、その前の状態と変化。読めない履歴・現在値と合わない履歴は None。
+/// 直近7日に状態が変わっていれば、その前の状態と変化。読めない履歴・現在値と合わない履歴は Err（件数をログに出す）。
 fn status_steps(
     data: &Value,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
-) -> Option<(Option<StatusStep>, Vec<StatusStep>)> {
-    let raw = data["propertiesWithHistory"][STATUS].as_array()?;
+) -> Result<Option<StatusMoves>, ()> {
+    let Some(raw) = data["propertiesWithHistory"][STATUS]
+        .as_array()
+        .filter(|raw| !raw.is_empty())
+    else {
+        return Ok(None);
+    };
     let mut entries: Vec<StatusStep> = raw
         .iter()
         .map(|v| {
@@ -245,36 +245,47 @@ fn status_steps(
                 value: v["value"].as_str().unwrap_or("").trim().to_owned(),
             })
         })
-        .collect::<Option<_>>()?;
+        .collect::<Option<_>>()
+        .ok_or(())?;
     entries.sort_by_key(|e| e.at);
     if entries
         .windows(2)
         .any(|w| w[0].at == w[1].at && w[0].value != w[1].value)
-        || entries.last()?.value != data["properties"][STATUS].as_str().unwrap_or("").trim()
+        || entries.last().map(|e| e.value.as_str())
+            != Some(data["properties"][STATUS].as_str().unwrap_or("").trim())
     {
-        return None;
+        return Err(());
     }
     // 同じ値の書き直しは変化ではない。空は状態ではない。
     entries.retain(|e| !e.value.is_empty());
     entries.dedup_by(|b, a| a.value == b.value);
-    let mut before = None;
+    let mut before = Vec::new();
     let mut steps = Vec::new();
     for (i, entry) in entries.into_iter().enumerate() {
         if entry.at < start || (i == 0 && raw.len() >= HISTORY_LIMIT) {
-            before = Some(entry);
+            before.push(entry);
         } else if entry.at < end {
             steps.push(entry);
         }
     }
-    (!steps.is_empty()).then_some((before, steps))
+    // 「公開前」をはさんでも、公開中だったか・終わっていたかが分かるところまで残す。
+    let keep = before
+        .iter()
+        .rposition(|e| e.value == LIVE)
+        .or_else(|| before.iter().rposition(|e| e.value == ENDED))
+        .unwrap_or(before.len().saturating_sub(1));
+    before.drain(..keep);
+    Ok((!steps.is_empty()).then_some((before, steps)))
 }
 
+type StatusMoves = (Vec<StatusStep>, Vec<StatusStep>);
 type Fields = BTreeMap<String, BTreeMap<&'static str, DateTime<Utc>>>;
-type Statuses = BTreeMap<String, (Option<StatusStep>, Vec<StatusStep>)>;
 #[derive(Default)]
 struct Found {
     fields: Fields,
-    statuses: Statuses,
+    statuses: Vec<StatusLog>,
+    /// 状態の履歴を読めず、掲載の動きに入れられなかった求人の数。
+    unreadable: usize,
 }
 #[derive(Default)]
 struct Stats {
@@ -361,6 +372,7 @@ async fn histories(
             stats.history_calls += 1;
             found.fields.extend(rows.fields);
             found.statuses.extend(rows.statuses);
+            found.unreadable += rows.unreadable;
         }
     }
     Ok(found)
@@ -399,8 +411,14 @@ async fn history_batch(
         if !fields.is_empty() {
             found.fields.insert(id.to_owned(), fields);
         }
-        if let Some(steps) = status_steps(row, start, cutoff) {
-            found.statuses.insert(id.to_owned(), steps);
+        match status_steps(row, start, cutoff) {
+            Ok(Some((before, steps))) => found.statuses.push(StatusLog {
+                id: id.to_owned(),
+                before,
+                steps,
+            }),
+            Ok(None) => {}
+            Err(()) => found.unreadable += 1,
         }
     }
     Ok(found)
@@ -427,20 +445,19 @@ async fn fetch(service: &JobReadService, today: NaiveDate) -> Result<Report, Rea
         candidates = stats.candidates,
         search_calls = stats.search_calls,
         history_calls = stats.history_calls,
+        status_unreadable = changed.unreadable,
         "job-copy recent changes reads"
     );
-    resolve(service, &changed).await
+    let mut report = resolve(service, &changed.fields).await?;
+    report.statuses = Some(changed.statuses);
+    Ok(report)
 }
 
-async fn resolve(service: &JobReadService, found: &Found) -> Result<Report, ReadError> {
-    let changed = &found.fields;
-    let ids: Vec<_> = changed
-        .keys()
-        .chain(found.statuses.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+async fn resolve(
+    service: &JobReadService,
+    changed: &BTreeMap<String, BTreeMap<&'static str, DateTime<Utc>>>,
+) -> Result<Report, ReadError> {
+    let ids: Vec<_> = changed.keys().cloned().collect();
     let associations = service.association_map("0-420", &ids, "deals").await?;
     let deal_ids: Vec<_> = associations
         .values()
@@ -453,22 +470,10 @@ async fn resolve(service: &JobReadService, found: &Found) -> Result<Report, Read
         .batch("deals", &deal_ids, &["dealname", "pipeline"])
         .await?;
     let mut report = aggregate(changed, &associations, &deals);
-    let mut statuses: Vec<StatusLog> = found
-        .statuses
-        .iter()
-        .map(|(id, (before, steps))| StatusLog {
-            id: id.clone(),
-            deals: delivery_deals(id, &associations, &deals),
-            before: before.clone(),
-            steps: steps.clone(),
-        })
-        .filter(|log| !log.deals.is_empty())
-        .collect();
     let ids: Vec<_> = report
         .listings
         .iter()
         .flat_map(|r| &r.deals)
-        .chain(statuses.iter().flat_map(|r| &r.deals))
         .map(|d| d.id.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -489,12 +494,7 @@ async fn resolve(service: &JobReadService, found: &Found) -> Result<Report, Read
         .into_iter()
         .map(|r| (r.id.clone(), r.value("name").map(str::to_owned)))
         .collect();
-    for deal in report
-        .listings
-        .iter_mut()
-        .flat_map(|r| &mut r.deals)
-        .chain(statuses.iter_mut().flat_map(|r| &mut r.deals))
-    {
+    for deal in report.listings.iter_mut().flat_map(|r| &mut r.deals) {
         deal.company = companies
             .get(&deal.id)
             .and_then(|ids| match ids.as_slice() {
@@ -502,7 +502,6 @@ async fn resolve(service: &JobReadService, found: &Found) -> Result<Report, Read
                 _ => None,
             });
     }
-    report.statuses = Some(statuses);
     let changed_ids = changed.keys().map(String::as_str).collect();
     let details = listings::recent_change_details(service, &changed_ids).await;
     for row in &mut report.listings {
@@ -519,26 +518,6 @@ pub(super) struct ListingDetails {
     pub media: Option<String>,
     pub publication_status: Option<String>,
 }
-fn delivery_deals(
-    id: &str,
-    associations: &BTreeMap<String, Vec<String>>,
-    deals: &[Record],
-) -> Vec<ChangedDeal> {
-    deals
-        .iter()
-        .filter(|deal| {
-            listings::is_delivery(deal.value("pipeline"))
-                && associations
-                    .get(id)
-                    .is_some_and(|ids| ids.contains(&deal.id))
-        })
-        .map(|deal| ChangedDeal {
-            id: deal.id.clone(),
-            name: deal.value("dealname").map(str::to_owned),
-            company: None,
-        })
-        .collect()
-}
 fn aggregate(
     changed: &BTreeMap<String, BTreeMap<&'static str, DateTime<Utc>>>,
     associations: &BTreeMap<String, Vec<String>>,
@@ -546,7 +525,20 @@ fn aggregate(
 ) -> Report {
     let mut result = Vec::new();
     for (id, fields) in changed {
-        let related = delivery_deals(id, associations, deals);
+        let related: Vec<_> = deals
+            .iter()
+            .filter(|deal| {
+                listings::is_delivery(deal.value("pipeline"))
+                    && associations
+                        .get(id)
+                        .is_some_and(|ids| ids.contains(&deal.id))
+            })
+            .map(|deal| ChangedDeal {
+                id: deal.id.clone(),
+                name: deal.value("dealname").map(str::to_owned),
+                company: None,
+            })
+            .collect();
         if let Some(last) = fields.values().max().filter(|_| !related.is_empty()) {
             result.push(ChangedListing {
                 id: id.clone(),
@@ -581,7 +573,7 @@ pub(super) async fn read(
     query.validate()?;
     let service = listings::service(&access)?;
     let today = (Utc::now() + chrono::Duration::hours(9)).date_naive();
-    let mut data = answer(service, today).await;
+    let mut data = answer(service, today, true).await;
     let logs = {
         let cache = service.recent_changes.state.lock().await;
         cache
@@ -625,13 +617,13 @@ pub(super) async fn read(
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(data)))
 }
 
-async fn answer(service: &JobReadService, today: NaiveDate) -> Value {
+/// `need_statuses`: 状態の動きを持たない古い保存なら、期限内でも作り直す（掲載の動きを見る人の要求だけ）。
+async fn answer(service: &JobReadService, today: NaiveDate, need_statuses: bool) -> Value {
     report_snapshot::ensure_restored(service).await;
     let mut cache = service.recent_changes.state.lock().await;
-    let fresh = cache
-        .snapshot
-        .as_ref()
-        .is_some_and(|(day, at, _)| *day == today && at.elapsed() < TTL);
+    let fresh = cache.snapshot.as_ref().is_some_and(|(day, at, report)| {
+        *day == today && at.elapsed() < TTL && (!need_statuses || report.statuses.is_some())
+    });
     if !fresh && !cache.refreshing && !cache.failed_at.is_some_and(|at| at.elapsed() < RETRY) {
         cache.refreshing = true;
         let mut service = service.clone();

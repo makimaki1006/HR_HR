@@ -224,7 +224,7 @@ async fn production_read_probe() {
     let usage = service.hs.gateway().snapshot();
     eprintln!("recent_changes_history candidates={} search_calls={} history_calls={} network_calls={} rate_limited={}",stats.candidates,stats.search_calls,stats.history_calls,usage.total_calls,usage.rate_limited);
     let changed = changed.unwrap();
-    let report = resolve(&service, &changed).await.unwrap();
+    let report = resolve(&service, &changed.fields).await.unwrap();
     let usage = service.hs.gateway().snapshot();
     eprintln!("recent_changes_probe day={today} candidates={} search_calls={} history_calls={} changed_listings={} delivery_listings={} network_calls={} network_search_calls={} rate_limited={}",stats.candidates,stats.search_calls,stats.history_calls,changed.fields.len(),report.count,usage.total_calls,usage.search_calls,usage.rate_limited);
 }
@@ -304,7 +304,7 @@ async fn cold_and_stale_reads_never_wait_and_share_one_background_refresh() {
     listings::seed_recent_change_index(&service, &records).await;
     for _ in 0..20 {
         assert_eq!(
-            tokio::time::timeout(Duration::from_millis(100), answer(&service, today))
+            tokio::time::timeout(Duration::from_millis(100), answer(&service, today, false))
                 .await
                 .unwrap()["status"],
             "preparing"
@@ -312,7 +312,7 @@ async fn cold_and_stale_reads_never_wait_and_share_one_background_refresh() {
     }
     gate.add_permits(1);
     settle(&service).await;
-    let ready = answer(&service, today).await;
+    let ready = answer(&service, today, false).await;
     assert_eq!(ready["status"], "ready");
     assert_eq!(ready["report"]["count"], 1);
     assert_eq!(
@@ -327,7 +327,7 @@ async fn cold_and_stale_reads_never_wait_and_share_one_background_refresh() {
     );
     assert_eq!(ready["report"]["listings"][0]["fields"], json!(["求人名"]));
     assert_eq!(calls.load(Ordering::SeqCst), 6);
-    assert_eq!(answer(&service, today).await, ready);
+    assert_eq!(answer(&service, today, false).await, ready);
     assert_eq!(calls.load(Ordering::SeqCst), 6);
     assert_eq!(TTL, Duration::from_secs(10_800));
     service
@@ -339,7 +339,7 @@ async fn cold_and_stale_reads_never_wait_and_share_one_background_refresh() {
         .as_mut()
         .unwrap()
         .1 = Instant::now() - Duration::from_secs(10_799);
-    assert_eq!(answer(&service, today).await, ready);
+    assert_eq!(answer(&service, today, false).await, ready);
     assert_eq!(calls.load(Ordering::SeqCst), 6);
     service
         .recent_changes
@@ -356,9 +356,10 @@ async fn cold_and_stale_reads_never_wait_and_share_one_background_refresh() {
     assert!(!service.recent_changes.state.lock().await.refreshing);
     fails.store(true, Ordering::SeqCst);
     for _ in 0..20 {
-        let stale = tokio::time::timeout(Duration::from_millis(100), answer(&service, today))
-            .await
-            .unwrap();
+        let stale =
+            tokio::time::timeout(Duration::from_millis(100), answer(&service, today, false))
+                .await
+                .unwrap();
         assert_eq!(stale["report"], ready["report"]);
         assert_eq!(stale["status"], "ready");
         assert_eq!(stale["stale"], true);
@@ -366,12 +367,12 @@ async fn cold_and_stale_reads_never_wait_and_share_one_background_refresh() {
     }
     gate.add_permits(1);
     settle(&service).await;
-    let failed = answer(&service, today).await;
+    let failed = answer(&service, today, false).await;
     assert_eq!(failed["report"], ready["report"]);
     assert_eq!(failed["refresh_failed"], true);
     assert_eq!(calls.load(Ordering::SeqCst), 7);
     assert_eq!(
-        answer(&service, today + chrono::Duration::days(1)).await["status"],
+        answer(&service, today + chrono::Duration::days(1), false).await["status"],
         "ready"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 7);
@@ -496,7 +497,7 @@ async fn restored_previous_day_is_visible_until_refresh_succeeds_then_survives_r
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let mut service = JobReadService::for_test(base.clone());
     service.audit = Some(audit.clone());
-    let stale = answer(&service, today).await;
+    let stale = answer(&service, today, false).await;
     assert_eq!(stale["report"], expected);
     assert_eq!(stale["status"], "ready");
     assert_eq!(
@@ -505,17 +506,17 @@ async fn restored_previous_day_is_visible_until_refresh_succeeds_then_survives_r
     );
     assert_eq!(stale["refreshing"], true);
     for _ in 0..5 {
-        assert_eq!(answer(&service, today).await["report"], expected);
+        assert_eq!(answer(&service, today, false).await["report"], expected);
     }
     gate.add_permits(20);
     settle(&service).await;
-    let fresh = answer(&service, today).await;
+    let fresh = answer(&service, today, false).await;
     assert_eq!(fresh["report"]["count"], 0);
     assert_eq!(fresh["stale"], false);
     let before_restart = calls.load(Ordering::SeqCst);
     let mut restarted = JobReadService::for_test(base);
     restarted.audit = Some(audit);
-    assert_eq!(answer(&restarted, today).await, fresh);
+    assert_eq!(answer(&restarted, today, false).await, fresh);
     assert_eq!(
         calls.load(Ordering::SeqCst),
         before_restart,
@@ -534,12 +535,7 @@ fn measure_synthetic_recent_report_41000() {
                 (0..5_000)
                     .map(|i| StatusLog {
                         id: (i + 100000).to_string(),
-                        deals: vec![ChangedDeal {
-                            id: (i % 500 + 800000).to_string(),
-                            name: Some(format!("合成案件{}", i % 500)),
-                            company: Some(format!("合成事業所{}", i % 500)),
-                        }],
-                        before: None,
+                        before: vec![],
                         steps: vec![StatusStep {
                             at: now - chrono::Duration::seconds(i),
                             value: "公開終了".into(),
@@ -572,16 +568,15 @@ fn measure_synthetic_recent_report_41000() {
 }
 
 #[test]
-fn status_steps_keep_the_state_before_the_window_and_ignore_rewrites() {
+fn status_steps_keep_the_state_before_the_window_and_report_unreadable_history() {
     let (start, end) = bounds(date("2026-10-16"));
+    let values = |v: Vec<StatusStep>| v.into_iter().map(|s| s.value).collect::<Vec<_>>();
     let read = |entries: &[(&str, &str)]| {
-        status_steps(&history(STATUS, entries), start, end).map(|(before, steps)| {
-            (
-                before.map(|s| s.value),
-                steps.into_iter().map(|s| s.value).collect::<Vec<_>>(),
-            )
-        })
+        status_steps(&history(STATUS, entries), start, end)
+            .unwrap()
+            .map(|(before, steps)| (values(before), values(steps)))
     };
+    // 同じ値の書き直しは変化に数えない。
     assert_eq!(
         read(&[
             ("2026-10-01T00:00:00Z", "公開中"),
@@ -590,15 +585,32 @@ fn status_steps_keep_the_state_before_the_window_and_ignore_rewrites() {
             ("2026-10-13T00:00:00Z", "公開中"),
         ]),
         Some((
-            Some("公開中".into()),
+            vec!["公開中".into()],
             vec!["公開終了".into(), "公開中".into()]
+        ))
+    );
+    // 期間の前に「公開前」をはさんでも、その前に公開中だったことを残す。
+    assert_eq!(
+        read(&[
+            ("2026-09-01T00:00:00Z", "公開終了"),
+            ("2026-09-10T00:00:00Z", "公開中"),
+            ("2026-10-01T00:00:00Z", "公開前"),
+            ("2026-10-12T00:00:00Z", "公開終了"),
+        ]),
+        Some((
+            vec!["公開中".into(), "公開前".into()],
+            vec!["公開終了".into()]
         ))
     );
     assert_eq!(
         read(&[("2026-10-12T00:00:00Z", "公開中")]),
-        Some((None, vec!["公開中".into()]))
+        Some((vec![], vec!["公開中".into()]))
     );
     assert_eq!(read(&[("2026-10-01T00:00:00Z", "公開中")]), None);
+    // 今の値と合わない履歴は、変化なしではなく「読めなかった」。
+    let mut broken = history(STATUS, &[("2026-10-12T00:00:00Z", "公開中")]);
+    broken["properties"][STATUS] = json!("公開終了");
+    assert!(status_steps(&broken, start, end).is_err());
     // 状態の変化は「直近7日に変更」（本文・給与・求人名）には数えない。
     let data = history(
         STATUS,
