@@ -65,7 +65,7 @@ fn row(s: &Source) -> Row {
         ("加入保険", s.titled(&["保険"])),
         // 固定残業代・条件付きの給与もここに書く（メディアに分けて書く列が無い）。
         ("給与備考", s.salary_text()),
-        ("試用期間", s.trial_text()),
+        ("試用期間", s.trial_or_none()),
         ("アイキャッチ画像", s.get("画像1").to_owned()),
         ("雇用形態", s.get("雇用形態").to_owned()),
         (
