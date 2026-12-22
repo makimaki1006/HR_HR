@@ -273,21 +273,68 @@ fn every_field_has_a_column_and_a_unique_key() {
     }
 }
 
-/// `handoff.py` の `content_hash` と同じ値になる（期待値は Python で計算したもの）。
+/// 転載作業の部品の README にある見本と同じ指紋になる。
 #[test]
 fn content_hash_matches_the_posting_tool() {
-    let values: Row = [
-        ("title", "仕分け\"A\""),
-        ("description", "1行目\n2行目\t/"),
-        ("subtitle", ""),
-    ]
-    .iter()
-    .map(|(k, v)| ((*k).into(), (*v).into()))
-    .collect();
+    let field = |key: &str, value: &str, checks: &[&str]| TransferField {
+        value: value.into(),
+        key: key.into(),
+        checks: checks.iter().map(|c| (*c).into()).collect(),
+        ..review("jmty", &source(), &Row::new(), &ng()).unwrap()[0].clone()
+    };
+    let draft = TransferDraft {
+        medium: "airwork".into(),
+        medium_name: String::new(),
+        notes: Vec::new(),
+        files: Vec::new(),
+        source_listing_id: "1001".into(),
+        source_hrh_id: String::new(),
+        source_name: String::new(),
+        source_findings: vec!["元の点検".into()],
+        fields: vec![
+            field("title", "配送\n\"見本\"", &["確かめる"]),
+            field("job_type", "4", &[]),
+            field("subtitle", "", &[]),
+        ],
+        account: Some(Account {
+            client_code: "900001".into(),
+            login_id: "b".into(),
+            login_note: "指紋に入らない".into(),
+        }),
+        account_checks: Vec::new(),
+        confirmation: None,
+        confirmation_expired: false,
+        source_customer: None,
+        created_by: String::new(),
+        created_at: String::new(),
+        updated_by: String::new(),
+        updated_at: String::new(),
+    };
+    let account = |login_id: &str, job_ids: &[&str]| CustomerAccount {
+        login_id: login_id.into(),
+        job_ids: job_ids.iter().map(|j| (*j).into()).collect(),
+    };
+    let customer = Customer {
+        company_id: "C1".into(),
+        airwork: vec![account("a", &[]), account("b", &["10", "9"])],
+    };
     assert_eq!(
-        content_hash("airwork", "C-1", "1001", &values),
-        "0af40612aee7c7de9b4332054f875f58e9ae1f6e9ebe7fdd72331682d984931b"
+        content_hash(
+            &draft,
+            &customer,
+            "a@example.com",
+            "2026-12-22T10:00:00.123456Z"
+        ),
+        "eb42d7bcc4d9d1922e12674364054d4aa83171889fe55e60f660004164a5121d"
     );
+}
+
+#[test]
+fn a_confirmation_lasts_seven_days() {
+    let now = "2026-12-22T10:00:00Z".parse().unwrap();
+    assert!(!confirmation_expired("2026-12-15T10:00:00Z", now));
+    assert!(confirmation_expired("2026-12-15T09:59:59Z", now));
+    assert!(confirmation_expired("2026-12-22T10:00:00", now)); // 時差が無い
 }
 
 #[test]

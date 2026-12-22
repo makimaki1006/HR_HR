@@ -18,6 +18,9 @@ const MESSAGES: Record<string, string> = {
   transfer_shorten_unavailable: 'いまは文章を短くする機能を使えません。手で直してください。',
   transfer_account_missing: '転載先のクライアントコードとログインIDを入れて保存してから、確認してください。',
   transfer_account_invalid: '転載先のアカウントに使えない文字があるか、長すぎます。保存していません。',
+  transfer_customer_unknown: '元の求人の会社がHubSpotで1社に決まらないため、宛先の顧客を確かめられません。取引と会社の結び付けを確かめてください。確認は記録していません。',
+  transfer_account_mismatch: 'このログインIDは、元の求人の会社のAirWorkの求人に記録がありません。宛先の取り違えがないか確かめてください。確認は記録していません。',
+  transfer_confirmation_expired: '確認から7日を過ぎています。元の求人を見て、もう一度確認してください。',
   transfer_not_confirmed: 'いまの内容はまだ確認されていません。確認してから、もう一度押してください。',
   transfer_file_unavailable: 'ファイルに入れられない文字があります。要確認の項目を直してから、もう一度押してください。',
 };
@@ -132,6 +135,7 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
   const account = accountEdit ?? draft?.account ?? null;
   const accountChanged = draft?.account != null && account !== null && (account.client_code !== draft.account.client_code || account.login_id !== draft.account.login_id);
   const unsaved = changed.length + (accountChanged ? 1 : 0);
+  const confirmed = draft?.confirmation != null && !draft.confirmation_expired;
   const review = draft ? draft.fields.filter(field => field.checks.length > 0) : [];
   const shown = draft ? (onlyReview ? review : draft.fields) : [];
   const groups = [...new Set(shown.map(field => field.group))];
@@ -150,7 +154,7 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
   }
   const create = () => act('create', () => apiPost<TransferDraft>(path, { replaces: draft?.updated_at ?? null }, { timeoutMs: 60_000 }), '案を作りました。要確認の項目から確かめてください。');
   const save = () => { if (draft) void act('save', () => apiPut<TransferDraft>(path, { values: { ...valuesOf(draft), ...edited }, account, base: draft.updated_at }), draft.confirmation ? '保存しました。内容が変わったので、もう一度確認してください。' : '保存しました。'); };
-  const confirm = () => { if (draft) void act('confirm', () => apiPost<TransferDraft>(`${path}/confirm`, { base: draft.updated_at }), '確認を記録しました。'); };
+  const confirm = () => { if (draft) void act('confirm', () => apiPost<TransferDraft>(`${path}/confirm`, { base: draft.updated_at }, { timeoutMs: 60_000 }), '確認を記録しました。'); };
   async function download(format: string) {
     setBusy(format); setError(''); setNotice('');
     try {
@@ -202,12 +206,12 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
         <button type="button" className="jc-button jc-primary" disabled={busy !== '' || unsaved === 0} onClick={save}>{busy === 'save' ? '保存しています' : '保存して確かめ直す'}</button>
         {draft.files.map(([format, label]) => <button key={format} type="button" className="jc-button" disabled={busy !== '' || unsaved > 0} onClick={() => { void download(format); }}>{label}</button>)}
         {account && <>
-          <button type="button" className="jc-button" disabled={busy !== '' || unsaved > 0 || draft.confirmation !== null || draft.account_checks.length > 0} onClick={confirm}>{busy === 'confirm' ? '記録しています' : 'この内容で確認した'}</button>
-          <button type="button" className="jc-button" disabled={busy !== '' || unsaved > 0 || draft.confirmation === null} onClick={() => { void download('handoff'); }}>転載作業へ渡すファイルを出す</button>
+          <button type="button" className="jc-button" disabled={busy !== '' || unsaved > 0 || confirmed || draft.account_checks.length > 0} onClick={confirm}>{busy === 'confirm' ? '記録しています' : 'この内容で確認した'}</button>
+          <button type="button" className="jc-button" disabled={busy !== '' || unsaved > 0 || !confirmed} onClick={() => { void download('handoff'); }}>転載作業へ渡すファイルを出す</button>
         </>}
         <button type="button" className="jc-button" disabled={busy !== ''} onClick={() => { setRemaking(true); }}>元の求人から作り直す</button>
         <span>{unsaved > 0 ? `保存していない変更が${String(unsaved)}件あります。ファイルは保存してから出せます。` : review.length > 0 ? `要確認が${String(review.length)}件残っています。` : ''}
-          {account && (draft.confirmation ? ` 確認済み：${draft.confirmation.by}、${time(draft.confirmation.at)}（直して保存すると、確認は取り消されます）` : ' まだ確認されていません。確認すると、残っている要確認も承知のうえとして渡します。')}</span>
+          {account && (draft.confirmation && draft.confirmation_expired ? ` ${time(draft.confirmation.at)}の確認から7日を過ぎました。元の求人を見て、もう一度確認してください。` : draft.confirmation ? ` 確認済み：${draft.confirmation.by}、${time(draft.confirmation.at)}（7日間有効。直して保存すると、確認は取り消されます）` : ' まだ確認されていません。確認すると、残っている要確認も承知のうえとして渡します。')}</span>
         {remaking && <div role="alertdialog" aria-label="作り直す前の確認">
           <p>手で直した内容は消えて、いまの元の求人の内容に戻ります。作り直しますか。</p>
           <button type="button" className="jc-button" onClick={() => { setRemaking(false); void create(); }}>作り直す</button>

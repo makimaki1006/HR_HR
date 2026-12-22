@@ -7,7 +7,7 @@ import { TransferDraftPanel } from './TransferDraftPanel';
 
 const field = (over: Partial<TransferField>): TransferField => ({ key: 'k', label: '項目', group: '仕事', kind: 'fact', from: '', need: 'unknown', max_chars: null, options: [], value: '', original: '', checks: [], ...over });
 const draft = (over: Partial<TransferDraft> = {}): TransferDraft => ({
-  medium: 'aidem', medium_name: 'アイデム', notes: ['取り込めるかは確かめていません。'], files: [['csv', 'CSVを出す']], account: null, account_checks: [], confirmation: null,
+  medium: 'aidem', medium_name: 'アイデム', notes: ['取り込めるかは確かめていません。'], files: [['csv', 'CSVを出す']], account: null, account_checks: [], confirmation: null, confirmation_expired: false, source_customer: null,
   source_listing_id: '1001', source_hrh_id: '2002', source_name: '見本の求人', source_findings: [],
   fields: [field({ key: 'VAL02', label: '職種（表示用）', kind: 'text', value: '仕分けスタッフ', original: '仕分けスタッフ' }),
     field({ key: '職種コード', label: '職種の番号', kind: 'choice', checks: ['番号の一覧が公開されていません。'] })],
@@ -60,7 +60,7 @@ it('AirWork は、アカウントを入れて確認した案だけを転載作�
     calls.push({ method, url, body: typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : null });
     if (method === 'GET') return Promise.resolve(json({ media: [['airwork', 'AirWork']], drafts: [airwork] }));
     if (method === 'PUT') return Promise.resolve(json(saved));
-    return Promise.resolve(json({ ...saved, confirmation: { by: 'b@example.test', at: '2026-12-22T04:00:00Z', content_hash: 'h', login_id: 'login-sample' } }));
+    return Promise.resolve(json({ ...saved, confirmation: { by: 'b@example.test', at: '2026-12-22T04:00:00Z', content_hash: 'h' } }));
   }));
   render(<TransferDraftPanel listingId="1001" />);
   const confirm = await screen.findByRole<HTMLButtonElement>('button', { name: 'この内容で確認した' });
@@ -75,4 +75,13 @@ it('AirWork は、アカウントを入れて確認した案だけを転載作�
   expect(calls.at(-1)).toEqual({ method: 'POST', url: '/api/job-copy/listings/1001/transfer-drafts/airwork/confirm', body: { base: 't2' } });
   fireEvent.change(screen.getByLabelText('職種（表示用）'), { target: { value: '別の文' } });
   expect(handoff.disabled).toBe(true);
+});
+
+it('7日を過ぎた確認は、確認し直しと出して渡させない', async () => {
+  const old = draft({ medium: 'airwork', account: { client_code: 'C-SAMPLE', login_id: 'login-sample', login_note: '' }, confirmation: { by: 'b@example.test', at: '2026-12-01T04:00:00Z', content_hash: 'h' }, confirmation_expired: true });
+  vi.stubGlobal('fetch', vi.fn().mockImplementation(() => Promise.resolve(json({ media: [['airwork', 'AirWork']], drafts: [old] }))));
+  render(<TransferDraftPanel listingId="1001" />);
+  expect(await screen.findByText(/確認から7日を過ぎました/)).toBeTruthy();
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'この内容で確認した' }).disabled).toBe(false);
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: '転載作業へ渡すファイルを出す' }).disabled).toBe(true);
 });

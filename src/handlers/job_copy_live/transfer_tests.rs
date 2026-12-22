@@ -335,8 +335,7 @@ async fn only_a_confirmed_unchanged_draft_is_handed_to_the_posting_tool() {
     assert_eq!(made["account"]["login_id"], "login-sample");
     assert_eq!(made["account"]["client_code"], "");
     assert_eq!(made["account_checks"].as_array().unwrap().len(), 1);
-    // 顧客の AirWork の求人の番号は、案のどこにも残さない。
-    assert!(!made.to_string().contains("2001"));
+    assert_eq!(made["source_customer"], Value::Null);
     assert_eq!(
         confirm_at(&c, &made["updated_at"]).await,
         Err((422, "transfer_account_missing"))
@@ -352,7 +351,7 @@ async fn only_a_confirmed_unchanged_draft_is_handed_to_the_posting_tool() {
     let confirmed = confirm_at(&c, &saved["updated_at"]).await.unwrap();
     assert_eq!(confirmed["confirmation"]["by"], "checker@example.test");
     let out = handoff_file(&c).await.unwrap();
-    assert_eq!(out["format"], "tensai-handoff/1");
+    assert_eq!(out["format"], "tensai-handoff/2");
     let item = &out["items"][0];
     assert_eq!(
         item["account"],
@@ -365,10 +364,36 @@ async fn only_a_confirmed_unchanged_draft_is_handed_to_the_posting_tool() {
     if let Ok(path) = std::env::var("TRANSFER_HANDOFF_OUT") {
         std::fs::write(path, out.to_string()).unwrap();
     }
+    assert_eq!(
+        item["draft"]["source_customer"],
+        json!({"company_id": "50", "airwork": [{"login_id": "login-sample", "job_ids": ["2001", "2002"]}]})
+    );
+    // 7 日を過ぎた確認では渡さない。
+    let mut old = load(&c.0, "1001", "airwork").await.unwrap();
+    let (record, customer) = old.confirmation.as_mut().unwrap();
+    record.at = "2026-01-01T00:00:00.000000Z".into();
+    let customer = customer.clone();
+    let (by, at) = (record.by.clone(), record.at.clone());
+    let view: TransferDraft = draft(load(&c.0, "1001", "airwork").await.unwrap()).unwrap();
+    old.confirmation.as_mut().unwrap().0.content_hash =
+        core::content_hash(&view, &customer, &by, &at);
+    assert_eq!(handoff(old).unwrap_err().1, "transfer_confirmation_expired");
     // 1 字でも直して保存したら、確認は無効。
     let changed = save_with(&c, &confirmed, "C-SAMPLE", "倉庫の仕分け係").await;
     assert_eq!(changed["confirmation"], Value::Null);
     assert_eq!(handoff_file(&c).await, Err((409, "transfer_not_confirmed")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_of_another_customer_is_refused() {
+    let c = airwork_setup(&["login-a", "login-b"]).await;
+    let mut made = make(&c).await;
+    made["account"]["login_id"] = "login-other".into();
+    let saved = save_with(&c, &made, "C-SAMPLE", "倉庫の仕分け").await;
+    assert_eq!(
+        confirm_at(&c, &saved["updated_at"]).await,
+        Err((422, "transfer_account_mismatch"))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -13,6 +13,7 @@ mod jmty;
 
 use super::{finish, hrhacker::HRHACKER_COLUMNS, ng_words::NgRules, validate};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -322,38 +323,86 @@ pub struct Account {
     /// ログイン ID をどう決めたか、または決められなかった理由。
     pub login_note: String,
 }
-/// 人の確認の記録。中身かアカウントが変わったら無効。
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+/// 元の求人がどの顧客のものかの根拠。人は打たず、確認のときに HubSpot から読む。
+/// 元の求人と AirWork の求人を同じ求人として結び付けるものではない（別の顧客の画面に入れないための照合に使う）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(rename = "TransferCustomer")]
+pub struct Customer {
+    pub company_id: String,
+    /// その会社の AirWork のアカウントと求人番号。ログイン ID 順・求人番号は重なりなしの文字の順。
+    pub airwork: Vec<CustomerAccount>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(rename = "TransferCustomerAccount")]
+pub struct CustomerAccount {
+    pub login_id: String,
+    pub job_ids: Vec<String>,
+}
+/// 人の確認の記録。中身・アカウント・要確認のどれかが変わったら無効。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(rename = "TransferConfirmation")]
 pub struct Confirmation {
     pub by: String,
     pub at: String,
     /// 確認した中身の指紋（[`content_hash`]）。
     pub content_hash: String,
-    pub login_id: String,
 }
+/// 確認が効く日数。過ぎたら確認し直す（元の求人が変わる・終わるため）。転載作業の部品と同じ。
+pub const CONFIRM_DAYS: i64 = 7;
 /// 転載作業の部品（recruit-media-pipeline の `scripts/tensai_post/handoff.py`）が受け取る形の名前。
-pub const HANDOFF_FORMAT: &str = "tensai-handoff/1";
+pub const HANDOFF_FORMAT: &str = "tensai-handoff/2";
 
-/// 「どの顧客に・どの求人から・どの値で」の指紋。`handoff.py` の `content_hash` と同じ計算
-/// （Python の `json.dumps(…, ensure_ascii=False)` と同じ文字列の SHA-256。空の値は入れない）。
-pub fn content_hash(medium: &str, client_code: &str, listing_id: &str, values: &Row) -> String {
-    let q = |v: &str| serde_json::Value::from(v).to_string();
-    let pairs = values
+/// Python の `json.dumps(…, ensure_ascii=False)` と同じ文字列にする（区切りは `, `。物は使わない）。
+fn python_json(value: &Value) -> String {
+    match value {
+        Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(python_json).collect();
+            format!("[{}]", items.join(", "))
+        }
+        other => other.to_string(),
+    }
+}
+/// 確認した中身の指紋。`handoff.py` の `content_hash` と同じ計算（変えるときは両方を変える）。
+pub fn content_hash(draft: &TransferDraft, customer: &Customer, by: &str, at: &str) -> String {
+    let account = draft.account.clone().unwrap_or_default();
+    let values: BTreeMap<&str, &str> = draft
+        .fields
         .iter()
-        .filter(|(_, v)| !v.is_empty())
-        .map(|(k, v)| format!("[{}, {}]", q(k), q(v)))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let text = format!(
-        "[{}, {}, {}, [{pairs}]]",
-        q(medium),
-        q(client_code),
-        q(listing_id)
-    );
+        .filter(|f| !f.value.is_empty())
+        .map(|f| (f.key.as_str(), f.value.as_str()))
+        .collect();
+    let checks: Vec<(&str, &str)> = draft
+        .fields
+        .iter()
+        .flat_map(|f| f.checks.iter().map(|c| (f.key.as_str(), c.as_str())))
+        .collect();
+    let accounts: Vec<(&str, &[String])> = customer
+        .airwork
+        .iter()
+        .map(|a| (a.login_id.as_str(), a.job_ids.as_slice()))
+        .collect();
+    let text = python_json(&json!([
+        HANDOFF_FORMAT,
+        draft.medium,
+        account.client_code,
+        account.login_id,
+        draft.source_listing_id,
+        values.into_iter().collect::<Vec<_>>(),
+        customer.company_id,
+        accounts,
+        checks,
+        draft.source_findings,
+        by,
+        at
+    ]));
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
-/// アカウントを決める必要がある媒体か。
+/// 確認から [`CONFIRM_DAYS`] 日を過ぎたか。読めない日時は過ぎたものとする。
+pub fn confirmation_expired(at: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    chrono::DateTime::parse_from_rfc3339(at).map_or(true, |at| {
+        now.signed_duration_since(at) > chrono::Duration::days(CONFIRM_DAYS)
+    })
+}
 pub fn needs_account(medium_id: &str) -> bool {
     medium(medium_id).is_some_and(|m| m.account)
 }
@@ -395,6 +444,10 @@ pub struct TransferDraft {
     pub account_checks: Vec<String>,
     /// いまの中身に対する人の確認。まだ・確認のあとに変わったときは null。
     pub confirmation: Option<Confirmation>,
+    /// 確認が古くなり、確認し直しが要る。
+    pub confirmation_expired: bool,
+    /// 確認したときに読んだ、元の求人の顧客の根拠。確認が無ければ null。
+    pub source_customer: Option<Customer>,
     pub created_by: String,
     pub created_at: String,
     pub updated_by: String,

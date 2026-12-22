@@ -1,12 +1,16 @@
 //! 転載案の作成・保存・書き出し（ADR-042）。HubSpot は元の求人 1 件を読むだけで、書かない。
 //! 案は既存の監査 Turso の `job_copy_transfer_drafts` に、元の求人 x 媒体で 1 行持つ。
-//! 書き込みは「作る」「保存」を押したときの 1 文だけ。AirWork の求人とは結び付けない（元の求人だけを持つ）。
+//! 書き込みは「作る」「保存」「確認した」を押したときの 1 文だけ。AirWork の求人とは結び付けない（元の求人だけを持つ）。
+//! 確認のときに読む同じ会社の AirWork の求人番号は、宛先の顧客を取り違えないための根拠で、求人どうしの対応ではない。
 use super::{authorized_user, valid_id, Access, JobReadService, ReadError};
 use crate::{
     crm::pending,
     job_gen::{
         handlers::load_ng_rules,
-        transfer::{self as core, Account, Confirmation, Row, Source, TransferDraft},
+        transfer::{
+            self as core, Account, Confirmation, Customer, CustomerAccount, Row, Source,
+            TransferDraft,
+        },
     },
     AppState,
 };
@@ -21,7 +25,7 @@ use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
     time::Duration,
 };
@@ -64,7 +68,6 @@ struct SaveBody {
     values: Row,
     #[serde(default)]
     account: Option<Account>,
-
     /// 画面で見ている案の保存時刻。ほかの人が先に保存していたら断る。
     base: String,
 }
@@ -86,8 +89,8 @@ struct Saved {
     source: Source,
     values: Row,
     account: Account,
-    confirmation: Option<Confirmation>,
-
+    /// 確認の記録と、そのとき読んだ顧客の根拠。
+    confirmation: Option<(Confirmation, Customer)>,
     created_by: String,
     created_at: String,
     updated_by: String,
@@ -186,18 +189,15 @@ impl JobReadService {
                 .unwrap_or_else(|| text("qinwude")),
         })
     }
-}
 
-impl JobReadService {
     /// 同じ顧客の AirWork の求人が使っているアカウント。1 つに決まるときだけ入れる。
-    /// 求人どうしは結び付けない（読むのはアカウントの名前だけで、求人の番号は残さない）。
     async fn transfer_account(&self, id: &str) -> Account {
         let blank = |note: &str| Account {
             login_note: note.into(),
             ..Account::default()
         };
-        let accounts = match self.customer_airwork_accounts(id).await {
-            Ok(Some(accounts)) => accounts,
+        let customer = match self.transfer_customer(id).await {
+            Ok(Some(customer)) => customer,
             Ok(None) => {
                 return blank("元の求人の会社が 1 社に決まらないため、アカウントを決められません。")
             }
@@ -206,34 +206,31 @@ impl JobReadService {
                 return blank("HubSpot から読めませんでした。確かめて入れてください。");
             }
         };
-        let mut accounts = accounts.into_iter();
-        match (accounts.next(), accounts.next()) {
-            (None, _) => blank("この顧客の AirWork の求人に、アカウントの記録がありません。"),
-            (Some(one), None) => Account {
-                login_id: one,
+        match customer.airwork.as_slice() {
+            [] => blank("この顧客の AirWork の求人に、アカウントの記録がありません。"),
+            [one] => Account {
+                login_id: one.login_id.clone(),
                 login_note: "同じ顧客の AirWork の求人に記録されているアカウントです。".into(),
                 ..Account::default()
             },
             _ => blank("この顧客の AirWork のアカウントが 2 つ以上あります。どれに載せるか決めてください。"),
         }
     }
-    /// 会社が 1 社に決まらないときは None。
-    async fn customer_airwork_accounts(
-        &self,
-        id: &str,
-    ) -> Result<Option<BTreeSet<String>>, ReadError> {
+    /// 元の求人 → 取引 → 会社とたどり、その会社の AirWork のアカウントと求人番号を読む。
+    /// 会社が 1 社に決まらないときは None（推測しない）。
+    async fn transfer_customer(&self, id: &str) -> Result<Option<Customer>, ReadError> {
         const LOGIN: &str = "airwork_account_login_id";
-        let flat = |map: std::collections::BTreeMap<String, Vec<String>>| {
+        let flat = |map: BTreeMap<String, Vec<String>>| {
             map.into_values().flatten().collect::<BTreeSet<_>>()
         };
         let deals = self.all_associations("0-420", id, "deals").await?;
         let companies = flat(self.association_map("deals", &deals, "companies").await?);
         let mut companies = companies.into_iter();
-        let (Some(company), None) = (companies.next(), companies.next()) else {
+        let (Some(company_id), None) = (companies.next(), companies.next()) else {
             return Ok(None);
         };
         let deals = self
-            .all_associations("companies", &company, "deals")
+            .all_associations("companies", &company_id, "deals")
             .await?;
         let ids: Vec<String> = flat(self.association_map("deals", &deals, "0-420").await?)
             .into_iter()
@@ -241,14 +238,23 @@ impl JobReadService {
         if ids.len() > 2000 {
             return Err(super::fail("transfer_scope_too_large"));
         }
-        let rows = self.batch("0-420", &ids, &["id_airwork", LOGIN]).await?;
-        Ok(Some(
-            rows.iter()
-                .filter(|r| r.value("id_airwork").is_some())
-                .filter_map(|r| r.value(LOGIN))
-                .map(|v| v.trim().to_owned())
+        let mut accounts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for row in self.batch("0-420", &ids, &["id_airwork", LOGIN]).await? {
+            let text = |key| row.value(key).map(str::trim).filter(|v| !v.is_empty());
+            if let (Some(login), Some(job)) = (text(LOGIN), text("id_airwork")) {
+                accounts.entry(login.into()).or_default().insert(job.into());
+            }
+        }
+        Ok(Some(Customer {
+            company_id,
+            airwork: accounts
+                .into_iter()
+                .map(|(login_id, jobs)| CustomerAccount {
+                    login_id,
+                    job_ids: jobs.into_iter().collect(),
+                })
                 .collect(),
-        ))
+        }))
     }
 }
 
@@ -301,23 +307,7 @@ async fn load(state: &AppState, id: &str, medium: &str) -> Result<Saved, ReadErr
     .pop()
     .ok_or_else(|| err(StatusCode::NOT_FOUND, "transfer_draft_missing"))
 }
-impl Saved {
-    fn content_hash(&self) -> String {
-        core::content_hash(
-            &self.medium,
-            &self.account.client_code,
-            &self.source.listing_id,
-            &self.values,
-        )
-    }
-}
 fn draft(saved: Saved) -> Result<TransferDraft, ReadError> {
-    // 保存のたびに確認は消すが、いまの中身とも必ず照らす。
-    let hash = saved.content_hash();
-    let confirmation = saved
-        .confirmation
-        .clone()
-        .filter(|c| c.content_hash == hash && c.login_id == saved.account.login_id);
     let account = core::needs_account(&saved.medium).then(|| saved.account.clone());
     let mut account_checks = Vec::new();
     if let Some(account) = &account {
@@ -340,7 +330,7 @@ fn draft(saved: Saved) -> Result<TransferDraft, ReadError> {
     let fields =
         core::review(&saved.medium, &saved.source, &saved.values, &ng).ok_or_else(unavailable)?;
     let (medium_name, notes, files) = core::describe(&saved.medium).ok_or_else(unavailable)?;
-    Ok(TransferDraft {
+    let mut draft = TransferDraft {
         medium: saved.medium,
         medium_name,
         notes,
@@ -352,12 +342,23 @@ fn draft(saved: Saved) -> Result<TransferDraft, ReadError> {
         fields,
         account,
         account_checks,
-        confirmation,
+        confirmation: None,
+        confirmation_expired: false,
+        source_customer: None,
         created_by: saved.created_by,
         created_at: saved.created_at,
         updated_by: saved.updated_by,
         updated_at: saved.updated_at,
-    })
+    };
+    // 保存のたびに確認は消すが、いまの中身（要確認の文も含む）とも必ず照らす。
+    if let Some((record, customer)) = saved.confirmation {
+        if core::content_hash(&draft, &customer, &record.by, &record.at) == record.content_hash {
+            draft.confirmation_expired = core::confirmation_expired(&record.at, Utc::now());
+            draft.confirmation = Some(record);
+            draft.source_customer = Some(customer);
+        }
+    }
+    Ok(draft)
 }
 
 async fn list(
@@ -563,23 +564,39 @@ async fn confirm(
     valid_id(&id)?;
     known_medium(&medium)?;
     csrf(&headers)?;
-    let saved = load(&state, &id, &medium).await?;
-    if saved.updated_at != body.base {
+    let refuse = |code| err(StatusCode::UNPROCESSABLE_ENTITY, code);
+    if !core::needs_account(&medium) {
+        return Err(err(StatusCode::NOT_FOUND, "transfer_file_unavailable"));
+    }
+    let service = access.service.as_ref().ok_or(ReadError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "hubspot_not_configured",
+    ))?;
+    let draft_now = draft(load(&state, &id, &medium).await?)?;
+    if draft_now.updated_at != body.base {
         return Err(conflict());
     }
-    if core::needs_account(&medium)
-        && (saved.account.client_code.is_empty() || saved.account.login_id.is_empty())
-    {
-        return Err(err(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "transfer_account_missing",
-        ));
+    let account = draft_now.account.clone().unwrap_or_default();
+    if account.client_code.is_empty() || account.login_id.is_empty() {
+        return Err(refuse("transfer_account_missing"));
     }
+    // 宛先が元の求人の顧客のものだと確かめられない案は、確認済みにしない。
+    let customer = service
+        .transfer_customer(&id)
+        .await?
+        .ok_or_else(|| refuse("transfer_customer_unknown"))?;
+    if !customer
+        .airwork
+        .iter()
+        .any(|a| a.login_id == account.login_id)
+    {
+        return Err(refuse("transfer_account_mismatch"));
+    }
+    let at = now();
     let record = Confirmation {
+        content_hash: core::content_hash(&draft_now, &customer, &actor, &at),
         by: actor,
-        at: now(),
-        content_hash: saved.content_hash(),
-        login_id: saved.account.login_id,
+        at,
     };
     // 読んでから書くまでに誰かが保存していたら、その中身を確認したことにしない。
     let saved = run(
@@ -588,7 +605,7 @@ async fn confirm(
             "UPDATE job_copy_transfer_drafts SET confirmation=?1 \
              WHERE source_listing_id=?2 AND medium=?3 AND updated_at=?4 RETURNING {COLUMNS}"
         ),
-        vec![json!(record).to_string(), id, medium, body.base],
+        vec![json!((record, customer)).to_string(), id, medium, body.base],
     )
     .await?
     .pop()
@@ -605,6 +622,9 @@ fn handoff(saved: Saved) -> Result<Response, ReadError> {
     let (Some(account), Some(confirmed)) = (&draft.account, &draft.confirmation) else {
         return Err(err(StatusCode::CONFLICT, "transfer_not_confirmed"));
     };
+    if draft.confirmation_expired {
+        return Err(err(StatusCode::CONFLICT, "transfer_confirmation_expired"));
+    }
     let name = format!(
         "{}_handoff_from_{}.json",
         draft.medium, draft.source_listing_id
