@@ -914,3 +914,139 @@ fn missing_required_contents_stop_every_medium() {
         assert_eq!(contract("契約社員"), (true, true), "{name}");
     }
 }
+/// 国保・国民年金は会社の社会保険ではないので、どこに書いてあっても「あり」にせず元の文を添えて聞く。
+#[test]
+fn national_insurance_is_not_the_company_insurance() {
+    const KEYS: [&str; 4] = [
+        "social_insurance_health",
+        "social_insurance_wp",
+        "social_insurance_ei",
+        "social_insurance_wc",
+    ];
+    for (column, text) in [
+        ("自由項目4の内容", "短時間の方は国保・国民年金になります"),
+        ("自由項目4の内容", "扶養内の方は国保"),
+        ("自由項目4の内容", "国民年金の人もいます"),
+        ("自由項目2の内容", "社会保険完備\nWワークの人は国保の補助"),
+        ("自由項目2の内容", "社会保険完備\n国民年金の補助あり"),
+        ("自由項目2の内容", "国保"),
+        ("自由項目2の内容", "国民年金"),
+        ("自由項目2の内容", "国民健康保険"),
+    ] {
+        let mut s = source();
+        assert!(KEYS.iter().all(|k| made("airwork", &s).0[*k] == "1"));
+        s.row.insert(column.into(), text.into());
+        let (values, fields) = made("airwork", &s);
+        for key in KEYS {
+            assert_eq!(values[key], "", "{key} {text}");
+            let quoted = text.lines().last().unwrap();
+            assert!(
+                fields[key].checks.iter().any(|c| c.contains(quoted)),
+                "{key} {text}"
+            );
+        }
+    }
+}
+/// 専用の欄が無い媒体では、対策の記載と読める文だけを「書いてある」とみなす。
+#[test]
+fn only_a_real_smoking_measure_counts_as_written() {
+    let stopped = |id: &str, column: &str, text: &str| {
+        let mut s = source();
+        s.row.remove("受動喫煙対策");
+        s.row.insert(column.into(), text.into());
+        made(id, &s)
+            .1
+            .values()
+            .any(|f| f.stops.iter().any(|c| c.contains("受動喫煙")))
+    };
+    for id in ["aidem", "jmty"] {
+        for text in [
+            "喫煙所の清掃",
+            "屋外の喫煙所の清掃と灰皿の片付け",
+            "敷地内に喫煙所があり、その清掃をします",
+            "喫煙室の設置",
+            "喫煙ブースの営業",
+            "分煙機の取り付け",
+            "店内の禁煙席への配膳",
+            "禁煙外来の受付",
+            "受動喫煙対策の提案",
+            "喫煙者も歓迎",
+        ] {
+            assert!(stopped(id, "仕事内容", text), "{id} {text}");
+        }
+        for text in [
+            "荷物の仕分け\n屋内禁煙",
+            "喫煙所の清掃\n受動喫煙対策：屋内禁煙",
+            "荷物の仕分けです。敷地内は全面禁煙です。",
+            "屋内原則禁煙（喫煙専用室あり）",
+            "屋外に喫煙所あり",
+            "喫煙所はありません",
+            "喫煙専用室を設置しています",
+            "【受動喫煙防止措置】\n喫煙可",
+            "全館禁煙",
+            "禁煙",
+            "屋内喫煙可",
+        ] {
+            assert!(!stopped(id, "仕事内容", text), "{id} {text}");
+        }
+        // 受動喫煙対策の列にある文は、そのまま対策の記載になる。
+        for text in ["あり", "分煙", "屋内禁煙（清掃の時間を除く）"] {
+            assert!(!stopped(id, "受動喫煙対策", text), "{id} {text}");
+        }
+    }
+}
+/// 試用期間が「なし」とはっきり書いてあれば、写して進める。ほかの項目と食い違うときは写さない。
+#[test]
+fn a_clear_no_trial_period_is_copied_and_does_not_stop() {
+    let trial = |id: &str, flag: &str, detail: &str, work: &str| {
+        let mut s = source();
+        s.row.insert("試用・研修の有無".into(), flag.into());
+        s.row.insert("試用・研修の詳細情報".into(), detail.into());
+        s.row.insert("自由項目3の内容".into(), work.into());
+        let (values, fields) = made(id, &s);
+        let stops = fields.values().any(|f| {
+            !f.stops.is_empty()
+                && (f.label.starts_with("試用") || f.stops.iter().any(|c| c.contains("試用")))
+        });
+        let left = left_out(super::medium(id).unwrap(), &s)
+            .iter()
+            .any(|c| c.contains("試用・研修の有無"));
+        (values, stops, left)
+    };
+    let written = |id: &str, values: &Row| match id {
+        "aidem" => values["VAL53"].contains("試用・研修：なし"),
+        "jmty" => values["conditions"].contains("【試用・研修】\nなし"),
+        "airwork" => values["is_probationary_period"] == "01",
+        _ => values["試用期間"] == "なし",
+    };
+    for (id, _) in media() {
+        for flag in ["なし", "無", "無し", "試用期間なし"] {
+            let (values, stops, left) = trial(id, flag, "", "8:00 朝礼");
+            assert!(written(id, &values) && !stops && !left, "{id} {flag}");
+        }
+        for (flag, detail) in [
+            ("なし", "試用期間なし"),
+            ("", "試用期間はありません"),
+            ("なし", "なし"),
+        ] {
+            assert!(
+                !trial(id, flag, detail, "8:00 朝礼").1,
+                "{id} {flag} {detail}"
+            );
+        }
+        // 食い違う・はっきりしないときは「なし」と書かない。
+        for (flag, detail, work) in [
+            ("なし", "", "入社後に2週間の研修"),
+            ("なし", "", "研修期間は時給が変わります"),
+            ("なし", "", "試用期間3か月"),
+            ("なし", "", "試用期間なし\nただし契約社員は3か月"),
+            ("なしの場合あり", "", "8:00 朝礼"),
+            ("0", "", "8:00 朝礼"),
+            ("", "", "8:00 朝礼"),
+        ] {
+            let (values, _, _) = trial(id, flag, detail, work);
+            assert!(!written(id, &values), "{id} {flag} {work}");
+        }
+        assert!(trial(id, "", "", "8:00 朝礼").1, "{id}");
+    }
+}
