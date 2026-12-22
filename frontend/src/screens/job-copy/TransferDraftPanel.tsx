@@ -72,7 +72,7 @@ function OptionInput({ field, value, onChange }: { field: TransferField; value: 
   </>;
 }
 
-function FieldRow({ field, value, path, copyable, seen, onSeen, onChange }: { field: TransferField; value: string; path: string; copyable: boolean; seen: boolean; onSeen: ((seen: boolean) => void) | null; onChange: (value: string) => void }) {
+function FieldRow({ field, value, path, copyable, confirmable, seen, onSeen, onChange }: { field: TransferField; value: string; path: string; copyable: boolean; confirmable: boolean; seen: boolean; onSeen: ((seen: boolean) => void) | null; onChange: (value: string) => void }) {
   const [target, setTarget] = useState(String(field.max_chars ?? ''));
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
@@ -97,7 +97,7 @@ function FieldRow({ field, value, path, copyable, seen, onSeen, onChange }: { fi
     <div className="td-name">
       <strong>{field.label}</strong>
       {field.need === 'yes' && <span className="td-need">必須</span>}
-      {review && <span className="td-mark">{stopped ? '直すまで確認できない' : seen ? '見ました' : '要確認'}</span>}
+      {review && <span className="td-mark">{stopped ? (confirmable ? '直すまで確認できない' : '要修正') : seen ? '見ました' : '要確認'}</span>}
       {field.from && <small>元：{field.from}</small>}
     </div>
     <div className="td-value">
@@ -167,11 +167,13 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
   const confirmed = draft?.confirmation != null && !draft.confirmation_expired;
   const markOf = (key: string, value: string, checks: string[]) => JSON.stringify([listingId, selected, key, value, checks]);
   const isSeen = (field: TransferField) => seenMarks.has(markOf(field.key, field.value, field.checks));
-  const sourceMark = markOf(SOURCE, '', draft?.source_findings ?? []);
+  const findings = draft?.source_findings ?? [];
+  const findingMark = (finding: string) => markOf(SOURCE, '', [finding]);
+  const unseenFindings = findings.filter(finding => !seenMarks.has(findingMark(finding))).length;
   const mark = (name: string, on: boolean) => { setSeenMarks(current => { const next = new Set(current); if (on) next.add(name); else next.delete(name); return next; }); };
   const review = draft ? draft.fields.filter(field => field.checks.length > 0) : [];
   const mustFix = review.filter(field => field.stops.length > 0);
-  const unseen = review.filter(field => field.stops.length === 0 && !isSeen(field)).length + (draft && draft.source_findings.length > 0 && !seenMarks.has(sourceMark) ? 1 : 0);
+  const unseen = review.filter(field => field.stops.length === 0 && !isSeen(field)).length + unseenFindings;
   const shown = draft ? (onlyReview ? review : draft.fields) : [];
   const groups = [...new Set(shown.map(field => field.group))];
   function store(next: TransferDraft) {
@@ -193,7 +195,7 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
   const save = () => { if (draft) void act('save', () => apiPut<TransferDraft>(path, { values: { ...valuesOf(draft), ...edited }, account, base: draft.updated_at }), draft.confirmation ? '保存しました。内容が変わったので、もう一度確認してください。' : '保存しました。'); };
   const confirm = () => { if (draft) void act('confirm', () => apiPost<TransferDraft>(`${path}/confirm`, {
     base: draft.updated_at,
-    seen: Object.fromEntries([...(seenMarks.has(sourceMark) ? [[SOURCE, draft.source_findings] as const] : []), ...review.filter(isSeen).map(field => [field.key, field.checks] as const)]),
+    seen: Object.fromEntries([...(findings.length > 0 && unseenFindings === 0 ? [[SOURCE, findings] as const] : []), ...review.filter(isSeen).map(field => [field.key, field.checks] as const)]),
   }, { timeoutMs: 60_000 }), '確認を記録しました。'); };
   async function download(format: string) {
     setBusy(format); setError(''); setNotice(''); setChanges([]);
@@ -232,8 +234,9 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
       <p>元の求人：{draft.source_name || '求人名なし'}（HRハッカーの求人番号 {draft.source_hrh_id}）<br />
         <small>作った日時：{time(draft.created_at)}／最後に保存：{draft.updated_by}、{time(draft.updated_at)}</small></p>
       <ul className="td-notes">{draft.notes.map(note => <li key={note}>{note}</li>)}</ul>
-      {draft.source_findings.length > 0 && <div className="td-findings"><strong>元の求人で確かめること</strong><ul>{draft.source_findings.map(finding => <li key={finding}>{finding}</li>)}</ul>
-        {account && <label className="td-seen"><input type="checkbox" checked={seenMarks.has(sourceMark)} onChange={event => { mark(sourceMark, event.target.checked); }} />元の求人で確かめることを、すべて見ました</label>}</div>}
+      {findings.length > 0 && <div className="td-findings"><strong>元の求人で確かめること</strong>
+        <ul>{findings.map(finding => <li key={finding}><p>{finding}</p>
+          {account && <label className="td-seen"><input type="checkbox" aria-label={`見ました：${finding}`} checked={seenMarks.has(findingMark(finding))} onChange={event => { mark(findingMark(finding), event.target.checked); }} />見ました（このままでよい）</label>}</li>)}</ul></div>}
       {account && <section className={draft.account_checks.length > 0 ? 'td-account td-review' : 'td-account'} aria-label="転載先のアカウント"><h4>転載先のアカウント</h4>
         <label>クライアントコード<input value={account.client_code} onChange={event => { setNotice(''); setAccountEdit({ ...account, client_code: event.target.value }); }} /></label>
         <label>ログインID<input value={account.login_id} onChange={event => { setNotice(''); setAccountEdit({ ...account, login_id: event.target.value, login_note: '' }); }} /></label>
@@ -246,7 +249,7 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
         <label><input type="checkbox" checked={onlyReview} onChange={event => { setOnlyReview(event.target.checked); }} />要確認だけを見る</label>
       </div>
       {groups.map(group => <section key={group} aria-label={group}><h4>{group}</h4>
-        {shown.filter(field => field.group === group).map(field => <FieldRow key={`${selected}-${field.key}-${String(version)}`} field={field} path={path} copyable={selected === 'jmty'}
+        {shown.filter(field => field.group === group).map(field => <FieldRow key={`${selected}-${field.key}-${String(version)}`} field={field} path={path} copyable={selected === 'jmty'} confirmable={account !== null}
           seen={isSeen(field)} onSeen={account && edited[field.key] === undefined ? on => { mark(markOf(field.key, field.value, field.checks), on); } : null}
           value={edited[field.key] ?? field.value} onChange={value => { setNotice(''); setEdits(current => ({ ...current, [selected]: { ...current[selected], [field.key]: value } })); }} />)}
       </section>)}

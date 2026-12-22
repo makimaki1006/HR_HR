@@ -122,7 +122,7 @@ it('元の求人が変わっていたら、確認を断られた理由と違い�
   render(<TransferDraftPanel listingId="1001" />);
   const confirm = await screen.findByRole<HTMLButtonElement>('button', { name: 'この内容で確認した' });
   expect(confirm.disabled).toBe(true);
-  fireEvent.click(screen.getByLabelText('元の求人で確かめることを、すべて見ました'));
+  fireEvent.click(screen.getByLabelText(/^見ました：写していない元の項目/));
   fireEvent.click(confirm);
   expect((await screen.findByRole('alert')).textContent).toContain('元の求人が変わっています');
   expect(within(screen.getByRole('table')).getByText('240000')).toBeTruthy();
