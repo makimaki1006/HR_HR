@@ -83,6 +83,13 @@ impl IntoResponse for ReadError {
             .into_response()
     }
 }
+/// テスターだけの機能で `consulting_testers::require(&session, &state).await?` と書けるようにする。
+impl From<crate::auth::consulting_testers::NotTester> for ReadError {
+    fn from(_: crate::auth::consulting_testers::NotTester) -> Self {
+        use crate::auth::consulting_testers::NotTester;
+        ReadError(NotTester::STATUS, NotTester::CODE)
+    }
+}
 fn fail(code: &'static str) -> ReadError {
     ReadError(StatusCode::BAD_GATEWAY, code)
 }

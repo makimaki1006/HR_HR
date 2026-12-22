@@ -1,3 +1,4 @@
+pub mod consulting_testers;
 pub mod google_oidc;
 pub(crate) mod login_cookie;
 #[cfg(test)]
