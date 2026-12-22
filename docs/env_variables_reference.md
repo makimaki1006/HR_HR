@@ -40,6 +40,7 @@
 | 14 | `AUDIT_IP_SALT` | `hellowork-default-salt` | IP ハッシュ用 salt | ⚠ デフォルトのままだとレインボーテーブル攻撃容易、本番では必須変更 | `config.rs:106` |
 | 15 | `ADMIN_EMAILS` | `""` | 管理者メール (カンマ区切り) | role=admin 付与なし | `config.rs:108` |
 | 15b | `CONSULTING_TESTER_EMAILS` | `""` | コンサル側の自動化を見せるテスターのメール (カンマ区切り、完全一致、大文字小文字は区別しない)。今ある認可に加えて絞る。管理者も一覧に無ければ見えない。変更後は再起動 | **誰にも見せない** (アドレスの形でないものは無視する) | `src/auth/consulting_testers.rs` |
+| 15c | `RIKUROZI_BRANCHES_CSV` | 未設定 | HRハッカーの店舗一覧 (店舗管理の「ファイル出力」) のパス。転載案のリクロジメディアで、勤務先名と住所を入れるのに使う | 勤務先名・住所が空欄の要確認になる | `src/handlers/job_copy_live/transfer.rs` |
 
 ---
 

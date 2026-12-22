@@ -1,0 +1,205 @@
+//! リクロジメディア。列・写し方・書き出しは [`rikurozi_media`](super::rikurozi_media)。
+//! ここは元の求人をそのまま写す。AI が書き直す案は、これまでどおり「リクロジ向けの案を作る」で作る。
+use super::rikurozi_media as base;
+use super::{join, Field, File, Kind, Kind::*, Made, Medium, Need, Row, Source};
+
+pub(super) static MEDIUM: Medium = Medium {
+    id: "rikurozi",
+    name: "リクロジメディア",
+    notes: &[
+        "求人の一括登録に入れる 54 列の CSV です。取り込めるかは、まだ確かめていません。",
+        "文章は元の求人のままです。書き直した案が要るときは「リクロジ向けの案を作る」を使ってください。",
+        "投稿日時・掲載判定・URL など、メディアの側で決まる列は空で出します。",
+    ],
+    fields,
+    rules,
+    cross: |_| Vec::new(),
+    account: false,
+    files: &[("csv", "CSVを出す")],
+    export,
+};
+
+/// 元の求人と店舗一覧から写したメディアの行。求人に書いた駅・アクセスは、店舗の値より優先する。
+fn row(s: &Source) -> Row {
+    let st = s.store.clone().unwrap_or_default();
+    let first = |job: &str, store: &str| if job.is_empty() { store.trim() } else { job }.to_owned();
+    let people = s.get("採用予定人数");
+    let work = s.get("仕事内容");
+    let (prefecture, city) = match s.store {
+        Some(_) => (st.prefecture.trim(), st.city.trim()),
+        None => (s.prefecture.as_str(), s.city.as_str()),
+    };
+    [
+        ("応募タイプ", "直接応募".to_owned()),
+        ("ピックアップ", "いいえ".to_owned()),
+        ("求人情報タイトル", s.get("案件名").to_owned()),
+        (
+            "職務内容",
+            if work.is_empty() {
+                String::new()
+            } else {
+                format!("{work}\n\n{}", base::DUTIES_FIXED_LINES)
+            },
+        ),
+        ("必要資格について", s.get("応募資格").to_owned()),
+        ("休日・休暇", s.holidays()),
+        ("福利厚生", s.welfare()),
+        ("加入保険", s.titled(&["保険"])),
+        ("給与備考", s.get("給与補足").to_owned()),
+        ("試用期間", s.get("試用・研修の詳細情報").to_owned()),
+        ("アイキャッチ画像", s.get("画像1").to_owned()),
+        ("雇用形態", base::employment(s.get("雇用形態"))),
+        (
+            "募集予定人数",
+            if people.is_empty() {
+                String::new()
+            } else {
+                format!("{people}名")
+            },
+        ),
+        (
+            "勤務時間",
+            base::strip_label(s.get("勤務時間"), &["勤務時間"]),
+        ),
+        (
+            "受動喫煙防止措置事項",
+            base::strip_label(s.get("受動喫煙対策"), &["受動喫煙対策", "受動喫煙"]),
+        ),
+        ("給与体系", s.get("給与形態").to_owned()),
+        ("給与下限", s.get("基本給与 最小").to_owned()),
+        ("給与上限", s.get("基本給与 最大").to_owned()),
+        (
+            "勤務先名",
+            base::workplace_name(&st.name).unwrap_or_default(),
+        ),
+        ("郵便番号", base::zip(&st.zip)),
+        ("都道府県", prefecture.to_owned()),
+        ("市区町村", city.to_owned()),
+        ("町域", st.town.trim().to_owned()),
+        ("番地・建物", join(&[st.banchi, st.building], " ")),
+        ("最寄駅", first(s.get("最寄り駅"), &st.station)),
+        ("最寄駅からのアクセス", first(s.get("通勤経路"), &st.access)),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect()
+}
+fn fields() -> Vec<Field> {
+    const EMPTY: &str = "元の求人に書かれていません。";
+    const STORE: &str = "店舗の情報を読めないため空欄です。住所と名前を確かめて入れてください。";
+    let copy = |group, column: &'static str, kind: Kind, from, empty: Option<&'static str>| {
+        Field::new(group, column, column, kind, from, move |s: &Source| {
+            let value = row(s).remove(column).unwrap_or_default();
+            match empty {
+                Some(reason) => Made::or_blank(value, reason),
+                None => Made::new(value),
+            }
+        })
+    };
+    let ask = |group, column: &'static str, reason: &'static str| {
+        Field::new(group, column, column, Choice, "", move |_| {
+            Made::blank(reason)
+        })
+    };
+    let yes_no = &[("はい", "はい"), ("いいえ", "いいえ")];
+    let (work, terms, place, setting) = ("仕事", "条件", "勤務地", "掲載の設定");
+    vec![
+        copy(work, "求人情報タイトル", Text, "案件名", Some(EMPTY)),
+        ask(
+            work,
+            "職種",
+            "元の求人に職種の名前がありません。メディアの職種を入れてください。",
+        ),
+        copy(work, "職務内容", Text, "仕事内容", Some(EMPTY)),
+        copy(work, "必要資格について", Text, "応募資格", Some(EMPTY)),
+        ask(
+            work,
+            "こだわり",
+            "メディアで使われているタグの中から、元の求人に合うものを選んで入れてください。",
+        ),
+        ask(work, "求職者へのメッセージ", "元の求人に項目がありません。"),
+        copy(work, "アイキャッチ画像", Fact, "画像1", None).need(Need::No),
+        copy(terms, "雇用形態", Fact, "雇用形態", Some(EMPTY)),
+        copy(terms, "募集予定人数", Fact, "採用予定人数", Some(EMPTY)),
+        copy(terms, "試用期間", Text, "試用・研修の詳細情報", Some(EMPTY)),
+        copy(terms, "勤務時間", Fact, "勤務時間", Some(EMPTY)),
+        copy(
+            terms,
+            "休日・休暇",
+            Text,
+            "見出しに休日・休暇がある項目",
+            Some(EMPTY),
+        ),
+        copy(
+            terms,
+            "福利厚生",
+            Text,
+            "見出しに福利厚生・待遇・手当・保険がある項目",
+            Some(EMPTY),
+        ),
+        copy(
+            terms,
+            "加入保険",
+            Text,
+            "見出しに保険がある項目",
+            Some("元の求人に保険の項目が分かれていません。福利厚生の文を確かめて入れてください。"),
+        ),
+        copy(
+            terms,
+            "受動喫煙防止措置事項",
+            Fact,
+            "受動喫煙対策",
+            Some(EMPTY),
+        ),
+        copy(terms, "給与体系", Fact, "給与形態", Some(EMPTY)),
+        copy(terms, "給与下限", Fact, "基本給与 最小", Some(EMPTY)),
+        copy(terms, "給与上限", Fact, "基本給与 最大", None),
+        copy(terms, "給与備考", Text, "給与補足", None),
+        copy(place, "勤務先名", Fact, "店舗名", Some(STORE)),
+        copy(place, "郵便番号", Fact, "店舗の郵便番号", Some(STORE)),
+        copy(
+            place,
+            "都道府県",
+            Fact,
+            "店舗か求人票の都道府県",
+            Some(EMPTY),
+        ),
+        copy(
+            place,
+            "市区町村",
+            Fact,
+            "店舗か求人票の市区町村",
+            Some(EMPTY),
+        ),
+        copy(place, "町域", Fact, "店舗の町名", Some(STORE)),
+        copy(place, "番地・建物", Fact, "店舗の番地・建物名", Some(STORE)),
+        copy(place, "最寄駅", Fact, "最寄り駅", Some(EMPTY)),
+        copy(place, "最寄駅からのアクセス", Fact, "通勤経路", None),
+        ask(
+            setting,
+            "公開",
+            "「はい」で取り込むと、そのまま公開されるおそれがあります。人が決めて選んでください。",
+        )
+        .options(yes_no),
+        copy(setting, "応募タイプ", Fact, "決まった値（直接応募）", None),
+        copy(setting, "ピックアップ", Fact, "決まった値（いいえ）", None).options(yes_no),
+    ]
+}
+/// 書き出しで壊れた値（読めなくなった字・日付に化けた番地・列のずれ）は「リクロジ向けの案」と同じ決まりで見る。
+fn rules(f: &Field, value: &str, s: &Source) -> Vec<String> {
+    let label = match f.key {
+        "番地・建物" => "勤務地",
+        other => other,
+    };
+    base::damaged_reason(label, Some(value), s.store.as_ref())
+        .map(str::to_owned)
+        .into_iter()
+        .collect()
+}
+fn export(_: &str, values: &Row) -> anyhow::Result<File> {
+    Ok(File {
+        name: "rikurozi.csv".into(),
+        mime: "text/csv; charset=utf-8",
+        bytes: base::csv(values)?.into_bytes(),
+    })
+}

@@ -8,8 +8,8 @@ use crate::{
     job_gen::{
         handlers::load_ng_rules,
         transfer::{
-            self as core, Account, Confirmation, Customer, CustomerAccount, Row, Source,
-            TransferDraft,
+            self as core, rikurozi_media, Account, Confirmation, Customer, CustomerAccount, Row,
+            Source, TransferDraft,
         },
     },
     AppState,
@@ -35,6 +35,7 @@ use ts_rs::TS;
 const PROPERTIES: &[&str] = &[
     "hs_name",
     "id_hrhakkaa",
+    "id_shop_hrhakkaa",
     "hrh_kyuujinhyou_honbun",
     "hrh_kyuujinhyou_gazou",
     "todoufuken",
@@ -162,6 +163,21 @@ pub(super) fn router() -> Router<Arc<AppState>> {
         )
 }
 
+/// 店舗の名前と住所は、HRハッカーの店舗一覧（店舗管理の書き出し）から入れる。
+/// 置き場所は環境変数 `RIKUROZI_BRANCHES_CSV`。無い・読めないときは空欄のまま、要確認に出す。
+fn store(shop: &str) -> Option<rikurozi_media::Store> {
+    let path = std::env::var("RIKUROZI_BRANCHES_CSV")
+        .ok()
+        .filter(|p| !p.trim().is_empty())?;
+    let found = std::fs::read(path.trim())
+        .map_err(anyhow::Error::from)
+        .and_then(|bytes| rikurozi_media::find_store(&bytes, shop));
+    found.unwrap_or_else(|_| {
+        tracing::warn!("転載案: 店舗一覧を読めない");
+        None
+    })
+}
+
 impl JobReadService {
     /// 元の求人 1 件を読む。HRハッカーの求人だけが対象。
     async fn transfer_source(&self, id: &str) -> Result<Source, ReadError> {
@@ -197,6 +213,7 @@ impl JobReadService {
             address: Some(text("kinmuchi_juusho"))
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| text("qinwude")),
+            store: record.value("id_shop_hrhakkaa").and_then(store),
         })
     }
 

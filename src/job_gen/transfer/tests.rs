@@ -45,6 +45,7 @@ fn source() -> Source {
         prefecture: "千葉県".into(),
         city: "見本市".into(),
         address: "千葉県見本市見本町1-2-3".into(),
+        store: None,
     }
 }
 fn made(medium: &str, s: &Source) -> (Row, BTreeMap<String, TransferField>) {
@@ -380,4 +381,55 @@ async fn shortening_never_adds_numbers_and_never_touches_facts() {
     .await;
     assert!(bad.unwrap_err().iter().any(|i| i.contains("300")));
     assert_eq!(calls, 2);
+}
+
+#[test]
+fn rikurozi_uses_the_54_columns_and_never_publishes_by_itself() {
+    let mut s = source();
+    let (values, fields) = made("rikurozi", &s);
+    assert_eq!(values["勤務時間"], s.get("勤務時間"));
+    assert_eq!(values["給与下限"], "250000");
+    assert!(values["職務内容"].contains(s.get("仕事内容")));
+    assert_eq!(values["都道府県"], "千葉県");
+    // 公開・店舗から取る住所は、分からなければ空欄で要確認。
+    for key in ["公開", "勤務先名", "郵便番号", "番地・建物"] {
+        assert_eq!(values[key], "", "{key}");
+        assert!(!fields[key].checks.is_empty(), "{key}");
+    }
+    let file = export("rikurozi", "csv", &values).unwrap();
+    let mut csv = csv::Reader::from_reader(&file.bytes[3..]);
+    let head = csv.headers().unwrap().clone();
+    assert!(head.iter().eq(rikurozi_media::MEDIA_COLUMNS));
+    let record = csv.records().next().unwrap().unwrap();
+    for key in values.keys() {
+        let at = head.iter().position(|h| h == key).expect("列にある項目");
+        assert_eq!(record[at].replace("\r\n", "\n"), values[key], "{key}");
+    }
+    // 店舗一覧があればその値を使い、日付に化けた番地は知らせる。
+    s.store = Some(rikurozi_media::Store {
+        name: "見本センター_12".into(),
+        zip: "1234567".into(),
+        prefecture: "千葉県".into(),
+        city: "見本市".into(),
+        banchi: "2001-8-3".into(),
+        ..Default::default()
+    });
+    let (values, fields) = made("rikurozi", &s);
+    assert_eq!(values["勤務先名"], "見本センター");
+    assert_eq!(values["郵便番号"], "123-4567");
+    assert!(fields["番地・建物"].checks.join("").contains("日付の形"));
+}
+
+#[test]
+fn the_store_list_is_read_in_the_exported_encoding() {
+    let text = "店舗id,店舗名,郵便番号,都道府県,市区町村,町名,番地\n7,見本店,30029,北海道,見本市,見本町,1-2\n";
+    let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode(text);
+    let found = rikurozi_media::find_store(&bytes, "7").unwrap().unwrap();
+    assert_eq!(
+        (found.name.as_str(), found.banchi.as_str()),
+        ("見本店", "1-2")
+    );
+    // 書き出しで落ちた頭の 0 を戻す。
+    assert_eq!(rikurozi_media::zip(&found.zip), "003-0029");
+    assert!(rikurozi_media::find_store(&bytes, "8").unwrap().is_none());
 }
