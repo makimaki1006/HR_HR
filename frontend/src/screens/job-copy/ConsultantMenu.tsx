@@ -42,7 +42,7 @@ function ConsultantScopeFilter() {
 }
 /** 上のメニュー（2026-11-20 に 6 つ）。外した画面は URL の view= で開け、置き場所のメニューから移れる。 */
 const MENU_ITEMS = [[null, 'サマリー'], ['risk', 'アラート案件'], ['good', '順調な案件'], ['deals', '案件一覧'], ['houjin', '法人管理'], ['listings', '求人一覧']] as const;
-const menuOf = (view: string | null): string | null => view === 'occupations' || view === 'reasons' ? 'listings' : view === 'unlinked' ? null : view;
+const menuOf = (view: string | null): string | null => view === 'occupations' || view === 'reasons' ? 'listings' : view === 'unlinked' || view === 'applicants' ? null : view;
 const ConsultantHeaderContent = createContext<ReactNode>(null);
 export function ConsultantMenuHeader() { return useContext(ConsultantHeaderContent); }
 export function ConsultantMenu({ children, inlineHeader = false, onNavigate }: { children: ReactNode; inlineHeader?: boolean; onNavigate?: () => void }) {
