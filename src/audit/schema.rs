@@ -110,6 +110,16 @@ const TABLE_DDL: &[&str] = &[
         value TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL,
         PRIMARY KEY(listing_id, field)
     )"#,
+    // ADR-042: 転載案 (HRハッカーの求人から作った、別の媒体の入力の形の案)。元の求人 x 媒体で 1 行。
+    // source は作ったときの元の求人の控え。HubSpot・媒体には書かない。
+    r#"CREATE TABLE IF NOT EXISTS job_copy_transfer_drafts (
+        source_listing_id TEXT NOT NULL, medium TEXT NOT NULL,
+        source TEXT NOT NULL, field_values TEXT NOT NULL,
+        account TEXT NOT NULL, confirmation TEXT,
+        created_by TEXT NOT NULL, created_at TEXT NOT NULL,
+        updated_by TEXT NOT NULL, updated_at TEXT NOT NULL,
+        PRIMARY KEY(source_listing_id, medium)
+    )"#,
     r#"CREATE TABLE IF NOT EXISTS crm_saved_views (
         id TEXT PRIMARY KEY, creator_email TEXT NOT NULL, name TEXT NOT NULL,
         scope TEXT NOT NULL CHECK(scope IN ('private','shared')), query TEXT NOT NULL,

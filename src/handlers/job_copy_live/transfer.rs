@@ -1,0 +1,674 @@
+//! 転載案の作成・保存・書き出し（ADR-042）。HubSpot は元の求人 1 件を読むだけで、書かない。
+//! 案は既存の監査 Turso の `job_copy_transfer_drafts` に、元の求人 x 媒体で 1 行持つ。
+//! 書き込みは「作る」「保存」を押したときの 1 文だけ。AirWork の求人とは結び付けない（元の求人だけを持つ）。
+use super::{authorized_user, valid_id, Access, JobReadService, ReadError};
+use crate::{
+    crm::pending,
+    job_gen::{
+        handlers::load_ng_rules,
+        transfer::{self as core, Account, Confirmation, Row, Source, TransferDraft},
+    },
+    AppState,
+};
+use axum::{
+    extract::{Path, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Extension, Json, Router,
+};
+use chrono::{SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+    time::Duration,
+};
+use tower_sessions::Session;
+use ts_rs::TS;
+
+const PROPERTIES: &[&str] = &[
+    "hs_name",
+    "id_hrhakkaa",
+    "hrh_kyuujinhyou_honbun",
+    "hrh_kyuujinhyou_gazou",
+    "todoufuken",
+    "shikuchouson",
+    "kinmuchi_juusho",
+    "qinwude",
+];
+/// 転載作業へ渡すファイルの形式の名前。
+const HANDOFF: &str = "handoff";
+/// 1 項目の上限。元の求人の本文（HubSpot の 65,536 字）より長い値は受け取らない。
+const VALUE_MAX: usize = 66_000;
+/// 短くする処理を待つ上限。
+const SHORTEN_LIMIT: Duration = Duration::from_secs(240);
+
+/// 選べる媒体と、この求人で作ってある案。
+#[derive(Debug, Serialize, TS)]
+pub struct TransferList {
+    /// (媒体の id, 名前)。
+    pub media: Vec<(String, String)>,
+    pub drafts: Vec<TransferDraft>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateBody {
+    /// 作り直すときに、画面で見ている案の保存時刻。初めて作るときは null。
+    replaces: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveBody {
+    values: Row,
+    #[serde(default)]
+    account: Option<Account>,
+
+    /// 画面で見ている案の保存時刻。ほかの人が先に保存していたら断る。
+    base: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShortenBody {
+    key: String,
+    text: String,
+    max_chars: usize,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmBody {
+    /// 画面で見て確認した案の保存時刻。
+    base: String,
+}
+struct Saved {
+    medium: String,
+    source: Source,
+    values: Row,
+    account: Account,
+    confirmation: Option<Confirmation>,
+
+    created_by: String,
+    created_at: String,
+    updated_by: String,
+    updated_at: String,
+}
+
+const COLUMNS: &str =
+    "medium,source,field_values,account,confirmation,created_by,created_at,updated_by,updated_at";
+
+fn err(status: StatusCode, code: &'static str) -> ReadError {
+    ReadError(status, code)
+}
+fn unavailable() -> ReadError {
+    err(StatusCode::SERVICE_UNAVAILABLE, "transfer_unavailable")
+}
+fn conflict() -> ReadError {
+    err(StatusCode::CONFLICT, "transfer_conflict")
+}
+fn csrf(headers: &HeaderMap) -> Result<(), ReadError> {
+    let ok = headers
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        == Some("fetch");
+    ok.then_some(())
+        .ok_or_else(|| err(StatusCode::FORBIDDEN, "csrf_required"))
+}
+fn known_medium(id: &str) -> Result<(), ReadError> {
+    core::media()
+        .iter()
+        .any(|(m, _)| *m == id)
+        .then_some(())
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "transfer_medium_unknown"))
+}
+fn json_no_store(value: impl Serialize) -> Response {
+    ([(header::CACHE_CONTROL, "private, no-store")], Json(value)).into_response()
+}
+fn now() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+pub(super) fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/api/job-copy/listings/{id}/transfer-drafts", get(list))
+        .route(
+            "/api/job-copy/listings/{id}/transfer-drafts/{medium}",
+            post(create).put(save),
+        )
+        .route(
+            "/api/job-copy/listings/{id}/transfer-drafts/{medium}/files/{format}",
+            get(file),
+        )
+        .route(
+            "/api/job-copy/listings/{id}/transfer-drafts/{medium}/confirm",
+            post(confirm),
+        )
+        .route(
+            "/api/job-copy/listings/{id}/transfer-drafts/{medium}/shorten",
+            post(shorten),
+        )
+}
+
+impl JobReadService {
+    /// 元の求人 1 件を読む。HRハッカーの求人だけが対象。
+    async fn transfer_source(&self, id: &str) -> Result<Source, ReadError> {
+        let record = self
+            .batch("0-420", &[id.to_owned()], PROPERTIES)
+            .await?
+            .remove(0);
+        let missing = |code| err(StatusCode::UNPROCESSABLE_ENTITY, code);
+        let hrh_id = record
+            .value("id_hrhakkaa")
+            .ok_or_else(|| missing("hrh_source_required"))?;
+        let body = record
+            .value("hrh_kyuujinhyou_honbun")
+            .ok_or_else(|| missing("hrh_body_missing"))?;
+        let parsed = super::hrh_copy::fields84(body);
+        if parsed.is_empty() {
+            return Err(missing("hrh_fields_missing"));
+        }
+        let mut row: Row = parsed.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+        let images = super::hrh_copy::fields(record.value("hrh_kyuujinhyou_gazou").unwrap_or(""));
+        for column in ["画像1", "画像2", "画像3"] {
+            let url = images.get(column).filter(|u| u.starts_with("https://"));
+            row.insert(column.into(), url.cloned().unwrap_or_default());
+        }
+        let text = |key: &str| record.value(key).unwrap_or("").trim().to_owned();
+        Ok(Source {
+            listing_id: id.into(),
+            hrh_id: hrh_id.into(),
+            name: text("hs_name"),
+            row,
+            prefecture: text("todoufuken"),
+            city: text("shikuchouson"),
+            address: Some(text("kinmuchi_juusho"))
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| text("qinwude")),
+        })
+    }
+}
+
+impl JobReadService {
+    /// 同じ顧客の AirWork の求人が使っているアカウント。1 つに決まるときだけ入れる。
+    /// 求人どうしは結び付けない（読むのはアカウントの名前だけで、求人の番号は残さない）。
+    async fn transfer_account(&self, id: &str) -> Account {
+        let blank = |note: &str| Account {
+            login_note: note.into(),
+            ..Account::default()
+        };
+        let accounts = match self.customer_airwork_accounts(id).await {
+            Ok(Some(accounts)) => accounts,
+            Ok(None) => {
+                return blank("元の求人の会社が 1 社に決まらないため、アカウントを決められません。")
+            }
+            Err(error) => {
+                tracing::warn!(code = error.1, "転載案: AirWork のアカウントを読めない");
+                return blank("HubSpot から読めませんでした。確かめて入れてください。");
+            }
+        };
+        let mut accounts = accounts.into_iter();
+        match (accounts.next(), accounts.next()) {
+            (None, _) => blank("この顧客の AirWork の求人に、アカウントの記録がありません。"),
+            (Some(one), None) => Account {
+                login_id: one,
+                login_note: "同じ顧客の AirWork の求人に記録されているアカウントです。".into(),
+                ..Account::default()
+            },
+            _ => blank("この顧客の AirWork のアカウントが 2 つ以上あります。どれに載せるか決めてください。"),
+        }
+    }
+    /// 会社が 1 社に決まらないときは None。
+    async fn customer_airwork_accounts(
+        &self,
+        id: &str,
+    ) -> Result<Option<BTreeSet<String>>, ReadError> {
+        const LOGIN: &str = "airwork_account_login_id";
+        let flat = |map: std::collections::BTreeMap<String, Vec<String>>| {
+            map.into_values().flatten().collect::<BTreeSet<_>>()
+        };
+        let deals = self.all_associations("0-420", id, "deals").await?;
+        let companies = flat(self.association_map("deals", &deals, "companies").await?);
+        let mut companies = companies.into_iter();
+        let (Some(company), None) = (companies.next(), companies.next()) else {
+            return Ok(None);
+        };
+        let deals = self
+            .all_associations("companies", &company, "deals")
+            .await?;
+        let ids: Vec<String> = flat(self.association_map("deals", &deals, "0-420").await?)
+            .into_iter()
+            .collect();
+        if ids.len() > 2000 {
+            return Err(super::fail("transfer_scope_too_large"));
+        }
+        let rows = self.batch("0-420", &ids, &["id_airwork", LOGIN]).await?;
+        Ok(Some(
+            rows.iter()
+                .filter(|r| r.value("id_airwork").is_some())
+                .filter_map(|r| r.value(LOGIN))
+                .map(|v| v.trim().to_owned())
+                .collect(),
+        ))
+    }
+}
+
+fn parse(row: &HashMap<String, Value>) -> Result<Saved, ReadError> {
+    let text = |key: &str| {
+        row.get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(unavailable)
+    };
+    Ok(Saved {
+        medium: text("medium")?,
+        source: serde_json::from_str(&text("source")?).map_err(|_| unavailable())?,
+        values: serde_json::from_str(&text("field_values")?).map_err(|_| unavailable())?,
+        account: serde_json::from_str(&text("account")?).map_err(|_| unavailable())?,
+        confirmation: row
+            .get("confirmation")
+            .and_then(Value::as_str)
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| unavailable())?,
+        created_by: text("created_by")?,
+        created_at: text("created_at")?,
+        updated_by: text("updated_by")?,
+        updated_at: text("updated_at")?,
+    })
+}
+/// SQL を 1 文だけ流して、返ってきた案を読む（書き込みは `RETURNING` で書けた行を受け取る）。
+async fn run(state: &AppState, sql: String, params: Vec<String>) -> Result<Vec<Saved>, ReadError> {
+    let audit = state.audit.clone().ok_or_else(unavailable)?;
+    pending::blocking(&audit, move |db| {
+        let params: Vec<&dyn crate::db::turso_http::ToSqlTurso> =
+            params.iter().map(|p| p as _).collect();
+        db.query(&sql, &params)
+    })
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(|_| unavailable())?
+    .iter()
+    .map(parse)
+    .collect()
+}
+async fn load(state: &AppState, id: &str, medium: &str) -> Result<Saved, ReadError> {
+    run(
+        state,
+        format!("SELECT {COLUMNS} FROM job_copy_transfer_drafts WHERE source_listing_id=?1 AND medium=?2"),
+        vec![id.into(), medium.into()],
+    )
+    .await?
+    .pop()
+    .ok_or_else(|| err(StatusCode::NOT_FOUND, "transfer_draft_missing"))
+}
+impl Saved {
+    fn content_hash(&self) -> String {
+        core::content_hash(
+            &self.medium,
+            &self.account.client_code,
+            &self.source.listing_id,
+            &self.values,
+        )
+    }
+}
+fn draft(saved: Saved) -> Result<TransferDraft, ReadError> {
+    // 保存のたびに確認は消すが、いまの中身とも必ず照らす。
+    let hash = saved.content_hash();
+    let confirmation = saved
+        .confirmation
+        .clone()
+        .filter(|c| c.content_hash == hash && c.login_id == saved.account.login_id);
+    let account = core::needs_account(&saved.medium).then(|| saved.account.clone());
+    let mut account_checks = Vec::new();
+    if let Some(account) = &account {
+        if account.client_code.is_empty() {
+            account_checks.push(
+                "クライアントコードは HubSpot から取れません。AirWork の画面で確かめて入れてください。"
+                    .to_owned(),
+            );
+        }
+        if account.login_id.is_empty() {
+            account_checks.push(if account.login_note.is_empty() {
+                "ログイン ID を入れてください。".into()
+            } else {
+                account.login_note.clone()
+            });
+        }
+    }
+
+    let ng = load_ng_rules().map_err(|_| unavailable())?;
+    let fields =
+        core::review(&saved.medium, &saved.source, &saved.values, &ng).ok_or_else(unavailable)?;
+    let (medium_name, notes, files) = core::describe(&saved.medium).ok_or_else(unavailable)?;
+    Ok(TransferDraft {
+        medium: saved.medium,
+        medium_name,
+        notes,
+        files,
+        source_findings: core::source_findings(&saved.source),
+        source_listing_id: saved.source.listing_id,
+        source_hrh_id: saved.source.hrh_id,
+        source_name: saved.source.name,
+        fields,
+        account,
+        account_checks,
+        confirmation,
+        created_by: saved.created_by,
+        created_at: saved.created_at,
+        updated_by: saved.updated_by,
+        updated_at: saved.updated_at,
+    })
+}
+
+async fn list(
+    State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
+    session: Session,
+    Path(id): Path<String>,
+) -> Result<Response, ReadError> {
+    authorized_user(&state, &access, &session).await?;
+    valid_id(&id)?;
+    let saved = run(
+        &state,
+        format!("SELECT {COLUMNS} FROM job_copy_transfer_drafts WHERE source_listing_id=?1"),
+        vec![id],
+    )
+    .await?;
+    let drafts = saved
+        .into_iter()
+        // 定義から外した媒体の古い案は出さない。
+        .filter(|s| known_medium(&s.medium).is_ok())
+        .map(draft)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(json_no_store(TransferList {
+        media: core::media()
+            .into_iter()
+            .map(|(id, name)| (id.into(), name.into()))
+            .collect(),
+        drafts,
+    }))
+}
+
+/// 元の求人を読んで案を作り、保存する。すでに案があるのに `replaces` が合わなければ断る（手直しを消さない）。
+async fn create(
+    State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
+    session: Session,
+    Path((id, medium)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<CreateBody>,
+) -> Result<Response, ReadError> {
+    let actor = authorized_user(&state, &access, &session)
+        .await?
+        .to_lowercase();
+    valid_id(&id)?;
+    known_medium(&medium)?;
+    csrf(&headers)?;
+    if state.audit.is_none() {
+        return Err(unavailable());
+    }
+    let service = access.service.as_ref().ok_or(ReadError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "hubspot_not_configured",
+    ))?;
+    let source = service.transfer_source(&id).await?;
+    let values = core::initial_values(&medium, &source).ok_or_else(unavailable)?;
+    let account = if core::needs_account(&medium) {
+        service.transfer_account(&id).await
+    } else {
+        Account::default()
+    };
+    let encode = |v: Value| v.to_string();
+    let now = now();
+    let mut params = vec![
+        id,
+        medium,
+        encode(json!(source)),
+        encode(json!(values)),
+        actor,
+        now,
+        encode(json!(account)),
+    ];
+    let on_conflict = match body.replaces {
+        None => "DO NOTHING",
+        Some(base) => {
+            params.push(base);
+            "DO UPDATE SET source=excluded.source,field_values=excluded.field_values,account=excluded.account,confirmation=NULL,created_by=excluded.created_by,created_at=excluded.created_at,updated_by=excluded.updated_by,updated_at=excluded.updated_at WHERE job_copy_transfer_drafts.updated_at=?8"
+        }
+    };
+    let saved = run(
+        &state,
+        format!(
+            "INSERT INTO job_copy_transfer_drafts(source_listing_id,medium,source,field_values,created_by,created_at,updated_by,updated_at,account) \
+             VALUES(?1,?2,?3,?4,?5,?6,?5,?6,?7) ON CONFLICT(source_listing_id,medium) {on_conflict} RETURNING {COLUMNS}"
+        ),
+        params,
+    )
+    .await?
+    .pop()
+    .ok_or_else(conflict)?;
+    Ok(json_no_store(draft(saved)?))
+}
+
+async fn save(
+    State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
+    session: Session,
+    Path((id, medium)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<SaveBody>,
+) -> Result<Response, ReadError> {
+    let actor = authorized_user(&state, &access, &session)
+        .await?
+        .to_lowercase();
+    valid_id(&id)?;
+    known_medium(&medium)?;
+    csrf(&headers)?;
+    if !core::known_keys(&medium, &body.values) {
+        return Err(err(StatusCode::BAD_REQUEST, "transfer_field_unknown"));
+    }
+    if body
+        .values
+        .values()
+        .any(|v| v.chars().count() > VALUE_MAX || v.contains('\0'))
+    {
+        return Err(err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "transfer_value_too_large",
+        ));
+    }
+    let account = body.account.unwrap_or_default();
+    let account = Account {
+        client_code: account.client_code.trim().into(),
+        login_id: account.login_id.trim().into(),
+        login_note: account.login_note,
+    };
+    if [&account.client_code, &account.login_id, &account.login_note]
+        .iter()
+        .any(|v| v.chars().count() > 300 || v.contains(char::is_control))
+    {
+        return Err(err(StatusCode::BAD_REQUEST, "transfer_account_invalid"));
+    }
+    // 中身が変わるので、前の確認は消す。
+    let saved = run(
+        &state,
+        format!(
+            "UPDATE job_copy_transfer_drafts SET field_values=?1,updated_by=?2,updated_at=?3,account=?7,confirmation=NULL \
+             WHERE source_listing_id=?4 AND medium=?5 AND updated_at=?6 RETURNING {COLUMNS}"
+        ),
+        vec![
+            json!(body.values).to_string(),
+            actor,
+            now(),
+            id,
+ medium,
+ body.base,
+ json!(account).to_string(),
+ ],
+    )
+    .await?
+    .pop()
+    .ok_or_else(conflict)?;
+    Ok(json_no_store(draft(saved)?))
+}
+
+async fn file(
+    State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
+    session: Session,
+    Path((id, medium, format)): Path<(String, String, String)>,
+) -> Result<Response, ReadError> {
+    authorized_user(&state, &access, &session).await?;
+    valid_id(&id)?;
+    known_medium(&medium)?;
+    let saved = load(&state, &id, &medium).await?;
+    if format == HANDOFF {
+        return handoff(saved);
+    }
+    let file = core::export(&medium, &format, &saved.values).map_err(|error| {
+        tracing::warn!(%error, medium, "転載案を書き出せない");
+        err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "transfer_file_unavailable",
+        )
+    })?;
+    // 元の求人の番号をファイル名に入れ、どの求人の案かを分かるようにする。
+    let (stem, ext) = file.name.rsplit_once('.').unwrap_or((&file.name, "dat"));
+    Ok((
+        [
+            (header::CONTENT_TYPE, file.mime.to_owned()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{stem}_from_{id}.{ext}\""),
+            ),
+            (header::CACHE_CONTROL, "private, no-store".to_owned()),
+        ],
+        file.bytes,
+    )
+        .into_response())
+}
+
+/// 人が確認した記録を残す。残っている「要確認」は、承知のうえのものとして案と一緒に渡る。
+async fn confirm(
+    State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
+    session: Session,
+    Path((id, medium)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<ConfirmBody>,
+) -> Result<Response, ReadError> {
+    let actor = authorized_user(&state, &access, &session)
+        .await?
+        .to_lowercase();
+    valid_id(&id)?;
+    known_medium(&medium)?;
+    csrf(&headers)?;
+    let saved = load(&state, &id, &medium).await?;
+    if saved.updated_at != body.base {
+        return Err(conflict());
+    }
+    if core::needs_account(&medium)
+        && (saved.account.client_code.is_empty() || saved.account.login_id.is_empty())
+    {
+        return Err(err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "transfer_account_missing",
+        ));
+    }
+    let record = Confirmation {
+        by: actor,
+        at: now(),
+        content_hash: saved.content_hash(),
+        login_id: saved.account.login_id,
+    };
+    // 読んでから書くまでに誰かが保存していたら、その中身を確認したことにしない。
+    let saved = run(
+        &state,
+        format!(
+            "UPDATE job_copy_transfer_drafts SET confirmation=?1 \
+             WHERE source_listing_id=?2 AND medium=?3 AND updated_at=?4 RETURNING {COLUMNS}"
+        ),
+        vec![json!(record).to_string(), id, medium, body.base],
+    )
+    .await?
+    .pop()
+    .ok_or_else(conflict)?;
+    Ok(json_no_store(draft(saved)?))
+}
+
+/// 転載作業の部品へ渡すファイル。いまの中身が確認されているときだけ出す。
+fn handoff(saved: Saved) -> Result<Response, ReadError> {
+    if !core::needs_account(&saved.medium) {
+        return Err(err(StatusCode::NOT_FOUND, "transfer_file_unavailable"));
+    }
+    let draft = draft(saved)?;
+    let (Some(account), Some(confirmed)) = (&draft.account, &draft.confirmation) else {
+        return Err(err(StatusCode::CONFLICT, "transfer_not_confirmed"));
+    };
+    let name = format!(
+        "{}_handoff_from_{}.json",
+        draft.medium, draft.source_listing_id
+    );
+    let body = json!({
+        "format": core::HANDOFF_FORMAT,
+        "items": [{
+            "account": {"client_code": account.client_code, "login_id": account.login_id},
+            "confirmed": {"by": confirmed.by, "at": confirmed.at, "content_hash": confirmed.content_hash},
+            "draft": draft,
+        }],
+    });
+    Ok((
+        [
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            ),
+            (header::CACHE_CONTROL, "private, no-store".to_owned()),
+        ],
+        Json(body),
+    )
+        .into_response())
+}
+
+/// 文章 1 つを短くした案を返す。保存はしない（画面に入れて、人が確かめてから保存する）。
+async fn shorten(
+    State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
+    session: Session,
+    Path((id, medium)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<ShortenBody>,
+) -> Result<Response, ReadError> {
+    authorized_user(&state, &access, &session).await?;
+    valid_id(&id)?;
+    csrf(&headers)?;
+    // 事実の項目は AI に渡さない。
+    if !core::can_shorten(&medium, &body.key) {
+        return Err(err(StatusCode::BAD_REQUEST, "transfer_field_fixed"));
+    }
+    let length = body.text.chars().count();
+    if !(10..=10_000).contains(&body.max_chars) || length <= body.max_chars || length > 20_000 {
+        return Err(err(StatusCode::BAD_REQUEST, "transfer_length_invalid"));
+    }
+    let ng = load_ng_rules().map_err(|_| unavailable())?;
+    let result = tokio::time::timeout(
+        SHORTEN_LIMIT,
+        core::shorten_with_minimax(&body.text, body.max_chars, &ng),
+    )
+    .await
+    .map_err(|_| err(StatusCode::GATEWAY_TIMEOUT, "transfer_shorten_failed"))?
+    .ok_or_else(|| {
+        err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "transfer_shorten_unavailable",
+        )
+    })?;
+    Ok(json_no_store(match result {
+        Ok(text) => json!({ "text": text, "issues": [] }),
+        Err(issues) => json!({ "text": null, "issues": issues }),
+    }))
+}
+
+#[cfg(test)]
+#[path = "transfer_tests.rs"]
+mod tests;

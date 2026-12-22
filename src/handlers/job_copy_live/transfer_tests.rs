@@ -1,0 +1,381 @@
+//! 偽の HubSpot と偽の監査 DB で、作る → 直す → 書き出すを通す。求人は作り物。
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+async fn setup(properties: Value) -> (Arc<AppState>, Access, Arc<std::sync::Mutex<Vec<String>>>) {
+    let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = paths.clone();
+    let app = Router::new().fallback(move |uri: axum::http::Uri, Json(body): Json<Value>| {
+        seen.lock().unwrap().push(uri.path().to_owned());
+        let id = body["inputs"][0]["id"].clone();
+        let properties = properties.clone();
+        async move { Json(json!({"results":[{"id":id,"properties":properties}]})) }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (audit, _conn, _) = crate::audit::fake_turso::start_sqlite_audit_with_queries().await;
+    let mut state = super::super::integration_tests::moc_state();
+    Arc::get_mut(&mut state).unwrap().audit = Some(audit);
+    let access = Access {
+        service: Some(Arc::new(JobReadService::for_test(base))),
+        images: None,
+        drive_listings: BTreeSet::new(),
+        drive_config_error: None,
+        snapshot_reader: None,
+        snapshot_cache: Arc::new(tokio::sync::Mutex::new(None)),
+        resolved_jobs: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
+        moc_drive: Ok(None),
+        moc_path: None,
+    };
+    (state, access, paths)
+}
+async fn member(email: &str) -> Session {
+    let session = Session::new(None, Arc::new(tower_sessions::MemoryStore::default()), None);
+    session
+        .insert(crate::auth::SESSION_USER_KEY, email)
+        .await
+        .unwrap();
+    session
+        .insert(
+            crate::auth::SESSION_LOGIN_METHOD_KEY,
+            crate::auth::LOGIN_METHOD_GOOGLE_OIDC,
+        )
+        .await
+        .unwrap();
+    session
+}
+fn fetch() -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert("x-requested-with", "fetch".parse().unwrap());
+    h
+}
+async fn body(response: Result<Response, ReadError>) -> Result<Value, (u16, &'static str)> {
+    let response = response.map_err(|e| (e.0.as_u16(), e.1))?;
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    Ok(serde_json::from_slice(&bytes).unwrap())
+}
+const USER: &str = "a@example.test";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_is_made_edited_and_exported_from_one_hrh_listing() {
+    let (state, access, paths) = setup(json!({
+        "hs_name": "見本の求人", "id_hrhakkaa": "2002",
+        "hrh_kyuujinhyou_honbun": "案件名：仕分けスタッフ\n仕事内容：荷物を仕分けます\n雇用形態：正社員\n給与形態：月給\n基本給与 最小：250000",
+        "todoufuken": "千葉県", "shikuchouson": "見本市", "qinwude": "千葉県見本市",
+    }))
+    .await;
+    let make = |replaces: Option<String>, headers: HeaderMap| {
+        let (state, access) = (state.clone(), access.clone());
+        async move {
+            body(
+                create(
+                    State(state),
+                    Extension(access),
+                    member(USER).await,
+                    Path(("1001".into(), "aidem".into())),
+                    headers,
+                    Json(CreateBody { replaces }),
+                )
+                .await,
+            )
+            .await
+        }
+    };
+    assert_eq!(
+        make(None, HeaderMap::new()).await,
+        Err((403, "csrf_required"))
+    );
+    let made = make(None, fetch()).await.unwrap();
+    assert_eq!(made["source_listing_id"], "1001");
+    assert_eq!(made["source_hrh_id"], "2002");
+    assert_eq!(made["created_by"], USER);
+    // HubSpot は元の求人を読むだけ。
+    assert_eq!(*paths.lock().unwrap(), ["/crm/v3/objects/0-420/batch/read"]);
+    // もう一度作っても、手直しを黙って消さない。
+    assert_eq!(make(None, fetch()).await, Err((409, "transfer_conflict")));
+
+    let mut values: Row = made["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["key"].as_str().unwrap().into(),
+                f["value"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    values.insert("VAL02".into(), "倉庫の仕分け".into());
+    let store = |values: Row, base: String| {
+        let (state, access) = (state.clone(), access.clone());
+        async move {
+            body(
+                save(
+                    State(state),
+                    Extension(access),
+                    member("b@example.test").await,
+                    Path(("1001".into(), "aidem".into())),
+                    fetch(),
+                    Json(SaveBody {
+                        values,
+                        account: None,
+                        base,
+                    }),
+                )
+                .await,
+            )
+            .await
+        }
+    };
+    let first = made["updated_at"].as_str().unwrap().to_owned();
+    let saved = store(values.clone(), first.clone()).await.unwrap();
+    assert_eq!(
+        (&saved["updated_by"], &saved["created_by"]),
+        (&json!("b@example.test"), &json!(USER))
+    );
+    // 古い画面からの保存は断る。知らない項目も断る。
+    assert_eq!(
+        store(values.clone(), first).await,
+        Err((409, "transfer_conflict"))
+    );
+    values.insert("知らない項目".into(), "x".into());
+    assert_eq!(
+        store(values, "x".into()).await,
+        Err((400, "transfer_field_unknown"))
+    );
+
+    let listed = body(
+        list(
+            State(state.clone()),
+            Extension(access.clone()),
+            member(USER).await,
+            Path("1001".into()),
+        )
+        .await,
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed["drafts"].as_array().unwrap().len(), 1);
+    let response = file(
+        State(state.clone()),
+        Extension(access.clone()),
+        member(USER).await,
+        Path(("1001".into(), "aidem".into(), "csv".into())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        response.headers()[header::CONTENT_DISPOSITION],
+        "attachment; filename=\"aidem_from_1001.csv\""
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::listing_jobgear::parse_csv(&bytes).unwrap()[0].fields["職種"],
+        crate::listing_bruru::Field::Ok("倉庫の仕分け".into())
+    );
+    // 事実の項目は AI に渡さない（鍵が無くても先に断る）。
+    let fixed = shorten(
+        State(state),
+        Extension(access),
+        member(USER).await,
+        Path(("1001".into(), "aidem".into())),
+        fetch(),
+        Json(ShortenBody {
+            key: "VAL25".into(),
+            text: "あ".repeat(50),
+            max_chars: 20,
+        }),
+    )
+    .await;
+    assert_eq!(body(fixed).await, Err((400, "transfer_field_fixed")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_without_an_hrh_number_is_not_a_source() {
+    let (state, access, _) =
+        setup(json!({"hs_name": "AirWork だけの求人", "id_airwork": "9"})).await;
+    let result = create(
+        State(state),
+        Extension(access),
+        member(USER).await,
+        Path(("1001".into(), "airwork".into())),
+        fetch(),
+        Json(CreateBody { replaces: None }),
+    )
+    .await;
+    assert_eq!(body(result).await, Err((422, "hrh_source_required")));
+}
+
+/// 同じ顧客の AirWork の求人が `logins` のアカウントを持つ、偽の HubSpot。
+async fn airwork_setup(logins: &'static [&'static str]) -> (Arc<AppState>, Access) {
+    let (state, mut access, _) = setup(json!({})).await;
+    let app = Router::new().fallback(move |uri: axum::http::Uri, body: String| async move {
+        let ids: Vec<String> = serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|b| b["inputs"].as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .map(|i| i["id"].as_str().unwrap().to_owned())
+            .collect();
+        let to = |id: &str| json!({"results": [{"toObjectId": id}]});
+        Json(match uri.path() {
+            "/crm/v4/objects/0-420/1001/associations/deals"
+            | "/crm/v4/objects/companies/50/associations/deals" => to("70"),
+            "/crm/v4/associations/deals/companies/batch/read" => {
+                json!({"results": [{"from": {"id": "70"}, "to": [{"toObjectId": "50"}]}]})
+            }
+            "/crm/v4/associations/deals/0-420/batch/read" => {
+                let mut to = vec![json!({"toObjectId": "1001"})];
+                to.extend((0..logins.len()).map(|n| json!({"toObjectId": (2001 + n).to_string()})));
+                json!({"results": [{"from": {"id": "70"}, "to": to}]})
+            }
+            _ => json!({"results": ids.iter().map(|id| {
+                let n = id.parse::<usize>().unwrap();
+                json!({"id": id, "properties": if n >= 2001 {
+                    json!({"id_airwork": id, "airwork_account_login_id": logins[n - 2001]})
+                } else {
+                    json!({
+                        "hs_name": "見本の求人", "id_hrhakkaa": "2002",
+                        "hrh_kyuujinhyou_honbun": "案件名：仕分け\n仕事内容：荷物を\"仕分け\"\n重い物は機械\n雇用形態：正社員\n給与形態：月給\n基本給与 最小：250000",
+                        "todoufuken": "千葉県", "shikuchouson": "見本市",
+                    })
+                }})
+            }).collect::<Vec<_>>()}),
+        })
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    access.service = Some(Arc::new(JobReadService::for_test(base)));
+    (state, access)
+}
+type Client = (Arc<AppState>, Access);
+fn at() -> Path<(String, String)> {
+    Path(("1001".into(), "airwork".into()))
+}
+async fn make(c: &Client) -> Value {
+    let (s, a) = (State(c.0.clone()), Extension(c.1.clone()));
+    let create = create(
+        s,
+        a,
+        member(USER).await,
+        at(),
+        fetch(),
+        Json(CreateBody { replaces: None }),
+    );
+    body(create.await).await.unwrap()
+}
+async fn confirm_at(c: &Client, base: &Value) -> Result<Value, (u16, &'static str)> {
+    let (s, a) = (State(c.0.clone()), Extension(c.1.clone()));
+    let base = base.as_str().unwrap().to_owned();
+    body(
+        confirm(
+            s,
+            a,
+            member("Checker@example.test").await,
+            at(),
+            fetch(),
+            Json(ConfirmBody { base }),
+        )
+        .await,
+    )
+    .await
+}
+async fn save_with(c: &Client, draft: &Value, client_code: &str, title: &str) -> Value {
+    let (s, a) = (State(c.0.clone()), Extension(c.1.clone()));
+    let mut values: Row = draft["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["key"].as_str().unwrap().into(),
+                f["value"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    values.insert("title".into(), title.into());
+    let mut account: Account = serde_json::from_value(draft["account"].clone()).unwrap();
+    account.client_code = client_code.into();
+    let base = draft["updated_at"].as_str().unwrap().into();
+    body(
+        save(
+            s,
+            a,
+            member(USER).await,
+            at(),
+            fetch(),
+            Json(SaveBody {
+                values,
+                account: Some(account),
+                base,
+            }),
+        )
+        .await,
+    )
+    .await
+    .unwrap()
+}
+async fn handoff_file(c: &Client) -> Result<Value, (u16, &'static str)> {
+    let (s, a) = (State(c.0.clone()), Extension(c.1.clone()));
+    let path = Path(("1001".into(), "airwork".into(), "handoff".into()));
+    body(file(s, a, member(USER).await, path).await).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_confirmed_unchanged_draft_is_handed_to_the_posting_tool() {
+    let c = airwork_setup(&["login-sample", "login-sample"]).await;
+    let made = make(&c).await;
+    // ログイン ID は 1 つに決まるので入る。クライアントコードは空欄で要確認。
+    assert_eq!(made["account"]["login_id"], "login-sample");
+    assert_eq!(made["account"]["client_code"], "");
+    assert_eq!(made["account_checks"].as_array().unwrap().len(), 1);
+    // 顧客の AirWork の求人の番号は、案のどこにも残さない。
+    assert!(!made.to_string().contains("2001"));
+    assert_eq!(
+        confirm_at(&c, &made["updated_at"]).await,
+        Err((422, "transfer_account_missing"))
+    );
+    assert_eq!(handoff_file(&c).await, Err((409, "transfer_not_confirmed")));
+
+    let saved = save_with(&c, &made, " C-SAMPLE ", "倉庫の仕分け").await;
+    // 見ていた案が古ければ、確認させない。
+    assert_eq!(
+        confirm_at(&c, &made["updated_at"]).await,
+        Err((409, "transfer_conflict"))
+    );
+    let confirmed = confirm_at(&c, &saved["updated_at"]).await.unwrap();
+    assert_eq!(confirmed["confirmation"]["by"], "checker@example.test");
+    let out = handoff_file(&c).await.unwrap();
+    assert_eq!(out["format"], "tensai-handoff/1");
+    let item = &out["items"][0];
+    assert_eq!(
+        item["account"],
+        json!({"client_code": "C-SAMPLE", "login_id": "login-sample"})
+    );
+    assert_eq!(
+        item["confirmed"]["content_hash"],
+        confirmed["confirmation"]["content_hash"]
+    );
+    if let Ok(path) = std::env::var("TRANSFER_HANDOFF_OUT") {
+        std::fs::write(path, out.to_string()).unwrap();
+    }
+    // 1 字でも直して保存したら、確認は無効。
+    let changed = save_with(&c, &confirmed, "C-SAMPLE", "倉庫の仕分け係").await;
+    assert_eq!(changed["confirmation"], Value::Null);
+    assert_eq!(handoff_file(&c).await, Err((409, "transfer_not_confirmed")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_is_never_guessed() {
+    for logins in [&[][..], &["login-a", "login-b"][..]] {
+        let made = make(&airwork_setup(logins).await).await;
+        assert_eq!(made["account"]["login_id"], "");
+        assert_eq!(made["account_checks"].as_array().unwrap().len(), 2);
+    }
+}

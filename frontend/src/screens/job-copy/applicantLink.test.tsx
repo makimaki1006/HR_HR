@@ -16,7 +16,7 @@ function Overview({ job = demo() }: { job?: JobCopyRecord }) {
   const [selectedId, onSelect] = useState<string | null>(null);
   const [task, setTask] = useState<ListingTask | null>(null);
   return <ListingOverview job={job} events={buildListingEvents(job, [])} billing={[]} market={{ state: 'unset' }} selectedId={selectedId} onSelect={onSelect} onCompare={() => undefined} onOpenDrawer={() => undefined} pane="applicants"
-    tasks={{ active: task, onChange: setTask, edit: { disabled: null, onOpen: () => undefined, panel: null }, rikurozi: { disabled: null, panel: null }, onAnalysis: () => undefined }} />;
+    tasks={{ active: task, onChange: setTask, edit: { disabled: null, onOpen: () => undefined, panel: null }, rikurozi: { disabled: null, panel: null }, transfer: { disabled: null, panel: null }, onAnalysis: () => undefined }} />;
 }
 it('応募者タブの一覧に、属性・応募理由・電話ヒアリングの有無を一緒に表示する', () => {
   render(<Overview />);

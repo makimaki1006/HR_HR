@@ -59,6 +59,7 @@ mod rikurozi_listing;
 pub mod salary_check;
 mod saved_notes;
 mod todo_signals;
+pub mod transfer;
 mod unlinked_mtg;
 mod weekly_benchmark;
 
@@ -2334,6 +2335,7 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         .route("/api/listing-check/fixes", get(listing_checks::read_fixes))
         .merge(drafts::router(state, access.clone()))
         .merge(saved_notes::router())
+        .merge(transfer::router())
         .merge(report_slides::router())
         .layer(Extension(access))
 }

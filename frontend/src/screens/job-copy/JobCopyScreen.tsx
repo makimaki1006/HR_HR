@@ -64,6 +64,7 @@ import { ConsultantReview } from './ConsultantReview';
 import { ReceivedTextSaver } from './ReceivedTextSaver';
 import { HubSpotReadPanel } from './HubSpotReadPanel';
 import { RikuroziDraftPanel } from './RikuroziDraftPanel';
+import { TransferDraftPanel } from './TransferDraftPanel';
 import { HubSpotListingsPanel } from './HubSpotListingsPanel';
 import { loadCompany, loadVersions, peekCompany, prefetchNeighbors } from './listingDetailCache';
 import { HUBSPOT_BODY_SOURCE } from './liveApplications';
@@ -280,6 +281,10 @@ function CopyDetail({ job, records, comparisonSource, popupNavigation, onAdd, on
     rikurozi: {
       disabled: rikuroziReady ? null : 'HRハッカーの求人だけで作れます',
       panel: rikuroziReady && job.hubspotId ? <RikuroziDraftPanel listingId={job.hubspotId} /> : null,
+    },
+    transfer: {
+      disabled: rikuroziReady ? null : 'HRハッカーの求人だけで作れます',
+      panel: rikuroziReady && job.hubspotId ? <TransferDraftPanel key={job.hubspotId} listingId={job.hubspotId} /> : null,
     },
     onAnalysis: () => { openFeatureFromContent(jobFeatureMenu.some(feature => feature.id === tab) ? tab : 'body'); },
   };
