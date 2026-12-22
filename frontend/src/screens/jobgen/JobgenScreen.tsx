@@ -492,8 +492,18 @@ export function JobgenView({
         </header>
 
         {onOpenAuto ? <AutoDraftPanel onOpen={onOpenAuto} dealId={draft.dealId} runId={draft.runId} /> : null}
-        <InputPanel s={s} ctl={ctl} />
-        <StepsPanel s={s} ctl={ctl} />
+        {draft.dealId ? (
+          <details className="jg-manual">
+            <summary>この画面で工程を進めて作る（作ったものは案件に残りません）</summary>
+            <InputPanel s={s} ctl={ctl} />
+            <StepsPanel s={s} ctl={ctl} />
+          </details>
+        ) : (
+          <>
+            <InputPanel s={s} ctl={ctl} />
+            <StepsPanel s={s} ctl={ctl} />
+          </>
+        )}
 
         <div id="status" role="status" aria-live="polite">
           {msg ? <div className={msg.kind === 'err' ? 'err' : 'loading'}>{msg.text}</div> : null}
@@ -562,7 +572,7 @@ export function JobgenView({
           {s.ab ? <AbSection ab={s.ab} confirmed={s.confirmed.ab} onConfirm={onConfirm} /> : null}
         </ResultSection>
 
-        {s.hrhacker && <DraftSavePanel key={JSON.stringify([s.sourceText, s.sourceKind, s.hrhacker.row])} s={s} />}
+        {s.hrhacker && <DraftSavePanel key={JSON.stringify([s.sourceText, s.sourceKind, s.hrhacker.row, s.dealId])} s={s} dealId={s.dealId || draft.dealId} />}
         <p className="foot">
           作成した文章と出力内容を元の資料と照らし合わせ、確認してから掲載してください。
         </p>
@@ -588,6 +598,7 @@ export function JobgenScreen({ post = postJobgen }: { post?: PostFn }) {
         sourceText: result.source_text,
         rawSourceText: result.source_text,
         titleHint: run.title,
+        dealId: run.deal_id ?? '',
         jobTitle: run.title,
         jobs: [],
         facts: result.facts as Facts,

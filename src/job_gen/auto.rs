@@ -1657,7 +1657,9 @@ async fn list_runs(
             "結果の置き場 (監査DB) が使えません",
         );
     };
-    let cached = if deal.is_empty() {
+    // 案件を読めない人には、案件なしの実行だけで 50 件を取る (取った後で除くと、古い実行が押し出されて消える)。
+    let everything = deal.is_empty() && may_read_deals(&session, &state, access).await.is_ok();
+    let cached = if everything {
         list_cache().lock().await.clone()
     } else {
         None
@@ -1669,8 +1671,10 @@ async fn list_runs(
             let r = pending::blocking(&audit, move |db| {
                 let select = format!("SELECT r.id,r.stage,r.title,r.created_by,r.created_at,r.updated_at,r.status,r.base_run_id,r.error,{DEAL_ID_COLUMN} FROM {RUNS_WITH_DEAL}");
                 let order = "ORDER BY r.created_at DESC LIMIT 50";
-                if wanted.is_empty() {
+                if everything {
                     db.query(&format!("{select} {order}"), &[])
+                } else if wanted.is_empty() {
+                    db.query(&format!("{select} WHERE d.deal_id IS NULL {order}"), &[])
                 } else {
                     db.query(
                         &format!("{select} WHERE d.deal_id=?1 {order}"),
@@ -1683,21 +1687,13 @@ async fn list_runs(
                 return err(StatusCode::SERVICE_UNAVAILABLE, "監査DBを読めません");
             };
             let v = json!(rows);
-            if deal.is_empty() {
+            if everything {
                 *list_cache().lock().await = Some((Instant::now(), v.clone()));
             }
             v
         }
     };
-    let mut rows = rows.as_array().cloned().unwrap_or_default();
-    // 案件の実行が混ざっているときだけ、見てよい人かを確かめる (上で確かめた ?deal= の要求は除く)。
-    let linked = |r: &Value| r["deal_id"].as_str().is_some_and(|d| !d.is_empty());
-    if deal.is_empty()
-        && rows.iter().any(linked)
-        && may_read_deals(&session, &state, access).await.is_err()
-    {
-        rows.retain(|r| !linked(r));
-    }
+    let rows = rows.as_array().cloned().unwrap_or_default();
     let progress = progress_map().lock().unwrap().clone();
     let runs: Vec<Value> = rows
         .into_iter()

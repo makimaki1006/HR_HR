@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { DraftSavePanel } from './DraftSavePanel';
+import { JobgenView } from './JobgenScreen';
 import { draftFixture, versionsFixture } from '../job-copy/draftFixtures.test-helper';
 import fixtures from '../../generated/jobgen/fixtures.json';
 import { initialState, type PipelineState } from './state';
@@ -54,4 +55,50 @@ it('reading a new multi-job file clears the earlier row and preserves its new in
   const store = createStore<PipelineState>({...initialState(),sourceText:'営業',hrhacker:fixtures.responses.hrhacker,facts:fixtures.responses.extract.facts});
   const post = vi.fn().mockResolvedValue({ok:true,data:{jobs:[{source_text:'配送',title_hint:'配送'},{source_text:'事務',title_hint:'事務'}]}}) as PostFn;
   const ctl = createPipelineController({store,post}); await ctl.normalize({kind:'csv',text:'職種名\n配送\n事務'}); expect(store.get().hrhacker).toBeNull(); expect(store.get().sourceText).toBe(''); expect(store.get().sourceKind).toBe('csv'); ctl.pickJob(1); expect(store.get().sourceText).toBe('事務'); expect(store.get().rawSourceText).toBe('職種名\n配送\n事務');
+});
+
+it.each([
+  ['その案件の求人', ['901'], false],
+  ['別の案件の求人', ['902'], true],
+  ['案件の無い求人', [], true],
+])('案件の案を%sに保存するとき、案件が違えば確かめてから保存する', async (_, dealIds, asks) => {
+  const data = versionsFixture();
+  const fetchMock = vi.fn((url: string, init?: RequestInit) => Promise.resolve(new Response(JSON.stringify(url.endsWith('/versions') ? data : init?.method === 'POST' ? { status: 'saved', draft: draftFixture(), revision: 'b'.repeat(64) } : { status: 'ready', listings: [{ ...data.listing, deal_ids: dealIds }], total: 1, titles: [], offset: 0, next_offset: null, refreshing: false, refresh_failed: false, index_built_at: '2026-10-11T00:00:00Z' }), { status: 200, headers: { 'Content-Type': 'application/json' } })));
+  vi.stubGlobal('fetch', fetchMock);
+  const posts = () => fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST').length;
+  const state: PipelineState = { ...initialState(), sourceText: fixtures.source_text, hrhackerCreatedAt: '2026-10-10T00:00:00Z', facts: fixtures.responses.extract.facts, hrhacker: fixtures.responses.hrhacker, status: { ...initialState().status, hrhacker: 'done' } };
+  render(<DraftSavePanel s={state} dealId="901" />);
+  fireEvent.click(screen.getByRole('button', { name: '保存先の求人を選ぶ' }));
+  const pick = async () => { fireEvent.click(await screen.findByRole('button', { name: '架空配送スタッフの本文を見る' })); return screen.findByRole('button', { name: 'この求人に案を保存' }); };
+  let save = await pick();
+  expect(screen.queryByText(/案を作った案件の求人として登録されていません/) !== null).toBe(asks);
+  if (asks) {
+    fireEvent.click(save);
+    expect(save.hasAttribute('disabled')).toBe(true);
+    expect(posts()).toBe(0);
+    fireEvent.click(screen.getByRole('checkbox', { name: '保存先はこの求人で合っている' }));
+    expect(save.hasAttribute('disabled')).toBe(false);
+    // 選び直したら、もう一度確かめる。
+    await pick();
+    await waitFor(() => { expect(screen.getByRole<HTMLInputElement>('checkbox', { name: '保存先はこの求人で合っている' }).checked).toBe(false); });
+    fireEvent.click(screen.getByRole('checkbox', { name: '保存先はこの求人で合っている' }));
+    save = screen.getByRole('button', { name: 'この求人に案を保存' });
+  }
+  fireEvent.click(save);
+  await waitFor(() => { expect(posts()).toBe(1); });
+});
+it('案件から開いたときだけ、案件に残らない作り方を畳む', () => {
+  vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response('{}', { status: 200 }))));
+  const store = createStore(initialState());
+  const ctl = createPipelineController({ store, post: vi.fn() as PostFn });
+  const summary = 'この画面で工程を進めて作る（作ったものは案件に残りません）';
+  try {
+    window.history.replaceState(null, '', '/app/jobgen?deal=901');
+    render(<JobgenView s={store.get()} ctl={ctl} />);
+    expect(screen.getByText(summary).closest('details')?.open).toBe(false);
+    cleanup();
+    window.history.replaceState(null, '', '/app/jobgen');
+    render(<JobgenView s={store.get()} ctl={ctl} />);
+    expect(screen.queryByText(summary)).toBeNull();
+  } finally { window.history.replaceState(null, '', '/'); }
 });

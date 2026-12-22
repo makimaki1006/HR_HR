@@ -218,6 +218,26 @@ async fn deal_runs_follow_the_deal_reading_rule() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn plain_runs_are_not_pushed_out_of_the_list_by_newer_deal_runs() {
+    let _g = guard().lock().await;
+    let f = setup().await;
+    seed(&f, A, "", "2026-12-01T00:00:00Z", DONE);
+    for n in 0..50 {
+        let id = format!("10000000-0000-4000-8000-{n:012}");
+        seed(&f, &id, DEAL, "2026-12-02T00:00:00Z", DONE);
+    }
+    // 案件を読める人の一覧は、今までどおり新しい 50 件。
+    let (_, ids, _) = list(&f, google().await, "").await;
+    assert_eq!(ids.len(), 50);
+    assert!(!ids.contains(&A.to_owned()));
+    // 案件を読めない人には、案件なしの古い実行が出る。その後に読んだ人の一覧も減らない。
+    assert_eq!(list(&f, password().await, "").await.1, [A]);
+    *list_cache().lock().await = None;
+    assert_eq!(list(&f, password().await, "").await.1, [A]);
+    assert_eq!(list(&f, google().await, "").await.1.len(), 50);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_full_version_stays_with_the_deal_of_its_first_draft() {
     let _g = guard().lock().await;
     let f = setup().await;

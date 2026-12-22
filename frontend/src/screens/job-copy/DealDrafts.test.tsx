@@ -13,13 +13,13 @@ const run = (over: Partial<AutoRun> = {}): AutoRun => ({
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
 /** 偽の API。求人を作る POST の中身を posts に残す。 */
-function mockApi(runs: AutoRun[], options: { dealStatus?: number; opened?: Partial<AutoRun> } = {}) {
+function mockApi(runs: AutoRun[], options: { dealStatus?: number; deal?: Promise<Response>; opened?: Partial<AutoRun> } = {}) {
   const posts: Record<string, string>[] = [];
   const paths: string[] = [];
   vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
     const path = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     paths.push(path);
-    if (path.includes('/api/crm/workspace/deals/')) return Promise.resolve(options.dealStatus ? json({ error_kind: 'x' }, options.dealStatus) : json({ deal: { id: '901', name: '合成物流の契約' } }));
+    if (path.includes('/api/crm/workspace/deals/')) return options.deal ?? Promise.resolve(options.dealStatus ? json({ error_kind: 'x' }, options.dealStatus) : json({ deal: { id: '901', name: '合成物流の契約' } }));
     if (init?.method === 'POST') { posts.push(JSON.parse(init.body as string) as Record<string, string>); return Promise.resolve(json({ status: 'ok', id: RUN }, 202)); }
     if (path.includes(`/runs/${RUN}`)) return Promise.resolve(json({ status: 'ok', run: { ...run(options.opened), result: { source_text: '合成', facts: [], facts_text: '', hrhacker: {} } } }));
     return Promise.resolve(json({ status: 'ok', runs }));
@@ -80,6 +80,31 @@ describe('求人票生成の「裏で作る」を案件から開いたとき', (
     fill();
     expect(await screen.findByText(/この案件を開けません/)).toBeTruthy();
     expect(screen.getByRole('button', { name: '初稿を作る' }).hasAttribute('disabled')).toBe(true);
+  });
+  it('案件を確かめている間は、初稿も完全体も作り始められない', async () => {
+    let answer: (r: Response) => void = () => undefined;
+    const { posts } = mockApi([run()], { deal: new Promise<Response>(resolve => { answer = resolve; }) });
+    render(<AutoDraftPanel onOpen={vi.fn()} dealId="901" />);
+    fill();
+    fireEvent.click(await screen.findByRole('button', { name: '初回MTGで完全体を作る' }));
+    fireEvent.change(screen.getByRole('textbox', { name: '初回MTGの文字起こし・メモ' }), { target: { value: '合成のMTG' } });
+    expect(screen.getByText('案件を確かめています…')).toBeTruthy();
+    const buttons = ['初稿を作る', 'この初稿を土台に作る'].map(name => screen.getByRole('button', { name }));
+    expect(buttons.map(b => b.hasAttribute('disabled'))).toEqual([true, true]);
+    answer(json({ deal: { id: '901', name: '合成物流の契約' } }));
+    await screen.findByText('案件：合成物流の契約');
+    expect(buttons.map(b => b.hasAttribute('disabled'))).toEqual([false, false]);
+    expect(screen.queryByText('案件を確かめています…')).toBeNull();
+    expect(posts).toHaveLength(0);
+  });
+  it('HubSpot の障害で案件を確かめられないときは、そう出したうえで作り始められる', async () => {
+    const { posts } = mockApi([], { dealStatus: 502 });
+    render(<AutoDraftPanel onOpen={vi.fn()} dealId="901" />);
+    fill();
+    expect(await screen.findByText(/案件を確かめられていません/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '初稿を作る' }));
+    await waitFor(() => { expect(posts).toHaveLength(1); });
+    expect(posts[0]).toMatchObject({ deal_id: '901' });
   });
   it('案件のページの「開く」から来たら結果を読み込む。別の案件のものは開かない', async () => {
     mockApi([run()]);

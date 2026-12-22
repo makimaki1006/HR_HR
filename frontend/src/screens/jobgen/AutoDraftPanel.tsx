@@ -53,9 +53,13 @@ function vttToText(text: string): string {
     .join("\n");
 }
 
-/** 案件の名前。読めないときも案件 ID で始められる。案件が無い・見られないときだけ止める。 */
-function useDeal(dealId: string): { name: string; problem: string } {
-  const [deal, setDeal] = useState({ name: "", problem: "" });
+/** 案件を読めたか。読み込み中と、案件が無い・見られないときは始められない。確かめられなかったときは、断ったうえで始められる。 */
+type DealCheck = "loading" | "ok" | "blocked" | "unverified";
+function useDeal(dealId: string): { name: string; check: DealCheck } {
+  const [deal, setDeal] = useState<{ name: string; check: DealCheck }>({
+    name: "",
+    check: dealId ? "loading" : "ok",
+  });
   useEffect(() => {
     if (!dealId) return;
     const ctl = new AbortController();
@@ -65,18 +69,20 @@ function useDeal(dealId: string): { name: string; problem: string } {
     ).then(
       (r) => {
         if (ctl.signal.aborted) return;
-        if (r.ok) setDeal({ name: r.data.deal.name ?? "", problem: "" });
-        else if (
-          r.error instanceof ApiHttpError &&
-          [400, 403, 404].includes(r.error.status)
-        )
+        if (r.ok) setDeal({ name: r.data.deal.name ?? "", check: "ok" });
+        else
           setDeal({
             name: "",
-            problem:
-              "この案件を開けません。案件管理から開き直してください。",
+            check:
+              r.error instanceof ApiHttpError &&
+              [400, 403, 404].includes(r.error.status)
+                ? "blocked"
+                : "unverified",
           });
       },
-      () => undefined,
+      () => {
+        if (!ctl.signal.aborted) setDeal({ name: "", check: "unverified" });
+      },
     );
     return () => {
       ctl.abort();
@@ -97,6 +103,7 @@ export function AutoDraftPanel({
   runId?: string;
 }) {
   const deal = useDeal(dealId);
+  const dealStops = deal.check === "loading" || deal.check === "blocked";
   const [runs, setRuns] = useState<AutoRun[]>([]);
   const [listError, setListError] = useState("");
   const [title, setTitle] = useState("");
@@ -265,9 +272,21 @@ export function AutoDraftPanel({
           <p>
             <b>案件：{deal.name || `ID ${dealId}`}</b>
             <br />
-            ここで作った求人は、この案件に残ります。
+            下の「裏で作る」で作った求人だけが、この案件に残ります。
           </p>
-          {deal.problem ? <p className="err">{deal.problem}</p> : null}
+          {deal.check === "loading" ? (
+            <p role="status">案件を確かめています…</p>
+          ) : null}
+          {deal.check === "blocked" ? (
+            <p className="err">
+              この案件を開けません。案件管理から開き直してください。
+            </p>
+          ) : null}
+          {deal.check === "unverified" ? (
+            <p className="err">
+              案件を確かめられていません。このまま作れますが、案件が違っていないか、先に案件のページで確かめてください。
+            </p>
+          ) : null}
           <p>
             <a href={dealPageUrl(dealId)}>← 案件のページに戻る</a>
             <a href="/app/jobgen">案件を決めずに作る</a>
@@ -413,7 +432,7 @@ export function AutoDraftPanel({
           className="btn"
           disabled={
             busy ||
-            deal.problem !== "" ||
+            dealStops ||
             (!mtg.trim() &&
               ((source === "paste" && !posting.trim()) ||
                 (source === "url" && !url.trim()) ||
@@ -543,7 +562,7 @@ export function AutoDraftPanel({
                 <button
                   type="button"
                   className="btn"
-                  disabled={busy || !fullMtg.trim()}
+                  disabled={busy || dealStops || !fullMtg.trim()}
                   onClick={() => {
                     void start({
                       stage: "full",
