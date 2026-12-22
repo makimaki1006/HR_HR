@@ -3243,9 +3243,21 @@ fn self_contradiction_issues(
                 // 「転勤の心配ありません」のような条件の打ち消しは断定なので、ここには入れない。
                 let rest_of_sentence: String =
                     after.chars().take_while(|c| *c != '。').take(40).collect();
-                let negated = ["記載", "ではありません", "ではない", "示すもの"]
-                    .iter()
-                    .any(|marker| rest_of_sentence.contains(marker));
+                // 質問・確認を促す文も断定ではない (12-21 luna の試し: 「判断基準はありますか。」で止められた)。
+                let negated = [
+                    "記載",
+                    "ではありません",
+                    "ではない",
+                    "示すもの",
+                    "ますか",
+                    "ですか",
+                    "でしょうか",
+                    "？",
+                    "?",
+                    "確認",
+                ]
+                .iter()
+                .any(|marker| rest_of_sentence.contains(marker));
                 if !negated
                     && ASSERTIVE_MARKERS
                         .iter()
@@ -3416,8 +3428,15 @@ pub fn unconfirmed_company_adjacency_issues(
     let mut issues = Vec::new();
     // 入力は語単位 (unconfirmed_persona_condition_texts の出力)。社名と重なる語は
     // 自己マッチになるため除外する。
+    // 条件そのものを指さない一般語 (12-21 手元: 「…月給30万円～の条件」が「条件」で止まった)。
+    // 12-21 luna だけの試しで「希望」「工程」でも止まったので足した。
+    const GENERIC: [&str; 16] = [
+        "条件", "求人", "仕事", "応募", "募集", "会社", "職場", "希望", "工程", "経験", "収入",
+        "内訳", "判断", "比較", "不安", "担当",
+    ];
     let terms: Vec<String> = interview_topic_terms(unconfirmed_texts)
         .into_iter()
+        .filter(|term| !GENERIC.contains(&term.as_str()))
         .filter(|term| {
             !company_terms
                 .iter()
@@ -3432,6 +3451,13 @@ pub fn unconfirmed_company_adjacency_issues(
             .iter()
             .any(|company| !company.trim().is_empty() && sentence.contains(company.as_str()));
         if !company_hit {
+            continue;
+        }
+        // 質問・確認を促す文は、条件を企業の事実として書いていない (12-21: 「工程は応募前に確認」で止められた)。
+        if ["確認", "ますか", "ですか", "でしょうか", "？", "?"]
+            .iter()
+            .any(|m| sentence.contains(m))
+        {
             continue;
         }
         for term in &terms {
@@ -3613,7 +3639,15 @@ pub fn build_posting_draft_prompt(
 - seo_keywords は各ペルソナの search_queries (実測対象) から、この原稿が答える語を選ぶ。実在しない語を作らない。
 - photo_ideas: 原稿に添える写真の撮影案1〜3件 (実在の職場で撮れる指示)。
 - 各 evidence_refs は次の許可一覧の値だけを完全一致で使う: {allowed_evidence_refs}
+- sections の各節の evidence_refs は空にしない。その節が使った事実の番号を必ず1つ以上入れる (空だと検査で差し戻される)。
 - 給与・休日などの募集要項の羅列は書かない (照合済み事実は画面側が直接表示する)。訴求文に織り込むのは良い。
+
+# 読み手は求職者 (12-21 手元のレビューで追加)
+- headline には、確認済み事実にある月給の下限額と年間休日数 (または休日の型) を必ず入れる。事実に無ければ入れない。
+- 本文・見出し・キャッチは求職者に向けた文だけにする。「〜を整える必要があります」「確定した内容を求人票に追記します」「確認後に案内します」のような、社内の作業メモ・今後の作業の約束を書かない。確認が要ることは「{placeholder}◯◯】」と interview_items にだけ置く。
+- 年齢・性別で人を表す言葉 (男性・女性・主婦・若手・シニア・20代 など) を書かない。元求人にあっても写さない。
+- 求人票に使ってはいけない表現 (法令に関わる): 居住地で絞る言い方 (地元の方・近隣にお住まいの方)、車を持つ人に限る言い方 (車通勤できる方)、心身で人を選ぶ言い方 (体力のある方・元気な方・明るい方・素直な方・まじめな方・手先が器用な方・清潔感のある方)、入社祝い金、SNS・施設の固有名詞。元求人にあっても写さず、仕事の事実 (重い物を運ぶ・立ち仕事 など) で書く。
+- 勤務時間・休日・勤務形態について元求人の中に食い違う記載 (例: 「日勤8:00〜17:00」と「交替制・夜勤」) があれば、片方を言い切らず「{placeholder}◯◯】」に回す。
 "#,
         placeholder = NOTE_INTERVIEW_PLACEHOLDER,
         stages = stages,
@@ -3711,6 +3745,66 @@ pub fn posting_draft_schema_with_evidence_refs(
 
 /// ジャーニー内求人票案の品質ゲート。外部公開素材の数値照合に加え、
 /// 「診断の対策が反映されたか」(対象ペルソナ網羅) を機械検証する。
+/// 求人票案の公開する文に、年齢・性別で人を表す言葉があれば差し戻す (12-21 手元: 顧客求人の「男性活躍中」
+/// 「若年層を育てています」を Haiku がそのまま本文に写した)。【取材で確認…】の中は取材の質問なので見ない。
+/// 「55歳昇給停止」のように年齢の数字が確認済みの資料に字句どおりあるときは条件の事実として許す。
+pub fn demographic_word_issues(label: &str, text: &str, verified_source_text: &str) -> Vec<String> {
+    const WORDS: [&str; 13] = [
+        "男性",
+        "女性",
+        "男女",
+        "主婦",
+        "主夫",
+        "ママ",
+        "パパ",
+        "シニア",
+        "若手",
+        "若年",
+        "年配",
+        "中高年",
+        "ミドル",
+    ];
+    let mut visible = String::new();
+    let mut depth = 0usize;
+    for c in text.chars() {
+        match c {
+            '【' => depth += 1,
+            '】' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => visible.push(c),
+            _ => {}
+        }
+    }
+    let mut found: Vec<String> = WORDS
+        .iter()
+        .filter(|w| visible.contains(**w))
+        .map(|w| w.to_string())
+        .collect();
+    let chars: Vec<char> = visible.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        if *c != '代' && *c != '歳' {
+            continue;
+        }
+        let mut j = i;
+        while j > 0 && (chars[j - 1].is_ascii_digit() || ('０'..='９').contains(&chars[j - 1])) {
+            j -= 1;
+        }
+        if j == i {
+            continue;
+        }
+        let token: String = chars[j..=i].iter().collect();
+        if *c == '歳' && verified_source_text.contains(&token) {
+            continue;
+        }
+        found.push(token);
+    }
+    found.sort();
+    found.dedup();
+    found
+        .into_iter()
+        .map(|w| format!("{label}に年齢・性別で人を表す言葉「{w}」があります。求人票の本文には年齢・性別を書かず、仕事・経験・働き方で表してください。"))
+        .collect()
+}
+
 pub fn validate_posting_draft(
     result: &Value,
     allowed_evidence_refs: &HashSet<String>,
@@ -3789,6 +3883,33 @@ pub fn validate_posting_draft(
         );
     }
     check_numbers("仕事内容", job_description, &mut issues);
+    {
+        let mut public = String::new();
+        for key in ["headline", "job_description_markdown"] {
+            public.push_str(result.get(key).and_then(Value::as_str).unwrap_or(""));
+            public.push('\n');
+        }
+        for catch in catches {
+            public.push_str(catch.get("text").and_then(Value::as_str).unwrap_or(""));
+            public.push('\n');
+        }
+        for section in result
+            .get("sections")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            for key in ["heading", "body_markdown"] {
+                public.push_str(section.get(key).and_then(Value::as_str).unwrap_or(""));
+                public.push('\n');
+            }
+        }
+        issues.extend(demographic_word_issues(
+            "求人票案",
+            &public,
+            verified_source_text,
+        ));
+    }
     let sections = result
         .get("sections")
         .and_then(Value::as_array)
@@ -4747,6 +4868,10 @@ pub fn clear_general_action_refs(value: &mut Value) {
 }
 
 pub fn normalize_evidence_aliases(value: &mut Value) {
+    // 検索語は 6 件まで (多すぎるのは崩れではないので、検査で止めずに先頭 6 件に詰める)。
+    if let Some(seo) = value.get_mut("seo_keywords").and_then(Value::as_array_mut) {
+        seo.truncate(6);
+    }
     match value {
         Value::Object(map) => {
             for (key, child) in map {

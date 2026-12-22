@@ -534,3 +534,15 @@ MiniMax が下書きを作り、Gemini は下書きが崩れたとき・検査�
 |------|--------|---------------------|
 | `JOURNEY_MODEL` | `MiniMax-M4` | 応募者ジャーニー診断で使う MiniMax のモデル。自動作成 (`JOBGEN_AUTO_MODEL`) とは別。M3 は同じ依頼で韓国語・中国語が混じったため M4 にした |
 | `JOURNEY_GEMINI_ALT_MODEL` | `gemini-3.5-flash` | Gemini が混雑 (503・429) を返したとき、2 回目と 4 回目のやり直しで使うモデル。1 回目と 3 回目は `GEMINI_MODEL` |
+
+#### luna だけで作る (2026-12-22)
+
+`JOURNEY_PROVIDER=openai` のとき、下書き・確認 (主張の点検)・直しをすべて OpenAI の `gpt-6-luna` で行い、Gemini と MiniMax は使わない (仕上げの Gemini の手直しも省く)。下書きが失敗しても Gemini には切り替えず、失敗として返す。手元の試し (ペルソナ 2 人) で 1 回約 0.11 ドル。
+
+| 変数 | 既定値 | 用途・未設定時の挙動 |
+|------|--------|---------------------|
+| `JOURNEY_PROVIDER` | (なし) | `openai` で luna だけで作る。`claude` は比較の試し用 (Claude API)。未設定なら上の MiniMax + Gemini |
+| `OPENAI_API_KEY` | (なし) | `JOURNEY_PROVIDER=openai` のときの鍵。未設定なら作成は失敗を返す |
+| `JOURNEY_OPENAI_MODEL` | `gpt-6-luna` | 使うモデル |
+| `JOURNEY_OPENAI_EFFORT` | `medium` | 下書きの考える量。確認役は常に `high` |
+| `ANTHROPIC_API_KEY` / `JOURNEY_CLAUDE_MODEL` / `JOURNEY_CLAUDE_EFFORT` | (なし) / `claude-haiku-5-5` / `medium` | `JOURNEY_PROVIDER=claude` の試し用 |

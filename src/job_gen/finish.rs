@@ -181,8 +181,12 @@ pub async fn finish(
     }
     // ④ ペルソナ向けの書き直し
     let rewrite = rewrite_for_persona(mm, source, brief, slots, ng, extra).await;
-    // ⑤ Gemini の仕上げ
-    let polish = polish(source, slots, ng, extra).await;
+    // ⑤ Gemini の仕上げ (OpenAI のモデルで作るときは Gemini を使わない。混じりもほぼ出ない、12-21 手元)
+    let polish = if mm.is_openai() {
+        json!({"used": false, "reason": "openai"})
+    } else {
+        polish(source, slots, ng, extra).await
+    };
     // メリットは 1 行に 1 つ、行の頭に「・」をそろえる (「- 」や頭の無い行が混じることがある)。
     for s in slots.iter_mut().filter(|s| s.kind() == "merit") {
         s.text = s
@@ -323,7 +327,7 @@ pub async fn rewrite_for_persona(
             let why = check(&s.key, s.kind(), &t, s.max_len, source, ng, extra);
             if why.is_empty() {
                 passed.push((i, t));
-            } else if why.iter().all(|w| w.contains("日本語以外")) {
+            } else if !mm.is_openai() && why.iter().all(|w| w.contains("日本語以外")) {
                 // 日本語以外の混じりだけなら、Gemini でその部分だけ直して検査し直す (MiniMax は英単語などが混じりやすい)。
                 let mut tmp = vec![Slot {
                     text: t.clone(),

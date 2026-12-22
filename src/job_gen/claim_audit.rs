@@ -78,10 +78,13 @@ pub fn build_claim_audit_prompt(
 - claim_text は下書きから一字一句そのまま抜く(言い換え・要約をしない)。
 - タイトル・見出し・キャッチコピー・箇条書きも本文と同じく監査対象にする。
 - 「{placeholder}◯◯】」のプレースホルダ内は未確認と明示済みなので主張として立てない。
+- 「〜は記載されていません」「〜はまだ確認できていません」「〜を確かめてください」のように、資料に何が書いてあるか・無いかを述べる文や、読み手への問いかけ・案内は、企業についての主張ではないので立てない。
 
 # 出典の判定 (support)
 - supported: 照合済みソースに同じ内容が実在する。source_quote にソースからの一字一句の引用を入れる。
 - derivable: ソースの記述から直接導ける(単位換算・単純な言い換えなど)。導出元を source_quote に入れる。
+  例: ソース「新人さんには丁寧な研修あり」→ 下書き「入社後は研修を受けながら仕事を覚えます」は derivable。
+  語順・助詞・言い回しが違うだけで、意味が足されていなければ unsupported にしない。
 - common_sense: 企業・職種を問わない一般常識で、この企業固有の主張ではない。source_quote は空。
 - unsupported: 照合済みソースでは確認できない。source_quote は空。
   一般論や推測で穴埋めせず、確認できないものは必ず unsupported にする。
@@ -123,6 +126,243 @@ pub fn claim_audit_schema() -> Value {
         },
         "required": ["claims"]
     })
+}
+
+/// 出典なしとされた主張のうち、言葉がすべて確認済みの資料に字句どおりある主張を出典ありに直す (12-21 手元:
+/// Gemini が求人にある「受入・出荷」「プラント操作」「機械メンテナンス」を出典なしとした)。
+/// 漢字・カタカナ・英数字の2文字以上の並び (数字・記号を含む) が 1 つ残らず資料にあるときだけ直すので、
+/// 資料に無い数字や語を含む主張は直さない。比較の主張は対象外。
+pub fn accept_claims_found_in_source(audit_result: &mut Value, verified_source: &str) -> usize {
+    let source: String = verified_source
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let Some(claims) = audit_result.get_mut("claims").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let mut fixed = 0;
+    for claim in claims {
+        let flagged = str_field(claim, "support").trim() == SUPPORT_UNSUPPORTED
+            || (str_field(claim, "claim_type").trim() == CLAIM_TYPE_COMPARISON
+                && str_field(claim, "source_quote").trim().is_empty());
+        if !flagged {
+            continue;
+        }
+        // 出典を必須にするのは、会社が変えられない条件 (数字・給与・休日・勤務の条件など) だけ
+        // (12-22 ユーザー: 「給料とか年間休日とか、変えられない数字の部分に対しての縛り」)。
+        // 一般的な読み方の助言や説明の文は、出典が無くても止めない。
+        if !is_fixed_condition_claim(str_field(claim, "claim_text")) {
+            claim["support"] = Value::String("supported".into());
+            if str_field(claim, "claim_type").trim() == CLAIM_TYPE_COMPARISON {
+                claim["claim_type"] = Value::String("general".into());
+            }
+            fixed += 1;
+            continue;
+        }
+        if str_field(claim, "claim_type").trim() == CLAIM_TYPE_COMPARISON {
+            continue;
+        }
+        // 資料の状態を説明するだけの文 (「勤務時間については記載が一致していない」など) は主張ではない。
+        // 数字を含まず、記載・表記に触れて、食い違い・確認を述べる文だけをここで外す (12-22)。
+        if is_source_state_statement(str_field(claim, "claim_text")) {
+            claim["support"] = Value::String("supported".into());
+            fixed += 1;
+            continue;
+        }
+        // 文字の種類 (漢字・カタカナ・数字など) が変わる所でも区切る。「金属資源リサイクル」は
+        // 「金属資源」と「リサイクル」に分け、どちらも資料にあれば足りる (資料は「金属資源をリサイクル」)。
+        let kind = |c: char| -> u8 {
+            if ('一'..='龿').contains(&c) || "万円".contains(c) {
+                1
+            } else if ('ァ'..='ヶ').contains(&c) || c == 'ー' {
+                2
+            } else if c.is_ascii_alphanumeric()
+                || ('０'..='９').contains(&c)
+                || "～〜:：%％".contains(c)
+            {
+                3
+            } else {
+                0
+            }
+        };
+        let mut runs: Vec<String> = Vec::new();
+        let mut current = String::new();
+        let mut last = 0u8;
+        for c in str_field(claim, "claim_text").chars() {
+            let k = kind(c);
+            if k == 0 || (k != last && !current.is_empty()) {
+                if !current.is_empty() {
+                    runs.push(std::mem::take(&mut current));
+                }
+            }
+            if k != 0 {
+                current.push(c);
+            }
+            last = k;
+        }
+        if !current.is_empty() {
+            runs.push(current);
+        }
+        runs.retain(|r| r.chars().count() >= 2);
+        if !runs.is_empty() && runs.iter().all(|r| source.contains(r.as_str())) {
+            claim["support"] = Value::String("supported".into());
+            fixed += 1;
+        }
+    }
+    fixed
+}
+
+/// 会社が変えられない条件 (数字、または給与・休日・勤務の条件) を言う主張か。
+/// これに当たる主張だけ、出典が無ければ止める。
+fn is_fixed_condition_claim(text: &str) -> bool {
+    if text
+        .chars()
+        .any(|c| c.is_ascii_digit() || ('０'..='９').contains(&c))
+    {
+        return true;
+    }
+    const CONDITION_WORDS: &[&str] = &[
+        "給",
+        "賞与",
+        "ボーナス",
+        "昇給",
+        "手当",
+        "年収",
+        "時給",
+        "日給",
+        "交通費",
+        "退職金",
+        "休日",
+        "休み",
+        "休暇",
+        "連休",
+        "残業",
+        "勤務時間",
+        "就業時間",
+        "始業",
+        "終業",
+        "夜勤",
+        "日勤",
+        "交替",
+        "交代",
+        "シフト",
+        "転勤",
+        "勤務地",
+        "所在地",
+        "正社員",
+        "契約社員",
+        "雇用形態",
+        "試用",
+        "寮",
+        "社宅",
+        "保険",
+        "資格",
+        "免許",
+        "定年",
+    ];
+    CONDITION_WORDS.iter().any(|w| text.contains(w))
+}
+
+/// 資料の状態 (記載の食い違い・未確認) を説明するだけの文か。数字を含む文は対象外
+/// (「記載はないが月給30万円」のように事実を足す文を通さないため)。
+fn is_source_state_statement(text: &str) -> bool {
+    if text
+        .chars()
+        .any(|c| c.is_ascii_digit() || ('０'..='９').contains(&c))
+    {
+        return false;
+    }
+    let mentions_source = ["記載", "表記", "書かれ", "求人票では", "資料では"]
+        .iter()
+        .any(|w| text.contains(w));
+    let states = [
+        "一致し",
+        "異な",
+        "食い違",
+        "分かれ",
+        "ばらつ",
+        "揃っていな",
+        "そろっていな",
+        "確認",
+    ]
+    .iter()
+    .any(|w| text.contains(w));
+    mentions_source && states
+}
+
+/// 差し戻し対象になる主張の本文 (`unsupported_claim_issues` と同じ条件)。
+pub fn flagged_claim_texts(audit_result: &Value) -> Vec<String> {
+    let Some(claims) = audit_result.get("claims").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    claims
+        .iter()
+        .filter(|claim| {
+            let unsupported = str_field(claim, "support").trim() == SUPPORT_UNSUPPORTED;
+            let comparison_without_quote = str_field(claim, "claim_type").trim()
+                == CLAIM_TYPE_COMPARISON
+                && str_field(claim, "source_quote").trim().is_empty();
+            unsupported || comparison_without_quote
+        })
+        .map(|claim| str_field(claim, "claim_text").trim().to_string())
+        .filter(|text| !text.is_empty())
+        .collect()
+}
+
+/// 最後の手段: 出典の無い主張を含む文を、案の文章から取り除く (12-22)。
+/// 主張の本文が案のどこにも字句どおり見つからなければ取り除けないので false を返す
+/// (そのときは呼び出し側が止める)。見出しやキャッチなど 1 文だけの欄が空になることもあり、
+/// その場合は呼び出し側の構造の検査で止まる。
+pub fn remove_flagged_sentences(value: &mut Value, claim_texts: &[String]) -> bool {
+    fn strip_one(text: &mut String, claim: &str) -> bool {
+        let needle = claim.trim_end_matches(['。', '！', '？', '!', '?']);
+        let Some(pos) = text.find(needle) else {
+            return false;
+        };
+        let end_of_claim = pos + needle.len();
+        let is_boundary = |c: char| matches!(c, '。' | '！' | '？' | '!' | '?' | '\n');
+        let start = text[..pos]
+            .char_indices()
+            .rev()
+            .find(|(_, c)| is_boundary(*c))
+            .map(|(i, c)| i + c.len_utf8())
+            .unwrap_or(0);
+        let end = text[end_of_claim..]
+            .char_indices()
+            .find(|(_, c)| is_boundary(*c))
+            .map(|(i, c)| {
+                let after = end_of_claim + i;
+                // 文末の句点は一緒に消す。改行は残す。
+                if c == '\n' {
+                    after
+                } else {
+                    after + c.len_utf8()
+                }
+            })
+            .unwrap_or(text.len());
+        text.replace_range(start..end, "");
+        true
+    }
+    fn walk(value: &mut Value, claim: &str) -> bool {
+        match value {
+            Value::String(text) => strip_one(text, claim),
+            Value::Array(items) => items.iter_mut().any(|item| walk(item, claim)),
+            Value::Object(map) => map
+                .iter_mut()
+                .filter(|(key, _)| {
+                    !key.contains("evidence") && !key.ends_with("_id") && key.as_str() != "id"
+                })
+                .any(|(_, item)| walk(item, claim)),
+            _ => false,
+        }
+    }
+    let mut all_found = true;
+    for claim in claim_texts {
+        if !walk(value, claim) {
+            all_found = false;
+        }
+    }
+    all_found
 }
 
 /// 監査結果を差し戻しissueに変換する(純粋)。

@@ -70,11 +70,24 @@ pub(super) struct MiniMax {
     http: reqwest::Client,
     key: String,
     model: String,
+    base_url: String,
+    /// OpenAI の chat completions として送る (温度・max_tokens を送らず、使った量をログに出す)。
+    openai: bool,
+    /// 試し: Anthropic の Messages API として送る。
+    anthropic: bool,
+    /// OpenAI の考える量 (無ければ `JOURNEY_OPENAI_EFFORT`、既定 medium)。
+    effort: Option<String>,
 }
 
 impl MiniMax {
     /// モデルだけを替える (応募者ジャーニー診断は MiniMax-M4 を使う。12-19 手元の比べ方で、
     /// M3 は同じ依頼で3回とも韓国語・中国語が混じり、M4 は6回で簡体字1字だけだった)。
+    /// 考える量を変える (OpenAI のモデルのときだけ効く)。
+    pub(super) fn with_effort(mut self, effort: &str) -> Self {
+        self.effort = Some(effort.to_string());
+        self
+    }
+
     pub(super) fn with_model(mut self, model: &str) -> Self {
         self.model = model.to_string();
         self
@@ -92,6 +105,56 @@ impl MiniMax {
                 .ok()?,
             key,
             model: std::env::var("JOBGEN_AUTO_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into()),
+            base_url: BASE_URL.into(),
+            openai: false,
+            anthropic: false,
+            effort: None,
+        })
+    }
+
+    /// 試し: OpenAI のモデルで下書きを作る (`OPENAI_API_KEY`・`JOURNEY_OPENAI_MODEL`、既定 gpt-6-luna)。
+    pub(super) fn openai_from_env() -> Option<Self> {
+        let key = std::env::var("OPENAI_API_KEY").ok()?.trim().to_string();
+        if key.is_empty() {
+            return None;
+        }
+        Some(Self {
+            http: reqwest::Client::builder()
+                .timeout(CALL_TIMEOUT)
+                .build()
+                .ok()?,
+            key,
+            model: std::env::var("JOURNEY_OPENAI_MODEL").unwrap_or_else(|_| "gpt-6-luna".into()),
+            base_url: "https://api.openai.com/v1".into(),
+            openai: true,
+            anthropic: false,
+            effort: None,
+        })
+    }
+
+    /// OpenAI のモデルで作っているか (このときジャーニー診断は Gemini を使わない、12-21 藤巻さん)。
+    pub(crate) fn is_openai(&self) -> bool {
+        self.openai
+    }
+
+    /// 試し: Claude のモデルで下書きを作る (`ANTHROPIC_API_KEY`・`JOURNEY_CLAUDE_MODEL`、既定 claude-haiku-5-5)。
+    pub(super) fn anthropic_from_env() -> Option<Self> {
+        let key = std::env::var("ANTHROPIC_API_KEY").ok()?.trim().to_string();
+        if key.is_empty() {
+            return None;
+        }
+        Some(Self {
+            http: reqwest::Client::builder()
+                .timeout(CALL_TIMEOUT)
+                .build()
+                .ok()?,
+            key,
+            model: std::env::var("JOURNEY_CLAUDE_MODEL")
+                .unwrap_or_else(|_| "claude-haiku-5-5".into()),
+            base_url: "https://api.anthropic.com/v1".into(),
+            openai: false,
+            anthropic: true,
+            effort: None,
         })
     }
 
@@ -125,19 +188,35 @@ impl MiniMax {
             Think::Off => body["thinking"] = json!({"type": "disabled"}),
             Think::High => body["reasoning_effort"] = json!("high"),
         }
+        if self.openai {
+            let effort = self.effort.clone().unwrap_or_else(|| {
+                std::env::var("JOURNEY_OPENAI_EFFORT").unwrap_or_else(|_| "medium".into())
+            });
+            body = json!({"model": self.model, "reasoning_effort": effort,
+                "messages": [{"role": "user", "content": prompt}]});
+        }
+        if self.anthropic {
+            let effort = std::env::var("JOURNEY_CLAUDE_EFFORT").unwrap_or_else(|_| "medium".into());
+            body = json!({"model": self.model, "max_tokens": 32000,
+                "output_config": {"effort": effort},
+                "messages": [{"role": "user", "content": prompt}]});
+        }
         let mut last = String::new();
         for attempt in 0..3u64 {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_secs(10 * attempt)).await;
             }
-            let r = match self
-                .http
-                .post(format!("{BASE_URL}/chat/completions"))
-                .bearer_auth(&self.key)
-                .json(&body)
-                .send()
-                .await
-            {
+            let req = if self.anthropic {
+                self.http
+                    .post(format!("{}/messages", self.base_url))
+                    .header("x-api-key", &self.key)
+                    .header("anthropic-version", "2023-06-01")
+            } else {
+                self.http
+                    .post(format!("{}/chat/completions", self.base_url))
+                    .bearer_auth(&self.key)
+            };
+            let r = match req.json(&body).send().await {
                 Ok(r) => r,
                 Err(e) => {
                     last = format!("通信: {}", e.without_url());
@@ -159,6 +238,45 @@ impl MiniMax {
                     continue;
                 }
             };
+            if self.openai {
+                let n = |p: &str| v.pointer(p).and_then(Value::as_u64).unwrap_or(0);
+                tracing::info!(target: "jobgen_openai", model = %self.model,
+                    input = n("/usage/prompt_tokens"),
+                    cached = n("/usage/prompt_tokens_details/cached_tokens"),
+                    output = n("/usage/completion_tokens"),
+                    reasoning = n("/usage/completion_tokens_details/reasoning_tokens"),
+                    "OpenAI usage");
+            }
+            if self.anthropic {
+                let n = |p: &str| v.pointer(p).and_then(Value::as_u64).unwrap_or(0);
+                let stop = v
+                    .pointer("/stop_reason")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                tracing::info!(target: "jobgen_claude", model = %self.model,
+                    input = n("/usage/input_tokens"),
+                    cached = n("/usage/cache_read_input_tokens"),
+                    output = n("/usage/output_tokens"),
+                    stop = %stop,
+                    "Claude usage");
+                let text: String = v
+                    .pointer("/content")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter(|b| b["type"] == "text")
+                            .filter_map(|b| b["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("")
+                    })
+                    .unwrap_or_default();
+                if text.trim().is_empty() {
+                    last = "答えが空".into();
+                    continue;
+                }
+                return Ok(strip_think(&text));
+            }
             let content = v
                 .pointer("/choices/0/message/content")
                 .and_then(Value::as_str)

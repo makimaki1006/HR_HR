@@ -884,6 +884,12 @@ async fn journey_llm(prompt: &str, schema: &Value, temperature: f64) -> anyhow::
         return jobgen_llm(prompt, schema, temperature).await;
     };
     let mm = mm.with_model(&journey_minimax_model());
+    // 試し (12-21): JOURNEY_PROVIDER=openai なら下書きを OpenAI のモデルで作る。
+    let mm = match std::env::var("JOURNEY_PROVIDER").as_deref() {
+        Ok("openai") => super::auto::MiniMax::openai_from_env().unwrap_or(mm),
+        Ok("claude") => super::auto::MiniMax::anthropic_from_env().unwrap_or(mm),
+        _ => mm,
+    };
     // 検査の指摘を直す依頼は Gemini が直す (12-17 手元: MiniMax に直させると同じ指摘が残り続けた)。
     // Gemini が使えないときだけ MiniMax に直させる。
     if prompt.contains(QUALITY_REPAIR_MARK) {
@@ -905,6 +911,9 @@ async fn journey_llm(prompt: &str, schema: &Value, temperature: f64) -> anyhow::
         let (parsed, draft) = match super::auto::minimax_draft(&mm, &full, schema).await {
             Ok(result) => result,
             Err(minimax_error) => {
+                if journey_luna_only().is_some() {
+                    return Err(anyhow::anyhow!("luna が答えませんでした: {minimax_error}"));
+                }
                 tracing::warn!(target: "jobgen_journey", error = %minimax_error, "MiniMax が答えなかったので Gemini で作る");
                 return jobgen_llm(prompt, schema, temperature)
                     .await
@@ -913,7 +922,8 @@ async fn journey_llm(prompt: &str, schema: &Value, temperature: f64) -> anyhow::
         };
         let problem = match &parsed {
             None => Some("JSON として読めない".to_string()),
-            Some(value) => broken_prose(value, &full),
+            // 項目名 (headline・sections など) を説明に使うのは崩れではない (12-21 手元: luna が「headline に…」と書いて書き直しになった)。
+            Some(value) => broken_prose(value, &format!("{full}{schema}")),
         };
         match problem {
             None => return Ok(parsed.unwrap_or(Value::Null)),
@@ -948,6 +958,18 @@ async fn journey_llm(prompt: &str, schema: &Value, temperature: f64) -> anyhow::
 /// 2 回目と 4 回目を `JOURNEY_GEMINI_ALT_MODEL` (既定 gemini-3.5-flash) に切り替える
 /// (12-17 手元: 4 万字ほどの依頼で flash-lite だけ 503 が続いた)。
 async fn journey_review_llm(prompt: &str, schema: &Value) -> anyhow::Result<Value> {
+    // luna で作るときは、確認・直しも luna が行う (Gemini を使わない)。
+    if let Some(luna) = journey_luna_only() {
+        // 確認・直しは考える量を上げる (12-21 手元: medium だと求人にある言葉を出典なしとすることが多かった)。
+        let luna = luna.with_effort("high");
+        let full = format!("{prompt}{JOURNEY_MINIMAX_RULES}");
+        for _ in 0..2 {
+            if let Ok((Some(value), _)) = super::auto::minimax_draft(&luna, &full, schema).await {
+                return Ok(value);
+            }
+        }
+        return Err(anyhow::anyhow!("luna の確認が答えを返さなかった"));
+    }
     let main_model = gemini_model();
     let alt_model = std::env::var("JOURNEY_GEMINI_ALT_MODEL")
         .ok()
@@ -1003,6 +1025,25 @@ fn broken_prose(value: &Value, prompt: &str) -> Option<String> {
         Value::Object(map) => map.values().find_map(|item| broken_prose(item, prompt)),
         _ => None,
     }
+}
+
+/// luna (OpenAI のモデル) で作るときは、ジャーニー診断で Gemini を一切使わない (12-21 藤巻さん)。
+fn journey_luna_only() -> Option<super::auto::MiniMax> {
+    if std::env::var("JOURNEY_PROVIDER").as_deref() == Ok("openai") {
+        super::auto::MiniMax::openai_from_env()
+    } else {
+        None
+    }
+}
+
+/// 試し (12-21): 仕上げの一連も JOURNEY_PROVIDER=openai なら OpenAI のモデルで行う。
+fn journey_finish_minimax() -> Option<super::auto::MiniMax> {
+    let mm = crate::job_gen::finish::minimax()?;
+    Some(match std::env::var("JOURNEY_PROVIDER").as_deref() {
+        Ok("openai") => super::auto::MiniMax::openai_from_env().unwrap_or(mm),
+        Ok("claude") => super::auto::MiniMax::anthropic_from_env().unwrap_or(mm),
+        _ => mm,
+    })
 }
 
 /// 応募者ジャーニー診断で使う MiniMax のモデル (`JOURNEY_MODEL`、既定 MiniMax-M4)。
@@ -1310,7 +1351,7 @@ avoided_overlap には、競合と重なるため主軸にしなかった訴求�
         Ok(mut result) => {
             // 仕上げの一連 (12-17: 自動作成と同じ)。選んだ戦略とペルソナに向けて書き直す。
             let mut finish_info = Value::Null;
-            if let (Some(mm), Ok(ng)) = (crate::job_gen::finish::minimax(), load_ng_rules()) {
+            if let (Some(mm), Ok(ng)) = (journey_finish_minimax(), load_ng_rules()) {
                 let given = format!(
                     "選んだ戦略: {}\n打ち出しの要約: {}\n主な対象: {}",
                     strategy,
@@ -3169,6 +3210,15 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
     let material_facts = build_material_facts(&prepared);
     let company_terms =
         journey::company_name_terms(&value_text(&prepared.case_profile, "company_name"));
+    // 使ってはいけない文言 (社内の NG ワード表。性別・年齢・居住地・心身など法令に関わるもの) を
+    // 求人票案の検査に入れる (12-22)。読めなければ検査を止めずに警告だけ出す。
+    let ng_rules = match load_ng_rules() {
+        Ok(rules) => Some(rules),
+        Err(error) => {
+            tracing::warn!(target: "jobgen_journey", %error, "NG word rules unavailable");
+            None
+        }
+    };
     let validate_with_coverage = |value: &Value| -> Vec<String> {
         let mut issues = journey::validate_posting_draft(
             value,
@@ -3187,6 +3237,14 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
             &company_terms,
             &posting_full_text(value),
         ));
+        if let Some(rules) = &ng_rules {
+            for v in rules.detect(&posting_full_text(value)) {
+                issues.push(format!(
+                    "求人票に使ってはいけない文言「{}」（{}）があります。言い換えるか削除してください。",
+                    v.matched, v.reason
+                ));
+            }
+        }
         issues
     };
     let mut quality_issues = validate_with_coverage(&result);
@@ -3201,7 +3259,7 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
         );
         let repair_prompt =
             journey::build_detail_repair_prompt(&base_prompt, &result, &quality_issues);
-        result = match journey_llm(&repair_prompt, &schema, 0.1).await {
+        let mut repaired = match journey_llm(&repair_prompt, &schema, 0.1).await {
             Ok(value) => value,
             Err(error) => {
                 quality_issues.push(format!("自動補修APIに失敗しました: {error}"));
@@ -3209,9 +3267,16 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
             }
         };
         llm_calls += 1;
-        journey::normalize_evidence_aliases(&mut result);
-        journey::ensure_interview_placeholder(&mut result);
-        quality_issues = validate_with_coverage(&result);
+        journey::normalize_evidence_aliases(&mut repaired);
+        journey::ensure_interview_placeholder(&mut repaired);
+        let repaired_issues = validate_with_coverage(&repaired);
+        // 直した結果が元より悪ければ (指摘が増えた)、直す前の案を残す (12-22)。
+        if repaired_issues.len() <= quality_issues.len() {
+            result = repaired;
+            quality_issues = repaired_issues;
+        } else {
+            tracing::warn!(target: "jobgen_journey", before = quality_issues.len(), after = repaired_issues.len(), "repair made posting worse; kept previous draft");
+        }
     }
     if !quality_issues.is_empty() {
         return Json(json!({
@@ -3251,7 +3316,7 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
     // この案はすでにペルソナごとの対策で書かれているので、ペルソナ向けの書き直しはしない。
     // 仕上げた結果が品質の関門を通らなければ、仕上げる前の案に戻す。
     let mut finish_info = Value::Null;
-    if let (Some(mm), Ok(ng)) = (crate::job_gen::finish::minimax(), load_ng_rules()) {
+    if let (Some(mm), Ok(ng)) = (journey_finish_minimax(), load_ng_rules()) {
         let mut fields = vec![
             ("/headline".to_string(), "見出し".to_string(), None, false),
             (
@@ -3403,7 +3468,7 @@ async fn run_claim_audit_and_repair(
         let draft_text = collect_text(result);
         // 主張の点検は確認の役なので Gemini が行う (12-19 手元: MiniMax に点検させると、求人票に
         // ある「週休2日(土日休み)」を出典なしとした)。混雑のときは待ってやり直す。
-        let audit = match journey_review_llm(
+        let mut audit = match journey_review_llm(
             &claim_audit::build_claim_audit_prompt(draft_label, &draft_text, verified_source),
             &claim_audit::claim_audit_schema(),
         )
@@ -3417,11 +3482,28 @@ async fn run_claim_audit_and_repair(
             }
         };
         *llm_calls += 1;
+        let accepted = claim_audit::accept_claims_found_in_source(&mut audit, verified_source);
+        if accepted > 0 {
+            tracing::info!(target: "jobgen_journey", accepted, "claim audit: 資料に字句どおりある主張を出典ありに直した");
+        }
         let claim_issues = claim_audit::unsupported_claim_issues(&audit, draft_label);
         if claim_issues.is_empty() {
             return (Vec::new(), audit_skipped);
         }
         if attempt == 1 {
+            // 直しても出典の無い主張が残った。最後の手段として、その主張を含む文を取り除き、
+            // 構造の検査を通れば合格にする (12-22。止めずに作り切るため)。
+            let flagged = claim_audit::flagged_claim_texts(&audit);
+            let mut trimmed = result.clone();
+            if !flagged.is_empty() && claim_audit::remove_flagged_sentences(&mut trimmed, &flagged)
+            {
+                let structural = revalidate(&trimmed);
+                if structural.is_empty() {
+                    tracing::warn!(target: "jobgen_journey", removed = ?flagged, "claim audit: 出典の無い主張を含む文を取り除いた");
+                    *result = trimmed;
+                    return (Vec::new(), audit_skipped);
+                }
+            }
             return (claim_issues, audit_skipped);
         }
         tracing::warn!(
@@ -3433,12 +3515,32 @@ async fn run_claim_audit_and_repair(
         match journey_llm(&repair_prompt, schema, 0.1).await {
             Ok(mut value) => {
                 journey::normalize_evidence_aliases(&mut value);
+                journey::ensure_interview_placeholder(&mut value);
                 *llm_calls += 1;
-                let structural = revalidate(&value);
+                let mut structural = revalidate(&value);
+                if !structural.is_empty() {
+                    // 主張の直しで構造が崩れた (節が減ったなど)。直す前の案に、主張の指摘と
+                    // 崩れた点を合わせてもう一度だけ直させる (12-22)。
+                    let mut combined = claim_issues.clone();
+                    combined.extend(structural.iter().cloned());
+                    let retry_prompt =
+                        journey::build_detail_repair_prompt(base_prompt, result, &combined);
+                    if let Ok(mut retried) = journey_llm(&retry_prompt, schema, 0.1).await {
+                        journey::normalize_evidence_aliases(&mut retried);
+                        journey::ensure_interview_placeholder(&mut retried);
+                        *llm_calls += 1;
+                        structural = revalidate(&retried);
+                        if structural.is_empty() {
+                            value = retried;
+                        }
+                    }
+                }
                 if structural.is_empty() {
                     *result = value;
                 } else {
-                    return (structural, audit_skipped);
+                    // 直しても構造が戻らなければ、直す前の案のまま主張の指摘を返す。
+                    tracing::warn!(target: "jobgen_journey", issues = ?structural, "claim repair broke structure; kept previous draft");
+                    return (claim_issues, audit_skipped);
                 }
             }
             Err(error) => {

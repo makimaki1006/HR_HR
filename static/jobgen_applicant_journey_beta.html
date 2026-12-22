@@ -1478,18 +1478,29 @@
     }
     button.disabled=true;
     try{
-      for(let index=0;index<pending.length;index++){
-        const persona=pending[index];
-        $("#keywordStatus").innerHTML=`<div class="loading">${formatNumber(index+1)} / ${formatNumber(pending.length)}：${esc(persona.label)}の検索需要を反映し、8段階ジャーニーを生成・検査しています。最大2回自動補修します…</div>`;
-        const response=await postJSON("/api/jobgen/journey-persona-detail",{
-          case_id:S.data.case_id,
-          persona_id:persona.id
-        });
-        if(!response.quality_gate?.passed){
-          throw new Error(`${persona.label}の生成を停止しました：${issueSummary(response.quality_gate?.issues)}`);
+      // 選んだペルソナは同時に作る (12-21: 1人ずつだと人数分だけ待ち時間が延びた)。
+      let done=0;
+      const showProgress=()=>{$("#keywordStatus").innerHTML=`<div class="loading">${formatNumber(pending.length)}人分の8段階ジャーニーを同時に生成・検査しています（${formatNumber(done)} / ${formatNumber(pending.length)} 完了）。最大2回自動補修します…</div>`};
+      showProgress();
+      const failures=[];
+      await Promise.all(pending.map(async persona=>{
+        try{
+          const response=await postJSON("/api/jobgen/journey-persona-detail",{
+            case_id:S.data.case_id,
+            persona_id:persona.id
+          });
+          if(!response.quality_gate?.passed){
+            failures.push(`${persona.label}の生成を停止しました：${issueSummary(response.quality_gate?.issues)}`);
+            return;
+          }
+          S.details.set(persona.id,response.result);
+        }catch(error){
+          failures.push(`${persona.label}：${error.message||error}`);
+        }finally{
+          done++;showProgress();
         }
-        S.details.set(persona.id,response.result);
-      }
+      }));
+      if(failures.length)throw new Error(failures.join(" / "));
       $("#keywordStatus").innerHTML='<div class="oknote">選択した全ペルソナが8段階・根拠番号・対策数の品質ゲートを通過しました。</div>';
       $("#detailStatus").innerHTML=S.measured
         ?`<div class="oknote">${formatNumber(personas.length)}ペルソナの診断が完了しました。検索実測値を反映済みです。</div>`
