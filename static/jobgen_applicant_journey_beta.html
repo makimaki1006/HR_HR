@@ -1191,7 +1191,7 @@
     const facts=verifiedFacts();
     const badge=key=>{const f=(S.data?.facts||{})[key];return f&&f.status==="verified"&&f.value?`<span class="badge ok">${esc(f.value.length>28?f.value.slice(0,28)+"…":f.value)}</span>`:""};
     const req=facts.map(([k,f])=>`<tr><th>${esc(FACT_LABELS[k]||k)}</th><td>${esc(f.value)}</td></tr>`).join("")
-      +(draft._required_terms||[]).map(t=>`<tr><th>${esc(t.label)}</th><td>${t.value?esc(t.value):'<span class="badge warn">元の求人に記載なし（取材で確認）</span>'}</td></tr>`).join("");
+      +(draft._required_terms||[]).filter(t=>!t.value||!facts.some(([,f])=>String(f.value).replace(/\s/g,"").includes(String(t.value).replace(/\s/g,"")))).map(t=>`<tr><th>${esc(t.label)}</th><td>${t.value?esc(t.value):'<span class="badge warn">元の求人に記載なし（取材で確認）</span>'}</td></tr>`).join("");
     const review=draft._criteria_review;
     const findings=(review&&review.findings)||[];
     const reviewHtml=!review?"":review.status!=="ok"
