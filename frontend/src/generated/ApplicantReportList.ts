@@ -7,9 +7,13 @@ export type ApplicantReportList = { status: 'ready' | 'preparing' | 'failed', da
  */
 facts_built_at: string | null, 
 /**
- * メールの記録の時点。読めていなければ null。
+ * メールの記録がある最後の日。この日の途中までしか無いことがある。読めていなければ null。
  */
-mail_as_of: string | null, refresh_failed: boolean, 
+mail_until: string | null, 
+/**
+ * 終わった契約だけに付いていて、一覧に出していない直近の応募の数。
+ */
+ended_applications: number, refresh_failed: boolean, 
 /**
  * 確認画面の URL が設定されているか。
  */

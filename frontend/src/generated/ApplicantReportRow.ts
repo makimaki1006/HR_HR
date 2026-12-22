@@ -7,18 +7,26 @@ export type ApplicantReportRow = { deal_id: string, deal_name: string | null, co
  */
 applications: number, latest_application: string, 
 /**
- * after = 最後の応募の翌日以降に記録あり / same_day = 同じ日に記録あり（前後は分からない）
- * / unknown = 記録が見つからない / unavailable = メールの記録を見られない
+ * 応募の日と、メールの記録の時点（`mail_until`）を比べた結果。`report_state` を参照。
  */
-report: 'after' | 'same_day' | 'unknown' | 'unavailable', 
+report: 'after' | 'same_day' | 'unknown' | 'not_yet' | 'unavailable', 
+/**
+ * メールの記録で確かめられる最後の応募の日（`mail_until` より前）。無ければ null。
+ */
+checked_application: string | null, 
 /**
  * 見つかった最後の記録（最後の応募より前のものも含む）。
  */
 last_mail: ApplicantReportMail | null, 
 /**
- * 応募者管理シート。取引に入っていない・Web の URL でないときは null。
+ * 応募者管理シート。出せないときは null（理由は `sheet_problem`）。
  */
 sheet_url: string | null, 
+/**
+ * missing = 取引に URL が無い / not_web = URL の形でない
+ * / other_company = 同じ会社と確かめられない取引のシートしか無い
+ */
+sheet_problem: 'missing' | 'not_web' | 'other_company' | null, 
 /**
  * 前の契約の取引に入っていたシートのとき true。
  */

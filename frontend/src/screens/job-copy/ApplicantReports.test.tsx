@@ -15,6 +15,8 @@ it('記録が無い案件は「不明」と出し、送信済み・未送信と�
   expect(within(row).getByText('3件')).toBeTruthy();
   expect(within(row).getByRole('link', { name: '合成商事 採用支援の報告メールの確認画面を開く（新しいタブ）' }).getAttribute('href')).toBe('https://example.test/confirm?sheet=1');
   expect(within(screen.getByRole('row', { name: /合成工業 採用支援/ })).queryAllByRole('link')).toHaveLength(0);
+  expect(screen.getByText('同じ会社と確かめられない取引のシートしか無いため、リンクを出していません')).toBeTruthy();
+  expect(screen.getByText(/終わった契約だけに付く応募が 2件/u)).toBeTruthy();
   expect(document.body.textContent).not.toMatch(/送信済み|未送信/u);
 });
 it('確認画面の設定が無いときは、シートのメニューからの開き方を出す', async () => {
@@ -24,14 +26,17 @@ it('確認画面の設定が無いときは、シートのメニューからの�
   expect(await screen.findByText(/「機能」→「機能1」/u)).toBeTruthy();
   expect(screen.queryByText('報告メールの確認画面を開く')).toBeNull();
 });
-it('サマリーの行は件数を出し、集計できていない間は 0 件と出さない', async () => {
+it('サマリーの行は、見つからない・同じ日・まだ確かめられない・見られないを分けて数え、失敗を隠さない', async () => {
   window.history.replaceState(null, '', '/app/job-copy?owner=all');
   respond(demoApplicantReports);
   const { unmount } = render(<ApplicantReportLine />);
-  expect(await screen.findByText('直近7日に応募があった案件 4件（うち報告メールの記録が見つからない 2件）')).toBeTruthy();
+  expect(await screen.findByText('直近7日に応募があった案件 4件（報告メールの記録が見つからない 1件・応募と同じ日の記録で前後が分からない 1件・まだ確かめられない 1件）')).toBeTruthy();
   unmount();
+  respond({ ...demoApplicantReports, mail_until: null, rows: demoApplicantReports.rows.map(r => ({ ...r, report: 'unavailable' })) });
+  const second = render(<ApplicantReportLine />);
+  expect(await screen.findByText('直近7日に応募があった案件 4件（メールの記録を見られない 4件）')).toBeTruthy();
+  second.unmount();
   respond({ ...demoApplicantReports, status: 'failed', rows: [] });
-  const { container } = render(<ApplicantReportLine />);
-  await new Promise(resolve => setTimeout(resolve, 20));
-  expect(container.textContent).toBe('');
+  render(<ApplicantReportLine />);
+  expect(await screen.findByText('直近の応募と報告の記録を読み込めませんでした。')).toBeTruthy();
 });
