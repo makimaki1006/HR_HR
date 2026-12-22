@@ -226,7 +226,7 @@ async fn production_read_probe() {
     let changed = changed.unwrap();
     let report = resolve(&service, &changed).await.unwrap();
     let usage = service.hs.gateway().snapshot();
-    eprintln!("recent_changes_probe day={today} candidates={} search_calls={} history_calls={} changed_listings={} delivery_listings={} network_calls={} network_search_calls={} rate_limited={}",stats.candidates,stats.search_calls,stats.history_calls,changed.len(),report.count,usage.total_calls,usage.search_calls,usage.rate_limited);
+    eprintln!("recent_changes_probe day={today} candidates={} search_calls={} history_calls={} changed_listings={} delivery_listings={} network_calls={} network_search_calls={} rate_limited={}",stats.candidates,stats.search_calls,stats.history_calls,changed.fields.len(),report.count,usage.total_calls,usage.search_calls,usage.rate_limited);
 }
 
 #[tokio::test]
@@ -438,6 +438,7 @@ async fn history_batches_are_at_most_twenty_five_and_partial_results_fail() {
     assert!(histories(&service, &ids, start, end, &mut stats)
         .await
         .unwrap()
+        .fields
         .is_empty());
     sizes.lock().unwrap().sort_unstable();
     let mut expected = vec![25; 8];
@@ -466,7 +467,9 @@ async fn restored_previous_day_is_visible_until_refresh_succeeds_then_survives_r
         "fields":["本文","給与","求人名"],"last_changed_at":now.to_rfc3339()
     }]}))
     .unwrap();
-    let expected = serde_json::to_value(&old_report).unwrap();
+    // 状態の履歴は画面へは返さない（掲載の動きに直して `moves` で返す）。
+    let mut expected = serde_json::to_value(&old_report).unwrap();
+    expected.as_object_mut().unwrap().remove("statuses");
     report_snapshot::persist(
         Some(audit.clone()),
         report_snapshot::Kind::Recent,
@@ -527,6 +530,23 @@ fn measure_synthetic_recent_report_41000() {
     let report = SavedReport {
         day: owner_todo::today(now),
         report: Report {
+            statuses: Some(
+                (0..5_000)
+                    .map(|i| StatusLog {
+                        id: (i + 100000).to_string(),
+                        deals: vec![ChangedDeal {
+                            id: (i % 500 + 800000).to_string(),
+                            name: Some(format!("合成案件{}", i % 500)),
+                            company: Some(format!("合成事業所{}", i % 500)),
+                        }],
+                        before: None,
+                        steps: vec![StatusStep {
+                            at: now - chrono::Duration::seconds(i),
+                            value: "公開終了".into(),
+                        }],
+                    })
+                    .collect(),
+            ),
             count: 41_000,
             listings: (0..41_000)
                 .map(|i| ChangedListing {
@@ -547,5 +567,45 @@ fn measure_synthetic_recent_report_41000() {
     };
     let (json, gzip, parts, base64) = report_snapshot::sizes(&report);
     eprintln!("synthetic_recent count=41000 json={json} gzip={gzip} parts={parts} base64={base64}");
-    assert!(gzip < 750_000);
+    // 全求人が 7 日で変わり、5,000 件の状態も動いた極端な場合でも 2 分割に収まる。
+    assert!(parts <= 2);
+}
+
+#[test]
+fn status_steps_keep_the_state_before_the_window_and_ignore_rewrites() {
+    let (start, end) = bounds(date("2026-10-16"));
+    let read = |entries: &[(&str, &str)]| {
+        status_steps(&history(STATUS, entries), start, end).map(|(before, steps)| {
+            (
+                before.map(|s| s.value),
+                steps.into_iter().map(|s| s.value).collect::<Vec<_>>(),
+            )
+        })
+    };
+    assert_eq!(
+        read(&[
+            ("2026-10-01T00:00:00Z", "公開中"),
+            ("2026-10-11T00:00:00Z", "公開中"),
+            ("2026-10-12T00:00:00Z", "公開終了"),
+            ("2026-10-13T00:00:00Z", "公開中"),
+        ]),
+        Some((
+            Some("公開中".into()),
+            vec!["公開終了".into(), "公開中".into()]
+        ))
+    );
+    assert_eq!(
+        read(&[("2026-10-12T00:00:00Z", "公開中")]),
+        Some((None, vec!["公開中".into()]))
+    );
+    assert_eq!(read(&[("2026-10-01T00:00:00Z", "公開中")]), None);
+    // 状態の変化は「直近7日に変更」（本文・給与・求人名）には数えない。
+    let data = history(
+        STATUS,
+        &[
+            ("2026-10-01T00:00:00Z", "公開中"),
+            ("2026-10-12T00:00:00Z", "公開終了"),
+        ],
+    );
+    assert!(detect(&data, start, end).is_empty());
 }
