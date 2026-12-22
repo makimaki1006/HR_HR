@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::job_gen::{
-    coverage_gate, fact_extract, hrhacker, inputs, journey, knowledge, ng_words, strategy,
-    types as job_types,
+    coverage_gate, fact_extract, hrhacker, inputs, journey, knowledge, ng_words, posting_rules,
+    strategy, types as job_types,
 };
 use crate::media_engine::config::{gemini_api_key, gemini_model};
 use crate::media_engine::gemini;
@@ -3158,6 +3158,12 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
         .filter(|bundle| !bundle.sections.is_empty())
         .map(|bundle| knowledge::bundle_to_text(&bundle))
         .unwrap_or_default();
+    // レビュー基準 (12-22) の必須記載事項: 元の求人から決まった形で抜き出す (変えられない条件を LLM に作らせない)
+    let required_terms = posting_rules::extract_required_terms(&prepared.client_job_source);
+    let work_address = required_terms
+        .iter()
+        .find(|t| t.label == "勤務地（住所）")
+        .and_then(|t| t.value.clone());
     let base_prompt = journey::build_posting_draft_prompt(
         &prepared.case_profile,
         &Value::Array(personas_with_details),
@@ -3170,7 +3176,8 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
         &popular_analysis,
         &prepared.keyword_suggestions,
         &prepared.allowed_evidence_refs,
-    ) + &journey::competitor_text_prompt_block(&prepared.competitor_texts);
+    ) + &journey::competitor_text_prompt_block(&prepared.competitor_texts)
+        + &posting_rules::required_terms_prompt_block(&required_terms);
     let schema = journey::posting_draft_schema_with_evidence_refs(
         &prepared.allowed_evidence_refs,
         &requested_ids,
@@ -3237,6 +3244,15 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
             &company_terms,
             &posting_full_text(value),
         ));
+        let full_text = posting_full_text(value);
+        issues.extend(posting_rules::headline_issues(
+            value.get("headline").and_then(Value::as_str).unwrap_or(""),
+        ));
+        issues.extend(posting_rules::banned_expression_issues(&full_text));
+        issues.extend(posting_rules::location_issues(
+            &full_text,
+            work_address.as_deref(),
+        ));
         if let Some(rules) = &ng_rules {
             for v in rules.detect(&posting_full_text(value)) {
                 issues.push(format!(
@@ -3301,7 +3317,7 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
         |value| validate_with_coverage(value),
     )
     .await;
-    let llm_calls = llm_calls_i64;
+    let mut llm_calls = llm_calls_i64;
     if !claim_issues.is_empty() {
         return Json(json!({
             "status":"ok",
@@ -3369,6 +3385,31 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
             finish_info["reverted"] = json!(true);
         }
     }
+    // 元の求人に記載の無い必須事項は取材で確かめる項目へ (12-22)
+    posting_rules::add_missing_terms_to_interview(&mut result, &required_terms);
+    // レビュー基準での確認 (12-22)。合否はユーザーが決めるので、指摘を並べるだけ。
+    let criteria_review = {
+        let mut text = format!(
+            "職種名 (headline): {}\n",
+            result.get("headline").and_then(Value::as_str).unwrap_or("")
+        );
+        text.push_str(&posting_full_text(&result));
+        llm_calls += 1;
+        match journey_review_llm(
+            &posting_rules::review_prompt(&text, &required_terms),
+            &posting_rules::review_schema(),
+        )
+        .await
+        {
+            Ok(value) => {
+                json!({"status":"ok","findings":value.get("findings").cloned().unwrap_or(json!([]))})
+            }
+            Err(error) => {
+                tracing::warn!(target: "jobgen_journey", %error, "criteria review failed");
+                json!({"status":"error","findings":[]})
+            }
+        }
+    };
     // A7: 顧客提示用レポートの材料としてゲート通過済みドラフトをケースに保存する
     {
         let mut store = journey_case_store().lock().await;
@@ -3382,7 +3423,10 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
         "quality_gate":{"passed":true,"issues":[]},
         "claim_audit_skipped":audit_skipped,
         "result":result,
-        "review_required":false,
+        "review_required":true,
+        "approval":"pending",
+        "required_terms":posting_rules::required_terms_json(&required_terms),
+        "criteria_review":criteria_review,
         "llm_calls":llm_calls,
         "finish":finish_info
     }))

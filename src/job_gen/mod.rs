@@ -38,6 +38,7 @@ pub mod journey;
 pub mod knowledge;
 pub mod mtg_digest;
 pub mod ng_words;
+pub mod posting_rules;
 pub mod publication;
 pub mod review_roles;
 pub mod rikurozi;

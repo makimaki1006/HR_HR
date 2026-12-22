@@ -1155,9 +1155,9 @@
         status.innerHTML=`<div class="error">求人票案の品質検査を通過できませんでした：${esc(issueSummary(response.quality_gate?.issues))}</div>`;
         return;
       }
-      S.postingDrafts.set(personaId,response.result);
+      S.postingDrafts.set(personaId,Object.assign({},response.result,{_required_terms:response.required_terms||[],_criteria_review:response.criteria_review||null}));
       S.postingActive=personaId;
-      status.innerHTML='<div class="oknote">求人票案を生成しました。各ブロックにカーソルを載せると、反映した対策が表示されます。</div>';
+      status.innerHTML='<div class="oknote">求人票案を作成しました。自動の検査は通過しています。合否はまだ決まっていません（審査待ち）。下の「レビュー基準での指摘」と「必須記載事項」を確かめてください。</div>';
       renderPostingDraft();
     }catch(error){
       status.innerHTML=`<div class="error">${esc(error.message)}</div>`;
@@ -1190,23 +1190,30 @@
       ${photos[i+1]?`<div class="nphoto">📷 写真案：${esc(photos[i+1])}</div>`:""}`).join("");
     const facts=verifiedFacts();
     const badge=key=>{const f=(S.data?.facts||{})[key];return f&&f.status==="verified"&&f.value?`<span class="badge ok">${esc(f.value.length>28?f.value.slice(0,28)+"…":f.value)}</span>`:""};
-    const req=facts.map(([k,f])=>`<tr><th>${esc(FACT_LABELS[k]||k)}</th><td>${esc(f.value)}</td></tr>`).join("");
+    const req=facts.map(([k,f])=>`<tr><th>${esc(FACT_LABELS[k]||k)}</th><td>${esc(f.value)}</td></tr>`).join("")
+      +(draft._required_terms||[]).map(t=>`<tr><th>${esc(t.label)}</th><td>${t.value?esc(t.value):'<span class="badge warn">元の求人に記載なし（取材で確認）</span>'}</td></tr>`).join("");
+    const review=draft._criteria_review;
+    const findings=(review&&review.findings)||[];
+    const reviewHtml=!review?"":review.status!=="ok"
+      ?'<div class="noteinterview"><b>レビュー基準での指摘</b><p class="hint">確認役が答えを返しませんでした。手で確かめてください。</p></div>'
+      :`<div class="noteinterview"><b>レビュー基準での指摘（${formatNumber(findings.length)}件）</b>${findings.length?`<div class="tblwrap"><table><tr><th>該当箇所</th><th>指摘事項</th><th>リスク</th><th>修正案</th></tr>${findings.map(f=>`<tr><td>${esc(f.location)}</td><td>${esc(f.issue)}</td><td>${esc(f.risk)}</td><td>${esc(f.fix)}</td></tr>`).join("")}</table></div>`:'<p class="hint">指摘はありませんでした。合否は審査で決めてください。</p>'}</div>`;
     const applied=(draft.applied_countermeasures||[]).map(a=>`<li><b>${esc(personaLabel(a.persona_id))}・${esc(a.stage)}</b>：${esc(a.countermeasure_summary)} → <i>${esc(a.where_in_posting)}</i></li>`).join("");
     container.innerHTML=`
-      <div class="notemeta"><span class="badge neutral">対象：${esc(personaLabel(S.postingActive))}</span><button class="btn2" id="postingCopyBtn">Markdownをコピー</button></div>
+      <div class="notemeta"><span class="badge neutral">対象：${esc(personaLabel(S.postingActive))}</span><span class="badge warn">審査待ち</span><button class="btn2" id="postingCopyBtn">Markdownをコピー</button></div>
       <p class="hint" style="max-width:680px;margin:6px auto 0">※この求人票案はあくまでイメージです。</p>
       <article class="notecard">
         ${photos.length?`<div class="neyecatch">📷 ${esc(photos[0])}</div>`:""}
         <h3 class="ntitle">${esc(catches[0]?.text||"")}</h3>
         ${catches.length>1?`<p class="nalt">別案：${catches.slice(1).map(c=>esc(c.text)).join("／")}</p>`:""}
-        <p class="nlead"><b>${esc(draft.headline||"")}</b></p>
+        <p class="nlead"><span class="hint">職種名：</span><b>${esc(draft.headline||"")}</b></p>
         <div class="ntags">${badge("salary")}${badge("work_location")}${badge("employment_type")}${badge("holidays")}</div>
         <div class="nsec psec" data-pjd="1"><h4>仕事内容</h4><div class="nbody">${noteBodyHtml(draft.job_description_markdown)}</div></div>
         ${sections}
-        <h4>募集要項（求人票と照合済みの事実のみ）</h4>
+        <h4>募集要項（求人票と照合済みの事実と、元の求人から抜き出した必須記載事項）</h4>
         <div class="tblwrap"><table>${req||'<tr><td>照合済みの事実がありません</td></tr>'}</table></div>
         <div class="ncta" style="text-align:center">応募する（イメージ）</div>
       </article>
+      ${reviewHtml}
       <div class="notemeta"><span style="font-weight:700">SEOキーワード（実測クエリ）:</span>${(draft.seo_keywords||[]).map(k=>`<span class="badge neutral">${esc(k)}${volumeNote(k)}</span>`).join("")}</div>
       <details class="noteinterview" open><summary><b>反映した診断対策（${formatNumber((draft.applied_countermeasures||[]).length)}件）</b></summary><ul class="clean">${applied}</ul></details>
       ${(draft.interview_items||[]).length?`<div class="noteinterview"><b>公開前の取材で埋める項目</b><ul class="clean">${(draft.interview_items||[]).map(i=>`<li>${esc(i)}</li>`).join("")}</ul></div>`:""}
