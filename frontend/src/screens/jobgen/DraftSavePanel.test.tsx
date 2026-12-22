@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, expect, it, vi } from 'vitest';
 import { ConsultingTesterContext } from '../../shell/consultingTester';
 import { DraftSavePanel } from './DraftSavePanel';
-import { JobgenView } from './JobgenScreen';
+import { JobgenScreen, JobgenView } from './JobgenScreen';
 import { draftFixture, versionsFixture } from '../job-copy/draftFixtures.test-helper';
 import fixtures from '../../generated/jobgen/fixtures.json';
 import { initialState, type PipelineState } from './state';
@@ -104,7 +104,7 @@ it('案件から開いたときだけ、案件に残らない作り方を畳む'
   } finally { window.history.replaceState(null, '', '/'); }
 });
 it('テスターでない人が案件つきの URL を開いても、案件なしの画面と同じ。テスターと分かったら案件の欄になる', async () => {
-  const fetchMock = vi.fn((url: string) => Promise.resolve(new Response(JSON.stringify(url.includes('/auto/runs') ? { status: 'ok', runs: [] } : {}), { status: 200 })));
+  const fetchMock = vi.fn((url: string) => Promise.resolve(new Response(JSON.stringify(url.includes('/auto/runs') ? { status: 'ok', runs: [] } : { deal: { name: '合成の案件' } }), { status: 200 })));
   vi.stubGlobal('fetch', fetchMock);
   const store = createStore(initialState());
   const ctl = createPipelineController({ store, post: vi.fn() as PostFn });
@@ -125,5 +125,23 @@ it('テスターでない人が案件つきの URL を開いても、案件な�
     rerender(page(true));
     expect(await screen.findByRole('group', { name: '案件' })).toBeTruthy();
     await waitFor(() => { expect(urls()).toContain('/api/jobgen/auto/runs?deal=901'); });
+  } finally { window.history.replaceState(null, '', '/'); }
+});
+
+it.each([true, false])('画面全体: 案件つきのときだけテスターかを読み (%s)、案件なしでは読まない', async tester => {
+  const fetchMock = vi.fn((url: string) => Promise.resolve(new Response(JSON.stringify(url.includes('/api/nav') ? { consulting_tester: tester } : { status: 'ok', runs: [], deal: { name: '合成の案件' } }), { status: 200, headers: { 'content-type': 'application/json' } })));
+  vi.stubGlobal('fetch', fetchMock);
+  const urls = () => fetchMock.mock.calls.map(([url]) => url);
+  try {
+    window.history.replaceState(null, '', '/app/jobgen?deal=901');
+    render(<JobgenScreen />);
+    await waitFor(() => { expect(urls()).toContain('/api/nav'); expect(urls().some(u => u.startsWith('/api/jobgen/auto/runs'))).toBe(true); });
+    if (tester) expect(await screen.findByRole('group', { name: '案件' })).toBeTruthy();
+    else expect(screen.queryByRole('group', { name: '案件' })).toBeNull();
+    cleanup();
+    fetchMock.mockClear();
+    window.history.replaceState(null, '', '/app/jobgen');
+    render(<JobgenScreen />);
+    await waitFor(() => { expect(urls()).toEqual(['/api/jobgen/auto/runs']); });
   } finally { window.history.replaceState(null, '', '/'); }
 });

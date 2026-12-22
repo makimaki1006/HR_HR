@@ -3,7 +3,8 @@
 // (旧新比較の Playwright と、外部の自動操作が同じセレクタで動くように)。
 import { type ChangeEvent, type ReactNode, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import type { NormalizeRequest } from '../../generated/NormalizeRequest';
-import { useConsultingTester } from '../../shell/consultingTester';
+import { ConsultingTesterContext, useConsultingTester } from '../../shell/consultingTester';
+import { useNav } from '../../shell/useNav';
 import { postJobgen, type PostFn } from './api';
 import './jobgen.css';
 import { AutoDraftPanel, type AutoResult } from './AutoDraftPanel';
@@ -585,6 +586,12 @@ export function JobgenView({
   );
 }
 
+/** この画面は AppShell の外にあるので、案件つきで開いたときだけ、テスターかどうかをここで読む。 */
+function WithConsultingTester({ children }: { children: ReactNode }) {
+  const nav = useNav();
+  return <ConsultingTesterContext.Provider value={nav?.consulting_tester === true}>{children}</ConsultingTesterContext.Provider>;
+}
+
 /** 画面本体。ストアとコントローラを 1 度だけ作り、状態変化で再描画する。 */
 export function JobgenScreen({ post = postJobgen }: { post?: PostFn }) {
   const store: Store<PipelineState> = useMemo(() => createStore(initialState()), []);
@@ -615,5 +622,7 @@ export function JobgenScreen({ post = postJobgen }: { post?: PostFn }) {
       };
     });
   };
-  return <JobgenView s={s} ctl={ctl} onOpenAuto={onOpenAuto} />;
+  const [fromDeal] = useState(() => typeof window !== 'undefined' && readDraftQuery(window.location.search).dealId !== '');
+  const view = <JobgenView s={s} ctl={ctl} onOpenAuto={onOpenAuto} />;
+  return fromDeal ? <WithConsultingTester>{view}</WithConsultingTester> : view;
 }
