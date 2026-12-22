@@ -62,9 +62,6 @@ pub const MEDIA_COLUMNS: [&str; 54] = [
     "掲載日時",
     "URL",
 ];
-/// 職務内容の最後に必ず入れる2行（2026-11-26 ユーザー決定）。
-pub const DUTIES_FIXED_LINES: &str =
-    "従事すべき業務の変更の範囲：会社の定める業務\n就業場所の変更の範囲：会社の定める就業場所";
 /// HRハッカーの店舗一覧（店舗管理の書き出し）の1行。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Store {
@@ -117,18 +114,16 @@ pub fn find_store(bytes: &[u8], shop_id: &str) -> anyhow::Result<Option<Store>> 
     Ok(None)
 }
 /// 写した値の破損（文字化けの「?」・日付に化けた番地・勤務時間に入った金額）の理由。無ければ None。
-pub fn damaged_reason(
-    label: &str,
-    value: Option<&str>,
-    store: Option<&Store>,
-) -> Option<&'static str> {
-    let v = value.unwrap_or("");
+pub fn damaged_reason(label: &str, value: &str) -> Option<&'static str> {
+    let v = value;
     if ["勤務地", "最寄駅", "最寄駅からのアクセス", "勤務時間"].contains(&label) && v.contains('?')
     {
         return Some("書き出しで読めなくなった字（?）が入っています。確認してください。");
     }
-    if label == "勤務地" && store.is_some_and(|st| date_like(&st.banchi)) {
-        return Some("店舗一覧の番地が日付の形（2001-8-3 など）に化けています。正しい番地を確認してください。");
+    if label == "勤務地" && date_like(v) {
+        return Some(
+            "番地が日付の形（2001-8-3 など）に化けています。正しい番地を確認してください。",
+        );
     }
     if label == "勤務時間" && v.contains('円') {
         return Some("勤務時間に金額が入っています（元の求人の列のずれ）。確認してください。");
@@ -152,14 +147,6 @@ fn date_like(value: &str) -> bool {
     regex::Regex::new(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[ T].*)?$")
         .expect("regex")
         .is_match(value.trim())
-}
-/// HRハッカーの「職業紹介（正社員）」をメディアの「正社員」にする。それ以外はそのまま。
-pub fn employment(value: &str) -> String {
-    let v = value.trim();
-    v.strip_prefix("職業紹介（")
-        .and_then(|rest| rest.strip_suffix('）'))
-        .unwrap_or(v)
-        .to_owned()
 }
 /// 店舗名から社内用の「_番号」「_メモ」を除く。書き出しで読めなくなった字（?）が残る名前は使わない。
 pub fn workplace_name(name: &str) -> Option<String> {

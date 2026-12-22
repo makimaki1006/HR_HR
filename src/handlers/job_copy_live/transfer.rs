@@ -84,6 +84,8 @@ struct ShortenBody {
 struct ConfirmBody {
     /// 画面で見て確認した案の保存時刻。
     base: String,
+    /// 人が見たと印を付けた要確認（項目 → 見たときの文）。元の求人の分は [`core::SEEN_SOURCE`]。
+    seen: BTreeMap<String, Vec<String>>,
 }
 struct Saved {
     medium: String,
@@ -358,11 +360,11 @@ fn draft(saved: Saved) -> Result<TransferDraft, ReadError> {
         core::review(&saved.medium, &saved.source, &saved.values, &ng).ok_or_else(unavailable)?;
     let (medium_name, notes, files) = core::describe(&saved.medium).ok_or_else(unavailable)?;
     let mut draft = TransferDraft {
+        source_findings: core::source_findings(&saved.medium, &saved.source),
         medium: saved.medium,
         medium_name,
         notes,
         files,
-        source_findings: core::source_findings(&saved.source),
         source_listing_id: saved.source.listing_id,
         source_hrh_id: saved.source.hrh_id,
         source_name: saved.source.name,
@@ -546,10 +548,26 @@ async fn file(
     valid_id(&id)?;
     known_medium(&medium)?;
     let saved = load(&state, &id, &medium).await?;
-    if format == HANDOFF {
-        return handoff(saved);
+    // アカウントを決めて載せる媒体は、確認済みで、元の求人も変わっていないときだけ出す。
+    if core::needs_account(&medium) {
+        let source = saved.source.clone();
+        let draft = confirmed(saved)?;
+        if let Some(changed) = source_changed(&access, &source).await? {
+            return Ok(changed);
+        }
+        if format == HANDOFF {
+            return handoff(&draft);
+        }
+        let values = draft.fields.into_iter().map(|f| (f.key, f.value)).collect();
+        return export(&id, &medium, &format, &values);
     }
-    let file = core::export(&medium, &format, &saved.values).map_err(|error| {
+    if format == HANDOFF {
+        return Err(err(StatusCode::NOT_FOUND, "transfer_file_unavailable"));
+    }
+    export(&id, &medium, &format, &saved.values)
+}
+fn export(id: &str, medium: &str, format: &str, values: &Row) -> Result<Response, ReadError> {
+    let file = core::export(medium, format, values).map_err(|error| {
         tracing::warn!(%error, medium, "転載案を書き出せない");
         err(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -572,7 +590,25 @@ async fn file(
         .into_response())
 }
 
-/// 人が確認した記録を残す。残っている「要確認」は、承知のうえのものとして案と一緒に渡る。
+/// 元の求人を読み直し、案を作ったときと違えば、違いを添えて断る。同じなら None。
+async fn source_changed(access: &Access, before: &Source) -> Result<Option<Response>, ReadError> {
+    let service = access.service.as_ref().ok_or(ReadError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "hubspot_not_configured",
+    ))?;
+    let now = service.transfer_source(&before.listing_id).await?;
+    let changes = core::source_changes(before, &now);
+    Ok((!changes.is_empty()).then(|| {
+        (
+            StatusCode::CONFLICT,
+            json_no_store(json!({"code": "transfer_source_changed", "changes": changes})),
+        )
+            .into_response()
+    }))
+}
+
+/// 人が確認した記録を残す。必ず書く項目の空欄・使えない表現などが残る案、
+/// 要確認のどれかを人が見ていない案、元の求人が変わった案は、確認済みにしない。
 async fn confirm(
     State(state): State<Arc<AppState>>,
     Extension(access): Extension<Access>,
@@ -593,13 +629,24 @@ async fn confirm(
         StatusCode::SERVICE_UNAVAILABLE,
         "hubspot_not_configured",
     ))?;
-    let draft_now = draft(load(&state, &id, &medium).await?)?;
+    let saved = load(&state, &id, &medium).await?;
+    let source = saved.source.clone();
+    let draft_now = draft(saved)?;
     if draft_now.updated_at != body.base {
         return Err(conflict());
     }
     let account = draft_now.account.clone().unwrap_or_default();
     if account.client_code.is_empty() || account.login_id.is_empty() {
         return Err(refuse("transfer_account_missing"));
+    }
+    if core::must_fix(&draft_now) {
+        return Err(refuse("transfer_must_fix"));
+    }
+    if !core::all_seen(&draft_now, &body.seen) {
+        return Err(refuse("transfer_unseen"));
+    }
+    if let Some(changed) = source_changed(&access, &source).await? {
+        return Ok(changed);
     }
     // 宛先が元の求人の顧客のものだと確かめられない案は、確認済みにしない。
     let customer = service
@@ -634,18 +681,26 @@ async fn confirm(
     Ok(json_no_store(draft(saved)?))
 }
 
-/// 転載作業の部品へ渡すファイル。いまの中身が確認されているときだけ出す。
-fn handoff(saved: Saved) -> Result<Response, ReadError> {
-    if !core::needs_account(&saved.medium) {
-        return Err(err(StatusCode::NOT_FOUND, "transfer_file_unavailable"));
-    }
+/// いまの中身が確認されていて、期限も切れていない案。
+fn confirmed(saved: Saved) -> Result<TransferDraft, ReadError> {
     let draft = draft(saved)?;
-    let (Some(account), Some(confirmed)) = (&draft.account, &draft.confirmation) else {
+    if draft.confirmation.is_none() {
         return Err(err(StatusCode::CONFLICT, "transfer_not_confirmed"));
-    };
+    }
     if draft.confirmation_expired {
         return Err(err(StatusCode::CONFLICT, "transfer_confirmation_expired"));
     }
+    // 決まりが厳しくなる前の確認で、直す所の残る案を出さない。
+    if core::must_fix(&draft) {
+        return Err(err(StatusCode::CONFLICT, "transfer_must_fix"));
+    }
+    Ok(draft)
+}
+/// 転載作業の部品へ渡すファイル（[`confirmed`] を通った案だけ）。
+fn handoff(draft: &TransferDraft) -> Result<Response, ReadError> {
+    let (Some(account), Some(confirmed)) = (&draft.account, &draft.confirmation) else {
+        return Err(err(StatusCode::CONFLICT, "transfer_not_confirmed"));
+    };
     let name = format!(
         "{}_handoff_from_{}.json",
         draft.medium, draft.source_listing_id
@@ -705,7 +760,8 @@ async fn shorten(
         )
     })?;
     Ok(json_no_store(match result {
-        Ok(text) => json!({ "text": text, "issues": [] }),
+        // 入れる前に、数字や条件の言葉の増減を見せる。
+        Ok(text) => json!({ "issues": core::change_notes(&body.text, &text), "text": text }),
         Err(issues) => json!({ "text": null, "issues": issues }),
     }))
 }
