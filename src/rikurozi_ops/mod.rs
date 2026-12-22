@@ -35,6 +35,7 @@ pub mod views_export;
 pub mod watch_export;
 pub mod zoom_export;
 
+mod renewal_links;
 mod views_overview;
 mod views_wide;
 
@@ -126,3 +127,5 @@ mod tests_rl41;
 mod tests_rl42;
 #[cfg(test)]
 mod tests_rl44;
+#[cfg(test)]
+mod tests_rl45;

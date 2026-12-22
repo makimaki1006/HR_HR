@@ -1388,10 +1388,15 @@ fn r8(
                 // 初回 MTG のステージを通らずに定期 MTG から記録する案件が多いので、
                 // 種類を問わず MTG が 1 件でもあれば初回は済んだとみなす（設計役の判断）。
                 // MTG は受注した案件ごとの記録なので、契約開始日より前に開いた MTG も数える。
+                // 別の取引として作った継続（RL45）は、元の契約の継続 MTG に数えた自分の記録も見る。
                 "SELECT EXISTS (SELECT 1 FROM ops_cs_meetings
                   WHERE engagement_id = ?1
-                    AND held_date IS NOT NULL AND held_date <= ?2)",
-                params![row.engagement_id, as_of_text],
+                    AND held_date IS NOT NULL AND held_date <= ?2)
+                 OR EXISTS (SELECT 1 FROM ops_deal_links l
+                  JOIN ops_deal_stage_history h ON h.deal_id = l.to_deal_id
+                  JOIN ops_cs_meeting_stage_map s ON s.stage = h.stage AND s.kind = 'renewal'
+                  WHERE l.to_deal_id = ?3 AND l.link_type = 'renewal' AND h.entered_date <= ?2)",
+                params![row.engagement_id, as_of_text, row.deal_id],
                 |r| r.get(0),
             )
             .map_err(reason("CS の MTG"))?;
@@ -1456,6 +1461,19 @@ fn r11(s: &WatchSettings) -> Outcome {
     })
 }
 
+/// 元の契約の継続として作った別の取引（`renewal_links`、`cs-meetings-sync` が結び付ける）があるか（RL45）。
+fn continued_by_other_deal(conn: &Connection, deal_id: i64, as_of: NaiveDate) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM ops_deal_links l
+           JOIN ops_deals d ON d.deal_id = l.to_deal_id
+          WHERE l.from_deal_id = ?1 AND l.link_type = 'renewal'
+            AND date(d.created_at, '+9 hours') <= ?2)",
+        params![deal_id, ymd(as_of)],
+        |r| r.get(0),
+    )
+    .map_err(reason("継続の取引"))
+}
+
 /// R12: 満了 60 日前を過ぎて、満了 180 日前以降に継続 MTG が無い → CS とマネージャー（RL42 の案）。
 fn r12(conn: &Connection, as_of: NaiveDate, s: &WatchSettings) -> Result<Outcome> {
     if !property_present(conn, PROP_EXPIRATION, true)? {
@@ -1488,6 +1506,10 @@ fn r12(conn: &Connection, as_of: NaiveDate, s: &WatchSettings) -> Result<Outcome
             )
             .map_err(reason("CS の MTG"))?;
         if renewal {
+            continue;
+        }
+        // 別の取引として継続を作った（見る日までに作られた）契約は、継続したものとして外す（RL45）。
+        if continued_by_other_deal(conn, row.deal_id, as_of)? {
             continue;
         }
         let over = (as_of - due).num_days();

@@ -1210,8 +1210,11 @@ fn apply_version(
             let to_id = deal_of(tx, to)?
                 .ok_or_else(|| anyhow!("参照先の取引が見つかりません（取り込みの不整合）"))?;
             tx.execute(
-                "INSERT OR IGNORE INTO ops_deal_links (from_deal_id, to_deal_id, link_type, source)
-                 VALUES (?1, ?2, ?3, 'hubspot')",
+                // 日付から作った継続の結び付け（`derived`。RL45）が同じ組にあれば、受け渡しの行を正とする。
+                "INSERT INTO ops_deal_links (from_deal_id, to_deal_id, link_type, source)
+                 VALUES (?1, ?2, ?3, 'hubspot')
+                 ON CONFLICT (from_deal_id, to_deal_id, link_type)
+                 DO UPDATE SET source = excluded.source WHERE source = 'derived'",
                 params![from_id, to_id, link_type],
             )?;
             link(
