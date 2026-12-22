@@ -1340,8 +1340,10 @@ fn slots() -> &'static Semaphore {
     static S: OnceLock<Semaphore> = OnceLock::new();
     S.get_or_init(|| Semaphore::new(CONCURRENT_RUNS))
 }
-static LIST_CACHE: OnceLock<Mutex<Option<(Instant, Value)>>> = OnceLock::new();
-fn list_cache() -> &'static Mutex<Option<(Instant, Value)>> {
+/// 案件を指定しない一覧の控え。鍵は案件の実行も含むか (見てよい人と、そうでない人で中身が違う)。
+type ListCache = Mutex<HashMap<bool, (Instant, Value)>>;
+static LIST_CACHE: OnceLock<ListCache> = OnceLock::new();
+fn list_cache() -> &'static ListCache {
     LIST_CACHE.get_or_init(Default::default)
 }
 
@@ -1374,6 +1376,7 @@ fn deal_of(row: &HashMap<String, Value>) -> &str {
 
 /// 案件に結び付いた実行を見てよい人か。案件そのものを読む決まり (`/api/crm/*` と同じ) に合わせる:
 /// 会社ドメインの Google ログインで、無効化されていない人。担当者では絞らない (2026-10-07 の決定: 全員が全件を読める)。
+/// さらに、試しているテスターだけに絞る (`auth::consulting_testers`)。
 /// 案件なしの実行には使わない (従来どおり求人票生成の画面に入れる人)。
 async fn may_read_deals(
     session: &Session,
@@ -1393,14 +1396,15 @@ async fn may_read_deals(
             "案件の求人は、会社の Google アカウントでログインした人だけが使えます",
         )
     })?;
-    if crate::crm::rbac::resolve_role(&principal).reads_all_records() {
-        Ok(())
-    } else {
-        Err(err(
+    if !crate::crm::rbac::resolve_role(&principal).reads_all_records() {
+        return Err(err(
             StatusCode::FORBIDDEN,
             "この案件を見る権限を確かめられませんでした",
-        ))
+        ));
     }
+    crate::auth::consulting_testers::require(session, state)
+        .await
+        .map_err(IntoResponse::into_response)
 }
 
 fn crm_access() -> crate::crm::rbac::CrmAccess {
@@ -1567,7 +1571,7 @@ async fn start_run(
     if !matches!(inserted, Ok(Ok(()))) {
         return err(StatusCode::SERVICE_UNAVAILABLE, "監査DBに書けません");
     }
-    *list_cache().lock().await = None;
+    list_cache().lock().await.clear();
     progress_map()
         .lock()
         .unwrap()
@@ -1610,7 +1614,7 @@ async fn start_run(
             tracing::warn!(target: "jobgen_auto", run = %rid, "結果を監査DBに書けませんでした");
         }
         progress_map().lock().unwrap().remove(&rid);
-        *list_cache().lock().await = None;
+        list_cache().lock().await.clear();
     });
     (
         StatusCode::ACCEPTED,
@@ -1659,8 +1663,8 @@ async fn list_runs(
     };
     // 案件を読めない人には、案件なしの実行だけで 50 件を取る (取った後で除くと、古い実行が押し出されて消える)。
     let everything = deal.is_empty() && may_read_deals(&session, &state, access).await.is_ok();
-    let cached = if everything {
-        list_cache().lock().await.clone()
+    let cached = if deal.is_empty() {
+        list_cache().lock().await.get(&everything).cloned()
     } else {
         None
     };
@@ -1687,8 +1691,11 @@ async fn list_runs(
                 return err(StatusCode::SERVICE_UNAVAILABLE, "監査DBを読めません");
             };
             let v = json!(rows);
-            if everything {
-                *list_cache().lock().await = Some((Instant::now(), v.clone()));
+            if deal.is_empty() {
+                list_cache()
+                    .lock()
+                    .await
+                    .insert(everything, (Instant::now(), v.clone()));
             }
             v
         }

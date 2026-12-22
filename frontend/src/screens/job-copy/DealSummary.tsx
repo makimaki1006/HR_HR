@@ -9,6 +9,7 @@ import { DealNextTodo } from './NextTodo';
 import { DealContract } from './DealContract';
 import { DealFirstGoals } from './DealFirstGoals';
 import { DealDrafts } from './DealDrafts';
+import { useConsultingTester } from '../../shell/consultingTester';
 import { clearCompanyDealsCache, loadCompanyDeals } from './companyDeals';
 import type { CompanyDeal } from './companyDeals';
 import { StatusFilter } from './StatusSwitch';
@@ -53,6 +54,7 @@ export function DealSummary({ deal, billingByJob, onOpenListing, onOpenCompany, 
   const [revision, setRevision] = useState(0);
   const saved = useCallback(() => { clearCompanyDealsCache(); onContractSaved?.(); setRevision(value => value + 1); }, [onContractSaved]);
   const [wide, setWide] = useState(false);
+  const tester = useConsultingTester();
   const [info, setInfo] = useState<CompanyDeal | null>(null);
   const onWideRef = useRef(onWide);
   const onCompanyRef = useRef(onCompanyKnown);
@@ -81,7 +83,7 @@ export function DealSummary({ deal, billingByJob, onOpenListing, onOpenCompany, 
   }, [deal.id, deal.name, revision]);
   const retry = useCallback(() => { setSource({ status: 'loading' }); setRevision(value => value + 1); }, []);
   // 上段：左に契約・成果、右に次の予定と初回MTGの目標（常に見るものをまとめて上に置く）。
-  return <><div className="nt-contract-grid ds-top"><DealContract key={deal.id} dealId={deal.id} onSaved={saved} onQueued={saved} onDetail={onDetail} /><div className="ds-side"><DealNextTodo key={`todo-${deal.id}`} dealId={deal.id} onSaved={saved} /><DealFirstGoals key={`goals-${deal.id}`} dealId={deal.id} /><DealDrafts key={`drafts-${deal.id}`} dealId={deal.id} /></div></div><SummaryView scope="deal" dealId={deal.id} wide={wide} dealInfo={info} source={source} billingByJob={billingByJob} onOpenListing={onOpenListing} onRetry={retry} {...(onOpenCompany ? { onOpenCompany } : {})} /></>;
+  return <><div className="nt-contract-grid ds-top"><DealContract key={deal.id} dealId={deal.id} onSaved={saved} onQueued={saved} onDetail={onDetail} /><div className="ds-side"><DealNextTodo key={`todo-${deal.id}`} dealId={deal.id} onSaved={saved} /><DealFirstGoals key={`goals-${deal.id}`} dealId={deal.id} />{tester && <DealDrafts key={`drafts-${deal.id}`} dealId={deal.id} />}</div></div><SummaryView scope="deal" dealId={deal.id} wide={wide} dealInfo={info} source={source} billingByJob={billingByJob} onOpenListing={onOpenListing} onRetry={retry} {...(onOpenCompany ? { onOpenCompany } : {})} /></>;
 }
 
 /** 出来事の 1 件（電話・メール・MTG）の中身。札・1 行・要約の欄（AI の要約には断り書き）。 */

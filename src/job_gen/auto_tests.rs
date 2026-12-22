@@ -18,11 +18,11 @@ struct Fixture {
 async fn setup() -> Fixture {
     let (audit, conn) = start_sqlite_audit().await;
     // 一覧の 10 秒の控えはプロセス共通。テストごとに空にする。
-    *list_cache().lock().await = None;
-    Fixture {
-        state: crate::handlers::admin::contract_tests::test_state(Some(audit)),
-        conn,
-    }
+    list_cache().lock().await.clear();
+    let mut state = crate::handlers::admin::contract_tests::test_state(Some(audit));
+    Arc::get_mut(&mut state).unwrap().config.consulting_testers =
+        crate::auth::consulting_testers::ConsultingTesters::from_list(MEMBER);
+    Fixture { state, conn }
 }
 
 /// 一覧の控えがプロセス共通なので、このファイルのテストは 1 本ずつ走らせる。
@@ -199,6 +199,8 @@ async fn deal_runs_follow_the_deal_reading_rule() {
     let denied = [
         password().await,
         session("guest@example.test", LOGIN_METHOD_GOOGLE_OIDC).await,
+        // 案件は読めるが、テスターでない人。
+        session("staff@f-a-c.co.jp", LOGIN_METHOD_GOOGLE_OIDC).await,
     ];
     for s in denied {
         assert_eq!(list(&f, s.clone(), "").await.1, [A]);
@@ -218,6 +220,37 @@ async fn deal_runs_follow_the_deal_reading_rule() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn people_who_are_not_testers_keep_the_usual_way_without_a_deal() {
+    let _g = guard().lock().await;
+    let mut f = setup().await;
+    // 設定が無いときは、誰も案件から使えない。
+    Arc::get_mut(&mut f.state)
+        .unwrap()
+        .config
+        .consulting_testers = Default::default();
+    seed(&f, A, "", "2026-12-01T00:00:00Z", DONE);
+    seed(&f, B, DEAL, "2026-12-02T00:00:00Z", DONE);
+    let (st, v) = get(&f, google().await, B).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(v["code"], "consulting_tester_only");
+    // 案件なしは、一覧・開く・初稿・完全体とも今までどおり。一覧は 10 秒の控えから返る。
+    assert_eq!(list(&f, google().await, "").await.1, [A]);
+    seed(&f, C, "", "2026-12-03T00:00:00Z", DONE);
+    assert_eq!(list(&f, google().await, "").await.1, [A]);
+    list_cache().lock().await.clear();
+    assert_eq!(list(&f, google().await, "").await.1, [C, A]);
+    assert_eq!(get(&f, google().await, A).await.0, StatusCode::OK);
+    for body in [
+        json!({"stage":"first","posting_text":"合成の求人票"}),
+        json!({"stage":"full","mtg_text":"合成のMTG","base_run_id":A}),
+    ] {
+        let (st, v) = start(&f, google().await, body).await;
+        assert_eq!(st, StatusCode::ACCEPTED);
+        assert_eq!(deal_in_db(&f, v["id"].as_str().unwrap()), None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn plain_runs_are_not_pushed_out_of_the_list_by_newer_deal_runs() {
     let _g = guard().lock().await;
     let f = setup().await;
@@ -232,7 +265,7 @@ async fn plain_runs_are_not_pushed_out_of_the_list_by_newer_deal_runs() {
     assert!(!ids.contains(&A.to_owned()));
     // 案件を読めない人には、案件なしの古い実行が出る。その後に読んだ人の一覧も減らない。
     assert_eq!(list(&f, password().await, "").await.1, [A]);
-    *list_cache().lock().await = None;
+    list_cache().lock().await.clear();
     assert_eq!(list(&f, password().await, "").await.1, [A]);
     assert_eq!(list(&f, google().await, "").await.1.len(), 50);
 }
