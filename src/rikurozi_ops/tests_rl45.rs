@@ -712,3 +712,196 @@ fn 付け替えて1対1にできるなら重ねない() {
     sync(&mut conn);
     assert_eq!(links(&conn), vec![(2, 3), (1, 4)]);
 }
+
+/// 継続 MTG の行（ID・案件・実施日）。
+fn rows(conn: &Connection) -> Vec<(i64, i64, Option<String>)> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT cs_meeting_id, engagement_id, held_date FROM ops_cs_meetings
+              WHERE kind = 'renewal' ORDER BY cs_meeting_id",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap();
+    rows.map(|r| r.unwrap()).collect()
+}
+
+/// 流して、もう一度流しても行が変わらないことを確かめる。
+fn sync_twice(conn: &mut Connection) -> Vec<(i64, i64, Option<String>)> {
+    sync(conn);
+    let first = rows(conn);
+    assert_eq!(sync(conn), Default::default());
+    assert_eq!(rows(conn), first);
+    first
+}
+
+fn minutes(conn: &mut Connection, id: i64) {
+    cs_meetings::save_minutes_draft(conn, id, "要約", "", "", "m-1", NOW).unwrap();
+    cs_meetings::confirm_minutes(conn, id, "m-1", NOW).unwrap();
+}
+
+fn plan(conn: &mut Connection, engagement: i64, at: &str) -> i64 {
+    let key = format!("t-p-{engagement}-{at}");
+    cs_meetings::add_meeting(conn, engagement, "renewal", None, at, &key).unwrap()
+}
+
+/// 元の契約（1）と継続の取引（2）。継続の取引に作成日（1/12）のヨミがある。
+fn pair(dir: &tempfile::TempDir) -> Connection {
+    let conn = base(dir);
+    deal(
+        &conn,
+        1,
+        1,
+        "新規契約",
+        "2026-09-20",
+        ("2026-10-01", "2026-12-31"),
+    );
+    deal(
+        &conn,
+        2,
+        1,
+        "継続契約",
+        "2027-01-12",
+        ("2027-01-01", "2027-03-31"),
+    );
+    stage(&conn, 2, T_YOMI, "2027-01-12");
+    conn
+}
+
+const UNLINKED: &str = "2026-06-30";
+const LINKED: &str = "2026-12-31";
+
+/// 16. 短い契約（前の回を閉じた日が満了の 60 日前以降）でも、同じ満了の継続 MTG は 1 件。
+#[test]
+fn 短い契約の継続が続いても二重に数えない() {
+    for (expiration, next) in [
+        ("2027-01-31", "2027-02-01"),
+        ("2027-02-28", "2027-03-01"),
+        ("2027-03-13", "2027-03-14"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = pair(&dir);
+        set_expiration(&conn, 2, expiration);
+        deal(&conn, 3, 1, "継続契約", "2027-03-15", (next, "2027-06-30"));
+        stage(&conn, 2, KEIZOKU_ZUMI, "2027-01-13");
+        stage(&conn, 2, T_YOMI, "2027-01-20");
+        stage(&conn, 2, KEIZOKU_ZUMI, "2027-01-29");
+        stage(&conn, 3, T_YOMI, "2027-03-15");
+        sync_twice(&mut conn);
+        assert_eq!(links(&conn), vec![(1, 2), (2, 3)]);
+        assert_eq!(
+            renewals(&conn),
+            vec![on(101, "2027-01-12"), on(102, "2027-01-20")],
+            "{expiration}"
+        );
+    }
+}
+
+/// 17. 結び付けが消えても、元の契約に人が入れた実施・予定は動かず、継続の取引の記録だけが戻る。
+#[test]
+fn 結び付けが消えても元の契約の人の行は動かない() {
+    for held in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = pair(&dir);
+        let id = plan(&mut conn, 101, "2026-12-10T01:00:00Z");
+        if held {
+            cs_meetings::mark_meeting_held(&mut conn, id, "2026-12-10T01:00:00Z", "m-1", NOW)
+                .unwrap();
+        }
+        let day = |text: &str| Some(text.to_string());
+        let linked = vec![(id, 101, day(if held { "2026-12-10" } else { "2027-01-12" }))];
+        assert_eq!(sync_twice(&mut conn), linked);
+
+        set_expiration(&conn, 1, UNLINKED);
+        let apart = sync_twice(&mut conn);
+        assert_eq!(apart.len(), 2, "{held}");
+        assert_eq!(apart[0], (id, 101, held.then(|| "2026-12-10".to_string())));
+        assert_eq!((apart[1].1, &apart[1].2), (102, &day("2027-01-12")));
+        // もう一度結び付いても 1 件に戻る。
+        set_expiration(&conn, 1, LINKED);
+        assert_eq!(sync_twice(&mut conn), linked);
+    }
+}
+
+/// 18. 継続の取引に人が入れた行は、結び付けで元の契約へ移り、消えれば継続の取引へ戻る。
+#[test]
+fn 継続の取引の人の行は移して戻せる() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = pair(&dir);
+    let id = plan(&mut conn, 102, "2027-01-12T01:00:00Z");
+    let day = Some("2027-01-12".to_string());
+    assert_eq!(sync_twice(&mut conn), vec![(id, 101, day.clone())]);
+    // 元の契約の早い記録が後から届いても、人の行は付け替えず 1 件のまま。
+    stage(&conn, 1, T_YOMI, "2026-12-05");
+    assert_eq!(sync_twice(&mut conn), vec![(id, 101, day.clone())]);
+    set_expiration(&conn, 1, UNLINKED);
+    sync_twice(&mut conn);
+    assert_eq!(
+        renewals(&conn),
+        vec![on(101, "2026-12-05"), on(102, "2027-01-12")]
+    );
+    assert_eq!(rows(&conn)[0], (id, 102, day));
+}
+
+/// 19. 議事のある MTG は、予定日が期限より後でも実施前に戻さない（実施日で決める）。結び付けが消えても同じ。
+#[test]
+fn 議事のあるmtgは実施前に戻さない() {
+    let day = Some("2027-01-12".to_string());
+    // 継続の取引の予定（1/14）。
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = pair(&dir);
+    set_expiration(&conn, 1, UNLINKED);
+    let id = plan(&mut conn, 102, "2027-01-14T01:00:00Z");
+    sync(&mut conn);
+    minutes(&mut conn, id);
+    set_expiration(&conn, 1, LINKED);
+    assert_eq!(sync_twice(&mut conn), vec![(id, 101, day.clone())]);
+    set_expiration(&conn, 1, UNLINKED);
+    assert_eq!(sync_twice(&mut conn), vec![(id, 102, day.clone())]);
+
+    // 元の契約の予定に継続の取引の記録が結び付いたもの。結び付けが消えても元の契約に実施のまま残る。
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = pair(&dir);
+    let id = plan(&mut conn, 101, "2026-12-10T01:00:00Z");
+    sync(&mut conn);
+    minutes(&mut conn, id);
+    set_expiration(&conn, 1, UNLINKED);
+    assert_eq!(sync_twice(&mut conn), vec![(id, 101, day.clone())]);
+    set_expiration(&conn, 1, LINKED);
+    assert_eq!(sync_twice(&mut conn), vec![(id, 101, day)]);
+}
+
+/// 20. 議事のある行は、別の取引の早い記録が後から届いても付け替えない（結び付けが消えても議事は元の案件に残る）。
+#[test]
+fn 議事のある行は別の取引の記録に付け替えない() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = base(&dir);
+    deal(
+        &conn,
+        1,
+        1,
+        "新規契約",
+        "2026-09-20",
+        ("2026-10-01", "2026-12-31"),
+    );
+    deal(
+        &conn,
+        2,
+        1,
+        "継続契約",
+        "2026-12-20",
+        ("2027-01-01", "2027-03-31"),
+    );
+    stage(&conn, 1, T_YOMI, "2026-12-28");
+    sync(&mut conn);
+    let id = rows(&conn)[0].0;
+    minutes(&mut conn, id);
+    stage(&conn, 2, T_YOMI, "2026-12-21");
+    let day = Some("2026-12-28".to_string());
+    assert_eq!(sync_twice(&mut conn), vec![(id, 101, day.clone())]);
+    set_expiration(&conn, 1, UNLINKED);
+    let apart = sync_twice(&mut conn);
+    assert_eq!(apart[0], (id, 101, day));
+    assert_eq!(apart[1].1, 102);
+}
