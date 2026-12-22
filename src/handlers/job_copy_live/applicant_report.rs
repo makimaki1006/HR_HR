@@ -337,6 +337,7 @@ pub(super) async fn read(
     Query(query): Query<OwnerQuery>,
 ) -> Result<impl IntoResponse, ReadError> {
     let email = authorized_user(&state, &access, &session).await?;
+    crate::auth::consulting_testers::require(&session, &state).await?;
     query.validate()?;
     let view = owner_todo::work_view(listings::service(&access)?).await;
     let app = confirm_app(std::env::var("APPLICANT_MAIL_APP_URL").ok().as_deref());

@@ -5,6 +5,7 @@ import type { ApplicantReportRow } from '../../generated/ApplicantReportRow';
 import { backoff, runWhenDue } from '../../shared/preparingRetry';
 import { formatDateJst, formatDateTimeJst } from './format';
 import { ownerParams } from './OwnerTodo';
+import { useConsultingTester } from '../../shell/consultingTester';
 import { updateJobCopyQuery, useJobCopySearch } from './navigation';
 import { GoLink, OutLink } from './Pressable';
 import { demoApplicantReports } from './demoApplicantReports';
@@ -25,8 +26,12 @@ function breakdown(rows: ApplicantReportRow[]): string {
     .filter(([, n]) => n > 0).map(([label, n]) => `${label} ${String(n)}件`).join('・');
 }
 
-/** サマリーの 1 行。直近に応募があった案件があるときに出し、押すと一覧（view=applicants）へ移る。 */
+/** サマリーの 1 行。いまはテスターだけに出す（ほかの人の画面からは API も呼ばない）。 */
 export function ApplicantReportLine() {
+  return useConsultingTester() ? <TesterLine /> : null;
+}
+/** 直近に応募があった案件があるときに出し、押すと一覧（view=applicants）へ移る。 */
+function TesterLine() {
   const search = useJobCopySearch(); const query = ownerParams(search);
   const demo = new URLSearchParams(search).get('demo') === '1';
   const [loaded, setLoaded] = useState<{ query: string; data: ApplicantReportList | null } | null>(null);

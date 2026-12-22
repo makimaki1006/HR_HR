@@ -4,6 +4,7 @@ import { ConsultantMenu, ConsultantMenuHeader } from './ConsultantMenu';
 import { ConsultantRisk } from './ConsultantRisk';
 import { UnlinkedMtg } from './UnlinkedMtg';
 import { ApplicantReports } from './ApplicantReports';
+import { useConsultingTester } from '../../shell/consultingTester';
 import { DealBoard } from './DealBoard';
 import { ListingBoard, ListingTabs } from './ListingBoard';
 import { ReportSlides } from './ReportSlides';
@@ -719,9 +720,10 @@ function JobCopyMain() {
 
 /** `?view=occupations` は職種の一括指定画面。`?report=deal:ID` / `listing:ID` は顧客報告のスライド。それ以外は従来の案件管理。 */
 export function JobCopyScreen() {
+  const tester = useConsultingTester(); // 応募の報告（view=applicants）はテスターだけ
   const search = new URLSearchParams(useJobCopySearch());
   const view = search.get('view');
   const report = parseReportTarget(search.get('report'));
   const [menuVisit, setMenuVisit] = useState(0);
-  return <ConsultantMenu onNavigate={() => { setMenuVisit(n => n + 1); }} inlineHeader={!report && !['risk', 'good', 'houjin', 'deals', 'listings', 'occupations', 'reasons', 'unlinked', 'applicants'].includes(view ?? '')}>{report ? <ReportSlides target={report} /> : view === 'risk' || view === 'good' ? <ConsultantRisk key={view} good={view === 'good'} /> : view === 'houjin' ? <HoujinView /> : view === 'deals' ? <DealBoard /> : view === 'listings' ? <ListingBoard /> : view === 'occupations' ? <><ListingTabs current="occupations" /><OccupationBulk /></> : view === 'reasons' ? <><ListingTabs current="reasons" /><ApplyReasonCrosstab /></> : view === 'unlinked' ? <UnlinkedMtg /> : view === 'applicants' ? <ApplicantReports /> : <JobCopyMain key={menuVisit} />}</ConsultantMenu>;
+  return <ConsultantMenu onNavigate={() => { setMenuVisit(n => n + 1); }} inlineHeader={!report && !['risk', 'good', 'houjin', 'deals', 'listings', 'occupations', 'reasons', 'unlinked', ...(tester ? ['applicants'] : [])].includes(view ?? '')}>{report ? <ReportSlides target={report} /> : view === 'risk' || view === 'good' ? <ConsultantRisk key={view} good={view === 'good'} /> : view === 'houjin' ? <HoujinView /> : view === 'deals' ? <DealBoard /> : view === 'listings' ? <ListingBoard /> : view === 'occupations' ? <><ListingTabs current="occupations" /><OccupationBulk /></> : view === 'reasons' ? <><ListingTabs current="reasons" /><ApplyReasonCrosstab /></> : view === 'unlinked' ? <UnlinkedMtg /> : view === 'applicants' && tester ? <ApplicantReports /> : <JobCopyMain key={menuVisit} />}</ConsultantMenu>;
 }
