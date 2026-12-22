@@ -296,7 +296,15 @@ pub struct ZoomClient {
     history: tokio::sync::Mutex<HistoryCache>,
     /// JST の日ごとの、発信とかけた人 (通話ログから)
     callers: tokio::sync::Mutex<CallerCache>,
+    /// 文字起こしが日本語になっていない電話を録音から起こし直す (`asr`)。MiniMax の鍵が無ければ None
+    asr: Option<super::asr::Asr>,
+    /// 起こし直した結果 (鍵は `asr::cache_key`)。接触の判定と 9 項目の判定で同じ電話を二度起こさない
+    asr_cache: tokio::sync::Mutex<HashMap<String, (Instant, Vec<TalkTurn>)>>,
 }
+
+/// 起こし直した結果を覚える時間と件数
+const ASR_CACHE_TTL: Duration = Duration::from_secs(36 * 3600);
+const ASR_CACHE_MAX: usize = 3000;
 
 impl ZoomClient {
     pub fn from_env() -> Option<Arc<Self>> {
@@ -317,7 +325,119 @@ impl ZoomClient {
             token: tokio::sync::Mutex::new(None),
             history: tokio::sync::Mutex::new(HashMap::new()),
             callers: tokio::sync::Mutex::new(HashMap::new()),
+            asr: super::asr::Asr::from_env(),
+            asr_cache: tokio::sync::Mutex::new(HashMap::new()),
         }))
+    }
+
+    /// 録音 (mp3) の中身。`call_log_id` は通話ログ ID か録音 ID (`rec:` 付き)。
+    /// 長すぎる録音・取り出し先が無い録音は `Untranscribable`
+    async fn recording_audio(
+        &self,
+        call_log_id: &str,
+        rec_obj: Option<&Value>,
+    ) -> Result<Vec<u8>, ZoomError> {
+        let fetched;
+        let rec = match rec_obj {
+            Some(r) => r,
+            None => {
+                let raw = call_log_id.strip_prefix(REC_PREFIX).unwrap_or(call_log_id);
+                let uuid = super::asr::call_log_uuid(raw).unwrap_or_else(|| raw.to_string());
+                let v = self
+                    .get_json(&format!(
+                        "https://api.zoom.us/v2/phone/call_logs/{uuid}/recordings"
+                    ))
+                    .await?;
+                fetched = v.as_array().and_then(|a| a.first()).cloned().unwrap_or(v);
+                &fetched
+            }
+        };
+        let secs = rec.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
+        if secs > super::asr::MAX_AUDIO_SECS {
+            return Err(ZoomError::Untranscribable);
+        }
+        let url = rec
+            .get("download_url")
+            .and_then(Value::as_str)
+            .filter(|u| {
+                u.starts_with("https://") && (u.contains(".zoom.us/") || u.contains("//zoom.us/"))
+            })
+            .ok_or(ZoomError::Untranscribable)?;
+        let tok = self.bearer().await?;
+        let r = self
+            .http
+            .get(url)
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .map_err(|e| ZoomError::Transient(format!("audio: {}", e.without_url())))?;
+        if !r.status().is_success() {
+            return Err(classify_status(r.status().as_u16()));
+        }
+        let b = r
+            .bytes()
+            .await
+            .map_err(|_| ZoomError::Transient("audio body".into()))?;
+        crate::mem_watch::received(crate::mem_watch::Peer::Zoom, b.len());
+        if b.is_empty() || b.len() > super::asr::MAX_AUDIO_BYTES {
+            return Err(ZoomError::Untranscribable);
+        }
+        Ok(b.to_vec())
+    }
+
+    /// Zoom の文字起こしが日本語になっていなければ、録音から日本語で起こし直す。
+    /// 起こし直せないとき (長すぎる・音が無い・使えない) は Zoom の文字起こしのまま返す (判定側が「日本語でない」にする)
+    async fn japanese_turns(
+        &self,
+        call_log_id: &str,
+        rec_obj: Option<&Value>,
+        tx: &Value,
+        turns: Vec<TalkTurn>,
+    ) -> Result<Vec<TalkTurn>, ZoomError> {
+        if super::graph::ja_ratio(&turns) >= 0.5 {
+            return Ok(turns);
+        }
+        let Some(asr) = self.asr.as_ref() else {
+            return Ok(turns);
+        };
+        let key = super::asr::cache_key(call_log_id);
+        if let Some((at, t)) = self.asr_cache.lock().await.get(&key) {
+            if at.elapsed() < ASR_CACHE_TTL {
+                return Ok(t.clone());
+            }
+        }
+        let audio = match self.recording_audio(call_log_id, rec_obj).await {
+            Ok(a) => a,
+            Err(ZoomError::Untranscribable) | Err(ZoomError::Gone) => return Ok(turns),
+            Err(e) => return Err(e),
+        };
+        let fixed = match asr.turns(&audio, &super::asr::spans_from(tx)).await {
+            Ok(t) if super::graph::ja_ratio(&t) >= 0.5 => t,
+            Ok(_) => {
+                tracing::info!("talk review: asr result not japanese");
+                return Ok(turns);
+            }
+            Err(super::asr::AsrError::Unusable(why)) => {
+                tracing::info!(why, "talk review: asr unusable");
+                return Ok(turns);
+            }
+            Err(super::asr::AsrError::Transient(why)) => {
+                return Err(ZoomError::Transient(why));
+            }
+        };
+        tracing::info!(
+            turns = fixed.len(),
+            "talk review: re-transcribed in japanese"
+        );
+        let mut g = self.asr_cache.lock().await;
+        if g.len() >= ASR_CACHE_MAX {
+            g.retain(|_, (at, _)| at.elapsed() < ASR_CACHE_TTL);
+            if g.len() >= ASR_CACHE_MAX {
+                g.clear();
+            }
+        }
+        g.insert(key, (Instant::now(), fixed.clone()));
+        Ok(fixed)
     }
 
     async fn bearer(&self) -> Result<String, ZoomError> {
@@ -666,6 +786,7 @@ impl TranscriptSource for ZoomClient {
 
     async fn fetch(&self, call_log_id: &str) -> Result<Vec<TalkTurn>, ZoomError> {
         // 通話履歴から見つけた録音 ID は、そのまま文字起こしを取る
+        let mut rec_obj: Option<Value> = None;
         let id = if let Some(rec) = call_log_id.strip_prefix(REC_PREFIX) {
             rec.to_string()
         } else {
@@ -675,11 +796,18 @@ impl TranscriptSource for ZoomClient {
                 ))
                 .await?;
             // 応答は録音 1 件のオブジェクト (試作は rec["id"])。配列で返る場合は先頭
-            let rec = rec.as_array().and_then(|a| a.first()).unwrap_or(&rec);
-            rec.get("id")
+            let rec = rec
+                .as_array()
+                .and_then(|a| a.first())
+                .cloned()
+                .unwrap_or(rec);
+            let id = rec
+                .get("id")
                 .and_then(Value::as_str)
                 .ok_or(ZoomError::NotReady)?
-                .to_string()
+                .to_string();
+            rec_obj = Some(rec);
+            id
         };
         let tx = self
             .get_json(&format!(
@@ -691,7 +819,8 @@ impl TranscriptSource for ZoomClient {
         if turns.is_empty() {
             return Err(ZoomError::NotReady);
         }
-        Ok(turns)
+        self.japanese_turns(call_log_id, rec_obj.as_ref(), &tx, turns)
+            .await
     }
 }
 
@@ -1017,6 +1146,8 @@ mod tests {
             })),
             history: tokio::sync::Mutex::new(HashMap::new()),
             callers: tokio::sync::Mutex::new(HashMap::new()),
+            asr: None,
+            asr_cache: tokio::sync::Mutex::new(HashMap::new()),
         };
         for (i, raw) in bodies.iter().enumerate() {
             assert_eq!(
