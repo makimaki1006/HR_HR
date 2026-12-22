@@ -1662,7 +1662,12 @@ async fn list_runs(
         );
     };
     // 案件を読めない人には、案件なしの実行だけで 50 件を取る (取った後で除くと、古い実行が押し出されて消える)。
-    let everything = deal.is_empty() && may_read_deals(&session, &state, access).await.is_ok();
+    // テスターでなければログイン情報だけで決まるので、無効化・役割の照会はしない (案件なしの使い方に照会を足さない)。
+    let everything = deal.is_empty()
+        && crate::auth::consulting_testers::require(&session, &state)
+            .await
+            .is_ok()
+        && may_read_deals(&session, &state, access).await.is_ok();
     let cached = if deal.is_empty() {
         list_cache().lock().await.get(&everything).cloned()
     } else {

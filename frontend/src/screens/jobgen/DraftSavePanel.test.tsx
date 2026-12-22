@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
+import { ConsultingTesterContext } from '../../shell/consultingTester';
 import { DraftSavePanel } from './DraftSavePanel';
 import { JobgenView } from './JobgenScreen';
 import { draftFixture, versionsFixture } from '../job-copy/draftFixtures.test-helper';
@@ -94,11 +95,35 @@ it('案件から開いたときだけ、案件に残らない作り方を畳む'
   const summary = 'この画面で工程を進めて作る（作ったものは案件に残りません）';
   try {
     window.history.replaceState(null, '', '/app/jobgen?deal=901');
-    render(<JobgenView s={store.get()} ctl={ctl} />);
+    render(<ConsultingTesterContext.Provider value><JobgenView s={store.get()} ctl={ctl} /></ConsultingTesterContext.Provider>);
     expect(screen.getByText(summary).closest('details')?.open).toBe(false);
     cleanup();
     window.history.replaceState(null, '', '/app/jobgen');
     render(<JobgenView s={store.get()} ctl={ctl} />);
     expect(screen.queryByText(summary)).toBeNull();
+  } finally { window.history.replaceState(null, '', '/'); }
+});
+it('テスターでない人が案件つきの URL を開いても、案件なしの画面と同じ。テスターと分かったら案件の欄になる', async () => {
+  const fetchMock = vi.fn((url: string) => Promise.resolve(new Response(JSON.stringify(url.includes('/auto/runs') ? { status: 'ok', runs: [] } : {}), { status: 200 })));
+  vi.stubGlobal('fetch', fetchMock);
+  const store = createStore(initialState());
+  const ctl = createPipelineController({ store, post: vi.fn() as PostFn });
+  const page = (tester: boolean) => <ConsultingTesterContext.Provider value={tester}><JobgenView s={store.get()} ctl={ctl} onOpenAuto={vi.fn()} /></ConsultingTesterContext.Provider>;
+  const urls = () => fetchMock.mock.calls.map(([url]) => url);
+  try {
+    window.history.replaceState(null, '', '/app/jobgen');
+    const plain = render(page(false));
+    await waitFor(() => { expect(urls()).toEqual(['/api/jobgen/auto/runs']); });
+    const html = plain.container.innerHTML;
+    cleanup();
+    fetchMock.mockClear();
+    window.history.replaceState(null, '', '/app/jobgen?deal=901&run=00000000-0000-4000-8000-000000000001');
+    const { container, rerender } = render(page(false));
+    await waitFor(() => { expect(urls()).toEqual(['/api/jobgen/auto/runs']); });
+    expect(container.innerHTML).toBe(html);
+    expect(screen.queryByRole('group', { name: '案件' })).toBeNull();
+    rerender(page(true));
+    expect(await screen.findByRole('group', { name: '案件' })).toBeTruthy();
+    await waitFor(() => { expect(urls()).toContain('/api/jobgen/auto/runs?deal=901'); });
   } finally { window.history.replaceState(null, '', '/'); }
 });

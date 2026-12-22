@@ -1,6 +1,6 @@
 //! 求人の自動作成の実行と案件 (取引 ID) の結び付け・見られる範囲のテスト。本物の MiniMax・HubSpot・Turso は呼ばない。
 use super::*;
-use crate::audit::fake_turso::{start_sqlite_audit, SharedConn};
+use crate::audit::fake_turso::{start_sqlite_audit_with_queries, SharedConn};
 use crate::auth::{
     LOGIN_METHOD_GOOGLE_OIDC, LOGIN_METHOD_PASSWORD_INTERNAL, SESSION_LOGIN_METHOD_KEY,
     SESSION_USER_KEY,
@@ -13,16 +13,21 @@ const DEAL: &str = "901";
 struct Fixture {
     state: Arc<AppState>,
     conn: SharedConn,
+    queries: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 async fn setup() -> Fixture {
-    let (audit, conn) = start_sqlite_audit().await;
+    let (audit, conn, queries) = start_sqlite_audit_with_queries().await;
     // 一覧の 10 秒の控えはプロセス共通。テストごとに空にする。
     list_cache().lock().await.clear();
     let mut state = crate::handlers::admin::contract_tests::test_state(Some(audit));
     Arc::get_mut(&mut state).unwrap().config.consulting_testers =
         crate::auth::consulting_testers::ConsultingTesters::from_list(MEMBER);
-    Fixture { state, conn }
+    Fixture {
+        state,
+        conn,
+        queries,
+    }
 }
 
 /// 一覧の控えがプロセス共通なので、このファイルのテストは 1 本ずつ走らせる。
@@ -247,6 +252,38 @@ async fn people_who_are_not_testers_keep_the_usual_way_without_a_deal() {
         let (st, v) = start(&f, google().await, body).await;
         assert_eq!(st, StatusCode::ACCEPTED);
         assert_eq!(deal_in_db(&f, v["id"].as_str().unwrap()), None);
+    }
+}
+
+/// 案件なしの使い方で監査 DB に送る SQL は、案件とつなぐ前と同じ回数・同じ順。
+/// 無効化・役割の照会は 5 分覚えるので、このテストだけのアドレスで数える。
+#[tokio::test(flavor = "multi_thread")]
+async fn the_usual_way_without_a_deal_adds_no_queries() {
+    let _g = guard().lock().await;
+    for (email, method) in [
+        ("plain-count@f-a-c.co.jp", LOGIN_METHOD_GOOGLE_OIDC),
+        ("plain-count2@f-a-c.co.jp", LOGIN_METHOD_PASSWORD_INTERNAL),
+    ] {
+        let f = setup().await;
+        seed(&f, A, "", "2026-12-01T00:00:00Z", DONE);
+        let sent = || std::mem::take(&mut *f.queries.lock().unwrap());
+        let s = session(email, method).await;
+        sent();
+        assert_eq!(list(&f, s.clone(), "").await.1, [A]);
+        let q = sent();
+        assert_eq!(q.len(), 1, "{q:?}");
+        assert!(q[0].contains("FROM jobgen_auto_runs"), "{q:?}");
+        // 控えがある間は 1 回も送らない。
+        assert_eq!(list(&f, s.clone(), "").await.1, [A]);
+        assert_eq!(sent(), Vec::<String>::new());
+        assert_eq!(get(&f, s.clone(), A).await.0, StatusCode::OK);
+        assert_eq!(sent().len(), 1);
+        // 始めるときの最初の書き込みも、実行の行だけ。
+        let body = json!({"stage":"first","posting_text":"合成の求人票"});
+        assert_eq!(start(&f, s, body).await.0, StatusCode::ACCEPTED);
+        let q = sent();
+        assert!(q[0].contains("INSERT INTO jobgen_auto_runs"), "{q:?}");
+        assert!(q.iter().all(|q| !q.contains("accounts")), "{q:?}");
     }
 }
 

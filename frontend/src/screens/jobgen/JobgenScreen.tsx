@@ -3,6 +3,7 @@
 // (旧新比較の Playwright と、外部の自動操作が同じセレクタで動くように)。
 import { type ChangeEvent, type ReactNode, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import type { NormalizeRequest } from '../../generated/NormalizeRequest';
+import { useConsultingTester } from '../../shell/consultingTester';
 import { postJobgen, type PostFn } from './api';
 import './jobgen.css';
 import { AutoDraftPanel, type AutoResult } from './AutoDraftPanel';
@@ -435,7 +436,10 @@ export function JobgenView({
   onOpenAuto?: (run: AutoRun, result: AutoResult) => void;
 }) {
   // 案件管理の案件から開いたときの ?deal= と ?run=。
-  const [draft] = useState(() => readDraftQuery(typeof window === 'undefined' ? '' : window.location.search));
+  const [query] = useState(() => readDraftQuery(typeof window === 'undefined' ? '' : window.location.search));
+  // テスターでない人には、案件つきの URL でも案件なしの画面と同じものを見せる (サーバーでも断る)。
+  const tester = useConsultingTester();
+  const draft = query.dealId && !tester ? { dealId: '', runId: '' } : query;
   const [elapsed, setElapsed] = useState(0);
   const busy = s.running || s.normalizing;
   useEffect(() => {
@@ -491,7 +495,7 @@ export function JobgenView({
           </div>
         </header>
 
-        {onOpenAuto ? <AutoDraftPanel onOpen={onOpenAuto} dealId={draft.dealId} runId={draft.runId} /> : null}
+        {onOpenAuto ? <AutoDraftPanel key={draft.dealId} onOpen={onOpenAuto} dealId={draft.dealId} runId={draft.runId} /> : null}
         {draft.dealId ? (
           <details className="jg-manual">
             <summary>この画面で工程を進めて作る（作ったものは案件に残りません）</summary>
