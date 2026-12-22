@@ -40,12 +40,15 @@ it('件数から一覧を開き、いつ終わったか・確認待ちか・動�
   const returned = screen.getByRole('region', { name: '掲載中に戻ったの一覧' }).textContent;
   expect(returned).toContain('再び掲載中');
   expect(returned).not.toContain('取り消し');
+  // 掲載前に戻しただけの求人も入るので、「終了と記録した」とは言わない。
+  expect(returned).toContain('掲載中でなくなったと記録してから、14日以内に');
 });
 it('0件になった案件には数えている媒体を書き、ほかの媒体の掲載か「分からない」を添える', () => {
   render(<Harness data={response(moves)} />);
   fireEvent.click(screen.getByRole('button', { name: /0件になった案件/ }));
   const list = screen.getByRole('region', { name: '数えている媒体で掲載中が0件になった案件の一覧' });
   expect(list.textContent).toContain('HRハッカー・AirWork・リクロジの掲載中の求人が');
+  expect(list.textContent).toContain('HRハッカーと AirWork の両方の番号を持つ求人も数えていない');
   expect(within(list).getAllByRole('row').slice(1).map(row => row.lastElementChild?.textContent)).toEqual(['ブルルに同じ会社名の掲載あり', '分からない']);
 });
 it('取得が止まったアカウント・読めないシート・確認中を区別して出す', () => {

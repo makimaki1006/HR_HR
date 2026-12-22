@@ -84,8 +84,8 @@ function MovesList({ data, open, moves, waiting, unknown, onClose, onOpenDeal, o
   const notes: Record<MoveKey, string> = {
     moves_published: '初めて取り込んだときに掲載中だった求人も含みます。',
     moves_ended: `「確認待ち」は、終了と記録してから${String(moves?.confirm_hours ?? 48)}時間以内か、その後も終了のままかをまだ確かめられていない求人です。媒体の一覧から一時的に消えただけで、戻ることがあります。`,
-    moves_returned: '終了と記録したあと、14日以内に掲載中へ戻った求人です。続けて掲載していたのか、いったん止めて載せ直したのかは区別できません。',
-    moves_zero: `契約中の案件のうち、${countedMedia}の掲載中の求人が、直近7日にすべて終わった案件です。アイデム・ブルルなど、ほかの媒体の求人は案件に結び付いていないため数えていません。同じ会社名の掲載が見つかったときだけ「ほかの媒体」に出します。`,
+    moves_returned: '掲載中でなくなったと記録してから、14日以内に掲載中へ戻った求人です。続けて掲載していたのか、いったん止めて載せ直したのかは区別できません。',
+    moves_zero: `契約中の案件のうち、${countedMedia}の掲載中の求人が、直近7日にすべて終わった案件です。アイデム・ブルルなど、ほかの媒体の求人は案件に結び付いていないため数えていません。同じ会社名の掲載が見つかったときだけ「ほかの媒体」に出します。HRハッカーと AirWork の両方の番号を持つ求人も数えていないため、その求人が掲載中でも、ここに出ることがあります。載せ替えと見分けるため、終わってからここに出るまで最大6時間ほどかかります。`,
   };
   return <section ref={reveal} className="jh-list" aria-label={`${title}の一覧`}>
     <div className="jh-list-head"><h3>{title}{!loading && !(unknown && total === 0) ? `（${String(total)}件）` : ''}</h3><CloseListButton label={`${title}の一覧`} onClick={onClose} /></div>

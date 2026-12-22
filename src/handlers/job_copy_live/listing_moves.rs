@@ -388,9 +388,11 @@ pub(super) fn compute(input: &Input, in_scope: impl Fn(&str) -> bool) -> Listing
             Kind::Other => {}
         }
     }
+    // 終わった求人の代わりに載せた新しい求人は、索引を作り直すまで見えない。索引がまだ公開中と言う間は、
+    // 集計で終わっていても 0 件とは言わない（作り直した索引には、終了も新しい求人も入る）。
     let live_deals: BTreeSet<&str> = records
         .iter()
-        .filter(|row| live_of(row))
+        .filter(|row| live_of(row) || row.publication_status.as_deref() == Some(LIVE))
         .flat_map(|row| row.deal_ids.iter().map(String::as_str))
         .collect();
     let zero_deals = companies.map(|_| {

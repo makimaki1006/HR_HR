@@ -315,13 +315,12 @@ fn a_stop_counts_for_an_active_deal_without_live_listings() {
 
 #[test]
 fn zero_deals_are_limited_to_active_deals_and_name_other_media() {
-    // 索引ではまだ公開中でも、新しい集計で終わっていれば 0 件とみなす。
     let records = rows(&[
-        ("1", HRH, "公開中", "2026-10-19", "A"),
-        ("2", HRH, "公開中", "2026-10-19", "closed"),
-        ("3", HRH, "公開中", "2026-10-19", "B"),
+        ("1", HRH, "公開終了", "2026-10-19", "A"),
+        ("2", HRH, "公開終了", "2026-10-19", "closed"),
+        ("3", HRH, "公開終了", "2026-10-19", "B"),
         ("4", HRH, "公開中", "2026-10-19", "B"),
-        ("5", HRH, "公開中", "2026-10-19", "C"),
+        ("5", HRH, "公開終了", "2026-10-19", "C"),
     ]);
     let logs = ["1", "2", "3", "5"].map(|id| log(id, LONG_LIVE, &[("10-19T00", "公開終了")]));
     let map = companies();
@@ -359,6 +358,44 @@ fn zero_deals_are_limited_to_active_deals_and_name_other_media() {
     .run();
     assert_eq!(waiting.zero_deals, None);
     assert_eq!(waiting.ended.len(), 4);
+}
+
+/// 終わった求人の代わりに別の求人を載せても、索引は最大 6 時間それを知らない。
+/// 索引がまだ「公開中」と言う間は 0 件と言わず、索引を作り直したら、本当に 0 件の案件だけを出す。
+#[test]
+fn a_replaced_listing_is_not_a_zero_deal_and_a_real_zero_appears_with_the_new_index() {
+    let logs = [
+        log("1", LONG_LIVE, &[("10-19T06", "公開終了")]),
+        log("2", LONG_LIVE, &[("10-19T06", "公開終了")]),
+        log("3", &[], &[("10-19T06", "公開中")]),
+    ];
+    let map = companies();
+    let zero = |records: &[Listing], index_at| {
+        let moves = Case {
+            index_at,
+            ..case(records, &logs, &map)
+        }
+        .run();
+        let deals: Vec<_> = moves.zero_deals.unwrap();
+        let deals = deals.into_iter().map(|z| z.deal.id).collect::<Vec<_>>();
+        assert_eq!(moves.ended.len(), 2, "終わった求人の一覧には、すぐ出す");
+        deals
+    };
+    // 古い索引: A の新しい求人 3 はまだ無い。A も B も、終わる前のまま。
+    let old = rows(&[
+        ("1", HRH, "公開中", "2026-10-18", "A"),
+        ("2", HRH, "公開中", "2026-10-18", "B"),
+    ]);
+    assert_eq!(zero(&old, "10-19T00"), [""; 0]);
+    // 作り直した索引: A には 3 があり、B には無い。集計より古くても新しくても同じ。
+    let new = rows(&[
+        ("1", HRH, "公開終了", "2026-10-19", "A"),
+        ("2", HRH, "公開終了", "2026-10-19", "B"),
+        ("3", HRH, "公開中", "2026-10-19", "A"),
+    ]);
+    for index_at in ["10-19T12", "10-20T02"] {
+        assert_eq!(zero(&new, index_at), ["B"], "{index_at}");
+    }
 }
 
 #[test]
