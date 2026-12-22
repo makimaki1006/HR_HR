@@ -2,10 +2,11 @@
 
 export type ListingSource = { media: 'hrh' | 'airwork' | 'reclogi' | 'jobgear' | 'bruru', 
 /**
- * ok: 取得できている / stopped: 取得が止まっている / no_end_check: 終わりを確かめる仕組みが無い /
- * not_tracked: 取得はできているが、変化を比べる記録が無い
+ * ok: 取得できている / partial: 一部のアカウントの取得が止まっている / stopped: 取得が止まっている /
+ * no_end_check: 終わりを確かめる仕組みが無い / not_tracked: 取得はできているが、変化を比べる記録が無い /
+ * unread: 取得の結果のシートを読めなかった / checking: シートを読んでいる途中
  */
-state: 'ok' | 'stopped' | 'no_end_check' | 'not_tracked', 
+state: 'ok' | 'partial' | 'stopped' | 'no_end_check' | 'not_tracked' | 'unread' | 'checking', 
 /**
  * 最後に見た日（YYYY-MM-DD）。
  */
@@ -17,4 +18,16 @@ live: number | null,
 /**
  * そのうち、UNSEEN_DAYS 日以上、媒体の一覧で見ていない求人の数。
  */
-unseen: number, };
+unseen: number, 
+/**
+ * AirWork だけ: 担当の範囲のアカウントの数。
+ */
+accounts: number | null, 
+/**
+ * 取得が止まっている（取れなかった）アカウントの数。ブルルは会社の数。
+ */
+stopped: number, 
+/**
+ * そのうち、最後に見た日が最も古いものの日付。
+ */
+stopped_last_seen: string | null, };

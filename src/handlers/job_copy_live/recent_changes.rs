@@ -573,14 +573,20 @@ pub(super) async fn read(
     query.validate()?;
     let service = listings::service(&access)?;
     let today = (Utc::now() + chrono::Duration::hours(9)).date_naive();
-    let mut data = answer(service, today, true).await;
-    let logs = {
+    // 掲載の動き（moves）はテスターだけ。ほかの人の応答と読み直しの条件は変えない。
+    let tester = crate::auth::consulting_testers::require(&session, &state)
+        .await
+        .is_ok();
+    let mut data = answer(service, today, tester).await;
+    let logs = if tester {
         let cache = service.recent_changes.state.lock().await;
         cache
             .snapshot
             .as_ref()
             .and_then(|(_, _, report)| report.statuses.clone())
             .zip(cache.built_at)
+    } else {
+        None
     };
     if query.owner.is_some() || query.owner_field.is_some() {
         let view = owner_todo::view(service).await;
@@ -605,14 +611,18 @@ pub(super) async fn read(
                 Some((&snapshot, &query, &email)),
             )
             .await;
-            listings::attach_moves(service, &mut data, logs, Some((&snapshot, &query, &email)))
-                .await;
+            if tester {
+                listings::attach_moves(service, &mut data, logs, Some((&snapshot, &query, &email)))
+                    .await;
+            }
         } else {
             data = json!({"status":if view.failed {"failed"} else {"preparing"}});
         }
     } else {
         listings::enrich_recent_changes(service, &mut data, today, None).await;
-        listings::attach_moves(service, &mut data, logs, None).await;
+        if tester {
+            listings::attach_moves(service, &mut data, logs, None).await;
+        }
     }
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(data)))
 }

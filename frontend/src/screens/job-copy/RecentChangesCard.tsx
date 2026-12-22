@@ -5,6 +5,7 @@ import { useCallback, useState } from 'react';
 import { useReportPolling } from './useReportPolling';
 import { apiGet, AuthRequiredError } from '../../api/client';
 import { formatDateTimeJst } from './format';
+import { movesPending } from './ListingMoves';
 import type { ListingMoves } from '../../generated/ListingMoves';
 
 export interface ChangedDeal { id: string; name: string | null; company: string | null }
@@ -24,7 +25,7 @@ export function useRecentChanges(reload: number, enabled = true, defaultToSelf =
     if (signal.aborted) return false;
     if (result.ok && ['ready', 'preparing', 'failed'].includes(result.data.status)) {
       setData(result.data); setLoadedQuery(ownerQuery); setError('');
-      return result.data.status === 'preparing' || (result.data.status === 'ready' && (!!result.data.refreshing || result.data.report.breakdown?.status === 'preparing'));
+      return result.data.status === 'preparing' || (result.data.status === 'ready' && (!!result.data.refreshing || result.data.report.breakdown?.status === 'preparing' || movesPending(result.data.moves)));
     }
     setData({ status: 'failed' }); setLoadedQuery(ownerQuery);
     setError(!result.ok && result.error instanceof AuthRequiredError ? 'Googleでログインしてから再取得してください。' : '変更のあった求人を読み込めませんでした。時間を置いて再読み込みしてください。');

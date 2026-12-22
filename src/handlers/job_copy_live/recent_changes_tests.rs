@@ -621,3 +621,75 @@ fn status_steps_keep_the_state_before_the_window_and_report_unreadable_history()
     );
     assert!(detect(&data, start, end).is_empty());
 }
+
+/// 掲載の動きはテスターだけ。ほかの人の応答に項目を足さず、古い保存の作り直し（HubSpot の読み取り）も始めない。
+#[tokio::test]
+async fn only_testers_get_the_moves_and_trigger_the_rebuild_for_them() {
+    use crate::auth::{consulting_testers::ConsultingTesters, LOGIN_METHOD_GOOGLE_OIDC};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let app = Router::new().fallback(axum::routing::any(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        async { Json(json!({"total":0,"results":[]})) }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = JobReadService::for_test(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    // 状態の記録が無い、期限内の古い保存。
+    {
+        let mut cache = service.recent_changes.state.lock().await;
+        let old: Report = serde_json::from_value(json!({"count":0,"listings":[]})).unwrap();
+        cache.snapshot = Some((owner_todo::today(Utc::now()), Instant::now(), Arc::new(old)));
+        cache.built_at = Some(Utc::now());
+    }
+    let mut state = crate::handlers::admin::contract_tests::test_state(None);
+    let config = &mut Arc::get_mut(&mut state).unwrap().config;
+    config.allowed_domains = vec!["example.test".into()];
+    config.consulting_testers = ConsultingTesters::from_list("tester@example.test");
+    let access = Access {
+        service: Some(Arc::new(service.clone())),
+        moc_path: None,
+        moc_drive: Ok(None),
+        snapshot_reader: None,
+        snapshot_cache: Default::default(),
+        resolved_jobs: Default::default(),
+        images: None,
+        drive_listings: BTreeSet::new(),
+        drive_config_error: None,
+    };
+    let get = |email: &'static str| {
+        let (state, access) = (state.clone(), access.clone());
+        async move {
+            let store = Arc::new(tower_sessions::MemoryStore::default());
+            let session = Session::new(None, store, None);
+            session.insert(SESSION_USER_KEY, email).await.unwrap();
+            session
+                .insert(SESSION_LOGIN_METHOD_KEY, LOGIN_METHOD_GOOGLE_OIDC)
+                .await
+                .unwrap();
+            let query = Query(serde_json::from_value(json!({})).unwrap());
+            let response = read(State(state), Extension(access), session, query)
+                .await
+                .ok()
+                .unwrap()
+                .into_response();
+            let body = axum::body::to_bytes(response.into_body(), 100_000);
+            serde_json::from_slice::<Value>(&body.await.unwrap()).unwrap()
+        }
+    };
+    let other = get("other@example.test").await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(other["status"], "ready");
+    assert!(other.get("moves").is_none());
+    assert_eq!(other["refreshing"], false);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let tester = get("tester@example.test").await;
+    assert_eq!(tester["moves"], Value::Null);
+    assert!(tester.get("moves").is_some());
+    assert_eq!(tester["refreshing"], true);
+    settle(&service).await;
+    assert!(calls.load(Ordering::SeqCst) > 0);
+    server.abort();
+}

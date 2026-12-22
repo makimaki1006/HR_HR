@@ -3,4 +3,12 @@ import type { ListingMove } from "./ListingMove";
 import type { ListingSource } from "./ListingSource";
 import type { ListingZeroDeal } from "./ListingZeroDeal";
 
-export type ListingMoves = { published: Array<ListingMove>, ended: Array<ListingMove>, returned: Array<ListingMove>, zero_deals: Array<ListingZeroDeal>, sources: Array<ListingSource>, confirm_hours: number, unseen_days: number, };
+export type ListingMoves = { published: Array<ListingMove>, ended: Array<ListingMove>, returned: Array<ListingMove>, 
+/**
+ * null は、契約中の案件かがまだ分からない（事業所の情報を読んでいる途中）。
+ */
+zero_deals: Array<ListingZeroDeal> | null, 
+/**
+ * 取得が止まっている所があり、0 件でも「動きなし」とは言えない。
+ */
+zero_unknown: boolean, sources: Array<ListingSource>, confirm_hours: number, unseen_days: number, };

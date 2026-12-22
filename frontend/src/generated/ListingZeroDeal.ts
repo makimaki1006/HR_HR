@@ -10,4 +10,8 @@ at: string, end_state: ListingEndState,
 /**
  * 直近7日に公開中でなくなった求人の数。
  */
-ended: number, };
+ended: number, 
+/**
+ * 同じ会社名で掲載中の求人が、案件に結び付いていない媒体にあれば、その媒体。空は「無い」ではなく「分からない」。
+ */
+elsewhere: ('jobgear' | 'bruru')[], };

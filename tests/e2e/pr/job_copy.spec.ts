@@ -480,8 +480,8 @@ test('ホームは初回準備の2秒後にカードと顧客表を表示する'
   const moreLine = (recent: string) => [`${title('zero_stay')} 2件`, `${title('less')} 3件`, `${title('more')} 8件`, `${title('flat')} 12件`, `${title('stale')} 1件`, `直近7日に変更 ${recent}`];
   await expect(cardCounts).toHaveText(['1件', '2件'], { timeout: 4_000 });
   await expect(moreChips).toHaveText(moreLine('集計中'));
-  // 掲載の動きは同じ集計から出すので、終わるまでは件数を出さない。
-  await expect(page.getByRole('group', { name: '掲載の動き（直近7日）' }).locator('.jc-chip')).toHaveText(['新しく掲載 集計中', '掲載が終わった 集計中', '掲載中に戻った 集計中', '掲載中が0件になった案件 集計中']);
+  // 掲載の動きはテスターだけに出す（このログインはテスターではない）。
+  await expect(page.getByText('掲載の動き（直近7日）')).toHaveCount(0);
   await expect(page.locator('.jh-customer-table')).toHaveCount(0);
   await page.getByRole('button', { name: '顧客の一覧を開く ▾' }).click();
   await expect(page.locator('.jh-customer-table tbody tr')).toHaveCount(2);
