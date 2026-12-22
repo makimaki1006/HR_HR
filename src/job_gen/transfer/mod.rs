@@ -81,6 +81,20 @@ impl Source {
             .filter(|(_, text)| !text.is_empty())
             .collect()
     }
+    /// 求人の条件が書かれている文を、項目ごとに分けたもの（列名, 文）。
+    /// 補足は見出しと中身で 1 つ。見出しが項目の名前だけのときは中身だけ。
+    fn units(&self) -> Vec<(&str, String)> {
+        let free = |c: &str| c.starts_with("仕事情報補足") || c.starts_with("自由項目");
+        HRHACKER_COLUMNS
+            .iter()
+            .filter(|c| !free(c) && !NOT_CONDITIONS.contains(c) && !self.get(c).is_empty())
+            .map(|c| (*c, self.get(c).to_owned()))
+            .chain(self.free_items().into_iter().map(|(title, text)| {
+                let title = Some(title).filter(|t| !PLAIN_TITLES.contains(&plain(t).as_str()));
+                ("補足", join(&[title.unwrap_or_default(), text], "\n"))
+            }))
+            .collect()
+    }
     fn holidays(&self) -> String {
         self.titled(HOLIDAY)
     }
@@ -266,6 +280,21 @@ fn plain(value: &str) -> String {
         .filter(|c| !c.is_whitespace() && !"・･■□●○◆◇◎★☆▼▽▪•※*＊【】[]〈〉<>《》。".contains(*c))
         .collect()
 }
+/// 条件・例外・対象を限る言葉が 1 つでもあるか。あれば、その項目の文から選択肢を決めない。
+/// 聞かなくてよいものまで聞くことはあるが、条件を落として「あり」にすることを防ぐ。
+fn limited(text: &str) -> bool {
+    static WORDS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"条件|要件|例外|但|ただ|除く|除き|除外|を除|免除|のみ|限|だけ|対象|該当|場合|一部|原則|基本的|",
+            r"以上|以下|以内|以外|未満|未加入|超|最大|最低|最長|まで|から|より|",
+            r"なし|無し|無い|無く|ない|ません|不可|不要|別途|別に|異な|変わ|相談|規定|規程|基準|準ず|準じ|による|によっ|応じ|",
+            r"試用|研修|期間|時間|週\s*\d|\d\s*日|か月|ヶ月|カ月|ヵ月|箇月|年目|入社|後|予定|希望|必要|",
+            r"勤務|法定|正社員|契約|パート|アルバイト|フルタイム|常勤|の方|加入|適用|詳細|詳しく|※|\*|\(|\)|\[|\]|〔|注"
+        ))
+        .expect("regex")
+    });
+    WORDS.is_match(&text.nfkc().collect::<String>())
+}
 const HOLIDAY: &[&str] = &["休日", "休暇"];
 const WELFARE: &[&str] = &["福利厚生", "待遇", "手当", "保険"];
 
@@ -397,12 +426,145 @@ impl Field {
     }
 }
 
-/// 業務と就業場所の「変更の範囲」が書いてあるか。元の求人に無いものは足さず、人に確かめてもらう。
-fn has_scope(value: &str) -> bool {
-    value.contains("変更の範囲") || value.contains("変更範囲")
+/// 募集のときに必ず書く内容。どの媒体も [`Medium::writes`] で、1 つ残らず書く場所を決める。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Must {
+    Work,
+    Scope,
+    Employment,
+    Contract,
+    Trial,
+    Place,
+    Hours,
+    Break,
+    Overtime,
+    Holiday,
+    Pay,
+    Insurance,
+    Smoking,
+    Company,
 }
-const NO_SCOPE: &str =
-    "業務と就業場所の「変更の範囲」が書かれていません。募集のときに必ず書く内容です。確かめて書いてください。";
+const MUST_WRITE: [Must; 14] = [
+    Must::Work,
+    Must::Scope,
+    Must::Employment,
+    Must::Contract,
+    Must::Trial,
+    Must::Place,
+    Must::Hours,
+    Must::Break,
+    Must::Overtime,
+    Must::Holiday,
+    Must::Pay,
+    Must::Insurance,
+    Must::Smoking,
+    Must::Company,
+];
+/// 必ず書く内容を、その媒体のどこに書くか。
+enum Where {
+    /// それだけを書く欄がある。どの欄も空にできない。
+    Fields(&'static [&'static str]),
+    /// 専用の欄が無い。並べた欄のどれかの文に書く（書かれていなければ 1 つ目の欄に出す）。
+    Text(&'static [&'static str]),
+    /// 媒体の側で決まる・ほかの決まりで見ている（理由）。
+    Elsewhere(#[allow(dead_code)] &'static str),
+}
+impl Must {
+    /// (画面に出す名前, 文の中で書いてあるとみなす言葉)。
+    fn words(self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Must::Work => ("仕事内容", &["仕事内容"]),
+            Must::Scope => (
+                "業務と就業場所の「変更の範囲」",
+                &["変更の範囲", "変更範囲"],
+            ),
+            Must::Employment => ("雇用形態", &["雇用形態"]),
+            Must::Contract => (
+                "契約の期間（定めの有無、定めがあれば期間と更新）",
+                &[
+                    "契約期間",
+                    "雇用期間",
+                    "契約の期間",
+                    "期間の定め",
+                    "無期",
+                    "有期",
+                ],
+            ),
+            Must::Trial => (
+                "試用期間（無いときは「試用期間なし」）",
+                &["試用", "研修期間"],
+            ),
+            Must::Place => ("勤務地", &["勤務地", "就業場所"]),
+            Must::Hours => ("勤務時間", &["勤務時間", "就業時間"]),
+            Must::Break => ("休憩時間", &["休憩"]),
+            Must::Overtime => ("残業の有無", &["残業", "時間外"]),
+            Must::Holiday => ("休日", &["休日", "休暇", "週休"]),
+            Must::Pay => ("給与", &["給与"]),
+            Must::Insurance => (
+                "加入する保険",
+                &[
+                    "社会保険",
+                    "社保",
+                    "各種保険",
+                    "健康保険",
+                    "厚生年金",
+                    "雇用保険",
+                    "労災",
+                ],
+            ),
+            Must::Smoking => ("受動喫煙対策", &["喫煙", "禁煙"]),
+            Must::Company => ("募集する会社の名前", &["会社名"]),
+        }
+    }
+    /// 直すまで進ませないか。休憩と残業は書き方が多く、言葉だけでは「無い」と言い切れないので、人が見れば進める。
+    /// 契約の期間は、正社員なら「定めなし」が多いので同じ扱いにする（AirWork の決まりとそろえる）。
+    fn stops(self, source: &Source) -> bool {
+        match self {
+            Must::Break | Must::Overtime => false,
+            Must::Contract => source.get("雇用形態") != "正社員",
+            _ => true,
+        }
+    }
+}
+/// 空のままにできない欄。
+fn must_fields(m: &Medium, source: &Source) -> BTreeSet<&'static str> {
+    MUST_WRITE
+        .into_iter()
+        .filter(|must| must.stops(source))
+        .filter_map(|must| match (m.writes)(must) {
+            Where::Fields(keys) => Some(keys),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect()
+}
+/// 必ず書く内容のうち、書かれていないもの（出す欄, 理由）。専用の欄の空欄は [`field_checks`] と、その欄の理由で出る。
+fn missing(m: &Medium, source: &Source, values: &Row) -> Vec<(&'static str, Check)> {
+    let get = |key: &str| values.get(key).map(|v| v.trim()).unwrap_or("");
+    MUST_WRITE
+        .into_iter()
+        .filter_map(|must| {
+            let (label, words) = must.words();
+            let stop = must.stops(source);
+            let key = match (m.writes)(must) {
+                Where::Fields(_) | Where::Elsewhere(_) => return None,
+                Where::Text(keys) => {
+                    if keys.iter().any(|k| words.iter().any(|w| get(k).contains(w))) {
+                        return None;
+                    }
+                    keys[0]
+                }
+            };
+            let text = if stop {
+                format!("{label}が書かれていません。募集のときに必ず書く内容です。確かめて書いてください。")
+            } else {
+                format!("{label}が見当たりません。募集のときに書く内容です。書いてあるかを確かめてください。")
+            };
+            Some((key, Check { text, stop }))
+        })
+        .collect()
+}
 /// Excel の 1 つの欄に入る字の数。
 const CELL_MAX: usize = 32_767;
 /// すべて文字として書いた Excel（「01」が数字の 1 に、「=」で始まる文が式にならない）。
@@ -435,6 +597,8 @@ struct Medium {
     rules: fn(&Field, &str, &Source) -> Vec<String>,
     /// 項目どうしの決まり（値の組 → (項目, 理由)）。直すまで確認済みにできない。
     cross: fn(&Row) -> Vec<(&'static str, String)>,
+    /// 募集のときに必ず書く内容（[`Must`]）を、この媒体のどこに書くか。
+    writes: fn(Must) -> Where,
     /// この媒体の項目に写すか、読めないときに理由へ元の値を添える列（給与・試用・補足の見出しの列は除く）。
     /// ここに無い列に値があれば「写していない元の項目」として出す（[`left_out`]）。
     covers: &'static [&'static str],
@@ -628,18 +792,28 @@ pub fn review(
     // 元の求人の数字に、求人票の住所の数字を足したもの。人が直した文の数字の照合に使う。
     let facts = format!("{body}\n{}", source.place());
     let cross = (m.cross)(values);
+    let mut absent = missing(m, source, values);
+    let required = must_fields(m, source);
     Some(
         (m.fields)()
             .iter()
             .map(|f| {
+                let need = if required.contains(f.key) {
+                    Need::Yes
+                } else {
+                    f.need
+                };
                 let made = (f.make)(source);
                 let value = values.get(f.key).cloned().unwrap_or_default();
-                let mut checks = field_checks(m, f, &made, &value, source, &facts, ng);
+                let mut checks = field_checks(m, f, need, &made, &value, source, &facts, ng);
                 for (_, reason) in cross.iter().filter(|(key, _)| *key == f.key) {
                     checks.push(Check {
                         text: reason.clone(),
                         stop: true,
                     });
+                }
+                while let Some(i) = absent.iter().position(|(key, _)| *key == f.key) {
+                    checks.push(absent.remove(i).1);
                 }
                 let stops: BTreeSet<String> = checks
                     .iter()
@@ -658,7 +832,7 @@ pub fn review(
                     group: f.group.into(),
                     kind: f.kind,
                     from: f.from.into(),
-                    need: f.need,
+                    need,
                     max_chars: f.max.map(|n| n as u32),
                     options: f
                         .options
@@ -681,6 +855,7 @@ pub fn review(
 fn field_checks(
     m: &Medium,
     f: &Field,
+    need: Need,
     made: &Made,
     value: &str,
     source: &Source,
@@ -692,7 +867,7 @@ fn field_checks(
     let untouched = value == made.value;
     let empty = value.trim().is_empty();
     // 必ず書く項目の空欄は、理由が何であっても直すまで進ませない。
-    let missing = empty && f.need == Need::Yes;
+    let missing = empty && need == Need::Yes;
     if untouched {
         if let Some(reason) = &made.reason {
             add(missing, reason.clone());
@@ -910,6 +1085,8 @@ pub fn source_changes(before: &Source, after: &Source) -> Vec<SourceChange> {
     pairs.extend(
         HRHACKER_COLUMNS
             .iter()
+            // 制作メモや公開の設定など、求人の条件でない列の変化では止めない。
+            .filter(|c| !NOT_CONDITIONS.contains(c))
             .map(|c| (*c, before.get(c), after.get(c))),
     );
     pairs
@@ -954,6 +1131,55 @@ pub fn export(medium_id: &str, format: &str, values: &Row) -> anyhow::Result<Fil
     let m = medium(medium_id).ok_or_else(|| anyhow::anyhow!("知らない媒体"))?;
     anyhow::ensure!(m.files.iter().any(|(id, _)| *id == format), "知らない形式");
     (m.export)(format, values)
+}
+
+/// 確認の前に人が見るための表。媒体に取り込めない縦の並びで、名前と先頭に「未確認」と書く。
+pub fn preview(draft: &TransferDraft) -> anyhow::Result<File> {
+    /// 1 つの欄に入り切らない長い文は、次の行に続ける。
+    fn cells(value: &str) -> Vec<String> {
+        let chars: Vec<char> = value.chars().collect();
+        if chars.is_empty() {
+            return vec![String::new()];
+        }
+        chars
+            .chunks(CELL_MAX / 2)
+            .map(|c| c.iter().collect())
+            .collect()
+    }
+    let mut rows: Vec<Vec<String>> = vec![
+        vec![
+            "未確認　この案は確認が済んでいません。媒体に取り込んだり、写したりしないでください。"
+                .into(),
+        ],
+        vec![format!(
+            "{}の案（元の求人：{}、HRハッカーの求人番号 {}）",
+            draft.medium_name, draft.source_name, draft.source_hrh_id
+        )],
+        vec!["項目".into(), "内容".into(), "要確認".into()],
+    ];
+    for finding in &draft.source_findings {
+        for cell in cells(finding) {
+            rows.push(vec!["元の求人で確かめること".into(), String::new(), cell]);
+        }
+    }
+    for f in &draft.fields {
+        let name = f.options.iter().find(|(code, _)| *code == f.value);
+        let value = name.map_or(f.value.clone(), |(_, name)| name.clone());
+        let (values, checks) = (cells(&value), cells(&f.checks.join("\n")));
+        for i in 0..values.len().max(checks.len()) {
+            let at = |v: &[String]| v.get(i).cloned().unwrap_or_default();
+            rows.push(vec![f.label.clone(), at(&values), at(&checks)]);
+        }
+    }
+    let rows: Vec<Vec<&str>> = rows
+        .iter()
+        .map(|r| r.iter().map(String::as_str).collect())
+        .collect();
+    Ok(File {
+        name: format!("未確認_{}.xlsx", draft.medium),
+        mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        bytes: xlsx(&rows)?,
+    })
 }
 
 /// 短くできる項目か。事実・人が決める項目は断る。

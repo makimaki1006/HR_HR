@@ -163,25 +163,6 @@ async fn a_draft_is_made_edited_and_exported_from_one_hrh_listing() {
     .await
     .unwrap();
     assert_eq!(listed["drafts"].as_array().unwrap().len(), 1);
-    let response = file(
-        State(state.clone()),
-        Extension(access.clone()),
-        member(USER).await,
-        Path(("1001".into(), "aidem".into(), "csv".into())),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        response.headers()[header::CONTENT_DISPOSITION],
-        "attachment; filename=\"aidem_from_1001.csv\""
-    );
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    assert_eq!(
-        crate::listing_jobgear::parse_csv(&bytes).unwrap()[0].fields["職種"],
-        crate::listing_bruru::Field::Ok("倉庫の仕分け".into())
-    );
     // 事実の項目は AI に渡さない（鍵が無くても先に断る）。
     let fixed = shorten(
         State(state),
@@ -607,4 +588,198 @@ async fn only_testers_can_use_any_of_the_apis() {
         assert_eq!(body(result).await, Err((403, "consulting_tester_only")));
     }
     assert!(paths.lock().unwrap().is_empty());
+}
+
+/// 確認の無かった媒体も、直す所のある案・元の求人が変わった案は、媒体に入れるファイルにしない。
+#[tokio::test(flavor = "multi_thread")]
+async fn every_medium_needs_a_confirmation_and_an_unchanged_source() {
+    let pay = Arc::new(std::sync::Mutex::new("250000".to_owned()));
+    let c = airwork_setup_with(&["login-sample"], pay.clone()).await;
+    for (medium, _) in core::media() {
+        if core::needs_account(medium) {
+            continue;
+        }
+        *pay.lock().unwrap() = "250000".into();
+        let path = || Path(("1001".to_owned(), medium.to_owned()));
+        let (s, a) = (|| State(c.0.clone()), || Extension(c.1.clone()));
+        let made = body(
+            create(
+                s(),
+                a(),
+                member(USER).await,
+                path(),
+                fetch(),
+                Json(CreateBody { replaces: None }),
+            )
+            .await,
+        )
+        .await
+        .unwrap();
+        let formats: Vec<String> = made["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f[0].as_str().unwrap().to_owned())
+            .chain(["copy".to_owned()])
+            .collect();
+        let get = |format: String| {
+            let c = c.clone();
+            async move {
+                let path = Path(("1001".to_owned(), medium.to_owned(), format));
+                file(State(c.0), Extension(c.1), member(USER).await, path).await
+            }
+        };
+        let confirm = |draft: Value| {
+            let c = c.clone();
+            async move {
+                let base = draft["updated_at"].as_str().unwrap().to_owned();
+                let seen = seen_all(&draft);
+                body(
+                    confirm(
+                        State(c.0),
+                        Extension(c.1),
+                        member(USER).await,
+                        Path(("1001".to_owned(), medium.to_owned())),
+                        fetch(),
+                        Json(ConfirmBody { base, seen }),
+                    )
+                    .await,
+                )
+                .await
+            }
+        };
+        let refused = |r: Result<Response, ReadError>| r.err().map(|e| (e.0.as_u16(), e.1));
+        for f in &formats {
+            assert_eq!(
+                refused(get(f.clone()).await),
+                Some((409, "transfer_not_confirmed")),
+                "{medium} {f}"
+            );
+        }
+        assert_eq!(
+            confirm(made.clone()).await,
+            Err((422, "transfer_must_fix")),
+            "{medium}"
+        );
+
+        // 途中の案は、名前と先頭に「未確認」と書いた、媒体に取り込めない表で見られる。
+        let preview = get("preview".into()).await.unwrap();
+        let name = preview.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            name.contains("filename*=UTF-8''%E6%9C%AA%E7%A2%BA%E8%AA%8D_"),
+            "{name}"
+        );
+        let bytes = axum::body::to_bytes(preview.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        use calamine::Reader;
+        let mut book = calamine::Xlsx::new(std::io::Cursor::new(bytes.to_vec())).unwrap();
+        let sheet = book.worksheet_range("Sheet1").unwrap();
+        assert!(sheet.get((0, 0)).unwrap().to_string().starts_with("未確認"));
+
+        // 必ず書く項目を埋める（作り物）。
+        let fill = |title: &str| -> Row {
+            made["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| {
+                    let key = f["key"].as_str().unwrap();
+                    let value = f["value"].as_str().unwrap();
+                    let value = match key {
+                        "VAL02" | "title" | "求人情報タイトル" => title,
+                        "雇用形態コード" => "1",
+                        "掲載社名" | "company" | "勤務先名" => "見本の会社",
+                        "VAL10" | "place" => "千葉県見本市見本町1-2-3",
+                        "番地・建物" => "1-2-3",
+                        "VAL25" | "勤務時間" => "8:00〜17:00（休憩60分）残業なし",
+                        "VAL33" | "休日・休暇" => "土日の休日",
+                        "VAL06" | "加入保険" => "健康保険・厚生年金・雇用保険・労災保険",
+                        "VAL53" => "試用期間なし\n受動喫煙対策：敷地内禁煙",
+                        "試用期間" => "なし",
+                        "受動喫煙防止措置事項" => "敷地内禁煙",
+                        "conditions" => "【勤務時間】\n8:00〜17:00（休憩60分）残業なし\n【休日】土日\n【待遇】社会保険完備\n試用期間なし\n敷地内禁煙",
+                        _ => value,
+                    };
+                    (key.to_owned(), value.to_owned())
+                })
+                .collect()
+        };
+        let store = |values: Row, base: Value| {
+            let c = c.clone();
+            async move {
+                let base = base.as_str().unwrap().to_owned();
+                body(
+                    save(
+                        State(c.0),
+                        Extension(c.1),
+                        member(USER).await,
+                        Path(("1001".to_owned(), medium.to_owned())),
+                        fetch(),
+                        Json(SaveBody {
+                            values,
+                            account: None,
+                            base,
+                        }),
+                    )
+                    .await,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let banned = store(fill("女性歓迎の仕分け"), made["updated_at"].clone()).await;
+        assert_eq!(
+            confirm(banned.clone()).await,
+            Err((422, "transfer_must_fix")),
+            "{medium}"
+        );
+        let good = store(fill("倉庫の仕分け"), banned["updated_at"].clone()).await;
+        let stops: Vec<&Value> = good["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["stops"] != json!([]))
+            .collect();
+        assert!(stops.is_empty(), "{medium} {stops:?}");
+        *pay.lock().unwrap() = "200000".into();
+        assert_eq!(
+            confirm(good.clone()).await.unwrap()["code"],
+            "transfer_source_changed"
+        );
+        *pay.lock().unwrap() = "250000".into();
+        let done = confirm(good).await.unwrap();
+        assert_eq!(done["confirmation"]["by"], USER);
+        for f in &formats {
+            let sent = get(f.clone()).await.unwrap();
+            if f == "copy" {
+                let values = body(Ok(sent)).await.unwrap()["values"].to_string();
+                assert!(values.contains("倉庫の仕分け"));
+            } else {
+                let name = sent.headers()[header::CONTENT_DISPOSITION]
+                    .to_str()
+                    .unwrap();
+                let want = format!("attachment; filename=\"{medium}_from_1001.");
+                assert!(name.starts_with(&want), "{name}");
+            }
+        }
+        // 出すときにも元の求人を読み直す。
+        *pay.lock().unwrap() = "200000".into();
+        for f in &formats {
+            assert_eq!(
+                body(get(f.clone()).await).await.unwrap()["code"],
+                "transfer_source_changed",
+                "{medium} {f}"
+            );
+        }
+        // 転載作業へ渡すのは、アカウントを決める媒体だけ。
+        *pay.lock().unwrap() = "250000".into();
+        assert_eq!(
+            refused(get(HANDOFF.into()).await),
+            Some((404, "transfer_file_unavailable"))
+        );
+    }
 }

@@ -1,7 +1,7 @@
 //! アイデム（jobギア求人管理）。列は「媒体別求人CSVダウンロード」の 148 列（2026-11-20 の書き出し）。
 //! アップロードが同じ形かは公開資料で確かめられていない。コード表も公開されていないので空欄にする。
 use super::{
-    has_scope, join, number, Field, File, Kind::*, Made, Medium, Need, Row, Source, NO_SCOPE,
+    join, limited, number, Field, File, Kind::*, Made, Medium, Must, Need, Row, Source, Where,
 };
 
 const COLUMNS: &str = include_str!("aidem_columns.tsv");
@@ -10,6 +10,7 @@ pub(super) static MEDIUM: Medium = Medium {
     id: "aidem",
     name: "アイデム",
     notes: &[
+        "CSV は、確認済みにしてから出せます。",
         "CSV はアイデムの管理画面から書き出したものと同じ 148 列です。このまま取り込めるかは、まだ確かめていません。",
         "取り込み用の CSV は、表計算ソフトで開いて保存し直さないでください（頭の 0 が落ちる・文が式になることがあります）。",
         "雇用形態・職種・勤務地などの番号の一覧は公開されていないため、空欄にしています。",
@@ -17,6 +18,7 @@ pub(super) static MEDIUM: Medium = Medium {
     fields,
     rules,
     cross: |_| Vec::new(),
+    writes,
     covers: &[
         "案件名", "雇用形態", "最寄り駅", "通勤経路", "仕事内容", "勤務時間", "応募資格", "受動喫煙対策",
         "受動喫煙についての補足情報", "キャッチコピー", "メリット", "画像1", "画像2", "画像3", "応募方法",
@@ -71,6 +73,27 @@ const FLAGS: [(&str, &str); 25] = [
     ("VAL49", "WワークOK"),
 ];
 
+fn writes(must: Must) -> Where {
+    match must {
+        Must::Work => Where::Fields(&["VAL03"]),
+        Must::Scope => Where::Text(&["VAL03", "VAL53"]),
+        Must::Employment => Where::Fields(&["雇用形態コード"]),
+        Must::Contract => Where::Text(&[
+            "VAL53", "VAL03", "VAL05", "VAL06", "VAL35", "VAL36", "VAL37", "VAL38", "VAL39",
+            "VAL45",
+        ]),
+        Must::Trial => Where::Text(&["VAL53", "VAL03", "VAL05", "VAL06"]),
+        Must::Place => Where::Fields(&["VAL10"]),
+        Must::Hours => Where::Fields(&["VAL25"]),
+        Must::Break => Where::Text(&["VAL25", "VAL53", "VAL03"]),
+        Must::Overtime => Where::Text(&["VAL25", "VAL04", "VAL53", "VAL03", "VAL06"]),
+        Must::Holiday => Where::Fields(&["VAL33"]),
+        Must::Pay => Where::Fields(&["給与種別", "給与下限", "VAL04"]),
+        Must::Insurance => Where::Text(&["VAL06", "VAL53", "VAL04", "VAL34"]),
+        Must::Smoking => Where::Text(&["VAL53", "VAL03", "VAL06"]),
+        Must::Company => Where::Fields(&["掲載社名"]),
+    }
+}
 fn salary_code(kind: &str) -> Option<&'static str> {
     match kind {
         // 「年俸」は契約の額で、「年収」と同じとは言い切れないので入れない。
@@ -346,7 +369,15 @@ fn fields() -> Vec<Field> {
                 move |s| {
                     let hit = s.get("給与形態") == kind
                         && number(s.get("基本給与 最小")).is_some_and(|n| n >= line);
-                    Made::new(if hit { "1" } else { "" })
+                    // 額に条件が付く求人では、下限の額だけで「○円以上」と言い切らない。
+                    let conditional = limited(s.get("給与補足"))
+                        || (1..=3).any(|n| !s.get(&format!("条件付き給与{n} 条件")).is_empty())
+                        || !s.get("試用・研修期の基本給与 最小").is_empty();
+                    if hit && conditional {
+                        Made::blank("元の求人の給与に条件があります。給与（表示用）を読んで選んでください。")
+                    } else {
+                        Made::new(if hit { "1" } else { "" })
+                    }
                 },
             )
             .options(FLAG)
@@ -509,9 +540,6 @@ fn unmappable(value: &str) -> String {
 }
 fn rules(f: &Field, value: &str, _: &Source) -> Vec<String> {
     let mut out = Vec::new();
-    if f.key == "VAL03" && !has_scope(value) {
-        out.push(NO_SCOPE.into());
-    }
     let bad = unmappable(value);
     if !bad.is_empty() {
         out.push(format!("アイデムの CSV に入らない文字：{bad}"));

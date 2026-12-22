@@ -40,6 +40,10 @@ function messageOf(error: ApiError): string {
 function changesOf(body: unknown): TransferSourceChange[] {
   return typeof body === 'object' && body !== null && 'changes' in body && Array.isArray(body.changes) ? body.changes as TransferSourceChange[] : [];
 }
+function fileName(disposition: string): string {
+  const encoded = /filename\*=UTF-8''([^;]+)/.exec(disposition)?.[1];
+  return encoded ? decodeURIComponent(encoded) : /filename="([^"]+)"/.exec(disposition)?.[1] ?? 'draft';
+}
 /** 元の求人についての要確認に付ける印の名前（サーバと同じ）。 */
 const SOURCE = 'source_findings';
 /** 文を区切り、もう一方の文に無いところに印を付ける。 */
@@ -72,7 +76,7 @@ function OptionInput({ field, value, onChange }: { field: TransferField; value: 
   </>;
 }
 
-function FieldRow({ field, value, path, copyable, confirmable, seen, onSeen, onChange }: { field: TransferField; value: string; path: string; copyable: boolean; confirmable: boolean; seen: boolean; onSeen: ((seen: boolean) => void) | null; onChange: (value: string) => void }) {
+function FieldRow({ field, value, path, copyable, copyReady, seen, onSeen, onChange }: { field: TransferField; value: string; path: string; copyable: boolean; copyReady: boolean; seen: boolean; onSeen: ((seen: boolean) => void) | null; onChange: (value: string) => void }) {
   const [target, setTarget] = useState(String(field.max_chars ?? ''));
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
@@ -91,13 +95,18 @@ function FieldRow({ field, value, path, copyable, confirmable, seen, onSeen, onC
     setMessage(['短くした文を入れました。元の文と見比べてから保存してください。', ...result.data.issues].join(' '));
   }
   async function copy() {
-    try { await navigator.clipboard.writeText(value); setMessage('コピーしました。'); } catch { setMessage('コピーできませんでした。欄の文字を選んでコピーしてください。'); }
+    // ファイルと同じく、確認済みで元の求人も変わっていないときだけ、サーバの文を写す。
+    setBusy(true); setMessage('');
+    const result = await apiGet<{ values: Record<string, string> }>(`${path}/files/copy`, { timeoutMs: 60_000 });
+    setBusy(false);
+    if (!result.ok) { setMessage(messageOf(result.error)); return; }
+    try { await navigator.clipboard.writeText(result.data.values[field.key] ?? ''); setMessage('コピーしました。'); } catch { setMessage('コピーできませんでした。欄の文字を選んでコピーしてください。'); }
   }
   return <div className={review ? 'td-row td-review' : 'td-row'}>
     <div className="td-name">
       <strong>{field.label}</strong>
       {field.need === 'yes' && <span className="td-need">必須</span>}
-      {review && <span className="td-mark">{stopped ? (confirmable ? '直すまで確認できない' : '要修正') : seen ? '見ました' : '要確認'}</span>}
+      {review && <span className="td-mark">{stopped ? '直すまで確認できない' : seen ? '見ました' : '要確認'}</span>}
       {field.from && <small>元：{field.from}</small>}
     </div>
     <div className="td-value">
@@ -119,7 +128,7 @@ function FieldRow({ field, value, path, copyable, confirmable, seen, onSeen, onC
           <label>短くする長さ<input inputMode="numeric" aria-label={`${field.label}を短くする長さ`} value={target} onChange={event => { setTarget(event.target.value); }} />字</label>
           <button type="button" className="jc-button" disabled={busy || !(goal >= 10 && goal < length)} onClick={() => { void shorten(); }}>{busy ? '短くしています' : 'AIで短くする'}</button>
         </>}
-        {copyable && <button type="button" className="jc-button" onClick={() => { void copy(); }}>コピー</button>}
+        {copyable && <button type="button" className="jc-button" disabled={busy || !copyReady} onClick={() => { void copy(); }}>コピー</button>}
       </div>}
       {message && <p role="status" className="td-hint">{message}</p>}
     </div>
@@ -208,7 +217,7 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
       } else {
         const url = URL.createObjectURL(await response.blob());
         const link = document.createElement('a');
-        link.href = url; link.download = /filename="([^"]+)"/.exec(response.headers.get('Content-Disposition') ?? '')?.[1] ?? 'draft'; link.click();
+        link.href = url; link.download = fileName(response.headers.get('Content-Disposition') ?? ''); link.click();
         window.setTimeout(() => { URL.revokeObjectURL(url); }, 1000);
       }
     } catch { setError('ファイルを受け取れませんでした。少し待ってからもう一度押してください。'); }
@@ -236,7 +245,7 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
       <ul className="td-notes">{draft.notes.map(note => <li key={note}>{note}</li>)}</ul>
       {findings.length > 0 && <div className="td-findings"><strong>元の求人で確かめること</strong>
         <ul>{findings.map(finding => <li key={finding}><p>{finding}</p>
-          {account && <label className="td-seen"><input type="checkbox" aria-label={`見ました：${finding}`} checked={seenMarks.has(findingMark(finding))} onChange={event => { mark(findingMark(finding), event.target.checked); }} />見ました（このままでよい）</label>}</li>)}</ul></div>}
+          <label className="td-seen"><input type="checkbox" aria-label={`見ました：${finding}`} checked={seenMarks.has(findingMark(finding))} onChange={event => { mark(findingMark(finding), event.target.checked); }} />見ました（このままでよい）</label></li>)}</ul></div>}
       {account && <section className={draft.account_checks.length > 0 ? 'td-account td-review' : 'td-account'} aria-label="転載先のアカウント"><h4>転載先のアカウント</h4>
         <label>クライアントコード<input value={account.client_code} onChange={event => { setNotice(''); setAccountEdit({ ...account, client_code: event.target.value }); }} /></label>
         <label>ログインID<input value={account.login_id} onChange={event => { setNotice(''); setAccountEdit({ ...account, login_id: event.target.value, login_note: '' }); }} /></label>
@@ -244,25 +253,24 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
         {draft.account_checks.length > 0 && <ul className="td-checks">{draft.account_checks.map(check => <li key={check}>要確認：{check}</li>)}</ul>}
       </section>}
       <div className="td-summary">
-        <strong>要確認 {String(review.length)}件</strong>
-        {account && <span>直すまで確認できない項目 {String(mustFix.length)}件・まだ見ていない要確認 {String(unseen)}件</span>}
+        <strong>要確認 {String(review.length + findings.length)}件</strong>
+        <span>直すまで確認できない項目 {String(mustFix.length)}件・まだ見ていない要確認 {String(unseen)}件</span>
         <label><input type="checkbox" checked={onlyReview} onChange={event => { setOnlyReview(event.target.checked); }} />要確認だけを見る</label>
       </div>
       {groups.map(group => <section key={group} aria-label={group}><h4>{group}</h4>
-        {shown.filter(field => field.group === group).map(field => <FieldRow key={`${selected}-${field.key}-${String(version)}`} field={field} path={path} copyable={selected === 'jmty'} confirmable={account !== null}
-          seen={isSeen(field)} onSeen={account && edited[field.key] === undefined ? on => { mark(markOf(field.key, field.value, field.checks), on); } : null}
+        {shown.filter(field => field.group === group).map(field => <FieldRow key={`${selected}-${field.key}-${String(version)}`} field={field} path={path} copyable={selected === 'jmty'} copyReady={confirmed && unsaved === 0}
+          seen={isSeen(field)} onSeen={edited[field.key] === undefined ? on => { mark(markOf(field.key, field.value, field.checks), on); } : null}
           value={edited[field.key] ?? field.value} onChange={value => { setNotice(''); setEdits(current => ({ ...current, [selected]: { ...current[selected], [field.key]: value } })); }} />)}
       </section>)}
       <div className="td-actions">
         <button type="button" className="jc-button jc-primary" disabled={busy !== '' || unsaved === 0} onClick={save}>{busy === 'save' ? '保存しています' : '保存して確かめ直す'}</button>
-        {draft.files.map(([format, label]) => <button key={format} type="button" className="jc-button" disabled={busy !== '' || unsaved > 0 || account !== null && !confirmed} onClick={() => { void download(format); }}>{label}</button>)}
-        {account && <>
-          <button type="button" className="jc-button" disabled={busy !== '' || unsaved > 0 || confirmed || draft.account_checks.length > 0 || mustFix.length > 0 || unseen > 0} onClick={confirm}>{busy === 'confirm' ? '記録しています' : 'この内容で確認した'}</button>
-          <button type="button" className="jc-button" disabled={busy !== '' || unsaved > 0 || !confirmed} onClick={() => { void download('handoff'); }}>転載作業へ渡すファイルを出す</button>
-        </>}
+        {draft.files.map(([format, label]) => <button key={format} type="button" className="jc-button" disabled={busy !== '' || unsaved > 0 || !confirmed} onClick={() => { void download(format); }}>{label}</button>)}
+        <button type="button" className="jc-button" disabled={busy !== '' || unsaved > 0 || confirmed || draft.account_checks.length > 0 || mustFix.length > 0 || unseen > 0} onClick={confirm}>{busy === 'confirm' ? '記録しています' : 'この内容で確認した'}</button>
+        {account && <button type="button" className="jc-button" disabled={busy !== '' || unsaved > 0 || !confirmed} onClick={() => { void download('handoff'); }}>転載作業へ渡すファイルを出す</button>}
+        {!confirmed && <button type="button" className="jc-button" disabled={busy !== '' || unsaved > 0} onClick={() => { void download('preview'); }}>途中の案を見る表を出す（未確認）</button>}
         <button type="button" className="jc-button" disabled={busy !== ''} onClick={() => { setRemaking(true); }}>元の求人から作り直す</button>
-        <span>{unsaved > 0 ? `保存していない変更が${String(unsaved)}件あります。ファイルは保存してから出せます。` : review.length > 0 ? `要確認が${String(review.length)}件残っています。` : ''}
-          {account && (draft.confirmation && draft.confirmation_expired ? ` ${time(draft.confirmation.at)}の確認から7日を過ぎました。元の求人を見て、もう一度確認してください。` : draft.confirmation ? ` 確認済み：${draft.confirmation.by}、${time(draft.confirmation.at)}（7日間有効。直して保存すると、確認は取り消されます）` : ' まだ確認されていません。項目を直し、要確認を1件ずつ見てから確認してください。ファイルは確認のあとに出せます。')}</span>
+        <span>{unsaved > 0 ? `保存していない変更が${String(unsaved)}件あります。ファイルは保存してから出せます。` : ''}
+          {draft.confirmation && draft.confirmation_expired ? ` ${time(draft.confirmation.at)}の確認から7日を過ぎました。元の求人を見て、もう一度確認してください。` : draft.confirmation ? ` 確認済み：${draft.confirmation.by}、${time(draft.confirmation.at)}（7日間有効。直して保存すると、確認は取り消されます）` : ' まだ確認されていません。項目を直し、要確認を1件ずつ見てから確認してください。媒体に入れるファイルとコピーは、確認のあとに使えます。'}</span>
         {remaking && <div role="alertdialog" aria-label="作り直す前の確認">
           <p>手で直した内容は消えて、いまの元の求人の内容に戻ります。作り直しますか。</p>
           <button type="button" className="jc-button" onClick={() => { setRemaking(false); void create(); }}>作り直す</button>
