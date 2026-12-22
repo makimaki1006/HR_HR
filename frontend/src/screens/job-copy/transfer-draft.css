@@ -7,6 +7,8 @@
 .td-notes, .td-findings ul, .td-checks { margin: 0; padding-left: 20px; list-style: disc; }
 .td-notes { color: var(--jc-muted); font-size: 12px; }
 .td-findings { padding: 10px 14px; border: 1px solid var(--jc-border); border-left: 4px solid #b45f06; background: #fffaf2; }
+.td-findings li { margin-top: 6px; }
+.td-findings li p { white-space: pre-wrap; }
 .td-account { display: grid; grid-template-columns: repeat(2, minmax(0, 320px)); gap: 6px 16px; padding: 10px; border-left: 4px solid transparent; }
 .td-account.td-review { border-left-color: #b45f06; }
 .td-account h4, .td-account p, .td-account ul { grid-column: 1 / -1; }
