@@ -1155,7 +1155,7 @@
         status.innerHTML=`<div class="error">求人票案の品質検査を通過できませんでした：${esc(issueSummary(response.quality_gate?.issues))}</div>`;
         return;
       }
-      S.postingDrafts.set(personaId,Object.assign({},response.result,{_required_terms:response.required_terms||[],_criteria_review:response.criteria_review||null}));
+      S.postingDrafts.set(personaId,Object.assign({},response.result,{_required_terms:response.required_terms||[],_criteria_review:response.criteria_review||null,_confirm_notices:response.confirm_notices||[]}));
       S.postingActive=personaId;
       status.innerHTML='<div class="oknote">求人票案を作成しました。自動の検査は通過しています。合否はまだ決まっていません（審査待ち）。下の「レビュー基準での指摘」と「必須記載事項」を確かめてください。</div>';
       renderPostingDraft();
@@ -1213,11 +1213,12 @@
         <div class="tblwrap"><table>${req||'<tr><td>照合済みの事実がありません</td></tr>'}</table></div>
         <div class="ncta" style="text-align:center">応募する（イメージ）</div>
       </article>
+      ${(draft._confirm_notices||[]).length?`<div class="noteinterview"><b>掲載前に確かめること</b><ul class="clean">${draft._confirm_notices.map(n=>`<li>${esc(n)}</li>`).join("")}</ul></div>`:""}
       ${reviewHtml}
       <div class="notemeta"><span style="font-weight:700">SEOキーワード（実測クエリ）:</span>${(draft.seo_keywords||[]).map(k=>`<span class="badge neutral">${esc(k)}${volumeNote(k)}</span>`).join("")}</div>
       <details class="noteinterview" open><summary><b>反映した診断対策（${formatNumber((draft.applied_countermeasures||[]).length)}件）</b></summary><ul class="clean">${applied}</ul></details>
       ${(draft.interview_items||[]).length?`<div class="noteinterview"><b>公開前の取材で埋める項目</b><ul class="clean">${(draft.interview_items||[]).map(i=>`<li>${esc(i)}</li>`).join("")}</ul></div>`:""}
-      ${(draft.limitations||[]).length?`<p class="hint" style="max-width:680px;margin:8px auto 0">${(draft.limitations||[]).map(esc).join("／")}</p>`:""}`;
+      ${(draft.limitations||[]).length?`<div class="noteinterview"><b>作成者向けのメモ（コピーには入りません）</b><ul class="clean">${(draft.limitations||[]).map(l=>`<li>${esc(l)}</li>`).join("")}</ul></div>`:""}`;
     $("#postingCopyBtn")?.addEventListener("click",async()=>{
       try{
         await navigator.clipboard.writeText(postingDraftMarkdown(draft));

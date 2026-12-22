@@ -112,6 +112,26 @@ pub fn extract_required_terms(source: &str) -> Vec<RequiredTerm> {
     ]
 }
 
+/// キャッチコピーは 1 行にする (改行が入ると媒体に貼ったとき崩れる)。
+pub fn tidy_catch_copies(result: &mut Value) {
+    if let Some(list) = result
+        .get_mut("catch_copy_options")
+        .and_then(Value::as_array_mut)
+    {
+        for item in list {
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                let joined = text
+                    .split(['\n', '\r'])
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("・");
+                item["text"] = Value::String(joined);
+            }
+        }
+    }
+}
+
 /// 画面と応答に載せる形。
 pub fn required_terms_json(terms: &[RequiredTerm]) -> Value {
     Value::Array(
@@ -169,7 +189,11 @@ pub fn required_terms_prompt_block(terms: &[RequiredTerm]) -> String {
 - 給与・休日・勤務地・勤務時間・シフト・雇用形態・応募要件 (未経験歓迎など)・「急募」などの誘いの言葉・記号 (｜・【】！？★ など)・句読点を入れない。\n\
 - 給与と休日はキャッチコピー (catch_copy_options) で伝える。\n\
 - 仕事内容は元の求人の業務に合う職種名にする (元の求人がリサイクルの業務なら「金属加工」と書かない)。\n\
-- 本文 (仕事内容と各節の合計) は 1,000 字以上を目安に、1 日の流れ・業務量・勤務時間・休日を具体的に書く。\n",
+- 本文 (仕事内容と各節の合計) は 1,000 字以上を目安に、1 日の流れ・業務量・勤務時間・休日を具体的に書く。\n\
+\n# 本文に書かないこと・置き場所 (12-22 ユーザー決定)\n\
+- 本文・キャッチ・節は求職者がそのまま読む文だけ。「元の求人には」「求人情報に記載がありません」「確認できません」など、作成者に向けた説明は limitations にだけ書く (本文はそのまま媒体へ貼り付けられる)。\n\
+- 残業・休日出勤は元の求人の記載どおりに書く (取材項目に回さない)。画面で「掲載前に実態を確かめる」注意を別に出す。\n\
+- 給与・休日の訴求はキャッチコピー (原稿の先頭) にまとめ、本文・節の見出しや書き出しで同じ訴求を繰り返さない (募集要項の欄にも出る)。\n",
     );
     out
 }
@@ -342,6 +366,58 @@ pub fn location_issues(posting_text: &str, address: Option<&str>) -> Vec<String>
     )]
 }
 
+/// 本文に残った作成者向けの説明 (コピーして媒体に貼ると、そのまま載ってしまう)。【取材で確認…】の中は見ない。
+pub fn writer_note_issues(text: &str) -> Vec<String> {
+    let mut public = String::new();
+    let mut depth = 0usize;
+    for c in text.chars() {
+        match c {
+            '【' => depth += 1,
+            '】' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => public.push(c),
+            _ => {}
+        }
+    }
+    const WORDS: &[&str] = &[
+        "元の求人",
+        "元求人",
+        "求人情報に記載",
+        "求人票に記載",
+        "記載がありません",
+        "記載はありません",
+        "記載されていません",
+        "確認できません",
+        "提供情報",
+        "提供された情報",
+        "顧客確認",
+        "原稿",
+    ];
+    let hits: Vec<&str> = WORDS
+        .iter()
+        .copied()
+        .filter(|w| public.contains(w))
+        .collect();
+    if hits.is_empty() {
+        return Vec::new();
+    }
+    vec![format!(
+        "本文に作成者向けの説明「{}」が残っています。求職者に向けた文だけにし、説明は limitations に移してください。",
+        hits.join("・")
+    )]
+}
+
+/// 作成したうえで掲載前に確かめてほしい箇所 (12-22 ユーザー決定: 残業・休日出勤は書いたうえで注意を出す)。
+pub fn confirm_notices(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if text.contains("残業") || text.contains("休日出勤") {
+        out.push(
+            "残業・休日出勤の記載は元の求人をもとに作成した文です。頻度・時間の実態を顧客に確かめてから掲載してください。"
+                .to_string(),
+        );
+    }
+    out
+}
+
 /// 確認役に基準で見させる依頼文。
 pub fn review_prompt(posting_text: &str, terms: &[RequiredTerm]) -> String {
     let mut requirements = String::new();
@@ -364,6 +440,7 @@ pub fn review_prompt(posting_text: &str, terms: &[RequiredTerm]) -> String {
 - headline は媒体の職種名の欄に入る。
 - 「【取材で確認: …】」は公開前に顧客に確かめて埋める空欄。空欄があること自体は指摘しない。
 - 募集要項 (給与・勤務時間・休日・雇用形態などの照合済みの事実と、下の必須記載事項) は別の欄として画面に出る。本文に無いことだけを理由に指摘しない。
+- 次は指摘しない (担当者が決めた扱い): 勤務時間・勤務形態の記載が食い違っていること (元の求人の食い違いで、取材で決める)。元の求人にある制度の名前 (ブラザー制度など)。残業・休日出勤の頻度があいまいなこと (掲載前に確かめる注意を別に出している)。キャッチコピーと募集要項の欄で給与・休日が重なること。
 
 <posting>
 {posting_text}

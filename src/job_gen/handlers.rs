@@ -3249,6 +3249,7 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
             value.get("headline").and_then(Value::as_str).unwrap_or(""),
         ));
         issues.extend(posting_rules::banned_expression_issues(&full_text));
+        issues.extend(posting_rules::writer_note_issues(&full_text));
         issues.extend(posting_rules::location_issues(
             &full_text,
             work_address.as_deref(),
@@ -3387,6 +3388,7 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
     }
     // 元の求人に記載の無い必須事項は取材で確かめる項目へ (12-22)
     posting_rules::add_missing_terms_to_interview(&mut result, &required_terms);
+    posting_rules::tidy_catch_copies(&mut result);
     // レビュー基準での確認 (12-22)。合否はユーザーが決めるので、指摘を並べるだけ。
     let criteria_review = {
         let mut text = format!(
@@ -3427,6 +3429,7 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
         "approval":"pending",
         "required_terms":posting_rules::required_terms_json(&required_terms),
         "criteria_review":criteria_review,
+        "confirm_notices":posting_rules::confirm_notices(&posting_full_text(&result)),
         "llm_calls":llm_calls,
         "finish":finish_info
     }))
