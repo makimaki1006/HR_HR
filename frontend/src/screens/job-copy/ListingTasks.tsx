@@ -12,8 +12,8 @@ export interface ListingTaskOptions {
   edit: { disabled: string | null; onOpen: () => void; panel: ReactNode };
   /** リクロジ向けの案を作る。押せないときは理由。 */
   rikurozi: { disabled: string | null; panel: ReactNode };
-  /** ほかの媒体に載せるための案を作る。押せないときは理由。 */
-  transfer: { disabled: string | null; panel: ReactNode };
+  /** ほかの媒体に載せるための案を作る。押せないときは理由。テスターでない人には渡さず、ボタンも出さない。 */
+  transfer?: { disabled: string | null; panel: ReactNode };
   /** くわしい分析を開く（横から開く）。 */
   onAnalysis: () => void;
 }
@@ -27,7 +27,7 @@ export function ListingTaskButtons({ options }: { options: ListingTaskOptions })
   return <>
     <button type="button" className="jc-button jc-primary" aria-pressed={active === 'edit'} disabled={options.edit.disabled !== null} title={options.edit.disabled ?? undefined} onClick={() => { if (active !== 'edit') options.edit.onOpen(); toggle('edit'); }}>文面を手直しする</button>
     <button type="button" className="jc-button" aria-pressed={active === 'rikurozi'} disabled={options.rikurozi.disabled !== null} title={options.rikurozi.disabled ?? undefined} onClick={() => { toggle('rikurozi'); }}>リクロジ向けの案</button>
-    <button type="button" className="jc-button" aria-pressed={active === 'transfer'} disabled={options.transfer.disabled !== null} title={options.transfer.disabled ?? undefined} onClick={() => { toggle('transfer'); }}>ほかの媒体に載せる案</button>
+    {options.transfer && <button type="button" className="jc-button" aria-pressed={active === 'transfer'} disabled={options.transfer.disabled !== null} title={options.transfer.disabled ?? undefined} onClick={() => { toggle('transfer'); }}>ほかの媒体に載せる案</button>}
   </>;
 }
 
@@ -41,7 +41,7 @@ export function ListingTaskPanels({ options }: { options: ListingTaskOptions }) 
   const { active, onChange } = options;
   const [opened, setOpened] = useState<readonly ListingTask[]>(active ? [active] : []);
   if (active && !opened.includes(active)) setOpened([...opened, active]);
-  const panels: [ListingTask, ReactNode][] = [['edit', options.edit.panel], ['rikurozi', options.rikurozi.panel], ['transfer', options.transfer.panel]];
+  const panels: [ListingTask, ReactNode][] = [['edit', options.edit.panel], ['rikurozi', options.rikurozi.panel], ['transfer', options.transfer?.panel]];
   return <>{panels.map(([task, panel]) => panel && (active === task || opened.includes(task)) ? <section key={task} className="lt-panel" role="region" aria-label={TITLES[task]} hidden={active !== task}>
     <div className="lt-panel-head"><h3>{TITLES[task]}</h3><CloseListButton label={TITLES[task]} onClick={() => { onChange(null); }} /></div>
     {panel}

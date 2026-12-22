@@ -103,6 +103,16 @@ const COLUMNS: &str =
 fn err(status: StatusCode, code: &'static str) -> ReadError {
     ReadError(status, code)
 }
+/// 案件管理を開ける人のうち、テスターだけに使わせる（読む・作る・保存する・確認する・出すの全部）。
+async fn tester_user(
+    state: &AppState,
+    access: &Access,
+    session: &Session,
+) -> Result<String, ReadError> {
+    let email = authorized_user(state, access, session).await?;
+    crate::auth::consulting_testers::require(session, state).await?;
+    Ok(email)
+}
 fn unavailable() -> ReadError {
     err(StatusCode::SERVICE_UNAVAILABLE, "transfer_unavailable")
 }
@@ -367,7 +377,7 @@ async fn list(
     session: Session,
     Path(id): Path<String>,
 ) -> Result<Response, ReadError> {
-    authorized_user(&state, &access, &session).await?;
+    tester_user(&state, &access, &session).await?;
     valid_id(&id)?;
     let saved = run(
         &state,
@@ -399,9 +409,7 @@ async fn create(
     headers: HeaderMap,
     Json(body): Json<CreateBody>,
 ) -> Result<Response, ReadError> {
-    let actor = authorized_user(&state, &access, &session)
-        .await?
-        .to_lowercase();
+    let actor = tester_user(&state, &access, &session).await?.to_lowercase();
     valid_id(&id)?;
     known_medium(&medium)?;
     csrf(&headers)?;
@@ -459,9 +467,7 @@ async fn save(
     headers: HeaderMap,
     Json(body): Json<SaveBody>,
 ) -> Result<Response, ReadError> {
-    let actor = authorized_user(&state, &access, &session)
-        .await?
-        .to_lowercase();
+    let actor = tester_user(&state, &access, &session).await?.to_lowercase();
     valid_id(&id)?;
     known_medium(&medium)?;
     csrf(&headers)?;
@@ -519,7 +525,7 @@ async fn file(
     session: Session,
     Path((id, medium, format)): Path<(String, String, String)>,
 ) -> Result<Response, ReadError> {
-    authorized_user(&state, &access, &session).await?;
+    tester_user(&state, &access, &session).await?;
     valid_id(&id)?;
     known_medium(&medium)?;
     let saved = load(&state, &id, &medium).await?;
@@ -558,9 +564,7 @@ async fn confirm(
     headers: HeaderMap,
     Json(body): Json<ConfirmBody>,
 ) -> Result<Response, ReadError> {
-    let actor = authorized_user(&state, &access, &session)
-        .await?
-        .to_lowercase();
+    let actor = tester_user(&state, &access, &session).await?.to_lowercase();
     valid_id(&id)?;
     known_medium(&medium)?;
     csrf(&headers)?;
@@ -659,7 +663,7 @@ async fn shorten(
     headers: HeaderMap,
     Json(body): Json<ShortenBody>,
 ) -> Result<Response, ReadError> {
-    authorized_user(&state, &access, &session).await?;
+    tester_user(&state, &access, &session).await?;
     valid_id(&id)?;
     csrf(&headers)?;
     // 事実の項目は AI に渡さない。

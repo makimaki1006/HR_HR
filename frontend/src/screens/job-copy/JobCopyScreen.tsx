@@ -64,6 +64,7 @@ import { ConsultantReview } from './ConsultantReview';
 import { ReceivedTextSaver } from './ReceivedTextSaver';
 import { HubSpotReadPanel } from './HubSpotReadPanel';
 import { RikuroziDraftPanel } from './RikuroziDraftPanel';
+import { useConsultingTester } from '../../shell/consultingTester';
 import { TransferDraftPanel } from './TransferDraftPanel';
 import { HubSpotListingsPanel } from './HubSpotListingsPanel';
 import { loadCompany, loadVersions, peekCompany, prefetchNeighbors } from './listingDetailCache';
@@ -263,6 +264,7 @@ function CopyDetail({ job, records, comparisonSource, popupNavigation, onAdd, on
   // 上の帯の「最新の変更」は、応募を除いたいちばん新しい出来事。
   const latestChange = [...listingEvents].reverse().find(event => event.kind !== 'application' && event.kind !== 'competitor') ?? null;
   const canStartEdit = Boolean(job.canWriteDrafts && current?.body && editing === null);
+  const tester = useConsultingTester();
   const rikuroziReady = job.id.startsWith('hubspot-history-') && job.media === 'HRハッカー' && Boolean(job.hubspotId);
   const fromHubSpot = job.id.startsWith('hubspot-history-') && current?.source !== 'HubSpotの現在の本文';
   const versionInfo = current ? { label: current.label, detail: <><p>{fromHubSpot ? 'HubSpotに記録された日時' : '本文を確認した日時'}：{date(current.observedAt)}</p><p>{current.source === 'HubSpotの現在の本文' ? '今回本文を確認した日時です。本文が記録された日時は不明です。' : job.id.startsWith('hubspot-history-') ? '本文がHubSpotに記録された日時です。' : 'ファイルの本文を確認した日時です。'}{listingStartSentence(listingPeriod.start)}</p></> } : null;
@@ -282,10 +284,10 @@ function CopyDetail({ job, records, comparisonSource, popupNavigation, onAdd, on
       disabled: rikuroziReady ? null : 'HRハッカーの求人だけで作れます',
       panel: rikuroziReady && job.hubspotId ? <RikuroziDraftPanel listingId={job.hubspotId} /> : null,
     },
-    transfer: {
+    ...(tester ? { transfer: {
       disabled: rikuroziReady ? null : 'HRハッカーの求人だけで作れます',
       panel: rikuroziReady && job.hubspotId ? <TransferDraftPanel key={job.hubspotId} listingId={job.hubspotId} /> : null,
-    },
+    } } : {}),
     onAnalysis: () => { openFeatureFromContent(jobFeatureMenu.some(feature => feature.id === tab) ? tab : 'body'); },
   };
   return <article ref={detailElement} className="jc-detail" id="job-details" tabIndex={-1}>

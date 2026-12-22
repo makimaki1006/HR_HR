@@ -16,7 +16,11 @@ async fn setup(properties: Value) -> (Arc<AppState>, Access, Arc<std::sync::Mute
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let (audit, _conn, _) = crate::audit::fake_turso::start_sqlite_audit_with_queries().await;
     let mut state = super::super::integration_tests::moc_state();
-    Arc::get_mut(&mut state).unwrap().audit = Some(audit);
+    let inner = Arc::get_mut(&mut state).unwrap();
+    inner.audit = Some(audit);
+    inner.config.consulting_testers = crate::auth::consulting_testers::ConsultingTesters::from_list(
+        "a@example.test,b@example.test,checker@example.test",
+    );
     let access = Access {
         service: Some(Arc::new(JobReadService::for_test(base))),
         images: None,
@@ -403,4 +407,73 @@ async fn an_account_is_never_guessed() {
         assert_eq!(made["account"]["login_id"], "");
         assert_eq!(made["account_checks"].as_array().unwrap().len(), 2);
     }
+}
+
+/// テスターでない人は、どの API も 403 で、HubSpot も監査 DB も呼ばない。
+#[tokio::test(flavor = "multi_thread")]
+async fn only_testers_can_use_any_of_the_apis() {
+    let (state, access, paths) = setup(json!({})).await;
+    let s = || State(state.clone());
+    let a = || Extension(access.clone());
+    let other = || member("other@example.test");
+    let text = |v: &str| v.to_owned();
+    let base = || text("t");
+    let results = [
+        list(s(), a(), other().await, Path(text("1001"))).await,
+        create(
+            s(),
+            a(),
+            other().await,
+            at(),
+            fetch(),
+            Json(CreateBody { replaces: None }),
+        )
+        .await,
+        save(
+            s(),
+            a(),
+            other().await,
+            at(),
+            fetch(),
+            Json(SaveBody {
+                values: Row::new(),
+                account: None,
+                base: base(),
+            }),
+        )
+        .await,
+        confirm(
+            s(),
+            a(),
+            other().await,
+            at(),
+            fetch(),
+            Json(ConfirmBody { base: base() }),
+        )
+        .await,
+        file(
+            s(),
+            a(),
+            other().await,
+            Path((text("1001"), text("airwork"), text("handoff"))),
+        )
+        .await,
+        shorten(
+            s(),
+            a(),
+            other().await,
+            at(),
+            fetch(),
+            Json(ShortenBody {
+                key: text("title"),
+                text: text("長い文"),
+                max_chars: 10,
+            }),
+        )
+        .await,
+    ];
+    for result in results {
+        assert_eq!(body(result).await, Err((403, "consulting_tester_only")));
+    }
+    assert!(paths.lock().unwrap().is_empty());
 }

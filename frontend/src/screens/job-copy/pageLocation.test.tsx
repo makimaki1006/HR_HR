@@ -97,7 +97,6 @@ describe('この求人でやること', () => {
       active, onChange: setActive,
       edit: { disabled: null, onOpen: () => undefined, panel: <label>見出し<input aria-label="見出し" /></label> },
       rikurozi: { disabled: null, panel: <Generation onAbort={onAbort} /> },
-      transfer: { disabled: null, panel: null },
       onAnalysis: () => undefined,
     };
     return <><ListingTaskButtons options={options} /><ListingTaskPanels options={options} /></>;
