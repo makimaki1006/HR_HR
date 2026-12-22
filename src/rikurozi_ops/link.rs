@@ -913,6 +913,7 @@ fn rebuild_cs_meeting_segments(tx: &Transaction) -> Result<usize> {
     tx.execute("DELETE FROM ops_cs_meeting_segments", [])
         .map_err(|e| anyhow!("CS の MTG の対応を消せません（{}）", sqlite_reason(&e)))?;
     // linked の区切り × その取引の案件の MTG（同じ業務日で実施の時刻があるもの）。
+    // 継続の取引の記録から作り、元の契約の案件に付けた継続 MTG（RL45）は、継続の取引からも探す。
     let mut stmt = tx
         .prepare(
             "SELECT l.segment_id, r.start_at, m.cs_meeting_id, m.held_at
@@ -924,7 +925,22 @@ fn rebuild_cs_meeting_segments(tx: &Transaction) -> Result<usize> {
               WHERE l.status = 'linked'
                 AND m.held_at IS NOT NULL
                 AND m.held_date = r.start_date
-              ORDER BY l.segment_id, m.cs_meeting_id",
+             UNION
+             SELECT l.segment_id, r.start_at, m.cs_meeting_id, m.held_at
+               FROM ops_segment_links l
+               JOIN ops_meeting_segments s ON s.segment_id = l.segment_id
+               JOIN ops_meeting_recordings r ON r.recording_id = s.recording_id
+               JOIN ops_deals d ON d.deal_id = l.deal_id
+               JOIN ops_deal_links n ON n.to_deal_id = l.deal_id AND n.link_type = 'renewal'
+               JOIN ops_cs_engagements e ON e.deal_id = n.from_deal_id
+               JOIN ops_cs_meetings m ON m.engagement_id = e.engagement_id
+              WHERE l.status = 'linked'
+                AND m.kind = 'renewal'
+                AND m.held_at IS NOT NULL
+                AND m.held_date = r.start_date
+                AND CASE WHEN m.source = 'hubspot' THEN m.source_key ELSE m.held_source_key END
+                    LIKE 'stage:' || d.hubspot_deal_id || ':%'
+              ORDER BY 1, 3",
         )
         .map_err(|e| anyhow!("CS の MTG を読めません（{}）", sqlite_reason(&e)))?;
     let rows = stmt

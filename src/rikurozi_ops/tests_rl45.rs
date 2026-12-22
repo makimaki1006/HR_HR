@@ -2,12 +2,13 @@
 //!
 //! 仕様: `docs/rikurozi_ops/tasks/RL45-renewal-carry-over.md`
 
-use super::{cs_meetings, db, watch_export};
+use super::{cs_meetings, db, ingest, link, watch_export};
 use rusqlite::{params, Connection};
 
 const T_YOMI: &str = "1216616080";
 const B_YOMI: &str = "1216616083";
 const KEIZOKU_ZUMI: &str = "66848546";
+const KAIYAKU_ZUMI: &str = "90598807";
 const NOW: &str = "2027-01-01T00:00:00Z";
 
 fn base(dir: &tempfile::TempDir) -> Connection {
@@ -85,6 +86,33 @@ fn renewals(conn: &Connection) -> Vec<(i64, String)> {
         .unwrap();
     let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     rows.map(|r| r.unwrap()).collect()
+}
+
+/// 見る日の見張りの印が付いた取引。
+fn flagged(dir: &tempfile::TempDir, conn: &Connection, rule: &str, day: &str) -> Vec<String> {
+    let out = dir.path().join(format!("watch-{rule}-{day}"));
+    watch_export::export_watch(conn, day, None, &out).unwrap();
+    std::fs::read_to_string(out.join("watch_alerts.csv"))
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with(&format!("{rule},")))
+        .flat_map(|l| {
+            l.split(',')
+                .filter(|c| c.starts_with("t-d-"))
+                .map(str::to_string)
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn set_expiration(conn: &Connection, id: i64, day: &str) {
+    conn.execute(
+        "UPDATE ops_deal_properties SET value = ?2
+          WHERE deal_id = ?1 AND name = 'contract_expiration_date'",
+        params![id, day],
+    )
+    .unwrap();
 }
 
 fn on(engagement: i64, day: &str) -> (i64, String) {
@@ -171,7 +199,7 @@ fn 作成日までのヨミは元の契約に数える() {
 }
 
 /// 4. 元の契約と継続の取引の両方に記録があっても 1 件（元が継続済で閉じたあとの記録でも同じ回）。
-///    180 日より前に閉じた回とは分ける。
+///    満了の 60 日前より前に閉じた回とは分ける。
 #[test]
 fn 両方に記録があっても二重に数えない() {
     let dir = tempfile::tempdir().unwrap();
@@ -336,22 +364,351 @@ fn r12_別の取引で継続した契約は印から外れる() {
         ("2027-03-02", "2027-08-31"),
     );
     sync(&mut conn);
-    let flagged = |day: &str| -> Vec<String> {
-        let out = dir.path().join(format!("watch-{day}"));
-        watch_export::export_watch(&conn, day, None, &out).unwrap();
-        std::fs::read_to_string(out.join("watch_alerts.csv"))
-            .unwrap()
-            .lines()
-            .filter(|l| l.starts_with("R12,"))
-            .flat_map(|l| {
-                l.split(',')
-                    .filter(|c| c.starts_with("t-d-"))
-                    .map(str::to_string)
-            })
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect()
-    };
-    assert_eq!(flagged("2027-02-09"), vec!["t-d-1", "t-d-3"]);
-    assert_eq!(flagged("2027-02-10"), vec!["t-d-3"]);
+    assert_eq!(
+        flagged(&dir, &conn, "R12", "2027-02-09"),
+        vec!["t-d-1", "t-d-3"]
+    );
+    assert_eq!(flagged(&dir, &conn, "R12", "2027-02-10"), vec!["t-d-3"]);
+}
+
+/// 8. 継続が 2 回続いても、同じ満了の継続 MTG は 1 件（3 か月契約で、前の回が満了の 180 日前より後に閉じている）。
+#[test]
+fn 継続が2回続いても同じ満了は1件() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = base(&dir);
+    deal(
+        &conn,
+        1,
+        1,
+        "新規契約",
+        "2026-09-20",
+        ("2026-10-01", "2026-12-31"),
+    );
+    deal(
+        &conn,
+        2,
+        1,
+        "継続契約",
+        "2027-01-12",
+        ("2027-01-01", "2027-03-31"),
+    );
+    deal(
+        &conn,
+        3,
+        1,
+        "継続契約",
+        "2027-04-05",
+        ("2027-04-01", "2027-06-30"),
+    );
+    stage(&conn, 2, T_YOMI, "2027-01-12");
+    stage(&conn, 2, KEIZOKU_ZUMI, "2027-01-13");
+    stage(&conn, 2, T_YOMI, "2027-02-20");
+    stage(&conn, 2, KEIZOKU_ZUMI, "2027-03-25");
+    stage(&conn, 3, T_YOMI, "2027-04-05");
+    sync(&mut conn);
+    let want = vec![on(101, "2027-01-12"), on(102, "2027-02-20")];
+    assert_eq!(renewals(&conn), want);
+    assert_eq!(sync(&mut conn), Default::default());
+    assert_eq!(renewals(&conn), want);
+}
+
+/// 9. 同じ取引の中で一度継続したあと、次を別の取引で継続したときの記録は消えない。
+///    満了の 60 日前（2026-11-01）ちょうどに閉じた回は、この満了で閉じた回とみなす。
+#[test]
+fn 同じ取引で継続したあとの別の取引の記録は次の回になる() {
+    for (closed, separate) in [
+        ("2026-09-25", true),
+        ("2026-10-31", true),
+        ("2026-11-01", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = base(&dir);
+        deal(
+            &conn,
+            1,
+            1,
+            "新規契約",
+            "2026-06-20",
+            ("2026-07-01", "2026-12-31"),
+        );
+        deal(
+            &conn,
+            2,
+            1,
+            "継続契約",
+            "2027-01-12",
+            ("2027-01-01", "2027-03-31"),
+        );
+        stage(&conn, 1, T_YOMI, "2026-08-20");
+        stage(&conn, 1, KEIZOKU_ZUMI, closed);
+        stage(&conn, 2, T_YOMI, "2027-01-12");
+        sync(&mut conn);
+        let mut want = vec![on(101, "2026-08-20")];
+        if separate {
+            want.push(on(101, "2027-01-12"));
+        }
+        assert_eq!(renewals(&conn), want, "{closed}");
+    }
+}
+
+/// 10. 解約済で閉じた元の契約も、継続済と同じく同じ回にまとめる。
+#[test]
+fn 解約済で閉じた契約も同じ回にまとめる() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = base(&dir);
+    deal(
+        &conn,
+        1,
+        1,
+        "新規契約",
+        "2026-09-20",
+        ("2026-10-01", "2026-12-31"),
+    );
+    deal(
+        &conn,
+        2,
+        1,
+        "継続契約",
+        "2027-01-12",
+        ("2027-01-01", "2027-03-31"),
+    );
+    stage(&conn, 1, T_YOMI, "2026-11-10");
+    stage(&conn, 1, KAIYAKU_ZUMI, "2026-11-20");
+    stage(&conn, 2, T_YOMI, "2027-01-12");
+    sync(&mut conn);
+    assert_eq!(renewals(&conn), vec![on(101, "2026-11-10")]);
+}
+
+/// 11. R8: 元の契約に移した記録・まとめて残らなかった記録があれば、継続の取引に印を付けない。
+#[test]
+fn r8_元の契約に移した記録も見る() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = base(&dir);
+    deal(
+        &conn,
+        1,
+        1,
+        "新規契約",
+        "2026-09-20",
+        ("2026-10-01", "2026-12-31"),
+    );
+    deal(
+        &conn,
+        2,
+        1,
+        "継続契約",
+        "2026-12-20",
+        ("2027-01-01", "2027-03-31"),
+    );
+    assert_eq!(flagged(&dir, &conn, "R8", "2027-01-19"), vec!["t-d-2"]);
+    stage(&conn, 2, T_YOMI, "2026-12-21");
+    sync(&mut conn);
+    assert_eq!(renewals(&conn), vec![on(101, "2026-12-21")]);
+    assert!(flagged(&dir, &conn, "R8", "2027-01-20").is_empty());
+    stage(&conn, 1, T_YOMI, "2026-12-01");
+    sync(&mut conn);
+    assert_eq!(renewals(&conn), vec![on(101, "2026-12-01")]);
+    assert!(flagged(&dir, &conn, "R8", "2027-01-21").is_empty());
+}
+
+/// 12. 継続の取引に付いた録画は、元の契約に移した MTG に結ぶ。元の契約の別の MTG には結ばない。
+#[test]
+fn 継続の取引の録画を移したmtgに結ぶ() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = base(&dir);
+    deal(
+        &conn,
+        1,
+        1,
+        "新規契約",
+        "2026-09-20",
+        ("2026-10-01", "2026-12-31"),
+    );
+    deal(
+        &conn,
+        2,
+        1,
+        "継続契約",
+        "2027-01-12",
+        ("2027-01-01", "2027-03-31"),
+    );
+    stage(&conn, 2, T_YOMI, "2027-01-12");
+    stage(&conn, 1, "52016155", "2027-01-12");
+    conn.execute_batch(
+        "INSERT INTO ops_cs_meetings (cs_meeting_id, engagement_id, kind, held_at, held_date, source, source_key)
+           VALUES (900, 101, 'other', '2027-01-12T01:55:00Z', '2027-01-12', 'manual', 't-p-9');
+         INSERT INTO ops_meeting_recordings (recording_id, zoom_meeting_uuid, zoom_meeting_id, start_at,
+             start_date, participants_status)
+           VALUES (1, 't-u-1', 't-z-1', '2027-01-12T01:50:00Z', '2027-01-12', 'not_fetched');
+         INSERT INTO ops_meeting_segments (segment_id, recording_id, seq) VALUES (1, 1, 1);
+         INSERT INTO ops_segment_links (segment_id, deal_id, status, reason_code, method, rule, decided_by, decided_at)
+           VALUES (1, 2, 'linked', 'manual', 'manual', 'manual', 'm-1', '2027-01-13T00:00:00Z');",
+    )
+    .unwrap();
+    sync(&mut conn);
+    link::link_segments(&mut conn, "2027-01-13T00:00:00Z").unwrap();
+    let engaged: Vec<(i64, String)> = conn
+        .prepare(
+            "SELECT m.engagement_id, m.kind FROM ops_cs_meeting_segments s
+               JOIN ops_cs_meetings m USING (cs_meeting_id)",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(engaged, vec![(101, "renewal".to_string())]);
+}
+
+/// 13. 次の満了に向けた予定・実施は、元の契約に持っていかない（結び付けが後からできても同じ）。
+#[test]
+fn 作成日より後の予定は移さない() {
+    for link_later in [false, true] {
+        for held in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut conn = base(&dir);
+            deal(
+                &conn,
+                1,
+                1,
+                "新規契約",
+                "2026-09-20",
+                ("2026-10-01", "2026-12-31"),
+            );
+            deal(
+                &conn,
+                2,
+                1,
+                "継続契約",
+                "2027-01-12",
+                ("2027-01-01", "2027-03-31"),
+            );
+            let id = cs_meetings::add_meeting(
+                &mut conn,
+                102,
+                "renewal",
+                None,
+                "2027-03-01T01:00:00Z",
+                "t-p-1",
+            )
+            .unwrap();
+            if held {
+                cs_meetings::mark_meeting_held(
+                    &mut conn,
+                    id,
+                    "2027-03-01T01:00:00Z",
+                    "m-1",
+                    "2027-03-02T00:00:00Z",
+                )
+                .unwrap();
+            }
+            stage(&conn, 2, T_YOMI, "2027-01-12");
+            if link_later {
+                set_expiration(&conn, 1, "2026-06-30");
+                sync(&mut conn);
+                set_expiration(&conn, 1, "2026-12-31");
+            }
+            sync(&mut conn);
+            let mut want = vec![on(101, "2027-01-12")];
+            if held {
+                want.push(on(102, "2027-03-01"));
+            }
+            assert_eq!(renewals(&conn), want, "{link_later} {held}");
+            assert_eq!(sync(&mut conn), Default::default());
+            // 次の満了に向けた記録が来たら、その予定・実施に結び付く。
+            stage(&conn, 2, KEIZOKU_ZUMI, "2027-01-13");
+            stage(&conn, 2, T_YOMI, "2027-03-01");
+            sync(&mut conn);
+            assert_eq!(
+                renewals(&conn),
+                vec![on(101, "2027-01-12"), on(102, "2027-03-01")]
+            );
+            let owner: i64 = conn
+                .query_row(
+                    "SELECT engagement_id FROM ops_cs_meetings WHERE cs_meeting_id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(owner, 102);
+        }
+    }
+}
+
+/// 14. 受け渡しから来た結び付けは、先に作った結び付けを置き換え、元の契約を 1 対 1 の使用済みにする。
+#[test]
+fn 受け渡しの結び付けを優先する() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = base(&dir);
+    let origin = ("2026-10-01", "2026-12-31");
+    let next = ("2027-01-01", "2027-03-31");
+    deal(&conn, 1, 1, "新規契約", "2026-09-20", origin);
+    deal(&conn, 2, 1, "新規契約", "2026-09-20", origin);
+    deal(&conn, 3, 1, "継続契約", "2026-12-20", next);
+    deal(&conn, 4, 1, "継続契約", "2026-12-20", next);
+    sync(&mut conn);
+    assert_eq!(links(&conn), vec![(1, 3), (2, 4)]);
+    let file = dir.path().join("links.jsonl");
+    // 1 → 3 は先に作った組と同じ。元 1 は使用済みになるので、4 は元 2 に付く。
+    std::fs::write(
+        &file,
+        r#"{"source":"hubspot","object_type":"deal_link","external_id":"t-d-1:t-d-3:renewal","data":{"from_deal_id":"t-d-1","to_deal_id":"t-d-3","link_type":"renewal"}}"#,
+    )
+    .unwrap();
+    ingest::ingest_file(&mut conn, &file, NOW).unwrap();
+    let source: String = conn
+        .query_row(
+            "SELECT source FROM ops_deal_links WHERE from_deal_id = 1 AND to_deal_id = 3",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(source, "hubspot");
+    sync(&mut conn);
+    assert_eq!(links(&conn), vec![(1, 3), (2, 4)]);
+    // 満了日が変わっても、受け渡しの結び付けは残る。
+    set_expiration(&conn, 1, "2026-06-30");
+    sync(&mut conn);
+    assert_eq!(links(&conn), vec![(1, 3), (2, 4)]);
+}
+
+/// 15. 近い順に取ると余る継続の取引も、付け替えれば 1 対 1 になるなら重ねない。
+#[test]
+fn 付け替えて1対1にできるなら重ねない() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = base(&dir);
+    deal(
+        &conn,
+        1,
+        1,
+        "新規契約",
+        "2026-09-01",
+        ("2026-10-01", "2026-12-31"),
+    );
+    deal(
+        &conn,
+        2,
+        1,
+        "新規契約",
+        "2026-09-01",
+        ("2026-09-10", "2026-12-10"),
+    );
+    deal(
+        &conn,
+        3,
+        1,
+        "継続契約",
+        "2026-12-20",
+        ("2027-01-01", "2027-03-31"),
+    );
+    deal(
+        &conn,
+        4,
+        1,
+        "継続契約",
+        "2027-01-10",
+        ("2027-01-20", "2027-04-19"),
+    );
+    sync(&mut conn);
+    assert_eq!(links(&conn), vec![(2, 3), (1, 4)]);
 }

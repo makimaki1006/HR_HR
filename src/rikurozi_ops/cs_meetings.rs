@@ -152,11 +152,12 @@ pub fn sync_meetings(conn: &mut Connection) -> Result<SyncMeetingsSummary> {
                 summary.filled += 1;
                 continue;
             }
-            // 継続の取引に人が入れた予定・実施の行があれば、元の契約の案件に移してから結び付ける（RL45）。
+            // 継続の取引に人が入れた予定・実施の行（日付が元の契約に数える期限までのもの）があれば、元の契約の案件に移してから結び付ける（RL45）。
             if record.engagement_id != record.recorded_engagement_id
-                && find_manual(&tx, record.engagement_id, &record)?.is_none()
+                && marked_meeting(&tx, record.engagement_id, &record.kind, record.seq)?.is_none()
+                && planned_meeting(&tx, record.engagement_id, &record.kind, record.seq)?.is_none()
             {
-                if let Some(id) = find_manual(&tx, record.recorded_engagement_id, &record)? {
+                if let Some(id) = manual_until(&tx, &record, &rounds)? {
                     move_meeting(&tx, id, record.engagement_id)?;
                 }
             }
@@ -769,14 +770,15 @@ impl Rounds {
 
     /// 記録を数える案件と回の番号。`engagement_id` は記録のある取引の案件。
     ///
-    /// 元の契約に数える記録の回は、その満了に向けた回（満了日の `watch.r12_window_days` 日前より前に
-    /// 閉じた回の次）。元の契約が継続済で閉じたあとの記録でも、同じ満了の継続なので新しい回にしない。
+    /// 元の契約に数える記録の回は、その満了に向けた回。満了日の `watch.r12_due_days` 日前以降に
+    /// 閉じた回は、この満了で閉じた回とみなして数えない（元の契約が継続済・解約済で閉じたあとの記録でも、
+    /// 同じ満了の継続なので新しい回にしない）。それより前に閉じた回は全部数える。
     fn place(&self, engagement_id: i64, deal: &str, entered_at: &str) -> Result<(i64, usize)> {
         if let Some(carry) = self.carries.get(deal) {
             if time::jst_date(entered_at)? <= carry.until {
                 let mut closed = 0;
                 for end in self.ends_of(carry.origin_engagement_id) {
-                    if time::jst_date(end)? < carry.window_from {
+                    if time::jst_date(end)? < carry.closing_from {
                         closed += 1;
                     }
                 }
@@ -821,6 +823,12 @@ fn move_renewals_to_owner(conn: &Connection, rounds: &Rounds) -> Result<()> {
         };
         let (owner, _) = rounds.place(recorded, deal, at)?;
         if owner != current {
+            // 次の満了に向けた予定・実施の行は移さず、記録との結び付きだけを外す（記録は元の契約の MTG になる）。
+            if let Some(carry) = rounds.carries.get(deal).filter(|_| owner != recorded) {
+                if release_later_manual(conn, cs_meeting_id, &carry.until)? {
+                    continue;
+                }
+            }
             move_meeting(conn, cs_meeting_id, owner)?;
         }
     }
@@ -849,12 +857,68 @@ fn move_meeting(conn: &Connection, cs_meeting_id: i64, engagement_id: i64) -> Re
     Ok(())
 }
 
-/// 記録を入れられる人の行（実施を付けた行 → 予定の行）。
-fn find_manual(conn: &Connection, engagement_id: i64, record: &HeldRecord) -> Result<Option<i64>> {
-    match marked_meeting(conn, engagement_id, &record.kind, record.seq)? {
-        Some(id) => Ok(Some(id)),
-        None => planned_meeting(conn, engagement_id, &record.kind, record.seq),
+/// 人の行の日付（実施を付けた行は実施の業務日、予定の行は予定の業務日）。人の行でなければ `None`。
+fn manual_date(conn: &Connection, cs_meeting_id: i64) -> Result<Option<(String, bool)>> {
+    let row: Option<(Option<String>, Option<String>, bool)> = conn
+        .query_row(
+            "SELECT m.scheduled_at, m.held_date,
+                    EXISTS (SELECT 1 FROM ops_cs_meeting_held_marks k
+                             WHERE k.cs_meeting_id = m.cs_meeting_id)
+               FROM ops_cs_meetings m
+              WHERE m.cs_meeting_id = ?1 AND m.source = 'manual'",
+            params![cs_meeting_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((_, Some(held_date), true)) => Some((held_date, true)),
+        Some((Some(scheduled_at), _, marked)) => Some((time::jst_date(&scheduled_at)?, marked)),
+        _ => None,
+    })
+}
+
+/// 継続の取引の案件にある人の行のうち、元の契約に移してよいもの（実施を付けた行 → 予定の行）。
+///
+/// 日付が、元の契約に数える期限（`Carry::until`）までのものだけ。どちらの探し方も日付の早い順なので、
+/// 先頭の 1 件を見ればよい。
+fn manual_until(conn: &Connection, record: &HeldRecord, rounds: &Rounds) -> Result<Option<i64>> {
+    let Some(carry) = rounds.carries.get(&record.hubspot_deal_id) else {
+        return Ok(None);
+    };
+    let engagement_id = record.recorded_engagement_id;
+    for id in [
+        marked_meeting(conn, engagement_id, &record.kind, record.seq)?,
+        planned_meeting(conn, engagement_id, &record.kind, record.seq)?,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if manual_date(conn, id)?.is_some_and(|(date, _)| date <= carry.until) {
+            return Ok(Some(id));
+        }
     }
+    Ok(None)
+}
+
+/// 人の行の日付が `until` より後なら、結び付いた記録を外して true（それ以外は何もせず false）。
+///
+/// 予定の行は実施前に戻す。人が実施を付けた行の `held_at`・`held_date` は変えない。
+fn release_later_manual(conn: &Connection, cs_meeting_id: i64, until: &str) -> Result<bool> {
+    let Some((date, marked)) = manual_date(conn, cs_meeting_id)? else {
+        return Ok(false);
+    };
+    if date.as_str() <= until {
+        return Ok(false);
+    }
+    conn.execute(
+        "UPDATE ops_cs_meetings
+            SET held_source_key = NULL,
+                held_at = CASE WHEN ?2 THEN held_at END,
+                held_date = CASE WHEN ?2 THEN held_date END
+          WHERE cs_meeting_id = ?1",
+        params![cs_meeting_id, marked],
+    )?;
+    Ok(true)
 }
 
 /// MTG の実施の記録（CS の案件がある取引の、ステージの対応があるもの）。

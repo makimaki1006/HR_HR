@@ -39,8 +39,8 @@ pub(crate) struct Carry {
     pub(crate) origin_engagement_id: i64,
     /// この業務日（含む）までの記録は、元の契約の継続。
     pub(crate) until: String,
-    /// 元の契約の満了日の `watch.r12_window_days` 日前。これより前に閉じた回は、この満了の回ではない。
-    pub(crate) window_from: String,
+    /// 元の契約の満了日の `watch.r12_due_days` 日前。この日以降に閉じた回だけを、この満了で閉じた回とみなす。
+    pub(crate) closing_from: String,
 }
 
 fn setting(conn: &Connection, key: &str) -> Result<String> {
@@ -81,9 +81,15 @@ fn day(value: Option<&str>) -> Option<NaiveDate> {
 ///
 /// 候補: 同じ会社で、契約開始日が継続の取引より前、継続の契約開始日が満了日の
 /// `before_days` 日前から `after_days` 日後まで。
-/// 近い順（後に回す種別でない → 日数の差 → 契約開始日の遅い順 → 取引の順）に、まだ継続の付いていない
-/// 元から 1 対 1 で選ぶ。余った継続の取引（契約を分けたもの）は、いちばん近い元に重ねて付ける。
-fn choose(contracts: &[Contract], fixed: &HashSet<i64>, rule: &Rule) -> Vec<(i64, i64)> {
+/// 1. 近い順（後に回す種別でない → 日数の差 → 契約開始日の遅い順 → 取引の順）に、まだ継続の付いていない
+///    元から 1 対 1 で選ぶ。
+/// 2. 余った継続の取引は、先に付けた組を付け替えれば 1 対 1 になるなら付け替える。
+/// 3. それでも余るもの（契約を分けたもの）は、いちばん近い元に重ねて付ける。
+///
+/// `fixed` は受け渡しから来た結び付け（`(元, 継続)`）。その継続の取引は選ばず、その元は使用済みとする。
+fn choose(contracts: &[Contract], fixed: &[(i64, i64)], rule: &Rule) -> Vec<(i64, i64)> {
+    let fixed_origins: HashSet<i64> = fixed.iter().map(|(origin, _)| *origin).collect();
+    let fixed_renewals: HashSet<i64> = fixed.iter().map(|(_, renewal)| *renewal).collect();
     let mut by_company: HashMap<i64, Vec<&Contract>> = HashMap::new();
     for contract in contracts {
         by_company
@@ -93,7 +99,8 @@ fn choose(contracts: &[Contract], fixed: &HashSet<i64>, rule: &Rule) -> Vec<(i64
     }
     let mut pairs = Vec::new();
     for renewal in contracts {
-        if fixed.contains(&renewal.deal_id) || !rule.renewal_types.contains(&renewal.contract_type)
+        if fixed_renewals.contains(&renewal.deal_id)
+            || !rule.renewal_types.contains(&renewal.contract_type)
         {
             continue;
         }
@@ -121,20 +128,59 @@ fn choose(contracts: &[Contract], fixed: &HashSet<i64>, rule: &Rule) -> Vec<(i64
         }
     }
     pairs.sort();
-    let mut origins = HashSet::new();
-    let mut renewals = HashSet::new();
-    let mut out = Vec::new();
-    for one_to_one in [true, false] {
-        for &(_, origin, renewal) in &pairs {
-            if renewals.contains(&renewal) || (one_to_one && origins.contains(&origin)) {
-                continue;
-            }
-            origins.insert(origin);
-            renewals.insert(renewal);
-            out.push((origin, renewal));
+    // 継続の取引ごとの候補（近い順）と、継続の取引の順（いちばん近い候補の順）。
+    let mut candidates: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut order = Vec::new();
+    let mut taken: HashMap<i64, i64> = HashMap::new(); // 元 → 継続
+    let mut matched = HashSet::new();
+    for &(_, origin, renewal) in &pairs {
+        let list = candidates.entry(renewal).or_default();
+        if list.is_empty() {
+            order.push(renewal);
+        }
+        list.push(origin);
+        if !matched.contains(&renewal)
+            && !fixed_origins.contains(&origin)
+            && !taken.contains_key(&origin)
+        {
+            taken.insert(origin, renewal);
+            matched.insert(renewal);
         }
     }
+    let mut extra = Vec::new();
+    for renewal in order.into_iter().filter(|r| !matched.contains(r)) {
+        let mut visited = fixed_origins.clone();
+        if !reassign(renewal, &candidates, &mut taken, &mut visited) {
+            extra.push((candidates[&renewal][0], renewal));
+        }
+    }
+    let mut out: Vec<(i64, i64)> = taken.into_iter().chain(extra).collect();
+    out.sort_unstable();
     out
+}
+
+/// `renewal` に元を 1 つ付ける。候補がふさがっていれば、その相手を別の候補へ付け替える。
+/// 1 対 1 のまま付けられたら true（付けられなければ何も変えない）。
+fn reassign(
+    renewal: i64,
+    candidates: &HashMap<i64, Vec<i64>>,
+    taken: &mut HashMap<i64, i64>,
+    visited: &mut HashSet<i64>,
+) -> bool {
+    for &origin in &candidates[&renewal] {
+        if !visited.insert(origin) {
+            continue;
+        }
+        let free = match taken.get(&origin).copied() {
+            None => true,
+            Some(other) => reassign(other, candidates, taken, visited),
+        };
+        if free {
+            taken.insert(origin, renewal);
+            return true;
+        }
+    }
+    false
 }
 
 fn contracts(conn: &Connection) -> Result<Vec<Contract>> {
@@ -188,11 +234,12 @@ pub(crate) fn rebuild(conn: &Connection) -> Result<()> {
         params![SOURCE],
     )?;
     // 受け渡しから来た結び付けがある継続の取引は、それを正とする。
-    let mut stmt =
-        conn.prepare("SELECT to_deal_id FROM ops_deal_links WHERE link_type = 'renewal'")?;
+    let mut stmt = conn.prepare(
+        "SELECT from_deal_id, to_deal_id FROM ops_deal_links WHERE link_type = 'renewal'",
+    )?;
     let fixed = stmt
-        .query_map([], |row| row.get(0))?
-        .collect::<rusqlite::Result<HashSet<i64>>>()?;
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(i64, i64)>>>()?;
     for (origin, renewal) in choose(&contracts(conn)?, &fixed, &rule) {
         conn.execute(
             "INSERT INTO ops_deal_links (from_deal_id, to_deal_id, link_type, source)
@@ -227,7 +274,7 @@ pub(crate) fn carries(conn: &Connection) -> Result<HashMap<String, Carry>> {
             row.get::<_, Option<String>>(4)?,
         ))
     })?;
-    let window = days(conn, "watch.r12_window_days")?;
+    let due = days(conn, "watch.r12_due_days")?;
     let mut out = HashMap::new();
     for row in rows {
         let (deal, origin_engagement_id, created_at, start, expiration) = row?;
@@ -240,7 +287,7 @@ pub(crate) fn carries(conn: &Connection) -> Result<HashMap<String, Carry>> {
             Carry {
                 origin_engagement_id,
                 until: start.to_string().max(time::jst_date(&created_at)?),
-                window_from: (expiration - Duration::days(window)).to_string(),
+                closing_from: (expiration - Duration::days(due)).to_string(),
             },
         );
     }
