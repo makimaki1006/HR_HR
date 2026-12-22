@@ -28,7 +28,11 @@ impl std::fmt::Debug for ConsultingTesters {
     }
 }
 
-/// `名前@ドメイン` の形か。`*` や `@example.com` (ドメインだけ) は人を指さないので受け付けない。
+fn is_quote(c: char) -> bool {
+    "\"'`“”‘’".contains(c)
+}
+
+/// `名前@ドメイン` の形か。引用符が途中に残ったものも受け付けない。`*` や `@example.com` (ドメインだけ) は人を指さないので受け付けない。
 fn is_address(s: &str) -> bool {
     match s.split_once('@') {
         Some((name, domain)) => {
@@ -38,28 +42,46 @@ fn is_address(s: &str) -> bool {
                 && !domain.starts_with('.')
                 && !domain.ends_with('.')
                 && !s.contains('*')
+                && !s.contains(is_quote)
         }
         None => false,
     }
 }
 
 impl ConsultingTesters {
-    /// 一覧の文字列を読む。区切りはカンマのほか、読点・セミコロン・空白・改行・引用符でもよい。
-    /// アドレスの形でないものは捨てる (捨てて狭くなることはあっても、広がることはない)。
+    /// 一覧の文字列を読む。区切りはカンマ (読点・セミコロンでもよい)。
+    /// 形のおかしい項目は、直して使わずに項目ごと捨て、件数だけをログに出す (中身は出さない)。
     pub fn from_list(list: &str) -> Self {
-        let separator = |c: char| c.is_whitespace() || ",;、，；\"'".contains(c);
-        let (good, bad): (Vec<String>, Vec<String>) = list
-            .split(separator)
-            .filter(|s| !s.is_empty())
-            .map(str::to_lowercase)
-            .partition(|s| is_address(s));
-        if !bad.is_empty() {
+        let (testers, ignored) = Self::parse(list);
+        if ignored > 0 {
             tracing::warn!(
-                ignored = bad.len(),
-                "{ENV} にメールアドレスの形でないものがあり、使いませんでした"
+                ignored,
+                "{ENV} にメールアドレスの形でない項目があり、使いませんでした"
             );
         }
-        Self(good.into_iter().collect())
+        testers
+    }
+
+    /// 一覧と、捨てた項目の数。
+    ///
+    /// 項目の前後の空白と引用符だけは外す。途中に空白・改行がある項目は、分けた全部がアドレスのときだけ
+    /// (改行で並べた一覧など) 使う。1 つでも違えば項目ごと捨てる: 名前の途中に空白が入った書き間違いを
+    /// 分けて使うと、後ろ半分が別の人のアドレスになることがあるため。
+    fn parse(list: &str) -> (Self, usize) {
+        let mut people = BTreeSet::new();
+        let mut ignored = 0;
+        for item in list.split([',', ';', '、', '，', '；']) {
+            let item = item.trim_matches(|c: char| c.is_whitespace() || is_quote(c));
+            if item.is_empty() {
+                continue;
+            }
+            if item.split_whitespace().all(is_address) {
+                people.extend(item.split_whitespace().map(str::to_lowercase));
+            } else {
+                ignored += 1;
+            }
+        }
+        (Self(people), ignored)
     }
 
     pub fn from_env() -> Self {
@@ -191,6 +213,32 @@ mod tests {
                 assert!(!passes(list, Some(other), GOOGLE).await, "{list:?} {other}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_typo_inside_a_name_never_turns_into_someone_else() {
+        for typo in [
+            "some one@example.com",
+            "some\u{3000}one@example.com",
+            "some\none@example.com",
+            "some'one@example.com",
+            "some\"one@example.com",
+            "some’one@example.com",
+            "some 'one@example.com'",
+            "one@example.com x",
+            "two@example.com some one@example.com",
+        ] {
+            assert!(!passes(typo, ONE, GOOGLE).await, "{typo:?}");
+            // 捨てるのはその項目だけで、件数に数える。ほかの項目は使う。
+            let (testers, ignored) =
+                ConsultingTesters::parse(&format!("{typo}, three@example.com"));
+            assert_eq!(ignored, 1, "{typo:?}");
+            assert_eq!(
+                testers.0.into_iter().collect::<Vec<_>>(),
+                ["three@example.com"]
+            );
+        }
+        assert_eq!(ConsultingTesters::parse(" , 'one@example.com' ,").1, 0);
     }
 
     #[tokio::test]
