@@ -379,6 +379,7 @@ Panel 5 の emp_type は `condition_gap.rs` で `emp_classifier::from_ui_value` 
 | `AUDIT_TURSO_TOKEN` | "" | 監査 DB トークン | 同上 |
 | `AUDIT_IP_SALT` | `hellowork-default-salt` | IP ハッシュ用 salt | ⚠ デフォルトのままだとレインボーテーブル攻撃容易、本番では必須変更 |
 | `ADMIN_EMAILS` | "" | 管理者メール | role=admin 付与なし |
+| `CONSULTING_TESTER_EMAILS` | "" | コンサル側の自動化を見せるテスターのメール（カンマ区切り。`src/auth/consulting_testers.rs`） | 誰にも見せない |
 
 ### 8.2 main.rs 直接読出 (4 個、🔴 config.rs 統合違反、P0)
 

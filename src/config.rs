@@ -174,6 +174,8 @@ pub struct AppConfig {
     pub audit_ip_salt: String,
     /// 管理者メールアドレス（カンマ区切り）。ログイン時に role=admin 付与
     pub admin_emails: Vec<String>,
+    /// コンサル側の自動化を見せるテスター。環境変数: CONSULTING_TESTER_EMAILS（未設定・空なら誰にも見せない）
+    pub consulting_testers: crate::auth::consulting_testers::ConsultingTesters,
     /// 外部統計 Turso DB URL (空なら未設定扱い、監査と同パターン)
     pub turso_external_url: String,
     /// 外部統計 Turso DB 認証トークン
@@ -252,6 +254,7 @@ impl AppConfig {
                 .map(|s| s.trim().to_lowercase())
                 .filter(|s| !s.is_empty())
                 .collect(),
+            consulting_testers: crate::auth::consulting_testers::ConsultingTesters::from_env(),
             turso_external_url: env::var("TURSO_EXTERNAL_URL").unwrap_or_default(),
             turso_external_token: env::var("TURSO_EXTERNAL_TOKEN").unwrap_or_default(),
             salesnow_turso_url: env::var("SALESNOW_TURSO_URL").unwrap_or_default(),
@@ -300,6 +303,7 @@ mod tests {
             "AUDIT_TURSO_TOKEN",
             "AUDIT_IP_SALT",
             "ADMIN_EMAILS",
+            "CONSULTING_TESTER_EMAILS",
             "TURSO_EXTERNAL_URL",
             "TURSO_EXTERNAL_TOKEN",
             "SALESNOW_TURSO_URL",
