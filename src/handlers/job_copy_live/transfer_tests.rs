@@ -217,8 +217,17 @@ async fn a_listing_without_an_hrh_number_is_not_a_source() {
 
 /// 同じ顧客の AirWork の求人が `logins` のアカウントを持つ、偽の HubSpot。
 async fn airwork_setup(logins: &'static [&'static str]) -> (Arc<AppState>, Access) {
+    airwork_setup_with(logins, Arc::new(std::sync::Mutex::new("250000".into()))).await
+}
+/// `pay` は元の求人の基本給。途中で変えて、元の求人が変わったことにする。
+async fn airwork_setup_with(
+    logins: &'static [&'static str],
+    pay: Arc<std::sync::Mutex<String>>,
+) -> (Arc<AppState>, Access) {
     let (state, mut access, _) = setup(json!({})).await;
-    let app = Router::new().fallback(move |uri: axum::http::Uri, body: String| async move {
+    let app = Router::new().fallback(move |uri: axum::http::Uri, body: String| {
+        let pay = pay.lock().unwrap().clone();
+        async move {
         let ids: Vec<String> = serde_json::from_str::<Value>(&body)
             .ok()
             .and_then(|b| b["inputs"].as_array().cloned())
@@ -245,12 +254,13 @@ async fn airwork_setup(logins: &'static [&'static str]) -> (Arc<AppState>, Acces
                 } else {
                     json!({
                         "hs_name": "見本の求人", "id_hrhakkaa": "2002",
-                        "hrh_kyuujinhyou_honbun": "案件名：仕分け\n仕事内容：荷物を\"仕分け\"\n重い物は機械\n雇用形態：正社員\n給与形態：月給\n基本給与 最小：250000",
+                        "hrh_kyuujinhyou_honbun": format!("案件名：仕分け\n仕事内容：荷物を\"仕分け\"\n重い物は機械\n変更の範囲：変更なし\nメリット：制服貸与\n雇用形態：正社員\n給与形態：月給\n基本給与 最小：{pay}"),
                         "todoufuken": "千葉県", "shikuchouson": "見本市",
                     })
                 }})
             }).collect::<Vec<_>>()}),
         })
+        }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -258,6 +268,7 @@ async fn airwork_setup(logins: &'static [&'static str]) -> (Arc<AppState>, Acces
     access.service = Some(Arc::new(JobReadService::for_test(base)));
     (state, access)
 }
+const OCCUPATION: &str = "af63e";
 type Client = (Arc<AppState>, Access);
 fn at() -> Path<(String, String)> {
     Path(("1001".into(), "airwork".into()))
@@ -274,9 +285,29 @@ async fn make(c: &Client) -> Value {
     );
     body(create.await).await.unwrap()
 }
-async fn confirm_at(c: &Client, base: &Value) -> Result<Value, (u16, &'static str)> {
+/// 残っている要確認のすべてに、見た印を付けたもの。
+fn seen_all(draft: &Value) -> BTreeMap<String, Vec<String>> {
+    let texts = |v: &Value| serde_json::from_value::<Vec<String>>(v.clone()).unwrap();
+    let mut seen: BTreeMap<String, Vec<String>> = draft["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (f["key"].as_str().unwrap().to_owned(), texts(&f["checks"])))
+        .filter(|(_, checks)| !checks.is_empty())
+        .collect();
+    seen.insert(core::SEEN_SOURCE.into(), texts(&draft["source_findings"]));
+    seen
+}
+async fn confirm_at(c: &Client, draft: &Value) -> Result<Value, (u16, &'static str)> {
+    confirm_seen(c, draft, seen_all(draft)).await
+}
+async fn confirm_seen(
+    c: &Client,
+    draft: &Value,
+    seen: BTreeMap<String, Vec<String>>,
+) -> Result<Value, (u16, &'static str)> {
     let (s, a) = (State(c.0.clone()), Extension(c.1.clone()));
-    let base = base.as_str().unwrap().to_owned();
+    let base = draft["updated_at"].as_str().unwrap().to_owned();
     body(
         confirm(
             s,
@@ -284,7 +315,7 @@ async fn confirm_at(c: &Client, base: &Value) -> Result<Value, (u16, &'static st
             member("Checker@example.test").await,
             at(),
             fetch(),
-            Json(ConfirmBody { base }),
+            Json(ConfirmBody { base, seen }),
         )
         .await,
     )
@@ -303,6 +334,36 @@ async fn save_with(c: &Client, draft: &Value, client_code: &str, title: &str) ->
             )
         })
         .collect();
+    // 元の求人に無く、人が決める項目（作り物の答え）。
+    for (key, value) in [
+        ("occupation_id_1", OCCUPATION),
+        ("job_assignment_system", "01"),
+        ("personal", "経験は問いません"),
+        ("age_limit", "01"),
+        ("gender_restrictions", "01"),
+        ("fixed_overtime_type", "01"),
+        ("commuting_allowance_type", "01"),
+        ("others_allowance_type", "01"),
+        ("working_style", "01"),
+        ("working_hours_display_method", "02"),
+        ("working_hours_hour", "8"),
+        ("working_hours_input_type", "02"),
+        ("working_time_supplement", "8:00〜17:00"),
+        ("holiday", "土日祝"),
+        ("smoking_section_type", "01"),
+        ("social_insurance_health", "1"),
+        ("social_insurance_wp", "1"),
+        ("social_insurance_ei", "1"),
+        ("social_insurance_wc", "1"),
+        ("is_probationary_period", "01"),
+        ("contact_email", "apply@example.test"),
+        ("entry_form_type", "01"),
+        ("working_location_id_jp", "見本センター"),
+        ("working_location_postcode", "2600000"),
+        ("working_location_building_name", "見本町1-2-3"),
+    ] {
+        values.insert(key.into(), value.into());
+    }
     values.insert("title".into(), title.into());
     let mut account: Account = serde_json::from_value(draft["account"].clone()).unwrap();
     account.client_code = client_code.into();
@@ -331,6 +392,57 @@ async fn handoff_file(c: &Client) -> Result<Value, (u16, &'static str)> {
     body(file(s, a, member(USER).await, path).await).await
 }
 
+/// Excel を出し、断られたときの理由を返す。
+async fn xlsx_file(c: &Client) -> Option<(u16, &'static str)> {
+    let (s, a) = (State(c.0.clone()), Extension(c.1.clone()));
+    let path = Path(("1001".into(), "airwork".into(), "xlsx".into()));
+    let result = file(s, a, member(USER).await, path).await;
+    result.err().map(|e| (e.0.as_u16(), e.1))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn items_that_must_be_fixed_block_the_confirmation() {
+    let c = airwork_setup(&["login-sample"]).await;
+    let made = make(&c).await;
+    let mut account = made.clone();
+    // 使えない表現と、必ず書く項目の空欄。見た印を付けても進めない。
+    account["account"]["client_code"] = "C-SAMPLE".into();
+    let saved = save_with(&c, &account, "C-SAMPLE", "女性歓迎の仕分け").await;
+    assert_eq!(
+        confirm_at(&c, &saved).await,
+        Err((422, "transfer_must_fix"))
+    );
+    let blank = save_with(&c, &saved, "C-SAMPLE", "").await;
+    assert_eq!(
+        confirm_at(&c, &blank).await,
+        Err((422, "transfer_must_fix"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_changed_after_the_draft_blocks_the_confirmation_and_the_files() {
+    let pay = Arc::new(std::sync::Mutex::new("250000".to_owned()));
+    let c = airwork_setup_with(&["login-sample"], pay.clone()).await;
+    let saved = save_with(&c, &make(&c).await, "C-SAMPLE", "倉庫の仕分け").await;
+    let change = json!([{"label": "基本給与 最小", "before": "250000", "after": "240000"}]);
+    let changed = |v: &Value| {
+        assert_eq!(v["code"], "transfer_source_changed");
+        assert_eq!(v["changes"], change);
+    };
+    *pay.lock().unwrap() = "240000".into();
+    changed(&confirm_at(&c, &saved).await.unwrap());
+    assert_eq!(handoff_file(&c).await, Err((409, "transfer_not_confirmed")));
+    // 確認のあとに変わったときも、ファイルを出さない。
+    *pay.lock().unwrap() = "250000".into();
+    confirm_at(&c, &saved).await.unwrap();
+    assert_eq!(
+        handoff_file(&c).await.unwrap()["format"],
+        "tensai-handoff/2"
+    );
+    *pay.lock().unwrap() = "240000".into();
+    changed(&handoff_file(&c).await.unwrap());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_confirmed_unchanged_draft_is_handed_to_the_posting_tool() {
     let c = airwork_setup(&["login-sample", "login-sample"]).await;
@@ -341,18 +453,33 @@ async fn only_a_confirmed_unchanged_draft_is_handed_to_the_posting_tool() {
     assert_eq!(made["account_checks"].as_array().unwrap().len(), 1);
     assert_eq!(made["source_customer"], Value::Null);
     assert_eq!(
-        confirm_at(&c, &made["updated_at"]).await,
+        confirm_at(&c, &made).await,
         Err((422, "transfer_account_missing"))
     );
     assert_eq!(handoff_file(&c).await, Err((409, "transfer_not_confirmed")));
 
     let saved = save_with(&c, &made, " C-SAMPLE ", "倉庫の仕分け").await;
-    // 見ていた案が古ければ、確認させない。
+    // 人が決める項目を埋めたので、直すまで進めないものは残っていない。
+    let stops: Vec<&Value> = saved["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["stops"] != json!([]))
+        .map(|f| &f["stops"])
+        .collect();
+    assert!(stops.is_empty(), "{stops:?}");
+    // 見た印の無い要確認が 1 つでもあれば、確認させない。
+    let mut seen = seen_all(&saved);
+    seen.remove(core::SEEN_SOURCE);
     assert_eq!(
-        confirm_at(&c, &made["updated_at"]).await,
-        Err((409, "transfer_conflict"))
+        confirm_seen(&c, &saved, seen).await,
+        Err((422, "transfer_unseen"))
     );
-    let confirmed = confirm_at(&c, &saved["updated_at"]).await.unwrap();
+    assert_eq!(xlsx_file(&c).await, Some((409, "transfer_not_confirmed")));
+    // 見ていた案が古ければ、確認させない。
+    assert_eq!(confirm_at(&c, &made).await, Err((409, "transfer_conflict")));
+    let confirmed = confirm_at(&c, &saved).await.unwrap();
+    assert_eq!(xlsx_file(&c).await, None);
     assert_eq!(confirmed["confirmation"]["by"], "checker@example.test");
     let out = handoff_file(&c).await.unwrap();
     assert_eq!(out["format"], "tensai-handoff/2");
@@ -381,7 +508,8 @@ async fn only_a_confirmed_unchanged_draft_is_handed_to_the_posting_tool() {
     let view: TransferDraft = draft(load(&c.0, "1001", "airwork").await.unwrap()).unwrap();
     old.confirmation.as_mut().unwrap().0.content_hash =
         core::content_hash(&view, &customer, &by, &at);
-    assert_eq!(handoff(old).unwrap_err().1, "transfer_confirmation_expired");
+    let expired = super::confirmed(old).err().unwrap();
+    assert_eq!(expired.1, "transfer_confirmation_expired");
     // 1 字でも直して保存したら、確認は無効。
     let changed = save_with(&c, &confirmed, "C-SAMPLE", "倉庫の仕分け係").await;
     assert_eq!(changed["confirmation"], Value::Null);
@@ -395,7 +523,7 @@ async fn an_account_of_another_customer_is_refused() {
     made["account"]["login_id"] = "login-other".into();
     let saved = save_with(&c, &made, "C-SAMPLE", "倉庫の仕分け").await;
     assert_eq!(
-        confirm_at(&c, &saved["updated_at"]).await,
+        confirm_at(&c, &saved).await,
         Err((422, "transfer_account_mismatch"))
     );
 }
@@ -448,7 +576,10 @@ async fn only_testers_can_use_any_of_the_apis() {
             other().await,
             at(),
             fetch(),
-            Json(ConfirmBody { base: base() }),
+            Json(ConfirmBody {
+                base: base(),
+                seen: BTreeMap::new(),
+            }),
         )
         .await,
         file(

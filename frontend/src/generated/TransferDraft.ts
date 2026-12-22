@@ -13,7 +13,7 @@ export type TransferDraft = { medium: string, medium_name: string, notes: Array<
  */
 source_listing_id: string, source_hrh_id: string, source_name: string, 
 /**
- * 元の求人そのものにある、直したほうがよい点（求人チェックと同じ点検）。
+ * 元の求人について確かめること（写していない元の項目と、求人チェックと同じ点検）。
  */
 source_findings: Array<string>, fields: Array<TransferField>, 
 /**

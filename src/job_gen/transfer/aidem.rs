@@ -1,6 +1,8 @@
 //! アイデム（jobギア求人管理）。列は「媒体別求人CSVダウンロード」の 148 列（2026-11-20 の書き出し）。
 //! アップロードが同じ形かは公開資料で確かめられていない。コード表も公開されていないので空欄にする。
-use super::{join, number, Field, File, Kind::*, Made, Medium, Need, Row, Source};
+use super::{
+    has_scope, join, number, Field, File, Kind::*, Made, Medium, Need, Row, Source, NO_SCOPE,
+};
 
 const COLUMNS: &str = include_str!("aidem_columns.tsv");
 
@@ -9,11 +11,18 @@ pub(super) static MEDIUM: Medium = Medium {
     name: "アイデム",
     notes: &[
         "CSV はアイデムの管理画面から書き出したものと同じ 148 列です。このまま取り込めるかは、まだ確かめていません。",
+        "取り込み用の CSV は、表計算ソフトで開いて保存し直さないでください（頭の 0 が落ちる・文が式になることがあります）。",
         "雇用形態・職種・勤務地などの番号の一覧は公開されていないため、空欄にしています。",
     ],
     fields,
     rules,
     cross: |_| Vec::new(),
+    covers: &[
+        "案件名", "雇用形態", "最寄り駅", "通勤経路", "仕事内容", "勤務時間", "応募資格", "受動喫煙対策",
+        "受動喫煙についての補足情報", "キャッチコピー", "メリット", "画像1", "画像2", "画像3", "応募方法",
+        "応募後のプロセス", "問い合わせ電話番号",
+    ],
+    other_items: 6,
     account: false,
     files: &[("csv", "CSVを出す")],
     export,
@@ -64,7 +73,8 @@ const FLAGS: [(&str, &str); 25] = [
 
 fn salary_code(kind: &str) -> Option<&'static str> {
     match kind {
-        "年俸" | "年収" => Some("4"),
+        // 「年俸」は契約の額で、「年収」と同じとは言い切れないので入れない。
+        "年収" => Some("4"),
         k => SALARY_KINDS.iter().find(|(_, l)| *l == k).map(|(c, _)| *c),
     }
 }
@@ -72,7 +82,10 @@ fn yen(column: &'static str) -> impl Fn(&Source) -> Made {
     move |s| match number(s.get(column)) {
         Some(n) => Made::new(n.to_string()),
         None if s.get(column).is_empty() && column.ends_with("最大") => Made::default(),
-        None => Made::blank("元の求人から金額を読めません。"),
+        None => Made::blank(format!(
+            "元の求人の「{}」から金額を読めません。",
+            s.get(column)
+        )),
     }
 }
 fn copy(column: &'static str) -> impl Fn(&Source) -> Made {
@@ -152,16 +165,7 @@ fn fields() -> Vec<Field> {
             "勤務地（表示用）",
             Fact,
             "求人票の勤務地",
-            |s| {
-                if s.address.is_empty() {
-                    Made::check(
-                        s.place(),
-                        "番地までの住所がありません。勤務地を確かめてください。",
-                    )
-                } else {
-                    Made::new(s.place())
-                }
-            },
+            Source::place_made,
         ),
         Field::new(
             "職種・給与・勤務地",
@@ -248,7 +252,7 @@ fn fields() -> Vec<Field> {
             "VAL53",
             "備考",
             Fact,
-            "試用・研修の詳細情報、受動喫煙対策",
+            "試用・研修の条件、受動喫煙対策",
             |s| {
                 let line = |label: &str, v: String| {
                     if v.is_empty() {
@@ -259,17 +263,8 @@ fn fields() -> Vec<Field> {
                 };
                 Made::new(join(
                     &[
-                        line("試用・研修", s.get("試用・研修の詳細情報").into()),
-                        line(
-                            "受動喫煙対策",
-                            join(
-                                &[
-                                    s.get("受動喫煙対策").into(),
-                                    s.get("受動喫煙についての補足情報").into(),
-                                ],
-                                "　",
-                            ),
-                        ),
+                        line("試用・研修", s.trial_text()),
+                        line("受動喫煙対策", s.smoking_text()),
                     ],
                     "\n",
                 ))
@@ -287,7 +282,7 @@ fn fields() -> Vec<Field> {
             "見出しとアピール",
             "VAL34",
             "サブコピー",
-            Text,
+            Fact,
             "メリット",
             copy("メリット"),
         )
@@ -309,7 +304,8 @@ fn fields() -> Vec<Field> {
                 "見出しとアピール",
                 key,
                 label,
-                Text,
+                // 見出しを問わない補足で、契約の期間などの条件も入るため、AI には渡さない。
+                Fact,
                 "そのほかの補足（見出しと内容）",
                 move |s| {
                     let items = s.other_items();
@@ -317,11 +313,7 @@ fn fields() -> Vec<Field> {
                         .get(i)
                         .map(|(t, v)| join(&[t.clone(), v.clone()], "\n"));
                     match text {
-                        // 元の補足は 8 つまであり、6 つに入り切らない分があれば知らせる。
-                        Some(t) if i == 5 && items.len() > 6 => Made::check(
-                            t,
-                            "元の求人の補足が 6 つに入り切りません。残りを確かめてください。",
-                        ),
+                        // 6 つに入り切らない分は「写していない元の項目」に出る。
                         Some(t) => Made::new(t),
                         None => Made::default(),
                     }
@@ -498,6 +490,8 @@ fn cp932_text(value: &str) -> String {
             '\u{2014}' => '\u{2015}',
             '\u{2016}' => '\u{2225}',
             '\u{a0}' => ' ',
+            // cp932 には半角の円記号が無く、そのままだと「\」になる。
+            '\u{a5}' => '\u{ffe5}',
             c => c,
         })
         .collect()
@@ -515,6 +509,9 @@ fn unmappable(value: &str) -> String {
 }
 fn rules(f: &Field, value: &str, _: &Source) -> Vec<String> {
     let mut out = Vec::new();
+    if f.key == "VAL03" && !has_scope(value) {
+        out.push(NO_SCOPE.into());
+    }
     let bad = unmappable(value);
     if !bad.is_empty() {
         out.push(format!("アイデムの CSV に入らない文字：{bad}"));

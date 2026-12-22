@@ -1,7 +1,11 @@
 //! AirWork の求人一括作成。項目・コードは公式の一覧（2026-12-22 確認）による。
 //! https://faq.rct.airwork.net/hc/ja/articles/26576853914521 と 27509965095321。
 //! 各欄の文字数の上限は公開されていない。求人番号は必ず空（新しい求人）で出す。
-use super::{join, number, Field, File, Kind::*, Made, Medium, Need, Row, Source};
+use super::{
+    has_scope, join, number, plain, xlsx, Field, File, Kind::*, Made, Medium, Need, Row, Source,
+    CELL_MAX, NO_LOT, NO_SCOPE, PLAIN_TITLES,
+};
+use std::sync::LazyLock;
 
 /// 公式の一覧の 270 項目「日本語名(英名)」。この順で書き出す。
 const COLUMNS: &str = include_str!("airwork_columns.txt");
@@ -13,12 +17,19 @@ pub(super) static MEDIUM: Medium = Medium {
     name: "AirWork",
     notes: &[
         "AirWork の「求人一括作成」に入れるファイルです。取り込んだ求人は公開前の状態で入り、公開は AirWork の画面で人が押します。",
+        "ファイルは、確認済みにしてから出せます。",
         "画像はまとめて登録できません。取り込んだあとに AirWork の画面で付けてください。",
         "各欄の文字数の上限は公開されていないため、確かめていません。",
     ],
     fields,
     rules,
     cross,
+    covers: &[
+        "雇用形態", "案件名", "仕事内容", "キャッチコピー", "最寄り駅", "通勤経路", "受動喫煙対策",
+        "受動喫煙についての補足情報", "応募資格", "採用予定人数", "勤務時間", "平均稼働時間", "平均稼働日数",
+        "試用・研修の有無", "応募方法", "応募後のプロセス", "連絡先メールアドレス", "問い合わせ電話番号",
+    ],
+    other_items: 0,
     account: true,
     files: &[("xlsx", "Excelを出す"), ("txt", "テキスト（タブ区切り）を出す")],
     export,
@@ -109,74 +120,179 @@ fn copy(column: &'static str) -> impl Fn(&Source) -> Made {
 fn ask(_: &Source) -> Made {
     Made::blank(NOT_IN_SOURCE)
 }
-/// 喫煙所のコード。言い方が 1 つに決まるものだけ。迷うものは空欄。
+/// 喫煙所のコード。決まった短い文と全体が一致したときだけ。少しでも違えば空欄にする。
 fn smoking(text: &str) -> &'static str {
-    let has = |w: &str| text.contains(w);
-    let outside = has("屋外")
-        && ["喫煙所", "喫煙場所", "喫煙スペース", "喫煙可"]
-            .iter()
-            .any(|w| has(w));
-    let inside = ["喫煙室", "喫煙専用室", "屋内喫煙所"]
-        .iter()
-        .any(|w| has(w));
-    let denied = ["なし", "無し", "ありません", "撤去"]
-        .iter()
-        .any(|w| has(w));
-    match (outside, inside, denied) {
-        (true, false, false) => "02",
-        (false, true, false) => "03",
-        (false, false, _) if has("敷地内") && has("禁煙") => "01",
+    match plain(text).as_str() {
+        "敷地内禁煙"
+        | "敷地内全面禁煙"
+        | "敷地内は全面禁煙"
+        | "敷地内完全禁煙"
+        | "敷地内すべて禁煙"
+        | "敷地内全て禁煙"
+        | "敷地内禁煙(喫煙所なし)"
+        | "敷地内全面禁煙(喫煙所なし)" => "01",
+        "屋外に喫煙所あり"
+        | "屋外喫煙所あり"
+        | "喫煙所あり(屋外)"
+        | "屋内禁煙(屋外に喫煙所あり)"
+        | "屋内禁煙(屋外喫煙所あり)"
+        | "屋内禁煙(喫煙所あり:屋外)"
+        | "屋内全面禁煙(屋外に喫煙所あり)"
+        | "敷地内禁煙(屋外に喫煙所あり)" => "02",
+        "屋内に喫煙所あり"
+        | "屋内喫煙所あり"
+        | "喫煙所あり(屋内)"
+        | "屋内に喫煙室あり"
+        | "屋内に喫煙専用室あり"
+        | "屋内禁煙(喫煙専用室あり)"
+        | "屋内禁煙(喫煙室あり)"
+        | "屋内原則禁煙(喫煙専用室あり)" => "03",
         _ => "",
     }
 }
-/// 社会保険 1 つ。「社会保険完備」か、その保険の名前が書いてあるときだけ「あり」。
+/// 文を行と「・」「、」で分けたもの（印と空白を除く）。
+fn pieces(text: &str) -> Vec<String> {
+    text.split(['\n', '・', '、', '，', ',', '/', '／'])
+        .map(plain)
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+/// 社会保険 1 つ。「社会保険完備」か、その保険の名前だけが書いてあるときだけ「あり」。
+/// 保険について条件や但し書きが 1 つでもあれば、どれも決めずに元の文を添えて聞く。
 fn insurance(name: &'static str) -> impl Fn(&Source) -> Made {
+    const ALL: &[&str] = &["社会保険完備", "社保完備", "各種社会保険完備"];
+    const NAMES: &[(&str, &[&str])] = &[
+        (
+            "健康保険",
+            &["健康保険", "健康保険あり", "健康保険加入", "健康保険完備"],
+        ),
+        (
+            "厚生年金",
+            &[
+                "厚生年金",
+                "厚生年金保険",
+                "厚生年金あり",
+                "厚生年金保険あり",
+                "厚生年金加入",
+                "厚生年金完備",
+            ],
+        ),
+        (
+            "雇用保険",
+            &["雇用保険", "雇用保険あり", "雇用保険加入", "雇用保険完備"],
+        ),
+        (
+            "労災",
+            &[
+                "労災",
+                "労災保険",
+                "労災保険あり",
+                "労災保険加入",
+                "労災保険完備",
+            ],
+        ),
+    ];
     move |s| {
-        let text = [
-            s.welfare(),
-            s.get("給与補足").into(),
-            s.get("メリット").into(),
-        ]
-        .join("\n");
-        let hit = |w: &str| {
-            text.match_indices(w).any(|(at, _)| {
-                let rest: String = text[at + w.len()..].chars().take(8).collect();
-                !["なし", "無し", "未加入", "対象外", "ありません"]
-                    .iter()
-                    .any(|n| rest.contains(n))
-            })
-        };
-        if [
-            "社会保険完備",
-            "社保完備",
-            "各種社会保険完備",
-            "各種保険完備",
-        ]
-        .iter()
-        .any(|w| hit(w))
-            || hit(name)
-        {
-            Made::new("1")
-        } else {
-            Made::blank("元の求人から読み取れません。あり・なしを選んでください。")
+        let mut texts = vec![s.get("給与補足").to_owned(), s.get("メリット").to_owned()];
+        for (title, text) in s.free_items() {
+            // 見出しに書かれた条件（「社会保険（週30時間以上）」など）も見る。
+            if !PLAIN_TITLES.contains(&plain(&title).as_str()) {
+                texts.push(title);
+            }
+            texts.push(text);
         }
+        let text = join(&texts, "\n");
+        let mut found = false;
+        let mut unclear = false;
+        for piece in pieces(&text) {
+            if ALL.contains(&piece.as_str()) {
+                found = true;
+            } else if let Some((which, _)) = NAMES
+                .iter()
+                .find(|(_, words)| words.contains(&piece.as_str()))
+            {
+                found |= *which == name;
+            } else if ["保険", "社保", "労災", "厚生年金", "雇保", "健保"]
+                .iter()
+                .any(|w| piece.contains(w))
+            {
+                unclear = true;
+            }
+        }
+        // 保険の行のすぐ下の「※…」は、保険の条件のことがある。
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let insured = |l: &str| {
+            ["保険", "社保", "労災", "厚生年金"]
+                .iter()
+                .any(|w| l.contains(w))
+        };
+        let noted = lines.windows(2).any(|w| {
+            insured(w[0])
+                && ["※", "＊", "*", "（", "(", "注"]
+                    .iter()
+                    .any(|m| w[1].starts_with(m))
+        });
+        if found && !unclear && !noted {
+            return Made::new("1");
+        }
+        let quoted: Vec<String> = lines
+            .iter()
+            .enumerate()
+            .filter(|(i, l)| insured(l) || (*i > 0 && noted && insured(lines[i - 1])))
+            .map(|(_, l)| (*l).to_owned())
+            .collect();
+        Made::blank(if quoted.is_empty() {
+            "元の求人に書かれていません。あり・なしを選んでください。".into()
+        } else {
+            format!(
+                "元の求人は「{}」です。あり・なしを選んでください。",
+                quoted.join("／")
+            )
+        })
     }
 }
 fn fixed_overtime(s: &Source) -> Made {
+    const NONE: &[&str] = &[
+        "なし",
+        "無し",
+        "固定残業代なし",
+        "固定残業代:なし",
+        "固定残業代は無し",
+        "固定残業代はなし",
+        "固定残業なし",
+        "固定残業代はありません",
+    ];
     let (pay, hours) = (s.get("固定残業代"), s.get("想定残業時間"));
-    let note = s.get("給与補足");
-    match number(pay) {
-        Some(n) if n > 0 => Made::blank(format!(
-            "元の求人に固定残業代 {pay}円{}があります。給与と同じ単位の額かを確かめて選んでください。",
-            if hours.is_empty() { String::new() } else { format!("（{hours}時間）") }
-        )),
-        _ if ["固定残業代なし", "固定残業代：なし", "固定残業なし"].iter().any(|w| note.contains(w)) => {
-            Made::new("01")
-        }
-        _ if note.contains("固定残業") || note.contains("みなし残業") => {
-            Made::blank("元の求人の給与補足に固定残業の記載があります。読んで選んでください。")
-        }
-        _ => Made::blank("元の求人に固定残業代の有無が書かれていません。選んでください。"),
+    let zero = number(pay) == Some(0);
+    let notes: Vec<&str> = s
+        .get("給与補足")
+        .lines()
+        .filter(|l| {
+            ["固定残業", "みなし残業", "定額残業"]
+                .iter()
+                .any(|w| l.contains(w))
+        })
+        .collect();
+    let none = |v: &str| NONE.contains(&plain(v).as_str());
+    let paid = !pay.is_empty() && !zero && !none(pay);
+    if paid || !hours.is_empty() && number(hours) != Some(0) {
+        Made::blank(format!(
+            "元の求人は「{}」です。給与と同じ単位の額かを確かめて選んでください。",
+            s.overtime_text("")
+        ))
+    } else if (none(pay) || !notes.is_empty()) && notes.iter().all(|l| none(l)) {
+        Made::new("01")
+    } else if !notes.is_empty() {
+        Made::blank(format!(
+            "元の求人の給与補足は「{}」です。読んで選んでください。",
+            notes.join("／")
+        ))
+    } else {
+        Made::blank("元の求人に固定残業代の有無が書かれていません。選んでください。")
     }
 }
 fn overtime_number(column: &'static str) -> impl Fn(&Source) -> Made {
@@ -192,7 +308,10 @@ fn salary(column: &'static str) -> impl Fn(&Source) -> Made {
     move |s| match number(s.get(column)) {
         Some(n) => Made::new(n.to_string()),
         None if s.get(column).is_empty() && column.ends_with("最大") => Made::default(),
-        None => Made::blank("元の求人から金額を読めません。"),
+        None => Made::blank(format!(
+            "元の求人の「{}」から金額を読めません。",
+            s.get(column)
+        )),
     }
 }
 /// 住所から都道府県・市区町村を除いた残り。
@@ -203,7 +322,13 @@ fn building(s: &Source) -> Made {
         .unwrap_or(&s.address)
         .trim();
     let rest = rest.strip_prefix(s.city.as_str()).unwrap_or(rest).trim();
-    Made::or_blank(rest, "番地までの住所がありません。確かめて入れてください。")
+    if s.has_lot() {
+        Made::new(rest)
+    } else if rest.is_empty() {
+        Made::blank(NO_LOT)
+    } else {
+        Made::check(rest, NO_LOT)
+    }
 }
 
 fn fields() -> Vec<Field> {
@@ -255,7 +380,14 @@ fn fields() -> Vec<Field> {
         })
         .need(No),
         Field::new(PLACE, "remote_flg", "勤務地の指定", Fact, "求人票の勤務地", |s| {
-            if s.place().is_empty() { Made::blank(NOT_IN_SOURCE) } else { Made::new("0") }
+            let remote = ["リモート", "在宅", "テレワーク"].iter().any(|w| s.body().contains(w));
+            if s.place().is_empty() {
+                Made::blank(NOT_IN_SOURCE)
+            } else if remote {
+                Made::blank("元の求人に在宅・リモートの記載があります。読んで選んでください。")
+            } else {
+                Made::new("0")
+            }
         })
         .need(Yes)
         .options(&[("0", "勤務地の指定をする"), ("1", "フルリモート（勤務地の指定をしない）")]),
@@ -284,26 +416,28 @@ fn fields() -> Vec<Field> {
         Field::new(PLACE, "working_location_access", "アクセス", Fact, "最寄り駅・通勤経路", |s| Made::new(s.access()))
             .need(No),
         Field::new(PLACE, "smoking_section_type", "喫煙所", Fact, "受動喫煙対策", |s| {
-            let text = join(
-                &[s.get("受動喫煙対策").into(), s.get("受動喫煙についての補足情報").into()],
-                " ",
-            );
-            match smoking(&text) {
-                "" if text.is_empty() => Made::blank(NOT_IN_SOURCE),
-                "" => Made::blank(format!("元の求人は「{text}」です。合うものを選んでください。")),
-                code => Made::new(code),
+            let text = s.smoking_text();
+            // 2 つの欄に書いてあるときは、どちらからも同じ答えになるときだけ入れる。
+            let mut codes: Vec<&str> = [s.get("受動喫煙対策"), s.get("受動喫煙についての補足情報")]
+                .iter()
+                .filter(|v| !v.is_empty())
+                .map(|v| smoking(v))
+                .collect();
+            codes.dedup();
+            match codes.as_slice() {
+                [] => Made::blank(NOT_IN_SOURCE),
+                [code] if !code.is_empty() => Made::new(*code),
+                _ => Made::blank(format!("元の求人は「{text}」です。合うものを選んでください。")),
             }
         })
+        .need(Yes)
         .options(&[
             ("01", "なし（敷地内すべて禁煙）"),
             ("02", "喫煙所あり（屋外）"),
             ("03", "喫煙所あり（屋内）"),
         ]),
         Field::new(PLACE, "smoking_section_supplement", "喫煙に関する補足説明", Fact, "受動喫煙対策・補足情報", |s| {
-            Made::new(join(
-                &[s.get("受動喫煙対策").into(), s.get("受動喫煙についての補足情報").into()],
-                "\n",
-            ))
+            Made::new(s.smoking_text())
         })
         .need(No),
         Field::new(PLACE, "job_assignment_system", "出向", Choice, "", ask)
@@ -317,7 +451,11 @@ fn fields() -> Vec<Field> {
             .need(Yes)
             .options(&[("01", "なし"), ("02", "男性限定"), ("03", "女性限定"), ("04", "女性歓迎")]),
         Field::new(PEOPLE, "hires_number", "採用予定人数", Fact, "採用予定人数", |s| {
-            Made::new(number(s.get("採用予定人数")).map(|n| n.to_string()).unwrap_or_default())
+            match (s.get("採用予定人数"), number(s.get("採用予定人数"))) {
+                (_, Some(n)) => Made::new(n.to_string()),
+                ("", None) => Made::default(),
+                (text, None) => Made::blank(format!("元の求人は「{text}」です。人数を数字で入れるか、空のままにしてください。")),
+            }
         })
         .need(No),
         Field::new(PAY, "salary_form", "給与形態", Fact, "給与形態", |s| match s.get("給与形態") {
@@ -334,7 +472,7 @@ fn fields() -> Vec<Field> {
             match (number(s.get("基本給与 最小")), number(s.get("基本給与 最大"))) {
                 (Some(lo), Some(hi)) if lo == hi => Made::new("03"),
                 (Some(lo), Some(hi)) if lo < hi => Made::new("01"),
-                (Some(_), None) => Made::new("02"),
+                (Some(_), None) if s.get("基本給与 最大").is_empty() => Made::new("02"),
                 _ => Made::blank("元の求人の下限と上限を読めません。"),
             }
         })
@@ -387,14 +525,26 @@ fn fields() -> Vec<Field> {
         })
         .need(No),
         Field::new(TIME, "working_style", "勤務形態", Fact, "勤務時間", |s| {
-            let text = s.get("勤務時間");
-            let hits: Vec<&str> = [("固定時間制", "01"), ("シフト制", "02"), ("変形労働", "03")]
-                .iter()
-                .filter(|(w, _)| text.contains(w))
-                .map(|(_, c)| *c)
-                .collect();
-            match hits.as_slice() {
-                [one] => Made::new(*one),
+            let mut codes = Vec::new();
+            // 勤務の形に触れている行が、どれも形の名前だけのときに限る。
+            for line in s.get("勤務時間").lines().map(plain) {
+                match line.as_str() {
+                    "固定時間制" | "固定時間勤務" => codes.push("01"),
+                    "シフト制" | "シフト勤務" => codes.push("02"),
+                    "変形労働時間制" | "1か月単位の変形労働時間制" | "1ヶ月単位の変形労働時間制"
+                    | "1カ月単位の変形労働時間制" | "1年単位の変形労働時間制" => codes.push("03"),
+                    l if ["シフト", "変形", "固定", "フレックス", "裁量", "みなし"]
+                        .iter()
+                        .any(|w| l.contains(w)) =>
+                    {
+                        codes.push("")
+                    }
+                    _ => {}
+                }
+            }
+            codes.dedup();
+            match codes.as_slice() {
+                [one] if !one.is_empty() => Made::new(*one),
                 _ => Made::blank("元の求人から 1 つに決められません。勤務時間を読んで選んでください。"),
             }
         })
@@ -469,7 +619,8 @@ fn fields() -> Vec<Field> {
             Fact,
             "勤務時間",
             copy("勤務時間"),
-        ),
+        )
+        .need(Yes),
         Field::new(
             TIME,
             "holiday",
@@ -482,7 +633,8 @@ fn fields() -> Vec<Field> {
                     "元の求人に、休日の見出しの付いた項目がありません。",
                 )
             },
-        ),
+        )
+        .need(Yes),
         Field::new(
             CARE,
             "social_insurance_health",
@@ -491,6 +643,7 @@ fn fields() -> Vec<Field> {
             "福利厚生の補足・給与補足・メリット",
             insurance("健康保険"),
         )
+        .need(Yes)
         .options(YES_NO),
         Field::new(
             CARE,
@@ -500,6 +653,7 @@ fn fields() -> Vec<Field> {
             "福利厚生の補足・給与補足・メリット",
             insurance("厚生年金"),
         )
+        .need(Yes)
         .options(YES_NO),
         Field::new(
             CARE,
@@ -509,6 +663,7 @@ fn fields() -> Vec<Field> {
             "福利厚生の補足・給与補足・メリット",
             insurance("雇用保険"),
         )
+        .need(Yes)
         .options(YES_NO),
         Field::new(
             CARE,
@@ -518,6 +673,7 @@ fn fields() -> Vec<Field> {
             "福利厚生の補足・給与補足・メリット",
             insurance("労災"),
         )
+        .need(Yes)
         .options(YES_NO),
         Field::new(
             CARE,
@@ -540,7 +696,7 @@ fn fields() -> Vec<Field> {
             "",
             |s| {
                 if s.get("雇用形態") == "正社員" {
-                    Made::default()
+                    Made::blank("契約の期間に定めが無いことを確かめてください。定めがあれば、期間と更新を入れてください。")
                 } else {
                     Made::blank("契約の期間と更新を確かめて入れてください。")
                 }
@@ -556,9 +712,9 @@ fn fields() -> Vec<Field> {
                 "なし" | "無" | "無し" => Made::new("01"),
                 "あり" | "有" | "有り" => Made::new("02"),
                 "" => Made::blank(NOT_IN_SOURCE),
-                _ => Made::blank(
-                    "元の求人の値の意味を確かめられません。詳しい説明を読んで選んでください。",
-                ),
+                other => Made::blank(format!(
+                    "元の求人の値は「{other}」で、意味を確かめられません。詳しい説明を読んで選んでください。"
+                )),
             },
         )
         .need(Yes)
@@ -570,10 +726,9 @@ fn fields() -> Vec<Field> {
             Choice,
             "試用・研修の詳細情報",
             |s| {
-                if s.get("試用・研修の詳細情報").is_empty() {
-                    Made::default()
-                } else {
-                    Made::blank("元の求人の詳しい説明を読んで、期間を入れてください。")
+                match s.get("試用・研修の詳細情報") {
+                    "" => Made::default(),
+                    text => Made::blank(format!("元の求人は「{text}」です。読んで、期間を入れてください。")),
                 }
             },
         ),
@@ -584,12 +739,11 @@ fn fields() -> Vec<Field> {
             Choice,
             "試用・研修時の雇用条件",
             |s| {
-                if s.get("試用・研修の詳細情報").is_empty()
-                    && s.get("試用・研修時の雇用条件").is_empty()
-                {
-                    Made::default()
-                } else {
-                    Made::blank("本採用のときと同じかを確かめて選んでください。")
+                match s.trial_text().as_str() {
+                    "" => Made::default(),
+                    text => Made::blank(format!(
+                        "元の求人は「{text}」です。本採用のときと同じかを確かめて選んでください。"
+                    )),
                 }
             },
         )
@@ -599,8 +753,8 @@ fn fields() -> Vec<Field> {
             "probationary_period_supplement",
             "試用・研修の補足説明",
             Fact,
-            "試用・研修の詳細情報",
-            |s| Made::new(s.get("試用・研修の詳細情報")),
+            "試用・研修の詳細情報・試用中の給与など",
+            |s| Made::new(s.trial_text()),
         )
         .need(No),
         Field::new(
@@ -608,8 +762,13 @@ fn fields() -> Vec<Field> {
             "selection_flow",
             "選考についての補足説明",
             Fact,
-            "応募後のプロセス",
-            |s| Made::new(s.get("応募後のプロセス")),
+            "応募方法・応募後のプロセス",
+            |s| {
+                Made::new(join(
+                    &[s.get("応募方法").into(), s.get("応募後のプロセス").into()],
+                    "\n",
+                ))
+            },
         )
         .need(No),
         Field::new(
@@ -724,7 +883,16 @@ fn fields() -> Vec<Field> {
     out
 }
 /// 選んだ値によって要る項目 (項目, 値, 要る項目)。公式の「求人を新規作成する方法」とコード一覧による。
+/// 転載作業の部品（recruit-media-pipeline の scripts/tensai_post/check.py）の表と、要る項目をそろえる。
 const WHEN: &[(&str, &[&str], &[&str])] = &[
+    (
+        "job_type",
+        &["3", "5", "6", "7", "8"],
+        &["contract_renewal_period"],
+    ),
+    ("fixed_overtime_type", &["03"], &["salary_supplement"]),
+    ("commuting_allowance_type", &["03"], &["salary_supplement"]),
+    ("others_allowance_type", &["03"], &["salary_supplement"]),
     (
         "job_assignment_system",
         &["02"],
@@ -826,11 +994,113 @@ fn cross(values: &Row) -> Vec<(&'static str, String)> {
             "「範囲を指定する」のとき以外は空にしてください。".into(),
         ));
     }
-    if get("fixed_overtime_type") == "01" && !get("minimum_fixed_overtime_pay").is_empty() {
+    if get("fixed_overtime_type") == "01"
+        && [
+            "fixed_overtime_hours_display_method",
+            "minimum_fixed_overtime_hour",
+            "fixed_overtime_display_method",
+            "minimum_fixed_overtime_pay",
+        ]
+        .iter()
+        .any(|k| !get(k).is_empty())
+    {
         out.push((
             "fixed_overtime_type",
-            "「なし」なのに固定残業代の額が入っています。".into(),
+            "「なし」なのに固定残業代の額か時間が入っています。".into(),
         ));
+    }
+    // 試用中の給与の額は、AirWork に入れる欄が無い（読むだけの項目）ので補足に書く。
+    if get("probationary_salary") == "02" && !get("probationary_period_supplement").contains('円')
+    {
+        out.push((
+            "probationary_period_supplement",
+            "試用・研修中の給与が本採用と異なるときは、その額をここに書いてください。".into(),
+        ));
+    }
+    // 額・時間・超えた分の支給の 3 つは、項目で書かないなら文で書く。
+    let supplement = get("salary_supplement");
+    if get("fixed_overtime_type") == "03"
+        && !supplement.is_empty()
+        && !(supplement.contains("固定残業")
+            && supplement.contains('円')
+            && supplement.contains("時間")
+            && supplement.contains('超'))
+    {
+        out.push((
+            "salary_supplement",
+            "固定残業代の額・時間と、時間を超えた分を別に支給することを書いてください。".into(),
+        ));
+    }
+    if PREFECTURES
+        .iter()
+        .position(|p| *p == get("working_location_prefecture"))
+        .map(|i| format!("{:02}", i + 1))
+        .is_none_or(|code| code != get("working_location_prefecture_jis_cd"))
+        && !get("working_location_prefecture").is_empty()
+    {
+        out.push((
+            "working_location_prefecture_jis_cd",
+            "都道府県の番号と名前が合っていません。".into(),
+        ));
+    }
+    let pay = number(get("minimum_salary"));
+    let band = match get("salary_form") {
+        "01" => Some(800..=5_000),
+        "02" => Some(3_000..=50_000),
+        "04" => Some(100_000..=1_500_000),
+        "05" => Some(1_500_000..=20_000_000),
+        _ => None,
+    };
+    if let (Some(pay), Some(band)) = (pay, band) {
+        if !band.contains(&pay) {
+            out.push((
+                "minimum_salary",
+                "給与形態に対して額の桁が合いません。".into(),
+            ));
+        }
+    }
+    if get("salary_form") == "01" {
+        let wage = crate::listing_salary_check::min_wage(get("working_location_prefecture"));
+        if let (Some(pay), Some(wage)) = (pay, wage) {
+            if pay < wage {
+                out.push((
+                    "minimum_salary",
+                    format!("最低賃金の {wage}円を下回っています。"),
+                ));
+            }
+        }
+    }
+    // 番号で入れる項目。公式のコード一覧にある番号だけ。
+    let codes: [(&'static str, &[&str]); 3] = [
+        (
+            "reason_of_gender_restrictions",
+            match get("gender_restrictions") {
+                "02" => &[
+                    "01", "02", "03", "04", "05", "06", "07", "08", "51", "52", "53", "54", "55",
+                    "56", "57", "58", "71",
+                ],
+                "03" => &["51", "52", "53", "54", "55", "56", "57", "58"],
+                "04" => &["71"],
+                _ => &[],
+            },
+        ),
+        (
+            "working_style_others",
+            if get("job_type") == "3" {
+                &["01", "02", "03"]
+            } else {
+                &["01", "02", "03", "04", "05", "06"]
+            },
+        ),
+        (
+            "overtime_no_payment_reason",
+            &["01", "02", "03", "04", "05", "06"],
+        ),
+    ];
+    for (key, allowed) in codes {
+        if !get(key).is_empty() && !allowed.contains(&get(key)) {
+            out.push((key, "AirWork の番号の一覧にない値です。".into()));
+        }
     }
     out
 }
@@ -845,12 +1115,38 @@ fn rules(f: &Field, value: &str, _: &Source) -> Vec<String> {
             out.push(format!("職種名に使えない記号：{bad}"));
         }
     }
-    if f.key == "description" && !value.contains("変更の範囲") && !value.contains("変更範囲")
-    {
-        out.push(
-            "業務と就業場所の「変更の範囲」が書かれていません。AirWork では仕事内容に書きます。"
-                .into(),
-        );
+    if f.key == "description" && !has_scope(value) {
+        out.push(NO_SCOPE.into());
+    }
+    if value.encode_utf16().count() > CELL_MAX {
+        out.push("Excel の 1 つの欄に入る 32,767 字を超えています。".into());
+    }
+    let unfinished: Vec<&str> = [
+        "確認中",
+        "要確認",
+        "TBD",
+        "TODO",
+        "ダミー",
+        "（仮）",
+        "(仮)",
+    ]
+    .into_iter()
+    .filter(|w| f.options.is_empty() && value.contains(w))
+    .collect();
+    if !unfinished.is_empty() {
+        out.push(format!(
+            "書きかけの語が残っています：{}",
+            unfinished.join("、")
+        ));
+    }
+    if f.key == "working_location_postcode" && value.len() != 7 {
+        out.push("郵便番号は 7 桁の数字で入れてください。".into());
+    }
+    static MAIL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^[^@\s]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$").expect("regex")
+    });
+    if f.key == "contact_email" && !MAIL.is_match(value) {
+        out.push("メールアドレスの形ではありません。".into());
     }
     let digits = [
         "minimum_salary",
@@ -865,6 +1161,11 @@ fn rules(f: &Field, value: &str, _: &Source) -> Vec<String> {
         "working_hours_minute",
         "lowest_working_days",
         "working_location_postcode",
+        "lowest_commuting_allowance",
+        "limit_commuting_allowance",
+        "lowest_others_allowance",
+        "limit_others_allowance",
+        "working_hours_per_job",
         "contact_phone",
     ];
     if digits.contains(&f.key) && !value.bytes().all(|b| b.is_ascii_digit()) {
@@ -898,19 +1199,13 @@ fn export(format: &str, values: &Row) -> anyhow::Result<File> {
             bytes: w.into_inner()?,
         });
     }
-    // 「01」と「1」は別のコードなので、すべて文字として書く。
-    let mut book = rust_xlsxwriter::Workbook::new();
-    let sheet = book.add_worksheet();
-    sheet.set_name("Sheet1")?;
-    for (i, (label, key)) in columns.iter().enumerate() {
-        sheet.write_string(0, i as u16, *label)?;
-        if !get(key).is_empty() {
-            sheet.write_string(1, i as u16, get(key))?;
-        }
-    }
+    let rows = [
+        columns.iter().map(|(label, _)| *label).collect(),
+        columns.iter().map(|(_, key)| get(key)).collect(),
+    ];
     Ok(File {
         name: "airwork.xlsx".into(),
         mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        bytes: book.save_to_buffer()?,
+        bytes: xlsx(&rows)?,
     })
 }

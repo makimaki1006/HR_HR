@@ -5,7 +5,7 @@ import type { TransferDraft } from '../../generated/TransferDraft';
 import type { TransferField } from '../../generated/TransferField';
 import { TransferDraftPanel } from './TransferDraftPanel';
 
-const field = (over: Partial<TransferField>): TransferField => ({ key: 'k', label: '項目', group: '仕事', kind: 'fact', from: '', need: 'unknown', max_chars: null, options: [], value: '', original: '', checks: [], ...over });
+const field = (over: Partial<TransferField>): TransferField => ({ key: 'k', label: '項目', group: '仕事', kind: 'fact', from: '', need: 'unknown', max_chars: null, options: [], value: '', original: '', checks: [], stops: [], ...over });
 const draft = (over: Partial<TransferDraft> = {}): TransferDraft => ({
   medium: 'aidem', medium_name: 'アイデム', notes: ['取り込めるかは確かめていません。'], files: [['csv', 'CSVを出す']], account: null, account_checks: [], confirmation: null, confirmation_expired: false, source_customer: null,
   source_listing_id: '1001', source_hrh_id: '2002', source_name: '見本の求人', source_findings: [],
@@ -68,11 +68,18 @@ it('AirWork は、アカウントを入れて確認した案だけを転載作�
   expect([confirm.disabled, handoff.disabled]).toEqual([true, true]);
   fireEvent.change(screen.getByLabelText('クライアントコード'), { target: { value: 'C-SAMPLE' } });
   fireEvent.click(screen.getByRole('button', { name: '保存して確かめ直す' }));
+  await waitFor(() => { expect(calls.at(-1)?.method).toBe('PUT'); });
+  // 要確認を1件ずつ見るまで、確認できない。
+  const seen = await screen.findByLabelText<HTMLInputElement>('職種の番号の要確認を見ました');
+  expect(confirm.disabled).toBe(true);
+  await waitFor(() => { expect(screen.queryByText(/保存していない変更/)).toBeNull(); });
+  fireEvent.click(screen.getByLabelText('職種の番号の要確認を見ました'));
+  expect(seen).toBeTruthy();
   await waitFor(() => { expect(confirm.disabled).toBe(false); });
   expect(calls.at(-1)?.body).toMatchObject({ account: { client_code: 'C-SAMPLE', login_id: 'login-sample' }, base: 't1' });
   fireEvent.click(confirm);
   await waitFor(() => { expect(handoff.disabled).toBe(false); });
-  expect(calls.at(-1)).toEqual({ method: 'POST', url: '/api/job-copy/listings/1001/transfer-drafts/airwork/confirm', body: { base: 't2' } });
+  expect(calls.at(-1)).toEqual({ method: 'POST', url: '/api/job-copy/listings/1001/transfer-drafts/airwork/confirm', body: { base: 't2', seen: { 職種コード: ['番号の一覧が公開されていません。'] } } });
   fireEvent.change(screen.getByLabelText('職種（表示用）'), { target: { value: '別の文' } });
   expect(handoff.disabled).toBe(true);
 });
@@ -82,6 +89,41 @@ it('7日を過ぎた確認は、確認し直しと出して渡させない', asy
   vi.stubGlobal('fetch', vi.fn().mockImplementation(() => Promise.resolve(json({ media: [['airwork', 'AirWork']], drafts: [old] }))));
   render(<TransferDraftPanel listingId="1001" />);
   expect(await screen.findByText(/確認から7日を過ぎました/)).toBeTruthy();
+  fireEvent.click(screen.getByLabelText('職種の番号の要確認を見ました'));
   expect(screen.getByRole<HTMLButtonElement>('button', { name: 'この内容で確認した' }).disabled).toBe(false);
   expect(screen.getByRole<HTMLButtonElement>('button', { name: '転載作業へ渡すファイルを出す' }).disabled).toBe(true);
+});
+
+const airworkDraft = (over: Partial<TransferDraft>) => draft({ medium: 'airwork', account: { client_code: 'C-SAMPLE', login_id: 'login-sample', login_note: '' }, ...over });
+
+it('直すまで確認できない項目があると確認させず、見た印も付けさせない', async () => {
+  const item = airworkDraft({ files: [['xlsx', 'Excelを出す']], fields: [field({ key: 'holiday', label: '休日', need: 'yes', checks: ['必ず書く項目が空です。'], stops: ['必ず書く項目が空です。'] })] });
+  vi.stubGlobal('fetch', vi.fn().mockImplementation(() => Promise.resolve(json({ media: [['airwork', 'AirWork']], drafts: [item] }))));
+  render(<TransferDraftPanel listingId="1001" />);
+  expect(await screen.findByText('直すまで確認できない')).toBeTruthy();
+  expect(screen.queryByLabelText('休日の要確認を見ました')).toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'この内容で確認した' }).disabled).toBe(true);
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Excelを出す' }).disabled).toBe(true);
+});
+
+it('変えた文章は元の文と並べ、違うところに印を付ける', async () => {
+  const item = draft({ fields: [field({ key: 'body', label: '仕事内容', kind: 'text', original: '夜勤なし。\n荷物の仕分け。', value: '夜勤あり。\n荷物の仕分け。', checks: ['元の文から消えた条件の言葉：夜勤なし'] })] });
+  vi.stubGlobal('fetch', vi.fn().mockImplementation(() => Promise.resolve(json({ media: [['aidem', 'アイデム']], drafts: [item] }))));
+  const { container } = render(<TransferDraftPanel listingId="1001" />);
+  expect(await screen.findByText('元の文')).toBeTruthy();
+  expect([...container.querySelectorAll('mark')].map(mark => mark.textContent)).toEqual(['夜勤なし。', '夜勤あり。']);
+});
+
+it('元の求人が変わっていたら、確認を断られた理由と違いを出す', async () => {
+  const item = airworkDraft({ fields: [], source_findings: ['写していない元の項目　メリット：制服貸与'] });
+  vi.stubGlobal('fetch', vi.fn().mockImplementation((_url: string, init?: RequestInit) => Promise.resolve(init?.method === 'POST'
+    ? json({ code: 'transfer_source_changed', changes: [{ label: '基本給与 最小', before: '250000', after: '240000' }] }, 409)
+    : json({ media: [['airwork', 'AirWork']], drafts: [item] }))));
+  render(<TransferDraftPanel listingId="1001" />);
+  const confirm = await screen.findByRole<HTMLButtonElement>('button', { name: 'この内容で確認した' });
+  expect(confirm.disabled).toBe(true);
+  fireEvent.click(screen.getByLabelText('元の求人で確かめることを、すべて見ました'));
+  fireEvent.click(confirm);
+  expect((await screen.findByRole('alert')).textContent).toContain('元の求人が変わっています');
+  expect(within(screen.getByRole('table')).getByText('240000')).toBeTruthy();
 });

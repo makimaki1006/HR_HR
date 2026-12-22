@@ -13,4 +13,8 @@ original: string,
 /**
  * 確かめてほしい理由。1 つでもあれば「要確認」。
  */
-checks: Array<string>, };
+checks: Array<string>, 
+/**
+ * `checks` のうち、直すまで確認済みにできないもの。残りは人が見たと印を付ければ確認できる。
+ */
+stops: Array<string>, };

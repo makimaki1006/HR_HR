@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::sync::LazyLock;
 use ts_rs::TS;
 use unicode_normalization::UnicodeNormalization;
 
@@ -51,11 +52,18 @@ impl Source {
             .join("\n")
     }
     /// 仕事情報補足・自由項目のうち、見出しに `words` のどれかがあるものの中身。
+    /// 見出しが項目の名前だけでないとき（「休日（夏季のみ）」など）は、見出しも残す。
     fn titled(&self, words: &[&str]) -> String {
         self.free_items()
             .into_iter()
             .filter(|(title, _)| words.iter().any(|w| title.contains(w)))
-            .map(|(_, text)| text)
+            .map(|(title, text)| {
+                if PLAIN_TITLES.contains(&plain(&title).as_str()) {
+                    text
+                } else {
+                    format!("{title}\n{text}")
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n\n")
     }
@@ -105,24 +113,15 @@ impl Source {
                     .to_owned(),
             );
         }
-        if let Some(fixed) = number(self.get("固定残業代")).filter(|n| *n > 0) {
-            let hours = self.get("想定残業時間");
-            out.push(format!(
-                "固定残業代：{}{}",
-                yen(&fixed.to_string()),
-                if hours.is_empty() {
-                    String::new()
-                } else {
-                    format!("（{hours}時間分）")
-                }
-            ));
-        }
+        out.push(self.overtime_text(""));
         for n in 1..=3 {
+            let condition = self.get(&format!("条件付き給与{n} 条件"));
+            let night = self.get(&format!("条件付き給与{n} 深夜帯"));
             let (lo, hi) = (
                 self.get(&format!("条件付き給与{n} 最小給与")),
                 self.get(&format!("条件付き給与{n} 最大給与")),
             );
-            if lo.is_empty() && hi.is_empty() {
+            if [condition, night, lo, hi].iter().all(|v| v.is_empty()) {
                 continue;
             }
             let range = [lo, hi]
@@ -131,13 +130,101 @@ impl Source {
                 .map(|v| yen(v))
                 .collect::<Vec<_>>()
                 .join("〜");
-            out.push(format!(
-                "{}：{range}",
-                self.get(&format!("条件付き給与{n} 条件"))
-            ));
+            let night = if night.is_empty() {
+                String::new()
+            } else {
+                format!("（深夜帯：{night}）")
+            };
+            out.push(join(&[format!("{condition}{night}"), range], "："));
         }
         out.push(self.get("給与補足").to_owned());
         join(&out, "\n")
+    }
+    /// 固定残業代の文。数字だけでない値（「約3万円」など）も、書いてあるとおりに残す。0 は「無い」なので書かない。
+    fn overtime_text(&self, prefix: &str) -> String {
+        let (pay, hours) = (
+            self.get(&format!("{prefix}固定残業代")),
+            self.get(&format!("{prefix}想定残業時間")),
+        );
+        let written = |v: &str| !v.is_empty() && number(v) != Some(0);
+        let hours_text = if number(hours).is_some() {
+            format!("{hours}時間")
+        } else {
+            hours.to_owned()
+        };
+        match (written(pay), written(hours)) {
+            (true, true) => format!(
+                "{prefix}固定残業代：{}（{hours_text}分）",
+                super::copy_display::money(pay)
+            ),
+            (true, false) => format!("{prefix}固定残業代：{}", super::copy_display::money(pay)),
+            (false, true) => format!("{prefix}想定残業時間：{hours_text}"),
+            (false, false) => String::new(),
+        }
+    }
+    /// 試用・研修の条件を、値を変えずに並べた文。番号だけの値（意味を確かめられない）は [`left_out`] で出す。
+    fn trial_text(&self) -> String {
+        const P: &str = "試用・研修期の";
+        let mut out = vec![self.get("試用・研修の詳細情報").to_owned()];
+        let line = |label: &str, column: &str| {
+            let v = self.get(column);
+            if v.is_empty() || number(v).is_some() {
+                String::new()
+            } else {
+                format!("{label}：{v}")
+            }
+        };
+        out.push(line("試用・研修時の雇用条件", "試用・研修時の雇用条件"));
+        out.push(line("試用・研修期の雇用形態", "試用・研修期の雇用形態"));
+        let pay = |column: &str| self.get(&format!("{P}{column}"));
+        let (kind, lo, hi) = (
+            pay("給与のタイプ"),
+            pay("基本給与 最小"),
+            pay("基本給与 最大"),
+        );
+        let yen = super::copy_display::money;
+        let amount = match (lo, hi) {
+            ("", "") => String::new(),
+            (lo, "") => format!("{}〜", yen(lo)),
+            ("", hi) => format!("〜{}", yen(hi)),
+            (lo, hi) if lo == hi => yen(lo),
+            (lo, hi) => format!("{}〜{}", yen(lo), yen(hi)),
+        };
+        let kind = if number(kind).is_some() { "" } else { kind };
+        let salary = join(&[kind.to_owned(), amount], " ");
+        if !salary.is_empty() {
+            out.push(format!("試用・研修期の給与：{salary}"));
+        }
+        out.push(self.overtime_text(P));
+        join(&out, "\n")
+    }
+    fn smoking_text(&self) -> String {
+        join(
+            &[
+                self.get("受動喫煙対策").into(),
+                self.get("受動喫煙についての補足情報").into(),
+            ],
+            "　",
+        )
+    }
+    /// 番地まで書かれていそうか（「見本町1丁目」までは番地とみなさない）。
+    fn has_lot(&self) -> bool {
+        static CHOME: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"\d+\s*丁目").expect("regex"));
+        let address: String = self.address.nfkc().collect();
+        CHOME
+            .replace_all(&address, "")
+            .contains(|c: char| c.is_ascii_digit())
+    }
+    /// 勤務地。番地が無ければ確かめてもらう。
+    fn place_made(&self) -> Made {
+        if self.place().is_empty() {
+            Made::blank("元の求人に勤務地がありません。")
+        } else if self.has_lot() {
+            Made::new(self.place())
+        } else {
+            Made::check(self.place(), NO_LOT)
+        }
     }
     fn place(&self) -> String {
         if self.address.is_empty() {
@@ -155,6 +242,29 @@ impl Source {
             "\n",
         )
     }
+}
+const NO_LOT: &str = "番地までの住所がありません。勤務地を確かめてください。";
+/// 項目の名前と同じ意味しか持たない見出し。
+const PLAIN_TITLES: &[&str] = &[
+    "休日",
+    "休暇",
+    "休日休暇",
+    "福利厚生",
+    "待遇",
+    "待遇福利厚生",
+    "福利厚生待遇",
+    "手当",
+    "諸手当",
+    "保険",
+    "社会保険",
+    "加入保険",
+];
+/// 比べるために、字の幅・空白・記号・行頭の印の違いをならす。
+fn plain(value: &str) -> String {
+    value
+        .nfkc()
+        .filter(|c| !c.is_whitespace() && !"・･■□●○◆◇◎★☆▼▽▪•※*＊【】[]〈〉<>《》。".contains(*c))
+        .collect()
 }
 const HOLIDAY: &[&str] = &["休日", "休暇"];
 const WELFARE: &[&str] = &["福利厚生", "待遇", "手当", "保険"];
@@ -188,7 +298,8 @@ pub enum Kind {
     /// 元の求人に無く、人が決める項目。
     Choice,
 }
-/// 必須か。公式の資料で確かめられない媒体は `Unknown`。
+/// 必須か。`Yes` は、媒体の必須の項目と、募集のときに法律で必ず書く項目。空のままでは確認済みにできない。
+/// 公式の資料で確かめられない媒体は `Unknown`。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(rename = "TransferNeed")]
@@ -196,6 +307,11 @@ pub enum Need {
     Yes,
     No,
     Unknown,
+}
+/// 確かめてほしい理由。`stop` は、人が承知していても直すまで確認済みにできないもの。
+struct Check {
+    text: String,
+    stop: bool,
 }
 /// 元の求人から作った値と、確かめてほしい理由。
 #[derive(Default)]
@@ -281,6 +397,27 @@ impl Field {
     }
 }
 
+/// 業務と就業場所の「変更の範囲」が書いてあるか。元の求人に無いものは足さず、人に確かめてもらう。
+fn has_scope(value: &str) -> bool {
+    value.contains("変更の範囲") || value.contains("変更範囲")
+}
+const NO_SCOPE: &str =
+    "業務と就業場所の「変更の範囲」が書かれていません。募集のときに必ず書く内容です。確かめて書いてください。";
+/// Excel の 1 つの欄に入る字の数。
+const CELL_MAX: usize = 32_767;
+/// すべて文字として書いた Excel（「01」が数字の 1 に、「=」で始まる文が式にならない）。
+fn xlsx(rows: &[Vec<&str>]) -> anyhow::Result<Vec<u8>> {
+    let mut book = rust_xlsxwriter::Workbook::new();
+    let sheet = book.add_worksheet();
+    sheet.set_name("Sheet1")?;
+    for (r, row) in rows.iter().enumerate() {
+        for (c, value) in row.iter().enumerate().filter(|(_, v)| !v.is_empty()) {
+            sheet.write_string(r as u32, c as u16, *value)?;
+        }
+    }
+    Ok(book.save_to_buffer()?)
+}
+
 /// 書き出すファイル。
 pub struct File {
     pub name: String,
@@ -294,10 +431,15 @@ struct Medium {
     /// 画面に出す注意（その媒体で確かめられていないことなど）。
     notes: &'static [&'static str],
     fields: fn() -> Vec<Field>,
-    /// その媒体だけの決まり。問題があれば理由を返す。
+    /// その媒体だけの決まり。問題があれば理由を返す。直すまで確認済みにできない。
     rules: fn(&Field, &str, &Source) -> Vec<String>,
-    /// 項目どうしの決まり（値の組 → (項目, 理由)）。
+    /// 項目どうしの決まり（値の組 → (項目, 理由)）。直すまで確認済みにできない。
     cross: fn(&Row) -> Vec<(&'static str, String)>,
+    /// この媒体の項目に写すか、読めないときに理由へ元の値を添える列（給与・試用・補足の見出しの列は除く）。
+    /// ここに無い列に値があれば「写していない元の項目」として出す（[`left_out`]）。
+    covers: &'static [&'static str],
+    /// 休日・福利厚生でない補足を、何個まで写すか。
+    other_items: usize,
     /// 転載先の顧客のアカウントを決める必要があるか。
     account: bool,
     /// (形式, ボタンの名前)。
@@ -423,6 +565,8 @@ pub struct TransferField {
     pub original: String,
     /// 確かめてほしい理由。1 つでもあれば「要確認」。
     pub checks: Vec<String>,
+    /// `checks` のうち、直すまで確認済みにできないもの。残りは人が見たと印を付ければ確認できる。
+    pub stops: Vec<String>,
 }
 /// 媒体 1 つ分の案（画面の契約）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -435,7 +579,7 @@ pub struct TransferDraft {
     pub source_listing_id: String,
     pub source_hrh_id: String,
     pub source_name: String,
-    /// 元の求人そのものにある、直したほうがよい点（求人チェックと同じ点検）。
+    /// 元の求人について確かめること（写していない元の項目と、求人チェックと同じ点検）。
     pub source_findings: Vec<String>,
     pub fields: Vec<TransferField>,
     /// 転載先のアカウント。要らない媒体は null。
@@ -492,10 +636,22 @@ pub fn review(
                 let value = values.get(f.key).cloned().unwrap_or_default();
                 let mut checks = field_checks(m, f, &made, &value, source, &facts, ng);
                 for (_, reason) in cross.iter().filter(|(key, _)| *key == f.key) {
-                    if !checks.contains(reason) {
-                        checks.push(reason.clone());
-                    }
+                    checks.push(Check {
+                        text: reason.clone(),
+                        stop: true,
+                    });
                 }
+                let stops: BTreeSet<String> = checks
+                    .iter()
+                    .filter(|c| c.stop)
+                    .map(|c| c.text.clone())
+                    .collect();
+                let mut seen = BTreeSet::new();
+                let checks: Vec<String> = checks
+                    .into_iter()
+                    .map(|c| c.text)
+                    .filter(|t| seen.insert(t.clone()))
+                    .collect();
                 TransferField {
                     key: f.key.into(),
                     label: f.label.into(),
@@ -511,6 +667,11 @@ pub fn review(
                         .collect(),
                     original: made.value,
                     value,
+                    stops: checks
+                        .iter()
+                        .filter(|c| stops.contains(*c))
+                        .cloned()
+                        .collect(),
                     checks,
                 }
             })
@@ -525,59 +686,255 @@ fn field_checks(
     source: &Source,
     facts: &str,
     ng: &NgRules,
-) -> Vec<String> {
+) -> Vec<Check> {
     let mut out = Vec::new();
+    let mut add = |stop: bool, text: String| out.push(Check { text, stop });
     let untouched = value == made.value;
+    let empty = value.trim().is_empty();
+    // 必ず書く項目の空欄は、理由が何であっても直すまで進ませない。
+    let missing = empty && f.need == Need::Yes;
     if untouched {
-        out.extend(made.reason.clone());
+        if let Some(reason) = &made.reason {
+            add(missing, reason.clone());
+        }
     }
-    if value.trim().is_empty() {
-        if f.need == Need::Yes && out.is_empty() {
-            out.push("必須の項目が空です。".into());
-        } else if !untouched {
-            out.push("元の求人にある値を空にしています。".into());
+    if empty {
+        if missing && (!untouched || made.reason.is_none()) {
+            add(true, "必ず書く項目が空です。".into());
+        }
+        if !untouched {
+            add(false, "元の求人にある値を空にしています。".into());
         }
         return out;
     }
     if !f.options.is_empty() && !f.options.iter().any(|(v, _)| *v == value) {
-        out.push("選べる値ではありません。".into());
+        add(true, "選べる値ではありません。".into());
     }
     if let Some(max) = f.max {
         let n = value.chars().count();
         if n > max {
-            out.push(format!("{max}字までのところ、{n}字あります。"));
+            add(true, format!("{max}字までのところ、{n}字あります。"));
         }
     }
     if value.contains("#ERROR!") || value.contains('\u{fffd}') {
-        out.push("元の求人の値が壊れています。元の求人を確かめてください。".into());
+        add(
+            true,
+            "元の求人の値が壊れています。元の求人を確かめてください。".into(),
+        );
     }
-    if f.kind == Kind::Fact && !untouched && !made.value.is_empty() {
-        out.push("元の求人から写した値を変えています。".into());
+    if !untouched && !made.value.is_empty() {
+        add(
+            false,
+            if f.kind == Kind::Text {
+                "元の求人の文から変えています。元の文と見比べてください。".into()
+            } else {
+                "元の求人から写した値を変えています。".into()
+            },
+        );
     }
     if f.options.is_empty() {
+        // 「使えない表現」の言葉は変えない。転載作業の部品（recruit-media-pipeline の
+        // scripts/tensai_post/check.py の NG_CHECK）が、この言葉のある要確認を見て登録を止めている。
         for v in ng.detect(value) {
-            out.push(format!("求人に使えない表現：{}", v.matched));
+            add(true, format!("求人に使えない表現：{}", v.matched));
         }
-        if !untouched && f.kind != Kind::Choice {
-            let numbers = validate::find_unsupported_numbers(facts, value);
-            if !numbers.is_empty() {
-                out.push(format!("元の求人に無い数字：{}", numbers.join("、")));
+        if !untouched {
+            if f.kind != Kind::Choice {
+                let numbers = validate::find_unsupported_numbers(facts, value);
+                if !numbers.is_empty() {
+                    add(false, format!("元の求人に無い数字：{}", numbers.join("、")));
+                }
+            }
+            if !made.value.is_empty() {
+                for note in change_notes(&made.value, value) {
+                    add(false, note);
+                }
             }
         }
     }
-    out.extend((m.rules)(f, value, source));
-    let mut seen = BTreeSet::new();
-    out.retain(|r| seen.insert(r.clone()));
+    for reason in (m.rules)(f, value, source) {
+        add(true, reason);
+    }
     out
 }
-/// 元の求人そのものの点検（給与の桁・最低賃金・書きかけの語など。求人チェックと同じもの）。
-pub fn source_findings(source: &Source) -> Vec<String> {
+/// 元の文と変えた文で、増えた・消えた数字と条件の言葉（あり・なし・不可・必須など）。
+pub fn change_notes(before: &str, after: &str) -> Vec<String> {
+    static CONDITION: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"[^\s。、・，,.()（）「」【】/／：:]{0,8}?(?:ありません|ございません|できません|しません|なし|無し|無い|ない|あり|有り|不可|可能|可|不要|不問|必要|必須|歓迎|優遇|限定|限る|のみ|以上|以下|以内|未満|除く|含む|含み|含まず|別途|場合|原則|応相談|免除|対象外|禁止)",
+        )
+        .expect("regex")
+    });
+    let conditions = |text: &str| -> Vec<String> {
+        let text: String = text.nfkc().collect();
+        CONDITION
+            .find_iter(&text)
+            .map(|m| m.as_str().to_owned())
+            .collect()
+    };
+    let (old, new) = (conditions(before), conditions(after));
+    let only = |from: &[String], other: &[String]| {
+        let mut seen = BTreeSet::new();
+        from.iter()
+            .filter(|w| !other.contains(w) && seen.insert((*w).clone()))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    [
+        (
+            "元の文から消えた数字",
+            validate::find_unsupported_numbers(after, before),
+        ),
+        (
+            "元の文に無かった数字",
+            validate::find_unsupported_numbers(before, after),
+        ),
+        ("元の文から消えた条件の言葉", only(&old, &new)),
+        ("元の文に無かった条件の言葉", only(&new, &old)),
+    ]
+    .into_iter()
+    .filter(|(_, words)| !words.is_empty())
+    .map(|(label, words)| format!("{label}：{}", words.join("、")))
+    .collect()
+}
+/// 元の求人の列のうち、求人の条件ではないもの（番号・公開の設定・社内のメモ・応募の知らせ先）。
+const NOT_CONDITIONS: &[&str] = &[
+    "求人id",
+    "店舗id",
+    "職種id",
+    "制作メモ",
+    "応募時通知先メールアドレス（カンマ区切りで複数指定可）",
+    "フォームの種類",
+    "公開開始日時",
+    "公開終了日時",
+    "公開",
+];
+/// 値があるのに、この媒体の案のどこにも出ていない元の項目。「列名：値」で返す。
+fn left_out(m: &Medium, s: &Source) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut others = 0;
+    for n in 0..8 {
+        let name = format!("{}{}", ["仕事情報補足", "自由項目"][n / 4], n % 4 + 1);
+        let (title, text) = (
+            s.get(&format!("{name}のタイトル")),
+            s.get(&format!("{name}の内容")),
+        );
+        if title.is_empty() && text.is_empty() {
+            continue;
+        }
+        let written = if text.is_empty() {
+            false
+        } else if HOLIDAY.iter().chain(WELFARE).any(|w| title.contains(w)) {
+            true
+        } else {
+            others += 1;
+            others <= m.other_items
+        };
+        if !written {
+            out.push(join(&[name, title.into(), text.into()], "："));
+        }
+    }
+    for column in HRHACKER_COLUMNS {
+        let value = s.get(column);
+        // 給与の列は `salary_text`、試用・研修の列は `trial_text` がすべての媒体で写す。
+        let salary = column.starts_with("条件付き給与")
+            || [
+                "給与形態",
+                "基本給与 最小",
+                "基本給与 最大",
+                "固定残業代",
+                "想定残業時間",
+                "給与補足",
+            ]
+            .contains(&column);
+        let trial = column == "試用・研修の詳細情報"
+            || (number(value).is_none()
+                && [
+                    "試用・研修時の雇用条件",
+                    "試用・研修期の雇用形態",
+                    "試用・研修期の給与のタイプ",
+                ]
+                .contains(&column))
+            || [
+                "試用・研修期の基本給与 最小",
+                "試用・研修期の基本給与 最大",
+                "試用・研修期の固定残業代",
+                "試用・研修期の想定残業時間",
+            ]
+            .contains(&column);
+        let free = column.starts_with("仕事情報補足") || column.starts_with("自由項目");
+        if value.is_empty()
+            || salary
+            || trial
+            || free
+            || NOT_CONDITIONS.contains(&column)
+            || m.covers.contains(&column)
+        {
+            continue;
+        }
+        out.push(format!("{column}：{value}"));
+    }
+    out.into_iter()
+        .map(|v| format!("写していない元の項目　{v}"))
+        .collect()
+}
+/// 直すまで確認済みにできない所が残っているか。
+pub fn must_fix(draft: &TransferDraft) -> bool {
+    draft.fields.iter().any(|f| !f.stops.is_empty())
+}
+/// 元の求人について確かめることの、人が見た印の名前（項目の名前とは重ならない）。
+pub const SEEN_SOURCE: &str = "source_findings";
+/// 残っている要確認のすべてに、人が見た印があるか。印は、見たときの要確認の文そのもの。
+pub fn all_seen(draft: &TransferDraft, seen: &BTreeMap<String, Vec<String>>) -> bool {
+    let ok = |key: &str, checks: &[String]| {
+        checks.is_empty() || seen.get(key).is_some_and(|s| s.as_slice() == checks)
+    };
+    ok(SEEN_SOURCE, &draft.source_findings) && draft.fields.iter().all(|f| ok(&f.key, &f.checks))
+}
+/// 案を作ったあとに変わった、元の求人の項目 1 つ。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[ts(rename = "TransferSourceChange")]
+pub struct SourceChange {
+    pub label: String,
+    pub before: String,
+    pub after: String,
+}
+/// 案を作ったときの元の求人と、いまの元の求人の違い。
+pub fn source_changes(before: &Source, after: &Source) -> Vec<SourceChange> {
+    let mut pairs: Vec<(&str, &str, &str)> = vec![
+        ("HRハッカーの求人番号", &before.hrh_id, &after.hrh_id),
+        ("求人票の都道府県", &before.prefecture, &after.prefecture),
+        ("求人票の市区町村", &before.city, &after.city),
+        ("求人票の勤務地の住所", &before.address, &after.address),
+    ];
+    pairs.extend(
+        HRHACKER_COLUMNS
+            .iter()
+            .map(|c| (*c, before.get(c), after.get(c))),
+    );
+    pairs
+        .into_iter()
+        .filter(|(_, a, b)| a != b)
+        .map(|(label, a, b)| SourceChange {
+            label: label.into(),
+            before: a.into(),
+            after: b.into(),
+        })
+        .collect()
+}
+/// 写していない元の項目と、元の求人そのものの点検（給与の桁・最低賃金・書きかけの語など。求人チェックと同じもの）。
+pub fn source_findings(medium_id: &str, source: &Source) -> Vec<String> {
     let body = source.body();
     let prefecture = (!source.prefecture.is_empty()).then_some(source.prefecture.as_str());
-    crate::listing_salary_check::check(prefecture, &body)
+    let found = crate::listing_salary_check::check(prefecture, &body)
         .into_iter()
         .chain(crate::listing_text_check::check(&body))
-        .map(|f| f.detail)
+        .map(|f| f.detail);
+    medium(medium_id)
+        .map(|m| left_out(m, source))
+        .unwrap_or_default()
+        .into_iter()
+        .chain(found)
         .collect()
 }
 /// 画面の契約の、媒体ごとに変わらない部分を埋める。

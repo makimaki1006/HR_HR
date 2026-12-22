@@ -1,24 +1,51 @@
 //! ジモティー。一括登録の公式の案内は見つかっていないので、投稿画面に貼る形で出す。
 //! 項目は第三者の記事、使えない書き方は公式のガイド（https://jmty.jp/about/guide）による。
-use super::{join, Field, File, Kind::*, Made, Medium, Need, Row, Source};
+use super::{
+    has_scope, join, xlsx, Field, File, Kind::*, Made, Medium, Need, Row, Source, CELL_MAX,
+    NO_SCOPE,
+};
 use std::sync::LazyLock;
 
 pub(super) static MEDIUM: Medium = Medium {
     id: "jmty",
     name: "ジモティー",
     notes: &[
+        "ジモティーの「内容」は 1 つの欄です。「内容（仕事の紹介）」のあとに「内容（条件）」を続けて貼ってください。",
         "まとめて登録するファイルの案内が見つからないため、項目ごとにコピーして投稿画面に貼ってください。",
         "同じ内容をいくつも投稿することは、ジモティーの決まりで禁止されています。",
         "文字数の上限と必須の項目は、まだ確かめていません。",
     ],
     fields,
     rules,
-    cross: |_| Vec::new(),
+    cross,
+    covers: &[
+        "雇用形態", "案件名", "キャッチコピー", "仕事内容", "メリット", "勤務時間", "応募資格", "受動喫煙対策",
+        "受動喫煙についての補足情報", "最寄り駅", "通勤経路", "応募方法", "応募後のプロセス", "問い合わせ電話番号",
+        "画像1", "画像2", "画像3",
+    ],
+    other_items: 8,
     account: false,
-    files: &[("csv", "確認用のCSVを出す")],
+    files: &[("xlsx", "確認用のExcelを出す")],
     export,
 };
 
+fn part(label: &str, value: String) -> String {
+    if value.is_empty() {
+        value
+    } else {
+        format!("【{label}】\n{value}")
+    }
+}
+fn cross(values: &Row) -> Vec<(&'static str, String)> {
+    let written = ["body", "conditions"]
+        .iter()
+        .any(|k| values.get(*k).is_some_and(|v| has_scope(v)));
+    if written {
+        Vec::new()
+    } else {
+        vec![("conditions", NO_SCOPE.into())]
+    }
+}
 fn fields() -> Vec<Field> {
     let copy = |column: &'static str| {
         move |s: &Source| Made::or_blank(s.get(column), "元の求人に書かれていません。")
@@ -65,42 +92,46 @@ fn fields() -> Vec<Field> {
         Field::new(
             "投稿の内容",
             "body",
-            "内容",
+            "内容（仕事の紹介）",
             Text,
-            "仕事内容・勤務時間・休日・応募資格・待遇など",
+            "キャッチコピー・仕事内容",
             |s| {
-                let part = |label: &str, v: String| {
-                    if v.is_empty() {
-                        v
-                    } else {
-                        format!("【{label}】\n{v}")
-                    }
-                };
                 Made::or_blank(
                     join(
                         &[
                             s.get("キャッチコピー").into(),
                             part("仕事内容", s.get("仕事内容").into()),
-                            part("勤務時間", s.get("勤務時間").into()),
-                            part("休日・休暇", s.holidays()),
-                            part("応募資格", s.get("応募資格").into()),
-                            part("待遇", s.welfare()),
-                            part("試用・研修", s.get("試用・研修の詳細情報").into()),
-                            part(
-                                "受動喫煙対策",
-                                join(
-                                    &[
-                                        s.get("受動喫煙対策").into(),
-                                        s.get("受動喫煙についての補足情報").into(),
-                                    ],
-                                    "　",
-                                ),
-                            ),
                         ],
                         "\n\n",
                     ),
                     "元の求人に書かれていません。",
                 )
+            },
+        ),
+        // 条件は AI に渡さないので、仕事の紹介と分ける。
+        Field::new(
+            "投稿の内容",
+            "conditions",
+            "内容（条件）",
+            Fact,
+            "勤務時間・休日・応募資格・待遇・試用・受動喫煙・補足など",
+            |s| {
+                let mut parts = vec![
+                    part("勤務時間", s.get("勤務時間").into()),
+                    part("休日・休暇", s.holidays()),
+                    part("応募資格", s.get("応募資格").into()),
+                    part("待遇", s.welfare()),
+                    part("メリット", s.get("メリット").into()),
+                    part("試用・研修", s.trial_text()),
+                    part("受動喫煙対策", s.smoking_text()),
+                    part("交通アクセス", s.access()),
+                ];
+                parts.extend(s.other_items().into_iter().map(|(title, text)| {
+                    part(if title.is_empty() { "補足" } else { &title }, text)
+                }));
+                parts.push(part("応募方法", s.get("応募方法").into()));
+                parts.push(part("応募後の流れ", s.get("応募後のプロセス").into()));
+                Made::or_blank(join(&parts, "\n\n"), "元の求人に書かれていません。")
             },
         ),
         Field::new(
@@ -125,16 +156,7 @@ fn fields() -> Vec<Field> {
             "勤務地",
             Fact,
             "求人票の勤務地",
-            |s| {
-                if s.address.is_empty() {
-                    Made::check(
-                        s.place(),
-                        "番地までの住所がありません。勤務地を確かめてください。",
-                    )
-                } else {
-                    Made::new(s.place())
-                }
-            },
+            Source::place_made,
         ),
         Field::new(
             "投稿の内容",
@@ -163,7 +185,10 @@ fn rules(f: &Field, value: &str, _: &Source) -> Vec<String> {
             .expect("regex")
     });
     let mut out = Vec::new();
-    if ["title", "body"].contains(&f.key) {
+    if value.encode_utf16().count() > CELL_MAX {
+        out.push("Excel の 1 つの欄に入る 32,767 字を超えています。".into());
+    }
+    if ["title", "body", "conditions"].contains(&f.key) {
         if URL.is_match(value) {
             out.push("リンクが入っています。ジモティーの決まりを確かめてください。".into());
         }
@@ -174,17 +199,16 @@ fn rules(f: &Field, value: &str, _: &Source) -> Vec<String> {
     out
 }
 fn export(_: &str, values: &Row) -> anyhow::Result<File> {
-    // 表計算ソフトで開けるよう BOM 付きの UTF-8 にする。
-    let mut w = csv::WriterBuilder::new()
-        .terminator(csv::Terminator::CRLF)
-        .from_writer(b"\xef\xbb\xbf".to_vec());
-    w.write_record(["項目", "内容"])?;
-    for f in fields() {
-        w.write_record([f.label, values.get(f.key).map(String::as_str).unwrap_or("")])?;
-    }
+    let fields = fields();
+    let mut rows = vec![vec!["項目", "内容"]];
+    rows.extend(
+        fields
+            .iter()
+            .map(|f| vec![f.label, values.get(f.key).map(String::as_str).unwrap_or("")]),
+    );
     Ok(File {
-        name: "jmty.csv".into(),
-        mime: "text/csv; charset=utf-8",
-        bytes: w.into_inner()?,
+        name: "jmty.xlsx".into(),
+        mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        bytes: xlsx(&rows)?,
     })
 }
