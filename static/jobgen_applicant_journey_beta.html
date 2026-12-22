@@ -1170,8 +1170,7 @@
   }
   function postingDraftMarkdown(draft){
     const facts=verifiedFacts().map(([k,f])=>`- ${FACT_LABELS[k]||k}: ${f.value}`).join("\n");
-    const photos=draft.photo_ideas||[];
-    const sections=(draft.sections||[]).map((s,i)=>`## ${s.heading}\n\n${s.body_markdown}${photos[i+1]?`\n\n（写真案: ${photos[i+1]}）`:""}`).join("\n\n");
+    const sections=(draft.sections||[]).map((s,i)=>`## ${s.heading}\n\n${s.body_markdown}`).join("\n\n");
     const applied=(draft.applied_countermeasures||[]).map(a=>`- [${a.persona_id}/${a.stage}] ${a.countermeasure_summary} → ${a.where_in_posting}`).join("\n");
     return `※この求人票案はあくまでイメージです。\n\n# ${(draft.catch_copy_options||[])[0]?.text||""}\n\n${draft.headline||""}\n\n## 仕事内容\n\n${draft.job_description_markdown||""}\n\n${sections}\n\n## 募集要項（求人票と照合済みの事実）\n${facts}\n\n---\n反映した診断対策:\n${applied}\n\nSEOキーワード（実測クエリ）: ${(draft.seo_keywords||[]).join(" / ")}\n\n公開前の取材確認:\n${(draft.interview_items||[]).map(i=>`- ${i}`).join("\n")}`;
   }
@@ -1181,13 +1180,10 @@
     if(!draft||!container)return;
     const personaLabel=id=>((S.data?.result?.personas||[]).find(p=>p.id===id)||{}).label||id;
     const catches=draft.catch_copy_options||[];
-    const photos=draft.photo_ideas||[];
-    // 写真案[0]はアイキャッチに使うため、本文中は[1]以降を挿む (重複表示バグの修正)
     const sections=(draft.sections||[]).map((s,i)=>`
       <div class="nsec psec" data-psec="${i}">
         <h4>${esc(s.heading)}</h4><div class="nbody">${noteBodyHtml(s.body_markdown)}</div>
       </div>
-      ${photos[i+1]?`<div class="nphoto">📷 写真案：${esc(photos[i+1])}</div>`:""}`).join("");
     const facts=verifiedFacts();
     const badge=key=>{const f=(S.data?.facts||{})[key];return f&&f.status==="verified"&&f.value?`<span class="badge ok">${esc(f.value.length>28?f.value.slice(0,28)+"…":f.value)}</span>`:""};
     const req=facts.map(([k,f])=>`<tr><th>${esc(FACT_LABELS[k]||k)}</th><td>${esc(f.value)}</td></tr>`).join("")
@@ -1202,7 +1198,6 @@
       <div class="notemeta"><span class="badge neutral">対象：${esc(personaLabel(S.postingActive))}</span><span class="badge warn">審査待ち</span><button class="btn2" id="postingCopyBtn">Markdownをコピー</button></div>
       <p class="hint" style="max-width:680px;margin:6px auto 0">※この求人票案はあくまでイメージです。</p>
       <article class="notecard">
-        ${photos.length?`<div class="neyecatch">📷 ${esc(photos[0])}</div>`:""}
         <h3 class="ntitle">${esc(catches[0]?.text||"")}</h3>
         ${catches.length>1?`<p class="nalt">別案：${catches.slice(1).map(c=>esc(c.text)).join("／")}</p>`:""}
         <p class="nlead"><span class="hint">職種名：</span><b>${esc(draft.headline||"")}</b></p>
@@ -1347,8 +1342,7 @@
   });
   $("#journeyContent").addEventListener("mouseleave",()=>{const tip=document.getElementById("notetip");if(tip)tip.style.opacity=0});
   function noteDraftMarkdown(persona,draft){
-    const photos=draft.photo_ideas||[];
-    const sections=(draft.sections||[]).map((s,i)=>`## ${s.heading}\n\n${s.body_markdown}${photos[i]?`\n\n（写真案: ${photos[i]}）`:""}`).join("\n\n");
+    const sections=(draft.sections||[]).map((s,i)=>`## ${s.heading}\n\n${s.body_markdown}`).join("\n\n");
     const tags=(draft.hashtags||[]).map(t=>`#${t}`).join(" ");
     const interviews=(draft.interview_items||[]).map(i=>`- ${i}`).join("\n");
     const seo=[`- 主要キーワード: ${draft.primary_keyword||"—"}`,...(draft.supporting_keywords||[]).map(k=>`- 補助: ${k}`)].join("\n");
@@ -1363,13 +1357,11 @@
     const container=$("#noteContent");
     if(!container)return;
     const titles=draft.title_options||[];
-    const photos=draft.photo_ideas||[];
     const sections=(draft.sections||[]).map((s,i)=>`
       <div class="nsec" data-sec="${i}">
         <h4>${esc(s.heading)}</h4><div class="nbody">${noteBodyHtml(s.body_markdown)}</div>
         <p class="npurpose">${s.target_query&&s.target_query!=="回答なし"?`答える検索：「${esc(s.target_query)}」${volumeNote(s.target_query)}／`:""}この節が応える不安：${esc(s.purpose)}／根拠：${esc(formatRefs(s.evidence_refs))}</p>
       </div>
-      ${photos[i]?`<div class="nphoto">📷 写真案：${esc(photos[i])}</div>`:""}`).join("");
     const interviews=(draft.interview_items||[]).map(i=>`<li>${esc(i)}</li>`).join("");
     const seoChips=[
       draft.primary_keyword?`<span class="badge ok">主要キーワード：${esc(draft.primary_keyword)}${volumeNote(draft.primary_keyword)}</span>`:"",
@@ -1383,7 +1375,6 @@
         <h3 class="ntitle">${esc(titles[0]||"")}</h3>
         <div class="nauthor"><span class="nava">${esc(company.slice(0,1))}</span><span><b>${esc(company)}</b><small>${esc((S.data?.generated_at||"").slice(0,10))}・読了目安 ${Math.max(1,Math.round((draft.sections||[]).reduce((n,s)=>n+String(s.body_markdown||"").length,0)/500))}分</small></span></div>
         ${titles.length>1?`<p class="nalt">別案：${titles.slice(1).map(esc).join("／")}</p>`:""}
-        <div class="neyecatch">📷 ${esc(draft.eyecatch_idea||"")}</div>
         <p class="nlead">${esc(draft.lead||"")}</p>
         ${sections}
         ${draft.cta_text?`<div class="ncta">${esc(draft.cta_text)}</div>`:""}

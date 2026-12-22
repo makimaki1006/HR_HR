@@ -2369,7 +2369,6 @@ pub fn build_note_draft_prompt(
 - 構成: lead → sections 3〜5件 (heading + body_markdown 200〜400字 + この節が応えるペルソナの不安 purpose + target_query)。
 - body_markdown は段落と箇条書きだけの素朴なマークダウンにする (リンク・画像記法は使わない)。
 - eyecatch_idea はアイキャッチ画像の撮影・素材指示を1文で (生成画像ではなく実物の撮影指示)。
-- photo_ideas: 記事の途中に挿む写真の撮影案を1〜3件 (例:「点検作業中の手元と工具」)。実在の職場で撮れる指示にし、生成画像やイメージ素材を前提にしない。
 - hashtags は4〜8個、#は付けずに語だけ。
 - 各 section の evidence_refs は次の許可一覧の値だけを完全一致で使う: {allowed_evidence_refs}
 - 確認できない前提や限界は limitations に明示する。
@@ -2431,7 +2430,6 @@ pub fn note_draft_schema_with_evidence_refs(
                 }
             },
             "cta_text":{"type":"string"},
-            "photo_ideas":string_array(),
             "hashtags":string_array(),
             "interview_items":string_array(),
             "target_dropoffs":{
@@ -2442,7 +2440,7 @@ pub fn note_draft_schema_with_evidence_refs(
         },
         "required":[
             "title_options","eyecatch_idea","lead","primary_keyword","supporting_keywords",
-            "sections","cta_text","photo_ideas","hashtags","interview_items",
+            "sections","cta_text","hashtags","interview_items",
             "target_dropoffs","limitations"
         ]
     })
@@ -2702,22 +2700,6 @@ pub fn validate_note_draft(
         .unwrap_or(0);
     if !(4..=8).contains(&hashtags) {
         issues.push(format!("ハッシュタグは4〜8個必要ですが{hashtags}個です。"));
-    }
-    let photo_ideas = result
-        .get("photo_ideas")
-        .and_then(Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|text| !text.trim().is_empty())
-                .count()
-        })
-        .unwrap_or(0);
-    if !(1..=3).contains(&photo_ideas) {
-        issues.push(format!(
-            "記事中の写真案 (photo_ideas) は1〜3件必要ですが{photo_ideas}件です。"
-        ));
     }
     let dropoffs = result
         .get("target_dropoffs")
@@ -3637,7 +3619,6 @@ pub fn build_posting_draft_prompt(
 - catch_copy_options は3案。各案がどのペルソナの、どんな感情 (mind_voice・不安) に刺さる設計かを target_persona / addressed_emotion で明示する。
 - sections は媒体の求人ページの訴求ブロック (仕事内容の魅力・働き方・成長・職場環境など)。各節の applied_for でどのペルソナ向けか (全員向けなら「全体」) を示す。
 - seo_keywords は各ペルソナの search_queries (実測対象) から、この原稿が答える語を選ぶ。実在しない語を作らない。
-- photo_ideas: 原稿に添える写真の撮影案1〜3件 (実在の職場で撮れる指示)。
 - 各 evidence_refs は次の許可一覧の値だけを完全一致で使う: {allowed_evidence_refs}
 - sections の各節の evidence_refs は空にしない。その節が使った事実の番号を必ず1つ以上入れる (空だと検査で差し戻される)。
 - 給与・休日などの募集要項の羅列は書かない (照合済み事実は画面側が直接表示する)。訴求文に織り込むのは良い。
@@ -3732,13 +3713,12 @@ pub fn posting_draft_schema_with_evidence_refs(
                 }
             },
             "seo_keywords":seo_schema,
-            "photo_ideas":string_array(),
             "interview_items":string_array(),
             "limitations":string_array()
         },
         "required":[
             "catch_copy_options","headline","job_description_markdown","sections",
-            "applied_countermeasures","seo_keywords","photo_ideas","interview_items","limitations"
+            "applied_countermeasures","seo_keywords","interview_items","limitations"
         ]
     })
 }
@@ -4011,22 +3991,6 @@ pub fn validate_posting_draft(
         issues.push(
             "取材項目があるのに本文に【取材で確認: 】プレースホルダがありません。未確認内容を本文に書いていないか確認してください。".to_string(),
         );
-    }
-    let photo_ideas = result
-        .get("photo_ideas")
-        .and_then(Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|text| !text.trim().is_empty())
-                .count()
-        })
-        .unwrap_or(0);
-    if !(1..=3).contains(&photo_ideas) {
-        issues.push(format!(
-            "写真案 (photo_ideas) は1〜3件必要ですが{photo_ideas}件です。"
-        ));
     }
     let seo = result
         .get("seo_keywords")
@@ -6824,7 +6788,6 @@ https://example.com/b,投稿者B,2 件,1 年前,,\n";
                 {"heading":"入社までの流れ","body_markdown":"応募から面接までの流れを説明します。詳細は【取材で確認: 選考日程の実際】","purpose":"応募への不安","target_query":"回答なし","evidence_refs":["職種一般仮説"]}
             ],
             "cta_text":"まずは求人票で勤務条件の詳細を確認してみてください。",
-            "photo_ideas":["点検作業中の手元と工具","営業所の朝礼の様子"],
             "hashtags":["ドライバー転職","川崎","中型免許","採用広報"],
             "interview_items":["手当と経験による給与幅の内訳","希望休の通りやすさ","選考日程の実際"],
             "target_dropoffs":["求人閲覧","他求人比較"],
@@ -7124,7 +7087,6 @@ https://example.com/b,投稿者B,2 件,1 年前,,\n";
                 {"persona_id":"persona_2","stage":"他求人比較","countermeasure_summary":"給与レンジの根拠提示","where_in_posting":"給与セクション"}
             ],
             "seo_keywords":["川崎 配送 求人"],
-            "photo_ideas":["点検作業中の手元"],
             "interview_items":["希望休の通りやすさ","1日の流れ"],
             "limitations":["社員の声は取材後に追加"]
         });
@@ -7325,8 +7287,6 @@ https://example.com/b,投稿者B,2 件,1 年前,,\n";
             "答える検索",
             "主要キーワード",
             "ncta",
-            "nphoto",
-            "写真案",
             "notetip",
             "この節の意図",
         ] {
