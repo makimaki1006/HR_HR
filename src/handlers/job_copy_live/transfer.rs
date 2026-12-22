@@ -45,6 +45,10 @@ const PROPERTIES: &[&str] = &[
 ];
 /// 転載作業へ渡すファイルの形式の名前。
 const HANDOFF: &str = "handoff";
+/// 確認の前に人が見るためのファイルの形式の名前。
+const PREVIEW: &str = "preview";
+/// 投稿画面に貼る文（ジモティーのコピー）の形式の名前。ファイルと同じ条件で渡す。
+const COPY: &str = "copy";
 /// 1 項目の上限。元の求人の本文（HubSpot の 65,536 字）より長い値は受け取らない。
 const VALUE_MAX: usize = 66_000;
 /// 短くする処理を待つ上限。
@@ -384,7 +388,7 @@ fn draft(saved: Saved) -> Result<TransferDraft, ReadError> {
         if core::content_hash(&draft, &customer, &record.by, &record.at) == record.content_hash {
             draft.confirmation_expired = core::confirmation_expired(&record.at, Utc::now());
             draft.confirmation = Some(record);
-            draft.source_customer = Some(customer);
+            draft.source_customer = draft.account.is_some().then_some(customer);
         }
     }
     Ok(draft)
@@ -548,26 +552,35 @@ async fn file(
     valid_id(&id)?;
     known_medium(&medium)?;
     let saved = load(&state, &id, &medium).await?;
-    // アカウントを決めて載せる媒体は、確認済みで、元の求人も変わっていないときだけ出す。
-    if core::needs_account(&medium) {
-        let source = saved.source.clone();
-        let draft = confirmed(saved)?;
-        if let Some(changed) = source_changed(&access, &source).await? {
-            return Ok(changed);
-        }
-        if format == HANDOFF {
-            return handoff(&draft);
-        }
-        let values = draft.fields.into_iter().map(|f| (f.key, f.value)).collect();
-        return export(&id, &medium, &format, &values);
+    // 途中の案を人が見るための表。媒体には取り込めない形で、「未確認」と書いて出す。
+    if format == PREVIEW {
+        let file = core::preview(&draft(saved)?);
+        return attachment(&id, &medium, file);
     }
-    if format == HANDOFF {
+    if format == HANDOFF && !core::needs_account(&medium) {
         return Err(err(StatusCode::NOT_FOUND, "transfer_file_unavailable"));
     }
-    export(&id, &medium, &format, &saved.values)
+    // 媒体に入れるものは、確認済みで、元の求人も変わっていないときだけ出す。
+    let source = saved.source.clone();
+    let draft = confirmed(saved)?;
+    if let Some(changed) = source_changed(&access, &source).await? {
+        return Ok(changed);
+    }
+    if format == HANDOFF {
+        return handoff(&draft);
+    }
+    let values: Row = draft.fields.into_iter().map(|f| (f.key, f.value)).collect();
+    if format == COPY {
+        return Ok(json_no_store(json!({ "values": values })));
+    }
+    attachment(&id, &medium, core::export(&medium, &format, &values))
 }
-fn export(id: &str, medium: &str, format: &str, values: &Row) -> Result<Response, ReadError> {
-    let file = core::export(medium, format, values).map_err(|error| {
+fn attachment(
+    id: &str,
+    medium: &str,
+    file: anyhow::Result<core::File>,
+) -> Result<Response, ReadError> {
+    let file = file.map_err(|error| {
         tracing::warn!(%error, medium, "転載案を書き出せない");
         err(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -576,12 +589,18 @@ fn export(id: &str, medium: &str, format: &str, values: &Row) -> Result<Response
     })?;
     // 元の求人の番号をファイル名に入れ、どの求人の案かを分かるようにする。
     let (stem, ext) = file.name.rsplit_once('.').unwrap_or((&file.name, "dat"));
+    let name = format!("{stem}_from_{id}.{ext}");
+    // 日本語の名前は filename* で渡す。読めない相手のための名前にも、確認前だと分かる語を残す。
+    let ascii = name.replace("未確認", "unconfirmed");
     Ok((
         [
             (header::CONTENT_TYPE, file.mime.to_owned()),
             (
                 header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{stem}_from_{id}.{ext}\""),
+                format!(
+                    "attachment; filename=\"{ascii}\"; filename*=UTF-8''{}",
+                    urlencoding::encode(&name)
+                ),
             ),
             (header::CACHE_CONTROL, "private, no-store".to_owned()),
         ],
@@ -607,6 +626,27 @@ async fn source_changed(access: &Access, before: &Source) -> Result<Option<Respo
     }))
 }
 
+/// 宛先が元の求人の顧客のものだと確かめる。確かめられない案は、確認済みにしない。
+async fn customer_of(access: &Access, id: &str, account: &Account) -> Result<Customer, ReadError> {
+    let refuse = |code| err(StatusCode::UNPROCESSABLE_ENTITY, code);
+    let service = access.service.as_ref().ok_or(ReadError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "hubspot_not_configured",
+    ))?;
+    let customer = service
+        .transfer_customer(id)
+        .await?
+        .ok_or_else(|| refuse("transfer_customer_unknown"))?;
+    if !customer
+        .airwork
+        .iter()
+        .any(|a| a.login_id == account.login_id)
+    {
+        return Err(refuse("transfer_account_mismatch"));
+    }
+    Ok(customer)
+}
+
 /// 人が確認した記録を残す。必ず書く項目の空欄・使えない表現などが残る案、
 /// 要確認のどれかを人が見ていない案、元の求人が変わった案は、確認済みにしない。
 async fn confirm(
@@ -622,22 +662,16 @@ async fn confirm(
     known_medium(&medium)?;
     csrf(&headers)?;
     let refuse = |code| err(StatusCode::UNPROCESSABLE_ENTITY, code);
-    if !core::needs_account(&medium) {
-        return Err(err(StatusCode::NOT_FOUND, "transfer_file_unavailable"));
-    }
-    let service = access.service.as_ref().ok_or(ReadError(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "hubspot_not_configured",
-    ))?;
     let saved = load(&state, &id, &medium).await?;
     let source = saved.source.clone();
     let draft_now = draft(saved)?;
     if draft_now.updated_at != body.base {
         return Err(conflict());
     }
-    let account = draft_now.account.clone().unwrap_or_default();
-    if account.client_code.is_empty() || account.login_id.is_empty() {
-        return Err(refuse("transfer_account_missing"));
+    if let Some(account) = &draft_now.account {
+        if account.client_code.is_empty() || account.login_id.is_empty() {
+            return Err(refuse("transfer_account_missing"));
+        }
     }
     if core::must_fix(&draft_now) {
         return Err(refuse("transfer_must_fix"));
@@ -648,18 +682,14 @@ async fn confirm(
     if let Some(changed) = source_changed(&access, &source).await? {
         return Ok(changed);
     }
-    // 宛先が元の求人の顧客のものだと確かめられない案は、確認済みにしない。
-    let customer = service
-        .transfer_customer(&id)
-        .await?
-        .ok_or_else(|| refuse("transfer_customer_unknown"))?;
-    if !customer
-        .airwork
-        .iter()
-        .any(|a| a.login_id == account.login_id)
-    {
-        return Err(refuse("transfer_account_mismatch"));
-    }
+    let customer = match &draft_now.account {
+        Some(account) => customer_of(&access, &id, account).await?,
+        // アカウントを決めない媒体には、照らす顧客が無い。
+        None => Customer {
+            company_id: String::new(),
+            airwork: Vec::new(),
+        },
+    };
     let at = now();
     let record = Confirmation {
         content_hash: core::content_hash(&draft_now, &customer, &actor, &at),

@@ -1,8 +1,7 @@
 //! ジモティー。一括登録の公式の案内は見つかっていないので、投稿画面に貼る形で出す。
 //! 項目は第三者の記事、使えない書き方は公式のガイド（https://jmty.jp/about/guide）による。
 use super::{
-    has_scope, join, xlsx, Field, File, Kind::*, Made, Medium, Need, Row, Source, CELL_MAX,
-    NO_SCOPE,
+    join, xlsx, Field, File, Kind::*, Made, Medium, Must, Need, Row, Source, Where, CELL_MAX,
 };
 use std::sync::LazyLock;
 
@@ -11,13 +10,15 @@ pub(super) static MEDIUM: Medium = Medium {
     name: "ジモティー",
     notes: &[
         "ジモティーの「内容」は 1 つの欄です。「内容（仕事の紹介）」のあとに「内容（条件）」を続けて貼ってください。",
+        "コピーとファイルは、確認済みにしてから使えます。",
         "まとめて登録するファイルの案内が見つからないため、項目ごとにコピーして投稿画面に貼ってください。",
         "同じ内容をいくつも投稿することは、ジモティーの決まりで禁止されています。",
         "文字数の上限と必須の項目は、まだ確かめていません。",
     ],
     fields,
     rules,
-    cross,
+    cross: |_| Vec::new(),
+    writes,
     covers: &[
         "雇用形態", "案件名", "キャッチコピー", "仕事内容", "メリット", "勤務時間", "応募資格", "受動喫煙対策",
         "受動喫煙についての補足情報", "最寄り駅", "通勤経路", "応募方法", "応募後のプロセス", "問い合わせ電話番号",
@@ -25,7 +26,7 @@ pub(super) static MEDIUM: Medium = Medium {
     ],
     other_items: 8,
     account: false,
-    files: &[("xlsx", "確認用のExcelを出す")],
+    files: &[("xlsx", "Excelを出す")],
     export,
 };
 
@@ -36,14 +37,24 @@ fn part(label: &str, value: String) -> String {
         format!("【{label}】\n{value}")
     }
 }
-fn cross(values: &Row) -> Vec<(&'static str, String)> {
-    let written = ["body", "conditions"]
-        .iter()
-        .any(|k| values.get(*k).is_some_and(|v| has_scope(v)));
-    if written {
-        Vec::new()
-    } else {
-        vec![("conditions", NO_SCOPE.into())]
+fn writes(must: Must) -> Where {
+    // 専用の欄が無いものは、「内容」に貼る 2 つの文のどちらかに書く。
+    const BODY: &[&str] = &["conditions", "body"];
+    match must {
+        Must::Work => Where::Fields(&["body"]),
+        Must::Employment => Where::Fields(&["category"]),
+        Must::Place => Where::Fields(&["place"]),
+        Must::Pay => Where::Fields(&["salary"]),
+        Must::Company => Where::Fields(&["company"]),
+        Must::Overtime => Where::Text(&["conditions", "body", "salary"]),
+        Must::Scope
+        | Must::Contract
+        | Must::Trial
+        | Must::Hours
+        | Must::Break
+        | Must::Holiday
+        | Must::Insurance
+        | Must::Smoking => Where::Text(BODY),
     }
 }
 fn fields() -> Vec<Field> {

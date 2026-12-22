@@ -2,14 +2,14 @@
 //! ここは元の求人をそのまま写す。AI が書き直す案は、これまでどおり「リクロジ向けの案を作る」で作る。
 use super::rikurozi_media as base;
 use super::{
-    has_scope, join, number, plain, Field, File, Kind, Kind::*, Made, Medium, Need, Row, Source,
-    NO_SCOPE,
+    join, number, plain, Field, File, Kind, Kind::*, Made, Medium, Must, Need, Row, Source, Where,
 };
 
 pub(super) static MEDIUM: Medium = Medium {
     id: "rikurozi",
     name: "リクロジメディア",
     notes: &[
+        "CSV は、確認済みにしてから出せます。",
         "求人の一括登録に入れる 54 列の CSV です。取り込めるかは、まだ確かめていません。",
         "文章は元の求人のままです。書き直した案が要るときは「リクロジ向けの案を作る」を使ってください。",
         "取り込み用の CSV は、表計算ソフトで開いて保存し直さないでください（頭の 0 が落ちる・文が式になることがあります）。",
@@ -18,6 +18,7 @@ pub(super) static MEDIUM: Medium = Medium {
     fields,
     rules,
     cross: |_| Vec::new(),
+    writes,
     covers: &["案件名", "仕事内容", "応募資格", "画像1", "雇用形態", "採用予定人数", "勤務時間", "受動喫煙対策",
         "受動喫煙についての補足情報", "最寄り駅", "通勤経路"],
     other_items: 0,
@@ -26,6 +27,24 @@ pub(super) static MEDIUM: Medium = Medium {
     export,
 };
 
+fn writes(must: Must) -> Where {
+    match must {
+        Must::Work => Where::Fields(&["職務内容"]),
+        Must::Scope => Where::Text(&["職務内容"]),
+        Must::Employment => Where::Fields(&["雇用形態"]),
+        Must::Contract => Where::Fields(&["雇用期間"]),
+        Must::Trial => Where::Fields(&["試用期間"]),
+        Must::Place => Where::Fields(&["都道府県", "市区町村", "番地・建物"]),
+        Must::Hours => Where::Fields(&["勤務時間"]),
+        Must::Break => Where::Text(&["勤務時間", "職務内容"]),
+        Must::Overtime => Where::Fields(&["時間外労働"]),
+        Must::Holiday => Where::Fields(&["休日・休暇"]),
+        Must::Pay => Where::Fields(&["給与体系", "給与下限"]),
+        Must::Insurance => Where::Fields(&["加入保険"]),
+        Must::Smoking => Where::Fields(&["受動喫煙防止措置事項"]),
+        Must::Company => Where::Fields(&["勤務先名"]),
+    }
+}
 /// 元の求人と店舗一覧から写したメディアの行。求人に書いた駅・アクセスは、店舗の値より優先する。
 fn row(s: &Source) -> Row {
     let st = s.store.clone().unwrap_or_default();
@@ -158,8 +177,18 @@ fn fields() -> Vec<Field> {
         copy(work, "アイキャッチ画像", Fact, "画像1", None).need(Need::No),
         copy(terms, "雇用形態", Fact, "雇用形態", Some(EMPTY)),
         copy(terms, "募集予定人数", Fact, "採用予定人数", Some(EMPTY)),
+        ask(
+            terms,
+            "雇用期間",
+            "契約の期間に定めがあるかを確かめて入れてください。定めがあれば、期間と更新も書いてください。",
+        ),
         copy(terms, "試用期間", Fact, "試用・研修の詳細情報", Some(EMPTY)),
         copy(terms, "勤務時間", Fact, "勤務時間", Some(EMPTY)),
+        ask(
+            terms,
+            "時間外労働",
+            "残業の有無と時間を、元の求人の勤務時間と給与備考を読んで入れてください。",
+        ),
         copy(
             terms,
             "休日・休暇",
@@ -238,9 +267,6 @@ fn rules(f: &Field, value: &str, _: &Source) -> Vec<String> {
         .map(str::to_owned)
         .into_iter()
         .collect();
-    if f.key == "職務内容" && !has_scope(value) {
-        out.push(NO_SCOPE.into());
-    }
     if ["給与下限", "給与上限"].contains(&f.key) && !value.bytes().all(|b| b.is_ascii_digit())
     {
         out.push("半角の数字だけで入れてください。".into());

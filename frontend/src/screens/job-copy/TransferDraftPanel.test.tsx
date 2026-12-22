@@ -16,13 +16,14 @@ const draft = (over: Partial<TransferDraft> = {}): TransferDraft => ({
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
-it('案を作り、要確認を出し、直して保存するまでファイルを出させない', async () => {
+it('案を作り、要確認を出し、直して保存し、確認するまでファイルを出させない', async () => {
   const calls: { method: string; url: string; body: unknown }[] = [];
   let conflict = true;
   vi.stubGlobal('fetch', vi.fn().mockImplementation((url: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
     calls.push({ method, url, body: typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : null });
     if (method === 'GET') return Promise.resolve(json({ media: [['aidem', 'アイデム'], ['airwork', 'AirWork']], drafts: [] }));
+    if (url.endsWith('/confirm')) return Promise.resolve(json(draft({ updated_at: 't2', confirmation: { by: 'a@example.test', at: '2026-12-22T04:00:00Z', content_hash: 'h' } })));
     if (method === 'POST') return Promise.resolve(json(draft()));
     if (conflict) { conflict = false; return Promise.resolve(json({ code: 'transfer_conflict' }, 409)); }
     return Promise.resolve(json(draft({ updated_at: 't2', fields: draft().fields.map(item => item.key === 'VAL02' ? { ...item, value: '倉庫の仕分け' } : item) })));
@@ -33,7 +34,10 @@ it('案を作り、要確認を出し、直して保存するまでファイル�
   expect(screen.getByText('番号の一覧が公開されていません。')).toBeTruthy();
   expect(screen.getByText(/HRハッカーの求人番号 2002/)).toBeTruthy();
   const file = screen.getByRole<HTMLButtonElement>('button', { name: 'CSVを出す' });
-  expect(file.disabled).toBe(false);
+  expect(file.disabled).toBe(true);
+  // 確認の前に出せるのは、「未確認」と書いた表だけ。
+  const preview = screen.getByRole<HTMLButtonElement>('button', { name: '途中の案を見る表を出す（未確認）' });
+  expect(preview.disabled).toBe(false);
   fireEvent.change(screen.getByLabelText('職種（表示用）'), { target: { value: '倉庫の仕分け' } });
   expect(file.disabled).toBe(true);
   const save = screen.getByRole('button', { name: '保存して確かめ直す' });
@@ -42,8 +46,14 @@ it('案を作り、要確認を出し、直して保存するまでファイル�
   // 断られても入力は残る。
   expect(screen.getByLabelText<HTMLTextAreaElement>('職種（表示用）').value).toBe('倉庫の仕分け');
   fireEvent.click(save);
-  await waitFor(() => { expect(file.disabled).toBe(false); });
+  await waitFor(() => { expect(preview.disabled).toBe(false); });
+  expect(file.disabled).toBe(true);
   expect(calls.at(-1)).toEqual({ method: 'PUT', url: '/api/job-copy/listings/1001/transfer-drafts/aidem', body: { values: { VAL02: '倉庫の仕分け', 職種コード: '' }, account: null, base: 't1' } });
+  fireEvent.click(screen.getByLabelText('職種の番号の要確認を見ました'));
+  fireEvent.click(screen.getByRole('button', { name: 'この内容で確認した' }));
+  await waitFor(() => { expect(file.disabled).toBe(false); });
+  expect(calls.at(-1)?.url).toBe('/api/job-copy/listings/1001/transfer-drafts/aidem/confirm');
+  expect(screen.queryByRole('button', { name: '途中の案を見る表を出す（未確認）' })).toBeNull();
   // 作り直しは確かめてから。
   fireEvent.click(screen.getByRole('button', { name: '元の求人から作り直す' }));
   fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '作り直す' }));
@@ -126,4 +136,29 @@ it('元の求人が変わっていたら、確認を断られた理由と違い�
   fireEvent.click(confirm);
   expect((await screen.findByRole('alert')).textContent).toContain('元の求人が変わっています');
   expect(within(screen.getByRole('table')).getByText('240000')).toBeTruthy();
+});
+
+it('ジモティーのコピーは、確認のあとに、サーバで確かめた文だけを写す', async () => {
+  const item = draft({ medium: 'jmty', medium_name: 'ジモティー', fields: [field({ key: 'body', label: '内容', value: '画面の文', original: '画面の文' })] });
+  let changed = false;
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  vi.stubGlobal('fetch', vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') return Promise.resolve(json({ ...item, confirmation: { by: 'a@example.test', at: '2026-12-22T04:00:00Z', content_hash: 'h' } }));
+    if (!url.endsWith('/files/copy')) return Promise.resolve(json({ media: [['jmty', 'ジモティー']], drafts: [item] }));
+    return Promise.resolve(changed ? json({ code: 'transfer_source_changed', changes: [] }, 409) : json({ values: { body: 'サーバの文' } }));
+  }));
+  render(<TransferDraftPanel listingId="1001" />);
+  const copy = () => screen.getByRole<HTMLButtonElement>('button', { name: 'コピー' });
+  await screen.findByRole('button', { name: 'コピー' });
+  expect(copy().disabled).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: 'この内容で確認した' }));
+  await waitFor(() => { expect(copy().disabled).toBe(false); });
+  fireEvent.click(copy());
+  await waitFor(() => { expect(writeText).toHaveBeenCalledWith('サーバの文'); });
+  changed = true;
+  await waitFor(() => { expect(copy().disabled).toBe(false); });
+  fireEvent.click(copy());
+  expect(await screen.findByText(/元の求人が変わっています/)).toBeTruthy();
+  expect(writeText).toHaveBeenCalledTimes(1);
 });
