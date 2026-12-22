@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ConsultingTesterContext } from '../../shell/consultingTester';
 import { DraftSavePanel } from './DraftSavePanel';
 import { JobgenScreen, JobgenView } from './JobgenScreen';
@@ -128,20 +128,71 @@ it('テスターでない人が案件つきの URL を開いても、案件な�
   } finally { window.history.replaceState(null, '', '/'); }
 });
 
-it.each([true, false])('画面全体: 案件つきのときだけテスターかを読み (%s)、案件なしでは読まない', async tester => {
-  const fetchMock = vi.fn((url: string) => Promise.resolve(new Response(JSON.stringify(url.includes('/api/nav') ? { consulting_tester: tester } : { status: 'ok', runs: [], deal: { name: '合成の案件' } }), { status: 200, headers: { 'content-type': 'application/json' } })));
+const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'content-type': 'application/json' } });
+/** 画面全体を開く。nav は /api/nav の返事。 */
+function openScreen(search: string, nav: () => Promise<Response>) {
+  const fetchMock = vi.fn((url: string) => url.includes('/api/nav') ? nav() : Promise.resolve(json({ status: 'ok', runs: [], deal: { name: '合成の案件' } })));
   vi.stubGlobal('fetch', fetchMock);
-  const urls = () => fetchMock.mock.calls.map(([url]) => url);
-  try {
-    window.history.replaceState(null, '', '/app/jobgen?deal=901');
-    render(<JobgenScreen />);
-    await waitFor(() => { expect(urls()).toContain('/api/nav'); expect(urls().some(u => u.startsWith('/api/jobgen/auto/runs'))).toBe(true); });
-    if (tester) expect(await screen.findByRole('group', { name: '案件' })).toBeTruthy();
-    else expect(screen.queryByRole('group', { name: '案件' })).toBeNull();
-    cleanup();
-    fetchMock.mockClear();
-    window.history.replaceState(null, '', '/app/jobgen');
-    render(<JobgenScreen />);
+  window.history.replaceState(null, '', `/app/jobgen${search}`);
+  render(<JobgenScreen />);
+  return () => fetchMock.mock.calls.map(([url]) => url);
+}
+const START = { name: '初稿を作る' };
+const FAILED = '案件につないで始められるか確かめられませんでした';
+/** 始められる欄 (裏で作る・この画面で進める) がどちらも無い。 */
+const expectNothingToStart = () => {
+  expect(screen.queryByRole('button', START)).toBeNull();
+  expect(screen.queryByRole('textbox')).toBeNull();
+  expect(document.getElementById('runAllBtn')).toBeNull();
+};
+describe('案件つきの URL: テスターか確かめてから始めさせる', () => {
+  afterEach(() => { window.history.replaceState(null, '', '/'); });
+  it('遅いとき: 分かるまで始められず、テスターと分かったら案件の欄を出す', async () => {
+    let answer: (r: Response) => void = () => undefined;
+    const urls = openScreen('?deal=901', () => new Promise(resolve => { answer = resolve; }));
+    expect(screen.getByRole('status').textContent).toBe('確かめています');
+    expectNothingToStart();
+    await waitFor(() => { expect(urls()).toEqual(['/api/nav']); });
+    answer(json({ consulting_tester: true }));
+    expect(await screen.findByRole('group', { name: '案件' })).toBeTruthy();
+    expect(screen.queryByText('確かめています')).toBeNull();
+  });
+  it.each([
+    ['500', () => Promise.resolve(json({}, 500))],
+    ['通信の失敗', () => Promise.reject(new TypeError('network'))],
+    ['値が無い', () => Promise.resolve(json({}))],
+  ])('読めなかったとき (%s): 始めさせず、読み直すと続けられる', async (_name, failure) => {
+    let nav = failure;
+    const urls = openScreen('?deal=901', () => nav());
+    expect((await screen.findByRole('alert')).textContent).toBe(FAILED);
+    expectNothingToStart();
+    expect(urls()).toEqual(['/api/nav']);
+    nav = () => Promise.resolve(json({ consulting_tester: true }));
+    fireEvent.click(screen.getByRole('button', { name: 'もう一度読み込む' }));
+    expect(await screen.findByRole('group', { name: '案件' })).toBeTruthy();
+    expect(screen.queryByText(FAILED)).toBeNull();
+  });
+  it('テスター: 始めた実行に案件の ID が付く', async () => {
+    openScreen('?deal=901', () => Promise.resolve(json({ consulting_tester: true })));
+    await screen.findByText('案件：合成の案件');
+    fireEvent.change(screen.getByRole('textbox', { name: '顧客の求人票' }), { target: { value: '合成の求人票' } });
+    fireEvent.click(screen.getByRole('button', START));
+    await waitFor(() => {
+      const calls = vi.mocked(fetch).mock.calls;
+      const post = calls.find(([, init]) => init?.method === 'POST');
+      expect(JSON.parse(post?.[1]?.body as string)).toMatchObject({ deal_id: '901' });
+    });
+  });
+  it('テスターでない: 案件なしの画面になる', async () => {
+    const urls = openScreen('?deal=901', () => Promise.resolve(json({ consulting_tester: false })));
+    expect(await screen.findByRole('button', START)).toBeTruthy();
+    await waitFor(() => { expect(urls()).toEqual(['/api/nav', '/api/jobgen/auto/runs']); });
+    expect(screen.queryByRole('group', { name: '案件' })).toBeNull();
+    expect(document.querySelector('.jg-manual')).toBeNull();
+  });
+  it('?deal= が無い: 待たせず、/api/nav を呼ばない', async () => {
+    const urls = openScreen('', () => new Promise(() => undefined));
+    expect(screen.getByRole('button', START)).toBeTruthy();
     await waitFor(() => { expect(urls()).toEqual(['/api/jobgen/auto/runs']); });
-  } finally { window.history.replaceState(null, '', '/'); }
+  });
 });

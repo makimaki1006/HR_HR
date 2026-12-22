@@ -4,7 +4,9 @@
 import { type ChangeEvent, type ReactNode, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import type { NormalizeRequest } from '../../generated/NormalizeRequest';
 import { ConsultingTesterContext, useConsultingTester } from '../../shell/consultingTester';
-import { useNav } from '../../shell/useNav';
+import { apiGet, AuthRequiredError } from '../../api/client';
+import { redirectToLogin } from '../../shell/navigation';
+import type { NavResponse } from '../../shell/types';
 import { postJobgen, type PostFn } from './api';
 import './jobgen.css';
 import { AutoDraftPanel, type AutoResult } from './AutoDraftPanel';
@@ -586,10 +588,39 @@ export function JobgenView({
   );
 }
 
-/** この画面は AppShell の外にあるので、案件つきで開いたときだけ、テスターかどうかをここで読む。 */
+/**
+ * この画面は AppShell の外にあるので、案件つきで開いたときだけ、テスターかどうかをここで読む。
+ * 分かるまで・読めなかったときは何も始めさせない (案件に結び付かない実行を作らないため)。
+ */
 function WithConsultingTester({ children }: { children: ReactNode }) {
-  const nav = useNav();
-  return <ConsultingTesterContext.Provider value={nav?.consulting_tester === true}>{children}</ConsultingTesterContext.Provider>;
+  const [tester, setTester] = useState<boolean | 'checking' | 'failed'>('checking');
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    void apiGet<Partial<NavResponse>>('/api/nav', { signal: controller.signal }).then((r) => {
+      if (controller.signal.aborted) return;
+      if (!r.ok && r.error instanceof AuthRequiredError) redirectToLogin();
+      setTester(r.ok ? (r.data.consulting_tester ?? 'failed') : 'failed');
+    });
+    return () => { controller.abort(); };
+  }, [attempt]);
+  if (typeof tester === 'boolean')
+    return <ConsultingTesterContext.Provider value={tester}>{children}</ConsultingTesterContext.Provider>;
+  return (
+    <div className="jobgen">
+      <div className="wrap">
+        <header><h1>求人票作成</h1></header>
+        <div className="panel">
+          {tester === 'checking' ? <p role="status">確かめています</p> : (
+            <>
+              <p role="alert">案件につないで始められるか確かめられませんでした</p>
+              <button type="button" className="btn" onClick={() => { setTester('checking'); setAttempt((n) => n + 1); }}>もう一度読み込む</button>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
 }
 
 /** 画面本体。ストアとコントローラを 1 度だけ作り、状態変化で再描画する。 */
