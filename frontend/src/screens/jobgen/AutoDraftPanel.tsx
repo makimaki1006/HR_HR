@@ -1,23 +1,22 @@
 // 裏で作る（MiniMax）: 求人の自動作成（設計 docs/architecture/jobgen-auto-draft-plan.html）。
 // 初稿 = 顧客の求人票だけ、完全体 = 初稿を土台に初回MTGの記録で直す。作っている間は画面を閉じてよい。
+// 案件管理の案件から開いたとき (?deal=) は、その案件の実行として残し、一覧もその案件の分だけにする。
 // 「開く」と結果をこの画面の84列の表示・案の保存・CSVに読み込む。
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { NormalizedJob } from "../../generated/NormalizedJob";
+import { ApiHttpError, apiGet } from "../../api/client";
+import type { WorkspaceResponse } from "../../generated/WorkspaceResponse";
+import {
+  type AutoRun,
+  callAuto as call,
+  dealPageUrl,
+  loadRuns,
+  RUNS_POLL_MS,
+  STAGE_LABEL,
+  when,
+} from "./autoRuns";
 import { buildNormalizeRequest } from "./JobgenScreen";
 import type { InputKind } from "./state";
-
-export interface AutoRun {
-  id: string;
-  stage: "first" | "full";
-  title: string;
-  created_by: string;
-  created_at: string;
-  updated_at: string;
-  status: "running" | "done" | "failed";
-  base_run_id: string;
-  error: string;
-  step?: string;
-}
 
 export interface AutoResult {
   source_text: string;
@@ -27,37 +26,6 @@ export interface AutoResult {
   tidy_notes?: string[];
   review_notes?: Record<string, string>;
   digest?: { quoted: number; dropped: number } | null;
-}
-
-async function call<T>(path: string, init?: RequestInit): Promise<T> {
-  const r = await fetch(path, {
-    ...init,
-    headers: {
-      "content-type": "application/json",
-      "X-Requested-With": "fetch",
-    },
-  });
-  const body = (await r.json().catch(() => ({}))) as {
-    status?: string;
-    message?: string;
-  } & T;
-  if (!r.ok || body.status !== "ok")
-    throw new Error(
-      body.message ?? `読み込めませんでした（${String(r.status)}）`,
-    );
-  return body;
-}
-
-function when(iso: string): string {
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime())
-    ? ""
-    : d.toLocaleString("ja-JP", {
-        month: "numeric",
-        day: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-      });
 }
 
 /** 求人票の入れ方。ファイルは拡張子で種類を決め、求人票生成の取り込み (/api/jobgen/normalize) で文字にする。 */
@@ -85,13 +53,50 @@ function vttToText(text: string): string {
     .join("\n");
 }
 
-const STAGE_LABEL = { first: "初稿", full: "完全体" } as const;
+/** 案件の名前。読めないときも案件 ID で始められる。案件が無い・見られないときだけ止める。 */
+function useDeal(dealId: string): { name: string; problem: string } {
+  const [deal, setDeal] = useState({ name: "", problem: "" });
+  useEffect(() => {
+    if (!dealId) return;
+    const ctl = new AbortController();
+    void apiGet<WorkspaceResponse>(
+      `/api/crm/workspace/deals/${encodeURIComponent(dealId)}?deal_only=1`,
+      { signal: ctl.signal, timeoutMs: 35_000 },
+    ).then(
+      (r) => {
+        if (ctl.signal.aborted) return;
+        if (r.ok) setDeal({ name: r.data.deal.name ?? "", problem: "" });
+        else if (
+          r.error instanceof ApiHttpError &&
+          [400, 403, 404].includes(r.error.status)
+        )
+          setDeal({
+            name: "",
+            problem:
+              "この案件を開けません。案件管理から開き直してください。",
+          });
+      },
+      () => undefined,
+    );
+    return () => {
+      ctl.abort();
+    };
+  }, [dealId]);
+  return deal;
+}
 
 export function AutoDraftPanel({
   onOpen,
+  dealId = "",
+  runId = "",
 }: {
   onOpen: (run: AutoRun, result: AutoResult) => void;
+  /** 案件管理の案件 (HubSpot の取引 ID)。空なら案件なし。 */
+  dealId?: string;
+  /** 開いたときに読み込む実行。 */
+  runId?: string;
 }) {
+  const deal = useDeal(dealId);
   const [runs, setRuns] = useState<AutoRun[]>([]);
   const [listError, setListError] = useState("");
   const [title, setTitle] = useState("");
@@ -155,9 +160,9 @@ export function AutoDraftPanel({
 
   const load = useCallback(
     () =>
-      call<{ runs: AutoRun[] }>("/api/jobgen/auto/runs").then(
-        (r) => {
-          setRuns(r.runs);
+      loadRuns(dealId).then(
+        (found) => {
+          setRuns(found);
           setListError("");
         },
         (e: unknown) => {
@@ -166,23 +171,24 @@ export function AutoDraftPanel({
           );
         },
       ),
-    [],
+    [dealId],
   );
 
   useEffect(() => {
+    if (runId) return; // 結果を開くときは、下でまとめて読む
     const t = window.setTimeout(() => {
       void load();
     }, 0);
     return () => {
       window.clearTimeout(t);
     };
-  }, [load]);
+  }, [load, runId]);
   const anyRunning = runs.some((r) => r.status === "running");
   useEffect(() => {
     if (!anyRunning) return;
     const t = window.setInterval(() => {
       if (!document.hidden) void load();
-    }, 15000);
+    }, RUNS_POLL_MS);
     return () => {
       window.clearInterval(t);
     };
@@ -194,7 +200,7 @@ export function AutoDraftPanel({
     try {
       await call<{ id: string }>("/api/jobgen/auto/runs", {
         method: "POST",
-        body: JSON.stringify(body),
+        body: JSON.stringify(dealId ? { ...body, deal_id: dealId } : body),
       });
       setMessage(
         body.mtg_text?.trim()
@@ -211,22 +217,63 @@ export function AutoDraftPanel({
     }
   };
 
-  const open = async (run: AutoRun) => {
+  const open = async (id: string) => {
     try {
-      const r = await call<{ run: { result: AutoResult } }>(
-        `/api/jobgen/auto/runs/${encodeURIComponent(run.id)}`,
+      const { run } = await call<{ run: AutoRun & { result: AutoResult | null } }>(
+        `/api/jobgen/auto/runs/${encodeURIComponent(id)}`,
       );
-      onOpen(run, r.run.result);
-      document
-        .getElementById("res-hrhacker")
-        ?.scrollIntoView({ behavior: "smooth" });
+      if (dealId && run.deal_id !== dealId)
+        throw new Error("この案件で作った求人ではないため、開きませんでした。");
+      if (!run.result)
+        throw new Error("まだできていません。下の一覧で進み具合を確かめてください。");
+      onOpen(run, run.result);
+      // 結果の欄は開くまで隠れているので、描かれてから送る。
+      window.setTimeout(() => {
+        document
+          .getElementById("res-hrhacker")
+          ?.scrollIntoView({ behavior: "smooth" });
+      }, 100);
     } catch (e) {
       setMessage(e instanceof Error ? e.message : "開けませんでした");
     }
   };
 
+  // 案件のページの「開く」から来たときは、その結果を読み込んで見せる。
+  const openRef = useRef(open);
+  useEffect(() => {
+    openRef.current = open;
+  });
+  useEffect(() => {
+    if (!runId) return;
+    let closed = false;
+    // 一覧が後から入って結果の位置がずれないよう、一覧を読んでから開く。
+    const t = window.setTimeout(() => {
+      void load().then(() => {
+        if (!closed) void openRef.current(runId);
+      });
+    }, 0);
+    return () => {
+      closed = true;
+      window.clearTimeout(t);
+    };
+  }, [runId, load]);
+
   return (
     <div className="panel jg-auto" aria-label="裏で作る">
+      {dealId ? (
+        <div className="jg-auto-deal" role="group" aria-label="案件">
+          <p>
+            <b>案件：{deal.name || `ID ${dealId}`}</b>
+            <br />
+            ここで作った求人は、この案件に残ります。
+          </p>
+          {deal.problem ? <p className="err">{deal.problem}</p> : null}
+          <p>
+            <a href={dealPageUrl(dealId)}>← 案件のページに戻る</a>
+            <a href="/app/jobgen">案件を決めずに作る</a>
+          </p>
+        </div>
+      ) : null}
       <h2>裏で作る（MiniMax）</h2>
       <p className="note">
         顧客の求人票だけなら初稿、初回MTGの記録もあれば MTG
@@ -366,6 +413,7 @@ export function AutoDraftPanel({
           className="btn"
           disabled={
             busy ||
+            deal.problem !== "" ||
             (!mtg.trim() &&
               ((source === "paste" && !posting.trim()) ||
                 (source === "url" && !url.trim()) ||
@@ -418,7 +466,7 @@ export function AutoDraftPanel({
       </div>
       {message ? <p role="status">{message}</p> : null}
 
-      <h3>作ったもの</h3>
+      <h3>{dealId ? "この案件で作ったもの" : "作ったもの"}</h3>
       {listError ? <p className="err">{listError}</p> : null}
       {runs.length === 0 && !listError ? (
         <p className="note">まだありません。</p>
@@ -432,6 +480,19 @@ export function AutoDraftPanel({
               <span className="note">
                 {when(run.created_at)}・{run.created_by.split("@")[0]}
               </span>
+              {!dealId && run.deal_id ? (
+                <>
+                  {" "}
+                  {/* この画面は旧画面の枠の中にも出るので、案件は新しいタブで開く */}
+                  <a
+                    href={dealPageUrl(run.deal_id)}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    ↗ 案件を開く
+                  </a>
+                </>
+              ) : null}
             </div>
             <div>
               {run.status === "running" ? (
@@ -446,7 +507,7 @@ export function AutoDraftPanel({
                     type="button"
                     className="btn"
                     onClick={() => {
-                      void open(run);
+                      void open(run.id);
                     }}
                   >
                     開く

@@ -5,7 +5,8 @@ import { type ChangeEvent, type ReactNode, useEffect, useMemo, useState, useSync
 import type { NormalizeRequest } from '../../generated/NormalizeRequest';
 import { postJobgen, type PostFn } from './api';
 import './jobgen.css';
-import { AutoDraftPanel, type AutoResult, type AutoRun } from './AutoDraftPanel';
+import { AutoDraftPanel, type AutoResult } from './AutoDraftPanel';
+import { type AutoRun, readDraftQuery } from './autoRuns';
 import { DraftSavePanel } from './DraftSavePanel';
 import { createPipelineController, type PipelineController } from './pipeline';
 import { FailBody, StaleBar } from './parts';
@@ -433,6 +434,8 @@ export function JobgenView({
   ctl: PipelineController;
   onOpenAuto?: (run: AutoRun, result: AutoResult) => void;
 }) {
+  // 案件管理の案件から開いたときの ?deal= と ?run=。
+  const [draft] = useState(() => readDraftQuery(typeof window === 'undefined' ? '' : window.location.search));
   const [elapsed, setElapsed] = useState(0);
   const busy = s.running || s.normalizing;
   useEffect(() => {
@@ -488,7 +491,7 @@ export function JobgenView({
           </div>
         </header>
 
-        {onOpenAuto ? <AutoDraftPanel onOpen={onOpenAuto} /> : null}
+        {onOpenAuto ? <AutoDraftPanel onOpen={onOpenAuto} dealId={draft.dealId} runId={draft.runId} /> : null}
         <InputPanel s={s} ctl={ctl} />
         <StepsPanel s={s} ctl={ctl} />
 
