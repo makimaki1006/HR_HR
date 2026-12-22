@@ -209,7 +209,18 @@ fn mentions(s: &Source, words: &[&str], skip: &[&str]) -> Vec<String> {
 /// どれも決めずに元の文を添えて聞く。
 fn insurance(name: &'static str) -> impl Fn(&Source) -> Made {
     const ALL: &[&str] = &["社会保険完備", "社保完備", "各種社会保険完備"];
-    const WORDS: &[&str] = &["保険", "社保", "労災", "厚生年金", "雇保", "健保", "加入"];
+    // 国保・国民年金は会社の社会保険とは別のもの。書いてあれば、加入しない人がいるので聞く。
+    const WORDS: &[&str] = &[
+        "保険",
+        "社保",
+        "労災",
+        "厚生年金",
+        "雇保",
+        "健保",
+        "加入",
+        "国保",
+        "国民年金",
+    ];
     const NAMES: &[(&str, &[&str])] = &[
         (
             "健康保険",
@@ -761,15 +772,12 @@ fn fields() -> Vec<Field> {
             Fact,
             "試用・研修の有無",
             |s| match s.get("試用・研修の有無") {
+                _ if s.trial_none(true) => Made::new("01"),
                 "なし" | "無" | "無し" => {
                     let mut noted = vec![s.trial_text()];
                     noted.extend(mentions(s, &["試用", "研修"], &["試用・研修の有無", "試用・研修の詳細情報"]));
                     let noted = join(&noted, "／");
-                    if noted.is_empty() {
-                        Made::new("01")
-                    } else {
-                        Made::blank(format!("元の求人の有無は「なし」ですが、「{noted}」とあります。読んで選んでください。"))
-                    }
+                    Made::blank(format!("元の求人の有無は「なし」ですが、「{noted}」とあります。読んで選んでください。"))
                 }
                 "あり" | "有" | "有り" => Made::new("02"),
                 "" => Made::blank(NOT_IN_SOURCE),

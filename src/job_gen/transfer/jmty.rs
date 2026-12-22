@@ -133,7 +133,7 @@ fn fields() -> Vec<Field> {
                     part("応募資格", s.get("応募資格").into()),
                     part("待遇", s.welfare()),
                     part("メリット", s.get("メリット").into()),
-                    part("試用・研修", s.trial_text()),
+                    part("試用・研修", s.trial_or_none()),
                     part("受動喫煙対策", s.smoking_text()),
                     part("交通アクセス", s.access()),
                 ];

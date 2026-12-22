@@ -217,6 +217,51 @@ impl Source {
         out.push(self.overtime_text(P));
         join(&out, "\n")
     }
+    /// 試用・研修の列に、はっきり「なし」とだけ書いてあるか。ほかの項目に、試用のことや期間のある研修が
+    /// 書いてあれば食い違うので「なし」としない。`strict` は、研修に触れているだけでも「なし」としない。
+    fn trial_none(&self, strict: bool) -> bool {
+        static NONE: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(concat!(
+                r"^(?:試用(?:期間)?(?:研修)?(?:期間)?(?:の?有無)?[:は]?)?",
+                r"(?:なし|無し|無|無い|ありません|設けていません|設けておりません)(?:です)?$"
+            ))
+            .expect("regex")
+        });
+        static TRAINING: LazyLock<regex::Regex> = LazyLock::new(|| {
+            const SPAN: &str =
+                r"(?:[\d一二三四五六七八九十数半]\s*(?:日|週|か|ヶ|カ|ヵ|箇|ケ|月|年|時間)|期間)";
+            regex::Regex::new(&format!("研修中|{SPAN}.*研修|研修.*{SPAN}")).expect("regex")
+        });
+        let none = |line: &str| NONE.is_match(&plain(line));
+        let (flag, own) = (self.get("試用・研修の有無"), self.trial_text());
+        let said = if flag.is_empty() {
+            !own.is_empty()
+        } else {
+            none(flag)
+        };
+        said && own.lines().all(none)
+            && !self
+                .units()
+                .into_iter()
+                .filter(|(column, _)| !column.starts_with("試用・研修"))
+                .any(|(_, text)| {
+                    let text: String = text.nfkc().collect();
+                    let trial = text.contains("試用");
+                    text.lines().filter(|l| !none(l)).any(|l| {
+                        trial && (l.contains("試用") || limited(l))
+                            || l.contains("研修") && (strict || TRAINING.is_match(l))
+                    })
+                })
+    }
+    /// 専用の欄の無い媒体に書く試用・研修の文。元がはっきり「なし」なら「なし」と写す。
+    fn trial_or_none(&self) -> String {
+        let text = self.trial_text();
+        if text.is_empty() && self.trial_none(false) {
+            "なし".into()
+        } else {
+            text
+        }
+    }
     fn smoking_text(&self) -> String {
         join(
             &[
@@ -521,6 +566,13 @@ impl Must {
             Must::Company => ("募集する会社の名前", &["会社名"]),
         }
     }
+    /// `text` に書いてあるか。
+    fn written(self, text: &str) -> bool {
+        match self {
+            Must::Smoking => smoking_written(text),
+            _ => self.words().1.iter().any(|w| text.contains(w)),
+        }
+    }
     /// 直すまで進ませないか。休憩と残業は書き方が多く、言葉だけでは「無い」と言い切れないので、人が見れば進める。
     /// 契約の期間は、正社員なら「定めなし」が多いので同じ扱いにする（AirWork の決まりとそろえる）。
     fn stops(self, source: &Source) -> bool {
@@ -530,6 +582,65 @@ impl Must {
             _ => true,
         }
     }
+}
+/// 受動喫煙の対策の記載と読める文があるか。「受動喫煙対策：」のように見出しを付けて書いてあるか、
+/// 禁煙・分煙・喫煙所の有無を言い切っているとき。「喫煙所の清掃」のような仕事の文は数えない。
+fn smoking_written(text: &str) -> bool {
+    static LABELED: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"受動喫煙(?:防止|対策|措置|事項|の|に関する|について|有無|状況|内容|補足|情報)*",
+            r"[ \t]*[】\]:][ \t]*\n?[ \t]*[^\s【]"
+        ))
+        .expect("regex")
+    });
+    static MEASURE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?:屋内|屋外|敷地内|施設内|店内|店舗内|館内|社内|建物内|構内|事業所内|職場|オフィス内?|車内|全面|全館|全席|完全|原則)",
+            r"(?:は|も)?(?:すべて|全て|全面|原則|完全)?禁煙(?:[^席外]|$)",
+            r"|^[\s・■●○◆◇※-]*(?:禁煙|分煙)(?:です|あり|実施)?\s*(?:$|[(、,/])",
+            r"|(?:屋内|店内|館内|社内|施設内|完全|空間)分煙",
+            r"|喫煙(?:所|室|専用室|可能室|スペース|ブース|コーナー|場所|エリア)(?:は|が|を)?",
+            r"(?:屋外に|屋内に|別途)?(?:あり|有り|有(?:$|[)、,])|ございます|設置(?:$|[)、,]|済|して|あり)|設けて|完備|なし|無し|ない|ございません)",
+            r"|(?:屋内|屋外|店内|館内|社内|敷地内|施設内)(?:は|での)?喫煙(?:可|不可|OK|できます|できません)",
+            r"|受動喫煙(?:防止|対策|措置|の)*(?:を|は)?(?:あり|有り|なし|無し|実施|講じ|行って|しています)"
+        ))
+        .expect("regex")
+    });
+    /// 仕事やサービスの文に出てくる言葉。見出しが無く、これがある文は、対策の記載と言い切れない。
+    const WORK: &[&str] = &[
+        "清掃",
+        "掃除",
+        "片付",
+        "片づけ",
+        "回収",
+        "交換",
+        "補充",
+        "巡回",
+        "見回",
+        "点検",
+        "管理業務",
+        "工事",
+        "施工",
+        "取付",
+        "取り付け",
+        "営業",
+        "販売",
+        "提案",
+        "案内",
+        "接客",
+        "指導",
+        "支援",
+        "サポート",
+        "業務",
+        "作業",
+        "担当",
+        "仕事",
+    ];
+    let text: String = text.nfkc().collect();
+    LABELED.is_match(&text)
+        || text
+            .split(['\n', '。'])
+            .any(|line| MEASURE.is_match(line) && !WORK.iter().any(|w| line.contains(w)))
 }
 /// 空のままにできない欄。
 fn must_fields(m: &Medium, source: &Source) -> BTreeSet<&'static str> {
@@ -550,12 +661,12 @@ fn missing(m: &Medium, source: &Source, values: &Row) -> Vec<(&'static str, Chec
     MUST_WRITE
         .into_iter()
         .filter_map(|must| {
-            let (label, words) = must.words();
+            let (label, _) = must.words();
             let stop = must.stops(source);
             let key = match (m.writes)(must) {
                 Where::Fields(_) | Where::Elsewhere(_) => return None,
                 Where::Text(keys) => {
-                    if keys.iter().any(|k| words.iter().any(|w| get(k).contains(w))) {
+                    if keys.iter().any(|k| must.written(get(k))) {
                         return None;
                     }
                     keys[0]
@@ -1033,6 +1144,7 @@ fn left_out(m: &Medium, s: &Source) -> Vec<String> {
             ]
             .contains(&column);
         let trial = column == "試用・研修の詳細情報"
+            || (column == "試用・研修の有無" && s.trial_none(false))
             || (number(value).is_none()
                 && [
                     "試用・研修時の雇用条件",

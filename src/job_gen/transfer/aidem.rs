@@ -286,7 +286,7 @@ fn fields() -> Vec<Field> {
                 };
                 Made::new(join(
                     &[
-                        line("試用・研修", s.trial_text()),
+                        line("試用・研修", s.trial_or_none()),
                         line("受動喫煙対策", s.smoking_text()),
                     ],
                     "\n",
