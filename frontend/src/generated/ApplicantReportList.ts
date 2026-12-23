@@ -7,9 +7,13 @@ export type ApplicantReportList = { status: 'ready' | 'preparing' | 'failed', da
  */
 facts_built_at: string | null, 
 /**
- * メールの記録がある最後の日。この日の途中までしか無いことがある。読めていなければ null。
+ * stale = 前に読めた分だけで出している（`mail_read_at` より後のメールは見ていない）。
  */
-mail_until: string | null, 
+mail_status: 'ready' | 'stale' | 'loading' | 'failed', 
+/**
+ * メールを最後に読んだ時刻と、読んだ範囲の最初の日。
+ */
+mail_read_at: string | null, mail_from: string | null, 
 /**
  * 終わった契約だけに付いていて、一覧に出していない直近の応募の数。
  */
