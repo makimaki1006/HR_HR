@@ -58,6 +58,10 @@ fn dead_minimax() -> Option<MiniMax> {
             .unwrap(),
         key: "synthetic".into(),
         model: "synthetic".into(),
+        base_url: "http://127.0.0.1:1".into(),
+        openai: false,
+        anthropic: false,
+        effort: None,
     })
 }
 
