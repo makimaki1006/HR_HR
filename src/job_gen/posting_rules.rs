@@ -193,7 +193,12 @@ pub fn required_terms_prompt_block(terms: &[RequiredTerm]) -> String {
 \n# 本文に書かないこと・置き場所 (12-22 ユーザー決定)\n\
 - 本文・キャッチ・節は求職者がそのまま読む文だけ。「元の求人には」「求人情報に記載がありません」「確認できません」など、作成者に向けた説明は limitations にだけ書く (本文はそのまま媒体へ貼り付けられる)。\n\
 - 残業・休日出勤は元の求人の記載どおりに書く (取材項目に回さない)。画面で「掲載前に実態を確かめる」注意を別に出す。\n\
-- 給与・休日の訴求はキャッチコピー (原稿の先頭) にまとめ、本文・節の見出しや書き出しで同じ訴求を繰り返さない (募集要項の欄にも出る)。\n",
+- 給与・休日の訴求はキャッチコピー (原稿の先頭) にまとめ、本文・節の見出しや書き出しで同じ訴求を繰り返さない (募集要項の欄にも出る)。\n\
+\n# 審査で直すよう言われたこと (12-23)\n\
+- 本文・節・キャッチに「【取材で確認: 】」を書かない (そのままコピーすると求人に載る)。上の指示で【取材で確認】に置くとあるもの・確認が要ることは、本文では触れず interview_items にだけ書く。\n\
+- 元の求人に無い費用の負担 (会社負担・全額負担・無料・自己負担なし など) を言い切らない。分からないことは interview_items へ。\n\
+- 担当業務の一覧 (例: 受入・出荷、プラント操作、機械メンテナンス) は仕事内容で 1 回だけ書く。節では同じ一覧をくり返さず、1日の流れ・身につくこと・職場の様子など別の内容を書く。\n\
+- キャッチコピー案は案ごとに別の訴求にする (案1 は給与、案2 は休日、案3 は仕事内容 のように)。同じ言葉 (土日休み など) を 2 つの案に入れない。1 つの案の中でも同じ言葉をくり返さない。\n",
     );
     out
 }
@@ -418,6 +423,247 @@ pub fn confirm_notices(text: &str) -> Vec<String> {
     out
 }
 
+/// 公開する文から【取材で確認: …】の部分を除いた文。
+fn without_placeholders(text: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0usize;
+    for c in text.chars() {
+        match c {
+            '【' => depth += 1,
+            '】' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 本文から【取材で確認: …】を含む文を取り除き、中身を取材で確認すること (interview_items) に移す
+/// (12-23 審査: そのままコピーすると求人に載ってしまう)。節が空になったら節ごと外す。
+pub fn move_placeholders_to_interview(result: &mut Value) {
+    const MARK: &str = "【取材で確認";
+    let mut moved: Vec<String> = Vec::new();
+    let mut strip = |text: &str| -> String {
+        if !text.contains(MARK) {
+            return text.to_string();
+        }
+        let mut kept = String::new();
+        let mut sentence = String::new();
+        let mut depth = 0usize;
+        let flush = |sentence: &mut String, kept: &mut String, moved: &mut Vec<String>| {
+            if sentence.contains(MARK) {
+                let mut rest = sentence.as_str();
+                while let Some(start) = rest.find(MARK) {
+                    let after = &rest[start + MARK.len()..];
+                    let end = after.find('】').unwrap_or(after.len());
+                    let item = after[..end]
+                        .trim_start_matches([':', '：', ' ', '　'])
+                        .trim()
+                        .to_string();
+                    if !item.is_empty() {
+                        moved.push(item);
+                    }
+                    rest = &after[end..];
+                }
+                // 文の終わりの改行は残す (段落の区切りを崩さない)
+                if sentence.ends_with('\n') {
+                    kept.push('\n');
+                }
+            } else {
+                kept.push_str(sentence);
+            }
+            sentence.clear();
+        };
+        for c in text.chars() {
+            sentence.push(c);
+            match c {
+                '【' => depth += 1,
+                '】' => depth = depth.saturating_sub(1),
+                '。' | '！' | '？' | '\n' if depth == 0 => {
+                    flush(&mut sentence, &mut kept, &mut moved)
+                }
+                _ => {}
+            }
+        }
+        flush(&mut sentence, &mut kept, &mut moved);
+        // 取り除いたあとに残った 3 行以上の空行は 2 行にそろえる
+        let mut tidy = kept;
+        while tidy.contains("\n\n\n") {
+            tidy = tidy.replace("\n\n\n", "\n\n");
+        }
+        tidy.trim().to_string()
+    };
+    if let Some(text) = result
+        .get("job_description_markdown")
+        .and_then(Value::as_str)
+    {
+        let cleaned = strip(text);
+        result["job_description_markdown"] = Value::String(cleaned);
+    }
+    if let Some(sections) = result.get_mut("sections").and_then(Value::as_array_mut) {
+        for section in sections.iter_mut() {
+            if let Some(body) = section.get("body_markdown").and_then(Value::as_str) {
+                let cleaned = strip(body);
+                section["body_markdown"] = Value::String(cleaned);
+            }
+        }
+        sections.retain(|section| {
+            section
+                .get("body_markdown")
+                .and_then(Value::as_str)
+                .is_some_and(|body| !body.trim().is_empty())
+        });
+    }
+    if moved.is_empty() {
+        return;
+    }
+    let Some(obj) = result.as_object_mut() else {
+        return;
+    };
+    let list = obj
+        .entry("interview_items")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(list) = list.as_array_mut() {
+        for item in moved {
+            let key: String = item.chars().filter(|c| !c.is_whitespace()).collect();
+            let exists = list.iter().filter_map(Value::as_str).any(|v| {
+                let v: String = v.chars().filter(|c| !c.is_whitespace()).collect();
+                v.contains(&key) || key.contains(&v)
+            });
+            if !exists {
+                list.push(Value::String(item));
+            }
+        }
+    }
+}
+
+/// 元の求人に根拠の無い費用負担の言い切り (12-23 審査: 「会社負担の資格取得支援」と書きながら
+/// 取材で費用の負担を確かめていた)。
+pub fn unsupported_cost_claim_issues(
+    public_text: &str,
+    source: &str,
+    interview_items: &[String],
+) -> Vec<String> {
+    const WORDS: &[&str] = &[
+        "会社負担",
+        "全額負担",
+        "全額支給",
+        "全額補助",
+        "費用負担なし",
+        "自己負担なし",
+        "自己負担ゼロ",
+        "負担なし",
+        "無料",
+    ];
+    let text = without_placeholders(public_text);
+    let mut issues: Vec<String> = WORDS
+        .iter()
+        .filter(|w| text.contains(*w) && !source.contains(*w))
+        .map(|w| {
+            format!(
+                "「{w}」は元の求人に書かれていません。費用の負担は言い切らず、本文から外して取材で確認する項目にしてください。"
+            )
+        })
+        .collect();
+    // 本文で費用の負担を言い切りながら、取材でも費用の負担を聞いている (食い違い。12-23 審査)
+    let asked = interview_items
+        .iter()
+        .any(|item| item.contains("負担") || item.contains("費用"));
+    if asked {
+        for w in WORDS.iter().filter(|w| text.contains(*w)) {
+            issues.push(format!(
+                "本文で「{w}」と言い切りながら、取材で確認する項目でも費用の負担を聞いています。元の求人に書かれていれば取材の項目から外し、書かれていなければ本文から外してください。"
+            ));
+        }
+    }
+    issues
+}
+
+/// 同じ説明の繰り返し (12-23 審査: 「受入・出荷、プラント操作、機械メンテナンス」が本文で 5 回)。
+/// 記号・空白を除いた 12 字の並びが 3 回以上出たら差し戻す。
+pub fn repeated_content_issues(public_text: &str) -> Vec<String> {
+    const SPAN: usize = 12;
+    const LIMIT: usize = 3;
+    let mut text: String = without_placeholders(public_text)
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !"、。・,.:：;；■□●○◆◇-*＊#＃()（）「」『』【】<>＜＞!！?？/／".contains(*c)
+        })
+        .collect();
+    let mut issues = Vec::new();
+    loop {
+        let chars: Vec<char> = text.chars().collect();
+        if chars.len() < SPAN {
+            break;
+        }
+        let mut found: Option<String> = None;
+        for start in 0..=chars.len() - SPAN {
+            let window: String = chars[start..start + SPAN].iter().collect();
+            if window.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            if text.matches(window.as_str()).count() >= LIMIT {
+                found = Some(window);
+                break;
+            }
+        }
+        let Some(window) = found else {
+            break;
+        };
+        issues.push(format!(
+            "同じ説明「{window}…」が本文で {} 回くり返されています。業務の一覧は1か所にまとめ、ほかの節では別の内容を書いてください。",
+            text.matches(window.as_str()).count()
+        ));
+        // 同じ繰り返しを何度も数えないよう、見つけた並びの前後を含めて消してから次を探す
+        text = text.replace(window.as_str(), "|");
+        if issues.len() >= 3 {
+            break;
+        }
+    }
+    issues
+}
+
+/// キャッチコピー案どうしで同じ訴求が重なっていないか (12-23 審査: 冒頭の「土日休み」が重複)。
+pub fn catch_overlap_issues(catches: &[String]) -> Vec<String> {
+    let tokens = |text: &str| -> Vec<String> {
+        text.split(|c: char| {
+            c.is_whitespace() || "・／/、。,（）()「」【】｜|！!？?〜~".contains(c)
+        })
+        .map(str::trim)
+        .filter(|t| t.chars().count() >= 3)
+        .map(str::to_string)
+        .collect()
+    };
+    let mut issues = Vec::new();
+    let mut seen: Vec<(String, usize)> = Vec::new();
+    for (index, catch) in catches.iter().enumerate() {
+        let mut own: Vec<String> = Vec::new();
+        for token in tokens(catch) {
+            if own.contains(&token) {
+                issues.push(format!(
+                    "キャッチコピー案{}で「{token}」が重なっています。",
+                    index + 1
+                ));
+                continue;
+            }
+            own.push(token.clone());
+            if let Some((_, first)) = seen.iter().find(|(t, _)| *t == token) {
+                issues.push(format!(
+                    "キャッチコピー案{}と案{}で「{token}」が重なっています。案ごとに別の訴求 (給与・休日・仕事内容・働き方など) にしてください。",
+                    first + 1,
+                    index + 1
+                ));
+            } else {
+                seen.push((token, index));
+            }
+        }
+    }
+    issues.sort();
+    issues.dedup();
+    issues
+}
+
 /// 確認役に基準で見させる依頼文。
 pub fn review_prompt(posting_text: &str, terms: &[RequiredTerm]) -> String {
     let mut requirements = String::new();
@@ -507,6 +753,77 @@ mod tests {
         assert!(headline_issues("金属リサイクルプラントの機械オペレーター").is_empty());
         assert!(!headline_issues("金属加工の機械オペレーター｜月給 30万円 以上").is_empty());
         assert!(!headline_issues("横浜市の機械オペレーター").is_empty());
+    }
+
+    #[test]
+    fn placeholders_move_to_interview_items() {
+        let mut v = json!({
+            "job_description_markdown": "資源の受入を担当します。担当する工程は、【取材で確認: 担当する工程】。\n\n日勤です。",
+            "sections": [
+                {"heading": "a", "body_markdown": "研修があります。"},
+                {"heading": "b", "body_markdown": "【取材で確認: 資格取得の費用負担】"}
+            ],
+            "interview_items": ["担当する工程を教えてください"]
+        });
+        move_placeholders_to_interview(&mut v);
+        let jd = v["job_description_markdown"].as_str().unwrap();
+        assert!(!jd.contains("取材で確認"));
+        assert!(jd.contains("資源の受入を担当します。"));
+        assert!(jd.contains("日勤です。"));
+        assert_eq!(v["sections"].as_array().unwrap().len(), 1);
+        let items: Vec<&str> = v["interview_items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(items.contains(&"資格取得の費用負担"));
+        // 同じ趣旨の項目がすでにあれば重ねて足さない
+        assert_eq!(
+            items.iter().filter(|i| i.contains("担当する工程")).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn cost_claim_needs_source() {
+        let none: Vec<String> = Vec::new();
+        let claim = "会社負担の資格取得支援があります";
+        assert!(!unsupported_cost_claim_issues(claim, "資格取得支援あり", &none).is_empty());
+        assert!(unsupported_cost_claim_issues(claim, "資格取得費用は会社負担", &none).is_empty());
+        assert!(unsupported_cost_claim_issues(
+            "【取材で確認: 会社負担か】",
+            "資格取得支援あり",
+            &none
+        )
+        .is_empty());
+        // 根拠があっても、取材で費用の負担を聞いていれば食い違い
+        let asked = vec!["資格取得の費用負担を教えてください".to_string()];
+        assert!(!unsupported_cost_claim_issues(claim, "資格取得費用は会社負担", &asked).is_empty());
+    }
+
+    #[test]
+    fn repeated_content_is_flagged() {
+        let task = "受入・出荷、プラント操作、機械メンテナンス";
+        let text = format!("{task}を担当。\n■{task}\n節では{task}を行います。");
+        assert!(!repeated_content_issues(&text).is_empty());
+        let once = format!("{task}を担当します。1日の流れは朝礼から始まります。");
+        assert!(repeated_content_issues(&once).is_empty());
+    }
+
+    #[test]
+    fn catch_overlap_is_flagged() {
+        let dup = vec![
+            "週休2日（土日休み）・年間休日121日".to_string(),
+            "日勤8:00～17:00・土日休み".to_string(),
+        ];
+        assert!(!catch_overlap_issues(&dup).is_empty());
+        let ok = vec![
+            "月給30万円以上".to_string(),
+            "土日休み・年間休日121日".to_string(),
+            "金属資源のリサイクルを支える".to_string(),
+        ];
+        assert!(catch_overlap_issues(&ok).is_empty());
     }
 
     #[test]

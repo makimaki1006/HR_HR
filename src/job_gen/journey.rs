@@ -3994,11 +3994,9 @@ pub fn validate_posting_draft(
                 .count()
         })
         .unwrap_or(0);
-    if interview_count > 0 && !has_placeholder {
-        issues.push(
-            "取材項目があるのに本文に【取材で確認: 】プレースホルダがありません。未確認内容を本文に書いていないか確認してください。".to_string(),
-        );
-    }
+    // 求人票案は本文に【取材で確認】を置かない (12-23 審査: コピーすると求人に載る)。
+    // 確認が要ることは interview_items に出し、本文に残ったものは作成の最後に移す。
+    let _ = (interview_count, has_placeholder);
     let seo = result
         .get("seo_keywords")
         .and_then(Value::as_array)

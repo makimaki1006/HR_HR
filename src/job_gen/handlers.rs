@@ -3250,6 +3250,53 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
         ));
         issues.extend(posting_rules::banned_expression_issues(&full_text));
         issues.extend(posting_rules::writer_note_issues(&full_text));
+        // 12-23 審査の 4 点のうち、費用負担の言い切り・同じ説明の繰り返し・キャッチの重なり
+        let interview_items: Vec<String> = value
+            .get("interview_items")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        issues.extend(posting_rules::unsupported_cost_claim_issues(
+            &full_text,
+            &prepared.client_job_source,
+            &interview_items,
+        ));
+        let mut body_text = value
+            .get("job_description_markdown")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        for section in value
+            .get("sections")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            body_text.push('\n');
+            body_text.push_str(
+                section
+                    .get("body_markdown")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
+        }
+        issues.extend(posting_rules::repeated_content_issues(&body_text));
+        let catches: Vec<String> = value
+            .get("catch_copy_options")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|c| c.get("text").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        issues.extend(posting_rules::catch_overlap_issues(&catches));
         issues.extend(posting_rules::location_issues(
             &full_text,
             work_address.as_deref(),
@@ -3387,6 +3434,8 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
         }
     }
     // 元の求人に記載の無い必須事項は取材で確かめる項目へ (12-22)
+    // 本文に残った【取材で確認: …】は取材で確認すること (interview_items) に移す (12-23 審査)
+    posting_rules::move_placeholders_to_interview(&mut result);
     posting_rules::add_missing_terms_to_interview(&mut result, &required_terms);
     posting_rules::tidy_catch_copies(&mut result);
     // レビュー基準での確認 (12-22)。合否はユーザーが決めるので、指摘を並べるだけ。
