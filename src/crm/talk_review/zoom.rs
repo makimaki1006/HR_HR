@@ -581,6 +581,35 @@ impl ZoomClient {
         Ok(out)
     }
 
+    /// `GET /phone/recordings` (アカウントの録音の一覧。`from`/`to` は UTC の日付)。全ページを読み、
+    /// 録音 1 件の JSON をそのまま返す (コンサルKPI の夜の更新の通話の突き合わせが使う)。上限 400 ページで止める
+    pub async fn phone_recordings(&self, from: &str, to: &str) -> Result<Vec<Value>, ZoomError> {
+        let mut out = Vec::new();
+        let mut token: Option<String> = None;
+        for _ in 0..400 {
+            let mut q = vec![("from", from), ("to", to), ("page_size", "300")];
+            if let Some(t) = token.as_deref() {
+                q.push(("next_page_token", t));
+            }
+            let url =
+                reqwest::Url::parse_with_params("https://api.zoom.us/v2/phone/recordings", &q)
+                    .map_err(|_| ZoomError::Transient("url".into()))?;
+            let mut page = self.get_json(url.as_str()).await?;
+            if let Some(a) = page.get_mut("recordings").and_then(Value::as_array_mut) {
+                out.append(a);
+            }
+            match page
+                .get("next_page_token")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                Some(t) => token = Some(t.to_string()),
+                None => return Ok(out),
+            }
+        }
+        Err(ZoomError::Transient("recordings: too many pages".into()))
+    }
+
     /// 1 日分 (UTC の `from`/`to`) の軽い通話ログ。上限 `MAX_LIVE_PAGES` ページ
     pub async fn call_log_pages(&self, from: &str, to: &str) -> Result<Vec<CallLog>, ZoomError> {
         let mut pages = Vec::new();

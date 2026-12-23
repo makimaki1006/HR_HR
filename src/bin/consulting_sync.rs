@@ -12,6 +12,10 @@
 //!
 //! 前回の表を渡したときだけ、前回の表と取引の数を確かめ、通れば `ready_to_write=true` を出す。
 //!
+//! `--c2 [--c2-dump 出力.json] [--since YYYY-MM-DD]`: C1 のあとに C2 (CS_通話明細) も作る (書かない)。
+//! `--previous-from-sheet` と一緒に使い、CS_通話明細 と CS_日次状態 (前回の続きの日) も読む。
+//! Zoom の鍵は `ZOOM_ACCOUNT_ID` / `ZOOM_CLIENT_ID` / `ZOOM_CLIENT_SECRET`。`--c2-dump` は足した行だけを出す。
+//!
 //! いまは C1 (CS_取引・CS_顧客・CS_担当履歴・CS_プロパティ履歴)。シートには書かない。
 //! `--dump` は作った表を JSON に出す (実データが入るので、リポジトリの外に置く)。環境変数は `HUBSPOT_ACCESS_TOKEN`。
 
@@ -46,8 +50,9 @@ async fn main() {
                 .with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).expect("日本時間"))
                 .date_naive()
         });
+    let c2 = args.iter().any(|a| a == "--c2");
     let previous = if args.iter().any(|a| a == "--previous-from-sheet") {
-        Some(previous_from_sheet().await)
+        Some(previous_from_sheet(c2).await)
     } else {
         value("--previous").map(|p| {
             let v: serde_json::Value = std::fs::read(&p)
@@ -79,6 +84,16 @@ async fn main() {
                 std::fs::write(&path, serde_json::to_vec(&o).unwrap_or_default())
                     .unwrap_or_else(|e| eprintln!("{path} に書けません: {e}"));
             }
+            if c2 {
+                run_c2(
+                    &hubspot,
+                    &o,
+                    previous.as_ref(),
+                    value("--since"),
+                    value("--c2-dump"),
+                )
+                .await;
+            }
         }
         Err(e) => {
             println!("[result] status=failed error={e}");
@@ -89,8 +104,68 @@ async fn main() {
 
 const META: &str = "CS_メタ";
 
+/// C2 を作って結果を出す (書かない)
+async fn run_c2(
+    hubspot: &rust_dashboard::hubspot::HubSpotClient,
+    c1: &rust_dashboard::consulting_sync::C1Outcome,
+    previous: Option<&rust_dashboard::consulting_sync::Previous>,
+    since: Option<String>,
+    dump: Option<String>,
+) {
+    use rust_dashboard::consulting_sync::calls;
+    let Some(zoom) = rust_dashboard::crm::talk_review::zoom::ZoomClient::from_env() else {
+        eprintln!("Zoom の鍵が未設定");
+        std::process::exit(2)
+    };
+    let Some(deals) = c1
+        .tables
+        .iter()
+        .find(|(n, _)| n == "CS_取引")
+        .map(|(_, t)| t)
+    else {
+        eprintln!("C1 の CS_取引 がありません");
+        std::process::exit(1)
+    };
+    let since = match since.and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok()) {
+        Some(d) => d,
+        None => calls::window_since(previous.and_then(|p| p.tables.get(calls::STATE_TABLE)))
+            .unwrap_or_else(|e| {
+                eprintln!("前回の続きの日を決められません: {e}");
+                std::process::exit(1)
+            }),
+    };
+    match calls::build_c2(hubspot, &zoom, deals, previous, since, chrono::Utc::now()).await {
+        Ok(o) => {
+            for w in &o.warnings {
+                println!("[c2 warn] {w}");
+            }
+            for (k, v) in &o.stats {
+                println!("[c2] {k}: {v}");
+            }
+            println!(
+                "[c2 result] status=ok since={} ready_to_write={} rows={} added={} hubspot_requests={} zoom_requests={} took={}s",
+                o.since,
+                o.ready_to_write,
+                o.table.rows.len(),
+                o.added.len(),
+                o.hubspot_requests,
+                o.zoom_requests,
+                o.took_secs
+            );
+            if let Some(path) = dump {
+                std::fs::write(&path, serde_json::to_vec(&o).unwrap_or_default())
+                    .unwrap_or_else(|e| eprintln!("{path} に書けません: {e}"));
+            }
+        }
+        Err(e) => {
+            println!("[c2 result] status=failed error={e}");
+            std::process::exit(1)
+        }
+    }
+}
+
 /// 書き先のシートから前回の表を読む (読むだけ)。読めなければ止める
-async fn previous_from_sheet() -> rust_dashboard::consulting_sync::Previous {
+async fn previous_from_sheet(c2: bool) -> rust_dashboard::consulting_sync::Previous {
     use rust_dashboard::consulting_sync::{Previous, Table, CARRIED_TABLES};
     use rust_dashboard::db::sheets_client::{consulting_write_spreadsheet_id, SheetsClient};
     let Some(id) = consulting_write_spreadsheet_id() else {
@@ -102,7 +177,20 @@ async fn previous_from_sheet() -> rust_dashboard::consulting_sync::Previous {
         std::process::exit(2)
     });
     let mut previous = Previous::default();
-    for name in CARRIED_TABLES.iter().copied().chain([META]) {
+    let extra: &[&str] = if c2 {
+        &[
+            rust_dashboard::consulting_sync::calls::TABLE,
+            rust_dashboard::consulting_sync::calls::STATE_TABLE,
+        ]
+    } else {
+        &[]
+    };
+    for name in CARRIED_TABLES
+        .iter()
+        .copied()
+        .chain([META])
+        .chain(extra.iter().copied())
+    {
         let (cols, mut rows) = sheets.get_sheet_as_table(name).await.unwrap_or_else(|e| {
             eprintln!("{name} を読めません: {e}");
             std::process::exit(2)
