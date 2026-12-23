@@ -230,3 +230,12 @@ a.jc-row-name, .jc-app a.jc-row-name { color: #0a5fb4; text-decoration: none; }
 .jc-listing-parents .jc-go { font-size: 13px; }
 .jh-todo-links { display: flex; gap: 10px; margin-top: 3px; }
 .jh-todo-links .jc-go { font-size: 12px; font-weight: 400; }
+
+/* 掲載の動き（直近7日）と、媒体ごとの最後に見た日。色だけに頼らず「？」「…」と言葉でも区別する。 */
+.jh-sources { display: flex; flex-wrap: wrap; gap: 2px 18px; margin: 6px 0 0; padding: 0; list-style: none; font-size: 12px; line-height: 1.6; color: var(--jc-muted, #52697a); }
+.jh-sources strong { font-weight: 600; color: #33475b; }
+.jh-source-unknown { color: #8a4b00; }
+.jh-end { display: inline-block; padding: 2px 8px; border: 1px solid #94a3b8; border-radius: 4px; font-size: 12px; white-space: nowrap; }
+.jh-end-pending { border-style: dashed; }
+.jh-end-unknown { border-color: #c2782e; color: #8a4b00; }
+.jh-steps { margin: 0; padding: 0; list-style: none; font-size: 12px; line-height: 1.6; white-space: nowrap; }

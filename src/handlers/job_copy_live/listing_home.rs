@@ -740,6 +740,18 @@ async fn companies_or_refresh(
     state.map.clone()
 }
 
+/// いま持っている事業所の対応表（読み込みは始めない）。
+pub(super) async fn cached_companies(service: &JobReadService) -> Option<Arc<CompanyMap>> {
+    service
+        .listing_index
+        .home
+        .companies
+        .lock()
+        .await
+        .map
+        .clone()
+}
+
 /// テスト用: 事業所の対応表をすでに読んだ状態にする（HubSpot を読まない）。
 #[cfg(test)]
 pub(super) async fn seed_companies(service: &JobReadService, index: &Index, mut map: CompanyMap) {

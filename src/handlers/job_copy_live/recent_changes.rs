@@ -10,7 +10,14 @@ const PROPERTIES: &[&str] = &[
     AW_BODY,
     "kyuuyokeitai",
     "hs_name",
+    STATUS,
 ];
+/// 求人の状態（公開前 / 公開中 / 公開終了）。掲載の動き（listing_moves.rs）だけに使い、「変更」には数えない。
+const STATUS: &str = "kyuujin_status";
+pub(super) const LIVE: &str = "公開中";
+pub(super) const ENDED: &str = "公開終了";
+/// HubSpot が返す履歴の件数の上限。これに達していれば、一番古い記録は「最初の値」とは限らない。
+const HISTORY_LIMIT: usize = 20;
 // 本番読み取りで100件は400、50件は200を確認。履歴付きの要求は上限50件のところ、
 // 1 回に受け取る本文と履歴の量 (メモリ) を抑えるため 25 件・同時 2 本にする。
 const HISTORY_BATCH: usize = 25;
@@ -34,6 +41,21 @@ struct ChangedDeal {
     name: Option<String>,
     company: Option<String>,
 }
+/// 状態が変わった 1 回。`at` は HubSpot に記録された時刻。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct StatusStep {
+    pub at: DateTime<Utc>,
+    pub value: String,
+}
+/// 直近7日に状態が変わった求人の記録。案件・会社は、使うときに求人の一覧（索引）から付ける（HubSpot を余計に読まない）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct StatusLog {
+    pub id: String,
+    /// 直近7日より前の状態（古い順）。最後に公開中だったところから。空なら、直近7日に初めて取り込んだ求人。
+    pub before: Vec<StatusStep>,
+    /// 直近7日の変化（古い順、1 つ以上）。
+    pub steps: Vec<StatusStep>,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ChangedListing {
     id: String,
@@ -49,6 +71,9 @@ struct ChangedListing {
 struct Report {
     count: usize,
     listings: Vec<ChangedListing>,
+    /// 応答の `report` には出さない（`moves` として別に出す）。この項目が無い古い保存は None。
+    #[serde(default)]
+    statuses: Option<Vec<StatusLog>>,
 }
 fn saved_fields<'de, D: serde::Deserializer<'de>>(
     d: D,
@@ -92,7 +117,7 @@ pub(super) async fn restore(service: &JobReadService) {
     }
 }
 pub(super) async fn start_refresh(service: &JobReadService) {
-    let _ = answer(service, owner_todo::today(Utc::now())).await;
+    let _ = answer(service, owner_todo::today(Utc::now()), false).await;
 }
 fn bounds(today: NaiveDate) -> (DateTime<Utc>, DateTime<Utc>) {
     let midnight = today.and_hms_opt(0, 0, 0).unwrap().and_utc() - chrono::Duration::hours(9);
@@ -198,6 +223,70 @@ fn detect(
     found
 }
 
+/// 直近7日に状態が変わっていれば、その前の状態と変化。読めない履歴・現在値と合わない履歴は Err（件数をログに出す）。
+fn status_steps(
+    data: &Value,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Result<Option<StatusMoves>, ()> {
+    let Some(raw) = data["propertiesWithHistory"][STATUS]
+        .as_array()
+        .filter(|raw| !raw.is_empty())
+    else {
+        return Ok(None);
+    };
+    let mut entries: Vec<StatusStep> = raw
+        .iter()
+        .map(|v| {
+            Some(StatusStep {
+                at: DateTime::parse_from_rfc3339(v["timestamp"].as_str()?)
+                    .ok()?
+                    .with_timezone(&Utc),
+                value: v["value"].as_str().unwrap_or("").trim().to_owned(),
+            })
+        })
+        .collect::<Option<_>>()
+        .ok_or(())?;
+    entries.sort_by_key(|e| e.at);
+    if entries
+        .windows(2)
+        .any(|w| w[0].at == w[1].at && w[0].value != w[1].value)
+        || entries.last().map(|e| e.value.as_str())
+            != Some(data["properties"][STATUS].as_str().unwrap_or("").trim())
+    {
+        return Err(());
+    }
+    // 同じ値の書き直しは変化ではない。空は状態ではない。
+    entries.retain(|e| !e.value.is_empty());
+    entries.dedup_by(|b, a| a.value == b.value);
+    let mut before = Vec::new();
+    let mut steps = Vec::new();
+    for (i, entry) in entries.into_iter().enumerate() {
+        if entry.at < start || (i == 0 && raw.len() >= HISTORY_LIMIT) {
+            before.push(entry);
+        } else if entry.at < end {
+            steps.push(entry);
+        }
+    }
+    // 「公開前」をはさんでも、公開中だったか・終わっていたかが分かるところまで残す。
+    let keep = before
+        .iter()
+        .rposition(|e| e.value == LIVE)
+        .or_else(|| before.iter().rposition(|e| e.value == ENDED))
+        .unwrap_or(before.len().saturating_sub(1));
+    before.drain(..keep);
+    Ok((!steps.is_empty()).then_some((before, steps)))
+}
+
+type StatusMoves = (Vec<StatusStep>, Vec<StatusStep>);
+type Fields = BTreeMap<String, BTreeMap<&'static str, DateTime<Utc>>>;
+#[derive(Default)]
+struct Found {
+    fields: Fields,
+    statuses: Vec<StatusLog>,
+    /// 状態の履歴を読めず、掲載の動きに入れられなかった求人の数。
+    unreadable: usize,
+}
 #[derive(Default)]
 struct Stats {
     candidates: usize,
@@ -268,8 +357,8 @@ async fn histories(
     start: DateTime<Utc>,
     cutoff: DateTime<Utc>,
     stats: &mut Stats,
-) -> Result<BTreeMap<String, BTreeMap<&'static str, DateTime<Utc>>>, ReadError> {
-    let mut changed = BTreeMap::new();
+) -> Result<Found, ReadError> {
+    let mut found = Found::default();
     // Background の要求だけを最大 HISTORY_PARALLEL 本。本文・履歴を全件分メモリに積まない。
     for group in ids.chunks(HISTORY_BATCH * HISTORY_PARALLEL) {
         let mut tasks = tokio::task::JoinSet::new();
@@ -281,18 +370,20 @@ async fn histories(
         while let Some(result) = tasks.join_next().await {
             let rows = result.map_err(|_| fail("recent_changes_worker_failed"))??;
             stats.history_calls += 1;
-            changed.extend(rows);
+            found.fields.extend(rows.fields);
+            found.statuses.extend(rows.statuses);
+            found.unreadable += rows.unreadable;
         }
     }
-    Ok(changed)
+    Ok(found)
 }
 async fn history_batch(
     service: &JobReadService,
     chunk: &[String],
     start: DateTime<Utc>,
     cutoff: DateTime<Utc>,
-) -> Result<BTreeMap<String, BTreeMap<&'static str, DateTime<Utc>>>, ReadError> {
-    let mut changed = BTreeMap::new();
+) -> Result<Found, ReadError> {
+    let mut found = Found::default();
     let data = service
         .request(
             "/crm/v3/objects/0-420/batch/read",
@@ -315,12 +406,22 @@ async fn history_batch(
         return Err(fail("recent_changes_incomplete_history"));
     }
     for row in rows {
+        let id = row["id"].as_str().unwrap();
         let fields = detect(row, start, cutoff);
         if !fields.is_empty() {
-            changed.insert(row["id"].as_str().unwrap().to_owned(), fields);
+            found.fields.insert(id.to_owned(), fields);
+        }
+        match status_steps(row, start, cutoff) {
+            Ok(Some((before, steps))) => found.statuses.push(StatusLog {
+                id: id.to_owned(),
+                before,
+                steps,
+            }),
+            Ok(None) => {}
+            Err(()) => found.unreadable += 1,
         }
     }
-    Ok(changed)
+    Ok(found)
 }
 
 async fn fetch(service: &JobReadService, today: NaiveDate) -> Result<Report, ReadError> {
@@ -344,9 +445,12 @@ async fn fetch(service: &JobReadService, today: NaiveDate) -> Result<Report, Rea
         candidates = stats.candidates,
         search_calls = stats.search_calls,
         history_calls = stats.history_calls,
+        status_unreadable = changed.unreadable,
         "job-copy recent changes reads"
     );
-    resolve(service, &changed).await
+    let mut report = resolve(service, &changed.fields).await?;
+    report.statuses = Some(changed.statuses);
+    Ok(report)
 }
 
 async fn resolve(
@@ -455,6 +559,7 @@ fn aggregate(
     Report {
         count: result.len(),
         listings: result,
+        statuses: None,
     }
 }
 
@@ -468,7 +573,21 @@ pub(super) async fn read(
     query.validate()?;
     let service = listings::service(&access)?;
     let today = (Utc::now() + chrono::Duration::hours(9)).date_naive();
-    let mut data = answer(service, today).await;
+    // 掲載の動き（moves）はテスターだけ。ほかの人の応答と読み直しの条件は変えない。
+    let tester = crate::auth::consulting_testers::require(&session, &state)
+        .await
+        .is_ok();
+    let mut data = answer(service, today, tester).await;
+    let logs = if tester {
+        let cache = service.recent_changes.state.lock().await;
+        cache
+            .snapshot
+            .as_ref()
+            .and_then(|(_, _, report)| report.statuses.clone())
+            .zip(cache.built_at)
+    } else {
+        None
+    };
     if query.owner.is_some() || query.owner_field.is_some() {
         let view = owner_todo::view(service).await;
         if let Some(snapshot) = view.snapshot {
@@ -492,22 +611,29 @@ pub(super) async fn read(
                 Some((&snapshot, &query, &email)),
             )
             .await;
+            if tester {
+                listings::attach_moves(service, &mut data, logs, Some((&snapshot, &query, &email)))
+                    .await;
+            }
         } else {
             data = json!({"status":if view.failed {"failed"} else {"preparing"}});
         }
     } else {
         listings::enrich_recent_changes(service, &mut data, today, None).await;
+        if tester {
+            listings::attach_moves(service, &mut data, logs, None).await;
+        }
     }
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(data)))
 }
 
-async fn answer(service: &JobReadService, today: NaiveDate) -> Value {
+/// `need_statuses`: 状態の動きを持たない古い保存なら、期限内でも作り直す（掲載の動きを見る人の要求だけ）。
+async fn answer(service: &JobReadService, today: NaiveDate, need_statuses: bool) -> Value {
     report_snapshot::ensure_restored(service).await;
     let mut cache = service.recent_changes.state.lock().await;
-    let fresh = cache
-        .snapshot
-        .as_ref()
-        .is_some_and(|(day, at, _)| *day == today && at.elapsed() < TTL);
+    let fresh = cache.snapshot.as_ref().is_some_and(|(day, at, report)| {
+        *day == today && at.elapsed() < TTL && (!need_statuses || report.statuses.is_some())
+    });
     if !fresh && !cache.refreshing && !cache.failed_at.is_some_and(|at| at.elapsed() < RETRY) {
         cache.refreshing = true;
         let mut service = service.clone();
@@ -547,7 +673,7 @@ async fn answer(service: &JobReadService, today: NaiveDate) -> Value {
         });
     }
     if let Some((_, _, report)) = &cache.snapshot {
-        json!({"status":"ready", "report":report, "refresh_failed":cache.failed_at.is_some(),
+        json!({"status":"ready", "report":{"count":report.count,"listings":report.listings}, "refresh_failed":cache.failed_at.is_some(),
             "built_at":cache.built_at, "stale":!fresh, "refreshing":cache.refreshing})
     } else {
         json!({"status":if cache.failed_at.is_some() {"failed"} else {"preparing"}})
