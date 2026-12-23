@@ -32,12 +32,30 @@ async fn main() {
             eprintln!("--backup-day には --out 控え.sql が要ります");
             std::process::exit(2)
         };
+        if std::path::Path::new(&path).exists() {
+            eprintln!(
+                "{path} は既にあります。前の控えを残すため書きません。別の名前を指定してください"
+            );
+            std::process::exit(2)
+        }
         match run::backup_sql(&cfg.turso_url, &cfg.turso_token, &day).await {
             Ok((n, sql)) => {
-                std::fs::write(&path, sql).unwrap_or_else(|e| {
-                    eprintln!("{path} に書けません: {e}");
+                // 前の控えを黙って上書きしない
+                use std::io::Write;
+                let written = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .and_then(|mut f| f.write_all(sql.as_bytes()));
+                if let Err(e) = written {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        eprintln!("{path} は既にあります。前の控えを残すため書きません。別の名前を指定してください");
+                    } else {
+                        eprintln!("{path} に書けません: {e}");
+                    }
+                    println!("[result] status=failed error=控えを書けません");
                     std::process::exit(1)
-                });
+                }
                 println!("[result] status=ok backup_day={day} rows={n} out={path}");
             }
             Err(e) => {

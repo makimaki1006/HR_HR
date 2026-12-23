@@ -19,6 +19,8 @@ export interface FreshMeta {
   /** 応募・面接・採用の日ごとの記録（consulting_snapshot の add_meta）。記録の周回が動いていなければ無い */
   ledger?: {
     stalled: boolean;
+    /** 今日は 3 回失敗して、自動ではもう試さない */
+    gave_up?: boolean;
     /** 確かめられない理由（設定が足りない・台帳を読めない）。確かめられれば null */
     unknown?: string | null;
     /** 最後に記録できた時刻（JST、YYYY-MM-DD HH:MM） */

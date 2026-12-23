@@ -10,7 +10,8 @@
 //! - 前回うまくいった時刻は台帳の `_meta` にある。その日のうちに済んでいれば (Actions の未明の実行を含む) 流さない。
 //! - HubSpot が 0 件・稼働中の取引が大きく減った数・ふだんより多い行を返したら、書かずに失敗にする。
 //! - 書く設定のときに、6:00 を過ぎてもその日の分が済んでいなければ、コンサルKPI の画面に知らせる。
-//!   設定が足りない・台帳を読めないときは「確かめられない」と出す。
+//!   その日に 3 回失敗して自動で試すのをやめたときも知らせる。
+//!   設定が足りない・台帳を 3 回続けて読めないときは「確かめられない」と出す (1 回の失敗では出さない)。
 //! - 単一インスタンス前提。
 
 pub mod ledger;
@@ -75,6 +76,10 @@ const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
 const MAX_ATTEMPTS: u32 = 3;
 /// 前回の時刻を読み直す間隔 (画面の知らせのため)
 const REFRESH_LAST_RUN: Duration = Duration::from_secs(60 * 60);
+/// 台帳を読めなかったときに読み直すまでの間隔
+const REFRESH_AFTER_FAILURE: Duration = Duration::from_secs(5 * 60);
+/// 続けてこの回数読めなかったら、画面に「確かめられない」と出す (1 回の失敗では出さない)
+const READ_FAILURES_TO_SHOW: u32 = 3;
 /// 定時の便で 1 回に書く行の上限。ふだんは 0〜150 行。超えたら取り違えを疑って書かない
 pub const DAILY_MAX_ROWS: usize = 500;
 
@@ -121,6 +126,8 @@ struct Status {
     unknown: Option<String>,
     /// 最後の失敗 (時刻, 短い理由)
     failure: Option<(DateTime<Utc>, String)>,
+    /// この日は 3 回失敗したので、自動ではもう試さない
+    gave_up_on: Option<NaiveDate>,
 }
 
 static STATUS: Mutex<Status> = Mutex::new(Status {
@@ -130,6 +137,7 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     last_run: None,
     unknown: None,
     failure: None,
+    gave_up_on: None,
 });
 
 fn status() -> std::sync::MutexGuard<'static, Status> {
@@ -146,7 +154,12 @@ pub fn add_meta(meta: &mut serde_json::Map<String, Value>) {
     }
     let fmt = |t: DateTime<Utc>| t.with_timezone(&jst()).format("%Y-%m-%d %H:%M").to_string();
     let unknown = st.unknown.clone();
-    let stopped = unknown.is_none() && st.live && st.known && stalled(Utc::now(), st.last_run);
+    let now = Utc::now();
+    let stopped = unknown.is_none() && st.live && st.known && stalled(now, st.last_run);
+    let today = now.with_timezone(&jst()).date_naive();
+    // その日に 3 回失敗して、まだ済んでいない
+    let gave_up =
+        st.live && st.gave_up_on == Some(today) && !(st.known && done_on(today, st.last_run));
     // 前回うまくいった後の失敗だけを出す
     let failure = st
         .failure
@@ -158,6 +171,7 @@ pub fn add_meta(meta: &mut serde_json::Map<String, Value>) {
         "ledger".into(),
         json!({
             "stalled": stopped,
+            "gave_up": gave_up,
             "unknown": unknown,
             "last_run": st.last_run.map(fmt),
             "failure": failure,
@@ -213,8 +227,10 @@ pub fn spawn_worker() {
 
 #[derive(Default)]
 struct Worker {
-    /// 前回の時刻を読んだ時刻
-    refreshed: Option<Instant>,
+    /// 次に前回の時刻を読む時刻
+    next_refresh: Option<Instant>,
+    /// 台帳を続けて読めなかった回数
+    read_failures: u32,
     /// この起動で済ませた日 (dry でも同じ日に何度も流さない)
     done_day: Option<NaiveDate>,
     /// その日の失敗の回数と、最後に試した時刻
@@ -229,22 +245,23 @@ impl Worker {
                 st.known = true;
                 st.last_run = t;
                 st.unknown = None;
-                self.refreshed = Some(Instant::now());
+                self.read_failures = 0;
+                self.next_refresh = Some(Instant::now() + REFRESH_LAST_RUN);
             }
             Err(e) => {
-                tracing::warn!(error = %e, "consulting snapshot: 台帳の前回の時刻を読めません");
-                status().unknown = Some("台帳を読めません".into());
-                // 1 時間待たずに次の周回で読み直さないよう、時刻だけ進める
-                self.refreshed = Some(Instant::now());
+                self.read_failures += 1;
+                tracing::warn!(error = %e, failures = self.read_failures, "consulting snapshot: 台帳の前回の時刻を読めません");
+                // 1 回の失敗では画面に出さず、5 分後に読み直す。前に読めた時刻はそのまま使う
+                if self.read_failures >= READ_FAILURES_TO_SHOW {
+                    status().unknown = Some("台帳を読めません".into());
+                }
+                self.next_refresh = Some(Instant::now() + REFRESH_AFTER_FAILURE);
             }
         }
     }
 
     async fn tick(&mut self, cfg: &Config, hubspot: &crate::hubspot::HubSpotClient) {
-        if self
-            .refreshed
-            .is_none_or(|t| t.elapsed() >= REFRESH_LAST_RUN)
-        {
+        if self.next_refresh.is_none_or(|t| Instant::now() >= t) {
             self.refresh(cfg).await;
         }
         let now = now_jst();
@@ -300,15 +317,23 @@ impl Worker {
                 }
                 self.done_day = Some(today);
                 self.failed = None;
+                // 流した中で台帳を読めたので、「確かめられない」は消す
+                self.read_failures = 0;
+                let mut st = status();
+                st.unknown = None;
                 if o.written {
-                    let mut st = status();
                     st.last_run = Some(Utc::now());
                     st.known = true;
                 }
             }
             Err(e) => {
                 tracing::warn!(attempt, error = %e, "consulting snapshot: 失敗");
-                status().failure = Some((Utc::now(), e.label()));
+                let mut st = status();
+                st.failure = Some((Utc::now(), e.label()));
+                if attempt >= MAX_ATTEMPTS {
+                    tracing::warn!("consulting snapshot: 今日は 3 回失敗したので、自動ではもう試しません (再起動するともう一度試します)");
+                    st.gave_up_on = Some(today);
+                }
                 self.failed = Some((today, attempt, Instant::now()));
             }
         }

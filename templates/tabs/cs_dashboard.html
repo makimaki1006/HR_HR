@@ -8349,10 +8349,13 @@ function autoRefreshText(meta, age) {
 function ledgerStopText(meta) {
   const l = meta && meta.ledger;
   if (l && l.unknown) return "応募・面接・採用の日ごとの記録が進んでいるかを確かめられません（" + l.unknown + "）。";
-  if (!l || !l.stalled) return "";
+  if (!l || (!l.stalled && !l.gave_up)) return "";
   const last = l.last_run ? "最後に記録できたのは " + l.last_run : "まだ記録できた日がありません";
   const failure = l.failure ? "前回の失敗: " + l.failure.reason + "（" + l.failure.at + "）。" : "";
-  return "応募・面接・採用の日ごとの記録が止まっています（" + last + "）。止まっていた日の値は後から取り直せません。" + failure;
+  const head = l.gave_up
+    ? "今日の応募・面接・採用の日ごとの記録は 3 回続けて失敗したため、自動ではもう試しません（" + last + "）。アプリを再起動すると、もう一度試します。"
+    : "応募・面接・採用の日ごとの記録が止まっています（" + last + "）。";
+  return head + "止まっていた日の値は、その日の日付では残りません。" + failure;
 }
 function ledgerStopHtml(meta) {
   const t = ledgerStopText(meta);
