@@ -3,9 +3,14 @@
 // (旧新比較の Playwright と、外部の自動操作が同じセレクタで動くように)。
 import { type ChangeEvent, type ReactNode, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import type { NormalizeRequest } from '../../generated/NormalizeRequest';
+import { ConsultingTesterContext, useConsultingTester } from '../../shell/consultingTester';
+import { apiGet, AuthRequiredError } from '../../api/client';
+import { redirectToLogin } from '../../shell/navigation';
+import type { NavResponse } from '../../shell/types';
 import { postJobgen, type PostFn } from './api';
 import './jobgen.css';
-import { AutoDraftPanel, type AutoResult, type AutoRun } from './AutoDraftPanel';
+import { AutoDraftPanel, type AutoResult } from './AutoDraftPanel';
+import { type AutoRun, readDraftQuery } from './autoRuns';
 import { DraftSavePanel } from './DraftSavePanel';
 import { createPipelineController, type PipelineController } from './pipeline';
 import { FailBody, StaleBar } from './parts';
@@ -433,6 +438,11 @@ export function JobgenView({
   ctl: PipelineController;
   onOpenAuto?: (run: AutoRun, result: AutoResult) => void;
 }) {
+  // 案件管理の案件から開いたときの ?deal= と ?run=。
+  const [query] = useState(() => readDraftQuery(typeof window === 'undefined' ? '' : window.location.search));
+  // テスターでない人には、案件つきの URL でも案件なしの画面と同じものを見せる (サーバーでも断る)。
+  const tester = useConsultingTester();
+  const draft = query.dealId && !tester ? { dealId: '', runId: '' } : query;
   const [elapsed, setElapsed] = useState(0);
   const busy = s.running || s.normalizing;
   useEffect(() => {
@@ -488,9 +498,19 @@ export function JobgenView({
           </div>
         </header>
 
-        {onOpenAuto ? <AutoDraftPanel onOpen={onOpenAuto} /> : null}
-        <InputPanel s={s} ctl={ctl} />
-        <StepsPanel s={s} ctl={ctl} />
+        {onOpenAuto ? <AutoDraftPanel key={draft.dealId} onOpen={onOpenAuto} dealId={draft.dealId} runId={draft.runId} /> : null}
+        {draft.dealId ? (
+          <details className="jg-manual">
+            <summary>この画面で工程を進めて作る（作ったものは案件に残りません）</summary>
+            <InputPanel s={s} ctl={ctl} />
+            <StepsPanel s={s} ctl={ctl} />
+          </details>
+        ) : (
+          <>
+            <InputPanel s={s} ctl={ctl} />
+            <StepsPanel s={s} ctl={ctl} />
+          </>
+        )}
 
         <div id="status" role="status" aria-live="polite">
           {msg ? <div className={msg.kind === 'err' ? 'err' : 'loading'}>{msg.text}</div> : null}
@@ -559,10 +579,45 @@ export function JobgenView({
           {s.ab ? <AbSection ab={s.ab} confirmed={s.confirmed.ab} onConfirm={onConfirm} /> : null}
         </ResultSection>
 
-        {s.hrhacker && <DraftSavePanel key={JSON.stringify([s.sourceText, s.sourceKind, s.hrhacker.row])} s={s} />}
+        {s.hrhacker && <DraftSavePanel key={JSON.stringify([s.sourceText, s.sourceKind, s.hrhacker.row, s.dealId])} s={s} dealId={s.dealId || draft.dealId} />}
         <p className="foot">
           作成した文章と出力内容を元の資料と照らし合わせ、確認してから掲載してください。
         </p>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * この画面は AppShell の外にあるので、案件つきで開いたときだけ、テスターかどうかをここで読む。
+ * 分かるまで・読めなかったときは何も始めさせない (案件に結び付かない実行を作らないため)。
+ */
+function WithConsultingTester({ children }: { children: ReactNode }) {
+  const [tester, setTester] = useState<boolean | 'checking' | 'failed'>('checking');
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    void apiGet<Partial<NavResponse>>('/api/nav', { signal: controller.signal }).then((r) => {
+      if (controller.signal.aborted) return;
+      if (!r.ok && r.error instanceof AuthRequiredError) redirectToLogin();
+      setTester(r.ok ? (r.data.consulting_tester ?? 'failed') : 'failed');
+    });
+    return () => { controller.abort(); };
+  }, [attempt]);
+  if (typeof tester === 'boolean')
+    return <ConsultingTesterContext.Provider value={tester}>{children}</ConsultingTesterContext.Provider>;
+  return (
+    <div className="jobgen">
+      <div className="wrap">
+        <header><h1>求人票作成</h1></header>
+        <div className="panel">
+          {tester === 'checking' ? <p role="status">確かめています</p> : (
+            <>
+              <p role="alert">案件につないで始められるか確かめられませんでした</p>
+              <button type="button" className="btn" onClick={() => { setTester('checking'); setAttempt((n) => n + 1); }}>もう一度読み込む</button>
+            </>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -585,6 +640,7 @@ export function JobgenScreen({ post = postJobgen }: { post?: PostFn }) {
         sourceText: result.source_text,
         rawSourceText: result.source_text,
         titleHint: run.title,
+        dealId: run.deal_id ?? '',
         jobTitle: run.title,
         jobs: [],
         facts: result.facts as Facts,
@@ -597,5 +653,7 @@ export function JobgenScreen({ post = postJobgen }: { post?: PostFn }) {
       };
     });
   };
-  return <JobgenView s={s} ctl={ctl} onOpenAuto={onOpenAuto} />;
+  const [fromDeal] = useState(() => typeof window !== 'undefined' && readDraftQuery(window.location.search).dealId !== '');
+  const view = <JobgenView s={s} ctl={ctl} onOpenAuto={onOpenAuto} />;
+  return fromDeal ? <WithConsultingTester>{view}</WithConsultingTester> : view;
 }
