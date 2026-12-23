@@ -1,7 +1,7 @@
 //! 給与の Apple-to-Apple 比較のための内訳分解(P1-1)。
 //!
-//! 求人票の「月給254,200円〜326,000円」は、実際には「基本給221,200円＋残業代を含んだ想定月収」
-//! であることがある。この状態で中点290,100円を競合分布に置くと過大訴求になるため、
+//! 求人票の「月給252,600円〜318,000円」は、実際には「基本給219,400円＋残業代を含んだ想定月収」
+//! であることがある。この状態で中点285,300円を競合分布に置くと過大訴求になるため、
 //! **表示月給(下限/上限/中点) / 基本給 / 固定残業制度の有無 / 表示に残業代を含むか** を
 //! 分けて持てるようにする。
 //!
@@ -15,7 +15,7 @@
 //! - `overtime_pay_included_in_display`: 表示月給(またはその例)が
 //!   **実残業代を含んだ金額**として提示されているか。固定残業制度が無くても真になる。
 //!
-//! 実例(実データの型): 「月給254,200円〜326,000円」「221,200＋残業代を含んだ金額」「固定残業なし」
+//! 実例(実データの型): 「月給252,600円〜318,000円」「219,400＋残業代を含んだ金額」「固定残業なし」
 //! → `fixed_overtime = Some(false)` かつ `overtime_pay_included_in_display = true`。
 //! これは「固定残業代を含む月給」ではなく「基本給＋実残業代を含んだ想定月収レンジ」である。
 //!
@@ -28,8 +28,8 @@
 //! # 検出パターン(実データ準拠)
 //!
 //! - 基本給:
-//!   - 「基本給221,200円」「基本給：221,200円」— キーワードの直後14文字以内の金額
-//!   - 「221,200円＋残業代」— `＋残業` の直前で終わる金額(実データの型。基本給の語が無い)
+//!   - 「基本給219,400円」「基本給：219,400円」— キーワードの直後14文字以内の金額
+//!   - 「219,400円＋残業代」— `＋残業` の直前で終わる金額(実データの型。基本給の語が無い)
 //! - 固定残業制度: 「固定残業」「みなし残業」「定額残業」の出現。ただし直後20文字以内に
 //!   「なし」「ありません」「無し」があれば**否定を最優先**して `Some(false)`。
 //! - 表示に残業代を含む: 「残業代を含んだ金額」「残業代を含む」「残業代込」「残業手当を含」
@@ -50,7 +50,7 @@
 //!
 //! - 時給・日給・年俸表記の月額換算は行わない(`display_monthly_*_yen` は None)。
 //!   単位換算は `crate::handlers::survey::salary_parser` の担当。
-//! - 「基本給」が金額より後ろに来る表記(「221,200円(基本給)」)は未対応。
+//! - 「基本給」が金額より後ろに来る表記(「219,400円(基本給)」)は未対応。
 //! - **基本給と表示月給の差額の内訳は一切判定しない**。差が残業代なのか、諸手当
 //!   (住宅手当・職務手当・皆勤手当等)なのか、その混合なのかは原文からは決まらない。
 //!   差を「残業代」と呼ぶ出力を作ってはならない。
@@ -382,7 +382,7 @@ fn detect_base_by_keyword(source: &Norm, amounts: &[Amount]) -> Option<BaseHit> 
     None
 }
 
-/// 「221,200円＋残業代を含んだ金額」のように、`＋残業` の直前で終わる金額。
+/// 「219,400円＋残業代を含んだ金額」のように、`＋残業` の直前で終わる金額。
 fn detect_base_before_overtime(source: &Norm, amounts: &[Amount]) -> Option<BaseHit> {
     let pattern: Vec<char> = "残業".chars().collect();
     let mut from = 0;
@@ -400,7 +400,7 @@ fn detect_base_before_overtime(source: &Norm, amounts: &[Amount]) -> Option<Base
         while cursor > 0 && source.chars[cursor - 1].is_whitespace() {
             cursor -= 1;
         }
-        // 実データ「※221,200＋残業代を含んだ金額」は円が省略される (2026-08-08 実データで確認)。
+        // 実データ「※219,400＋残業代を含んだ金額」は円が省略される (2026-08-08 実データで確認)。
         // このパターンに限り単位なしの金額も許可する (妥当レンジのフィルタが誤検出を防ぐ)。
         let hit = amounts
             .iter()
@@ -837,7 +837,7 @@ mod tests {
     #[test]
     fn overtime_hours_prefers_range_over_single_example() {
         let b = analyze(
-            "月給254,200円〜326,000円",
+            "月給252,600円〜318,000円",
             "給与例: 1年目 月22日勤務／残業30時間。勤務時間: 07:00~15:45※残業あり（月30～40h）",
         );
         assert_eq!(b.overtime_hours_range, Some((30, 40)), "{:?}", b.notes);
@@ -847,7 +847,7 @@ mod tests {
     #[test]
     fn overtime_hours_with_h_unit_and_fullwidth_tilde() {
         let b = analyze(
-            "月給254,200円〜326,000円",
+            "月給252,600円〜318,000円",
             "07:00~15:45《日勤》※実働7時間30分＋休憩75分※残業あり（月30～40h）",
         );
         assert_eq!(b.overtime_hours_range, Some((30, 40)), "{:?}", b.notes);
@@ -855,19 +855,19 @@ mod tests {
 
     use super::*;
 
-    /// 実例(実データの型)フル: 表示は範囲、本文に「221,200＋残業代を含んだ金額」「固定残業なし」
+    /// 実例(実データの型)フル: 表示は範囲、本文に「219,400＋残業代を含んだ金額」「固定残業なし」
     /// 「残業 月30〜40時間」。**固定残業は無い**が表示には実残業代が含まれる、という組み合わせ。
     #[test]
-    fn senko_full_example_has_no_fixed_overtime_but_includes_overtime_pay() {
+    fn full_example_has_no_fixed_overtime_but_includes_overtime_pay() {
         let result = analyze(
-            "月給254,200円〜326,000円",
-            "※221,200＋残業代を含んだ金額 ※固定残業なし ※残業 月30〜40時間",
+            "月給252,600円〜318,000円",
+            "※219,400＋残業代を含んだ金額 ※固定残業なし ※残業 月30〜40時間",
         );
 
-        assert_eq!(result.base_monthly_yen, Some(221_200), "{:?}", result.notes);
-        assert_eq!(result.display_monthly_min_yen, Some(254_200));
-        assert_eq!(result.display_monthly_max_yen, Some(326_000));
-        assert_eq!(result.display_monthly_midpoint_yen, Some(290_100));
+        assert_eq!(result.base_monthly_yen, Some(219_400), "{:?}", result.notes);
+        assert_eq!(result.display_monthly_min_yen, Some(252_600));
+        assert_eq!(result.display_monthly_max_yen, Some(318_000));
+        assert_eq!(result.display_monthly_midpoint_yen, Some(285_300));
         assert_eq!(
             result.fixed_overtime,
             Some(false),
@@ -879,23 +879,23 @@ mod tests {
         assert!(result.decomposed);
 
         let notes = result.notes.join("\n");
-        assert!(notes.contains("221,200"), "notes={notes}");
+        assert!(notes.contains("219,400"), "notes={notes}");
         assert!(notes.contains("残業代を含んだ金額"), "notes={notes}");
         assert!(notes.contains("固定残業なし"), "notes={notes}");
         assert!(notes.contains("30〜40時間"), "notes={notes}");
     }
 
-    /// 逆証明(実データの型): 基本給と表示月給の差(290,100-221,200=68,900)を
+    /// 逆証明(実データの型): 基本給と表示月給の差(285,300-219,400=65,900)を
     /// 「残業代」「差額」と断定する文言を notes に出してはならない。
     #[test]
     fn notes_never_attribute_the_gap_to_overtime_pay() {
         let result = analyze(
-            "月給254,200円〜326,000円",
-            "※221,200＋残業代を含んだ金額 ※固定残業なし ※残業 月30〜40時間",
+            "月給252,600円〜318,000円",
+            "※219,400＋残業代を含んだ金額 ※固定残業なし ※残業 月30〜40時間",
         );
         let notes = result.notes.join("\n");
 
-        for forbidden in ["68,900", "68900", "差額", "＝残業代", "=残業代"] {
+        for forbidden in ["65,900", "65900", "差額", "＝残業代", "=残業代"] {
             assert!(
                 !notes.contains(forbidden),
                 "notes に「{forbidden}」が含まれてはならない: {notes}"
@@ -1004,20 +1004,20 @@ mod tests {
     /// 全角数字・全角カンマ・全角プラス・全角スペースの混在。
     #[test]
     fn handles_fullwidth_digits_and_punctuation() {
-        let salary = "月給２５４，２００円〜３２６，０００円";
-        let body = "基本給２２１，２００円＋残業代を含んだ金額です。残業　月３０〜４０時間";
+        let salary = "月給２５２，６００円〜３１８，０００円";
+        let body = "基本給２１９，４００円＋残業代を含んだ金額です。残業　月３０〜４０時間";
         let result = analyze(salary, body);
 
-        assert_eq!(result.display_monthly_min_yen, Some(254_200));
-        assert_eq!(result.display_monthly_max_yen, Some(326_000));
-        assert_eq!(result.display_monthly_midpoint_yen, Some(290_100));
-        assert_eq!(result.base_monthly_yen, Some(221_200));
+        assert_eq!(result.display_monthly_min_yen, Some(252_600));
+        assert_eq!(result.display_monthly_max_yen, Some(318_000));
+        assert_eq!(result.display_monthly_midpoint_yen, Some(285_300));
+        assert_eq!(result.base_monthly_yen, Some(219_400));
         assert!(result.overtime_pay_included_in_display);
         assert_eq!(result.overtime_hours_range, Some((30, 40)));
         assert!(result.decomposed);
         // 引用は原文のまま(全角)であること
         assert!(
-            result.notes.iter().any(|n| n.contains("２２１，２００円")),
+            result.notes.iter().any(|n| n.contains("２１９，４００円")),
             "notes={:?}",
             result.notes
         );
@@ -1026,7 +1026,7 @@ mod tests {
     /// 逆証明: 本文の無関係な数字を基本給・残業時間と誤認しない。
     #[test]
     fn does_not_mistake_unrelated_numbers_for_breakdown() {
-        let salary = "月給254,200円〜326,000円";
+        let salary = "月給252,600円〜318,000円";
         let body = "創業19年、従業員19名の安定企業です。交通費上限15,000円。\
                     実働8時間、休憩60分。残業ほぼなし。年間休日120日。";
         let result = analyze(salary, body);
@@ -1041,7 +1041,7 @@ mod tests {
         // 「残業ほぼなし」は固定残業制度の記載ではないので None のまま
         assert_eq!(result.fixed_overtime, None, "notes={:?}", result.notes);
         assert!(!result.decomposed);
-        assert_eq!(result.display_monthly_midpoint_yen, Some(290_100));
+        assert_eq!(result.display_monthly_midpoint_yen, Some(285_300));
     }
 
     /// 逆証明: 所定労働時間は残業時間として拾わない。
@@ -1116,7 +1116,7 @@ mod tests {
         assert_eq!(fmt_yen(0), "0");
         assert_eq!(fmt_yen(999), "999");
         assert_eq!(fmt_yen(1_000), "1,000");
-        assert_eq!(fmt_yen(221_200), "221,200");
+        assert_eq!(fmt_yen(219_400), "219,400");
         assert_eq!(fmt_yen(-1_234_567), "-1,234,567");
     }
 }

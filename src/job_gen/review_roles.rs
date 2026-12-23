@@ -303,7 +303,7 @@ mod tests {
 
     /// 架空のクチコミ (実データで見た投稿の型をまねた例)。
     const SAMPLE_WAIT_7H: &str =
-        "今日は過去最長の5時間待機でした\n遅れるなら一言ほしいのに何も言われない。";
+        "今日は過去最長に待たされました。5時間待機\n遅れるなら一言ほしいのに何も言われない。";
     const SAMPLE_WAIT_EGUI: &str = "待機時間が長すぎます。\n\nなんとかしてほしい。";
     const SAMPLE_LOADING: &str =
         "積み込みに来ました。\n\n受付で立って待っていましたが、誰も声をかけてくれませんでした。";
@@ -519,7 +519,7 @@ mod tests {
     /// 検索評判リスクとしては有効なので、呼び出し側は Unknown を捨てないこと。
     #[test]
     fn known_limitation_reputation_only_review_is_unknown() {
-        let r = classify_speaker("違法改造トラックが出入りしていることを許容している事業所");
+        let r = classify_speaker("整備の行き届かない車が出入りしても注意しない事業所");
         assert_eq!(r.role, SpeakerRole::Unknown);
     }
 

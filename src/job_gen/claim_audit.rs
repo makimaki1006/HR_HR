@@ -282,7 +282,7 @@ mod tests {
     #[test]
     fn unsupported_claims_become_issues() {
         let result = audit(vec![
-            claim("月給25万4200円", "数値", "supported", "月給254,200円"),
+            claim("月給25万2600円", "数値", "supported", "月給252,600円"),
             claim("確実な収入アップ", "定性", "unsupported", ""),
             claim("賞与年2回", "数値", "supported", "賞与年2回"),
             claim(
@@ -309,12 +309,12 @@ mod tests {
     #[test]
     fn all_supported_yields_no_issue() {
         let result = audit(vec![
-            claim("月給25万4200円", "数値", "supported", "月給254,200円"),
+            claim("月給25万2600円", "数値", "supported", "月給252,600円"),
             claim(
                 "時給換算1590円",
                 "数値",
                 "derivable",
-                "月給254,200円 月160時間",
+                "月給252,600円 月160時間",
             ),
             claim("運転には免許が必要", "その他", "common_sense", ""),
             claim(
