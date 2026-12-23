@@ -3,7 +3,7 @@
 //! # なぜ必要か
 //!
 //! [`super::validate`] や [`super::claim_audit`] は「書かれた内容が事実と矛盾しないか」を見る。
-//! しかし実データ (センコー) でペルソナ別6案を横断したところ、**矛盾は無いのに
+//! しかし実データでペルソナ別6案を横断したところ、**矛盾は無いのに
 //! 「最初の1年は契約社員からスタート」が4案で丸ごと欠落**していた。矛盾検知では
 //! 「書かなかったこと」は捕まらない。本モジュールはその逆側、つまり
 //! **応募判断に重大な条件 (Material Facts) が原稿に載っているか**の網羅チェックを担う。
@@ -366,9 +366,9 @@ fn nth_char_forward(text: &str, from: usize, ceil: usize, n: usize) -> usize {
 mod tests {
     use super::*;
 
-    /// 実データ (センコー) の雇用形態欄。「職業紹介(正社員)」と併記されていても
+    /// 実データの型をまねた雇用形態欄 (架空)。「職業紹介(正社員)」と併記されていても
     /// 初年度が契約社員である事実を拾う。
-    const SENKO_SOURCE: &str = "≪雇用形態≫ 職業紹介（正社員） 試用・研修の詳細情報：最初の1年は契約社員からスタートになります！給与は正社員と変わりません";
+    const FIRST_YEAR_SOURCE: &str = "≪雇用形態≫ 職業紹介（正社員） 試用・研修の詳細情報：最初の1年は契約社員からスタートになります！給与は正社員と変わりません";
 
     /// 全項目を満たす原稿 (網羅合格の基準)。
     const FULL_POSTING: &str =
@@ -378,7 +378,7 @@ mod tests {
 
     fn senko_facts() -> MaterialFacts {
         MaterialFacts {
-            first_year_employment: detect_first_year_employment(SENKO_SOURCE),
+            first_year_employment: detect_first_year_employment(FIRST_YEAR_SOURCE),
             salary_min_yen: Some(254_200),
             base_monthly_yen: Some(180_000),
             overtime_pay_included: true,
@@ -389,15 +389,16 @@ mod tests {
     }
 
     #[test]
-    fn detects_senko_first_year_contract() {
-        let quote = detect_first_year_employment(SENKO_SOURCE).expect("初年度条件を検出すること");
+    fn detects_first_year_contract() {
+        let quote =
+            detect_first_year_employment(FIRST_YEAR_SOURCE).expect("初年度条件を検出すること");
         assert!(
             quote.contains("契約社員からスタート"),
             "引用に初年度条件の文言が入っていない: {quote}"
         );
         // 引用は原文の逐語部分文字列であること (省略記号等を足さない)。
         assert!(
-            SENKO_SOURCE.contains(&quote),
+            FIRST_YEAR_SOURCE.contains(&quote),
             "引用が原文に実在しない: {quote}"
         );
         assert!(quote.chars().count() <= MAX_QUOTE_CHARS);

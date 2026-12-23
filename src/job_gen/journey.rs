@@ -3217,7 +3217,7 @@ pub fn note_topic_candidates(persona_details: &[&Value]) -> Vec<String> {
 pub fn conflict_unconfirmed_texts(fact_conflicts: &[Value]) -> Vec<String> {
     // topic のみを禁止語の抽出元にする。explanation は自由文で「給与・福利厚生欄では〜」の
     // ように矛盾と無関係な語を含み、それを hard 禁止語にすると正当な断定まで
-    // ブロックされる (2026-08-08 センコー実データで「給与」誤ブロックを確認)。
+    // ブロックされる (2026-08-08 実データで「給与」誤ブロックを確認)。
     fact_conflicts
         .iter()
         .filter_map(|conflict| {
@@ -3283,7 +3283,7 @@ pub fn unconfirmed_persona_condition_texts(
 }
 
 /// P0-2 社名隣接ゲート (2026-08-08): 未確認条件語を顧客社名と同一文で結び付けたら差し戻す。
-/// 「転勤なしの求人を探すには」(一般論) は許可し、「センコーの求人：転勤なしの働き方」
+/// 「転勤なしの求人を探すには」(一般論) は許可し、「架空運輸の求人：転勤なしの働き方」
 /// (社名との結合=事実化) を機械的に検出する。SEOゲートが検索クエリ語をタイトルに要求する
 /// こととも両立する (社名を含まない文で使えばよい)。
 pub fn unconfirmed_company_adjacency_issues(
@@ -5778,7 +5778,7 @@ https://example.com/b,投稿者B,2 件,1 年前,,\n";
             "must_have_conditions":["普通免許"],
             "priority_conditions":["日勤"],
             "search_queries":[
-                {"query":"センコー 評判 残業"},
+                {"query":"架空運輸 評判 残業"},
                 {"query":"フォークリフト 求人 転勤なし"}
             ]
         })];
@@ -5791,7 +5791,7 @@ https://example.com/b,投稿者B,2 件,1 年前,,\n";
         assert!(
             !from_queries
                 .iter()
-                .any(|t| t.contains("センコー") || t.contains("評判")),
+                .any(|t| t.contains("架空運輸") || t.contains("評判")),
             "条件形でない語を巻き込んでいる: {from_queries:?}"
         );
         // 生成物が「転勤なし」を断定 → soft ゲートで差し戻し (ソースに実在しない)
@@ -5817,13 +5817,13 @@ https://example.com/b,投稿者B,2 件,1 年前,,\n";
     #[test]
     fn company_adjacency_blocks_unverified_condition_with_company_name() {
         let unconfirmed = vec!["フォークリフト 求人 日曜祝日休み 転勤なし".to_string()];
-        let company = company_name_terms("センコー株式会社 静岡支店 静岡ハウス営業所");
-        assert!(company.contains(&"センコー".to_string()), "{company:?}");
+        let company = company_name_terms("架空運輸株式会社 東支店 東営業所");
+        assert!(company.contains(&"架空運輸".to_string()), "{company:?}");
         // 社名と同一文 → 差し戻し
         let issues = unconfirmed_company_adjacency_issues(
             &unconfirmed,
             &company,
-            "センコーのフォークリフト求人：日曜祝日休みと転勤なしの働き方。",
+            "架空運輸のフォークリフト求人：日曜祝日休みと転勤なしの働き方。",
         );
         assert!(
             issues.iter().any(|issue| issue.contains("転勤")),
@@ -5833,7 +5833,7 @@ https://example.com/b,投稿者B,2 件,1 年前,,\n";
         let ok = unconfirmed_company_adjacency_issues(
             &unconfirmed,
             &company,
-            "フォークリフト求人は日曜祝日休み・転勤なしを選ぼう。菊川市で求人を探すポイントを解説します。",
+            "フォークリフト求人は日曜祝日休み・転勤なしを選ぼう。架空市で求人を探すポイントを解説します。",
         );
         assert!(
             !ok.iter().any(|issue| issue.contains("転勤")),
@@ -6222,7 +6222,7 @@ https://example.com/b,投稿者B,2 件,1 年前,,\n";
     /// P0事実ガード (2026-08-07 レビュー): 未確認事項の断定と根拠なき断定・比較主張の機械差し戻し。
     #[test]
     fn fact_guard_blocks_self_contradiction_and_unsourced_claims() {
-        // 自己矛盾: 取材項目「横乗り研修」をタイトルで断定 (センコー実例の再現)
+        // 自己矛盾: 取材項目「横乗り研修」をタイトルで断定 (実データの例の再現)
         let interview = vec!["横乗り研修の具体的な内容を教えてください。".to_string()];
         let mut issues = Vec::new();
         self_contradiction_issues(
@@ -6515,13 +6515,16 @@ https://example.com/b,投稿者B,2 件,1 年前,,\n";
         let mut split_ok = valid.clone();
         split_ok["primary_keyword"] = json!("川崎 配送 求人");
         // queriesに複合語入りを追加してテスト
-        let queries_c = vec!["菊川 資格取得支援 未経験".to_string()];
+        let queries_c = vec!["架空市 資格取得支援 未経験".to_string()];
         let mut compound = valid.clone();
-        compound["primary_keyword"] = json!("菊川 資格取得支援 未経験");
-        compound["title_options"] =
-            json!(["菊川で未経験から資格取得を支援する配送の仕事", "案2", "案3"]);
-        compound["lead"] = json!("菊川で働きたい未経験の方へ。資格取得を支援する制度を確認できた事実だけで説明します。求人票の記載が根拠です。");
-        compound["sections"][0]["target_query"] = json!("菊川 資格取得支援 未経験");
+        compound["primary_keyword"] = json!("架空市 資格取得支援 未経験");
+        compound["title_options"] = json!([
+            "架空市で未経験から資格取得を支援する配送の仕事",
+            "案2",
+            "案3"
+        ]);
+        compound["lead"] = json!("架空市で働きたい未経験の方へ。資格取得を支援する制度を確認できた事実だけで説明します。求人票の記載が根拠です。");
+        compound["sections"][0]["target_query"] = json!("架空市 資格取得支援 未経験");
         let issues = validate_note_draft(
             &compound,
             &allowed,
