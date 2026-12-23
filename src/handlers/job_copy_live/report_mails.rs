@@ -1,14 +1,14 @@
-//! 応募の報告に当たるメールの読み取りと、応募 1 件ごとの突き合わせ（読み取りだけ）。
+//! 応募の報告に当たるメールの読み取り（読み取りだけ）。突き合わせの決まりは `report_match`。
 //!
 //! HubSpot に残った送信メールを直接読む。初回は 1 日ずつさかのぼって `WINDOW_DAYS` 日分、
 //! 以降は画面が開かれている間だけ `REFRESH` おきに、増えた分だけを `Background` の優先度で読む。
-//! プロセス内にだけ持ち（単一インスタンス前提）、本文と応募者の名前は突き合わせにだけ使って、応答にもログにも出さない。
+//! プロセス内にだけ持つ（単一インスタンス前提）。本文と HubSpot の応募者の氏名は突き合わせにだけ使い、
+//! 応答にもログにも出さない（件名はそのまま返すので、件名に書かれた名前は見える）。
+use super::report_match::{content, Applicant, Content, Kind};
 use super::*;
 use crate::hubspot::{HubSpotClient, HubSpotError};
 use chrono::{DateTime, Duration as Days, FixedOffset, NaiveDate, Utc};
-use regex::Regex;
 use std::collections::HashMap;
-use std::sync::LazyLock;
 use std::time::Instant;
 
 /// 「最後の報告」を探す日数。
@@ -17,115 +17,18 @@ const WINDOW_DAYS: i64 = 30;
 const TEXT_DAYS: i64 = 8;
 const REFRESH: Duration = Duration::from_secs(5 * 60);
 const RETRY: Duration = Duration::from_secs(60);
+/// 最後に読めてからこの時間を過ぎたら、いまの記録とは言わない。
+const STALE_MINUTES: i64 = 15;
 /// 検索への反映の遅れと、取引への関連付けの遅れの分を重ねて読む。
 const OVERLAP_MINUTES: i64 = 30;
-/// 選考が進んでいて、顧客が応募者を知っているステージ。
-const PROGRESSED: [&str; 7] = [
-    "書類選考中",
-    "面接日程調整中",
-    "面接日確定",
-    "面接進行中",
-    "内定",
-    "入社",
-    "面接不採用",
-];
-/// 報告が要るかを担当が決めるステージ。
-const SCREENED: [&str; 3] = ["ペルソナ外", "BPO案件対象外", "連絡不能"];
-
-fn re(pattern: &str) -> Regex {
-    Regex::new(pattern).expect("static pattern")
-}
-/// 返信に付く、前のメールの引用の始まり。
-static QUOTE: LazyLock<Regex> = LazyLock::new(|| {
-    re(
-        r"(?s)\d{4}年\d{1,2}月\d{1,2}日\s*[(（][^)）]*[)）].{0,120}?[:：]\s*(?:>|$)|-{3,}\s*Original|\n\s*From\s*[:：]|\n\s*差出人\s*[:：]|\n\s*>|On .{5,80}wrote:",
-    )
-});
-static HOLIDAY: LazyLock<Regex> = LazyLock::new(|| re("年末年始|休業"));
-static GREETING: LazyLock<Regex> = LazyLock::new(|| re("御礼|お礼|ご挨拶"));
-/// 応募者本人に宛てたメール。
-static TO_APPLICANT: LazyLock<Regex> = LazyLock::new(|| {
-    re(
-        r"ご?応募(?:いただき|頂き|くださり)?[、 　]*(?:誠に)?ありがとう|採用(?:担当)?窓口|面接のご案内|履歴書(?:送付|提出)のお願い",
-    )
-});
-/// 「応募が発生した際は」のような、これからの話。
-static WHEN: LazyLock<Regex> = LazyLock::new(|| {
-    re(
-        r"応募(?:者)?(?:様|さま|の方)?[^。\n]{0,24}?(?:発生(?:いた|致)?し?(?:まし)?た|発生する|あ(?:っ|りまし)た)(?:ら|際|場合|時)",
-    )
-});
-static ARRIVED: LazyLock<Regex> = LazyLock::new(|| {
-    re(
-        r"応募(?:者)?(?:様|さま|の方)?[^。\n]{0,24}?(?:発生(?:いた|致)?し?(?:まし)?た|発生(?:しており|いたしており|があり|がござい|のご|して)|ございました|入りました|入っており|ありまし|頂戴|届きました|来ました|きました)|応募[^。\n]{0,16}?\d+\s*[名件][^。\n]{0,12}?(?:発生|ござい|あり|入)",
-    )
-});
-/// 「応募者より返信がございました」のような、来たのが応募でないもの。
-static ANSWER: LazyLock<Regex> =
-    LazyLock::new(|| re("返信|連絡|回答|返答|質問|希望|辞退|キャンセル|日程"));
-static NEW_ONE: LazyLock<Regex> = LazyLock::new(|| re(r"(?:新た|新規|追加)[^。\n]{0,16}?応募"));
-static SUBJECT: LazyLock<Regex> = LazyLock::new(|| {
-    re(
-        r"応募(?:者)?(?:様)?(?:の)?(?:発生|連絡|のご連絡|のお知らせ|のご報告|のご案内|がありました|がございました)|応募者(?:様)?(?:について|につきまして|に関して|の件|情報|のご?情報)?(?:】|$|\s|_|＿)|(?:先行|選考)スタート",
-    )
-});
-static REPLY: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^\s*(?:re|fw|fwd)\s*[:：]"));
-static ABOUT: LazyLock<Regex> = LazyLock::new(|| re("応募|面接|選考|書類|求職者|候補者|内定"));
-static SHEET: LazyLock<Regex> =
-    LazyLock::new(|| re(r"spreadsheets/(?:u/\d+/)?d/([A-Za-z0-9_-]{20,})"));
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Kind {
-    /// 応募が来たことの知らせ。
-    Report,
-    /// 面接の日程・書類など、応募者についてのほかの連絡。名前が合う応募だけの根拠にする。
-    About,
-}
-fn own_text(text: &str) -> &str {
-    QUOTE.find(text).map_or(text, |m| &text[..m.start()])
-}
-fn arrived(text: &str) -> bool {
-    let text = WHEN.replace_all(text, "");
-    ARRIVED
-        .find_iter(&text)
-        .any(|m| !ANSWER.is_match(m.as_str()))
-        || NEW_ONE.find_iter(&text).any(|m| {
-            let next: String = text[m.end()..].chars().take(10).collect();
-            !next.contains("獲得") && !next.contains('増')
-        })
-}
-/// 返信の引用を除いた本文（`own`）と件名から決める。応募者・休業のお知らせなどは None。
-fn kind(subject: &str, own: &str) -> Option<Kind> {
-    let head: String = own.chars().take(160).collect();
-    let reply = REPLY.is_match(subject);
-    if (HOLIDAY.is_match(subject) && !reply)
-        || TO_APPLICANT.is_match(subject)
-        || TO_APPLICANT.is_match(&head)
-    {
-        return None;
-    }
-    if (arrived(own) && !GREETING.is_match(subject)) || (!reply && SUBJECT.is_match(subject)) {
-        return Some(Kind::Report);
-    }
-    (ABOUT.is_match(subject) || ABOUT.is_match(own)).then_some(Kind::About)
-}
-
 pub(super) struct Mail {
+    pub(super) id: String,
     pub(super) at: DateTime<FixedOffset>,
     pub(super) subject: String,
-    kind: Kind,
+    pub(super) content: Content,
     deals: Vec<String>,
-    sheets: Vec<String>,
     /// 社外の宛先。
     to: Vec<String>,
-    /// 名前を探す文（空白を除いた件名と本文）。古いメールでは空。
-    text: String,
-}
-#[derive(Clone, Default)]
-struct Applicant {
-    created: Option<DateTime<FixedOffset>>,
-    name: String,
-    stage: String,
 }
 #[derive(Default)]
 pub(super) struct Store {
@@ -158,15 +61,12 @@ fn time(value: &str) -> Option<DateTime<FixedOffset>> {
         .ok()
         .map(|t| jst(t.with_timezone(&Utc)))
 }
-fn compact(text: &str) -> String {
-    text.chars().filter(|c| !c.is_whitespace()).collect()
-}
 fn text<'a>(props: &'a Value, key: &str) -> &'a str {
     props[key].as_str().unwrap_or("")
 }
 
 /// 1 通の中身を、突き合わせに要る形だけにする。対象外（社内だけ・送れなかった・応募と関係ない）は None。
-fn mail(props: &Value, internal: &[String]) -> Option<Mail> {
+fn mail(id: &str, props: &Value, internal: &[String]) -> Option<Mail> {
     if !matches!(text(props, "hs_email_status"), "" | "SENT") {
         return None;
     }
@@ -187,36 +87,41 @@ fn mail(props: &Value, internal: &[String]) -> Option<Mail> {
         return None;
     }
     let subject = text(props, "hs_email_subject").trim();
-    let own = own_text(text(props, "hs_email_text"));
     Some(Mail {
+        id: id.to_owned(),
         at: time(text(props, "hs_timestamp"))?,
-        kind: kind(subject, own)?,
+        content: content(subject, text(props, "hs_email_text"))?,
         deals: vec![],
-        sheets: SHEET.captures_iter(own).map(|c| c[1].to_owned()).collect(),
         to,
-        text: compact(&format!("{subject}\n{own}")),
         subject: subject.to_owned(),
     })
 }
 
-type Page = (Vec<(String, Mail)>, HashMap<String, DateTime<FixedOffset>>);
-/// HubSpot に残った時刻が `from` 以降・`to` より前の送信メール。
+#[derive(Default)]
+struct Page {
+    mails: Vec<Mail>,
+    /// 読んだが、対象でなかったメール（送れなかったと分かったものを、手元からも消す）。
+    dropped: Vec<String>,
+    senders: HashMap<String, DateTime<FixedOffset>>,
+}
+/// 送信メールのうち、`property`（HubSpot に残った時刻か、最後に変わった時刻）が `from` 以降・`to` より前のもの。
 async fn read_mails(
     hs: &HubSpotClient,
+    property: &str,
     from: DateTime<FixedOffset>,
     to: DateTime<FixedOffset>,
     internal: &[String],
 ) -> Result<Page, HubSpotError> {
-    let (mut mails, mut senders): Page = Default::default();
+    let mut out = Page::default();
     let mut after: Option<String> = None;
     loop {
         let mut body = json!({
             "filterGroups": [{"filters": [
                 {"propertyName": "hs_email_direction", "operator": "EQ", "value": "EMAIL"},
-                {"propertyName": "hs_createdate", "operator": "GTE", "value": from.timestamp_millis().to_string()},
-                {"propertyName": "hs_createdate", "operator": "LT", "value": to.timestamp_millis().to_string()},
+                {"propertyName": property, "operator": "GTE", "value": from.timestamp_millis().to_string()},
+                {"propertyName": property, "operator": "LT", "value": to.timestamp_millis().to_string()},
             ]}],
-            "sorts": [{"propertyName": "hs_createdate", "direction": "ASCENDING"}],
+            "sorts": [{"propertyName": property, "direction": "ASCENDING"}],
             "properties": ["hs_timestamp", "hs_email_subject", "hs_email_text", "hs_email_to_email",
                 "hs_email_cc_email", "hs_email_status", "hubspot_owner_id"],
             "limit": 200,
@@ -231,11 +136,12 @@ async fn read_mails(
             };
             let owner = text(props, "hubspot_owner_id");
             if let Some(at) = time(text(props, "hs_timestamp")).filter(|_| !owner.is_empty()) {
-                let last = senders.entry(owner.to_owned()).or_insert(at);
+                let last = out.senders.entry(owner.to_owned()).or_insert(at);
                 *last = at.max(*last);
             }
-            if let Some(m) = mail(props, internal) {
-                mails.push((id.to_owned(), m));
+            match mail(id, props, internal) {
+                Some(m) => out.mails.push(m),
+                None => out.dropped.push(id.to_owned()),
             }
         }
         after = page["paging"]["next"]["after"].as_str().map(str::to_owned);
@@ -243,14 +149,14 @@ async fn read_mails(
             break;
         }
     }
-    let ids: Vec<String> = mails.iter().map(|(id, _)| id.clone()).collect();
+    let ids: Vec<String> = out.mails.iter().map(|m| m.id.clone()).collect();
     if !ids.is_empty() {
         let mut deals = hs.batch_association_ids("emails", "deals", &ids).await?;
-        for (id, m) in &mut mails {
-            m.deals = deals.remove(id).unwrap_or_default();
+        for m in &mut out.mails {
+            m.deals = deals.remove(&m.id).unwrap_or_default();
         }
     }
-    Ok((mails, senders))
+    Ok(out)
 }
 async fn read_applicants(
     hs: &HubSpotClient,
@@ -268,7 +174,12 @@ async fn read_applicants(
         .flat_map(|p| p["stages"].as_array().into_iter().flatten())
         .filter_map(|s| Some((s["id"].as_str()?, s["label"].as_str()?)))
         .collect();
-    let props = ["hs_createdate", "ouboshashimei", "hs_pipeline_stage"];
+    let props = [
+        "hs_createdate",
+        "ouboshashimei",
+        "ouboshashimei_kana",
+        "hs_pipeline_stage",
+    ];
     Ok(hs
         .batch_read("0-421", ids, &props)
         .await?
@@ -278,6 +189,7 @@ async fn read_applicants(
             let applicant = Applicant {
                 created: time(get("hs_createdate")),
                 name: get("ouboshashimei").trim().to_owned(),
+                kana: get("ouboshashimei_kana").trim().to_owned(),
                 stage: stages
                     .get(get("hs_pipeline_stage"))
                     .map_or("", |s| s.trim())
@@ -292,17 +204,20 @@ impl Cache {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
-    fn add(&self, (mails, senders): Page, now: DateTime<FixedOffset>) {
+    fn add(&self, page: Page, now: DateTime<FixedOffset>) {
         let mut inner = self.lock();
         let store = &mut inner.store;
         let text_from = now - Days::days(TEXT_DAYS);
-        for (id, mut m) in mails {
-            if m.at < text_from {
-                m.text = String::new();
-            }
-            store.mails.insert(id, m);
+        for id in page.dropped {
+            store.mails.remove(&id);
         }
-        for (owner, at) in senders {
+        for mut m in page.mails {
+            if m.at < text_from {
+                m.content.forget();
+            }
+            store.mails.insert(m.id.clone(), m);
+        }
+        for (owner, at) in page.senders {
             let last = store.senders.entry(owner).or_insert(at);
             *last = at.max(*last);
         }
@@ -321,11 +236,15 @@ impl Cache {
         };
         let applicants = read_applicants(hs, ids).await?;
         self.lock().store.applicants = applicants;
-        // 増えた分。初回は今日の 0 時から。
-        let since = read_at.map_or(midnight(now.date_naive()), |t| {
-            jst(t) - Days::minutes(OVERLAP_MINUTES)
-        });
-        self.add(read_mails(hs, since, now, internal).await?, now);
+        // 増えた分と、変わった分（予約から送信済みになったものなど）。初回は今日の 0 時から。
+        let (property, since) = match read_at {
+            Some(t) => (
+                "hs_lastmodifieddate",
+                jst(t) - Days::minutes(OVERLAP_MINUTES),
+            ),
+            None => ("hs_createdate", midnight(now.date_naive())),
+        };
+        self.add(read_mails(hs, property, since, now, internal).await?, now);
         {
             let mut inner = self.lock();
             inner.store.read_at = Some(now.with_timezone(&Utc));
@@ -335,7 +254,14 @@ impl Cache {
         let mut day = from.unwrap_or(now.date_naive());
         while (now.date_naive() - day).num_days() < WINDOW_DAYS {
             let before = day - Days::days(1);
-            let page = read_mails(hs, midnight(before), midnight(day), internal).await?;
+            let page = read_mails(
+                hs,
+                "hs_createdate",
+                midnight(before),
+                midnight(day),
+                internal,
+            )
+            .await?;
             self.add(page, now);
             self.lock().store.from = Some(before);
             day = before;
@@ -349,7 +275,7 @@ impl Cache {
         store.senders.retain(|_, at| at.date_naive() >= oldest);
         for m in store.mails.values_mut() {
             if m.at < now - Days::days(TEXT_DAYS) {
-                m.text = String::new();
+                m.content.forget();
             }
         }
         Ok(())
@@ -389,7 +315,11 @@ impl Cache {
             });
         }
         let status = if inner.store.ready() {
-            Status::Ready
+            if inner.failed || inner.store.old(Utc::now()) {
+                Status::Stale
+            } else {
+                Status::Ready
+            }
         } else if inner.failed && !inner.refreshing {
             Status::Failed
         } else {
@@ -401,28 +331,25 @@ impl Cache {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Status {
     Ready,
+    /// 前に読めた分はあるが、読み直しに失敗しているか、時間が空いた。
+    Stale,
     Loading,
     Failed,
 }
 
-/// 応募 1 件の、顧客への報告の手がかり。
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(super) enum Evidence {
-    /// 応募のあとに、応募の知らせか、その人の名前が入った連絡がある。
-    Mail,
-    /// 選考が進んでいる。
-    Stage,
-    /// 同じ日に知らせがあるが、応募が HubSpot に入るより前。
-    Earlier,
-    None,
-    /// 記録は無いが、報告が要るかを担当が決めるステージ。
-    Screened,
-}
 impl Store {
     fn ready(&self) -> bool {
         self.from
             .zip(self.read_at)
             .is_some_and(|(from, at)| (jst(at).date_naive() - from).num_days() >= TEXT_DAYS)
+    }
+    fn old(&self, now: DateTime<Utc>) -> bool {
+        self.read_at
+            .is_none_or(|t| now - t > Days::minutes(STALE_MINUTES))
+    }
+    /// 応募の時刻・氏名を読めているか。最後に読めたあとに入った応募は、まだ手元に無い。
+    pub(super) fn applicant(&self, id: &str) -> Option<&Applicant> {
+        self.applicants.get(id)
     }
     pub(super) fn from(&self) -> Option<NaiveDate> {
         self.from
@@ -443,7 +370,7 @@ impl Store {
                 index.deal.entry(d).or_default().push(m);
                 placed = true;
             }
-            for s in &m.sheets {
+            for s in &m.content.sheets {
                 index.sheet.entry(s).or_default().push(m);
                 placed = true;
             }
@@ -460,55 +387,6 @@ impl Store {
         }
         index
     }
-    /// 応募（日付と ID）ごとの手がかり。`mails` はこの案件のメール（古い順）。
-    pub(super) fn evidence(&self, apps: &[(NaiveDate, String)], mails: &[&Mail]) -> Vec<Evidence> {
-        let people: Vec<Applicant> = apps
-            .iter()
-            .map(|(_, id)| self.applicants.get(id).cloned().unwrap_or_default())
-            .collect();
-        apps.iter()
-            .zip(&people)
-            .map(|((day, _), who)| {
-                let since = || mails.iter().filter(|m| m.at.date_naive() >= *day);
-                if since().any(|m| names(&who.name, &m.text)) {
-                    return Evidence::Mail;
-                }
-                // 名前を挙げた知らせは、挙げた人だけの根拠にする。
-                let mut general = since()
-                    .filter(|m| m.kind == Kind::Report)
-                    .filter(|m| !people.iter().any(|p| names(&p.name, &m.text)))
-                    .peekable();
-                let created = who.created.unwrap_or(midnight(*day + Days::days(1)));
-                let earlier = general.peek().is_some();
-                if general.any(|m| m.at >= created) {
-                    Evidence::Mail
-                } else if PROGRESSED.contains(&who.stage.as_str()) {
-                    Evidence::Stage
-                } else if earlier {
-                    Evidence::Earlier
-                } else if SCREENED.contains(&who.stage.as_str()) {
-                    Evidence::Screened
-                } else {
-                    Evidence::None
-                }
-            })
-            .collect()
-    }
-}
-/// 文の中に応募者の名前があるか。名字だけのときは敬称が続くものに限る。
-fn names(name: &str, text: &str) -> bool {
-    let full = compact(name);
-    if full.chars().count() >= 3 && text.contains(&full) {
-        return true;
-    }
-    let mut parts = name.split_whitespace();
-    let (Some(family), Some(_)) = (parts.next(), parts.next()) else {
-        return false;
-    };
-    family.chars().count() >= 2
-        && ["様", "さま", "さん", "氏"]
-            .iter()
-            .any(|h| text.contains(&format!("{family}{h}")))
 }
 #[derive(Default)]
 pub(super) struct Index<'a> {
@@ -549,7 +427,11 @@ impl<'a> Index<'a> {
     }
 }
 pub(super) fn last_report<'a>(mails: &[&'a Mail]) -> Option<&'a Mail> {
-    mails.iter().rev().find(|m| m.kind == Kind::Report).copied()
+    mails
+        .iter()
+        .rev()
+        .find(|m| m.content.kind == Kind::Report)
+        .copied()
 }
 
 #[cfg(test)]

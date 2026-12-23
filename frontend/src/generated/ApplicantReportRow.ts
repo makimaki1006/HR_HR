@@ -27,12 +27,25 @@ screened: number,
  */
 by_stage: number, 
 /**
- * unreported = 記録が無い応募がある / no_log = 担当のメールが HubSpot に 1 通も無く、確かめられない
- * / same_day = 同じ日に知らせがあるが、応募が HubSpot に入るより前
- * / screened = 残りは報告が要るかを担当が決める応募だけ / done = 全部に記録がある
- * / unavailable = メールを読めていない
+ * 知らせのメールはあるが、この応募のことか決めきれない応募の数（同じ日で前後が分からないものを含む）。
  */
-report: 'unreported' | 'no_log' | 'same_day' | 'screened' | 'done' | 'unavailable', 
+uncertain: number, 
+/**
+ * `uncertain` のもとになったメール（新しい順）。
+ */
+uncertain_mails: Array<ApplicantReportMail>, 
+/**
+ * いまのメールで確かめられていない応募の数（読み直しに失敗している間の「記録が無い」応募と、
+ * 最後に読めたあとに入った応募）。
+ */
+unread: number, 
+/**
+ * unreported = 記録が無い応募がある / no_log = 担当のメールが HubSpot に 1 通も無く、確かめられない
+ * / unread = 記録が見当たらないが、いまのメールまで読めていない
+ * / check = 残りは、決めきれない応募か、報告が要るかを担当が決める応募だけ
+ * / done = 全部に記録がある / unavailable = メールを読めていない
+ */
+report: 'unreported' | 'no_log' | 'unread' | 'check' | 'done' | 'unavailable', 
 /**
  * 応募の知らせのうち最後のもの（`mail_from` 以降。最後の応募より前のものも含む）。
  */

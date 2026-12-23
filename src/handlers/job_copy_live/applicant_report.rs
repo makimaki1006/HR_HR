@@ -4,7 +4,8 @@
 //! その人の名前が入った連絡があるかを見る。HubSpot に残らない連絡（電話・チャット・残らない送り方のメール）も
 //! あるので、**記録が無いことを「送っていない」とは言わない**。
 use super::owner_todo::{self, OwnerQuery, Snapshot, ENDED_STAGES};
-use super::report_mails::{last_report, Evidence, Mail, Status, Store};
+use super::report_mails::{last_report, Mail, Status, Store};
+use super::report_match::{evidence, Applicant, Evidence};
 use super::*;
 use crate::crm::applicants::{ranked_deal, report_deal};
 use crate::hubspot::HubSpotRecord;
@@ -36,11 +37,20 @@ struct ApplicantReportRow {
     /// メールの記録は無いが、選考が進んでいるので伝わっているとみなした応募の数。
     #[ts(type = "number")]
     by_stage: usize,
+    /// 知らせのメールはあるが、この応募のことか決めきれない応募の数（同じ日で前後が分からないものを含む）。
+    #[ts(type = "number")]
+    uncertain: usize,
+    /// `uncertain` のもとになったメール（新しい順）。
+    uncertain_mails: Vec<ApplicantReportMail>,
+    /// いまのメールで確かめられていない応募の数（読み直しに失敗している間の「記録が無い」応募と、
+    /// 最後に読めたあとに入った応募）。
+    #[ts(type = "number")]
+    unread: usize,
     /// unreported = 記録が無い応募がある / no_log = 担当のメールが HubSpot に 1 通も無く、確かめられない
-    /// / same_day = 同じ日に知らせがあるが、応募が HubSpot に入るより前
-    /// / screened = 残りは報告が要るかを担当が決める応募だけ / done = 全部に記録がある
-    /// / unavailable = メールを読めていない
-    #[ts(type = "'unreported' | 'no_log' | 'same_day' | 'screened' | 'done' | 'unavailable'")]
+    /// / unread = 記録が見当たらないが、いまのメールまで読めていない
+    /// / check = 残りは、決めきれない応募か、報告が要るかを担当が決める応募だけ
+    /// / done = 全部に記録がある / unavailable = メールを読めていない
+    #[ts(type = "'unreported' | 'no_log' | 'unread' | 'check' | 'done' | 'unavailable'")]
     report: &'static str,
     /// 応募の知らせのうち最後のもの（`mail_from` 以降。最後の応募より前のものも含む）。
     last_mail: Option<ApplicantReportMail>,
@@ -62,7 +72,10 @@ struct ApplicantReportMail {
     /// 送った日から今日までの日数。
     #[ts(type = "number")]
     days_ago: i64,
+    /// HubSpot の件名のまま（応募者の名前が書かれていることがある）。
     subject: String,
+    /// HubSpot のメールの画面。
+    url: String,
 }
 #[derive(Serialize, ts_rs::TS)]
 struct ApplicantReportList {
@@ -73,7 +86,8 @@ struct ApplicantReportList {
     rows: Vec<ApplicantReportRow>,
     /// 応募を集計した時刻。
     facts_built_at: Option<String>,
-    #[ts(type = "'ready' | 'loading' | 'failed'")]
+    /// stale = 前に読めた分だけで出している（`mail_read_at` より後のメールは見ていない）。
+    #[ts(type = "'ready' | 'stale' | 'loading' | 'failed'")]
     mail_status: &'static str,
     /// メールを最後に読んだ時刻と、読んだ範囲の最初の日。
     mail_read_at: Option<String>,
@@ -146,7 +160,7 @@ fn build(
     query: &OwnerQuery,
     email: &str,
     today: NaiveDate,
-    mail: Option<&Store>,
+    mail: Option<(&Store, bool)>,
     app: Option<&str>,
 ) -> (Vec<ApplicantReportRow>, usize) {
     let (owner, _) = snapshot.selection(query, email);
@@ -202,7 +216,8 @@ fn build(
             g.sheet = sheet.or(g.sheet.take());
         }
     }
-    let index = mail.map(|m| m.index(|d| snapshot.deals.contains_key(d)));
+    let index = mail.map(|(m, _)| m.index(|d| snapshot.deals.contains_key(d)));
+    let portal = crate::hubspot::deep_link::hubspot_portal_id();
     let mut ended = 0;
     // 同じシートを使う取引（前の契約・同じ拠点の別の取引）に付いた記録も見る。
     let mut same_sheet: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -239,28 +254,65 @@ fn build(
                     .collect();
                 index.mails(&deals, sheet_id, |d| same_company(&id, d))
             });
-            let evidence = mail.map_or_else(Vec::new, |m| m.evidence(&g.apps, &found));
-            let count = |e: Evidence| evidence.iter().filter(|x| **x == e).count();
-            let waiting: Vec<NaiveDate> = evidence
+            // 応募ごとの手がかり。時刻・氏名をまだ読めていない応募は、突き合わせずに None。
+            let people: Vec<Option<&Applicant>> = g
+                .apps
                 .iter()
-                .zip(&g.apps)
+                .map(|(_, app)| mail.and_then(|(m, _)| m.applicant(app)))
+                .collect();
+            let known: Vec<(NaiveDate, &Applicant)> = g
+                .apps
+                .iter()
+                .zip(&people)
+                .filter_map(|((day, _), who)| Some((*day, (*who)?)))
+                .collect();
+            let contents: Vec<_> = found.iter().map(|m| (m.at, &m.content)).collect();
+            let results = evidence(&known, &contents);
+            let count = |e: Evidence| results.iter().filter(|x| **x == e).count();
+            // 古いメールしか無い間は、記録が無いと言い切らない。
+            let current = mail.is_some_and(|(_, current)| current);
+            let missing: Vec<NaiveDate> = results
+                .iter()
+                .zip(&known)
                 .filter(|(e, _)| **e == Evidence::None)
                 .map(|(_, (day, _))| *day)
                 .collect();
+            let unread = match mail {
+                None => 0,
+                Some(_) if current => g.apps.len() - known.len(),
+                Some(_) => g.apps.len() - known.len() + missing.len(),
+            };
+            let waiting = if current { missing } else { vec![] };
+            let (mut uncertain, mut sources) = (0, BTreeSet::new());
+            for e in &results {
+                if let Evidence::Check(n) | Evidence::Earlier(n) = e {
+                    uncertain += 1;
+                    sources.insert(*n);
+                }
+            }
             let screened = count(Evidence::Screened);
             let consultant = deal.assignment.consultant.as_deref();
             let report = match mail {
                 None => "unavailable",
-                Some(m) if !waiting.is_empty() => {
+                Some((m, _)) if !waiting.is_empty() => {
                     if consultant.is_some_and(|c| !m.logs(c)) {
                         "no_log"
                     } else {
                         "unreported"
                     }
                 }
-                _ if count(Evidence::Earlier) > 0 => "same_day",
-                _ if screened > 0 => "screened",
+                _ if unread > 0 => "unread",
+                _ if uncertain + screened > 0 => "check",
                 _ => "done",
+            };
+            let sent = |m: &Mail| ApplicantReportMail {
+                at: m.at.to_rfc3339(),
+                days_ago: (today - m.at.date_naive()).num_days(),
+                subject: m.subject.clone(),
+                url: format!(
+                    "https://app.hubspot.com/contacts/{portal}/record/0-49/{}",
+                    m.id
+                ),
             };
             let last = last_report(&found);
             // 並べ替え用: 記録が無い応募の、待たせている日数の合計。
@@ -282,11 +334,10 @@ fn build(
                 screened,
                 by_stage: count(Evidence::Stage),
                 report,
-                last_mail: last.map(|m| ApplicantReportMail {
-                    at: m.at.to_rfc3339(),
-                    days_ago: (today - m.at.date_naive()).num_days(),
-                    subject: m.subject.clone(),
-                }),
+                uncertain,
+                uncertain_mails: sources.iter().rev().map(|n| sent(found[*n])).collect(),
+                unread,
+                last_mail: last.map(sent),
                 sheet_from_other_deal: g.sheet.as_ref().is_some_and(|(d, _)| *d != id),
                 confirm_url: app
                     .zip(sheet_id)
@@ -308,9 +359,10 @@ fn build(
     let order = |r: &ApplicantReportRow| match r.report {
         "unreported" => 0,
         "no_log" => 1,
-        "same_day" | "unavailable" => 2,
-        "screened" => 3,
-        _ => 4,
+        "unread" | "unavailable" => 2,
+        "check" if r.uncertain > 0 => 3,
+        "check" => 4,
+        _ => 5,
     };
     let quiet = |r: &ApplicantReportRow| r.last_mail.as_ref().map_or(i64::MAX, |m| m.days_ago);
     rows.sort_by(|(wa, a), (wb, b)| {
@@ -361,17 +413,18 @@ pub(super) async fn read(
         service
             .report_mails
             .view(&service.hs, ids, internal, |store, status| {
-                let ready = status == Status::Ready;
+                let readable = matches!(status, Status::Ready | Status::Stale);
                 body.mail_status = match status {
                     Status::Ready => "ready",
+                    Status::Stale => "stale",
                     Status::Loading => "loading",
                     Status::Failed => "failed",
                 };
-                if ready {
+                if readable {
                     body.mail_read_at = store.read_at().map(|t| t.to_rfc3339());
                     body.mail_from = store.from().map(|d| d.to_string());
                 }
-                let store = ready.then_some(store);
+                let store = readable.then_some((store, status == Status::Ready));
                 (body.rows, body.ended_applications) =
                     build(&snapshot, &query, &email, today, store, app.as_deref());
             });
@@ -439,6 +492,13 @@ mod tests {
         m: Option<&Store>,
         app: Option<&str>,
     ) -> (Vec<ApplicantReportRow>, usize) {
+        run_at(s, m.map(|m| (m, true)), app)
+    }
+    fn run_at(
+        s: &Snapshot,
+        m: Option<(&Store, bool)>,
+        app: Option<&str>,
+    ) -> (Vec<ApplicantReportRow>, usize) {
         let all = OwnerQuery {
             owner_field: None,
             owner: Some("all".into()),
@@ -486,6 +546,7 @@ mod tests {
         let at = "2026-12-20T10:00:00+09:00";
         let m = store(
             &[
+                ["a", "2026-12-16T10:00:00+09:00", "架空 六郎", "応募受付"],
                 ["b", at, "架空 一郎", "応募受付"],
                 ["c", at, "架空 二郎", "応募受付"],
                 ["d", at, "架空 三郎", "面接日確定"],
@@ -534,8 +595,8 @@ mod tests {
                 row("1", "unreported", 1, 0, 0),
                 row("7", "unreported", 2, 0, 0),
                 row("6", "unreported", 1, 0, 0),
-                row("3", "same_day", 0, 0, 0),
-                row("5", "screened", 0, 0, 1),
+                row("3", "check", 0, 0, 0),
+                row("5", "check", 0, 0, 1),
                 row("4", "done", 0, 1, 0),
                 row("2", "done", 0, 0, 0),
             ]
@@ -551,11 +612,52 @@ mod tests {
         let mut s = Snapshot::default();
         add(&mut s, "1", LIVE, "2026-10-01", "", &[("a", "2026-12-20")]);
         s.deals.get_mut("1").unwrap().assignment.consultant = Some("77".into());
-        let mut m = store(&[], &[]);
+        let people = [["a", "2026-12-20T10:00:00+09:00", "架空 一郎", "応募受付"]];
+        let mut m = store(&people, &[]);
         let row = &run(&s, Some(&m), None)[0];
         assert_eq!((row.report, row.unreported), ("no_log", 1));
         m.log_for_test("77");
         assert_eq!(run(&s, Some(&m), None)[0].report, "unreported");
+    }
+
+    #[test]
+    fn old_mail_never_says_that_there_is_no_record() {
+        let mut s = Snapshot::default();
+        let apps = [("a", "2026-12-20"), ("new", "2026-12-22")];
+        add(&mut s, "1", LIVE, "2026-10-01", "", &apps);
+        let people = [["a", "2026-12-20T10:00:00+09:00", "架空 一郎", "応募受付"]];
+        let m = store(&people, &[]);
+        let row = |m| {
+            let r = &run_at(&s, Some(m), None).0[0];
+            (r.report, r.unreported, r.unread)
+        };
+        // 最後に読めたあとに入った応募は、記録が無いとは言わない
+        assert_eq!(row((&m, true)), ("unreported", 1, 1));
+        assert_eq!(row((&m, false)), ("unread", 0, 2));
+        let news = ["1", "2026-12-20T11:00:00+09:00", NEWS, ""];
+        assert_eq!(row((&store(&people, &[news]), false)), ("unread", 0, 1));
+    }
+
+    #[test]
+    fn undecided_applications_show_the_mail_to_read() {
+        let mut s = Snapshot::default();
+        let apps = [("a", "2026-12-20"), ("b", "2026-12-20")];
+        add(&mut s, "1", LIVE, "2026-10-01", "", &apps);
+        let at = "2026-12-20T10:00:00+09:00";
+        let people = [
+            ["a", at, "架空 一郎", "応募受付"],
+            ["b", at, "合成 花子", "応募受付"],
+        ];
+        let news = [
+            "1",
+            "2026-12-20T11:00:00+09:00",
+            NEWS,
+            "1名の応募が発生しました。",
+        ];
+        let r = &run(&s, Some(&store(&people, &[news])), None)[0];
+        assert_eq!((r.report, r.uncertain, r.unreported), ("check", 1, 0));
+        assert_eq!(r.uncertain_mails[0].subject, NEWS);
+        assert!(r.uncertain_mails[0].url.ends_with("/record/0-49/0"));
     }
 
     #[test]
@@ -580,8 +682,15 @@ mod tests {
         let app = Some("https://script.google.com/macros/s/fictional/exec");
         let at = "2026-12-22T08:00:00+09:00";
         // 前の契約に付いたメールも、取引に付いていないが本文に同じシートがあるメールも見る
-        for m in [["1", at, NEWS, ""], ["", at, NEWS, SHEET]] {
-            let (rows, ended) = run_all(&s, Some(&store(&[], &[m])), app);
+        for m in [
+            ["1", at, NEWS, "2名の応募が発生しました。"],
+            ["", at, NEWS, &format!("2名の応募が発生しました。{SHEET}")],
+        ] {
+            let people = [
+                ["a", "2026-12-20T10:00:00+09:00", "架空 一郎", ""],
+                ["b", "2026-12-21T10:00:00+09:00", "合成 花子", ""],
+            ];
+            let (rows, ended) = run_all(&s, Some(&store(&people, &[m])), app);
             assert_eq!((rows.len(), ended), (1, 1));
             let r = &rows[0];
             assert_eq!(
@@ -605,7 +714,10 @@ mod tests {
         let apps = [("a", "2026-12-20")];
         add(&mut s, "1", LIVE, "2026-01-01", SHEET, &apps);
         add(&mut s, "2", LIVE, "2026-07-01", "", &apps);
-        let m = store(&[], &[["1", "2026-12-21T09:00:00+09:00", NEWS, ""]]);
+        let m = store(
+            &[["a", "2026-12-20T10:00:00+09:00", "架空 一郎", ""]],
+            &[["1", "2026-12-21T09:00:00+09:00", NEWS, ""]],
+        );
         // 会社が違うとき・分からないときは、シートも確認画面も出さない
         for other in [Some("c1"), None] {
             s.companies.clear();

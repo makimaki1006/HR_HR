@@ -23,8 +23,8 @@ const SHEET_PROBLEM = {
 function breakdown(rows: ApplicantReportRow[]): string {
   const count = (report: ApplicantReportRow['report']) => rows.filter(row => row.report === report).length;
   const waiting = rows.reduce((n, row) => n + (row.report === 'unreported' ? row.unreported : 0), 0);
-  return ([['報告の記録がない応募がある', count('unreported'), `（応募 ${String(waiting)}件）`], ['担当のメールが残っておらず確かめられない', count('no_log'), ''], ['同じ日の記録で前後が分からない', count('same_day'), ''], ['メールの記録を見られない', count('unavailable'), '']] as const)
-    .filter(([, n]) => n > 0).map(([label, n, more]) => `${label} ${String(n)}件${label.startsWith('報告') ? more : ''}`).join('、');
+  return ([['HubSpot に報告の記録がない応募がある', count('unreported'), `（応募 ${String(waiting)}件）`], ['担当のメールが残っておらず確かめられない', count('no_log'), ''], ['メールをまだ読めておらず確かめられない', count('unread'), ''], ['報告が要るか確かめる', count('check'), ''], ['メールの記録を見られない', count('unavailable'), '']] as const)
+    .filter(([, n]) => n > 0).map(([label, n, more]) => `${label} ${String(n)}件${more}`).join('、');
 }
 const ago = (days: number) => (days === 0 ? '今日' : `${String(days)}日前`);
 
@@ -46,8 +46,8 @@ function TesterLine() {
       if (!r.ok || !usable(r.data)) { setLoaded({ query, data: null }); return; }
       if (r.data.status === 'preparing') { runWhenDue(ctl.signal, wait(), () => { void load(); }); return; }
       setLoaded({ query, data: r.data });
-      // 再起動の直後など、メールをまだ読み終えていないときだけ、少し待って取り直す。
-      if (r.data.status === 'ready' && r.data.rows.length > 0 && r.data.mail_status === 'loading' && mailRetries-- > 0) runWhenDue(ctl.signal, wait(), () => { void load(); });
+      // 再起動の直後など、いまのメールをまだ読み終えていないときだけ、少し待って取り直す。
+      if (r.data.status === 'ready' && r.data.rows.length > 0 && (r.data.mail_status === 'loading' || r.data.mail_status === 'stale') && mailRetries-- > 0) runWhenDue(ctl.signal, wait(), () => { void load(); });
     };
     void load(); return () => { ctl.abort(); };
   }, [query, demo]);
@@ -64,18 +64,21 @@ function ReportState({ row, from }: { row: ApplicantReportRow; from: string | nu
   const mail = row.last_mail
     ? <small>最後の報告：{ago(row.last_mail.days_ago)}（{formatDateTimeJst(row.last_mail.at, '時刻不明')}）{row.last_mail.subject || '件名なし'}</small>
     : <small>{formatDateJst(from)} 以降、報告の記録がありません</small>;
-  const screened = row.screened > 0 && <small>ほかに、ペルソナ外・対象外・連絡不能の応募 {row.screened}件（報告の記録なし）</small>;
   const missing = <small>いちばん古い応募：{formatDateJst(row.unreported_since)}{row.unreported_days !== null && `（${ago(row.unreported_days)}）`}</small>;
+  const check = <>{row.uncertain > 0 && <><small>この応募の報告か決めきれないメールがある応募 {row.uncertain}件：</small>
+    {row.uncertain_mails.map(m => <small key={m.url}><OutLink href={m.url} label={`${formatDateTimeJst(m.at, '時刻不明')} ${m.subject || '件名なし'}`} name={`${formatDateTimeJst(m.at, '時刻不明')} ${m.subject || '件名なし'}をHubSpotで開く（新しいタブ）`} /></small>)}</>}
+    {row.screened > 0 && <small>ペルソナ外・対象外・連絡不能で、報告の記録がない応募 {row.screened}件</small>}</>;
+  const unread = row.unread > 0 && <small>メールをまだ読めておらず、確かめられない応募 {row.unread}件</small>;
   switch (row.report) {
-    case 'unreported': return <><span className="ar-state is-missing">報告の記録なし {row.unreported}件</span>{missing}{mail}{screened}</>;
-    case 'no_log': return <><span className="ar-state is-unknown">確かめられない</span><small>担当のメールが HubSpot に残っていません</small>{missing}{mail}{screened}</>;
-    case 'same_day': return <><span className="ar-state is-unknown">同じ日に記録あり（前後は不明）</span><small>応募が HubSpot に入る前に送ったメールです</small>{mail}{screened}</>;
-    case 'screened': return <><span className="ar-state">報告が要るか確かめる</span><small>ペルソナ外・対象外・連絡不能の応募 {row.screened}件に、報告の記録がありません</small>{mail}</>;
+    case 'unreported': return <><span className="ar-state is-missing">報告の記録なし {row.unreported}件</span>{missing}{mail}{check}{unread}</>;
+    case 'no_log': return <><span className="ar-state is-unknown">確かめられない</span><small>担当のメールが HubSpot に残っていません</small>{missing}{mail}{check}{unread}</>;
+    case 'unread': return <><span className="ar-state is-unknown">まだ確かめられない</span>{unread}{row.last_mail && mail}{check}</>;
+    case 'check': return <><span className="ar-state is-unknown">報告が要るか確かめる</span>{check}{row.last_mail && mail}</>;
     case 'done': return <><span className="ar-state">記録あり</span>{row.by_stage > 0 && <small>うち {row.by_stage}件は、書類選考・面接などに進んでいるため記録ありとしています</small>}{mail}</>;
     case 'unavailable': return <><span className="ar-state is-unknown">不明</span><small>メールの記録を見られません</small></>;
   }
 }
-const mailTime = (data: ApplicantReportList) => data.mail_status === 'ready' ? `${formatDateTimeJst(data.mail_read_at, '時刻不明')} まで` : data.mail_status === 'loading' ? '読み込んでいます（1〜2分）' : '読み込めませんでした。時間を置いて再読み込みしてください';
+const mailTime = (data: ApplicantReportList) => data.mail_status === 'ready' || data.mail_status === 'stale' ? `${formatDateTimeJst(data.mail_read_at, '時刻不明')} まで` : data.mail_status === 'loading' ? '読み込んでいます（1〜2分）' : '読み込めませんでした。時間を置いて再読み込みしてください';
 
 /** 応募の報告。担当が新しい応募に気づき、顧客のシートと報告メールの確認画面を開くための一覧。ここからは送らない。 */
 export function ApplicantReports() {
@@ -94,7 +97,7 @@ export function ApplicantReports() {
       if (ctl.signal.aborted) return;
       if (!r.ok || !usable(r.data)) { setError(true); return; }
       setData(prev => (r.data.status === 'preparing' && prev?.status === 'ready' ? prev : r.data)); setError(false);
-      if (r.data.status === 'preparing' || (r.data.status === 'ready' && r.data.mail_status === 'loading')) runWhenDue(ctl.signal, wait(), () => { void load(); });
+      if (r.data.status === 'preparing' || (r.data.status === 'ready' && (r.data.mail_status === 'loading' || r.data.mail_status === 'stale'))) runWhenDue(ctl.signal, wait(), () => { void load(); });
     };
     void load(); return () => { ctl.abort(); };
   }, [query, reload, demo]);
@@ -107,8 +110,9 @@ export function ApplicantReports() {
     {!error && (!data || data.status === 'preparing') && <p role="status">応募を集計しています…</p>}
     {data?.status === 'failed' && <p role="alert">応募を集計できませんでした。時間を置いて再読み込みしてください。</p>}
     {ready?.refresh_failed && <p role="status">新しい集計を作れなかったため、前の集計を表示しています。</p>}
+    {ready?.mail_status === 'stale' && <p role="alert" className="ar-stale">{formatDateTimeJst(ready.mail_read_at, '時刻不明')} より後のメールをまだ読めていません（読み直しています）。それより後に送った報告は、この一覧に出ていません。</p>}
     {ready && <>
-      <p className="ar-sub">応募ごとに、応募のあとに送った報告メールか、その方の名前が入った連絡が HubSpot にあるかを見ています。電話やチャットで伝えた分と、HubSpot に残らないメールは分かりません。待たせている日数の合計が大きい案件から並べています。</p>
+      <p className="ar-sub">応募ごとに、応募のあとに送った報告メールか、その方の名前が入った連絡が HubSpot にあるかを見ています。どの応募の報告か決めきれないメールは「報告が要るか確かめる」に出します。電話やチャットで伝えた分と、HubSpot に残らないメールは分かりません。待たせている日数の合計が大きい案件から並べています。</p>
       <p className="ar-sub">HubSpot に入っていない応募と、オプション契約だけに付く応募は出ません。{ready.ended_applications > 0 && `ほかに、終わった契約だけに付く応募が ${String(ready.ended_applications)}件あります。`}</p>
       {!ready.confirm_ready && ready.rows.length > 0 && <p className="ar-sub">報告メールの確認画面は、シートのメニュー「機能」→「機能1」で開きます。</p>}
       {ready.rows.length === 0 ? <p>直近{ready.days}日に応募があった、契約中の案件はありません。</p> : <div className="ar-scroll"><table className="ar-table" aria-label="応募の報告"><thead><tr><th scope="col">案件・顧客</th><th scope="col">担当</th><th scope="col">直近{ready.days}日の応募</th><th scope="col">報告の記録</th><th scope="col">報告する</th></tr></thead><tbody>

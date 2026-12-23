@@ -29,6 +29,21 @@ it('記録が無い応募の数を出し、送信済み・未送信と言わな�
   expect(screen.getByText(/終わった契約だけに付く応募が 2件/u)).toBeTruthy();
   expect(document.body.textContent).not.toMatch(/送信済み|未送信/u);
 });
+it('決めきれない応募は、もとのメールを開ける', () => {
+  window.history.replaceState(null, '', '/app/job-copy?view=applicants&demo=1');
+  render(<ApplicantReports />);
+  const row = screen.getByRole('row', { name: /合成運輸 採用支援/ });
+  expect(within(row).getByText('報告が要るか確かめる')).toBeTruthy();
+  expect(within(row).getByRole('link', { name: /応募者発生のご連絡をHubSpotで開く/u }).getAttribute('href')).toBe('https://example.test/mail/2026-11-02T09:10:00');
+});
+it('メールの読み直しに失敗している間は、いつまでの記録かを出し「記録なし」と言わない', async () => {
+  window.history.replaceState(null, '', '/app/job-copy?view=applicants&owner=all');
+  respond({ ...demoApplicantReports, mail_status: 'stale', rows: demoApplicantReports.rows.slice(0, 1).map(r => ({ ...r, report: 'unread', unreported: 0, unreported_since: null, unreported_days: null, unread: 3 })) });
+  render(<ApplicantReports />);
+  expect((await screen.findByRole('alert')).textContent).toContain('2026/11/05 10:05 より後のメールをまだ読めていません');
+  expect(screen.getByText('まだ確かめられない')).toBeTruthy();
+  expect(screen.queryByText(/^報告の記録なし/u)).toBeNull();
+});
 it('確認画面の設定が無いときは、シートのメニューからの開き方を出す', async () => {
   window.history.replaceState(null, '', '/app/job-copy?view=applicants&owner=all');
   respond({ ...demoApplicantReports, confirm_ready: false, rows: demoApplicantReports.rows.map(r => ({ ...r, confirm_url: null })) });
@@ -36,11 +51,11 @@ it('確認画面の設定が無いときは、シートのメニューからの�
   expect(await screen.findByText(/「機能」→「機能1」/u)).toBeTruthy();
   expect(screen.queryByText('報告メールの確認画面を開く')).toBeNull();
 });
-it('サマリーの行は、記録なし・確かめられない・同じ日・見られないを分けて数え、失敗を隠さない', async () => {
+it('サマリーの行は、記録なし・確かめられない・確かめる・見られないを分けて数え、失敗を隠さない', async () => {
   window.history.replaceState(null, '', '/app/job-copy?owner=all');
   respond(demoApplicantReports);
   const { unmount } = render(testerLine);
-  expect(await screen.findByText('直近7日に応募があった案件 6件（報告の記録がない応募がある 2件（応募 4件）、担当のメールが残っておらず確かめられない 1件、同じ日の記録で前後が分からない 1件）')).toBeTruthy();
+  expect(await screen.findByText('直近7日に応募があった案件 6件（HubSpot に報告の記録がない応募がある 2件（応募 4件）、担当のメールが残っておらず確かめられない 1件、報告が要るか確かめる 2件）')).toBeTruthy();
   unmount();
   respond({ ...demoApplicantReports, mail_status: 'failed', rows: demoApplicantReports.rows.map(r => ({ ...r, report: 'unavailable' })) });
   const second = render(testerLine);

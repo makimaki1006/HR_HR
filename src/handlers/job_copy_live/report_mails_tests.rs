@@ -24,11 +24,12 @@ impl Store {
                 created: time(created),
                 name: (*name).into(),
                 stage: (*stage).into(),
+                ..Applicant::default()
             };
             store.applicants.insert((*id).into(), applicant);
         }
         for (n, [deal, at, subject, body]) in mails.iter().enumerate() {
-            if let Some(mut m) = mail(&props(at, subject, body), &internal()) {
+            if let Some(mut m) = mail(&n.to_string(), &props(at, subject, body), &internal()) {
                 m.deals = vec![(*deal).into()];
                 store.mails.insert(n.to_string(), m);
             }
@@ -42,50 +43,10 @@ impl Store {
 }
 
 #[test]
-fn news_of_an_application_is_told_apart_from_other_mail() {
-    use Kind::{About, Report};
-    for (subject, body, want) in [
-        ("【架空】応募者発生のご連絡", "", Some(Report)),
-        ("【架空】応募者について", "", Some(Report)),
-        ("選考スタートのお願い", "", Some(Report)),
-        // 別の件名でも、本文に応募の知らせがある
-        ("Re: 定例の件", "製造職に1名のご応募がございました。", Some(Report)),
-        ("お打ち合わせの件", "新たに応募をいただいております。", Some(Report)),
-        // 返信の件名だけでは、応募の知らせとみなさない
-        ("Re: 【架空】応募者発生のご連絡", "面接は25日でお願いします。", Some(About)),
-        (
-            "Re: 【架空】応募者発生のご連絡",
-            "応募者より、面接日程についてご連絡がございました。",
-            Some(About),
-        ),
-        // 休業のお知らせへの返信でも、本文の連絡は見る
-        (
-            "Re: 年末年始の応募者対応について",
-            "架空様の面接の件です。",
-            Some(About),
-        ),
-        // 引用の中の知らせは数えない
-        (
-            "Re: ご確認",
-            "面接の件、承知しました。\n2026年12月1日(火) 10:00 架空 <a@own.test>:\n> 応募が発生しました",
-            Some(About),
-        ),
-        ("書類提出のご連絡", "履歴書をお送りします。", Some(About)),
-        ("原稿の件", "応募が発生した際はご連絡します。", Some(About)),
-        ("施策のご相談", "新たな応募獲得に向けた案です。", Some(About)),
-        ("年末年始の応募者対応について", "応募が発生しました場合は1月に", None),
-        ("面接のご案内", "ご応募ありがとうございます。", None),
-        ("請求書の件", "ご確認ください。", None),
-    ] {
-        assert_eq!(kind(subject, own_text(body)), want, "{subject} / {body}");
-    }
-}
-
-#[test]
 fn only_mail_that_reached_a_client_is_kept() {
     let at = "2026-12-20T01:00:00Z";
     let ok = props(at, "応募者について", "");
-    let m = mail(&ok, &internal()).unwrap();
+    let m = mail("1", &ok, &internal()).unwrap();
     assert_eq!(m.at.to_rfc3339(), "2026-12-20T10:00:00+09:00");
     for (key, value) in [
         ("hs_email_status", "BOUNCED"),
@@ -95,17 +56,8 @@ fn only_mail_that_reached_a_client_is_kept() {
     ] {
         let mut bad = ok.clone();
         bad[key] = json!(value);
-        assert!(mail(&bad, &internal()).is_none(), "{key} {value}");
+        assert!(mail("1", &bad, &internal()).is_none(), "{key} {value}");
     }
-}
-
-#[test]
-fn a_family_name_needs_an_honorific() {
-    assert!(names("架空 一郎", "架空一郎を"));
-    assert!(names("架空　一郎", "架空様の履歴書"));
-    assert!(!names("架空 一郎", "架空の件"));
-    assert!(!names("架 一郎", "架様"));
-    assert!(!names("", "様"));
 }
 
 #[test]
@@ -118,7 +70,7 @@ fn mail_without_a_deal_follows_the_address_of_one_company_only() {
     assert_eq!(index.mails(&["1"], None, |d| d == "1").len(), 2);
     drop(index);
     // 同じ宛先と別の会社の取引でもやり取りしていれば、どちらのものか決めない
-    let mut other = mail(&props(at, "面接の件", ""), &internal()).unwrap();
+    let mut other = mail("other", &props(at, "面接の件", ""), &internal()).unwrap();
     other.deals = vec!["9".into()];
     store.mails.insert("other".into(), other);
     let index = store.index(|d| d == "1" || d == "9");
@@ -189,8 +141,25 @@ async fn reading_resumes_and_then_reads_only_new_mail() {
         // 今日 + さかのぼり 30 日 + やり直したときの増えた分
         assert_eq!(searches.lock().unwrap().len(), 32);
     }
+    // 読み直しに失敗し続けたら、手元の分は残るが「いまの記録」とは言わない
+    assert!(!cache.lock().store.old(now + Days::minutes(14)));
+    assert!(cache.lock().store.old(now + Days::minutes(16)));
+    let cache = Arc::new(cache);
+    let status = |failed: bool| {
+        let mut got = None;
+        {
+            let mut inner = cache.lock();
+            inner.store.read_at = Some(Utc::now());
+            (inner.failed, inner.tried) = (failed, Some(Instant::now()));
+        }
+        cache.view(&hs, vec![], vec![], |_, s| got = Some(s));
+        got.unwrap()
+    };
+    assert_eq!(status(false), Status::Ready);
+    assert_eq!(status(true), Status::Stale);
+    cache.lock().store.read_at = Some(now);
     let later = now + Days::minutes(5);
-    read(later).await.unwrap();
+    cache.refresh(&hs, &ids, &[], later).await.unwrap();
     let seen = searches.lock().unwrap();
     assert_eq!(seen.len(), 33);
     let start = (now - Days::minutes(OVERLAP_MINUTES)).timestamp_millis();

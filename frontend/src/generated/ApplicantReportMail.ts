@@ -8,4 +8,12 @@ at: string,
 /**
  * 送った日から今日までの日数。
  */
-days_ago: number, subject: string, };
+days_ago: number, 
+/**
+ * HubSpot の件名のまま（応募者の名前が書かれていることがある）。
+ */
+subject: string, 
+/**
+ * HubSpot のメールの画面。
+ */
+url: string, };

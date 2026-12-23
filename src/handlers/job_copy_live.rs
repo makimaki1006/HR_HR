@@ -55,6 +55,7 @@ mod manual_edit;
 mod owner_todo;
 pub mod phone_hearing;
 mod report_mails;
+mod report_match;
 mod report_slides;
 mod rikurozi;
 mod rikurozi_listing;
