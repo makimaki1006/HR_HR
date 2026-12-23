@@ -44,7 +44,8 @@ it('記録ありの案件は、根拠のメールと理由を出し、記録が�
   const row = await screen.findByRole('row', { name: /合成食品 採用支援/ });
   expect(within(row).getByRole('link', { name: '2026/11/04 15:00 書類ご提出の件をHubSpotで開く（新しいタブ）' })).toBeTruthy();
   expect(row.textContent).toContain('合成 花子さんの名前が入っています');
-  expect(row.textContent).toContain('うち 1件は、書類選考・面接など');
+  expect(row.textContent).toContain('応募 3件のうち 1件は、書類選考・面接など');
+  expect(within(row).getByText('最後の報告：1日前（2026/11/04 15:00）')).toBeTruthy();
   expect(screen.getByRole('row', { name: /選考だけの案件/ }).textContent).toContain('報告のメールは見つかっていません');
   expect(document.body.textContent).not.toContain('報告の記録がありません');
 });

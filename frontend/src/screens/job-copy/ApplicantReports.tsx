@@ -76,11 +76,13 @@ function MailLink({ mail }: { mail: ReportMail }) {
 /** 記録ありとした根拠。メールと、選考が進んでいることの 2 つ。 */
 function Basis({ row }: { row: ApplicantReportRow }) {
   const rest = row.basis_mails.length - SHOWN;
+  const last = row.last_mail;
   return <>
+    {last && <small>最後の報告：{ago(last.days_ago)}（{formatDateTimeJst(last.at, '時刻不明')}）{last.url !== row.basis_mails[0]?.url && (last.subject || '件名なし')}</small>}
     {row.basis_mails.length > 0 && <small>記録ありとした根拠のメール：</small>}
     {row.basis_mails.slice(0, SHOWN).map(m => <small key={m.url}><MailLink mail={m} />{`（${why(m) || '名前の無い知らせで、応募の時刻や人数が合っています'}）`}</small>)}
     {rest > 0 && <small>ほか {rest}通</small>}
-    {row.by_stage > 0 && <small>{row.basis_mails.length > 0 ? 'うち ' : ''}{row.by_stage}件は、書類選考・面接などに進んでいるため記録ありとしています{row.basis_mails.length === 0 && '（報告のメールは見つかっていません）'}</small>}
+    {row.by_stage > 0 && <small>{row.basis_mails.length > 0 ? `応募 ${String(row.applications)}件のうち ` : '応募 '}{row.by_stage}件は、書類選考・面接などに進んでいるため記録ありとしています{row.basis_mails.length === 0 && '（報告のメールは見つかっていません）'}</small>}
   </>;
 }
 function ReportState({ row, from }: { row: ApplicantReportRow; from: string | null }) {

@@ -413,7 +413,7 @@ pub(super) fn content(subject: &str, text: &str) -> Option<Content> {
     let said = said.map(|at| {
         let line = sentence(&body, *at).split("http").next().unwrap_or("");
         let line = line.trim_start().trim_start_matches("また、");
-        line.trim_matches(|c: char| c.is_whitespace() || "・→※＜<＞>*:：(（".contains(c))
+        line.trim_matches(|c: char| c.is_whitespace() || "・→※＜<＞>*:：(（、,".contains(c))
             .chars()
             .take(80)
             .collect()

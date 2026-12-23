@@ -312,6 +312,10 @@ fn a_mail_with_another_subject_keeps_the_sentence_that_tells_the_news() {
         "掲載先は下記です。\nまた、本日製造職の求人に1名応募が発生しております。\n以上です。";
     let line = "本日製造職の求人に1名応募が発生しております";
     assert_eq!(said("Re: 掲載先の件", body).as_deref(), Some(line));
+    // 行の途中で切れていても、読点で終わらせない
+    let cut = "配送職でご応募いただいております、\n見本様の書類をお送りします。";
+    let line = "配送職でご応募いただいております";
+    assert_eq!(said("書類の件", cut).as_deref(), Some(line));
     // 件名で分かるときと、知らせでないときは付けない
     assert_eq!(said(NEWS, body), None);
     assert_eq!(said("Re: 掲載先の件", "面接の件、承知しました。"), None);
