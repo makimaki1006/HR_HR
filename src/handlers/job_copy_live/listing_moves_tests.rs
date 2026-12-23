@@ -597,20 +597,31 @@ fn a_continued_contract_is_followed_by_the_next_one_of_the_same_company() {
         deal("2", "21596025", "90598807"),
         deal("9", "21596025", "1049738304"),
         deal("10", "21596025", "1049738304"),
-        // 次の契約が無い会社と、解約済しか無い会社の継続済は、まだ契約中とみなす。
+        // 次の案件が解約済なら、継続済も終わり。
         deal("3", "21596025", CONTINUED_STAGE),
         deal("4", "21596025", "90598807"),
+        // 解約済が前の案件だけなら、継続済はまだ契約中とみなす。
+        deal("7", "21596025", "90598807"),
+        deal("8", "21596025", CONTINUED_STAGE),
         // 1記事納品完了は途中、納品完了（全記事）は終わり。
         deal("5", "743961896", "1082007424"),
         deal("6", "743961896", "1082007429"),
     ];
     let mut map = home::CompanyMap::default();
-    for (id, company) in [("1", "x"), ("9", "x"), ("10", "x"), ("3", "y"), ("4", "y")] {
+    for (id, company) in [
+        ("1", "x"),
+        ("9", "x"),
+        ("10", "x"),
+        ("3", "y"),
+        ("4", "y"),
+        ("7", "z"),
+        ("8", "z"),
+    ] {
         map.deal_company.insert(id.into(), company.into());
     }
     assert_eq!(
         successors(&deals, Some(&map)),
-        BTreeMap::from([("1", "10")])
+        BTreeMap::from([("1", Some("10")), ("3", None)])
     );
     assert!(successors(&deals, None).is_empty());
     let over: Vec<_> = deals
@@ -618,14 +629,16 @@ fn a_continued_contract_is_followed_by_the_next_one_of_the_same_company() {
         .filter(|d| contract_over(d))
         .map(|d| d.id.as_str())
         .collect();
-    assert_eq!(over, ["2", "4", "6"]);
+    assert_eq!(over, ["2", "4", "7", "6"]);
 
-    // 前の契約にだけ結び付いた求人の終了は、次の契約の案件に出る。
+    // 前の契約にだけ結び付いた求人の終了は、次の契約の案件に出る。次も終わっていれば出さない。
     let mut records = rows(&[("1", HRH, "公開終了", "2026-10-19", "1")]);
     records.extend(rows(&[("2", HRH, "公開終了", "2026-10-19", "3")]));
+    records.extend(rows(&[("3", HRH, "公開終了", "2026-10-19", "8")]));
     let logs = [
         stated("1", &[("10-18T12", "公開終了")]),
         stated("2", &[("10-18T12", "公開終了")]),
+        stated("3", &[("10-18T12", "公開終了")]),
     ];
     let moves = compute(
         &Input {
@@ -642,7 +655,7 @@ fn a_continued_contract_is_followed_by_the_next_one_of_the_same_company() {
         |_| true,
     );
     let found: Vec<_> = moves.ended.iter().map(|r| r.deals[0].id.as_str()).collect();
-    assert_eq!(found, ["10", "3"]);
+    assert_eq!(found, ["10", "8"]);
 }
 
 #[tokio::test]
@@ -675,22 +688,28 @@ async fn pages_that_vanish_all_at_once_are_not_counted() {
         );
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let service = JobReadService::for_test(base);
-    let read = |ids: Vec<u16>, known: Vec<u16>| {
+    let read = |ids: Vec<u16>, known: Option<Vec<u16>>| {
         let service = service.clone();
         async move {
             let text = |v: Vec<u16>| v.into_iter().map(|i| i.to_string());
             let rows: Vec<_> = text(ids).map(|i| (i.clone(), i)).collect();
-            read_pages(&service, &rows, &text(known).collect(), Duration::ZERO)
+            let known = known.map(|v| text(v).collect());
+            read_pages(&service, &rows, known.as_ref(), Duration::ZERO)
                 .await
                 .map(|gone| gone.len())
         }
     };
-    assert_eq!(read((8..20).collect(), vec![]).await, Ok(2));
-    assert!(read((1..10).collect(), vec![]).await.is_err());
-    assert!(read((1..20).collect(), vec![]).await.is_err());
+    assert_eq!(read((8..20).collect(), Some(vec![])).await, Ok(2));
+    assert!(read((1..20).collect(), Some(vec![])).await.is_err());
+    // 起動の直後は前の回が無いので、無いページが 3 分の 1 を超えていても受け入れる。
+    // 確かめられなかった回は、前の回に数えない（次の回も起動の直後と同じ）。
+    assert_eq!(read((1..20).collect(), None).await, Ok(9));
+    assert_eq!(Pages::new("unread").known(), None);
+    // 1 件もページが無いときは、起動の直後でも受け入れない。
+    assert!(read((1..10).collect(), None).await.is_err());
     // 前から無いと分かっているページは、急に無くなったことにしない。
-    assert_eq!(read((1..20).collect(), (1..9).collect()).await, Ok(9));
-    assert!(read(vec![10, 403], vec![]).await.is_err());
+    assert_eq!(read((1..20).collect(), Some((1..9).collect())).await, Ok(9));
+    assert!(read(vec![10, 403], None).await.is_err());
 }
 
 #[test]

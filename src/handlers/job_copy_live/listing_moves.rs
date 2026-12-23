@@ -43,7 +43,7 @@ const OVER_STAGES: [&str; 5] = [
     "52016158",
     "1082007429",
 ];
-/// 「継続済」。次の契約の案件が同じ会社にあれば終わり（`successors`）、無ければまだ契約中とみなす。
+/// 「継続済」。終わりかどうかは、同じ会社の次の案件で決める（`successors`）。次の案件が無ければ、まだ契約中とみなす。
 const CONTINUED_STAGE: &str = "66848546";
 const LIVE: &str = "掲載中";
 
@@ -278,32 +278,36 @@ fn contract_over(deal: &Deal) -> bool {
         .as_deref()
         .is_some_and(|stage| OVER_STAGES.contains(&stage))
 }
-/// 「継続済」の案件 → 同じ会社の、いま契約中の案件（いくつもあれば一番新しいもの）。
+/// 終わった契約とみなす「継続済」の案件 → 同じ会社の、いま契約中の案件（いくつもあれば一番新しいもの）。
+/// 契約中の案件が無く、会社の一番新しい案件が解約済なら、次の契約も終わっているので None。
+/// 一番新しい案件が「継続済」の会社の分は載せない（まだ契約中とみなす）。
 fn successors<'a>(
     deals: &'a [Deal],
     companies: Option<&home::CompanyMap>,
-) -> BTreeMap<&'a str, &'a str> {
+) -> BTreeMap<&'a str, Option<&'a str>> {
     let company_of = |deal: &Deal| companies.and_then(|m| m.deal_company.get(&deal.id));
     let continued = |deal: &Deal| deal.stage.as_deref() == Some(CONTINUED_STAGE);
-    let number = |id: &str| id.parse::<u64>().unwrap_or(0);
-    let open = || {
-        deals
-            .iter()
-            .filter(|d| is_delivery(d.pipeline.as_deref()) && !contract_over(d))
-    };
-    let mut newest: BTreeMap<&String, &str> = BTreeMap::new();
-    for deal in open().filter(|d| !continued(d)) {
+    // 作成日の順。後から入れ直して番号だけ新しい案件がある。同じ日なら番号の順。
+    let order = |deal: &Deal| (deal.created_at.clone(), deal.id.parse::<u64>().unwrap_or(0));
+    let mut by_company: BTreeMap<&String, Vec<&Deal>> = BTreeMap::new();
+    for deal in deals.iter().filter(|d| is_delivery(d.pipeline.as_deref())) {
         if let Some(company) = company_of(deal) {
-            let id = newest.entry(company).or_insert(&deal.id);
-            if number(&deal.id) > number(id) {
-                *id = &deal.id;
-            }
+            by_company.entry(company).or_default().push(deal);
         }
     }
-    open()
-        .filter(|d| continued(d))
-        .filter_map(|d| Some((d.id.as_str(), *newest.get(company_of(d)?)?)))
-        .collect()
+    let mut next = BTreeMap::new();
+    for deals in by_company.values() {
+        let open = deals
+            .iter()
+            .filter(|d| !contract_over(d) && !continued(d))
+            .max_by_key(|d| order(d));
+        let newest = deals.iter().max_by_key(|d| order(d));
+        if open.is_some() || newest.is_some_and(|d| contract_over(d)) {
+            let ids = deals.iter().filter(|d| continued(d));
+            next.extend(ids.map(|d| (d.id.as_str(), open.map(|o| o.id.as_str()))));
+        }
+    }
+    next
 }
 /// 求人名の終わりに近い言葉で決める、大まかな職種。「製造工場の一般事務」は事務。
 /// 決めきれない求人名は None（入れ替えとはみなさず、人が確かめる側に残す）。
@@ -482,7 +486,7 @@ pub(super) fn compute(input: &Input, in_scope: impl Fn(&str) -> bool) -> Listing
             .filter_map(|id| contract_ids.get(id).copied())
             .collect();
         if direct.is_empty() {
-            ids().filter_map(|id| next.get(id).copied()).collect()
+            ids().filter_map(|id| *next.get(id)?).collect()
         } else {
             direct
         }
@@ -870,6 +874,10 @@ impl Pages {
             gone: BTreeSet::new(),
         }
     }
+    /// 前に確かめた回でページが無かった求人。一度も確かめていなければ（起動の直後・失敗だけのとき）None。
+    fn known(&self) -> Option<&BTreeSet<String>> {
+        self.day.map(|_| &self.gone)
+    }
 }
 const PAGES_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const PAGES_FAILURE_TTL: Duration = Duration::from_secs(60 * 60);
@@ -923,8 +931,9 @@ fn pages(service: &JobReadService, records: &[Listing]) -> Arc<Pages> {
         service.hs = service.hs.background();
         tokio::spawn(async move {
             let _running = Running;
-            let known = lock().done.as_ref().map(|d| d.1.gone.clone());
-            let read = read_pages(&service, &rows, &known.unwrap_or_default(), PAGE_GAP).await;
+            let before = lock().done.as_ref().map(|d| d.1.clone());
+            let known = before.as_ref().and_then(|pages| pages.known());
+            let read = read_pages(&service, &rows, known, PAGE_GAP).await;
             let mut cache = lock();
             let next = match (read, &cache.done) {
                 (Ok(gone), _) => Pages {
@@ -952,11 +961,11 @@ fn pages(service: &JobReadService, records: &[Listing]) -> Arc<Pages> {
         .as_ref()
         .map_or_else(|| Arc::new(Pages::new("checking")), |d| d.1.clone())
 }
-/// `rows` = (HubSpot の求人 ID, 媒体の求人 ID)。`known` = 前の回でページが無かった求人。ログインはしない。403・429 で弾かれたら、そこで止める（回避しない）。
+/// `rows` = (HubSpot の求人 ID, 媒体の求人 ID)。`known` = 前の回でページが無かった求人（`Pages::known`）。ログインはしない。403・429 で弾かれたら、そこで止める（回避しない）。
 async fn read_pages(
     service: &JobReadService,
     rows: &[(String, String)],
-    known: &BTreeSet<String>,
+    known: Option<&BTreeSet<String>>,
     gap: Duration,
 ) -> Result<BTreeSet<String>, &'static str> {
     let ids: Vec<String> = rows.iter().map(|(id, _)| id.clone()).collect();
@@ -1001,6 +1010,15 @@ async fn read_pages(
     if read * 2 < rows.len() {
         return Err("開けないページが多い");
     }
+    // 前の回が無ければ、前から無かったのか新しく無くなったのか分からないので、数えない。
+    // ただし 1 件もページが無い回は、媒体の側の変化とみなす。
+    let Some(known) = known else {
+        return if gone.len() >= PAGES_LOST_MIN && gone.len() == read {
+            Err("どのページも無い")
+        } else {
+            Ok(gone)
+        };
+    };
     let lost = gone.difference(known).count();
     let left = read - (gone.len() - lost);
     if lost >= PAGES_LOST_MIN && lost * PAGES_LOST_SHARE > left {
