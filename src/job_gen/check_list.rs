@@ -939,7 +939,8 @@ pub fn build(
             .iter()
             .position(|l| {
                 let n: String = l.nfkc().collect();
-                n.contains(phrase) || phrase.contains(n.trim())
+                let n = n.trim();
+                !n.is_empty() && (n.contains(phrase) || phrase.contains(n))
             })
             .map(|i| source_context(&lines, i))
             .unwrap_or_default();

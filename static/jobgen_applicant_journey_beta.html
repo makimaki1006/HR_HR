@@ -246,7 +246,8 @@
     .chkitem .chkcol{font-size:12.5px}
     .chkitem .chkcol>b{display:block;font-size:11.5px;color:var(--mid);margin-bottom:3px}
     .chksent{border-left:3px solid #0072B2;padding:3px 8px;margin:0 0 6px;background:color-mix(in srgb,#0072B2 6%,transparent)}
-    .chksent.removed{text-decoration:line-through;border-left-style:dashed}
+    .chksent.removed{border-left-style:dashed}
+    .chksent.removed .chktext{text-decoration:line-through;color:#777}
     .chkctl{display:flex;gap:10px;flex-wrap:wrap;margin-top:3px;font-size:12px}
     .chkctl textarea,.chkctl input[type=text]{width:100%;font:inherit;font-size:12.5px;padding:4px 6px}
     .chksrc{margin:0;padding:4px 8px;background:color-mix(in srgb,var(--mid) 6%,transparent);border-radius:6px;list-style:none}
@@ -255,7 +256,7 @@
     .chksrc li.r-before,.chksrc li.r-after,.chksrc li.r-between{color:#555}
     .chksrc li.r-match{background:color-mix(in srgb,#E69F00 22%,transparent);border-left:3px solid #E69F00;padding-left:5px}
     .chksrc li .rl{font-size:10.5px;color:#777;margin-right:6px}
-    mark.chkmark{background:none;border-bottom:2px solid #0072B2;padding:0}
+    mark.chkmark{background:none;color:inherit;border-bottom:2px solid #0072B2;padding:0}
     mark.chkmark.removed{text-decoration:line-through;border-bottom-style:dashed;color:#777}
     #postingCopyBtn[disabled]{opacity:.55;cursor:not-allowed}
     /* ツールチップと辞書カードは body 直下の単一要素（部品が生成する） */
@@ -1248,13 +1249,13 @@
       left=`<div class="chkctl"><label style="width:100%">決まった入社時の勤務先（事業所の名前と住所）<input type="text" data-chk="${esc(item.id)}" data-role="workplace" value="${esc(d?.text||"")}" placeholder="例: 〇〇工場（〇〇県〇〇市…）"></label></div>`;
     }else if(item.kind==="brand"){
       const lines=d?.lines||[];
-      left=(item.sentences||[]).map((s,i)=>`<div class="chksent${lines.includes(s.text)?" removed":""}">${esc(s.text)}<div class="chkctl"><label><input type="checkbox" data-chk="${esc(item.id)}" data-role="brandline" data-i="${i}"${lines.includes(s.text)?" checked":""}>他社名なので外す</label></div></div>`).join("")||'<p class="hint">確かめる行はありません。</p>';
+      left=(item.sentences||[]).map((s,i)=>`<div class="chksent${lines.includes(s.text)?" removed":""}"><span class="chktext">${esc(s.text)}</span><div class="chkctl"><label><input type="checkbox" data-chk="${esc(item.id)}" data-role="brandline" data-i="${i}"${lines.includes(s.text)?" checked":""}>他社名なので外す</label></div></div>`).join("")||'<p class="hint">確かめる行はありません。</p>';
       left+=`<div class="chkctl"><label><input type="checkbox" data-chk="${esc(item.id)}" data-role="brandok"${d?.confirmed?" checked":""}>他社のサービス名・施設名が無いか確かめた（外す行には印を付けた）</label></div>`;
     }else{
       left=item.sentences.map((s,i)=>{
         const x=(d?.sentences||[])[i]||{};
         const name=`chk-${item.id}-${i}`;
-        return `<div class="chksent${x.action==="remove"?" removed":""}"><span class="hint">${esc(s.location)}</span><br>${esc(s.text)}
+        return `<div class="chksent${x.action==="remove"?" removed":""}"><span class="hint">${esc(s.location)}</span><br><span class="chktext">${esc(s.text)}</span>
           <div class="chkctl">
             <label><input type="radio" name="${name}" data-chk="${esc(item.id)}" data-role="act" data-i="${i}" value="ok"${x.action==="ok"?" checked":""}>元と合っている</label>
             <label><input type="radio" name="${name}" data-chk="${esc(item.id)}" data-role="act" data-i="${i}" value="remove"${x.action==="remove"?" checked":""}>外す</label>
