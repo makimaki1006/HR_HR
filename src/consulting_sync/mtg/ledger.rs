@@ -204,18 +204,45 @@ fn token_param(v: &Value) -> Option<String> {
         .map(|t| urlencoding::encode(t).into_owned())
 }
 
-/// 有効なユーザーのうち、部署が `depts` のどれか (Python の `list_users`)
-pub async fn list_users(z: &Z<'_>, depts: &[String]) -> Result<Vec<Value>, ZoomError> {
+/// 台帳の段の失敗
+#[derive(Debug)]
+pub enum LedgerError {
+    Zoom(ZoomError),
+    /// 設定・応答の形がおかしいので止める
+    Stop(String),
+}
+
+impl From<ZoomError> for LedgerError {
+    fn from(e: ZoomError) -> Self {
+        Self::Zoom(e)
+    }
+}
+
+/// 利用者の一覧を読む上限のページ数。届いたら途中で切れたとみなして止める
+const USER_PAGES: usize = 100;
+
+/// 有効なユーザーのうち、部署が `depts` のどれか (Python の `list_users`)。
+/// Python は 1 つの部署名を中で 2 つの名前に広げる。Rust は設定に書いた名前だけを使うので、
+/// 書き漏れを見つけるために次のときは止める:
+/// - 設定した部署名のどれかに合う人が 0 人
+/// - 設定に無い部署名で、設定した名前を含む (または含まれる) ものを持つ人がいる
+pub async fn list_users(z: &Z<'_>, depts: &[String]) -> Result<Vec<Value>, LedgerError> {
+    if depts.is_empty() {
+        return Err(LedgerError::Stop(
+            "録画を読む部署が設定されていません".into(),
+        ));
+    }
     let mut users = Vec::new();
     let mut token: Option<String> = None;
-    for _ in 0..100 {
+    let mut done = false;
+    for _ in 0..USER_PAGES {
         let mut path = "/users?page_size=300&status=active".to_string();
         if let Some(t) = &token {
             path.push_str(&format!("&next_page_token={t}"));
         }
         let (st, v) = z.get(&path).await?;
         if st != 200 {
-            return Err(ZoomError::Transient(format!("users http {st}")));
+            return Err(ZoomError::Transient(format!("users http {st}")).into());
         }
         users.extend(
             v.get("users")
@@ -225,13 +252,58 @@ pub async fn list_users(z: &Z<'_>, depts: &[String]) -> Result<Vec<Value>, ZoomE
         );
         match token_param(&v) {
             Some(t) => token = Some(t),
-            None => break,
+            None => {
+                done = true;
+                break;
+            }
         }
     }
+    if !done {
+        return Err(LedgerError::Stop(format!(
+            "Zoom の利用者の一覧が {USER_PAGES} ページで終わりませんでした"
+        )));
+    }
+    check_depts(&users, depts)?;
     Ok(users
         .into_iter()
         .filter(|u| depts.iter().any(|d| d == &s(u, "dept")))
         .collect())
+}
+
+/// 部署の設定の書き漏れを見つける (名前は出さない)
+fn check_depts(users: &[Value], depts: &[String]) -> Result<(), LedgerError> {
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    let mut similar = HashSet::new();
+    for u in users {
+        let d = u.get("dept").and_then(Value::as_str).unwrap_or("").trim();
+        if d.is_empty() {
+            continue;
+        }
+        if let Some(c) = depts.iter().find(|c| c.as_str() == d) {
+            *seen.entry(c.as_str()).or_default() += 1;
+        } else if depts
+            .iter()
+            .any(|c| c.contains(d) || d.contains(c.as_str()))
+        {
+            similar.insert(d.to_string());
+        }
+    }
+    let missing = depts
+        .iter()
+        .filter(|c| !seen.contains_key(c.as_str()))
+        .count();
+    if missing > 0 {
+        return Err(LedgerError::Stop(format!(
+            "設定した部署のうち {missing} つに合う人が Zoom にいません (部署名の誤り)"
+        )));
+    }
+    if !similar.is_empty() {
+        return Err(LedgerError::Stop(format!(
+            "設定に無い似た部署名が {} つあります。CONSULTING_ZOOM_DEPTS に足すか確かめてください",
+            similar.len()
+        )));
+    }
+    Ok(())
 }
 
 /// ユーザーごと・30 日ごとの録画の一覧 (Python の `list_recordings`)。権限の無いユーザーは空
@@ -470,7 +542,7 @@ pub async fn refresh(
     since: NaiveDate,
     today: NaiveDate,
     now: DateTime<Utc>,
-) -> Result<LedgerOutcome, ZoomError> {
+) -> Result<LedgerOutcome, LedgerError> {
     let users = list_users(z, input.depts).await?;
     let raw = list_recordings(z, &users, since - chrono::Duration::days(1), today).await?;
     let since_s = since.to_string();

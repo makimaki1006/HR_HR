@@ -256,9 +256,17 @@ async fn run_c3(
                     t.cols.len()
                 );
             }
+            for b in &o.write_blockers {
+                println!("[c3 blocker] {b}");
+            }
             println!(
-                "[c3 result] status=ok since={} hubspot_requests={} zoom_requests={} took={}s",
-                o.since, o.hubspot_requests, o.zoom_requests, o.took_secs
+                "[c3 result] status=ok since={} ready_to_write={} artifacts={} hubspot_requests={} zoom_requests={} took={}s",
+                o.since,
+                o.ready_to_write,
+                o.artifacts.len(),
+                o.hubspot_requests,
+                o.zoom_requests,
+                o.took_secs
             );
             if let Some(path) = dump {
                 let v = serde_json::json!({"outcome": o, "tables": o.tables, "changed_signals": o.changed_signals});
@@ -348,10 +356,15 @@ async fn run_c4(
                     t.cols.len()
                 );
             }
+            for b in &o.write_blockers {
+                println!("[c4 blocker] {b}");
+            }
             println!(
-                "[c4 result] status=ok since={} mtg_since={} linked={} waiting={} hubspot_requests={} zoom_requests={} took={}s",
+                "[c4 result] status=ok since={} mtg_since={} ready_to_write={} artifacts={} linked={} waiting={} hubspot_requests={} zoom_requests={} took={}s",
                 o.since,
                 o.mtg_since,
+                o.ready_to_write,
+                o.artifacts.len(),
                 o.linked.len(),
                 o.waiting.len(),
                 o.hubspot_requests,
@@ -368,6 +381,7 @@ async fn run_c4(
                     "handovers": o.handovers,
                     "recording_links": o.c3.recording_links,
                     "ledger": o.ledger,
+                    "artifacts": o.artifacts,
                 });
                 std::fs::write(&path, serde_json::to_vec(&v).unwrap_or_default())
                     .unwrap_or_else(|e| eprintln!("{path} に書けません: {e}"));

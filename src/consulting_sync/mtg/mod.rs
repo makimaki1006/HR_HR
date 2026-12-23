@@ -20,7 +20,7 @@ use serde_json::{json, Map, Value};
 use self::link::{s, LDeal, LinkInput, LinkReport, Row};
 use self::sheet::Handover;
 use super::mail::{self, state_artifacts, C3Error, C3Outcome};
-use super::{Previous, Table};
+use super::{Previous, Table, WriteKind};
 use crate::crm::talk_review::zoom::{ZoomClient, ZoomError};
 use crate::hubspot::{HubSpotClient, HubSpotError};
 
@@ -38,6 +38,8 @@ const A_REVIEWS: &str = "consulting_mtg/link_zero/reviews.json";
 const A_SIGNALS: &str = "consulting_mtg/link_zero/link_signals.json";
 const A_CHOICES: &str = "consulting_mtg/link_zero/deal_choices.json";
 const A_FAILURES: &str = "consulting_dashboard/failures.json";
+/// 手で選んだ取引を読むページの上限 (100 件ずつ)
+const MANUAL_PAGES: usize = 200;
 
 #[derive(Debug)]
 pub enum C4Error {
@@ -68,6 +70,14 @@ impl From<ZoomError> for C4Error {
         Self::Zoom(e)
     }
 }
+impl From<ledger::LedgerError> for C4Error {
+    fn from(e: ledger::LedgerError) -> Self {
+        match e {
+            ledger::LedgerError::Zoom(z) => Self::Zoom(z),
+            ledger::LedgerError::Stop(s) => Self::Stopped(s),
+        }
+    }
+}
 impl From<C3Error> for C4Error {
     fn from(e: C3Error) -> Self {
         Self::C3(e)
@@ -94,6 +104,9 @@ pub struct C4Outcome {
     /// 最新にした台帳
     #[serde(skip)]
     pub ledger: Vec<Value>,
+    /// 次の夜へ引き継ぐファイル (C3 の分を含む。`CS_日次状態` に入れるパス → 中身)
+    #[serde(skip)]
+    pub artifacts: BTreeMap<String, String>,
     pub since: String,
     pub mtg_since: String,
     pub link: LinkReport,
@@ -102,6 +115,10 @@ pub struct C4Outcome {
     pub hubspot_requests: u32,
     pub zoom_requests: u32,
     pub took_secs: u64,
+    /// 書いてよい形か (C3 の分を含む)
+    pub ready_to_write: bool,
+    /// 書いてはいけない理由 (空なら書いてよい)
+    pub write_blockers: Vec<String>,
 }
 
 fn jsonl(s: Option<&String>) -> Result<Vec<Value>, C4Error> {
@@ -185,10 +202,13 @@ fn merge_owner_history(previous: Option<&String>, fresh: &Value) -> Result<Value
 }
 
 /// 担当者が手で選んだ取引を持つ取引 (Python の `manual_links.fetch_deals`。読むだけ)
-async fn fetch_manual(hs: &mail::Hs<'_>) -> Result<Vec<Value>, HubSpotError> {
+async fn fetch_manual(hs: &mail::Hs<'_>) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     let mut after: Option<String> = None;
-    for _ in 0..200 {
+    for page in 0.. {
+        if page == MANUAL_PAGES {
+            return Err(format!("{MANUAL_PAGES} ページで読み終わりませんでした"));
+        }
         let mut body = json!({
             "filterGroups": [{"filters": [{"propertyName": "mtg_manual_links", "operator": "HAS_PROPERTY"}]}],
             "properties": ["dealname", "mtg_manual_links"],
@@ -199,7 +219,10 @@ async fn fetch_manual(hs: &mail::Hs<'_>) -> Result<Vec<Value>, HubSpotError> {
             body["after"] = json!(a);
         }
         let c = hs.client;
-        let j = hs.retry(|| c.search("deals", body.clone())).await?;
+        let j = hs
+            .retry(|| c.search("deals", body.clone()))
+            .await
+            .map_err(|e| e.to_string())?;
         out.extend(
             j.get("results")
                 .and_then(Value::as_array)
@@ -282,7 +305,9 @@ pub async fn build_c4(
     let base_rows = sheet::table_maps(mtg_base);
     let mut extracted: HashMap<String, Value> = HashMap::new();
     let mut done: HashSet<String> = HashSet::new();
-    for e in jsonl(arts.get(A_EXTRACTED))? {
+    // 次の夜へ引き継ぐ `consulting_extracted_main.jsonl` (前の行のまま + 補った行。Python と同じ並び)
+    let mut extracted_next: Vec<Value> = jsonl(arts.get(A_EXTRACTED))?;
+    for e in extracted_next.clone() {
         let u = s(&e, "uuid");
         done.insert(u.clone());
         if !u.is_empty() {
@@ -301,13 +326,19 @@ pub async fn build_c4(
         match parse_extracted(&s(&Value::Object(r.clone()), "抽出")) {
             Some(mut m) => {
                 m.insert("uuid".into(), json!(uid));
+                extracted_next.push(Value::Object(m.clone()));
                 extracted.insert(uid.clone(), Value::Object(m));
                 done.insert(uid);
                 seeded += 1;
             }
-            None => out
-                .warnings
-                .push("前回の CS_MTG の「抽出」に読めない値があります".into()),
+            // Python はここで止まる。書く回は止め、書かない回は警告にする
+            None => {
+                let m = "前回の CS_MTG の「抽出」に読めない値があります".to_string();
+                if !out.write_blockers.contains(&m) {
+                    out.write_blockers.push(m.clone());
+                }
+                out.warnings.push(m);
+            }
         }
     }
     out.stats
@@ -362,10 +393,12 @@ pub async fn build_c4(
             have,
             consultant_emails,
             held,
-            attempts: arts
-                .get(A_ATTEMPTS)
-                .and_then(|t| serde_json::from_str(t).ok())
-                .unwrap_or(json!({})),
+            attempts: match arts.get(A_ATTEMPTS) {
+                // 壊れていたら空にせず止める (Python も json.loads で止まる)
+                Some(t) => serde_json::from_str(t)
+                    .map_err(|_| C4Error::Stopped(format!("{A_ATTEMPTS} が読めません")))?,
+                None => json!({}),
+            },
             depts: &input.depts,
         },
         mtg_since,
@@ -460,12 +493,30 @@ pub async fn build_c4(
     let manual = match fetch_manual(&hs).await {
         Ok(v) => Some(v),
         Err(e) => {
-            out.warnings.push(format!(
-                "手で選んだ取引を読めませんでした ({e})。手の結び付けなしで続けます"
-            ));
+            let m = format!("手で選んだ取引を読めませんでした ({e})");
+            out.warnings
+                .push(format!("{m}。手の結び付けなしで続けます"));
+            // 手の結び付けが外れた表で上書きしない
+            out.write_blockers.push(m);
             None
         }
     };
+    let signals = json_obj(&arts, A_SIGNALS)?;
+    let choices = json_obj(&arts, A_CHOICES)?;
+    // 印が前の夜の読みのどれとも合わなければ、Python 側で読み方が変わって印が古い。書く回は止める
+    for (what, rows, stamp) in [
+        ("会社名の読み取り", &signals, &input.signals_stamp),
+        ("取引の選択", &choices, &input.choices_stamp),
+    ] {
+        if !stamp.is_empty()
+            && !rows.is_empty()
+            && !rows.values().any(|v| s(v, "policy_sha256") == *stamp)
+        {
+            out.write_blockers.push(format!(
+                "{what}の印が前の夜の結果のどれとも合いません (Python 側の印が変わった可能性)"
+            ));
+        }
+    }
     let (linked, waiting, report): (Vec<Row>, Vec<Row>, LinkReport) = link::run(LinkInput {
         ledger: &lo.ledger,
         deals,
@@ -473,24 +524,30 @@ pub async fn build_c4(
         mail: mail_ix,
         old_by,
         reviews: json_obj(&arts, A_REVIEWS)?,
-        signals: json_obj(&arts, A_SIGNALS)?,
-        choices: json_obj(&arts, A_CHOICES)?,
+        signals,
+        choices,
         signals_stamp: input.signals_stamp.clone(),
         choices_stamp: input.choices_stamp.clone(),
         manual,
-        failures: arts
-            .get(A_FAILURES)
-            .and_then(|t| serde_json::from_str(t).ok())
-            .unwrap_or(json!({})),
+        failures: match arts.get(A_FAILURES) {
+            Some(t) => serde_json::from_str(t)
+                .map_err(|_| C4Error::Stopped(format!("{A_FAILURES} が読めません")))?,
+            None => json!({}),
+        },
         today: today.to_string(),
     });
+    // 印が無いと AI の読みで付いた結び付けが外れる。書く回は止める
     if input.signals_stamp.is_empty() {
         out.warnings
             .push("会社名の読み取りの印が未設定なので、その結果は使っていません".into());
+        out.write_blockers
+            .push("会社名の読み取りの印 (CONSULTING_LINK_SIGNALS_STAMP) がありません".into());
     }
     if input.choices_stamp.is_empty() {
         out.warnings
             .push("取引の選択の印が未設定なので、その結果は使っていません".into());
+        out.write_blockers
+            .push("取引の選択の印 (CONSULTING_DEAL_CHOICE_STAMP) がありません".into());
     }
 
     // 表
@@ -516,6 +573,30 @@ pub async fn build_c4(
     out.tables.insert(TAB_WAIT.into(), wait_table);
     out.tables.insert(TAB_HANDOVER.into(), handover_table);
 
+    for (n, kind, create) in [
+        (TAB_MTG, WriteKind::Appended, false),
+        (TAB_HANDOVER, WriteKind::Growing, false),
+        (TAB_WAIT, WriteKind::Free, true),
+    ] {
+        if let Err(e) = super::write_ready(n, &out.tables[n], prev, kind, create) {
+            out.write_blockers.push(e);
+        }
+    }
+    out.write_blockers.extend(c3.write_blockers.iter().cloned());
+    out.ready_to_write = out.write_blockers.is_empty();
+    // 次の夜へ (C3 の分 + 台帳・読もうとした回数・抽出・担当の変更履歴)
+    out.artifacts = c3.artifacts.clone();
+    out.artifacts.insert(
+        A_LEDGER.into(),
+        crate::consulting_sync::state::lines(lo.ledger.iter()),
+    );
+    out.artifacts
+        .insert(A_ATTEMPTS.into(), lo.attempts.to_string());
+    out.artifacts.insert(
+        A_EXTRACTED.into(),
+        crate::consulting_sync::state::lines(extracted_next.iter()),
+    );
+    out.artifacts.insert(A_OWNER.into(), oh.to_string());
     out.linked = linked.into_iter().map(|r| r.cells).collect();
     out.waiting = waiting.into_iter().map(|r| r.cells).collect();
     out.handovers = handovers;

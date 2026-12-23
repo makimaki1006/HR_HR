@@ -98,6 +98,10 @@ const A_REPOINT: &str = "consulting_mtg_mail/repoint_mails.jsonl";
 const A_ZOOM_CACHE: &str = "consulting_mtg_mail/zoom_cache.json";
 const A_ZOOM_CACHE_DATE: &str = "consulting_mtg_mail/zoom_cache_date.json";
 const A_READ_RETRY: &str = "consulting_dashboard/read_retry.json";
+const A_MAIL_HISTORY: &str = "consulting_mtg_mail/mail_history.jsonl";
+const A_ZOOM_HELD: &str = "consulting_mtg_mail/zoom_held_dates.json";
+const A_RECORDING_LINKS: &str = "consulting_mtg_mail/recording_id_links.jsonl";
+const A_TOPIC_CONFLICTS: &str = "consulting_mtg_mail/id_topic_conflicts.jsonl";
 
 /// C3 が止まった理由
 #[derive(Debug)]
@@ -143,45 +147,25 @@ pub struct C3Outcome {
     /// 案内メールの会議番号で取引が分かる録画 (`recording_id_links.jsonl`。台帳を渡したときだけ)
     #[serde(skip)]
     pub recording_links: Vec<Value>,
+    /// 次の夜へ引き継ぐファイル (`CS_日次状態` に入れるパス → 中身)。Python の `nightly_delta.py` と
+    /// `history.py` が書くもの
+    #[serde(skip)]
+    pub artifacts: BTreeMap<String, String>,
     pub since: String,
     pub warnings: Vec<String>,
     pub stats: BTreeMap<String, String>,
     pub hubspot_requests: u32,
     pub zoom_requests: u32,
     pub took_secs: u64,
+    /// 書いてよい形か (前回の表との確かめが全部通ったか)
+    pub ready_to_write: bool,
+    /// 書いてはいけない理由 (空なら書いてよい)
+    pub write_blockers: Vec<String>,
 }
 
 /// `CS_日次状態` (gzip の JSON を base64 で分けた行) の中のファイル (パス → 中身の文字)
 pub fn state_artifacts(t: &Table) -> Result<HashMap<String, String>, String> {
-    let col = |n: &str| t.cols.iter().position(|c| c == n);
-    let (Some(pi), Some(di)) = (col("part"), col("data")) else {
-        return Err(format!("{STATE_TABLE}: 列が足りません"));
-    };
-    let mut parts: Vec<(i64, &str)> = Vec::new();
-    for r in &t.rows {
-        let p = r
-            .get(pi)
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .ok_or_else(|| format!("{STATE_TABLE}: 番号が読めません"))?;
-        parts.push((p as i64, r.get(di).map(String::as_str).unwrap_or("")));
-    }
-    parts.sort_by_key(|p| p.0);
-    if parts.is_empty() || parts.iter().enumerate().any(|(i, p)| p.0 != i as i64) {
-        return Err(format!("{STATE_TABLE}: 途中が欠けています"));
-    }
-    let joined: String = parts.iter().map(|p| p.1).collect();
-    use base64::Engine as _;
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(joined.as_bytes())
-        .map_err(|_| format!("{STATE_TABLE}: 読めません"))?;
-    #[derive(serde::Deserialize)]
-    struct State {
-        #[serde(default)]
-        artifacts: HashMap<String, String>,
-    }
-    let st: State = serde_json::from_reader(flate2::read::GzDecoder::new(&raw[..]))
-        .map_err(|_| format!("{STATE_TABLE}: 中身が読めません"))?;
-    Ok(st.artifacts)
+    Ok(super::state::decode(t)?.artifacts)
 }
 
 pub(crate) fn jsonl(s: Option<&String>) -> Result<Vec<Value>, String> {
@@ -715,7 +699,9 @@ pub async fn build_c3(
         .unwrap_or_default();
     let read_retry: Value = arts
         .get(A_READ_RETRY)
-        .and_then(|s| serde_json::from_str(s).ok())
+        .map(|s| serde_json::from_str(s))
+        .transpose()
+        .map_err(|_| C3Error::Stopped("read_retry.json が読めません".into()))?
         .unwrap_or(Value::Null);
     let retry_pending: BTreeSet<String> = read_retry
         .get("pending")
@@ -771,7 +757,9 @@ pub async fn build_c3(
     }
     let backlog: BTreeSet<String> = arts
         .get(A_BACKLOG)
-        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .map(|s| serde_json::from_str::<Vec<String>>(s))
+        .transpose()
+        .map_err(|_| C3Error::Stopped("nightly_body_backlog.json が読めません".into()))?
         .unwrap_or_default()
         .into_iter()
         .collect();
@@ -875,6 +863,32 @@ pub async fn build_c3(
             }
         }
     }
+    // 次の夜へ (件名・向きは残さない。Python と同じ)
+    let backlog_next: BTreeSet<&String> = pending
+        .iter()
+        .filter(|m| !object_set.contains(m.as_str()))
+        .collect();
+    let hits_next: Vec<Value> = hits
+        .iter()
+        .map(|h| {
+            let mut h = h.clone();
+            if let Some(m) = h.as_object_mut() {
+                m.remove("subject");
+                m.remove("direction");
+            }
+            h
+        })
+        .collect();
+    out.artifacts.insert(
+        A_SIGNALS.into(),
+        super::state::lines(sig_order.iter().map(|m| &signals[m])),
+    );
+    out.artifacts
+        .insert(A_REPOINT.into(), super::state::lines(repoint.values()));
+    out.artifacts
+        .insert(A_HITS.into(), super::state::lines(hits_next.iter()));
+    out.artifacts
+        .insert(A_BACKLOG.into(), json!(backlog_next).to_string());
     let mut grouped: HashMap<String, Vec<&Value>> = HashMap::new();
     for h in &hits {
         grouped.entry(sv(h, "deal_id")).or_default().push(h);
@@ -1498,6 +1512,46 @@ pub async fn build_c3(
         .iter()
         .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
         .collect();
+    {
+        let a = &mut out.artifacts;
+        a.insert(
+            A_EVIDENCE.into(),
+            super::state::lines(out.zoom_evidence.iter()),
+        );
+        a.insert(A_EVIDENCE_VERSION.into(), ZOOM_EVIDENCE_VERSION.to_string());
+        a.insert(
+            A_GRAPH.into(),
+            serde_json::to_string(&out.graph).expect("JSON"),
+        );
+        a.insert(A_ZOOM_CACHE.into(), cache.to_json().to_string());
+        if let Some(d) = arts.get(A_ZOOM_CACHE_DATE) {
+            a.insert(A_ZOOM_CACHE_DATE.into(), d.clone());
+        }
+        a.insert(
+            A_MAIL_HISTORY.into(),
+            super::state::lines(super::state::records(&out.tables[TAB_HISTORY]).iter()),
+        );
+        a.insert(
+            A_ZOOM_HELD.into(),
+            Value::Array(super::state::records(&out.tables[TAB_ZOOM])).to_string(),
+        );
+        a.insert(
+            A_RECORDING_LINKS.into(),
+            super::state::lines(out.recording_links.iter()),
+        );
+        a.insert(
+            A_TOPIC_CONFLICTS.into(),
+            super::state::lines(r.id_topic_conflicts.borrow().values()),
+        );
+    }
+    for n in [TAB_HISTORY, TAB_MAIL_DATES, TAB_ZOOM] {
+        if let Err(e) =
+            super::write_ready(n, &out.tables[n], previous, super::WriteKind::Rebuilt, true)
+        {
+            out.write_blockers.push(e);
+        }
+    }
+    out.ready_to_write = out.write_blockers.is_empty();
     out.hubspot_requests = hs.requests.get();
     out.zoom_requests = *cache.requests.borrow() + pmi_requests;
     out.took_secs = started.elapsed().as_secs();

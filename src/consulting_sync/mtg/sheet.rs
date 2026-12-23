@@ -787,12 +787,12 @@ pub fn handovers(
                 .any(|(_, o)| oid.as_deref() == Some(o.as_str()));
             let (mut lag, mut reflected) = (None, "反映なし");
             if !same.is_empty() {
-                let mut best = same[0];
-                for d in &same {
-                    if (*d - t).num_days().abs() < (best - t).num_days().abs() {
-                        best = *d;
-                    }
-                }
+                // 同じ近さなら早い日 (取引の並びに左右されないように)
+                let best = same
+                    .iter()
+                    .copied()
+                    .min_by_key(|d| ((*d - t).num_days().abs(), *d))
+                    .expect("空でない");
                 lag = Some((best - t).num_days());
                 reflected = "人の操作で反映";
             } else if same_all {

@@ -12,6 +12,7 @@ pub mod mtg;
 pub mod pyfmt;
 pub mod renewal;
 pub mod stages;
+pub mod state;
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -146,6 +147,64 @@ pub fn check_previous(name: &str, cols: &[String], previous: &Previous) -> Resul
             prev.rows.len()
         )),
         Some(_) => Ok(()),
+    }
+}
+
+/// 書く段に渡してよい表か (Python の `sheet_transaction.validate` と `finalize` の確かめ)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteKind {
+    /// 毎回作り直す表。前回より 2 割を超えて減ったら止める
+    Rebuilt,
+    /// 前回の行を残して足す表。前回が 0 行で読めたとき・前回より減ったときは止める
+    Appended,
+    /// 前回の行を残して足す表のうち、前回が 0 行でもよいもの (担当交代)。減ったら止める
+    Growing,
+    /// 行が 0 でもよい表 (結び付け待ち)。列と前回の読み取りだけ見る
+    Free,
+}
+
+/// `may_create`: 前回の表が無くてもよい (Python が新しく作るのを許している表)
+pub fn write_ready(
+    name: &str,
+    new: &Table,
+    previous: &Previous,
+    kind: WriteKind,
+    may_create: bool,
+) -> Result<(), String> {
+    let Some(prev) = previous.tables.get(name) else {
+        return if may_create {
+            Ok(())
+        } else {
+            Err(format!("{name}: 前回の表を読めていません"))
+        };
+    };
+    if prev.cols != new.cols {
+        return Err(format!(
+            "{name}: 列の並びが前回と違います (前回 {} 列・今 {} 列)",
+            prev.cols.len(),
+            new.cols.len()
+        ));
+    }
+    match previous.recorded_rows.get(name) {
+        None => return Err(format!("{name}: 前回書いた行数が CS_メタ にありません")),
+        Some(&n) if n != prev.rows.len() => {
+            return Err(format!(
+                "{name}: 前回の表が途中までしか読めていません ({} 行。前回書いたのは {n} 行)",
+                prev.rows.len()
+            ))
+        }
+        Some(_) => {}
+    }
+    let (old, now) = (prev.rows.len(), new.rows.len());
+    match kind {
+        WriteKind::Rebuilt if (now as f64) < old as f64 * 0.8 => Err(format!(
+            "{name}: 前回より 2 割を超えて減りました ({old} → {now} 行)"
+        )),
+        WriteKind::Appended if old == 0 => Err(format!("{name}: 前回の表に行がありません")),
+        WriteKind::Appended | WriteKind::Growing if now < old => Err(format!(
+            "{name}: 前回の行を残して足す表なのに減りました ({old} → {now} 行)"
+        )),
+        _ => Ok(()),
     }
 }
 

@@ -15,6 +15,10 @@ use super::resolver::{
 };
 use super::text::{parse_ts, py_iso};
 use super::zcache::{participants_path, quote, ZoomCache};
+use futures::{StreamExt as _, TryStreamExt as _};
+
+/// Zoom を一度に呼ぶ数
+const ZOOM_WORKERS: usize = 6;
 
 pub const TOPIC_LABEL: &str = "Zoomの件名の会社名で確認";
 pub const NUMBER_LABEL: &str = "事実";
@@ -504,8 +508,11 @@ pub async fn run(
     // 会議の一覧 (uuid が重なれば後の人で上書きし、並びは最初に出た位置)
     let mut meetings: Vec<Meeting> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
-    let lists =
-        futures::future::try_join_all(hosts.keys().map(|e| fetch_user_meetings(cache, e, end)))
+    // 一度に呼ぶ数は Python の `topic_link` (6 本) に合わせる。並びは入れた順のまま
+    let lists: Vec<_> =
+        futures::stream::iter(hosts.keys().map(|e| fetch_user_meetings(cache, e, end)))
+            .buffered(ZOOM_WORKERS)
+            .try_collect()
             .await?;
     for lst in lists {
         for m in lst {
@@ -540,8 +547,10 @@ pub async fn run(
         .iter()
         .filter(|m| !have.contains_key(m.uuid.as_str()) && !named(m).is_empty())
         .collect();
-    let got =
-        futures::future::try_join_all(fresh.iter().map(|m| fetch_participants(cache, &m.uuid)))
+    let got: Vec<_> =
+        futures::stream::iter(fresh.iter().map(|m| fetch_participants(cache, &m.uuid)))
+            .buffered(ZOOM_WORKERS)
+            .try_collect()
             .await?;
     for (m, p) in fresh.iter().zip(got) {
         parts_cache.insert(m.uuid.clone(), p);

@@ -408,6 +408,18 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | `CONSULTING_SPREADSHEET_ID` | 未設定 (`SPREADSHEET_ID` を読む) | 画面が `CS_` のタブを読むスプレッドシート。コンサルKPI・コンサルKPI v2・案件管理・架電クオリティのデータブラウザ・鮮度の見張りは同じクライアントを使うので、1 つの設定で全部が切り替わる。`CS_` 以外のタブは今までどおり `SPREADSHEET_ID` から読む。起動ログに「CS_ のタブは 専用のシート / 共通のシート から読みます」を出す (ID は出さない) |
 | `CONSULTING_WRITE_SPREADSHEET_ID` | `CONSULTING_SPREADSHEET_ID` → `SPREADSHEET_ID` | コンサルKPI の表を書くスプレッドシート (HR_HR の夜の更新。いまは書く段が無く、`consulting_sync --previous-from-sheet` が前回の表をここから読むだけ)。読み先と同じでよい。切り替えのあいだ書き先だけ先に移すときに分ける |
 
+### コンサルKPI の夜の更新を作る段 (`src/consulting_sync/`、2026-12-24)
+
+`consulting_sync` (手元の確かめ) と、これから足す定時の実行が読む。値は社内の情報なので、Render の設定と手元の鍵ファイルにだけ置き、リポジトリには書かない。
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `CONSULTING_INTERNAL_DOMAINS` | 空 (メールの段を止める) | 社内のメールのドメイン (カンマ区切り)。社内の人どうしのメールと、社外の相手を分けるのに使う。**会社で使っているドメインを全部書く** (1 つでも抜けると、そのドメインの社員が社外の相手として数えられる) |
+| `CONSULTING_ZOOM_DEPTS` | 空 (MTG の段を止める) | 録画を読む Zoom の部署名 (カンマ区切り、完全一致)。Python は 1 つの名前から似た名前の部署も読むが、こちらは書いた名前だけを読む。**部署の名前を全部書く**。書いた部署に 1 人もいないとき、書いていない似た名前の部署があるときは止まる (件数だけ出す) |
+| `CONSULTING_LINK_SIGNALS_STAMP` | 空 | 録画の会社名の読み取り (AI) の結果のうち使う印。Python の `extract_link_signals.stamp()` の値と同じものを入れる。空のとき・前の夜の結果のどれとも合わないとき、書く回は止まる (AI で付いた結び付けが外れた表で上書きしないため)。Python 側の読み方を変えたら同じ日に入れ替える |
+| `CONSULTING_DEAL_CHOICE_STAMP` | 空 | 録画の取引の選択 (AI) の結果のうち使う印。Python の `choose_deal.stamp()` の値。扱いは上と同じ |
+| `CONSULTING_MAIL_BODY_LIMIT` | `200000` | 1 晩に本文を読むメールの上限 (Python と同じ) |
+
 ### 架電の練習 (`/app/call-practice`、管理者だけ、第 1 段。設計書 `docs/architecture/call-practice-design.md`)
 
 | 変数 | 既定 | 用途 |
