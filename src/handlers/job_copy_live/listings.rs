@@ -183,8 +183,11 @@ pub(super) fn is_delivery(pipeline: Option<&str>) -> bool {
 }
 #[path = "listing_home.rs"]
 mod home;
+#[path = "listing_moves.rs"]
+mod moves;
 pub(super) use home::application_trend;
 pub(super) use home::{read as read_home, refresh_deal};
+pub(super) use moves::attach as attach_moves;
 #[cfg(test)]
 #[path = "listing_cache_tests.rs"]
 mod cache_tests;

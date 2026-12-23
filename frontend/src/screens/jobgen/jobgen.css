@@ -269,6 +269,17 @@ body{margin:0}
 
 /* 裏で作る（MiniMax） */
 
+.jg-auto-deal { border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; margin-bottom: 14px; }
+.jg-auto-deal p { margin: 0 0 6px; }
+.jg-auto-deal a { margin-right: 18px; }
+.jg-manual { margin-bottom: 18px; }
+.jg-manual > summary { cursor: pointer; padding: 10px 4px; font-weight: 700; }
+.jg-other-deal { border: 2px solid var(--hi); border-radius: 8px; padding: 10px 14px; margin: 10px 0; }
+.jg-other-deal p { margin: 0 0 8px; }
+.jg-other-deal a { color: var(--accent); margin-left: 8px; }
+.jg-other-deal label { display: flex; align-items: center; gap: 8px; }
+.jg-other-deal input { width: auto; }
+.jg-auto a { color: var(--accent); }
 .jg-auto textarea { width: 100%; min-height: 90px; }
 .jg-auto h3 { margin: 18px 0 6px; font-size: 14px; }
 .jg-auto-list { list-style: none; padding: 0; margin: 0; }

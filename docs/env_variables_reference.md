@@ -39,6 +39,7 @@
 | 13 | `AUDIT_TURSO_TOKEN` | `""` | 監査 DB トークン | 同上 | `config.rs:105` |
 | 14 | `AUDIT_IP_SALT` | `hellowork-default-salt` | IP ハッシュ用 salt | ⚠ デフォルトのままだとレインボーテーブル攻撃容易、本番では必須変更 | `config.rs:106` |
 | 15 | `ADMIN_EMAILS` | `""` | 管理者メール (カンマ区切り) | role=admin 付与なし | `config.rs:108` |
+| 15b | `CONSULTING_TESTER_EMAILS` | `""` | コンサル側の自動化を見せるテスターのメール (カンマ区切り、完全一致、大文字小文字は区別しない)。今ある認可に加えて絞る。管理者も一覧に無ければ見えない。変更後は再起動 | **誰にも見せない** (アドレスの形でない項目・途中に空白や引用符がある項目は使わず、件数だけログに出す) | `src/auth/consulting_testers.rs` |
 
 ---
 
@@ -55,11 +56,12 @@
 
 ---
 
-## 2b. handler 直接読出 (1 個、config.rs 統合違反、2026-09-28 追加)
+## 2b. handler 直接読出 (2 個、config.rs 統合違反、2026-09-28 追加)
 
 | # | 変数 | デフォルト | 用途 | 未設定時影響 | 参照行 |
 |---|------|----------|------|-------------|--------|
 | 20 | `HUBSPOT_PORTAL_ID` | `23708633` (リクロジ事業部) | コンサルダッシュボードの「HubSpot で開く」「HS」リンク先 `https://app.hubspot.com/contacts/<portal_id>/record/0-3/<deal_id>/` の portal_id。全 `/api/consulting/*` の `meta.hubspot_portal_id` に載せる。`/api/crm/*` の `deep_link` (`record/0-1|0-2|0-3/{id}/`) にも使う | 既定値を使う（公開して困る値ではない。2026-09-28 藤巻さん確認）。空白だけでも既定値 | `src/hubspot/deep_link.rs` `hubspot_portal_id()` (cs_dashboard からはここを経由) |
+| 20b | `APPLICANT_MAIL_APP_URL` | - | 案件管理「応募の報告」(`/app/job-copy?view=applicants`) から開く、報告メールの確認画面 (社内の GAS の Web アプリ) の URL。`https://script.google.com/` で始まり `/exec` で終わるものだけ受け付け、`?sheet=<シートの ID>` を付けて開く。開くだけではメールを送らない | 確認画面のリンクを出さず、シートのメニューからの開き方を案内する。一覧とシートのリンクは出る | `src/handlers/job_copy_live/applicant_report.rs` (2026-12-22 追加) |
 
 `freshen()`（全 API の meta を組む関数）は `AppState` を受け取らず `Sheets` だけで動くため、`AppConfig` を通さず `std::env::var` を直接読んでいる。統合するなら `freshen` の 7 か所の呼び出しに config を通す必要がある（UI/UX 改善の範囲外として据え置き）。
 
@@ -383,7 +385,7 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | `DEAL_NOTE_DISCOVER_SECS` | `600` | 録画を見つける間隔 (秒、60〜3600)。処理する録画が残っていれば待たずに続け、無ければ 1 分待つ |
 | `DEAL_NOTE_NOTIFY_SECS` | `1800` | 知らせをまとめる間隔 (秒、300〜86400) |
 
-拾えなかった録画の拾い直し (救済、2026-12-23。`src/deal_note/worker/rescue.rs`、ADR-042) に変数は無く、`DEAL_NOTE_ENABLED=1` なら動く。文字起こし無し・AI の読み取りに 3 回失敗・取引を決められない保留を、録画が終わってから 24 時間、1 時間おきに拾い直す。対象・回数・拾えなかった理由は状態シートのタブ `hrhr_rescue` (起動時に自動で作る。HR_HR だけが使う)。読むだけのときも動き、結果は `hrhr_dryrun` に出す。
+拾えなかった録画の拾い直し (救済、2026-12-23。`src/deal_note/worker/rescue.rs`、ADR-043) に変数は無く、`DEAL_NOTE_ENABLED=1` なら動く。文字起こし無し・AI の読み取りに 3 回失敗・取引を決められない保留を、録画が終わってから 24 時間、1 時間おきに拾い直す。対象・回数・拾えなかった理由は状態シートのタブ `hrhr_rescue` (起動時に自動で作る。HR_HR だけが使う)。読むだけのときも動き、結果は `hrhr_dryrun` に出す。
 
 `DEAL_NOTE_MODE=live` にする前に GAS の `uninstallTriggers` を実行し、動いている実行が終わったこと (最長 30 分) を確かめる。GAS は HR_HR の送信の予約を見ないので、両方が動くと同じ録画のメモが 2 つになりうる。
 

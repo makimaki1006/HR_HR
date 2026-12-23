@@ -43,5 +43,6 @@ pub mod review_roles;
 pub mod rikurozi;
 pub mod salary_breakdown;
 pub mod strategy;
+pub mod transfer;
 pub mod types;
 pub mod validate;

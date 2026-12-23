@@ -1,0 +1,148 @@
+#仕事情報ID	#仕事ID
+契約ID	契約ID
+媒体コード	媒体コード
+お客様ID	顧客ID
+ステータス	ステータス
+掲載社名	掲載社名
+掲載期間	掲載開始日
+掲載期間	掲載終了日
+掲載フラグ	掲載フラグ
+リゾート、U・Iターン選択フラグ	VAL32
+雇用形態コード	雇用形態コード
+職種	職種コード
+給与	給与種別
+給与	給与上限
+給与	給与下限
+勤務地	勤務地コード
+路線／駅	駅コード
+職種（表示用）	VAL02
+給与（表示用）	VAL04
+勤務地（表示用）	VAL10
+交通アクセス	VAL13
+地図ＵＲＬ、コメント	地図URL01
+地図ＵＲＬ、コメント	地図コメント01
+地図ＵＲＬ、コメント	地図URL02
+地図ＵＲＬ、コメント	地図コメント02
+地図ＵＲＬ、コメント	地図URL03
+地図ＵＲＬ、コメント	地図コメント03
+地図ＵＲＬ、コメント	地図URL04
+地図ＵＲＬ、コメント	地図コメント04
+地図ＵＲＬ、コメント	地図URL05
+地図ＵＲＬ、コメント	地図コメント05
+勤務時間・曜日	VAL25
+資格・経験	VAL05
+休日・休暇	VAL33
+待遇	VAL06
+仕事内容	VAL03
+備考	VAL53
+キャッチコピー	求人タイトル
+サブコピー（1000文字）	VAL34
+アピールポイント1本文（500文字）　※クイックプランではサイトに反映されません。	VAL35
+アピールポイント2本文（500文字）　※クイックプランではサイトに反映されません。	VAL36
+アピールポイント3本文（500文字）　※クイックプランではサイトに反映されません。	VAL37
+アピールポイント4本文（500文字）　※クイックプランではサイトに反映されません。	VAL38
+アピールポイント5本文（500文字）　※クイックプランではサイトに反映されません。	VAL39
+アピールポイント6本文（500文字）　※クイックプランではサイトに反映されません。	VAL45
+画像・コメント	IMG01_HTTP_URL
+画像・コメント	IMG01_HTTPS_URL
+画像・コメント	IMG01_COMMENT
+画像・コメント	IMG01_WIDTH_PC
+画像・コメント	IMG01_HEIGHT_PC
+画像・コメント	IMG01_WIDTH_MOBILE
+画像・コメント	IMG01_HEIGHT_MOBILE
+画像・コメント	IMG02_HTTP_URL
+画像・コメント	IMG02_HTTPS_URL
+画像・コメント	IMG02_COMMENT
+画像・コメント	IMG02_WIDTH_PC
+画像・コメント	IMG02_HEIGHT_PC
+画像・コメント	IMG02_WIDTH_MOBILE
+画像・コメント	IMG02_HEIGHT_MOBILE
+画像・コメント	IMG03_HTTP_URL
+画像・コメント	IMG03_HTTPS_URL
+画像・コメント	IMG03_COMMENT
+画像・コメント	IMG03_WIDTH_PC
+画像・コメント	IMG03_HEIGHT_PC
+画像・コメント	IMG03_WIDTH_MOBILE
+画像・コメント	IMG03_HEIGHT_MOBILE
+画像・コメント	IMG04_HTTP_URL
+画像・コメント	IMG04_HTTPS_URL
+画像・コメント	IMG04_COMMENT
+画像・コメント	IMG04_WIDTH_PC
+画像・コメント	IMG04_HEIGHT_PC
+画像・コメント	IMG04_WIDTH_MOBILE
+画像・コメント	IMG04_HEIGHT_MOBILE
+画像・コメント	IMG05_HTTP_URL
+画像・コメント	IMG05_HTTPS_URL
+画像・コメント	IMG05_COMMENT
+画像・コメント	IMG05_WIDTH_PC
+画像・コメント	IMG05_HEIGHT_PC
+画像・コメント	IMG05_WIDTH_MOBILE
+画像・コメント	IMG05_HEIGHT_MOBILE
+画像・コメント	IMG06_HTTP_URL
+画像・コメント	IMG06_HTTPS_URL
+画像・コメント	IMG06_COMMENT
+画像・コメント	IMG06_WIDTH_PC
+画像・コメント	IMG06_HEIGHT_PC
+画像・コメント	IMG06_WIDTH_MOBILE
+画像・コメント	IMG06_HEIGHT_MOBILE
+画像・コメント	IMG07_HTTP_URL
+画像・コメント	IMG07_HTTPS_URL
+画像・コメント	IMG07_COMMENT
+画像・コメント	IMG07_WIDTH_PC
+画像・コメント	IMG07_HEIGHT_PC
+画像・コメント	IMG07_WIDTH_MOBILE
+画像・コメント	IMG07_HEIGHT_MOBILE
+画像・コメント	IMG08_HTTP_URL
+画像・コメント	IMG08_HTTPS_URL
+画像・コメント	IMG08_COMMENT
+画像・コメント	IMG08_WIDTH_PC
+画像・コメント	IMG08_HEIGHT_PC
+画像・コメント	IMG08_WIDTH_MOBILE
+画像・コメント	IMG08_HEIGHT_MOBILE
+時給1000円以上	VAL57
+時給1200円以上	VAL58
+日給10000円以上	VAL59
+日給12000円以上	VAL60
+月給25万円以上	VAL61
+月給30万円以上	VAL62
+日払い・週払い	VAL63
+昇給・賞与・特別手当あり　※正社員で働く共通	VAL30
+交通費支給	VAL78
+服装・髪型自由	VAL73
+まかない・食事補助	VAL74
+社員登用制度あり	VAL75
+扶養控除内考慮	VAL67
+社会保険あり	VAL70
+オープニングスタッフ	VAL76
+高校生OK	VAL65
+学生・フリーター歓迎	VAL56
+未経験者歓迎　※正社員で働く共通	VAL64
+中高年の方活躍中　※正社員で働く共通	VAL66
+語学力を活かす　※正社員で働く共通	VAL71
+車・バイク通勤OK　※正社員で働く共通	VAL72
+子育て支援　※正社員で働く共通	VAL68
+社宅・寮あり　※正社員で働く共通	VAL77
+大手企業・公的機関　※正社員で働く共通	VAL69
+土日祝休み	VAL47
+週1日～OK	VAL51
+週3日以内	VAL50
+1日4h以内OK	VAL55
+短期ワーク	VAL46
+深夜ワーク	VAL52
+WワークOK	VAL49
+応募受付方法	応募種別
+応募受付方法	応募受付先ID
+応募受付方法	応募フォームキーワード
+応募受付方法	応募フォームURL1
+応募受付方法	応募フォームURL2
+応募方法詳細	VAL20
+連絡先住所	VAL12
+連絡先TEL	VAL17
+担当者	VAL19
+企業名（正式社名）	VAL01
+企業概要	VAL43
+本社所在地	VAL42
+URL	VAL44
+特徴	VAL07
+特集企画設定項目	VAL16
+お仕事管理ID	お仕事管理ID
