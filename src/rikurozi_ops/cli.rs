@@ -74,6 +74,17 @@ const USAGE: &str = "\
   export-stale [--db PATH] --as-of YYYY-MM-DD --out-dir DIR  ステータスの更新漏れの候補を CSV に書き出す
   run-daily [--db PATH] [--hubspot DIR] [--zoom DIR] --work-dir DIR [--org-dir DIR | --org-provisional] [--holidays FILE] [--stages FILE] [--allow-gap]  毎日の受け渡しを決まった順に取り込み、期間を台帳に残す
   export-calls-check [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR  架電数の照合（Zoom と HubSpot の差）を人・ユニット・部署ごとに CSV に書き出す
+  export-pace [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR  予実の遅れの印と、メンバーが自分の数と比べる値（名前なし）を CSV に書き出す
+  export-quality [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR  アポとヨミの質の内訳（ヨミの区分・アポのランク）を人・ユニット・部署ごとに CSV に書き出す
+  export-cs [--db PATH] --as-of YYYY-MM-DD --out-dir DIR  CS の流れ（案件の一覧と、まだ済んでいない段階）を CSV に書き出す
+  benchmark-departments [--db PATH] --file CSV  比べる値に使う部署分けの表（source,external_id,department）を丸ごと入れ替える
+  load-sample-rl07 [--db PATH]  RL07 の架空の録画・案内を足す（先に load-sample が必要）
+  link-recordings [--db PATH]  録画の区切りを取引に結び付ける（人が決めたものは変えない）
+  link-set [--db PATH] --segment N (--deal N | --internal) --member M  人が区切りの結び付けを決める
+  export-links [--db PATH] --month YYYY-MM --out-dir DIR  録画と取引の結び付けの結果を CSV に書き出す（管理用）
+  meetings-import [--db PATH] [--recordings DIR] [--invitations DIR]  録画と会議の案内の受け渡しを取り込む（結び付けは link-recordings）
+  export-watch [--db PATH] --as-of YYYY-MM-DD --out-dir DIR [--run-status FILE]  業務の決まりの見張り（R1〜R26 の 19 個）を CSV に書き出す
+  feedback-import [--db PATH] --file CSV [--allow-empty]  ユニット長の FB の記録（day,target_member_id,issue,next_action）を丸ごと入れ替える（0 件のファイルは --allow-empty のときだけ）
 --db を省略したときは環境変数 RIKUROZI_OPS_DB_PATH、無ければ data/rikurozi_ops/mock.db";
 
 /// サブコマンド以降（プログラム名を含まない）を受け取り、終了コードを返す。
@@ -121,6 +132,17 @@ pub fn run(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write)
         "export-stale" => export_stale_command(&args[1..], out, err),
         "run-daily" => run_daily_command(&args[1..], now, out, err),
         "export-calls-check" => export_calls_check_command(&args[1..], out, err),
+        "export-pace" => export_pace_command(&args[1..], out, err),
+        "export-quality" => export_quality_command(&args[1..], out, err),
+        "export-cs" => export_cs_command(&args[1..], out, err),
+        "benchmark-departments" => benchmark_departments_command(&args[1..], now, out, err),
+        "load-sample-rl07" => load_sample_rl07_command(&args[1..], now, err),
+        "link-recordings" => link_recordings_command(&args[1..], now, out, err),
+        "link-set" => link_set_command(&args[1..], now, out, err),
+        "export-links" => export_links_command(&args[1..], out, err),
+        "meetings-import" => meetings_import_command(&args[1..], now, out, err),
+        "export-watch" => export_watch_command(&args[1..], out, err),
+        "feedback-import" => feedback_import_command(&args[1..], now, out, err),
         _ => {
             // 入力されたサブコマンド名（入力の本文）は出さない。
             let _ = writeln!(err, "知らないサブコマンドです");
@@ -680,7 +702,8 @@ fn cs_suggest(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Wri
 
 /// `cs-meetings-sync [--db PATH]`: 納品管理のステージの記録から MTG を作る。
 ///
-/// 出力は `created=件数 filled=件数`。
+/// 出力は `created=件数 filled=件数`。同じ契約の回に継続 MTG が 2 件以上残った回があれば、
+/// 末尾に ` renewal_duplicates=回の数` を足す（RL42。0 のときは出さない）。
 fn cs_meetings_sync(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let Some((db_arg, positional)) = parse_args(args) else {
         return usage(err);
@@ -690,14 +713,22 @@ fn cs_meetings_sync(args: &[String], now: &str, out: &mut dyn Write, err: &mut d
     }
     let path = db_path(db_arg);
 
-    let result = (|| -> Result<cs_meetings::SyncMeetingsSummary> {
+    let result = (|| -> Result<(cs_meetings::SyncMeetingsSummary, usize)> {
         let mut conn = open_migrated(&path, now)?;
-        cs_meetings::sync_meetings(&mut conn)
+        let summary = cs_meetings::sync_meetings(&mut conn)?;
+        let duplicates = cs_meetings::renewal_duplicates(&conn)?;
+        Ok((summary, duplicates))
     })();
 
     match result {
-        Ok(summary) => {
-            let _ = writeln!(out, "created={} filled={}", summary.created, summary.filled);
+        Ok((summary, duplicates)) => {
+            let _ = writeln!(
+                out,
+                "created={} filled={}{}",
+                summary.created,
+                summary.filled,
+                cs_meetings::duplicates_suffix(duplicates)
+            );
             0
         }
         Err(e) => {
@@ -1102,6 +1133,41 @@ fn org_import(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Wri
     let result = (|| -> Result<org::OrgImportSummary> {
         let mut conn = open_migrated(&path, now)?;
         org::import_org(&mut conn, std::path::Path::new(dir))
+    })();
+
+    match result {
+        Ok(summary) => {
+            let _ = writeln!(out, "{}", summary.to_line());
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `benchmark-departments [--db PATH] --file CSV`: 比べる値に使う部署分けの表を丸ごと入れ替える（RL38）。
+///
+/// - 出力は `rows=N members=N unresolved=N fs=N bpo=N cs=N` の 1 行。
+/// - 引数の誤り（足りない・知らない引数）は終了コード 2、データの誤りは 1。
+fn benchmark_departments_command(
+    args: &[String],
+    now: &str,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let Some(options) = parse_options(args, &["--file"]) else {
+        return usage(err);
+    };
+    let path = db_path(options.db.clone());
+    let Some(file) = options.text("--file") else {
+        return usage(err);
+    };
+
+    let result = (|| -> Result<super::benchmark_departments::DepartmentsImport> {
+        let mut conn = open_migrated(&path, now)?;
+        super::benchmark_departments::import_departments(&mut conn, std::path::Path::new(file), now)
     })();
 
     match result {
@@ -1991,6 +2057,113 @@ fn export_calls_check_command(args: &[String], out: &mut dyn Write, err: &mut dy
     }
 }
 
+/// アポとヨミの質の内訳を書き出す（RL34）。
+///
+/// 出力は `yomi_rows=N appointment_rows=N rank_column=yes|no ai_column=yes|no`
+/// （`*_column` は受け渡しにアポのランク・アポの自動判定の項目があったか）。
+/// 書き出しに失敗したときは終了コード 1（入力の本文は出さない）。
+/// 引数を読む段階で止まるもの（引数の不足・知らない引数）は 2（2026-12-19 RL18 の決まり）。
+fn export_quality_command(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let usage_message = "引数が違う・足りません（export-quality [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR）";
+    let Some(parsed) = parse_named_args(args, &["--month", "--as-of", "--out-dir"]) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+    if !parsed.positional.is_empty() {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    }
+    let options = &parsed.options;
+    let (Some(month), Some(as_of), Some(out_dir)) = (
+        option_value(options, "--month"),
+        option_value(options, "--as-of"),
+        option_value(options, "--out-dir"),
+    ) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+
+    // DB には書かないので、読み取り専用で開く。
+    let path = db_path(parsed.db);
+    let result = read_only(&path, |conn| {
+        super::quality_export::export_quality(conn, month, as_of, std::path::Path::new(out_dir))
+    });
+
+    match result {
+        Ok(export) => {
+            let yes_no = |b: bool| if b { "yes" } else { "no" };
+            let _ = writeln!(
+                out,
+                "yomi_rows={} appointment_rows={} rank_column={} ai_column={}",
+                export.yomi_rows,
+                export.appointment_rows,
+                yes_no(export.rank_present),
+                yes_no(export.grade_present)
+            );
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// 予実の遅れの印と、メンバーが自分の数と比べる値を書き出す（RL35）。
+///
+/// 出力は `rows=N behind=N no_target=N benchmarks=N`。比べる値を出し、部署を部署分けの表から取るときは
+/// 末尾に ` not_in_table=N table_stale=N` を足す（RL38b。件数だけ）。
+/// 書き出しに失敗したときは終了コード 1（入力の本文は出さない）。
+/// 引数を読む段階で止まるもの（引数の不足・知らない引数）は 2（2026-12-19 RL18 の決まり）。
+fn export_pace_command(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let usage_message = "引数が違う・足りません（export-pace [--db PATH] --month YYYY-MM --as-of YYYY-MM-DD --out-dir DIR）";
+    let Some(parsed) = parse_named_args(args, &["--month", "--as-of", "--out-dir"]) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+    if !parsed.positional.is_empty() {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    }
+    let options = &parsed.options;
+    let (Some(month), Some(as_of), Some(out_dir)) = (
+        option_value(options, "--month"),
+        option_value(options, "--as-of"),
+        option_value(options, "--out-dir"),
+    ) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+
+    // DB には書かないので、読み取り専用で開く。
+    let path = db_path(parsed.db);
+    let result = read_only(&path, |conn| {
+        super::pace_export::export_pace(conn, month, as_of, std::path::Path::new(out_dir))
+    });
+
+    match result {
+        Ok(export) => {
+            let _ = writeln!(
+                out,
+                "rows={} behind={} no_target={} benchmarks={}{}",
+                export.rows,
+                export.behind,
+                export.no_target,
+                export.benchmarks,
+                export
+                    .departments_check
+                    .map(|check| check.to_suffix())
+                    .unwrap_or_default()
+            );
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
 /// ステータスの更新漏れの候補を書き出す。
 ///
 /// 出力は `deals=N`。
@@ -2025,6 +2198,146 @@ fn export_stale_command(args: &[String], out: &mut dyn Write, err: &mut dyn Writ
     match result {
         Ok(summary) => {
             let _ = writeln!(out, "deals={}", summary.deals);
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `export-cs [--db PATH] --as-of YYYY-MM-DD --out-dir DIR`: CS の流れを CSV に書き出す（RL33）。
+///
+/// 出力は `engagements=N open_steps=N`。段の期限を出さないとき（RL38）は数えないので `open_steps=-`。DB は読み取り専用で開く。引数を読む段階で止まるもの
+/// （不足・知らない引数・位置引数）は終了コード 2、読んだあとの値の誤りとデータの誤りは 1（RL18 の決まり）。
+fn export_cs_command(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let usage_message =
+        "引数が違う・足りません（export-cs [--db PATH] --as-of YYYY-MM-DD --out-dir DIR）";
+    let Some(parsed) = parse_named_args(args, &["--as-of", "--out-dir"]) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+    if !parsed.positional.is_empty() {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    }
+    let options = &parsed.options;
+    let (Some(as_of), Some(out_dir)) = (
+        option_value(options, "--as-of"),
+        option_value(options, "--out-dir"),
+    ) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+
+    let path = db_path(parsed.db);
+    let result = read_only(&path, |conn| {
+        super::cs_export::export_cs(conn, as_of, std::path::Path::new(out_dir))
+    });
+
+    match result {
+        Ok(summary) => {
+            let _ = writeln!(
+                out,
+                "engagements={} open_steps={}",
+                summary.engagements,
+                summary
+                    .open_steps
+                    .map_or_else(|| "-".to_string(), |n| n.to_string())
+            );
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `export-watch [--db PATH] --as-of YYYY-MM-DD --out-dir DIR [--run-status FILE]`:
+/// 業務の決まりの見張りを CSV に書き出す（RL44）。
+fn export_watch_command(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let usage_message = "引数が違う・足りません（export-watch [--db PATH] --as-of YYYY-MM-DD --out-dir DIR [--run-status FILE]）";
+    let Some(parsed) = parse_named_args(args, &["--as-of", "--out-dir", "--run-status"]) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+    if !parsed.positional.is_empty() {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    }
+    let options = &parsed.options;
+    let (Some(as_of), Some(out_dir)) = (
+        option_value(options, "--as-of"),
+        option_value(options, "--out-dir"),
+    ) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+    let run_status = option_value(options, "--run-status").map(std::path::Path::new);
+
+    let path = db_path(parsed.db);
+    let result = read_only(&path, |conn| {
+        super::watch_export::export_watch(conn, as_of, run_status, std::path::Path::new(out_dir))
+    });
+
+    match result {
+        Ok(summary) => {
+            let _ = writeln!(
+                out,
+                "alerts={} rules_alert={} rules_data_pending={} feedback_rows={}",
+                summary.alerts,
+                summary.rules_alert,
+                summary.rules_data_pending,
+                summary.feedback_rows
+            );
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `feedback-import [--db PATH] --file CSV [--allow-empty]`: ユニット長の FB の記録を丸ごと入れ替える（RL44・R18）。
+///
+/// 出力は `rows=N`。相手がその日にどのユニットにも所属していない記録があれば ` no_unit=N` を足す。
+fn feedback_import_command(
+    args: &[String],
+    now: &str,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let flags = args.iter().filter(|a| *a == "--allow-empty").count();
+    if flags > 1 {
+        return usage(err);
+    }
+    let allow_empty = flags == 1;
+    let args: Vec<String> = args
+        .iter()
+        .filter(|a| *a != "--allow-empty")
+        .cloned()
+        .collect();
+    let Some(options) = parse_options(&args, &["--file"]) else {
+        return usage(err);
+    };
+    let path = db_path(options.db.clone());
+    let Some(file) = options.text("--file") else {
+        return usage(err);
+    };
+    let result = (|| -> Result<super::watch_export::FeedbackImport> {
+        let mut conn = open_migrated(&path, now)?;
+        super::watch_export::import_feedback(&mut conn, std::path::Path::new(file), allow_empty)
+    })();
+    match result {
+        Ok(summary) => {
+            if summary.no_unit > 0 {
+                let _ = writeln!(out, "rows={} no_unit={}", summary.rows, summary.no_unit);
+            } else {
+                let _ = writeln!(out, "rows={}", summary.rows);
+            }
             0
         }
         Err(e) => {
@@ -2345,4 +2658,260 @@ fn parse_stage_map_args(args: &[String]) -> Option<(Option<String>, i64, i64, St
         }
     }
     Some((db, base?, new?, file?, activate))
+}
+
+/// `load-sample-rl07 [--db PATH]`: RL07 の架空のサンプルを足す（`migrate` してから `fixtures/sample_rl07.sql`）。
+fn load_sample_rl07_command(args: &[String], now: &str, err: &mut dyn Write) -> i32 {
+    let Some((db_arg, positional)) = parse_args(args) else {
+        return usage(err);
+    };
+    if !positional.is_empty() {
+        return usage(err);
+    }
+    let path = db_path(db_arg);
+    let result = (|| -> Result<()> {
+        let mut conn = open_migrated(&path, now)?;
+        super::link::load_sample_rl07(&mut conn)
+    })();
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `link-recordings [--db PATH]`: 録画の区切りを取引に結び付ける（RL07）。
+///
+/// 出力は `linked=N pending=N internal_only=N`（`cs_meeting_ambiguous` が 1 以上なら同じ行の末尾に足す）。
+fn link_recordings_command(
+    args: &[String],
+    now: &str,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let Some((db_arg, positional)) = parse_args(args) else {
+        return usage(err);
+    };
+    if !positional.is_empty() {
+        return usage(err);
+    }
+    let path = db_path(db_arg);
+    let result = (|| -> Result<super::link::LinkSummary> {
+        let mut conn = open_migrated(&path, now)?;
+        super::link::link_segments(&mut conn, now)
+    })();
+    match result {
+        Ok(summary) => {
+            let mut line = format!(
+                "linked={} pending={} internal_only={}",
+                summary.linked, summary.pending, summary.internal_only
+            );
+            if summary.cs_meeting_ambiguous > 0 {
+                line.push_str(&format!(
+                    " cs_meeting_ambiguous={}",
+                    summary.cs_meeting_ambiguous
+                ));
+            }
+            let _ = writeln!(out, "{line}");
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `link-set` の引数（`--internal` は値を取らない）。
+struct LinkSetArgs {
+    db: Option<String>,
+    segment_id: i64,
+    deal_id: Option<i64>,
+    member_id: String,
+}
+
+/// `link-set` の引数を読む。不足・重複・知らない引数・整数として読めない値・`--deal` と `--internal` の
+/// 両方（どちらも無い）は `None`。
+fn parse_link_set_args(args: &[String]) -> Option<LinkSetArgs> {
+    let mut db = None;
+    let mut segment = None;
+    let mut deal = None;
+    let mut internal = false;
+    let mut member = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--internal" => {
+                if internal {
+                    return None;
+                }
+                internal = true;
+                i += 1;
+                continue;
+            }
+            "--db" if db.is_none() => db = Some(args.get(i + 1)?.clone()),
+            "--segment" if segment.is_none() => {
+                segment = Some(args.get(i + 1)?.parse::<i64>().ok()?)
+            }
+            "--deal" if deal.is_none() => deal = Some(args.get(i + 1)?.parse::<i64>().ok()?),
+            "--member" if member.is_none() => member = Some(args.get(i + 1)?.clone()),
+            _ => return None,
+        }
+        i += 2;
+    }
+    if internal == deal.is_some() {
+        return None;
+    }
+    Some(LinkSetArgs {
+        db,
+        segment_id: segment?,
+        deal_id: deal,
+        member_id: member?,
+    })
+}
+
+/// `link-set [--db PATH] --segment N (--deal N | --internal) --member M`: 人が区切りの結び付けを決める。
+///
+/// 出力は `segment_id=N status=linked|internal_only`。
+fn link_set_command(args: &[String], now: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(parsed) = parse_link_set_args(args) else {
+        let _ = writeln!(
+            err,
+            "引数が違う・足りません（link-set [--db PATH] --segment N (--deal N | --internal) --member M）"
+        );
+        return 2;
+    };
+    let path = db_path(parsed.db.clone());
+    let result = (|| -> Result<()> {
+        let mut conn = open_migrated(&path, now)?;
+        super::link::set_link_manual(
+            &mut conn,
+            parsed.segment_id,
+            parsed.deal_id,
+            &parsed.member_id,
+            now,
+        )
+    })();
+    match result {
+        Ok(()) => {
+            let status = if parsed.deal_id.is_some() {
+                "linked"
+            } else {
+                "internal_only"
+            };
+            let _ = writeln!(out, "segment_id={} status={status}", parsed.segment_id);
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// `export-links [--db PATH] --month YYYY-MM --out-dir DIR`: 録画と取引の結び付けの結果を書き出す（RL07）。
+///
+/// 出力は `segments=N deals=N`。DB は読み取り専用で開く。引数を読む段階で止まるものは 2、
+/// 読んだあとの値の誤りとデータの誤りは 1（RL18 の決まり）。
+fn export_links_command(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let usage_message =
+        "引数が違う・足りません（export-links [--db PATH] --month YYYY-MM --out-dir DIR）";
+    let Some(parsed) = parse_named_args(args, &["--month", "--out-dir"]) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+    if !parsed.positional.is_empty() {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    }
+    let options = &parsed.options;
+    let (Some(month), Some(out_dir)) = (
+        option_value(options, "--month"),
+        option_value(options, "--out-dir"),
+    ) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+    let path = db_path(parsed.db);
+    let result = read_only(&path, |conn| {
+        super::link_export::export_links(conn, month, std::path::Path::new(out_dir))
+    });
+    match result {
+        Ok(summary) => {
+            let _ = writeln!(out, "segments={} deals={}", summary.segments, summary.deals);
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
+}
+
+/// 録画と会議の案内の受け渡しを取り込む（RL40）。
+///
+/// 出力は `recordings_new=N recordings_updated=N participants=N hosts_unmapped=N invitations=N
+/// invitations_missing_deal=N occurrences_without_time=N deal_names=N`（台帳にあって飛ばした受け渡しがあれば末尾に
+/// ` skipped=zoom_meeting,hubspot_invitation`）。
+/// 引数の不足・知らない引数・どちらのディレクトリも無いは 2、受け渡しの誤り・DB の誤りは 1（RL18 の決まり）。
+fn meetings_import_command(
+    args: &[String],
+    now: &str,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let usage_message = "引数が違う・足りません（meetings-import [--db PATH] [--recordings DIR] [--invitations DIR]）";
+    let Some(parsed) = parse_named_args(args, &["--recordings", "--invitations"]) else {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    };
+    if !parsed.positional.is_empty() {
+        let _ = writeln!(err, "{usage_message}");
+        return 2;
+    }
+    let recordings = option_value(&parsed.options, "--recordings").map(PathBuf::from);
+    let invitations = option_value(&parsed.options, "--invitations").map(PathBuf::from);
+    if recordings.is_none() && invitations.is_none() {
+        let _ = writeln!(
+            err,
+            "--recordings か --invitations のどちらか（または両方）を指定してください"
+        );
+        return 2;
+    }
+    let path = db_path(parsed.db);
+    let result = (|| -> Result<super::meeting_import::ImportSummary> {
+        let mut conn = open_migrated(&path, now)?;
+        super::meeting_import::import_meetings(
+            &mut conn,
+            recordings.as_deref(),
+            invitations.as_deref(),
+            now,
+        )
+    })();
+    match result {
+        Ok(summary) => {
+            let mut line = format!(
+                "recordings_new={} recordings_updated={} participants={} hosts_unmapped={} invitations={} invitations_missing_deal={} occurrences_without_time={} deal_names={}",
+                summary.recordings_new,
+                summary.recordings_updated,
+                summary.participants,
+                summary.hosts_unmapped,
+                summary.invitations,
+                summary.invitations_missing_deal,
+                summary.occurrences_without_time,
+                summary.deal_names
+            );
+            if !summary.skipped.is_empty() {
+                line.push_str(&format!(" skipped={}", summary.skipped.join(",")));
+            }
+            let _ = writeln!(out, "{line}");
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{e:#}");
+            1
+        }
+    }
 }

@@ -1,12 +1,14 @@
 //! 毎日の受け渡しを、決まった順に 1 回で流し、取り込んだ期間を台帳に残す。
 //!
-//! 仕様: `docs/rikurozi_ops/tasks/RL24-run-daily.md`
+//! 仕様: `docs/rikurozi_ops/tasks/RL24-run-daily.md`、`docs/rikurozi_ops/tasks/RL36-run-daily-cs.md`
+//!   （CS の分類と MTG の取り込みを足した。2026-12-20 オーナー決定。順・止め方は設計役の案）
 //! 設計: `docs/architecture/rikurozi-ops-data-foundation.md` §4.3「受け渡しのたびに足す」
 //!   （毎日の頻度・重ねる日数・この順は設計役の案。オーナー未合意）
 //!
 //! - 外部サービスにはつながらない（読むのは受け渡しのファイルと手元の SQLite だけ）。
-//! - 既存の段（変換・取り込み・組織・人の付け直し・暦・出来事・照合・配布の回・CS の案件・点検）を
-//!   決まった順に呼ぶだけ。既存の段の決まり・出力・エラーは変えない。
+//! - 既存の段（変換・取り込み・組織・人の付け直し・暦・出来事・照合・配布の回・CS の案件・
+//!   CS の分類・CS の MTG・点検）を決まった順に呼ぶだけ（RL36 で CS の分類・MTG の取り込みを足した）。
+//!   既存の段の決まり・出力・エラーは変えない。
 //! - どの段も何度流しても同じ結果になるので、途中で止まったら同じコマンドを流し直せばよい。
 //! - 台帳（`ops_handoff_imports`）は最後の段でだけ書く。途中で止まったら台帳には残らない。
 //! - エラー・ログに、入力の中身（名前・メール・番号・本文）は出さない。
@@ -21,7 +23,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::{
-    batches, call_match, check, cli, cs, db, derive, hubspot_export, ingest, org, time, zoom_export,
+    batches, call_match, check, cli, cs, cs_meetings, db, derive, hubspot_export, ingest, org,
+    time, zoom_export,
 };
 
 /// 台帳の `source`（HubSpot）。
@@ -46,6 +49,8 @@ const STEP_DERIVE: &str = "derive";
 const STEP_MATCH: &str = "match";
 const STEP_BATCHES: &str = "batches";
 const STEP_CS: &str = "cs";
+const STEP_CS_CLASSIFY: &str = "cs_classify";
+const STEP_CS_MEETINGS: &str = "cs_meetings";
 const STEP_CHECK: &str = "check";
 const STEP_RECORD: &str = "record";
 
@@ -126,6 +131,10 @@ pub struct DailySummary {
     pub batches: Option<batches::DetectSummary>,
     /// CS の案件の数（新しく作った数）。
     pub engagements: Option<usize>,
+    /// CS の自動の分類で書いた行の数（RL36）。
+    pub classified: Option<usize>,
+    /// CS の MTG の取り込みの結果（RL36）。
+    pub meetings: Option<cs_meetings::SyncMeetingsSummary>,
     /// 点検の結果。
     pub check: Option<check::CheckSummary>,
     /// 台帳に書いた行の数。
@@ -139,7 +148,7 @@ pub struct DailySummary {
 /// 1 日分の受け渡しを、決まった順に最後まで流す。
 ///
 /// 順: manifest → 台帳 → 変換 → 取り込み → 組織 → 人の付け直し → 暦 → 出来事 → 照合 →
-/// 配布の回 → CS の案件 → 点検 → 台帳に書く。
+/// 配布の回 → CS の案件 → CS の分類 → CS の MTG → 点検 → 台帳に書く。
 ///
 /// - どこかで失敗したらそこで止め、`step=<名前> failed: <理由>` の形のエラーを返す。
 ///   台帳には書かない（最後の段でだけ書く）ので、流し直すと変換からやり直す。どの段も冪等なので害は無い。
@@ -336,7 +345,32 @@ pub fn run_daily(
     log_line(log, &format!("step={STEP_CS} created={engagements}"));
     summary.engagements = Some(engagements);
 
-    // 12. 点検（今回の since の小さい方から until の大きい方まで）。
+    // 12. CS の自動の分類（RL36。CLI の `cs-classify` と同じ。今の分類と同じ値・人の分類は書かないので、
+    //     重ねて流しても行は増えない）。
+    let classified = cs::classify_auto(conn, now).map_err(|e| step_error(STEP_CS_CLASSIFY, e))?;
+    log_line(
+        log,
+        &format!("step={STEP_CS_CLASSIFY} written={classified}"),
+    );
+    summary.classified = Some(classified);
+
+    // 13. CS の MTG（RL36。CLI の `cs-meetings-sync` と同じ。記録のキーが使われていれば何もしないので、
+    //     重ねて流しても行は増えない）。
+    let meetings = cs_meetings::sync_meetings(conn).map_err(|e| step_error(STEP_CS_MEETINGS, e))?;
+    let duplicates =
+        cs_meetings::renewal_duplicates(conn).map_err(|e| step_error(STEP_CS_MEETINGS, e))?;
+    log_line(
+        log,
+        &format!(
+            "step={STEP_CS_MEETINGS} created={} filled={}{}",
+            meetings.created,
+            meetings.filled,
+            cs_meetings::duplicates_suffix(duplicates)
+        ),
+    );
+    summary.meetings = Some(meetings);
+
+    // 14. 点検（今回の since の小さい方から until の大きい方まで）。
     let check_dir = numbered_dir(&opts.work_dir, &format!("check-{until_max}"))
         .map_err(|e| step_error(STEP_CHECK, e))?;
     let check_options = check::CheckOptions {
@@ -355,7 +389,7 @@ pub fn run_daily(
     log_line(log, &format!("step={STEP_CHECK} {}", items.join(" ")));
     summary.check = Some(checked);
 
-    // 13. 台帳に書く（変換と取り込みを流した source ごとに 1 行。1 トランザクション）。
+    // 15. 台帳に書く（変換と取り込みを流した source ごとに 1 行。1 トランザクション）。
     record_imports(conn, &targets, now).map_err(|e| step_error(STEP_RECORD, e))?;
     summary.recorded = targets.len();
     log_line(
@@ -628,7 +662,7 @@ fn numbered_dir(parent: &Path, name: &str) -> Result<PathBuf> {
 }
 
 // ---------------------------------------------------------------------------
-// 13. 台帳に書く
+// 15. 台帳に書く
 // ---------------------------------------------------------------------------
 
 /// 変換と取り込みを流した受け渡しを、1 トランザクションで台帳に書く。

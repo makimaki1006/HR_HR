@@ -6,6 +6,7 @@
 - マイグレーション番号: `0017`
 - 決まり: [`README.md`](README.md)
 - 決定: ユニット長・MGR に「ステータスの更新の漏れの候補（例: アポの日を過ぎても商談の結果が無い取引の数）」を見せることは設計 §1.1（[`rikurozi-ops-jan-mock-plan.md`](../../architecture/rikurozi-ops-jan-mock-plan.md)）の中身。候補の決まり・日数は設計役の案（オーナー未合意）
+- 2026-12-19 追記（§5 の項目 23）: 候補は商談予定日（無ければ入った日）が直近 90 日のものに絞る。90 は設定 `stale.recent_days`。直しは [RL27](RL27-stale-recent-days.md)
 
 ## 目的
 

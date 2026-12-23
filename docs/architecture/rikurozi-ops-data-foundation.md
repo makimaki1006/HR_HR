@@ -485,8 +485,9 @@ deal_id FK / pipeline / stage / entered_at / entered_date / PK (deal_id, stage, 
 
 #### MTG・準備・議事・宿題（RL06）
 
-- `ops_cs_meetings`: cs_meeting_id PK / engagement_id FK / kind CHECK IN (`kickoff`,`regular`,`renewal`,`other`) / seq NULL（定期の回）/ scheduled_at NULL / held_at NULL / held_date NULL / source / source_key / held_source_key NULL UNIQUE（予定の行に入れた実施の記録のキー）/ UNIQUE (source, source_key)。人が入れた予定の行は、同じ案件・種類・回の実施の記録が来たら **同じ行に** 実施の時刻を入れる（予定に付けた準備が実施の MTG に残る）。
-  - 実施の事実は、納品管理のステージ（運用MTG実施前 → 運用MTG実施済、定期1〜11、継続MTG）に入った記録から作る [案]。録画との対応は RL07 の `ops_cs_meeting_segments`。
+- `ops_cs_meetings`: cs_meeting_id PK / engagement_id FK / kind CHECK IN (`kickoff`,`regular`,`renewal`,`other`) / seq NULL（回の番号。定期 MTG（`regular`）は回で分けないので、ステージの記録から作る行は NULL。初回・継続・人の予定のためだけに残る。RL41）/ scheduled_at NULL / held_at NULL / held_date NULL / source / source_key / held_source_key NULL UNIQUE（予定の行に入れた実施の記録のキー）/ moved_from_engagement_id NULL FK（RL45 で元の契約の案件に移した MTG の、もともとの案件）/ UNIQUE (source, source_key)。人が入れた予定の行は、同じ案件・種類・回（定期 MTG は回を見ない。RL41）の実施の記録が来たら **同じ行に** 実施の時刻を入れる（予定に付けた準備が実施の MTG に残る）。継続 MTG（`renewal`）は、継続MTG のステージとヨミ 4 段のうち、同じ契約の回でいちばん早く入った記録 1 件だけ（契約の回は継続済・解約済に入った記録で区切る。表 `ops_cs_renewal_round_ends`。RL42）。別の取引として作った継続は `ops_deal_links` の `renewal`（`source = 'derived'`）で元の契約に結び付け、継続の取引の契約開始日・作成日の遅い方までの記録を元の契約の回に数える（RL45）。
+- `ops_unit_feedback_records`: record_no PK / day / target_member_id FK / issue / next_action。ユニット長の声かけ・1on1・FB の記録（1 行 1 件）。シートの入力のタブを `feedback-import` で丸ごと入れ替える。見張り R18（FB の記録が 0 件のユニット）が使う。見張りそのもの（`export-watch`）は表を持たず、毎回 DB から判定して書き出す（RL44）。
+  - 実施の事実は、納品管理のステージ（運用MTG実施前 → 運用MTG実施済、定期1〜11、継続MTG・ヨミ 4 段（RL42））に入った記録から作る [案]。早巻き（継続_定期実施前）は数えない（2026-12-21 オーナー決定）。録画との対応は RL07 の `ops_cs_meeting_segments`。
 - `ops_cs_prep_items`（案件進行方法出し・引き継ぎの材料）: prep_id PK / engagement_id FK / cs_meeting_id NULL FK（(engagement_id, `COALESCE(cs_meeting_id, 0)`, kind) の式の UNIQUE INDEX で、MTG なしでも 1 行）/ kind FK → `ops_cs_prep_kinds`（kind PK / label。初期の行は `mtg_deck`・`job_draft`・`handoff_sheet`（初回シート）[仮]・`plan`（プラン）[仮]。行を足せば種類が増える）/ status CHECK IN (`not_started`,`drafting`,`ready`,`used`) / external_kind CHECK IN (`jobgen_auto_run`,`report_slides`,`url`,`none`) / external_ref NULL / updated_at / updated_by。中身は持たず、既存の成果物（求人の自動作成の実行、報告書のスライド）を参照する。
 - `ops_cs_minutes`（議事データ・社内向け）: cs_meeting_id PK FK / summary 🔒 / decisions 🔒 / risks 🔒 / status CHECK IN (`draft`,`confirmed`) / produced_by（`auto:vN` か member_id。作った人）/ confirmed_by NULL / confirmed_at NULL（確定した人と時刻）/ updated_at / hubspot_note_id NULL。
 - `ops_cs_followup_tasks`（宿題（修正）タスク・対顧客）: task_id PK / cs_meeting_id FK / engagement_id FK / party CHECK IN (`customer`,`us`)（顧客にお願いすること / こちらが直すこと）/ title 🔒 / detail 🔒 / due_date NULL / status CHECK IN (`draft`,`issued`,`done`,`cancelled`) / issued_at NULL / closed_at NULL / hubspot_task_id NULL / source_key UNIQUE。
@@ -606,7 +607,7 @@ PR #1 の設計（録画・参加者・文字起こし・区切り・案内・�
 | CS | MTG の実施（ステージ） | 人がステージを移したとき | 取引のステージ | なし | 入れる（RL06） |
 | CS | MTG の実施日（メール・Zoom 由来）・結び付け待ち | 夜間 | コンサルの夜間バッチのシート（`CS_MTG` で始まるタブ） | メールと Zoom の参加者で取引に結び付ける | 後（RL07 と同じ問題を別の方法で解いている。本番の前にどちらかに寄せる。§9） |
 | CS | 初回MTG の目標 | 初回MTG の文字起こしから夜間に作り、人が確定したとき | 取引の項目 `shokai_mtg_mokuhyou_*` | 夜間バッチ・案件管理 | 後（準備から参照する） |
-| CS | 応募・面接・採用の数 | 現場が取引の項目に入力したとき | 取引の項目（`oubo`・`mensetu`・`syoudaku`）、日々の控えは別の Turso（`reclog-analytics` の `consulting_snapshot`） | 毎晩のバッチ | **持たない**（控えを読む口を後で作る） |
+| CS | 応募・面接・内定・採用の数 | 現場が取引の項目に入力したとき（上書き） | 取引の項目（`oubo`・`mensetu`・`naite`・`syoudaku`）が元。別の Turso（`reclog-analytics` の `consulting_snapshot`）は毎晩の控え | 毎晩のバッチ（控え） | 入れる（RL41。今の値と変更履歴。履歴は HubSpot が 1 項目 20 件まで） |
 | CS | 満足度 | 顧客が答えたとき | 取引の項目 | 不明 | 後 |
 | CS | 議事・宿題 | （仕組みが無い） | — | — | 入れる（RL06 の下書き） |
 | CS | タスク | ほとんど使われていない。次の行動は取引の項目で持つ | HubSpot のタスク | — | 使わない |
@@ -690,7 +691,7 @@ PR #1 の設計（録画・参加者・文字起こし・区切り・案内・�
 | CS 割り振り | 取引の `consultant`（コンサル担当）の変更履歴 [確 2026-12-17: 成約の前後に人が入れている] |
 | 引き継ぎ・契約開始の連絡 | 引き継ぎの材料は準備（`ops_cs_prep_items` の `plan`・`handoff_sheet`）、ほかは人が付ける（RL09）。契約開始日は取引の `contract_start_date`（取り込みの許可リストに足すのは本番の取り込みのタスク） |
 | 案件進行方法出し | 求人の自動作成の実行（`jobgen_auto_runs`）、報告書のスライド、初回MTG の目標（`shokai_mtg_mokuhyou_*`） |
-| MTG 実施 | 納品管理のステージ（`52016153` 運用MTG実施前 → `52016154` 運用MTG実施済、定期 `52016156`・`121846961`・…、継続MTG `52016157`）。Zoom の録画（RL07 で取引に結び付けたもの）は中身の材料。HubSpot の会議は少ししか記録されないので使わない（§3.4 の前提） |
+| MTG 実施 | 納品管理のステージ（`52016153` 運用MTG実施前 → `52016154` 運用MTG実施済、定期 `52016156`・`121846961`・…、継続MTG `52016157`・ヨミ 4 段 `1216616080`〜`1216616083`（RL42。契約の回ごとに最初の 1 件））。Zoom の録画（RL07 で取引に結び付けたもの）は中身の材料。HubSpot の会議は少ししか記録されないので使わない（§3.4 の前提） |
 | 議事・宿題 | 文字起こし（Zoom）から作る下書き。本番の置き場所は HubSpot のメモ・タスク [案] |
 | 求人の修正〜掲載・通知、週 1 の整理、応募のフォロー | モック版は人が付ける段階（RL09）。求人 1 件ごと（求人票 0-420 の状態）・応募 1 件ごとに見るのは後（下の §6.10） |
 
@@ -711,7 +712,7 @@ PR #1 の設計（録画・参加者・文字起こし・区切り・案内・�
 - **後にする**: トークの判定・接触の判定・アポの控え（監査 Turso。読む口を作り、作り直さない）、アポのランク・アポの自動判定・事前アンケート・満足度・初回MTG の目標（取引の項目として取り込めば足りる。許可リストに足す別のタスク）、求人・応募・媒体の実績、メール・メモ、商談の予定日時・段取り、申込書・契約・計上の中身。
 - **後にする（CS の業務の段階、2026-12-18 のメモから）**: 求人 1 件ごと（求人票 0-420 の状態・掲載日）と応募 1 件ごとの段階、電話・メールの記録から契約開始の連絡を自動で済みにすること、週 1 の案件整理の中身（接触の仕方・数字の欄）の形、取引の `contract_start_date` を取り込みの許可リストに足すこと。モック版は段階を人が付けるチェック表まで（RL09）。
 - **後にする（第 2 段階: AI で相談したいこと、2026-12-18 のメモ）**: (1) FS の育成 — 架電・商談のデータからのトーク分析・フィードバック・アラート（まず決裁者以上との会話など範囲を絞る）、個人の適性 × 数字の経年 × ログを合わせて本人に返す仕組み。(2) CS の案件管理 — 求人・市場データ・選考の進み・採用要件から案件の着地を見込み、初回 MTG と運用の方向を整理する。(3) 適性データ・組織サーベイ・日々のメモ（上長・本人）を配置・育成・面接の評価に使う。どれもこの基盤が集めるデータ（§0 の第 1 段階）が前提で、適性・サーベイ・メモは個人情報の範囲の承認（§9）が要る。モック版では表もタスクも作らない。
-- **持たない**: 応募・面接・採用の数（別の Turso `reclog-analytics` の控えがある。重ねて持たず、読む口を後で作る）、文字起こしの全文（§9）、顧客の応募者管理シート、HubSpot の会議とタスク（ほとんど使われていない）、請求・入金（範囲外）。
+- **持たない**: 応募・面接・内定・採用の数の日々の控え（別の Turso `reclog-analytics`。数そのものは取引の項目から入れる、RL41）、文字起こしの全文（§9）、顧客の応募者管理シート、HubSpot の会議とタスク（ほとんど使われていない）、請求・入金（範囲外）。
 
 ---
 

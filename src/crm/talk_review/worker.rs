@@ -1658,6 +1658,7 @@ impl<Z: TranscriptSource + 'static, J: Judge + 'static> Worker<Z, J> {
                     self.apo_scan_day = Some(today);
                     // 9/1 からそろったので画面に出してよい (書けていない分はメモリにあり、次の周回で書く)
                     st.counts.set_ready();
+                    st.counts.set_scanned();
                 }
                 Err(e) => {
                     tracing::warn!(error = %e.error_kind(), "talk review: apo events rescan failed")
@@ -2174,6 +2175,10 @@ pub fn spawn_worker(state: Arc<AppState>) {
         judge.clone(),
         cfg.clone(),
     );
+    // 12/1 以降に「日本語でない」で取れなかった電話を、録音から起こし直して接触からやり直す (一度きり)
+    super::asr_redo::spawn(audit.clone(), zoom.clone(), judge.clone());
+    // その日の数字の途中経過を Slack の DM で送る (送り先の設定があるときだけ)
+    super::progress::spawn(audit.clone(), client.clone(), zoom.clone(), cfg.clone());
     let w = Worker {
         audit,
         zoom: Arc::new(super::hs_store::Stored {

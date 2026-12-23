@@ -79,6 +79,66 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0020_old_batches",
         include_str!("migrations/0020_old_batches.sql"),
     ),
+    (
+        "0021_stale_recent_days",
+        include_str!("migrations/0021_stale_recent_days.sql"),
+    ),
+    (
+        "0022_views_manage_only",
+        include_str!("migrations/0022_views_manage_only.sql"),
+    ),
+    (
+        "0023_quality_breakdown",
+        include_str!("migrations/0023_quality_breakdown.sql"),
+    ),
+    (
+        "0024_cs_export",
+        include_str!("migrations/0024_cs_export.sql"),
+    ),
+    (
+        "0025_pace_alerts_benchmarks",
+        include_str!("migrations/0025_pace_alerts_benchmarks.sql"),
+    ),
+    (
+        "0026_fs_exclude_ignore_spaces",
+        include_str!("migrations/0026_fs_exclude_ignore_spaces.sql"),
+    ),
+    (
+        "0027_jan_scope_narrowing",
+        include_str!("migrations/0027_jan_scope_narrowing.sql"),
+    ),
+    (
+        "0028_recordings",
+        include_str!("migrations/0028_recordings.sql"),
+    ),
+    (
+        "0029_meeting_won_counting",
+        include_str!("migrations/0029_meeting_won_counting.sql"),
+    ),
+    (
+        "0030_meeting_handoff",
+        include_str!("migrations/0030_meeting_handoff.sql"),
+    ),
+    (
+        "0031_cs_regular_meetings",
+        include_str!("migrations/0031_cs_regular_meetings.sql"),
+    ),
+    (
+        "0032_meeting_won_counting_owner",
+        include_str!("migrations/0032_meeting_won_counting_owner.sql"),
+    ),
+    (
+        "0033_cs_renewal_rounds",
+        include_str!("migrations/0033_cs_renewal_rounds.sql"),
+    ),
+    (
+        "0034_watch_rules",
+        include_str!("migrations/0034_watch_rules.sql"),
+    ),
+    (
+        "0035_renewal_deal_links",
+        include_str!("migrations/0035_renewal_deal_links.sql"),
+    ),
 ];
 
 /// 架空のサンプル（`src/rikurozi_ops/fixtures/sample.sql`）。

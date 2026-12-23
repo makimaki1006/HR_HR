@@ -84,7 +84,7 @@ fn prepared_db(dir: &tempfile::TempDir) -> Target {
     let path = meetings_db(dir);
     let engagement_id = engagement_id_of(&path, "r5-d-1");
     let kickoff = meeting_id_of(&path, "r5-d-1", "kickoff", None);
-    let regular = meeting_id_of(&path, "r5-d-1", "regular", Some(1));
+    let regular = meeting_id_of(&path, "r5-d-1", "regular", None); // 定期 MTG は回の番号なし（RL41）
     {
         let mut conn = db::open(&path).unwrap();
         // 契約開始日（RL16 より前の DB なので、RL16 の取り込みの代わりに直接入れる）。

@@ -1210,8 +1210,11 @@ fn apply_version(
             let to_id = deal_of(tx, to)?
                 .ok_or_else(|| anyhow!("参照先の取引が見つかりません（取り込みの不整合）"))?;
             tx.execute(
-                "INSERT OR IGNORE INTO ops_deal_links (from_deal_id, to_deal_id, link_type, source)
-                 VALUES (?1, ?2, ?3, 'hubspot')",
+                // 日付から作った継続の結び付け（`derived`。RL45）が同じ組にあれば、受け渡しの行を正とする。
+                "INSERT INTO ops_deal_links (from_deal_id, to_deal_id, link_type, source)
+                 VALUES (?1, ?2, ?3, 'hubspot')
+                 ON CONFLICT (from_deal_id, to_deal_id, link_type)
+                 DO UPDATE SET source = excluded.source WHERE source = 'derived'",
                 params![from_id, to_id, link_type],
             )?;
             link(
@@ -1506,7 +1509,7 @@ pub(crate) fn zoom_call_result(result: Option<&str>) -> &'static str {
 }
 
 /// 取引の項目のうち、`ops_deal_properties` に入れる名前。
-const DEAL_PROPERTIES: [&str; 9] = [
+const DEAL_PROPERTIES: [&str; 17] = [
     "contract_type",
     "number_of_sales",
     "shoudanzokusei",
@@ -1517,15 +1520,33 @@ const DEAL_PROPERTIES: [&str; 9] = [
     // 2026-12-18 RL16 で追加。値は文字列のまま持つ（日付の形は読む側が確かめる）。
     "contract_start_date",
     "scheduled_business_meeting_date",
+    // 2026-12-19 RL34 で追加（アポのランク・アポの自動判定の区分。値は文字列のまま持つ）。
+    "talk_apo_rank",
+    "apo_ai_grade",
+    // 2026-12-21 RL41 で追加（CS の応募・面接・内定・採用の数）。値は文字列のまま持ち、
+    // 数として読めるかは読む側（CS の書き出し）が確かめる（形の違う値で取引ごと受け付けなくしない）。
+    "oubo",
+    "mensetu",
+    "naite",
+    "syoudaku",
+    // 2026-12-21 RL42 で追加（契約満了日。HubSpot の型は date。値は文字列のまま持つ）。
+    "contract_expiration_date",
+    // 2026-12-22 RL44 で追加（CS 提案内容メモ。変換が本文を外し、記入の有無 "1" だけを持つ）。
+    "teian",
 ];
 
 /// 取引の項目の変更履歴のうち、`ops_deal_property_history` に入れる名前。
-const HISTORY_PROPERTIES: [&str; 5] = [
+const HISTORY_PROPERTIES: [&str; 9] = [
     "bpo_51",
     "nitteigiri",
     "shoudanzokusei",
     "aposyutokubi",
     "bpo_appo_date",
+    // RL41（HubSpot の履歴は 1 項目 20 件まで。受け渡しのたびに足して積む）。
+    "oubo",
+    "mensetu",
+    "naite",
+    "syoudaku",
 ];
 
 /// `deal_history.roles` のキー → `ops_deal_roles.role`。
@@ -2003,6 +2024,17 @@ fn property_text(value: &Value) -> std::result::Result<Option<String>, Reject> {
     }
 }
 
+/// 応募〜採用の数の項目（RL41）。数は整数でなくても文字にして持つ（形の違う値で取引ごと受け付けなくしない）。
+const RESULT_PROPERTIES: [&str; 4] = ["oubo", "mensetu", "naite", "syoudaku"];
+
+/// 項目の値を文字にする。応募〜採用の数（RL41）だけは、JSON の整数でない数も文字にする。
+fn property_text_of(name: &str, value: &Value) -> std::result::Result<Option<String>, Reject> {
+    match value {
+        Value::Number(number) if RESULT_PROPERTIES.contains(&name) => Ok(Some(number.to_string())),
+        _ => property_text(value),
+    }
+}
+
 /// 取引の `properties`（許可した名前だけ。ほかは捨てる）。
 fn deal_properties(
     value: Option<&Value>,
@@ -2020,7 +2052,7 @@ fn deal_properties(
         let Some(item) = map.get(name) else {
             continue;
         };
-        let text = property_text(item)?;
+        let text = property_text_of(name, item)?;
         if name == "number_of_sales" {
             // 数字だけの文字列か整数だけ。
             if let Some(text) = &text {
@@ -2031,8 +2063,24 @@ fn deal_properties(
         }
         out.push((name.to_string(), text));
     }
+    // 受け渡しの側が足した項目（RL44）。`extra.<HubSpot の内部名>` の名前だけを、文字のまま持つ。
+    // 名前の順に並べる（取り込みの結果が JSON のキーの順で変わらないように）。
+    let mut extra: Vec<(&String, &Value)> = map
+        .iter()
+        .filter(|(name, _)| {
+            name.strip_prefix(EXTRA_PREFIX)
+                .is_some_and(super::hubspot_export::is_property_name)
+        })
+        .collect();
+    extra.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, item) in extra {
+        out.push((name.clone(), property_text(item)?));
+    }
     Ok(out)
 }
+
+/// 受け渡しの側が足した取引の項目の名前の頭（RL44。`hubspot_export::EXTRA_PREFIX` と同じ）。
+const EXTRA_PREFIX: &str = super::hubspot_export::EXTRA_PREFIX;
 
 /// `deal_history.stages`。
 fn stages(value: Option<&Value>) -> std::result::Result<Vec<StageRow>, Reject> {
@@ -2114,7 +2162,7 @@ fn history_properties(value: Option<&Value>) -> std::result::Result<Vec<Property
             };
             out.push(PropertyRow {
                 name: name.to_string(),
-                value: property_text(value)?,
+                value: property_text_of(name, value)?,
                 at: elem_time(object, "at")?,
             });
         }

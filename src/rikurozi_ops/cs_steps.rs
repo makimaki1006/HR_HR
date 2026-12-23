@@ -271,6 +271,17 @@ pub fn set_step(
     Ok(())
 }
 
+/// 案件の取引の契約開始日（`YYYY-MM-DD`）。段階の起点と同じ読み方（設定
+/// `cs_step.contract_start_property` の項目の先頭 10 文字）。値が無い・日付でないときは `None`。
+/// RL33 の書き出し（`cs_export`）が使う。設定の行が無いときはエラー。
+pub(crate) fn contract_start_date(conn: &Connection, deal_id: i64) -> Result<Option<String>> {
+    let property = required_setting(conn, KEY_CONTRACT_START_PROPERTY)?;
+    Ok(
+        contract_start_of(deal_property(conn, deal_id, &property)?.as_deref())
+            .map(|date| date.format("%Y-%m-%d").to_string()),
+    )
+}
+
 /// 見る日（`YYYY-MM-DD`）の形を検査する（CLI が DB を開く前に呼ぶ）。
 pub fn check_as_of(as_of: &str) -> Result<()> {
     parse_business_date(as_of)

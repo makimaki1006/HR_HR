@@ -35,7 +35,7 @@ const DEAL_READ_PROPERTIES: [&str; 5] = [
 ];
 
 /// 取引の `properties` のうち、応答にキーがあるものだけを出す名前（RL03 と RL16 の許可リスト）。
-const DEAL_OUT_PROPERTIES: [&str; 9] = [
+const DEAL_OUT_PROPERTIES: [&str; 17] = [
     "contract_type",
     "number_of_sales",
     "shoudanzokusei",
@@ -45,10 +45,33 @@ const DEAL_OUT_PROPERTIES: [&str; 9] = [
     "bpo_appo_date",
     "contract_start_date",
     "scheduled_business_meeting_date",
+    // 2026-12-19 RL34 で追加（アポのランク・アポの自動判定の区分。値は文字列のまま持つ）。
+    "talk_apo_rank",
+    "apo_ai_grade",
+    // 2026-12-21 RL41 で追加（CS の応募・面接・内定・採用の数。値は文字列のまま持つ）。
+    "oubo",
+    "mensetu",
+    "naite",
+    "syoudaku",
+    // 2026-12-21 RL42 で追加（契約満了日。HubSpot の型は date。値は文字列のまま持つ）。
+    "contract_expiration_date",
+    // 2026-12-22 RL44 で追加（CS 提案内容メモ。本文は持たず、記入の有無だけを出す。`MEMO_FLAG_PROPERTIES`）。
+    "teian",
 ];
 
+/// 本文を持たず、記入の有無だけを出す項目（RL44）。空でなければ `"1"`、空・無しは null。
+/// メモには人の名前や連絡先が入りうるので、取り込みの DB に本文を入れない。
+pub(crate) const MEMO_FLAG_PROPERTIES: [&str; 1] = ["teian"];
+
+/// 受け渡しの `manifest.json` の `extra_deal_properties` で足した項目に付ける頭（RL44）。
+/// `extra.<HubSpot の内部名>` の名前で `properties` に出し、取り込み（`ingest`）はこの頭の名前を受け付ける。
+pub(crate) const EXTRA_PREFIX: &str = "extra.";
+
+/// `extra_deal_properties` に書ける数の上限（RL44）。
+const EXTRA_MAX: usize = 20;
+
 /// 取引の `propertiesWithHistory` のうち、変換が読む名前。
-const HISTORY_KEYS: [&str; 12] = [
+const HISTORY_KEYS: [&str; 16] = [
     "dealstage",
     "pipeline",
     "hubspot_owner_id",
@@ -61,6 +84,11 @@ const HISTORY_KEYS: [&str; 12] = [
     "shoudanzokusei",
     "aposyutokubi",
     "bpo_appo_date",
+    // RL41（応募〜採用の数の変更履歴。HubSpot は 1 項目 20 件まで）。
+    "oubo",
+    "mensetu",
+    "naite",
+    "syoudaku",
 ];
 
 /// `deal_history.roles` に出すキー（この順）。
@@ -73,12 +101,17 @@ const ROLE_KEYS: [&str; 5] = [
 ];
 
 /// `deal_history.properties` に出すキー（この順）。
-const HISTORY_PROPERTY_KEYS: [&str; 5] = [
+const HISTORY_PROPERTY_KEYS: [&str; 9] = [
     "bpo_51",
     "nitteigiri",
     "shoudanzokusei",
     "aposyutokubi",
     "bpo_appo_date",
+    // RL41
+    "oubo",
+    "mensetu",
+    "naite",
+    "syoudaku",
 ];
 
 /// 通話の `properties` のうち、変換が読む名前（本文は読まない）。
@@ -158,7 +191,7 @@ pub fn tail9(number: &str) -> Option<String> {
 pub fn export_dir(in_dir: &Path, out: &mut dyn Write) -> Result<ExportSummary> {
     let manifest = read_manifest(in_dir)?;
     let stage_pipelines = read_stage_pipelines(in_dir)?;
-    let (deals_total, deals) = read_deals(in_dir)?;
+    let (deals_total, deals) = read_deals(in_dir, &manifest.extra_deal_properties)?;
     let (calls_total, calls) = read_calls(in_dir)?;
     if manifest.deals != Some(deals_total as u64) || manifest.calls != Some(calls_total as u64) {
         bail!("manifest の件数と合いません（deals / calls）");
@@ -337,6 +370,8 @@ struct Manifest {
     deals: Option<u64>,
     /// `counts.calls`。
     calls: Option<u64>,
+    /// 受け渡しの側が足した取引の項目（`extra_deal_properties`。RL44）。無ければ空。
+    extra_deal_properties: Vec<String>,
 }
 
 fn read_manifest(in_dir: &Path) -> Result<Manifest> {
@@ -362,11 +397,13 @@ fn read_manifest(in_dir: &Path) -> Result<Manifest> {
     let calls = counts
         .and_then(|counts| counts.get("calls"))
         .and_then(Value::as_u64);
+    let extra_deal_properties = extra_names(object.get("extra_deal_properties"))?;
     Ok(Manifest {
         pipelines,
         accounting_pipelines,
         deals,
         calls,
+        extra_deal_properties,
     })
 }
 
@@ -393,7 +430,8 @@ struct HistoryEntry {
 /// `deals-batch-*.json` を名前の順に読む。同じ ID が 2 回出たら後のファイルのものを使う。
 ///
 /// 戻り値は（`results` の合計の件数, ID → 取引）。
-fn read_deals(in_dir: &Path) -> Result<(usize, HashMap<String, DealRecord>)> {
+fn read_deals(in_dir: &Path, extra: &[String]) -> Result<(usize, HashMap<String, DealRecord>)> {
+    let extra_names: Vec<&str> = extra.iter().map(String::as_str).collect();
     let mut total = 0usize;
     let mut deals: HashMap<String, DealRecord> = HashMap::new();
     for name in list_files(in_dir, "deals-batch-")? {
@@ -407,6 +445,9 @@ fn read_deals(in_dir: &Path) -> Result<(usize, HashMap<String, DealRecord>)> {
             let mut properties = pick(object.get("properties"), &DEAL_READ_PROPERTIES, &name, &id)?;
             for (key, value) in pick(object.get("properties"), &DEAL_OUT_PROPERTIES, &name, &id)? {
                 properties.insert(key, value);
+            }
+            for (key, value) in pick(object.get("properties"), &extra_names, &name, &id)? {
+                properties.insert(format!("{EXTRA_PREFIX}{key}"), value);
             }
             let history = read_history(object.get("propertiesWithHistory"), &name, &id)?;
             deals.insert(
@@ -672,12 +713,29 @@ fn deal_data(deal: &DealRecord, company_id: Value) -> Map<String, Value> {
         let Some(value) = deal.properties.get(name) else {
             continue;
         };
+        let text = non_empty(Some(value));
+        let text = if MEMO_FLAG_PROPERTIES.contains(&name) {
+            // 本文は出さない（記入の有無だけ。空白だけのメモは空とみなす）。
+            text.filter(|t| !t.trim().is_empty())
+                .map(|_| "1".to_string())
+        } else {
+            text
+        };
         properties.insert(
             name.to_string(),
-            non_empty(Some(value))
-                .map(Value::String)
-                .unwrap_or(Value::Null),
+            text.map(Value::String).unwrap_or(Value::Null),
         );
+    }
+    // 受け渡しの側が足した項目（RL44）。`extra.` の頭を付けた名前のまま出す。
+    for (key, value) in &deal.properties {
+        if key.starts_with(EXTRA_PREFIX) {
+            properties.insert(
+                key.clone(),
+                non_empty(Some(value))
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+            );
+        }
     }
     data.insert("properties".to_string(), Value::Object(properties));
     data
@@ -950,6 +1008,50 @@ fn pick(value: Option<&Value>, names: &[&str], file: &str, id: &str) -> Result<M
         }
     }
     Ok(out)
+}
+
+/// `manifest.json` の `extra_deal_properties`（RL44）。無い・null なら空。
+///
+/// 名前は HubSpot の内部名の形（英小文字・数字・`_` だけ、1〜100 文字）で、変換がもともと読む項目と
+/// 重ならないもの。形が違えばエラー（名前の本文は出さない）。
+fn extra_names(value: Option<&Value>) -> Result<Vec<String>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let items = value.as_array().ok_or_else(|| {
+        anyhow!("manifest.json の extra_deal_properties の形が違います（名前の配列）")
+    })?;
+    if items.len() > EXTRA_MAX {
+        bail!("manifest.json の extra_deal_properties が多すぎます（{EXTRA_MAX} 個まで）");
+    }
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        let name = item
+            .as_str()
+            .filter(|name| is_property_name(name))
+            .ok_or_else(|| {
+                anyhow!("manifest.json の extra_deal_properties の名前の形が違います（英小文字・数字・_ だけ）")
+            })?;
+        if DEAL_OUT_PROPERTIES.contains(&name) || DEAL_READ_PROPERTIES.contains(&name) {
+            bail!("manifest.json の extra_deal_properties に、もともと読む項目が入っています");
+        }
+        if !out.iter().any(|seen| seen == name) {
+            out.push(name.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// HubSpot の内部名の形（英小文字・数字・`_` だけ、1〜100 文字）か。
+pub(crate) fn is_property_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 100
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 fn string_set(value: Option<&Value>) -> Option<HashSet<String>> {

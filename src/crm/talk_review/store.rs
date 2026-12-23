@@ -338,6 +338,43 @@ pub fn mark_final(
     )
 }
 
+/// 起こし直しのやり直し (`asr_redo`): 「日本語でない」で取れなかった行 (新しい電話から)。(Call ID, 担当者, 時刻)
+pub fn not_japanese_rows(
+    t: &TursoDb,
+    since: &str,
+) -> Result<Vec<(String, String, String)>, String> {
+    Ok(t.query(
+        "SELECT hubspot_call_id, owner_id, call_at FROM call_talk_reviews \
+         WHERE status = 'unavailable' AND note = 'not_japanese' AND call_at >= ?1 ORDER BY call_at DESC",
+        &[&since],
+    )?
+    .iter()
+    .filter_map(|r| {
+        let g = |k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
+        Some((g("hubspot_call_id")?, g("owner_id")?, g("call_at")?))
+    })
+    .collect())
+}
+
+/// 起こし直して接触だった行を判定待ちに戻す (印 `contacted`。普通の周回が判定する)
+pub fn requeue_not_japanese(t: &TursoDb, id: &str, now: &str) -> Result<(), String> {
+    t.execute(
+        "UPDATE call_talk_reviews SET status = 'pending_transcript', attempts = 0, next_retry_at = ?2, \
+         note = 'contacted', updated_at = ?2 \
+         WHERE hubspot_call_id = ?1 AND status = 'unavailable' AND note = 'not_japanese'",
+        &[&id, &now],
+    )
+}
+
+/// 起こし直しのやり直しが済んだ行の理由を書き換える (次の起動で選び直さない)
+pub fn settle_not_japanese(t: &TursoDb, id: &str, note: &str, now: &str) -> Result<(), String> {
+    t.execute(
+        "UPDATE call_talk_reviews SET note = ?2, updated_at = ?3 \
+         WHERE hubspot_call_id = ?1 AND status = 'unavailable' AND note = 'not_japanese'",
+        &[&id, &note, &now],
+    )
+}
+
 pub fn mark_judged(
     t: &TursoDb,
     id: &str,

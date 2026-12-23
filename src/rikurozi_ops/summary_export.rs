@@ -30,8 +30,8 @@ pub struct SummaryExport {
     pub cs_received: usize,
 }
 
-/// 書くファイルの名前。途中で失敗したときに、この 7 つを消す。
-const FILE_NAMES: [&str; 7] = [
+/// 書くファイルの名前。途中で失敗したときに、この 8 つを消す。
+const FILE_NAMES: [&str; 8] = [
     "progress.csv",
     "batches.csv",
     "cs.csv",
@@ -39,6 +39,7 @@ const FILE_NAMES: [&str; 7] = [
     "calls_source.csv",
     "meetings_level.csv",
     "batches_old.csv",
+    "won_renewal.csv",
 ];
 
 /// 表計算で文字化けしないよう、ファイルの先頭に付ける BOM。
@@ -53,6 +54,7 @@ const METRICS_HEADER: &str = "metric,label,source,fallback_source,note";
 const CALLS_SOURCE_HEADER: &str = "scope_type,scope_id,calls,calls_from_zoom,calls_from_fallback";
 const MEETINGS_LEVEL_HEADER: &str =
     "scope_type,scope_id,meetings_held,decision_maker,non_decision_maker,unknown_level";
+const WON_RENEWAL_HEADER: &str = "scope_type,scope_id,won_renewal";
 
 /// 設定 `metrics.calls_fallback_source` のキー（RL18）。
 const KEY_CALLS_FALLBACK_SOURCE: &str = "metrics.calls_fallback_source";
@@ -93,31 +95,34 @@ pub(crate) const METRIC_ORDER: [&str; 9] = [
 /// - 元の指標がある行の `source` は、その指標の `month` に有効な版の `source`。無い行（`batches.deals_total`）は空。
 /// - `fallback_source` はどの行も空（HubSpot の通話では補わない。2026-12-19 仮決定）。
 /// - `note` の文は設計役の案（仕様書 `RL25-meeting-levels-and-notes.md`・`RL26-old-batches-breakdown.md` の表と同じ文）。
+///   商談の 3 行は、RL29 で「商談属性の入力は 2026-10 から。それより前は不明が多い。」を足した
+///   （`docs/rikurozi_ops/tasks/RL29-meeting-level-input-note.md`。どの月の書き出しにも同じ文を出す）。
+///   配った回の 4 行は RL30 で範囲と合わない理由を足した（`docs/rikurozi_ops/tasks/RL30-batches-mismatch-note.md`）。
 ///   `,` を含まないので、引用符で囲まずに CSV の 1 行になる。
 const EXTRA_METRIC_ROWS: [(&str, &str, Option<&str>, &str); 11] = [
     (
         "meetings_held.decision_maker",
         "商談（決裁者）",
         Some("meetings_held"),
-        "商談属性が「決定者商談」か「決裁者商談」の商談。接触の「決定者以上」と同じ分け方。meetings_level.csv",
+        "商談属性が「決定者商談」か「決裁者商談」の商談。接触の「決定者以上」と同じ分け方。商談属性の入力は 2026-10 から。それより前は不明が多い。meetings_level.csv",
     ),
     (
         "meetings_held.non_decision_maker",
         "商談（決裁者以外）",
         Some("meetings_held"),
-        "商談属性が「担当者商談」の商談。meetings_level.csv",
+        "商談属性が「担当者商談」の商談。商談属性の入力は 2026-10 から。それより前は不明が多い。meetings_level.csv",
     ),
     (
         "meetings_held.unknown_level",
         "商談（役職不明）",
         Some("meetings_held"),
-        "商談属性が空か、上の 3 つのどれでもない商談。別に数える（2026-12-19 仮決定）。meetings_level.csv",
+        "商談属性が空か、上の 3 つのどれでもない商談。別に数える（2026-12-19 仮決定）。商談属性の入力は 2026-10 から。それより前は不明が多い。meetings_level.csv",
     ),
     (
         "batches.deals_total",
         "配った取引",
         None,
-        "回で配った時点の取引の数。後から増えた取引は入れない。batches.csv",
+        "batches.csv の行は list_batch.export_from（既定 2026-09-01）から見る日までに配った回のうち、今月に数が動きうる回（配った日が今月 1 日の list_batch.outcome_days 日前以後か、締め日が無いか今月 1 日より後の回）。締め日を過ぎた回も入る（今月配った回だけではない）。この列は回で配った時点の取引の数で、後から増えた取引は入れない。batches.csv",
     ),
     (
         "batches.deals_called",
@@ -135,19 +140,19 @@ const EXTRA_METRIC_ROWS: [(&str, &str, Option<&str>, &str); 11] = [
         "batches.appointments",
         "回のアポ",
         Some("appointments"),
-        "回の取引のうち、配った日から list_batch.outcome_days 日以内にアポのステージに入った取引の数（ステージの記録から数え、架電の記録は使わない）。同じ取引を後の回でも配ったときは、アポの日以前で最も新しい回に付く。そのため progress.csv のアポの数とは合わない。batches.csv",
+        "回の取引のうち、配った日から list_batch.outcome_days 日以内にアポのステージに入った取引の数（ステージの記録から数え、架電の記録は使わない）。同じ取引を後の回でも配ったときは、アポの日以前で最も新しい回に付く。progress.csv のアポの数（今月アポのステージに入った取引）とは合わない。理由は 3 つ: 配った日から数えるので前の月に入ったアポも入る・回で配っていない取引のアポは入らない・list_batch.export_from より前に配った回のアポは入らない。batches.csv",
     ),
     (
         "batches.meetings_held",
         "回の商談",
         Some("meetings_held"),
-        "同じく商談をした取引の数（付く回の決め方も同じ）。batches.csv",
+        "同じく商談をした取引の数（付く回の決め方も同じ）。同じ理由で progress.csv の商談の数とは合わない。batches.csv",
     ),
     (
         "batches.won",
         "回の成約",
         Some("won"),
-        "同じく成約した取引の数（付く回の決め方も同じ）。batches.csv",
+        "同じく成約した取引の数（付く回の決め方も同じ）。同じ理由で progress.csv の成約の数とは合わない。batches.csv",
     ),
     (
         "batches_old.deals_called",
@@ -259,13 +264,22 @@ struct MeetingsLevelRow {
     unknown_level: i64,
 }
 
-/// 月の予実・配布の回・CS の割り振りを、`out_dir` に 7 つの CSV として書き出す。
+/// `won_renewal.csv` の 1 行（RL39）。FS の成約から外した継続契約・再契約の成約の数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WonRenewalRow {
+    scope_type: String,
+    /// 決まらないときは NULL（CSV では空。並びでは先頭）。
+    scope_id: Option<String>,
+    won_renewal: i64,
+}
+
+/// 月の予実・配布の回・CS の割り振りを、`out_dir` に 8 つの CSV として書き出す。
 ///
 /// - `month` は `YYYY-MM`、`as_of` は `YYYY-MM-DD`。`as_of` が `month` の中でなければエラー。
 ///   `as_of` が `ops_calendar_days` に無ければエラー。形が違えばエラー。
 /// - `out_dir` は無いか空のディレクトリ（何かあればエラーで、何も書かない）。
 /// - DB には書かない。途中でエラーになったら、書きかけのファイルを消す。
-/// - 7 つのファイルは UTF-8・見出しあり・カンマ区切り。先頭に BOM を付ける。
+/// - 8 つのファイルは UTF-8・見出しあり・カンマ区切り。先頭に BOM を付ける。
 pub fn export_summary(
     conn: &Connection,
     month: &str,
@@ -305,6 +319,7 @@ pub fn export_summary(
     let metrics = read_metrics(conn, &month)?;
     let calls_source = read_calls_source(conn, &month, &as_of)?;
     let meetings_level = read_meetings_level(conn, &month, &as_of)?;
+    let won_renewal = read_won_renewal(conn, &month, &as_of)?;
 
     // 書く。途中で失敗したら、書きかけのファイルを消す（自分で作ったディレクトリも消す）。
     let created_dir = !out_dir.exists();
@@ -317,6 +332,7 @@ pub fn export_summary(
         &metrics,
         &calls_source,
         &meetings_level,
+        &won_renewal,
     ) {
         for name in FILE_NAMES {
             let _ = fs::remove_file(out_dir.join(name));
@@ -555,6 +571,12 @@ fn meetings_level_line(row: &MeetingsLevelRow) -> String {
         &non_decision_maker,
         &unknown_level,
     ])
+}
+
+fn won_renewal_line(row: &WonRenewalRow) -> String {
+    let scope_id = row.scope_id.as_deref().unwrap_or("");
+    let won_renewal = row.won_renewal.to_string();
+    csv_line(&[&row.scope_type, scope_id, &won_renewal])
 }
 
 // ---------------------------------------------------------------------------
@@ -1271,12 +1293,95 @@ fn read_meetings_level(
     Ok(rows)
 }
 
+/// 継続契約・再契約の成約（`won_renewal.csv`。RL39）。
+///
+/// `month` の 1 日から `as_of` までの `ops_v_member_daily_won_renewals` を合計する。
+/// 人・ユニット・部署の決め方と並びは `meetings_level.csv`（`read_meetings_level`）と同じ。
+/// 所属の無い人は member と department の行だけに入る。1 行も無ければ見出しだけ。
+fn read_won_renewal(conn: &Connection, month: &str, as_of: &str) -> Result<Vec<WonRenewalRow>> {
+    let from = format!("{month}-01");
+
+    let mut stmt = conn
+        .prepare(
+            "WITH daily AS (
+               SELECT
+                 d.day AS day,
+                 d.member_id AS member_id,
+                 d.won_renewal AS won_renewal,
+                 (
+                   SELECT m.unit_id
+                   FROM ops_unit_memberships m
+                   WHERE m.member_id = d.member_id
+                     AND m.valid_from <= d.day
+                     AND (m.valid_to IS NULL OR d.day < m.valid_to)
+                   ORDER BY m.valid_from DESC
+                   LIMIT 1
+                 ) AS unit_id
+               FROM ops_v_member_daily_won_renewals d
+               WHERE d.day >= ?1
+                 AND d.day <= ?2
+             )
+             SELECT
+               daily.member_id,
+               daily.unit_id,
+               COALESCE(u.department, mb.department),
+               COALESCE(SUM(daily.won_renewal), 0)
+             FROM daily
+             LEFT JOIN ops_units u ON u.unit_id = daily.unit_id
+             LEFT JOIN ops_members mb ON mb.member_id = daily.member_id
+             GROUP BY daily.member_id, daily.unit_id, COALESCE(u.department, mb.department)",
+        )
+        .map_err(|e| anyhow!("継続・再契約の成約を読めません（{}）", sqlite_reason(&e)))?;
+    let found = stmt
+        .query_map(params![from, as_of], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(|e| anyhow!("継続・再契約の成約を読めません（{}）", sqlite_reason(&e)))?;
+
+    // (scope_type, scope_id) → 合計。
+    let mut totals: BTreeMap<(&'static str, Option<String>), i64> = BTreeMap::new();
+    for row in found {
+        let (member_id, unit_id, department, won_renewal) =
+            row.map_err(|e| anyhow!("継続・再契約の成約を読めません（{}）", sqlite_reason(&e)))?;
+        *totals.entry(("member", member_id)).or_insert(0) += won_renewal;
+        if unit_id.is_some() {
+            *totals.entry(("unit", unit_id)).or_insert(0) += won_renewal;
+        }
+        *totals.entry(("department", department)).or_insert(0) += won_renewal;
+    }
+
+    let mut rows: Vec<WonRenewalRow> = totals
+        .into_iter()
+        .map(|((scope_type, scope_id), won_renewal)| WonRenewalRow {
+            scope_type: scope_type.to_string(),
+            scope_id,
+            won_renewal,
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        scope_rank(&a.scope_type)
+            .cmp(&scope_rank(&b.scope_type))
+            .then_with(|| {
+                a.scope_id
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(b.scope_id.as_deref().unwrap_or(""))
+            })
+    });
+    Ok(rows)
+}
+
 // ---------------------------------------------------------------------------
 // ファイルを書く
 // ---------------------------------------------------------------------------
 
-/// 7 つのファイルを書く（見出し → 行の順。行の区切りは `\n`）。
-// 引数の数は書き出すファイルの数で決まっている（RL26 で batches_old.csv を足して 8 個になった）。
+/// 8 つのファイルを書く（見出し → 行の順。行の区切りは `\n`）。
+// 引数の数は書き出すファイルの数で決まっている（RL26 で batches_old.csv を足して 8 個、RL39 で won_renewal.csv を足して 9 個になった）。
 #[allow(clippy::too_many_arguments)]
 fn write_all(
     out_dir: &Path,
@@ -1287,6 +1392,7 @@ fn write_all(
     metrics: &[MetricRow],
     calls_source: &[CallsSourceRow],
     meetings_level: &[MeetingsLevelRow],
+    won_renewal: &[WonRenewalRow],
 ) -> Result<()> {
     fs::create_dir_all(out_dir).map_err(|_| anyhow!("出力先を作成できません"))?;
 
@@ -1326,6 +1432,13 @@ fn write_all(
         &out_dir.join(FILE_NAMES[6]),
         BATCHES_OLD_HEADER,
         &batch_old_lines,
+    )?;
+
+    let won_renewal_lines: Vec<String> = won_renewal.iter().map(won_renewal_line).collect();
+    write_csv(
+        &out_dir.join(FILE_NAMES[7]),
+        WON_RENEWAL_HEADER,
+        &won_renewal_lines,
     )
 }
 
