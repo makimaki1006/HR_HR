@@ -10,6 +10,8 @@
 mod aidem;
 mod airwork;
 mod jmty;
+mod rikurozi;
+pub mod rikurozi_media;
 
 use super::{finish, hrhacker::HRHACKER_COLUMNS, ng_words::NgRules, validate};
 use serde::{Deserialize, Serialize};
@@ -37,6 +39,9 @@ pub struct Source {
     pub city: String,
     /// 求人票の勤務地の住所（番地まであることも、市区町村までのこともある）。
     pub address: String,
+    /// HRハッカーの店舗一覧の行。一覧が置かれていない・店舗が無いときは None。
+    #[serde(default)]
+    pub store: Option<rikurozi_media::Store>,
 }
 impl Source {
     pub fn get(&self, column: &str) -> &str {
@@ -721,7 +726,12 @@ struct Medium {
     files: &'static [(&'static str, &'static str)],
     export: fn(&str, &Row) -> anyhow::Result<File>,
 }
-const MEDIA: [&Medium; 3] = [&aidem::MEDIUM, &airwork::MEDIUM, &jmty::MEDIUM];
+const MEDIA: [&Medium; 4] = [
+    &aidem::MEDIUM,
+    &airwork::MEDIUM,
+    &jmty::MEDIUM,
+    &rikurozi::MEDIUM,
+];
 
 fn medium(id: &str) -> Option<&'static Medium> {
     MEDIA.iter().copied().find(|m| m.id == id)
