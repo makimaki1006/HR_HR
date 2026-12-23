@@ -21,7 +21,7 @@ pub(super) static MEDIUM: Medium = Medium {
     writes,
     covers: &[
         "雇用形態", "案件名", "キャッチコピー", "仕事内容", "メリット", "勤務時間", "応募資格", "受動喫煙対策",
-        "受動喫煙についての補足情報", "最寄り駅", "通勤経路", "応募方法", "応募後のプロセス", "問い合わせ電話番号",
+        "受動喫煙についての補足情報", "最寄り駅", "通勤経路", "応募方法", "応募後のプロセス", "問い合わせ電話番号", "採用予定人数",
         "画像1", "画像2", "画像3",
     ],
     other_items: 8,
@@ -68,14 +68,17 @@ fn fields() -> Vec<Field> {
             "カテゴリー",
             Fact,
             "雇用形態",
-            |s| match s.get("雇用形態") {
-                "正社員" => Made::new("正社員"),
-                "アルバイト" | "パート" | "アルバイト・パート" => {
-                    Made::new("アルバイト")
-                }
-                other => Made::blank(format!(
-                    "元の求人は「{other}」です。どちらに載せるか決めてください。"
-                )),
+            |s| {
+                s.employment_made(
+                    |kind| match kind {
+                        "正社員" => Some("正社員"),
+                        "アルバイト" | "パート" | "アルバイト・パート" | "パート・アルバイト" => {
+                            Some("アルバイト")
+                        }
+                        _ => None,
+                    },
+                    "どちらに載せるか決めてください。",
+                )
             },
         )
         .options(&[("正社員", "正社員"), ("アルバイト", "アルバイト")]),
@@ -140,8 +143,9 @@ fn fields() -> Vec<Field> {
                 parts.extend(s.other_items().into_iter().map(|(title, text)| {
                     part(if title.is_empty() { "補足" } else { &title }, text)
                 }));
-                parts.push(part("応募方法", s.get("応募方法").into()));
-                parts.push(part("応募後の流れ", s.get("応募後のプロセス").into()));
+                parts.push(part("募集人数", s.people()));
+                parts.push(part("応募方法", s.apply("応募方法")));
+                parts.push(part("応募後の流れ", s.apply("応募後のプロセス")));
                 Made::or_blank(join(&parts, "\n\n"), "元の求人に書かれていません。")
             },
         ),
@@ -149,9 +153,12 @@ fn fields() -> Vec<Field> {
             "投稿の内容",
             "company",
             "会社名",
-            Choice,
-            "",
-            |_| Made::blank("元の求人に項目がありません。"),
+            Fact,
+            "会社概要の「会社名：」",
+            |s| {
+                s.company()
+                    .unwrap_or_else(|| Made::blank("元の求人に会社の名前がありません。"))
+            },
         ),
         Field::new(
             "投稿の内容",
