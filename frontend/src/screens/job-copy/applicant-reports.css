@@ -1,0 +1,19 @@
+.ar-main { max-width: 1240px; margin: 0 auto; padding: 16px 0; min-height: calc(100dvh - 140px); box-sizing: border-box; }
+.ar-main header { display: flex; justify-content: space-between; align-items: end; gap: 12px; }
+.ar-main h1 { margin: 0 0 4px; font-size: 22px; }
+.ar-sub { margin: 4px 0 0; font-size: 13px; color: #52697a; }
+.ar-scroll { overflow-x: auto; margin-top: 12px; background: #fff; border: 1px solid #d4dfe7; border-radius: 8px; }
+.ar-table { width: 100%; border-collapse: collapse; font-size: 14px; color: #223746; }
+.ar-table th, .ar-table td { padding: 12px 14px; text-align: left; vertical-align: top; border-bottom: 1px solid #e3ebf0; }
+.ar-table thead th { font-size: 12px; font-weight: 600; color: #52697a; white-space: nowrap; }
+.ar-table tbody th { font-weight: 400; min-width: 220px; overflow-wrap: anywhere; }
+.ar-table tbody tr:last-child > * { border-bottom: 0; }
+.ar-table small { display: block; margin-top: 4px; font-size: 12px; color: #52697a; overflow-wrap: anywhere; }
+.ar-nowrap { white-space: nowrap; }
+.ar-count { font-size: 18px; font-weight: 700; }
+/* 状態は色だけに頼らず、言葉と枠の形（点線＝不明）で分ける */
+.ar-state { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 13px; font-weight: 600; border: 1px solid #b6c7d3; background: #f4f8fa; }
+.ar-state.is-unknown { border: 1px dashed #b45f06; background: #fff7ed; color: #8a4b08; }
+.ar-links { display: grid; gap: 8px; justify-items: start; white-space: nowrap; }
+.ar-problem { white-space: normal; max-width: 260px; }
+.ar-line-failed { display: flex; flex-wrap: wrap; gap: 4px 16px; }

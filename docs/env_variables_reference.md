@@ -56,11 +56,12 @@
 
 ---
 
-## 2b. handler 直接読出 (1 個、config.rs 統合違反、2026-09-28 追加)
+## 2b. handler 直接読出 (2 個、config.rs 統合違反、2026-09-28 追加)
 
 | # | 変数 | デフォルト | 用途 | 未設定時影響 | 参照行 |
 |---|------|----------|------|-------------|--------|
 | 20 | `HUBSPOT_PORTAL_ID` | `23708633` (リクロジ事業部) | コンサルダッシュボードの「HubSpot で開く」「HS」リンク先 `https://app.hubspot.com/contacts/<portal_id>/record/0-3/<deal_id>/` の portal_id。全 `/api/consulting/*` の `meta.hubspot_portal_id` に載せる。`/api/crm/*` の `deep_link` (`record/0-1|0-2|0-3/{id}/`) にも使う | 既定値を使う（公開して困る値ではない。2026-09-28 藤巻さん確認）。空白だけでも既定値 | `src/hubspot/deep_link.rs` `hubspot_portal_id()` (cs_dashboard からはここを経由) |
+| 20b | `APPLICANT_MAIL_APP_URL` | - | 案件管理「応募の報告」(`/app/job-copy?view=applicants`) から開く、報告メールの確認画面 (社内の GAS の Web アプリ) の URL。`https://script.google.com/` で始まり `/exec` で終わるものだけ受け付け、`?sheet=<シートの ID>` を付けて開く。開くだけではメールを送らない | 確認画面のリンクを出さず、シートのメニューからの開き方を案内する。一覧とシートのリンクは出る | `src/handlers/job_copy_live/applicant_report.rs` (2026-12-22 追加) |
 
 `freshen()`（全 API の meta を組む関数）は `AppState` を受け取らず `Sheets` だけで動くため、`AppConfig` を通さず `std::env::var` を直接読んでいる。統合するなら `freshen` の 7 か所の呼び出しに config を通す必要がある（UI/UX 改善の範囲外として据え置き）。
 

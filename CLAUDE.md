@@ -390,11 +390,12 @@ Panel 5 の emp_type は `condition_gap.rs` で `emp_classifier::from_ui_value` 
 | `SALESNOW_TURSO_URL` | SalesNow URL | 企業検索 / 採用診断 Panel 4 / 地図 labor-flow / company-markers 空応答 |
 | `SALESNOW_TURSO_TOKEN` | SalesNow トークン | 同上 |
 
-### 8.2b handler 直接読出 (1 個、2026-09-28 追加)
+### 8.2b handler 直接読出 (2 個、2026-09-28・2026-12-22 追加)
 
 | 変数 | デフォルト | 用途 | 未設定時影響 |
 |------|----------|------|-------------|
 | `HUBSPOT_PORTAL_ID` | `23708633` | コンサルダッシュボードの HubSpot 取引ページへのリンク（`src/handlers/cs_dashboard/routes.rs hubspot_portal_id()`、全 `/api/consulting/*` の `meta.hubspot_portal_id`） | 既定値を使う（公開して困る値ではない） |
+| `APPLICANT_MAIL_APP_URL` | - | 案件管理「応募の報告」から開く報告メールの確認画面（社内の GAS）の URL。`/exec` で終わるものだけ | 確認画面のリンクを出さない |
 
 ### 8.3 アップロード上限
 
