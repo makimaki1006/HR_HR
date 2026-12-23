@@ -104,6 +104,12 @@ const TABLE_DDL: &[&str] = &[
         status TEXT NOT NULL CHECK(status IN ('running','done','failed')), base_run_id TEXT NOT NULL,
         error TEXT NOT NULL, result TEXT NOT NULL
     )"#,
+    // ADR-040 追記 (2026-12-22): 求人の自動作成の実行を、案件管理の案件 (HubSpot の取引 ID) に結び付ける。
+    // 案件から始めた実行だけ 1 行。行が無い実行は案件なし (従来の使い方)。既存の表には列を足さない。
+    r#"CREATE TABLE IF NOT EXISTS jobgen_auto_run_deals (
+        run_id TEXT PRIMARY KEY, deal_id TEXT NOT NULL
+    )"#,
+    "CREATE INDEX IF NOT EXISTS idx_jobgen_auto_run_deals_deal ON jobgen_auto_run_deals(deal_id)",
     // ADR-034: 案件管理の記録欄 (検証記録・要因メモ・外部文面)。求人 ID x 欄の種類で 1 行。HubSpot の業務データは持たない。
     r#"CREATE TABLE IF NOT EXISTS job_copy_listing_notes (
         listing_id TEXT NOT NULL, field TEXT NOT NULL CHECK(field IN ('review','factor','incoming')),
