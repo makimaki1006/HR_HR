@@ -75,6 +75,8 @@ pub struct CustomerReportInput<'a> {
     pub note_drafts: &'a [Value],
     /// 生成済みで品質ゲートを通過した求人票下書きの result (空ならセクションを省略)。
     pub posting_drafts: &'a [Value],
+    /// 求人票案はあるが、確かめる一覧の判断がまだ (案の文は出さず「確認が済むと表示されます」と書く)。
+    pub posting_pending: bool,
 }
 
 /// 事実キーの顧客向け日本語ラベル。ここに無いキーはキー名をそのまま出す。
@@ -145,6 +147,8 @@ pub fn render_customer_report(input: &CustomerReportInput) -> String {
     body.push_str(&render_proposals_section(&details));
     if let Some(posting) = input.posting_drafts.first() {
         body.push_str(&render_posting_section(result_of(posting)));
+    } else if input.posting_pending {
+        body.push_str(POSTING_PENDING_SECTION);
     }
     if let Some(note) = input.note_drafts.first() {
         body.push_str(&render_note_section(result_of(note)));
@@ -164,6 +168,9 @@ pub fn render_customer_report(input: &CustomerReportInput) -> String {
 // ---------------------------------------------------------------------------
 // セクション生成
 // ---------------------------------------------------------------------------
+
+/// 求人票案の確認がまだのとき、案の文の代わりに出す節 (12-23 6 回目)。
+const POSTING_PENDING_SECTION: &str = "<section><h2>6. 求人票の改善イメージ（抜粋）</h2><p>求人票案は、元の求人との確認が済むと表示されます。</p></section>";
 
 fn render_header(company: &str, job_title: &str, area: &str) -> String {
     format!(
@@ -896,6 +903,7 @@ mod tests {
         persona_details: HashMap<String, Value>,
         note_drafts: Vec<Value>,
         posting_drafts: Vec<Value>,
+        posting_pending: bool,
     }
 
     impl Fixture {
@@ -929,6 +937,7 @@ mod tests {
                 persona_details: persona_details(),
                 note_drafts: note_drafts(),
                 posting_drafts: posting_drafts(),
+                posting_pending: false,
             }
         }
 
@@ -945,6 +954,7 @@ mod tests {
                 persona_details: &self.persona_details,
                 note_drafts: &self.note_drafts,
                 posting_drafts: &self.posting_drafts,
+                posting_pending: self.posting_pending,
             })
         }
     }
@@ -1072,6 +1082,20 @@ mod tests {
         let html = fixture.render();
         assert!(!html.contains("<h2>6. 求人票の改善イメージ（抜粋）</h2>"));
         assert!(html.contains("<h2>7. 採用広報記事（note等）のイメージ</h2>"));
+    }
+
+    /// 確かめる一覧の判断がまだの案は、文を出さず「確認が済むと表示されます」と書く (12-23 6 回目)。
+    #[test]
+    fn posting_section_waits_for_the_check() {
+        let mut fixture = Fixture::new();
+        let draft_text = field_text(&fixture.posting_drafts[0], "job_description_markdown");
+        fixture.posting_drafts = Vec::new();
+        fixture.posting_pending = true;
+        let html = fixture.render();
+        assert!(html.contains("<h2>6. 求人票の改善イメージ（抜粋）</h2>"));
+        assert!(html.contains("確認が済むと表示されます"));
+        let first_line = draft_text.lines().find(|l| !l.trim().is_empty()).unwrap();
+        assert!(!html.contains(first_line.trim()), "確認前の文が出ている");
     }
 
     #[test]
@@ -1248,6 +1272,7 @@ mod tests {
             persona_details: &details,
             note_drafts: &[],
             posting_drafts: &[],
+            posting_pending: false,
         });
         assert!(html.starts_with("<!DOCTYPE html>"));
         assert!(!html.contains("null"));

@@ -7319,7 +7319,8 @@ https://example.com/b,投稿者B,2 件,1 年前,,\n";
             "募集要項（求人票と照合済みの事実と、元の求人から抜き出した必須記載事項）",
             "応募する（イメージ）",
             "反映した診断対策",
-            "posting_drafts:Object.fromEntries(S.postingDrafts)",
+            "posting_drafts:Object.fromEntries([...S.postingDrafts]",
+            "確認前の下書きです。このまま載せないでください。",
             "job_description_markdown",
         ] {
             assert!(

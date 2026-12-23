@@ -59,8 +59,10 @@ test('確かめる一覧: 1 件ずつ確かめるまでコピーできず、サ�
   await expect(items.nth(1).locator('mark.chkflag', { hasText: '試用期間' })).toHaveCount(1);
   // 中身が同じ文 (キャッチ・仕事内容・募集要項の月給) は 1 つにまとまる
   await expect(items.nth(1)).toContainText('3 か所で使用');
-  // 元の行の言葉をそのまま抜いただけの短い項目 (正社員) は出さない
-  await expect(list.locator('.chktext', { hasText: /^正社員$/ })).toHaveCount(0);
+  // 短い文も、元の行と完全に同じでなければ一覧に出る (元は「月給 26万円 以上 - 正社員」の行)
+  await expect(list.locator('.chktext', { hasText: /^正社員$/ }).first()).toBeVisible();
+  // 確かめる前の下書きには、載せないよう印が出る
+  await expect(page.locator('#postingDraftBanner')).toContainText('確認前の下書きです。このまま載せないでください。');
 
   // 勤務先以外を 1 件ずつ確かめる。お昼休みの文だけ「外す」
   const lunch = list.locator('.chksent', { hasText: 'お昼休みは12:00からです。' });
@@ -98,5 +100,9 @@ test('確かめる一覧: 1 件ずつ確かめるまでコピーできず、サ�
   expect(text).toContain('勤務地（入社時）: 北工場（架空市1-1）');
   expect(text).toContain('月給26万円以上');
   expect(text).not.toContain('お昼休み');
+  // 確認が済むと、プレビューは判断を当てた文に替わり、確認前の印が消える
+  await expect(page.locator('#postingDraftBanner')).toContainText('確認済み');
+  await expect(page.locator('#postingContent')).not.toContainText('確認前の下書きです');
+  await expect(page.locator('#postingContent .notecard')).not.toContainText('お昼休み');
   expect(errors).toEqual([]);
 });

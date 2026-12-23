@@ -156,7 +156,7 @@ fn posting_review_store() -> &'static AsyncMutex<HashMap<String, PostingReview>>
 #[allow(clippy::too_many_arguments)]
 async fn register_posting_review(
     case_id: &str,
-    mut result: Value,
+    result: Value,
     facts: &Value,
     terms_json: &Value,
     benefits_value: Option<&str>,
@@ -172,6 +172,8 @@ async fn register_posting_review(
         source,
         workplace_phrase,
     );
+    // 元に手がかりの無い文は本文から外した後の結果を使う (一覧の文の位置はこの結果での位置)
+    let mut result = checks.result.clone();
     check_list::move_removed_to_interview(&mut result, &checks.removed);
     let review_id = uuid::Uuid::new_v4().to_string();
     tracing::info!(
@@ -227,6 +229,8 @@ struct PreparedJourneyCase {
     /// 品質ゲート通過済みの下書き (生成順)。顧客レポートは先頭を抜粋表示する。
     note_drafts: Vec<Value>,
     posting_drafts: Vec<Value>,
+    /// 確かめる一覧の判断がまだの求人票案がある (顧客向けレポートでは「確認が済むと表示されます」)。
+    posting_pending: bool,
     /// 照合済み事実の値 (休日・必須資格等)。Coverage Gateに使う。
     verified_holidays: String,
     verified_required_qualifications: String,
@@ -2217,6 +2221,7 @@ async fn jobgen_journey_diagnose_inner(
                 cohort_value: serde_json::to_value(&cohort).unwrap_or(Value::Null),
                 note_drafts: Vec::new(),
                 posting_drafts: Vec::new(),
+                posting_pending: false,
                 verified_holidays: verified_fact_value(&facts, "holidays"),
                 verified_required_qualifications: verified_fact_value(
                     &facts,
@@ -3207,6 +3212,7 @@ pub async fn jobgen_journey_customer_report(Json(body): Json<Value>) -> Json<Val
         persona_details: &prepared.persona_details,
         note_drafts: &prepared.note_drafts,
         posting_drafts: &prepared.posting_drafts,
+        posting_pending: prepared.posting_pending && prepared.posting_drafts.is_empty(),
     };
     let html = crate::job_gen::customer_report::render_customer_report(&input);
     Json(json!({
@@ -3806,11 +3812,12 @@ async fn jobgen_journey_posting_draft_inner(Json(body): Json<Value>) -> Json<Val
         workplace_undecided.as_deref(),
     )
     .await;
-    // A7: 顧客提示用レポートの材料としてゲート通過済みドラフトをケースに保存する
+    // A7: 顧客提示用レポートには、確かめる一覧の判断を当てた文だけを出す (12-23 6 回目)。
+    // ここでは「確認前の案がある」ことだけを残し、文はコピーの API で判断がそろったときに保存する。
     {
         let mut store = journey_case_store().lock().await;
         if let Some(case) = store.get_mut(&case_id) {
-            case.posting_drafts.push(result.clone());
+            case.posting_pending = true;
         }
     }
     Json(json!({
@@ -3861,7 +3868,21 @@ pub async fn jobgen_journey_posting_copy(Json(body): Json<Value>) -> Json<Value>
         &review.items,
         &decisions,
     ) {
-        Ok(text) => Json(json!({"status":"ok","text":text})),
+        Ok(out) => {
+            // 判断を当てた結果だけを、顧客向けレポートの材料にする (同じ案は置き換える)
+            let mut store = journey_case_store().lock().await;
+            if let Some(case) = store.get_mut(&case_id) {
+                let mut confirmed = out.result.clone();
+                if let Some(obj) = confirmed.as_object_mut() {
+                    obj.insert("_review_id".into(), Value::String(review_id.clone()));
+                }
+                case.posting_drafts.retain(|d| {
+                    d.get("_review_id").and_then(Value::as_str) != Some(review_id.as_str())
+                });
+                case.posting_drafts.insert(0, confirmed);
+            }
+            Json(json!({"status":"ok","text":out.text,"result":out.result}))
+        }
         Err(missing) => Json(json!({
             "status":"error",
             "message":format!(

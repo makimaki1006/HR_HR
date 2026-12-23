@@ -1360,6 +1360,8 @@
           else d.entries[i]={action:t.value,text:t.value==="edit"?(d.entries[i]?.text||item.entries[Number(i)].text):""};
         }else if(d.entries[i])d.entries[i].text=t.value;
       }
+      // 判断を変えたら、確認済みの文はもう使えない (確認前の下書きの表示に戻す)
+      if(draft._confirmed){draft._confirmed=null;renderPostingDraft();return;}
       if(rerender){rerenderItem(id);renderMarksOnly();}
       updateCheckState(draft);
     };
@@ -1394,6 +1396,8 @@
     container.innerHTML=`${checkListHtml(draft)}
       <div class="notemeta"><span class="badge neutral">対象：${esc(personaLabel(S.postingActive))}</span><span class="badge warn">審査待ち</span><button class="btn2" id="postingCopyBtn">求人に載せる文をコピー</button><button class="btn2" id="postingNotesCopyBtn">作成者向けの情報をコピー</button></div>
       <p class="hint" style="max-width:680px;margin:6px auto 0">※この求人票案はあくまでイメージです。</p>
+      ${draft._confirmed?`<div class="oknote" id="postingDraftBanner" style="max-width:680px;margin:6px auto 0">確かめる一覧の判断を当てた文です（確認済み）。</div>
+      <article class="notecard"><h3 class="ntitle">求人に載せる文（確認済み）</h3><div class="nbody">${noteBodyHtml(draft._confirmed.text)}</div></article>`:`<div class="error" id="postingDraftBanner" style="max-width:680px;margin:6px auto 0">確認前の下書きです。このまま載せないでください。確かめる一覧をすべて確かめ、「求人に載せる文をコピー」を押すと、判断を当てた文に替わります。</div>
       <article class="notecard">
         <h3 class="ntitle">${esc(catches[0]?.text||"")}</h3>
         ${catches.length>1?`<p class="nalt">別案：${catches.slice(1).map(c=>esc(c.text)).join("／")}</p>`:""}
@@ -1404,7 +1408,7 @@
         <h4>募集要項（求人票と照合済みの事実と、元の求人から抜き出した必須記載事項）</h4>
         <div class="tblwrap"><table>${req||'<tr><td>照合済みの事実がありません</td></tr>'}</table></div>
         <div class="ncta" style="text-align:center">応募する（イメージ）</div>
-      </article>
+      </article>`}
       ${(draft._confirm_notices||[]).length?`<div class="noteinterview"><b>掲載前に確かめること</b><ul class="clean">${draft._confirm_notices.map(n=>`<li>${esc(n)}</li>`).join("")}</ul></div>`:""}
       ${reviewHtml}
       <div class="notemeta"><span style="font-weight:700">SEOキーワード（実測クエリ）:</span>${(draft.seo_keywords||[]).map(k=>`<span class="badge neutral">${esc(k)}${volumeNote(k)}</span>`).join("")}</div>
@@ -1424,6 +1428,9 @@
           return;
         }
         await navigator.clipboard.writeText(response.text);
+        // 判断を当てた文に替える (確認前の下書きの表示と印をやめる)
+        draft._confirmed={text:response.text,result:response.result||null};
+        renderPostingDraft();
         $("#postingStatus").innerHTML='<div class="oknote">求人に載せる文をコピーしました（確かめる一覧の判断を当てています。取材の確認・診断対策・SEOキーワードは入っていません）。</div>';
       }catch(error){
         $("#postingStatus").innerHTML=`<div class="error">コピーできませんでした。${esc(error?.message||"")}</div>`;
@@ -1786,7 +1793,10 @@
       keyword_suggestions:S.suggestions,
       persona_details:Object.fromEntries(S.details),
       note_drafts:Object.fromEntries(S.noteDrafts),
-      posting_drafts:Object.fromEntries(S.postingDrafts)
+      // 求人票案は、確かめる一覧の判断を当てた文だけを確認済みとして渡す。確認前は印を付ける (12-23 6 回目)
+      posting_drafts:Object.fromEntries([...S.postingDrafts].map(([id,d])=>[id,d._confirmed
+        ?Object.assign({},d._confirmed.result||{},{_status:"確認済み",_posting_text:d._confirmed.text})
+        :Object.assign({},d,{_status:"確認前（確かめる一覧の判断がまだです。このまま載せないでください）"})]))
     };
     const blob=new Blob([JSON.stringify(payload,null,2)],{type:"application/json;charset=utf-8"});
     const url=URL.createObjectURL(blob),a=document.createElement("a");
