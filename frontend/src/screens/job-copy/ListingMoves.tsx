@@ -93,7 +93,7 @@ function ShortList({ moves, onOpenDeal, onOpenListing }: { moves: ListingMoves; 
   if (total === 0 || total > SHORT_LIST) return null;
   return <ul className="jh-check" aria-label="確かめる案件と求人">
     {moves.zero_deals.map(row => <li key={row.deal.id}><strong className="jh-check-kind">掲載中 0件</strong><span>{row.deal.company ?? '—'}</span><DealButton deal={row.deal} onOpenDeal={onOpenDeal} /><span className="jh-check-note">{formatDateJst(row.at).slice(5)} に終了{row.end_state === 'confirmed' ? '' : `（${endLabels[row.end_state]}）`}{elsewhere(row) && `・${elsewhere(row)}`}</span></li>)}
-    {ended.map(row => <li key={row.id}><span className="jh-check-kind">掲載終了</span><span>{row.deals[0]?.company ?? '—'}</span><button type="button" className="jc-go" onClick={() => { onOpenListing(row.id); }}>{row.title ?? '求人名なし'}</button><span className="jh-check-note">{row.media ? mediaNames[row.media] : '—'}・{formatDateJst(row.at).slice(5)} に終了{row.end_state && row.end_state !== 'confirmed' ? `（${endLabels[row.end_state]}）` : ''}</span></li>)}
+    {ended.map(row => <li key={row.id}><span className="jh-check-kind">掲載終了</span><span>{row.deals[0]?.company ?? '—'}</span><button type="button" className="jc-go" onClick={() => { onOpenListing(row.id); }}>{row.title ?? '求人名なし'}</button><span className="jh-check-note">{row.place ? `${row.place}・` : ''}{row.media ? mediaNames[row.media] : '—'}・{formatDateJst(row.at).slice(5)} に終了{row.end_state && row.end_state !== 'confirmed' ? `（${endLabels[row.end_state]}）` : ''}</span></li>)}
   </ul>;
 }
 const elsewhere = (row: ListingZeroDeal) => [
@@ -145,7 +145,7 @@ function MoveRow({ row, open, onOpenDeal, onOpenListing }: { row: ListingMove; o
     <td className="jh-nowrap">{formatDateTimeJst(row.at, '—')}</td>
     <td>{[...new Set(row.deals.map(deal => deal.company ?? '—'))].join('・')}</td>
     <td>{row.deals.map((deal, index) => <span key={deal.id}>{index > 0 && '・'}<DealButton deal={deal} onOpenDeal={onOpenDeal} /></span>)}</td>
-    <th scope="row"><button type="button" className="jc-go" onClick={() => { onOpenListing(row.id); }}>{row.title ?? '求人名なし'}</button></th>
+    <th scope="row"><button type="button" className="jc-go" onClick={() => { onOpenListing(row.id); }}>{row.title ?? '求人名なし'}</button>{row.place && <div className="jh-check-note">{row.place}</div>}</th>
     <td className="jh-nowrap">{row.media ? mediaNames[row.media] : '—'}</td>
     <td className="jh-nowrap">{open === 'moves_swapped' ? row.replaced === 'same' ? '載せ替え' : '入れ替え' : row.end_state ? <EndChip state={row.end_state} /> : open === 'moves_returned' ? '再び掲載中' : row.first_seen ? '初めて取り込み' : '掲載開始'}</td>
     <td><ol className="jh-steps">{row.steps.map(step => <li key={step.at + step.label}>{formatDateTimeJst(step.at, '—').slice(5)} {step.label}</li>)}</ol></td>

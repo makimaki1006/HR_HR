@@ -3,7 +3,11 @@ import type { ListingEndState } from "./ListingEndState";
 import type { ListingMoveDeal } from "./ListingMoveDeal";
 import type { ListingMoveStep } from "./ListingMoveStep";
 
-export type ListingMove = { id: string, title: string | null, media: 'hrh' | 'airwork' | 'reclogi' | null, deals: Array<ListingMoveDeal>, 
+export type ListingMove = { id: string, title: string | null, 
+/**
+ * 都道府県と市区町村。同じ求人名を見分けるために添える。
+ */
+place: string | null, media: 'hrh' | 'airwork' | 'reclogi' | null, deals: Array<ListingMoveDeal>, 
 /**
  * この動きが記録された日時（UTC）。媒体で実際に変わったのは、この時刻か、それより前。
  */

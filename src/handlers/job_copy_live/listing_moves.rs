@@ -81,6 +81,8 @@ pub(super) struct ListingMoveDeal {
 pub(super) struct ListingMove {
     id: String,
     title: Option<String>,
+    /// 都道府県と市区町村。同じ求人名を見分けるために添える。
+    place: Option<String>,
     #[ts(type = "'hrh' | 'airwork' | 'reclogi' | null")]
     media: Option<String>,
     deals: Vec<ListingMoveDeal>,
@@ -272,13 +274,17 @@ fn contract_over(deal: &Deal, active: bool) -> bool {
     }
     !active
 }
+fn place(row: &Listing) -> Option<String> {
+    let place = [&row.prefecture, &row.municipality]
+        .map(|v| v.as_deref().unwrap_or(""))
+        .concat();
+    (!place.is_empty()).then_some(place)
+}
 /// 番号違いの同じ求人を探す鍵: 媒体・アカウント（店舗）・題名・場所。題名が無ければ探さない。
 type SameKey<'a> = (&'static str, Option<&'a str>, String, String);
 fn same_key(row: &Listing) -> Option<SameKey<'_>> {
     let title = normalize(row.title.as_deref()?);
-    let place = [&row.prefecture, &row.municipality]
-        .map(|v| v.as_deref().unwrap_or(""))
-        .concat();
+    let place = place(row).unwrap_or_default();
     (!title.is_empty()).then(|| {
         (
             row.media,
@@ -429,6 +435,7 @@ pub(super) fn compute(input: &Input, in_scope: impl Fn(&str) -> bool) -> Listing
         let mut entry = ListingMove {
             id: log.id.clone(),
             title: row.title.clone(),
+            place: place(row),
             media: Some(row.media.to_owned()),
             deals: mine.iter().map(|d| (*d).clone()).collect(),
             at: step.at.to_rfc3339(),

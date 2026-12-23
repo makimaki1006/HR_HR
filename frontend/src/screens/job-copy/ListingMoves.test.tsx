@@ -13,8 +13,8 @@ const deal = { id: '10', name: '合成案件A', company: '合成運輸' };
 const none = { live: null, unseen: 0, accounts: null, stopped: 0, stopped_last_seen: null, stopped_companies: [], pages_gone: 0 };
 const moves: ListingMoves = {
   confirm_hours: 48, unseen_days: 7, published: [], zero_unknown: false,
-  returned: [{ id: '2', title: '合成求人B', media: 'airwork', deals: [deal], at: '2026-10-19T00:00:00Z', end_state: null, replaced: null, first_seen: false, steps: [] }],
-  ended: [{ id: '1', title: '合成求人', media: 'hrh', deals: [deal], at: '2026-10-19T00:00:00Z', end_state: 'pending', replaced: null, first_seen: false, steps: [{ at: '2026-09-01T00:00:00Z', label: '掲載中' }, { at: '2026-10-19T00:00:00Z', label: '掲載終了' }] }],
+  returned: [{ id: '2', title: '合成求人B', place: null, media: 'airwork', deals: [deal], at: '2026-10-19T00:00:00Z', end_state: null, replaced: null, first_seen: false, steps: [] }],
+  ended: [{ id: '1', title: '合成求人', place: '東京都港区', media: 'hrh', deals: [deal], at: '2026-10-19T00:00:00Z', end_state: 'pending', replaced: null, first_seen: false, steps: [{ at: '2026-09-01T00:00:00Z', label: '掲載中' }, { at: '2026-10-19T00:00:00Z', label: '掲載終了' }] }],
   zero_deals: [{ deal, at: '2026-10-19T00:00:00Z', end_state: 'pending', ended: 1, elsewhere: ['bruru'], other_deals_live: 3 }, { deal: { ...deal, id: '11', name: '合成案件B' }, at: '2026-10-18T00:00:00Z', end_state: 'confirmed', ended: 2, elsewhere: [], other_deals_live: 0 }],
   sources: [{ ...none, media: 'hrh', state: 'ok', last_seen: '2026-10-20', live: 12, unseen: 2 }, { ...none, media: 'airwork', state: 'ok', last_seen: '2026-10-19', live: 3, accounts: 2 }],
 };
@@ -33,7 +33,7 @@ it('件数から一覧を開き、いつ終わったか・確認待ちか・動�
   expect(chips()).toEqual(['数えている媒体で掲載中が0件になった案件 2件', '掲載が終わった（代わりの求人なし） 1件', '載せ替え・入れ替え 0件', '新しく掲載 0件', '掲載中に戻った 1件']);
   expect(sources()).toEqual(['HRハッカー 10/20 に確認・掲載中 12件のうち 2件は7日以上、媒体の一覧で見ていません', 'AirWork 10/19 に確認']);
   fireEvent.click(screen.getByRole('button', { name: /掲載が終わった/ }));
-  expect(within(screen.getByRole('region', { name: '掲載が終わった（代わりの求人なし）の一覧' })).getAllByRole('row')[1]?.textContent).toBe('2026/10/19 09:00合成運輸合成案件A合成求人HRハッカー… 確認待ち09/01 09:00 掲載中10/19 09:00 掲載終了');
+  expect(within(screen.getByRole('region', { name: '掲載が終わった（代わりの求人なし）の一覧' })).getAllByRole('row')[1]?.textContent).toBe('2026/10/19 09:00合成運輸合成案件A合成求人東京都港区HRハッカー… 確認待ち09/01 09:00 掲載中10/19 09:00 掲載終了');
   fireEvent.click(screen.getByRole('button', { name: '合成案件A' }));
   expect(openDeal).toHaveBeenCalledWith(deal);
   fireEvent.click(screen.getByRole('button', { name: /掲載中に戻った/ }));
@@ -89,7 +89,7 @@ it('確かめるものが少なければ、押さなくても出す。載せ替�
   expect(within(list).getAllByRole('listitem').map(li => li.textContent)).toEqual([
     '掲載中 0件合成運輸合成案件A10/19 に終了（確認待ち）・同じ会社のほかの案件で掲載中 3件・ブルルに同じ会社名の掲載あり',
     '掲載中 0件合成運輸合成案件B10/18 に終了',
-    '掲載終了合成運輸合成求人CHRハッカー・10/19 に終了（確認待ち）']);
+    '掲載終了合成運輸合成求人C東京都港区・HRハッカー・10/19 に終了（確認待ち）']);
   fireEvent.click(screen.getByRole('button', { name: /載せ替え・入れ替え/ }));
   expect(within(screen.getByRole('region', { name: '載せ替え・入れ替えの一覧' })).getByText('載せ替え')).toBeTruthy();
   expect(screen.queryByRole('list', { name: '確かめる案件と求人' })).toBeNull();
