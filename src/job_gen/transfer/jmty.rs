@@ -199,8 +199,11 @@ fn rules(f: &Field, value: &str, _: &Source) -> Vec<String> {
     static URL: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"https?://|www\.").expect("regex"));
     static CONTACT: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"0\d{1,4}[-(（]?\d{1,4}[-)）]\d{3,4}|0\d{9,10}|[\w.+-]+@[\w-]+\.[\w.]+")
-            .expect("regex")
+        regex::Regex::new(concat!(
+            r"0\d{1,4}[-(（]?\d{1,4}[-)）]\d{3,4}|0\d{9,10}|[\w.+-]+@[\w-]+\.[\w.]+",
+            r"|[(（]0\d{1,4}[)）] ?\d{1,4}[-ー－]\d{3,4}"
+        ))
+        .expect("regex")
     });
     let mut out = Vec::new();
     if value.encode_utf16().count() > CELL_MAX {
@@ -210,7 +213,7 @@ fn rules(f: &Field, value: &str, _: &Source) -> Vec<String> {
         if URL.is_match(value) {
             out.push("リンクが入っています。ジモティーの決まりを確かめてください。".into());
         }
-        if CONTACT.is_match(value) {
+        if CONTACT.is_match(value) || !super::contact_lines(value).is_empty() {
             out.push("電話番号かメールアドレスが入っています。本文に連絡先を書くことは制限されています。".into());
         }
     }

@@ -1780,3 +1780,163 @@ fn a_hidden_or_annotated_company_name_is_asked() {
     assert_eq!(s.company().unwrap().value, "見本運輸株式会社");
     assert!(s.company().unwrap().reason.is_none());
 }
+
+/// 年齢や家族の状況・国籍などで応募できる人を絞る書き方は、止めずに人に聞く。
+#[test]
+fn ways_to_narrow_applicants_are_asked() {
+    let asked = |text: &str| {
+        let mut s = source();
+        s.row.insert("仕事内容".into(), text.into());
+        media().iter().any(|(id, _)| {
+            made(id, &s)
+                .1
+                .values()
+                .flat_map(|f| &f.checks)
+                .any(|c| c.contains("書き方に見えます"))
+        })
+    };
+    for text in [
+        "20代・30代から収入アップを目指したい方も歓迎",
+        "20代・30代から倉庫の仕事で新しいキャリアを始めていきたいという方も歓迎します",
+        "若い人を迎えて倉庫の班を広げます",
+        "シニア世代の方も倉庫で歓迎",
+        "50代・60代からでも、倉庫で活躍したい方を歓迎します",
+        "主婦（夫）限定のお仕事です",
+        "学生のみ応募できます",
+        "日本人の方のみ",
+        "外国籍の方は不可",
+        "休まない女性を希望",
+        "子供手当対象外の独身者を希望",
+    ] {
+        assert!(asked(text), "{text}");
+    }
+    for text in [
+        "20代〜30代が活躍中／未経験歓迎",
+        "30代を迎えるタイミングで正社員として採用された先輩もいます",
+        "若手社員の育成を任せ、班長を育てる仕事です",
+        "主婦（夫）歓迎",
+        "シニアの方まで倉庫では幅広く歓迎",
+        "中高年スタッフや、子育て中の人が多数活躍中",
+        "男女問わず歓迎",
+        "女性スタッフ活躍中",
+        "扶養内OK・午前だけの勤務も可",
+        "住宅手当（月5,000円、独身・一人暮らしのみ）",
+        "社宅あり（単身者のみ）",
+    ] {
+        assert!(!asked(text), "{text}");
+    }
+}
+/// 法令の年齢・定年と同じ年齢までの更新・手当の対象の年齢は、応募の条件ではない。
+#[test]
+fn lawful_ages_in_other_forms_are_not_banned() {
+    let banned = |text: &str| {
+        let mut s = source();
+        s.row.insert("自由項目2の内容".into(), text.into());
+        made("aidem", &s).1["VAL06"]
+            .stops
+            .iter()
+            .any(|c| c.starts_with("求人に使えない表現"))
+    };
+    for text in [
+        "※18歳未満の方は深夜の勤務ができません（労働基準法による）",
+        "62歳定年制のため、契約の更新は62歳まで",
+        "家賃手当：12,000円（入社から3年、32歳まで）",
+        "定年60歳、再雇?制度あり（65歳まで）",
+        "再雇用制度あり（定年62歳／68歳まで）",
+    ] {
+        assert!(!banned(text), "{text}");
+    }
+    for text in [
+        "62歳定年制、契約の更新は50歳まで",
+        "住宅手当あり（入社時の応募は30歳まで）",
+        "再雇用制度あり（65歳まで）／35歳まで募集",
+    ] {
+        assert!(banned(text), "{text}");
+    }
+}
+/// 保険に触れていない注記だけで迷ったときは、その行を理由にせず説明の全体を見せる。
+#[test]
+fn insurance_question_shows_the_whole_note() {
+    let mut s = agency_source();
+    s.row.insert(
+        "自由項目2の内容".into(),
+        "・社会保険完備\n・制服貸与\n※一部対象外あり".into(),
+    );
+    let (values, fields) = made("airwork", &s);
+    assert_eq!(values["social_insurance_health"], "");
+    let text = &fields["social_insurance_health"].checks[0];
+    assert!(
+        text.contains("・社会保険完備／・制服貸与／※一部対象外あり"),
+        "{text}"
+    );
+}
+/// 契約の長さが書かれていない・ほかの項目に更新の話がある契約は、決めずに聞く。
+#[test]
+fn a_contract_without_a_length_is_asked() {
+    let mut s = source();
+    s.row.insert("雇用形態".into(), "契約社員".into());
+    s.row
+        .insert("自由項目3のタイトル".into(), "契約期間".into());
+    let all = |s: &Source| -> String {
+        made("rikurozi", s)
+            .1
+            .values()
+            .flat_map(|f| f.checks.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    s.row
+        .insert("自由項目3の内容".into(), "期間の定めあり".into());
+    assert!(all(&s).contains("長さが書かれていません"), "{}", all(&s));
+    s.row.insert(
+        "自由項目3の内容".into(),
+        "期間の定めあり（6か月ごとに更新）".into(),
+    );
+    assert!(!all(&s).contains("長さが書かれていません"), "{}", all(&s));
+    s.row
+        .insert("自由項目3の内容".into(), "期間の定めなし".into());
+    s.row
+        .insert("給与補足".into(), "契約更新時に昇給あり".into());
+    assert!(all(&s).contains("どちらが正しいか"), "{}", all(&s));
+}
+/// 市外局番をかっこで囲んだ番号も、ジモティーでは止める。
+#[test]
+fn a_phone_number_in_parentheses_stops_jmty() {
+    for text in ["電話でどうぞ\n（03）0000-0000", "（03）0000-0000"] {
+        let mut s = source();
+        s.row.insert("仕事内容".into(), text.into());
+        let (_, fields) = made("jmty", &s);
+        assert!(
+            fields
+                .values()
+                .flat_map(|f| &f.stops)
+                .any(|c| c.contains("電話番号かメールアドレス")),
+            "{text}"
+        );
+    }
+}
+/// 研修の間だけ勤務の時間帯が違うときは、試用中の条件を「同じ」と決めない。
+#[test]
+fn a_training_period_on_another_shift_is_asked() {
+    let pay = |text: &str| {
+        let mut s = source();
+        s.row.insert("勤務時間".into(), text.into());
+        made("airwork", &s).0["probationary_salary"].clone()
+    };
+    assert_eq!(pay("20:00〜5:00\n※はじめの1か月間は日勤で研修します"), "");
+    assert_eq!(pay("8:00〜17:00\n研修制度あり"), "01");
+}
+/// 勤務地の番号は、手元の一覧にある市区町村だけ候補を入れ、必ず人に確かめる。
+#[test]
+fn the_aidem_place_number_is_a_candidate() {
+    let mut s = source();
+    let (values, fields) = made("aidem", &s);
+    assert_eq!(values["勤務地コード"], "");
+    assert!(!fields["勤務地コード"].stops.is_empty());
+    s.prefecture = "東京都".into();
+    s.city = "新宿区".into();
+    let (values, fields) = made("aidem", &s);
+    assert_eq!(values["勤務地コード"], "13104");
+    assert!(fields["勤務地コード"].stops.is_empty());
+    assert!(fields["勤務地コード"].checks[0].contains("東京都新宿区"));
+}
