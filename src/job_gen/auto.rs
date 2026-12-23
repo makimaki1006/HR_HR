@@ -526,27 +526,6 @@ async fn minimax_json(mm: &MiniMax, prompt: &str, schema: &Value) -> Result<Valu
     Err(last)
 }
 
-/// MiniMax に1回だけ答えさせ、読めた JSON (必要なキーがそろったもの) と答えの文をそのまま返す。
-/// 応募者ジャーニー診断で、崩れた答えを Gemini に直させるために使う (12-17)。
-pub(super) async fn minimax_draft(
-    mm: &MiniMax,
-    prompt: &str,
-    schema: &Value,
-) -> Result<(Option<Value>, String), String> {
-    let full = format!(
-        "{prompt}\n\n# 出力の形 (JSON Schema。キー名は 1 文字も変えない)\n{}\n説明やコードブロックは付けず、JSON だけを出力してください。",
-        serde_json::to_string(schema).unwrap_or_default()
-    );
-    let required: Vec<&str> = schema["required"]
-        .as_array()
-        .map(|a| a.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    let text = mm.chat(&full, Think::High).await?;
-    let parsed = crate::crm::talk_review::judge::extract_json(&text)
-        .filter(|v| required.iter().all(|k| v.get(*k).is_some()));
-    Ok((parsed, text))
-}
-
 /// ②-2 市場分析とペルソナ (12-16 ユーザー決定: 既存の求人票生成のように、ペルソナに合わせて打ち出しを変えるくらいは変えてよい)。
 /// 今の求人票生成の指示 (strategy.rs) と職種ごとの知識をそのまま使い、MiniMax で答えさせる。
 /// 失敗しても作成は止めない (分析なしで書く)。
@@ -2016,6 +1995,27 @@ pub fn spawn_recover(state: Arc<AppState>) {
         })
         .await;
     });
+}
+
+/// MiniMax に1回だけ答えさせ、読めた JSON (必要なキーがそろったもの) と答えの文をそのまま返す。
+/// 応募者ジャーニー診断で、崩れた答えを Gemini に直させるために使う (12-17)。
+pub(super) async fn minimax_draft(
+    mm: &MiniMax,
+    prompt: &str,
+    schema: &Value,
+) -> Result<(Option<Value>, String), String> {
+    let full = format!(
+        "{prompt}\n\n# 出力の形 (JSON Schema。キー名は 1 文字も変えない)\n{}\n説明やコードブロックは付けず、JSON だけを出力してください。",
+        serde_json::to_string(schema).unwrap_or_default()
+    );
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let text = mm.chat(&full, Think::High).await?;
+    let parsed = crate::crm::talk_review::judge::extract_json(&text)
+        .filter(|v| required.iter().all(|k| v.get(*k).is_some()));
+    Ok((parsed, text))
 }
 
 #[cfg(test)]
