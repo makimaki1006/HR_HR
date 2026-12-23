@@ -508,6 +508,7 @@ turso db shell salesnow "SELECT COUNT(*) FROM v2_salesnow_companies"
 
 - [CRM 画面 案内と操作マニュアル](docs/crm/manual/index.html) — BPO アポインター（取引）と一次対応（応募）向け。「この画面について」（趣旨・HubSpot との関係）と「操作マニュアル」のタブ。ファイル 1 つで開ける
 - [リクロジメディア向け求人案の計画](docs/architecture/rikurozi-draft-plan.md)
+- 転載案 (HRハッカーの求人から、アイデム・AirWork・ジモティーの入力の形の案を作る): `src/job_gen/transfer/`、`src/handlers/job_copy_live/transfer.rs`、ADR-042
 - [`docs/architecture/rikurozi-ops-data-foundation.md`](docs/architecture/rikurozi-ops-data-foundation.md) — リクロジ FS・CS のデータ基盤（モック版）の設計。手元の SQLite・`ops_` の表・HubSpot と Zoom のどこから作るかの案（ADR-041）
 - [`docs/rikurozi_ops/tasks/README.md`](docs/rikurozi_ops/tasks/README.md) — 上の基盤の実装タスク RL01〜RL07 と、実装役への決まり
 - [`docs/architecture/jobgen-auto-draft-plan.html`](docs/architecture/jobgen-auto-draft-plan.html) — 求人の自動作成（顧客の求人票で初稿→初回MTGで完全体、MiniMax で裏で回す。Gemini との比較・決定・工程。ADR-040）
