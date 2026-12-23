@@ -28,6 +28,7 @@ use std::{
 use tower_sessions::Session;
 mod applicant_extensions;
 pub mod applicant_reasons;
+mod applicant_report;
 pub mod bruru_patrol;
 pub mod competitor_record;
 mod consultant_flags;
@@ -59,6 +60,7 @@ mod rikurozi_listing;
 pub mod salary_check;
 mod saved_notes;
 mod todo_signals;
+pub mod transfer;
 mod unlinked_mtg;
 mod weekly_benchmark;
 
@@ -2316,6 +2318,10 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         .route("/api/job-copy/consultant-good", get(consultant_good::read))
         .route("/api/job-copy/unlinked-mtg", get(unlinked_mtg::read))
         .route(
+            "/api/job-copy/applicant-reports",
+            get(applicant_report::read),
+        )
+        .route(
             "/api/job-copy/consultant-scope",
             get(consultant_risk::scope),
         )
@@ -2341,6 +2347,7 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         .route("/api/listing-check/fixes", get(listing_checks::read_fixes))
         .merge(drafts::router(state, access.clone()))
         .merge(saved_notes::router())
+        .merge(transfer::router())
         .merge(report_slides::router())
         .layer(Extension(access))
 }

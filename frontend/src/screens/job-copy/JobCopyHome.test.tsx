@@ -5,6 +5,8 @@ import { JobCopyHome } from './JobCopyHome';
 import { setSelfOwnerForTest } from './selfOwner';
 import { demoOwnerTodo } from './demoOwnerTodo';
 import { demoHome } from './demoHome';
+import { demoApplicantReports } from './demoApplicantReports';
+import { ConsultingTesterContext } from '../../shell/consultingTester';
 import { Breadcrumbs } from './Breadcrumbs';
 import { buildCrumbs } from './trail';
 import type { HomeCard, HomeCustomer, HomeResponse } from './homeModel';
@@ -410,4 +412,23 @@ it('本人の判定が作り直し中（preparing）のあいだは担当者名�
   await waitFor(() => { expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('サマリー — あなたの担当分'); }, { timeout: 2_000 });
   expect(screen.getByRole('button', { name: '自分' }).getAttribute('aria-pressed')).toBe('true');
   expect(document.querySelector('.jh-scope-banner')).toBeNull();
+});
+
+it.each([true, false])('応募の報告の行と掲載の動きは、テスターには両方出し、テスターでない人にはどちらも出さない (%s)', async tester => {
+  api.mockImplementation((path: string) => Promise.resolve({ ok: true, data: path.includes('applicant-reports') ? demoApplicantReports : { ...response, work: demoOwnerTodo } }));
+  const moves = { confirm_hours: 48, unseen_days: 7, published: [], returned: [], ended: [], zero_deals: [], zero_unknown: false, sources: [] };
+  recentApi.mockResolvedValue({ ok: true, data: { status: 'ready', report: { count: 0, listings: [] }, refresh_failed: false, moves } });
+  render(<ConsultingTesterContext.Provider value={tester}><JobCopyHome onOpenCompany={vi.fn()} onOpenDeal={vi.fn()} onOpenListing={vi.fn()} /></ConsultingTesterContext.Provider>);
+  await screen.findByRole('combobox', { name: '担当者' });
+  if (tester) {
+    expect(await screen.findByText(/直近7日に応募があった案件/)).toBeTruthy();
+    expect(await screen.findByRole('group', { name: '掲載の動き（直近7日）' })).toBeTruthy();
+    expect(screen.getByText(/^掲載の動き（直近7日）：/)).toBeTruthy();
+  } else {
+    await screen.findByRole('button', { name: /直近7日に変更/ });
+    expect(screen.queryByText(/直近7日に応募があった案件/)).toBeNull();
+    expect(screen.queryByRole('group', { name: '掲載の動き（直近7日）' })).toBeNull();
+    expect(screen.queryByText(/^掲載の動き（直近7日）：/)).toBeNull();
+    expect(api.mock.calls.some(([path]) => String(path).includes('applicant-reports'))).toBe(false);
+  }
 });

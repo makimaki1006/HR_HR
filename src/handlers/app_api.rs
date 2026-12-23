@@ -206,6 +206,11 @@ mod tests {
             .expect("CompetitorMonth の TS 型を書き出せない");
         crate::handlers::job_copy_live::competitor_record::CompetitorRecordSaved::export_all(&cfg)
             .expect("CompetitorRecordSaved の TS 型を書き出せない");
+        // 転載案 (案件管理の求人のページ)
+        crate::handlers::job_copy_live::transfer::TransferList::export_all(&cfg)
+            .expect("TransferList の TS 型を書き出せない");
+        crate::job_gen::transfer::SourceChange::export_all(&cfg)
+            .expect("TransferSourceChange の TS 型を書き出せない");
         // 競合調査 (/app/competitor): レポート本体 (CompetitorReport と依存型)・選択肢・エラー
         crate::handlers::competitor::CompetitorReportResponse::export_all(&cfg)
             .expect("CompetitorReportResponse の TS 型を書き出せない");

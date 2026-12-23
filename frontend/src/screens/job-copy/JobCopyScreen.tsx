@@ -3,6 +3,8 @@ import { ApplyReasonCrosstab } from './ApplyReasonCrosstab';
 import { ConsultantMenu, ConsultantMenuHeader } from './ConsultantMenu';
 import { ConsultantRisk } from './ConsultantRisk';
 import { UnlinkedMtg } from './UnlinkedMtg';
+import { ApplicantReports } from './ApplicantReports';
+import { useConsultingTester } from '../../shell/consultingTester';
 import { DealBoard } from './DealBoard';
 import { ListingBoard, ListingTabs } from './ListingBoard';
 import { ReportSlides } from './ReportSlides';
@@ -64,6 +66,7 @@ import { ConsultantReview } from './ConsultantReview';
 import { ReceivedTextSaver } from './ReceivedTextSaver';
 import { HubSpotReadPanel } from './HubSpotReadPanel';
 import { RikuroziDraftPanel } from './RikuroziDraftPanel';
+import { TransferDraftPanel } from './TransferDraftPanel';
 import { HubSpotListingsPanel } from './HubSpotListingsPanel';
 import { loadCompany, loadVersions, peekCompany, prefetchNeighbors } from './listingDetailCache';
 import { HUBSPOT_BODY_SOURCE } from './liveApplications';
@@ -262,6 +265,7 @@ function CopyDetail({ job, records, comparisonSource, popupNavigation, onAdd, on
   // 上の帯の「最新の変更」は、応募を除いたいちばん新しい出来事。
   const latestChange = [...listingEvents].reverse().find(event => event.kind !== 'application' && event.kind !== 'competitor') ?? null;
   const canStartEdit = Boolean(job.canWriteDrafts && current?.body && editing === null);
+  const tester = useConsultingTester();
   const rikuroziReady = job.id.startsWith('hubspot-history-') && job.media === 'HRハッカー' && Boolean(job.hubspotId);
   const fromHubSpot = job.id.startsWith('hubspot-history-') && current?.source !== 'HubSpotの現在の本文';
   const versionInfo = current ? { label: current.label, detail: <><p>{fromHubSpot ? 'HubSpotに記録された日時' : '本文を確認した日時'}：{date(current.observedAt)}</p><p>{current.source === 'HubSpotの現在の本文' ? '今回本文を確認した日時です。本文が記録された日時は不明です。' : job.id.startsWith('hubspot-history-') ? '本文がHubSpotに記録された日時です。' : 'ファイルの本文を確認した日時です。'}{listingStartSentence(listingPeriod.start)}</p></> } : null;
@@ -281,6 +285,10 @@ function CopyDetail({ job, records, comparisonSource, popupNavigation, onAdd, on
       disabled: rikuroziReady ? null : 'HRハッカーの求人だけで作れます',
       panel: rikuroziReady && job.hubspotId ? <RikuroziDraftPanel listingId={job.hubspotId} /> : null,
     },
+    ...(tester ? { transfer: {
+      disabled: rikuroziReady ? null : 'HRハッカーの求人だけで作れます',
+      panel: rikuroziReady && job.hubspotId ? <TransferDraftPanel key={job.hubspotId} listingId={job.hubspotId} /> : null,
+    } } : {}),
     onAnalysis: () => { openFeatureFromContent(jobFeatureMenu.some(feature => feature.id === tab) ? tab : 'body'); },
   };
   return <article ref={detailElement} className="jc-detail" id="job-details" tabIndex={-1}>
@@ -718,9 +726,10 @@ function JobCopyMain() {
 
 /** `?view=occupations` は職種の一括指定画面。`?report=deal:ID` / `listing:ID` は顧客報告のスライド。それ以外は従来の案件管理。 */
 export function JobCopyScreen() {
+  const tester = useConsultingTester(); // 応募の報告（view=applicants）はテスターだけ
   const search = new URLSearchParams(useJobCopySearch());
   const view = search.get('view');
   const report = parseReportTarget(search.get('report'));
   const [menuVisit, setMenuVisit] = useState(0);
-  return <ConsultantMenu onNavigate={() => { setMenuVisit(n => n + 1); }} inlineHeader={!report && !['risk', 'good', 'houjin', 'deals', 'listings', 'occupations', 'reasons', 'unlinked'].includes(view ?? '')}>{report ? <ReportSlides target={report} /> : view === 'risk' || view === 'good' ? <ConsultantRisk key={view} good={view === 'good'} /> : view === 'houjin' ? <HoujinView /> : view === 'deals' ? <DealBoard /> : view === 'listings' ? <ListingBoard /> : view === 'occupations' ? <><ListingTabs current="occupations" /><OccupationBulk /></> : view === 'reasons' ? <><ListingTabs current="reasons" /><ApplyReasonCrosstab /></> : view === 'unlinked' ? <UnlinkedMtg /> : <JobCopyMain key={menuVisit} />}</ConsultantMenu>;
+  return <ConsultantMenu onNavigate={() => { setMenuVisit(n => n + 1); }} inlineHeader={!report && !['risk', 'good', 'houjin', 'deals', 'listings', 'occupations', 'reasons', 'unlinked', ...(tester ? ['applicants'] : [])].includes(view ?? '')}>{report ? <ReportSlides target={report} /> : view === 'risk' || view === 'good' ? <ConsultantRisk key={view} good={view === 'good'} /> : view === 'houjin' ? <HoujinView /> : view === 'deals' ? <DealBoard /> : view === 'listings' ? <ListingBoard /> : view === 'occupations' ? <><ListingTabs current="occupations" /><OccupationBulk /></> : view === 'reasons' ? <><ListingTabs current="reasons" /><ApplyReasonCrosstab /></> : view === 'unlinked' ? <UnlinkedMtg /> : view === 'applicants' && tester ? <ApplicantReports /> : <JobCopyMain key={menuVisit} />}</ConsultantMenu>;
 }

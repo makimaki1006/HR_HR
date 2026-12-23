@@ -68,6 +68,55 @@ async fn company_domain_google_login_reads_regardless_of_the_old_email_list() {
     }
 }
 
+/// 応募の報告はテスターだけ。ほかの人には、HubSpot・シートを読む前に断る。
+#[tokio::test]
+async fn applicant_reports_are_for_testers_only() {
+    let mut state = moc_state();
+    Arc::get_mut(&mut state).unwrap().config.consulting_testers =
+        crate::auth::consulting_testers::ConsultingTesters::from_list("tester@example.test");
+    // service が無いので、読む所まで進んだ要求は別のエラーになる
+    let access = Access {
+        service: None,
+        moc_path: None,
+        moc_drive: Ok(None),
+        snapshot_reader: None,
+        snapshot_cache: Arc::new(tokio::sync::Mutex::new(None)),
+        resolved_jobs: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
+        images: None,
+        drive_listings: BTreeSet::new(),
+        drive_config_error: None,
+    };
+    let code = |email: &'static str, method: &'static str| {
+        let (state, access) = (state.clone(), access.clone());
+        async move {
+            let session = seeded_session(email, method).await;
+            let query = axum::extract::Query(super::owner_todo::OwnerQuery::default());
+            applicant_report::read(
+                axum::extract::State(state),
+                Extension(access),
+                session,
+                query,
+            )
+            .await
+            .err()
+            .map(|e| (e.0, e.1))
+            .unwrap()
+        }
+    };
+    let google = LOGIN_METHOD_GOOGLE_OIDC;
+    assert_eq!(
+        code("reader@example.test", google).await,
+        (StatusCode::FORBIDDEN, "consulting_tester_only")
+    );
+    // 今ある認可は外れていない
+    assert_eq!(
+        code("tester@example.test", "password").await.1,
+        "job_copy_access_denied"
+    );
+    let tester = code("tester@example.test", google).await;
+    assert_ne!(tester.0, StatusCode::FORBIDDEN, "{tester:?}");
+}
+
 #[tokio::test]
 async fn market_route_retains_oidc_allowlist_boundary_and_static_no_store_errors() {
     use tower::ServiceExt;

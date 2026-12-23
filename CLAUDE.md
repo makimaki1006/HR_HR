@@ -390,11 +390,12 @@ Panel 5 の emp_type は `condition_gap.rs` で `emp_classifier::from_ui_value` 
 | `SALESNOW_TURSO_URL` | SalesNow URL | 企業検索 / 採用診断 Panel 4 / 地図 labor-flow / company-markers 空応答 |
 | `SALESNOW_TURSO_TOKEN` | SalesNow トークン | 同上 |
 
-### 8.2b handler 直接読出 (1 個、2026-09-28 追加)
+### 8.2b handler 直接読出 (2 個、2026-09-28・2026-12-22 追加)
 
 | 変数 | デフォルト | 用途 | 未設定時影響 |
 |------|----------|------|-------------|
 | `HUBSPOT_PORTAL_ID` | `23708633` | コンサルダッシュボードの HubSpot 取引ページへのリンク（`src/handlers/cs_dashboard/routes.rs hubspot_portal_id()`、全 `/api/consulting/*` の `meta.hubspot_portal_id`） | 既定値を使う（公開して困る値ではない） |
+| `APPLICANT_MAIL_APP_URL` | - | 案件管理「応募の報告」から開く報告メールの確認画面（社内の GAS）の URL。`/exec` で終わるものだけ | 確認画面のリンクを出さない |
 
 ### 8.3 アップロード上限
 
@@ -507,6 +508,7 @@ turso db shell salesnow "SELECT COUNT(*) FROM v2_salesnow_companies"
 
 - [CRM 画面 案内と操作マニュアル](docs/crm/manual/index.html) — BPO アポインター（取引）と一次対応（応募）向け。「この画面について」（趣旨・HubSpot との関係）と「操作マニュアル」のタブ。ファイル 1 つで開ける
 - [リクロジメディア向け求人案の計画](docs/architecture/rikurozi-draft-plan.md)
+- 転載案 (HRハッカーの求人から、アイデム・AirWork・ジモティーの入力の形の案を作る): `src/job_gen/transfer/`、`src/handlers/job_copy_live/transfer.rs`、ADR-042
 - [`docs/architecture/rikurozi-ops-data-foundation.md`](docs/architecture/rikurozi-ops-data-foundation.md) — リクロジ FS・CS のデータ基盤（モック版）の設計。手元の SQLite・`ops_` の表・HubSpot と Zoom のどこから作るかの案（ADR-041）
 - [`docs/rikurozi_ops/tasks/README.md`](docs/rikurozi_ops/tasks/README.md) — 上の基盤の実装タスク RL01〜RL07 と、実装役への決まり
 - [`docs/architecture/jobgen-auto-draft-plan.html`](docs/architecture/jobgen-auto-draft-plan.html) — 求人の自動作成（顧客の求人票で初稿→初回MTGで完全体、MiniMax で裏で回す。Gemini との比較・決定・工程。ADR-040）
