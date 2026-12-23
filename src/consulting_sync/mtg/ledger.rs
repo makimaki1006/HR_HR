@@ -224,7 +224,7 @@ const USER_PAGES: usize = 100;
 /// 有効なユーザーのうち、部署が `depts` のどれか (Python の `list_users`)。
 /// Python は 1 つの部署名を中で 2 つの名前に広げる。Rust は設定に書いた名前だけを使うので、
 /// 書き漏れを見つけるために次のときは止める:
-/// - 設定した部署名のどれかに合う人が 0 人
+/// - 設定した部署名の全部で合う人が 0 人 (古い名前を別名として並べてよい)
 /// - 設定に無い部署名で、設定した名前を含む (または含まれる) ものを持つ人がいる
 pub async fn list_users(z: &Z<'_>, depts: &[String]) -> Result<Vec<Value>, LedgerError> {
     if depts.is_empty() {
@@ -288,14 +288,12 @@ fn check_depts(users: &[Value], depts: &[String]) -> Result<(), LedgerError> {
             similar.insert(d.to_string());
         }
     }
-    let missing = depts
-        .iter()
-        .filter(|c| !seen.contains_key(c.as_str()))
-        .count();
-    if missing > 0 {
-        return Err(LedgerError::Stop(format!(
-            "設定した部署のうち {missing} つに合う人が Zoom にいません (部署名の誤り)"
-        )));
+    // 古い部署名を新しい名前と並べて書く使い方がある (Python の `DEPT_ALIASES`)ので、名前ごとの 0 人は止めない。
+    // 全部で 0 人のとき (2026-11-03 に部署名が変わって録画が 0 件のまま通った形) だけ止める
+    if seen.is_empty() {
+        return Err(LedgerError::Stop(
+            "設定した部署に合う人が Zoom に 1 人もいません (部署名の誤り)".into(),
+        ));
     }
     if !similar.is_empty() {
         return Err(LedgerError::Stop(format!(
