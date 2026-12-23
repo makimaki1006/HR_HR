@@ -1493,8 +1493,10 @@ fn slots() -> &'static Semaphore {
     static S: OnceLock<Semaphore> = OnceLock::new();
     S.get_or_init(|| Semaphore::new(CONCURRENT_RUNS))
 }
-static LIST_CACHE: OnceLock<Mutex<Option<(Instant, Value)>>> = OnceLock::new();
-fn list_cache() -> &'static Mutex<Option<(Instant, Value)>> {
+/// 案件を指定しない一覧の控え。鍵は案件の実行も含むか (見てよい人と、そうでない人で中身が違う)。
+type ListCache = Mutex<HashMap<bool, (Instant, Value)>>;
+static LIST_CACHE: OnceLock<ListCache> = OnceLock::new();
+fn list_cache() -> &'static ListCache {
     LIST_CACHE.get_or_init(Default::default)
 }
 
@@ -1511,11 +1513,62 @@ async fn session_email(session: &Session) -> Option<String> {
         .map(|e| e.to_lowercase())
 }
 
+/// 実行に結び付いた取引 ID (無ければ空文字)。
+const DEAL_ID_COLUMN: &str = "COALESCE(d.deal_id,'') AS deal_id";
+const RUNS_WITH_DEAL: &str =
+    "jobgen_auto_runs r LEFT JOIN jobgen_auto_run_deals d ON d.run_id=r.id";
+
+/// HubSpot の取引 ID の形 (案件管理の `valid_id` と同じ)。
+fn valid_deal_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 30 && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn deal_of(row: &HashMap<String, Value>) -> &str {
+    row.get("deal_id").and_then(Value::as_str).unwrap_or("")
+}
+
+/// 案件に結び付いた実行を見てよい人か。案件そのものを読む決まり (`/api/crm/*` と同じ) に合わせる:
+/// 会社ドメインの Google ログインで、無効化されていない人。担当者では絞らない (2026-10-07 の決定: 全員が全件を読める)。
+/// さらに、試しているテスターだけに絞る (`auth::consulting_testers`)。
+/// 案件なしの実行には使わない (従来どおり求人票生成の画面に入れる人)。
+async fn may_read_deals(
+    session: &Session,
+    state: &Arc<AppState>,
+    access: &crate::crm::rbac::CrmAccess,
+) -> Result<(), Response> {
+    let principal = crate::crm::rbac::authorize(
+        session,
+        state,
+        access,
+        Some(crate::hubspot::RecordType::Deal),
+    )
+    .await
+    .map_err(|_| {
+        err(
+            StatusCode::FORBIDDEN,
+            "案件の求人は、会社の Google アカウントでログインした人だけが使えます",
+        )
+    })?;
+    if !crate::crm::rbac::resolve_role(&principal).reads_all_records() {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "この案件を見る権限を確かめられませんでした",
+        ));
+    }
+    crate::auth::consulting_testers::require(session, state)
+        .await
+        .map_err(IntoResponse::into_response)
+}
+
+fn crm_access() -> crate::crm::rbac::CrmAccess {
+    crate::crm::rbac::CrmAccess::from_env()
+}
+
 async fn load_run(audit: &AuditDb, id: &str) -> Result<Option<HashMap<String, Value>>, String> {
     let id = id.to_string();
     pending::blocking(audit, move |db| {
         db.query(
-            "SELECT id,stage,title,created_by,created_at,updated_at,status,base_run_id,error,result FROM jobgen_auto_runs WHERE id=?1",
+            &format!("SELECT r.id,r.stage,r.title,r.created_by,r.created_at,r.updated_at,r.status,r.base_run_id,r.error,r.result,{DEAL_ID_COLUMN} FROM {RUNS_WITH_DEAL} WHERE r.id=?1"),
             &[&id],
         )
     })
@@ -1535,6 +1588,9 @@ pub struct StartBody {
     mtg_text: String,
     #[serde(default)]
     base_run_id: String,
+    /// 案件管理の案件から始めたときの取引 ID。空なら案件なし (従来どおり)。
+    #[serde(default)]
+    deal_id: String,
 }
 
 /// `POST /api/jobgen/auto/runs` — 裏で作り始める。すぐ id を返す。
@@ -1543,6 +1599,25 @@ pub async fn api_start(
     session: Session,
     headers: HeaderMap,
     Json(body): Json<StartBody>,
+) -> Response {
+    start_run(
+        state,
+        session,
+        headers,
+        body,
+        &crm_access(),
+        MiniMax::from_env(),
+    )
+    .await
+}
+
+async fn start_run(
+    state: Arc<AppState>,
+    session: Session,
+    headers: HeaderMap,
+    body: StartBody,
+    access: &crate::crm::rbac::CrmAccess,
+    mm: Option<MiniMax>,
 ) -> Response {
     if headers
         .get("x-requested-with")
@@ -1554,13 +1629,22 @@ pub async fn api_start(
     let Some(email) = session_email(&session).await else {
         return err(StatusCode::UNAUTHORIZED, "ログインしてください");
     };
+    let mut deal_id = body.deal_id.clone();
+    if !deal_id.is_empty() {
+        if !valid_deal_id(&deal_id) {
+            return err(StatusCode::BAD_REQUEST, "案件の ID が不正です");
+        }
+        if let Err(denied) = may_read_deals(&session, &state, access).await {
+            return denied;
+        }
+    }
     let Some(audit) = state.audit.clone() else {
         return err(
             StatusCode::SERVICE_UNAVAILABLE,
             "結果の置き場 (監査DB) が使えません",
         );
     };
-    let Some(mm) = MiniMax::from_env() else {
+    let Some(mm) = mm else {
         return err(
             StatusCode::SERVICE_UNAVAILABLE,
             "MINIMAX_API_KEY が設定されていません",
@@ -1589,6 +1673,18 @@ pub async fn api_start(
                     Ok(None) => return err(StatusCode::NOT_FOUND, "土台の初稿が見つかりません"),
                     Err(_) => return err(StatusCode::SERVICE_UNAVAILABLE, "監査DBを読めません"),
                 };
+                // 土台が案件の実行なら、同じ案件の実行として残す。別の案件へは持ち出さない。
+                let base_deal = deal_of(&row);
+                if !base_deal.is_empty() {
+                    if deal_id.is_empty() {
+                        if let Err(denied) = may_read_deals(&session, &state, access).await {
+                            return denied;
+                        }
+                        deal_id = base_deal.to_string();
+                    } else if deal_id != base_deal {
+                        return err(StatusCode::BAD_REQUEST, "土台の初稿は別の案件のものです");
+                    }
+                }
                 let result = row.get("result").and_then(Value::as_str).unwrap_or("");
                 match serde_json::from_str::<Value>(result) {
                     Ok(v) if v.get("hrhacker").is_some() => base = Some(v),
@@ -1609,7 +1705,16 @@ pub async fn api_start(
         now.clone(),
         body.base_run_id.clone(),
     );
+    let rdeal = deal_id;
     let inserted = pending::blocking(&audit, move |db| {
+        // 結び付けを先に書く。後の INSERT が失敗しても、実行の無い結び付けは一覧に出ない。
+        // 逆の順だと、案件の実行が「案件なし」として残ることがある。
+        if !rdeal.is_empty() {
+            db.execute(
+                "INSERT INTO jobgen_auto_run_deals(run_id,deal_id) VALUES(?1,?2)",
+                &[&rid, &rdeal],
+            )?;
+        }
         db.execute(
             "INSERT INTO jobgen_auto_runs(id,stage,title,created_by,created_at,updated_at,status,base_run_id,error,result) VALUES(?1,?2,?3,?4,?5,?5,'running',?6,'','')",
             &[&rid, &rstage, &rtitle, &remail, &rnow, &rbase],
@@ -1619,7 +1724,7 @@ pub async fn api_start(
     if !matches!(inserted, Ok(Ok(()))) {
         return err(StatusCode::SERVICE_UNAVAILABLE, "監査DBに書けません");
     }
-    *list_cache().lock().await = None;
+    list_cache().lock().await.clear();
     progress_map()
         .lock()
         .unwrap()
@@ -1662,7 +1767,7 @@ pub async fn api_start(
             tracing::warn!(target: "jobgen_auto", run = %rid, "結果を監査DBに書けませんでした");
         }
         progress_map().lock().unwrap().remove(&rid);
-        *list_cache().lock().await = None;
+        list_cache().lock().await.clear();
     });
     (
         StatusCode::ACCEPTED,
@@ -1671,38 +1776,91 @@ pub async fn api_start(
         .into_response()
 }
 
-/// `GET /api/jobgen/auto/runs` — 直近 50 件 (全員分)。結果の本文は含めない。
-pub async fn api_list(State(state): State<Arc<AppState>>) -> Response {
+#[derive(Deserialize)]
+pub struct ListQuery {
+    /// 案件 (取引 ID)。指定したらその案件の実行だけを返す。
+    #[serde(default)]
+    deal: String,
+}
+
+/// `GET /api/jobgen/auto/runs[?deal=取引ID]` — 直近 50 件 (全員分)。結果の本文は含めない。
+/// 案件に結び付いた実行は、案件を読める人にだけ出す。
+pub async fn api_list(
+    State(state): State<Arc<AppState>>,
+    session: Session,
+    axum::extract::Query(query): axum::extract::Query<ListQuery>,
+) -> Response {
+    list_runs(state, session, query, &crm_access()).await
+}
+
+async fn list_runs(
+    state: Arc<AppState>,
+    session: Session,
+    query: ListQuery,
+    access: &crate::crm::rbac::CrmAccess,
+) -> Response {
+    let deal = query.deal;
+    if !deal.is_empty() {
+        if !valid_deal_id(&deal) {
+            return err(StatusCode::BAD_REQUEST, "案件の ID が不正です");
+        }
+        if let Err(denied) = may_read_deals(&session, &state, access).await {
+            return denied;
+        }
+    }
     let Some(audit) = state.audit.clone() else {
         return err(
             StatusCode::SERVICE_UNAVAILABLE,
             "結果の置き場 (監査DB) が使えません",
         );
     };
-    let cached = list_cache().lock().await.clone();
+    // 案件を読めない人には、案件なしの実行だけで 50 件を取る (取った後で除くと、古い実行が押し出されて消える)。
+    // テスターでなければログイン情報だけで決まるので、無効化・役割の照会はしない (案件なしの使い方に照会を足さない)。
+    let everything = deal.is_empty()
+        && crate::auth::consulting_testers::require(&session, &state)
+            .await
+            .is_ok()
+        && may_read_deals(&session, &state, access).await.is_ok();
+    let cached = if deal.is_empty() {
+        list_cache().lock().await.get(&everything).cloned()
+    } else {
+        None
+    };
     let rows = match cached {
         Some((at, v)) if at.elapsed() < Duration::from_secs(10) => v,
         _ => {
-            let r = pending::blocking(&audit, |db| {
-                db.query(
-                    "SELECT id,stage,title,created_by,created_at,updated_at,status,base_run_id,error FROM jobgen_auto_runs ORDER BY created_at DESC LIMIT 50",
-                    &[],
-                )
+            let wanted = deal.clone();
+            let r = pending::blocking(&audit, move |db| {
+                let select = format!("SELECT r.id,r.stage,r.title,r.created_by,r.created_at,r.updated_at,r.status,r.base_run_id,r.error,{DEAL_ID_COLUMN} FROM {RUNS_WITH_DEAL}");
+                let order = "ORDER BY r.created_at DESC LIMIT 50";
+                if everything {
+                    db.query(&format!("{select} {order}"), &[])
+                } else if wanted.is_empty() {
+                    db.query(&format!("{select} WHERE d.deal_id IS NULL {order}"), &[])
+                } else {
+                    db.query(
+                        &format!("{select} WHERE d.deal_id=?1 {order}"),
+                        &[&wanted],
+                    )
+                }
             })
             .await;
             let Ok(Ok(rows)) = r else {
                 return err(StatusCode::SERVICE_UNAVAILABLE, "監査DBを読めません");
             };
             let v = json!(rows);
-            *list_cache().lock().await = Some((Instant::now(), v.clone()));
+            if deal.is_empty() {
+                list_cache()
+                    .lock()
+                    .await
+                    .insert(everything, (Instant::now(), v.clone()));
+            }
             v
         }
     };
+    let rows = rows.as_array().cloned().unwrap_or_default();
     let progress = progress_map().lock().unwrap().clone();
     let runs: Vec<Value> = rows
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
         .into_iter()
         .map(|mut r| {
             if let Some(id) = r.get("id").and_then(Value::as_str) {
@@ -1717,7 +1875,20 @@ pub async fn api_list(State(state): State<Arc<AppState>>) -> Response {
 }
 
 /// `GET /api/jobgen/auto/runs/{id}` — 1 件の結果。
-pub async fn api_get(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+pub async fn api_get(
+    State(state): State<Arc<AppState>>,
+    session: Session,
+    Path(id): Path<String>,
+) -> Response {
+    get_run(state, session, id, &crm_access()).await
+}
+
+async fn get_run(
+    state: Arc<AppState>,
+    session: Session,
+    id: String,
+    access: &crate::crm::rbac::CrmAccess,
+) -> Response {
     if uuid::Uuid::parse_str(&id).is_err() {
         return err(StatusCode::BAD_REQUEST, "id が不正です");
     }
@@ -1729,6 +1900,11 @@ pub async fn api_get(State(state): State<Arc<AppState>>, Path(id): Path<String>)
     };
     match load_run(&audit, &id).await {
         Ok(Some(mut row)) => {
+            if !deal_of(&row).is_empty() {
+                if let Err(denied) = may_read_deals(&session, &state, access).await {
+                    return denied;
+                }
+            }
             let result = row
                 .remove("result")
                 .and_then(|v| v.as_str().map(str::to_owned))
@@ -1762,3 +1938,7 @@ pub fn spawn_recover(state: Arc<AppState>) {
         .await;
     });
 }
+
+#[cfg(test)]
+#[path = "auto_tests.rs"]
+mod tests;
