@@ -225,8 +225,10 @@ const USER_PAGES: usize = 100;
 /// Python は 1 つの部署名を中で 2 つの名前に広げる。Rust は設定に書いた名前だけを使うので、
 /// 書き漏れを見つけるために次のときは止める:
 /// - 設定した部署名の全部で合う人が 0 人 (古い名前を別名として並べてよい)
-/// - 設定に無い部署名で、設定した名前を含む (または含まれる) ものを持つ人がいる
-pub async fn list_users(z: &Z<'_>, depts: &[String]) -> Result<Vec<Value>, LedgerError> {
+///
+/// 設定に無い部署名で、設定した名前を含む (または含まれる) ものの数も返す (止めずに注意として出す。
+/// Python も新旧 2 つの名前だけを読み、似た名前の別の部署は読まない)
+pub async fn list_users(z: &Z<'_>, depts: &[String]) -> Result<(Vec<Value>, usize), LedgerError> {
     if depts.is_empty() {
         return Err(LedgerError::Stop(
             "録画を読む部署が設定されていません".into(),
@@ -263,15 +265,18 @@ pub async fn list_users(z: &Z<'_>, depts: &[String]) -> Result<Vec<Value>, Ledge
             "Zoom の利用者の一覧が {USER_PAGES} ページで終わりませんでした"
         )));
     }
-    check_depts(&users, depts)?;
-    Ok(users
-        .into_iter()
-        .filter(|u| depts.iter().any(|d| d == &s(u, "dept")))
-        .collect())
+    let similar = check_depts(&users, depts)?;
+    Ok((
+        users
+            .into_iter()
+            .filter(|u| depts.iter().any(|d| d == &s(u, "dept")))
+            .collect(),
+        similar,
+    ))
 }
 
 /// 部署の設定の書き漏れを見つける (名前は出さない)
-fn check_depts(users: &[Value], depts: &[String]) -> Result<(), LedgerError> {
+fn check_depts(users: &[Value], depts: &[String]) -> Result<usize, LedgerError> {
     let mut seen: HashMap<&str, usize> = HashMap::new();
     let mut similar = HashSet::new();
     for u in users {
@@ -295,13 +300,7 @@ fn check_depts(users: &[Value], depts: &[String]) -> Result<(), LedgerError> {
             "設定した部署に合う人が Zoom に 1 人もいません (部署名の誤り)".into(),
         ));
     }
-    if !similar.is_empty() {
-        return Err(LedgerError::Stop(format!(
-            "設定に無い似た部署名が {} つあります。CONSULTING_ZOOM_DEPTS に足すか確かめてください",
-            similar.len()
-        )));
-    }
-    Ok(())
+    Ok(similar.len())
 }
 
 /// ユーザーごと・30 日ごとの録画の一覧 (Python の `list_recordings`)。権限の無いユーザーは空
@@ -516,6 +515,8 @@ pub struct LedgerOutcome {
     pub listed: usize,
     pub targets: usize,
     pub fetched: usize,
+    /// 設定に無い似た名前の部署の数 (読んでいない)
+    pub similar_depts: usize,
 }
 
 /// 入力 (Python の `zoom_fetch` が読むもの)
@@ -541,7 +542,7 @@ pub async fn refresh(
     today: NaiveDate,
     now: DateTime<Utc>,
 ) -> Result<LedgerOutcome, LedgerError> {
-    let users = list_users(z, input.depts).await?;
+    let (users, similar_depts) = list_users(z, input.depts).await?;
     let raw = list_recordings(z, &users, since - chrono::Duration::days(1), today).await?;
     let since_s = since.to_string();
     let mut targets: Map<String, Value> = Map::new();
@@ -621,6 +622,7 @@ pub async fn refresh(
         listed: raw.len(),
         targets: targets.len(),
         fetched,
+        similar_depts,
     })
 }
 

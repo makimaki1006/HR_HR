@@ -412,6 +412,12 @@ pub async fn build_c4(
     out.stats
         .insert("参加者を読んだ録画".into(), lo.fetched.to_string());
     out.stats.insert("台帳".into(), lo.ledger.len().to_string());
+    if lo.similar_depts > 0 {
+        out.warnings.push(format!(
+            "設定に無い似た名前の部署が {} つあります (その部署の録画は読んでいません)",
+            lo.similar_depts
+        ));
+    }
 
     // メールの段 (C3)。最新の台帳を渡す
     let c3 = mail::build_c3(
