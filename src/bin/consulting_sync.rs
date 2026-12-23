@@ -16,6 +16,11 @@
 //! `--previous-from-sheet` と一緒に使い、CS_通話明細 と CS_日次状態 (前回の続きの日) も読む。
 //! Zoom の鍵は `ZOOM_ACCOUNT_ID` / `ZOOM_CLIENT_ID` / `ZOOM_CLIENT_SECRET`。`--c2-dump` は足した行だけを出す。
 //!
+//! `--c3 [--c3-dump 出力.json] [--since YYYY-MM-DD]`: C1 のあとに C3 (CS_MTG実施日_メール由来・CS_メール履歴・
+//! CS_MTG実施日_Zoom由来) も作る (書かない)。`--previous-from-sheet` と一緒に使い、3 枚の前回の中身と CS_MTG・
+//! CS_日次状態 も読む。社内のドメインは `CONSULTING_INTERNAL_DOMAINS` (カンマ区切り)。Zoom の鍵は C2 と同じ。
+//! `--c3-dump` は作った 3 枚と、読み直したメールの読みを出す (件名が入るので、リポジトリの外に置く)。
+//!
 //! いまは C1 (CS_取引・CS_顧客・CS_担当履歴・CS_プロパティ履歴)。シートには書かない。
 //! `--dump` は作った表を JSON に出す (実データが入るので、リポジトリの外に置く)。環境変数は `HUBSPOT_ACCESS_TOKEN`。
 
@@ -51,8 +56,9 @@ async fn main() {
                 .date_naive()
         });
     let c2 = args.iter().any(|a| a == "--c2");
+    let c3 = args.iter().any(|a| a == "--c3");
     let previous = if args.iter().any(|a| a == "--previous-from-sheet") {
-        Some(previous_from_sheet(c2).await)
+        Some(previous_from_sheet(c2, c3).await)
     } else {
         value("--previous").map(|p| {
             let v: serde_json::Value = std::fs::read(&p)
@@ -91,6 +97,16 @@ async fn main() {
                     previous.as_ref(),
                     value("--since"),
                     value("--c2-dump"),
+                )
+                .await;
+            }
+            if c3 {
+                run_c3(
+                    &hubspot,
+                    &o,
+                    previous.as_ref(),
+                    value("--since"),
+                    value("--c3-dump"),
                 )
                 .await;
             }
@@ -164,8 +180,89 @@ async fn run_c2(
     }
 }
 
+/// C3 を作って結果を出す (書かない)
+async fn run_c3(
+    hubspot: &rust_dashboard::hubspot::HubSpotClient,
+    c1: &rust_dashboard::consulting_sync::C1Outcome,
+    previous: Option<&rust_dashboard::consulting_sync::Previous>,
+    since: Option<String>,
+    dump: Option<String>,
+) {
+    use rust_dashboard::consulting_sync::{calls, mail};
+    let Some(previous) = previous else {
+        eprintln!("--c3 は --previous-from-sheet と一緒に使います");
+        std::process::exit(2)
+    };
+    let Some(zoom) = rust_dashboard::crm::talk_review::zoom::ZoomClient::from_env() else {
+        eprintln!("Zoom の鍵が未設定");
+        std::process::exit(2)
+    };
+    let Some(deals) = c1
+        .tables
+        .iter()
+        .find(|(n, _)| n == "CS_取引")
+        .map(|(_, t)| t)
+    else {
+        eprintln!("C1 の CS_取引 がありません");
+        std::process::exit(1)
+    };
+    let since = match since.and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok()) {
+        Some(d) => d,
+        None => calls::window_since(previous.tables.get(calls::STATE_TABLE)).unwrap_or_else(|e| {
+            eprintln!("前回の続きの日を決められません: {e}");
+            std::process::exit(1)
+        }),
+    };
+    let internal: Vec<String> = std::env::var("CONSULTING_INTERNAL_DOMAINS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    match mail::build_c3(
+        hubspot,
+        &zoom,
+        deals,
+        previous,
+        since,
+        chrono::Utc::now(),
+        internal,
+    )
+    .await
+    {
+        Ok(o) => {
+            for w in &o.warnings {
+                println!("[c3 warn] {w}");
+            }
+            for (k, v) in &o.stats {
+                println!("[c3] {k}: {v}");
+            }
+            for (name, t) in &o.tables {
+                println!(
+                    "[c3 table] {name}: {} 行 × {} 列",
+                    t.rows.len(),
+                    t.cols.len()
+                );
+            }
+            println!(
+                "[c3 result] status=ok since={} hubspot_requests={} zoom_requests={} took={}s",
+                o.since, o.hubspot_requests, o.zoom_requests, o.took_secs
+            );
+            if let Some(path) = dump {
+                let v = serde_json::json!({"outcome": o, "tables": o.tables, "changed_signals": o.changed_signals});
+                std::fs::write(&path, serde_json::to_vec(&v).unwrap_or_default())
+                    .unwrap_or_else(|e| eprintln!("{path} に書けません: {e}"));
+            }
+        }
+        Err(e) => {
+            println!("[c3 result] status=failed error={e}");
+            std::process::exit(1)
+        }
+    }
+}
+
 /// 書き先のシートから前回の表を読む (読むだけ)。読めなければ止める
-async fn previous_from_sheet(c2: bool) -> rust_dashboard::consulting_sync::Previous {
+async fn previous_from_sheet(c2: bool, c3: bool) -> rust_dashboard::consulting_sync::Previous {
     use rust_dashboard::consulting_sync::{Previous, Table, CARRIED_TABLES};
     use rust_dashboard::db::sheets_client::{consulting_write_spreadsheet_id, SheetsClient};
     let Some(id) = consulting_write_spreadsheet_id() else {
@@ -177,14 +274,26 @@ async fn previous_from_sheet(c2: bool) -> rust_dashboard::consulting_sync::Previ
         std::process::exit(2)
     });
     let mut previous = Previous::default();
-    let extra: &[&str] = if c2 {
-        &[
-            rust_dashboard::consulting_sync::calls::TABLE,
-            rust_dashboard::consulting_sync::calls::STATE_TABLE,
-        ]
-    } else {
-        &[]
-    };
+    use rust_dashboard::consulting_sync::{calls, mail};
+    let mut extra: Vec<&str> = Vec::new();
+    if c2 {
+        extra.extend([calls::TABLE, calls::STATE_TABLE]);
+    }
+    if c3 {
+        extra.extend([
+            calls::STATE_TABLE,
+            "CS_MTG",
+            mail::TAB_HISTORY,
+            mail::TAB_MAIL_DATES,
+            mail::TAB_ZOOM,
+        ]);
+    }
+    let extra: Vec<&str> = extra.into_iter().fold(Vec::new(), |mut v, n| {
+        if !v.contains(&n) {
+            v.push(n);
+        }
+        v
+    });
     for name in CARRIED_TABLES
         .iter()
         .copied()

@@ -7,6 +7,7 @@
 pub mod calls;
 pub mod deals;
 pub mod history;
+pub mod mail;
 pub mod pyfmt;
 pub mod renewal;
 pub mod stages;
