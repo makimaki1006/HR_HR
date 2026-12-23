@@ -86,8 +86,9 @@ struct ApplicantReportList {
     rows: Vec<ApplicantReportRow>,
     /// 応募を集計した時刻。
     facts_built_at: Option<String>,
-    /// stale = 前に読めた分だけで出している（`mail_read_at` より後のメールは見ていない）。
-    #[ts(type = "'ready' | 'stale' | 'loading' | 'failed'")]
+    /// stale = 読み直しに失敗していて、前に読めた分だけで出している / updating = しばらく開かれて
+    /// いなかったので、空いた分を読んでいる。どちらも `mail_read_at` より後のメールは見ていない。
+    #[ts(type = "'ready' | 'stale' | 'updating' | 'loading' | 'failed'")]
     mail_status: &'static str,
     /// メールを最後に読んだ時刻と、読んだ範囲の最初の日。
     mail_read_at: Option<String>,
@@ -413,10 +414,11 @@ pub(super) async fn read(
         service
             .report_mails
             .view(&service.hs, ids, internal, |store, status| {
-                let readable = matches!(status, Status::Ready | Status::Stale);
+                let readable = matches!(status, Status::Ready | Status::Stale | Status::Updating);
                 body.mail_status = match status {
                     Status::Ready => "ready",
                     Status::Stale => "stale",
+                    Status::Updating => "updating",
                     Status::Loading => "loading",
                     Status::Failed => "failed",
                 };
@@ -655,7 +657,7 @@ mod tests {
             "1名の応募が発生しました。",
         ];
         let r = &run(&s, Some(&store(&people, &[news])), None)[0];
-        assert_eq!((r.report, r.uncertain, r.unreported), ("check", 1, 0));
+        assert_eq!((r.report, r.uncertain, r.unreported), ("check", 2, 0));
         assert_eq!(r.uncertain_mails[0].subject, NEWS);
         assert!(r.uncertain_mails[0].url.ends_with("/record/0-49/0"));
     }

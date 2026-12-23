@@ -102,11 +102,12 @@ fn news_covers_no_more_people_than_it_says() {
         ("17T12:00", "例示 三郎"),
     ];
     let news = |body: &str| judge(&three, &[("18T09:00", NEWS, body)]);
-    assert_eq!(news("1名応募が発生しました。"), [Mail, Check(0), Check(0)]);
-    assert_eq!(news("応募が発生しました。"), [Mail, Check(0), Check(0)]);
+    // 誰のことか決めきれないときは、全員を「確かめる」にする
+    assert_eq!(news("1名応募が発生しました。"), [Check(0); 3]);
+    assert_eq!(news("応募が発生しました。"), [Check(0); 3]);
     assert_eq!(
         news("応募が発生しました。\n・男性（50歳）\n・女性（25歳）"),
-        [Mail, Mail, Check(0)]
+        [Check(0); 3]
     );
     assert_eq!(news("３名の応募が発生しました。"), [Mail, Mail, Mail]);
     // 次の知らせは、まだ知らせの無い応募に当てる
@@ -212,6 +213,53 @@ fn people_written_in_the_news_are_counted_once() {
         "応募者が発生しました。\n・60歳\nこちらの方、60歳のため見合わせでよろしいでしょうか。",
     ] {
         let news = [("21T10:00", NEWS, text)];
-        assert_eq!(judge(&people, &news), [Mail, Check(0)], "{text}");
+        assert_eq!(judge(&people, &news), [Check(0); 2], "{text}");
     }
+}
+
+#[test]
+fn news_about_another_age_or_sex_is_no_record() {
+    let person = |created: &str, name: &str, age: u8, female: bool| Applicant {
+        age: Some(age),
+        female: Some(female),
+        ..who(created, name)
+    };
+    let two = [
+        person("17T10:00", "架空 一郎", 44, true),
+        person("18T10:00", "合成 花子", 31, true),
+    ];
+    let news = |people: &[Applicant], body: &str| {
+        let body = format!("応募が発生しました。\n{body}");
+        judge_all(people, &[("19T09:00", NEWS, &body)])
+    };
+    // 1 件しか待っていなくても、年齢か性別が違えば別の人の知らせ
+    assert_eq!(news(&two[..1], "61歳の方です。"), [Check(0)]);
+    assert_eq!(news(&two[..1], "・44歳、男性"), [Check(0)]);
+    assert_eq!(news(&two[..1], "・男性（44歳）"), [Check(0)]);
+    assert_eq!(news(&two[..1], "20代女性"), [Check(0)]);
+    assert_eq!(news(&two[..1], "・44歳、女性"), [Mail]);
+    assert_eq!(news(&two[..1], "50歳以上は対象外と伺っています。"), [Mail]);
+    // 先に入った応募でなく、年齢が合う応募に当てる
+    assert_eq!(news(&two, "・31歳、女性"), [Check(0), Mail]);
+    assert_eq!(news(&two, "・女性（31歳）\n・女性（44歳）"), [Mail, Mail]);
+    // 同じ年齢の人が 2 人いれば、どちらかは決めきれない
+    let twins = [two[1].clone(), person("18T11:00", "例示 桃子", 31, true)];
+    assert_eq!(news(&twins, "・31歳、女性"), [Check(0); 2]);
+    // HubSpot に年齢が無ければ、人数だけで決める。年齢が合う人がほかにいれば、その人に当てる
+    assert_eq!(
+        news(&[who("17T10:00", "例示 三郎")], "・31歳、男性"),
+        [Mail]
+    );
+    let mixed = [who("17T10:00", "例示 三郎"), two[1].clone()];
+    assert_eq!(news(&mixed, "・31歳、女性"), [Check(0), Mail]);
+}
+
+#[test]
+fn news_for_everyone_together_is_a_record_for_each() {
+    let two = [("17T10:00", "架空 一郎"), ("17T11:00", "合成 花子")];
+    let one = "1名の応募が発生しました。";
+    // 1 通目だけでは誰か分からないが、2 通で 2 人分
+    let mails = [("18T09:00", NEWS, one), ("19T09:00", NEWS, one)];
+    assert_eq!(judge(&two, &mails[..1]), [Check(0); 2]);
+    assert_eq!(judge(&two, &mails), [Mail, Mail]);
 }

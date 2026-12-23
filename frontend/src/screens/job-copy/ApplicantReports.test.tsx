@@ -40,9 +40,16 @@ it('メールの読み直しに失敗している間は、いつまでの記録�
   window.history.replaceState(null, '', '/app/job-copy?view=applicants&owner=all');
   respond({ ...demoApplicantReports, mail_status: 'stale', rows: demoApplicantReports.rows.slice(0, 1).map(r => ({ ...r, report: 'unread', unreported: 0, unreported_since: null, unreported_days: null, unread: 3 })) });
   render(<ApplicantReports />);
-  expect((await screen.findByRole('alert')).textContent).toContain('2026/11/05 10:05 より後のメールをまだ読めていません');
+  expect((await screen.findByRole('alert')).textContent).toContain('2026/11/05 10:05 より後のメールを読み込めませんでした');
   expect(screen.getByText('まだ確かめられない')).toBeTruthy();
   expect(screen.queryByText(/^報告の記録なし/u)).toBeNull();
+});
+it('しばらく開かれていなかっただけのときは、警告を出さない', async () => {
+  window.history.replaceState(null, '', '/app/job-copy?view=applicants&owner=all');
+  respond({ ...demoApplicantReports, mail_status: 'updating' });
+  render(<ApplicantReports />);
+  expect(await screen.findByText(/2026\/11\/05 10:05 より後のメールを読んでいます/u)).toBeTruthy();
+  expect(screen.queryByRole('alert')).toBeNull();
 });
 it('確認画面の設定が無いときは、シートのメニューからの開き方を出す', async () => {
   window.history.replaceState(null, '', '/app/job-copy?view=applicants&owner=all');

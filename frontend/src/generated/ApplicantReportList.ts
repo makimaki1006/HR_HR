@@ -7,9 +7,10 @@ export type ApplicantReportList = { status: 'ready' | 'preparing' | 'failed', da
  */
 facts_built_at: string | null, 
 /**
- * stale = 前に読めた分だけで出している（`mail_read_at` より後のメールは見ていない）。
+ * stale = 読み直しに失敗していて、前に読めた分だけで出している / updating = しばらく開かれて
+ * いなかったので、空いた分を読んでいる。どちらも `mail_read_at` より後のメールは見ていない。
  */
-mail_status: 'ready' | 'stale' | 'loading' | 'failed', 
+mail_status: 'ready' | 'stale' | 'updating' | 'loading' | 'failed', 
 /**
  * メールを最後に読んだ時刻と、読んだ範囲の最初の日。
  */
