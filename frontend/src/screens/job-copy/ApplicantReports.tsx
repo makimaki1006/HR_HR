@@ -62,21 +62,43 @@ function TesterLine() {
   return <p className="jh-go-line"><span>直近{data.days}日に応募があった案件 {data.rows.length}件{detail && `（${detail}）`}{data.refresh_failed && ' ※前の集計です'}</span>{open}</p>;
 }
 
+type ReportMail = ApplicantReportRow['basis_mails'][number];
+const SHOWN = 3;
+/** そのメールを報告とみなした理由。件名で分かるときは出さない。 */
+function why(mail: ReportMail): string {
+  if (mail.names.length > 0) return `${mail.names.join('さん、')}さんの名前が入っています`;
+  return mail.said ? `本文に「${mail.said}」とあります` : '';
+}
+function MailLink({ mail }: { mail: ReportMail }) {
+  const label = `${formatDateTimeJst(mail.at, '時刻不明')} ${mail.subject || '件名なし'}`;
+  return <OutLink href={mail.url} label={label} name={`${label}をHubSpotで開く（新しいタブ）`} />;
+}
+/** 記録ありとした根拠。メールと、選考が進んでいることの 2 つ。 */
+function Basis({ row }: { row: ApplicantReportRow }) {
+  const rest = row.basis_mails.length - SHOWN;
+  return <>
+    {row.basis_mails.length > 0 && <small>記録ありとした根拠のメール：</small>}
+    {row.basis_mails.slice(0, SHOWN).map(m => <small key={m.url}><MailLink mail={m} />{`（${why(m) || '名前の無い知らせで、応募の時刻や人数が合っています'}）`}</small>)}
+    {rest > 0 && <small>ほか {rest}通</small>}
+    {row.by_stage > 0 && <small>{row.basis_mails.length > 0 ? 'うち ' : ''}{row.by_stage}件は、書類選考・面接などに進んでいるため記録ありとしています{row.basis_mails.length === 0 && '（報告のメールは見つかっていません）'}</small>}
+  </>;
+}
 function ReportState({ row, from }: { row: ApplicantReportRow; from: string | null }) {
-  const mail = row.last_mail
-    ? <small>最後の報告：{ago(row.last_mail.days_ago)}（{formatDateTimeJst(row.last_mail.at, '時刻不明')}）{row.last_mail.subject || '件名なし'}</small>
-    : <small>{formatDateJst(from)} 以降、報告の記録がありません</small>;
+  const last = row.last_mail;
+  const mail = last
+    ? <small>最後の報告：{ago(last.days_ago)}（{formatDateTimeJst(last.at, '時刻不明')}）{last.subject || '件名なし'}{why(last) && `（${why(last)}）`}</small>
+    : <small>{formatDateJst(from)} 以降、{row.uncertain > 0 ? '報告とはっきり分かるメールはありません' : '報告の記録がありません'}</small>;
   const missing = <small>いちばん古い応募：{formatDateJst(row.unreported_since)}{row.unreported_days !== null && `（${ago(row.unreported_days)}）`}</small>;
   const check = <>{row.uncertain > 0 && <><small>この応募の報告か決めきれないメールがある応募 {row.uncertain}件：</small>
-    {row.uncertain_mails.map(m => <small key={m.url}><OutLink href={m.url} label={`${formatDateTimeJst(m.at, '時刻不明')} ${m.subject || '件名なし'}`} name={`${formatDateTimeJst(m.at, '時刻不明')} ${m.subject || '件名なし'}をHubSpotで開く（新しいタブ）`} /></small>)}</>}
+    {row.uncertain_mails.map(m => <small key={m.url}><MailLink mail={m} /></small>)}</>}
     {row.screened > 0 && <small>ペルソナ外・対象外・連絡不能で、報告の記録がない応募 {row.screened}件</small>}</>;
   const unread = row.unread > 0 && <small>メールをまだ読めておらず、確かめられない応募 {row.unread}件</small>;
   switch (row.report) {
     case 'unreported': return <><span className="ar-state is-missing">報告の記録なし {row.unreported}件</span>{missing}{mail}{check}{unread}</>;
     case 'no_log': return <><span className="ar-state is-unknown">確かめられない</span><small>担当のメールが HubSpot に残っていません</small>{missing}{mail}{check}{unread}</>;
-    case 'unread': return <><span className="ar-state is-unknown">まだ確かめられない</span>{unread}{row.last_mail && mail}{check}</>;
-    case 'check': return <><span className="ar-state is-unknown">報告が要るか確かめる</span>{check}{row.last_mail && mail}</>;
-    case 'done': return <><span className="ar-state">記録あり</span>{row.by_stage > 0 && <small>うち {row.by_stage}件は、書類選考・面接などに進んでいるため記録ありとしています</small>}{mail}</>;
+    case 'unread': return <><span className="ar-state is-unknown">まだ確かめられない</span>{unread}{last && mail}{check}</>;
+    case 'check': return <><span className="ar-state is-unknown">報告が要るか確かめる</span>{check}{last && mail}</>;
+    case 'done': return <><span className="ar-state">記録あり</span><Basis row={row} /></>;
     case 'unavailable': return <><span className="ar-state is-unknown">不明</span><small>メールの記録を見られません</small></>;
   }
 }
