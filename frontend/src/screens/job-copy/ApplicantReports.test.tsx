@@ -17,12 +17,12 @@ it('テスターでない人には出さず、API も呼ばない', () => {
   expect(container.textContent).toBe('');
   expect(fetch).not.toHaveBeenCalled();
 });
-it('記録が無い案件は「不明」と出し、送信済み・未送信と言わない', () => {
+it('記録が無い応募の数を出し、送信済み・未送信と言わない', () => {
   window.history.replaceState(null, '', '/app/job-copy?view=applicants&demo=1');
   render(<ApplicantReports />);
   const row = screen.getByRole('row', { name: /合成商事 採用支援/ });
-  expect(within(row).getByText('不明')).toBeTruthy();
-  expect(within(row).getByText('3件')).toBeTruthy();
+  expect(within(row).getByText('報告の記録なし 3件')).toBeTruthy();
+  expect(within(row).getByText('4件')).toBeTruthy();
   expect(within(row).getByRole('link', { name: '合成商事 採用支援の報告メールの確認画面を開く（新しいタブ）' }).getAttribute('href')).toBe('https://example.test/confirm?sheet=1');
   expect(within(screen.getByRole('row', { name: /合成工業 採用支援/ })).queryAllByRole('link')).toHaveLength(0);
   expect(screen.getByText('同じ会社と確かめられない取引のシートしか無いため、リンクを出していません')).toBeTruthy();
@@ -36,15 +36,15 @@ it('確認画面の設定が無いときは、シートのメニューからの�
   expect(await screen.findByText(/「機能」→「機能1」/u)).toBeTruthy();
   expect(screen.queryByText('報告メールの確認画面を開く')).toBeNull();
 });
-it('サマリーの行は、見つからない・同じ日・まだ確かめられない・見られないを分けて数え、失敗を隠さない', async () => {
+it('サマリーの行は、記録なし・確かめられない・同じ日・見られないを分けて数え、失敗を隠さない', async () => {
   window.history.replaceState(null, '', '/app/job-copy?owner=all');
   respond(demoApplicantReports);
   const { unmount } = render(testerLine);
-  expect(await screen.findByText('直近7日に応募があった案件 4件（報告メールの記録が見つからない 1件・応募と同じ日の記録で前後が分からない 1件・まだ確かめられない 1件）')).toBeTruthy();
+  expect(await screen.findByText('直近7日に応募があった案件 6件（報告の記録がない応募がある 2件（応募 4件）、担当のメールが残っておらず確かめられない 1件、同じ日の記録で前後が分からない 1件）')).toBeTruthy();
   unmount();
-  respond({ ...demoApplicantReports, mail_until: null, rows: demoApplicantReports.rows.map(r => ({ ...r, report: 'unavailable' })) });
+  respond({ ...demoApplicantReports, mail_status: 'failed', rows: demoApplicantReports.rows.map(r => ({ ...r, report: 'unavailable' })) });
   const second = render(testerLine);
-  expect(await screen.findByText('直近7日に応募があった案件 4件（メールの記録を見られない 4件）')).toBeTruthy();
+  expect(await screen.findByText('直近7日に応募があった案件 6件（メールの記録を見られない 6件）')).toBeTruthy();
   second.unmount();
   respond({ ...demoApplicantReports, status: 'failed', rows: [] });
   render(testerLine);

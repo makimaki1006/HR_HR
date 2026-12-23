@@ -5,11 +5,11 @@ export type ApplicantReportList = { status: 'ready' | 'preparing' | 'failed', da
 /**
  * 応募を集計した時刻。
  */
-facts_built_at: string | null, 
+facts_built_at: string | null, mail_status: 'ready' | 'loading' | 'failed', 
 /**
- * メールの記録がある最後の日。この日の途中までしか無いことがある。読めていなければ null。
+ * メールを最後に読んだ時刻と、読んだ範囲の最初の日。
  */
-mail_until: string | null, 
+mail_read_at: string | null, mail_from: string | null, 
 /**
  * 終わった契約だけに付いていて、一覧に出していない直近の応募の数。
  */

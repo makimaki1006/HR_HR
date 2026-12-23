@@ -7,15 +7,34 @@ export type ApplicantReportRow = { deal_id: string, deal_name: string | null, co
  */
 applications: number, latest_application: string, 
 /**
- * 応募の日と、メールの記録の時点（`mail_until`）を比べた結果。`report_state` を参照。
+ * 報告の記録が無い応募の数。報告が要るかを担当が決める応募（`screened`）は入れない。
  */
-report: 'after' | 'same_day' | 'unknown' | 'not_yet' | 'unavailable', 
+unreported: number, 
 /**
- * メールの記録で確かめられる最後の応募の日（`mail_until` より前）。無ければ null。
+ * 記録が無い応募のうち、最も古い応募の日。
  */
-checked_application: string | null, 
+unreported_since: string | null, 
 /**
- * 見つかった最後の記録（最後の応募より前のものも含む）。
+ * その応募の日から今日までの日数。
+ */
+unreported_days: number | null, 
+/**
+ * 記録が無く、ペルソナ外・対象外・連絡不能のステージにある応募の数。
+ */
+screened: number, 
+/**
+ * メールの記録は無いが、選考が進んでいるので伝わっているとみなした応募の数。
+ */
+by_stage: number, 
+/**
+ * unreported = 記録が無い応募がある / no_log = 担当のメールが HubSpot に 1 通も無く、確かめられない
+ * / same_day = 同じ日に知らせがあるが、応募が HubSpot に入るより前
+ * / screened = 残りは報告が要るかを担当が決める応募だけ / done = 全部に記録がある
+ * / unavailable = メールを読めていない
+ */
+report: 'unreported' | 'no_log' | 'same_day' | 'screened' | 'done' | 'unavailable', 
+/**
+ * 応募の知らせのうち最後のもの（`mail_from` 以降。最後の応募より前のものも含む）。
  */
 last_mail: ApplicantReportMail | null, 
 /**

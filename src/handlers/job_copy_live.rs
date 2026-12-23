@@ -54,6 +54,7 @@ mod listings;
 mod manual_edit;
 mod owner_todo;
 pub mod phone_hearing;
+mod report_mails;
 mod report_slides;
 mod rikurozi;
 mod rikurozi_listing;
@@ -239,6 +240,8 @@ pub struct JobReadService {
     apply_reasons: Arc<apply_reasons::Cache>,
     selection_options: Arc<apply_reasons::OptionsCache>,
     owner_todo: Arc<owner_todo::Cache>,
+    /// 応募の報告に当たる送信メール（全員で共有）。
+    report_mails: Arc<report_mails::Cache>,
     /// Every HubSpot read goes through this client (the process-wide gateway: rate limit,
     /// priority, bounded waiting, global 429 pause, coalescing of identical reads).
     hs: crate::hubspot::HubSpotClient,
@@ -333,6 +336,7 @@ impl JobReadService {
             apply_reasons: Arc::default(),
             selection_options: Arc::default(),
             owner_todo: Arc::default(),
+            report_mails: Arc::default(),
             labels: Arc::default(),
             publication: Arc::default(),
             listing_index: Arc::default(),
