@@ -175,6 +175,8 @@ pub struct CallLog {
     pub path: Option<String>,
     pub callee_number: Option<String>,
     pub callee_did_number: Option<String>,
+    /// 通話の長さ (ミリ秒。Zoom の `duration` 秒 × 1000)。営業KPI の「5分超」を数える (数でなければ None)
+    pub duration_ms: Option<i64>,
 }
 
 /// 検証済みの 1 ページから必要な欄だけを追加する。非オブジェクトの行は全欄 None。
@@ -193,6 +195,10 @@ fn append_call_log_page(page: &Value, logs: &mut Vec<CallLog>) -> Option<String>
                 path: text("path"),
                 callee_number: text("callee_number"),
                 callee_did_number: text("callee_did_number"),
+                duration_ms: row
+                    .get("duration")
+                    .and_then(Value::as_f64)
+                    .map(|d| (d * 1000.0).round() as i64),
             }
         }));
     }
@@ -597,6 +603,43 @@ impl ZoomClient {
             }
         }
         Ok(pages)
+    }
+
+    /// 有効な Zoom ユーザーの `user_id -> (メール (小文字), 部署)`。営業KPI の架電日次が使う
+    pub async fn active_users_with_dept(
+        &self,
+    ) -> Result<HashMap<String, (String, String)>, ZoomError> {
+        let mut out = HashMap::new();
+        let mut token: Option<String> = None;
+        for _ in 0..MAX_USER_PAGES {
+            let mut q = vec![("page_size", "300"), ("status", "active")];
+            if let Some(t) = token.as_deref() {
+                q.push(("next_page_token", t));
+            }
+            let url = reqwest::Url::parse_with_params("https://api.zoom.us/v2/users", &q)
+                .map_err(|_| ZoomError::Transient("url".into()))?;
+            let v = self.get_json(url.as_str()).await?;
+            if let Some(a) = v.get("users").and_then(Value::as_array) {
+                for u in a {
+                    if let Some(id) = u.get("id").and_then(Value::as_str) {
+                        let text = |k: &str| u.get(k).and_then(Value::as_str).unwrap_or("");
+                        out.insert(
+                            id.to_string(),
+                            (text("email").to_lowercase(), text("dept").to_string()),
+                        );
+                    }
+                }
+            }
+            match v
+                .get("next_page_token")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                Some(t) => token = Some(t.to_string()),
+                None => break,
+            }
+        }
+        Ok(out)
     }
 
     /// 有効な Zoom ユーザーの `user_id -> メール (小文字)`
@@ -1058,6 +1101,7 @@ mod tests {
                 path: Some("path".into()),
                 callee_number: Some("callee_number".into()),
                 callee_did_number: Some("callee_did_number".into()),
+                duration_ms: None,
             }]
         );
 
