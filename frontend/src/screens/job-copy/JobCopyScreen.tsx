@@ -66,7 +66,6 @@ import { ConsultantReview } from './ConsultantReview';
 import { ReceivedTextSaver } from './ReceivedTextSaver';
 import { HubSpotReadPanel } from './HubSpotReadPanel';
 import { RikuroziDraftPanel } from './RikuroziDraftPanel';
-import { useConsultingTester } from '../../shell/consultingTester';
 import { TransferDraftPanel } from './TransferDraftPanel';
 import { HubSpotListingsPanel } from './HubSpotListingsPanel';
 import { loadCompany, loadVersions, peekCompany, prefetchNeighbors } from './listingDetailCache';
