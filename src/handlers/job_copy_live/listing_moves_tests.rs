@@ -595,11 +595,13 @@ fn a_continued_contract_is_followed_by_the_next_one_of_the_same_company() {
         deal("1", "21596025", CONTINUED_STAGE),
         // 解約済（充足）は HubSpot では未完了だが、終わり。
         deal("2", "21596025", "90598807"),
-        deal("9", "21596025", "1049738304"),
-        deal("10", "21596025", "1049738304"),
+        deal("9", "21596025", "164378752"),
+        deal("10", "21596025", "164378752"),
         // 次の案件が解約済なら、継続済も終わり。
         deal("3", "21596025", CONTINUED_STAGE),
         deal("4", "21596025", "90598807"),
+        // オプションは次の案件に選ばない。
+        deal("11", "21596025", "1281526627"),
         // 解約済が前の案件だけなら、継続済はまだ契約中とみなす。
         deal("7", "21596025", "90598807"),
         deal("8", "21596025", CONTINUED_STAGE),
@@ -616,8 +618,14 @@ fn a_continued_contract_is_followed_by_the_next_one_of_the_same_company() {
         ("4", "y"),
         ("7", "z"),
         ("8", "z"),
+        ("11", "y"),
     ] {
         map.deal_company.insert(id.into(), company.into());
+    }
+    // 二重に登録された同じ名前の会社（y の次の契約が y2 に付いている）。
+    map.deal_company.insert("4".into(), "y2".into());
+    for id in ["y", "y2"] {
+        map.names.insert(id.into(), Some("合成 運輸".into()));
     }
     assert_eq!(
         successors(&deals, Some(&map)),

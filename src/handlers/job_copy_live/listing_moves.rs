@@ -45,6 +45,8 @@ const OVER_STAGES: [&str; 5] = [
 ];
 /// 「継続済」。終わりかどうかは、同じ会社の次の案件で決める（`successors`）。次の案件が無ければ、まだ契約中とみなす。
 const CONTINUED_STAGE: &str = "66848546";
+/// オプションの案件（「オプション（求人追加・一次対応）」「満了済オプション」）。契約そのものではないので、次の案件には選ばない。
+const OPTION_STAGES: [&str; 2] = ["1049738304", "1281526627"];
 const LIVE: &str = "掲載中";
 
 /// 終わったことをどこまで確かめたか。
@@ -281,16 +283,30 @@ fn contract_over(deal: &Deal) -> bool {
 /// 終わった契約とみなす「継続済」の案件 → 同じ会社の、いま契約中の案件（いくつもあれば一番新しいもの）。
 /// 契約中の案件が無く、会社の一番新しい案件が解約済なら、次の契約も終わっているので None。
 /// 一番新しい案件が「継続済」の会社の分は載せない（まだ契約中とみなす）。
+/// HubSpot には同じ会社が二重に登録されていて、前後の契約が別々に付いていることがあるため、会社は名前でまとめる。
 fn successors<'a>(
     deals: &'a [Deal],
     companies: Option<&home::CompanyMap>,
 ) -> BTreeMap<&'a str, Option<&'a str>> {
-    let company_of = |deal: &Deal| companies.and_then(|m| m.deal_company.get(&deal.id));
+    let company_of = |deal: &Deal| {
+        let map = companies?;
+        let id = map.deal_company.get(&deal.id)?;
+        let name = map.names.get(id).cloned().flatten();
+        Some(name.map_or_else(|| id.clone(), |n| normalize(&n)))
+    };
     let continued = |deal: &Deal| deal.stage.as_deref() == Some(CONTINUED_STAGE);
     // 作成日の順。後から入れ直して番号だけ新しい案件がある。同じ日なら番号の順。
     let order = |deal: &Deal| (deal.created_at.clone(), deal.id.parse::<u64>().unwrap_or(0));
-    let mut by_company: BTreeMap<&String, Vec<&Deal>> = BTreeMap::new();
-    for deal in deals.iter().filter(|d| is_delivery(d.pipeline.as_deref())) {
+    let mut by_company: BTreeMap<String, Vec<&Deal>> = BTreeMap::new();
+    for deal in deals
+        .iter()
+        .filter(|d| is_delivery(d.pipeline.as_deref()))
+        .filter(|d| {
+            d.stage
+                .as_deref()
+                .is_none_or(|s| !OPTION_STAGES.contains(&s))
+        })
+    {
         if let Some(company) = company_of(deal) {
             by_company.entry(company).or_default().push(deal);
         }
