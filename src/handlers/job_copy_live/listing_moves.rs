@@ -806,6 +806,8 @@ async fn read_pages(
         .collect();
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        // 名乗らない要求は、このサイトでは 403 になる。
+        .user_agent("listing-check/1.0")
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(|_| "HTTP の準備に失敗")?;
