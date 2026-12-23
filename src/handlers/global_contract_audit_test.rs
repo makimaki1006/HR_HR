@@ -170,6 +170,7 @@ fn make_test_state(hw_db: LocalDb) -> Arc<AppState> {
         password_login_emails: Vec::new(),
         hellowork_db_path: String::new(),
         hellowork_db_enabled: false,
+        consulting_testers: Default::default(),
         indeed_db_path: "data/indeed_insights.db".to_string(),
         cache_ttl_secs: 60,
         cache_max_entries: 10,

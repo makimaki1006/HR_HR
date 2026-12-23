@@ -69,6 +69,8 @@ pub struct NavGroup {
 pub struct NavResponse {
     pub user_email: String,
     pub is_admin: bool,
+    /// コンサル側の自動化を見せてよいテスターか (`auth::consulting_testers`)。
+    pub consulting_tester: bool,
     /// ヘッダー右側: ガイド (?) / 管理 (admin のみ) / 設定 / ログアウト。
     pub header_links: Vec<NavItem>,
     /// 旧ナビの表示順。hidden の項目も含む (React は hidden=false だけ描く)。
@@ -656,6 +658,7 @@ pub fn build_nav_response(
     NavResponse {
         user_email,
         is_admin,
+        consulting_tester: false,
         header_links: header_links(is_admin),
         items: nav_items(NAV_DEFS, features),
         groups: nav_groups(),
@@ -782,7 +785,11 @@ pub async fn api_nav(State(state): State<Arc<AppState>>, session: Session) -> Js
         .unwrap_or_else(|| "unknown".to_string());
     let admin = is_admin(&state.config, &user_email);
     let features = features_for_session(&session, &state).await;
-    Json(build_nav_response(user_email, admin, &features))
+    let mut nav = build_nav_response(user_email, admin, &features);
+    nav.consulting_tester = crate::auth::consulting_testers::require(&session, &state)
+        .await
+        .is_ok();
+    Json(nav)
 }
 
 /// `/api/nav` のルータ。`protected_routes` に merge する。
@@ -1025,7 +1032,14 @@ mod tests {
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(
             keys,
-            ["user_email", "is_admin", "header_links", "items", "groups"]
+            [
+                "user_email",
+                "is_admin",
+                "consulting_tester",
+                "header_links",
+                "items",
+                "groups"
+            ]
         );
         let item_keys: Vec<&str> = v["items"][0]
             .as_object()
