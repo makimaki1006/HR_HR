@@ -319,3 +319,37 @@ test('保存した前の集計と日時をすぐ表示し、新しい集計の�
   await expect(list).toContainText('該当する求人はありません。');
   await expect(page.getByText(/時点の集計です。新しい集計を作っています/)).toHaveCount(0);
 });
+
+// 掲載の動きはテスターだけに出す。0 件の案件には、数えている媒体とほかの媒体の掲載を添える。
+test('掲載の動きはテスターにだけ出て、止まっている媒体と数えている媒体が分かる', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1500 });
+  let tester = false;
+  await page.route('**/api/nav', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ json: { ...await response.json(), consulting_tester: tester } });
+  });
+  const none = { last_seen: null, live: null, unseen: 0, accounts: null, stopped: 0, stopped_last_seen: null };
+  const deal = (id: string) => ({ id, name: `合成案件${id}`, company: `合成事業所${id}` });
+  const moves = {
+    published: [], ended: [{ id: '1', title: '合成求人', media: 'airwork', deals: [deal('10')], at: '2026-10-14T00:00:00Z', end_state: 'unknown', first_seen: false, steps: [{ at: '2026-09-01T00:00:00Z', label: '掲載中' }, { at: '2026-10-14T00:00:00Z', label: '掲載終了' }] }], returned: [],
+    zero_deals: [{ deal: deal('10'), at: '2026-10-14T00:00:00Z', end_state: 'unknown', ended: 1, elsewhere: ['bruru'] }, { deal: deal('20'), at: '2026-10-12T00:00:00Z', end_state: 'confirmed', ended: 2, elsewhere: [] }],
+    zero_unknown: true, confirm_hours: 48, unseen_days: 7,
+    sources: [{ ...none, media: 'hrh', state: 'ok', last_seen: '2026-10-15', live: 12, unseen: 2 }, { ...none, media: 'airwork', state: 'partial', last_seen: '2026-10-15', live: 6, accounts: 4, stopped: 1, stopped_last_seen: '2026-10-09' }, { ...none, media: 'jobgear', state: 'unread' }, { ...none, media: 'bruru', state: 'not_tracked', last_seen: '2026-10-15', stopped: 2 }],
+  };
+  await page.route('**/api/job-copy/recent-changes*', route => route.fulfill({ json: { status: 'ready', refresh_failed: false, report: { count: 0, listings: [] }, moves } }));
+  await page.route('**/api/job-copy/home*', route => route.fulfill({ json: demoHome }));
+  await login(page);
+  await page.goto('/app/job-copy');
+  await expect(page.getByRole('button', { name: '直近7日に変更 0件', exact: true })).toBeVisible();
+  await expect(page.getByText('掲載の動き（直近7日）')).toHaveCount(0);
+  tester = true;
+  await page.reload();
+  const chips = page.getByRole('group', { name: '掲載の動き（直近7日）' }).locator('.jc-chip');
+  await expect(chips).toHaveText(['新しく掲載 分からない', '掲載が終わった 1件', '掲載中に戻った 分からない', '数えている媒体で掲載中が0件になった案件 2件']);
+  await expect(page.getByRole('list', { name: '媒体ごとの最後に見た日' }).getByRole('listitem').nth(1)).toContainText('4アカウントのうち1アカウントは分からない');
+  await chips.last().click();
+  const list = page.getByRole('region', { name: '数えている媒体で掲載中が0件になった案件の一覧' });
+  await expect(list).toContainText('HRハッカー・AirWork・リクロジの掲載中の求人が');
+  await expect(list.locator('tbody tr td:last-child')).toHaveText(['ブルルに同じ会社名の掲載あり', '分からない']);
+  if (process.env.LISTING_MOVES_SCREENSHOT) await page.locator('.jh-panel', { has: page.locator('#jh-look') }).screenshot({ path: process.env.LISTING_MOVES_SCREENSHOT });
+});

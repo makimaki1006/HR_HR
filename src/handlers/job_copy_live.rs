@@ -28,6 +28,7 @@ use std::{
 use tower_sessions::Session;
 mod applicant_extensions;
 pub mod applicant_reasons;
+mod applicant_report;
 pub mod bruru_patrol;
 pub mod competitor_record;
 mod consultant_flags;
@@ -2316,6 +2317,10 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         .route("/api/job-copy/consultant-risk", get(consultant_risk::read))
         .route("/api/job-copy/consultant-good", get(consultant_good::read))
         .route("/api/job-copy/unlinked-mtg", get(unlinked_mtg::read))
+        .route(
+            "/api/job-copy/applicant-reports",
+            get(applicant_report::read),
+        )
         .route(
             "/api/job-copy/consultant-scope",
             get(consultant_risk::scope),
