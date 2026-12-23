@@ -133,8 +133,20 @@ pub fn claim_audit_schema() -> Value {
 /// (12-23 再レビュー 1-1)。割合での一致や、記載の状態を述べる文を比べずに通す決まりは持たない。
 /// 止まった文は、呼び出し側が本文から外して取材で確認することへ回す。
 pub fn accept_claims_found_in_source(audit_result: &mut Value, verified_source: &str) -> usize {
-    let items: std::collections::HashSet<String> = source_items(verified_source)
+    // 条件の付かない行は、文・「／」の区切りのどれと同じでもよい。条件の付く行
+    // (次の行の「※」「（」「ただし」・「／」の後ろの条件・見出しの条件) は、条件まで含めた全体と
+    // 同じときだけ通す (12-23 3 回目 2-1)。
+    let items: std::collections::HashSet<String> = source_units(verified_source)
         .into_iter()
+        .flat_map(|unit| {
+            if unit.conditional {
+                vec![unit.whole]
+            } else {
+                let mut all = unit.parts;
+                all.push(unit.whole);
+                all
+            }
+        })
         .map(|item| normalized_statement(&item))
         .filter(|item| !item.is_empty())
         .collect();
@@ -162,14 +174,132 @@ pub fn accept_claims_found_in_source(audit_result: &mut Value, verified_source: 
     fixed
 }
 
-/// 資料の 1 項目・1 文の単位。行・文 (。！？)・「／」で区切る。
-/// 「、」では区切らない (「試用期間中（3ヶ月）、月給20万円」の条件を落とさないため)。
-fn source_items(source: &str) -> Vec<String> {
-    source
-        .split(['\n', '。', '！', '？', '!', '?', '／'])
-        .map(|item| item.trim().to_string())
-        .filter(|item| !item.is_empty())
-        .collect()
+/// 条件を表す語 (「／」の後ろ・見出しにあれば、その行は条件付き)。
+pub(crate) const CONDITION_WORDS_FOR_ITEMS: &[&str] = &[
+    "業績",
+    "上限",
+    "期間",
+    "場合",
+    "のみ",
+    "一部",
+    "だけ",
+    "限る",
+    "限り",
+    "除",
+    "規定",
+    "以内",
+    "まで",
+    "条件",
+    "対象",
+    "繁忙",
+    "試用",
+    "原則",
+    "目安",
+    "予定",
+    "実績",
+    "指定",
+    "自己負担",
+    "ただし",
+    "但し",
+];
+
+/// 次の行・同じ行の続きの文がこれで始まれば、前の行の条件 (注記) とみなす。
+const CONDITION_MARKERS: &[&str] = &["※", "＊", "*", "（", "(", "ただし", "但し", "注）", "注:"];
+
+/// 元の求人の 1 行 (と、その行に付く条件の行)。
+#[derive(Debug, Clone)]
+pub(crate) struct SourceUnit {
+    /// 見出しの条件・行・続く注記の行をつないだ全体
+    pub whole: String,
+    /// 行の中の文・「／」の区切り (条件の付かない行だけで使う)
+    pub parts: Vec<String>,
+    pub conditional: bool,
+}
+
+fn starts_with_marker(line: &str) -> bool {
+    let line = line.trim();
+    CONDITION_MARKERS.iter().any(|m| line.starts_with(m))
+}
+
+fn has_condition_word(text: &str) -> bool {
+    CONDITION_WORDS_FOR_ITEMS.iter().any(|w| text.contains(w))
+}
+
+/// 見出しの行か (「■…」「【…】」「≪…≫」など、短い行)。
+fn is_heading(line: &str) -> bool {
+    let line = line.trim();
+    line.chars().count() <= 24
+        && ["■", "◆", "●", "【", "≪", "＜", "<", "［", "["]
+            .iter()
+            .any(|m| line.starts_with(m))
+}
+
+/// 元の求人を行ごとの単位に分ける。注記の行 (「※」「（」「ただし」で始まる行) は前の行に付け、
+/// 条件の語を含む見出しの下の行は、見出しの条件ごと 1 つの単位にする (12-23 3 回目 2-1・2-2)。
+pub(crate) fn source_units(source: &str) -> Vec<SourceUnit> {
+    let lines: Vec<&str> = source.lines().map(str::trim).collect();
+    let mut units = Vec::new();
+    let mut heading: Option<String> = None;
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.is_empty() {
+            heading = None;
+            i += 1;
+            continue;
+        }
+        if is_heading(line) {
+            heading = has_condition_word(line).then(|| line.to_string());
+            // 見出しも 1 つの単位として残す (見出しの言い方の文と比べるため)
+            units.push(SourceUnit {
+                whole: line.to_string(),
+                parts: Vec::new(),
+                conditional: false,
+            });
+            i += 1;
+            continue;
+        }
+        let mut whole = line.to_string();
+        let mut j = i + 1;
+        let mut conditional = false;
+        while j < lines.len() && !lines[j].is_empty() && starts_with_marker(lines[j]) {
+            whole.push('\n');
+            whole.push_str(lines[j]);
+            conditional = true;
+            j += 1;
+        }
+        // 同じ行の続きの文が注記で始まる (「定期昇給年1回／4月。（業績による）」)
+        let sentences: Vec<&str> = line
+            .split(['。', '！', '？', '!', '?'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if sentences.iter().skip(1).any(|s| starts_with_marker(s)) {
+            conditional = true;
+        }
+        // 「／」の後ろに条件の語がある (「交通費支給／上限月2万円」)
+        let segments: Vec<&str> = line.split('／').map(str::trim).collect();
+        if segments.len() > 1 && segments.iter().skip(1).any(|s| has_condition_word(s)) {
+            conditional = true;
+        }
+        if let Some(h) = &heading {
+            whole = format!("{h}\n{whole}");
+            conditional = true;
+        }
+        let parts: Vec<String> = sentences
+            .iter()
+            .flat_map(|s| s.split('／'))
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        units.push(SourceUnit {
+            whole,
+            parts,
+            conditional,
+        });
+        i = j;
+    }
+    units
 }
 
 /// 空白・記号を落とし、全角半角をそろえ、文末の「です」「ます」を外した文。
@@ -253,6 +383,56 @@ pub fn flagged_claim_texts(audit_result: &Value) -> Vec<String> {
         .map(|claim| str_field(claim, "claim_text").trim().to_string())
         .filter(|text| !text.is_empty())
         .collect()
+}
+
+/// 点検役が出典なしとした主張のうち、数字も条件の語も含まないもの (比べる主張は除く) を、止めない扱いに
+/// 変えて返す (12-23 3 回目 4 章: 正しい言い換えまで本文から消えて薄くなる)。返した文は本文に残し、
+/// 取材の欄に「確かめて残す」として出す。
+pub fn keep_soft_claims(audit_result: &mut Value) -> Vec<String> {
+    let Some(claims) = audit_result.get_mut("claims").and_then(Value::as_array_mut) else {
+        return Vec::new();
+    };
+    let mut kept = Vec::new();
+    for claim in claims {
+        let unsupported = str_field(claim, "support").trim() == SUPPORT_UNSUPPORTED;
+        let comparison = str_field(claim, "claim_type").trim() == CLAIM_TYPE_COMPARISON;
+        let text = str_field(claim, "claim_text").trim().to_string();
+        if unsupported && !comparison && !text.is_empty() && !is_fixed_condition_claim(&text) {
+            claim["support"] = Value::String("kept_for_check".into());
+            kept.push(text);
+        }
+    }
+    kept
+}
+
+/// 「確かめて残す」文を取材の欄と `kept_claims` に足す (同じ文は重ねない)。
+pub fn record_kept_claims(value: &mut Value, texts: &[String]) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    let list = obj
+        .entry("kept_claims")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(list) = list.as_array_mut() {
+        for text in texts {
+            if !list.iter().any(|v| v.as_str() == Some(text.as_str())) {
+                list.push(Value::String(text.clone()));
+            }
+        }
+    }
+    let items = obj
+        .entry("interview_items")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(list) = items.as_array_mut() {
+        for text in texts {
+            let line = format!(
+                "確かめて残す: 「{text}」は元の求人と言い方が違います。本文に残しているので、内容が合っているか顧客に確かめてください。"
+            );
+            if !list.iter().any(|v| v.as_str() == Some(line.as_str())) {
+                list.push(Value::String(line));
+            }
+        }
+    }
 }
 
 /// 本文から外した主張を、取材で確認すること (interview_items) と `removed_claims` に残す
@@ -473,6 +653,52 @@ mod tests {
             "comparison",
             "月給25万円"
         ));
+    }
+
+    /// 12-23 3 回目 2-1 の 6 組 (例は作り物)。別の行・「／」の後ろ・見出しの条件を落とした文は通さない。
+    #[test]
+    fn soft_claims_are_kept_and_conditions_still_stop() {
+        let mut audit = json!({"claims": [
+            {"claim_text": "先輩が丁寧に教えます", "claim_type": "fact", "support": "unsupported", "source_quote": ""},
+            {"claim_text": "月給30万円", "claim_type": "fact", "support": "unsupported", "source_quote": ""},
+            {"claim_text": "残業はありません", "claim_type": "fact", "support": "unsupported", "source_quote": ""},
+            {"claim_text": "地域で一番の職場", "claim_type": "比較", "support": "unsupported", "source_quote": ""}
+        ]});
+        let kept = keep_soft_claims(&mut audit);
+        assert_eq!(kept, vec!["先輩が丁寧に教えます".to_string()]);
+        assert_eq!(flagged_claim_texts(&audit).len(), 3);
+        let mut result = json!({});
+        record_kept_claims(&mut result, &kept);
+        assert!(result["interview_items"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("確かめて残す"));
+    }
+
+    #[test]
+    fn third_review_conditions_on_other_lines_are_kept() {
+        let pairs = [
+            ("月給20万円", "■試用期間中（3ヶ月）\n月給20万円"),
+            ("交通費支給", "交通費支給／上限月2万円"),
+            ("定期昇給年1回", "定期昇給年1回／4月。（業績による）"),
+            ("賞与年2回", "賞与年2回\n※業績により支給しない場合あり"),
+            ("残業なし", "【繁忙期を除き】\n残業なし"),
+            ("土日休み", "土日休み\n（ただし月1回土曜出勤あり）"),
+        ];
+        for (claim, source) in pairs {
+            assert!(
+                !accepted(claim, "fact", source),
+                "通ってしまった: {claim} / {source}"
+            );
+        }
+        // 条件まで含めて同じなら通す。条件の付かない「／」の区切りは今までどおり通す
+        assert!(accepted(
+            "賞与年2回、業績により支給しない場合あり",
+            "fact",
+            "賞与年2回\n※業績により支給しない場合あり"
+        ));
+        assert!(accepted("賞与年2回", "fact", "賞与年2回／7・12月"));
+        assert!(accepted("月給20万円", "fact", "■待遇\n月給20万円"));
     }
 
     /// 元の 1 項目・1 文と、空白・記号・全角半角・文末の「です」「ます」だけが違う文は通す。

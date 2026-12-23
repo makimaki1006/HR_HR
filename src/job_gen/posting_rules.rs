@@ -57,7 +57,9 @@ pub fn fill_terms_from_facts(terms: &mut [RequiredTerm], facts: &[(&str, &str)])
 pub fn has_age_number(line: &str) -> bool {
     use unicode_normalization::UnicodeNormalization;
     let norm: String = line.nfkc().collect();
-    Regex::new(r"\d+\s*歳")
+    // 「35歳」「35才」「三十五歳」「40代」「20代が活躍中」「十代」(12-23 3 回目 2-4)。
+    // 「〜代目」は年齢でないので外す。
+    Regex::new(r"(?:\d+|[一二三四五六七八九十百]+)\s*(?:歳|才)|(?:\d+|[二三四五六七八九]?十)\s*代(?:[^目]|$)")
         .map(|re| re.is_match(&norm))
         .unwrap_or(false)
 }
@@ -67,7 +69,8 @@ const AGE_WITHHELD_REASON: &str = "年齢の条件は、例外事由に当たる
 
 /// 応募資格・待遇の値から年齢の数字を含む行を外し、元の文と理由を note に足す (12-23 再レビュー 1-4)。
 fn withhold_age_lines(term: &mut RequiredTerm) {
-    if !matches!(term.label, "応募資格" | "待遇") {
+    // 定年は記載が要る事項なので外さない。それ以外の欄は募集要項に写す前に見る (12-23 3 回目 2-4)
+    if term.label == "定年" {
         return;
     }
     let Some(value) = term.value.take() else {
@@ -104,14 +107,11 @@ fn withhold_age_lines(term: &mut RequiredTerm) {
 }
 
 /// 照合済みの事実のうち、募集要項に写さない行と、掲載前に確かめることに出す文
-/// (年齢の数字を含む行。12-23 再レビュー 1-4)。対象は手当・必須資格の欄だけ。
+/// (年齢の数字を含む行。12-23 再レビュー 1-4。3 回目 2-4 からすべての欄)。
 pub fn withheld_fact_lines(job_facts: &[Value]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for fact in job_facts {
         let dimension = fact.get("dimension").and_then(Value::as_str).unwrap_or("");
-        if !matches!(dimension, "手当" | "必須資格") {
-            continue;
-        }
         let value = fact.get("value").and_then(Value::as_str).unwrap_or("");
         for line in value.lines().filter(|line| has_age_number(line)) {
             out.push((
@@ -163,11 +163,19 @@ pub fn withhold_reviewed_lines(
         .map(|q| compact_for_match(q))
         .filter(|q| q.chars().count() >= 4)
         .collect();
-    let flagged = |line: &str| {
-        let line = compact_for_match(line);
-        quotes.iter().any(|q| line.contains(q.as_str()))
+    // レビューの指摘によらず、他社名・ブランド名・人柄の行は人が確かめる (12-23 3 回目 2-3。
+    // レビューが指摘しなかった・失敗したときも同じ)。
+    let flagged_reason = |line: &str| -> Option<&'static str> {
+        if let Some(reason) = fixed_withhold_reason(line) {
+            return Some(reason);
+        }
+        let compact = compact_for_match(line);
+        quotes
+            .iter()
+            .any(|q| compact.contains(q.as_str()))
+            .then_some("レビュー基準の確認で指摘されたため、募集要項に写していません。載せ方を顧客と決めてください。")
     };
-    let reason = "レビュー基準の確認で指摘されたため、募集要項に写していません。載せ方を顧客と決めてください。";
+    let flagged = |line: &str| flagged_reason(line).is_some();
     for term in terms
         .iter_mut()
         .filter(|t| matches!(t.label, "応募資格" | "待遇"))
@@ -177,11 +185,18 @@ pub fn withhold_reviewed_lines(
         };
         let (kept, withheld): (Vec<&str>, Vec<&str>) = value.lines().partition(|l| !flagged(l));
         if !withheld.is_empty() {
-            let quoted: Vec<String> = withheld
+            let notes: Vec<String> = withheld
                 .iter()
-                .map(|l| format!("「{}」", l.trim().trim_start_matches('・')))
+                .map(|l| {
+                    format!(
+                        "{}のうち「{}」は、{}",
+                        term.label,
+                        l.trim().trim_start_matches('・'),
+                        flagged_reason(l).unwrap_or("")
+                    )
+                })
                 .collect();
-            let note = format!("{}のうち {} は、{reason}", term.label, quoted.join(" "));
+            let note = notes.join("\n");
             term.note = Some(match term.note.take() {
                 Some(existing) => format!("{existing}\n{note}"),
                 None => note,
@@ -200,11 +215,35 @@ pub fn withhold_reviewed_lines(
         for line in value.lines().filter(|l| flagged(l)) {
             out.push((
                 line.trim().to_string(),
-                format!("{dimension}のうち「{}」は、{reason}", line.trim()),
+                format!(
+                    "{dimension}のうち「{}」は、{}",
+                    line.trim(),
+                    flagged_reason(line).unwrap_or("")
+                ),
             ));
         }
     }
     out
+}
+
+/// レビューの結果によらず募集要項に写さない行と、その理由 (12-23 3 回目 2-3)。
+/// - 「」『』で囲んだ名前や英字の名前を含む行 (他社のサービス名・ブランド名のことが多い)
+/// - 人柄・人物で選ぶと読める行 (「お人柄」「人物重視」など)
+pub fn fixed_withhold_reason(line: &str) -> Option<&'static str> {
+    const BRAND: &str = "他社のサービス名・ブランド名かもしれない名前を含むため、募集要項に写していません。使ってよい名前か顧客に確かめてください。";
+    const CHARACTER: &str = "人柄・人物で選ぶと読める書き方のため、募集要項に写していません。応募の条件として載せるか顧客と決めてください。";
+    if ["人柄", "人物重視", "人物本位", "人間性"]
+        .iter()
+        .any(|w| line.contains(w))
+    {
+        return Some(CHARACTER);
+    }
+    let quoted = Regex::new(r"[「『][^」』]{2,30}[」』]").expect("正規表現");
+    let latin = Regex::new(r"[A-Za-zＡ-Ｚａ-ｚ]{4,}").expect("正規表現");
+    if quoted.is_match(line) || latin.is_match(line) {
+        return Some(BRAND);
+    }
+    None
 }
 
 /// 本文 (キャッチ・職種名・仕事内容・節) に年齢の数字を書いていないか (12-23 再レビュー 1-4)。
@@ -223,6 +262,8 @@ pub fn age_in_public_text_issues(public_text: &str) -> Vec<String> {
 
 /// 欄の見出しだけの行 (「社会保険」「職場環境」など)。欄の中身を読むときの終わりの目印。
 const SECTION_HEADERS: &[&str] = &[
+    "応募資格",
+    "求めている人材",
     "社会保険",
     "職場環境",
     "選考プロセス",
@@ -421,10 +462,12 @@ pub fn extract_required_terms(source: &str) -> Vec<RequiredTerm> {
         1,
     );
     // 勤務先が入社後に決まる・ほかの事業所がある書き方も、就業場所の変更の範囲として拾う
-    // (12-23 再レビュー 1-3: 「ほかに工場あり・勤務工場は入社後決定」を「記載なし」としていた)。
+    // (12-23 再レビュー 1-3: 「ほかの事業所あり・勤務先は入社後に決める」を「記載なし」としていた)。
     let other_sites: Vec<String> = [
         r"((?:ほか|他)[、,]?[^\n。]{0,40}(?:工場|事業所|拠点|営業所|店舗|センター)[^\n。]{0,10}(?:あり|あります|有))",
         r"(勤務(?:工場|先|地|事業所|店舗|場所)は?[^\n。]{0,10}入社後[^\n。]{0,8}決定[^\n。]{0,10})",
+        // 「配属先は本人の希望と適性により決定します（県内3拠点）」(12-23 3 回目 2-4)
+        r"(配属(?:先|工場|部署|事業所)?は?[^\n。]{0,30}決定[^\n。]{0,20})",
     ]
     .iter()
     .filter_map(|re| first_capture(re, &text, 1))
@@ -445,13 +488,34 @@ pub fn extract_required_terms(source: &str) -> Vec<RequiredTerm> {
             )
         })
         .map(|line| line.trim().to_string());
-    // 変形労働時間制 (12-23 再レビュー 1-5)
+    // 変形労働時間制 (12-23 再レビュー 1-5)。元の求人に無いときは、固定時間制・シフト制と書いて
+    // あれば知らせず、無ければ「使っているか確かめる」と知らせる (12-23 3 回目 2-5)。
     let variable_hours = first_capture(
         r"((?:\d+\s*(?:ヶ月|か月|カ月|年|週間)単位の)?変形労働時間制[^\n。]{0,30})",
         &norm,
         1,
     )
     .map(|line| line.trim().to_string());
+    let variable_hours_note = (variable_hours.is_none()
+        && !["固定時間制", "シフト制"].iter().any(|w| norm.contains(w)))
+    .then(|| {
+        "変形労働時間制を使っているかは元の求人に書いていません。使っているか顧客に確かめてください (使っていれば、単位と内容を記載します)。"
+            .to_string()
+    });
+    // 勤務時間 (就業時間)。時刻の範囲の書いてある行を 3 行まで (12-23 3 回目 2-5: 抜けても知らせが無かった)
+    let working_hours = Regex::new(
+        r"(?m)^[^\n]*\d{1,2}\s*[:：時]\s*\d{0,2}\s*(?:分)?\s*[〜～~\-－ー]\s*(?:翌\s*)?\d{1,2}\s*[:：時][^\n]*$",
+    )
+    .ok()
+    .map(|re| {
+        re.find_iter(&norm)
+            .map(|m| m.as_str().trim().to_string())
+            .filter(|line| !line.contains("休憩") && line.chars().count() <= 80)
+            .take(3)
+            .collect::<Vec<_>>()
+    })
+    .filter(|lines| !lines.is_empty())
+    .map(|lines| lines.join("\n"));
     // 「■必須要件」「【 必須条件 】」のように見出しだけの行があれば、その下の行を読む (12-23 審査 3 回目)
     let qualifications =
         Regex::new(r"^[【■◼︎\s]*(?:応募資格|必須(?:条件|要件|資格|スキル))[\s】]*$")
@@ -594,6 +658,11 @@ pub fn extract_required_terms(source: &str) -> Vec<RequiredTerm> {
             note: None,
         },
         RequiredTerm {
+            label: "勤務時間",
+            value: working_hours,
+            note: None,
+        },
+        RequiredTerm {
             label: "休憩時間",
             value: break_time,
             note: None,
@@ -601,7 +670,7 @@ pub fn extract_required_terms(source: &str) -> Vec<RequiredTerm> {
         RequiredTerm {
             label: "変形労働時間制",
             value: variable_hours,
-            note: None,
+            note: variable_hours_note,
         },
     ];
     // 写した値から環境依存文字 (※・★ など) を取り除く (募集要項にそのまま出るため。12-23 手元)
@@ -722,10 +791,11 @@ pub fn required_terms_prompt_block(terms: &[RequiredTerm]) -> String {
 - 節の見出しはその段落の事実を言う (例:「会社負担で介護福祉士の資格を取れる」)。「〜を確認しながら検討できます」「〜について」のような中身の無い見出しを作らない。\n\
 - 文字数を増やすための言い換え・くり返しをしない。勤務時間・休日・研修などのサポートの詳しい説明は、仕事内容か節のどちらか 1 か所だけに書く。\n\
 - 元の求人に残業代 (時間外手当) の支給があり、本文に「固定残業代なし」と書くときは、同じ所に元の求人の書き方のまま (「残業代支給」など) 書く。「別途」「全額」などを足して言い換えない。元の求人に無いときは書かない (募集要項には元の書き方で出る)。\n\
-- 元の求人に勤務先が入社後に決まる・ほかの事業所があると書いてあるときは、勤務先を 1 か所と言い切らず、そのことを仕事内容に書く。\n\
+- 本文の勤務地は、勤務地の住所の 1 か所として書く。元の求人に勤務先が入社後に決まる・ほかの事業所があると書いてあっても、「入社後決定」「いずれかに配属」とは書かず、ほかの事業所も書かない (募集要項の変更の範囲に出し、勤務先の決め方は顧客に確かめる)。\n\
 - 「祝い金」の語は、元の求人にあっても (資格取得時の祝い金など) 本文・見出し・キャッチに書かない (媒体の禁止表現)。その制度は interview_items に「祝い金の制度を載せる言い方を顧客と決める」として回す。\n\
 - 年齢の数字 (応募の年齢の条件・年齢による昇給の条件・平均年齢など) は、元の求人にあっても本文・見出し・キャッチに書かない。人が確かめてから載せるので、画面が掲載前に確かめることに回す。\n\
-- キャッチコピー案は案ごとに別の訴求にする (案1 は給与、案2 は休日、案3 は仕事内容 のように)。同じ言葉 (土日休み など) を 2 つの案に入れない。1 つの案の中でも同じ言葉をくり返さない。\n",
+- キャッチコピー案は案ごとに別の訴求にする (案1 は給与、案2 は休日、案3 は仕事内容 のように)。同じ言葉 (土日休み など) を 2 つの案に入れない。1 つの案の中でも同じ言葉をくり返さない。\n\
+- キャッチコピーは、元の求人にある事実だけで、仕事の中身 (何を扱い、何をする仕事か) と働く人の得 (給与・休日・未経験から始められる・資格が取れるなど) が一緒に伝わる一文にする。例の形: 「未経験から〇〇の加工へ。月給〇万円以上」。条件だけを並べた形・項目名 (固定残業代・試用期間など)・「：」で値を並べる形にしない。元の求人に無い言葉 (高収入・安定など) を足さない。\n",
     );
     out
 }
@@ -915,42 +985,41 @@ pub fn location_issues(posting_text: &str, address: Option<&str>) -> Vec<String>
 }
 
 /// 本文に残った作成者向けの説明 (コピーして媒体に貼ると、そのまま載ってしまう)。【取材で確認…】の中は見ない。
-/// 勤務先が入社後に決まる・ほかの事業所があると元の求人に書いてあるとき、本文が 1 つの勤務先と
-/// 言い切っていないか (本文に変わりうることが書いてあるか) を見る (12-23 再レビュー 1-3)。
-pub fn workplace_scope_issues(public_text: &str, terms: &[RequiredTerm]) -> Vec<String> {
-    let Some(scope) = terms
-        .iter()
-        .find(|t| t.label == "転勤・配置転換の範囲")
-        .and_then(|t| t.value.as_deref())
-    else {
-        return Vec::new();
-    };
-    let several = ["入社後", "ほか", "他"].iter().any(|w| scope.contains(w))
-        && [
-            "工場",
-            "事業所",
-            "拠点",
-            "営業所",
-            "店舗",
-            "センター",
-            "勤務",
-        ]
-        .iter()
-        .any(|w| scope.contains(w));
-    if !several {
-        return Vec::new();
-    }
+/// 入社時の勤務先が決まっていないと読める元の求人の書き方 (「勤務工場は入社後決定」「配属先は…決定」
+/// 「いずれかに配属」)。あれば、掲載前に確かめる欄の先頭で止め、勤務先を 1 つに決められるか顧客に聞く
+/// (12-23 3 回目 5 章。暫定の決め)。
+pub fn workplace_undecided_phrase(source: &str) -> Option<String> {
+    use unicode_normalization::UnicodeNormalization;
+    let norm: String = source.nfkc().collect();
+    [
+        r"(勤務[^\n。]{0,4}(?:工場|先|地|事業所|店舗|場所)は?[^\n。]{0,10}入社後[^\n。]{0,8}決[^\n。]{0,10})",
+        r"(配属(?:先|工場|部署|事業所)?は?[^\n。]{0,30}決(?:定|め|ま)[^\n。]{0,20})",
+        r"([^\n。]{0,20}いずれか(?:の(?:工場|事業所|拠点|営業所|店舗|勤務地))?に?(?:配属|勤務|決定)[^\n。]{0,20})",
+    ]
+    .iter()
+    .find_map(|re| first_capture(re, &norm, 1))
+    .map(|line| line.trim().to_string())
+}
+
+/// 勤務先を決めてもらう知らせ (掲載前に確かめることの先頭に出す)。
+pub fn workplace_decision_notice(phrase: &str) -> String {
+    format!(
+        "【止めています】元の求人に「{phrase}」とあり、入社時の勤務先が決まっていません。1 つの求人に複数の勤務地は載せられないので、入社時の勤務先を 1 つに決められるか顧客に聞いてください。決められるときは工場 (事業所) ごとに求人を分け、勤務地はその住所だけにし、ほかの事業所は「就業場所の変更の範囲」に書きます (例: 変更の範囲: 会社の定める事業所 (〇〇工場・△△工場))。決められないときは、この媒体には 1 件として載せられません。"
+    )
+}
+
+/// 本文が勤務先を決まっていない書き方 (「入社後決定」「いずれかに配属」) で書いていないか
+/// (12-23 3 回目 5 章: 本文は勤務地を 1 か所として書き、ほかの事業所は変更の範囲に出す)。
+/// 「入社後」「他の」の語があるだけでは決まっていない書き方とみなさない。
+pub fn workplace_scope_issues(public_text: &str, _terms: &[RequiredTerm]) -> Vec<String> {
     let text = without_placeholders(public_text);
-    let stated = ["入社後", "ほかの", "他の", "ほかにも", "いずれか", "配属先"]
-        .iter()
-        .any(|w| text.contains(w));
-    if stated {
-        return Vec::new();
+    match workplace_undecided_phrase(&text) {
+        Some(phrase) => vec![format!(
+            "本文に勤務先が決まっていない書き方 (「{}」) があります。勤務地は勤務地の住所の 1 か所として書き、ほかの事業所は書かないでください (募集要項の変更の範囲に出ます)。",
+            phrase.chars().take(40).collect::<String>()
+        )],
+        None => Vec::new(),
     }
-    vec![format!(
-        "元の求人に「{}」とあります。勤務先を 1 か所と言い切らず、勤務先が入社後に決まること・ほかの勤務先があることを本文に書いてください。",
-        scope.replace('\n', " ／ ")
-    )]
 }
 
 pub fn writer_note_issues(text: &str) -> Vec<String> {
@@ -1000,7 +1069,14 @@ pub fn writer_note_issues(text: &str) -> Vec<String> {
 
 /// 作成したうえで掲載前に確かめてほしい箇所 (12-22 ユーザー決定: 残業・休日出勤は書いたうえで注意を出す)。
 /// 元の求人に無くても掲載前の確認に出さない項目 (無いのが普通のもの。時間外の賃金は下で別の文にする)。
-const OPTIONAL_TERMS: &[&str] = &["定年", "待遇", "休日の例外", "時間外の賃金"];
+const OPTIONAL_TERMS: &[&str] = &[
+    "定年",
+    "待遇",
+    "休日の例外",
+    "時間外の賃金",
+    // 固定時間制・シフト制と書いてあれば知らせない (知らせるときは note が付く)
+    "変形労働時間制",
+];
 
 pub fn confirm_notices(text: &str, terms: &[RequiredTerm]) -> Vec<String> {
     let mut out = Vec::new();
@@ -1249,6 +1325,13 @@ const COST_CONDITIONS: &[&str] = &[
     "以上",
     "年目",
     "勤続",
+    // 12-23 3 回目 2-2
+    "のみ",
+    "だけ",
+    "限る",
+    "限り",
+    "指定",
+    "除",
 ];
 
 /// 費用の負担を言う文が、元の求人で確かめられるか (12-23 再レビュー 1-2)。
@@ -1259,11 +1342,23 @@ const COST_CONDITIONS: &[&str] = &[
 /// - 元の項目の条件 (期間・上限・対象など) が案の文にもある
 /// - 元の項目が別の費用も言っていない (どの費用の負担か決まらないものは通さない)
 pub fn cost_sentence_supported(sentence: &str, source: &str) -> bool {
-    let source_items: Vec<&str> = source
-        .split(['\n', '。', '、', '，', '／'])
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
+    // 条件の付く行 (次の行の「※」など) は条件ごと 1 つの項目にする (12-23 3 回目 2-2)
+    let owned: Vec<String> = crate::job_gen::claim_audit::source_units(source)
+        .into_iter()
+        .flat_map(|unit| {
+            if unit.conditional {
+                vec![unit.whole]
+            } else {
+                unit.parts
+                    .iter()
+                    .flat_map(|p| p.split(['、', '，']))
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            }
+        })
         .collect();
+    let source_items: Vec<&str> = owned.iter().map(String::as_str).collect();
     let mut checked_any = false;
     for clause in sentence.split(['、', '，', ',']) {
         if !COST_WORDS
@@ -1427,6 +1522,17 @@ pub fn catch_overlap_issues(catches: &[String]) -> Vec<String> {
         })
         .map(str::trim)
         .filter(|t| t.chars().count() >= 3)
+        // 重なりを止めるのは条件の言葉 (給与・休日など) だけ。仕事の中身は各案に入れてよい
+        // (12-23: キャッチは仕事の中身と得を一緒に書く)
+        .filter(|t| {
+            t.chars()
+                .any(|c| c.is_ascii_digit() || ('０'..='９').contains(&c))
+                || [
+                    "休み", "休日", "月給", "時給", "年収", "賞与", "残業", "週休", "手当", "連休",
+                ]
+                .iter()
+                .any(|w| t.contains(w))
+        })
         .map(str::to_string)
         .collect()
     };
@@ -1531,6 +1637,27 @@ pub fn empty_heading_issues(headings: &[String]) -> Vec<String> {
             })
         })
         .collect()
+}
+
+/// 求人票案の指示に渡す、元の求人の強みの一覧 (12-23 3 回目 4 章: メンター制度・面談などが本文から
+/// 消えた)。年齢の行・他社名や人柄の行は渡さない。
+pub fn strengths_prompt_block(source: &str) -> String {
+    let strengths: Vec<String> = unused_source_strengths(source, "")
+        .into_iter()
+        .filter(|s| !has_age_number(s) && fixed_withhold_reason(s).is_none())
+        .take(20)
+        .collect();
+    if strengths.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n\n## 元の求人の強み (本文に入れる)\n次の強みは、仕事内容か節のどこかに必ず入れる。言い方は元の求人の文のまま使い、数字・条件を足したり削ったりしない。\n{}\n",
+        strengths
+            .iter()
+            .map(|s| format!("- {s}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    )
 }
 
 /// 元の求人の強み (待遇・福利厚生などの箇条) のうち、求人票案のどこにも出てこないもの (12-23 審査 2 回目:
@@ -1687,6 +1814,58 @@ fn dedupe_strengths(lines: Vec<String>) -> Vec<String> {
     out
 }
 
+/// キャッチコピーが条件の並びだけになっていないか (12-23 ユーザー: 「月給 30万円 以上。固定残業代：なし」
+/// では目を引かない)。項目名と値を「：」で並べた形・固定残業代などの項目名・条件だけの区切りは止める。
+pub fn catch_condition_list_issues(catches: &[String]) -> Vec<String> {
+    const LABELS: &[&str] = &["固定残業代", "試用期間", "雇用形態", "受動喫煙", "社会保険"];
+    let is_condition = |part: &str| {
+        // 「〇〇を」「〇〇へ」「〇〇の仕事」は仕事の中身を言っているので条件だけとみなさない
+        if ["を", "へ", "の仕事", "する"]
+            .iter()
+            .any(|w| part.contains(w))
+        {
+            return false;
+        }
+        let has_digit = part
+            .chars()
+            .any(|c| c.is_ascii_digit() || ('０'..='９').contains(&c));
+        has_digit
+            || [
+                "休み",
+                "休日",
+                "月給",
+                "時給",
+                "年収",
+                "賞与",
+                "残業",
+                "週休",
+                "正社員",
+                "手当",
+            ]
+            .iter()
+            .any(|w| part.contains(w))
+    };
+    let mut issues = Vec::new();
+    for (index, catch) in catches.iter().enumerate() {
+        let label = LABELS.iter().find(|l| catch.contains(*l));
+        let colon = catch.contains('：') || catch.contains(':');
+        let parts: Vec<&str> = catch
+            .split(['。', '・', '、', '／', '/', '｜', '|', ' ', '　', '！', '!'])
+            .map(str::trim)
+            .filter(|p| p.chars().count() >= 2)
+            .collect();
+        let only_conditions = !parts.is_empty() && parts.iter().all(|p| is_condition(p));
+        if label.is_some() || colon || only_conditions {
+            issues.push(format!(
+                "キャッチコピー案{}「{}」が条件の並びだけです。元の求人にある事実だけで、仕事の中身 (何を扱い、何をする仕事か) と働く人の得 (給与・休日・未経験から始められるなど) が一緒に伝わる一文にしてください。項目名 (固定残業代など) や「：」で値を並べる形にしないでください。",
+                index + 1,
+                catch.chars().take(40).collect::<String>()
+            ));
+        }
+    }
+    issues
+}
+
 /// キャッチ案 1 に給与の金額があるか (12-22 ユーザー決定: 給与と休日はキャッチコピーで伝える。
 /// 12-23 の作り直しで、案 1〜3 のどれにも給与が入らなかった)。元の求人に金額が無いときは問わない。
 pub fn catch_salary_issues(catches: &[String], source: &str) -> Vec<String> {
@@ -1813,7 +1992,7 @@ mod tests {
 
     #[test]
     fn extracts_terms_from_scraped_text() {
-        let source = "勤務地 〒100-0001 東京都 千代田区 千代田 仕事内容\n基本給：月給 24万円 〜  固定残業代：なし  【一律手当】\n試用期間 試用期間なし 待遇\n※年間休日118日 ※長期休暇\n勤務地所在地 100-0001 東京都千代田区千代田9-9-9 勤務地備考\n・定年60歳(再雇用制度あり)";
+        let source = "勤務地 〒100-0001 東京都 千代田区 千代田 仕事内容\n基本給：月給 24万円 〜  固定残業代：なし  【一律手当】\n試用期間 試用期間なし 待遇\n※年間休日118日 ※長期休暇\n勤務地所在地 100-0001 東京都千代田区千代田9-9-9 勤務地備考\n・定年65歳(継続雇用あり)";
         let terms = extract_required_terms(source);
         let get = |label: &str| {
             terms
@@ -1959,8 +2138,8 @@ mod tests {
 
     #[test]
     fn unused_strengths_are_listed() {
-        let src = "【福利厚生】\n・作業服、安全靴等支給\n・社員食堂の利用可(1食200円)\n・未経験歓迎！\n資格手当として介護福祉士は月1万円を支給";
-        let unused = unused_source_strengths(src, "作業服や安全靴を支給します。");
+        let src = "【福利厚生】\n・制服・作業靴を貸与\n・社員食堂の利用可(1食200円)\n・未経験歓迎！\n資格手当として介護福祉士は月1万円を支給";
+        let unused = unused_source_strengths(src, "制服や作業靴を貸与します。");
         assert!(unused.iter().any(|u| u.contains("社員食堂")));
         assert!(unused.iter().any(|u| u.contains("資格手当")));
         assert!(!unused.iter().any(|u| u.contains("作業服")));
@@ -2125,6 +2304,34 @@ mod tests {
     }
 
     /// 12-23 再レビュー 1-2 の 5 組 (例の文は架空)。費用それぞれを、元の同じ項目の同じ負担・同じ条件で確かめる。
+    /// 12-23 3 回目 2-2 の組 (例は作り物)。別の行の条件・「のみ」を落とした費用の文は通さない。
+    /// 前回から正しく止まっていた 5 組も止まったまま。
+    #[test]
+    fn third_review_cost_examples_are_stopped() {
+        let pairs = [
+            ("寮費は無料です", "寮費無料\n※入社後3ヶ月間"),
+            (
+                "資格取得費用は会社が全額負担します",
+                "資格の受験費用を会社が負担（全額）\n※会社指定の資格に限る",
+            ),
+            (
+                "資格の取得費用は会社が負担",
+                "資格取得支援制度あり（受験料のみ会社負担）",
+            ),
+            ("交通費は全額支給", "交通費全額支給（上限月3万円）"),
+            ("交通費全額支給", "交通費支給（月3万円まで全額）"),
+            ("制服は無料で貸与", "制服貸与（クリーニング代は自己負担）"),
+            ("昼食は無料です", "社員食堂あり（1食200円）"),
+            ("社宅は家賃無料", "社宅あり（家賃の半額を会社負担）"),
+        ];
+        for (claim, source) in pairs {
+            assert!(
+                !cost_sentence_supported(claim, source),
+                "通ってしまった: {claim} / {source}"
+            );
+        }
+    }
+
     #[test]
     fn rereview_cost_examples_are_stopped() {
         let pairs = [
@@ -2153,7 +2360,7 @@ mod tests {
         ));
         assert!(cost_sentence_supported(
             "資格の取得費用は会社が全額負担します",
-            "資格取得支援制度（費用全額会社負担）"
+            "資格の受験費用を会社が負担（全額）"
         ));
         assert!(cost_sentence_supported(
             "駐車場は無料で使えます",
@@ -2169,7 +2376,7 @@ mod tests {
     fn cost_claim_needs_the_same_subject_in_source() {
         let none: Vec<String> = Vec::new();
         // 元の求人の資格の行・駐車場の行では、寮費・交通費の言い切りは通らない
-        let src = "資格取得支援制度（費用全額会社負担）\n無料駐車場あり\n寮費2万円";
+        let src = "資格の受験費用を会社が負担（全額）\n無料駐車場あり\n寮費2万円";
         assert!(!unsupported_cost_claim_issues("寮費は無料です。", src, &none).is_empty());
         assert!(!unsupported_cost_claim_issues("交通費は全額支給します。", src, &none).is_empty());
         // 同じ事柄なら言い方は問わない
@@ -2300,34 +2507,139 @@ mod tests {
         assert!(unrelated.note.is_some());
     }
 
-    /// 勤務先が入社後に決まる・ほかの事業所がある書き方は就業場所の変更の範囲として拾い、本文が
-    /// 1 か所と言い切れば止める (12-23 再レビュー 1-3)。休憩・変形労働時間制も必須の記載事項 (1-5)。
+    /// 勤務先が入社後に決まる・ほかの事業所がある書き方は就業場所の変更の範囲として拾う。入社時の勤務先が
+    /// 決まっていない書き方は、掲載前に確かめる欄で止める (12-23 3 回目 5 章)。本文が決まっていない書き方を
+    /// すれば止め、「入社後」「他の」の語があるだけでは止めない・通さない (2-4)。
+    /// 休憩・変形労働時間制・勤務時間も必須の記載事項 (1-5・2-5)。例は作り物。
     #[test]
     fn workplace_scope_break_and_variable_hours() {
-        let src = "勤務地\n架空工場\n※ほか、北工場・南工場あります。\n※勤務工場は入社後決定いたします\n勤務時間\n8:00〜17:00\n休憩時間：60分\n1ヶ月単位の変形労働時間制\n";
+        let src = "勤務地\n架空工場\n※ほか、北工場・南工場あります。\n※配属工場は入社後に決定します\n勤務時間\n8:00〜17:00\n休憩時間：60分\n1ヶ月単位の変形労働時間制\n";
         let terms = extract_required_terms(src);
         let get = |label: &str| terms.iter().find(|t| t.label == label).unwrap();
         let scope = get("転勤・配置転換の範囲")
             .value
             .clone()
             .unwrap_or_default();
-        assert!(scope.contains("入社後決定") && scope.contains("北工場"));
-        assert!(!workplace_scope_issues("架空工場で部品を検査します。", &terms).is_empty());
+        assert!(scope.contains("入社後に決定") && scope.contains("北工場"));
+        assert!(workplace_undecided_phrase(src).is_some());
+        assert!(workplace_decision_notice("配属工場は入社後に決定します")
+            .contains("1 つに決められるか"));
+        // 本文は 1 か所として書けば通り、決まっていない書き方なら止まる
+        assert!(workplace_scope_issues("架空工場で部品を検査します。", &terms).is_empty());
         assert!(workplace_scope_issues(
-            "架空工場ほかの工場で部品を検査します。勤務する工場は入社後に決まります。",
+            "架空工場で働きます。他の社員がサポートします。入社後は研修があります。",
             &terms
         )
         .is_empty());
+        assert!(!workplace_scope_issues("勤務する工場は入社後に決定します。", &terms).is_empty());
+        assert!(!workplace_scope_issues("配属先は適性により決定します。", &terms).is_empty());
+        // 「配属先は…決定（県内3拠点）」も変更の範囲として拾う
+        let pref =
+            extract_required_terms("配属先は本人の希望と適性により決定します（県内3拠点）\n");
+        assert!(pref
+            .iter()
+            .find(|t| t.label == "転勤・配置転換の範囲")
+            .and_then(|t| t.value.as_deref())
+            .unwrap_or("")
+            .contains("県内3拠点"));
         assert_eq!(get("休憩時間").value.as_deref(), Some("休憩時間:60分"));
+        assert!(get("勤務時間")
+            .value
+            .as_deref()
+            .unwrap_or("")
+            .contains("8:00〜17:00"));
         assert!(get("変形労働時間制")
             .value
             .as_deref()
             .unwrap_or("")
             .contains("1ヶ月単位"));
-        let none = extract_required_terms("勤務時間\n8:00〜17:00 実働8時間\n");
+        // 勤務時間・休憩が無ければ必ず知らせる。変形労働時間制は「使っているか確かめる」
+        let none = extract_required_terms("仕事内容\n部品の検査\n");
         let notices = confirm_notices("", &none);
+        assert!(notices.iter().any(|n| n.contains("勤務時間")));
         assert!(notices.iter().any(|n| n.contains("休憩時間")));
-        assert!(notices.iter().any(|n| n.contains("変形労働時間制")));
+        assert!(notices
+            .iter()
+            .any(|n| n.contains("変形労働時間制を使っているか")));
+        // 固定時間制・シフト制と書いてあれば変形労働時間制は知らせない
+        for src in [
+            "勤務時間\n固定時間制 8:00〜17:00\n",
+            "シフト制（実働8時間）\n",
+        ] {
+            let notices = confirm_notices("", &extract_required_terms(src));
+            assert!(
+                !notices.iter().any(|n| n.contains("変形労働時間制")),
+                "{notices:?}"
+            );
+        }
+    }
+
+    /// 年齢は「才」・漢数字・「40代」「20代が活躍中」も拾う。募集要項に写すどの欄でも外す (12-23 3 回目 2-4)。
+    #[test]
+    fn third_review_age_forms_are_withheld() {
+        for line in [
+            "35才以下",
+            "三十五歳以下",
+            "40代まで",
+            "20代が活躍中",
+            "十代",
+        ] {
+            assert!(has_age_number(line), "拾えない: {line}");
+            assert!(
+                !age_in_public_text_issues(line).is_empty(),
+                "本文で止まらない: {line}"
+            );
+        }
+        for line in ["3代目の社長", "年間休日120日", "交通費支給"] {
+            assert!(!has_age_number(line), "年齢でないのに拾った: {line}");
+        }
+        let facts = vec![json!({"dimension": "給与・賃金", "value": "月給25万円\n40代まで"})];
+        assert_eq!(withheld_fact_lines(&facts).len(), 1);
+    }
+
+    /// 他社名・ブランド名・人柄の行は、レビューの指摘が無くても (失敗しても) 確かめる欄へ回す (12-23 3 回目 2-3)。
+    #[test]
+    fn brand_and_character_lines_are_withheld_without_review() {
+        let src = "待遇・福利厚生\n・賞与年2回\n・保養施設（「架空リゾート」の利用可）\n・Videoflix見放題\n\n応募資格\n人物重視の採用です\n普通自動車免許\n\n";
+        let mut terms = extract_required_terms(src);
+        let facts =
+            vec![json!({"dimension": "必須資格", "value": "お人柄を重視します\n普通自動車免許"})];
+        let withheld = withhold_reviewed_lines(&mut terms, &facts, &[]);
+        let get = |label: &str| terms.iter().find(|t| t.label == label).unwrap();
+        assert_eq!(get("待遇").value.as_deref(), Some("・賞与年2回"));
+        assert!(!get("応募資格")
+            .value
+            .as_deref()
+            .unwrap_or("")
+            .contains("人物重視"));
+        let notices = confirm_notices("", &terms);
+        assert!(notices.iter().any(|n| n.contains("架空リゾート")));
+        assert!(notices.iter().any(|n| n.contains("Videoflix")));
+        assert!(notices.iter().any(|n| n.contains("人物重視")));
+        assert_eq!(withheld.len(), 1);
+        assert_eq!(withheld[0].0, "お人柄を重視します");
+    }
+
+    /// 見出し (キャッチ) が条件の並びだけなら止め、仕事の中身と得が一緒なら通す (12-23 ユーザー)。例は作り物。
+    #[test]
+    fn catch_must_not_be_only_conditions() {
+        let bad = [
+            "月給 30万円 以上。固定残業代：なし".to_string(),
+            "週休2日(土日休み)、年間休日121日".to_string(),
+        ];
+        assert_eq!(catch_condition_list_issues(&bad).len(), 2);
+        let good = [
+            "未経験から金属部品の検査へ。月給25万円以上".to_string(),
+            "部品の組立を土日休みで".to_string(),
+        ];
+        assert!(catch_condition_list_issues(&good).is_empty());
+        // 仕事の中身の言葉は案どうしで重なってよい
+        assert!(catch_overlap_issues(&[
+            "金属部品の検査へ。月給25万円以上".to_string(),
+            "金属部品の検査を土日休みで".to_string(),
+        ])
+        .iter()
+        .all(|i| !i.contains("金属部品")));
     }
 
     #[test]

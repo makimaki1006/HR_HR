@@ -3292,7 +3292,8 @@ async fn jobgen_journey_posting_draft_inner(Json(body): Json<Value>) -> Json<Val
         &prepared.keyword_suggestions,
         &prepared.allowed_evidence_refs,
     ) + &journey::competitor_text_prompt_block(&prepared.competitor_texts)
-        + &posting_rules::required_terms_prompt_block(&required_terms);
+        + &posting_rules::required_terms_prompt_block(&required_terms)
+        + &posting_rules::strengths_prompt_block(&prepared.client_job_source);
     let schema = journey::posting_draft_schema_with_evidence_refs(
         &prepared.allowed_evidence_refs,
         &requested_ids,
@@ -3446,6 +3447,7 @@ async fn jobgen_journey_posting_draft_inner(Json(body): Json<Value>) -> Json<Val
             })
             .unwrap_or_default();
         issues.extend(posting_rules::catch_overlap_issues(&catches));
+        issues.extend(posting_rules::catch_condition_list_issues(&catches));
         issues.extend(posting_rules::catch_salary_issues(
             &catches,
             &prepared.client_job_source,
@@ -3704,6 +3706,12 @@ async fn jobgen_journey_posting_draft_inner(Json(body): Json<Value>) -> Json<Val
     ));
     let mut confirm_notices =
         posting_rules::confirm_notices(&posting_full_text(&result), &required_terms);
+    // 入社時の勤務先が決まっていない求人は、顧客に決めてもらうまで止める (12-23 3 回目 5 章、暫定の決め)
+    let workplace_undecided =
+        posting_rules::workplace_undecided_phrase(&prepared.client_job_source);
+    if let Some(phrase) = &workplace_undecided {
+        confirm_notices.insert(0, posting_rules::workplace_decision_notice(phrase));
+    }
     let mut withheld_lines: Vec<String> = Vec::new();
     for (line, notice) in withheld {
         if withheld_lines.contains(&line) {
@@ -3735,6 +3743,7 @@ async fn jobgen_journey_posting_draft_inner(Json(body): Json<Value>) -> Json<Val
         "criteria_review":criteria_review,
         "confirm_notices":confirm_notices,
         "withheld_lines":withheld_lines,
+        "workplace_decision_required":workplace_undecided,
         "llm_calls":llm_calls,
         "finish":finish_info
     }))
@@ -3924,6 +3933,13 @@ async fn run_claim_audit_and_repair(
         let accepted = claim_audit::accept_claims_found_in_source(&mut audit, verified_source);
         if accepted > 0 {
             tracing::info!(target: "jobgen_journey", accepted, "claim audit: 資料に字句どおりある主張を出典ありに直した");
+        }
+        // 数字も条件の語も含まない文 (研修・制度の説明など) は、止めても消さず「確かめて残す」に出す
+        // (12-23 3 回目 4 章)。比べる主張は除く。
+        let kept = claim_audit::keep_soft_claims(&mut audit);
+        if !kept.is_empty() {
+            tracing::info!(target: "jobgen_journey", kept = kept.len(), "claim audit: 数字・条件の無い文は消さず確かめる欄に回した");
+            claim_audit::record_kept_claims(result, &kept);
         }
         let claim_issues = claim_audit::unsupported_claim_issues(&audit, draft_label);
         if claim_issues.is_empty() {

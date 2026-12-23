@@ -1155,13 +1155,15 @@
         status.innerHTML=`<div class="error">求人票案の品質検査を通過できませんでした：${esc(issueSummary(response.quality_gate?.issues))}</div>`;
         return;
       }
-      S.postingDrafts.set(personaId,Object.assign({},response.result,{_required_terms:response.required_terms||[],_criteria_review:response.criteria_review||null,_confirm_notices:response.confirm_notices||[],_withheld:response.withheld_lines||[]}));
+      S.postingDrafts.set(personaId,Object.assign({},response.result,{_required_terms:response.required_terms||[],_criteria_review:response.criteria_review||null,_confirm_notices:response.confirm_notices||[],_withheld:response.withheld_lines||[],_workplace:response.workplace_decision_required||null}));
       S.postingActive=personaId;
       // 点検を飛ばしたときは「通過」と言わない (12-23 レビュー指摘 5)
       const reviewSkipped=response.criteria_review&&response.criteria_review.status!=="ok";
-      status.innerHTML=response.claim_audit_skipped
+      // 入社時の勤務先が決まっていない求人は、顧客に決めてもらうまで止める (12-23 暫定の決め)
+      const workplaceStop=response.workplace_decision_required?'<div class="error">この求人は入社時の勤務先が決まっていないため止めています。「掲載前に確かめること」の先頭を見て、勤務先を 1 つに決められるか顧客に聞いてください。</div>':"";
+      status.innerHTML=workplaceStop+(response.claim_audit_skipped
         ?'<div class="error">求人票案を作成しましたが、元の求人と食い違う文が無いかの点検ができていません（点検役が答えませんでした）。この案は点検を通過していません。時間をおいて作り直してください。</div>'
-        :`<div class="oknote">求人票案を作成しました。元の求人との照合と、文の点検を済ませています。合否はまだ決まっていません（審査待ち）。${reviewSkipped?"レビュー基準での確認はできていません。":"下の「レビュー基準での指摘」"}と「必須記載事項」を確かめてください。</div>`;
+        :`<div class="oknote">求人票案を作成しました。元の求人との照合と、文の点検を済ませています。合否はまだ決まっていません（審査待ち）。${reviewSkipped?"レビュー基準での確認はできていません。":"下の「レビュー基準での指摘」"}と「必須記載事項」を確かめてください。</div>`);
       renderPostingDraft();
     }catch(error){
       status.innerHTML=`<div class="error">${esc(error.message)}</div>`;
