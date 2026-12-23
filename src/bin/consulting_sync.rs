@@ -57,8 +57,9 @@ async fn main() {
         });
     let c2 = args.iter().any(|a| a == "--c2");
     let c3 = args.iter().any(|a| a == "--c3");
+    let c4 = args.iter().any(|a| a == "--c4");
     let previous = if args.iter().any(|a| a == "--previous-from-sheet") {
-        Some(previous_from_sheet(c2, c3).await)
+        Some(previous_from_sheet(c2, c3, c4).await)
     } else {
         value("--previous").map(|p| {
             let v: serde_json::Value = std::fs::read(&p)
@@ -107,6 +108,16 @@ async fn main() {
                     previous.as_ref(),
                     value("--since"),
                     value("--c3-dump"),
+                )
+                .await;
+            }
+            if c4 {
+                run_c4(
+                    &hubspot,
+                    &o,
+                    previous.as_ref(),
+                    value("--since"),
+                    value("--c4-dump"),
                 )
                 .await;
             }
@@ -227,6 +238,7 @@ async fn run_c3(
         since,
         chrono::Utc::now(),
         internal,
+        &[],
     )
     .await
     {
@@ -261,8 +273,119 @@ async fn run_c3(
     }
 }
 
+/// C4 を作って結果を出す (書かない)
+async fn run_c4(
+    hubspot: &rust_dashboard::hubspot::HubSpotClient,
+    c1: &rust_dashboard::consulting_sync::C1Outcome,
+    previous: Option<&rust_dashboard::consulting_sync::Previous>,
+    since: Option<String>,
+    dump: Option<String>,
+) {
+    use rust_dashboard::consulting_sync::{calls, mtg};
+    let Some(previous) = previous else {
+        eprintln!("--c4 は --previous-from-sheet と一緒に使います");
+        std::process::exit(2)
+    };
+    let Some(zoom) = rust_dashboard::crm::talk_review::zoom::ZoomClient::from_env() else {
+        eprintln!("Zoom の鍵が未設定");
+        std::process::exit(2)
+    };
+    let Some(deals) = c1
+        .tables
+        .iter()
+        .find(|(n, _)| n == "CS_取引")
+        .map(|(_, t)| t)
+    else {
+        eprintln!("C1 の CS_取引 がありません");
+        std::process::exit(1)
+    };
+    let since = match since.and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok()) {
+        Some(d) => d,
+        None => calls::window_since(previous.tables.get(calls::STATE_TABLE)).unwrap_or_else(|e| {
+            eprintln!("前回の続きの日を決められません: {e}");
+            std::process::exit(1)
+        }),
+    };
+    let list = |k: &str| -> Vec<String> {
+        std::env::var(k)
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let depts = list("CONSULTING_ZOOM_DEPTS");
+    if depts.is_empty() {
+        eprintln!("CONSULTING_ZOOM_DEPTS (録画を読む Zoom の部署) が未設定");
+        std::process::exit(2)
+    }
+    let input = mtg::C4Input {
+        deals_table: deals,
+        owner_history: &c1.owner_history,
+        previous,
+        since,
+        now: chrono::Utc::now(),
+        internal_domains: list("CONSULTING_INTERNAL_DOMAINS")
+            .into_iter()
+            .map(|d| d.to_lowercase())
+            .collect(),
+        depts,
+        signals_stamp: std::env::var("CONSULTING_LINK_SIGNALS_STAMP").unwrap_or_default(),
+        choices_stamp: std::env::var("CONSULTING_DEAL_CHOICE_STAMP").unwrap_or_default(),
+    };
+    match mtg::build_c4(hubspot, &zoom, input).await {
+        Ok(o) => {
+            for w in o.warnings.iter().chain(&o.c3.warnings) {
+                println!("[c4 warn] {w}");
+            }
+            for (k, v) in o.stats.iter().chain(&o.c3.stats) {
+                println!("[c4] {k}: {v}");
+            }
+            for (name, t) in o.tables.iter().chain(&o.c3.tables) {
+                println!(
+                    "[c4 table] {name}: {} 行 × {} 列",
+                    t.rows.len(),
+                    t.cols.len()
+                );
+            }
+            println!(
+                "[c4 result] status=ok since={} mtg_since={} linked={} waiting={} hubspot_requests={} zoom_requests={} took={}s",
+                o.since,
+                o.mtg_since,
+                o.linked.len(),
+                o.waiting.len(),
+                o.hubspot_requests,
+                o.zoom_requests,
+                o.took_secs
+            );
+            if let Some(path) = dump {
+                let v = serde_json::json!({
+                    "outcome": o,
+                    "tables": o.tables,
+                    "c3_tables": o.c3.tables,
+                    "linked": o.linked,
+                    "waiting": o.waiting,
+                    "handovers": o.handovers,
+                    "recording_links": o.c3.recording_links,
+                    "ledger": o.ledger,
+                });
+                std::fs::write(&path, serde_json::to_vec(&v).unwrap_or_default())
+                    .unwrap_or_else(|e| eprintln!("{path} に書けません: {e}"));
+            }
+        }
+        Err(e) => {
+            println!("[c4 result] status=failed error={e}");
+            std::process::exit(1)
+        }
+    }
+}
+
 /// 書き先のシートから前回の表を読む (読むだけ)。読めなければ止める
-async fn previous_from_sheet(c2: bool, c3: bool) -> rust_dashboard::consulting_sync::Previous {
+async fn previous_from_sheet(
+    c2: bool,
+    c3: bool,
+    c4: bool,
+) -> rust_dashboard::consulting_sync::Previous {
     use rust_dashboard::consulting_sync::{Previous, Table, CARRIED_TABLES};
     use rust_dashboard::db::sheets_client::{consulting_write_spreadsheet_id, SheetsClient};
     let Some(id) = consulting_write_spreadsheet_id() else {
@@ -279,7 +402,7 @@ async fn previous_from_sheet(c2: bool, c3: bool) -> rust_dashboard::consulting_s
     if c2 {
         extra.extend([calls::TABLE, calls::STATE_TABLE]);
     }
-    if c3 {
+    if c3 || c4 {
         extra.extend([
             calls::STATE_TABLE,
             "CS_MTG",
@@ -287,6 +410,10 @@ async fn previous_from_sheet(c2: bool, c3: bool) -> rust_dashboard::consulting_s
             mail::TAB_MAIL_DATES,
             mail::TAB_ZOOM,
         ]);
+    }
+    if c4 {
+        use rust_dashboard::consulting_sync::mtg;
+        extra.extend([mtg::TAB_WAIT, mtg::TAB_HANDOVER]);
     }
     let extra: Vec<&str> = extra.into_iter().fold(Vec::new(), |mut v, n| {
         if !v.contains(&n) {

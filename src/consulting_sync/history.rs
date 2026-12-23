@@ -51,6 +51,7 @@ pub fn hist_props() -> Vec<&'static str> {
 #[derive(Clone, Debug)]
 pub struct Owner {
     pub name: String,
+    pub email: String,
     pub archived: bool,
 }
 
@@ -78,7 +79,14 @@ pub fn add_owners(page: &Value, archived: bool, out: &mut HashMap<String, Owner>
         } else {
             id.clone()
         };
-        out.insert(id, Owner { name, archived });
+        out.insert(
+            id,
+            Owner {
+                name,
+                email: s("email"),
+                archived,
+            },
+        );
     }
 }
 

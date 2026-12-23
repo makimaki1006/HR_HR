@@ -137,6 +137,12 @@ pub struct C3Outcome {
     /// 次の回へ引き継ぐ `zoom_evidence.jsonl` の行 (C4 のリンクの段が読む)
     #[serde(skip)]
     pub zoom_evidence: Vec<Value>,
+    /// 取引 → メール (`deal_email_map.json`。C4 のリンクの段が読む)
+    #[serde(skip)]
+    pub graph: BTreeMap<String, Vec<String>>,
+    /// 案内メールの会議番号で取引が分かる録画 (`recording_id_links.jsonl`。台帳を渡したときだけ)
+    #[serde(skip)]
+    pub recording_links: Vec<Value>,
     pub since: String,
     pub warnings: Vec<String>,
     pub stats: BTreeMap<String, String>,
@@ -178,7 +184,7 @@ pub fn state_artifacts(t: &Table) -> Result<HashMap<String, String>, String> {
     Ok(st.artifacts)
 }
 
-fn jsonl(s: Option<&String>) -> Result<Vec<Value>, String> {
+pub(crate) fn jsonl(s: Option<&String>) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     for line in s.map(String::as_str).unwrap_or("").lines() {
         let line = line.trim();
@@ -189,7 +195,7 @@ fn jsonl(s: Option<&String>) -> Result<Vec<Value>, String> {
     Ok(out)
 }
 
-fn sv(v: &Value, k: &str) -> String {
+pub(crate) fn sv(v: &Value, k: &str) -> String {
     match v.get(k) {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Number(n)) => n.to_string(),
@@ -197,19 +203,19 @@ fn sv(v: &Value, k: &str) -> String {
     }
 }
 
-fn head10(s: &str) -> &str {
+pub(crate) fn head10(s: &str) -> &str {
     match s.char_indices().nth(10) {
         Some((i, _)) => &s[..i],
         None => s,
     }
 }
 
-fn date10(s: &str) -> Option<NaiveDate> {
+pub(crate) fn date10(s: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(s.get(..10)?, "%Y-%m-%d").ok()
 }
 
 /// 表の 1 列を読む
-fn column<'a>(t: &'a Table, name: &str) -> impl Iterator<Item = &'a str> + 'a {
+pub(crate) fn column<'a>(t: &'a Table, name: &str) -> impl Iterator<Item = &'a str> + 'a {
     let i = t.cols.iter().position(|c| c == name);
     t.rows
         .iter()
@@ -217,7 +223,7 @@ fn column<'a>(t: &'a Table, name: &str) -> impl Iterator<Item = &'a str> + 'a {
 }
 
 /// 表の行を (列名 → 値) にする
-fn row_maps(t: &Table) -> Vec<BTreeMap<String, String>> {
+pub(crate) fn row_maps(t: &Table) -> Vec<BTreeMap<String, String>> {
     t.rows
         .iter()
         .map(|r| t.cols.iter().cloned().zip(r.iter().cloned()).collect())
@@ -225,13 +231,13 @@ fn row_maps(t: &Table) -> Vec<BTreeMap<String, String>> {
 }
 
 /// 関所が混んで断ったら 5 秒おきに投げ直す (最大 10 分)
-struct Hs<'a> {
-    client: &'a HubSpotClient,
-    requests: std::cell::Cell<u32>,
+pub(crate) struct Hs<'a> {
+    pub(crate) client: &'a HubSpotClient,
+    pub(crate) requests: std::cell::Cell<u32>,
 }
 
 impl Hs<'_> {
-    async fn retry<T, F, Fut>(&self, mut f: F) -> Result<T, HubSpotError>
+    pub(crate) async fn retry<T, F, Fut>(&self, mut f: F) -> Result<T, HubSpotError>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T, HubSpotError>>,
@@ -386,7 +392,7 @@ pub fn signal(id: &str, subject: &str, body: &str, ts: &str, direction: &str) ->
     Value::Object(m)
 }
 
-fn strs(v: Option<&Value>) -> Vec<String> {
+pub(crate) fn strs(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array)
         .into_iter()
         .flatten()
@@ -656,6 +662,7 @@ struct MeetingRead {
 
 /// C3 を作る (書かない)。`deals_table` は同じ回の C1 の `CS_取引`。`previous` には `CS_日次状態`・`CS_MTG`・
 /// 3 つの表の前回の中身が要る。`since` は前回の続きの日 (C2 と同じ)
+#[allow(clippy::too_many_arguments)]
 pub async fn build_c3(
     client: &HubSpotClient,
     zoom: &ZoomClient,
@@ -664,6 +671,7 @@ pub async fn build_c3(
     since: NaiveDate,
     now: DateTime<Utc>,
     internal_domains: Vec<String>,
+    ledger: &[Value],
 ) -> Result<C3Outcome, C3Error> {
     let started = Instant::now();
     let hs = Hs {
@@ -1053,7 +1061,8 @@ pub async fn build_c3(
         })
         .buffered(6);
     let mut facts: Vec<Fact> = Vec::new();
-    let mut recordings: Vec<(String, String)> = Vec::new();
+    // (取引, 開始, uuid, 件名, 会議番号)
+    let mut recordings: Vec<(String, String, String, String, String)> = Vec::new();
     let mut decisions = Vec::new();
     while let Some(got) = stream.next().await {
         let (mid, read) = got.map_err(C3Error::Zoom)?;
@@ -1129,7 +1138,13 @@ pub async fn build_c3(
                     &sv(&rec.body, "topic"),
                     false,
                 ) {
-                    recordings.push((r_ref.deals[p.deal].id.clone(), start));
+                    recordings.push((
+                        r_ref.deals[p.deal].id.clone(),
+                        start,
+                        sv(&rec.body, "uuid"),
+                        sv(&rec.body, "topic"),
+                        mid.clone(),
+                    ));
                 }
             }
         }
@@ -1183,7 +1198,7 @@ pub async fn build_c3(
             .or_default()
             .insert(head10(&f.start_jst).to_string());
     }
-    for (d, s) in &recordings {
+    for (d, s, _, _, _) in &recordings {
         truth
             .entry(d.clone())
             .or_default()
@@ -1441,6 +1456,48 @@ pub async fn build_c3(
         .insert(TAB_HISTORY.into(), with_cols(history, &HISTORY_COLS));
     out.tables
         .insert(TAB_ZOOM.into(), with_cols(zoom_rows, &ZOOM_COLS));
+    // 案内メールの会議番号で取引が分かる録画 (Python の `history.run` の最後。台帳は C4 が渡す)
+    {
+        let by_decision: HashMap<&str, &resolver::Decision> =
+            decisions.iter().map(|d| (d.uuid.as_str(), d)).collect();
+        let mut links: Map<String, Value> = Map::new();
+        for (d, start, uuid, topic, mid) in &recordings {
+            links.insert(
+                uuid.clone(),
+                json!({"uuid": uuid, "meeting_id": mid, "start_jst": start, "topic": topic, "deal_id": d}),
+            );
+        }
+        for row in ledger {
+            let mid = sv(row, "meeting_id");
+            if !index.contains_key(&mid) {
+                continue;
+            }
+            let uuid = sv(row, "uuid");
+            let start = sv(row, "start_jst");
+            let topic = sv(row, "topic");
+            let deal = if r.shared.contains_key(&mid) {
+                by_decision
+                    .get(uuid.as_str())
+                    .filter(|d| d.status == "linked")
+                    .and_then(|d| d.deal.as_ref())
+                    .map(|p| r.deals[p.deal].id.clone())
+            } else {
+                r.assign(&mid, &uuid, &start, &topic, false)
+                    .map(|p| r.deals[p.deal].id.clone())
+            };
+            if let Some(did) = deal {
+                links.insert(
+                    uuid.clone(),
+                    json!({"uuid": uuid, "deal_id": did, "start_jst": start, "topic": topic}),
+                );
+            }
+        }
+        out.recording_links = links.into_iter().map(|(_, v)| v).collect();
+    }
+    out.graph = graph
+        .iter()
+        .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
+        .collect();
     out.hubspot_requests = hs.requests.get();
     out.zoom_requests = *cache.requests.borrow() + pmi_requests;
     out.took_secs = started.elapsed().as_secs();

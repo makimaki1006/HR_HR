@@ -8,6 +8,7 @@ pub mod calls;
 pub mod deals;
 pub mod history;
 pub mod mail;
+pub mod mtg;
 pub mod pyfmt;
 pub mod renewal;
 pub mod stages;
@@ -185,6 +186,9 @@ pub struct C1Outcome {
     /// 書いてよい形か。前回の表を渡して確かめが通ったときだけ true (書く段はこれが true でなければ書かない)
     pub ready_to_write: bool,
     pub despiked: usize,
+    /// 担当の変更履歴 (Python の `owner_history.json` と同じ形: owners / deals / history)。C4 が使う
+    #[serde(skip)]
+    pub owner_history: Value,
 }
 
 struct Hs<'a> {
@@ -385,10 +389,26 @@ pub async fn build_c1(
     let deal_rows: Vec<Vec<(&'static str, String)>> =
         records.iter().map(|r| r.cells.clone()).collect();
     drop(records);
+    let raw_brief: Vec<(String, [String; 4])> = raw
+        .iter()
+        .map(|d| {
+            let p = |k: &str| d.props.get(k).cloned().unwrap_or_default();
+            (
+                d.id.clone(),
+                [
+                    p("dealname"),
+                    p("hubspot_owner_id"),
+                    p("createdate"),
+                    p("closedate"),
+                ],
+            )
+        })
+        .collect();
     drop(raw);
 
     // 担当者の名簿 (退職者も)
     let mut owners = HashMap::new();
+    let mut owner_order: Vec<String> = Vec::new();
     for archived in [false, true] {
         let mut after: Option<String> = None;
         loop {
@@ -396,6 +416,18 @@ pub async fn build_c1(
             let page = hs
                 .retry(|| client.owners_page(archived, a.as_deref()))
                 .await?;
+            for o in page
+                .get("results")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(id) = id_of(o.get("id")) {
+                    if !owners.contains_key(&id) {
+                        owner_order.push(id);
+                    }
+                }
+            }
             history::add_owners(&page, archived, &mut owners);
             match id_of(page.pointer("/paging/next/after")) {
                 Some(n) => after = Some(n),
@@ -409,9 +441,18 @@ pub async fn build_c1(
     hist_props.push(history::PROP_CONSULTANT);
     let mut owner_rows = Vec::new();
     let mut month_rows = Vec::new();
+    let mut consultant_now: HashMap<String, String> = HashMap::new();
+    let mut consultant_hist = serde_json::Map::new();
     for chunk in ids.chunks(50) {
         let recs = hs
-            .retry(|| client.batch_read_with_history("deals", chunk, &["dealname"], &hist_props))
+            .retry(|| {
+                client.batch_read_with_history(
+                    "deals",
+                    chunk,
+                    &["dealname", history::PROP_CONSULTANT],
+                    &hist_props,
+                )
+            })
             .await?;
         let map: HashMap<String, Value> = recs
             .into_iter()
@@ -426,11 +467,60 @@ pub async fn build_c1(
             )));
         }
         owner_rows.extend(history::owner_rows(chunk, &map, &owners));
+        for (id, rec) in &map {
+            consultant_now.insert(
+                id.clone(),
+                rec.pointer(&format!("/properties/{}", history::PROP_CONSULTANT))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            );
+            let rows: Vec<Value> = rec
+                .pointer(&format!("/propertiesWithHistory/{}", history::PROP_CONSULTANT))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|h| {
+                    let s = |k: &str| match h.get(k) {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(Value::Null) | None => String::new(),
+                        Some(v) => v.to_string(),
+                    };
+                    json!({"timestamp": s("timestamp"), "value": s("value"), "sourceType": s("sourceType")})
+                })
+                .collect();
+            consultant_hist.insert(id.clone(), json!({ history::PROP_CONSULTANT: rows }));
+        }
         let (m, fixed) = history::monthly_rows(chunk, &map);
         out.despiked += fixed;
         month_rows.extend(m);
     }
 
+    let mut oh_deals = serde_json::Map::new();
+    for (id, [name, owner, created, closed]) in raw_brief {
+        oh_deals.insert(
+            id.clone(),
+            json!({
+                "deal_id": id,
+                "dealname": name,
+                "consultant_now": consultant_now.get(&id).cloned().unwrap_or_default(),
+                "owner_id_now": owner,
+                "createdate": created,
+                "closedate": closed,
+            }),
+        );
+    }
+    let mut oh_owners = serde_json::Map::new();
+    for (id, o) in owner_order
+        .iter()
+        .filter_map(|i| owners.get(i).map(|o| (i, o)))
+    {
+        oh_owners.insert(
+            id.clone(),
+            json!({"name": o.name, "email": o.email, "archived": o.archived}),
+        );
+    }
+    out.owner_history = json!({"owners": oh_owners, "deals": oh_deals, "history": consultant_hist});
     out.tables = vec![
         ("CS_取引".into(), Table::from_rows(deal_rows)),
         ("CS_顧客".into(), Table::from_rows(customers)),

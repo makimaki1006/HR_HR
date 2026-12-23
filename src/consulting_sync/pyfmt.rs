@@ -130,3 +130,42 @@ mod tests {
         );
     }
 }
+
+/// `json.dumps(v, ensure_ascii=False)` (区切りは `", "` と `": "`、小数は `repr(float)`)
+pub fn py_dumps(v: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match v {
+        Value::Null => "null".into(),
+        Value::Bool(b) => if *b { "true" } else { "false" }.into(),
+        Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                n.to_string()
+            } else {
+                py_float(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        Value::String(s) => json_str(s),
+        Value::Array(a) => format!(
+            "[{}]",
+            a.iter().map(py_dumps).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Object(m) => format!(
+            "{{{}}}",
+            m.iter()
+                .map(|(k, v)| format!("{}: {}", json_str(k), py_dumps(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// Python の `build_sheets._flat` (セル 1 つの文字。タブ・改行はそのまま)
+pub fn py_flat(v: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match v {
+        Value::Null => String::new(),
+        Value::Bool(b) => py_bool(*b),
+        Value::String(s) => s.clone(),
+        Value::Number(_) | Value::Array(_) | Value::Object(_) => py_dumps(v),
+    }
+}
