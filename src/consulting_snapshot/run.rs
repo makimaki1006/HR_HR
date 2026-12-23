@@ -64,8 +64,10 @@ impl RunError {
 pub struct Options {
     pub live: bool,
     pub scope: Scope,
-    /// snapshot_date (既定は日本時間の今日)
+    /// snapshot_date (既定は日本時間の今日)。書くときは今日だけ
     pub date: Option<String>,
+    /// 稼働中だけを見る回で、1 回に書く行の上限 (全件の回は `RUN_BUDGET_ROWS`)
+    pub max_rows: usize,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -353,9 +355,20 @@ pub async fn run(
     };
     let mut requests = 0u32;
     out.warnings = stage_warnings(hs, &mut requests).await;
+    let today = now.format("%Y-%m-%d").to_string();
+    if opts.live && out.snapshot_date != today {
+        return Err(RunError::Stopped(format!(
+            "書けるのは今日 ({today}) の日付だけです。過去の日付の行を今の値で上書きしないよう止めます"
+        )));
+    }
     let deals = fetch_deals(hs, &mut requests).await?;
     out.deals = deals.len();
     out.hubspot_requests = requests;
+    if deals.is_empty() {
+        return Err(RunError::Stopped(
+            "HubSpot が取引を 0 件と返しました。書かずに止めます".into(),
+        ));
+    }
 
     let (u, t) = (url.to_string(), token.to_string());
     let (ledger, before) = blocking(move || {
@@ -373,6 +386,24 @@ pub async fn run(
         .last_run
         .map(|t| (Utc::now() - t).num_seconds() as f64 / 3600.0);
 
+    // 稼働中の取引が前回の記録より大きく減っていたら、HubSpot の返し方を疑って止める
+    let prev_active = before
+        .latest
+        .values()
+        .filter(|m| m.get("stage_group").and_then(Value::as_str) == Some(stages::KIND_WRITABLE))
+        .count();
+    let now_active = deals
+        .iter()
+        .filter(|(_, p)| {
+            stages::classify(p.get("dealstage").and_then(Value::as_str).unwrap_or(""))
+                == stages::KIND_WRITABLE
+        })
+        .count();
+    if prev_active >= 20 && now_active * 10 < prev_active * 8 {
+        return Err(RunError::Stopped(format!(
+            "稼働中の取引が、台帳の {prev_active} 件から {now_active} 件に減っています。書かずに止めます"
+        )));
+    }
     // 台帳が空なら初回として全件 (基準点)
     let scope = if before.latest.is_empty() {
         Scope::All
@@ -400,9 +431,14 @@ pub async fn run(
     }
     out.stat = stat;
     out.rows = rows.len();
-    if rows.len() > RUN_BUDGET_ROWS {
+    let limit = if scope == Scope::All {
+        RUN_BUDGET_ROWS
+    } else {
+        opts.max_rows.min(RUN_BUDGET_ROWS)
+    };
+    if rows.len() > limit {
         return Err(RunError::Stopped(format!(
-            "記録する行が {} 行あり、上限 {RUN_BUDGET_ROWS} 行を超えます (想定違いとして書きません)",
+            "記録する行が {} 行あり、上限 {limit} 行を超えます (ふだんは 0〜150 行。取り違えを疑って書きません)",
             rows.len()
         )));
     }
@@ -412,6 +448,12 @@ pub async fn run(
         return Ok(out);
     }
 
+    // 読んでいる間に日付が変わったら、前の日の日付で今の値を書かない
+    if now_jst().format("%Y-%m-%d").to_string() != out.snapshot_date {
+        return Err(RunError::Stopped(
+            "読んでいる間に日付が変わりました。書かずに止めます".into(),
+        ));
+    }
     let date = out.snapshot_date.clone();
     let run_id = now.format("%Y%m%d_%H%M%S").to_string();
     let after = blocking(move || {
@@ -448,6 +490,45 @@ pub async fn run(
     out.ledger_rows_after = Some(after);
     out.took_secs = started.elapsed().as_secs();
     Ok(out)
+}
+
+/// 台帳のその日の行を、そのまま入れ直せる SQL (`INSERT OR REPLACE`) にする (書く前の控え)。
+/// 戻すときは、その日の行を消してからこの SQL を流す。
+pub async fn backup_sql(url: &str, token: &str, date: &str) -> Result<(usize, String), RunError> {
+    let (u, t, d) = (url.to_string(), token.to_string(), date.to_string());
+    blocking(move || {
+        let l = Ledger::connect(&u, &t)?;
+        if !l.table_exists()? {
+            return Ok((0, String::new()));
+        }
+        let cols: Vec<String> = ledger::columns()
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect();
+        let rows: Vec<LedgerRow> =
+            l.db.query(
+                &format!(
+                    "SELECT {} FROM \"{TABLE}\" WHERE snapshot_date = ? ORDER BY deal_id",
+                    cols.join(", ")
+                ),
+                &[&d],
+            )?
+            .into_iter()
+            .map(row_map)
+            .map(|m| LedgerRow {
+                snapshot_date: ledger::text(m.get("snapshot_date")).unwrap_or_default(),
+                deal_id: ledger::text(m.get("deal_id")).unwrap_or_default(),
+                values: ledger::normalize(&m),
+                captured_at: ledger::text(m.get("captured_at")).unwrap_or_default(),
+            })
+            .collect();
+        let sql: Vec<String> = ledger::insert_statements(&rows)
+            .into_iter()
+            .map(|s| format!("{s};"))
+            .collect();
+        Ok((rows.len(), sql.join("\n")))
+    })
+    .await
 }
 
 /// 前回うまくいった実行の時刻だけを読む (画面の知らせ用)

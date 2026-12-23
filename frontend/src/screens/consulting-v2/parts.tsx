@@ -187,6 +187,7 @@ export function autoRefreshText(meta: FreshMeta, age: number | null): string {
  */
 export function ledgerStopText(meta: FreshMeta): string {
   const l = meta.ledger;
+  if (l?.unknown != null && l.unknown !== '') return `応募・面接・採用の日ごとの記録が進んでいるかを確かめられません（${l.unknown}）。`;
   if (l?.stalled !== true) return '';
   const last = l.last_run != null && l.last_run !== '' ? `最後に記録できたのは ${l.last_run}` : 'まだ記録できた日がありません';
   const failure = l.failure != null ? `前回の失敗: ${l.failure.reason}（${l.failure.at}）。` : '';

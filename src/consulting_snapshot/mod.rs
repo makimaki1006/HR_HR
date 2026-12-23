@@ -5,10 +5,12 @@
 //! 後から取り直せない。保存先は 台帳の Turso (Actions と同じ DB) の `consulting_snapshot` 表で、Python と同じ表・同じ形。
 //!
 //! - `CONSULTING_SNAPSHOT_ENABLED=1` のときだけ動く。既定は数えるだけ (`CONSULTING_SNAPSHOT_MODE=live` で書く)。
-//! - 毎日 22:00 (日本時間) に 1 回。逃したら 23:50 まで取り戻す。日付をまたいだら取り戻さない
-//!   (snapshot_date が次の日になり、その日の値にならないため)。
-//! - 前回うまくいった時刻は台帳の `_meta` にある。Actions の Python が先に済ませていれば流さない。
-//! - 止まっているとき (最後に済んだのがその日の 21:00 より前のまま 23:50 を過ぎた) は、コンサルKPI の画面に知らせる。
+//! - 毎日 4:30 (日本時間) に 1 回、その日の日付で書く (これまでの Actions は毎日未明に動き、その日の日付で書いていた)。
+//!   逃したらその日の 23:50 まで取り戻す。日付をまたいだら書かない。
+//! - 前回うまくいった時刻は台帳の `_meta` にある。その日のうちに済んでいれば (Actions の未明の実行を含む) 流さない。
+//! - HubSpot が 0 件・稼働中の取引が大きく減った数・ふだんより多い行を返したら、書かずに失敗にする。
+//! - 書く設定のときに、6:00 を過ぎてもその日の分が済んでいなければ、コンサルKPI の画面に知らせる。
+//!   設定が足りない・台帳を読めないときは「確かめられない」と出す。
 //! - 単一インスタンス前提。
 
 pub mod ledger;
@@ -62,16 +64,19 @@ impl Config {
     }
 }
 
-/// 毎日の時刻
-const AT: (u32, u32) = (22, 0);
-/// 取り戻す最後の時刻
+/// 毎日の時刻。これまでの Actions は毎日未明に動き、その日の日付で書いていた (9/20 以降の全部)。
+/// 日付の意味をそろえるため、朝 4:30 に動き、その日の日付で書く。
+const AT: (u32, u32) = (4, 30);
+/// 取り戻す最後の時刻 (日付をまたいだら書かない)
 const UNTIL: (u32, u32) = (23, 50);
-/// この時刻より後に済んでいれば、その日の分は済み (Actions が少し早く動いた分も含める)
-const DONE_AFTER: (u32, u32) = (21, 0);
+/// この時刻を過ぎてもその日の分が済んでいなければ、画面に止まりとして出す
+const LATE_AFTER: (u32, u32) = (6, 0);
 const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
 const MAX_ATTEMPTS: u32 = 3;
 /// 前回の時刻を読み直す間隔 (画面の知らせのため)
 const REFRESH_LAST_RUN: Duration = Duration::from_secs(60 * 60);
+/// 定時の便で 1 回に書く行の上限。ふだんは 0〜150 行。超えたら取り違えを疑って書かない
+pub const DAILY_MAX_ROWS: usize = 500;
 
 fn hm(h: u32, m: u32) -> NaiveTime {
     NaiveTime::from_hms_opt(h, m, 0).expect("時刻")
@@ -85,16 +90,16 @@ fn jst_at(d: NaiveDate, t: (u32, u32)) -> DateTime<Utc> {
         .with_timezone(&Utc)
 }
 
-/// その日の分が済んでいるか
+/// その日の分が済んでいるか (その日 (日本時間) のうちに 1 回済んでいれば済み。Actions の未明の実行も含める)
 pub fn done_on(day: NaiveDate, last_run: Option<DateTime<Utc>>) -> bool {
-    last_run.is_some_and(|t| t >= jst_at(day, DONE_AFTER))
+    last_run.is_some_and(|t| t >= jst_at(day, (0, 0)))
 }
 
-/// 止まっているか。取り戻しの時刻 (23:50) を過ぎた直近の日の分が済んでいなければ止まり。
+/// 止まっているか。6:00 を過ぎたら今日の分、それより前なら昨日の分が済んでいなければ止まり。
 pub fn stalled(now: DateTime<Utc>, last_run: Option<DateTime<Utc>>) -> bool {
     let local = now.with_timezone(&jst());
     let today = local.date_naive();
-    let day = if local.time() >= hm(UNTIL.0, UNTIL.1) {
+    let day = if local.time() >= hm(LATE_AFTER.0, LATE_AFTER.1) {
         today
     } else {
         today - ChronoDuration::days(1)
@@ -105,18 +110,25 @@ pub fn stalled(now: DateTime<Utc>, last_run: Option<DateTime<Utc>>) -> bool {
 /// 画面に出すための状態 (プロセスの中だけ)
 #[derive(Default)]
 struct Status {
-    running: bool,
+    /// 有効にされている (`CONSULTING_SNAPSHOT_ENABLED=1`)
+    enabled: bool,
+    /// 書く設定 (`CONSULTING_SNAPSHOT_MODE=live`)。数えるだけの間は止まりを出さない
+    live: bool,
     /// 台帳から読めた前回の時刻。まだ読めていなければ None
     known: bool,
     last_run: Option<DateTime<Utc>>,
+    /// 確かめられない理由 (設定が足りない・台帳を読めない)。読めたら消す
+    unknown: Option<String>,
     /// 最後の失敗 (時刻, 短い理由)
     failure: Option<(DateTime<Utc>, String)>,
 }
 
 static STATUS: Mutex<Status> = Mutex::new(Status {
-    running: false,
+    enabled: false,
+    live: false,
     known: false,
     last_run: None,
+    unknown: None,
     failure: None,
 });
 
@@ -124,25 +136,29 @@ fn status() -> std::sync::MutexGuard<'static, Status> {
     STATUS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// コンサルKPI の応答の `meta` に、台帳が止まっているかを足す (`meta.ledger`)。
-/// 周回が動いていない、または前回の時刻をまだ読めていなければ足さない。
+/// コンサルKPI の応答の `meta` に、台帳が止まっていないかを足す (`meta.ledger`)。
+/// 有効にされていなければ足さない。数えるだけの間は止まりを出さない。
+/// 設定が足りない・台帳を読めないときは「確かめられない」(`unknown`) を出す。
 pub fn add_meta(meta: &mut serde_json::Map<String, Value>) {
     let st = status();
-    if !st.running || !st.known {
+    if !st.enabled {
         return;
     }
-    let stopped = stalled(Utc::now(), st.last_run);
     let fmt = |t: DateTime<Utc>| t.with_timezone(&jst()).format("%Y-%m-%d %H:%M").to_string();
+    let unknown = st.unknown.clone();
+    let stopped = unknown.is_none() && st.live && st.known && stalled(Utc::now(), st.last_run);
     // 前回うまくいった後の失敗だけを出す
     let failure = st
         .failure
         .as_ref()
+        .filter(|_| st.live)
         .filter(|(at, _)| st.last_run.is_none_or(|l| *at > l))
         .map(|(at, why)| json!({"at": fmt(*at), "reason": why}));
     meta.insert(
         "ledger".into(),
         json!({
             "stalled": stopped,
+            "unknown": unknown,
             "last_run": st.last_run.map(fmt),
             "failure": failure,
         }),
@@ -151,26 +167,36 @@ pub fn add_meta(meta: &mut serde_json::Map<String, Value>) {
 
 /// 起動時に定時の周回を始める (`CONSULTING_SNAPSHOT_ENABLED=1` のときだけ)
 pub fn spawn_worker() {
+    let misconfigured = |why: &str| {
+        let mut st = status();
+        st.enabled = true;
+        st.unknown = Some("設定が足りません".into());
+        tracing::warn!("consulting snapshot: {why}");
+    };
     let cfg = match Config::from_env() {
         Ok(Some(c)) => c,
         Ok(None) => return,
         Err(e) => {
-            tracing::warn!("consulting snapshot: 設定が足りないため起動しません: {e}");
+            misconfigured(&format!("設定が足りないため起動しません: {e}"));
             return;
         }
     };
     let Some(token) = val("HUBSPOT_ACCESS_TOKEN") else {
-        tracing::warn!("consulting snapshot: HUBSPOT_ACCESS_TOKEN が未設定のため起動しません");
+        misconfigured("HUBSPOT_ACCESS_TOKEN が未設定のため起動しません");
         return;
     };
     let hubspot = match crate::sales_kpi_sync::fetch::hubspot_client(token) {
         Ok(c) => c,
         Err(e) => {
-            tracing::warn!(error = %e, "consulting snapshot: HubSpot のクライアントを作れません");
+            misconfigured(&format!("HubSpot のクライアントを作れません: {e}"));
             return;
         }
     };
-    status().running = true;
+    {
+        let mut st = status();
+        st.enabled = true;
+        st.live = cfg.live;
+    }
     tracing::info!(
         live = cfg.live,
         "consulting snapshot: 日ごとの台帳を始めます"
@@ -202,10 +228,12 @@ impl Worker {
                 let mut st = status();
                 st.known = true;
                 st.last_run = t;
+                st.unknown = None;
                 self.refreshed = Some(Instant::now());
             }
             Err(e) => {
                 tracing::warn!(error = %e, "consulting snapshot: 台帳の前回の時刻を読めません");
+                status().unknown = Some("台帳を読めません".into());
                 // 1 時間待たずに次の周回で読み直さないよう、時刻だけ進める
                 self.refreshed = Some(Instant::now());
             }
@@ -245,7 +273,8 @@ impl Worker {
         let opts = Options {
             live: cfg.live,
             scope: Scope::Writable,
-            date: Some(today.format("%Y-%m-%d").to_string()),
+            date: None,
+            max_rows: DAILY_MAX_ROWS,
         };
         match run::run(hubspot, &cfg.turso_url, &cfg.turso_token, &opts).await {
             Ok(o) => {
@@ -295,16 +324,15 @@ mod tests {
     }
 
     #[test]
-    fn 止まりは_23時50分を過ぎた日の分が済んでいないとき() {
-        // 12/24 22:05 に済んだ
-        let last = Some(at("2026-12-24", 22, 5));
-        assert!(!stalled(at("2026-12-24", 23, 55), last));
-        assert!(!stalled(at("2026-12-25", 23, 0), last)); // 12/25 の分はまだ取り戻せる
-        assert!(stalled(at("2026-12-25", 23, 50), last)); // 12/25 の分が済まなかった
-                                                          // 12/24 は 21:00 より前にしか済んでいない
-        assert!(stalled(
-            at("2026-12-24", 23, 55),
-            Some(at("2026-12-24", 15, 0))
+    fn 止まりは_6時を過ぎた日の分が済んでいないとき() {
+        // 12/24 の未明 (Actions) に済んだ
+        let last = Some(at("2026-12-24", 4, 50));
+        assert!(!stalled(at("2026-12-24", 7, 0), last));
+        assert!(!stalled(at("2026-12-25", 5, 0), last)); // 12/25 の分はまだ待つ
+        assert!(stalled(at("2026-12-25", 6, 0), last)); // 12/25 の分が済んでいない
+        assert!(!done_on(
+            NaiveDate::parse_from_str("2026-12-24", "%Y-%m-%d").unwrap(),
+            Some(at("2026-12-23", 23, 59))
         ));
         assert!(stalled(at("2026-12-25", 10, 0), None));
     }

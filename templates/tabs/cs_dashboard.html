@@ -8348,6 +8348,7 @@ function autoRefreshText(meta, age) {
 /* 日ごとの記録（応募・面接・採用）が止まっているときの知らせ。止まっていなければ空。文言は Ver2 の ledgerStopText と同じ */
 function ledgerStopText(meta) {
   const l = meta && meta.ledger;
+  if (l && l.unknown) return "応募・面接・採用の日ごとの記録が進んでいるかを確かめられません（" + l.unknown + "）。";
   if (!l || !l.stalled) return "";
   const last = l.last_run ? "最後に記録できたのは " + l.last_run : "まだ記録できた日がありません";
   const failure = l.failure ? "前回の失敗: " + l.failure.reason + "（" + l.failure.at + "）。" : "";

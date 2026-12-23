@@ -1,11 +1,14 @@
 //! コンサルKPI の日ごとの台帳に手で 1 回積む (確かめる・比べる)。
 //!
 //! ```sh
-//! cargo run --release --bin consulting_snapshot -- [--live] [--scope writable|all] [--date YYYY-MM-DD] [--dump 出力.json]
+//! cargo run --release --bin consulting_snapshot -- [--live] [--scope writable|all] [--max-rows N] [--dump 出力.json]
+//! cargo run --release --bin consulting_snapshot -- --backup-day YYYY-MM-DD --out 控え.sql
 //! ```
 //!
-//! 既定は書かない (`--live` のときだけ書く)。`--dump` は記録するはずだった行を JSON に出す
-//! (実データが入るので、リポジトリの外に置く)。環境変数は `HUBSPOT_ACCESS_TOKEN`・`TURSO_RECLOG_URL`・`TURSO_RECLOG_TOKEN`。
+//! 既定は書かない (`--live` のときだけ書く)。書けるのは今日 (日本時間) の日付だけ。`--max-rows` は 1 回に書く行の上限
+//! (既定 500。台帳が空のときと `--scope all` は 20,000)。`--dump` は記録するはずだった行を JSON に出す。
+//! `--backup-day` は台帳のその日の行を、入れ直せる SQL にして `--out` に書く (読むだけ。書く前の控え)。
+//! 出力には実データが入るので、リポジトリの外に置く。環境変数は `HUBSPOT_ACCESS_TOKEN`・`TURSO_RECLOG_URL`・`TURSO_RECLOG_TOKEN`。
 //! 最後に `[result] status=… rows=…` の 1 行を出す。
 
 use rust_dashboard::consulting_snapshot::{ledger::Scope, run, Config};
@@ -24,6 +27,26 @@ async fn main() {
         eprintln!("{e}");
         std::process::exit(2)
     });
+    if let Some(day) = value("--backup-day") {
+        let Some(path) = value("--out") else {
+            eprintln!("--backup-day には --out 控え.sql が要ります");
+            std::process::exit(2)
+        };
+        match run::backup_sql(&cfg.turso_url, &cfg.turso_token, &day).await {
+            Ok((n, sql)) => {
+                std::fs::write(&path, sql).unwrap_or_else(|e| {
+                    eprintln!("{path} に書けません: {e}");
+                    std::process::exit(1)
+                });
+                println!("[result] status=ok backup_day={day} rows={n} out={path}");
+            }
+            Err(e) => {
+                println!("[result] status=failed error={e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
     let Some(token) = std::env::var("HUBSPOT_ACCESS_TOKEN")
         .ok()
         .map(|s| s.trim().to_string())
@@ -49,6 +72,9 @@ async fn main() {
         live: flag("--live"),
         scope,
         date: value("--date"),
+        max_rows: value("--max-rows")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(rust_dashboard::consulting_snapshot::DAILY_MAX_ROWS),
     };
     match run::run(&hubspot, &cfg.turso_url, &cfg.turso_token, &opts).await {
         Ok(o) => {

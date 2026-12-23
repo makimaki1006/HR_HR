@@ -4,57 +4,97 @@
 
 納品管理パイプラインの取引は、応募数・面接数・採用数などを 1 つの項目で持ち、更新のたびに上書きされる。
 その日の値を残すため、非公開リポジトリの GitHub Actions (`consulting_snapshot_daily.yml` →
-`scripts/consulting_snapshot/collect_snapshot.py`) が、毎日 22:00 に 台帳の Turso (Actions と同じ DB) の
-`consulting_snapshot` 表へ差分を積んでいた。Actions の無料枠が尽きたため、同じ処理を HR_HR の中で動かす
-(`src/consulting_snapshot/`)。**止まっていた日の値は後から取り直せない** (HubSpot 側が上書きされているため)。
+`scripts/consulting_snapshot/collect_snapshot.py`) が、台帳の Turso の `consulting_snapshot` 表へ差分を毎日積んでいる。
+Actions の枠が尽きると止まるので、同じ処理を HR_HR の中で動かす (`src/consulting_snapshot/`)。
+止まっていた日の値は、HubSpot の項目の変更履歴から近い日なら戻せる見込みがあるが、確かめていない。
 
 鍵・ID の値はここに書かない。変数の一覧は [`env_variables_reference.md`](env_variables_reference.md) の
-「コンサルKPI の日ごとの台帳」。
+「コンサルKPI の日ごとの台帳」。決定の記録は ADR-043。
+
+## 日付の意味
+
+Actions の予定は 22:00 だが、9/20 以降の定時の実行 93 回は、すべて日付をまたいでから (最近は 2:30〜7:00) 動き、
+**動いた日の日付で**書いている。つまり台帳の「12/23 の行」は、おおむね 12/22 の終わりの値。
+
+HR_HR はこれに合わせて、**毎朝 4:30 に動き、その日の日付で書く**。日付の意味は切り替えの前後で変わらない。
 
 ## 何をするか
 
-- 毎日 22:00 (日本時間) に 1 回。再起動などで逃したら 23:50 まで取り戻す。日付をまたいだら取り戻さない
-  (その日の日付の値にならないため。変わった値は次の日の行として入る)。
-- 流す前に台帳の `_meta` (前回うまくいった時刻) を読み、その日の 21:00 より後に済んでいれば流さない
-  (Actions が先に済ませた日は二重に流さない)。
+- 毎日 4:30 (日本時間) に 1 回、その日の日付で書く。逃したらその日の 23:50 まで取り戻す。日付をまたいだら書かない
+  (読んでいる間に日付が変わったときも書かない)。
+- 流す前に台帳の `_meta` (前回うまくいった時刻) を読み、その日のうちに済んでいれば流さない
+  (Actions が未明に済ませた日は二重に流さない)。
 - 1 回の中身は Python と同じ。
   - HubSpot から納品管理パイプラインの取引を全部読む (読み取りだけ。取った数が total と違えば止める)。
   - 稼働中 (書込可) の取引と、稼働中から外れた回の取引だけを対象にする。台帳が空なら全件 (基準点)。
   - 前回記録した行と全部の項目が同じなら書かない。空は空のまま (0 にしない)。
   - `INSERT OR REPLACE` で 200 行ずつ書き、書いた取引がその日の分に入っているかを数えて確かめ、`_meta` を更新する。
-  - 記録する行が 20,000 行を超えたら、想定違いとして書かない。
+- 書かずに失敗にするもの (Python に足した止め):
+  - HubSpot が取引を 0 件と返した。
+  - 稼働中の取引が、台帳の最新の記録より 2 割より多く減っている (前回 20 件以上のとき)。
+  - 書く行が 500 行を超える (ふだんは 0〜150 行。台帳が空のときと `--scope all` は 20,000 行まで)。
+  - 書く日付が今日でない (過去の日付の行を今の値で上書きしない)。
+  - 書いた行の確かめが合わない (このときは `_meta` を更新しない。Python は更新していた)。
 - 失敗したら 15 分あけて、その日のうちに 3 回まで試す。
-- Python と違う点:
-  - 書いた行の確かめが合わなかったときは `_meta` を更新しない (止まりとして画面に出す)。Python は更新していた。
-  - 失敗の知らせは Slack に送らず、コンサルKPI の画面 (新旧) の鮮度の帯に出す。最後に済んだのがその日の 21:00 より前のまま
-    23:50 を過ぎると、帯を赤くして「応募・面接・採用の日ごとの記録が止まっています（最後に記録できたのは …）」と、
-    前回の失敗の理由を出す。画面は台帳の `_meta` を 1 時間おきと、流す直前に読む。
+- 画面の知らせ (コンサルKPI の新旧の画面の鮮度の帯):
+  - 書く設定 (`live`) のときに、6:00 を過ぎてもその日の分が済んでいなければ、帯を赤くして
+    「応募・面接・採用の日ごとの記録が止まっています（最後に記録できたのは …）」と前回の失敗の理由を出す。
+  - 数えるだけの間は止まりを出さない。
+  - 設定が足りない・台帳を読めない (URL・鍵の違いなど) ときは、モードによらず「記録が進んでいるかを確かめられません」と出す。
+  - 失敗の知らせは Slack に送らない。画面は台帳の `_meta` を 1 時間おきと、流す直前に読む。
 - HubSpot は関所の背景の優先度 (画面の操作が先)。1 回で検索が 20 回ほど。単一インスタンス前提。
 
-## 切り替え
+## 切り替え (12/24 の例)
 
-1. この PR をマージし、デプロイが済んで `/health` が返ることを確かめる (この時点では何も動かない)。
-2. Render の HR_HW に次を入れて再起動する。`CONSULTING_SNAPSHOT_MODE` はまだ入れない (数えるだけ)。
-   - `CONSULTING_SNAPSHOT_ENABLED=1`
+1. 昼に、書かずに流して Python と突き合わせる (`--dump`)。行と値が一致することを見る。
+2. 非公開リポジトリの `consulting_snapshot_daily.yml` を止める (Disable workflow)。その日の未明の実行が済んだあとに行う。
+3. 台帳の今日の日付の行を控える (読むだけ)。控えはリポジトリとログの外の安全な場所に置く (実データが入る)。
+
+   ```sh
+   cargo run --release --bin consulting_snapshot -- --backup-day 2026-12-24 --out <安全な場所>/snapshot_2026-12-24.sql
+   ```
+
+4. 手で 1 回、今日の日付で書く。**今日の日付の行が既にあれば、その日に値が動いた取引の行は今の値で上書きされる**
+   (Actions が未明に書いた行のうち、その後に値が動いた取引だけ)。上書きされた前の値は 3 の控えにある。
+
+   ```sh
+   cargo run --release --bin consulting_snapshot -- --live
+   ```
+
+   最後の行が `[result] status=ok rows=…` になることを見る。`status=failed` なら理由を見て、書かれていないことを確かめる。
+5. Render の HR_HW に 4 つの設定を入れて再起動する (本番の Turso への書き込みを始める設定なので、ユーザーの判断で行う)。
+   - `CONSULTING_SNAPSHOT_ENABLED=1`・`CONSULTING_SNAPSHOT_MODE=live`
    - `TURSO_RECLOG_URL` / `TURSO_RECLOG_TOKEN` (Actions の Secret と同じ値)
-3. その日の 22:00 以降にログの `consulting snapshot: 完了` (`written=false` と `rows`) か、Actions が済ませていれば
-   `今日の分は済んでいます` が出ることを確かめる。`失敗` が出たら理由を見る。
-4. 非公開リポジトリの `consulting_snapshot_daily.yml` を止める (Disable workflow)。
-5. Render に `CONSULTING_SNAPSHOT_MODE=live` を足して再起動する。
-6. 次の 22:00 以降に、ログの `consulting snapshot: 完了` が `written=true` になり、画面に止まりの知らせが出ていないことを確かめる。
+6. 起動の数分後に、ログに `設定が足りない`・`台帳の前回の時刻を読めません` が出ていないことを見る。
+   その日は 4 で済んでいるので、翌朝 4:30 から自動で動く。
+7. 翌朝 4:30 すぎに、ログの `consulting snapshot: 完了` が `written=true`、`rows` がふだんの行数 (0〜150 ほど) であることを見る。
+   画面に止まりの知らせが出ていないことを見る。
 
-Actions と HR_HR の両方が動いても、同じ日の行を同じ値で上書きするだけなので壊れない (後から流した方は、差分が無く 0 行になる)。
+数えるだけ (`CONSULTING_SNAPSHOT_MODE` を入れない) で 1 晩様子を見る場合は、5 で `MODE` を外して入れる。
+その間はログの `written=false` と `rows` を見る (画面には止まりを出さない)。
+
+Actions と HR_HR の両方が動いても、主キー (日付と取引) が同じなので行は二重にならない。後から動いた方が、
+その間に動いた取引だけを同じ日付で上書きする。日付の意味が混ざらないよう、Actions は止めておく。
 
 ## 手で流す
 
 ```sh
-cargo run --release --bin consulting_snapshot -- [--live] [--scope writable|all] [--date YYYY-MM-DD] [--dump 出力.json]
+cargo run --release --bin consulting_snapshot -- [--live] [--scope writable|all] [--max-rows N] [--dump 出力.json]
+cargo run --release --bin consulting_snapshot -- --backup-day YYYY-MM-DD --out 控え.sql
 ```
 
-既定は書かない。`--dump` は記録するはずだった行を JSON に出す (実データが入るので、リポジトリの外に置く)。
-`--date` で日付を変えても、値は HubSpot の今の値になる (過去の日の値は取れない)。
+- 既定は書かない。書けるのは今日の日付だけ (`--date` は書かないときだけ使える)。
+- `--dump` は記録するはずだった行を JSON に出す。`--backup-day` はその日の行を入れ直せる SQL にする (読むだけ)。
+  どちらも実データが入るので、リポジトリの外に置く。
 
 ## 戻す
 
-1. Render の `CONSULTING_SNAPSHOT_MODE` を外す (数えるだけに戻る) か、`CONSULTING_SNAPSHOT_ENABLED` を外して再起動する。
-2. 非公開リポジトリの `consulting_snapshot_daily.yml` を Enable workflow に戻す。表の形は同じなので、そのまま続く。
+止める: Render の `CONSULTING_SNAPSHOT_MODE` を外す (数えるだけに戻る) か、`CONSULTING_SNAPSHOT_ENABLED` を外して再起動する。
+Actions に戻すなら `consulting_snapshot_daily.yml` を Enable workflow に戻す。表の形は同じなので、そのまま続く。
+
+間違った行を書いたとき (ユーザーが Turso のシェルで行う):
+
+1. まず書き込みを止める (上の「止める」)。
+2. その日の行を消す: `DELETE FROM consulting_snapshot WHERE snapshot_date = '<その日>';`
+3. 書く前の控え (`--backup-day` で作った SQL) を流して、前の行を入れ直す。控えが無い日は、消したままにする
+   (行が無い取引は、前の日付の行が最新として読まれる)。

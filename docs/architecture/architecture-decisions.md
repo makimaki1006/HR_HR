@@ -795,3 +795,16 @@ Status: Accepted for this implementation (2026-12-22。転載案と転載作業�
 - 変える利点: 直した内容と元の求人が残り、転載作業がこの案から始められる。新しい保存先を足さない。
 - 現行を保つ利点: 表も書き込みも増えない。媒体の形が変わっても直すものが無い。
 - 戻すコスト: 画面のボタンと API を外せば止まる。表は残しても害は無い。HubSpot・媒体のデータは変わらない。
+
+## ADR-043 — コンサルKPI の日ごとの台帳を HR_HR から既存の台帳の Turso に書く
+
+Status: Accepted for this implementation (2026-12-23。Actions から HR_HR のアプリに移すことはオーナー決定。動く時刻・止めの決まり・画面の知らせは調整役のレビューの指示、作りは Claude)
+
+- 現行の決定: 応募数・面接数・採用数などの日ごとの台帳は、非公開リポジトリの GitHub Actions (`consulting_snapshot_daily.yml`) が、架電の分析と同じ Turso の DB (`consulting_snapshot` 表と `_meta` の 1 行) に書く。HR_HR はこの DB に書いていない。
+- 具体的な問題: Actions の枠が尽きると止まる。取引の値は上書きされるので、止まった日の値は残らない。
+- 採用する変更: HR_HR の背景の周回 (`src/consulting_snapshot/`) が、同じ表に同じ形で書く。既定は止まったまま (`CONSULTING_SNAPSHOT_ENABLED=1` と `CONSULTING_SNAPSHOT_MODE=live` のときだけ書く)。毎朝 4:30 にその日の日付で書く (これまでの Actions の実行と同じ日付の意味)。新しい DB・表は作らない (表が無ければ同じ定義で作る文を流す)。
+- 書き込みの量: 1 日 1 回、変わった取引の行 (ふだん 0〜150 行) を 200 行ずつの 1 文と、`_meta` の 1 行。HubSpot は読み取りだけで、1 回に検索が 20 回ほど。
+- 鍵: `TURSO_RECLOG_URL` / `TURSO_RECLOG_TOKEN` は同じ DB の架電の分析の表も書き換えられる。コードが書くのは `consulting_snapshot` と `_meta` の 1 行だけ。
+- 現行を保つ利点: HR_HR が書く DB が増えない。変える利点: Actions の枠に左右されず毎日積める。止まれば画面で気づける。
+- 戻すコスト: 設定を外せば止まる。Actions を戻せば同じ表に続けて書く。手順は `docs/consulting_snapshot_switchover.md`。
+
