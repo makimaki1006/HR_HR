@@ -157,6 +157,10 @@ pub fn add_meta(meta: &mut serde_json::Map<String, Value>) {
     let now = Utc::now();
     let stopped = unknown.is_none() && st.live && st.known && stalled(now, st.last_run);
     let today = now.with_timezone(&jst()).date_naive();
+    // 止まりとして見ている日が今日で、まだ書ける時刻か (当日のうちは「今日中に記録できなければ」と出す)
+    let local = now.with_timezone(&jst());
+    let today_open =
+        local.time() >= hm(LATE_AFTER.0, LATE_AFTER.1) && local.time() < hm(UNTIL.0, UNTIL.1);
     // その日に 3 回失敗して、まだ済んでいない
     let gave_up =
         st.live && st.gave_up_on == Some(today) && !(st.known && done_on(today, st.last_run));
@@ -172,6 +176,7 @@ pub fn add_meta(meta: &mut serde_json::Map<String, Value>) {
         json!({
             "stalled": stopped,
             "gave_up": gave_up,
+            "today_open": today_open || (gave_up && local.time() < hm(UNTIL.0, UNTIL.1)),
             "unknown": unknown,
             "last_run": st.last_run.map(fmt),
             "failure": failure,
@@ -238,7 +243,8 @@ struct Worker {
 }
 
 impl Worker {
-    async fn refresh(&mut self, cfg: &Config) {
+    /// 台帳の前回の時刻を読む。読めたら true
+    async fn refresh(&mut self, cfg: &Config) -> bool {
         match run::read_last_run(&cfg.turso_url, &cfg.turso_token).await {
             Ok(t) => {
                 let mut st = status();
@@ -247,6 +253,7 @@ impl Worker {
                 st.unknown = None;
                 self.read_failures = 0;
                 self.next_refresh = Some(Instant::now() + REFRESH_LAST_RUN);
+                true
             }
             Err(e) => {
                 self.read_failures += 1;
@@ -256,6 +263,7 @@ impl Worker {
                     status().unknown = Some("台帳を読めません".into());
                 }
                 self.next_refresh = Some(Instant::now() + REFRESH_AFTER_FAILURE);
+                false
             }
         }
     }
@@ -279,8 +287,16 @@ impl Worker {
             }
             _ => 1,
         };
-        // 流す直前に台帳を読み直し、Actions などが済ませていれば流さない
-        self.refresh(cfg).await;
+        // 台帳を読めなかったあとは、次に読み直す時刻 (5 分後) まで待つ
+        if self.read_failures > 0 && self.next_refresh.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        // 流す直前に台帳を読み直し、Actions などが済ませていれば流さない。
+        // 読めなかった回は書かずに次を待つ (済んだ日の行を今の値で上書きしないため。失敗の回数にも数えない)
+        if !self.refresh(cfg).await {
+            tracing::warn!("consulting snapshot: 書く前に台帳を読めないので、書かずに待ちます");
+            return;
+        }
         let last = status().last_run;
         if done_on(today, last) {
             tracing::info!("consulting snapshot: 今日の分は済んでいます");

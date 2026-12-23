@@ -8348,14 +8348,18 @@ function autoRefreshText(meta, age) {
 /* 日ごとの記録（応募・面接・採用）が止まっているときの知らせ。止まっていなければ空。文言は Ver2 の ledgerStopText と同じ */
 function ledgerStopText(meta) {
   const l = meta && meta.ledger;
-  if (l && l.unknown) return "応募・面接・採用の日ごとの記録が進んでいるかを確かめられません（" + l.unknown + "）。";
-  if (!l || (!l.stalled && !l.gave_up)) return "";
+  if (!l) return "";
+  const unknown = l.unknown ? "応募・面接・採用の日ごとの記録が進んでいるかを確かめられません（" + l.unknown + "）。" : "";
+  // 3 回失敗してやめたときは、確かめられないときも「もう試しません」を出す
+  if (unknown && !l.gave_up) return unknown;
+  if (!l.stalled && !l.gave_up) return "";
   const last = l.last_run ? "最後に記録できたのは " + l.last_run : "まだ記録できた日がありません";
   const failure = l.failure ? "前回の失敗: " + l.failure.reason + "（" + l.failure.at + "）。" : "";
   const head = l.gave_up
     ? "今日の応募・面接・採用の日ごとの記録は 3 回続けて失敗したため、自動ではもう試しません（" + last + "）。アプリを再起動すると、もう一度試します。"
     : "応募・面接・採用の日ごとの記録が止まっています（" + last + "）。";
-  return head + "止まっていた日の値は、その日の日付では残りません。" + failure;
+  const keep = l.today_open ? "今日中に記録できなければ、今日の日付では残りません。" : "止まっていた日の値は、その日の日付では残りません。";
+  return unknown + head + keep + failure;
 }
 function ledgerStopHtml(meta) {
   const t = ledgerStopText(meta);

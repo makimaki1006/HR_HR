@@ -187,15 +187,19 @@ export function autoRefreshText(meta: FreshMeta, age: number | null): string {
  */
 export function ledgerStopText(meta: FreshMeta): string {
   const l = meta.ledger;
-  if (l?.unknown != null && l.unknown !== '') return `応募・面接・採用の日ごとの記録が進んでいるかを確かめられません（${l.unknown}）。`;
-  const gaveUp = l?.gave_up === true;
-  if (l?.stalled !== true && !gaveUp) return '';
+  if (l == null) return '';
+  const unknown = l.unknown != null && l.unknown !== '' ? `応募・面接・採用の日ごとの記録が進んでいるかを確かめられません（${l.unknown}）。` : '';
+  const gaveUp = l.gave_up === true;
+  // 3 回失敗してやめたときは、確かめられないときも「もう試しません」を出す
+  if (unknown !== '' && !gaveUp) return unknown;
+  if (!l.stalled && !gaveUp) return '';
   const last = l.last_run != null && l.last_run !== '' ? `最後に記録できたのは ${l.last_run}` : 'まだ記録できた日がありません';
   const failure = l.failure != null ? `前回の失敗: ${l.failure.reason}（${l.failure.at}）。` : '';
   const head = gaveUp
     ? `今日の応募・面接・採用の日ごとの記録は 3 回続けて失敗したため、自動ではもう試しません（${last}）。アプリを再起動すると、もう一度試します。`
     : `応募・面接・採用の日ごとの記録が止まっています（${last}）。`;
-  return `${head}止まっていた日の値は、その日の日付では残りません。${failure}`;
+  const keep = l.today_open === true ? '今日中に記録できなければ、今日の日付では残りません。' : '止まっていた日の値は、その日の日付では残りません。';
+  return `${unknown}${head}${keep}${failure}`;
 }
 
 function LedgerStop({ meta }: { meta: FreshMeta }) {
