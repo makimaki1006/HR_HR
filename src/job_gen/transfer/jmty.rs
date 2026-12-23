@@ -114,7 +114,7 @@ fn fields() -> Vec<Field> {
                     join(
                         &[
                             s.get("キャッチコピー").into(),
-                            part("仕事内容", s.get("仕事内容").into()),
+                            part("仕事内容", s.own("仕事内容")),
                         ],
                         "\n\n",
                     ),
@@ -144,8 +144,8 @@ fn fields() -> Vec<Field> {
                     part(if title.is_empty() { "補足" } else { &title }, text)
                 }));
                 parts.push(part("募集人数", s.people()));
-                parts.push(part("応募方法", s.apply("応募方法")));
-                parts.push(part("応募後の流れ", s.apply("応募後のプロセス")));
+                parts.push(part("応募方法", s.own("応募方法")));
+                parts.push(part("応募後の流れ", s.own("応募後のプロセス")));
                 Made::or_blank(join(&parts, "\n\n"), "元の求人に書かれていません。")
             },
         ),

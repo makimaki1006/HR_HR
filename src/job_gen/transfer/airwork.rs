@@ -404,6 +404,10 @@ fn titled(line: &str) -> bool {
 }
 /// 加入の話ではなく、仕事や会社の事業として保険に触れている行か（「社会保険の手続き」「損害保険代理業」）。
 fn insurance_work(line: &str) -> bool {
+    // 「国民健康保険組合」「建設国保」は、会社の健康保険とは別のものに入る話。
+    if ["国民健康保険", "国保"].iter().any(|w| line.contains(w)) {
+        return false;
+    }
     [
         "事務",
         "手続",
@@ -575,7 +579,8 @@ fn insurance(name: &'static str) -> impl Fn(&Source) -> Made {
             .into_iter()
             .filter(|(_, text)| WORDS.iter().any(|w| text.contains(w)))
             .collect();
-        let mut found = 0;
+        // メリットの印で言っている保険と、文で書いている保険。
+        let (mut tagged, mut stated) = (0, 0);
         let mut unclear: Vec<String> = Vec::new();
         let mut said: Vec<String> = Vec::new();
         for (column, text) in &units {
@@ -591,7 +596,11 @@ fn insurance(name: &'static str) -> impl Fn(&Source) -> Made {
             for line in lines.iter().map(|l| l.trim()).filter(|l| mention(l)) {
                 match insurance_line(line) {
                     Some(bits) if !prose => {
-                        found |= bits;
+                        if *column == "メリット" {
+                            tagged |= bits;
+                        } else {
+                            stated |= bits;
+                        }
                         here = true;
                         said.push(line.to_owned());
                     }
@@ -617,17 +626,30 @@ fn insurance(name: &'static str) -> impl Fn(&Source) -> Made {
                 }
             }
         }
-        if found & bit != 0 && unclear.is_empty() {
+        let own = if !unclear.is_empty() {
+            format!("「{}」とあるため決めていません。", unclear.join("／"))
+        } else if stated != 0 && tagged & !stated != 0 {
+            "メリットの印と、保険の説明で、書いてある保険が違います。".into()
+        } else if stated == 0 && tagged != 0 && s.employment() != "正社員" {
+            // 働く時間で入る保険が変わる。印だけでは、全員が入るか分からない。
+            format!(
+                "雇用形態が「{}」で、保険はメリットの印だけに書いてあります。",
+                s.get("雇用形態")
+            )
+        } else if (tagged | stated) & bit != 0 {
             return Made::new("1");
-        }
-        said.extend(unclear);
-        Made::blank(if said.is_empty() {
+        } else {
+            String::new()
+        };
+        Made::blank(if said.is_empty() && own.is_empty() {
             "元の求人に書かれていません。あり・なしを選んでください。".into()
         } else {
-            format!(
-                "元の求人は「{}」です。あり・なしを選んでください。",
-                said.join("／")
-            )
+            let said = if said.is_empty() {
+                String::new()
+            } else {
+                format!("元の求人は「{}」です。", said.join("／"))
+            };
+            format!("{said}{own}あり・なしを選んでください。")
         })
     }
 }
@@ -713,10 +735,37 @@ fn fixed_overtime(s: &Source) -> Made {
         let mut parts = l.split('。').filter(|p| !plain(p).is_empty()).peekable();
         parts.peek().is_some() && parts.all(|p| none(p) || PAID_APART.is_match(&bare(p)))
     };
-    let mixed = |l: &str| {
-        WORDS.iter().any(|w| l.contains(w)) || overtime(l) && (l.contains('含') || l.contains('込'))
+    // 「飛び込みなし」「見込み」は、給与に含む話ではない。
+    let included = |l: &str| {
+        let l = ["飛び込", "飛込", "見込", "申し込", "申込", "込め", "込んで"]
+            .iter()
+            .fold(l.to_owned(), |l, w| l.replace(w, ""));
+        l.contains('含') || l.contains('込')
+    };
+    let mixed = |l: &str| WORDS.iter().any(|w| l.contains(w)) || overtime(l) && included(l);
+    // 手当の名目で時間外の分を払う書き方（「営業手当（30時間分の時間外手当として）」）。
+    let disguised = |l: &str| {
+        static HOURS: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"\d+\s*時間(?:分|相当)").expect("regex"));
+        let l: String = l.nfkc().collect();
+        // 「残業した分は時間外手当として別途全額支給」は、働いた分を払う説明。
+        l.contains("手当")
+            && !["別途", "全額", "した分"].iter().any(|w| l.contains(w))
+            && (HOURS.is_match(&l)
+                || overtime(&l) && ["として", "相当"].iter().any(|w| l.contains(w)))
     };
     let mut unclear: Vec<&str> = Vec::new();
+    // 固定残業代の言葉が無いほかの項目にも、給与が残業代を含むと読める文があれば聞く。
+    let others = s.units();
+    for (_, text) in others.iter().filter(|(c, text)| {
+        *c != "給与補足" && !c.starts_with("試用・研修") && !WORDS.iter().any(|w| text.contains(w))
+    }) {
+        unclear.extend(text.lines().map(str::trim).filter(|l| {
+            !known(l)
+                && (mixed(l) && ["給", "収", "手当", "残業代"].iter().any(|w| l.contains(w))
+                    || disguised(l))
+        }));
+    }
     for unit in &units {
         let lines = || unit.lines().map(str::trim);
         let mut example = false;
@@ -726,7 +775,7 @@ fn fixed_overtime(s: &Source) -> Made {
             }
             // 「【月収例】」の下の「残業 35 時間込み」は、例の計算の説明。
             let sample = example && !WORDS.iter().any(|w| l.contains(w));
-            if mixed(l) && !known(l) && !heading(l) && !sample {
+            if (mixed(l) || disguised(l)) && !sample && !known(l) && !heading(l) {
                 unclear.push(l);
             }
         }
@@ -1005,11 +1054,130 @@ fn same_terms() -> &'static regex::Regex {
         regex::Regex::new(concat!(
             r"本採用(?:時|後)?と?[^。\n円]{0,12}(?:変更|変わり|違い|差|変動)(?:は|も)?(?:なし|ありません|ございません)",
             r"|(?:条件|待遇|給与)[^。\n円]{0,8}(?:変更|変わり|違い|変動)(?:は|も)?(?:なし|ありません|ございません)",
-            r"|同条件|同待遇|同じ|同一|同様"
+            r"|(?:本採|条件|待遇|給与|正社員|通常)[^。\n円]{0,12}(?:同じ|同一|同様)",
+            r"|同条件|同待遇"
         ))
         .expect("regex")
     });
     &SAME
+}
+/// 試用中の条件に、本採用と違う所・人によって変わる所があると読める書き方か。
+/// 「住宅手当の対象外、その他は本採用と同じ」のように、「同じ」とあっても例外が付いていることがある。
+fn trial_exception(note: &str) -> bool {
+    // 文のどこにあっても、「同じ」を限る言葉。
+    const LIMITS: &[&str] = &[
+        "その他",
+        "そのほか",
+        "その外",
+        "以外",
+        "ほかは",
+        "他は",
+        "他の",
+        "対象外",
+        "適用",
+        "除",
+        "のみ",
+        "だけ",
+        "一部",
+        "ほぼ",
+        "基本的",
+        "原則",
+        "異な",
+        "円",
+        "ただし",
+        "但し",
+        "場合",
+        "変更あり",
+        "変更があ",
+        "変更する",
+        "変わる",
+        "欠勤",
+        "日割",
+    ];
+    // 「同じ」の文を除いた残りにあれば、違う条件の話とみなす言葉。
+    const DIFFERENT: &[&str] = &[
+        "なし",
+        "無し",
+        "ない",
+        "ません",
+        "手当",
+        "賞与",
+        "昇給",
+        "基本給",
+        "時給",
+        "日給",
+        "月給",
+        "年俸",
+        "減",
+        "増",
+        "支給",
+        "日勤",
+        "夜勤",
+        "休み",
+        "契約社員",
+        "有期",
+        "アルバイト",
+        "パート",
+        "変動",
+    ];
+    let text: String = note.nfkc().collect();
+    let text = text
+        .lines()
+        // 契約の期間の行は、試用中の条件ではない。
+        .filter(|l| {
+            !["契約期間", "雇用期間", "期間の定めなし"]
+                .iter()
+                .any(|w| l.contains(w))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let rest = same_terms().replace_all(&text, "").replace("変更なし", "");
+    LIMITS.iter().any(|w| text.contains(w)) || DIFFERENT.iter().any(|w| rest.contains(w))
+}
+/// 試用の列のほかの項目（給与補足・福利厚生など）で、試用・研修中の条件に触れている行。
+/// 「試用期間終了後に支給」も、試用中は付かないということなので含める。
+fn trial_elsewhere_terms(s: &Source) -> Vec<String> {
+    const TRIAL: &[&str] = &["試用", "研修期間", "研修中"];
+    const TERMS: &[&str] = &[
+        "円",
+        "給",
+        "手当",
+        "賞与",
+        "対象",
+        "支給",
+        "夜勤",
+        "日勤",
+        "条件",
+        "待遇",
+        "異な",
+        "契約社員",
+    ];
+    s.units()
+        .into_iter()
+        .filter(|(c, _)| !c.starts_with("試用・研修"))
+        .flat_map(|(_, text)| {
+            let lines: Vec<&str> = text.lines().map(str::trim).collect();
+            lines
+                .iter()
+                .enumerate()
+                .map(
+                    |(i, l)| match lines[i + 1..].iter().find(|n| !n.is_empty()) {
+                        // 「【試用期間中の待遇】」のような見出しだけの行は、下の 1 行と合わせて見せる。
+                        Some(next) if l.ends_with(['】', '＞', '》', '：', ':']) => {
+                            format!("{l}{next}")
+                        }
+                        _ => (*l).to_owned(),
+                    },
+                )
+                .collect::<Vec<_>>()
+        })
+        .filter(|l| {
+            TRIAL.iter().any(|w| l.contains(w))
+                && TERMS.iter().any(|w| l.contains(w))
+                && !l.contains("有給休暇")
+                && (!same_terms().is_match(&l.nfkc().collect::<String>()) || trial_exception(l))
+        })
+        .collect()
 }
 /// 試用中の給与 (形態, 下限, 上限)。
 fn trial_pay(s: &Source) -> (&str, Option<i64>, Option<i64>) {
@@ -1038,38 +1206,30 @@ fn trial_salary(s: &Source) -> Made {
         number(s.get("基本給与 最大")),
     );
     let code = number(s.get("試用・研修時の雇用条件"));
-    let same = same_terms().is_match(&text)
-        && ![
-            "異な",
-            "一部",
-            "ほぼ",
-            "円",
-            "ただし",
-            "但し",
-            "除く",
-            "変動",
-        ]
-        .iter()
-        .any(|w| text.contains(w));
+    let elsewhere = trial_elsewhere_terms(s);
+    let same = same_terms().is_match(&text);
     if lo.is_some() && !kind.is_empty() && (kind, lo, hi) != base && !same_terms().is_match(&text) {
         return Made::new("02");
     }
-    if same && lo.is_none() && code != Some(2) {
-        return Made::new("01");
+    // 例外・別の条件が 1 つでも書いてあれば、「同じ」とは決めない。
+    if lo.is_none() && elsewhere.is_empty() && !trial_exception(&note) {
+        if same && code != Some(2) {
+            return Made::new("01");
+        }
+        if code == Some(1) {
+            return Made::check(
+                "01",
+                "元の求人の「試用・研修時の雇用条件」の番号は 1 で、本採用と同じ条件の求人に付いている番号です。同じか確かめてください。",
+            );
+        }
     }
-    if lo.is_none()
-        && code == Some(1)
-        && !["異な", "円", "変動", "一部"]
-            .iter()
-            .any(|w| text.contains(w))
-    {
-        return Made::check(
-            "01",
-            "元の求人の「試用・研修時の雇用条件」の番号は 1 で、本採用と同じ条件の求人に付いている番号です。同じか確かめてください。",
-        );
-    }
+    let elsewhere = if elsewhere.is_empty() {
+        String::new()
+    } else {
+        format!("ほかの項目に「{}」とあります。", elsewhere.join("／"))
+    };
     Made::blank(format!(
-        "元の求人は「{note}」です。本採用のときと同じかを確かめて選んでください。"
+        "元の求人は「{note}」です。{elsewhere}本採用のときと同じかを確かめて選んでください。"
     ))
 }
 fn overtime_number(column: &'static str) -> impl Fn(&Source) -> Made {
@@ -1321,18 +1481,19 @@ fn fields() -> Vec<Field> {
             if daily_hours(s).is_some() {
                 return Made::new("02");
             }
-            let known = join(
-                &[
-                    s.get("平均稼働時間").to_owned(),
-                    s.get("平均稼働日数").to_owned(),
-                ],
-                "・",
-            );
-            Made::blank(if known.is_empty() {
-                "総労働時間か実働時間のどちらで書くかを選び、下の時間を入れてください。".into()
+            let ask = if s.get("勤務時間").is_empty() {
+                "総労働時間か実働時間のどちらで書くかを選び、下の時間を入れてください。"
             } else {
-                format!("どちらで書くかを選び、下の時間を入れてください。元の求人の平均稼働時間・日数は「{known}」です。")
-            })
+                "元の求人の勤務時間から、1 日の実働を 1 つに決められません。どちらで書くかを選び、下の時間を入れてください。"
+            };
+            // 「1」は、時間・日数を書かなかった求人に付いている数字なので見せない。
+            let average: String = ["平均稼働時間", "平均稼働日数"]
+                .iter()
+                .map(|c| (c, s.get(c)))
+                .filter(|(_, v)| !v.is_empty() && number(v) != Some(1))
+                .map(|(c, v)| format!("元の求人の「{c}」は「{v}」です。"))
+                .collect();
+            Made::blank(format!("{ask}{average}"))
         })
         .need(Yes)
         .options(&[("01", "総労働時間で記載"), ("02", "実働・みなし労働時間で記載")]),
@@ -1483,7 +1644,9 @@ fn fields() -> Vec<Field> {
                 if let Some(made) = s.contract() {
                     let text = plain(&made.value);
                     // 正社員で定めが無ければ、書く欄ではない。仕事内容に続けた補足に「期間の定めなし」が残る。
-                    if regular && made.reason.is_none() && text.starts_with("期間の定めなし") {
+                    if regular && made.reason.is_none() && ["期間の定めなし", "期間の定め無し", "無期"]
+                            .iter()
+                            .any(|w| text.starts_with(w)) {
                         Made::default()
                     } else {
                         made
@@ -1569,7 +1732,7 @@ fn fields() -> Vec<Field> {
             "応募方法・応募後のプロセス",
             |s| {
                 Made::new(join(
-                    &[s.apply("応募方法"), s.apply("応募後のプロセス")],
+                    &[s.own("応募方法"), s.own("応募後のプロセス")],
                     "\n",
                 ))
             },

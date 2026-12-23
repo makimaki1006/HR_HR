@@ -113,8 +113,8 @@ fn row(s: &Source) -> Row {
 fn work(s: &Source) -> String {
     let mut parts = vec![s.get("キャッチコピー").to_owned(), s.work_with_items()];
     for (title, text) in [
-        ("応募方法", s.apply("応募方法")),
-        ("応募後の流れ", s.apply("応募後のプロセス")),
+        ("応募方法", s.own("応募方法")),
+        ("応募後の流れ", s.own("応募後のプロセス")),
     ] {
         if !text.is_empty() {
             parts.push(format!("【{title}】\n{text}"));

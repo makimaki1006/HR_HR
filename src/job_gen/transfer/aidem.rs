@@ -226,7 +226,7 @@ fn fields() -> Vec<Field> {
             "仕事内容",
             Text,
             "仕事内容",
-            copy("仕事内容"),
+            |s| Made::or_blank(s.own("仕事内容"), "元の求人に書かれていません。"),
         ),
         Field::new(
             "仕事の内容と条件",
@@ -389,7 +389,13 @@ fn fields() -> Vec<Field> {
                     let hit = s.get("給与形態") == kind
                         && number(s.get("基本給与 最小")).is_some_and(|n| n >= line);
                     // 額に条件が付く求人では、下限の額だけで「○円以上」と言い切らない。
+                    // 固定残業代や手当を含む額も、基本の給与で届くとは限らない。
                     let conditional = s.get("給与補足").lines().any(lower_pay)
+                        || !s.overtime_text("").is_empty()
+                        || s.get("給与補足").lines().any(|l| {
+                            ["含", "込"].iter().any(|w| l.contains(w))
+                                && ["残業", "時間外", "手当"].iter().any(|w| l.contains(w))
+                        })
                         || (1..=3).any(|n| !s.get(&format!("条件付き給与{n} 条件")).is_empty())
                         || !s.get("試用・研修期の基本給与 最小").is_empty();
                     if hit && conditional {
@@ -419,7 +425,7 @@ fn fields() -> Vec<Field> {
             "応募方法・応募後のプロセス",
             |s| {
                 Made::or_blank(
-                    join(&[s.apply("応募方法"), s.apply("応募後のプロセス")], "\n"),
+                    join(&[s.own("応募方法"), s.own("応募後のプロセス")], "\n"),
                     "元の求人に、応募方法の説明がありません。",
                 )
             },
