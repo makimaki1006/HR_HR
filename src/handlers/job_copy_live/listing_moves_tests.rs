@@ -474,6 +474,10 @@ fn an_end_written_by_the_medium_is_confirmed_and_replacements_are_told_apart() {
     ]);
     records[3].title = records[0].title.clone();
     records[3].deal_ids.clear();
+    for i in [1, 4] {
+        records[i].title = Some(format!("合成の配送ドライバー{i}"));
+        records[i].municipality = Some("合成市".into());
+    }
     let ended: &[(&str, &str)] = &[("10-18T12", "公開終了")];
     let logs = [
         stated("1", ended),
@@ -525,22 +529,168 @@ fn a_listing_prepared_as_private_is_new_when_it_first_goes_live() {
 }
 
 #[test]
-fn finished_contracts_do_not_count_and_stage_ids_decide() {
-    let deal = |stage: &str| Deal {
-        pipeline: Some("21596025".into()),
+fn a_swap_needs_the_same_place_and_a_near_job() {
+    assert_eq!(job_kind("段ボール製造工場の一般事務スタッフ"), Some("事務"));
+    assert_eq!(
+        job_kind("金属製品の営業サポート（未経験歓迎）"),
+        Some("事務")
+    );
+    assert_eq!(job_kind("ルート営業（配送あり）"), Some("営業"));
+    assert_eq!(job_kind("オープニングスタッフ"), None);
+
+    let mut records = rows(&[
+        ("1", HRH, "公開終了", "2026-10-19", "A"),
+        ("2", HRH, "公開終了", "2026-10-19", "A"),
+        ("3", HRH, "公開終了", "2026-10-19", "A"),
+        ("4", HRH, "公開終了", "2026-10-19", "A"),
+        ("5", HRH, "公開終了", "2026-10-19", "A"),
+        ("11", HRH, "公開中", "2026-10-19", "A"),
+        ("12", HRH, "公開中", "2026-10-19", "A"),
+    ]);
+    for (i, title, city) in [
+        (0, "大型ドライバー", "合成市"),
+        (1, "大型ドライバー", "別の市"),
+        (2, "製造スタッフ", "合成市"),
+        (3, "オープニングスタッフ", "合成市"),
+        // 番号だけ変えて載せ替えた。載せ替え先は、製造スタッフの代わりには数えない。
+        (4, "組立スタッフ", "合成市"),
+        (5, "ルート配送ドライバー", "合成市"),
+        (6, "組立スタッフ", "合成市"),
+    ] {
+        records[i].title = Some(title.into());
+        records[i].municipality = Some(city.into());
+    }
+    let ended: &[(&str, &str)] = &[("10-18T12", "公開終了")];
+    let mut logs = ["1", "2", "3", "4", "5"]
+        .map(|id| stated(id, ended))
+        .to_vec();
+    logs.extend(["11", "12"].map(|id| log(id, &[], &[("10-19T00", "公開中")])));
+    let moves = case(&records, &logs, &companies()).run();
+    let found: Vec<_> = moves
+        .ended
+        .iter()
+        .map(|r| (r.id.as_str(), r.replaced))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("1", Some("other")),
+            ("2", None),
+            ("3", None),
+            ("4", None),
+            ("5", Some("same"))
+        ]
+    );
+}
+
+#[test]
+fn a_continued_contract_is_followed_by_the_next_one_of_the_same_company() {
+    let deal = |id: &str, pipeline: &str, stage: &str| Deal {
+        id: id.into(),
+        pipeline: Some(pipeline.into()),
         stage: Some(stage.into()),
         ..Default::default()
     };
-    // 解約済（充足）は HubSpot では未完了、オプションは完了になっている。
-    assert!(contract_over(&deal("90598807"), true));
-    assert!(!contract_over(&deal("1049738304"), false));
-    assert!(contract_over(
-        &Deal {
-            pipeline: Some("743961896".into()),
-            ..deal("x")
+    let deals = [
+        deal("1", "21596025", CONTINUED_STAGE),
+        // 解約済（充足）は HubSpot では未完了だが、終わり。
+        deal("2", "21596025", "90598807"),
+        deal("9", "21596025", "1049738304"),
+        deal("10", "21596025", "1049738304"),
+        // 次の契約が無い会社と、解約済しか無い会社の継続済は、まだ契約中とみなす。
+        deal("3", "21596025", CONTINUED_STAGE),
+        deal("4", "21596025", "90598807"),
+        // 1記事納品完了は途中、納品完了（全記事）は終わり。
+        deal("5", "743961896", "1082007424"),
+        deal("6", "743961896", "1082007429"),
+    ];
+    let mut map = home::CompanyMap::default();
+    for (id, company) in [("1", "x"), ("9", "x"), ("10", "x"), ("3", "y"), ("4", "y")] {
+        map.deal_company.insert(id.into(), company.into());
+    }
+    assert_eq!(
+        successors(&deals, Some(&map)),
+        BTreeMap::from([("1", "10")])
+    );
+    assert!(successors(&deals, None).is_empty());
+    let over: Vec<_> = deals
+        .iter()
+        .filter(|d| contract_over(d))
+        .map(|d| d.id.as_str())
+        .collect();
+    assert_eq!(over, ["2", "4", "6"]);
+
+    // 前の契約にだけ結び付いた求人の終了は、次の契約の案件に出る。
+    let mut records = rows(&[("1", HRH, "公開終了", "2026-10-19", "1")]);
+    records.extend(rows(&[("2", HRH, "公開終了", "2026-10-19", "3")]));
+    let logs = [
+        stated("1", &[("10-18T12", "公開終了")]),
+        stated("2", &[("10-18T12", "公開終了")]),
+    ];
+    let moves = compute(
+        &Input {
+            records: &records,
+            deals: &deals,
+            index_at: at("10-19T00"),
+            logs: &logs,
+            logs_at: at("10-20T00"),
+            companies: Some(&map),
+            sheets: &vec![],
+            pages: &Pages::new("checking"),
+            now: at("10-20T03"),
         },
-        false
-    ));
+        |_| true,
+    );
+    let found: Vec<_> = moves.ended.iter().map(|r| r.deals[0].id.as_str()).collect();
+    assert_eq!(found, ["10", "3"]);
+}
+
+#[tokio::test]
+async fn pages_that_vanish_all_at_once_are_not_counted() {
+    use axum::{extract::Path, http::StatusCode, routing::get, routing::post, Json, Router};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let site = base.clone();
+    // 求人 ID 1〜9 はページなし、10 以降はあり、403 は断られる。
+    let app = Router::new()
+        .route(
+            "/crm/v3/objects/0-420/batch/read",
+            post(move |Json(body): Json<Value>| async move {
+                let rows: Vec<Value> = body["inputs"].as_array().unwrap().iter().map(|x| {
+                    let id = x["id"].as_str().unwrap();
+                    json!({"id": id, "properties": {"url_reclogi": format!("{site}/job-data/{id}")}})
+                }).collect();
+                Json(json!({ "results": rows }))
+            }),
+        )
+        .route(
+            "/job-data/{id}",
+            get(|Path(id): Path<u16>| async move {
+                match id {
+                    1..=9 => StatusCode::NOT_FOUND,
+                    403 => StatusCode::FORBIDDEN,
+                    _ => StatusCode::OK,
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let service = JobReadService::for_test(base);
+    let read = |ids: Vec<u16>, known: Vec<u16>| {
+        let service = service.clone();
+        async move {
+            let text = |v: Vec<u16>| v.into_iter().map(|i| i.to_string());
+            let rows: Vec<_> = text(ids).map(|i| (i.clone(), i)).collect();
+            read_pages(&service, &rows, &text(known).collect(), Duration::ZERO)
+                .await
+                .map(|gone| gone.len())
+        }
+    };
+    assert_eq!(read((8..20).collect(), vec![]).await, Ok(2));
+    assert!(read((1..10).collect(), vec![]).await.is_err());
+    assert!(read((1..20).collect(), vec![]).await.is_err());
+    // 前から無いと分かっているページは、急に無くなったことにしない。
+    assert_eq!(read((1..20).collect(), (1..9).collect()).await, Ok(9));
+    assert!(read(vec![10, 403], vec![]).await.is_err());
 }
 
 #[test]

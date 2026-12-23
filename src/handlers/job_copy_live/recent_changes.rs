@@ -16,8 +16,9 @@ const PROPERTIES: &[&str] = &[
 const STATUS: &str = "kyuujin_status";
 /// 直近の取り込みで媒体の一覧にあったか。終了と記録したときに false なら、一覧から消えたことからの判定。
 const LISTED: &str = "konkai_csv_kenshutsu_flag";
-/// 取り込み側は、公開中に戻した求人の終了日を空にする。前回と今回の間に終わって戻った求人も、これで値が変わる。
-const ENDED_ON: &str = "keisaishuuryounichi";
+/// 今の段階に入った時刻。段階は状態と一緒に動き、終わって戻るたびに HubSpot がこの時刻を書き直す。
+/// 状態や終了日は戻ると前と同じ値になるので、前回と今回の間に終わって戻った求人はこれで見つける。
+const ENTERED: &str = "hs_v2_date_entered_current_stage";
 pub(super) const LIVE: &str = "公開中";
 pub(super) const ENDED: &str = "公開終了";
 /// HubSpot が返す履歴の件数の上限。これに達していれば、一番古い記録は「最初の値」とは限らない。
@@ -321,7 +322,7 @@ struct Stats {
 fn digest(properties: &Value) -> u32 {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    for key in PROPERTIES.iter().chain(&[LISTED, ENDED_ON]) {
+    for key in PROPERTIES.iter().chain(&[LISTED, ENTERED]) {
         let value = properties[*key].as_str().unwrap_or("");
         hash.update((value.len() as u64).to_be_bytes());
         hash.update(value.as_bytes());
@@ -347,7 +348,7 @@ async fn candidates(
     let properties: Vec<&str> = PROPERTIES
         .iter()
         .copied()
-        .chain([LISTED, ENDED_ON])
+        .chain([LISTED, ENTERED])
         .collect();
     let mut ranges = vec![(start, end)];
     let mut found = BTreeMap::new();

@@ -736,4 +736,10 @@ fn only_listings_whose_values_changed_are_read_again() {
     };
     assert_eq!(to_read(&now, &before), ["2", "3", "4"]);
     assert_eq!(to_read(&now, &Seen::default()).len(), 4);
+    // 前回と今回の間に終わって戻った求人は、状態は前と同じでも、段階に入った時刻が変わる。
+    let entered = |at: &str| digest(&json!({STATUS:LIVE, ENTERED:at}));
+    assert_ne!(
+        entered("2026-10-15T00:00:00Z"),
+        entered("2026-10-16T00:00:00Z")
+    );
 }

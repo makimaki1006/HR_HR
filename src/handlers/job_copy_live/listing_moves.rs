@@ -32,11 +32,19 @@ const SOURCE_STOP_DAYS: i64 = 3;
 const UNSEEN_DAYS: i64 = 7;
 /// 公開中の求人が残っていないアカウントの取得が止まってからこの日数を過ぎたら、もう使っていないとみなして知らせない。
 const UNUSED_DAYS: i64 = 30;
-/// 同じ案件・同じ媒体で、終わる前後この時間以内に別の求人を公開していれば、入れ替えとみなす。
+/// 同じ案件・同じ媒体で、終わる前後この時間以内に、同じ場所・近い職種の別の求人を公開していれば、入れ替えとみなす。
 const SWAP_HOURS: i64 = 48;
-/// リクロジ_納品管理のステージのうち、契約が終わったもの（解約済の 4 つと、次の契約へ移った「継続済」）。
-/// HubSpot の「完了」の印は実態と合わない（「オプション」「基本料プラン」が完了、「解約済（充足）」が未完了）ため、ID で見る。
-const OVER_STAGES: [&str; 5] = ["1016664339", "90598807", "52016159", "52016158", "66848546"];
+/// 契約が終わったステージ（リクロジ_納品管理の解約済の 4 つと、請負契約_納品管理の「納品完了（全記事）」）。
+/// HubSpot の「完了」の印は実態と合わない（「オプション」「基本料プラン」「1記事納品完了」が完了、「解約済（充足）」が未完了）ため、ID で見る。
+const OVER_STAGES: [&str; 5] = [
+    "1016664339",
+    "90598807",
+    "52016159",
+    "52016158",
+    "1082007429",
+];
+/// 「継続済」。次の契約の案件が同じ会社にあれば終わり（`successors`）、無ければまだ契約中とみなす。
+const CONTINUED_STAGE: &str = "66848546";
 const LIVE: &str = "掲載中";
 
 /// 終わったことをどこまで確かめたか。
@@ -91,7 +99,8 @@ pub(super) struct ListingMove {
     /// 公開が終わった求人だけ。
     end_state: Option<ListingEndState>,
     /// 公開が終わった求人だけ。代わりの求人: same = 同じ題名・場所の求人が別の番号で掲載中（載せ替え）/
-    /// other = 同じ案件・同じ媒体で、前後 SWAP_HOURS 時間以内に別の求人を公開（入れ替え）。null は代わりが見当たらない。
+    /// other = 同じ案件・同じ媒体で、前後 SWAP_HOURS 時間以内に、同じ場所・近い職種の別の求人を公開（入れ替え）。
+    /// null は代わりが見当たらない。
     #[ts(type = "'same' | 'other' | null")]
     replaced: Option<&'static str>,
     /// 初めて取り込んだときにもう公開中だった求人（前の状態が分からない）。
@@ -264,15 +273,143 @@ fn kind(seq: &[&StatusStep]) -> Kind {
         None => Kind::Left(seq[i + 1].at),
     }
 }
-/// 契約が終わった案件か。`active` = HubSpot の「完了」の印（分からなければ true）。
-fn contract_over(deal: &Deal, active: bool) -> bool {
-    if deal.pipeline.as_deref() == Some("21596025") {
-        return deal
-            .stage
-            .as_deref()
-            .is_some_and(|stage| OVER_STAGES.contains(&stage));
+fn contract_over(deal: &Deal) -> bool {
+    deal.stage
+        .as_deref()
+        .is_some_and(|stage| OVER_STAGES.contains(&stage))
+}
+/// 「継続済」の案件 → 同じ会社の、いま契約中の案件（いくつもあれば一番新しいもの）。
+fn successors<'a>(
+    deals: &'a [Deal],
+    companies: Option<&home::CompanyMap>,
+) -> BTreeMap<&'a str, &'a str> {
+    let company_of = |deal: &Deal| companies.and_then(|m| m.deal_company.get(&deal.id));
+    let continued = |deal: &Deal| deal.stage.as_deref() == Some(CONTINUED_STAGE);
+    let number = |id: &str| id.parse::<u64>().unwrap_or(0);
+    let open = || {
+        deals
+            .iter()
+            .filter(|d| is_delivery(d.pipeline.as_deref()) && !contract_over(d))
+    };
+    let mut newest: BTreeMap<&String, &str> = BTreeMap::new();
+    for deal in open().filter(|d| !continued(d)) {
+        if let Some(company) = company_of(deal) {
+            let id = newest.entry(company).or_insert(&deal.id);
+            if number(&deal.id) > number(id) {
+                *id = &deal.id;
+            }
+        }
     }
-    !active
+    open()
+        .filter(|d| continued(d))
+        .filter_map(|d| Some((d.id.as_str(), *newest.get(company_of(d)?)?)))
+        .collect()
+}
+/// 求人名の終わりに近い言葉で決める、大まかな職種。「製造工場の一般事務」は事務。
+/// 決めきれない求人名は None（入れ替えとはみなさず、人が確かめる側に残す）。
+fn job_kind(title: &str) -> Option<&'static str> {
+    const KINDS: [(&str, &[&str]); 16] = [
+        (
+            "運転",
+            &[
+                "ドライバー",
+                "運転",
+                "配送",
+                "配達",
+                "集荷",
+                "乗務員",
+                "トレーラー",
+                "パッカー車",
+            ],
+        ),
+        (
+            "倉庫",
+            &[
+                "倉庫",
+                "ピッキング",
+                "軽作業",
+                "フォークリフト",
+                "仕分け",
+                "梱包",
+                "検品",
+            ],
+        ),
+        (
+            "製造",
+            &[
+                "製造",
+                "組立",
+                "組み立て",
+                "加工",
+                "機械オペ",
+                "溶接",
+                "塗装",
+                "包装",
+                "工場内作業",
+            ],
+        ),
+        ("品質", &["品質管理", "品質保証"]),
+        ("営業", &["営業"]),
+        (
+            "事務",
+            &[
+                "事務",
+                "営業サポート",
+                "営業アシスタント",
+                "経理",
+                "総務",
+                "受付",
+                "電話対応",
+                "データ入力",
+            ],
+        ),
+        (
+            "接客",
+            &[
+                "接客",
+                "販売",
+                "レジ",
+                "フロア",
+                "ホール",
+                "カフェ",
+                "運営スタッフ",
+            ],
+        ),
+        ("調理", &["調理", "キッチン", "厨房", "栄養士"]),
+        ("設備", &["点検", "メンテナンス", "整備", "保守", "修理"]),
+        ("技術", &["エンジニア", "設計", "開発", "プログラマ"]),
+        ("工事", &["工事", "施工", "現場監督", "土木", "大工"]),
+        ("配車", &["配車", "運行管理"]),
+        ("清掃", &["清掃", "クリーニング"]),
+        ("介護", &["介護", "ヘルパー"]),
+        ("看護", &["看護"]),
+        ("警備", &["警備"]),
+    ];
+    let title: String = title.nfkc().collect();
+    // 「（未経験歓迎）」などの添え書きは見ない。
+    let (mut text, mut depth) = (String::new(), 0);
+    for c in title.chars() {
+        match c {
+            '(' | '【' => depth += 1,
+            ')' | '】' => depth = (depth - 1).max(0),
+            c if depth == 0 => text.push(c),
+            _ => {}
+        }
+    }
+    KINDS
+        .iter()
+        .flat_map(|(kind, words)| words.iter().map(move |word| (kind, word)))
+        // 同じ所で終わる言葉は長い方。
+        .filter_map(|(kind, word)| Some((text.rfind(word)? + word.len(), word.len(), *kind)))
+        .max()
+        .map(|(_, _, kind)| kind)
+}
+/// `new` は `old` の代わりと言えるか: 同じ場所で、職種が近い。どちらかが分からなければ言えない。
+fn stands_in(new: &Listing, old: &Listing) -> bool {
+    let kind = |row: &Listing| row.title.as_deref().and_then(job_kind);
+    let same_indeed = old.indeed_title.is_some() && old.indeed_title == new.indeed_title;
+    place(old).is_some_and(|p| Some(normalize(&p)) == place(new).map(|p| normalize(&p)))
+        && (same_indeed || kind(old).is_some_and(|k| Some(k) == kind(new)))
 }
 fn place(row: &Listing) -> Option<String> {
     let place = [&row.prefecture, &row.municipality]
@@ -329,18 +466,27 @@ pub(super) fn compute(input: &Input, in_scope: impl Fn(&str) -> bool) -> Listing
     let last = last_seen(records);
     let by_id: BTreeMap<&str, &Listing> = records.iter().map(|r| (r.id.as_str(), r)).collect();
     let company_of = |deal: &str| companies.and_then(|m| m.deal_company.get(deal));
+    let next = successors(input.deals, companies);
     // 契約中の、納品管理の案件。
     let contracts: Vec<&Deal> = input
         .deals
         .iter()
         .filter(|d| is_delivery(d.pipeline.as_deref()))
-        .filter(|d| {
-            let active = companies
-                .and_then(|m| m.deal_info.get(&d.id))
-                .is_none_or(|info| info.active);
-            !contract_over(d, active)
-        })
+        .filter(|d| !contract_over(d) && !next.contains_key(d.id.as_str()))
         .collect();
+    let contract_ids: BTreeSet<&str> = contracts.iter().map(|d| d.id.as_str()).collect();
+    // 求人の契約中の案件。古い求人は前の契約（継続済）に結び付いたままのことがあるので、そのときは次の契約の案件で見る。
+    let deals_of = |row: &Listing| -> BTreeSet<&str> {
+        let ids = || row.deal_ids.iter().map(String::as_str);
+        let direct: BTreeSet<&str> = ids()
+            .filter_map(|id| contract_ids.get(id).copied())
+            .collect();
+        if direct.is_empty() {
+            ids().filter_map(|id| next.get(id).copied()).collect()
+        } else {
+            direct
+        }
+    };
     // そのうち、担当の範囲のもの。
     let deals: BTreeMap<&str, ListingMoveDeal> = contracts
         .iter()
@@ -381,15 +527,29 @@ pub(super) fn compute(input: &Input, in_scope: impl Fn(&str) -> bool) -> Listing
         .filter(|r| live_of(r))
         .filter_map(same_key)
         .collect();
-    let mut opened: BTreeMap<(&str, &str), Vec<DateTime<Utc>>> = BTreeMap::new();
+    // 載せ替えた先の求人は、別の終わった求人の代わりには数えない。
+    let moved_keys: BTreeSet<SameKey> = logs
+        .iter()
+        .filter_map(|log| by_id.get(log.id.as_str()))
+        .filter(|r| !live_of(r))
+        .filter_map(|r| same_key(r))
+        .collect();
+    type Opened<'a> = Vec<(DateTime<Utc>, &'a Listing)>;
+    let mut opened: BTreeMap<(&str, &str), Opened> = BTreeMap::new();
     for log in logs {
         let seq: Vec<&StatusStep> = log.before.iter().chain(&log.steps).collect();
-        let Some(row) = by_id.get(log.id.as_str()).filter(|r| live_of(r)) else {
+        let Some(row) = by_id
+            .get(log.id.as_str())
+            .filter(|r| live_of(r) && same_key(r).is_none_or(|key| !moved_keys.contains(&key)))
+        else {
             continue;
         };
         if let (Kind::Published | Kind::Returned, Some(step)) = (kind(&seq), seq.last()) {
-            for deal in &row.deal_ids {
-                opened.entry((deal, row.media)).or_default().push(step.at);
+            for deal in deals_of(row) {
+                opened
+                    .entry((deal, row.media))
+                    .or_default()
+                    .push((step.at, row));
             }
         }
     }
@@ -397,11 +557,11 @@ pub(super) fn compute(input: &Input, in_scope: impl Fn(&str) -> bool) -> Listing
         if same_key(row).is_some_and(|key| live_keys.contains(&key)) {
             return Some("same");
         }
-        row.deal_ids
+        deals_of(row)
             .iter()
-            .filter_map(|deal| opened.get(&(deal.as_str(), row.media)))
+            .filter_map(|deal| opened.get(&(*deal, row.media)))
             .flatten()
-            .any(|t| (*t - at).num_hours().abs() <= SWAP_HOURS)
+            .any(|(t, new)| (*t - at).num_hours().abs() <= SWAP_HOURS && stands_in(new, row))
             .then_some("other")
     };
     let (mut published, mut ended, mut returned) = (vec![], vec![], vec![]);
@@ -422,10 +582,9 @@ pub(super) fn compute(input: &Input, in_scope: impl Fn(&str) -> bool) -> Listing
         if live_of(row) != (step.value == LIVE_RAW) {
             continue;
         }
-        let mine: Vec<&ListingMoveDeal> = row
-            .deal_ids
+        let mine: Vec<&ListingMoveDeal> = deals_of(row)
             .iter()
-            .filter_map(|id| deals.get(id.as_str()))
+            .filter_map(|id| deals.get(id))
             .collect();
         if mine.is_empty() {
             continue;
@@ -463,8 +622,8 @@ pub(super) fn compute(input: &Input, in_scope: impl Fn(&str) -> bool) -> Listing
                 } else {
                     ListingEndState::Confirmed
                 };
-                for deal in &row.deal_ids {
-                    if !deals.contains_key(deal.as_str()) {
+                for deal in deals_of(row) {
+                    if !deals.contains_key(deal) {
                         continue;
                     }
                     left.entry(deal)
@@ -496,15 +655,13 @@ pub(super) fn compute(input: &Input, in_scope: impl Fn(&str) -> bool) -> Listing
     let live_deals: BTreeSet<&str> = records
         .iter()
         .filter(|row| live_of(row) || row.publication_status.as_deref() == Some(LIVE))
-        .flat_map(|row| row.deal_ids.iter().map(String::as_str))
+        .flat_map(&deals_of)
         .collect();
     // 会社ごとの、契約中の案件に結び付いた掲載中の求人の数。
     let mut company_live: BTreeMap<&String, BTreeSet<&str>> = BTreeMap::new();
-    let contract_ids: BTreeSet<&str> = contracts.iter().map(|d| d.id.as_str()).collect();
     for row in records.iter().filter(|r| live_of(r)) {
-        for deal in &row.deal_ids {
-            if let Some(company) = company_of(deal).filter(|_| contract_ids.contains(deal.as_str()))
-            {
+        for deal in deals_of(row) {
+            if let Some(company) = company_of(deal) {
                 company_live.entry(company).or_default().insert(&row.id);
             }
         }
@@ -546,7 +703,7 @@ pub(super) fn compute(input: &Input, in_scope: impl Fn(&str) -> bool) -> Listing
         let mine: Vec<(&Listing, bool)> = records
             .iter()
             .filter(|r| r.media == media)
-            .filter(|r| r.deal_ids.iter().any(|d| deals.contains_key(d.as_str())))
+            .filter(|r| deals_of(r).iter().any(|d| deals.contains_key(d)))
             .map(|r| (r, live_of(r)))
             .collect();
         let live = mine.iter().filter(|(_, live)| *live).count();
@@ -585,8 +742,8 @@ pub(super) fn compute(input: &Input, in_scope: impl Fn(&str) -> bool) -> Listing
         let stopped_companies: BTreeSet<String> = mine
             .iter()
             .filter(|(r, _)| media == "airwork" && halted_groups.contains(&group(r)))
-            .flat_map(|(r, _)| &r.deal_ids)
-            .filter_map(|d| deals.get(d.as_str())?.company.clone())
+            .flat_map(|(r, _)| deals_of(r))
+            .filter_map(|d| deals.get(d)?.company.clone())
             .collect();
         let whole = last
             .iter()
@@ -716,6 +873,10 @@ impl Pages {
 }
 const PAGES_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const PAGES_FAILURE_TTL: Duration = Duration::from_secs(60 * 60);
+/// 前に確かめた回から、この件数以上、かつ残っていたページの 1/PAGES_LOST_SHARE を超えて無くなっていたら、
+/// 求人が終わったのではなく媒体の側の変化（URL の形が変わった・保守中）とみなして数えない。
+const PAGES_LOST_MIN: usize = 5;
+const PAGES_LOST_SHARE: usize = 3;
 /// 1 回に見るのは掲載中の求人だけ。1 秒に 1 件まで。
 const PAGES_MAX: usize = 500;
 const PAGE_GAP: Duration = Duration::from_secs(1);
@@ -762,7 +923,8 @@ fn pages(service: &JobReadService, records: &[Listing]) -> Arc<Pages> {
         service.hs = service.hs.background();
         tokio::spawn(async move {
             let _running = Running;
-            let read = read_pages(&service, &rows, PAGE_GAP).await;
+            let known = lock().done.as_ref().map(|d| d.1.gone.clone());
+            let read = read_pages(&service, &rows, &known.unwrap_or_default(), PAGE_GAP).await;
             let mut cache = lock();
             let next = match (read, &cache.done) {
                 (Ok(gone), _) => Pages {
@@ -790,10 +952,11 @@ fn pages(service: &JobReadService, records: &[Listing]) -> Arc<Pages> {
         .as_ref()
         .map_or_else(|| Arc::new(Pages::new("checking")), |d| d.1.clone())
 }
-/// `rows` = (HubSpot の求人 ID, 媒体の求人 ID)。ログインはしない。403・429 で弾かれたら、そこで止める（回避しない）。
+/// `rows` = (HubSpot の求人 ID, 媒体の求人 ID)。`known` = 前の回でページが無かった求人。ログインはしない。403・429 で弾かれたら、そこで止める（回避しない）。
 async fn read_pages(
     service: &JobReadService,
     rows: &[(String, String)],
+    known: &BTreeSet<String>,
     gap: Duration,
 ) -> Result<BTreeSet<String>, &'static str> {
     let ids: Vec<String> = rows.iter().map(|(id, _)| id.clone()).collect();
@@ -837,6 +1000,11 @@ async fn read_pages(
     // ほとんど開けなかった回は、求人ではなく通信や媒体の側の問題。
     if read * 2 < rows.len() {
         return Err("開けないページが多い");
+    }
+    let lost = gone.difference(known).count();
+    let left = read - (gone.len() - lost);
+    if lost >= PAGES_LOST_MIN && lost * PAGES_LOST_SHARE > left {
+        return Err("一度に多くのページが無くなった");
     }
     Ok(gone)
 }
