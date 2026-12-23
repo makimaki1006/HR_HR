@@ -1,7 +1,15 @@
 //! 営業KPI の日次同期: 1 回の実行 (Python `sync_daily.py` の `main`)。
 //!
-//! **全部を数え終えてから書く**。途中で失敗したら何も書かない (前回の表が残る)。
+//! **全部を数え・読み終えて、確かめてから書く**。途中で失敗したら何も書かない (前回の表が残る)。
 //! 取得条件 (`KPI営業_取得条件`) は最後に書くので、画面の「取得時刻」は書けた所までを指す。
+//!
+//! 書く前に止めるもの (2026-12-23 のレビュー):
+//! - 前から持つ表 (決定者・週次・架電日次・保管用・架電の取得) を読んだ行数が、前回書いた行数より大きく減っている
+//! - 商談・メンバー・架電リスト・リスト在庫が 0 行
+//! - 別の書き手 (Actions の Python など) が、前回 HR_HR が書いた後に取得条件を書いている、
+//!   または実行中に書いた (`allow_other_writer` で外せる。最初の 1 回は止めない)
+//! - 書き先を編集できない (Drive の canEdit)
+//!
 //! `KPI営業_` で始まるシートしか確かめない・書かない (`_consulting_nightly_lock` のように、
 //! 正しく空のシートを失敗と数えた 12/22・12/23 の誤判定を持ち込まない)。
 
@@ -29,6 +37,19 @@ use crate::handlers::sales_kpi::{
 use crate::hubspot::{HubSpotClient, HubSpotError};
 
 pub const SHEET_LIST_GROUPS: &str = "KPI営業_リスト区分";
+/// 日ごとに架電を最後に取った時刻 (止まっていた日・途中の数のまま残った日を見つけるため)
+pub const SHEET_KADEN_FETCHED: &str = "KPI営業_架電の取得";
+pub const KADEN_FETCHED_HEADER: [&str; 2] = ["日付", "取得時刻"];
+/// 取得条件の「取得元」に書く名前
+pub const OUR_SOURCE: &str = "HR_HR sales_kpi_sync";
+/// 取得条件に残す、HR_HR が最後に書いた時刻 (別の書き手に気づくため)
+pub const OUR_MARK: &str = "HR_HRの最後の書き込み";
+/// 取得条件に残す、前回書いた行数 (`行数:シート名`)
+const COUNT_PREFIX: &str = "行数:";
+/// 架電を取り直す日数 (直近)。Zoom の通話ログは 1 日ずつ読む
+pub const KADEN_REDO_DAYS: i64 = 14;
+/// 架電の取得の記録を残す日数
+const KADEN_FETCHED_KEEP_DAYS: i64 = 60;
 pub const KADEN_HEADER: [&str; 7] = [
     "日付",
     "ownerId",
@@ -55,6 +76,10 @@ pub struct Plan {
     pub weekly: bool,
     /// 架電リスト担当別を全担当者で数え直す (`--kaden-owner-full-scan`)
     pub owner_full_scan: bool,
+    /// 架電を取るとき、直近この日数のうち取れていない日・途中の日も取り直す (0 なら取り直さない)
+    pub redo_days: i64,
+    /// 別の書き手が書いていても止めない (手で確かめたときだけ)
+    pub allow_other_writer: bool,
 }
 
 impl Plan {
@@ -65,6 +90,8 @@ impl Plan {
             kaden_days: vec![today - Duration::days(1), today],
             weekly: true,
             owner_full_scan: false,
+            redo_days: KADEN_REDO_DAYS,
+            allow_other_writer: false,
         }
     }
 
@@ -75,6 +102,8 @@ impl Plan {
             kaden_days: vec![today],
             weekly: true,
             owner_full_scan: false,
+            redo_days: KADEN_REDO_DAYS,
+            allow_other_writer: false,
         }
     }
 }
@@ -86,6 +115,11 @@ pub enum RunError {
     Zoom(String),
     /// 設定・材料の不足 (名簿が読めない等)
     Input(String),
+    /// 書く前の確かめで止めた (`kind` はログ・取得条件に残す短い種類)
+    Stopped {
+        kind: &'static str,
+        why: String,
+    },
 }
 
 impl std::fmt::Display for RunError {
@@ -95,6 +129,7 @@ impl std::fmt::Display for RunError {
             RunError::HubSpot(e) => write!(f, "HubSpot: {e}"),
             RunError::Zoom(e) => write!(f, "Zoom: {e}"),
             RunError::Input(e) => write!(f, "{e}"),
+            RunError::Stopped { why, .. } => write!(f, "{why}"),
         }
     }
 }
@@ -110,6 +145,34 @@ impl RunError {
             RunError::HubSpot(e) => e.kind.to_string(),
             RunError::Zoom(_) => "zoom".into(),
             RunError::Input(_) => "input".into(),
+            RunError::Stopped { kind, .. } => (*kind).into(),
+        }
+    }
+}
+
+impl RunError {
+    /// 取得条件の「同期の失敗」に書く、画面に出してよい短い文
+    pub fn label(&self) -> &'static str {
+        match self {
+            RunError::Stopped { kind: "shrank", .. } => {
+                "前回より行が大きく減った表があったため、書かずに止めました"
+            }
+            RunError::Stopped { kind: "empty", .. } => {
+                "0 行になった表があったため、書かずに止めました"
+            }
+            RunError::Stopped {
+                kind: "other_writer",
+                ..
+            } => "別の仕組みが書いていたため、書かずに止めました",
+            RunError::Stopped {
+                kind: "cannot_edit",
+                ..
+            } => "書き先のシートを編集する権限がありません",
+            RunError::Stopped { .. } => "書く前の確かめで止めました",
+            RunError::Sheet(_) => "シートの読み書きに失敗しました",
+            RunError::HubSpot(_) => "HubSpot の読み取りに失敗しました",
+            RunError::Zoom(_) => "Zoom の読み取りに失敗しました",
+            RunError::Input(_) => "名簿などの材料を読めませんでした",
         }
     }
 }
@@ -151,6 +214,8 @@ pub struct Summary {
     pub list_group_conflicts: Vec<String>,
     pub kaden_days: Vec<(String, i64, i64, usize)>,
     pub weekly_refilled_prev: bool,
+    /// 取り直した過去の日 (予定の日に足したもの)
+    pub kaden_redo: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -203,22 +268,65 @@ fn hdr(h: &[&str]) -> Vec<String> {
     h.iter().map(|s| s.to_string()).collect()
 }
 
-/// 追記する。キー列が同じ行は差し替える (Python `upsert_sheet`)
-async fn upsert(
-    io: &mut SheetIo,
-    name: &str,
-    header: &[String],
-    rows: Vec<Row>,
-    keys: &[usize],
-) -> Result<Vec<Row>, SheetError> {
-    let old = rows_of(io.read_table(name).await?.1);
-    let merged = merge_rows(old, rows, keys);
-    io.write_sheet(name, header, merged.clone()).await?;
-    Ok(merged)
+/// 取得条件の (項目 → 値)
+fn kv(s: &SheetData) -> BTreeMap<String, String> {
+    s.rows
+        .iter()
+        .map(|r| {
+            (
+                s.get(r, "項目").trim().to_string(),
+                s.get(r, "値").trim().to_string(),
+            )
+        })
+        .collect()
 }
 
-/// 追記の予定 (シート名, 見出し, 行, キー列)
-type Upsert = (String, Vec<String>, Vec<Row>, Vec<usize>);
+/// 前回 HR_HR が書いた後に、別の書き手が取得条件を書いたか (Actions の止め忘れ)。
+/// HR_HR がまだ 1 度も書いていなければ (印が無い) 止めない。
+pub fn other_writer(meta: &BTreeMap<String, String>) -> Option<String> {
+    let mark = meta.get(OUR_MARK).filter(|s| !s.is_empty())?;
+    let source = meta.get("取得元").map(String::as_str).unwrap_or("");
+    let newer = |k: &str| meta.get(k).is_some_and(|v| v.as_str() > mark.as_str());
+    (source != OUR_SOURCE || newer("取得時刻") || newer("架電の取得時刻")).then(|| {
+        format!(
+            "HR_HR が {mark} に書いた後に、別の書き手 (取得元「{source}」) が書いています。\
+             Actions のワークフローが止まっているかを確かめる"
+        )
+    })
+}
+
+fn fingerprint(meta: &BTreeMap<String, String>) -> [String; 3] {
+    ["取得元", "取得時刻", "架電の取得時刻"].map(|k| meta.get(k).cloned().unwrap_or_default())
+}
+
+/// 前から持っている表を読む。前回書いた行数より大きく減っていたら止める。
+async fn read_kept(
+    io: &mut SheetIo,
+    name: &str,
+    recorded: &BTreeMap<String, String>,
+) -> Result<Vec<Row>, RunError> {
+    let rows = rows_of(io.read_table(name).await?.1);
+    let rec = recorded
+        .get(&format!("{COUNT_PREFIX}{name}"))
+        .and_then(|v| v.parse::<usize>().ok());
+    if let Some(why) = shrank(name, rows.len(), rec) {
+        return Err(RunError::Stopped {
+            kind: "shrank",
+            why,
+        });
+    }
+    Ok(rows)
+}
+
+fn stop_if_empty(name: &str, rows: &[Row]) -> Result<(), RunError> {
+    if rows.is_empty() {
+        return Err(RunError::Stopped {
+            kind: "empty",
+            why: format!("{name} が 0 行になりました。書かずに止めます"),
+        });
+    }
+    Ok(())
+}
 
 /// 1 回分を実行する。`now` は JST。
 pub async fn run(
@@ -236,18 +344,41 @@ pub async fn run(
     let mut hs = Hs::new(hubspot);
     let dry = io.dry_run();
     let titles = io.titles().await?;
+    if !dry && !io.can_edit().await? {
+        return Err(RunError::Stopped {
+            kind: "cannot_edit",
+            why: format!(
+                "書き先を編集できません ({} に編集者の権限が要る)",
+                io.client_email()
+            ),
+        });
+    }
 
-    // 書く予定 (シート名, 見出し, 行)。全部数え終えてから書く。
+    // --- 取得条件: 別の書き手・前回の行数
+    let meta_start = kv(&read_sheet(io, SHEET_META).await?);
+    if !plan.allow_other_writer {
+        if let Some(why) = other_writer(&meta_start) {
+            return Err(RunError::Stopped {
+                kind: "other_writer",
+                why,
+            });
+        }
+    }
+    let recorded = meta_start.clone();
+
+    // 全部書き換える表 (シート名, 見出し, 行)。全部数え・読み終えてから書く。
     let mut writes: Vec<(String, Vec<String>, Vec<Row>)> = Vec::new();
-    // 追記 (シート名, 見出し, 行, キー)
-    let mut upserts: Vec<Upsert> = Vec::new();
     let mut meta: Vec<Row> = Vec::new();
     // 週次の材料 (今回作ったものはそれ、無ければシートから読む)
     let mut fresh: BTreeMap<&'static str, SheetData> = BTreeMap::new();
+    let mut checks_members: Vec<Row> = Vec::new();
+    let mut checks_owner_rows: Vec<Row> = Vec::new();
+    let mut checks_deals: Vec<Row> = Vec::new();
+    let mut excl_sheet = sheet_data(&[], &[]);
 
     if plan.shodan {
         // --- 材料: 集計除外・名簿・前回の担当別・リスト区分
-        let excl_sheet = if titles.contains(SHEET_EXCLUDE) {
+        excl_sheet = if titles.contains(SHEET_EXCLUDE) {
             read_sheet(io, SHEET_EXCLUDE).await?
         } else {
             if !dry {
@@ -369,6 +500,15 @@ pub async fn run(
         sum.list_stock_gap = stock_gap;
         let stock_took = t1.elapsed().as_secs();
 
+        for (name, rows) in [
+            (SHEET_SHODAN, &shodan),
+            (SHEET_MEMBER, &member),
+            (SHEET_KADEN_LIST, &kaden_list),
+            (SHEET_LIST_STOCK, &stock),
+        ] {
+            stop_if_empty(name, rows)?;
+        }
+
         meta.extend([
             vec![
                 text("商談の範囲"),
@@ -384,7 +524,7 @@ pub async fn run(
                 text(w.week_start.format("%Y-%m-%d").to_string()),
             ],
             vec![text("取得時刻"), text(stamp.clone())],
-            vec![text("取得元"), text("HR_HR sales_kpi_sync")],
+            vec![text("取得元"), text(OUR_SOURCE)],
             vec![
                 text("架電リストの集計"),
                 text(format!("{count_requests}リクエスト / {owner_took}秒")),
@@ -411,10 +551,17 @@ pub async fn run(
         fresh.insert(SHEET_MEMBER, sheet_of_rows(&MEMBER_HEADER, &member));
         fresh.insert(SHEET_LIST_STOCK, sheet_of_rows(&LIST_STOCK_HEADER, &stock));
 
+        // 決定者は前からの行に重ねる (過去の日は HubSpot から作り直せない)
+        let old = read_kept(io, SHEET_KETTEI, &recorded).await?;
+        let kettei = merge_rows(old, kettei, &[0, 1]);
+
+        checks_members = member.clone();
+        checks_owner_rows = owner_rows.clone();
+        checks_deals = shodan.clone();
         writes.push((SHEET_SHODAN.into(), hdr(&DEAL_HEADER), shodan));
         writes.push((SHEET_APO.into(), hdr(&DEAL_HEADER), apo));
         writes.push((SHEET_CYOMI.into(), hdr(&DEAL_HEADER), cyomi));
-        upserts.push((SHEET_KETTEI.into(), hdr(&KETTEI_HEADER), kettei, vec![0, 1]));
+        writes.push((SHEET_KETTEI.into(), hdr(&KETTEI_HEADER), kettei));
         writes.push((SHEET_MEMBER.into(), hdr(&MEMBER_HEADER), member));
         writes.push((SHEET_KADEN_LIST.into(), hdr(&KADEN_LIST_HEADER), kaden_list));
         writes.push((
@@ -427,24 +574,72 @@ pub async fn run(
 
     // --- 架電 (Zoom)
     let mut kaden_merged: Option<Vec<Row>> = None;
-    let mut kaden_archive: BTreeMap<String, Vec<Row>> = BTreeMap::new();
-    if let (Some(first), Some(last)) = (plan.kaden_days.first(), plan.kaden_days.last()) {
+    // 保管用 (シート名, 行)。本のシートより先に書く
+    let mut kaden_archive: Vec<(String, Vec<Row>)> = Vec::new();
+    let mut redo_weeks: BTreeSet<NaiveDate> = BTreeSet::new();
+    // 日ごとに取った時刻。本のシートを書いた後に書く (先に書いて落ちると、途中の日が済みに見える)
+    let mut kaden_fetched: Option<Vec<Row>> = None;
+    if !plan.kaden_days.is_empty() {
+        let old = read_kept(io, SHEET_KADEN, &recorded).await?;
+        let fetched_old = read_kept(io, SHEET_KADEN_FETCHED, &recorded).await?;
+        let day_of = |r: &Row| {
+            r.first()
+                .map(cell_text)
+                .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
+        };
+        let mut days: BTreeSet<NaiveDate> = plan.kaden_days.iter().copied().collect();
+        if plan.redo_days > 0 {
+            let present: BTreeSet<NaiveDate> = old.iter().filter_map(day_of).collect();
+            let fetched: BTreeMap<NaiveDate, String> = fetched_old
+                .iter()
+                .filter_map(|r| Some((day_of(r)?, r.get(1).map(cell_text)?)))
+                .collect();
+            for d in kaden_redo_days(today, plan.redo_days, &fetched, &present) {
+                if days.insert(d) {
+                    sum.kaden_redo.push(d.format("%Y-%m-%d").to_string());
+                }
+            }
+        }
+        let days: Vec<NaiveDate> = days.into_iter().collect();
+        let prev_wk = week_start(today) - Duration::days(7);
+        redo_weeks = days
+            .iter()
+            .map(|d| week_start(*d))
+            .filter(|w| *w < prev_wk)
+            .collect();
+        let (first, last) = (days[0], days[days.len() - 1]);
         let owners = hs.owners().await?;
         let mail = email_owner_map(&owners);
-        let (rows, days) = fetch::kaden_rows(zoom, &plan.kaden_days, &mail).await?;
-        sum.kaden_days = days
+        let (rows, got) = fetch::kaden_rows(zoom, &days, &mail).await?;
+        sum.kaden_days = got
             .into_iter()
             .map(|(d, c, k, n)| (d.format("%Y-%m-%d").to_string(), c, k, n))
             .collect();
-        let old = rows_of(io.read_table(SHEET_KADEN).await?.1);
         let merged = merge_rows(old, rows, &[0, 2]);
         let cutoff = (today - Duration::days(KADEN_KEEP_DAYS))
             .format("%Y-%m-%d")
             .to_string();
         let (keep, old_years) = split_kaden(merged, &cutoff);
-        kaden_archive = old_years;
+        for (year, rows) in old_years {
+            let name = format!("{SHEET_KADEN}_{year}");
+            let prev = read_kept(io, &name, &recorded).await?;
+            kaden_archive.push((name, merge_rows(prev, rows, &[0, 2])));
+        }
         kaden_merged = Some(keep);
-        let partial = *last == today;
+        // 日ごとに最後に取った時刻
+        let fetched_new: Vec<Row> = days
+            .iter()
+            .map(|d| vec![text(d.format("%Y-%m-%d").to_string()), text(stamp.clone())])
+            .collect();
+        let keep_from = (today - Duration::days(KADEN_FETCHED_KEEP_DAYS))
+            .format("%Y-%m-%d")
+            .to_string();
+        let fetched_rows: Vec<Row> = merge_rows(fetched_old, fetched_new, &[0])
+            .into_iter()
+            .filter(|r| r.first().map(cell_text).unwrap_or_default() >= keep_from)
+            .collect();
+        kaden_fetched = Some(fetched_rows);
+        let partial = last == today;
         meta.extend([
             vec![
                 text("架電の範囲"),
@@ -467,7 +662,7 @@ pub async fn run(
     }
 
     // --- 週次 (材料は今回作ったもの、無いものはシートから読む)
-    let mut weekly_upsert: Option<Vec<Row>> = None;
+    let mut weekly_merged: Option<Vec<Row>> = None;
     if plan.weekly {
         let mut load = Vec::new();
         for name in [
@@ -488,7 +683,18 @@ pub async fn run(
             Some(rows) => sheet_of_rows(&KADEN_HEADER, rows),
             None => read_sheet(io, SHEET_KADEN).await?,
         };
-        let weekly_sheet = read_sheet(io, SHEET_WEEKLY).await?;
+        let (wh, wr) = io.read_table(SHEET_WEEKLY).await?;
+        let weekly_sheet = sheet_data(&wh, &wr);
+        let old = rows_of(wr);
+        let rec = recorded
+            .get(&format!("{COUNT_PREFIX}{SHEET_WEEKLY}"))
+            .and_then(|v| v.parse::<usize>().ok());
+        if let Some(why) = shrank(SHEET_WEEKLY, old.len(), rec) {
+            return Err(RunError::Stopped {
+                kind: "shrank",
+                why,
+            });
+        }
         if load[0].rows.is_empty() {
             sum.warnings
                 .push(format!("{SHEET_SHODAN} が空です。週次は書きません"));
@@ -502,43 +708,96 @@ pub async fn run(
                 member: &load[4],
                 list_stock: &load[5],
             };
-            let (rows, refilled) = weekly_rows(today, &inp, &weekly_sheet);
+            let (rows, refilled) = weekly_rows(today, &inp, &weekly_sheet, &redo_weeks);
             sum.weekly_refilled_prev = refilled;
-            weekly_upsert = Some(rows);
+            weekly_merged = Some(merge_rows(old, rows, &[0]));
+        }
+    }
+
+    // --- 書く前の確かめ (Python verify_sheets.py から。止めずに残す)
+    let empty: Vec<Row> = Vec::new();
+    sum.warnings.extend(sanity_warnings(
+        &Sanity {
+            deals: &checks_deals,
+            kaden: kaden_merged.as_deref().unwrap_or(&empty),
+            weekly: weekly_merged.as_deref().unwrap_or(&empty),
+            members: &checks_members,
+            owner_rows: &checks_owner_rows,
+            exclusions: &excl_sheet,
+        },
+        &DEAL_HEADER,
+        &MEMBER_HEADER,
+    ));
+
+    // --- 書く直前に、実行中に別の書き手が書いていないかをもう一度見る
+    if !plan.allow_other_writer {
+        let meta_now = kv(&read_sheet(io, SHEET_META).await?);
+        if fingerprint(&meta_now) != fingerprint(&meta_start) {
+            return Err(RunError::Stopped {
+                kind: "other_writer",
+                why: "実行中に別の書き手が取得条件を書きました。書かずに止めます".into(),
+            });
         }
     }
 
     // ---------------------------------------------------------------- 書く
+    let mut counts: Vec<Row> = Vec::new();
+    let mut put = |name: &str, n: usize, sum: &mut Summary| {
+        sum.rows.insert(name.to_string(), n);
+        counts.push(vec![
+            text(format!("{COUNT_PREFIX}{name}")),
+            text(n.to_string()),
+        ]);
+    };
     for (name, header, rows) in writes {
-        sum.rows.insert(name.clone(), rows.len());
+        put(&name, rows.len(), &mut sum);
         io.write_sheet(&name, &header, rows).await?;
-    }
-    for (name, header, rows, keys) in upserts {
-        let merged = upsert(io, &name, &header, rows, &keys).await?;
-        sum.rows.insert(name, merged.len());
     }
     if let Some(keep) = kaden_merged {
         // 保管用に書けたのを確かめてから本のシートを縮める (途中で落ちても行を失わない)
-        for (year, rows) in kaden_archive {
-            let name = format!("{SHEET_KADEN}_{year}");
-            let merged = upsert(io, &name, &hdr(&KADEN_HEADER), rows, &[0, 2]).await?;
-            sum.rows.insert(name, merged.len());
+        for (name, rows) in kaden_archive {
+            put(&name, rows.len(), &mut sum);
+            io.write_sheet(&name, &hdr(&KADEN_HEADER), rows).await?;
         }
-        sum.rows.insert(SHEET_KADEN.into(), keep.len());
+        put(SHEET_KADEN, keep.len(), &mut sum);
         io.write_sheet(SHEET_KADEN, &hdr(&KADEN_HEADER), keep)
             .await?;
     }
-    if let Some(rows) = weekly_upsert {
-        let merged = upsert(io, SHEET_WEEKLY, &weekly_header(), rows, &[0]).await?;
-        sum.rows.insert(SHEET_WEEKLY.into(), merged.len());
+    if let Some(rows) = kaden_fetched {
+        put(SHEET_KADEN_FETCHED, rows.len(), &mut sum);
+        io.write_sheet(SHEET_KADEN_FETCHED, &hdr(&KADEN_FETCHED_HEADER), rows)
+            .await?;
+    }
+    if let Some(rows) = weekly_merged {
+        put(SHEET_WEEKLY, rows.len(), &mut sum);
+        io.write_sheet(SHEET_WEEKLY, &weekly_header(), rows).await?;
     }
     // 取得条件は最後 (画面の取得時刻は、書けた所まで)。前回の失敗の記録はここで消す。
     meta.push(vec![text("同期の失敗"), text("")]);
-    upsert(io, SHEET_META, &hdr(&["項目", "値"]), meta, &[0]).await?;
+    meta.push(vec![
+        text("同期の注意"),
+        text(if sum.warnings.is_empty() {
+            String::new()
+        } else {
+            sum.warnings.join(" ／ ")
+        }),
+    ]);
+    meta.push(vec![text(OUR_MARK), text(stamp.clone())]);
+    meta.extend(counts);
+    upsert_meta(io, meta).await?;
 
     sum.hubspot_requests += hs.requests;
     sum.took_secs = started.elapsed().as_secs();
     Ok(sum)
+}
+
+/// 取得条件に行を重ねて書く (ほかの行は残す)
+async fn upsert_meta(io: &mut SheetIo, rows: Vec<Row>) -> Result<(), SheetError> {
+    let old = rows_of(io.read_table(SHEET_META).await?.1);
+    let merged = merge_rows(old, rows, &[0]);
+    io.write_sheet(SHEET_META, &hdr(&["項目", "値"]), merged)
+        .await?;
+    Ok(())
 }
 
 /// 失敗を取得条件に残す (ほかの行は触らない)。これ自体が失敗してもログに出すだけ。
@@ -547,7 +806,40 @@ pub async fn record_failure(io: &mut SheetIo, now: DateTime<FixedOffset>, what: 
         text("同期の失敗"),
         text(format!("{} {what}", now.format("%Y-%m-%d %H:%M"))),
     ];
-    if let Err(e) = upsert(io, SHEET_META, &hdr(&["項目", "値"]), vec![row], &[0]).await {
+    if let Err(e) = upsert_meta(io, vec![row]).await {
         tracing::error!(error = %e, "sales kpi sync: 失敗の記録も書けませんでした");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn 別の書き手は_hr_hr_が書いた後に書いたときだけ止める() {
+        // HR_HR がまだ書いていない (最初の 1 回) は止めない
+        assert!(other_writer(&meta(&[("取得元", "scripts/sales_kpi/sync_daily.py")])).is_none());
+        let ours = [
+            ("取得元", OUR_SOURCE),
+            ("取得時刻", "2026-12-24 06:41"),
+            ("架電の取得時刻", "2026-12-24 18:09"),
+            (OUR_MARK, "2026-12-24 18:09"),
+        ];
+        assert!(other_writer(&meta(&ours)).is_none());
+        // 取得元が変わった
+        let mut m = meta(&ours);
+        m.insert("取得元".into(), "scripts/sales_kpi/sync_daily.py".into());
+        assert!(other_writer(&m).is_some());
+        // 夕方の便 (取得元を書かない) が HR_HR の後に架電だけ書いた
+        let mut m = meta(&ours);
+        m.insert("架電の取得時刻".into(), "2026-12-25 01:28".into());
+        assert!(other_writer(&m).is_some());
     }
 }

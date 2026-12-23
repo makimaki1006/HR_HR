@@ -2,10 +2,13 @@
 //!
 //! ```sh
 //! cargo run --release --bin sales_kpi_sync -- [--live] [--skip-shodan] [--skip-kaden] [--skip-weekly]
-//!     [--kaden-from YYYY-MM-DD] [--kaden-to YYYY-MM-DD] [--kaden-owner-full-scan] [--dump 出力.json]
+//!     [--kaden-from YYYY-MM-DD] [--kaden-to YYYY-MM-DD] [--kaden-owner-full-scan]
+//!     [--redo-days N] [--allow-other-writer] [--dump 出力.json]
 //! ```
 //!
-//! 既定は書かない (`--live` のときだけ書く)。`--dump` は書くはずだった表を JSON に出す
+//! 既定は書かない (`--live` のときだけ書く)。`--redo-days 14` で定時の便と同じく、直近 14 日の
+//! 取れていない日・途中の日も取り直す (既定は 0 = 指定した日だけ)。`--allow-other-writer` は
+//! 別の書き手 (Actions) が書いた後でも止めない (止まっていることを確かめたときだけ)。`--dump` は書くはずだった表を JSON に出す
 //! (実データが入るので、リポジトリの外に置く)。設定は `sales_kpi_sync::Config::read` と同じ環境変数。
 
 use chrono::{Duration, NaiveDate};
@@ -65,6 +68,15 @@ async fn main() {
         kaden_days,
         weekly: !flag("--skip-weekly"),
         owner_full_scan: flag("--kaden-owner-full-scan"),
+        redo_days: value("--redo-days")
+            .map(|s| {
+                s.parse::<i64>().unwrap_or_else(|_| {
+                    eprintln!("--redo-days は日数: {s}");
+                    std::process::exit(2)
+                })
+            })
+            .unwrap_or(0),
+        allow_other_writer: flag("--allow-other-writer"),
     };
     let Some(token) = val("HUBSPOT_ACCESS_TOKEN") else {
         eprintln!("HUBSPOT_ACCESS_TOKEN が未設定");
@@ -84,6 +96,18 @@ async fn main() {
     };
     let _guard = RunGuard::take();
     let mut io = SheetIo::new(sa, cfg.spreadsheet_id.clone(), !live);
+    // 鍵の値ではなく、使うサービスアカウントのメールと編集できるかだけを出す
+    match io.can_edit().await {
+        Ok(can) => eprintln!(
+            "サービスアカウント: {} / 書き先を編集できる: {}",
+            io.client_email(),
+            if can { "はい" } else { "いいえ" }
+        ),
+        Err(e) => eprintln!(
+            "サービスアカウント: {} / 編集できるかを確かめられません: {e}",
+            io.client_email()
+        ),
+    }
     let started = std::time::Instant::now();
     match run::run(&mut io, &hubspot, &zoom, &cfg.roster, &plan, now).await {
         Ok(sum) => {
@@ -112,7 +136,7 @@ async fn main() {
         Err(e) => {
             eprintln!("失敗: {e} ({})", e.kind());
             if live {
-                run::record_failure(&mut io, now, &format!("手動 {}", e.kind())).await;
+                run::record_failure(&mut io, now, &format!("手で流した更新: {}", e.label())).await;
             }
             std::process::exit(1);
         }

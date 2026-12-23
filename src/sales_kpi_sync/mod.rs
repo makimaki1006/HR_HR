@@ -9,6 +9,9 @@
 //! - 定時: 平日と土曜の 6:30 (全部。架電は前日と当日)、平日の 18:00 (当日の架電と週次だけ)。日本時間。
 //!   Python の Actions と同じ時刻。再起動・デプロイで時刻を逃したら、起動後に取り戻す
 //!   (`KPI営業_取得条件` の取得時刻で済んだかを判断する)。
+//! - 架電は、直近 14 日のうち取れていない日・途中の数のまま残った日も取り直す
+//!   (`run::KADEN_REDO_DAYS`。`KPI営業_架電の取得` に日ごとの取得時刻を残す)。
+//! - 1 つの枠は 15 分おきに 3 回まで試す。朝に 3 回失敗しても、18 時を過ぎたら数え直して試す。
 //! - 単一インスタンス前提。同じプロセスでは同時に 1 本だけ走る。**Actions のワークフローを止めてから** `live` にする。
 //! - HubSpot は関所の背景の優先度で 1 本ずつ。Zoom は通話ログを 1 日ずつ。
 
@@ -137,34 +140,6 @@ impl Slot {
 pub struct Done {
     pub shodan_at: String,
     pub kaden_at: String,
-    /// 「架電の最終日」(`yyyy-MM-dd`)。止まっていた日を埋めるのに使う
-    pub kaden_last: String,
-}
-
-/// 架電を遡って埋める上限 (日)。Zoom の通話ログは 1 日ずつ読む
-pub const KADEN_CATCH_UP_DAYS: i64 = 14;
-
-/// 止まっていた日の架電も取るように、架電の最初の日を前回の最終日まで下げる (最大 14 日前まで)。
-/// 前回の最終日は途中のことがあるので、その日から取り直す。
-pub fn catch_up(mut plan: Plan, done: &Done, today: NaiveDate) -> Plan {
-    let Some(first) = plan.kaden_days.first().copied() else {
-        return plan;
-    };
-    let Ok(last) = NaiveDate::parse_from_str(done.kaden_last.trim(), "%Y-%m-%d") else {
-        return plan;
-    };
-    let from = last.max(today - chrono::Duration::days(KADEN_CATCH_UP_DAYS));
-    if from < first {
-        let mut days = Vec::new();
-        let mut d = from;
-        while d < first {
-            days.push(d);
-            d += chrono::Duration::days(1);
-        }
-        days.extend(plan.kaden_days);
-        plan.kaden_days = days;
-    }
-    plan
 }
 
 fn stamp(d: NaiveDate, t: NaiveTime) -> String {
@@ -203,7 +178,6 @@ pub async fn read_done(io: &mut SheetIo) -> Result<Done, sheet::SheetError> {
         match s.get(r, "項目").trim() {
             "取得時刻" => done.shodan_at = v,
             "架電の取得時刻" => done.kaden_at = v,
-            "架電の最終日" => done.kaden_last = v,
             _ => {}
         }
     }
@@ -274,6 +248,22 @@ pub fn spawn_worker() {
     tokio::spawn(async move {
         // 起動直後の重い処理と重ならないよう少し待つ
         tokio::time::sleep(Duration::from_secs(120)).await;
+        if let Some(sa) = service_account() {
+            let io = SheetIo::new(sa, cfg.spreadsheet_id.clone(), true);
+            // 鍵の値ではなくメールアドレスだけを出す (共有の設定で名指しするため)
+            match io.can_edit().await {
+                Ok(can) => tracing::info!(
+                    service_account = io.client_email(),
+                    can_edit = can,
+                    "sales kpi sync: 書き先の権限"
+                ),
+                Err(e) => tracing::warn!(
+                    service_account = io.client_email(),
+                    error = %e,
+                    "sales kpi sync: 書き先の権限を確かめられません"
+                ),
+            }
+        }
         let mut st = WorkerState::default();
         loop {
             tick(&cfg, &hubspot, &zoom, &mut st).await;
@@ -287,8 +277,9 @@ pub fn spawn_worker() {
 struct WorkerState {
     /// 済んだ時刻。起動後に 1 回シートから読み、以後は自分の実行で進める (毎分シートを読まない)
     done: Option<Done>,
-    /// 失敗した枠 (日付, 枠, 回数, 最後に試した時刻)
-    failed: Option<(NaiveDate, Slot, u32, std::time::Instant)>,
+    /// 失敗した枠 (日付, 枠, 18 時より後か, 回数, 最後に試した時刻)。
+    /// 18 時を過ぎたら別に数える (朝に 3 回失敗しても夕方は試す)
+    failed: Option<(NaiveDate, Slot, bool, u32, std::time::Instant)>,
     /// 取得条件を読めなかった時刻
     read_failed: Option<std::time::Instant>,
 }
@@ -319,8 +310,9 @@ async fn tick(
     let Some(slot) = st.done.as_ref().and_then(|d| due(now, d)) else {
         return;
     };
+    let evening = now.time() >= Slot::Evening.at();
     let attempt = match st.failed {
-        Some((d, s, n, at)) if d == today && s == slot => {
+        Some((d, s, e, n, at)) if d == today && s == slot && e == evening => {
             if n >= MAX_ATTEMPTS || at.elapsed() < RETRY_AFTER {
                 return;
             }
@@ -331,15 +323,12 @@ async fn tick(
     let Some(_guard) = RunGuard::take() else {
         return;
     };
-    let plan = catch_up(
-        slot.plan(today),
-        &st.done.clone().unwrap_or_default(),
-        today,
-    );
+    let plan = slot.plan(today);
     tracing::info!(
         ?slot,
         attempt,
         kaden_days = plan.kaden_days.len(),
+        redo_days = plan.redo_days,
         dry_run = cfg.mode == Mode::DryRun,
         "sales kpi sync: 開始"
     );
@@ -351,6 +340,7 @@ async fn tick(
             let planned: usize = io.planned.iter().map(|p| p.rows.len()).sum();
             tracing::info!(
                 ?slot,
+                kaden_redo = ?sum.kaden_redo,
                 took_secs = sum.took_secs,
                 hubspot_requests = sum.hubspot_requests,
                 sheets = sum.rows.len(),
@@ -365,14 +355,13 @@ async fn tick(
                 }
                 if !plan.kaden_days.is_empty() {
                     d.kaden_at = at;
-                    d.kaden_last = today.format("%Y-%m-%d").to_string();
                 }
             }
             st.failed = None;
         }
         Err(e) => {
             tracing::error!(?slot, attempt, kind = %e.kind(), error = %e, "sales kpi sync: 失敗");
-            st.failed = Some((today, slot, attempt, std::time::Instant::now()));
+            st.failed = Some((today, slot, evening, attempt, std::time::Instant::now()));
             if attempt >= MAX_ATTEMPTS {
                 tracing::error!(
                     ?slot,
@@ -380,7 +369,12 @@ async fn tick(
                 );
             }
             if cfg.mode == Mode::Live {
-                run::record_failure(&mut io, now, &format!("{slot:?} {}", e.kind())).await;
+                let which = if slot == Slot::Morning {
+                    "朝の更新"
+                } else {
+                    "夕方の更新"
+                };
+                run::record_failure(&mut io, now, &format!("{which}: {}", e.label())).await;
             }
         }
     }
@@ -399,7 +393,6 @@ mod tests {
         Done {
             shodan_at: s.into(),
             kaden_at: k.into(),
-            kaden_last: String::new(),
         }
     }
 
@@ -446,39 +439,6 @@ mod tests {
             None
         );
         assert_eq!(due(at(27, 7, 0), &Done::default()), None);
-    }
-
-    #[test]
-    fn 止まっていた日の架電は前回の最終日から取り直す_最大14日() {
-        let today = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
-        let mut d = Done::default();
-        let days = |p: Plan| {
-            p.kaden_days
-                .iter()
-                .map(|d| d.format("%m%d").to_string())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            days(catch_up(Plan::morning(today), &d, today)),
-            ["1224", "1225"]
-        );
-        d.kaden_last = "2026-12-23".into();
-        assert_eq!(
-            days(catch_up(Plan::morning(today), &d, today)),
-            ["1223", "1224", "1225"]
-        );
-        assert_eq!(
-            days(catch_up(Plan::evening(today), &d, today)),
-            ["1223", "1224", "1225"]
-        );
-        d.kaden_last = "2026-11-01".into();
-        assert_eq!(
-            catch_up(Plan::morning(today), &d, today).kaden_days.len(),
-            15
-        );
-        let mut skip = Plan::evening(today);
-        skip.kaden_days.clear();
-        assert!(catch_up(skip, &d, today).kaden_days.is_empty());
     }
 
     #[test]

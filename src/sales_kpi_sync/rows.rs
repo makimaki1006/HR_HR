@@ -716,7 +716,15 @@ pub fn weekly_cells(today: NaiveDate, inp: &WeeklyInputs) -> Cells {
 
 /// 週次に書く行。今週の 1 行と、先週の行があれば架電と「週_」の列を入れ直した行 (Python `sync_weekly`)。
 /// `weekly` は今の週次シート。戻り値の 2 つめは先週を入れ直したか。
-pub fn weekly_rows(today: NaiveDate, inp: &WeeklyInputs, weekly: &SheetData) -> (Vec<Row>, bool) {
+///
+/// `redo_weeks` は架電を取り直した日を含む週の月曜。先週より前の週は、行があれば Zoom の 3 列だけを
+/// 入れ直す (Python には無い。止まっていた日を後から埋めたとき、古い週の数が少ないまま残らないように)。
+pub fn weekly_rows(
+    today: NaiveDate,
+    inp: &WeeklyInputs,
+    weekly: &SheetData,
+    redo_weeks: &BTreeSet<NaiveDate>,
+) -> (Vec<Row>, bool) {
     let header = weekly_header();
     let cells = weekly_cells(today, inp);
     let line = |c: &Cells| -> Row {
@@ -767,13 +775,239 @@ pub fn weekly_rows(today: NaiveDate, inp: &WeeklyInputs, weekly: &SheetData) -> 
             rows.push(line(&c));
             refilled = true;
         }
+        for &w in redo_weeks.iter().filter(|w| **w < prev_wk) {
+            let Some(old) = weekly
+                .rows
+                .iter()
+                .find(|r| weekly.get(r, "週") == iso_week(w))
+            else {
+                continue;
+            };
+            let mut c: Cells = weekly
+                .header
+                .iter()
+                .enumerate()
+                .map(|(i, h)| {
+                    (
+                        h.trim().to_string(),
+                        text(old.get(i).map(|s| s.to_string()).unwrap_or_default()),
+                    )
+                })
+                .collect();
+            let (called, days) = zoom_of(inp.kaden, w);
+            c.insert(
+                "Zoom架電数".into(),
+                if days > 0 { num(called) } else { text("") },
+            );
+            c.insert("Zoom日数".into(), num(days));
+            c.insert("Zoom集計中".into(), text("確定"));
+            rows.push(line(&c));
+        }
     }
     (rows, refilled)
+}
+
+/// 架電を取り直す日 (今日は含めない)。直近 `window` 日のうち、
+/// - 取った記録が無い日、または最後に取ったのが翌日の 6:00 より前 (その日の途中の数のまま) の日
+/// - 平日 (月〜金) なのに架電日次に 1 行も無い日
+///
+/// `fetched` は日 → 最後に取った時刻 (`yyyy-MM-dd HH:mm`、`KPI営業_架電の取得`)。
+/// 6:00 は朝の便 (6:30) の前で、前日の分を取り終えたとみなす境目 (Claude の案)。
+pub fn kaden_redo_days(
+    today: NaiveDate,
+    window: i64,
+    fetched: &BTreeMap<NaiveDate, String>,
+    present: &BTreeSet<NaiveDate>,
+) -> Vec<NaiveDate> {
+    (1..=window.max(0))
+        .rev()
+        .map(|i| today - Duration::days(i))
+        .filter(|d| {
+            let settled = format!("{} 06:00", (*d + Duration::days(1)).format("%Y-%m-%d"));
+            let complete = fetched
+                .get(d)
+                .is_some_and(|at| at.as_str() >= settled.as_str());
+            let weekday = d.weekday().num_days_from_monday() < 5;
+            !complete || (weekday && !present.contains(d))
+        })
+        .collect()
+}
+
+/// 前から持っている表を読んだ行数が、前回書いた行数より大きく減っていないか。
+/// 前回が 20 行以上で、1 割より多く減っていたら `Some(理由)` (書かずに止める)。
+pub fn shrank(name: &str, read: usize, recorded: Option<usize>) -> Option<String> {
+    let r = recorded?;
+    (r >= 20 && read * 10 < r * 9).then(|| {
+        format!("{name} が前回書いた {r} 行から {read} 行に減っています。書かずに止めます (版の履歴を確かめる)")
+    })
+}
+
+/// 書く前の確かめ (Python `verify_sheets.py` から移したもの)。止めずに注意として残す。
+pub struct Sanity<'a> {
+    pub deals: &'a [Row],
+    pub kaden: &'a [Row],
+    pub weekly: &'a [Row],
+    pub members: &'a [Row],
+    pub owner_rows: &'a [Row],
+    pub exclusions: &'a SheetData,
+}
+
+pub fn sanity_warnings(s: &Sanity, deal_header: &[&str], member_header: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let col = |h: &[&str], name: &str| h.iter().position(|c| *c == name);
+    let cell = |r: &Row, i: usize| r.get(i).map(cell_text).unwrap_or_default();
+    // 週次: 同じ週の行が複数・週が空
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for r in s.weekly {
+        *seen.entry(cell(r, 0).trim().to_string()).or_default() += 1;
+    }
+    let dup: Vec<&String> = seen
+        .iter()
+        .filter(|(w, n)| !w.is_empty() && **n > 1)
+        .map(|(w, _)| w)
+        .collect();
+    if !dup.is_empty() {
+        out.push(format!(
+            "週次に同じ週の行が複数あります: {}",
+            dup.iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if let Some(n) = seen.get("") {
+        out.push(format!("週次の「週」が {n} 行 空です"));
+    }
+    // 必須の列の空き
+    let blanks =
+        |rows: &[Row], header: &[&str], cols: &[&str], name: &str, out: &mut Vec<String>| {
+            for c in cols {
+                if let Some(i) = col(header, c) {
+                    let n = rows.iter().filter(|r| cell(r, i).trim().is_empty()).count();
+                    if n > 0 {
+                        out.push(format!("{name} の「{c}」が {n} 行 空です"));
+                    }
+                }
+            }
+        };
+    blanks(
+        s.deals,
+        deal_header,
+        &["dealId", "dealstage", "商談予定日時"],
+        "商談",
+        &mut out,
+    );
+    blanks(
+        s.kaden,
+        &[
+            "日付",
+            "ownerId",
+            "Zoomメール",
+            "部署",
+            "発信",
+            "架電数",
+            "5分超",
+        ],
+        &["日付", "発信", "架電数"],
+        "架電日次",
+        &mut out,
+    );
+    // 集計除外: 読めない種別・除外の行があるのに対象外が 0 人
+    if !s.members.is_empty() {
+        let live: Vec<_> = s
+            .exclusions
+            .rows
+            .iter()
+            .filter(|r| {
+                !s.exclusions.get(r, "種別").trim().is_empty()
+                    && !s.exclusions.get(r, "値").trim().is_empty()
+            })
+            .collect();
+        let bad: BTreeSet<String> = live
+            .iter()
+            .map(|r| s.exclusions.get(r, "種別").trim().to_string())
+            .filter(|k| k != "HubSpotチーム" && k != "ownerId")
+            .collect();
+        if !bad.is_empty() {
+            out.push(format!(
+                "集計除外に読めない種別があります: {}",
+                bad.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        let excluded = col(member_header, "集計対象")
+            .map(|i| s.members.iter().filter(|r| cell(r, i) == "対象外").count())
+            .unwrap_or(0);
+        if !live.is_empty() && excluded == 0 {
+            out.push("集計除外の行はあるのに、集計対象外の人が 0 人です (値の書き間違い?)".into());
+        }
+        // 架電リスト担当別: 氏名の引けない担当者
+        let known: BTreeSet<String> = s.members.iter().map(|r| cell(r, 0)).collect();
+        let nameless = s
+            .owner_rows
+            .iter()
+            .map(|r| cell(r, 0))
+            .filter(|o| !o.is_empty() && !known.contains(o))
+            .collect::<BTreeSet<_>>()
+            .len();
+        if nameless > 0 {
+            out.push(format!(
+                "架電リスト担当別に、氏名の引けない担当者が {nameless} 人います"
+            ));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ymd(s: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    #[test]
+    fn 取り直す日は_記録が無い日_途中で取った日_行の無い平日() {
+        let today = ymd("2026-12-24");
+        let days = |f: &BTreeMap<NaiveDate, String>, p: &BTreeSet<NaiveDate>| {
+            kaden_redo_days(today, 14, f, p)
+                .iter()
+                .map(|d| d.format("%m%d").to_string())
+                .collect::<Vec<_>>()
+        };
+        // 記録が無ければ直近 14 日を全部
+        assert_eq!(days(&BTreeMap::new(), &BTreeSet::new()).len(), 14);
+        // 14 日とも翌朝以降に取っていて、平日は行がある → 取り直さない
+        let mut f = BTreeMap::new();
+        let mut p = BTreeSet::new();
+        for i in 1..=14 {
+            let d = today - Duration::days(i);
+            f.insert(
+                d,
+                format!("{} 06:41", (d + Duration::days(1)).format("%Y-%m-%d")),
+            );
+            p.insert(d);
+        }
+        assert!(days(&f, &p).is_empty());
+        // 12/22 は当日の昼に取ったまま (途中の数)、12/18 は行が無い平日、12/20 (日) は行が無くてよい
+        f.insert(ymd("2026-12-22"), "2026-12-22 12:10".into());
+        p.remove(&ymd("2026-12-18"));
+        p.remove(&ymd("2026-12-20"));
+        assert_eq!(days(&f, &p), ["1218", "1222"]);
+        // 15 日より前は見ない
+        f.remove(&ymd("2026-12-09"));
+        assert_eq!(days(&f, &p), ["1218", "1222"]);
+    }
+
+    #[test]
+    fn 前回より1割より多く減っていたら止める() {
+        assert!(shrank("x", 0, None).is_none());
+        assert!(shrank("x", 0, Some(19)).is_none());
+        assert!(shrank("x", 90, Some(100)).is_none());
+        assert!(shrank("x", 89, Some(100)).is_some());
+        assert!(shrank("x", 0, Some(3500)).is_some());
+        assert!(shrank("x", 3600, Some(3500)).is_none());
+    }
 
     #[test]
     fn 名前かどうかは_python_と同じ規則で決める() {
