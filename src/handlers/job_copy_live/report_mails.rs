@@ -17,7 +17,7 @@ const WINDOW_DAYS: i64 = 30;
 const TEXT_DAYS: i64 = 8;
 const REFRESH: Duration = Duration::from_secs(5 * 60);
 const RETRY: Duration = Duration::from_secs(60);
-/// 最後に読めてからこの時間を過ぎたら、いまの記録とは言わない。
+/// 最後に読めてからこの時間を過ぎたら、読み直しが終わるまで、いまの記録とは言わない。
 const STALE_MINUTES: i64 = 15;
 /// 検索への反映の遅れと、取引への関連付けの遅れの分を重ねて読む。
 const OVERLAP_MINUTES: i64 = 30;
@@ -179,6 +179,8 @@ async fn read_applicants(
         "ouboshashimei",
         "ouboshashimei_kana",
         "hs_pipeline_stage",
+        "nenrei",
+        "seibetsu",
     ];
     Ok(hs
         .batch_read("0-421", ids, &props)
@@ -194,6 +196,16 @@ async fn read_applicants(
                     .get(get("hs_pipeline_stage"))
                     .map_or("", |s| s.trim())
                     .to_owned(),
+                age: get("nenrei")
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|a| (15.0..100.0).contains(a))
+                    .map(|a| a as u8),
+                female: match get("seibetsu") {
+                    "女" => Some(true),
+                    "男" => Some(false),
+                    _ => None,
+                },
             };
             (r.id, applicant)
         })
@@ -315,8 +327,10 @@ impl Cache {
             });
         }
         let status = if inner.store.ready() {
-            if inner.failed || inner.store.old(Utc::now()) {
+            if inner.failed {
                 Status::Stale
+            } else if inner.store.old(Utc::now()) {
+                Status::Updating
             } else {
                 Status::Ready
             }
@@ -331,8 +345,10 @@ impl Cache {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Status {
     Ready,
-    /// 前に読めた分はあるが、読み直しに失敗しているか、時間が空いた。
+    /// 前に読めた分はあるが、読み直しに失敗している。
     Stale,
+    /// しばらく開かれていなかったので、空いた分を読んでいる（失敗ではない）。
+    Updating,
     Loading,
     Failed,
 }

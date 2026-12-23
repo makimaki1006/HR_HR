@@ -26,6 +26,8 @@ function breakdown(rows: ApplicantReportRow[]): string {
   return ([['HubSpot に報告の記録がない応募がある', count('unreported'), `（応募 ${String(waiting)}件）`], ['担当のメールが残っておらず確かめられない', count('no_log'), ''], ['メールをまだ読めておらず確かめられない', count('unread'), ''], ['報告が要るか確かめる', count('check'), ''], ['メールの記録を見られない', count('unavailable'), '']] as const)
     .filter(([, n]) => n > 0).map(([label, n, more]) => `${label} ${String(n)}件${more}`).join('、');
 }
+/** いまのメールまで読み終えていないので、少し待って取り直す状態。 */
+const rereading = (status: ApplicantReportList['mail_status']) => status === 'loading' || status === 'stale' || status === 'updating';
 const ago = (days: number) => (days === 0 ? '今日' : `${String(days)}日前`);
 
 /** サマリーの 1 行。いまはテスターだけに出す（ほかの人の画面からは API も呼ばない）。 */
@@ -47,7 +49,7 @@ function TesterLine() {
       if (r.data.status === 'preparing') { runWhenDue(ctl.signal, wait(), () => { void load(); }); return; }
       setLoaded({ query, data: r.data });
       // 再起動の直後など、いまのメールをまだ読み終えていないときだけ、少し待って取り直す。
-      if (r.data.status === 'ready' && r.data.rows.length > 0 && (r.data.mail_status === 'loading' || r.data.mail_status === 'stale') && mailRetries-- > 0) runWhenDue(ctl.signal, wait(), () => { void load(); });
+      if (r.data.status === 'ready' && r.data.rows.length > 0 && rereading(r.data.mail_status) && mailRetries-- > 0) runWhenDue(ctl.signal, wait(), () => { void load(); });
     };
     void load(); return () => { ctl.abort(); };
   }, [query, demo]);
@@ -78,7 +80,7 @@ function ReportState({ row, from }: { row: ApplicantReportRow; from: string | nu
     case 'unavailable': return <><span className="ar-state is-unknown">不明</span><small>メールの記録を見られません</small></>;
   }
 }
-const mailTime = (data: ApplicantReportList) => data.mail_status === 'ready' || data.mail_status === 'stale' ? `${formatDateTimeJst(data.mail_read_at, '時刻不明')} まで` : data.mail_status === 'loading' ? '読み込んでいます（1〜2分）' : '読み込めませんでした。時間を置いて再読み込みしてください';
+const mailTime = (data: ApplicantReportList) => data.mail_status === 'ready' || data.mail_status === 'stale' || data.mail_status === 'updating' ? `${formatDateTimeJst(data.mail_read_at, '時刻不明')} まで` : data.mail_status === 'loading' ? '読み込んでいます（1〜2分）' : '読み込めませんでした。時間を置いて再読み込みしてください';
 
 /** 応募の報告。担当が新しい応募に気づき、顧客のシートと報告メールの確認画面を開くための一覧。ここからは送らない。 */
 export function ApplicantReports() {
@@ -97,7 +99,7 @@ export function ApplicantReports() {
       if (ctl.signal.aborted) return;
       if (!r.ok || !usable(r.data)) { setError(true); return; }
       setData(prev => (r.data.status === 'preparing' && prev?.status === 'ready' ? prev : r.data)); setError(false);
-      if (r.data.status === 'preparing' || (r.data.status === 'ready' && (r.data.mail_status === 'loading' || r.data.mail_status === 'stale'))) runWhenDue(ctl.signal, wait(), () => { void load(); });
+      if (r.data.status === 'preparing' || (r.data.status === 'ready' && rereading(r.data.mail_status))) runWhenDue(ctl.signal, wait(), () => { void load(); });
     };
     void load(); return () => { ctl.abort(); };
   }, [query, reload, demo]);
@@ -110,7 +112,8 @@ export function ApplicantReports() {
     {!error && (!data || data.status === 'preparing') && <p role="status">応募を集計しています…</p>}
     {data?.status === 'failed' && <p role="alert">応募を集計できませんでした。時間を置いて再読み込みしてください。</p>}
     {ready?.refresh_failed && <p role="status">新しい集計を作れなかったため、前の集計を表示しています。</p>}
-    {ready?.mail_status === 'stale' && <p role="alert" className="ar-stale">{formatDateTimeJst(ready.mail_read_at, '時刻不明')} より後のメールをまだ読めていません（読み直しています）。それより後に送った報告は、この一覧に出ていません。</p>}
+    {ready?.mail_status === 'stale' && <p role="alert" className="ar-stale">{formatDateTimeJst(ready.mail_read_at, '時刻不明')} より後のメールを読み込めませんでした（読み直しています）。それより後に送った報告は、この一覧に出ていません。</p>}
+    {ready?.mail_status === 'updating' && <p role="status" className="ar-updating">{formatDateTimeJst(ready.mail_read_at, '時刻不明')} より後のメールを読んでいます。終わると、この一覧は自動で新しくなります。</p>}
     {ready && <>
       <p className="ar-sub">応募ごとに、応募のあとに送った報告メールか、その方の名前が入った連絡が HubSpot にあるかを見ています。どの応募の報告か決めきれないメールは「報告が要るか確かめる」に出します。電話やチャットで伝えた分と、HubSpot に残らないメールは分かりません。待たせている日数の合計が大きい案件から並べています。</p>
       <p className="ar-sub">HubSpot に入っていない応募と、オプション契約だけに付く応募は出ません。{ready.ended_applications > 0 && `ほかに、終わった契約だけに付く応募が ${String(ready.ended_applications)}件あります。`}</p>

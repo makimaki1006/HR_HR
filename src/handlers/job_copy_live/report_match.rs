@@ -1,10 +1,11 @@
 //! 送信メールの中身を読み、応募 1 件ごとに「顧客へ知らせた記録」があるかを決める。HubSpot は呼ばない。
 //!
 //! いちばん避けるのは、知らせていない応募を「記録あり」と出すこと。名前の無い知らせは、書いてある人数
-//! （無ければ 1 名）までしか当てず、決めきれない応募は `Check` にして、もとのメールと一緒に人へ見せる。
+//! （無ければ 1 名）と年齢・性別に合い、ほかの応募のことではあり得ないときだけ根拠にする。決めきれない応募は
+//! 全員を `Check` にして、もとのメールと一緒に人へ見せる。
 use chrono::{DateTime, Duration as Days, FixedOffset, NaiveDate};
 use regex::Regex;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 /// 選考が進んでいて、顧客が応募者を知っているステージ。
@@ -72,7 +73,11 @@ pattern!(REPLY, r"(?i)^\s*(?:re|fw|fwd)\s*[:：]");
 pattern!(ABOUT, "応募|面接|選考|書類|求職者|候補者|内定");
 pattern!(SHEET, r"spreadsheets/(?:u/\d+/)?d/([A-Za-z0-9_-]{20,})");
 pattern!(PEOPLE_COUNT, r"(\d{1,2})\s*(?:名|件|人)(目)?");
-pattern!(AGE, r"(\d{2})\s*[歳才](を超|以上|以下|未満|まで)?");
+// 年齢（「30代」も）か性別。「50歳以上」のような条件は人の年齢ではない。
+pattern!(
+    TRAIT,
+    r"(\d{2})\s*([歳才代])(を超|以上|以下|未満|まで)?|([男女])性"
+);
 pattern!(GENDER, r"(?m)[・■●◆\-]\s*[男女]性");
 // 応募した日が書いてある知らせ。
 pattern!(
@@ -121,6 +126,89 @@ pub(super) enum Kind {
     /// 面接の日程・書類など、応募者についてのほかの連絡。名前が合う応募だけの根拠にする。
     About,
 }
+/// 知らせに書いてある 1 人分の年齢（幅）と性別。
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Look {
+    age: Option<(u8, u8)>,
+    female: Option<bool>,
+}
+impl Look {
+    fn fits(self, who: &Applicant) -> bool {
+        let age = self.age.zip(who.age);
+        let sex = self.female.zip(who.female);
+        age.is_none_or(|((low, high), a)| (low..=high).contains(&a))
+            && sex.is_none_or(|(a, b)| a == b)
+    }
+    /// 年齢まで一致している。
+    fn same_age(self, who: &Applicant) -> bool {
+        who.age.is_some_and(|a| self.age == Some((a, a))) && self.fits(who)
+    }
+}
+/// 「54歳、女性」「男性（50歳）」のような書き方を 1 人ずつにする。同じ人の書き直しは 1 人とみなす。
+fn looks(body: &str) -> Vec<Look> {
+    let mut found: Vec<(Look, usize, bool)> = vec![];
+    for c in TRAIT.captures_iter(body) {
+        let whole = c.get(0).expect("match");
+        let next = &body[whole.end()..];
+        let look = if let Some(sex) = c.get(4) {
+            Look {
+                age: None,
+                female: Some(sex.as_str() == "女"),
+            }
+        } else if c.get(3).is_some() {
+            continue;
+        } else {
+            let low: u8 = c[1].parse().unwrap_or(0);
+            let high = if &c[2] == "代" {
+                low.saturating_add(9)
+            } else {
+                low
+            };
+            Look {
+                age: Some((low, high)),
+                female: None,
+            }
+        };
+        // すぐ隣にある年齢と性別は、同じ人のこと。
+        if let Some((last, end, _)) = found.last_mut() {
+            let near = body[*end..whole.start()].chars().count() <= 12;
+            if near
+                && last.age.is_some() != look.age.is_some()
+                && last.female.is_none() != look.female.is_none()
+            {
+                last.age = last.age.or(look.age);
+                last.female = last.female.or(look.female);
+                *end = whole.end();
+                continue;
+            }
+        }
+        found.push((
+            look,
+            whole.end(),
+            GENDER.find_iter(body).any(|m| m.end() == whole.end())
+                || ["より", "の方", "から"].iter().any(|w| next.starts_with(w)),
+        ));
+    }
+    // 「女性」「30代」だけの言葉は、箇条書きか「女性より」のときだけ人のこととみなす。
+    found.retain(|(l, _, person)| {
+        *person
+            || l.age
+                .is_some_and(|(low, high)| low == high || l.female.is_some())
+    });
+    let mut out: Vec<Look> = vec![];
+    for (look, ..) in found {
+        let same = |o: &Look| {
+            o.age.is_some()
+                && o.age == look.age
+                && o.female.zip(look.female).is_none_or(|(a, b)| a == b)
+        };
+        match out.iter_mut().find(|o| same(o)) {
+            Some(o) => o.female = o.female.or(look.female),
+            None => out.push(look),
+        }
+    }
+    out
+}
 /// 突き合わせに要るメールの中身。
 #[derive(Clone, Debug)]
 pub(super) struct Content {
@@ -136,6 +224,8 @@ pub(super) struct Content {
     people: BTreeSet<String>,
     /// 書いてある人数。
     count: Option<usize>,
+    /// 書いてある人の年齢・性別。
+    looks: Vec<Look>,
     /// 応募した日が「本日」= 0、「昨日」= 1。
     days_before: Option<i64>,
 }
@@ -303,13 +393,8 @@ pub(super) fn content(subject: &str, text: &str) -> Option<Content> {
         .filter(|c| c.get(2).is_none())
         .filter_map(|c| c[1].parse().ok())
         .max();
-    // 同じ人の年齢を書き直していることがあるので、違う年齢だけを数える。
-    let ages: BTreeSet<String> = AGE
-        .captures_iter(&body)
-        .filter(|c| c.get(2).is_none())
-        .map(|c| c[1].to_owned())
-        .collect();
-    let listed = ages.len().max(GENDER.find_iter(&body).count());
+    let looks = looks(&body);
+    let listed = looks.len().max(GENDER.find_iter(&body).count());
     Some(Content {
         kind,
         sheets: SHEET.captures_iter(own).map(|c| c[1].to_owned()).collect(),
@@ -318,6 +403,7 @@ pub(super) fn content(subject: &str, text: &str) -> Option<Content> {
         raw: compact(&format!("{subject}\n{body}")),
         people,
         count: written.or((listed > 0).then_some(listed)),
+        looks,
         days_before: if TODAY.is_match(&body) {
             Some(0)
         } else {
@@ -332,6 +418,7 @@ impl Content {
         self.body = String::new();
         self.raw = String::new();
         self.people.clear();
+        self.looks.clear();
     }
 }
 
@@ -342,6 +429,8 @@ pub(super) struct Applicant {
     pub(super) name: String,
     pub(super) kana: String,
     pub(super) stage: String,
+    pub(super) age: Option<u8>,
+    pub(super) female: Option<bool>,
 }
 fn is_family(c: char) -> bool {
     matches!(c, '\u{4e00}'..='\u{9fff}' | '々' | '\u{30a0}'..='\u{30ff}') || c.is_ascii_alphabetic()
@@ -407,6 +496,38 @@ pub(super) enum Evidence {
     /// 記録は無いが、報告が要るかを担当が決めるステージ。
     Screened,
 }
+/// 知らせ 1 通のうち 1 人分。`who` は、その 1 人かもしれない応募者。
+struct Slot<'a> {
+    mail: usize,
+    who: BTreeSet<&'a str>,
+}
+/// 1 人分ずつを応募者に割り当て、埋まった数と、埋まらなかったものを返す。`without` の人には当てない。
+fn assign(slots: &[Slot], without: Option<&str>) -> (usize, Vec<usize>) {
+    fn place<'a>(
+        slots: &'a [Slot],
+        n: usize,
+        without: Option<&str>,
+        tried: &mut BTreeSet<&'a str>,
+        taken: &mut BTreeMap<&'a str, usize>,
+    ) -> bool {
+        for who in slots[n].who.iter().copied() {
+            if Some(who) == without || !tried.insert(who) {
+                continue;
+            }
+            let holder = taken.get(who).copied();
+            if holder.is_none_or(|h| place(slots, h, without, tried, taken)) {
+                taken.insert(who, n);
+                return true;
+            }
+        }
+        false
+    }
+    let mut taken = BTreeMap::new();
+    let free: Vec<usize> = (0..slots.len())
+        .filter(|n| !place(slots, *n, without, &mut BTreeSet::new(), &mut taken))
+        .collect();
+    (slots.len() - free.len(), free)
+}
 /// 応募（応募の日と人）ごとの手がかり。`mails` は案件のメール（古い順）。
 pub(super) fn evidence(
     apps: &[(NaiveDate, &Applicant)],
@@ -433,7 +554,9 @@ pub(super) fn evidence(
                 .position(|(at, m)| at.date_naive() >= *day && who.named(m))
         })
         .collect();
+    // 名前で結び付いた人。
     let mut told: BTreeSet<&str> = BTreeSet::new();
+    let mut slots: Vec<Slot> = vec![];
     let mut check: Vec<Option<usize>> = vec![None; apps.len()];
     let mut earlier: Vec<Option<usize>> = vec![None; apps.len()];
     for (n, (at, mail)) in mails.iter().enumerate() {
@@ -450,11 +573,10 @@ pub(super) fn evidence(
             mail.days_before
                 .is_none_or(|before| (day - apps[i].0).num_days() <= before)
         };
-        // この知らせより前に入った、まだ知らせの無い応募。あとの連絡に名前が出る人から当てる。
-        let mut waiting: Vec<usize> = (0..apps.len())
+        // この知らせより前に入った、まだ名前では知らせの無い応募。
+        let waiting: Vec<usize> = (0..apps.len())
             .filter(|i| day >= apps[*i].0 && created(*i) <= *at && !told.contains(&*keys[*i]))
             .collect();
-        waiting.sort_by_key(|i| (!recent(*i), named[*i].is_none(), created(*i)));
         // 直近の応募者の誰とも合わない名前。
         let unknown: Vec<&String> = mail
             .people
@@ -468,41 +590,74 @@ pub(super) fn evidence(
             })
             .collect();
         // 名前がある知らせは、その人たちだけのもの。人数の残りだけを、名前の無い応募に当てる。
-        let known: BTreeSet<&str> = (0..apps.len())
+        let known: BTreeMap<&str, &Applicant> = (0..apps.len())
             .filter(|i| apps[*i].1.named(mail))
-            .map(|i| &*keys[i])
+            .map(|i| (&*keys[i], apps[i].1))
             .collect();
         let written = known.len() + unknown.len();
         let room = match mail.count {
             Some(count) => count.saturating_sub(written),
             None => usize::from(written == 0 && mail.people.is_empty()),
         };
-        let mut left = room;
-        let about_others = room == 0 && (written > 0 || !mail.people.is_empty());
-        let mut now: BTreeSet<&str> = BTreeSet::new();
-        for i in waiting {
-            let same = now.contains(&*keys[i]);
-            if about_others {
+        if room == 0 && (written > 0 || !mail.people.is_empty()) {
+            for i in waiting {
                 // 字の種類が違う名前。同じ人かどうかは人が見る。
                 if unknown.iter().any(|p| apps[i].1.unlike(p)) {
                     check[i].get_or_insert(n);
                 }
-            } else if mail.kind == Kind::Report && recent(i) && (same || left > 0) {
-                if !same {
-                    left -= 1;
-                    now.insert(&keys[i]);
-                }
-            } else {
-                check[i] = Some(n);
+            }
+            continue;
+        }
+        for i in &waiting {
+            check[*i] = Some(n);
+        }
+        // 名前の無い人の年齢・性別（名前がある人の分を除く）。
+        let mut looks = mail.looks.clone();
+        for who in known.values() {
+            let mine = looks
+                .iter()
+                .position(|l| l.same_age(who))
+                .or_else(|| looks.iter().position(|l| l.fits(who)));
+            if let Some(mine) = mine {
+                looks.remove(mine);
             }
         }
-        told.extend(now);
-        if !about_others && left > 0 {
-            for i in (0..apps.len()).filter(|i| day >= apps[*i].0 && created(*i) > *at) {
-                earlier[i] = Some(n);
+        // 知らない名前の人が混ざっていると、誰の年齢か分からない。
+        let sure = mail.kind == Kind::Report && unknown.is_empty() && looks.len() <= room;
+        for look in (0..room).map(|k| looks.get(k)) {
+            let mut who: Vec<usize> = waiting
+                .iter()
+                .copied()
+                .filter(|i| sure && recent(*i) && look.is_none_or(|l| l.fits(apps[*i].1)))
+                .collect();
+            if who
+                .iter()
+                .any(|i| look.is_some_and(|l| l.same_age(apps[*i].1)))
+            {
+                who.retain(|i| look.is_some_and(|l| l.same_age(apps[*i].1)));
             }
+            slots.push(Slot {
+                mail: n,
+                who: who.into_iter().map(|i| &*keys[i]).collect(),
+            });
         }
     }
+    let (filled, free) = assign(&slots, None);
+    // 当てる相手が残っていない知らせは、あとから HubSpot に入った応募のことかもしれない。
+    for n in free.into_iter().map(|f| slots[f].mail) {
+        let (at, _) = mails[n];
+        for i in (0..apps.len()).filter(|i| at.date_naive() >= apps[*i].0 && created(*i) > at) {
+            earlier[i] = Some(n);
+        }
+    }
+    // その人を外すと埋まらない知らせが出るなら、その人は知らせてある。
+    let sure: BTreeSet<&str> = keys
+        .iter()
+        .map(String::as_str)
+        .filter(|who| slots.iter().any(|s| s.who.contains(who)))
+        .filter(|who| assign(&slots, Some(who)).0 < filled)
+        .collect();
+    told.extend(sure);
     (0..apps.len())
         .map(|i| {
             let stage = apps[i].1.stage.as_str();

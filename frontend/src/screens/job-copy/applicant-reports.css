@@ -15,6 +15,7 @@
 .ar-state { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 13px; font-weight: 600; border: 1px solid #b6c7d3; background: #f4f8fa; }
 .ar-state.is-unknown { border: 1px dashed #b45f06; background: #fff7ed; color: #8a4b08; }
 .ar-state.is-missing { border: 2px solid #b45f06; background: #fff7ed; color: #8a4b08; }
+.ar-updating { margin: 12px 0 0; padding: 10px 12px; border: 1px solid #94a3b8; border-radius: 6px; background: #f8fafc; color: #334155; font-size: 14px; }
 .ar-stale { margin: 12px 0 0; padding: 10px 12px; border: 2px solid #b45f06; border-radius: 6px; background: #fff7ed; color: #6b3a06; font-size: 14px; }
 .ar-links { display: grid; gap: 8px; justify-items: start; white-space: nowrap; }
 .ar-problem { white-space: normal; max-width: 260px; }

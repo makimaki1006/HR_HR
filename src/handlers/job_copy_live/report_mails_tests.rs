@@ -106,7 +106,8 @@ async fn reading_resumes_and_then_reads_only_new_mail() {
             } else if path.contains("/associations/") {
                 json!({"results": [{"from": {"id": "1"}, "to": [{"toObjectId": 5}]}]})
             } else {
-                json!({"results": [{"id": "9", "properties": {"hs_pipeline_stage": "s1", "ouboshashimei": "架空 一郎"}}]})
+                json!({"results": [{"id": "9", "properties": {"hs_pipeline_stage": "s1", "ouboshashimei": "架空 一郎",
+                    "nenrei": "40", "seibetsu": "女"}}]})
             };
             (StatusCode::OK, Json(reply))
         }
@@ -137,7 +138,11 @@ async fn reading_resumes_and_then_reads_only_new_mail() {
         let inner = cache.lock();
         assert!(inner.store.ready() && inner.store.logs("77") && !inner.store.logs("78"));
         assert_eq!(inner.store.mails["1"].deals, ["5"]);
-        assert_eq!(inner.store.applicants["9"].stage, "応募受付");
+        let who = &inner.store.applicants["9"];
+        assert_eq!(
+            (who.stage.as_str(), who.age, who.female),
+            ("応募受付", Some(40), Some(true))
+        );
         // 今日 + さかのぼり 30 日 + やり直したときの増えた分
         assert_eq!(searches.lock().unwrap().len(), 32);
     }
@@ -145,18 +150,21 @@ async fn reading_resumes_and_then_reads_only_new_mail() {
     assert!(!cache.lock().store.old(now + Days::minutes(14)));
     assert!(cache.lock().store.old(now + Days::minutes(16)));
     let cache = Arc::new(cache);
-    let status = |failed: bool| {
+    let status = |failed: bool, minutes: i64| {
         let mut got = None;
         {
             let mut inner = cache.lock();
-            inner.store.read_at = Some(Utc::now());
+            inner.store.read_at = Some(Utc::now() - Days::minutes(minutes));
             (inner.failed, inner.tried) = (failed, Some(Instant::now()));
         }
         cache.view(&hs, vec![], vec![], |_, s| got = Some(s));
         got.unwrap()
     };
-    assert_eq!(status(false), Status::Ready);
-    assert_eq!(status(true), Status::Stale);
+    assert_eq!(status(false, 0), Status::Ready);
+    assert_eq!(status(true, 0), Status::Stale);
+    // しばらく開かれていなかっただけなら、失敗とは分ける
+    assert_eq!(status(false, 600), Status::Updating);
+    assert_eq!(status(true, 600), Status::Stale);
     cache.lock().store.read_at = Some(now);
     let later = now + Days::minutes(5);
     cache.refresh(&hs, &ids, &[], later).await.unwrap();
