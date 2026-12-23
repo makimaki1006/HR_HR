@@ -13,6 +13,11 @@ at: string,
  */
 end_state: ListingEndState | null, 
 /**
+ * 公開が終わった求人だけ。代わりの求人: same = 同じ題名・場所の求人が別の番号で掲載中（載せ替え）/
+ * other = 同じ案件・同じ媒体で、前後 SWAP_HOURS 時間以内に別の求人を公開（入れ替え）。null は代わりが見当たらない。
+ */
+replaced: 'same' | 'other' | null, 
+/**
  * 初めて取り込んだときにもう公開中だった求人（前の状態が分からない）。
  */
 first_seen: boolean, 

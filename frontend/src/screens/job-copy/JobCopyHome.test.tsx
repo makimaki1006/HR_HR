@@ -422,12 +422,12 @@ it.each([true, false])('応募の報告の行と掲載の動きは、テスタ�
   await screen.findByRole('combobox', { name: '担当者' });
   if (tester) {
     expect(await screen.findByText(/直近7日に応募があった案件/)).toBeTruthy();
-    expect(await screen.findByRole('group', { name: '掲載の動き（直近7日）' })).toBeTruthy();
+    expect(await screen.findByRole('group', { name: '掲載の確認（直近7日）' })).toBeTruthy();
     expect(screen.getByText(/^掲載の動き（直近7日）：/)).toBeTruthy();
   } else {
     await screen.findByRole('button', { name: /直近7日に変更/ });
     expect(screen.queryByText(/直近7日に応募があった案件/)).toBeNull();
-    expect(screen.queryByRole('group', { name: '掲載の動き（直近7日）' })).toBeNull();
+    expect(screen.queryByRole('group', { name: '掲載の確認（直近7日）' })).toBeNull();
     expect(screen.queryByText(/^掲載の動き（直近7日）：/)).toBeNull();
     expect(api.mock.calls.some(([path]) => String(path).includes('applicant-reports'))).toBe(false);
   }

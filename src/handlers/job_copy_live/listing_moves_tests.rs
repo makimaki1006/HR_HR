@@ -20,6 +20,14 @@ fn log(id: &str, before: &[(&str, &str)], after: &[(&str, &str)]) -> StatusLog {
         id: id.into(),
         before: steps(before),
         steps: steps(after),
+        vanished: Some(true),
+    }
+}
+/// 媒体の記録に終了と書いてあった求人。
+fn stated(id: &str, after: &[(&str, &str)]) -> StatusLog {
+    StatusLog {
+        vanished: Some(false),
+        ..log(id, LONG_LIVE, after)
     }
 }
 const HRH: &str = "id_hrhakkaa";
@@ -46,6 +54,8 @@ fn deals() -> Vec<Deal> {
             id: id.into(),
             name: Some(format!("合成案件{id}")),
             pipeline: Some("21596025".into()),
+            // 解約済（充足）
+            stage: (id == "closed").then(|| "90598807".into()),
             ..Default::default()
         })
         .into()
@@ -76,6 +86,7 @@ struct Case<'a> {
     logs: &'a [StatusLog],
     companies: Option<&'a home::CompanyMap>,
     sheets: Sheets,
+    pages: Pages,
     index_at: &'a str,
     owner: &'a str,
 }
@@ -96,6 +107,7 @@ impl Case<'_> {
                 logs_at: at("10-20T00"),
                 companies: self.companies,
                 sheets: &self.sheets,
+                pages: &self.pages,
                 now: at("10-20T03"),
             },
             |deal| self.owner.is_empty() || self.owner == deal,
@@ -112,6 +124,7 @@ fn case<'a>(
         logs,
         companies: Some(companies),
         sheets: vec![],
+        pages: Pages::new("checking"),
         index_at: "10-19T00",
         owner: "",
     }
@@ -185,7 +198,7 @@ fn a_move_through_before_publication_is_not_lost() {
     // 公開終了 → 公開前 → 公開中（14日以内）は戻り。
     assert_eq!(
         k(
-            &[("10-10T00", "公開終了")],
+            &[("09-01T00", "公開中"), ("10-10T00", "公開終了")],
             &[("10-15T00", "公開前"), ("10-16T00", "公開中")]
         ),
         Kind::Returned
@@ -357,7 +370,7 @@ fn zero_deals_are_limited_to_active_deals_and_name_other_media() {
     }
     .run();
     assert_eq!(waiting.zero_deals, None);
-    assert_eq!(waiting.ended.len(), 4);
+    assert_eq!(waiting.ended.len(), 3);
 }
 
 /// 終わった求人の代わりに別の求人を載せても、索引は最大 6 時間それを知らない。
@@ -446,4 +459,109 @@ fn only_a_day_with_fetched_listings_is_a_seen_day() {
     assert!(placeholder("unread")
         .iter()
         .all(|s| s.source.state == "unread"));
+}
+
+#[test]
+fn an_end_written_by_the_medium_is_confirmed_and_replacements_are_told_apart() {
+    let mut records = rows(&[
+        ("1", HRH, "公開終了", "2026-10-19", "A"),
+        ("2", HRH, "公開終了", "2026-10-19", "B"),
+        ("3", HRH, "公開終了", "2026-10-19", "C"),
+        // 1 の載せ替え。まだ案件に結び付いていない。
+        ("11", HRH, "公開中", "2026-10-19", ""),
+        // 2 の案件に、別の求人を公開した。
+        ("12", HRH, "公開中", "2026-10-19", "B"),
+    ]);
+    records[3].title = records[0].title.clone();
+    records[3].deal_ids.clear();
+    let ended: &[(&str, &str)] = &[("10-18T12", "公開終了")];
+    let logs = [
+        stated("1", ended),
+        stated("2", ended),
+        stated("3", ended),
+        log("12", &[], &[("10-19T00", "公開中")]),
+    ];
+    let moves = case(&records, &logs, &companies()).run();
+    let found: Vec<_> = moves
+        .ended
+        .iter()
+        .map(|r| (r.id.as_str(), r.replaced, r.end_state.unwrap()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("1", Some("same"), ListingEndState::Confirmed),
+            ("2", Some("other"), ListingEndState::Confirmed),
+            ("3", None, ListingEndState::Confirmed),
+        ]
+    );
+    // 載せ替えただけの案件 A は 0 件に入れない。
+    let zero = moves.zero_deals.unwrap();
+    assert_eq!(
+        zero.iter().map(|z| z.deal.id.as_str()).collect::<Vec<_>>(),
+        ["C"]
+    );
+
+    // 一覧（索引）を作り直す前に終わった求人は、載せ替えかをまだ言えない。
+    let moves = Case {
+        index_at: "10-18T00",
+        ..case(&records, &logs, &companies())
+    }
+    .run();
+    assert_eq!(moves.ended[2].end_state, Some(ListingEndState::Pending));
+}
+
+#[test]
+fn a_listing_prepared_as_private_is_new_when_it_first_goes_live() {
+    let records = rows(&[("1", HRH, "公開中", "2026-10-19", "A")]);
+    let logs = [log(
+        "1",
+        &[("10-12T00", "公開終了")],
+        &[("10-15T00", "公開中")],
+    )];
+    let moves = case(&records, &logs, &companies()).run();
+    assert_eq!(ids(&moves.published), ["1"]);
+    assert!(moves.returned.is_empty());
+}
+
+#[test]
+fn finished_contracts_do_not_count_and_stage_ids_decide() {
+    let deal = |stage: &str| Deal {
+        pipeline: Some("21596025".into()),
+        stage: Some(stage.into()),
+        ..Default::default()
+    };
+    // 解約済（充足）は HubSpot では未完了、オプションは完了になっている。
+    assert!(contract_over(&deal("90598807"), true));
+    assert!(!contract_over(&deal("1049738304"), false));
+    assert!(contract_over(
+        &Deal {
+            pipeline: Some("743961896".into()),
+            ..deal("x")
+        },
+        false
+    ));
+}
+
+#[test]
+fn a_reclogi_listing_without_a_page_is_not_live() {
+    let records = rows(&[
+        ("1", "id_reclogi", "公開中", "", "A"),
+        ("2", "id_reclogi", "公開中", "", "A"),
+    ]);
+    let moves = Case {
+        pages: Pages {
+            day: Some(today()),
+            gone: BTreeSet::from(["m2".to_owned()]),
+            ..Pages::new("ok")
+        },
+        ..case(&records, &[], &companies())
+    }
+    .run();
+    let source = moves.sources.iter().find(|s| s.media == "reclogi").unwrap();
+    assert_eq!(
+        (source.state.as_str(), source.live, source.pages_gone),
+        ("ok", Some(1), 1)
+    );
+    assert_eq!(source.last_seen.as_deref(), Some("2026-10-20"));
 }

@@ -1,4 +1,4 @@
-//! 更新候補だけの履歴を背景で取得。本文は集計後に捨て、求人ごとの結果だけを保持する。
+//! 直近7日に更新された求人の今の値を読み、前回から変わった求人だけ履歴を背景で取得。本文は集計後に捨て、求人ごとの結果だけを保持する。
 use super::listings::AW_BODY;
 use super::*;
 use chrono::{DateTime, NaiveDate, Utc};
@@ -14,6 +14,10 @@ const PROPERTIES: &[&str] = &[
 ];
 /// 求人の状態（公開前 / 公開中 / 公開終了）。掲載の動き（listing_moves.rs）だけに使い、「変更」には数えない。
 const STATUS: &str = "kyuujin_status";
+/// 直近の取り込みで媒体の一覧にあったか。終了と記録したときに false なら、一覧から消えたことからの判定。
+const LISTED: &str = "konkai_csv_kenshutsu_flag";
+/// 取り込み側は、公開中に戻した求人の終了日を空にする。前回と今回の間に終わって戻った求人も、これで値が変わる。
+const ENDED_ON: &str = "keisaishuuryounichi";
 pub(super) const LIVE: &str = "公開中";
 pub(super) const ENDED: &str = "公開終了";
 /// HubSpot が返す履歴の件数の上限。これに達していれば、一番古い記録は「最初の値」とは限らない。
@@ -24,6 +28,8 @@ const HISTORY_BATCH: usize = 25;
 const HISTORY_PARALLEL: usize = 2;
 const TTL: Duration = Duration::from_secs(3 * 60 * 60);
 const RETRY: Duration = Duration::from_secs(60);
+/// 前回の値の控えがこれより古ければ、控えを使わず全部の履歴を読む（間に変わって元へ戻ったものを落とさないため）。
+const SEEN_MAX_AGE_HOURS: i64 = 72;
 #[derive(Default)]
 pub(super) struct Cache {
     state: tokio::sync::Mutex<CacheState>,
@@ -32,6 +38,7 @@ pub(super) struct Cache {
 struct CacheState {
     snapshot: Option<(NaiveDate, Instant, Arc<Report>)>,
     built_at: Option<DateTime<Utc>>,
+    seen: Arc<Seen>,
     refreshing: bool,
     failed_at: Option<Instant>,
 }
@@ -47,6 +54,15 @@ pub(super) struct StatusStep {
     pub at: DateTime<Utc>,
     pub value: String,
 }
+/// 前回の集計で見た値の控え。値が変わっていない求人の履歴は読み直さない。
+/// 毎日の取り込みはほぼ全部の求人に「最後に見た日」を書くので、更新日時だけでは絞れない。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Seen {
+    /// 求人の ID → 見ている項目の値の要約。
+    values: BTreeMap<u64, u32>,
+    /// 前回、直近7日に変化のあった求人と、履歴を読めなかった求人。前者は日が進むと数え方が変わるので、毎回読み直す。
+    moved: BTreeSet<u64>,
+}
 /// 直近7日に状態が変わった求人の記録。案件・会社は、使うときに求人の一覧（索引）から付ける（HubSpot を余計に読まない）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct StatusLog {
@@ -55,6 +71,9 @@ pub(super) struct StatusLog {
     pub before: Vec<StatusStep>,
     /// 直近7日の変化（古い順、1 つ以上）。
     pub steps: Vec<StatusStep>,
+    /// 媒体の記録に終了と書いてあったのではなく、一覧から消えたことから終了とした求人。古い保存では分からない（None）。
+    #[serde(default)]
+    pub vanished: Option<bool>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ChangedListing {
@@ -92,6 +111,9 @@ fn saved_fields<'de, D: serde::Deserializer<'de>>(
 struct SavedReport {
     day: NaiveDate,
     report: Report,
+    /// 控えの無い古い保存は、一度だけ全部の履歴を読む。
+    #[serde(default)]
+    seen: Seen,
 }
 pub(super) async fn restore(service: &JobReadService) {
     if let Some(saved) = report_snapshot::restore::<SavedReport>(
@@ -113,6 +135,7 @@ pub(super) async fn restore(service: &JobReadService) {
                 Arc::new(saved.data.report),
             ));
             cache.built_at = Some(saved.built_at);
+            cache.seen = Arc::new(saved.data.seen);
         }
     }
 }
@@ -285,30 +308,56 @@ struct Found {
     fields: Fields,
     statuses: Vec<StatusLog>,
     /// 状態の履歴を読めず、掲載の動きに入れられなかった求人の数。
-    unreadable: usize,
+    unreadable: Vec<String>,
 }
 #[derive(Default)]
 struct Stats {
     candidates: usize,
+    changed: usize,
     search_calls: usize,
     history_calls: usize,
 }
+/// 見ている項目の今の値の要約。前回と同じなら、前回から変わっていない。
+fn digest(properties: &Value) -> u32 {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for key in PROPERTIES.iter().chain(&[LISTED, ENDED_ON]) {
+        let value = properties[*key].as_str().unwrap_or("");
+        hash.update((value.len() as u64).to_be_bytes());
+        hash.update(value.as_bytes());
+    }
+    let bytes = hash.finalize();
+    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+/// 履歴を読む求人: 前回から値が変わった・前回は無かった・前回の集計に変化が入っていた。
+fn to_read(now: &BTreeMap<u64, u32>, before: &Seen) -> Vec<String> {
+    now.iter()
+        .filter(|(id, value)| before.values.get(id) != Some(value) || before.moved.contains(id))
+        .map(|(id, _)| id.to_string())
+        .collect()
+}
+/// 直近7日に更新された求人と、その今の値の要約。
 /// 1万件以上の区間は二分割。ページを取得する前に total を確認する。
-async fn candidate_ids(
+async fn candidates(
     service: &JobReadService,
     start: i64,
     end: i64,
     stats: &mut Stats,
-) -> Result<Vec<String>, ReadError> {
+) -> Result<BTreeMap<u64, u32>, ReadError> {
+    let properties: Vec<&str> = PROPERTIES
+        .iter()
+        .copied()
+        .chain([LISTED, ENDED_ON])
+        .collect();
     let mut ranges = vec![(start, end)];
-    let mut ids = BTreeSet::new();
+    let mut found = BTreeMap::new();
     while let Some((low, high)) = ranges.pop() {
         let mut after: Option<Value> = None;
         loop {
             let mut body = json!({"filterGroups":[{"filters":[
                 {"propertyName":"hs_lastmodifieddate","operator":"GTE","value":low.to_string()},
                 {"propertyName":"hs_lastmodifieddate","operator":"LT","value":high.to_string()}
-            ]}],"properties":["hs_object_id"],"limit":200,"sorts":["hs_lastmodifieddate"]});
+            ]}],"properties":properties,"limit":200,"sorts":["hs_lastmodifieddate"]});
             if let Some(cursor) = &after {
                 body["after"] = cursor.clone();
             }
@@ -331,11 +380,10 @@ async fn candidate_ids(
                 .as_array()
                 .ok_or_else(|| fail("recent_changes_invalid_search"))?
             {
-                ids.insert(
-                    row["id"]
-                        .as_str()
-                        .ok_or_else(|| fail("recent_changes_invalid_id"))?
-                        .to_owned(),
+                let id = row["id"].as_str().and_then(|id| id.parse().ok());
+                found.insert(
+                    id.ok_or_else(|| fail("recent_changes_invalid_id"))?,
+                    digest(&row["properties"]),
                 );
             }
             let next = data.pointer("/paging/next/after").cloned();
@@ -348,8 +396,8 @@ async fn candidate_ids(
             after = next;
         }
     }
-    stats.candidates = ids.len();
-    Ok(ids.into_iter().collect())
+    stats.candidates = found.len();
+    Ok(found)
 }
 async fn histories(
     service: &JobReadService,
@@ -372,7 +420,7 @@ async fn histories(
             stats.history_calls += 1;
             found.fields.extend(rows.fields);
             found.statuses.extend(rows.statuses);
-            found.unreadable += rows.unreadable;
+            found.unreadable.extend(rows.unreadable);
         }
     }
     Ok(found)
@@ -390,7 +438,8 @@ async fn history_batch(
             &[],
             Some(json!({
                 "inputs":chunk.iter().map(|id| json!({"id":id})).collect::<Vec<_>>(),
-                "properties":PROPERTIES,"propertiesWithHistory":PROPERTIES
+                "properties":PROPERTIES.iter().chain(&[LISTED]).collect::<Vec<_>>(),
+                "propertiesWithHistory":PROPERTIES
             })),
         )
         .await?;
@@ -416,15 +465,20 @@ async fn history_batch(
                 id: id.to_owned(),
                 before,
                 steps,
+                vanished: Some(row["properties"][LISTED].as_str() == Some("false")),
             }),
             Ok(None) => {}
-            Err(()) => found.unreadable += 1,
+            Err(()) => found.unreadable.push(id.to_owned()),
         }
     }
     Ok(found)
 }
 
-async fn fetch(service: &JobReadService, today: NaiveDate) -> Result<Report, ReadError> {
+async fn fetch(
+    service: &JobReadService,
+    today: NaiveDate,
+    before: &Seen,
+) -> Result<(Report, Seen), ReadError> {
     // 起動直後の重い処理は 1 本ずつ (普段の周期では待たない)
     let _turn = crate::startup_queue::turn("job_copy.recent_fetch").await;
     // メモリ計測: 直近 7 日の変更の作り直し 1 回
@@ -433,24 +487,34 @@ async fn fetch(service: &JobReadService, today: NaiveDate) -> Result<Report, Rea
     let mut stats = Stats::default();
     // 現時刻まで。翌日の値や Search 中の更新による窓の移動を避ける。
     let cutoff = Utc::now().min(end);
-    let ids = candidate_ids(
+    let values = candidates(
         service,
         start.timestamp_millis(),
         cutoff.timestamp_millis(),
         &mut stats,
     )
     .await?;
+    let ids = to_read(&values, before);
+    stats.changed = ids.len();
     let changed = histories(service, &ids, start, cutoff, &mut stats).await?;
     tracing::info!(
         candidates = stats.candidates,
+        changed = stats.changed,
         search_calls = stats.search_calls,
         history_calls = stats.history_calls,
-        status_unreadable = changed.unreadable,
+        status_unreadable = changed.unreadable.len(),
         "job-copy recent changes reads"
     );
     let mut report = resolve(service, &changed.fields).await?;
+    let moved = changed
+        .fields
+        .keys()
+        .chain(changed.statuses.iter().map(|log| &log.id))
+        .chain(&changed.unreadable)
+        .filter_map(|id| id.parse().ok())
+        .collect();
     report.statuses = Some(changed.statuses);
-    Ok(report)
+    Ok((report, Seen { values, moved }))
 }
 
 async fn resolve(
@@ -636,19 +700,33 @@ async fn answer(service: &JobReadService, today: NaiveDate, need_statuses: bool)
     });
     if !fresh && !cache.refreshing && !cache.failed_at.is_some_and(|at| at.elapsed() < RETRY) {
         cache.refreshing = true;
+        // 状態の動きを持たない古い保存・古すぎる控えは使わず、全部の履歴を読む。
+        let reusable = cache
+            .snapshot
+            .as_ref()
+            .is_some_and(|(_, _, report)| report.statuses.is_some())
+            && cache
+                .built_at
+                .is_some_and(|at| (Utc::now() - at).num_hours() < SEEN_MAX_AGE_HOURS);
+        let before = if reusable {
+            cache.seen.clone()
+        } else {
+            Arc::default()
+        };
         let mut service = service.clone();
         service.hs = service.hs.background();
         tokio::spawn(async move {
-            let result = fetch(&service, today).await;
+            let result = fetch(&service, today, &before).await;
             let mut cache = service.recent_changes.state.lock().await;
             let saved = match result {
-                Ok(report) => {
+                Ok((report, seen)) => {
                     let built_at = Utc::now();
                     let report = Arc::new(report);
+                    cache.seen = Arc::new(seen);
                     cache.snapshot = Some((today, Instant::now(), report.clone()));
                     cache.built_at = Some(built_at);
                     cache.failed_at = None;
-                    Some((report, built_at))
+                    Some((report, cache.seen.clone(), built_at))
                 }
                 Err(_) => {
                     cache.failed_at = Some(Instant::now());
@@ -657,13 +735,14 @@ async fn answer(service: &JobReadService, today: NaiveDate, need_statuses: bool)
                 }
             };
             drop(cache);
-            if let Some((report, built_at)) = saved {
+            if let Some((report, seen, built_at)) = saved {
                 report_snapshot::persist(
                     service.audit.clone(),
                     report_snapshot::Kind::Recent,
                     Arc::new(SavedReport {
                         day: today,
                         report: (*report).clone(),
+                        seen: (*seen).clone(),
                     }),
                     built_at,
                 )

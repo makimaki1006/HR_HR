@@ -208,7 +208,7 @@ async fn production_read_probe() {
     let today = (Utc::now() + chrono::Duration::hours(9)).date_naive();
     let (start, _) = bounds(today);
     let mut stats = Stats::default();
-    let ids = candidate_ids(
+    let ids = candidates(
         &service,
         start.timestamp_millis(),
         Utc::now().timestamp_millis(),
@@ -220,7 +220,14 @@ async fn production_read_probe() {
         "recent_changes_search day={today} candidates={} search_calls={}",
         stats.candidates, stats.search_calls
     );
-    let changed = histories(&service, &ids, start, Utc::now(), &mut stats).await;
+    let changed = histories(
+        &service,
+        &to_read(&ids, &Seen::default()),
+        start,
+        Utc::now(),
+        &mut stats,
+    )
+    .await;
     let usage = service.hs.gateway().snapshot();
     eprintln!("recent_changes_history candidates={} search_calls={} history_calls={} network_calls={} rate_limited={}",stats.candidates,stats.search_calls,stats.history_calls,usage.total_calls,usage.rate_limited);
     let changed = changed.unwrap();
@@ -243,7 +250,7 @@ async fn search_splits_over_limit_before_paging_and_deduplicates_ids() {
             let filters=body["filterGroups"][0]["filters"].as_array().unwrap();
             let low=filters[0]["value"].as_str().unwrap().parse::<i64>().unwrap();
             let high=filters[1]["value"].as_str().unwrap().parse::<i64>().unwrap();
-            assert_eq!(body["properties"],json!(["hs_object_id"]));
+            assert!(body["properties"].as_array().unwrap().contains(&json!(STATUS)));
             assert!(body.get("propertiesWithHistory").is_none());
             if high-low>10 { assert!(body.get("after").is_none()); Json(json!({"total":10000,"results":[]})) }
             else if body.get("after").is_none() { Json(json!({"total":2,"results":[{"id":low.to_string()}],"paging":{"next":{"after":"1"}}})) }
@@ -254,8 +261,8 @@ async fn search_splits_over_limit_before_paging_and_deduplicates_ids() {
     let service = JobReadService::for_test(format!("http://{}", listener.local_addr().unwrap()));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let mut stats = Stats::default();
-    let ids = candidate_ids(&service, 100, 120, &mut stats).await.unwrap();
-    assert_eq!(ids, vec!["100", "101", "110", "111"]);
+    let ids = candidates(&service, 100, 120, &mut stats).await.unwrap();
+    assert_eq!(ids.into_keys().collect::<Vec<_>>(), [100, 101, 110, 111]);
     assert_eq!(stats.candidates, 4);
     assert_eq!(stats.search_calls, 5);
     assert_eq!(calls.load(Ordering::SeqCst), 5);
@@ -477,6 +484,10 @@ async fn restored_previous_day_is_visible_until_refresh_succeeds_then_survives_r
         Arc::new(SavedReport {
             day: old_day,
             report: old_report,
+            seen: Seen {
+                values: BTreeMap::from([(123, 7)]),
+                moved: BTreeSet::from([123]),
+            },
         }),
         now,
     )
@@ -499,6 +510,11 @@ async fn restored_previous_day_is_visible_until_refresh_succeeds_then_survives_r
     service.audit = Some(audit.clone());
     let stale = answer(&service, today, false).await;
     assert_eq!(stale["report"], expected);
+    // 値の控えも戻る。作り直しが終わるまで前の控えのまま。
+    assert_eq!(
+        service.recent_changes.state.lock().await.seen.values,
+        BTreeMap::from([(123, 7)])
+    );
     assert_eq!(stale["status"], "ready");
     assert_eq!(
         stale["stale"], true,
@@ -530,6 +546,12 @@ fn measure_synthetic_recent_report_41000() {
     let now = Utc::now();
     let report = SavedReport {
         day: owner_todo::today(now),
+        seen: Seen {
+            values: (0..41_000u64)
+                .map(|i| (i + 100000, (i as u32).wrapping_mul(2_654_435_761)))
+                .collect(),
+            moved: (100000..101000).collect(),
+        },
         report: Report {
             statuses: Some(
                 (0..5_000)
@@ -540,6 +562,7 @@ fn measure_synthetic_recent_report_41000() {
                             at: now - chrono::Duration::seconds(i),
                             value: "公開終了".into(),
                         }],
+                        vanished: Some(false),
                     })
                     .collect(),
             ),
@@ -692,4 +715,25 @@ async fn only_testers_get_the_moves_and_trigger_the_rebuild_for_them() {
     settle(&service).await;
     assert!(calls.load(Ordering::SeqCst) > 0);
     server.abort();
+}
+
+#[test]
+fn only_listings_whose_values_changed_are_read_again() {
+    let props =
+        |status: &str, seen: &str| digest(&json!({STATUS:status,"saishuu_csv_kenshutsu_bi":seen}));
+    // 毎日の取り込みが書く「最後に見た日」だけの更新は、変化にしない。
+    assert_eq!(props(LIVE, "2026-10-15"), props(LIVE, "2026-10-16"));
+    let now = BTreeMap::from([
+        (1, props(LIVE, "")),
+        (2, props(ENDED, "")),
+        (3, props(LIVE, "")),
+        (4, props(LIVE, "")),
+    ]);
+    let before = Seen {
+        // 1 = 変わらない / 2 = 終わった / 3 = 前回の集計に入っていた / 4 = 初めて見た
+        values: [1, 2, 3].map(|id| (id, props(LIVE, ""))).into(),
+        moved: BTreeSet::from([3]),
+    };
+    assert_eq!(to_read(&now, &before), ["2", "3", "4"]);
+    assert_eq!(to_read(&now, &Seen::default()).len(), 4);
 }
