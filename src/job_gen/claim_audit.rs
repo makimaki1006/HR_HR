@@ -214,7 +214,7 @@ pub fn accept_claims_found_in_source(audit_result: &mut Value, verified_source: 
 
 /// 会社が変えられない条件 (数字、または給与・休日・勤務の条件) を言う主張か。
 /// これに当たる主張だけ、出典が無ければ止める。
-fn is_fixed_condition_claim(text: &str) -> bool {
+pub(crate) fn is_fixed_condition_claim(text: &str) -> bool {
     if text
         .chars()
         .any(|c| c.is_ascii_digit() || ('０'..='９').contains(&c))

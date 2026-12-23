@@ -1938,7 +1938,14 @@ pub fn validate_prepare_result(
                 .get("must_have_conditions")
                 .and_then(Value::as_array)
             {
-                for condition in conditions.iter().filter_map(Value::as_str) {
+                // 出典を求めるのは数字と変えられない条件 (給与・休日・勤務の条件・資格など) を言う条件だけ
+                // (12-22 ユーザー: 出典必須の線は変えられない数字の部分)。「未経験者も対象に含むこと」の
+                // 「対象」のような一般語で止めない。
+                for condition in conditions
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|c| super::claim_audit::is_fixed_condition_claim(c))
+                {
                     let terms = interview_topic_terms(std::slice::from_ref(&condition.to_string()));
                     let ungrounded: Vec<String> = terms
                         .into_iter()
