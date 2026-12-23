@@ -1,0 +1,22 @@
+{
+  "_note": "画面テスト用の架空の求人と、AI が作る求人票案の代わりの決まった応答。実在の会社・人は含まない。",
+  "source": "架空精工株式会社 北工場\n月給 26万円 以上 - 正社員\n交通費支給\n\n仕事内容\n金属部品の検査をお任せします。\n\n給与\n月給26万円以上\n※試用期間3か月は月給24万円\n\n勤務時間\n8:30〜17:30（休憩60分 12:00〜13:00）\n\n職場環境\n※勤務工場は入社後決定いたします\n\n待遇\n・社会保険完備\n・架空ベネフィット倶楽部加入\n・交通費支給（上限3万円）",
+  "facts": {
+    "salary": {"value": "月給 26万円以上", "status": "verified"},
+    "employment_type": {"value": "正社員", "status": "verified"}
+  },
+  "required_terms": [
+    {"label": "待遇", "value": "・社会保険完備\n・架空ベネフィット倶楽部加入\n・交通費支給（上限3万円）"}
+  ],
+  "withheld_lines": [],
+  "result": {
+    "catch_copy_options": [{"text": "月給26万円以上。"}],
+    "headline": "部品の検査スタッフ",
+    "job_description_markdown": "金属部品の検査をお任せします。給与は月給26万円以上です。お昼休みは12:00からです。",
+    "sections": [{"heading": "働き方", "body_markdown": "残業はほとんどありません。"}],
+    "interview_items": [],
+    "applied_countermeasures": [],
+    "seo_keywords": [],
+    "limitations": []
+  }
+}

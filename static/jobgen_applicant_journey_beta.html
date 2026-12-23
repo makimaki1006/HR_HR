@@ -238,26 +238,33 @@
     /* 確かめる一覧 (12-23 4 回目) */
     .chklist{max-width:980px;margin:12px auto 0;border:1px solid var(--line,#d8d4cc);border-radius:11px;background:var(--surface);padding:12px 14px}
     .chklist h4{margin:0 0 4px;font-size:14px}
-    .chkitem{border-top:1px solid var(--line,#e2ddd3);padding:10px 0;display:grid;grid-template-columns:1fr 1fr;gap:6px 16px}
-    .chkitem.done{opacity:.62}
+    .chkitem{border-top:1px solid var(--line,#e2ddd3);padding:10px 0 10px 10px;display:grid;grid-template-columns:1fr 1fr;gap:6px 16px;border-left:4px solid transparent}
+    .chkitem.done{border-left-color:#0072B2}
     .chkitem .chkhead{grid-column:1/-1;font-size:12.5px;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
     .chkitem .chkno{font-weight:700}
     .chkitem .chkstate{font-size:11.5px;padding:1px 7px;border-radius:9px;border:1px solid currentColor}
+    .chkitem.done .chkstate{background:#0072B2;color:#fff;border-color:#0072B2}
+    .chkitem .chkwhy{grid-column:1/-1;font-size:12.5px;font-weight:700}
     .chkitem .chkcol{font-size:12.5px}
     .chkitem .chkcol>b{display:block;font-size:11.5px;color:var(--mid);margin-bottom:3px}
     .chksent{border-left:3px solid #0072B2;padding:3px 8px;margin:0 0 6px;background:color-mix(in srgb,#0072B2 6%,transparent)}
     .chksent.removed{border-left-style:dashed}
-    .chksent.removed .chktext{text-decoration:line-through;color:#777}
+    .chksent.removed .chktext{text-decoration:line-through;opacity:.7}
+    .chksent .chkplaces{font-size:11.5px;margin:2px 0 0;padding-left:16px}
     .chkctl{display:flex;gap:10px;flex-wrap:wrap;margin-top:3px;font-size:12px}
     .chkctl textarea,.chkctl input[type=text]{width:100%;font:inherit;font-size:12.5px;padding:4px 6px}
+    .chkconfirm{grid-column:1/-1;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+    .chkconfirm button{font:inherit;font-size:13px;font-weight:700;padding:6px 14px;border-radius:8px;border:1px solid #0072B2;background:transparent;color:inherit;cursor:pointer}
+    .chkconfirm button[aria-pressed=true]{background:#0072B2;color:#fff}
     .chksrc{margin:0;padding:4px 8px;background:color-mix(in srgb,var(--mid) 6%,transparent);border-radius:6px;list-style:none}
     .chksrc li{padding:1px 0;white-space:pre-wrap}
     .chksrc li.r-heading{font-weight:700}
-    .chksrc li.r-before,.chksrc li.r-after,.chksrc li.r-between{color:#555}
-    .chksrc li.r-match{background:color-mix(in srgb,#E69F00 22%,transparent);border-left:3px solid #E69F00;padding-left:5px}
-    .chksrc li .rl{font-size:10.5px;color:#777;margin-right:6px}
+    .chksrc li.r-match{background:color-mix(in srgb,#E69F00 26%,transparent);padding-left:5px;padding-right:5px;border-radius:3px}
+    .chksrc li.r-gap{text-align:center}
+    .chksrc li .rl{font-size:10.5px;margin-right:6px;opacity:.75}
+    mark.chkflag{background:#F0E442;color:#111;padding:0 2px;border-radius:2px;font-weight:700}
     mark.chkmark{background:none;color:inherit;border-bottom:2px solid #0072B2;padding:0}
-    mark.chkmark.removed{text-decoration:line-through;border-bottom-style:dashed;color:#777}
+    mark.chkmark.removed{text-decoration:line-through;border-bottom-style:dashed}
     #postingCopyBtn[disabled]{opacity:.55;cursor:not-allowed}
     /* ツールチップと辞書カードは body 直下の単一要素（部品が生成する） */
     #tip{position:fixed;z-index:50;max-width:290px;background:#10243e;color:#fff;border-radius:10px;padding:10px 12px;font-size:11.5px;line-height:1.55;pointer-events:none;opacity:0;transition:opacity .12s;box-shadow:0 8px 22px rgba(10,20,40,.35)}
@@ -1217,13 +1224,13 @@
   // ── 確かめる一覧 (12-23 4 回目) ──
   // 元の求人と一字一句同じでない事実の文を、元の求人の該当箇所と並べる。1 件ずつ判断がそろうまで
   // 「求人に載せる文をコピー」は押せない (サーバも判断がそろうまで文を返さない)。まとめて OK にする操作は置かない。
-  const ROLE_LABELS={heading:"見出し",before:"前",between:"間",match:"該当",after:"後"};
+  const ROLE_LABELS={heading:"見出し",before:"前",between:"間",match:"該当",after:"後",gap:""};
+  // 1 件ごとに「この件は元と合っている」を 1 回押す。違う文だけ「外す」「直す」を選ぶ (12-23 5 回目)。
   function checkDecided(item,d){
     if(!d)return false;
     if(item.kind==="workplace")return !!(d.text||"").trim();
-    if(item.kind==="brand")return !!d.confirmed;
-    const ss=d.sentences||[];
-    return ss.length===item.sentences.length&&ss.every(x=>x&&(x.action==="ok"||x.action==="remove"||(x.action==="edit"&&(x.text||"").trim())));
+    if(!d.confirmed)return false;
+    return Object.values(d.entries||{}).every(x=>x.action!=="edit"||(x.text||"").trim());
   }
   function checkRemaining(draft){
     return (draft._checks||[]).filter(item=>!checkDecided(item,draft._decisions[item.id])).length;
@@ -1233,44 +1240,63 @@
     for(const item of draft._checks||[]){
       const d=draft._decisions[item.id];
       if(!checkDecided(item,d))continue;
-      if(item.kind==="workplace")out[item.id]={action:"workplace",text:d.text.trim()};
-      else if(item.kind==="brand")out[item.id]={action:"remove_lines",lines:d.lines||[]};
-      else if(item.sentences.length===1){const x=d.sentences[0];out[item.id]={action:x.action,text:x.text||""};}
-      else out[item.id]={action:"per_sentence",sentences:d.sentences.map(x=>({action:x.action,text:x.text||""}))};
+      if(item.kind==="workplace"){out[item.id]={action:"workplace",text:d.text.trim()};continue}
+      const entries={};
+      for(const [i,x] of Object.entries(d.entries||{})){
+        if(x.action==="remove")entries[i]={action:"remove"};
+        else if(x.action==="edit")entries[i]={action:"edit",text:x.text.trim()};
+      }
+      out[item.id]={action:"ok",entries};
     }
     return out;
   }
+  // 元の行の中の、条件が違いそうな語・数字に色を付ける
+  function flagLine(line,flags){
+    let html=esc(line);
+    const words=(flags||[]).filter(Boolean).sort((a,b)=>b.length-a.length);
+    if(!words.length)return html;
+    const re=new RegExp(words.map(w=>/^\d+$/.test(w)?`(?<!\\d)${w}(?!\\d)`:esc(w).replace(/[.*+?^${}()|[\]\\]/g,"\\$&")).join("|"),"g");
+    return html.replace(re,m=>`<mark class="chkflag">${m}</mark>`);
+  }
   function checkItemHtml(item,index,total,d){
     const src=(item.source||[]).length
-      ?`<ul class="chksrc">${item.source.map(l=>`<li class="r-${esc(l.role)}"><span class="rl">${esc(ROLE_LABELS[l.role]||l.role)}</span>${esc(l.line)}</li>`).join("")}</ul>`
+      ?`<ul class="chksrc">${item.source.map(l=>`<li class="r-${esc(l.role)}">${l.role==="gap"?"…":`<span class="rl">${esc(ROLE_LABELS[l.role]||l.role)}</span>${flagLine(l.line,item.flags)}`}</li>`).join("")}</ul>`
       :'<p class="hint">元の求人の該当箇所は見つかりませんでした。元の求人の全文で確かめてください。</p>';
-    let left="";
+    const id=esc(item.id);
+    let left="",confirm="";
     if(item.kind==="workplace"){
-      left=`<div class="chkctl"><label style="width:100%">決まった入社時の勤務先（事業所の名前と住所）<input type="text" data-chk="${esc(item.id)}" data-role="workplace" value="${esc(d?.text||"")}" placeholder="例: 〇〇工場（〇〇県〇〇市…）"></label></div>`;
-    }else if(item.kind==="brand"){
-      const lines=d?.lines||[];
-      left=(item.sentences||[]).map((s,i)=>`<div class="chksent${lines.includes(s.text)?" removed":""}"><span class="chktext">${esc(s.text)}</span><div class="chkctl"><label><input type="checkbox" data-chk="${esc(item.id)}" data-role="brandline" data-i="${i}"${lines.includes(s.text)?" checked":""}>他社名なので外す</label></div></div>`).join("")||'<p class="hint">確かめる行はありません。</p>';
-      left+=`<div class="chkctl"><label><input type="checkbox" data-chk="${esc(item.id)}" data-role="brandok"${d?.confirmed?" checked":""}>他社のサービス名・施設名が無いか確かめた（外す行には印を付けた）</label></div>`;
+      left=`<div class="chkctl"><label style="width:100%">決まった入社時の勤務先（事業所の名前と住所）<input type="text" data-chk="${id}" data-role="workplace" value="${esc(d?.text||"")}" placeholder="例: 〇〇工場（〇〇県〇〇市…）"></label></div>`;
     }else{
-      left=item.sentences.map((s,i)=>{
-        const x=(d?.sentences||[])[i]||{};
-        const name=`chk-${item.id}-${i}`;
-        return `<div class="chksent${x.action==="remove"?" removed":""}"><span class="hint">${esc(s.location)}</span><br><span class="chktext">${esc(s.text)}</span>
+      const brand=item.kind==="brand";
+      const xs=d?.entries||{};
+      left=(item.entries||[]).map((e,i)=>{
+        const x=xs[i]||{},name=`chk-${item.id}-${i}`,occ=e.occurrences||[];
+        const places=occ.length>1
+          ?`<div class="hint">${formatNumber(occ.length)} か所で使用</div><ul class="chkplaces">${occ.map(o=>`<li>${esc(o.location)}${o.text!==e.text?`「${esc(o.text)}」`:""}</li>`).join("")}</ul>`
+          :brand?"":`<span class="hint">${esc(occ[0]?.location||"")}</span><br>`;
+        return `<div class="chksent${x.action==="remove"?" removed":""}">${occ.length>1?"":places}<span class="chktext">${esc(e.text)}</span>${occ.length>1?places:""}
           <div class="chkctl">
-            <label><input type="radio" name="${name}" data-chk="${esc(item.id)}" data-role="act" data-i="${i}" value="ok"${x.action==="ok"?" checked":""}>元と合っている</label>
-            <label><input type="radio" name="${name}" data-chk="${esc(item.id)}" data-role="act" data-i="${i}" value="remove"${x.action==="remove"?" checked":""}>外す</label>
-            <label><input type="radio" name="${name}" data-chk="${esc(item.id)}" data-role="act" data-i="${i}" value="edit"${x.action==="edit"?" checked":""}>直す</label>
-            ${x.action==="edit"?`<textarea rows="2" data-chk="${esc(item.id)}" data-role="edit" data-i="${i}">${esc(x.text||s.text)}</textarea>`:""}
+            <label><input type="radio" name="${name}" data-chk="${id}" data-role="act" data-i="${i}" value="keep"${!x.action?" checked":""}>そのまま</label>
+            <label><input type="radio" name="${name}" data-chk="${id}" data-role="act" data-i="${i}" value="remove"${x.action==="remove"?" checked":""}>${brand?"他社名なので外す":"外す"}</label>
+            ${brand?"":`<label><input type="radio" name="${name}" data-chk="${id}" data-role="act" data-i="${i}" value="edit"${x.action==="edit"?" checked":""}>直す</label>`}
+            ${x.action==="edit"?`<textarea rows="2" data-chk="${id}" data-role="edit" data-i="${i}">${esc(x.text||e.text)}</textarea>`:""}
           </div></div>`;
-      }).join("");
+      }).join("")||'<p class="hint">確かめる行はありません。</p>';
+      const changed=Object.values(xs).filter(x=>x.action==="remove"||x.action==="edit");
+      const label=brand?"他社名を確かめた":"この件は元と合っている";
+      const extra=changed.length?`（外す ${formatNumber(changed.filter(x=>x.action==="remove").length)}・直す ${formatNumber(changed.filter(x=>x.action==="edit").length)} を当てる）`:"";
+      confirm=`<div class="chkconfirm"><button type="button" data-chk="${id}" data-role="confirm" aria-pressed="${d?.confirmed?"true":"false"}">${d?.confirmed?"✓ ":""}${label}${esc(extra)}</button>${d?.confirmed?'<span class="hint">もう一度押すと取り消します</span>':""}</div>`;
     }
     const done=checkDecided(item,d);
     const kindLabel={fact:"元と並べて確かめる",brand:"他社名の確認",workplace:"入社時の勤務先（止めています）"}[item.kind]||item.kind;
-    return `<div class="chkitem${done?" done":""}" data-item="${esc(item.id)}">
+    const why=(item.priority||[]).length?`<div class="chkwhy">条件が違いそう：${(item.priority||[]).map(esc).join("／")}</div>`:"";
+    return `<div class="chkitem${done?" done":""}" data-item="${id}">
       <div class="chkhead"><span class="chkno">${index+1}/${total}</span><b>${esc(kindLabel)}</b><span>${esc(item.location)}</span><span class="chkstate">${done?"確認済み":"未確認"}</span></div>
+      ${why}
       <div class="chkhead hint" style="grid-column:1/-1">${esc(item.note)}</div>
       <div class="chkcol"><b>求人に載せる文</b>${left}</div>
       <div class="chkcol"><b>元の求人</b>${src}</div>
+      ${confirm}
     </div>`;
   }
   function checkListHtml(draft){
@@ -1278,7 +1304,7 @@
     if(!items.length)return "";
     const remaining=checkRemaining(draft);
     return `<section class="chklist" id="postingChecks"><h4>確かめる一覧（${formatNumber(items.length)}件・残り <span id="chkRemaining">${formatNumber(remaining)}</span> 件）</h4>
-      <p class="hint">元の求人と一字一句同じでない文・他社名・勤務先です。1 件ずつ元の求人と並べて判断してください。すべて判断するまで「求人に載せる文をコピー」は押せません。「外す」を選んだ文は、本文からもコピーからも消えます。</p>
+      <p class="hint">元の求人と一字一句同じでない文・他社名・勤務先です。1 件ずつ元の求人と並べ、合っていれば「この件は元と合っている」を押してください。違う文だけ「外す」「直す」を選びます。条件が違いそうな件を先に並べ、元の行の該当する語に色を付けています。すべて確かめるまで「求人に載せる文をコピー」は押せません。</p>
       <div id="chkItems">${items.map((it,i)=>checkItemHtml(it,i,items.length,draft._decisions[it.id])).join("")}</div></section>`;
   }
   // 本文の中の、一覧に出ている文に印を付ける (外すを選んだ文は取り消し線)
@@ -1286,15 +1312,17 @@
     for(const item of draft._checks||[]){
       if(item.kind!=="fact")continue;
       const d=draft._decisions[item.id];
-      item.sentences.forEach((s,i)=>{
-        if(!(s.field==="job"||String(s.field).startsWith("section:")))return;
-        const removed=(d?.sentences||[])[i]?.action==="remove";
-        for(const body of container.querySelectorAll(".notecard .nbody")){
-          const html=body.innerHTML,needle=esc(s.text);
-          const at=html.indexOf(needle);
-          if(at<0)continue;
-          body.innerHTML=html.slice(0,at)+`<mark class="chkmark${removed?" removed":""}" title="確かめる一覧 ${item.id}">${needle}</mark>`+html.slice(at+needle.length);
-          break;
+      (item.entries||[]).forEach((e,i)=>{
+        const removed=d?.entries?.[i]?.action==="remove";
+        for(const s of e.occurrences||[]){
+          if(!(s.field==="job"||String(s.field).startsWith("section:")))continue;
+          for(const body of container.querySelectorAll(".notecard .nbody")){
+            const html=body.innerHTML,needle=esc(s.text);
+            const at=html.indexOf(needle);
+            if(at<0)continue;
+            body.innerHTML=html.slice(0,at)+`<mark class="chkmark${removed?" removed":""}" title="確かめる一覧 ${item.id}">${needle}</mark>`+html.slice(at+needle.length);
+            break;
+          }
         }
       });
     }
@@ -1323,16 +1351,14 @@
       const d=draft._decisions[id]||(draft._decisions[id]={});
       const role=t.dataset.role;
       if(role==="workplace")d.text=t.value;
-      else if(role==="brandok")d.confirmed=t.checked;
-      else if(role==="brandline"){
-        const line=item.sentences[Number(t.dataset.i)].text;
-        d.lines=(d.lines||[]).filter(l=>l!==line);
-        if(t.checked)d.lines.push(line);
-      }else if(role==="act"||role==="edit"){
-        d.sentences=d.sentences||item.sentences.map(()=>({}));
-        const x=d.sentences[Number(t.dataset.i)];
-        if(role==="act"){x.action=t.value;if(t.value==="edit"&&!x.text)x.text=item.sentences[Number(t.dataset.i)].text;}
-        else x.text=t.value;
+      else if(role==="confirm")d.confirmed=!d.confirmed;
+      else if(role==="act"||role==="edit"){
+        d.entries=d.entries||{};
+        const i=t.dataset.i;
+        if(role==="act"){
+          if(t.value==="keep")delete d.entries[i];
+          else d.entries[i]={action:t.value,text:t.value==="edit"?(d.entries[i]?.text||item.entries[Number(i)].text):""};
+        }else if(d.entries[i])d.entries[i].text=t.value;
       }
       if(rerender){rerenderItem(id);renderMarksOnly();}
       updateCheckState(draft);
@@ -1342,6 +1368,7 @@
       markCheckedSentences(container,draft);
     };
     list.addEventListener("change",e=>onChange(e,e.target.dataset?.role!=="edit"&&e.target.dataset?.role!=="workplace"));
+    list.addEventListener("click",e=>{const b=e.target.closest('button[data-role="confirm"]');if(b)onChange({target:b},true);});
     list.addEventListener("input",e=>{if(e.target.dataset?.role==="edit"||e.target.dataset?.role==="workplace")onChange(e,false);});
   }
   function renderPostingDraft(){

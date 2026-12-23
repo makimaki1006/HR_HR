@@ -135,10 +135,66 @@ const JOURNEY_GOOGLE_ADS_RESERVED_REQUESTS: usize = 5;
 
 #[derive(Clone)]
 struct PostingReview {
+    created_at: Instant,
+    case_id: String,
     result: Value,
+    facts: Value,
     terms: Value,
     withheld_lines: Vec<String>,
     items: Vec<check_list::CheckItem>,
+}
+
+/// 求人票案ごとの「確かめる一覧」(review_id → 一覧と、文を組み立てる材料)。判断がそろうまで
+/// 求人に載せる文を返さないために持つ (12-23 4 回目)。ケースと同じ期限で消す。
+fn posting_review_store() -> &'static AsyncMutex<HashMap<String, PostingReview>> {
+    static STORE: OnceLock<AsyncMutex<HashMap<String, PostingReview>>> = OnceLock::new();
+    STORE.get_or_init(|| AsyncMutex::new(HashMap::new()))
+}
+
+/// 作成した求人票案から確かめる一覧を作り、元に手がかりの無い文を本文から外して、一覧を保存する。
+/// 戻り値は (外した後の結果, review_id, 一覧)。
+#[allow(clippy::too_many_arguments)]
+async fn register_posting_review(
+    case_id: &str,
+    mut result: Value,
+    facts: &Value,
+    terms_json: &Value,
+    benefits_value: Option<&str>,
+    withheld_lines: &[String],
+    source: &str,
+    workplace_phrase: Option<&str>,
+) -> (Value, String, check_list::CheckList) {
+    let checks = check_list::build(
+        &result,
+        facts,
+        benefits_value,
+        withheld_lines,
+        source,
+        workplace_phrase,
+    );
+    check_list::move_removed_to_interview(&mut result, &checks.removed);
+    let review_id = uuid::Uuid::new_v4().to_string();
+    tracing::info!(
+        target: "jobgen_journey",
+        check_items = checks.items.len(),
+        removed = checks.removed.len(),
+        "posting check list built"
+    );
+    let mut store = posting_review_store().lock().await;
+    store.retain(|_, r| r.created_at.elapsed() < JOURNEY_CASE_TTL);
+    store.insert(
+        review_id.clone(),
+        PostingReview {
+            created_at: Instant::now(),
+            case_id: case_id.to_string(),
+            result: result.clone(),
+            facts: facts.clone(),
+            terms: terms_json.clone(),
+            withheld_lines: withheld_lines.to_vec(),
+            items: checks.items.clone(),
+        },
+    );
+    (result, review_id, checks)
 }
 
 #[derive(Clone)]
@@ -171,9 +227,6 @@ struct PreparedJourneyCase {
     /// 品質ゲート通過済みの下書き (生成順)。顧客レポートは先頭を抜粋表示する。
     note_drafts: Vec<Value>,
     posting_drafts: Vec<Value>,
-    /// 求人票案ごとの「確かめる一覧」(review_id → 一覧と、文を組み立てる材料)。判断がそろうまで
-    /// 求人に載せる文を返さないために持つ (12-23 4 回目)。
-    posting_reviews: HashMap<String, PostingReview>,
     /// 照合済み事実の値 (休日・必須資格等)。Coverage Gateに使う。
     verified_holidays: String,
     verified_required_qualifications: String,
@@ -2164,7 +2217,6 @@ async fn jobgen_journey_diagnose_inner(
                 cohort_value: serde_json::to_value(&cohort).unwrap_or(Value::Null),
                 note_drafts: Vec::new(),
                 posting_drafts: Vec::new(),
-                posting_reviews: HashMap::new(),
                 verified_holidays: verified_fact_value(&facts, "holidays"),
                 verified_required_qualifications: verified_fact_value(
                     &facts,
@@ -3743,36 +3795,22 @@ async fn jobgen_journey_posting_draft_inner(Json(body): Json<Value>) -> Json<Val
         .iter()
         .find(|t| t.label == "待遇")
         .and_then(|t| t.value.clone());
-    let checks = check_list::build(
-        &result,
+    let (result, review_id, checks) = register_posting_review(
+        &case_id,
+        result,
         &prepared.facts_value,
+        &terms_json,
         benefits_value.as_deref(),
         &withheld_lines,
         &prepared.client_job_source,
         workplace_undecided.as_deref(),
-    );
-    check_list::move_removed_to_interview(&mut result, &checks.removed);
-    let review_id = uuid::Uuid::new_v4().to_string();
-    tracing::info!(
-        target: "jobgen_journey",
-        check_items = checks.items.len(),
-        removed = checks.removed.len(),
-        "posting check list built"
-    );
+    )
+    .await;
     // A7: 顧客提示用レポートの材料としてゲート通過済みドラフトをケースに保存する
     {
         let mut store = journey_case_store().lock().await;
         if let Some(case) = store.get_mut(&case_id) {
             case.posting_drafts.push(result.clone());
-            case.posting_reviews.insert(
-                review_id.clone(),
-                PostingReview {
-                    result: result.clone(),
-                    terms: terms_json.clone(),
-                    withheld_lines: withheld_lines.clone(),
-                    items: checks.items.clone(),
-                },
-            );
         }
     }
     Json(json!({
@@ -3800,16 +3838,13 @@ async fn jobgen_journey_posting_draft_inner(Json(body): Json<Value>) -> Json<Val
 pub async fn jobgen_journey_posting_copy(Json(body): Json<Value>) -> Json<Value> {
     let case_id = body_str(&body, "case_id");
     let review_id = body_str(&body, "review_id");
-    let (review, facts) = {
-        let mut store = journey_case_store().lock().await;
-        store.retain(|_, value| value.created_at.elapsed() < JOURNEY_CASE_TTL);
-        match store.get(&case_id) {
-            Some(case) => (
-                case.posting_reviews.get(&review_id).cloned(),
-                case.facts_value.clone(),
-            ),
-            None => (None, Value::Null),
-        }
+    let review = {
+        let mut store = posting_review_store().lock().await;
+        store.retain(|_, r| r.created_at.elapsed() < JOURNEY_CASE_TTL);
+        store
+            .get(&review_id)
+            .filter(|r| r.case_id == case_id)
+            .cloned()
     };
     let Some(review) = review else {
         return Json(json!({
@@ -3820,7 +3855,7 @@ pub async fn jobgen_journey_posting_copy(Json(body): Json<Value>) -> Json<Value>
     let decisions = check_list::parse_decisions(body.get("decisions").unwrap_or(&Value::Null));
     match check_list::build_copy_text(
         &review.result,
-        &facts,
+        &review.facts,
         &review.terms,
         &review.withheld_lines,
         &review.items,
@@ -3836,6 +3871,60 @@ pub async fn jobgen_journey_posting_copy(Json(body): Json<Value>) -> Json<Value>
             "missing":missing
         })),
     }
+}
+
+/// 画面テスト用 (debug ビルドで `JOBGEN_E2E_FIXTURE=1` のときだけ動く。本番の release ビルドでは常に断る)。
+/// AI が作る求人票案の代わりに、決まった応答 (body の `result`) から確かめる一覧を作って保存し、
+/// `/api/jobgen/journey-posting-draft` と同じ形で返す。コピーの API は本物を通す。
+pub async fn jobgen_journey_posting_e2e_fixture(Json(body): Json<Value>) -> Json<Value> {
+    if !cfg!(debug_assertions) || std::env::var("JOBGEN_E2E_FIXTURE").as_deref() != Ok("1") {
+        return Json(json!({"status":"error","message":"使えません"}));
+    }
+    let case_id = body_str(&body, "case_id");
+    let source = body_str(&body, "source");
+    let terms = body.get("required_terms").cloned().unwrap_or(json!([]));
+    let benefits = terms
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|t| t.get("label").and_then(Value::as_str) == Some("待遇"))
+        .and_then(|t| t.get("value").and_then(Value::as_str))
+        .map(str::to_string);
+    let withheld: Vec<String> = body
+        .get("withheld_lines")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    let workplace = posting_rules::workplace_undecided_phrase(&source);
+    let (result, review_id, checks) = register_posting_review(
+        &case_id,
+        body.get("result").cloned().unwrap_or(Value::Null),
+        body.get("facts").unwrap_or(&Value::Null),
+        &terms,
+        benefits.as_deref(),
+        &withheld,
+        &source,
+        workplace.as_deref(),
+    )
+    .await;
+    Json(json!({
+        "status":"ok",
+        "phase":"complete",
+        "quality_gate":{"passed":true,"issues":[]},
+        "claim_audit_skipped":false,
+        "result":result,
+        "review_required":true,
+        "approval":"pending",
+        "required_terms":terms,
+        "review_id":review_id,
+        "check_items":checks.items_json(),
+        "criteria_review":{"status":"ok","findings":[]},
+        "confirm_notices":[],
+        "withheld_lines":withheld,
+        "workplace_decision_required":workplace,
+    }))
 }
 
 /// P0-4 (2026-08-08 レビュー): 準備済みケースからMaterial Facts (応募判断に重大な条件) を組む。

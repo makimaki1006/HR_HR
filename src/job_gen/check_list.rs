@@ -57,16 +57,29 @@ pub struct SourceLine {
     pub line: String,
 }
 
+/// 中身が同じ文 (数字と条件が同じ) をまとめた 1 つ。外す・直すは全部の場所に効く (12-23 5 回目)。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    /// 一覧に出す文 (使われている場所のうち一番短いもの)
+    pub text: String,
+    /// この中身が使われている場所
+    pub occurrences: Vec<PublicSentence>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckItem {
     pub id: String,
     /// `fact` (元と並べて確かめる文) / `brand` (他社名) / `workplace` (入社時の勤務先)
     pub kind: &'static str,
     pub location: String,
-    /// この件の文 (まとめたときは複数)。`brand` は確かめる行。
-    pub sentences: Vec<PublicSentence>,
+    /// この件の文 (中身が同じ文は 1 つにまとめる)。`brand` は確かめる行。
+    pub entries: Vec<Entry>,
     pub source: Vec<SourceLine>,
     pub note: String,
+    /// 条件が違いそうな理由 (前後の行の注記・条件の語、元にあって文に無い数字)。この件を先に出す。
+    pub priority: Vec<String>,
+    /// 元の行で色を付ける語・数字
+    pub flags: Vec<String>,
 }
 
 impl CheckItem {
@@ -75,11 +88,233 @@ impl CheckItem {
             "id": self.id,
             "kind": self.kind,
             "location": self.location,
-            "sentences": self.sentences.iter().map(|s| json!({"location": s.location, "field": s.field, "text": s.text})).collect::<Vec<_>>(),
+            "entries": self.entries.iter().map(|e| json!({
+                "text": e.text,
+                "occurrences": e.occurrences.iter().map(|s| json!({"location": s.location, "field": s.field, "text": s.text})).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
             "source": self.source.iter().map(|s| json!({"role": s.role, "line": s.line})).collect::<Vec<_>>(),
             "note": self.note,
+            "priority": self.priority,
+            "flags": self.flags,
         })
     }
+}
+
+fn single(s: PublicSentence) -> Entry {
+    Entry {
+        text: s.text.clone(),
+        occurrences: vec![s],
+    }
+}
+
+/// 文の中身の鍵。言い回し (「給与は」「です」・句読点・空白) だけが違う文は同じ鍵になる。
+pub fn content_key(text: &str) -> String {
+    const FILLERS: &[&str] = &[
+        "となっています",
+        "となります",
+        "になります",
+        "があります",
+        "給与は",
+        "給料は",
+        "です",
+        "ます",
+    ];
+    let mut t: String = text
+        .nfkc()
+        .filter(|c| !c.is_whitespace() && !"。、．，.,！!・「」『』".contains(*c))
+        .collect();
+    for f in FILLERS {
+        t = t.replace(f, "");
+    }
+    t
+}
+
+/// 条件が違いそうな件を先に出すための語 (前後の行・見出し・該当の行にあれば先に出し、色を付ける)。
+pub const PRIORITY_WORDS: &[&str] = &[
+    "※",
+    "ただし",
+    "但し",
+    "試用期間",
+    "試用",
+    "研修期間",
+    "上限",
+    "業績",
+    "のみ",
+    "例外",
+    "除く",
+    "場合",
+    "応相談",
+    "要相談",
+    "別途",
+    "規定",
+    "査定",
+    "見込",
+    "固定残業",
+    "含む",
+    "最大",
+    "最低",
+    "時間外",
+    "一部",
+    "限る",
+    "限り",
+    "繁忙",
+    "原則",
+    "目安",
+    "予定",
+    "実績",
+    "自己負担",
+    "能力",
+];
+
+fn digit_runs(text: &str) -> Vec<String> {
+    let norm: String = text.nfkc().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for c in norm.chars().chain(std::iter::once(' ')) {
+        if c.is_ascii_digit() {
+            cur.push(c);
+        } else if !cur.is_empty() {
+            if !out.contains(&cur) {
+                out.push(cur.clone());
+            }
+            cur.clear();
+        }
+    }
+    out
+}
+
+/// 単位の付いた数字 (円・時間・日・か月・回・% など) と時刻の数字。郵便番号・手順の番号は数えない。
+fn unit_numbers(text: &str) -> Vec<String> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(\d+)\s*(?:万|千|円|時間|時|分|日|週|か月|ヶ月|カ月|ヵ月|箇月|年|回|名|人|歳|%|％|:|：|〜|~|～)|[:：](\d+)",
+        )
+        .unwrap()
+    });
+    let norm: String = text.nfkc().collect();
+    let mut out: Vec<String> = Vec::new();
+    for c in re.captures_iter(&norm) {
+        let start = c.get(0).map(|m| m.start()).unwrap_or(0);
+        // 郵便番号・電話番号 (数字-数字) の一部は数えない
+        if norm[..start].ends_with('-')
+            || norm[start..]
+                .trim_start_matches(char::is_numeric)
+                .starts_with('-')
+        {
+            continue;
+        }
+        if let Some(d) = c.get(1).or_else(|| c.get(2)) {
+            let d = d.as_str().to_string();
+            if !out.contains(&d) {
+                out.push(d);
+            }
+        }
+    }
+    out
+}
+
+/// 件の元の行から、条件が違いそうな理由と色を付ける語を出す。
+fn priority_of(source: &[SourceLine], entries: &[Entry]) -> (Vec<String>, Vec<String>) {
+    let mut words: Vec<&str> = PRIORITY_WORDS.to_vec();
+    words.sort_by_key(|w| std::cmp::Reverse(w.chars().count()));
+    let all: Vec<String> = source.iter().map(|l| l.line.nfkc().collect()).collect();
+    let mut found: Vec<String> = Vec::new();
+    for w in words {
+        if all.iter().any(|l| l.contains(w)) && !found.iter().any(|f| f.contains(w)) {
+            found.push(w.to_string());
+        }
+    }
+    let have: Vec<String> = entries
+        .iter()
+        .flat_map(|e| e.occurrences.iter().flat_map(|o| digit_runs(&o.text)))
+        .collect();
+    let mut missing: Vec<String> = Vec::new();
+    // 該当の行と、その条件の行 (注記・条件の語のある前後の行) の数字
+    let is_condition_line = |l: &SourceLine| {
+        let t: String = l.line.nfkc().collect();
+        let t = t.trim();
+        l.role == "match"
+            || (l.role != "heading"
+                && (["※", "＊", "*", "(", "ただし", "但し"]
+                    .iter()
+                    .any(|m| t.starts_with(m))
+                    || PRIORITY_WORDS.iter().any(|w| t.contains(w))))
+    };
+    for l in source.iter().filter(|l| is_condition_line(l)) {
+        for d in unit_numbers(&l.line) {
+            if !have.contains(&d) && !missing.contains(&d) {
+                missing.push(d);
+            }
+        }
+    }
+    let mut reasons: Vec<String> = Vec::new();
+    if !found.is_empty() {
+        reasons.push(format!(
+            "元の行の近くに{}",
+            found
+                .iter()
+                .map(|w| format!("「{w}」"))
+                .collect::<Vec<_>>()
+                .join("")
+        ));
+    }
+    if !missing.is_empty() {
+        reasons.push(format!(
+            "元の行の数字{}が文に無い",
+            missing
+                .iter()
+                .map(|d| format!("「{d}」"))
+                .collect::<Vec<_>>()
+                .join("")
+        ));
+    }
+    found.extend(missing);
+    (reasons, found)
+}
+
+/// 元の行にある言葉をそのまま抜いただけの短い文 (例: 正社員) で、その行・前後 2 行・近くの見出しに
+/// 条件の語が無いもの。一覧に出さない (12-23 5 回目)。数字を含む文は出す。
+fn is_plain_extract(sentence: &str, lines: &[&str]) -> bool {
+    let key = content_key(sentence);
+    let n = key.chars().count();
+    if !(2..=12).contains(&n) || key.chars().any(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let has_cond = |l: &str| {
+        let l: String = l.nfkc().collect();
+        PRIORITY_WORDS
+            .iter()
+            .chain(claim_audit::CONDITION_WORDS_FOR_ITEMS.iter())
+            .any(|w| l.contains(w))
+    };
+    for (i, line) in lines.iter().enumerate() {
+        if !content_key(line).contains(&key) {
+            continue;
+        }
+        let near = lines[..i]
+            .iter()
+            .rev()
+            .filter(|l| !l.trim().is_empty())
+            .take(2)
+            .chain(
+                lines[i + 1..]
+                    .iter()
+                    .filter(|l| !l.trim().is_empty())
+                    .take(2),
+            );
+        let heading = lines[..i]
+            .iter()
+            .rev()
+            .find(|l| claim_audit::is_heading(l) || looks_like_label_heading(l));
+        if !has_cond(line)
+            && !near.clone().any(|l| has_cond(l))
+            && !heading.map(|h| has_cond(h)).unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// 一覧と、本文から外した (元に手がかりの無い) 文。
@@ -583,7 +818,7 @@ fn source_blocks(lines: &[&str], split_on_blank: bool) -> Vec<usize> {
     out
 }
 
-type Group = (Vec<usize>, Vec<PublicSentence>);
+type Group = (Vec<usize>, Vec<Entry>);
 
 /// 同じまとまりに当たる件を 1 件にまとめる (元の行が分からない件はそのまま)。
 fn merge_by_block(groups: Vec<Group>, block: &[usize]) -> Vec<Group> {
@@ -797,12 +1032,13 @@ pub fn build(
     let norm_source: String = source.nfkc().collect();
     let lines: Vec<&str> = source.lines().collect();
     let mut list = CheckList::default();
-    let mut facts_items: Vec<(Option<usize>, PublicSentence)> = Vec::new();
+    let mut facts_items: Vec<(Option<usize>, Entry)> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
     for s in public_sentences(result, facts, withheld_lines) {
         if !is_fact_sentence(&s.text) {
             continue;
         }
-        if is_exact_standalone_line(&s.text, &lines) {
+        if is_exact_standalone_line(&s.text, &lines) || is_plain_extract(&s.text, &lines) {
             continue;
         }
         let tokens = hint_tokens(&s.text);
@@ -812,31 +1048,43 @@ pub fn build(
             list.removed.push(s);
             continue;
         }
-        facts_items.push((best_source_line(&tokens, &lines), s));
+        // 中身が同じ文 (数字と条件が同じ) は 1 つにまとめる。外す・直すは全部の場所に効く (12-23 5 回目)
+        let key = content_key(&s.text);
+        if key.chars().count() >= 2 {
+            if let Some(at) = keys.iter().position(|k| *k == key) {
+                let entry = &mut facts_items[at].1;
+                if s.text.chars().count() < entry.text.chars().count() {
+                    entry.text = s.text.clone();
+                }
+                entry.occurrences.push(s);
+                continue;
+            }
+        }
+        keys.push(key);
+        facts_items.push((best_source_line(&tokens, &lines), single(s)));
     }
-    // 多すぎるときは、同じ元の行に当たる文をまとめる
     // 多すぎるときは、同じ元の行に当たる文をまとめる。それでも多ければ、元の求人の同じまとまり
     // (空行・見出しで区切った範囲) でまとめる (12-23 4 回目。まとまりでまとめるのは案)
     let extra = 2 + usize::from(workplace_phrase.is_some());
-    let mut groups: Vec<(Vec<usize>, Vec<PublicSentence>)> = Vec::new();
-    for (line, s) in facts_items.iter().cloned() {
+    let mut groups: Vec<(Vec<usize>, Vec<Entry>)> = Vec::new();
+    for (line, e) in facts_items.iter().cloned() {
         match line {
             Some(l) => {
                 if let Some(g) = groups.iter_mut().find(|(ls, _)| ls.contains(&l)) {
-                    g.1.push(s);
+                    g.1.push(e);
                 } else {
-                    groups.push((vec![l], vec![s]));
+                    groups.push((vec![l], vec![e]));
                 }
             }
-            None => groups.push((Vec::new(), vec![s])),
+            None => groups.push((Vec::new(), vec![e])),
         }
     }
     if groups.len() + extra <= GROUP_THRESHOLD {
-        // まとめなくても収まる: 1 文 1 件にする
+        // まとめなくても収まる: 1 つの中身を 1 件にする
         groups = facts_items
             .iter()
             .cloned()
-            .map(|(l, s)| (l.into_iter().collect(), vec![s]))
+            .map(|(l, e)| (l.into_iter().collect(), vec![e]))
             .collect();
     } else {
         groups = merge_by_block(groups, &source_blocks(&lines, true));
@@ -845,12 +1093,13 @@ pub fn build(
             groups = merge_by_block(groups, &source_blocks(&lines, false));
         }
     }
-    for (matches, sentences) in groups {
+    let mut fact_list: Vec<CheckItem> = Vec::new();
+    for (matches, entries) in groups {
         let location = {
             let mut locs: Vec<&str> = Vec::new();
-            for s in &sentences {
-                if !locs.contains(&s.location.as_str()) {
-                    locs.push(s.location.as_str());
+            for o in entries.iter().flat_map(|e| e.occurrences.iter()) {
+                if !locs.contains(&o.location.as_str()) {
+                    locs.push(o.location.as_str());
                 }
             }
             locs.join("・")
@@ -868,33 +1117,68 @@ pub fn build(
                     .to_string(),
             )
         };
-        list.items.push(CheckItem {
+        let (priority, flags) = priority_of(&source_lines, &entries);
+        fact_list.push(CheckItem {
             id: String::new(),
             kind: "fact",
             location,
-            sentences,
+            entries,
             source: source_lines,
             note,
+            priority,
+            flags,
         });
     }
+    // 条件が違いそうな件を先に出す (元の並びは保つ)
+    fact_list.sort_by_key(|i| i.priority.is_empty());
+    // それでも多ければ、条件の見当たらない件だけを、元の行を並べたまま続けてまとめる
+    // (条件が違いそうな件はまとめない。12-23 5 回目、案)
+    let budget = GROUP_THRESHOLD.saturating_sub(extra);
+    let flagged = fact_list.iter().filter(|i| !i.priority.is_empty()).count();
+    let plain: Vec<CheckItem> = fact_list.split_off(flagged);
+    if flagged + plain.len() > budget && !plain.is_empty() {
+        let slots = budget.saturating_sub(flagged).max(1);
+        let per = plain.len().div_ceil(slots);
+        for chunk in plain.chunks(per) {
+            let mut merged = chunk[0].clone();
+            for other in &chunk[1..] {
+                merged.location = format!("{}・{}", merged.location, other.location);
+                merged.entries.extend(other.entries.iter().cloned());
+                merged.source.push(SourceLine {
+                    role: "gap",
+                    line: "…".into(),
+                });
+                merged.source.extend(other.source.iter().cloned());
+            }
+            if chunk.len() > 1 {
+                merged.note = "条件の語・注記が近くに見当たらない文をまとめています。文ごとに、すぐ右の元の行と比べてください。".into();
+            }
+            fact_list.push(merged);
+        }
+    } else {
+        fact_list.extend(plain);
+    }
+    list.items.extend(fact_list);
     // 他社名: 待遇・福利厚生の欄は毎回 1 件
     let benefit_source = benefit_section_lines(&lines);
-    let benefit_lines: Vec<PublicSentence> = benefits_value
+    let benefit_lines: Vec<Entry> = benefits_value
         .unwrap_or("")
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
-        .map(|l| PublicSentence {
-            location: "募集要項: 待遇".into(),
-            field: "term:待遇".into(),
-            text: l.to_string(),
+        .map(|l| {
+            single(PublicSentence {
+                location: "募集要項: 待遇".into(),
+                field: "term:待遇".into(),
+                text: l.to_string(),
+            })
         })
         .collect();
     list.items.push(CheckItem {
         id: String::new(),
         kind: "brand",
         location: "募集要項: 待遇・福利厚生".into(),
-        sentences: benefit_lines,
+        entries: benefit_lines,
         source: benefit_source
             .iter()
             .enumerate()
@@ -904,6 +1188,8 @@ pub fn build(
             })
             .collect(),
         note: "待遇・福利厚生の欄に、他社のサービス名・施設名（福利厚生サービス・保養施設・提携先など）が無いか確かめてください。あれば、その行を外してください。".into(),
+        priority: Vec::new(),
+        flags: Vec::new(),
     });
     // 他社名: 本文 (候補の語を含む文を並べる)
     let body: Vec<PublicSentence> = public_sentences(result, &Value::Null, &[])
@@ -923,7 +1209,7 @@ pub fn build(
         id: String::new(),
         kind: "brand",
         location: "本文（キャッチ・職種名・仕事内容・節）".into(),
-        sentences: body,
+        entries: body.iter().cloned().map(single).collect(),
         source: Vec::new(),
         note: if names.is_empty() {
             "本文に他社のサービス名・施設名が無いか確かめてください（カタカナ・英字の名前は見つかりませんでした）。".into()
@@ -933,6 +1219,8 @@ pub fn build(
                 names.join("、")
             )
         },
+        priority: Vec::new(),
+        flags: Vec::new(),
     });
     if let Some(phrase) = workplace_phrase {
         let source_lines = lines
@@ -950,9 +1238,11 @@ pub fn build(
                 id: String::new(),
                 kind: "workplace",
                 location: "勤務地".into(),
-                sentences: Vec::new(),
+                entries: Vec::new(),
                 source: source_lines,
                 note: format!("元の求人に「{phrase}」とあり、入社時の勤務先が決まっていません。入社時の勤務先を 1 つに決められるか顧客に聞き、決まった勤務先（事業所の名前と住所）を入れてください。入れるまでコピーできません。ほかの事業所は「就業場所の変更の範囲」に書きます。"),
+                priority: Vec::new(),
+                flags: Vec::new(),
             },
         );
     }
@@ -1052,24 +1342,27 @@ pub fn replace_sentence(result: &mut Value, field: &str, sentence: &str, with: &
     true
 }
 
-/// 担当者の判断 1 件。
+/// 1 つの中身への判断 (この件を確かめたうえで、違う文だけ選ぶ)。
 #[derive(Debug, Clone, PartialEq)]
-pub enum Decision {
-    /// 元と合っている (他社名・勤務先の件では「確かめた」)
-    Ok,
+pub enum Override {
     /// 外す
     Remove,
     /// 直す (直した文)
     Edit(String),
-    /// 他社名の件: 外す行
-    RemoveLines(Vec<String>),
-    /// 勤務先の件: 決まった勤務先
-    Workplace(String),
-    /// まとめた件: 文ごとの判断 (Ok / Remove / Edit)
-    PerSentence(Vec<Decision>),
 }
 
-/// 画面から届いた判断を読む (`{"c1": {"action": "ok"}, "c2": {"action": "edit", "text": "…"}}`)。
+/// 担当者の判断 1 件 (12-23 5 回目: 選ぶのは 1 件ごとに 1 回)。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Decision {
+    /// この件を確かめた (元と合っている)。違う文だけ、中身の番号ごとに外す・直す。
+    Confirm(Vec<(usize, Override)>),
+    /// 勤務先の件: 決まった勤務先
+    Workplace(String),
+}
+
+/// 画面から届いた判断を読む
+/// (`{"c1": {"action": "ok", "entries": {"0": {"action": "remove"}, "2": {"action": "edit", "text": "…"}}}, "c9": {"action": "workplace", "text": "…"}}`)。
+/// 読めない判断は「判断が無い」として扱う (文を返さない側に倒す)。
 pub fn parse_decisions(value: &Value) -> Vec<(String, Decision)> {
     let Some(map) = value.as_object() else {
         return Vec::new();
@@ -1084,47 +1377,41 @@ pub fn parse_decisions(value: &Value) -> Vec<(String, Decision)> {
                 .trim()
                 .to_string();
             let decision = match action {
-                "ok" => Decision::Ok,
-                "remove" => Decision::Remove,
-                "edit" if !text.is_empty() => Decision::Edit(text),
-                "remove_lines" => Decision::RemoveLines(
-                    d.get("lines")
-                        .and_then(Value::as_array)
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                ),
+                "ok" => {
+                    let mut overrides: Vec<(usize, Override)> = Vec::new();
+                    if let Some(entries) = d.get("entries").and_then(Value::as_object) {
+                        for (k, e) in entries {
+                            let index: usize = k.parse().ok()?;
+                            let t = e.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                            let o = match e.get("action").and_then(Value::as_str) {
+                                Some("remove") => Override::Remove,
+                                Some("edit") if !t.is_empty() => Override::Edit(t.to_string()),
+                                Some("keep") => continue,
+                                _ => return None,
+                            };
+                            overrides.push((index, o));
+                        }
+                    }
+                    Decision::Confirm(overrides)
+                }
                 "workplace" if !text.is_empty() => Decision::Workplace(text),
-                "per_sentence" => Decision::PerSentence(
-                    d.get("sentences")
-                        .and_then(Value::as_array)
-                        .map(|a| {
-                            a.iter()
-                                .map(|s| {
-                                    let t =
-                                        s.get("text").and_then(Value::as_str).unwrap_or("").trim();
-                                    match s.get("action").and_then(Value::as_str) {
-                                        Some("ok") => Decision::Ok,
-                                        Some("remove") => Decision::Remove,
-                                        Some("edit") if !t.is_empty() => {
-                                            Decision::Edit(t.to_string())
-                                        }
-                                        _ => Decision::RemoveLines(Vec::new()),
-                                    }
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                ),
                 _ => return None,
             };
             Some((id.clone(), decision))
         })
         .collect()
+}
+
+/// 直した文を、その場所の文に当てる。まとめた中身の芯 (一番短い文) が場所の文に入っていれば
+/// 芯だけを置き換え、入っていなければ文ごと置き換える。
+fn edited_occurrence(entry: &Entry, occurrence: &str, with: &str) -> String {
+    let trim = |t: &str| t.trim().trim_end_matches(['。', '．', '.']).to_string();
+    let core = trim(&entry.text);
+    if !core.is_empty() && occurrence.contains(&core) {
+        occurrence.replacen(&core, &trim(with), 1)
+    } else {
+        with.to_string()
+    }
 }
 
 /// 求人に載せる文を組み立てる。判断がそろっていない件があれば、その件の番号を返す (文は返さない)。
@@ -1141,15 +1428,8 @@ pub fn build_copy_text(
         .iter()
         .filter(|item| match (item.kind, decision_of(&item.id)) {
             ("workplace", Some(Decision::Workplace(_))) => false,
-            ("workplace", _) => true,
-            ("brand", Some(Decision::Ok | Decision::RemoveLines(_))) => false,
-            ("fact", Some(Decision::Ok | Decision::Remove)) => false,
-            ("fact", Some(Decision::Edit(_))) => item.sentences.len() != 1,
-            ("fact", Some(Decision::PerSentence(ds))) => {
-                ds.len() != item.sentences.len()
-                    || ds
-                        .iter()
-                        .any(|d| !matches!(d, Decision::Ok | Decision::Remove | Decision::Edit(_)))
+            ("fact" | "brand", Some(Decision::Confirm(overrides))) => {
+                overrides.iter().any(|(i, _)| *i >= item.entries.len())
             }
             _ => true,
         })
@@ -1160,62 +1440,35 @@ pub fn build_copy_text(
     }
     let mut result = result.clone();
     let mut fact_edits: Vec<(String, String, Option<String>)> = Vec::new();
-    let mut removed_term_lines: Vec<String> = Vec::new();
+    let mut term_edits: Vec<(String, Option<String>)> = Vec::new();
     let mut workplace: Option<String> = None;
     for item in items {
         match decision_of(&item.id) {
-            Some(Decision::Remove) => {
-                for s in &item.sentences {
-                    if let Some(key) = s.field.strip_prefix("fact:") {
-                        fact_edits.push((key.to_string(), s.text.clone(), None));
-                    } else {
-                        remove_sentence(&mut result, &s.field, &s.text);
-                    }
-                }
-            }
-            Some(Decision::Edit(text)) => {
-                for s in &item.sentences {
-                    if let Some(key) = s.field.strip_prefix("fact:") {
-                        fact_edits.push((key.to_string(), s.text.clone(), Some(text.clone())));
-                    } else {
-                        replace_sentence(&mut result, &s.field, &s.text, text);
-                    }
-                }
-            }
-            Some(Decision::PerSentence(ds)) => {
-                for (s, d) in item.sentences.iter().zip(ds) {
-                    let with = match d {
-                        Decision::Remove => Some(""),
-                        Decision::Edit(t) => Some(t.as_str()),
-                        _ => None,
-                    };
-                    let Some(with) = with else { continue };
-                    if let Some(key) = s.field.strip_prefix("fact:") {
-                        fact_edits.push((
-                            key.to_string(),
-                            s.text.clone(),
-                            (!with.is_empty()).then(|| with.to_string()),
-                        ));
-                    } else {
-                        replace_sentence(&mut result, &s.field, &s.text, with);
-                    }
-                }
-            }
-            Some(Decision::RemoveLines(lines)) => {
-                for line in lines {
-                    if let Some(s) = item.sentences.iter().find(|s| &s.text == line) {
+            Some(Decision::Confirm(overrides)) => {
+                for (index, o) in overrides {
+                    let entry = &item.entries[*index];
+                    for s in &entry.occurrences {
+                        let with: Option<String> = match o {
+                            Override::Remove => None,
+                            Override::Edit(t) => Some(edited_occurrence(entry, &s.text, t)),
+                        };
                         if s.field == "term:待遇" {
-                            removed_term_lines.push(s.text.clone());
+                            term_edits.push((s.text.clone(), with));
                         } else if let Some(key) = s.field.strip_prefix("fact:") {
-                            fact_edits.push((key.to_string(), s.text.clone(), None));
+                            fact_edits.push((key.to_string(), s.text.clone(), with));
                         } else {
-                            remove_sentence(&mut result, &s.field, &s.text);
+                            replace_sentence(
+                                &mut result,
+                                &s.field,
+                                &s.text,
+                                with.as_deref().unwrap_or(""),
+                            );
                         }
                     }
                 }
             }
             Some(Decision::Workplace(text)) => workplace = Some(text.clone()),
-            _ => {}
+            None => {}
         }
     }
     // 募集要項: 照合済みの事実 (外す・直すを当てる) と、事実と重ならない必須記載事項
@@ -1250,9 +1503,18 @@ pub fn build_copy_text(
         {
             continue;
         }
-        let value: Vec<&str> = value
+        let value: Vec<String> = value
             .lines()
-            .filter(|l| !(label == "待遇" && removed_term_lines.iter().any(|r| r == l.trim())))
+            .filter_map(|l| {
+                if label != "待遇" {
+                    return Some(l.to_string());
+                }
+                match term_edits.iter().find(|(r, _)| r == l.trim()) {
+                    Some((_, Some(with))) => Some(with.clone()),
+                    Some((_, None)) => None,
+                    None => Some(l.to_string()),
+                }
+            })
             .collect();
         let value = value.join("\n");
         if !value.trim().is_empty() {
@@ -1328,7 +1590,11 @@ mod tests {
             let list = build(&result_with(draft), &Value::Null, None, &[], source, None);
             let item = fact_items(&list)
                 .into_iter()
-                .find(|i| i.sentences.iter().any(|s| s.text == draft))
+                .find(|i| {
+                    i.entries
+                        .iter()
+                        .any(|e| e.occurrences.iter().any(|s| s.text == draft))
+                })
                 .unwrap_or_else(|| panic!("一覧に出ない: {draft} / {source}"));
             // 元の行の前後 (条件の行) も一緒に見せる
             let shown: Vec<&str> = item.source.iter().map(|s| s.line.as_str()).collect();
@@ -1353,7 +1619,7 @@ mod tests {
         assert!(removed.contains(&"託児所を完備しています。"), "{removed:?}");
         assert!(fact_items(&list)
             .iter()
-            .any(|i| i.sentences.iter().any(|s| s.text.contains("研修制度"))));
+            .any(|i| i.entries.iter().any(|e| e.text.contains("研修制度"))));
         move_removed_to_interview(&mut result, &list.removed);
         let body = result["job_description_markdown"].as_str().unwrap();
         assert!(!body.contains("社員食堂") && body.contains("研修制度"));
@@ -1379,9 +1645,9 @@ mod tests {
         let brands: Vec<&CheckItem> = list.items.iter().filter(|i| i.kind == "brand").collect();
         assert_eq!(brands.len(), 2);
         assert!(brands[0]
-            .sentences
+            .entries
             .iter()
-            .any(|s| s.text.contains("ベネフィット")));
+            .any(|e| e.text.contains("ベネフィット")));
         assert!(brands[1].note.contains("ウェルチョイス"));
         assert!(!brands[1].note.contains("Excel"));
         // 確認が無くても毎回出る
@@ -1414,7 +1680,7 @@ mod tests {
         let all_ok: Vec<(String, Decision)> = list
             .items
             .iter()
-            .map(|i| (i.id.clone(), Decision::Ok))
+            .map(|i| (i.id.clone(), Decision::Confirm(Vec::new())))
             .collect();
         // 勤務先を入れていない
         let err =
@@ -1429,7 +1695,12 @@ mod tests {
         let research = list
             .items
             .iter()
-            .find(|i| i.kind == "fact" && i.sentences.iter().any(|s| s.text.contains("研修制度")))
+            .find(|i| i.kind == "fact" && i.entries.iter().any(|e| e.text.contains("研修制度")))
+            .unwrap();
+        let research_index = research
+            .entries
+            .iter()
+            .position(|e| e.text.contains("研修制度"))
             .unwrap();
         let decisions: Vec<(String, Decision)> = list
             .items
@@ -1438,9 +1709,9 @@ mod tests {
                 let d = if i.kind == "workplace" {
                     Decision::Workplace("北工場（架空市1-1）".into())
                 } else if i.id == research.id {
-                    Decision::Remove
+                    Decision::Confirm(vec![(research_index, Override::Remove)])
                 } else {
-                    Decision::Ok
+                    Decision::Confirm(Vec::new())
                 };
                 (i.id.clone(), d)
             })
@@ -1466,7 +1737,69 @@ mod tests {
         );
         assert!(!fact_items(&list)
             .iter()
-            .any(|i| i.sentences.iter().any(|s| s.text == "交通費支給")));
+            .any(|i| i.entries.iter().any(|e| e.text == "交通費支給")));
+    }
+
+    /// 中身が同じ文は 1 つにまとめ、直すと全部の場所に効く (12-23 5 回目 2)。
+    #[test]
+    fn same_content_is_listed_once_and_edits_apply_everywhere() {
+        let source = "給与\n月給30万円以上\n※試用期間3か月は月給28万円";
+        let result = json!({"catch_copy_options": [{"text": "月給30万円以上。"}], "headline": "部品の検査スタッフ",
+            "job_description_markdown": "給与は月給30万円以上です。", "sections": []});
+        let facts = json!({"salary": {"value": "月給 30万円以上", "status": "verified"}});
+        let list = build(&result, &facts, None, &[], source, None);
+        let facts_items = fact_items(&list);
+        let (item, index) = facts_items
+            .iter()
+            .find_map(|i| {
+                i.entries
+                    .iter()
+                    .position(|e| e.occurrences.len() == 3)
+                    .map(|p| (*i, p))
+            })
+            .expect("3 か所の文が 1 つにまとまらない");
+        // 前後の行の「※」「試用期間」と、文に無い数字 (3・28) で先に出す
+        assert!(
+            item.flags.contains(&"試用期間".to_string()),
+            "{:?}",
+            item.flags
+        );
+        assert!(item.flags.contains(&"28".to_string()), "{:?}", item.flags);
+        assert_eq!(list.items[0].id, item.id);
+        let decisions: Vec<(String, Decision)> = list
+            .items
+            .iter()
+            .map(|i| {
+                let d = if i.id == item.id {
+                    Decision::Confirm(vec![(
+                        index,
+                        Override::Edit("月給30万円以上（試用期間3か月は月給28万円）".into()),
+                    )])
+                } else {
+                    Decision::Confirm(Vec::new())
+                };
+                (i.id.clone(), d)
+            })
+            .collect();
+        let text =
+            build_copy_text(&result, &facts, &json!([]), &[], &list.items, &decisions).unwrap();
+        assert_eq!(
+            text.matches("試用期間3か月は月給28万円").count(),
+            3,
+            "{text}"
+        );
+    }
+
+    /// 元の行の言葉をそのまま抜いただけの短い文は出さない。近くに条件があれば出す (12-23 5 回目 3)。
+    #[test]
+    fn plain_extracts_are_hidden_unless_a_condition_is_near() {
+        let lines = ["勤務地", "架空県架空市 / 正社員", "交通費支給"];
+        assert!(is_plain_extract("正社員", &lines));
+        let lines = ["勤務地", "架空県架空市 / 正社員", "※最初の1年は契約社員"];
+        assert!(!is_plain_extract("正社員", &lines));
+        // 数字を含む文は出す
+        let lines = ["給与", "月給30万円以上 / 正社員", "交通費支給"];
+        assert!(!is_plain_extract("月給30万円以上", &lines));
     }
 }
 
@@ -1514,11 +1847,25 @@ mod saved_runs {
                 &source,
                 phrase.as_deref(),
             );
-            let sentences: usize = list.items.iter().map(|i| i.sentences.len()).sum();
+            let entries: usize = list.items.iter().map(|i| i.entries.len()).sum();
+            let places: usize = list
+                .items
+                .iter()
+                .flat_map(|i| i.entries.iter())
+                .map(|e| e.occurrences.len())
+                .sum();
+            let first_plain = list
+                .items
+                .iter()
+                .position(|i| i.kind == "fact" && i.priority.is_empty());
             println!(
-                "{dir}: 一覧 {} 件 (文 {} 本、うち事実 {} 件・他社名 {} 件・勤務先 {} 件)、本文から外した文 {} 本",
+                "{dir}: 一覧 {} 件 = 押す回数 {} 回 (中身 {} 本・場所 {} か所、条件が違いそうで先に出す件 {} 件 (先頭から {:?} 件目まで)、うち事実 {} 件・他社名 {} 件・勤務先 {} 件)、本文から外した文 {} 本",
                 list.items.len(),
-                sentences,
+                list.items.len(),
+                entries,
+                places,
+                list.items.iter().filter(|i| !i.priority.is_empty()).count(),
+                first_plain,
                 list.items.iter().filter(|i| i.kind == "fact").count(),
                 list.items.iter().filter(|i| i.kind == "brand").count(),
                 list.items.iter().filter(|i| i.kind == "workplace").count(),

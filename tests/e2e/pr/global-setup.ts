@@ -49,6 +49,8 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
       // 営業KPI: Sheets の代わりに TSV から組む経路 (src/handlers/sales_kpi/fixture.rs)。値は helpers/fixture_values.ts の SALES_KPI_FIXTURE
       SALES_KPI_FIXTURE_DIR: path.join(ROOT, 'tests/fixtures/sales_kpi'),
       SALES_KPI_FIXTURE_TODAY: SALES_KPI_FIXTURE.today,
+      // 求人票案の確かめる一覧: AI の代わりに決まった応答から一覧を作る入口 (debug ビルドだけ。src/job_gen/handlers.rs)
+      JOBGEN_E2E_FIXTURE: '1',
     },
   });
   let exited: number | null | undefined;
