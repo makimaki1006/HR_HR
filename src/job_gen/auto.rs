@@ -30,8 +30,58 @@ use crate::{audit::AuditDb, crm::pending, AppState};
 const BASE_URL: &str = "https://api.minimax.io/v1";
 const DEFAULT_MODEL: &str = "MiniMax-M3";
 /// MiniMax-M3 は答える前に 1 万トークン以上考えることがある。上限が小さいと考えるだけで尽きて答えが空になる (12-15 実測)。
-/// 考えた分も含む上限。応募者ジャーニー診断の長い答え (ペルソナ6人分) が 4 万で切れた (12-17) ため 8 万にした。
-const MAX_TOKENS: u32 = 80_000;
+/// 考えた分も含む上限。自動作成・案件からの初稿はこの値 (main と同じ)。
+const MAX_TOKENS: u32 = 40_000;
+/// 応募者ジャーニー診断だけの上限。長い答え (ペルソナ6人分) が 4 万で切れた (12-17) ため 8 万にする
+/// (12-23 レビュー指摘 8: ほかの機能には効かせない)。
+pub(super) const JOURNEY_MAX_TOKENS: u32 = 80_000;
+
+/// 1 回の作成 (1 つの要求) で AI を呼べる回数と時間の上限 (12-23 レビュー指摘 8)。
+/// 応募者ジャーニー診断の各要求だけが `CALL_BUDGET` を置く。置いていない機能には効かない。
+pub(crate) struct CallBudget {
+    used: std::sync::atomic::AtomicUsize,
+    max_calls: usize,
+    deadline: Instant,
+}
+
+impl CallBudget {
+    pub(crate) fn new(max_calls: usize, max_time: Duration) -> Self {
+        Self {
+            used: std::sync::atomic::AtomicUsize::new(0),
+            max_calls,
+            deadline: Instant::now() + max_time,
+        }
+    }
+
+    pub(crate) fn used(&self) -> usize {
+        self.used.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+tokio::task_local! {
+    pub(crate) static CALL_BUDGET: std::sync::Arc<CallBudget>;
+}
+
+/// AI を 1 回呼ぶ前に上限を確かめて数える。上限を置いていない要求では何もしない。
+pub(crate) fn take_call_budget() -> Result<(), String> {
+    CALL_BUDGET
+        .try_with(|budget| {
+            if Instant::now() >= budget.deadline {
+                return Err("1 回の作成にかけてよい時間の上限を超えました".to_string());
+            }
+            let used = budget
+                .used
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if used >= budget.max_calls {
+                return Err(format!(
+                    "1 回の作成で AI を呼べる回数の上限 ({} 回) を超えました",
+                    budget.max_calls
+                ));
+            }
+            Ok(())
+        })
+        .unwrap_or(Ok(()))
+}
 const CALL_TIMEOUT: Duration = Duration::from_secs(900);
 /// これを過ぎても返らない呼び出しは、同じ依頼をもう 1 本送って先に返った方を使う。
 const HEDGE_AFTER: Duration = Duration::from_secs(90);
@@ -77,6 +127,8 @@ pub(super) struct MiniMax {
     anthropic: bool,
     /// OpenAI の考える量 (無ければ `JOURNEY_OPENAI_EFFORT`、既定 medium)。
     effort: Option<String>,
+    /// 答えの上限 (考えた分を含む)。既定は `MAX_TOKENS`、ジャーニーだけ `JOURNEY_MAX_TOKENS`。
+    max_tokens: u32,
 }
 
 impl MiniMax {
@@ -86,6 +138,22 @@ impl MiniMax {
     pub(super) fn with_effort(mut self, effort: &str) -> Self {
         self.effort = Some(effort.to_string());
         self
+    }
+
+    pub(super) fn with_max_tokens(mut self, max_tokens: u32) -> Self {
+        self.max_tokens = max_tokens;
+        self
+    }
+
+    /// ログに出す送り先の名前。
+    fn provider_name(&self) -> &'static str {
+        if self.openai {
+            "OpenAI"
+        } else if self.anthropic {
+            "Claude"
+        } else {
+            "MiniMax"
+        }
     }
 
     pub(super) fn with_model(mut self, model: &str) -> Self {
@@ -109,6 +177,7 @@ impl MiniMax {
             openai: false,
             anthropic: false,
             effort: None,
+            max_tokens: MAX_TOKENS,
         })
     }
 
@@ -129,10 +198,11 @@ impl MiniMax {
             openai: true,
             anthropic: false,
             effort: None,
+            max_tokens: MAX_TOKENS,
         })
     }
 
-    /// OpenAI のモデルで作っているか (このときジャーニー診断は Gemini を使わない、12-21 藤巻さん)。
+    /// OpenAI のモデルで作っているか (このときジャーニー診断は Gemini を使わない、12-21 ユーザー決定)。
     pub(crate) fn is_openai(&self) -> bool {
         self.openai
     }
@@ -155,13 +225,21 @@ impl MiniMax {
             openai: false,
             anthropic: true,
             effort: None,
+            max_tokens: MAX_TOKENS,
         })
     }
 
     /// 1 回の呼び出し。MiniMax はときどき 1 回の応答が数分以上止まる (12-15、初稿 1 件で 19.5 分)。
     /// HEDGE_AFTER たっても返らなければ同じ依頼をもう 1 本送り、先に返った答えを使う。
+    /// 有料の OpenAI・Claude では同じ依頼を二重に送らない (12-23 レビュー指摘 8)。
     pub(super) async fn chat(&self, prompt: &str, think: Think) -> Result<String, String> {
+        take_call_budget()?;
         let t0 = Instant::now();
+        if self.openai || self.anthropic {
+            let out = self.chat_once(prompt, think).await;
+            tracing::info!(target: "jobgen_auto", provider = self.provider_name(), ms = t0.elapsed().as_millis() as u64, ok = out.is_ok(), prompt_chars = prompt.chars().count(), "AI call");
+            return out;
+        }
         let first = self.chat_once(prompt, think);
         tokio::pin!(first);
         let out = tokio::select! {
@@ -176,13 +254,13 @@ impl MiniMax {
                 }
             }
         };
-        tracing::info!(target: "jobgen_auto", ms = t0.elapsed().as_millis() as u64, ok = out.is_ok(), prompt_chars = prompt.chars().count(), "MiniMax");
+        tracing::info!(target: "jobgen_auto", provider = self.provider_name(), ms = t0.elapsed().as_millis() as u64, ok = out.is_ok(), prompt_chars = prompt.chars().count(), "AI call");
         out
     }
 
     /// 混雑・通信の失敗・空の答えは 3 回まで間を空けて試し直す。考えた部分 (<think>) は捨てる。
     async fn chat_once(&self, prompt: &str, think: Think) -> Result<String, String> {
-        let mut body = json!({"model": self.model, "temperature": 0, "max_tokens": MAX_TOKENS,
+        let mut body = json!({"model": self.model, "temperature": 0, "max_tokens": self.max_tokens,
             "messages": [{"role": "user", "content": prompt}]});
         match think {
             Think::Off => body["thinking"] = json!({"type": "disabled"}),

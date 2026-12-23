@@ -3220,12 +3220,14 @@ fn self_contradiction_issues(
                     search = after;
                     continue;
                 }
-                // 断定かどうかは、その語のすぐ後ろだけで見る。「、」「と」「や」「・」の先は別の語の
-                // 話なので見ない (12-19 手元: 「残業時間の実績と、残業代支給の運用」の「支給」で止められた)。
+                // 断定かどうかは、その語のすぐ後ろだけで見る。「、」「。」の先は別の語の話なので見ない
+                // (12-19 手元: 「残業時間の実績と、残業代支給の運用」の「支給」で止められた)。
+                // 「と」「や」「・」では打ち切らない (12-23 レビュー指摘 2:「研修がしっかりと整っています」
+                // 「研修と資格支援があります」が通っていた)。
                 let window: String = after
                     .chars()
                     .take(12)
-                    .take_while(|c| !matches!(c, '、' | '。' | '\n' | 'と' | 'や' | '・'))
+                    .take_while(|c| !matches!(c, '、' | '。' | '\n'))
                     .collect();
                 // 求人票の書き方やデータそのものについての文 (「〜の記載もありません」「〜を示すもの
                 // ではありません」) は、顧客の条件を断定していない (12-19 手元で止められた2文)。
@@ -3233,8 +3235,13 @@ fn self_contradiction_issues(
                 let rest_of_sentence: String =
                     after.chars().take_while(|c| *c != '。').take(40).collect();
                 // 質問・確認を促す文も断定ではない (12-21 luna の試し: 「判断基準はありますか。」で止められた)。
+                // 「確認」「記載」の語があるだけでは除外しない (12-23 レビュー指摘 2:「研修あり（入社後に
+                // 確認しながら進めます）」が通っていた)。書き方・データの打ち消しと、問いかけだけを除く。
                 let negated = [
-                    "記載",
+                    "記載がありません",
+                    "記載はありません",
+                    "記載もありません",
+                    "記載されていません",
                     "ではありません",
                     "ではない",
                     "示すもの",
@@ -3243,18 +3250,22 @@ fn self_contradiction_issues(
                     "でしょうか",
                     "？",
                     "?",
-                    "確認",
                 ]
                 .iter()
                 .any(|marker| rest_of_sentence.contains(marker));
+                let offset = cleaned.len() - search.len() + pos;
+                let sentence = sentence_around(&cleaned, offset);
+                // 元の求人の同じ事柄の行にある費用負担 (会社負担の資格取得支援など) は、取材の項目に
+                // 費用の語があっても言い切ってよい (12-23 手元: 元にある事実を書いた文で止められた)。
+                let source_cost_fact =
+                    super::posting_rules::cost_sentence_supported(&sentence, verified_source_text);
                 if !negated
+                    && !source_cost_fact
                     && ASSERTIVE_MARKERS
                         .iter()
                         .any(|marker| window.contains(marker))
                 {
                     // 直す側が場所を探せるよう、断定している文を添える (12-18 手元: 語だけでは直らなかった)。
-                    let offset = cleaned.len() - search.len() + pos;
-                    let sentence = sentence_around(&cleaned, offset);
                     issues.push(format!(
                         "{label}が取材項目のトピック「{term}」を断定しています。未確認事項は本文で断定せず、【取材で確認: 】プレースホルダに置いてください。該当の文:「{sentence}」"
                     ));
@@ -3417,7 +3428,7 @@ pub fn unconfirmed_company_adjacency_issues(
     let mut issues = Vec::new();
     // 入力は語単位 (unconfirmed_persona_condition_texts の出力)。社名と重なる語は
     // 自己マッチになるため除外する。
-    // 条件そのものを指さない一般語 (12-21 手元: 「…月給30万円～の条件」が「条件」で止まった)。
+    // 条件そのものを指さない一般語 (12-21 手元: 「…月給の下限〜の条件」が「条件」で止まった)。
     // 12-21 luna だけの試しで「希望」「工程」でも止まったので足した。
     const GENERIC: [&str; 16] = [
         "条件", "求人", "仕事", "応募", "募集", "会社", "職場", "希望", "工程", "経験", "収入",
@@ -3442,8 +3453,9 @@ pub fn unconfirmed_company_adjacency_issues(
         if !company_hit {
             continue;
         }
-        // 質問・確認を促す文は、条件を企業の事実として書いていない (12-21: 「工程は応募前に確認」で止められた)。
-        if ["確認", "ますか", "ですか", "でしょうか", "？", "?"]
+        // 問いかけの文は、条件を企業の事実として書いていない。「確認」の語だけでは除外しない
+        // (12-23 レビュー指摘 2。応募者に確認を任せる文は求人票案では別の検査で止める)。
+        if ["ますか", "ですか", "でしょうか", "？", "?"]
             .iter()
             .any(|m| sentence.contains(m))
         {
@@ -4647,7 +4659,7 @@ pub fn build_competitor_text_evidence(texts: &[String]) -> (Vec<Value>, Vec<Stri
 }
 
 /// 競合CSVに求人の本文の列 (求人ページの詳細まで取った CSV) があれば、比べる範囲に入った
-/// 求人の本文を K 番号に足す (2026-12-17 藤巻さん決定)。手で貼った本文を先に置き、残りの枠を埋める。
+/// 求人の本文を K 番号に足す (2026-12-17 ユーザー決定)。手で貼った本文を先に置き、残りの枠を埋める。
 /// 列の名前は取得の道具の版で変わるので、中身 (長い本文が多く入っている列か) で見分ける。
 /// 足した件数の説明を返す (本文の列が無ければ None)。
 pub fn append_csv_competitor_texts(
@@ -7255,6 +7267,45 @@ https://example.com/b,投稿者B,2 件,1 年前,,\n";
         let html = include_str!("../../static/jobgen_applicant_journey_beta.html");
         assert!(html.contains("fetch_failed"));
         assert!(html.contains("検索需要は仮説のまま8段階診断へ進めます"));
+    }
+
+    /// 12-23 レビュー指摘 2: 取材で確かめる事柄を、「しっかりと」「〜と〜」「確認しながら」の言い方で
+    /// 言い切っていたら止める。問いかけ・資料の打ち消しは止めない。
+    #[test]
+    fn assertion_of_unconfirmed_topic_is_caught_in_common_phrasings() {
+        let hard = vec!["横乗り研修の期間を教えてください".to_string()];
+        for text in [
+            "横乗り研修がしっかりと整っています。",
+            "横乗り研修と資格支援があります。",
+            "横乗り研修あり（入社後に確認しながら進めます）。",
+        ] {
+            let mut issues = Vec::new();
+            self_contradiction_issues(&[], &hard, &[("節1", text)], "月給25万円", &mut issues);
+            assert!(!issues.is_empty(), "止まらなかった: {text}");
+        }
+        // 元の求人の同じ事柄の行にある費用負担は止めない。元に無ければ止める
+        let cost = vec!["資格の費用の上限を教えてください".to_string()];
+        let text = "資格取得を会社が費用負担で支援しています。";
+        let mut issues = Vec::new();
+        self_contradiction_issues(
+            &[],
+            &cost,
+            &[("節1", text)],
+            "資格取得支援制度（費用は会社が全額負担）",
+            &mut issues,
+        );
+        assert!(issues.is_empty(), "止めすぎ: {issues:?}");
+        let mut issues = Vec::new();
+        self_contradiction_issues(&[], &cost, &[("節1", text)], "月給25万円", &mut issues);
+        assert!(!issues.is_empty());
+        for text in [
+            "横乗り研修の期間はどのくらいですか。",
+            "横乗り研修の記載はありません。",
+        ] {
+            let mut issues = Vec::new();
+            self_contradiction_issues(&[], &hard, &[("節1", text)], "月給25万円", &mut issues);
+            assert!(issues.is_empty(), "止めすぎ: {text} {issues:?}");
+        }
     }
 
     /// ジャーニー内求人票案のUI契約。

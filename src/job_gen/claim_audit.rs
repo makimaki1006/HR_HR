@@ -128,14 +128,17 @@ pub fn claim_audit_schema() -> Value {
     })
 }
 
-/// 出典なしとされた主張のうち、言葉がすべて確認済みの資料に字句どおりある主張を出典ありに直す (12-21 手元:
-/// Gemini が求人にある「受入・出荷」「プラント操作」「機械メンテナンス」を出典なしとした)。
-/// 漢字・カタカナ・英数字の2文字以上の並び (数字・記号を含む) が 1 つ残らず資料にあるときだけ直すので、
-/// 資料に無い数字や語を含む主張は直さない。比較の主張は対象外。
+/// 点検役が「出典なし」とした主張を、機械で「出典あり」に直すのは、確認済みの資料のある 1 文と
+/// ほぼ同じ言い方のときだけ (12-23 レビュー指摘 1)。言葉が資料にあるだけでは直さない:
+/// 「転勤なし」は資料の「転勤の可能性があります」で、「残業はありません」は「残業は月20時間程度」で通ってはいけない。
+/// 同じ文の中で、(1) 主張の 2 字の並びの 85% 以上が資料の文にある、(2) 打ち消し (なし・ない・ありません など)
+/// の有無が同じ、(3) 主張の数字がすべて資料の文にある、の 3 つがそろったときだけ直す。
+/// 比較・断定 (「上位」「確実」など) も同じ決まりで、資料にほぼ同じ文があるときだけ通す。
 pub fn accept_claims_found_in_source(audit_result: &mut Value, verified_source: &str) -> usize {
-    let source: String = verified_source
-        .chars()
-        .filter(|c| !c.is_whitespace())
+    let sentences: Vec<String> = verified_source
+        .split(['。', '\n', '！', '？', '!', '?'])
+        .map(compact_text)
+        .filter(|s| !s.is_empty())
         .collect();
     let Some(claims) = audit_result.get_mut("claims").and_then(Value::as_array_mut) else {
         return 0;
@@ -148,68 +151,99 @@ pub fn accept_claims_found_in_source(audit_result: &mut Value, verified_source: 
         if !flagged {
             continue;
         }
-        // 出典を必須にするのは、会社が変えられない条件 (数字・給与・休日・勤務の条件など) だけ
-        // (12-22 ユーザー: 「給料とか年間休日とか、変えられない数字の部分に対しての縛り」)。
-        // 一般的な読み方の助言や説明の文は、出典が無くても止めない。
-        if !is_fixed_condition_claim(str_field(claim, "claim_text")) {
+        let text = str_field(claim, "claim_text").to_string();
+        let accepted = is_source_state_statement(&text)
+            || sentences.iter().any(|s| nearly_same_statement(&text, s));
+        if accepted {
             claim["support"] = Value::String("supported".into());
             if str_field(claim, "claim_type").trim() == CLAIM_TYPE_COMPARISON {
-                claim["claim_type"] = Value::String("general".into());
+                claim["source_quote"] = Value::String(text.clone());
             }
-            fixed += 1;
-            continue;
-        }
-        if str_field(claim, "claim_type").trim() == CLAIM_TYPE_COMPARISON {
-            continue;
-        }
-        // 資料の状態を説明するだけの文 (「勤務時間については記載が一致していない」など) は主張ではない。
-        // 数字を含まず、記載・表記に触れて、食い違い・確認を述べる文だけをここで外す (12-22)。
-        if is_source_state_statement(str_field(claim, "claim_text")) {
-            claim["support"] = Value::String("supported".into());
-            fixed += 1;
-            continue;
-        }
-        // 文字の種類 (漢字・カタカナ・数字など) が変わる所でも区切る。「金属資源リサイクル」は
-        // 「金属資源」と「リサイクル」に分け、どちらも資料にあれば足りる (資料は「金属資源をリサイクル」)。
-        let kind = |c: char| -> u8 {
-            if ('一'..='龿').contains(&c) || "万円".contains(c) {
-                1
-            } else if ('ァ'..='ヶ').contains(&c) || c == 'ー' {
-                2
-            } else if c.is_ascii_alphanumeric()
-                || ('０'..='９').contains(&c)
-                || "～〜:：%％".contains(c)
-            {
-                3
-            } else {
-                0
-            }
-        };
-        let mut runs: Vec<String> = Vec::new();
-        let mut current = String::new();
-        let mut last = 0u8;
-        for c in str_field(claim, "claim_text").chars() {
-            let k = kind(c);
-            if k == 0 || (k != last && !current.is_empty()) {
-                if !current.is_empty() {
-                    runs.push(std::mem::take(&mut current));
-                }
-            }
-            if k != 0 {
-                current.push(c);
-            }
-            last = k;
-        }
-        if !current.is_empty() {
-            runs.push(current);
-        }
-        runs.retain(|r| r.chars().count() >= 2);
-        if !runs.is_empty() && runs.iter().all(|r| source.contains(r.as_str())) {
-            claim["support"] = Value::String("supported".into());
             fixed += 1;
         }
     }
     fixed
+}
+
+/// 空白・記号を落とした文 (ひらがなは残す。打ち消しの「なし」「ありません」を消さないため)。
+fn compact_text(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// 打ち消しを含むか。
+fn is_negative(text: &str) -> bool {
+    const NEG: &[&str] = &[
+        "なし",
+        "無し",
+        "ない",
+        "ません",
+        "不要",
+        "不可",
+        "禁止",
+        "ゼロ",
+        "無料",
+        "負担なし",
+    ];
+    NEG.iter().any(|w| text.contains(w))
+}
+
+/// 数字の並び (全角は半角にそろえる)。
+fn number_runs(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for c in text.chars() {
+        let d = if ('０'..='９').contains(&c) {
+            char::from_u32(c as u32 - '０' as u32 + '0' as u32)
+        } else if c.is_ascii_digit() {
+            Some(c)
+        } else {
+            None
+        };
+        match d {
+            Some(d) => current.push(d),
+            None if !current.is_empty() => out.push(std::mem::take(&mut current)),
+            None => {}
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// 主張が資料の 1 文とほぼ同じ言い方か (上の 3 つの条件)。
+/// 中身の字 (漢字・カタカナ・英数字) だけを残す。助詞・語尾 (ひらがな) の違いは比べない
+/// (12-23 手元: 「年間休日は123日です」が元の「年間休日123日＋有給」と別の文とされた)。
+/// 打ち消しと数字は別に確かめるので、ひらがなを落としても向き・数字の違いは通らない。
+fn content_text(text: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    text.nfkc()
+        .filter(|c| c.is_alphanumeric() && !('\u{3041}'..='\u{309f}').contains(c))
+        .collect()
+}
+
+pub(crate) fn nearly_same_statement(claim: &str, source_sentence: &str) -> bool {
+    let claim_c = content_text(claim);
+    let source_c = content_text(source_sentence);
+    let chars: Vec<char> = claim_c.chars().collect();
+    if chars.len() < 2 || source_c.is_empty() {
+        return false;
+    }
+    let bigrams: Vec<String> = chars.windows(2).map(|w| w.iter().collect()).collect();
+    let hit = bigrams
+        .iter()
+        .filter(|b| source_c.contains(b.as_str()))
+        .count();
+    if (hit as f64) < (bigrams.len() as f64) * 0.85 {
+        return false;
+    }
+    if is_negative(claim) != is_negative(source_sentence) {
+        return false;
+    }
+    let source_numbers = number_runs(source_sentence);
+    number_runs(claim)
+        .iter()
+        .all(|n| source_numbers.contains(n))
 }
 
 /// 会社が変えられない条件 (数字、または給与・休日・勤務の条件) を言う主張か。
@@ -275,19 +309,26 @@ fn is_source_state_statement(text: &str) -> bool {
     let mentions_source = ["記載", "表記", "書かれ", "求人票では", "資料では"]
         .iter()
         .any(|w| text.contains(w));
+    // 「確認」だけでは足りない (「賞与ありを確認済み」が通っていた。12-23 レビュー指摘 1)。
+    // 食い違い・未確認を述べる言い方だけを資料の説明とみなす。
     let states = [
-        "一致し",
+        "一致していな",
+        "一致していません",
+        "一致しておらず",
+        "一致しな",
         "異な",
         "食い違",
         "分かれ",
         "ばらつ",
         "揃っていな",
         "そろっていな",
-        "確認",
+        "確認が必要",
+        "確認できな",
+        "要確認",
     ]
     .iter()
     .any(|w| text.contains(w));
-    mentions_source && states
+    mentions_source && states && !text.contains("済")
 }
 
 /// 差し戻し対象になる主張の本文 (`unsupported_claim_issues` と同じ条件)。
@@ -307,6 +348,29 @@ pub fn flagged_claim_texts(audit_result: &Value) -> Vec<String> {
         .map(|claim| str_field(claim, "claim_text").trim().to_string())
         .filter(|text| !text.is_empty())
         .collect()
+}
+
+/// 本文から外した主張を、取材で確認すること (interview_items) と `removed_claims` に残す
+/// (12-23 レビュー: 黙って消さず、確認の欄に回す)。
+pub fn record_removed_claims(value: &mut Value, claim_texts: &[String]) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    let removed: Vec<Value> = claim_texts
+        .iter()
+        .map(|t| Value::String(t.clone()))
+        .collect();
+    obj.insert("removed_claims".into(), Value::Array(removed));
+    let items = obj
+        .entry("interview_items")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(list) = items.as_array_mut() {
+        for text in claim_texts {
+            list.push(Value::String(format!(
+                "元の求人で確かめられなかったため本文から外した文: 「{text}」。載せるなら顧客に確かめてください。"
+            )));
+        }
+    }
 }
 
 /// 最後の手段: 出典の無い主張を含む文を、案の文章から取り除く (12-22)。
@@ -447,6 +511,77 @@ fn truncate_chars(text: &str, limit: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    fn audit_one(claim: &str, claim_type: &str) -> Value {
+        json!({"claims": [{"claim_text": claim, "claim_type": claim_type, "support": "unsupported", "source_quote": ""}]})
+    }
+
+    fn accepted(claim: &str, claim_type: &str, source: &str) -> bool {
+        let mut audit = audit_one(claim, claim_type);
+        accept_claims_found_in_source(&mut audit, source) == 1
+    }
+
+    /// 12-23 レビュー指摘 1 の例: 点検役が「出典なし」とした、元と逆・元に無い主張は機械で覆さない。
+    #[test]
+    fn contradicting_or_unsourced_claims_stay_unsupported() {
+        assert!(!accepted("転勤なし", "fact", "転勤の可能性があります。"));
+        assert!(!accepted(
+            "残業はありません",
+            "fact",
+            "残業は月20時間程度あります。"
+        ));
+        assert!(!accepted(
+            "地域の中小製造業と比較しても上位の待遇",
+            "comparison",
+            "月給25万円"
+        ));
+        assert!(!accepted("確実な収入アップ", "fact", "月給25万円"));
+        assert!(!accepted(
+            "求人票に記載のとおり賞与ありを確認済み",
+            "fact",
+            "月給25万円"
+        ));
+        // 数字が違えば通さない
+        assert!(!accepted("年間休日125日", "fact", "年間休日120日"));
+    }
+
+    /// 逆に、元の求人とほぼ同じ言い方の主張は通す (止めすぎない)。
+    #[test]
+    fn nearly_verbatim_claims_are_accepted() {
+        let source = "仕事内容\n部品の組立・検査・梱包を担当します。\n年間休日120日\n転勤なし\n資格取得支援制度（費用は会社が全額負担）";
+        assert!(accepted(
+            "部品の組立・検査・梱包を担当します",
+            "fact",
+            source
+        ));
+        assert!(accepted("年間休日120日", "fact", source));
+        assert!(accepted("転勤なし", "fact", source));
+        // 助詞・語尾の違いだけなら通す
+        assert!(accepted(
+            "年間休日は123日です",
+            "fact",
+            "・年間休日123日＋有給"
+        ));
+        assert!(accepted(
+            "GWは9連休です",
+            "fact",
+            "大型連休／GW9連休・夏季9連休"
+        ));
+        // 語尾を落としても、向きと数字の違いは通さない
+        assert!(!accepted("寮費は無料です", "fact", "寮費は月2万円です"));
+        assert!(!accepted(
+            "GWは10連休です",
+            "fact",
+            "大型連休／GW9連休・夏季9連休"
+        ));
+        assert!(accepted("資格取得の費用は会社が全額負担", "fact", source));
+        // 資料の食い違いを述べるだけの文は主張ではない
+        assert!(accepted(
+            "勤務時間は求人票の記載が一致していません",
+            "fact",
+            "8:00〜17:00"
+        ));
+    }
+
     use super::*;
 
     fn claim(text: &str, claim_type: &str, support: &str, quote: &str) -> Value {

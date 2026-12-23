@@ -1157,7 +1157,11 @@
       }
       S.postingDrafts.set(personaId,Object.assign({},response.result,{_required_terms:response.required_terms||[],_criteria_review:response.criteria_review||null,_confirm_notices:response.confirm_notices||[]}));
       S.postingActive=personaId;
-      status.innerHTML='<div class="oknote">求人票案を作成しました。自動の検査は通過しています。合否はまだ決まっていません（審査待ち）。下の「レビュー基準での指摘」と「必須記載事項」を確かめてください。</div>';
+      // 点検を飛ばしたときは「通過」と言わない (12-23 レビュー指摘 5)
+      const reviewSkipped=response.criteria_review&&response.criteria_review.status!=="ok";
+      status.innerHTML=response.claim_audit_skipped
+        ?'<div class="error">求人票案を作成しましたが、元の求人と食い違う文が無いかの点検ができていません（点検役が答えませんでした）。この案は点検を通過していません。時間をおいて作り直してください。</div>'
+        :`<div class="oknote">求人票案を作成しました。元の求人との照合と、文の点検を済ませています。合否はまだ決まっていません（審査待ち）。${reviewSkipped?"レビュー基準での確認はできていません。":"下の「レビュー基準での指摘」"}と「必須記載事項」を確かめてください。</div>`;
       renderPostingDraft();
     }catch(error){
       status.innerHTML=`<div class="error">${esc(error.message)}</div>`;
@@ -1177,8 +1181,13 @@
     const vf=verifiedFacts();
     const facts=vf.map(([k,f])=>`- ${FACT_LABELS[k]||k}: ${f.value}`).concat(requiredTermsShown(draft,vf).map(t=>`- ${t.label}: ${t.value}`)).join("\n");
     const sections=(draft.sections||[]).map((s,i)=>`## ${s.heading}\n\n${s.body_markdown}`).join("\n\n");
+    // コピーに入れるのは求人に載せる文だけ (12-23 レビュー指摘 6)。取材の確認・診断対策・SEO キーワードは
+    // 「作成者向けの情報をコピー」で別に出す。
+    return `# ${(draft.catch_copy_options||[])[0]?.text||""}\n\n${draft.headline||""}\n\n## 仕事内容\n\n${draft.job_description_markdown||""}\n\n${sections}\n\n## 募集要項\n${facts}`;
+  }
+  function postingWriterNotes(draft){
     const applied=(draft.applied_countermeasures||[]).map(a=>`- [${a.persona_id}/${a.stage}] ${a.countermeasure_summary} → ${a.where_in_posting}`).join("\n");
-    return `※この求人票案はあくまでイメージです。\n\n# ${(draft.catch_copy_options||[])[0]?.text||""}\n\n${draft.headline||""}\n\n## 仕事内容\n\n${draft.job_description_markdown||""}\n\n${sections}\n\n## 募集要項（求人票と照合済みの事実）\n${facts}\n\n---\n反映した診断対策:\n${applied}\n\nSEOキーワード（実測クエリ）: ${(draft.seo_keywords||[]).join(" / ")}\n\n公開前の取材確認:\n${(draft.interview_items||[]).map(i=>`- ${i}`).join("\n")}`;
+    return `【作成者向け。求人には載せない】\n\n掲載前に確かめること:\n${(draft._confirm_notices||[]).map(i=>`- ${i}`).join("\n")}\n\n取材で確認すること:\n${(draft.interview_items||[]).map(i=>`- ${i}`).join("\n")}\n\n反映した診断対策:\n${applied}\n\nSEOキーワード（実測クエリ）: ${(draft.seo_keywords||[]).join(" / ")}\n\nメモ:\n${(draft.limitations||[]).map(i=>`- ${i}`).join("\n")}`;
   }
   function renderPostingDraft(){
     const draft=S.postingDrafts.get(S.postingActive);
@@ -1193,7 +1202,7 @@
     const facts=verifiedFacts();
     const badge=key=>{const f=(S.data?.facts||{})[key];return f&&f.status==="verified"&&f.value?`<span class="badge ok">${esc(f.value.length>28?f.value.slice(0,28)+"…":f.value)}</span>`:""};
     const req=facts.map(([k,f])=>`<tr><th>${esc(FACT_LABELS[k]||k)}</th><td>${esc(f.value)}</td></tr>`).join("")
-      +requiredTermsShown(draft,facts).map(t=>`<tr><th>${esc(t.label)}</th><td>${esc(t.value)}</td></tr>`).join("");
+      +requiredTermsShown(draft,facts).map(t=>`<tr><th>${esc(t.label)}</th><td style="white-space:pre-line">${esc(t.value)}</td></tr>`).join("");
     const review=draft._criteria_review;
     const findings=(review&&review.findings)||[];
     const reviewHtml=!review?"":review.status!=="ok"
@@ -1201,7 +1210,7 @@
       :`<div class="noteinterview"><b>レビュー基準での指摘（${formatNumber(findings.length)}件）</b>${findings.length?`<div class="tblwrap"><table><tr><th>該当箇所</th><th>指摘事項</th><th>リスク</th><th>修正案</th></tr>${findings.map(f=>`<tr><td>${esc(f.location)}</td><td>${esc(f.issue)}</td><td>${esc(f.risk)}</td><td>${esc(f.fix)}</td></tr>`).join("")}</table></div>`:'<p class="hint">指摘はありませんでした。合否は審査で決めてください。</p>'}</div>`;
     const applied=(draft.applied_countermeasures||[]).map(a=>`<li><b>${esc(personaLabel(a.persona_id))}・${esc(a.stage)}</b>：${esc(a.countermeasure_summary)} → <i>${esc(a.where_in_posting)}</i></li>`).join("");
     container.innerHTML=`
-      <div class="notemeta"><span class="badge neutral">対象：${esc(personaLabel(S.postingActive))}</span><span class="badge warn">審査待ち</span><button class="btn2" id="postingCopyBtn">Markdownをコピー</button></div>
+      <div class="notemeta"><span class="badge neutral">対象：${esc(personaLabel(S.postingActive))}</span><span class="badge warn">審査待ち</span><button class="btn2" id="postingCopyBtn">求人に載せる文をコピー</button><button class="btn2" id="postingNotesCopyBtn">作成者向けの情報をコピー</button></div>
       <p class="hint" style="max-width:680px;margin:6px auto 0">※この求人票案はあくまでイメージです。</p>
       <article class="notecard">
         <h3 class="ntitle">${esc(catches[0]?.text||"")}</h3>
@@ -1223,7 +1232,15 @@
     $("#postingCopyBtn")?.addEventListener("click",async()=>{
       try{
         await navigator.clipboard.writeText(postingDraftMarkdown(draft));
-        $("#postingStatus").innerHTML='<div class="oknote">Markdownをコピーしました。</div>';
+        $("#postingStatus").innerHTML='<div class="oknote">求人に載せる文をコピーしました（取材の確認・診断対策・SEOキーワードは入っていません）。</div>';
+      }catch{
+        $("#postingStatus").innerHTML='<div class="error">コピーできませんでした。</div>';
+      }
+    });
+    $("#postingNotesCopyBtn")?.addEventListener("click",async()=>{
+      try{
+        await navigator.clipboard.writeText(postingWriterNotes(draft));
+        $("#postingStatus").innerHTML='<div class="oknote">作成者向けの情報をコピーしました。求人には貼らないでください。</div>';
       }catch{
         $("#postingStatus").innerHTML='<div class="error">コピーできませんでした。</div>';
       }
@@ -1483,12 +1500,15 @@
     }
     button.disabled=true;
     try{
-      // 選んだペルソナは同時に作る (12-21: 1人ずつだと人数分だけ待ち時間が延びた)。
+      // 選んだペルソナは 3 人ずつ同時に作る (12-21: 1人ずつだと人数分だけ待ち時間が延びた。
+      // 12-23 レビュー指摘 8: 全員を同時に送ると AI の同時実行の枠を食い尽くす)。
+      const PERSONA_CONCURRENCY=3;
       let done=0;
-      const showProgress=()=>{$("#keywordStatus").innerHTML=`<div class="loading">${formatNumber(pending.length)}人分の8段階ジャーニーを同時に生成・検査しています（${formatNumber(done)} / ${formatNumber(pending.length)} 完了）。最大2回自動補修します…</div>`};
+      const showProgress=()=>{$("#keywordStatus").innerHTML=`<div class="loading">${formatNumber(pending.length)}人分の8段階ジャーニーを${PERSONA_CONCURRENCY}人ずつ生成・検査しています（${formatNumber(done)} / ${formatNumber(pending.length)} 完了）。最大2回自動補修します…</div>`};
       showProgress();
       const failures=[];
-      await Promise.all(pending.map(async persona=>{
+      const queue=pending.slice();
+      const runOne=async persona=>{
         try{
           const response=await postJSON("/api/jobgen/journey-persona-detail",{
             case_id:S.data.case_id,
@@ -1504,6 +1524,9 @@
         }finally{
           done++;showProgress();
         }
+      };
+      await Promise.all(Array.from({length:Math.min(PERSONA_CONCURRENCY,queue.length)},async()=>{
+        while(queue.length){await runOne(queue.shift());}
       }));
       if(failures.length)throw new Error(failures.join(" / "));
       $("#keywordStatus").innerHTML='<div class="oknote">選択した全ペルソナが8段階・根拠番号・対策数の品質ゲートを通過しました。</div>';

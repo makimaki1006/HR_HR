@@ -62,6 +62,7 @@ fn dead_minimax() -> Option<MiniMax> {
         openai: false,
         anthropic: false,
         effort: None,
+        max_tokens: 1_000,
     })
 }
 

@@ -540,11 +540,11 @@ MiniMax が下書きを作り、Gemini は下書きが崩れたとき・検査�
 
 #### luna だけで作る (2026-12-22)
 
-`JOURNEY_PROVIDER=openai` のとき、下書き・確認 (主張の点検)・直しをすべて OpenAI の `gpt-6-luna` で行い、Gemini と MiniMax は使わない (仕上げの Gemini の手直しも省く)。下書きが失敗しても Gemini には切り替えず、失敗として返す。手元の試し (ペルソナ 2 人) で 1 回約 0.11 ドル。
+`JOURNEY_PROVIDER=openai` のとき、下書き・確認 (主張の点検)・直しをすべて OpenAI の `gpt-6-luna` で行い、Gemini と MiniMax は使わない (仕上げの Gemini の手直しも省く)。下書きが失敗しても Gemini には切り替えず、失敗として返す。手元の試し (ペルソナ 2 人) で 1 回約 0.11 ドル。1 回の作成 (診断・ペルソナ詳細・メモ・求人票案の各要求) で AI の呼び出しは 40 回・20 分までで、超えたら止める。使った回数は応答の `ai_calls_used` に入る。ペルソナは同時に 3 人まで。有料の OpenAI / Claude には同じ要求を重ねて送らない。出力の上限 (max_tokens 80,000) はこの診断だけで、他の流れは 40,000 のまま。
 
 | 変数 | 既定値 | 用途・未設定時の挙動 |
 |------|--------|---------------------|
-| `JOURNEY_PROVIDER` | (なし) | `openai` で luna だけで作る。`claude` は比較の試し用 (Claude API)。未設定なら上の MiniMax + Gemini |
+| `JOURNEY_PROVIDER` | (なし) | 応募者ジャーニー診断だけに効く。`openai` で luna だけで作る。`claude` は比較の試し用 (Claude API)。未設定なら上の MiniMax + Gemini。鍵の無い `openai` / `claude` や、それ以外の値は MiniMax に切り替えず失敗を返す。自動作成・競合調査など他の流れは切り替わらない |
 | `OPENAI_API_KEY` | (なし) | `JOURNEY_PROVIDER=openai` のときの鍵。未設定なら作成は失敗を返す |
 | `JOURNEY_OPENAI_MODEL` | `gpt-6-luna` | 使うモデル |
 | `JOURNEY_OPENAI_EFFORT` | `medium` | 下書きの考える量。確認役は常に `high` |
