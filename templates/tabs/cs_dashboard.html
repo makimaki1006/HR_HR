@@ -107,6 +107,8 @@
   .fresh.warn{ border-left-color:var(--ki); }
   .fresh.bad{ border-left-color:var(--hi); }
   .fresh.bad b{ color:var(--hi); }
+  .fresh .ledger-stop{ display:block; margin-top:4px; }
+  .fresh .ledger-stop b{ color:var(--hi); }
   /* 絞り込みの結果。何件中の何件を見ているか */
   .count-line{ font-size:12.5px; padding:6px 10px; margin:0 0 var(--space-2);
     background:var(--panel); border:1px solid var(--rule);
@@ -8343,6 +8345,19 @@ function autoRefreshText(meta, age) {
     default: return "";
   }
 }
+/* 日ごとの記録（応募・面接・採用）が止まっているときの知らせ。止まっていなければ空。文言は Ver2 の ledgerStopText と同じ */
+function ledgerStopText(meta) {
+  const l = meta && meta.ledger;
+  if (!l || !l.stalled) return "";
+  const last = l.last_run ? "最後に記録できたのは " + l.last_run : "まだ記録できた日がありません";
+  const failure = l.failure ? "前回の失敗: " + l.failure.reason + "（" + l.failure.at + "）。" : "";
+  return "応募・面接・採用の日ごとの記録が止まっています（" + last + "）。止まっていた日の値は後から取り直せません。" + failure;
+}
+function ledgerStopHtml(meta) {
+  const t = ledgerStopText(meta);
+  return t ? '<span class="ledger-stop"><b>' + esc(t) + "</b></span>" : "";
+}
+
 function setFresh(meta) {
   const box = document.getElementById("cs-fresh");
   if (!box) return;
@@ -8356,7 +8371,7 @@ function setFresh(meta) {
   if (!src && !gen) {
     box.className = "fresh bad";
     box.innerHTML = "<b>このデータがいつのものか分かりません。</b>" +
-      (base ? '　<span class="muted">計算の基準日 ' + esc(base) + "</span>" : "");
+      (base ? '　<span class="muted">計算の基準日 ' + esc(base) + "</span>" : "") + ledgerStopHtml(meta);
     return;
   }
 
@@ -8407,6 +8422,9 @@ function setFresh(meta) {
     ? "元データが4日以上前なので、この案内を赤くしています（" +
       (sched ? "予定「" + esc(sched) + "」の更新が入っていません" : "更新が止まっている可能性があります") + "）。"
     : "更新が止まると、この案内が赤くなります（元データが4日以上前）。") + "</span></details>";
+  h += ledgerStopHtml(meta);
+  /* 記録が止まっていれば、データの古さによらず帯を赤くする（横幅いっぱいにして知らせを読めるように） */
+  if (ledgerStopText(meta)) box.className = "fresh bad";
   box.innerHTML = h;
 }
 
