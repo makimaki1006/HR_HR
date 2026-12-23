@@ -229,7 +229,11 @@ pub fn material_fact_coverage_issues(facts: &MaterialFacts, posting_text: &str) 
 
     // 6. 必須資格。
     if let Some(required) = facts.required_qualifications.as_deref() {
-        if !QUALIFICATION_WORDS.iter().any(|w| posting_text.contains(w)) {
+        // 必須条件が免許・資格でなく経験の条件 (例:「機械加工の経験があり…」) のこともあるので、
+        // 元の値の一部 (記号・空白を除いた6字の並び) が本文にあれば書かれているとみなす (12-23 手元で止められた)。
+        if !QUALIFICATION_WORDS.iter().any(|w| posting_text.contains(w))
+            && !shares_phrase(required, posting_text, 6)
+        {
             issues.push(format!(
                 "求人票に必須資格が記載されていません。事実値「{}」を本文に明記してください(応募可否が変わる条件です)。",
                 required.trim()
@@ -238,6 +242,20 @@ pub fn material_fact_coverage_issues(facts: &MaterialFacts, posting_text: &str) 
     }
 
     issues
+}
+
+/// 記号・空白を除いた `span` 字の並びを、2 つの文が共有しているか。
+fn shares_phrase(fact: &str, posting_text: &str, span: usize) -> bool {
+    let compact = |text: &str| -> String { text.chars().filter(|c| c.is_alphanumeric()).collect() };
+    let fact: Vec<char> = compact(fact).chars().collect();
+    let posting = compact(posting_text);
+    if fact.len() < span {
+        return !fact.is_empty() && posting.contains(&fact.iter().collect::<String>());
+    }
+    (0..=fact.len() - span).any(|start| {
+        let window: String = fact[start..start + span].iter().collect();
+        posting.contains(&window)
+    })
 }
 
 /// 金額が原稿 (正規化済み) に含まれるか。
@@ -628,5 +646,17 @@ mod tests {
         assert!(amount_notations(254_200).contains(&"254200".to_string()));
         assert_eq!(normalize_numeric("２５４，２００円"), "254200円");
         assert_eq!(normalize_numeric("254,200円"), "254200円");
+    }
+
+    #[test]
+    fn experience_requirement_counts_when_written() {
+        let fact =
+            "機械加工の経験があり、より効率的で\n正確な加工方法を考える作業改善に\n取り組める方";
+        assert!(super::shares_phrase(
+            fact,
+            "機械加工の経験がある方を募集しています。",
+            6
+        ));
+        assert!(!super::shares_phrase(fact, "未経験の方も歓迎します。", 6));
     }
 }
