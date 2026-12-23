@@ -199,6 +199,8 @@ export interface PipelineState {
   titleHint: string;
   sourceText: string;
   rawSourceText?: string | undefined;
+  /** 「裏で作る」で作った結果を開いたときの、その案件 (HubSpot の取引 ID)。無ければ空。 */
+  dealId: string;
   jobs: NormalizedJob[];
   selectedJobIndex: number | null;
   /** 職種名欄 (②市場分析で使用)。取り込み時に title_hint で初期化。 */
@@ -263,6 +265,7 @@ export function initialState(): PipelineState {
     sourceKind: 'free_text',
     titleHint: '',
     sourceText: '',
+    dealId: '',
     jobs: [],
     selectedJobIndex: null,
     jobTitle: '',
@@ -301,6 +304,7 @@ export function initialState(): PipelineState {
 export function resetResults(s: PipelineState): PipelineState {
   return {
     ...s,
+    dealId: '',
     selectedJobIndex: null,
     facts: null,
     factsText: '',

@@ -5,12 +5,14 @@ import { useCallback, useState } from 'react';
 import { useReportPolling } from './useReportPolling';
 import { apiGet, AuthRequiredError } from '../../api/client';
 import { formatDateTimeJst } from './format';
+import { movesPending } from './ListingMoves';
+import type { ListingMoves } from '../../generated/ListingMoves';
 
 export interface ChangedDeal { id: string; name: string | null; company: string | null }
 export interface ChangedListing { id: string; title: string | null; media: string | null; publication_status: string | null; deals: ChangedDeal[]; fields: string[]; last_changed_at: string; classifications?: string[] }
 export interface ChangeCategory { key: string; title: string; rule: string; count: number }
 export type ChangeBreakdown = { status: 'preparing' } | { status: 'ready'; cards: ChangeCategory[] };
-export type RecentChangesResponse = { status: 'preparing' | 'failed' } | { status: 'ready'; report: { count: number; listings: ChangedListing[]; breakdown?: ChangeBreakdown }; refresh_failed: boolean; built_at?: string | null; stale?: boolean; refreshing?: boolean };
+export type RecentChangesResponse = { status: 'preparing' | 'failed' } | { status: 'ready'; report: { count: number; listings: ChangedListing[]; breakdown?: ChangeBreakdown }; refresh_failed: boolean; built_at?: string | null; stale?: boolean; refreshing?: boolean; moves?: ListingMoves | null };
 export const recentChangesRule = '今日を含む直近7日（日本時間）に、本文・給与・求人名の変更を確認した求人。掲載終了の求人も含みます。初回の記録は数えません。納品管理の案件に結び付く求人だけを数えます。';
 
 export function useRecentChanges(reload: number, enabled = true, defaultToSelf = false) {
@@ -23,7 +25,7 @@ export function useRecentChanges(reload: number, enabled = true, defaultToSelf =
     if (signal.aborted) return false;
     if (result.ok && ['ready', 'preparing', 'failed'].includes(result.data.status)) {
       setData(result.data); setLoadedQuery(ownerQuery); setError('');
-      return result.data.status === 'preparing' || (result.data.status === 'ready' && (!!result.data.refreshing || result.data.report.breakdown?.status === 'preparing'));
+      return result.data.status === 'preparing' || (result.data.status === 'ready' && (!!result.data.refreshing || result.data.report.breakdown?.status === 'preparing' || movesPending(result.data.moves)));
     }
     setData({ status: 'failed' }); setLoadedQuery(ownerQuery);
     setError(!result.ok && result.error instanceof AuthRequiredError ? 'Googleでログインしてから再取得してください。' : '変更のあった求人を読み込めませんでした。時間を置いて再読み込みしてください。');
