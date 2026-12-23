@@ -1380,21 +1380,37 @@ fn field_checks(
             add(
                 false,
                 format!(
-                    "応募を性別で限る書き方に読めます。直すか確かめてください：「{}」",
+                    "応募を性別で限る書き方に読めます。性別で応募を絞ると、法令や媒体の基準で載せられないことがあります。直すか確かめてください：「{}」",
                     line.trim().chars().take(60).collect::<String>()
                 ),
             );
         }
         // 辞書に無い、年齢や家族の状況・国籍などで応募できる人を絞る書き方。
+        let mut age = false;
         for (what, line) in narrowing_lines(value) {
-            add(
-                false,
-                format!("{what}に見えます。直すか確かめてください：「{line}」"),
-            );
+            age |= what == CALLS_AGE;
+            add(false, format!("{what}直すか確かめてください：「{line}」"));
         }
         // 「使えない表現」の言葉は変えない。転載作業の部品（recruit-media-pipeline の
         // scripts/tensai_post/check.py の NG_CHECK）が、この言葉のある要確認を見て登録を止めている。
-        for v in ng.detect(&without_allowed(value)) {
+        let banned = ng.detect(&without_allowed(value));
+        // 国籍で絞る書き方は、辞書の「国籍」と同じく止める。
+        if !banned.iter().any(|v| v.major == "国籍") {
+            if let Some(m) = nationality_limit(value) {
+                add(true, format!("求人に使えない表現：{m}"));
+            }
+        }
+        for v in banned {
+            // 「シニア歓迎」は、年齢を挙げて呼びかけるほかの文と同じく、聞くだけにする。「シニア限定」は止める。
+            if v.major == "シニア" && v.minor != "限定" {
+                if !std::mem::replace(&mut age, true) {
+                    add(
+                        false,
+                        format!("{CALLS_AGE}直すか確かめてください：「{}」", v.matched),
+                    );
+                }
+                continue;
+            }
             add(true, format!("求人に使えない表現：{}", v.matched));
         }
         if !untouched {
@@ -1416,7 +1432,43 @@ fn field_checks(
     }
     out
 }
-/// 応募できる人を、年齢や家族の状況・国籍などで絞ると読める行（種類ごとに 1 行目だけ）。
+const CALLS_AGE: &str = "年齢を挙げて応募を呼びかける書き方に見えます。年齢で応募を絞ると、法令や媒体の基準で載せられないことがあります。";
+const LIMITS_WHO: &str = "応募できる人を絞る書き方に見えます。家族の状況や立場などで応募を絞ると、媒体の基準で載せられないことがあります。";
+/// 「日本人の方のみ」「外国人不可」のように、応募を国籍で絞る書き方。
+fn nationality_limit(value: &str) -> Option<String> {
+    static NATION: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?:日本人|外国人|外国の方)[^。、,!！?？・／/｜|\n]{0,12}?(?:限定|のみ|に限|だけ|不可|お断り|NG|応募(?:は)?でき(?:ません|ない))",
+            r"|日本人(?:の方|スタッフ)?を?(?:募集|希望|求む)"
+        ))
+        .expect("regex")
+    });
+    let text: String = value.nfkc().collect();
+    NATION.find(&text).map(|m| m.as_str().to_owned())
+}
+/// 手当・寮の対象の話か（「住宅手当（独身者のみ）」「寮は単身者のみ」）。応募の条件ではない。
+/// 同じ行に手当の言葉があるだけ（「主婦（夫）限定／交通費支給」）では当たらない。
+fn about_benefit(line: &str, at: usize) -> bool {
+    static BENEFIT: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"手当|寮|社宅|住宅|家賃|補助|支給").expect("regex"));
+    let (mut from, mut depth) = (0, 0i32);
+    for (i, c) in line[..at].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = (depth - 1).max(0),
+            '/' | '、' | '。' | ' ' | '・' | '!' | '|' | '】' | '」' if depth == 0 => {
+                from = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let before = &line[from..at];
+    let rest = line[at..].split(')').next().unwrap_or("");
+    BENEFIT.is_match(before)
+        && (depth > 0 || before.ends_with(['は', ':', 'の', '※']))
+        && !["応募", "募集"].iter().any(|w| rest.contains(w))
+}
+/// 応募できる人を、年齢や家族の状況などで絞ると読める行（種類ごとに 1 行目だけ）。
 /// 載せてよいかは媒体の基準によるので、止めずに人に聞く。「主婦（夫）歓迎」「20代が活躍中」は当たらない。
 fn narrowing_lines(value: &str) -> Vec<(&'static str, String)> {
     static AGE: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -1428,7 +1480,7 @@ fn narrowing_lines(value: &str) -> Vec<(&'static str, String)> {
     });
     static WHO: LazyLock<regex::Regex> = LazyLock::new(|| {
         const WHO: &str = concat!(
-            r"(?:主婦|主夫|ママ|パパ|学生|フリーター|日本人|日本国籍|外国人|外国籍|独身|未婚|既婚|単身|子育て中",
+            r"(?:主婦|主夫|ママ|パパ|シングルマザー|シングルファザー|母子家庭|父子家庭|学生|フリーター|独身|未婚|既婚|単身|子育て中",
             r"|お?子(?:さん|様|さま)?の?(?:いる|いない)|扶養内)"
         );
         regex::Regex::new(&format!(
@@ -1441,9 +1493,6 @@ fn narrowing_lines(value: &str) -> Vec<(&'static str, String)> {
         ))
         .expect("regex")
     });
-    // 手当・寮の対象の話は、応募の条件ではない。
-    static BENEFIT: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"手当|寮|社宅|住宅|家賃|補助|支給").expect("regex"));
     // 「20代が活躍中」「30代を迎える人」「若手社員の育成」は、応募できる人の話ではない。
     static NOT_LIMIT: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"活躍(?:中|して)|在籍|応援|幅広|代を迎える|社員の|代の所長")
@@ -1452,14 +1501,17 @@ fn narrowing_lines(value: &str) -> Vec<(&'static str, String)> {
     let first = |pattern: &regex::Regex, benefit: bool| {
         value.lines().find_map(|l| {
             let text: String = l.nfkc().collect();
-            let hit = NOT_LIMIT.split(&text).any(|part| pattern.is_match(part))
-                && !(benefit && BENEFIT.is_match(&text) && !text.contains("対象外の"));
+            let hit = NOT_LIMIT.split(&text).any(|part| {
+                pattern
+                    .find_iter(part)
+                    .any(|m| !(benefit && about_benefit(part, m.start())))
+            });
             hit.then(|| l.trim().chars().take(60).collect::<String>())
         })
     };
     [
-        ("年齢を挙げて応募を呼びかける書き方", first(&AGE, false)),
-        ("応募できる人を絞る書き方", first(&WHO, true)),
+        (CALLS_AGE, first(&AGE, false)),
+        (LIMITS_WHO, first(&WHO, true)),
     ]
     .into_iter()
     .filter_map(|(what, line)| Some((what, line?)))
@@ -1551,9 +1603,10 @@ fn without_allowed(value: &str) -> String {
         ))
         .expect("regex")
     });
-    static ADULT: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?:満)?(?:18|１８)[歳才](?:以上|未満)").expect("regex")
-    });
+    static ADULT: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?:満)?(?:18|１８)[歳才]以上").expect("regex"));
+    static MINOR: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?:満)?(?:18|１８)[歳才]未満").expect("regex"));
     static LAW: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"深夜|労働基準法|労基法|警備業法|法令|例外事由").expect("regex")
     });
@@ -1573,9 +1626,7 @@ fn without_allowed(value: &str) -> String {
         regex::Regex::new(&format!(
             concat!(
                 r"{word}(?:後|年齢|制度|制|延長|雇用|の|は|が|あり|有り|有|[一?？]律|規定|[：:（( 　]){{0,6}}(?:最[長大]|上限)?{age}(?:まで|迄)?",
-                r"|{age}(?:まで|迄|以降)?(?:の|は|で|に)?(?:{word}|延長)",
-                // 「再雇用あり（定年62歳／68歳まで）」のかっこの中は、どちらも再雇用の話。
-                r"|再雇用[^（(／/\n]{{0,8}}[（(]定年{age}[／/、,]{age}(?:まで|迄)[）)]"
+                r"|{age}(?:まで|迄|以降)?(?:の|は|で|に)?(?:{word}|延長)"
             ),
             word = WORD,
             age = AGE
@@ -1592,6 +1643,13 @@ fn without_allowed(value: &str) -> String {
     static RETIRE_AGE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"定年[^0-9０-９\n]{0,6}([0-9０-９]{2})[歳才]|([0-9０-９]{2})[歳才]定年")
             .expect("regex")
+    });
+    // 「再雇用あり（定年62歳／68歳まで）」。後ろの年齢が定年より上なら、再雇用の上限。
+    static REHIRE_PAIR: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"再雇用[^（(／/\n]{0,8}[（(]定年([0-9０-９]{2})[歳才][／/、,]([0-9０-９]{2})[歳才](?:まで|迄)[）)]",
+        )
+        .expect("regex")
     });
     static RENEW: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
@@ -1643,6 +1701,14 @@ fn without_allowed(value: &str) -> String {
             if LAW.is_match(&line) || LAW.is_match(next) {
                 line = ADULT.replace_all(&line, "＿＿").into_owned();
             }
+            // 「18歳未満」は、次の行が「深夜手当」などのこともあるので、次の行は法令の名前だけを見る。
+            if LAW.is_match(&line)
+                || ["基準法", "労基法", "警備業法", "法令", "例外事由"]
+                    .iter()
+                    .any(|w| next.contains(w))
+            {
+                line = MINOR.replace_all(&line, "＿＿").into_owned();
+            }
             if FAMILY.is_match(&line) && !PERSON.is_match(&line) {
                 // 「子供1名につき1,000円（※18歳以下）」。22 歳までの「以下」は、養う子の年齢。
                 if KIN.is_match(&line) {
@@ -1691,6 +1757,15 @@ fn without_allowed(value: &str) -> String {
                     .into_owned();
             }
             if !PERSON.is_match(&line) {
+                line = REHIRE_PAIR
+                    .replace_all(&line, |c: &regex::Captures| {
+                        if number(&c[2]) >= number(&c[1]) {
+                            "＿＿".to_owned()
+                        } else {
+                            c[0].to_owned()
+                        }
+                    })
+                    .into_owned();
                 line = RETIRE.replace_all(&line, "＿＿").into_owned();
                 line = REHIRE.replace_all(&line, "${1}＿＿").into_owned();
             }

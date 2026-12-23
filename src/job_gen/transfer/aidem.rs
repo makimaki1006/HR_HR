@@ -1,6 +1,7 @@
 //! アイデム（jobギア求人管理）。列は「媒体別求人CSVダウンロード」の 148 列（2026-11-20 の書き出し）。
 //! アップロードが同じ形かは公開資料で確かめられていない。コード表も公開されていないので空欄にする。
 use super::{join, number, Field, File, Kind::*, Made, Medium, Must, Need, Row, Source, Where};
+use unicode_normalization::UnicodeNormalization;
 
 const COLUMNS: &str = include_str!("aidem_columns.tsv");
 /// 書き出しで、勤務地の住所と合っていた番号（番号・都道府県・市区町村）。全国の市区町村コードと同じ 5 桁。
@@ -120,16 +121,35 @@ fn yen(column: &'static str) -> impl Fn(&Source) -> Made {
 fn copy(column: &'static str) -> impl Fn(&Source) -> Made {
     move |s| Made::or_blank(s.get(column), "元の求人に書かれていません。")
 }
-/// 勤務地の番号の候補。書き出しで使われていた市区町村だけを入れ、人が確かめる。
+/// 勤務地の番号の候補。案に載せる勤務地の住所から、書き出しで使われていた市区町村だけを引き、人が確かめる。
+/// 住所と、求人票の都道府県・市区町村の欄が違うときは、どちらが正しいか分からないので決めない。
 fn place_code(s: &Source) -> Made {
-    // 「見本市見本町」のように、町名まで続けて書いた勤務地もある。
+    let plain = |t: &str| -> String { t.nfkc().filter(|c| !c.is_whitespace()).collect() };
+    let field = plain(&format!("{}{}", s.prefecture, s.city));
+    let mut address = plain(&s.place());
+    if !address.starts_with(&plain(&s.prefecture)) {
+        address = format!("{}{address}", plain(&s.prefecture));
+    }
+    // 欄に町名まで書いた求人も、住所が市区町村までの求人もある。
+    if !address.starts_with(&field) && !field.starts_with(&address) {
+        return Made::blank(format!(
+            "住所と市区町村の欄が違います。住所は「{}」、市区町村の欄は「{}{}」です。正しい勤務地を確かめて、番号を入れてください。",
+            s.place().trim(),
+            s.prefecture,
+            s.city
+        ));
+    }
     let found = CITIES
         .lines()
         .filter_map(|l| {
             let mut c = l.split('\t');
             Some((c.next()?, c.next()?, c.next()?))
         })
-        .filter(|(_, pref, city)| *pref == s.prefecture && s.city.trim().starts_with(city))
+        .filter(|(_, pref, city)| {
+            address
+                .strip_prefix(pref)
+                .is_some_and(|rest| rest.starts_with(city))
+        })
         .max_by_key(|(_, _, city)| city.len());
     match found {
         Some((code, pref, city)) => Made::check(

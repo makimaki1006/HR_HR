@@ -1784,17 +1784,16 @@ fn a_hidden_or_annotated_company_name_is_asked() {
 /// 年齢や家族の状況・国籍などで応募できる人を絞る書き方は、止めずに人に聞く。
 #[test]
 fn ways_to_narrow_applicants_are_asked() {
-    let asked = |text: &str| {
-        let mut s = source();
-        s.row.insert("仕事内容".into(), text.into());
-        media().iter().any(|(id, _)| {
-            made(id, &s)
-                .1
-                .values()
-                .flat_map(|f| &f.checks)
-                .any(|c| c.contains("書き方に見えます"))
-        })
-    };
+    let asked =
+        |text: &str| {
+            let mut s = source();
+            s.row.insert("仕事内容".into(), text.into());
+            media().iter().any(|(id, _)| {
+                made(id, &s).1.values().flat_map(|f| &f.checks).any(|c| {
+                    c.contains("書き方に見えます") && c.contains("載せられないことがあります")
+                })
+            })
+        };
     for text in [
         "20代・30代から収入アップを目指したい方も歓迎",
         "20代・30代から倉庫の仕事で新しいキャリアを始めていきたいという方も歓迎します",
@@ -1803,8 +1802,12 @@ fn ways_to_narrow_applicants_are_asked() {
         "50代・60代からでも、倉庫で活躍したい方を歓迎します",
         "主婦（夫）限定のお仕事です",
         "学生のみ応募できます",
-        "日本人の方のみ",
-        "外国籍の方は不可",
+        "主婦（夫）限定／交通費支給あり",
+        "主婦（夫）限定・寮完備",
+        "住宅手当あり、学生のみ",
+        "母子家庭の方のみ",
+        "シニア歓迎",
+        "シニアの方まで倉庫では幅広く歓迎",
         "休まない女性を希望",
         "子供手当対象外の独身者を希望",
     ] {
@@ -1815,13 +1818,13 @@ fn ways_to_narrow_applicants_are_asked() {
         "30代を迎えるタイミングで正社員として採用された先輩もいます",
         "若手社員の育成を任せ、班長を育てる仕事です",
         "主婦（夫）歓迎",
-        "シニアの方まで倉庫では幅広く歓迎",
         "中高年スタッフや、子育て中の人が多数活躍中",
         "男女問わず歓迎",
         "女性スタッフ活躍中",
         "扶養内OK・午前だけの勤務も可",
         "住宅手当（月5,000円、独身・一人暮らしのみ）",
         "社宅あり（単身者のみ）",
+        "寮は独身者のみ",
     ] {
         assert!(!asked(text), "{text}");
     }
@@ -1850,6 +1853,7 @@ fn lawful_ages_in_other_forms_are_not_banned() {
         "62歳定年制、契約の更新は50歳まで",
         "住宅手当あり（入社時の応募は30歳まで）",
         "再雇用制度あり（65歳まで）／35歳まで募集",
+        "再雇用制度あり（定年62歳／40歳まで）",
     ] {
         assert!(banned(text), "{text}");
     }
@@ -1935,8 +1939,61 @@ fn the_aidem_place_number_is_a_candidate() {
     assert!(!fields["勤務地コード"].stops.is_empty());
     s.prefecture = "東京都".into();
     s.city = "新宿区".into();
+    s.address = "東京都新宿区見本町1-2-3".into();
     let (values, fields) = made("aidem", &s);
     assert_eq!(values["勤務地コード"], "13104");
     assert!(fields["勤務地コード"].stops.is_empty());
     assert!(fields["勤務地コード"].checks[0].contains("東京都新宿区"));
+    // 住所と市区町村の欄が違えば、候補を入れずに両方を見せる。
+    s.address = "東京都渋谷区見本町1-2-3".into();
+    let (values, fields) = made("aidem", &s);
+    assert_eq!(values["勤務地コード"], "");
+    let text = fields["勤務地コード"].stops.join("|") + &fields["勤務地コード"].checks.join("|");
+    assert!(text.contains("住所と市区町村の欄が違います"), "{text}");
+    assert!(text.contains("東京都渋谷区見本町1-2-3") && text.contains("東京都新宿区"));
+    assert!(!fields["勤務地コード"].stops.is_empty());
+    // 町名まで書いた欄、都道府県の無い住所は、同じ勤務地とみなす。
+    s.city = "新宿区見本町".into();
+    s.address = "新宿区 見本町1-2-3".into();
+    assert_eq!(made("aidem", &s).0["勤務地コード"], "13104");
+}
+/// 国籍で絞る書き方はどれも止め、「シニア歓迎」は聞くだけ、「シニア限定」は止める。
+#[test]
+fn nationality_stops_and_senior_welcome_is_only_asked() {
+    let stopped = |text: &str| {
+        let mut s = source();
+        s.row.insert("自由項目2の内容".into(), text.into());
+        made("aidem", &s).1["VAL06"]
+            .stops
+            .iter()
+            .filter(|c| c.starts_with("求人に使えない表現"))
+            .count()
+    };
+    for text in [
+        "日本人の方のみ",
+        "日本人限定／住宅手当あり",
+        "外国人不可",
+        "外国籍の方は応募できません",
+        "日本国籍の方に限ります",
+        "日本人スタッフを募集",
+        "シニア限定",
+    ] {
+        assert_eq!(stopped(text), 1, "{text}");
+    }
+    for text in ["シニア歓迎", "外国人に日本語を教える仕事です"] {
+        assert_eq!(stopped(text), 0, "{text}");
+    }
+}
+/// 「18歳未満」は、次の行が「深夜手当」というだけでは見逃さない。
+#[test]
+fn a_minor_age_without_a_reason_is_stopped() {
+    let mut s = source();
+    s.row.insert(
+        "自由項目2の内容".into(),
+        "18歳未満の方はご遠慮ください\n深夜手当あり".into(),
+    );
+    assert!(made("aidem", &s).1["VAL06"]
+        .stops
+        .iter()
+        .any(|c| c.contains("18歳未満")));
 }
