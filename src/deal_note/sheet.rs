@@ -100,6 +100,8 @@ pub const RESCUE_HEADERS: &[&str] = &[
     "until",
     "finished_at",
     "result",
+    "ai_tries",
+    "last_ai_at",
 ];
 
 pub fn defs() -> Vec<(&'static str, Vec<&'static str>)> {

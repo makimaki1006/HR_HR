@@ -40,6 +40,10 @@ const NOTE_CHECK_WAIT: &str = "note_check_wait";
 const NOTE_WRITE_PENDING: &str = "note_write_pending";
 const NOTE_WRITE_REVIEW: &str = "note_write_review";
 const NOTE_RECHECK_SECS: i64 = 60;
+/// AI (MiniMax) の枠の上限で読み取りを見送った。失敗の回数に数えない
+const AI_WAIT: &str = "ai_wait";
+/// 枠の上限に当たったあと、1 回目も拾い直しも AI を呼ばない時間。過ぎたら呼んで確かめ、まだ上限ならまた休む
+const AI_REST: Duration = Duration::from_secs(30 * 60);
 
 // ─── 状態の値 ─────────────────────────────
 
@@ -64,6 +68,22 @@ struct DoneRec {
     dealname: String,
     /// 録画の日 (YYYY-MM-DD)
     day: String,
+}
+
+/// 429 の応答 (HTTP が 200 で本文だけが上限のものも)。Some(true) は契約の枠を使い切った、Some(false) は短い間の呼びすぎ
+fn ai_limited(code: u16, text: &str) -> Option<bool> {
+    let base = serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|v| v.pointer("/base_resp/status_code").and_then(Value::as_i64));
+    if code != 429 && !matches!(base, Some(1002 | 2056)) {
+        return None;
+    }
+    Some(base == Some(2056) || text.contains("(2056)") || text.contains("usage limit"))
+}
+
+/// 枠の上限だけで失敗した、前の版の `hrhr_dryrun` の行か (失敗の回数に数えない)
+fn dry_limited(note: &str) -> bool {
+    note.ends_with("HTTP 429")
 }
 
 /// 済みか (`doneIsTerminalGas_`)
@@ -164,6 +184,10 @@ struct Ctx {
     dry_zmap: Mutex<HashMap<String, Vec<Cand>>>,
     /// 読むだけ: AI の読み取りに失敗した回数 (本番と同じ回数で打ち切り、拾い直しに回す)
     dry_fails: Mutex<HashMap<String, i64>>,
+    /// AI の枠の上限で休む終わり。1 回目と拾い直しで共有する
+    ai_rest: Mutex<Option<Instant>>,
+    /// 枠が戻るのを待っている録画 (1 回目)。休む間は Zoom から取り直さない
+    ai_waiting: Mutex<HashSet<String>>,
     /// いま処理している録画 → (取引ID, 録画の日)。1 回目と拾い直しが同じ録画を同時に触らない
     inflight: Mutex<HashMap<String, (String, String)>>,
     /// 1 回目の処理中か。拾い直しはこの間は次の録画を始めない
@@ -260,7 +284,24 @@ impl Ctx {
 
     // ─── MiniMax (`callM3_`) ─────────────────────────────
 
-    /// (出力, 最後の失敗の理由)
+    /// AI の枠の上限で休んでいるか
+    async fn ai_resting(&self) -> bool {
+        self.ai_rest
+            .lock()
+            .await
+            .is_some_and(|t| Instant::now() < t)
+    }
+
+    async fn rest_ai(&self) {
+        *self.ai_rest.lock().await = Some(Instant::now() + AI_REST);
+        self.log(format!(
+            "M3 枠の上限 (429)。AI の読み取りを {}分休む",
+            AI_REST.as_secs() / 60
+        ))
+        .await;
+    }
+
+    /// (出力, 最後の失敗の理由)。枠の上限なら理由は `AI_WAIT`
     async fn call_m3(
         &self,
         stage: Stage,
@@ -273,6 +314,9 @@ impl Ctx {
         let mut lang_obj: Option<Value> = None;
         let url = format!("{}/chat/completions", self.cfg.minimax_base_url);
         for attempt in 0..M3_MAX_RETRIES {
+            if self.ai_resting().await {
+                return (None, AI_WAIT.into());
+            }
             let resp = self
                 .http
                 .post(&url)
@@ -292,7 +336,7 @@ impl Ctx {
                 }
             };
             let code = r.status().as_u16();
-            if matches!(code, 429 | 500 | 502 | 503 | 504) {
+            if matches!(code, 500 | 502 | 503 | 504) {
                 last_err = format!("HTTP {code}");
                 tokio::time::sleep(Duration::from_millis(
                     (3000 * (attempt as u64 + 1)).min(20000),
@@ -307,6 +351,16 @@ impl Ctx {
                     continue;
                 }
             };
+            if let Some(used_up) = ai_limited(code, &text) {
+                // 短い間の呼びすぎなら少し待って続ける。最後まで続けば枠の上限と同じに扱う
+                if used_up || attempt + 1 == M3_MAX_RETRIES {
+                    self.rest_ai().await;
+                    return (None, AI_WAIT.into());
+                }
+                last_err = "HTTP 429".into();
+                tokio::time::sleep(Duration::from_millis(3000 * (attempt as u64 + 1))).await;
+                continue;
+            }
             if code != 200 {
                 self.log(format!(
                     "M3 HTTP {code} {}",
@@ -401,6 +455,29 @@ impl Ctx {
             return false;
         }
         true
+    }
+
+    /// AI の枠の上限で見送る。行列の状態と回数は変えず、理由だけ書く (枠が戻ったら続きから)
+    async fn wait_for_ai(&self, item: &QItem, dry: DryRow) -> Outcome {
+        let why = "MiniMax の枠の上限 (429)。枠が戻ってから続ける";
+        if !item.rescue {
+            self.ai_waiting.lock().await.insert(item.uuid.clone());
+            if self.live() {
+                let _ = self
+                    .sheet
+                    .update(vec![(
+                        a1(sheet::REC_QUEUE, &format!("I{}", item.row)),
+                        vec![vec![json!(why)]],
+                    )])
+                    .await;
+            }
+        }
+        Outcome {
+            note: why.into(),
+            status: Some(AI_WAIT.into()),
+            dry: Some(dry),
+            ..Default::default()
+        }
     }
 
     async fn give_up(&self, item: &QItem, err: &str) {
@@ -1265,6 +1342,9 @@ impl Ctx {
             let (out, err) = self
                 .call_m3(Stage::One, note::stage1_body(&meta, &vtt), None)
                 .await;
+            if err == AI_WAIT {
+                return Some(self.wait_for_ai(&item, dry).await);
+            }
             let Some(out) = out else {
                 // GAS は stage1_failed (+1) の後に extract_failed (+1) で上書きしていた。ここは stage1_failed だけにする
                 self.mark_queue(&item, "stage1_failed", "読み解きに失敗")
@@ -1301,15 +1381,20 @@ impl Ctx {
                     ));
                 }
                 let _ = self.sheet.update(cells).await;
+            } else if let Some(q) = self.dry_queue.lock().await.get_mut(uuid) {
+                q.stage1 = out.to_string();
             }
             s1 = Some(out);
         }
         let s1 = s1.unwrap_or(Value::Null);
 
         // 後段
-        let (out, _err) = self
+        let (out, err) = self
             .call_m3(Stage::Two, note::stage2_body(&meta, &vtt, &s1), Some(&vtt))
             .await;
+        if err == AI_WAIT {
+            return Some(self.wait_for_ai(&item, dry).await);
+        }
         dry.model = M3_MODEL.into();
         let Some(mut out) = out.filter(Value::is_object) else {
             self.append_done(
@@ -1853,6 +1938,14 @@ impl Ctx {
         // 拾い直しがいま触っている録画は次の周回に回す
         let mut items = items;
         {
+            let mut waiting = self.ai_waiting.lock().await;
+            if self.ai_resting().await {
+                items.retain(|i| !waiting.contains(&i.uuid) || reservations.contains_key(&i.uuid));
+            } else {
+                waiting.clear();
+            }
+        }
+        {
             let mut inflight = self.inflight.lock().await;
             items.retain(|i| !inflight.contains_key(&i.uuid));
             inflight.extend(items.iter().map(|i| (i.uuid.clone(), Default::default())));
@@ -1986,7 +2079,7 @@ impl Ctx {
                                 .await
                                 .insert(uuid.clone(), out.note.clone());
                         }
-                    } else {
+                    } else if out.status.as_deref() != Some(AI_WAIT) {
                         self.write_dry(&item, &out).await;
                     }
                 }
@@ -2254,6 +2347,8 @@ pub fn spawn_worker(state: Arc<AppState>) {
         dry_done: Mutex::new(HashSet::new()),
         dry_zmap: Mutex::new(HashMap::new()),
         dry_fails: Mutex::new(HashMap::new()),
+        ai_rest: Mutex::new(None),
+        ai_waiting: Mutex::new(HashSet::new()),
         inflight: Mutex::new(HashMap::new()),
         busy: AtomicBool::new(false),
         cfg,
@@ -2283,7 +2378,7 @@ async fn run(ctx: Arc<Ctx>) {
     }
     // 読むだけ: 前に出した録画は飛ばす
     if !ctx.live() {
-        if let Ok(rows) = ctx.sheet.read(sheet::DRYRUN, 7).await {
+        if let Ok(rows) = ctx.sheet.read(sheet::DRYRUN, 17).await {
             let mut d = ctx.dry_done.lock().await;
             let mut fails = ctx.dry_fails.lock().await;
             for r in rows {
@@ -2291,6 +2386,9 @@ async fn run(ctx: Arc<Ctx>) {
                     continue;
                 }
                 if matches!(r[6].as_str(), "stage1_failed" | "extract_failed") {
+                    if dry_limited(&r[16]) {
+                        continue;
+                    }
                     let n = fails.entry(r[1].clone()).or_insert(0);
                     *n += 1;
                     if *n < DONE_MAX_ATTEMPTS {

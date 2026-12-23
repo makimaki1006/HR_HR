@@ -38,6 +38,10 @@ struct World {
     /// (取引ID, 本文)
     notes: Vec<(String, String)>,
     ai_ok: bool,
+    /// MiniMax の枠を使い切っている (429)
+    ai_used_up: bool,
+    /// あと何回読めたら枠を使い切るか
+    ai_left: Option<usize>,
     ai_calls: usize,
     /// メモを作ったあと応答を返さない (送信中に落ちた形を作る)
     hang_after_create: bool,
@@ -231,6 +235,19 @@ async fn serve(State(w): State<Shared>, method: Method, uri: Uri, body: Bytes) -
         }
         if path == "/chat/completions" {
             w.ai_calls += 1;
+            if w.ai_used_up || w.ai_left == Some(0) {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(
+                        json!({"type": "error", "error": {"type": "rate_limit_error",
+                        "message": "Token Plan usage limit reached (2056)"}}),
+                    ),
+                )
+                    .into_response();
+            }
+            if let Some(n) = w.ai_left.as_mut() {
+                *n -= 1;
+            }
             let out: serde_json::Map<String, Value> = [Stage::One, Stage::Two]
                 .iter()
                 .flat_map(|s| s.keys())
@@ -433,6 +450,8 @@ impl Bed {
             dry_done: Default::default(),
             dry_zmap: Default::default(),
             dry_fails: Default::default(),
+            ai_rest: Default::default(),
+            ai_waiting: Default::default(),
             inflight: Default::default(),
             busy: Default::default(),
         })
@@ -553,7 +572,7 @@ async fn アプリが止まっていて期限を過ぎても一回は拾い直�
 }
 
 #[tokio::test]
-async fn aiの失敗は三回で一回目を打ち切り後は一時間おきに続ける() {
+async fn aiの失敗は一回目も拾い直しも三回まで() {
     let bed = Bed::new(Mode::Live).await;
     bed.transcript(UUID);
     bed.w.lock().unwrap().ai_ok = false;
@@ -580,9 +599,21 @@ async fn aiの失敗は三回で一回目を打ち切り後は一時間おきに
     );
     assert!(bed.row(sheet::RESCUE)[8].starts_with("AI の読み取りに失敗"));
 
-    // 失敗し続ければ 24 時間で終える
-    assert_eq!(bed.rescue(25 * 60).await, 1);
-    assert!(bed.row(sheet::RESCUE)[11].contains("2回拾い直しても拾えなかった: AI の読み取りに失敗"));
+    assert_eq!(bed.ai_calls(), 20);
+
+    // 前の失敗から 4 時間、その次は 12 時間空ける
+    let mut at = Vec::new();
+    for m in (76..48 * 60).step_by(10) {
+        if bed.rescue(m).await == 1 {
+            at.push(m);
+        }
+    }
+    assert_eq!(at, [306, 1026]);
+    assert_eq!(bed.ai_calls(), 30, "拾い直しは 5 回 × 3");
+    let r = bed.row(sheet::RESCUE);
+    assert_eq!((r[5].as_str(), r[12].as_str()), ("3", "3"));
+    assert!(r[11].starts_with("AI の読み取りを 3回拾い直しても拾えなかった: AI の読み取りに失敗"));
+    assert_eq!(bed.row(sheet::REC_QUEUE)[8], r[11]);
     assert!(bed.notes().is_empty());
 
     // 途中で読めるようになれば、メモになる
@@ -880,4 +911,196 @@ async fn 読むだけのときも同じ決まりで拾い直しhubspotには書�
         .put("'hrhr_dryrun'!A4", &[dry("stage1_failed")]);
     bed.rescue(1).await;
     assert_eq!(bed.row(sheet::RESCUE)[3], "stage1_failed");
+}
+
+#[tokio::test]
+async fn 枠の上限は一回目の失敗に数えず戻れば続きからメモになる() {
+    let bed = Bed::new(Mode::Live).await;
+    bed.transcript(UUID);
+    bed.w.lock().unwrap().ai_used_up = true;
+    // 起動し直すたびに 1 回だけ確かめる。何度当たっても打ち切らない
+    for i in 0..6 {
+        bed.first_pass(i).await;
+    }
+    assert_eq!(bed.ai_calls(), 6);
+    let q = bed.row(sheet::REC_QUEUE);
+    assert_eq!((q[5].as_str(), q[6].as_str()), ("", "0"));
+    assert!(q[8].starts_with("MiniMax の枠の上限"));
+    assert!(bed.w.lock().unwrap().rows(sheet::DONE).is_empty());
+    bed.rescue(7).await;
+    assert!(bed.w.lock().unwrap().rows(sheet::RESCUE).is_empty());
+
+    // 休む間は 1 回も呼ばず、待っている録画の処理もしない
+    let ctx = bed.ctx();
+    let roster = Roster::default();
+    assert_eq!(ctx.process_once(bed.after(8), &roster).await, Ok(1));
+    assert_eq!(ctx.process_once(bed.after(9), &roster).await, Ok(0));
+    assert_eq!(bed.ai_calls(), 7);
+    // 休みが明けて枠が戻っていれば続ける。前段で当たれば前段から、後段で当たれば後段から
+    {
+        let mut w = bed.w.lock().unwrap();
+        w.ai_used_up = false;
+        w.ai_left = Some(1);
+    }
+    *ctx.ai_rest.lock().await = None;
+    assert_eq!(ctx.process_once(bed.after(40), &roster).await, Ok(1));
+    assert_eq!(bed.row(sheet::REC_QUEUE)[5], "s1_done");
+    assert_eq!(bed.ai_calls(), 9);
+    bed.w.lock().unwrap().ai_left = None;
+    bed.first_pass(70).await;
+    assert_eq!(bed.ai_calls(), 10, "前段は読み直さない");
+    assert_eq!(bed.notes(), [DEAL]);
+}
+
+#[tokio::test]
+async fn 読むだけでも枠の上限は失敗に数えない() {
+    let bed = Bed::new(Mode::DryRun).await;
+    bed.transcript(UUID);
+    bed.w.lock().unwrap().ai_used_up = true;
+    let (ctx, roster) = (bed.ctx(), Roster::default());
+    let item = super::QItem {
+        row: 0,
+        uuid: UUID.into(),
+        meeting_id: "900000001".into(),
+        start_jst: format!("{}T15:00", bed.day()),
+        host_email: "a@f-a-c.co.jp".into(),
+        topic: "架空商店様".into(),
+        attempts: 0,
+        status: String::new(),
+        last_error: String::new(),
+        stage1: String::new(),
+        rescue: false,
+    };
+    ctx.dry_queue.lock().await.insert(UUID.into(), item);
+    ctx.dry_zmap.lock().await.insert(
+        "900000001".into(),
+        vec![super::Cand {
+            deal_id: DEAL.into(),
+            dealname: "株式会社架空商店".into(),
+            meeting_date: bed.day(),
+            pipeline: "p1".into(),
+            dealstage: "s1".into(),
+            jikan: "15:00".into(),
+            ..Default::default()
+        }],
+    );
+    for i in 0..5 {
+        *ctx.ai_rest.lock().await = None;
+        assert_eq!(ctx.process_once(bed.after(i), &roster).await, Ok(1));
+    }
+    assert_eq!(bed.ai_calls(), 5);
+    assert!(bed.w.lock().unwrap().rows(sheet::DRYRUN).is_empty());
+    bed.w.lock().unwrap().ai_used_up = false;
+    *ctx.ai_rest.lock().await = None;
+    ctx.process_once(bed.after(6), &roster).await.unwrap();
+    assert_eq!(bed.row(sheet::DRYRUN)[6], "ok(読むだけ)");
+}
+
+#[tokio::test]
+async fn 枠の上限の間は拾い直しのaiをまとめて休み二十四時間を過ぎても戻れば続ける() {
+    let bed = Bed::new(Mode::Live).await;
+    let second = "rec-uuid-000002";
+    bed.add_deal("222", "株式会社見本工業", "15:00");
+    bed.add_recording(second, "900000001", "見本工業様");
+    bed.first_pass(0).await;
+    bed.rescue(0).await;
+    bed.transcript(UUID);
+    bed.transcript(second);
+    bed.w.lock().unwrap().ai_used_up = true;
+    assert_eq!(bed.rescue(61).await, 2);
+    assert_eq!(bed.ai_calls(), 1, "1 本目で当たれば 2 本目は呼ばない");
+    let rows = bed.w.lock().unwrap().rows(sheet::RESCUE);
+    assert!(rows
+        .iter()
+        .all(|r| r[7] == "ai_wait" && r[12] == "0" && r[13].is_empty() && r[10].is_empty()));
+
+    // 休む間は Zoom も見に行かない
+    let ctx = bed.ctx();
+    ctx.rest_ai().await;
+    let at = bed.after(130);
+    assert_eq!(ctx.rescue_round(at, &Roster::default()).await, Ok(0));
+    // 明けて確かめ、まだ上限なら 1 回だけでまた休む。24 時間を過ぎても終えない
+    assert_eq!(bed.rescue(30 * 60).await, 1);
+    assert_eq!(bed.ai_calls(), 2);
+    assert!(bed.row(sheet::RESCUE)[10].is_empty());
+
+    bed.w.lock().unwrap().ai_used_up = false;
+    assert_eq!(bed.rescue(31 * 60).await, 2);
+    let mut notes = bed.notes();
+    notes.sort();
+    assert_eq!(notes, [DEAL, "222"]);
+    assert_eq!(bed.ai_calls(), 6);
+}
+
+#[tokio::test]
+async fn 文字起こしが無い間と保留の間はaiを呼ばず後で読めても失敗は三回まで() {
+    let bed = Bed::new(Mode::Live).await;
+    bed.first_pass(0).await;
+    bed.rescue(0).await;
+    for h in 1..=5 {
+        assert_eq!(bed.rescue(h * 60).await, 1);
+    }
+    assert_eq!(bed.ai_calls(), 0);
+    // 文字起こしができたら、間を空けずに AI へ。そこからは 4 時間・12 時間
+    bed.transcript(UUID);
+    bed.w.lock().unwrap().ai_ok = false;
+    let mut at = Vec::new();
+    for h in 6..=60 {
+        if bed.rescue(h * 60).await == 1 {
+            at.push(h);
+        }
+    }
+    assert_eq!(at, [6, 10, 22]);
+    assert_eq!(bed.ai_calls(), 15);
+
+    let bed = Bed::new(Mode::Live).await;
+    bed.transcript(UUID);
+    {
+        let mut w = bed.w.lock().unwrap();
+        w.recordings.get_mut(UUID).unwrap().1 = "打ち合わせ".into();
+        w.deals.get_mut(DEAL).unwrap()["jikan"] = json!("10:00");
+        w.tabs.get_mut(sheet::MAPPING).unwrap()[1][10] = json!("10:00");
+    }
+    bed.first_pass(0).await;
+    assert_eq!(bed.row(sheet::REC_QUEUE)[5], "hold:中");
+    bed.rescue(0).await;
+    for h in 1..=25 {
+        bed.rescue(h * 60).await;
+    }
+    assert!(!bed.row(sheet::RESCUE)[10].is_empty());
+    assert_eq!(bed.ai_calls(), 0);
+}
+
+#[tokio::test]
+async fn 拾い直しの途中で落ちてもaiの回数は残る() {
+    let bed = Bed::new(Mode::Live).await;
+    bed.transcript(UUID);
+    bed.w.lock().unwrap().hang_after_create = true;
+    bed.w.lock().unwrap().ai_ok = false;
+    for i in 0..3 {
+        bed.first_pass(i).await;
+    }
+    bed.rescue(3).await;
+    bed.w.lock().unwrap().ai_ok = true;
+    let created = bed.w.lock().unwrap().created.clone();
+    let (ctx, roster) = (bed.ctx(), Roster::default());
+    tokio::select! {
+        _ = ctx.rescue_round(bed.after(70), &roster) => panic!("止まるはず"),
+        _ = created.notified() => {}
+    }
+    let r = bed.row(sheet::RESCUE);
+    assert_eq!((r[12].as_str(), r[13].is_empty()), ("1", false));
+}
+
+#[test]
+fn 四二九の見分け() {
+    use super::ai_limited;
+    let used = r#"{"error":{"message":"Token Plan usage limit reached: Upgrade (2056)"}}"#;
+    assert_eq!(ai_limited(429, used), Some(true));
+    assert_eq!(ai_limited(429, "busy"), Some(false));
+    let body = |c: i64| json!({"base_resp": {"status_code": c}}).to_string();
+    assert_eq!(ai_limited(200, &body(2056)), Some(true));
+    assert_eq!(ai_limited(200, &body(1002)), Some(false));
+    assert_eq!(ai_limited(200, &body(0)), None);
+    assert_eq!(ai_limited(500, "x"), None);
 }

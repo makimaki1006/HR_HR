@@ -7,6 +7,8 @@
 //!
 //! - 録画が終わってから 24 時間は 1 時間おき。24 時間を過ぎた最初の回で最後にし、理由を残す
 //!   (アプリが止まっていて遅れても、必ず 1 回は拾い直してから終える)。
+//! - AI の読み取りまで進んで失敗した録画だけは、`AI_WAITS_MIN` の間を空けて 1 録画 3 回まで。
+//!   MiniMax の枠の上限 (429) は回数に数えず、枠が戻るまで待つ (その間は 24 時間を過ぎても終えない)。
 //! - 対象と回数は状態シートのタブ `hrhr_rescue` に置く。対象は行列と done (読むだけのときは `hrhr_dryrun`) から
 //!   毎回見つけるので、1 回目の直後に落ちても漏れない。
 //! - 1 回目とは別の流れで 1 本ずつ動く。1 回目が動いている間は次の録画を始めない。
@@ -27,8 +29,8 @@ use super::super::link::{self, Cand, LinkResult};
 use super::super::sheet::{self, a1};
 use super::super::zoom;
 use super::{
-    hold_relinkable, sheet_str, Ctx, DoneRec, Fetch, Outcome, QItem, Roster, DONE_MAX_ATTEMPTS,
-    NOTE_WRITE_PENDING, NOTE_WRITE_REVIEW,
+    dry_limited, hold_relinkable, sheet_str, Ctx, DoneRec, Fetch, Outcome, QItem, Roster, AI_WAIT,
+    DONE_MAX_ATTEMPTS, NOTE_WRITE_PENDING, NOTE_WRITE_REVIEW,
 };
 
 /// 対象を見つけて、時間の来たものがあるか見る間隔
@@ -41,6 +43,12 @@ const SAME_ROUND_MIN: i64 = 30;
 const WINDOW_HOURS: i64 = 24;
 /// 見つけてからこの時間を過ぎた録画は、新しく対象にしない (切り替えのときに昔の分をまとめて拾わない)
 const REGISTER_HOURS: i64 = 48;
+
+/// 拾い直しで AI の読み取りを試すまでに空ける分 (前の失敗から)。並びの数が 1 録画の上限の回数。
+/// 文字起こし無し・保留から進んだ録画の 1 回目は、AI の失敗のあとではないので待たない
+const AI_WAITS_MIN: [i64; 3] = [60, 240, 720];
+/// AI は読めたが、メモの送信を確かめられなかった
+const NOTE_WAIT: &str = "note_wait";
 
 /// 拾い直しの間も行列に書く状態 (メモの送信に関わるものだけ)
 pub(super) fn settles(status: &str) -> bool {
@@ -118,6 +126,9 @@ struct Row {
     until: String,
     finished_at: String,
     result: String,
+    /// 拾い直しで AI の読み取りを試した回数 (枠の上限で見送ったものは数えない)
+    ai_tries: usize,
+    last_ai_at: String,
 }
 
 fn time(s: &str) -> Option<DateTime<Utc>> {
@@ -151,6 +162,26 @@ impl Row {
             .map_or(i64::MAX, |t| (now - t).num_minutes())
     }
 
+    /// 次に試すと AI を呼ぶことが分かっている録画か
+    fn needs_ai(&self) -> bool {
+        let st = if self.last_status.is_empty() {
+            &self.first_status
+        } else {
+            &self.last_status
+        };
+        ai_failed(st) || st == AI_WAIT || st == NOTE_WAIT
+    }
+
+    /// AI を試す間が空いたか
+    fn ai_due(&self, now: DateTime<Utc>) -> bool {
+        let Some(wait) = AI_WAITS_MIN.get(self.ai_tries) else {
+            return true; // 使い切った行は、AI を呼ばずに終える
+        };
+        time(&self.last_ai_at)
+            .or_else(|| time(&self.registered_at))
+            .is_none_or(|t| (now - t).num_minutes() >= *wait)
+    }
+
     fn over(&self, now: DateTime<Utc>) -> bool {
         time(&self.until)
             .or_else(|| until_of(&self.start_jst, None))
@@ -171,6 +202,8 @@ impl Row {
             json!(self.until),
             json!(self.finished_at),
             json!(self.result),
+            json!(self.ai_tries),
+            json!(self.last_ai_at),
         ]
     }
 }
@@ -241,6 +274,8 @@ impl Ctx {
                 until: r[9].clone(),
                 finished_at: r[10].clone(),
                 result: r[11].clone(),
+                ai_tries: r[12].trim().parse().unwrap_or(0),
+                last_ai_at: r[13].clone(),
             })
             .collect())
     }
@@ -259,7 +294,7 @@ impl Ctx {
     async fn save_row(&self, r: &Row) -> Result<(), String> {
         self.sheet
             .update(vec![(
-                a1(sheet::RESCUE, &format!("A{0}:L{0}", r.row)),
+                a1(sheet::RESCUE, &format!("A{0}:N{0}", r.row)),
                 vec![r.cells()],
             )])
             .await
@@ -319,12 +354,12 @@ impl Ctx {
         }
         let rows = self
             .sheet
-            .read(sheet::DRYRUN, 9)
+            .read(sheet::DRYRUN, 17)
             .await
             .map_err(|e| format!("{} を読めない {e:?}", sheet::DRYRUN))?;
         let mut fails: HashMap<String, i64> = HashMap::new();
         for r in &rows {
-            if r[1].is_empty() {
+            if r[1].is_empty() || (ai_failed(&r[6]) && dry_limited(&r[16])) {
                 continue;
             }
             let st = r[6].as_str();
@@ -451,13 +486,21 @@ impl Ctx {
                 _ => {}
             }
         }
-        if !work.iter().any(|r| r.waited(now) >= EVERY_MIN) {
+        // AI を呼ぶと分かっているものは、枠があって間が空いたものだけ
+        let resting = self.ai_resting().await;
+        work.retain(|r| !r.needs_ai() || (!resting && r.ai_due(now)));
+        if !work
+            .iter()
+            .any(|r| r.needs_ai() || r.waited(now) >= EVERY_MIN)
+        {
             return Ok(0);
         }
         // 時間の来たものがあれば、まだのものも同じ回にまとめる (同じ取引に付く録画どうしを比べるため)
-        work.retain(|r| r.last_try_at.is_empty() || r.waited(now) >= SAME_ROUND_MIN);
+        work.retain(|r| {
+            r.needs_ai() || r.last_try_at.is_empty() || r.waited(now) >= SAME_ROUND_MIN
+        });
         // AI の失敗は時間がかかるので後ろに回す
-        work.sort_by_key(|r| (ai_failed(&r.first_status), r.start_jst.clone()));
+        work.sort_by_key(|r| (r.needs_ai(), r.start_jst.clone()));
 
         // 3. 録画の詳細を取り、取引を決める
         let mut found: Vec<(Row, Seen, Fetch)> = Vec::new();
@@ -521,6 +564,15 @@ impl Ctx {
         let mut decided = decided;
         for ((mut r, s, f), l) in found.into_iter().zip(links) {
             self.wait_first_pass().await;
+            if r.needs_ai() && self.ai_resting().await {
+                continue; // この回の途中で枠の上限に当たった
+            }
+            if r.ai_tries >= AI_WAITS_MIN.len() {
+                // 最後の回の途中で落ちた
+                self.finish_row(&mut r, now, "AI の読み取りを決めた回数まで拾い直した")
+                    .await?;
+                continue;
+            }
             let duration = f.as_ref().ok().map(|f| f.duration);
             let Some(l) = self.rescue_claim(&s, l, &decided).await else {
                 continue; // 1 回目がいま触っている
@@ -531,10 +583,16 @@ impl Ctx {
             if let Some(t) = until_of(&s.item.start_jst, duration.filter(|d| *d > 0)) {
                 r.until = stamp(t);
             }
-            // 途中で落ちても回数が残るように、始める前に書く
+            // 途中で落ちても回数が残るように、始める前に書く。AI まで進まなければ `rescue_one` で戻す
+            let ai_before = (r.ai_tries, std::mem::take(&mut r.last_ai_at));
+            r.ai_tries += 1;
+            r.last_ai_at = stamp(now);
             let saved = self.save_row(&r).await;
             let res = match saved {
-                Ok(()) => self.rescue_one(&mut r, s, f, l, now, &zmap, roster).await,
+                Ok(()) => {
+                    self.rescue_one(&mut r, ai_before, s, f, l, now, &zmap, roster)
+                        .await
+                }
                 Err(e) => Err(e),
             };
             self.inflight.lock().await.remove(&r.uuid);
@@ -591,6 +649,7 @@ impl Ctx {
     async fn rescue_one(
         &self,
         r: &mut Row,
+        ai_before: (usize, String),
         s: Seen,
         f: Fetch,
         link: Option<LinkResult>,
@@ -612,6 +671,7 @@ impl Ctx {
                 link::day_of(&item.start_jst).unwrap_or_default(),
             )
         });
+        let zoom_busy = f.is_err();
         let out = self.process_item(item.clone(), f, link, zmap, roster).await;
         let prev = r.last_status.clone();
         let status = match &out {
@@ -624,6 +684,11 @@ impl Ctx {
         } else {
             has_note(&status)
         };
+        // AI を呼んだのは、読み取りの失敗・読むだけの成功と、結果を返さない送信の段まで進んだもの
+        let sent = status.is_empty() && !zoom_busy;
+        if !(ai_failed(&status) || sent || status == "ok(読むだけ)") {
+            (r.ai_tries, r.last_ai_at) = ai_before;
+        }
         let mut out = out.unwrap_or_default();
         if noted {
             r.last_status = if self.live() { done } else { status.clone() };
@@ -631,9 +696,11 @@ impl Ctx {
                 self.mark_queue(&item, &r.last_status, "").await;
             }
         } else if status.is_empty() {
-            // Zoom が録画を処理中・メモの送信を見送った・送信の結果が分からない
-            r.last_status = "waiting".into();
-            r.last_reason = "Zoom の処理中か、メモの送信を確かめられなかった".into();
+            (r.last_status, r.last_reason) = if sent {
+                (NOTE_WAIT.into(), "メモの送信を確かめられなかった".into())
+            } else {
+                ("waiting".into(), "Zoom が録画を処理中".into())
+            };
         } else {
             r.last_reason = reason_of(&status, &out);
             r.last_status = status.clone();
@@ -658,20 +725,28 @@ impl Ctx {
         }
         // 送信の結果が分からないものは、1 回目の周回の確認を待つ
         let sending = self.live()
-            && r.last_status == "waiting"
+            && r.last_status == NOTE_WAIT
             && self
                 .sheet
                 .note_reservations()
                 .await
                 .map_or(true, |m| m.contains_key(&item.uuid));
-        if !r.over(now) || sending {
+        let used_up = r.ai_tries >= AI_WAITS_MIN.len();
+        if !(r.over(now) || used_up) || sending || r.last_status == AI_WAIT {
             self.save_row(r).await?;
             return Ok(None);
         }
-        let text = format!(
-            "録画の終わりから {WINDOW_HOURS} 時間、{}回拾い直しても拾えなかった: {}",
-            r.tries, r.last_reason
-        );
+        let text = if used_up {
+            format!(
+                "AI の読み取りを {}回拾い直しても拾えなかった: {}",
+                r.ai_tries, r.last_reason
+            )
+        } else {
+            format!(
+                "録画の終わりから {WINDOW_HOURS} 時間、{}回拾い直しても拾えなかった: {}",
+                r.tries, r.last_reason
+            )
+        };
         self.finish_row(r, now, &text).await?;
         if self.live() {
             let _ = self
