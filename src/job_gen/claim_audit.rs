@@ -226,7 +226,7 @@ fn has_condition_word(text: &str) -> bool {
 }
 
 /// 見出しの行か (「■…」「【…】」「≪…≫」など、短い行)。
-fn is_heading(line: &str) -> bool {
+pub(crate) fn is_heading(line: &str) -> bool {
     let line = line.trim();
     line.chars().count() <= 24
         && ["■", "◆", "●", "【", "≪", "＜", "<", "［", "["]
@@ -405,7 +405,8 @@ pub fn keep_soft_claims(audit_result: &mut Value) -> Vec<String> {
     kept
 }
 
-/// 「確かめて残す」文を取材の欄と `kept_claims` に足す (同じ文は重ねない)。
+/// 点検で止まったが本文に残した文を `kept_claims` に足す (同じ文は重ねない)。人が元の求人と並べて
+/// 確かめるのは「確かめる一覧」で行う (12-23 4 回目。元に手がかりの無い文はそこで本文から外す)。
 pub fn record_kept_claims(value: &mut Value, texts: &[String]) {
     let Some(obj) = value.as_object_mut() else {
         return;
@@ -417,19 +418,6 @@ pub fn record_kept_claims(value: &mut Value, texts: &[String]) {
         for text in texts {
             if !list.iter().any(|v| v.as_str() == Some(text.as_str())) {
                 list.push(Value::String(text.clone()));
-            }
-        }
-    }
-    let items = obj
-        .entry("interview_items")
-        .or_insert_with(|| Value::Array(Vec::new()));
-    if let Some(list) = items.as_array_mut() {
-        for text in texts {
-            let line = format!(
-                "確かめて残す: 「{text}」は元の求人と言い方が違います。本文に残しているので、内容が合っているか顧客に確かめてください。"
-            );
-            if !list.iter().any(|v| v.as_str() == Some(line.as_str())) {
-                list.push(Value::String(line));
             }
         }
     }
@@ -669,10 +657,7 @@ mod tests {
         assert_eq!(flagged_claim_texts(&audit).len(), 3);
         let mut result = json!({});
         record_kept_claims(&mut result, &kept);
-        assert!(result["interview_items"][0]
-            .as_str()
-            .unwrap()
-            .starts_with("確かめて残す"));
+        assert_eq!(result["kept_claims"][0], "先輩が丁寧に教えます");
     }
 
     #[test]

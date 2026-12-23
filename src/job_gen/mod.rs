@@ -22,6 +22,7 @@
 //! (HR_HR 統合でプロセス共通レートリミッタを共有)。
 
 pub mod auto;
+pub mod check_list;
 pub mod claim_audit;
 pub mod commute;
 pub mod contract;

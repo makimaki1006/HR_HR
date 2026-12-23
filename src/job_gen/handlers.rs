@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::job_gen::{
-    coverage_gate, fact_extract, hrhacker, inputs, journey, knowledge, ng_words, posting_rules,
-    strategy, types as job_types,
+    check_list, coverage_gate, fact_extract, hrhacker, inputs, journey, knowledge, ng_words,
+    posting_rules, strategy, types as job_types,
 };
 use crate::media_engine::config::{gemini_api_key, gemini_model};
 use crate::media_engine::gemini;
@@ -134,6 +134,14 @@ const JOURNEY_GOOGLE_ADS_REQUEST_LIMIT: usize = 15;
 const JOURNEY_GOOGLE_ADS_RESERVED_REQUESTS: usize = 5;
 
 #[derive(Clone)]
+struct PostingReview {
+    result: Value,
+    terms: Value,
+    withheld_lines: Vec<String>,
+    items: Vec<check_list::CheckItem>,
+}
+
+#[derive(Clone)]
 struct PreparedJourneyCase {
     created_at: Instant,
     case_profile: Value,
@@ -163,6 +171,9 @@ struct PreparedJourneyCase {
     /// 品質ゲート通過済みの下書き (生成順)。顧客レポートは先頭を抜粋表示する。
     note_drafts: Vec<Value>,
     posting_drafts: Vec<Value>,
+    /// 求人票案ごとの「確かめる一覧」(review_id → 一覧と、文を組み立てる材料)。判断がそろうまで
+    /// 求人に載せる文を返さないために持つ (12-23 4 回目)。
+    posting_reviews: HashMap<String, PostingReview>,
     /// 照合済み事実の値 (休日・必須資格等)。Coverage Gateに使う。
     verified_holidays: String,
     verified_required_qualifications: String,
@@ -2153,6 +2164,7 @@ async fn jobgen_journey_diagnose_inner(
                 cohort_value: serde_json::to_value(&cohort).unwrap_or(Value::Null),
                 note_drafts: Vec::new(),
                 posting_drafts: Vec::new(),
+                posting_reviews: HashMap::new(),
                 verified_holidays: verified_fact_value(&facts, "holidays"),
                 verified_required_qualifications: verified_fact_value(
                     &facts,
@@ -3724,11 +3736,43 @@ async fn jobgen_journey_posting_draft_inner(Json(body): Json<Value>) -> Json<Val
         }
         withheld_lines.push(line);
     }
+    // 確かめる一覧 (12-23 4 回目): 元と一字一句同じでない事実の文を、元の求人の該当箇所と並べる。
+    // 元に手がかりが 1 つも無い事実の文は本文から外して取材へ。判断がそろうまでコピーの文は返さない。
+    let terms_json = posting_rules::required_terms_json(&required_terms);
+    let benefits_value = required_terms
+        .iter()
+        .find(|t| t.label == "待遇")
+        .and_then(|t| t.value.clone());
+    let checks = check_list::build(
+        &result,
+        &prepared.facts_value,
+        benefits_value.as_deref(),
+        &withheld_lines,
+        &prepared.client_job_source,
+        workplace_undecided.as_deref(),
+    );
+    check_list::move_removed_to_interview(&mut result, &checks.removed);
+    let review_id = uuid::Uuid::new_v4().to_string();
+    tracing::info!(
+        target: "jobgen_journey",
+        check_items = checks.items.len(),
+        removed = checks.removed.len(),
+        "posting check list built"
+    );
     // A7: 顧客提示用レポートの材料としてゲート通過済みドラフトをケースに保存する
     {
         let mut store = journey_case_store().lock().await;
         if let Some(case) = store.get_mut(&case_id) {
             case.posting_drafts.push(result.clone());
+            case.posting_reviews.insert(
+                review_id.clone(),
+                PostingReview {
+                    result: result.clone(),
+                    terms: terms_json.clone(),
+                    withheld_lines: withheld_lines.clone(),
+                    items: checks.items.clone(),
+                },
+            );
         }
     }
     Json(json!({
@@ -3739,7 +3783,9 @@ async fn jobgen_journey_posting_draft_inner(Json(body): Json<Value>) -> Json<Val
         "result":result,
         "review_required":true,
         "approval":"pending",
-        "required_terms":posting_rules::required_terms_json(&required_terms),
+        "required_terms":terms_json,
+        "review_id":review_id,
+        "check_items":checks.items_json(),
         "criteria_review":criteria_review,
         "confirm_notices":confirm_notices,
         "withheld_lines":withheld_lines,
@@ -3747,6 +3793,49 @@ async fn jobgen_journey_posting_draft_inner(Json(body): Json<Value>) -> Json<Val
         "llm_calls":llm_calls,
         "finish":finish_info
     }))
+}
+
+/// 求人に載せる文を返す (12-23 4 回目)。確かめる一覧の判断 (元と合っている／外す／直す、他社名の確認、
+/// 入社時の勤務先) がすべてそろったときだけ、判断を当てた文を返す。そろっていなければ文を返さない。
+pub async fn jobgen_journey_posting_copy(Json(body): Json<Value>) -> Json<Value> {
+    let case_id = body_str(&body, "case_id");
+    let review_id = body_str(&body, "review_id");
+    let (review, facts) = {
+        let mut store = journey_case_store().lock().await;
+        store.retain(|_, value| value.created_at.elapsed() < JOURNEY_CASE_TTL);
+        match store.get(&case_id) {
+            Some(case) => (
+                case.posting_reviews.get(&review_id).cloned(),
+                case.facts_value.clone(),
+            ),
+            None => (None, Value::Null),
+        }
+    };
+    let Some(review) = review else {
+        return Json(json!({
+            "status":"error",
+            "message":"この求人票案の確認の記録が見つかりません (有効期限が切れた可能性があります)。求人票案を作り直してください。"
+        }));
+    };
+    let decisions = check_list::parse_decisions(body.get("decisions").unwrap_or(&Value::Null));
+    match check_list::build_copy_text(
+        &review.result,
+        &facts,
+        &review.terms,
+        &review.withheld_lines,
+        &review.items,
+        &decisions,
+    ) {
+        Ok(text) => Json(json!({"status":"ok","text":text})),
+        Err(missing) => Json(json!({
+            "status":"error",
+            "message":format!(
+                "確かめる一覧のうち {} 件の判断がまだです。すべて確かめるまで、求人に載せる文は出せません。",
+                missing.len()
+            ),
+            "missing":missing
+        })),
+    }
 }
 
 /// P0-4 (2026-08-08 レビュー): 準備済みケースからMaterial Facts (応募判断に重大な条件) を組む。

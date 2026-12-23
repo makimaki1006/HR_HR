@@ -235,6 +235,29 @@
     .noteinterview b{color:var(--mid)}
     .notemeta{max-width:680px;margin:8px auto 0;display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:11.5px;color:var(--ink-3)}
     @media print{.notecard,.noteinterview{break-inside:avoid}}
+    /* 確かめる一覧 (12-23 4 回目) */
+    .chklist{max-width:980px;margin:12px auto 0;border:1px solid var(--line,#d8d4cc);border-radius:11px;background:var(--surface);padding:12px 14px}
+    .chklist h4{margin:0 0 4px;font-size:14px}
+    .chkitem{border-top:1px solid var(--line,#e2ddd3);padding:10px 0;display:grid;grid-template-columns:1fr 1fr;gap:6px 16px}
+    .chkitem.done{opacity:.62}
+    .chkitem .chkhead{grid-column:1/-1;font-size:12.5px;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
+    .chkitem .chkno{font-weight:700}
+    .chkitem .chkstate{font-size:11.5px;padding:1px 7px;border-radius:9px;border:1px solid currentColor}
+    .chkitem .chkcol{font-size:12.5px}
+    .chkitem .chkcol>b{display:block;font-size:11.5px;color:var(--mid);margin-bottom:3px}
+    .chksent{border-left:3px solid #0072B2;padding:3px 8px;margin:0 0 6px;background:color-mix(in srgb,#0072B2 6%,transparent)}
+    .chksent.removed{text-decoration:line-through;border-left-style:dashed}
+    .chkctl{display:flex;gap:10px;flex-wrap:wrap;margin-top:3px;font-size:12px}
+    .chkctl textarea,.chkctl input[type=text]{width:100%;font:inherit;font-size:12.5px;padding:4px 6px}
+    .chksrc{margin:0;padding:4px 8px;background:color-mix(in srgb,var(--mid) 6%,transparent);border-radius:6px;list-style:none}
+    .chksrc li{padding:1px 0;white-space:pre-wrap}
+    .chksrc li.r-heading{font-weight:700}
+    .chksrc li.r-before,.chksrc li.r-after,.chksrc li.r-between{color:#555}
+    .chksrc li.r-match{background:color-mix(in srgb,#E69F00 22%,transparent);border-left:3px solid #E69F00;padding-left:5px}
+    .chksrc li .rl{font-size:10.5px;color:#777;margin-right:6px}
+    mark.chkmark{background:none;border-bottom:2px solid #0072B2;padding:0}
+    mark.chkmark.removed{text-decoration:line-through;border-bottom-style:dashed;color:#777}
+    #postingCopyBtn[disabled]{opacity:.55;cursor:not-allowed}
     /* ツールチップと辞書カードは body 直下の単一要素（部品が生成する） */
     #tip{position:fixed;z-index:50;max-width:290px;background:#10243e;color:#fff;border-radius:10px;padding:10px 12px;font-size:11.5px;line-height:1.55;pointer-events:none;opacity:0;transition:opacity .12s;box-shadow:0 8px 22px rgba(10,20,40,.35)}
     #tip b{color:#9ec7ea;display:block;font-size:10px;margin-bottom:1px}
@@ -1155,7 +1178,7 @@
         status.innerHTML=`<div class="error">求人票案の品質検査を通過できませんでした：${esc(issueSummary(response.quality_gate?.issues))}</div>`;
         return;
       }
-      S.postingDrafts.set(personaId,Object.assign({},response.result,{_required_terms:response.required_terms||[],_criteria_review:response.criteria_review||null,_confirm_notices:response.confirm_notices||[],_withheld:response.withheld_lines||[],_workplace:response.workplace_decision_required||null}));
+      S.postingDrafts.set(personaId,Object.assign({},response.result,{_required_terms:response.required_terms||[],_criteria_review:response.criteria_review||null,_confirm_notices:response.confirm_notices||[],_withheld:response.withheld_lines||[],_workplace:response.workplace_decision_required||null,_review_id:response.review_id||null,_checks:response.check_items||[],_decisions:{}}));
       S.postingActive=personaId;
       // 点検を飛ばしたときは「通過」と言わない (12-23 レビュー指摘 5)
       const reviewSkipped=response.criteria_review&&response.criteria_review.status!=="ok";
@@ -1184,17 +1207,141 @@
     const withheld=new Set((draft._withheld||[]).map(l=>String(l).trim()));
     return verifiedFacts().map(([k,f])=>[k,Object.assign({},f,{value:String(f.value).split("\n").filter(l=>!withheld.has(l.trim())).join("\n")})]).filter(([,f])=>f.value.trim());
   }
-  function postingDraftMarkdown(draft){
-    const vf=postingFacts(draft);
-    const facts=vf.map(([k,f])=>`- ${FACT_LABELS[k]||k}: ${f.value}`).concat(requiredTermsShown(draft,vf).map(t=>`- ${t.label}: ${t.value}`)).join("\n");
-    const sections=(draft.sections||[]).map((s,i)=>`## ${s.heading}\n\n${s.body_markdown}`).join("\n\n");
-    // コピーに入れるのは求人に載せる文だけ (12-23 レビュー指摘 6)。取材の確認・診断対策・SEO キーワードは
-    // 「作成者向けの情報をコピー」で別に出す。
-    return `# ${(draft.catch_copy_options||[])[0]?.text||""}\n\n${draft.headline||""}\n\n## 仕事内容\n\n${draft.job_description_markdown||""}\n\n${sections}\n\n## 募集要項\n${facts}`;
-  }
+  // 求人に載せる文は、確かめる一覧の判断がそろってからサーバが組み立てて返す (/api/jobgen/journey-posting-copy)。
+  // 画面だけで組み立てる経路は置かない (12-23 4 回目)。
   function postingWriterNotes(draft){
     const applied=(draft.applied_countermeasures||[]).map(a=>`- [${a.persona_id}/${a.stage}] ${a.countermeasure_summary} → ${a.where_in_posting}`).join("\n");
     return `【作成者向け。求人には載せない】\n\n掲載前に確かめること:\n${(draft._confirm_notices||[]).map(i=>`- ${i}`).join("\n")}\n\n取材で確認すること:\n${(draft.interview_items||[]).map(i=>`- ${i}`).join("\n")}\n\n反映した診断対策:\n${applied}\n\nSEOキーワード（実測クエリ）: ${(draft.seo_keywords||[]).join(" / ")}\n\nメモ:\n${(draft.limitations||[]).map(i=>`- ${i}`).join("\n")}`;
+  }
+  // ── 確かめる一覧 (12-23 4 回目) ──
+  // 元の求人と一字一句同じでない事実の文を、元の求人の該当箇所と並べる。1 件ずつ判断がそろうまで
+  // 「求人に載せる文をコピー」は押せない (サーバも判断がそろうまで文を返さない)。まとめて OK にする操作は置かない。
+  const ROLE_LABELS={heading:"見出し",before:"前",between:"間",match:"該当",after:"後"};
+  function checkDecided(item,d){
+    if(!d)return false;
+    if(item.kind==="workplace")return !!(d.text||"").trim();
+    if(item.kind==="brand")return !!d.confirmed;
+    const ss=d.sentences||[];
+    return ss.length===item.sentences.length&&ss.every(x=>x&&(x.action==="ok"||x.action==="remove"||(x.action==="edit"&&(x.text||"").trim())));
+  }
+  function checkRemaining(draft){
+    return (draft._checks||[]).filter(item=>!checkDecided(item,draft._decisions[item.id])).length;
+  }
+  function checkPayload(draft){
+    const out={};
+    for(const item of draft._checks||[]){
+      const d=draft._decisions[item.id];
+      if(!checkDecided(item,d))continue;
+      if(item.kind==="workplace")out[item.id]={action:"workplace",text:d.text.trim()};
+      else if(item.kind==="brand")out[item.id]={action:"remove_lines",lines:d.lines||[]};
+      else if(item.sentences.length===1){const x=d.sentences[0];out[item.id]={action:x.action,text:x.text||""};}
+      else out[item.id]={action:"per_sentence",sentences:d.sentences.map(x=>({action:x.action,text:x.text||""}))};
+    }
+    return out;
+  }
+  function checkItemHtml(item,index,total,d){
+    const src=(item.source||[]).length
+      ?`<ul class="chksrc">${item.source.map(l=>`<li class="r-${esc(l.role)}"><span class="rl">${esc(ROLE_LABELS[l.role]||l.role)}</span>${esc(l.line)}</li>`).join("")}</ul>`
+      :'<p class="hint">元の求人の該当箇所は見つかりませんでした。元の求人の全文で確かめてください。</p>';
+    let left="";
+    if(item.kind==="workplace"){
+      left=`<div class="chkctl"><label style="width:100%">決まった入社時の勤務先（事業所の名前と住所）<input type="text" data-chk="${esc(item.id)}" data-role="workplace" value="${esc(d?.text||"")}" placeholder="例: 〇〇工場（〇〇県〇〇市…）"></label></div>`;
+    }else if(item.kind==="brand"){
+      const lines=d?.lines||[];
+      left=(item.sentences||[]).map((s,i)=>`<div class="chksent${lines.includes(s.text)?" removed":""}">${esc(s.text)}<div class="chkctl"><label><input type="checkbox" data-chk="${esc(item.id)}" data-role="brandline" data-i="${i}"${lines.includes(s.text)?" checked":""}>他社名なので外す</label></div></div>`).join("")||'<p class="hint">確かめる行はありません。</p>';
+      left+=`<div class="chkctl"><label><input type="checkbox" data-chk="${esc(item.id)}" data-role="brandok"${d?.confirmed?" checked":""}>他社のサービス名・施設名が無いか確かめた（外す行には印を付けた）</label></div>`;
+    }else{
+      left=item.sentences.map((s,i)=>{
+        const x=(d?.sentences||[])[i]||{};
+        const name=`chk-${item.id}-${i}`;
+        return `<div class="chksent${x.action==="remove"?" removed":""}"><span class="hint">${esc(s.location)}</span><br>${esc(s.text)}
+          <div class="chkctl">
+            <label><input type="radio" name="${name}" data-chk="${esc(item.id)}" data-role="act" data-i="${i}" value="ok"${x.action==="ok"?" checked":""}>元と合っている</label>
+            <label><input type="radio" name="${name}" data-chk="${esc(item.id)}" data-role="act" data-i="${i}" value="remove"${x.action==="remove"?" checked":""}>外す</label>
+            <label><input type="radio" name="${name}" data-chk="${esc(item.id)}" data-role="act" data-i="${i}" value="edit"${x.action==="edit"?" checked":""}>直す</label>
+            ${x.action==="edit"?`<textarea rows="2" data-chk="${esc(item.id)}" data-role="edit" data-i="${i}">${esc(x.text||s.text)}</textarea>`:""}
+          </div></div>`;
+      }).join("");
+    }
+    const done=checkDecided(item,d);
+    const kindLabel={fact:"元と並べて確かめる",brand:"他社名の確認",workplace:"入社時の勤務先（止めています）"}[item.kind]||item.kind;
+    return `<div class="chkitem${done?" done":""}" data-item="${esc(item.id)}">
+      <div class="chkhead"><span class="chkno">${index+1}/${total}</span><b>${esc(kindLabel)}</b><span>${esc(item.location)}</span><span class="chkstate">${done?"確認済み":"未確認"}</span></div>
+      <div class="chkhead hint" style="grid-column:1/-1">${esc(item.note)}</div>
+      <div class="chkcol"><b>求人に載せる文</b>${left}</div>
+      <div class="chkcol"><b>元の求人</b>${src}</div>
+    </div>`;
+  }
+  function checkListHtml(draft){
+    const items=draft._checks||[];
+    if(!items.length)return "";
+    const remaining=checkRemaining(draft);
+    return `<section class="chklist" id="postingChecks"><h4>確かめる一覧（${formatNumber(items.length)}件・残り <span id="chkRemaining">${formatNumber(remaining)}</span> 件）</h4>
+      <p class="hint">元の求人と一字一句同じでない文・他社名・勤務先です。1 件ずつ元の求人と並べて判断してください。すべて判断するまで「求人に載せる文をコピー」は押せません。「外す」を選んだ文は、本文からもコピーからも消えます。</p>
+      <div id="chkItems">${items.map((it,i)=>checkItemHtml(it,i,items.length,draft._decisions[it.id])).join("")}</div></section>`;
+  }
+  // 本文の中の、一覧に出ている文に印を付ける (外すを選んだ文は取り消し線)
+  function markCheckedSentences(container,draft){
+    for(const item of draft._checks||[]){
+      if(item.kind!=="fact")continue;
+      const d=draft._decisions[item.id];
+      item.sentences.forEach((s,i)=>{
+        if(!(s.field==="job"||String(s.field).startsWith("section:")))return;
+        const removed=(d?.sentences||[])[i]?.action==="remove";
+        for(const body of container.querySelectorAll(".notecard .nbody")){
+          const html=body.innerHTML,needle=esc(s.text);
+          const at=html.indexOf(needle);
+          if(at<0)continue;
+          body.innerHTML=html.slice(0,at)+`<mark class="chkmark${removed?" removed":""}" title="確かめる一覧 ${item.id}">${needle}</mark>`+html.slice(at+needle.length);
+          break;
+        }
+      });
+    }
+  }
+  function updateCheckState(draft){
+    const remaining=checkRemaining(draft);
+    const r=$("#chkRemaining");if(r)r.textContent=formatNumber(remaining);
+    const btn=$("#postingCopyBtn");
+    if(btn){btn.disabled=remaining>0;btn.textContent=remaining>0?`求人に載せる文をコピー（残り ${formatNumber(remaining)} 件）`:"求人に載せる文をコピー";}
+  }
+  function bindCheckList(container,draft){
+    const list=container.querySelector("#chkItems");
+    if(!list)return;
+    const rerenderItem=id=>{
+      const items=draft._checks||[];
+      const index=items.findIndex(it=>it.id===id);
+      const el=list.querySelector(`[data-item="${CSS.escape(id)}"]`);
+      if(index<0||!el)return;
+      el.outerHTML=checkItemHtml(items[index],index,items.length,draft._decisions[id]);
+    };
+    const onChange=(event,rerender)=>{
+      const t=event.target,id=t.dataset?.chk;
+      if(!id)return;
+      const item=(draft._checks||[]).find(it=>it.id===id);
+      if(!item)return;
+      const d=draft._decisions[id]||(draft._decisions[id]={});
+      const role=t.dataset.role;
+      if(role==="workplace")d.text=t.value;
+      else if(role==="brandok")d.confirmed=t.checked;
+      else if(role==="brandline"){
+        const line=item.sentences[Number(t.dataset.i)].text;
+        d.lines=(d.lines||[]).filter(l=>l!==line);
+        if(t.checked)d.lines.push(line);
+      }else if(role==="act"||role==="edit"){
+        d.sentences=d.sentences||item.sentences.map(()=>({}));
+        const x=d.sentences[Number(t.dataset.i)];
+        if(role==="act"){x.action=t.value;if(t.value==="edit"&&!x.text)x.text=item.sentences[Number(t.dataset.i)].text;}
+        else x.text=t.value;
+      }
+      if(rerender){rerenderItem(id);renderMarksOnly();}
+      updateCheckState(draft);
+    };
+    const renderMarksOnly=()=>{
+      for(const m of container.querySelectorAll("mark.chkmark"))m.replaceWith(document.createTextNode(m.textContent));
+      markCheckedSentences(container,draft);
+    };
+    list.addEventListener("change",e=>onChange(e,e.target.dataset?.role!=="edit"&&e.target.dataset?.role!=="workplace"));
+    list.addEventListener("input",e=>{if(e.target.dataset?.role==="edit"||e.target.dataset?.role==="workplace")onChange(e,false);});
   }
   function renderPostingDraft(){
     const draft=S.postingDrafts.get(S.postingActive);
@@ -1205,7 +1352,7 @@
     const sections=(draft.sections||[]).map((s,i)=>`
       <div class="nsec psec" data-psec="${i}">
         <h4>${esc(s.heading)}</h4><div class="nbody">${noteBodyHtml(s.body_markdown)}</div>
-      </div>
+      </div>`).join("");
     const facts=postingFacts(draft);
     const badge=key=>{const f=(S.data?.facts||{})[key];return f&&f.status==="verified"&&f.value?`<span class="badge ok">${esc(f.value.length>28?f.value.slice(0,28)+"…":f.value)}</span>`:""};
     const req=facts.map(([k,f])=>`<tr><th>${esc(FACT_LABELS[k]||k)}</th><td>${esc(f.value)}</td></tr>`).join("")
@@ -1216,7 +1363,7 @@
       ?'<div class="noteinterview"><b>レビュー基準での指摘</b><p class="hint">確認役が答えを返しませんでした。手で確かめてください。</p></div>'
       :`<div class="noteinterview"><b>レビュー基準での指摘（${formatNumber(findings.length)}件）</b>${findings.length?`<div class="tblwrap"><table><tr><th>該当箇所</th><th>指摘事項</th><th>リスク</th><th>修正案</th></tr>${findings.map(f=>`<tr><td>${esc(f.location)}</td><td>${esc(f.issue)}</td><td>${esc(f.risk)}</td><td>${esc(f.fix)}</td></tr>`).join("")}</table></div>`:'<p class="hint">指摘はありませんでした。合否は審査で決めてください。</p>'}</div>`;
     const applied=(draft.applied_countermeasures||[]).map(a=>`<li><b>${esc(personaLabel(a.persona_id))}・${esc(a.stage)}</b>：${esc(a.countermeasure_summary)} → <i>${esc(a.where_in_posting)}</i></li>`).join("");
-    container.innerHTML=`
+    container.innerHTML=`${checkListHtml(draft)}
       <div class="notemeta"><span class="badge neutral">対象：${esc(personaLabel(S.postingActive))}</span><span class="badge warn">審査待ち</span><button class="btn2" id="postingCopyBtn">求人に載せる文をコピー</button><button class="btn2" id="postingNotesCopyBtn">作成者向けの情報をコピー</button></div>
       <p class="hint" style="max-width:680px;margin:6px auto 0">※この求人票案はあくまでイメージです。</p>
       <article class="notecard">
@@ -1236,12 +1383,22 @@
       <details class="noteinterview" open><summary><b>反映した診断対策（${formatNumber((draft.applied_countermeasures||[]).length)}件）</b></summary><ul class="clean">${applied}</ul></details>
       ${(draft.interview_items||[]).length?`<div class="noteinterview"><b>公開前の取材で埋める項目</b><ul class="clean">${(draft.interview_items||[]).map(i=>`<li>${esc(i)}</li>`).join("")}</ul></div>`:""}
       ${(draft.limitations||[]).length?`<div class="noteinterview"><b>作成者向けのメモ（コピーには入りません）</b><ul class="clean">${(draft.limitations||[]).map(l=>`<li>${esc(l)}</li>`).join("")}</ul></div>`:""}`;
+    markCheckedSentences(container,draft);
+    bindCheckList(container,draft);
+    updateCheckState(draft);
     $("#postingCopyBtn")?.addEventListener("click",async()=>{
+      if(checkRemaining(draft)>0)return;
       try{
-        await navigator.clipboard.writeText(postingDraftMarkdown(draft));
-        $("#postingStatus").innerHTML='<div class="oknote">求人に載せる文をコピーしました（取材の確認・診断対策・SEOキーワードは入っていません）。</div>';
-      }catch{
-        $("#postingStatus").innerHTML='<div class="error">コピーできませんでした。</div>';
+        // 求人に載せる文はサーバが判断を当てて返す (判断がそろっていなければ返さない)
+        const response=await postJSON("/api/jobgen/journey-posting-copy",{case_id:S.data?.case_id,review_id:draft._review_id,decisions:checkPayload(draft)});
+        if(response.status!=="ok"){
+          $("#postingStatus").innerHTML=`<div class="error">${esc(response.message||"コピーできませんでした。")}</div>`;
+          return;
+        }
+        await navigator.clipboard.writeText(response.text);
+        $("#postingStatus").innerHTML='<div class="oknote">求人に載せる文をコピーしました（確かめる一覧の判断を当てています。取材の確認・診断対策・SEOキーワードは入っていません）。</div>';
+      }catch(error){
+        $("#postingStatus").innerHTML=`<div class="error">コピーできませんでした。${esc(error?.message||"")}</div>`;
       }
     });
     $("#postingNotesCopyBtn")?.addEventListener("click",async()=>{
@@ -1391,7 +1548,7 @@
       <div class="nsec" data-sec="${i}">
         <h4>${esc(s.heading)}</h4><div class="nbody">${noteBodyHtml(s.body_markdown)}</div>
         <p class="npurpose">${s.target_query&&s.target_query!=="回答なし"?`答える検索：「${esc(s.target_query)}」${volumeNote(s.target_query)}／`:""}この節が応える不安：${esc(s.purpose)}／根拠：${esc(formatRefs(s.evidence_refs))}</p>
-      </div>
+      </div>`).join("");
     const interviews=(draft.interview_items||[]).map(i=>`<li>${esc(i)}</li>`).join("");
     const seoChips=[
       draft.primary_keyword?`<span class="badge ok">主要キーワード：${esc(draft.primary_keyword)}${volumeNote(draft.primary_keyword)}</span>`:"",

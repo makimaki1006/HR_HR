@@ -232,15 +232,39 @@ pub fn withhold_reviewed_lines(
 pub fn fixed_withhold_reason(line: &str) -> Option<&'static str> {
     const BRAND: &str = "他社のサービス名・ブランド名かもしれない名前を含むため、募集要項に写していません。使ってよい名前か顧客に確かめてください。";
     const CHARACTER: &str = "人柄・人物で選ぶと読める書き方のため、募集要項に写していません。応募の条件として載せるか顧客と決めてください。";
-    if ["人柄", "人物重視", "人物本位", "人間性"]
-        .iter()
-        .any(|w| line.contains(w))
+    if [
+        "人柄",
+        "人物重視",
+        "人物本位",
+        "人間性",
+        "人物を見",
+        "ポテンシャル重視",
+    ]
+    .iter()
+    .any(|w| line.contains(w))
     {
         return Some(CHARACTER);
     }
     let quoted = Regex::new(r"[「『][^」』]{2,30}[」』]").expect("正規表現");
     let latin = Regex::new(r"[A-Za-zＡ-Ｚａ-ｚ]{4,}").expect("正規表現");
-    if quoted.is_match(line) || latin.is_match(line) {
+    // よくある道具の名前 (Excel など) は止めない (12-23 4 回目 3-2)
+    const TOOLS: &[&str] = &[
+        "excel",
+        "word",
+        "powerpoint",
+        "office",
+        "outlook",
+        "windows",
+        "autocad",
+        "google",
+        "zoom",
+        "teams",
+        "slack",
+    ];
+    let has_brand_like = latin
+        .find_iter(line)
+        .any(|m| !TOOLS.contains(&m.as_str().to_lowercase().as_str()));
+    if quoted.is_match(line) || has_brand_like {
         return Some(BRAND);
     }
     None
@@ -991,14 +1015,25 @@ pub fn location_issues(posting_text: &str, address: Option<&str>) -> Vec<String>
 pub fn workplace_undecided_phrase(source: &str) -> Option<String> {
     use unicode_normalization::UnicodeNormalization;
     let norm: String = source.nfkc().collect();
-    [
-        r"(勤務[^\n。]{0,4}(?:工場|先|地|事業所|店舗|場所)は?[^\n。]{0,10}入社後[^\n。]{0,8}決[^\n。]{0,10})",
-        r"(配属(?:先|工場|部署|事業所)?は?[^\n。]{0,30}決(?:定|め|ま)[^\n。]{0,20})",
-        r"([^\n。]{0,20}いずれか(?:の(?:工場|事業所|拠点|営業所|店舗|勤務地))?に?(?:配属|勤務|決定)[^\n。]{0,20})",
-    ]
-    .iter()
-    .find_map(|re| first_capture(re, &norm, 1))
-    .map(|line| line.trim().to_string())
+    // 勤務する場所を指す語と、決まっていない言い方の両方がある文だけ (12-23 4 回目 3-3)。
+    // 工程・勤務の形・部署の「いずれか」(「下記のいずれかに配属」「日勤・夜勤のいずれか」「配属部署は研修後」) は止めない。
+    let place = Regex::new(
+        r"勤務(?:する|される)?(?:地|先|場所|工場|事業所|店舗|拠点)|配属(?:先|工場|事業所|拠点|店舗)|就業場所|(?:本社|支店|支社|営業所|事業所|工場|店舗|拠点)(?:または|又は|か|・|、)[^\n。]{0,10}(?:本社|支店|支社|営業所|事業所|工場|店舗|拠点)",
+    )
+    .expect("正規表現");
+    let undecided = Regex::new(
+        r"いずれか|どちらか|入社後[^\n。]{0,8}決|決定(?:します|いたします|致します)?|決め(?:ます|させて)|相談(?:の上|のうえ|して)|未定|適性(?:に|を)",
+    )
+    .expect("正規表現");
+    norm.split(['\n', '。'])
+        .map(str::trim)
+        .filter(|sentence| !sentence.is_empty())
+        .find(|sentence| {
+            place.is_match(sentence)
+                && undecided.is_match(sentence)
+                && !sentence.contains("配属部署")
+        })
+        .map(|sentence| sentence.chars().take(60).collect())
 }
 
 /// 勤務先を決めてもらう知らせ (掲載前に確かめることの先頭に出す)。
@@ -2533,6 +2568,28 @@ mod tests {
         .is_empty());
         assert!(!workplace_scope_issues("勤務する工場は入社後に決定します。", &terms).is_empty());
         assert!(!workplace_scope_issues("配属先は適性により決定します。", &terms).is_empty());
+        // 4 回目の確認の表: 工程・勤務の形・部署の「いずれか」は止めず、勤務地の「いずれか」「相談のうえ」は止める
+        for stop in [
+            "※勤務工場は入社後決定いたします",
+            "配属先は本人の希望と適性により決定します（県内3拠点）",
+            "勤務地は本社または支店のいずれか",
+            "勤務先は面接時に相談のうえ決めます",
+        ] {
+            assert!(
+                workplace_undecided_phrase(stop).is_some(),
+                "止まらない: {stop}"
+            );
+        }
+        for keep in [
+            "配属はあなたの適性を見て、下記のいずれかに決定します。\n①矯正\n②検査",
+            "日勤・夜勤のいずれかに勤務",
+            "配属部署は研修後に決めます",
+        ] {
+            assert!(
+                workplace_undecided_phrase(keep).is_none(),
+                "止めすぎ: {keep}"
+            );
+        }
         // 「配属先は…決定（県内3拠点）」も変更の範囲として拾う
         let pref =
             extract_required_terms("配属先は本人の希望と適性により決定します（県内3拠点）\n");
