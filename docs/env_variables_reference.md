@@ -383,6 +383,10 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | `DEAL_NOTE_DISCOVER_SECS` | `600` | 録画を見つける間隔 (秒、60〜3600)。処理する録画が残っていれば待たずに続け、無ければ 1 分待つ |
 | `DEAL_NOTE_NOTIFY_SECS` | `1800` | 知らせをまとめる間隔 (秒、300〜86400) |
 
+拾えなかった録画の拾い直し (救済、2026-12-23。`src/deal_note/worker/rescue.rs`、ADR-042) に変数は無く、`DEAL_NOTE_ENABLED=1` なら動く。文字起こし無し・AI の読み取りに 3 回失敗・取引を決められない保留を、録画が終わってから 24 時間、1 時間おきに拾い直す。対象・回数・拾えなかった理由は状態シートのタブ `hrhr_rescue` (起動時に自動で作る。HR_HR だけが使う)。読むだけのときも動き、結果は `hrhr_dryrun` に出す。
+
+`DEAL_NOTE_MODE=live` にする前に GAS の `uninstallTriggers` を実行し、動いている実行が終わったこと (最長 30 分) を確かめる。GAS は HR_HR の送信の予約を見ないので、両方が動くと同じ録画のメモが 2 つになりうる。
+
 ### 架電の練習 (`/app/call-practice`、管理者だけ、第 1 段。設計書 `docs/architecture/call-practice-design.md`)
 
 | 変数 | 既定 | 用途 |

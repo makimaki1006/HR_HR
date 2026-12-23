@@ -3,8 +3,10 @@
 //! - 毎朝 7 時 (JST) に 1 回: 取引と会議IDの対応 (mapping) を作り直す (`runDealNoteMappingDaily`)
 //! - `discover_every` ごと: 録画を見つけて行列 (rec_queue) に積む (`discoverRecordingsHs_`)
 //! - 行列に残りがあれば続けて、無ければ `idle` 待って: 1 件ずつ (同時に `concurrency` 本) 処理する
+//! - 拾えなかった録画は、別の流れ (`rescue`) が 1 時間おきに拾い直す
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -22,6 +24,10 @@ use super::{Config, Mode};
 use crate::handlers::portal_test::google::GoogleSa;
 use crate::hubspot::{HubSpotClient, HubSpotError};
 use crate::AppState;
+
+mod rescue;
+#[cfg(test)]
+mod rescue_tests;
 
 const RECENT_DAYS: i64 = 4;
 const WINDOW_DAYS: i64 = 60;
@@ -55,6 +61,7 @@ struct DoneRec {
     attempts: i64,
     note_id: String,
     deal_id: String,
+    dealname: String,
     /// 録画の日 (YYYY-MM-DD)
     day: String,
 }
@@ -87,6 +94,8 @@ struct QItem {
     status: String,
     last_error: String,
     stage1: String,
+    /// 拾い直し (救済) の 1 回か。行列と done の状態は、メモが決まるまで 1 回目の結果のままにする
+    rescue: bool,
 }
 
 #[derive(Default, Clone)]
@@ -97,6 +106,7 @@ struct Roster {
 
 /// 録画の詳細と参加者 (周回の初めにまとめて取り、結び付けの重なりを解いてから処理する)
 struct Fetched {
+    meeting_id: String,
     files: Vec<Value>,
     topic: String,
     duration: i64,
@@ -152,6 +162,12 @@ struct Ctx {
     dry_done: Mutex<HashSet<String>>,
     /// 読むだけ: メモリに持つ mapping
     dry_zmap: Mutex<HashMap<String, Vec<Cand>>>,
+    /// 読むだけ: AI の読み取りに失敗した回数 (本番と同じ回数で打ち切り、拾い直しに回す)
+    dry_fails: Mutex<HashMap<String, i64>>,
+    /// いま処理している録画 → (取引ID, 録画の日)。1 回目と拾い直しが同じ録画を同時に触らない
+    inflight: Mutex<HashMap<String, (String, String)>>,
+    /// 1 回目の処理中か。拾い直しはこの間は次の録画を始めない
+    busy: AtomicBool,
 }
 
 impl Ctx {
@@ -344,15 +360,27 @@ impl Ctx {
         if !self.live() {
             return false;
         }
-        let at = if matches!(
-            status,
-            "processing" | NOTE_CHECK_WAIT | NOTE_WRITE_PENDING | NOTE_WRITE_REVIEW
-        ) {
+        // 拾い直しの途中の状態は行列に写さない (写すと 1 回目の周回が拾ってしまう)。
+        // 送信を見送ったときだけ、送信待ちにした行を元の状態に戻す
+        let restore = item.rescue && !rescue::settles(status);
+        if restore && status != NOTE_CHECK_WAIT {
+            return true;
+        }
+        let at = if restore
+            || matches!(
+                status,
+                "processing" | NOTE_CHECK_WAIT | NOTE_WRITE_PENDING | NOTE_WRITE_REVIEW
+            ) {
             item.attempts
         } else if retriable(status) {
             item.attempts + 1
         } else {
             0
+        };
+        let status = if restore {
+            item.status.as_str()
+        } else {
+            status
         };
         let r = item.row;
         let res = self
@@ -376,7 +404,7 @@ impl Ctx {
     }
 
     async fn give_up(&self, item: &QItem, err: &str) {
-        if !self.live() {
+        if !self.live() || item.rescue {
             return;
         }
         let r = item.row;
@@ -458,6 +486,7 @@ impl Ctx {
                         attempts,
                         note_id: note_id.to_string(),
                         deal_id: deal_id.to_string(),
+                        dealname: dealname.to_string(),
                         day: link::day_of(start_jst).unwrap_or_default(),
                     },
                 );
@@ -757,11 +786,13 @@ impl Ctx {
             .read(sheet::REC_QUEUE, 14)
             .await
             .map_err(|e| format!("rec_queue を読めない {e:?}"))?;
+        // 拾い直しの対象にした録画は、そちらが最新の対応表で見ている (終わったものも戻さない)
+        let rescued = self.rescue_uuids().await;
         let (mut flipped, mut old, mut skipped) = (0, 0, 0);
         let mut ups = Vec::new();
         for (i, r) in rows.iter().enumerate() {
             let st = r[5].as_str();
-            if !hold_relinkable(st) {
+            if !hold_relinkable(st) || rescued.contains(&r[0]) {
                 continue;
             }
             let cnt: i64 = r[12].trim().parse().unwrap_or(0);
@@ -889,6 +920,7 @@ impl Ctx {
                 status: String::new(),
                 last_error: String::new(),
                 stage1: String::new(),
+                rescue: false,
             }
         };
         let added = if self.live() {
@@ -965,10 +997,11 @@ impl Ctx {
                 &[],
             )
             .await;
-        let (files, duration, topic, start_time) = match &one {
+        let (meeting_id, files, duration, topic, start_time) = match &one {
             Some(r) if r.status == 200 => {
                 let b = &r.body;
                 (
+                    b.get("id").map(sheet_str).unwrap_or_default(),
                     b.get("recording_files")
                         .and_then(Value::as_array)
                         .cloned()
@@ -1025,6 +1058,11 @@ impl Ctx {
             .unwrap_or(item.start_jst.clone());
         let (kind, _reason) = zoom::classify(&topic, duration, &participants);
         Ok(Fetched {
+            meeting_id: if item.meeting_id.is_empty() {
+                meeting_id
+            } else {
+                item.meeting_id.clone()
+            },
             files,
             topic,
             duration,
@@ -1035,7 +1073,7 @@ impl Ctx {
     }
 
     /// 録画を取引に結び付ける (社外商談だけ)
-    fn link_for(item: &QItem, f: &Fetched, zmap: &HashMap<String, Vec<Cand>>) -> LinkResult {
+    fn link_for(f: &Fetched, zmap: &HashMap<String, Vec<Cand>>) -> LinkResult {
         let guest_names: Vec<String> = f
             .participants
             .iter()
@@ -1044,7 +1082,7 @@ impl Ctx {
             .collect();
         link::link_one(
             &LinkInput {
-                meeting_id: &item.meeting_id,
+                meeting_id: &f.meeting_id,
                 start_jst: &f.start_jst,
                 topic: &f.topic,
                 guest_names,
@@ -1065,8 +1103,9 @@ impl Ctx {
             Ok(f) => f,
             Err(out) => return out.map(|b| *b),
         };
-        let link = link.unwrap_or_else(|| Self::link_for(&item, &f, zmap));
+        let link = link.unwrap_or_else(|| Self::link_for(&f, zmap));
         let Fetched {
+            meeting_id: _,
             files,
             topic,
             duration,
@@ -1090,7 +1129,10 @@ impl Ctx {
                 ..Default::default()
             });
         }
-        if self.live() && done_terminal(self.done.lock().await.get(&item.uuid), &item.status) {
+        if self.live()
+            && !item.rescue
+            && done_terminal(self.done.lock().await.get(&item.uuid), &item.status)
+        {
             self.mark_queue(&item, "already_done", "").await;
             return None;
         }
@@ -1120,16 +1162,18 @@ impl Ctx {
             None
         };
         if let Some(st) = held {
-            self.append_done(
-                uuid,
-                &link.deal_id,
-                &link.dealname,
-                "",
-                &start_jst,
-                M3_MODEL,
-                &st,
-            )
-            .await;
+            if !item.rescue {
+                self.append_done(
+                    uuid,
+                    &link.deal_id,
+                    &link.dealname,
+                    "",
+                    &start_jst,
+                    M3_MODEL,
+                    &st,
+                )
+                .await;
+            }
             return Some(Outcome {
                 settle: true,
                 success: true,
@@ -1182,16 +1226,19 @@ impl Ctx {
             }
         }
         let Some(vtt) = vtt.filter(|_| vtt_chars >= 200) else {
-            self.append_done(
-                uuid,
-                &deal_id,
-                &link.dealname,
-                "",
-                &start_jst,
-                M3_MODEL,
-                "no_vtt",
-            )
-            .await;
+            // 拾い直しで保留の取引が決まったときは、決まった取引を done に残す
+            if !item.rescue || hold_relinkable(&self.done_status(uuid).await.unwrap_or_default()) {
+                self.append_done(
+                    uuid,
+                    &deal_id,
+                    &link.dealname,
+                    "",
+                    &start_jst,
+                    M3_MODEL,
+                    "no_vtt",
+                )
+                .await;
+            }
             return Some(Outcome {
                 settle: true,
                 success: true,
@@ -1237,23 +1284,23 @@ impl Ctx {
             if self.live() {
                 let r = item.row;
                 let at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                let _ = self
-                    .sheet
-                    .update(vec![
-                        (
-                            a1(sheet::REC_QUEUE, &format!("F{r}:G{r}")),
-                            vec![vec![json!("s1_done"), json!(0)]],
-                        ),
-                        (
-                            a1(sheet::REC_QUEUE, &format!("J{r}:K{r}")),
-                            vec![vec![json!(note::stage1_for_sheet(&out)), json!(at)]],
-                        ),
-                        (
-                            a1(sheet::REC_QUEUE, &format!("N{r}")),
-                            vec![vec![json!(M3_MODEL)]],
-                        ),
-                    ])
-                    .await;
+                let mut cells = vec![
+                    (
+                        a1(sheet::REC_QUEUE, &format!("J{r}:K{r}")),
+                        vec![vec![json!(note::stage1_for_sheet(&out)), json!(at)]],
+                    ),
+                    (
+                        a1(sheet::REC_QUEUE, &format!("N{r}")),
+                        vec![vec![json!(M3_MODEL)]],
+                    ),
+                ];
+                if !item.rescue {
+                    cells.push((
+                        a1(sheet::REC_QUEUE, &format!("F{r}:G{r}")),
+                        vec![vec![json!("s1_done"), json!(0)]],
+                    ));
+                }
+                let _ = self.sheet.update(cells).await;
             }
             s1 = Some(out);
         }
@@ -1686,6 +1733,8 @@ impl Ctx {
     }
 
     async fn load_done(&self) -> Result<(), String> {
+        // 読んでいる間に、もう片方の流れが書いた行を古い内容で上書きしない
+        let mut done = self.done.lock().await;
         let rows = self
             .sheet
             .read(sheet::DONE, 9)
@@ -1704,11 +1753,12 @@ impl Ctx {
                     attempts: r[8].trim().parse().unwrap_or(0),
                     note_id: r[3].clone(),
                     deal_id: r[1].clone(),
+                    dealname: r[2].clone(),
                     day: link::day_of(&r[4]).unwrap_or_default(),
                 },
             );
         }
-        *self.done.lock().await = m;
+        *done = m;
         Ok(())
     }
 
@@ -1759,6 +1809,7 @@ impl Ctx {
                 status: st,
                 last_error: r[8].clone(),
                 stage1: r[9].clone(),
+                rescue: false,
             };
             if relink {
                 relinks.push(it)
@@ -1799,9 +1850,17 @@ impl Ctx {
                         || self.due_processing())
             })
             .collect();
+        // 拾い直しがいま触っている録画は次の周回に回す
+        let mut items = items;
+        {
+            let mut inflight = self.inflight.lock().await;
+            items.retain(|i| !inflight.contains_key(&i.uuid));
+            inflight.extend(items.iter().map(|i| (i.uuid.clone(), Default::default())));
+        }
         if items.is_empty() {
             return Ok(0);
         }
+        self.busy.store(true, Ordering::Relaxed);
         self.log(format!(
             "② 行列: 未処理 {np}件 / 再突合待ち {nr}件 / 最古 {} / 今回 {}件",
             items.first().map(|i| i.start_jst.as_str()).unwrap_or("-"),
@@ -1826,6 +1885,7 @@ impl Ctx {
                     if let Some(reservation) = reservations.get(&item.uuid) {
                         self.reconcile_note(&item, reservation).await;
                     }
+                    self.inflight.lock().await.remove(&item.uuid);
                 }
             })
             .await;
@@ -1840,17 +1900,19 @@ impl Ctx {
             .await;
         let mut links: Vec<Option<(String, LinkResult)>> = fetched
             .iter()
-            .map(|(item, f)| match f {
+            .map(|(_, f)| match f {
                 Ok(f) if f.kind == "社外商談" => Some((
                     link::day_of(&f.start_jst).unwrap_or_default(),
-                    Self::link_for(item, f, &zmap),
+                    Self::link_for(f, &zmap),
                 )),
                 _ => None,
             })
             .collect();
         {
             let here: HashSet<&str> = fetched.iter().map(|(i, _)| i.uuid.as_str()).collect();
-            let existing: HashSet<(String, String)> = self
+            // 拾い直しが処理中の (取引, 日) も「すでに付いた録画」に数える
+            let mut inflight = self.inflight.lock().await;
+            let mut existing: HashSet<(String, String)> = self
                 .done
                 .lock()
                 .await
@@ -1868,7 +1930,13 @@ impl Ctx {
                 .iter_mut()
                 .filter_map(|x| x.as_mut().map(|(day, l)| (day.clone(), l)))
                 .collect();
+            existing.extend(inflight.values().filter(|(d, _)| !d.is_empty()).cloned());
             link::resolve_same_day(&mut refs, &existing);
+            for ((item, _), l) in fetched.iter().zip(&links) {
+                if let Some((day, l)) = l.as_ref().filter(|(_, l)| l.linked()) {
+                    inflight.insert(item.uuid.clone(), (l.deal_id.clone(), day.clone()));
+                }
+            }
         }
         let work: Vec<(QItem, Fetch, Option<LinkResult>)> = fetched
             .into_iter()
@@ -1883,6 +1951,7 @@ impl Ctx {
                     let out = self
                         .process_item(item.clone(), fetched, link, zmap, roster)
                         .await;
+                    self.inflight.lock().await.remove(&uuid);
                     let Some(out) = out else {
                         // Zoom がまだ処理中など。読むだけのときは発見の周回まで待つ
                         if !self.live() {
@@ -1923,6 +1992,7 @@ impl Ctx {
                 }
             })
             .await;
+        self.busy.store(false, Ordering::Relaxed);
         self.log(format!("② 完了: {n}件を処理")).await;
         Ok(n)
     }
@@ -1972,11 +2042,16 @@ impl Ctx {
             tracing::warn!(error = ?e, "deal note: hrhr_dryrun に書けない");
             return;
         }
-        // 前段に失敗したものは次の周回でもう一度 (回数は数えない)。それ以外は済み
-        if !matches!(
-            status.as_str(),
-            "stage1_failed" | "extract_failed" | NOTE_CHECK_WAIT
-        ) {
+        // AI の読み取りに失敗したものは本番と同じ回数まで次の周回でもう一度。それ以外は済み
+        let again = if matches!(status.as_str(), "stage1_failed" | "extract_failed") {
+            let mut fails = self.dry_fails.lock().await;
+            let n = fails.entry(item.uuid.clone()).or_insert(0);
+            *n += 1;
+            *n < DONE_MAX_ATTEMPTS
+        } else {
+            status == NOTE_CHECK_WAIT
+        };
+        if !again {
             self.dry_queue.lock().await.remove(&item.uuid);
             self.dry_done.lock().await.insert(item.uuid.clone());
         }
@@ -2178,6 +2253,9 @@ pub fn spawn_worker(state: Arc<AppState>) {
         dry_queue: Mutex::new(HashMap::new()),
         dry_done: Mutex::new(HashSet::new()),
         dry_zmap: Mutex::new(HashMap::new()),
+        dry_fails: Mutex::new(HashMap::new()),
+        inflight: Mutex::new(HashMap::new()),
+        busy: AtomicBool::new(false),
         cfg,
     });
     tracing::info!(
@@ -2198,6 +2276,7 @@ async fn run(ctx: Arc<Ctx>) {
     if !ctx.live() {
         defs = vec![(sheet::DRYRUN, sheet::DRYRUN_HEADERS.to_vec())];
     }
+    defs.push((sheet::RESCUE, sheet::RESCUE_HEADERS.to_vec()));
     if let Err(e) = ctx.sheet.ensure(&defs).await {
         tracing::warn!(error = ?e, "deal note: 状態シートを開けない。止めます (サービスアカウントを編集者で共有しているか)");
         return;
@@ -2206,17 +2285,23 @@ async fn run(ctx: Arc<Ctx>) {
     if !ctx.live() {
         if let Ok(rows) = ctx.sheet.read(sheet::DRYRUN, 7).await {
             let mut d = ctx.dry_done.lock().await;
+            let mut fails = ctx.dry_fails.lock().await;
             for r in rows {
-                if !matches!(
-                    r[6].as_str(),
-                    "stage1_failed" | "extract_failed" | NOTE_CHECK_WAIT
-                ) && !r[1].is_empty()
-                {
-                    d.insert(r[1].clone());
+                if r[1].is_empty() || r[6] == NOTE_CHECK_WAIT {
+                    continue;
                 }
+                if matches!(r[6].as_str(), "stage1_failed" | "extract_failed") {
+                    let n = fails.entry(r[1].clone()).or_insert(0);
+                    *n += 1;
+                    if *n < DONE_MAX_ATTEMPTS {
+                        continue;
+                    }
+                }
+                d.insert(r[1].clone());
             }
         }
     }
+    tokio::spawn(rescue::run(ctx.clone()));
     let mut last_mapping_day: Option<String> = if ctx.live() {
         mapping_done_today(&ctx).await
     } else {

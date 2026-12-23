@@ -92,6 +92,18 @@ impl GoogleSa {
         })
     }
 
+    /// 偽の接続先に使う (トークンは取得済みにする)
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            http: reqwest::Client::new(),
+            client_email: "test@example.com".into(),
+            private_key: String::new(),
+            token_uri: String::new(),
+            token: RwLock::new(Some(("test".into(), epoch_now() + 86400))),
+        }
+    }
+
     pub fn client_email(&self) -> &str {
         &self.client_email
     }
