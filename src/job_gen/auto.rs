@@ -233,7 +233,6 @@ impl MiniMax {
     /// HEDGE_AFTER たっても返らなければ同じ依頼をもう 1 本送り、先に返った答えを使う。
     /// 有料の OpenAI・Claude では同じ依頼を二重に送らない (12-23 レビュー指摘 8)。
     pub(super) async fn chat(&self, prompt: &str, think: Think) -> Result<String, String> {
-        take_call_budget()?;
         let t0 = Instant::now();
         if self.openai || self.anthropic {
             let out = self.chat_once(prompt, think).await;
@@ -275,7 +274,7 @@ impl MiniMax {
         }
         if self.anthropic {
             let effort = std::env::var("JOURNEY_CLAUDE_EFFORT").unwrap_or_else(|_| "medium".into());
-            body = json!({"model": self.model, "max_tokens": 32000,
+            body = json!({"model": self.model, "max_tokens": self.max_tokens.min(32_000),
                 "output_config": {"effort": effort},
                 "messages": [{"role": "user", "content": prompt}]});
         }
@@ -284,6 +283,8 @@ impl MiniMax {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_secs(10 * attempt)).await;
             }
+            // 上限は実際に送る回数で数える (送り直し・二重送信も 1 回ずつ。12-23 再レビュー 1-8)
+            take_call_budget()?;
             let req = if self.anthropic {
                 self.http
                     .post(format!("{}/messages", self.base_url))

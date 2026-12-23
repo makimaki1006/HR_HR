@@ -1155,7 +1155,7 @@
         status.innerHTML=`<div class="error">求人票案の品質検査を通過できませんでした：${esc(issueSummary(response.quality_gate?.issues))}</div>`;
         return;
       }
-      S.postingDrafts.set(personaId,Object.assign({},response.result,{_required_terms:response.required_terms||[],_criteria_review:response.criteria_review||null,_confirm_notices:response.confirm_notices||[]}));
+      S.postingDrafts.set(personaId,Object.assign({},response.result,{_required_terms:response.required_terms||[],_criteria_review:response.criteria_review||null,_confirm_notices:response.confirm_notices||[],_withheld:response.withheld_lines||[]}));
       S.postingActive=personaId;
       // 点検を飛ばしたときは「通過」と言わない (12-23 レビュー指摘 5)
       const reviewSkipped=response.criteria_review&&response.criteria_review.status!=="ok";
@@ -1177,8 +1177,13 @@
     const flat=v=>String(v).replace(/\s/g,"");
     return (draft._required_terms||[]).filter(t=>t.value&&!facts.some(([,f])=>flat(f.value).includes(flat(t.value))));
   }
+  // 募集要項に写す照合済みの事実。年齢の行・レビューで指摘された行は外す (掲載前に確かめることに出ている。12-23)
+  function postingFacts(draft){
+    const withheld=new Set((draft._withheld||[]).map(l=>String(l).trim()));
+    return verifiedFacts().map(([k,f])=>[k,Object.assign({},f,{value:String(f.value).split("\n").filter(l=>!withheld.has(l.trim())).join("\n")})]).filter(([,f])=>f.value.trim());
+  }
   function postingDraftMarkdown(draft){
-    const vf=verifiedFacts();
+    const vf=postingFacts(draft);
     const facts=vf.map(([k,f])=>`- ${FACT_LABELS[k]||k}: ${f.value}`).concat(requiredTermsShown(draft,vf).map(t=>`- ${t.label}: ${t.value}`)).join("\n");
     const sections=(draft.sections||[]).map((s,i)=>`## ${s.heading}\n\n${s.body_markdown}`).join("\n\n");
     // コピーに入れるのは求人に載せる文だけ (12-23 レビュー指摘 6)。取材の確認・診断対策・SEO キーワードは
@@ -1199,7 +1204,7 @@
       <div class="nsec psec" data-psec="${i}">
         <h4>${esc(s.heading)}</h4><div class="nbody">${noteBodyHtml(s.body_markdown)}</div>
       </div>
-    const facts=verifiedFacts();
+    const facts=postingFacts(draft);
     const badge=key=>{const f=(S.data?.facts||{})[key];return f&&f.status==="verified"&&f.value?`<span class="badge ok">${esc(f.value.length>28?f.value.slice(0,28)+"…":f.value)}</span>`:""};
     const req=facts.map(([k,f])=>`<tr><th>${esc(FACT_LABELS[k]||k)}</th><td>${esc(f.value)}</td></tr>`).join("")
       +requiredTermsShown(draft,facts).map(t=>`<tr><th>${esc(t.label)}</th><td style="white-space:pre-line">${esc(t.value)}</td></tr>`).join("");

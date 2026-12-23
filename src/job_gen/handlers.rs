@@ -627,7 +627,7 @@ async fn journey_prepare_llm(
             Ok(value) => return Ok(value),
             Err(error) => tracing::warn!(
                 target: "jobgen_journey",
-                %error,
+                error_kind = ai_error_kind(&error.to_string()),
                 "Gemini で診断を直せなかったので MiniMax に分けて直させる"
             ),
         }
@@ -807,7 +807,7 @@ async fn journey_detail_llm(
             Ok(value) => return Ok(value),
             Err(error) => tracing::warn!(
                 target: "jobgen_journey",
-                %error,
+                error_kind = ai_error_kind(&error.to_string()),
                 "Gemini で詳細を直せなかったので MiniMax に分けて直させる"
             ),
         }
@@ -894,7 +894,7 @@ async fn journey_llm(prompt: &str, schema: &Value, temperature: f64) -> anyhow::
             Ok(value) => return Ok(value),
             Err(error) => tracing::warn!(
                 target: "jobgen_journey",
-                %error,
+                error_kind = ai_error_kind(&error.to_string()),
                 "Gemini で直せなかったので MiniMax に直させる"
             ),
         }
@@ -911,7 +911,7 @@ async fn journey_llm(prompt: &str, schema: &Value, temperature: f64) -> anyhow::
                 if matches!(journey_luna_only(), Ok(Some(_))) {
                     return Err(anyhow::anyhow!("luna が答えませんでした: {minimax_error}"));
                 }
-                tracing::warn!(target: "jobgen_journey", error = %minimax_error, "MiniMax が答えなかったので Gemini で作る");
+                tracing::warn!(target: "jobgen_journey", error_kind = ai_error_kind(&minimax_error.to_string()), "MiniMax が答えなかったので Gemini で作る");
                 return jobgen_llm(prompt, schema, temperature)
                     .await
                     .map_err(|e| anyhow::anyhow!("MiniMax: {minimax_error} / Gemini: {e}"));
@@ -939,7 +939,7 @@ async fn journey_llm(prompt: &str, schema: &Value, temperature: f64) -> anyhow::
         // Gemini が使えなくても、読めた下書きがあれば返す (後の検査が止める)。
         Err(gemini_error) => match parsed {
             Some(value) => {
-                tracing::warn!(target: "jobgen_journey", error = %gemini_error, "Gemini が使えないので MiniMax の下書きのまま返す");
+                tracing::warn!(target: "jobgen_journey", error_kind = ai_error_kind(&gemini_error.to_string()), "Gemini が使えないので MiniMax の下書きのまま返す");
                 Ok(value)
             }
             None => Err(anyhow::anyhow!(
@@ -1060,6 +1060,28 @@ fn journey_luna_only() -> Result<Option<super::auto::MiniMax>, String> {
         journey_drafter()
     } else {
         Ok(None)
+    }
+}
+
+/// AI の呼び出しの失敗の種類。ログには本文・応答の文を出さず、種類だけを出す (12-23 再レビュー 1-8)。
+fn ai_error_kind(error: &str) -> &'static str {
+    let has = |words: &[&str]| words.iter().any(|w| error.contains(w));
+    if has(&["429", "RESOURCE_EXHAUSTED", "rate"]) {
+        "rate_limited"
+    } else if has(&["503", "UNAVAILABLE", "overloaded", "529"]) {
+        "busy"
+    } else if has(&["timeout", "タイムアウト", "timed out"]) {
+        "timeout"
+    } else if has(&["通信", "connect"]) {
+        "network"
+    } else if has(&["上限"]) {
+        "budget"
+    } else if has(&["JSON", "json", "読めない"]) {
+        "bad_answer"
+    } else if has(&["鍵", "KEY", "key"]) {
+        "not_configured"
+    } else {
+        "other"
     }
 }
 
@@ -1876,7 +1898,7 @@ async fn jobgen_journey_diagnose_inner(
             false,
         ),
         Err(error) => {
-            tracing::warn!(target: "jobgen_journey", %error, "conflict check failed");
+            tracing::warn!(target: "jobgen_journey", error_kind = ai_error_kind(&error.to_string()), "conflict check failed");
             (Vec::new(), true)
         }
     };
@@ -3016,7 +3038,7 @@ async fn jobgen_journey_note_draft_inner(Json(body): Json<Value>) -> Json<Value>
         }
         tracing::warn!(
             target: "jobgen_journey",
-            topic = %topic,
+            topic_chars = topic.chars().count(),
             issues = quality_issues.len(),
             "note draft quality gate requested repair"
         );
@@ -3432,14 +3454,15 @@ async fn jobgen_journey_posting_draft_inner(Json(body): Json<Value>) -> Json<Val
             &full_text,
             work_address.as_deref(),
         ));
+        // 年齢の数字は本文に書かない (12-23 再レビュー 1-4。人が確かめてから載せる)
+        issues.extend(posting_rules::age_in_public_text_issues(&full_text));
+        issues.extend(posting_rules::workplace_scope_issues(
+            &full_text,
+            &required_terms,
+        ));
         if let Some(rules) = &ng_rules {
             let text = posting_full_text(value);
             for v in rules.detect(&text) {
-                // 年齢は、法令・例外事由の理由が同じ文にあれば載せてよい (審査基準の「年齢」の行)
-                if v.reason.contains("年齢") && posting_rules::age_reason_stated(&text, &v.matched)
-                {
-                    continue;
-                }
                 issues.push(format!(
                     "求人票に使ってはいけない文言「{}」（{}）があります。言い換えるか削除してください。",
                     v.matched, v.reason
@@ -3631,11 +3654,30 @@ async fn jobgen_journey_posting_draft_inner(Json(body): Json<Value>) -> Json<Val
                 json!({"status":"ok","findings":value.get("findings").cloned().unwrap_or(json!([]))})
             }
             Err(error) => {
-                tracing::warn!(target: "jobgen_journey", %error, "criteria review failed");
+                tracing::warn!(target: "jobgen_journey", error_kind = ai_error_kind(&error.to_string()), "criteria review failed");
                 json!({"status":"error","findings":[]})
             }
         }
     };
+    // 年齢の行 (照合済みの事実) と、レビュー基準の確認で指摘された待遇・応募資格の行は、募集要項に
+    // 写さず掲載前に確かめることに回す (12-23 再レビュー 1-4)。
+    let mut withheld = posting_rules::withheld_fact_lines(&prepared.job_facts);
+    let quotes =
+        posting_rules::review_quotes(criteria_review.get("findings").unwrap_or(&Value::Null));
+    withheld.extend(posting_rules::withhold_reviewed_lines(
+        &mut required_terms,
+        &prepared.job_facts,
+        &quotes,
+    ));
+    let mut confirm_notices =
+        posting_rules::confirm_notices(&posting_full_text(&result), &required_terms);
+    let mut withheld_lines: Vec<String> = Vec::new();
+    for (line, notice) in withheld {
+        if !withheld_lines.contains(&line) {
+            withheld_lines.push(line);
+            confirm_notices.push(notice);
+        }
+    }
     // A7: 顧客提示用レポートの材料としてゲート通過済みドラフトをケースに保存する
     {
         let mut store = journey_case_store().lock().await;
@@ -3653,7 +3695,8 @@ async fn jobgen_journey_posting_draft_inner(Json(body): Json<Value>) -> Json<Val
         "approval":"pending",
         "required_terms":posting_rules::required_terms_json(&required_terms),
         "criteria_review":criteria_review,
-        "confirm_notices":posting_rules::confirm_notices(&posting_full_text(&result), &required_terms),
+        "confirm_notices":confirm_notices,
+        "withheld_lines":withheld_lines,
         "llm_calls":llm_calls,
         "finish":finish_info
     }))
@@ -3802,7 +3845,7 @@ async fn run_claim_audit_and_repair(
         {
             Ok(value) => value,
             Err(error) => {
-                tracing::warn!(target: "jobgen_journey", %error, "claim audit skipped");
+                tracing::warn!(target: "jobgen_journey", error_kind = ai_error_kind(&error.to_string()), "claim audit skipped");
                 audit_skipped = true;
                 return (Vec::new(), audit_skipped);
             }
