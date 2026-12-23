@@ -75,6 +75,14 @@ fn withhold_age_lines(term: &mut RequiredTerm) {
     };
     let (kept, withheld): (Vec<&str>, Vec<&str>) =
         value.lines().partition(|line| !has_age_number(line));
+    // 同じ行の知らせがもうあれば重ねない (抜き出しと照合済みの事実の両方から同じ行が来る)
+    let withheld: Vec<&str> = withheld
+        .into_iter()
+        .filter(|line| {
+            let bare = line.trim().trim_start_matches('・');
+            !term.note.as_deref().unwrap_or("").contains(bare)
+        })
+        .collect();
     if !withheld.is_empty() {
         let quoted: Vec<String> = withheld
             .iter()
@@ -713,7 +721,7 @@ pub fn required_terms_prompt_block(terms: &[RequiredTerm]) -> String {
 - 元の求人に書いてある事実・強み (会社負担の資格取得支援、食事の補助、資格手当など) は弱めずに書く。取材で聞くのは、元の求人に無い細かい条件 (対象の資格・上限など) だけ。\n\
 - 節の見出しはその段落の事実を言う (例:「会社負担で介護福祉士の資格を取れる」)。「〜を確認しながら検討できます」「〜について」のような中身の無い見出しを作らない。\n\
 - 文字数を増やすための言い換え・くり返しをしない。勤務時間・休日・研修などのサポートの詳しい説明は、仕事内容か節のどちらか 1 か所だけに書く。\n\
-- 元の求人に残業代 (時間外手当) の支給があるときは、「固定残業代なし」と並べて時間外労働の賃金を別に支給すると書く。元の求人に無いときは書かない。\n\
+- 元の求人に残業代 (時間外手当) の支給があり、本文に「固定残業代なし」と書くときは、同じ所に元の求人の書き方のまま (「残業代支給」など) 書く。「別途」「全額」などを足して言い換えない。元の求人に無いときは書かない (募集要項には元の書き方で出る)。\n\
 - 元の求人に勤務先が入社後に決まる・ほかの事業所があると書いてあるときは、勤務先を 1 か所と言い切らず、そのことを仕事内容に書く。\n\
 - 「祝い金」の語は、元の求人にあっても (資格取得時の祝い金など) 本文・見出し・キャッチに書かない (媒体の禁止表現)。その制度は interview_items に「祝い金の制度を載せる言い方を顧客と決める」として回す。\n\
 - 年齢の数字 (応募の年齢の条件・年齢による昇給の条件・平均年齢など) は、元の求人にあっても本文・見出し・キャッチに書かない。人が確かめてから載せるので、画面が掲載前に確かめることに回す。\n\
@@ -1702,6 +1710,12 @@ pub fn overtime_pay_issues(public_text: &str, terms: &[RequiredTerm]) -> Vec<Str
     else {
         return Vec::new();
     };
+    // 本文が「固定残業代」に触れたときだけ見る (「なし」だけでは時間外の賃金が出るかが伝わらない)。
+    // 触れていなければ、募集要項の「時間外の賃金」の行 (元の書き方) で足りる (12-23: 書かせた言い換えが
+    // 点検で出典なしになり、外すと止まっていた)。
+    if !without_placeholders(public_text).contains("固定残業代") {
+        return Vec::new();
+    }
     let text = without_placeholders(public_text).replace("固定残業代", "");
     if ["残業代", "時間外", "割増", "残業手当"]
         .iter()
@@ -1710,7 +1724,7 @@ pub fn overtime_pay_issues(public_text: &str, terms: &[RequiredTerm]) -> Vec<Str
         return Vec::new();
     }
     vec![format!(
-        "元の求人に「{pay}」とあります。「固定残業代なし」と並べて、時間外労働の賃金を別に支給することを本文に書いてください。"
+        "元の求人に「{pay}」とあります。「固定残業代なし」と書くなら、同じ所に元の求人の書き方のまま「{pay}」と書いてください (言い換えない)。"
     )]
 }
 
@@ -2074,10 +2088,7 @@ mod tests {
     fn overtime_pay_must_be_written_when_source_has_it() {
         let terms = extract_required_terms(FICTIONAL_SOURCE);
         assert!(!overtime_pay_issues("固定残業代はありません。", &terms).is_empty());
-        assert!(
-            overtime_pay_issues("固定残業代はありません。残業代は別途支給します。", &terms)
-                .is_empty()
-        );
+        assert!(overtime_pay_issues("固定残業代はありません。残業代支給。", &terms).is_empty());
         let none = extract_required_terms("固定残業代：なし\n");
         assert!(overtime_pay_issues("固定残業代はありません。", &none).is_empty());
     }

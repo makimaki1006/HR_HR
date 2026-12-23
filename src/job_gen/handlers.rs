@@ -3504,6 +3504,34 @@ async fn jobgen_journey_posting_draft_inner(Json(body): Json<Value>) -> Json<Val
             tracing::warn!(target: "jobgen_journey", before = quality_issues.len(), after = repaired_issues.len(), "repair made posting worse; kept previous draft");
         }
     }
+    // 書き直しても残った指摘のうち、文が特定できるもの (「該当の文」・作成者向けの言葉) は、その文を
+    // 本文から外して取材で確認することへ回し、検査し直して通れば続ける (12-23 再レビュー: 止めた文は確認の欄へ)。
+    if !quality_issues.is_empty() {
+        let sentences = gate_flagged_sentences(&result, &quality_issues);
+        let mut trimmed = result.clone();
+        if !sentences.is_empty()
+            && crate::job_gen::claim_audit::remove_flagged_sentences(&mut trimmed, &sentences)
+            && validate_with_coverage(&trimmed).is_empty()
+        {
+            if let Some(obj) = trimmed.as_object_mut() {
+                let removed = obj.entry("removed_claims").or_insert_with(|| json!([]));
+                if let Some(list) = removed.as_array_mut() {
+                    list.extend(sentences.iter().map(|t| Value::String(t.clone())));
+                }
+                let items = obj.entry("interview_items").or_insert_with(|| json!([]));
+                if let Some(list) = items.as_array_mut() {
+                    for text in &sentences {
+                        list.push(Value::String(format!(
+                            "検査で止めたため本文から外した文: 「{text}」。載せるなら言い方を直し、顧客に確かめてください。"
+                        )));
+                    }
+                }
+            }
+            tracing::warn!(target: "jobgen_journey", removed = sentences.len(), "posting gate: 直せなかった文を本文から外し、取材で確認することに回した");
+            result = trimmed;
+            quality_issues.clear();
+        }
+    }
     if !quality_issues.is_empty() {
         return Json(json!({
             "status":"ok",
@@ -3609,7 +3637,12 @@ async fn jobgen_journey_posting_draft_inner(Json(body): Json<Value>) -> Json<Val
         for term in &required_terms {
             shown.push_str(term.value.as_deref().unwrap_or(""));
         }
-        let unused = posting_rules::unused_source_strengths(&prepared.client_job_source, &shown);
+        // 年齢の行は掲載前に確かめることに回しているので、強みとしては勧めない (12-23 再レビュー 1-4)
+        let unused: Vec<_> =
+            posting_rules::unused_source_strengths(&prepared.client_job_source, &shown)
+                .into_iter()
+                .filter(|s| !posting_rules::has_age_number(s))
+                .collect();
         if !unused.is_empty() {
             if let Some(list) = result
                 .as_object_mut()
@@ -3673,10 +3706,15 @@ async fn jobgen_journey_posting_draft_inner(Json(body): Json<Value>) -> Json<Val
         posting_rules::confirm_notices(&posting_full_text(&result), &required_terms);
     let mut withheld_lines: Vec<String> = Vec::new();
     for (line, notice) in withheld {
-        if !withheld_lines.contains(&line) {
-            withheld_lines.push(line);
+        if withheld_lines.contains(&line) {
+            continue;
+        }
+        // 応募資格・待遇の欄の知らせに同じ行が出ていれば、知らせは重ねない (行は募集要項から外す)
+        let bare = line.trim().trim_start_matches('・').to_string();
+        if !confirm_notices.iter().any(|n| n.contains(&bare)) {
             confirm_notices.push(notice);
         }
+        withheld_lines.push(line);
     }
     // A7: 顧客提示用レポートの材料としてゲート通過済みドラフトをケースに保存する
     {
@@ -3768,6 +3806,38 @@ fn posting_full_text(result: &Value) -> String {
 #[allow(clippy::too_many_arguments)]
 /// 出典の無い主張を含む文を本文から外し、取材で確認することに回す。外した後の案が構造の検査を
 /// 通ったときだけ `result` を置き換えて true を返す。
+/// 検査の指摘から、外せる文を取り出す。「該当の文:「…」」の文と、作成者向けの言葉
+/// (「作成者向けの説明「…」」) を含む本文の文。どちらも本文に字句どおりある文だけ。
+fn gate_flagged_sentences(result: &Value, issues: &[String]) -> Vec<String> {
+    let full = posting_full_text(result);
+    let mut out: Vec<String> = Vec::new();
+    let quoted = regex::Regex::new(r"該当の文:「([^」]{2,300})」").expect("正規表現");
+    let writer = regex::Regex::new(r"作成者向けの説明「([^」]{2,40})」").expect("正規表現");
+    for issue in issues {
+        for cap in quoted.captures_iter(issue) {
+            let text = cap[1].trim().to_string();
+            if full.contains(text.trim_end_matches(['。', '！', '？'])) && !out.contains(&text) {
+                out.push(text);
+            }
+        }
+        for cap in writer.captures_iter(issue) {
+            let word = cap[1].to_string();
+            for sentence in full.split(['。', '\n']) {
+                let sentence = sentence.trim();
+                if sentence.contains(&word)
+                    && !sentence.contains('【')
+                    && !out
+                        .iter()
+                        .any(|o| o.contains(sentence) || sentence.contains(o.as_str()))
+                {
+                    out.push(sentence.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
 fn move_flagged_to_interview(
     result: &mut Value,
     audit: &Value,

@@ -261,11 +261,13 @@ pub fn record_removed_claims(value: &mut Value, claim_texts: &[String]) {
     let Some(obj) = value.as_object_mut() else {
         return;
     };
-    let removed: Vec<Value> = claim_texts
-        .iter()
-        .map(|t| Value::String(t.clone()))
-        .collect();
-    obj.insert("removed_claims".into(), Value::Array(removed));
+    // 先に外した文 (検査で止めた文) があれば残したまま足す
+    let list = obj
+        .entry("removed_claims")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(list) = list.as_array_mut() {
+        list.extend(claim_texts.iter().map(|t| Value::String(t.clone())));
+    }
     let items = obj
         .entry("interview_items")
         .or_insert_with(|| Value::Array(Vec::new()));
