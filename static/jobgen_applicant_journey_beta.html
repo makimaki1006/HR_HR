@@ -1168,8 +1168,14 @@
   function verifiedFacts(){
     return Object.entries(S.data?.facts||{}).filter(([,f])=>f.status==="verified"&&f.value);
   }
+  // 必須記載事項のうち、値があって照合済みの事実と重ならないもの (記載の無い項目は「掲載前に確かめること」へ。12-23)
+  function requiredTermsShown(draft,facts){
+    const flat=v=>String(v).replace(/\s/g,"");
+    return (draft._required_terms||[]).filter(t=>t.value&&!facts.some(([,f])=>flat(f.value).includes(flat(t.value))));
+  }
   function postingDraftMarkdown(draft){
-    const facts=verifiedFacts().map(([k,f])=>`- ${FACT_LABELS[k]||k}: ${f.value}`).join("\n");
+    const vf=verifiedFacts();
+    const facts=vf.map(([k,f])=>`- ${FACT_LABELS[k]||k}: ${f.value}`).concat(requiredTermsShown(draft,vf).map(t=>`- ${t.label}: ${t.value}`)).join("\n");
     const sections=(draft.sections||[]).map((s,i)=>`## ${s.heading}\n\n${s.body_markdown}`).join("\n\n");
     const applied=(draft.applied_countermeasures||[]).map(a=>`- [${a.persona_id}/${a.stage}] ${a.countermeasure_summary} → ${a.where_in_posting}`).join("\n");
     return `※この求人票案はあくまでイメージです。\n\n# ${(draft.catch_copy_options||[])[0]?.text||""}\n\n${draft.headline||""}\n\n## 仕事内容\n\n${draft.job_description_markdown||""}\n\n${sections}\n\n## 募集要項（求人票と照合済みの事実）\n${facts}\n\n---\n反映した診断対策:\n${applied}\n\nSEOキーワード（実測クエリ）: ${(draft.seo_keywords||[]).join(" / ")}\n\n公開前の取材確認:\n${(draft.interview_items||[]).map(i=>`- ${i}`).join("\n")}`;
@@ -1187,7 +1193,7 @@
     const facts=verifiedFacts();
     const badge=key=>{const f=(S.data?.facts||{})[key];return f&&f.status==="verified"&&f.value?`<span class="badge ok">${esc(f.value.length>28?f.value.slice(0,28)+"…":f.value)}</span>`:""};
     const req=facts.map(([k,f])=>`<tr><th>${esc(FACT_LABELS[k]||k)}</th><td>${esc(f.value)}</td></tr>`).join("")
-      +(draft._required_terms||[]).filter(t=>!t.value||!facts.some(([,f])=>String(f.value).replace(/\s/g,"").includes(String(t.value).replace(/\s/g,"")))).map(t=>`<tr><th>${esc(t.label)}</th><td>${t.value?esc(t.value):'<span class="badge warn">元の求人に記載なし（取材で確認）</span>'}</td></tr>`).join("");
+      +requiredTermsShown(draft,facts).map(t=>`<tr><th>${esc(t.label)}</th><td>${esc(t.value)}</td></tr>`).join("");
     const review=draft._criteria_review;
     const findings=(review&&review.findings)||[];
     const reviewHtml=!review?"":review.status!=="ok"

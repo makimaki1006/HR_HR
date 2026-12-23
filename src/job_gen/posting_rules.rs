@@ -113,6 +113,16 @@ pub fn extract_required_terms(source: &str) -> Vec<RequiredTerm> {
 }
 
 /// キャッチコピーは 1 行にする (改行が入ると媒体に貼ったとき崩れる)。
+/// 職種名 (headline) の中黒「・」を取り除く (12-23: 「鋼材の加工・検査スタッフ」が 2 回の直しでも外れず止まった)。
+/// HRハッカーの職種名には記号を入れない決まり。「・」でつないだ語はそのままつなげても読める。
+pub fn tidy_headline(result: &mut Value) {
+    if let Some(Value::String(headline)) = result.get_mut("headline") {
+        if headline.contains('・') {
+            *headline = headline.replace('・', "");
+        }
+    }
+}
+
 pub fn tidy_catch_copies(result: &mut Value) {
     if let Some(list) = result
         .get_mut("catch_copy_options")
@@ -193,11 +203,16 @@ pub fn required_terms_prompt_block(terms: &[RequiredTerm]) -> String {
 \n# 本文に書かないこと・置き場所 (12-22 ユーザー決定)\n\
 - 本文・キャッチ・節は求職者がそのまま読む文だけ。「元の求人には」「求人情報に記載がありません」「確認できません」など、作成者に向けた説明は limitations にだけ書く (本文はそのまま媒体へ貼り付けられる)。\n\
 - 残業・休日出勤は元の求人の記載どおりに書く (取材項目に回さない)。画面で「掲載前に実態を確かめる」注意を別に出す。\n\
-- 給与・休日の訴求はキャッチコピー (原稿の先頭) にまとめ、本文・節の見出しや書き出しで同じ訴求を繰り返さない (募集要項の欄にも出る)。\n\
+- 給与・休日の訴求はキャッチコピー (原稿の先頭) にまとめ、本文・節の見出しや書き出しで同じ訴求を繰り返さない (募集要項の欄にも出る)。キャッチの案1 は給与 (月給の下限など) にする。給与・休日を節の見出しにしない。休日・残業の説明は本文で 1 回だけ書く。\n\
 \n# 審査で直すよう言われたこと (12-23)\n\
 - 本文・節・キャッチに「【取材で確認: 】」を書かない (そのままコピーすると求人に載る)。上の指示で【取材で確認】に置くとあるもの・確認が要ることは、本文では触れず interview_items にだけ書く。\n\
 - 元の求人に無い費用の負担 (会社負担・全額負担・無料・自己負担なし など) を言い切らない。分からないことは interview_items へ。\n\
 - 担当業務の一覧 (例: 受入・出荷、プラント操作、機械メンテナンス) は仕事内容で 1 回だけ書く。節では同じ一覧をくり返さず、1日の流れ・身につくこと・職場の様子など別の内容を書く。\n\
+- 応募者に確認を任せる文 (「選考時にご確認ください」「面接でお尋ねください」など) を書かない。分からないことは本文で触れず interview_items にだけ書く。応募の手続き (メールの連絡・履歴書の持参など) の案内は書いてよい。\n\
+- 元の求人に書いてある事実・強み (会社負担の資格取得支援、ポイントで制服や防寒着と交換できる制度、保養施設など) は弱めずに書く。取材で聞くのは、元の求人に無い細かい条件 (対象の資格・上限など) だけ。\n\
+- 節の見出しはその段落の事実を言う (例:「会社負担でフォークリフトや玉掛けの資格を取れる」)。「〜を確認しながら検討できます」「〜について」のような中身の無い見出しを作らない。\n\
+- 文字数を増やすための言い換え・くり返しをしない。\n\
+- 年齢の条件 (18歳以上・35歳以下など) は、元の求人にある理由 (労働基準法・例外事由3号のイ・定年など) を同じ文に書く。理由の無い年齢の条件は書かない。年齢を節の見出しにしない。\n\
 - キャッチコピー案は案ごとに別の訴求にする (案1 は給与、案2 は休日、案3 は仕事内容 のように)。同じ言葉 (土日休み など) を 2 つの案に入れない。1 つの案の中でも同じ言葉をくり返さない。\n",
     );
     out
@@ -412,8 +427,18 @@ pub fn writer_note_issues(text: &str) -> Vec<String> {
 }
 
 /// 作成したうえで掲載前に確かめてほしい箇所 (12-22 ユーザー決定: 残業・休日出勤は書いたうえで注意を出す)。
-pub fn confirm_notices(text: &str) -> Vec<String> {
+pub fn confirm_notices(text: &str, terms: &[RequiredTerm]) -> Vec<String> {
     let mut out = Vec::new();
+    // 元の求人に記載の無い必須記載事項は、募集要項 (コピーされる範囲) に出さずここに出す (12-23 審査 2 回目)
+    for term in terms
+        .iter()
+        .filter(|t| t.value.is_none() && t.label != "定年")
+    {
+        out.push(format!(
+            "{}は元の求人に記載がありません。顧客に確かめて、掲載前に記載してください。",
+            term.label
+        ));
+    }
     if text.contains("残業") || text.contains("休日出勤") {
         out.push(
             "残業・休日出勤の記載は元の求人をもとに作成した文です。頻度・時間の実態を顧客に確かめてから掲載してください。"
@@ -556,25 +581,31 @@ pub fn unsupported_cost_claim_issues(
         "無料",
     ];
     let text = without_placeholders(public_text);
+    // 元の求人が資格取得の費用を会社が持つと書いていれば、本文の言い方 (全額負担など) は根拠がある
+    let source_fact = source
+        .split(['\n', '。'])
+        .find(|line| line.contains("資格") && WORDS.iter().any(|w| line.contains(w)));
     let mut issues: Vec<String> = WORDS
         .iter()
-        .filter(|w| text.contains(*w) && !source.contains(*w))
+        .filter(|w| text.contains(*w) && !source.contains(*w) && source_fact.is_none())
         .map(|w| {
             format!(
                 "「{w}」は元の求人に書かれていません。費用の負担は言い切らず、本文から外して取材で確認する項目にしてください。"
             )
         })
         .collect();
-    // 本文で費用の負担を言い切りながら、取材でも費用の負担を聞いている (食い違い。12-23 審査)
-    let asked = interview_items
-        .iter()
-        .any(|item| item.contains("負担") || item.contains("費用"));
-    if asked {
-        for w in WORDS.iter().filter(|w| text.contains(*w)) {
-            issues.push(format!(
-                "本文で「{w}」と言い切りながら、取材で確認する項目でも費用の負担を聞いています。元の求人に書かれていれば取材の項目から外し、書かれていなければ本文から外してください。"
-            ));
-        }
+    // 元の求人にある費用負担の事実は弱めずに書く (12-23 審査 2 回目: 元の求人に「会社負担で資格取得も支援」と
+    // あるのに、本文が「費用の扱いは選考時にご確認ください」に弱まった)。
+    // 言い方 (「会社が全額負担」など) は問わず、資格取得の費用を会社が持つことが本文にあればよい。
+    // 資格取得以外の「無料」(ドリンク・駐車場など) は対象にしない。
+    let _ = interview_items;
+    const ACCEPT: &[&str] = &["会社が負担", "会社が全額", "会社が費用", "会社で負担"];
+    let written = WORDS.iter().chain(ACCEPT).any(|w| text.contains(*w));
+    if let (Some(line), false) = (source_fact, written) {
+        issues.push(format!(
+            "元の求人に「{}」と書かれています。本文でも弱めずに、資格取得の費用は会社が負担すると書いてください。取材で聞くのは、対象の資格や上限などの細かい条件だけにしてください。",
+            line.trim()
+        ));
     }
     issues
 }
@@ -662,6 +693,219 @@ pub fn catch_overlap_issues(catches: &[String]) -> Vec<String> {
     issues.sort();
     issues.dedup();
     issues
+}
+
+/// 応募者に確認を任せる文 (12-23 審査 2 回目)。分からないことは本文に書かず、取材で確認することにだけ出す。
+/// 応募の手続きの案内 (メールの確認・履歴書の持参など) は残してよい。
+pub fn delegation_issues(public_text: &str) -> Vec<String> {
+    const PHRASES: &[&str] = &[
+        "選考時に",
+        "選考の際に",
+        "面接でお尋ね",
+        "面接時にお尋ね",
+        "面接でご確認",
+        "面接時にご確認",
+        "面接で確認",
+        "ご質問ください",
+        "お尋ねください",
+        "お尋ねいただけ",
+        "お問い合わせください",
+        "ご確認いただけ",
+        "ご確認ください",
+        "ご相談ください",
+    ];
+    const PROCEDURE: &[&str] = &[
+        "メール",
+        "迷惑",
+        "履歴書",
+        "持参",
+        "書類",
+        "応募フォーム",
+        "応募ボタン",
+    ];
+    let text = without_placeholders(public_text);
+    let mut issues = Vec::new();
+    for sentence in text.split(['。', '\n', '！', '？']) {
+        let s = sentence.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let Some(hit) = PHRASES.iter().find(|p| s.contains(*p)) else {
+            continue;
+        };
+        if PROCEDURE.iter().any(|w| s.contains(w)) {
+            continue;
+        }
+        issues.push(format!(
+            "応募者に確認を任せる文があります (「{hit}」):「{s}」。分からないことは本文に書かず、取材で確認する項目 (interview_items) にだけ入れてください。"
+        ));
+    }
+    issues
+}
+
+/// 応募者の得になる中身の無い見出し (12-23 審査 2 回目:「月給の条件を確認しながら検討できます」)。
+/// 見出しはその段落の事実を言う。
+pub fn empty_heading_issues(headings: &[String]) -> Vec<String> {
+    const EMPTY: &[&str] = &[
+        "確認しながら",
+        "確認できます",
+        "ご確認",
+        "検討できます",
+        "ご検討",
+        "ご質問",
+        "について",
+        "気になる",
+        "ご案内",
+    ];
+    headings
+        .iter()
+        .filter_map(|h| {
+            EMPTY.iter().find(|w| h.contains(*w)).map(|w| {
+                format!(
+                    "見出し「{h}」に中身がありません (「{w}」)。見出しはその段落の事実 (例:「会社負担でフォークリフトや玉掛けの資格を取れる」) を言ってください。"
+                )
+            })
+        })
+        .collect()
+}
+
+/// 元の求人の強み (待遇・福利厚生などの箇条) のうち、求人票案のどこにも出てこないもの (12-23 審査 2 回目:
+/// 前の案にあったポイント交換の制度が消えた)。作成者向けのメモに出す。
+pub fn unused_source_strengths(source: &str, posting_all_text: &str) -> Vec<String> {
+    const SKIP: &[&str] = &[
+        "歓迎",
+        "OK",
+        "ＯＫ",
+        "活躍",
+        "定年",
+        "募集",
+        "求めて",
+        "の方",
+        "大歓迎",
+        "社会保険",
+        "雇用保険",
+        "労災保険",
+        "健康保険",
+        "厚生年金",
+    ];
+    const STRENGTH: &[&str] = &[
+        "制度",
+        "支給",
+        "手当",
+        "完備",
+        "補助",
+        "利用",
+        "交換",
+        "賞与",
+        "昇給",
+        "退職金",
+        "見舞",
+        "施設",
+        "負担",
+        "支援",
+        "休暇",
+        "寮",
+        "社宅",
+    ];
+    const GENERIC: &[&str] = &[
+        "制度",
+        "支給",
+        "有り",
+        "あり",
+        "有",
+        "等",
+        "完備",
+        "利用可",
+        "の",
+    ];
+    let compact = |t: &str| -> String { t.chars().filter(|c| c.is_alphanumeric()).collect() };
+    let posting = compact(posting_all_text);
+    let mut out: Vec<String> = Vec::new();
+    // 行の途中で切れた文 (「〜という制度は」「〜など」で終わる行) は次の行とつなぐ
+    let mut lines: Vec<String> = Vec::new();
+    let mut carry = String::new();
+    for raw in source.split(['\n', '。']) {
+        let t = raw.trim();
+        carry.push_str(t);
+        if t.ends_with(['は', '、', 'や', 'で', 'の']) || t.ends_with("など") {
+            continue;
+        }
+        lines.push(std::mem::take(&mut carry));
+    }
+    if !carry.is_empty() {
+        lines.push(carry);
+    }
+    for raw in &lines {
+        let line = raw
+            .trim()
+            .trim_start_matches(['・', '＊', '*', '■', '●', '-', 'A', '.', ' ', '　'])
+            .trim();
+        // 欄の見出し (【…】) と「…なし」の行は強みではない
+        if line.contains('【')
+            || line.contains('】')
+            || line.ends_with("なし")
+            || line.ends_with("無し")
+        {
+            continue;
+        }
+        let len = line.chars().count();
+        if !(4..=80).contains(&len) {
+            continue;
+        }
+        if SKIP.iter().any(|w| line.contains(w)) || !STRENGTH.iter().any(|w| line.contains(w)) {
+            continue;
+        }
+        let mut core = compact(line);
+        for g in GENERIC {
+            core = core.replace(g, "");
+        }
+        let chars: Vec<char> = core.chars().collect();
+        if chars.len() < 2 {
+            continue;
+        }
+        // 短い項目 (「夏季休暇」など) は 2 字、長い項目は 3 字の並びで本文と照らす
+        let span = if chars.len() <= 4 { 2 } else { 3 };
+        let used = (0..=chars.len() - span).any(|i| {
+            let w: String = chars[i..i + span].iter().collect();
+            posting.contains(&w)
+        });
+        if !used && !out.iter().any(|o| o == line) {
+            out.push(line.to_string());
+        }
+    }
+    out.truncate(8);
+    out
+}
+
+/// 年齢の条件を書いた文のどれかに、載せてよい理由 (法令による制限・例外事由・定年) が書かれているか
+/// (同じ条件を見出しでくり返した場合も、本文で理由を書いていれば通す)。
+/// 審査基準の「年齢」の行: 例外事由に当たる場合のみ理由を明記して記載可。
+pub fn age_reason_stated(text: &str, matched: &str) -> bool {
+    const REASONS: &[&str] = &[
+        "例外事由",
+        "労働基準法",
+        "法令",
+        "定年",
+        "長期勤続",
+        "深夜業",
+        "年少者",
+    ];
+    text.split(['。', '\n'])
+        .filter(|s| s.contains(matched))
+        .any(|s| REASONS.iter().any(|r| s.contains(r)))
+}
+
+/// キャッチ案 1 に給与の金額があるか (12-22 ユーザー決定: 給与と休日はキャッチコピーで伝える。
+/// 12-23 の作り直しで、案 1〜3 のどれにも給与が入らなかった)。元の求人に金額が無いときは問わない。
+pub fn catch_salary_issues(catches: &[String], source: &str) -> Vec<String> {
+    let has_amount =
+        |t: &str| t.contains("万円") || (t.contains('円') && t.chars().any(|c| c.is_ascii_digit()));
+    match catches.first() {
+        Some(first) if has_amount(source) && !has_amount(first) => vec![format!(
+            "キャッチコピー案 1 に給与の金額がありません (「{first}」)。案 1 は月給の下限などの給与にしてください。"
+        )],
+        _ => Vec::new(),
+    }
 }
 
 /// 確認役に基準で見させる依頼文。
@@ -797,9 +1041,6 @@ mod tests {
             &none
         )
         .is_empty());
-        // 根拠があっても、取材で費用の負担を聞いていれば食い違い
-        let asked = vec!["資格取得の費用負担を教えてください".to_string()];
-        assert!(!unsupported_cost_claim_issues(claim, "資格取得費用は会社負担", &asked).is_empty());
     }
 
     #[test]
@@ -824,6 +1065,119 @@ mod tests {
             "金属資源のリサイクルを支える".to_string(),
         ];
         assert!(catch_overlap_issues(&ok).is_empty());
+    }
+
+    #[test]
+    fn delegation_is_flagged_but_procedure_is_kept() {
+        assert!(!delegation_issues("費用の扱いは選考時にご確認ください。").is_empty());
+        assert!(!delegation_issues("気になる点は面接でお尋ねいただけます。").is_empty());
+        assert!(delegation_issues(
+            "迷惑メールフォルダもご確認ください。面接時には履歴書をご持参ください。"
+        )
+        .is_empty());
+        assert!(delegation_issues("資格取得の費用は会社負担です。").is_empty());
+    }
+
+    #[test]
+    fn weakened_source_fact_is_flagged() {
+        let none: Vec<String> = Vec::new();
+        let src = "会社負担で資格取得も支援！";
+        assert!(!unsupported_cost_claim_issues(
+            "資格取得支援制度があります。費用の扱いは未定です。",
+            src,
+            &none
+        )
+        .is_empty());
+        assert!(
+            unsupported_cost_claim_issues("資格取得は会社負担で支援します。", src, &none)
+                .is_empty()
+        );
+        assert!(unsupported_cost_claim_issues(
+            "資格取得の費用は会社が全額負担します。",
+            src,
+            &none
+        )
+        .is_empty());
+        // 資格取得以外の「無料」は対象にしない
+        assert!(unsupported_cost_claim_issues(
+            "資格取得支援制度があります。",
+            "無料ドリンク自販機あり",
+            &none
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn empty_heading_is_flagged() {
+        assert!(
+            !empty_heading_issues(&["月給の条件を確認しながら検討できます".to_string()]).is_empty()
+        );
+        assert!(empty_heading_issues(&[
+            "会社負担でフォークリフトや玉掛けの資格を取れる".to_string()
+        ])
+        .is_empty());
+    }
+
+    #[test]
+    fn unused_strengths_are_listed() {
+        let src = "【福利厚生】\n・作業服、安全靴等支給\n・保養施設(エクシブの利用可)\n・未経験歓迎！\nポイントの範囲内で制服や防寒着、空調服など好きな商品と交換できる";
+        let unused = unused_source_strengths(src, "作業服や安全靴を支給します。");
+        assert!(unused.iter().any(|u| u.contains("保養施設")));
+        assert!(unused.iter().any(|u| u.contains("防寒着")));
+        assert!(!unused.iter().any(|u| u.contains("作業服")));
+        assert!(!unused.iter().any(|u| u.contains("未経験")));
+    }
+
+    #[test]
+    fn missing_terms_go_to_confirm_notices() {
+        let terms = vec![
+            RequiredTerm {
+                label: "試用期間",
+                value: Some("なし".into()),
+            },
+            RequiredTerm {
+                label: "受動喫煙の防止措置",
+                value: None,
+            },
+        ];
+        let notes = confirm_notices("", &terms);
+        assert!(notes.iter().any(|n| n.contains("受動喫煙")));
+        assert!(!notes.iter().any(|n| n.contains("試用期間")));
+    }
+
+    #[test]
+    fn age_needs_reason_in_same_sentence() {
+        assert!(age_reason_stated(
+            "応募条件は18歳以上（労働基準法による）です。",
+            "18歳以上"
+        ));
+        assert!(!age_reason_stated("応募条件は18歳以上。", "18歳以上"));
+        assert!(age_reason_stated(
+            "18歳以上が対象\n応募条件は18歳以上です（労働基準法）。",
+            "18歳以上"
+        ));
+        assert!(age_reason_stated(
+            "35歳以下の方（長期勤続によるキャリア形成のため／例外事由3号のイ）",
+            "35歳以下"
+        ));
+    }
+
+    #[test]
+    fn headline_middle_dot_is_removed() {
+        let mut v = json!({"headline": "鋼材の加工・検査スタッフ"});
+        tidy_headline(&mut v);
+        assert_eq!(v["headline"], "鋼材の加工検査スタッフ");
+        assert!(headline_issues("鋼材の加工検査スタッフ").is_empty());
+    }
+
+    #[test]
+    fn catch_one_needs_salary() {
+        let src = "月給 30万円 以上";
+        assert!(!catch_salary_issues(&["鉄資源の再生を支える仕事".into()], src).is_empty());
+        assert!(catch_salary_issues(&["月給30万円以上・残業代支給".into()], src).is_empty());
+        assert!(
+            catch_salary_issues(&["鉄資源の再生を支える仕事".into()], "給与は面談で").is_empty()
+        );
     }
 
     #[test]

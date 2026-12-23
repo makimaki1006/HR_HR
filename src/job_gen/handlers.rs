@@ -3286,6 +3286,18 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
             );
         }
         issues.extend(posting_rules::repeated_content_issues(&body_text));
+        issues.extend(posting_rules::delegation_issues(&full_text));
+        let headings: Vec<String> = value
+            .get("sections")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|s| s.get("heading").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        issues.extend(posting_rules::empty_heading_issues(&headings));
         let catches: Vec<String> = value
             .get("catch_copy_options")
             .and_then(Value::as_array)
@@ -3297,12 +3309,22 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
             })
             .unwrap_or_default();
         issues.extend(posting_rules::catch_overlap_issues(&catches));
+        issues.extend(posting_rules::catch_salary_issues(
+            &catches,
+            &prepared.client_job_source,
+        ));
         issues.extend(posting_rules::location_issues(
             &full_text,
             work_address.as_deref(),
         ));
         if let Some(rules) = &ng_rules {
-            for v in rules.detect(&posting_full_text(value)) {
+            let text = posting_full_text(value);
+            for v in rules.detect(&text) {
+                // 年齢は、法令・例外事由の理由が同じ文にあれば載せてよい (審査基準の「年齢」の行)
+                if v.reason.contains("年齢") && posting_rules::age_reason_stated(&text, &v.matched)
+                {
+                    continue;
+                }
                 issues.push(format!(
                     "求人票に使ってはいけない文言「{}」（{}）があります。言い換えるか削除してください。",
                     v.matched, v.reason
@@ -3311,6 +3333,7 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
         }
         issues
     };
+    posting_rules::tidy_headline(&mut result);
     let mut quality_issues = validate_with_coverage(&result);
     for _ in 0..2 {
         if quality_issues.is_empty() {
@@ -3333,6 +3356,7 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
         llm_calls += 1;
         journey::normalize_evidence_aliases(&mut repaired);
         journey::ensure_interview_placeholder(&mut repaired);
+        posting_rules::tidy_headline(&mut repaired);
         let repaired_issues = validate_with_coverage(&repaired);
         // 直した結果が元より悪ければ (指摘が増えた)、直す前の案を残す (12-22)。
         if repaired_issues.len() <= quality_issues.len() {
@@ -3437,6 +3461,29 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
     // 本文に残った【取材で確認: …】は取材で確認すること (interview_items) に移す (12-23 審査)
     posting_rules::move_placeholders_to_interview(&mut result);
     posting_rules::add_missing_terms_to_interview(&mut result, &required_terms);
+    // 元の求人の強みで、本文にも募集要項にも出ていないものを作成者向けのメモに出す (12-23 審査 2 回目)
+    {
+        let mut shown = posting_full_text(&result);
+        for fact in &prepared.job_facts {
+            shown.push_str(&fact.to_string());
+        }
+        for term in &required_terms {
+            shown.push_str(term.value.as_deref().unwrap_or(""));
+        }
+        let unused = posting_rules::unused_source_strengths(&prepared.client_job_source, &shown);
+        if !unused.is_empty() {
+            if let Some(list) = result
+                .as_object_mut()
+                .map(|o| o.entry("limitations").or_insert_with(|| json!([])))
+                .and_then(Value::as_array_mut)
+            {
+                list.push(Value::String(format!(
+                    "元の求人の強みで、本文にも募集要項にも出ていないもの: {}",
+                    unused.join(" ／ ")
+                )));
+            }
+        }
+    }
     posting_rules::tidy_catch_copies(&mut result);
     // レビュー基準での確認 (12-22)。合否はユーザーが決めるので、指摘を並べるだけ。
     let criteria_review = {
@@ -3478,7 +3525,7 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
         "approval":"pending",
         "required_terms":posting_rules::required_terms_json(&required_terms),
         "criteria_review":criteria_review,
-        "confirm_notices":posting_rules::confirm_notices(&posting_full_text(&result)),
+        "confirm_notices":posting_rules::confirm_notices(&posting_full_text(&result), &required_terms),
         "llm_calls":llm_calls,
         "finish":finish_info
     }))
