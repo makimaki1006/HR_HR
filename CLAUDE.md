@@ -559,6 +559,7 @@ turso db shell salesnow "SELECT COUNT(*) FROM v2_salesnow_companies"
 | [`docs/maintenance_posting_mesh1km.md`](docs/maintenance_posting_mesh1km.md) | posting_mesh1km メンテ |
 | [`docs/flow_ctas_restore.md`](docs/flow_ctas_restore.md) | ★ 5/1 後の CTAS 戻し手順 |
 | [`docs/sales_kpi_sync_switchover.md`](docs/sales_kpi_sync_switchover.md) | 営業KPI のシートの日次同期を GitHub Actions から HR_HR (`src/sales_kpi_sync/`) に切り替える手順・戻し方 (2026-12-23) |
+| [`docs/consulting_sheet_switchover.md`](docs/consulting_sheet_switchover.md) | コンサルKPI の `CS_` の 15 枚を専用のスプレッドシートに移す手順・戻し方・読んでいる所の一覧 (設定 `CONSULTING_SPREADSHEET_ID` / `CONSULTING_WRITE_SPREADSHEET_ID`、2026-12-24) |
 | [`docs/contract_audit_2026_04_23.md`](docs/contract_audit_2026_04_23.md) | 全タブ契約監査 (Mismatch #1-#5) |
 | [`docs/qa_integration_round_1_3.md`](docs/qa_integration_round_1_3.md) | Round 1-3 QA 統合 |
 

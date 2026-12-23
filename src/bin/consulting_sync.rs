@@ -1,11 +1,16 @@
 //! コンサルKPI の夜の更新の段を、書かずに作る (Python と比べるため)。
 //!
 //! ```sh
-//! cargo run --release --bin consulting_sync -- --dump 出力.json [--today YYYY-MM-DD] [--previous 前回.json]
+//! cargo run --release --bin consulting_sync -- --dump 出力.json [--today YYYY-MM-DD]
+//!     [--previous 前回.json | --previous-from-sheet]
 //! ```
 //!
-//! `--previous` は今のシートの CS_担当履歴・CS_プロパティ履歴 (`{"表の名前": {"cols": [...], "rows": [[...] または {...}]}}`)。
-//! 納品管理から外れた取引の履歴の行を、ここから引き継ぐ (Python と同じ)。
+//! 前回の表は、今の取引に無い取引 (まとめられた・別のパイプラインへ移った・消された) の履歴の行を引き継ぐのに使う (Python と同じ)。
+//! - `--previous`: `{"表の名前": {"cols": [...], "rows": [[...] または {...}]}}` (CS_担当履歴・CS_プロパティ履歴・CS_メタ)
+//! - `--previous-from-sheet`: 書き先のシート (`CONSULTING_WRITE_SPREADSHEET_ID` → `CONSULTING_SPREADSHEET_ID` →
+//!   `SPREADSHEET_ID`) から同じ 3 枚を読む (読むだけ)。鍵は `GOOGLE_SA_KEY_B64`
+//!
+//! 前回の表を渡したときだけ、前回の表と取引の数を確かめ、通れば `ready_to_write=true` を出す。
 //!
 //! いまは C1 (CS_取引・CS_顧客・CS_担当履歴・CS_プロパティ履歴)。シートには書かない。
 //! `--dump` は作った表を JSON に出す (実データが入るので、リポジトリの外に置く)。環境変数は `HUBSPOT_ACCESS_TOKEN`。
@@ -41,16 +46,20 @@ async fn main() {
                 .with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).expect("日本時間"))
                 .date_naive()
         });
-    let previous = value("--previous").map(|p| {
-        let v: serde_json::Value = std::fs::read(&p)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_else(|| {
-                eprintln!("{p} を読めません");
-                std::process::exit(2)
-            });
-        read_previous(&v)
-    });
+    let previous = if args.iter().any(|a| a == "--previous-from-sheet") {
+        Some(previous_from_sheet().await)
+    } else {
+        value("--previous").map(|p| {
+            let v: serde_json::Value = std::fs::read(&p)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_else(|| {
+                    eprintln!("{p} を読めません");
+                    std::process::exit(2)
+                });
+            read_previous(&v)
+        })
+    };
     match rust_dashboard::consulting_sync::build_c1(&hubspot, today, previous.as_ref()).await {
         Ok(o) => {
             for w in &o.warnings {
@@ -63,8 +72,8 @@ async fn main() {
                 println!("[table] {name}: {} 行 × {} 列", t.rows.len(), t.cols.len());
             }
             println!(
-                "[result] status=ok hubspot_requests={} took={}s houjin_mismatch={} despiked={}",
-                o.hubspot_requests, o.took_secs, o.houjin_mismatch, o.despiked
+                "[result] status=ok ready_to_write={} hubspot_requests={} took={}s houjin_mismatch={} despiked={}",
+                o.ready_to_write, o.hubspot_requests, o.took_secs, o.houjin_mismatch, o.despiked
             );
             if let Some(path) = value("--dump") {
                 std::fs::write(&path, serde_json::to_vec(&o).unwrap_or_default())
@@ -78,13 +87,45 @@ async fn main() {
     }
 }
 
+const META: &str = "CS_メタ";
+
+/// 書き先のシートから前回の表を読む (読むだけ)。読めなければ止める
+async fn previous_from_sheet() -> rust_dashboard::consulting_sync::Previous {
+    use rust_dashboard::consulting_sync::{Previous, Table, CARRIED_TABLES};
+    use rust_dashboard::db::sheets_client::{consulting_write_spreadsheet_id, SheetsClient};
+    let Some(id) = consulting_write_spreadsheet_id() else {
+        eprintln!("書き先のシートの設定がありません");
+        std::process::exit(2)
+    };
+    let sheets = SheetsClient::from_env_for(id).unwrap_or_else(|e| {
+        eprintln!("シートのクライアントを作れません: {e}");
+        std::process::exit(2)
+    });
+    let mut previous = Previous::default();
+    for name in CARRIED_TABLES.iter().copied().chain([META]) {
+        let (cols, mut rows) = sheets.get_sheet_as_table(name).await.unwrap_or_else(|e| {
+            eprintln!("{name} を読めません: {e}");
+            std::process::exit(2)
+        });
+        // 末尾の空のセルは返ってこないので、列の数にそろえる
+        for r in rows.iter_mut() {
+            r.resize(cols.len().max(r.len()), String::new());
+        }
+        let t = Table { cols, rows };
+        if name == META {
+            previous.read_meta(&t);
+        } else {
+            previous.tables.insert(name.to_string(), t);
+        }
+    }
+    previous
+}
+
 /// `{"表": {"cols": [...], "rows": [[...] または {列: 値}]}}` を読む
-fn read_previous(
-    v: &serde_json::Value,
-) -> std::collections::HashMap<String, rust_dashboard::consulting_sync::Table> {
-    use rust_dashboard::consulting_sync::{Table, CARRIED_TABLES};
-    let mut out = std::collections::HashMap::new();
-    for name in CARRIED_TABLES {
+fn read_previous(v: &serde_json::Value) -> rust_dashboard::consulting_sync::Previous {
+    use rust_dashboard::consulting_sync::{Previous, Table, CARRIED_TABLES};
+    let mut out = Previous::default();
+    for name in CARRIED_TABLES.iter().copied().chain([META]) {
         let Some(t) = v.get(name) else { continue };
         let cols: Vec<String> = t
             .get("cols")
@@ -114,7 +155,12 @@ fn read_previous(
                     .collect()
             })
             .unwrap_or_default();
-        out.insert(name.to_string(), Table { cols, rows });
+        let t = Table { cols, rows };
+        if name == META {
+            out.read_meta(&t);
+        } else {
+            out.tables.insert(name.to_string(), t);
+        }
     }
     out
 }

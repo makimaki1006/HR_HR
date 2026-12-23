@@ -1209,6 +1209,27 @@ impl HubSpotClient {
         to: &str,
         ids: &[String],
     ) -> Result<std::collections::HashMap<String, Vec<String>>, HubSpotError> {
+        self.association_ids(from, to, ids, false).await
+    }
+
+    /// `batch_association_ids` と同じだが、「関連が無い」(`NO_ASSOCIATIONS_FOUND`) 以外の失敗が
+    /// 1 件でもあれば `Err` にする (一部だけ読めた関連で表を作らないため)。
+    pub async fn batch_association_ids_strict(
+        &self,
+        from: &str,
+        to: &str,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<String>>, HubSpotError> {
+        self.association_ids(from, to, ids, true).await
+    }
+
+    async fn association_ids(
+        &self,
+        from: &str,
+        to: &str,
+        ids: &[String],
+        strict: bool,
+    ) -> Result<std::collections::HashMap<String, Vec<String>>, HubSpotError> {
         check_object(from)?;
         check_object(to)?;
         for id in ids {
@@ -1222,6 +1243,25 @@ impl HubSpotClient {
                 "inputs": chunk.iter().map(|id| json!({ "id": id })).collect::<Vec<_>>(),
             });
             let v = self.send(Method::POST, &path, &[], Some(&body)).await?;
+            if strict {
+                let failed = v
+                    .get("errors")
+                    .and_then(Value::as_array)
+                    .map(|e| {
+                        e.iter()
+                            .filter(|e| {
+                                e.get("subCategory").and_then(Value::as_str)
+                                    != Some("crm.associations.NO_ASSOCIATIONS_FOUND")
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if failed > 0 {
+                    return Err(HubSpotError::Decode(format!(
+                        "関連を読めなかったものがあります ({failed} 件)"
+                    )));
+                }
+            }
             for r in batch_results(&v, "batch association ids")? {
                 let Some(from_id) = r.pointer("/from/id").and_then(id_string) else {
                     continue;

@@ -58,11 +58,15 @@ impl Table {
 /// 履歴の 2 表のうち、前回の表から行を引き継ぐもの
 pub const CARRIED_TABLES: [&str; 2] = ["CS_担当履歴", "CS_プロパティ履歴"];
 
-/// 納品管理から外れた取引の履歴の行を、前回の表 (今のシート) から引き継ぐ。
+/// 今の納品管理の取引に無い取引の履歴の行を、前回の表 (書き先のシートの今の中身) から引き継ぐ。
 ///
-/// Python は担当・プロパティの履歴を前回のファイルに足していくので、パイプラインから外れた取引の行も
-/// 表に残り続ける。同じ表にするため、今の取引に無い取引の行を前回の並びのまま末尾に足す
-/// (画面はこの 2 表を取引ごとに読み、取引の中の並びだけを使う)。足した行の数を返す。
+/// Python は担当・プロパティの履歴を前回のファイルに足していくので、今の取引に無くなった取引の行も
+/// 表に残り続ける。無くなるのは、別の取引にまとめられた (古い ID が残る)・別のパイプラインへ移った・
+/// 消された、のどれか。同じ表にするため、今の取引に無い取引の行を前回の並びのまま末尾に足す。
+///
+/// まとめられた取引は、ほぼ同じ履歴が古い ID と新しい ID の両方に残る (Python の表も同じ)。
+/// 画面 (コンサルKPI・案件管理) はこの 2 表を今の CS_取引 にある取引 ID で引くので、古い ID の行は
+/// 数に入らない。表を取引をまたいで足すと二重になる。足した行の数を返す。
 pub fn carry_over(
     table: &mut Table,
     previous: &Table,
@@ -92,6 +96,81 @@ pub fn carry_over(
     Ok(n)
 }
 
+/// 前回の表 (書き先のシートの今の中身)。履歴の 2 表と、前回書いた行数 (`CS_メタ` の `行数:<表>`)。
+#[derive(Debug, Default)]
+pub struct Previous {
+    pub tables: HashMap<String, Table>,
+    pub recorded_rows: HashMap<String, usize>,
+}
+
+impl Previous {
+    /// `CS_メタ` (1 列目が項目、2 列目が値) から `行数:<表>` を読む
+    pub fn read_meta(&mut self, meta: &Table) {
+        for r in &meta.rows {
+            let (Some(k), Some(v)) = (r.first(), r.get(1)) else {
+                continue;
+            };
+            if let (Some(name), Ok(n)) = (k.strip_prefix("行数:"), v.trim().parse::<usize>()) {
+                self.recorded_rows.insert(name.to_string(), n);
+            }
+        }
+    }
+}
+
+/// 前回の表が、引き継ぎに使える形か。使えなければ理由を返す。
+///
+/// 今ある取引の行は毎回 HubSpot から作るので、前回の表から失われるのは今の取引に無い取引の行だけ。
+/// ただし一度落ちると次の回でも戻らないので、表が無い・見出しだけ・途中まで・列が違うときは止める。
+/// 途中までかは、読んだ行数と前回書いた行数 (`CS_メタ`) が同じかで見る。
+pub fn check_previous(name: &str, cols: &[String], previous: &Previous) -> Result<(), String> {
+    let Some(prev) = previous.tables.get(name) else {
+        return Err(format!("{name}: 前回の表を読めていません"));
+    };
+    if prev.cols != cols {
+        return Err(format!(
+            "{name}: 前回の表の列が今の表と違います (前回 {} 列・今 {} 列)",
+            prev.cols.len(),
+            cols.len()
+        ));
+    }
+    if prev.rows.is_empty() {
+        return Err(format!("{name}: 前回の表に行がありません"));
+    }
+    match previous.recorded_rows.get(name) {
+        None => Err(format!("{name}: 前回書いた行数が CS_メタ にありません")),
+        Some(&n) if n != prev.rows.len() => Err(format!(
+            "{name}: 前回の表が途中までしか読めていません ({} 行。前回書いたのは {n} 行)",
+            prev.rows.len()
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+/// C1 が止まった理由
+#[derive(Debug)]
+pub enum C1Error {
+    HubSpot(HubSpotError),
+    /// 読み取りが足りない・前回の表が使えないなど。書かずに止める
+    Stopped(String),
+}
+
+impl std::fmt::Display for C1Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HubSpot(e) => write!(f, "HubSpot: {e}"),
+            Self::Stopped(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+impl std::error::Error for C1Error {}
+
+impl From<HubSpotError> for C1Error {
+    fn from(e: HubSpotError) -> Self {
+        Self::HubSpot(e)
+    }
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct C1Outcome {
     pub tables: Vec<(String, Table)>,
@@ -101,6 +180,8 @@ pub struct C1Outcome {
     pub houjin_mismatch: usize,
     /// 前回の表から引き継いだ行 (表の名前, 行数)
     pub carried: Vec<(String, usize)>,
+    /// 書いてよい形か。前回の表を渡して確かめが通ったときだけ true (書く段はこれが true でなければ書かない)
+    pub ready_to_write: bool,
     pub despiked: usize,
 }
 
@@ -135,12 +216,14 @@ fn id_of(v: Option<&Value>) -> Option<String> {
 }
 
 /// 納品管理パイプラインの取引を全部 (ID の昇順)
-async fn fetch_deals(hs: &mut Hs<'_>) -> Result<Vec<DealRaw>, HubSpotError> {
+/// 検索の総数 (`total`) と取った数が違えば止める。0 件も止める。
+async fn fetch_deals(hs: &mut Hs<'_>) -> Result<Vec<DealRaw>, C1Error> {
     let fg = json!([{"filters": [{"propertyName": "pipeline", "operator": "EQ", "value": PIPELINE_NOUHIN}]}]);
     let client = hs.client;
     let mut out: Vec<DealRaw> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut after: Option<String> = None;
+    let mut total: Option<u64> = None;
     loop {
         let mut body = json!({
             "filterGroups": fg,
@@ -152,6 +235,9 @@ async fn fetch_deals(hs: &mut Hs<'_>) -> Result<Vec<DealRaw>, HubSpotError> {
             body["after"] = json!(a);
         }
         let j = hs.retry(|| client.search("deals", body.clone())).await?;
+        if total.is_none() {
+            total = j.get("total").and_then(Value::as_u64);
+        }
         let results = j
             .get("results")
             .and_then(Value::as_array)
@@ -177,7 +263,7 @@ async fn fetch_deals(hs: &mut Hs<'_>) -> Result<Vec<DealRaw>, HubSpotError> {
         match id_of(j.pointer("/paging/next/after")) {
             Some(a) if !results.is_empty() => {
                 if out.len() >= 9_800 {
-                    return Err(HubSpotError::Decode(
+                    return Err(C1Error::Stopped(
                         "取引が 1 回の検索で取り切れる数を超えました".into(),
                     ));
                 }
@@ -186,7 +272,30 @@ async fn fetch_deals(hs: &mut Hs<'_>) -> Result<Vec<DealRaw>, HubSpotError> {
             _ => break,
         }
     }
-    Ok(out)
+    if out.is_empty() {
+        return Err(C1Error::Stopped("HubSpot が取引を 0 件と返しました".into()));
+    }
+    match total {
+        Some(t) if t == out.len() as u64 => Ok(out),
+        Some(t) => Err(C1Error::Stopped(format!(
+            "取引を取り切れませんでした (検索の総数 {t}・取れた数 {})",
+            out.len()
+        ))),
+        None => Err(C1Error::Stopped("検索の応答に総数がありません".into())),
+    }
+}
+
+/// 取引の数が前回書いた数 (`CS_メタ` の `行数:CS_取引`) より 2 割を超えて減っていたら止める (Python と同じ線)
+fn check_deal_count(n: usize, previous: Option<&Previous>) -> Result<(), C1Error> {
+    let Some(prev) = previous.and_then(|p| p.recorded_rows.get("CS_取引").copied()) else {
+        return Ok(());
+    };
+    if prev >= 20 && n * 10 < prev * 8 {
+        return Err(C1Error::Stopped(format!(
+            "取引が前回より大きく減っています (前回 {prev}・今 {n})"
+        )));
+    }
+    Ok(())
 }
 
 /// C1 の 4 枚を作る (書かない)。`today` は打ち切りの基準日 (日本時間の今日)
@@ -194,8 +303,8 @@ async fn fetch_deals(hs: &mut Hs<'_>) -> Result<Vec<DealRaw>, HubSpotError> {
 pub async fn build_c1(
     client: &HubSpotClient,
     today: NaiveDate,
-    previous: Option<&HashMap<String, Table>>,
-) -> Result<C1Outcome, HubSpotError> {
+    previous: Option<&Previous>,
+) -> Result<C1Outcome, C1Error> {
     let started = Instant::now();
     let mut hs = Hs {
         client,
@@ -236,11 +345,12 @@ pub async fn build_c1(
     drop(defs);
 
     let raw = fetch_deals(&mut hs).await?;
+    check_deal_count(raw.len(), previous)?;
     let ids: Vec<String> = raw.iter().map(|d| d.id.clone()).collect();
 
-    // 取引 → 会社、会社の名前と法人番号
+    // 取引 → 会社、会社の名前と法人番号。一部だけ読めた関連・会社で表を作らない
     let assoc = hs
-        .retry(|| client.batch_association_ids("deals", "companies", &ids))
+        .retry(|| client.batch_association_ids_strict("deals", "companies", &ids))
         .await?;
     let mut cids: Vec<String> = assoc.values().flatten().cloned().collect();
     cids.sort();
@@ -248,6 +358,13 @@ pub async fn build_c1(
     let comps = hs
         .retry(|| client.batch_read("companies", &cids, &["name", "houjinnbanngou"]))
         .await?;
+    let got: HashSet<&str> = comps.iter().map(|r| r.id.as_str()).collect();
+    let missing = cids.iter().filter(|c| !got.contains(c.as_str())).count();
+    if missing > 0 {
+        return Err(C1Error::Stopped(format!(
+            "関連する会社を読めませんでした ({missing} 件)"
+        )));
+    }
     let prop = |r: &crate::hubspot::HubSpotRecord, k: &str| {
         r.properties.get(k).cloned().flatten().unwrap_or_default()
     };
@@ -298,11 +415,12 @@ pub async fn build_c1(
             .into_iter()
             .filter_map(|r| Some((id_of(r.get("id"))?, r)))
             .collect();
-        if map.len() != chunk.len() {
-            return Err(HubSpotError::Decode(format!(
-                "履歴を読めない取引があります ({}/{} 件)",
-                map.len(),
-                chunk.len()
+        // 件数でなく ID で確かめる。読んでいる間にまとめられた取引は、古い ID で聞くと
+        // 新しい ID の取引が返り、件数は合ってもその取引の履歴が抜ける
+        let lost = chunk.iter().filter(|id| !map.contains_key(*id)).count();
+        if lost > 0 {
+            return Err(C1Error::Stopped(format!(
+                "履歴を読めない取引があります ({lost} 件。読んでいる間にまとめられた取引かもしれません)"
             )));
         }
         owner_rows.extend(history::owner_rows(chunk, &map, &owners));
@@ -318,24 +436,22 @@ pub async fn build_c1(
         ("CS_プロパティ履歴".into(), Table::from_rows(month_rows)),
     ];
     let current: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    // 前回の表を渡していれば、確かめが通らないときは止める。渡していなければ比べる用で、書いてよい形にしない
+    out.ready_to_write = previous.is_some();
     for (name, table) in out.tables.iter_mut() {
         if !CARRIED_TABLES.contains(&name.as_str()) {
             continue;
         }
-        match previous.map(|p| p.get(name.as_str())) {
-            Some(Some(prev)) => match carry_over(table, prev, &current) {
-                Ok(n) => out.carried.push((name.clone(), n)),
-                Err(e) => out
-                    .warnings
-                    .push(format!("{name}: {e}。外れた取引の行は引き継いでいません")),
-            },
-            Some(None) => out.warnings.push(format!(
-                "{name}: 前回の表がありません。外れた取引の行は引き継いでいません"
-            )),
-            None => out.warnings.push(format!(
-                "{name}: 前回の表を渡していないので、外れた取引の行は引き継いでいません"
-            )),
-        }
+        let Some(prev) = previous else {
+            out.warnings.push(format!(
+                "{name}: 前回の表を渡していないので、今の取引に無い取引の行は引き継いでいません"
+            ));
+            continue;
+        };
+        check_previous(name, &table.cols, prev).map_err(C1Error::Stopped)?;
+        let n =
+            carry_over(table, &prev.tables[name.as_str()], &current).map_err(C1Error::Stopped)?;
+        out.carried.push((name.clone(), n));
     }
     out.hubspot_requests = hs.requests;
     out.took_secs = started.elapsed().as_secs();
