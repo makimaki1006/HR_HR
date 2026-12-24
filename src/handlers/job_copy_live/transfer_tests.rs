@@ -621,6 +621,7 @@ async fn every_medium_needs_a_confirmation_and_an_unchanged_source() {
             .unwrap()
             .iter()
             .map(|f| f[0].as_str().unwrap().to_owned())
+            .filter(|f| f != "copy")
             .chain(["copy".to_owned()])
             .collect();
         let get = |format: String| {
@@ -692,8 +693,10 @@ async fn every_medium_needs_a_confirmation_and_an_unchanged_source() {
                     let value = f["value"].as_str().unwrap();
                     let value = match key {
                         "VAL02" | "title" | "求人情報タイトル" => title,
-                        "雇用形態コード" | "職種コード" | "応募種別" => "1",
-                        "勤務地コード" => "12345",
+                        "雇用形態コード" => "正社員",
+                        "職種コード" => "倉庫の仕分け",
+                        "応募種別" => "応募フォーム",
+                        "勤務地コード" => "千葉県見本市",
                         "求人タイトル" => "【倉庫の仕分け】見本の見出し",
                         "IMG01_HTTPS_URL" => "https://example.com/sample.jpg",
                         "IMG01_COMMENT" => "倉庫の様子",
@@ -766,8 +769,14 @@ async fn every_medium_needs_a_confirmation_and_an_unchanged_source() {
         for f in &formats {
             let sent = get(f.clone()).await.unwrap();
             if f == "copy" {
-                let values = body(Ok(sent)).await.unwrap()["values"].to_string();
-                assert!(values.contains("倉庫の仕分け"));
+                let sent = body(Ok(sent)).await.unwrap();
+                assert!(sent["values"].to_string().contains("倉庫の仕分け"));
+                // 画面に 1 件ずつ入れる媒体だけ、入力用の一覧が付く。
+                assert_eq!(
+                    sent["entries"].to_string().contains("倉庫の仕分け"),
+                    ["aidem", "jmty"].contains(&medium),
+                    "{medium}"
+                );
             } else {
                 let name = sent.headers()[header::CONTENT_DISPOSITION]
                     .to_str()
