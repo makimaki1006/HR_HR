@@ -958,6 +958,56 @@ pub fn contacts_by_deal(
     (by, n_call, n_mtg)
 }
 
+/// 接触を、その日に動いていた契約の接触として数え直す (一覧・注意・接触率・案件管理が共通で使う)。
+///
+/// 付け先の決まりは「接触の推移」「案件の詳細」と同じ `contact_trend::AttachIndex`。
+/// 更新した契約に付いた前の契約の期間の電話は前の契約へ、オプションに付いた電話は本体の契約へ移す。
+/// 契約の開始前で動いていた契約が無い接触と、付け先を 1 つに決められない接触は数えない。
+/// 次の 2 つは、付いている取引の接触のまま数える (接触が無いように見せないため)。
+/// - 契約の開始日か満了日が空、または取引の一覧にまだ無く、期間が分からない取引
+/// - 満了日より後の接触 (満了日を過ぎても稼働中の取引)
+///
+/// 基準日より後の日付は数えない。`raw` は `contacts_by_deal` の結果。
+pub(crate) fn contract_contacts(
+    deal: &SheetData,
+    raw: &HashMap<String, Vec<NaiveDate>>,
+    today: NaiveDate,
+) -> HashMap<String, Vec<NaiveDate>> {
+    use contact_trend::Target;
+    let all = deals_all_of(deal);
+    let main = deals_of(deal);
+    let (spans, _) = contact_trend::main_spans(&main);
+    let ends: HashMap<&str, NaiveDate> = spans.iter().map(|&(id, _, end)| (id, end)).collect();
+    let options: HashSet<&str> = all
+        .iter()
+        .filter(|d| d.is_excluded())
+        .map(|d| d.id.as_str())
+        .collect();
+    let index = contact_trend::AttachIndex::new(&all, &spans);
+    let mut out: HashMap<String, Vec<NaiveDate>> = HashMap::new();
+    for (id, days) in raw {
+        for &day in days.iter().filter(|day| **day <= today) {
+            let to = match index.target(id, day) {
+                Target::Own => id.as_str(),
+                Target::Moved(to) => to,
+                Target::Ambiguous => continue,
+                Target::Dropped
+                    if !options.contains(id.as_str())
+                        && ends.get(id.as_str()).is_none_or(|end| day > *end) =>
+                {
+                    id.as_str()
+                }
+                Target::Dropped => continue,
+            };
+            out.entry(to.to_string()).or_default().push(day);
+        }
+    }
+    for days in out.values_mut() {
+        days.sort();
+    }
+    out
+}
+
 /// `yyyy-MM-dd…` の先頭10文字だけ見る。時刻とタイムゾーンは落とす。
 ///
 /// 🔴 **通話の `ts`（UTC）には使わない。** `call_date_jst` を使う。
