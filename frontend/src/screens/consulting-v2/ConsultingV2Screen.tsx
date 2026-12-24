@@ -10,6 +10,7 @@ import { DetailView } from './DetailView';
 import { TeamView } from './TeamView';
 import { FirstContractView } from './FirstContractView';
 import { TodayView } from './TodayView';
+import { MonthlyAppsView } from './MonthlyAppsView';
 import { parseRoute, routeHref, VIEWS, type Route } from './route';
 
 export function ConsultingV2Screen() {
@@ -21,7 +22,7 @@ export function ConsultingV2Screen() {
     [navigate, route],
   );
   const open = (view: Route['view']): void => {
-    navigate({ view, c: '', flag: '', band: '', id: '', houjin: '' });
+    navigate({ view, c: '', flag: '', band: '', id: '', houjin: '', month: '' });
   };
   const current = VIEWS.find((v) => v.key === route.view) ?? VIEWS[0];
   return (
@@ -70,6 +71,7 @@ export function ConsultingV2Screen() {
           {route.view === 'customer' && <CustomerView route={route} go={go} />}
           {route.view === 'renewal' && <RenewalView go={go} />}
           {route.view === 'results' && <ResultsView go={go} />}
+          {route.view === 'monthly' && <MonthlyAppsView route={route} go={go} />}
         </main>
       </div>
     </div>

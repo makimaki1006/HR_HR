@@ -4038,6 +4038,30 @@ pub(super) async fn enrich_recent_changes(
     home::enrich_recent_changes(data, records.as_deref(), today);
 }
 
+/// コンサルKPI の「月ごとの応募」用。HRハッカーの求人の掲載期間と紐づく取引。索引がまだ無ければ None。
+/// AirWork などには掲載期間が無いので返さない。
+pub(super) async fn hrh_periods(
+    service: &JobReadService,
+) -> Option<Vec<crate::handlers::cs_dashboard::monthly_apps::ListingPeriod>> {
+    let cache = service.listing_index.state.read().await;
+    let index = cache.snapshot.as_ref()?;
+    Some(
+        index
+            .records
+            .iter()
+            .filter(|r| r.media == "hrh")
+            .map(
+                |r| crate::handlers::cs_dashboard::monthly_apps::ListingPeriod {
+                    deal_ids: r.deal_ids.clone(),
+                    started_on: r.listing_started_on.clone(),
+                    ended_on: r.listing_ended_on.clone(),
+                    live: matches!(r.publication_status.as_deref(), Some("掲載中" | "掲載前")),
+                },
+            )
+            .collect(),
+    )
+}
+
 /// ホームで数えた同じ4週を、結び付く案件ごとに合算する。
 pub(super) async fn consultant_applications(
     service: &JobReadService,
