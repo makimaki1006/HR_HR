@@ -1,8 +1,6 @@
 //! アイデム（jobギア求人管理）。列は「媒体別求人CSVダウンロード」の 148 列（2026-11-20 の書き出し）。
 //! アップロードが同じ形かは公開資料で確かめられていない。コード表も公開されていないので空欄にする。
-use super::{
-    join, limited, number, Field, File, Kind::*, Made, Medium, Must, Need, Row, Source, Where,
-};
+use super::{join, number, Field, File, Kind::*, Made, Medium, Must, Need, Row, Source, Where};
 
 const COLUMNS: &str = include_str!("aidem_columns.tsv");
 
@@ -14,6 +12,9 @@ pub(super) static MEDIUM: Medium = Medium {
         "CSV はアイデムの管理画面から書き出したものと同じ 148 列です。このまま取り込めるかは、まだ確かめていません。",
         "取り込み用の CSV は、表計算ソフトで開いて保存し直さないでください（頭の 0 が落ちる・文が式になることがあります）。",
         "雇用形態・職種・勤務地などの番号の一覧は公開されていないため、空欄にしています。",
+        "契約と媒体は、アップロードするときにアイデムの画面で選びます。契約ID・媒体コード・お客様ID は空のまま出します。",
+        "画像は、先にアイデムの画像管理に登録してください。ここに入っているのは元の求人の画像の場所です。",
+        "掲載フラグは「非掲載」で出します。掲載はアイデムの画面で人が決めてください。",
     ],
     fields,
     rules,
@@ -22,7 +23,7 @@ pub(super) static MEDIUM: Medium = Medium {
     covers: &[
         "案件名", "雇用形態", "最寄り駅", "通勤経路", "仕事内容", "勤務時間", "応募資格", "受動喫煙対策",
         "受動喫煙についての補足情報", "キャッチコピー", "メリット", "画像1", "画像2", "画像3", "応募方法",
-        "応募後のプロセス", "問い合わせ電話番号",
+        "応募後のプロセス", "問い合わせ電話番号", "採用予定人数",
     ],
     other_items: 6,
     account: false,
@@ -33,7 +34,6 @@ pub(super) static MEDIUM: Medium = Medium {
 const SALARY_KINDS: &[(&str, &str)] = &[("1", "時給"), ("2", "日給"), ("3", "月給"), ("4", "年収")];
 const FLAG: &[(&str, &str)] = &[("1", "あり"), ("0", "なし")];
 const CODE: &str = "番号の一覧が公開されていません。アイデムの画面で確かめて入れてください。";
-const CONTRACT: &str = "契約ごとの値です。アイデムの画面で確かめて入れてください。";
 
 /// 給与の印の (項目, 表示名, 給与の種類, 円)。
 const PAY_FLAGS: [(&str, &str, &str, i64); 6] = [
@@ -74,19 +74,23 @@ const FLAGS: [(&str, &str); 25] = [
 ];
 
 fn writes(must: Must) -> Where {
+    // 専用の欄が無い条件を書く欄。1 つ目に「書かれていません」を出す。
+    const TEXTS: &[&str] = &[
+        "VAL53", "VAL03", "VAL05", "VAL06", "VAL35", "VAL36", "VAL37", "VAL38", "VAL39", "VAL45",
+    ];
+    const TIMES: &[&str] = &[
+        "VAL25", "VAL04", "VAL53", "VAL03", "VAL06", "VAL33", "VAL35", "VAL36", "VAL37", "VAL38",
+        "VAL39", "VAL45",
+    ];
     match must {
         Must::Work => Where::Fields(&["VAL03"]),
-        Must::Scope => Where::Text(&["VAL03", "VAL53"]),
+        Must::Scope => Where::Text(TEXTS),
         Must::Employment => Where::Fields(&["雇用形態コード"]),
-        Must::Contract => Where::Text(&[
-            "VAL53", "VAL03", "VAL05", "VAL06", "VAL35", "VAL36", "VAL37", "VAL38", "VAL39",
-            "VAL45",
-        ]),
-        Must::Trial => Where::Text(&["VAL53", "VAL03", "VAL05", "VAL06"]),
+        Must::Contract | Must::Trial => Where::Text(TEXTS),
         Must::Place => Where::Fields(&["VAL10"]),
         Must::Hours => Where::Fields(&["VAL25"]),
-        Must::Break => Where::Text(&["VAL25", "VAL53", "VAL03"]),
-        Must::Overtime => Where::Text(&["VAL25", "VAL04", "VAL53", "VAL03", "VAL06"]),
+        Must::Break => Where::Text(TIMES),
+        Must::Overtime => Where::Text(TIMES),
         Must::Holiday => Where::Fields(&["VAL33"]),
         Must::Pay => Where::Fields(&["給与種別", "給与下限", "VAL04"]),
         Must::Insurance => Where::Text(&["VAL06", "VAL53", "VAL04", "VAL34"]),
@@ -141,7 +145,7 @@ fn fields() -> Vec<Field> {
             "雇用形態の番号",
             Choice,
             "雇用形態",
-            |s| Made::blank(format!("元の求人は「{}」です。{CODE}", s.get("雇用形態"))),
+            |s| s.employment_made(|_| None, CODE),
         ),
         Field::new(
             "職種・給与・勤務地",
@@ -198,20 +202,16 @@ fn fields() -> Vec<Field> {
             "",
             fixed(CODE),
         ),
+        // 必須ではないので、番号が分からなければ空のままにする。駅の名前は「交通アクセス」に入る。
         Field::new(
             "職種・給与・勤務地",
             "駅コード",
             "路線・駅の番号",
             Choice,
             "最寄り駅",
-            |s| {
-                if s.get("最寄り駅").is_empty() {
-                    Made::default()
-                } else {
-                    Made::blank(CODE)
-                }
-            },
-        ),
+            |_| Made::default(),
+        )
+        .need(Need::No),
         Field::new(
             "職種・給与・勤務地",
             "VAL13",
@@ -226,7 +226,7 @@ fn fields() -> Vec<Field> {
             "仕事内容",
             Text,
             "仕事内容",
-            copy("仕事内容"),
+            |s| Made::or_blank(s.own("仕事内容"), "元の求人に書かれていません。"),
         ),
         Field::new(
             "仕事の内容と条件",
@@ -275,7 +275,7 @@ fn fields() -> Vec<Field> {
             "VAL53",
             "備考",
             Fact,
-            "試用・研修の条件、受動喫煙対策",
+            "試用・研修の条件、受動喫煙対策、採用予定人数",
             |s| {
                 let line = |label: &str, v: String| {
                     if v.is_empty() {
@@ -288,6 +288,7 @@ fn fields() -> Vec<Field> {
                     &[
                         line("試用・研修", s.trial_or_none()),
                         line("受動喫煙対策", s.smoking_text()),
+                        line("募集人数", s.people()),
                     ],
                     "\n",
                 ))
@@ -298,8 +299,19 @@ fn fields() -> Vec<Field> {
             "求人タイトル",
             "キャッチコピー",
             Text,
-            "キャッチコピー",
-            copy("キャッチコピー"),
+            "案件名・キャッチコピー",
+            |s| {
+                // アイデムのキャッチコピーは、先頭に【職種名】を書く決まり。
+                let (title, catch) = (s.get("案件名"), s.get("キャッチコピー"));
+                if catch.is_empty()
+                    || title.is_empty()
+                    || catch.starts_with(&format!("【{title}】"))
+                {
+                    Made::or_blank(catch, "元の求人に書かれていません。")
+                } else {
+                    Made::new(format!("【{title}】{catch}"))
+                }
+            },
         ),
         Field::new(
             "見出しとアピール",
@@ -351,13 +363,20 @@ fn fields() -> Vec<Field> {
     {
         let (label, column) = [("画像1", "画像1"), ("画像2", "画像2"), ("画像3", "画像3")][i];
         out.push(Field::new("画像", key, label, Fact, column, move |s| {
-            if s.get(column).is_empty() {
-                Made::default()
-            } else {
-                Made::check(s.get(column), "画像の登録の仕方は確かめられていません。")
-            }
+            Made::new(s.get(column))
         }));
     }
+    out.push(
+        Field::new(
+            "画像",
+            "IMG01_COMMENT",
+            "画像1のコメント",
+            Choice,
+            "",
+            fixed("元の求人に項目がありません。画像1の説明を入れてください。"),
+        )
+        .max(200),
+    );
     for (key, label, kind, line) in PAY_FLAGS {
         out.push(
             Field::new(
@@ -370,7 +389,13 @@ fn fields() -> Vec<Field> {
                     let hit = s.get("給与形態") == kind
                         && number(s.get("基本給与 最小")).is_some_and(|n| n >= line);
                     // 額に条件が付く求人では、下限の額だけで「○円以上」と言い切らない。
-                    let conditional = limited(s.get("給与補足"))
+                    // 固定残業代や手当を含む額も、基本の給与で届くとは限らない。
+                    let conditional = s.get("給与補足").lines().any(lower_pay)
+                        || !s.overtime_text("").is_empty()
+                        || s.get("給与補足").lines().any(|l| {
+                            ["含", "込"].iter().any(|w| l.contains(w))
+                                && ["残業", "時間外", "手当"].iter().any(|w| l.contains(w))
+                        })
                         || (1..=3).any(|n| !s.get(&format!("条件付き給与{n} 条件")).is_empty())
                         || !s.get("試用・研修期の基本給与 最小").is_empty();
                     if hit && conditional {
@@ -399,10 +424,10 @@ fn fields() -> Vec<Field> {
             Fact,
             "応募方法・応募後のプロセス",
             |s| {
-                Made::new(join(
-                    &[s.get("応募方法").into(), s.get("応募後のプロセス").into()],
-                    "\n",
-                ))
+                Made::or_blank(
+                    join(&[s.own("応募方法"), s.own("応募後のプロセス")], "\n"),
+                    "元の求人に、応募方法の説明がありません。",
+                )
             },
         ),
         Field::new(
@@ -411,7 +436,7 @@ fn fields() -> Vec<Field> {
             "応募受付方法の種類",
             Choice,
             "",
-            fixed(CONTRACT),
+            fixed("電話・応募フォーム・履歴書の郵送のどれで受けるかを、アイデムの画面で確かめて番号を入れてください。"),
         ),
         Field::new(
             "応募と会社",
@@ -419,16 +444,18 @@ fn fields() -> Vec<Field> {
             "応募受付先",
             Choice,
             "",
-            fixed(CONTRACT),
-        ),
+            |_| Made::default(),
+        )
+        .need(Need::No),
         Field::new(
             "応募と会社",
             "応募フォームキーワード",
             "応募フォーム",
             Choice,
             "",
-            fixed(CONTRACT),
-        ),
+            |_| Made::default(),
+        )
+        .need(Need::No),
         Field::new(
             "応募と会社",
             "VAL17",
@@ -457,17 +484,17 @@ fn fields() -> Vec<Field> {
             "応募と会社",
             "掲載社名",
             "掲載する会社名",
-            Choice,
-            "",
-            fixed("元の求人に項目がありません。"),
+            Fact,
+            "会社概要の「会社名：」",
+            company,
         ),
         Field::new(
             "応募と会社",
             "VAL01",
             "会社の正式な名前",
-            Choice,
-            "",
-            fixed("元の求人に項目がありません。"),
+            Fact,
+            "会社概要の「会社名：」",
+            company,
         ),
         Field::new(
             "契約と管理",
@@ -475,24 +502,37 @@ fn fields() -> Vec<Field> {
             "契約ID",
             Choice,
             "",
-            fixed(CONTRACT),
-        ),
+            |_| Made::default(),
+        )
+        .need(Need::No),
         Field::new(
             "契約と管理",
             "媒体コード",
             "媒体コード",
             Choice,
             "",
-            fixed(CONTRACT),
-        ),
+            |_| Made::default(),
+        )
+        .need(Need::No),
         Field::new(
             "契約と管理",
             "顧客ID",
             "お客様ID",
             Choice,
             "",
-            fixed(CONTRACT),
-        ),
+            |_| Made::default(),
+        )
+        .need(Need::No),
+        // 0 は非掲載、1 は掲載。取り込んだだけで公開されないよう、非掲載で出す。
+        Field::new(
+            "契約と管理",
+            "掲載フラグ",
+            "掲載フラグ",
+            Choice,
+            "決まった値（非掲載）",
+            |_| Made::new("0"),
+        )
+        .options(&[("0", "非掲載"), ("1", "掲載")]),
         Field::new(
             "契約と管理",
             "掲載開始日",
@@ -510,7 +550,64 @@ fn fields() -> Vec<Field> {
             fixed("掲載の期間を決めて入れてください（例：2026/01/15）。"),
         ),
     ]);
+    for f in &mut out {
+        if REQUIRED.contains(&f.key) {
+            f.need = Need::Yes;
+        }
+    }
     out
+}
+/// アイデムの登録の画面で必須の項目（2026-12-23 確認）。空のままでは確認済みにできない。
+const REQUIRED: &[&str] = &[
+    "掲載開始日",
+    "掲載終了日",
+    "掲載フラグ",
+    "雇用形態コード",
+    "職種コード",
+    "給与種別",
+    "給与下限",
+    "勤務地コード",
+    "VAL02",
+    "VAL04",
+    "VAL10",
+    "VAL25",
+    "VAL03",
+    "求人タイトル",
+    "VAL34",
+    "IMG01_HTTPS_URL",
+    "IMG01_COMMENT",
+    "応募種別",
+    "VAL20",
+    "VAL12",
+    "VAL19",
+];
+fn company(s: &Source) -> Made {
+    s.company()
+        .unwrap_or_else(|| Made::blank("元の求人に会社の名前がありません。"))
+}
+/// 給与補足の行が、下限の額より低くなる場合や、ほかの給与を含む額だと言っているか。
+fn lower_pay(line: &str) -> bool {
+    [
+        "試用",
+        "研修",
+        "見習",
+        "未経験",
+        "無資格",
+        "含",
+        "込み",
+        "込む",
+        "歩合",
+        "場合",
+        "以外",
+        "変動",
+        "日割",
+        "期間中",
+        "減額",
+        "異な",
+        "欠勤",
+    ]
+    .iter()
+    .any(|w| line.contains(w))
 }
 /// 書き出しの文字コード（cp932）に入る字へそろえる。見た目が同じ記号だけを置き換える。
 fn cp932_text(value: &str) -> String {
@@ -547,6 +644,28 @@ fn rules(f: &Field, value: &str, _: &Source) -> Vec<String> {
     if ["給与下限", "給与上限"].contains(&f.key) && !value.bytes().all(|b| b.is_ascii_digit())
     {
         out.push("半角の数字だけで入れてください。".into());
+    }
+    if f.key == "求人タイトル" && !value.starts_with('【') {
+        out.push("キャッチコピーの先頭に【職種名】を入れてください。".into());
+    }
+    if f.key == "VAL10"
+        && !["都", "道", "府", "県"]
+            .iter()
+            .any(|w| value.chars().take(4).collect::<String>().contains(w))
+    {
+        out.push("勤務地は都道府県から書いてください。".into());
+    }
+    if f.key == "VAL25" && ["午前", "午後"].iter().any(|w| value.contains(w)) {
+        out.push("時刻は 24 時間の書き方にしてください。".into());
+    }
+    if f.key == "駅コード"
+        && value
+            .split([',', '、', '\n'])
+            .filter(|v| !v.trim().is_empty())
+            .count()
+            > 3
+    {
+        out.push("駅は 3 つまでです。".into());
     }
     if ["掲載開始日", "掲載終了日"].contains(&f.key)
         && chrono::NaiveDate::parse_from_str(value, "%Y/%m/%d").is_err()
