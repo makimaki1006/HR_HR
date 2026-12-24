@@ -15,6 +15,8 @@
 | `CONSULTING_SPREADSHEET_ID` | 未設定 (始めない) | 書き先の専用のシート。画面の読み先と同じもの |
 | `CONSULTING_SYNC_MEM_STOP_MB` | `1900` | 読み取りと組み立ての間に、匿名メモリ (コンテナ全体) がこの MB を超えたら、または待たずに一気に増える所の手前で超えそうなら、夜の更新だけを止める (§9) |
 | `CONSULTING_SYNC_MEM_HEADROOM_MB` | `800` | 始める前に、上の上限までこの MB の空きが無ければ始めない (回数に数えない。空いたら時間帯の中で始める。§6) |
+| `CONSULTING_NIGHTLY_AI` | 未設定 (AI を使わない) | `1` のとき C6 の AI の段 (いまは MTG の内容の読み取り) を動かす。鍵は `MINIMAX_API_KEY` (§7) |
+| `CONSULTING_MTG_LIMIT` / `CONSULTING_MTG_WORKERS` | `1000` / `8` | MTG の内容の読み取りの 1 晩の件数と並列 (§7) |
 | `CONSULTING_SYNC_TRIAL_SPREADSHEET_ID` | 未設定 | 手元の道具の試し書き (`--nightly --trial-write`) だけが使う、画面とつながない写しのシート。アプリは読まない (§11) |
 
 ほかに `HUBSPOT_ACCESS_TOKEN`、Zoom の鍵 (`ZOOM_ACCOUNT_ID` など)、`GOOGLE_SA_KEY_B64`、`CONSULTING_INTERNAL_DOMAINS`、`CONSULTING_ZOOM_DEPTS`、`CONSULTING_LINK_SIGNALS_STAMP`、`CONSULTING_DEAL_CHOICE_STAMP` を使う (`docs/env_variables_reference.md`)。
@@ -117,6 +119,16 @@ Python は読み取りに失敗した取引を外して続け、次の夜に読�
 - 新しい通話には要約が付かない (`CS_通話要約` を書かない)。
 
 メールの 2 表を除いた残りの表だけで先に始めると、上の 1 つ目と 2 つ目で画面の数字がちぐはぐになる。Python の夜の更新を続けたまま、メールの 2 表だけ Python に書かせる形も取れない (`CS_日次状態` を両方が書き替えるため)。
+
+### C6 の段 (書きかけ)
+
+入れ終えた段: MTG の内容の読み取り (Python の `llm-mtg`。`src/consulting_sync/mtg/minutes.rs`)。まだの段: 種別の判定・会社名などの読み取り・取引の選択・メールの種類・通話の要約・初回 MTG の目標。
+
+- 動かすのは `CONSULTING_NIGHTLY_AI=1` と `MINIMAX_API_KEY` があるときだけ。使う AI・設定 (モデル・最大の出力・温度・答えの形・やり直し) は Python の夜の更新と同じ。
+- 読む録画は Python と同じ: 稼働中の本体取引 (オプションを除く) の契約期間中に、同じ拠点の取引に結び付いた録画のうち、まだ読んでいないもの。件名の頭 (【定期】【初回】) は問わない。古い順。文字起こしが 500 字以下のものは読まない。顧客の会話を AI に送る範囲は Python より広げない。
+- 1 晩の件数は `CONSULTING_MTG_LIMIT` (既定 1000)、並列は `CONSULTING_MTG_WORKERS` (既定 8)。組み立ての締め切りの 40 分前で新しい件を止め、8 分前には読んでいる途中の件も待たずに終える (その件は次の夜に読む)。MiniMax の 1 週間の枠の残りが `CONSULTING_MINIMAX_MIN_WEEKLY_PCT` (既定 30%) を切ったら新しい件を止める。
+- 読めた録画は `consulting_extracted_main.jsonl` に足す。読めなかった録画は前の値 (前の夜までの抽出) を消さず、`extract_failures.json` に残して次の夜にまた読む (失敗の台帳の「MTGの要約」に晩の数が出る)。読み終えた録画は二度読まない。
+- 手元の道具は `--minutes-trial 録画の一覧 --minutes-out フォルダ` で、一覧の録画だけを読む (MiniMax の呼び出しは 20 回まで。書かない)。
 
 ## 8. 始め方と止め方
 
