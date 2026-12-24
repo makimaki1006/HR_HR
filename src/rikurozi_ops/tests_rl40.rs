@@ -894,10 +894,10 @@ fn recordings_with(tmp: &Path, extra: serde_json::Value, participants: u64) -> P
     dir
 }
 
-#[test]
-fn untimed_occurrence_is_not_a_schedule_clue_at_midnight() {
-    // 取引 2 は時刻の履歴が無い。商談日を 01-13 に移した記録を足し、01-13 の回（時刻なし、仮に 0 時）に
-    // 同じ部屋で日本時間 00:10 に始まった録画を当てる（その日の取引 2 の録画はこれだけ）。
+/// 取引 2 は時刻の履歴が無い。商談日を 01-13 に移した記録を足し、01-13 の回（時刻なし、仮に 0 時）に
+/// 同じ部屋で日本時間 00:10 に始まった録画を当てる（その日の取引 2 の録画はこれだけ）。
+/// `recipient` があれば取引 2 の案内の宛名にし、`guest` を録画の社外の参加者にする。
+fn link_midnight_recording(recipient: Option<&str>, guest: &str) -> (String, Option<i64>, String) {
     let tmp = tempfile::tempdir().unwrap();
     let invitations = tmp.path().join("hubspot_invitations");
     copy_dir(&fixture("hubspot_invitations"), &invitations);
@@ -910,6 +910,9 @@ fn untimed_occurrence_is_not_a_schedule_clue_at_midnight() {
                 .as_array_mut()
                 .unwrap()
                 .push(json!({"value":"2027-01-13","at":"2027-01-10T00:00:00Z"}));
+            if let Some(name) = recipient {
+                deal["recipients"] = json!([name]);
+            }
         }
     }
     fs::write(&path, value.to_string()).unwrap();
@@ -918,17 +921,36 @@ fn untimed_occurrence_is_not_a_schedule_clue_at_midnight() {
         json!({"uuid":"sample-uuid-g","meeting_id":"91234567890","host_id":"sample-zoom-user-2",
                "host_hubspot_owner_id":"hs-owner-002","topic":"打ち合わせ",
                "start_time":"2027-01-12T15:10:00Z","duration":30,"participants_status":"fetched",
-               "participants":[{"name":"サンプルB","internal":true},{"name":"ゲスト","internal":false}]}),
+               "participants":[{"name":"サンプルB","internal":true},{"name":guest,"internal":false}]}),
         2,
     );
     let mut conn = sample_conn();
     meeting_import::import_meetings(&mut conn, Some(&recordings), Some(&invitations), NOW).unwrap();
     link::link_segments(&mut conn, NOW).unwrap();
+    reason_of(&conn, "sample-uuid-g")
+}
+
+#[test]
+fn untimed_occurrence_is_not_a_schedule_clue_at_midnight() {
     // 直す前は 0 時の予定に 10 分差で「予定で特定」になっていた。
-    let (status, deal_id, reason) = reason_of(&conn, "sample-uuid-g");
+    let (status, deal_id, reason) = link_midnight_recording(None, "ゲスト");
     assert_eq!(status, "pending");
     assert_eq!(deal_id, None);
     assert_ne!(reason, "schedule");
+}
+
+#[test]
+fn untimed_occurrence_still_links_by_same_day_recipient() {
+    // 時刻の無い回は予定の手がかりにしないが、同じ日の宛名の手がかりは残る（#577 と同じ）。
+    // 直す前は 0 時の予定と宛名で「予定と宛名で特定」（schedule_recipient）になっていた。
+    assert_eq!(
+        link_midnight_recording(Some("サンプル次郎"), "サンプル次郎"),
+        (
+            "linked".to_string(),
+            Some(2),
+            "same_day_recipient".to_string()
+        )
+    );
 }
 
 #[test]
