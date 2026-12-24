@@ -6,13 +6,27 @@ use applicant_reasons::{
 use axum::extract::Path as AxumPath;
 use ts_rs::TS;
 
+/// 一次対応 (BPO) が電話で聞く項目 (2026-12-24 追加分は `DISPLAY_ONLY`)。
+/// 応募動機・勤務条件の優先順位①〜③の選択式は「応募理由の分類」として別に出すので、ここには入れない。
 const FIELDS: &[(&[&str], &str)] = &[
+    (&["renrakukanouyoubijikantai"], "連絡可能曜日・時間帯"),
+    (&["mensetsukanounichiji"], "面接可能日時"),
+    (&["ouboshakaranoshitsumonshubetsu"], "質問の種類"),
+    (&["hoyuushikakusentaku"], "保有資格（選択）"),
     (&["hoyuushikaku_hiaringu"], "保有資格"),
+    (&["gyoumukeiken"], "業務経験"),
     (&["kanrengyoumukeiken"], "関連業務経験"),
+    (&["keikenshasuu"], "経験社数"),
     (
         &["shuugyoujoukyou", "ichijitaiou_shuugyou_joukyou"],
         "就業状況",
     ),
+    (&["rishokujikirishokuyoteijiki"], "離職時期・離職予定時期"),
+    (&["heiganshasuu"], "併願社数"),
+    (&["tashasenkoushinchoku"], "他社選考進捗"),
+    (&["shigotosagashinohani"], "仕事探しの範囲"),
+    (&["kurumabaikutsuukinkibounoumu"], "車・バイク通勤の希望"),
+    (&["tenshokuriyuu"], "転職理由（選択）"),
     (&["genshokumaeshokukaranotenshokuriyuu"], "転職理由"),
     (&["oubodouki"], "応募動機"),
     (&["kinmujoukennoyuusenjuni"], "勤務条件の優先順位"),
@@ -31,6 +45,22 @@ const FIELDS: &[(&[&str], &str)] = &[
     (&["ichijitaiou_shokan_memo"], "所感メモ"),
     (&["tokukijikou"], "特記事項"),
     (&["bikou_hiaringu"], "備考"),
+];
+/// 電話ヒアリングに表示するだけで、応募理由の件数・材料には入れない項目 (2026-12-24 追加)。
+/// 画面は応募理由の材料の種類を決まった一覧で読むので、材料を増やすと読み取りが変わる。
+const DISPLAY_ONLY: &[&str] = &[
+    "renrakukanouyoubijikantai",
+    "mensetsukanounichiji",
+    "ouboshakaranoshitsumonshubetsu",
+    "hoyuushikakusentaku",
+    "gyoumukeiken",
+    "keikenshasuu",
+    "rishokujikirishokuyoteijiki",
+    "heiganshasuu",
+    "tashasenkoushinchoku",
+    "shigotosagashinohani",
+    "kurumabaikutsuukinkibounoumu",
+    "tenshokuriyuu",
 ];
 #[derive(Debug, Serialize, Deserialize, TS)]
 pub struct PhoneHearing {
@@ -113,6 +143,10 @@ fn bounded(raw: &str, truncated: &mut bool) -> String {
 }
 fn display(row: &Record, property: &str, labels: &OptionLabels) -> Option<String> {
     let raw = row.value(property)?.trim();
+    // 数だけの項目は単位を付ける
+    if matches!(property, "keikenshasuu" | "heiganshasuu") && !raw.is_empty() {
+        return Some(format!("{raw}社"));
+    }
     Some(match labels.get(property) {
         Some(options) => raw
             .split(';')
@@ -469,10 +503,9 @@ fn bundle(
         .map(|card| (card.applicant.as_str(), card))
         .collect();
     // These additional sources use the same missing/blank/nonblank rules as reason fields.
-    for (properties, label) in FIELDS
-        .iter()
-        .filter(|(p, _)| !applicant_reasons::TEXT_PROPERTIES.contains(&p[0]))
-    {
+    for (properties, label) in FIELDS.iter().filter(|(p, _)| {
+        !applicant_reasons::TEXT_PROPERTIES.contains(&p[0]) && !DISPLAY_ONLY.contains(&p[0])
+    }) {
         let property = properties[0];
         let mut counts = applicant_reasons::SourceCounts::default();
         for row in rows {
@@ -1139,6 +1172,103 @@ mod tests {
         );
         assert_eq!(card.applicant, applicant_key("30", "101"));
         assert!(!out.truncated);
+    }
+    /// 一次対応が電話で聞く項目 (選択式・数・自由記述) が、選択肢の名前と単位付きで並ぶ。
+    /// 表示だけの項目は、応募理由の材料・件数に入らない。
+    #[test]
+    fn first_response_hearing_fields_are_shown_with_labels() {
+        let rows = vec![record(
+            "101",
+            json!({"yingmuri":"2026-12-20",
+                "hoyuushikakusentaku":"forklift;ordinary_at", "hoyuushikaku_hiaringu":"玉掛け",
+                "gyoumukeiken":"lt1", "keikenshasuu":"3", "rishokujikirishokuyoteijiki":"within_month",
+                "heiganshasuu":"2", "tashasenkoushinchoku":"interview",
+                "shigotosagashinohani":"to30", "kurumabaikutsuukinkibounoumu":"yes",
+                "tenshokuriyuu":"pay", "ouboshakaranoshitsumonshubetsu":"dorm",
+                "ichijitaiou_azukatta_shitsumon":"寮の空きはあるか"}),
+        )];
+        let opt = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(v, l)| ((*v).into(), (*l).into()))
+                .collect()
+        };
+        let labels = BTreeMap::from([
+            (
+                "hoyuushikakusentaku".into(),
+                opt(&[
+                    ("forklift", "フォークリフト運転技能講習"),
+                    ("ordinary_at", "普通自動車免許（AT限定）"),
+                ]),
+            ),
+            ("gyoumukeiken".into(), opt(&[("lt1", "経験あり／1年未満")])),
+            (
+                "rishokujikirishokuyoteijiki".into(),
+                opt(&[("within_month", "今月中に離職予定")]),
+            ),
+            (
+                "tashasenkoushinchoku".into(),
+                opt(&[("interview", "面接予定あり")]),
+            ),
+            (
+                "shigotosagashinohani".into(),
+                opt(&[("to30", "0分～30分くらいまで")]),
+            ),
+            (
+                "kurumabaikutsuukinkibounoumu".into(),
+                opt(&[("yes", "はい")]),
+            ),
+            ("tenshokuriyuu".into(), opt(&[("pay", "給与／手当")])),
+            (
+                "ouboshakaranoshitsumonshubetsu".into(),
+                opt(&[("dorm", "寮")]),
+            ),
+        ]);
+        let out = extract(
+            "30",
+            &rows,
+            &[],
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &labels,
+            None,
+            1,
+        )
+        .unwrap();
+        let fields: Vec<(&str, &str)> = out.items[0]
+            .fields
+            .iter()
+            .map(|f| (f.label.as_str(), f.text.as_str()))
+            .collect();
+        assert_eq!(
+            fields,
+            vec![
+                ("質問の種類", "寮"),
+                (
+                    "保有資格（選択）",
+                    "フォークリフト運転技能講習・普通自動車免許（AT限定）"
+                ),
+                ("保有資格", "玉掛け"),
+                ("業務経験", "経験あり／1年未満"),
+                ("経験社数", "3社"),
+                ("離職時期・離職予定時期", "今月中に離職予定"),
+                ("併願社数", "2社"),
+                ("他社選考進捗", "面接予定あり"),
+                ("仕事探しの範囲", "0分～30分くらいまで"),
+                ("車・バイク通勤の希望", "はい"),
+                ("転職理由（選択）", "給与／手当"),
+                ("預かった質問", "寮の空きはあるか"),
+            ]
+        );
+        let bundle = bundle("30", &rows, &labels, &out, &BTreeSet::new(), 1, None);
+        let sources = &bundle["applicant_reasons"]["source_counts"];
+        for property in DISPLAY_ONLY {
+            assert!(
+                sources.get(*property).is_none(),
+                "{property} は応募理由の材料に入れない"
+            );
+        }
+        assert_eq!(sources["hoyuushikaku_hiaringu"]["nonblank"], 1);
     }
     #[test]
     fn no_record_is_empty_and_long_unicode_text_is_explicitly_partial() {
