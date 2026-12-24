@@ -293,7 +293,7 @@ function Row({ item, repeat }: { item: ReminderItem; repeat: boolean }) {
       <td>
         {item.quote && <span className="rem-quote">発言「{item.quote}」</span>}
         {item.basis && !repeat && <span className="rem-quote">要約（AI の要約。原文ではありません）: {item.basis}</span>}
-        {item.basis && repeat && <span className="rem-quote">同じ電话の要約（上の行）</span>}
+        {item.basis && repeat && <span className="rem-quote">同じ電話の要約（上の行）</span>}
         {!item.quote && !item.basis && item.from === "minutes" && <span className="rem-quote">議事に引用がありません。録画で確かめてください</span>}
         {item.link && <small><Out href={item.link}>{item.link_label}</Out></small>}
       </td>
