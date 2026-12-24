@@ -47,6 +47,10 @@ fn 期限の原文を日付にする() {
     assert_eq!(read_due("来週", base), Due::Date(d(2026, 11, 20)));
     assert_eq!(read_due("11月17日", base), Due::Date(d(2026, 11, 17)));
     assert_eq!(read_due("今月中", base), Due::Date(d(2026, 11, 30)));
+    // 「12月末」はその月の末日。「12月中旬」は日付にしない
+    assert_eq!(read_due("12月末ぐらい", base), Due::Date(d(2026, 12, 31)));
+    assert_eq!(read_due("1月中", base), Due::Date(d(2027, 1, 31)));
+    assert_eq!(read_due("12月中旬", base), Due::None);
     assert_eq!(read_due("次回MTGまで", base), Due::NextMtg);
     assert_eq!(read_due("", base), Due::None);
     assert_eq!(read_due("なるべく早め", base), Due::None);
@@ -65,6 +69,7 @@ fn だれがやるかを決める() {
     assert_eq!(who_of_owner("自社(架空)", &internal), Who::Ours);
     assert_eq!(who_of_owner("顧客", &internal), Who::Customer);
     assert_eq!(who_of_owner("両方", &internal), Who::Both);
+    assert_eq!(who_of_owner("両社", &internal), Who::Both);
     // 社内の人の名前（姓だけも）
     assert_eq!(who_of_owner("架空太郎", &internal), Who::Ours);
     assert_eq!(who_of_owner("見本", &internal), Who::Ours);

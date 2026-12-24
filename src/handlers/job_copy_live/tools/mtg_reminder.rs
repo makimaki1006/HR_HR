@@ -471,6 +471,12 @@ fn month_end(d: NaiveDate) -> Option<NaiveDate> {
         .map(|n| n - Days::new(1))
 }
 
+static MONTH_END: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(\d{1,2})\s*月\s*(?:末|いっぱい|中)").expect("regex"));
+static MONTH_PART: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\d{1,2}\s*月\s*(?:上旬|初旬|中旬|下旬|前半|後半|頭)").expect("regex")
+});
+
 /// 期限の原文（「明日中」「今週中」「11月17日」「次回MTGまで」など）を、決まった日 `base` を基準に読む。
 pub(crate) fn read_due(text: &str, base: NaiveDate) -> Due {
     let t = plain(text);
@@ -505,6 +511,23 @@ pub(crate) fn read_due(text: &str, base: NaiveDate) -> Due {
     }
     if let Some(d) = read_meeting_date(t, base) {
         return Due::Date(d.date);
+    }
+    if MONTH_PART.is_match(t) {
+        return Due::None;
+    }
+    // 「11月末」はその月の末日。「11月中旬」のように末日でない言い方は日付にしない。
+    if let Some(c) = MONTH_END.captures(t) {
+        let m: u32 = c[1].parse().unwrap_or(0);
+        return NaiveDate::from_ymd_opt(base.year(), m, 1)
+            .map(|first| {
+                if first < base.with_day(1).unwrap_or(base) {
+                    first.with_year(base.year() + 1).unwrap_or(first)
+                } else {
+                    first
+                }
+            })
+            .and_then(month_end)
+            .map_or(Due::None, Due::Date);
     }
     if ["今日", "本日", "この後", "このあと", "すぐ", "至急", "当日"]
         .iter()
@@ -611,10 +634,8 @@ pub(crate) fn who_of_owner(raw: &str, internal: &Internal) -> Who {
     let has = |ws: &[&str]| ws.iter().any(|w| t.contains(w));
     let ours = has(&["自社", "弊社", "当社"]);
     let customer = has(&["顧客", "先方", "お客様", "クライアント"]);
-    match (
-        ours || has(&["両方", "双方"]),
-        customer || has(&["両方", "双方"]),
-    ) {
+    let both = has(&["両方", "双方", "両社"]);
+    match (ours || both, customer || both) {
         (true, true) => Who::Both,
         (true, false) => Who::Ours,
         (false, true) => Who::Customer,
