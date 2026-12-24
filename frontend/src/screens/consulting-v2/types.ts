@@ -16,6 +16,19 @@ export interface FreshMeta {
   latest_run_state?: 'running' | 'failed' | null;
   /** 画面に出す自動の更新の案内の種類（freshness_watchdog.rs の auto_state）。見張りが動いていなければ null */
   auto_state?: 'running' | 'done' | 'failed' | 'unknown' | 'tomorrow' | 'after_one' | 'requested' | 'request_failed' | 'pending' | null;
+  /** 応募・面接・採用の日ごとの記録（consulting_snapshot の add_meta）。記録の周回が動いていなければ無い */
+  ledger?: {
+    stalled: boolean;
+    /** 今日は 3 回失敗して、自動ではもう試さない */
+    gave_up?: boolean;
+    /** 止まりとして見ている日が今日で、まだ書ける時刻（「今日中に記録できなければ」と出す） */
+    today_open?: boolean;
+    /** 確かめられない理由（設定が足りない・台帳を読めない）。確かめられれば null */
+    unknown?: string | null;
+    /** 最後に記録できた時刻（JST、YYYY-MM-DD HH:MM） */
+    last_run?: string | null;
+    failure?: { at: string; reason: string } | null;
+  } | null;
 }
 
 export interface DealRow {

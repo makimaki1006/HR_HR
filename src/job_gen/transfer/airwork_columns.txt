@@ -268,3 +268,4 @@
 求める人物像（資格）ID(license_id)
 求める人物像（資格）(license_id_name)
 求人メモ(job_offer_memo)
+有料職業紹介フラグ(is_placement)

@@ -42,8 +42,44 @@ pub struct Source {
     /// HRハッカーの店舗一覧の行。一覧が置かれていない・店舗が無いときは None。
     #[serde(default)]
     pub store: Option<rikurozi_media::Store>,
+    /// 案を作ったときの、紹介会社と許可番号の設定。元の求人には番号が無いので、会社が合うときだけ使う。
+    #[serde(default)]
+    pub permit: Option<Permit>,
+    /// 案を作ったあとに、許可番号の設定が変わったか（[`Source::with_permit`]）。保存しない。
+    #[serde(skip)]
+    pub permit_changed: bool,
+}
+/// HR_HR の設定にある、紹介会社の名前と有料職業紹介の許可番号。必ず組で持つ。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Permit {
+    pub company: String,
+    pub number: String,
+}
+impl Permit {
+    /// 会社の名前と、正しい形の番号の両方があるときだけ使う。片方だけでは、どの会社の番号か分からない。
+    pub fn from_settings(company: &str, number: &str) -> Option<Self> {
+        let company = company.trim().to_owned();
+        (!plain(&company).is_empty()).then_some(())?;
+        permit_number(number).map(|number| Self { company, number })
+    }
+    fn is_for(&self, company: &str) -> bool {
+        plain(&self.company) == plain(company)
+    }
+}
+/// 有料職業紹介の許可番号の形（00-ユ-000000）にそろえる。違う形なら None（書き間違いを載せない）。
+pub fn permit_number(value: &str) -> Option<String> {
+    static FORM: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^[0-9]{2}-ユ-[0-9]{6}$").expect("regex"));
+    let value: String = value.nfkc().filter(|c| !c.is_whitespace()).collect();
+    FORM.is_match(&value).then_some(value)
 }
 impl Source {
+    /// 作り済みの案を、いまの許可番号の設定で確かめる。古い番号のまま進ませないため。
+    pub fn with_permit(mut self, now: Option<Permit>) -> Self {
+        self.permit_changed = self.permit != now;
+        self.permit = now;
+        self
+    }
     pub fn get(&self, column: &str) -> &str {
         self.row.get(column).map(|v| v.trim()).unwrap_or("")
     }
@@ -80,11 +116,376 @@ impl Source {
             .map(|(p, n)| {
                 (
                     self.get(&format!("{p}{n}のタイトル")).to_owned(),
-                    self.get(&format!("{p}{n}の内容")).to_owned(),
+                    self.own(&format!("{p}{n}の内容")),
                 )
             })
-            .filter(|(_, text)| !text.is_empty())
+            .filter(|(_, text)| !blank_text(text))
             .collect()
+    }
+    /// 働くときの雇用形態。「職業紹介（正社員）」は、かっこの中を読む。
+    fn employment(&self) -> &str {
+        let kind = self.get("雇用形態");
+        kind.strip_prefix("職業紹介")
+            .and_then(|v| v.strip_prefix(['（', '(']))
+            .and_then(|v| v.strip_suffix(['）', ')']))
+            .map_or(kind, str::trim)
+    }
+    /// 職業紹介の求人か。転載先でも職業紹介として載せる（2026-12-24 オーナー決定）。
+    /// 雇用形態の欄だけで決める。欄が「正社員」などで案内の文だけがある求人は、どちらか分からないので
+    /// [`agency_note`](Self::agency_note) で人に聞く。
+    fn placement(&self) -> bool {
+        self.get("雇用形態").contains("職業紹介")
+    }
+    /// 職業紹介の求人であることと、応募を受け付ける紹介会社の文。元の求人の案内の行をそのまま使う。
+    /// 職業紹介の文は、言い回しが違っても 1 つだけ書く。無い求人には、雇用形態の欄から言える 1 文を書く。
+    /// 職業紹介でなければ空。
+    fn placement_text(&self) -> String {
+        if !self.placement() {
+            return String::new();
+        }
+        let mut out: Vec<String> = Vec::new();
+        let mut notices: Vec<String> = Vec::new();
+        for line in self.agency_lines() {
+            let line = line.trim().trim_matches(['「', '」']).to_owned();
+            if line.contains("で応募受付") {
+                if !out.iter().any(|l| plain(l) == plain(&line)) {
+                    out.push(line);
+                }
+            } else if line.contains("事業者が") {
+                // 文の後ろだけが残った行（「依頼を受け行う職業紹介求人です」）は使わない。
+                notices.push(line);
+            }
+        }
+        let notice = notices
+            .iter()
+            .find(|l| l.contains("職業紹介求人"))
+            .or(notices.first())
+            .cloned()
+            .unwrap_or_else(|| "※本求人は職業紹介求人です。".into());
+        out.push(notice);
+        out.join("\n")
+    }
+    /// [`placement_text`](Self::placement_text) に、設定にある許可番号を足したもの。許可番号を書く媒体で使う。
+    /// 元の求人の紹介会社が、設定の番号の会社だと確かめられるときだけ足す。
+    fn placement_text_with_permit(&self) -> String {
+        let permit = self
+            .permit
+            .as_ref()
+            .filter(|p| self.placement_agency().is_some_and(|name| p.is_for(&name)))
+            .map_or(String::new(), |p| {
+                format!("紹介会社の許可番号：{}", p.number)
+            });
+        match self.placement_text() {
+            text if text.is_empty() => text,
+            text => join(&[text, permit], "\n"),
+        }
+    }
+    /// 「株式会社○○で応募受付」に書いてある紹介会社の名前。1 つに決まるときだけ。
+    fn placement_agency(&self) -> Option<String> {
+        if !self.placement() {
+            return None;
+        }
+        let lines = self.agency_lines();
+        match agency_names(lines.iter().map(String::as_str)).as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        }
+    }
+    /// 元の列にある、職業紹介・応募受付の案内の行。途中で改行された文は 1 行にする。
+    fn agency_lines(&self) -> Vec<String> {
+        HRHACKER_COLUMNS
+            .iter()
+            .filter(|c| **c != "雇用形態" && !NOT_CONDITIONS.contains(c))
+            .flat_map(|c| split_agency(self.get(c)).1)
+            .collect()
+    }
+    /// 媒体の雇用形態の値を決める。職業紹介の求人は、かっこの中の雇用形態を使う。
+    fn employment_made(&self, pick: impl Fn(&str) -> Option<&'static str>, ask: &str) -> Made {
+        let agency = self.agency_note();
+        match (pick(self.employment()), agency) {
+            (Some(value), Some(note)) => Made::check(value, note),
+            (Some(value), None) => Made::new(value),
+            (None, note) => Made::blank(join(
+                &[
+                    format!("元の求人は「{}」です。{ask}", self.get("雇用形態")),
+                    note.unwrap_or_default(),
+                ],
+                "",
+            )),
+        }
+    }
+    /// 直接の雇用でない求人と、職業紹介かどうか分からない求人（雇用形態の欄は「正社員」などで、
+    /// 職業紹介の案内の文がある）なら、載せてよいかの確かめと、案内の文をどうしたか。
+    fn agency_note(&self) -> Option<String> {
+        let kind = self.get("雇用形態");
+        let texts: Vec<&str> = HRHACKER_COLUMNS
+            .iter()
+            .filter(|c| **c != "雇用形態" && !NOT_CONDITIONS.contains(c))
+            .map(|c| self.get(c))
+            .collect();
+        let (kept, agency): (Vec<_>, Vec<_>) = texts.iter().map(|t| split_agency(t)).unzip();
+        let removed = agency.iter().any(|l| !l.is_empty());
+        // 行の一部だけ・途中で改行された案内は、除くと文が壊れるので残し、残っていることを知らせる。
+        let left = kept.iter().flatten().find(|l| {
+            ["職業紹介求人", "職業紹介事業者が"]
+                .iter()
+                .any(|w| l.contains(w))
+        });
+        let ask = if self.placement() {
+            return None;
+        } else if kind.contains("派遣") {
+            format!("元の求人の雇用形態は「{kind}」です。この媒体に派遣の求人を載せてよいかと、派遣元の会社の名前・派遣で働くことが書いてあるかを確かめてください。")
+        } else if ["委託", "請負"].iter().any(|w| kind.contains(w)) {
+            format!("元の求人の雇用形態は「{kind}」です。雇用ではない募集を、この媒体に求人として載せてよいか確かめてください。")
+        } else if removed || left.is_some() {
+            format!("元の求人の雇用形態は「{kind}」ですが、職業紹介の求人という案内があります。この媒体に会社の直接の募集として載せてよいか確かめてください。")
+        } else {
+            return None;
+        };
+        let removed = if removed {
+            "職業紹介と応募受付の案内の行は写していません。職業紹介として載せるときは書き足してください。"
+        } else {
+            ""
+        };
+        let left = left.map_or(String::new(), |l| {
+            format!(
+                "職業紹介の案内の文が本文に残っています：「{}」",
+                l.trim().chars().take(60).collect::<String>()
+            )
+        });
+        Some(format!("{ask}{removed}{left}"))
+    }
+    /// 元の列の文。職業紹介・応募受付の案内の行は除く。職業紹介の求人では [`placement_text`](Self::placement_text) で
+    /// 決まった場所に 1 度だけ書き、そうでなければ [`agency_note`](Self::agency_note) で知らせる。
+    fn own(&self, column: &str) -> String {
+        split_agency(self.get(column))
+            .0
+            .join("\n")
+            .trim()
+            .to_owned()
+    }
+    /// 「契約期間：…」と書いてある内容。書き方が 2 通り以上あれば、どちらも返す。
+    fn contract(&self) -> Option<Made> {
+        let found = self.labeled(&["契約期間", "雇用期間", "契約期間の定め", "雇用期間の定め"]);
+        let value = found.first()?.clone();
+        let text: String = value.nfkc().collect();
+        let kind = self.employment();
+        let bare = plain(&value);
+        // 「期間の定めなし（…）」「無期雇用」。
+        let endless = [
+            "期間の定めなし",
+            "期間の定め無し",
+            "期間の定めはありません",
+            "定めなし",
+            "定め無し",
+            "無期",
+            "なし",
+            "無し",
+        ]
+        .iter()
+        .any(|w| bare.starts_with(w));
+        let odd = text.contains("試用") || kind == "正社員" && !endless;
+        static LENGTH: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(
+                r"[0-9一二三四五六七八九十半][ 　]*(?:[かケヶヵカ箇ヶ]月|年|日|週)|[0-9]月|まで|年度",
+            )
+            .expect("regex")
+        });
+        static RENEWAL: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"契約(?:の)?更新|更新制度|(?:毎|ごと|おき)に?(?:契約)?(?:を)?更新")
+                .expect("regex")
+        });
+        Some(if odd {
+            // 試用期間の長さを書いてしまった求人がある。契約の期間としては写さない。
+            Made::blank(format!(
+                "元の求人の雇用形態は「{kind}」、契約の期間は「{}」です。試用期間のことではないかを確かめて、契約の期間を入れてください。",
+                found.join("／")
+            ))
+        } else if !endless && !LENGTH.is_match(&text) {
+            Made::blank(format!(
+                "元の求人の契約の期間は「{}」で、長さが書かれていません。いつまでの契約かを確かめて入れてください。",
+                found.join("／")
+            ))
+        } else if let Some(line) = (endless && kind != "正社員")
+            .then(|| self.line_with(&RENEWAL, &["契約期間", "雇用期間"]))
+            .flatten()
+        {
+            Made::check(
+                value,
+                format!("契約の期間は「{text}」ですが、ほかの項目に「{line}」とあります。どちらが正しいか確かめてください。"),
+            )
+        } else if found.len() > 1 {
+            Made::check(
+                found.join("\n"),
+                "元の求人に、契約の期間の書き方が 2 つ以上あります。正しいものだけを残してください。",
+            )
+        } else if text.contains("または") || text.contains("(正社員)") && kind != "正社員"
+        {
+            Made::check(
+                value,
+                format!("元の求人の雇用形態は「{kind}」、契約の期間は「{text}」です。合っているか確かめてください。"),
+            )
+        } else {
+            Made::new(value)
+        })
+    }
+    /// 条件の文の中で、決まりに当たる最初の行。`skip` の言葉がある行は見ない。
+    fn line_with(&self, pattern: &regex::Regex, skip: &[&str]) -> Option<String> {
+        self.units().iter().find_map(|(_, text)| {
+            text.lines()
+                .find(|l| pattern.is_match(l) && !skip.iter().any(|w| l.contains(w)))
+                .map(|l| l.trim().to_owned())
+        })
+    }
+    /// 会社概要などに「会社名：…」と書いてある名前。1 つに決まるときだけ。
+    /// 見出しが無いときは、会社の紹介の始まりの「株式会社○○」「株式会社○○は、…」から取り、確かめてもらう。
+    fn company(&self) -> Option<Made> {
+        match self
+            .labeled(&["会社名", "社名", "企業名", "商号", "法人名"])
+            .as_slice()
+        {
+            [one] => {
+                static READING: LazyLock<regex::Regex> = LazyLock::new(|| {
+                    regex::Regex::new(r"[(][A-Za-z0-9ァ-ヶー.,&'・ ]+[)]").expect("regex")
+                });
+                let one = one.trim_start_matches(['：', ':', ' ', '　']);
+                let text: String = one.nfkc().collect();
+                return Some(
+                    if ["非公開", "未公開", "匿名"]
+                        .iter()
+                        .any(|w| text.contains(w))
+                    {
+                        Made::blank(format!(
+                            "元の求人の会社名は「{one}」です。載せる会社の名前を入れてください。"
+                        ))
+                    } else if READING.replace_all(&text, "").contains(['(', ':', '\n']) {
+                        // かっこの中が読みがなや英語の名前でない（営業所・紹介元・親会社など）。
+                        Made::check(
+                        one,
+                        "会社名に、名前ではない説明が付いています。会社の名前だけにするか確かめてください。",
+                    )
+                    } else {
+                        Made::new(one)
+                    },
+                );
+            }
+            [] => {}
+            _ => return None,
+        }
+        static LABEL: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(
+                r"^[【＜<〈■◆●・\s]*(?:会社名|社名|企業名|名称|商号|事業所名)[】＞>〉]?[\s　：:]*(.*)$",
+            )
+            .expect("regex")
+        });
+        static NAME: LazyLock<regex::Regex> = LazyLock::new(|| {
+            let part = r"[^\s　、。,，:：/／「」『』【】<>＜＞〈〉（）()]{0,25}";
+            regex::Regex::new(&format!(
+                r"^(?:私たち|当社)?[【＜<〈■◆●・\s]*({part}?[ 　]?(?:株式会社|有限会社|合同会社)[ 　]?{part}?)(?:は、.*|[】＞>〉]?について[】＞>〉]?|[】＞>〉]?\s*(?:[（(].*[）)])?[】＞>〉]?)$"
+            ))
+            .expect("regex")
+        });
+        let mut found: Vec<String> = Vec::new();
+        for (title, text) in self.other_items().iter().filter(|(t, _)| {
+            ["会社", "企業"].iter().any(|w| t.contains(w))
+                && !["取引", "グループ", "関連", "提携", "顧客"]
+                    .iter()
+                    .any(|w| t.contains(w))
+        }) {
+            let mut lines = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.contains(char::is_alphanumeric))
+                .peekable();
+            let labeled = lines.clone().enumerate().find_map(|(i, l)| {
+                let value = LABEL.captures(l)?.get(1)?.as_str().trim().to_owned();
+                if value.is_empty() {
+                    lines.clone().nth(i + 1).map(str::to_owned)
+                } else {
+                    Some(value)
+                }
+            });
+            // 紹介の始まり。名前だけの行か「○○は、」で始まる文で、後ろに別の言葉が続くだけの行は使わない。
+            let start = [title.as_str(), lines.peek().copied().unwrap_or("")]
+                .into_iter()
+                .find_map(|l| {
+                    let name = NAME.captures(l)?[1]
+                        .trim()
+                        .trim_end_matches("について")
+                        .to_owned();
+                    (name.chars().count() > 4).then_some(name)
+                });
+            let is_name = |v: &String| ["会社", "法人", "組合"].iter().any(|w| v.contains(w));
+            for name in labeled.filter(is_name).or(start) {
+                if !found.iter().any(|v| plain(v) == plain(&name)) {
+                    found.push(name);
+                }
+            }
+        }
+        match found.as_slice() {
+            [one] => Some(Made::check(
+                one.clone(),
+                "会社の紹介の文から会社名を取っています。合っているか確かめてください。",
+            )),
+            _ => None,
+        }
+    }
+    /// 「見出し：中身」の行の中身（同じものは 1 つ）。中身が次の行の「（…）」に続くときは、それも含める。
+    fn labeled(&self, labels: &[&str]) -> Vec<String> {
+        // 見出しの付いた項目（見出し「契約期間」、中身「3ヶ月」）も、同じ書き方とみなす。
+        let mut out: Vec<String> = Vec::new();
+        for (title, text) in self.other_items() {
+            let text = text.trim().to_owned();
+            if labels.contains(&plain(&title).as_str())
+                && !text.is_empty()
+                && !text.lines().any(|l| l.contains(['：', ':']))
+                && !out.iter().any(|v| plain(v) == plain(&text))
+            {
+                out.push(text);
+            }
+        }
+        for (_, text) in self.units() {
+            let mut lines = text.lines().peekable();
+            while let Some(line) = lines.next() {
+                let Some((label, value)) = line.split_once(['：', ':']) else {
+                    continue;
+                };
+                let label = plain(label);
+                let label = label.trim_start_matches(|c: char| !c.is_alphanumeric());
+                if !labels.contains(&label) {
+                    continue;
+                }
+                let mut value = value.trim().to_owned();
+                while let Some(next) = lines.next_if(|l| l.trim_start().starts_with(['（', '('])) {
+                    value = join(&[value, next.into()], "\n");
+                }
+                if !value.is_empty() && !out.iter().any(|v| plain(v) == plain(&value)) {
+                    out.push(value);
+                }
+            }
+        }
+        out
+    }
+    /// 募集する人数（「3」→「3名」）。
+    fn people(&self) -> String {
+        let people = self.get("採用予定人数");
+        if number(people).is_some() {
+            format!("{people}名")
+        } else {
+            people.to_owned()
+        }
+    }
+    /// 専用の欄が少ない媒体の仕事内容。補足・メリットを、見出しを付けて続ける。
+    fn work_with_items(&self) -> String {
+        let mut parts = vec![self.own("仕事内容")];
+        parts.extend(self.other_items().into_iter().map(|(title, text)| {
+            let title = if title.is_empty() { "補足" } else { &title };
+            format!("【{title}】\n{text}")
+        }));
+        if !self.get("メリット").is_empty() {
+            parts.push(format!("【メリット】\n{}", self.get("メリット")));
+        }
+        join(&parts, "\n\n")
     }
     /// 求人の条件が書かれている文を、項目ごとに分けたもの（列名, 文）。
     /// 補足は見出しと中身で 1 つ。見出しが項目の名前だけのときは中身だけ。
@@ -209,13 +610,33 @@ impl Source {
             (lo, hi) if lo == hi => yen(lo),
             (lo, hi) => format!("{}〜{}", yen(lo), yen(hi)),
         };
-        let kind = if number(kind).is_some() { "" } else { kind };
+        let kind = if number(kind).is_some() {
+            self.trial_pay_kind()
+        } else {
+            kind
+        };
         let salary = join(&[kind.to_owned(), amount], " ");
         if !salary.is_empty() {
             out.push(format!("試用・研修期の給与：{salary}"));
         }
         out.push(self.overtime_text(P));
         join(&out, "\n")
+    }
+    /// 試用・研修期の給与の種類の番号（1 時給・2 日給・3 月給）。番号の一覧は公開されていないので、
+    /// 額の桁も合うときだけ読む。
+    fn trial_pay_kind(&self) -> &'static str {
+        let kind = number(self.get("試用・研修期の給与のタイプ"));
+        match (kind, number(self.get("試用・研修期の基本給与 最小"))) {
+            (Some(1), Some(800..=5_000)) => "時給",
+            (Some(2), Some(5_001..=50_000)) => "日給",
+            (Some(3), Some(100_000..=1_500_000)) => "月給",
+            _ => "",
+        }
+    }
+    /// 試用・研修の列が空のときに、ほかの項目に「試用期間：…」と書いてある内容。
+    fn trial_elsewhere(&self) -> String {
+        self.labeled(&["試用期間", "試用研修期間", "試用研修"])
+            .join("\n")
     }
     /// 試用・研修の列に、はっきり「なし」とだけ書いてあるか。ほかの項目に、試用のことや期間のある研修が
     /// 書いてあれば食い違うので「なし」としない。`strict` は、研修に触れているだけでも「なし」としない。
@@ -256,20 +677,22 @@ impl Source {
     /// 専用の欄の無い媒体に書く試用・研修の文。元がはっきり「なし」なら「なし」と写す。
     fn trial_or_none(&self) -> String {
         let text = self.trial_text();
-        if text.is_empty() && self.trial_none(false) {
+        if !text.is_empty() {
+            text
+        } else if self.trial_none(false) {
             "なし".into()
         } else {
-            text
+            self.trial_elsewhere()
         }
     }
     fn smoking_text(&self) -> String {
-        join(
-            &[
-                self.get("受動喫煙対策").into(),
-                self.get("受動喫煙についての補足情報").into(),
-            ],
-            "　",
-        )
+        let (rule, note) = (
+            self.get("受動喫煙対策"),
+            self.get("受動喫煙についての補足情報"),
+        );
+        // 同じ文が 2 つの列に入っている求人がある。
+        let note = if plain(note) == plain(rule) { "" } else { note };
+        join(&[rule.into(), note.into()], "　")
     }
     /// 番地まで書かれていそうか（「見本町1丁目」までは番地とみなさない）。
     fn has_lot(&self) -> bool {
@@ -306,6 +729,118 @@ impl Source {
             "\n",
         )
     }
+}
+/// 中身の無い項目（空・「-」だけ）。
+fn blank_text(text: &str) -> bool {
+    !text.contains(char::is_alphanumeric) || plain(text) == "ー"
+}
+/// 元の媒体での応募受付・職業紹介の案内の行か。
+fn agency_line(line: &str) -> bool {
+    static AGENCY: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^「?本?求人?は、?職業紹介事業者が.*(?:職業紹介|紹介案件)",
+            r"|^「?株式会社.{1,30}で応募受付」?$",
+            // 文の後ろだけが残った行。
+            r"|^(?:雇用主の)?依頼を受けて?行う職業紹介求人です」?$"
+        ))
+        .expect("regex")
+    });
+    AGENCY.is_match(&plain(line))
+}
+/// 文を、案内の行を除いた行と、案内の行に分ける。「…職業紹介事業者が」で改行された案内は、
+/// 次の行とつないで案内になるときだけ、1 つの案内として除く。
+fn split_agency(text: &str) -> (Vec<&str>, Vec<String>) {
+    let (mut kept, mut agency) = (Vec::new(), Vec::new());
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let whole = lines
+            .peek()
+            .filter(|_| plain(line).ends_with("職業紹介事業者が"))
+            .map(|next| format!("{}{}", line.trim_end(), next.trim_start()))
+            .filter(|whole| agency_line(whole));
+        if let Some(whole) = whole {
+            lines.next();
+            agency.push(whole);
+        } else if agency_line(line) {
+            agency.push(line.to_owned());
+        } else {
+            kept.push(line);
+        }
+    }
+    (kept, agency)
+}
+/// 「株式会社○○で応募受付」「紹介会社の名前：○○」に書いてある紹介会社の名前。書き方の違いだけのものは 1 つにする。
+fn agency_names<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
+    static NAME: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(株式会社.{1,30})で応募受付|紹介会社の名前\s*[：:]\s*(\S.*)")
+            .expect("regex")
+    });
+    let mut names: Vec<String> = Vec::new();
+    for line in lines {
+        let Some(found) = NAME.captures(line) else {
+            continue;
+        };
+        let name = found.get(1).or(found.get(2)).map_or("", |m| m.as_str());
+        if !names.iter().any(|n| plain(n) == plain(name)) {
+            names.push(name.trim().to_owned());
+        }
+    }
+    names
+}
+/// 許可番号を書く媒体で、紹介会社の名前と許可番号が書かれ、設定と合っているか。合わなければ止める。
+fn permit_checks(source: &Source, text: &str) -> Vec<Check> {
+    let mut out = Vec::new();
+    let mut add = |stop: bool, text: String| out.push(Check { text, stop });
+    let names = agency_names(text.lines());
+    let numbers: Vec<String> = text
+        .lines()
+        .filter_map(|l| l.split_once("紹介会社の許可番号"))
+        .filter_map(|(_, v)| permit_number(v.trim_start_matches(['：', ':', ' ', '　'])))
+        .collect();
+    let permit = source.permit.as_ref();
+    // 書いてある会社が 1 つに決まるとき、設定の番号の会社か。
+    let same = match (names.as_slice(), permit) {
+        ([one], Some(p)) => Some(p.is_for(one)),
+        _ => None,
+    };
+    match names.len() {
+        0 => add(
+            true,
+            "紹介会社の名前が書かれていません。「紹介会社の名前：」に続けて、人が入れてください。"
+                .into(),
+        ),
+        1 => {}
+        _ => add(
+            true,
+            "紹介会社の名前が 2 つ以上あります。1 つだけ残してください。".into(),
+        ),
+    }
+    if numbers.is_empty() {
+        let why = match (permit, same) {
+            (None, _) => "紹介会社の許可番号が、元の求人にも設定にもありません。",
+            (_, Some(true)) => "紹介会社の許可番号が書かれていません。",
+            (_, Some(false)) => "設定にある許可番号は別の会社のものなので、入れていません。",
+            (_, None) => "紹介会社が決まらないので、設定にある許可番号を入れていません。",
+        };
+        add(
+            true,
+            format!("{why}「紹介会社の許可番号：00-ユ-000000」の形で、人が入れてください。"),
+        );
+    }
+    if let Some(p) = permit {
+        for number in &numbers {
+            match same {
+                Some(true) if *number != p.number => add(true, format!("紹介会社の許可番号が、いまの設定（{}）と違います。正しい番号に直してください。", p.number)),
+                Some(false) if *number == p.number => add(true, "この許可番号は、設定では別の会社のものです。書いてある紹介会社の番号を確かめて直してください。".into()),
+                _ => {}
+            }
+        }
+    }
+    if source.permit_changed {
+        let now = permit.map_or("なし".into(), |p| format!("{} {}", p.company, p.number));
+        add(false, format!("この案を作ったあとに、許可番号の設定が変わりました（いまの設定：{now}）。書いてある紹介会社の名前と許可番号を確かめてください。"));
+    }
+    out
 }
 const NO_LOT: &str = "番地までの住所がありません。勤務地を確かめてください。";
 /// 項目の名前と同じ意味しか持たない見出し。
@@ -578,7 +1113,7 @@ impl Must {
     fn stops(self, source: &Source) -> bool {
         match self {
             Must::Break | Must::Overtime => false,
-            Must::Contract => source.get("雇用形態") != "正社員",
+            Must::Contract => source.employment() != "正社員",
             _ => true,
         }
     }
@@ -642,8 +1177,18 @@ fn smoking_written(text: &str) -> bool {
             .split(['\n', '。'])
             .any(|line| MEASURE.is_match(line) && !WORK.iter().any(|w| line.contains(w)))
 }
+/// 職業紹介として載せるときに、その媒体のどこに書くか。
+struct Placement {
+    /// 空にできない欄（紹介の印・紹介会社の名前など）。
+    fields: &'static [&'static str],
+    /// 職業紹介の求人であることを書く欄。
+    text: &'static str,
+    /// 紹介会社の許可番号も `text` に書く。媒体の側に出る（アカウントの設定・サイトの表示）なら false。
+    permit: bool,
+}
 /// 空のままにできない欄。
 fn must_fields(m: &Medium, source: &Source) -> BTreeSet<&'static str> {
+    let placement = source.placement().then_some(m.placement.fields);
     MUST_WRITE
         .into_iter()
         .filter(|must| must.stops(source))
@@ -651,6 +1196,7 @@ fn must_fields(m: &Medium, source: &Source) -> BTreeSet<&'static str> {
             Where::Fields(keys) => Some(keys),
             _ => None,
         })
+        .chain(placement)
         .flatten()
         .copied()
         .collect()
@@ -658,6 +1204,18 @@ fn must_fields(m: &Medium, source: &Source) -> BTreeSet<&'static str> {
 /// 必ず書く内容のうち、書かれていないもの（出す欄, 理由）。専用の欄の空欄は [`field_checks`] と、その欄の理由で出る。
 fn missing(m: &Medium, source: &Source, values: &Row) -> Vec<(&'static str, Check)> {
     let get = |key: &str| values.get(key).map(|v| v.trim()).unwrap_or("");
+    // 会社の紹介の「職業紹介の許可番号あり」などを、書いたことにしない。行ごとに見る。
+    let placement = |written: fn(&str) -> bool, text: &str| {
+        (source.placement() && !get(m.placement.text).lines().any(written)).then(|| {
+            let text = text.to_owned();
+            (m.placement.text, Check { text, stop: true })
+        })
+    };
+    let permit = (m.placement.permit && source.placement())
+        .then(|| permit_checks(source, get(m.placement.text)))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| (m.placement.text, c));
     MUST_WRITE
         .into_iter()
         .filter_map(|must| {
@@ -679,6 +1237,16 @@ fn missing(m: &Medium, source: &Source, values: &Row) -> Vec<(&'static str, Chec
             };
             Some((key, Check { text, stop }))
         })
+        .chain(placement(
+            |line| {
+                ["本求人は職業紹介", "職業紹介求人", "職業紹介の求人"]
+                    .iter()
+                    .any(|w| line.contains(w))
+                    || (line.contains("職業紹介") && agency_line(line))
+            },
+            "元の求人は職業紹介の求人です。職業紹介の求人であることを書いてください。",
+        ))
+        .chain(permit)
         .collect()
 }
 /// Excel の 1 つの欄に入る字の数。
@@ -715,6 +1283,8 @@ struct Medium {
     cross: fn(&Row) -> Vec<(&'static str, String)>,
     /// 募集のときに必ず書く内容（[`Must`]）を、この媒体のどこに書くか。
     writes: fn(Must) -> Where,
+    /// 職業紹介の求人を載せるときに書く場所。
+    placement: Placement,
     /// この媒体の項目に写すか、読めないときに理由へ元の値を添える列（給与・試用・補足の見出しの列は除く）。
     /// ここに無い列に値があれば「写していない元の項目」として出す（[`left_out`]）。
     covers: &'static [&'static str],
@@ -910,8 +1480,12 @@ pub fn review(
 ) -> Option<Vec<TransferField>> {
     let m = medium(medium_id)?;
     let body = source.body();
-    // 元の求人の数字に、求人票の住所の数字を足したもの。人が直した文の数字の照合に使う。
-    let facts = format!("{body}\n{}", source.place());
+    // 元の求人の数字に、求人票の住所と、設定の許可番号の数字を足したもの。人が直した文の数字の照合に使う。
+    let facts = format!(
+        "{body}\n{}\n{}",
+        source.place(),
+        source.permit.as_ref().map_or("", |p| p.number.as_str())
+    );
     let cross = (m.cross)(values);
     let mut absent = missing(m, source, values);
     let required = must_fields(m, source);
@@ -1029,9 +1603,59 @@ fn field_checks(
         );
     }
     if f.options.is_empty() {
+        // ほかの媒体に向けた文と、記号が「?」に変わった所。直すかは人が決める。
+        for (what, line) in odd_lines(value) {
+            add(false, format!("{what}：「{line}」"));
+        }
+        // 会社概要の電話番号など。連絡先の項目そのものは 1 行なので当たらない。
+        if m.id != "jmty" && !f.label.contains("応募") {
+            let lines = contact_lines(value);
+            if !lines.is_empty() {
+                add(
+                    false,
+                    format!(
+                        "本文に会社の連絡先が入っています。載せてよいか、消すかを確かめてください：「{}」",
+                        lines.join("／")
+                    ),
+                );
+            }
+        }
+        // 辞書に無い、応募を性別で限る書き方。性別の割合や「女性も活躍中」は当たらない。
+        if let Some(line) = value.lines().find(|l| GENDER.is_match(l)) {
+            add(
+                false,
+                format!(
+                    "応募を性別で限る書き方に読めます。性別で応募を絞ると、法令や媒体の基準で載せられないことがあります。直すか確かめてください：「{}」",
+                    line.trim().chars().take(60).collect::<String>()
+                ),
+            );
+        }
+        // 辞書に無い、年齢や家族の状況・国籍などで応募できる人を絞る書き方。
+        let mut age = false;
+        for (what, line) in narrowing_lines(value) {
+            age |= what == CALLS_AGE;
+            add(false, format!("{what}直すか確かめてください：「{line}」"));
+        }
         // 「使えない表現」の言葉は変えない。転載作業の部品（recruit-media-pipeline の
         // scripts/tensai_post/check.py の NG_CHECK）が、この言葉のある要確認を見て登録を止めている。
-        for v in ng.detect(value) {
+        let banned = ng.detect(&without_allowed(value));
+        // 国籍で絞る書き方は、辞書の「国籍」と同じく止める。
+        if !banned.iter().any(|v| v.major == "国籍") {
+            if let Some(m) = nationality_limit(value) {
+                add(true, format!("求人に使えない表現：{m}"));
+            }
+        }
+        for v in banned {
+            // 「シニア歓迎」は、年齢を挙げて呼びかけるほかの文と同じく、聞くだけにする。「シニア限定」は止める。
+            if v.major == "シニア" && v.minor != "限定" {
+                if !std::mem::replace(&mut age, true) {
+                    add(
+                        false,
+                        format!("{CALLS_AGE}直すか確かめてください：「{}」", v.matched),
+                    );
+                }
+                continue;
+            }
             add(true, format!("求人に使えない表現：{}", v.matched));
         }
         if !untouched {
@@ -1052,6 +1676,348 @@ fn field_checks(
         add(true, reason);
     }
     out
+}
+const CALLS_AGE: &str = "年齢を挙げて応募を呼びかける書き方に見えます。年齢で応募を絞ると、法令や媒体の基準で載せられないことがあります。";
+const LIMITS_WHO: &str = "応募できる人を絞る書き方に見えます。家族の状況や立場などで応募を絞ると、媒体の基準で載せられないことがあります。";
+/// 「日本人の方のみ」「外国人不可」のように、応募を国籍で絞る書き方。
+fn nationality_limit(value: &str) -> Option<String> {
+    static NATION: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?:日本人|外国人|外国の方)[^。、,!！?？・／/｜|\n]{0,12}?(?:限定|のみ|に限|だけ|不可|お断り|NG|応募(?:は)?でき(?:ません|ない))",
+            r"|日本人(?:の方|スタッフ)?を?(?:募集|希望|求む)"
+        ))
+        .expect("regex")
+    });
+    let text: String = value.nfkc().collect();
+    NATION.find(&text).map(|m| m.as_str().to_owned())
+}
+/// 手当・寮の対象の話か（「住宅手当（独身者のみ）」「寮は単身者のみ」）。応募の条件ではない。
+/// 同じ行に手当の言葉があるだけ（「主婦（夫）限定／交通費支給」）では当たらない。
+fn about_benefit(line: &str, at: usize) -> bool {
+    static BENEFIT: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"手当|寮|社宅|住宅|家賃|補助|支給").expect("regex"));
+    let (mut from, mut depth) = (0, 0i32);
+    for (i, c) in line[..at].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = (depth - 1).max(0),
+            '/' | '、' | '。' | ' ' | '・' | '!' | '|' | '】' | '」' if depth == 0 => {
+                from = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let before = &line[from..at];
+    let rest = line[at..].split(')').next().unwrap_or("");
+    BENEFIT.is_match(before)
+        && (depth > 0 || before.ends_with(['は', ':', 'の', '※']))
+        && !["応募", "募集"].iter().any(|w| rest.contains(w))
+}
+/// 応募できる人を、年齢や家族の状況などで絞ると読める行（種類ごとに 1 行目だけ）。
+/// 載せてよいかは媒体の基準によるので、止めずに人に聞く。「主婦（夫）歓迎」「20代が活躍中」は当たらない。
+fn narrowing_lines(value: &str) -> Vec<(&'static str, String)> {
+    static AGE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        const WHO: &str = r"(?:[1-7]0代|若い(?:方|人|世代|力)|若手|若年層?|中高年|シニア)";
+        regex::Regex::new(&format!(
+            r"{WHO}[^。!！?？／/｜|」\n]{{0,40}}?(?:歓迎|優遇|募集|限定|のみ|に限|おすすめ|オススメ|お勧め|ぴったり|最適|目指したい|始めたい|迎え|求め|採用|希望|欲しい|ほしい|育てた|育てる)"
+        ))
+        .expect("regex")
+    });
+    static WHO: LazyLock<regex::Regex> = LazyLock::new(|| {
+        const WHO: &str = concat!(
+            r"(?:主婦|主夫|ママ|パパ|シングルマザー|シングルファザー|母子家庭|父子家庭|学生|フリーター|独身|未婚|既婚|単身|子育て中",
+            r"|お?子(?:さん|様|さま)?の?(?:いる|いない)|扶養内)"
+        );
+        regex::Regex::new(&format!(
+            concat!(
+                r"{who}[^。、,!！?？・／/｜|\n]{{0,12}}?(?:限定|のみ|に限|だけ|不可|お断り|NG|応募(?:は)?でき(?:ません|ない))",
+                r"|対象外の独身|独身者(?:$|[。!！]|を|歓迎|優遇|希望|募集)",
+                r"|(?:ない|元気な|明るい|若い|できる|働ける)(?:女性|男性)(?:の方)?(?:$|[。!！」)）]|を|歓迎|優遇|希望)"
+            ),
+            who = WHO
+        ))
+        .expect("regex")
+    });
+    // 「20代が活躍中」「30代を迎える人」「若手社員の育成」は、応募できる人の話ではない。
+    static NOT_LIMIT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"活躍(?:中|して)|在籍|応援|幅広|代を迎える|社員の|代の所長")
+            .expect("regex")
+    });
+    let first = |pattern: &regex::Regex, benefit: bool| {
+        value.lines().find_map(|l| {
+            let text: String = l.nfkc().collect();
+            let hit = NOT_LIMIT.split(&text).any(|part| {
+                pattern
+                    .find_iter(part)
+                    .any(|m| !(benefit && about_benefit(part, m.start())))
+            });
+            hit.then(|| l.trim().chars().take(60).collect::<String>())
+        })
+    };
+    [
+        (CALLS_AGE, first(&AGE, false)),
+        (LIMITS_WHO, first(&WHO, true)),
+    ]
+    .into_iter()
+    .filter_map(|(what, line)| Some((what, line?)))
+    .collect()
+}
+static GENDER: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        r"(?:男性|女性|男子|女子)(?:の方)?(?:のみ|限定|に限)",
+        r"|(?:男性|女性|男子|女子)(?:スタッフ|社員|ドライバー|作業員|の方)?(?:を)?(?:募集|急募|大募集|求む)"
+    ))
+    .expect("regex")
+});
+/// 何行もある本文の中の、電話・FAX 番号とメールアドレスの行。
+fn contact_lines(value: &str) -> Vec<String> {
+    static CONTACT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)(?:^|[^\d-])0\d{1,4}[-(]\d{1,4}[-)]\d{3,4}(?:$|[^\d-])|(?:^|[^\d])0\d{9,10}(?:$|[^\d])",
+            r"|\(0\d{1,4}\)[ ]?\d{1,4}[- ]\d{3,4}",
+            r"|(?:tel|fax|電話)[^\d\n]{0,8}0\d+|[\w.+-]+@[\w-]+\.[\w.]+"
+        ))
+        .expect("regex")
+    });
+    if !value.trim().contains('\n') {
+        return Vec::new();
+    }
+    value
+        .lines()
+        .filter(|l| {
+            let l: String = l.nfkc().collect();
+            // 「－」「ー」「‐」で区切った番号もある。
+            CONTACT.is_match(&l.replace(['−', 'ー', '‐', '–', '―'], "-"))
+        })
+        .map(|l| l.trim().chars().take(60).collect())
+        .collect()
+}
+/// ほかの媒体に向けた文と、読めなくなった記号のある行（種類ごとに 1 行目だけ）。
+fn odd_lines(value: &str) -> Vec<(&'static str, String)> {
+    static OTHER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)indeed|「応募する」ボタン|応募ボタン").expect("regex")
+    });
+    static BROKEN: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?:^|[（(「])\s*\?[ 　]*[^\s?）)」]").expect("regex"));
+    let first = |r: &regex::Regex| {
+        let line = value.lines().find(|l| r.is_match(l))?;
+        Some(line.trim().chars().take(60).collect::<String>())
+    };
+    [
+        (
+            "元の媒体に向けた文があります。この媒体に合うか確かめてください",
+            &*OTHER,
+        ),
+        (
+            "記号が「?」に変わっています。直すか消してください",
+            &*BROKEN,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(what, r)| Some((what, first(r)?)))
+    .collect()
+}
+/// 行を「／」「、」「。」と空白で区切る。かっこの中では区切らず、かっこは前の区切りに続ける。
+fn clauses(line: &str) -> Vec<&str> {
+    let (mut out, mut from, mut depth) = (Vec::new(), 0, 0i32);
+    for (i, c) in line.char_indices() {
+        match c {
+            '（' | '(' => depth += 1,
+            '）' | ')' => depth -= 1,
+            '／' | '/' | '、' | '。' | ' ' | '　' if depth <= 0 => {
+                out.push(&line[from..i]);
+                from = i;
+            }
+            _ => {}
+        }
+    }
+    out.push(&line[from..]);
+    out
+}
+/// 表現の点検の前に、辞書の決まりで使ってよい書き方を伏せる。
+/// - 男女を並べた書き方（「主婦（夫）」「ママ・パパ」）。辞書の注記で、この形にするよう書かれている。
+/// - 法律で決まる年齢（深夜の仕事の「18歳以上」）。理由が同じ行か次の行にあるときだけ。
+/// - 定年・再雇用の年齢そのものと、家族の手当や休暇に出てくる子の年齢と「子供」。同じ行のほかの年齢は伏せない。
+/// - 「身体に優しい」のように、人の性格の話ではないもの。
+/// - 「建物」。辞書では建物の名前を書かない決まりの見出しで、言葉そのものは禁止ではない。
+fn without_allowed(value: &str) -> String {
+    static PAIR: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"主婦[ 　]?[（(]主?夫[）)]|主夫[ 　]?[（(]主?婦[）)]|主婦(?:さん)?[・/／、]主夫|主夫(?:さん)?[・/／、]主婦",
+            r"|ママ(?:さん)?[・/／、]パパ|パパ(?:さん)?[・/／、]ママ|建物"
+        ))
+        .expect("regex")
+    });
+    static ADULT: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?:満)?(?:18|１８)[歳才]以上").expect("regex"));
+    static MINOR: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?:満)?(?:18|１８)[歳才]未満").expect("regex"));
+    static LAW: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"深夜|労働基準法|労基法|警備業法|法令|例外事由").expect("regex")
+    });
+    // 求める人ではないものの「やさしい」と、時間帯の「明るいうち」、保険の名前。
+    static THING: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?:身体|体|からだ|カラダ|腰|財布|家計|環境|地球)に(?:も)?優しい|明るい(?:うち|時間)|障害所得補償",
+        )
+        .expect("regex")
+    });
+    // 定年・再雇用の年齢そのもの（「定年60歳」「再雇用制度あり（65歳まで）」「65歳まで再雇用」）。
+    // 同じ行のほかの年齢（「定年60歳／35歳まで」）は伏せない。
+    static RETIRE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        const AGE: &str = r"(?:満)?[0-9０-９]{2}[歳才]";
+        // 「再雇?制度」「?律60歳」は、書き出しで読めなくなった字。
+        const WORD: &str = r"(?:定年|再雇[用?？]|継続雇用|勤務延[長?？]|雇用延長|嘱託)";
+        regex::Regex::new(&format!(
+            concat!(
+                r"{word}(?:後|年齢|制度|制|延長|雇用|の|は|が|あり|有り|有|[一?？]律|規定|[：:（( 　]){{0,6}}(?:最[長大]|上限)?{age}(?:まで|迄)?",
+                r"|{age}(?:まで|迄|以降)?(?:の|は|で|に)?(?:{word}|延長)"
+            ),
+            word = WORD,
+            age = AGE
+        ))
+        .expect("regex")
+    });
+    // 「再雇用制度あり、65歳まで」。60 歳より上の「まで」は、働ける年齢の上限。
+    static REHIRE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"((?:再雇用|継続雇用|勤務延長|雇用延長|嘱託)[^／/\n]{0,20}?)(?:満)?(?:6[1-9]|[78]\d|６[１-９]|[７８][０-９])[歳才](?:まで|迄)")
+            .expect("regex")
+    });
+    static BY_LAW: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"([0-9０-９]{2})[歳才]以下").expect("regex"));
+    static RETIRE_AGE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"定年[^0-9０-９\n]{0,6}([0-9０-９]{2})[歳才]|([0-9０-９]{2})[歳才]定年")
+            .expect("regex")
+    });
+    // 「再雇用あり（定年62歳／68歳まで）」。後ろの年齢が定年より上なら、再雇用の上限。
+    static REHIRE_PAIR: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"再雇用[^（(／/\n]{0,8}[（(]定年([0-9０-９]{2})[歳才][／/、,]([0-9０-９]{2})[歳才](?:まで|迄)[）)]",
+        )
+        .expect("regex")
+    });
+    static RENEW: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?:更新|延長)[はもがの]?(?:上限)?[はもがの]?(?:満)?([0-9０-９]{2})[歳才](?:まで|迄)",
+        )
+        .expect("regex")
+    });
+    static ALLOWANCE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"手当[^\n（(／/]{0,20}[（(][^）)\n]*(?:入社|支給|対象|世帯主)[^）)\n]*[）)]",
+        )
+        .expect("regex")
+    });
+    static AGE_UNTIL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?:満)?[0-9０-９]{2}[歳才](?:まで|迄|以下|未満)").expect("regex")
+    });
+    // 応募できる人の話。ここに当たる行の年齢は伏せない。
+    static PERSON: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"応募|募集|歓迎|優遇|活躍|の方|限定|希望").expect("regex")
+    });
+    // 家族の手当・休暇の行か。
+    static FAMILY: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"手当|扶養|看護休暇|配偶者|第[1-9１-９]子|(?:家庭|子供|子ども)[^。\n]{0,8}(?:用事|行事|都合)")
+            .expect("regex")
+    });
+    // その行の、家族の話をしている区切り。ここの年齢だけを伏せる。
+    static KIN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"配偶者|父母|両親|祖父母|扶養|家族|親族|養育|就学|小学|中学|高校卒業|子ども|子供|お子|子女|子育て",
+            r"|第[1-9１-９一二三]子|(?:^|[^一-龠ぁ-んァ-ヶー])子(?:$|[^一-龠ァ-ヶー])|[0-9０-９一]人(?:目|につき)"
+        ))
+        .expect("regex")
+    });
+    static CHILD: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?:1\d|2[0-2]|１[０-９]|２[０-２])[歳才](?:以下|まで|未満)")
+            .expect("regex")
+    });
+    static AGE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"[0-9０-９]{1,2}[歳才](?:以下)?").expect("regex"));
+    let value = PAIR.replace_all(value, "＿＿");
+    let value = THING.replace_all(&value, "＿＿");
+    let lines: Vec<&str> = value.lines().collect();
+    lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let next = lines.get(i + 1).copied().unwrap_or("");
+            let mut line = (*line).to_owned();
+            if LAW.is_match(&line) || LAW.is_match(next) {
+                line = ADULT.replace_all(&line, "＿＿").into_owned();
+            }
+            // 「18歳未満」は、次の行が「深夜手当」などのこともあるので、次の行は法令の名前だけを見る。
+            if LAW.is_match(&line)
+                || ["基準法", "労基法", "警備業法", "法令", "例外事由"]
+                    .iter()
+                    .any(|w| next.contains(w))
+            {
+                line = MINOR.replace_all(&line, "＿＿").into_owned();
+            }
+            if FAMILY.is_match(&line) && !PERSON.is_match(&line) {
+                // 「子供1名につき1,000円（※18歳以下）」。22 歳までの「以下」は、養う子の年齢。
+                if KIN.is_match(&line) {
+                    line = CHILD.replace_all(&line, "＿＿").into_owned();
+                }
+                line = clauses(&line)
+                    .into_iter()
+                    .map(|part| {
+                        if KIN.is_match(part) {
+                            AGE.replace_all(part, "＿＿").replace("子供", "＿＿")
+                        } else {
+                            part.to_owned()
+                        }
+                    })
+                    .collect();
+            }
+            // 定年の年齢の 1 つ下までの募集は、定年が理由の例外にあたる。
+            let retire = RETIRE_AGE
+                .captures(&line)
+                .and_then(|c| number(c.get(1).or(c.get(2))?.as_str()));
+            line = BY_LAW
+                .replace_all(&line, |c: &regex::Captures| {
+                    if retire.is_some() && retire == number(&c[1]).map(|n| n + 1) {
+                        "＿＿".to_owned()
+                    } else {
+                        c[0].to_owned()
+                    }
+                })
+                .into_owned();
+            // 「定年62歳、契約の更新は62歳まで」。定年と同じ年齢までの更新。
+            line = RENEW
+                .replace_all(&line, |c: &regex::Captures| {
+                    if retire.is_some() && retire == number(&c[1]) {
+                        "＿＿".to_owned()
+                    } else {
+                        c[0].to_owned()
+                    }
+                })
+                .into_owned();
+            // 「家賃手当（入社から3年、32歳まで）」。かっこの中が手当の対象の話。
+            if !["応募", "募集", "歓迎"].iter().any(|w| line.contains(w)) {
+                line = ALLOWANCE
+                    .replace_all(&line, |c: &regex::Captures| {
+                        AGE_UNTIL.replace_all(&c[0], "＿＿").into_owned()
+                    })
+                    .into_owned();
+            }
+            if !PERSON.is_match(&line) {
+                line = REHIRE_PAIR
+                    .replace_all(&line, |c: &regex::Captures| {
+                        if number(&c[2]) >= number(&c[1]) {
+                            "＿＿".to_owned()
+                        } else {
+                            c[0].to_owned()
+                        }
+                    })
+                    .into_owned();
+                line = RETIRE.replace_all(&line, "＿＿").into_owned();
+                line = REHIRE.replace_all(&line, "${1}＿＿").into_owned();
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 /// 元の文と変えた文で、増えた・消えた数字と条件の言葉（あり・なし・不可・必須など）。
 pub fn change_notes(before: &str, after: &str) -> Vec<String> {
@@ -1104,6 +2070,8 @@ const NOT_CONDITIONS: &[&str] = &[
     "公開開始日時",
     "公開終了日時",
     "公開",
+    // Indeed の画面だけに出る職種名。転載するのは「案件名」。
+    "Indeed表示職種名",
 ];
 /// 値があるのに、この媒体の案のどこにも出ていない元の項目。「列名：値」で返す。
 fn left_out(m: &Medium, s: &Source) -> Vec<String> {
@@ -1115,10 +2083,16 @@ fn left_out(m: &Medium, s: &Source) -> Vec<String> {
             s.get(&format!("{name}のタイトル")),
             s.get(&format!("{name}の内容")),
         );
-        if title.is_empty() && text.is_empty() {
+        let bare = text.is_empty() || blank_text(text);
+        // 中身の無い「会社概要」などの見出しは、写すものが無い。
+        if bare
+            && (title.is_empty()
+                || title == "会社概要"
+                || PLAIN_TITLES.contains(&plain(title).as_str()))
+        {
             continue;
         }
-        let written = if text.is_empty() {
+        let written = if bare {
             false
         } else if HOLIDAY.iter().chain(WELFARE).any(|w| title.contains(w)) {
             true
@@ -1130,8 +2104,17 @@ fn left_out(m: &Medium, s: &Source) -> Vec<String> {
             out.push(join(&[name, title.into(), text.into()], "："));
         }
     }
+    let mut images = Vec::new();
     for column in HRHACKER_COLUMNS {
         let value = s.get(column);
+        if column.starts_with("画像") && !value.is_empty() && !m.covers.contains(&column) {
+            images.push(value);
+            continue;
+        }
+        // 平均稼働時間・日数は HRハッカーの入力欄の数字（多くは初めから入っている 1）。勤務時間の文と合わないこともあるので使わない。
+        if column.contains("平均稼働") && number(value).is_some() {
+            continue;
+        }
         // 給与の列は `salary_text`、試用・研修の列は `trial_text` がすべての媒体で写す。
         let salary = column.starts_with("条件付き給与")
             || [
@@ -1144,7 +2127,15 @@ fn left_out(m: &Medium, s: &Source) -> Vec<String> {
             ]
             .contains(&column);
         let trial = column == "試用・研修の詳細情報"
-            || (column == "試用・研修の有無" && s.trial_none(false))
+            // 有無の番号は詳しい説明と合わない求人が多く、読めない。説明が無ければ、どの媒体も試用期間の欄で止める。
+            || (column == "試用・研修の有無" && (number(value).is_some() || s.trial_none(false)))
+            // 1 は本採用と同じ条件の求人の番号。違う条件の 2 だけを知らせる。
+            || (column == "試用・研修時の雇用条件" && number(value) == Some(1))
+            // 額が無いときの給与の種類は、初めから入っている番号。
+            || (column == "試用・研修期の給与のタイプ"
+                && number(value).is_some()
+                && (s.get("試用・研修期の基本給与 最小").is_empty()
+                    || !s.trial_pay_kind().is_empty()))
             || (number(value).is_none()
                 && [
                     "試用・研修時の雇用条件",
@@ -1170,6 +2161,9 @@ fn left_out(m: &Medium, s: &Source) -> Vec<String> {
             continue;
         }
         out.push(format!("{column}：{value}"));
+    }
+    if !images.is_empty() {
+        out.push(format!("画像（{}枚）：{}", images.len(), images.join("、")));
     }
     out.into_iter()
         .map(|v| format!("写していない元の項目　{v}"))
@@ -1229,10 +2223,16 @@ pub fn source_findings(medium_id: &str, source: &Source) -> Vec<String> {
         .into_iter()
         .chain(crate::listing_text_check::check(&body))
         .map(|f| f.detail);
+    // 契約の期間の欄が無い媒体では、雇用形態との食い違いをここで出す。
+    let contract = ["aidem", "jmty"]
+        .contains(&medium_id)
+        .then(|| source.contract()?.reason)
+        .flatten();
     medium(medium_id)
         .map(|m| left_out(m, source))
         .unwrap_or_default()
         .into_iter()
+        .chain(contract)
         .chain(found)
         .collect()
 }
