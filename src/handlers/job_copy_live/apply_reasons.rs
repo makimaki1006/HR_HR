@@ -25,6 +25,17 @@ const TEXT_PROPERTIES: [&str; 3] = [
     "kinmujoukennoyuusenjuni",
     "honnin_kibou_kinyuuran",
 ];
+/// 電話ヒアリングだけ記録がある応募も読むための目印（一次対応の就業状況。ヒアリングの項目で最も多く入る）。
+const HEARING_MARKER: &str = "ichijitaiou_shuugyou_joukyou";
+fn app_properties() -> Vec<&'static str> {
+    let mut properties = APP_PROPERTIES.to_vec();
+    for p in super::phone_hearing::hearing_properties() {
+        if !properties.contains(&p) {
+            properties.push(p);
+        }
+    }
+    properties
+}
 const APP_PROPERTIES: [&str; 12] = [
     "yingmuri",
     "hs_createdate",
@@ -89,6 +100,8 @@ struct Row {
     occupation_status: &'static str,
     selections: Vec<Selection>,
     texts: Vec<Text>,
+    /// 電話ヒアリングの選択式・社数の答え（図に使う）。
+    hearing: Vec<super::phone_hearing::HearingChoice>,
     /// 担当で絞るときに使う。画面には返さない。
     #[serde(skip)]
     listing_ids: Vec<String>,
@@ -108,6 +121,8 @@ struct Report {
     options: Vec<String>,
     periods: Vec<Period>,
     occupation_groups: Vec<&'static str>,
+    /// 電話ヒアリングの項目の並び（図の順）。
+    hearing_fields: Vec<String>,
     rows: Vec<Row>,
 }
 
@@ -175,11 +190,17 @@ struct App {
     occupation_text: Option<String>,
     selections: Vec<(String, String)>,
     texts: Vec<Text>,
+    hearing: Vec<super::phone_hearing::HearingChoice>,
     listing_ids: BTreeSet<String>,
 }
 impl App {
+    /// 応募動機・優先順位のどれかを選んだ応募（表と「理由を聞けた応募」の数はこれで数える）。
     fn has_reason(&self) -> bool {
         !self.selections.is_empty()
+    }
+    /// 応募動機・優先順位か、電話ヒアリングの選択式のどれかに答えのある応募。
+    fn has_anything(&self) -> bool {
+        self.has_reason() || !self.hearing.is_empty()
     }
 }
 fn nonblank(properties: &Value, key: &str) -> Option<String> {
@@ -246,7 +267,11 @@ fn parse_app(row: &Value, labels: Option<&applicant_reasons::OptionLabels>) -> O
             })
         })
         .collect();
+    let hearing = labels
+        .map(|labels| super::phone_hearing::hearing_choices(|key| nonblank(p, key), labels))
+        .unwrap_or_default();
     Some(App {
+        hearing,
         id,
         date,
         area: area(p["todoufuken"].as_str(), p["shikuchouson"].as_str()),
@@ -271,10 +296,10 @@ pub(super) fn parse_options(data: &Value) -> Option<Options> {
     let mut order = Vec::new();
     let mut definitions = BTreeMap::new();
     for property in data["results"].as_array()? {
-        let Some(name) = property["name"]
-            .as_str()
-            .filter(|name| SELECT_PROPERTIES.contains(name))
-        else {
+        let Some(name) = property["name"].as_str().filter(|name| {
+            SELECT_PROPERTIES.contains(name)
+                || super::phone_hearing::hearing_properties().any(|p| p == *name)
+        }) else {
             continue;
         };
         let mut options: Vec<(i64, String, String)> = property["options"]
@@ -294,6 +319,16 @@ pub(super) fn parse_options(data: &Value) -> Option<Options> {
             })
             .collect();
         options.sort_by_key(|(at, _, _)| *at);
+        if !SELECT_PROPERTIES.contains(&name) {
+            // 電話ヒアリングの項目は名前の対応だけ使う（選択肢の定義・並びは応募理由の分だけ返す）
+            if !options.is_empty() {
+                labels.insert(
+                    name.to_owned(),
+                    options.into_iter().map(|(_, v, l)| (v, l)).collect(),
+                );
+            }
+            continue;
+        }
         definitions.insert(
             name.to_owned(),
             options
@@ -332,14 +367,28 @@ pub(super) async fn read_options(service: &JobReadService) -> Option<Options> {
     value
 }
 async fn fetch_options(service: &JobReadService) -> Option<Options> {
-    let data = service
-        .request(
+    let read = |names: Vec<&str>| {
+        service.request(
             "/crm/v3/properties/0-421/batch/read",
             &[],
-            Some(json!({"archived":false,"inputs":SELECT_PROPERTIES.iter().map(|name|json!({"name":name})).collect::<Vec<_>>()})),
+            Some(json!({"archived":false,"inputs":names.iter().map(|name|json!({"name":name})).collect::<Vec<_>>()})),
         )
-        .await
-        .ok()?;
+    };
+    let mut data = read(SELECT_PROPERTIES.to_vec()).await.ok()?;
+    // 電話ヒアリングの選択肢の名前は別に読む。読めなくても応募理由の表は従来どおり作る（図の選択式が出ないだけ）。
+    let hearing: Vec<&str> = super::phone_hearing::hearing_properties()
+        .filter(|p| !SELECT_PROPERTIES.contains(p))
+        .collect();
+    match read(hearing).await {
+        Ok(extra) => {
+            if let (Some(results), Some(more)) =
+                (data["results"].as_array_mut(), extra["results"].as_array())
+            {
+                results.extend(more.iter().cloned());
+            }
+        }
+        Err(_) => tracing::warn!("job-copy apply reasons: hearing option labels unavailable"),
+    }
     parse_options(&data)
 }
 #[derive(Default)]
@@ -366,6 +415,7 @@ async fn read_apps(
     let created_since = jst_ms(since).to_string();
     let groups: Vec<Value> = SELECT_PROPERTIES
         .iter()
+        .chain([HEARING_MARKER].iter())
         .map(|p| {
             json!({"filters":[{"propertyName":p,"operator":"HAS_PROPERTY"},
                 {"propertyName":"hs_createdate","operator":"GTE","value":created_since}]})
@@ -375,7 +425,7 @@ async fn read_apps(
     let mut ids = BTreeSet::new();
     let mut after: Option<Value> = None;
     for _ in 0..MAX_SEARCH_PAGES {
-        let mut body = json!({"filterGroups":groups,"properties":APP_PROPERTIES,"limit":200,
+        let mut body = json!({"filterGroups":groups,"properties":app_properties(),"limit":200,
             "sorts":[{"propertyName":"hs_object_id","direction":"ASCENDING"}]});
         if let Some(cursor) = &after {
             body["after"] = cursor.clone();
@@ -394,7 +444,7 @@ async fn read_apps(
             let Some(app) = parse_app(row, labels) else {
                 continue;
             };
-            if app.date > today || app.date < since || !app.has_reason() {
+            if app.date > today || app.date < since || !app.has_anything() {
                 continue;
             }
             if ids.insert(app.id.clone()) {
@@ -607,6 +657,7 @@ fn build_row(app: &App, listings: &BTreeMap<String, Record>) -> Row {
             })
             .collect(),
         texts: app.texts.clone(),
+        hearing: app.hearing.clone(),
         listing_ids: app.listing_ids.iter().cloned().collect(),
     }
 }
@@ -634,7 +685,10 @@ fn assemble(
                 months,
                 since: since.to_string(),
                 total: Some(total),
-                with_reason: apps.iter().filter(|a| a.date >= since).count(),
+                with_reason: apps
+                    .iter()
+                    .filter(|a| a.date >= since && a.has_reason())
+                    .count(),
             }
         })
         .collect();
@@ -643,6 +697,7 @@ fn assemble(
         options,
         periods,
         occupation_groups: OCCUPATION_GROUPS.to_vec(),
+        hearing_fields: super::phone_hearing::hearing_field_labels(),
         rows,
     }
 }
@@ -688,15 +743,43 @@ async fn fetch(service: &JobReadService, today: NaiveDate) -> Result<Report, Rea
 }
 
 // ---- API ----
+/// 案件・顧客の画面から、その求人に届いた応募だけを数えるときに渡す（カンマ区切り、500 件まで）。
+#[derive(Deserialize)]
+pub(super) struct ListingsQuery {
+    listings: Option<String>,
+}
+fn listing_filter(raw: &str) -> Result<BTreeSet<String>, ReadError> {
+    let ids: BTreeSet<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if ids.is_empty()
+        || ids.len() > 500
+        || ids
+            .iter()
+            .any(|id| id.len() > 20 || !id.chars().all(|c| c.is_ascii_digit()))
+    {
+        return Err(ReadError(StatusCode::BAD_REQUEST, "invalid_listing_ids"));
+    }
+    Ok(ids)
+}
 pub(super) async fn read(
     State(state): State<Arc<AppState>>,
     Extension(access): Extension<Access>,
     session: Session,
     Query(owner): Query<owner_todo::OwnerQuery>,
+    Query(listing_query): Query<ListingsQuery>,
 ) -> Result<impl IntoResponse, ReadError> {
     let email = authorized_user(&state, &access, &session).await?;
     let service = listings::service(&access)?;
     let today = (Utc::now() + chrono::Duration::hours(9)).date_naive();
+    if let Some(raw) = listing_query.listings.as_deref() {
+        let ids = listing_filter(raw)?;
+        let data = answer(service, today, Some((ids, None))).await;
+        return Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(data)));
+    }
     let scope = match listings::owner_listing_scope(service, &owner, &email).await? {
         listings::ListingScope::Ready(scope) => scope,
         listings::ListingScope::Preparing => {
@@ -727,7 +810,10 @@ fn scoped(report: &Report, listing_ids: &BTreeSet<String>) -> Report {
             months: p.months,
             since: p.since.clone(),
             total: None,
-            with_reason: rows.iter().filter(|r| r.date >= p.since).count(),
+            with_reason: rows
+                .iter()
+                .filter(|r| r.date >= p.since && !r.selections.is_empty())
+                .count(),
         })
         .collect();
     Report {
@@ -735,6 +821,7 @@ fn scoped(report: &Report, listing_ids: &BTreeSet<String>) -> Report {
         options: report.options.clone(),
         periods,
         occupation_groups: report.occupation_groups.clone(),
+        hearing_fields: report.hearing_fields.clone(),
         rows,
     }
 }

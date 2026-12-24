@@ -9,7 +9,7 @@ const pct = (count: number, base: number) => base > 0 ? Math.round(count / base 
 /** 選択肢が多い項目（資格など）は多い順に上位だけ図にし、残りは 1 行にまとめる */
 const TOP = 8;
 
-function TallyChart({ tally, index }: { tally: PhoneHearingTally; index: number }) {
+function TallyChart({ tally, testId }: { tally: PhoneHearingTally; testId: string }) {
   // 横棒は上から多い順に読むので、ECharts の下から並べる向きに合わせて逆にする
   const shown = tally.options.slice(0, TOP);
   const rest = tally.options.slice(TOP);
@@ -29,10 +29,15 @@ function TallyChart({ tally, index }: { tally: PhoneHearingTally; index: number 
   };
   return <figure className="hs-item">
     <figcaption><strong>{tally.label}</strong><span>回答 {tally.answered}件</span></figcaption>
-    <EChart option={option} testId={`hearing-summary-${String(index)}`} height={shown.length * 26 + 12} renderer="svg" />
+    <EChart option={option} testId={testId} height={shown.length * 26 + 12} renderer="svg" />
     {rest.length > 0 && <p className="lo-note">ほか {rest.length}種類（どれも {Math.max(...rest.map(o => o.count))}件以下）：{rest.map(o => `${o.label} ${String(o.count)}件`).join('、')}</p>}
     {tally.multiple && <p className="lo-note">複数選んだ方は選んだものごとに数えるので、足すと回答の数より多くなります。</p>}
   </figure>;
+}
+
+/** 項目ごとの横棒を並べる。 */
+export function TallyGrid({ tallies, prefix }: { tallies: readonly PhoneHearingTally[]; prefix: string }) {
+  return <div className="hs-grid">{tallies.map((tally, index) => <TallyChart key={tally.label} tally={tally} testId={`${prefix}-${String(index)}`} />)}</div>;
 }
 
 /** 電話ヒアリングの選択式の項目を、この求人の応募全体で数えた図。 */
@@ -43,6 +48,6 @@ export function HearingSummary({ data, loading }: { data: PhoneHearing | null; l
   return <section className="hs-section" aria-label="電話ヒアリングの集計">
     <h3>電話ヒアリングの集計<small>応募 {data.total_applicants}件のうち、項目ごとに答えのあった応募で数えています</small></h3>
     {tallies.length === 0 ? <p className="lo-note">この求人の応募には、選んで答える項目の記録がまだありません。</p>
-      : <div className="hs-grid">{tallies.map((tally, index) => <TallyChart key={tally.label} tally={tally} index={index} />)}</div>}
+      : <TallyGrid tallies={tallies} prefix="hearing-summary" />}
   </section>;
 }

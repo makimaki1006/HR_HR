@@ -224,10 +224,10 @@ async fn builds_crosstab_from_select_fields_and_caches_it() {
         r8["texts"][0]["text"].as_str().unwrap().chars().count(),
         2000
     );
-    // 呼び出し: 項目定義1 + 理由の Search 2 + 件数の Search 3 + 関連1 + 求人票1。
+    // 呼び出し: 項目定義2（応募理由・電話ヒアリング） + 理由の Search 2 + 件数の Search 3 + 関連1 + 求人票1。
     {
         let calls = log.lock().unwrap();
-        assert_eq!(calls.len(), 8, "{calls:?}");
+        assert_eq!(calls.len(), 9, "{calls:?}");
         let first = calls.iter().find(|c| c.contains("HAS_PROPERTY")).unwrap();
         assert!(
             first.contains("oubodouki_1")
@@ -248,7 +248,7 @@ async fn builds_crosstab_from_select_fields_and_caches_it() {
     }
     // 2回目は HubSpot を呼ばず同じ内容を返す。
     assert_eq!(answer(&service, today(), None).await, data);
-    assert_eq!(log.lock().unwrap().len(), 8);
+    assert_eq!(log.lock().unwrap().len(), 9);
     server.abort();
 }
 
@@ -416,6 +416,7 @@ async fn selection_options_are_shared_and_cached_between_refreshes() {
         read_options(&service.clone()).await.unwrap().order,
         ["休日", "給与"]
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // 応募理由と電話ヒアリングの定義を 1 回ずつ。2 回目はキャッシュから。
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     server.abort();
 }
