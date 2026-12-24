@@ -185,7 +185,8 @@ fn looks_like_phone(value: &str) -> bool {
 }
 /// 媒体の側の番号か、https の URL。電話番号とメールアドレスは、よくある形だけを断る（名前は見分けられない）。
 pub(super) fn valid_ref(value: &str) -> bool {
-    if looks_like_phone(value) {
+    // 半角だけを受け取る。下の見分けは、1 文字 = 1 バイトを前提にしている。
+    if !value.is_ascii() || looks_like_phone(value) {
         return false;
     }
     if let Some(rest) = value.strip_prefix("https://") {
