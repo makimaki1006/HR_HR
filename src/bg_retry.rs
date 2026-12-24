@@ -243,7 +243,11 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(450)).await;
         let s = status_of(NAME).expect("状態がある");
         assert_eq!((s.state.as_str(), s.failures), ("stuck", 5));
-        assert_eq!(stuck(&[NAME, "test.unknown"]).len(), 1, "止まっていれば画面に出す");
+        assert_eq!(
+            stuck(&[NAME, "test.unknown"]).len(),
+            1,
+            "止まっていれば画面に出す"
+        );
 
         // 7 回目で成功して値が返る
         assert_eq!(task.await.expect("終わる"), 7);
