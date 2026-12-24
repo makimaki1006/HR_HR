@@ -386,6 +386,19 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | `DEAL_NOTE_DISCOVER_SECS` | `600` | 録画を見つける間隔 (秒、60〜3600)。処理する録画が残っていれば待たずに続け、無ければ 1 分待つ |
 | `DEAL_NOTE_NOTIFY_SECS` | `1800` | 知らせをまとめる間隔 (秒、300〜86400) |
 
+### 営業KPI のシートの日次同期 (既定 OFF、GitHub Actions `sales_kpi_daily.yml` の移植、2026-12-23)
+
+画面 (`/sales-kpi`・`/app/sales-kpi`) が読む `KPI営業_*` のシートを HR_HR の中で作る (`src/sales_kpi_sync/`)。数え方・列・並びは非公開リポジトリの `scripts/sales_kpi/sync_daily.py` と同じ。定時は月〜土 6:30 (全部)・月〜金 18:00 (当日の架電と週次)、日本時間。再起動で逃した枠は起動後に取り戻す。切り替え手順は [`docs/sales_kpi_sync_switchover.md`](sales_kpi_sync_switchover.md)。`HUBSPOT_ACCESS_TOKEN`・`ZOOM_ACCOUNT_ID` / `_CLIENT_ID` / `_CLIENT_SECRET` は他と共通。
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `SALES_KPI_SYNC_ENABLED` | 未設定 | `1` のときだけ定時に動く |
+| `SALES_KPI_SYNC_MODE` | 数えるだけ | `live` のときだけシートに書く (Actions のワークフローを止めてから)。それ以外は数えて、書くはずだった行数をログに出す |
+| `SALES_KPI_SYNC_SPREADSHEET_ID` | `SPREADSHEET_ID` | 書き先のスプレッドシート (Actions と同じもの。公開リポなので値は書かない) |
+| `SALES_KPI_ROSTER_SPREADSHEET_ID` | 未設定 (必須) | 名簿のスプレッドシート (Python の `ROSTER_SPREADSHEET_ID` と同じ値) |
+| `SALES_KPI_ROSTER_SHEET` | 未設定 (必須) | 名簿のシート名 (Python の `ROSTER_SHEET` と同じ値) |
+| `SALES_KPI_SYNC_SA_KEY_B64` | `GOOGLE_SA_KEY_B64` | 書き先と名簿を読み書きできるサービスアカウントの鍵 (base64 の JSON)。共通の鍵が書き先の編集者・名簿の閲覧者でなければ、Actions と同じ鍵をここに入れる |
+
 ### 架電の練習 (`/app/call-practice`、管理者だけ、第 1 段。設計書 `docs/architecture/call-practice-design.md`)
 
 | 変数 | 既定 | 用途 |

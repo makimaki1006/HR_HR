@@ -14,4 +14,8 @@ ended: number,
 /**
  * 同じ会社名で掲載中の求人が、案件に結び付いていない媒体にあれば、その媒体。空は「無い」ではなく「分からない」。
  */
-elsewhere: ('jobgear' | 'bruru')[], };
+elsewhere: ('jobgear' | 'bruru')[], 
+/**
+ * 同じ会社の、契約中のほかの案件で掲載中の求人の数。
+ */
+other_deals_live: number, };

@@ -61,6 +61,7 @@ import {
   valueOfPerson,
 } from './calc';
 import { DirectStatusBanner } from './DirectStatusBanner';
+import { SyncStatusBanner } from './SyncStatusBanner';
 import type { CallPeriodKey, DealRow, Person, SalesKpiData } from './types';
 
 export interface UiState {
@@ -1641,6 +1642,7 @@ export function SalesKpiView({ data, ui, actions, directExhausted }: SalesKpiVie
         </div>
       </header>
       <DirectStatusBanner meta={data.meta} exhausted={directExhausted === true} />
+      <SyncStatusBanner meta={data.meta} />
 
       {tabs.length > 1 ? (
         <div className="tabs" id="tabs" role="tablist">

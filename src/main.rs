@@ -429,6 +429,8 @@ async fn main() {
     rust_dashboard::crm::applicant_calendar::spawn_worker(state.clone());
     // 商談後メモの自動投稿 (GAS から移したもの。DEAL_NOTE_ENABLED=1 のときだけ。既定は読むだけ)
     rust_dashboard::deal_note::spawn_worker(state.clone());
+    // 営業KPI のシートの日次同期 (GitHub Actions から移したもの。SALES_KPI_SYNC_ENABLED=1 のときだけ。既定は数えるだけ)
+    rust_dashboard::sales_kpi_sync::spawn_worker();
     rust_dashboard::job_gen::auto::spawn_recover(state.clone());
     // 取引の担当コンサルの変更を 1 分おきに読み、求人・アポへ写す (既定 ON、HUBSPOT_CONSULTANT_POLL=0 で止める。ADR-039 追記)
     rust_dashboard::hubspot::consultant_poll::spawn_poller(state.hubspot.clone());
