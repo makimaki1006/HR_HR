@@ -23,7 +23,7 @@ pub mod zcache;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone, Utc};
 use futures::StreamExt;
 use serde_json::{json, Map, Value};
 
@@ -42,6 +42,25 @@ use crate::hubspot::{HubSpotClient, HubSpotError};
 
 pub const TAB_MAIL_DATES: &str = "CS_MTG実施日_メール由来";
 pub const TAB_HISTORY: &str = "CS_メール履歴";
+/// 種類の決まらないメールも、取引に付いていれば `CS_メール履歴` に出す (2026-12-24 オーナー決定。Python の
+/// `history.kind_or_none` と同じ)。シートの大きさのため、この日より前に送受信したものは出さない
+pub const NO_KIND: &str = "種類なし";
+const NO_KIND_SINCE: &str = "2026-10-01";
+/// 上の日を変える (空にすると「種類なし」を出さない)
+const NO_KIND_SINCE_ENV: &str = "CONSULTING_MAIL_NO_KIND_SINCE";
+
+/// 種類。決まらないものは「種類なし」(送受信が `since` 以降のとき)、書かないものは空
+fn kind_or_none(kind: String, sent: Option<&DateTime<FixedOffset>>, since: &str) -> String {
+    if !kind.is_empty() {
+        return kind;
+    }
+    match sent {
+        Some(t) if !since.is_empty() && t.date_naive().to_string().as_str() >= since => {
+            NO_KIND.to_string()
+        }
+        _ => kind,
+    }
+}
 pub const TAB_ZOOM: &str = "CS_MTG実施日_Zoom由来";
 pub const STATE_TABLE: &str = "CS_日次状態";
 pub const MAIL_DATE_COLS: [&str; 5] = ["deal_id", "date", "kind", "source", "certainty"];
@@ -882,8 +901,14 @@ pub async fn build_c3(
             }
         }
     }
-    let graph = fetch_assoc(&hs, &valid_v, &starts, &today_s, &shown).await?;
+    let mut graph = fetch_assoc(&hs, &valid_v, &starts, &today_s, &shown).await?;
     drop(shown);
+    // 読んで別の拠点と決めた組は付け直さない (会議番号をたどる段にも渡らない。Python の `drop_mails`)
+    if let Some(t) = previous.tables.get(super::extras::TAB_EXCLUDED) {
+        super::extras::Excluded::from_table(t)
+            .map_err(C3Error::Stopped)?
+            .drop_from_graph(&mut graph);
+    }
     let mut newly: BTreeSet<String> = BTreeSet::new();
     for (did, mids) in &graph {
         let old: HashSet<&String> = old_graph.get(did).into_iter().flatten().collect();
@@ -1488,6 +1513,8 @@ pub async fn build_c3(
             .push(f);
     }
     let mut history: Vec<Vec<(&'static str, String)>> = Vec::new();
+    let no_kind_since =
+        std::env::var(NO_KIND_SINCE_ENV).unwrap_or_else(|_| NO_KIND_SINCE.to_string());
     let mut date_rows: Vec<Vec<(&'static str, String)>> = Vec::new();
     for (d, ms) in &groups {
         let chosen: HashMap<&str, &Value> =
@@ -1543,6 +1570,7 @@ pub async fn build_c3(
             } else if kind.is_empty() && m.scheduling {
                 kind = "MTG候補".into();
             }
+            let kind = kind_or_none(kind, sent.as_ref(), &no_kind_since);
             if kind.is_empty() {
                 continue;
             }
@@ -1905,6 +1933,35 @@ mod assoc_tests {
     use serde_json::json;
 
     use crate::consulting_sync::fake_hubspot::{start, FakeHubSpot};
+
+    #[test]
+    fn 種類の決まらないメールは決めた日以降だけ種類なしで出す() {
+        use super::{kind_or_none, NO_KIND};
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap();
+        let since = "2026-10-01";
+        assert_eq!(
+            kind_or_none(
+                "受けた".into(),
+                Some(&at("2026-09-01T10:00:00+09:00")),
+                since
+            ),
+            "受けた"
+        );
+        assert_eq!(
+            kind_or_none(String::new(), Some(&at("2026-10-01T00:00:00+09:00")), since),
+            NO_KIND
+        );
+        assert_eq!(
+            kind_or_none(String::new(), Some(&at("2026-09-30T23:59:00+09:00")), since),
+            ""
+        );
+        assert_eq!(kind_or_none(String::new(), None, since), "");
+        // 日を空にすると出さない
+        assert_eq!(
+            kind_or_none(String::new(), Some(&at("2026-12-01T10:00:00+09:00")), ""),
+            ""
+        );
+    }
 
     #[tokio::test]
     async fn 会社にだけ付いたメールは前の夜にシートに出ていた組だけ残す() {

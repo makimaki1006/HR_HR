@@ -2183,6 +2183,20 @@ pub fn generated_at(meta: &SheetData) -> Option<String> {
     meta_value(meta, "生成時刻(JST)")
 }
 
+/// 台帳 (Mac) が足す電話・メールが、表を作った夜より前のままなら 1 行 (Mac が動かなかった夜)。
+/// `CS_メタ` に作った時刻が無ければ (Python の夜の更新のシート) 出さない
+pub fn extras_note(meta: &SheetData) -> Option<String> {
+    let made = meta_value(meta, crate::consulting_sync::extras::META_KEY)?;
+    let made = chrono::DateTime::parse_from_rfc3339(made.trim()).ok()?;
+    let built = date10(&generated_at(meta)?)?;
+    (made.date_naive() < built).then(|| {
+        format!(
+            "台帳が足す電話・メールは {} の時点のままです（その後の分はまだ入っていません）。",
+            made.format("%m/%d %H:%M")
+        )
+    })
+}
+
 /// 生成時刻から基準日まで何日たったか。日付部分（先頭10文字）だけで数える。
 pub fn generated_age_days(meta: &SheetData, today: NaiveDate) -> Option<i64> {
     let at = generated_at(meta)?;

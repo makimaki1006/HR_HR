@@ -8348,7 +8348,8 @@ function autoRefreshText(meta, age) {
 /* 日ごとの記録（応募・面接・採用）が止まっているときの知らせ。止まっていなければ空。文言は Ver2 の ledgerStopText と同じ */
 function ledgerStopText(meta) {
   /* 夜の更新 (CS_夜の記録) の直近の夜がうまくいかなかったときの 1 行も、同じ所に足す (Ver2 と同じ) */
-  return ledgerOnlyText(meta) + ((meta && meta.night_issue) || "");
+  /* 台帳 (Mac) が足す電話・メールが古いままのときの 1 行も足す (Ver2 と同じ) */
+  return ledgerOnlyText(meta) + ((meta && meta.night_issue) || "") + ((meta && meta.extras_note) || "");
 }
 function ledgerOnlyText(meta) {
   const l = meta && meta.ledger;

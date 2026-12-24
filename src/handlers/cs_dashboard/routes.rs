@@ -506,6 +506,10 @@ pub(crate) fn freshen(mut v: Value, sheets: &Sheets, today: NaiveDate) -> Value 
         if let Some(t) = super::night_issue() {
             m.insert("night_issue".into(), json!(t));
         }
+        // 台帳 (Mac) が足す行が古いままのときだけ 1 行
+        if let Some(t) = super::extras_note(&sheets.meta) {
+            m.insert("extras_note".into(), json!(t));
+        }
         // 依頼日を全画面で同じJSTの今日と比べられるようにする。
         m.insert("today".into(), json!(today.to_string()));
         m.insert(

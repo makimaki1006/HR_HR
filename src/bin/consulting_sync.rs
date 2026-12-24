@@ -248,8 +248,25 @@ async fn run_nightly(
         choices_stamp: std::env::var("CONSULTING_DEAL_CHOICE_STAMP").unwrap_or_default(),
     };
     let api = writer::GoogleSheets::new(sa, id);
+    // 突き合わせ用 (書かない回だけ): 台帳のタブ 4 つを別のシートから読む。
+    // 専用のシートに夜の表を移す前は、台帳のタブが専用のシートに、前回の表が共通のシートにあるため
+    let extras_api = match std::env::var("CONSULTING_SYNC_EXTRAS_SHEET_ID") {
+        Ok(x) if !x.trim().is_empty() && !trial => {
+            let Some(sa) = rust_dashboard::handlers::portal_test::google::GoogleSa::from_env()
+            else {
+                eprintln!("GOOGLE_SA_KEY_B64 が読めません");
+                std::process::exit(2)
+            };
+            Some(writer::GoogleSheets::new(sa, x.trim().to_string()))
+        }
+        _ => None,
+    };
+    let reader = ExtrasFrom {
+        main: &api,
+        extras: extras_api.as_ref(),
+    };
     let started = std::time::Instant::now();
-    match nightly::build(&cfg, &api, hubspot, &zoom, chrono::Utc::now()).await {
+    match nightly::build(&cfg, &reader, hubspot, &zoom, chrono::Utc::now()).await {
         Ok(b) => {
             for w in &b.warnings {
                 println!("[nightly warn] {w}");
@@ -435,6 +452,74 @@ async fn trial_digests() {
             }
             Err(e) => println!("[trial tab] {} id={} 読めません ({e})", m.title, m.id),
         }
+    }
+}
+
+/// 読むだけの回で、台帳のタブ (`extras::TABS`) だけを別のシートから読む。書く呼び出しは断る
+struct ExtrasFrom<'a> {
+    main: &'a rust_dashboard::consulting_sync::writer::GoogleSheets,
+    extras: Option<&'a rust_dashboard::consulting_sync::writer::GoogleSheets>,
+}
+
+impl rust_dashboard::consulting_sync::writer::SheetApi for ExtrasFrom<'_> {
+    async fn sheets(
+        &self,
+    ) -> Result<
+        Vec<rust_dashboard::consulting_sync::writer::SheetMeta>,
+        rust_dashboard::consulting_sync::writer::WriteError,
+    > {
+        use rust_dashboard::consulting_sync::extras::TABS;
+        let mut v = self.main.sheets().await?;
+        if let Some(x) = self.extras {
+            v.retain(|m| !TABS.contains(&m.title.as_str()));
+            v.extend(
+                x.sheets()
+                    .await?
+                    .into_iter()
+                    .filter(|m| TABS.contains(&m.title.as_str())),
+            );
+        }
+        Ok(v)
+    }
+    async fn read(
+        &self,
+        title: &str,
+    ) -> Result<Vec<Vec<serde_json::Value>>, rust_dashboard::consulting_sync::writer::WriteError>
+    {
+        match self.extras {
+            Some(x) if rust_dashboard::consulting_sync::extras::TABS.contains(&title) => {
+                x.read(title).await
+            }
+            _ => self.main.read(title).await,
+        }
+    }
+    async fn put(
+        &self,
+        title: &str,
+        first_row: usize,
+        rows: &[Vec<serde_json::Value>],
+    ) -> Result<(), rust_dashboard::consulting_sync::writer::WriteError> {
+        if self.extras.is_some() {
+            return Err(
+                rust_dashboard::consulting_sync::writer::WriteError::Stopped(
+                    "台帳のタブを別のシートから読む回は書きません".into(),
+                ),
+            );
+        }
+        self.main.put(title, first_row, rows).await
+    }
+    async fn batch(
+        &self,
+        requests: &[serde_json::Value],
+    ) -> Result<serde_json::Value, rust_dashboard::consulting_sync::writer::WriteError> {
+        if self.extras.is_some() {
+            return Err(
+                rust_dashboard::consulting_sync::writer::WriteError::Stopped(
+                    "台帳のタブを別のシートから読む回は書きません".into(),
+                ),
+            );
+        }
+        self.main.batch(requests).await
     }
 }
 
