@@ -115,10 +115,10 @@ export function workerProblemText(problems: BgTaskStatus[] | undefined): string 
     : `最後に動き始めたのは ${fmtCallTime(worst.last_ok_at)} です。`;
   if (worst.state === 'stuck') {
     const since = worst.failing_since === null ? '' : `${fmtCallTime(worst.failing_since)} から`;
-    return `判定の裏の処理が動いていません（${since}データベースを続けて ${worst.failures} 回読めず、10 分おきにやり直しています）。その間、新しい電話の判定は進みません。${lastOk}`;
+    return `判定の裏の処理が動いていません（${since}データベースを続けて ${String(worst.failures)} 回読めず、10 分おきにやり直しています）。その間、新しい電話の判定は進みません。${lastOk}`;
   }
   const next = worst.next_try_at === null ? '' : `、次は ${fmtCallTime(worst.next_try_at)} ごろ`;
-  return `判定の裏の処理がデータベースを読めず、やり直しています（${worst.failures} 回失敗${next}）。その間、新しい電話の判定は進みません。${lastOk}`;
+  return `判定の裏の処理がデータベースを読めず、やり直しています（${String(worst.failures)} 回失敗${next}）。その間、新しい電話の判定は進みません。${lastOk}`;
 }
 
 export function fmtSeconds(sec: number): string {
