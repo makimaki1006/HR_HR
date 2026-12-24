@@ -55,6 +55,10 @@ async fn main() {
                 .with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).expect("日本時間"))
                 .date_naive()
         });
+    if args.iter().any(|a| a == "--nightly") {
+        run_nightly(&hubspot, value("--nightly-dump")).await;
+        return;
+    }
     let c2 = args.iter().any(|a| a == "--c2");
     let c3 = args.iter().any(|a| a == "--c3");
     let c4 = args.iter().any(|a| a == "--c4");
@@ -130,6 +134,87 @@ async fn main() {
 }
 
 const META: &str = "CS_メタ";
+
+/// 夜の更新と同じ流れで作る (読むだけ。シートには書かない)。読む先は書き先と同じ決め方
+/// (`CONSULTING_WRITE_SPREADSHEET_ID` → `CONSULTING_SPREADSHEET_ID` → `SPREADSHEET_ID`)
+async fn run_nightly(hubspot: &rust_dashboard::hubspot::HubSpotClient, dump: Option<String>) {
+    use rust_dashboard::consulting_sync::{nightly, writer};
+    let Some(id) = rust_dashboard::db::sheets_client::consulting_write_spreadsheet_id() else {
+        eprintln!("シートの設定がありません");
+        std::process::exit(2)
+    };
+    let Some(sa) = rust_dashboard::handlers::portal_test::google::GoogleSa::from_env() else {
+        eprintln!("GOOGLE_SA_KEY_B64 が読めません");
+        std::process::exit(2)
+    };
+    let Some(zoom) = rust_dashboard::crm::talk_review::zoom::ZoomClient::from_env() else {
+        eprintln!("Zoom の鍵が未設定");
+        std::process::exit(2)
+    };
+    let list = |k: &str| -> Vec<String> {
+        std::env::var(k)
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let cfg = nightly::Config {
+        live: false,
+        spreadsheet_id: id.clone(),
+        internal_domains: list("CONSULTING_INTERNAL_DOMAINS")
+            .into_iter()
+            .map(|d| d.to_lowercase())
+            .collect(),
+        depts: list("CONSULTING_ZOOM_DEPTS"),
+        signals_stamp: std::env::var("CONSULTING_LINK_SIGNALS_STAMP").unwrap_or_default(),
+        choices_stamp: std::env::var("CONSULTING_DEAL_CHOICE_STAMP").unwrap_or_default(),
+    };
+    let api = writer::GoogleSheets::new(sa, id);
+    let started = std::time::Instant::now();
+    match nightly::build(&cfg, &api, hubspot, &zoom, chrono::Utc::now()).await {
+        Ok(b) => {
+            for w in &b.warnings {
+                println!("[nightly warn] {w}");
+            }
+            for x in &b.blockers {
+                println!("[nightly blocker] {x}");
+            }
+            for p in &b.plan {
+                println!(
+                    "[nightly table] {}: {} 行 × {} 列 baseline={}",
+                    p.name,
+                    p.table.rows.len(),
+                    p.table.cols.len(),
+                    p.baseline.is_some()
+                );
+            }
+            println!(
+                "[nightly result] status=ok blockers={} hubspot_requests={} zoom_requests={} took={}s",
+                b.blockers.len(),
+                b.hubspot_requests,
+                b.zoom_requests,
+                started.elapsed().as_secs()
+            );
+            if let Some(path) = dump {
+                let tables: serde_json::Map<String, serde_json::Value> = b
+                    .plan
+                    .iter()
+                    .map(|p| (p.name.clone(), &p.table))
+                    .chain(b.held.iter().map(|(n, t)| (n.clone(), t)))
+                    .map(|(n, t)| (n, serde_json::json!({"cols": t.cols, "rows": t.rows})))
+                    .collect();
+                let v = serde_json::json!({"tables": tables, "blockers": b.blockers, "warnings": b.warnings});
+                std::fs::write(&path, serde_json::to_vec(&v).unwrap_or_default())
+                    .unwrap_or_else(|e| eprintln!("{path} に書けません: {e}"));
+            }
+        }
+        Err(e) => {
+            println!("[nightly result] status=failed error={e}");
+            std::process::exit(1)
+        }
+    }
+}
 
 /// C2 を作って結果を出す (書かない)
 async fn run_c2(

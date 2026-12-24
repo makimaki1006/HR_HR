@@ -9,10 +9,12 @@ pub mod deals;
 pub mod history;
 pub mod mail;
 pub mod mtg;
+pub mod nightly;
 pub mod pyfmt;
 pub mod renewal;
 pub mod stages;
 pub mod state;
+pub mod writer;
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};

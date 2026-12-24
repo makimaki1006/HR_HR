@@ -1,0 +1,745 @@
+//! コンサルKPI の夜の更新を HR_HR の中で定時に回す (C5)。
+//!
+//! 既定は動かさない。`CONSULTING_SYNC_ENABLED=1` のときだけ周回を始め、`CONSULTING_SYNC_MODE=live` のときだけ書く
+//! (それ以外は作って数えるだけ)。書き先は `CONSULTING_SPREADSHEET_ID` の専用のシートだけで、無いとき・
+//! `SPREADSHEET_ID` (今の共通のシート) と同じとき・書き先だけ別 (`CONSULTING_WRITE_SPREADSHEET_ID`) のときは始めない。
+//!
+//! 時刻: 日本時間の火〜土の 2:00 (Python の夜の更新は月〜金の 21:30 で、同じ夜を受け持つ)。
+//! 営業KPI の同期 (6:30・18:00) とコンサルKPI の台帳 (4:30) に重ならないよう、始めるのは 3:00 まで、
+//! 読み取りと組み立ては 80 分で打ち切る。失敗したら 15 分あけて 3 回まで。
+//!
+//! 1 回の流れ: 専用のシートの `CS_` のタブを全部読む → C1 → C2 → C4 (C3 を含む) → 書く表・`CS_メタ`・
+//! `CS_日次状態` を作る → 書く (`writer::commit`) → 画面が覚えた表を捨てる。
+//! 書かない表: `CS_メール履歴`・`CS_MTG実施日_メール由来` (C6 まで。`writer::HELD_UNTIL_C6`)、`CS_通話要約` (C6 が作る)、
+//! `CS_月次スナップショット` (台帳から作る。この更新では作らない)。
+//!
+//! 済んだかは `CS_日次状態` の「どこまで読んだか」(through) で決める。今日の 2:00 より後なら済み
+//! (再起動しても流し直さない)。読み取りに失敗した取引を外して続ける Python の仕組みは無い。読み取りの
+//! 一時的な失敗は、HubSpot は 1 回の呼び出しで 6 回まで、段 (C1・C2・C4) ごとに 2 回まで (30 秒・90 秒あけて)、
+//! 周回で 3 回までやり直し、それでも駄目ならその夜は書かずに前の表のまま残す。
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveTime, TimeZone, Utc, Weekday};
+
+use super::writer::{self, GoogleSheets, Planned, SheetApi, WriteError};
+use super::{calls, mail, mtg, state, Previous, Table};
+use crate::crm::talk_review::zoom::ZoomClient;
+use crate::handlers::portal_test::google::GoogleSa;
+use crate::hubspot::{HubSpotClient, HubSpotError};
+
+pub const META: &str = "CS_メタ";
+const AT: (u32, u32) = (2, 0);
+/// これより後には始めない
+const LAST_START: (u32, u32) = (3, 0);
+const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
+const MAX_ATTEMPTS: u32 = 3;
+const BUILD_LIMIT: Duration = Duration::from_secs(80 * 60);
+
+fn jst() -> FixedOffset {
+    FixedOffset::east_opt(9 * 3600).expect("日本時間")
+}
+
+fn hm((h, m): (u32, u32)) -> NaiveTime {
+    NaiveTime::from_hms_opt(h, m, 0).expect("時刻")
+}
+
+/// 動かす曜日 (火〜土)
+fn runs_on(d: NaiveDate) -> bool {
+    !matches!(d.weekday(), Weekday::Sun | Weekday::Mon)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    pub live: bool,
+    pub spreadsheet_id: String,
+    pub internal_domains: Vec<String>,
+    pub depts: Vec<String>,
+    pub signals_stamp: String,
+    pub choices_stamp: String,
+}
+
+fn list(v: Option<String>) -> Vec<String> {
+    v.unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+impl Config {
+    /// 動かさないなら `Ok(None)`。書き先が使えないなら `Err` (始めない)
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
+        let get = |k: &str| {
+            get(k)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        if get("CONSULTING_SYNC_ENABLED").as_deref() != Some("1") {
+            return Ok(None);
+        }
+        let Some(id) = get("CONSULTING_SPREADSHEET_ID") else {
+            return Err("専用のシート (CONSULTING_SPREADSHEET_ID) が未設定".into());
+        };
+        if get("SPREADSHEET_ID").as_deref() == Some(id.as_str()) {
+            return Err("CONSULTING_SPREADSHEET_ID が今の共通のシートと同じ".into());
+        }
+        if get("CONSULTING_WRITE_SPREADSHEET_ID").is_some_and(|w| w != id) {
+            return Err(
+                "CONSULTING_WRITE_SPREADSHEET_ID が読み先と違う (書き先と画面の読み先を同じにする)"
+                    .into(),
+            );
+        }
+        Ok(Some(Self {
+            live: get("CONSULTING_SYNC_MODE").as_deref() == Some("live"),
+            spreadsheet_id: id,
+            internal_domains: list(get("CONSULTING_INTERNAL_DOMAINS"))
+                .into_iter()
+                .map(|d| d.to_lowercase())
+                .collect(),
+            depts: list(get("CONSULTING_ZOOM_DEPTS")),
+            signals_stamp: get("CONSULTING_LINK_SIGNALS_STAMP").unwrap_or_default(),
+            choices_stamp: get("CONSULTING_DEAL_CHOICE_STAMP").unwrap_or_default(),
+        }))
+    }
+}
+
+/// 今が始めてよい時刻か (曜日・2:00〜3:00)
+pub fn in_window(now: DateTime<FixedOffset>) -> bool {
+    runs_on(now.date_naive()) && now.time() >= hm(AT) && now.time() < hm(LAST_START)
+}
+
+/// `CS_日次状態` の through が今日の 2:00 より後なら済み
+pub fn done_today(through: &str, now: DateTime<FixedOffset>) -> bool {
+    let Ok(t) = DateTime::parse_from_rfc3339(through) else {
+        return false;
+    };
+    let at = jst()
+        .from_local_datetime(&now.date_naive().and_time(hm(AT)))
+        .single()
+        .expect("時刻");
+    t >= at
+}
+
+// ------------------------------------------------------------------ 1 回の流れ
+
+#[derive(Debug)]
+pub enum NightlyError {
+    /// 読み取りの失敗 (やり直せば通るかもしれない)
+    Transient(String),
+    /// 書かずに止めた
+    Stopped(String),
+    /// 書く途中で止まり、元に戻せなかった (ロックと控えのタブが残っている)
+    Broken(String),
+}
+
+impl std::fmt::Display for NightlyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NightlyError::Transient(m) | NightlyError::Stopped(m) | NightlyError::Broken(m) => {
+                write!(f, "{m}")
+            }
+        }
+    }
+}
+
+fn hubspot_transient(e: &HubSpotError) -> bool {
+    matches!(
+        e,
+        HubSpotError::RateLimited
+            | HubSpotError::Upstream { .. }
+            | HubSpotError::Timeout
+            | HubSpotError::Transport(_)
+            | HubSpotError::Busy
+    )
+}
+
+/// 段のやり直しの対象か
+trait Transient {
+    fn transient(&self) -> bool;
+}
+
+impl Transient for super::C1Error {
+    fn transient(&self) -> bool {
+        matches!(self, super::C1Error::HubSpot(e) if hubspot_transient(e))
+    }
+}
+
+impl Transient for calls::C2Error {
+    fn transient(&self) -> bool {
+        match self {
+            calls::C2Error::HubSpot(e) => hubspot_transient(e),
+            calls::C2Error::Zoom(_) => true,
+            calls::C2Error::Stopped(_) => false,
+        }
+    }
+}
+
+impl Transient for mtg::C4Error {
+    fn transient(&self) -> bool {
+        use crate::crm::talk_review::zoom::ZoomError;
+        match self {
+            mtg::C4Error::HubSpot(e) => hubspot_transient(e),
+            mtg::C4Error::Zoom(ZoomError::Transient(_)) => true,
+            mtg::C4Error::Zoom(_) => false,
+            mtg::C4Error::C3(mail::C3Error::HubSpot(e)) => hubspot_transient(e),
+            mtg::C4Error::C3(mail::C3Error::Zoom(_)) => true,
+            mtg::C4Error::C3(_) | mtg::C4Error::Stopped(_) => false,
+        }
+    }
+}
+
+/// 段を、一時的な失敗なら 30 秒・90 秒あけて 2 回までやり直す (Python の `run_phase` と同じ回数)
+async fn stage<T, E, F, Fut>(name: &str, mut f: F) -> Result<T, NightlyError>
+where
+    E: Transient + std::fmt::Display,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    for (attempt, wait) in [30u64, 90, 0].into_iter().enumerate() {
+        match f().await {
+            Ok(v) => return Ok(v),
+            Err(e) if e.transient() && wait > 0 => {
+                tracing::warn!(stage = name, attempt, error = %e, "consulting sync: 段をやり直します");
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+            }
+            Err(e) if e.transient() => return Err(NightlyError::Transient(format!("{name}: {e}"))),
+            Err(e) => return Err(NightlyError::Stopped(format!("{name}: {e}"))),
+        }
+    }
+    unreachable!()
+}
+
+/// 作った結果 (書く前)
+pub struct Built {
+    pub plan: Vec<Planned>,
+    /// 作ったが書かない表 (C6 まで止めるメールの 2 表。突き合わせ用)
+    pub held: Vec<(String, Table)>,
+    pub blockers: Vec<String>,
+    pub warnings: Vec<String>,
+    pub hubspot_requests: u32,
+    pub zoom_requests: u32,
+}
+
+/// 前回の `CS_メタ` を引き継いで作る (Python の `build_meta` と夜の更新の追記)
+pub fn build_meta(
+    previous: Option<&Table>,
+    written: &BTreeMap<String, usize>,
+    waiting: usize,
+    started: DateTime<FixedOffset>,
+    since: NaiveDate,
+) -> Table {
+    let fmt = |t: DateTime<FixedOffset>| t.format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut rows: Vec<(String, String)> = previous
+        .map(|t| {
+            t.rows
+                .iter()
+                .filter_map(|r| Some((r.first()?.clone(), r.get(1).cloned().unwrap_or_default())))
+                .collect()
+        })
+        .unwrap_or_default();
+    fn set(rows: &mut Vec<(String, String)>, k: &str, v: String) {
+        match rows.iter_mut().find(|(key, _)| key == k) {
+            Some(r) => r.1 = v,
+            None => rows.push((k.to_string(), v)),
+        }
+    }
+    let now = fmt(started);
+    set(&mut rows, "生成時刻(JST)", now.clone());
+    // HR_HR が読み直した元データ。メール由来の MTG は C6 まで書かないので前回のまま
+    for k in ["元データ:取引", "元データ:通話", "元データ:プロパティ履歴"] {
+        set(&mut rows, k, now.clone());
+    }
+    for (name, n) in written {
+        set(&mut rows, &format!("行数:{name}"), n.to_string());
+    }
+    set(&mut rows, "結び付け待ち件数", waiting.to_string());
+    set(
+        &mut rows,
+        "復旧方式",
+        format!("HR_HR の夜の更新 (現シート保持＋{since}以降の差分)"),
+    );
+    set(&mut rows, "土台取得時刻(JST)", now);
+    // データ取得時刻はいちばん古い元データ (古いデータを新しく見せない。Python と同じ)
+    let got: Vec<String> = rows
+        .iter()
+        .filter(|(k, v)| k.starts_with("元データ:") && k != "元データ:通話要約" && v.len() == 19)
+        .map(|(_, v)| v.clone())
+        .collect();
+    let (lo, hi) = (got.iter().min().cloned(), got.iter().max().cloned());
+    if let (Some(lo), Some(hi)) = (lo, hi) {
+        set(&mut rows, "データ取得時刻(JST)", lo);
+        set(&mut rows, "データ取得時刻_最新(JST)", hi);
+    }
+    Table {
+        cols: vec!["key".into(), "value".into()],
+        rows: rows.into_iter().map(|(k, v)| vec![k, v]).collect(),
+    }
+}
+
+/// 読んで作る (書かない)
+pub async fn build(
+    cfg: &Config,
+    api: &impl SheetApi,
+    hubspot: &HubSpotClient,
+    zoom: &ZoomClient,
+    started: DateTime<Utc>,
+) -> Result<Built, NightlyError> {
+    let now_jst = started.with_timezone(&jst());
+    let today = now_jst.date_naive();
+    let reads = writer::read_all(api).await.map_err(|e| match e {
+        WriteError::Google { .. } => NightlyError::Transient(format!("前回の表を読めません: {e}")),
+        other => NightlyError::Stopped(format!("前回の表を読めません: {other}")),
+    })?;
+    let mut previous = Previous::default();
+    let mut digests: BTreeMap<String, (String, Vec<bool>)> = BTreeMap::new();
+    for (name, r) in reads {
+        digests.insert(name.clone(), (r.digest, r.numeric));
+        if name == META {
+            previous.read_meta(&r.table);
+        }
+        previous.tables.insert(name, r.table);
+    }
+    let state_table = previous.tables.get(calls::STATE_TABLE);
+    let prev_state = match state_table {
+        Some(t) => state::decode(t).map_err(NightlyError::Stopped)?,
+        None => {
+            return Err(NightlyError::Stopped(format!(
+                "{} がありません",
+                calls::STATE_TABLE
+            )))
+        }
+    };
+    let since = calls::window_since(state_table).map_err(NightlyError::Stopped)?;
+
+    let c1 = stage("C1", || super::build_c1(hubspot, today, Some(&previous))).await?;
+    let deals = c1
+        .tables
+        .iter()
+        .find(|(n, _)| n == "CS_取引")
+        .map(|(_, t)| t.clone())
+        .ok_or_else(|| NightlyError::Stopped("C1 の CS_取引 がありません".into()))?;
+    let c2 = stage("C2", || {
+        calls::build_c2(hubspot, zoom, &deals, Some(&previous), since, started)
+    })
+    .await?;
+    let c4 = stage("C4", || {
+        mtg::build_c4(
+            hubspot,
+            zoom,
+            mtg::C4Input {
+                deals_table: &deals,
+                owner_history: &c1.owner_history,
+                previous: &previous,
+                since,
+                now: started,
+                internal_domains: cfg.internal_domains.clone(),
+                depts: cfg.depts.clone(),
+                signals_stamp: cfg.signals_stamp.clone(),
+                choices_stamp: cfg.choices_stamp.clone(),
+            },
+        )
+    })
+    .await?;
+
+    let mut blockers = Vec::new();
+    if !c1.ready_to_write {
+        blockers.push("C1 の表が書ける形ではありません".to_string());
+    }
+    if !c2.ready_to_write {
+        blockers.push("C2 の表が書ける形ではありません".to_string());
+    }
+    blockers.extend(c4.write_blockers.iter().cloned());
+    // Python の `validate` と同じ線 (C1 の表は作り直し、通話明細は前回の行を残して足す)
+    for (n, t) in &c1.tables {
+        if let Err(e) = super::write_ready(n, t, &previous, super::WriteKind::Rebuilt, false) {
+            blockers.push(e);
+        }
+    }
+    if let Err(e) = super::write_ready(
+        calls::TABLE,
+        &c2.table,
+        &previous,
+        super::WriteKind::Appended,
+        false,
+    ) {
+        blockers.push(e);
+    }
+    let mut warnings: Vec<String> = c1.warnings.clone();
+    warnings.extend(c2.warnings.iter().cloned());
+    warnings.extend(c4.warnings.iter().cloned());
+    warnings.extend(c4.c3.warnings.iter().cloned());
+
+    // 書く表 (CS_日次状態 は最後)
+    let mut tables: Vec<(String, Table)> = c1.tables.clone();
+    tables.push((calls::TABLE.to_string(), c2.table.clone()));
+    for (n, t) in &c4.tables {
+        tables.push((n.clone(), t.clone()));
+    }
+    if let Some(t) = c4.c3.tables.get(mail::TAB_ZOOM) {
+        tables.push((mail::TAB_ZOOM.to_string(), t.clone()));
+    }
+    // 次の夜へ (前回の中身に、作り直したファイルを重ねる)
+    let mut next = prev_state.clone();
+    for (k, v) in &c4.artifacts {
+        next.artifacts.insert(k.clone(), v.clone());
+    }
+    let rr = state::read_retry_after_clean_night(
+        prev_state
+            .artifacts
+            .get("consulting_dashboard/read_retry.json")
+            .map(String::as_str),
+        &since.to_string(),
+        &today.to_string(),
+    )
+    .map_err(NightlyError::Stopped)?;
+    next.artifacts
+        .insert("consulting_dashboard/read_retry.json".into(), rr);
+    next.through = now_jst.to_rfc3339();
+    let st = state::encode(&next).map_err(NightlyError::Stopped)?;
+    let mut written: BTreeMap<String, usize> = tables
+        .iter()
+        .map(|(n, t)| (n.clone(), t.rows.len()))
+        .collect();
+    written.insert(calls::STATE_TABLE.to_string(), st.rows.len());
+    let meta = build_meta(
+        previous.tables.get(META),
+        &written,
+        c4.tables.get(mtg::TAB_WAIT).map_or(0, |t| t.rows.len()),
+        now_jst,
+        since,
+    );
+    tables.push((META.to_string(), meta));
+    tables.push((calls::STATE_TABLE.to_string(), st));
+
+    let plan = tables
+        .into_iter()
+        .map(|(name, table)| {
+            let (baseline, numeric) = match digests.get(&name) {
+                Some((d, n)) => (Some(d.clone()), n.clone()),
+                None => (None, Vec::new()),
+            };
+            Planned {
+                name,
+                table,
+                numeric,
+                baseline,
+            }
+        })
+        .collect();
+    let held = writer::HELD_UNTIL_C6
+        .iter()
+        .filter_map(|n| c4.c3.tables.get(*n).map(|t| (n.to_string(), t.clone())))
+        .collect();
+    Ok(Built {
+        plan,
+        held,
+        blockers,
+        warnings,
+        hubspot_requests: c1.hubspot_requests + c2.hubspot_requests + c4.hubspot_requests,
+        zoom_requests: c2.zoom_requests + c4.zoom_requests,
+    })
+}
+
+/// 1 回流す。書いたら画面が覚えた表を捨てる
+pub async fn run_once(
+    cfg: &Config,
+    hubspot: &HubSpotClient,
+    zoom: &ZoomClient,
+) -> Result<(), NightlyError> {
+    let Some(sa) = GoogleSa::from_env() else {
+        return Err(NightlyError::Stopped(
+            "GOOGLE_SA_KEY_B64 が読めません".into(),
+        ));
+    };
+    let api = GoogleSheets::new(sa, cfg.spreadsheet_id.clone());
+    let started = Utc::now();
+    let built = tokio::time::timeout(BUILD_LIMIT, build(cfg, &api, hubspot, zoom, started))
+        .await
+        .map_err(|_| {
+            NightlyError::Transient("読み取りと組み立てが 80 分で終わりませんでした".into())
+        })??;
+    for w in &built.warnings {
+        tracing::warn!(warning = %w, "consulting sync: 注意");
+    }
+    for p in &built.plan {
+        tracing::info!(table = %p.name, rows = p.table.rows.len(), "consulting sync: 書く表");
+    }
+    tracing::info!(
+        blockers = built.blockers.len(),
+        hubspot_requests = built.hubspot_requests,
+        zoom_requests = built.zoom_requests,
+        live = cfg.live,
+        "consulting sync: 作り終えました"
+    );
+    if !built.blockers.is_empty() {
+        for b in &built.blockers {
+            tracing::warn!(blocker = %b, "consulting sync: 書かない理由");
+        }
+        return Err(NightlyError::Stopped(
+            "書いてはいけない理由があります".into(),
+        ));
+    }
+    if !cfg.live {
+        return Ok(());
+    }
+    let result = writer::commit(&api, &built.plan, Utc::now()).await;
+    // 書けても、戻しても、画面は次に開いた人がシートを読み直す
+    crate::handlers::cs_dashboard::forget_cached_sheets().await;
+    match result {
+        Ok(r) => {
+            tracing::info!(
+                tables = r.written.len(),
+                peak_cells = r.peak_cells,
+                settled = r.settled,
+                "consulting sync: 書き終えました"
+            );
+            Ok(())
+        }
+        Err(WriteError::RollbackFailed(m)) => Err(NightlyError::Broken(m)),
+        Err(e @ WriteError::Google { .. }) => Err(NightlyError::Transient(e.to_string())),
+        Err(e) => Err(NightlyError::Stopped(e.to_string())),
+    }
+}
+
+// ------------------------------------------------------------------ 周回
+
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct Guard;
+
+impl Guard {
+    fn take() -> Option<Self> {
+        RUNNING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Guard)
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+#[derive(Default)]
+struct Worker {
+    /// 済んだ日 (シートの through で決めたか、この起動で済ませた)
+    done: Option<NaiveDate>,
+    /// その日の試した回数と最後の時刻
+    tries: Option<(NaiveDate, u32, std::time::Instant)>,
+    /// 書く途中で戻せなかった。人が直すまで書かない
+    broken: bool,
+}
+
+/// 起動時に定時の周回を始める (`CONSULTING_SYNC_ENABLED=1` のときだけ)
+pub fn spawn_worker() {
+    let cfg = match Config::from_lookup(|k| std::env::var(k).ok()) {
+        Ok(Some(c)) => c,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!("consulting sync: 書き先が使えないため起動しません: {e}");
+            return;
+        }
+    };
+    let Some(token) = std::env::var("HUBSPOT_ACCESS_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        tracing::warn!("consulting sync: HUBSPOT_ACCESS_TOKEN が未設定のため起動しません");
+        return;
+    };
+    let Some(zoom) = ZoomClient::from_env() else {
+        tracing::warn!("consulting sync: Zoom の鍵が未設定のため起動しません");
+        return;
+    };
+    let hubspot = match crate::sales_kpi_sync::fetch::hubspot_client(token) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "consulting sync: HubSpot のクライアントを作れません");
+            return;
+        }
+    };
+    tracing::info!(
+        live = cfg.live,
+        "consulting sync: 定時の更新を始めます (火〜土 2:00)"
+    );
+    // C3・C4 はスレッドをまたげない値 (RefCell) を持つので、専用のスレッドの 1 本の実行器で回す
+    let spawned = std::thread::Builder::new()
+        .name("consulting-sync".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    tracing::error!(error = %e, "consulting sync: 実行器を作れません");
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                tokio::time::sleep(Duration::from_secs(120)).await;
+                let mut w = Worker::default();
+                loop {
+                    tick(&cfg, &hubspot, &zoom, &mut w).await;
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+            });
+        });
+    if let Err(e) = spawned {
+        tracing::error!(error = %e, "consulting sync: スレッドを作れません");
+    }
+}
+
+async fn tick(cfg: &Config, hubspot: &HubSpotClient, zoom: &ZoomClient, w: &mut Worker) {
+    let now = Utc::now().with_timezone(&jst());
+    let today = now.date_naive();
+    if w.broken || w.done == Some(today) || !in_window(now) {
+        return;
+    }
+    if let Some((d, n, at)) = w.tries {
+        if d == today && (n >= MAX_ATTEMPTS || at.elapsed() < RETRY_AFTER) {
+            return;
+        }
+    }
+    let Some(_guard) = Guard::take() else { return };
+    // 済んだか (書く回だけ。数えるだけの回はこの起動の記録だけで決める)
+    if cfg.live {
+        if let Some(sa) = GoogleSa::from_env() {
+            let api = GoogleSheets::new(sa, cfg.spreadsheet_id.clone());
+            if let Ok(v) = api.read(calls::STATE_TABLE).await {
+                let (t, _) = writer::to_table(&v);
+                if state::decode(&t).is_ok_and(|s| done_today(&s.through, now)) {
+                    tracing::info!("consulting sync: 今日の分は済んでいます");
+                    w.done = Some(today);
+                    return;
+                }
+            }
+        }
+    }
+    let n = match w.tries {
+        Some((d, n, _)) if d == today => n + 1,
+        _ => 1,
+    };
+    w.tries = Some((today, n, std::time::Instant::now()));
+    tracing::info!(attempt = n, live = cfg.live, "consulting sync: 始めます");
+    match run_once(cfg, hubspot, zoom).await {
+        Ok(()) => {
+            w.done = Some(today);
+            tracing::info!("consulting sync: 済みました");
+        }
+        Err(NightlyError::Broken(m)) => {
+            w.broken = true;
+            tracing::error!(error = %m, "consulting sync: 書く途中で止まり、戻せませんでした。再起動か手で直すまで書きません");
+        }
+        Err(e) => {
+            tracing::error!(attempt = n, error = %e, "consulting sync: 失敗しました (前の表のまま)")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(pairs: &[(&str, &str)]) -> Result<Option<Config>, String> {
+        let m: BTreeMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        Config::from_lookup(|k| m.get(k).cloned())
+    }
+
+    #[test]
+    fn 設定が無ければ動かさず書き先が共通のシートと同じなら始めない() {
+        assert_eq!(cfg(&[]).unwrap(), None);
+        assert!(cfg(&[("CONSULTING_SYNC_ENABLED", "1")]).is_err());
+        assert!(cfg(&[
+            ("CONSULTING_SYNC_ENABLED", "1"),
+            ("CONSULTING_SPREADSHEET_ID", "a"),
+            ("SPREADSHEET_ID", "a")
+        ])
+        .is_err());
+        assert!(cfg(&[
+            ("CONSULTING_SYNC_ENABLED", "1"),
+            ("CONSULTING_SPREADSHEET_ID", "a"),
+            ("CONSULTING_WRITE_SPREADSHEET_ID", "b")
+        ])
+        .is_err());
+        let c = cfg(&[
+            ("CONSULTING_SYNC_ENABLED", "1"),
+            ("CONSULTING_SPREADSHEET_ID", "a"),
+            ("SPREADSHEET_ID", "b"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(!c.live, "既定は書かない");
+    }
+
+    #[test]
+    fn 時刻と済んだかの判定() {
+        let t = |s: &str| DateTime::parse_from_rfc3339(s).unwrap();
+        // 2026-12-24 は木曜
+        assert!(in_window(t("2026-12-24T02:10:00+09:00")));
+        assert!(!in_window(t("2026-12-24T03:00:00+09:00")));
+        assert!(!in_window(t("2026-12-24T01:59:00+09:00")));
+        assert!(
+            !in_window(t("2026-12-28T02:10:00+09:00")),
+            "月曜は動かさない"
+        );
+        let now = t("2026-12-24T02:30:00+09:00");
+        assert!(done_today("2026-12-24T02:05:00+09:00", now));
+        assert!(!done_today("2026-12-23T21:30:00+09:00", now));
+    }
+
+    #[test]
+    fn メタは前回を引き継ぎ取得時刻は一番古い元データ() {
+        let prev = Table {
+            cols: vec!["key".into(), "value".into()],
+            rows: vec![
+                vec!["生成時刻(JST)".into(), "2026-12-22 21:40:00".into()],
+                vec!["元データ:取引".into(), "2026-12-22 21:31:00".into()],
+                vec![
+                    "元データ:メール由来MTG".into(),
+                    "2026-12-22 21:35:00".into(),
+                ],
+                vec!["行数:CS_メール履歴".into(), "10".into()],
+                vec!["行数:CS_取引".into(), "5".into()],
+            ],
+        };
+        let written: BTreeMap<String, usize> = [("CS_取引".to_string(), 6)].into();
+        let started = DateTime::parse_from_rfc3339("2026-12-24T02:00:00+09:00").unwrap();
+        let m = build_meta(
+            Some(&prev),
+            &written,
+            3,
+            started,
+            "2026-12-22".parse().unwrap(),
+        );
+        let get = |k: &str| m.rows.iter().find(|r| r[0] == k).map(|r| r[1].clone());
+        assert_eq!(get("行数:CS_取引").as_deref(), Some("6"));
+        assert_eq!(
+            get("行数:CS_メール履歴").as_deref(),
+            Some("10"),
+            "書かない表は前回のまま"
+        );
+        assert_eq!(
+            get("元データ:メール由来MTG").as_deref(),
+            Some("2026-12-22 21:35:00")
+        );
+        assert_eq!(
+            get("データ取得時刻(JST)").as_deref(),
+            Some("2026-12-22 21:35:00")
+        );
+        assert_eq!(
+            get("データ取得時刻_最新(JST)").as_deref(),
+            Some("2026-12-24 02:00:00")
+        );
+        assert_eq!(get("結び付け待ち件数").as_deref(), Some("3"));
+    }
+}
