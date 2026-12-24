@@ -42,6 +42,16 @@ pub struct Source {
     /// HRハッカーの店舗一覧の行。一覧が置かれていない・店舗が無いときは None。
     #[serde(default)]
     pub store: Option<rikurozi_media::Store>,
+    /// 紹介会社の許可番号。元の求人には無いので、HR_HR の設定から入れる（[`permit_number`]）。未設定なら空。
+    #[serde(default)]
+    pub permit: String,
+}
+/// 有料職業紹介の許可番号の形（00-ユ-000000）にそろえる。違う形なら None（書き間違いを載せない）。
+pub fn permit_number(value: &str) -> Option<String> {
+    static FORM: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^[0-9]{2}-ユ-[0-9]{6}$").expect("regex"));
+    let value: String = value.nfkc().filter(|c| !c.is_whitespace()).collect();
+    FORM.is_match(&value).then_some(value)
 }
 impl Source {
     pub fn get(&self, column: &str) -> &str {
@@ -89,11 +99,73 @@ impl Source {
     /// 働くときの雇用形態。「職業紹介（正社員）」は、かっこの中を読む。
     fn employment(&self) -> &str {
         let kind = self.get("雇用形態");
-        kind.strip_prefix("職業紹介（")
-            .and_then(|v| v.strip_suffix('）'))
+        kind.strip_prefix("職業紹介")
+            .and_then(|v| v.strip_prefix(['（', '(']))
+            .and_then(|v| v.strip_suffix(['）', ')']))
             .map_or(kind, str::trim)
     }
-    /// 媒体の雇用形態の値を決める。職業紹介の求人なら、そのまま載せてよいかを必ず見てもらう。
+    /// 職業紹介の求人か。転載先でも職業紹介として載せる（2026-12-24 オーナー決定）。
+    /// 雇用形態の欄だけで決める。欄が「正社員」などで案内の文だけがある求人は、どちらか分からないので
+    /// [`agency_note`](Self::agency_note) で人に聞く。
+    fn placement(&self) -> bool {
+        self.get("雇用形態").contains("職業紹介")
+    }
+    /// 職業紹介の求人であることと、応募を受け付ける紹介会社の文。元の求人の案内の行をそのまま使う。
+    /// 案内の行が無い求人には、雇用形態の欄から言える 1 文だけを書く。職業紹介でなければ空。
+    fn placement_text(&self) -> String {
+        if !self.placement() {
+            return String::new();
+        }
+        let mut out: Vec<String> = Vec::new();
+        for line in self.agency_lines() {
+            let line = line.trim().trim_matches(['「', '」']);
+            if !out.iter().any(|l| plain(l) == plain(line)) {
+                out.push(line.to_owned());
+            }
+        }
+        if !out.iter().any(|l| l.contains("職業紹介")) {
+            out.push("※本求人は職業紹介求人です。".into());
+        }
+        out.join("\n")
+    }
+    /// [`placement_text`](Self::placement_text) に、設定にある許可番号を足したもの。許可番号を書く媒体で使う。
+    fn placement_text_with_permit(&self) -> String {
+        let permit = match self.permit.as_str() {
+            "" => String::new(),
+            number => format!("紹介会社の許可番号：{number}"),
+        };
+        match self.placement_text() {
+            text if text.is_empty() => text,
+            text => join(&[text, permit], "\n"),
+        }
+    }
+    /// 「株式会社○○で応募受付」に書いてある紹介会社の名前。1 つに決まるときだけ。
+    fn placement_agency(&self) -> Option<String> {
+        static NAME: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"(株式会社.{1,30})で応募受付").expect("regex"));
+        if !self.placement() {
+            return None;
+        }
+        let mut names: Vec<&str> = self
+            .agency_lines()
+            .filter_map(|l| Some(NAME.captures(l)?.get(1)?.as_str().trim()))
+            .collect();
+        names.sort_unstable();
+        names.dedup_by_key(|n| plain(n));
+        match names.as_slice() {
+            [one] => Some((*one).to_owned()),
+            _ => None,
+        }
+    }
+    /// 元の列にある、職業紹介・応募受付の案内の行。
+    fn agency_lines(&self) -> impl Iterator<Item = &str> {
+        HRHACKER_COLUMNS
+            .iter()
+            .filter(|c| **c != "雇用形態" && !NOT_CONDITIONS.contains(c))
+            .flat_map(|c| self.get(c).lines())
+            .filter(|l| agency_line(l))
+    }
+    /// 媒体の雇用形態の値を決める。職業紹介の求人は、かっこの中の雇用形態を使う。
     fn employment_made(&self, pick: impl Fn(&str) -> Option<&'static str>, ask: &str) -> Made {
         let agency = self.agency_note();
         match (pick(self.employment()), agency) {
@@ -108,7 +180,8 @@ impl Source {
             )),
         }
     }
-    /// 直接の雇用でない求人・職業紹介の求人なら、載せてよいかの確かめと、案内の文をどうしたか。
+    /// 直接の雇用でない求人と、職業紹介かどうか分からない求人（雇用形態の欄は「正社員」などで、
+    /// 職業紹介の案内の文がある）なら、載せてよいかの確かめと、案内の文をどうしたか。
     fn agency_note(&self) -> Option<String> {
         let kind = self.get("雇用形態");
         let texts: Vec<&str> = HRHACKER_COLUMNS
@@ -124,12 +197,14 @@ impl Source {
                 .iter()
                 .any(|w| l.contains(w))
         });
-        let ask = if kind.contains("派遣") {
+        let ask = if self.placement() {
+            return None;
+        } else if kind.contains("派遣") {
             format!("元の求人の雇用形態は「{kind}」です。この媒体に派遣の求人を載せてよいかと、派遣元の会社の名前・派遣で働くことが書いてあるかを確かめてください。")
         } else if ["委託", "請負"].iter().any(|w| kind.contains(w)) {
             format!("元の求人の雇用形態は「{kind}」です。雇用ではない募集を、この媒体に求人として載せてよいか確かめてください。")
-        } else if removed || left.is_some() || kind.contains("職業紹介") {
-            format!("元の求人は職業紹介の求人です（雇用形態は「{kind}」）。この媒体に会社の直接の募集として載せてよいか確かめてください。")
+        } else if removed || left.is_some() {
+            format!("元の求人の雇用形態は「{kind}」ですが、職業紹介の求人という案内があります。この媒体に会社の直接の募集として載せてよいか確かめてください。")
         } else {
             return None;
         };
@@ -146,7 +221,8 @@ impl Source {
         });
         Some(format!("{ask}{removed}{left}"))
     }
-    /// 元の列の文。元の媒体だけに当てはまる職業紹介の案内の行は除く（[`agency_note`](Self::agency_note) で知らせる）。
+    /// 元の列の文。職業紹介・応募受付の案内の行は除く。職業紹介の求人では [`placement_text`](Self::placement_text) で
+    /// 決まった場所に 1 度だけ書き、そうでなければ [`agency_note`](Self::agency_note) で知らせる。
     fn own(&self, column: &str) -> String {
         self.get(column)
             .lines()
@@ -971,8 +1047,18 @@ fn smoking_written(text: &str) -> bool {
             .split(['\n', '。'])
             .any(|line| MEASURE.is_match(line) && !WORK.iter().any(|w| line.contains(w)))
 }
+/// 職業紹介として載せるときに、その媒体のどこに書くか。
+struct Placement {
+    /// 空にできない欄（紹介の印・紹介会社の名前など）。
+    fields: &'static [&'static str],
+    /// 職業紹介の求人であることを書く欄。
+    text: &'static str,
+    /// 紹介会社の許可番号も `text` に書く。媒体の側に出る（アカウントの設定・サイトの表示）なら false。
+    permit: bool,
+}
 /// 空のままにできない欄。
 fn must_fields(m: &Medium, source: &Source) -> BTreeSet<&'static str> {
+    let placement = source.placement().then_some(m.placement.fields);
     MUST_WRITE
         .into_iter()
         .filter(|must| must.stops(source))
@@ -980,6 +1066,7 @@ fn must_fields(m: &Medium, source: &Source) -> BTreeSet<&'static str> {
             Where::Fields(keys) => Some(keys),
             _ => None,
         })
+        .chain(placement)
         .flatten()
         .copied()
         .collect()
@@ -987,6 +1074,18 @@ fn must_fields(m: &Medium, source: &Source) -> BTreeSet<&'static str> {
 /// 必ず書く内容のうち、書かれていないもの（出す欄, 理由）。専用の欄の空欄は [`field_checks`] と、その欄の理由で出る。
 fn missing(m: &Medium, source: &Source, values: &Row) -> Vec<(&'static str, Check)> {
     let get = |key: &str| values.get(key).map(|v| v.trim()).unwrap_or("");
+    let placement = |word: &str, text: &str| {
+        (source.placement() && !get(m.placement.text).contains(word)).then(|| {
+            let text = text.to_owned();
+            (m.placement.text, Check { text, stop: true })
+        })
+    };
+    let permit = m.placement.permit.then(|| {
+        placement(
+            "許可番号",
+            "紹介会社の許可番号が元の求人にも設定にもありません。「紹介会社の許可番号：」と書いて、人が入れてください。",
+        )
+    });
     MUST_WRITE
         .into_iter()
         .filter_map(|must| {
@@ -1008,6 +1107,11 @@ fn missing(m: &Medium, source: &Source, values: &Row) -> Vec<(&'static str, Chec
             };
             Some((key, Check { text, stop }))
         })
+        .chain(placement(
+            "職業紹介",
+            "元の求人は職業紹介の求人です。職業紹介の求人であることを書いてください。",
+        ))
+        .chain(permit.flatten())
         .collect()
 }
 /// Excel の 1 つの欄に入る字の数。
@@ -1044,6 +1148,8 @@ struct Medium {
     cross: fn(&Row) -> Vec<(&'static str, String)>,
     /// 募集のときに必ず書く内容（[`Must`]）を、この媒体のどこに書くか。
     writes: fn(Must) -> Where,
+    /// 職業紹介の求人を載せるときに書く場所。
+    placement: Placement,
     /// この媒体の項目に写すか、読めないときに理由へ元の値を添える列（給与・試用・補足の見出しの列は除く）。
     /// ここに無い列に値があれば「写していない元の項目」として出す（[`left_out`]）。
     covers: &'static [&'static str],
@@ -1239,8 +1345,8 @@ pub fn review(
 ) -> Option<Vec<TransferField>> {
     let m = medium(medium_id)?;
     let body = source.body();
-    // 元の求人の数字に、求人票の住所の数字を足したもの。人が直した文の数字の照合に使う。
-    let facts = format!("{body}\n{}", source.place());
+    // 元の求人の数字に、求人票の住所と、設定の許可番号の数字を足したもの。人が直した文の数字の照合に使う。
+    let facts = format!("{body}\n{}\n{}", source.place(), source.permit);
     let cross = (m.cross)(values);
     let mut absent = missing(m, source, values);
     let required = must_fields(m, source);

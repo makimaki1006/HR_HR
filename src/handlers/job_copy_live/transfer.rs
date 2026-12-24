@@ -184,6 +184,18 @@ fn store(shop: &str) -> Option<rikurozi_media::Store> {
     })
 }
 
+/// 紹介会社の許可番号。元の求人に無いので、環境変数 `PLACEMENT_PERMIT_NUMBER` から入れる。
+/// 無い・形が違うときは空のまま、「人が入れる」と要確認に出す。
+fn permit() -> String {
+    let value = std::env::var("PLACEMENT_PERMIT_NUMBER").unwrap_or_default();
+    core::permit_number(&value).unwrap_or_else(|| {
+        if !value.trim().is_empty() {
+            tracing::warn!("転載案: PLACEMENT_PERMIT_NUMBER の形が違うので使わない");
+        }
+        String::new()
+    })
+}
+
 impl JobReadService {
     /// 元の求人 1 件を読む。HRハッカーの求人だけが対象。
     async fn transfer_source(&self, id: &str) -> Result<Source, ReadError> {
@@ -220,6 +232,7 @@ impl JobReadService {
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| text("qinwude")),
             store: record.value("id_shop_hrhakkaa").and_then(store),
+            permit: permit(),
         })
     }
 

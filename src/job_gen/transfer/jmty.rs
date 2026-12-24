@@ -1,7 +1,8 @@
 //! ジモティー。一括登録の公式の案内は見つかっていないので、投稿画面に貼る形で出す。
 //! 項目は第三者の記事、使えない書き方は公式のガイド（https://jmty.jp/about/guide）による。
 use super::{
-    join, xlsx, Field, File, Kind::*, Made, Medium, Must, Need, Row, Source, Where, CELL_MAX,
+    join, xlsx, Field, File, Kind::*, Made, Medium, Must, Need, Placement, Row, Source, Where,
+    CELL_MAX,
 };
 use std::sync::LazyLock;
 
@@ -19,6 +20,11 @@ pub(super) static MEDIUM: Medium = Medium {
     rules,
     cross: |_| Vec::new(),
     writes,
+    placement: Placement {
+        fields: &[],
+        text: "conditions",
+        permit: true,
+    },
     covers: &[
         "雇用形態", "案件名", "キャッチコピー", "仕事内容", "メリット", "勤務時間", "応募資格", "受動喫煙対策",
         "受動喫煙についての補足情報", "最寄り駅", "通勤経路", "応募方法", "応募後のプロセス", "問い合わせ電話番号", "採用予定人数",
@@ -128,7 +134,7 @@ fn fields() -> Vec<Field> {
             "conditions",
             "内容（条件）",
             Fact,
-            "勤務時間・休日・応募資格・待遇・試用・受動喫煙・補足など",
+            "勤務時間・休日・応募資格・待遇・試用・受動喫煙・補足・職業紹介の案内など（許可番号は HR_HR の設定）",
             |s| {
                 let mut parts = vec![
                     part("勤務時間", s.get("勤務時間").into()),
@@ -146,6 +152,7 @@ fn fields() -> Vec<Field> {
                 parts.push(part("募集人数", s.people()));
                 parts.push(part("応募方法", s.own("応募方法")));
                 parts.push(part("応募後の流れ", s.own("応募後のプロセス")));
+                parts.push(part("職業紹介", s.placement_text_with_permit()));
                 Made::or_blank(join(&parts, "\n\n"), "元の求人に書かれていません。")
             },
         ),

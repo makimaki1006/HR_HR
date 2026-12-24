@@ -1,6 +1,8 @@
 //! アイデム（jobギア求人管理）。列は「媒体別求人CSVダウンロード」の 148 列（2026-11-20 の書き出し）。
 //! アップロードが同じ形かは公開資料で確かめられていない。コード表も公開されていないので空欄にする。
-use super::{join, number, Field, File, Kind::*, Made, Medium, Must, Need, Row, Source, Where};
+use super::{
+    join, number, Field, File, Kind::*, Made, Medium, Must, Need, Placement, Row, Source, Where,
+};
 use unicode_normalization::UnicodeNormalization;
 
 const COLUMNS: &str = include_str!("aidem_columns.tsv");
@@ -23,6 +25,11 @@ pub(super) static MEDIUM: Medium = Medium {
     rules,
     cross: |_| Vec::new(),
     writes,
+    placement: Placement {
+        fields: &[],
+        text: "VAL20",
+        permit: true,
+    },
     covers: &[
         "案件名", "雇用形態", "最寄り駅", "通勤経路", "仕事内容", "勤務時間", "応募資格", "受動喫煙対策",
         "受動喫煙についての補足情報", "キャッチコピー", "メリット", "画像1", "画像2", "画像3", "応募方法",
@@ -466,10 +473,17 @@ fn fields() -> Vec<Field> {
             "VAL20",
             "応募方法詳細",
             Fact,
-            "応募方法・応募後のプロセス",
+            "応募方法・応募後のプロセス・職業紹介の案内（許可番号は HR_HR の設定）",
             |s| {
                 Made::or_blank(
-                    join(&[s.own("応募方法"), s.own("応募後のプロセス")], "\n"),
+                    join(
+                        &[
+                            s.own("応募方法"),
+                            s.own("応募後のプロセス"),
+                            s.placement_text_with_permit(),
+                        ],
+                        "\n",
+                    ),
                     "元の求人に、応募方法の説明がありません。",
                 )
             },
