@@ -2631,8 +2631,15 @@ fn a_job_title_with_two_roles_is_a_weak_candidate() {
             .unwrap()
             .weak
     };
-    assert!(!weak("路線バスのドライバー"));
-    assert!(!weak("配送ドライバー") && !weak("倉庫内のピッキングスタッフ"));
+    for (title, job) in [
+        ("路線バスのドライバー", "決まった路線でバスを運転します。"),
+        ("配送ドライバー", "店舗へ商品を配送します。"),
+        ("倉庫内のピッキングスタッフ", "商品のピッキングをします。"),
+    ] {
+        let s = hinted(&[("案件名", title), ("仕事内容", job)]);
+        let basis = made("airwork", &s).1["occupation_id_1"].basis.clone();
+        assert!(!basis.unwrap().weak, "{title}");
+    }
     for title in [
         "フォークリフトのルート営業",
         "食品包装用のフィルム製造スタッフ",
@@ -2654,10 +2661,67 @@ fn a_job_title_with_two_roles_is_a_weak_candidate() {
         ("倉庫内作業スタッフ", "金属の部品の製造をお任せします。"),
         ("事務スタッフ", "役員の秘書をお任せします。"),
         ("トラックドライバー", "産業廃棄物を回収して運びます。"),
+        (
+            "老舗の会社の事務スタッフ",
+            "経理担当として、伝票の処理をします。",
+        ),
+        ("配送スタッフ", "タンクローリーで燃料を配送します。"),
     ] {
         let s = hinted(&[("案件名", title), ("仕事内容", job)]);
         let basis = made("airwork", &s).1["occupation_id_1"].basis.clone();
         assert!(basis.unwrap().weak, "{title}");
+    }
+}
+
+/// 業界の言葉だけで決まる職種は、仕事内容に同じ役割の言葉があるときだけ、まとめて確かめる側に入れる。
+#[test]
+fn a_job_title_decided_by_an_industry_word_needs_the_same_role_in_the_job() {
+    let basis = |title: &str, job: &str| {
+        made("airwork", &hinted(&[("案件名", title), ("仕事内容", job)])).1["occupation_id_1"]
+            .basis
+            .clone()
+            .unwrap()
+    };
+    for (title, job) in [
+        ("倉庫内スタッフ", "商品の仕分けと梱包をします。"),
+        ("食品の法人営業", "食品の提案と納品をします。"),
+        ("食品工場の製造スタッフ", "お弁当の盛り付けをします。"),
+        ("金属加工スタッフ", "鋼材を機械で加工します。"),
+        (
+            "フォークリフトスタッフ",
+            "フォークリフトのオペレーター業務です。",
+        ),
+    ] {
+        assert!(!basis(title, job).weak, "{title}");
+    }
+    for (title, job) in [
+        ("倉庫内スタッフ", "ショーケースを整備し、動作を確かめます。"),
+        (
+            "食品の法人営業",
+            "食品メーカーへ、輸送の費用を下げる提案をします。",
+        ),
+        ("食品工場スタッフ", "新しい味の案を考え、書類にまとめます。"),
+        ("金属加工スタッフ", "お客様に見積書を説明します。"),
+    ] {
+        let b = basis(title, job);
+        assert!(
+            b.weak && b.ask.contains("仕事内容に同じ仕事の言葉が見つかりません"),
+            "{title}"
+        );
+    }
+    for (title, job) in [
+        (
+            "倉庫内のメンテナンス作業員",
+            "商品の入荷と、棚の整備をします。",
+        ),
+        ("食品物流のルート営業", "食品の配送を提案します。"),
+        ("食品製造工場の開発職", "食品の製造の方法を考えます。"),
+        (
+            "金属加工の会社のルートセールス",
+            "金属の加工の相談を受けます。",
+        ),
+    ] {
+        assert!(basis(title, job).weak, "{title}");
     }
 }
 
