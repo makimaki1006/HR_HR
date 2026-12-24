@@ -32,6 +32,8 @@ it('案を作り、要確認を出し、直して保存し、確認するまで�
   fireEvent.click(await screen.findByRole('button', { name: 'アイデム向けの案を作る' }));
   expect(await screen.findByText('要確認 1件')).toBeTruthy();
   expect(screen.getByText('番号の一覧が公開されていません。')).toBeTruthy();
+  // 載せ方の表示は AirWork だけに出す。
+  expect(screen.queryByText('お客様の直接の募集として載せます。')).toBeNull();
   expect(screen.getByText(/HRハッカーの求人番号 2002/)).toBeTruthy();
   const file = screen.getByRole<HTMLButtonElement>('button', { name: 'CSVを出す' });
   expect(file.disabled).toBe(true);
@@ -110,6 +112,7 @@ it('直すまで確認できない項目があると確認させず、見た印�
   const item = airworkDraft({ files: [['xlsx', 'Excelを出す']], fields: [field({ key: 'holiday', label: '休日', need: 'yes', checks: ['必ず書く項目が空です。'], stops: ['必ず書く項目が空です。'] })] });
   vi.stubGlobal('fetch', vi.fn().mockImplementation(() => Promise.resolve(json({ media: [['airwork', 'AirWork']], drafts: [item] }))));
   render(<TransferDraftPanel listingId="1001" />);
+  expect(await screen.findByText('お客様の直接の募集として載せます。')).toBeTruthy();
   expect(await screen.findByText('直すまで確認できない')).toBeTruthy();
   expect(screen.queryByLabelText('休日の要確認を見ました')).toBeNull();
   expect(screen.getByRole<HTMLButtonElement>('button', { name: 'この内容で確認した' }).disabled).toBe(true);

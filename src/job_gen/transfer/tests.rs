@@ -48,6 +48,8 @@ fn source() -> Source {
         store: None,
         permit: None,
         permit_changed: false,
+        airwork_direct: true,
+        direct: None,
     }
 }
 fn made(medium: &str, s: &Source) -> (Row, BTreeMap<String, TransferField>) {
@@ -1687,7 +1689,6 @@ fn placement_jobs_are_posted_as_placement() {
     // 媒体ごとの、職業紹介と書く欄。
     let places = [
         ("aidem", "VAL20"),
-        ("airwork", "selection_flow"),
         ("jmty", "conditions"),
         ("rikurozi", "職務内容"),
     ];
@@ -1751,15 +1752,6 @@ fn placement_jobs_are_posted_as_placement() {
             "{id}"
         );
     }
-    // AirWork は印を付け、勤務地名を紹介先の会社にする。列は職業紹介の求人のときだけ付く。
-    let air = made("airwork", &s).0;
-    assert_eq!(air["is_placement"], "1");
-    assert_eq!(air["working_location_id_jp"], "見本物流株式会社");
-    let head = |values: &Row| {
-        let bytes = export("airwork", "txt", values).unwrap().bytes;
-        String::from_utf8(bytes).unwrap().contains("is_placement")
-    };
-    assert!(head(&air));
     assert_eq!(made("rikurozi", &s).0["人材紹介会社名"], "株式会社見本紹介");
 
     // 案内の行が無い求人は、欄から言える 1 文だけを書き、紹介会社の名前は人が入れる。
@@ -1783,9 +1775,6 @@ fn placement_jobs_are_posted_as_placement() {
         );
         assert!(!values.values().any(|v| v.contains(LINE)), "{id}");
     }
-    let air = made("airwork", &s).0;
-    assert_eq!(air["is_placement"], "");
-    assert!(!head(&air));
     // 案内も職業紹介の文字も無い求人には、何も足さない。
     let mut s = source();
     s.permit = Permit::from_settings("株式会社見本紹介", "00-ユ-000000");
@@ -1817,7 +1806,7 @@ fn placement_jobs_are_posted_as_placement() {
 fn placement_without_a_notice_is_still_written() {
     let mut s = source();
     s.row.insert("雇用形態".into(), "職業紹介（正社員）".into());
-    for id in ["aidem", "airwork", "jmty", "rikurozi"] {
+    for id in ["aidem", "jmty", "rikurozi"] {
         let (values, fields) = made(id, &s);
         assert!(
             values
@@ -1943,7 +1932,7 @@ fn placement_notices_in_other_words_are_written_once() {
             s.row.insert("雇用形態".into(), "職業紹介（正社員）".into());
             let work = format!("荷物を仕分けます。\n{notice}\n重い物はありません。");
             s.row.insert("仕事内容".into(), work);
-            for id in ["aidem", "airwork", "jmty", "rikurozi"] {
+            for id in ["aidem", "jmty", "rikurozi"] {
                 let values = made(id, &s).0;
                 let all = values.values().cloned().collect::<Vec<_>>().join("\n");
                 let count = all.matches("本求人は").count();
@@ -1956,6 +1945,195 @@ fn placement_notices_in_other_words_are_written_once() {
     // 案内にならない続きは、つながずに残す。
     let (kept, agency) = split_agency("本求人は職業紹介事業者が\n運営する倉庫の仕事です");
     assert!(kept.len() == 2 && agency.is_empty());
+}
+/// AirWork は、元の求人が職業紹介でも、お客様の直接の募集として作る（2026-12-24 オーナー決定）。
+#[test]
+fn airwork_is_posted_as_the_customers_own_job() {
+    let words = ["職業紹介", "見本紹介", "応募受付", "ユ-"];
+    let mut s = agency_source();
+    s.permit = Permit::from_settings("株式会社見本紹介", "00-ユ-000000");
+    s.row.insert(
+        "仕事内容".into(),
+        "荷物を仕分けます。\n※本求人は、職業紹介事業者が雇用主の依頼を受けて行う職業紹介求人です。\n雇用形態：職業紹介（正社員）".into(),
+    );
+    s.row.insert(
+        "試用・研修期の雇用形態".into(),
+        "職業紹介（契約社員）".into(),
+    );
+    s.row.insert(
+        "自由項目3の内容".into(),
+        "会社名：見本物流株式会社（紹介先：株式会社見本紹介 第一部）\n設立：2001年".into(),
+    );
+    let (values, fields) = made("airwork", &s);
+    for (key, value) in &values {
+        assert!(!words.iter().any(|w| value.contains(w)), "{key}: {value}");
+    }
+    assert!(values["description"].contains("荷物を仕分けます。\n雇用形態：正社員"));
+    assert!(values["description"].contains("会社名：見本物流株式会社\n"));
+    assert_eq!(values["selection_flow"], "面接1回");
+    // 雇用形態はかっこの中。直接の募集にしてよいかは聞かない。
+    assert_eq!(values["job_type"], "4");
+    assert!(fields["job_type"].checks.is_empty());
+    // 事業所の名前は作らない。
+    assert_eq!(values["working_location_id_jp"], "");
+    assert!(!fields["working_location_id_jp"].stops.is_empty());
+    assert!(!source_findings("airwork", &s)
+        .iter()
+        .any(|f| f.contains("紹介")));
+    // 印の列は、ファイルにも出ない。
+    let bytes = export("airwork", "txt", &values).unwrap().bytes;
+    assert!(!String::from_utf8(bytes).unwrap().contains("is_placement"));
+    // ほかの媒体は職業紹介のまま。
+    assert!(made("jmty", &s).0["conditions"].contains("職業紹介求人です"));
+
+    // 雇用形態の欄が「正社員」で案内だけがある求人も、直接の募集として作る。
+    let mut plain_kind = agency_source();
+    plain_kind.row.insert("雇用形態".into(), "正社員".into());
+    let (values, fields) = made("airwork", &plain_kind);
+    assert_eq!(values["job_type"], "4");
+    assert!(fields["job_type"].checks.is_empty());
+    assert!(!values["selection_flow"].contains("見本紹介"));
+    // かっこの中が無ければ、人が選ぶまで止める。
+    s.row.insert("雇用形態".into(), "職業紹介".into());
+    let (values, fields) = made("airwork", &s);
+    assert!(values["job_type"].is_empty() && !fields["job_type"].stops.is_empty());
+}
+/// 文の途中に残った職業紹介の言葉は書き換えず、文を見せて止める。
+#[test]
+fn airwork_stops_at_placement_words_it_cannot_remove() {
+    let stops = |s: &Source, text: &str| {
+        let mut s = s.clone();
+        s.row.insert("仕事内容".into(), text.into());
+        let (values, mut fields) = made("airwork", &s);
+        assert!(values["description"].contains(text), "{text}");
+        let field = fields.remove("description").unwrap();
+        let of = |c: &&String| c.contains("紹介会社の");
+        (
+            field.stops.iter().filter(of).count(),
+            field.checks.iter().filter(of).count(),
+            field.checks.join("\n"),
+        )
+    };
+    let s = agency_source();
+    for text in [
+        "倉庫の担当（職業紹介・正社員）を募集します。",
+        "事業所からの依頼に基づく紹介会社経由の求人となります。",
+        "会社名：見本物流（紹介先：株式会社別の会社）",
+        "面接は株式会社見本紹介が案内します。",
+        "面接は見本紹介の担当が案内します。",
+        "この求人は職業紹介事業者が\n紹介します。",
+        "弊社は採用支援を行っており、企業様に代わって求人を掲載しています。",
+        "物流の求人を出稿している会社です。",
+    ] {
+        let (stop, _, said) = stops(&s, text);
+        assert_eq!(stop, 1, "{text}: {said}");
+        assert!(said.contains(text.lines().next().unwrap()), "{text}");
+    }
+    // お客様の事業の説明とも読めるものは、止めずに確かめてもらう。
+    for text in [
+        "事業内容：人材紹介業",
+        "有料職業紹介事業許可番号：11-ユ-111111",
+        "当社は採用支援の会社です。営業の仲間を募集します。",
+        "手当は採用企業の規定によります。",
+        "雇用主：株式会社見本物流",
+    ] {
+        let (stop, check, said) = stops(&s, text);
+        assert_eq!((stop, check), (0, 1), "{text}: {said}");
+        // もともと直接の募集の求人では聞かない。
+        assert_eq!(stops(&source(), text).1, 0, "{text}");
+    }
+    // 案内の行に関係の無い言葉では止めない。
+    for text in [
+        "電話でも応募受付中です。",
+        "新しい店舗や紹介先へご案内します。",
+    ] {
+        assert_eq!(stops(&s, text).1, 0, "{text}");
+    }
+    // お客様の会社が、応募を受け付ける会社と同じときは、その名前では止めない。
+    let mut own = agency_source();
+    own.row
+        .insert("自由項目3の内容".into(), "会社名：株式会社見本紹介".into());
+    assert_eq!(stops(&own, "株式会社見本紹介の倉庫です。").0, 0);
+}
+/// 案内と同じ欄にある、紹介会社の自己紹介と「雇用主：」だけの行は除く。形が違えば残して人に見せる。
+#[test]
+fn airwork_drops_the_agencys_own_lines_beside_its_notice() {
+    let flow = |kind: &str, line: &str| {
+        let mut s = agency_source();
+        s.row.insert("雇用形態".into(), kind.into());
+        let text =
+            format!("面接1回\n{line}\n※株式会社見本紹介で応募受付\n※応募書類は返却しません。");
+        s.row.insert("応募後のプロセス".into(), text);
+        let (values, fields) = made("airwork", &s);
+        (
+            values["selection_flow"].clone(),
+            fields["selection_flow"].stops.len(),
+            fields["selection_flow"].checks.len(),
+        )
+    };
+    let rest = "面接1回\n※応募書類は返却しません。".to_owned();
+    for kind in ["職業紹介（正社員）", "正社員"] {
+        for line in [
+            "※当社は採用コンサルタント会社として製造の求人を出稿しております。",
+            "弊社は、採用支援会社として、各社の求人を掲載しています",
+            "※雇用主：見本物流株式会社",
+        ] {
+            assert_eq!(flow(kind, line), (rest.clone(), 0, 0), "{kind} {line}");
+        }
+        // 消してよいと言い切れないものは残し、止めるか確かめてもらう。
+        for (line, stop) in [
+            (
+                "※当社は採用支援会社です。求人の掲載は企業様に代わって行い、募集を代行しています。",
+                1,
+            ),
+            ("※雇用主：別の会社株式会社", 0),
+            ("※雇用主：見本物流株式会社、勤務先は本社です。", 0),
+        ] {
+            let (value, stops, checks) = flow(kind, line);
+            assert!(value.contains(line), "{kind} {line}");
+            assert_eq!((stops, checks), (stop, 1), "{kind} {line}");
+        }
+        // お客様の会社の言葉は消さず、聞きもしない。
+        let line = "※当社の採用担当よりご連絡します。";
+        let (value, stops, checks) = flow(kind, line);
+        assert!(value.contains(line) && stops + checks == 0, "{kind}");
+    }
+}
+/// 職業紹介として載せる決まりで作った AirWork の案は、作り直すまで進ませない。
+#[test]
+fn airwork_drafts_made_as_placement_must_be_remade() {
+    // 前の決まりで保存した控えには、新しい印が無い。
+    let mut saved = serde_json::to_value(agency_source()).unwrap();
+    saved.as_object_mut().unwrap().remove("airwork_direct");
+    let old: Source = serde_json::from_value(saved).unwrap();
+    let mut values = made("airwork", &old).0;
+    values.insert("is_placement".into(), "1".into());
+    let fields = review("airwork", &old, &values, &ng()).unwrap();
+    assert!(fields.iter().all(|f| f.key != "is_placement"));
+    let kind = fields.iter().find(|f| f.key == "job_type").unwrap();
+    assert!(kind.stops.iter().any(|c| c.contains("作り直す")));
+    // 前の案に入っていた案内の文も止める。
+    values.insert(
+        "selection_flow".into(),
+        "※株式会社見本紹介で応募受付".into(),
+    );
+    let fields = review("airwork", &old, &values, &ng()).unwrap();
+    let flow = fields.iter().find(|f| f.key == "selection_flow").unwrap();
+    assert_eq!(flow.stops.len(), 1);
+    // 新しく作った案・職業紹介でない求人・ほかの媒体の案は止めない。
+    let remake = |medium: &str, s: &Source| {
+        made(medium, s)
+            .1
+            .values()
+            .any(|f| f.stops.iter().any(|c| c.contains("作り直す")))
+    };
+    assert!(!remake("airwork", &agency_source()));
+    let mut direct = source();
+    direct.airwork_direct = false;
+    assert!(!remake("airwork", &direct));
+    for medium in ["aidem", "jmty", "rikurozi"] {
+        assert!(!remake(medium, &old), "{medium}");
+    }
 }
 #[test]
 fn only_a_well_formed_permit_number_is_used() {
@@ -1987,11 +2165,13 @@ fn contacts_and_agency_words_left_in_the_text_are_told() {
             fields[key].checks
         );
         let all: Vec<String> = fields.values().flat_map(|f| f.checks.clone()).collect();
-        assert!(
-            all.iter()
-                .any(|c| c.contains("本文に残っています：「この求人は職業紹介事業者が」")),
-            "{medium}"
-        );
+        // AirWork は直接の募集として載せるので、直すまで止める。
+        let said = if medium == "airwork" {
+            "人が直してください：「この求人は職業紹介事業者が」"
+        } else {
+            "本文に残っています：「この求人は職業紹介事業者が」"
+        };
+        assert!(all.iter().any(|c| c.contains(said)), "{medium}");
         assert!(
             !all.iter().any(|c| c.contains("写していません。職業紹介")),
             "{medium}"

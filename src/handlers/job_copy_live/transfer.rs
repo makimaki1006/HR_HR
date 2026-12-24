@@ -237,6 +237,8 @@ impl JobReadService {
             store: record.value("id_shop_hrhakkaa").and_then(store),
             permit: permit(),
             permit_changed: false,
+            airwork_direct: true,
+            direct: None,
         })
     }
 

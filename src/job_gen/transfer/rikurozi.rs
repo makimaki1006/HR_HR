@@ -21,11 +21,11 @@ pub(super) static MEDIUM: Medium = Medium {
     cross: |_| Vec::new(),
     // 許可番号は、求人サイトの全ページの下に出ている。
     writes,
-    placement: Placement {
+    placement: Some(Placement {
         fields: &["人材紹介会社名"],
         text: "職務内容",
         permit: false,
-    },
+    }),
     covers: &["案件名", "仕事内容", "応募資格", "画像1", "雇用形態", "採用予定人数", "勤務時間", "受動喫煙対策",
         "受動喫煙についての補足情報", "最寄り駅", "通勤経路", "キャッチコピー", "メリット", "応募方法", "応募後のプロセス"],
     other_items: 8,
