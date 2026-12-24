@@ -14,7 +14,7 @@ last_mtg: string | null,
  */
 minutes_date: string | null, 
 /**
- * 議事についての説明（「議事が無い」など）。
+ * 議事についての説明（「議事が無い」、議事の後に議事の無い MTG があること）。
  */
 minutes_note: string, items: Array<ReminderItem>, 
 /**

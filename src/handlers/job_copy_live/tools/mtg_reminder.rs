@@ -201,7 +201,7 @@ pub(crate) struct DealCard {
     pub(crate) last_mtg: Option<String>,
     /// 決まったことを取った議事の MTG の日。議事が無ければ None。
     pub(crate) minutes_date: Option<String>,
-    /// 議事についての説明（「議事が無い」など）。
+    /// 議事についての説明（「議事が無い」、議事の後に議事の無い MTG があること）。
     pub(crate) minutes_note: String,
     pub(crate) items: Vec<Item>,
     /// 最後の MTG（無ければ直近 30 日）からのメール（件名だけ）。
@@ -757,14 +757,141 @@ pub(crate) fn who_of_sentence(s: &str, internal: &Internal) -> Who {
 }
 
 /// 「（姓 ）名＋（空白）＋敬称」。姓と名の間・名と敬称の間の空白も含める（件名の「架空 花子 さま」など）。
+/// カタカナ・アルファベットの姓名は「・」でつながる分も含める（「カクウ ハナコ様」「カクウ・ハナコ様」）。
 static HONORIFIC: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"((?:[一-龥々〆ヵヶ]{1,4}[ 　])?(?:[一-龥々〆ヵヶ]{1,5}|[ァ-ヴー]{2,10}|[ぁ-ゖ]{2,6}|[A-Za-z]{2,15}))[ 　]?(さん|さま|様|氏|殿|くん|ちゃん)").expect("regex")
+    Regex::new(r"((?:[一-龥々〆ヵヶ]{1,4}[ 　]|[ァ-ヴー]{2,10}[ 　・]|[A-Za-z]{2,15}[ 　・])?(?:[一-龥々〆ヵヶ]{1,5}|[ァ-ヴー]{2,10}|[ぁ-ゖ]{2,6}|[A-Za-z]{2,15}))[ 　]?(さん|さま|様|氏|殿|くん|ちゃん)").expect("regex")
 });
 /// 「応募者（…）」のかっこの中（敬称が無くても名前なので伏せる）。
 static PERSON_PAREN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(応募者|候補者|求職者|内定者|入社予定者)[ 　]*[（(]([^）)]{1,20})[）)]")
         .expect("regex")
 });
+/// 「候補者：〇〇」「応募者:〇〇」の後ろの名前（漢字・カタカナ。カタカナは空白・「・」でつながる分も）。
+static PERSON_COLON: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(応募者|候補者|求職者|内定者|入社予定者)([ 　]*[：:][ 　]*)([一-龥々〆ヵヶ]{2,5}|[ァ-ヴー]{2,10}(?:[ 　・][ァ-ヴー]{2,10})?)").expect("regex")
+});
+/// 応募者の話をしている文（この言葉がある文では、敬称の無い姓名も伏せる）。
+static APPLICANT_TALK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"応募|面接|面談|選考|候補者|求職者|内定|入社|履歴書|職務経歴|辞退|採否|合否")
+        .expect("regex")
+});
+/// 漢字の続き（姓名の候補）。
+static KANJI_RUN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[一-龥々〆ヵヶ]+").expect("regex"));
+/// よくある 2 字以上の姓（1 字の姓は「原因」「森林」などと見分けられないので入れない。社員の姓と合わせて、敬称の無い姓名を見分けるのに使う）。一般の姓の一覧で、特定の人の名前ではない。
+const COMMON_SURNAMES: [&str; 104] = [
+    "佐藤",
+    "鈴木",
+    "高橋",
+    "田中",
+    "伊藤",
+    "渡辺",
+    "山本",
+    "中村",
+    "小林",
+    "加藤",
+    "吉田",
+    "山田",
+    "佐々木",
+    "山口",
+    "松本",
+    "井上",
+    "木村",
+    "斎藤",
+    "清水",
+    "山崎",
+    "池田",
+    "橋本",
+    "阿部",
+    "石川",
+    "山下",
+    "中島",
+    "石井",
+    "小川",
+    "前田",
+    "岡田",
+    "長谷川",
+    "藤田",
+    "後藤",
+    "近藤",
+    "村上",
+    "遠藤",
+    "青木",
+    "坂本",
+    "斉藤",
+    "福田",
+    "太田",
+    "西村",
+    "藤井",
+    "金子",
+    "岡本",
+    "藤原",
+    "中野",
+    "三浦",
+    "原田",
+    "中川",
+    "松田",
+    "竹内",
+    "小野",
+    "田村",
+    "中山",
+    "和田",
+    "石田",
+    "森田",
+    "上田",
+    "内田",
+    "柴田",
+    "酒井",
+    "宮崎",
+    "横山",
+    "高木",
+    "安藤",
+    "宮本",
+    "大野",
+    "小島",
+    "谷口",
+    "今井",
+    "工藤",
+    "高田",
+    "増田",
+    "丸山",
+    "杉山",
+    "村田",
+    "大塚",
+    "新井",
+    "小山",
+    "平野",
+    "藤本",
+    "河野",
+    "上野",
+    "野口",
+    "武田",
+    "松井",
+    "千葉",
+    "岩崎",
+    "菅原",
+    "木下",
+    "久保",
+    "佐野",
+    "野村",
+    "松尾",
+    "菊地",
+    "渡部",
+    "久保田",
+    "小野寺",
+    "小野田",
+    "五十嵐",
+    "佐久間",
+    "長谷部",
+    "大久保",
+];
+/// 姓の後ろがこの字で終われば、名前ではない（役職・場所・会社・部署など。「中村区」「伊藤部長」「松本工場」）。
+const NOT_GIVEN_END: &str =
+    "長区市町村県都府道駅線便部課社店所場園院校局署係班組宛側産製商運送通建設材機電化薬本支営事務寮様氏殿業報屋堂会舎協";
+/// 姓の後ろにこの言葉があれば、名前ではない（「〇〇本人」「〇〇代表」「〇〇経由」「〇〇在住」「〇〇様以降」）。
+const NOT_GIVEN_WORDS: [&str; 12] = [
+    "本人", "代表", "経由", "在住", "以降", "以外", "向", "様", "氏", "殿", "君", "宛",
+];
 /// 人を指す言葉・あいさつで、名前ではないもの（伏せない）。終わりが一致すれば伏せない。
 const NOT_NAMES: [&str; 32] = [
     "お客",
@@ -813,19 +940,50 @@ fn not_honorific(suffix: &str, next: Option<char>) -> bool {
 /// 顧客の担当者と見分けられないので、どちらも伏せる。
 /// 社員の姓名がそのまま一致するときだけ伏せない（姓だけだと応募者・顧客の人と重なるので伏せる）。
 pub(crate) fn mask_names(text: &str, internal: &Internal) -> String {
+    // かっこの中は「・」「、」で分け、数字の無い分（年齢などでない分）を伏せる（「応募者（〇〇・28歳）」）。
     let text = PERSON_PAREN.replace_all(text, |c: &regex::Captures| {
         let inner = &c[2];
-        if inner
-            .chars()
-            .any(|ch| ch.is_ascii_digit() || ch.is_numeric())
-            || inner == "名前"
+        let has_digit = |x: &str| x.chars().any(|ch| ch.is_ascii_digit() || ch.is_numeric());
+        if inner == "名前" {
+            return c[0].to_string();
+        }
+        if !has_digit(inner) {
+            return format!("{}（名前）", &c[1]);
+        }
+        let parts: Vec<String> = inner
+            .split_inclusive(['・', '、', ','])
+            .map(|seg| {
+                let sep: String = seg
+                    .chars()
+                    .filter(|ch| matches!(ch, '・' | '、' | ','))
+                    .collect();
+                let body = seg.trim_end_matches(['・', '、', ',']);
+                if body.is_empty() || has_digit(body) || matches!(body, "男性" | "女性" | "名前")
+                {
+                    seg.to_string()
+                } else {
+                    format!("名前{sep}")
+                }
+            })
+            .collect();
+        format!("{}（{}）", &c[1], parts.concat())
+    });
+    let text = PERSON_COLON.replace_all(&text, |c: &regex::Captures| {
+        let name = &c[3];
+        if APPLICANT_TALK.is_match(name)
+            || [
+                "未定", "不明", "調整", "確認", "日程", "連絡", "複数", "多数",
+            ]
+            .iter()
+            .any(|w| name.contains(w))
+            || internal.is_full_name(name)
         {
             c[0].to_string()
         } else {
-            format!("{}（名前）", &c[1])
+            format!("{}{}（名前）", &c[1], &c[2])
         }
     });
-    HONORIFIC
+    let text = HONORIFIC
         .replace_all(&text, |c: &regex::Captures| {
             let whole = c.get(0).expect("match");
             let name = &c[1];
@@ -841,7 +999,52 @@ pub(crate) fn mask_names(text: &str, internal: &Internal) -> String {
                 format!("（名前）{suffix}")
             }
         })
-        .into_owned()
+        .into_owned();
+    mask_bare_names(&text, internal)
+}
+
+/// 応募者の話をしている文（`APPLICANT_TALK`）の中の、敬称の無い姓名を伏せる（「応募者の進捗を確かめ、〇〇〇〇の寮を検討した」）。
+/// 姓名とみなすのは、漢字の続きが「姓（社員の姓・よくある姓）＋名 1〜3 字」でちょうど終わるもの。
+/// 社員の姓名と同じもの、名の終わりが役職・場所・会社などの字（`NOT_GIVEN_END`）のもの、「本人」「代表」などが続くもの（`NOT_GIVEN_WORDS`）は伏せない。
+/// 姓だけ（顧客の担当者を姓で呼ぶ「〇〇が面接に出る」など）は伏せない。
+fn mask_bare_names(text: &str, internal: &Internal) -> String {
+    let mut surnames: Vec<&str> = COMMON_SURNAMES
+        .iter()
+        .copied()
+        .chain(internal.surnames.iter().map(String::as_str))
+        .collect();
+    surnames.sort_by_key(|s| std::cmp::Reverse(s.chars().count()));
+    let mut out = String::with_capacity(text.len());
+    for sentence in text.split_inclusive(['。', '\n']) {
+        if !APPLICANT_TALK.is_match(sentence) {
+            out.push_str(sentence);
+            continue;
+        }
+        let masked = KANJI_RUN.replace_all(sentence, |c: &regex::Captures| {
+            let run = &c[0];
+            let n = run.chars().count();
+            // いちばん長く一致する姓で見る（「久保田」を「久保」＋名 1 字と読まない）。
+            let is_name = surnames
+                .iter()
+                .find(|s| run.starts_with(**s))
+                .is_some_and(|s| {
+                    let rest = &run[s.len()..];
+                    (1..=3).contains(&(n - s.chars().count()))
+                        && !rest
+                            .chars()
+                            .last()
+                            .is_some_and(|ch| NOT_GIVEN_END.contains(ch))
+                        && !NOT_GIVEN_WORDS.iter().any(|w| rest.contains(w))
+                });
+            if is_name && !APPLICANT_TALK.is_match(run) && !internal.is_full_name(run) {
+                "（名前）".to_string()
+            } else {
+                run.to_string()
+            }
+        });
+        out.push_str(&masked);
+    }
+    out
 }
 
 /// 予定を書いただけの文（「25日10時に打ち合わせを行う」）。やることではないので期限切れにしない。
@@ -1191,7 +1394,24 @@ pub(crate) fn card(
                     today,
                 ));
             }
-            (Some(d.to_string()), String::new())
+            // 畳んだ古い宿題の外（カードの上の行）にも出す。
+            let note = match (later.is_empty(), guessed.is_empty()) {
+                (true, true) => String::new(),
+                (false, true) => format!(
+                    "その後の MTG（{}）は議事がありません。そこで決まったことは出ていません。",
+                    join(&later)
+                ),
+                (false, false) => format!(
+                    "その後の MTG（{}。メールからの推定では {} も）は議事がありません。そこで決まったことは出ていません。",
+                    join(&later),
+                    join(&guessed)
+                ),
+                (true, false) => format!(
+                    "メールからの推定では、その後にも MTG（{}）があったかもしれません。その議事はありません。",
+                    join(&guessed)
+                ),
+            };
+            (Some(d.to_string()), note)
         }
         None => {
             let note = match (last_mtg, older_minutes) {
