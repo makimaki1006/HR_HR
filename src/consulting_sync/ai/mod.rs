@@ -67,6 +67,31 @@ pub fn enabled() -> bool {
     env_text("CONSULTING_NIGHTLY_AI").as_deref() == Some("1")
 }
 
+fn pct_env(name: &str, default: f64) -> f64 {
+    env_text(name)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// `CS_メタ` の「MiniMax の枠」に出す下限の説明 (Python の `minimax_quota.limit_text`)
+pub fn limit_text() -> String {
+    format!(
+        "下限 1 週間 {}%・5 時間 {}%",
+        pct_env("CONSULTING_MINIMAX_MIN_WEEKLY_PCT", DEFAULT_MIN_WEEKLY_PCT),
+        pct_env(
+            "CONSULTING_MINIMAX_MIN_INTERVAL_PCT",
+            DEFAULT_MIN_INTERVAL_PCT
+        )
+    )
+}
+
+/// 枠を切って止めたときの `CS_メタ` の文 (Python の `minimax_quota.stopped_text`)
+pub fn stopped_text(reason: &str) -> String {
+    format!(
+        "{reason}、MiniMax を使う段 (要約・メールの読み取り・種別判定) を止めました。次の夜以降に続きを読みます"
+    )
+}
+
 impl MiniMax {
     /// 鍵 (`MINIMAX_API_KEY`) が無ければ None
     pub fn from_env(max_calls: u64) -> Option<Self> {

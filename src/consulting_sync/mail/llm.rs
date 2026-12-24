@@ -26,7 +26,7 @@ const KINDS: [&str; 6] = [
     "応募の報告",
     "出さない",
 ];
-const VERSION: i64 = 1;
+pub(crate) const VERSION: i64 = 1;
 const MAX_BODY: usize = 12000;
 const TIMEOUT: Duration = Duration::from_secs(300);
 const STOP_AFTER_FAILURES: usize = 10;

@@ -187,6 +187,8 @@ pub struct C3Outcome {
     /// `history.py` が書くもの
     #[serde(skip)]
     pub artifacts: crate::consulting_sync::state::OutArts,
+    /// 次の夜へ渡す 1 通ごとの読みのうち、今の版の MiniMax の読み (`_llm`) が無い通の数
+    pub mail_backlog: usize,
     pub since: String,
     pub warnings: Vec<String>,
     pub stats: BTreeMap<String, String>,
@@ -286,6 +288,8 @@ pub(crate) struct Sig {
     scheduling: bool,
     /// 保存済みの MiniMax の読み (`_llm`) が付いているか (前の夜と数を比べる)
     has_llm: bool,
+    /// `_llm` が今の版 (`llm::VERSION`) か (積み残しを数える。Python の `failure_ledger.backlog`)
+    llm_current: bool,
 }
 
 impl Sig {
@@ -325,6 +329,7 @@ impl Sig {
             resched: flag("_resched"),
             scheduling: flag("_scheduling"),
             has_llm: raw.get("_llm").is_some_and(Value::is_object),
+            llm_current: raw.pointer("/_llm/v").and_then(Value::as_i64) == Some(llm::VERSION),
         }
     }
 }
@@ -1228,6 +1233,11 @@ pub async fn build_c3(
         })
         .collect();
     let now_llm = sig_order.iter().filter(|m| signals[*m].has_llm).count();
+    // まだ MiniMax で読んでいないメール (CS_メタ の「要約の積み残し」)
+    out.mail_backlog = sig_order
+        .iter()
+        .filter(|m| !signals[*m].llm_current)
+        .count();
     out.artifacts.insert(
         A_SIGNALS.into(),
         sig_order

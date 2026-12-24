@@ -126,6 +126,8 @@ pub struct C4Outcome {
     /// MTG の内容の読み取りで残した、渡した文と受け取った JSON (試しのときだけ)
     #[serde(skip)]
     pub minutes_capture: Vec<minutes::Capture>,
+    /// まだ内容を読んでいない MTG の数 (CS_メタ の「要約の積み残し」。Python の `failure_ledger.backlog`)
+    pub mtg_backlog: usize,
 }
 
 fn jsonl(s: Option<String>) -> Result<Vec<Value>, C4Error> {
@@ -739,6 +741,24 @@ pub async fn build_c4(
             .collect();
         extract_failures = Some(Value::Object(fails).to_string());
         out.minutes_capture = mo.capture;
+    }
+    // まだ内容を読んでいない MTG (稼働中の本体取引の契約期間中の録画のうち、抽出に無く、
+    // 台帳の文字起こしが読めていて 500 字を超えるもの。期間では区切らない。Python の `failure_ledger.backlog`)
+    {
+        let pdeals = super::calls::pdeals(input.deals_table);
+        let act = minutes::active_contract_uuids(&pdeals, linked.iter().map(|r| &r.cells));
+        let read: HashSet<String> = extracted_next.iter().map(|e| s(e, "uuid")).collect();
+        let rows: HashMap<String, &Value> = lo.ledger.iter().map(|r| (s(r, "uuid"), r)).collect();
+        out.mtg_backlog = act
+            .iter()
+            .filter(|(u, _)| !read.contains(u))
+            .filter(|(u, _)| {
+                rows.get(u).is_some_and(|r| {
+                    s(r, "vtt_state") == "ok"
+                        && r.get("vtt_chars").and_then(Value::as_f64).unwrap_or(0.0) > 500.0
+                })
+            })
+            .count();
     }
     // 録画ごとの抽出 (同じ録画が 2 行あれば後の行。行は写さず指すだけ)
     let extracted: HashMap<String, &Value> = extracted_next

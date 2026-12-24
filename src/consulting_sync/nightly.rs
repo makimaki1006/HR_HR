@@ -688,6 +688,15 @@ pub async fn build(
     } else {
         None
     };
+    // MiniMax の枠の残りが下限を切っていたら、CS_メタ に止めたことを書く (Python は AI の段の手前ごとに見て、
+    // 最初に切った所で以後の段の件数を 0 にする。Rust の段は 1 件ごとに枠を見て、新しい件を投げない)
+    let mut quota_stopped: Option<String> = None;
+    if let Some(m) = mm.as_ref() {
+        if let Some(why) = m.reason_to_stop().await {
+            tracing::warn!(reason = %why, "consulting sync: MiniMax の枠が下限を切っています");
+            quota_stopped = Some(super::ai::stopped_text(&why));
+        }
+    }
     let minutes_cfg = mtg::minutes::MinutesConfig {
         limit: cfg.mtg_limit,
         workers: cfg.mtg_workers,
@@ -729,6 +738,14 @@ pub async fn build(
     })
     .await?;
     drop(mem);
+    if quota_stopped.is_none() {
+        if let Some(m) = mm.as_ref() {
+            if let Some(why) = m.reason_to_stop().await {
+                tracing::warn!(reason = %why, "consulting sync: MiniMax の枠が下限を切っています");
+                quota_stopped = Some(super::ai::stopped_text(&why));
+            }
+        }
+    }
     // 通話の要約 (C6。Python の `llm-calls`)。MTG の内容の読み取りの後に、締め切りの 25 分前まで
     let calls_out = match mm.as_ref() {
         Some(mm) => {
@@ -749,6 +766,20 @@ pub async fn build(
         }
         None => None,
     };
+    // まだ要約していない電話の数 (AI の段を動かさない夜も、Python と同じく前の台帳で数える)
+    let call_left = match &calls_out {
+        Some(co) => co.backlog,
+        None => {
+            let old = previous
+                .artifacts
+                .as_ref()
+                .and_then(|a| a.get(super::call_summary::LEDGER))
+                .unwrap_or_default();
+            call_backlog(&call_targets(&previous, &deals, &c2).1, &old)
+        }
+    };
+    let mtg_left = c4.mtg_backlog;
+    let mail_left = c4.c3.mail_backlog;
     let _mem = crate::mem_watch::task("consulting_sync.assemble");
     tracing::info!("consulting sync: 書く表と次の夜の中身を組み立てます");
 
@@ -857,6 +888,16 @@ pub async fn build(
     // Python の `build_meta` は CS_日次状態 を作る前に数えるので、その行数は書かない
     let mut meta = build_meta(prev_meta.as_ref(), &written, waiting, now_jst, since);
     meta_set(&mut meta, "失敗の再試行", failures_text);
+    meta_set(
+        &mut meta,
+        "要約の積み残し",
+        backlog_text(Some(mtg_left), Some(call_left), Some(mail_left)),
+    );
+    meta_set(
+        &mut meta,
+        "MiniMax の枠",
+        quota_stopped.unwrap_or_else(|| format!("止めていません。{}", super::ai::limit_text())),
+    );
     meta_set(&mut meta, super::extras::META_KEY, extras.made_at.clone());
     meta_set(&mut meta, META_COMPARED, compared_text(&notes));
     tables.push((META.to_string(), meta));
@@ -895,6 +936,54 @@ struct CallsOut {
     /// `CS_通話要約` (前の表 + 足した行)
     table: Table,
     notes: Vec<String>,
+    /// まだ要約していない電話の数 (この夜の分を足した台帳で数える)
+    backlog: usize,
+}
+
+/// 要約の対象の電話と、その元の (取引, 電話) の組 (Python の `summarize_calls.plan('1970-01-01')` の rows)
+fn call_targets(
+    previous: &Previous,
+    deals: &Table,
+    c2: &calls::C2Outcome,
+) -> (
+    Vec<(String, serde_json::Map<String, serde_json::Value>)>,
+    Vec<super::call_summary::Call>,
+) {
+    use super::call_summary as cs;
+    let active: std::collections::HashSet<String> = calls::pdeals(deals)
+        .into_iter()
+        .filter(|p| p.active && !p.is_option())
+        .map(|p| p.id)
+        .collect();
+    let empty = Table::default();
+    let base_detail = previous.tables.get(calls::TABLE).unwrap_or(&empty);
+    let built = Table {
+        cols: c2.table.cols.clone(),
+        rows: c2.built.clone(),
+    };
+    let dc = cs::deal_calls(&c2.table, &built, base_detail);
+    let rows = cs::targets(&dc, &active);
+    (dc, rows)
+}
+
+/// まだ要約していない電話の数 (Python の `failure_ledger.backlog` の calls。台帳はこの夜の分を足したもの)
+fn call_backlog(rows: &[super::call_summary::Call], ledger: &str) -> usize {
+    use super::call_summary as cs;
+    let done = cs::load_done(ledger);
+    rows.iter()
+        .filter(|c| cs::needs_work(c, done.get(&c.call_id)))
+        .count()
+}
+
+/// `CS_メタ` の「要約の積み残し」(Python の `failure_ledger.backlog_text`)
+pub fn backlog_text(mtg: Option<usize>, calls: Option<usize>, mail: Option<usize>) -> String {
+    let show = |v: Option<usize>| v.map_or_else(|| "不明".to_string(), |n| n.to_string());
+    format!(
+        "要約の積み残し: MTGの要約 {}件・通話の要約 {}件・メールの種類の読み取り {}通（次の夜に続きから読む）",
+        show(mtg),
+        show(calls),
+        show(mail)
+    )
 }
 
 /// 通話の要約を選んで作り、台帳とシートの表にする (Python の `fill_from_sheet.llm(kind='calls')` と
@@ -915,19 +1004,7 @@ async fn run_call_summary(
         .and_then(|a| a.get(cs::LEDGER))
         .unwrap_or_default();
     let done = cs::load_done(&old);
-    let active: std::collections::HashSet<String> = calls::pdeals(deals)
-        .into_iter()
-        .filter(|p| p.active && !p.is_option())
-        .map(|p| p.id)
-        .collect();
-    let empty = Table::default();
-    let base_detail = previous.tables.get(calls::TABLE).unwrap_or(&empty);
-    let built = Table {
-        cols: c2.table.cols.clone(),
-        rows: c2.built.clone(),
-    };
-    let dc = cs::deal_calls(&c2.table, &built, base_detail);
-    let rows = cs::targets(&dc, &active);
+    let (dc, rows) = call_targets(previous, deals, c2);
     let todo: Vec<cs::Call> = rows
         .iter()
         .filter(|c| cs::needs_work(c, done.get(&c.call_id)))
@@ -991,10 +1068,12 @@ async fn run_call_summary(
     } else {
         base.cols.clone()
     };
+    let backlog = call_backlog(&rows, &ledger);
     CallsOut {
         ledger,
         table: mtg::sheet::to_table(&cols, &merged),
         notes,
+        backlog,
     }
 }
 
@@ -2157,6 +2236,29 @@ async fn tick(cfg: &Config, hubspot: &HubSpotClient, zoom: &ZoomClient, w: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 積み残しと枠の文はpythonと同じ() {
+        // 期待値は Python の failure_ledger.backlog_text・minimax_quota の文
+        assert_eq!(
+            backlog_text(Some(3), None, Some(120)),
+            "要約の積み残し: MTGの要約 3件・通話の要約 不明件・メールの種類の読み取り 120通（次の夜に続きから読む）"
+        );
+        assert_eq!(
+            super::super::ai::stopped_text(
+                "MiniMax の 1 週間の枠の残りが 37.5% で、下限 40% を切ったため"
+            ),
+            "MiniMax の 1 週間の枠の残りが 37.5% で、下限 40% を切ったため、MiniMax を使う段 (要約・メールの読み取り・種別判定) を止めました。次の夜以降に続きを読みます"
+        );
+        if std::env::var("CONSULTING_MINIMAX_MIN_WEEKLY_PCT").is_err()
+            && std::env::var("CONSULTING_MINIMAX_MIN_INTERVAL_PCT").is_err()
+        {
+            assert_eq!(
+                super::super::ai::limit_text(),
+                "下限 1 週間 40%・5 時間 30%"
+            );
+        }
+    }
 
     #[test]
     fn 台帳のメールの行数は次の夜の状態に残り大きく減れば次の夜が止まる() {
