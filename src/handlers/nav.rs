@@ -360,6 +360,17 @@ pub const NAV_DEFS: &[NavDef] = &[
         requires: Some(Feature::Ask),
         hidden: None,
     },
+    // MTG の前に確かめること (React 画面 /app/mtg-reminder)。質問の画面と同じくテスターだけに出す。
+    NavDef {
+        id: "mtg-reminder",
+        label: "MTG の前に",
+        title: Some("これからの MTG と、前回までに決まったこと"),
+        kind: NavKind::App,
+        target: "/app/mtg-reminder",
+        group: None,
+        requires: Some(Feature::Ask),
+        hidden: None,
+    },
     // 求人チェック (React 画面 /app/listing-check)。データ (`/api/listing-check/salary`) は案件管理と同じく
     // 会社ドメインの Google ログインの人にだけ返す。
     NavDef {

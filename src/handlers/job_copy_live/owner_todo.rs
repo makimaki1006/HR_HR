@@ -99,6 +99,10 @@ pub(super) struct Assignment {
     pub(super) contract_expiration_date: Option<String>,
 }
 impl Owner {
+    /// メール（小文字）。無ければ空。
+    pub(super) fn email(&self) -> &str {
+        &self.email
+    }
     pub(super) fn is_email(&self, email: &str) -> bool {
         !self.email.is_empty() && self.email.eq_ignore_ascii_case(email.trim())
     }

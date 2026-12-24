@@ -181,6 +181,48 @@ fn summary_json(sh: &SheetData, row: usize) -> Value {
     })
 }
 
+/// 議事の「次回までの約束」（`抽出.yakusoku`）。やること・だれ（原文）・期限（原文）。読めなければ空。
+fn promises_of(raw: &str) -> Value {
+    let v: Value = serde_json::from_str(raw.trim()).unwrap_or(Value::Null);
+    let s = |x: &Value, k: &str| {
+        x.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    Value::Array(
+        v.get("yakusoku")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|x| !s(x, "task").is_empty())
+            .map(|x| json!({"task": s(x, "task"), "owner": s(x, "owner"), "due": s(x, "due")}))
+            .collect(),
+    )
+}
+
+/// 議事の「今回決めた打ち手」（`抽出.shisaku`）。要約・原文の引用・話した側。引用の番号が有効なものだけ。
+fn decided_of(raw: &str) -> Value {
+    let v: Value = serde_json::from_str(raw.trim()).unwrap_or(Value::Null);
+    let s = |x: &Value, k: &str| {
+        x.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    Value::Array(
+        v.get("shisaku")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|x| !s(x, "point").is_empty() && s(x, "番号") == "有効")
+            .map(|x| json!({"point": s(x, "point"), "quote": s(x, "quote"), "side": s(x, "話者の側")}))
+            .collect(),
+    )
+}
+
 /// 付け先の数え上げ。`moved_in` と、この取引に付いているが契約期間の外（`moved_out`・`ambiguous`・`outside`）。
 fn count_attach(a: &Value, moved_in: &mut usize, outside: &mut usize) {
     match a["state"].as_str() {
@@ -375,6 +417,11 @@ pub fn build_deal_detail(
                 // 取引への結び付けの確かさ（録画そのものではなく、この取引の録画だという点）
                 "link_certainty": text(link_certainty), "link_reason": text(g("紐づけの理由")),
                 "attach": attach,
+                // 録画の番号（元の記録へのリンク用）と、議事の「次回までの約束」「決めた打ち手」の中身。
+                // MTG の前の知らせ（`job_copy_live::listings::tools::mtg_reminder`）が使う
+                "uuid": text(g("録画UUID")),
+                "promises": promises_of(g("抽出")),
+                "decided": decided_of(g("抽出")),
             }),
         ));
     }
@@ -467,6 +514,7 @@ pub fn build_deal_detail(
         events.push((day, g("送信日時（JST）").get(11..).unwrap_or_default().to_string(), kind_rank("email"), format!("a{i:06}"), json!({
             "kind": "email", "date": day.to_string(), "time": time, "fact": true,
             "source_label": "メール", "direction": text(g("向き")), "mail_type": text(g("種類")),
+            "mail_id": text(mail_id),
             "subject": text(g("件名")),
             "zoom_held_time": if g("zoom_meeting_id").trim().is_empty() { None } else { hhmm(g("zoom_held")) },
             "attach": attach,

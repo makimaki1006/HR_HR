@@ -54,6 +54,8 @@ export default defineConfig({
         'listing-check': fromHere('src/entries/listing-check.tsx'),
         // 日本語の質問に答える (2026-12-24): /app/ask。テスターだけ
         ask: fromHere('src/entries/ask.tsx'),
+        // MTG の前に、前回までに決まったことを見る (2026-12-24): /app/mtg-reminder。テスターだけ
+        'mtg-reminder': fromHere('src/entries/mtg-reminder.tsx'),
       },
     },
   },

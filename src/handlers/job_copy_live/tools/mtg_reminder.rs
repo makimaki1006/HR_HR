@@ -1,0 +1,2029 @@
+//! MTG の前に、前回までに決まったことを知らせる（読むだけ。送らない）。
+//!
+//! 担当ごとに、これからの MTG（今日から `days` 日）を並べ、取引ごとに
+//! 「前回までに決まったこと」（だれが・期限・元の記録・根拠）を出す。
+//!
+//! 決まり（数と日付と担当はすべてコードが決める。AI は使わない）:
+//! - MTG の予定は 3 つから取る。どれから取ったかを出す。
+//!   1. Zoom の予定（担当の Zoom の「これからの会議」）。取引への当て方は夜の更新の結び付け
+//!      （`consulting_sync::mtg::link::Resolver`。案内メールの会議番号 → 過去の同じ会議番号 → 件名の会社名）と同じ。
+//!   2. 議事の「次回の予定」（`CS_MTG` の `次回予定`。原文の日付を、その MTG の日を基準に読む）。
+//!   3. メールからの推定（`CS_MTG実施日_メール由来` の「予定」）。
+//! - 決まったことは、議事の「次回までの約束」（`抽出.yakusoku`）と、その後の電話の要約の「次にやること」。
+//!   議事が無ければ「議事が無い」と出し、電話の要約から拾えたものだけを出す。メールは件名しか無いので、
+//!   決まったことには数えず、件名を並べる（応募の報告のメールは件名に応募者が出るので出さない）。
+//! - 終わったかは、記録で分かるものだけ「記録がある」と出す（求人の変更・送ったメール・電話）。
+//!   どれも中身が合っているかまでは分からないので「済み」にはしない。それ以外は「確かめてください」。
+//! - 応募者の氏名・電話・メールは読まないし出さない。
+use super::*;
+use crate::consulting_sync::mtg::link::{LDeal, Meeting, Resolver};
+use crate::handlers::cs_dashboard as cs;
+use chrono::{DateTime, Datelike, Days, NaiveDate, NaiveTime, Timelike, Utc, Weekday};
+use regex::Regex;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::LazyLock;
+use ts_rs::TS;
+use unicode_normalization::UnicodeNormalization;
+
+/// 見る日数の既定と上限。
+pub(crate) const DEFAULT_DAYS: u32 = 7;
+const MAX_DAYS: u32 = 14;
+/// 議事を「前回の議事」として使う古さの上限。
+const MINUTES_MAX_AGE: i64 = 120;
+/// MTG の記録が無いとき、電話の要約を遡る日数。
+const CALL_LOOKBACK: i64 = 30;
+/// 1 つの取引に並べる電話・メールの数の上限。
+const MAX_CALLS: usize = 5;
+const MAX_MAILS: usize = 5;
+/// Zoom の予定は、これより先は「予定がある」かだけ見る。
+const ZOOM_HORIZON_DAYS: u64 = 60;
+
+// ───────── 応答の形 ─────────
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub(crate) struct ReminderQuery {
+    /// `me`（既定）/ `all` / 担当者の ID。
+    #[serde(default)]
+    pub(crate) owner: Option<String>,
+    /// 今日から何日先まで見るか（1〜14、既定 7）。
+    #[serde(default)]
+    pub(crate) days: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(rename = "ReminderWho")]
+pub(crate) enum Who {
+    /// 弊社
+    Ours,
+    /// お客様
+    Customer,
+    /// 両方
+    Both,
+    /// 分からない
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(rename = "ReminderSourceKind")]
+pub(crate) enum SourceKind {
+    /// Zoom の予定
+    Zoom,
+    /// 議事の「次回の予定」
+    Minutes,
+    /// メールからの推定
+    Mail,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[ts(rename = "ReminderSource")]
+pub(crate) struct MeetingSource {
+    pub(crate) kind: SourceKind,
+    /// 画面に出す説明（例「Zoom の予定『…』」）。
+    pub(crate) detail: String,
+    /// 取引への当て方・日付の読み方。
+    pub(crate) how: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[ts(rename = "ReminderUpcoming")]
+pub(crate) struct Upcoming {
+    pub(crate) date: String,
+    /// 分かるときだけ（HH:MM、日本時間）。
+    pub(crate) time: Option<String>,
+    pub(crate) sources: Vec<MeetingSource>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(rename = "ReminderItemFrom")]
+pub(crate) enum ItemFrom {
+    /// MTG の議事
+    Minutes,
+    /// 電話の要約
+    Call,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(rename = "ReminderItemState")]
+pub(crate) enum ItemState {
+    /// 終わった手がかりになる記録がある（中身が合っているかは人が確かめる）。
+    Recorded,
+    /// 記録からは分からない。確かめてください。
+    Check,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[ts(rename = "ReminderItem")]
+pub(crate) struct Item {
+    pub(crate) from: ItemFrom,
+    /// 決まった日（MTG・電話の日）。
+    pub(crate) said_on: String,
+    pub(crate) text: String,
+    pub(crate) who: Who,
+    /// 記録にあった「だれ」の原文（無ければ空）。
+    pub(crate) who_raw: String,
+    /// 期限を日付にできたとき。
+    pub(crate) due: Option<String>,
+    /// 記録にあった期限の原文（無ければ空）。
+    pub(crate) due_raw: String,
+    /// 期限が「次回の MTG まで」。
+    pub(crate) due_next_mtg: bool,
+    /// 期限を過ぎていて、終わった記録も無い。
+    pub(crate) overdue: bool,
+    pub(crate) state: ItemState,
+    /// 終わった手がかりの記録（`state` が `recorded` のとき）。
+    pub(crate) evidence: Option<String>,
+    /// 根拠の原文の引用（議事の発言）。無ければ None。
+    pub(crate) quote: Option<String>,
+    /// 根拠の要約（電話の要約。AI が書いた要約で、原文ではない）。
+    pub(crate) basis: Option<String>,
+    /// 元の記録へのリンク。
+    pub(crate) link: Option<String>,
+    pub(crate) link_label: String,
+    /// 古いかもしれない理由（無ければ None）。
+    pub(crate) stale: Option<String>,
+    /// 終わったかを記録から確かめられない理由（求人の変更を見ている範囲など）。
+    pub(crate) limit: Option<String>,
+    /// 予定を書いただけの文（「25日10時に打ち合わせ」）。やることではないので期限切れにしない。
+    pub(crate) event: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[ts(rename = "ReminderMail")]
+pub(crate) struct MailRef {
+    pub(crate) date: String,
+    /// `sent`（弊社が送った）/ `received`（受けた）
+    pub(crate) direction: String,
+    pub(crate) kind: String,
+    pub(crate) subject: String,
+    pub(crate) link: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[ts(rename = "ReminderDealCard")]
+pub(crate) struct DealCard {
+    pub(crate) deal_id: String,
+    pub(crate) deal_name: String,
+    pub(crate) company: String,
+    pub(crate) owner_name: String,
+    pub(crate) hubspot_url: String,
+    pub(crate) page_url: String,
+    pub(crate) upcoming: Vec<Upcoming>,
+    /// 最後に開いた MTG の日（録画・Zoom の開催記録・メールの推定のどれか）。
+    pub(crate) last_mtg: Option<String>,
+    /// 決まったことを取った議事の MTG の日。議事が無ければ None。
+    pub(crate) minutes_date: Option<String>,
+    /// 議事についての説明（「議事が無い」など）。
+    pub(crate) minutes_note: String,
+    pub(crate) items: Vec<Item>,
+    /// 最後の MTG（無ければ直近 30 日）からのメール（件名だけ）。
+    pub(crate) mails: Vec<MailRef>,
+    /// 出さなかった応募の報告のメールの数。
+    pub(crate) applicant_mails: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[ts(rename = "ReminderDealRef")]
+pub(crate) struct DealRef {
+    pub(crate) deal_id: String,
+    pub(crate) deal_name: String,
+    pub(crate) company: String,
+    pub(crate) owner_name: String,
+    pub(crate) page_url: String,
+    /// HubSpot の「CSアクション予定日」（入っていれば）。
+    pub(crate) action_date: Option<String>,
+    /// 予定が分かっているなら、次の MTG の日（見る日数より先）。
+    pub(crate) next_mtg: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[ts(rename = "ReminderUnlinkedZoom")]
+pub(crate) struct UnlinkedZoom {
+    pub(crate) date: String,
+    pub(crate) time: Option<String>,
+    pub(crate) topic: String,
+    pub(crate) host_name: String,
+    pub(crate) reason: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, TS)]
+pub(crate) struct ReminderCounts {
+    /// 見ている担当の、稼働中の取引。
+    pub(crate) deals: usize,
+    /// 見る日数の中に MTG の予定がある取引。
+    pub(crate) with_meeting: usize,
+    /// 予定はあるが、見る日数より先だけの取引。
+    pub(crate) later_only: usize,
+    /// 予定が分からない取引。
+    pub(crate) unknown: usize,
+    /// そのうち HubSpot の「CSアクション予定日」が見る日数の中にある取引（MTG とは限らない）。
+    pub(crate) unknown_with_action: usize,
+    /// 予定のうち、それぞれの出どころで分かった取引の数（重なりあり）。
+    pub(crate) from_zoom: usize,
+    pub(crate) from_minutes: usize,
+    pub(crate) from_mail: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReminderStatus {
+    #[default]
+    Ready,
+    /// 取引の一覧を準備している。
+    Preparing,
+    /// 担当を選んでもらう・答えられない（`notes` に理由）。
+    Cannot,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, TS)]
+pub(crate) struct ReminderAnswer {
+    pub(crate) status: ReminderStatus,
+    pub(crate) today: String,
+    pub(crate) to: String,
+    pub(crate) days: u32,
+    /// 見ている担当（「全員」も）。
+    pub(crate) owner_label: String,
+    pub(crate) owner: String,
+    /// 担当を選ぶ候補。
+    pub(crate) owners: Vec<AskChoice>,
+    pub(crate) cards: Vec<DealCard>,
+    pub(crate) counts: ReminderCounts,
+    /// 予定が分からない取引。
+    pub(crate) unknown_deals: Vec<DealRef>,
+    /// 見る日数より先にだけ予定がある取引。
+    pub(crate) later_deals: Vec<DealRef>,
+    /// 見る日数の中にある Zoom の予定のうち、取引に当てられなかったもの。
+    pub(crate) unlinked_zoom: Vec<UnlinkedZoom>,
+    /// 読めなかったもの・気を付けること。
+    pub(crate) notes: Vec<String>,
+}
+
+// ───────── 日付・期限・だれの読み取り（コードで決める） ─────────
+
+static KANJI_NUM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[〇一二三四五六七八九十]+").expect("regex"));
+static MONTH_DAY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(\d{1,2})\s*月\s*の?\s*(\d{1,2})\s*(?:日|の|\s*[（(]?\s*[月火水木金土日]曜)")
+        .expect("regex")
+});
+static SLASH_DAY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[^\d])(\d{1,2})\s*/\s*(\d{1,2})(?:[^\d]|$)").expect("regex")
+});
+static DAY_ONLY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[^\d月/])(\d{1,2})\s*(?:日|\s*[（(]?\s*[月火水木金土日]曜)").expect("regex")
+});
+static TIME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(\d{1,2})\s*(?:時\s*(?:(\d{1,2})\s*分|(半))?|:\s*(\d{2}))").expect("regex")
+});
+static WEEKDAY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"([月火水木金土日])曜|[（(]\s*([月火水木金土日])\s*[）)]").expect("regex")
+});
+static NEXT_WEEK_DAY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(再来週|来週|今週)\s*の?\s*([月火水木金土日])曜").expect("regex")
+});
+
+/// 漢数字（十一・二十 など 99 まで）を算用数字にする。
+fn kanji_digits(text: &str) -> String {
+    KANJI_NUM
+        .replace_all(text, |c: &regex::Captures| {
+            let s = &c[0];
+            let digit = |ch: char| "〇一二三四五六七八九".chars().position(|x| x == ch);
+            let v = match s.find('十') {
+                None => s
+                    .chars()
+                    .try_fold(0usize, |acc, ch| digit(ch).map(|d| acc * 10 + d)),
+                Some(_) => {
+                    let mut parts = s.splitn(2, '十');
+                    let tens = parts.next().unwrap_or("");
+                    let ones = parts.next().unwrap_or("");
+                    let t = if tens.is_empty() {
+                        Some(1)
+                    } else {
+                        tens.chars().next().and_then(digit)
+                    };
+                    let o = if ones.is_empty() {
+                        Some(0)
+                    } else {
+                        ones.chars().next().and_then(digit)
+                    };
+                    t.zip(o).map(|(t, o)| t * 10 + o)
+                }
+            };
+            v.map_or_else(|| s.to_string(), |v| v.to_string())
+        })
+        .into_owned()
+}
+
+fn plain(text: &str) -> String {
+    kanji_digits(&text.nfkc().collect::<String>())
+}
+
+fn weekday_of(c: &str) -> Option<Weekday> {
+    Some(match c {
+        "月" => Weekday::Mon,
+        "火" => Weekday::Tue,
+        "水" => Weekday::Wed,
+        "木" => Weekday::Thu,
+        "金" => Weekday::Fri,
+        "土" => Weekday::Sat,
+        "日" => Weekday::Sun,
+        _ => return None,
+    })
+}
+
+/// 書いてある曜日（「火曜」「（火）」）。
+fn weekday_in(t: &str) -> Option<Weekday> {
+    let c = WEEKDAY.captures(t)?;
+    weekday_of(c.get(1).or(c.get(2))?.as_str())
+}
+
+/// 読んだ日付。`sure` は曜日などと食い違いが無いか。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReadDate {
+    pub(crate) date: NaiveDate,
+    pub(crate) time: Option<NaiveTime>,
+    pub(crate) sure: bool,
+}
+
+/// 月と日から、`base` 以後でいちばん近い日。月が無ければ `base` の月か翌月。
+fn date_after(base: NaiveDate, month: Option<u32>, day: u32) -> Option<NaiveDate> {
+    match month {
+        Some(m) => {
+            let this = NaiveDate::from_ymd_opt(base.year(), m, day)?;
+            if this >= base {
+                Some(this)
+            } else {
+                NaiveDate::from_ymd_opt(base.year() + 1, m, day)
+            }
+        }
+        None => {
+            let this = NaiveDate::from_ymd_opt(base.year(), base.month(), day);
+            if let Some(d) = this.filter(|d| *d >= base) {
+                return Some(d);
+            }
+            let next = base
+                .with_day(1)?
+                .checked_add_months(chrono::Months::new(1))?;
+            NaiveDate::from_ymd_opt(next.year(), next.month(), day)
+        }
+    }
+}
+
+/// 議事の「次回の予定」の原文（「11月26日 14時」「12月の二日の十時」「24日（火曜日）一時」など）を、
+/// その MTG の日 `base` を基準に読む。読めなければ None。
+pub(crate) fn read_meeting_date(text: &str, base: NaiveDate) -> Option<ReadDate> {
+    let t = plain(text);
+    if t.trim().is_empty() {
+        return None;
+    }
+    let mut date = None;
+    if let Some(c) = NEXT_WEEK_DAY.captures(&t) {
+        let wd = weekday_of(&c[2])?;
+        let weeks = match &c[1] {
+            "今週" => 0,
+            "来週" => 1,
+            _ => 2,
+        };
+        let monday = base - Days::new(u64::from(base.weekday().num_days_from_monday()));
+        date = Some(monday + Days::new(weeks * 7 + u64::from(wd.num_days_from_monday())));
+    } else if t.contains("明後日") {
+        date = Some(base + Days::new(2));
+    } else if t.contains("明日") {
+        date = Some(base + Days::new(1));
+    }
+    if date.is_none() {
+        let md = MONTH_DAY
+            .captures(&t)
+            .or_else(|| SLASH_DAY.captures(&t))
+            .and_then(|c| Some((c[1].parse::<u32>().ok()?, c[2].parse::<u32>().ok()?)));
+        date = match md {
+            Some((m, d)) if (1..=12).contains(&m) => date_after(base, Some(m), d),
+            _ => DAY_ONLY
+                .captures(&t)
+                .and_then(|c| c[1].parse::<u32>().ok())
+                .and_then(|d| {
+                    // 月が無く曜日があるときは、曜日が合う最初の月（3 か月先まで）を選ぶ。
+                    let wd = weekday_in(&t);
+                    let first = date_after(base, None, d)?;
+                    let fit = wd.and_then(|wd| {
+                        (0..3).find_map(|k| {
+                            let m = first
+                                .with_day(1)?
+                                .checked_add_months(chrono::Months::new(k))?;
+                            NaiveDate::from_ymd_opt(m.year(), m.month(), d)
+                                .filter(|x| x.weekday() == wd)
+                        })
+                    });
+                    Some(fit.unwrap_or(first))
+                }),
+        };
+    }
+    let date = date?;
+    // 曜日が書いてあれば突き合わせる（食い違えば「確かでない」）。
+    let sure = weekday_in(&t).is_none_or(|wd| wd == date.weekday());
+    let time = time_of(&t);
+    Some(ReadDate { date, time, sure })
+}
+
+/// 時刻（「14時」「十時半」「一時」「15:30」）。1〜7 時は午後とみなす（仕事の打ち合わせの時間帯。仮の決まり）。
+fn time_of(t: &str) -> Option<NaiveTime> {
+    // 月日の数字（「11月26日」）を時刻と取り違えないよう、「時」「:」の付く数字だけを見る。
+    let c = TIME.captures(t)?;
+    let mut h: u32 = c[1].parse().ok()?;
+    let m: u32 = if c.get(3).is_some() {
+        30
+    } else {
+        c.get(2)
+            .or(c.get(4))
+            .and_then(|x| x.as_str().parse().ok())
+            .unwrap_or(0)
+    };
+    if (1..=7).contains(&h) {
+        h += 12;
+    }
+    NaiveTime::from_hms_opt(h, m, 0)
+}
+
+/// 期限の読み取りの結果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Due {
+    Date(NaiveDate),
+    /// 次回の MTG まで
+    NextMtg,
+    None,
+}
+
+fn friday_of(d: NaiveDate) -> NaiveDate {
+    let n = d.weekday().num_days_from_monday();
+    if n <= 4 {
+        d + Days::new(u64::from(4 - n))
+    } else {
+        d
+    }
+}
+
+fn month_end(d: NaiveDate) -> Option<NaiveDate> {
+    d.with_day(1)?
+        .checked_add_months(chrono::Months::new(1))
+        .map(|n| n - Days::new(1))
+}
+
+/// 期限の原文（「明日中」「今週中」「11月17日」「次回MTGまで」など）を、決まった日 `base` を基準に読む。
+pub(crate) fn read_due(text: &str, base: NaiveDate) -> Due {
+    let t = plain(text);
+    let t = t.trim();
+    if t.is_empty() {
+        return Due::None;
+    }
+    if t.contains("次回") || t.contains("次の打ち合わせ") || t.contains("次のMTG") {
+        return Due::NextMtg;
+    }
+    // 「明日以降」「18日以降」は始まりで、期限ではない（「まで」があれば期限として読む）。
+    if t.contains("以降") && !t.contains("まで") {
+        return Due::None;
+    }
+    // 「…まで」があれば、その直前の日付を期限にする（末尾から短い順に、日付として読める所を探す）。
+    if let Some(i) = t.find("まで") {
+        let before: Vec<char> = t[..i].chars().collect();
+        let found = (2..=before.len().min(14)).find_map(|k| {
+            // 日付の途中で切らない（「18日」の「8日」、「2月18日」の「18日」を読まない）。
+            let cut = before.len() - k;
+            if cut > 0
+                && (before[cut - 1].is_ascii_digit() || matches!(before[cut - 1], '月' | '/'))
+            {
+                return None;
+            }
+            let tail: String = before[cut..].iter().collect();
+            read_meeting_date(&tail, base)
+        });
+        if let Some(d) = found {
+            return Due::Date(d.date);
+        }
+    }
+    if let Some(d) = read_meeting_date(t, base) {
+        return Due::Date(d.date);
+    }
+    if ["今日", "本日", "この後", "このあと", "すぐ", "至急", "当日"]
+        .iter()
+        .any(|w| t.contains(w))
+    {
+        return Due::Date(base);
+    }
+    if t.contains("再来週") {
+        return Due::Date(friday_of(base + Days::new(14)));
+    }
+    if t.contains("来週") {
+        return Due::Date(friday_of(base + Days::new(7)));
+    }
+    if t.contains("今週") || t.contains("週内") {
+        return Due::Date(friday_of(base));
+    }
+    if t.contains("来月") {
+        return base
+            .checked_add_months(chrono::Months::new(1))
+            .and_then(month_end)
+            .map_or(Due::None, Due::Date);
+    }
+    if t.contains("今月") || t.contains("月内") || t.contains("月末") {
+        return month_end(base).map_or(Due::None, Due::Date);
+    }
+    if t.contains("年内") {
+        return NaiveDate::from_ymd_opt(base.year(), 12, 31).map_or(Due::None, Due::Date);
+    }
+    Due::None
+}
+
+/// 名前の比べ方: 空白を除き NFKC。
+fn name_key(s: &str) -> String {
+    s.nfkc().filter(|c| !c.is_whitespace()).collect::<String>()
+}
+
+/// 社内の人の名前（空白を除いたもの）と姓（名前の最初の空白の前）。
+pub(crate) struct Internal {
+    names: Vec<String>,
+    surnames: Vec<String>,
+}
+impl Internal {
+    pub(crate) fn new<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let raw: Vec<String> = names
+            .into_iter()
+            .map(|n| n.nfkc().collect::<String>())
+            .filter(|n| n.trim() != "氏名未登録")
+            .collect();
+        let mut surnames: Vec<String> = raw
+            .iter()
+            .filter_map(|n| {
+                n.split_whitespace()
+                    .next()
+                    .filter(|_| n.split_whitespace().count() >= 2)
+            })
+            .map(str::to_string)
+            .filter(|s| s.chars().count() >= 2)
+            .collect();
+        surnames.sort();
+        surnames.dedup();
+        let mut names: Vec<String> = raw
+            .iter()
+            .map(|n| name_key(n))
+            .filter(|n| n.chars().count() >= 2)
+            .collect();
+        names.sort();
+        names.dedup();
+        Self { names, surnames }
+    }
+    /// 社員の姓名（空白なし、3 文字以上）と同じか。
+    fn is_full_name(&self, name: &str) -> bool {
+        let k = name_key(name);
+        k.chars().count() >= 3 && self.names.iter().any(|n| *n == k)
+    }
+    /// 文の頭に「社員の姓＋から・が・は・：」があるか（「架空から顧客へ連絡する」）。
+    fn acts(&self, head: &str) -> bool {
+        self.surnames.iter().any(|s| {
+            ["から", "が", "は", "：", ":"]
+                .iter()
+                .any(|p| head.contains(&format!("{s}{p}")))
+        })
+    }
+    /// 名前（姓だけも可）が社内の人か。
+    fn has(&self, name: &str) -> bool {
+        let k = name_key(name);
+        k.chars().count() >= 2 && self.names.iter().any(|n| n == &k || n.starts_with(&k))
+    }
+    /// 文の中に社内の人の名前（姓名・空白なし）があるか。
+    fn mentioned(&self, text: &str) -> bool {
+        let k = name_key(text);
+        self.names
+            .iter()
+            .any(|n| n.chars().count() >= 3 && k.contains(n.as_str()))
+    }
+}
+
+/// 議事の「だれ」（自社 / 顧客 / 氏名）。
+pub(crate) fn who_of_owner(raw: &str, internal: &Internal) -> Who {
+    let t = raw.nfkc().collect::<String>();
+    let t = t.trim();
+    if t.is_empty() {
+        return Who::Unknown;
+    }
+    let has = |ws: &[&str]| ws.iter().any(|w| t.contains(w));
+    let ours = has(&["自社", "弊社", "当社"]);
+    let customer = has(&["顧客", "先方", "お客様", "クライアント"]);
+    match (
+        ours || has(&["両方", "双方"]),
+        customer || has(&["両方", "双方"]),
+    ) {
+        (true, true) => Who::Both,
+        (true, false) => Who::Ours,
+        (false, true) => Who::Customer,
+        _ if internal.has(t) => Who::Ours,
+        _ => Who::Unknown,
+    }
+}
+
+/// 電話の要約の「次にやること」の 1 文の「だれ」。文の主語（最初の「は」「が」「：」の前）で決める。
+/// 主語が無い・決められなければ、文の頭の言葉で決める。それでも決められなければ不明。
+pub(crate) fn who_of_sentence(s: &str, internal: &Internal) -> Who {
+    let t = s.nfkc().collect::<String>();
+    let t = t.trim();
+    let customer_words = ["顧客", "先方", "お客様", "相手", "クライアント"];
+    let ours_words = ["自社", "弊社", "当社"];
+    let has = |x: &str, ws: &[&str]| ws.iter().any(|w| x.contains(w));
+    // 主語: 先頭 25 文字の中の、最初の「は」「が」「：」「:」の前。
+    let head: String = t.chars().take(25).collect();
+    let subject = head
+        .find(['は', 'が', '：', ':'])
+        .map(|i| head[..i].trim().to_string())
+        .filter(|x| !x.is_empty());
+    if let Some(sub) = subject.as_deref() {
+        let (c, o) = (has(sub, &customer_words), has(sub, &ours_words));
+        match (o, c) {
+            (true, true) => return Who::Both,
+            (true, false) => return Who::Ours,
+            (false, true) => return Who::Customer,
+            _ => {}
+        }
+        // 社員の名前（姓だけも）。「様・さん・氏」が付く人は、社員と同じ姓でも弊社にしない
+        // （応募者・顧客の人と社員の姓が重なることがあるため。要約が社員に「氏」を付けた文は「分からない」になる）。
+        let bare = sub.trim_end_matches(['氏', '様']).trim_end_matches("さん");
+        if bare == sub && (internal.has(sub) || internal.mentioned(sub)) {
+            return Who::Ours;
+        }
+        if bare != sub {
+            return Who::Unknown;
+        }
+    }
+    let head: String = t.chars().take(30).collect();
+    let starts = |ws: &[&str]| ws.iter().any(|w| head.starts_with(w));
+    if starts(&customer_words) {
+        return Who::Customer;
+    }
+    if starts(&ours_words) {
+        return Who::Ours;
+    }
+    if internal.acts(&head) {
+        return Who::Ours;
+    }
+    let ours = has(&head, &ours_words) || internal.mentioned(&head);
+    let customer = has(&head, &customer_words);
+    match (ours, customer) {
+        (true, true) => Who::Both,
+        (true, false) => Who::Ours,
+        (false, true) => Who::Customer,
+        _ => Who::Unknown,
+    }
+}
+
+static HONORIFIC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"([一-龥々〆ヵヶ]{1,5}|[ァ-ヴー]{2,10}|[ぁ-ゖ]{2,6}|[A-Za-z]{2,15})(さん|様|氏|くん|ちゃん)").expect("regex")
+});
+/// 人を指す言葉で、名前ではないもの（伏せない）。
+const NOT_NAMES: [&str; 12] = [
+    "お客",
+    "客",
+    "皆",
+    "顧客",
+    "応募者",
+    "候補者",
+    "担当者",
+    "ご担当者",
+    "先方",
+    "奥",
+    "各",
+    "担当",
+];
+
+/// 「〇〇さん・〇〇様・〇〇氏」の名前を「（名前）」に置き換える。
+/// 電話の要約・議事には応募者の名前が入ることがあり、顧客の担当者と見分けられないので、どちらも伏せる。
+/// 社員の姓名がそのまま一致するときだけ伏せない（姓だけだと応募者・顧客の人と重なるので伏せる）。
+pub(crate) fn mask_names(text: &str, internal: &Internal) -> String {
+    HONORIFIC
+        .replace_all(text, |c: &regex::Captures| {
+            let name = &c[1];
+            if NOT_NAMES.iter().any(|w| name == *w || name.ends_with(w))
+                || internal.is_full_name(name)
+            {
+                c[0].to_string()
+            } else {
+                format!("（名前）{}", &c[2])
+            }
+        })
+        .into_owned()
+}
+
+/// 予定を書いただけの文（「25日10時に打ち合わせを行う」）。やることではないので期限切れにしない。
+static EVENT_WORDS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"打ち合わせ|打合せ|ミーティング|MTG|会食|面接|面談|見学|訪問|出席").expect("regex")
+});
+static ACTION_WORDS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"送|確認|連絡|作成|修正|共有|提出|回答|更新|準備|依頼|調整|案内|電話|返信|登録|反映|検討",
+    )
+    .expect("regex")
+});
+pub(crate) fn is_event(text: &str) -> bool {
+    EVENT_WORDS.is_match(text) && !ACTION_WORDS.is_match(text)
+}
+
+/// 文字の 2 つ組の重なり（短い方の長さで割る）。
+fn overlap(a: &str, b: &str) -> f64 {
+    let grams = |s: &str| -> HashSet<(char, char)> {
+        let cs: Vec<char> = s.nfkc().filter(|c| !c.is_whitespace()).collect();
+        cs.windows(2).map(|w| (w[0], w[1])).collect()
+    };
+    let (x, y) = (grams(a), grams(b));
+    let n = x.len().min(y.len());
+    if n == 0 {
+        return 0.0;
+    }
+    x.intersection(&y).count() as f64 / n as f64
+}
+
+// ───────── 終わった手がかり ─────────
+
+static LISTING_WORDS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"求人|原稿|掲載|公開|給与|職種|タイトル|写真|画像|本文|展開|修正版|刷新|差し替")
+        .expect("regex")
+});
+static SEND_WORDS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"送|メール|共有|資料|案内").expect("regex"));
+// 「電話ワーク」のような商品名を電話の約束と読まないよう、電話の後ろの形を決める。
+static CALL_WORDS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"電話(?:を|で|し|する|連絡|確認|が)|架電|折り返").expect("regex"));
+
+/// 取引のその後の記録（終わった手がかりを探す材料）。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Trail {
+    /// (日, 求人名, 変わった項目)
+    pub(crate) listing_changes: Vec<(NaiveDate, String, Vec<&'static str>)>,
+    /// 求人の変更の記録を読めているか（読めていなければ、求人の約束は「確かめてください」のまま）。
+    pub(crate) listing_changes_known: bool,
+    /// (日, 送った?, 種類, 件名)
+    pub(crate) mails: Vec<(NaiveDate, bool, String, String)>,
+    /// (日, 発信?, 秒)
+    pub(crate) calls: Vec<(NaiveDate, bool, Option<f64>)>,
+}
+
+fn md(d: NaiveDate) -> String {
+    format!("{}/{}", d.month(), d.day())
+}
+
+static MEETING_WORDS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"打ち合わせ|打合せ|ミーティング|MTG|日程|会食|予約").expect("regex")
+});
+
+/// 約束 1 件の、終わった手がかり。見つからなければ None。弊社の約束だけを見る（お客様の約束は分からない）。
+/// - 求人の約束: 決まった日以後に、取引の求人の本文・給与・求人名が変わった記録（直近 7 日の分だけ）。
+/// - 送る約束: 決まった日以後に送ったメール。打ち合わせの案内の約束なら案内のメールも、そうでなければ
+///   打ち合わせの後のメール（御礼など）だけ（シートのメールは打ち合わせと応募の報告の種類しか無いため）。
+/// - 電話の約束: 決まった日より後にかけた、30 秒以上の電話。
+fn evidence_of(text: &str, who: Who, said: NaiveDate, trail: &Trail) -> Option<String> {
+    if !matches!(who, Who::Ours | Who::Both) {
+        return None;
+    }
+    if LISTING_WORDS.is_match(text) {
+        if let Some((d, title, fields)) = trail
+            .listing_changes
+            .iter()
+            .filter(|(d, _, _)| *d >= said)
+            .max_by_key(|(d, _, _)| *d)
+        {
+            return Some(format!(
+                "{} に求人「{}」の{}が変わった記録があります",
+                md(*d),
+                title,
+                fields.join("・")
+            ));
+        }
+    }
+    if SEND_WORDS.is_match(text) {
+        let meeting = MEETING_WORDS.is_match(text);
+        if let Some((d, _, kind, subject)) = trail
+            .mails
+            .iter()
+            .filter(|(d, sent, kind, _)| {
+                *d >= said && *sent && (kind == "MTG実施" || (meeting && kind.starts_with("MTG")))
+            })
+            .min_by_key(|(d, ..)| *d)
+        {
+            return Some(format!(
+                "{} に送ったメールがあります（{}「{}」）",
+                md(*d),
+                kind,
+                subject
+            ));
+        }
+    }
+    if CALL_WORDS.is_match(text) {
+        if let Some((d, _, secs)) = trail
+            .calls
+            .iter()
+            .filter(|(d, out, secs)| *d > said && *out && secs.is_some_and(|s| s >= 30.0))
+            .min_by_key(|(d, ..)| *d)
+        {
+            return Some(format!(
+                "{} に電話をかけた記録があります（{} 秒）",
+                md(*d),
+                secs.unwrap_or(0.0) as i64
+            ));
+        }
+    }
+    None
+}
+
+// ───────── 取引ごとのカード ─────────
+
+/// カードに使う取引の値。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DealIn {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) company: String,
+    pub(crate) owner_id: String,
+    pub(crate) owner_name: String,
+    pub(crate) action_date: Option<NaiveDate>,
+}
+
+fn date_of(v: &Value) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(v.as_str()?, "%Y-%m-%d").ok()
+}
+fn s<'a>(v: &'a Value, k: &str) -> &'a str {
+    v.get(k).and_then(Value::as_str).unwrap_or("").trim()
+}
+
+fn zoom_recording_url(uuid: &str) -> String {
+    format!(
+        "https://zoom.us/recording/management/detail?meeting_id={}",
+        urlencoding::encode(uuid)
+    )
+}
+fn call_url(id: &str) -> String {
+    format!(
+        "{PORTAL}/{}/record/0-48/{id}",
+        crate::hubspot::deep_link::hubspot_portal_id()
+    )
+}
+fn mail_url(id: &str) -> String {
+    format!(
+        "{PORTAL}/{}/record/0-49/{id}",
+        crate::hubspot::deep_link::hubspot_portal_id()
+    )
+}
+pub(crate) fn page_url(deal: &str) -> String {
+    format!("/app/job-copy?deal={deal}")
+}
+
+/// 取引の出来事（`cs_dashboard::deal_detail` の `events`。新しい順）から、カードを作る。
+pub(crate) fn card(
+    deal: &DealIn,
+    upcoming: Vec<Upcoming>,
+    events: &[Value],
+    listing: Option<&[(NaiveDate, String, Vec<&'static str>)]>,
+    internal: &Internal,
+    today: NaiveDate,
+) -> DealCard {
+    // 開いた MTG（録画・Zoom の開催記録・メールの推定）の日。今日より後は数えない。
+    let held: Vec<NaiveDate> = events
+        .iter()
+        .filter(|e| matches!(s(e, "kind"), "mtg" | "zoom_mtg" | "mail_mtg"))
+        .filter_map(|e| date_of(&e["date"]))
+        .filter(|d| *d <= today)
+        .collect();
+    let last_mtg = held.iter().max().copied();
+    let mut trail = Trail {
+        listing_changes: listing.map(<[_]>::to_vec).unwrap_or_default(),
+        listing_changes_known: listing.is_some(),
+        ..Default::default()
+    };
+    for e in events {
+        let Some(d) = date_of(&e["date"]) else {
+            continue;
+        };
+        match s(e, "kind") {
+            "email" => trail.mails.push((
+                d,
+                s(e, "direction") == "送った",
+                s(e, "mail_type").to_string(),
+                s(e, "subject").to_string(),
+            )),
+            "call" => trail.calls.push((
+                d,
+                s(e, "direction") == "outbound",
+                e["duration_sec"].as_f64(),
+            )),
+            _ => {}
+        }
+    }
+
+    let mut items = Vec::new();
+    // ---- 議事 ----
+    let minutes = events
+        .iter()
+        .filter(|e| s(e, "kind") == "mtg")
+        .filter(|e| e["promises"].as_array().is_some_and(|a| !a.is_empty()))
+        .filter_map(|e| Some((date_of(&e["date"])?, e)))
+        .filter(|(d, _)| *d <= today && (today - *d).num_days() <= MINUTES_MAX_AGE)
+        .max_by_key(|(d, _)| *d);
+    let older_minutes = events
+        .iter()
+        .filter(|e| {
+            s(e, "kind") == "mtg" && e["promises"].as_array().is_some_and(|a| !a.is_empty())
+        })
+        .filter_map(|e| date_of(&e["date"]))
+        .filter(|d| *d <= today)
+        .max();
+    // 議事の後に MTG が 2 回以上あれば、その議事の約束は古いので並べない（仮の決まり）。
+    let later_days = |d: NaiveDate| -> Vec<NaiveDate> {
+        let mut v: Vec<NaiveDate> = held.iter().copied().filter(|h| *h > d).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let too_old = minutes
+        .filter(|(d, _)| later_days(*d).len() >= 2)
+        .map(|(d, _)| d);
+    let minutes = minutes.filter(|(d, _)| later_days(*d).len() < 2);
+    let (minutes_date, minutes_note) = match minutes {
+        Some((d, e)) => {
+            let later = later_days(d);
+            let stale = (!later.is_empty()).then(|| {
+                format!(
+                    "この議事の後に MTG（{}）がありますが、その議事はありません。そこで変わったかもしれません",
+                    later.iter().map(|x| md(*x)).collect::<Vec<_>>().join("・")
+                )
+            });
+            let decided: Vec<(&str, &str)> = e["decided"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|x| (s(x, "point"), s(x, "quote")))
+                .filter(|(_, q)| !q.is_empty())
+                .collect();
+            let uuid = s(e, "uuid");
+            for p in e["promises"].as_array().into_iter().flatten() {
+                let text = s(p, "task").to_string();
+                let who_raw = s(p, "owner").to_string();
+                let who = who_of_owner(&who_raw, internal);
+                let due_raw = s(p, "due").to_string();
+                // 期限は、原文があっても「次回」なら次の MTG の日に読む。
+                let due = read_due(&due_raw, d);
+                // 引用: 同じことを言っている「決めた打ち手」の発言（重なりが 5 割以上）。無ければ出さない。
+                let quote = decided
+                    .iter()
+                    .map(|(point, q)| (overlap(&text, point), *q))
+                    .filter(|(o, _)| *o >= 0.5)
+                    .max_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, q)| q.to_string());
+                items.push(item(
+                    ItemFrom::Minutes,
+                    d,
+                    text,
+                    who,
+                    who_raw,
+                    due,
+                    due_raw,
+                    quote,
+                    None,
+                    (!uuid.is_empty()).then(|| zoom_recording_url(uuid)),
+                    "Zoom の録画",
+                    stale.clone(),
+                    &trail,
+                    internal,
+                    today,
+                ));
+            }
+            (Some(d.to_string()), String::new())
+        }
+        None => {
+            let note = match (last_mtg, older_minutes) {
+                (_, Some(o)) if too_old == Some(o) => format!(
+                    "議事がある最後の MTG は {}ですが、その後に MTG が {} 回あり、どれも議事がありません。古いので、その約束は出していません。電話の要約から拾えたものだけを出しています",
+                    md(o),
+                    later_days(o).len()
+                ),
+                (_, Some(o)) => format!(
+                    "{} 日以内の MTG の議事がありません（議事がある最後の MTG は {}）。電話の要約から拾えたものだけを出しています",
+                    MINUTES_MAX_AGE,
+                    o
+                ),
+                (Some(l), None) => format!(
+                    "前の MTG（{}）の議事がありません。電話の要約から拾えたものだけを出しています",
+                    md(l)
+                ),
+                (None, None) => {
+                    "MTG の記録がありません。電話の要約から拾えたものだけを出しています".to_string()
+                }
+            };
+            (None, note)
+        }
+    };
+
+    // ---- 電話の要約の「次にやること」 ----
+    let since = last_mtg
+        .filter(|d| (today - *d).num_days() <= MINUTES_MAX_AGE)
+        .unwrap_or(today - Days::new(CALL_LOOKBACK as u64));
+    let mut n_calls = 0;
+    for e in events.iter().filter(|e| s(e, "kind") == "call") {
+        let Some(d) = date_of(&e["date"]) else {
+            continue;
+        };
+        if d < since || d > today {
+            continue;
+        }
+        let next = s(&e["summary"], "next_action");
+        if next.is_empty() {
+            continue;
+        }
+        if n_calls >= MAX_CALLS {
+            break;
+        }
+        n_calls += 1;
+        let call_id = s(e, "call_id");
+        let summary = s(&e["summary"], "summary");
+        for sentence in next
+            .split(['。', '\n'])
+            .map(str::trim)
+            .filter(|x| x.chars().count() >= 4)
+        {
+            let who = who_of_sentence(sentence, internal);
+            let due = read_due(sentence, d);
+            items.push(item(
+                ItemFrom::Call,
+                d,
+                sentence.to_string(),
+                who,
+                String::new(),
+                due,
+                String::new(),
+                None,
+                (!summary.is_empty()).then(|| summary.to_string()),
+                (!call_id.is_empty()).then(|| call_url(call_id)),
+                "HubSpot の通話",
+                None,
+                &trail,
+                internal,
+                today,
+            ));
+        }
+    }
+
+    // ---- メール（件名だけ） ----
+    let mut mails = Vec::new();
+    let mut applicant_mails = 0;
+    for e in events.iter().filter(|e| s(e, "kind") == "email") {
+        let Some(d) = date_of(&e["date"]) else {
+            continue;
+        };
+        if d < since || d > today {
+            continue;
+        }
+        if s(e, "mail_type") == "応募の報告" {
+            applicant_mails += 1;
+            continue;
+        }
+        if mails.len() >= MAX_MAILS {
+            continue;
+        }
+        let id = s(e, "mail_id");
+        mails.push(MailRef {
+            date: d.to_string(),
+            direction: if s(e, "direction") == "送った" {
+                "sent"
+            } else {
+                "received"
+            }
+            .into(),
+            kind: s(e, "mail_type").to_string(),
+            subject: s(e, "subject").to_string(),
+            link: (!id.is_empty()).then(|| mail_url(id)),
+        });
+    }
+
+    DealCard {
+        deal_id: deal.id.clone(),
+        deal_name: deal.name.clone(),
+        company: deal.company.clone(),
+        owner_name: deal.owner_name.clone(),
+        hubspot_url: deal_url(&deal.id),
+        page_url: page_url(&deal.id),
+        upcoming,
+        last_mtg: last_mtg.map(|d| d.to_string()),
+        minutes_date,
+        minutes_note,
+        items,
+        mails,
+        applicant_mails,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn item(
+    from: ItemFrom,
+    said: NaiveDate,
+    text: String,
+    who: Who,
+    who_raw: String,
+    due: Due,
+    due_raw: String,
+    quote: Option<String>,
+    basis: Option<String>,
+    link: Option<String>,
+    link_label: &str,
+    stale: Option<String>,
+    trail: &Trail,
+    internal: &Internal,
+    today: NaiveDate,
+) -> Item {
+    let text = mask_names(&text, internal);
+    let evidence = evidence_of(&text, who, said, trail);
+    let due_date = match due {
+        Due::Date(d) => Some(d),
+        _ => None,
+    };
+    let event = is_event(&text);
+    let mut limit = None;
+    if matches!(who, Who::Ours | Who::Both) && LISTING_WORDS.is_match(&text) && evidence.is_none() {
+        if !trail.listing_changes_known {
+            limit = Some("求人の変更の記録を読めていないので、反映されたかは分かりません".into());
+        } else if (today - said).num_days() > 7 {
+            limit = Some(
+                "求人の変更は直近 7 日の分しか見ていません。それより前に直したかは分かりません"
+                    .into(),
+            );
+        }
+    }
+    Item {
+        event,
+        limit,
+        from,
+        said_on: said.to_string(),
+        text,
+        who,
+        who_raw,
+        due: due_date.map(|d| d.to_string()),
+        due_raw,
+        due_next_mtg: due == Due::NextMtg,
+        overdue: !event && evidence.is_none() && due_date.is_some_and(|d| d < today),
+        state: if evidence.is_some() {
+            ItemState::Recorded
+        } else {
+            ItemState::Check
+        },
+        evidence,
+        quote: quote.map(|q| mask_names(&q, internal)),
+        basis: basis.map(|b| mask_names(&b, internal)),
+        link,
+        link_label: link_label.to_string(),
+        stale,
+    }
+}
+
+// ───────── 予定 ─────────
+
+/// Zoom の予定 1 件（取引に当てる前）。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ZoomPlan {
+    pub(crate) meeting_id: String,
+    pub(crate) topic: String,
+    pub(crate) start: DateTime<Utc>,
+    pub(crate) host_name: String,
+    pub(crate) host_owner_id: String,
+}
+
+fn jst(t: DateTime<Utc>) -> (NaiveDate, NaiveTime) {
+    let j = (t + chrono::Duration::hours(9)).naive_utc();
+    (j.date(), j.time())
+}
+fn hhmm(t: NaiveTime) -> String {
+    format!("{:02}:{:02}", t.hour(), t.minute())
+}
+
+/// 取引ごとの予定（日 → 時刻と出どころ）。
+pub(crate) type Plans =
+    BTreeMap<String, BTreeMap<NaiveDate, (Option<NaiveTime>, Vec<MeetingSource>)>>;
+
+fn add_plan(
+    plans: &mut Plans,
+    deal: &str,
+    day: NaiveDate,
+    time: Option<NaiveTime>,
+    src: MeetingSource,
+) {
+    let e = plans
+        .entry(deal.to_string())
+        .or_default()
+        .entry(day)
+        .or_insert((None, Vec::new()));
+    // 時刻は Zoom を優先し、無ければ議事の時刻。
+    if e.0.is_none() || src.kind == SourceKind::Zoom {
+        if let Some(t) = time {
+            e.0 = Some(t);
+        }
+    }
+    if !e.1.iter().any(|x| x.kind == src.kind) {
+        e.1.push(src);
+        e.1.sort_by_key(|x| x.kind);
+    }
+}
+
+static INTERVIEW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"面接|面談|選考").expect("regex"));
+
+/// 応募者との面接・面談の予定か（件名に応募者の名前が入るので、取引に当てず、件名も出さない）。
+pub(crate) fn is_interview(topic: &str) -> bool {
+    INTERVIEW.is_match(topic)
+}
+
+static LEGAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"株式会社|有限会社|合同会社|一般社団法人|社会福祉法人|医療法人社団|医療法人|学校法人|\(株\)|㈱").expect("regex")
+});
+
+/// 会社名の比べる部分: 夜の結び付けの鍵から、頭に残った契約の印（「深耕＿」など、最後の「＿」まで）と
+/// 法人の種類を除いたもの。
+fn name_core(key: &str) -> Vec<char> {
+    let tail = key.rsplit(['＿', '_']).next().unwrap_or(key);
+    LEGAL
+        .replace_all(tail, "")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect()
+}
+
+/// 夜の結び付けで当たらなかった予定を、件名の会社名の頭で当てる（MTG の前の知らせだけの決まり。仮）。
+/// 件名の会社名と取引名は「会社名＋事業所」で 1 つの鍵になるため、事業所の書き方が片方にしか無いと一致しない。
+/// その日に契約期間の中にある見ている取引だけを候補にし（同じ担当を先に、無ければ担当を問わず）、
+/// 頭の一致がいちばん長い会社が 1 つに決まり、一致が 3 文字以上かつ短い方の 6 割以上のときだけ当てる。
+fn near_name(
+    resolver: &Resolver,
+    z: &ZoomPlan,
+    day: NaiveDate,
+    scope: &HashSet<String>,
+) -> Option<(usize, String)> {
+    // 会社名と事業所を続けて比べる（会社名だけだと、同じ会社の別の工場と区別できない）。
+    let (tc, office) = crate::consulting_sync::mail::names::topic_company(&z.topic);
+    let topic = name_core(&format!("{tc}{office}"));
+    if topic.len() < 3 {
+        return None;
+    }
+    let in_period = |d: &LDeal| {
+        let (a, b) = (cs::date10(&d.start), cs::date10(&d.end));
+        a.is_some_and(|a| a <= day) && b.is_none_or(|b| day <= b)
+    };
+    // まず同じ担当の取引から探し、無ければ担当を問わずに探す。
+    let same_owner = |d: &LDeal| d.owner == z.host_owner_id;
+    pick_near(resolver, &topic, scope, &in_period, Some(&same_owner))
+        .map(|i| (i, "件名の会社名と取引名の頭が一致し、担当も同じで、その日に契約期間の中（MTG の前の知らせだけの当て方）".to_string()))
+        .or_else(|| {
+            pick_near(resolver, &topic, scope, &in_period, None).map(|i| {
+                (i, "件名の会社名と取引名の頭が一致し、その日に契約期間の中。予定のホストは取引の担当と違います（MTG の前の知らせだけの当て方）".to_string())
+            })
+        })
+}
+
+fn pick_near(
+    resolver: &Resolver,
+    topic: &[char],
+    scope: &HashSet<String>,
+    in_period: &dyn Fn(&LDeal) -> bool,
+    owner: Option<&dyn Fn(&LDeal) -> bool>,
+) -> Option<usize> {
+    let mut best: Vec<(usize, usize)> = Vec::new();
+    for (i, d) in resolver.deals.iter().enumerate() {
+        if !scope.contains(&d.id) || !in_period(d) || owner.is_some_and(|f| !f(d)) {
+            continue;
+        }
+        let deal = name_core(&format!("{}{}", d.key.0, d.key.1));
+        let lcp = topic
+            .iter()
+            .zip(deal.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let shorter = topic.len().min(deal.len());
+        if lcp < 3 || lcp * 10 < shorter * 6 {
+            continue;
+        }
+        match best.first() {
+            Some((_, n)) if *n > lcp => {}
+            Some((_, n)) if *n == lcp => best.push((i, lcp)),
+            _ => best = vec![(i, lcp)],
+        }
+    }
+    let keys: BTreeSet<&(String, String)> =
+        best.iter().map(|(i, _)| &resolver.deals[*i].key).collect();
+    if keys.len() != 1 {
+        return None;
+    }
+    // 同じ会社の取引が複数あれば、契約の始まりが新しいもの。
+    best.iter()
+        .max_by(|a, b| resolver.deals[a.0].start.cmp(&resolver.deals[b.0].start))
+        .map(|(i, _)| *i)
+}
+
+/// Zoom の予定を取引に当てる。当たらなかったものは (予定, 理由) で返す。面接・面談の予定は数だけ返す。
+pub(crate) fn link_zoom(
+    plans: &mut Plans,
+    zoom: &[ZoomPlan],
+    resolver: &Resolver,
+    scope: &HashSet<String>,
+) -> (Vec<(ZoomPlan, String)>, usize) {
+    let mut unlinked = Vec::new();
+    let mut interviews = 0;
+    for z in zoom {
+        if is_interview(&z.topic) {
+            interviews += 1;
+            continue;
+        }
+        let (day, time) = jst(z.start);
+        let m = Meeting {
+            meeting_id: z.meeting_id.clone(),
+            topic: z.topic.clone(),
+            start_jst: format!("{} {}", day, hhmm(time)),
+            host_owner_id: z.host_owner_id.clone(),
+            ..Default::default()
+        };
+        let (pick, mut reason, _) = resolver.resolve(&m, "");
+        let pick = pick.or_else(|| {
+            let (i, why) = near_name(resolver, z, day, scope)?;
+            reason = why;
+            Some(i)
+        });
+        match pick.map(|i| resolver.deals[i].id.clone()) {
+            Some(id) if scope.contains(&id) => add_plan(
+                plans,
+                &id,
+                day,
+                Some(time),
+                MeetingSource {
+                    kind: SourceKind::Zoom,
+                    detail: format!("Zoom の予定「{}」（{}）", z.topic, z.host_name),
+                    how: format!("取引への当て方: {reason}"),
+                },
+            ),
+            Some(_) => {} // ほかの担当・稼働中でない取引の予定
+            None => unlinked.push((z.clone(), reason)),
+        }
+    }
+    (unlinked, interviews)
+}
+
+/// 議事の「次回の予定」を取引ごとに読む。取引ごとに、議事のある最後の MTG の 1 件だけを見る。
+/// `rows`: (取引, MTG の日, 次回予定の原文)
+pub(crate) fn plan_from_minutes(
+    plans: &mut Plans,
+    rows: &[(String, NaiveDate, String)],
+    scope: &HashSet<String>,
+    today: NaiveDate,
+) {
+    let mut last: HashMap<&str, (NaiveDate, &str)> = HashMap::new();
+    for (deal, day, next) in rows {
+        if !scope.contains(deal) || next.trim().is_empty() || *day > today {
+            continue;
+        }
+        let e = last.entry(deal.as_str()).or_insert((*day, next.as_str()));
+        if *day > e.0 {
+            *e = (*day, next.as_str());
+        }
+    }
+    for (deal, (day, next)) in last {
+        let Some(r) = read_meeting_date(next, day) else {
+            continue;
+        };
+        if r.date < today {
+            continue;
+        }
+        let mut how = format!(
+            "{} の MTG の議事の「次回の予定」を、その日を基準に読みました",
+            md(day)
+        );
+        if !r.sure {
+            how.push_str("（書いてある曜日と日付が合いません。確かめてください）");
+        }
+        add_plan(
+            plans,
+            deal,
+            r.date,
+            r.time,
+            MeetingSource {
+                kind: SourceKind::Minutes,
+                detail: format!("議事の「次回の予定」: {}", next.trim()),
+                how,
+            },
+        );
+    }
+}
+
+/// メールからの推定（`CS_MTG実施日_メール由来` の「予定」）。`rows`: (取引, 日, 確かさ)
+pub(crate) fn plan_from_mail(
+    plans: &mut Plans,
+    rows: &[(String, NaiveDate, String)],
+    scope: &HashSet<String>,
+    today: NaiveDate,
+) {
+    for (deal, day, certainty) in rows {
+        if !scope.contains(deal) || *day < today {
+            continue;
+        }
+        add_plan(
+            plans,
+            deal,
+            *day,
+            None,
+            MeetingSource {
+                kind: SourceKind::Mail,
+                detail: "メールからの推定（MTG の案内・日程のやり取りのメール）".into(),
+                how: if certainty.is_empty() {
+                    "推定".into()
+                } else {
+                    format!("推定（確かさ: {certainty}）")
+                },
+            },
+        );
+    }
+}
+
+/// 予定の数え上げと、見る日数の中の予定。(数, 見る日数の中にある取引 → 予定, 予定が分からない, 先だけ)
+pub(crate) fn split_plans(
+    plans: &Plans,
+    deals: &[DealIn],
+    today: NaiveDate,
+    to: NaiveDate,
+) -> (
+    ReminderCounts,
+    BTreeMap<String, Vec<Upcoming>>,
+    Vec<DealRef>,
+    Vec<DealRef>,
+) {
+    let mut counts = ReminderCounts {
+        deals: deals.len(),
+        ..Default::default()
+    };
+    let mut near = BTreeMap::new();
+    let mut unknown = Vec::new();
+    let mut later = Vec::new();
+    for d in deals {
+        let r = |next: Option<NaiveDate>| DealRef {
+            deal_id: d.id.clone(),
+            deal_name: d.name.clone(),
+            company: d.company.clone(),
+            owner_name: d.owner_name.clone(),
+            page_url: page_url(&d.id),
+            action_date: d.action_date.map(|x| x.to_string()),
+            next_mtg: next.map(|x| x.to_string()),
+        };
+        let Some(p) = plans.get(&d.id).filter(|p| p.keys().any(|k| *k >= today)) else {
+            counts.unknown += 1;
+            if d.action_date.is_some_and(|a| a >= today && a <= to) {
+                counts.unknown_with_action += 1;
+            }
+            unknown.push(r(None));
+            continue;
+        };
+        let inside: Vec<Upcoming> = p
+            .range(today..=to)
+            .map(|(day, (time, src))| Upcoming {
+                date: day.to_string(),
+                time: time.map(hhmm),
+                sources: src.clone(),
+            })
+            .collect();
+        if inside.is_empty() {
+            counts.later_only += 1;
+            later.push(r(p.keys().find(|k| **k > to).copied()));
+            continue;
+        }
+        counts.with_meeting += 1;
+        let kinds: BTreeSet<SourceKind> = inside
+            .iter()
+            .flat_map(|u| u.sources.iter().map(|s| s.kind))
+            .collect();
+        counts.from_zoom += usize::from(kinds.contains(&SourceKind::Zoom));
+        counts.from_minutes += usize::from(kinds.contains(&SourceKind::Minutes));
+        counts.from_mail += usize::from(kinds.contains(&SourceKind::Mail));
+        near.insert(d.id.clone(), inside);
+    }
+    unknown.sort_by(|a, b| a.company.cmp(&b.company).then(a.deal_id.cmp(&b.deal_id)));
+    later.sort_by(|a, b| a.next_mtg.cmp(&b.next_mtg).then(a.deal_id.cmp(&b.deal_id)));
+    (counts, near, unknown, later)
+}
+
+// ───────── 読み込み（HubSpot・シート・Zoom。読むだけ） ─────────
+
+/// Zoom の予定の取り出し。担当ごとに 10 分覚える（同じプロセスの中だけ）。
+static ZOOM_CACHE: LazyLock<
+    tokio::sync::Mutex<HashMap<String, (Instant, Result<Vec<ZoomPlan>, String>)>>,
+> = LazyLock::new(Default::default);
+const ZOOM_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// Zoom の「これからの会議」の 1 ページから、日時のある会議を取り出す（日時の無い定期の会議は数えない）。
+pub(crate) fn zoom_plans_from(
+    v: &Value,
+    host_name: &str,
+    host_owner_id: &str,
+    now: DateTime<Utc>,
+) -> Vec<ZoomPlan> {
+    let horizon = now + chrono::Duration::days(ZOOM_HORIZON_DAYS as i64);
+    let mut out = Vec::new();
+    for m in v["meetings"].as_array().into_iter().flatten() {
+        let Some(start) = m["start_time"]
+            .as_str()
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.with_timezone(&Utc))
+        else {
+            continue;
+        };
+        if start < now - chrono::Duration::hours(1) || start > horizon {
+            continue;
+        }
+        out.push(ZoomPlan {
+            meeting_id: m["id"]
+                .as_u64()
+                .map(|x| x.to_string())
+                .or_else(|| m["id"].as_str().map(str::to_owned))
+                .unwrap_or_default(),
+            topic: m["topic"].as_str().unwrap_or("").to_string(),
+            start,
+            host_name: host_name.to_string(),
+            host_owner_id: host_owner_id.to_string(),
+        });
+    }
+    out
+}
+
+/// 担当 1 人の Zoom の「これからの会議」（`GET /users/{メール}/meetings?type=upcoming`）。
+/// 日時の無い定期の会議（type 3）は数えない。見る先は `ZOOM_HORIZON_DAYS` 日まで。
+async fn zoom_upcoming_of(
+    zoom: &crate::crm::talk_review::zoom::ZoomClient,
+    email: &str,
+    host_name: &str,
+    host_owner_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<ZoomPlan>, String> {
+    let mut out = Vec::new();
+    let mut token = String::new();
+    for _ in 0..10 {
+        let mut path = format!(
+            "/users/{}/meetings?type=upcoming&page_size=300",
+            urlencoding::encode(email)
+        );
+        if !token.is_empty() {
+            path.push_str(&format!("&next_page_token={}", urlencoding::encode(&token)));
+        }
+        let (status, v) = zoom
+            .get_v2(&path)
+            .await
+            .map_err(|_| "Zoom に一時的につながりませんでした".to_string())?;
+        match status {
+            200 => {}
+            404 => return Ok(vec![]), // Zoom を使っていない人
+            _ => return Err(format!("Zoom が {status} を返しました")),
+        }
+        out.extend(zoom_plans_from(&v, host_name, host_owner_id, now));
+        token = v["next_page_token"].as_str().unwrap_or("").to_string();
+        if token.is_empty() {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// 担当たちの Zoom の予定。読めなかった担当の名前も返す。Zoom の設定が無ければ Err。
+async fn zoom_plans(
+    hosts: &[(String, String, String)],
+) -> Result<(Vec<ZoomPlan>, Vec<String>), ()> {
+    let Some(zoom) = crate::crm::talk_review::zoom::ZoomClient::from_env() else {
+        return Err(());
+    };
+    let now = Utc::now();
+    let mut out = Vec::new();
+    let mut failed = Vec::new();
+    let mut need = Vec::new();
+    {
+        let cache = ZOOM_CACHE.lock().await;
+        for h in hosts {
+            match cache.get(&h.0) {
+                Some((at, r)) if at.elapsed() < ZOOM_TTL => match r {
+                    Ok(v) => out.extend(
+                        v.iter()
+                            .filter(|z| z.start >= now - chrono::Duration::hours(1))
+                            .cloned(),
+                    ),
+                    Err(_) => failed.push(h.1.clone()),
+                },
+                _ => need.push(h.clone()),
+            }
+        }
+    }
+    use futures::StreamExt;
+    let fetched: Vec<_> = futures::stream::iter(need.into_iter().map(|h| {
+        let zoom = zoom.clone();
+        async move {
+            let r = zoom_upcoming_of(&zoom, &h.0, &h.1, &h.2, now).await;
+            (h, r)
+        }
+    }))
+    .buffer_unordered(4)
+    .collect()
+    .await;
+    let mut cache = ZOOM_CACHE.lock().await;
+    for (h, r) in fetched {
+        match &r {
+            Ok(v) => out.extend(v.iter().cloned()),
+            Err(_) => failed.push(h.1.clone()),
+        }
+        // 失敗は 1 分だけ覚える（すぐ読み直せるように）。
+        let at = if r.is_ok() {
+            Instant::now()
+        } else {
+            Instant::now()
+                .checked_sub(ZOOM_TTL - Duration::from_secs(60))
+                .unwrap_or_else(Instant::now)
+        };
+        cache.insert(h.0, (at, r));
+    }
+    out.sort_by(|a, b| a.start.cmp(&b.start).then(a.meeting_id.cmp(&b.meeting_id)));
+    failed.sort();
+    failed.dedup();
+    Ok((out, failed))
+}
+
+/// 担当の選び方（`me` / `all` / ID）。
+fn owner_choice(
+    query: &ReminderQuery,
+    owners: &[owner_todo::Owner],
+    email: &str,
+) -> Result<Option<owner_todo::Owner>, String> {
+    match query.owner.as_deref().unwrap_or("me") {
+        "all" => Ok(None),
+        "me" => owners
+            .iter()
+            .find(|o| o.is_email(email))
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| {
+                "ログインした方が HubSpot の担当者に見つかりません。担当を選んでください".into()
+            }),
+        id => owners
+            .iter()
+            .find(|o| o.id == id)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| "その担当は見つかりません".into()),
+    }
+}
+
+/// 稼働中の取引か（納品管理・紹介料とオプション契約を除く・終わったステージでない）。
+pub(crate) fn active_deal(pipeline: Option<&str>, name: &str, stage: &str) -> bool {
+    listings::is_delivery(pipeline)
+        && !cs::is_excluded_deal(name, stage)
+        && !owner_todo::ENDED_STAGES.contains(&stage)
+}
+fn active(deal: &owner_todo::WorkDeal) -> bool {
+    active_deal(
+        deal.record.value("pipeline"),
+        deal.record.value("dealname").unwrap_or(""),
+        deal.record.value("dealstage").unwrap_or(""),
+    )
+}
+
+/// 組み立てに使う、読み終えた材料（HubSpot・シート・Zoom）。手元の確かめでも同じ組み立てを通す。
+pub(crate) struct Loaded {
+    pub(crate) today: NaiveDate,
+    pub(crate) days: u32,
+    /// 見ている担当の名前（全員なら「全員」）と ID（全員なら `all`）。
+    pub(crate) owner_label: String,
+    pub(crate) owner: String,
+    /// 社内の人の名前（コンサル担当）。MTG のホストの名前もあとで足す。
+    pub(crate) staff: Vec<String>,
+    /// 見ている担当の、稼働中の取引。
+    pub(crate) deals: Vec<DealIn>,
+    /// 結び付けに使う、納品管理の全取引。
+    pub(crate) all_deals: Vec<LDeal>,
+    pub(crate) sheets: cs::Sheets,
+    pub(crate) summary: Option<Arc<crate::handlers::call_quality::sheets::SheetData>>,
+    /// Zoom の予定と、読めなかった担当。Zoom の設定が無ければ None。
+    pub(crate) zoom: Option<(Vec<ZoomPlan>, Vec<String>)>,
+    /// 取引 → 直近 7 日に変わった求人 (日, 求人名, 項目)。集計が無ければ None。
+    pub(crate) listing: Option<HashMap<String, Vec<(NaiveDate, String, Vec<&'static str>)>>>,
+    pub(crate) notes: Vec<String>,
+}
+
+/// 材料から答えを組み立てる（読み込みはしない。重いので `spawn_blocking` で呼ぶ）。
+pub(crate) fn assemble(l: Loaded) -> ReminderAnswer {
+    let to = l.today + Days::new(u64::from(l.days));
+    let mut answer = ReminderAnswer {
+        today: l.today.to_string(),
+        to: to.to_string(),
+        days: l.days,
+        owner_label: l.owner_label,
+        owner: l.owner,
+        notes: l.notes,
+        ..Default::default()
+    };
+    if l.summary.is_none() {
+        answer
+            .notes
+            .push("電話の要約のシートを読めませんでした。電話から拾ったものは出ていません".into());
+    }
+    let scope: HashSet<String> = l.deals.iter().map(|d| d.id.clone()).collect();
+    let mut plans: Plans = BTreeMap::new();
+    let mtg = &l.sheets.mtg;
+    let minutes_rows: Vec<(String, NaiveDate, String)> = mtg
+        .rows
+        .iter()
+        .filter_map(|r| {
+            Some((
+                mtg.get(r, "deal_id").trim().to_string(),
+                cs::date10(mtg.get(r, "開催日"))?,
+                mtg.get(r, "次回予定").to_string(),
+            ))
+        })
+        .collect();
+    plan_from_minutes(&mut plans, &minutes_rows, &scope, l.today);
+    let mm = &l.sheets.mail_mtg;
+    let mail_rows: Vec<(String, NaiveDate, String)> = mm
+        .rows
+        .iter()
+        .filter(|r| mm.get(r, "kind").trim() == "予定")
+        .filter_map(|r| {
+            Some((
+                mm.get(r, "deal_id").trim().to_string(),
+                cs::date10(mm.get(r, "date"))?,
+                mm.get(r, "certainty").trim().to_string(),
+            ))
+        })
+        .collect();
+    plan_from_mail(&mut plans, &mail_rows, &scope, l.today);
+    match &l.zoom {
+        None => answer
+            .notes
+            .push("Zoom の設定が無いので、Zoom の予定は見ていません".into()),
+        Some((zoom, failed)) => {
+            if !failed.is_empty() {
+                answer.notes.push(format!(
+                    "Zoom の予定を読めなかった担当がいます（{}）。その人の予定は Zoom からは出ていません",
+                    failed.join("・")
+                ));
+            }
+            let resolver = resolver_from(l.all_deals, &l.sheets);
+            let (unlinked, interviews) = link_zoom(&mut plans, zoom, &resolver, &scope);
+            if interviews > 0 {
+                answer.notes.push(format!(
+                    "Zoom の予定のうち、面接・面談の予定 {interviews} 件は出していません（件名に応募者の名前が入るため）"
+                ));
+            }
+            answer.unlinked_zoom = unlinked
+                .into_iter()
+                .filter_map(|(z, reason)| {
+                    let (day, time) = jst(z.start);
+                    (day >= l.today && day <= to).then(|| UnlinkedZoom {
+                        date: day.to_string(),
+                        time: Some(hhmm(time)),
+                        topic: z.topic,
+                        host_name: z.host_name,
+                        reason,
+                    })
+                })
+                .collect();
+        }
+    }
+    let (counts, near, unknown, later) = split_plans(&plans, &l.deals, l.today, to);
+    answer.counts = counts;
+    answer.unknown_deals = unknown;
+    answer.later_deals = later;
+    if l.listing.is_none() {
+        answer.notes.push(
+            "求人の変更の記録（直近 7 日）をまだ読めていません。求人の約束は「確かめてください」のままです".into(),
+        );
+    }
+    let internal = Internal::new(
+        l.staff
+            .iter()
+            .map(String::as_str)
+            .chain(mtg.rows.iter().map(|r| mtg.get(r, "ホスト氏名"))),
+    );
+    let empty = Vec::new();
+    let mut cards: Vec<DealCard> = l
+        .deals
+        .iter()
+        .filter(|d| near.contains_key(&d.id))
+        .map(|d| {
+            let detail = cs::deal_detail::build_deal_detail(
+                &l.sheets,
+                l.summary.as_deref(),
+                Some(&d.id),
+                None,
+                l.today,
+            );
+            let events = detail["events"].as_array().cloned().unwrap_or_default();
+            let changes = l
+                .listing
+                .as_ref()
+                .map(|m| m.get(&d.id).unwrap_or(&empty).as_slice());
+            card(
+                d,
+                near.get(&d.id).cloned().unwrap_or_default(),
+                &events,
+                changes,
+                &internal,
+                l.today,
+            )
+        })
+        .collect();
+    cards.sort_by(|a, b| {
+        let first = |c: &DealCard| c.upcoming.first().map(|u| (u.date.clone(), u.time.clone()));
+        first(a).cmp(&first(b)).then(a.deal_id.cmp(&b.deal_id))
+    });
+    answer.cards = cards;
+    answer
+}
+
+pub(crate) async fn run(
+    service: &JobReadService,
+    query: &ReminderQuery,
+    email: &str,
+) -> Result<ReminderAnswer, ToolError> {
+    let today = today();
+    let days = query.days.unwrap_or(DEFAULT_DAYS).clamp(1, MAX_DAYS);
+    let view = owner_todo::view(service).await;
+    let Some(snapshot) = view.snapshot.filter(|s| s.complete) else {
+        return Err(ToolError::Preparing);
+    };
+    let owners = owner_todo::owners(service).await?;
+    // 担当の候補: 稼働中の取引のコンサル担当。
+    let assigned: BTreeSet<&str> = snapshot
+        .deals
+        .values()
+        .filter(|d| active(d))
+        .filter_map(|d| d.assignment.consultant.as_deref())
+        .collect();
+    let choices: Vec<AskChoice> = owners
+        .iter()
+        .filter(|o| assigned.contains(o.id.as_str()))
+        .map(|o| AskChoice {
+            id: o.id.clone(),
+            label: o.name.clone(),
+            note: String::new(),
+        })
+        .collect();
+    let owner = match owner_choice(query, &owners, email) {
+        Ok(o) => o,
+        Err(msg) => {
+            return Ok(ReminderAnswer {
+                status: ReminderStatus::Cannot,
+                today: today.to_string(),
+                days,
+                owners: choices,
+                notes: vec![msg],
+                ..Default::default()
+            })
+        }
+    };
+    let name_of = |id: &str| {
+        owners
+            .iter()
+            .find(|o| o.id == id)
+            .map(|o| o.name.clone())
+            .unwrap_or_else(|| "（担当なし）".into())
+    };
+    let deals: Vec<DealIn> = snapshot
+        .deals
+        .iter()
+        .filter(|(_, d)| active(d))
+        .filter(|(_, d)| {
+            owner
+                .as_ref()
+                .is_none_or(|o| d.assignment.consultant.as_deref() == Some(o.id.as_str()))
+        })
+        .map(|(id, d)| {
+            let consultant = d.assignment.consultant.clone().unwrap_or_default();
+            let name = d.record.value("dealname").unwrap_or("").to_string();
+            DealIn {
+                id: id.clone(),
+                company: snapshot
+                    .companies
+                    .get(id)
+                    .and_then(|c| c.1.clone())
+                    .unwrap_or_else(|| name.clone()),
+                name,
+                owner_name: name_of(&consultant),
+                owner_id: consultant,
+                action_date: d
+                    .assignment
+                    .actionyotei
+                    .as_deref()
+                    .and_then(owner_todo::date),
+            }
+        })
+        .collect();
+    let all_deals: Vec<LDeal> = snapshot
+        .deals
+        .iter()
+        .filter(|(_, d)| listings::is_delivery(d.record.value("pipeline")))
+        .map(|(id, d)| {
+            let v = |k| d.record.value(k).unwrap_or("").to_string();
+            LDeal::new(
+                id.clone(),
+                v("dealname"),
+                v("contract_start_date"),
+                v("contract_expiration_date"),
+                d.assignment.consultant.clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+
+    // ---- シート（コンサルKPI と同じもの） ----
+    let cq = crate::handlers::call_quality::routes::cq_state()
+        .map_err(|_| ToolError::Cannot("コンサルKPI のシートが設定されていません".into()))?;
+    cs::note_view(Some(cs::VIEW_WAIT)).await;
+    let sheets = cs::load(&cq.client, &cq.store)
+        .await
+        .map_err(|_| ToolError::Cannot("コンサルKPI のシートを読めませんでした".into()))?;
+    let summary = cs::load_call_summary(&cq.client, &cq.store, false).await;
+
+    // ---- Zoom の予定（見ている取引の担当の分だけ） ----
+    let mut hosts: Vec<(String, String, String)> = deals
+        .iter()
+        .filter_map(|d| owners.iter().find(|o| o.id == d.owner_id))
+        .filter(|o| !o.email().is_empty())
+        .map(|o| (o.email().to_string(), o.name.clone(), o.id.clone()))
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    let zoom = zoom_plans(&hosts).await.ok();
+
+    // ---- 求人の変更（直近 7 日の集計。読み直しは始めない） ----
+    let listing = super::super::recent_changes::changes_by_deal(service)
+        .await
+        .map(|(_, by)| {
+            by.into_iter()
+                .map(|(deal, v)| {
+                    let rows = v
+                        .into_iter()
+                        .map(|c| {
+                            let title = c.title.unwrap_or_else(|| format!("番号 {}", c.listing_id));
+                            (jst(c.at).0, title, c.fields)
+                        })
+                        .collect();
+                    (deal, rows)
+                })
+                .collect()
+        });
+    let mut notes = Vec::new();
+    if view.refreshing {
+        notes.push("取引の一覧を読み直しています。少し古いことがあります".into());
+    }
+    let loaded = Loaded {
+        today,
+        days,
+        owner_label: owner.as_ref().map_or("全員".into(), |o| o.name.clone()),
+        owner: owner.as_ref().map_or("all".into(), |o| o.id.clone()),
+        // 社員の名前は、コンサル担当（稼働中の取引の担当）だけ。営業・BPO まで入れると、顧客の人と同じ姓が増える。
+        staff: owners
+            .iter()
+            .filter(|o| assigned.contains(o.id.as_str()))
+            .map(|o| o.name.clone())
+            .collect(),
+        deals,
+        all_deals,
+        sheets,
+        summary,
+        zoom,
+        listing,
+        notes,
+    };
+    let mut answer = tokio::task::spawn_blocking(move || assemble(loaded))
+        .await
+        .map_err(|_| ToolError::Cannot("取引の記録を組み立てられませんでした".into()))?;
+    answer.owners = choices;
+    Ok(answer)
+}
+
+/// 夜の更新と同じ結び付けの道具。取引は納品管理の全取引、案内メールの会議番号は `CS_メール履歴`、
+/// 過去の同じ会議番号は `CS_MTG実施日_Zoom由来`（契約期間の中の開催）。
+pub(crate) fn resolver_from(deals: Vec<LDeal>, sheets: &cs::Sheets) -> Resolver {
+    let mh = &sheets.mail_history;
+    let mut mail: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for r in &mh.rows {
+        let mid = crate::consulting_sync::mtg::link::meeting_id(mh.get(r, "zoom_meeting_id"));
+        let did = mh.get(r, "deal_id").trim();
+        if !mid.is_empty() && !did.is_empty() {
+            mail.entry(mid).or_default().insert(did.to_string());
+        }
+    }
+    let mut resolver = Resolver::new(deals, mail);
+    let z = &sheets.zoom_mtg;
+    for r in &z.rows {
+        let did = z.get(r, "deal_id").trim();
+        let mid = z.get(r, "zoom_meeting_id").trim();
+        if did.is_empty() || mid.is_empty() || !cs::zoom_in_contract(z, r) {
+            continue;
+        }
+        resolver.push_history(mid, "", z.get(r, "start_jst"), z.get(r, "uuid"), did);
+    }
+    resolver
+}
+
+#[cfg(test)]
+#[path = "mtg_reminder_tests.rs"]
+mod tests;
