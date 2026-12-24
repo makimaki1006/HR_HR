@@ -239,38 +239,17 @@ impl JobReadService {
             permit_changed: false,
             airwork_direct: true,
             direct: None,
+            hints: None,
         })
     }
 
-    /// 同じ顧客の AirWork の求人が使っているアカウント。1 つに決まるときだけ入れる。
-    async fn transfer_account(&self, id: &str) -> Account {
-        let blank = |note: &str| Account {
-            login_note: note.into(),
-            ..Account::default()
-        };
-        let customer = match self.transfer_customer(id).await {
-            Ok(Some(customer)) => customer,
-            Ok(None) => {
-                return blank("元の求人の会社が 1 社に決まらないため、アカウントを決められません。")
-            }
-            Err(error) => {
-                tracing::warn!(code = error.1, "転載案: AirWork のアカウントを読めない");
-                return blank("HubSpot から読めませんでした。確かめて入れてください。");
-            }
-        };
-        match customer.airwork.as_slice() {
-            [] => blank("この顧客の AirWork の求人に、アカウントの記録がありません。"),
-            [one] => Account {
-                login_id: one.login_id.clone(),
-                login_note: "同じ顧客の AirWork の求人に記録されているアカウントです。".into(),
-                ..Account::default()
-            },
-            _ => blank("この顧客の AirWork のアカウントが 2 つ以上あります。どれに載せるか決めてください。"),
-        }
-    }
     /// 元の求人 → 取引 → 会社とたどり、その会社の AirWork のアカウントと求人番号を読む。
     /// 会社が 1 社に決まらないときは None（推測しない）。
     async fn transfer_customer(&self, id: &str) -> Result<Option<Customer>, ReadError> {
+        Ok(self.transfer_scope(id).await?.map(|scope| scope.customer))
+    }
+    /// [`Self::transfer_customer`] と、その会社のほかの求人（前の案と、いまの AirWork の求人を引くため）。
+    async fn transfer_scope(&self, id: &str) -> Result<Option<Scope>, ReadError> {
         const LOGIN: &str = "airwork_account_login_id";
         let flat = |map: BTreeMap<String, Vec<String>>| {
             map.into_values().flatten().collect::<BTreeSet<_>>()
@@ -291,13 +270,20 @@ impl JobReadService {
             return Err(super::fail("transfer_scope_too_large"));
         }
         let mut accounts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for row in self.batch("0-420", &ids, &["id_airwork", LOGIN]).await? {
+        let mut live: Vec<(String, String)> = Vec::new();
+        for row in self
+            .batch("0-420", &ids, &["id_airwork", LOGIN, "kyuujin_status"])
+            .await?
+        {
             let text = |key| row.value(key).map(str::trim).filter(|v| !v.is_empty());
             if let (Some(login), Some(job)) = (text(LOGIN), text("id_airwork")) {
                 accounts.entry(login.into()).or_default().insert(job.into());
+                if text("kyuujin_status") == Some("公開中") {
+                    live.push((row.id.clone(), login.into()));
+                }
             }
         }
-        Ok(Some(Customer {
+        let customer = Customer {
             company_id,
             airwork: accounts
                 .into_iter()
@@ -306,7 +292,132 @@ impl JobReadService {
                     job_ids: jobs.into_iter().collect(),
                 })
                 .collect(),
+        };
+        Ok(Some(Scope {
+            customer,
+            listing_ids: ids,
+            live,
         }))
+    }
+    /// 転載先のアカウントの、いま掲載中の AirWork の求人の本文（新しい順に [`POSTED_MAX`] 件まで）。
+    async fn posted_bodies(&self, scope: &Scope, login: &str) -> Result<Vec<String>, ReadError> {
+        const BODY: &str = "aw_kyuujinhyou_honbun";
+        let mut ids: Vec<String> = scope
+            .live
+            .iter()
+            .filter(|(_, l)| l == login)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort_by_key(|id| std::cmp::Reverse(id.parse::<u64>().unwrap_or(0)));
+        ids.truncate(POSTED_MAX);
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = self.batch("0-420", &ids, &[BODY]).await?;
+        Ok(rows
+            .iter()
+            .filter_map(|r| r.value(BODY))
+            .map(str::to_owned)
+            .collect())
+    }
+}
+
+/// 元の求人の会社と、その会社の求人。
+struct Scope {
+    customer: Customer,
+    /// その会社の取引に付いた求人（元の求人を含む）。
+    listing_ids: Vec<String>,
+    /// 掲載中の AirWork の求人の（求人票の ID, アカウント）。
+    live: Vec<(String, String)>,
+}
+/// 決めごとを読む、掲載中の AirWork の求人の数。
+const POSTED_MAX: usize = 30;
+/// 引き継ぎに使う前の案の数。
+const PRIORS_MAX: usize = 20;
+
+/// 同じ顧客の AirWork の求人が使っているアカウント。1 つに決まるときだけ入れる。
+fn account_of(scope: &Result<Option<Scope>, ReadError>) -> Account {
+    let blank = |note: &str| Account {
+        login_note: note.into(),
+        ..Account::default()
+    };
+    let customer = match scope {
+        Ok(Some(scope)) => &scope.customer,
+        Ok(None) => {
+            return blank("元の求人の会社が 1 社に決まらないため、アカウントを決められません。")
+        }
+        Err(_) => return blank("HubSpot から読めませんでした。確かめて入れてください。"),
+    };
+    match customer.airwork.as_slice() {
+        [] => blank("この顧客の AirWork の求人に、アカウントの記録がありません。"),
+        [one] => Account {
+            login_id: one.login_id.clone(),
+            login_note: "同じ顧客の AirWork の求人に記録されているアカウントです。".into(),
+            ..Account::default()
+        },
+        _ => blank(
+            "この顧客の AirWork のアカウントが 2 つ以上あります。どれに載せるか決めてください。",
+        ),
+    }
+}
+/// 「12月24日」（日本時間）。
+fn day(at: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(at).map_or_else(
+        |_| "日付不明".into(),
+        |at| {
+            (at.with_timezone(&Utc) + chrono::Duration::hours(9))
+                .format("%-m月%-d日")
+                .to_string()
+        },
+    )
+}
+/// 前の案の（決めた人, 日付, 確認済みか）。
+fn decided(saved: &Saved) -> (String, String, bool) {
+    match &saved.confirmation {
+        Some((c, _)) => (c.by.clone(), day(&c.at), true),
+        None => (saved.updated_by.clone(), day(&saved.updated_at), false),
+    }
+}
+/// 同じ顧客の、同じ媒体の前の案。新しい順。作り直すときは、いまの案も入る。
+async fn priors(
+    state: &AppState,
+    medium: &str,
+    listing_ids: &[String],
+) -> Result<Vec<Saved>, ReadError> {
+    run(
+        state,
+        format!(
+            "SELECT {COLUMNS} FROM job_copy_transfer_drafts WHERE medium=?1 \
+             AND source_listing_id IN (SELECT value FROM json_each(?2)) \
+             ORDER BY updated_at DESC LIMIT {PRIORS_MAX}"
+        ),
+        vec![medium.into(), json!(listing_ids).to_string()],
+    )
+    .await
+}
+/// クライアントコードを、同じログイン ID の前の案から引き継ぐ。確認済みの案を先に見る。
+fn carry_client_code(account: &mut Account, priors: &[Saved]) {
+    if account.login_id.is_empty() {
+        return;
+    }
+    let same =
+        |s: &&Saved| s.account.login_id == account.login_id && !s.account.client_code.is_empty();
+    let found = priors
+        .iter()
+        .filter(same)
+        .find(|s| s.confirmation.is_some())
+        .or_else(|| priors.iter().find(same));
+    if let Some(prior) = found {
+        let (by, on, confirmed) = decided(prior);
+        let did = if confirmed {
+            "確認"
+        } else {
+            "入力、まだ確認前"
+        };
+        account.client_code = prior.account.client_code.clone();
+        account.login_note.push_str(&format!(
+            "クライアントコードは前の案の値です（{by}さんが{on}に{did}）。"
+        ));
     }
 }
 
@@ -464,13 +575,48 @@ async fn create(
         StatusCode::SERVICE_UNAVAILABLE,
         "hubspot_not_configured",
     ))?;
-    let source = service.transfer_source(&id).await?;
-    let values = core::initial_values(&medium, &source).ok_or_else(unavailable)?;
-    let account = if core::needs_account(&medium) {
-        service.transfer_account(&id).await
+    let mut source = service.transfer_source(&id).await?;
+    // 会社をたどれなくても案は作る。候補が減り、アカウントは人が入れる。
+    let scope = service.transfer_scope(&id).await;
+    if let Err(error) = &scope {
+        tracing::warn!(code = error.1, "転載案: 元の求人の会社を読めない");
+    }
+    let mut account = if core::needs_account(&medium) {
+        account_of(&scope)
     } else {
         Account::default()
     };
+    let scope = scope.ok().flatten();
+    // 会社が決まらないときは、この求人の前の案（作り直すとき）だけを使う。
+    let own = [id.clone()];
+    let ids = scope.as_ref().map_or(&own[..], |s| &s.listing_ids[..]);
+    let saved = priors(&state, &medium, ids).await?;
+    carry_client_code(&mut account, &saved);
+    let bodies = match &scope {
+        Some(scope) if !account.login_id.is_empty() => service
+            .posted_bodies(scope, &account.login_id)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(code = error.1, "転載案: 顧客の AirWork の求人を読めない");
+                Vec::new()
+            }),
+        _ => Vec::new(),
+    };
+    let before: Vec<_> = saved
+        .into_iter()
+        .map(|saved| {
+            let (by, on, confirmed) = decided(&saved);
+            core::candidate::Prior {
+                source: saved.source,
+                values: saved.values,
+                by,
+                on,
+                confirmed,
+            }
+        })
+        .collect();
+    source.hints = Some(core::candidate::collect(&medium, &source, &bodies, &before));
+    let values = core::initial_values(&medium, &source).ok_or_else(unavailable)?;
     let encode = |v: Value| v.to_string();
     let now = now();
     let mut params = vec![

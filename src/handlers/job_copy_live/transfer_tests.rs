@@ -792,3 +792,44 @@ async fn every_medium_needs_a_confirmation_and_an_unchanged_source() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_person_decided_comes_back_when_a_draft_is_made_again() {
+    let c = airwork_setup(&["login-sample"]).await;
+    let saved = save_with(&c, &make(&c).await, "C-SAMPLE", "倉庫の仕分け").await;
+    let confirmed = confirm_at(&c, &saved).await.unwrap();
+    let (s, a) = (State(c.0.clone()), Extension(c.1.clone()));
+    let again = CreateBody {
+        replaces: Some(confirmed["updated_at"].as_str().unwrap().to_owned()),
+    };
+    let again = create(s, a, member(USER).await, at(), fetch(), Json(again)).await;
+    let again = body(again).await.unwrap();
+    // クライアントコードと、選んだ値は、誰が・いつ確認したかと一緒に入る。
+    assert_eq!(again["account"]["client_code"], "C-SAMPLE");
+    let note = again["account"]["login_note"].as_str().unwrap();
+    assert!(note.contains("checker@example.testさんが"), "{note}");
+    let field = |key: &str| {
+        let fields = again["fields"].as_array().unwrap();
+        fields.iter().find(|f| f["key"] == key).unwrap().clone()
+    };
+    for (key, value) in [
+        ("commuting_allowance_type", "01"),
+        ("contact_email", "apply@example.test"),
+        ("smoking_section_type", "01"),
+    ] {
+        let field = field(key);
+        assert_eq!(field["value"], value, "{key}");
+        assert_eq!(field["basis"]["weak"], false, "{key}");
+        let origin = field["basis"]["origin"].as_str().unwrap();
+        assert!(origin.contains("確認"), "{key} {origin}");
+    }
+    // 直した文章は引き継がない。確認もやり直す。
+    assert_eq!(field("title")["value"], "仕分け");
+    assert_eq!(again["confirmation"], Value::Null);
+    // 出どころが何であっても、候補には必ず要確認が付く。
+    for field in again["fields"].as_array().unwrap() {
+        if !field["basis"].is_null() {
+            assert_ne!(field["checks"], json!([]), "{}", field["key"]);
+        }
+    }
+}

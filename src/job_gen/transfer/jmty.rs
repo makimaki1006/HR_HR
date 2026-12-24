@@ -1,8 +1,8 @@
 //! ジモティー。一括登録の公式の案内は見つかっていないので、投稿画面に貼る形で出す。
 //! 項目は第三者の記事、使えない書き方は公式のガイド（https://jmty.jp/about/guide）による。
 use super::{
-    join, xlsx, Field, File, Kind::*, Made, Medium, Must, Need, Placement, Row, Source, Where,
-    CELL_MAX,
+    candidate, join, xlsx, Field, File, Kind::*, Made, Medium, Must, Need, Placement, Row, Source,
+    Where, CELL_MAX,
 };
 use std::sync::LazyLock;
 
@@ -20,6 +20,13 @@ pub(super) static MEDIUM: Medium = Medium {
     rules,
     cross: |_| Vec::new(),
     writes,
+    guess: |_, _| None,
+    // 番号・連絡先・会社名は、同じ顧客なら前の案から引き継ぐ。
+    same: |key| match key {
+        "company" => candidate::Same::Columns(&[]),
+        _ => candidate::Same::Never,
+    },
+    follow: |_, _| Vec::new(),
     placement: Some(Placement {
         fields: &[],
         text: "conditions",

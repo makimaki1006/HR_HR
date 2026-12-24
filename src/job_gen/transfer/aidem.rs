@@ -1,7 +1,8 @@
 //! アイデム（jobギア求人管理）。列は「媒体別求人CSVダウンロード」の 148 列（2026-11-20 の書き出し）。
 //! アップロードが同じ形かは公開資料で確かめられていない。コード表も公開されていないので空欄にする。
 use super::{
-    join, number, Field, File, Kind::*, Made, Medium, Must, Need, Placement, Row, Source, Where,
+    candidate, join, number, Field, File, Kind::*, Made, Medium, Must, Need, Placement, Row,
+    Source, Where,
 };
 use unicode_normalization::UnicodeNormalization;
 
@@ -25,6 +26,17 @@ pub(super) static MEDIUM: Medium = Medium {
     rules,
     cross: |_| Vec::new(),
     writes,
+    guess: |_, _| None,
+    // 番号・連絡先・会社名は、同じ顧客なら前の案から引き継ぐ。
+    same: |key| match key {
+        "雇用形態コード" | "応募種別" | "VAL12" | "VAL19" | "掲載社名" => {
+            candidate::Same::Columns(&["雇用形態"])
+        }
+        "職種コード" => candidate::Same::Columns(&["案件名"]),
+        "勤務地コード" => candidate::Same::Columns(&[candidate::ADDRESS]),
+        _ => candidate::Same::Never,
+    },
+    follow: |_, _| Vec::new(),
     placement: Some(Placement {
         fields: &[],
         text: "VAL20",
