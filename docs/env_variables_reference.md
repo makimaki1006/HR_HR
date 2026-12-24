@@ -421,7 +421,7 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | `CONSULTING_MAIL_BODY_LIMIT` | `200000` | 1 晩に本文を読むメールの上限 (Python と同じ) |
 | `CONSULTING_SYNC_ENABLED` | 未設定 (動かさない) | `1` のときだけ夜の更新の定時の周回を始める (火〜土 2:00)。始め方は [`docs/consulting_nightly_in_app.md`](consulting_nightly_in_app.md) |
 | `CONSULTING_SYNC_MODE` | 未設定 (作って数えるだけ) | `live` のときだけ専用のシート (`CONSULTING_SPREADSHEET_ID`) に書く。`CONSULTING_SPREADSHEET_ID` が無い・`SPREADSHEET_ID` と同じ・`CONSULTING_WRITE_SPREADSHEET_ID` と違うときは始めない |
-| `CONSULTING_SYNC_MEM_STOP_MB` | `1700` | 夜の更新の読み取りと組み立ての間に、匿名メモリ (cgroup の `memory.stat` の anon。読めなければプロセスの `RssAnon`) がこの MB を超えたら、夜の更新だけを止める (書かない・前の表のまま)。Linux 以外では測らない |
+| `CONSULTING_SYNC_MEM_STOP_MB` | `1900` | 夜の更新の読み取りと組み立ての間に、匿名メモリ (cgroup の `memory.stat` の anon。読めなければプロセスの `RssAnon`) がこの MB を超えたら、夜の更新だけを止める (書かない・前の表のまま)。待たずに一気に増える所 (メールの段の始めと終わり) の手前では、今の量に増える見込みを足して確かめる。Linux 以外では測らない |
 
 ### 架電の練習 (`/app/call-practice`、管理者だけ、第 1 段。設計書 `docs/architecture/call-practice-design.md`)
 

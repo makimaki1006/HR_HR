@@ -497,6 +497,7 @@ pub async fn build(
             }
             other => NightlyError::Stopped(format!("前回の表を読めません: {other}")),
         })?;
+    super::mark("read.tables");
     let mut previous = Previous::default();
     let mut digests: BTreeMap<String, (String, Vec<bool>)> = BTreeMap::new();
     for (name, r) in reads {
@@ -532,12 +533,14 @@ pub async fn build(
     previous.artifacts = Some(std::sync::Arc::new(prev_arts));
     // 前回の表の CS_日次状態 はもう要らない (40MB 近い)
     previous.tables.remove(calls::STATE_TABLE);
+    super::mark("read.state");
     drop(_mem);
 
     let mem = crate::mem_watch::task("consulting_sync.c1");
     tracing::info!("consulting sync: C1 (取引) を始めます");
     let mut c1 = stage("C1", || super::build_c1(hubspot, today, Some(&previous))).await?;
     drop(mem);
+    super::mark("c1.end");
     let deals = c1
         .tables
         .iter()
@@ -551,6 +554,7 @@ pub async fn build(
     })
     .await?;
     drop(mem);
+    super::mark("c2.end");
     let mem = crate::mem_watch::task("consulting_sync.c4");
     tracing::info!("consulting sync: C3・C4 (メール・MTG) を始めます");
     let mut c4 = stage("C4", || {
@@ -699,6 +703,8 @@ pub async fn run_once(
     let api = GoogleSheets::new(sa, cfg.spreadsheet_id.clone());
     let started = Utc::now();
     let limit = mem_stop_bytes(std::env::var(MEM_STOP_ENV).ok().as_deref());
+    // 待たずに一気に増える所の手前でも、同じ上限で確かめる (`super::near_limit`)
+    let _armed = super::ArmedLimit::new(limit);
     let built = tokio::select! {
         r = tokio::time::timeout(BUILD_LIMIT, build(cfg, &api, hubspot, zoom, started)) => r
             .map_err(|_| {
@@ -766,8 +772,9 @@ pub async fn run_once(
 
 /// 夜の更新を止めるメモリの上限 (MB)。アプリごと落ちる前に、夜の更新だけを止める
 const MEM_STOP_ENV: &str = "CONSULTING_SYNC_MEM_STOP_MB";
-/// 既定は 1,700MB (機械 2GB のうち、アプリがふだん使う 0.4〜0.9GB と夜の更新の目安 0.8GB の和)
-const MEM_STOP_DEFAULT_MB: u64 = 1700;
+/// 既定は 1,900MB。機械の上限 2,048MB から、見張りが測れない一気の増え (待たずに続く計算) の分は
+/// `near_limit` が手前で見るので、残りの余白 (約 150MB) を引いた値
+const MEM_STOP_DEFAULT_MB: u64 = 1900;
 const MEM_CHECK_EVERY: Duration = Duration::from_secs(2);
 const MB: u64 = 1024 * 1024;
 
@@ -977,9 +984,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn メモリが上限を超えたら組み立てを待たずに返る() {
-        assert_eq!(mem_stop_bytes(None), 1700 * MB);
+        assert_eq!(mem_stop_bytes(None), 1900 * MB);
         assert_eq!(mem_stop_bytes(Some(" 900 ")), 900 * MB);
-        assert_eq!(mem_stop_bytes(Some("0")), 1700 * MB);
+        assert_eq!(mem_stop_bytes(Some("0")), 1900 * MB);
         let used = std::sync::atomic::AtomicU64::new(100 * MB);
         let measure = || Some((used.load(Ordering::SeqCst), "test"));
         let slow = async {

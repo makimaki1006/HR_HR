@@ -670,6 +670,15 @@ fn sample() -> Option<Sample> {
     })
 }
 
+/// 今すぐ glibc が手元に持っている空きを OS に返す (Linux の glibc のときだけ。`MEM_TRIM_AFTER_TASKS=0` で止まる)。
+/// arena のロックを順に取るので、ほかの要求を受ける非同期の実行スレッドでは呼ばない (専用のスレッドから呼ぶ)
+pub fn trim_now() {
+    if trim_supported() && *TRIM_ENABLED {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        glibc::trim();
+    }
+}
+
 /// 今使っている匿名メモリ (バイト) と測った所。cgroup が読めればコンテナ全体 (`memory.stat` の anon)、
 /// 読めなければこのプロセスの `RssAnon`。ファイルの読み込みのように手放せる分は入れない。Linux 以外では None
 pub fn anon_in_use() -> Option<(u64, &'static str)> {

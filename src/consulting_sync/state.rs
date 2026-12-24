@@ -361,6 +361,102 @@ impl ArtGet for Arts {
     }
 }
 
+/// 1 行ずつの文字を手元の一時ファイルに書き、鍵ごとに位置だけを持つ (鍵の順に並ぶ)。
+/// 一時ファイルを作れない・書けない・読めないときは、その行をメモリに持つ。手放すとファイルは消える
+#[derive(Debug, Default)]
+pub struct LineStore {
+    file: Option<std::sync::Mutex<(tempfile::TempDir, std::fs::File, u64)>>,
+    at: BTreeMap<String, LineAt>,
+    broken: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Debug)]
+enum LineAt {
+    File(u64, u32),
+    Mem(Box<str>),
+}
+
+impl LineStore {
+    pub fn new() -> Self {
+        let file = Arts::new().ok().and_then(|a| {
+            let f = std::fs::OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(a.dir.path().join("lines"))
+                .ok()?;
+            Some(std::sync::Mutex::new((a.dir, f, 0)))
+        });
+        Self {
+            file,
+            at: BTreeMap::new(),
+            broken: Default::default(),
+        }
+    }
+
+    /// 一時ファイルから読めなかった行があったか (あった回は、その行を使った結果を書かない)
+    pub fn broken(&self) -> bool {
+        self.broken.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn insert(&mut self, k: String, line: &str) {
+        use std::io::{Seek, SeekFrom, Write};
+        let put = self.file.as_ref().and_then(|m| {
+            let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+            let (_, f, end) = &mut *g;
+            let len = u32::try_from(line.len()).ok()?;
+            f.seek(SeekFrom::Start(*end)).ok()?;
+            f.write_all(line.as_bytes()).ok()?;
+            let off = *end;
+            *end += u64::from(len);
+            Some(LineAt::File(off, len))
+        });
+        let at = put.unwrap_or_else(|| LineAt::Mem(line.into()));
+        self.at.insert(k, at);
+    }
+
+    pub fn remove(&mut self, k: &str) {
+        self.at.remove(k);
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.at.retain(|k, _| keep(k));
+    }
+
+    pub fn get(&self, k: &str) -> Option<String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let (off, len) = match self.at.get(k)? {
+            LineAt::Mem(s) => return Some(s.to_string()),
+            LineAt::File(off, len) => (*off, *len),
+        };
+        let read = || {
+            let m = self.file.as_ref()?;
+            let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+            let f = &mut g.1;
+            f.seek(SeekFrom::Start(off)).ok()?;
+            let mut buf = vec![0; len as usize];
+            f.read_exact(&mut buf).ok()?;
+            String::from_utf8(buf).ok()
+        };
+        let got = read();
+        if got.is_none() {
+            self.broken
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        got
+    }
+
+    /// 鍵の順に、1 行ずつ改行を付けてつなぐ (読めない行があれば None)
+    pub fn joined(&self) -> Option<String> {
+        let mut out = String::new();
+        for k in self.at.keys() {
+            out.push_str(&self.get(k)?);
+            out.push('\n');
+        }
+        Some(out)
+    }
+}
+
 /// 段が作った次の回へのファイル (パス → 中身)。1MB を超えるものはできた時点で一時フォルダに書き、
 /// メモリに持たない (一時フォルダを作れない・書けないときはメモリに持つ)。手放すと一時フォルダは消える
 #[derive(Debug, Default)]
@@ -706,6 +802,23 @@ pub fn lines<'a>(rows: impl IntoIterator<Item = &'a Value>) -> String {
     rows.into_iter().map(|r| format!("{r}\n")).collect()
 }
 
+/// `lines(records(t).iter())` と同じ文字を、1 行ずつ作って足す (全部の行の JSON を一度に持たない)
+pub fn record_lines(t: &Table) -> String {
+    let mut out = String::new();
+    for r in &t.rows {
+        let v = Value::Object(
+            t.cols
+                .iter()
+                .zip(r.iter())
+                .map(|(c, v)| (c.clone(), Value::String(v.clone())))
+                .collect(),
+        );
+        out.push_str(&v.to_string());
+        out.push('\n');
+    }
+    out
+}
+
 /// 表の行を「列名 → 値」の JSON にする (Python がシートの元にするファイルの形)
 pub fn records(t: &Table) -> Vec<Value> {
     t.rows
@@ -780,6 +893,36 @@ mod tests {
             back.extra.get("budget_day"),
             Some(&Value::from("2026-12-24"))
         );
+    }
+
+    #[test]
+    fn 行ごとに作る表の行の文字は全部を値にしてから作る文字と同じ() {
+        let t = Table {
+            cols: vec!["a".into(), "b".into()],
+            rows: vec![
+                vec!["1".into(), "x\"y".into()],
+                vec!["日本".into(), String::new()],
+            ],
+        };
+        assert_eq!(record_lines(&t), lines(records(&t).iter()));
+    }
+
+    #[test]
+    fn 行の控えは一時ファイルに置いても鍵の順に同じ文字で読める() {
+        let mut s = LineStore::new();
+        s.insert("b".into(), "{\"id\":\"b\"}");
+        s.insert("a".into(), "{\"id\":\"a\",\"t\":\"日本\"}");
+        s.insert("c".into(), "{}");
+        s.insert("b".into(), "{\"id\":\"b2\"}");
+        s.remove("c");
+        s.retain(|k| k != "z");
+        assert_eq!(s.get("b").as_deref(), Some("{\"id\":\"b2\"}"));
+        assert_eq!(s.get("c"), None);
+        assert_eq!(
+            s.joined().as_deref(),
+            Some("{\"id\":\"a\",\"t\":\"日本\"}\n{\"id\":\"b2\"}\n")
+        );
+        assert!(!s.broken());
     }
 
     #[test]

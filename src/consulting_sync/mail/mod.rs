@@ -208,6 +208,26 @@ pub(crate) fn jsonl_each(s: Option<String>, mut f: impl FnMut(Value)) -> Result<
     Ok(())
 }
 
+/// 一気に増える所の手前で、上限を超えそうなら止める (書かない・前の表のまま)
+fn near_limit_or_stop(jump_mb: u64) -> Result<(), C3Error> {
+    match super::near_limit(jump_mb) {
+        Some((used, limit)) => {
+            tracing::error!(
+                used_mb = used >> 20,
+                limit_mb = limit >> 20,
+                jump_mb,
+                "consulting sync: メモリが上限に近いので夜の更新だけを止めます (前の表のまま)"
+            );
+            Err(C3Error::Stopped(format!(
+                "メモリが上限 {} MB に近いので止めました ({} MB に、この先 {jump_mb} MB 増える見込み)",
+                limit >> 20,
+                used >> 20
+            )))
+        }
+        None => Ok(()),
+    }
+}
+
 /// 1 通の読み (`mail_history_signals.jsonl` の 1 行) のうち、組み立てに使う所。
 /// 次の回へは `line` (JSON の値をそのまま書いた文字) を書く。
 /// JSON の値のまま 10 万通余りを持つと 0.3GB を超えるため、使う所だけを取り出して持つ
@@ -219,10 +239,10 @@ pub(crate) struct Sig {
     ts: String,
     times: Vec<(String, i64)>,
     zoom_ids: Vec<String>,
-    // 1 割ほどの通にしか無いので、無い通の分を小さくするため箱に入れる
-    base: Option<Box<Value>>,
-    reply: Option<Box<Value>>,
-    previous: Option<Box<Value>>,
+    // 1 割ほどの通にしか無い。JSON の値のまま持つと重いので文字で持ち、使うときに読む
+    base: Option<Box<str>>,
+    reply: Option<Box<str>>,
+    previous: Option<Box<str>>,
     application: bool,
     resched: bool,
     scheduling: bool,
@@ -230,7 +250,11 @@ pub(crate) struct Sig {
 
 impl Sig {
     fn new(v: &Value) -> Self {
-        let obj = |k: &str| v.get(k).filter(|x| !x.is_null()).cloned().map(Box::new);
+        let obj = |k: &str| {
+            v.get(k)
+                .filter(|x| !x.is_null())
+                .map(|x| x.to_string().into_boxed_str())
+        };
         let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
         Self {
             line: v.to_string().into_boxed_str(),
@@ -653,21 +677,21 @@ fn repoint_row(id: &str, m: &MailObj) -> Value {
 
 /// 取引のメールから読みを選ぶ (Python の `extract_deal`)
 fn extract_deal<'a>(ms: &[&'a Sig], reply: bool, previous: bool) -> Vec<(&'a Sig, Value)> {
-    let key = |m: &'a Sig| {
-        if reply {
-            m.reply.as_deref()
-        } else {
-            m.base.as_deref()
-        }
+    let parse = |t: &Option<Box<str>>| {
+        t.as_deref()
+            .and_then(|t| serde_json::from_str::<Value>(t).ok())
     };
-    let rows: Vec<&Value> = ms.iter().filter_map(|m| key(m)).collect();
+    let keys: Vec<Option<Value>> = ms
+        .iter()
+        .map(|m| parse(if reply { &m.reply } else { &m.base }))
+        .collect();
+    let rows: Vec<&Value> = keys.iter().flatten().collect();
     let plans = strs(resolve_deal(&rows).get("planned_dates"));
     let mut out = Vec::new();
-    for m in ms {
-        let mut r = key(m).cloned();
-        let prev = m.previous.as_deref();
+    for (m, key) in ms.iter().zip(keys.iter()) {
+        let mut r = key.clone();
         if r.is_none() && previous {
-            if let Some(p) = prev {
+            if let Some(p) = parse(&m.previous) {
                 let is_reply = p.get("is_reply").and_then(Value::as_bool).unwrap_or(false);
                 if reply || !is_reply {
                     if let Some(sent) = parse_ts(&m.ts).map(|s| s.date_naive()) {
@@ -678,7 +702,7 @@ fn extract_deal<'a>(ms: &[&'a Sig], reply: bool, previous: bool) -> Vec<(&'a Sig
                             })
                         });
                         if let Some(best) = eligible.max() {
-                            let mut v = p.clone();
+                            let mut v = p;
                             v["date"] = json!(best);
                             r = Some(v);
                         }
@@ -692,9 +716,6 @@ fn extract_deal<'a>(ms: &[&'a Sig], reply: bool, previous: bool) -> Vec<(&'a Sig
     }
     out
 }
-
-/// 取引ごとに選んだ (メール, 読み)
-type Chosen<'a> = Vec<(&'a Sig, Value)>;
 
 /// 実施日の読みと Zoom の事実の突き合わせ (Python の `agreement`)
 fn agreement(
@@ -902,6 +923,8 @@ pub async fn build_c3(
         .insert("追っている取引".into(), valid.len().to_string());
 
     super::mark("c3.signals");
+    // ここから Zoom の段までは待たずに続き、前の控えを読んで 0.3GB 近く増える
+    near_limit_or_stop(300)?;
     // 1 通ごとの読み (前回の並びのまま。読み直したものは置き換え、無かったものは末尾)
     let mut sig_order: Vec<String> = Vec::new();
     let mut signals: HashMap<String, Sig> = HashMap::new();
@@ -913,6 +936,7 @@ pub async fn build_c3(
         }
     })
     .map_err(C3Error::Stopped)?;
+    super::mark("c3.signals.file");
     for (mid, o) in &objects {
         let s = signal(mid, &o.subject, &o.text, &o.ts, &o.direction);
         let sig = Sig::new(&s);
@@ -925,21 +949,20 @@ pub async fn build_c3(
     super::mark("c3.repoint");
     // 番号のメールの件名・本文の頭
     // 1 行の文字のまま持ち、使うときに読む (JSON の値のまま持つと、控えの文字の倍近くになる)
-    let mut repoint: BTreeMap<String, Box<str>> = BTreeMap::new();
+    // 行の文字は手元の一時ファイルに置き、位置だけを持つ (控えは 50MB を超える)
+    let mut repoint = super::state::LineStore::new();
     jsonl_each(arts.get(A_REPOINT), |v| {
-        repoint.insert(sv(&v, "id"), v.to_string().into_boxed_str());
+        repoint.insert(sv(&v, "id"), &v.to_string());
     })
     .map_err(C3Error::Stopped)?;
+    super::mark("c3.repoint.file");
     for (mid, o) in &objects {
         repoint.remove(mid);
         if !signals[mid].zoom_ids.is_empty() {
-            repoint.insert(
-                mid.clone(),
-                repoint_row(mid, o).to_string().into_boxed_str(),
-            );
+            repoint.insert(mid.clone(), &repoint_row(mid, o).to_string());
         }
     }
-    repoint.retain(|m, _| available.contains(m));
+    repoint.retain(|m| available.contains(m));
     super::mark("c3.hits");
     // メールの実施日・予定日の読み (取引ごと)
     let mut hits: Vec<Value> = jsonl(arts.get(A_HITS))
@@ -984,18 +1007,24 @@ pub async fn build_c3(
             .flat_map(|m| [&*signals[m].line, "\n"])
             .collect::<String>(),
     );
+    super::mark("c3.next.signals_out");
+    // 1 通ごとの行の文字は次の夜のファイルに書いたので、もう要らない
+    for sig in signals.values_mut() {
+        sig.line = Box::default();
+    }
     out.artifacts.insert(
         A_REPOINT.into(),
-        repoint
-            .values()
-            .flat_map(|l| [&**l, "\n"])
-            .collect::<String>(),
+        repoint.joined().ok_or_else(|| {
+            C3Error::Stopped("番号のメールの控えを一時ファイルから読めません".into())
+        })?,
     );
+    super::mark("c3.next.repoint_out");
     out.artifacts
         .insert(A_HITS.into(), super::state::lines(hits_next.iter()));
     drop(hits_next);
     out.artifacts
         .insert(A_BACKLOG.into(), json!(backlog_next).to_string());
+    super::mark("c3.next.hits_out");
     let mut grouped: HashMap<String, Vec<&Value>> = HashMap::new();
     for h in &hits {
         grouped.entry(sv(h, "deal_id")).or_default().push(h);
@@ -1089,7 +1118,10 @@ pub async fn build_c3(
         }
     }
     index.retain(|_, v| !v.is_empty());
-    let mut r = Resolver::new(deals.clone(), index.clone());
+    super::mark("c3.history.index");
+    // 会議番号の索引は Resolver に移し、以後は r.mail を読む (写しを持たない)
+    let mut r = Resolver::new(deals.clone(), index);
+    super::mark("c3.history.resolver");
     let dir = Directory::new(&owners, contacts, internal_domains);
     let pmi_set: HashSet<String> = pmis.keys().cloned().collect();
     r.shared = shared_numbers(&r, &pmi_set);
@@ -1113,6 +1145,7 @@ pub async fn build_c3(
             hot.extend(m.zoom_ids.iter().cloned());
         }
     }
+    super::mark("c3.history.before_cache");
     let mut cache = ZoomCache::load(
         zoom,
         arts.get(A_ZOOM_CACHE).as_deref(),
@@ -1121,9 +1154,10 @@ pub async fn build_c3(
         today,
     )
     .map_err(C3Error::Stopped)?;
+    super::mark("c3.history.cache_loaded");
     cache.hot = hot;
     let cached_before = cache.data.borrow().len();
-    let mut mids: Vec<String> = index.keys().cloned().collect();
+    let mut mids: Vec<String> = r.mail.keys().cloned().collect();
     mids.sort();
     let r_ref = &r;
     let cache_ref = &cache;
@@ -1283,7 +1317,7 @@ pub async fn build_c3(
             .flatten()
             .filter_map(|i| repoint.get(i))
             .map(|line| {
-                let x: Value = serde_json::from_str(line).unwrap_or(Value::Null);
+                let x: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
                 RepointMail {
                     subject: sv(&x, "subject"),
                     text: sv(&x, "text"),
@@ -1304,8 +1338,29 @@ pub async fn build_c3(
     )
     .await
     .map_err(C3Error::Zoom)?;
+    if repoint.broken() {
+        return Err(C3Error::Stopped(
+            "番号のメールの控えを一時ファイルから読めません".into(),
+        ));
+    }
+    drop(repoint);
+    // Zoom はこのあと呼ばないので、控えはここで次の夜のファイルに書いて手放す
+    out.stats.insert(
+        "Zoom の控え (前→後)".into(),
+        format!("{cached_before}→{}", cache.data.borrow().len()),
+    );
+    out.stats.insert(
+        "Zoom の呼び出し (種類別)".into(),
+        format!("{:?}", cache.calls.borrow()),
+    );
+    let cache_requests = *cache.requests.borrow();
+    out.artifacts
+        .insert(A_ZOOM_CACHE.into(), cache.to_json_string());
+    drop(cache);
 
     super::mark("c3.choose");
+    // ここから終わりまでは待たずに続き、3 つの表と次の夜のファイルを作って 0.15GB 近く増える
+    near_limit_or_stop(150)?;
     // 実施日の読みの選び方 (Zoom の事実と ±1 日で合う割合が下がらないもの)
     let mut truth: HashMap<String, BTreeSet<String>> = HashMap::new();
     for f in facts
@@ -1350,13 +1405,17 @@ pub async fn build_c3(
         ("previous", false, true),
         ("both", true, true),
     ];
-    let mut extracted: HashMap<&str, HashMap<String, Chosen>> = HashMap::new();
-    let mut rates: HashMap<&str, (usize, usize, Option<f64>)> = HashMap::new();
-    for (name, reply, previous) in variants {
-        let hits: HashMap<String, Vec<(&Sig, Value)>> = groups
+    // 読み方ごとの読みは合う割合を数えたら手放し、選んだ読み方だけを作り直す
+    // (4 通りを全部持つと、メールの数に比例して 0.1GB を超える)
+    let extract_all = |reply: bool, previous: bool| -> HashMap<String, Vec<(&Sig, Value)>> {
+        groups
             .iter()
             .map(|(d, ms)| (d.clone(), extract_deal(ms, reply, previous)))
-            .collect();
+            .collect()
+    };
+    let mut rates: HashMap<&str, (usize, usize, Option<f64>)> = HashMap::new();
+    for (name, reply, previous) in variants {
+        let hits = extract_all(reply, previous);
         let rows: Vec<(String, String)> = hits
             .iter()
             .flat_map(|(d, rs)| {
@@ -1366,7 +1425,6 @@ pub async fn build_c3(
             })
             .collect();
         rates.insert(name, agreement(&rows, &truth, r_ref));
-        extracted.insert(name, hits);
     }
     let base = rates["before"].2;
     let mut accepted: Vec<&str> = ["reply", "previous", "both"]
@@ -1385,7 +1443,13 @@ pub async fn build_c3(
         }
     }
     out.stats.insert("選んだ読み方".into(), selected.into());
-    let hits = &extracted[selected];
+    let (_, sel_reply, sel_previous) = variants
+        .iter()
+        .copied()
+        .find(|(n, _, _)| *n == selected)
+        .expect("読み方");
+    let hits_selected = extract_all(sel_reply, sel_previous);
+    let hits = &hits_selected;
 
     super::mark("c3.tables");
     // 3 つの表
@@ -1533,7 +1597,8 @@ pub async fn build_c3(
                 .collect(),
         );
     }
-    out.stats.insert("会議番号".into(), index.len().to_string());
+    out.stats
+        .insert("会議番号".into(), r.mail.len().to_string());
     out.stats
         .insert("共有の部屋の番号".into(), r.shared.len().to_string());
     out.stats
@@ -1549,14 +1614,6 @@ pub async fn build_c3(
     out.stats
         .insert("前回から残した開催".into(), carried.len().to_string());
     out.stats.insert(
-        "Zoom の控え (前→後)".into(),
-        format!("{cached_before}→{}", cache.data.borrow().len()),
-    );
-    out.stats.insert(
-        "Zoom の呼び出し (種類別)".into(),
-        format!("{:?}", cache.calls.borrow()),
-    );
-    out.stats.insert(
         "HubSpot (差分の読み取りまで)".into(),
         hs_after_delta.to_string(),
     );
@@ -1569,6 +1626,12 @@ pub async fn build_c3(
         .insert(TAB_HISTORY.into(), with_cols(history, &HISTORY_COLS));
     out.tables
         .insert(TAB_ZOOM.into(), with_cols(zoom_rows, &ZOOM_COLS));
+    // 1 通ごとの読みは 3 つの表を作り終えたら要らない (10 万通余りで 0.1GB 近い)
+    drop(hits_selected);
+    drop(groups);
+    drop(by_id);
+    drop(mails);
+    drop(signals);
     super::mark("c3.links");
     // 案内メールの会議番号で取引が分かる録画 (Python の `history.run` の最後。台帳は C4 が渡す)
     {
@@ -1583,7 +1646,7 @@ pub async fn build_c3(
         }
         for row in ledger {
             let mid = sv(row, "meeting_id");
-            if !index.contains_key(&mid) {
+            if !r.mail.contains_key(&mid) {
                 continue;
             }
             let uuid = sv(row, "uuid");
@@ -1623,13 +1686,12 @@ pub async fn build_c3(
             A_GRAPH.into(),
             serde_json::to_string(&out.graph).expect("JSON"),
         );
-        a.insert(A_ZOOM_CACHE.into(), cache.to_json_string());
         if let Some(d) = arts.get(A_ZOOM_CACHE_DATE) {
             a.insert(A_ZOOM_CACHE_DATE.into(), d);
         }
         a.insert(
             A_MAIL_HISTORY.into(),
-            super::state::lines(super::state::records(&out.tables[TAB_HISTORY]).iter()),
+            super::state::record_lines(&out.tables[TAB_HISTORY]),
         );
         a.insert(
             A_ZOOM_HELD.into(),
@@ -1653,7 +1715,7 @@ pub async fn build_c3(
     }
     out.ready_to_write = out.write_blockers.is_empty();
     out.hubspot_requests = hs.requests.get();
-    out.zoom_requests = *cache.requests.borrow() + pmi_requests;
+    out.zoom_requests = cache_requests + pmi_requests;
     out.took_secs = started.elapsed().as_secs();
     super::mark("c3.end");
     Ok(out)

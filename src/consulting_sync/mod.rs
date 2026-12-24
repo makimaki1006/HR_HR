@@ -102,9 +102,42 @@ pub fn carry_over(
     Ok(n)
 }
 
+/// 夜の更新の定時の回 (`nightly::run_once`) が組み立てている間だけ入る、匿名メモリの上限 (バイト。0 は見ない)
+static ARMED_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 組み立ての間だけ上限を入れ、手放したら外す
+pub(crate) struct ArmedLimit;
+
+impl ArmedLimit {
+    pub(crate) fn new(limit: u64) -> Self {
+        ARMED_LIMIT.store(limit, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for ArmedLimit {
+    fn drop(&mut self) {
+        ARMED_LIMIT.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 待たずに一気に増える所 (2 秒おきの見張りが測れない所) の手前で呼ぶ。今の匿名メモリに `jump_mb` を足すと
+/// 上限を超えるなら、(今の量, 上限) を返す。上限が入っていない回 (手元の道具・試験) と、測れない所 (Linux 以外) では None
+pub fn near_limit(jump_mb: u64) -> Option<(u64, u64)> {
+    let limit = ARMED_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+    if limit == 0 {
+        return None;
+    }
+    crate::mem_watch::trim_now();
+    let (used, _) = crate::mem_watch::anon_in_use()?;
+    (used + (jump_mb << 20) > limit).then_some((used, limit))
+}
+
 /// 段の中の区切り。測れる所 (Linux) では、その時点の匿名メモリを添えて info で出す
 /// (Render のログで、夜の更新のどこで増えたかが分かる)。測れない所では debug
 pub fn mark(name: &'static str) {
+    // 夜の更新は専用のスレッドで動くので、ここで手放した分を OS に返してから測る (Linux の glibc のときだけ)
+    crate::mem_watch::trim_now();
     match crate::mem_watch::anon_in_use() {
         Some((used, place)) => tracing::info!(
             target: "consulting_sync::mark",
