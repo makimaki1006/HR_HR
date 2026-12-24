@@ -901,6 +901,19 @@ fn refusal(utterance: &str, quote: &str) -> Option<&'static str> {
         })
 }
 
+/// お客様が覚えていない・決まっていないと読める言葉。
+const HEDGE_WORDS: [&str; 9] = [
+    "忘れ",
+    "うろ覚え",
+    "たぶん",
+    "多分",
+    "かもしれ",
+    "わからない",
+    "分からない",
+    "未定",
+    "まだ決まって",
+];
+
 enum Reply {
     Agree(FixQuote),
     Refuse(FixQuote, &'static str),
@@ -1105,6 +1118,12 @@ fn place_mismatch(
         .filter(|w| context.contains(w.as_str()))
         .map(|w| w.as_str())
         .collect();
+    if !other_hit.is_empty() && words[i].is_empty() {
+        return Some(format!(
+            "この求人の文には勤務地が無いので、根拠の発言に出た勤務地（{}）の求人か分かりません。確かめてください",
+            other_hit.join("・")
+        ));
+    }
     if !own_hit && !other_hit.is_empty() {
         return Some(format!(
             "根拠の発言は、別の勤務地（{}）の求人の話に読めます。直す求人が合っているか確かめてください",
@@ -1310,6 +1329,26 @@ pub(super) fn check(
                     }
                 }
             }
+        }
+        // 直したあとの文に新しく入る数字の根拠が、あいまいな発言（「何回目からか忘れました」など）
+        let fresh_nums: BTreeSet<u64> = numbers(&r.to)
+            .difference(&numbers(&r.from))
+            .copied()
+            .collect();
+        if let Some((q, w)) = quotes
+            .iter()
+            .filter(|q| numbers(&q.utterance).iter().any(|n| fresh_nums.contains(n)))
+            .find_map(|q| {
+                HEDGE_WORDS
+                    .iter()
+                    .find(|w| q.utterance.contains(*w))
+                    .map(|w| (q, *w))
+            })
+        {
+            common.push(format!(
+                "数字の根拠の発言（{}）に、はっきりしない言葉（「{w}」）があります",
+                q.at
+            ));
         }
         if !missing.is_empty() {
             common.push(format!(

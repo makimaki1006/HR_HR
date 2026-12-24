@@ -745,3 +745,28 @@ fn recheck_saved_trial() {
         );
     }
 }
+
+#[test]
+fn a_number_the_customer_is_not_sure_of_is_not_ready() {
+    let l = vec![listing("L1", "1", "整備スタッフ", "架空県北野市")];
+    let raw = Raw {
+        status: "decided".into(),
+        listing: "L1".into(),
+        field: "求める人材".into(),
+        from: "経験者".into(),
+        to: "経験者（受験は4回目から自己負担）".into(),
+        quotes: vec![(2, "四回目からか三回目からか忘れましたけど".into())],
+        why: String::new(),
+    };
+    let out = run_check(
+        &[
+            ("甲", "求人に資格の受験費用のことを書きますね"),
+            ("乙", "四回目からか三回目からか忘れましたけど自腹です"),
+        ],
+        "甲",
+        &l,
+        &[raw],
+    );
+    assert_eq!(out.proposals[0].state, FixState::Check);
+    assert!(out.proposals[0].reasons.iter().any(|r| r.contains("忘れ")));
+}
