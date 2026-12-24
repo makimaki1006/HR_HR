@@ -58,9 +58,9 @@
 - **1 トランザクションで、`method='auto'` の結び付けとその候補を全部消してから作り直す**。`method='manual'` の区切りには触らない（候補も消さない）。
 - 手順（区切りごと）:
   1. **社内だけ**（この基盤の決まり。`link_one` より先）: `participants_status='fetched'` で、参加者が 1 人以上いて全員 `is_internal=1` なら internal_only（`internal_only`）。`link_one` は呼ばない。
-  2. **回を選ぶ**（設計 §3.6、PR #602 レビュー 必-8）: 同じ `zoom_meeting_id` の案内を (取引, `occurrence_key`) ごとにまとめ、各回は案内のうち **最新の 1 通**（`source_updated_at`、無ければ `sent_at`、無ければ `invitation_id` が最大）を使う。比べ方は「`source_updated_at`（無ければ `sent_at`）の新しい方、同じ・両方無いなら `invitation_id` の大きい方。値の無い案内は値のある案内より古いとみなす」（設計役の案、オーナー未合意）。取引ごとに、その録画に当てる回を 1 つ選ぶ: 録画と同じ業務日の回があれば、そのうち予定の時刻が録画の開始にいちばん近い回（同じなら `occurrence_key` の順）。無ければ予定がいちばん新しい回。別の回（翌週の定例など）の案内が来ても、前の回は残る。
+  2. **回を選ぶ**（設計 §3.6、PR #602 レビュー 必-8）: 同じ `zoom_meeting_id` の案内を (取引, `occurrence_key`) ごとにまとめ、各回は案内のうち **最新の 1 通**（`source_updated_at`、無ければ `sent_at`、無ければ `invitation_id` が最大）を使う。比べ方は「`source_updated_at`（無ければ `sent_at`）の新しい方、同じ・両方無いなら `invitation_id` の大きい方。値の無い案内は値のある案内より古いとみなす」（設計役の案、オーナー未合意）。取引ごとに、その録画に当てる回を 1 つ選ぶ: 録画と同じ業務日の回があれば、そのうち予定の時刻が録画の開始にいちばん近い回（同じなら `occurrence_key` の順。時刻が分からない回 `scheduled_time_known = 0` は時刻が分かる回より後。RL40c）。無ければ予定がいちばん新しい回。別の回（翌週の定例など）の案内が来ても、前の回は残る。
   3. **`link_one` の入力を作る**:
-     - `Cand`: `deal_id` ＝ この基盤の deal_id を 10 進の文字列、`dealname` ＝ `ops_deals.name`、`meeting_date` ＝ 選んだ回の `scheduled_date`、`jikan` ＝ 選んだ回の `scheduled_at` の日本時間の `HH:MM`、`mail_persons` ＝ 選んだ回の `recipient_names`（無ければ空）、`pipeline`・`dealstage` ＝ `ops_deals` の今の値、`owner_id` ＝ 空文字。`zmap` は `zoom_meeting_id` → その部屋の取引の `Cand`（deal_id の順）。
+     - `Cand`: `deal_id` ＝ この基盤の deal_id を 10 進の文字列、`dealname` ＝ `ops_deals.name`、`meeting_date` ＝ 選んだ回の `scheduled_date`、`jikan` ＝ 選んだ回の `scheduled_at` の日本時間の `HH:MM`（時刻が分からない回は空。#577 と同じく予定の手がかりにしない。RL40c）、`mail_persons` ＝ 選んだ回の `recipient_names`（無ければ空）、`pipeline`・`dealstage` ＝ `ops_deals` の今の値、`owner_id` ＝ 空文字。`zmap` は `zoom_meeting_id` → その部屋の取引の `Cand`（deal_id の順）。
      - `LinkInput`: `meeting_id` ＝ `zoom_meeting_id`、`start_jst` ＝ 録画の `start_at` の日本時間の `YYYY-MM-DDTHH:MM`、`topic` ＝ `topic`（NULL は空文字）、`guest_names` ＝ `is_internal=0` の参加者の `display_name`（`not_fetched` は空）。
   4. `link_one` を呼ぶ。
   5. **社名だけで同じ日の案内が無い**（この基盤の決まり。必-7）: 結果が `社名で特定` で、その取引の選んだ回の `scheduled_date` が録画の `start_date` と違えば、pending（`company_without_same_day_invitation`）、候補はその取引 1 つ。件名を使い回した部屋で、昔の案内の取引に付けないため。
