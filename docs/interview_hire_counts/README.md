@@ -3,7 +3,7 @@
 HubSpot のリクロジ_納品管理（パイプライン 21596025）の「面接数」(`mensetu`)・「採用数」(`syoudaku`) の変更履歴から、月ごとの値・月の増え・値を減らした書き換えを集計した記録。2026/11/06 作成。
 
 - 報告: [interview-hire-counts-2026-11-06.html](interview-hire-counts-2026-11-06.html)
-- 明細（取引名・担当者名を含むのでリポジトリに入れない）: `/Users/s_fujimaki/orca/workspaces/HR_HR/deliverables/interview_hire_monthly/`
+- 明細（取引名・担当者名を含むのでリポジトリに入れない）: `~/orca/workspaces/HR_HR/deliverables/interview_hire_monthly/`
 
 ## 決めたこと（ユーザー指示）
 
@@ -28,8 +28,8 @@ HubSpot のリクロジ_納品管理（パイプライン 21596025）の「面�
 スクリプトは `scripts/` にある。作業用のフォルダで、次の順に実行する。HubSpot の鍵は `~/Downloads/env` から `run_with_env.py` で読み込む（改行の `\r` は除く。値は出力しない）。
 
 ```sh
-PY=/Users/s_fujimaki/orca/workspaces/hsa-mtg-link/.venv/bin/python   # dotenv が入っている Python
-S=/Users/s_fujimaki/orca/workspaces/HR_HR/bobtail/docs/interview_hire_counts/scripts
+PY=~/orca/workspaces/hsa-mtg-link/.venv/bin/python   # dotenv が入っている Python
+S=~/orca/workspaces/HR_HR/bobtail/docs/interview_hire_counts/scripts
 $PY $S/run_with_env.py $S/fetch.py       # raw.json（取引と履歴）
 $PY $S/run_with_env.py $S/stages.py      # stages.json（ステージの履歴）
 $PY $S/run_with_env.py $S/companies.py   # deal_companies.json（取引→会社）
