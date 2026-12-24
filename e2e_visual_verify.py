@@ -125,20 +125,9 @@ def main():
 
         # === 8. API v1テスト ===
         print("\n=== 8. API v1 ===")
-        api1 = page.evaluate("fetch('/api/v1/companies?q=日本郵便&limit=3').then(r=>r.json()).catch(e=>({error:String(e)}))")
-        cnt = api1.get("count", 0) if api1 else 0
-        check(f"API企業検索 (count={cnt})", cnt > 0)
-
-        if cnt > 0 and api1.get("results"):
-            corp = api1["results"][0].get("corporate_number", "")
-            if corp:
-                api2 = page.evaluate(f"fetch('/api/v1/companies/{corp}/nearby').then(r=>r.json()).catch(e=>({{error:String(e)}}))")
-                cnt2 = api2.get("count", 0) if api2 else 0
-                check(f"API近隣企業 (count={cnt2})", cnt2 >= 0)
-
-                api3 = page.evaluate(f"fetch('/api/v1/companies/{corp}/postings').then(r=>r.json()).catch(e=>({{error:String(e)}}))")
-                cnt3 = api3.get("count", 0) if api3 else 0
-                check(f"API求人マッチ (count={cnt3})", cnt3 >= 0)
+        # 2026-12-24: /api/v1 (SalesNow の会社データ) は止めた。410 と retired が返ることだけを見る
+        api1 = page.evaluate("fetch('/api/v1/companies?q=x').then(r=>r.json().then(b=>({status:r.status,kind:b.error_kind}))).catch(e=>({error:String(e)}))")
+        check("API v1 は止めた口 (410)", bool(api1) and api1.get("status") == 410 and api1.get("kind") == "retired")
 
         # === 9. 媒体分析タブ ===
         print("\n=== 9. 媒体分析タブ ===")

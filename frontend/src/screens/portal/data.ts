@@ -37,7 +37,8 @@ export interface LiveState {
 
 /** 本物のシートにつなぐ試作のシート（顧客 c1 の s1）。 */
 export const LIVE_SHEET_ID = 's1';
-const LIVE_SID = '1m5DRb117MXqCQw4GhJC21spHE6N3lqE0dtqP7zxwLeg';
+// シートの ID は画面に持たない（公開リポジトリに書かないため）。読み書きの先は、サーバー（本番は
+// 環境変数 PORTAL_TEST_SPREADSHEET_ID、手元の橋渡しサーバーは同じ名前の環境変数）が決める。
 const LIVE_GID = 510300204;
 const LIVE_POLL_MS = 30_000;
 
@@ -349,14 +350,14 @@ function applyLiveSheet(d: LiveSheet): void {
 
 async function liveReload(): Promise<void> {
   try {
-    const d = await liveFetch<LiveSheet>(`/sheet?sid=${LIVE_SID}&gid=${String(LIVE_GID)}`);
+    const d = await liveFetch<LiveSheet>(`/sheet?gid=${String(LIVE_GID)}`);
     applyLiveSheet(d);
   } catch (e) { liveOffline(e); }
 }
 
 async function livePoll(): Promise<void> {
   try {
-    const v = await liveFetch<{ modifiedTime: string }>(`/version?sid=${LIVE_SID}`);
+    const v = await liveFetch<{ modifiedTime: string }>('/version');
     if (!liveLoaded || v.modifiedTime !== liveModified) {
       await liveReload();
       return;
@@ -383,7 +384,7 @@ export function retryLive(): void {
 async function liveSaveCell(sheet: SheetConfig, row: ApplicantRow, column: string, base: string, next: string, replacement: boolean): Promise<CellSaveResult> {
   let res: { kind: 'saved'; value: string } | { kind: 'conflict'; latest: string };
   try {
-    res = await liveFetch('/cell', { method: 'POST', body: JSON.stringify({ sid: LIVE_SID, gid: LIVE_GID, rowNumber: row.rowNumber, header: column, base, next }) });
+    res = await liveFetch('/cell', { method: 'POST', body: JSON.stringify({ gid: LIVE_GID, rowNumber: row.rowNumber, header: column, base, next }) });
   } catch (e) {
     if (e instanceof LiveError && e.notShared) return { kind: 'failed', message: e.message };
     const msg = e instanceof Error && !e.message.startsWith('Failed') ? e.message : '本物のシートにつながりません。';

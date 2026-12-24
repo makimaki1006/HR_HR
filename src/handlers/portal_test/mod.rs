@@ -2,15 +2,18 @@
 //!
 //! 手元の橋渡しサーバー (`scripts/portal_dev/sheet_bridge.py`) と同じ読み書きを、本番の HR_HR の中で行う。
 //!
-//! - `GET  /api/portal-test/sheet?sid=&gid=` 見出し・応募者の行・プルダウンの選択肢・読んだ時刻・Drive の更新時刻
-//! - `GET  /api/portal-test/version?sid=`    Drive の更新時刻 (20 秒使い回す)
-//! - `POST /api/portal-test/cell`            {sid, gid, rowNumber, header, base, next}。読み直して base と違えば書かずに conflict
+//! - `GET  /api/portal-test/sheet?gid=`      見出し・応募者の行・プルダウンの選択肢・読んだ時刻・Drive の更新時刻
+//! - `GET  /api/portal-test/version`         Drive の更新時刻 (20 秒使い回す)
+//! - `POST /api/portal-test/cell`            {gid, rowNumber, header, base, next}。読み直して base と違えば書かずに conflict
+//!
+//! `sid` (シートの ID) は画面から送らない。サーバーが環境変数 `PORTAL_TEST_SPREADSHEET_ID` の 1 枚だけを読み書きする
+//! (公開リポジトリにシートの ID を書かないため)。古い画面が `sid` を送ってきたときは、その値と一致するときだけ通す。
 //! - `GET  /api/portal-test/sa`              読み書きに使うサービスアカウントの client_email だけ
 //!
 //! 認可は CRM と同じ (`crm::rbac::check_session_and_account`。会社の Google ログイン + 会社ドメイン +
 //! 無効化されていないアカウント)。未ログインを JSON の 401 で返すため `auth_middleware` の外に置き、
 //! 書き込みには同じ CSRF の検査と `X-Requested-With: fetch` を求める。
-//! 読み書きできるシートはコードに固定した 1 枚だけ (それ以外は 403)。
+//! 読み書きできるシートは環境変数で決めた 1 枚だけ (それ以外は 403、設定が無ければ 503)。
 //! ログには見出しと結果 (保存 / 競合 / 失敗) だけを出し、値・氏名・電話は出さない。応答は `Cache-Control: no-store`。
 
 pub mod google;
@@ -44,6 +47,8 @@ const MAX_ROW: usize = 100_000;
 struct Ctx {
     access: CrmAccess,
     google: Option<Arc<GoogleSa>>,
+    /// 読み書きしてよいシートの ID (`PORTAL_TEST_SPREADSHEET_ID`)。無ければ全部 503
+    spreadsheet_id: Option<String>,
     version: std::sync::Mutex<Option<(Instant, String)>>,
     title: std::sync::Mutex<Option<String>>,
     /// 読み直してから書くまでを 1 本ずつにする (単一インスタンス前提)
@@ -51,13 +56,32 @@ struct Ctx {
 }
 
 pub fn router() -> Router<Arc<AppState>> {
-    router_with(CrmAccess::from_env(), GoogleSa::from_env().map(Arc::new))
+    let spreadsheet_id = std::env::var(sheet::ENV_SPREADSHEET_ID)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    if spreadsheet_id.is_none() {
+        tracing::info!(
+            "portal-test: {} が無いため、試し用のシートの API は 503 を返します",
+            sheet::ENV_SPREADSHEET_ID
+        );
+    }
+    router_with(
+        CrmAccess::from_env(),
+        GoogleSa::from_env().map(Arc::new),
+        spreadsheet_id,
+    )
 }
 
-fn router_with(access: CrmAccess, google: Option<Arc<GoogleSa>>) -> Router<Arc<AppState>> {
+fn router_with(
+    access: CrmAccess,
+    google: Option<Arc<GoogleSa>>,
+    spreadsheet_id: Option<String>,
+) -> Router<Arc<AppState>> {
     let ctx = Arc::new(Ctx {
         access,
         google,
+        spreadsheet_id,
         version: std::sync::Mutex::new(None),
         title: std::sync::Mutex::new(None),
         write_lock: tokio::sync::Mutex::new(()),
@@ -153,10 +177,18 @@ async fn authorize(
     rbac::check_session_and_account(&principal, None, state, &ctx.access).await
 }
 
-fn require_sheet(sid: &str, gid: Option<i64>) -> Result<(), ApiErr> {
-    let gid_ok = gid.is_none_or(|g| g == sheet::ALLOWED_SHEET_ID);
-    if sid == sheet::ALLOWED_SPREADSHEET_ID && gid_ok {
-        Ok(())
+/// 読み書きしてよいシートの ID を返す。設定が無ければ 503、画面が送った sid・gid が違えば 403。
+fn require_sheet(ctx: &Ctx, sid: Option<&str>, gid: Option<i64>) -> Result<String, ApiErr> {
+    let Some(allowed) = ctx.spreadsheet_id.as_deref() else {
+        return Err(ApiErr::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "試し用のシートの設定がありません（PORTAL_TEST_SPREADSHEET_ID）",
+        ));
+    };
+    let sid = sid.unwrap_or(allowed);
+    let gid = gid.unwrap_or(sheet::ALLOWED_SHEET_ID);
+    if sheet::is_allowed_sheet(allowed, sid, gid) {
+        Ok(allowed.to_string())
     } else {
         Err(ApiErr::new(
             StatusCode::FORBIDDEN,
@@ -176,11 +208,11 @@ fn require_google(ctx: &Ctx) -> Result<Arc<GoogleSa>, ApiErr> {
 
 // ---- Google の読み取り ----
 
-async fn tab_title(g: &GoogleSa, ctx: &Ctx) -> Result<String, ApiErr> {
+async fn tab_title(g: &GoogleSa, ctx: &Ctx, sid: &str) -> Result<String, ApiErr> {
     if let Some(t) = ctx.title.lock().ok().and_then(|t| t.clone()) {
         return Ok(t);
     }
-    let url = format!("{SHEETS_API}/{}", sheet::ALLOWED_SPREADSHEET_ID);
+    let url = format!("{SHEETS_API}/{sid}");
     let resp = g
         .get(&url, &[("fields", "sheets(properties(sheetId,title))")])
         .await
@@ -196,9 +228,13 @@ async fn tab_title(g: &GoogleSa, ctx: &Ctx) -> Result<String, ApiErr> {
     Ok(title)
 }
 
-async fn read_headers(g: &GoogleSa, ctx: &Ctx) -> Result<(String, SheetHeaders), ApiErr> {
-    let title = tab_title(g, ctx).await?;
-    let url = format!("{SHEETS_API}/{}", sheet::ALLOWED_SPREADSHEET_ID);
+async fn read_headers(
+    g: &GoogleSa,
+    ctx: &Ctx,
+    sid: &str,
+) -> Result<(String, SheetHeaders), ApiErr> {
+    let title = tab_title(g, ctx, sid).await?;
+    let url = format!("{SHEETS_API}/{sid}");
     let range = sheet::a1(&title, &format!("A{HEADER_ROW}:ZZ{HEADER_ROW}"));
     let resp = g
         .get(
@@ -222,7 +258,7 @@ async fn read_headers(g: &GoogleSa, ctx: &Ctx) -> Result<(String, SheetHeaders),
     Ok((title, headers))
 }
 
-async fn drive_modified(g: &GoogleSa, ctx: &Ctx, fresh: bool) -> Result<String, ApiErr> {
+async fn drive_modified(g: &GoogleSa, ctx: &Ctx, sid: &str, fresh: bool) -> Result<String, ApiErr> {
     if !fresh {
         if let Some((at, m)) = ctx.version.lock().ok().and_then(|v| v.clone()) {
             if at.elapsed() < VERSION_TTL {
@@ -230,7 +266,7 @@ async fn drive_modified(g: &GoogleSa, ctx: &Ctx, fresh: bool) -> Result<String, 
             }
         }
     }
-    let url = format!("{DRIVE_API}/{}", sheet::ALLOWED_SPREADSHEET_ID);
+    let url = format!("{DRIVE_API}/{sid}");
     let resp = g
         .get(
             &url,
@@ -252,13 +288,15 @@ async fn drive_modified(g: &GoogleSa, ctx: &Ctx, fresh: bool) -> Result<String, 
     Ok(m)
 }
 
-async fn read_cell(g: &GoogleSa, title: &str, col: usize, row: usize) -> Result<String, ApiErr> {
+async fn read_cell(
+    g: &GoogleSa,
+    sid: &str,
+    title: &str,
+    col: usize,
+    row: usize,
+) -> Result<String, ApiErr> {
     let range = sheet::a1(title, &format!("{}{row}", sheet::col_letter(col)));
-    let url = format!(
-        "{SHEETS_API}/{}/values/{}",
-        sheet::ALLOWED_SPREADSHEET_ID,
-        urlencoding::encode(&range)
-    );
+    let url = format!("{SHEETS_API}/{sid}/values/{}", urlencoding::encode(&range));
     let resp = g.get(&url, &[]).await.map_err(|e| {
         log_google_failure("マスの読み直し", e);
         google_err(e, g.client_email(), false)
@@ -283,20 +321,20 @@ async fn get_sheet(
     if let Err(d) = authorize(&session, &state, &ctx).await {
         return d.into_response();
     }
-    let (Some(sid), Some(gid)) = (q.sid, q.gid) else {
-        return ApiErr::new(StatusCode::BAD_REQUEST, "sid と gid が必要です").into_response();
+    let Some(gid) = q.gid else {
+        return ApiErr::new(StatusCode::BAD_REQUEST, "gid が必要です").into_response();
     };
-    match read_sheet(&ctx, &sid, gid).await {
+    match read_sheet(&ctx, q.sid.as_deref(), gid).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => e.into_response(),
     }
 }
 
-async fn read_sheet(ctx: &Ctx, sid: &str, gid: i64) -> Result<Value, ApiErr> {
-    require_sheet(sid, Some(gid))?;
+async fn read_sheet(ctx: &Ctx, sid: Option<&str>, gid: i64) -> Result<Value, ApiErr> {
+    let sid = require_sheet(ctx, sid, Some(gid))?;
     let g = require_google(ctx)?;
-    let (title, headers) = read_headers(&g, ctx).await?;
-    let url = format!("{SHEETS_API}/{}", sheet::ALLOWED_SPREADSHEET_ID);
+    let (title, headers) = read_headers(&g, ctx, &sid).await?;
+    let url = format!("{SHEETS_API}/{sid}");
     let range = sheet::a1(&title, &format!("A{FIRST_APPLICANT_ROW}:ZZ"));
     let resp = g
         .get(
@@ -316,7 +354,7 @@ async fn read_sheet(ctx: &Ctx, sid: &str, gid: i64) -> Result<Value, ApiErr> {
             google_err(e, g.client_email(), false)
         })?;
     let rows = sheet::extract_rows(&resp, sheet::ALLOWED_SHEET_ID, &headers);
-    let modified = drive_modified(&g, ctx, true).await?;
+    let modified = drive_modified(&g, ctx, &sid, true).await?;
     tracing::info!("portal-test: シートの読み取り（{} 行）", rows.rows.len());
     Ok(json!({
         "headers": headers.positions,
@@ -337,9 +375,9 @@ async fn get_version(
         return d.into_response();
     }
     let result = async {
-        require_sheet(q.sid.as_deref().unwrap_or(""), q.gid)?;
+        let sid = require_sheet(&ctx, q.sid.as_deref(), q.gid)?;
         let g = require_google(&ctx)?;
-        drive_modified(&g, &ctx, false).await
+        drive_modified(&g, &ctx, &sid, false).await
     }
     .await;
     match result {
@@ -365,7 +403,9 @@ async fn get_sa(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CellReq {
-    sid: String,
+    /// 古い画面だけが送る。送られたら設定のシートと一致するときだけ通す
+    #[serde(default)]
+    sid: Option<String>,
     gid: i64,
     row_number: usize,
     header: String,
@@ -414,11 +454,11 @@ async fn post_cell(
 
 async fn write_cell(ctx: &Ctx, body: &[u8]) -> Result<Value, ApiErr> {
     let req = parse_cell(body)?;
-    require_sheet(&req.sid, Some(req.gid))?;
+    let sid = require_sheet(ctx, req.sid.as_deref(), Some(req.gid))?;
     sheet::check_writable(&req.header, req.row_number)
         .map_err(|m| ApiErr::new(StatusCode::FORBIDDEN, m))?;
     let g = require_google(ctx)?;
-    let (title, headers) = read_headers(&g, ctx).await?;
+    let (title, headers) = read_headers(&g, ctx, &sid).await?;
     let Some(&col) = headers.positions.get(&req.header) else {
         return Err(ApiErr::new(
             StatusCode::NOT_FOUND,
@@ -427,7 +467,7 @@ async fn write_cell(ctx: &Ctx, body: &[u8]) -> Result<Value, ApiErr> {
     };
     let header = req.header.as_str();
     let _guard = ctx.write_lock.lock().await;
-    let current = read_cell(&g, &title, col, req.row_number).await?;
+    let current = read_cell(&g, &sid, &title, col, req.row_number).await?;
     if let Decision::Conflict(latest) = sheet::decide(&current, &req.base) {
         tracing::info!("portal-test: 「{header}」 競合（書かなかった）");
         return Ok(json!({ "kind": "conflict", "latest": latest }));
@@ -436,11 +476,7 @@ async fn write_cell(ctx: &Ctx, body: &[u8]) -> Result<Value, ApiErr> {
         &title,
         &format!("{}{}", sheet::col_letter(col), req.row_number),
     );
-    let url = format!(
-        "{SHEETS_API}/{}/values/{}",
-        sheet::ALLOWED_SPREADSHEET_ID,
-        urlencoding::encode(&range)
-    );
+    let url = format!("{SHEETS_API}/{sid}/values/{}", urlencoding::encode(&range));
     let put_body = json!({ "range": range, "values": [[req.next]] });
     if let Err(e) = g.put(&url, &[("valueInputOption", "RAW")], &put_body).await {
         log_google_failure(&format!("「{header}」 保存"), e);

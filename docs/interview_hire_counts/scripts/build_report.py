@@ -136,7 +136,7 @@ h=f'''<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="vie
 <h2>5. 明細の置き場所</h2>
 {table(['ファイル','内容'],[
 ['docs/interview_hire_counts/scripts/','取得・集計のスクリプト（手順は README.md）'],
-['/Users/s_fujimaki/orca/workspaces/HR_HR/deliverables/interview_hire_monthly/','取得したデータと明細の CSV（取引名・担当者名を含むのでリポジトリに入れない）'],
+['~/orca/workspaces/HR_HR/deliverables/interview_hire_monthly/','取得したデータと明細の CSV（取引名・担当者名を含むのでリポジトリに入れない）'],
 ],[])}
 </div></body></html>'''
 open(out,'w').write(h)
