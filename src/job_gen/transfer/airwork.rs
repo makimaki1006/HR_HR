@@ -2,15 +2,13 @@
 //! https://faq.rct.airwork.net/hc/ja/articles/26576853914521 と 27509965095321。
 //! 各欄の文字数の上限は公開されていない。求人番号は必ず空（新しい求人）で出す。
 use super::{
-    join, limited, number, plain, xlsx, Field, File, Kind::*, Made, Medium, Must, Need, Placement,
-    Row, Source, Where, CELL_MAX, NO_LOT,
+    join, limited, number, plain, xlsx, Field, File, Kind::*, Made, Medium, Must, Need, Row,
+    Source, Where, CELL_MAX, NO_LOT,
 };
 use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
 
 /// 公式の一覧の 270 項目「日本語名(英名)」。この順で書き出す。
-/// 最後の「有料職業紹介フラグ」だけは一覧に無く、公式の別の案内（57017840838297、2026-10-28 更新）にある列。
-/// 並びの場所は案内に無いので、職業紹介の求人のときだけ最後に付ける。
 const COLUMNS: &str = include_str!("airwork_columns.txt");
 /// 職種の一覧「ID<TAB>大区分＞中区分＞小区分」。
 const OCCUPATIONS: &str = include_str!("airwork_occupations.tsv");
@@ -24,19 +22,15 @@ pub(super) static MEDIUM: Medium = Medium {
         "会社名は AirWork のアカウントに登録された名前で出ます。",
         "取り込み用のファイルは、表計算ソフトで開いて保存し直さないでください（頭の 0 が落ちることがあります）。",
         "画像はまとめて登録できません。取り込んだあとに AirWork の画面で付けてください。",
-        "職業紹介の求人は、AirWork の「会社・申込者」で業種「職業紹介」と許認可番号を登録したアカウントでないと掲載できません。紹介先を非公開にした求人も掲載できません。",
+        "応募受付と職業紹介の案内の行は写していません。文の途中に残った言葉は「直す」に出します。",
         "各欄の文字数の上限は公開されていないため、確かめていません。",
     ],
     fields,
     rules,
     cross,
-    // 許可番号は、アカウントの「会社・申込者」に登録したものが使われる。
     writes,
-    placement: Placement {
-        fields: &["is_placement", "working_location_id_jp"],
-        text: "selection_flow",
-        permit: false,
-    },
+    // お客様のアカウントに、お客様の直接の募集として載せる（2026-12-24 オーナー決定）。
+    placement: None,
     covers: &[
         "雇用形態", "案件名", "仕事内容", "キャッチコピー", "最寄り駅", "通勤経路", "受動喫煙対策",
         "受動喫煙についての補足情報", "応募資格", "採用予定人数", "勤務時間", "平均稼働時間", "平均稼働日数",
@@ -1347,12 +1341,6 @@ fn fields() -> Vec<Field> {
             ("6", "派遣社員"),
             ("8", "業務委託"),
         ]),
-        // 2026-05 からの形。雇用形態には紹介先での雇用形態を入れ、この印で職業紹介の求人にする。
-        Field::new(BASIC, "is_placement", "有料職業紹介の印", Fact, "雇用形態", |s| {
-            Made::new(if s.placement() { "1" } else { "" })
-        })
-        .need(No)
-        .options(&[("1", "有料職業紹介の求人")]),
         Field::new(BASIC, "title", "職種名", Text, "案件名", copy("案件名")).need(Yes),
         occupation,
         Field::new(BASIC, "description", "仕事内容", Fact, "仕事内容・補足・メリット", |s| {
@@ -1376,13 +1364,7 @@ fn fields() -> Vec<Field> {
         })
         .need(Yes)
         .options(&[("0", "勤務地の指定をする"), ("1", "フルリモート（勤務地の指定をしない）")]),
-        Field::new(PLACE, "working_location_id_jp", "勤務地名", Choice, "会社概要の「会社名：」", |s| {
-            // 職業紹介の求人の勤務地名は、紹介先の会社の名前と決められている。
-            if s.placement() {
-                return s.company().unwrap_or_else(|| {
-                    Made::blank("紹介先の会社の名前が元の求人にありません。人が入れてください。")
-                });
-            }
+        Field::new(PLACE, "working_location_id_jp", "勤務地名", Choice, "", |s| {
             Made::blank(match s.company() {
                 Some(name) => format!("元の求人に事業所の名前がありません。会社名は「{}」です。確かめて入れてください。", name.value),
                 None => "元の求人に事業所の名前がありません。確かめて入れてください。".into(),
@@ -1776,13 +1758,12 @@ fn fields() -> Vec<Field> {
             "selection_flow",
             "選考についての補足説明",
             Fact,
-            "応募方法・応募後のプロセス・職業紹介の案内",
+            "応募方法・応募後のプロセス",
             |s| {
                 Made::new(join(
                     &[
                         s.own("応募方法"),
                         s.own("応募後のプロセス"),
-                        s.placement_text(),
                     ],
                     "\n",
                 ))
@@ -2263,8 +2244,7 @@ pub(super) fn columns() -> Vec<(&'static str, &'static str)> {
 }
 fn export(format: &str, values: &Row) -> anyhow::Result<File> {
     let get = |key: &str| values.get(key).map(String::as_str).unwrap_or("");
-    let mut columns = columns();
-    columns.retain(|(_, key)| *key != "is_placement" || !get(key).is_empty());
+    let columns = columns();
     if format == "txt" {
         let mut w = csv::WriterBuilder::new()
             .delimiter(b'\t')
