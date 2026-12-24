@@ -185,6 +185,7 @@ mod tests {
         cs::Sheets {
             pending_recordings: None,
             mail_history: crate::handlers::cs_dashboard::empty_history_sheet(),
+            zoom_stale: false,
             zoom_mtg: crate::handlers::cs_dashboard::empty_history_sheet(),
             deal: empty.clone(),
             owner_hist: empty.clone(),

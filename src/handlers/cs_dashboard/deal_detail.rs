@@ -724,7 +724,7 @@ pub fn build_deal_detail(
             // 取引への結び付けの確度が「高」ではない録画 MTG
             "mtg_link_not_high": n_mtg_link_not_high,
             "mtg_moved_in": n_mtg_moved_in, "mtg_outside": n_mtg_outside,
-            "zoom_mtg": n_zoom, "zoom_moved_in": n_zoom_moved_in, "zoom_outside": n_zoom_outside,
+            "zoom_mtg": sheets.contact_count(n_zoom), "zoom_moved_in": n_zoom_moved_in, "zoom_outside": n_zoom_outside,
             "email": n_email, "email_kinds": email_kinds.iter().map(|(k,n)| json!({"kind": k, "n": n})).collect::<Vec<_>>(),
             "email_moved_in": n_email_moved_in, "email_outside": n_email_outside,
             "mail_mtg": n_mail,

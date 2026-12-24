@@ -2994,10 +2994,20 @@ check("初回契約", "売上回数の未取得と部分失敗と空欄を表示
   const t = boot();
   t.R(`__first = {consultants:[],rows:[],not_started:[],sales_unavailable:true,sales_failed_count:4,sales_empty_count:0}`);
   let h = t.R('renderFirstContract(__first)');
-  if (!h.includes('売上回数を読めませんでした。少し待って読み直してください') || !h.includes('初回契約（0 件）')) throw new Error('未取得時の空一覧か案内が違う');
+  if (!h.includes('売上回数を読めませんでした。少し待って読み直してください') || !h.includes('初回契約（未取得）') || h.includes('該当する契約は0件')) throw new Error('未取得時の空一覧か案内が違う');
   t.R('__first.sales_unavailable=false; __first.sales_failed_count=2; __first.sales_empty_count=3');
   h = t.R('renderFirstContract(__first)');
   if (!h.includes('売上回数を読めず対象から外した稼働中の契約 2 件') || !h.includes('売上回数が空の稼働中の契約 3 件')) throw new Error('失敗と空欄の件数が違う');
+});
+
+check("Zoom", "欠測と前回取得時刻を鮮度欄に表示し、再取得成功で案内を消す", () => {
+  const t = boot();
+  t.R('setFresh({zoom_status:"missing"})');
+  if (!t.reg["cs-fresh"].innerHTML.includes("Zoom 開催記録は未取得")) throw new Error("未取得の案内が無い");
+  t.R('setFresh({source_as_of:"2026-12-02",zoom_status:"stale",zoom_last_success_at:"2026-12-01T09:00:00Z"})');
+  if (!t.reg["cs-fresh"].innerHTML.includes("前回取得分を表示しています（最終取得 2026-12-01T09:00:00Z）")) throw new Error("前回の取得日時が無い");
+  t.R('setFresh({source_as_of:"2026-12-02",zoom_status:"ready"})');
+  if (t.reg["cs-fresh"].innerHTML.includes("Zoom")) throw new Error("読込成功後も失敗の案内が残った");
 });
 
 (async () => {
