@@ -2056,19 +2056,13 @@ impl<Z: TranscriptSource + 'static, J: Judge + 'static> Worker<Z, J> {
     }
 
     async fn run(mut self) {
-        match store::blocking(&self.audit, {
-            let since =
-                store::ts_text(Utc::now() - chrono::Duration::days(self.cfg.backfill_days + 2));
-            move |t| store::known_ids(t, &since)
+        // 一時的な失敗で worker ごと終わらないよう、読めるまで間を空けてやり直す (`bg_retry`)
+        let (audit, days) = (self.audit.clone(), self.cfg.backfill_days);
+        self.known = crate::bg_retry::until_ok("talk_review.known_ids", || {
+            let since = store::ts_text(Utc::now() - chrono::Duration::days(days + 2));
+            store::blocking(&audit, move |t| store::known_ids(t, &since))
         })
-        .await
-        {
-            Ok(k) => self.known = k,
-            Err(e) => {
-                tracing::warn!(error = %e, "talk review: cannot read known ids; worker stops");
-                return;
-            }
-        }
+        .await;
         // 起動後に 1 回: 録音 URL が無いとして取れなかった古い行を、通話履歴から探して試し直す
         {
             let since =
