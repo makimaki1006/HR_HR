@@ -31,8 +31,9 @@ describe('リクロジメディア向けの案', () => {
     expect(container.textContent).toContain('掲載中か不明 ／ 文の一致率：20.0％ ／ 似すぎ・不合格（要確認）');
     expect(container.textContent).toContain('文の一致率：不明（要確認）');
     expect(container.textContent).toContain('時給 1,200円〜1,400円');
-    expect(container.textContent).toContain('新しい求人として取り込むCSVを作成します。画像は元の求人と同じ順序で最大3枚を使います。');
-    expect(container.textContent).toContain('元の求人から取得できない連絡先・フォーム設定・公開設定などの項目は空欄で出力します。');
+    expect(container.textContent).toContain('新しい求人として取り込むCSVを作成します。画像は元の求人の画像1を、アイキャッチ画像に使います。');
+    expect(container.textContent).toContain('公開は「いいえ」で出力します。媒体で公開するときは、担当者が媒体の画面で公開してください。');
+    expect(container.textContent).toContain('元の求人から取得できない連絡先・フォーム設定などの項目は空欄で出力します。');
     expect(container.textContent).toContain('8文字未満の文は一致率に数えません');
     expect(container.textContent).toContain('文の一致率が20％以上の場合');
     expect(container.textContent).toContain('既知の項目見出しを除いて文を比べます');
