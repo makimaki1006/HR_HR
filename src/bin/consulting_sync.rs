@@ -47,6 +47,8 @@
 //! 1 行 1 件 (`stage` が minutes・calls・mail・classify・identify・choose)。段ごとに呼び出しの回数の上限を持ち
 //! (既定は各 4 回)、始める前と段ごとに枠の残りを確かめ、下限を切っていれば始めない。答えは `out.jsonl` に出す
 //! (実データなので、リポジトリの外に置き、確かめたら消す)。シート・HubSpot には書かない。
+//! `--state-files フォルダ 中身1,中身2,...`: 書き先のシートの `CS_日次状態` を読み (読むだけ)、指定した中身のファイル
+//! (`meeting_digest/meetings.jsonl` など) をフォルダに出す。AI の段の試しの入力を選ぶため (実データなので、確かめたら消す)。
 //! いまは C1 (CS_取引・CS_顧客・CS_担当履歴・CS_プロパティ履歴)。シートには書かない。
 //! `--dump` は作った表を JSON に出す (実データが入るので、リポジトリの外に置く)。環境変数は `HUBSPOT_ACCESS_TOKEN`。
 
@@ -129,6 +131,16 @@ async fn main() {
             std::process::exit(2)
         };
         link_ai_check(&root, &out);
+        return;
+    }
+    if let Some(dir) = value("--state-files") {
+        let names = args
+            .iter()
+            .position(|a| a == "--state-files")
+            .and_then(|i| args.get(i + 2))
+            .cloned()
+            .unwrap_or_default();
+        state_files(&dir, &names).await;
         return;
     }
     if let Some(file) = value("--ai-trial") {
@@ -2417,4 +2429,43 @@ async fn ai_trial(file: &str, out: &str, caps: &str) {
     }
     let total: u64 = used.iter().map(|(_, n)| n).sum();
     println!("[ai trial] 合計の呼び出し {total} 回 → {}", p.display());
+}
+
+/// `--state-files`: `CS_日次状態` の中身のうち、指定したファイルだけを出す (シートは読むだけ)
+async fn state_files(dir: &str, names: &str) {
+    use rust_dashboard::consulting_sync::{calls, state, writer};
+    use writer::SheetApi;
+    let Some(id) = rust_dashboard::db::sheets_client::consulting_write_spreadsheet_id() else {
+        eprintln!("シートの設定がありません");
+        std::process::exit(2)
+    };
+    let Some(sa) = rust_dashboard::handlers::portal_test::google::GoogleSa::from_env() else {
+        eprintln!("GOOGLE_SA_KEY_B64 が読めません");
+        std::process::exit(2)
+    };
+    let api = writer::GoogleSheets::new(sa, id);
+    let v = api.read(calls::STATE_TABLE).await.unwrap_or_else(|e| {
+        eprintln!("CS_日次状態 を読めません: {e}");
+        std::process::exit(1)
+    });
+    let (t, _) = writer::to_table(&v);
+    let st = state::decode_to_files(&t).unwrap_or_else(|e| {
+        eprintln!("CS_日次状態 を読み解けません: {e}");
+        std::process::exit(1)
+    });
+    for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        let Some(body) = st.arts.get(name) else {
+            println!("[state files] {name}: ありません");
+            continue;
+        };
+        let p = std::path::Path::new(dir).join(name);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        if let Err(e) = std::fs::write(&p, body.as_bytes()) {
+            eprintln!("{} を書けません: {e}", p.display());
+            std::process::exit(1)
+        }
+        println!("[state files] {name}: {} バイト", body.len());
+    }
 }

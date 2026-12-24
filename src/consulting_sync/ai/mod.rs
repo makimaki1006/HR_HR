@@ -12,6 +12,10 @@
 //!   - 残りを読めない
 //!   - MiniMax が 429 (利用の上限) を返した
 //! - 呼び出しの回数の上限 (`max_calls`) を超える呼び出しはしない (試しで回数を決めて回すため。0 は上限なし)。
+//! - M4 に向けた呼び方 (どちらも既定では使わない。今の夜の更新の呼び方は変わらない):
+//!   どちらも `call_checked` の系統 (議事・通話の要約・メールの読み・初回MTGの目標) だけに効く。種別・会社名・取引の選択 (`ask_plain`) は Python と同じく今のまま。
+//!   - `MINIMAX_STREAM=1`: 答えを少しずつ受け取る (`stream`)。受け取り終えたら、普通の応答と同じ形に組み立てて同じ検査を通す。
+//!   - `MINIMAX_REASONING_EFFORT` (`low`・`medium`・`high`・`xhigh`・`max`): 考える量を指定する。M3 では効かない (MiniMax の案内)。
 
 pub mod lang;
 
@@ -22,6 +26,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 
 pub const DEFAULT_MODEL: &str = "MiniMax-M3";
+/// 少しずつ受け取るとき、1 回の応答で持つ上限 (これを超えたら通信の失敗として投げ直す)
+const STREAM_MAX_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_BASE_URL: &str = "https://api.minimax.io/v1";
 const MAX_TOKENS: u32 = 24000;
 const MAX_RETRIES: u32 = 5;
@@ -53,6 +59,69 @@ pub struct MiniMax {
     pub stats: Mutex<Vec<(String, u64)>>,
     /// 最後に読んだ枠の残りから決めた、呼ばない理由 (呼んでよければ None)
     quota: Mutex<Option<(Instant, Option<String>)>>,
+    /// 答えを少しずつ受け取るか (`MINIMAX_STREAM=1`)
+    pub stream: bool,
+    /// 考える量 (`MINIMAX_REASONING_EFFORT`。無ければ送らない)
+    pub reasoning_effort: Option<String>,
+}
+
+/// `MINIMAX_REASONING_EFFORT` の値 (決まった値だけ。ほかは使わない)
+fn effort_of(v: Option<String>) -> Option<String> {
+    let v = v?.trim().to_lowercase();
+    if ["low", "medium", "high", "xhigh", "max"].contains(&v.as_str()) {
+        Some(v)
+    } else {
+        tracing::warn!(value = %v, "consulting_sync: MINIMAX_REASONING_EFFORT の値が違うので使いません");
+        None
+    }
+}
+
+/// 少しずつ受け取った応答 (`data: {...}` の行) を、普通の応答と同じ形 (choices・usage・base_resp) に組み立てる
+/// (非公開リポジトリの試しの `stream_call` と同じ)
+pub fn assemble_stream(raw: &[u8]) -> Value {
+    let (mut content, mut finish, mut usage, mut base) =
+        (String::new(), Value::Null, Value::Null, Value::Null);
+    for line in raw.split(|b| *b == b'\n') {
+        let line = String::from_utf8_lossy(line);
+        let line = line.trim_end_matches('\r');
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(ch) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        if let Some(b) = ch.get("base_resp").filter(|b| !b.is_null()) {
+            base = b.clone();
+        }
+        if let Some(u) = ch
+            .get("usage")
+            .filter(|u| u.as_object().is_some_and(|m| !m.is_empty()))
+        {
+            usage = u.clone();
+        }
+        for c in ch
+            .get("choices")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(piece) = c.pointer("/delta/content").and_then(Value::as_str) {
+                content.push_str(piece);
+            }
+            if let Some(f) = c
+                .get("finish_reason")
+                .filter(|f| !f.is_null() && f.as_str() != Some(""))
+            {
+                finish = f.clone();
+            }
+        }
+    }
+    json!({"choices": [{"message": {"content": content}, "finish_reason": finish}],
+           "usage": usage, "base_resp": base})
 }
 
 fn env_text(k: &str) -> Option<String> {
@@ -117,6 +186,8 @@ impl MiniMax {
             tokens_out: AtomicU64::new(0),
             stats: Mutex::new(Vec::new()),
             quota: Mutex::new(None),
+            stream: env_text("MINIMAX_STREAM").as_deref() == Some("1"),
+            reasoning_effort: effort_of(env_text("MINIMAX_REASONING_EFFORT")),
         })
     }
 
@@ -327,6 +398,12 @@ impl MiniMax {
             if json_format {
                 payload["response_format"] = json!({"type": "json_object"});
             }
+            if let Some(e) = &self.reasoning_effort {
+                payload["reasoning_effort"] = json!(e);
+            }
+            if self.stream {
+                payload["stream"] = json!(true);
+            }
             let wait = |s: f64| tokio::time::sleep(Duration::from_secs_f64(s));
             let r = match self
                 .http
@@ -365,14 +442,48 @@ impl MiniMax {
                 tracing::warn!("consulting_sync: MiniMax HTTP {st}");
                 return None;
             }
-            let Ok(b) = crate::mem_watch::read_body(crate::mem_watch::Peer::MiniMax, r).await
-            else {
-                self.count("JSONでない応答");
-                continue;
-            };
-            let Ok(d) = serde_json::from_slice::<Value>(&b) else {
-                self.count("JSONでない応答");
-                continue;
+            let d = if self.stream {
+                let mut r = r;
+                let mut raw: Vec<u8> = Vec::new();
+                let mut broken = false;
+                loop {
+                    match r.chunk().await {
+                        Ok(Some(c)) => {
+                            crate::mem_watch::received(crate::mem_watch::Peer::MiniMax, c.len());
+                            raw.extend_from_slice(&c);
+                            if raw.len() > STREAM_MAX_BYTES {
+                                broken = true;
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            self.count(if e.is_timeout() {
+                                "接続_Timeout"
+                            } else {
+                                "接続_失敗"
+                            });
+                            broken = true;
+                            break;
+                        }
+                    }
+                }
+                if broken {
+                    wait((3.0 * (i + 1) as f64).min(20.0)).await;
+                    continue;
+                }
+                assemble_stream(&raw)
+            } else {
+                let Ok(b) = crate::mem_watch::read_body(crate::mem_watch::Peer::MiniMax, r).await
+                else {
+                    self.count("JSONでない応答");
+                    continue;
+                };
+                let Ok(d) = serde_json::from_slice::<Value>(&b) else {
+                    self.count("JSONでない応答");
+                    continue;
+                };
+                d
             };
             let u = d.get("usage").cloned().unwrap_or(json!({}));
             let num = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
@@ -616,6 +727,37 @@ pub fn extract_json(text: &str) -> Option<Map<String, Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 少しずつ受け取った応答を普通の応答の形に組み立てる() {
+        let raw = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"考え\"}}]}\n\n\
+data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"a\\\": \"}}]}\n\
+data: {\"choices\":[{\"delta\":{\"content\":\"1}\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2},\"base_resp\":{\"status_code\":0}}\r\n\
+data: [DONE]\n";
+        let d = assemble_stream(raw.as_bytes());
+        assert_eq!(
+            d.pointer("/choices/0/message/content"),
+            Some(&json!("{\"a\": 1}"))
+        );
+        assert_eq!(d.pointer("/choices/0/finish_reason"), Some(&json!("stop")));
+        assert_eq!(d.pointer("/usage/prompt_tokens"), Some(&json!(3)));
+        assert_eq!(d.pointer("/base_resp/status_code"), Some(&json!(0)));
+        // 途中で切れた答え (finish_reason が length) もそのまま渡す
+        let cut = assemble_stream(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"{\"},\"finish_reason\":\"length\"}]}\n",
+        );
+        assert_eq!(
+            cut.pointer("/choices/0/finish_reason"),
+            Some(&json!("length"))
+        );
+    }
+
+    #[test]
+    fn 考える量は決まった値だけ使い_既定では送らない() {
+        assert_eq!(effort_of(None), None);
+        assert_eq!(effort_of(Some(" LOW ".into())), Some("low".into()));
+        assert_eq!(effort_of(Some("fast".into())), None);
+    }
 
     #[test]
     fn 考えとコードブロックを剥がしてjsonを取り出す() {
