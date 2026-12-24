@@ -148,6 +148,8 @@ pub(crate) struct SimilarAnswer {
 /// 比べる求人 1 つ。
 #[derive(Clone)]
 struct Item<'a> {
+    /// 索引の中の位置。
+    pos: usize,
     row: &'a Listing,
     contract: Contract<'a>,
     /// 同じ会社かを見る鍵（法人番号 → 会社 → 取引）。
@@ -536,7 +538,32 @@ pub(crate) async fn run(
         .into_iter()
         .find(|o| Some(o.id.as_str()) == deal.assignment.consultant.as_deref())
         .map(|o| o.name);
-    compare(&base, deal, owner, query, corporations.as_ref())
+    compare(&base, deal, owner, query, corporations.as_ref(), None).map(|(answer, ..)| answer)
+}
+
+/// 先回りの提案（`proactive`）用: この取引の媒体・職種と、近い他社の求人（索引の位置）。
+/// `kinds` は索引の全求人の職種（`occupation::of`）。比べられなければ None。
+pub(super) fn pool(
+    base: &Base,
+    deal: &Deal,
+    kinds: &[Option<String>],
+) -> Option<(&'static str, String, Vec<usize>)> {
+    let query = SimilarQuery {
+        deal_id: Some(deal.id.clone()),
+        ..Default::default()
+    };
+    // 直近 2 週にも数字のある求人だけで「近い他社」を選ぶ（もう出ていない求人で数をそろえない）。
+    let since = last_sunday(today()) - Days::new(7);
+    let (answer, media, pool) =
+        compare(base, deal, None, &query, None, Some((kinds, since))).ok()?;
+    Some((media, answer.occupation, pool))
+}
+/// 求人の給与の形と下限（月給か時給。年俸は月あたり）。
+pub(super) fn pay_of(row: &Listing) -> Option<(&'static str, f64)> {
+    pay(row)
+}
+pub(super) fn pay_text(p: (&str, f64)) -> String {
+    pay_label(p)
 }
 
 fn compare(
@@ -545,7 +572,9 @@ fn compare(
     owner: Option<String>,
     query: &SimilarQuery,
     corporations: Option<&HashMap<String, String>>,
-) -> Result<SimilarAnswer, ToolError> {
+    kind_cache: Option<(&[Option<String>], NaiveDate)>,
+) -> Result<(SimilarAnswer, &'static str, Vec<usize>), ToolError> {
+
     let company_key = |d: &Deal| {
         corporations
             .and_then(|m| m.get(&d.id))
@@ -610,11 +639,21 @@ fn compare(
         base.index
             .records
             .iter()
-            .filter(|r| r.media == media)
-            .filter_map(|row| {
+            .enumerate()
+            .filter(|(_, r)| r.media == media)
+            .filter_map(|(pos, row)| {
                 let year = live(row)?;
+                let same = match kind_cache {
+                    Some((k, since)) => {
+                        k[pos].as_deref() == Some(kind.as_str())
+                            && row.perf.as_ref().is_some_and(|p| p.latest_end >= since)
+                    }
+                    None => occupation::of(row).as_deref() == Some(kind.as_str()),
+                };
+                same.then_some(())?;
                 let contract = base.contract(row)?;
-                (occupation::of(row)? == kind).then(|| Item {
+                Some(Item {
+                    pos,
                     row,
                     contract,
                     company: company_key(contract.deal),
@@ -728,7 +767,8 @@ fn compare(
             "法人番号の一覧を読めなかったため、同じ会社の別の営業所を「他社」に数えている場合があります。".into(),
         );
     }
-    Ok(SimilarAnswer {
+    let pool: Vec<usize> = chosen.iter().map(|i| i.pos).collect();
+    let answer = SimilarAnswer {
         choices: vec![],
         deal_id: deal.id.clone(),
         deal_name: deal.name.clone().unwrap_or_default(),
@@ -751,7 +791,8 @@ fn compare(
         rows,
         notes,
         listings_at: base.index.built_at.clone(),
-    })
+    };
+    Ok((answer, media, pool))
 }
 /// 見出しの 2 つの数字のどちらかが `SWING` 倍以上、上か下に変わるか。
 fn swings(a: &SimilarStats, b: &SimilarStats) -> bool {

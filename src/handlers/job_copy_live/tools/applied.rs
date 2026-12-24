@@ -257,6 +257,22 @@ async fn applications(
     Ok((apps, read_at))
 }
 
+/// 期間の応募の数を求人ごとに（先回りの提案が、媒体の数字の穴を見つけるのに使う）。応募者の中身は読まない。
+pub(crate) async fn counts_by_listing(
+    service: &JobReadService,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<HashMap<String, u64>, ToolError> {
+    let (apps, _) = applications(service, from, to.min(today())).await?;
+    let mut out: HashMap<String, u64> = HashMap::new();
+    for a in apps.iter().filter(|a| a.day >= from && a.day <= to) {
+        for l in &a.listings {
+            *out.entry(l.clone()).or_default() += 1;
+        }
+    }
+    Ok(out)
+}
+
 /// 数える期間。指定が無ければ直近 7 日と 30 日（今日を含む）。
 fn windows(
     query: &AppliedQuery,

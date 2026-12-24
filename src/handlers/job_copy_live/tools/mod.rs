@@ -3,6 +3,7 @@
 //!
 //! - [`applied`]: 応募が来ている求人
 //! - [`similar`]: この取引に近い顧客・職種の、弊社の応募獲得実績
+//! - [`proactive`]: 成績が芳しくない案件に、先に出す提案（担当ごとに 3 件まで）
 //!
 //! 材料は求人の索引（メモリにある控え。求人を読み直さない）で、HubSpot を新しく読むのは期間の応募だけ。
 //! 応募者の氏名・電話・メールは読まない。
@@ -12,6 +13,8 @@ use chrono::{Days, NaiveDate};
 use ts_rs::TS;
 pub(crate) mod applied;
 pub(crate) mod occupation;
+pub(crate) mod proactive;
+pub(crate) mod proactive_read;
 pub(crate) mod similar;
 
 /// 直近 52 週の実績の合計。求人の索引に、求人ごとに 1 つ持つ。
@@ -228,3 +231,5 @@ pub(crate) struct AskChoice {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod proactive_tests;

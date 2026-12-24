@@ -360,6 +360,17 @@ pub const NAV_DEFS: &[NavDef] = &[
         requires: Some(Feature::Ask),
         hidden: None,
     },
+    // 先回りの提案 (React 画面 /app/proactive)。質問と同じく、テスターだけに出す。
+    NavDef {
+        id: "proactive",
+        label: "先回りの提案",
+        title: Some("成績が芳しくない案件と、何をするとよいか（担当ごとに 3 件まで）"),
+        kind: NavKind::App,
+        target: "/app/proactive",
+        group: None,
+        requires: Some(Feature::Ask),
+        hidden: None,
+    },
     // 求人チェック (React 画面 /app/listing-check)。データ (`/api/listing-check/salary`) は案件管理と同じく
     // 会社ドメインの Google ログインの人にだけ返す。
     NavDef {
