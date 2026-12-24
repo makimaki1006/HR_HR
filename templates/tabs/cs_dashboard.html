@@ -6146,7 +6146,9 @@ const LEGACY_FLAGS = {
   "MTGが60〜89日空いている": "MTGが60日以上空いている",
   "MTGが30〜59日途絶": "MTGが30〜59日空いている",
   /* 2026-10-26 名札の呼び名を NPS から満足度に変えた。貼られた古い URL の絞り込みも開く */
-  "NPSが4以下": "満足度が4以下"
+  "NPSが4以下": "満足度が4以下",
+  /* 2026-12-25 31日目から付く名札なので、名前を数え方に合わせた */
+  "接触が30日以上空いている": "接触が30日を超えて空いている"
 };
 /* 満足度の名札の文字（サーバ routes.rs TEAM_FLAG_NPS_LOW と同じ。tests/consulting_view_rules.js が突き合わせる） */
 const FLAG_SATISFACTION_LOW = "満足度が4以下";
@@ -6154,7 +6156,7 @@ const FLAG_SHORT = {
   "満足度が4以下": "満足度4以下",
   "満了まで60日以内": "満了60日以内",
   "接触の記録が無い": "接触記録なし",
-  "接触が30日以上空いている": "接触30日以上空き",
+  "接触が30日を超えて空いている": "接触30日超の空き",
   "採用単価が同じ進捗の区分の1.5倍以上": "採用単価1.5倍以上",
   "担当が退職者のまま": "担当が退職者",
   "満了90日前でMTGが30日以上空いている": "満了90日前MTG30日以上空いている",
@@ -7033,13 +7035,19 @@ function renderFirstContract(D) {
   h += '<p class="muted">期限超過が多い順、同じなら開始日が古い順です。</p>';
   h += '<p class="muted">対象は稼働中で売上回数が1回の契約です。</p>';
   if (D.sales_unavailable) h += '<p role="status">売上回数を読めませんでした。少し待って読み直してください</p>';
-  if (!D.sales_unavailable && D.sales_failed_count > 0) h += '<p class="muted">売上回数を読めず対象から外した稼働中の契約 ' + num(D.sales_failed_count) + ' 件</p>';
-  if (D.sales_empty_count > 0) h += '<p class="muted">売上回数が空の稼働中の契約 ' + num(D.sales_empty_count) + ' 件</p>';
+  /* 担当で絞ったときは、その担当の契約だけで数える（ほかの担当の空欄で「対象未確定」にしない） */
+  const unresolved = D.sales_unresolved ? D.sales_unresolved.filter((u) => !owner || u.consultant === owner) : null;
+  const failedCount = unresolved ? unresolved.reduce((n, u) => n + u.failed, 0) : D.sales_failed_count;
+  const emptyCount = unresolved ? unresolved.reduce((n, u) => n + u.empty, 0) : D.sales_empty_count;
+  if (!D.sales_unavailable && failedCount > 0) h += '<p class="muted">売上回数を読めず対象から外した稼働中の契約 ' + num(failedCount) + ' 件</p>';
+  if (emptyCount > 0) h += '<p class="muted">売上回数が空の稼働中の契約 ' + num(emptyCount) + ' 件</p>';
   if (D.goals_available === false) h += '<p>目標は社内の Google ログインで見られます</p>';
-  const table = (source, title) => {
+  const table = (source, title, notStarted) => {
     const rows = (source || []).filter((r) => !owner || r.consultant === owner);
-    const incomplete = D.sales_unavailable || D.sales_failed_count > 0 || D.sales_empty_count > 0;
-    const count = incomplete && !rows.length ? (D.sales_unavailable || D.sales_failed_count > 0 ? "未取得" : "対象未確定")
+    const own = unresolved && unresolved.filter((u) => u.not_started === notStarted);
+    const failed = D.sales_unavailable || (own ? own.some((u) => u.failed > 0) : failedCount > 0);
+    const incomplete = failed || (own ? own.some((u) => u.empty > 0) : emptyCount > 0);
+    const count = incomplete && !rows.length ? (failed ? "未取得" : "対象未確定")
       : (incomplete ? "確認済み " : "") + num(rows.length) + " 件";
     let t = '<h2>' + title + '（' + count + '）</h2><div class="scroll"><table><caption>' + title + '</caption><thead><tr><th>案件</th><th>担当</th><th>開始〜満了</th>' + FIRST_GATE_HEADERS.map((label) => '<th>' + label + '</th>').join('') + '<th>初回MTGの目標</th></tr></thead><tbody>';
     t += rows.map((r) => {
@@ -7055,7 +7063,7 @@ function renderFirstContract(D) {
     }).join('');
     return t + '</tbody></table></div>' + (rows.length || incomplete ? '' : '<p>該当する契約は0件です。</p>');
   };
-  return h + table(D.rows, '初回契約') + table(D.not_started, '開始前の初回契約');
+  return h + table(D.rows, '初回契約', false) + table(D.not_started, '開始前の初回契約', true);
 }
 function wireFirstContract() {
   const select = document.getElementById('first-consultant');
@@ -8395,7 +8403,7 @@ function setFresh(meta) {
   if (!box) return;
   const zoomNote = meta && meta.zoom_status === "stale" ? "Zoom 開催記録は前回取得分を表示しています" +
     (meta.zoom_last_success_at ? "（最終取得 " + esc(meta.zoom_last_success_at) + "）" : "") + "。"
-    : meta && meta.zoom_status === "missing" ? "Zoom 開催記録は未取得です。接触回数・接触率は判定できません。" : "";
+    : meta && meta.zoom_status === "missing" ? "Zoom 開催記録は未取得です。接触回数・接触率は判定できません。注意が2つ以上・MTGが60日以上空いている・手が回っていない案件の件数も、実際と違うことがあります。" : "";
   const src = meta && meta.source_as_of;      /* HubSpot から落とした時刻 */
   const srcAge = meta && meta.source_age_days;
   const gen = meta && meta.generated_at;      /* シートを作り直した時刻 */

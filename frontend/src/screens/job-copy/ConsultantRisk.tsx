@@ -7,6 +7,8 @@ import { ProposalMemo } from './ProposalMemo';
 import { contractWriteApi } from './dealContractApi';
 import { NextTodoButton, OverdueBadge, UnlinkedMtgLink, overdueDays } from './NextTodo';
 import { ownerParams } from './OwnerTodo';
+import { zoomNote } from '../../shared/zoomNote';
+import type { ZoomMeta } from '../../shared/zoomNote';
 import { backoff, runWhenDue } from '../../shared/preparingRetry';
 import { navigateJobCopy, rememberDealName, updateJobCopyQuery, useJobCopySearch } from './navigation';
 import { formatDateJst } from './format';
@@ -17,7 +19,7 @@ import './home.css';
 import { ContractCountMark } from './ContractCountMark';
 export interface RiskFlag { key: string; label: string; new: boolean; since: string | null; /** 札を短くしたときの全文（MTGの前向きな話）。 */ full?: string }
 export interface RiskRow { contract_count?: number | null; recontract?: boolean; deal_id: string; name: string; company: string | null; consultant: string; flags: string[]; risk_flags: RiskFlag[]; good_flags?: RiskFlag[]; /** MTGが60日以上空いていて、同じ会社に案件へ結び付いていないMTG録画がある。 */ mtg_unlinked?: boolean; days_left: number | null; days_since_contact: number | null; /** 接触の記録を読めていないときは null。 */ n_contact?: number | null; mtg_last: string | null; actionyotei: string | null; actionnaiyou: string | null; /** 案件一覧から開くときの最後の接触（一覧と同じ値を出す）。 */ list_contact?: { date: string | null; status: 'ready' | 'outside' | 'unavailable' | 'none' } }
-export interface RiskResponse { status: string; data_day: string | null; previous_day: string | null; comparison: 'ready' | 'first' | 'unavailable'; rows: RiskRow[]; refreshing?: boolean; refresh_failed?: boolean }
+export interface RiskResponse extends ZoomMeta { status: string; data_day: string | null; previous_day: string | null; comparison: 'ready' | 'first' | 'unavailable'; rows: RiskRow[]; refreshing?: boolean; refresh_failed?: boolean }
 export function riskGroups(data: RiskResponse) {
   if (data.comparison !== 'ready') return [{ title: 'アラート案件の一覧', rows: data.rows }];
   return [{ title: '新しくタグが付いた案件', rows: data.rows.filter(r => r.risk_flags.some(f => f.new)) }, { title: '前回から続いている案件', rows: data.rows.filter(r => !r.risk_flags.some(f => f.new)) }];
@@ -145,9 +147,13 @@ export function ConsultantRisk({ good = false }: { good?: boolean }) {
   const includeSingle = !good && new URLSearchParams(search).get('risk_all') === '1';
   const shown = ready ? (good || includeSingle ? ready.rows : ready.rows.filter(r => r.flags.length >= RISK_MIN_FLAGS)) : [];
   const singles = ready ? ready.rows.length - ready.rows.filter(r => r.flags.length >= RISK_MIN_FLAGS).length : 0;
-  const view = ready ? { ...ready, rows: shown } : null;
+  // Zoom を一度も読めていない間は接触・MTG の注意を確かめられないので、「順調」を出さない (サーバも案件を返さない)。
+  const unread = good && ready?.zoom_status === 'missing';
+  const zoom = ready ? zoomNote(ready) : '';
+  const view = ready && !unread ? { ...ready, rows: shown } : null;
   const row = ready?.rows.find(r => r.deal_id === selected);
-  return <div className={row && side ? 'jc-page cr-split' : 'jc-page'}><main className="cr-main" id="job-details"><header><div><h1>{title}{good && ready && <small> {ready.rows.length}件</small>}</h1>{ready && <p className="cr-asof">{formatDateJst(ready.data_day, '集計日不明')}のデータ{ready.previous_day ? ` ／ 前回：${formatDateJst(ready.previous_day)}` : ''}</p>}{ready && !good && (ready.comparison === 'first' || ready.comparison === 'unavailable') && <InfoTip label="前回との比較"><p>{ready.comparison === 'first' ? '前回と比べられるのは明日のデータからです。' : '前回との比較を取得できないため、一覧で表示しています。'}</p></InfoTip>}</div><button className="jc-button" onClick={() => { setReload(n => n + 1); }}>再読み込み</button></header>
+  return <div className={row && side ? 'jc-page cr-split' : 'jc-page'}><main className="cr-main" id="job-details"><header><div><h1>{title}{good && ready && <small> {unread ? '未取得' : `${String(ready.rows.length)}件`}</small>}</h1>{ready && <p className="cr-asof">{formatDateJst(ready.data_day, '集計日不明')}のデータ{ready.previous_day ? ` ／ 前回：${formatDateJst(ready.previous_day)}` : ''}</p>}{ready && !good && (ready.comparison === 'first' || ready.comparison === 'unavailable') && <InfoTip label="前回との比較"><p>{ready.comparison === 'first' ? '前回と比べられるのは明日のデータからです。' : '前回との比較を取得できないため、一覧で表示しています。'}</p></InfoTip>}</div><button className="jc-button" onClick={() => { setReload(n => n + 1); }}>再読み込み</button></header>
+    {zoom && <p className="cr-zoom" role="status">{zoom}</p>}{unread && <p>順調な案件は未取得です。Zoom 開催記録を読めるまで出しません。時間を置いて再読み込みしてください。</p>}
     {ready && !good && <p className="cr-scope" role="note"><label><input type="checkbox" checked={includeSingle} onChange={e => { updateJobCopyQuery({ risk_all: e.target.checked ? '1' : null }, 'replace'); }} /> タグが1つだけの案件も出す</label> <span>{includeSingle ? `タグが1つだけの案件 ${String(singles)}件を含めて ${String(shown.length)}件を出しています。` : `タグが2つ以上の案件 ${String(shown.length)}件を出しています（コンサルKPIの画面にある「今日」と同じ基準）。タグが1つだけの案件 ${String(singles)}件は出していません。`}</span></p>}
     {error && <p role="alert">{title}を読み込めませんでした。再読み込みしてください。</p>}{!error && (!data || data.status === 'preparing') && <p role="status">案件を集計しています…</p>}{data?.status === 'failed' && <p role="alert">案件を取得できませんでした。再読み込みしてください。</p>}
     {ready?.refresh_failed && <p>前に取得した担当と予定を表示しています。</p>}

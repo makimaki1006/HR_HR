@@ -125,6 +125,23 @@ it.each([
   if (state.sales_empty_count) expect(screen.getByText('売上回数が空の稼働中の契約 3 件')).toBeTruthy();
 });
 
+it('ほかの担当に売上回数が空の契約があっても、絞った担当の0件は0件と出す', async () => {
+  const sales_unresolved = [{ consultant: '架空の担当乙', not_started: false, failed: 0, empty: 1 }];
+  const body = { ...response, sales_empty_count: 1, sales_unresolved, rows: [], not_started: [] };
+  vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } }))));
+  render(<FirstContractView route={parseRoute('?view=first&c=架空の担当甲')} go={vi.fn()} />);
+  expect(await screen.findByRole('heading', { name: '初回契約（0 件）' })).toBeTruthy();
+  expect(screen.queryByText(/売上回数が空の稼働中の契約/)).toBeNull();
+  cleanup();
+  render(<FirstContractView route={parseRoute('?view=first&c=架空の担当乙')} go={vi.fn()} />);
+  expect(await screen.findByRole('heading', { name: '初回契約（対象未確定）' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: '開始前の初回契約（0 件）' })).toBeTruthy();
+});
+
+it('古い名前の注意で絞った URL も開く', () => {
+  expect(parseRoute('?view=board&flag=接触が30日以上空いている').flag).toBe('接触が30日を超えて空いている');
+});
+
 it('期限が無い・関門が無い場合は判定できず、達成済みは期限不要', () => {
   expect(firstGateStatus(undefined)).toEqual({ text: '判定できない', tone: 'unknown' });
   expect(firstGateStatus({ label: '面接', achieved: false, overdue: false, deadline: null, text: '未達' }).text).toBe('判定できない');

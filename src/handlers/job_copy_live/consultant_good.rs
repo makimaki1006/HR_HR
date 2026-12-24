@@ -107,6 +107,17 @@ fn good_rows(
     });
     rows
 }
+/// 応答。Zoom の開催記録を一度も読めていない間は、接触・MTG の注意を確かめられず、アラート案件に入る
+/// 案件まで「順調」に出てしまうので、案件を出さない (画面は `zoom_status` を見て「未取得」と出す)。
+fn body(sheets: &cs::Sheets, day: Option<NaiveDate>, rows: Vec<Value>) -> Value {
+    let rows = if sheets.contacts_known() {
+        rows
+    } else {
+        vec![]
+    };
+    json!({"status":"ready","data_day":day.map(|d| d.to_string()),"rows":rows,
+        "zoom_status":sheets.zoom_status(),"zoom_last_success_at":sheets.zoom_last_success_at()})
+}
 pub(super) async fn read(
     State(state): State<Arc<AppState>>,
     Extension(access): Extension<Access>,
@@ -125,17 +136,18 @@ pub(super) async fn read(
             .map_err(|_| ReadError(StatusCode::SERVICE_UNAVAILABLE, "consulting_unavailable"))?;
         // コンサルKPI と同じシートを読むので「見ている」に数える (古ければ取り直す。画面は 120 秒待つので上限付きで待つ)
         cs::note_view(Some(cs::VIEW_WAIT)).await;
-        let sheets = cs::load(&cq.client, &cq.store)
-            .await
-            .map_err(|_| ReadError(StatusCode::SERVICE_UNAVAILABLE, "consulting_unavailable"))?;
+        let sheets =
+            Arc::new(cs::load(&cq.client, &cq.store).await.map_err(|_| {
+                ReadError(StatusCode::SERVICE_UNAVAILABLE, "consulting_unavailable")
+            })?);
         let day = cs::data_as_of(&sheets.meta).and_then(|d| cs::date10(&d));
         let today = day.unwrap_or_else(|| owner_todo::today(chrono::Utc::now()));
-        let copy = snapshot.clone();
+        let (copy, read) = (snapshot.clone(), sheets.clone());
         let mut rows = tokio::task::spawn_blocking(move || {
             good_rows(
-                consultant_risk::rows(&sheets, today, &copy),
+                consultant_risk::rows(&read, today, &copy),
                 &apps,
-                &positives(&sheets, today),
+                &positives(&read, today),
             )
         })
         .await
@@ -159,7 +171,10 @@ pub(super) async fn read(
                     json!(snapshot.action_label(deal.assignment.actionnaiyou.as_deref()));
             }
         }
-        json!({"status":"ready","data_day":day.map(|d| d.to_string()),"rows":rows,"refreshing":view.refreshing || refreshing,"refresh_failed":view.failed || failed})
+        let mut body = body(&sheets, day, rows);
+        body["refreshing"] = json!(view.refreshing || refreshing);
+        body["refresh_failed"] = json!(view.failed || failed);
+        body
     } else {
         json!({"status":if view.failed {"failed"} else {"preparing"}})
     };
@@ -198,6 +213,25 @@ mod tests {
             meta: empty,
             all_cached: true,
         }
+    }
+    /// Zoom を一度も読めていない間は、案件を出さず「未取得」の印を返す。前の値があるときは、その時刻も返す。
+    #[test]
+    fn unread_zoom_returns_no_deals_and_says_so() {
+        let mut sheets = sheets();
+        let day = NaiveDate::from_ymd_opt(2026, 10, 19);
+        let rows = vec![json!({"deal_id":"101"})];
+        let missing = body(&sheets, day, rows.clone());
+        assert_eq!(missing["zoom_status"], "missing");
+        assert_eq!(missing["zoom_last_success_at"], Value::Null);
+        assert_eq!(missing["rows"], json!([]));
+        sheets.zoom_mtg = sheet(&["deal_id", "date", "kind"], &[]);
+        sheets.zoom_stale = true;
+        let stale = body(&sheets, day, rows.clone());
+        assert_eq!(stale["zoom_status"], "stale");
+        assert!(stale["zoom_last_success_at"].is_string());
+        assert_eq!(stale["rows"], json!(rows));
+        sheets.zoom_stale = false;
+        assert_eq!(body(&sheets, day, rows)["zoom_status"], "ready");
     }
     #[test]
     fn application_and_cpa_boundaries_and_all_labels() {

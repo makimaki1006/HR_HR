@@ -35,6 +35,18 @@ pub(super) fn rows(
         })
         .collect()
 }
+/// 応答。Zoom の開催記録を読めたかの印も返す (画面はコンサルKPI と同じ注記を出す)。
+fn body(
+    sheets: &cs::Sheets,
+    day: Option<String>,
+    previous_day: Option<String>,
+    compared: bool,
+    rows: Vec<Value>,
+) -> Value {
+    json!({"status":"ready","data_day":day,"previous_day":previous_day,
+        "comparison":if previous_day.is_some(){"ready"}else if compared{"first"}else{"unavailable"},"rows":rows,
+        "zoom_status":sheets.zoom_status(),"zoom_last_success_at":sheets.zoom_last_success_at()})
+}
 pub(super) async fn read(
     State(state): State<Arc<AppState>>,
     Extension(access): Extension<Access>,
@@ -54,14 +66,16 @@ pub(super) async fn read(
         .map_err(|_| ReadError(StatusCode::SERVICE_UNAVAILABLE, "consulting_unavailable"))?;
     // コンサルKPI と同じシートを読むので「見ている」に数える (古ければ取り直す。画面は 120 秒待つので上限付きで待つ)
     cs::note_view(Some(cs::VIEW_WAIT)).await;
-    let sheets = cs::load(&cq.client, &cq.store)
-        .await
-        .map_err(|_| ReadError(StatusCode::SERVICE_UNAVAILABLE, "consulting_unavailable"))?;
+    let sheets = Arc::new(
+        cs::load(&cq.client, &cq.store)
+            .await
+            .map_err(|_| ReadError(StatusCode::SERVICE_UNAVAILABLE, "consulting_unavailable"))?,
+    );
     let day = cs::data_as_of(&sheets.meta).and_then(|d| cs::date10(&d));
     let today = day.unwrap_or_else(|| owner_todo::today(chrono::Utc::now()));
     let complete = sheets.contacts_known();
-    let snapshot_copy = snapshot.clone();
-    let rows = tokio::task::spawn_blocking(move || rows(&sheets, today, &snapshot_copy))
+    let (snapshot_copy, read) = (snapshot.clone(), sheets.clone());
+    let rows = tokio::task::spawn_blocking(move || rows(&read, today, &snapshot_copy))
         .await
         .map_err(|_| ReadError(StatusCode::INTERNAL_SERVER_ERROR, "consulting_unavailable"))?;
     let all_flags = rows
@@ -123,12 +137,10 @@ pub(super) async fn read(
             row
         })
         .collect();
-    Ok((
-        [(header::CACHE_CONTROL, "private, no-store")],
-        Json(
-            json!({"status":"ready","data_day":day,"previous_day":previous_day,"comparison":if previous_day.is_some(){"ready"}else if comparison.is_some(){"first"}else{"unavailable"},"rows":output,"refreshing":view.refreshing,"refresh_failed":view.failed}),
-        ),
-    ))
+    let mut body = body(&sheets, day, previous_day, comparison.is_some(), output);
+    body["refreshing"] = json!(view.refreshing);
+    body["refresh_failed"] = json!(view.failed);
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(body)))
 }
 
 #[cfg(test)]
@@ -213,5 +225,19 @@ mod tests {
             contacted[0]["flags"],
             json!(["満了まで60日以内", "担当が退職者のまま"])
         );
+        // Zoom の開催記録を読めたかを、案件と一緒に返す
+        let status = |sheets: &cs::Sheets| {
+            let body = body(sheets, None, None, false, contacted.clone());
+            assert_eq!(body["rows"], json!(contacted));
+            (
+                body["zoom_status"].clone(),
+                body["zoom_last_success_at"].is_string(),
+            )
+        };
+        assert_eq!(status(&sheets), (json!("ready"), true));
+        sheets.zoom_stale = true;
+        assert_eq!(status(&sheets), (json!("stale"), true));
+        sheets.zoom_mtg = sheet(&[], &[]);
+        assert_eq!(status(&sheets), (json!("missing"), false));
     }
 }

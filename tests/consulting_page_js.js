@@ -2998,6 +2998,12 @@ check("初回契約", "売上回数の未取得と部分失敗と空欄を表示
   t.R('__first.sales_unavailable=false; __first.sales_failed_count=2; __first.sales_empty_count=3');
   h = t.R('renderFirstContract(__first)');
   if (!h.includes('売上回数を読めず対象から外した稼働中の契約 2 件') || !h.includes('売上回数が空の稼働中の契約 3 件')) throw new Error('失敗と空欄の件数が違う');
+  t.R('__first.sales_failed_count=0; __first.sales_empty_count=1; __first.sales_unresolved=[{consultant:"架空の担当乙",not_started:false,failed:0,empty:1}]; boardFilter.consultant="架空の担当甲"');
+  h = t.R('renderFirstContract(__first)');
+  if (!h.includes('初回契約（0 件）') || h.includes('対象未確定')) throw new Error('ほかの担当の空欄で、絞った担当の0件が対象未確定になる');
+  t.R('boardFilter.consultant="架空の担当乙"');
+  h = t.R('renderFirstContract(__first)');
+  if (!h.includes('<h2>初回契約（対象未確定）') || !h.includes('開始前の初回契約（0 件）')) throw new Error('空欄のある担当が対象未確定にならない');
 });
 
 check("Zoom", "欠測と前回取得時刻を鮮度欄に表示し、再取得成功で案内を消す", () => {

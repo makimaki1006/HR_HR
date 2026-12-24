@@ -29,13 +29,19 @@ export const VIEWS: { key: View; label: string; note: string; group: string }[] 
   { key: 'results', label: '成果と継続', note: '月に1回、継続・成果・記録の確認', group: '月1の確認' },
 ];
 
+/** 名前を変えた注意。貼られた古い URL の絞り込みも開く (旧画面の LEGACY_FLAGS と同じ) */
+const LEGACY_FLAGS: Record<string, string | undefined> = {
+  '接触が30日以上空いている': '接触が30日を超えて空いている',
+};
+
 export function parseRoute(search: string): Route {
   const q = new URLSearchParams(search);
   const v = q.get('view');
   const view: View = v === 'first' || v === 'today' || v === 'board' || v === 'detail' || v === 'customer' || v === 'renewal' || v === 'results' ? v : 'team';
   const filter = q.get('todayFilter');
   const todayFilter = filter === 'today' || filter === 'soon' || filter === 'started' || filter === 'before' || filter === 'flags2' ? filter : '';
-  return { view, todayFilter, c: q.get('c') ?? '', flag: q.get('flag') ?? '', band: q.get('band') ?? '', id: q.get('id') ?? '', houjin: q.get('houjin') ?? '' };
+  const flag = q.get('flag') ?? '';
+  return { view, todayFilter, c: q.get('c') ?? '', flag: LEGACY_FLAGS[flag] ?? flag, band: q.get('band') ?? '', id: q.get('id') ?? '', houjin: q.get('houjin') ?? '' };
 }
 
 export function routeHref(route: Route): string {

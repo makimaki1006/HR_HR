@@ -3,7 +3,7 @@ use super::{date10, Deal, Sheets};
 use chrono::{Duration, NaiveDate};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 /// 開始前の MTG を見る幅（日）。2026-11-10 ユーザー決定で 14 日（仮の 30 日から変更）。
@@ -241,13 +241,27 @@ pub fn build_first_contract(sheets: &Sheets, today: NaiveDate, sales: &SalesSnap
     let eligible = rows.iter().filter(|r| r["past_expiry"] != true);
     let mut missing = 0;
     let mut failed = 0;
+    // 初回契約か決められない契約を、担当と「開始前か」ごとに数える (担当で絞った表の「対象未確定」に使う)
+    let mut unresolved: BTreeMap<(String, bool), (usize, usize)> = BTreeMap::new();
     let mut population_size = 0;
     for row in eligible {
         population_size += 1;
         match sales.values.get(row["deal_id"].as_str().unwrap_or("")) {
             Some(None) => missing += 1,
             None => failed += 1,
-            _ => {}
+            Some(Some(_)) => continue,
+        }
+        let read = sales
+            .values
+            .contains_key(row["deal_id"].as_str().unwrap_or(""));
+        let owner = row["consultant"].as_str().unwrap_or("").to_string();
+        let n = unresolved
+            .entry((owner, row["not_started"] == true))
+            .or_default();
+        if read {
+            n.1 += 1;
+        } else {
+            n.0 += 1;
         }
     }
     let mut rows: Vec<Value> = rows
@@ -278,7 +292,10 @@ pub fn build_first_contract(sheets: &Sheets, today: NaiveDate, sales: &SalesSnap
         .filter(|s| !s.is_empty())
         .collect();
     json!({"meta": meta, "sales_unavailable": failed > 0 && failed == population_size,
-        "sales_failed_count": failed, "sales_empty_count": missing, "consultants": consultants, "not_started": rows.iter().filter(|r| r["not_started"] == true).collect::<Vec<_>>(),
+        "sales_failed_count": failed, "sales_empty_count": missing,
+        "sales_unresolved": unresolved.iter().map(|((owner, before), (failed, empty))| json!({
+            "consultant": owner, "not_started": before, "failed": failed, "empty": empty})).collect::<Vec<_>>(),
+        "consultants": consultants, "not_started": rows.iter().filter(|r| r["not_started"] == true).collect::<Vec<_>>(),
         "rows": rows.iter().filter(|r| r["not_started"] != true).collect::<Vec<_>>()})
 }
 
@@ -750,6 +767,11 @@ mod tests {
         assert_eq!(body["not_started"].as_array().unwrap().len(), 1);
         assert_eq!(body["sales_empty_count"], 1);
         assert_eq!(body["sales_failed_count"], 1);
+        // 担当と「開始前か」ごとの内訳。合計は上の 2 つと同じ
+        assert_eq!(
+            body["sales_unresolved"],
+            json!([{"consultant":"","not_started":false,"failed":1,"empty":1}])
+        );
         assert_eq!(body["sales_unavailable"], false);
         let (mut rows, _) = super::super::routes::deal_rows(&sh, today);
         attach_gates(&mut rows, &sh, today, &sales);

@@ -71,6 +71,7 @@ describe('鮮度の帯の自動更新の案内', () => {
 it('Zoom の欠測、前回取得時刻、正常に戻った状態を表示する', () => {
   const { rerender } = render(<Fresh meta={{ zoom_status: 'missing' }} />);
   expect(screen.getByRole('status').textContent).toContain('Zoom 開催記録は未取得');
+  for (const word of ['注意が2つ以上', 'MTGが60日以上空いている', '手が回っていない案件']) expect(screen.getByRole('status').textContent).toContain(word);
   rerender(<Fresh meta={{ ...old, zoom_status: 'stale', zoom_last_success_at: '2026-12-02T02:00:00Z' }} />);
   expect(screen.getByRole('status').textContent).toContain('前回取得分を表示しています（最終取得 2026-12-02T02:00:00Z）');
   rerender(<Fresh meta={{ ...old, zoom_status: 'ready' }} />);

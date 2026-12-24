@@ -4483,7 +4483,7 @@ check("M-12: 帯（svgStack）の中の文字は、空（--sora）の上でも 4
 
 /* ================================================================ 段2 表と図（2026-09-28）: A / M-8 / M-11 / S-2 の残り */
 check("段2 A: 今日動く先の注意は短い書き方（正式名は title と決まりごとの畳み）を詰めた枡（tag c）で 25.5em の列（wf）に並べる。案件一覧も同じ短い注意で2つまで", () => {
-  const row = TD_ROW({ deal_id: "a1", name: "案件A", n_flags: 5, flags: ["満足度が4以下", "接触が30日以上空いている",
+  const row = TD_ROW({ deal_id: "a1", name: "案件A", n_flags: 5, flags: ["満足度が4以下", "接触が30日を超えて空いている",
     "採用単価が同じ進捗の区分の1.5倍以上", "MTGが60日以上空いている", "採用目標の半分に届いていない"] });
   const odd = TD_ROW({ deal_id: "a2", name: "案件B", n_flags: 1, flags: ["見たことのない注意"] });
   ctx.__A1 = { rows: [row, odd], expiring_this_week: [], started_this_week: [],
@@ -5374,7 +5374,7 @@ check("09 の 3章 2: 案件一覧の契約総額の区分。金額が空はど�
 
 check("今日の札「接触の記録が無い」の分母（開始済み）と、押した先の件数の行（開始前を含む稼働中）をつなぐ", () => {
   const reset = 'boardFilter = { consultant: "", flag: "", expiry: "", q: "", band: "", view: "", amount: "" }; boardShowAll = false;';
-  const meta = Object.assign({}, ctx.__BD.meta, { started_only_flags: ["接触の記録が無い", "接触が30日以上空いている"] });
+  const meta = Object.assign({}, ctx.__BD.meta, { started_only_flags: ["接触の記録が無い", "接触が30日を超えて空いている"] });
   ctx.__BS = { meta, rows: [
     { deal_id: "s1", name: "済1", consultant: "田中", flags: ["接触の記録が無い"], amount: 1 },
     { deal_id: "s2", name: "済2", consultant: "田中", flags: [], amount: 1 },
@@ -5777,7 +5777,7 @@ check("共通部品: カードの説明全文をHTMLなしのtitleに残す", ()
   ok(h.includes('<b>対象40件</b><br>30件未満'), "説明本文が消えている");
 });
 check("共通部品: 注意は赤・山吹・その他の順に2つまで、残りと全文も残す", () => {
-  const flags = ["採用目標の半分に届いていない", "接触が30日以上空いている", "MTGが60日以上空いている", "満足度が4以下"];
+  const flags = ["採用目標の半分に届いていない", "接触が30日を超えて空いている", "MTGが60日以上空いている", "満足度が4以下"];
   const h = run('tags(' + JSON.stringify(flags) + ')');
   ok(h === run('tagsShort(' + JSON.stringify(flags) + ')'), "注意の表示が共通でない");
   ok((h.match(/<abbr /g) || []).length === 2 && h.includes('>他2</span>'), "2つと残りの数でない");
@@ -5785,7 +5785,7 @@ check("共通部品: 注意は赤・山吹・その他の順に2つまで、残�
   ok(h.indexOf('>満足度4以下</abbr>') < h.indexOf('>MTG60日以上空いている</abbr>'), "満足度の名札が先頭でない");
   const more = h.match(/class="tag c more" title="([^"]*)"/)[1];
   for (const f of flags) ok(more.includes(f), "全文が無い: " + f);
-  const pair = run('tags(["採用目標の半分に届いていない", "接触が30日以上空いている"])');
+  const pair = run('tags(["採用目標の半分に届いていない", "接触が30日を超えて空いている"])');
   ok(pair.indexOf('>接触30日以上空き</abbr>') < pair.indexOf('>採用目標の半分未満</abbr>') && !pair.includes('>他'), "山吹が先でないか2つでも残りの印が出る");
 });
 

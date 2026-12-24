@@ -6334,12 +6334,12 @@ fn act_views_are_defined_by_the_deal_flags() {
     for r in rows {
         let f = &r["flags"];
         let views = &r["views"];
-        let contact = has_str(f, "接触の記録が無い") || has_str(f, "接触が30日以上空いている");
+        let contact = has_str(f, "接触の記録が無い") || has_str(f, "接触が30日を超えて空いている");
         let want_top = has_str(f, "満了まで60日以内")
             && contact
             && r["amount"].as_f64().is_some_and(|a| a >= 500_000.0);
         let want_silent = has_str(f, "接触の記録が無い")
-            || (has_str(f, "接触が30日以上空いている")
+            || (has_str(f, "接触が30日を超えて空いている")
                 && r["days_since_contact"].as_i64().is_some_and(|x| x > 90));
         // 初回契約は売上回数が1回（first_sales）。この fixture では継続0回と同じ集合にしてある
         assert_eq!(
@@ -7190,7 +7190,7 @@ fn 開始前に立てない名札は開始前の行に無く今日の札の分�
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert_eq!(only, ["接触の記録が無い", "接触が30日以上空いている"]);
+    assert_eq!(only, ["接触の記録が無い", "接触が30日を超えて空いている"]);
     let rows = b["rows"].as_array().unwrap();
     let pre: Vec<&Value> = rows.iter().filter(|r| r["not_started"] == true).collect();
     assert!(

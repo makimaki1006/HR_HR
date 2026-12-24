@@ -260,7 +260,7 @@ fn zoom_changes_flags_using_the_production_aggregation() {
         changed,
         vec![
             ("MTGが60日以上空いている".into(), 77, 76),
-            ("接触が30日以上空いている".into(), 69, 68),
+            ("接触が30日を超えて空いている".into(), 69, 68),
         ]
     );
     assert_eq!(
