@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>通話の判定のフロー</title>
+<style>
+  :root { --ink:#1f2328; --sub:#57606a; --line:#d0d7de; --paper:#fbfaf7; --note:#fdf6d8; }
+  body { background:var(--paper); color:var(--ink); font-family:"Hiragino Sans","Noto Sans JP",sans-serif; line-height:1.75; margin:0; }
+  main { max-width:1180px; margin:0 auto; padding:40px 24px 80px; }
+  h1 { font-size:24px; border-bottom:2px solid var(--ink); padding-bottom:8px; margin-bottom:4px; }
+  .meta { color:var(--sub); font-size:13px; margin-bottom:24px; }
+  h2 { font-size:19px; margin-top:48px; border-left:5px solid var(--ink); padding-left:10px; }
+  h3 { font-size:16px; margin-top:28px; }
+  figure { background:#fff; border:1px solid var(--line); margin:16px 0; padding:16px; overflow-x:auto; }
+  figcaption { font-size:14px; border-top:1px solid var(--line); margin-top:12px; padding-top:10px; }
+  table { border-collapse:collapse; width:100%; font-size:14px; background:#fff; margin:12px 0; }
+  th, td { border:1px solid var(--line); padding:6px 8px; vertical-align:top; text-align:left; }
+  th { background:#f0f0ec; }
+  .legend { font-size:13px; }
+  .legend span { display:inline-block; padding:2px 10px; margin:0 6px 6px 0; border:1px solid; }
+  .l1 { background:#fff4e5; border-color:#c77700; } .l2 { background:#eef4fb; border-color:#3b6ea5; } .l3 { background:#f2f2f2; border-color:#888; }
+  .l4 { background:#fbeaea; border-color:#b42318; } .l5 { background:#fff; border-color:#b42318; border-style:dashed; } .l6 { background:#f4f0fb; border-color:#7a5aa8; }
+  .obs { background:var(--note); border:1px solid #e3d48a; padding:10px 14px; margin:10px 0; }
+  .obs b { display:block; }
+  code { background:#f0f0ec; padding:0 4px; font-size:13px; }
+  .small { font-size:13px; color:var(--sub); }
+</style>
+</head>
+<body>
+<main>
+<h1>通話の判定のフロー（MiniMax を使う部分）</h1>
+<div class="meta">2026-12-05 改訂（Codex gpt-6-astra のコード照合レビューの指摘を反映）。対象はブランチ feat/talk-review-script-checks のコード。トークの判定は試作 v12 を移したもの（未マージ）。図は表示のときに Mermaid（cdn.jsdelivr.net）を読み込むので、ネットにつながっていないと描かれない。</div>
+
+<div class="legend">
+<span class="l1">MiniMax が答える段</span><span class="l2">コードが決める段・検査</span><span class="l3">外のデータ（Zoom・HubSpot・監査 Turso）</span><span class="l6">待つ（決まった時間まで）</span><span class="l4">その項目・その電話を判定しない</span><span class="l5">行ごと後でやり直す</span>
+<br>実線 = 処理の順番。点線 = 失敗・待ちのときの行き先。二重線の枠 = 中に段がある処理（別の図で詳しく描く）。
+</div>
+
+<h2>1. 全体図（営業の管理者向け）</h2>
+<figure>
+<pre class="mermaid">
+flowchart LR
+  classDef llm fill:#fff4e5,stroke:#c77700,color:#1f2328
+  classDef code fill:#eef4fb,stroke:#3b6ea5,color:#1f2328
+  classDef ext fill:#f2f2f2,stroke:#888,color:#1f2328
+
+  CALL[つながった発信]:::ext --> CJ[接触の判定<br>担当者と話せたか<br>日程を出した回数]:::llm
+  CJ --> K1[接触数・接触率<br>日程切り本数]:::code
+  CJ -- 話せた電話 --> GJ[[トークの判定<br>10 項目]]:::llm
+  GJ --> K2[項目ごとの<br>できていない割合]:::code
+  APO[HubSpot<br>アポ日確定の記録]:::ext --> HJ[ヒアリング<br>予算・時期・判断する人など]:::llm
+  HJ --> RANK[[取引ごとの<br>アポのランク]]:::code
+  GJ -- アポを取った電話を選ぶ --> RANK
+  APO -- 判定の行が無い電話も<br>ランクのために判定する --> GJ
+  RANK --> OUT[HubSpot に保存<br>S・A は Slack]:::ext
+  APO --> AJ[アポの自動判定<br>既定 OFF]:::llm --> OUT2[HubSpot の apo_ai_*]:::ext
+</pre>
+<figcaption>MiniMax が文字起こしを読むのは 4 か所。接触の判定の結果は接触数・日程切り本数に、トークの判定の結果は項目ごとの割合に、ヒアリングの答えはアポのランクに使う。アポのランクのためには、話せなかった電話・アポ取り以外の電話でもトークの判定をすることがある（その電話は項目の割合には入らない）。アポの自動判定は別の流れで、今は動かしていない設定が既定。</figcaption>
+</figure>
+
+<h3>4 か所の比較</h3>
+<table>
+<tr><th>流れ</th><th>MiniMax に呼ぶ単位</th><th>答えの検査</th><th>答えが合わないとき</th><th>通信の失敗</th><th>結果の置き場所</th></tr>
+<tr><td>接触の判定<br><code>contact.rs</code></td><td>1 本につき 1 回（文字起こしの先頭 8,000 字）</td><td>JSON から 2 つの値を読む。読めない回数は 0、上限 20 に丸める</td><td>contacted が読めなければ失敗扱い</td><td>行ごと後でやり直す（最大 8 回）。429 は全体で 60 秒待つ</td><td>監査 Turso <code>call_contact_marks</code></td></tr>
+<tr><td>トークの判定<br><code>graph.rs</code></td><td>段ごとに 1 回（N1 は票を集めるため最大 4 回）。試作の記録で 1 本平均 6 回</td><td>キー・選択肢・発言番号の範囲と話者・原文の一部か（表記ゆれは許す）・決まりの言葉</td><td>違反を添えて最大 2 回やり直させる。直らなければその段の事実を空にして次の段へ進む</td><td>1 回 180 秒で打ち切り 1 回だけ送り直す。ほかは 20・60・120 秒空けて再送。駄目なら行ごと後でやり直す（最大 8 回で失敗）。429 は全体で 60 秒待ち、回数に数えない</td><td>監査 Turso <code>call_talk_reviews</code></td></tr>
+<tr><td>ヒアリング<br><code>judge.rs</code></td><td>1 本につき 1 回</td><td>選択肢・真偽値・言語。根拠の発言番号から原文を写す</td><td>やり直させない。選択肢外の答えは空、外国語の detail は捨てて受け取る</td><td>送信は 3 回まで。駄目なら 1 時間後にやり直す</td><td>同じ行の項目</td></tr>
+<tr><td>アポの自動判定<br><code>apo_judge</code></td><td>1 取引につき 1 回（先頭 20,000 字）</td><td>JSON の形・条件の真偽値・理由の言語</td><td>形が崩れたら 1 回やり直し。言語は最大 2 回やり直し、最後は決まった文に置き換える</td><td>送信は 3 回まで。判定の失敗が 3 周続いたら <code>judge_failed</code></td><td>HubSpot の取引 <code>apo_ai_*</code></td></tr>
+</table>
+<p class="small">「1 回」は MiniMax に 1 つの問いを出す単位。送り直し（HTTP の再送）と、後の周回でのやり直しは別に数える。電話の練習（<code>call_practice</code>）は録音ではなく練習の会話の文字を前の 9 項目で判定するので、ここには入れていない。</p>
+
+<h2>2. 開発者向けの図</h2>
+
+<h3>2-1. 接触の判定と、トークの判定の行づくり</h3>
+<figure>
+<pre class="mermaid">
+flowchart TD
+  classDef llm fill:#fff4e5,stroke:#c77700,color:#1f2328
+  classDef code fill:#eef4fb,stroke:#3b6ea5,color:#1f2328
+  classDef ext fill:#f2f2f2,stroke:#888,color:#1f2328
+  classDef wait fill:#f4f0fb,stroke:#7a5aa8,color:#1f2328
+  classDef stop fill:#fbeaea,stroke:#b42318,color:#1f2328
+  classDef retry fill:#ffffff,stroke:#b42318,stroke-dasharray:5 4,color:#1f2328
+
+  subgraph W1 [接触の worker contact_worker.rs]
+    Z[Zoom 通話ログ<br>つながった発信]:::ext --> SC{新規営業か}:::code
+    SC -- BPO --> TX
+    SC -- 新規営業 --> ST{かけた時点の取引のステージ}:::code
+    ST -- アポ取りのステージ・取引なし --> TX
+    ST -- アポ取り以外 --> OOS[out_of_scope]:::code
+    ST -- 分からない<br>Call・関連がまだ --> SW[待つ<br>通話から 3 時間まで]:::wait
+    SW -. 3 時間を過ぎた .-> TX
+    TX[文字起こしを取る Zoom]:::ext --> SIDE{話者}:::code
+    TX -. まだ・一時的な失敗 .-> RT1[後でやり直す<br>最大 8 回]:::retry
+    TX -. 文字起こしできない・録音が消えた .-> UNA1[unavailable]:::stop
+    SIDE -- 営業だけ --> NOC[contacted=false<br>MiniMax を呼ばない]:::code
+    SIDE -- 先方だけ --> UNA2[unavailable<br>話者を分けられない]:::stop
+    SIDE -- 両方 --> CJ[接触の判定 1 回<br>contacted・date_proposals]:::llm
+    CJ --> MARK[(call_contact_marks)]:::ext
+    NOC --> MARK
+    OOS --> MARK
+  end
+
+  subgraph W2 [トークの worker worker.rs]
+    HC[HubSpot の Call<br>純正連携・10 秒以上]:::ext --> LK{接触の印と結び付ける<br>同じ担当者・3 分以内<br>最も近い未使用の印}:::code
+    MARK -. 読む .-> LK
+    LK -- contacted=1 --> Q[(行 queued)]:::ext
+    LK -- contacted=0・out_of_scope・unavailable --> SKIP[行を作らない]:::code
+    LK -- 印がまだ --> MW[待つ<br>印なし 6 時間・判定中 30 時間]:::wait
+    MW -. 期限を過ぎた .-> SKIP
+    Q --> QT{1 人 1 日の枠<br>判定済み+文字起こし待ち}:::code
+    QT -- 枠の中 新しい電話から --> P[(行 pending_transcript)]:::ext
+    QT -- 枠の外 --> Q
+    APOONLY[ランクの処理<br>候補の電話に行が無い<br>2-3 を参照]:::code --> P2[(行 apo_only<br>枠に数えない)]:::ext
+    P --> T2[文字起こし<br>HubSpot hrhr_transcript<br>無ければ Zoom から取って残す]:::ext
+    P2 --> T2
+    T2 -. まだ・一時的な失敗 .-> RT2[後でやり直す<br>最大 8 回]:::retry
+    T2 --> CK{両方の話者があるか<br>日本語の文字が半分以上か}:::code
+    CK -- いいえ --> UNA3[unavailable<br>speakers_not_separated・not_japanese]:::stop
+    CK -- はい --> GJ[[トークの判定 2-2]]:::llm
+  end
+</pre>
+<figcaption>接触の判定は、つながった発信すべてが入口（アポ取り以外の発信と、営業の声しかない通話は MiniMax を呼ばずに結果だけ残す）。トークの判定の行は接触した電話だけに作り、1 人 1 日の枠の中の電話から判定へ進める。もう 1 つの入口として、アポのランクの処理が、候補の電話に行が無いときに apo_only の行を作る（枠に数えず、項目の割合にも入れない）。</figcaption>
+</figure>
+
+<h3>2-2. トークの判定の段（graph.rs）</h3>
+<figure>
+<pre class="mermaid">
+flowchart TD
+  classDef llm fill:#fff4e5,stroke:#c77700,color:#1f2328
+  classDef code fill:#eef4fb,stroke:#3b6ea5,color:#1f2328
+  classDef ext fill:#f2f2f2,stroke:#888,color:#1f2328
+  classDef stop fill:#fbeaea,stroke:#b42318,color:#1f2328
+  classDef retry fill:#ffffff,stroke:#b42318,stroke-dasharray:5 4,color:#1f2328
+
+  subgraph ASK [どの段も同じ: 1 回の問い ask]
+    A1[MiniMax に問う]:::llm --> A2{コードで検査}:::code
+    A2 -- 違反 --> A3{違反の一覧が<br>前回と同じか<br>3 回目か}:::code
+    A3 -- いいえ --> A4[違反を添えて問い直す]:::code --> A1
+    A3 -- はい --> A5[この段は空 null]:::stop
+    A2 -- 合格 --> A6[コードで補正して返す]:::code
+  end
+
+  S([文字起こし・電話の日 JST]) --> N1Z{冒頭 40 発言に<br>先方の発言があるか}:::code
+  N1Z -- 無い --> NA
+  N1Z -- ある --> N1[N1 接続 ask<br>取り次ぎ・不在・答え・担当者が出たか]:::llm
+  N1 --> N1D[担当者が出た発言をコードで決める]:::code
+  N1D --> N1V{票の決め方<br>同じ答え 2 票ならすぐ決定<br>最大 4 回まで票を集める}:::code
+  N1V -- 票が足りない --> N1
+  N1V -- 多数決が同数・有効な票 0 --> NG[10 項目 判定できない]:::stop
+  N1V -- 出ていない --> NA[10 項目 該当なし<br>outcome=担当者不在]:::code
+  N1V -- 出た 発言 k<br>出た票が割れたら最も早い発言 --> N2[N2 打診 ask<br>発言 k〜最後の営業の打診]:::llm
+  N2 --> N2D[打診の形・何日後かをコードで<br>先方が先に言った日・了承後の時刻決めを外す]:::code
+  N2D --> N3[N3 入り ask<br>発言 k〜最初の打診<br>打診が無い・N2 が空なら最後まで]:::llm
+  N3 --> N3D[前回の時期を電話の日から数える<br>雇用形態だけの職種などを外す]:::code
+  N3D --> N4Z{N2 の打診}:::code
+  N4Z -- N2 が空 null --> N4N[N4 も空<br>MiniMax を呼ばない]:::code
+  N4Z -- 打診 0 件 --> N4E[返事なし<br>MiniMax を呼ばない]:::code
+  N4Z -- 打診あり --> N4S[打診ごとに返事と次の発言を<br>コードで切り出す]:::code
+  N4S -- 返事のある打診が無い --> N4E
+  N4S -- ある --> N4[N4 返事 ask<br>全部の打診をまとめて 1 回で<br>返事の種類・次の発言の種類]:::llm
+  N4 --> N4D[需要の否定・次の打診はコードで決める]:::code
+  N4D --> N5[N5 何の件 ask<br>用件を聞かれた場面・需要の否定]:::llm
+  N4N --> N5
+  N4E --> N5
+  N5 --> N6[N6 結果 ask<br>商談の日時に合意したか<br>合意の発言・日時]:::llm
+  N6 --> DER[10 項目をコードで決める<br>空の段に依る項目だけ 判定できない<br>outcome は N6、N6 が空なら N4 から]:::code
+  DER --> OUT[items・outcome<br>reached_person・first_date_turn]:::code
+  NA --> SAVE
+  NG --> SAVE
+  OUT --> SAVE[(行 judged<br>判定できない項目は status na とメモ)]:::ext
+
+  N1 -. 通信が続けて失敗・180 秒を 2 回 どの段でも .-> AB[判定全体を取りやめ<br>行ごと後でやり直す N1 から<br>8 回で failed]:::retry
+  SAVE -. Turso に書けない .-> PW[結果をメモリに持ち<br>書き込みだけやり直す]:::retry
+</pre>
+<figcaption>MiniMax は段ごとに事実の候補と意味の分類（返事の種類・答え方など）を返し、コードが形と参照（発言番号・話者・原文）と一部の意味の条件を検査・補正してから、10 項目をコードで決める。段が直らなくても判定は止めず、その段の事実を空にして次の段へ進み、空の段に依る項目だけを「判定できない」にする。通信の失敗が続いたときだけ判定全体を取りやめ、行ごと N1 からやり直す（段の途中から再開はしない）。</figcaption>
+</figure>
+
+<table>
+<tr><th>項目</th><th>使う事実</th><th>コードの決め方</th></tr>
+<tr><td>前回の時期と用件を言う</td><td>N3（範囲は N1・N2 で決まる）</td><td>前回の時期と用件の両方があれば できた</td></tr>
+<tr><td>職種は言わない</td><td>N3</td><td>職種を言い、前回が今週・先週でも募集を見たでもなければ できていない</td></tr>
+<tr><td>最初の打診は近々の日</td><td>N2</td><td>最初の打診が日まであり、今日〜7 日後なら できた</td></tr>
+<tr><td>最初の打診は時刻まで</td><td>N2</td><td>近々の日のとき、その発言に時刻があれば できた（近々でなければ該当なし）</td></tr>
+<tr><td>日付の前に需要を聞かない</td><td>N3</td><td>募集・採用の有無を聞いていれば できていない</td></tr>
+<tr><td>その日の断りにすぐ近い別の日</td><td>N2・N4</td><td>最初の「具体的な断り」の次の発言が 7 日以内の打診なら できた</td></tr>
+<tr><td>漠然とした断りに直近の日を時刻まで</td><td>N2・N4</td><td>最初の「漠然とした断り」の次が 7 日以内・時刻ありの打診、または打診 2 回以上の後に先方に選ばせたら できた</td></tr>
+<tr><td>何の件に答えたら日程に戻る</td><td>N2・N5</td><td>最初に聞かれた場面の営業の答え（無ければ聞かれた発言）より後に日まである打診があれば できた</td></tr>
+<tr><td>何の件に採用の件でとだけ返さない</td><td>N5</td><td>最初の「用件の確認」に、会社と目的まで答えたら できた（分類は MiniMax）</td></tr>
+<tr><td>募集していないに短く終える</td><td>N5</td><td>何度も聞き直したら できていない（分類は MiniMax）</td></tr>
+</table>
+
+<h3>2-3. アポのランクと通知（apo_call.rs）</h3>
+<figure>
+<pre class="mermaid">
+flowchart TD
+  classDef llm fill:#fff4e5,stroke:#c77700,color:#1f2328
+  classDef code fill:#eef4fb,stroke:#3b6ea5,color:#1f2328
+  classDef ext fill:#f2f2f2,stroke:#888,color:#1f2328
+  classDef wait fill:#f4f0fb,stroke:#7a5aa8,color:#1f2328
+  classDef stop fill:#fbeaea,stroke:#b42318,color:#1f2328
+  classDef retry fill:#ffffff,stroke:#b42318,stroke-dasharray:5 4,color:#1f2328
+
+  subgraph H [ヒアリング 電話ごと]
+    HR[(判定済みの行)]:::ext --> HL{電話の取引・担当者の取引が<br>電話の 1 時間前〜72 時間後に<br>アポ日確定に入ったか}:::code
+    HL -- 入った --> HJ[ヒアリング 1 回<br>6 項目 asked・answered・answer]:::llm
+    HL -- 72 時間まで記録なし --> HW[待つ 1 時間おきに確かめる]:::wait
+    HW -. 72 時間を過ぎた .-> HN[ヒアリングを該当なしに]:::code
+    HJ -. 失敗 .-> HRT[1 時間後にやり直す]:::retry
+    HJ --> HS[(同じ行の項目に足す)]:::ext
+  end
+
+  subgraph R [ランク 取引ごと]
+    E[取引がアポ日確定に入った 時刻 E]:::ext --> RS{同じアポのランクが<br>HubSpot に残っているか}:::code
+    RS -- 残っている --> DONE[それを使う<br>決め直さない・通知しない]:::code
+    RS -- 無い --> C[候補の電話を集める<br>取引・担当者の発信<br>E の 24 時間前〜10 分後・60 秒以上]:::code
+    C --> NOROW{候補に判定の行が無い}:::code
+    NOROW -- 無い --> AO[apo_only の行を作る<br>2-1 へ]:::code
+    C --> PK[アポを取った電話を選ぶ<br>outcome=日程が決まった<br>E 以前で最も近い・無ければ E 後で最も近い]:::code
+    PK --> MG[その電話から E+10 分までの<br>ヒアリングを合わせる<br>項目ごとに答えが得られた最後の電話]:::code
+    HS -. 読む .-> MG
+    MG --> RK{決まる}:::code
+    RK -- 判定・ヒアリングがそろわない --> RW[判定待ち<br>候補 E+36 時間・ヒアリング E+48 時間まで]:::wait
+    RW -. 次の周回 .-> C
+    RK --> RES[S・A・B・C<br>電話なし・取れない]:::code
+    RES --> SV[HubSpot の取引に保存<br>talk_apo_rank]:::ext
+    SV -. 書けない .-> SVR[結果をメモリに持ち<br>次の周回で書き直す]:::retry
+    SV -- 初めて書けた --> NT{S・A か<br>電話から 96 時間以内<br>通知の設定・対象チーム}:::code
+    NT -- はい --> SL[Slack]:::ext
+  end
+</pre>
+<figcaption>ヒアリングはトークの判定の結果（日程が決まったか）とは別に、HubSpot のアポの記録で付けるかを決める。ランクは取引ごとに、候補の電話からアポを取った電話を選び、複数の電話のヒアリングを合わせて決める。「電話なし」「取れない」も HubSpot に保存し、同じアポでは決め直さない。Slack は HubSpot に初めて保存できたときだけ送る。</figcaption>
+</figure>
+
+<h3>2-4. アポの自動判定（apo_judge、既定 OFF）</h3>
+<figure>
+<pre class="mermaid">
+flowchart TD
+  classDef llm fill:#fff4e5,stroke:#c77700,color:#1f2328
+  classDef code fill:#eef4fb,stroke:#3b6ea5,color:#1f2328
+  classDef ext fill:#f2f2f2,stroke:#888,color:#1f2328
+  classDef wait fill:#f4f0fb,stroke:#7a5aa8,color:#1f2328
+  classDef stop fill:#fbeaea,stroke:#b42318,color:#1f2328
+  classDef retry fill:#ffffff,stroke:#b42318,stroke-dasharray:5 4,color:#1f2328
+
+  D[HubSpot の取引<br>アポ日確定に直近 72 時間で入り<br>apo_ai_judged_at が空]:::ext --> CS[電話を選ぶ<br>担当者 最大 5 人の発信<br>E+2 分以前・60 秒以上・新しい順に最大 3 本]:::code
+  CS --> ZT[文字起こし Zoom<br>トークの判定とは別に取る]:::ext
+  ZT -- 新しい電話がまだ --> WT[待つ<br>E から 6 時間まで]:::wait
+  WT -. 6 時間を過ぎた・取れない .-> NT[no_transcript]:::stop
+  ZT --> AJ[アポの自動判定 1 回<br>5 条件・アポ化しない層<br>先頭 20,000 字]:::llm
+  AJ -. 失敗 3 周 .-> JF[judge_failed]:::stop
+  AJ --> SC[点数・区分はコードで決める]:::code
+  SC --> WR[取引に書く apo_ai_*]:::ext
+  NT --> WR
+  JF --> WR
+  WR -. 書けない .-> WR2[結果をメモリに持ち<br>書き込みだけやり直す]:::retry
+</pre>
+<figcaption>アポの自動判定は、トークの判定・ランクとは別に電話を選び、Zoom から文字起こしを取り直す。予算・時期・判断する人に当たる条件を、ヒアリングとは別の定義で読む。</figcaption>
+</figure>
+
+<h2>3. 確かめていただきたい点（Claude の見立て。決定ではありません）</h2>
+<p class="small">Codex のコード照合レビュー（2026-12-04）の判定を反映して直した。</p>
+
+<div class="obs"><b>A. 「担当者と話せたか」を 2 つの MiniMax が別々に判定している（正しい）</b>
+接触の判定が行を作るかを決め、トークの判定の N1 がもう一度決める。N1 が「出ていない」なら 10 項目はすべて該当なしで、行は「判定済み」として判定した電話数に入る（項目の割合の分母には入らない）。接触数・接触率は N1 とは別の基準。食い違いの件数は数えていない。</div>
+
+<div class="obs"><b>B. 日程の打診の数え方が 2 通りある（正しい）</b>
+接触の判定の <code>date_proposals</code>（先頭 8,000 字、言い直しも 1 回ずつ、上限 20）と、N2 の打診（担当者が出た後、1 発言 1 件、先方が先に言った日の確認や了承後の時刻決めを外す、最大 10 件）。日程切り本数は前者から数える。定義と範囲が違うので、数が合うとは限らない。</div>
+
+<div class="obs"><b>C. 予算・時期・判断する人を 2 か所で別々に読む（言い方を直した）</b>
+ヒアリング（ランクの材料）とアポの自動判定（5 条件）は、選ぶ電話も定義も違う（例: 「本人が判断する人か」と「経営層・部長所長級か」）。取引のランクと apo_ai_* の区分が違っても、同じ判定の食い違いとは言えない。</div>
+
+<div class="obs"><b>D. 答えの意味まで検査するのはトークの判定だけ（言い方を直した）</b>
+ほかの 3 か所にも送り直しや後の周回でのやり直しはあり、アポの自動判定には形・言語のやり直しもある。ただ、発言番号・話者・原文を照合して合わない答えを問い直すのはトークの判定だけ。ヒアリングは合わない答えを空にして受け取り、その答えがランク・Slack・取引に流れる。ランクは answer の文字で決め、answered との整合は見ていない。</div>
+
+<div class="obs"><b>E. 日本語でない文字起こしの扱いが流れごとに違う（言い方を直した）</b>
+トークの判定は判定せず unavailable にする。判定した本数と項目の割合からは外れるが、「対象 N 本」と「取れない」の本数には残る。接触の判定とアポの自動判定はこの確認をしない。英語として起こされた電話が接触数に入るかは、MiniMax の答え次第。</div>
+
+<div class="obs"><b>F. 外国語が混ざった前の判定の行を判定し直すと、新しい 10 項目になる（正しい。判定し直せた行だけ）</b>
+起動時に直近の期間の行を探し、判定し直せた行だけ 10 項目に替わる。録音が取れない行は文章だけ消す。「過去の行は自動では判定し直さない」の例外。</div>
+
+<div class="obs"><b>G. アポを取った電話の選び方がトークの判定に依る（正しい。N2 にも依る）</b>
+outcome（日程が決まった）は N6 結果の答えから作る（2026-12-06 から。前は N4 の「日程が決まった」から作り、合意が数回に分かれた電話や先方が日時を出した電話を落としていた）。N6 を判定できなかったときだけ N4 から作る。日程が決まっていても N6 が「決まらなかった」と答えれば、その電話は選ばれない。ほかに選べる電話が無ければ「電話なし」になり、HubSpot に保存されて同じアポでは決め直さない。</div>
+
+<p class="small">トークの判定の呼び出し回数（平均 5.7〜6.2 回、時間の中央値 80〜90 秒）は試作の記録（170 本、N6 を足す前）。N6 で担当者に届いた電話は 1 回増える（確かめの 263 本で平均 1.01 回、中央値 5 秒）。本番の上限ではない。429 には回数の上限が無いので、混んでいるときは 1 本の時間がこれより延びる。</p>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({ startOnLoad: true, theme: 'neutral', flowchart: { htmlLabels: true, curve: 'basis' } });</script>
+</body>
+</html>

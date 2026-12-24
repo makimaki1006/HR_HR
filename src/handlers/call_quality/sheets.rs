@@ -14,6 +14,7 @@
 //!   docs\wbs_outputs\ダッシュボード高速化_Rust移行\PoC実測結果_2026-08-14.md
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -198,12 +199,16 @@ impl SheetData {
 /// 全シートの常駐キャッシュ。シート単位で TTL を持つ。
 pub struct SheetStore {
     inner: RwLock<HashMap<String, Arc<SheetData>>>,
+    /// `invalidate` のたびに増やす。取得の途中で捨てられたら、取った値を入れない
+    /// (書き込みの途中に読んだ値を、書き込みが済んだあとに覚えないため)
+    dropped: AtomicU64,
 }
 
 impl SheetStore {
     pub fn new() -> Self {
         Self {
             inner: RwLock::new(HashMap::new()),
+            dropped: AtomicU64::new(0),
         }
     }
 
@@ -247,27 +252,53 @@ impl SheetStore {
             .map(Arc::clone)
     }
 
+    /// 手元にある最後の値を返す。**期限 (TTL) を過ぎていても返し、取りに行かない。**
+    ///
+    /// 期限を過ぎた枚もメモリから消していない (取り直しの `refresh`・`get` で差し替えるか、
+    /// `invalidate` で消すまで残る) ので、これで返しても持つ量は増えない。
+    /// 案件管理の画面は読み込みを待たない作りなので、夜のあいだ取り直さず期限が切れていても
+    /// 前回の値で答える (2026-11-16。取り直しは `cs_dashboard::note_view` が裏で始める)。
+    pub async fn latest(&self, sheet: &str) -> Option<Arc<SheetData>> {
+        self.inner.read().await.get(sheet).map(Arc::clone)
+    }
+
+    /// テスト用: 取得したことにして入れる
+    #[cfg(test)]
+    pub async fn put_for_test(&self, sheet: &str, data: SheetData) {
+        self.inner
+            .write()
+            .await
+            .insert(sheet.to_string(), Arc::new(data));
+    }
+
     /// 取り直して差し替える。**取得のあいだロックを持たない。**
     ///
     /// `get` は TTL が切れていると書き込みロックを持ったまま取りに行くので、
     /// そのあいだ同じストアを読む他の画面も全部待たされる。こちらは取ってから
     /// 一瞬だけロックを取って入れ替えるので、取得中も古いデータを返し続けられる。
     /// 先読みの定期更新（`cs_dashboard::prefetch`）が、TTL が切れる前に呼ぶ。
+    ///
+    /// 取得のあいだに `invalidate` が呼ばれたら、取った値は返すが覚えない (次に読む人が取り直す)。
     pub async fn refresh(&self, client: &SheetsClient, sheet: &str) -> Result<Arc<SheetData>> {
+        let before = self.dropped.load(Ordering::SeqCst);
         let data = fetch_sheet(client, sheet)
             .await
             .with_context(|| format!("シート「{sheet}」の取得に失敗"))?;
         let arc = Arc::new(data);
-        self.inner
-            .write()
-            .await
-            .insert(sheet.to_string(), Arc::clone(&arc));
+        let mut g = self.inner.write().await;
+        if self.dropped.load(Ordering::SeqCst) == before {
+            g.insert(sheet.to_string(), Arc::clone(&arc));
+        }
         Ok(arc)
     }
 
     /// 明示的に破棄する（GAS の `?refresh=1` 相当）。
+    ///
+    /// `get` は取得のあいだ書き込みのロックを持つので、取得の途中の値はこの後で消える。
+    /// `refresh` は取得のあいだロックを持たないので、数を増やして、途中で取った値を入れさせない。
     pub async fn invalidate(&self, sheet: Option<&str>) {
         let mut g = self.inner.write().await;
+        self.dropped.fetch_add(1, Ordering::SeqCst);
         match sheet {
             Some(s) => {
                 g.remove(s);
@@ -301,29 +332,11 @@ async fn fetch_sheet(client: &SheetsClient, sheet: &str) -> Result<SheetData> {
     //   (owner_id, year_month, pipeline, call_count …) と並びが違っていた。
     //   数値は正しい列に紐づいていたので誤りとしては現れず、見落とされていた。
     //   `get_sheet_as_table` は原本の列順をそのまま返すのでソートは不要。
-    let (header, raw) = client.get_sheet_as_table(sheet).await?;
-
-    // 値の種類が少ない列（都道府県・業種・ステージ名など）を intern して
-    // 同じ文字列を使い回す
-    let mut interner: HashMap<String, Arc<str>> = HashMap::new();
-    let mut intern = |s: &str| -> Arc<str> {
-        if let Some(a) = interner.get(s) {
-            return Arc::clone(a);
-        }
-        let a: Arc<str> = Arc::from(s);
-        interner.insert(s.to_string(), Arc::clone(&a));
-        a
-    };
-
-    let mut rows = Vec::with_capacity(raw.len());
-    for r in &raw {
-        let mut row = Vec::with_capacity(header.len());
-        for i in 0..header.len() {
-            row.push(intern(r.get(i).map(|s| s.as_str()).unwrap_or("")));
-        }
-        rows.push(row);
-    }
-
+    //
+    // 2026-11-17: 本文から同じ値をまとめた `Arc<str>` の表へ直接読む
+    //   （値の種類が少ない列＝都道府県・業種・ステージ名などを使い回す。
+    //   以前はここで `Vec<Vec<String>>` から作り直していた）。
+    let (header, rows) = client.get_sheet_as_shared_table(sheet).await?;
     Ok(SheetData {
         header,
         rows,

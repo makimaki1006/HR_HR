@@ -1853,8 +1853,8 @@ check("M-6", "移動: 左のメニューは作り直さず印だけ付け替え�
      区切りをまたぐ移動でも作り直さない */
   const side = t.reg["cs-side"];
   const keys = t.R("MENUS.map((m) => m.views.filter((v) => !v.hidden).map((v) => v.key)).flat()");
-  if (JSON.stringify(keys) !== JSON.stringify(["team", "today", "board", "customer", "overdue", "renewalpipe", "results"]))
-    throw new Error("左のメニューが 毎日(3)・調べる(2)・月1(2) の 7 項目でない: " + keys.join(","));
+  if (JSON.stringify(keys) !== JSON.stringify(["team", "today", "first", "board", "customer", "overdue", "renewalpipe", "results"]))
+    throw new Error("左のメニューが 毎日(4)・調べる(2)・月1(2) の 8 項目でない: " + keys.join(","));
   const sideBtns = keys.map((v) => mk({ v }));
   side.querySelectorAll = () => sideBtns;
   side.innerHTML = "SIDE";
@@ -2874,6 +2874,58 @@ check("録画の待ち", "未作成・別タブ・0件は隠し、2件は日付�
   if (!h.includes('録画のうち案件に結び付いていないもの 2 件') || h.indexOf('2026-10-18') > h.indexOf('2026-10-16')) throw new Error('件数か順番が違う');
   if (!h.includes('href="https://example.invalid/recording-a"') || h.includes('javascript:') || h.includes('<script>') || /<details[^>]* open/.test(h)) throw new Error('リンク・文字・畳みが違う');
 });
+const AUTO_ANY = /自動で更新を頼みました|自動の更新を頼めていません|自動の更新はこのあと頼みます|自動でデータを更新しています|自動の更新に失敗しました|更新は済んでいます|自動の更新の状態|1時以降に頼みます/;
+check("鮮度見張り", "見張りが動いていなければ自動の依頼のことを出さない", async () => {
+  const t = boot();
+  for (const patch of [{auto_refresh: false, auto_state: "pending"}, {auto_refresh: true, auto_state: null}]) {
+    t.ctx.__meta = Object.assign({today: "2026-11-10", source_as_of: "2026-11-08 23:59:59", source_age_days: 2,
+      last_dispatch_at: null, last_result: null}, patch);
+    t.R("setFresh(__meta)");
+    const h = t.reg["cs-fresh"].innerHTML;
+    if (AUTO_ANY.test(h)) throw new Error("見張りが無いのに自動の依頼を案内している: " + h);
+  }
+});
+check("鮮度見張り", "今日0時より前のデータで、状態ごとの案内を「ほかの時刻」の中に出す（Ver2 と同じ文言）", async () => {
+  const t = boot();
+  t.ctx.__meta = {today: "2026-11-10", source_as_of: "2026-11-08 23:59:59", source_age_days: 2,
+    auto_refresh: true, last_dispatch_at: "2026-11-10T03:27:18.123+09:00", last_result: "success", auto_state: "requested"};
+  const show = () => { t.R("setFresh(__meta)"); return t.reg["cs-fresh"].innerHTML; };
+  let h = show();
+  if (!h.includes("自動で更新を頼みました（03:27）。") || !h.startsWith("<b>2日前のデータです（2026-11-08 23:59）。</b><details"))
+    throw new Error("依頼時刻か1行目が違う: " + h);
+  if (h.indexOf("自動で更新を頼みました") < h.indexOf("<summary>ほかの時刻</summary>")) throw new Error("案内が「ほかの時刻」の外にある");
+  for (const [state, text] of [
+    ["running", "自動でデータを更新しています"],
+    ["done", "更新は済んでいます。まもなく表示に反映されます"],
+    ["failed", "自動の更新に失敗しました。次の更新を待っています"],
+    ["unknown", "自動の更新の状態を確かめられません"],
+    ["tomorrow", "自動の更新は明日1時以降に頼みます"],
+    ["after_one", "自動の更新は1時以降に頼みます"],
+    ["request_failed", "自動の更新を頼めていません"],
+    ["pending", "自動の更新はこのあと頼みます"],
+  ]) {
+    t.ctx.__meta.auto_state = state;
+    h = show();
+    if (!h.includes(text + "。") || h.includes("自動で更新を頼みました")) throw new Error(state + " の文言が違う: " + h);
+  }
+  // 昨日のデータ（age 1）も見張りの条件（今日0時より前）とそろえて出す。帯は緑の1行のまま。
+  Object.assign(t.ctx.__meta, {source_as_of: "2026-11-09 21:30:00", source_age_days: 1, auto_state: "done"});
+  h = show();
+  if (!/^<b>昨日　11-09 21:30<\/b> 時点のデータ/.test(h) || !h.includes("更新は済んでいます。まもなく表示に反映されます。"))
+    throw new Error("昨日のデータの案内が違う: " + h);
+  for (const age of [0, null]) {
+    t.ctx.__meta.source_age_days = age;
+    h = show();
+    if (AUTO_ANY.test(h)) throw new Error("今日のデータ・日時不明でも案内が出る: " + h);
+  }
+  Object.assign(t.ctx.__meta, {source_age_days: 2, auto_state: "requested", last_dispatch_at: '<script>alert(1)</script>'});
+  h = show();
+  if (!h.includes("自動の更新はこのあと頼みます") || h.includes("<script>")) throw new Error("時刻以外を表示している: " + h);
+  t.ctx.__meta.last_dispatch_at = "2026-11-09T23:59:59+09:00";
+  h = show();
+  if (!h.includes("自動の更新はこのあと頼みます") || h.includes("自動で更新を頼みました")) throw new Error("前日の依頼を今日扱いしている");
+  if (/dispatch|API|トークン/.test(h.replace(/<[^>]*>/g, ""))) throw new Error("開発の言葉が出ている");
+});
 check("チームの並び", "多い順・同数は名前順、旧URLの名前順も使える", async () => {
   const t = boot();
   t.R(`__team = { meta:{not_counted:'担当者の評価ではありません。', n_consultant:3}, status:{rows:[
@@ -2883,6 +2935,69 @@ check("チームの並び", "多い順・同数は名前順、旧URLの名前順
   if (names() !== '架空い,架空う,架空あ') throw new Error('既定の並びが違う');
   t.R("applyState('team', new URLSearchParams('sort=consultant'), true)");
   if (names() !== '架空あ,架空い,架空う') throw new Error('旧URLの名前順が使えない');
+});
+
+check("初回契約", "関門の言葉は最後の日・開始前・開始前のMTGを使い分け、今日の行に理由を出す", async () => {
+  const t = boot();
+  const g = (o) => JSON.stringify(Object.assign({label:'面接1件以上',achieved:false,deadline:'2026-05-02',overdue:false,text:'未達'}, o));
+  const st = (o) => t.R('firstGateStatus(' + g(o) + ').text');
+  if (st({last_day:'2026-05-01'}) !== '期限前（5/1まで）') throw new Error('段階3の最後の日を使っていない: ' + st({last_day:'2026-05-01'}));
+  if (st({last_day:'2026-05-01', overdue:true}) !== '期限超過（5/1）') throw new Error('期限超過の日付が違う');
+  if (st({not_started:true}) !== '開始前') throw new Error('開始前が出ない');
+  if (st({check:true}) !== '確かめてください（開始前のMTGあり）') throw new Error('開始前のMTGの案内が出ない');
+  const r = t.R('firstReason({first_contract:{reason:"初回契約: 求人掲載・応募が期限超過"}})');
+  if (!r.includes('初回契約: 求人掲載・応募が期限超過')) throw new Error('今日の理由が出ない');
+  if (t.R('firstReason({first_contract:{reason:""}})') !== '') throw new Error('理由が無いのに何か出ている');
+  const rule = t.R('todayFilterRule({filter_rule:"候補は 3 件です。"})');
+  if (rule.includes('。。')) throw new Error('句点が重なる: ' + rule);
+});
+
+check("初回契約", "売上回数を読めなかった件数を、よく使う絞り込みにも出す", async () => {
+  const t = boot();
+  t.R('boardFilter = { consultant: "", flag: "", expiry: "", q: "", band: "", view: "no_mtg" };');
+  t.R(`__d = { rows: [], meta: { sales_unread: 3, act_views: [{ key: "no_mtg", rule: "初回契約で MTG の記録が見つからない", n: 0 }] } };`);
+  const h = t.R('boardViewNote(__d, "", false)');
+  if (!h.includes('売上回数を読めなかった 3 件は、初回契約に数えていません。')) throw new Error('読めなかった件数が無い: ' + h);
+  t.R('__d.meta.sales_unread = 0');
+  if (t.R('boardViewNote(__d, "", false)').includes('売上回数を読めなかった')) throw new Error('0 件なのに出ている');
+});
+
+check("初回契約", "共通の判定・目標を表示し担当を絞りURLへ戻せる", async () => {
+  const t = boot();
+  t.R(`__first = { consultants:['架空の担当甲','架空の担当乙'], rows:[
+    {deal_id:'80000000001',name:'架空の契約甲',consultant:'架空の担当甲',start:'2026-01-01',expiry:'2026-07-01',
+     first_contract:{gates:[{label:'初回MTGの記録',achieved:true,text:'達成',deadline:'2026-01-08',overdue:false},
+       {label:'求人が掲載中',achieved:false,text:'期限超過',deadline:'2026-01-15',overdue:true},
+       {label:'応募1件以上',achieved:null,text:'判定できない',deadline:'2026-01-31',overdue:false},
+       {label:'面接1件以上',achieved:false,deadline:'2026-05-02',overdue:false},
+       {label:'満足度の回答',achieved:false,deadline:null,overdue:false}]},
+     goals:{ideal:'採用を2名増やす',minimum:'未入力',draft:true,failed:false}},
+    {deal_id:'80000000002',name:'架空の契約乙',consultant:'架空の担当乙',first_contract:{gates:[]},goals:{failed:true}}
+  ],not_started:[]};`);
+  let h = t.R('renderFirstContract(__first)');
+  if (!h.includes('初回契約（2 件）') || !h.includes('読めませんでした') || !h.includes('案 · マインド：採用を2名増やす')) throw new Error('行か目標の表示が違う');
+  if ((h.match(/first-overdue/g) || []).length !== 1 || !h.includes('判定できない')) throw new Error('不明も赤になっている');
+  for (const text of ['<th>初回MTG（7日以内）</th>', '<th>求人掲載（14日以内）</th>', '<th>応募1件（30日以内）</th>', '<th>面接1件（段階3まで）</th>', '<th>満足度の回答（段階3まで）</th>', '>達成</td>', '期限超過（1/15）', '期限前（5/2まで）', '>判定できない</td>', '期限は暫定です。']) { if (!h.includes(text)) throw new Error('表示が無い: ' + text); }
+  if (/5つの関門|関門は左から|●|○/.test(h)) throw new Error('古い関門の表示');
+  if (!h.includes('#deal/detail?id=80000000001')) throw new Error('既存の詳細へのリンクが無い');
+  t.R("applyState('first', new URLSearchParams('c=架空の担当甲'), true)");
+  h = t.R('renderFirstContract(__first)');
+  if (!h.includes('初回契約（1 件）') || h.includes('架空の契約乙')) throw new Error('担当の絞り込みが違う');
+  if (!t.R("hashFor('first', stateParams('first'))").includes('c=')) throw new Error('担当がURLに残らない');
+  t.R("__first.goals_available = false; __first.rows.forEach((r) => { delete r.goals; })");
+  h = t.R('renderFirstContract(__first)');
+  if ((h.match(/目標は社内の Google ログインで見られます/g) || []).length !== 1 || h.includes('マインド：') || h.includes('読めませんでした')) throw new Error('目標の認可案内が違う');
+  if (!h.includes('架空の契約甲') || !h.includes('判定できない')) throw new Error('未認可で一覧や関門が消えた');
+});
+
+check("初回契約", "売上回数の未取得と部分失敗と空欄を表示する", () => {
+  const t = boot();
+  t.R(`__first = {consultants:[],rows:[],not_started:[],sales_unavailable:true,sales_failed_count:4,sales_empty_count:0}`);
+  let h = t.R('renderFirstContract(__first)');
+  if (!h.includes('売上回数を読めませんでした。少し待って読み直してください') || !h.includes('初回契約（0 件）')) throw new Error('未取得時の空一覧か案内が違う');
+  t.R('__first.sales_unavailable=false; __first.sales_failed_count=2; __first.sales_empty_count=3');
+  h = t.R('renderFirstContract(__first)');
+  if (!h.includes('売上回数を読めず対象から外した稼働中の契約 2 件') || !h.includes('売上回数が空の稼働中の契約 3 件')) throw new Error('失敗と空欄の件数が違う');
 });
 
 (async () => {

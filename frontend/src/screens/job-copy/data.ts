@@ -1,3 +1,4 @@
+import type { CompetitorMonth } from '../../generated/CompetitorMonth';
 import type { PhoneHearing } from '../../generated/PhoneHearing';
 import { demoPhoneHearing } from './demoPhoneHearing';
 import type { DraftSnapshot } from '../../generated/DraftSnapshot';
@@ -33,19 +34,31 @@ export interface CopyVersion {
   observationDates?: string[];
   attributesFetchedAt?: string;
   observedPublicationStatus?: string;
+  /** AirWork で、求人票の本文（全文）を初めて記録した版。前の版までは仕事内容だけなので、本文・給与の変更に数えない。 */
+  fullBodyStart?: boolean;
 }
 
 /** 応募1件ぶんの、日付と分かる属性（HubSpot の応募記録）。key は応募理由と結ぶ印。 */
-export interface ApplicationRow { media?: string | null; key: string; date: string | null; gender: string | null; age: string | null; prefecture: string | null; municipality: string | null }
+export interface SelectionOption { value: string; label: string; display_order: number }
+export type SelectionOptions = Record<string, SelectionOption[]>;
+/** 同じ方の2回目以降の応募。firstDate は記録を寄せた1件目の応募日。 */
+export interface RepeatApplicationRow { key: string; date: string | null; firstDate: string | null }
+export interface ApplicationRow { selections?: Record<string, string[]>; media?: string | null; key: string; date: string | null; gender: string | null; age: string | null; prefecture: string | null; municipality: string | null }
 /** 公開状況の履歴の1件（古い順）。 */
 export interface StatusEntry { at: string; value: string }
 
 export interface JobCopyRecord {
   listingSummary?: import('./hubspotListings').ListingSummary | undefined;
   listingPrefecture?: string | null;
+  /** HubSpot の求人の市区町村。競合調査を開くときの条件に使う。 */
+  listingMunicipality?: string | null;
+  /** 競合調査の月ごとの記録（HubSpot の求人の competitor_monthly）。古い月から。 */
+  competitorMonthly?: CompetitorMonth[] | undefined;
   listingDealIds?: string[] | undefined;
   /** 応募1件ずつ（日付が分かるものは出来事に出す）。 */
   applicationRows?: ApplicationRow[] | undefined;
+  /** 同じ方の2回目以降の応募（件数には入れない。出来事に印を付けて出すだけ）。鍵と日付だけ。 */
+  repeatApplicationRows?: RepeatApplicationRow[] | undefined;
   /** HubSpot の公開状況の履歴（求人の媒体に合う欄）。 */
   statusHistory?: StatusEntry[] | undefined;
   currentImagesRegistered?: boolean | undefined;
@@ -54,6 +67,8 @@ export interface JobCopyRecord {
   listingApplicationCount?: number | null;
   /** HubSpot の公開開始日時（日付だけ）。無い・読めないとき null/未設定。 */
   listingStartedOn?: string | null;
+  /** 掲載終了日（公開終了に変わった日、HubSpot の keisaishuuryounichi）。掲載中は null。 */
+  listingEndedOn?: string | null;
   /** 応募の日別データの状態。overallApplications があれば読み込み済み。loading=読み込み中、failed=取得に失敗。 */
   applicationDates?: 'loading' | 'failed' | undefined;
   currentDraftRow?: Record<string, string> | undefined;
@@ -72,6 +87,7 @@ export interface JobCopyRecord {
   hubspotUrl?: string;
   attributionUnknown?: number;
   overallApplications?: {
+    selectionOptions?: SelectionOptions | null;
     total: number; missingDate: number; /** 応募日が無く、作成日で数えた応募（byDate に入っている。missingDate には入らない）。 */ createdDateCount?: number; fetchedAt: string; distributions: Partial<Record<ApplicantDimension, ApplicantDistribution>>; byDate?: Record<string, number>;
     /**
      * Applications that HubSpot also links to another job, by application date (included in byDate
@@ -310,6 +326,50 @@ export const jobs: JobCopyRecord[] = [
     media: 'Airワーク', mediaJobId: 'DEMO-AIR-008', accountId: 'DEMO-ACCOUNT-01', location: '大分県臼杵市', versions: [],
   },
 ];
+
+/** 新しい形（応募開始・有料と無料の内訳つき）の週ごとの実績を持つ架空の求人。プレビュー（job-copy-preview）だけが一覧に足す。 */
+export const demoPerformanceV2Job: JobCopyRecord = {
+    id: 'demo-job-009', indeedTitle: '受付事務', indeedTitleState: 'set', title: '受付補助スタッフ（応募の流れの例）', company: 'デモサービスC',
+    media: 'HRハッカー', mediaJobId: 'DEMO-HRH-009', accountId: 'DEMO-SHOP-01', location: '大分県大分市',
+    attributionUnknown: 0,
+    overallApplications: { total: 33, missingDate: 0, fetchedAt: '2026-10-11T09:00:00+09:00', distributions: {}, byDate: { '2026-08-12': 2, '2026-08-19': 3, '2026-08-27': 3, '2026-09-02': 4, '2026-09-09': 3, '2026-09-16': 3, '2026-09-23': 3, '2026-09-30': 2, '2026-10-06': 2, '2026-10-09': 1 } },
+    // 新しい形（応募開始・有料と無料の内訳つき）の週ごとの実績（全件架空）
+    hrhPerformance: { schema_version: 2, basis: 'total', source: 'hrhacker', job_id: 'DEMO-HRH-009', captured_at: '2026-10-12T00:00:00Z', rows: [
+      { period_start: '2026-08-10', period_end: '2026-08-16', impressions: 3520, clicks: 150, apply_starts: 17, applications: 7, cost_yen: 4560,
+        sponsored: { impressions: 3100, clicks: 120, apply_starts: 14, applications: 6, cost_yen: 4560 }, organic: { impressions: 420, clicks: 30, apply_starts: 3, applications: 1, cost_yen: 0 } },
+      { period_start: '2026-08-17', period_end: '2026-08-23', impressions: 3750, clicks: 164, apply_starts: 19, applications: 8, cost_yen: 4940,
+        sponsored: { impressions: 3300, clicks: 130, apply_starts: 15, applications: 6, cost_yen: 4940 }, organic: { impressions: 450, clicks: 34, apply_starts: 4, applications: 2, cost_yen: 0 } },
+      { period_start: '2026-08-24', period_end: '2026-08-30', impressions: 3400, clicks: 156, apply_starts: 17, applications: 6, cost_yen: 4750,
+        sponsored: { impressions: 3000, clicks: 125, apply_starts: 14, applications: 5, cost_yen: 4750 }, organic: { impressions: 400, clicks: 31, apply_starts: 3, applications: 1, cost_yen: 0 } },
+      { period_start: '2026-08-31', period_end: '2026-09-06', impressions: 3630, clicks: 161, apply_starts: 16, applications: 6, cost_yen: 4864,
+        sponsored: { impressions: 3200, clicks: 128, apply_starts: 13, applications: 5, cost_yen: 4864 }, organic: { impressions: 430, clicks: 33, apply_starts: 3, applications: 1, cost_yen: 0 } },
+      { period_start: '2026-09-07', period_end: '2026-09-13', impressions: 3460, clicks: 156, apply_starts: 12, applications: 4, cost_yen: 4484,
+        sponsored: { impressions: 3000, clicks: 118, apply_starts: 9, applications: 3, cost_yen: 4484 }, organic: { impressions: 460, clicks: 38, apply_starts: 3, applications: 1, cost_yen: 0 } },
+      { period_start: '2026-09-14', period_end: '2026-09-20', impressions: 3340, clicks: 150, apply_starts: 10, applications: 4, cost_yen: 4370,
+        sponsored: { impressions: 2900, clicks: 115, apply_starts: 8, applications: 3, cost_yen: 4370 }, organic: { impressions: 440, clicks: 35, apply_starts: 2, applications: 1, cost_yen: 0 } },
+      { period_start: '2026-09-21', period_end: '2026-09-27', impressions: 3570, clicks: 161, apply_starts: 11, applications: 3, cost_yen: 4598,
+        sponsored: { impressions: 3100, clicks: 121, apply_starts: 8, applications: 2, cost_yen: 4598 }, organic: { impressions: 470, clicks: 40, apply_starts: 3, applications: 1, cost_yen: 0 } },
+      { period_start: '2026-09-28', period_end: '2026-10-04', impressions: 3450, clicks: 156, apply_starts: 9, applications: 3, cost_yen: 4522,
+        sponsored: { impressions: 3000, clicks: 119, apply_starts: 7, applications: 2, cost_yen: 4522 }, organic: { impressions: 450, clicks: 37, apply_starts: 2, applications: 1, cost_yen: 0 } },
+      { period_start: '2026-10-05', period_end: '2026-10-11', impressions: 3230, clicks: 146, apply_starts: 8, applications: 2, cost_yen: 4180,
+        sponsored: { impressions: 2800, clicks: 110, apply_starts: 6, applications: 2, cost_yen: 4180 }, organic: { impressions: 430, clicks: 36, apply_starts: 2, applications: 0, cost_yen: 0 } },
+    ] },
+    versions: [
+      {
+        id: 'demo-009-v1', label: '初回掲載', observedAt: '2026-08-10T10:00:00+09:00',
+        publishedFrom: '2026-08-10T10:00:00+09:00', publishedUntil: '2026-09-07T10:00:00+09:00',
+        certainty: 'confirmed', kind: 'published', source: '求人CSV（デモ）',
+        body: "キャッチコピー：受付まわりを支える、落ち着いた事務の仕事。\n\n仕事内容\n来訪されたお客様のご案内と、予約内容の入力を担当します。",
+        applications: { confirmed: 17, estimated: 0, unknown: 0 }, note: '応募開始・有料と無料の内訳を見せるための架空例です。',
+      },
+      {
+        id: 'demo-009-v2', label: '勤務時間の記載変更', observedAt: '2026-09-07T10:15:00+09:00',
+        publishedFrom: '2026-09-07T10:00:00+09:00', publishedUntil: '2026-10-12T10:00:00+09:00', certainty: 'confirmed', kind: 'published', source: '求人CSV（デモ）',
+        body: "キャッチコピー：受付まわりを支える、落ち着いた事務の仕事。\n\n仕事内容\n来訪されたお客様のご案内と、予約内容の入力を担当します。勤務時間は9時から17時です。",
+        applications: { confirmed: 16, estimated: 0, unknown: 0 }, note: '勤務時間の記載を足した架空例です。',
+      },
+    ],
+  };
 
 /**
  * Fictional market data for demo mode (no request to /api/job-copy/market). Like the real Indeed

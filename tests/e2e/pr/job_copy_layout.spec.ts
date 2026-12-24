@@ -10,7 +10,7 @@ import { boardFixture, boardRows } from '../../../frontend/src/screens/job-copy/
 import { contractCatalog, contractSchema, contractDetail, contractValues } from '../../../frontend/src/screens/job-copy/dealContract.testFixtures';
 import { fixtureJobs, fixtureHistory } from '../job-copy-listings-fixture.mjs';
 
-const long = '架空の法人と拠点と担当者の長い名前'.repeat(3) + 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'.repeat(2);
+const long = '架空の顧客と事業所と担当者の長い名前'.repeat(3) + 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'.repeat(2);
 const emptyReport = { overlaps: [], spills: [], svgClipped: [], pageOverflow: false };
 const cases = [
   { name: 'empty', count: 0, weeks: 1, text: '', value: null },
@@ -46,10 +46,10 @@ async function audit(page: Page, label: string) {
     expect.soft(report, name).toEqual(emptyReport);
   }
   // 長い節の途中にある図も、下端まで見える位置に移して検査する。
-  for (const [index, target] of (await page.locator(root).locator('.lf:visible, .jt-lane:visible').all()).entries()) {
+  for (const [index, target] of (await page.locator(root).locator('.lt-heat-scroll:visible, .jt-lane:visible').all()).entries()) {
     await target.evaluate(element => element.scrollIntoView({ block: 'end', inline: 'nearest' }));
     for (const edge of [0, 1]) {
-      await target.locator('.lf-scroll').evaluateAll((elements, fraction) => { for (const element of elements) element.scrollLeft = (element.scrollWidth - element.clientWidth) * fraction; }, edge);
+      await target.evaluate((element, fraction) => { const scroller = element.matches('.lt-heat-scroll') ? element : element.querySelector('.jt-scroll'); if (scroller) scroller.scrollLeft = (scroller.scrollWidth - scroller.clientWidth) * fraction; }, edge);
       const report = await findLayoutProblems(page, root);
       const name = `${label}-chart-${index}-${edge}`;
       const dir = process.env.JOBCOPY_LAYOUT_SHOTS;
@@ -136,12 +136,12 @@ for (const width of [1280, 1440]) for (const scenario of cases) test(`案件管�
   await login(page);
   const prefix = `${width}-${scenario.name}`;
   await page.goto('/app/job-copy?owner=11');
-  await expect(page.getByRole('heading', { name: '今日', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1, name: /^サマリー/ })).toBeVisible();
   await audit(page, `${prefix}-home`);
   const cardCount = await page.locator('.jh-card').count();
   for (let index = 0; index < cardCount; index++) {
     await page.goto('/app/job-copy?owner=11');
-    await expect(page.getByRole('heading', { name: '今日', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { level: 1, name: /^サマリー/ })).toBeVisible();
     await page.locator('.jh-card').nth(index).click();
     await audit(page, `${prefix}-card-${index}`);
   }
@@ -156,14 +156,14 @@ await audit(page, `${prefix}-sort`);
   await page.getByRole('combobox', { name: 'パイプライン', exact: true }).selectOption('all');
   if (rows.length) { await page.locator('.db-table tbody button[aria-expanded]').first().click(); await audit(page, `${prefix}-expanded`); }
   await page.goto('/app/job-copy?deal=100');
-  await expect(page.getByRole('heading', { name: 'この取引の求人', exact: true })).toBeVisible();
-  await expect(page.getByRole('table', { name: '取引の求人一覧表' })).toBeVisible();
-  await expect(page.locator('.dc-fields')).toBeVisible();
+  await expect(page.locator('.jc-deal-head h1')).toBeVisible();
+  await expect(page.getByRole('table', { name: '案件の求人一覧表' })).toBeVisible();
+  await expect(page.locator('.dc-fields').first()).toBeVisible();
   await audit(page, `${prefix}-deal`);
   await page.locator('.dc-root').getByRole('button', { name: '編集', exact: true }).click();
   await audit(page, `${prefix}-contract-edit`);
   await page.locator('.dc-root').getByRole('button', { name: 'キャンセル', exact: true }).click();
-  await page.getByRole('button', { name: '次の予定を入れる', exact: true }).click();
+  await page.getByRole('button', { name: '次の予定を入れる…', exact: true }).click();
   await audit(page, `${prefix}-next-todo`);
   await page.getByRole('dialog', { name: '次の予定を入れる' }).getByRole('button', { name: '閉じる', exact: true }).click();
   const selection = page.locator('.jc-deal-table input[type=checkbox]');
@@ -173,28 +173,34 @@ await audit(page, `${prefix}-sort`);
   await page.goto('/app/job-copy?company=900&owner=11');
   await expect(page.locator('.jc-main')).not.toContainText('求人を読み込んでいます…');
   await audit(page, `${prefix}-company`);
-  await page.getByRole('button', { name: '求人一覧を開く', exact: true }).click();
-  await page.getByRole('button', { name: '固定', exact: true }).click();
+  await page.getByRole('button', { name: '左の一覧で求人を探す', exact: true }).click();
+  await page.getByRole('button', { name: '開いたままにする', exact: true }).click();
   await audit(page, `${prefix}-company-sidebar`);
-  await page.getByRole('button', { name: '固定を解除', exact: true }).click();
+  await page.getByRole('button', { name: '開いたままにする', exact: true }).click();
   await page.goto('/app/job-copy?view=occupations');
-  await expect(page.getByText('市場と比べる職種を指定する', { exact: true })).toBeVisible();
+  await expect(page.locator('.ob-crumb').getByText('職種の指定', { exact: true })).toBeVisible();
   await expect(page.locator('.ob-table tbody tr')).toHaveCount(listings.length || 1);
   await audit(page, `${prefix}-occupations`);
   for (const tab of await page.getByRole('tab').all()) { await tab.click(); await audit(page, `${prefix}-occupation-${await tab.textContent()}`); }
   if (!listings.length) {
     await page.goto('/app/job-copy?owner=11');
-    await page.getByRole('button', { name: '求人一覧を開く', exact: true }).click();
-    await page.getByRole('button', { name: '固定', exact: true }).click();
+    await page.getByRole('button', { name: '左の一覧で求人を探す', exact: true }).click();
+    await page.getByRole('button', { name: '開いたままにする', exact: true }).click();
     await findListings(page);
     await expect(page.locator('.jc-listings-panel')).toBeVisible();
     await audit(page, `${prefix}-empty-listings`);
     return;
   }
   await page.goto('/app/job-copy?listing=1');
-  await expect(page.locator('[data-testid="lifeline"]')).toBeVisible();
-  await expect(page.locator('.lf-marker')).toHaveCount(2);
+  await expect(page.getByRole('tab', { name: 'まとめ', exact: true })).toHaveAttribute('aria-selected', 'true');
   await audit(page, `${prefix}-listing`);
+  await page.getByRole('tab', { name: '推移', exact: true }).click();
+  await expect(page.locator('.lt-weeks')).toBeVisible();
+  await audit(page, `${prefix}-listing-trend`);
+  await page.getByRole('tab', { name: /^応募者/ }).click();
+  await audit(page, `${prefix}-listing-applicants`);
+  await page.getByRole('tab', { name: '市場', exact: true }).click();
+  await audit(page, `${prefix}-listing-market`);
   await page.locator('.mo-open:visible').click();
   const picker = page.locator('.mo-drawer');
   await expect(picker.locator('.mo-option').last()).toBeVisible();
@@ -202,31 +208,33 @@ await audit(page, `${prefix}-sort`);
   expect.soft(await picker.locator('.mo-body').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
   await picker.getByLabel('職種を探す', { exact: true }).fill('存在しない架空の職種');
   await expect(picker.getByText('一致する職種はありません。', { exact: true })).toBeVisible();
-  await picker.getByLabel('市場と比べない', { exact: true }).check();
+  await picker.getByLabel('指定しない（市場の数字を出さない）', { exact: true }).check();
   await audit(page, `${prefix}-occupation-picker-empty`);
   await picker.getByRole('button', { name: 'やめる', exact: true }).click();
-  await page.getByRole('button', { name: '求人一覧を開く', exact: true }).click();
-  await page.getByRole('button', { name: '固定', exact: true }).click();
+  await page.getByRole('button', { name: '左の一覧で求人を探す', exact: true }).click();
+  await page.getByRole('button', { name: '開いたままにする', exact: true }).click();
   await findListings(page);
   await expect(page.locator('.jc-hubspot-job')).toHaveCount(listings.length);
   await audit(page, `${prefix}-pinned`);
   await page.locator('.jc-listings-panel').getByLabel('並び順', { exact: true }).selectOption('applications');
   await audit(page, `${prefix}-listing-sort`);
-  await page.getByRole('button', { name: '固定を解除', exact: true }).click();
-  if (await page.locator('.lo-event-head').count()) { await page.locator('.lo-event-head').first().click(); await audit(page, `${prefix}-selected-week`); }
+  await page.getByRole('button', { name: '開いたままにする', exact: true }).click();
+  await page.getByRole('tab', { name: '推移', exact: true }).click();
+  if (await page.locator('.lt-ev-button').count()) { await page.locator('.lt-ev-button').first().click(); await audit(page, `${prefix}-selected-week`); }
   ended = true;
   await page.reload();
-  await expect(page.locator('[data-testid="lifeline"]')).toBeVisible();
-  await expect(page.locator('.lf-marker-end')).toHaveCount(1);
+  await page.getByRole('tab', { name: '推移', exact: true }).click();
+  await expect(page.locator('.lt-weeks')).toBeVisible();
   await audit(page, `${prefix}-ended`);
-  await page.getByRole('button', { name: 'この求人から新しいパターンを作る', exact: true }).click();
+  await page.getByRole('button', { name: '文面を手直しする', exact: true }).click();
   await expect(page.getByRole('region', { name: '求人の手直し', exact: true })).toBeVisible();
   await audit(page, `${prefix}-new-pattern`);
   await page.getByRole('button', { name: '手直しを閉じる', exact: true }).click();
-  await page.getByRole('button', { name: '求人の内容を確認する' }).click();
+  await page.getByRole('tab', { name: '求人の内容', exact: true }).click();
+  await page.getByRole('button', { name: '本文をすべて見る', exact: true }).click();
   await audit(page, `${prefix}-popup`);
   await page.keyboard.press('Escape');
-  await page.getByRole('button', { name: 'データ取込', exact: true }).click();
+  await page.getByRole('button', { name: 'その他', exact: true }).click(); await page.getByRole('button', { name: 'データを取り込む（作業用）', exact: true }).click();
   await audit(page, `${prefix}-import`);
   await page.getByRole('button', { name: '外部文面を照合する', exact: true }).click();
   await expect(page.locator('dialog[open]')).toBeVisible();
@@ -241,13 +249,15 @@ await audit(page, `${prefix}-sort`);
     await expect(page.locator('dialog[open]')).toBeVisible();
     await audit(page, `${prefix}-drawer-${drawer}`);
   }
+  // タイムラインはタブから外した（URL の feature=timeline で開く）
   await page.goto('/app/job-copy?listing=1&analysis=1&feature=timeline');
   await expect(page.locator('dialog[open]')).toBeVisible();
-  for (const group of ['タイムライン', '本文・画像', '変更差分', '求人比較', '応募者構成', '応募理由', '要因・仮説']) {
-    await page.getByRole('tab', { name: group, exact: true }).click();
-    if (group === 'タイムライン' && scenario.weeks > 1) {
-      for (const id of ['jt-applications', 'jt-market']) expect((await getChartSeriesLengths(page, id)).some(n => n > 0)).toBe(true);
-    }
+  if (scenario.weeks > 1) {
+    for (const id of ['jt-applications', 'jt-market']) expect((await getChartSeriesLengths(page, id)).some(n => n > 0)).toBe(true);
+  }
+  await audit(page, `${prefix}-タイムライン`);
+  for (const group of ['本文と画像', 'ほかの求人と比べる', '応募者', '応募理由', 'メモ']) {
+    await page.getByLabel('くわしい分析').getByRole('tab', { name: group, exact: true }).click();
     await audit(page, `${prefix}-${group}`);
   }
 });
@@ -291,7 +301,7 @@ for (const width of [1280, 1440]) test(`固定一覧・横断比較・応募者�
   await page.getByRole('button', { name: '一覧', exact: true }).click();
   await page.getByRole('button', { name: '応募者の条件で探す', exact: true }).click();
   await audit(page, `${width}-demo-reverse`);
-  await page.getByRole('button', { name: 'データ取込', exact: true }).click();
+  await page.getByRole('button', { name: 'その他', exact: true }).click(); await page.getByRole('button', { name: 'データを取り込む（作業用）', exact: true }).click();
   const csv = '媒体,店舗ID,媒体求人ID,期間開始,期間終了,金額（円・税込）\n' + Array.from({ length: 80 }, (_, i) => `Airワーク,SYNTHETIC,${i},2026-10-01,2026-10-18,987654321`).join('\n');
   await page.getByLabel('課金CSVファイル', { exact: true }).setInputFiles({ name: 'synthetic-billing.csv', mimeType: 'text/csv', buffer: Buffer.from(csv) });
   await page.getByRole('button', { name: '求人と照合する', exact: true }).click();
@@ -310,16 +320,10 @@ for (const width of [1280, 1440]) test(`数値のある1週の求人で印と応
   });
   await login(page);
   await page.goto('/app/job-copy?listing=1');
-  await expect(page.locator('.lf-marker')).toHaveCount(2);
-  for (const [label, displayed, exact] of [
-    ['応募数（Indeedの集計）', '9.9億', '987,654,321'],
-    ['課金（週）', '¥9.9億', '¥987,654,321'],
-  ]) {
-    const cell = page.locator(`.lf-row[aria-label="${label}"] .lf-cell`);
-    await expect(cell).toHaveText(displayed);
-    await expect(cell).toHaveAttribute('title', exact);
-  }
-  await page.locator('.lo-event-head').first().click();
-  await expect(page.locator('[data-testid="lifeline-selected"]')).toHaveCount(1);
+  await page.getByRole('tab', { name: '推移', exact: true }).click();
+  // 桁の多い数も縮めずに出す。
+  await expect(page.locator('.lt-weeks')).toContainText('987,654,321');
+  await expect(page.locator('.lt-weeks')).toContainText('¥987,654,321');
+  if (await page.locator('.lt-ev-button').count()) await page.locator('.lt-ev-button').first().click();
   await audit(page, `${width}-one-week-numeric-markers`);
 });

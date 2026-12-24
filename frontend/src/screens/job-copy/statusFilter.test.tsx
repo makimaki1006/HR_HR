@@ -44,11 +44,12 @@ describe('案件の求人の表', () => {
       return Promise.resolve({ ok: true, data: { status: 'ready', total: 6, listings: rows, titles: [], offset: 0, next_offset: null, refreshing: false, refresh_failed: false, index_built_at: '2026-10-12T00:00:00Z' } });
     });
   }
-  const titles = () => within(screen.getByRole('region', { name: 'この案件の求人' })).getAllByRole('button').map(b => b.textContent).filter(t => /^求人[A-F]$/.test(t));
+  const titles = () => within(screen.getByRole('tabpanel', { name: '求人' })).getAllByRole('button').map(b => b.textContent).filter(t => /^求人[A-F]$/.test(t));
   it('既定は掲載中だけを表に出し、合計は絞り込みの影響を受けない。切り替えは URL に残る', async () => {
     mockDeal();
     render(<DealSummary deal={{ id: '9', name: '案件', prefecture: '', title: '', media: '' }} billingByJob={{}} onOpenListing={vi.fn()} />);
     const band = await screen.findByRole('group', { name: '案件の合計' });
+    fireEvent.click(screen.getByRole('tab', { name: '求人' }));
     await waitFor(() => { expect(titles()).toEqual(['求人A', '求人B', '求人C']); });
     expect(band.textContent).toContain('掲載中 4 ・ 終了 2');
     const filter = screen.getByRole('group', { name: '掲載状況で絞り込む' });
@@ -57,25 +58,27 @@ describe('案件の求人の表', () => {
     expect(within(filter).getByRole('button', { name: /状態不明\s*1/ })).toBeTruthy();
     expect(within(filter).getByRole('button', { name: /すべて\s*6/ })).toBeTruthy();
     expect(screen.getByText(/絞り込みの影響を受けません/)).toBeTruthy();
-    expect(window.location.search).toBe('');
+    // 掲載状況の既定は URL に書かない（開いたタブだけが残る）。
+    expect(new URLSearchParams(window.location.search).get('status')).toBeNull();
 
     fireEvent.click(within(filter).getByRole('button', { name: /掲載終了\s*2/ }));
     expect(titles()).toEqual(['求人D', '求人E']);
-    expect(window.location.search).toBe('?status=ended');
+    expect(new URLSearchParams(window.location.search).get('status')).toBe('ended');
     expect(band.textContent).toContain('掲載中 4 ・ 終了 2');
 
     fireEvent.click(within(filter).getByRole('button', { name: /すべて\s*6/ }));
     expect(titles()).toEqual(['求人A', '求人B', '求人C', '求人D', '求人E', '求人F']);
-    expect(window.location.search).toBe('?status=all');
+    expect(new URLSearchParams(window.location.search).get('status')).toBe('all');
 
     fireEvent.click(within(filter).getByRole('button', { name: /掲載中\s*3/ }));
-    expect(window.location.search).toBe('');
+    expect(new URLSearchParams(window.location.search).get('status')).toBeNull();
   });
   it('URL に status=ended があれば最初から掲載終了だけを出す', async () => {
     mockDeal();
     window.history.replaceState(null, '', '/app/job-copy?status=ended');
     render(<DealSummary deal={{ id: '9', name: '案件', prefecture: '', title: '', media: '' }} billingByJob={{}} onOpenListing={vi.fn()} />);
     await screen.findByRole('group', { name: '案件の合計' });
+    fireEvent.click(screen.getByRole('tab', { name: '求人' }));
     await waitFor(() => { expect(titles()).toEqual(['求人D', '求人E']); });
   });
 });

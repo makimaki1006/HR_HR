@@ -29,11 +29,11 @@ for (const width of [1440, 1920]) test(`実応答の形を使った表・横並�
   await findListings(page);
   const panel = page.getByRole('region', { name: 'HubSpot の求人' });
   await panel.getByText('絞り込み・並び順', { exact: true }).click();
-  await panel.getByLabel('取引', { exact: true }).selectOption('901');
-  await panel.getByRole('button', { name: 'この取引の求人', exact: true }).click();
-  const table = page.getByRole('table', { name: '取引の求人一覧表' });
+  await panel.getByLabel('案件', { exact: true }).selectOption('901');
+  await panel.getByRole('button', { name: 'この案件の求人', exact: true }).click();
+  const table = page.getByRole('table', { name: '案件の求人一覧表' });
   await expect(table.locator('tbody tr').first()).toContainText('月給 213,000円〜249,000円');
-  await expect(table.locator('tbody tr').last()).toContainText('月給 金額は未取得');
+  await expect(table.locator('tbody tr').last()).toContainText('月給 金額は不明');
   await expect(table.locator('tbody tr').first()).toContainText('2026/10/09');
   await expect(table.locator('tbody tr').last()).toContainText('2026/10/10');
   expect(historyIds).toEqual([['1', '2']]);
@@ -64,18 +64,19 @@ for (const width of [1440, 1920]) test(`実応答の形を使った表・横並�
 test('作り直し回数と写した条件の表示を1440×900で確認する', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.addInitScript(() => { localStorage.setItem('hrhr-job-copy-sidebar-pinned', 'true'); });
-  await page.route('**/api/job-copy/listings/1/rikurozi-draft', route => route.fulfill({ json: {
+  await page.route('**/api/job-copy/listings/1/rikurozi-draft', route => route.fulfill({ status: 202, json: { job_id: 'e2e' } }));
+  await page.route('**/api/job-copy/rikurozi-draft-jobs/e2e', route => route.fulfill({ json: { status: 'done', draft: {
     review_required: true, regeneration_count: 2, threshold: 0.2, min_sentence_chars: 8, csv: '',
     comparisons: [{ media: 'HRハッカー', title: '架空の基準求人', publication: '基準', ratio: 0.25, too_similar: true, whole_match: false, matched_sentences: ['品物を棚から集める業務を担当します'] }],
     copied: [{ label: '給与', value: '月給 213,000円〜249,000円\n試用・研修：確認が必要\n研修中の給与：確認が必要 180,000円〜未取得', review: true, reason: null, missing_chunks: [] }, { label: '休日・休暇', value: '週休2日・夏季休暇', review: false, reason: null, missing_chunks: [] }],
     generated: [{ label: '仕事内容', value: '品物を棚から集める業務を担当します。', review: false, reason: null, missing_chunks: [] }],
-  } }));
+  } } }));
   await page.goto('/app/job-copy?demo=1');
   await findListings(page);
-  await page.getByRole('button', { name: 'HubSpot の求人', exact: true }).click();
+  await page.getByRole('button', { name: 'その他', exact: true }).click(); await page.getByRole('button', { name: 'HubSpot の求人に戻す', exact: true }).click();
   await findListings(page);
   await page.getByRole('button', { name: '配送ドライバー・大分1の本文を見る' }).click();
-  await openWork(page);
+  await openWork(page, 'リクロジ向けの案を作る');
   await page.getByRole('button', { name: 'リクロジメディア向けの案を作る' }).click();
   const draft = page.getByRole('region', { name: 'リクロジメディア向けの案' });
   await expect(draft).toContainText('自動で作り直した回数：2回（最大2回）');

@@ -1,7 +1,7 @@
 """旧 /tab/guide と新 /app/guide の表示値を比較する (React 移行 W3 の旧新一致確認)。
 
 使い方 (サーバは別途起動しておく):
-    PORT=9316 AUTH_PASSWORD=testpass ALLOWED_DOMAINS=f-a-c.co.jp ./rust_dashboard.exe
+    PORT=9316 AUTH_PASSWORD_LOGIN_EMAILS=e2e@f-a-c.co.jp AUTH_MAINTENANCE_PASSWORD_HASH=<testpass の bcrypt ハッシュ> ALLOWED_DOMAINS=f-a-c.co.jp ./rust_dashboard.exe
     python tests/e2e/guide_old_new_compare.py [--base http://localhost:9316] [--shots <dir>]
 
 比べるもの: 見出し (h2-h5)・段落 (p)・リスト項目 (li)・表の見出しセル (th)・表セル (td)・

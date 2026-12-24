@@ -241,7 +241,21 @@ pub(crate) async fn restore_login(
             .get::<String>(EXTERNAL_EXPIRY_KEY)
             .await
             .unwrap_or(None);
-        if crate::account_is_disabled(&state.app, &email).await
+        // 2026-11-30: パスワードのログインは保守用のアドレスだけ。発行済みの社外パスワードの
+        // セッションと、保守用でないアドレスの社内パスワードのセッションは使わせない。
+        let email_norm = email.trim().to_lowercase();
+        let password_session_revoked = match method.as_deref() {
+            Some(LOGIN_METHOD_PASSWORD_EXTERNAL) => true,
+            Some(LOGIN_METHOD_PASSWORD_INTERNAL) => !state
+                .app
+                .config
+                .password_login_emails
+                .iter()
+                .any(|e| *e == email_norm),
+            _ => false,
+        };
+        if password_session_revoked
+            || crate::account_is_disabled(&state.app, &email).await
             || (method.as_deref() == Some(LOGIN_METHOD_PASSWORD_EXTERNAL)
                 && !external_valid(expiry.as_deref()))
         {

@@ -23,7 +23,7 @@ fn date(value: &Value) -> Option<chrono::NaiveDate> {
 pub(super) fn validate(result: &Value, job: &Value) -> bool {
     let total = result["summary"]["total"].as_u64().unwrap_or(u64::MAX);
     if let Some(value) = result.get("applicant_reasons") {
-        let Ok(r) = serde_json::from_value::<Reasons>(value.clone()) else {
+        let Ok(r) = <Reasons as serde::Deserialize>::deserialize(value) else {
             return false;
         };
         if !r.available
@@ -232,10 +232,8 @@ pub(super) fn validate(result: &Value, job: &Value) -> bool {
         }
     }
     if let Some(performance) = result.get("hrh_performance") {
-        if !keys_only(
-            performance,
-            &["schema_version", "source", "job_id", "captured_at", "rows"],
-        ) || performance["schema_version"].as_u64() != Some(1)
+        // 知らない項目があっても記録全体を捨てない。必須の項目だけ確かめる
+        if !matches!(performance["schema_version"].as_u64(), Some(1 | 2))
             || performance["source"] != "hrhacker"
             || performance["job_id"]
                 .as_str()
@@ -253,17 +251,7 @@ pub(super) fn validate(result: &Value, job: &Value) -> bool {
         };
         let mut periods = Vec::new();
         for row in rows {
-            if !keys_only(
-                row,
-                &[
-                    "period_start",
-                    "period_end",
-                    "impressions",
-                    "clicks",
-                    "cost_yen",
-                    "applications",
-                ],
-            ) {
+            if !row.is_object() {
                 return false;
             }
             let (Some(start), Some(end)) = (date(&row["period_start"]), date(&row["period_end"]))
@@ -546,7 +534,10 @@ mod tests {
             .unwrap()
             .push(row);
         assert!(!validate(&bad, &job));
-        result["hrh_performance"]["secret"] = json!("not allowed");
-        assert!(!validate(&result, &job));
+        // 知らない項目と新しい形（形式 2）は、記録全体を捨てる理由にしない
+        result["hrh_performance"]["secret"] = json!("ignored");
+        result["hrh_performance"]["schema_version"] = json!(2);
+        result["hrh_performance"]["rows"][0]["apply_starts"] = json!(1);
+        assert!(validate(&result, &job));
     }
 }

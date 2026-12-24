@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { countDealReasons, sortDeals } from './dealBoardModel';
+import { applicationChange, summarizeApplications, countDealReasons, sortDeals } from './dealBoardModel';
 import { boardRows } from './dealBoard.testFixtures';
 it('印の本数、金額の順で並べ、欠けた値は向きによらず末尾', () => {
   expect(sortDeals(boardRows, 'priority', true).slice(0, 3).map(r => r.id)).toEqual(['100', '123', '122']);
@@ -21,9 +21,9 @@ it('初回は目安より少ない案件を先にし、日数の長い順に並�
   const { firstRows } = await import('./dealBoard.testFixtures');
   const { sortLaunch, launchLabel } = await import('./dealBoardModel');
   expect(sortLaunch(firstRows.filter(r => r.first_contract)).map(r => r.id)).toEqual(['103', '100', '101', '104', '102']);
-  expect(firstRows.map(r => launchLabel(r, false))).toEqual(['目安より少ない（あと1件）', '目安どおり', '立ち上がり中', '目安より少ない（あと10件）', '未取得', '目安より少ない（あと10件）']);
+  expect(firstRows.map(r => launchLabel(r, false))).toEqual(['目安より少ない（あと1件）', '目安どおり', '立ち上がり中', '目安より少ない（あと10件）', '不明', '目安より少ない（あと10件）']);
   const missing = firstRows[4];
-  if (!missing) throw new Error('未取得の案件がありません');
+  if (!missing) throw new Error('不明の案件がありません');
   expect(launchLabel(missing, true)).toBe('集計中');
 });
 
@@ -40,7 +40,7 @@ it('直近N週は今日を含む7×N日間で、日付を選ぶときは両方�
   expect([parseWeeks(null), parseWeeks('0'), parseWeeks('12'), parseWeeks('x')]).toEqual([4, 4, 12, 4]);
 });
 
-it('応募ゼロは期間ごとに、求人票が付いた取引だけを数え、数えられない取引は別にする。面接は空を0に混ぜない', async () => {
+it('応募ゼロは期間ごとに、求人票が付いた案件だけを数え、数えられない案件は別にする。面接は空を0に混ぜない', async () => {
   const { isZeroApplicant, periodUnknown, hasNoInterview, interviewMissing } = await import('./dealBoardModel');
   const base = boardRows[5];
   if (!base) throw new Error('fixture missing');
@@ -52,7 +52,8 @@ it('応募ゼロは期間ごとに、求人票が付いた取引だけを数え�
   expect(isZeroApplicant({ ...deal, period_applications: 1 }, 'dates')).toBe(false);
   expect(isZeroApplicant({ ...deal, listing_count: 0 }, 'weeks')).toBe(false);
   expect(isZeroApplicant({ ...deal, listing_count: null }, 'weeks')).toBe(false);
-  expect(isZeroApplicant({ ...deal, active: false }, 'weeks')).toBe(false);
+  expect(isZeroApplicant({ ...deal, active: false }, 'weeks')).toBe(true);
+  expect(isZeroApplicant({ ...deal, active: false, applications_out_of_scope: true }, 'weeks')).toBe(false);
   expect(isZeroApplicant({ ...deal, period_applications: null }, 'weeks')).toBe(false);
   expect(periodUnknown({ ...deal, period_applications: null }, 'weeks')).toBe(true);
   expect(periodUnknown({ ...deal, listing_count: 0, period_applications: null }, 'weeks')).toBe(false);
@@ -60,4 +61,17 @@ it('応募ゼロは期間ごとに、求人票が付いた取引だけを数え�
   expect(periodUnknown({ ...deal, period_applications: null }, 'all')).toBe(false);
   expect([hasNoInterview({ ...deal, interviews: 0 }), hasNoInterview({ ...deal, interviews: null }), hasNoInterview({ ...deal, interviews: 2 })]).toEqual([true, false, false]);
   expect([interviewMissing({ ...deal, interviews: 0 }), interviewMissing({ ...deal, interviews: null })]).toEqual([false, true]);
+});
+
+it('まとめは応募IDで重複除去し、日付不明と未取得を区別する', () => {
+  const base = boardRows[0];
+  if (!base) throw new Error('fixture missing');
+  const a = { ...base, recent_application_ids: ['a', 'b'], previous_application_ids: ['p'], unknown_application_ids: ['u'] };
+  const b = { ...base, id: 'other', recent_application_ids: ['b', 'c'], previous_application_ids: ['p', 'q'], unknown_application_ids: ['u', 'v'] };
+  expect(summarizeApplications([a, b])).toEqual({ recent: 3, previous: 2, change: 1, unknown: 2, missing: 0, outOfScope: 0 });
+  expect(summarizeApplications([a])).toEqual({ recent: 2, previous: 1, change: 1, unknown: 1, missing: 0, outOfScope: 0 });
+  expect(summarizeApplications([{ ...base, recent_application_ids: null }]).missing).toBe(1);
+  expect(summarizeApplications([a, { ...base, applications_out_of_scope: true, recent_application_ids: null }])).toEqual({ recent: 2, previous: 1, change: 1, unknown: 1, missing: 0, outOfScope: 1 });
+  expect(summarizeApplications([])).toEqual({ recent: 0, previous: 0, change: 0, unknown: 0, missing: 0, outOfScope: 0 });
+  expect([applicationChange(3), applicationChange(0), applicationChange(-2), applicationChange(null)]).toEqual(['+3件', '0件', '-2件', '不明']);
 });

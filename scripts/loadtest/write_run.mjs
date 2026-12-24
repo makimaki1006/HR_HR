@@ -144,7 +144,6 @@ async function startProcesses(workDir) {
   spawnLogged('app.log', OPT.bin, [], {
     ...env,
     PORT: String(OPT.appPort),
-    AUTH_PASSWORD: `loadtest-${process.pid}`,
     ALLOWED_DOMAINS: 'f-a-c.co.jp',
     HELLOWORK_DB_PATH: db, HELLOWORK_DB_ENABLED: '1',
     HUBSPOT_ACCESS_TOKEN: 'fake-loadtest-token',

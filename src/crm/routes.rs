@@ -321,6 +321,15 @@ fn router_full(
                 .route_layer(axum::middleware::from_fn(super::write::csrf_guard)),
         )
         .route(
+            "/api/crm/applicants/{id}/calls",
+            get(super::applicants::calls),
+        )
+        .route(
+            "/api/crm/applicants/{id}/callback",
+            post(super::applicants::callback_notify)
+                .route_layer(axum::middleware::from_fn(super::write::csrf_guard)),
+        )
+        .route(
             "/api/crm/applicants/{id}",
             get(super::applicants::detail)
                 .patch(super::write::patch_applicant)
@@ -372,6 +381,14 @@ fn router_full(
             get(super::call_queue::get_call_queue),
         )
         .route(
+            "/api/crm/call-queue/stage-breakdown",
+            get(super::call_queue::get_stage_breakdown),
+        )
+        .route(
+            "/api/crm/call-queue/list-segments",
+            get(super::call_queue::get_list_segments),
+        )
+        .route(
             "/api/crm/call-queue/pipelines",
             get(super::call_queue::get_call_queue_pipelines),
         )
@@ -387,6 +404,22 @@ fn router_full(
         .route(
             "/api/crm/talk-review/summary",
             get(super::talk_review::routes::get_summary),
+        )
+        .route(
+            "/api/crm/talk-review/list-coverage",
+            get(super::talk_review::list_coverage::get_coverage),
+        )
+        .route(
+            "/api/crm/talk-review/list-coverage/props",
+            get(super::talk_review::list_coverage::get_defs),
+        )
+        .route(
+            "/api/crm/talk-review/list-coverage/values",
+            get(super::talk_review::list_coverage::get_values),
+        )
+        .route(
+            "/api/crm/talk-review/timeseries",
+            get(super::talk_review::routes::get_timeseries),
         )
         .route(
             "/api/crm/talk-review/appointments",

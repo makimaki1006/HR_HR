@@ -23,9 +23,12 @@ askama_axum = "0.4"
 # 全域の JSON キー順が「辞書順→挿入順」に変わるため、統合時に全テストで回帰確認済み。
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+futures = { version = "0.3", default-features = false, features = ["std"] }
 # React 画面向けレスポンス型を TypeScript に書き出す (Phase 0-4, 2026-09-29)。
 # derive(TS) のため通常依存。出力は cargo test 時のみ (src/handlers/app_api.rs の export_ts_bindings)。
 ts-rs = "12.0.1"
+# 求人の給与チェック (src/listing_salary_check.rs) の本文の読み取り。regex-automata / regex-syntax は既に依存に入っている。
+regex = "1"
 
 # Database
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -33,7 +36,7 @@ r2d2 = "0.8"
 r2d2_sqlite = "0.25"
 
 # Turso HTTP API (外部統計データ用)
-reqwest = { version = "0.12", features = ["blocking", "json"] }
+reqwest = { version = "0.12", features = ["blocking", "json", "gzip", "cookies"] }
 
 # Cache
 dashmap = "6"
@@ -92,6 +95,8 @@ unicode-normalization = "0.1"
 # 求人票生成 (job_gen、2026-07-24 統合)
 calamine = "0.26"
 pdf-extract = { version = "0.7", optional = true }
+# トークの振り返りの判定 (src/crm/talk_review/graph.rs) の先読み付きの正規表現。試作 (Python の re) と同じ動きにするため
+fancy-regex = "0.14"
 
 [features]
 default = ["pdf"]

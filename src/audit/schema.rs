@@ -39,6 +39,12 @@ const TABLE_DDL: &[&str] = &[
         attempts INTEGER NOT NULL DEFAULT 0, next_retry_at TEXT,
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL
     )"#,
+    // トークの振り返り: アポの控え。1 行 = 取引 1 件がアポ日確定に入った JST の日 1 日。入れた行は書き換えない
+    r#"CREATE TABLE IF NOT EXISTS talk_apo_events (
+        deal_id TEXT NOT NULL, entered_day TEXT NOT NULL, stage TEXT NOT NULL,
+        entered_ms INTEGER NOT NULL, owner_id TEXT NOT NULL, source TEXT NOT NULL,
+        created_at TEXT NOT NULL, PRIMARY KEY(deal_id, entered_day)
+    )"#,
     // ADR-032: empty deal/key is the daily completion marker, including zero flags.
     r#"CREATE TABLE IF NOT EXISTS consulting_deal_flags (
         data_day TEXT NOT NULL, deal_id TEXT NOT NULL, flag_key TEXT NOT NULL,
@@ -91,11 +97,34 @@ const TABLE_DDL: &[&str] = &[
     BEGIN
         DELETE FROM job_copy_todo_fact_snapshots WHERE generation <> NEW.generation;
     END"#,
+    // ADR-040: 求人の自動作成の実行と結果 (1 回 = 1 行、結果は JSON 文字列)。書き込みは開始と終了の 2 回。
+    r#"CREATE TABLE IF NOT EXISTS jobgen_auto_runs (
+        id TEXT PRIMARY KEY, stage TEXT NOT NULL CHECK(stage IN ('first','full')), title TEXT NOT NULL,
+        created_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('running','done','failed')), base_run_id TEXT NOT NULL,
+        error TEXT NOT NULL, result TEXT NOT NULL
+    )"#,
+    // ADR-040 追記 (2026-12-22): 求人の自動作成の実行を、案件管理の案件 (HubSpot の取引 ID) に結び付ける。
+    // 案件から始めた実行だけ 1 行。行が無い実行は案件なし (従来の使い方)。既存の表には列を足さない。
+    r#"CREATE TABLE IF NOT EXISTS jobgen_auto_run_deals (
+        run_id TEXT PRIMARY KEY, deal_id TEXT NOT NULL
+    )"#,
+    "CREATE INDEX IF NOT EXISTS idx_jobgen_auto_run_deals_deal ON jobgen_auto_run_deals(deal_id)",
     // ADR-034: 案件管理の記録欄 (検証記録・要因メモ・外部文面)。求人 ID x 欄の種類で 1 行。HubSpot の業務データは持たない。
     r#"CREATE TABLE IF NOT EXISTS job_copy_listing_notes (
         listing_id TEXT NOT NULL, field TEXT NOT NULL CHECK(field IN ('review','factor','incoming')),
         value TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL,
         PRIMARY KEY(listing_id, field)
+    )"#,
+    // ADR-042: 転載案 (HRハッカーの求人から作った、別の媒体の入力の形の案)。元の求人 x 媒体で 1 行。
+    // source は作ったときの元の求人の控え。HubSpot・媒体には書かない。
+    r#"CREATE TABLE IF NOT EXISTS job_copy_transfer_drafts (
+        source_listing_id TEXT NOT NULL, medium TEXT NOT NULL,
+        source TEXT NOT NULL, field_values TEXT NOT NULL,
+        account TEXT NOT NULL, confirmation TEXT,
+        created_by TEXT NOT NULL, created_at TEXT NOT NULL,
+        updated_by TEXT NOT NULL, updated_at TEXT NOT NULL,
+        PRIMARY KEY(source_listing_id, medium)
     )"#,
     r#"CREATE TABLE IF NOT EXISTS crm_saved_views (
         id TEXT PRIMARY KEY, creator_email TEXT NOT NULL, name TEXT NOT NULL,
@@ -206,6 +235,7 @@ const TABLE_DDL: &[&str] = &[
 const INDEX_DDL: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_call_contact_marks_call_at ON call_contact_marks(call_at)",
     "CREATE INDEX IF NOT EXISTS idx_call_contact_marks_retry ON call_contact_marks(status, next_retry_at)",
+    "CREATE INDEX IF NOT EXISTS idx_talk_apo_events_day ON talk_apo_events(entered_day, deal_id)",
     "CREATE INDEX IF NOT EXISTS idx_call_talk_reviews_call_at ON call_talk_reviews(call_at)",
     "CREATE INDEX IF NOT EXISTS idx_call_talk_reviews_retry ON call_talk_reviews(status, next_retry_at)",
     "CREATE INDEX IF NOT EXISTS idx_job_copy_draft_retry ON job_copy_draft_operations(status, next_retry_at)",

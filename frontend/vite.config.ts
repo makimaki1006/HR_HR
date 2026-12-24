@@ -50,6 +50,8 @@ export default defineConfig({
         'consulting-v2': fromHere('src/entries/consulting-v2.tsx'),
         // 架電の練習 (2026-10-29): /app/call-practice。第 1 段は管理者だけ
         'call-practice': fromHere('src/entries/call-practice.tsx'),
+        // 求人チェック (2026-11-21): /app/listing-check。案件管理と同じ条件の人にデータを返す
+        'listing-check': fromHere('src/entries/listing-check.tsx'),
       },
     },
   },
@@ -58,7 +60,7 @@ export default defineConfig({
     env: { TZ: 'Asia/Tokyo' },
     include: ['src/**/*.test.{ts,tsx}'],
     // 求人詳細の手元キャッシュはモジュール内にあるので、テストごとに空にする
-    setupFiles: ['src/test/resetListingDetailCache.ts'],
+    setupFiles: ['src/test/resetListingDetailCache.ts', 'src/test/selfOwnerDefault.ts'],
     // happy-dom は既定で iframe の src を実際に読みに行く。架電ワークスペースの Zoom Phone iframe が
     // テストから本物の Zoom へ通信しないよう、iframe のページ読み込みを止める
     environmentOptions: { happyDOM: { settings: { disableIframePageLoading: true } } },

@@ -22,11 +22,13 @@
 | # | 変数 | デフォルト | 用途 | 未設定時影響 | 参照行 |
 |---|------|----------|------|-------------|--------|
 | 1 | `PORT` | `9216` | HTTP リッスンポート | デフォルト使用 | `config.rs:52-55` |
-| 2 | `AUTH_PASSWORD` | `""` | 平文パスワード (社内・無期限) | 認証 OFF (`auth_password.is_empty() && auth_password_hash.is_empty()` 時) | `config.rs:56` |
-| 3 | `AUTH_PASSWORD_HASH` | `""` | bcrypt ハッシュ (社内・無期限、Cargo.toml `bcrypt = "0.16"`) | 同上 | `config.rs:57` |
-| 4 | `AUTH_PASSWORDS_EXTRA` | `""` | 外部期限付きパスワード `pass1:2026-06-30,pass2:2026-12-31` 形式 | 外部認証なし | `config.rs:58` |
+| 2 | `AUTH_PASSWORD` | - | 2026-11-30 から使わない (読まない) | - | - |
+| 3 | `AUTH_PASSWORD_HASH` | - | 2026-11-30 から使わない (読まない)。保守用は `AUTH_MAINTENANCE_PASSWORD_HASH` | - | - |
+| 4 | `AUTH_PASSWORDS_EXTRA` | - | 2026-11-30 から使わない (読まない) | - | - |
+| - | `AUTH_PASSWORD_LOGIN_EMAILS` | `""` | パスワードでのログインを許すメールアドレス (カンマ区切り・保守用の例外。2026-11-30) | メール+パスワードのログインは全員拒否 (Google ログインのみ) | `config.rs` |
+| - | `AUTH_MAINTENANCE_PASSWORD_HASH` | `""` | 保守用パスワードの bcrypt ハッシュ (平文の変数は無い。`htpasswd -nbBC 10 x 決めたパスワード \| cut -d: -f2`)。上のアドレスだけが使う | パスワードのログインは全員拒否 | `config.rs` |
 | 5 | `ALLOWED_DOMAINS` | `f-a-c.co.jp` | 社内ドメイン (カンマ区切り) | 2026-08-10 に cyxen.co.jp を削除 | `config.rs:93` |
-| 6 | `ALLOWED_DOMAINS_EXTRA` | `""` | 外部追加ドメイン | 追加なし | `config.rs:80` |
+| 6 | `ALLOWED_DOMAINS_EXTRA` | - | 2026-11-30 から使わない (読まない) | - | - |
 | 7 | `HELLOWORK_DB_PATH` | `data/hellowork.db` | SQLite ファイルパス | デフォルト | `config.rs:86` |
 | 7b | `HELLOWORK_DB_ENABLED` | 未設定 (読み込まない) | `1` でハローワークDBを展開・読み込む (2026-10-23 から既定 OFF、メモリ節約) | DB 無しで起動。各画面は「未接続」の扱い (赤バナーは出さない、`/health` は unhealthy にしない)。非表示の画面を戻すときは `1` にする | `config.rs` |
 | 8 | `CACHE_TTL_SECS` | `1800` (30 分) | DashMap TTL | デフォルト | `config.rs:88` |
@@ -37,6 +39,9 @@
 | 13 | `AUDIT_TURSO_TOKEN` | `""` | 監査 DB トークン | 同上 | `config.rs:105` |
 | 14 | `AUDIT_IP_SALT` | `hellowork-default-salt` | IP ハッシュ用 salt | ⚠ デフォルトのままだとレインボーテーブル攻撃容易、本番では必須変更 | `config.rs:106` |
 | 15 | `ADMIN_EMAILS` | `""` | 管理者メール (カンマ区切り) | role=admin 付与なし | `config.rs:108` |
+| 15b | `CONSULTING_TESTER_EMAILS` | `""` | コンサル側の自動化を見せるテスターのメール (カンマ区切り、完全一致、大文字小文字は区別しない)。今ある認可に加えて絞る。管理者も一覧に無ければ見えない。変更後は再起動 | **誰にも見せない** (アドレスの形でない項目・途中に空白や引用符がある項目は使わず、件数だけログに出す) | `src/auth/consulting_testers.rs` |
+| 15c | `RIKUROZI_BRANCHES_CSV` | 未設定 | HRハッカーの店舗一覧 (店舗管理の「ファイル出力」) のパス。転載案のリクロジメディアで、勤務先名と住所を入れるのに使う | 勤務先名・住所が空欄の要確認になる | `src/handlers/job_copy_live/transfer.rs` |
+| 15d | `PLACEMENT_PERMIT_COMPANY` / `PLACEMENT_PERMIT_NUMBER` | 未設定 | 紹介会社の名前と、その会社の有料職業紹介の許可番号 (`00-ユ-000000` の形)。必ず両方入れる。転載案のアイデム・ジモティーで、元の求人の紹介会社がこの会社のときだけ番号を入れる。変えると、作り済みの案は確認し直しになる | 番号を入れずに「人が入れる」と出し、書くまで確認済みにできない (片方だけ・形が違うとき、紹介会社が違う・分からないときも同じ) | `src/handlers/job_copy_live/transfer.rs` |
 
 ---
 
@@ -53,11 +58,12 @@
 
 ---
 
-## 2b. handler 直接読出 (1 個、config.rs 統合違反、2026-09-28 追加)
+## 2b. handler 直接読出 (2 個、config.rs 統合違反、2026-09-28 追加)
 
 | # | 変数 | デフォルト | 用途 | 未設定時影響 | 参照行 |
 |---|------|----------|------|-------------|--------|
-| 20 | `HUBSPOT_PORTAL_ID` | `23708633` (リクロジ事業部) | コンサルダッシュボードの「HubSpot で開く」「HS」リンク先 `https://app.hubspot.com/contacts/<portal_id>/record/0-3/<deal_id>/` の portal_id。全 `/api/consulting/*` の `meta.hubspot_portal_id` に載せる。`/api/crm/*` の `deep_link` (`record/0-1|0-2|0-3/{id}/`) にも使う | 既定値を使う（公開して困る値ではない。2026-09-28 藤巻さん確認）。空白だけでも既定値 | `src/hubspot/deep_link.rs` `hubspot_portal_id()` (cs_dashboard からはここを経由) |
+| 20 | `HUBSPOT_PORTAL_ID` | `23708633` (リクロジ事業部) | コンサルダッシュボードの「HubSpot で開く」「HS」リンク先 `https://app.hubspot.com/contacts/<portal_id>/record/0-3/<deal_id>/` の portal_id。全 `/api/consulting/*` の `meta.hubspot_portal_id` に載せる。`/api/crm/*` の `deep_link` (`record/0-1|0-2|0-3/{id}/`) にも使う | 既定値を使う（公開して困る値ではない。2026-09-28 ユーザー確認）。空白だけでも既定値 | `src/hubspot/deep_link.rs` `hubspot_portal_id()` (cs_dashboard からはここを経由) |
+| 20b | `APPLICANT_MAIL_APP_URL` | - | 案件管理「応募の報告」(`/app/job-copy?view=applicants`) から開く、報告メールの確認画面 (社内の GAS の Web アプリ) の URL。`https://script.google.com/` で始まり `/exec` で終わるものだけ受け付け、`?sheet=<シートの ID>` を付けて開く。開くだけではメールを送らない | 確認画面のリンクを出さず、シートのメニューからの開き方を案内する。一覧とシートのリンクは出る | `src/handlers/job_copy_live/applicant_report.rs` (2026-12-22 追加) |
 
 `freshen()`（全 API の meta を組む関数）は `AppState` を受け取らず `Sheets` だけで動くため、`AppConfig` を通さず `std::env::var` を直接読んでいる。統合するなら `freshen` の 7 か所の呼び出しに config を通す必要がある（UI/UX 改善の範囲外として据え置き）。
 
@@ -313,6 +319,14 @@ Cookie は保持して回復後に再試行できる。認証 Cookie を使っ�
 | `CALL_CONTACT_BACKFILL_DAYS` | `7` | 接触・日程切りの判定を、初回に過去何日まで遡るか (以後は今日と昨日だけ見直す)。1〜62、範囲外・数字でない値は既定の 7。`CALL_REVIEW_ENABLED=1` のときだけ動く |
 | `CALL_CONTACT_CONCURRENCY` | `16` | 接触・日程切りの判定を同時に進める本数。1〜64、範囲外・数字でない値は既定の 16 |
 | `CALL_REVIEW_TEAMS` | 未設定 | 対象の HubSpot チーム名 (カンマ区切り、前後の空白は除く)。未設定なら `BPO_リクロジ` と `新規営業` |
+| `TALK_REVIEW_SLACK_WEBHOOK_URL` | 未設定 | **秘密**。アポの判定結果を送る Slack のチャンネルの Incoming Webhook の URL (`https://hooks.slack.com/` で始まるもの)。未設定・形が違えば送らない。`CALL_REVIEW_ENABLED=1` のときだけ動く (設計書 §22「アポのランクと Slack への通知」) |
+| `TALK_REVIEW_SLACK_TEAMS` | 未設定 | Slack に送る担当者の HubSpot チーム名 (カンマ区切り)。未設定なら `BPO_リクロジ` |
+| `TALK_REVIEW_SLACK_BOT_TOKEN` | 未設定 | **秘密**。新規営業のアポをチームのチャンネルへ送る Slack Bot のトークン (`xoxb-` で始まるもの、`chat:write` が要る)。親の投稿で営業本人とリーダーをメンションしてランクだけを出し、スレッドに中身 (担当者・時刻・ランク・ヒアリング・リンク) を返信する。未設定・形が違えば新規営業の通知は丸ごと無効。BPO の Webhook の経路には影響しない。`CALL_REVIEW_ENABLED=1` のときだけ動く (`src/crm/talk_review/slack_bot.rs`) |
+| `TALK_REVIEW_SLACK_ROUTING_SHEET_ID` | 未設定 | 新規営業の Slack の宛先を引くスプレッドシート「新規営業組織指定（Slack通知設定）」の ID。`GOOGLE_SA_KEY_B64` のサービスアカウントで読み取りのみ (シートを共有しておく)。タブ「①チーム設定_入力」(チーム名・Slack user ID・有効・アポ通知先チャンネルID)、「②メンバー配置_入力」(所属チームを選択・HubSpot ID・有効)、「社員マスタ_API」(HubSpot owner ID・Slack user ID) を見出し名で読み、10 分キャッシュする。アポ通知先チャンネルIDが空・無いチームには送らない。未設定なら新規営業の通知は無効 |
+| `TALK_REVIEW_APP_URL` | `https://hr-hw.onrender.com` | Slack の文に入れる振り返りの画面のリンクの頭 |
+| `APPLICANT_CALLBACK_SLACK_CHANNEL_ID` | 未設定 | CRM の応募の画面の「折り返しを知らせる」ボタンの送り先の Slack チャンネル ID (`C…`)。投稿は `TALK_REVIEW_SLACK_BOT_TOKEN` の Bot が `chat.postMessage` で行う (`CALL_REVIEW_ENABLED` には依らない)。Bot を送り先のチャンネルに入れておく。この変数か Bot のトークンが未設定ならボタンは押せず、理由を出す。HR_HR のリンクの頭は `TALK_REVIEW_APP_URL` (`src/crm/applicant_callback.rs`) |
+| `APPLICANT_FORM_URL_TEMPLATE` | 未設定 | CRM の応募の画面の「フォームのリンクをコピー」で使う、選考フォーム (Google フォーム) の事前入力リンクのひな形。受付番号の入る所が `HRHRTOKEN`。フォームの Apps Script の `showLinkSettings` がログに出す値を入れる。`https://docs.google.com/forms/` で始まらない・`HRHRTOKEN` が 1 つでないときは未設定と同じ (`src/crm/applicant_form.rs`) |
+| `APPLICANT_FORM_SIGNING_KEY` | 未設定 | 受付番号 (`<応募のレコードID>-<署名>`) の署名の鍵。フォームの Apps Script のスクリプト プロパティ `LINK_SIGNING_KEY` と同じ値。この変数かひな形が未設定ならボタンは押せず、理由を出す。回答の HubSpot への書き込みは Apps Script が行い、HR_HR は扱わない |
 | `ZOOM_ACCOUNT_ID` | 未設定 | Zoom Server-to-Server OAuth のアカウント ID。Zoom Phone の録音・文字起こしの読み取りに使う |
 | `ZOOM_CLIENT_ID` | 未設定 | 同 OAuth のクライアント ID |
 | `ZOOM_CLIENT_SECRET` | 未設定 | 同 OAuth のクライアント secret。サーバだけが使い、ブラウザ・ログには出さない |
@@ -354,6 +368,75 @@ HubSpot・Zoom (`ZOOM_*`)・MiniMax (`MINIMAX_API_KEY` / `MINIMAX_BASE_URL`) の
 
 Google Cloud のプロジェクト (使う OAuth クライアントのもの) で Google Calendar API を有効にしておく。
 
+### 商談後メモの自動投稿 (既定 OFF、GAS `deal_note` の移植、2026-12-06)
+
+Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_note/`)。判定とメモの中身は本番の GAS と同じ。状態は GAS と同じ状態シートに置く。`ZOOM_ACCOUNT_ID` / `_CLIENT_ID` / `_CLIENT_SECRET`・`MINIMAX_API_KEY`・HubSpot の鍵 (CRM の鍵、無ければ共通の鍵) は他の worker と共通。
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `DEAL_NOTE_ENABLED` | 未設定 | `1` のときだけ周回が動く |
+| `DEAL_NOTE_MODE` | 読むだけ | `live` のときだけ HubSpot にメモを書き、状態シートを更新する (GAS のトリガーを止めてから)。それ以外は HubSpot にも GAS のシートにも書かず、結果をタブ `hrhr_dryrun` に出す |
+| `DEAL_NOTE_SPREADSHEET_ID` | 未設定 (必須) | 状態シートの ID (公開リポなので値は書かない) |
+| `DEAL_NOTE_SA_KEY_B64` | 未設定 | 状態シートを読み書きするサービスアカウントの鍵 (base64 の JSON)。無ければ `GOOGLE_SA_KEY_B64`。起動ログの `sheet_account` のアドレスを状態シートの編集者に共有する |
+| `DEAL_NOTE_SEARCH_PIPELINES_JSON` | 未設定 (必須) | 取引を探す範囲 `{パイプラインID: 名前}` (GAS のスクリプトプロパティと同じ値) |
+| `DEAL_NOTE_WRITE_PIPELINES_JSON` | 未設定 (必須) | メモを書く範囲。探す範囲の部分集合でなければ起動しない |
+| `DEAL_NOTE_OUT_OF_SCOPE_STAGES_JSON` | 未設定 (必須) | 書かないステージ `{ステージID: 名前}` |
+| `DEAL_NOTE_TARGET_ROLES_JSON` | 未設定 (必須) | 対象の役割 `{role: 名前}` (状態シート roster の role) |
+| `DEAL_NOTE_SLACK_WEBHOOK_URL` | 未設定 | 手当てが要るものの知らせ先 (Incoming Webhook)。無ければ log シートにだけ書く |
+| `DEAL_NOTE_CONCURRENCY` | `2` | 同時に処理する録画の数 (1〜8)。MiniMax の枠をトークの振り返りと分け合う |
+| `DEAL_NOTE_DISCOVER_SECS` | `600` | 録画を見つける間隔 (秒、60〜3600)。処理する録画が残っていれば待たずに続け、無ければ 1 分待つ |
+| `DEAL_NOTE_NOTIFY_SECS` | `1800` | 知らせをまとめる間隔 (秒、300〜86400) |
+
+### 営業KPI のシートの日次同期 (既定 OFF、GitHub Actions `sales_kpi_daily.yml` の移植、2026-12-23)
+
+画面 (`/sales-kpi`・`/app/sales-kpi`) が読む `KPI営業_*` のシートを HR_HR の中で作る (`src/sales_kpi_sync/`)。数え方・列・並びは非公開リポジトリの `scripts/sales_kpi/sync_daily.py` と同じ。定時は月〜土 6:30 (全部)・月〜金 18:00 (当日の架電と週次)、日本時間。再起動で逃した枠は起動後に取り戻す。切り替え手順は [`docs/sales_kpi_sync_switchover.md`](sales_kpi_sync_switchover.md)。`HUBSPOT_ACCESS_TOKEN`・`ZOOM_ACCOUNT_ID` / `_CLIENT_ID` / `_CLIENT_SECRET` は他と共通。
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `SALES_KPI_SYNC_ENABLED` | 未設定 | `1` のときだけ定時に動く |
+| `SALES_KPI_SYNC_MODE` | 数えるだけ | `live` のときだけシートに書く (Actions のワークフローを止めてから)。それ以外は数えて、書くはずだった行数をログに出す |
+| `SALES_KPI_SYNC_SPREADSHEET_ID` | `SPREADSHEET_ID` | 書き先のスプレッドシート (Actions と同じもの。公開リポなので値は書かない) |
+| `SALES_KPI_ROSTER_SPREADSHEET_ID` | 未設定 (必須) | 名簿のスプレッドシート (Python の `ROSTER_SPREADSHEET_ID` と同じ値) |
+| `SALES_KPI_ROSTER_SHEET` | 未設定 (必須) | 名簿のシート名 (Python の `ROSTER_SHEET` と同じ値) |
+| `SALES_KPI_SYNC_SA_KEY_B64` | `GOOGLE_SA_KEY_B64` | 書き先と名簿を読み書きできるサービスアカウントの鍵 (base64 の JSON)。共通の鍵が書き先の編集者・名簿の閲覧者でなければ、Actions と同じ鍵をここに入れる |
+
+### コンサルKPI の専用のスプレッドシート (既定は共通のシート、2026-12-24)
+
+コンサルKPI の `CS_` で始まる 15 枚のタブを、専用のスプレッドシートに分けるための設定。切り替えの順番と戻し方は [`docs/consulting_sheet_switchover.md`](consulting_sheet_switchover.md)。鍵は共通の `GOOGLE_SA_KEY_B64` (専用のシートにこのサービスアカウントを編集者として共有する)。
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `CONSULTING_SPREADSHEET_ID` | 未設定 (`SPREADSHEET_ID` を読む) | 画面が `CS_` のタブを読むスプレッドシート。コンサルKPI・コンサルKPI v2・案件管理・架電クオリティのデータブラウザ・鮮度の見張りは同じクライアントを使うので、1 つの設定で全部が切り替わる。`CS_` 以外のタブは今までどおり `SPREADSHEET_ID` から読む。起動ログに「CS_ のタブは 専用のシート / 共通のシート から読みます」を出す (ID は出さない) |
+| `CONSULTING_WRITE_SPREADSHEET_ID` | `CONSULTING_SPREADSHEET_ID` → `SPREADSHEET_ID` | コンサルKPI の表を書くスプレッドシート (HR_HR の夜の更新。いまは書く段が無く、`consulting_sync --previous-from-sheet` が前回の表をここから読むだけ)。読み先と同じでよい。切り替えのあいだ書き先だけ先に移すときに分ける |
+
+### コンサルKPI の夜の更新を作る段 (`src/consulting_sync/`、2026-12-24)
+
+`consulting_sync` (手元の確かめ) と、これから足す定時の実行が読む。値は社内の情報なので、Render の設定と手元の鍵ファイルにだけ置き、リポジトリには書かない。
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `CONSULTING_INTERNAL_DOMAINS` | 空 (メールの段を止める) | 社内のメールのドメイン (カンマ区切り)。社内の人どうしのメールと、社外の相手を分けるのに使う。**会社で使っているドメインを全部書く** (1 つでも抜けると、そのドメインの社員が社外の相手として数えられる) |
+| `CONSULTING_ZOOM_DEPTS` | 空 (MTG の段を止める) | 録画を読む Zoom の部署名 (カンマ区切り、完全一致)。Python は 1 つの名前から新旧両方の部署名を読むが、こちらは書いた名前だけを読む。**部署の名前を全部書く** (古い名前を残して並べてよい)。書いた部署の全部で 1 人もいないときは止まる。書いていない似た名前の部署があるときは、その数を注意として出す (読まない) |
+| `CONSULTING_LINK_SIGNALS_STAMP` | 空 | 録画の会社名の読み取り (AI) の結果のうち使う印。Python の `extract_link_signals.stamp()` の値と同じものを入れる。空のとき・前の夜の結果のどれとも合わないとき、書く回は止まる (AI で付いた結び付けが外れた表で上書きしないため)。Python 側の読み方を変えたら同じ日に入れ替える |
+| `CONSULTING_DEAL_CHOICE_STAMP` | 空 | 録画の取引の選択 (AI) の結果のうち使う印。Python の `choose_deal.stamp()` の値。扱いは上と同じ |
+| `CONSULTING_MAIL_BODY_LIMIT` | `200000` | 1 晩に本文を読むメールの上限 (Python と同じ) |
+| `CONSULTING_SYNC_ENABLED` | 未設定 (動かさない) | `1` のときだけ夜の更新の定時の周回を始める (火〜土 2:00〜3:30)。始め方は [`docs/consulting_nightly_in_app.md`](consulting_nightly_in_app.md) |
+| `CONSULTING_SYNC_MODE` | 未設定 (作って数えるだけ) | `live` のときだけ専用のシート (`CONSULTING_SPREADSHEET_ID`) に書く。`CONSULTING_SPREADSHEET_ID` が無い・`SPREADSHEET_ID` と同じ・`CONSULTING_WRITE_SPREADSHEET_ID` と違うときは始めない |
+| `CONSULTING_SYNC_MEM_STOP_MB` | `1900` | 夜の更新の読み取りと組み立ての間に、匿名メモリ (cgroup の `memory.stat` の anon。読めなければプロセスの `RssAnon`) がこの MB を超えたら、夜の更新だけを止める (書かない・前の表のまま)。待たずに一気に増える所 (メールの段の始めと終わり) の手前では、今の量に増える見込みを足して確かめる。Linux 以外では測らない |
+| `CONSULTING_SYNC_MEM_HEADROOM_MB` | `800` | 夜の更新を始める前に、`CONSULTING_SYNC_MEM_STOP_MB` までこの MB の空きが無ければ始めない (回数に数えず、空いたら 3:30 までに始める)。Linux 以外では測らない |
+| `CONSULTING_SYNC_TRIAL_SPREADSHEET_ID` | 未設定 | 手元の道具の試し書き (`consulting_sync --nightly --trial-write`) だけが使う写しのシート。`SPREADSHEET_ID` などの本番のシートと同じなら断る。アプリは読まない |
+
+### コンサルKPI の日ごとの台帳 (既定 OFF、GitHub Actions `consulting_snapshot_daily.yml` の移植、2026-12-23)
+
+納品管理パイプラインの取引の応募数・面接数・採用数などを、台帳の Turso (Actions と同じ DB) の `consulting_snapshot` 表に日ごとに積む (`src/consulting_snapshot/`)。表・列・差分の決まりは非公開リポジトリの `scripts/consulting_snapshot/collect_snapshot.py` と同じ。毎朝 4:30 (日本時間) にその日の日付で書く (これまでの Actions と同じ日付の意味)。逃したらその日の 23:50 まで取り戻す。書く設定のときに止まっていれば、コンサルKPI の画面 (新旧) の鮮度の帯に出す。手順は [`docs/consulting_snapshot_switchover.md`](consulting_snapshot_switchover.md)。`HUBSPOT_ACCESS_TOKEN` は他と共通。
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `CONSULTING_SNAPSHOT_ENABLED` | 未設定 | `1` のときだけ定時に動く |
+| `CONSULTING_SNAPSHOT_MODE` | 数えるだけ | `live` のときだけ台帳に書く。それ以外は数えて、書くはずだった行数をログに出す |
+| `TURSO_RECLOG_URL` | 未設定 (必須) | 台帳の Turso の URL (Actions の Secret と同じ値。公開リポなので値は書かない) |
+| `TURSO_RECLOG_TOKEN` | 未設定 (必須) | 同じ Turso のトークン |
+
 ### 架電の練習 (`/app/call-practice`、管理者だけ、第 1 段。設計書 `docs/architecture/call-practice-design.md`)
 
 | 変数 | 既定 | 用途 |
@@ -364,3 +447,137 @@ Google Cloud のプロジェクト (使う OAuth クライアントのもの) �
 
 - 練習の状態はサーバのメモリだけに持つ (保存しない・表を作らない)。再起動で消える。単一インスタンス前提。
 - 同時に呼ぶ LLM は 2 本まで (超えたら 503 `llm_busy`)。往復は 30 回、長さは 15 分まで。
+
+### 求人修正巡回 (週 1 回、既定 OFF、2026-12-05)
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `LISTING_PATROL_SHEET_ID` | 未設定 | 結果を書くスプレッドシートの ID。未設定なら巡回は動かない。鍵は既存の `GOOGLE_SA_KEY_B64` で、シートにそのサービスアカウントを編集者として共有する (読めないときはログに共有するアドレスを出す) |
+
+- 毎週月曜 7:00 (日本時間) を過ぎたら「巡回 YYYY-MM-DD」のタブを足す。求人チェック (`/app/listing-check`) と同じ読み取り・同じ判定で、HRハッカーと AirWork に掲載中の求人を判定し直し、前のタブと比べて状態 (新しく出た指摘・未修正・中身が変わったが指摘は残る・ログインで止まっている・直った・掲載終了・中身は同じで指摘が消えた) を付ける。
+- 本文が変わった日時・変わった欄・前 → 後は HubSpot の本文 (`hrh_kyuujinhyou_honbun` / `aw_kyuujinhyou_honbun`) の変更履歴から読む。
+- 状態は持たない。前のタブが前回の結果で、人が書いた「チェック」「メモ」は次の週へ引き継ぐ。そのタブが書き終わっているか (見出しの行があるか) を 30 分おきにタブ一覧で確かめるので、再起動しても同じ週を二度作らない。
+- HubSpot は読み取りだけ (背景の優先度)。1 回あたり Search 約 40 回 + 変更履歴・関連の batch 数十回。手で回すときは `cargo run --bin listing_patrol_once -- "巡回 YYYY-MM-DD"`。
+- 実装: `src/handlers/job_copy_live/listing_patrol.rs`。
+
+- 巡回のタブを書いたあと、「修正箇所 一覧」「修正箇所 集計」を作り直す (下のブルルの毎朝の取得と同じ処理)。
+
+### ブルルの毎朝の取得 (既定 OFF、2026-12-08)
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `BRURU_SHEET_ID` | 未設定 | ブルルのログイン ID (メールアドレス) が載った顧客管理シートの ID。`GOOGLE_SA_KEY_B64` のサービスアカウントで読むだけ |
+| `BRURU_SHEET_GID` | 未設定 | そのシートの中で読むタブの番号 (gid)。このタブ以外は読まない |
+| `BRURU_PASSWORD` | 未設定 | ブルルの全社共通のパスワード。ログ・シートには出さない |
+| `BRURU_BASE_URL` | 未設定 | ブルルの URL (例: `https://www.` から始まるトップ)。このリポジトリは公開のため、ホストをコードに書かない |
+
+- 上の 4 つと `LISTING_PATROL_SHEET_ID`・`GOOGLE_SA_KEY_B64` がそろったときだけ動く (`src/handlers/job_copy_live/bruru_patrol.rs`)。GitHub Actions・専用PC では回さない。
+- 毎朝 7:30 (日本時間) を過ぎ、「ブルル 取得」のタブの取得日時が今日でなければ、会社ごとにログイン → マイページ → 公開中の求人の公開ページ → ログアウトの順に読む (間隔 2 秒、1 回 30 分ほど)。開くのはこの 4 種類だけで、マイページのリンク (受付中止・再掲載) は開かない。
+- 点検は `src/listing_bruru.rs` (区分は求人チェックと共有)。結果を「ブルル 取得」に書き直し、「修正箇所 一覧・集計」を作り直す。
+- ログインできない会社は「ログインで止まっている」としてエスカレーションに出す (実行の失敗にはしない)。403・429 が返ったら残りの会社は回さずに止める。
+- 手で 1 回回す: `cargo run --bin bruru_patrol_once`。
+- 「チェックの記録」の行が足りなくなったら 200 行ずつ足して書く (`src/portal/sheets.rs` の `write_values`)。シート全体のセルが上限 (1,000 万) に近く足せないときは書かず、ログ (error) と求人チェックの画面に出す。
+- 取得は書けたのに「修正箇所 一覧・集計」の作り直しだけ失敗したときは、週の巡回の見回り (30 分おき) が集計の作成時刻と取得日時を比べてやり直す。
+
+### アイデム（jobギア求人管理）の毎朝の点検 (2026-12-14、2026-12-15 に CSV の元を専用PC へ)
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `JOBGEAR_LOGIN_ID` | 未設定 | jobギア求人管理のログイン ID (全顧客で 1 つ)。ログ・シートには出さない |
+| `JOBGEAR_PASSWORD` | 未設定 | そのパスワード。ログ・シートには出さない |
+| `JOBGEAR_BASE_URL` | 未設定 | jobギア求人管理の URL (`https://ss.` から始まるトップ)。このリポジトリは公開のため、ホストをコードに書かない |
+
+- 2026-12-15〜 CSV の元は専用PC。専用PC (recruit-media-pipeline の `batch/06_listing.ps1`、毎朝 6:00) が取った CSV を、巡回のシートの隠しタブ「アイデム 元データ」(1 行目 = `取得日時`・日時、2 行目から CSV そのもの) に写す。アプリはこのタブがあればそれを読む (Render からは媒体に 403 で弾かれたため)。このとき上の 3 つは使わない (無くてよい)。
+- 動くのは `LISTING_PATROL_SHEET_ID`・`GOOGLE_SA_KEY_B64` があるとき (`src/handlers/job_copy_live/jobgear_patrol.rs`)。「アイデム 元データ」が無く、上の 3 つもそろっていなければ何もしない。
+- 「アイデム 元データ」の取得日時が今日なら、その CSV で点検する (取得日時が「アイデム 取得」の一番上の行と同じなら済み)。今日の分が届いていなければ、最後に届いた CSV で点検し、一番上に「専用PC から今日の CSV が届いていない」の行 (状態「取得できない」) を添える。この行は修正箇所のエスカレーションにも出る。
+- 「アイデム 元データ」が無く、上の 3 つがそろっていれば、アプリが自分で取りに行く (以下。専用PC の Playwright を移したもの)。
+- 毎朝 8:00 (日本時間) を過ぎ、「アイデム 取得」のタブの取得日時が今日でなければ、ログイン (共通の認証画面) → トップ → 求人情報一覧 → 媒体別求人CSVダウンロードの条件の画面 → CSVダウンロード (全件) の順に進む。送るのはログイン・CSVダウンロードの 2 つだけで、一覧の確定・非公開・削除・CSVアップロードには触れない。
+- 読み取りと点検は `src/listing_jobgear.rs` (点検はブルルと同じ決まり。給与は CSV の給与種別・下限・上限の数値から読む)。結果を「アイデム 取得」に書き直し、「修正箇所 一覧・集計」を作り直す。
+- ログインできない・403/429 はその日はやり直さず、タブに 1 行で出す。通信・画面の一時的な失敗はタブを書き換えず 30 分後にやり直す。手で回すときは `cargo run --bin jobgear_patrol_once`。
+
+### 取引の担当コンサルを求人・アポへ写す周回 (既定 ON、ADR-039 追記、2026-12-11)
+
+HR_HR が 1 分おきに HubSpot の取引を読み、`consultant` (コンサル担当) が変わった取引の求人 (0-420) の `tantou_consultant` とアポ (0-421) の `dandangkonsarutanto` を書く (`src/hubspot/consultant_poll.rs`。1 取引の処理は下の webhook と同じ)。共通の鍵 `HUBSPOT_ACCESS_TOKEN` があるときだけ動く (背景の優先度)。
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `HUBSPOT_CONSULTANT_POLL` | 未設定 (ON) | `0` / `false` / `off` / `no` で周回を止める (再起動が要る)。それ以外の値・未設定は ON |
+| `HUBSPOT_CONSULTANT_POLL_SECS` | `60` | 周回の間隔 (秒)。30 未満は 30、数でなければ 60 |
+
+- 1 回の周回で、取引の Search 1 回 (変更が 100 件を超えれば 100 件ごとに 1 回、最大 20 回) と、見つかった取引の履歴の読み取り (50 件ごとに 1 回)。担当が変わった取引ごとに、取引・担当者・求人の Search・関連・batch read と、変わった件数分の書き込み。
+- 位置は起動時刻 - 10 分から始まり、プロセス内にだけある。止まっていた間 (10 分より前) の取りこぼしは、別の PC の夜間の `sync_consultant.py` が直す。
+- ログは担当の変わった取引があった周回だけ 1 行 (件数だけ)。失敗したときは位置を進めずに次の周回でやり直す。
+- スコープは下の webhook と同じ (`crm.objects.deals.read`・`crm.objects.owners.read`・listings / appointments の read と write)。
+
+### 取引の担当コンサルを求人・アポへ写す webhook (既定 OFF、ADR-039、2026-12-10)
+
+HubSpot の webhook (取引のプロパティ `consultant` の変更) を `POST /api/hubspot/webhooks` で受け、関連する求人 (0-420) の `tantou_consultant` とアポ (0-421) の `dandangkonsarutanto` を書く (`src/hubspot/consultant_webhook.rs`)。HubSpot の読み書きは共通の鍵 `HUBSPOT_ACCESS_TOKEN` (背景の優先度で関所を通る)。
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `HUBSPOT_WEBHOOK_CLIENT_SECRET` | 未設定 | webhook を登録した HubSpot のアプリの client secret。署名 v3 (`X-HubSpot-Signature-v3`) の検証に使う。値はログに出さない。未設定なら受け口は 404 (機能 OFF) |
+| `HUBSPOT_WEBHOOK_PUBLIC_URL` | 未設定 | HubSpot に登録した宛先の URL そのもの (例 `https://hr-hw.onrender.com/api/hubspot/webhooks`)。署名の URI に使う (Render の proxy の内側では Host を信用しない)。`https://` で始まらない・未設定なら機能 OFF (404) |
+
+- 署名の時刻 (`X-HubSpot-Request-Timestamp`) が 5 分より古い・署名が合わない要求は 401。受け付けたら処理を待たずに 200 を返す。
+- `HUBSPOT_ACCESS_TOKEN` の private app に要るスコープ: `crm.objects.deals.read`・`crm.objects.owners.read`・`crm.objects.listings.read` / `crm.objects.listings.write`・`crm.objects.appointments.read` / `crm.objects.appointments.write`。
+- 取りこぼし (失敗・再起動・曖昧なアポ) は別の PC の夜間の `sync_consultant.py` が直す。止めるときは `HUBSPOT_WEBHOOK_CLIENT_SECRET` を外して再起動する。
+
+### コンサルKPIの鮮度の見張り
+
+| 変数 | 既定値 | 用途・未設定時の挙動 |
+|------|--------|---------------------|
+| `CONSULTING_NIGHTLY_DISPATCH_TOKEN` | 空 | GitHub の **fine-grained personal access token**。対象リポジトリだけを選び、リポジトリ権限 **Actions: Read and write** を付ける。Render の環境変数に設定する。未設定・空白なら見張りは動かず、起動時に info を1行出す。値はログ・画面・応答に出さない |
+| `CONSULTING_NIGHTLY_REPO` | `makimaki1006/hubspot-sales-automation` | 更新を頼む対象の `owner/repo`。未設定・空白なら既定値 |
+
+`src/handlers/cs_dashboard/freshness_watchdog.rs` が起動時から10分おきに、既存の
+`SheetStore` 経由で `CS_メタ` の「データ取得時刻(JST)」（画面の `data_as_of` と同じ）を確認する。
+トークンは前後の空白・改行を落として使う。
+データが今日00:00 JSTより前の間は、時刻によらず同じトークンで対象ワークフローの実行履歴を読み、
+画面に出す状態（実行中・失敗・今日の成功・履歴を読めない）を更新する。
+01:00以上22:00未満に限り、次のすべてを満たすとき `consulting_nightly.yml` に更新を頼む
+（ref=`master`、mode=`nightly`、apply=`true`）。
+
+- 履歴を読めた（通信・応答・ページ取得の失敗、多すぎて確認しきれない履歴では頼まない）
+- 今日（JST）0時以降に始まり `conclusion=success` で終わった実行が無い。
+  ワークフローが「前日分が入っている」で何もせず終えた回も success なので、
+  HR_HR（CS_メタの取得時刻）とワークフロー（CS_日次状態の through）の基準のずれと、
+  HR_HR のシートのキャッシュ（1時間）の遅れで毎朝重ねて頼むことを防ぐ
+- `queued` / `in_progress` の実行が無い（予定実行も実行中なら待つ）
+- 直近2時間に `workflow_dispatch` の実行も、このプロセスの依頼（成功・失敗とも）も無い
+- 今日（JST）の依頼が、履歴の `workflow_dispatch` とこのプロセスで失敗した依頼を合わせて4回未満
+  （403 などで通らなかった依頼は履歴に残らないので、プロセス内で数える。単一インスタンス前提）
+
+日時不明なら推測して呼び出さない。新たな保存先は作らず、表示用の状態と今日の依頼の記録だけをプロセス内に残す。
+GitHub の履歴確認と依頼は別リクエストなので、履歴への反映前に同時に依頼する競合までは排他しない。
+既存の定期先読みがシートキャッシュを更新するので、呼び出し後の強制読込は行わない。
+
+画面（Ver1 の `setFresh`、Ver2 の `Fresh`）は、見張りが動いていて（`meta.auto_refresh`）、
+データが今日00:00 JSTより前（`source_age_days` が1以上）のときだけ、鮮度の帯の「ほかの時刻」の中に
+`meta.auto_state` に応じた案内を1文出す（帯の1行目は変えない）。
+
+| `auto_state` | 画面の文 |
+|---|---|
+| `unknown` | 自動の更新の状態を確かめられません |
+| `running` | 自動でデータを更新しています |
+| `done` | 更新は済んでいます。まもなく表示に反映されます |
+| `failed` | 自動の更新に失敗しました。次の更新を待っています |
+| `tomorrow`（22時以降） | 自動の更新は明日1時以降に頼みます |
+| `after_one`（0〜1時） | 自動の更新は1時以降に頼みます |
+| `requested` | 自動で更新を頼みました（今日の依頼の時刻） |
+| `request_failed` | 自動の更新を頼めていません |
+| `pending` | 自動の更新はこのあと頼みます |
+
+上から順に当てはまるものを使う。見張りが動いていなければ `auto_state` は null で、自動の依頼のことは何も出さない。
+
+### メモリの空きを OS に返す (2026-11-11)
+
+| 変数 | 既定値 | 用途・未設定時の挙動 |
+|------|--------|---------------------|
+| `MEM_TRIM_AFTER_TASKS` | 未設定 (有効) | `0` で止まる。それ以外・未設定なら、RSS が 16MB 以上増えて終わった裏の処理のあとの 15 秒おきの周回で `malloc_trim(0)` を別スレッドで呼び、glibc が手元に持っている空きを OS に返す。Linux の glibc のときだけ動く |
+| `GLIBC_TUNABLES` | `glibc.malloc.tcache_count=0` (Dockerfile の ENV) | glibc の割り当ての設定。スレッドごとのキャッシュを使わず、解放した空きが OS に返りやすくなる (2026-11-20〜)。Render の環境変数に置けばそちらが優先される。空にすると glibc の既定に戻る |
+
+`src/mem_watch.rs`。本番の 3 日分のログ (11/08〜11/11) では、使用中は 200〜300MB で横ばいなのに、
+空き (解放済みだが OS に返していない分) が 550〜650MB まで残り、RSS の 6〜7 割を占めていた。
+毎分の `mem` の行の `trims=` / `trimmed_mb=` / `trim_ms=` で、返した回数・量・時間を見る。
+手元の 10 人・10 分の試験 (Linux の debug ビルド、同じ乱数) で、負荷の終わりの RSS 208→174MB、
+無負荷 3 分後 182→144MB。1 回 3 ミリ秒で、操作の応答時間は変わらなかった。

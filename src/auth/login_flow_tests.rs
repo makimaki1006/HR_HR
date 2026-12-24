@@ -202,16 +202,22 @@ fn login_session_inserts(t: &Shared<FakeTurso>) -> Vec<(String, Vec<String>)> {
 fn test_config() -> AppConfig {
     AppConfig {
         port: 0,
-        auth_password: "internal-pass".to_string(),
-        auth_password_hash: String::new(),
+        auth_password: String::new(),
+        auth_password_hash: bcrypt::hash("internal-pass", 4).unwrap(),
         external_passwords: vec![ExternalPassword {
             password: "external-pass".to_string(),
             expires: "2099-12-31".to_string(),
         }],
         allowed_domains: vec!["f-a-c.co.jp".to_string()],
         allowed_domains_extra: vec!["client.example".to_string()],
+        password_login_emails: vec![
+            "hanako@f-a-c.co.jp".to_string(),
+            "taro@f-a-c.co.jp".to_string(),
+            "jiro@f-a-c.co.jp".to_string(),
+        ],
         hellowork_db_path: String::new(),
         hellowork_db_enabled: false,
+        consulting_testers: Default::default(),
         indeed_db_path: String::new(),
         cache_ttl_secs: 60,
         cache_max_entries: 10,
@@ -572,8 +578,11 @@ async fn パスワードログインの_login_method_は社内と外部で分か
     let r1 = post_login(&app, "hanako@f-a-c.co.jp", "internal-pass").await;
     assert_eq!(r1.status(), StatusCode::SEE_OTHER);
     assert_eq!(r1.headers()[header::LOCATION], "/");
-    let r2 = post_login(&app, "guest@client.example", "external-pass").await;
-    assert_eq!(r2.status(), StatusCode::SEE_OTHER);
+    // 社外の期限付きパスワードは、例外のアドレスでも使えない。例外にないアドレスも拒否。
+    let r2 = post_login(&app, "hanako@f-a-c.co.jp", "external-pass").await;
+    assert_eq!(r2.status(), StatusCode::OK);
+    let r4 = post_login(&app, "guest@client.example", "internal-pass").await;
+    assert_eq!(r4.status(), StatusCode::OK);
     let r3 = post_login(&app, "hanako@f-a-c.co.jp", "wrong").await;
     assert_eq!(
         r3.status(),
@@ -582,11 +591,13 @@ async fn パスワードログインの_login_method_は社内と外部で分か
     );
 
     let inserts = login_session_inserts(&turso);
-    assert_eq!(inserts.len(), 3, "{inserts:?}");
+    assert_eq!(inserts.len(), 4, "{inserts:?}");
     assert!(inserts[0].1.contains(&"password_internal".to_string()));
-    assert!(inserts[1].1.contains(&"password_external".to_string()));
-    assert!(inserts[2].1.contains(&"password".to_string()));
-    assert!(inserts[2].1.contains(&"wrong_password".to_string()));
+    assert!(inserts[1].1.contains(&"wrong_password".to_string()));
+    assert!(inserts[2]
+        .1
+        .contains(&"password_login_not_allowed".to_string()));
+    assert!(inserts[3].1.contains(&"wrong_password".to_string()));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -708,7 +719,7 @@ async fn password_cookie(app: &Router, password: &str) -> axum::response::Respon
 async fn 同じ鍵の再起動でメールと方法を復元し一時データは消える() {
     use tower_sessions::cookie::Key;
     let key = Key::from(&[42; 64]);
-    for password in ["internal-pass", "external-pass"] {
+    for password in ["internal-pass"] {
         let (audit, _) = crate::audit::fake_turso::start_sqlite_audit().await;
         let state = test_state(None, Some(audit));
         let app = durable_app(state.clone(), Some(key.clone()));
@@ -834,6 +845,8 @@ async fn 別鍵と改ざんとログアウトと無効化と鍵なしは認証�
             [],
         )
         .unwrap();
+    // 再起動ではプロセス内の覚えた照会結果 (無効化、5 分) も消える
+    state.audit.as_ref().unwrap().disabled_cache().clear();
     let reboot = durable_app(state, Some(key));
     let rejected = get_req(&reboot, "/principal", Some(&cookie)).await;
     assert!(set_cookies(&rejected)
@@ -868,10 +881,7 @@ async fn 暗号が正しくても認証期限と社外パスワード期限が�
     let login = password_cookie(&app, "internal-pass").await;
     let memory = cookie_pair(&login, "id").unwrap();
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    for (password, expires, external) in [
-        ("internal-pass", now - 1, None),
-        ("external-pass", now + 86400, Some("2020-01-01")),
-    ] {
+    for (password, expires, external) in [("internal-pass", now - 1, None::<&str>)] {
         let original = password_cookie(&app, password).await;
         let mut jar = CookieJar::new();
         jar.add_original(
@@ -1059,7 +1069,7 @@ async fn 再ログイン後は以前のcookieを失効し監査書き込み失�
                 .header(header::COOKIE, &old)
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .body(Body::from(
-                    "email=taro%40f-a-c.co.jp&password=external-pass",
+                    "email=taro%40f-a-c.co.jp&password=internal-pass",
                 ))
                 .unwrap(),
         )
@@ -1368,7 +1378,6 @@ async fn 本人か方式か履歴参照が違うメモリでは照会を省か�
     let key = tower_sessions::cookie::Key::from(&[42; 64]);
     for (email, password) in [
         ("jiro%40f-a-c.co.jp", "internal-pass"),
-        ("taro%40f-a-c.co.jp", "external-pass"),
         ("taro%40f-a-c.co.jp", "internal-pass"),
     ] {
         let (audit, _, queries) = crate::audit::fake_turso::start_sqlite_audit_with_queries().await;
@@ -1405,4 +1414,58 @@ async fn 本人か方式か履歴参照が違うメモリでは照会を省か�
             1
         );
     }
+}
+
+/// 2026-11-16: 無効化の照会を 5 分覚える。ログインの瞬間は覚えた値を使わない。失敗は覚えない。
+#[tokio::test(flavor = "multi_thread")]
+async fn 無効化の照会は五分覚えてログインの瞬間だけ読み直す() {
+    let (audit, conn, queries) = crate::audit::fake_turso::start_sqlite_audit_with_queries().await;
+    conn.lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO accounts (id, email, role, first_seen_at) VALUES ('a1', 'taro@f-a-c.co.jp', 'user', '2026-11-01')",
+            [],
+        )
+        .unwrap();
+    let state = test_state(None, Some(audit.clone()));
+    let selects = || {
+        queries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|q| q.contains("disabled_at") && q.trim_start().starts_with("SELECT"))
+            .count()
+    };
+    // 1 回目だけ監査 DB を読み、2 回目 (大文字違いのメールも同じ人) は覚えた値
+    assert!(!crate::account_is_disabled(&state, "taro@f-a-c.co.jp").await);
+    assert!(!crate::account_is_disabled(&state, "Taro@F-A-C.co.jp").await);
+    assert_eq!(selects(), 1);
+    // 監査 DB で無効にしても、覚えている間はそのまま (最大 5 分使える。ユーザー了承済み)
+    conn.lock()
+        .unwrap()
+        .execute("UPDATE accounts SET disabled_at = '2026-11-16'", [])
+        .unwrap();
+    assert!(!crate::account_is_disabled(&state, "taro@f-a-c.co.jp").await);
+    assert_eq!(selects(), 1);
+    // ログインの瞬間は必ず読み直し、その結果を覚え直す
+    assert!(crate::account_is_disabled_fresh(&state, "taro@f-a-c.co.jp").await);
+    assert_eq!(selects(), 2);
+    assert!(crate::account_is_disabled(&state, "taro@f-a-c.co.jp").await);
+    assert_eq!(selects(), 2);
+    // 管理者が accounts を書き換えたとき (役割の変更) と同じく捨てると、次の要求で読み直す
+    conn.lock()
+        .unwrap()
+        .execute("UPDATE accounts SET disabled_at = NULL", [])
+        .unwrap();
+    audit.disabled_cache().forget("TARO@f-a-c.co.jp");
+    assert!(!crate::account_is_disabled(&state, "taro@f-a-c.co.jp").await);
+    assert_eq!(selects(), 3);
+    // 照会に失敗したら止めない (false) し、失敗は覚えない (次の要求でまた読む)
+    conn.lock()
+        .unwrap()
+        .execute("ALTER TABLE accounts RENAME TO accounts_gone", [])
+        .unwrap();
+    assert!(!crate::account_is_disabled(&state, "hanako@f-a-c.co.jp").await);
+    assert!(!crate::account_is_disabled(&state, "hanako@f-a-c.co.jp").await);
+    assert_eq!(selects(), 5, "失敗した照会は覚えない");
 }

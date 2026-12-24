@@ -9,7 +9,7 @@ const api = vi.hoisted(() => vi.fn());
 vi.mock('../../api/client', () => ({ apiGet: api }));
 vi.mock('../../components/EChart', () => ({ EChart: () => <div>グラフ</div> }));
 const metadata = { source: '合成市場', titles: ['合成職種'], prefectures: ['合成県'], ctk_basis: '応募数ではありません', series: null };
-const job: JobCopyRecord = { id: 'synthetic', title: '合成求人', company: '合成取引先', media: '合成媒体', mediaJobId: 'synthetic', location: '合成県', versions: [] };
+const job: JobCopyRecord = { id: 'synthetic', title: '合成求人', company: '合成顧客', media: '合成媒体', mediaJobId: 'synthetic', location: '合成県', versions: [] };
 afterEach(() => { cleanup(); vi.resetAllMocks(); });
 
 describe('market UI evidence and recovery', () => {
@@ -20,7 +20,7 @@ describe('market UI evidence and recovery', () => {
     view.rerender(<ApplicationTrend job={{ ...job, id: 'missing', overallApplications: { total: 3, missingDate: 3, fetchedAt: '2026-10-05T00:00:00Z', distributions: {}, byDate: {} } }} />);
     expect(screen.getByText(/応募日も作成日もすべて不明/)).toBeTruthy();
     view.rerender(<ApplicationTrend job={{ ...job, id: 'uncollected' }} />);
-    expect(screen.getByText(/応募日別集計が未取得/)).toBeTruthy();
+    expect(screen.getByText(/応募日別集計を読めていない/)).toBeTruthy();
     expect(api).not.toHaveBeenCalled();
   });
   const designated: JobCopyRecord = { ...job, indeedTitle: '合成職種', indeedTitleState: 'set' };
@@ -43,7 +43,7 @@ describe('market UI evidence and recovery', () => {
     expect(await screen.findByText('市場と比べる職種が未指定です')).toBeTruthy();
     expect(screen.queryByText(/人が指定/)).toBeNull();
     view.rerender(<MarketContext job={{ ...job, id: 'third-job', indeedTitleState: 'none' }} />);
-    expect(await screen.findByText('市場と比べないと指定されています')).toBeTruthy();
+    expect(await screen.findByText('職種を「指定しない」にしているため、市場の数字は出しません')).toBeTruthy();
     expect(api).toHaveBeenCalledTimes(1);
   });
 });

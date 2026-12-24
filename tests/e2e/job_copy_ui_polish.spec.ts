@@ -20,9 +20,9 @@ for (const [width, height] of [[1440, 900], [1440, 690], [1920, 900]]) {
       await page.route('**/api/job-copy/listings/1/versions', route => route.fulfill({ json: { ...fixtureHistory('1'), company_name: '合成運輸株式会社' } }));
       await page.setViewportSize({ width, height });
       await page.goto('/app/job-copy');
+      // 左の一覧は押したときだけ開く（findListings が開く）。
       await findListings(page);
-      if (!pinned) await page.getByRole('button', { name: '求人一覧を開く' }).hover();
-      await expect(page.getByRole('button', { name: 'HubSpot の求人', exact: true })).toHaveAttribute('aria-pressed', 'true');
+      await expect(page.getByRole('region', { name: 'HubSpot の求人' })).toBeVisible();
       await expect(page.locator('.jc-hubspot-job')).toHaveCount(40);
       await expect.poll(() => wholeCards(page)).toBeGreaterThanOrEqual(5);
       expect(calls.some(url => url.endsWith('/moc'))).toBe(false);
@@ -34,13 +34,14 @@ for (const [width, height] of [[1440, 900], [1440, 690], [1920, 900]]) {
       expect((await filters.boundingBox())!.y).toBe(top);
       await page.locator('.jc-listings-panel .jc-list-scroll').evaluate(element => { element.scrollTop = 0; });
       await page.getByRole('button', { name: '配送ドライバー・大分1の本文を見る' }).click();
-      await openOtherAnalysis(page, '本文・画像');
+      await openOtherAnalysis(page, '本文と画像');
       await expect(page.getByLabel('求人票')).toContainText('月給 280,000円〜320,000円');
+      // 表示中の本文は記録された日で呼ぶ（年は今年なら省く）
+      await expect(page.locator('.jc-reading-title h2')).toHaveText(/^(2026\/)?10\/2( 09:00)? の本文（最新）$/);
       await closeOtherAnalysis(page);
-      await expect(page.locator('.jc-detail-heading')).toContainText('合成運輸株式会社 · 大分県大分市 · HRハッカー');
-      await expect(page.locator('.jc-record-meta')).toContainText('2026/10/02 09:00 にHubSpotに記録された本文');
+      await expect(page.locator('.jc-band-status')).toContainText(/合成運輸株式会社\s・\s大分県大分市\s・\sHRハッカー/);
       await expect(page.locator('.jc-main')).not.toContainText(/保存を確認・掲載時刻不明|確認した本文 1|取引先名未取得/);
-      if (!pinned) await page.getByRole('button', { name: '求人一覧を開く' }).hover();
+      if (!pinned) await page.getByRole('button', { name: '左の一覧で求人を探す' }).click();
       await expect.poll(() => wholeCards(page)).toBeGreaterThanOrEqual(5);
       await expect(page.locator('.jc-listings-panel .jc-history-status')).toHaveCount(0);
       if (width === 1440 && height === 900 && pinned) await page.screenshot({ path: path.join(shots, 'after-detail-1440.png') });
@@ -53,7 +54,7 @@ test('会社名が未取得なら省略し、絞り込みの具体値を送る',
   await page.goto('/app/job-copy');
   await findListings(page);
   await page.getByRole('button', { name: '配送ドライバー・大分1の本文を見る' }).click();
-  await expect(page.locator('.jc-detail-heading p')).toHaveText('大分県大分市 · HRハッカー ／ 公開状況：掲載終了');
+  await expect(page.locator('.jc-band-status')).toHaveText(/^大分県大分市\s・\sHRハッカー\s・\s掲載終了/);
   await page.locator('.jc-hubspot-filter-details > summary').click();
   const request = page.waitForRequest(request => new URL(request.url()).searchParams.get('prefecture') === '沖縄県');
   await page.getByLabel('都道府県', { exact: true }).selectOption('沖縄県');
@@ -71,7 +72,7 @@ test('固定一覧の空項目は区切りごと省略し、近接する給与�
   await findListings(page);
   await expect(page.locator('.jc-fixed-list .jc-job')).toHaveCount(1);
   await expect(page.locator('.jc-fixed-list .jc-job')).not.toContainText('·');
-  await expect(page.locator('.jc-detail-heading p')).toHaveText('HRハッカー ／ 公開状況：不明');
+  await expect(page.locator('.jc-band-status')).toHaveText(/^HRハッカー\s・\s公開状況：不明/);
   await selectJobFeature(page, 'timeline');
   const marker = page.getByRole('group', { name: '本文', exact: true }).locator('.jt-mark');
   await expect(marker).toHaveCount(1);
@@ -93,7 +94,9 @@ test('近い3つの日時でも給与「不明」と本文「同じ」が重な�
   const body = page.getByRole('group', { name: '本文', exact: true }).locator('.jt-mark');
   await expect(body).toHaveCount(3);
   expect(await body.allTextContents()).toEqual(['最初', '同じ', '同じ']);
-  for (const locator of [body, page.getByRole('group', { name: '給与', exact: true }).locator('.jt-salary-label')]) {
+  // 給与は前の本文と同じなら名札を出さない（最初の1つだけ）。本文の名札3つが重ならないことを見る。
+  await expect(page.getByRole('group', { name: '給与', exact: true }).locator('.jt-salary-label')).toHaveCount(1);
+  for (const locator of [body]) {
     const boxes = await locator.evaluateAll(elements => elements.map(element => element.getBoundingClientRect().toJSON()));
     expect(boxes).toHaveLength(3);
     for (let i = 1; i < boxes.length; i++) expect(boxes[i].top).toBeGreaterThanOrEqual(boxes[i - 1].bottom);
@@ -112,7 +115,6 @@ for (const [width, height] of [[1440, 900], [1440, 690], [1920, 900]]) {
       await page.setViewportSize({ width, height });
       await page.goto('/app/job-copy?data=actual');
       await findListings(page);
-      if (!pinned) await page.getByRole('button', { name: '求人一覧を開く' }).hover();
       const cards = page.locator('.jc-fixed-list .jc-job');
       await expect(cards).toHaveCount(36);
       if (width === 1440 && height === 900 && pinned) await page.screenshot({ path: path.join(shots, 'after-fixed-list-1440.png') });
@@ -127,7 +129,7 @@ for (const [width, height] of [[1440, 900], [1440, 690], [1920, 900]]) {
       await page.locator('.jc-fixed-list .jc-list-scroll').evaluate(element => { element.scrollTop = 0; });
       await cards.nth(1).click();
       await expect(page.locator('.jc-band')).toContainText('特殊機械の組立スタッフ2');
-      if (!pinned) await page.getByRole('button', { name: '求人一覧を開く' }).hover();
+      if (!pinned) await page.getByRole('button', { name: '左の一覧で求人を探す' }).click();
       await expect.poll(() => wholeCards(page, '.jc-fixed-list .jc-job')).toBeGreaterThanOrEqual(5);
       if (!pinned) {
         await page.keyboard.press('Escape');
@@ -140,7 +142,7 @@ for (const [width, height] of [[1440, 900], [1440, 690], [1920, 900]]) {
       await expect(page.locator('.jc-reading')).toContainText('媒体から取り込んだ本文です。');
       await expect(page.locator('.jc-reading')).toContainText('この本文に対応する画像はありません。');
       await expect(page.locator('.jc-reading')).not.toContainText(/この版|前の版|媒体CSVから/);
-      await expect(page.getByRole('button', { name: 'この本文を前の本文と比較する →', exact: true })).toBeVisible();
+      await expect(page.getByRole('button', { name: '前の本文と全文を比べる ▸', exact: true })).toBeVisible();
       await expect(page.locator('.jc-main')).not.toContainText('この版を前の版と比較する');
       await closeOtherAnalysis(page);
       const scope = page.locator('.jc-snapshot-tip');
@@ -151,14 +153,14 @@ for (const [width, height] of [[1440, 900], [1440, 690], [1920, 900]]) {
       if (width === 1440 && height === 900 && pinned) await page.screenshot({ path: path.join(shots, 'after-scope-wording-1440.png') });
       await scope.locator('summary').click();
       await selectJobFeature(page, 'diff');
-      await expect(page.locator('.jc-image-comparison')).toContainText('比較元または比較先の画像が未取得のため、画像が変わったかどうかは不明です。');
+      await expect(page.locator('.jc-image-comparison')).toContainText('前の本文または後の本文の画像を読めていないため、画像が変わったかどうかは分かりません。');
       await expect(page.locator('.jc-image-comparison')).not.toContainText('版');
       await selectJobFeature(page, 'applicants');
       await expect(page.locator('.ac-overall')).toContainText('どの本文への応募か不明');
       await expect(page.locator('.ac-composition')).not.toContainText('版');
       await selectJobFeature(page, 'body');
       await closeOtherAnalysis(page);
-      if (!pinned) await page.getByRole('button', { name: '求人一覧を開く' }).hover();
+      if (!pinned) await page.getByRole('button', { name: '左の一覧で求人を探す' }).click();
       if (width === 1440 && height === 900 && pinned) await page.screenshot({ path: path.join(shots, 'after-fixed-detail-1440.png') });
     });
   }

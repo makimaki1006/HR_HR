@@ -48,7 +48,8 @@ for (const viewport of [{ width: 1440, height: 742 }, { width: 1920, height: 108
   await page.goto('/app/job-copy?listing=1');
   await findListings(page);
   const panel = page.getByRole('region', { name: 'HubSpot の求人' });
-  const opener = page.getByRole('button', { name: '求人の内容を確認する' });
+  await page.getByRole('tab', { name: '求人の内容', exact: true }).click();
+  const opener = page.getByRole('button', { name: '本文をすべて見る', exact: true });
   await expect(opener).toBeVisible();
   const bounds = (await opener.boundingBox())!;
   expect(bounds.y).toBeGreaterThanOrEqual(0); expect(bounds.y + bounds.height).toBeLessThan(viewport.height);
@@ -63,7 +64,8 @@ for (const viewport of [{ width: 1440, height: 742 }, { width: 1920, height: 108
   await expect(dialog.locator('.jc-listing-popup-summary')).toContainText('0件');
   await expect(dialog.locator('.jc-listing-popup-summary')).toContainText('掲載終了');
   await expect(dialog.locator('.jc-listing-popup-missing').first()).not.toContainText(/公開状況|求人名|勤務地|給与形態/);
-  expect(await dialog.locator('.jc-listing-popup-section').first().locator('p').textContent()).toBe(description);
+  // 小窓は選んでいる本文だけを出す
+  expect(await dialog.locator('.jc-listing-comparison-row').first().locator('.jc-listing-popup-section').last().locator('p').textContent()).toBe(description);
   await expect(dialog).toContainText('確認が必要');
   await expect(dialog).not.toContainText(/hidden-job-id|hidden-shop-id|hidden-hrh-id|基本給与 最小|求人id|店舗id|shigotonaiyou/);
   const dialogBounds = (await dialog.boundingBox())!;
@@ -75,7 +77,7 @@ for (const viewport of [{ width: 1440, height: 742 }, { width: 1920, height: 108
   await page.screenshot({ path: `${screenshots}/02-hrh-popup-${viewport.width}.png` });
   const scroller = dialog.locator('.jc-listing-popup-scroll');
   await scroller.evaluate(element => { element.scrollTop = element.scrollHeight; });
-  await expect(dialog.locator('summary').first()).toBeInViewport();
+  await expect(dialog.locator('.jc-listing-popup-missing summary').first()).toBeInViewport();
   await expect(dialog.getByRole('img', { name: '画像1', exact: true })).toHaveCount(1);
   await page.screenshot({ path: `${screenshots}/04-missing-bottom-${viewport.width}.png` });
   const background = await page.locator('.jc-main').evaluate(element => element.scrollTop);
@@ -84,23 +86,23 @@ for (const viewport of [{ width: 1440, height: 742 }, { width: 1920, height: 108
   await page.keyboard.press('Tab');
   const focusInside = await dialog.evaluate(element => element.contains(document.activeElement)); expect(focusInside).toBe(true);
   await page.keyboard.press('Escape'); await expect(dialog).toHaveCount(0); await expect(opener).toBeFocused();
-  await openOtherAnalysis(page, '本文・画像');
-  await page.getByRole('button', { name: /2026\/10\/01 09:00 にHubSpotに記録された本文/ }).click();
+  await openOtherAnalysis(page, '本文と画像');
+  await page.getByRole('button', { name: /10\/1( 09:00)? の本文/ }).click();
   await closeOtherAnalysis(page);
   await opener.click(); await expect(dialog).toContainText('以前の本文の最後の文章です。'); await expect(dialog).not.toContainText('最後の作業では翌日の出荷予定を確認');
   await dialog.getByRole('button', { name: '求人の内容を閉じる' }).click(); await expect(opener).toBeFocused();
   await opener.click(); await page.mouse.click(20, 20); await expect(dialog).toHaveCount(0); await expect(opener).toBeFocused();
-  await panel.getByRole('button', { name: `${aw.title}の本文を見る` }).click(); await opener.click();
+  await panel.getByRole('button', { name: `${aw.title}の本文を見る` }).click(); await page.getByRole('tab', { name: '求人の内容', exact: true }).click(); await opener.click();
   const awDialog = page.getByRole('dialog', { name: aw.title });
-  expect(await awDialog.locator('.jc-listing-popup-section').first().locator('p').textContent()).toBe(awDescription);
-  await expect(awDialog.locator('.jc-listing-popup-summary')).toContainText('月給 金額は未取得');
-  await expect(awDialog.locator('.jc-listing-popup-summary')).toContainText('未取得');
+  expect(await awDialog.locator('.jc-listing-comparison-row').first().locator('.jc-listing-popup-section').last().locator('p').textContent()).toBe(awDescription);
+  await expect(awDialog.locator('.jc-listing-popup-summary')).toContainText('月給 金額は不明');
+  await expect(awDialog.locator('.jc-listing-popup-summary')).toContainText('不明');
   await expect(awDialog).toContainText('社会保険・交通費支給'); await expect(awDialog).toContainText('現在の取得値');
   if (viewport.width === 1440) await page.screenshot({ path: `${screenshots}/03-airwork-popup-1440.png` });
   await page.keyboard.press('Escape');
-  await panel.getByText('絞り込み・並び順', { exact: true }).click(); await panel.getByLabel('取引', { exact: true }).selectOption('901');
-  await panel.getByRole('button', { name: 'この取引の求人', exact: true }).click();
-  const table = page.getByRole('table', { name: '取引の求人一覧表' });
+  await panel.getByText('絞り込み・並び順', { exact: true }).click(); await panel.getByLabel('案件', { exact: true }).selectOption('901');
+  await panel.getByRole('button', { name: 'この案件の求人', exact: true }).click();
+  const table = page.getByRole('table', { name: '案件の求人一覧表' });
   for (const [index, job] of [hrh, aw].entries()) {
     const rowOpener = table.locator('tbody tr').nth(index).getByRole('button', { name: '内容を見る', exact: true });
     await rowOpener.click();
@@ -115,16 +117,20 @@ for (const viewport of [{ width: 1440, height: 742 }, { width: 1920, height: 108
     }
     await page.keyboard.press('Escape'); await expect(rowOpener).toBeFocused(); await expect(table).toBeVisible();
   }
-  await table.getByRole('button', { name: hrh.title, exact: true }).click(); await expect(opener).toBeVisible();
+  await table.getByRole('button', { name: hrh.title, exact: true }).click(); await page.getByRole('tab', { name: '求人の内容', exact: true }).click(); await expect(opener).toBeVisible();
   await opener.click(); await expect(dialog.locator('.jc-listing-popup-summary')).toContainText('0件');
   await page.keyboard.press('Escape');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.goto('/app/job-copy?demo=1');
+  // 求人のページはタブに分けて短くなったので、広い画面では縦にあふれない。あふれる高さにしてから、求人を切り替えると上に戻ることを確かめる
+  await page.setViewportSize({ width: viewport.width, height: 520 });
   await page.locator('.jc-main').evaluate(element => { element.scrollTop = element.scrollHeight; });
   expect(await page.locator('.jc-main').evaluate(element => element.scrollTop)).toBeGreaterThan(0);
   await page.locator('.jc-job').filter({ hasText: '倉庫内ピッキングスタッフ' }).click();
   expect(await page.locator('.jc-main').evaluate(element => element.scrollTop)).toBe(0);
-  const switched = (await opener.boundingBox())!;
+  await page.setViewportSize(viewport);
+  // 切り替えた求人のページの上（最初に開くまとめのタブ）が見えている。
+  const switched = (await page.getByRole('tab', { name: 'まとめ', exact: true }).boundingBox())!;
   expect(switched.y).toBeGreaterThanOrEqual(0); expect(switched.y + switched.height).toBeLessThan(viewport.height);
 });
 
@@ -146,8 +152,9 @@ for (const viewport of [{ width: 1440, height: 742 }, { width: 1920, height: 108
   const panel = page.getByRole('region', { name: 'HubSpot の求人' });
   await expect(panel.locator('.jc-hubspot-job')).toHaveCount(50);
   await expect(panel.getByRole('button', { name: `${hrh.title}の本文を見る` })).toHaveCount(0);
-  await expect(panel).toContainText('応募 99件');
-  await page.getByRole('button', { name: '求人の内容を確認する' }).click();
+  await expect(panel).toContainText('応募の記録 99件');
+  await page.getByRole('tab', { name: '求人の内容', exact: true }).click();
+  await page.getByRole('button', { name: '本文をすべて見る', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: hrh.title });
   await expect(dialog.locator('.jc-listing-popup-summary')).toContainText('0件');
   await expect(dialog.locator('.jc-listing-popup-summary')).not.toContainText('99件');
@@ -183,10 +190,11 @@ for (const viewport of [{ width: 1440, height: 742 }, { width: 1920, height: 108
   await findListings(page);
   const panel = page.getByRole('region', { name: 'HubSpot の求人' });
   await expect(panel.getByText('求人の一覧を準備しています', { exact: true })).toBeVisible();
-  await page.getByRole('button', { name: '求人の内容を確認する' }).click();
+  await page.getByRole('tab', { name: '求人の内容', exact: true }).click();
+  await page.getByRole('button', { name: '本文をすべて見る', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: hrh.title });
   const applications = dialog.locator('.jc-listing-popup-summary > div').filter({ has: page.locator('dt', { hasText: '応募数' }) }).locator('dd');
-  await expect(applications).toHaveText('未取得');
+  await expect(applications).toHaveText('不明');
   expect(countReads).toBe(0);
   // Keep the popup open; the existing five-second list poll observes completion.
   ready = true;

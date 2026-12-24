@@ -125,7 +125,7 @@ describe('job timeline lanes', () => {
     delete job.overallApplications;
     render(<JobTimeline job={job} marketMode="demo" now={new Date('2026-10-05T03:00:00Z')} />);
     const rows = within(within(screen.getByRole('region', { name: '期間比較表の数値' })).getByRole('table')).getAllByRole('row').slice(1).map(row => [...row.querySelectorAll('td')].map(cell => cell.textContent));
-    expect(rows.map(row => row.slice(1, 3))).toEqual([['未取得', '未取得'], ['未取得', '未取得'], ['未取得', '未取得']]);
+    expect(rows.map(row => row.slice(1, 3))).toEqual([['不明', '不明'], ['不明', '不明'], ['不明', '不明']]);
     expect(within(screen.getByRole('region', { name: '期間比較表の数値' })).getByRole('table').textContent).not.toMatch(/0件|0\.00件\/日/);
   });
 
@@ -140,7 +140,7 @@ describe('job timeline lanes', () => {
 
   it('fetches nothing when 市場と比べない was chosen on purpose', async () => {
     render(<JobTimeline job={{ ...demo('demo-job-002'), indeedTitle: null, indeedTitleState: 'none' }} />);
-    expect(await screen.findByText('市場と比べないと指定されています')).toBeTruthy();
+    expect(await screen.findByText('職種を「指定しない」にしているため、市場の数字は出しません')).toBeTruthy();
     expect(lastChart('jt-market')).toBeUndefined();
     expect(api).not.toHaveBeenCalled();
   });
@@ -190,16 +190,19 @@ describe('job timeline lanes', () => {
 });
 
 describe('job copy screen integration (demo mode)', () => {
-  it('opens on the weekly chart, opens the timeline tab from ほかの分析, and switches the list to the cross-job overview', async () => {
+  it('opens on the weekly chart, opens the timeline tab from くわしい分析, and switches the list to the cross-job overview', async () => {
     window.history.replaceState(null, '', '/app/job-copy?demo=1');
     render(<JobCopyScreen />);
-    expect(screen.getByRole('heading', { name: '求人のライフライン' })).toBeTruthy();
-    expect(screen.getByRole('heading', { name: '出来事（新しい順）' })).toBeTruthy();
+    expect(screen.getByRole('tab', { name: 'まとめ' }).getAttribute('aria-selected')).toBe('true');
+    fireEvent.click(screen.getByRole('tab', { name: '推移' }));
+    expect(screen.getByRole('heading', { name: '週ごとの応募' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: /^週ごとの数字と出来事/ })).toBeTruthy();
     expect(screen.queryByRole('tablist', { name: '求人管理の機能' })).toBeNull();
     const drawer = openOtherAnalysis('タイムライン');
     const primary = within(drawer).getByRole('tablist', { name: '求人管理の機能' });
-    expect(within(primary).getAllByRole('tab')[0]?.textContent).toBe('タイムライン');
-    expect(within(primary).getByRole('tab', { name: 'タイムライン' }).getAttribute('aria-selected')).toBe('true');
+    // タイムラインはタブに並べず、URL で開く（ページのライフラインと重なるため）。
+    expect(within(primary).queryByRole('tab', { name: 'タイムライン' })).toBeNull();
+    expect(within(drawer).getAllByRole('heading', { name: 'タイムライン' }).length).toBeGreaterThan(0);
     expect(screen.getByRole('group', { name: '応募' })).toBeTruthy();
     await screen.findByText('市場と比べる職種：ドライバー（人が指定）');
     expect(api).not.toHaveBeenCalled();

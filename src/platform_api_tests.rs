@@ -30,16 +30,21 @@ static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 fn test_config() -> AppConfig {
     AppConfig {
         port: 0,
-        auth_password: PASS.to_string(),
-        auth_password_hash: String::new(),
+        auth_password: String::new(),
+        auth_password_hash: bcrypt::hash(PASS, 4).unwrap(),
         external_passwords: vec![ExternalPassword {
             password: "external-pass".to_string(),
             expires: "2099-12-31".to_string(),
         }],
         allowed_domains: vec!["f-a-c.co.jp".to_string()],
         allowed_domains_extra: Vec::new(),
+        password_login_emails: vec![
+            "hanako@f-a-c.co.jp".to_string(),
+            "boss@f-a-c.co.jp".to_string(),
+        ],
         hellowork_db_path: String::new(),
         hellowork_db_enabled: false,
+        consulting_testers: Default::default(),
         indeed_db_path: String::new(),
         cache_ttl_secs: 60,
         cache_max_entries: 10,
@@ -223,8 +228,14 @@ async fn api_navはログイン済みなら定義どおりのjsonを返す() {
         .collect();
     assert_eq!(visible.first(), Some(&"survey"));
     assert_eq!(
-        &visible[visible.len() - 4..],
-        &["sales-kpi", "consulting", "consulting-v2", "job-copy"]
+        &visible[visible.len() - 5..],
+        &[
+            "sales-kpi",
+            "consulting",
+            "consulting-v2",
+            "job-copy",
+            "listing-check"
+        ]
     );
 }
 

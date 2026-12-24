@@ -6,7 +6,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { startLoginAuditMock } from './helpers/login_audit_mock';
-import { E2E_EMAIL, E2E_PASSWORD } from './helpers/fixture_values';
+import { E2E_EMAIL, E2E_LOGIN_EMAILS, E2E_MAINTENANCE_HASH, E2E_PASSWORD } from './helpers/fixture_values';
 
 // 外部 API は使わず、同じ鍵で実際の Rust プロセスを入れ替える。
 for (const width of [1440, 1920]) {
@@ -38,7 +38,7 @@ for (const width of [1440, 1920]) {
     const start = async () => {
       server = spawn(process.env.E2E_BIN ?? path.join(root, '.e2e-bin/rust_dashboard'), [], {
         cwd: root, stdio: ['ignore', 'ignore', 'ignore'],
-        env: { ...env, PORT: String(port), AUTH_PASSWORD: E2E_PASSWORD, ALLOWED_DOMAINS: 'f-a-c.co.jp',
+        env: { ...env, PORT: String(port), AUTH_PASSWORD_LOGIN_EMAILS: E2E_LOGIN_EMAILS, AUTH_MAINTENANCE_PASSWORD_HASH: E2E_MAINTENANCE_HASH, ALLOWED_DOMAINS: 'f-a-c.co.jp',
           HELLOWORK_DB_PATH: db, HELLOWORK_DB_ENABLED: '1', AUDIT_TURSO_URL: audit.url, AUDIT_TURSO_TOKEN: 'test-only', SESSION_COOKIE_KEY: Buffer.alloc(64, 42).toString('base64') },
       });
       await expect.poll(async () => {

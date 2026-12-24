@@ -3,12 +3,12 @@
 use std::collections::{BTreeSet, HashMap};
 
 use super::store::{ReviewRow, ST_FAILED, ST_JUDGED, ST_PENDING, ST_UNAVAILABLE};
-use super::types::{TalkAlertRules, TalkItemRate, TalkPersonRow};
+use super::types::{TalkAlertRules, TalkApoRanks, TalkItemRate, TalkPersonRow};
 
 /// 印の決まり (1 か所。画面の下の説明にもこの値が出る)
 pub const ALERT_RULES: TalkAlertRules = TalkAlertRules {
     item_min_applicable: 5,
-    item_excess_pct: 20.0,
+    item_done_below_pct: 50.0,
     appointment_min_dials: 100,
     appointment_rate_ratio: 0.5,
 };
@@ -90,7 +90,10 @@ pub fn build(
         }
     }
     for m in members {
-        let mine: Vec<&ReviewRow> = rows.iter().filter(|r| r.owner_id == m.owner_id).collect();
+        let mine: Vec<&ReviewRow> = rows
+            .iter()
+            .filter(|r| r.owner_id == m.owner_id && !super::apo_call::only(r))
+            .collect();
         // シートが読めたなら、行の無い人は 0 本
         let d = dials.map(|m2| m2.get(&m.owner_id).copied().unwrap_or(0));
         let ob = outbound.map(|m2| m2.get(&m.owner_id).copied().unwrap_or(0));
@@ -120,6 +123,10 @@ pub fn build(
             waiting,
             unavailable,
             items: item_rates(&mine, check_ids),
+            apo_ranks: TalkApoRanks {
+                pending: a,
+                ..Default::default()
+            },
         });
     }
     people.sort_by(|a, b| b.dials.cmp(&a.dials).then_with(|| a.name.cmp(&b.name)));
@@ -130,7 +137,7 @@ pub fn build(
         .collect();
     let all: Vec<&ReviewRow> = rows
         .iter()
-        .filter(|r| ids.contains(r.owner_id.as_str()))
+        .filter(|r| ids.contains(r.owner_id.as_str()) && !super::apo_call::only(r))
         .collect();
     let (reviewed, waiting, unavailable) = counts(&all);
     let dials_sum: Option<u32> = dials.map(|_| people.iter().map(|p| p.dials.unwrap_or(0)).sum());
@@ -159,6 +166,10 @@ pub fn build(
         waiting,
         unavailable,
         items: item_rates(&all, check_ids),
+        apo_ranks: TalkApoRanks {
+            pending: apo_sum,
+            ..Default::default()
+        },
     };
     for p in &mut people {
         p.appointment_rate_flagged = match (p.appointment_rate_pct, total.appointment_rate_pct) {
@@ -168,17 +179,49 @@ pub fn build(
             }
             _ => false,
         };
-        for (it, t) in p.items.iter_mut().zip(&total.items) {
-            it.flagged = match (it.rate_pct, t.rate_pct) {
-                (Some(mine), Some(team)) => {
-                    it.applicable >= rules.item_min_applicable
-                        && mine - team >= rules.item_excess_pct
-                }
-                _ => false,
-            };
+        for it in &mut p.items {
+            // できた割合 = 100 − できていない割合。ちょうど基準の値は印にしない
+            it.flagged = it.rate_pct.is_some_and(|not_done| {
+                it.applicable >= rules.item_min_applicable
+                    && 100.0 - not_done < rules.item_done_below_pct - 1e-9
+            });
         }
     }
     (people, total)
+}
+
+/// アポ数の取引ごとにランクを数える (各取引はどれか 1 つ。付け先はアポ数と同じ人)。
+/// 電話をかけた人と日付はランクの付け先に使わない。worker がまだ決めていない取引は判定待ち
+pub fn apply_deal_ranks(
+    people: &mut [TalkPersonRow],
+    total: &mut TalkPersonRow,
+    deals: &[super::counts::ApoDeal],
+    ranks: &HashMap<super::apo_call::DealKey, super::apo_call::DealRank>,
+) {
+    use super::apo_call::{key, DealRank};
+    let count = |owners: &BTreeSet<&str>| {
+        let mut r = TalkApoRanks::default();
+        for d in deals
+            .iter()
+            .filter(|d| d.who.iter().any(|o| owners.contains(o.as_str())))
+        {
+            match ranks.get(&key(d)) {
+                Some(DealRank::Ranked { rank, .. }) => r.add(rank),
+                Some(DealRank::NoCall) => r.no_call += 1,
+                Some(DealRank::Unavailable) => r.unavailable += 1,
+                Some(DealRank::Pending) | None => r.pending += 1,
+            }
+        }
+        r
+    };
+    for p in people.iter_mut() {
+        p.apo_ranks = count(&p.owner_id.as_deref().into_iter().collect());
+    }
+    let owners = people
+        .iter()
+        .filter_map(|p| p.owner_id.as_deref())
+        .collect();
+    total.apo_ranks = count(&owners);
 }
 
 #[cfg(test)]
@@ -186,7 +229,7 @@ mod tests {
     use super::*;
     use crate::crm::talk_review::judge::StoredItem;
 
-    fn row(id: &str, owner: &str, status: &str, early: Option<&str>) -> ReviewRow {
+    pub(super) fn row(id: &str, owner: &str, status: &str, early: Option<&str>) -> ReviewRow {
         ReviewRow {
             hubspot_call_id: id.into(),
             owner_id: owner.into(),
@@ -210,6 +253,10 @@ mod tests {
                         quote: None,
                         advice: None,
                         note: None,
+                        answer: None,
+                        asked: None,
+                        answered: None,
+                        counted_from: None,
                     }]
                 })
                 .unwrap_or_default(),
@@ -227,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn flags_item_when_five_or_more_and_twenty_points_above_team() {
+    fn flags_item_when_five_or_more_and_done_under_half() {
         // A: 該当 5 本のうち 5 本できていない(100%)。B: 10 本のうち 2 本(20%)。C: 10 本のうち 0 本。
         let mut rows = vec![];
         for i in 0..5 {
@@ -259,15 +306,15 @@ mod tests {
         assert_eq!(total.items[0].applicable, 25);
         assert!((total.items[0].rate_pct.unwrap() - 28.0).abs() < 1e-9);
         let by = |n: &str| people.iter().find(|p| p.name == n).unwrap();
-        assert!(by("あ").items[0].flagged, "100% - 28% = 72 >= 20");
-        assert!(!by("い").items[0].flagged, "20% は全体より少ない");
+        assert!(by("あ").items[0].flagged, "できた 0% < 50%");
+        assert!(!by("い").items[0].flagged, "できた 80%");
         assert!(!by("う").items[0].flagged);
         assert!(!total.items[0].flagged);
     }
 
     #[test]
-    fn item_not_flagged_below_min_applicable_or_gap() {
-        // 該当 4 本は 100% でも印なし。差が 19.9 ポイントでも印なし
+    fn item_not_flagged_below_min_applicable_or_half_done() {
+        // 該当 4 本はできた 0% でも印なし。できたがちょうど 50% は印なし
         let mut rows = vec![];
         for i in 0..4 {
             rows.push(row(&format!("a{i}"), "A", "judged", Some("not_done")));
@@ -290,19 +337,18 @@ mod tests {
             &ALERT_RULES,
         );
         assert!(!people.iter().find(|p| p.name == "あ").unwrap().items[0].flagged);
-        // B: 40%、全体 44/104=42.3%。B は全体より少ない
+        // B: できた 60%
         assert!(!people.iter().find(|p| p.name == "い").unwrap().items[0].flagged);
         let exactly = TalkAlertRules {
             item_min_applicable: 1,
-            item_excess_pct: 20.0,
             ..ALERT_RULES
         };
-        // 全体 50%(2/4)、A 100% → 差 50 で印、B(0%) は印なし
+        // A: できた 1/2 = 50% は印なし。B: できた 0/2 は印
         let rows2 = vec![
             row("1", "A", "judged", Some("not_done")),
-            row("2", "A", "judged", Some("not_done")),
-            row("3", "B", "judged", Some("done")),
-            row("4", "B", "judged", Some("done")),
+            row("2", "A", "judged", Some("done")),
+            row("3", "B", "judged", Some("not_done")),
+            row("4", "B", "judged", Some("not_done")),
         ];
         let (p2, _) = build(
             &[m("A", "あ"), m("B", "い")],
@@ -313,7 +359,9 @@ mod tests {
             &["early_date".to_string()],
             &exactly,
         );
-        assert!(p2[0].items[0].flagged ^ p2[1].items[0].flagged);
+        let by2 = |n: &str| p2.iter().find(|p| p.name == n).unwrap();
+        assert!(!by2("あ").items[0].flagged);
+        assert!(by2("い").items[0].flagged);
     }
 
     #[test]
@@ -484,5 +532,122 @@ mod tests {
         let (people, total) = build(&members, Some(&dials), None, &[], &[], &[], &ALERT_RULES);
         assert!(people.iter().all(|p| p.outbound.is_none()));
         assert_eq!(total.outbound, None);
+    }
+}
+
+#[cfg(test)]
+mod deal_rank_tests {
+    use super::*;
+    use crate::crm::talk_review::{
+        apo_call::{DealRank, APO_ONLY},
+        counts::ApoDeal,
+    };
+    fn row(id: &str, status: &str, only: bool) -> ReviewRow {
+        let mut r = super::tests::row(id, "caller", status, Some("not_done"));
+        if only {
+            r.note = Some(APO_ONLY.into());
+        }
+        let mut budget = r.items[0].clone();
+        budget.id = "aq_budget".into();
+        budget.status = "not_done".into();
+        budget.answer = Some("不明".into());
+        r.items.push(budget);
+        r
+    }
+    #[test]
+    fn one_rank_per_deal_credits_taker_and_accounts_for_every_appointment() {
+        let deals: Vec<_> = (0..6)
+            .map(|i| ApoDeal {
+                deal_id: format!("deal-{i}"),
+                stage: "apo".into(),
+                entered_ms: 0,
+                who: vec!["taker".into()],
+            })
+            .collect();
+        let ranked = DealRank::Ranked {
+            rank: "C",
+            call_id: "one".into(),
+            call_ms: 0,
+            calls: vec!["one".into()],
+            items: vec![],
+        };
+        let ranks = HashMap::from([
+            (("deal-0".to_string(), 0), ranked),
+            (("deal-1".to_string(), 0), DealRank::NoCall),
+            (("deal-2".to_string(), 0), DealRank::Pending),
+            (("deal-3".to_string(), 0), DealRank::Unavailable),
+        ]);
+        let rows = vec![
+            row("one", ST_JUDGED, true),
+            row("second-call-same-deal", ST_JUDGED, false),
+            row("waiting", ST_PENDING, true),
+            row("gone", ST_UNAVAILABLE, true),
+        ];
+        let members = [
+            Member {
+                owner_id: "taker".into(),
+                name: "取得者".into(),
+                team: None,
+            },
+            Member {
+                owner_id: "caller".into(),
+                name: "発信者".into(),
+                team: None,
+            },
+        ];
+        let credits: Vec<_> = deals.iter().map(|d| d.who.clone()).collect();
+        let (mut people, mut total) = build(
+            &members,
+            None,
+            None,
+            &credits,
+            &rows,
+            &["early_date".into()],
+            &ALERT_RULES,
+        );
+        apply_deal_ranks(&mut people, &mut total, &deals, &ranks);
+        let expected = TalkApoRanks {
+            c: 1,
+            no_call: 1,
+            unavailable: 1,
+            pending: 3,
+            ..Default::default()
+        };
+        assert_eq!(total.apo_ranks, expected);
+        let taker = people
+            .iter()
+            .find(|p| p.owner_id.as_deref() == Some("taker"))
+            .unwrap();
+        assert_eq!(
+            (taker.appointments, taker.reviewed, taker.eligible),
+            (6, 0, 0)
+        );
+        assert_eq!(taker.apo_ranks, expected);
+        let caller = people
+            .iter()
+            .find(|p| p.owner_id.as_deref() == Some("caller"))
+            .unwrap();
+        assert_eq!(
+            (
+                caller.appointments,
+                caller.reviewed,
+                caller.eligible,
+                caller.waiting,
+                caller.unavailable
+            ),
+            (0, 1, 1, 0, 0)
+        );
+        assert_eq!(
+            (caller.items[0].not_done, caller.items[0].applicable),
+            (1, 1)
+        );
+        assert_eq!(caller.apo_ranks, TalkApoRanks::default());
+        for p in people.iter().chain([&total]) {
+            let r = p.apo_ranks;
+            assert_eq!(
+                r.s + r.a + r.b + r.c + r.pending + r.no_call + r.unavailable,
+                p.appointments
+            );
+        }
     }
 }

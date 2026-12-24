@@ -1,10 +1,21 @@
 //! 応募 (0-421) の読み取り・保存。正本と業務履歴は HubSpot。
 #[path = "applicant_write.rs"]
 mod editing;
+#[path = "applicant_calls.rs"]
+mod number_calls;
+pub(super) use number_calls::calls;
+pub use number_calls::{ApplicantCall, ApplicantCalls};
+#[path = "applicant_phone.rs"]
+mod phone;
 #[path = "applicant_presence.rs"]
 mod presence;
 pub(super) use presence::presence;
 pub use presence::{ApplicantPresence, ApplicantViewer};
+#[path = "applicant_callback.rs"]
+mod callback;
+pub(super) use callback::notify as callback_notify;
+#[path = "applicant_form.rs"]
+mod form_link;
 #[path = "applicant_related.rs"]
 mod related;
 #[path = "applicant_sheet.rs"]
@@ -153,6 +164,8 @@ pub struct ApplicantQueue {
     pub next_cursor: Option<String>,
     pub pipelines: Vec<ApplicantPipeline>,
     pub media_options: Vec<ApplicantStage>,
+    /// 番号の一部で探したとき、一致が 50 件を超え、末尾の一致・新しい順の 50 件だけで探した
+    pub phone_more: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ApplicantReminders {
@@ -204,6 +217,25 @@ pub struct ApplicantDetail {
     pub jobcopy_url: Option<String>,
     pub sheet_url: Option<String>,
     pub sheet_embed: bool,
+    /// 折り返しの電話を Slack に知らせられるか (送り先のチャンネルと Bot のトークンが設定済み)
+    #[serde(default)]
+    pub callback_notify: bool,
+    /// 応募者に送る選考フォームの、この応募専用のリンク (フォームのひな形と署名の鍵が未設定なら None)
+    #[serde(default)]
+    pub form_link: Option<String>,
+    /// 地図のタブに出す求人の住所 (無ければ None)
+    #[serde(default)]
+    pub job_address: Option<ApplicantAddress>,
+    /// 地図のタブに出す応募者の住所 (都道府県・市区町村・市区町村以下住所をつないだもの。無ければ None)
+    #[serde(default)]
+    pub applicant_address: Option<String>,
+}
+/// 地図に出す住所と、どの項目から取ったか
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ApplicantAddress {
+    pub address: String,
+    /// 画面に出す出どころ (例: 「求人票の勤務地」)
+    pub source: String,
 }
 
 pub(super) struct ApplicantsState {
@@ -216,6 +248,8 @@ pub(super) struct ApplicantsState {
     details: TtlCache<String, ApplicantDetail>,
     reminders: TtlCache<(), ApplicantReminders>,
     presence: presence::PresenceState,
+    /// 直近 60 日の応募の電話番号の下 4 桁 (下 4 桁での検索用)
+    phones: Arc<phone::PhoneIndex>,
 }
 impl Default for ApplicantsState {
     fn default() -> Self {
@@ -229,6 +263,7 @@ impl Default for ApplicantsState {
             details: TtlCache::new(DETAIL_TTL, 500),
             reminders: TtlCache::new(REMINDER_TTL, 1),
             presence: presence::PresenceState::default(),
+            phones: Arc::default(),
         }
     }
 }
@@ -470,6 +505,10 @@ pub(super) async fn queue(
     let all = q.scope.as_deref() == Some("all");
     let query = q.q.as_deref().unwrap_or("").trim();
     let target = q.qt.as_deref().unwrap_or("applicant");
+    // 応募者の検索に電話番号 (全部か下 4 桁) が入ったら、名前の検索でなく番号で引く
+    let phone_query = (target == "applicant")
+        .then(|| phone::parse(query))
+        .flatten();
     let mut stages: Vec<String> = q
         .stages
         .as_deref()
@@ -540,6 +579,9 @@ pub(super) async fn queue(
         return error_json(StatusCode::SERVICE_UNAVAILABLE, "not_configured");
     };
     let key = format!("{}:{key}", client.applicant_write_revision());
+    // 下 4 桁の検索用の読み込みを裏で始める (テストでは偽の HubSpot への呼び出しを増やさない)
+    #[cfg(not(test))]
+    ctx.applicants.phones.warm(&client);
     if q.fresh != Some(1) {
         if let Some(body) = ctx.applicants.queues.get(&key) {
             return Json(body).into_response();
@@ -550,6 +592,7 @@ pub(super) async fn queue(
             .await
             .map_err(|_| applicant_error(&HubSpotError::Busy))?
             .map_err(|_| applicant_error(&HubSpotError::Busy))?;
+        let mut phone_more = false;
         let defs = ctx
             .applicants
             .definitions(&client)
@@ -627,8 +670,34 @@ pub(super) async fn queue(
                     next_cursor: None,
                     pipelines: available,
                     media_options: options(&defs),
+                    phone_more,
                 });
             }
+        }
+        match &phone_query {
+            Some(phone::PhoneQuery::Full(numbers)) => {
+                filters
+                    .push(json!({"propertyName":"denwabangou","operator":"IN","values":numbers}));
+            }
+            Some(phone::PhoneQuery::Part(digits)) => {
+                let found = ctx.applicants.phones.lookup(&client, digits).await.map_err(|_| {
+                    (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error_kind":"phone_index_loading","message":"番号の一部での検索を準備しています。1分ほど待ってから、もう一度検索してください。"}))).into_response()
+                })?;
+                phone_more = found.more;
+                let ids = found.ids;
+                if ids.is_empty() {
+                    return Ok(ApplicantQueue {
+                        items: vec![],
+                        total: 0,
+                        next_cursor: None,
+                        pipelines: available,
+                        media_options: options(&defs),
+                        phone_more,
+                    });
+                }
+                filters.push(json!({"propertyName":"hs_object_id","operator":"IN","values":ids}));
+            }
+            None => {}
         }
         let body = |pos: &Position, kind| {
             let mut b = search_body(&filters, pos, kind, &properties);
@@ -642,7 +711,7 @@ pub(super) async fn queue(
                 }).collect();
                 b["filterGroups"] = json!(groups);
             }
-            if !query.is_empty() && target == "applicant" {
+            if !query.is_empty() && target == "applicant" && phone_query.is_none() {
                 b["query"] = json!(query);
             }
             b
@@ -694,6 +763,7 @@ pub(super) async fn queue(
                 next_cursor,
                 pipelines: available,
                 media_options: options(&defs),
+                phone_more,
             });
         }
         let total = client
@@ -773,6 +843,7 @@ pub(super) async fn queue(
             next_cursor,
             pipelines: available,
             media_options: options(&defs),
+            phone_more,
         })
     };
     match tokio::time::timeout(Duration::from_secs(20), work).await {
@@ -882,6 +953,80 @@ fn posting_url(p: &Value, jobs: &[crate::hubspot::HubSpotRecord]) -> Option<Stri
     http_url(&text(p, "oubosaki_kyuujin_url"))
         .or_else(|| job_url(jobs, "url_hrhakkaa"))
         .or_else(|| job_url(jobs, "url_airwork"))
+}
+/// 都道府県の選択肢の「未設定」(値 `unset`) は空として扱う
+fn prefecture(v: &str) -> &str {
+    if v == "unset" {
+        ""
+    } else {
+        v
+    }
+}
+/// 応募者の住所: 都道府県 + 市区町村 + 市区町村以下住所。どれも空なら None
+fn applicant_address(p: &Value) -> Option<String> {
+    let parts = [
+        prefecture(&text(p, "todoufuken")).to_owned(),
+        text(p, "shikuchouson"),
+        text(p, "shikuchousonikajuusho"),
+    ];
+    let joined: String = parts.concat();
+    (!joined.is_empty()).then_some(joined)
+}
+/// 求人の住所。候補は 応募の「応募先勤務地」、求人票の「勤務地の住所（番地まで）」「勤務地」「都道府県」+「市区町村」。
+/// いちばん詳しい (文字数の多い) ものを使い、同じ長さなら先の候補を使う
+fn job_address(p: &Value, jobs: &[crate::hubspot::HubSpotRecord]) -> Option<ApplicantAddress> {
+    let get = |j: &crate::hubspot::HubSpotRecord, name: &str| {
+        j.properties
+            .get(name)
+            .and_then(|v| v.as_deref())
+            .unwrap_or("")
+            .trim()
+            .to_owned()
+    };
+    let mut candidates = vec![(text(p, "oubosaki_kinmuchi"), "応募の応募先勤務地")];
+    if let Some(v) = jobs
+        .iter()
+        .map(|j| get(j, "kinmuchi_juusho"))
+        .find(|v| !v.is_empty())
+    {
+        candidates.push((v, "求人票の勤務地の住所"));
+    }
+    if let Some(v) = jobs
+        .iter()
+        .map(|j| get(j, "qinwude"))
+        .find(|v| !v.is_empty())
+    {
+        candidates.push((v, "求人票の勤務地"));
+    }
+    if let Some(v) = jobs
+        .iter()
+        .map(|j| {
+            format!(
+                "{}{}",
+                prefecture(&get(j, "todoufuken")),
+                get(j, "shikuchouson")
+            )
+        })
+        .find(|v| !v.is_empty())
+    {
+        candidates.push((v, "求人票の都道府県・市区町村"));
+    }
+    let mut best: Option<(String, &str)> = None;
+    for (address, source) in candidates {
+        if address.is_empty() {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(b, _)| address.chars().count() > b.chars().count())
+        {
+            best = Some((address, source));
+        }
+    }
+    best.map(|(address, source)| ApplicantAddress {
+        address,
+        source: source.into(),
+    })
 }
 /// 求人票ページの候補（ラベルと URL）。先頭は `posting_url` と同じ。URL の重複は 1 つにまとめる。
 fn job_pages(p: &Value, jobs: &[crate::hubspot::HubSpotRecord]) -> Vec<ApplicantLink> {
@@ -1062,9 +1207,10 @@ pub(super) async fn detail(
                 // 求人票本体と取引関連は同じ ID から独立して読める。
                 let (jobs_and_defs, deal_sheet) = tokio::join!(
                     async {
-                        let jobs = client
-                            .batch_read("0-420", &ids, related::LISTING_PROPERTIES)
-                            .await?;
+                        // 地図のタブ用に都道府県・市区町村も読む (同じ 1 回の読み取り)
+                        let mut job_props = related::LISTING_PROPERTIES.to_vec();
+                        job_props.extend(["todoufuken", "shikuchouson", "kinmuchi_juusho"]);
+                        let jobs = client.batch_read("0-420", &ids, &job_props).await?;
                         let defs = if jobs.is_empty() {
                             Ok(Value::Null)
                         } else {
@@ -1162,6 +1308,10 @@ pub(super) async fn detail(
             notes,
             sheet_embed: sheet_embeddable(sheet_url.as_deref()),
             sheet_url,
+            callback_notify: callback::configured(),
+            form_link: form_link::link_for(&record.id),
+            job_address: job_address(p, &jobs),
+            applicant_address: applicant_address(p),
         })
     };
     match tokio::time::timeout(Duration::from_secs(20), work).await {

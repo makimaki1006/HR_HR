@@ -102,6 +102,7 @@ fn rec_with_salary_and_pref(
         ai_overtime_hours_monthly: None,
         high_reply: false,
         easy_apply: false,
+        popularity_from_page: false,
     }
 }
 

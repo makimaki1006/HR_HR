@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiGet } from "../../api/client";
 import { ownerParams } from "./OwnerTodo";
+import { backoff, runWhenDue } from "../../shared/preparingRetry";
 import {
   updateJobCopyQuery,
   useJobCopySearch,
@@ -30,6 +31,10 @@ import {
   cpaFigureCount,
   acrossFigureCount,
 } from "./HoujinCharts";
+import { OutLink } from "./Pressable";
+import { ChoiceSwitch } from "./StatusSwitch";
+import { InfoTip } from "./InfoTip";
+import { formatDateJst } from "./format";
 import "./home.css";
 import "./houjin.css";
 export interface HoujinResponse {
@@ -84,7 +89,7 @@ export function HoujinView() {
   const scope = `${ownerQuery}&houjin=${encodeURIComponent(requested)}`;
   useEffect(() => {
     const ctl = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
+    const wait = backoff(2000);
     const load = async () => {
       const r = await apiGet<HoujinResponse>(`/api/job-copy/houjin?${scope}`, {
         signal: ctl.signal,
@@ -98,14 +103,13 @@ export function HoujinView() {
       setError(false);
       setLoaded({ scope, value: r.data });
       if (r.data.status === "preparing")
-        timer = setTimeout(() => {
+        runWhenDue(ctl.signal, wait(), () => {
           void load();
-        }, 2000);
+        });
     };
     void load();
     return () => {
       ctl.abort();
-      clearTimeout(timer);
     };
   }, [scope, reload]);
   const ready =
@@ -115,11 +119,23 @@ export function HoujinView() {
   const rows = filterCustomers(ready?.index ?? [], query);
   const matchesSelection = rows.some((r) => r.houjin === ready?.selected_houjin);
   const firstMatch = rows[0]?.houjin;
+  /** 利用者が選んだ顧客（URL で開いたものを含む）。これと違う顧客を出しているときは、並びの先頭を自動で選んでいる。 */
+  const [userChosen, setUserChosen] = useState<string | null>(() =>
+    new URLSearchParams(window.location.search).get("houjin"),
+  );
   useEffect(() => {
     if (ready && !matchesSelection && firstMatch) {
       updateJobCopyQuery({ houjin: firstMatch, houjin_site: null, risk_deal: null }, "replace");
     }
   }, [ready, matchesSelection, firstMatch]);
+  const showingAuto =
+    !!ready?.selected_houjin && ready.selected_houjin !== userChosen;
+  const sortLabel =
+    ({ ltv: "これまでの売上が大きい順", deals: "案件が多い順", name: "顧客名順" } as Record<string, string>)[
+      query.get("houjin_sort") ?? "ltv"
+    ] ?? "これまでの売上が大きい順";
+  /** 一覧の社名を押したら、読み込み後に下の詳細へ移る。 */
+  const scrollAfterLoad = useRef<string | null>(null);
   const data = matchesSelection ? ready?.customer : null;
   const deals = data?.deals ?? [];
   const [selection, setSelection] = useState<{
@@ -160,31 +176,51 @@ export function HoujinView() {
       ) +
       1
     : 0;
-  const choose = (houjin: string) => {
+  const choose = (houjin: string, scroll = false) => {
+    setUserChosen(houjin);
+    // 選んだ顧客がすぐ見えるよう、顧客の一覧は畳む。
+    setListOpen(false);
+    scrollAfterLoad.current = scroll ? houjin : null;
     updateJobCopyQuery({ houjin, houjin_site: null, risk_deal: null });
   };
+  const loadedHoujin = data?.customer ? ready?.selected_houjin : null;
+  useEffect(() => {
+    if (loadedHoujin && scrollAfterLoad.current === loadedHoujin) {
+      scrollAfterLoad.current = null;
+      document.getElementById("hj-customer")?.scrollIntoView({ block: "start" });
+    }
+  }, [loadedHoujin]);
+  const [showEnded, setShowEnded] = useState(false);
+  /** 顧客の一覧（数百社）は初めは畳み、選んだ顧客の中身を先に見せる。探す・絞るときは開く。 */
+  const [listOpen, setListOpen] = useState(false);
+  const activeDeals = deals.filter((d) => d.is_active);
+  const endedCount = deals.length - activeDeals.length;
+  const hasConditions =
+    filterKeys.some((k) => (query.get(`houjin_${k}`) ?? "") !== "") ||
+    (query.get("houjin_search") ?? "") !== "";
+  const pickedIndex = ready?.index.find((r) => r.houjin === ready.selected_houjin);
   const open = (id: string) => {
     updateJobCopyQuery({ risk_deal: id });
   };
   const dealTable = (items: CustomerDeal[], label = "契約の系列") => (
-    <div className="hj-scroll">
+    <div className="hj-scroll hj-scroll-tall">
       <table aria-label={label}>
         <thead>
           <tr>
             {[
-              "取引",
+              "案件",
               "ステージ",
-              "拠点",
+              "事業所",
               "種別",
               "開始〜満了",
-              "継続",
+              "継続回数",
               "金額",
               "応募",
               "面接",
               "採用",
               "状態",
-            ].map((t) => (
-              <th key={t}>{t}</th>
+            ].map((t, i) => (
+              <th key={t} className={i >= 5 && i <= 9 ? "hj-num" : undefined}>{t}</th>
             ))}
           </tr>
         </thead>
@@ -199,7 +235,7 @@ export function HoujinView() {
             >
               <th>
                 <button
-                  className="jh-link"
+                  className="jc-go"
                   onClick={() => {
                     open(d.deal_id);
                   }}
@@ -207,19 +243,18 @@ export function HoujinView() {
                   {d.name || "案件名未登録"}
                 </button>
               </th>
-              <td>{d.stage}</td>
-              <td>{d.site_name || "拠点未登録"}</td>
-              <td>{d.kind}</td>
-              <td>
-                {d.start || "—"}
-                <br />〜{d.expiration || "—"}
+              <td className="hj-stage">{d.stage}</td>
+              <td className="hj-nowrap">{d.site_name || "事業所未登録"}</td>
+              <td className="hj-nowrap">{d.kind}</td>
+              <td className="hj-nowrap">
+                {formatDateJst(d.start, "—")}〜{formatDateJst(d.expiration, "—")}
               </td>
-              <td>{d.renewal_no ?? "—"}</td>
-              <td>{yen(d.amount)}</td>
-              <td>{d.oubo ?? "—"}</td>
-              <td>{d.mensetu ?? "—"}</td>
-              <td>{d.syoudaku ?? "—"}</td>
-              <td>
+              <td className="hj-num">{d.renewal_no ?? "—"}</td>
+              <td className="hj-num">{yen(d.amount)}</td>
+              <td className="hj-num">{d.oubo?.toLocaleString("ja-JP") ?? "—"}</td>
+              <td className="hj-num">{d.mensetu?.toLocaleString("ja-JP") ?? "—"}</td>
+              <td className="hj-num">{d.syoudaku?.toLocaleString("ja-JP") ?? "—"}</td>
+              <td className={d.is_active ? "hj-nowrap hj-active" : "hj-nowrap hj-ended"}>
                 {d.is_active ? "稼働中" : "終了"}
                 {d.right_censored && "・未確定"}
               </td>
@@ -233,7 +268,7 @@ export function HoujinView() {
     <div className="jc-page">
       <main className="jh-home hj-main" id="job-details">
         <header className="jh-head">
-          <h1>法人</h1>
+          <h1>法人管理</h1>
           <button
             className="jc-button"
             onClick={() => {
@@ -245,41 +280,42 @@ export function HoujinView() {
         </header>
         {error && (
           <p role="alert">
-            法人を読み込めませんでした。再読み込みしてください。
+            顧客を読み込めませんでした。再読み込みしてください。
           </p>
         )}
         {!ready && !error && (
           <p role="status">
             {loaded?.value.status === "failed"
-              ? "法人を取得できませんでした。"
-              : "法人を読み込んでいます…"}
+              ? "顧客を取得できませんでした。"
+              : "顧客を読み込んでいます…"}
           </p>
         )}
         {ready && (
           <>
-            <section aria-label="法人の選択" className="hj-picker">
+            <section aria-label="顧客の選択" className="hj-picker">
               <div className="hj-controls">
                 <label>
-                  法人を選ぶ
+                  顧客を選ぶ
                   <select
                     value={matchesSelection ? ready.selected_houjin ?? "" : ""}
                     onChange={(e) => {
                       choose(e.target.value);
                     }}
                   >
-                    <option value="">法人を選ぶ</option>
+                    <option value="">顧客を選ぶ</option>
                     {rows.map((r) => (
                       <option key={r.houjin} value={r.houjin}>
-                        {r.name}（取引{r.deals ?? "—"} / 拠点{r.sites ?? "—"}）
+                        {r.name}（案件{r.deals ?? "—"}・追加契約を含む / 事業所{r.sites ?? "—"}）
                       </option>
                     ))}
                   </select>
                 </label>
                 <label>
-                  法人の検索
+                  顧客の検索
                   <input
                     value={query.get("houjin_search") ?? ""}
                     onChange={(e) => {
+                      setListOpen(true);
                       updateJobCopyQuery(
                         { houjin_search: e.target.value || null },
                         "replace",
@@ -298,39 +334,43 @@ export function HoujinView() {
                       );
                     }}
                   >
-                    <option value="ltv">LTVが大きい順</option>
-                    <option value="deals">取引が多い順</option>
-                    <option value="name">法人名順</option>
+                    <option value="ltv">これまでの売上が大きい順</option>
+                    <option value="deals">案件が多い順</option>
+                    <option value="name">顧客名順</option>
                   </select>
                 </label>
               </div>
-              <details className="hj-fold" id="hj-conditions">
-                <summary>条件で絞る（ボタン・数値条件）</summary>
-              <div className="hj-controls">
-                {customerPresets.map((p) => (
-                  <button
-                    key={p.label}
-                    className="jc-button"
-                    aria-pressed={filterKeys.every(
-                      (k) =>
-                        (query.get(`houjin_${k}`) ?? "") ===
-                        (p.values[k] ?? ""),
-                    )}
-                    onClick={() => {
-                      updateJobCopyQuery(presetQuery(p.values), "replace");
-                    }}
-                  >
-                    {p.label}
-                  </button>
-                ))}
+              <div className="hj-controls hj-presets" role="group" aria-label="よく使う条件">
+                {customerPresets.map((p) => {
+                  const pressed = filterKeys.every(
+                    (k) =>
+                      (query.get(`houjin_${k}`) ?? "") === (p.values[k] ?? ""),
+                  );
+                  return (
+                    <button
+                      key={p.label}
+                      type="button"
+                      className="jc-chip"
+                      aria-pressed={pressed}
+                      onClick={() => {
+                        setListOpen(true);
+                        updateJobCopyQuery(
+                          presetQuery(pressed ? {} : p.values),
+                          "replace",
+                        );
+                      }}
+                    >
+                      {p.label}
+                    </button>
+                  );
+                })}
               </div>
-                <p className="jh-note">
-                  月額は取引の最大額、継続の回数は最大回数。空欄の条件は使いません。
-                </p>
-                <div className="hj-controls">
+              <details className="hj-fold" id="hj-conditions">
+                <summary>条件で絞る</summary>
+                <div className="hj-cond-grid">
                   {customerFilters.map(([key, , label, unit]) => (
-                    <label key={key}>
-                      {label}
+                    <label key={key} className="hj-cond">
+                      <span className="hj-cond-label">{label}</span>
                       <input
                         type="number"
                         min="0"
@@ -344,13 +384,13 @@ export function HoujinView() {
                           );
                         }}
                       />
-                      {unit}以上
+                      <span className="hj-cond-unit">{unit}以上</span>
                       {key === "sites" && (
                         <>
                           <input
                             type="number"
                             min="0"
-                            aria-label="拠点数の上限"
+                            aria-label="事業所数の上限"
                             value={query.get("houjin_sites_max") ?? ""}
                             onChange={(e) => {
                               updateJobCopyQuery(
@@ -359,108 +399,125 @@ export function HoujinView() {
                               );
                             }}
                           />
-                          拠点以下
+                          <span className="hj-cond-unit">事業所以下</span>
                         </>
                       )}
                     </label>
                   ))}
+                </div>
+                <div className="hj-controls">
                   {(
                     [
                       ["active", "稼働中だけ"],
                       ["focus", "重点顧客だけ"],
                     ] as const
                   ).map(([key, label]) => (
-                    <label key={key}>
-                      <input
-                        type="checkbox"
-                        checked={query.get(`houjin_${key}`) === "1"}
-                        onChange={(e) => {
-                          updateJobCopyQuery(
-                            {
-                              [`houjin_${key}`]: e.target.checked ? "1" : null,
-                            },
-                            "replace",
-                          );
-                        }}
-                      />
-                      {label}
-                    </label>
+                    <ChoiceSwitch
+                      key={key}
+                      label={label}
+                      value={query.get(`houjin_${key}`) === "1" ? "on" : "off"}
+                      onChange={(value) => {
+                        updateJobCopyQuery(
+                          { [`houjin_${key}`]: value === "on" ? "1" : null },
+                          "replace",
+                        );
+                      }}
+                      options={[
+                        { key: "off", label: "すべて" },
+                        { key: "on", label },
+                      ]}
+                    />
                   ))}
+                  <InfoTip className="jc-infotip-left" iconFirst label="条件の見方">
+                    <p>月額は案件のうちいちばん大きい額、継続の回数はいちばん長く続いた事業所の回数です。空欄の条件は使いません。</p>
+                  </InfoTip>
                 </div>
               </details>
-              <div className="hj-controls">
-                <button
-                  className="jc-button"
-                  onClick={() => {
-                    updateJobCopyQuery(
-                      { ...presetQuery({}), houjin_search: null },
-                      "replace",
-                    );
-                  }}
-                >
-                  条件を戻す
-                </button>
-              </div>
-              <p role="status">
+              <p role="status" className="hj-count-line">
                 条件に合う {rows.length}社 ／ 全{ready.index.length}社
+                {hasConditions && (
+                  <button
+                    type="button"
+                    className="jc-button"
+                    onClick={() => {
+                      updateJobCopyQuery(
+                        { ...presetQuery({}), houjin_search: null },
+                        "replace",
+                      );
+                    }}
+                  >
+                    条件を戻す
+                  </button>
+                )}
               </p>
               {customerFilters.map(([key, field, label]) =>
                 query.get(`houjin_${key}`) &&
                 ready.index.some((r) => r[field] === null) ? (
                   <p key={key}>
-                    {label}が未取得：
+                    {label}が不明：
                     {ready.index.filter((r) => r[field] === null).length}社
                   </p>
                 ) : null,
               )}
-              <details>
-                <summary>法人の一覧</summary>
+              <details
+                className="hj-customer-list"
+                open={listOpen}
+                onToggle={(e) => {
+                  setListOpen(e.currentTarget.open);
+                }}
+              >
+                <summary>顧客の一覧（{rows.length}社）</summary>
                 <div className="hj-scroll">
-                  <table aria-label="法人の一覧">
+                  <table aria-label="顧客の一覧">
                     <thead>
                       <tr>
                         {[
-                          "法人",
-                          "取引",
-                          "拠点",
+                          "顧客",
+                          "案件（追加契約を含む）",
+                          "事業所",
                           "従業員数",
                           "月額（最大）",
-                          "LTV",
-                          "継続（最大）",
+                          "これまでの売上",
+                          "最長の継続回数",
                           "応募",
                           "面接",
                           "承諾",
                           "稼働中",
                           "最終満了",
-                        ].map((t) => (
-                          <th key={t}>{t}</th>
+                        ].map((t, i) => (
+                          <th key={t} className={i >= 1 && i <= 10 ? "hj-num" : undefined}>{t}</th>
                         ))}
                       </tr>
                     </thead>
                     <tbody>
                       {rows.map((r) => (
-                        <tr key={r.houjin}>
+                        <tr
+                          key={r.houjin}
+                          className={r.houjin === ready.selected_houjin && matchesSelection ? "hj-current" : undefined}
+                          aria-current={r.houjin === ready.selected_houjin && matchesSelection ? "true" : undefined}
+                        >
                           <th>
                             <button
-                              className="jh-link"
+                              type="button"
+                              className="jc-go"
                               onClick={() => {
-                                choose(r.houjin);
+                                choose(r.houjin, true);
                               }}
                             >
                               {r.name}
                             </button>
                           </th>
-                          <td>{r.deals ?? "—"}</td>
-                          <td>{r.sites ?? "—"}</td>
-                          <td>{r.kigyouzentaininzuu ?? "—"}</td>
-                          <td>{yen(r.monthly_amount_max)}</td>
-                          <td>{yen(r.ltv)}</td>
-                          <td>{r.max_renewal_no ?? "—"}</td>
-                          <td>{r.oubo_total ?? "—"}</td>
-                          <td>{r.mensetu_total ?? "—"}</td>
-                          <td>{r.syoudaku_total ?? "—"}</td>
-                          <td>{r.active ?? "—"}</td>
-                          <td>{r.last_expiration || "—"}</td>
+                          <td className="hj-num">{r.deals ?? "—"}</td>
+                          <td className="hj-num">{r.sites ?? "—"}</td>
+                          <td className="hj-num">{r.kigyouzentaininzuu?.toLocaleString("ja-JP") ?? "—"}</td>
+                          <td className="hj-num">{yen(r.monthly_amount_max)}</td>
+                          <td className="hj-num">{yen(r.ltv)}</td>
+                          <td className="hj-num">{r.max_renewal_no ?? "—"}</td>
+                          <td className="hj-num">{r.oubo_total?.toLocaleString("ja-JP") ?? "—"}</td>
+                          <td className="hj-num">{r.mensetu_total?.toLocaleString("ja-JP") ?? "—"}</td>
+                          <td className="hj-num">{r.syoudaku_total?.toLocaleString("ja-JP") ?? "—"}</td>
+                          <td className="hj-num">{r.active ?? "—"}</td>
+                          <td className="hj-nowrap">{formatDateJst(r.last_expiration, "—")}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -468,59 +525,92 @@ export function HoujinView() {
                 </div>
               </details>
             </section>
-            {!rows.length && <p role="status">条件に合う法人がありません</p>}
+            {!rows.length && <p role="status">条件に合う顧客がありません</p>}
+            {showingAuto && data?.customer && (
+              <p className="hj-auto-note">
+                {ready.selected_houjin === ready.default_houjin
+                  ? "案件がいちばん多い顧客を表示しています。"
+                  : `一覧の並び（${sortLabel}）の先頭の顧客を表示しています。`}
+                ほかの顧客は上の「顧客を選ぶ」か、一覧の社名を押してください。
+              </p>
+            )}
             {data?.customer && (
               <>
-                <section aria-label="法人の数字">
-                  <h2>{data.customer.name}</h2>
+                <section aria-label="顧客の数字" id="hj-customer" className="hj-card">
+                  <div className="hj-card-head">
+                    <h2>{data.customer.name}</h2>
+                    <a className="jc-go" href={kpiHref}><span aria-hidden="true">→ </span>コンサルKPIの画面で他の顧客と比べる</a>
+                  </div>
                   <div className="hj-kpis">
-                    {[
-                      ["取引", `${String(deals.length)}件`],
+                    {(
                       [
-                        "稼働中",
-                        `${String(deals.filter((d) => d.is_active).length)}件`,
-                      ],
-                      ["拠点", `${String(data.customer.sites ?? "—")}拠点`],
-                      ["LTV", yen(sumKnown(deals, (d) => d.amount))],
-                      [
-                        "継続回数（最大）",
-                        String(data.customer.max_renewal_no ?? "—"),
-                      ],
-                      [
-                        "最終満了",
-                        deals.reduce(
-                          (m, d) => (d.expiration > m ? d.expiration : m),
-                          "",
-                        ) || "—",
-                      ],
-                    ].map(([label, value]) => (
+                        [
+                          "案件（追加契約を除く）",
+                          `${String(deals.length)}件`,
+                          pickedIndex?.deals != null && pickedIndex.deals !== deals.length
+                            ? `追加契約を含むと${String(pickedIndex.deals)}件`
+                            : null,
+                        ],
+                        [
+                          "稼働中（追加契約を除く）",
+                          `${String(activeDeals.length)}件`,
+                          pickedIndex?.active != null && pickedIndex.active !== activeDeals.length
+                            ? `追加契約を含むと${String(pickedIndex.active)}件`
+                            : null,
+                        ],
+                        ["事業所", `${String(data.customer.sites ?? "—")}事業所`, null],
+                        [
+                          "これまでの売上（追加契約を除く）",
+                          yen(sumKnown(deals, (d) => d.amount)),
+                          data.customer.ltv !== sumKnown(deals, (d) => d.amount)
+                            ? `追加契約を含むと${yen(data.customer.ltv)}`
+                            : null,
+                        ],
+                        [
+                          "いちばん長く続いた事業所の継続回数",
+                          data.customer.max_renewal_no == null
+                            ? "—"
+                            : `${String(data.customer.max_renewal_no)}回`,
+                          null,
+                        ],
+                        [
+                          "最終満了",
+                          formatDateJst(
+                            deals.reduce(
+                              (m, d) => (d.expiration > m ? d.expiration : m),
+                              "",
+                            ),
+                            "—",
+                          ),
+                          data.customer.last_expiration !==
+                          deals
+                            .map((d) => d.expiration)
+                            .sort()
+                            .at(-1)
+                            ? `追加契約を含むと${formatDateJst(data.customer.last_expiration, "不明")}`
+                            : null,
+                        ],
+                      ] as const
+                    ).map(([label, value, sub]) => (
                       <div key={label}>
                         <span>{label}</span>
                         <strong>{value}</strong>
+                        {sub && <small>{sub}</small>}
                       </div>
                     ))}
                   </div>
-                  <p className="jh-note">LTVは追加契約を除く契約金額の合計。</p>
-                  {data.customer.last_expiration !==
-                    deals
-                      .map((d) => d.expiration)
-                      .sort()
-                      .at(-1) && (
-                    <p className="jh-note">
-                      追加契約を含む最終満了は{" "}
-                      {data.customer.last_expiration || "未取得"}。
-                    </p>
-                  )}
-                  {data.customer.ltv !== sumKnown(deals, (d) => d.amount) && (
-                    <p className="jh-note">
-                      一覧のLTVは追加契約を含む {yen(data.customer.ltv)}。
-                    </p>
-                  )}
+                  <div className="hj-kpi-note">
+                    <InfoTip className="jc-infotip-left" iconFirst label="数え方">
+                      <p>案件・これまでの売上・最終満了は、追加契約を除いた契約で数えています。上の一覧と顧客を選ぶ欄の案件の数は、追加契約を含みます。</p>
+                      <p>継続回数は、事業所ごとに契約が続いた回数のうち、いちばん長いものです。</p>
+                    </InfoTip>
+                  </div>
                 </section>
-                <section id="hj-site">
+                <section id="hj-site" className="hj-card">
                   <h2>事業所</h2>
+                  <div className="hj-site-pick">
                   <label>
-                    拠点を選ぶ
+                    事業所を選ぶ
                     <select
                       value={site?.key ?? ""}
                       onChange={(e) => {
@@ -535,18 +625,33 @@ export function HoujinView() {
                     </select>
                   </label>
                   <p>
-                    法人の{deals.length}件のうち、この拠点の{siteDeals.length}件
-                    {!query.get("houjin_site") && "（最新の契約がある拠点）"}
+                    顧客の{deals.length}件のうち、この事業所の{siteDeals.length}件
+                    {!query.get("houjin_site") && "（最新の契約がある事業所）"}
                   </p>
+                  </div>
                   <h3>契約の系列</h3>
                   {dealTable(siteDeals)}
                   <Figure
                     title="契約の連なり"
                     id="hj-contracts"
                     onDealClick={open}
-                    note="案件ごとの開始日と満了日。"
+                    note="案件ごとの開始日と満了日。線にマウスを置くと案件名と期間が出ます。"
+                    height={Math.max(160, siteDeals.length * 22 + 56)}
                     option={{
                       ...chartOption([], []),
+                      // 凡例は縦の軸の案件名と同じなので出さない。案件名は軸と tooltip で読む。
+                      legend: { show: false },
+                      grid: { left: 12, right: 28, top: 12, bottom: 28, containLabel: true },
+                      tooltip: {
+                        trigger: "item",
+                        confine: true,
+                        formatter: (p: { dataIndex: number; seriesIndex: number }) => {
+                          const d = siteDeals[p.seriesIndex];
+                          return d
+                            ? `${d.name.replace(/[&<>"']/g, (c) => `&#${String(c.charCodeAt(0))};`)}<br/>${formatDateJst(d.start, "—")}〜${formatDateJst(d.expiration, "—")}`
+                            : "";
+                        },
+                      },
                       xAxis: {
                         type: "time",
                         axisLabel: {
@@ -560,6 +665,7 @@ export function HoujinView() {
                       yAxis: {
                         type: "category",
                         data: siteDeals.map((d) => d.name),
+                        axisLabel: { interval: 0, fontSize: 11 },
                       },
                       series: siteDeals.map((d, i) => ({
                         name: d.name,
@@ -573,30 +679,27 @@ export function HoujinView() {
                     }}
                   />
                 </section>
-                <p>
-                  <a className="jh-link" href={kpiHref}>他の法人と比べる（コンサルKPI）</a>
-                </p>
-                <Fold summary={`分析の図と拠点の比較（図${String(figureCount)}点）`} id="hj-analysis">
+                <Fold summary={`分析の図と事業所の比較（図${String(figureCount)}点）`} id="hj-analysis">
                 <section>
-                  <h2>拠点の比較</h2>
+                  <h2>事業所の比較</h2>
                   <p className="jh-note">
                     金額と採用は値がある契約の合計。括弧内は採用の値がある契約数。
                   </p>
                   <div className="hj-scroll">
-                    <table aria-label="拠点の比較">
+                    <table aria-label="事業所の比較">
                       <thead>
                         <tr>
                           {[
-                            "拠点",
+                            "事業所",
                             "契約",
                             "稼働中",
-                            "継続（最大）",
+                            "最長の継続回数",
                             "金額の合計",
                             "採用の合計",
                             "最初の開始",
                             "最後の満了",
-                          ].map((t) => (
-                            <th key={t}>{t}</th>
+                          ].map((t, i) => (
+                            <th key={t} className={i >= 1 && i <= 5 ? "hj-num" : undefined}>{t}</th>
                           ))}
                         </tr>
                       </thead>
@@ -605,7 +708,7 @@ export function HoujinView() {
                           <tr key={s.key}>
                             <th>
                               <button
-                                className="jh-link"
+                                className="jc-go"
                                 onClick={() => {
                                   updateJobCopyQuery({ houjin_site: s.key });
                                 }}
@@ -613,32 +716,38 @@ export function HoujinView() {
                                 {s.name}
                               </button>
                             </th>
-                            <td>{s.rows.length}</td>
-                            <td>{s.rows.filter((d) => d.is_active).length}</td>
-                            <td>
+                            <td className="hj-num">{s.rows.length}</td>
+                            <td className="hj-num">{s.rows.filter((d) => d.is_active).length}</td>
+                            <td className="hj-num">
                               {Math.max(
                                 0,
                                 ...s.rows.map((d) => d.renewal_no ?? 0),
                               )}
                             </td>
-                            <td>{yen(sumKnown(s.rows, (d) => d.amount))}</td>
-                            <td>
+                            <td className="hj-num">{yen(sumKnown(s.rows, (d) => d.amount))}</td>
+                            <td className="hj-num">
                               {sumKnown(s.rows, (d) => d.syoudaku) ?? "—"}（
                               {s.rows.filter((d) => d.syoudaku !== null).length}
                               件）
                             </td>
-                            <td>
-                              {s.rows
-                                .map((d) => d.start)
-                                .filter(Boolean)
-                                .sort()[0] ?? "—"}
+                            <td className="hj-nowrap">
+                              {formatDateJst(
+                                s.rows
+                                  .map((d) => d.start)
+                                  .filter(Boolean)
+                                  .sort()[0],
+                                "—",
+                              )}
                             </td>
-                            <td>
-                              {s.rows
-                                .map((d) => d.expiration)
-                                .filter(Boolean)
-                                .sort()
-                                .at(-1) ?? "—"}
+                            <td className="hj-nowrap">
+                              {formatDateJst(
+                                s.rows
+                                  .map((d) => d.expiration)
+                                  .filter(Boolean)
+                                  .sort()
+                                  .at(-1),
+                                "—",
+                              )}
                             </td>
                           </tr>
                         ))}
@@ -677,14 +786,14 @@ export function HoujinView() {
                                 <td>
                                   {data.contacts
                                     .find((c) => c.deal_id === d.deal_id)
-                                    ?.dates.join("、") ?? "記録なし"}
+                                    ?.dates.map((date) => formatDateJst(date, date)).join("、") ?? "記録なし"}
                                 </td>
                                 <td>
                                   {data.handover
                                     .filter((h) => h.deal_id === d.deal_id)
                                     .map(
                                       (h) =>
-                                        `${h.date} ${h.from} → ${h.to}（${h.reflected || "反映状況未取得"}）`,
+                                        `${formatDateJst(h.date, h.date)} ${h.from} → ${h.to}（${h.reflected || "反映状況不明"}）`,
                                     )
                                     .join("、") || "記録なし"}
                                 </td>
@@ -724,10 +833,10 @@ export function HoujinView() {
                               .filter((m) => siteIds.has(m.deal_id))
                               .map((m, i) => (
                                 <tr key={i}>
-                                  <td>{m.date}</td>
+                                  <td>{formatDateJst(m.date, m.date)}</td>
                                   <th>
                                     <button
-                                      className="jh-link"
+                                      className="jc-go"
                                       onClick={() => {
                                         open(m.deal_id);
                                       }}
@@ -756,7 +865,7 @@ export function HoujinView() {
                   <CpaCharts data={data} deals={siteDeals} prefix="hj-site" />
                 </section>
                 <section>
-                  <h2>拠点をまたいだ図</h2>
+                  <h2>事業所をまたいだ図</h2>
                   <h3>図に入れる案件</h3>
                   <div className="hj-controls">
                     <button
@@ -838,34 +947,51 @@ export function HoujinView() {
                   </p>
                   <p>
                     表示対象 {data.focus.n_display}社中 {data.focus.n_focus}社
-                    ／ 全{data.focus.n_houjin}法人中 {data.focus.n_focus_all}社
+                    ／ 全{data.focus.n_houjin}顧客中 {data.focus.n_focus_all}社
                   </p>
                   <p>
                     月額30万円以上 {data.focus.monthly_over_300k}社 ／
-                    従業員1,000人以上 {data.focus.enterprise}社 ／ 拠点3つ以上{" "}
+                    従業員1,000人以上 {data.focus.enterprise}社 ／ 事業所3つ以上{" "}
                     {data.focus.multi_site}社
                   </p>
                   <p className="jh-note">
                     条件は重複。表示対象には追加契約のみの
                     {data.focus.n_display_option_only}
-                    社を含み、全法人の集計は追加契約のみの
+                    社を含み、全顧客の集計は追加契約のみの
                     {data.focus.n_houjin_option_only}社を除く。
                   </p>
                 </section>
                 </Fold>
-                <section>
-                  <h2>取引と求人</h2>
-                  {dealTable(deals, "取引と求人の取引")}
+                <section className="hj-card">
+                  <h2>案件と求人</h2>
+                  {endedCount > 0 && activeDeals.length > 0 && (
+                    <div className="hj-ended-toggle">
+                      <ChoiceSwitch
+                        label="表に出す案件"
+                        value={showEnded ? "all" : "active"}
+                        onChange={(value) => {
+                          setShowEnded(value === "all");
+                        }}
+                        options={[
+                          { key: "active", label: "稼働中だけ", count: activeDeals.length },
+                          { key: "all", label: `終了した案件も出す（${String(endedCount)}件）` },
+                        ]}
+                      />
+                    </div>
+                  )}
+                  {showEnded || !endedCount || !activeDeals.length
+                    ? dealTable(deals, "案件と求人の案件")
+                    : dealTable(activeDeals, "案件と求人の案件")}
+
                   {ready.companies.map((company) => (
-                    <div key={company.id}>
+                    <div key={company.id} className="hj-company">
                       {/^\d+$/.test(data.meta.hubspot_portal_id ?? "") && (
-                        <a
-                          href={`https://app.hubspot.com/contacts/${data.meta.hubspot_portal_id ?? ""}/record/0-2/${company.id}`}
-                          target="_blank"
-                          rel="noreferrer"
-                        >
-                          HubSpotで会社を開く
-                        </a>
+                        <p className="hj-company-out">
+                          <OutLink
+                            href={`https://app.hubspot.com/contacts/${data.meta.hubspot_portal_id ?? ""}/record/0-2/${company.id}`}
+                            name="HubSpotで会社を開く"
+                          />
+                        </p>
                       )}
                       <CompanyView
                         embedded
@@ -899,16 +1025,16 @@ export function HoujinView() {
                   )}
                 </section>
                 <p className="jh-note">
-                  集計日 {data.meta.today} ／ 取得元{" "}
-                  {data.meta.source_as_of ?? "未取得"} ／ 取引 {deals.length}
+                  集計日 {formatDateJst(data.meta.today, data.meta.today)} ／ 取得元{" "}
+                  {formatDateJst(data.meta.source_as_of, data.meta.source_as_of ?? "不明")} ／ 案件 {deals.length}
                   件・稼働中 {deals.filter((d) => d.is_active).length}件
                 </p>
               </>
             )}
-            {rows.length > 0 && !data && <p role="status">法人を読み込んでいます…</p>}
+            {rows.length > 0 && !data && <p role="status">顧客を読み込んでいます…</p>}
             <p className="jh-note">
-              会社との結び付き：{ready.linkage.total}法人中{" "}
-              {ready.linkage.unmatched}法人が未確認
+              会社との結び付き：{ready.linkage.total}顧客中{" "}
+              {ready.linkage.unmatched}顧客が未確認
             </p>
             {selected && (
               <RiskDetail

@@ -22,7 +22,11 @@ import { useZoomPhone } from './useZoomPhone';
 import type { FixedLink } from './centerLinks';
 import { toE164Jp } from './smartEmbed';
 import { ApplicantEditor } from './ApplicantEditor';
+import { ApplicantCallHistory } from './ApplicantCallHistory';
+import { ApplicantMap, applicantMapUrl } from './ApplicantMap';
 import { ApplicantReminderBand } from './ApplicantReminders';
+import { ApplicantCallback } from './ApplicantCallback';
+import { ApplicantFormLink } from './ApplicantFormLink';
 import { presenceText, useApplicantPresence, viewersOf } from './ApplicantPresence';
 import './crm.css';
 import './queue.css';
@@ -49,6 +53,13 @@ function Fields({ section, collapse = true }: { section: ApplicantSection; colla
   return <dl className="crm-property-list">{section.fields.map((f, i) => <div key={`${f.label}-${String(i)}`} className={f.label.startsWith('以前の') ? 'applicant-legacy' : undefined}><dt>{f.label}</dt><dd>
     {safeHttpUrl(f.value) ? <PropLink url={f.value} /> : collapse && f.value.length > 200 ? <details><summary>内容を表示</summary><p>{f.value}</p></details> : f.value}
   </dd></div>)}</dl>;
+}
+/** 番号の一部として探す入力か (区切りを除いた数字が 4〜9 桁。サーバの applicant_phone::parse と同じ) */
+function isPhonePart(q: string): boolean {
+  const t = q.trim();
+  if (!/^[0-9０-９\s\-‐‑–—−－ー()（）.]+$/.test(t)) return false;
+  const n = t.replace(/[^0-9０-９]/g, '').length;
+  return n >= 4 && n <= 9;
 }
 export function ApplicantSheet({ detail }: { detail: ApplicantDetail | null }) {
   const url = detail?.sheet_url;
@@ -192,6 +203,7 @@ export function ApplicantsScreen({ fixture = new URLSearchParams(window.location
   const fixed: FixedLink[] = [
     { id: 'applicant-posting', label: '求人票', url: postingUrl, missing: 'この応募には求人票の URL がありません。' },
     { id: 'applicant-sheet', label: '報告シート', url: detail?.sheet_url ?? null, missing: 'この応募には報告シートの URL がありません' },
+    { id: 'applicant-map', label: '地図', url: applicantMapUrl(detail), missing: 'この応募には求人・応募者の住所がありません。' },
     { id: 'applicant-script', label: 'スクリプト', url: SHARED_LINKS.script, missing: 'スクリプトの URL がまだ設定されていません。' },
     { id: 'applicant-customer-sheet', label: '顧客シート', url: SHARED_LINKS.customerSheet, missing: '顧客シートの URL がまだ設定されていません。' },
   ];
@@ -243,11 +255,16 @@ export function ApplicantsScreen({ fixture = new URLSearchParams(window.location
           <p className="applicant-job"><button type="button" disabled={!detail} onClick={() => { showRelated('deals'); }}>{headline?.deal.length ? headline.deal : '取引を確認'}</button> · <button type="button" disabled={!detail} onClick={() => { showRelated('listings'); }}>{headline?.job.length ? headline.job : '求人票を確認'}</button></p>
           <div className="wd-line wd-line-2"><PhoneRow label="応募者" raw={detail?.phone ?? headline?.phone ?? ''} zoom={dialZoom} compact blocked={!!detail?.stop_reason || busy || !detail} blockReason={!detail ? (detailError ? '詳細を確認できません' : '読み込み中…') : detail.stop_reason ?? (busy ? '通話中です' : null)} /></div>
           <p className="applicant-meta">{headline?.stage} · {headline?.media} · 応募日 {date(headline?.date ?? '')}</p>
+          {detail && <div className="applicant-actions">
+            <ApplicantCallback key={detail.row.id} row={detail.row} enabled={detail.callback_notify} fixture={fixture} />
+            <ApplicantFormLink key={`form-${detail.row.id}`} url={detail.form_link} />
+          </div>}
           {presenceHere && <p className="applicant-presence" role="status">{presenceHere}</p>}
           {detail?.stop_reason && <p role="alert">架電禁止・ブロック: {detail.stop_reason}</p>}{dialNotice && <p role="status">{dialNotice}</p>}
         </div></article>
         {detailError && <p role="alert">{detailError}<button onClick={() => { setRefresh(v => v + 1); }}>再試行</button></p>}
         {!detail && !detailError && <p role="status">詳細を読み込み中…</p>}
+        {detail?.phone && <ApplicantCallHistory key={`calls-${detail.row.id}`} applicantId={detail.row.id} fixture={fixture} />}
         {detail && <ApplicantRules key={detail.row.id} section={detail.sections[1]} />}
       </>}
     </main>,
@@ -264,14 +281,14 @@ export function ApplicantsScreen({ fixture = new URLSearchParams(window.location
     links: <aside className="cq-linkpanel applicants-right" aria-label="求人票・シート・スクリプト">
       <div className="cq-linkpanel-head"><CenterTabBar tabs={tabs} /></div>
       <div className="cq-cpanels">{tabs.fixed.map(item => <CenterPanel key={item.def.id} id={item.def.id} active={tabs.active === item.def.id}>
-        {SHARED_TABS.has(item.def.id) ? (item.tab === null ? <div className="dock-scroll"><p>{item.def.missing}</p></div> : item.opened && <LinkView key={item.tab.url} tab={item.tab} />) : !selectedId ? <p className="dock-placeholder">応募を選択してください。</p> : !detail ? <p role="status">詳細を読み込み中…</p> : item.def.id === 'applicant-sheet' ? (item.opened && <ApplicantSheet detail={detail} />) : item.tab === null ? <div className="dock-scroll"><p>{item.def.missing}</p>{detail.jobcopy_url && safeHttpUrl(detail.jobcopy_url) && <a href={detail.jobcopy_url} target="_blank" rel="noopener noreferrer">案件管理で見る</a>}</div> : item.opened && <>{item.def.id === 'applicant-posting' && jobPages.length >= 2 && <div className="applicant-pages" role="group" aria-label="求人票のページ">{jobPages.map(page => <button key={page.url} type="button" aria-pressed={page.url === postingUrl} onClick={() => { setPagePick({ applicant: detail.row.id, url: page.url }); }}>{page.label}</button>)}</div>}<LinkView key={item.tab.url} tab={item.tab} actions={detail.jobcopy_url && safeHttpUrl(detail.jobcopy_url) ? <a href={detail.jobcopy_url} target="_blank" rel="noopener noreferrer">案件管理で見る</a> : null} /></>}
+        {SHARED_TABS.has(item.def.id) ? (item.tab === null ? <div className="dock-scroll"><p>{item.def.missing}</p></div> : item.opened && <LinkView key={item.tab.url} tab={item.tab} />) : !selectedId ? <p className="dock-placeholder">応募を選択してください。</p> : !detail ? <p role="status">詳細を読み込み中…</p> : item.def.id === 'applicant-sheet' ? (item.opened && <ApplicantSheet detail={detail} />) : item.def.id === 'applicant-map' ? (item.opened && <ApplicantMap key={detail.row.id} detail={detail} />) : item.tab === null ? <div className="dock-scroll"><p>{item.def.missing}</p>{detail.jobcopy_url && safeHttpUrl(detail.jobcopy_url) && <a href={detail.jobcopy_url} target="_blank" rel="noopener noreferrer">案件管理で見る</a>}</div> : item.opened && <>{item.def.id === 'applicant-posting' && jobPages.length >= 2 && <div className="applicant-pages" role="group" aria-label="求人票のページ">{jobPages.map(page => <button key={page.url} type="button" aria-pressed={page.url === postingUrl} onClick={() => { setPagePick({ applicant: detail.row.id, url: page.url }); }}>{page.label}</button>)}</div>}<LinkView key={item.tab.url} tab={item.tab} actions={detail.jobcopy_url && safeHttpUrl(detail.jobcopy_url) ? <a href={detail.jobcopy_url} target="_blank" rel="noopener noreferrer">案件管理で見る</a> : null} /></>}
       </CenterPanel>)}</div>
     </aside>,
   };
   return <div className="crm-app cq-app applicants-app">
     <header className="applicants-head"><a href="/">HR_HR</a><strong>CRM</strong><CrmModeSwitch applicants /><FailedWritesBadge fixture={fixture} /><span>{fixture ? '架空サンプル' : 'HubSpot の応募'}</span>{!fixture && <button onClick={() => { setDrawerOpen(v => !v); }}>Zoom</button>}<button onClick={() => { setCursor(null); setDetail(null); setRefresh(v => v + 1); }}>最新にする</button></header>
     <div className="cq-filter-summary applicants-filter-summary"><span>{scope ? 'すべての応募' : '一次対応が必要な未完了'} · ステージ: {stages.length ? `${String(stages.length)}件選択` : 'すべて'} · 応募媒体: {media || 'すべて'}</span><button type="button" aria-expanded={filtersOpen} onClick={() => { setFiltersOpen(v => !v); }}>条件を変更</button></div>
-    <form className="applicants-search" role="search" onSubmit={e => { e.preventDefault(); applySearch(search); }}><label>検索対象<select value={target} onChange={e => { dispatch({ type: 'activate', panel: 'queue' }); setTarget(e.target.value); setCursor(null); setQueue(null); setLoading(true); }}><option value="applicant">応募者</option><option value="deal">取引</option><option value="listing">求人</option></select></label><label>応募を検索<input type="search" value={search} onChange={e => { setSearch(e.target.value); }} placeholder={target === 'deal' ? '取引名' : target === 'listing' ? '求人名' : '応募者名'} /></label></form>
+    <form className="applicants-search" role="search" onSubmit={e => { e.preventDefault(); applySearch(search); }}><label>検索対象<select value={target} onChange={e => { dispatch({ type: 'activate', panel: 'queue' }); setTarget(e.target.value); setCursor(null); setQueue(null); setLoading(true); }}><option value="applicant">応募者</option><option value="deal">取引</option><option value="listing">求人</option></select></label><label>応募を検索<input type="search" value={search} onChange={e => { setSearch(e.target.value); }} placeholder={target === 'deal' ? '取引名' : target === 'listing' ? '求人名' : '応募者名・電話番号（一部でも可）'} /></label>{target === 'applicant' && isPhonePart(query) && <span className="applicants-search-note">番号の一部は直近60日の応募から探します。それより前の応募は番号を全部入れてください。</span>}{target === 'applicant' && queue?.phone_more && <span className="applicants-search-note">一致する番号が多いため、一部の応募だけを出しています。数字を足すと絞り込めます。</span>}</form>
     {filtersOpen && <div className="applicants-toolbar">
       <label className={`cq-field cq-target-label${scope ? ' is-set' : ''}`}>範囲<select aria-label="範囲" value={scope ? 'all' : 'open'} onChange={e => { setScope(e.target.value === 'all'); filter([], media); }}><option value="open">一次対応が必要な未完了</option><option value="all">すべての応募</option></select></label>
       {queue && firstPipeline && <StageFilter all pipeline={{ ...firstPipeline, fallbackName: '', unknownStages: [], stages: firstPipeline.stages.map(s => ({ ...s, rule: 'all' })) }}

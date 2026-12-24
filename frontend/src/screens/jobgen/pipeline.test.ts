@@ -24,6 +24,7 @@ type Responder = <P extends JobgenPath>(
 
 const FIXTURE_BY_PATH: Record<JobgenPath, unknown> = {
   '/api/jobgen/normalize': R.normalize,
+  '/api/jobgen/mtg_digest': { status: 'ok', digest_text: '【初回MTGで話したこと】', quoted: 0, dropped: 0, shortened: false },
   '/api/jobgen/extract': R.extract,
   '/api/jobgen/analyze': R.analyze,
   '/api/jobgen/personas': R.personas,

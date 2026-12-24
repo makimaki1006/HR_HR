@@ -26,19 +26,19 @@ describe('one application denominator across panels', () => {
   it('shows the same 34 unmatched applications on 本文・画像 and 応募者構成, with the plain no-linked sentence', async () => {
     vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(response(snapshot()))));
     const { container } = render(<JobCopyScreen />);
-    // 主領域は週ごとの応募。ほかの分析から本文・画像を開いてから確かめる
-    await screen.findByRole('region', { name: 'ほかの分析' });
-    openOtherAnalysis('本文・画像');
+    // 主領域は週ごとの応募。くわしい分析から本文・画像を開いてから確かめる
+    await screen.findByRole('button', { name: /^くわしい分析を開く/ });
+    const drawer = openOtherAnalysis('本文と画像');
     const summary = await screen.findByRole('region', { name: '本文ごとの応募状況' });
     expect(within(summary).getByRole('status').textContent).toBe('この本文に結びつく応募はまだありません（求人全体では34件）');
     expect(summary.querySelector('.jc-counts')?.textContent).toContain('どの本文への応募か不明（求人全体）34件');
-    fireEvent.click(screen.getByRole('tab', { name: '応募者構成' }));
+    fireEvent.click(within(drawer).getByRole('tab', { name: '応募者' }));
     const overall = await screen.findByRole('region', { name: '求人全体の実応募者構成' });
     expect(overall.textContent).toContain('応募34件 · 応募日も作成日も不明0件 · どの本文への応募か不明34件');
     expect(screen.getByText(/どの本文への応募か不明: 34件/u)).toBeDefined();
     expect(screen.getAllByText('この本文に結びつく応募はまだありません（求人全体では34件）。割合は算出できません。')).toHaveLength(4);
     const municipality = within(overall).getByRole('region', { name: '求人全体の市区町村' });
-    expect([...municipality.querySelectorAll('.ac-chart-row')].map(row => row.textContent)).toEqual(['東京都新宿区31件 (91.2%)', 'その他3件 (8.8%)']);
+    expect([...municipality.querySelectorAll('.ac-chart-row')].map(row => row.textContent)).toEqual(['東京都新宿区31件 (91.2%)', '東京都港区1件 (2.9%)', '大分県大分市2件 (5.9%)']);
     expect(screen.getByRole('region', { name: '取り込んだ内容の内訳' }).textContent).toContain('34');
     // 元の住所は画面のどこにも出ない（閉じた逆検索の選択肢も含む）
     expect(container.innerHTML).not.toMatch(/西新宿|○○ビル|芝公園|府内町/u);
@@ -60,7 +60,7 @@ describe('application count model', () => {
     expect(jobApplicationTotal(live)).toBe(34);
     expect(unmatchedApplicationCount({ ...live, overallApplications: undefined } as unknown as JobCopyRecord)).toBeNull();
     expect(noLinkedApplicationsMessage(34)).toBe('この本文に結びつく応募はまだありません（求人全体では34件）');
-    expect(noLinkedApplicationsMessage(null)).toBe('この本文に結びつく応募はまだありません（求人全体の件数は未取得）');
+    expect(noLinkedApplicationsMessage(null)).toBe('この本文に結びつく応募はまだありません（求人全体の件数は不明）');
     expect(noLinkedApplicationsMessage(34)).not.toMatch(/効果|確実に|必ず|100%/u);
   });
 });

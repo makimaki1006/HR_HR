@@ -33,8 +33,11 @@ pub(super) const DEAL_PROPERTIES: &[&str] = &[
     "actionnaiyou",
     "contract_expiration_date",
     "contract_start_date",
+    // 契約の回数（売上回数）と再契約の印（契約種別）。`todo_signals::{is_first_contract, contract_count, is_recontract}`
+    "number_of_sales",
     "contract_type",
-    "notes_last_contacted",
+    // 応募者管理シート（応募の報告 `applicant_report`）
+    "customer_sheet_url",
 ];
 /// HubSpot の closed / probability は業務上の終了と異なるため参照しない。
 pub(super) const ENDED_STAGES: [&str; 6] = [
@@ -270,14 +273,37 @@ async fn view_inner(service: &JobReadService, include_facts: bool) -> View {
         facts_stale,
     }
 }
+/// 画面が開かれない時間（夜など）も、やること・案件一覧の集計を作り直しておく。
+/// 集計は画面の要求のときだけ作り直していたため、朝いちばんに開いた人に何時間も前の集計が出ていた。
+/// 30 分おきに取引を読み直し、読み終わってから求人・応募の集計（60 分の期限）を確かめる。
+pub(super) fn start_keep_fresh(service: &std::sync::Arc<JobReadService>) {
+    let service = service.clone();
+    tokio::spawn(async move {
+        // 起動直後の重い処理（索引の作成など）と重ならないよう、少し待ってから始める。
+        tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+        loop {
+            let _ = work_view(&service).await;
+            // 取引の読み直しが終わるまで待つ（読み直し中は求人・応募の集計を始めないため）。
+            for _ in 0..40 {
+                if !service.owner_todo.state.lock().await.refreshing {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            let _ = work_view(&service).await;
+            tokio::time::sleep(Duration::from_secs(30 * 60)).await;
+        }
+    });
+}
 /// 求人・応募は別の単一実行枠で更新する。取引の5分更新を待たせない。
 fn refresh_facts_on_request(service: &JobReadService, state: &mut CacheState) {
     if state.refreshing
         || state.facts_refreshing
-        || state
-            .facts_snapshot
-            .as_ref()
-            .is_some_and(|(at, _)| at.elapsed() < FACTS_TTL)
+        || state.facts_snapshot.as_ref().is_some_and(|(at, facts)| {
+            // 比べる線の要約 (curves) が無い古い形の集計は、期限内でもすぐ作り直す。
+            at.elapsed() < FACTS_TTL
+                && (facts.is_empty() || facts.values().any(|f| f.curves.is_some()))
+        })
         || state.facts_failed_at.is_some_and(|at| at.elapsed() < RETRY)
     {
         return;
@@ -288,7 +314,7 @@ fn refresh_facts_on_request(service: &JobReadService, state: &mut CacheState) {
     let deals = snapshot
         .deals
         .iter()
-        .filter(|(_, deal)| super::todo_signals::eligible(deal))
+        .filter(|(_, deal)| super::todo_signals::eligible(deal, today(Utc::now())))
         .map(|(id, deal)| (id.clone(), deal.clone()))
         .collect();
     state.facts_refreshing = true;
@@ -341,7 +367,7 @@ fn parse_owners(data: &Value, archived: bool) -> Result<Vec<Owner>, ReadError> {
         })
         .collect()
 }
-async fn owners(service: &JobReadService) -> Result<Vec<Owner>, ReadError> {
+pub(super) async fn owners(service: &JobReadService) -> Result<Vec<Owner>, ReadError> {
     let mut cache = service.owner_todo.owners.lock().await;
     if let Some((at, owners)) = cache.as_ref() {
         if at.elapsed() < OWNER_TTL {
@@ -393,6 +419,8 @@ fn next(data: &Value) -> Result<Option<String>, ReadError> {
     Ok(Some(after))
 }
 async fn fetch(service: &JobReadService) -> Result<Snapshot, ReadError> {
+    // メモリ計測: 納品管理の取引の全件読み (5 分の更新) 1 回
+    let _task = crate::mem_watch::task("job_copy.owner_todo");
     let started = Instant::now();
     let owners = owners(service).await?;
     let mut deals = BTreeMap::new();
@@ -411,7 +439,7 @@ async fn fetch(service: &JobReadService) -> Result<Snapshot, ReadError> {
             .map_err(client_error)?;
         calls += 1;
         let page: Page =
-            serde_json::from_value(data.clone()).map_err(|_| fail("hubspot_invalid_response"))?;
+            serde::Deserialize::deserialize(&data).map_err(|_| fail("hubspot_invalid_response"))?;
         for record in page.results {
             if !listings::is_delivery(record.value("pipeline")) || deals.contains_key(&record.id) {
                 return Err(fail("hubspot_invalid_response"));
@@ -569,8 +597,8 @@ impl Snapshot {
             if !self.matches(id, field, owner.as_deref())
                 || !listings::is_delivery(deal.record.value("pipeline"))
                 || ENDED_STAGES.contains(&deal.record.value("dealstage").unwrap_or(""))
-                // 紹介料の取引はコンサルの契約ではないので、やること・期限・兆候に出さない
-                || crate::handlers::cs_dashboard::is_referral_deal(
+                // 紹介料の取引・オプション契約（求人追加・一次対応など）は接触もMTGも付かないので、やること・期限・兆候に出さない
+                || crate::handlers::cs_dashboard::is_excluded_deal(
                     deal.record.value("dealname").unwrap_or(""),
                     deal.record.value("dealstage").unwrap_or(""),
                 )
@@ -585,7 +613,7 @@ impl Snapshot {
                     .owners
                     .iter()
                     .find(|o| Some(o.id.as_str()) == a.consultant.as_deref());
-                json!({"id":id,"name":deal.record.value("dealname"),"company_id":company.map(|c| &c.0),"company":company.and_then(|c| c.1.as_ref()),"stage":deal.record.value("dealstage").and_then(|s| self.stages.get(s)),"content":content,"due":due.to_string(),"reasons":reasons,"actionyotei":a.actionyotei,"actionnaiyou":a.actionnaiyou,"consultant":consultant.map(|o| format!("{}{}",o.name,if o.archived {"（退職）"} else {""}))})
+                json!({"id":id,"name":deal.record.value("dealname"),"first_contract":super::todo_signals::is_first_contract(&deal.record),"contract_count":super::todo_signals::contract_count(&deal.record),"recontract":super::todo_signals::is_recontract(&deal.record),"company_id":company.map(|c| &c.0),"company":company.and_then(|c| c.1.as_ref()),"stage":deal.record.value("dealstage").and_then(|s| self.stages.get(s)),"content":content,"due":due.to_string(),"reasons":reasons,"actionyotei":a.actionyotei,"actionnaiyou":a.actionnaiyou,"consultant":consultant.map(|o| format!("{}{}",o.name,if o.archived {"（退職）"} else {""}))})
             };
             if !reasons.is_empty() {
                 let mut signal = row(today, None);
@@ -599,7 +627,19 @@ impl Snapshot {
                     json!(a.actionnaiyou.as_deref().and_then(|v| self.labels.get(v)));
                 signals.push(signal);
             }
-            if let Some(due) = a.actionyotei.as_deref().and_then(date) {
+            // 満了から 8 週を過ぎた案件の予定は、やること（期限切れ・今日・7日以内など）に入れない。
+            // ステージが直っていない終わった案件が、何百日も前の予定で期限切れを埋めていたため。
+            let long_expired = a
+                .contract_expiration_date
+                .as_deref()
+                .and_then(date)
+                .is_some_and(|end| (today - end).num_days() >= 56);
+            if let Some(due) = a
+                .actionyotei
+                .as_deref()
+                .and_then(date)
+                .filter(|_| !long_expired)
+            {
                 let key = bucket(today, due);
                 actions.get_mut(key).unwrap().push(row(
                     due,

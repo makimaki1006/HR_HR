@@ -32,8 +32,8 @@ test.describe('CRM 架電画面: 項目の書き換え (架空サンプル)', ()
     // 読み取りだけの項目 (※編集不可) には「編集」が付かない
     await expect(panel.getByRole('button', { name: /URL_求人検索.*を編集/ })).toHaveCount(0);
 
-    await panel.getByRole('button', { name: '募集職種（リストデータ）を編集' }).click();
-    const input = panel.getByRole('textbox', { name: '募集職種（リストデータ）' });
+    await panel.getByRole('button', { name: '事業所名（支店名・営業所名・工場名等）を編集' }).click();
+    const input = panel.getByRole('textbox', { name: '事業所名（支店名・営業所名・工場名等）' });
     await input.fill('事務スタッフ(架空)');
     await panel.getByRole('button', { name: '保存', exact: true }).click();
     await expect(panel.getByText('✓ 保存済み')).toBeVisible();
@@ -45,8 +45,8 @@ test.describe('CRM 架電画面: 項目の書き換え (架空サンプル)', ()
     await openFirst(page);
     await page.getByRole('tab', { name: 'プロパティ' }).click();
     const panel = page.getByTestId('property-panel');
-    await panel.locator('dt', { hasText: '募集職種（リストデータ）' }).dblclick();
-    await expect(panel.getByRole('textbox', { name: '募集職種（リストデータ）' })).toBeVisible();
+    await panel.locator('dt', { hasText: '事業所名（支店名・営業所名・工場名等）' }).dblclick();
+    await expect(panel.getByRole('textbox', { name: '事業所名（支店名・営業所名・工場名等）' })).toBeVisible();
     await panel.getByRole('button', { name: 'やめる' }).click();
     // 編集できない項目 (※編集不可) の項目名をダブルクリックしても始まらない
     await panel.locator('dt', { hasText: 'URL_求人検索' }).dblclick();
@@ -70,11 +70,16 @@ test.describe('CRM 架電画面: 項目の書き換え (架空サンプル)', ()
     await expect(page.getByRole('article', { name: '架電先の詳細' }).getByText('✓ 保存済み')).toBeVisible();
     await expect(select.locator('option:checked')).toHaveText('アポ日確定');
   });
-  test('必須項目が多いステージ: 見出しで区切り、必須の残り数を出す。アポ獲得者は本人が最初から入り、担当者は名前で選べる', async ({ page }) => {
+  test('必須項目が多いステージ: HubSpot と同じく設定の順に 1 列で並べ (見出しなし)、必須の残り数を出す。アポ獲得者は本人が最初から入り、担当者は名前で選べる', async ({ page }) => {
     await openFirst(page);
     await page.getByRole('combobox', { name: 'ステージを変更' }).selectOption({ label: 'アポ日確定(多項目・確認用)' });
     const dlg = page.getByTestId('stage-modal');
-    await expect(dlg.getByRole('heading', { level: 4 })).toHaveText(['アポ情報(架空)', 'ヒアリング内容(架空)', '契約・連絡先(架空)']);
+    // 見出しで分けず、ステージの設定の順 (先頭はアポ先の会社名、最後は引き継ぎメモ) に 21 項目を並べる
+    await expect(dlg.getByRole('heading', { level: 4 })).toHaveCount(0);
+    const fields = dlg.locator('[data-field]');
+    await expect(fields).toHaveCount(21);
+    await expect(fields.first()).toHaveAttribute('data-field', 'fx_appo_company');
+    await expect(fields.last()).toHaveAttribute('data-field', 'fx_contract_memo');
     // 必須 21 項目のうち、アポ獲得者は本人 (架空の「架空 一郎」) が入っているので残り 20
     await expect(dlg.getByTestId('stage-remaining')).toContainText('必須 あと 20 項目');
     const owner = dlg.getByRole('combobox', { name: 'アポ獲得者' });
@@ -95,7 +100,7 @@ test.describe('CRM 架電画面: 項目の書き換え (架空サンプル)', ()
     await openFirst(page);
     await page.getByRole('tab', { name: 'プロパティ' }).click();
     const panel = page.getByTestId('property-panel');
-    await panel.getByRole('button', { name: 'アポ取得日を編集' }).click();
+    await panel.getByRole('button', { name: '架電日を編集', exact: true }).click();
     const edit = panel.locator('.wr-edit').first();
     // 入力は YYYY/MM/DD の文字入力 (ブラウザ標準の日付ポップアップではない)
     const input = edit.getByRole('textbox');
@@ -134,7 +139,7 @@ test.describe('CRM 架電画面: 項目の書き換え (架空サンプル)', ()
       await page.setViewportSize(vp);
       await page.getByRole('tab', { name: 'プロパティ' }).click();
       const panel = page.getByTestId('property-panel');
-      await panel.getByRole('button', { name: 'アポ取得日を編集' }).click();
+      await panel.getByRole('button', { name: '架電日を編集', exact: true }).click();
       await panel.locator('.wr-edit').first().getByRole('textbox').fill('2026/05/10');
       await panel.locator('.wr-edit').first().getByRole('button', { name: 'カレンダーを開く' }).click();
       await expectPopoverSane(page);

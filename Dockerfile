@@ -92,8 +92,22 @@ COPY scripts/pdf/render.cjs scripts/pdf/render.cjs
 #
 # ランタイムに載せるのは rust_dashboard 1 本だけ。--bin を付けないと
 # src/bin/ の 10 本 (probe_* / gen_vrt_fixtures 等) も一緒にビルド・リンクされる。
+#
+# -j 4: アプリ本体のコンパイルの並列数を絞り、Render のビルド機の上限 (8GB) に収める。
+# 2026-11-11 に #442・#441 のデプロイが 2 回続けて「Ran out of memory (used over 8GB)」で失敗した。
+# 手元 (15 コア) の実測で、最大メモリは 並列数指定なし 8.97GB / -j 4 6.66GB / -j 2 6.14GB、
+# 時間は 1分24秒 / 2分24秒 / 3分45秒。#440 の版も 8.94GB で、境目で成功・失敗が揺れていた。
+#
+# 2026-12-24: #695 を入れた c22c122f が同じ「used over 8Gi」で失敗した。1 つ前の 05805c8e も
+# 手元の Linux (Docker、cgroup の anon) で最大 7.76GB あり、境目にいた (c22c122f は 7.88GB)。
+# 最大はアプリの lib クレートの rustc 1 本の中で出る。lib の解析 (型の検査・MIR・metadata) で
+# 約 7.0GB まで増え、そこに LLVM の並列の分が重なる。並列数ごとの lib の最大は
+# -j 4 7.88GB / -j 2 7.25GB / -j 1 6.95GB。bin のリンク (thin LTO) は -j 4 でも約 3GB。
+# そこで lib だけを -j 1 で先に作り、bin は -j 4 で作る。2 つ目の cargo は 1 つ目の lib をそのまま使う。
+# 最適化の設定は変えていない。できる実行ファイルは 1 回で作ったときと同じ (sha256 が一致)。
 RUN touch src/main.rs src/lib.rs \
-    && cargo build --release --locked --bin rust_dashboard
+    && cargo build --release --locked -j 1 --lib \
+    && cargo build --release --locked -j 4 --bin rust_dashboard
 
 # ===== ランタイムステージ =====
 FROM debian:bookworm-slim
@@ -165,5 +179,10 @@ ENV GITHUB_TOKEN=""
 EXPOSE 9216
 
 ENV RUST_LOG=info
+
+# 解放したメモリが glibc のスレッドごとのキャッシュ (tcache) と arena に残って OS に返らないのを減らす。
+# 手元の Linux Docker の比較 (2026-11-05) で、重い読みの後の RSS が 1.95GB→0.16GB、軽い読み 250→65MB、速さはほぼ同じ。
+# 戻すときは Render の環境変数で GLIBC_TUNABLES を空にする (実行時は Render の値が優先される)。2026-11-20 ユーザー了承。
+ENV GLIBC_TUNABLES=glibc.malloc.tcache_count=0
 
 CMD ["./rust_dashboard"]

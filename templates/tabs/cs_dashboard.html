@@ -107,6 +107,8 @@
   .fresh.warn{ border-left-color:var(--ki); }
   .fresh.bad{ border-left-color:var(--hi); }
   .fresh.bad b{ color:var(--hi); }
+  .fresh .ledger-stop{ display:block; margin-top:4px; }
+  .fresh .ledger-stop b{ color:var(--hi); }
   /* 絞り込みの結果。何件中の何件を見ているか */
   .count-line{ font-size:12.5px; padding:6px 10px; margin:0 0 var(--space-2);
     background:var(--panel); border:1px solid var(--rule);
@@ -1090,6 +1092,7 @@ body.dd-page .lede.dd-open + *{ margin-top:0; }
   body.dd-page .tl .what{ padding:12px 0 0; }
   body.dd-page .tl .rec-head{ flex-wrap:wrap; }
 }
+.first-gate{white-space:nowrap;font-size:13px}.first-achieved{color:#647381}.first-unknown{color:#9ca3af}.first-overdue{color:#b42318;font-weight:700}[data-first-deal]{cursor:pointer}
 </style>
 </head>
 <body>
@@ -3123,7 +3126,7 @@ function cpaLine(st, w, h) {
   const pts = st.pts;
   return svgLine({
     w: w || 700, h: h || 240, labelPts: pts.length <= 10,
-    x: pts.map(p => (p.no === 0 ? "初回" : "継続" + p.no)),
+    x: pts.map(p => "継続" + p.no + "回"),
     xSub: pts.map(p => (p.d || "").slice(0, 7)),
     series: [{ color: C.hi, pts: pts.map(p =>
       ({ v: p.v, censored: p.cen, note: "採用" + num(p.syo) + "名" })) }],
@@ -4135,7 +4138,7 @@ function foot(meta, counts) {
 const READ_BASE = "HubSpot に記録された分だけの数です。0 件と「まだ取れていない」は別です。";
 const READ_CORR = "成果との関係は相関であって、原因とは限りません。";
 const READ_LINE = {
-  team: READ_BASE, today: READ_BASE, board: READ_BASE, byowner: READ_BASE, stagestay: READ_BASE, overdue: READ_BASE, detail: READ_BASE,
+  team: READ_BASE, first: READ_BASE, today: READ_BASE, board: READ_BASE, byowner: READ_BASE, stagestay: READ_BASE, overdue: READ_BASE, detail: READ_BASE,
   customer: READ_BASE + READ_CORR, focus: READ_BASE + READ_CORR, renewalpipe: READ_BASE, phone: READ_BASE,
   results: READ_BASE + READ_CORR, trust: READ_BASE,
 };
@@ -4397,7 +4400,8 @@ function resultsActTables(D) {
 /** id: 成果と継続の中の節として描くとき、見出しに付ける id（目次の行き先）。付けたときは末尾の基準日の枠を出さない */
 function renderRenewal(D, id) {
   const mr = D.monthly_retention, br = D.by_renewal;
-  const label = (r) => (r.renewal_no === 0 ? "初回" : "継続" + r.renewal_no);
+  /* 継続回数の軸。「初回」と書かない（初回契約は売上回数が1回のもので、継続0回とは別。2026-11-10） */
+  const label = (r) => "継続" + r.renewal_no + "回";
   // 解約率の母数は決着済み（継続＋解約＋充足）。n<30 の足切りも母数で見る（全件の n ではない）
   const big = br.filter((r) => r.denom >= MIN_N);
   let h = sec("節", "継続回数と成果", id);
@@ -4405,7 +4409,7 @@ function renderRenewal(D, id) {
   /* 2026-09-29 組み替え（09 の 7「答えを先に」）: 継続回数ごとの解約率を先頭に（前は月次の継続率・満了月の表の下、
      1440px で y=1,103）。月次の継続率はその次 */
   h += sec("図", "継続回数ごとの解約率");
-  h += fig("分子は「解約 ＋ 充足」", "初回を乗り切れれば、あとは残ります",
+  h += fig("分子は「解約 ＋ 充足」", "最初の契約期間（継続0回）を乗り切れれば、あとは残ります",
     svgBarH({ w: 660, fmt: F.pp, rh: 26,
       rows: big.map((r) => ({
         label: label(r), v: r.cancel_rate, v0: r.cancel_rate_excl_fill, v0Label: "採れて終わった分（充足）を除くと",
@@ -5809,11 +5813,12 @@ function launchSection(L) {
     legend += '<i class="full" data-keep="1"><b>取引数が ' + MIN_N + " 件未満の " + num(dropped.length) + " 点を図から外しています</b>（" + list +
       "）。少ない件数の平均は、たまたまでも大きく振れるためです。</i>";
   }
-  legend += '<i class="full">初回契約（継続回数が 0）だけを、契約を始めた月ごとに分けています。横軸は開始の月を 1 ヶ月目とした暦の月、' +
+  legend += '<i class="full">初回契約（HubSpot の売上回数が1回）だけを、契約を始めた月ごとに分けています。横軸は開始の月を 1 ヶ月目とした暦の月、' +
     "縦軸は取引の応募数（累計）の月ごとの増え方の、取引あたりの平均です。終わっていない月は線を伸ばしていません（0 にはしていません）。</i>" +
     /* 外れた件数の文と、読み違えないための 1 行は畳まない（data-keep。fig() の figRules） */
     '<i class="full" data-keep="1">満了月より後の月と、応募数の記録が無い取引 ' + num(L.n_no_series || 0) + " 件は数えていません" +
-    (L.n_decrease ? "（累計が減った " + num(L.n_decrease) + " 取引の月も除いています）" : "") + "。</i>" +
+    (L.n_decrease ? "（累計が減った " + num(L.n_decrease) + " 取引の月も除いています）" : "") + "。" +
+    (L.n_sales_unread ? "売上回数を読めなかった " + num(L.n_sales_unread) + " 取引も数えていません。" : "") + "</i>" +
     '<i class="full" data-keep="1">HubSpot に記録された応募数だけの数字です。<b>開始の時期と応募の増え方の関係は相関であって、原因とは限りません。</b></i>';
   h += fig("開始月ごとの、契約してからの応募", "対象 " + num(L.n_first) + " 件（直近 " + L.cohorts.length + " か月に始まった初回契約）", body, legend);
   return h;
@@ -5891,6 +5896,7 @@ function renderRampup(D, id) {
   /* 🔴 2026-09-29 藤巻さんの判断: 初回契約で MTG をしないことは実務上ない。「記録がまだ無い」は「していない」に読める。
      ただし前の表の名前は、画面に出ていたとおり（「MTG の記録がまだ無い初回契約」）に残す。書き換えると覚えている人が
      照合できず、履歴として事実でなくなる（2026-09-30 検証）。いまの読み方は文の末尾に添える */
+  if (nm && nm.sales_unread > 0) h += '<p class="muted small">売上回数を読めなかった ' + num(nm.sales_unread) + ' 件は、初回契約に数えていません。</p>';
   return h + '<p class="muted small">前の表「MTG の記録がまだ無い初回契約」（当時の名前のまま）' + num(nm.n) +
     " 件（録画だけで数えた件数）は、" +
     "注意に定義を揃えて " + '<a class="golink" href="' + esc(hashFor("board", { view: "no_mtg" })) + '">案件一覧のよく使う絞り込み</a>' +
@@ -6106,6 +6112,12 @@ function renderDq(D) {
    「満了90日前でMTGが30日以上途絶」が図では緋なのに枡では山吹だった（2026-09-28 段2 A で気づいた。fixture 1440px の実機）。
    分類の言葉（word）は title に添える（色だけで伝えない） */
 const tagColor = (f) => flagGroup(f).color === C.hi ? "hi" : flagGroup(f).color === C.ki ? "ki" : "murasaki";
+/* 初回契約の関門が期限超過の案件に、その理由を1行添える。名札は増やさない（2026-10-27 決定）ので、
+   名札の欄の下に小さく出す。「今日」に名札0本で入った初回契約も、なぜ出ているか読める（2026-11-10 レビュー） */
+function firstReason(r) {
+  const reason = r && r.first_contract && r.first_contract.reason;
+  return reason ? '<div class="muted">' + esc(reason) + "</div>" : "";
+}
 function tags(fs) {
   return tagsShort(fs);
 }
@@ -6265,7 +6277,7 @@ const BOARD_COLS = [
      🔴 折り返す列（w:"l"、td.wl は最大 22em）にする。2026-09-28 検証（fixture 1440px）: 2 列目に移した名札を
      折り返さないままにしたら列の幅が 799px になり、枠（1,149px）に最初から見える列が 8 列 → 3 列
      （案件・名札・担当）に減っていた。満了まで・定期NPS・最後の接触・最後のMTG が横スクロールの外 */
-  { k: "n_flags",    t: "注意",        n: 0, w: "l", fmt: (r) => tags(r.flags) },
+  { k: "n_flags",    t: "注意",        n: 0, w: "l", fmt: (r) => tags(r.flags) + firstReason(r) },
   { k: "consultant", t: "担当",        n: 0, fmt: (r) => esc(r.consultant) || DASH },
   /* 段階（2026-10-26）。サーバの phase_label（0 契約前〜4 2回目以降）。満了後は段階を付けず、不明は開始日か満了日が空 */
   { k: "phase",      t: "段階",        n: 0, fmt: phaseCell, sv: phaseSort },
@@ -6319,7 +6331,7 @@ const TODAY_COLS = ["name", "n_flags", "nps", "consultant", "phase", "days_left"
   .map((k) => {
     const c = BOARD_COLS.find((x) => x.k === k);
     if (k === "name") return Object.assign({}, c, { w: "l" });
-    if (k === "n_flags") return Object.assign({}, c, { w: "f", fmt: (r) => tagsShort(r.flags) });
+    if (k === "n_flags") return Object.assign({}, c, { w: "f", fmt: (r) => tagsShort(r.flags) + firstReason(r) });
     return c;
   });
 
@@ -6777,6 +6789,9 @@ function boardViewNote(D, who, pending) {
   const judged = k === "mtg_risk" ? (D.rows || []).filter((r) => r.mtg_risk).length : null;
   let h = '<p class="muted small">' + esc(v.rule) + '。稼働中' + (who ? '（全担当）' : '') + ' ' + num(D.rows.length) + ' 件のうち ' + num(v.n) + ' 件です。</p>';
   if (judged != null) h += '<p class="muted small">リスク判定のある案件は ' + num(judged) + ' 件。</p>';
+  /* 初回契約は売上回数で決める。読めなかった取引は初回に数えないので、0 件と「まだ読めていない」を分けて書く（2026-11-10 レビュー A） */
+  const unread = ((D.meta || {}).sales_unread) || 0;
+  if (k === "no_mtg" && unread > 0) h += '<p class="muted small">売上回数を読めなかった ' + num(unread) + ' 件は、初回契約に数えていません。</p>';
   if (o) h += foldNote("info", "前の定義との差", "以前の" + esc(o.where) + " " + num(o.n) + " 件のうち " + num(o.dropped) + " 件は外れました。新しく入った案件 " + num(o.added || 0) + " 件。", "", "");
   if (o && o.dropped && who) {
     const mine = (o.dropped_rows || []).filter((r) => r.consultant === who);
@@ -6901,7 +6916,8 @@ let todayStartedOpen = false;
 function todayFilterRule(meta) {
   /* サーバの文が無い・空のときは句点から始めない（前は「。全件は …」と出た。サーバは必ず載せるが、応答の形に頼らない） */
   const rule = esc((meta && meta.filter_rule) || "");
-  return (rule ? rule + "。" : "") + "全件は " + goLink("deal", "board") + " で見られます。";
+  /* サーバの文は句点で終わる。重ねて「。。」にしない */
+  return (rule ? rule + (/[。．]$/.test(rule) ? "" : "。") : "") + "全件は " + goLink("deal", "board") + " で見られます。";
 }
 
 /* 選んだ担当で応答を絞った写し。サーバは名札2本以上の全候補（candidates、fixture 243 件）と、その上位 keep 件
@@ -6952,7 +6968,7 @@ function todayOwnerBar(D0) {
           : fromUrl ? "（リンクの担当で開いています。この端末が覚えている担当は変えていません。欄で選び直すと、この端末が覚えます）"
           : "（この端末では覚えられません。開き直すと全員に戻ります）")
       : "全社の上位 " + num(D.meta.n_shown) + " 件" +
-        ((D.extra_low_satisfaction || []).length ? "と、満足度4以下の " + num(D.extra_low_satisfaction.length) + " 件" : "") +
+        ((D.extra_low_satisfaction || []).length ? "と、満足度4以下・初回契約の期限超過の " + num(D.extra_low_satisfaction.length) + " 件" : "") +
         "。担当を選ぶと、その人の候補を全件出します") +
     "</span></div>";
 }
@@ -6985,6 +7001,57 @@ function todayJump(id) {
   if (f && f.focus) f.focus({ preventScroll: true });
 }
 
+/* 初回契約はサーバが判定・整列した行をそのまま表示する。担当の絞り込みは案件一覧と同じ状態を使う。 */
+const FIRST_GATE_HEADERS = ['初回MTG（7日以内）', '求人掲載（14日以内）', '応募1件（30日以内）', '面接1件（段階3まで）', '満足度の回答（段階3まで）'];
+function firstGateStatus(g) {
+  if (g && g.achieved === true) return { text: '達成', tone: 'achieved' };
+  if (g && g.check) return { text: '確かめてください（開始前のMTGあり）', tone: 'unknown' };
+  if (g && g.not_started) return { text: '開始前', tone: 'unknown' };
+  /* 間に合う最後の日（段階3の関門は境目の前日）。古い応答で無ければ期限日を使う */
+  const day = g && (g.last_day || g.deadline);
+  if (!g || g.achieved !== false || !day || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return { text: '判定できない', tone: 'unknown' };
+  const date = Number(day.slice(5, 7)) + '/' + Number(day.slice(8, 10));
+  return g.overdue ? { text: '期限超過（' + date + '）', tone: 'overdue' } : { text: '期限前（' + date + 'まで）', tone: 'pending' };
+}
+let firstContractData = null;
+function renderFirstContract(D) {
+  firstContractData = D;
+  const owner = boardFilter.consultant;
+  let h = '<div class="ctlbar"><label class="act">担当 <select id="first-consultant"><option value="">すべて</option>' +
+    (D.consultants || []).map((c) => '<option value="' + esc(c) + '"' + (c === owner ? ' selected' : '') + '>' + esc(c) + '</option>').join('') + '</select></label></div>';
+  h += '<p class="muted small">期限は暫定です。</p>';
+  h += '<p class="muted">期限超過が多い順、同じなら開始日が古い順です。</p>';
+  h += '<p class="muted">対象は稼働中で売上回数が1回の契約です。</p>';
+  if (D.sales_unavailable) h += '<p role="status">売上回数を読めませんでした。少し待って読み直してください</p>';
+  if (!D.sales_unavailable && D.sales_failed_count > 0) h += '<p class="muted">売上回数を読めず対象から外した稼働中の契約 ' + num(D.sales_failed_count) + ' 件</p>';
+  if (D.sales_empty_count > 0) h += '<p class="muted">売上回数が空の稼働中の契約 ' + num(D.sales_empty_count) + ' 件</p>';
+  if (D.goals_available === false) h += '<p>目標は社内の Google ログインで見られます</p>';
+  const table = (source, title) => {
+    const rows = (source || []).filter((r) => !owner || r.consultant === owner);
+    let t = '<h2>' + title + '（' + num(rows.length) + ' 件）</h2><div class="scroll"><table><caption>' + title + '</caption><thead><tr><th>案件</th><th>担当</th><th>開始〜満了</th>' + FIRST_GATE_HEADERS.map((label) => '<th>' + label + '</th>').join('') + '<th>初回MTGの目標</th></tr></thead><tbody>';
+    t += rows.map((r) => {
+      const gs = r.goals || { failed: true };
+      const goals = D.goals_available === false ? '—' : gs.failed ? '読めませんでした' : (gs.draft ? '案 · ' : '') + 'マインド：' + esc(gs.ideal) + '<br>コミット：' + esc(gs.minimum);
+      const gates = FIRST_GATE_HEADERS.map((label, index) => {
+        const status = firstGateStatus(r.first_contract.gates[index]);
+        /* クラス名は組み立てずに書く（css_classes_exist が配っている CSS と照らすため）。期限前は色を付けない */
+        const cls = { achieved: 'first-gate first-achieved', overdue: 'first-gate first-overdue', unknown: 'first-gate first-unknown' }[status.tone] || 'first-gate';
+        return '<td class="' + cls + '">' + status.text + '</td>';
+      }).join('');
+      return '<tr data-first-deal="' + esc(r.deal_id) + '"><td>' + dealLink(r.deal_id, r.name) + '</td><td>' + esc(r.consultant || '担当未設定') + '</td><td>' + esc(r.start || '開始日不明') + '〜' + esc(r.expiry || '満了日不明') + '</td>' + gates + '<td>' + goals + '</td></tr>';
+    }).join('');
+    return t + '</tbody></table></div>' + (rows.length ? '' : '<p>該当する契約は0件です。</p>');
+  };
+  return h + table(D.rows, '初回契約') + table(D.not_started, '開始前の初回契約');
+}
+function wireFirstContract() {
+  const select = document.getElementById('first-consultant');
+  if (select) select.onchange = () => { boardFilter.consultant = select.value; redrawMain(firstContractData); };
+  document.querySelectorAll('[data-first-deal]').forEach((row) => {
+    row.onclick = (e) => { if (!e.target.closest('a, button, .first-gate')) location.hash = hashFor('detail', { id: row.dataset.firstDeal }); };
+  });
+}
+
 function renderToday(D0) {
   const D = todayScope(D0);
   const c = todayConsultant;
@@ -7012,9 +7079,9 @@ function renderToday(D0) {
   const crit = !c ? bandN("critical") : CB ? (CB[c] || 0) : D.rows.filter((r) => r.mtg_band === "critical").length;
   h += '<div class="kpis">' +
     kpi("今日出す先", num(D.rows.length + extra.length) + '<span class="u">件</span>',
-        c ? "注意が2つ以上、または満足度（顧客に聞いた点数）が低い候補のうち、この担当のもの。全社は " + num(D.meta.n_hit) + " 件から " + num(D.meta.n_shown) + " 件"
-          : "注意が2つ以上 " + num(D.meta.n_flags2) + " 件と、満足度が低いだけの " + num(D.meta.n_low_only) + " 件から" +
-            (extra.length ? "（満足度が低い " + num(extra.length) + " 件を表の後ろに続けています）" : ""),
+        c ? "注意が2つ以上、満足度4以下、初回契約の期限超過の候補のうち、この担当のもの。全社は " + num(D.meta.n_hit) + " 件から " + num(D.meta.n_shown) + " 件"
+          : "注意が2つ以上 " + num(D.meta.n_flags2) + " 件と、満足度が低いだけの " + num(D.meta.n_low_only) + " 件と、初回契約の期限超過 " + num(D.meta.n_first_overdue || 0) + " 件から（重複を含みます）" +
+            (extra.length ? "（満足度4以下・初回契約の期限超過 " + num(extra.length) + " 件を表の後ろに続けています）" : ""),
         "", { jump: "td-today-h", text: "表へ" }) +
     kpi("MTGが60日以上空いている", num(crit) + '<span class="u">件</span>',
         c ? (CB ? "この担当の稼働中の案件で。" : "この担当の候補（注意2つ以上、または満足度が低い）の中で。") + "全社では " + num(bandN("critical")) + " 件"
@@ -7038,7 +7105,7 @@ function renderToday(D0) {
      決まりごと（絞った条件・並び・採用単価の比べ方）は取り決めなので、見出しの直下の 1 行に畳む（開けば全文）。
      母数（n_hit 件から n_shown 件）は畳まず、その 1 行目に書く */
   /* 見出しは今のメニュー名（今日）に合わせる。前は「今日動く先」で、左のメニューに無い名前だった（2026-09-29） */
-  h += sec("表", "今日の案件（" + num(D.rows.length) + " 件" + (extra.length ? " ＋ 満足度4以下 " + num(extra.length) + " 件" : "") + "）", "td-today-h");
+  h += sec("表", "今日の案件（" + num(D.rows.length) + " 件" + (extra.length ? " ＋ 満足度4以下・初回契約の期限超過 " + num(extra.length) + " 件" : "") + "）", "td-today-h");
   /* 決まりごとの畳み。母数（n_hit 件から n_shown 件）は枠の案内（scroll-cap の「N 行を出しています（全 T 件のうち）」）が
      言うので、summary では繰り返さない。🔴 2026-09-28 検証（fixture 1440×900）: summary と scroll-cap が同じ
      「243 件から 24 件」を 40px の間に 2 回言い、表の見出し行が 772 で 1 画面目に完全な行が 0 行だった。
@@ -8049,7 +8116,8 @@ function detailCrumbs(d) {
   const st = link && d.site_key
     ? '<a href="' + esc(hashFor("customer", { houjin: d.houjin, site: d.site_key })) + '">' + siteText + "</a>"
     : '<span class="muted">' + siteText + "</span>";
-  const nth = d.renewal_no == null ? "" : d.renewal_no === 0 ? "（初回）" : "（" + num(d.renewal_no) + "回目の継続）";
+  /* 初回契約は売上回数が1回のもの（first_sales）。継続回数とは別の軸なので、継続0回を「初回」と書かない */
+  const nth = d.first_sales === true ? "（初回契約）" : d.renewal_no == null ? "" : d.renewal_no === 0 ? "（継続0回）" : "（" + num(d.renewal_no) + "回目の継続）";
   const sep = '<span class="sep" aria-hidden="true">＞</span>';
   return '<nav class="crumbs" aria-label="この案件の位置">' + hj + sep + st + sep +
     '<span aria-current="page">この案件' + nth + "</span></nav>";
@@ -8118,7 +8186,7 @@ function detailNext(D) {
   return h;
 }
 
-/* 初回MTGの目標（2026-10-23）。保存先は HubSpot の取引の 3 項目（理想・前進ライン・データ）。
+/* 初回MTGの目標（2026-10-23）。保存先は HubSpot の取引の 3 項目（マインド目標・コミット目標・データ）。
    ここでは表示だけで、入力・訂正は案件管理の案件の画面で行う（明細の操作は案件管理に一本化）。 */
 const GOAL_PROPS = { ideal: "shokai_mtg_mokuhyou_risou", minimum: "shokai_mtg_mokuhyou_zenshin", data: "shokai_mtg_mokuhyou_data" };
 function goalsBlock(v) {
@@ -8131,10 +8199,12 @@ function goalsBlock(v) {
   const empty = !lines(v[GOAL_PROPS.ideal]).length && !lines(v[GOAL_PROPS.minimum]).length && !unclassified;
   let h = "";
   if (data && data.status === "draft") h += '<div class="muted">MTGから読み取った案です（まだ担当者が確かめていません）。</div>';
-  if (empty) return h + '<span class="muted">まだ入力されていません。</span>';
-  h += list("理想（頑張ればできそうな目標）", v[GOAL_PROPS.ideal]) + list("前進ライン（必ず達成する目標）", v[GOAL_PROPS.minimum]);
+  const notes = data ? [...new Set([...(Array.isArray(data.notes) ? data.notes : []), ...(Array.isArray(data.goals) ? data.goals.flatMap((g) => g && Array.isArray(g.notes) ? g.notes : []) : [])])].filter((n) => typeof n === 'string' && n.trim()) : [];
+  const noteHtml = notes.map((note) => '<div class="muted small">' + esc(note) + '</div>').join('');
+  if (empty) return h + noteHtml + '<span class="muted">まだ入力されていません。</span>';
+  h += list("マインド目標（目指す難易度が高い目標）", v[GOAL_PROPS.ideal]) + list("コミット目標（絶対に達成する目標）", v[GOAL_PROPS.minimum]);
   if (unclassified) h += '<div class="muted">どちらか決められない目標が ' + num(unclassified) + " 件あります。案件管理で選んでください。</div>";
-  return h;
+  return h + noteHtml;
 }
 function loadDetailGoals() {
   const box = document.getElementById("dd-goals");
@@ -8261,6 +8331,46 @@ function renderDefs() {
 function shortWhen(s) {
   return /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(s || "") ? s.slice(5, 16) : (s || "");
 }
+/** 自動の更新の案内（Ver2 の consulting-v2/parts.tsx の autoRefreshText と同じ文言）。
+    見張りが動いていない・データが今日のもの・日時不明なら空 */
+function autoRefreshText(meta, age) {
+  if (!meta || !meta.auto_refresh || age == null || age < 1) return "";
+  const requested = String(meta.last_dispatch_at || "").match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}):\d{2}(?:\.\d+)?\+09:00$/);
+  switch (meta.auto_state) {
+    case "running": return "自動でデータを更新しています";
+    case "done": return "更新は済んでいます。まもなく表示に反映されます";
+    case "failed": return "自動の更新に失敗しました。次の更新を待っています";
+    case "unknown": return "自動の更新の状態を確かめられません";
+    case "tomorrow": return "自動の更新は明日1時以降に頼みます";
+    case "after_one": return "自動の更新は1時以降に頼みます";
+    case "requested":
+      return requested && requested[1] === meta.today ? "自動で更新を頼みました（" + requested[2] + "）" : "自動の更新はこのあと頼みます";
+    case "request_failed": return "自動の更新を頼めていません";
+    case "pending": return "自動の更新はこのあと頼みます";
+    default: return "";
+  }
+}
+/* 日ごとの記録（応募・面接・採用）が止まっているときの知らせ。止まっていなければ空。文言は Ver2 の ledgerStopText と同じ */
+function ledgerStopText(meta) {
+  const l = meta && meta.ledger;
+  if (!l) return "";
+  const unknown = l.unknown ? "応募・面接・採用の日ごとの記録が進んでいるかを確かめられません（" + l.unknown + "）。" : "";
+  // 3 回失敗してやめたときは、確かめられないときも「もう試しません」を出す
+  if (unknown && !l.gave_up) return unknown;
+  if (!l.stalled && !l.gave_up) return "";
+  const last = l.last_run ? "最後に記録できたのは " + l.last_run : "まだ記録できた日がありません";
+  const failure = l.failure ? "前回の失敗: " + l.failure.reason + "（" + l.failure.at + "）。" : "";
+  const head = l.gave_up
+    ? "今日の応募・面接・採用の日ごとの記録は 3 回続けて失敗したため、自動ではもう試しません（" + last + "）。アプリを再起動すると、もう一度試します。"
+    : "応募・面接・採用の日ごとの記録が止まっています（" + last + "）。";
+  const keep = l.today_open ? "今日中に記録できなければ、今日の日付では残りません。" : "止まっていた日の値は、その日の日付では残りません。";
+  return unknown + head + keep + failure;
+}
+function ledgerStopHtml(meta) {
+  const t = ledgerStopText(meta);
+  return t ? '<span class="ledger-stop"><b>' + esc(t) + "</b></span>" : "";
+}
+
 function setFresh(meta) {
   const box = document.getElementById("cs-fresh");
   if (!box) return;
@@ -8274,7 +8384,7 @@ function setFresh(meta) {
   if (!src && !gen) {
     box.className = "fresh bad";
     box.innerHTML = "<b>このデータがいつのものか分かりません。</b>" +
-      (base ? '　<span class="muted">計算の基準日 ' + esc(base) + "</span>" : "");
+      (base ? '　<span class="muted">計算の基準日 ' + esc(base) + "</span>" : "") + ledgerStopHtml(meta);
     return;
   }
 
@@ -8301,9 +8411,13 @@ function setFresh(meta) {
     const stamp = String(when).replace(/^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}):\d{2}$/, "$1");
     h = "<b>" + (word ? word + "の" : "取得日が分からない") + "データです（" + esc(stamp) + "）。</b>";
   }
+  /* 自動の更新の案内。見張りが頼む条件（データが今日 0:00 JST より前＝age が1以上）とそろえる。
+     状態の種類（meta.auto_state）はサーバが実行履歴と時刻から決める。文言は Ver2 の Fresh と同じ表。
+     S-9（1行目は短く）を守るため、案内は「ほかの時刻」の中の先頭に置く */
+  const auto = autoRefreshText(meta, age);
   /* 何日前のデータかと取得日時は常に見せる。時刻の内訳は行の続きに畳む。 */
   h += '<details class="fold inl"><summary>ほかの時刻</summary>' +
-    '<span class="muted">';
+    '<span class="muted">' + esc(auto ? auto + "。" : "");
   /* 1行目を短くしたときだけ、元の全文をここに残す（黙って削らない） */
   if (when) h += (src ? "元データを落としたのは " : "シートを作ったのは ") + esc(when) + "。";
   if (gen && src && gen.slice(0, 10) !== src.slice(0, 10)) {
@@ -8316,11 +8430,14 @@ function setFresh(meta) {
   /* 🔴 予定は meta から。無ければ自動更新のことは何も言わない（推測で 21:30 と書かない。
      「自動で回しています」を HTML に直書きすると、スケジューラを外した日から帯が嘘を言う。S-9「無ければ文言を出さない」）。
      赤の線引き（4日以上前）はこの関数の上の判定と同じ値。すでに赤いときは「止まると赤くなります」ではなく、いま赤い理由を言う */
-  if (sched) h += "自動更新: " + esc(sched) + "（タスクスケジューラ）。";
+  if (sched) h += "自動更新: " + esc(sched) + "。";
   h += (cls === "bad"
     ? "元データが4日以上前なので、この案内を赤くしています（" +
       (sched ? "予定「" + esc(sched) + "」の更新が入っていません" : "更新が止まっている可能性があります") + "）。"
     : "更新が止まると、この案内が赤くなります（元データが4日以上前）。") + "</span></details>";
+  h += ledgerStopHtml(meta);
+  /* 記録が止まっていれば、データの古さによらず帯を赤くする（横幅いっぱいにして知らせを読めるように） */
+  if (ledgerStopText(meta)) box.className = "fresh bad";
   box.innerHTML = h;
 }
 
@@ -8597,6 +8714,7 @@ const MENUS = [
         render: (D) => renderTeam(D) },
       { key: "today",    label: "今日",             path: "/api/consulting/today",
         render: (D) => renderToday(D) },
+      { key: "first", label: "初回契約", path: "/api/consulting/first-contract", render: (D) => renderFirstContract(D) },
       { key: "board",    label: "案件一覧",         path: "/api/consulting/deals",
         render: (D) => renderBoard(D) },
       /* 2026-10-21 メニューから外した（URL は残す）。同じステージに 45 日を超えている案件と満了後も稼働中の案件は、
@@ -8915,6 +9033,7 @@ const URL_STATE = {
          reset: () => { todayConsultant = loadTodayConsultant(); todayFromUrl = false; } },
     sort: sortState(() => todaySort["today-tbl"], (s) => { todaySort["today-tbl"] = s; }, TODAY_COLS, { key: "n_flags", asc: false }),
   },
+  first: { c: boardState("consultant") },
   board: BOARD_URL_STATE,
   byowner: BOARD_URL_STATE,
   /* 顧客: 拠点（site）は選んだときだけ載せる（既定の拠点は載せない。custSiteNow）。法人を選び直すと拠点は既定に戻る（wire の cs-houjin） */
@@ -9566,6 +9685,7 @@ function wire(v) {
   if (v.key === "team") wireTeam();
   if (v.key === "results") wireJumps();
   if (v.key === "today") wireToday();
+  if (v.key === "first") wireFirstContract();
   if (v.key === "stagestay") wireStageStay();
   if (v.key === "board" || v.key === "byowner") wireBoard();
   if (v.key === "customer") wireCustomer();

@@ -1,5 +1,5 @@
 /**
- * 案件の上の帯と右の「数字の前提」に出す数字。
+ * 求人のページの上の帯（数字とデータの最後の日）に出す数字。
  * 4週 = 28日。応募を確認した日（asOf）を最後の日として、直近4週とその前の4週を数える。
  * 増えた・減ったの判定語は付けず、件数と差だけを出す。
  */
@@ -17,10 +17,12 @@ export interface BandNumbers {
   recent: number | null;
   /** その前の4週の応募。 */
   previous: number | null;
+  /** 直近4週の始まりの日（終わりは asOf）。asOf が無いとき null。 */
+  recentStart: string | null;
   /** 課金 ÷ 応募（直近4週）。課金が不明、または応募が0件のとき null。 */
   perApplicationYen: number | null;
-  /** 最新の課金期間の金額を4週あたりにした額。不明なとき null。 */
-  billingPer4WeeksYen: number | null;
+  /** 直近4週（応募と同じ28日）の課金を日割りで足した額。窓に課金の記録が無い・金額が不明なとき null。 */
+  billingRecentYen: number | null;
   /** 応募データのある最後の日。 */
   lastApplicationDate: string | null;
   /** 課金データの最後の日。 */
@@ -31,18 +33,10 @@ export function formatBandYen(value: number | null): string {
   return value === null ? '—' : `¥${Math.round(value).toLocaleString('ja-JP')}`;
 }
 
-/** 最新の課金期間を4週あたりに直す。同じ最終日で金額が違う行が並ぶときは決められないので null。 */
-function latestBilling(entries: readonly BillingEntry[]): { per4Weeks: number | null; lastDate: string | null } {
-  const valid = entries.filter(entry => DATE.test(entry.start) && DATE.test(entry.end) && entry.start <= entry.end);
-  const lastDate = valid.reduce<string | null>((max, entry) => (max === null || entry.end > max ? entry.end : max), null);
-  if (!lastDate) return { per4Weeks: null, lastDate: null };
-  const latest = valid.filter(entry => entry.end === lastDate && entry.amountYen !== null);
-  const amounts = new Set(latest.map(entry => {
-    const days = daysBetween(entry.start, entry.end) + 1;
-    return Math.round((entry.amountYen ?? 0) * WINDOW_DAYS / days);
-  }));
-  const only = amounts.size === 1 ? [...amounts][0] : undefined;
-  return { per4Weeks: only ?? null, lastDate };
+/** 課金データの最後の日。 */
+function lastBillingDay(entries: readonly BillingEntry[]): string | null {
+  return entries.filter(entry => DATE.test(entry.start) && DATE.test(entry.end) && entry.start <= entry.end)
+    .reduce<string | null>((max, entry) => (max === null || entry.end > max ? entry.end : max), null);
 }
 
 /**
@@ -78,16 +72,16 @@ export function bandNumbers(job: JobCopyRecord, billing: readonly BillingEntry[]
   const asOf = applicationsCutoffDate(job);
   const byDate = job.overallApplications?.byDate;
   const dates = Object.keys(byDate ?? {}).filter(date => DATE.test(date)).sort();
-  const { per4Weeks, lastDate } = latestBilling(billing ?? []);
-  const base = { asOf, billingPer4WeeksYen: per4Weeks, lastApplicationDate: dates.at(-1) ?? null, lastBillingDate: lastDate };
-  if (!asOf) return { ...base, recent: null, previous: null, perApplicationYen: null };
+  const base = { asOf, lastApplicationDate: dates.at(-1) ?? null, lastBillingDate: lastBillingDay(billing ?? []) };
+  if (!asOf) return { ...base, recentStart: null, recent: null, previous: null, perApplicationYen: null, billingRecentYen: null };
   const recentStart = addDays(asOf, -(WINDOW_DAYS - 1));
   const previousStart = addDays(recentStart, -WINDOW_DAYS);
   const recent = byDate ? countApplications(byDate, recentStart, addDays(asOf, 1)) : null;
   const previous = byDate ? countApplications(byDate, previousStart, recentStart) : null;
   const windowBilling = billingInWindow(billing ?? [], recentStart, asOf);
   const perApplicationYen = windowBilling !== null && recent ? Math.round(windowBilling / recent) : null;
-  return { ...base, recent, previous, perApplicationYen };
+  // 3 枚のカード（応募・応募1件の費用・課金）は同じ28日で数え、割り算が表示どうしで合うようにする。
+  return { ...base, recentStart, recent, previous, perApplicationYen, billingRecentYen: windowBilling };
 }
 
 /**
@@ -98,4 +92,50 @@ export function noApplicationDatesText(job: Pick<JobCopyRecord, 'overallApplicat
   if (job.applicationDates === 'loading') return '応募を読み込み中です。';
   if (job.applicationDates === 'failed') return '応募を読み込めませんでした。';
   return 'この求人の応募はまだ記録されていません。';
+}
+
+/** 2026-06-10 → 6/10。今年でない日は 2025/6/10 のように年を付ける。 */
+function shortDate(date: string, thisYear: string): string {
+  const monthDay = `${String(Number(date.slice(5, 7)))}/${String(Number(date.slice(8, 10)))}`;
+  return date.slice(0, 4) === thisYear ? monthDay : `${date.slice(0, 4)}/${monthDay}`;
+}
+
+/**
+ * 上の帯に添える掲載の期間。「（6/10〜）」。ended（今の公開状況が掲載終了）のときだけ終了日を付けて「（6/10〜9/1）」、
+ * 掲載終了なのに終了日が分からなければ「（6/10〜、終了日の記録なし）」。掲載中なら end があっても終了日は出さない。
+ * 開始日が分からないときは空文字（何も出さない）。today は JST の今日（年を付けるかの判断だけに使う）。
+ */
+export function listingPeriodText(start: string | null, end: string | null, today: string, ended = false): string {
+  if (!start || !DATE.test(start)) return '';
+  const thisYear = today.slice(0, 4);
+  if (!ended) return `（${shortDate(start, thisYear)}〜）`;
+  return end && DATE.test(end) && end >= start ? `（${shortDate(start, thisYear)}〜${shortDate(end, thisYear)}）` : `（${shortDate(start, thisYear)}〜、終了日の記録なし）`;
+}
+
+export interface MarketMonthOverMonth {
+  /** 市場の求人数がある最後の月（YYYY-MM）。 */
+  month: string;
+  jobs: number;
+  /** その前の月。 */
+  previousMonth: string;
+  previousJobs: number | null;
+  /** 前月比（%）。前月の数字が無い・前月が0件のとき null。 */
+  changePct: number | null;
+}
+
+/** 競合の求人数の最新の月と、その前の月との比較。求人数が1か月も無いとき null。 */
+export function marketMonthOverMonth(rows: readonly { month: string; jobs: number | null }[]): MarketMonthOverMonth | null {
+  const latest = rows.filter((row): row is { month: string; jobs: number } => row.jobs !== null).sort((a, b) => a.month.localeCompare(b.month)).at(-1);
+  if (!latest) return null;
+  const total = Number(latest.month.slice(0, 4)) * 12 + Number(latest.month.slice(5, 7)) - 2;
+  const previousMonth = `${String(Math.floor(total / 12))}-${String(total % 12 + 1).padStart(2, '0')}`;
+  const previousJobs = rows.find(row => row.month === previousMonth)?.jobs ?? null;
+  const changePct = previousJobs !== null && previousJobs > 0 ? (latest.jobs - previousJobs) / previousJobs * 100 : null;
+  return { month: latest.month, jobs: latest.jobs, previousMonth, previousJobs, changePct };
+}
+
+/** 割合の差の文字。判定の言葉は付けず、符号と割合だけ（+3%・−12%・±0%）。 */
+export function signedPct(pct: number): string {
+  const rounded = Math.round(pct);
+  return `${rounded > 0 ? '+' : rounded < 0 ? '−' : '±'}${String(Math.abs(rounded))}%`;
 }

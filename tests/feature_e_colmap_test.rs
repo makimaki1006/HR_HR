@@ -73,6 +73,7 @@ fn is_parse_poor_true_for_records_with_all_empty_salary() {
             ai_overtime_hours_monthly: None,
             high_reply: false,
             easy_apply: false,
+            popularity_from_page: false,
             posted_days: None,
             posted_plus: false,
         })
@@ -227,6 +228,7 @@ fn guard_demo_15_call_cap_skips_over_300_records() {
             ai_overtime_hours_monthly: None,
             high_reply: false,
             easy_apply: false,
+            popularity_from_page: false,
             posted_days: None,
             posted_plus: false,
         })

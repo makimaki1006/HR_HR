@@ -22,6 +22,18 @@
 .applicant-rules dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .applicant-rules-clamped { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
 .applicant-rules button { font-size: 11px; margin-top: 4px; }
+.applicant-calls { border-top: 1px solid var(--cq-line); padding: 8px 12px; }
+.applicant-calls h3 { font-size: 12px; margin: 0 0 5px; display: flex; gap: 8px; align-items: baseline; }
+.applicant-calls h3 span { font-weight: normal; color: var(--cq-sub); font-size: 11px; }
+.applicant-calls p { margin: 0; font-size: 12px; color: var(--cq-sub); }
+.applicant-calls p button, .applicant-calls summary { font-size: 11px; }
+.applicant-calls p button { margin-left: 8px; }
+.applicant-calls-list { list-style: none; margin: 0; padding: 0; font-size: 12px; }
+.applicant-calls-list li { display: grid; grid-template-columns: 9.5em minmax(0, 1fr) auto; gap: 8px; padding: 2px 0; }
+.applicant-calls-list li span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.applicant-calls-list li span:last-child { color: var(--cq-sub); }
+.applicant-calls-list li .applicant-calls-talked { color: inherit; font-weight: 600; }
+.applicant-calls details { margin-top: 2px; }
 .applicants-properties .crm-card { margin: 0 0 10px; padding: 10px; }
 .applicants-properties h3 { font-size: 13px; margin: 0 0 8px; }
 .applicants-properties dd { white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -63,6 +75,7 @@
 .applicants-app .applicants-search input { flex: 0 1 360px; min-width: 0; width: min(360px, 65vw); padding: 5px 8px; border: 1px solid #cbd6e2; border-radius: 4px; }
 
 .applicants-search { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
+.applicants-search-note { font-size: 12px; color: #516f90; }
 .applicants-search select { padding: 5px 8px; border: 1px solid #cbd6e2; border-radius: 4px; }
 .applicant-job button { color: #17658c; font: inherit; background: transparent; border: 0; padding: 0; text-align: left; text-decoration: underline; overflow-wrap: anywhere; }
 .applicant-related:focus { outline: 2px solid #2684ae; outline-offset: -2px; }
@@ -91,3 +104,24 @@
 .applicant-pages { display: flex; gap: 6px; padding: 4px 8px; border-bottom: 1px solid var(--cq-line); font-size: 12px; flex-wrap: wrap; }
 .applicant-pages button { padding: 2px 10px; border: 1px solid var(--cq-line); border-radius: 12px; background: white; cursor: pointer; }
 .applicant-pages button[aria-pressed="true"] { background: #e6efff; border-color: #6b8fd6; font-weight: 600; }
+/* 折り返しを Slack に知らせる。 */
+.applicant-callback { margin: 6px 0 0; font-size: 12px; }
+.applicant-callback > button, .applicant-callback-actions button { padding: 3px 10px; font-size: 12px; }
+.applicant-callback-note { margin-left: 8px; color: var(--cq-sub); }
+.applicant-callback label { display: grid; gap: 4px; }
+.applicant-callback textarea { width: 100%; box-sizing: border-box; padding: 4px 6px; border: 1px solid #cbd5e1; border-radius: 4px; font: inherit; }
+.applicant-callback-actions { display: flex; gap: 8px; margin-top: 6px; }
+.applicant-callback-actions button[type=submit] { background: #2563eb; color: white; border-radius: 5px; }
+.applicant-callback .wr-status { display: inline-block; margin: 6px 0 0; padding: 3px 8px; font-size: 12px; }
+.applicant-actions { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 0 12px; }
+.applicant-actions > :has(form), .applicant-actions > :has(.wr-status) { flex-basis: 100%; }
+.applicant-form-link .wr-status { display: block; width: fit-content; }
+.applicant-form-link-url { width: 100%; box-sizing: border-box; margin-top: 4px; padding: 3px 6px; border: 1px solid #cbd5e1; border-radius: 4px; font: 12px ui-monospace, monospace; }
+/* 地図のタブ: 上に住所 2 行、その下に表示の切り替えと地図。 */
+.applicant-map { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.applicant-map > .cq-linkview { flex: 1; min-height: 0; }
+.applicant-map-addresses { margin: 0; padding: 6px 8px; display: grid; gap: 2px; font-size: 12px; border-bottom: 1px solid var(--cq-line); }
+.applicant-map-addresses > div { display: flex; gap: 8px; }
+.applicant-map-addresses dt { flex: none; width: 3.5em; color: var(--cq-sub); }
+.applicant-map-addresses dd { margin: 0; }
+.applicant-map-addresses small { margin-left: 4px; color: var(--cq-sub); }

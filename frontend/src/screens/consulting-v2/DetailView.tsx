@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from 'react';
+import { goalDisplayNotes } from '../job-copy/firstGoalsModel';
 import { apiGet } from '../../api/client';
 import { DASH, dayDiff, durText, monthsBefore, num, orText, yen } from './format';
 import { Async, CaseLink, FlagChips, Fresh, HubspotLink, NoData, Section } from './parts';
@@ -213,15 +214,18 @@ function Goals({ dealId }: { dealId: string }) {
     const deal = state.v.selected?.deal ?? {};
     const ideal = lines(deal[GOAL_PROPS.ideal]);
     const minimum = lines(deal[GOAL_PROPS.minimum]);
-    inner =
-      ideal.length === 0 && minimum.length === 0 ? (
-        <NoData label="初回MTGの目標（理想・前進ライン）" />
+    const notes = goalDisplayNotes(deal);
+    inner = <>
+      {ideal.length === 0 && minimum.length === 0 ? (
+        <NoData label="初回MTGの目標（マインド目標・コミット目標）" />
       ) : (
         <div className="cv2-goals">
-          <div><h3>理想（頑張ればできそうな目標）</h3><ul>{ideal.map((x) => <li key={x}>{x}</li>)}</ul>{ideal.length === 0 ? <span className="cv2-dim">未入力</span> : null}</div>
-          <div><h3>前進ライン（必ず達成する目標）</h3><ul>{minimum.map((x) => <li key={x}>{x}</li>)}</ul>{minimum.length === 0 ? <span className="cv2-dim">未入力</span> : null}</div>
+          <div><h3>マインド目標（目指す難易度が高い目標）</h3><ul>{ideal.map((x) => <li key={x}>{x}</li>)}</ul>{ideal.length === 0 ? <span className="cv2-dim">未入力</span> : null}</div>
+          <div><h3>コミット目標（絶対に達成する目標）</h3><ul>{minimum.map((x) => <li key={x}>{x}</li>)}</ul>{minimum.length === 0 ? <span className="cv2-dim">未入力</span> : null}</div>
         </div>
-      );
+      )}
+      {notes.map((note, i) => <small key={i} className="cv2-dim cv2-goal-note">{note}</small>)}
+    </>;
   }
   return (
     <Section title="初回MTGの目標" aside={<CaseLink dealId={dealId} label="案件管理で入力・訂正する" />}>
@@ -308,7 +312,8 @@ function Body({ d, go }: { d: DetailResponse; go: (r: Partial<Route>) => void })
   const nOlder = byKind.length - shown.length;
   const chain = d.chain?.rows ?? [];
   const at = chain.findIndex((r) => r.current === true);
-  const nth = deal.renewal_no === null || deal.renewal_no === undefined ? '' : deal.renewal_no === 0 ? '（初回）' : `（${num(deal.renewal_no)}回目の継続）`;
+  // 初回契約は売上回数が1回のもの。継続回数（同じ契約の続き何回目か）とは別の軸
+  const nth = deal.first_sales === true ? '（初回契約）' : deal.renewal_no === null || deal.renewal_no === undefined ? '' : deal.renewal_no === 0 ? '（継続0回）' : `（${num(deal.renewal_no)}回目の継続）`;
   return (
     <>
       <Fresh meta={d.meta} />
@@ -328,7 +333,7 @@ function Body({ d, go }: { d: DetailResponse; go: (r: Partial<Route>) => void })
           <span>{deal.is_active === true ? '稼働中' : '稼働中ではない'}{deal.right_censored === true ? '（結果は未確定）' : ''}</span>
         </p>
         <p className="cv2-attr">
-          注意 {deal.flags === null || deal.flags === undefined ? <span className="cv2-dim">稼働中の案件にだけ付けています</span> : <FlagChips flags={deal.flags} max={6} />}
+          注意 {deal.flags === null || deal.flags === undefined ? <span className="cv2-dim">稼働中の案件にだけ付けています</span> : <FlagChips flags={deal.flags} max={6} unlinkedMtg={deal.mtg_unlinked} />}
         </p>
         <p className="cv2-links">
           <CaseLink dealId={deal.deal_id} />

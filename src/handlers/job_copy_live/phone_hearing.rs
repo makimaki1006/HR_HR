@@ -283,7 +283,7 @@ impl JobReadService {
         Ok(output)
     }
     async fn phone_hearing(&self, listing: &str) -> Result<PhoneHearing, ReadError> {
-        serde_json::from_value(self.applicant_bundle(listing).await?["phone_hearing"].clone())
+        serde::Deserialize::deserialize(&self.applicant_bundle(listing).await?["phone_hearing"])
             .map_err(|_| fail("hubspot_invalid_response"))
     }
     /// 応募の束（日付・理由・電話で聞いた内容）。同じ求人は 60 秒、全員で 1 回の読み取りを共有する。
@@ -320,7 +320,7 @@ impl JobReadService {
                 items: vec![],
                 truncated: false,
             };
-            return Ok(bundle(
+            let mut result = bundle(
                 listing,
                 &[],
                 &OptionLabels::new(),
@@ -328,10 +328,17 @@ impl JobReadService {
                 &BTreeSet::new(),
                 0,
                 None,
-            ));
+            );
+            result["selection_options"] = definitions
+                .ok()
+                .and_then(|d| apply_reasons::parse_options(&d))
+                .map(|o| json!(o.definitions))
+                .unwrap_or(Value::Null);
+            return Ok(result);
         }
         // Resolve media by its definition label, rather than guessing its internal name.
         let definitions = definitions?;
+        let select_options = apply_reasons::parse_options(&definitions);
         let definitions = definitions["results"]
             .as_array()
             .ok_or_else(|| fail("hearing_definitions_invalid"))?;
@@ -372,6 +379,9 @@ impl JobReadService {
             "shikuchouson",
         ]);
         properties.extend(applicant_reasons::PROPERTIES);
+        properties.extend(apply_reasons::SELECT_PROPERTIES);
+        // 同じ人の見分けにだけ使う（応答・ログには出さない）。
+        properties.extend(super::deal_summary::IDENTITY_PROPERTIES);
         if let Some(media) = media {
             properties.push(media);
         }
@@ -383,7 +393,22 @@ impl JobReadService {
             self.hearing_links(&selected, "notes"),
             self.hearing_links(&selected, "0-420")
         );
-        let (rows, note_links, listing_links) = (rows?, note_links?, listing_links?);
+        let (all_rows, mut note_links, listing_links) = (rows?, note_links?, listing_links?);
+        // 同じ求人への同じ人の 2 件目以降は数えない（件数・日別・応募者構成・応募の理由・電話ヒアリング）。
+        // 2 件目以降の電話ヒアリング・メモ・理由・属性は、残す 1 件に寄せて出す（消さない・同じ人なら 1 回）。
+        // 出来事の一覧には 2 件目以降も残すので、日付と寄せた先の日付と印だけを `repeat_entries` で返す。
+        let (rows, repeats) = super::deal_summary::merge_repeat_applications(all_rows);
+        let repeat_ids: BTreeSet<String> = repeats.iter().map(|(r, _)| r.id.clone()).collect();
+        for (repeat, to) in &repeats {
+            if let Some(notes) = note_links.remove(&repeat.id) {
+                let entry = note_links.entry(to.clone()).or_default();
+                for note in notes {
+                    if !entry.contains(&note) {
+                        entry.push(note);
+                    }
+                }
+            }
+        }
         let note_ids: Vec<_> = note_links
             .values()
             .flatten()
@@ -396,9 +421,10 @@ impl JobReadService {
             .await?;
         let multi = listing_links
             .into_iter()
-            .filter(|(_, ids)| ids.len() > 1)
+            .filter(|(id, ids)| ids.len() > 1 && !repeat_ids.contains(id))
             .map(|(id, _)| id)
             .collect();
+        let counted = ids.len() - repeat_ids.len();
         let hearing = extract(
             listing,
             &rows,
@@ -407,17 +433,14 @@ impl JobReadService {
             &multi,
             &labels,
             media,
-            ids.len(),
+            counted,
         )?;
-        Ok(bundle(
-            listing,
-            &rows,
-            &labels,
-            &hearing,
-            &multi,
-            ids.len(),
-            media,
-        ))
+        let mut result = bundle(listing, &rows, &labels, &hearing, &multi, counted, media);
+        result["repeat_entries"] = repeat_entries(listing, &rows, &repeats);
+        result["selection_options"] = select_options
+            .map(|o| json!(o.definitions))
+            .unwrap_or(Value::Null);
+        Ok(result)
     }
 }
 // Shared response: the exact same batched records supply events, reasons and hearings.
@@ -507,6 +530,12 @@ fn bundle(
     let (by_date, missing) = super::deal_summary::count_by_date(&days);
     let people: Vec<_> = rows.iter().zip(days).map(|(row, day)| json!({
         "key":applicant_key(listing, &row.id), "date":day,
+        "selections":apply_reasons::SELECT_PROPERTIES.iter().map(|p| {
+            let values: BTreeSet<_> = row.value(p).unwrap_or("").split(';').map(str::trim)
+                .filter(|v| !v.is_empty() && !apply_reasons::is_unset(v, labels.get(*p).and_then(|o| o.get(*v)).map(String::as_str)))
+                .map(|v| mask_personal_details(v).chars().take(applicant_reasons::MAX_VALUE_CHARS).collect::<String>()).collect();
+            ((*p).to_owned(), values.into_iter().collect::<Vec<_>>())
+        }).collect::<BTreeMap<_,_>>(),
         "gender":attribute(row,"seibetsu"), "age":row.value("nenrei").filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit())),
         "prefecture":attribute(row,"todoufuken"), "municipality":attribute(row,"shikuchouson"),
         "media":media.and_then(|p| display(row,p,labels)).map(|s| mask_personal_details(&s))
@@ -518,6 +547,23 @@ fn bundle(
         .truncate(MAX_ITEMS);
     json!({"listing_id":listing,"total":total,"missing_date":missing,"created_date_count":from_created,"by_date":by_date,
         "applications":people,"applicant_reasons":reasons,"phone_hearing":hearing,"fetched_at":fetched})
+}
+/// 同じ方の 2 回目以降の応募。出来事の一覧に「数に入れません」と添えるため、鍵・日付・記録を寄せた
+/// 1 件目の応募の日付（`first_date`）だけを返す（氏名・電話・メール・生年月日・属性は出さない）。
+fn repeat_entries(listing: &str, kept: &[Record], repeats: &[(Record, String)]) -> Value {
+    let first: BTreeMap<&str, Option<String>> = kept
+        .iter()
+        .map(|r| (r.id.as_str(), r.application_day().map(|(day, _)| day)))
+        .collect();
+    json!(repeats
+        .iter()
+        .map(|(row, to)| json!({
+            "key": applicant_key(listing, &row.id),
+            "date": row.application_day().map(|(day, _)| day),
+            "first_date": first.get(to.as_str()).cloned().flatten(),
+            "repeat": true,
+        }))
+        .collect::<Vec<_>>())
 }
 fn add_reason(
     reasons: &mut applicant_reasons::Reasons,
@@ -609,27 +655,58 @@ mod bundle_cache_tests {
         calls: Arc<AtomicUsize>,
         delay: Duration,
     ) -> (JobReadService, tokio::task::JoinHandle<()>) {
+        serve_with(calls, delay, false).await
+    }
+    /// `repeat`: 応募 203（11/05）を足す。202（10/02）と同じ人（電話の書き方だけ違う）。
+    async fn serve_with(
+        calls: Arc<AtomicUsize>,
+        delay: Duration,
+        repeat: bool,
+    ) -> (JobReadService, tokio::task::JoinHandle<()>) {
         let app = axum::Router::new().fallback(axum::routing::any(
-            move |uri: axum::http::Uri, _body: axum::body::Bytes| {
+            move |uri: axum::http::Uri, body: axum::body::Bytes| {
                 let calls = calls.clone();
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     tokio::time::sleep(delay).await;
                     let path = uri.path().to_owned();
                     let value = if path.ends_with("/associations/0-421") {
-                        json!({"results":[{"toObjectId":201},{"toObjectId":202}]})
+                        if repeat {
+                            json!({"results":[{"toObjectId":201},{"toObjectId":202},{"toObjectId":203}]})
+                        } else {
+                            json!({"results":[{"toObjectId":201},{"toObjectId":202}]})
+                        }
                     } else if path == "/crm/v3/properties/0-421" {
-                        json!({"results":[]})
+                        json!({"results":apply_reasons::SELECT_PROPERTIES.iter().map(|p| json!({"name":p,"options":[
+                            {"value":"second","label":"選択肢B","displayOrder":2},
+                            {"value":"unset","label":"未設定","displayOrder":0},
+                            {"value":"first","label":"選択肢A","displayOrder":1}]})).collect::<Vec<_>>()})
                     } else if path == "/crm/v3/objects/0-421/batch/read" {
+                        let body: Value = serde_json::from_slice(&body).unwrap();
+                        for property in apply_reasons::SELECT_PROPERTIES {
+                            assert!(body["properties"].as_array().unwrap().contains(&json!(property)));
+                        }
+                        if repeat {
+                            json!({"results":[
+                                {"id":"201","properties":{"yingmuri":"2026-10-01","denwabangou":"080-0000-3333"}},
+                                {"id":"202","properties":{"yingmuri":"2026-10-02","ouboshashimei":"架空 次郎","denwabangou":"090-0000-2222"}},
+                                {"id":"203","properties":{"yingmuri":"2026-11-05","ouboshashimei":"架空次郎","denwabangou":"09000002222","seibetsu":"男性","kanrengyoumukeiken":"倉庫で5年"}}]})
+                        } else {
+                            json!({"results":[
+                                {"id":"201","properties":{"yingmuri":"2026-10-01","oubodouki_1":"second;first;second;unset","kinmujoukennoyuusenjuni_1":"first","kinmujoukennoyuusenjuni_2":"second","kinmujoukennoyuusenjuni_3":"first"}},
+                                {"id":"202","properties":{"yingmuri":"2026-10-02"}}]})
+                        }
+                    } else if repeat && path.ends_with("/0-421/0-420/batch/read") {
+                        // 2 件目（203）は別の求人にも付いている。
                         json!({"results":[
-                            {"id":"201","properties":{"yingmuri":"2026-10-01"}},
-                            {"id":"202","properties":{"yingmuri":"2026-10-02"}}]})
+                            {"from":{"id":"201"},"to":[{"toObjectId":10}]},
+                            {"from":{"id":"202"},"to":[{"toObjectId":10}]},
+                            {"from":{"id":"203"},"to":[{"toObjectId":10},{"toObjectId":11}]}]})
                     } else if path.ends_with("/0-421/notes/batch/read")
                         || path.ends_with("/0-421/0-420/batch/read")
                     {
-                        json!({"results":[
-                            {"from":{"id":"201"},"to":[]},
-                            {"from":{"id":"202"},"to":[]}]})
+                        let ids: &[&str] = if repeat { &["201", "202", "203"] } else { &["201", "202"] };
+                        json!({"results": ids.iter().map(|id| json!({"from":{"id":id},"to":[]})).collect::<Vec<_>>()})
                     } else if path == "/crm/v3/objects/notes/batch/read" {
                         json!({"results":[]})
                     } else {
@@ -647,6 +724,87 @@ mod bundle_cache_tests {
     }
 
     #[tokio::test]
+    async fn the_same_person_twice_is_counted_once_and_kept_only_as_a_marked_event() {
+        let (service, server) =
+            serve_with(Arc::new(AtomicUsize::new(0)), Duration::ZERO, true).await;
+        let bundle = service.applicant_bundle("10").await.unwrap();
+        // 3 件の応募のうち 203 は 202 と同じ人: 件数は 2、日別も 2 件。
+        assert_eq!(bundle["total"], 2);
+        assert_eq!(bundle["by_date"], json!({"2026-10-01": 1, "2026-10-02": 1}));
+        assert_eq!(bundle["applications"].as_array().unwrap().len(), 2);
+        assert_eq!(bundle["phone_hearing"]["total_applicants"], 2);
+        // 2 件目にだけあった電話ヒアリングと性別は、1 件目（202、10/02）に寄せて出す。
+        let first = applicant_key("10", "202");
+        let card = bundle["phone_hearing"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["applicant"] == json!(first))
+            .expect("hearing card of the first application");
+        assert!(card["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["label"] == "関連業務経験" && f["text"] == "倉庫で5年"));
+        assert_eq!(
+            bundle["phone_hearing"]["items"].as_array().unwrap().len(),
+            1
+        );
+        let person = bundle["applications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["key"] == json!(first))
+            .unwrap();
+        assert_eq!(person["gender"], "男性");
+        // 2 件目は複数の求人に付いているが、数えないので複数求人の一覧にも入れない。
+        assert_eq!(
+            bundle["applicant_reasons"]["multi_listing_applicants"],
+            json!([])
+        );
+        // 出来事に出すための印だけ（鍵・日付・寄せた先の日付・repeat）。
+        assert_eq!(
+            bundle["repeat_entries"],
+            json!([{"key": applicant_key("10", "203"), "date": "2026-11-05", "first_date": "2026-10-02", "repeat": true}])
+        );
+        let text = bundle.to_string();
+        for secret in ["架空", "090-0000-2222", "09000002222", "080-0000-3333"] {
+            assert!(
+                !text.contains(secret),
+                "{secret} must not be in the response"
+            );
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn repeat_entries_carry_only_a_key_a_date_and_the_mark() {
+        let row = Record {
+            id: "203".into(),
+            properties: [
+                ("yingmuri", "2026-11-05"),
+                ("ouboshashimei", "架空 太郎"),
+                ("denwabangou", "090-0000-1111"),
+                ("meeruadoresu", "taro@example.test"),
+                ("seinengappi", "1990-04-01"),
+                ("seibetsu", "男性"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), Some(v.to_owned())))
+            .collect(),
+        };
+        let first = Record {
+            id: "202".into(),
+            properties: [("yingmuri".to_owned(), Some("2026-11-02".to_owned()))].into(),
+        };
+        let value = repeat_entries("10", &[first], &[(row, "202".into())]);
+        assert_eq!(
+            value,
+            json!([{"key": applicant_key("10", "203"), "date": "2026-11-05", "first_date": "2026-11-02", "repeat": true}])
+        );
+    }
+
+    #[tokio::test]
     async fn same_listing_is_read_once_for_two_screens_and_counts_by_date() {
         let calls = Arc::new(AtomicUsize::new(0));
         let (service, server) = serve(calls.clone(), Duration::ZERO).await;
@@ -655,6 +813,21 @@ mod bundle_cache_tests {
             service.applicant_bundle("10")
         );
         let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(
+            a["selection_options"]["oubodouki_1"],
+            json!([
+                {"value":"first","label":"選択肢A","display_order":1},
+                {"value":"second","label":"選択肢B","display_order":2}
+            ])
+        );
+        assert_eq!(
+            a["applications"][0]["selections"],
+            json!({
+                "oubodouki_1":["first","second"], "kinmujoukennoyuusenjuni_1":["first"],
+                "kinmujoukennoyuusenjuni_2":["second"], "kinmujoukennoyuusenjuni_3":["first"]
+            })
+        );
+        assert_eq!(a["applications"][1]["selections"]["oubodouki_1"], json!([]));
         assert_eq!(a["total"], 2);
         assert_eq!(a["by_date"], json!({"2026-10-01":1,"2026-10-02":1}));
         assert_eq!(a["fetched_at"], b["fetched_at"], "二度目は同じ結果を使う");
@@ -693,6 +866,46 @@ mod tests {
         serde_json::from_value(json!({"id": id, "properties": values})).unwrap()
     }
     #[test]
+    fn selected_values_and_definition_order_use_the_same_bundle_as_attributes() {
+        let definitions = json!({"results":apply_reasons::SELECT_PROPERTIES.iter().map(|name| json!({
+            "name":name,"options":[
+                {"value":"second","label":"合成の選択肢B","displayOrder":2},
+                {"value":"first","label":"合成の選択肢A","displayOrder":1}
+            ]})).collect::<Vec<_>>()});
+        let options = apply_reasons::parse_options(&definitions).unwrap();
+        assert_eq!(
+            options.definitions["oubodouki_1"][0],
+            json!({"value":"first","label":"合成の選択肢A","display_order":1})
+        );
+        let rows = vec![record(
+            "101",
+            json!({"yingmuri":"2026-09-18", "seibetsu":"女性",
+            "oubodouki_1":"second;first;second;unset", "kinmujoukennoyuusenjuni_1":"first",
+            "kinmujoukennoyuusenjuni_2":"second", "kinmujoukennoyuusenjuni_3":"first"}),
+        )];
+        let multi = BTreeSet::new();
+        let hearing = extract(
+            "30",
+            &rows,
+            &[],
+            &BTreeMap::new(),
+            &multi,
+            &options.labels,
+            None,
+            1,
+        )
+        .unwrap();
+        let data = bundle("30", &rows, &options.labels, &hearing, &multi, 1, None);
+        assert_eq!(
+            data["applications"][0]["selections"],
+            json!({"oubodouki_1":["first","second"],
+            "kinmujoukennoyuusenjuni_1":["first"], "kinmujoukennoyuusenjuni_2":["second"],
+            "kinmujoukennoyuusenjuni_3":["first"]})
+        );
+        assert_eq!(data["applications"][0]["gender"], "女性");
+        assert_eq!(data["by_date"], json!({"2026-09-18":1}));
+    }
+    #[test]
     fn bounded_output_keeps_all_applications_in_source_counts() {
         let rows: Vec<_> = (1..=501)
             .map(|i| {
@@ -703,7 +916,7 @@ mod tests {
             })
             .collect();
         let labels = OptionLabels::new();
-        let multi = BTreeSet::new();
+        let multi = BTreeSet::from(["1".to_owned(), "501".to_owned()]);
         let hearing = extract(
             "30",
             &rows,
@@ -730,6 +943,11 @@ mod tests {
             500
         );
         assert_eq!(data["applicant_reasons"]["truncated"], true);
+        assert_eq!(
+            data["applicant_reasons"]["multi_listing_applicants"],
+            json!([applicant_key("30", "1"), applicant_key("30", "501")])
+        );
+        assert_eq!(data["applications"][500]["key"], applicant_key("30", "501"));
     }
     #[test]
     fn work_condition_priority_is_counted_once_as_a_reason_and_still_shown_in_the_hearing() {

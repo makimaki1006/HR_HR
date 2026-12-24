@@ -32,12 +32,16 @@ test('ホームの常時2枚のカード・件数の1行と、変更求人の一
   }
   for (const index of [0, 2, 3, 4, 6]) await expect(chip(index)).toBeVisible();
   await expect(cards.locator('.jh-rule')).toHaveCount(0);
-  await expect(cards.nth(0)).toHaveClass(/jh-alert/);
+  // 応募・課金のカードは注意（橙）。押せる手がかりとして右下に「一覧を見る ▾」。
+  await expect(cards.nth(0)).toHaveClass(/jh-warn/);
+  await expect(cards.nth(0).locator('.jh-card-cue')).toHaveText('一覧を見る ▾');
+  const howTo = page.locator('section[aria-labelledby="jh-look"] .jh-section-head summary');
+  await expect(howTo).toHaveText('ⓘ 数え方を見る');
   await expect(page.getByText(/2件以上、または20%以上の差を増減/)).toBeHidden();
-  await page.locator('#jh-look summary').click();
+  await howTo.click();
   await expect(page.getByText(/2件以上、または20%以上の差を増減/)).toBeVisible();
   for (const card of home) await expect(page.locator('.jc-infotip-body li').filter({ hasText: card.rule })).toBeVisible();
-  await page.locator('#jh-look summary').click();
+  await howTo.click();
   for (const [index, applications] of ['0 → 0 件', '1 → 0 件', '5 → 4 件', '0 → 1 件', '10 → 9 件'].entries()) {
     await opener(index).click();
     const list = page.getByRole('region', { name: `${home[index]!.title}の一覧` });
@@ -49,7 +53,7 @@ test('ホームの常時2枚のカード・件数の1行と、変更求人の一
   await expect(list.locator('tbody tr').nth(0)).toContainText('¥24,000');
   await expect(list.locator('tbody tr').nth(1)).toContainText('¥0');
   await expect(page.locator('.jh-customer-table')).toHaveCount(0);
-  await page.getByRole('button', { name: /^すべて表示/ }).click();
+  await page.getByRole('button', { name: '顧客の一覧を開く ▾' }).click();
   await expect(page.getByRole('columnheader', { name: '応募（前の 4 週 → 直近 4 週）' })).toBeVisible();
   await page.getByRole('button', { name: /直近7日に変更/ }).click();
   const changes = page.getByRole('region', { name: '直近7日に変更の一覧' });
@@ -70,7 +74,7 @@ test('ホームの常時2枚のカード・件数の1行と、変更求人の一
   await changes.getByRole('button', { name: '合成終了求人' }).click();
   await expect(page).toHaveURL(/listing=1/);
   await expect(page.getByRole('heading', { name: '合成終了求人', exact: true })).toBeVisible();
-  await expect(page.locator('.jc-detail-heading')).toContainText('掲載終了');
+  await expect(page.locator('.jc-band-status')).toContainText('掲載終了');
   await page.goBack();
   await expect(changes).toBeVisible();
   expect(new URL(page.url()).searchParams.get('card')).toBe('recent_changes');
@@ -80,14 +84,40 @@ test('ホームの常時2枚のカード・件数の1行と、変更求人の一
   await page.goBack();
   await changes.getByRole('button', { name: '合成案件A' }).first().click();
   await expect(page).toHaveURL(/deal=10/);
-  await expect(page.getByRole('heading', { name: 'この取引の求人', exact: true })).toBeVisible();
-  await expect(page.locator('.jc-deal-comparison > header p')).toHaveText('合成案件A');
+  // 案件のページの大見出しは案件名。今日の画面から開いたので、戻るリンクは「サマリーに戻る」
+  await expect(page.locator('.jc-deal-head h1')).toHaveText('合成案件A');
+  await expect(page.getByRole('button', { name: 'サマリーに戻る', exact: true })).toBeVisible();
   await page.goBack();
   await expect(changes).toBeVisible();
   expect(new URL(page.url()).searchParams.get('card')).toBe('recent_changes');
   await expect(changes.locator('tbody tr')).toHaveCount(3);
   await page.goForward();
-  await expect(page.getByRole('heading', { name: 'この取引の求人', exact: true })).toBeVisible();
+  // 進むで戻ったときも案件のページが開き、来た元（今日）を覚えている。案件名は読み直すので、ここでは確かめない。
+  await expect(page).toHaveURL(/deal=10/);
+  await expect(page.locator('.jc-deal-head h1')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'サマリーに戻る', exact: true })).toBeVisible();
+});
+
+test('デプロイ直後で本人の判定が作り直し中（preparing）でも、分かった時点で「あなたの担当分」と「自分」に切り替わる', async ({ page }) => {
+  let indexReady = false;
+  const scopeCalls: string[] = [];
+  await page.route('**/api/job-copy/consultant-scope?*', route => {
+    // 本人の判定（owner=me）の問い合わせだけを数える。担当の欄の読み込みは数えない。
+    if (new URL(route.request().url()).searchParams.get('owner') === 'me') scopeCalls.push(route.request().url());
+    return route.fulfill({ json: indexReady ? { status: 'ready', owner: '11', owner_field: 'consultant', notice: null, owners: demoOwnerTodo.owners } : { status: 'preparing' } });
+  });
+  await page.route(/\/api\/job-copy\/home(?:\?|$)/, route => route.fulfill({ json: indexReady ? { ...demoHome, work: demoOwnerTodo } : { status: 'preparing' } }));
+  await page.route('**/api/job-copy/recent-changes*', route => route.fulfill({ json: { status: 'ready', refresh_failed: false, report: { count: 0, listings: [] } } }));
+  await page.route('**/api/job-copy/moc', route => route.fulfill({ json: { schemaVersion: 1, capturedAt: '2026-10-16T00:00:00Z', capture_bundle: { schemaVersion: 1, capturedAt: '2026-10-16T00:00:00Z', jobs: [] }, results: [] } }));
+  await login(page);
+  await page.goto('/app/job-copy?owner=11&owner_field=consultant');
+  await expect.poll(() => scopeCalls.length).toBeGreaterThanOrEqual(2);
+  // 作り直しの間は「自分なし」に決めない（帯は出さない）。
+  await expect(page.locator('.jh-scope-banner')).toHaveCount(0);
+  indexReady = true;
+  await expect(page.getByRole('heading', { level: 1, name: /^サマリー/ })).toHaveText('サマリー — あなたの担当分', { timeout: 20_000 });
+  await expect(page.getByRole('button', { name: '自分', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('.jh-scope-banner')).toHaveCount(0);
 });
 
 test('担当者の切替でホームのカードを絞り、案件・会社から戻って一覧を保つ', async ({ page }) => {
@@ -104,39 +134,49 @@ test('担当者の切替でホームのカードを絞り、案件・会社か�
   await page.route('**/api/job-copy/moc', route => route.fulfill({ json: { schemaVersion: 1, capturedAt: '2026-10-16T00:00:00Z', capture_bundle: { schemaVersion: 1, capturedAt: '2026-10-16T00:00:00Z', jobs: [] }, results: [] } }));
   await page.route('**/api/job-copy/listings?*', route => route.fulfill({ json: { status: 'ready', total: 0, listings: [], deals: [], titles: [], index_built_at: '2026-10-16T00:00:00Z' } }));
   await page.route('**/api/job-copy/company-deals?*', route => route.fulfill({ json: { company: { id: '901', name: '合成事業所' }, deals: [], index_ready: true } }));
+  // 本人の担当者は、ページの読み込みごとに1回だけ owner=me で確かめる。
+  const selfChecks: string[] = [];
+  await page.route('**/api/job-copy/consultant-scope?*', route => { selfChecks.push(route.request().url()); return route.fulfill({ json: { status: 'ready', owner: '11', owner_field: 'consultant', notice: null, owners: demoOwnerTodo.owners } }); });
   await login(page);
   await page.goto('/app/job-copy');
-  await expect(page.getByRole('combobox', { name: '担当者', exact: true })).toHaveValue('11');
-  await expect(page.getByLabel('担当の項目')).toHaveValue('consultant');
+  await expect(page.getByRole('combobox', { name: '担当者', exact: true })).toHaveValue('合成担当A');
+  await expect(page.getByLabel('担当の種類')).toHaveValue('consultant');
+  await expect(page.getByRole('heading', { level: 1, name: /^サマリー/ })).toHaveText('サマリー — あなたの担当分');
   const overdueCard = page.locator('.jh-todo-cards').getByRole('button', { name: /期限切れ/ });
   await expect(overdueCard.locator('.jh-count')).toHaveText('2件');
   await expect(page.locator('.jh-todo-table')).toHaveCount(0);
   await overdueCard.click();
   const overdue = page.getByRole('region', { name: '期限切れの一覧' });
   await expect(overdue.locator('tbody tr')).toHaveCount(2);
-  await expect(overdue.locator('tbody tr').first()).toContainText('合成事業所合成案件101対応中2026/10/15電話する合成担当A');
-  await page.getByRole('combobox', { name: '担当者', exact: true }).selectOption('22');
+  await expect(overdue.locator('tbody tr').first()).toContainText(/合成案件101(?: ↗)?合成事業所案件詳細求人一覧対応中2026\/10\/15\d+日過ぎています電話する合成担当A/);
+  await page.getByRole('combobox', { name: '担当者', exact: true }).fill('合成担当B（退職）'); await await page.getByRole('combobox', { name: '担当者', exact: true }).press('Enter');
   await expect(overdueCard.locator('.jh-count')).toHaveText('0件');
+  // ほかの人の分を見ている間だけ黄色の帯と「自分の担当分に戻す」。
+  await expect(page.getByRole('heading', { level: 1, name: /^サマリー/ })).toHaveText('サマリー — 合成担当B（退職）さんの担当分');
+  await expect(page.locator('.jh-scope-banner')).toContainText('ほかの人の担当分を表示中です');
   await expect(page.locator('.jh-customer-table')).toHaveCount(0);
-  await page.getByRole('button', { name: /^すべて表示/ }).click();
+  await page.getByRole('button', { name: '顧客の一覧を開く ▾' }).click();
   await expect(page.locator('.jh-customer-table tbody')).toContainText('契約中の案件がある顧客はありません');
-  await page.getByRole('button', { name: '自分に戻す' }).click();
-  await expect(page.getByRole('combobox', { name: '担当者', exact: true })).toHaveValue('11');
+  await page.getByRole('button', { name: '自分の担当分に戻す' }).click();
+  await expect(page.getByRole('combobox', { name: '担当者', exact: true })).toHaveValue('合成担当A');
   await expect(overdueCard.locator('.jh-count')).toHaveText('2件');
-  await page.getByLabel('担当の項目').selectOption('hubspot_owner_id');
+  await expect(page.locator('.jh-scope-banner')).toHaveCount(0);
+  expect(selfChecks.filter(url => url.includes('owner=me'))).toHaveLength(1);
+  await page.getByLabel('担当の種類').selectOption('hubspot_owner_id');
   await expect(page).toHaveURL(/owner_field=hubspot_owner_id/);
-  await page.getByRole('combobox', { name: '担当者', exact: true }).selectOption('all');
-  await expect(page.getByRole('combobox', { name: '担当者', exact: true })).toHaveValue('all');
-  await overdue.getByRole('button', { name: '合成案件101' }).click();
+  await page.getByRole('button', { name: '全員', exact: true }).click();
+  await expect(page.getByRole('button', { name: '全員', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('combobox', { name: '担当者', exact: true })).toHaveValue('');
+  await overdue.getByRole('link', { name: '案件詳細' }).first().click();
   await expect(page).toHaveURL(/deal=101/);
   expect(new URL(page.url()).searchParams.get('owner')).toBe('all');
   await page.goBack();
   await expect(overdue).toBeVisible();
-  await overdue.getByRole('button', { name: '合成事業所' }).first().click();
+  await overdue.getByRole('link', { name: '求人一覧' }).first().click();
   await expect(page).toHaveURL(/company=901/);
   await page.goBack();
   await expect(overdue).toBeVisible();
-  await expect(page.getByRole('combobox', { name: '担当者', exact: true })).toHaveValue('all');
+  await expect(page.getByRole('button', { name: '全員', exact: true })).toHaveAttribute('aria-pressed', 'true');
 });
 
 test('本人が解決できる既定画面と、198件の期限切れを20件ずつ開いた画面を日本語で確認する', async ({ page }) => {
@@ -154,15 +194,15 @@ test('本人が解決できる既定画面と、198件の期限切れを20件ず
   await login(page);
   await page.goto('/app/job-copy');
   expect(await page.evaluate(() => navigator.language)).toBe('ja-JP');
-  await expect(page.getByRole('combobox', { name: '担当者', exact: true })).toHaveValue('11');
-  await expect(page.getByRole('combobox', { name: '担当の項目' })).toHaveValue('consultant');
+  await expect(page.getByRole('combobox', { name: '担当者', exact: true })).toHaveValue('合成担当A');
+  await expect(page.getByRole('combobox', { name: '担当の種類' })).toHaveValue('consultant');
   await expect(page).toHaveURL(/owner=11/);
   const cards = page.locator('.jh-todo-cards .jh-card');
   await expect(cards).toHaveCount(7);
   for (const [index, count] of [198, 95, 112, 1, 1, 1, 0].entries()) await expect(cards.nth(index).locator('.jh-count')).toHaveText(`${count}件`);
-  await expect(page.locator('.jh-more').first()).toHaveText('ほかの要対応：満了後も稼働中 0件・初回で成果が出ていない 1件・定期NPSが低い 0件・採用目標に届いていない 0件・採用単価が高い 0件');
+  await expect(page.locator('.jh-go-line')).toHaveText('初回の応募が少ない 1件→ 案件一覧で見る');
   await expect(page.locator('.jh-todo-table')).toHaveCount(0);
-  await expect(page.getByRole('heading', { name: 'まず見るもの' })).toBeInViewport();
+  await expect(page.getByRole('heading', { name: '気になる求人' })).toBeInViewport();
   const boxes = await cards.evaluateAll(elements => elements.map(el => ({ top: el.getBoundingClientRect().top, height: el.getBoundingClientRect().height })));
   expect(new Set(boxes.map(box => Math.round(box.top))).size).toBe(2);
   const filterLayout = await page.locator('.jh-owner').evaluate(el => {
@@ -177,7 +217,7 @@ test('本人が解決できる既定画面と、198件の期限切れを20件ず
   const list = page.getByRole('region', { name: '期限切れの一覧' });
   await expect(list.locator('tbody tr')).toHaveCount(20);
   await expect(list).toContainText('1〜20件 ／ 全198件');
-  await expect(list.locator('tbody tr').first()).toContainText('合成案件1000対応中2026/10/15応募状況を確認する合成担当A');
+  await expect(list.locator('tbody tr').first()).toContainText(/合成案件1000(?: ↗)?合成事業所案件詳細求人一覧対応中2026\/10\/15\d+日過ぎています応募状況を確認する合成担当A/);
   if (dir) await page.locator('.jc-main').screenshot({ path: `${dir}/overdue.png` });
   await list.getByRole('button', { name: '次の20件' }).click();
   await expect(list).toContainText('21〜40件 ／ 全198件');
@@ -189,12 +229,12 @@ test('本人が解決できる既定画面と、198件の期限切れを20件ず
   await expect(page.locator('.jh-todo-table')).toHaveCount(0);
   await page.goForward();
   await expect(list.locator('tbody tr')).toHaveCount(20);
-  await page.locator('.jh-todo-cards').getByRole('button', { name: /契約満了が近い/ }).click();
-  const expiration = page.getByRole('region', { name: '契約満了が近いの一覧' });
+  await page.locator('.jh-todo-cards').getByRole('button', { name: /満了間近/ }).click();
+  const expiration = page.getByRole('region', { name: '満了間近の一覧' });
   await expect(expiration.locator('tbody tr')).toHaveCount(1);
   await expect(expiration).toContainText('2026/11/15');
-  await page.getByRole('button', { name: 'それ以降の予定（154件）' }).click();
-  await expect(page.getByRole('region', { name: 'それ以降の一覧' }).locator('tbody tr')).toHaveCount(20);
+  await page.getByRole('button', { name: 'それ以降の予定 154件' }).click();
+  await expect(page.getByRole('region', { name: 'それ以降の予定の一覧' }).locator('tbody tr')).toHaveCount(20);
 });
 
 test('変更求人の内訳を数え、説明・チップ・絞り込み・集計中の一覧を確認する', async ({ page }) => {
@@ -247,7 +287,7 @@ test('職種の一括指定は URL から引き続き開ける', async ({ page }
   } }));
   await login(page);
   await page.goto('/app/job-copy?view=occupations');
-  await expect(page.getByText('市場と比べる職種を指定する', { exact: true })).toBeVisible();
+  await expect(page.locator('.ob-crumb').getByText('職種の指定', { exact: true })).toBeVisible();
   await expect(page.getByRole('tab', { name: '未指定（0）' })).toBeVisible();
   await expect(page.getByText('職種が未指定の求人はありません。', { exact: true })).toBeVisible();
 });
@@ -264,15 +304,57 @@ test('保存した前の集計と日時をすぐ表示し、新しい集計の�
   await page.route('**/api/job-copy/moc', route => route.fulfill({ json: { schemaVersion: 1, capturedAt: '2026-10-16T00:00:00Z', capture_bundle: { schemaVersion: 1, capturedAt: '2026-10-16T00:00:00Z', jobs: [] }, results: [] } }));
   await login(page);
   await page.goto('/app/job-copy');
-  const card = page.getByRole('button', { name: /直近7日に変更/ });
+  const card = page.locator('.jh-more').getByRole('button', { name: /直近7日に変更/ });
   await expect(card).toHaveText('直近7日に変更 1件');
-  await expect(page.getByText('2026/10/16 00:10 時点の集計です。新しい集計を作っています。')).toBeVisible();
+  // 集計の時点は一覧を開くと出る（カードの下には出さない）。
+  await expect(page.getByText(/時点の集計です。新しい集計を作っています/)).toHaveCount(0);
   await card.click();
   const list = page.getByRole('region', { name: '直近7日に変更の一覧' });
   await expect(list.getByRole('button', { name: '合成の前回求人' })).toBeVisible();
   await expect(list).toContainText('2026/10/16 00:10 時点の集計です。新しい集計を作っています。');
   complete = true;
+  // 0件になっても札は薄く残す（並びを変えない）。
   await expect(card).toHaveText('直近7日に変更 0件');
+  await expect(card).toHaveClass(/is-zero/);
   await expect(list).toContainText('該当する求人はありません。');
   await expect(page.getByText(/時点の集計です。新しい集計を作っています/)).toHaveCount(0);
+});
+
+// 掲載の動きはテスターだけに出す。0 件の案件には、数えている媒体とほかの媒体の掲載を添える。
+test('掲載の動きはテスターにだけ出て、止まっている媒体と数えている媒体が分かる', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1500 });
+  let tester = false;
+  await page.route('**/api/nav', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ json: { ...await response.json(), consulting_tester: tester } });
+  });
+  const none = { last_seen: null, live: null, unseen: 0, accounts: null, stopped: 0, stopped_last_seen: null, stopped_companies: [], pages_gone: 0 };
+  const deal = (id: string) => ({ id, name: `合成案件${id}`, company: `合成事業所${id}` });
+  const moves = {
+    published: [], ended: [['1', '10', null], ['2', '30', null], ['3', '40', 'same']].map(([id, to, replaced]) => ({ id, title: `合成求人${id ?? ''}`, place: '東京都港区', media: 'airwork', deals: [deal(to ?? '')], at: '2026-10-14T00:00:00Z', end_state: 'confirmed', replaced, first_seen: false, steps: [{ at: '2026-09-01T00:00:00Z', label: '掲載中' }, { at: '2026-10-14T00:00:00Z', label: '掲載終了' }] })), returned: [],
+    zero_deals: [{ deal: deal('10'), at: '2026-10-14T00:00:00Z', end_state: 'unknown', ended: 1, elsewhere: ['bruru'], other_deals_live: 3 }, { deal: deal('20'), at: '2026-10-12T00:00:00Z', end_state: 'confirmed', ended: 2, elsewhere: [], other_deals_live: 0 }],
+    zero_unknown: true, confirm_hours: 48, unseen_days: 7,
+    sources: [{ ...none, media: 'hrh', state: 'ok', last_seen: '2026-10-15', live: 12, unseen: 2 }, { ...none, media: 'airwork', state: 'partial', last_seen: '2026-10-15', live: 6, accounts: 4, stopped: 1, stopped_last_seen: '2026-10-09', stopped_companies: ['合成事業所50'] }, { ...none, media: 'reclogi', state: 'ok', last_seen: '2026-10-15', live: 4, pages_gone: 1 }, { ...none, media: 'jobgear', state: 'unread' }, { ...none, media: 'bruru', state: 'not_tracked', last_seen: '2026-10-15', stopped: 2 }],
+  };
+  await page.route('**/api/job-copy/recent-changes*', route => route.fulfill({ json: { status: 'ready', refresh_failed: false, report: { count: 0, listings: [] }, moves } }));
+  await page.route('**/api/job-copy/home*', route => route.fulfill({ json: demoHome }));
+  await login(page);
+  await page.goto('/app/job-copy');
+  await expect(page.getByRole('button', { name: '直近7日に変更 0件', exact: true })).toBeVisible();
+  await expect(page.getByText('掲載の確認（直近7日）')).toHaveCount(0);
+  tester = true;
+  await page.reload();
+  const chips = page.getByRole('group', { name: /掲載の確認（直近7日）|そのほかの掲載の動き/ }).locator('.jc-chip');
+  await expect(chips).toHaveText(['数えている媒体で掲載中が0件になった案件 2件', '掲載が終わった（代わりの求人なし） 2件', '載せ替え・入れ替え 1件', '新しく掲載 分からない', '掲載中に戻った 分からない']);
+  await expect(page.getByRole('list', { name: '媒体ごとの確認した日' }).getByRole('listitem').nth(1)).toContainText('4アカウントのうち1つは取得できていません');
+  // 確かめるものが少なければ、押さなくても出す。0件になった案件の求人は案件の行にまとめる。
+  await expect(page.getByRole('list', { name: '確かめる案件と求人' }).getByRole('listitem')).toHaveCount(3);
+  const shot = process.env.LISTING_MOVES_SCREENSHOT;
+  const panel = page.locator('.jh-panel', { has: page.locator('#jh-look') });
+  if (shot) await panel.screenshot({ path: shot.replace('.png', '-first.png') });
+  await chips.first().click();
+  const list = page.getByRole('region', { name: '数えている媒体で掲載中が0件になった案件の一覧' });
+  await expect(list).toContainText('HRハッカー・AirWork・リクロジの掲載中の求人が');
+  await expect(list.locator('tbody tr td:last-child')).toHaveText(['同じ会社のほかの案件で掲載中 3件・ブルルに同じ会社名の掲載あり', '分からない']);
+  if (shot) await panel.screenshot({ path: shot });
 });

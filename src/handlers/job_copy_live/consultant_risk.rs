@@ -52,6 +52,8 @@ pub(super) async fn read(
     };
     let cq = crate::handlers::call_quality::routes::cq_state()
         .map_err(|_| ReadError(StatusCode::SERVICE_UNAVAILABLE, "consulting_unavailable"))?;
+    // コンサルKPI と同じシートを読むので「見ている」に数える (古ければ取り直す。画面は 120 秒待つので上限付きで待つ)
+    cs::note_view(Some(cs::VIEW_WAIT)).await;
     let sheets = cs::load(&cq.client, &cq.store)
         .await
         .map_err(|_| ReadError(StatusCode::SERVICE_UNAVAILABLE, "consulting_unavailable"))?;
@@ -108,6 +110,8 @@ pub(super) async fn read(
             ));
             row["company"] = json!(snapshot.companies.get(&id).and_then(|c| c.1.as_deref()));
             if let Some(d) = snapshot.deals.get(&id) {
+                row["contract_count"] = json!(super::todo_signals::contract_count(&d.record));
+                row["recontract"] = json!(super::todo_signals::is_recontract(&d.record));
                 row["actionyotei"] = json!(d.assignment.actionyotei);
                 row["actionnaiyou"] =
                     json!(snapshot.action_label(d.assignment.actionnaiyou.as_deref()));

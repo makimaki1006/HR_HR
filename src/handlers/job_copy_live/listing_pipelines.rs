@@ -233,9 +233,23 @@ pub(in crate::handlers::job_copy_live) async fn company_deals(
     let email = authorized_user(&state, &access, &session).await?;
     let service = service(&access)?;
     valid_id(&query.company)?;
-    let ids = service
-        .all_associations("companies", &query.company, "deals")
-        .await?;
+    // 会社に付いている取引の ID の一覧と会社名は変わりにくいので 5 分だけ全員で共有する。
+    // 取引の中身（契約日など）は直した直後に読み直すので、毎回読む。
+    let ids_key = format!("company-deal-ids:{}", query.company);
+    let ids: Vec<String> = match service
+        .page_cache
+        .get(&ids_key)
+        .and_then(|v| serde_json::from_value(v).ok())
+    {
+        Some(ids) => ids,
+        None => {
+            let ids = service
+                .all_associations("companies", &query.company, "deals")
+                .await?;
+            service.page_cache.put(ids_key, json!(ids));
+            ids
+        }
+    };
     let mut records = service
         .batch(
             "deals",
@@ -270,11 +284,19 @@ pub(in crate::handlers::job_copy_live) async fn company_deals(
         &defs,
         snapshot.as_ref().map(|i| i.records.as_slice()),
     );
-    let name = service
-        .batch("companies", std::slice::from_ref(&query.company), &["name"])
-        .await?
-        .first()
-        .and_then(|record| record.value("name").map(str::to_owned));
+    let name_key = format!("company-name:{}", query.company);
+    let name: Option<String> = match service.page_cache.get(&name_key) {
+        Some(cached) => cached.as_str().map(str::to_owned),
+        None => {
+            let name = service
+                .batch("companies", std::slice::from_ref(&query.company), &["name"])
+                .await?
+                .first()
+                .and_then(|record| record.value("name").map(str::to_owned));
+            service.page_cache.put(name_key, json!(name));
+            name
+        }
+    };
     let pipelines: Vec<Value> = DELIVERY_PIPELINES
         .iter()
         .map(|(id, label)| json!({"id": id, "label": label}))

@@ -1,0 +1,17 @@
+diff --git a/src/db/sheets_client.rs b/src/db/sheets_client.rs
+index 08aaa85d..a37d4dca 100644
+--- a/src/db/sheets_client.rs
++++ b/src/db/sheets_client.rs
+@@ -248,7 +248,11 @@ impl SheetsClient {
+ 
+         let url = format!(
+             "{base}/{ss_id}/values/{range}?majorDimension=ROWS&valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING",
+-            base = SHEETS_API,
++            // LOADTEST-LOCAL-PATCH (uncommitted): SHEETS_API_BASE points at the fake Sheets server
++            base = std::env::var("SHEETS_API_BASE")
++                .ok()
++                .filter(|v| v.starts_with("http://") || v.starts_with("https://"))
++                .unwrap_or_else(|| SHEETS_API.to_string()),
+             ss_id = self.spreadsheet_id,
+             range = encoded_range,
+         );

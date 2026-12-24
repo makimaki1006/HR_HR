@@ -111,22 +111,30 @@ pub(super) async fn todo_companies(
 pub(super) async fn todo_publications(
     service: &JobReadService,
     ids: &[String],
-) -> Result<BTreeSet<String>, ReadError> {
+) -> Result<
+    (
+        BTreeSet<String>,
+        BTreeMap<String, super::weekly_benchmark::ListingMeta>,
+    ),
+    ReadError,
+> {
     let mut live = BTreeSet::new();
-    for r in service
-        .batch(
-            "0-420",
-            ids,
-            &[
-                "id_hrhakkaa",
-                "id_airwork",
-                "kyuujin_status",
-                "baitai_genjoukyou_hrhakkaa",
-                "baitai_genjoukyou_airwork",
-            ],
-        )
-        .await?
-    {
+    let mut metas = BTreeMap::new();
+    let properties: Vec<&str> = [
+        "id_hrhakkaa",
+        "id_airwork",
+        "kyuujin_status",
+        "baitai_genjoukyou_hrhakkaa",
+        "baitai_genjoukyou_airwork",
+    ]
+    .into_iter()
+    .chain(super::weekly_benchmark::META_PROPERTIES)
+    .collect();
+    for r in service.batch("0-420", ids, &properties).await? {
+        metas.insert(
+            r.id.clone(),
+            super::weekly_benchmark::ListingMeta::from_record(&r),
+        );
         if ["hrh", "airwork"]
             .iter()
             .any(|media| publication(&r, media).as_deref() == Some("掲載中"))
@@ -134,15 +142,52 @@ pub(super) async fn todo_publications(
             live.insert(r.id);
         }
     }
-    Ok(live)
+    Ok((live, metas))
+}
+/// 求人ごとの職種の区分（応募の分析と同じ区分 `apply_reasons::classify`）と、案件ごとの区分の求人数。索引にある分だけ。
+/// HRハッカーは本文の「Indeed表示職種名」、AirWork は項目「職種」。HubSpot は読まない。
+pub(super) async fn occupation_groups(
+    service: &JobReadService,
+) -> (
+    BTreeMap<String, &'static str>,
+    BTreeMap<String, BTreeMap<&'static str, usize>>,
+) {
+    let mut listings = BTreeMap::new();
+    let mut deals: BTreeMap<String, BTreeMap<&'static str, usize>> = BTreeMap::new();
+    let Some(index) = service.listing_index.state.read().await.snapshot.clone() else {
+        return (listings, deals);
+    };
+    for row in &index.records {
+        let Some(group) = row
+            .summary
+            .occupation
+            .as_deref()
+            .or(row.summary.job_kind.as_deref())
+            .and_then(super::apply_reasons::classify)
+        else {
+            continue;
+        };
+        listings.insert(row.id.clone(), group);
+        for deal in &row.deal_ids {
+            *deals
+                .entry(deal.clone())
+                .or_default()
+                .entry(group)
+                .or_default() += 1;
+        }
+    }
+    (listings, deals)
 }
 pub(super) fn is_delivery(pipeline: Option<&str>) -> bool {
     pipelines::is_delivery(pipeline)
 }
 #[path = "listing_home.rs"]
 mod home;
+#[path = "listing_moves.rs"]
+mod moves;
 pub(super) use home::application_trend;
 pub(super) use home::{read as read_home, refresh_deal};
+pub(super) use moves::attach as attach_moves;
 #[cfg(test)]
 #[path = "listing_cache_tests.rs"]
 mod cache_tests;
@@ -151,9 +196,17 @@ mod cache_tests;
 mod deal_tests;
 #[path = "listing_snapshot.rs"]
 mod snapshot;
+#[path = "listing_upsert.rs"]
+mod upsert;
+pub(super) use upsert::refresh_listing;
+#[cfg(test)]
+pub(super) use upsert::test_support as upsert_test_support;
 
 /// AirWork image URLs, one per line. Written by `scripts/job_copy_airwork_image_urls.py`.
 pub(super) const AW_IMAGES: &str = "aw_kyuujinhyou_gazou";
+/// AirWork の求人票の本文 (12 項目、XLSX の列から作る)。2026-11-24 から夜の取得で書かれる。
+/// 空の求人は今までどおり仕事内容 (`shigotonaiyou`) を本文として扱う。
+pub(super) const AW_BODY: &str = "aw_kyuujinhyou_honbun";
 /// Weekly Indeed (HRハッカー) results as JSON. Written by `scripts/indeed_weekly_import.py`.
 pub(super) const INDEED_WEEKLY_PERF: &str = "indeed_weekly_perf";
 /// Weekly AirWork results as JSON, same shape with `"source":"airwork"`. Filled by a separate sync.
@@ -184,8 +237,11 @@ fn weekly_perf(
         return None;
     }
     let value: Value = serde_json::from_str(raw).ok()?;
-    (value.get("schema_version").and_then(Value::as_u64) == Some(1)
-        && value.get("source").and_then(Value::as_str) == Some(source)
+    // 形式 1（古い形）と 2（応募開始・有料と無料の内訳つき）の両方を読む。行の細かい検査は画面側で項目ごとに行う
+    (matches!(
+        value.get("schema_version").and_then(Value::as_u64),
+        Some(1 | 2)
+    ) && value.get("source").and_then(Value::as_str) == Some(source)
         && job_id.is_none_or(|id| value.get("job_id").and_then(Value::as_str) == Some(id))
         && value.get("rows").is_some_and(Value::is_array))
     .then_some(value)
@@ -198,11 +254,14 @@ const PROPERTIES: &[&str] = &[
     "hs_name",
     "id_hrhakkaa",
     "id_airwork",
+    "id_reclogi",
+    "reclogi_moto_hr_kyuujin_id",
     "airwork_account_login_id",
     "id_shop_hrhakkaa",
     "hrh_kyuujinhyou_honbun",
     "hrh_kyuujinhyou_gazou",
     AW_IMAGES,
+    AW_BODY,
     "todoufuken",
     "shikuchouson",
     "qinwude",
@@ -252,6 +311,9 @@ pub(super) struct ListingsQuery {
     q: Option<String>,
     owner: Option<String>,
     owner_field: Option<String>,
+    /// 職種の一括指定（sort=bulk）だけ: 顧客名が `q` に一致した取引。サーバが埋める。
+    #[serde(skip)]
+    q_company_deals: Option<BTreeSet<String>>,
 }
 // Labels are decoded from a closed set of literals, never borrowed from the saved JSON.
 type IndexLabel = &'static str;
@@ -326,9 +388,16 @@ fn location(value: &str) -> (Option<String>, Option<String>) {
 fn listing(record: &Record) -> Option<Listing> {
     let hrh = record.value("id_hrhakkaa");
     let aw = record.value("id_airwork");
-    let (media, media_job_id, account_id) = match (hrh, aw) {
-        (Some(id), None) => ("hrh", id, record.value("id_shop_hrhakkaa")),
-        (None, Some(id)) => ("airwork", id, record.value("airwork_account_login_id")),
+    let reclogi = record.value("id_reclogi");
+    // 元のHR求人IDは作成経路の印だけ。媒体の求人IDとしては使わない。
+    let pending_reclogi = reclogi.is_none()
+        && record.value("reclogi_moto_hr_kyuujin_id").is_some()
+        && record.value("kyuujin_status") == Some("公開前");
+    let (media, media_job_id, account_id) = match (hrh, aw, reclogi) {
+        (Some(id), None, None) => ("hrh", id, record.value("id_shop_hrhakkaa")),
+        (None, Some(id), None) => ("airwork", id, record.value("airwork_account_login_id")),
+        (None, None, Some(id)) => ("reclogi", id, None),
+        (None, None, None) if pending_reclogi => ("reclogi", "", None),
         _ => return None,
     };
     let (prefecture, municipality) = if media == "hrh" {
@@ -426,6 +495,8 @@ struct IndexState {
     refreshing: bool,
     refresh_failed: bool,
     draft_updates: BTreeMap<String, String>,
+    /// 作り直しの最中に足した・差し替えた求人。作り直しが終わった索引に当て直す。
+    listing_updates: BTreeMap<String, upsert::Upsert>,
     read_count: usize,
     estimated_total: Option<usize>,
     consecutive_failures: usize,
@@ -476,6 +547,15 @@ struct PageListing {
     recent_performance: Option<home::ComparisonRecent>,
 }
 
+/// 求人の本文から読める自社の給与 (給与形態の名前・基本給与の最小・最大。どれも本文の文字のまま)。
+/// 媒体が分からない求人は None。競合調査の記録が保存時点の値として写す。
+pub(super) fn own_salary_text(
+    record: &Record,
+) -> Option<(Option<String>, Option<String>, Option<String>)> {
+    let row = listing(record)?;
+    let summary = deals::summary(record, row.media);
+    Some((summary.salary_kind, summary.salary_min, summary.salary_max))
+}
 /// 職種の指定を書けたら、全件索引の行にも反映する（再構築を待たない）。
 /// `value` は書いた保存値（職種名、または `__none__`）。
 pub(super) async fn update_indeed_title(service: &JobReadService, id: &str, value: &str) {
@@ -645,7 +725,7 @@ async fn read_index_range(
             )
             .await?;
         let page: Page =
-            serde_json::from_value(data.clone()).map_err(|_| fail("hubspot_invalid_response"))?;
+            serde::Deserialize::deserialize(&data).map_err(|_| fail("hubspot_invalid_response"))?;
         if page.results.len() > 100 {
             return Err(fail("hubspot_invalid_response"));
         }
@@ -812,6 +892,13 @@ async fn build_index(
         elapsed_ms = stage.elapsed().as_millis() as u64,
         "job-copy index deal names"
     );
+    // 範囲を並行して読み、読み終えた順に足しているので、並びが作るたびに変わる。
+    // 中身が同じなら同じ控えになるよう (保存し直さないため)、求人 ID の新しい順に固定する。
+    // 画面の並びは表示のときに別に並べ替える。
+    records.sort_by(|a, b| {
+        let key = |id: &str| (id.parse::<u64>().ok(), id.to_owned());
+        key(&b.id).cmp(&key(&a.id))
+    });
     let mut deal_counts = BTreeMap::<String, usize>::new();
     for row in &mut records {
         row.deal_ids = mapping
@@ -855,6 +942,8 @@ pub(super) async fn refresh(
     titles: Vec<String>,
     pause: Duration,
 ) -> Result<(), ReadError> {
+    // メモリ計測: 求人一覧の作り直し 1 回 (HubSpot から全件を読んで索引にする)
+    let _task = crate::mem_watch::task("job_copy.index_build");
     let started = std::time::Instant::now();
     {
         let mut state = cache.state.write().await;
@@ -869,6 +958,10 @@ pub(super) async fn refresh(
     state.refresh_failed = result.is_err();
     match result {
         Ok(mut index) => {
+            // 求人の差し替えを先に当て、その後で案の状態を当てる (差し替えた行にも案の状態が乗るように)。
+            for (id, update) in std::mem::take(&mut state.listing_updates) {
+                upsert::apply(&mut index, &id, &update);
+            }
             for row in &mut index.records {
                 if let Some(status) = state.draft_updates.get(&row.id) {
                     row.draft_status = Some(status.clone());
@@ -892,12 +985,46 @@ pub(super) async fn refresh(
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "job-copy index build failed"
             );
+            // 足した分は前の索引に入っている。次の作り直しは足した後に HubSpot を読む。
+            state.listing_updates.clear();
             state.failed();
             Err(error) // An incomplete build never removes the previous snapshot.
         }
     }
 }
-/// Runs once at startup and every six hours, even when no one opens the screen.
+/// 起動時に控えから復元した索引が `INDEX_TTL` (6 時間) より新しければ、次に作り直すまでの時間。
+/// 古い・控えが無い・時刻が読めないときは None (起動時に作り直す)。
+/// 時刻は控えの `built_at` (中身が HubSpot と同じだと最後に確かめた時刻。画面の「○時点」と同じ値)。
+/// 未来の時刻・24 時間より古い控えは `snapshot::restore` が採らないので、ここには来ない。
+fn restored_wait(built_at: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
+    let built = chrono::DateTime::parse_from_rfc3339(built_at).ok()?;
+    let age = now.signed_duration_since(built).to_std().ok()?;
+    INDEX_TTL.checked_sub(age).filter(|wait| !wait.is_zero())
+}
+/// 復元した索引が新しければ、起動時の作り直しを省く準備をして待つ時間を返す。
+/// 省くときは「最新化中」の印を外し、作り直し用に積んだ差し替えを捨て、ホームの事業所の先読みだけは作り直したときと同じく始める。
+async fn skip_startup_build(cache: &Cache, hs: crate::hubspot::HubSpotClient) -> Option<Duration> {
+    let index = {
+        let mut state = cache.state.write().await;
+        let index = state.snapshot.clone()?;
+        let wait = restored_wait(&index.built_at, chrono::Utc::now())?;
+        state.refreshing = false;
+        // 復元から省く判断までの間に積まれた差し替えは索引に当て済み。作り直しの最中ではないので捨てる
+        // (残すと 6 時間後の作り直しの後に古い値で当て直してしまう)。
+        state.listing_updates.clear();
+        state.draft_updates.clear();
+        tracing::info!(
+            next_build_in_secs = wait.as_secs(),
+            "job-copy index restored copy is recent, skipped the startup build"
+        );
+        (index, wait)
+    };
+    let mut home_service = JobReadService::from_client(hs);
+    home_service.listing_index = cache.clone();
+    home::prefetch(&home_service, &index.0).await;
+    Some(index.1)
+}
+/// Runs at startup (unless the saved copy is recent) and every six hours, even when no one opens the screen.
 /// The worker holds only a Weak cache so dropping the router/service cancels it.
 pub(super) fn start_worker(
     service: &Arc<JobReadService>,
@@ -915,9 +1042,26 @@ pub(super) fn start_worker(
     // Keep the HTTP client, not the cache/service; holding the service here would form a cycle.
     let hs = service.hs.background();
     *worker = Some(tokio::spawn(async move {
-        if let Some(cache) = weak.upgrade() {
-            snapshot::restore(&cache, audit.clone()).await;
-        }
+        // 最後に保存した控え。中身が同じなら作り直しのたびに保存し直さない。
+        let mut saved = match weak.upgrade() {
+            Some(cache) => snapshot::restore(&cache, audit.clone()).await,
+            None => None,
+        };
+        // 控えが 6 時間以内なら起動時に作り直さず、控えの時刻から 6 時間後に作り直す
+        // (2026-11-16 ユーザー決定。ADR-029 の追記)。
+        let restored_wait = match weak.upgrade() {
+            Some(cache) => skip_startup_build(&cache, hs.clone()).await,
+            None => None,
+        };
+        // 起動直後の重い処理は 1 本ずつ (startup_queue)。復元は順番の前に済ませて一覧をすぐ出し、
+        // 順番を待つのは作り直し (と保存) だけ。控えが新しく作り直さないときは待たない。
+        let mut turn = match restored_wait {
+            Some(wait) => {
+                tokio::time::sleep(wait).await;
+                None
+            }
+            None => crate::startup_queue::turn("job_copy.index_build").await,
+        };
         loop {
             let Some(cache) = weak.upgrade() else {
                 return;
@@ -936,13 +1080,15 @@ pub(super) fn start_worker(
             if result.is_ok() {
                 let snapshot = cache.state.read().await.snapshot.clone();
                 if let Some(index) = snapshot {
-                    snapshot::persist(index.clone(), audit.clone()).await;
+                    snapshot::persist(index.clone(), audit.clone(), &mut saved).await;
                     // Attach the shared cache: the worker's temporary service has its own caches.
                     let mut home_service = service.clone();
                     home_service.listing_index = cache.clone();
                     home::prefetch(&home_service, &index).await;
                 }
             }
+            // 順番を手放してから眠る (定期の作り直しは順番待ちをしない)
+            drop(turn.take());
             let delay = if result.is_ok() {
                 INDEX_TTL
             } else {
@@ -958,6 +1104,23 @@ pub(super) fn start_worker(
             tokio::time::sleep(delay).await;
         }
     }));
+}
+/// 顧客名（事業所名）が `q` を含む取引。空白・記号・大小は無視する。
+fn deals_by_company_name(map: &home::CompanyMap, q: &str) -> BTreeSet<String> {
+    let needle = normalize(q);
+    if needle.is_empty() {
+        return BTreeSet::new();
+    }
+    map.deal_company
+        .iter()
+        .filter(|(_, company)| {
+            map.names
+                .get(*company)
+                .and_then(|name| name.as_deref())
+                .is_some_and(|name| normalize(name).contains(&needle))
+        })
+        .map(|(deal, _)| deal.clone())
+        .collect()
 }
 fn indeed_state_matches(row: &Listing, state: Option<&str>) -> bool {
     match state {
@@ -985,7 +1148,12 @@ fn matches_except_state(row: &Listing, query: &ListingsQuery) -> bool {
         && query.exclude_listing.as_ref().is_none_or(|v| &row.id != v)
         && query.q.as_ref().is_none_or(|q| {
             let needle = normalize(q);
-            needle.is_empty() || normalize(row.title.as_deref().unwrap_or("")).contains(&needle)
+            needle.is_empty()
+                || normalize(row.title.as_deref().unwrap_or("")).contains(&needle)
+                || query
+                    .q_company_deals
+                    .as_ref()
+                    .is_some_and(|deals| row.deal_ids.iter().any(|id| deals.contains(id)))
         })
         && query.deal.as_ref().is_none_or(|v| {
             if v == "none" {
@@ -1141,10 +1309,20 @@ fn selected_page(index: &Index, query: &ListingsQuery) -> (usize, Vec<PageListin
         let order = if let Some(order) = field_order {
             order.then_with(id_order)
         } else if query.sort.as_deref() == Some("bulk") {
-            // 職種の一括指定: 掲載中を先に、応募の多い順（同数は番号順）。
+            // 職種の一括指定: 掲載中を先に、直近4週の応募の多い順。4週分そろわない求人（画面の「—」）は
+            // 0件と同じ位置に置く。同数は求人に結び付いた応募の多い順、さらに同数は番号順。
             let not_live = |r: &Listing| r.publication_status.as_deref() != Some("掲載中");
+            let recent = |r: &Listing| {
+                r.perf
+                    .as_ref()
+                    .and_then(|p| p.comparison_recent.as_ref())
+                    .filter(|p| p.period_end <= today)
+                    .and_then(|p| p.applications)
+                    .unwrap_or(0)
+            };
             not_live(a)
                 .cmp(&not_live(b))
+                .then_with(|| recent(b).cmp(&recent(a)))
                 .then_with(|| {
                     b.indexed_application_count
                         .cmp(&a.indexed_application_count)
@@ -1201,6 +1379,53 @@ fn scoped_index(
         !row.deal_ids.is_empty()
     });
     Arc::new(scoped)
+}
+
+/// 選んだ担当（取引のコンサル担当など）の取引に結び付く求人票の番号。絞らないときは None。
+/// 求人一覧の絞り込みと同じ定義（取引の担当 × 求人→取引の結び付き）を使う。
+pub(super) enum ListingScope {
+    Ready(Option<(BTreeSet<String>, Option<String>)>),
+    Preparing,
+}
+pub(super) async fn owner_listing_scope(
+    service: &JobReadService,
+    query: &owner_todo::OwnerQuery,
+    email: &str,
+) -> Result<ListingScope, ReadError> {
+    query.validate()?;
+    // 全員のときは索引も担当の情報も待たない。
+    if (query.owner.is_none() && query.owner_field.is_none())
+        || query.owner.as_deref() == Some("all")
+    {
+        return Ok(ListingScope::Ready(None));
+    }
+    let Some(index) = service.listing_index.state.read().await.snapshot.clone() else {
+        return Ok(ListingScope::Preparing);
+    };
+    let Some(snapshot) = owner_todo::view(service).await.snapshot else {
+        return Ok(ListingScope::Preparing);
+    };
+    let (owner, _) = snapshot.selection(query, email);
+    let Some(owner) = owner else {
+        return Ok(ListingScope::Ready(None));
+    };
+    let field = query.field();
+    let ids = index
+        .records
+        .iter()
+        .filter(|row| {
+            row.deal_ids
+                .iter()
+                .any(|id| snapshot.matches(id, field, Some(owner.as_str())))
+        })
+        .map(|row| row.id.clone())
+        .collect();
+    let name = snapshot
+        .owners
+        .iter()
+        .find(|o| o.id == owner)
+        .map(|o| o.name.clone());
+    Ok(ListingScope::Ready(Some((ids, name))))
 }
 
 pub(super) async fn read(
@@ -1260,7 +1485,7 @@ pub(super) async fn read(
         || query
             .media
             .as_deref()
-            .is_some_and(|v| !["hrh", "airwork"].contains(&v))
+            .is_some_and(|v| !["hrh", "airwork", "reclogi"].contains(&v))
         || query
             .title
             .as_ref()
@@ -1293,15 +1518,46 @@ pub(super) async fn read(
     {
         return Err(ReadError(StatusCode::BAD_REQUEST, "listing_filter_invalid"));
     }
-    if query.deal.as_ref().is_some_and(|id| {
-        id != "none"
-            && (id.split(',').count() > 20
-                || id
-                    .split(',')
-                    .any(|one| !index.deals.iter().any(|d| d.id == one)))
-    }) {
+    if query
+        .deal
+        .as_ref()
+        .is_some_and(|id| id != "none" && id.split(',').count() > 20)
+    {
         return Err(ReadError(StatusCode::BAD_REQUEST, "listing_filter_invalid"));
     }
+    if query.deal.as_ref().is_some_and(|id| {
+        id != "none"
+            && id
+                .split(',')
+                .any(|one| !index.deals.iter().any(|d| d.id == one))
+    }) {
+        // 索引に無い取引（求人が結び付いていない・番号違い）。画面はこの理由で案内を分ける。
+        return Err(ReadError(StatusCode::BAD_REQUEST, "listing_deal_not_found"));
+    }
+    let mut query = query;
+    if query.sort.as_deref() == Some("bulk")
+        && query.q.as_deref().is_some_and(|q| !normalize(q).is_empty())
+    {
+        // 顧客名でも探す。顧客名は全件の索引（担当で絞る前）で作った対応表から引き、
+        // まだ無ければ少しだけ待つ。間に合わなければ求人名だけで探す。
+        let companies = tokio::time::timeout(
+            Duration::from_secs(10),
+            home::load_companies(service, &index),
+        )
+        .await;
+        if let Ok(Ok(map)) = companies {
+            query.q_company_deals = Some(deals_by_company_name(
+                &map,
+                query.q.as_deref().unwrap_or(""),
+            ));
+        }
+    }
+    let selected_deal = query
+        .deal
+        .as_deref()
+        .filter(|id| *id != "none" && !id.contains(','))
+        .and_then(|id| index.deals.iter().find(|d| d.id == id))
+        .map(|d| json!({"id": d.id, "name": d.name}));
     let owner_query = owner_todo::OwnerQuery {
         owner: query.owner.clone(),
         owner_field: query.owner_field.clone(),
@@ -1349,9 +1605,183 @@ pub(super) async fn read(
             "offset":query.offset, "next_offset":next_offset, "titles":index.titles,
             "publication_counts": publication_counts,
             "indeed_title_counts":{"set":counts.0,"none":counts.1,"unset":counts.2},
-            "refreshing":refreshing, "refresh_failed":refresh_failed, "deals":deal_candidates(&index, query.deal_search.as_deref().unwrap_or("")), "no_deal_count":index.records.iter().filter(|r| r.deal_ids.is_empty()).count()
+            "refreshing":refreshing, "refresh_failed":refresh_failed, "deals":deal_candidates(&index, query.deal_search.as_deref().unwrap_or("")), "selected_deal":selected_deal, "no_deal_count":index.records.iter().filter(|r| r.deal_ids.is_empty()).count()
         })),
     ))
+}
+/// 求人一覧の「案件ごと」: 案件に結び付いた求人の媒体の実績（連続した最新 4 週と、その前の 4 週）を、案件と媒体の組ごとに足す。
+/// 求人ごとに最新の 4 週が違う（掲載終了・取り込みの遅れ）ので、案件の中でいちばん新しい 4 週に
+/// そろっている求人だけを足し、そろわない求人の数を返す。HubSpot の応募は今日までの 28 日（案件一覧と同じ）。
+/// 索引と担当の情報だけから作り、HubSpot は呼ばない。
+pub(super) async fn read_deal_metrics(
+    State(state): State<Arc<AppState>>,
+    Extension(access): Extension<Access>,
+    session: Session,
+    Query(query): Query<owner_todo::OwnerQuery>,
+) -> Result<impl IntoResponse, ReadError> {
+    let email = authorized_user(&state, &access, &session).await?;
+    query.validate()?;
+    let service = service(&access)?;
+    let index = service.listing_index.state.read().await.snapshot.clone();
+    let view = owner_todo::work_view(service).await;
+    let (Some(index), Some(snapshot)) = (index, view.snapshot) else {
+        return Ok((
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(json!({"status": if view.failed {"failed"} else {"preparing"}, "rows": []})),
+        ));
+    };
+    let today = owner_todo::today(chrono::Utc::now());
+    let (owner, _) = snapshot.selection(&query, &email);
+    let rows = deal_metric_rows(&index, &snapshot, query.field(), owner.as_deref(), today);
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(
+            json!({"status":"ready","rows":rows,"index_built_at":index.built_at,
+            "applications_status": if view.partial { "preparing" } else { "ready" }}),
+        ),
+    ))
+}
+#[derive(Serialize, Debug, PartialEq)]
+pub(super) struct DealMetricRow {
+    id: String,
+    /// 媒体（hrh / airwork / reclogi）。案件の行は媒体ごとに分ける。
+    media: &'static str,
+    name: Option<String>,
+    company: Option<String>,
+    /// 案件に結び付いた、この媒体の求人の数。
+    listings: usize,
+    /// 足した求人の数（最新の 4 週がそろう求人）。
+    included: usize,
+    /// 実績はあるが最新の 4 週が古い求人（掲載終了・取り込みの遅れ）。
+    older: usize,
+    /// 媒体の実績が無い求人。
+    no_perf: usize,
+    period_start: Option<chrono::NaiveDate>,
+    period_end: Option<chrono::NaiveDate>,
+    recent: home::PerfWindow,
+    previous: home::PerfWindow,
+    /// 足した求人のうち、その数を持たない求人があった項目（recent.clicks など）。
+    partial: Vec<String>,
+    hubspot_recent: Option<i64>,
+    hubspot_previous: Option<i64>,
+}
+fn add_window(
+    total: &mut home::PerfWindow,
+    add: Option<&home::PerfWindow>,
+    label: &str,
+    partial: &mut BTreeSet<String>,
+) {
+    let w = add.cloned().unwrap_or_default();
+    let mut count = |sum: &mut Option<i64>, v: Option<i64>, key: &str| match v {
+        Some(v) => *sum = Some(sum.unwrap_or(0).saturating_add(v)),
+        None => {
+            partial.insert(format!("{label}.{key}"));
+        }
+    };
+    count(&mut total.applications, w.applications, "applications");
+    count(&mut total.impressions, w.impressions, "impressions");
+    count(&mut total.clicks, w.clicks, "clicks");
+    count(&mut total.apply_starts, w.apply_starts, "apply_starts");
+    match w.cost_yen {
+        Some(v) => total.cost_yen = Some(total.cost_yen.unwrap_or(0.0) + v),
+        None => {
+            partial.insert(format!("{label}.cost_yen"));
+        }
+    }
+}
+fn deal_metric_rows(
+    index: &Index,
+    snapshot: &owner_todo::Snapshot,
+    field: &str,
+    owner: Option<&str>,
+    today: chrono::NaiveDate,
+) -> Vec<DealMetricRow> {
+    let mut by_deal: BTreeMap<(&str, &'static str), Vec<&Listing>> = BTreeMap::new();
+    for row in &index.records {
+        let mut seen = BTreeSet::new();
+        for id in &row.deal_ids {
+            if seen.insert(id.as_str()) {
+                by_deal
+                    .entry((id.as_str(), row.media))
+                    .or_default()
+                    .push(row);
+            }
+        }
+    }
+    by_deal
+        .into_iter()
+        .filter_map(|((id, media), rows)| {
+            let work = snapshot.deals.get(id)?;
+            if !is_delivery(work.record.value("pipeline")) || !snapshot.matches(id, field, owner) {
+                return None;
+            }
+            fn recent_of(
+                row: &Listing,
+                today: chrono::NaiveDate,
+            ) -> Option<&home::ComparisonRecent> {
+                row.perf
+                    .as_ref()
+                    .and_then(|p| p.comparison_recent.as_ref())
+                    .filter(|p| p.period_end <= today)
+            }
+            let end = rows
+                .iter()
+                .filter_map(|r| recent_of(r, today))
+                .map(|p| p.period_end)
+                .max();
+            let mut out = DealMetricRow {
+                id: id.to_owned(),
+                media,
+                name: work.record.value("dealname").map(str::to_owned),
+                company: snapshot.companies.get(id).and_then(|c| c.1.clone()),
+                listings: rows.len(),
+                included: 0,
+                older: 0,
+                no_perf: 0,
+                period_start: end.map(|e| e - chrono::Duration::days(27)),
+                period_end: end,
+                recent: home::PerfWindow::default(),
+                previous: home::PerfWindow::default(),
+                partial: vec![],
+                hubspot_recent: super::deal_board::applications_between(
+                    snapshot.facts.get(id),
+                    today - chrono::Duration::days(27),
+                    today,
+                ),
+                hubspot_previous: super::deal_board::applications_between(
+                    snapshot.facts.get(id),
+                    today - chrono::Duration::days(55),
+                    today - chrono::Duration::days(28),
+                ),
+            };
+            let mut partial = BTreeSet::new();
+            for row in &rows {
+                match recent_of(row, today) {
+                    Some(p) if Some(p.period_end) == end => {
+                        out.included += 1;
+                        let now = home::PerfWindow {
+                            applications: p.applications,
+                            cost_yen: p.cost_yen,
+                            impressions: p.impressions,
+                            clicks: p.clicks,
+                            apply_starts: p.apply_starts,
+                        };
+                        add_window(&mut out.recent, Some(&now), "recent", &mut partial);
+                        add_window(
+                            &mut out.previous,
+                            p.previous.as_ref(),
+                            "previous",
+                            &mut partial,
+                        );
+                    }
+                    Some(_) => out.older += 1,
+                    None => out.no_perf += 1,
+                }
+            }
+            out.partial = partial.into_iter().collect();
+            Some(out)
+        })
+        .collect()
 }
 /// Re-read acquired counts after index preparation, without fetching bodies or HubSpot.
 pub(super) async fn read_applications(
@@ -1396,7 +1826,11 @@ pub(super) async fn read_application_dates(
     ];
     properties.extend(super::applicant_reasons::PROPERTIES);
     let pending_labels = service.reason_option_labels();
-    let rows = service.batch("0-421", &applications, &properties).await?;
+    properties.extend(super::deal_summary::IDENTITY_PROPERTIES);
+    // 同じ人の 2 件目以降は数えない（件数・日ごと・応募者構成・応募の理由のすべて）。
+    let rows = super::deal_summary::first_applications(
+        service.batch("0-421", &applications, &properties).await?,
+    );
     let labels = match pending_labels {
         super::PendingLabels::Ready(labels) => labels,
         super::PendingLabels::Reading(mut handle) => {
@@ -1407,33 +1841,83 @@ pub(super) async fn read_application_dates(
                 .flatten()
         }
     };
-    let (days, from_created) = super::deal_summary::days_of(&rows);
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(application_dates_body(&id, &rows, labels.as_ref())),
+    ))
+}
+/// 求人の応募の日別・応募者構成・応募の理由の応答。`rows` は同じ人の 2 件目以降を除いた応募。
+/// 同じ人の見分けに読んだ氏名・電話・メール・生年月日は応答に入れない。
+fn application_dates_body(
+    id: &str,
+    rows: &[Record],
+    labels: Option<&super::applicant_reasons::OptionLabels>,
+) -> Value {
+    let (days, from_created) = super::deal_summary::days_of(rows);
     let (by_date, missing) = super::deal_summary::count_by_date(&days);
     let people: Vec<Value> = rows
         .iter()
         .zip(&days)
         .take(APPLICATION_ROWS_MAX)
         .map(|(r, day)| {
-            json!({"key": super::applicant_reasons::applicant_key(&id, &r.id), "date": day,
+            json!({"key": super::applicant_reasons::applicant_key(id, &r.id), "date": day,
                 "gender": r.value("seibetsu"), "age": r.value("nenrei"),
                 "prefecture": r.value("todoufuken"), "municipality": r.value("shikuchouson")})
         })
         .collect();
     let reasons = super::applicant_reasons::extract_with_labels(
-        &id,
-        &rows,
+        id,
+        rows,
         chrono::Utc::now().to_rfc3339(),
-        labels.as_ref(),
+        labels,
         super::applicant_reasons::OptionLabelsStatus::Unavailable,
     );
-    Ok((
-        [(header::CACHE_CONTROL, "private, no-store")],
-        Json(
-            json!({"listing_id":id,"total":rows.len(),"missing_date":missing,"created_date_count":from_created,"by_date":by_date,
-            "applications":people,"applicant_reasons":reasons,
-            "fetched_at":chrono::Utc::now().to_rfc3339()}),
-        ),
-    ))
+    json!({"listing_id":id,"total":rows.len(),"missing_date":missing,"created_date_count":from_created,"by_date":by_date,
+        "applications":people,"applicant_reasons":reasons,
+        "fetched_at":chrono::Utc::now().to_rfc3339()})
+}
+#[cfg(test)]
+mod application_dates_tests {
+    use super::*;
+
+    #[test]
+    fn repeat_applicant_is_counted_once_and_identity_fields_never_leave() {
+        let rec = |id: &str, day: &str| Record {
+            id: id.into(),
+            properties: [
+                ("yingmuri", day),
+                ("ouboshashimei", "架空 太郎"),
+                ("denwabangou", "090-0000-1111"),
+                ("meeruadoresu", "kakuu@example.test"),
+                ("seinengappi", "1990-04-01"),
+                ("seibetsu", "男性"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), Some(v.to_owned())))
+            .collect(),
+        };
+        let rows = super::super::deal_summary::first_applications(vec![
+            rec("2", "2026-11-05"),
+            rec("1", "2026-11-02"),
+        ]);
+        let body = application_dates_body("598", &rows, None);
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["by_date"], json!({"2026-11-02": 1}));
+        assert_eq!(body["applications"].as_array().unwrap().len(), 1);
+        let text = body.to_string();
+        for secret in [
+            "架空",
+            "090-0000-1111",
+            "kakuu",
+            "example.test",
+            "1990-04-01",
+        ] {
+            assert!(
+                !text.contains(secret),
+                "{secret} must not be in the response"
+            );
+        }
+    }
 }
 const APPLICATION_ROWS_MAX: usize = 2000;
 /// The history of the status properties (公開状況), oldest first, for the listing's 出来事.
@@ -1491,6 +1975,8 @@ struct Version {
     body: String,
     image_urls: Option<Vec<String>>,
     images_registered: Option<bool>,
+    /// 求人票の本文 (全文) なら true。AirWork で仕事内容だけのときは false。
+    full_body: bool,
 }
 #[derive(Deserialize)]
 struct History {
@@ -1571,14 +2057,18 @@ fn versions(
     let properties = if media == "hrh" {
         vec!["hrh_kyuujinhyou_honbun", "hrh_kyuujinhyou_gazou"]
     } else {
-        vec!["shigotonaiyou", AW_IMAGES]
+        if media == "airwork" {
+            vec!["shigotonaiyou", AW_IMAGES, AW_BODY]
+        } else {
+            vec!["shigotonaiyou"]
+        }
     };
     let mut counts = BTreeMap::new();
     let mut events: BTreeMap<chrono::DateTime<chrono::Utc>, BTreeMap<&str, String>> =
         BTreeMap::new();
     for property in &properties {
         let values: Vec<History> = match data["propertiesWithHistory"].get(property) {
-            Some(value) => serde_json::from_value(value.clone())
+            Some(value) => serde::Deserialize::deserialize(value)
                 .map_err(|_| fail("hubspot_invalid_history"))?,
             None => vec![],
         };
@@ -1598,9 +2088,17 @@ fn versions(
     let mut body: Option<String> = None;
     let mut images = None;
     let mut images_registered = None;
+    let mut full_body = media == "hrh";
     let mut result: Vec<Version> = Vec::new();
     for (time, changes) in events {
-        if let Some(value) = changes.get(body_property) {
+        // AirWork は本文の項目が入ってからはそれを使い、仕事内容の変更は版にしない。
+        if let Some(value) = changes.get(AW_BODY).filter(|v| !v.trim().is_empty()) {
+            body = Some(value.clone());
+            full_body = true;
+        } else if let Some(value) = changes
+            .get(body_property)
+            .filter(|_| !full_body || media == "hrh")
+        {
             body = Some(value.clone());
         }
         if let Some(value) = changes.get("hrh_kyuujinhyou_gazou") {
@@ -1623,6 +2121,7 @@ fn versions(
                 body: body.clone(),
                 image_urls: images.clone(),
                 images_registered,
+                full_body,
             });
         }
     }
@@ -1630,12 +2129,16 @@ fn versions(
     Ok((result, counts, may_be_incomplete))
 }
 fn current_body(record: &Record, media: &str) -> Option<Value> {
-    let property = if media == "hrh" {
-        "hrh_kyuujinhyou_honbun"
-    } else {
-        "shigotonaiyou"
+    let aw_body = (media == "airwork")
+        .then(|| record.value(AW_BODY))
+        .flatten()
+        .filter(|v| !v.trim().is_empty());
+    let full_body = media == "hrh" || aw_body.is_some();
+    let body = match aw_body {
+        Some(body) => body,
+        None if media == "hrh" => record.value("hrh_kyuujinhyou_honbun")?,
+        None => record.value("shigotonaiyou")?,
     };
-    let body = record.value(property)?;
     let (images, registered) = if media == "hrh" {
         (
             record.value("hrh_kyuujinhyou_gazou").map(image_urls),
@@ -1643,11 +2146,13 @@ fn current_body(record: &Record, media: &str) -> Option<Value> {
                 .value("hrh_kyuujinhyou_gazou")
                 .map(images_registered_value),
         )
-    } else {
+    } else if media == "airwork" {
         record.value(AW_IMAGES).map_or((None, None), aw_images)
+    } else {
+        (None, None)
     };
     Some(
-        json!({"checked_at":chrono::Utc::now().to_rfc3339(),"body":body,"image_urls":images,"images_registered":registered}),
+        json!({"checked_at":chrono::Utc::now().to_rfc3339(),"body":body,"image_urls":images,"images_registered":registered,"full_body":full_body}),
     )
 }
 // Available observed images can accompany an AirWork body; never relabel them as historical images.
@@ -1797,18 +2302,20 @@ async fn listing_data(
                 (
                     "properties",
                     format!(
-                        "{},{},{},{},{}",
+                        "{},{},{},{},{},{}",
                         PROPERTIES.join(","),
                         INDEED_WEEKLY_PERF,
                         AIRWORK_WEEKLY_PERF,
                         super::super::job_copy_image_bridge::PROPERTY,
-                        crate::job_gen::drafts::PROPERTIES.join(",")
+                        crate::job_gen::drafts::PROPERTIES.join(","),
+                        // 競合調査の月ごとの記録。同じ 1 回の読み取りに項目を足すだけ (呼び出しは増えない)。
+                        super::competitor_record::MONTHLY
                     ),
                 ),
                 (
                     "propertiesWithHistory",
                     format!(
-                        "hrh_kyuujinhyou_honbun,hrh_kyuujinhyou_gazou,shigotonaiyou,kyuujin_status,baitai_genjoukyou_hrhakkaa,baitai_genjoukyou_airwork,{AW_IMAGES},{}",
+                        "hrh_kyuujinhyou_honbun,hrh_kyuujinhyou_gazou,shigotonaiyou,kyuujin_status,baitai_genjoukyou_hrhakkaa,baitai_genjoukyou_airwork,{AW_IMAGES},{AW_BODY},{}",
                         crate::job_gen::drafts::FACTS
                     ),
                 ),
@@ -1831,7 +2338,7 @@ pub(super) async fn read_versions(
         listing_data(service(&access)?, &id, fresh.requested()).await?;
     let data = &*data_arc;
     let record: Record =
-        serde_json::from_value(data.clone()).map_err(|_| fail("hubspot_invalid_response"))?;
+        serde::Deserialize::deserialize(data).map_err(|_| fail("hubspot_invalid_response"))?;
     if record.id != id {
         return Err(fail("hubspot_invalid_response"));
     }
@@ -1839,7 +2346,7 @@ pub(super) async fn read_versions(
         StatusCode::SERVICE_UNAVAILABLE,
         "market_data_unavailable",
     ))?;
-    let row = listing(&record).ok_or(ReadError(
+    let mut row = listing(&record).ok_or(ReadError(
         StatusCode::UNPROCESSABLE_ENTITY,
         "listing_media_unknown",
     ))?;
@@ -1869,26 +2376,36 @@ pub(super) async fn read_versions(
     let draft_revision = crate::job_gen::drafts::revision(&record.properties);
     let (indeed_perf, airwork_perf) = if row.media == "hrh" {
         (indeed_weekly_perf(&record), None)
-    } else {
+    } else if row.media == "airwork" {
         (None, airwork_weekly_perf(&record))
+    } else {
+        (None, None)
     };
     let can_write_drafts = state.audit.is_some() && super::drafts::Writes::from_env().allows(&id);
     // Use the same acquired counts as the list/deal table, across the entire index.
     // An absent index/record/count stays unknown; no additional HubSpot read is needed.
-    let application_count = service(&access)?
-        .listing_index
-        .state
-        .read()
-        .await
-        .snapshot
-        .as_ref()
-        .and_then(|index| index.records.iter().find(|item| item.id == id))
-        .and_then(|item| item.indexed_application_count);
+    // 結び付いた案件も同じ索引から写す（求人1件の読み取りには案件の関連が無く、求人の画面の「顧客・案件」に要る）。
+    let (application_count, indexed_deal_ids) = {
+        let index = service(&access)?.listing_index.state.read().await;
+        let item = index
+            .snapshot
+            .as_ref()
+            .and_then(|index| index.records.iter().find(|item| item.id == id));
+        (
+            item.and_then(|item| item.indexed_application_count),
+            item.map(|item| item.deal_ids.clone()),
+        )
+    };
+    if row.deal_ids.is_empty() {
+        if let Some(ids) = indexed_deal_ids {
+            row.deal_ids = ids;
+        }
+    }
 
     Ok((
         [(header::CACHE_CONTROL, "private, no-store")],
         Json(
-            json!({"current_fields":current_fields,"current_row": super::manual_edit::current_row(&record.properties), "listing":PageListing {listing: row, application_count, recent_performance: None},"versions":versions,"history_counts":counts,"history_may_be_incomplete":may_be_incomplete,"current":current,"current_images":current_images,"current_images_registered":current_images_registered,"drafts":drafts,"draft_revision":draft_revision,"can_write_drafts":can_write_drafts,"draft_history_may_be_incomplete":draft_history_may_be_incomplete,"indeed_weekly_perf":indeed_perf,"airwork_weekly_perf":airwork_perf,"listing_started_on":super::listing_status::day(record.value("koukai_kaishi_nichiji")),"status_history":status_history(data)}),
+            json!({"current_fields":current_fields,"current_row": super::manual_edit::current_row(&record.properties), "listing":PageListing {listing: row, application_count, recent_performance: None},"versions":versions,"history_counts":counts,"history_may_be_incomplete":may_be_incomplete,"current":current,"current_images":current_images,"current_images_registered":current_images_registered,"drafts":drafts,"draft_revision":draft_revision,"can_write_drafts":can_write_drafts,"draft_history_may_be_incomplete":draft_history_may_be_incomplete,"indeed_weekly_perf":indeed_perf,"airwork_weekly_perf":airwork_perf,"listing_started_on":super::listing_status::day(record.value("koukai_kaishi_nichiji")),"status_history":status_history(data),"competitor_monthly":super::competitor_record::monthly(&record)}),
         ),
     ))
 }
@@ -2039,6 +2556,10 @@ mod publication_count_tests {
                         period_end: today,
                         applications: Some(id),
                         cost_yen: Some(id as f64 * 1000.0),
+                        impressions: None,
+                        clicks: None,
+                        apply_starts: None,
+                        previous: None,
                     }),
                     recent_apps: id,
                     recent_cost: 0,
@@ -2475,6 +2996,280 @@ mod tests {
         assert_eq!(ids(q(Some("bulk"), None, Some("事務"))), ["3"]);
     }
     #[test]
+    fn job_copy_bulk_orders_by_recent_four_weeks_then_total() {
+        let today = chrono::Utc::now()
+            .with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).unwrap())
+            .date_naive();
+        let mk = |id: &str, recent: Option<i64>, total: usize| {
+            let record: Record = serde_json::from_value(
+                json!({"id":id,"properties":{"id_hrhakkaa":format!("HR-{id}"),"hs_name":"合成求人","kyuujin_status":"公開中"}}),
+            )
+            .unwrap();
+            let mut row = listing(&record).unwrap();
+            row.indexed_application_count = Some(total);
+            row.perf = recent.map(|apps| home::PerfDigest {
+                latest_end: today,
+                comparison_recent: Some(home::ComparisonRecent {
+                    period_start: today - chrono::Duration::days(27),
+                    period_end: today,
+                    applications: Some(apps),
+                    cost_yen: None,
+                    impressions: None,
+                    clicks: None,
+                    apply_starts: None,
+                    previous: None,
+                }),
+                recent_apps: apps,
+                recent_cost: 0,
+                prev_apps: 0,
+            });
+            row
+        };
+        let index = Index {
+            // 全期間は 1 が多くても、直近4週で並ぶ。同数(3・2)は全期間の多い順。
+            // 4週そろわない 4・6（画面の「—」）は 0件の 5 と同じ位置で、その中は全期間の多い順。
+            records: vec![
+                mk("1", Some(1), 90),
+                mk("2", Some(5), 3),
+                mk("3", Some(5), 8),
+                mk("4", None, 50),
+                mk("5", Some(0), 99),
+                mk("6", None, 10),
+            ],
+            titles: vec![],
+            built_at: "2026-10-10T00:00:00Z".into(),
+            deals: vec![],
+        };
+        let query = ListingsQuery {
+            sort: Some("bulk".into()),
+            ..Default::default()
+        };
+        let (_, page) = selected_page(&index, &query);
+        let got: Vec<_> = page
+            .iter()
+            .map(|r| {
+                (
+                    r.listing.id.as_str(),
+                    r.recent_performance.as_ref().and_then(|p| p.applications),
+                    r.application_count,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("3", Some(5), Some(8)),
+                ("2", Some(5), Some(3)),
+                ("1", Some(1), Some(90)),
+                ("5", Some(0), Some(99)),
+                ("4", None, Some(50)),
+                ("6", None, Some(10)),
+            ]
+        );
+    }
+    #[test]
+    fn job_copy_bulk_search_matches_company_name_and_deal_filter() {
+        let mk = |id: &str, title: &str, deal: &str| {
+            let record: Record = serde_json::from_value(
+                json!({"id":id,"properties":{"id_hrhakkaa":format!("HR-{id}"),"hs_name":title,"kyuujin_status":"公開中"}}),
+            )
+            .unwrap();
+            let mut row = listing(&record).unwrap();
+            row.deal_ids = vec![deal.into()];
+            row
+        };
+        let index = Index {
+            records: vec![
+                mk("1", "配送スタッフ", "801"),
+                mk("2", "事務スタッフ", "802"),
+                mk("3", "合成物流の倉庫", "803"),
+            ],
+            titles: vec![],
+            built_at: "2026-10-10T00:00:00Z".into(),
+            deals: vec![],
+        };
+        let mut map = home::CompanyMap::default();
+        map.deal_company.insert("801".into(), "701".into());
+        map.deal_company.insert("802".into(), "702".into());
+        map.deal_company.insert("803".into(), "703".into());
+        map.names
+            .insert("701".into(), Some("合成 物流株式会社".into()));
+        map.names.insert("702".into(), Some("架空商事".into()));
+        map.names.insert("703".into(), None);
+        let deals = deals_by_company_name(&map, "合成物流");
+        assert_eq!(deals, BTreeSet::from(["801".to_string()]));
+        assert!(deals_by_company_name(&map, " ").is_empty());
+        let ids = |q: ListingsQuery| {
+            selected_page(&index, &q)
+                .1
+                .into_iter()
+                .map(|r| r.listing.id)
+                .collect::<Vec<_>>()
+        };
+        // 顧客名で 1、求人名で 3 が一致する。
+        let query = ListingsQuery {
+            sort: Some("bulk".into()),
+            q: Some("合成物流".into()),
+            q_company_deals: Some(deals),
+            ..Default::default()
+        };
+        assert_eq!(ids(query), ["1", "3"]);
+        // 顧客名の対応表が無ければ求人名だけ。
+        let query = ListingsQuery {
+            sort: Some("bulk".into()),
+            q: Some("合成物流".into()),
+            ..Default::default()
+        };
+        assert_eq!(ids(query), ["3"]);
+        // 取引で絞る。
+        let query = ListingsQuery {
+            sort: Some("bulk".into()),
+            deal: Some("802".into()),
+            ..Default::default()
+        };
+        assert_eq!(ids(query), ["2"]);
+    }
+    #[tokio::test]
+    async fn job_copy_bulk_read_looks_up_company_names_only_for_bulk_and_names_the_deal() {
+        use axum::body::to_bytes;
+        // HubSpot は呼ばない（事業所の対応表は先に入れておく）。呼ばれたら接続に失敗する。
+        let service = Arc::new(JobReadService::for_test("http://127.0.0.1:9".into()));
+        let mk = |id: &str, title: &str, deal: &str| {
+            let record: Record = serde_json::from_value(
+                json!({"id":id,"properties":{"id_hrhakkaa":format!("HR-{id}"),"hs_name":title,"kyuujin_status":"公開中"}}),
+            )
+            .unwrap();
+            let mut row = listing(&record).unwrap();
+            row.deal_ids = vec![deal.into()];
+            row
+        };
+        let deal = |id: &str, name: &str| Deal {
+            id: id.into(),
+            name: Some(name.into()),
+            count: 1,
+            ..Default::default()
+        };
+        let index = Arc::new(Index {
+            records: vec![
+                mk("1", "配送スタッフ", "801"),
+                mk("2", "事務スタッフ", "802"),
+            ],
+            titles: vec![],
+            deals: vec![deal("801", "架空の配送案件"), deal("802", "架空の事務案件")],
+            built_at: "2026-10-12T00:00:00Z".into(),
+        });
+        service.listing_index.state.write().await.snapshot = Some(index.clone());
+        let mut map = home::CompanyMap::default();
+        map.deal_company.insert("801".into(), "701".into());
+        map.deal_company.insert("802".into(), "702".into());
+        map.names
+            .insert("701".into(), Some("架空物流株式会社".into()));
+        map.names.insert("702".into(), Some("架空商事".into()));
+        home::seed_companies(&service, &index, map).await;
+        let access = Access {
+            service: Some(service.clone()),
+            moc_path: None,
+            moc_drive: Ok(None),
+            snapshot_reader: None,
+            snapshot_cache: Arc::default(),
+            resolved_jobs: Arc::default(),
+            images: None,
+            drive_listings: BTreeSet::new(),
+            drive_config_error: None,
+        };
+        let state = super::super::integration_tests::moc_state();
+        let session = Session::new(None, Arc::new(tower_sessions::MemoryStore::default()), None);
+        session
+            .insert(SESSION_USER_KEY, "reader@example.test")
+            .await
+            .unwrap();
+        session
+            .insert(SESSION_LOGIN_METHOD_KEY, LOGIN_METHOD_GOOGLE_OIDC)
+            .await
+            .unwrap();
+        let call = |query: &str| {
+            let (state, access, session) = (state.clone(), access.clone(), session.clone());
+            let uri: axum::http::Uri = format!("http://test/?{query}").parse().unwrap();
+            let query = Query::<ListingsQuery>::try_from_uri(&uri).unwrap();
+            async move {
+                match read(State(state), Extension(access), session, query).await {
+                    Ok(response) => {
+                        let body = to_bytes(response.into_response().into_body(), 65536)
+                            .await
+                            .unwrap();
+                        Ok(serde_json::from_slice::<Value>(&body).unwrap())
+                    }
+                    Err(ReadError(status, code)) => Err((status, code)),
+                }
+            }
+        };
+        let ids = |body: &Value| {
+            body["listings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let q = "q=%E6%9E%B6%E7%A9%BA%E7%89%A9%E6%B5%81"; // 架空物流
+                                                          // 一括指定(sort=bulk)だけ顧客名で一致する。ほかの並びは求人名だけ。
+        assert_eq!(ids(&call(&format!("sort=bulk&{q}")).await.unwrap()), ["1"]);
+        assert!(ids(&call(&format!("sort=title&{q}")).await.unwrap()).is_empty());
+        assert!(ids(&call(q).await.unwrap()).is_empty());
+        // 取引 1 件で絞ると案件名を返す。指定が無い・複数なら返さない。
+        let one = call("sort=bulk&deal=802").await.unwrap();
+        assert_eq!(ids(&one), ["2"]);
+        assert_eq!(
+            one["selected_deal"],
+            json!({"id":"802","name":"架空の事務案件"})
+        );
+        assert_eq!(
+            call("sort=bulk").await.unwrap()["selected_deal"],
+            Value::Null
+        );
+        assert_eq!(
+            call("sort=bulk&deal=801,802").await.unwrap()["selected_deal"],
+            Value::Null
+        );
+        // 索引に無い取引は専用の理由。ほかの誤りは従来の理由。
+        assert_eq!(
+            call("sort=bulk&deal=999").await.unwrap_err(),
+            (StatusCode::BAD_REQUEST, "listing_deal_not_found")
+        );
+        assert_eq!(
+            call("sort=bad").await.unwrap_err(),
+            (StatusCode::BAD_REQUEST, "listing_filter_invalid")
+        );
+    }
+    #[test]
+    fn job_copy_summary_has_job_kind_for_both_media() {
+        let hrh: Record = serde_json::from_value(json!({"id":"1","properties":{"id_hrhakkaa":"HR-1","zhizhong":"一般事務","hrh_kyuujinhyou_honbun":"Indeed表示職種名：事務スタッフ"}})).unwrap();
+        let aw: Record = serde_json::from_value(
+            json!({"id":"2","properties":{"id_airwork":"AW-2","zhizhong":"倉庫管理"}}),
+        )
+        .unwrap();
+        let none: Record =
+            serde_json::from_value(json!({"id":"3","properties":{"id_hrhakkaa":"HR-3"}})).unwrap();
+        let s = summary(&hrh, "hrh");
+        assert_eq!(
+            (s.job_kind.as_deref(), s.occupation.as_deref()),
+            (Some("一般事務"), Some("事務スタッフ"))
+        );
+        let s = summary(&aw, "airwork");
+        assert_eq!(
+            (s.job_kind.as_deref(), s.occupation.as_deref()),
+            (Some("倉庫管理"), Some("倉庫管理"))
+        );
+        let s = summary(&none, "hrh");
+        assert_eq!((s.job_kind, s.occupation), (None, None));
+        // 古い保存データ（job_kind なし）も読める。
+        let old: Summary = serde_json::from_value(json!({"occupation":"配送","location":null,"salary_kind":null,"salary_min":null,"salary_max":null,"hours":null,"holidays":null,"body_changed_at":null})).unwrap();
+        assert_eq!(
+            (old.occupation.as_deref(), old.job_kind),
+            (Some("配送"), None)
+        );
+    }
+    #[test]
     fn job_copy_prefecture_specific_values() {
         assert_eq!(
             location(" 大分県大分市中央町1-1 "),
@@ -2600,9 +3395,14 @@ mod tests {
         assert_eq!(value["rows"][0]["cost_yen"], 1500);
         assert!(indeed_weekly_perf(&rec(json!("not json"))).is_none());
         assert!(indeed_weekly_perf(&rec(json!(
-            r#"{"schema_version":2,"source":"hrhacker","rows":[]}"#
+            r#"{"schema_version":3,"source":"hrhacker","rows":[]}"#
         )))
         .is_none());
+        // 形式 2（応募開始・有料と無料の内訳つき）は読める
+        assert!(indeed_weekly_perf(&rec(json!(
+            r#"{"schema_version":2,"source":"hrhacker","basis":"total","rows":[{"period_start":"2026-10-05","period_end":"2026-10-11","apply_starts":1}]}"#
+        )))
+        .is_some());
         assert!(indeed_weekly_perf(&rec(json!(null))).is_none());
         assert!(indeed_weekly_perf(&rec(json!(" "))).is_none());
     }
@@ -2664,6 +3464,81 @@ mod tests {
                 expected == "不明"
             );
         }
+    }
+    #[test]
+    fn job_copy_reclogi_listings_keep_media_identity() {
+        let make = |id: &str, properties: Value| {
+            serde_json::from_value::<Record>(json!({"id":id,"properties":properties})).unwrap()
+        };
+        let published = listing(&make("301", json!({"id_reclogi":"424242", "hs_name":"合成リクロジ求人", "kyuujin_status":"公開中", "shigotonaiyou":"合成の仕事内容", "qinwude":"東京都新宿区", "baitai_genjoukyou_airwork":"01"}))).unwrap();
+        assert_eq!(
+            (published.media, published.media_job_id.as_str()),
+            ("reclogi", "424242")
+        );
+        assert_eq!(published.publication_status.as_deref(), Some("掲載中"));
+        assert_eq!(published.prefecture.as_deref(), Some("東京都"));
+        let pending = listing(&make(
+            "302",
+            json!({"reclogi_moto_hr_kyuujin_id":"424242", "kyuujin_status":"公開前"}),
+        ))
+        .unwrap();
+        assert_eq!(
+            (pending.media, pending.media_job_id.as_str()),
+            ("reclogi", "")
+        );
+        assert_eq!(pending.publication_status.as_deref(), Some("掲載前"));
+        assert_eq!(pending.account_id, None);
+        assert!(listing(&make(
+            "305",
+            json!({"reclogi_moto_hr_kyuujin_id":"424242", "kyuujin_status":"公開終了"})
+        ))
+        .is_none());
+        for property in ["id_reclogi", "reclogi_moto_hr_kyuujin_id"] {
+            assert!(index_properties().contains(&property));
+        }
+        let raw = json!({"id":"301", "properties":{"id_reclogi":"424242", "shigotonaiyou":"合成の現在の本文", "aw_kyuujinhyou_gazou":"https://example.invalid/other.png"}, "propertiesWithHistory":{"shigotonaiyou":[{"timestamp":"2026-10-01T00:00:00Z", "value":"合成の以前の本文"}], "aw_kyuujinhyou_gazou":[{"timestamp":"2026-10-02T00:00:00Z", "value":"https://example.invalid/other.png"}]}});
+        let record: Record = serde_json::from_value(raw.clone()).unwrap();
+        let current = current_body(&record, "reclogi").unwrap();
+        assert_eq!(current["body"], "合成の現在の本文");
+        assert_eq!(current["image_urls"], Value::Null);
+        let (history, counts, _) = versions(&raw, "reclogi").unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].body, "合成の以前の本文");
+        assert_eq!(history[0].image_urls, None);
+        assert_eq!(counts, BTreeMap::from([("shigotonaiyou".into(), 1)]));
+        assert!(home::PerfDigest::from_record(&record, "reclogi").is_none());
+
+        for properties in [
+            json!({"id_hrhakkaa":"424242"}),
+            json!({"id_airwork":"424242"}),
+        ] {
+            let other = listing(&make("303", properties)).unwrap();
+            assert_ne!(other.media, published.media);
+        }
+        assert!(listing(&make(
+            "304",
+            json!({"id_hrhakkaa":"424242", "id_reclogi":"424242"})
+        ))
+        .is_none());
+        let index = Index {
+            built_at: chrono::Utc::now().to_rfc3339(),
+            records: vec![published, pending],
+            titles: vec![],
+            deals: vec![],
+        };
+        assert_eq!(index.records.len(), 2);
+        assert_eq!(
+            selected_page(
+                &index,
+                &ListingsQuery {
+                    media: Some("reclogi".into()),
+                    ..Default::default()
+                }
+            )
+            .0,
+            2
+        );
+        assert_eq!(index.records[1].media_job_id, "");
     }
     #[test]
     fn job_copy_media_keys_and_unknown_values() {

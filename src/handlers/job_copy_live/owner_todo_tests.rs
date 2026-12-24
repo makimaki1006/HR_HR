@@ -505,16 +505,18 @@ async fn saved_expiration_and_stage_replace_cached_values_and_reject_inflight_re
 
 #[test]
 fn merges_reasons_sorts_count_then_expiration_and_filters_owner() {
-    let mut s = snapshot();
-    for (id, contact) in [("1", "2026-09-16"), ("2", "2026-09-01")] {
-        s.deals
-            .get_mut(id)
-            .unwrap()
-            .record
-            .properties
-            .insert("notes_last_contacted".into(), Some(contact.into()));
-    }
-    let r = s.report(
+    let s = snapshot();
+    // 接触（MTG か60秒超の通話）は記録から渡す。取引の notes_last_contacted は使わない。
+    let meetings = super::super::deal_board::MeetingData {
+        contacts: Some(std::sync::Arc::new(
+            [("1", "2026-09-15"), ("2", "2026-09-01")]
+                .into_iter()
+                .map(|(id, d)| (id.to_owned(), day(d)))
+                .collect(),
+        )),
+        ..Default::default()
+    };
+    let r = s.report_with_metrics(
         &OwnerQuery {
             owner: Some("all".into()),
             ..Default::default()
@@ -522,6 +524,7 @@ fn merges_reasons_sorts_count_then_expiration_and_filters_owner() {
         "",
         day("2026-10-16"),
         false,
+        &meetings,
     );
     let rows = r["signals"].as_array().unwrap();
     assert_eq!(
@@ -833,10 +836,13 @@ async fn restored_facts_keep_their_age_and_remain_visible_during_refresh() {
     let facts = BTreeMap::from([(
         "1".into(),
         super::super::todo_signals::Facts {
+            selections: None,
+            application_days: BTreeMap::new(),
             live: 2,
             unknown_dates: 0,
             days: vec![today(built)],
             listings: None,
+            curves: None,
         },
     )]);
     report_snapshot::persist(
@@ -867,10 +873,10 @@ async fn restored_facts_keep_their_age_and_remain_visible_during_refresh() {
             WorkDeal {
                 record: Record {
                     id: "1".into(),
-                    properties: BTreeMap::from([(
-                        "contract_start_date".into(),
-                        Some("2026-01-01".into()),
-                    )]),
+                    properties: BTreeMap::from([
+                        ("contract_start_date".into(), Some("2026-01-01".into())),
+                        ("pipeline".into(), Some("21596025".into())),
+                    ]),
                 },
                 assignment: Assignment::default(),
             },
@@ -923,10 +929,13 @@ fn measure_synthetic_facts_500_deals_30000_applications() {
             (
                 (i + 800000).to_string(),
                 super::super::todo_signals::Facts {
+                    selections: None,
+                    application_days: BTreeMap::new(),
                     live: 82,
                     unknown_dates: 0,
                     days: (0..60).map(|j| day - chrono::Duration::days(j)).collect(),
                     listings: Some(1),
+                    curves: None,
                 },
             )
         })

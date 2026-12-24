@@ -58,6 +58,9 @@ pub struct GoogleSa {
     private_key: String,
     token_uri: String,
     token: RwLock<Option<(String, u64)>>,
+    /// テストでは Sheets の代わりの受け口へ送る。
+    #[cfg(test)]
+    test_base: Option<String>,
 }
 
 fn epoch_now() -> u64 {
@@ -89,7 +92,34 @@ impl GoogleSa {
             private_key: key.private_key,
             token_uri: key.token_uri.unwrap_or_else(|| TOKEN_URI.to_string()),
             token: RwLock::new(None),
+            #[cfg(test)]
+            test_base: None,
         })
+    }
+
+    /// Google の代わりに `base` へ送る（トークンは取りに行かない）。
+    #[cfg(test)]
+    pub fn for_test(base: String) -> Self {
+        Self {
+            http: reqwest::Client::new(),
+            client_email: "test@example.test".into(),
+            private_key: String::new(),
+            token_uri: String::new(),
+            token: RwLock::new(Some(("test".into(), u64::MAX))),
+            test_base: Some(base),
+        }
+    }
+
+    #[cfg(test)]
+    fn url(&self, url: &str) -> String {
+        match &self.test_base {
+            Some(base) => url.replacen(SHEETS_API, base, 1),
+            None => url.to_string(),
+        }
+    }
+    #[cfg(not(test))]
+    fn url<'a>(&self, url: &'a str) -> &'a str {
+        url
     }
 
     pub fn client_email(&self) -> &str {
@@ -144,14 +174,23 @@ impl GoogleSa {
         if !status.is_success() {
             return Err(GoogleError::Status(status.as_u16()));
         }
-        resp.json().await.map_err(|_| GoogleError::Network)
+        // 受け取った量を数える (Sheets はシート、それ以外の Drive などは other)
+        let peer = if resp.url().host_str() == Some("sheets.googleapis.com") {
+            crate::mem_watch::Peer::Sheets
+        } else {
+            crate::mem_watch::Peer::Other
+        };
+        let body = crate::mem_watch::read_body(peer, resp)
+            .await
+            .map_err(|_| GoogleError::Network)?;
+        serde_json::from_slice(&body).map_err(|_| GoogleError::Network)
     }
 
     pub async fn get(&self, url: &str, query: &[(&str, &str)]) -> Result<Value, GoogleError> {
         let token = self.access_token().await?;
         Self::finish(
             self.http
-                .get(url)
+                .get(self.url(url))
                 .query(query)
                 .bearer_auth(token)
                 .send()
@@ -169,7 +208,7 @@ impl GoogleSa {
         let token = self.access_token().await?;
         Self::finish(
             self.http
-                .post(url)
+                .post(self.url(url))
                 .query(query)
                 .bearer_auth(token)
                 .json(body)
@@ -188,7 +227,7 @@ impl GoogleSa {
         let token = self.access_token().await?;
         Self::finish(
             self.http
-                .put(url)
+                .put(self.url(url))
                 .query(query)
                 .bearer_auth(token)
                 .json(body)

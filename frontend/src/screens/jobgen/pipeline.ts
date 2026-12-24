@@ -14,6 +14,7 @@
 //   ab            {summary, source_text}
 import type { Analysis } from '../../generated/Analysis';
 import type { NormalizeRequest } from '../../generated/NormalizeRequest';
+import type { NormalizeResponse } from '../../generated/NormalizeResponse';
 import type { Persona } from '../../generated/Persona';
 import type { PostFn } from './api';
 import { saveSourceHandoff } from './handoff';
@@ -32,8 +33,12 @@ import {
 } from './state';
 import type { Store } from './store';
 
+/**
+ * 取り込みの準備。`mtgText` は初回MTGの記録 (任意)。あれば抜き書きにして顧客の求人の後ろに付ける。
+ * `body` が null のときは顧客の求人が無く、初回MTGの記録だけから作る。
+ */
 export type NormalizePreparation = () => Promise<
-  { ok: true; body: NormalizeRequest } | { ok: false; message: string }
+  { ok: true; body: NormalizeRequest | null; mtgText?: string } | { ok: false; message: string }
 >;
 
 export interface PipelineController {
@@ -412,7 +417,8 @@ export function createPipelineController({ store, post, now }: ControllerDeps): 
     if (get().running || get().normalizing) return;
     set({ normalizing: true, statusMessage: { kind: 'loading', text: '求人の内容を取り込み中…' } });
     try {
-      let body: NormalizeRequest;
+      let body: NormalizeRequest | null;
+      let mtgText = '';
       if (typeof input === 'function') {
         try {
           const prepared = await input();
@@ -421,6 +427,7 @@ export function createPipelineController({ store, post, now }: ControllerDeps): 
             return;
           }
           body = prepared.body;
+          mtgText = (prepared.mtgText ?? '').trim();
         } catch (e) {
           errStatus(e instanceof Error ? e.message : 'ファイルを読み取れませんでした。ファイルを選び直してください。');
           return;
@@ -428,17 +435,39 @@ export function createPipelineController({ store, post, now }: ControllerDeps): 
       } else {
         body = input;
       }
-      const r = await post('/api/jobgen/normalize', body);
-      if (!r.ok) {
-        errStatus('取り込めませんでした: ' + r.error.message);
+      // 初回MTGの記録は、長ければ求人に関わる発言だけを原文のまま抜き出してから付ける。
+      let digest = '';
+      if (mtgText) {
+        set({ statusMessage: { kind: 'loading', text: '初回MTGの記録から、求人に関わる話を抜き出しています…' } });
+        const d = await post('/api/jobgen/mtg_digest', { mtg_text: mtgText });
+        if (!d.ok) {
+          errStatus('初回MTGの記録を取り込めませんでした: ' + d.error.message);
+          return;
+        }
+        digest = d.data.digest_text;
+      }
+      let jobs: NormalizeResponse['jobs'];
+      if (body) {
+        const r = await post('/api/jobgen/normalize', body);
+        if (!r.ok) {
+          errStatus('取り込めませんでした: ' + r.error.message);
+          return;
+        }
+        jobs = r.data.jobs.filter((j) => (j.source_text || '').trim());
+        if (!jobs.length) {
+          errStatus('求人原文が取得できませんでした。');
+          return;
+        }
+        if (digest) jobs = jobs.map((j) => ({ ...j, source_text: `${j.source_text.trimEnd()}\n\n${digest}` }));
+      } else if (digest) {
+        jobs = [{ title_hint: '', source_text: digest }];
+      } else {
+        errStatus('求人原文を入力してください。');
         return;
       }
-      const jobs = r.data.jobs.filter((j) => (j.source_text || '').trim());
-      if (!jobs.length) {
-        errStatus('求人原文が取得できませんでした。');
-        return;
-      }
-      set((s) => ({ ...resetResults(s), jobs, rawSourceText: body.text, sourceKind: body.kind as InputKind, titleHint: '', sourceText: '', jobTitle: '', normalizing: false, statusMessage: null }));
+      // 保存する元の原文には貼った記録そのものでなく抜き書きを残す (長い文字起こしで HubSpot の項目の上限を超えないように)。
+      const raw = [body?.text ?? '', digest].filter(Boolean).join('\n\n');
+      set((s) => ({ ...resetResults(s), jobs, rawSourceText: raw || undefined, sourceKind: (body?.kind ?? 'free_text') as InputKind, titleHint: '', sourceText: '', jobTitle: '', normalizing: false, statusMessage: null }));
       if (jobs.length === 1) pickJob(0);
     } catch {
       errStatus('取り込みを完了できませんでした。通信状態を確認し、もう一度取り込んでください。');

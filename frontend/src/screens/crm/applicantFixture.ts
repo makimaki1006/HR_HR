@@ -12,6 +12,7 @@ export const applicantQueueFixture: ApplicantQueue = {
   items, total: 2, next_cursor: null,
   pipelines: [{ id: 'fixture', label: '一次対応_BPO', stages: [{ id: '1431574804', label: '朝連絡' }, { id: '1343099551', label: '応募受付' }, { id: 'fixture-filter-grace', label: '足切り猶予期間' }, { id: 'fixture-filter-docs', label: '選考書類待ち' }, { id: 'fixture-filter-call', label: '約束あり連絡' }] }],
   media_options: [{ id: '架空求人サイト', label: '架空求人サイト' }, { id: '架空採用ページ', label: '架空採用ページ' }],
+  phone_more: false,
 };
 const outside: ApplicantRow = { ...first, id: '90003', name: '架空 そら', deal: 'サンプル商店株式会社', stage: '採用済み', stage_id: 'fixture-other-done', appointment: '', date: '2026-10-19' };
 export const applicantAllQueueFixture: ApplicantQueue = {
@@ -40,6 +41,8 @@ export function applicantDetailFixture(id: string, search = window.location.sear
     deals: [{ id: '70001', title: row.deal, deep_link: 'https://app.hubspot.com/contacts/0/record/0-3/70001/', jobcopy_url: null, current: true, fields: [{ label: '取引ステージ', value: '契約中' }, { label: '取引担当者', value: '架空 担当' }, { label: '契約開始日', value: '2026/10/01' }] },
       { id: '70002', title: 'サンプル物流の以前の契約', deep_link: 'https://app.hubspot.com/contacts/0/record/0-3/70002/', jobcopy_url: null, current: false, fields: [{ label: '取引ステージ', value: '解約済み' }] }],
     related_notice: null,
+    callback_notify: new URLSearchParams(search).get('callback') !== 'off',
+    form_link: new URLSearchParams(search).get('form') === 'off' ? null : 'https://docs.google.com/forms/d/e/sample/viewform?usp=pp_url&entry.1=1001-0123456789abcdef',
     row, phone: row.phone, stop_reason: null, deep_link: `https://app.hubspot.com/contacts/0/record/0-421/${row.id}/`,
     jobs: [{ label: row.job, url: 'https://app.hubspot.com/contacts/0/record/0-420/80001/' }],
     sections: [
@@ -58,6 +61,8 @@ export function applicantDetailFixture(id: string, search = window.location.sear
     jobcopy_url: 'https://www.example.com/app/job-copy/fictional-posting',
     sheet_url: id === '90002' ? null : 'https://docs.google.com/spreadsheets/d/fictional-applicants-sheet/edit',
     sheet_embed: id !== '90002',
+    job_address: { address: '東京都千代田区丸の内1丁目', source: '求人票の勤務地' },
+    applicant_address: id === '90002' ? null : '東京都新宿区西新宿2丁目',
   };
 }
 /** 約束架電の通知の架空サンプル。1 件は 5 分前を過ぎ、もう 1 件はまだ先 (帯に出ない)。 */

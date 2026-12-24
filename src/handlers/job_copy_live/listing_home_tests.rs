@@ -521,6 +521,10 @@ fn comparison_recent_uses_exactly_four_completed_week_rows_and_nullable_metrics(
         period_end: date("2026-10-11"),
         applications: Some(10),
         cost_yen: Some(1000.0),
+        impressions: None,
+        clicks: None,
+        apply_starts: None,
+        previous: None,
     };
     assert_eq!(
         PerfDigest::from_json_on(&full, today)
@@ -544,7 +548,7 @@ fn comparison_recent_uses_exactly_four_completed_week_rows_and_nullable_metrics(
             .comparison_recent,
         Some(ComparisonRecent {
             applications: None,
-            ..expected
+            ..expected.clone()
         })
     );
     null["rows"][0]["cost_yen"] = Value::Null;
@@ -566,7 +570,11 @@ fn comparison_recent_uses_exactly_four_completed_week_rows_and_nullable_metrics(
             period_start: date("2026-09-21"),
             period_end: date("2026-10-18"),
             applications: Some(14),
-            cost_yen: Some(1400.0)
+            cost_yen: Some(1400.0),
+            impressions: None,
+            clicks: None,
+            apply_starts: None,
+            previous: None,
         })
     );
     // 旧5週集計は、新しい4週集計と解釈しない。保存形式の後方互換。
@@ -748,4 +756,230 @@ fn consultant_applications_share_home_more_and_week_boundaries() {
     ]);
     assert_eq!(totals["d1"], (12, 20));
     assert_eq!(totals["d2"], (8, 12));
+}
+
+/// 顧客の求人の表の分類（listing_flags.rs）が、担当者で絞ったときも絞らないときも、
+/// 同じ範囲のホームのカード（compute）と同じ求人に同じ分類を付け、同じ数字を返すこと。
+#[tokio::test]
+async fn customer_listing_flags_match_home_cards_with_and_without_owner_scope() {
+    use crate::handlers::job_copy_live::listing_flags::classify_ids;
+    let today = date("2026-10-16");
+    let mut snapshot = owner_todo::Snapshot::default();
+    for (id, owner) in [("d1", "11"), ("d3", "22")] {
+        let record = Record {
+            id: id.into(),
+            properties: [("consultant".into(), Some(owner.into()))]
+                .into_iter()
+                .collect(),
+        };
+        snapshot.deals.insert(
+            id.into(),
+            owner_todo::WorkDeal {
+                assignment: owner_todo::Assignment::from_record(&record),
+                record,
+            },
+        );
+    }
+    let mut records = Vec::new();
+    // 応募1件あたり: 1 = 3,000円, 2 = 1,000円（担当 11）、3・4 = 200円（担当 22）。
+    for (id, deal, prev, recent, cost) in [
+        ("1", "d1", 6, 4, 12_000),
+        ("2", "d1", 10, 10, 10_000),
+        ("3", "d3", 50, 50, 10_000),
+        ("4", "d3", 0, 50, 10_000),
+    ] {
+        let mut row = listing(id, &[deal], "掲載中", "unset", None);
+        row.perf = Some(PerfDigest {
+            latest_end: date("2026-10-15"),
+            recent_apps: recent,
+            prev_apps: prev,
+            recent_cost: cost,
+            comparison_recent: None,
+        });
+        records.push(row);
+    }
+    let service = JobReadService::for_test("http://127.0.0.1:9".into());
+    service.listing_index.state.write().await.snapshot = Some(Arc::new(Index {
+        records: records.clone(),
+        titles: vec![],
+        deals: vec![],
+        built_at: "2026-10-16T00:00:00Z".into(),
+    }));
+    let ids: Vec<String> = ["1", "2", "3", "4"].map(String::from).to_vec();
+    let flags_of = |data: &Value, id: &str| -> Vec<String> {
+        data["flags"][id]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k.as_str().unwrap().to_owned())
+            .collect()
+    };
+    let home_keys = |home: &Home, id: &str| -> Vec<String> {
+        let mut keys: Vec<String> = home
+            .cards
+            .iter()
+            .filter(|card| card.listings.iter().any(|row| row.id == id))
+            .map(|card| card.key.to_owned())
+            .collect();
+        keys.sort();
+        keys
+    };
+    let sorted = |mut keys: Vec<String>| {
+        keys.sort();
+        keys
+    };
+    // 絞らない: 中央値 (200 + 1,000) / 2 = 600円、2倍 = 1,200円。1 は 3,000円で「課金が高い」。
+    let all = classify_ids(&service, &ids, today, None).await;
+    let home = compute(&records, &CompanyMap::default(), today);
+    assert_eq!(home.median_cost_per_app, Some(600));
+    assert_eq!(flags_of(&all, "1"), ["less", "costly"]);
+    for id in ["1", "2", "3", "4"] {
+        assert_eq!(sorted(flags_of(&all, id)), home_keys(&home, id), "{id}");
+        let row = home
+            .cards
+            .iter()
+            .flat_map(|c| &c.listings)
+            .find(|r| r.id == id)
+            .unwrap();
+        assert_eq!(
+            all["numbers"][id]["prev_apps"],
+            json!(row.prev_apps),
+            "{id}"
+        );
+        assert_eq!(
+            all["numbers"][id]["recent_apps"],
+            json!(row.recent_apps),
+            "{id}"
+        );
+        assert_eq!(
+            all["numbers"][id]["recent_cost"],
+            json!(row.recent_cost),
+            "{id}"
+        );
+        assert_eq!(
+            all["numbers"][id]["latest_end"],
+            json!(row.latest_week_end),
+            "{id}"
+        );
+    }
+    // 担当 11 で絞る: 中央値 (1,000 + 3,000) / 2 = 2,000円、2倍 = 4,000円。1 は「課金が高い」にならない。
+    let query = owner_todo::OwnerQuery {
+        owner_field: Some("consultant".into()),
+        owner: Some("11".into()),
+    };
+    let scoped_flags = classify_ids(
+        &service,
+        &ids,
+        today,
+        Some((&snapshot, &query, "reader@example.test")),
+    )
+    .await;
+    let (selected, map) = scoped(
+        &records,
+        &CompanyMap::default(),
+        &snapshot,
+        "consultant",
+        Some("11"),
+    );
+    let home = compute(&selected, &map, today);
+    assert_eq!(home.median_cost_per_app, Some(2000));
+    assert_eq!(flags_of(&scoped_flags, "1"), ["less"]);
+    assert_eq!(flags_of(&scoped_flags, "2"), ["flat"]);
+    for id in ["1", "2"] {
+        assert_eq!(
+            sorted(flags_of(&scoped_flags, id)),
+            home_keys(&home, id),
+            "{id}"
+        );
+    }
+    // 範囲の外の求人は、ホームにも出ないので「判定できない」。
+    assert_eq!(flags_of(&scoped_flags, "3"), ["unknown"]);
+    assert!(home_keys(&home, "3").is_empty());
+}
+
+#[test]
+fn media_weeks_count_every_live_listing_and_split_newer_older_and_no_data() {
+    // 本番の形: Indeed の多くは 10/11 で止まり、一部だけ 11/08、実績の無い求人もある。AirWork は 11/08。
+    let stuck = perf(&[("2026-10-05", "2026-10-11", 100, 1)]);
+    let fresh = perf(&[("2026-11-02", "2026-11-08", 100, 1)]);
+    let old = perf(&[("2026-08-03", "2026-08-09", 100, 1)]);
+    let airwork = |id: &str, perf: Option<&Value>| {
+        let mut row = listing(id, &["d1"], "掲載中", "set", perf);
+        row.media = "airwork";
+        row
+    };
+    let rows = vec![
+        listing("1", &["d1"], "掲載中", "set", Some(&stuck)),
+        listing("2", &["d1"], "掲載中", "set", Some(&stuck)),
+        listing("3", &["d1"], "掲載中", "set", Some(&stuck)),
+        listing("4", &["d1"], "掲載中", "set", Some(&fresh)),
+        listing("5", &["d1"], "掲載中", "set", Some(&old)),
+        listing("6", &["d1"], "掲載中", "set", None),
+        // 掲載終了は数えない
+        listing("7", &["d1"], "掲載終了", "set", Some(&fresh)),
+        airwork("8", Some(&fresh)),
+        airwork("9", Some(&fresh)),
+    ];
+    let home = compute(&rows, &map(), date("2026-11-15"));
+    assert_eq!(
+        home.media_weeks,
+        vec![
+            MediaWeek {
+                label: "Indeed",
+                week_end: Some("2026-10-11".into()),
+                listings: 3,
+                newer: 1,
+                older: 1,
+                no_data: 1,
+                total: 6
+            },
+            MediaWeek {
+                label: "AirWork",
+                week_end: Some("2026-11-08".into()),
+                listings: 2,
+                newer: 0,
+                older: 0,
+                no_data: 0,
+                total: 2
+            },
+        ]
+    );
+}
+
+#[test]
+fn media_weeks_tie_picks_the_newer_week_and_keep_a_media_without_data() {
+    let recent = perf(&[("2026-10-05", "2026-10-11", 100, 1)]);
+    let old = perf(&[("2026-08-03", "2026-08-09", 100, 1)]);
+    let mut aw = listing("3", &["d1"], "掲載中", "set", None);
+    aw.media = "airwork";
+    let rows = vec![
+        listing("1", &["d1"], "掲載中", "set", Some(&recent)),
+        listing("2", &["d1"], "掲載中", "set", Some(&old)),
+        aw,
+    ];
+    let home = compute(&rows, &map(), date("2026-11-15"));
+    assert_eq!(
+        home.media_weeks,
+        vec![
+            MediaWeek {
+                label: "Indeed",
+                week_end: Some("2026-10-11".into()),
+                listings: 1,
+                newer: 0,
+                older: 1,
+                no_data: 0,
+                total: 2
+            },
+            // 実績が 1 件も無い媒体も黙って消さない
+            MediaWeek {
+                label: "AirWork",
+                week_end: None,
+                listings: 0,
+                newer: 0,
+                older: 0,
+                no_data: 1,
+                total: 1
+            },
+        ]
+    );
 }

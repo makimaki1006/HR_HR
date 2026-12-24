@@ -12,42 +12,153 @@ type LastMeetings = HashMap<String, (Option<NaiveDate>, Option<NaiveDate>)>;
 
 #[derive(Default)]
 pub(super) struct MeetingData {
-    pub(super) last: Option<LastMeetings>,
+    pub(super) last: Option<Arc<LastMeetings>>,
     pub(super) as_of: Option<String>,
+    /// 取引ごとの最後の接触日（MTG または60秒超の通話。メールは数えない）。
+    /// 危ない案件・コンサルKPIと同じ `contacts_by_deal` で数える。シートを読めていなければ `None`。
+    pub(super) contacts: Option<Arc<HashMap<String, NaiveDate>>>,
+    /// 取引ごとの最後のメールの日（`CS_メール履歴`。接触には数えない）。
+    pub(super) emails: Option<Arc<HashMap<String, NaiveDate>>>,
+    /// 同じ会社に、案件へ結び付いていないMTG録画がある取引（`cs::unlinked_mtg_deals`）。
+    pub(super) unlinked_mtg: std::collections::HashSet<String>,
 }
+/// シートの取得時刻（MTG・Zoom・通話・メール）。どれかが取り直されたら数え直す。
+type SheetsKey = [Option<std::time::Instant>; 4];
+type Counted = (
+    Option<Arc<LastMeetings>>,
+    Option<Arc<HashMap<String, NaiveDate>>>,
+    Option<Arc<HashMap<String, NaiveDate>>>,
+);
+/// 数えた結果を 1 組だけ覚える（取り直したシートの分で置き換えるので増えない）。
+/// 通話明細（約 2 万行）を画面の要求のたびに数え直さないため。
+static COUNTED: std::sync::Mutex<Option<(SheetsKey, Counted)>> = std::sync::Mutex::new(None);
 impl MeetingData {
     pub(super) async fn cached() -> Self {
         let Ok(state) = crate::handlers::call_quality::routes::cq_state() else {
             return Self::default();
         };
-        // 既存の定期先読みを借りる。画面要求からSheets APIを呼ばない。
-        let mtg = state.store.fresh(cs::SHEET_MTG).await;
-        let meta = state.store.fresh(cs::SHEET_META).await;
-        let zoom = state.store.fresh(cs::SHEET_ZOOM_MTG).await;
+        // 既存の定期先読みを借りる。画面要求からシートの読み込みを待たない (以前どおり手元の値だけ)。
+        // 先読みは見ている人がいる間だけ続くので、この要求も「見ている」に数え、古ければ裏で取り直しを始める (2026-11-16)。
+        cs::note_view(None).await;
+        Self::from_store(&state.store).await
+    }
+    /// 手元のシートで数える。期限 (TTL) を過ぎていても前回の値があればそれで答え、`as_of` はその値の
+    /// データの日付になる (夜のあいだ取り直さなくても、朝いちばんの画面が「不明」にならないように。2026-11-16)。
+    /// 手元に一度も値が無いとき (起動直後など) だけ、接触は「不明」・日付は空。
+    async fn from_store(store: &crate::handlers::call_quality::sheets::SheetStore) -> Self {
+        let mtg = store.latest(cs::SHEET_MTG).await;
+        let meta = store.latest(cs::SHEET_META).await;
+        let zoom = store.latest(cs::SHEET_ZOOM_MTG).await;
+        let call = store.latest(cs::SHEET_CALL).await;
+        let mail = store.latest(cs::SHEET_MAIL_HISTORY).await;
+        let (last, contacts, emails) = counted(
+            mtg.as_deref(),
+            zoom.as_deref(),
+            call.as_deref(),
+            mail.as_deref(),
+        );
+        let pending = store.latest(cs::SHEET_PENDING_RECORDINGS).await;
+        let unlinked_mtg = match (&pending, store.latest(cs::SHEET_DEAL).await) {
+            (Some(pending), Some(deal)) => cs::unlinked_mtg_deals(Some(pending), &deal),
+            _ => Default::default(),
+        };
         Self {
-            last: mtg.as_ref().map(|m| {
-                cs::last_recorded_mtg_by_deal(&cs::factual_mtg(
-                    m,
-                    zoom.as_deref().unwrap_or(&cs::empty_history_sheet()),
-                ))
-            }),
+            last,
             as_of: meta.as_ref().and_then(|m| cs::data_as_of(m)),
+            contacts,
+            emails,
+            unlinked_mtg,
         }
     }
+    /// 案件一覧・要対応で使う接触。MTG の集計対象（リクロジ_納品管理）だけ記録から決める。
+    fn contact(&self, work: &WorkDeal) -> super::todo_signals::Contact {
+        use super::todo_signals::Contact;
+        if work.record.value("pipeline") != Some(MTG_PIPELINE) {
+            return Contact::Unknown;
+        }
+        match &self.contacts {
+            Some(by) => Contact::Last(by.get(&work.record.id).copied()),
+            None => Contact::Unknown,
+        }
+    }
+}
+/// MTG・接触・メールの日付を数える。同じ取得時刻のシートなら前に数えた結果を返す。
+fn counted(
+    mtg: Option<&SheetData>,
+    zoom: Option<&SheetData>,
+    call: Option<&SheetData>,
+    mail: Option<&SheetData>,
+) -> Counted {
+    let key: SheetsKey = [mtg, zoom, call, mail].map(|s| s.map(|s| s.fetched_at));
+    if let Some((saved, result)) = COUNTED.lock().ok().as_deref().and_then(Option::as_ref) {
+        if *saved == key {
+            return result.clone();
+        }
+    }
+    let empty = cs::empty_history_sheet();
+    let factual = mtg.map(|m| cs::factual_mtg(m, zoom.unwrap_or(&empty)));
+    let result: Counted = (
+        factual
+            .as_ref()
+            .map(|m| Arc::new(cs::last_recorded_mtg_by_deal(m))),
+        factual
+            .as_ref()
+            .zip(call)
+            .map(|(m, c)| Arc::new(last_contacts(c, m))),
+        mail.map(|m| Arc::new(last_emails(m))),
+    );
+    if let Ok(mut slot) = COUNTED.lock() {
+        *slot = Some((key, result.clone()));
+    }
+    result
+}
+/// MTG と接触の記録を集めているパイプライン（コンサルKPIの対象。リクロジ_納品管理）。
+const MTG_PIPELINE: &str = "21596025";
+type SheetData = crate::handlers::call_quality::sheets::SheetData;
+fn last_contacts(call: &SheetData, mtg: &SheetData) -> HashMap<String, NaiveDate> {
+    cs::contacts_by_deal(call, mtg)
+        .0
+        .into_iter()
+        .filter_map(|(id, days)| days.last().copied().map(|d| (id, d)))
+        .collect()
+}
+fn last_emails(mail: &SheetData) -> HashMap<String, NaiveDate> {
+    let mut by: HashMap<String, NaiveDate> = HashMap::new();
+    for row in &mail.rows {
+        let deal = mail.get(row, "deal_id").trim();
+        let Some(day) = cs::date10(mail.get(row, "送信日時（JST）")) else {
+            continue;
+        };
+        if deal.is_empty() {
+            continue;
+        }
+        let e = by.entry(deal.to_string()).or_insert(day);
+        if day > *e {
+            *e = day;
+        }
+    }
+    by
 }
 #[derive(Serialize, Deserialize, ts_rs::TS)]
 struct DealBoardReason {
     #[ts(
-        type = "'expiration' | 'contact' | 'stalled' | 'first_contract' | 'nps' | 'target' | 'cpa' | 'mtg'"
+        type = "'expiration' | 'expired' | 'contact' | 'stalled' | 'first_contract' | 'nps' | 'target' | 'cpa' | 'mtg' | 'mtg_gap'"
     )]
     kind: String,
     text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     strong: Option<bool>,
+    /// 「MTGが60日以上空いている」で、同じ会社に案件へ結び付いていないMTG録画があるときだけ true。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    unlinked_mtg: Option<bool>,
 }
 #[derive(Serialize, Deserialize, ts_rs::TS)]
 struct DealBoardRow {
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    application_reasons: Option<super::deal_application_reasons::DealApplicationReasonSummary>,
     id: String,
     name: Option<String>,
     company: Option<String>,
@@ -61,7 +172,15 @@ struct DealBoardRow {
     expiration: Option<String>,
     #[ts(type = "number | null")]
     days_left: Option<i64>,
+    /// 最後の接触（MTG または60秒超の通話。メールは数えない）。
     last_contact: Option<String>,
+    #[serde(default)]
+    #[ts(type = "'ready' | 'outside' | 'unavailable' | 'none'")]
+    contact_status: String,
+    /// 最後のメールの日（接触には数えない。添えて見せるだけ）。
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    last_email: Option<String>,
     last_mtg: Option<String>,
     #[ts(type = "'ready' | 'outside' | 'unavailable' | 'none'")]
     mtg_status: String,
@@ -70,6 +189,18 @@ struct DealBoardRow {
     #[serde(default)]
     #[ts(type = "number | null")]
     recent_applications: Option<i64>,
+    #[ts(type = "number | null")]
+    media_recent_applications: Option<i64>,
+    /// 満了から8週を過ぎた終了済みの取引は応募を数えない。
+    #[serde(default)]
+    applications_out_of_scope: bool,
+    recent_application_ids: Option<Vec<String>>,
+    previous_application_ids: Option<Vec<String>>,
+    unknown_application_ids: Option<Vec<String>>,
+    #[ts(type = "number | null")]
+    previous_applications: Option<i64>,
+    #[ts(type = "number | null")]
+    applications_change: Option<i64>,
     interviews: Option<f64>,
     hires: Option<f64>,
     target: Option<f64>,
@@ -77,6 +208,11 @@ struct DealBoardRow {
     cpa: Option<f64>,
     amount: Option<f64>,
     first_contract: bool,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    contract_count: Option<i64>,
+    #[serde(default)]
+    recontract: bool,
     launch: super::todo_signals::Launch,
     #[serde(default)]
     #[ts(type = "number | null")]
@@ -119,7 +255,7 @@ impl PeriodQuery {
 
 /// 求人票が付いていて応募日がすべて分かる取引だけ、期間内の応募数を返す。
 /// 求人票が無い、または応募日が分からない応募がある取引は数えられないので None。
-fn applications_between(
+pub(super) fn applications_between(
     facts: Option<&super::todo_signals::Facts>,
     from: NaiveDate,
     to: NaiveDate,
@@ -135,6 +271,33 @@ fn applications_between(
             .filter(|d| **d >= from && **d <= to)
             .count() as i64,
     )
+}
+struct ApplicationWindows {
+    recent: Vec<String>,
+    previous: Vec<String>,
+    unknown: Vec<String>,
+}
+
+/// 今日を含む28日、その前の28日。日付不明は両期間から除く。
+fn application_windows(
+    facts: Option<&super::todo_signals::Facts>,
+    today: NaiveDate,
+) -> Option<ApplicationWindows> {
+    let facts = facts?;
+    let (mut recent, mut previous, mut unknown) = (vec![], vec![], vec![]);
+    for (id, day) in &facts.application_days {
+        match day.map(|d| (today - d).num_days()) {
+            Some(0..=27) => recent.push(id.clone()),
+            Some(28..=55) => previous.push(id.clone()),
+            None => unknown.push(id.clone()),
+            _ => {}
+        }
+    }
+    Some(ApplicationWindows {
+        recent,
+        previous,
+        unknown,
+    })
 }
 fn current(record: &Record) -> cs::Deal {
     let text = |key| record.value(key).unwrap_or("").to_owned();
@@ -174,6 +337,8 @@ pub(super) struct Metrics<'a> {
     deals: BTreeMap<String, cs::Deal>,
     medians: [(Option<f64>, usize); 3],
     meetings: &'a MeetingData,
+    // 応募動機の選択肢の定義（全取引で共通。取引ごとには持たない）。
+    selection_options: Option<BTreeMap<String, Vec<Value>>>,
 }
 impl<'a> Metrics<'a> {
     pub(super) fn new(snapshot: &Snapshot, meetings: &'a MeetingData, today: NaiveDate) -> Self {
@@ -184,29 +349,42 @@ impl<'a> Metrics<'a> {
             .collect();
         let population: Vec<_> = deals
             .values()
-            .filter(|d| d.is_active && !d.is_excluded())
+            .filter(|d| d.is_active && !cs::is_excluded_deal(&d.name, &d.stage))
             .cloned()
             .collect();
         Self {
             medians: cpa_band_medians(&population, today),
             deals,
             meetings,
+            selection_options: None,
         }
+    }
+    pub(super) fn with_selection_options(
+        mut self,
+        options: Option<BTreeMap<String, Vec<Value>>>,
+    ) -> Self {
+        self.selection_options = options;
+        self
     }
     pub(super) fn reasons(&self, snapshot: &Snapshot, id: &str, today: NaiveDate) -> Vec<Value> {
         let Some(work) = snapshot.deals.get(id) else {
             return vec![];
         };
         let d = &self.deals[id];
-        let mut reasons = super::todo_signals::reasons(work, snapshot.facts.get(id), today);
+        let mut reasons = super::todo_signals::reasons(
+            work,
+            snapshot.facts.get(id),
+            self.meetings.contact(work),
+            today,
+        );
         if !d.is_active || !listings::is_delivery(work.record.value("pipeline")) {
             return reasons;
         }
         let mut add = |kind: &str, text: &str, strong: bool| {
-            reasons.push(json!({"kind":kind,"text":text,"strong":strong}))
+            reasons.push(json!({"kind":kind,"text":text,"strong":strong}));
         };
         if cs::low_nps(nps(&work.record)) {
-            add("nps", "定期NPSが4以下", false);
+            add("nps", "定期の満足度が4以下", false);
         }
         let established =
             cs::date10(&d.contract_start_date).is_some_and(|st| (today - st).num_days() > 30);
@@ -217,10 +395,28 @@ impl<'a> Metrics<'a> {
         if cs::high_cpa(cs::cpa(d), median) {
             add("cpa", "採用単価が同じ進捗帯の1.5倍以上", false);
         }
+        // 60日以上は「MTGが60日以上空いている」（今日の要対応と同じ基準）、30〜59日は別の印「MTGが30〜59日空いている」。
         if let Some(days) = self.mtg_days(work, today) {
-            let band = cs::mtg_band_for_days(days);
-            if band.is_alert() {
-                add("mtg", band.label(), days >= cs::MTG_GAP_CRITICAL_DAYS);
+            match cs::mtg_band_for_days(days) {
+                cs::MtgBand::Critical => {
+                    add(
+                        "mtg",
+                        &format!("MTGが60日以上空いている（最後のMTGから {days} 日）"),
+                        true,
+                    );
+                    // 同じ会社に、案件へ結び付いていないMTG録画がある（結び付けは人が行う）。
+                    if self.meetings.unlinked_mtg.contains(id) {
+                        if let Some(reason) = reasons.last_mut() {
+                            reason["unlinked_mtg"] = json!(true);
+                        }
+                    }
+                }
+                cs::MtgBand::Yellow => add(
+                    "mtg_gap",
+                    &format!("MTGが30〜59日空いている（最後のMTGから {days} 日）"),
+                    false,
+                ),
+                _ => {}
             }
         }
         reasons
@@ -235,8 +431,7 @@ impl<'a> Metrics<'a> {
         cs::mtg_gap_of(d, last, today).days
     }
     /// ホームの要対応と取引ごとの「次にやること」で使う理由。
-    /// 「MTGが途絶えている」は案件管理で決めた基準（60 日以上）で絞る。
-    /// 案件一覧の印は共有の段階（`reasons`）のまま。
+    /// 「MTGが60日以上空いている」（60 日以上）だけを出し、30〜59 日の「MTGが30〜59日空いている」は案件一覧の印だけにする。
     pub(super) fn todo_reasons(
         &self,
         snapshot: &Snapshot,
@@ -244,16 +439,7 @@ impl<'a> Metrics<'a> {
         today: NaiveDate,
     ) -> Vec<Value> {
         let mut reasons = self.reasons(snapshot, id, today);
-        if reasons.iter().any(|r| r["kind"] == "mtg") {
-            let long_gap = snapshot
-                .deals
-                .get(id)
-                .and_then(|w| self.mtg_days(w, today))
-                .is_some_and(|days| days >= super::todo_signals::MTG_DAYS);
-            if !long_gap {
-                reasons.retain(|r| r["kind"] != "mtg");
-            }
-        }
+        reasons.retain(|r| r["kind"] != "mtg_gap");
         reasons
     }
     fn rows(
@@ -274,22 +460,40 @@ impl<'a> Metrics<'a> {
         period: Option<(NaiveDate, NaiveDate)>,
     ) -> Vec<DealBoardRow> {
         let (owner, _) = snapshot.selection(query, email);
-        snapshot.deals.iter().filter(|(id, work)| snapshot.matches(id, query.field(), owner.as_deref()) && listings::is_delivery(work.record.value("pipeline")) && !self.deals[*id].is_referral()).map(|(id, work)| {
+        snapshot.deals.iter().filter(|(id, work)| snapshot.matches(id, query.field(), owner.as_deref()) && listings::is_delivery(work.record.value("pipeline")) && !cs::is_excluded_deal(work.record.value("dealname").unwrap_or(""), work.record.value("dealstage").unwrap_or(""))).map(|(id, work)| {
+            let windows = application_windows(snapshot.facts.get(id), today);
             let d = &self.deals[id];
             let company = snapshot.companies.get(id);
             let consultant = snapshot.owners.iter().find(|o| Some(o.id.as_str()) == work.assignment.consultant.as_deref());
-            let supported = work.record.value("pipeline") == Some("21596025");
+            let supported = work.record.value("pipeline") == Some(MTG_PIPELINE);
+            let contact = match self.meetings.contact(work) {
+                super::todo_signals::Contact::Last(day) => day,
+                super::todo_signals::Contact::Unknown => None,
+            };
+            let contact_status = if !supported { "outside" } else if self.meetings.contacts.is_none() { "unavailable" } else if contact.is_none() { "none" } else { "ready" };
+            let last_email = self.meetings.emails.as_ref().and_then(|m| m.get(id)).map(|d| d.to_string());
             let last = self.meetings.last.as_ref().and_then(|m| m.get(id)).and_then(|(d, _)| *d);
             let mtg_status = if !supported { "outside" } else if self.meetings.last.is_none() { "unavailable" } else if last.is_none() { "none" } else { "ready" };
             serde_json::from_value(json!({"id":id,"name":work.record.value("dealname"),"company":company.and_then(|c| c.1.as_ref()),
+                "application_reasons":super::deal_application_reasons::summarize(snapshot.facts.get(id),self.selection_options.as_ref(),today),
                 "pipeline":work.record.value("pipeline"),"active":d.is_active,"stage":snapshot.stages.get(&d.stage),
                 "consultant":consultant.map(|o| &o.name),"reasons":self.reasons(snapshot,id,today),
                 "months":contract_month(&d.contract_start_date,today),"expiration":cs::date10(&d.contract_expiration_date).map(|d| d.to_string()),
                 "days_left":cs::date10(&d.contract_expiration_date).map(|d| (d-today).num_days()),
-                "last_contact":work.record.value("notes_last_contacted").and_then(super::owner_todo::date).map(|d| d.to_string()),
+                "last_contact":contact.map(|d| d.to_string()),"contact_status":contact_status,"last_email":last_email,
                 "last_mtg":if supported {last.map(|d| d.to_string())} else {None},"mtg_status":mtg_status,
                 "nps":nps(&work.record),"applications":d.oubo,"interviews":d.mensetu,"hires":d.syoudaku,
+                "recent_applications":windows.as_ref().map(|w| w.recent.len()),
+                "previous_applications":windows.as_ref().map(|w| w.previous.len()),
+                "applications_change":windows.as_ref().map(|w| w.recent.len() as i64-w.previous.len() as i64),
+                "recent_application_ids":windows.as_ref().map(|w| &w.recent),
+                "previous_application_ids":windows.as_ref().map(|w| &w.previous),
+                "unknown_application_ids":windows.as_ref().map(|w| &w.unknown),
+                "media_recent_applications":null,
+                "applications_out_of_scope":!super::todo_signals::eligible(work, today),
                 "first_contract": super::todo_signals::is_first_contract(&work.record),
+                "contract_count": super::todo_signals::contract_count(&work.record),
+                "recontract": super::todo_signals::is_recontract(&work.record),
                 "launch": super::todo_signals::launch(&work.record,snapshot.facts.get(id),today),
                 "listing_count":snapshot.facts.get(id).and_then(|f| f.listings),
                 "zero_applicants":d.is_active && super::todo_signals::zero_applicants(snapshot.facts.get(id)),
@@ -314,10 +518,12 @@ pub(super) async fn read(
     let body = if let Some(snapshot) = view.snapshot.filter(|s| s.complete) {
         let today = owner_todo::today(chrono::Utc::now());
         let meetings = MeetingData::cached().await;
-        let metrics = Metrics::new(&snapshot, &meetings, today);
+        let options = super::apply_reasons::read_options(listings::service(&access)?).await;
+        let metrics = Metrics::new(&snapshot, &meetings, today)
+            .with_selection_options(options.map(|o| o.definitions));
         let mut rows = metrics.rows_in(&snapshot, &query, &email, today, period);
         for row in &mut rows {
-            row.recent_applications = apps
+            row.media_recent_applications = apps
                 .as_ref()
                 .and_then(|(counts, _, _)| counts.get(&row.id))
                 .map(|(_, recent)| *recent);
@@ -379,15 +585,124 @@ mod tests {
     }
     fn meetings(days: i64) -> MeetingData {
         MeetingData {
-            last: Some(HashMap::from([(
+            last: Some(Arc::new(HashMap::from([(
                 "1".into(),
                 (Some(day() - chrono::Duration::days(days)), None),
-            )])),
+            )]))),
             as_of: Some("2026-10-15".into()),
+            contacts: Some(Arc::new(HashMap::from([("1".into(), day())]))),
+            emails: Some(Arc::new(HashMap::new())),
+            unlinked_mtg: Default::default(),
         }
     }
     fn reasons(s: &Snapshot, m: &MeetingData) -> Vec<Value> {
         Metrics::new(s, m, day()).reasons(s, "1", day())
+    }
+    #[test]
+    fn application_windows_include_jst_today_and_exact_28_day_boundaries() {
+        let today = owner_todo::today(
+            chrono::DateTime::parse_from_rfc3339("2026-11-08T15:00:00Z")
+                .unwrap()
+                .to_utc(),
+        );
+        assert_eq!(today.to_string(), "2026-11-09");
+        let values = [
+            ("old", Some("2026-09-14T14:59:59Z")),
+            ("previous_start", Some("2026-09-14T15:00:00Z")),
+            ("previous_end", Some("2026-10-12T14:59:59Z")),
+            ("recent_start", Some("2026-10-12T15:00:00Z")),
+            ("today", Some("2026-11-09T14:59:59Z")),
+            ("future", Some("2026-11-09T15:00:00Z")),
+            ("unknown", None),
+        ];
+        let facts = super::super::todo_signals::Facts {
+            application_days: values
+                .into_iter()
+                .map(|(id, value)| {
+                    (
+                        id.into(),
+                        value
+                            .and_then(super::super::deal_summary::jst_day)
+                            .and_then(|d| owner_todo::date(&d)),
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let ApplicationWindows {
+            recent,
+            previous,
+            unknown,
+        } = application_windows(Some(&facts), today).unwrap();
+        assert_eq!(recent, ["recent_start", "today"]);
+        assert_eq!(previous, ["previous_end", "previous_start"]);
+        assert_eq!(unknown, ["unknown"]);
+        assert!(application_windows(None, today).is_none());
+        let mut s = snapshot(0, "5", "21596025");
+        s.facts.insert("1".into(), facts);
+        let rows = Metrics::new(&s, &MeetingData::default(), today).rows(
+            &s,
+            &OwnerQuery {
+                owner: Some("all".into()),
+                ..Default::default()
+            },
+            "",
+            today,
+        );
+        assert_eq!(rows[0].recent_applications, Some(2));
+        assert_eq!(rows[0].previous_applications, Some(2));
+        assert_eq!(rows[0].applications_change, Some(0));
+        assert!(!rows[0].applications_out_of_scope);
+        assert_eq!(
+            rows[0].unknown_application_ids.as_ref().unwrap(),
+            &["unknown"]
+        );
+    }
+    #[test]
+    fn reason_summary_is_in_rows_and_old_facts_are_pending() {
+        let mut s = snapshot(0, "5", "21596025");
+        let old: super::super::todo_signals::Facts = serde_json::from_value(json!({
+            "live":1,"unknown_dates":0,"days":["2026-09-14"],
+            "application_days":{"a":"2026-09-14"},"listings":1,
+            // 前の版で取引ごとに持っていた定義が残る保存データも読める。
+            "selection_options":{"oubodouki_1":[]}
+        }))
+        .unwrap();
+        s.facts.insert("1".into(), old);
+        let query = OwnerQuery {
+            owner: Some("all".into()),
+            ..Default::default()
+        };
+        let meetings = MeetingData::default();
+        let rows = Metrics::new(&s, &meetings, day()).rows(&s, &query, "", day());
+        assert!(rows[0].application_reasons.is_none());
+        let facts = s.facts.get_mut("1").unwrap();
+        facts.selections = Some(BTreeMap::from([(
+            "a".into(),
+            BTreeMap::from([("oubodouki_1".into(), vec!["休日".into()])]),
+        )]));
+        let options = Some(
+            super::super::apply_reasons::SELECT_PROPERTIES
+                .into_iter()
+                .map(|p| {
+                    (
+                        p.into(),
+                        vec![json!({"value":"休日","label":"休日","display_order":0})],
+                    )
+                })
+                .collect(),
+        );
+        let rows = Metrics::new(&s, &meetings, day())
+            .with_selection_options(options)
+            .rows(&s, &query, "", day());
+        let value = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(value["application_reasons"]["total"], 1);
+        assert_eq!(
+            value["application_reasons"]["answered"],
+            json!([1, 0, 0, 0])
+        );
+        assert_eq!(value["application_reasons"]["top"][0]["label"], "休日");
+        assert_eq!(value["application_reasons"]["top"][0]["counts"], json!([1]));
     }
     #[test]
     fn export_board_types() {
@@ -445,51 +760,243 @@ mod tests {
             .any(|r| r["kind"] == "target"));
     }
     #[test]
-    fn mtg_exact_days_only_sixty_is_strong_even_near_expiry() {
+    fn mtg_sixty_days_is_stopped_and_thirty_to_fifty_nine_is_a_separate_mark() {
         let s = snapshot(120, "5", "21596025");
-        for (days, label, strong) in [
-            (29, None, false),
-            (30, Some("MTGが30〜59日空いている"), false),
-            (59, Some("MTGが30〜59日空いている"), false),
-            (60, Some("MTGが60日以上空いている"), true),
-            (89, Some("MTGが60日以上空いている"), true),
-            (90, Some("MTGが60日以上空いている"), true),
+        for (days, kind, text, strong) in [
+            (29, None, "", false),
+            (
+                30,
+                Some("mtg_gap"),
+                "MTGが30〜59日空いている（最後のMTGから 30 日）",
+                false,
+            ),
+            (
+                59,
+                Some("mtg_gap"),
+                "MTGが30〜59日空いている（最後のMTGから 59 日）",
+                false,
+            ),
+            (
+                60,
+                Some("mtg"),
+                "MTGが60日以上空いている（最後のMTGから 60 日）",
+                true,
+            ),
+            (
+                90,
+                Some("mtg"),
+                "MTGが60日以上空いている（最後のMTGから 90 日）",
+                true,
+            ),
         ] {
             let r = reasons(&s, &meetings(days));
-            let mtg = r.iter().find(|r| r["kind"] == "mtg");
-            assert_eq!(mtg.is_some(), label.is_some(), "days={days}");
-            if let Some(mtg) = mtg {
-                assert_eq!(mtg["strong"], strong);
-                assert_eq!(mtg["text"], label.unwrap());
+            let marks: Vec<_> = r
+                .iter()
+                .filter(|r| r["kind"] == "mtg" || r["kind"] == "mtg_gap")
+                .collect();
+            assert_eq!(marks.len(), usize::from(kind.is_some()), "days={days}");
+            if let Some(kind) = kind {
+                assert_eq!(marks[0]["kind"], kind, "days={days}");
+                assert_eq!(marks[0]["text"], text);
+                assert_eq!(marks[0]["strong"], strong);
             }
         }
     }
     #[test]
-    fn home_todo_mtg_reason_needs_sixty_days_but_deal_board_mark_keeps_shared_bands() {
+    fn home_todo_and_deal_board_count_the_same_stopped_mtg_deals() {
+        // 本番の食い違い（案件一覧 7 件・今日 2 件）の形: 30〜59 日の案件は「MTGが60日以上空いている」に入らない。
         let s = snapshot(120, "5", "21596025");
-        for (days, in_todo) in [
-            (29, false),
-            (30, false),
-            (59, false),
-            (60, true),
-            (89, true),
-            (90, true),
+        for (days, stopped, gap) in [
+            (29, false, false),
+            (30, false, true),
+            (59, false, true),
+            (60, true, false),
+            (90, true, false),
         ] {
             let m = meetings(days);
             let metrics = Metrics::new(&s, &m, day());
-            let has = |v: Vec<Value>| v.iter().any(|r| r["kind"] == "mtg");
-            assert_eq!(
-                has(metrics.todo_reasons(&s, "1", day())),
-                in_todo,
-                "days={days}"
-            );
-            // 案件一覧の印は共有の段階（30 日から）のまま
-            assert_eq!(
-                has(metrics.reasons(&s, "1", day())),
-                days >= 30,
-                "days={days}"
-            );
+            let has = |v: &[Value], k: &str| v.iter().any(|r| r["kind"] == k);
+            let todo = metrics.todo_reasons(&s, "1", day());
+            let board = metrics.reasons(&s, "1", day());
+            assert_eq!(has(&todo, "mtg"), stopped, "days={days}");
+            assert_eq!(has(&board, "mtg"), stopped, "days={days}");
+            assert_eq!(has(&board, "mtg_gap"), gap, "days={days}");
+            assert!(!has(&todo, "mtg_gap"), "days={days}");
         }
+    }
+    fn sheet(header: &[&str], rows: &[&[&str]]) -> SheetData {
+        SheetData {
+            header: header.iter().map(|h| (*h).to_owned()).collect(),
+            rows: rows
+                .iter()
+                .map(|r| r.iter().map(|v| std::sync::Arc::from(*v)).collect())
+                .collect(),
+            fetched_at: std::time::Instant::now(),
+        }
+    }
+    #[test]
+    fn contact_is_mtg_or_call_over_sixty_seconds_and_never_email() {
+        let call = sheet(
+            &["deal_id", "duration_sec", "ts"],
+            &[
+                &["1", "61", "2026-09-05T01:00:00Z"],
+                // 60秒ちょうどは接触にしない。
+                &["1", "60", "2026-10-10T01:00:00Z"],
+                // 日本時間では 10/01。
+                &["2", "300", "2026-09-30T15:30:00Z"],
+            ],
+        );
+        let mtg = sheet(
+            &["deal_id", "開催日"],
+            &[&["1", "2026-09-10"], &["3", "2026-08-01"]],
+        );
+        let mail = sheet(
+            &["deal_id", "送信日時（JST）"],
+            &[&["1", "2026-10-15 10:00:00"], &["1", "2026-10-01 09:00:00"]],
+        );
+        let last = last_contacts(&call, &mtg);
+        assert_eq!(last["1"].to_string(), "2026-09-10");
+        assert_eq!(last["2"].to_string(), "2026-10-01");
+        assert_eq!(last["3"].to_string(), "2026-08-01");
+        assert_eq!(last_emails(&mail)["1"].to_string(), "2026-10-15");
+
+        // 取引の notes_last_contacted（メールを含む今日）が新しくても、記録からの接触で印を立てる。
+        let s = snapshot(120, "5", "21596025");
+        let m = MeetingData {
+            contacts: Some(Arc::new(last)),
+            emails: Some(Arc::new(last_emails(&mail))),
+            ..meetings(10)
+        };
+        let metrics = Metrics::new(&s, &m, day());
+        let contact: Vec<_> = metrics
+            .reasons(&s, "1", day())
+            .into_iter()
+            .filter(|r| r["kind"] == "contact")
+            .collect();
+        assert_eq!(contact.len(), 1);
+        assert_eq!(contact[0]["text"], "最後の接触から 36 日");
+        let q = OwnerQuery {
+            owner: Some("all".into()),
+            ..Default::default()
+        };
+        let row = serde_json::to_value(&metrics.rows(&s, &q, "", day())[0]).unwrap();
+        assert_eq!(row["last_contact"], "2026-09-10");
+        assert_eq!(row["contact_status"], "ready");
+        assert_eq!(row["last_email"], "2026-10-15");
+    }
+    #[tokio::test]
+    async fn expired_sheets_still_answer_with_the_previous_values_and_date() {
+        // 夜のあいだ取り直さず、期限 (60 分) を 2 時間過ぎた前回の値だけが手元にある
+        let store = crate::handlers::call_quality::sheets::SheetStore::new();
+        let old = std::time::Instant::now() - std::time::Duration::from_secs(2 * 3600);
+        let put = |name: &str, mut data: SheetData| {
+            data.fetched_at = old;
+            (name.to_owned(), data)
+        };
+        let sheets = [
+            put(
+                cs::SHEET_CALL,
+                sheet(
+                    &["deal_id", "duration_sec", "ts"],
+                    &[&["7", "120", "2026-11-14T01:00:00Z"]],
+                ),
+            ),
+            put(
+                cs::SHEET_MTG,
+                sheet(&["deal_id", "開催日"], &[&["7", "2026-11-10"]]),
+            ),
+            put(
+                cs::SHEET_MAIL_HISTORY,
+                sheet(
+                    &["deal_id", "送信日時（JST）"],
+                    &[&["7", "2026-11-13 10:00"]],
+                ),
+            ),
+            put(
+                cs::SHEET_META,
+                sheet(
+                    &["key", "value"],
+                    &[&["データ取得時刻(JST)", "2026-11-15 21:30:00"]],
+                ),
+            ),
+        ];
+        for (name, data) in sheets {
+            store.put_for_test(&name, data).await;
+        }
+        assert!(
+            store.fresh(cs::SHEET_CALL).await.is_none(),
+            "期限は切れている"
+        );
+        let m = MeetingData::from_store(&store).await;
+        // 古い日付のまま答える (画面の「○時点」も前回のデータの日付)
+        assert_eq!(m.as_of.as_deref(), Some("2026-11-15 21:30:00"));
+        assert_eq!(m.contacts.as_ref().unwrap()["7"].to_string(), "2026-11-14");
+        assert_eq!(m.last.as_ref().map(|l| l.len()), Some(1));
+        assert_eq!(m.emails.as_ref().unwrap()["7"].to_string(), "2026-11-13");
+        // 手元に一度も値が無いときだけ「不明」(接触は読めていない・日付は空)
+        let empty = crate::handlers::call_quality::sheets::SheetStore::new();
+        let none = MeetingData::from_store(&empty).await;
+        assert!(none.contacts.is_none() && none.as_of.is_none() && none.last.is_none());
+    }
+    #[test]
+    fn counted_dates_are_reused_until_a_sheet_is_fetched_again() {
+        let call = sheet(
+            &["deal_id", "duration_sec", "ts"],
+            &[&["1", "120", "2026-09-05T01:00:00Z"]],
+        );
+        let mtg = sheet(&["deal_id", "開催日"], &[&["1", "2026-09-10"]]);
+        let first = counted(Some(&mtg), None, Some(&call), None);
+        let again = counted(Some(&mtg), None, Some(&call), None);
+        // 同じ取得時刻のシートなら数え直さず、同じ結果（同じ入れ物）を返す。
+        assert!(Arc::ptr_eq(
+            first.1.as_ref().unwrap(),
+            again.1.as_ref().unwrap()
+        ));
+        assert_eq!(again.1.as_ref().unwrap()["1"].to_string(), "2026-09-10");
+        // 通話明細を取り直したら数え直す（覚えるのは 1 組だけ）。
+        let newer = sheet(
+            &["deal_id", "duration_sec", "ts"],
+            &[&["1", "120", "2026-09-20T01:00:00Z"]],
+        );
+        let recounted = counted(Some(&mtg), None, Some(&newer), None);
+        assert!(!Arc::ptr_eq(
+            first.1.as_ref().unwrap(),
+            recounted.1.as_ref().unwrap()
+        ));
+        assert_eq!(recounted.1.as_ref().unwrap()["1"].to_string(), "2026-09-20");
+        // 通話明細が無ければ接触は「読めていない」。
+        assert!(counted(Some(&mtg), None, None, None).1.is_none());
+    }
+    #[test]
+    fn contact_is_not_judged_outside_the_sheet_or_before_it_is_read() {
+        for (pipeline, m, status) in [
+            ("21596025", MeetingData::default(), "unavailable"),
+            ("743961896", meetings(10), "outside"),
+        ] {
+            let s = snapshot(120, "5", pipeline);
+            let metrics = Metrics::new(&s, &m, day());
+            assert!(!metrics
+                .reasons(&s, "1", day())
+                .iter()
+                .any(|r| r["kind"] == "contact"));
+            let q = OwnerQuery {
+                owner: Some("all".into()),
+                ..Default::default()
+            };
+            let row = serde_json::to_value(&metrics.rows(&s, &q, "", day())[0]).unwrap();
+            assert_eq!(row["contact_status"], status);
+            assert_eq!(row["last_contact"], Value::Null);
+        }
+        // 記録を読めていて接触が 1 件も無い取引（開始から 30 日以上）は「接触の記録が無い」。
+        let s = snapshot(120, "5", "21596025");
+        let m = MeetingData {
+            contacts: Some(Arc::new(HashMap::new())),
+            ..meetings(10)
+        };
+        let r = Metrics::new(&s, &m, day()).reasons(&s, "1", day());
+        assert!(r
+            .iter()
+            .any(|r| r["kind"] == "contact" && r["text"] == "接触の記録が無い"));
     }
     #[test]
     fn sheet_failure_outside_pipeline_no_mtg_flags_or_dates_and_contract_values() {

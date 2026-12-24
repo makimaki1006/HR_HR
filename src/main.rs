@@ -10,6 +10,8 @@ use rust_dashboard::{build_app, decompress_db_if_needed, decompress_geojson_if_n
 
 #[tokio::main]
 async fn main() {
+    // 起動直後の重い処理の順番待ち (rust_dashboard::startup_queue) が数える起動の時刻
+    rust_dashboard::startup_queue::mark_process_start();
     dotenvy::dotenv().ok();
 
     tracing_subscriber::fmt()
@@ -20,15 +22,14 @@ async fn main() {
     let port = config.port;
     tracing::info!("Starting hellowork_dashboard on port {}", port);
     tracing::info!(
-        "Auth: internal={}, external={} passwords, domains={:?}, domains_extra={:?}",
-        if config.auth_password.is_empty() && config.auth_password_hash.is_empty() {
+        "Auth: password_login_emails={}, maintenance_hash={}, domains={:?}",
+        config.password_login_emails.len(),
+        if config.auth_password_hash.is_empty() {
             "none"
         } else {
             "set"
         },
-        config.external_passwords.len(),
         config.allowed_domains,
-        config.allowed_domains_extra,
     );
 
     // 2026-08-16: 架電クオリティの Sheets クライアントを起動時に初期化する。
@@ -49,7 +50,12 @@ async fn main() {
         rust_dashboard::handlers::cs_dashboard::prefetch().await;
     });
 
+    rust_dashboard::handlers::cs_dashboard::freshness_watchdog::spawn();
+
+    // メモリ計測 (rust_dashboard::mem_watch): 起動時の 1 回の読み込みも「裏の処理」として数える
+    let task = rust_dashboard::mem_watch::task("startup.geojson");
     decompress_geojson_if_needed();
+    drop(task);
     // I-P0-2: precompress_geojson() の呼び出しを削除 (二重 I/O / dead I/O)
     //   理由: 生成される `static/geojson/*.json.gz` はどこからも参照されない。
     //   GeoJSON 配信は `/api/geojson/{filename}` (handlers/api.rs) が
@@ -65,6 +71,8 @@ async fn main() {
         tracing::info!("HelloWork DB disabled (set HELLOWORK_DB_ENABLED=1 to load)");
         None
     } else {
+        // メモリ計測: 起動時の展開・INDEX 付与・ANALYZE (この分岐の終わりまで)
+        let _task = rust_dashboard::mem_watch::task("startup.hw_db");
         decompress_db_if_needed(&config.hellowork_db_path);
 
         match LocalDb::new(&config.hellowork_db_path) {
@@ -111,6 +119,7 @@ async fn main() {
 
     // Indeed 採用市場データ（分析層・約19MB）。
     // これが無くても他の機能は動くので、読めなければ None にして起動を続ける。
+    let task = rust_dashboard::mem_watch::task("startup.indeed_db");
     decompress_db_if_needed(&config.indeed_db_path);
     let indeed_db = match LocalDb::new(&config.indeed_db_path) {
         Ok(db) => {
@@ -122,6 +131,7 @@ async fn main() {
             None
         }
     };
+    drop(task);
 
     // 3つのTurso接続 (外部統計 / SalesNow / 監査) を tokio::join! で並列初期化する。
     // 各接続は相互に独立しており、cold start 時に直列 await すると 3回分の
@@ -385,10 +395,13 @@ async fn main() {
             tokio::time::sleep(std::time::Duration::from_secs(600)).await;
             loop {
                 let audit_clone = audit_for_purge.clone();
+                // メモリ計測: 監査ログの掃除 1 回 (次の 24 時間の眠りは数えない)
+                let task = rust_dashboard::mem_watch::task("audit.purge");
                 let res = tokio::task::spawn_blocking(move || {
                     rust_dashboard::audit::purge_old_activity(&audit_clone)
                 })
                 .await;
+                drop(task);
                 match res {
                     Ok(Ok(())) => tracing::info!("audit purge completed"),
                     Ok(Err(e)) => tracing::warn!("audit purge failed: {e}"),
@@ -414,6 +427,17 @@ async fn main() {
     rust_dashboard::crm::apo_judge::spawn_worker(state.clone());
     // 応募の日付を管理用カレンダーに載せる (APPLICANT_CALENDAR_ENABLED=1 のときだけ。ADR-037)
     rust_dashboard::crm::applicant_calendar::spawn_worker(state.clone());
+    // 商談後メモの自動投稿 (GAS から移したもの。DEAL_NOTE_ENABLED=1 のときだけ。既定は読むだけ)
+    rust_dashboard::deal_note::spawn_worker(state.clone());
+    // 営業KPI のシートの日次同期 (GitHub Actions から移したもの。SALES_KPI_SYNC_ENABLED=1 のときだけ。既定は数えるだけ)
+    rust_dashboard::sales_kpi_sync::spawn_worker();
+    // コンサルKPI の夜の更新 (Python の夜の更新から移すもの。CONSULTING_SYNC_ENABLED=1 のときだけ。既定は作って数えるだけ)
+    rust_dashboard::consulting_sync::nightly::spawn_worker();
+    // コンサルKPI の日ごとの台帳 (GitHub Actions から移したもの。CONSULTING_SNAPSHOT_ENABLED=1 のときだけ。既定は数えるだけ)
+    rust_dashboard::consulting_snapshot::spawn_worker();
+    rust_dashboard::job_gen::auto::spawn_recover(state.clone());
+    // 取引の担当コンサルの変更を 1 分おきに読み、求人・アポへ写す (既定 ON、HUBSPOT_CONSULTANT_POLL=0 で止める。ADR-039 追記)
+    rust_dashboard::hubspot::consultant_poll::spawn_poller(state.hubspot.clone());
 
     // メモリの使用量を 1 分おきに記録し、急増したら処理中の要求と一緒に出す
     rust_dashboard::mem_watch::spawn();

@@ -27,3 +27,20 @@ export function updateJobCopyQuery(values: Record<string, string | null>, mode: 
   }
   navigateJobCopy(url, mode);
 }
+
+/** 顧客報告のスライドの画面の URL（今の画面の指定に ?report=deal:ID / listing:ID を足す）。 */
+export function reportUrl(target: { scope: 'deal' | 'listing'; id: string }): string {
+  const url = new URL(window.location.href);
+  url.searchParams.set('report', `${target.scope}:${target.id}`);
+  return url.pathname + url.search;
+}
+export function closeReport() {
+  updateJobCopyQuery({ report: null });
+}
+
+// 一覧で分かっている案件名を、案件のページを開いた直後の見出しに使う（読み込みが終わるまでの間）。
+const dealNames = new Map<string, string>();
+export function rememberDealName(id: string, name: string | null | undefined) {
+  if (name?.trim()) dealNames.set(id, name);
+}
+export const knownDealName = (id: string) => dealNames.get(id) ?? '';

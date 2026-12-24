@@ -3,13 +3,13 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseAdminRoute, adminHref } from './route';
 import { ApoBreakdownView, TalkCallsTable, TalkDetailView, TalkPanel, TalkSummaryTable, type TalkRoute } from './TalkPanel';
-import { activePeriod, describeDays, fixtureApo, fixtureCalls, fixtureDetail, fixtureSummary, periodRange, sortPeople, judgeItem, judgeAppointment, donePct } from './talkModel';
+import { activePeriod, callStatusText, describeDays, fixtureApo, fixtureCalls, fixtureDetail, fixtureSummary, periodRange, sortPeople, judgeItem, judgeAppointment, donePct } from './talkModel';
 
 afterEach(cleanup);
 
 const summary = fixtureSummary('2026-10-19', '2026-10-19', '');
 const rowOf = (name: string) => within(screen.getByTestId('talk-table')).getByText(name).closest('tr') as HTMLElement;
-const route = (patch: Partial<TalkRoute> = {}): TalkRoute => ({ view: 'talk', from: '2026-10-19', to: '2026-10-19', team: '', owner: '', call: '', people: '', only: '', cmp_from: '', cmp_to: '', vs_team: '', tab: '', ...patch });
+const route = (patch: Partial<TalkRoute> = {}): TalkRoute => ({ view: 'talk', from: '2026-10-19', to: '2026-10-19', team: '', subteams: '', owner: '', call: '', people: '', only: '', cmp_from: '', cmp_to: '', vs_team: '', tab: '', ...patch });
 
 describe('トークの振り返り: 人ごとの表', () => {
   it('アポ率は小数2桁、印のセルだけ目立たせる', () => {
@@ -24,18 +24,19 @@ describe('トークの振り返り: 人ごとの表', () => {
     expect(hanako[5]?.textContent).toBe('2.27%');
     expect(hanako[5]?.getAttribute('data-flagged')).toBeNull();
     unmount();
-    // トークのタブ: 名前・チーム・判定数・9項目
+    // アポ前のタブ: 名前・チーム・アポ数・判定数・10項目 (日程が決まった後の6項目はアポ後のタブ)
     render(<TalkSummaryTable data={summary} onOpen={() => undefined} tab="talk" />);
     const talk = Array.from(rowOf('サンプル 二郎').querySelectorAll('td'));
-    expect(talk).toHaveLength(12);
-    expect(talk[2]?.textContent).toContain('70');
-    expect(talk[2]?.textContent).toContain('待ち 6 ・ 取れない 4');
-    // 日程を早く出す: 36/45 = 80% が印、受付は 25% で印なし
-    expect(talk[5]?.textContent).toBe('20%できた 9/45本');
-    expect(talk[5]?.getAttribute('data-flagged')).toBe('true');
-    expect(talk[3]?.getAttribute('data-flagged')).toBeNull();
+    expect(talk).toHaveLength(14);
+    expect(talk[2]?.textContent).toBe(jiro[4]?.textContent);
+    expect(talk[3]?.textContent).toContain('70');
+    expect(talk[3]?.textContent).toContain('待ち 6 ・ 取れない 4');
+    // 最初の打診は近々の日: 36/45 = 80% が印、前回の時期と用件は 25% で印なし
+    expect(talk[6]?.textContent).toBe('20%できた 9/45本');
+    expect(talk[6]?.getAttribute('data-flagged')).toBe('true');
+    expect(talk[4]?.getAttribute('data-flagged')).toBeNull();
     // 項目の印は別の人 (断られた後 14/16)
-    expect(Array.from(rowOf('ダミー 三郎').querySelectorAll('td'))[11]?.getAttribute('data-flagged')).toBe('true');
+    expect(Array.from(rowOf('ダミー 三郎').querySelectorAll('td'))[13]?.getAttribute('data-flagged')).toBe('true');
   });
 
   it('発信数にマウスを当てると、発信の内訳が本数と割合で出る（内線 0 件は行ごと出さない）', () => {
@@ -83,22 +84,45 @@ describe('トークの振り返り: 人ごとの表', () => {
     expect(document.querySelectorAll('th.talk-group')).toHaveLength(0);
     unmount();
     render(<TalkSummaryTable data={summary} onOpen={() => undefined} tab="talk" />);
-    const head = screen.getByRole('columnheader', { name: /早く日付を出す/ });
+    const head = screen.getByRole('columnheader', { name: /最初の打診は近々の日で出す/ });
     expect(head.textContent).toContain('この表の全体 43%');
-    expect(head.getAttribute('title')).toContain('資料の全体: できた 19%（話せた電話のうち）');
-    expect(head.getAttribute('title')).toContain('具体的な週・曜日・日');
-    expect(screen.getByRole('columnheader', { name: /既存感/ }).textContent).toContain('この表の全体 64%');
+    expect(head.getAttribute('title')).not.toContain('資料の全体');
+    expect(head.getAttribute('title')).toContain('1週間以内の具体的な日');
+    expect(screen.getByRole('columnheader', { name: /最初の打診は時刻まで出す/ }).textContent).toContain('この表の全体 64%');
     const last = lastCells();
     expect(last.slice(0, 2)).toEqual(['この表の全体', '-']);
-    expect(last[5]).toBe('43%できた 54/125本');
+    expect(last[6]).toBe('43%できた 54/125本');
     // 場面ごとのまとまり
-    expect(Array.from(document.querySelectorAll('th.talk-group')).map(t => `${t.textContent}:${t.getAttribute('colspan') ?? ''}`)).toEqual(['受付:1', '日付の前:5', '断られた後:3']);
+    expect(Array.from(document.querySelectorAll('th.talk-group')).map(t => `${t.textContent}:${t.getAttribute('colspan') ?? ''}`)).toEqual(['入り:2', '最初の打診:3', '断られた後:2', '何の件:2', '断られた後:1']);
+    // 時期改めの項目は本番から外した
+    expect(screen.queryByRole('columnheader', { name: /時期改め/ })).toBeNull();
+    expect(head.querySelector('[data-testid="talk-hearing-basis"]')).toBeNull();
+    expect(screen.getByTestId('talk-hearing-rule').textContent).toContain('先方から相応しい答えが得られた電話の割合');
+    expect(screen.getByTestId('talk-hearing-rule').textContent).toContain('その電話の取引が HubSpot でアポ日確定に入った電話です');
+    cleanup();
+    // アポ後のタブ: 日程が決まった後の6項目。割合の分母を見出しに書く
+    render(<TalkSummaryTable data={summary} onOpen={() => undefined} tab="after" />);
+    expect(Array.from(document.querySelectorAll('th.talk-group')).map(t => `${t.textContent}:${t.getAttribute('colspan') ?? ''}`)).toEqual(['日程が決まった後:6']);
+    const budget = screen.getByRole('columnheader', { name: /^予算/ });
+    expect(budget.querySelector('[data-testid="talk-hearing-basis"]')?.textContent).toBe('日程が決まった電話のうち');
+    expect(budget.getAttribute('title')).toContain('割合は日程が決まった電話のうち、相応しい答えが得られた電話の割合です。');
+    // 予算: 二郎 2/2 本得られず → 0%、全体 8/12 本得られず → 33%
+    expect(budget.textContent).toContain('この表の全体 33%');
+    expect(screen.getByTestId('talk-hearing-rule').textContent).toContain('先方から相応しい答えが得られた電話の割合');
+    // アポのランクの内訳: 花子 S1・A2・B1・C3、四郎は無し、全体は足した値
+    const ranks = screen.getAllByTestId('talk-apo-ranks').map(td => td.textContent);
+    expect(ranks[0]).toBe('S 1A 2B 1C 1判定待ち 0・電話なし 0・取れない 0合計 5 件');
+    expect(ranks[3]).toBe('S 0A 0B 0C 0判定待ち 1・電話なし 0・取れない 0合計 1 件');
+    expect(screen.getByRole('columnheader', { name: /^アポのランク/ }).textContent).toContain('この表の全体 S 3・A 4・B 2・C 2');
+    expect(screen.getByTestId('talk-rank-rule').textContent).toContain('3つ＝S、2つ＝A、1つ＝B、0＝C。聞けていない答えは満たさないとして数えます');
+    // 決め方は「数え方」を開かなくても表の上に出す
+    expect(screen.getByTestId('talk-rank-legend').textContent).toContain('予算が具体額・入社時期が3か月以内・判断する人が本人');
   });
 
   it('色の凡例を表の上に出し、割合はできた割合だと書く', () => {
     render(<TalkSummaryTable data={summary} onOpen={() => undefined} />);
     const legend = screen.getByTestId('talk-legend').textContent;
-    expect(legend).toContain('20 ポイント以上できていない');
+    expect(legend).toContain('できた割合が 50% 未満');
     expect(legend).toContain('5 本以上の人だけ');
     expect(legend).toContain('本数が少ないので色を付けていない');
     expect(legend).toContain('架電数 100 本以上');
@@ -109,7 +133,7 @@ describe('トークの振り返り: 人ごとの表', () => {
   it('判定した本数と対象の本数を並べ、割合は判定した電話の中の割合だと書く', () => {
     render(<TalkSummaryTable data={summary} onOpen={() => undefined} tab="talk" />);
     // 二郎: 判定 70、待ち 6、取れない 4、枠を超えて判定していない 35 → 対象 115
-    const cell = Array.from(rowOf('サンプル 二郎').querySelectorAll('td'))[2]?.textContent ?? '';
+    const cell = Array.from(rowOf('サンプル 二郎').querySelectorAll('td'))[3]?.textContent ?? '';
     expect(cell).toContain('70');
     expect(cell).toContain('対象 115 本');
     const note = screen.getByTestId('talk-sampling').textContent;
@@ -238,10 +262,22 @@ describe('トークの振り返り: 電話の一覧と詳細', () => {
     const rows = screen.getAllByTestId('talk-call-row');
     expect(rows).toHaveLength(6);
     expect(Array.from(rows[0]?.querySelectorAll('td') ?? []).map(td => td.textContent)).toEqual(
-      ['10/19 15:42', '3分32秒', '日程が決まらなかった', '○', '×', '×', '×', '○', '−', '×', '×', '−', '日程の前に「今は募集していないですか」と聞き、「忙しい」と言われて引き下がっています。']);
+      // ランク・先方の答えと直すとよい点は最後の 1 列にまとめる (日程が決まらなかった電話は直すとよい点だけ)
+      ['10/19 15:42', '3分32秒', '日程が決まらなかった', '×', '○', '×', '−', '×', '−', '×', '−', '−', '−', '前回の時期と用件を言っていません。']);
+    // ヒアリングの項目は ○× の列にせず、先方の答えを 1 行で出す (答えが得られなかった項目は「得られず」)
+    expect(screen.getAllByRole('columnheader').map(h => h.textContent)).not.toContain('予算');
+    expect(rows[1]?.querySelector('[data-testid="talk-call-answers"]')?.textContent)
+      .toBe('先方の答え: 入社 3か月以内・職種 現場系・理由 欠員・予算 得られず（未定）・本人が判断者');
+    expect(rows[3]?.querySelector('[data-testid="talk-call-answers"]')).toBeNull();
+    // ランク: 予算は未定・入社時期は3か月以内・判断する人は本人で、満たすのは 2 つなので A。日程が決まらなかった電話は空
+    // ランクの下に、3 つの条件 (予算・時期・判断) のどれを満たしたかを出す
+    expect(rows[1]?.querySelector('[data-testid="talk-call-rank"] .talk-rank')?.textContent).toBe('A');
+    expect(rows[1]?.querySelector('[data-testid="talk-call-rank-checks"]')?.textContent).toBe('予算×時期○判断○');
+    expect(rows[0]?.querySelector('[data-testid="talk-call-rank"]')).toBeNull();
     expect(rows[3]?.textContent).toContain('文字起こし待ち');
-    expect(rows[4]?.textContent).toContain('録音が残っていない');
-    expect(rows[5]?.textContent).toContain('判定できなかった');
+    // 取れない・判定できなかった電話は理由を添える
+    expect(rows[4]?.querySelector('[data-testid="talk-call-status"]')?.textContent).toBe('取れない（録音が残っていません）');
+    expect(rows[5]?.querySelector('[data-testid="talk-call-status"]')?.textContent).toBe('判定できなかった（判定が続けて失敗しました）');
   });
 
   it('できていない根拠の発言に色が付き、営業と先方を見分けられる', () => {
@@ -249,20 +285,80 @@ describe('トークの振り返り: 電話の一覧と詳細', () => {
     const turns = screen.getAllByTestId('talk-turn');
     expect(turns).toHaveLength(10);
     const marked = turns.filter(t => t.getAttribute('data-evidence') === 'true').map(t => t.textContent);
-    expect(marked).toHaveLength(3); // 発言 5・7・9
-    expect(marked[0]).toContain('できていない根拠: 日付の前に需要を聞かない');
+    expect(marked).toHaveLength(5); // 発言 4・5・7・8・9
+    expect(marked[1]).toContain('できていない根拠: 日付の前に需要を聞かない');
     expect(turns[4]?.className).toContain('rep');
     expect(turns[5]?.className).toContain('customer');
     expect(turns[4]?.textContent).toContain('営業');
     expect(turns[5]?.textContent).toContain('先方');
-    expect(screen.getByText(/別の週・日をもう1回出す/).textContent).toContain('次に言うとよいこと');
+    expect(screen.getByText(/30 分で終わるようにします/).textContent).toContain('次に言うとよいこと');
     expect(screen.getByRole('link', { name: 'HubSpot で開く' }).getAttribute('href')).toContain('hubspot.com');
+  });
+
+  it('詳細では、ヒアリングの項目を場面ごとに分けて先方の答えを出す', () => {
+    const { unmount } = render(<TalkDetailView data={fixtureDetail('fx-9001-2')} />);
+    // 既存の 10 項目とは別のまとまり
+    expect(screen.getAllByTestId('talk-item')).toHaveLength(10);
+    const groups = screen.getAllByTestId('talk-hearing-group');
+    const g1 = groups[0];
+    if (g1 === undefined) throw new Error('まとまりが無い');
+    expect(groups.map(g => g.querySelector('h3')?.textContent)).toEqual(['日程が決まった後に聞くこと']);
+    const items = within(g1).getAllByTestId('talk-hearing-item');
+    expect(items).toHaveLength(6);
+    expect(items[0]?.textContent).toContain('入社時期');
+    expect(items[0]?.textContent).toContain('答えが得られた・営業が質問した');
+    expect(items[0]?.querySelector('[data-testid="talk-hearing-answer"]')?.textContent).toBe('先方の答え: 3か月以内');
+    expect(items[3]?.textContent).toContain('答えが得られていない・営業が質問した');
+    expect(items[3]?.querySelector('[data-testid="talk-hearing-answer"]')?.textContent).toBe('先方の答え: 未定（金額は出ず「上と相談」なので未定）');
+    expect(items[5]?.textContent).toContain('該当なし');
+    // ランク: 条件ごとに満たす答え・先方の答え・判定を出す
+    expect(screen.getByTestId('talk-detail-rank').textContent).toContain('3 つの条件のうち 2 つを満たす');
+    expect(screen.getByTestId('talk-detail-rank-how').textContent).toContain('文字起こしを AI（架空モデル）が読み');
+    const conds = screen.getAllByTestId('talk-detail-rank-check');
+    expect(conds.map(r => r.firstElementChild?.textContent)).toEqual([
+      '× 予算：先方の答え「未定」→ 条件「具体額」を満たさない',
+      '○ 入社時期：先方の答え「3か月以内」→ 条件「3か月以内」を満たす',
+      '○ 判断する人：先方の答え「本人が判断者」→ 条件「本人が判断者」を満たす',
+    ]);
+    expect(screen.getAllByTestId('talk-detail-rank-quote').map(q => q.textContent)).toEqual([
+      '根拠の発言: 「予算はまだ決めていなくて、上と相談してからですね。」 （発言 8）',
+      '根拠の発言: 「来月中には入ってほしいですね。」 （発言 6）',
+      '根拠の発言: 「採用は私が決めています。」 （発言 10）',
+    ]);
+    expect(conds[0]?.textContent).toContain('AI のメモ: 金額は出ず「上と相談」なので未定');
+    expect(conds[0]?.textContent).toContain('営業が質問した・答えが得られていない');
+    expect(conds[0]?.querySelector('details')?.textContent).toContain('「分からない」「上と相談」「未定」は相応しい答えではない');
+    // 画面に開発者用語を出さない
+    expect(document.body.textContent).not.toMatch(/asked|answered|status|aq_|tk_/);
+    unmount();
+    // 日程が決まらなかった電話: ヒアリングのまとまりは当てはまらない (時期改めのまとまりは無い)
+    render(<TalkDetailView data={fixtureDetail('fx-9001-1')} />);
+    const g2 = screen.getAllByTestId('talk-hearing-group');
+    expect(g2).toHaveLength(1);
+    expect(g2[0]?.textContent).toContain('この電話は当てはまりません。');
+    expect(document.body.textContent).not.toContain('時期改め');
   });
 
   it('文字起こしが取れないときは理由を出す', () => {
     render(<TalkDetailView data={fixtureDetail('fx-9001-2')} />);
     expect(screen.getByTestId('talk-transcript').textContent).toContain('録音が残っていません');
     expect(screen.queryAllByTestId('talk-turn')).toHaveLength(0);
+  });
+
+  it('取れない電話の詳細の見出しに理由を出す（ランクのためだけの電話も同じ）', () => {
+    render(<TalkDetailView data={fixtureDetail('fx-9001-5')} />);
+    expect(screen.getByText(/取れない（録音が残っていません）/)).toBeTruthy();
+  });
+
+  it('理由が残っていない行は状態だけを出す', () => {
+    expect(callStatusText({ status: 'unavailable', reason: null })).toBe('取れない');
+    expect(callStatusText({ status: 'unavailable', reason: '短すぎる通話か、設定により文字起こしできません' })).toBe('取れない（短すぎる通話か、設定により文字起こしできません）');
+    expect(callStatusText({ status: 'waiting', reason: 'x' })).toBe('文字起こし待ち');
+  });
+
+  it('reason の無い古い API の応答でも「取れない（undefined）」にしない', () => {
+    const old = { status: 'unavailable' } as unknown as Parameters<typeof callStatusText>[0];
+    expect(callStatusText(old)).toBe('取れない');
   });
 });
 
@@ -319,9 +415,9 @@ describe('トークの振り返り: 画面とルート', () => {
 
   it('URL のクエリを往復できる', () => {
     const r = parseAdminRoute('?view=talk&from=2026-10-12&to=2026-10-18&team=A&owner=9001&call=c1');
-    expect(r).toEqual({ view: 'talk', from: '2026-10-12', to: '2026-10-18', team: 'A', owner: '9001', call: 'c1', people: '', only: '', cmp_from: '', cmp_to: '', vs_team: '', tab: '' });
+    expect(r).toEqual({ view: 'talk', from: '2026-10-12', to: '2026-10-18', team: 'A', subteams: '', owner: '9001', call: 'c1', people: '', only: '', cmp_from: '', cmp_to: '', vs_team: '', tab: '' });
     expect(adminHref(r)).toBe('?view=talk&from=2026-10-12&to=2026-10-18&team=A&owner=9001&call=c1');
-    expect(parseAdminRoute('?view=talk')).toEqual({ view: 'talk', from: '', to: '', team: '', owner: '', call: '', people: '', only: '', cmp_from: '', cmp_to: '', vs_team: '', tab: '' });
+    expect(parseAdminRoute('?view=talk')).toEqual({ view: 'talk', from: '', to: '', team: '', subteams: '', owner: '', call: '', people: '', only: '', cmp_from: '', cmp_to: '', vs_team: '', tab: '' });
   });
 });
 
@@ -366,9 +462,8 @@ describe('トークの振り返り: 集計中と未設定', () => {
 });
 
 describe('トークの振り返り: 並べ替えと色の決まり (具体値)', () => {
-  const rules = { item_min_applicable: 5, item_excess_pct: 20, appointment_min_dials: 100, appointment_rate_ratio: 0.5 };
+  const rules = { item_min_applicable: 5, item_done_below_pct: 50, appointment_min_dials: 100, appointment_rate_ratio: 0.5 };
   const ri = (nd: number, ap: number) => ({ id: 'x', not_done: nd, applicable: ap, rate_pct: ap === 0 ? null : (nd / ap) * 100, flagged: false });
-  const tot = ri(39, 100); // できた 61%
 
   it('できた割合は (該当 - できていない) ÷ 該当', () => {
     expect(donePct(ri(7, 9))).toBeCloseTo(22.22, 1);
@@ -377,23 +472,22 @@ describe('トークの振り返り: 並べ替えと色の決まり (具体値)',
   });
 
   it('1/1本は灰色、9本で22%は赤、5本で80%は色なし', () => {
-    expect(judgeItem(ri(0, 1), tot, rules)).toMatchObject({ state: 'grey' });
-    expect(judgeItem(ri(0, 1), tot, rules).reason).toBe('当てはまる電話が 1 本で、5 本未満なので色を付けていません。');
-    const red = judgeItem(ri(7, 9), tot, rules);
+    expect(judgeItem(ri(0, 1), rules)).toMatchObject({ state: 'grey' });
+    expect(judgeItem(ri(0, 1), rules).reason).toBe('当てはまる電話が 1 本で、5 本未満なので色を付けていません。');
+    const red = judgeItem(ri(7, 9), rules);
     expect(red.state).toBe('red');
-    expect(red.reason).toBe('できた 2/9本（22%）。この表の全体 61% より 39 ポイント低いので赤。');
-    const none = judgeItem(ri(1, 5), tot, rules);
+    expect(red.reason).toBe('できた 2/9本（22%）。50% 未満なので赤。');
+    const none = judgeItem(ri(1, 5), rules);
     expect(none.state).toBe('none');
-    expect(none.reason).toBe('できた 4/5本（80%）。この表の全体との差が 20 ポイント未満。');
+    expect(none.reason).toBe('できた 4/5本（80%）。50% 以上。');
   });
 
-  it('境界: 差がちょうど20は赤、19は色なし、該当ちょうど5本は判定する、4本は灰色', () => {
-    const t = ri(0, 100); // 全体 100%
-    expect(judgeItem(ri(1, 5), t, rules).state).toBe('red'); // 80% → 差 20
-    expect(judgeItem(ri(19, 100), ri(0, 100), rules).state).toBe('none'); // 81% → 差 19
-    expect(judgeItem(ri(20, 100), ri(0, 100), rules).state).toBe('red'); // 80% → 差 20
-    expect(judgeItem(ri(1, 4), t, rules).state).toBe('grey');
-    expect(judgeItem(ri(0, 0), t, rules).state).toBe('empty');
+  it('境界: できたちょうど50%は色なし、49%は赤、該当ちょうど5本は判定する、4本は灰色', () => {
+    expect(judgeItem(ri(50, 100), rules).state).toBe('none');
+    expect(judgeItem(ri(51, 100), rules).state).toBe('red');
+    expect(judgeItem(ri(3, 5), rules).state).toBe('red'); // 40%
+    expect(judgeItem(ri(4, 4), rules).state).toBe('grey');
+    expect(judgeItem(ri(0, 0), rules).state).toBe('empty');
   });
 
   const person = (dials: number | null, rate: number | null) => ({ ...summary.total, dials, appointment_rate_pct: rate });
@@ -442,17 +536,17 @@ describe('トークの振り返り: タブとアポの内訳', () => {
     expect(screen.getByRole('tab', { name: '数字' }).getAttribute('aria-selected')).toBe('true');
     expect(heads()).toContain('アポ率');
     expect(heads().some(h => h.startsWith('判定した電話数'))).toBe(false);
-    // 「ヒアリング」「アポの質」の列は無いのでタブも出さない
-    expect(screen.getAllByRole('tab').map(t => t.textContent)).toEqual(['数字', 'トーク']);
-    fireEvent.click(screen.getByRole('tab', { name: 'トーク' }));
+    // 上は 人ごとの表 / 時間帯・曜日・月 / リストの架電状況、表の中は 数字 / アポ前 / アポ後 / トークの判定（グラフ）
+    expect(within(screen.getByTestId('talk-tabs')).getAllByRole('tab').map(t => t.textContent)).toEqual(['数字', 'アポ前', 'アポ後', 'トークの判定（グラフ）']);
+    fireEvent.click(screen.getByRole('tab', { name: 'アポ前' }));
     expect(navigate).toHaveBeenLastCalledWith(route({ tab: 'talk' }));
     unmount();
     // 比べる期間・選んだ人と一緒に URL に残る
     render(<TalkPanel route={route({ tab: 'talk', people: '9001', cmp_from: '2026-10-18', cmp_to: '2026-10-18' })} navigate={navigate} fixture />);
-    expect(screen.getByRole('tab', { name: 'トーク' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tab', { name: 'アポ前' }).getAttribute('aria-selected')).toBe('true');
     expect(heads()).not.toContain('アポ率');
     expect(heads().filter(h => h.startsWith('判定した電話数'))).toHaveLength(1);
-    expect(screen.getByRole('columnheader', { name: /早く日付を出す/ })).toBeTruthy();
+    expect(screen.getByRole('columnheader', { name: /最初の打診は近々の日で出す/ })).toBeTruthy();
     fireEvent.click(screen.getByRole('tab', { name: '数字' }));
     expect(navigate).toHaveBeenLastCalledWith(route({ people: '9001', cmp_from: '2026-10-18', cmp_to: '2026-10-18' }));
     expect(adminHref(route({ tab: 'talk', vs_team: '1' }))).toBe('?view=talk&from=2026-10-19&to=2026-10-19&vs_team=1&tab=talk');
@@ -543,8 +637,65 @@ describe('トークの振り返り: タブとアポの内訳', () => {
     }
   });
 
-  it('トークのタブではアポ数の列も内訳も出さない', () => {
-    render(<TalkPanel route={route({ tab: 'talk' })} navigate={() => undefined} fixture />);
-    expect(screen.queryByTestId('talk-apo-trigger')).toBeNull();
+  it('アポ前・アポ後のタブにもアポ数を出し、押すと内訳が開く', () => {
+    for (const tab of ['talk', 'after'] as const) {
+      const { unmount } = render(<TalkPanel route={route({ tab })} navigate={() => undefined} fixture />);
+      const heads = within(screen.getByTestId('talk-table')).getAllByRole('columnheader').map(h => h.textContent);
+      expect(heads).toContain('アポ数');
+      expect(screen.getAllByTestId('talk-apo-count').length).toBeGreaterThan(0);
+      const trigger = screen.getAllByTestId('talk-apo-trigger')[0];
+      if (trigger === undefined) throw new Error('アポ数のボタンが無い');
+      fireEvent.click(trigger);
+      expect(screen.getByTestId('talk-apo-open')).toBeTruthy();
+      unmount();
+    }
+  });
+
+  it('表のタブは数字・アポ前・アポ後・トークの判定で、アポ前とアポ後で出す項目が分かれる', () => {
+    const { unmount } = render(<TalkPanel route={route({ tab: 'talk' })} navigate={() => undefined} fixture />);
+    expect(within(screen.getByTestId('talk-tabs')).getAllByRole('tab').map(b => b.textContent)).toEqual(['数字', 'アポ前', 'アポ後', 'トークの判定（グラフ）']);
+    const before = within(screen.getByTestId('talk-table')).getAllByRole('columnheader').map(h => h.textContent);
+    expect(before.some(t => t.includes('前回の時期と用件を言う'))).toBe(true);
+    expect(before.some(t => t.includes('時期改め'))).toBe(false);
+    expect(before.some(t => t.includes('入社時期'))).toBe(false);
+    unmount();
+    render(<TalkPanel route={route({ tab: 'after' })} navigate={() => undefined} fixture />);
+    const after = within(screen.getByTestId('talk-table')).getAllByRole('columnheader').map(h => h.textContent);
+    expect(after.some(t => t.includes('入社時期'))).toBe(true);
+    expect(after.some(t => t.includes('予算'))).toBe(true);
+    expect(after.some(t => t.includes('前回の時期と用件を言う'))).toBe(false);
+    expect(after.some(t => t.startsWith('日程が決まった電話'))).toBe(true);
+    expect(screen.getAllByTestId('talk-after-calls').length).toBeGreaterThan(0);
+  });
+});
+
+describe('取引ごとのアポランク', () => {
+  it('ランクと判定待ち・電話なし・取れないを足した件数がアポ数になる', () => {
+    const ranks = { s: 1, a: 2, b: 3, c: 4, pending: 5, no_call: 6, unavailable: 7 };
+    const data = { ...summary, people: [{ ...summary.total, owner_id: '9001', name: '架空の取得者', appointments: 28, apo_ranks: ranks }], total: { ...summary.total, appointments: 28, apo_ranks: ranks } };
+    render(<TalkSummaryTable data={data} tab="after" onOpen={() => undefined} />);
+    const cells = screen.getAllByTestId('talk-apo-ranks');
+    expect(cells.map(c => c.textContent)).toEqual(Array(2).fill('S 1A 2B 3C 4判定待ち 5・電話なし 6・取れない 7合計 28 件'));
+    expect(screen.getAllByTestId('talk-apo-count').map(c => c.textContent)).toEqual(['28', '28']);
+    const rule = screen.getByText(/ランクはアポ数の取引ごとに1つです/).textContent;
+    expect(rule).toContain('24時間前から10分後');
+    expect(rule).toContain('日程が決まった電話');
+    expect(rule).toContain('後の電話で聞けた答え');
+  });
+  it('ヒアリングだけの電話は一覧の10項目が−で、詳細はヒアリングだけを表示する', () => {
+    const data = fixtureCalls('9001', '2026-10-19', '2026-10-19');
+    const detail = fixtureDetail('fx-9001-2');
+    const hearingIds = new Set(data.checks.filter(c => c.stage === '日程が決まった後').map(c => c.id));
+    const onlyCall = { ...detail.call, items: detail.call.items.filter(i => hearingIds.has(i.id)) };
+    const { unmount } = render(<TalkCallsTable data={{ ...data, calls: [onlyCall] }} onOpen={() => undefined} />);
+    const row = screen.getByTestId('talk-call-row');
+    expect(Array.from(row.querySelectorAll('td')).slice(3, 13).map(td => td.textContent)).toEqual(Array(10).fill('−'));
+    expect(within(row).getByTestId('talk-call-rank').textContent).toContain('A');
+    expect(within(row).getByTestId('talk-call-answers').textContent).toContain('3か月以内');
+    unmount();
+    render(<TalkDetailView data={{ ...detail, call: onlyCall, items: detail.items.filter(i => hearingIds.has(i.id)) }} />);
+    expect(screen.queryAllByTestId('talk-item')).toHaveLength(0);
+    expect(screen.getAllByTestId('talk-hearing-item')).toHaveLength(6);
+    expect(screen.getByTestId('talk-detail-rank').textContent).toContain('A');
   });
 });

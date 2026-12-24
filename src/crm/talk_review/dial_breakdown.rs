@@ -12,11 +12,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::NaiveDate;
-use serde_json::Value;
 
-use super::live_dials::{active_users, count_calls, utc_range, LiveToday};
+use super::live_dials::{active_users, count_calls, utc_range, Hourly, LiveToday};
 use super::types::{DialBreakdown, TalkPersonRow};
-use super::zoom::ZoomClient;
+use super::zoom::{CallLog, ZoomClient};
 
 /// キャッシュする日数の上限 (超えたら古い日から捨てる)
 pub const MAX_DAYS: usize = 120;
@@ -35,13 +34,13 @@ pub enum DialKind {
 /// 通話ログの 1 行 (発信) の種類。`path` が monitor ならモニタリング、extension なら内線、
 /// それ以外は `result` で、録音が残ったもの (Auto Recorded / Recorded) がつながった、Call Cancel が
 /// こちらで切った、そのほか (主に "Call connected" と出るが実際は失敗した発信) は失敗。
-pub fn classify(log: &Value) -> DialKind {
-    match log.get("path").and_then(Value::as_str) {
+pub fn classify(log: &CallLog) -> DialKind {
+    match log.path.as_deref() {
         Some("monitor") => return DialKind::Monitor,
         Some("extension") => return DialKind::Extension,
         _ => {}
     }
-    match log.get("result").and_then(Value::as_str) {
+    match log.result.as_deref() {
         Some("Auto Recorded" | "Recorded") => DialKind::Connected,
         Some("Call Cancel") => DialKind::Cancelled,
         _ => DialKind::Failed,
@@ -73,10 +72,13 @@ impl DialBreakdown {
 }
 
 type DayMap = Arc<HashMap<String, DialBreakdown>>;
+type HourMap = Arc<HashMap<String, Hourly>>;
 
 #[derive(Default)]
 struct History {
     days: BTreeMap<NaiveDate, DayMap>,
+    /// 同じ日の時間帯ごとの (発信数, 架電数)。`days` と同じ日だけを持つ
+    hourly: BTreeMap<NaiveDate, HourMap>,
     in_flight: bool,
     retry_after: Option<Instant>,
 }
@@ -89,7 +91,9 @@ fn history() -> &'static Mutex<History> {
 fn insert_day(h: &mut History, day: NaiveDate, v: DayMap) {
     h.days.insert(day, v);
     while h.days.len() > MAX_DAYS {
-        h.days.pop_first();
+        if let Some((d, _)) = h.days.pop_first() {
+            h.hourly.remove(&d);
+        }
     }
 }
 
@@ -127,17 +131,23 @@ fn gather(
 }
 
 async fn fill(zoom: Arc<ZoomClient>, owner_map: HashMap<String, String>, missing: Vec<NaiveDate>) {
+    // メモリ計測: 発信の内訳の取り込み (足りない過去の日の通話ログを Zoom から読む)
+    let _task = crate::mem_watch::task("talk_review.dial_breakdown");
     for day in missing {
         let r = async {
             let users = active_users(&zoom).await?;
             let (from, to) = utc_range(day);
             let pages = zoom.call_log_pages(&from, &to).await?;
-            Ok::<_, super::zoom::ZoomError>(count_calls(&pages, day, &users, &owner_map).breakdown)
+            let c = count_calls(&pages, day, &users, &owner_map);
+            Ok::<_, super::zoom::ZoomError>((c.breakdown, c.hourly))
         }
         .await;
         let mut g = history().lock().unwrap();
         match r {
-            Ok(b) => insert_day(&mut g, day, Arc::new(b)),
+            Ok((b, h)) => {
+                g.hourly.insert(day, Arc::new(h));
+                insert_day(&mut g, day, Arc::new(b));
+            }
             Err(e) => {
                 tracing::warn!(error = ?e, %day, "talk review: dial breakdown fetch failed");
                 g.retry_after = Some(Instant::now() + RETRY_AFTER);
@@ -166,35 +176,8 @@ pub fn resolve(
     if includes_today && live.is_none() {
         return Outcome::Unavailable;
     }
-    let past_last = if includes_today {
-        today.pred_opt().unwrap_or(today)
-    } else {
-        to
-    };
-    let days: Vec<NaiveDate> = if from <= past_last {
-        from.iter_days().take_while(|d| *d <= past_last).collect()
-    } else {
-        Vec::new()
-    };
-    let (gathered, spawn) = {
-        let mut g = history().lock().unwrap();
-        match gather(&g, &days) {
-            Ok(m) => (Ok(m), None),
-            Err(missing) => {
-                let may_retry = g.retry_after.is_none_or(|t| Instant::now() >= t);
-                if !g.in_flight && may_retry {
-                    g.in_flight = true;
-                    (Err(()), Some(missing))
-                } else {
-                    (Err(()), None)
-                }
-            }
-        }
-    };
-    if let Some(missing) = spawn {
-        tokio::spawn(fill(zoom, owner_map, missing));
-    }
-    let Ok(mut out) = gathered else {
+    let days = past_days(from, to, today);
+    let Some(mut out) = with_days(zoom, owner_map, &days, |g| gather(g, &days).ok()) else {
         return Outcome::Pending;
     };
     if includes_today {
@@ -206,6 +189,108 @@ pub fn resolve(
         }
     }
     Outcome::Ready(out)
+}
+
+/// 期間のうち今日より前の日
+fn past_days(from: NaiveDate, to: NaiveDate, today: NaiveDate) -> Vec<NaiveDate> {
+    let past_last = if to >= today {
+        today.pred_opt().unwrap_or(today)
+    } else {
+        to
+    };
+    if from <= past_last {
+        from.iter_days().take_while(|d| *d <= past_last).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// `days` がすべてキャッシュにあれば `read` の結果を返す。足りなければ背景で取り込みを始めて (同時に 1 本) None
+fn with_days<T>(
+    zoom: Arc<ZoomClient>,
+    owner_map: HashMap<String, String>,
+    days: &[NaiveDate],
+    read: impl FnOnce(&History) -> Option<T>,
+) -> Option<T> {
+    let (got, spawn) = {
+        let mut g = history().lock().unwrap();
+        let missing: Vec<NaiveDate> = days
+            .iter()
+            .filter(|d| !g.days.contains_key(d) || !g.hourly.contains_key(d))
+            .copied()
+            .collect();
+        if missing.is_empty() {
+            (read(&g), None)
+        } else {
+            let may_retry = g.retry_after.is_none_or(|t| Instant::now() >= t);
+            if !g.in_flight && may_retry {
+                g.in_flight = true;
+                (None, Some(missing))
+            } else {
+                (None, None)
+            }
+        }
+    };
+    if let Some(missing) = spawn {
+        tokio::spawn(fill(zoom, owner_map, missing));
+    }
+    got
+}
+
+/// 時間帯ごとの (担当者, 日, 時, 発信数, 架電数)。0 の時間帯は入れない
+pub type HourCell = (String, NaiveDate, u8, u32, u32);
+
+/// 時間帯ごとの数の取り出し結果
+#[derive(Debug, Clone, PartialEq)]
+pub enum HourlyOutcome {
+    Ready(Vec<HourCell>),
+    Pending,
+    Unavailable,
+}
+
+fn push_cells(out: &mut Vec<HourCell>, day: NaiveDate, m: &HashMap<String, Hourly>) {
+    for (o, hs) in m {
+        for (h, (c, k)) in hs.iter().enumerate() {
+            if *c > 0 || *k > 0 {
+                out.push((o.clone(), day, h as u8, *c, *k));
+            }
+        }
+    }
+}
+
+/// 期間 `[from, to]` の時間帯ごとの発信数・架電数。読み方は `resolve` と同じ (今日は `live`、前の日はキャッシュ)
+pub fn resolve_hourly(
+    zoom: Option<Arc<ZoomClient>>,
+    owner_map: HashMap<String, String>,
+    from: NaiveDate,
+    to: NaiveDate,
+    today: NaiveDate,
+    live: Option<&LiveToday>,
+) -> HourlyOutcome {
+    let Some(zoom) = zoom else {
+        return HourlyOutcome::Unavailable;
+    };
+    let includes_today = to >= today && from <= today;
+    if includes_today && live.is_none() {
+        return HourlyOutcome::Unavailable;
+    }
+    let days = past_days(from, to, today);
+    let got = with_days(zoom, owner_map, &days, |g| {
+        let mut out = Vec::new();
+        for d in &days {
+            push_cells(&mut out, *d, &g.hourly[d]);
+        }
+        Some(out)
+    });
+    let Some(mut out) = got else {
+        return HourlyOutcome::Pending;
+    };
+    if includes_today {
+        if let Some(l) = live {
+            push_cells(&mut out, today, &l.hourly_by_owner);
+        }
+    }
+    HourlyOutcome::Ready(out)
 }
 
 /// 人の行とチーム全体の行に内訳を入れる。人は map に無ければ 0 本、チーム全体は表に出ている人の合計
@@ -230,8 +315,9 @@ pub fn apply(
 
 #[cfg(test)]
 mod tests {
+    use super::super::zoom::logs_from_json_pages;
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     fn day() -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, 10, 20).unwrap()
@@ -248,7 +334,10 @@ mod tests {
 
     #[test]
     fn classify_follows_path_then_result() {
-        let k = |p: &str, r: &str| classify(&json!({"path": p, "result": r}));
+        let k = |p: &str, r: &str| {
+            let logs = logs_from_json_pages(&[json!({"call_logs": [{"path": p, "result": r}]})]);
+            classify(&logs[0])
+        };
         assert_eq!(k("pstn", "Auto Recorded"), DialKind::Connected);
         assert_eq!(k("pstn", "Recorded"), DialKind::Connected);
         assert_eq!(k("pstn", "Call Cancel"), DialKind::Cancelled);
@@ -258,7 +347,7 @@ mod tests {
         // path が内線なら result に関わらず内線
         assert_eq!(k("extension", "Auto Recorded"), DialKind::Extension);
         // 値が無いものは失敗
-        assert_eq!(classify(&json!({})), DialKind::Failed);
+        assert_eq!(classify(&CallLog::default()), DialKind::Failed);
     }
 
     #[test]
@@ -278,7 +367,7 @@ mod tests {
             log("10", "outbound", "2026-10-20T15:00:00Z", "pstn", "Call Cancel"), // JST 翌日
             log("11", "outbound", "2026-10-20T14:59:59Z", "pstn", "Call Cancel"), // JST 当日の最後
         ]})];
-        let r = count_calls(&pages, day(), &users, &owners);
+        let r = count_calls(&logs_from_json_pages(&pages), day(), &users, &owners);
         let b = r.breakdown.get("11").unwrap();
         assert_eq!(
             *b,
@@ -363,6 +452,7 @@ mod tests {
             waiting: 0,
             unavailable: 0,
             items: vec![],
+            apo_ranks: Default::default(),
         };
         let mut people = vec![mk(Some("11")), mk(Some("22"))];
         let mut total = mk(None);

@@ -238,9 +238,30 @@ pub struct CrmEditSchemaResponse {
     pub pipeline_id: Option<String>,
     pub stage_id: Option<String>,
     pub editable: Vec<CrmEditableProperty>,
+    /// ステージを移すときだけ書ける項目 ([`STAGE_ONLY_WRITABLE`])。移す画面で、その項目を出すステージへ移すときだけ使う。
+    /// 項目の編集欄には出さない
+    pub stage_only: Vec<CrmEditableProperty>,
+    /// 移せる全パイプライン (`pipelines`) のステージの必須・表示項目 (別のパイプラインへ移す画面でも HubSpot と同じ項目を出す)
     pub stages: Vec<CrmEditStage>,
     pub pipelines: Vec<CrmEditPipeline>,
     pub writes_enabled: bool,
+}
+
+/// 普段は書けないが、HubSpot がステージを移す画面に出している項目。そのステージへ移す要求の中でだけ書ける。
+/// 「案件差戻」で HubSpot が任意項目として出す取引担当者 (2026-11-11 ユーザー決定: 移動の画面は HubSpot と一致させる)。
+/// 値は担当者の一覧にある owner ID だけ (担当者を選ぶ型の検査)
+pub const STAGE_ONLY_WRITABLE: &[&str] = &["hubspot_owner_id"];
+
+/// `name` がステージ移動 `stage` の中でだけ書ける項目か (取引の項目で、移動先のステージがその項目を出すとき)
+fn stage_only_allowed(api: &str, name: &str, stage: Option<&StageMove>) -> bool {
+    api == "deals"
+        && STAGE_ONLY_WRITABLE.contains(&name)
+        && stage.is_some_and(|s| {
+            stage_rules::rules()
+                .shown(&s.stage_id)
+                .iter()
+                .any(|n| n == name)
+        })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -672,34 +693,24 @@ pub(super) async fn get_edit_schema(
     let pipeline_id = deal.properties.get("pipeline").cloned().flatten();
     let stage_id = deal.properties.get("dealstage").cloned().flatten();
     let rules = stage_rules::rules();
+    let editable_of = |api: &str, p: &CrmCatalogProperty| CrmEditableProperty {
+        object: object_label(api).to_string(),
+        name: p.name.clone(),
+        label: p.label.clone(),
+        property_type: p.property_type.clone(),
+        field_type: p.field_type.clone(),
+        options: p.options.clone(),
+        owner_ref: p.owner_ref,
+        max_length: matches!(p.property_type.as_str(), "string" | "phone_number")
+            .then(|| max_length(p)),
+    };
     let mut editable = Vec::new();
     for api in ["deals", "contacts", "companies"] {
         for p in catalog.writable(api) {
-            editable.push(CrmEditableProperty {
-                object: object_label(api).to_string(),
-                name: p.name.clone(),
-                label: p.label.clone(),
-                property_type: p.property_type.clone(),
-                field_type: p.field_type.clone(),
-                options: p.options.clone(),
-                owner_ref: p.owner_ref,
-                max_length: matches!(p.property_type.as_str(), "string" | "phone_number")
-                    .then(|| max_length(p)),
-            });
+            editable.push(editable_of(api, p));
         }
     }
-    let stages = defs
-        .iter()
-        .filter(|p| Some(&p.id) == pipeline_id.as_ref())
-        .flat_map(|p| p.stages.iter())
-        .map(|s| CrmEditStage {
-            id: s.id.clone(),
-            label: s.label.clone(),
-            required: rules.required(&s.id),
-            shown: rules.shown(&s.id),
-        })
-        .collect();
-    let pipelines = write_pipelines()
+    let pipelines: Vec<CrmEditPipeline> = write_pipelines()
         .filter(|p| {
             if pipeline_id.as_deref().is_some_and(is_write_only_pipeline) {
                 Some(p.id) == pipeline_id.as_deref()
@@ -721,12 +732,32 @@ pub(super) async fn get_edit_schema(
                 .collect(),
         })
         .collect();
+    // いまのパイプラインと、移せる全パイプラインのステージ (別のパイプラインへ移すときも移し先の必須を出す)
+    let stages: Vec<CrmEditStage> = defs
+        .iter()
+        .filter(|p| Some(&p.id) == pipeline_id.as_ref() || pipelines.iter().any(|q| q.id == p.id))
+        .flat_map(|p| p.stages.iter())
+        .map(|s| CrmEditStage {
+            id: s.id.clone(),
+            label: s.label.clone(),
+            required: rules.required(&s.id),
+            shown: rules.shown(&s.id),
+        })
+        .collect();
+    let stage_only: Vec<CrmEditableProperty> = STAGE_ONLY_WRITABLE
+        .iter()
+        .filter(|n| stages.iter().any(|s| s.shown.iter().any(|x| x == *n)))
+        .filter_map(|n| catalog.property("deals", n))
+        .filter(|p| p.owner_ref)
+        .map(|p| editable_of("deals", p))
+        .collect();
     Json(CrmEditSchemaResponse {
         writes_enabled: ctx.write.allows(&deal_id),
         deal_id,
         pipeline_id,
         stage_id,
         editable,
+        stage_only,
         stages,
         pipelines,
     })
@@ -757,6 +788,10 @@ pub enum Stop {
     },
     Missing(Vec<String>),
     InvalidStage,
+    /// ステージを移すときだけ書ける項目 ([`STAGE_ONLY_WRITABLE`]) を、すでにそのステージにいる取引で変えようとした
+    StageOnlyWithoutMove(Vec<String>),
+    /// 管理者以外が、自分の担当でない取引に書こうとした (BPO の会議 2026-11-16: 他人のリストを勝手に扱わない)
+    NotOwner,
     Transient(HubSpotError),
     Permanent(HubSpotError),
 }
@@ -784,6 +819,17 @@ fn step_ptype<'a>(step: &'a Step, prop: &str) -> &'a str {
 
 /// 現在値を読み、競合 (`base` と違う) と移動先の必須項目の不足を確かめる。HubSpot の書き込みはしない
 pub async fn prepare(client: &HubSpotClient, step: &Step) -> Result<Prepared, Stop> {
+    prepare_owned(client, step, None).await
+}
+
+/// [`prepare`] に加えて、取引の段なら担当者 (`hubspot_owner_id`) が `owner` と同じかを、競合より先に確かめる
+/// (同じ読み取りで読むので HubSpot の呼び出しは増えない)。`owner` が None なら確かめない (管理者・再送)
+pub async fn prepare_owned(
+    client: &HubSpotClient,
+    step: &Step,
+    owner: Option<&str>,
+) -> Result<Prepared, Stop> {
+    let check_owner = owner.filter(|_| step.object == "deals");
     let mut props: BTreeSet<String> = step.set.keys().cloned().collect();
     props.extend(step.base.keys().cloned());
     let required = step
@@ -799,12 +845,21 @@ pub async fn prepare(client: &HubSpotClient, step: &Step) -> Result<Prepared, St
     if step.object == "0-421" {
         props.insert("hs_pipeline".into());
     }
-    let names: Vec<&str> = props.iter().map(String::as_str).collect();
+    let mut names: Vec<&str> = props.iter().map(String::as_str).collect();
+    if check_owner.is_some() && !props.contains("hubspot_owner_id") {
+        names.push("hubspot_owner_id");
+    }
     // 競合確認の読み取りは相乗り・キャッシュをしない (直前の書き込み前の値と比べると、更新を取りこぼす)
     let rec = client
         .get_object_fresh(&step.object, &step.id, &names)
         .await
         .map_err(classify)?;
+    if let Some(me) = check_owner {
+        let cur_owner = rec.properties.get("hubspot_owner_id").cloned().flatten();
+        if cur_owner.as_deref() != Some(me) {
+            return Err(Stop::NotOwner);
+        }
+    }
     let cur: BTreeMap<String, Option<String>> = props
         .iter()
         .map(|k| (k.clone(), rec.properties.get(k).cloned().flatten()))
@@ -870,6 +925,23 @@ pub async fn prepare(client: &HubSpotClient, step: &Step) -> Result<Prepared, St
             .collect();
         if !missing.is_empty() {
             return Err(Stop::Missing(missing));
+        }
+    }
+    // 移すときだけ書ける項目は、実際にステージが動く要求でだけ変えられる (すでに移し先にいるなら、担当者だけの付け替えになる)。
+    // 同じ値 (応答を失った再送など) は変更ではないので通す
+    if moving.is_none() && step.object == "deals" {
+        let changing: Vec<String> = step
+            .set
+            .iter()
+            .filter(|(k, v)| {
+                STAGE_ONLY_WRITABLE.contains(&k.as_str())
+                    && norm(cur_of(k).as_deref(), step_ptype(step, k))
+                        != norm(v.as_deref(), step_ptype(step, k))
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        if !changing.is_empty() {
+            return Err(Stop::StageOnlyWithoutMove(changing));
         }
     }
     let props_equal = step.set.iter().all(|(k, v)| {
@@ -1075,6 +1147,8 @@ fn invalidate_caches(ctx: &CrmCtx, deal_id: &str, applicant: bool) {
     } else {
         ctx.workspace_cache.invalidate_deal(deal_id);
         ctx.queue.invalidate_pages();
+        // コンサルKPIの初回契約の一覧が持つ初回MTGの目標 (5 分) も捨てる
+        crate::handlers::cs_dashboard::first_contract::forget_goals(deal_id);
     }
 }
 
@@ -1155,7 +1229,9 @@ async fn build_steps(
                 errors.insert(key(name), "項目名が不正です".into());
                 continue;
             }
-            let Some(def) = catalog.property(api, name).filter(|d| d.writable) else {
+            let Some(def) = catalog.property(api, name).filter(|d| {
+                d.writable || (d.owner_ref && stage_only_allowed(api, name, stage.as_ref()))
+            }) else {
                 errors.insert(key(name), "この項目は書き込めません".into());
                 continue;
             };
@@ -1427,6 +1503,7 @@ async fn patch_record(
                 reuse_failed,
                 &gate,
                 applicant,
+                !applicant && !is_admin,
             )
             .await
         }
@@ -1473,7 +1550,25 @@ async fn run_patch(
     reuse_failed: bool,
     gate: &CommitGate,
     applicant: bool,
+    own_deals_only: bool,
 ) -> Response {
+    // 管理者以外は自分の担当の取引だけ保存できる (BPO の会議 2026-11-16「他人のリストを勝手に自分へ割り当てられないようにする」。
+    // ユーザー決定: 見るのは今までどおり全件、保存は自分の担当分だけ)。本人の owner は 10 分キャッシュから引く
+    let owner_guard: Option<String> = if own_deals_only {
+        match ctx.queue.owner_for(client, operator).await {
+            Ok(Some(o)) => Some(o),
+            Ok(None) => {
+                count_rejection("owner_not_found");
+                return err(StatusCode::FORBIDDEN, "owner_not_found");
+            }
+            Err(e) => {
+                count_rejection(&format!("read_failed:{}", e.error_kind()));
+                return hubspot_error_response(&e);
+            }
+        }
+    } else {
+        None
+    };
     // 同じ案件への書き込みは 1 つずつ (読む → 比べる → 書く の間に他の要求が割り込めない)
     let Ok(mut held) = ctx
         .write
@@ -1537,10 +1632,15 @@ async fn run_patch(
         return record_busy();
     }
 
-    // 事前確認 (現在値の読み取り → 競合・必須項目)
+    // 取引の段は担当者・会社だけを書く要求にも必ずある (build_steps が set の空の段を作る) ので、
+    // 担当者の確認はその段の事前確認の読み取りで一緒に行う (HubSpot の呼び出しは増えない)
+    // 事前確認 (現在値の読み取り → 担当者・競合・必須項目)
     let mut prepared = Vec::new();
     for s in &steps {
-        match prepare(client, s).await {
+        let guard = owner_guard
+            .as_deref()
+            .filter(|_| s.object == "deals" && s.id == deal_id);
+        match prepare_owned(client, s, guard).await {
             Ok(p) => prepared.push(p),
             Err(stop) => {
                 // 何も書かない終わり方 (競合など)。監査の書き込みを待たせないよう、先に鍵を放す
@@ -1899,7 +1999,9 @@ async fn verify_after_send(client: &HubSpotClient, steps: &mut [Step], run: &mut
             Ok(_)
             | Err(Stop::Conflict { .. })
             | Err(Stop::Missing(_))
-            | Err(Stop::InvalidStage) => return Verified::NotApplied,
+            | Err(Stop::InvalidStage)
+            | Err(Stop::StageOnlyWithoutMove(_))
+            | Err(Stop::NotOwner) => return Verified::NotApplied,
             Err(Stop::Transient(_)) | Err(Stop::Permanent(_)) => return Verified::Unknown,
         }
     }
@@ -1932,7 +2034,7 @@ async fn stop_response(
             count_rejection(&format!("read_failed:{}", e.error_kind()));
             hubspot_error_response(&e)
         }
-        Stop::Missing(_) | Stop::InvalidStage => {
+        Stop::Missing(_) | Stop::InvalidStage | Stop::StageOnlyWithoutMove(_) | Stop::NotOwner => {
             count_rejection(&outcome);
             (status, Json(body)).into_response()
         }
@@ -2064,6 +2166,27 @@ fn stop_body(
             );
             (s, v, "invalid_stage".into(), None)
         }
+        Stop::StageOnlyWithoutMove(names) => {
+            let (s, v) = invalid(
+                names
+                    .iter()
+                    .map(|n| {
+                        (
+                            n.clone(),
+                            "この項目はステージを移すときだけ変えられます".to_string(),
+                        )
+                    })
+                    .collect(),
+                vec![],
+            );
+            (s, v, "stage_only_without_move".into(), None)
+        }
+        Stop::NotOwner => (
+            StatusCode::FORBIDDEN,
+            json!({"error": "not_owner", "error_kind": "not_owner"}),
+            "not_owner".into(),
+            None,
+        ),
         Stop::Missing(m) => {
             let errors = m
                 .iter()
@@ -2654,6 +2777,8 @@ pub async fn process_op(
                 attempts,
             )
             .await;
+            // 再送で書けたときも、コンサルKPIの初回契約の目標のキャッシュを捨てる (応募の ID なら何も無い)
+            crate::handlers::cs_dashboard::first_contract::forget_goals(&row.deal_id);
             log("saved_by_retry".into(), run.changes).await;
         }
         Err(Stop::Transient(e)) => {
@@ -2747,6 +2872,8 @@ pub struct Round {
 /// [`WORKER_CONCURRENCY`] 件を同時に進める (直列だと 1 件あたり HubSpot 2 回 + Turso 数回で、約 0.8 件/秒しか減らなかった)。
 /// HubSpot への呼び出しは背景の優先度のままなので、関所では画面の操作が先に通る
 pub async fn run_due_round(audit: &AuditDb, client: &HubSpotClient, write: &WriteConfig) -> Round {
+    // メモリ計測: 書き込みの再送の周回 (再送待ちが無い周回は台帳を 1 回読むだけ)
+    let _task = crate::mem_watch::task("crm_write.retry_round");
     let now = pending::now_iso();
     let rows = pending::blocking(audit, {
         let now = now.clone();

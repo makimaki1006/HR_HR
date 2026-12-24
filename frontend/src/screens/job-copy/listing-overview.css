@@ -5,6 +5,9 @@
 .lo-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
 .lo-head span { color: var(--jc-muted); font-size: 12px; }
 .lo-note { margin: 4px 0 10px; color: var(--jc-muted); font-size: 12px; }
+.lo-days { display: flex; gap: 10px; align-items: baseline; margin: 0 0 8px; font-size: 13px; }
+.lo-days strong { font-size: 15px; }
+.lo-days span { color: var(--jc-muted); font-size: 12px; }
 .lo-chart { display: grid; grid-template-columns: 48px minmax(0, 1fr); margin-top: 12px; }
 .lo-y { position: relative; }
 .lo-y span { position: absolute; right: 8px; transform: translateY(50%); font-size: 11px; color: var(--jc-muted); white-space: nowrap; }
@@ -39,6 +42,13 @@
 .lo-result small { color: var(--jc-muted); font-size: 11px; }
 .lo-caret { color: var(--jc-muted); }
 .lo-event-body { padding: 0 14px 14px 58px; display: grid; gap: 10px; }
+.lo-cost-notes { margin: 6px 0 0; padding: 0; list-style: none; display: grid; gap: 4px; color: var(--jc-muted); font-size: 12px; }
+.lo-cost-notes li { padding-left: 10px; border-left: 2px solid var(--jc-border); }
+.lo-cost-table { border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.lo-cost-table th, .lo-cost-table td { padding: 4px 12px; border-bottom: 1px solid var(--jc-border); text-align: right; white-space: nowrap; }
+.lo-cost-table thead th { color: var(--jc-muted); font-weight: 600; }
+.lo-cost-table tbody th { text-align: left; color: var(--jc-muted); font-weight: 600; padding-left: 0; }
+.lo-cost-table td { font-weight: 600; min-width: 96px; }
 .lo-checks { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .lo-checks li { display: grid; grid-template-columns: 56px 80px minmax(0, 1fr); gap: 8px; align-items: start; font-size: 12px; }
 .lo-mark { text-align: center; font-size: 11px; border-radius: 10px; padding: 1px 0; border: 1px solid transparent; }
@@ -73,43 +83,20 @@ dialog.lo-drawer::backdrop { background: rgb(15 23 42 / 35%); }
 
 /* 上の帯の追加部分 */
 .jc-band-latest { display: flex; flex-direction: column; align-items: flex-start; gap: 0; padding: 4px 12px; border: 1px solid #a9d6de; background: var(--jc-soft); border-radius: 8px; color: var(--jc-ink); text-align: left; cursor: pointer; font: inherit; max-width: 360px; }
-.jc-band-latest small { font-size: 11px; color: #0b5563; }
-.jc-band-latest strong { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
-.jc-band-spacer { flex: 1 1 8px; }
 .lo-draft-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 0 0 12px; }
 
-/* 通常は帯を1行に収め、大きな金額や一覧の固定で幅が足りないときは次の行へ送る。 */
+/* 帯の求人名の行と操作ボタン（PC 幅）。 */
 @media (min-width: 801px) {
-  .jc-detail .jc-band { flex-wrap: wrap; gap: 12px; }
-  .jc-detail .jc-band-name { flex: 1 1 90px; min-width: 90px; }
+  /* 求人名の列は 300px より狭くしない（会社・地域・媒体・掲載状況の行が縦に折れないように）。足りないときは右の操作が次の段へ回る。 */
+  .jc-detail .jc-band-name { flex: 1 1 320px; min-width: 300px; }
   .jc-detail .jc-band-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .jc-detail .jc-band-numbers { flex-wrap: nowrap; gap: 12px; flex: 0 0 auto; }
-  .jc-detail .jc-band-numbers dd { font-size: 18px; }
-  .jc-detail .jc-band-numbers dd small { display: block; margin-left: 0; font-size: 11px; }
-  .jc-detail .jc-band-numbers dt { white-space: nowrap; font-size: 11px; }
-  .jc-detail .jc-band-latest { flex: 0 1 150px; min-width: 100px; padding: 3px 8px; }
-  .jc-detail .jc-band-spacer { flex: 0 0 0; }
-  .jc-detail .jc-band > .jc-button { flex: 0 0 auto; white-space: nowrap; padding-inline: 8px; font-size: 13px; }
+  /* 幅が足りないとき、本文の呼び名は枠の中で「…」に切る（枠の外へ出さない）。 */
+  .jc-detail .jc-band-version { min-width: 0; max-width: 100%; }
+  .jc-detail .jc-band-version > summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .jc-detail .jc-band-buttons > .jc-button { flex: 0 0 auto; white-space: nowrap; padding-inline: 10px; font-size: 13px; }
 }
 
-/* ライフライン（横の時間軸）。列の幅は固定（56px）、期間が長ければ横にスクロール */
-.lf { display: grid; grid-template-columns: 150px minmax(0, 1fr); margin-top: 12px; }
-.lf-labels { display: grid; grid-auto-rows: 40px; grid-template-rows: 34px 68px; border-right: 1px solid var(--jc-border); background: var(--jc-paper); z-index: 3; }
-.lf-head-label, .lf-row-label { display: flex; align-items: center; font-size: 12px; color: var(--jc-muted); line-height: 1.3; padding-right: 8px; }
-.lf-scroll { overflow-x: auto; position: relative; }
-.lf-track { position: relative; min-width: 100%; }
-.lf-row { display: flex; height: 40px; border-bottom: 1px solid #eef2f5; }
-.lf-head { height: 34px; border-bottom: 1px solid #8ea3b3; }
-.lf-cell { flex: 0 0 56px; width: 56px; box-sizing: border-box; display: flex; align-items: center; justify-content: center; font-size: 12px; font-variant-numeric: tabular-nums; border-right: 1px solid #f1f4f6; }
-.lf-head .lf-cell { color: var(--jc-muted); font-size: 11px; }
-.lf-zero { color: #8a99a6; }
 /* 週が少ない（掲載を始めたばかり）ときも 1 行に収め、下の行に重ねない。文は 1 列目（掲載開始・今日の印の名前が乗る）の右から始める */
-.lf-empty { display: flex; align-items: center; flex: 1 0 auto; padding-left: 64px; font-size: 12px; color: var(--jc-muted); box-sizing: border-box; white-space: nowrap; }
-.lf-selected { position: absolute; top: 0; bottom: 0; background: rgb(14 116 144 / 14%); border: 2px solid var(--jc-accent); box-sizing: border-box; z-index: 1; pointer-events: none; }
-.lf-marker { position: absolute; top: 0; bottom: 0; border-left: 2px dashed #b45309; z-index: 2; pointer-events: none; }
-.lf-marker span { position: absolute; top: 0; left: 3px; font-size: 10px; background: #fff7ed; color: #9a3412; padding: 0 3px; white-space: nowrap; }
-.lf-marker-start { border-left: 2px solid #0e7490; } .lf-marker-start span { background: #ecfeff; color: #0e7490; }
-.lf-marker-end { border-left: 2px solid #991b1b; } .lf-marker-end span { background: #fef2f2; color: #991b1b; }
 .lo-toggle { font-size: 12px; color: var(--jc-ink); display: inline-flex; align-items: center; gap: 4px; margin-left: auto; }
 .lo-kind { display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: 8px; background: #eef2f5; color: #475b6b; font-size: 10px; font-weight: 400; }
 .lo-attrs { display: block; color: var(--jc-muted); font-weight: 400; font-size: 11px; }
@@ -117,7 +104,6 @@ dialog.lo-drawer::backdrop { background: rgb(15 23 42 / 35%); }
 .lo-kind-application .lo-event-head { padding: 6px 14px; }
 .lo-reasons-of { display: grid; gap: 4px; }
 .lo-kind-application.lo-open .lo-num { background: #475b6b; color: #fff; border-color: #475b6b; }
-.lf-marker span { top: auto; bottom: 2px; }
 
 .lo-application-fields > div { display: grid; grid-template-columns: minmax(120px, 190px) minmax(0, 1fr); gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--jc-border); }
 .lo-application-fields dt { font-weight: 600; }
@@ -125,28 +111,269 @@ dialog.lo-drawer::backdrop { background: rgb(15 23 42 / 35%); }
 @media (max-width: 600px) { .lo-application-fields > div { grid-template-columns: 1fr; gap: 4px; } }
 
 /* 変更は専用の段に置き、隣の週や掲載状況の印へはみ出させない。 */
-.lf-changes { height: 68px; position: relative; z-index: 2; }
-.lf-change-label { display: flex; align-items: center; font-size: 12px; color: var(--jc-muted); }
-.lf-change { margin: 1px; padding: 3px 1px; width: 52px; flex-shrink: 0; box-sizing: border-box; border: 1px solid #b45309; border-radius: 4px; background: #fff7ed; color: #9a3412; font: inherit; font-size: 10px; letter-spacing: normal; line-height: 1.4; cursor: pointer; }
-.lf-change:hover { background: #ffedd5; }
-.lf-change:focus-visible { outline: 2px solid var(--jc-accent); outline-offset: 1px; }
 
-.lf-change span { display: inline-block; white-space: nowrap; }
+/* 出来事の一覧の番号と同じ番号。番号で一覧と見比べる。 */
 
 /* 実績なしの案内は列数より広くても、横スクロール枠の中に収める。 */
-.lf-row:has(> .lf-empty) { min-width: max-content; }
 /* 桁の多い金額・件数も、隣の週の値に重ねない。 */
-.lf-cell { overflow-wrap: anywhere; }
 
 /* 最大3つの印の名前を数値より下に積み、最後の行の応募数と重ねない。 */
-.lf-track { padding-bottom: 52px; }
 /* 印の縦線にも数値の先頭を重ねない。変更ボタンの列幅は保つ。 */
-.lf-row[role="row"] > .lf-cell { padding-inline: 3px; }
 
-/* 必要なときだけ使うものを 1 つにまとめた「作業」。畳んでいても 1 行で場所が分かる。 */
-.lo-work { background: var(--jc-paper); border: 1px solid var(--jc-border); border-radius: 8px; padding: 0 16px; }
-.lo-work > summary { cursor: pointer; padding: 12px 0; font-size: 14px; font-weight: 600; }
-.lo-work[open] > summary { border-bottom: 1px solid var(--jc-border); margin-bottom: 12px; }
-.lo-work-body { display: grid; gap: 16px; padding-bottom: 16px; min-width: 0; }
-.lo-work-body .lo-more { margin-top: 0; }
 .lo-more-events { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin: 8px 0 0; color: var(--jc-muted); font-size: 12px; }
+
+/* 2026-11-15 求人のページ：帯の中のデータの最後の日、最新の変更、この求人でやること、市場の今。 */
+.jc-band-status { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 2px; color: var(--jc-muted); font-size: 12px; }
+.jc-band-version > summary { color: var(--jc-ink); }
+.jc-band-data { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 4px; margin: 0; color: var(--jc-muted); font-size: 12px; }
+.jc-band-data .jc-infotip { margin-left: 10px; }
+.jc-detail .jc-band-latest.jc-open { flex-direction: row; align-items: center; gap: 0; max-width: 340px; padding: 4px 10px; border-color: #9fc3d9; background: #fff; color: #0a5fb4; font-size: 13px; }
+.jc-detail .jc-band-latest.jc-open > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; color: var(--jc-ink); font-weight: 500; }
+.lo-event-head { grid-template-columns: 34px 52px minmax(0, 1fr) minmax(200px, 300px) auto; }
+.lo-caret.jc-open { justify-self: end; }
+.lo-head .jc-infotip > summary { font-size: 12px; color: var(--jc-accent, #007c91); }
+.lo-market { display: grid; gap: 10px; margin-top: 16px; }
+.lo-market .mo-slot { margin: 0; }
+.lo-market-now { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 24px; }
+.lo-market-now dl { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 0; }
+.lo-market-now dt { color: var(--jc-muted); font-size: 12px; }
+.lo-market-now dd { margin: 0; font-weight: 700; }
+.lo-market-now p { margin: 0; }
+.lt-panel { margin-top: 12px; padding: 14px 16px; border: 1px solid var(--jc-border); border-radius: 8px; background: var(--jc-paper); display: grid; gap: 12px; min-width: 0; }
+.lt-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.lt-panel-head h3 { margin: 0; font-size: 15px; }
+.lt-panel .jc-flow-actions { margin: 0; }
+.lt-panel .ph-section { border: 0; padding: 0; }
+.jc-band-latest-cue { margin-left: 12px; flex: 0 0 auto; }
+.lo-head label.lo-toggle { display: inline-flex; flex-direction: row; align-items: center; gap: 6px; white-space: nowrap; }
+.lo-head label.lo-toggle input { margin: 0; }
+/* 常に使う 3 つ（全文を比べる・求人の内容・報告書）。同じ大きさの枠付きで 1 列に。本文の状態はその下の小さな灰色の文字。 */
+.jc-band-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; flex: 0 0 auto; margin-left: auto; }
+.jc-band-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.jc-band-buttons > .jc-button { display: inline-flex; align-items: center; justify-content: center; gap: .25em; color: var(--jc-ink); text-decoration: none; font: inherit; cursor: pointer; }
+.jc-band-buttons > .jc-band-report { color: #0a5fb4; }
+/* 会社・地域・媒体・公開状況の行。言葉の途中では折り返さず、区切りの後ろで次の行へ送る（「…」で切らない）。 */
+.jc-detail .jc-band-name .jc-band-status { display: block; white-space: normal; word-break: keep-all; overflow-wrap: anywhere; }
+.jc-detail .jc-band-name .jc-band-status span { white-space: normal; overflow: visible; text-overflow: clip; }
+.jc-detail .jc-band-name .jc-band-status .jc-band-word { white-space: nowrap; }
+.jc-detail .jc-band-status .jc-band-version { display: inline-block; vertical-align: bottom; }
+.jc-band-body-state { color: var(--jc-muted); font-size: 11px; white-space: nowrap; }
+
+.lt-panel[hidden] { display: none; }
+.lo-competitor { display: grid; gap: 8px; margin-top: 16px; }
+.lo-competitor-scroll { overflow-x: auto; }
+.lo-competitor-table th:first-child { text-align: left; }
+.lo-competitor-table td.lo-competitor-cond { text-align: left; font-weight: 400; white-space: normal; min-width: 160px; }
+.lo-competitor-cond .lo-mark { display: inline-block; padding: 1px 8px; }
+.lo-competitor-month dd { white-space: normal; }
+.lo-competitor-n { display: block; font-size: 11px; font-weight: 400; color: var(--jc-muted); }
+
+/* 2026-11-24 求人の詳細の見やすさ。
+   上の帯は 2 段（1 段目：求人名と操作、2 段目：数字・最新の変更・データの日付）。
+   出来事は 1 枚の枠の中の行にし、応募の行は 1 行に収める。市場の今と競合の推移は横に並べる。 */
+.jc-detail .jc-band { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 14px 0 12px; }
+.jc-detail .jc-band-top { display: flex; align-items: flex-start; gap: 16px; min-width: 0; }
+.jc-detail .jc-band-top .jc-band-name { flex: 1 1 auto; min-width: 0; gap: 4px; }
+.jc-detail .jc-band-top .jc-band-name h1 { font-size: 20px; line-height: 1.3; letter-spacing: -.01em; }
+.jc-detail .jc-band-top .jc-band-status { font-size: 12.5px; }
+.jc-detail .jc-band-actions { margin-left: auto; gap: 4px; }
+.jc-detail .jc-band-stats { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; min-width: 0; }
+.jc-detail .jc-band-stats .jc-band-numbers { display: flex; flex-wrap: nowrap; gap: 0; flex: 0 0 auto; margin: 0; padding: 8px 0; border: 1px solid var(--jc-border); border-radius: 8px; background: #f7f9fb; }
+.jc-detail .jc-band-stats .jc-band-numbers > div { padding: 0 18px; min-width: 120px; }
+.jc-detail .jc-band-stats .jc-band-numbers > div + div { border-left: 1px solid var(--jc-border); }
+.jc-detail .jc-band-stats .jc-band-numbers dt { color: var(--jc-muted); font-size: 11.5px; white-space: nowrap; }
+.jc-detail .jc-band-stats .jc-band-numbers dd { margin: 0; font-weight: 700; font-size: 22px; line-height: 1.25; font-variant-numeric: tabular-nums; }
+.jc-detail .jc-band-stats .jc-band-numbers dd small { display: block; margin: 0; font-weight: 400; color: var(--jc-muted); min-height: 1.3em; font-size: 11px; }
+/* 狭い画面では数字の帯を折り返し、横にはみ出さない（スマホは後回しなので最低限）。 */
+@media (max-width: 800px) { .jc-detail .jc-band-stats .jc-band-numbers { flex-wrap: wrap; flex: 1 1 auto; row-gap: 8px; } .jc-detail .jc-band-stats .jc-band-numbers > div { flex: 1 1 120px; min-width: 0; } .jc-detail .jc-band-stats .jc-band-numbers dt { white-space: normal; } }
+.jc-detail .jc-band-stats .jc-band-latest.jc-open { flex: 0 1 auto; min-width: 200px; max-width: 480px; padding: 8px 12px; font-size: 13px; }
+.jc-detail .jc-band-stats .jc-band-data { flex: 1 1 260px; justify-content: flex-end; text-align: right; font-size: 12px; }
+
+/* この求人でやること：札を低くし、操作の印は見出しの横へ。 */
+
+/* 出来事：1 枚の枠に行を並べ、行の境目は細い線。開いた行は左の色の線と薄い地色。 */
+.lo-events { gap: 0; border: 1px solid var(--jc-border); border-radius: 8px; background: var(--jc-paper); overflow: hidden; }
+.lo-event { border: 0; border-radius: 0; border-bottom: 1px solid #e6ecf1; }
+.lo-event:last-child { border-bottom: 0; }
+.lo-event.lo-open { border: 0; border-bottom: 1px solid #e6ecf1; box-shadow: inset 3px 0 0 var(--jc-accent); background: #f6fafb; }
+.lo-event-head { grid-template-columns: 30px 48px minmax(0, 1fr) minmax(200px, 400px) auto; padding: 9px 14px; }
+.lo-event-head:hover { background: #f6f9fb; }
+.lo-num { width: 26px; height: 26px; font-size: 12px; }
+.lo-date { font-variant-numeric: tabular-nums; }
+.lo-title { font-weight: 600; }
+.lo-kind { vertical-align: 1px; }
+.lo-kind-application .lo-event-head { padding: 5px 14px; }
+.lo-kind-application .lo-title { font-weight: 500; color: #3b4f60; }
+.lo-kind-application .lo-attrs { display: inline; margin-left: 12px; font-size: 12px; }
+.lo-kind-application .lo-num { width: 22px; height: 22px; font-size: 10px; }
+.lo-kind-competitor .lo-attrs { display: inline; margin-left: 12px; font-size: 12px; }
+.lo-result strong { font-variant-numeric: tabular-nums; }
+.lo-result small { line-height: 1.4; }
+.lo-caret.jc-open { font-size: 12px; padding: 2px 8px; }
+.lo-event-body { padding: 2px 14px 16px 102px; gap: 12px; }
+.lo-changed { font-size: 13px; }
+.lo-more-events { margin-top: 10px; }
+
+/* 市場の今と競合の推移は横に並べる（どちらも必要なときに見るもの）。 */
+.lo-pair { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; min-width: 0; }
+.lo-pair > .lo-market, .lo-pair > .lo-competitor { margin-top: 0; }
+@media (max-width: 1100px) { .lo-pair { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 800px) { .lo-event-body { padding-left: 14px; } }
+/* 閉じている行の「詳細 ▼」は控えめに（行を押せば開く）。開いた行と、行に乗ったときだけ枠を出す。 */
+.lo-event:not(.lo-open) .lo-caret.jc-open { border-color: transparent; background: transparent; color: var(--jc-muted); }
+.lo-event:not(.lo-open) .lo-event-head:hover .lo-caret.jc-open { border-color: #9fc3d9; color: #0a5fb4; }
+
+/* 本文と画像：文面のタイムライン。どの本文でも同じ記録元・掲載開始は見出しの下に 1 回だけ出し、1 件ごとは本文の名前と日時だけにする。 */
+.jc-history > p.jc-history-common { margin: -6px 0 12px; padding: 6px 8px; border-radius: 6px; background: #f3f6f8; color: var(--jc-muted); font-size: 11px; line-height: 1.6; }
+.jc-history .jc-version { padding: 8px 11px; gap: 2px; margin-bottom: 6px; }
+.jc-history .jc-version time { color: var(--jc-muted); font-size: 11px; }
+
+/* 2026-11-28 記録が無い・職種が未指定の欄は1行に畳む。 */
+.lo-collapsed { padding: 10px 18px; }
+.lo-collapsed > summary { cursor: pointer; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+.lo-collapsed > summary span, .lo-line span[role="status"] { color: var(--jc-muted); font-size: 13px; }
+.lo-collapsed[open] > summary { margin-bottom: 10px; }
+.lo-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin: 0; }
+
+
+/* 求人のページ（2026-11-30）: 本文の幅に上限を付け、タブで情報を絞る */
+.jc-detail .jc-band, .jc-detail .jc-detail-cols { max-width: 1180px; margin-inline: auto; }
+.jc-detail .jc-band-actions { max-width: 460px; }
+.lt-analysis { font-size: 12px; align-self: center; }
+.lo-tabs { display: flex; gap: 4px; border-bottom: 2px solid var(--jc-border); }
+.lo-tabs button { font: inherit; font-size: 16px; border: 0; background: none; padding: 10px 22px; color: var(--jc-muted); cursor: pointer; border-bottom: 3px solid transparent; margin-bottom: -2px; }
+.lo-tabs button[aria-selected='true'] { color: #0d6e7a; font-weight: 700; border-bottom-color: #0d6e7a; }
+.lo-tabs button small { margin-left: 5px; font-size: 12px; color: var(--jc-muted); }
+.lo-panel { background: var(--jc-paper); border: 1px solid var(--jc-border); border-top: 0; border-radius: 0 0 8px 8px; padding: 20px 26px; min-width: 0; display: grid; gap: 12px; align-content: start; }
+.lo-main { gap: 0; }
+.lo-main > .lt-panel { margin: 0 0 14px; }
+.lo-panel h2 { margin: 0; font-size: 18px; }
+.lo-panel h2 small { margin-left: 8px; font-weight: 400; font-size: 13px; color: var(--jc-muted); }
+.lo-panel h2.lo-sub { margin-top: 10px; }
+.lo-empty { border: 1px dashed #cbd3dc; border-radius: 8px; padding: 18px; color: var(--jc-muted); margin: 0; }
+.lo-quiet { color: var(--jc-muted); }
+.lo-applicants { width: 100%; border-collapse: collapse; font-size: 15px; }
+.lo-applicants th, .lo-applicants td { border-bottom: 1px solid #e3e8ee; padding: 8px 10px; text-align: left; vertical-align: top; }
+.lo-applicants th { font-size: 13px; color: var(--jc-muted); background: #f7f9fb; }
+.lo-hearing > summary { cursor: pointer; font-weight: 600; }
+.lo-hearing > summary span { margin-left: 10px; font-weight: 400; font-size: 12px; color: var(--jc-muted); }
+.lo-panel .lo-card { border: 0; padding: 0; }
+.jc-listing-gist h2 { margin: 0; }
+.jc-listing-gist-sub { margin-top: 18px !important; }
+.jc-listing-gist-catch { font-size: 18px; margin: 8px 0; }
+.jc-listing-gist-items { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin: 12px 0 18px; }
+.jc-listing-gist-items > div { border: 1px solid #e3e8ee; border-radius: 8px; padding: 14px 18px; }
+.jc-listing-gist-items dt { font-size: 13px; }
+.jc-listing-gist-items dd { font-size: 19px; font-weight: 700; margin-top: 2px; -webkit-line-clamp: 3; }
+.jc-listing-gist-body { display: block; border-left: 4px solid #dde3ea; padding: 6px 16px; max-width: 760px; }
+.jc-listing-gist-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.jc-listing-gist-actions { display: flex; gap: 10px; margin: 0; }
+.lt-head { display: flex; align-items: center; gap: 12px; }
+.lt-head > :first-child { margin: 0; }
+.lt-head .sf-group { margin-left: auto; }
+.lt-head-week { margin-top: 22px; }
+.lt-events { margin: 4px 0 0; font-size: 13px; color: var(--jc-muted); display: flex; flex-wrap: wrap; gap: 2px 14px; }
+.lt-heat-scroll { overflow-x: auto; }
+.lt-heat { border-collapse: collapse; font-size: 13px; width: 100%; }
+.lt-heat th, .lt-heat td { border: 1px solid #e3e8ee; padding: 5px 4px; text-align: center; }
+.lt-heat tbody th { text-align: left; white-space: nowrap; }
+.lt-heat-events td { color: #c0392b; }
+.lt-weeks { width: 100%; border-collapse: collapse; font-size: 15px; margin-top: 4px; }
+.lt-weeks th, .lt-weeks td { border-bottom: 1px solid #e3e8ee; padding: 9px 10px; text-align: left; vertical-align: top; }
+.lt-weeks thead th { font-size: 13px; color: var(--jc-muted); background: #f7f9fb; }
+.lt-weeks tbody th { width: 80px; font-weight: 700; }
+.lt-weeks .lt-n { text-align: right; width: 90px; font-variant-numeric: tabular-nums; }
+.lt-weeks tr.lt-has-event th, .lt-weeks tr.lt-has-event td { background: #fff8ec; }
+.lt-ev-button { display: block; text-align: left; padding: 2px 0; font-size: 14px; }
+.lt-ev-button[aria-pressed='true'] { font-weight: 700; }
+.lt-ev-date { display: inline-block; width: 52px; color: var(--jc-muted); }
+.lo-panel .lo-event { margin-top: 6px; }
+.lo-event-head { grid-template-columns: 34px 52px minmax(0, 1fr) minmax(200px, 300px) auto; display: grid; gap: 10px; align-items: center; padding: 10px 14px; }
+@media (max-width: 800px) { .jc-listing-gist-items { grid-template-columns: minmax(0, 1fr); } .lo-tabs button { padding: 10px 12px; } .lo-panel { padding: 16px; } }
+.lo-applicants .lo-repeat td { color: var(--jc-muted); font-size: 13px; background: #fafbfc; }
+.lo-applicants .lo-detail-row td { background: #f7f9fb; padding: 12px 16px; }
+.lo-applicants .lo-open-row td { background: #f1f7f9; }
+.lt-outside { margin-top: 10px; }
+@media (max-width: 800px) {
+  .jc-detail .jc-band-top { flex-wrap: wrap; }
+  .jc-detail .jc-band-actions { flex: 1 1 100%; max-width: 100%; margin-left: 0; align-items: flex-start; }
+  .jc-detail .jc-band-buttons { justify-content: flex-start; }
+}
+
+/* 2026-12-01 上の帯を低くする（貼り付いたまま見えるので、タブと中身を広く使う）。
+   1 段目：求人名と、同じ行に並ぶ操作（1 段）。本文の注記はボタンの下に小さく。
+   2 段目：数字の札（1 行）・最新の変更・最後の応募など。 */
+@media (min-width: 801px) {
+  .jc-detail .jc-band { min-height: 0; gap: 4px; padding: 6px 0 8px; margin-bottom: 0; }
+  .jc-detail .jc-band-top { align-items: center; gap: 12px; }
+  .jc-detail .jc-band-top .jc-band-name { gap: 0; }
+  .jc-detail .jc-band-top .jc-band-name h1 { font-size: 17px; line-height: 1.25; }
+  .jc-detail .jc-band-top .jc-band-status { font-size: 12px; line-height: 1.3; }
+  .jc-detail .jc-band-actions { max-width: none; flex: 0 0 auto; gap: 0; }
+  .jc-detail .jc-band-buttons { flex-wrap: nowrap; gap: 6px; }
+  .jc-detail .jc-band-buttons > .jc-button, .jc-detail .jc-band-buttons > * > .jc-button { min-height: 0; padding: 4px 10px; font-size: 13px; white-space: nowrap; }
+  .jc-detail .jc-band-body-state { font-size: 11px; line-height: 1.2; }
+  .jc-detail .jc-band-stats { flex-wrap: wrap; gap: 4px 14px; }
+  .jc-detail .jc-band-stats .jc-band-numbers { padding: 3px 0; flex: 0 0 auto; }
+  .jc-detail .jc-band-stats .jc-band-numbers > div { padding: 0 12px; min-width: 0; display: grid; grid-template-columns: auto auto; column-gap: 8px; align-items: baseline; }
+  .jc-detail .jc-band-stats .jc-band-numbers dt { grid-column: 1 / -1; font-size: 11px; line-height: 1.2; }
+  .jc-detail .jc-band-stats .jc-band-numbers dd { display: contents; font-size: 17px; line-height: 1.2; }
+  .jc-detail .jc-band-stats .jc-band-numbers dd small { display: inline; min-height: 0; font-size: 10.5px; line-height: 1.2; }
+  .jc-detail .jc-band-stats .jc-band-latest.jc-open { min-width: 0; padding: 3px 10px; font-size: 12px; flex: 0 1 auto; min-width: min(100%, 260px); }
+  .jc-detail .jc-band-stats .jc-band-data { flex: 1 1 240px; min-width: 0; font-size: 11px; line-height: 1.3; }
+}
+
+/* タブの帯はスクロールしても上の帯の下に貼り付く */
+.lo-tabs { position: sticky; top: var(--jc-band-h, 0); z-index: 5; background: var(--jc-paper); }
+.ds-main > .ab-tabs { position: sticky; top: 0; z-index: 5; background: var(--jc-paper); }
+@media (min-width: 801px) {
+  /* くわしい分析の「文面のタイムライン」：機能のタブの下に貼り付き、一覧だけが中で動く */
+  .jc-history-layout > .jc-history { position: sticky; top: calc(var(--jc-band-h, 0px) + 56px); align-self: start; max-height: calc(100dvh - var(--jc-band-h, 0px) - 160px); overflow-y: auto; }
+}
+
+/* 帯の高さを測り合う循環を避ける（帯の高さは中身で決める） */
+.jc-detail .jc-band { min-height: 0; }
+@media (max-width: 800px) { .lo-tabs, .ds-main > .ab-tabs { top: 0; } }
+
+/* 2026-12-04 推移タブ: 直近4週の流れ（閲覧→クリック→応募開始→応募） */
+.lt-head small { margin-left: 10px; font-size: 12px; font-weight: 400; color: var(--jc-muted); }
+.lt-funnel-wrap { margin-bottom: 8px; }
+.lt-funnel-range { margin: 4px 0 8px; font-size: 12px; color: var(--jc-muted); }
+.lt-funnel-row { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(76px, auto) minmax(0, 1fr) minmax(76px, auto) minmax(0, 1fr) minmax(76px, auto) minmax(0, 1fr); align-items: stretch; gap: 0; }
+.lt-funnel-row > li { display: flex; flex-direction: column; justify-content: center; text-align: center; padding: 10px 6px; min-width: 0; }
+.lt-fstage { border: 1px solid #d5dde5; border-radius: 8px; background: #f7f9fb; }
+.lt-fstage b { font-size: 22px; font-variant-numeric: tabular-nums; }
+.lt-fstage b.lt-fnone { font-size: 14px; color: var(--jc-muted); font-weight: 600; }
+.lt-flabel { font-size: 12px; color: var(--jc-muted); }
+.lt-funnel-row small { font-size: 11px; color: var(--jc-muted); font-variant-numeric: tabular-nums; }
+.lt-frate b { font-size: 16px; font-variant-numeric: tabular-nums; }
+.lt-frate::before { content: '→'; color: #9aa7b4; font-size: 14px; line-height: 1; }
+.lt-frate.lt-down b, .lt-frate.lt-down small { color: #b03a2e; }
+.lt-frate.lt-up b, .lt-frate.lt-up small { color: #1f7a4d; }
+.lt-frate.lt-worst { background: #fdf1ee; border-radius: 8px; }
+.lt-funnel-hint { margin: 8px 0 0; font-size: 13px; color: #b03a2e; }
+.lt-heat-rate th, .lt-heat-rate td { color: var(--jc-muted); font-size: 12px; }
+.lt-sub { display: block; font-size: 11px; color: var(--jc-muted); font-weight: 400; }
+.lt-weeks .lt-n { width: 84px; }
+.lt-weeks thead .lt-n { white-space: nowrap; }
+
+/* まとめ（求人ページの最初のタブ） */
+.ls-summary { display: flex; flex-direction: column; gap: 12px; }
+.ls-lines { margin: 0; padding: 12px 16px; list-style: none; background: #f7f9fb; border: 1px solid #d5dde5; border-radius: 8px; display: flex; flex-direction: column; gap: 6px; }
+.ls-lines li { font-size: 15px; line-height: 1.6; }
+.ls-tiles { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.ls-tile { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border: 1px solid #d5dde5; border-radius: 8px; background: #fff; min-width: 0; }
+.ls-tile .ls-label { font-size: 12px; color: var(--jc-muted); }
+.ls-tile b { font-size: 22px; font-variant-numeric: tabular-nums; line-height: 1.3; overflow-wrap: anywhere; }
+.ls-tile small { font-size: 12px; color: var(--jc-muted); font-variant-numeric: tabular-nums; }
+.ls-tile.ls-good small { color: #1f7a4d; }
+.ls-tile.ls-bad { background: #fdf1ee; border-color: #f0c9c0; }
+.ls-tile.ls-bad small { color: #b03a2e; }
+.ls-foot { margin: 0; font-size: 12px; color: var(--jc-muted); display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; }
+.ls-foot .jc-open { font-size: 13px; }
+.lo-competitor-upload { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; font-size: 13px; }
+.lo-competitor-upload label { display: inline-flex; align-items: center; gap: 4px; }
+.lo-upload-status { color: var(--jc-muted); }
+.lo-upload-error { color: #b3261e; font-weight: 600; }
+.lo-verdict-high { color: #1f6f43; font-weight: 600; }
+.lo-verdict-low { color: #b3261e; font-weight: 600; }

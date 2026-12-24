@@ -7,6 +7,9 @@ import type { SaveRequest } from '../crm/writeModel';
 import type { PropValues } from '../crm/writeTypes';
 import { contractWriteApi } from './dealContractApi';
 import { formatDateJst } from './format';
+import { backoff, runWhenDue } from '../../shared/preparingRetry';
+import { todayJst } from './timelineModel';
+import { dayOf } from './DealHeading';
 import './next-todo.css';
 
 const FIELDS = ['actionyotei', 'actionnaiyou'] as const;
@@ -21,15 +24,38 @@ export function validTodoDate(value: string): boolean {
 export function todoRequest(dealId: string, base: PropValues, due: string, content: string): SaveRequest {
   return { dealId, changes: FIELDS.map(name => ({ object: 'deal' as const, name, base: base[name] ?? null, value: name === 'actionyotei' ? due : content })) };
 }
-export interface TodoReason { kind: 'expiration' | 'expired' | 'contact' | 'stalled' | 'first_contract' | 'nps' | 'target' | 'cpa' | 'mtg'; text: string; strong?: boolean }
+export interface TodoReason { kind: 'expiration' | 'expired' | 'contact' | 'stalled' | 'first_contract' | 'nps' | 'target' | 'cpa' | 'mtg' | 'mtg_gap'; text: string; strong?: boolean; unlinked_mtg?: boolean }
+/** 「MTGが60日以上空いている」に添える。同じ会社に、案件へ結び付いていないMTG録画があるときの一覧への入口。 */
+export function UnlinkedMtgLink() {
+  return <a className="nt-unlinked" href="/app/job-copy?view=unlinked" onClick={event => { event.stopPropagation(); }}>未連携のMTGあり</a>;
+}
 export function ReasonChips({ reasons }: { reasons: TodoReason[] }) {
-  return <span className="nt-reasons">{reasons.map(reason => <span className={`nt-reason${reason.strong ? ' nt-strong' : ''}`} key={reason.kind}>{reason.text}</span>)}</span>;
+  return <span className="nt-reasons">{reasons.map(reason => <span className="nt-reason-item" key={reason.kind}><span className={`nt-reason${reason.strong ? ' nt-strong' : ''}`}>{reason.text}</span>{reason.unlinked_mtg && <UnlinkedMtgLink />}</span>)}</span>;
 }
-export function NextTodoButton({ dealId, hasPlan = false, onSaved }: { dealId: string; hasPlan?: boolean; onSaved?: (() => void) | undefined }) {
+/** 予定を入れるボタン・小窓の題。予定があるときは「済みにして次を入れる」とそろえる。 */
+export function nextTodoLabel(hasPlan: boolean): string {
+  return hasPlan ? 'この予定を済みにして、次の予定を入れる' : '次の予定を入れる';
+}
+/** 予定の日が今日より前なら何日過ぎたか。過ぎていない・日付が無いときは null。 */
+export function overdueDays(due: string | null | undefined, today = todayJst()): number | null {
+  const day = dayOf(due);
+  if (!day) return null;
+  const days = Math.round((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${day}T00:00:00Z`)) / 86_400_000);
+  return days > 0 ? days : null;
+}
+/** 過ぎた予定の赤い札「◯日過ぎています」。 */
+export function OverdueBadge({ due, expiration = null }: { due: string | null | undefined; /** 契約満了日。満了から8週を過ぎた案件は、やることに出さないので赤い札にしない。 */ expiration?: string | null }) {
+  const days = overdueDays(due);
+  const sinceEnd = overdueDays(expiration);
+  if (days !== null && sinceEnd !== null && sinceEnd >= 56) return <span className="nt-note">（満了から{sinceEnd}日たった案件のため、やることには出していません）</span>;
+  return days === null ? null : <span className="nt-overdue">{days}日過ぎています</span>;
+}
+/** compact: 表の中に置くときの短い文字。読み上げと title は全文のまま。 */
+export function NextTodoButton({ dealId, hasPlan = false, onSaved, compact = false }: { dealId: string; hasPlan?: boolean; onSaved?: (() => void) | undefined; compact?: boolean }) {
   const [open, setOpen] = useState(false);
-  return <><button className="jc-button" type="button" onClick={() => { setOpen(true); }}>{hasPlan ? '終わった → 次の予定' : '次の予定を入れる'}</button>{open && <NextTodoDialog dealId={dealId} onClose={() => { setOpen(false); }} onSaved={onSaved} />}</>;
+  return <><button className="jc-button" type="button" aria-label={`${nextTodoLabel(hasPlan)}…`} title={compact ? nextTodoLabel(hasPlan) : undefined} onClick={() => { setOpen(true); }}>{compact && hasPlan ? '済みにして次を入れる' : nextTodoLabel(hasPlan)}…</button>{open && <NextTodoDialog dealId={dealId} hasPlan={hasPlan} onClose={() => { setOpen(false); }} onSaved={onSaved} />}</>;
 }
-export function NextTodoDialog({ dealId, onClose, onSaved }: { dealId: string; onClose: () => void; onSaved?: (() => void) | undefined }) {
+export function NextTodoDialog({ dealId, hasPlan = false, onClose, onSaved }: { dealId: string; hasPlan?: boolean; onClose: () => void; onSaved?: (() => void) | undefined }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [base, setBase] = useState<PropValues | null>(null);
   const [due, setDue] = useState(defaultTodoDate);
@@ -46,7 +72,7 @@ export function NextTodoDialog({ dealId, onClose, onSaved }: { dealId: string; o
   useEffect(() => { const el = dialog.current; el?.showModal(); return () => { el?.close(); }; }, []);
   useEffect(() => {
     const ctl = new AbortController();
-    void apiGet<WorkspaceResponse>(`/api/crm/workspace/deals/${encodeURIComponent(dealId)}?deal_props=${FIELDS.join(',')}&fresh=1`, { signal: ctl.signal }).then(r => {
+    void apiGet<WorkspaceResponse>(`/api/crm/workspace/deals/${encodeURIComponent(dealId)}?deal_props=${FIELDS.join(',')}&fresh=1&deal_only=1`, { signal: ctl.signal }).then(r => {
       if (ctl.signal.aborted) return;
       if (r.ok && !r.data.partial.some(p => p.part === 'selected_properties')) { setBase(r.data.selected.deal); setError(''); } else setError('予定を取得できませんでした。開き直してください。');
     });
@@ -61,7 +87,7 @@ export function NextTodoDialog({ dealId, onClose, onSaved }: { dealId: string; o
   const queued = statuses.some(s => s.phase === 'queued');
   const failures = statuses.flatMap(s => s.phase === 'error' || s.phase === 'invalid' ? [s.message] : []);
   const display = (name: string, value: string | null | undefined) => name === 'actionyotei' ? formatDateJst(value ?? null, '未登録') : options.find(o => o.value === value)?.label ?? '未登録';
-  return <dialog ref={dialog} className="nt-dialog" aria-labelledby="nt-title" onCancel={e => { if (statuses.some(s => s.phase === 'saving')) e.preventDefault(); else onClose(); }}><h2 id="nt-title">次の予定を入れる</h2>
+  return <dialog ref={dialog} className="nt-dialog" aria-labelledby="nt-title" onCancel={e => { if (statuses.some(s => s.phase === 'saving')) e.preventDefault(); else onClose(); }}><h2 id="nt-title">{nextTodoLabel(hasPlan)}</h2><p className="nt-current">保存すると HubSpot の案件の次の予定（日付と内容）が書き換わります。{hasPlan && '前の予定は上書きされ、残りません。'}</p>
     {base && <p className="nt-current">現在の予定：{display('actionyotei', base.actionyotei)} ・ {display('actionnaiyou', base.actionnaiyou)}</p>}
     <label>日付<input type="text" inputMode="numeric" placeholder="YYYY/MM/DD" value={due.replaceAll('-', '/')} disabled={busy} onChange={e => { setDue(e.target.value.replaceAll('/', '-')); dismiss(); }} /></label>
     {due.length >= 10 && !validTodoDate(due) && <p role="alert">存在する日付を YYYY/MM/DD で入力してください。</p>}
@@ -77,29 +103,44 @@ export function NextTodoDialog({ dealId, onClose, onSaved }: { dealId: string; o
   </dialog>;
 }
 
+/** 案件全体のタグ（接触が空いている等）を読む。案件の見出しに出す。予定を保存したときは読み直す。 */
+export function DealTags({ dealId }: { dealId: string }) {
+  const [reasons, setReasons] = useState<TodoReason[]>([]);
+  const [state, setState] = useState('preparing');
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    const onSaved = () => { setRevision(n => n + 1); };
+    window.addEventListener('job-copy-plan-saved', onSaved);
+    return () => { window.removeEventListener('job-copy-plan-saved', onSaved); };
+  }, []);
+  useEffect(() => {
+    const ctl = new AbortController();
+    const wait = backoff(2000);
+    const poll = async () => {
+      const r = await apiGet<{ status: string; reasons?: TodoReason[]; refresh_failed?: boolean; refreshing?: boolean }>(`/api/job-copy/deals/${encodeURIComponent(dealId)}/todo`, { signal: ctl.signal });
+      if (ctl.signal.aborted) return;
+      if (r.ok) { setState(r.data.refresh_failed ? 'stale' : r.data.status); setReasons(r.data.reasons ?? []); if (r.data.status === 'preparing' || r.data.refreshing) runWhenDue(ctl.signal, wait(), () => { void poll(); }); } else setState('failed');
+    };
+    void poll();
+    return () => { ctl.abort(); };
+  }, [dealId, revision]);
+  return <div className="nt-deal-tags" aria-label="この案件のタグ"><ReasonChips reasons={reasons} />{state === 'preparing' ? <span role="status" className="nt-note">タグを集計しています…</span> : state === 'failed' ? <span role="alert">タグを取得できませんでした。</span> : state === 'stale' ? <span role="status" className="nt-note">前回取得したタグを表示しています。</span> : !reasons.length && <span className="nt-note">今、この案件に付いているタグはありません。</span>}</div>;
+}
+
 export function DealNextTodo({ dealId, onSaved }: { dealId: string; onSaved: () => void }) {
   const [data, setData] = useState<WorkspaceResponse | null>(null);
   const [props, setProps] = useState<{ value: string; label: string }[]>([]);
-  const [reasons, setReasons] = useState<TodoReason[]>([]);
-  const [state, setState] = useState('preparing');
   const [error, setError] = useState('');
   const [revision, setRevision] = useState(0);
   const refresh = useCallback(() => { onSaved(); setRevision(n => n + 1); }, [onSaved]);
   useEffect(() => {
     const ctl = new AbortController();
-    void apiGet<WorkspaceResponse>(`/api/crm/workspace/deals/${encodeURIComponent(dealId)}?deal_props=${FIELDS.join(',')}&fresh=1`, { signal: ctl.signal }).then(r => {
+    void apiGet<WorkspaceResponse>(`/api/crm/workspace/deals/${encodeURIComponent(dealId)}?deal_props=${[...FIELDS, 'contract_expiration_date'].join(',')}&fresh=1&deal_only=1`, { signal: ctl.signal }).then(r => {
       if (!ctl.signal.aborted) { if (r.ok && Object.hasOwn(r.data, 'selected') && !r.data.partial.some(p => p.part === 'selected_properties')) setData(r.data); else setError('予定を取得できませんでした。'); }
     });
     void contractWriteApi.editSchema(dealId, ctl.signal).then(r => { if (r.ok && !ctl.signal.aborted) setProps((Array.isArray(r.data.editable) ? r.data.editable : []).find(p => p.name === 'actionnaiyou')?.options ?? []); });
-    let timer: ReturnType<typeof setTimeout>;
-    const poll = async () => {
-      const r = await apiGet<{ status: string; reasons?: TodoReason[]; refresh_failed?: boolean; refreshing?: boolean }>(`/api/job-copy/deals/${encodeURIComponent(dealId)}/todo`, { signal: ctl.signal });
-      if (ctl.signal.aborted) return;
-      if (r.ok) { setState(r.data.refresh_failed ? 'stale' : r.data.status); setReasons(r.data.reasons ?? []); if (r.data.status === 'preparing' || r.data.refreshing) timer = setTimeout(() => { void poll(); }, 2000); } else setState('failed');
-    };
-    void poll();
-    return () => { ctl.abort(); clearTimeout(timer); };
+    return () => { ctl.abort(); };
   }, [dealId, revision]);
   const values = data?.selected.deal;
-  return <section className="dc-root nt-deal" aria-label="次にやること"><h2>次にやること</h2>{error && <p role="alert">{error}</p>}<p>{formatDateJst(values?.actionyotei ?? null, '予定なし')} ・ {props.find(o => o.value === values?.actionnaiyou)?.label ?? '内容未登録'}</p><NextTodoButton dealId={dealId} hasPlan={!!values?.actionyotei} onSaved={refresh} /><h3>要対応</h3><ReasonChips reasons={reasons} />{state === 'preparing' ? <p role="status">要対応を集計しています…</p> : state === 'failed' ? <p role="alert">要対応を取得できませんでした。</p> : state === 'stale' ? <p role="status">前回取得した要対応を表示しています。</p> : !reasons.length && <p>現在、要対応の条件に該当しません。</p>}</section>;
+  return <section className="dc-root nt-deal" aria-label="次の予定"><h2>次の予定</h2>{error && <p role="alert">{error}</p>}{data ? <dl className="nt-plan"><div><dt>日付</dt><dd>{formatDateJst(values?.actionyotei ?? null, '予定なし')}<OverdueBadge due={values?.actionyotei ?? null} expiration={values?.contract_expiration_date ?? null} /></dd></div><div><dt>内容</dt><dd>{props.find(o => o.value === values?.actionnaiyou)?.label ?? (values?.actionnaiyou && !props.length ? '内容を読み込んでいます…' : '内容未登録')}</dd></div></dl> : !error && <p role="status" className="nt-note">次の予定を読み込んでいます…</p>}<NextTodoButton dealId={dealId} hasPlan={!!values?.actionyotei} onSaved={refresh} /></section>;
 }

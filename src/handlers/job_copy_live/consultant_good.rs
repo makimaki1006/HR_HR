@@ -45,7 +45,10 @@ fn signals(
     };
     if let Some(&(prev, recent)) = applications {
         if listings::application_trend(prev, recent) == "more" {
-            add("applications", format!("応募 {prev} → {recent}"));
+            add(
+                "applications",
+                format!("応募 前の4週 {prev} → 直近4週 {recent}"),
+            );
         }
     }
     // These values already use cpa_band_medians and cpa_band_of in deal_rows.
@@ -62,9 +65,12 @@ fn signals(
         }
     }
     if let Some(text) = positive {
-        add(
-            "positive",
-            format!("MTG：{}", text.chars().take(30).collect::<String>()),
+        // 一覧の札は 30 文字までにし、切ったときは「…」を付ける。全文は full で返す（画面の小窓とマウスを重ねたときに出す）。
+        let short: String = text.chars().take(30).collect();
+        let cut = if text.chars().count() > 30 { "…" } else { "" };
+        flags.push(
+            json!({"key":"positive","label":format!("MTG：{short}{cut}"),
+            "full":format!("MTG：{text}"),"new":false,"since":null}),
         );
     }
     flags
@@ -80,7 +86,12 @@ fn good_rows(
         row["good_flags"] = json!(flags);
         row["risk_flags"] = json!([]);
     }
-    rows.retain(|r| r["good_flags"].as_array().is_some_and(|f| !f.is_empty()));
+    // 満了を過ぎた案件と、アラート案件に出る案件（危ないタグが 2 つ以上）は「順調」に入れない。
+    rows.retain(|r| {
+        r["good_flags"].as_array().is_some_and(|f| !f.is_empty())
+            && !r["days_left"].as_i64().is_some_and(|d| d < 0)
+            && r["flags"].as_array().map_or(0, Vec::len) < 2
+    });
     rows.sort_by(|a, b| {
         b["good_flags"]
             .as_array()
@@ -112,6 +123,8 @@ pub(super) async fn read(
     {
         let cq = crate::handlers::call_quality::routes::cq_state()
             .map_err(|_| ReadError(StatusCode::SERVICE_UNAVAILABLE, "consulting_unavailable"))?;
+        // コンサルKPI と同じシートを読むので「見ている」に数える (古ければ取り直す。画面は 120 秒待つので上限付きで待つ)
+        cs::note_view(Some(cs::VIEW_WAIT)).await;
         let sheets = cs::load(&cq.client, &cq.store)
             .await
             .map_err(|_| ReadError(StatusCode::SERVICE_UNAVAILABLE, "consulting_unavailable"))?;
@@ -139,6 +152,8 @@ pub(super) async fn read(
             let id = row["deal_id"].as_str().unwrap_or_default().to_string();
             row["company"] = json!(snapshot.companies.get(&id).and_then(|c| c.1.as_deref()));
             if let Some(deal) = snapshot.deals.get(&id) {
+                row["contract_count"] = json!(super::todo_signals::contract_count(&deal.record));
+                row["recontract"] = json!(super::todo_signals::is_recontract(&deal.record));
                 row["actionyotei"] = json!(deal.assignment.actionyotei);
                 row["actionnaiyou"] =
                     json!(snapshot.action_label(deal.assignment.actionnaiyou.as_deref()));
@@ -195,9 +210,9 @@ mod tests {
                 .map(|f| f["label"].as_str().unwrap())
                 .collect::<Vec<_>>(),
             vec![
-                "応募 3 → 7",
+                "応募 前の4週 3 → 直近4週 7",
                 "採用単価 5.0万円（区分の中央値 10.0万円）",
-                &format!("MTG：{}", text.chars().take(30).collect::<String>())
+                &format!("MTG：{}…", text.chars().take(30).collect::<String>())
             ]
         );
         for (prev, recent, yes) in [

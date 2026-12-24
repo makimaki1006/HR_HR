@@ -17,6 +17,8 @@ pub struct TalkCheckDef {
     pub baseline_pct: Option<f64>,
     /// その割合の分母 (例: 話せた電話のうち)
     pub baseline_basis: Option<String>,
+    /// 先方の答えの選択肢。空でなければヒアリングの項目 (「できた」= 相応しい答えが得られた)
+    pub answers: Vec<String>,
 }
 
 /// 1 人 (またはチーム全体) の 1 項目の集計
@@ -90,6 +92,31 @@ pub struct TalkPersonRow {
     pub unavailable: u32,
     /// checks の順に並ぶ
     pub items: Vec<TalkItemRate>,
+    /// アポのランクの内訳 (アポ数と同じ取引・付け先。`apo_rank.rs`)
+    pub apo_ranks: TalkApoRanks,
+}
+
+/// アポ数の取引ごとの内訳 (各取引はどれか 1 つ)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, TS)]
+pub struct TalkApoRanks {
+    pub s: u32,
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    pub pending: u32,
+    pub no_call: u32,
+    pub unavailable: u32,
+}
+
+impl TalkApoRanks {
+    pub fn add(&mut self, rank: &str) {
+        match rank {
+            "S" => self.s += 1,
+            "A" => self.a += 1,
+            "B" => self.b += 1,
+            _ => self.c += 1,
+        }
+    }
 }
 
 /// 印の決まり (画面の下に平易に書く)
@@ -97,8 +124,8 @@ pub struct TalkPersonRow {
 pub struct TalkAlertRules {
     /// 項目の印: 該当がこの本数以上
     pub item_min_applicable: u32,
-    /// 項目の印: 本人のできていない割合がチーム全体よりこの % 以上多い
-    pub item_excess_pct: f64,
+    /// 項目の印: 本人のできた割合がこの % 未満 (チーム全体とは比べない。2026-12-07 ユーザー決定)
+    pub item_done_below_pct: f64,
     /// アポ率の印: 架電数がこの本数以上
     pub appointment_min_dials: u32,
     /// アポ率の印: チーム全体のアポ率のこの割合未満 (0.5 = 半分)
@@ -117,6 +144,11 @@ pub struct TalkSummaryResponse {
     pub enabled: bool,
     /// 絞り込み用のチーム名
     pub teams: Vec<String>,
+    /// 細かいチーム (営業KPI の名簿 `KPI営業_メンバー` のチーム)。`team` で絞った人が属するもの。
+    /// 名簿にチームが無い人は「チーム未設定」
+    pub subteams: Vec<String>,
+    /// 名簿が読めず、細かいチームで絞れなかった (subteams は空、people は細かいチームで絞っていない)
+    pub subteams_error: bool,
     pub checks: Vec<TalkCheckDef>,
     pub rules: TalkAlertRules,
     pub people: Vec<TalkPersonRow>,
@@ -144,6 +176,8 @@ pub struct TalkItemMark {
     pub id: String,
     /// "done" | "not_done" | "na"
     pub status: String,
+    /// ヒアリングの項目の先方の答え (選択肢の 1 つ)。無ければ null
+    pub answer: Option<String>,
 }
 
 /// 電話の一覧の 1 行
@@ -161,6 +195,10 @@ pub struct TalkCallRow {
     pub items: Vec<TalkItemMark>,
     /// 一番直すとよい点 (1 文)
     pub summary: Option<String>,
+    /// アポのランク ("S" | "A" | "B" | "C")。ヒアリングの対象でない・判定前は null
+    pub apo_rank: Option<String>,
+    /// 取れない・判定できなかった理由 (画面に出す文)。それ以外の状態・理由が残っていない行は null
+    pub reason: Option<String>,
 }
 
 /// GET /api/crm/talk-review/calls?owner=&from=&to=
@@ -187,6 +225,16 @@ pub struct TalkItemDetail {
     /// 次に言うとよいこと (できていないときだけ)
     pub advice: Option<String>,
     pub note: Option<String>,
+    /// ヒアリングの項目の先方の答え (選択肢の 1 つ)。無ければ null
+    pub answer: Option<String>,
+    /// ヒアリングの項目: 営業が質問したか (それ以外の項目は null)
+    pub asked: Option<bool>,
+    /// ヒアリングの項目: 相応しい答えが得られたか (それ以外の項目は null)
+    pub answered: Option<bool>,
+    /// 期間を数えた基準の日 (通話日、YYYY-MM-DD)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub counted_from: Option<String>,
 }
 
 /// 文字起こしの 1 発言
@@ -267,4 +315,30 @@ pub struct TalkApoResponse {
     pub counts: TalkApoCounts,
     /// 今回入った時刻の新しい順
     pub deals: Vec<TalkApoDeal>,
+}
+
+/// 時間帯・曜日・月の傾向の 1 人
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+pub struct TalkTimeseriesPerson {
+    pub id: String,
+    pub name: String,
+    pub team: Option<String>,
+}
+
+/// GET /api/crm/talk-review/timeseries?from=&to=
+/// 人 x 日 x 時間帯 の [発信数, 架電数, アポ数]。発信数・架電数は Zoom の通話ログ (発信数・架電数の列と同じ数え方)、
+/// アポ数はアポ日確定に入った時刻 (アポ数の列と同じ付け先)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+pub struct TalkTimeseriesResponse {
+    pub from: String,
+    pub to: String,
+    pub people: Vec<TalkTimeseriesPerson>,
+    /// [担当者, 日付 (JST), 時 (JST), 発信数, 架電数, アポ数]。全部 0 の時間帯は入れない
+    pub cells: Vec<(String, String, u8, u32, u32, u32)>,
+    /// 過去の日の発信を Zoom から取り込み中 (発信数・架電数がまだ入っていない)
+    pub dials_pending: bool,
+    /// Zoom から発信を読めない (未設定・失敗)
+    pub dials_unavailable: bool,
+    /// アポを数え終わっていない日 (その日のアポは入っていない)
+    pub counting_days: Vec<String>,
 }

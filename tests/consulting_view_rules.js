@@ -312,7 +312,7 @@ check("V15: 継続回数の表で n<30 の行に印を付ける", () => {
       cancel_rate: 0, cancel_rate_excl_fill: 0,
       oubo: box, mensetu: box, syoudaku: box, oubo_per_posting: box, amount: box }] };
   const h = run("renderRenewal(__RN2)");
-  ok(/継続9 <span class="tag few">30件未満<\/span>/.test(h), "6件 の行に印が無い");
+  ok(/継続9回 <span class="tag few">30件未満<\/span>/.test(h), "6件 の行に印が無い");
 });
 
 /* ================================================================ V16 */
@@ -3366,7 +3366,12 @@ check("案件の詳細: 名前はエスケープし、値の無い項目は — 
   ok(h.indexOf("稼働中の案件にだけ付けています") >= 0, "注意が無い理由を書いていない");
   ok(h.indexOf("拠点名なし") >= 0 && h.indexOf("前後の契約はたどれません") >= 0, "拠点が無いときの断りが無い");
   ok(!/>[^<]*80000000001[^<]*</.test(h), "取引ID が画面の文字に出ている");
-  ok(h.indexOf("初回") >= 0, "継続回数 0 を「初回」と出していない");
+  /* 初回契約は売上回数が1回のもの（first_sales）。継続回数 0 を「初回」と書かない（2026-11-10） */
+  ok(h.indexOf("（継続0回）") >= 0 && h.indexOf("（初回）") < 0, "継続回数 0 を「継続0回」と出していない");
+
+  ctx.__DD2 = ddPayload();
+  ctx.__DD2.deal.first_sales = true;
+  ok(run("renderDetail(__DD2)").indexOf("この案件（初回契約）") >= 0, "売上回数が1回の案件を「初回契約」と出していない");
 });
 
 check("案件の詳細: 表の案件名（案件そのもの・継続を追いかける・法人番号で見る）は案件の詳細へのリンク", () => {
@@ -3830,9 +3835,9 @@ check("S-7: 左の項目名の後ろの番号と、区切りの丸数字を出�
   ok(JSON.stringify(heads) === JSON.stringify(["毎日", "調べる", "月1"]), "区切りの見出しが 毎日 / 調べる / 月1 でない: " + heads);
   ok(!side.includes('class="no"') && !/[①-⑩]/.test(side), "区切りに丸数字が残っている: " + side);
   const nBtn = (side.match(/<button /g) || []).length;
-  ok(nBtn === 7, "左の項目が 7 でない: " + nBtn);
+  ok(nBtn === 8, "左の項目が 8 でない: " + nBtn);
   const labels = [...side.matchAll(/<button [^>]*>([^<]*)<\/button>/g)].map((m) => m[1]);
-  ok(JSON.stringify(labels) === JSON.stringify(["チームと担当", "今日", "案件一覧", "顧客", "満了日超過の稼働中", "満了と継続", "成果と継続"]), "左の項目名が違う: " + labels.join(" / "));
+  ok(JSON.stringify(labels) === JSON.stringify(["チームと担当", "今日", "初回契約", "案件一覧", "顧客", "満了日超過の稼働中", "満了と継続", "成果と継続"]), "左の項目名が違う: " + labels.join(" / "));
   /* 外した画面は左に出さない。URL では今までどおり開ける（hidden） */
   for (const k of ["stagestay", "focus", "phone", "trust", "byowner", "detail"])
     ok(JSON.parse(run('JSON.stringify(MENUS.flatMap((m) => m.views).find((v) => v.key === "' + k + '"))')).hidden === true, k + " が hidden でない");
@@ -3945,7 +3950,7 @@ check("S-9: 鮮度の区分。緑（今日／昨日）は1行、黄・赤も1行
     "緑の1行目が「昨日 09-28 21:30 時点のデータ（HubSpot から落とした時刻）▸ ほかの時刻」の形でない: " + h.slice(0, 200));
   ok(/元データを落としたのは 2026-09-28 21:30:00。/.test(h), "1行目を短くした分の全文（年・秒）を内訳に残していない（黙って削っている）");
   ok(/シートを作り直したのは 2026-09-28 21:41:00。計算の基準日は 2026-09-29/.test(h), "内訳の3つの時刻が出ていない: " + h);
-  ok(/自動更新: 毎日 21:30（タスクスケジューラ）。/.test(h), "meta の更新の予定が出ていない");
+  ok(/自動更新: 毎日 21:30。/.test(h), "meta の更新の予定が出ていない");
   ok(!/手で回して|自動ではありません/.test(h), "文言が古い運用（手で回す）のまま");
   ok(/更新が止まると、この案内が赤くなります/.test(h), "止まったときの見え方（赤くなる）を書いていない");
   // 予定が無いとき: 時刻を推測で埋めない（「21:30」と直書きしていたら落ちる）
@@ -3964,7 +3969,7 @@ check("S-9: 鮮度の区分。緑（今日／昨日）は1行、黄・赤も1行
   ok(h.startsWith('<b>4日前のデータです（2026-09-24 06:00）。</b><details class="fold inl"><summary>ほかの時刻</summary>'), "赤の先頭行が短くなっていない: " + h);
   ok(h.includes("元データを落としたのは 2026-09-24 06:00:00。"), "全文の時刻が内訳に無い");
   // すでに赤いときは「止まると赤くなります」（仮定形）ではなく、いま赤い理由を言う（2026-09-28 検証で仮定形のままだった）
-  ok(/自動更新: 毎日 21:30（タスクスケジューラ）。元データが4日以上前なので、この案内を赤くしています（予定「毎日 21:30」の更新が入っていません）。/.test(h),
+  ok(/自動更新: 毎日 21:30。元データが4日以上前なので、この案内を赤くしています（予定「毎日 21:30」の更新が入っていません）。/.test(h),
     "赤のときに、更新の予定と、いま赤い理由（4日以上前・予定の更新が入っていない）を出していない: " + h);
   ok(!/更新が止まると/.test(h), "すでに赤いのに「更新が止まると赤くなります」と仮定形で書いている");
   // 赤で予定も無いとき: 自動とは言わず、止まっている可能性だけ書く
@@ -5946,9 +5951,9 @@ check("2026-10-26 今日: 全社の表は上位24件の後ろに満足度4以下
   run("todayConsultant = '';");
   const h = run("renderToday(__TDX)");
   const n = D.rows.length;
-  ok(textOf(h).includes("今日の案件（" + n + " 件 ＋ 満足度4以下 3 件）"), "見出し: " + textOf(h).slice(0, 400));
+  ok(textOf(h).includes("今日の案件（" + n + " 件 ＋ 満足度4以下・初回契約の期限超過 3 件）"), "見出し: " + textOf(h).slice(0, 400));
   ok(h.indexOf("案件x1") > 0 && h.indexOf("案件x1") < h.indexOf("案件x2") && h.indexOf("案件x2") < h.indexOf("案件x3"), "続きの並びが違う");
-  ok(textOf(h).includes("注意が2つ以上 243 件と、満足度が低いだけの 8 件から"), "内訳が無い");
+  ok(textOf(h).includes("注意が2つ以上 243 件と、満足度が低いだけの 8 件と、初回契約の期限超過 0 件から"), "内訳が無い");
   const D0 = JSON.parse(JSON.stringify(D)); D0.extra_low_satisfaction = [];
   ctx.__TDY = D0;
   ok(!textOf(run("renderToday(__TDY)")).includes("＋ 満足度4以下"), "0 件なのに見出しに足している");
@@ -5983,4 +5988,18 @@ check("2026-10-26 段階: 案件一覧は段階で絞れて並べ替えられ、
   ok(od.includes("満了日を過ぎてもステージが稼働中のままの契約です。HubSpot でステージを直してください。") && od.includes("1 件") &&
     od.includes("案件po") && !od.includes("案件p1") && od.includes("17 日"), "満了日が過ぎた稼働中の一覧が違う: " + od.slice(0, 300));
   ok(run("MENUS.find((m) => m.key === 'research').views.some((v) => v.key === 'overdue' && !v.hidden)"), "調べるに満了日が過ぎた稼働中が無い");
+});
+
+check("初回MTGの目標: 新名称と全体・目標ごとの注記を小さく表示する", () => {
+  const values = { shokai_mtg_mokuhyou_risou: '応募4名', shokai_mtg_mokuhyou_zenshin: '応募2名', shokai_mtg_mokuhyou_data: JSON.stringify({ notes: ['数の大小が逆の可能性があります。確かめてください'], goals: [{ kind: 'ideal', notes: ['原文を確認<script>'] }] }) };
+  const h = run('goalsBlock(' + JSON.stringify(values) + ')');
+  ok(h.includes('マインド目標（目指す難易度が高い目標）') && h.includes('コミット目標（絶対に達成する目標）'), '見出しが違う');
+  ok(h.includes('<div class="muted small">数の大小が逆の可能性があります。確かめてください</div>'), '全体の注記が無い');
+  ok(h.includes('原文を確認&lt;script&gt;') && !h.includes('<script>'), '目標の注記が無い、またはエスケープされていない');
+});
+check("初回契約: 不明の期限を期限前にせず、5列の状態を言葉で表示する", () => {
+  const h = run("renderFirstContract({rows:[{deal_id:'1',name:'架空',first_contract:{gates:[{achieved:true},{achieved:false,deadline:'2026-11-01',overdue:true},{achieved:false,deadline:'2026-11-30',overdue:false},{achieved:null,deadline:'2026-11-01',overdue:true},{achieved:false,deadline:null}]},goals:{ideal:'応募4名',minimum:'応募2名'}}],not_started:[]})");
+  ok(h.includes('期限超過（11/1）') && h.includes('期限前（11/30まで）') && h.includes('>達成</td>'), '判定の言葉が違う');
+  ok((h.match(/class="first-gate first-unknown"/g) || []).length === 2 && (h.match(/class="first-gate first-overdue"/g) || []).length === 1, '不明まで期限超過にしている');
+  ok(h.includes('マインド：応募4名') && h.includes('コミット：応募2名'), '目標列の名前が違う');
 });

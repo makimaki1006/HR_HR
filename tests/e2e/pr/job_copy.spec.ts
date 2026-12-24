@@ -9,7 +9,7 @@ import { closeOtherAnalysis, openOtherAnalysis, openWork, selectJobFeature } fro
  * ここでは合成データを page.route で返し、市場 (/api/job-copy/market) も合成の月次データを返す。
  * 確かめること: 最初のタブがタイムライン、7 レーンの値、2 つの ECharts の描画完了、期間比較表の具体値、
  * 課金CSV を読み込むと課金レーンと期間比較表に入ること、取込と逆検索が主作業の外にあること。
- * 本文は文面を確認した日で区切る（文面を確認した日A〜Bの間は前後どちらの本文にも入れない）。仮の課金データは合計しない。
+ * 本文は記録日から次の記録日前日までで区切り、変更当日は後の本文に含める。仮の課金データは合計しない。
  */
 const defaultCapturedAt = '2026-08-20T00:00:00Z';
 const months = Array.from({ length: 14 }, (_, index) => `${2025 + Math.floor((index + 6) / 12)}-${String((index + 6) % 12 + 1).padStart(2, '0')}`);
@@ -18,7 +18,7 @@ function snapshot(capturedAt = defaultCapturedAt) {
   return {
     schemaVersion: 1, capturedAt,
     capture_bundle: { schemaVersion: 1, capturedAt, jobs: [{
-      id: 'synthetic-pr-timeline', hubspotListingId: '30', shopId: '0042', title: '合成配送ドライバー', company: '合成取引先', media: 'HRハッカー', mediaJobId: '12345678',
+      id: 'synthetic-pr-timeline', hubspotListingId: '30', shopId: '0042', title: '合成配送ドライバー', company: '合成顧客', media: 'HRハッカー', mediaJobId: '12345678',
       location: '大分県大分市', body: '仕事内容：合成の配送業務です。\n給与：月給250,000円〜280,000円\n休日：土日', images: [],
       history: [{ id: 'synthetic-pr-timeline-previous', capturedAt: '2026-07-01T00:00:00Z', body: '仕事内容：合成の配送業務です。\n給与：月給230,000円〜260,000円\n休日：土日', images: [] }],
     }] },
@@ -27,7 +27,7 @@ function snapshot(capturedAt = defaultCapturedAt) {
 }
 
 /**
- * 画面を開き、市場と比べる職種を指定する。タイムラインなど旧タブは「ほかの分析」の横画面の中にある。
+ * 画面を開き、市場と比べる職種を指定する。タイムラインなど旧タブは「くわしい分析」の横画面の中にある。
  * 既定では最後に横画面を閉じる（ページ本体の操作は横画面が開いている間はできないため）。
  * 再取得の回数を数える試験など、閉じて開き直すと取得が増える試験は keepOpen で開いたままにする。
  */
@@ -60,8 +60,11 @@ async function open(page: Page, capturedAt = defaultCapturedAt, options: { serie
   await openOtherAnalysis(page, 'タイムライン');
   await expect(timeline).toContainText('市場と比べる職種が未指定です');
   expect(calls.filter(search => search.includes('title='))).toHaveLength(0);
-  // 職種の指定は右の「数字の前提」の欄から行う（横画面が開いている間は操作できないので閉じる）
+  // 職種の指定は「市場の今」の欄から行う（横画面が開いている間は操作できないので閉じる）
   await closeOtherAnalysis(page);
+  // 職種が未指定の「市場の今」は1行に畳まれているので、開いてから指定する。
+  await page.getByRole('tab', { name: '市場', exact: true }).click();
+  await page.getByTestId('market-collapsed').locator('summary').click();
   await page.getByRole('button', { name: '職種を指定する', exact: true }).click();
   const drawer = page.getByRole('dialog', { name: '市場と比べる職種を指定する' });
   await drawer.getByLabel('配送ドライバー', { exact: true }).check();
@@ -73,7 +76,11 @@ async function open(page: Page, capturedAt = defaultCapturedAt, options: { serie
   await expect(timeline.getByRole('button', { name: '市場データを再読み込み', exact: true })).toBeVisible();
   designating = false;
   await timeline.getByRole('button', { name: '市場データを再読み込み', exact: true }).click();
-  if (!options.keepOpen) await closeOtherAnalysis(page);
+  if (!options.keepOpen) {
+    await closeOtherAnalysis(page);
+    // 市場のタブで職種を指定したので、はじめの求人の内容のタブに戻す。
+    await page.getByRole('tab', { name: '求人の内容', exact: true }).click();
+  }
   return calls;
 }
 
@@ -87,25 +94,30 @@ async function seriesLengths(page: Page, testId: string) {
 }
 
 test.describe('案件管理のタイムライン', () => {
-  test('最初に週ごとの応募と出来事が出て、ほかの分析（旧タブ）の 7 レーン・グラフ・期間比較表に具体値が出る', async ({ page }) => {
+  test('最初に週ごとの応募と出来事が出て、くわしい分析（旧タブ）の 7 レーン・グラフ・期間比較表に具体値が出る', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 800 });
     const calls = await open(page);
-    // 最初の画面: 週ごとの応募のグラフと、出来事（新しい順）の一覧。旧タブは主領域に出ていない
-    await expect(page.getByRole('heading', { name: '求人のライフライン', exact: true })).toBeVisible();
-    await expect(page.getByRole('heading', { name: '出来事（新しい順）', exact: true })).toBeVisible();
-    await expect(page.getByTestId('lifeline')).toBeVisible();
+    // 最初の画面は求人の内容のタブ。推移のタブに、週ごとの応募のグラフと週ごとの数字と出来事が出る。旧タブは主領域に出ていない
+    await expect(page.getByRole('tab', { name: '求人の内容', exact: true })).toHaveAttribute('aria-selected', 'true');
+    await page.getByRole('tab', { name: '推移', exact: true }).click();
+    await expect(page.getByRole('heading', { name: '週ごとの応募', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: /^週ごとの数字と出来事/ })).toBeVisible();
+    await expect(page.getByTestId('lt-applications')).toBeVisible();
     await expect(page.getByRole('tablist', { name: '求人管理の機能', exact: true })).toHaveCount(0);
     await expect(page.getByRole('region', { name: 'タイムライン', exact: true })).toHaveCount(0);
     // 出来事は新しい順: 2026/08/20 の給与の変更が先で、2026/07/01 の掲載開始が後
-    const eventHeads = page.locator('.lo-event:not(.lo-kind-application) .lo-event-head');
+    const allWeeks = page.getByRole('button', { name: /すべての週/ });
+    if (await allWeeks.count()) await allWeeks.click();
+    const eventHeads = page.locator('.lt-ev-button');
     await expect(eventHeads).toHaveCount(2);
     await expect(eventHeads.nth(0)).toContainText('給与を変更');
     await expect(eventHeads.nth(1)).toContainText('掲載を開始');
-    // ここから「ほかの分析」の横画面（旧タブ全体）の中を確かめる
+    // ここから「くわしい分析」の横画面（旧タブ全体）の中を確かめる
     await openOtherAnalysis(page, 'タイムライン');
     const primary = page.getByRole('tablist', { name: '求人管理の機能', exact: true });
-    await expect(primary.getByRole('tab')).toHaveText(['タイムライン', '本文・画像', '変更差分', '求人比較', '応募者構成', '応募理由', '要因・仮説']);
-    await expect(primary.getByRole('tab', { name: 'タイムライン', exact: true })).toHaveAttribute('aria-selected', 'true');
+    await expect(primary.getByRole('tab')).toHaveText(['本文と画像', 'ほかの求人と比べる', '応募者', '応募理由', 'メモ']);
+    // タイムラインはページのライフラインと重なるので、タブには並べず URL で開く
+    await expect(primary.getByRole('tab', { name: 'タイムライン', exact: true })).toHaveCount(0);
     const timeline = page.getByRole('region', { name: 'タイムライン', exact: true });
     for (const lane of ['掲載期間', '給与', '本文', '画像', '課金', '応募', '市場']) await expect(timeline.getByRole('group', { name: lane, exact: true })).toBeVisible();
     const salary = timeline.getByRole('group', { name: '給与', exact: true });
@@ -129,37 +141,32 @@ test.describe('案件管理のタイムライン', () => {
     const market = await seriesLengths(page, 'jt-market');
     expect(market.length).toBe(2);
     expect(market[0]).toBeGreaterThan(0);
-    // 期間比較表: 文面を確認した日 07-01 と 08-20 の行と、その間（給与が変わった。どちらの内容か分からない）の行。
-    // 掲載日は分からず、応募は日付だけなので、変化の前後の文面を確認した日そのものもどちらの内容か分からない。
-    // 本文の行は 0 日で、文面を確認した日 08-20 の応募も間の行に数える（07-01 は最初の文面を確認した日で、表より前に数える）。
+    // 7/1〜8/19は31+19=50日で応募2+1=3件、8/20は1日で2件。記録日の間の独立した行は作らない。
     const rows = timeline.getByRole('region', { name: '期間比較表の数値' }).locator('tbody tr');
-    await expect(rows).toHaveCount(3);
-    await expect(rows.nth(0).locator('th')).toContainText('2026/07/01に確認した本文');
-    await expect(rows.nth(1).locator('th')).toContainText('文面を確認した日2026/07/01〜2026/08/20の間に変化');
-    await expect(rows.nth(1).locator('th')).toContainText('2026/07/02〜2026/08/20（どちらの内容か分からない期間。文面を確認した日 2026/08/20 を含む）');
-    await expect(rows.nth(2).locator('th')).toContainText('2026/08/20に確認した本文');
-    // 仮の課金データは課金の段にだけ出し、期間比較表では合計しない
+    await expect(rows).toHaveCount(2);
+    await expect(rows.nth(0).locator('th')).toContainText('2026/07/01時点の求人内容');
+    await expect(rows.nth(0).locator('th')).toContainText('2026/07/01〜2026/08/19（本文の記録日で区切った期間）');
+    await expect(rows.nth(1).locator('th')).toContainText('2026/08/20時点の求人内容');
+    await expect(rows.nth(1).locator('th')).toContainText('2026/08/20〜2026/08/20（本文の記録日で区切った期間）');
+    // 7月は系列の12番目で100+12×10=220件、8月は230件。前の本文は両月を含むので比較し、後の本文は8月内だけ。
     const noRealBilling = '実際の課金データなし（仮の課金データ（ダミー）は合計しません）';
-    await expect(rows.nth(0).locator('td')).toHaveText(['0日', '別の行に数えます', '期間が短いため比べません', '—', '同じ月の中（2026年7月 220件）']);
-    await expect(rows.nth(1).locator('td')).toHaveText(['50日', '5件', '比べません', noRealBilling, '+4.5%（2026年7月 220件 → 2026年8月 230件）']);
-    await expect(rows.nth(2).locator('td')).toHaveText(['0日', '別の行に数えます', '期間が短いため比べません', '—', '同じ月の中（2026年8月 230件）']);
+    await expect(rows.nth(0).locator('td')).toHaveText([`${String(31 + 19)}日`, `${String(2 + 1)}件`, `${((2 + 1) / (31 + 19)).toFixed(2)}件/日`, noRealBilling, '+4.5%（2026年7月 220件 → 2026年8月 230件）']);
+    await expect(rows.nth(1).locator('td')).toHaveText(['1日', '2件', '期間が短いため比べません', noRealBilling, '同じ月の中（2026年8月 230件）']);
     await expect(timeline.getByRole('region', { name: '期間比較表の数値' })).not.toContainText(/11万7,742円|2,355円/u);
-    await expect(timeline).toContainText('文面を確認した日の間・最後の確認より後の応募 5件 は、どちらの内容への応募か分からないため期間比較表の各本文には入れていません');
-    // 掲載期間の段: 文面を確認した日の間を別の帯で示し、凡例は「掲載日は不明（文面を確認した日で表示）」
+    await expect(timeline).not.toContainText('文面を確認した日の間・最後の確認より後の応募');
     const periodLane = timeline.getByRole('group', { name: '掲載期間', exact: true });
-    await expect(periodLane.locator('.jt-zone')).toHaveCount(1);
-    await expect(periodLane.locator('.jt-zone')).toHaveAttribute('title', '文面を確認した日2026/07/01〜2026/08/20の間に変化。どちらの内容か分からない期間です');
+    await expect(periodLane.locator('.jt-zone')).toHaveCount(0);
     await expect(timeline.getByRole('group', { name: '凡例', exact: true })).toContainText('掲載日は不明（文面を確認した日で表示）');
     await expect(timeline).not.toContainText(/変更日|本文が切り替わった日|掲載日の確かさ/u);
     await expect(page.locator('body')).not.toContainText(/過去CSVの本文|媒体CSV取得本文|接続待ち|実求人ID|原本不足/u);
     // ここから先は画面本体の操作なので、横画面を閉じる（開いている間は本体を操作できない）
     await closeOtherAnalysis(page);
-    // 上の帯の件数は期間比較表と同じ割り当てで数える（全 6 件のうち、本文の行に入った応募は無い）
+    // 保存データ自体の版対応は未取得だが、期間比較表では日付のある2+1+2=5件が本文の行に入り、日付不明1件だけが外に残る。
     await page.locator('.jc-snapshot-tip > summary').click();
     const summary = page.getByRole('region', { name: '取り込んだ内容の内訳' });
     await expect(summary).toContainText('6応募（HubSpot記録分・求人ごとの件数の合計（重複あり））');
     await expect(summary).toContainText('どの本文への応募か分からない応募 6件（求人ごとの件数の合計（重複あり））');
-    await expect(summary).toContainText('期間比較表の本文の行に入らない応募 6件（求人ごとの件数の合計（重複あり））');
+    await expect(summary).toContainText('期間比較表の本文の行に入らない応募 1件（求人ごとの件数の合計（重複あり））');
     await page.locator('.jc-snapshot-tip > summary').click();
     // 一部の求人だけを表示していることを、上の帯の下に 1 行で示す
     await expect(page.getByText('この画面は、選んで取り込んだ一部の求人（1件）だけを表示しています。管理しているすべての求人ではありません。', { exact: true })).toBeVisible();
@@ -182,6 +189,9 @@ test.describe('案件管理のタイムライン', () => {
     // 保存先は合成の応答なので、再読み込みで職種は未指定に戻る。指定し直すと市場が出る
     await expect(timeline).toContainText('市場と比べる職種が未指定です');
     await closeOtherAnalysis(page);
+    // 職種が未指定の「市場の今」は1行に畳まれているので、開いてから指定する。
+    await page.getByRole('tab', { name: '市場', exact: true }).click();
+  await page.getByTestId('market-collapsed').locator('summary').click();
     await page.getByRole('button', { name: '職種を指定する', exact: true }).click();
     const drawer = page.getByRole('dialog', { name: '市場と比べる職種を指定する' });
     await drawer.getByLabel('配送ドライバー', { exact: true }).check();
@@ -192,6 +202,7 @@ test.describe('案件管理のタイムライン', () => {
     await expect(timeline.getByText('市場と比べる職種：配送ドライバー（人が指定）', { exact: true })).toBeVisible();
     await expect(timeline.getByText('勤務地から大分県を自動で選びました', { exact: true })).toBeVisible();
     await closeOtherAnalysis(page);
+    await page.getByRole('tab', { name: '求人の内容', exact: true }).click();
     // 主作業の外: データ取込は閉じていて、逆検索は押すまで出ない。旧来の操作バーも無い。
     await expect(page.locator('.jc-data-import')).toBeHidden();
     await expect(page.locator('.jc-reverse-search')).toHaveCount(0);
@@ -268,15 +279,14 @@ test.describe('案件管理のタイムライン', () => {
     await open(page, '2026-10-05T00:00:00Z', { keepOpen: true });
     const timeline = page.getByRole('region', { name: 'タイムライン', exact: true });
     const rows = timeline.getByRole('region', { name: '期間比較表の数値' }).locator('tbody tr');
-    // 文面を確認した日は 07-01 と 10-05。その間（07-02〜10-05、文面を確認した日 10-05 を含む）は給与が変わった期間で、どちらの内容か分からない。
-    await expect(rows).toHaveCount(3);
-    await expect(rows.nth(1).locator('th')).toContainText('文面を確認した日2026/07/01〜2026/10/05の間に変化');
-    await expect(rows.nth(1).locator('td').nth(0)).toHaveText('96日');
-    await expect(rows.nth(1).locator('td').nth(2)).toHaveText('比べません');
-    // 07 と 08 の市場データで比べ、09 以降はデータなしと書く。
-    await expect(rows.nth(1).locator('td').nth(4)).toHaveText('+4.5%（2026年7月 220件 → 2026年8月 230件、2026年9月以降はデータなし）');
-    // 期間がまるごと市場データより後: どの月までデータがあるかを書く（最後の月はデータから読む）
-    await expect(rows.nth(2).locator('td').nth(4)).toHaveText('データなし（市場求人数は2026年8月まで）');
+    // 前の本文は7/1〜10/4の31+31+30+4=96日。市場のある7・8月は比べ、9月以降の欠損も残す。
+    await expect(rows).toHaveCount(2);
+    await expect(rows.nth(0).locator('th')).toContainText('2026/07/01〜2026/10/04');
+    await expect(rows.nth(0).locator('td').nth(0)).toHaveText(`${String(31 + 31 + 30 + 4)}日`);
+    await expect(rows.nth(0).locator('td').nth(2)).toHaveText(`${((2 + 1 + 2) / (31 + 31 + 30 + 4)).toFixed(2)}件/日`);
+    await expect(rows.nth(0).locator('td').nth(4)).toHaveText('+4.5%（2026年7月 220件 → 2026年8月 230件、2026年9月以降はデータなし）');
+    // 後の本文は10/5だけなので、期間全体が8月までの市場データより後になる。
+    await expect(rows.nth(1).locator('td').nth(4)).toHaveText('データなし（市場求人数は2026年8月まで）');
     await expect(timeline).toContainText('市場データは2026年8月まで（毎月更新）。2026年9月以降はデータなしとして表示しています');
     await expect(timeline.getByRole('group', { name: '市場', exact: true }).locator('.jt-nodata')).toHaveText('データなし');
     const market = await seriesLengths(page, 'jt-market');
@@ -295,7 +305,9 @@ test.describe('案件管理のタイムライン', () => {
     await expect(rows.nth(0).locator('td').nth(4)).toHaveText('市場データを確認できませんでした');
     await expect(rows.nth(1).locator('td').nth(4)).toHaveText('市場データを確認できませんでした');
     await timeline.getByRole('button', { name: '市場データを再読み込み', exact: true }).click();
-    await expect(rows.nth(1).locator('td').nth(4)).toHaveText('+4.5%（2026年7月 220件 → 2026年8月 230件）');
+    // 再取得後、7/1〜8/19は7・8月を比較し、8/20だけの行は同じ月の値を出す。
+    await expect(rows.nth(0).locator('td').nth(4)).toHaveText('+4.5%（2026年7月 220件 → 2026年8月 230件）');
+    await expect(rows.nth(1).locator('td').nth(4)).toHaveText('同じ月の中（2026年8月 230件）');
     await expect(timeline.getByText('市場と比べる職種：配送ドライバー（人が指定）', { exact: true })).toBeVisible();
     const market = await seriesLengths(page, 'jt-market');
     expect(market).toEqual([2, 2]);
@@ -306,7 +318,7 @@ test.describe('案件管理のタイムライン', () => {
   test('課金CSVを読み込むと課金の段と期間比較表に入り、再読み込みで消えることを示す', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 800 });
     await open(page);
-    await page.getByRole('button', { name: 'データ取込', exact: true }).click();
+    await page.getByRole('button', { name: 'その他', exact: true }).click(); await page.getByRole('button', { name: 'データを取り込む（作業用）', exact: true }).click();
     // 媒体 + 店舗ID + 媒体求人ID の 3 つで結びつける（先頭の 0 も文字のまま比べる）
     const csv = '媒体,店舗ID,媒体求人ID,期間開始,期間終了,金額（円・税込）\nHRハッカー,0042,12345678,2026-07-01,2026-07-31,31000\n';
     await page.getByLabel('課金CSVファイル', { exact: true }).setInputFiles({ name: 'billing.csv', mimeType: 'text/csv', buffer: Buffer.from(csv, 'utf8') });
@@ -319,27 +331,21 @@ test.describe('案件管理のタイムライン', () => {
     await expect(timeline.getByRole('group', { name: '課金', exact: true }).locator('.jt-billing')).toHaveText(['3万1,000円', 'ダミー 4万7,097円']);
     await expect(timeline.getByRole('group', { name: '課金', exact: true }).locator('.jt-billing-csv')).toHaveCount(1);
     await expect(timeline.getByText('読み込んだ課金CSVはこの画面を開いている間だけ表示します。再読み込みすると消えます。', { exact: true })).toBeVisible();
-    // 07-01〜07-31 の 31 日分 31,000円 を日数で配分: 文面を確認した日の間（07-02〜）に 30 日分。07-01 の行は
-    // 内容の分かる日が無い（0 日）ので金額を書かない
+    // 7月の31,000円は31日すべてが7/1〜8/19に入るので、31,000÷31×31=31,000円（按分なし）。
     const rows = timeline.getByRole('region', { name: '期間比較表の数値' }).locator('tbody tr');
-    // 実際の金額だけを書き、仮の金額は合計しない（7万5,742円 のような合計も、仮の金額も出さない）
-    await expect(rows.nth(0).locator('td').nth(3)).toHaveText('—');
-    await expect(rows.nth(1).locator('td').nth(3)).toHaveText('約3万円（仮の課金データ（ダミー）は合計に入れていません）');
-    await expect(rows.nth(2).locator('td').nth(3)).toHaveText('—');
+    await expect(rows).toHaveCount(2);
+    await expect(rows.nth(0).locator('td').nth(3)).toHaveText('3万1,000円（仮の課金データ（ダミー）は合計に入れていません）');
+    // 8/20には実課金がなく、残る8月のダミーも実課金額には足さない。
+    await expect(rows.nth(1).locator('td').nth(3)).toHaveText('実際の課金データなし（仮の課金データ（ダミー）は合計しません）');
     await expect(timeline.getByRole('region', { name: '期間比較表の数値' })).not.toContainText(/7万5,742円|4万4,742円/u);
     await expect(page.locator('[data-testid="jt-applications"][data-chart-ready="true"]')).toHaveCount(1);
-    // 印刷する報告（比較・報告）も、反映した課金CSVを読む（画面と食い違わない）
-    await selectJobFeature(page, 'report');
-    const report = page.getByRole('region', { name: '顧客報告と検証記録', exact: true });
-    await expect(report).toContainText('読み込んだ課金CSV：1行・2026/07/01〜2026/07/31・金額の分かる行の合計 3万1,000円');
-    await expect(report).not.toContainText('課金情報は未取得');
   });
 
   test('課金を日数で配分した「約」と本文の印の読み上げを、ホバーしなくても読める文字で示す', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 800 });
     await open(page);
-    await page.getByRole('button', { name: 'データ取込', exact: true }).click();
-    // 08-01〜08-31 の 31 日で 31,000円。文面を確認した日の間（〜08-20、文面を確認した日 08-20 を含む）に 20 日分を配分する。
+    await page.getByRole('button', { name: 'その他', exact: true }).click(); await page.getByRole('button', { name: 'データを取り込む（作業用）', exact: true }).click();
+    // 8/1〜8/31の31,000円を、前の本文の8/1〜19に19日分、後の本文の8/20に1日分配分する。
     const csv = '媒体,店舗ID,媒体求人ID,期間開始,期間終了,金額（円・税込）\nHRハッカー,0042,12345678,2026-08-01,2026-08-31,31000\n';
     await page.getByLabel('課金CSVファイル', { exact: true }).setInputFiles({ name: 'billing.csv', mimeType: 'text/csv', buffer: Buffer.from(csv, 'utf8') });
     await page.getByRole('button', { name: '求人と照合する', exact: true }).click();
@@ -349,10 +355,10 @@ test.describe('案件管理のタイムライン', () => {
     const timeline = page.getByRole('region', { name: 'タイムライン', exact: true });
     const table = timeline.getByRole('region', { name: '期間比較表の数値' });
     const rows = table.locator('tbody tr');
-    // 08 月は課金CSVの金額。07 月は CSV に無いので仮の課金データ（ダミー）のまま課金の段にだけ出し、合計しない
-    await expect(rows.nth(0).locator('td').nth(3)).toHaveText('—');
-    await expect(rows.nth(1).locator('td').nth(3)).toHaveText('約2万円（仮の課金データ（ダミー）は合計に入れていません）');
-    await expect(rows.nth(2).locator('td').nth(3)).toHaveText('—');
+    // 前は31,000÷31×19=19,000円、後は31,000÷31×1=1,000円。7月のダミーは前の行の実課金に足さない。
+    await expect(rows).toHaveCount(2);
+    await expect(rows.nth(0).locator('td').nth(3)).toHaveText('約1万9,000円（仮の課金データ（ダミー）は合計に入れていません）');
+    await expect(rows.nth(1).locator('td').nth(3)).toHaveText('約1,000円');
     await expect(timeline.getByText('「約」の付いた課金額は、課金の期間と本文の表示期間がずれているため、日数で割って配分した金額です。', { exact: true })).toBeVisible();
     await expect(table.locator('[title]')).toHaveCount(0);
     // 本文の印: 画面の文字と読み上げが同じことを言う
@@ -367,13 +373,16 @@ test.describe('案件管理のタイムライン', () => {
     await expect(page.locator('.jc-mode')).not.toHaveAttribute('title', /.+/u);
   });
 
-  test('最初の画面: 出来事の一覧・最新の出来事の印・展開時の 3 つの確認・応募者の前後の横画面・ほかの分析の入口', async ({ page }) => {
+  test('最初の画面: 出来事の一覧・最新の出来事の印・展開時の 3 つの確認・応募者の前後の横画面・くわしい分析の入口', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await open(page);
-    // 出来事（新しい順）: 合成データは 2026/08/20 の給与の変更と 2026/07/01 の掲載開始の 2 件
-    const eventsSection = page.locator('section[aria-labelledby="lo-events-title"]');
-    await expect(eventsSection.getByRole('heading', { name: '出来事（新しい順）', exact: true })).toBeVisible();
-    const heads = eventsSection.locator('.lo-event-head');
+    // 週ごとの数字と出来事（新しい週が上）: 合成データは 2026/08/20 の給与の変更と 2026/07/01 の掲載開始の 2 件
+    await page.getByRole('tab', { name: '推移', exact: true }).click();
+    const eventsSection = page.locator('.lo-panel');
+    await expect(eventsSection.getByRole('heading', { name: /^週ごとの数字と出来事/ })).toBeVisible();
+    const allWeeks = page.getByRole('button', { name: /すべての週/ });
+    if (await allWeeks.count()) await allWeeks.click();
+    const heads = eventsSection.locator('.lt-ev-button');
     await expect(heads).toHaveCount(2);
     await expect(heads.nth(0)).toContainText('給与を変更');
     await expect(heads.nth(1)).toContainText('掲載を開始');
@@ -383,7 +392,7 @@ test.describe('案件管理のタイムライン', () => {
     await expect(chip).toContainText('給与を変更');
     // 出来事を開くと、応募を動かしそうな ほかのことの確認が出る（課金・ほかの変更は常に、市場は該当するときだけ）
     await heads.nth(0).click();
-    await expect(heads.nth(0)).toHaveAttribute('aria-expanded', 'true');
+    await expect(heads.nth(0)).toHaveAttribute('aria-pressed', 'true');
     const checks = eventsSection.getByRole('list', { name: 'ほかに応募を動かしそうなこと' }).locator('li');
     const labels = await checks.locator('strong').allTextContents();
     expect(labels).toContain('課金');
@@ -402,11 +411,12 @@ test.describe('案件管理のタイムライン', () => {
     await expect(who).toBeHidden();
     // 出来事の説明に、原因を決める言葉を使わない
     await expect(eventsSection).not.toContainText(/増えた|減った|効果/u);
-    // ほかの分析は畳んだ「作業」の中の入口のボタン 1 つから開き、タブは 6 つ（13 → 6）
-    await openWork(page);
-    const more = page.getByRole('region', { name: 'ほかの分析', exact: true });
-    await expect(more.getByRole('button')).toHaveText(['ほかの分析を開く']);
-    await expect(page.getByRole('dialog', { name: 'ほかの分析', exact: true })).toHaveCount(0);
+    // 手を動かす入口は見出しの右のボタン。くわしい分析は小さく並びの最後に置き、押すまで開かない
+    const band = page.getByRole('region', { name: 'この求人の要点', exact: true });
+    await expect(band.getByRole('button', { name: '文面を手直しする', exact: true })).toBeVisible();
+    await expect(band.getByRole('button', { name: 'リクロジ向けの案', exact: true })).toBeVisible();
+    await expect(band.getByRole('button', { name: /^くわしい分析を開く/ })).toBeVisible();
+    await expect(page.getByRole('dialog', { name: 'くわしい分析', exact: true })).toHaveCount(0);
   });
 });
 
@@ -414,11 +424,14 @@ test('電話ヒアリングを開くとデモの聞き取りと通話記録を�
   await page.setViewportSize({ width: 1440, height: 1000 });
   await login(page);
   await page.goto('/app/job-copy?demo=1&job=demo-job-001');
-  await openWork(page);
+  // 応募者のタブの「電話ヒアリングの記録」に件数が出て、開くと中身が出る
+  await page.getByRole('tab', { name: /^応募者/ }).click();
+  await expect(page.locator('details.lo-hearing summary')).toContainText('記録あり 3件 ／ 応募 28件');
+  await openWork(page, '電話ヒアリングを見る');
+  // 札の中では畳む見出しを付けず、そのまま出す
   const section = page.locator('.ph-section');
-  await expect(section.locator('summary')).toHaveText('電話ヒアリング（記録あり 3件 / 応募 28件）');
-  await expect(section).not.toHaveAttribute('open');
-  await section.locator('summary').click();
+  await expect(section).toBeVisible();
+  await expect(page.locator('details.ph-section')).toHaveCount(0);
   const card = section.locator('article').first();
   await expect(card).toContainText('応募日：2026/09/24');
   await expect(card.locator('h3')).toHaveText('応募者：38・女性・大分県大分市');
@@ -428,7 +441,7 @@ test('電話ヒアリングを開くとデモの聞き取りと通話記録を�
   await expect(card).toContainText('通勤時間、休日、給与の順で希望');
   await expect(card).toContainText('【架電】土日休みと、見学できる日程を確認したい。');
   await expect(section.locator('article').nth(1)).toContainText('ほかの求人にも関連する応募');
-  await section.locator('summary').scrollIntoViewIfNeeded();
+  await section.scrollIntoViewIfNeeded();
   if (process.env.PHONE_HEARING_SCREENSHOT) await page.screenshot({ path: process.env.PHONE_HEARING_SCREENSHOT, fullPage: true });
 });
 
@@ -462,12 +475,15 @@ test('ホームは初回準備の2秒後にカードと顧客表を表示する'
   await page.goto('/app/job-copy');
   await expect(page.getByText('求人の一覧を準備しています', { exact: true })).toBeVisible();
   const cardCounts = page.locator('.jh-cards .jh-card .jh-count');
+  const moreChips = page.getByRole('group', { name: 'ほかの見るもの', exact: true }).locator('.jc-chip');
   const title = (key: string) => demoHome.home.cards.find(card => card.key === key)!.title;
-  const moreLine = (recent: string) => `ほかの見るもの：${title('zero_stay')} 2件・${title('less')} 3件・${title('more')} 8件・${title('flat')} 12件・${title('stale')} 1件・直近7日に変更 ${recent}`;
+  const moreLine = (recent: string) => [`${title('zero_stay')} 2件`, `${title('less')} 3件`, `${title('more')} 8件`, `${title('flat')} 12件`, `${title('stale')} 1件`, `直近7日に変更 ${recent}`];
   await expect(cardCounts).toHaveText(['1件', '2件'], { timeout: 4_000 });
-  await expect(page.locator('.jh-more')).toHaveText(moreLine('集計中'));
+  await expect(moreChips).toHaveText(moreLine('集計中'));
+  // 掲載の動きはテスターだけに出す（このログインはテスターではない）。
+  await expect(page.getByText('掲載の動き（直近7日）')).toHaveCount(0);
   await expect(page.locator('.jh-customer-table')).toHaveCount(0);
-  await page.getByRole('button', { name: /^すべて表示/ }).click();
+  await page.getByRole('button', { name: '顧客の一覧を開く ▾' }).click();
   await expect(page.locator('.jh-customer-table tbody tr')).toHaveCount(2);
   await expect(page.locator('.jh-customer-table')).toContainText('18 → 24 件');
   await expect(page.locator('.jh-customer-table')).toContainText('¥2,500');
@@ -476,7 +492,9 @@ test('ホームは初回準備の2秒後にカードと顧客表を表示する'
   const changes = page.getByRole('region', { name: '直近7日に変更の一覧' });
   await expect(changes.getByRole('status')).toHaveText('変更のあった求人を集計しています…');
   changesReady = true;
-  await expect(page.locator('.jh-more')).toHaveText(moreLine('0件'), { timeout: 4_000 });
+  // 0 件になった項目も薄い札で残す（並びを変えない）。
+  await expect(moreChips).toHaveText(moreLine('0件'), { timeout: 4_000 });
+  await expect(moreChips.last()).toHaveClass(/is-zero/);
   await expect(changes.getByRole('heading')).toHaveText('直近7日に変更（0件）');
   await expect(changes).toContainText('該当する求人はありません。');
   expect(changesCalls).toBeGreaterThanOrEqual(2);
@@ -495,38 +513,31 @@ test('ホームの準備中に読み終えた件数と失敗後の待ち時間�
   await expect(page.getByText('約 41,000 件中 12,300 件まで読みました', { exact: true })).toBeVisible();
   if (process.env.PREPARING_PROGRESS_SCREENSHOT) await page.screenshot({ path: process.env.PREPARING_PROGRESS_SCREENSHOT, fullPage: true });
   failed = true;
-  await page.getByRole('button', { name: '再読み込み', exact: true }).click();
+  await page.getByRole('button', { name: /読み込み直す$/ }).click();
   await expect(page.getByText('読み込みに失敗したため、1 分後にもう一度読み込みます。', { exact: true })).toBeVisible();
 });
 
 
-test('出来事の応募に属性と応募理由と電話ヒアリングが同じ枠にそろい、カードと往復できる', async ({ page }) => {
+test('応募者のタブに属性と応募理由と電話ヒアリングが同じ一覧にそろい、記録を開ける', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1000 });
   await login(page);
   await page.goto('/app/job-copy?demo=1&job=demo-job-001');
-  const event = page.locator(`[id="application-${'8'.repeat(64)}"]`);
-  // 出来事は既定で最新5件。古い応募は「すべて表示」で出す。
-  const showAll = page.getByRole('button', { name: /^すべて表示/u });
-  if (await showAll.count()) await showAll.click();
-  await event.locator('.lo-event-head').click();
-  await expect(event).toContainText('女性 ・ 38 ・ 大分県大分市');
-  await expect(event).toContainText('通勤に片道1時間かかるため');
-  await expect(event).toContainText('勤務条件の優先順位');
-  await expect(event).toContainText('通勤時間、休日、給与の順で希望');
-  await expect(event).toContainText('【架電】土日休みと、見学できる日程を確認したい。');
-  await event.scrollIntoViewIfNeeded();
+  await page.getByRole('tab', { name: /^応募者/ }).click();
+  const row = page.getByRole('table', { name: '応募の一覧' }).locator('tbody tr', { hasText: '38' }).first();
+  await expect(row).toContainText('女性・38');
+  await expect(row).toContainText('大分県大分市');
+  await expect(row).toContainText('通勤に片道1時間かかるため');
+  await expect(row.locator('td').nth(5)).toHaveText('あり');
   if (process.env.APPLICANT_EVENT_SCREENSHOT) await page.screenshot({ path: process.env.APPLICANT_EVENT_SCREENSHOT });
-  await event.getByRole('button', { name: '電話ヒアリングのこの応募へ' }).click();
+  await page.locator('details.lo-hearing summary').click();
   const card = page.locator(`[id="hearing-${'8'.repeat(64)}"]`);
   await expect(card).toBeVisible();
   await expect(card).toContainText('応募者：38・女性・大分県大分市');
+  await expect(card).toContainText('【架電】土日休みと、見学できる日程を確認したい。');
   if (process.env.APPLICANT_CARD_SCREENSHOT) await page.screenshot({ path: process.env.APPLICANT_CARD_SCREENSHOT });
-  await event.locator('.lo-event-head').click();
-  await card.getByRole('button', { name: 'タイムラインのこの応募へ' }).click();
-  await expect(event.locator('.lo-event-head')).toHaveAttribute('aria-expanded', 'true');
 });
 
-test('ライフラインの変更印は週でまとまり、キーボードで最新の出来事を開く', async ({ page }) => {
+test('週ごとの数字と出来事は同じ週の変更を並べ、出来事を押すとその詳細が開く', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.clock.install({ time: new Date('2026-08-23T03:00:00Z') });
   const data = snapshot();
@@ -541,30 +552,17 @@ test('ライフラインの変更印は週でまとまり、キーボードで�
     : route.fulfill({ status: 503, json: { code: 'synthetic_unavailable' } }));
   await login(page);
   await page.goto('/app/job-copy?data=actual');
-  const chart = page.getByTestId('lifeline');
-  const marks = chart.locator('.lf-change');
-  await expect(marks).toHaveText(['給与変更', '変更×2']);
-  await expect(marks.nth(0)).toHaveAttribute('aria-label', /2026-08-10 給与を変更/);
-  await expect(marks.nth(1)).toHaveAttribute('title', /2026-08-17 本文を変更[\s\S]*2026-08-20 本文を変更/);
-  await expect(chart.locator('.lf-changes .lf-cell').nth(7).locator('button')).toHaveText('変更×2');
-  if (process.env.LIFELINE_SCREENSHOT) {
-    await chart.screenshot({ path: process.env.LIFELINE_SCREENSHOT });
-  }
-  await marks.nth(1).focus();
-  await page.keyboard.press('Enter');
+  await page.getByRole('tab', { name: '推移', exact: true }).click();
+  const buttons = page.locator('.lt-ev-button');
+  // 8/10 の週に給与の変更、8/17 の週に本文の変更が2件（8/17・8/20）
+  await expect(buttons.filter({ hasText: '給与を変更' })).toHaveCount(1);
+  await expect(buttons.filter({ hasText: '本文を変更' })).toHaveCount(2);
+  await buttons.filter({ hasText: '本文を変更' }).last().click();
   const opened = page.locator('.lo-event.lo-open');
-  await expect(opened.locator('.lo-event-head')).toHaveAttribute('aria-expanded', 'true');
   await expect(opened.locator('.lo-date')).toHaveText('8/20');
+  await expect(opened.locator('.lo-num')).toHaveText('4');
   await expect(opened.locator('.lo-summary')).toContainText('本文を変更');
-  await expect(opened).toBeInViewport();
-  await expect(chart.getByTestId('lifeline-selected')).toHaveCSS('left', '392px');
-  await marks.nth(0).focus();
-  await page.keyboard.press('Space');
+  await buttons.filter({ hasText: '給与を変更' }).click();
   await expect(page.locator('.lo-event.lo-open .lo-date')).toHaveText('8/10');
-  if (process.env.LIFELINE_SCREENSHOT) {
-    await page.clock.setSystemTime(new Date('2026-10-05T03:00:00Z'));
-    await page.goto('/app/job-copy?demo=1&job=demo-job-001');
-    await expect(chart.locator('.lf-change')).toHaveText(['本文・給与・画像変更', '本文・給与・画像変更']);
-    await chart.screenshot({ path: process.env.LIFELINE_SCREENSHOT.replace(/\.png$/, '-demo.png') });
-  }
+  await expect(page.locator('.lo-event.lo-open .lo-num')).toHaveText('2');
 });

@@ -100,6 +100,9 @@ impl PerfDigest {
         Some(digest)
     }
     pub(super) fn from_record(record: &Record, media: &str) -> Option<Self> {
+        if !["hrh", "airwork"].contains(&media) {
+            return None;
+        }
         let perf = if media == "hrh" {
             listings::indeed_weekly_perf(record)
         } else {
@@ -125,6 +128,51 @@ pub(super) struct ComparisonRecent {
     pub(super) period_end: NaiveDate,
     pub(super) applications: Option<i64>,
     pub(super) cost_yen: Option<f64>,
+    /// 同じ 4 週の閲覧（媒体の表示回数）・クリック・応募開始。どれかの週が空なら null。古い保存済み索引も null。
+    #[serde(default)]
+    pub(super) impressions: Option<i64>,
+    #[serde(default)]
+    pub(super) clicks: Option<i64>,
+    #[serde(default)]
+    pub(super) apply_starts: Option<i64>,
+    /// 直前の 4 週（連続した 4 週がそろうときだけ）。前の 4 週との比べに使う。
+    #[serde(default)]
+    pub(super) previous: Option<PerfWindow>,
+}
+/// 連続した 4 週の合計。値は 4 週すべてにあるときだけ足す（無い週を 0 にしない）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct PerfWindow {
+    pub(super) applications: Option<i64>,
+    pub(super) cost_yen: Option<f64>,
+    pub(super) impressions: Option<i64>,
+    pub(super) clicks: Option<i64>,
+    pub(super) apply_starts: Option<i64>,
+}
+const SAFE_MAX: i64 = 9_007_199_254_740_991;
+fn sum_count(rows: &[&Value], key: &str) -> Option<i64> {
+    rows.iter()
+        .try_fold(0_i64, |sum, r| {
+            sum.checked_add(r[key].as_i64().filter(|v| *v >= 0)?)
+        })
+        .filter(|v| *v <= SAFE_MAX)
+}
+fn sum_window(rows: &[&Value]) -> PerfWindow {
+    PerfWindow {
+        applications: sum_count(rows, "applications"),
+        cost_yen: rows
+            .iter()
+            .try_fold(0.0_f64, |sum, r| {
+                Some(
+                    sum + r["cost_yen"]
+                        .as_f64()
+                        .filter(|v| v.is_finite() && *v >= 0.0)?,
+                )
+            })
+            .filter(|v| v.is_finite() && *v <= SAFE_MAX as f64),
+        impressions: sum_count(rows, "impressions"),
+        clicks: sum_count(rows, "clicks"),
+        apply_starts: sum_count(rows, "apply_starts"),
+    }
 }
 fn comparison_recent(perf: &Value, today: NaiveDate) -> Option<ComparisonRecent> {
     let mut rows: Vec<_> = perf["rows"]
@@ -137,41 +185,33 @@ fn comparison_recent(perf: &Value, today: NaiveDate) -> Option<ComparisonRecent>
         })
         .collect();
     rows.sort_by_key(|r| r.0);
-    for (_, end, _) in rows.iter().rev() {
-        let start = *end - chrono::Duration::days(27);
+    // end で終わる連続した 4 週の行。そろわなければ None。
+    let four = |end: NaiveDate| -> Option<Vec<&Value>> {
+        let start = end - chrono::Duration::days(27);
         let selected: Vec<_> = rows
             .iter()
-            .filter(|(a, b, _)| *a >= start && b <= end)
+            .filter(|(a, b, _)| *a >= start && *b <= end)
             .collect();
-        if selected.len() != 4
-            || !selected
+        (selected.len() == 4
+            && selected
                 .iter()
                 .enumerate()
-                .all(|(i, (a, _, _))| *a == start + chrono::Duration::days(i as i64 * 7))
-        {
-            continue;
-        }
-        let applications = selected
-            .iter()
-            .try_fold(0_i64, |sum, (_, _, r)| {
-                sum.checked_add(r["applications"].as_i64().filter(|v| *v >= 0)?)
-            })
-            .filter(|v| *v <= 9_007_199_254_740_991);
-        let cost_yen = selected
-            .iter()
-            .try_fold(0.0_f64, |sum, (_, _, r)| {
-                Some(
-                    sum + r["cost_yen"]
-                        .as_f64()
-                        .filter(|v| v.is_finite() && *v >= 0.0)?,
-                )
-            })
-            .filter(|v| v.is_finite() && *v <= 9_007_199_254_740_991.0);
+                .all(|(i, (a, _, _))| *a == start + chrono::Duration::days(i as i64 * 7)))
+        .then(|| selected.iter().map(|(_, _, r)| *r).collect())
+    };
+    for (_, end, _) in rows.iter().rev() {
+        let Some(selected) = four(*end) else { continue };
+        let start = *end - chrono::Duration::days(27);
+        let recent = sum_window(&selected);
         return Some(ComparisonRecent {
             period_start: start,
             period_end: *end,
-            applications,
-            cost_yen,
+            applications: recent.applications,
+            cost_yen: recent.cost_yen,
+            impressions: recent.impressions,
+            clicks: recent.clicks,
+            apply_starts: recent.apply_starts,
+            previous: four(start - chrono::Duration::days(1)).map(|rows| sum_window(&rows)),
         });
     }
     None
@@ -241,6 +281,62 @@ pub(super) struct Home {
     /// 取引に結び付いていない（または事業所が分からない）掲載中の求人の数。
     pub(super) live_without_company: usize,
     pub(super) median_cost_per_app: Option<i64>,
+    /// 媒体ごとの実績の時点（「まず見るもの」の数字の時点）。媒体ごとに取込の止まり方が違うため分けて出す。
+    pub(super) media_weeks: Vec<MediaWeek>,
+}
+/// 1 つの媒体の実績の時点。掲載中の求人それぞれの最新の週の終わりのうち、**最も多くの求人がそろっている週**
+/// （同数なら新しい方）。最大値だと 1 件だけ新しい求人があっても全体がそろって見え、取込が止まった求人の
+/// 多さが分からないため（2026-11-15、HRハッカーの多くは 10/11 のまま、一部だけ 11/08）。
+#[derive(Serialize, Debug, PartialEq)]
+pub(super) struct MediaWeek {
+    /// 画面の呼び名（Indeed / AirWork）。
+    pub(super) label: &'static str,
+    /// 最新の週が同じ求人が最も多い週の終わり（同数なら新しい方）。実績のある求人が無ければ null。
+    pub(super) week_end: Option<String>,
+    /// 最新の週がその週の求人の数。
+    pub(super) listings: usize,
+    /// 最新の週がそれより新しい求人の数。
+    pub(super) newer: usize,
+    /// 最新の週がそれより古い求人の数。
+    pub(super) older: usize,
+    /// 実績が 1 週も無い掲載中の求人の数。
+    pub(super) no_data: usize,
+    /// その媒体の掲載中の求人の数（実績の有無を問わない）。
+    pub(super) total: usize,
+}
+fn media_weeks(live: &[&Listing]) -> Vec<MediaWeek> {
+    [("hrh", "Indeed"), ("airwork", "AirWork")]
+        .into_iter()
+        .map(|(media, label)| {
+            let rows: Vec<_> = live.iter().filter(|row| row.media == media).collect();
+            let mut by_week: BTreeMap<NaiveDate, usize> = BTreeMap::new();
+            for perf in rows.iter().filter_map(|row| row.perf.as_ref()) {
+                *by_week.entry(perf.latest_end).or_default() += 1;
+            }
+            let with_data: usize = by_week.values().sum();
+            // 件数が多い週、同数なら新しい週（BTreeMap は古い順なので max_by_key は同数で後＝新しい方）。
+            let mode = by_week
+                .iter()
+                .max_by_key(|(_, n)| **n)
+                .map(|(w, n)| (*w, *n));
+            let count = |pick: &dyn Fn(&NaiveDate) -> bool| -> usize {
+                by_week
+                    .iter()
+                    .filter(|(w, _)| pick(w))
+                    .map(|(_, n)| n)
+                    .sum()
+            };
+            MediaWeek {
+                label,
+                week_end: mode.map(|(w, _)| w.to_string()),
+                listings: mode.map_or(0, |(_, n)| n),
+                newer: mode.map_or(0, |(m, _)| count(&|w| *w > m)),
+                older: mode.map_or(0, |(m, _)| count(&|w| *w < m)),
+                no_data: rows.len() - with_data,
+                total: rows.len(),
+            }
+        })
+        .collect()
 }
 
 fn is_live(row: &Listing) -> bool {
@@ -353,15 +449,23 @@ pub(super) fn enrich_recent_changes(
     let by_id: BTreeMap<_, _> = records.iter().map(|r| (r.id.as_str(), r)).collect();
     let mut counts = BTreeMap::<&str, usize>::new();
     for row in rows {
-        let keys = row["id"]
-            .as_str()
-            .and_then(|id| by_id.get(id))
+        let record = row["id"].as_str().and_then(|id| by_id.get(id));
+        let keys = record
             .map(|r| classify(r, median, today))
             .unwrap_or_else(|| vec!["unknown"]);
         for key in &keys {
             *counts.entry(key).or_default() += 1;
         }
         row["classifications"] = json!(keys);
+        // 顧客の求人の表（listing_flags.rs）だけが求める、判定に使った数字。直近7日の変更の応答は変えない。
+        if row.get("with_perf") == Some(&json!(true)) {
+            row["perf"] = record
+                .and_then(|r| r.perf.as_ref())
+                .map_or(Value::Null, |p| json!({"prev_apps":p.prev_apps,"recent_apps":p.recent_apps,"recent_cost":p.recent_cost,"latest_end":p.latest_end.to_string()}));
+            if let Some(object) = row.as_object_mut() {
+                object.remove("with_perf");
+            }
+        }
     }
     let mut definitions = card_definitions();
     definitions.extend([
@@ -535,6 +639,7 @@ pub(super) fn compute(records: &[Listing], map: &CompanyMap, today: NaiveDate) -
         customers,
         live_without_company,
         median_cost_per_app: median_cpa,
+        media_weeks: media_weeks(&live),
     }
 }
 
@@ -578,8 +683,10 @@ pub(super) struct Cache {
     response: tokio::sync::Mutex<Option<CachedHome>>,
 }
 struct CachedHome {
-    // Holding this Arc also makes local index edits copy-on-write, invalidating this key.
-    index: Arc<Index>,
+    // 索引の本体は握らない (Weak)。Arc で握ると、編集のたびに `Arc::make_mut` が索引全体を
+    // 複製し、古い版もここに残っていた。Weak は割り当てを残すだけなので同じ番地が別の索引に
+    // 使い回されず、編集 (make_mut で別の割り当てへ移る) や作り直しで一致しなくなる。
+    index: std::sync::Weak<Index>,
     company_at: Option<StdInstant>,
     today: NaiveDate,
     body: axum::body::Bytes,
@@ -633,6 +740,26 @@ async fn companies_or_refresh(
     state.map.clone()
 }
 
+/// いま持っている事業所の対応表（読み込みは始めない）。
+pub(super) async fn cached_companies(service: &JobReadService) -> Option<Arc<CompanyMap>> {
+    service
+        .listing_index
+        .home
+        .companies
+        .lock()
+        .await
+        .map
+        .clone()
+}
+
+/// テスト用: 事業所の対応表をすでに読んだ状態にする（HubSpot を読まない）。
+#[cfg(test)]
+pub(super) async fn seed_companies(service: &JobReadService, index: &Index, mut map: CompanyMap) {
+    map.built_for = index.built_at.clone();
+    map.at = Some(StdInstant::now());
+    service.listing_index.home.companies.lock().await.map = Some(Arc::new(map));
+}
+
 pub(super) async fn prefetch(service: &JobReadService, index: &Arc<Index>) {
     companies_or_refresh(service, index).await;
 }
@@ -665,6 +792,8 @@ pub(super) async fn load_companies(
 }
 
 async fn fetch_companies(service: &JobReadService, index: &Index) -> Result<CompanyMap, ReadError> {
+    // メモリ計測: ホームの会社の読み直し 1 回 (取引から会社名までを HubSpot から読む)
+    let _task = crate::mem_watch::task("job_copy.home_companies");
     let started = StdInstant::now();
     let stage = StdInstant::now();
     let defs = super::pipelines::load_defs(service).await;
@@ -763,7 +892,7 @@ async fn answer(
     );
     let mut slot = service.listing_index.home.response.lock().await;
     if let Some(cached) = slot.as_ref() {
-        if Arc::ptr_eq(&cached.index, &index)
+        if std::ptr::eq(cached.index.as_ptr(), Arc::as_ptr(&index))
             && cached.company_at == map.at
             && cached.today == today
         {
@@ -790,7 +919,7 @@ async fn answer(
     );
     if companies_ok {
         *slot = Some(CachedHome {
-            index,
+            index: Arc::downgrade(&index),
             company_at: map.at,
             today,
             body: body.clone(),

@@ -4,6 +4,7 @@
 //! (書き込みの回数の枠を分け、片方の鍵が漏れても他方に届かないようにする。計画 4.1・9.1)。
 //! どちらも [`SheetsApi`] を通し、テストでは偽物に差し替える。
 //! 鍵・トークン・セルの値はログに出さない。失敗は HTTP の状態だけを持つ ([`GoogleError`])。
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -169,19 +170,12 @@ impl SheetsApi for GoogleSheetsApi {
         data: &'a [(String, Vec<Vec<String>>)],
     ) -> ApiFuture<'a, ()> {
         Box::pin(async move {
-            let url = format!("{SHEETS_API}/{spreadsheet}/values:batchUpdate");
             let data: Vec<Value> = data
                 .iter()
                 .map(|(range, values)| json!({ "range": range, "values": values }))
                 .collect();
-            self.sa
-                .post(
-                    &url,
-                    &[],
-                    &json!({ "valueInputOption": "RAW", "data": data }),
-                )
-                .await?;
-            Ok(())
+            let body = json!({ "valueInputOption": "RAW", "data": data });
+            write_values(&self.sa, spreadsheet, &body).await
         })
     }
 
@@ -226,6 +220,106 @@ impl SheetsApi for GoogleSheetsApi {
                 .unwrap_or("")
                 .to_string())
         })
+    }
+}
+
+// ---- 行番号を指定した書き込み ----
+
+/// スプレッドシート全体のセルの上限（Google の決まり）
+const MAX_CELLS: usize = 10_000_000;
+/// 足りない分のほかに、まとめて足しておく行
+const SPARE_ROWS: usize = 200;
+
+/// 範囲ごとに書く (values.batchUpdate)。`body` は `valueInputOption` と `data`。
+///
+/// Google は、書き始めのマスがタブの中にあれば行を自動で足すが、`A51:H51` のように行番号を指定した範囲が
+/// タブの行数を超えると 400 で断る。そのときだけ、足りない行を足してもう一度書く。
+pub async fn write_values(
+    sa: &GoogleSa,
+    spreadsheet: &str,
+    body: &Value,
+) -> Result<(), GoogleError> {
+    let url = format!("{SHEETS_API}/{spreadsheet}/values:batchUpdate");
+    match sa.post(&url, &[], body).await {
+        Err(GoogleError::Status(400)) if add_rows(sa, spreadsheet, body).await? => {
+            sa.post(&url, &[], body).await.map(drop)
+        }
+        r => r.map(drop),
+    }
+}
+
+/// `body` の範囲に足りない行を足す。戻り値は足したか（足りていた・上限で足せないときは false）。
+async fn add_rows(sa: &GoogleSa, spreadsheet: &str, body: &Value) -> Result<bool, GoogleError> {
+    let mut need: HashMap<String, usize> = HashMap::new();
+    for d in body["data"].as_array().into_iter().flatten() {
+        let rows = d["values"].as_array().map_or(0, Vec::len);
+        if let Some((tab, last)) = d["range"].as_str().and_then(|r| last_row(r, rows)) {
+            let n = need.entry(tab).or_default();
+            *n = last.max(*n);
+        }
+    }
+    let url = format!("{SHEETS_API}/{spreadsheet}");
+    let fields = "sheets.properties(sheetId,title,gridProperties(rowCount,columnCount))";
+    let meta = sa.get(&url, &[("fields", fields)]).await?;
+    let tabs: Vec<&Value> = meta["sheets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| &s["properties"])
+        .collect();
+    let size = |p: &Value, k: &str| p["gridProperties"][k].as_u64().unwrap_or(0) as usize;
+    let mut cells: usize = tabs
+        .iter()
+        .map(|p| size(p, "rowCount") * size(p, "columnCount"))
+        .sum();
+    let mut requests = Vec::new();
+    for p in tabs {
+        let title = p["title"].as_str().unwrap_or("");
+        let (rows, cols) = (size(p, "rowCount"), size(p, "columnCount").max(1));
+        let short = need.get(title).map_or(0, |n| n.saturating_sub(rows));
+        if short == 0 {
+            continue;
+        }
+        let Some(add) = rows_to_add(cells, cols, short) else {
+            tracing::error!(
+                "シートの行を足せない: スプレッドシート全体のセルが上限（1,000 万）に近い。使っていないタブを消す必要がある"
+            );
+            return Ok(false);
+        };
+        cells += add * cols;
+        requests.push(json!({"appendDimension": {
+            "sheetId": p["sheetId"], "dimension": "ROWS", "length": add}}));
+    }
+    if requests.is_empty() {
+        return Ok(false);
+    }
+    let url = format!("{SHEETS_API}/{spreadsheet}:batchUpdate");
+    sa.post(&url, &[], &json!({ "requests": requests })).await?;
+    Ok(true)
+}
+
+/// 足す行数。余りの行は、セルの上限に収まる分だけ。足りない分も入らなければ None。
+fn rows_to_add(cells: usize, cols: usize, short: usize) -> Option<usize> {
+    let room = MAX_CELLS.saturating_sub(cells) / cols;
+    (short <= room).then(|| (short + SPARE_ROWS).min(room))
+}
+
+/// `'名前'!A51:H51` → (名前, 51)。行番号の無い範囲（`A2:I` など）は None。
+fn last_row(range: &str, rows: usize) -> Option<(String, usize)> {
+    let (tab, cells) = range.rsplit_once('!')?;
+    let tab = tab
+        .strip_prefix('\'')
+        .and_then(|t| t.strip_suffix('\''))
+        .unwrap_or(tab)
+        .replace("''", "'");
+    let row = |c: &str| {
+        c.trim_start_matches(|c: char| c.is_ascii_alphabetic())
+            .parse::<usize>()
+            .ok()
+    };
+    match cells.split_once(':') {
+        Some((_, end)) => Some((tab, row(end)?)),
+        None => Some((tab, row(cells)? + rows.saturating_sub(1))),
     }
 }
 

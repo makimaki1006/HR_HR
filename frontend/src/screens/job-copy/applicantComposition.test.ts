@@ -23,11 +23,11 @@ describe('applicant distributions', () => {
     const zeroMarkup = renderToStaticMarkup(createElement(ApplicantComposition, { job: zero }));
     const overall = zeroMarkup.split('<section class="ac-overall"')[1]?.split('<header>')[0] ?? '';
     expect(overall.match(/求人全体の応募は0件です。割合は算出できません。/g)).toHaveLength(4);
-    expect(overall).not.toContain('この属性は未取得です');
+    expect(overall).not.toContain('この属性は読めていません');
     const positive = { ...zero, overallApplications: { total: 2, missingDate: 0, fetchedAt: '2026-10-05T00:00:00Z', distributions: {} } };
     const positiveMarkup = renderToStaticMarkup(createElement(ApplicantComposition, { job: positive }));
     const positiveOverall = positiveMarkup.split('<section class="ac-overall"')[1]?.split('<header>')[0] ?? '';
-    expect(positiveOverall.match(/この属性は未取得です/g)).toHaveLength(4);
+    expect(positiveOverall.match(/この属性は読めていません/g)).toHaveLength(4);
     expect(positiveOverall).not.toContain('求人全体の応募は0件です');
   });
   it('orders age bands independently of incoming applicant order', () => {
@@ -105,7 +105,7 @@ describe('composition fixture boundary and UI', () => {
 
   it('renders images before charts, exact textual values, dates, and observational caveats', () => {
     const html = renderToStaticMarkup(createElement(ApplicantComposition, { job: driver }));
-    expect(html.indexOf('構成比較元の掲載画像')).toBeLessThan(html.indexOf('性別の構成比較'));
+    expect(html.indexOf('前の本文の掲載画像')).toBeLessThan(html.indexOf('性別の構成比較'));
     expect(html).toContain('58.3%'); expect(html).toContain('33.3%'); expect(html).toContain('-25.0pt');
     expect(html).toContain('2026/09/01');
     expect(html).toContain('架空の応募者属性');
@@ -115,11 +115,11 @@ describe('composition fixture boundary and UI', () => {
     expect(html).toContain(HUBSPOT_ONLY_NOTE);
     expect(html).toContain(NOT_CAUSAL_NOTE);
     expect(html).toContain('媒体の期間別実績は「課金・クリック」で確認できます');
-    // 年代は年齢順。都道府県は 3 件未満を「その他」にまとめ、その他・不明は最後
+    // 年代は年齢順。都道府県は件数が少なくても名前で出し、不明は最後
     const ageSection = html.slice(html.indexOf('aria-label="年代の構成比較"'), html.indexOf('aria-label="都道府県の構成比較"'));
     expect([...ageSection.matchAll(/<th scope="row">([^<]+)<\/th>/g)].map(match => match[1])).toEqual(['20代', '30代', '40代', '50代', '60歳以上', '不明']);
     const prefectureSection = html.slice(html.indexOf('aria-label="都道府県の構成比較"'), html.indexOf('aria-label="市区町村の構成比較"'));
-    expect([...prefectureSection.matchAll(/<th scope="row">([^<]+)<\/th>/g)].map(match => match[1])).toEqual(['大分県', 'その他', '不明']);
+    expect([...prefectureSection.matchAll(/<th scope="row">([^<]+)<\/th>/g)].map(match => match[1])).toEqual(['福岡県', '熊本県', '大分県', '不明']);
     expect(html.replace(/<img [^>]*>/g, '')).not.toMatch(JARGON_PATTERN);
     expect(html.replace(/<img [^>]*>/g, '')).not.toMatch(CAUSAL_PATTERN);
     expect(html).not.toContain('<option value="demo-001-draft"');
@@ -127,8 +127,8 @@ describe('composition fixture boundary and UI', () => {
 
   it('shows unavailability rather than synthetic graphs for imported records', () => {
     const html = renderToStaticMarkup(createElement(ApplicantComposition, { job: { ...driver, id: 'imported-private-job' } }));
-    expect(html).toContain('応募者の属性データは未取得');
-    expect(html).toContain('0件・0%とは判定していません');
+    expect(html).toContain('応募者の属性データは読めていません');
+    expect(html).toContain('（0件・0%ではありません）');
     expect(html).not.toContain('class="ac-chart"');
   });
 });

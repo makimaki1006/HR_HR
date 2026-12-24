@@ -40,21 +40,23 @@ test('要対応の理由をまとめ、予定をvalueで保存し、ホームと
   const dir = process.env.TODO_SIGNALS_SCREENSHOT_DIR;
   await login(page); await page.goto('/app/job-copy');
   await expect(page.locator('.jh-todo-cards .jh-card')).toHaveCount(7);
-  for (const card of ['契約満了が近い', '接触が空いている', '応募が止まっている']) {
+  for (const card of ['満了間近', '接触が空いている', '応募が止まっている']) {
     const button = page.getByRole('button', { name: new RegExp(card) });
     await expect(button.locator('.jh-count')).toHaveText('1件');
-    await expect(button).toHaveClass(/jh-alert/);
+    // タグが付いた案件は注意（橙）。
+    await expect(button).toHaveClass(/jh-warn/);
   }
-  // 初回で成果が出ていないは、件数だけの1行（ほかの要対応）に畳まれている。
-  await expect(page.getByRole('button', { name: '初回で成果が出ていない 1件', exact: true })).toBeVisible();
+  // 初回で成果が出ていないは別の画面（案件一覧）で見るので、「→ 案件一覧で見る」の行にする。
+  await expect(page.locator('.jh-go-line')).toHaveText('初回の応募が少ない 1件→ 案件一覧で見る');
   if (dir) await page.locator('.jc-main').screenshot({ path: `${dir}/home.png` });
   await page.getByRole('button', { name: /接触が空いている/ }).click();
   const list = page.getByRole('region', { name: '接触が空いているの一覧' });
   await expect(list.locator('tbody tr')).toHaveCount(1);
   await expect(list.locator('.nt-reason')).toHaveText(reasons.map(r => r.text));
   if (dir) await page.locator('.jc-main').screenshot({ path: `${dir}/signals.png` });
-  await list.getByRole('button', { name: '終わった → 次の予定' }).click();
-  const dialog = page.getByRole('dialog', { name: '次の予定を入れる' });
+  await list.getByRole('button', { name: 'この予定を済みにして、次の予定を入れる…' }).click();
+  const dialog = page.getByRole('dialog', { name: 'この予定を済みにして、次の予定を入れる' });
+  await expect(dialog).toContainText('保存すると HubSpot の案件の次の予定（日付と内容）が書き換わります。');
   await dialog.getByLabel('日付').fill('2026/10/23');
   await dialog.getByRole('combobox', { name: '内容', exact: true }).selectOption('review_value');
   if (dir) await dialog.screenshot({ path: `${dir}/next-plan.png` });
@@ -65,17 +67,24 @@ test('要対応の理由をまとめ、予定をvalueで保存し、ホームと
   expect(patches[0]!.set).toEqual({ actionyotei: '2026-10-23', actionnaiyou: 'review_value' });
   expect(patches[0]!.operation_id).toMatch(/^[0-9a-f-]{36}$/);
   await dialog.getByRole('button', { name: '閉じる' }).click();
-  await expect(list.locator('tbody tr')).toContainText('2026/10/23応募状況を確認する');
+  // 日付と内容の間には、過ぎていれば「◯日過ぎています」の札が入る
+  await expect(list.locator('tbody tr')).toContainText('2026/10/23'); await expect(list.locator('tbody tr')).toContainText('応募状況を確認する');
   await expect(page.getByRole('button', { name: /期限切れ/ }).locator('.jh-count')).toHaveText('0件');
-  await list.getByRole('button', { name: '合成案件106' }).click();
-  const next = page.getByRole('region', { name: '次にやること' });
-  await expect(next).toContainText('2026/10/23 ・ 応募状況を確認する');
-  await expect(next.locator('.nt-reason')).toHaveText(reasons.map(r => r.text));
+  await list.locator('tr', { hasText: '合成案件106' }).getByRole('link', { name: '案件詳細' }).click();
+  const next = page.getByRole('region', { name: '次の予定' });
+  await expect(next).toContainText('2026/10/23'); await expect(next).toContainText('応募状況を確認する');
+  await expect(page.locator('#job-details .nt-deal-tags .nt-reason')).toHaveText(reasons.map(r => r.text));
   await expect(page.getByRole('region', { name: '契約・成果', exact: true }).getByText('¥240,000', { exact: true })).toBeVisible();
-  const stage = page.getByRole('combobox', { name: 'ステージを変更' });
+  // ステージは文字で出し、「ステージを変える…」を押したときだけ選ぶ欄を開く
+  const contract = page.getByRole('region', { name: '契約・成果', exact: true });
+  await expect(contract.locator('.dc-stage-now strong')).toHaveText(stageSchema.stages[0]!.label);
+  await expect(contract).not.toContainText('HubSpot の案件のステージが変わります。');
+  await contract.getByRole('button', { name: 'ステージを変える…' }).click();
+  await expect(contract).toContainText('HubSpot の案件のステージが変わります。次の画面で確かめてから保存します。');
+  const stage = page.getByRole('combobox', { name: '移す先のステージ' });
   await expect(stage).toBeEnabled();
   await expect(stage).toHaveValue('stage-demo');
-  await expect(stage.locator('option')).toHaveText(stageSchema.stages.map(s => s.label));
+  await expect(stage.locator('option')).toHaveText(stageSchema.stages.map(s => s.id === 'stage-demo' ? `${s.label}（今のステージ）` : s.label));
   if (dir) await page.locator('.jc-main').screenshot({ path: `${dir}/deal.png` });
   await stage.selectOption('delivery-done');
   const move = page.getByRole('dialog');
@@ -85,7 +94,9 @@ test('要対応の理由をまとめ、予定をvalueで保存し、ホームと
   await stage.selectOption('delivery-done');
   await page.getByRole('dialog').getByRole('button', { name: '移す', exact: true }).click();
   await expect(page.getByRole('region', { name: '契約・成果', exact: true }).getByText('保存済み', { exact: true })).toBeVisible();
-  await expect(stage).toHaveValue('delivery-done');
+  // 移したら選ぶ欄は閉じ、文字のステージが新しいものになる
+  await expect(stage).toHaveCount(0);
+  await expect(contract.locator('.dc-stage-now strong')).toHaveText('納品完了');
   expect(patches).toHaveLength(2);
   expect(patches[1]).toMatchObject({ base: {}, set: {}, stage: { pipeline_id: '21596025', stage_id: 'delivery-done' } });
 });

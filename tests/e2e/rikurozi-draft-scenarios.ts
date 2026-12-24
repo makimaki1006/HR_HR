@@ -1,9 +1,16 @@
 import path from 'node:path';
 import fs from 'node:fs/promises';
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 import { fixtureJobs, fixtureHistory } from './job-copy-listings-fixture.mjs';
 import { findListings, openWork } from './job-copy-navigation';
 const shots = path.resolve('docs/screenshots/rikurozi-draft');
+/** 案作りは受け付け (202) と出来上がりの確認の2段。確認の応答を差し替える。 */
+async function routeDraft(page: Page, status: number, json: unknown) {
+  await page.route('**/api/job-copy/listings/1/rikurozi-draft', route => {
+    expect(route.request().method()).toBe('POST'); return route.fulfill({ status: 202, json: { job_id: 'e2e' } });
+  });
+  await page.route('**/api/job-copy/rikurozi-draft-jobs/e2e', route => route.fulfill({ status, json }));
+}
 const csv = '\ufeff求人id,店舗id,画像1,画像2,画像3\r\n,4081,https://example.invalid/one.jpg,,https://example.invalid/three.png\r\n';
 const result = {
   generated_values: { 案件名: '日用品を届ける配送スタッフ', 仕事内容: '' },
@@ -43,20 +50,18 @@ test.beforeEach(async ({ page }) => {
 for (const width of [1440, 1920]) {
   test(`${width}px: selected HRハッカー creates a draft, checks unknown/similar and downloads`, async ({ page }) => {
     await page.setViewportSize({ width, height: 1000 });
-    await page.route('**/api/job-copy/listings/1/rikurozi-draft', route => {
-      expect(route.request().method()).toBe('POST'); return route.fulfill({ json: result });
-    });
+    await routeDraft(page, 200, { status: 'done', draft: result });
     await page.goto('/app/job-copy?demo=1');
     await findListings(page);
-    await page.getByRole('button', { name: 'HubSpot の求人', exact: true }).click();
+    await page.getByRole('button', { name: 'その他', exact: true }).click(); await page.getByRole('button', { name: 'HubSpot の求人に戻す', exact: true }).click();
     await findListings(page);
     await page.getByRole('button', { name: '配送ドライバー・大分1の本文を見る' }).click();
-    await openWork(page);
+    await openWork(page, 'リクロジ向けの案を作る');
     await page.getByRole('button', { name: 'リクロジメディア向けの案を作る' }).click();
     const draft = page.getByRole('region', { name: 'リクロジメディア向けの案' });
     await expect(draft.getByText('要確認の案', { exact: true })).toBeVisible();
     await expect(draft).toContainText('掲載中 ／ 文の一致率：20.0％ ／ 似すぎ・不合格（要確認）');
-    await expect(draft).toContainText('掲載中か不明 ／ 文の一致率：未取得（要確認）');
+    await expect(draft).toContainText('掲載中か不明 ／ 文の一致率：不明（要確認）');
     await expect(draft).toContainText('月給 280,000円〜320,000円');
     await expect(draft).toContainText('原文にない数字の表記があるため空欄にしました。');
     await expect(draft).toContainText('日給1100円');
@@ -68,10 +73,13 @@ for (const width of [1440, 1920]) {
     await expect(draft).not.toContainText(/1234567|4081|求人id|店舗id|基本給与 最小|3-gram|LLM/);
     await expect(draft.getByLabel(/リクロジの求人ID（リクロジに取り込んだあとで入力します）/)).toBeVisible();
     const download = page.waitForEvent('download');
-    await draft.getByRole('button', { name: 'この案でCSVを出す' }).click();
+    await draft.getByRole('button', { name: 'HubSpotに求人を作ってCSVを出す' }).click();
+    // 要確認の項目が残っているので、作る前に一度だけたずねられる。
+    await expect(draft.getByRole('alertdialog', { name: '作る前の確認' })).toContainText(/要確認の項目が \d+ 件残っています。このまま作りますか/);
+    await draft.getByRole('button', { name: 'このまま作る' }).click();
     const file = await download;
     expect(await fs.readFile((await file.path())!, 'utf8')).toBe(csv);
-    await expect(draft).toContainText('HubSpotに新しい求人（公開前）を作りました。2件の取引に関連付けました。');
+    await expect(draft).toContainText('HubSpotに新しい求人（公開前）を作りました。2件の案件に関連付けました。');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     if (width === 1440) {
       await fs.mkdir(shots, { recursive: true });
@@ -79,47 +87,47 @@ for (const width of [1440, 1920]) {
       await page.screenshot({ path: path.join(shots, 'review-1440.png') });
       await draft.getByRole('region', { name: 'リクロジ向けに作った求人' }).scrollIntoViewIfNeeded();
       await page.screenshot({ path: path.join(shots, 'reclogi-id-1440.png') });
-      await draft.getByRole('button', { name: 'この案でCSVを出す' }).scrollIntoViewIfNeeded();
+      await draft.getByRole('button', { name: 'HubSpotに求人を作ってCSVを出す' }).scrollIntoViewIfNeeded();
       await page.screenshot({ path: path.join(shots, 'checks-1440.png') });
     }
     // AirWork selections must not offer generation; a new HRハッカー starts with no old result.
     await page.getByRole('button', { name: '看護スタッフ・大分31の本文を見る' }).click();
     await expect(page.getByRole('button', { name: 'リクロジメディア向けの案を作る' })).toHaveCount(0);
     await page.getByRole('button', { name: '配送ドライバー・沖縄2の本文を見る' }).click();
-    await openWork(page);
+    await openWork(page, 'リクロジ向けの案を作る');
     await expect(page.getByRole('button', { name: 'リクロジメディア向けの案を作る' })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'この案でCSVを出す' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'HubSpotに求人を作ってCSVを出す' })).toHaveCount(0);
   });
 }
 test('1440px: failure is readable and allows retry', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1000 });
-  await page.route('**/api/job-copy/listings/1/rikurozi-draft', route => route.fulfill({ status: 422, json: { code: 'customer_relation_unknown' } }));
+  await routeDraft(page, 422, { code: 'customer_relation_unknown' });
   await page.goto('/app/job-copy?demo=1');
   await findListings(page);
-  await page.getByRole('button', { name: 'HubSpot の求人', exact: true }).click();
+  await page.getByRole('button', { name: 'その他', exact: true }).click(); await page.getByRole('button', { name: 'HubSpot の求人に戻す', exact: true }).click();
   await findListings(page);
   await page.getByRole('button', { name: '配送ドライバー・大分1の本文を見る' }).click();
-  await openWork(page);
+  await openWork(page, 'リクロジ向けの案を作る');
   await page.getByRole('button', { name: 'リクロジメディア向けの案を作る' }).click();
   const draft = page.getByRole('region', { name: 'リクロジメディア向けの案' });
-  await expect(draft.getByRole('alert')).toContainText('取引先との関連');
+  await expect(draft.getByRole('alert')).toContainText('顧客との関連');
   await expect(draft.getByRole('button', { name: 'リクロジメディア向けの案を作る' })).toBeEnabled();
-  await expect(draft.getByRole('button', { name: 'この案でCSVを出す' })).toHaveCount(0);
+  await expect(draft.getByRole('button', { name: 'HubSpotに求人を作ってCSVを出す' })).toHaveCount(0);
 });
 
 test('1440px: copied condition mismatch stops CSV output', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1000 });
-  await page.route('**/api/job-copy/listings/1/rikurozi-draft', route => route.fulfill({ status: 422, json: { code: 'draft_copy_mismatch' } }));
+  await routeDraft(page, 422, { code: 'draft_copy_mismatch' });
   await page.goto('/app/job-copy?demo=1');
   await findListings(page);
-  await page.getByRole('button', { name: 'HubSpot の求人', exact: true }).click();
+  await page.getByRole('button', { name: 'その他', exact: true }).click(); await page.getByRole('button', { name: 'HubSpot の求人に戻す', exact: true }).click();
   await findListings(page);
   await page.getByRole('button', { name: '配送ドライバー・大分1の本文を見る' }).click();
-  await openWork(page);
+  await openWork(page, 'リクロジ向けの案を作る');
   await page.getByRole('button', { name: 'リクロジメディア向けの案を作る' }).click();
   const draft = page.getByRole('region', { name: 'リクロジメディア向けの案' });
   await expect(draft.getByRole('alert')).toContainText('出力を止めました（要確認）');
-  await expect(draft.getByRole('button', { name: 'この案でCSVを出す' })).toHaveCount(0);
+  await expect(draft.getByRole('button', { name: 'HubSpotに求人を作ってCSVを出す' })).toHaveCount(0);
 });
 
 }

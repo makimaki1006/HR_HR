@@ -12,7 +12,7 @@ const publishedWithCounts = (job: JobCopyRecord) => job.versions.filter(version 
 export function unmatchedApplicationCount(job: JobCopyRecord): number | null {
   if (job.attributionUnknown !== undefined) return job.attributionUnknown;
   // HubSpot の応募全体だけがあり、本文との対応が取れていない求人は全件が対象
-  if (job.overallApplications) return job.overallApplications.total;
+  if (job.overallApplications) return applicationsOutsideTimeline(job);
   const versions = publishedWithCounts(job);
   return versions.length ? versions.reduce((sum, version) => sum + (version.applications?.unknown ?? 0), 0) : null;
 }
@@ -43,5 +43,5 @@ export function linkedApplicationCount(version: CopyVersion | undefined): number
 
 /** 本文に結びつく応募が 0 件のときの一文。 */
 export function noLinkedApplicationsMessage(jobTotal: number | null): string {
-  return jobTotal === null ? 'この本文に結びつく応募はまだありません（求人全体の件数は未取得）' : `この本文に結びつく応募はまだありません（求人全体では${String(jobTotal)}件）`;
+  return jobTotal === null ? 'この本文に結びつく応募はまだありません（求人全体の件数は不明）' : `この本文に結びつく応募はまだありません（求人全体では${String(jobTotal)}件）`;
 }

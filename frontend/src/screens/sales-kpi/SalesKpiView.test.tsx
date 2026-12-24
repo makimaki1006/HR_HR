@@ -87,7 +87,7 @@ describe('ヘッダー・絞り込み', () => {
   it('タブ 3 つ、営業KPI が選択、他 2 つの中身は出さない', () => {
     expect(html).toContain('<button type="button" class="tab on" role="tab" aria-selected="true" aria-controls="tab-kpi">営業KPI</button>');
     expect(html).toContain('aria-controls="tab-kettei">決定者・決裁者</button>');
-    expect(html).toContain('aria-controls="tab-stock">リストの在庫</button>');
+    expect(html).toContain('aria-controls="tab-stock">リスト</button>');
     expect(html).not.toContain('id="tab-kettei"');
     expect(html).not.toContain('id="tab-stock"');
   });

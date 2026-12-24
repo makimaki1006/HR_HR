@@ -40,6 +40,18 @@ pub const DEFAULT_BASE_URL: &str = "https://api.hubapi.com";
 pub(crate) const INDEED_TITLE_PROPERTY: &str = "jobcopy_indeed_title";
 /// その項目が HubSpot に無いときの `HubSpotError::Decode` の中身。
 pub(crate) const INDEED_TITLE_PROPERTY_MISSING: &str = "indeed_title_property_missing";
+/// 競合調査の記録を持つ求人 (0-420) の項目。先頭が月ごとの記録 (JSON)、残りは人が読む要約。
+/// 作成は `scripts/ensure_competitor_properties.py`。
+pub(crate) const COMPETITOR_PROPERTIES: [&str; 6] = [
+    "competitor_monthly",
+    "competitor_last_date",
+    "competitor_count",
+    "competitor_salary_median",
+    "competitor_salary_gap",
+    "competitor_summary",
+];
+/// 競合調査の項目が HubSpot に無い (書き込みが 400、定義が 404)。
+pub(crate) const COMPETITOR_PROPERTY_MISSING: &str = "competitor_property_missing";
 
 /// HubSpot API の接続先。`HUBSPOT_BASE_URL` (負荷試験の偽 HubSpot 用) が `http://` / `https://` で
 /// 始まればそれを、そうでなければ [`DEFAULT_BASE_URL`]。**鍵 (Bearer) はこの接続先に送られる**ので本番では設定しない
@@ -532,6 +544,7 @@ impl HubSpotClient {
                 HubSpotError::Transport(transport_message(e))
             }
         })?;
+        crate::mem_watch::received(crate::mem_watch::Peer::HubSpot, bytes.len());
         let v: Value = serde_json::from_slice(&bytes)
             .map_err(|_| HubSpotError::Decode("invalid json".into()))?;
         let scopes = v
@@ -586,6 +599,23 @@ impl HubSpotClient {
             query.push(("after", a.to_string()));
         }
         self.send(Method::GET, "/crm/v3/owners", &query, None).await
+    }
+
+    /// `GET /crm/v3/owners/{id}?idProperty=id&archived=..` (読み取り)。担当者 1 人の JSON をそのまま返す。
+    /// 無ければ `Err(NotFound)`。退職者は `archived=true` でしか返らない (呼び出し側で読み直す)。
+    pub async fn owner_by_id(&self, id: &str, archived: bool) -> Result<Value, HubSpotError> {
+        check_id(id)?;
+        let path = format!("/crm/v3/owners/{id}");
+        self.send(
+            Method::GET,
+            &path,
+            &[
+                ("idProperty", "id".to_string()),
+                ("archived", archived.to_string()),
+            ],
+            None,
+        )
+        .await
     }
 
     /// `GET /crm/v3/objects/{object}/{id}?properties=...`
@@ -763,6 +793,43 @@ impl HubSpotClient {
         .map(|_| ())
     }
 
+    /// 求人に競合調査の記録 (`competitor_*` の 6 項目) だけを書く。1 回だけ送り、retry しない。
+    /// 項目が HubSpot に無いときは `Decode(COMPETITOR_PROPERTY_MISSING)`。
+    pub(crate) async fn patch_listing_competitor(
+        &self,
+        id: &str,
+        properties: &BTreeMap<String, Option<String>>,
+    ) -> Result<HubSpotRecord, HubSpotError> {
+        if properties.is_empty()
+            || properties
+                .keys()
+                .any(|key| !COMPETITOR_PROPERTIES.contains(&key.as_str()))
+        {
+            return Err(HubSpotError::Decode("invalid competitor properties".into()));
+        }
+        match self.patch_object_inner("0-420", id, properties).await {
+            // 失敗の本文は読めないので、書こうとした項目の定義を 1 つずつ確かめる (1 つでも 404 なら「項目が無い」)。
+            // 一部の項目だけ作られていない場合も、項目が無いと分かるように全部見る (失敗のときだけ、最大 6 回)。
+            Err(HubSpotError::Upstream { status: 400 }) => {
+                for name in properties.keys() {
+                    let definition = self
+                        .read_raw(
+                            false,
+                            &format!("/crm/v3/properties/0-420/{name}"),
+                            &[],
+                            None,
+                        )
+                        .await?;
+                    if definition.status == 404 {
+                        return Err(HubSpotError::Decode(COMPETITOR_PROPERTY_MISSING.into()));
+                    }
+                }
+                Err(HubSpotError::Upstream { status: 400 })
+            }
+            other => other,
+        }
+    }
+
     /// リクロジの求人ID (`id_reclogi`) だけを書く。
     pub(crate) async fn patch_listing_reclogi_id(
         &self,
@@ -784,10 +851,33 @@ impl HubSpotClient {
         id: &str,
         properties: &BTreeMap<String, Option<String>>,
     ) -> Result<HubSpotRecord, HubSpotError> {
-        if object != "0-421" && !RecordType::ALL.iter().any(|t| t.api_name() == object) {
+        // 0-420 (求人) は担当コンサルの webhook (`consultant_webhook`) が `tantou_consultant` を書く
+        if !matches!(object, "0-420" | "0-421")
+            && !RecordType::ALL.iter().any(|t| t.api_name() == object)
+        {
             return Err(HubSpotError::Decode("invalid object".into()));
         }
         self.patch_object_inner(object, id, properties).await
+    }
+
+    /// 通話 (Call) のプロパティを書く。HR_HR が作ったプロパティ (文字起こし) だけに使う
+    pub async fn patch_call(
+        &self,
+        id: &str,
+        properties: &BTreeMap<String, Option<String>>,
+    ) -> Result<HubSpotRecord, HubSpotError> {
+        self.patch_object_inner("calls", id, properties).await
+    }
+
+    /// 取引の、HR_HR だけが読む項目 (トークの振り返りのランク) を書く。
+    /// 画面・案件管理が読む項目ではないので、取引の書き込みの印 (`deal_write_revision`) を動かさない
+    /// (動かすと案件管理の読み直しが捨てられる)
+    pub async fn patch_deal_own(
+        &self,
+        id: &str,
+        properties: &BTreeMap<String, Option<String>>,
+    ) -> Result<HubSpotRecord, HubSpotError> {
+        self.patch_object_with("deals", id, properties, false).await
     }
 
     async fn patch_object_inner(
@@ -795,6 +885,17 @@ impl HubSpotClient {
         object: &str,
         id: &str,
         properties: &BTreeMap<String, Option<String>>,
+    ) -> Result<HubSpotRecord, HubSpotError> {
+        self.patch_object_with(object, id, properties, true).await
+    }
+
+    /// `mark_deal_write` が false なら、取引に書いても書き込みの印を動かさない
+    async fn patch_object_with(
+        &self,
+        object: &str,
+        id: &str,
+        properties: &BTreeMap<String, Option<String>>,
+        mark_deal_write: bool,
     ) -> Result<HubSpotRecord, HubSpotError> {
         check_id(id)?;
         let props: serde_json::Map<String, Value> = properties
@@ -814,6 +915,7 @@ impl HubSpotClient {
             .await;
         // 通信不明も保存された可能性がある。再送 worker を含め、古い読み取りを残さない。
         if object == "deals"
+            && mark_deal_write
             && result
                 .as_ref()
                 .map_or(true, |reply| (200..=299).contains(&reply.status))
@@ -875,6 +977,32 @@ impl HubSpotClient {
             .map(str::to_string)
             .ok_or(HubSpotError::Decode("missing email id".into()))
     }
+
+    /// 商談後メモの Note を取引と関連付けて作る。**1 回だけ送る**。
+    pub async fn create_note(
+        &self,
+        body_html: &str,
+        timestamp_iso: &str,
+        deal_id: &str,
+    ) -> Result<RawReply, HubSpotError> {
+        check_id(deal_id)?;
+        let body = json!({
+            "properties": {"hs_note_body": body_html, "hs_timestamp": timestamp_iso},
+            "associations": [{
+                "to": {"id": deal_id},
+                "types": [{"associationCategory": "HUBSPOT_DEFINED", "associationTypeId": 214}]
+            }]
+        });
+        self.raw_once_with(
+            self.priority,
+            &Method::POST,
+            "/crm/v3/objects/notes",
+            &[],
+            Some(&body),
+        )
+        .await
+    }
+
     pub async fn associate_email(
         &self,
         email_id: &str,
@@ -1068,6 +1196,188 @@ impl HubSpotClient {
                     .unwrap_or_default();
                 let (refs, _) = parse_associations(&json!({ "results": to_list }))?;
                 out.entry(from_id).or_default().extend(refs);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `POST /crm/v4/associations/{from}/{to}/batch/read` を 500 件ずつ (読み取り)。関連先の ID だけを返す。
+    /// 大量の ID の関連をまとめて読むとき用 (リストの架電状況)。1 from あたりの関連の次ページは追わない。
+    pub async fn batch_association_ids(
+        &self,
+        from: &str,
+        to: &str,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<String>>, HubSpotError> {
+        self.association_ids(from, to, ids, false).await
+    }
+
+    /// `batch_association_ids` と同じだが、「関連が無い」(`NO_ASSOCIATIONS_FOUND`) 以外の失敗が
+    /// 1 件でもあれば `Err` にする (一部だけ読めた関連で表を作らないため)。
+    pub async fn batch_association_ids_strict(
+        &self,
+        from: &str,
+        to: &str,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<String>>, HubSpotError> {
+        self.association_ids(from, to, ids, true).await
+    }
+
+    /// `batch_association_ids_strict` に加えて、聞いた ID が全部 (関連あり・関連なしのどちらかで) 返ったかを確かめ、
+    /// 1 件に 500 を超える関連があれば続き (`paging.next.after`) を 1 件ずつ読む。関連の無い ID は空の一覧で返す。
+    /// 返らなかった ID がある・続きの位置が進まないときは `Err` (取りこぼした関連で表を作らない)
+    pub async fn batch_association_ids_complete(
+        &self,
+        from: &str,
+        to: &str,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<String>>, HubSpotError> {
+        check_object(from)?;
+        check_object(to)?;
+        for id in ids {
+            check_id(id)?;
+        }
+        let path = format!("/crm/v4/associations/{from}/{to}/batch/read");
+        let mut out: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for chunk in ids.chunks(500) {
+            let body = json!({
+                "inputs": chunk.iter().map(|id| json!({ "id": id })).collect::<Vec<_>>(),
+            });
+            let v = self.send(Method::POST, &path, &[], Some(&body)).await?;
+            let mut answered: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for e in v
+                .get("errors")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if e.get("subCategory").and_then(Value::as_str)
+                    != Some("crm.associations.NO_ASSOCIATIONS_FOUND")
+                {
+                    return Err(HubSpotError::Decode(
+                        "関連を読めなかったものがあります".into(),
+                    ));
+                }
+                for id in e
+                    .pointer("/context/fromObjectId")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(id_string)
+                {
+                    out.entry(id.clone()).or_default();
+                    answered.insert(id);
+                }
+            }
+            let mut more: Vec<(String, String)> = Vec::new();
+            for r in batch_results(&v, "batch association ids")? {
+                let Some(from_id) = r.pointer("/from/id").and_then(id_string) else {
+                    continue;
+                };
+                let tos = r
+                    .get("to")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|t| t.get("toObjectId").and_then(id_string))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                out.entry(from_id.clone()).or_default().extend(tos);
+                if let Some(after) = r.pointer("/paging/next/after").and_then(id_string) {
+                    more.push((from_id.clone(), after));
+                }
+                answered.insert(from_id);
+            }
+            if chunk.iter().any(|id| !answered.contains(id)) {
+                return Err(HubSpotError::Decode(
+                    "関連の応答に返らなかった ID があります".into(),
+                ));
+            }
+            for (key, first) in more {
+                let item = format!("/crm/v4/objects/{from}/{key}/associations/{to}");
+                let mut after = Some(first);
+                let mut seen = std::collections::HashSet::new();
+                while let Some(a) = after {
+                    if !seen.insert(a.clone()) {
+                        return Err(HubSpotError::Decode("関連の続きの位置が進みません".into()));
+                    }
+                    let page = self
+                        .send(
+                            Method::GET,
+                            &item,
+                            &[("limit", "500".to_string()), ("after", a)],
+                            None,
+                        )
+                        .await?;
+                    let tos = page
+                        .get("results")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| HubSpotError::Decode("associations without results".into()))?
+                        .iter()
+                        .filter_map(|t| t.get("toObjectId").and_then(id_string));
+                    out.entry(key.clone()).or_default().extend(tos);
+                    after = page.pointer("/paging/next/after").and_then(id_string);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn association_ids(
+        &self,
+        from: &str,
+        to: &str,
+        ids: &[String],
+        strict: bool,
+    ) -> Result<std::collections::HashMap<String, Vec<String>>, HubSpotError> {
+        check_object(from)?;
+        check_object(to)?;
+        for id in ids {
+            check_id(id)?;
+        }
+        let path = format!("/crm/v4/associations/{from}/{to}/batch/read");
+        let mut out: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for chunk in ids.chunks(500) {
+            let body = json!({
+                "inputs": chunk.iter().map(|id| json!({ "id": id })).collect::<Vec<_>>(),
+            });
+            let v = self.send(Method::POST, &path, &[], Some(&body)).await?;
+            if strict {
+                let failed = v
+                    .get("errors")
+                    .and_then(Value::as_array)
+                    .map(|e| {
+                        e.iter()
+                            .filter(|e| {
+                                e.get("subCategory").and_then(Value::as_str)
+                                    != Some("crm.associations.NO_ASSOCIATIONS_FOUND")
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if failed > 0 {
+                    return Err(HubSpotError::Decode(format!(
+                        "関連を読めなかったものがあります ({failed} 件)"
+                    )));
+                }
+            }
+            for r in batch_results(&v, "batch association ids")? {
+                let Some(from_id) = r.pointer("/from/id").and_then(id_string) else {
+                    continue;
+                };
+                let tos = r
+                    .get("to")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|t| t.get("toObjectId").and_then(id_string))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                out.entry(from_id).or_default().extend(tos);
             }
         }
         Ok(out)
@@ -1283,6 +1593,7 @@ impl HubSpotClient {
                 HubSpotError::Transport(transport_message(e))
             }
         })?;
+        crate::mem_watch::received(crate::mem_watch::Peer::HubSpot, bytes.len());
         let v = if bytes.is_empty() {
             Value::Null
         } else {
@@ -1395,10 +1706,13 @@ impl HubSpotClient {
         let status = resp.status();
         if status.is_success() {
             return match resp.bytes().await {
-                Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-                    Ok(v) => Attempt::Ok(v),
-                    Err(_) => Attempt::Fatal(HubSpotError::Decode("invalid json".into())),
-                },
+                Ok(bytes) => {
+                    crate::mem_watch::received(crate::mem_watch::Peer::HubSpot, bytes.len());
+                    match serde_json::from_slice::<Value>(&bytes) {
+                        Ok(v) => Attempt::Ok(v),
+                        Err(_) => Attempt::Fatal(HubSpotError::Decode("invalid json".into())),
+                    }
+                }
                 Err(e) if e.is_timeout() => Attempt::Retryable {
                     err: HubSpotError::Timeout,
                     wait: None,

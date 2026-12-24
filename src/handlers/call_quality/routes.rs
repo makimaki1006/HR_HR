@@ -140,8 +140,18 @@ impl CallQualityState {
     /// 環境変数から初期化する。
     /// 必要な env: `GOOGLE_SA_KEY_B64`（Service Account JSON の base64）/ `SPREADSHEET_ID`
     pub fn from_env() -> anyhow::Result<Self> {
+        let client = SheetsClient::from_env()?;
+        // どちらのシートから CS_ のタブを読んでいるかを残す (ID は出さない)
+        tracing::info!(
+            "sheets: CS_ のタブは {} から読みます",
+            if client.reads_consulting_elsewhere() {
+                "専用のシート (CONSULTING_SPREADSHEET_ID)"
+            } else {
+                "共通のシート (SPREADSHEET_ID)"
+            }
+        );
         Ok(Self {
-            client: SheetsClient::from_env()?,
+            client,
             store: SheetStore::new(),
             heatmap: HeatmapCache::new(),
         })

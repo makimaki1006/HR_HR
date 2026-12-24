@@ -18,6 +18,7 @@ export function DealStageMove({ dealId, write, detail, props, request, locked, o
   const [flow, setFlow] = useState<{ target: Target; ctx: StageMoveCtx } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [choosing, setChoosing] = useState(false);
   const schema = write.schema.phase === 'ready' ? write.schema.schema : null;
   const overlay = write.stageOverlay[dealId];
   const stageId = overlay && (overlay.pending || !overlay.fetchedAt || detail.fetched_at <= overlay.fetchedAt) ? overlay.stage_id : detail.deal.stage_id;
@@ -36,13 +37,13 @@ export function DealStageMove({ dealId, write, detail, props, request, locked, o
     });
     const unavailable = targetStage.required.filter(name => !defs.some(d => d.name === name));
     if (unavailable.length) {
-      setError(`移動に必要な項目をこの画面で入力できません。HubSpotで確認してください（${unavailable.map(name => props.find(p => p.name === name)?.label ?? '未取得の項目').join('、')}）。`);
+      setError(`移動に必要な項目をこの画面で入力できません。HubSpotで確認してください（${unavailable.map(name => props.find(p => p.name === name)?.label ?? '名前の分からない項目').join('、')}）。`);
       setLoading(false); return;
     }
     const current: PropValues = {};
     // 最新の元値を取得する。契約欄で変更した項目は、編集開始時の元値を優先する。
     for (let offset = 0; offset < defs.length; offset += 50) {
-      const query = new URLSearchParams({ deal_props: defs.slice(offset, offset + 50).map(d => d.name).join(','), fresh: '1' });
+      const query = new URLSearchParams({ deal_props: defs.slice(offset, offset + 50).map(d => d.name).join(','), fresh: '1', deal_only: '1' });
       const res = await apiGet<WorkspaceResponse>(`/api/crm/workspace/deals/${encodeURIComponent(dealId)}?${query}`, { timeoutMs: 35_000 });
       if (!res.ok || res.data.partial.some(p => p.part === 'selected_properties') || defs.slice(offset, offset + 50).some(d => !(d.name in res.data.selected.deal))) {
         setError('移動に必要な現在の値を取得できませんでした。もう一度ステージを選んでください。'); setLoading(false); return;
@@ -54,7 +55,7 @@ export function DealStageMove({ dealId, write, detail, props, request, locked, o
       writesEnabled: true, pipelineId: target.pipeline_id, stageId, stages, pipelines: [],
       ruleOf: sid => schema.stages.find(s => s.id === sid),
       defOf: name => defs.find(d => d.name === name) ?? null,
-      groupOf: () => null, labelOf: name => props.find(p => p.name === name)?.label ?? null,
+      labelOf: name => props.find(p => p.name === name)?.label ?? null,
       meOwnerId: null, status: undefined, schemaFailed: false,
       currentValues: () => Promise.resolve(current),
       move: async (to, changes) => {
@@ -66,13 +67,17 @@ export function DealStageMove({ dealId, write, detail, props, request, locked, o
     };
     setFlow({ target, ctx }); setLoading(false);
   }
+  // 今のステージは文字で出し、変えるときだけ選ぶ欄と説明を開く（選ぶと HubSpot が変わる操作なので、ただの選択欄に見せない）。
   return <div className="dc-stage">
-    <label>ステージ：<select aria-label="ステージを変更" value={stageId ?? ''} disabled={locked || loading || flow !== null} onChange={e => { void pick(e.target.value); }}>
+    <p className="dc-stage-now">ステージ：<strong>{label ?? '現在のステージ'}</strong>
+      {!choosing && <button type="button" className="jc-button" disabled={locked || loading || flow !== null} onClick={() => { setChoosing(true); setError(''); }}>ステージを変える…</button>}</p>
+    {choosing && <p className="dc-stage-note">HubSpot の案件のステージが変わります。次の画面で確かめてから保存します。</p>}
+    {choosing && <div className="dc-stage-pick"><label>移す先のステージ<select value={stageId ?? ''} disabled={locked || loading || flow !== null} onChange={e => { void pick(e.target.value); }}>
       {!stages.some(s => s.id === stageId) && <option value={stageId ?? ''}>{label ?? '現在のステージ'}</option>}
-      {stages.map(s => <option key={s.id} value={s.id}>{s.label}</option>)}
-    </select></label>
+      {stages.map(s => <option key={s.id} value={s.id}>{s.id === stageId ? `${s.label}（今のステージ）` : s.label}</option>)}
+    </select></label><button type="button" className="jc-button" disabled={loading} onClick={() => { setChoosing(false); setError(''); }}>やめる</button></div>}
     {loading && <p role="status">移動に必要な項目を確認しています…</p>}
     {error && <p role="alert" className="dc-status dc-red">{error}</p>}
-    {flow && <MoveModal ctx={flow.ctx} target={flow.target} extraChanges={request.changes} presets={Object.fromEntries(request.changes.map(c => [c.name, c.value ?? '']))} onClose={() => { setFlow(null); }} onDone={onDone} />}
+    {flow && <MoveModal ctx={flow.ctx} target={flow.target} extraChanges={request.changes} presets={Object.fromEntries(request.changes.map(c => [c.name, c.value ?? '']))} onClose={() => { setFlow(null); }} onDone={() => { setChoosing(false); onDone(); }} />}
   </div>;
 }

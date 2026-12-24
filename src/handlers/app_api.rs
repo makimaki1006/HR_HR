@@ -98,6 +98,8 @@ mod tests {
         let cfg = ts_rs::Config::new().with_out_dir(&out_dir);
         crate::handlers::job_copy_live::phone_hearing::PhoneHearing::export_all(&cfg)
             .expect("PhoneHearing");
+        crate::handlers::job_copy_live::salary_check::SalaryCheckResponse::export_all(&cfg)
+            .expect("SalaryCheckResponse");
         AppPingResponse::export_all(&cfg).expect("AppPingResponse の TS 型を書き出せない");
         crate::handlers::crm_metadata::CrmMetadataResponse::export_all(&cfg)
             .expect("CrmMetadataResponse の TS 型を書き出せない");
@@ -105,6 +107,10 @@ mod tests {
             .expect("CallQueueResponse の TS 型を書き出せない");
         crate::crm::call_queue::CallQueuePipelinesResponse::export_all(&cfg)
             .expect("CallQueuePipelinesResponse の TS 型を書き出せない");
+        crate::crm::call_queue::StageBreakdownResponse::export_all(&cfg)
+            .expect("StageBreakdownResponse の TS 型を書き出せない");
+        crate::crm::call_queue::ListSegmentsResponse::export_all(&cfg)
+            .expect("ListSegmentsResponse の TS 型を書き出せない");
         crate::crm::caller_metrics::TodayMetricsResponse::export_all(&cfg)
             .expect("TodayMetricsResponse の TS 型を書き出せない");
         crate::crm::caller_metrics::AllCallersResponse::export_all(&cfg)
@@ -117,6 +123,14 @@ mod tests {
             .expect("TalkCallDetailResponse の TS 型を書き出せない");
         crate::crm::talk_review::types::TalkApoResponse::export_all(&cfg)
             .expect("TalkApoResponse の TS 型を書き出せない");
+        crate::crm::talk_review::types::TalkTimeseriesResponse::export_all(&cfg)
+            .expect("TalkTimeseriesResponse の TS 型を書き出せない");
+        crate::crm::talk_review::list_coverage::ListCoverageDefs::export_all(&cfg)
+            .expect("ListCoverageDefs の TS 型を書き出せない");
+        crate::crm::talk_review::list_coverage::ListCoverageValues::export_all(&cfg)
+            .expect("ListCoverageValues の TS 型を書き出せない");
+        crate::crm::talk_review::list_coverage::ListCoverageResponse::export_all(&cfg)
+            .expect("ListCoverageResponse の TS 型を書き出せない");
         crate::crm::caller_metrics_month::MonthMetricsResponse::export_all(&cfg)
             .expect("MonthMetricsResponse の TS 型を書き出せない");
         crate::crm::caller_metrics_month::MonthAllResponse::export_all(&cfg)
@@ -133,6 +147,7 @@ mod tests {
         crate::crm::applicants::ApplicantDetail::export_all(&cfg).unwrap();
         crate::crm::applicants::ApplicantReminders::export_all(&cfg).unwrap();
         crate::crm::applicants::ApplicantPresence::export_all(&cfg).unwrap();
+        crate::crm::applicants::ApplicantCalls::export_all(&cfg).unwrap();
         // 架電の練習 (自分の型の Deserialize 側もまとめて書き出す)
         crate::call_practice::types::PracticeConfig::export_all(&cfg).unwrap();
         crate::call_practice::types::PracticeStartRequest::export_all(&cfg).unwrap();
@@ -186,6 +201,16 @@ mod tests {
         crate::job_gen::contract::export_ts(&cfg).expect("jobgen 契約型の TS 型を書き出せない");
         crate::handlers::guide::GuideResponse::export_all(&cfg)
             .expect("GuideResponse の TS 型を書き出せない");
+        // 競合調査の月ごとの記録 (HubSpot の求人の competitor_monthly の 1 件) と保存の応答
+        crate::handlers::job_copy_live::competitor_record::CompetitorMonth::export_all(&cfg)
+            .expect("CompetitorMonth の TS 型を書き出せない");
+        crate::handlers::job_copy_live::competitor_record::CompetitorRecordSaved::export_all(&cfg)
+            .expect("CompetitorRecordSaved の TS 型を書き出せない");
+        // 転載案 (案件管理の求人のページ)
+        crate::handlers::job_copy_live::transfer::TransferList::export_all(&cfg)
+            .expect("TransferList の TS 型を書き出せない");
+        crate::job_gen::transfer::SourceChange::export_all(&cfg)
+            .expect("TransferSourceChange の TS 型を書き出せない");
         // 競合調査 (/app/competitor): レポート本体 (CompetitorReport と依存型)・選択肢・エラー
         crate::handlers::competitor::CompetitorReportResponse::export_all(&cfg)
             .expect("CompetitorReportResponse の TS 型を書き出せない");

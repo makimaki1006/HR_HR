@@ -9,7 +9,7 @@ use ts_rs::TS;
 
 use super::aggregator::{popularity_signal, record_tags};
 use super::salary_parser::SalaryType;
-use super::upload::{CsvSource, SurveyRecord};
+use super::upload::SurveyRecord;
 
 /// 区分ごとの件数。割合は画面で popular / n から計算する。
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, TS)]
@@ -1206,11 +1206,11 @@ fn reach(items: &[Item]) -> ReachSection {
     }
 }
 
-/// 人気の分かれ方を集計する。Indeed (SP) 由来の求人が無ければ None。
+/// 人気の分かれ方を集計する。人気の印が分かる求人 (Indeed SP、またはページのデータで読めた PC) が無ければ None。
 pub fn compute(records: &[SurveyRecord]) -> Option<PopularitySplit> {
     let items: Vec<Item> = records
         .iter()
-        .filter(|r| matches!(r.source, CsvSource::IndeedSp))
+        .filter(|r| r.popularity_known())
         .map(|rec| {
             let (sup, pop) = popularity_signal(&rec.tags_raw);
             Item {
@@ -1356,6 +1356,7 @@ pub fn compute(records: &[SurveyRecord]) -> Option<PopularitySplit> {
 mod tests {
     use super::*;
     use crate::handlers::survey::salary_parser::parse_salary;
+    use crate::handlers::survey::upload::CsvSource;
     use crate::handlers::survey::upload::{
         parse_csv_bytes_with_hints, parse_posted_age, UserSourceHint,
     };

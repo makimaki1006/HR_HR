@@ -9,9 +9,10 @@ import { scopeFixture } from './consultantRisk.testFixtures';
 import { JobCopyScreen } from './JobCopyScreen';
 import { openOtherAnalysis } from './openOtherAnalysis.test-helper';
 import type { JobCopyRecord } from './data';
-import { listingRecord } from './hubspotListings';
+import { historyVersionLabel, listingRecord } from './hubspotListings';
 import type { HubSpotListing, HubSpotVersions } from './hubspotListings';
 import { CAUSAL_PATTERN, JARGON_PATTERN } from './format';
+import { pressMoreItem } from './moreMenu.testUtil';
 const api = vi.hoisted(() => vi.fn());
 vi.mock('../../api/client', async importOriginal => ({ ...await importOriginal<typeof import('../../api/client')>(), apiGet: api }));
 vi.mock('../../components/EChart', () => ({ EChart: () => <div>グラフ</div> }));
@@ -33,7 +34,15 @@ describe('HubSpot listing history', () => {
     expect(record.location).toBe('大分県大分市');
     expect(record.company).toBe('');
     expect(listingRecord({ ...history, company_name: '合成運輸株式会社' }).company).toBe('合成運輸株式会社');
-    expect(record.versions[1]?.label).toBe('2026/10/02 09:00 にHubSpotに記録された本文');
+    // 本文の版は日付だけの短い名前。いちばん新しい版に（最新）を付け、正確な日時は画面の ⓘ に出す。
+    expect(record.versions[0]?.label).toMatch(/^(2026\/)?10\/1 の本文$/);
+    expect(record.versions[1]?.label).toMatch(/^(2026\/)?10\/2 の本文（最新）$/);
+    // 同じ日に2つあるときだけ時刻を添え、今年でない日は年を付ける。
+    const sameDay = ['2026-11-12T17:22:00Z', '2026-11-13T03:05:00Z'];
+    expect(historyVersionLabel(sameDay[0], sameDay, false, '2026')).toBe('11/13 02:22 の本文');
+    expect(historyVersionLabel(sameDay[1], sameDay, true, '2026')).toBe('11/13 12:05 の本文（最新）');
+    expect(historyVersionLabel('2025-03-01T00:00:00Z', [], false, '2026')).toBe('2025/3/1 の本文');
+    expect(historyVersionLabel(null, [], true, '2026')).toBe('日時不明の本文（最新）');
     expect(record.versions.map(v => [v.observedAt, v.body])).toEqual([['2026-10-01T00:00:00Z', '合成の旧本文'], ['2026-10-02T00:00:00Z', '合成の新本文']]);
     expect(record.versions[0]?.images).toBeUndefined();
     expect(record.versions[1]?.images?.map(image => image.url)).toEqual(['https://example.invalid/1.png']);
@@ -64,7 +73,7 @@ describe('HubSpot listing history', () => {
     await screen.findByRole('button', { name: '合成配送求人の本文を見る' });
     expect(screen.getByText('51件')).toBeTruthy();
     fireEvent.click(screen.getByText('絞り込み・並び順'));
-    expect(screen.getByRole('button', { name: '合成配送求人の本文を見る' }).textContent).toContain('応募 未取得');
+    expect(screen.getByRole('button', { name: '合成配送求人の本文を見る' }).textContent).toContain('応募の記録 不明');
     fireEvent.change(screen.getByLabelText('都道府県'), { target: { value: '大分県' } });
     fireEvent.change(screen.getByLabelText('職種の分類'), { target: { value: 'ドライバー' } });
     fireEvent.change(screen.getByLabelText('媒体', { selector: 'select' }), { target: { value: 'airwork' } });
@@ -109,16 +118,16 @@ describe('HubSpot listing history', () => {
     window.history.replaceState(null, '', '/app/job-copy?demo=1'); mock();
     const { container } = render(<JobCopyScreen />);
     const originalCount = container.querySelectorAll('.jc-fixed-list .jc-job').length;
-    fireEvent.click(screen.getByRole('button', { name: 'HubSpot の求人' }));
+    pressMoreItem('HubSpot の求人に戻す');
     fireEvent.click(await screen.findByRole('button', { name: '求人を探す' }));
     fireEvent.click(await screen.findByRole('button', { name: '合成配送求人の本文を見る' }));
     await waitFor(() => { expect(container.querySelectorAll('.jc-fixed-list .jc-job')).toHaveLength(1); });
-    const main = within(openOtherAnalysis('本文・画像'));
+    const main = within(openOtherAnalysis('本文と画像'));
     expect(main.getByText('合成の新本文', { exact: true })).toBeTruthy();
-    fireEvent.click(main.getByRole('tab', { name: '変更差分' }));
+    openOtherAnalysis('変更の前後');
     expect(container.querySelector('[id$="-panel-diff"]')?.textContent).toContain('合成の旧本文');
     expect(container.querySelector('[id$="-panel-diff"]')?.textContent).toContain('合成の新本文');
-    fireEvent.click(screen.getByRole('button', { name: '固定一覧を表示' }));
+    pressMoreItem('固定一覧を表示');
     await waitFor(() => { expect(container.querySelectorAll('.jc-fixed-list .jc-job')).toHaveLength(originalCount); });
   });
   it('restores the fixed file records and their acquisition date after opening HubSpot history', async () => {
@@ -130,12 +139,12 @@ describe('HubSpot listing history', () => {
     api.mockImplementation((path: string) => Promise.resolve({ ok: true, data: path.includes('/consultant-scope?') ? scopeFixture : path.endsWith('/moc') ? fixed : path.endsWith('/listing-status') ? { listings: {} } : path.endsWith('/applications') ? { listing_id: row.id, application_count: null } : path.includes('/market') ? { titles: [], prefectures: [], series: null } : path.includes('/versions') ? history : page }));
     const { container } = render(<JobCopyScreen />);
     await waitFor(() => { expect(container.querySelector('.jc-fixed-list .jc-job')?.textContent).toContain('合成の固定求人'); });
-    fireEvent.click(screen.getByRole('button', { name: 'HubSpot の求人' }));
+    pressMoreItem('HubSpot の求人に戻す');
     fireEvent.click(await screen.findByRole('button', { name: '求人を探す' }));
     fireEvent.click(await screen.findByRole('button', { name: '合成配送求人の本文を見る' }));
     await waitFor(() => { expect(container.querySelector('.jc-fixed-list .jc-job')?.textContent).toContain('合成配送求人'); });
     expect(container.querySelectorAll('.jc-fixed-list .jc-job')).toHaveLength(1);
-    fireEvent.click(screen.getByRole('button', { name: '固定一覧を表示' }));
+    pressMoreItem('固定一覧を表示');
     expect(container.querySelector('.jc-fixed-list .jc-job')?.textContent).toContain('合成の固定求人');
     expect(screen.getByRole('region', { name: '取り込んだ内容の内訳' }).textContent).toContain('2応募');
     expect(screen.getByText('実データ（取得済み）')).toBeTruthy();
@@ -179,15 +188,15 @@ describe('opening a listing quickly', () => {
     const company = new Promise(resolve => { resolveCompany = resolve; });
     api.mockImplementation((path: string) => reply(path, company));
     const { container } = render(<JobCopyScreen />);
-    fireEvent.click(screen.getByRole('button', { name: 'HubSpot の求人' }));
+    pressMoreItem('HubSpot の求人に戻す');
     fireEvent.click(await screen.findByRole('button', { name: '求人を探す' }));
     fireEvent.click(await screen.findByRole('button', { name: '合成配送求人の本文を見る' }));
     await waitFor(() => { expect(container.querySelector('.jc-band h1')?.textContent).toBe('合成配送求人'); });
     // The body is on screen and the name has been asked for, but has not arrived.
     expect(api.mock.calls.some(call => String(call[0]) === '/api/job-copy/listings/10/company')).toBe(true);
-    expect(container.querySelector('.jc-detail-heading p')?.textContent).not.toContain('合成運輸株式会社');
+    expect(container.querySelector('.jc-band-status')?.textContent).not.toContain('合成運輸株式会社');
     await act(async () => { resolveCompany({ ok: true, data: { listing_id: '10', company_name: '合成運輸株式会社' } }); await company; });
-    await waitFor(() => { expect(container.querySelector('.jc-detail-heading p')?.textContent).toContain('合成運輸株式会社'); });
+    await waitFor(() => { expect(container.querySelector('.jc-band-status')?.textContent).toContain('合成運輸株式会社'); });
   });
   it('shows a reopened listing from the kept result without asking the server again, and warms only its neighbours', async () => {
     api.mockImplementation((path: string) => reply(path));
@@ -229,4 +238,32 @@ it('rechecks a ready list during refresh and removes the notice when the new lis
     expect(screen.getByRole('button', { name: '合成の更新後の求人の本文を見る' })).toBeTruthy();
     expect(screen.queryByText(/最新の一覧を読み込み中です/)).toBeNull();
   } finally { vi.useRealTimers(); }
+});
+
+it('リクロジの媒体・応募数・出来事を保持し、AirWorkの実績や状態を混ぜない', () => {
+  const record = listingRecord({ ...history, listing: { ...row, media: 'reclogi', media_job_id: '424242', application_count: 3 }, status_history: { kyuujin_status: [{ timestamp: '2026-10-01T00:00:00Z', value: '公開前' }], baitai_genjoukyou_airwork: [{ timestamp: '2026-10-02T00:00:00Z', value: '01' }] }, airwork_weekly_perf: { source: 'airwork', job_id: '424242', rows: [] } });
+  expect(record.media).toBe('リクロジ');
+  expect(record.mediaJobId).toBe('424242');
+  expect(record.listingApplicationCount).toBe(3);
+  expect(record.versions.map(version => version.body)).toEqual(['合成の旧本文', '合成の新本文']);
+  expect(record.statusHistory).toEqual([{ at: '2026-10-01T00:00:00Z', value: '公開前' }]);
+  expect(record.hrhPerformance).toBeUndefined();
+});
+
+it('リクロジの求人を媒体名と応募3件で一覧に出し、媒体で絞って同じ本文を開く', async () => {
+  const reclogi = { ...row, media: 'reclogi' as const, media_job_id: '424242', application_count: 3 };
+  api.mockImplementation((path: string) => Promise.resolve({ ok: true, data: path.includes('/versions') ? { ...history, listing: reclogi } : { ...page, total: 1, listings: [reclogi], next_offset: null } }));
+  const onOpen = vi.fn<(job: JobCopyRecord) => void>();
+  render(<HubSpotListingsPanel onOpen={onOpen} />);
+  const listing = await screen.findByRole('button', { name: '合成配送求人の本文を見る' });
+  expect(listing.textContent).toContain('大分県大分市 · リクロジ · ドライバー');
+  expect(listing.textContent).toContain('応募の記録 3件');
+  fireEvent.click(screen.getByText('絞り込み・並び順'));
+  fireEvent.change(screen.getByLabelText('媒体', { selector: 'select' }), { target: { value: 'reclogi' } });
+  await waitFor(() => { expect(api.mock.calls.some(([path]) => String(path).includes('media=reclogi'))).toBe(true); });
+  fireEvent.click(screen.getByRole('button', { name: '合成配送求人の本文を見る' }));
+  await waitFor(() => { expect(onOpen).toHaveBeenCalledOnce(); });
+  expect(onOpen.mock.calls[0]?.[0].media).toBe('リクロジ');
+  expect(onOpen.mock.calls[0]?.[0].listingApplicationCount).toBe(3);
+  expect(onOpen.mock.calls[0]?.[0].versions[1]?.body).toBe('合成の新本文');
 });

@@ -17,6 +17,7 @@ import { JobCopyScreen } from './JobCopyScreen';
 import { openOtherAnalysis } from './openOtherAnalysis.test-helper';
 import { JARGON_PATTERN } from './format';
 import { bodyMark, versionChanges } from './timelineModel';
+import { toggleDataImport } from './moreMenu.testUtil';
 
 const api = vi.hoisted(() => vi.fn());
 vi.mock('../../api/client', () => ({ apiGet: api }));
@@ -81,17 +82,17 @@ describe('explanations that can be read without hovering', () => {
     delete job.overallApplications;
     render(<JobTimeline job={job} marketMode="demo" now={new Date('2026-10-05T03:00:00Z')} />);
     const table = screen.getByRole('region', { name: '期間比較表の数値' });
-    expect(table.textContent).toContain('未取得');
-    expect(screen.getByText('「未取得」は応募日ごとの件数を取得していないという意味です。0件という意味ではありません。')).toBeTruthy();
+    expect(table.textContent).toContain('不明');
+    expect(screen.getByText('「不明」は応募日ごとの件数を読めていないという意味です（0件ではありません）。')).toBeTruthy();
   });
 
   it('explains short windows on the cross-job overview below the table', () => {
-    const job: JobCopyRecord = { id: 'synthetic', title: '合成ドライバー', company: '合成取引先', media: 'HRハッカー', mediaJobId: 'S-1', location: '大分県大分市',
+    const job: JobCopyRecord = { id: 'synthetic', title: '合成ドライバー', company: '合成顧客', media: 'HRハッカー', mediaJobId: 'S-1', location: '大分県大分市',
       versions: [version('a', '2026-08-01T00:00:00Z', '給与：月給230,000円'), version('b', '2026-08-20T00:00:00Z', '給与：月給250,000円', sameImage), version('b2', '2026-08-22T00:00:00Z', '給与：月給250,000円', sameImage)],
       dataSource: 'hubspot', overallApplications: { total: 6, missingDate: 0, fetchedAt: '2026-08-22T00:00:00Z', distributions: {}, byDate: { '2026-08-10': 2, '2026-08-20': 2, '2026-08-21': 2 } } };
     render(<JobOverview records={[job]} onChoose={() => undefined} />);
     const table = screen.getByRole('region', { name: '求人の横断比較の表' });
-    expect(within(table).getAllByRole('row')[1]?.textContent).toContain('期間が短いため比べません2件 / 1日');
+    expect(within(table).getAllByRole('row')[1]?.textContent).toContain('期間が短いため比べません4件 / 3日');
     expect(table.querySelectorAll('td[title]')).toHaveLength(0);
     expect(document.querySelector('.jo-short-note')?.textContent).toContain('ある日数分だけで1日あたりを数えています');
   });
@@ -101,7 +102,9 @@ describe('explanations that can be read without hovering', () => {
     render(<JobCopyScreen />);
     const summaries = [...document.querySelectorAll('.jc-infotip > summary')].map(node => node.textContent);
     expect(summaries).toContain('試作画面 ⓘ');
-    expect(summaries).toContain('本文を確認した日時: 2026/09/25 12:30 ⓘ');
+    // 本文の版の名前は上の帯に出し、押すと確認した日時の説明が開く。
+    expect(summaries).toContain('初回文面への復帰 ⓘ');
+    expect(document.querySelector('.jc-band-version .jc-infotip-body')?.textContent).toContain('本文を確認した日時：2026/09/25 12:30');
     expect(document.querySelector('.jc-mode')?.getAttribute('title')).toBeNull();
     expect(document.querySelector('.jc-record-meta [title]')).toBeNull();
   });
@@ -117,7 +120,7 @@ describe('plain names for version kinds and counts', () => {
     window.history.replaceState(null, '', '/app/job-copy?demo=1');
     api.mockResolvedValue({ ok: true, data: { titles: [], prefectures: [] } });
     render(<JobCopyScreen />);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'データ取込' })); await Promise.resolve(); });
+    toggleDataImport(); await act(async () => { await Promise.resolve(); });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '外部文面を照合する' })); await Promise.resolve(); });
     fireEvent.change(screen.getByLabelText('受け取った文面'), { target: { value: '仕事内容：配送\n給与：月給30万円' } });
     fireEvent.click(screen.getByRole('button', { name: '現在の本文と比較' }));
@@ -132,7 +135,7 @@ describe('plain names for version kinds and counts', () => {
   it('labels the per-version counts in plain words', () => {
     window.history.replaceState(null, '', '/app/job-copy?demo=1');
     render(<JobCopyScreen />);
-    openOtherAnalysis('本文・画像');
+    openOtherAnalysis('本文と画像');
     const counts = document.querySelector('.jc-counts')?.textContent ?? '';
     expect(counts).toMatch(/^応募日で結びついた応募\d+件気づいた日の本文で数えた応募\d+件どの本文への応募か不明（求人全体）\d+件どんな応募か ⓘ/);
   });

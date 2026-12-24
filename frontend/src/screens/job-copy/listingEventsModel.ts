@@ -12,6 +12,8 @@
  */
 import type { JobCopyRecord } from './data';
 import { publicationLabel } from './hubspotListings';
+import { salaryText } from './competitorHistoryModel';
+import { billingInWindow } from './detailBandModel';
 import { addDays, changeKinds, countApplications, daysBetween, formatMonthJa, jstDate, marketChange, publishedVersions, versionChanges } from './timelineModel';
 import type { BillingEntry } from './timelineModel';
 import type { MarketRow } from './marketChartModel';
@@ -23,11 +25,11 @@ export const BILLING_EVENT_MIN_PCT = 20;
 /** 市場の求人数がこの割合以上動いていたら「要注意」。 */
 export const MARKET_CAUTION_PCT = 5;
 
-export type EventKind = 'start' | 'content' | 'image' | 'billing' | 'end' | 'revive' | 'application';
+export type EventKind = 'start' | 'content' | 'image' | 'billing' | 'end' | 'revive' | 'application' | 'competitor';
 
 export interface ListingEvent {
   id: string;
-  /** 古い順の番号（1 から）。グラフの番号と一覧の番号が同じ。 */
+  /** 古い順の番号（1 から）。応募には振らず 0（応募以外だけで続けて数える）。ライフラインの番号と一覧の番号が同じ。 */
   n: number;
   date: string;
   kind: EventKind;
@@ -42,6 +44,12 @@ export interface ListingEvent {
   billingTo: number | null;
   /** 応募の出来事のとき、応募理由と結ぶ印。 */
   applicationKey?: string | null | undefined;
+  /** 同じ方の2回目以降の応募（件数には入れない）。 */
+  repeat?: boolean | undefined;
+  /** 同じ方の記録を寄せた1件目の応募日。 */
+  repeatOf?: string | null | undefined;
+  /** 競合調査の出来事のとき、その記録の月（YYYY-MM）。 */
+  competitorMonth?: string | undefined;
 }
 
 export interface EventCounts {
@@ -76,7 +84,7 @@ export function billingBands(entries: readonly BillingEntry[]): { start: string;
   return bands;
 }
 
-interface RawEvent { date: string; kind: EventKind; title: string; summary: string; versionId: string | null; previousVersionId: string | null; billingFrom: number | null; billingTo: number | null; applicationKey?: string | null | undefined }
+interface RawEvent { date: string; kind: EventKind; title: string; summary: string; versionId: string | null; previousVersionId: string | null; billingFrom: number | null; billingTo: number | null; applicationKey?: string | null | undefined; repeat?: boolean | undefined; repeatOf?: string | null | undefined; competitorMonth?: string | undefined }
 
 function billingEvents(entries: readonly BillingEntry[]): RawEvent[] {
   const events: RawEvent[] = [];
@@ -116,7 +124,7 @@ export function earliestStart(job: Pick<JobCopyRecord, 'listingStartedOn'>, bill
   return candidates.sort((a, b) => a.date.localeCompare(b.date))[0] ?? null;
 }
 
-const KIND_ORDER: Record<EventKind, number> = { start: 0, application: 1, content: 2, image: 2, revive: 2, billing: 3, end: 4 };
+const KIND_ORDER: Record<EventKind, number> = { start: 0, application: 1, content: 2, image: 2, revive: 2, billing: 3, competitor: 3, end: 4 };
 
 const RAW_BASE = { versionId: null, previousVersionId: null, billingFrom: null, billingTo: null } as const;
 
@@ -138,15 +146,35 @@ export function statusTimeline(job: Pick<JobCopyRecord, 'statusHistory'>): { sta
 }
 
 /** 応募1件ずつの出来事。日付が分かる応募だけ。 */
-export function applicationEvents(job: Pick<JobCopyRecord, 'applicationRows'>): RawEvent[] {
-  return (job.applicationRows ?? []).flatMap(row => row.date ? [{ ...RAW_BASE, date: row.date, kind: 'application' as const, title: '応募', summary: applicantText(row), applicationKey: row.key }] : []);
+/** 「応募（N件）を出す」の N。同じ方の2回目以降の応募は数えない。 */
+export function countedApplications(events: readonly Pick<ListingEvent, 'kind' | 'repeat'>[]): number {
+  return events.filter(event => event.kind === 'application' && !event.repeat).length;
+}
+export const REPEAT_APPLICATION_NOTE = '同じ方の2回目以降の応募（数に入れません）';
+export function applicationEvents(job: Pick<JobCopyRecord, 'applicationRows' | 'repeatApplicationRows'>): RawEvent[] {
+  const counted = (job.applicationRows ?? []).flatMap(row => row.date ? [{ ...RAW_BASE, date: row.date, kind: 'application' as const, title: '応募', summary: applicantText(row), applicationKey: row.key }] : []);
+  const repeats = (job.repeatApplicationRows ?? []).flatMap(row => row.date ? [{ ...RAW_BASE, date: row.date, kind: 'application' as const, title: '応募', summary: REPEAT_APPLICATION_NOTE, applicationKey: row.key, repeat: true, repeatOf: row.firstDate }] : []);
+  return [...counted, ...repeats];
 }
 export function applicantText(row: { gender: string | null; age: string | null; prefecture: string | null; municipality: string | null }): string {
   const parts = [row.gender, row.age, [row.prefecture, row.municipality].filter(Boolean).join('')].filter(Boolean);
   return parts.length ? parts.join(' ・ ') : '応募者の属性は記録されていません';
 }
 
+/** 競合調査を記録した日の出来事。求人票は変えていないので、前後4週の比較は付けない。 */
+export function competitorEvents(job: Pick<JobCopyRecord, 'competitorMonthly'>): RawEvent[] {
+  return (job.competitorMonthly ?? []).flatMap(entry => {
+    const date = entry.run_at.slice(0, 10);
+    if (!DATE.test(date)) return [];
+    const median = entry.salary.all.min_median;
+    return [{ ...RAW_BASE, date, kind: 'competitor' as const, title: '競合調査', summary: `競合 ${String(entry.count.total)}件${median === null ? '' : `・給与の中央値（下限） ${salaryText(median, entry.salary.unit)}`}`, competitorMonth: entry.month }];
+  });
+}
+
 /** 出来事を古い順に番号を付けて返す。billing は実際の課金（仮の金額は渡さない）。 */
+/** AirWork の求人票の本文（全文）を初めて記録した出来事の名前。 */
+export const FULL_BODY_START_TITLE = '求人票の本文を記録しはじめた';
+
 export function buildListingEvents(job: JobCopyRecord, billing: readonly BillingEntry[]): ListingEvent[] {
   const raw: RawEvent[] = [];
   const changes = versionChanges(job);
@@ -166,6 +194,7 @@ export function buildListingEvents(job: JobCopyRecord, billing: readonly Billing
       continue;
     }
     const kinds = changeKinds(change);
+    if (change.fullBodyStart) raw.push({ date: change.date, kind: 'content', title: FULL_BODY_START_TITLE, summary: 'この日から、仕事内容だけでなく求人票の全文（給与・勤務時間などを含む）を記録しています。前の本文との違いは記録の範囲の違いです。', versionId: change.versionId, previousVersionId: previous?.versionId ?? null, billingFrom: null, billingTo: null });
     if (!kinds.length) continue;
     const salaryText = change.salaryChanged && previous?.salary && change.salary ? `（${previous.salary.raw} → ${change.salary.raw}）` : '';
     const imageOnly = kinds.length === 1 && kinds[0] === '画像';
@@ -177,7 +206,7 @@ export function buildListingEvents(job: JobCopyRecord, billing: readonly Billing
     raw.push({ date: change.date, kind: imageOnly ? 'image' : 'content', title, summary: `${parts.join('。')}。`, versionId: change.versionId, previousVersionId: previous?.versionId ?? null, billingFrom: null, billingTo: null });
   }
   raw.push(...billingEvents(billing));
-  raw.push(...status.events, ...applicationEvents(job));
+  raw.push(...status.events, ...applicationEvents(job), ...competitorEvents(job));
   const publication = job.mediaPublication;
   if (!status.events.some(event => event.kind === 'end') && publication && publication !== 'unavailable' && publication.status === 'private' && publication.privateRecordedOn && DATE.test(publication.privateRecordedOn)) {
     raw.push({ date: publication.privateRecordedOn, kind: 'end', title: '掲載を終了', summary: '媒体で非公開になったことを記録した日です。実際に止まったのはこの日かそれ以前です。', versionId: versions.at(-1)?.id ?? null, previousVersionId: null, billingFrom: null, billingTo: null });
@@ -186,16 +215,19 @@ export function buildListingEvents(job: JobCopyRecord, billing: readonly Billing
   // 掲載開始より前の課金は、そのままでは矛盾して見えるので、前の記録であることを書く。
   const startDate = raw.find(event => event.kind === 'start')?.date ?? null;
   const marked = raw.map(event => event.kind === 'billing' && startDate !== null && event.date < startDate ? { ...event, summary: `掲載を開始した日より前の課金の記録です。求人票は変えていません。` } : event);
-  return marked.map((event, index) => ({ ...event, id: `ev-${String(index + 1)}`, n: index + 1 }));
+  // 番号は応募以外の出来事だけに 1, 2, 3… と振る（応募は数が多く、番号が飛んで見えるため）。応募は 0（画面では「応」）。
+  let counter = 0;
+  return marked.map((event, index) => ({ ...event, id: `ev-${String(index + 1)}`, n: event.kind === 'application' ? 0 : ++counter }));
 }
 
-/** 出来事の日の前後4週の応募。asOf は応募を取得した日（null なら数えない）。listingStart は掲載を始めた日。 */
+/** 出来事の日の前後4週の応募。asOf は応募を取得した日（null なら数えない）。listingStart は掲載を始めた日（前の窓はこの日より前に広げない）。 */
 export function eventCounts(job: JobCopyRecord, event: Pick<ListingEvent, 'date' | 'kind'>, asOf: string | null, listingStart: string | null): EventCounts {
   const byDate = job.overallApplications?.byDate;
   const none = { before: null, after: null, beforeDays: 0, afterDays: 0 };
   if (!byDate || !asOf) return none;
-  const beforeStart = addDays(event.date, -WINDOW_DAYS);
   const beforeDays = event.kind === 'start' || !listingStart ? 0 : Math.max(0, Math.min(WINDOW_DAYS, daysBetween(listingStart, event.date)));
+  // 前の窓は掲載を始めた日から（28日に満たないときは、見出しの「掲載後N日分」と同じ日数だけ数える）。
+  const beforeStart = addDays(event.date, -beforeDays);
   const afterEnd = addDays(asOf, 1);
   const afterDays = Math.max(0, Math.min(WINDOW_DAYS, daysBetween(event.date, afterEnd)));
   return {
@@ -203,6 +235,76 @@ export function eventCounts(job: JobCopyRecord, event: Pick<ListingEvent, 'date'
     after: afterDays === 0 ? null : countApplications(byDate, event.date, addDays(event.date, afterDays)),
     beforeDays, afterDays,
   };
+}
+
+/**
+ * 掲載の期間。開始 = 出来事の「掲載を開始」の日。終了 = 最後の掲載の状態の変化が「掲載を終了」ならその日（復活していれば null）。
+ * 週ごとの表（ライフライン）と同じ決め方。
+ */
+export function listingPeriodOf(events: readonly Pick<ListingEvent, 'date' | 'kind'>[]): { start: string | null; end: string | null } {
+  const start = events.find(event => event.kind === 'start')?.date ?? null;
+  const lastState = [...events].reverse().find(event => event.kind === 'end' || event.kind === 'revive');
+  return { start, end: lastState?.kind === 'end' ? lastState.date : null };
+}
+
+export interface EventCostSide {
+  /** 窓の課金（日割りで足した額）。出せないとき null（理由は reason）。 */
+  billing: number | null;
+  /** 課金 ÷ 応募。出せないとき null（理由は reason）。 */
+  perApplication: number | null;
+  /**
+   * 出せない理由。'no_billing' = 窓に課金のデータが無い・金額が分からない、
+   * 'billing_ends' = 課金のデータが窓の途中で終わっている（足すと安く出るので出さない）、
+   * 'no_applications' = 応募が0件で1件あたりを出せない。
+   */
+  reason: 'no_billing' | 'billing_ends' | 'no_applications' | null;
+}
+export interface EventCosts {
+  before: EventCostSide | null;
+  after: EventCostSide | null;
+  /** 課金のデータの最後の日（全期間で）。課金のデータが無いとき null。 */
+  billingThrough: string | null;
+}
+
+/**
+ * 出来事の前後の課金と、応募1件あたりの費用。窓は eventCounts と同じ（前 = 掲載を始めた日か28日前の遅いほうから出来事の前の日まで、
+ * 後 = 出来事の日から afterDays 日）。課金は上の帯と同じ billingInWindow（日割り）、1件あたりは最後に1回だけ丸める。
+ * 窓の終わりが課金のデータの最後の日より後なら、課金も1件あたりも出さない（途中までの額で割ると安く出るため）。
+ * 前の件数が無い（掲載開始など）ときは before が null、後の件数が無いときは after が null。
+ */
+export function eventCosts(event: Pick<ListingEvent, 'date'>, counts: EventCounts, billing: readonly BillingEntry[]): EventCosts {
+  const billingThrough = billing.filter(entry => DATE.test(entry.start) && DATE.test(entry.end) && entry.start <= entry.end).map(entry => entry.end).sort().at(-1) ?? null;
+  const side = (start: string, end: string, applications: number): EventCostSide => {
+    if (billingThrough === null) return { billing: null, perApplication: null, reason: 'no_billing' };
+    if (end > billingThrough) return { billing: null, perApplication: null, reason: 'billing_ends' };
+    const amount = billingInWindow(billing, start, end);
+    if (amount === null) return { billing: null, perApplication: null, reason: 'no_billing' };
+    if (applications === 0) return { billing: amount, perApplication: null, reason: 'no_applications' };
+    return { billing: amount, perApplication: Math.round(amount / applications), reason: null };
+  };
+  return {
+    before: counts.before === null ? null : side(addDays(event.date, -counts.beforeDays), addDays(event.date, -1), counts.before),
+    after: counts.after === null ? null : side(event.date, addDays(event.date, counts.afterDays - 1), counts.after),
+    billingThrough,
+  };
+}
+
+/**
+ * 前後の表の下に出す注記（1つずつ別の行に出す）。asOf は応募を取得した日。
+ * 判定の言葉は使わない。「—」になっている理由だけを書く。
+ */
+export function eventCostNotes(event: Pick<ListingEvent, 'date' | 'kind'>, counts: EventCounts, costs: EventCosts, asOf: string | null): string[] {
+  const notes: string[] = [];
+  if (counts.before === null) notes.push(event.kind === 'start' ? '掲載を始めた出来事なので、前の4週はありません。' : '掲載を始めた日が分からないため、前の4週は数えていません。');
+  if (counts.after === null) notes.push(asOf ? `応募を取得した日（${md(asOf)}）より後の出来事なので、後の4週はまだありません。` : '応募を取得した日が分からないため、後の4週は数えていません。');
+  const sides = [{ label: '前の4週', side: costs.before }, { label: '後の4週', side: costs.after }];
+  const ends = sides.filter(({ side }) => side?.reason === 'billing_ends').map(({ label }) => label);
+  if (ends.length && costs.billingThrough) notes.push(`課金のデータは${md(costs.billingThrough)}までのため、${ends.join('と')}の課金と1件あたりは出せません。`);
+  const none = sides.filter(({ side }) => side?.reason === 'no_billing').map(({ label }) => label);
+  if (none.length) notes.push(`${none.join('と')}は、課金のデータが無いか金額が分からないため、課金と1件あたりは出せません。`);
+  const zero = sides.filter(({ side }) => side?.reason === 'no_applications').map(({ label }) => label);
+  if (zero.length) notes.push(`${zero.join('と')}は応募が0件のため、1件あたりは出せません。`);
+  return notes;
 }
 
 export type CheckMark = 'small' | 'caution' | 'unknown';
@@ -244,7 +346,7 @@ export function eventChecks(event: ListingEvent, events: readonly ListingEvent[]
     }
   }
   if (market.state === 'unset') checks.push({ key: 'market', label: '市場', mark: 'unknown', markLabel: '未指定', text: '職種が未指定のため比べていません。' });
-  else if (market.state === 'none') checks.push({ key: 'market', label: '市場', mark: 'unknown', markLabel: '未指定', text: '市場と比べないと指定されています。' });
+  else if (market.state === 'none') checks.push({ key: 'market', label: '市場', mark: 'unknown', markLabel: '未指定', text: '職種を「指定しない」にしているため、市場とは比べません。' });
   else if (!market.rows) checks.push({ key: 'market', label: '市場', mark: 'unknown', markLabel: '未確認', text: '市場の数字を取得できていないため、比べていません。' });
   else {
     const last = asOf && addDays(event.date, WINDOW_DAYS) > asOf ? asOf : addDays(event.date, WINDOW_DAYS);
@@ -258,7 +360,7 @@ export function eventChecks(event: ListingEvent, events: readonly ListingEvent[]
       checks.push({ key: 'market', label: '市場', mark: 'unknown', markLabel: '未確認', text: marketUnknownText(result) });
     }
   }
-  const others = events.filter(other => other.kind !== 'billing' && other.kind !== 'application' && near(other));
+  const others = events.filter(other => other.kind !== 'billing' && other.kind !== 'application' && other.kind !== 'competitor' && near(other));
   if (others.length) {
     const shown = others.slice(0, 2).map(other => `「${plainTitle(other)}」が${distanceText(event, other)}に`);
     checks.push({ key: 'other', label: 'ほかの変更', mark: 'caution', markLabel: '要注意', text: `${shown.join('、')}あります${others.length > 2 ? `（ほか${String(others.length - 2)}件）` : ''}。` });

@@ -4,8 +4,11 @@ pub mod audit;
 pub mod auth;
 pub mod call_practice;
 pub mod config;
+pub mod consulting_snapshot;
+pub mod consulting_sync;
 pub mod crm;
 pub mod db;
+pub mod deal_note;
 pub mod gemini;
 pub mod geo;
 pub mod handlers;
@@ -14,12 +17,20 @@ pub mod hubspot;
 pub mod indeed;
 pub mod job_copy_date;
 pub mod job_gen;
+pub mod listing_airwork_check;
+pub mod listing_bruru;
+pub mod listing_jobgear;
+pub mod listing_salary_check;
+pub mod listing_text_check;
 pub mod media_engine;
 pub mod mem_watch;
 pub mod minimum_wage;
 pub mod models;
 pub mod portal;
+pub mod rikurozi_ops;
+pub mod sales_kpi_sync;
 pub mod scout;
+pub mod startup_queue;
 pub mod text_util;
 
 use axum::{
@@ -36,9 +47,8 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use tower_sessions::{Expiry, MemoryStore, Session, SessionManagerLayer};
 
 use auth::{
-    require_auth, validate_email_domain, verify_password_with_externals, SESSION_INDUSTRY_RAWS_KEY,
-    SESSION_JOB_TYPES_KEY, SESSION_JOB_TYPE_KEY, SESSION_MUNICIPALITY_KEY, SESSION_PREFECTURE_KEY,
-    SESSION_USER_KEY,
+    require_auth, SESSION_INDUSTRY_RAWS_KEY, SESSION_JOB_TYPES_KEY, SESSION_JOB_TYPE_KEY,
+    SESSION_MUNICIPALITY_KEY, SESSION_PREFECTURE_KEY, SESSION_USER_KEY,
 };
 
 /// 監査: Cookie セッションに保持する account_id / login_session_id のキー
@@ -840,6 +850,15 @@ pub fn build_app(state: Arc<AppState>) -> Router {
                 .layer(DefaultBodyLimit::max(JOBGEN_NORMALIZE_BODY_LIMIT_BYTES)),
         )
         .route(
+            "/api/jobgen/auto/runs",
+            get(job_gen::auto::api_list).post(job_gen::auto::api_start),
+        )
+        .route("/api/jobgen/auto/runs/{id}", get(job_gen::auto::api_get))
+        .route(
+            "/api/jobgen/mtg_digest",
+            post(job_gen::handlers::jobgen_mtg_digest),
+        )
+        .route(
             "/api/jobgen/extract",
             post(job_gen::handlers::jobgen_extract),
         )
@@ -954,6 +973,9 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         // Only the two opaque email measurement GETs are public. The summary handler
         // applies CRM OIDC/RBAC itself, like the other JSON CRM endpoints.
         .merge(crm::email::tracking::router_for_state(&state))
+        // HubSpot の webhook (取引の担当コンサル → 求人・アポ、ADR-039)。HubSpot から呼ばれるのでログイン・CSRF の外。
+        // 署名 v3 で確かめる。HUBSPOT_WEBHOOK_CLIENT_SECRET / _PUBLIC_URL が無ければ 404
+        .merge(hubspot::consultant_webhook::router_from_env(state.hubspot.clone()))
         // Job-copy private reads return JSON401; OIDC/allowlist authorization stays in Rust.
         .merge(handlers::job_copy_live::router_for_state(&state))
         .merge(api_v1)
@@ -1361,116 +1383,94 @@ async fn login_submit(
     let Form(form) = match axum::extract::Form::<LoginForm>::from_request(req, &()).await {
         Ok(f) => f,
         Err(_) => {
-            return render_login(&state, Some("無効なリクエストです".to_string())).into_response();
+            return render_login_pw(&state, Some("無効なリクエストです".to_string()))
+                .into_response();
         }
     };
 
     if !state.rate_limiter.is_allowed(&client_ip) {
-        return render_login(
+        return render_login_pw(
             &state,
             Some("ログイン試行回数超過。しばらく待ってください。".to_string()),
         )
         .into_response();
     }
 
-    // ドメインチェック: 社内ドメイン + 外部追加ドメインの両方を許可
-    let all_domains: Vec<String> = state
+    // パスワードのログインは、保守用のアドレス (AUTH_PASSWORD_LOGIN_EMAILS) と
+    // 専用のハッシュ (AUTH_MAINTENANCE_PASSWORD_HASH) の組だけ。
+    // 例外でないアドレスも同じ照合を空打ちして、文言と応答時間で見分けられないようにする。
+    let email_norm = form.email.trim().to_lowercase();
+    let listed = state
         .config
-        .allowed_domains
+        .password_login_emails
         .iter()
-        .chain(state.config.allowed_domains_extra.iter())
-        .cloned()
-        .collect();
-    if !validate_email_domain(&form.email, &all_domains) {
+        .any(|e| *e == email_norm);
+    let password_ok = verify_maintenance_password(&form.password, &state.config.auth_password_hash);
+    if !(listed && password_ok) {
+        tracing::warn!(
+            "LOGIN_FAILED: email={}, ip={}, reason={}",
+            email_norm,
+            client_ip,
+            if listed {
+                "wrong_password"
+            } else {
+                "password_login_not_allowed"
+            },
+        );
         state.rate_limiter.record_failure(&client_ip);
         record_failed_login(
             &state,
-            &form.email,
+            &email_norm,
             &client_ip,
             &req_ua,
             auth::LOGIN_METHOD_PASSWORD,
-            "domain_not_allowed",
+            if listed {
+                "wrong_password"
+            } else {
+                "password_login_not_allowed"
+            },
         )
         .await;
-        return render_login(
+        return render_login_pw(
             &state,
-            Some("許可されていないメールドメインです".to_string()),
+            Some(
+                "メールアドレスかパスワードが違います。社員の方は Google でログインしてください。"
+                    .to_string(),
+            ),
         )
         .into_response();
     }
-
-    // パスワードチェック: 社内（無期限） + 外部（有効期限付き）
-    tracing::info!(
-        "Login attempt: domain={}, external_count={}",
-        form.email.split('@').nth(1).unwrap_or("?"),
-        state.config.external_passwords.len(),
-    );
-    let (pw_ok, expired_msg) = verify_password_with_externals(
-        &form.password,
-        &state.config.auth_password,
-        &state.config.auth_password_hash,
-        &state.config.external_passwords,
-    );
-    if !pw_ok {
-        tracing::warn!(
-            "LOGIN_FAILED: email={}, ip={}, reason={}",
-            form.email,
-            client_ip,
-            expired_msg.as_deref().unwrap_or("wrong_password"),
-        );
-        state.rate_limiter.record_failure(&client_ip);
-        let reason = if expired_msg.is_some() {
-            "password_expired"
-        } else {
-            "wrong_password"
-        };
-        record_failed_login(
-            &state,
-            &form.email,
-            &client_ip,
-            &req_ua,
-            auth::LOGIN_METHOD_PASSWORD,
-            reason,
-        )
-        .await;
-        let msg = expired_msg.unwrap_or_else(|| "パスワードが正しくありません".to_string());
-        return render_login(&state, Some(msg)).into_response();
-    }
-
-    // どちらのパスワードで通ったか (verify_password_with_externals も社内パスワードを先に照合する)
-    let login_method = if auth::verify_password(
-        &form.password,
-        &state.config.auth_password,
-        &state.config.auth_password_hash,
-    ) {
-        auth::LOGIN_METHOD_PASSWORD_INTERNAL
-    } else {
-        auth::LOGIN_METHOD_PASSWORD_EXTERNAL
-    };
+    let login_method = auth::LOGIN_METHOD_PASSWORD_INTERNAL;
 
     // 無効化されたアカウント (accounts.disabled_at に値あり) はパスワードが合っていても拒否
-    if account_is_disabled(&state, &form.email).await {
+    if account_is_disabled_fresh(&state, &email_norm).await {
         tracing::warn!("LOGIN_REJECTED_DISABLED: email={}", form.email);
         record_failed_login(
             &state,
-            &form.email,
+            &email_norm,
             &client_ip,
             &req_ua,
             login_method,
             "account_disabled",
         )
         .await;
-        return render_login_status(
-            &state,
+        return (
             axum::http::StatusCode::FORBIDDEN,
-            "このアカウントは無効化されています。管理者にお問い合わせください。",
-        );
+            render_login_pw(
+                &state,
+                Some(
+                    "このアカウントは無効化されています。管理者にお問い合わせください。"
+                        .to_string(),
+                ),
+            ),
+        )
+            .into_response();
     }
 
     state.rate_limiter.record_success(&client_ip);
     tracing::info!(
         "LOGIN_SUCCESS: email={}, ip={}, user_agent={}, method={}",
-        form.email,
+        email_norm,
         client_ip,
         req_ua,
         login_method,
@@ -1478,26 +1478,26 @@ async fn login_submit(
     complete_login(
         &state,
         &session,
-        &form.email,
+        &email_norm,
         login_method,
         &client_ip,
         &req_ua,
     )
     .await;
 
-    if login_method == auth::LOGIN_METHOD_PASSWORD_EXTERNAL {
-        if let Some(ext) = state
-            .config
-            .external_passwords
-            .iter()
-            .find(|ext| ext.password == form.password)
-        {
-            let _ = session
-                .insert(auth::login_cookie::EXTERNAL_EXPIRY_KEY, &ext.expires)
-                .await;
-        }
-    }
     Redirect::to("/").into_response()
+}
+
+/// 保守用パスワードの照合。ハッシュが未設定でも bcrypt の計算を 1 回行い、応答時間を揃える。
+fn verify_maintenance_password(input: &str, hash: &str) -> bool {
+    // 照合先が無いときの空打ち用。乱数から作った誰も知らない値のハッシュで、照合の結果は必ず捨てる。
+    const DUMMY_HASH: &str = "$2y$10$L6nWFxOh6BbGudAHSyH3h.Xtim52cE4.BXHjDhpe8kS90zM5mOqC6";
+    if hash.is_empty() {
+        let _ = bcrypt::verify(input, DUMMY_HASH);
+        false
+    } else {
+        bcrypt::verify(input, hash).unwrap_or(false)
+    }
 }
 
 /// ログイン要求の送信元 IP (X-Forwarded-For の先頭、無ければ接続元)
@@ -1557,7 +1557,25 @@ pub(crate) async fn record_failed_login(
 /// 監査 DB 未接続、または照会に失敗したときは false (ログインを止めない)。
 /// 監査 DB の障害で全員がログインできなくなるのを避けるための選択で、
 /// その間は無効化も効かない。
+///
+/// 照会できた結果はプロセス内で 5 分覚え、その間は監査 DB を読まない (2026-11-16 ユーザー決定。
+/// 無効にした人が最大 5 分使える)。失敗は覚えない。ログインの瞬間は [`account_is_disabled_fresh`]。
 pub(crate) async fn account_is_disabled(state: &AppState, email: &str) -> bool {
+    let Some(audit) = &state.audit else {
+        return false;
+    };
+    if let Some(disabled) = audit.disabled_cache().get(email, std::time::Instant::now()) {
+        return disabled;
+    }
+    account_is_disabled_fresh(state, email).await
+}
+
+/// [`account_is_disabled`] と同じだが、覚えた値を使わず必ず監査 DB に照会する。
+///
+/// ログインの瞬間 (パスワード・Google) と、Gmail などの長く使える許可を保存する瞬間に使う。
+/// ログインは 24 時間のセッションを作るので、その瞬間は最新の値で決める (ログイン 1 回につき SELECT 1 回で、数は少ない)。
+/// 照会できた結果は覚え直す (このあとの要求はその値を使う)。
+pub(crate) async fn account_is_disabled_fresh(state: &AppState, email: &str) -> bool {
     let Some(audit) = &state.audit else {
         return false;
     };
@@ -1568,7 +1586,12 @@ pub(crate) async fn account_is_disabled(state: &AppState, email: &str) -> bool {
     })
     .await
     {
-        Ok(Ok(disabled)) => disabled,
+        Ok(Ok(disabled)) => {
+            audit
+                .disabled_cache()
+                .put(email, std::time::Instant::now(), disabled);
+            disabled
+        }
         Ok(Err(e)) => {
             tracing::warn!("is_email_disabled failed (ログインは止めない): {e}");
             false
@@ -2102,6 +2125,19 @@ pub(crate) fn render_login_status(
 }
 
 fn render_login(state: &AppState, error_message: Option<String>) -> Html<String> {
+    render_login_inner(state, error_message, false)
+}
+
+/// パスワード側の失敗を出すとき。保守用の欄を開いたままにする。
+fn render_login_pw(state: &AppState, error_message: Option<String>) -> Html<String> {
+    render_login_inner(state, error_message, true)
+}
+
+fn render_login_inner(
+    state: &AppState,
+    error_message: Option<String>,
+    password_error: bool,
+) -> Html<String> {
     let domains = state
         .config
         .allowed_domains
@@ -2136,12 +2172,21 @@ fn render_login(state: &AppState, error_message: Option<String>) -> Html<String>
         None => String::new(),
     };
 
+    // パスワード欄は保守用。Google ログインがあれば畳んでおき、無ければ開いておく。
+    // パスワード側の失敗の直後だけ開いておく。
+    let password_open = if state.google_oidc.is_none() || password_error {
+        " open"
+    } else {
+        ""
+    };
+
     // 2026-08-10: ログイン前の取扱説明書表示を廃止したため build_guide_html() は
     // 呼ばない（/tab/guide 側では引き続き使用）。
     let html = include_str!("../templates/login_inline.html")
         .replace("{{ASSET_V}}", asset_version())
         .replace("{{ERROR_HTML}}", &error_html)
         .replace("{{GOOGLE_LOGIN_HTML}}", &google_html)
+        .replace("{{PASSWORD_OPEN}}", password_open)
         .replace("{{DOMAINS}}", &domains);
 
     Html(html)

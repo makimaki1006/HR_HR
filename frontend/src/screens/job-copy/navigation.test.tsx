@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { JobCopyScreen } from './JobCopyScreen';
 import { JobCopyHome } from './JobCopyHome';
@@ -8,7 +8,7 @@ import { navigateJobCopy } from './navigation';
 
 vi.mock('../../components/EChart', () => ({ EChart: () => <div>グラフ</div> }));
 const api = vi.hoisted(() => vi.fn());
-vi.mock('../../api/client', async original => ({ ...await original<typeof import('../../api/client')>(), apiGet: (path: string, options: unknown) => path === '/api/job-copy/recent-changes' ? Promise.resolve({ ok: true, data: { status: 'ready', refresh_failed: false, report: { count: 0, listings: [] } } }) : api(path, options) as Promise<unknown> }));
+vi.mock('../../api/client', async original => ({ ...await original<typeof import('../../api/client')>(), apiGet: (path: string, options: unknown) => path === '/api/job-copy/recent-changes' ? Promise.resolve({ ok: true, data: { status: 'ready', refresh_failed: false, report: { count: 1, listings: [{ id: '123', title: '合成求人', media: 'hrh', publication_status: '掲載中', deals: [], fields: ['本文'], last_changed_at: '2026-10-01T00:00:00Z' }] } } }) : api(path, options) as Promise<unknown> }));
 beforeEach(() => {
   window.history.replaceState(null, '', '/app/job-copy?demo=1');
   localStorage.setItem('hrhr-job-copy-sidebar-pinned', 'true');
@@ -42,7 +42,8 @@ it('求人内容のポップアップを1回だけ積み、戻るで閉じて進
   render(<JobCopyScreen />);
   const start = window.location.href;
   const push = vi.spyOn(window.history, 'pushState');
-  fireEvent.click(screen.getByRole('button', { name: '求人の内容を確認する' }));
+  fireEvent.click(screen.getByRole('tab', { name: '求人の内容' }));
+  fireEvent.click(screen.getByRole('button', { name: '本文をすべて見る' }));
   const opened = window.location.href;
   expect(new URL(opened).searchParams.get('popup')).toBe('listing');
   expect(screen.getByRole('dialog')).toBeTruthy();
@@ -68,17 +69,17 @@ it('分析の開閉と機能タブを各1回積み、戻ると前のタブと閉
   render(<JobCopyScreen />);
   const start = window.location.href;
   const push = vi.spyOn(window.history, 'pushState');
-  fireEvent.click(within(screen.getByRole('region', { name: 'ほかの分析' })).getByRole('button', { name: 'ほかの分析を開く' }));
-  const timeline = window.location.href;
-  fireEvent.click(screen.getByRole('tab', { name: '本文・画像' }));
+  fireEvent.click(screen.getByRole('button', { name: /^くわしい分析を開く/ }));
   const body = window.location.href;
+  fireEvent.click(screen.getByRole('tab', { name: 'ほかの求人と比べる' }));
+  const diff = window.location.href;
   expect(push).toHaveBeenCalledTimes(2);
-  pop(timeline);
-  expect(screen.getByRole('tab', { name: 'タイムライン' }).getAttribute('aria-selected')).toBe('true');
   pop(body);
-  expect(screen.getByRole('tab', { name: '本文・画像' }).getAttribute('aria-selected')).toBe('true');
+  expect(screen.getByRole('tab', { name: '本文と画像' }).getAttribute('aria-selected')).toBe('true');
+  pop(diff);
+  expect(screen.getByRole('tab', { name: 'ほかの求人と比べる' }).getAttribute('aria-selected')).toBe('true');
   pop(start);
-  expect(screen.queryByRole('dialog', { name: 'ほかの分析' })).toBeNull();
+  expect(screen.queryByRole('dialog', { name: 'くわしい分析' })).toBeNull();
 });
 it('ホームのカード一覧を履歴から復元し、既存クエリを保つ', async () => {
   window.history.replaceState(null, '', '/app/job-copy?data=actual');
@@ -105,7 +106,7 @@ it('変更案件カードの開く・閉じるをpushし、履歴で一覧と既
   expect(new URL(opened).searchParams.get('card')).toBe('recent_changes');
   expect(new URL(opened).searchParams.get('data')).toBe('actual');
   expect(new URL(opened).searchParams.get('keep')).toBe('1');
-  await screen.findByRole('heading', { name: '直近7日に変更（0件）' });
+  await screen.findByRole('heading', { name: '直近7日に変更（1件）' });
   expect(push).toHaveBeenCalledTimes(1);
   fireEvent.click(button);
   const closed = window.location.href;
@@ -113,7 +114,7 @@ it('変更案件カードの開く・閉じるをpushし、履歴で一覧と既
   expect(screen.queryByRole('region', { name: '直近7日に変更の一覧' })).toBeNull();
   expect(push).toHaveBeenCalledTimes(2);
   pop(opened);
-  expect(screen.getByRole('heading', { name: '直近7日に変更（0件）' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: '直近7日に変更（1件）' })).toBeTruthy();
   expect(button.getAttribute('aria-pressed')).toBe('true');
   pop(closed);
   expect(screen.queryByRole('region', { name: '直近7日に変更の一覧' })).toBeNull();

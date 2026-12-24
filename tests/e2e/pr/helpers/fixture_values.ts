@@ -16,6 +16,10 @@ export const FIXTURE = {
 
 export const E2E_EMAIL = 'e2e@f-a-c.co.jp';
 export const E2E_PASSWORD = 'testpass';
+/** 保守用のパスワードログインを許すアドレス (AUTH_PASSWORD_LOGIN_EMAILS)。ほかのアドレスはパスワードで入れない */
+export const E2E_LOGIN_EMAILS = 'e2e@f-a-c.co.jp,e2e-other@f-a-c.co.jp';
+/** E2E_PASSWORD の bcrypt ハッシュ (AUTH_MAINTENANCE_PASSWORD_HASH) */
+export const E2E_MAINTENANCE_HASH = '$2y$10$/LSs97cknuks53dui9YPYuHfLwGutf9UGRcTY9gYEpFAnzft8bT3S';
 // 既定 9217。並行して別のサーバを動かすときは E2E_PR_PORT で変える
 export const PR_PORT = Number(process.env.E2E_PR_PORT ?? 9217);
 export const PR_BASE_URL = `http://localhost:${PR_PORT}`;

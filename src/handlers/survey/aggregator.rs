@@ -491,7 +491,7 @@ fn compute_competitor(records: &[SurveyRecord], is_hourly: bool) -> CompetitorAn
     let (mut all_min, mut all_max, mut pop_min, mut pop_max) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for r in records {
-        if !matches!(r.source, CsvSource::IndeedSp) {
+        if !r.popularity_known() {
             continue;
         }
         let (is_super, is_popular) = popularity_signal(&r.tags_raw);
@@ -1776,7 +1776,7 @@ fn aggregate_records_core(
 
         for r in records {
             // Finding #1/#3: Indeed (SP) 由来レコードのみを集計対象にする。
-            if !matches!(r.source, CsvSource::IndeedSp) {
+            if !r.popularity_known() {
                 continue;
             }
             indeed_sp_total += 1;
@@ -2242,6 +2242,7 @@ pub(crate) mod salary_fixture {
                 ai_overtime_hours_monthly: None,
                 high_reply: false,
                 easy_apply: false,
+                popularity_from_page: false,
             })
             .collect()
     }
@@ -2344,6 +2345,7 @@ mod tests {
             ai_overtime_hours_monthly: None,
             high_reply: false,
             easy_apply: false,
+            popularity_from_page: false,
         }
     }
 
@@ -3040,6 +3042,7 @@ mod tests {
             ai_overtime_hours_monthly: None,
             high_reply: false,
             easy_apply: false,
+            popularity_from_page: false,
         }
     }
 
@@ -3175,6 +3178,7 @@ mod tests {
             ai_overtime_hours_monthly: None,
             high_reply: false,
             easy_apply: false,
+            popularity_from_page: false,
         }
     }
 
@@ -3315,6 +3319,7 @@ mod tests {
             ai_overtime_hours_monthly: None,
             high_reply: false,
             easy_apply: false,
+            popularity_from_page: false,
         }
     }
 

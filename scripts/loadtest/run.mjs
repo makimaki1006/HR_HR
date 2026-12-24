@@ -118,7 +118,6 @@ async function startProcesses(workDir) {
     env: {
       ...env,
       PORT: String(OPT.appPort),
-      AUTH_PASSWORD: `loadtest-${process.pid}`,
       ALLOWED_DOMAINS: 'f-a-c.co.jp',
       HELLOWORK_DB_PATH: db, HELLOWORK_DB_ENABLED: '1',
       ADMIN_EMAILS: admins,

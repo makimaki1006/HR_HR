@@ -6,8 +6,10 @@ use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use std::io::{Read, Write};
 
-// 2: application days now fall back to the creation day (todo facts rebuilt once).
-const VERSION: i64 = 2;
+// 3: facts retain application IDs and include all delivery deals.
+// 4: facts drop repeat applications by the same person (2026-11-15). Older progress must not
+//    be resumed into a new aggregate that mixes both counting rules.
+const VERSION: i64 = 4;
 const CHUNK_BYTES: usize = 750_000;
 const MAX_PARTS: usize = 128;
 const MAX_JSON_BYTES: u64 = 256 * 1024 * 1024;
@@ -22,6 +24,20 @@ impl Kind {
         match self {
             Self::Recent => "job_copy_recent_snapshots",
             Self::Facts => "job_copy_todo_fact_snapshots",
+        }
+    }
+    /// メモリ計測 (`mem_watch::task`) の名前: 保存した集計の復元
+    fn restore_task(self) -> &'static str {
+        match self {
+            Self::Recent => "job_copy.recent_restore",
+            Self::Facts => "job_copy.facts_restore",
+        }
+    }
+    /// メモリ計測の名前: 集計の保存
+    fn persist_task(self) -> &'static str {
+        match self {
+            Self::Recent => "job_copy.recent_persist",
+            Self::Facts => "job_copy.facts_persist",
         }
     }
 }
@@ -134,6 +150,7 @@ pub(super) async fn restore<T: DeserializeOwned + Send + 'static>(
     kind: Kind,
 ) -> Option<Saved<T>> {
     let audit = audit?;
+    let _task = crate::mem_watch::task(kind.restore_task());
     match tokio::task::spawn_blocking(move || load(&audit, kind)).await {
         Ok(Ok(saved)) => saved,
         _ => {
@@ -154,6 +171,7 @@ pub(super) async fn persist<T: Serialize + Send + Sync + 'static>(
     let Some(audit) = audit else {
         return;
     };
+    let _task = crate::mem_watch::task(kind.persist_task());
     if !matches!(
         tokio::task::spawn_blocking(move || save(&audit, kind, &*data, built_at)).await,
         Ok(Ok(()))

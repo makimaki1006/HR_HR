@@ -1,7 +1,7 @@
 import { expect, Page } from '@playwright/test';
 import { E2E_EMAIL, E2E_PASSWORD, PR_BASE_URL } from './fixture_values';
 
-/** ログインして (email 省略時は E2E_EMAIL。共有パスワードなので許可ドメインのどのアドレスでも入れる) / のダッシュボード (ヘッダーの「ログイン: <email>」) が出るまで待つ。 */
+/** ログインして (email 省略時は E2E_EMAIL。保守用のパスワードログインは AUTH_PASSWORD_LOGIN_EMAILS のアドレス (e2e@ / e2e-other@) だけ) / のダッシュボード (ヘッダーの「ログイン: <email>」) が出るまで待つ。 */
 export async function login(page: Page, email: string = E2E_EMAIL): Promise<void> {
   await page.goto('/login');
   await page.fill('#email', email);

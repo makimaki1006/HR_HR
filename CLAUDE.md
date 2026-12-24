@@ -57,7 +57,7 @@ memory 参照は MEMORY.md (auto memory) ベースで管理。各ルール → �
 | ローカル DB | SQLite 1 個 (`data/hellowork.db`、~1.6GB 解凍後、postings 469,027 行) |
 | 外部 DB | **Turso 3 系統** (country-statistics / salesnow / audit) |
 | GeoJSON 静的 | `static/geojson/` 47 都道府県 + 市区町村 (起動時 gz 解凍) |
-| 認証 | bcrypt (Cargo.toml `bcrypt = "0.16"`) / 平文 / 外部期限付きパスワード + ドメイン許可 + IP レート制限 |
+| 認証 | Google ログイン (OIDC) + 保守用のパスワードログイン (`AUTH_PASSWORD_LOGIN_EMAILS` のアドレスと専用の bcrypt ハッシュ `AUTH_MAINTENANCE_PASSWORD_HASH`、Cargo.toml `bcrypt = "0.16"`) + IP レート制限 |
 | 雇用形態 | 正社員 / パート / その他 (3 値、survey は 4 値、jobmap は 4 値) |
 | ポート | 9216 (デフォルト、`PORT` env で上書き) |
 | デプロイ | Render(有料プラン。プラン名はダッシュボード参照。`render.yaml` の `plan: free` は実態と違う。2026-09-29 ユーザー確認) / Docker / `hr-hw.onrender.com` |
@@ -105,7 +105,7 @@ hellowork-deploy/
 │   ├── lib.rs               # build_app() ルーター定義 / AppState / CSRF / login / dashboard_page
 │   ├── config.rs            # AppConfig (env var 15 個、§ 8.1 参照)
 │   ├── audit/               # 監査 DB (アカウント、ログイン履歴、操作ログ、purge スケジューラ)
-│   ├── auth/                # bcrypt + 外部期限付き + ドメイン許可 + RateLimiter
+│   ├── auth/                # Google OIDC + 保守用パスワード (専用ハッシュ) + RateLimiter
 │   ├── db/
 │   │   ├── local_sqlite.rs  # r2d2 max10 + WAL + mmap 256MB
 │   │   ├── turso_http.rs    # libSQL HTTP client (timeout 30s)
@@ -361,12 +361,14 @@ Panel 5 の emp_type は `condition_gap.rs` で `emp_classifier::from_ui_value` 
 | 変数 | デフォルト | 用途 | 未設定時影響 |
 |------|----------|------|-------------|
 | `PORT` | `9216` | HTTP リッスンポート | デフォルト使用 |
-| `AUTH_PASSWORD` | "" | 平文パスワード (社内・無期限) | 認証 OFF |
-| `AUTH_PASSWORD_HASH` | "" | bcrypt ハッシュ (社内・無期限) | 同上 |
-| `AUTH_PASSWORDS_EXTRA` | "" | 外部期限付きパスワード `pass1:2026-06-30,...` | 外部認証なし |
+| `AUTH_PASSWORD` | - | 2026-11-30 から使わない (読まない) | - |
+| `AUTH_PASSWORD_HASH` | - | 2026-11-30 から使わない (読まない)。保守用は `AUTH_MAINTENANCE_PASSWORD_HASH` | - |
+| `AUTH_PASSWORDS_EXTRA` | - | 2026-11-30 から使わない (読まない) | - |
+| `AUTH_PASSWORD_LOGIN_EMAILS` | "" | パスワードでログインできるメール (カンマ区切り・保守用の例外。2026-11-30 から Google ログインのみ) | パスワードログインは全員拒否 |
+| `AUTH_MAINTENANCE_PASSWORD_HASH` | "" | 保守用パスワードの bcrypt ハッシュ (平文の変数は無い)。上のメールだけが使う | パスワードログインは全員拒否 |
 | `SESSION_COOKIE_KEY` | 未設定 | 認証 Cookie の固定鍵 (既存監査 DB 接続も必要)。64 バイト以上の乱数を base64 化 (`openssl rand -base64 64 \| tr -d '\n'`) | warn を出しメモリ認証のみ。再起動でログアウト |
 | `ALLOWED_DOMAINS` | `f-a-c.co.jp` | 社内ドメイン | 2026-08-10 に cyxen.co.jp を削除 |
-| `ALLOWED_DOMAINS_EXTRA` | "" | 外部追加ドメイン | 追加なし |
+| `ALLOWED_DOMAINS_EXTRA` | - | 2026-11-30 から使わない (読まない) | - |
 | `HELLOWORK_DB_PATH` | `data/hellowork.db` | SQLite ファイルパス | デフォルト |
 | `HELLOWORK_DB_ENABLED` | 未設定 | `1` でハローワークDBを読み込む (2026-10-23 から既定 OFF。非表示の画面を戻すときは `1`) | DB 無しで起動。地図・媒体分析のHW統合・企業検索のHW部分・consult・上部の都道府県選択肢などは「未接続」の扱い |
 | `CACHE_TTL_SECS` | `1800` (30 分) | DashMap TTL | デフォルト |
@@ -377,6 +379,7 @@ Panel 5 の emp_type は `condition_gap.rs` で `emp_classifier::from_ui_value` 
 | `AUDIT_TURSO_TOKEN` | "" | 監査 DB トークン | 同上 |
 | `AUDIT_IP_SALT` | `hellowork-default-salt` | IP ハッシュ用 salt | ⚠ デフォルトのままだとレインボーテーブル攻撃容易、本番では必須変更 |
 | `ADMIN_EMAILS` | "" | 管理者メール | role=admin 付与なし |
+| `CONSULTING_TESTER_EMAILS` | "" | コンサル側の自動化を見せるテスターのメール（カンマ区切り。`src/auth/consulting_testers.rs`） | 誰にも見せない |
 
 ### 8.2 main.rs 直接読出 (4 個、🔴 config.rs 統合違反、P0)
 
@@ -387,11 +390,12 @@ Panel 5 の emp_type は `condition_gap.rs` で `emp_classifier::from_ui_value` 
 | `SALESNOW_TURSO_URL` | SalesNow URL | 企業検索 / 採用診断 Panel 4 / 地図 labor-flow / company-markers 空応答 |
 | `SALESNOW_TURSO_TOKEN` | SalesNow トークン | 同上 |
 
-### 8.2b handler 直接読出 (1 個、2026-09-28 追加)
+### 8.2b handler 直接読出 (2 個、2026-09-28・2026-12-22 追加)
 
 | 変数 | デフォルト | 用途 | 未設定時影響 |
 |------|----------|------|-------------|
 | `HUBSPOT_PORTAL_ID` | `23708633` | コンサルダッシュボードの HubSpot 取引ページへのリンク（`src/handlers/cs_dashboard/routes.rs hubspot_portal_id()`、全 `/api/consulting/*` の `meta.hubspot_portal_id`） | 既定値を使う（公開して困る値ではない） |
+| `APPLICANT_MAIL_APP_URL` | - | 案件管理「応募の報告」から開く報告メールの確認画面（社内の GAS）の URL。`/exec` で終わるものだけ | 確認画面のリンクを出さない |
 
 ### 8.3 アップロード上限
 
@@ -502,9 +506,17 @@ turso db shell salesnow "SELECT COUNT(*) FROM v2_salesnow_companies"
 
 ## 13. ドキュメント索引
 
+- [CRM 画面 案内と操作マニュアル](docs/crm/manual/index.html) — BPO アポインター（取引）と一次対応（応募）向け。「この画面について」（趣旨・HubSpot との関係）と「操作マニュアル」のタブ。ファイル 1 つで開ける
 - [リクロジメディア向け求人案の計画](docs/architecture/rikurozi-draft-plan.md)
+- 転載案 (HRハッカーの求人から、アイデム・AirWork・ジモティーの入力の形の案を作る): `src/job_gen/transfer/`、`src/handlers/job_copy_live/transfer.rs`、ADR-042
+- [`docs/architecture/rikurozi-ops-data-foundation.md`](docs/architecture/rikurozi-ops-data-foundation.md) — リクロジ FS・CS のデータ基盤（モック版）の設計。手元の SQLite・`ops_` の表・HubSpot と Zoom のどこから作るかの案（ADR-041）
+- [`docs/rikurozi_ops/tasks/README.md`](docs/rikurozi_ops/tasks/README.md) — 上の基盤の実装タスク RL01〜RL07 と、実装役への決まり
+- [`docs/architecture/jobgen-auto-draft-plan.html`](docs/architecture/jobgen-auto-draft-plan.html) — 求人の自動作成（顧客の求人票で初稿→初回MTGで完全体、MiniMax で裏で回す。Gemini との比較・決定・工程。ADR-040）
+- [`docs/job_copy/rikurozi-expression-types-2026-11-11.html`](docs/job_copy/rikurozi-expression-types-2026-11-11.html) — リクロジメディア向け求人の条件の書き方の型（給与・勤務時間・休日など。求人サイトの詳細ページ853件から）
+- [`docs/job_copy/rikurozi-column-mapping-2026-11-11.html`](docs/job_copy/rikurozi-column-mapping-2026-11-11.html) — 上の型と HRハッカーの列の対応（案。未決定の点あり、別途議論）
 - [`docs/architecture/customer-applicant-portal-plan.html`](docs/architecture/customer-applicant-portal-plan.html) — 顧客向け応募者画面の計画（シートと 1 分以内で連動・メールとパスワードのログイン・アプリの情報も社内用シート）
 - [`docs/architecture/jobgen-to-job-copy.md`](docs/architecture/jobgen-to-job-copy.md) — 求人票作成の案の保存・履歴・比較と再送台帳（ADR-019）
+- [`docs/interview_hire_counts/interview-hire-counts-2026-11-06.html`](docs/interview_hire_counts/interview-hire-counts-2026-11-06.html) — 面接数・採用数の月末集計（リクロジ_納品管理、満了による減りを除いた月の増え、値を減らした書き換えの区分）。再現手順は同じフォルダの `README.md`
 
 ### マスター/index
 - [`CLAUDE.md`](CLAUDE.md) — ★ 本ファイル (マスターリファレンス)
@@ -536,6 +548,8 @@ turso db shell salesnow "SELECT COUNT(*) FROM v2_salesnow_companies"
 | [`docs/sales_call_analysis/utterance-impact-examples-v1.md`](docs/sales_call_analysis/utterance-impact-examples-v1.md) | 発言の影響の実例: 匿名化済み16件 |
 | [`docs/sales_call_analysis/list-attributes-v1.md`](docs/sales_call_analysis/list-attributes-v1.md) | リストの属性とアポ率v1: 会社属性・接点の履歴・かける時間 |
 | [`docs/sales_call_analysis/call-classification-v1.md`](docs/sales_call_analysis/call-classification-v1.md) | 通話分類モデルv1: 時系列・番号分離・確認コスト |
+| [`docs/architecture/talk-review-minimax-flow.html`](docs/architecture/talk-review-minimax-flow.html) | 通話の判定のフロー (2026-12): 文字起こしを MiniMax に渡す 4 か所 (接触・トークの判定・ヒアリング・アポの自動判定) の全体図と、段・検査・待ち・失敗の図 |
+| [`docs/sales_call_analysis/apo-rank-vs-outcome-2026-11.html`](docs/sales_call_analysis/apo-rank-vs-outcome-2026-11.html) | アポのランクと商談の結果 (2026-11): ランクごとの成約率。集計は `scripts/apo_rank_outcome.py` (HubSpot 読み取りのみ) |
 
 ### 運用・移行
 | ファイル | 内容 |
@@ -544,6 +558,10 @@ turso db shell salesnow "SELECT COUNT(*) FROM v2_salesnow_companies"
 | [`docs/turso_import_agoop.md`](docs/turso_import_agoop.md) | Agoop 人流投入手順 |
 | [`docs/maintenance_posting_mesh1km.md`](docs/maintenance_posting_mesh1km.md) | posting_mesh1km メンテ |
 | [`docs/flow_ctas_restore.md`](docs/flow_ctas_restore.md) | ★ 5/1 後の CTAS 戻し手順 |
+| [`docs/sales_kpi_sync_switchover.md`](docs/sales_kpi_sync_switchover.md) | 営業KPI のシートの日次同期を GitHub Actions から HR_HR (`src/sales_kpi_sync/`) に切り替える手順・戻し方 (2026-12-23) |
+| [`docs/consulting_sheet_switchover.md`](docs/consulting_sheet_switchover.md) | コンサルKPI の `CS_` の 15 枚を専用のスプレッドシートに移す手順・戻し方・読んでいる所の一覧 (設定 `CONSULTING_SPREADSHEET_ID` / `CONSULTING_WRITE_SPREADSHEET_ID`、2026-12-24) |
+| [`docs/consulting_nightly_in_app.md`](docs/consulting_nightly_in_app.md) | コンサルKPI の夜の更新を HR_HR の中で回す (C5)。既定は動かさない・書くのは `live` のときだけ・前の表を壊さない書き方・C6 の前に書く回を始めない理由 (2026-12-24) |
+| [`docs/consulting_snapshot_switchover.md`](docs/consulting_snapshot_switchover.md) | コンサルKPI の日ごとの台帳 (応募・面接・採用) を GitHub Actions から HR_HR (`src/consulting_snapshot/`) に切り替える手順 (2026-12-23) |
 | [`docs/contract_audit_2026_04_23.md`](docs/contract_audit_2026_04_23.md) | 全タブ契約監査 (Mismatch #1-#5) |
 | [`docs/qa_integration_round_1_3.md`](docs/qa_integration_round_1_3.md) | Round 1-3 QA 統合 |
 

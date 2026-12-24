@@ -5,6 +5,8 @@ import type { Route } from './route';
 import type { MtgQualityResponse, PhoneResponse, ResultsResponse } from './types';
 import { useApi } from './useApi';
 
+import { DataQuality, ResultsDetails } from './ResultsDetails';
+
 const MIN_N = 5;
 
 function Rate({ v }: { v: number | null | undefined }) {
@@ -171,7 +173,7 @@ export function ResultsView({ go }: { go: (r: Partial<Route>) => void }) {
                     <tbody>
                       {(d.renewal?.by_renewal ?? []).map((r) => (
                         <tr key={r.renewal_no}>
-                          <td>{r.renewal_no === 0 ? '初回' : `${num(r.renewal_no)}回目の継続`}</td>
+                          <td>{r.renewal_no === 0 ? '継続0回' : `${num(r.renewal_no)}回目の継続`}</td>
                           <td className="cv2-num">{num(r.n)}</td>
                           <td className="cv2-num">{num(r.n_active)}</td>
                           <td className="cv2-num">{num(r.keep)}</td>
@@ -195,6 +197,7 @@ export function ResultsView({ go }: { go: (r: Partial<Route>) => void }) {
                   </ul>
                 </Section>
               )}
+              <ResultsDetails d={d} go={go} />
               {d.headquarters && (
                 <Section title="本部向け（法人ごとの拠点と契約）">
                   <p className="cv2-dim">{d.headquarters.meta?.cancel_rule ?? ''}</p>
@@ -243,6 +246,7 @@ export function ResultsView({ go }: { go: (r: Partial<Route>) => void }) {
           );
         }}
       </Async>
+      <DataQuality />
       <Mtg result={mtg} retry={retry} />
       <Phone result={phone} retry={retry} go={go} />
     </>

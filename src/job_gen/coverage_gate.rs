@@ -3,8 +3,8 @@
 //! # なぜ必要か
 //!
 //! [`super::validate`] や [`super::claim_audit`] は「書かれた内容が事実と矛盾しないか」を見る。
-//! しかし実データ (センコー) でペルソナ別6案を横断したところ、**矛盾は無いのに
-//! 「最初の1年は契約社員からスタート」が4案で丸ごと欠落**していた。矛盾検知では
+//! しかし実データでペルソナ別6案を横断したところ、**矛盾は無いのに
+//! 初年度は契約社員で始まるという条件が4案で丸ごと欠落**していた。矛盾検知では
 //! 「書かなかったこと」は捕まらない。本モジュールはその逆側、つまり
 //! **応募判断に重大な条件 (Material Facts) が原稿に載っているか**の網羅チェックを担う。
 //!
@@ -26,7 +26,7 @@
 //! - 判定は**語と数値の含有**しか見ない。「契約社員」の語があれば通るので、
 //!   文脈まで正しいか (例: 「契約社員は募集していません」と書いても通る) は保証しない。
 //!   ここは矛盾側のゲート ([`super::claim_audit`]) と併用して塞ぐ前提。
-//! - 数値正規化はカンマを全除去するので「254,200」と「254200」は同一視されるが、
+//! - 数値正規化はカンマを全除去するので「252,600」と「252600」は同一視されるが、
 //!   桁区切り以外のカンマも消える。含有チェック用途なので実害は無いと判断した。
 //! - 空白は除去しない。「254, 200」のように桁区切りの直後に空白がある表記は
 //!   検出できない (空白まで消すと無関係な数字が連結し、誤って合格するため)。
@@ -36,7 +36,7 @@
 /// 入力データに実在した重大条件。存在しない項目は `None` (存在しないものは要求しない)。
 #[derive(Debug, Clone, Default)]
 pub struct MaterialFacts {
-    /// 初年度の雇用形態に関する原文引用 (例:「最初の1年は契約社員からスタート」)。
+    /// 初年度の雇用形態に関する原文引用 (例:「入社後2年は契約社員からスタート」)。
     pub first_year_employment: Option<String>,
     /// 表示月給の下限 (円)。
     pub salary_min_yen: Option<i64>,
@@ -287,7 +287,7 @@ fn man_notation(yen: i64) -> String {
     }
 }
 
-/// メッセージ用の桁区切り表記 (例: 254200 → 254,200)。
+/// メッセージ用の桁区切り表記 (例: 252600 → 252,600)。
 fn with_thousands_separator(value: i64) -> String {
     let negative = value < 0;
     let digits = value.abs().to_string();
@@ -366,20 +366,20 @@ fn nth_char_forward(text: &str, from: usize, ceil: usize, n: usize) -> usize {
 mod tests {
     use super::*;
 
-    /// 実データ (センコー) の雇用形態欄。「職業紹介(正社員)」と併記されていても
+    /// 架空の雇用形態欄。「人材紹介(正社員)」と併記されていても
     /// 初年度が契約社員である事実を拾う。
-    const SENKO_SOURCE: &str = "≪雇用形態≫ 職業紹介（正社員） 試用・研修の詳細情報：最初の1年は契約社員からスタートになります！給与は正社員と変わりません";
+    const FIRST_YEAR_SOURCE: &str = "【雇用形態】人材紹介（正社員） 入社後の流れ：入社後2年は契約社員からスタートです。待遇は正社員と同じです";
 
     /// 全項目を満たす原稿 (網羅合格の基準)。
     const FULL_POSTING: &str =
-        "月給254,200円〜（基本給180,000円＋固定残業代35時間分）。想定残業は月30〜40時間。\
-最初の1年は契約社員からスタートし、2年目に正社員へ登用されます。\
+        "月給252,600円〜（基本給180,000円＋固定残業代35時間分）。想定残業は月30〜40時間。\
+入社後2年は契約社員からスタートし、3年目に正社員へ登用されます。\
 週休2日制で日曜＋祝日、そのほかはシフト制です。普通自動車運転免許が必須です。";
 
-    fn senko_facts() -> MaterialFacts {
+    fn sample_facts() -> MaterialFacts {
         MaterialFacts {
-            first_year_employment: detect_first_year_employment(SENKO_SOURCE),
-            salary_min_yen: Some(254_200),
+            first_year_employment: detect_first_year_employment(FIRST_YEAR_SOURCE),
+            salary_min_yen: Some(252_600),
             base_monthly_yen: Some(180_000),
             overtime_pay_included: true,
             overtime_hours_range: Some((30, 40)),
@@ -389,15 +389,16 @@ mod tests {
     }
 
     #[test]
-    fn detects_senko_first_year_contract() {
-        let quote = detect_first_year_employment(SENKO_SOURCE).expect("初年度条件を検出すること");
+    fn detects_first_year_contract() {
+        let quote =
+            detect_first_year_employment(FIRST_YEAR_SOURCE).expect("初年度条件を検出すること");
         assert!(
             quote.contains("契約社員からスタート"),
             "引用に初年度条件の文言が入っていない: {quote}"
         );
         // 引用は原文の逐語部分文字列であること (省略記号等を足さない)。
         assert!(
-            SENKO_SOURCE.contains(&quote),
+            FIRST_YEAR_SOURCE.contains(&quote),
             "引用が原文に実在しない: {quote}"
         );
         assert!(quote.chars().count() <= MAX_QUOTE_CHARS);
@@ -449,7 +450,7 @@ mod tests {
         let long = format!(
             "{}{}",
             "あ".repeat(200),
-            "最初の1年は契約社員からスタートします"
+            "入社後2年は契約社員からスタートします"
         );
         let quote = detect_first_year_employment(&long).expect("検出すること");
         assert!(
@@ -462,7 +463,7 @@ mod tests {
 
     #[test]
     fn full_coverage_has_no_issues() {
-        let issues = material_fact_coverage_issues(&senko_facts(), FULL_POSTING);
+        let issues = material_fact_coverage_issues(&sample_facts(), FULL_POSTING);
         assert!(
             issues.is_empty(),
             "網羅済みの原稿で issue が出た: {issues:?}"
@@ -472,9 +473,9 @@ mod tests {
     /// 逆証明: 実害が出たケース (契約社員に触れない原稿) を確実に捕まえる。
     #[test]
     fn missing_first_year_employment_is_detected() {
-        let posting = "月給254,200円〜（基本給180,000円＋固定残業代）。想定残業は月30〜40時間。\
+        let posting = "月給252,600円〜（基本給180,000円＋固定残業代）。想定残業は月30〜40時間。\
 週休2日制で日曜＋祝日、そのほかはシフト制です。普通自動車運転免許が必須です。正社員として活躍できます。";
-        let issues = material_fact_coverage_issues(&senko_facts(), posting);
+        let issues = material_fact_coverage_issues(&sample_facts(), posting);
         assert_eq!(issues.len(), 1, "初年度条件だけが欠落のはず: {issues:?}");
         assert!(
             issues[0].contains("初年度の雇用形態"),
@@ -488,15 +489,15 @@ mod tests {
     #[test]
     fn man_notation_satisfies_salary_range() {
         let facts = MaterialFacts {
-            salary_min_yen: Some(254_200),
+            salary_min_yen: Some(252_600),
             ..Default::default()
         };
-        assert!(material_fact_coverage_issues(&facts, "月給25.4万円〜スタート").is_empty());
+        assert!(material_fact_coverage_issues(&facts, "月給25.2万円〜スタート").is_empty());
         // 全角数字・全角ピリオドでも通る。
-        assert!(material_fact_coverage_issues(&facts, "月給２５．４万円〜スタート").is_empty());
+        assert!(material_fact_coverage_issues(&facts, "月給２５．２万円〜スタート").is_empty());
         // 素の数字・カンマ区切りでも通る。
-        assert!(material_fact_coverage_issues(&facts, "月給254200円〜").is_empty());
-        assert!(material_fact_coverage_issues(&facts, "月給254,200円〜").is_empty());
+        assert!(material_fact_coverage_issues(&facts, "月給252600円〜").is_empty());
+        assert!(material_fact_coverage_issues(&facts, "月給252,600円〜").is_empty());
         // 小数第1位が 0 の額は整数の万表記でも通る。
         let round = MaterialFacts {
             salary_min_yen: Some(300_000),
@@ -506,7 +507,7 @@ mod tests {
         // 金額に触れなければ検出される。
         let issues = material_fact_coverage_issues(&facts, "しっかり稼げる好待遇です");
         assert_eq!(issues.len(), 1);
-        assert!(issues[0].contains("254,200"), "{}", issues[0]);
+        assert!(issues[0].contains("252,600"), "{}", issues[0]);
     }
 
     /// 逆証明: 事実が無い項目は一切要求しない。
@@ -528,7 +529,7 @@ mod tests {
             ..Default::default()
         };
         let issues =
-            material_fact_coverage_issues(&with_overtime, "月給254,200円〜。がっつり稼げます");
+            material_fact_coverage_issues(&with_overtime, "月給252,600円〜。がっつり稼げます");
         assert_eq!(issues.len(), 1, "{issues:?}");
         assert!(issues[0].contains("基本給"), "{}", issues[0]);
         assert!(issues[0].contains("残業代が含まれる"), "{}", issues[0]);
@@ -547,7 +548,7 @@ mod tests {
             overtime_pay_included: false,
             ..with_overtime.clone()
         };
-        assert!(material_fact_coverage_issues(&without_overtime, "月給254,200円〜").is_empty());
+        assert!(material_fact_coverage_issues(&without_overtime, "月給252,600円〜").is_empty());
     }
 
     #[test]
@@ -611,22 +612,24 @@ mod tests {
     /// 複数欠落は複数 issue になる (最初の1件で打ち切らない)。
     #[test]
     fn multiple_gaps_are_all_reported() {
-        let issues =
-            material_fact_coverage_issues(&senko_facts(), "アットホームな職場で一緒に働きませんか");
+        let issues = material_fact_coverage_issues(
+            &sample_facts(),
+            "アットホームな職場で一緒に働きませんか",
+        );
         assert_eq!(issues.len(), 6, "全6項目が欠落のはず: {issues:?}");
     }
 
     #[test]
     fn number_formatting_helpers() {
-        assert_eq!(with_thousands_separator(254_200), "254,200");
+        assert_eq!(with_thousands_separator(252_600), "252,600");
         assert_eq!(with_thousands_separator(1_000), "1,000");
         assert_eq!(with_thousands_separator(999), "999");
         assert_eq!(with_thousands_separator(0), "0");
-        assert_eq!(man_notation(254_200), "25.4万円");
+        assert_eq!(man_notation(252_600), "25.2万円");
         assert_eq!(man_notation(300_000), "30万円");
-        assert!(amount_notations(254_200).contains(&"25.4万".to_string()));
-        assert!(amount_notations(254_200).contains(&"254200".to_string()));
-        assert_eq!(normalize_numeric("２５４，２００円"), "254200円");
-        assert_eq!(normalize_numeric("254,200円"), "254200円");
+        assert!(amount_notations(252_600).contains(&"25.2万".to_string()));
+        assert!(amount_notations(252_600).contains(&"252600".to_string()));
+        assert_eq!(normalize_numeric("２５２，６００円"), "252600円");
+        assert_eq!(normalize_numeric("252,600円"), "252600円");
     }
 }
