@@ -37,6 +37,8 @@ struct PrivateListing {
     applications: Option<usize>,
     body_summary: Option<Summary>,
     perf: Option<home::PerfDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_deal: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct PrivateDeal {
@@ -45,6 +47,8 @@ struct PrivateDeal {
     pipeline: Option<String>,
     stage: Option<String>,
     created_at: Option<String>,
+    #[serde(default)]
+    profile: DealProfile,
 }
 #[derive(Serialize, Deserialize)]
 struct SavedIndex<T> {
@@ -90,6 +94,7 @@ fn to_json(index: &Index) -> Result<Vec<u8>, ()> {
                 applications: r.indexed_application_count,
                 body_summary: r.body_summary.clone(),
                 perf: r.perf.clone(),
+                current_deal: r.current_deal.clone(),
             })
             .collect(),
         deals: index
@@ -100,6 +105,7 @@ fn to_json(index: &Index) -> Result<Vec<u8>, ()> {
                 pipeline: d.pipeline.clone(),
                 stage: d.stage.clone(),
                 created_at: d.created_at.clone(),
+                profile: d.profile.clone(),
             })
             .collect(),
     };
@@ -155,12 +161,14 @@ fn decode(
         row.indexed_application_count = private.applications;
         row.body_summary = private.body_summary;
         row.perf = private.perf;
+        row.current_deal = private.current_deal;
     }
     for (deal, private) in saved.index.deals.iter_mut().zip(saved.deals) {
         deal.assignment = private.assignment;
         deal.pipeline = private.pipeline;
         deal.stage = private.stage;
         deal.created_at = private.created_at;
+        deal.profile = private.profile;
     }
     saved.index.built_at = confirmed_text;
     Ok((saved.index, digest))

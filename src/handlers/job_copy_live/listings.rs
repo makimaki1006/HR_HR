@@ -6,7 +6,9 @@ use axum::extract::Path as AxumPath;
 use unicode_normalization::UnicodeNormalization;
 #[path = "listing_deals.rs"]
 mod deals;
-use deals::{deal_candidates, index_associations, publication, summary, Deal, Summary};
+use deals::{
+    deal_candidates, index_associations, publication, summary, Deal, DealProfile, Summary,
+};
 pub(super) use deals::{read_body_dates, read_comparison};
 #[path = "listing_pipelines.rs"]
 mod pipelines;
@@ -185,6 +187,9 @@ pub(super) fn is_delivery(pipeline: Option<&str>) -> bool {
 mod home;
 #[path = "listing_moves.rs"]
 mod moves;
+/// 質問に答える・ほかの機能から呼べる、読むだけの道具（数はここで数える）。
+#[path = "tools/mod.rs"]
+pub(super) mod tools;
 pub(super) use home::application_trend;
 pub(super) use home::{read as read_home, refresh_deal};
 pub(super) use moves::attach as attach_moves;
@@ -282,7 +287,10 @@ const PROPERTIES: &[&str] = &[
     INDEED_TITLE_PROPERTY,
     INDEED_WEEKLY_PERF,
     AIRWORK_WEEKLY_PERF,
+    CURRENT_DEAL,
 ];
+/// 今の契約の取引（夜間の同期が整える。ADR-039）。
+const CURRENT_DEAL: &str = "genkeiyaku_deal_id";
 #[derive(Default, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ListingsQuery {
@@ -351,6 +359,9 @@ struct Listing {
     /// 週ごとの実績の要約（ホーム用）。週ごとの JSON そのものは索引に残さない。
     #[serde(skip)]
     perf: Option<home::PerfDigest>,
+    /// 今の契約の取引（求人票の項目）。関連する取引のどれを今の契約とみなすかに使う。
+    #[serde(skip)]
+    current_deal: Option<String>,
 }
 fn normalize(value: &str) -> String {
     value
@@ -426,6 +437,7 @@ fn listing(record: &Record) -> Option<Listing> {
         body_summary: None,
         indexed_application_count: None,
         perf: home::PerfDigest::from_record(record, media),
+        current_deal: record.value(CURRENT_DEAL).map(str::to_owned),
         draft_status: record
             .value("jobgen_draft_status")
             .filter(|v| ["pending", "adopted", "rejected"].contains(v))
@@ -883,6 +895,7 @@ async fn build_index(
                         .value("createdate")
                         .map(|v| v.chars().take(10).collect()),
                     owner_todo::Assignment::from_record(&record),
+                    DealProfile::from_record(&record),
                 ),
             );
         }
@@ -915,7 +928,7 @@ async fn build_index(
     let deals = deal_counts
         .into_iter()
         .map(|(id, count)| {
-            let (name, pipeline, stage, created_at, assignment) =
+            let (name, pipeline, stage, created_at, assignment, profile) =
                 names.remove(&id).unwrap_or_default();
             Deal {
                 name,
@@ -923,6 +936,7 @@ async fn build_index(
                 stage,
                 created_at,
                 assignment,
+                profile,
                 id,
                 count,
             }
@@ -1008,6 +1022,10 @@ async fn skip_startup_build(cache: &Cache, hs: crate::hubspot::HubSpotClient) ->
         let mut state = cache.state.write().await;
         let index = state.snapshot.clone()?;
         let wait = restored_wait(&index.built_at, chrono::Utc::now())?;
+        // 直近 52 週の合計などを持つ前に作った控えは、出したまま作り直す。
+        if !tools::has_tool_columns(&index) {
+            return None;
+        }
         state.refreshing = false;
         // 復元から省く判断までの間に積まれた差し替えは索引に当て済み。作り直しの最中ではないので捨てる
         // (残すと 6 時間後の作り直しの後に古い値で当て直してしまう)。
@@ -2522,6 +2540,7 @@ mod publication_count_tests {
             summary: Summary::default(),
             body_summary: None,
             indexed_application_count: None,
+            current_deal: None,
             perf: None,
         }
     }
@@ -2550,6 +2569,7 @@ mod publication_count_tests {
                 r.prefecture = Some("大分県".into());
                 r.indexed_application_count = Some(1000 - id as usize);
                 r.perf = Some(home::PerfDigest {
+                    year: None,
                     latest_end: today,
                     comparison_recent: Some(home::ComparisonRecent {
                         period_start: today - chrono::Duration::days(27),
@@ -3008,6 +3028,7 @@ mod tests {
             let mut row = listing(&record).unwrap();
             row.indexed_application_count = Some(total);
             row.perf = recent.map(|apps| home::PerfDigest {
+                year: None,
                 latest_end: today,
                 comparison_recent: Some(home::ComparisonRecent {
                     period_start: today - chrono::Duration::days(27),

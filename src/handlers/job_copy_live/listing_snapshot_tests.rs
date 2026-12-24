@@ -18,6 +18,14 @@ fn fixture(count: usize) -> Index {
         row.indexed_application_count = Some(n % 31);
         row.body_summary = Some(row.summary.clone());
         row.perf = Some(home::PerfDigest {
+            year: Some(tools::YearPerf {
+                to: chrono::NaiveDate::from_ymd_opt(2026, 10, 11).unwrap(),
+                weeks: 4,
+                impressions: 100,
+                clicks: 10,
+                applications: 2,
+                cost_yen: 500,
+            }),
             comparison_recent: None,
             latest_end: chrono::NaiveDate::from_ymd_opt(2026, 10, 15).unwrap(),
             recent_apps: (n % 20) as i64,
@@ -37,6 +45,7 @@ fn fixture(count: usize) -> Index {
                 pipeline: Some("delivery".into()),
                 stage: Some("active".into()),
                 created_at: Some("2026-10-01".into()),
+                profile: Default::default(),
                 assignment: owner_todo::Assignment {
                     acquired: true,
                     consultant: Some("11".into()),
@@ -468,4 +477,12 @@ async fn skipping_the_startup_build_drops_queued_updates() {
         1,
         "索引そのものは変えない"
     );
+    drop(state);
+    // 質問の画面が使う合計を持つ前の控えは、新しくても作り直す。
+    let mut old = fixture(1);
+    old.records[0].perf.as_mut().unwrap().year = None;
+    cache.state.write().await.snapshot = Some(Arc::new(old));
+    assert!(skip_startup_build(&cache, service.hs.clone())
+        .await
+        .is_none());
 }

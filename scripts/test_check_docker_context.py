@@ -3,7 +3,7 @@ import tempfile
 from pathlib import Path
 import unittest
 
-from check_docker_context import ContextError, materialize
+from check_docker_context import ContextError, builder_inputs, materialize
 
 
 class DockerContextTest(unittest.TestCase):
@@ -135,6 +135,20 @@ class DockerContextTest(unittest.TestCase):
         self.dockerfile('WORKDIR nested\nCOPY policy.json config/')
         workdir = materialize(self.repo, self.root)
         self.assertEqual((workdir / 'config/policy.json').read_text(), 'policy')
+
+
+class ConsultingSyncDockerfileTest(unittest.TestCase):
+    """夜の更新だけのイメージ (Dockerfile.consulting-sync) の builder の COPY が、アプリの Dockerfile と同じか。
+
+    同じなら、check_docker_context.py の cargo check (全部の bin を含む) が夜の更新の入力も確かめたことになる。
+    """
+
+    def test_consulting_sync_builder_matches_app(self):
+        repo = Path(__file__).resolve().parent.parent
+        app, app_dir = builder_inputs(repo / 'Dockerfile')
+        night, night_dir = builder_inputs(repo / 'Dockerfile.consulting-sync')
+        self.assertEqual(night, app, 'Dockerfile.consulting-sync の builder の COPY を Dockerfile と同じにしてください')
+        self.assertEqual(night_dir, app_dir)
 
 
 if __name__ == '__main__':

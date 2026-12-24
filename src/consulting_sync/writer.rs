@@ -2075,6 +2075,53 @@ mod tests {
     }
 
     #[test]
+    fn 機械ごと止まった回は次に起きた回が始める前に戻し夜の記録も書き直す() {
+        use crate::consulting_sync::night_log;
+        use crate::consulting_sync::nightly::{recover_at, LockState};
+        let f = big();
+        *f.refuse_copy_chars.borrow_mut() = Some(6_000);
+        let before = f.values("CS_取引");
+        // 前の夜は「動いている」と書いたあと、書く途中で機械ごと止まった (終わりの記録を書けていない)
+        let jst = chrono::FixedOffset::east_opt(9 * 3600).unwrap();
+        let night = now().with_timezone(&jst);
+        block(night_log::append(
+            &f,
+            &night_log::Entry {
+                night: night.date_naive(),
+                result: night_log::RUNNING,
+                reason: String::new(),
+                attempts: 1,
+                woke: night,
+                ended: night,
+                machine: "cron",
+            },
+        ))
+        .unwrap();
+        let plan = big_plan(&f, "new");
+        *f.dead_after.borrow_mut() = Some(7);
+        let e = block(commit_with(&f, &plan, now(), None, 3_000, 2_000.0)).unwrap_err();
+        assert!(matches!(e, WriteError::RollbackFailed(_)), "{e}");
+        assert_ne!(f.values("CS_取引"), before, "半端な表が残っている");
+        // 昼に Trigger Run で起きた (別の起動、31 分以上あと)
+        *f.dead_after.borrow_mut() = None;
+        set_lock_boot(&f, "前の夜の機械");
+        let later = now() + chrono::Duration::hours(10);
+        let r = block(recover_at(&f, later));
+        assert_eq!(r, LockState::Recovered(Recovery::RolledBack));
+        assert_eq!(f.values("CS_取引"), before);
+        assert!(!f
+            .tabs
+            .borrow()
+            .keys()
+            .any(|k| k.starts_with("_consulting_")));
+        let log = f.values(night_log::TAB);
+        assert_eq!(text(&log[1][1]), night_log::STOPPED);
+        assert!(text(&log[1][2]).contains("戻した"));
+        // もう残っていなければ何もしない
+        assert_eq!(block(recover_at(&f, later)), LockState::Clear);
+    }
+
+    #[test]
     fn 前が大きく新しい方が小さい表も分けて戻す() {
         let f = big();
         *f.refuse_copy_chars.borrow_mut() = Some(6_000);

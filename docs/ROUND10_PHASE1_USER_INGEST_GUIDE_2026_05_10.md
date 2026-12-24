@@ -116,8 +116,8 @@ python scripts\upload_to_turso.py
 ```powershell
 Remove-Item -Force out\round8_p0_1_prod\mi_prod.pdf
 $env:BASE_URL="https://hr-hw.onrender.com"
-$env:E2E_EMAIL="s_fujimaki@f-a-c.co.jp"
-$env:E2E_PASS="fac_2026"
+$env:E2E_EMAIL="<自分のアドレス>"
+$env:E2E_PASS="<旧パスワード>"
 npx playwright test _round8_p0_1_prod --project=chromium
 ```
 

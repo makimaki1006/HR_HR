@@ -52,6 +52,8 @@ export default defineConfig({
         'call-practice': fromHere('src/entries/call-practice.tsx'),
         // 求人チェック (2026-11-21): /app/listing-check。案件管理と同じ条件の人にデータを返す
         'listing-check': fromHere('src/entries/listing-check.tsx'),
+        // 日本語の質問に答える (2026-12-24): /app/ask。テスターだけ
+        ask: fromHere('src/entries/ask.tsx'),
       },
     },
   },

@@ -59,7 +59,7 @@ Dockerは既にVite成果物を同じRustランタイムへ同梱する。今回
 | 設定 | 用途・窓口の作業 |
 |---|---|
 | `HUBSPOT_ACCESS_TOKEN` | HubSpotの既存Service Keyをサーバーへ安全に設定する。値を本書・Git・フロント・ログに置かない |
-| `CRM_METADATA_ALLOWED_EMAILS` | ユーザー指定は `s_fujimaki@f-a-c.co.jp`。完全一致の許可リスト。窓口側の既存role設定とは別 |
+| `CRM_METADATA_ALLOWED_EMAILS` | ユーザー指定のアドレス。完全一致の許可リスト。窓口側の既存role設定とは別 |
 | `GOOGLE_OIDC_CLIENT_ID` / `GOOGLE_OIDC_CLIENT_SECRET` | Google Workspace OIDCの既存仕様に従い設定する。実設定・OAuthクライアント作成は未実施 |
 | `GOOGLE_OIDC_REDIRECT_URL` | 対象アプリの `/auth/google/callback`。本番なら `https://hr-hw.onrender.com/auth/google/callback` をGoogle側の承認済みリダイレクトURIにも登録 |
 | `GOOGLE_OIDC_HOSTED_DOMAIN` | `f-a-c.co.jp`。4つのOIDC設定が揃っていることを確認 |
@@ -96,7 +96,7 @@ ADR-017に従いGoogleログインを使用する。テストを通すために�
 3. Rustアプリをビルドして起動する。Viteではなく、Rustが配信する `/app/crm` のJS/CSSを使う。manifestは起動時に読み込むため、フロントのbuild後にサーバーを再起動する。
 4. まず既存のローカルOIDC E2E環境（`tests/e2e/oidc_local/README.md`）で、認証処理を残したアプリ内テストを実施する。テストプロバイダーとテスト本人は実Google本人確認の代替証明ではない。実HubSpotのGETを使う場合はトークンをRustプロセスだけに渡し、テストメールはそのテストプロセスだけの許可リストへ設定する。テスト用Discovery上書きはdebug専用で、本番へ持ち込まない。
 5. 窓口の反映手順でPR・CI・マージ・サーバー設定・デプロイを行い、配信先の起動完了を確認する。秘密値の設定はアプリの環境管理で行う。新DBや既存Tursoへの書き込みを追加する作業は今回の範囲に含めない。
-6. `s_fujimaki@f-a-c.co.jp` が実Googleログインし、上部の「CRM」から画面を開く。「HubSpot連携・速度確認」で実定義を取得し、実名称・選択肢・パイプライン/ステージを確認する。ブラウザ往復の初回・キャッシュ・再取得を測り、パイプライン数などはその時点のHubSpotと照合する（14/190を恒久的な件数として固定しない）。
+6. 指定したアドレスの人が実Googleログインし、上部の「CRM」から画面を開く。「HubSpot連携・速度確認」で実定義を取得し、実名称・選択肢・パイプライン/ステージを確認する。ブラウザ往復の初回・キャッシュ・再取得を測り、パイプライン数などはその時点のHubSpotと照合する（14/190を恒久的な件数として固定しない）。
 7. 未ログイン401、共有/外部パスワード403、許可外OIDCユーザー403、許可ユーザーの成功、キャッシュと再取得、取得失敗時の明示表示を確認する。案件値が架空で、実保存・実発信できないことも確認する。
 
 今回の完了条件は **既存Rustアプリのメニューから開き、本人のGoogleセッションで定義APIを取得し、実名称と往復時間を画面で確認できること**。ここまで通る前に「アプリ組み込み・連携テスト完了」と報告しない。窓口からは反映commit、PR/CI、配信URL、使用したログイン方式、確認した画面と速度、残課題を返してもらう。

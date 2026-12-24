@@ -2198,10 +2198,14 @@ async fn run(ctx: Arc<Ctx>) {
     if !ctx.live() {
         defs = vec![(sheet::DRYRUN, sheet::DRYRUN_HEADERS.to_vec())];
     }
-    if let Err(e) = ctx.sheet.ensure(&defs).await {
-        tracing::warn!(error = ?e, "deal note: 状態シートを開けない。止めます (サービスアカウントを編集者で共有しているか)");
-        return;
-    }
+    // 一時的な失敗で止まらないよう、開けるまで間を空けてやり直す (`bg_retry`)。
+    // 共有の設定の誤りなどで直らないときは、5 回目から error のログが出続ける
+    crate::bg_retry::until_ok("deal_note.sheet_ensure", || async {
+        ctx.sheet.ensure(&defs).await.map_err(|e| {
+            format!("{e:?} (状態シートを開けない。サービスアカウントを編集者で共有しているか)")
+        })
+    })
+    .await;
     // 読むだけ: 前に出した録画は飛ばす
     if !ctx.live() {
         if let Ok(rows) = ctx.sheet.read(sheet::DRYRUN, 7).await {
