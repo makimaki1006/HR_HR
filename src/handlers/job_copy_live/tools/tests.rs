@@ -291,6 +291,13 @@ async fn conditions_are_checked_against_the_known_lists() {
     })
     .await;
     assert_eq!(a.rows.len(), 2);
+    // 設備の運転も職種として探す（ドライバーは数えない。知らない言葉として外して、全部を数えることもしない）。
+    let a = run(AppliedQuery {
+        occupation: word("設備運転"),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!((a.rows.len(), a.unused.len()), (0, 0));
     let a = run(AppliedQuery {
         company: word("架空運輸7803"),
         occupation: word("運転手"),
@@ -404,6 +411,11 @@ async fn similar_offers_the_sister_contract_that_has_the_listings() {
     };
     let a = run(["9", "9"]).unwrap();
     assert_eq!((a.choices.len(), a.choices[0].id.as_str()), (1, "802"));
+    assert!(
+        a.choices[0].note.contains("求人 1件（奈良県）"),
+        "{}",
+        a.choices[0].note
+    );
     assert!(a.choices_reason.unwrap().contains("架空の案件801"));
     assert!(matches!(run(["9", "8"]), Err(ToolError::Cannot(_))));
 }

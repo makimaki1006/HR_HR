@@ -541,6 +541,26 @@ pub(crate) async fn run(
     compare(&base, deal, owner, query, corporations.as_ref())
 }
 
+/// 勤務地の市区町村を、求人の多い順に 2 つまで。別の営業所の契約だと気づけるようにする。
+fn places(rows: &[&Listing]) -> String {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for row in rows {
+        let city = row.municipality.as_deref().unwrap_or("");
+        let place = format!("{}{city}", row.prefecture.as_deref().unwrap_or(""));
+        if !place.is_empty() {
+            *counts.entry(place).or_default() += 1;
+        }
+    }
+    let mut counts: Vec<(String, usize)> = counts.into_iter().collect();
+    counts.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let rest = counts.len().saturating_sub(2);
+    let names: Vec<String> = counts.into_iter().take(2).map(|(name, _)| name).collect();
+    match (names.is_empty(), rest) {
+        (true, _) => "勤務地の記録なし".into(),
+        (_, 0) => names.join("・"),
+        _ => format!("{} ほか{rest}か所", names.join("・")),
+    }
+}
 /// 同じ会社の別の契約のうち、（その職種の）求人が付いているもの。契約中・新しい順。
 fn sister_choices(
     base: &Base,
@@ -549,16 +569,20 @@ fn sister_choices(
     company_key: &dyn Fn(&Deal) -> String,
 ) -> Vec<AskChoice> {
     let own = company_key(deal);
-    let mut found: BTreeMap<&str, (Contract, usize)> = BTreeMap::new();
+    let mut found: BTreeMap<&str, (Contract, Vec<&Listing>)> = BTreeMap::new();
     for row in &base.index.records {
         let Some(c) = base.contract(row).filter(|c| c.deal.id != deal.id) else {
             continue;
         };
         if company_key(c.deal) == own && word.is_none_or(|w| occupation::matches(row, w)) {
-            found.entry(c.deal.id.as_str()).or_insert((c, 0)).1 += 1;
+            found
+                .entry(c.deal.id.as_str())
+                .or_insert((c, vec![]))
+                .1
+                .push(row);
         }
     }
-    let mut found: Vec<(Contract, usize)> = found.into_values().collect();
+    let mut found: Vec<(Contract, Vec<&Listing>)> = found.into_values().collect();
     found.sort_by(|(a, _), (b, _)| {
         (b.active, &b.deal.created_at, &a.deal.id).cmp(&(a.active, &a.deal.created_at, &b.deal.id))
     });
@@ -569,8 +593,10 @@ fn sister_choices(
             id: c.deal.id.clone(),
             label: c.deal.name.clone().unwrap_or_else(|| base.company(c.deal)),
             note: format!(
-                "{}・求人 {listings}件・{}",
+                "{}・求人 {}件（{}）・{}",
                 base.company(c.deal),
+                listings.len(),
+                places(&listings),
                 if c.active {
                     "契約中"
                 } else {

@@ -141,7 +141,7 @@ const PART_DAYS: i64 = 10;
 /// 1 つの質問で同時に読む区切りの数。
 const PARTS_AT_ONCE: usize = 4;
 /// HubSpot を同時に呼ぶ数（プロセス全体）。直近の応募と古い応募で枠を分け、長い期間の質問が、
-/// よく聞かれる直近 30 日の質問を待たせないようにする。検索の枠は CRM の画面と分け合うため、増やしすぎない。
+/// よく聞かれる直近 30 日の質問を待たせないようにする。どちらも「背景」の優先度で並ぶ。
 const CALLS_AT_ONCE: usize = 6;
 /// 覚えておく区切りの数（400 日分）。
 const PARTS_KEPT: usize = 40;
@@ -319,6 +319,11 @@ async fn part(service: &JobReadService, part: i64) -> Result<(Arc<Vec<App>>, Str
     if let Some(p) = slot.as_ref().filter(|p| p.at.elapsed() < APPS_TTL) {
         return Ok((p.apps.clone(), p.read_at.clone()));
     }
+    // 件数が多いので、HubSpot の順番待ちではほかの画面の操作を先に通す。
+    let service = &JobReadService {
+        hs: service.hs.background(),
+        ..service.clone()
+    };
     let from = NaiveDate::default() + chrono::Duration::days(part * PART_DAYS);
     let to = from + chrono::Duration::days(PART_DAYS - 1);
     let turn = if to >= today() - Days::new(30) {
@@ -952,3 +957,7 @@ pub(super) fn jst_minute(at: &str) -> String {
         .map(|(t, jst)| t.with_timezone(&jst).format("%-m/%-d %H:%M").to_string())
         .unwrap_or_default()
 }
+
+#[cfg(test)]
+#[path = "applied_tests.rs"]
+mod tests;

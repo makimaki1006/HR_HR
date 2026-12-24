@@ -6,9 +6,12 @@
 //!
 //! 見る文字は、Indeed に出している職種名（AirWork は「職種」）→ 求人票の「職種」→ 求人名の順。
 use super::*;
+use regex::Regex;
+use std::sync::LazyLock;
 
 /// 表に出す区分の名前。2 で決めたものは大まかだと分かるようにする。
 pub(crate) fn of_text(text: &str) -> Option<String> {
+    let text = &without_machines(text);
     super::moves::job_kind(text)
         .map(str::to_owned)
         .or_else(|| crate::handlers::job_copy_live::apply_reasons::classify(text).map(coarse))
@@ -99,10 +102,53 @@ const SAME: [Same; 14] = [
     (&["配車"], &["配車係"]),
     (&["運行管理"], &["運行管理者"]),
 ];
+/// 「設備運転」「機械の運転」「インフラの運転・点検」のような、乗り物でない運転の言葉を除いた文字。
+/// ドライバーに数えないため。本物の求人にある言い方から決めた（仮）。
+fn without_machines(text: &str) -> String {
+    static MACHINES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"試運転|(?:設備|施設|機械|機器|装置|プラント|ボイラー?|コンベ[アヤ]ー?|クレーン|デリック|重機|建機",
+            r"|ライン|炉|ポンプ|発電機?|マシン)(?:等|など)?[の・･、/\s]?(?:操作|監視|点検|保守)?[の・･、/\s]?運転(?:手|士)?",
+        ))
+        .expect("固定の正規表現")
+    });
+    // 「運転・監視」「運転管理」。乗り物の言葉があれば、車の点検などなので除かない。
+    static WATCHING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"運転[・･、/\s]?(?:監視|点検|管理|操作)").expect("固定の正規表現")
+    });
+    const VEHICLES: [&str; 9] = [
+        "車",
+        "トラック",
+        "バス",
+        "ダンプ",
+        "ローリー",
+        "タクシー",
+        "ハイヤー",
+        "ドライバー",
+        "配送",
+    ];
+    if !text.contains("運転") {
+        return text.to_owned();
+    }
+    let text: String = text.nfkc().collect();
+    let rest = MACHINES.replace_all(&text, "");
+    if VEHICLES.iter().any(|w| rest.contains(w)) {
+        rest.into_owned()
+    } else {
+        WATCHING.replace_all(&rest, "").into_owned()
+    }
+}
+/// 機械・設備の運転の言葉（「機械の運転」を職種として聞いている）。
+pub(crate) fn operates_machines(word: &str) -> bool {
+    without_machines(word) != word.nfkc().collect::<String>()
+}
 /// 言葉の終わりにある言い方の、前の言葉・探す言葉・その言い方のまま探してよいか。
 /// 「トラック運転手」は（トラック, 運転など, true）。
 fn same(word: &str) -> Option<(String, &'static [&'static str], bool)> {
     let word = normalize(word);
+    if operates_machines(&word) {
+        return None;
+    }
     SAME.iter()
         .flat_map(|(search, asked)| {
             let search = *search;
@@ -137,6 +183,7 @@ pub(super) fn known(records: &[Listing], word: &str) -> bool {
     let needle = normalize(word);
     of_text(word).is_some()
         || same(word).is_some()
+        || operates_machines(word)
         || records.iter().any(|r| {
             [&r.summary.occupation, &r.summary.job_kind]
                 .into_iter()
@@ -152,10 +199,12 @@ pub(super) fn matches(row: &Listing, word: &str) -> bool {
         return true;
     }
     let same = same(word);
-    let exact = same.as_ref().is_none_or(|(_, _, exact)| *exact);
+    let exact = same.as_ref().is_some_and(|(_, _, exact)| *exact);
     let hit = |text: &str| {
-        exact && text.contains(&needle)
+        same.is_none() && text.contains(&needle)
+            || exact && without_machines(text).contains(&needle)
             || same.as_ref().is_some_and(|(head, search, _)| {
+                let text = without_machines(text);
                 text.contains(head.as_str()) && search.iter().any(|w| text.contains(w))
             })
     };
@@ -221,6 +270,23 @@ mod tests {
         assert!(matches(&job("学校の調理"), "コック"));
         assert!(!matches(&job("架空コックの品質管理"), "コック"));
         assert!(matches(&job("大型トラックドライバー"), "トラック運転手"));
+        // 工場の設備・機械の運転は、ドライバーに数えない。
+        for title in [
+            "製紙工場の設備運転スタッフ",
+            "機械の運転・監視",
+            "ボイラー運転",
+            "施設運転スタッフ",
+            "環境インフラの運転・点検スタッフ",
+            "下水処理場運転監視",
+            "試運転まで担う電気設計",
+        ] {
+            assert!(!matches(&job(title), "ドライバー"), "{title}");
+            assert!(!matches(&job(title), "運転"), "{title}");
+        }
+        assert!(matches(&job("製紙工場の設備運転スタッフ"), "設備運転"));
+        assert!(matches(&job("機械を運ぶ大型車の運転"), "運転手"));
+        assert!(matches(&job("設備運転・配送ドライバー"), "運転手"));
+        assert!(matches(&job("ダンプの運転・点検"), "運転手"));
     }
     #[test]
     fn kinds_come_from_the_existing_tables() {
