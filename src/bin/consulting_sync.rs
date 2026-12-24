@@ -261,9 +261,21 @@ async fn run_nightly(
         }
         _ => None,
     };
+    // 突き合わせ用 (書かない回だけ): 前の夜の表を、前に流した回の `--nightly-dump` から読む (2 夜続けて流す確かめ)
+    let previous_dump = match std::env::var("CONSULTING_SYNC_PREVIOUS_DUMP") {
+        Ok(path) if !path.trim().is_empty() && !trial => match load_dump(path.trim()) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("前の夜の出力を読めません: {e}");
+                std::process::exit(2)
+            }
+        },
+        _ => None,
+    };
     let reader = ExtrasFrom {
         main: &api,
         extras: extras_api.as_ref(),
+        previous: previous_dump.as_ref(),
     };
     let started = std::time::Instant::now();
     match nightly::build(&cfg, &reader, hubspot, &zoom, chrono::Utc::now()).await {
@@ -455,10 +467,57 @@ async fn trial_digests() {
     }
 }
 
-/// 読むだけの回で、台帳のタブ (`extras::TABS`) だけを別のシートから読む。書く呼び出しは断る
+/// `--nightly-dump` の表 (名前 → 表)
+type Dump = std::collections::HashMap<String, rust_dashboard::consulting_sync::Table>;
+
+fn load_dump(path: &str) -> Result<Dump, String> {
+    let v: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(
+        std::fs::File::open(path).map_err(|e| e.to_string())?,
+    ))
+    .map_err(|e| e.to_string())?;
+    let mut out = Dump::new();
+    for (n, t) in v
+        .get("tables")
+        .and_then(serde_json::Value::as_object)
+        .ok_or("tables がありません")?
+    {
+        let strs = |x: Option<&serde_json::Value>| -> Vec<String> {
+            x.and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|c| c.as_str().unwrap_or_default().to_string())
+                .collect()
+        };
+        let rows = t
+            .get("rows")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|r| strs(Some(r)))
+            .collect();
+        out.insert(
+            n.clone(),
+            rust_dashboard::consulting_sync::Table {
+                cols: strs(t.get("cols")),
+                rows,
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// 読むだけの回で、台帳のタブ (`extras::TABS`) だけを別のシートから読む。
+/// `previous` があれば、そこにある表は前に流した回の出力から読む (数の列はシートと同じにそろえる)。書く呼び出しは断る
 struct ExtrasFrom<'a> {
     main: &'a rust_dashboard::consulting_sync::writer::GoogleSheets,
     extras: Option<&'a rust_dashboard::consulting_sync::writer::GoogleSheets>,
+    previous: Option<&'a Dump>,
+}
+
+impl ExtrasFrom<'_> {
+    fn read_only(&self) -> bool {
+        self.extras.is_some() || self.previous.is_some()
+    }
 }
 
 impl rust_dashboard::consulting_sync::writer::SheetApi for ExtrasFrom<'_> {
@@ -486,11 +545,19 @@ impl rust_dashboard::consulting_sync::writer::SheetApi for ExtrasFrom<'_> {
         title: &str,
     ) -> Result<Vec<Vec<serde_json::Value>>, rust_dashboard::consulting_sync::writer::WriteError>
     {
+        use rust_dashboard::consulting_sync::writer::{cells, to_table};
         match self.extras {
             Some(x) if rust_dashboard::consulting_sync::extras::TABS.contains(&title) => {
                 x.read(title).await
             }
-            _ => self.main.read(title).await,
+            _ => match self.previous.and_then(|p| p.get(title)) {
+                Some(t) => {
+                    // 書いたときと同じ値にする (数の列は数で書く。どの列が数かは今のシートから)
+                    let numeric = to_table(&self.main.read(title).await?).1;
+                    Ok(cells(t, &numeric))
+                }
+                None => self.main.read(title).await,
+            },
         }
     }
     async fn put(
@@ -499,10 +566,10 @@ impl rust_dashboard::consulting_sync::writer::SheetApi for ExtrasFrom<'_> {
         first_row: usize,
         rows: &[Vec<serde_json::Value>],
     ) -> Result<(), rust_dashboard::consulting_sync::writer::WriteError> {
-        if self.extras.is_some() {
+        if self.read_only() {
             return Err(
                 rust_dashboard::consulting_sync::writer::WriteError::Stopped(
-                    "台帳のタブを別のシートから読む回は書きません".into(),
+                    "台帳のタブか前の夜の表を別の所から読む回は書きません".into(),
                 ),
             );
         }
@@ -512,10 +579,10 @@ impl rust_dashboard::consulting_sync::writer::SheetApi for ExtrasFrom<'_> {
         &self,
         requests: &[serde_json::Value],
     ) -> Result<serde_json::Value, rust_dashboard::consulting_sync::writer::WriteError> {
-        if self.extras.is_some() {
+        if self.read_only() {
             return Err(
                 rust_dashboard::consulting_sync::writer::WriteError::Stopped(
-                    "台帳のタブを別のシートから読む回は書きません".into(),
+                    "台帳のタブか前の夜の表を別の所から読む回は書きません".into(),
                 ),
             );
         }

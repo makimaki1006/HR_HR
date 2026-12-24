@@ -281,6 +281,8 @@ pub(crate) struct Sig {
     application: bool,
     resched: bool,
     scheduling: bool,
+    /// 保存済みの MiniMax の読み (`_llm`) が付いているか (前の夜と数を比べる)
+    has_llm: bool,
 }
 
 impl Sig {
@@ -319,6 +321,7 @@ impl Sig {
             application: flag("_application"),
             resched: flag("_resched"),
             scheduling: flag("_scheduling"),
+            has_llm: raw.get("_llm").is_some_and(Value::is_object),
         }
     }
 }
@@ -1106,8 +1109,10 @@ pub async fn build_c3(
     let mut sig_order: Vec<String> = Vec::new();
     let mut signals: HashMap<String, Sig> = HashMap::new();
     let llm = llm_enabled();
+    let mut prev_llm = 0usize;
     jsonl_each(arts.get(A_SIGNALS), |v| {
         let s = Sig::new(&v, llm);
+        prev_llm += usize::from(s.has_llm);
         let id = s.id.clone();
         if signals.insert(id.clone(), s).is_none() {
             sig_order.push(id);
@@ -1187,6 +1192,7 @@ pub async fn build_c3(
             h
         })
         .collect();
+    let now_llm = sig_order.iter().filter(|m| signals[*m].has_llm).count();
     out.artifacts.insert(
         A_SIGNALS.into(),
         sig_order
@@ -1896,6 +1902,13 @@ pub async fn build_c3(
             super::state::lines(r.id_topic_conflicts.borrow().values()),
         );
     }
+    // 保存済みの読みが別の原因でまた効かなくなっても書かないように、前の夜と比べる (行の数だけでは種類が消えても通る)
+    out.write_blockers.extend(kept_reads_blockers(
+        prev_llm,
+        now_llm,
+        arts.get(A_MAIL_HISTORY).as_deref(),
+        &out.tables[TAB_HISTORY],
+    ));
     for n in [TAB_HISTORY, TAB_MAIL_DATES, TAB_ZOOM] {
         if let Err(e) =
             super::write_ready(n, &out.tables[n], previous, super::WriteKind::Rebuilt, true)
@@ -1909,6 +1922,62 @@ pub async fn build_c3(
     out.took_secs = started.elapsed().as_secs();
     super::mark("c3.end");
     Ok(out)
+}
+
+/// 1 晩で減ってよい割合 (Python の書く直前の下限と同じ 1%)
+const KEEP_RATIO: f64 = 0.99;
+
+/// 保存済みの MiniMax の読みと、それで種類の付いたメールの行が、前の夜より 1% を超えて減ったら止める理由。
+/// - `prev_llm` / `now_llm`: 1 通ごとの読み (`mail_history_signals.jsonl`) のうち `_llm` が付いた数
+/// - `prev_history`: 前の夜の `mail_history.jsonl` (`CS_日次状態` の中。毎晩作り直す)。行の数と「種類なし」以外の行の数を比べる
+///
+/// 前の夜の値が無い (初めての回)・0 のときは比べない。シートの行数とは比べない (Rust はメールの 2 表を書かないので、
+/// シートには古い行数が残る)。
+fn kept_reads_blockers(
+    prev_llm: usize,
+    now_llm: usize,
+    prev_history: Option<&str>,
+    history: &Table,
+) -> Vec<String> {
+    let dropped =
+        |before: usize, now: usize| before > 0 && (now as f64) < before as f64 * KEEP_RATIO;
+    let kinded = |k: &str| !k.is_empty() && k != NO_KIND;
+    let mut out = Vec::new();
+    if dropped(prev_llm, now_llm) {
+        out.push(format!(
+            "保存済みの MiniMax のメールの読みが前の夜より 1% を超えて減りました ({prev_llm} → {now_llm} 通)"
+        ));
+    }
+    let Some(text) = prev_history else {
+        return out;
+    };
+    let (mut rows, mut with_kind) = (0usize, 0usize);
+    for l in text.lines().filter(|l| !l.trim().is_empty()) {
+        rows += 1;
+        if serde_json::from_str::<Value>(l).is_ok_and(|v| kinded(&sv(&v, "種類"))) {
+            with_kind += 1;
+        }
+    }
+    let ki = history.cols.iter().position(|c| c == "種類");
+    let now_kind = ki.map_or(0, |i| {
+        history
+            .rows
+            .iter()
+            .filter(|r| r.get(i).is_some_and(|k| kinded(k)))
+            .count()
+    });
+    if dropped(rows, history.rows.len()) {
+        out.push(format!(
+            "{TAB_HISTORY} の行が前の夜より 1% を超えて減りました ({rows} → {} 行)",
+            history.rows.len()
+        ));
+    }
+    if dropped(with_kind, now_kind) {
+        out.push(format!(
+            "{TAB_HISTORY} の種類の付いた行が前の夜より 1% を超えて減りました ({with_kind} → {now_kind} 行)"
+        ));
+    }
+    out
 }
 
 fn with_cols(rows: Vec<Vec<(&'static str, String)>>, cols: &[&str]) -> Table {
@@ -2179,6 +2248,46 @@ mod assoc_tests {
         let line = json!({"id": "m1", "_llm": {"kind": "MTG予定", "v": 1, "hash": h}}).to_string();
         assert!(kept_llm(&line, "件名", "本文").is_some());
         assert!(kept_llm(&line, "件名", "変わった本文").is_none());
+    }
+
+    #[test]
+    fn 保存済みの読みが効かなくなった夜は書かない() {
+        use super::{kept_reads_blockers, Table, NO_KIND};
+        // 前の夜: 100 行 (種類の付いた行 90、種類なし 10)、読みの付いたメール 50 通
+        let row = |kind: &str| vec!["d1".to_string(), kind.to_string()];
+        let table = |kinded: usize, none: usize| Table {
+            cols: vec!["deal_id".into(), "種類".into()],
+            rows: (0..kinded)
+                .map(|_| row("MTG実施"))
+                .chain((0..none).map(|_| row(NO_KIND)))
+                .collect(),
+        };
+        let prev = (0..100)
+            .map(|i| {
+                let k = if i < 90 { "MTG実施" } else { NO_KIND };
+                format!("{}\n", json!({"deal_id": "d1", "種類": k}))
+            })
+            .collect::<String>();
+        let stop = |llm: usize, t: &Table| kept_reads_blockers(50, llm, Some(&prev), t);
+        // 1. 行が 2% 減る (1% の下限は書く表だけを見ていたので止まらなかった)
+        assert!(stop(50, &table(88, 10))
+            .iter()
+            .any(|e| e.contains("行が前の夜より")));
+        // 2. 行が約 2 割減る
+        assert!(!stop(50, &table(72, 8)).is_empty());
+        // 3. 行は減らず、種類の付いた行が「種類なし」になる
+        let e = stop(50, &table(80, 20));
+        assert!(e.iter().any(|e| e.contains("種類の付いた行")), "{e:?}");
+        assert_eq!(e.len(), 1, "行の数では止めない: {e:?}");
+        // 4. 保存済みの読みの一部が欠ける (表はまだ変わらない)
+        let e = stop(45, &table(90, 10));
+        assert!(e.iter().any(|e| e.contains("読みが前の夜より")), "{e:?}");
+        // 通る: 変わらない・1% 以内・増える・前の夜の値が無い・前の夜が 0
+        assert!(stop(50, &table(90, 10)).is_empty());
+        assert!(kept_reads_blockers(1000, 991, Some(&prev), &table(90, 10)).is_empty());
+        assert!(stop(60, &table(95, 20)).is_empty());
+        assert!(kept_reads_blockers(0, 0, None, &table(0, 0)).is_empty());
+        assert!(kept_reads_blockers(0, 0, Some(""), &table(0, 0)).is_empty());
     }
 
     #[test]
