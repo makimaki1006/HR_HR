@@ -50,9 +50,18 @@ pattern!(
 // 「応募者より返信がございました」のような、来たのが応募でないもの。
 pattern!(
     ANSWER,
-    "返信|連絡|回答|返答|質問|希望|辞退|キャンセル|日程|書類|履歴書|経歴書|記載|調整|接触|作成|シート"
+    "返信|連絡|回答|返答|質問|問い?合わ?せ|希望|辞退|キャンセル|日程|書類|履歴書|経歴書|記載|調整|接触|作成|シート|通知|ありがとう|以上"
 );
-pattern!(NEW_ONE, r"(?:新た|新規|追加)[^。\n]{0,16}?応募");
+pattern!(
+    NEW_ONE,
+    r"(?:新た|新規|追加(?:で|の|応募))[^。\n]{0,16}?応募"
+);
+// 応募が来たと読める言葉の後に続いたら、知らせではないもの（これからの話・ほかのメールで知らせた話）。
+pattern!(
+    NOT_NEWS,
+    r"^(?:ら|際|場合|時|とき|かと|[^。\n]{0,8}?(?:連絡|報告|案内|お知らせ)(?:が|を)(?:でき|出来)|[^。]{0,8}?別途[^。]{0,16}?(?:済|しており))"
+);
+pattern!(FUTURE, "今後|来月|来週|来年|次回");
 // 件名だけで応募の知らせと分かるもの。
 pattern!(
     SUBJECT,
@@ -68,6 +77,8 @@ pattern!(DOCUMENTS, r"書類|履歴書|経歴書");
 pattern!(ARRANGED, r"面接の?設定|当日は");
 // 数字の定期報告。応募の数が書いてあっても、どの応募かは分からない。
 pattern!(PERIODIC, "週次|週報|月次|数値|数字");
+pattern!(FIGURES, "表示回数|クリック(?:数|率)|閲覧数|応募開始数");
+pattern!(MEETING, r"(?i)ミーティング|打ち?合わ?せ|mtg");
 pattern!(TOTAL, "合計|累計|総応募|これまで");
 pattern!(REPLY, r"(?i)^\s*(?:re|fw|fwd)\s*[:：]");
 pattern!(ABOUT, "応募|面接|選考|書類|求職者|候補者|内定");
@@ -226,6 +237,8 @@ pub(super) struct Content {
     count: Option<usize>,
     /// 書いてある人の年齢・性別。
     looks: Vec<Look>,
+    /// 件名だけでは応募の知らせと分からないとき、知らせだと分かる本文の一文。
+    pub(super) said: Option<String>,
     /// 応募した日が「本日」= 0、「昨日」= 1。
     days_before: Option<i64>,
 }
@@ -301,9 +314,8 @@ fn arrivals(text: &str) -> Vec<usize> {
         // 「応募の状況で気になる点がございましたら」のような、これからの話。
         .filter(|m| {
             let next = &text[m.end()..];
-            !["ら", "際", "場合", "時", "とき"]
-                .iter()
-                .any(|w| next.starts_with(w))
+            !NOT_NEWS.is_match(next)
+                && !FUTURE.is_match(sentence(text, m.start()))
                 // 「先日ご応募いただきました○○様より」は、前に来た人の話。
                 && (!m.as_str().ends_with("きました")
                     || next.trim_start().is_empty()
@@ -315,7 +327,7 @@ fn arrivals(text: &str) -> Vec<usize> {
         .collect();
     found.extend(NEW_ONE.find_iter(text).filter_map(|m| {
         let next: String = text[m.end()..].chars().take(10).collect();
-        (!["獲得", "増", "向け", "目指"]
+        (!["獲得", "増", "向け", "目指", "ましたら", "あれば", "次第"]
             .iter()
             .any(|w| next.contains(w)))
         .then_some(m.start())
@@ -344,7 +356,10 @@ pub(super) fn content(subject: &str, text: &str) -> Option<Content> {
     } else if !news.is_empty() {
         Kind::Maybe
     } else if !reply && SUBJECT.is_match(&subject) {
-        if DOCUMENTS.is_match(&body) || ARRANGED.is_match(&body) {
+        if MEETING.is_match(&body) && !SHEET.is_match(own) && !TRAIT.is_match(&body) {
+            // 件名が前の知らせのままで、本文は打ち合わせのお礼だけ。
+            Kind::About
+        } else if DOCUMENTS.is_match(&body) || ARRANGED.is_match(&body) {
             Kind::Maybe
         } else {
             Kind::Report
@@ -356,7 +371,7 @@ pub(super) fn content(subject: &str, text: &str) -> Option<Content> {
     } else {
         return None;
     };
-    if kind == Kind::Report && PERIODIC.is_match(&subject) {
+    if kind == Kind::Report && (PERIODIC.is_match(&subject) || FIGURES.is_match(&body)) {
         kind = Kind::Maybe;
     }
     let clients: Vec<String> = honored(address).map(|(n, _)| n).collect();
@@ -393,6 +408,16 @@ pub(super) fn content(subject: &str, text: &str) -> Option<Content> {
         .filter(|c| c.get(2).is_none())
         .filter_map(|c| c[1].parse().ok())
         .max();
+    let plain = reply || !subject.contains("応募");
+    let said = news.iter().find(|at| !total(at)).filter(|_| plain);
+    let said = said.map(|at| {
+        let line = sentence(&body, *at).split("http").next().unwrap_or("");
+        let line = line.trim_start().trim_start_matches("また、");
+        line.trim_matches(|c: char| c.is_whitespace() || "・→※＜<＞>*:：(（、,".contains(c))
+            .chars()
+            .take(80)
+            .collect()
+    });
     let looks = looks(&body);
     let listed = looks.len().max(GENDER.find_iter(&body).count());
     Some(Content {
@@ -404,6 +429,7 @@ pub(super) fn content(subject: &str, text: &str) -> Option<Content> {
         people,
         count: written.or((listed > 0).then_some(listed)),
         looks,
+        said,
         days_before: if TODAY.is_match(&body) {
             Some(0)
         } else {
@@ -484,8 +510,10 @@ fn names(name: &str, mail: &Content) -> bool {
 /// 応募 1 件の、顧客への報告の手がかり。`usize` は渡したメールの番号。
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Evidence {
-    /// 応募のあとに、この応募の知らせか、その人の名前が入った連絡がある。
-    Mail,
+    /// 応募のあとに、その人の名前が入った連絡がある。
+    Named(usize),
+    /// 応募のあとに、この応募のことでしかあり得ない、名前の無い知らせがある。
+    Told(usize),
     /// 選考が進んでいる。
     Stage,
     /// 知らせはあるが、この応募のことか決めきれない。
@@ -501,8 +529,8 @@ struct Slot<'a> {
     mail: usize,
     who: BTreeSet<&'a str>,
 }
-/// 1 人分ずつを応募者に割り当て、埋まった数と、埋まらなかったものを返す。`without` の人には当てない。
-fn assign(slots: &[Slot], without: Option<&str>) -> (usize, Vec<usize>) {
+/// 1 人分ずつを応募者に割り当て、当てた人（→ 何番目か）と、埋まらなかったものを返す。`without` の人には当てない。
+fn assign<'a>(slots: &'a [Slot], without: Option<&str>) -> (BTreeMap<&'a str, usize>, Vec<usize>) {
     fn place<'a>(
         slots: &'a [Slot],
         n: usize,
@@ -526,7 +554,7 @@ fn assign(slots: &[Slot], without: Option<&str>) -> (usize, Vec<usize>) {
     let free: Vec<usize> = (0..slots.len())
         .filter(|n| !place(slots, *n, without, &mut BTreeSet::new(), &mut taken))
         .collect();
-    (slots.len() - free.len(), free)
+    (taken, free)
 }
 /// 応募（応募の日と人）ごとの手がかり。`mails` は案件のメール（古い順）。
 pub(super) fn evidence(
@@ -555,14 +583,14 @@ pub(super) fn evidence(
         })
         .collect();
     // 名前で結び付いた人。
-    let mut told: BTreeSet<&str> = BTreeSet::new();
+    let mut told: BTreeMap<&str, usize> = BTreeMap::new();
     let mut slots: Vec<Slot> = vec![];
     let mut check: Vec<Option<usize>> = vec![None; apps.len()];
     let mut earlier: Vec<Option<usize>> = vec![None; apps.len()];
     for (n, (at, mail)) in mails.iter().enumerate() {
         for (i, first) in named.iter().enumerate() {
             if *first == Some(n) {
-                told.insert(&keys[i]);
+                told.entry(&keys[i]).or_insert(n);
             }
         }
         if mail.kind == Kind::About {
@@ -575,7 +603,7 @@ pub(super) fn evidence(
         };
         // この知らせより前に入った、まだ名前では知らせの無い応募。
         let waiting: Vec<usize> = (0..apps.len())
-            .filter(|i| day >= apps[*i].0 && created(*i) <= *at && !told.contains(&*keys[*i]))
+            .filter(|i| day >= apps[*i].0 && created(*i) <= *at && !told.contains_key(&*keys[*i]))
             .collect();
         // 直近の応募者の誰とも合わない名前。
         let unknown: Vec<&String> = mail
@@ -651,18 +679,18 @@ pub(super) fn evidence(
         }
     }
     // その人を外すと埋まらない知らせが出るなら、その人は知らせてある。
-    let sure: BTreeSet<&str> = keys
+    let sure: BTreeMap<&str, usize> = filled
         .iter()
-        .map(String::as_str)
-        .filter(|who| slots.iter().any(|s| s.who.contains(who)))
-        .filter(|who| assign(&slots, Some(who)).0 < filled)
+        .filter(|(who, _)| assign(&slots, Some(who)).0.len() < filled.len())
+        .map(|(who, slot)| (*who, slots[*slot].mail))
         .collect();
-    told.extend(sure);
     (0..apps.len())
         .map(|i| {
             let stage = apps[i].1.stage.as_str();
-            if told.contains(&*keys[i]) {
-                Evidence::Mail
+            if let Some(n) = told.get(&*keys[i]) {
+                Evidence::Named(*n)
+            } else if let Some(n) = sure.get(&*keys[i]) {
+                Evidence::Told(*n)
             } else if PROGRESSED.contains(&stage) {
                 Evidence::Stage
             } else if let Some(n) = check[i] {
