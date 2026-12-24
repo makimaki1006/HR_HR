@@ -22,11 +22,14 @@ describe('GuideView with the real guide data', () => {
 
   it('renders concrete text values', () => {
     expect(html).toContain('<h2 class="guide__heading guide__heading--title">📖 取扱説明書</h2>');
-    expect(html).toContain('この地域の求人市場の全体像');
-    expect(html).toContain('📈 トレンド → 外部比較');
+    expect(html).toContain('地域の求人・賃金・人口の統計を見る');
+    expect(html).toContain('調べる → 採用市場');
     expect(html).toContain('src="/static/guide/trend_tokyo.png"');
     expect(html).toContain('alt="トレンド: 東京都"');
-    expect(html).toContain('HW掲載求人のみが対象です');
+    expect(html).toContain('ハローワーク掲載分が対象');
+    expect(html).toContain('「採用市場」はIndeedの集計データ');
+    expect(html).toContain('「媒体分析」はアップロードした');
+    expect(html).not.toContain('全9タブ');
   });
 
   it('marks the first index column as half width and the last row without separator', () => {

@@ -71,7 +71,7 @@ pub struct NavResponse {
     pub is_admin: bool,
     /// コンサル側の自動化を見せてよいテスターか (`auth::consulting_testers`)。
     pub consulting_tester: bool,
-    /// ヘッダー右側: ガイド (?) / 管理 (admin のみ) / 設定 / ログアウト。
+    /// ヘッダー右側: 管理 (admin のみ) / 設定 / ログアウト。
     pub header_links: Vec<NavItem>,
     /// 旧ナビの表示順。hidden の項目も含む (React は hidden=false だけ描く)。
     pub items: Vec<NavItem>,
@@ -606,7 +606,7 @@ pub fn is_admin(config: &AppConfig, user_email: &str) -> bool {
         .any(|a| a.eq_ignore_ascii_case(user_email))
 }
 
-/// ヘッダー右側のリンク。旧シェルの並び (? / 管理 / 設定 / ログアウト) と同じ。
+/// ヘッダー右側のリンク。旧シェルの並び (管理 / 設定 / ログアウト) と同じ。
 pub fn header_links(is_admin: bool) -> Vec<NavItem> {
     let link = |id: &str, label: &str, title: Option<&str>, kind: NavKind, href: &str| NavItem {
         id: id.to_string(),
@@ -619,13 +619,7 @@ pub fn header_links(is_admin: bool) -> Vec<NavItem> {
         hidden_reason: None,
         hidden_since: None,
     };
-    let mut v = vec![link(
-        "guide",
-        "?",
-        Some("使い方ガイド"),
-        NavKind::LegacyTab,
-        &legacy_tab_href("/tab/guide"),
-    )];
+    let mut v = Vec::new();
     if is_admin {
         v.push(link(
             "admin",
@@ -1008,15 +1002,14 @@ mod tests {
                 .map(|l| (l.id.as_str(), l.label.as_str(), l.href.as_str()))
                 .collect::<Vec<_>>(),
             vec![
-                ("guide", "?", "/?tab=/tab/guide"),
                 ("admin", "管理", "/admin/usage"),
                 ("settings", "設定", "/my/profile"),
                 ("logout", "ログアウト", "/logout"),
             ]
         );
-        assert_eq!(admin[1].title.as_deref(), Some("利用状況・ユーザー管理"));
+        assert_eq!(admin[0].title.as_deref(), Some("利用状況・ユーザー管理"));
         let user = header_links(false);
-        assert_eq!(ids(&user), ["guide", "settings", "logout"]);
+        assert_eq!(ids(&user), ["settings", "logout"]);
         assert!(user.iter().all(|l| !l.hidden));
     }
 

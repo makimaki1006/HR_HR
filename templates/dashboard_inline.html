@@ -11,7 +11,39 @@
     <link rel="stylesheet" href="/static/css/dashboard.css?v={{ASSET_V}}">
     <script>
     // Leaflet 遅延ローダー（地図タブ初回表示時にのみロード）
-    window.ensureLeaflet=(function(){var p=null;return function(){if(window.L)return Promise.resolve();if(p)return p;p=new Promise(function(ok){var c=document.createElement('link');c.rel='stylesheet';c.href='https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';c.integrity='sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H';c.crossOrigin='anonymous';document.head.appendChild(c);var s=document.createElement('script');s.src='https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';s.integrity='sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH';s.crossOrigin='anonymous';s.onload=ok;document.head.appendChild(s)});return p}})();
+    window.ensureLeaflet = (function() {
+        var assets = {};
+        function load(name, integrity) {
+            if (assets[name]) return assets[name];
+            var isCss = name === 'leaflet.css';
+            var el = document.createElement(isCss ? 'link' : 'script');
+            var url = 'https://unpkg.com/leaflet@1.9.4/dist/' + name;
+            el.integrity = integrity;
+            el.crossOrigin = 'anonymous';
+            if (isCss) {
+                el.rel = 'stylesheet';
+                el.href = url;
+            } else {
+                el.src = url;
+            }
+            assets[name] = new Promise(function(resolve, reject) {
+                el.onload = resolve;
+                el.onerror = function() {
+                    delete assets[name];
+                    el.remove();
+                    reject(new Error(name));
+                };
+                document.head.appendChild(el);
+            });
+            return assets[name];
+        }
+        return function() {
+            return Promise.all([
+                load('leaflet.css', 'sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H'),
+                load('leaflet.js', 'sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH')
+            ]);
+        };
+    })();
     </script>
 </head>
 <body class="bg-navy-900 text-slate-100 min-h-screen">
@@ -350,14 +382,13 @@
             var ENTRY_KEY_PREFIX = 'hrdash:entry:';
             function ssGet(k) { try { return sessionStorage.getItem(k); } catch (e) { return null; } }
             function ssSet(k, v) { try { sessionStorage.setItem(k, v); } catch (e) { /* 保存できなくても画面は動かす */ } }
-            function ssDel(k) { try { sessionStorage.removeItem(k); } catch (e) { /* 同上 */ } }
             function entryKey() { return ENTRY_KEY_PREFIX + location.pathname + location.search; }
             // '/tab/indeed?view=titles' → '/tab/indeed' (タブボタンの hx-get と同じ粒度)
             function tabKeyOf(url) {
                 var pathOnly = (url || '').split('?')[0];
                 return '/' + pathOnly.split('/').slice(1, 3).join('/');
             }
-            // pref は覚えない (理由は下の htmx:configRequest のコメント参照)
+            // 県変更で再取得するとき、以前の pref がセッションの新しい県に優先しないようにする。
             function stripPref(url) {
                 var c = (url || '').split('?');
                 if (!c[1]) return c[0];
@@ -368,29 +399,77 @@
                 try { return JSON.parse(ssGet(TAB_MAP_KEY)) || {}; } catch (e) { return {}; }
             })();
             window._tabFullUrls = tabFullUrls;
-            var entryFixup = null;
             function rememberTab(fullUrl) {
                 if (!fullUrl || fullUrl.indexOf('/tab/') !== 0) return;
                 tabFullUrls[tabKeyOf(fullUrl)] = fullUrl;
                 // 1 つしか覚えていなかったころの名前。参照が残っていても壊れないよう維持する
                 window._lastTabFullUrl = fullUrl;
                 ssSet(TAB_MAP_KEY, JSON.stringify(tabFullUrls));
-                var key = entryKey();
-                entryFixup = { key: key, prev: ssGet(key), url: fullUrl };
-                ssSet(key, fullUrl);
+                ssSet(entryKey(), fullUrl);
             }
-            // 押した瞬間の URL をキーにすると、hx-push-url で URL が変わる遷移
-            // (職種辞典 → 職種の詳細) のときに「/ で見ていたもの」を詳細で上書きして
-            // しまい、戻ったときに詳細が出る。htmx は swap の前に pushState する
-            // (htmx 2.0.4 の handleAjaxResponse) ので、swap 後に URL が変わって
-            // いたら、元のキーの値を戻してから新しいキーに書き直す。
-            document.body.addEventListener('htmx:afterSettle', function() {
-                if (!entryFixup) return;
-                var f = entryFixup;
-                entryFixup = null;
-                if (entryKey() === f.key) return;
-                if (f.prev === null) ssDel(f.key); else ssSet(f.key, f.prev);
-                ssSet(entryKey(), f.url);
+
+            // HTMX は pushState の後に afterSwap を送る。失敗した詳細リンクの
+            // クリックでは、表示中の本文・選択タブ・履歴の記憶を維持する。
+            var content = document.getElementById('content');
+            var latestTabRequest = null;
+            function tabRequest(detail) {
+                return detail.target === content && detail.requestConfig &&
+                    detail.requestConfig.verb === 'get' && detail.requestConfig.path.startsWith('/tab/');
+            }
+            function commitTab(url) {
+                applyActiveTab(url);
+                rememberTab(stripPref(url));
+            }
+            document.body.addEventListener('htmx:beforeRequest', function(e) {
+                if (tabRequest(e.detail)) latestTabRequest = e.detail.xhr;
+            });
+            document.body.addEventListener('htmx:beforeSwap', function(e) {
+                if (tabRequest(e.detail) && e.detail.xhr !== latestTabRequest) e.preventDefault();
+            }, true);
+            document.body.addEventListener('htmx:afterSwap', function(e) {
+                if (tabRequest(e.detail)) commitTab(e.detail.pathInfo.finalRequestPath);
+            });
+            content.addEventListener('tabcache:restore', function(e) {
+                latestTabRequest = null;
+                commitTab(e.detail.path);
+            });
+            function showTabError(e) {
+                var detail = e.detail;
+                if (!tabRequest(detail) || detail.xhr !== latestTabRequest) return;
+                var source = detail.requestConfig.elt;
+                var url = detail.pathInfo.finalRequestPath;
+                var alert = document.createElement('div');
+                alert.setAttribute('role', 'alert');
+                alert.className = 'stat-card';
+                alert.id = 'tab-load-error';
+                var status = detail.xhr.status;
+                var message = document.createElement('p');
+                message.textContent = '画面を読み込めませんでした。' + (status ? '（HTTP ' + status + '）' : '');
+                var retry = document.createElement('button');
+                retry.type = 'button';
+                retry.className = 'text-blue-300 underline';
+                retry.textContent = 'もう一度読み込む';
+                retry.onclick = function() {
+                    alert.remove();
+                    // 詳細リンクは元の hx-push-url を保ち、成功時に履歴を一度だけ追加する。
+                    if (source && source.isConnected && source.matches('a[hx-push-url]')) source.click();
+                    else htmx.ajax('GET', url, {target: content, swap: 'innerHTML'});
+                };
+                alert.append(message, retry);
+                var previous = document.getElementById('tab-load-error');
+                if (previous) previous.remove();
+                if (content.querySelector('.skeleton') || content.textContent.trim() === '読み込み中...') {
+                    content.replaceChildren(alert);
+                } else {
+                    content.prepend(alert);
+                }
+            }
+            ['htmx:responseError', 'htmx:sendError', 'htmx:timeout'].forEach(function(name) {
+                document.body.addEventListener(name, showTabError);
+            });
+            document.body.addEventListener('htmx:beforeHistorySave', function() {
+                var alert = document.getElementById('tab-load-error');
+                if (alert) alert.remove();
             });
             // 復元に使うのは「基底パス + クエリ」のときだけ。'/tab/driver/123' の
             // ような詳細ページまで復元すると、タブを押した人が一覧ではなく前回の
@@ -505,9 +584,6 @@
                 }
             }
             if (typeof syncExploreGroup === 'function') syncExploreGroup();
-            // 最初の 1 回は下の htmx:configRequest リスナーより前に走るので、
-            // ここで直接覚えておく（pref は除く。理由はリスナー側のコメント参照）。
-            rememberTab(stripPref(targetUrl));
             htmx.ajax('GET', targetUrl, {target: '#content', swap: 'innerHTML'});
 
             // ==== 戻る / 進む で履歴の最初に着いたときの復帰 (2026-09-10) ====
@@ -567,10 +643,7 @@
                 rememberTab(stripPref(url));
                 // 復元済みの中身があるなら読み直さない。取得中なら二重に取りにいかない。
                 if (!stuck) return;
-                // tabcache.js の当たり判定は「保存キー = active なタブボタンの hx-get」
-                // 「参照キー = リクエストの URL」で食い違っており、詳細ページを見たあとは
-                // /tab/driver のキーに詳細の HTML が入っていることがある。ここで拾うと
-                // 戻ったのに詳細が出るので、復帰のときだけキャッシュを捨てて取り直す。
+                // 履歴が空のときは、そのエントリの URL から本文を取り直す。
                 if (window.clearTabCache) window.clearTabCache();
                 htmx.ajax('GET', url, {target: '#content', swap: 'innerHTML'});
             }
@@ -579,7 +652,7 @@
             // 「復元されたあとの状態」を見てから判断する。キャッシュミスでサーバから
             // 取り直す場合は復元完了がさらに後になるため、htmx:historyRestore でも
             // もう一度見る (どちらから来ても contentIsEmpty で二重実行を防ぐ)。
-            window.addEventListener('popstate', function() { setTimeout(onHistoryNavigation, 0); });
+            window.addEventListener('popstate', function() { latestTabRequest = null; setTimeout(onHistoryNavigation, 0); });
             document.body.addEventListener('htmx:historyRestore', function() { setTimeout(onHistoryNavigation, 0); });
 
             // ブレッドクラム更新
@@ -649,36 +722,6 @@
                 var remembered = rememberedFor(raw);
                 if (remembered && remembered !== raw) e.detail.path = remembered;
             }, true);
-            document.body.addEventListener('htmx:configRequest', function(e) {
-                var raw = e.detail.path || '';
-                if (raw.indexOf('/tab/') !== 0) return;
-                var cut = raw.split('?');
-                var base = cut[0];
-                var kv = {};
-                // hx-get の URL に元から付いているクエリ
-                if (cut[1]) {
-                    cut[1].split('&').forEach(function(pair) {
-                        var i = pair.indexOf('=');
-                        if (i > 0) kv[decodeURIComponent(pair.slice(0, i))] = decodeURIComponent(pair.slice(i + 1));
-                    });
-                }
-                // hx-include で足されるもの（並べ替えの select など）
-                for (var k in e.detail.parameters) {
-                    if (Object.prototype.hasOwnProperty.call(e.detail.parameters, k)) kv[k] = e.detail.parameters[k];
-                }
-                // pref は覚えない。ここで覚えると、県を変えたときの取り直しに
-                // 古い pref が乗って、サーバ側でセッションの新しい県より優先され、
-                // 「県を変えても何も変わらない」ことになる。
-                delete kv.pref;
-                var q = [];
-                for (var k2 in kv) {
-                    if (Object.prototype.hasOwnProperty.call(kv, k2) && kv[k2] !== '' && kv[k2] != null) {
-                        q.push(encodeURIComponent(k2) + '=' + encodeURIComponent(kv[k2]));
-                    }
-                }
-                rememberTab(q.length ? base + '?' + q.join('&') : base);
-            });
-
             function reloadActiveTab() {
                 // hx-get を持つものだけを見る。持たないボタンを拾うと url が null になり、
                 // htmx.ajax('GET', null, ...) が '/' への全体遷移になって、
