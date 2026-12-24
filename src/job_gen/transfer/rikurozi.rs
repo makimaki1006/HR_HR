@@ -403,9 +403,10 @@ fn fields() -> Vec<Field> {
         ask(
             setting,
             "公開",
-            "「はい」で取り込むと、そのまま公開されるおそれがあります。人が決めて選んでください。",
+            "「いいえ」を選んでください。空や「はい」で取り込むと、そのまま公開されるおそれがあります。公開は、リクロジメディアの画面で中身を見てから人が決めます。",
         )
-        .options(yes_no),
+        .options(yes_no)
+        .need(Need::Yes),
         copy(setting, "応募タイプ", Fact, "決まった値（直接応募）", None),
         copy(setting, "ピックアップ", Fact, "決まった値（いいえ）", None).options(yes_no),
     ]
@@ -420,6 +421,10 @@ fn rules(f: &Field, value: &str, _: &Source) -> Vec<String> {
         .map(str::to_owned)
         .into_iter()
         .collect();
+    // 取り込んだだけで公開されないよう、「いいえ」のほかは進ませない（空欄は必須の項目として止まる）。
+    if f.key == "公開" && value != "いいえ" {
+        out.push("「いいえ」にしてください。公開は、リクロジメディアの画面で中身を見てから人が決めます。".into());
+    }
     if ["給与下限", "給与上限"].contains(&f.key) && !value.bytes().all(|b| b.is_ascii_digit())
     {
         out.push("半角の数字だけで入れてください。".into());

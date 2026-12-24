@@ -2,8 +2,10 @@
 # この Mac の中だけで使うテスト用。Render や本番には出さない。
 #
 # 起動:
-#   PORTAL_SA_KEY=/path/to/service_account.json  <google-auth と requests の入った python>  scripts/portal_dev/sheet_bridge.py
-#   （サービスアカウントの鍵のパスは環境変数 PORTAL_SA_KEY で渡す。既定値は無い）
+#   PORTAL_SA_KEY=/path/to/service_account.json PORTAL_TEST_SPREADSHEET_ID=<試し用のシートの ID> \
+#     <google-auth と requests の入った python>  scripts/portal_dev/sheet_bridge.py
+#   （サービスアカウントの鍵のパスは環境変数 PORTAL_SA_KEY、試し用のシートの ID は PORTAL_TEST_SPREADSHEET_ID で渡す。
+#    どちらも既定値は無い。シートの ID は公開リポジトリに書かない）
 # 開き方:
 #   http://localhost:5179/static/app/portal-preview.html?live=1#list
 # 止め方:
@@ -11,6 +13,7 @@
 #   lsof -ti tcp:5180 | xargs kill
 #
 # 待ち受け: 127.0.0.1:5180。CORS は http://localhost:5179 だけ許す。
+#   sid を送らないときは PORTAL_TEST_SPREADSHEET_ID のシートを使う（画面はもう sid を送らない）。
 #   GET  /sheet?sid=&gid=   見出し（見出しの名前 → 列の位置）、応募者の行、プルダウンの選択肢、読んだ時刻、Drive の更新時刻
 #   GET  /version?sid=      Drive の更新時刻（同じシートは 20 秒使い回す）
 #   POST /cell {sid, gid, rowNumber, header, base, next}
@@ -42,6 +45,10 @@ KEY_PATH = os.environ.get('PORTAL_SA_KEY', '')
 if KEY_PATH == '' or not os.path.isfile(KEY_PATH):
     print('PORTAL_SA_KEY にサービスアカウントの鍵のパスを入れてください。', file=sys.stderr)
     sys.exit(2)
+
+DEFAULT_SID = os.environ.get('PORTAL_TEST_SPREADSHEET_ID', '').strip()
+if DEFAULT_SID == '':
+    print('PORTAL_TEST_SPREADSHEET_ID が無いため、画面が sid を送らないときは 400 を返します。', file=sys.stderr)
 
 _creds = gsa.Credentials.from_service_account_file(KEY_PATH, scopes=SCOPES)
 _creds_lock = threading.Lock()
@@ -256,9 +263,9 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         try:
             if u.path == '/sheet':
-                return self.reply(200, read_sheet(q['sid'], int(q['gid'])))
+                return self.reply(200, read_sheet(q.get('sid') or DEFAULT_SID or q['sid'], int(q['gid'])))
             if u.path == '/version':
-                return self.reply(200, {'modifiedTime': drive_modified(q['sid'])})
+                return self.reply(200, {'modifiedTime': drive_modified(q.get('sid') or DEFAULT_SID or q['sid'])})
             return self.reply(404, {'error': 'not_found'})
         except (KeyError, ValueError):
             return self.reply(400, {'error': 'sid と gid が必要です'})
@@ -275,7 +282,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get('Content-Length') or '0')
             b = json.loads(self.rfile.read(min(n, 100_000)).decode('utf-8'))
-            res = write_cell(str(b['sid']), int(b['gid']), int(b['rowNumber']), str(b['header']), str(b['base']), str(b['next']))
+            res = write_cell(str(b.get('sid') or DEFAULT_SID or b['sid']), int(b['gid']), int(b['rowNumber']), str(b['header']), str(b['base']), str(b['next']))
             return self.reply(200, res)
         except (KeyError, ValueError, json.JSONDecodeError):
             return self.reply(400, {'error': '入力の形が違います'})

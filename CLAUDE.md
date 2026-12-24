@@ -82,7 +82,7 @@ hellowork.db (~1.6GB)          axum::serve (port 9216)
    ▼                               │ ┌─ /tab/* (HTML partial)
 GitHub Release (db-v2.0)       │ ├─ /api/* (JSON)
    │ download_db.sh                │ ├─ /report/* (印刷 HTML)
-   ▼                               │ └─ /api/v1/* (認証不要 MCP)
+   ▼                               │ └─ /api/v1/* (2026-12-24 に止めた。常に 410)
 Docker build                   ▼
    │ + Render env vars         Browser (HTMX swap, ECharts auto-init)
    ▼
@@ -179,7 +179,7 @@ hellowork-deploy/
 | 企業検索 | `/api/company/{search,profile/{cn},bulk-csv}`, `/report/company/{cn}` | SalesNow + HW 結合 |
 | 求人検索 | `/api/competitive/{filter,municipalities,facility_types,service_types,analysis,analysis/filter}`, `/api/report` | フィルタ + 集計レポート |
 | 条件診断 | `/api/diagnostic/{evaluate,reset}` | 6 軸診断 |
-| 認証なし | `/api/v1/companies(/...)` | MCP/AI 連携用 (api_v1.rs) |
+| 止めた口 | `/api/v1/companies(/...)` | 旧 MCP/AI 連携用。ログイン無しで SalesNow の会社データを返していたため 2026-12-24 に止め、常に 410 (api_v1.rs) |
 | 自己サービス | `/my/profile`, `/my/activity` | プロフィール / 活動履歴 |
 | 管理者 | `/admin/{users,users/{aid},login-failures}` | role=admin のみ |
 | 静的 | `/static/*`, `/api/geojson/{filename}` | precompressed_gzip 配信 |
@@ -420,7 +420,7 @@ Panel 5 の emp_type は `condition_gap.rs` で `emp_classifier::from_ui_value` 
 10. 採用診断 → 業種×エリア → 8 panel 並列ロード (各 200 OK)
 11. 企業検索 → 法人検索 → プロフィール
 12. 媒体分析 → CSV アップ → 統合分析 → 印刷 HTML
-13. /api/v1/companies?q=○○ → JSON
+13. /api/v1/companies?q=○○ → 410 (2026-12-24 に止めた口)
 14. /admin/users → role=admin で 200、それ以外 403
 ```
 

@@ -606,7 +606,7 @@ fn 架電リストの担当者別がリスト全体を超えない() {
 // ------------------------------------------------ 営業チームと未配布の切り分け
 //
 // 🔴 2026-09-08 ユーザー判断。アポ前リスト全体で数えると「74.5%が未着手」に
-// なるが、それは名簿に載っていない人が持っている在庫（永田さん 70,176件 ほか）に
+// なるが、それは名簿に載っていない人が持っている在庫（名簿に無い一人の 70,176件 ほか）に
 // 引きずられた数字だった。営業チームだけで数えると 72.8% が着手済み。
 // 現場が見たいのは後者で、在庫は別枠で配布の判断に使う。
 
@@ -755,7 +755,7 @@ fn 架電リストにしかいない担当者も個人で選べる() {
 }
 
 /// 画面に数字が出る担当者は、全員が名前を持っていること。
-/// 🔴 `owner_96437217` のような ID がそのまま出ていた（2026-09-07 現場指摘）。
+/// 🔴 `owner_96400001` のような ID がそのまま出ていた（2026-09-07 現場指摘）。
 /// 直したあとも Zoom の架電表だけ別の一覧を見ていて ID が残っていた。
 #[test]
 fn 画面に出る担当者はすべて名前が引ける() {
@@ -1012,7 +1012,7 @@ fn 名簿にない担当者もhubspotの氏名で出す() {
     let sheets = fixture_sheets();
     let members = super::members_of(&sheets.member);
     // 現場が「名前が分からない」と言った3人。いずれも BPO で名簿に無い。
-    for id in ["71583573", "62889014", "96437217"] {
+    for id in ["71583573", "62889014", "96400001"] {
         let p = members
             .get(id)
             .unwrap_or_else(|| panic!("{id} が名簿に無い"));
@@ -1027,9 +1027,11 @@ fn 名簿にない担当者もhubspotの氏名で出す() {
         assert!(!p.hs_team.is_empty(), "{id} の HubSpotチームが空");
     }
     // 名簿に載っている人は名簿のチームが勝つ（HubSpot は「新規営業」までしか無い）
-    let itsubo = members.get("615075002").expect("伊壺さんが名簿に無い");
-    assert_eq!(itsubo.team, "第1チーム");
-    assert_eq!(itsubo.hs_team, "新規営業");
+    let member = members
+        .get("615075002")
+        .expect("第1チームの見本の人が名簿に無い");
+    assert_eq!(member.team, "第1チーム");
+    assert_eq!(member.hs_team, "新規営業");
 }
 
 #[test]
@@ -2639,4 +2641,57 @@ fn 見出しの月は固定文字でなく取得日から作る() {
         line.contains("TODAY"),
         "見出しの月を TODAY から作っていない: {line}"
     );
+}
+
+/// 「直す場所」のリンクは環境変数から作る。無い・形が違うときは null で、シートの ID はコードに無い。
+#[test]
+fn 直す場所のリンクは環境変数から作る() {
+    let env = |pairs: &'static [(&'static str, &'static str)]| {
+        move |k: &str| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        }
+    };
+    let l = super::SheetLinks::from_lookup(env(&[]));
+    assert_eq!((l.roster, l.exclude, l.list_groups), (None, None, None));
+
+    let l = super::SheetLinks::from_lookup(env(&[
+        ("SALES_KPI_ROSTER_SPREADSHEET_ID", " roster-id "),
+        ("SPREADSHEET_ID", "ops_id"),
+    ]));
+    assert_eq!(
+        l.roster.as_deref(),
+        Some("https://docs.google.com/spreadsheets/d/roster-id/edit")
+    );
+    assert_eq!(
+        l.exclude.as_deref(),
+        Some("https://docs.google.com/spreadsheets/d/ops_id/edit")
+    );
+    assert_eq!(l.list_groups, l.exclude);
+
+    // 日次同期の書き先があればそちら (集計除外・リスト区分は日次同期が読むシートにある)
+    let l = super::SheetLinks::from_lookup(env(&[
+        ("SALES_KPI_SYNC_SPREADSHEET_ID", "sync-id"),
+        ("SPREADSHEET_ID", "ops-id"),
+    ]));
+    assert_eq!(
+        l.exclude.as_deref(),
+        Some("https://docs.google.com/spreadsheets/d/sync-id/edit")
+    );
+
+    // href にそのまま入るので、ID に使わない文字があれば出さない
+    let l = super::SheetLinks::from_lookup(env(&[
+        ("SALES_KPI_ROSTER_SPREADSHEET_ID", "x\"><script>"),
+        ("SPREADSHEET_ID", "a/b"),
+    ]));
+    assert_eq!((l.roster, l.exclude), (None, None));
+}
+
+/// `build_payload` は環境変数を読まず、`sheet_links` のキーを出さない (旧 JSON と同じ形)。
+#[test]
+fn build_payloadは直す場所のキーを出さない() {
+    let body = payload();
+    assert!(body.get("sheet_links").is_none());
 }

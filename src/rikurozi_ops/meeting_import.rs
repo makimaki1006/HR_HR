@@ -154,6 +154,8 @@ pub struct InvitationRow {
     pub occurrence_key: String,
     pub scheduled_at: String,
     pub scheduled_date: String,
+    /// 予定の時刻が分かるか。メールの案内で時刻が読めない回は false（`scheduled_at` の 0 時は仮の値。RL40c）。
+    pub scheduled_time_known: bool,
     pub recipient_names: Option<String>,
     pub sent_at: Option<String>,
     pub source_updated_at: Option<String>,
@@ -514,6 +516,7 @@ pub fn parse_deal(value: &Value) -> std::result::Result<DealIn, String> {
 /// - 回 ＝ 商談日の履歴の値（空でないもの）ごと。同じ日付が何度も出たら、いちばん後の記録を使う。
 /// - 回の時刻 ＝ その日付が有効だった間の最後の時刻の値（その日付の次の値に変わった時点より前に入った
 ///   いちばん新しい時刻の記録。今の値ならいちばん新しい時刻の記録）。読めなければ日本時間の 0 時（数を返す）。
+///   0 時は仮の値で、案内の行に時刻が分からない印を付け、結び付けでは時刻の手がかりに使わない（#577 と同じ。RL40c）。
 /// - 回の新しさ（`source_updated_at`）＝ その日付が入った時刻。
 ///
 /// - 履歴の時刻が同じ記録どうしは、値の順に並べる（受け渡しのファイルの順で結果が変わらないように。RL40b）。
@@ -571,13 +574,14 @@ pub fn email_invitations(deal: &DealIn) -> (Vec<InvitationRow>, i64) {
     };
     let mut rows = Vec::new();
     for (meeting_id, last_email_at) in &deal.rooms {
-        for (date, scheduled_at, _, at) in &occurrences {
+        for (date, scheduled_at, timed, at) in &occurrences {
             rows.push(InvitationRow {
                 hubspot_deal_id: deal.deal_id.clone(),
                 zoom_meeting_id: meeting_id.clone(),
                 occurrence_key: format!("{INVITATION_SOURCE_EMAIL}:{}:{date}", deal.deal_id),
                 scheduled_at: scheduled_at.clone(),
                 scheduled_date: date.clone(),
+                scheduled_time_known: *timed,
                 recipient_names: recipients.clone(),
                 sent_at: last_email_at.clone(),
                 source_updated_at: Some(at.clone()),
@@ -647,6 +651,7 @@ pub fn meeting_invitations(meeting: &MeetingIn) -> Vec<InvitationRow> {
             occurrence_key: format!("{INVITATION_SOURCE_MEETING}:{}", meeting.id),
             scheduled_at: meeting.start_at.clone(),
             scheduled_date: date.clone(),
+            scheduled_time_known: true,
             recipient_names: None,
             sent_at: None,
             source_updated_at: meeting.updated_at.clone(),
@@ -936,12 +941,14 @@ fn write_invitations(
         tx.execute(
             "INSERT INTO ops_meeting_invitations
                (deal_id, zoom_meeting_id, occurrence_key, scheduled_at, scheduled_date, recipient_names,
-                sent_at, source_updated_at, source, source_key)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                sent_at, source_updated_at, source, source_key, scheduled_time_known)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT (source, source_key) DO UPDATE SET
                deal_id = excluded.deal_id, zoom_meeting_id = excluded.zoom_meeting_id,
                occurrence_key = excluded.occurrence_key, scheduled_at = excluded.scheduled_at,
-               scheduled_date = excluded.scheduled_date, recipient_names = excluded.recipient_names,
+               scheduled_date = excluded.scheduled_date,
+               scheduled_time_known = excluded.scheduled_time_known,
+               recipient_names = excluded.recipient_names,
                sent_at = excluded.sent_at, source_updated_at = excluded.source_updated_at",
             params![
                 deal_id,
@@ -953,7 +960,8 @@ fn write_invitations(
                 row.sent_at,
                 row.source_updated_at,
                 row.source,
-                row.source_key
+                row.source_key,
+                i64::from(row.scheduled_time_known)
             ],
         )
         .map_err(err)?;

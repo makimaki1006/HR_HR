@@ -2538,6 +2538,57 @@ pub fn describe(medium_id: &str) -> Option<(String, Vec<String>, Vec<(String, St
             .collect(),
     ))
 }
+/// 画面に 1 件ずつ入れる媒体の、入力用の 1 項目。空の項目は出さない。
+#[derive(Clone, Debug, PartialEq, Serialize, TS)]
+pub struct TransferEntry {
+    pub group: String,
+    pub label: String,
+    /// 画面に入れる文。選ぶ項目は、番号でなく選択肢の名前。
+    pub text: String,
+}
+/// 媒体の画面に入れる順の一覧。画面に 1 件ずつ入れる媒体（`files` に `copy` がある）だけ。
+pub fn entries(medium_id: &str, values: &Row) -> Vec<TransferEntry> {
+    medium(medium_id)
+        .filter(|m| m.files.iter().any(|(id, _)| *id == "copy"))
+        .map_or_else(Vec::new, |m| entry_rows(m, values))
+}
+fn entry_rows(m: &Medium, values: &Row) -> Vec<TransferEntry> {
+    let mut out: Vec<TransferEntry> = Vec::new();
+    for f in (m.fields)() {
+        let value = values.get(f.key).map(|v| v.trim()).unwrap_or("");
+        if value.is_empty() {
+            continue;
+        }
+        let name = f.options.iter().find(|(code, _)| *code == value);
+        let text = name.map_or(value, |(_, name)| *name).to_owned();
+        // ジモティーの「内容」は 1 つの欄なので、2 つの文をつなぐ。
+        let label = if m.id == "jmty" && f.label.starts_with("内容（") {
+            "内容"
+        } else {
+            f.label
+        };
+        match out.last_mut().filter(|last| last.label == label) {
+            Some(last) => last.text = format!("{}\n\n{text}", last.text),
+            None => out.push(TransferEntry {
+                group: f.group.into(),
+                label: label.into(),
+                text,
+            }),
+        }
+    }
+    out
+}
+/// [`entry_rows`] を Excel にしたもの。
+fn entry_file(m: &Medium, values: &Row) -> anyhow::Result<File> {
+    let entries = entry_rows(m, values);
+    let mut rows = vec![vec!["項目", "内容"]];
+    rows.extend(entries.iter().map(|e| vec![e.label.as_str(), &e.text]));
+    Ok(File {
+        name: format!("{}.xlsx", m.id),
+        mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        bytes: xlsx(&rows)?,
+    })
+}
 /// 保存済みの案をファイルにする。入らない文字があれば書き出さずに項目を返す。
 pub fn export(medium_id: &str, format: &str, values: &Row) -> anyhow::Result<File> {
     let m = medium(medium_id).ok_or_else(|| anyhow::anyhow!("知らない媒体"))?;

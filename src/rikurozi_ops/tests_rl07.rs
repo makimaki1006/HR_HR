@@ -255,6 +255,7 @@ fn link_one_inputs_for_segment_1_and_9() {
                 recipient_names: r.get(5)?,
                 sent_at: r.get(6)?,
                 source_updated_at: r.get(7)?,
+                time_known: true,
             })
         })
         .unwrap()
@@ -351,6 +352,7 @@ fn recipient_names_are_split_for_cand() {
         recipient_names: Some("サンプル太郎様、 サンプル花子様".into()),
         sent_at: None,
         source_updated_at: None,
+        time_known: true,
     };
     let info = DealInfo {
         name: "x".into(),
@@ -462,6 +464,7 @@ fn latest_invitation_falls_back_to_sent_at_and_id() {
         recipient_names: None,
         sent_at: sent.map(String::from),
         source_updated_at: updated.map(String::from),
+        time_known: true,
     };
     let a = [
         inv(1, None, Some("2027-01-03T00:00:00Z")),

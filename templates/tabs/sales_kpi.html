@@ -381,18 +381,22 @@ const wd=s=>WD[new Date(s+'T00:00:00+09:00').getDay()];
 //    （⑦の一覧が全部「NaN日前」になっていた。2026-09-10 修正）。
 const TODAY=String(D.generated_at||'').slice(0,10);
 
-// 直す場所（スプレッドシート）。中身は共有設定で守られているので、URL はここに書く。
-// 開けるのは共有されている人だけ。リンクを知っていても中は見えない。
+// 直す場所（スプレッドシート）。シートの ID は公開リポジトリに書かないため、URL はサーバーが
+// 環境変数から作って D.sheet_links で渡す（名簿 SALES_KPI_ROSTER_SPREADSHEET_ID、集計除外・リスト区分は
+// SALES_KPI_SYNC_SPREADSHEET_ID → SPREADSHEET_ID）。無いときはリンクにせず「設定がありません」と出す。
+// URL はサーバーで ID の文字を確かめてある（英数字と - _ だけ）。
 const SHEETS={
-  roster :{url:'https://docs.google.com/spreadsheets/d/1KLQW1L9SVCqz9_E0qxHbSsoOU4jLh3_2KtC4BK8dCtA/edit',
-           sheet:'②メンバー配置_入力'},
-  exclude:{url:'https://docs.google.com/spreadsheets/d/1jrUspALKO6CNhSzSWJJoJ3VLuSnqfj_eTu3hocO-o2k/edit',
-           sheet:'KPI営業_集計除外'},
-  listGroups:{url:'https://docs.google.com/spreadsheets/d/1jrUspALKO6CNhSzSWJJoJ3VLuSnqfj_eTu3hocO-o2k/edit',
-           sheet:'KPI営業_リスト区分'},
+  roster :{key:'roster',      sheet:'②メンバー配置_入力'},
+  exclude:{key:'exclude',     sheet:'KPI営業_集計除外'},
+  listGroups:{key:'list_groups', sheet:'KPI営業_リスト区分'},
 };
-const sheetLink=(k,label)=>
-  '<a href="'+SHEETS[k].url+'" target="_blank" rel="noopener">'+label+' ↗</a>';
+const sheetLink=(k,label)=>{
+  const links=(D&&D.sheet_links&&typeof D.sheet_links==='object')?D.sheet_links:{};
+  const url=links[SHEETS[k].key];
+  if(typeof url!=='string'||!url.startsWith('https://docs.google.com/spreadsheets/d/'))
+    return label+'（シートの場所の設定がありません）';
+  return '<a href="'+url+'" target="_blank" rel="noopener">'+label+' ↗</a>';
+};
 const ago=s=>Math.round((new Date(TODAY+'T00:00:00+09:00')-new Date(s+'T00:00:00+09:00'))/86400000);
 
 $('bporule').innerHTML='<b>内 BPO</b> は「BPOアポ取得日」がその期間にあるものです。'+
@@ -626,7 +630,7 @@ const pick=rows=>rows.filter(r=>inScope(r.owner,r.team));
 //
 // 分母は**画面に出ている人数**（そのチームで選べる人の数）にしている。
 // 🔴 名簿の人数で割るのと同じ結果になることを実データで確かめた（2026-09-07）。
-//    伊壺 7/7・平田 9/9・櫻井 8/8・野中 5/5・野口 4/4 で完全に一致する。
+//    第1〜第5チームで 7/7・9/9・8/8・5/5・4/4 で完全に一致する。
 //    一致しないのは「チーム未設定」だけで、名簿側は 376名（退職者271名を含む）
 //    なのに対し画面に出るのは 77名。名簿で割ると意味を成さないので、
 //    どちらでも同じになる方＝画面に出ている人数を採る。

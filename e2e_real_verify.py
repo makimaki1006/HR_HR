@@ -61,58 +61,10 @@ def main():
 
         # 1-1: トヨタ自動車の企業データ整合性
         print("\n--- 1-1: トヨタ自動車のデータ検証 ---")
-        toyota = page.evaluate("""
-            fetch('/api/v1/companies?q=トヨタ自動車&limit=5').then(r=>r.json()).catch(e=>({error:String(e)}))
-        """)
-        ok("API応答あり", toyota and "results" in toyota, f"count={toyota.get('count',0)}")
-
-        if toyota and toyota.get("results"):
-            t = toyota["results"][0]
-            ok("法人番号が13桁数字", len(t.get("corporate_number","")) == 13,
-               f"corporate_number={t.get('corporate_number','')}")
-            ok("従業員数が1万人以上(トヨタ)", t.get("employee_count",0) > 10000,
-               f"employee_count={t.get('employee_count',0)}")
-            ok("都道府県が愛知県", t.get("prefecture","") == "愛知県",
-               f"prefecture={t.get('prefecture','')}")
-            ok("業種が自動車関連", "自動車" in t.get("sn_industry",""),
-               f"sn_industry={t.get('sn_industry','')}")
-            ok("信用スコア50以上", t.get("credit_score",0) >= 50,
-               f"credit_score={t.get('credit_score',0)}")
-
-            # 1-2: トヨタの近隣企業データ
-            corp = t["corporate_number"]
-            print(f"\n--- 1-2: 近隣企業検証 (corp={corp}) ---")
-            nearby = page.evaluate(f"""
-                fetch('/api/v1/companies/{corp}/nearby').then(r=>r.json()).catch(e=>({{error:String(e)}}))
-            """)
-            if nearby and nearby.get("results"):
-                nr = nearby["results"]
-                ok("近隣企業10社以上", len(nr) >= 10, f"count={len(nr)}")
-                ok("近隣企業に都道府県あり", all(r.get("prefecture") for r in nr[:5]),
-                   f"prefs={[r.get('prefecture','?') for r in nr[:3]]}")
-                # 近隣企業がトヨタ自身を含まないこと
-                ok("自社除外", all(r.get("corporate_number") != corp for r in nr),
-                   "近隣リストにトヨタ自身を含まない")
-                # 従業員数降順ソート
-                emps = [r.get("employee_count", 0) for r in nr if r.get("employee_count")]
-                if len(emps) >= 2:
-                    ok("従業員数降順ソート", emps == sorted(emps, reverse=True),
-                       f"top3={emps[:3]}")
-
-            # 1-3: HW求人マッチング
-            print(f"\n--- 1-3: HW求人マッチング ---")
-            postings = page.evaluate(f"""
-                fetch('/api/v1/companies/{corp}/postings').then(r=>r.json()).catch(e=>({{error:String(e)}}))
-            """)
-            if postings and postings.get("results"):
-                pr = postings["results"]
-                ok("求人に施設名あり", all(r.get("facility_name") for r in pr[:5]),
-                   f"first={pr[0].get('facility_name','')[:20]}")
-                # 給与が妥当な範囲(月給10万-200万)
-                salaries = [r.get("salary_min",0) for r in pr if r.get("salary_min",0) > 0]
-                if salaries:
-                    ok("給与範囲が妥当(10万-200万)", all(100000 <= s <= 2000000 for s in salaries),
-                       f"range={min(salaries)}-{max(salaries)}")
+        # 2026-12-24: /api/v1 (SalesNow の会社データ) は止めた。410 と retired が返ることだけを見る
+        retired = page.evaluate("fetch('/api/v1/companies?q=x').then(r=>r.json().then(b=>({status:r.status,kind:b.error_kind}))).catch(e=>({error:String(e)}))")
+        ok("API v1 は止めた口 (410)", bool(retired) and retired.get("status") == 410 and retired.get("kind") == "retired",
+           f"status={retired.get('status') if retired else None}")
 
         # ============================================================
         print("\n" + "=" * 60)

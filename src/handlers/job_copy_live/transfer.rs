@@ -1,7 +1,9 @@
 //! 転載案の作成・保存・書き出し（ADR-042）。HubSpot は元の求人 1 件を読むだけで、書かない。
 //! 案は既存の監査 Turso の `job_copy_transfer_drafts` に、元の求人 x 媒体で 1 行持つ。
-//! 書き込みは「作る」「保存」「確認した」を押したときの 1 文だけ。AirWork の求人とは結び付けない（元の求人だけを持つ）。
+//! 書き込みは「作る」「保存」「確認した」「入れた記録」を押したときの 1 文だけ。AirWork の求人とは結び付けない（元の求人だけを持つ）。
 //! 確認のときに読む同じ会社の AirWork の求人番号は、宛先の顧客を取り違えないための根拠で、求人どうしの対応ではない。
+#[path = "transfer_posts.rs"]
+mod posts;
 use super::{authorized_user, valid_id, Access, JobReadService, ReadError};
 use crate::{
     crm::pending,
@@ -16,7 +18,7 @@ use crate::{
     AppState,
 };
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -61,6 +63,10 @@ pub struct TransferList {
     /// (媒体の id, 名前)。
     pub media: Vec<(String, String)>,
     pub drafts: Vec<TransferDraft>,
+    /// この求人を媒体に入れた記録（全部の媒体、古い順）。
+    pub posts: Vec<posts::TransferPost>,
+    /// いま見ている人。自分の「入れ始め」を見分ける。
+    pub me: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -168,6 +174,10 @@ pub(super) fn router() -> Router<Arc<AppState>> {
         .route(
             "/api/job-copy/listings/{id}/transfer-drafts/{medium}/shorten",
             post(shorten),
+        )
+        .route(
+            "/api/job-copy/listings/{id}/transfer-drafts/{medium}/posts",
+            post(posts::add),
         )
 }
 
@@ -437,8 +447,12 @@ fn parse(row: &HashMap<String, Value>) -> Result<Saved, ReadError> {
         updated_at: text("updated_at")?,
     })
 }
-/// SQL を 1 文だけ流して、返ってきた案を読む（書き込みは `RETURNING` で書けた行を受け取る）。
-async fn run(state: &AppState, sql: String, params: Vec<String>) -> Result<Vec<Saved>, ReadError> {
+/// SQL を 1 文だけ流す（書き込みは `RETURNING` で書けた行を受け取る）。
+async fn rows(
+    state: &AppState,
+    sql: String,
+    params: Vec<String>,
+) -> Result<Vec<HashMap<String, Value>>, ReadError> {
     let audit = state.audit.clone().ok_or_else(unavailable)?;
     pending::blocking(&audit, move |db| {
         let params: Vec<&dyn crate::db::turso_http::ToSqlTurso> =
@@ -447,10 +461,11 @@ async fn run(state: &AppState, sql: String, params: Vec<String>) -> Result<Vec<S
     })
     .await
     .map_err(|_| unavailable())?
-    .map_err(|_| unavailable())?
-    .iter()
-    .map(parse)
-    .collect()
+    .map_err(|_| unavailable())
+}
+/// SQL を 1 文だけ流して、返ってきた案を読む。
+async fn run(state: &AppState, sql: String, params: Vec<String>) -> Result<Vec<Saved>, ReadError> {
+    rows(state, sql, params).await?.iter().map(parse).collect()
 }
 async fn load(state: &AppState, id: &str, medium: &str) -> Result<Saved, ReadError> {
     run(
@@ -525,8 +540,9 @@ async fn list(
     session: Session,
     Path(id): Path<String>,
 ) -> Result<Response, ReadError> {
-    tester_user(&state, &access, &session).await?;
+    let me = tester_user(&state, &access, &session).await?.to_lowercase();
     valid_id(&id)?;
+    let posts = posts::load(&state, &id).await?;
     let saved = run(
         &state,
         format!("SELECT {COLUMNS} FROM job_copy_transfer_drafts WHERE source_listing_id=?1"),
@@ -545,6 +561,8 @@ async fn list(
             .map(|(id, name)| (id.into(), name.into()))
             .collect(),
         drafts,
+        posts,
+        me,
     }))
 }
 
@@ -715,8 +733,9 @@ async fn file(
     Extension(access): Extension<Access>,
     session: Session,
     Path((id, medium, format)): Path<(String, String, String)>,
+    Query(query): Query<posts::SeenQuery>,
 ) -> Result<Response, ReadError> {
-    tester_user(&state, &access, &session).await?;
+    let actor = tester_user(&state, &access, &session).await?.to_lowercase();
     valid_id(&id)?;
     known_medium(&medium)?;
     let saved = load(&state, &id, &medium).await?;
@@ -731,6 +750,10 @@ async fn file(
     // 媒体に入れるものは、確認済みで、元の求人も変わっていないときだけ出す。
     let source = saved.source.clone();
     let draft = confirmed(saved)?;
+    // もう入れた記録があれば、それを見たと印を付けた人にだけ出す（二重に入れないため）。
+    if let Some(noticed) = posts::notice(&state, &id, &medium, &actor, &query).await? {
+        return Ok(noticed);
+    }
     if let Some(changed) = source_changed(&access, &source).await? {
         return Ok(changed);
     }
@@ -739,7 +762,9 @@ async fn file(
     }
     let values: Row = draft.fields.into_iter().map(|f| (f.key, f.value)).collect();
     if format == COPY {
-        return Ok(json_no_store(json!({ "values": values })));
+        return Ok(json_no_store(
+            json!({ "values": values, "entries": core::entries(&medium, &values) }),
+        ));
     }
     attachment(&id, &medium, core::export(&medium, &format, &values))
 }

@@ -39,7 +39,7 @@
 
 組み立ては手元の実測 (11 回) で 19〜29 分なので、2:30 に始めても 3:05 までに終わる見込み。1:00 に始めれば、早い回が失敗しても 15 分あけて 2:30 までにやり直せる。書く段の時間はまだ測っていない (§11 の試し書きで測る)。書く段の途中で失敗して戻し始めた回は、3:15 を過ぎても戻し終わるまで書く (戻しを途中で止めると表が途中の中身で残るため)。3:05 までに組み立てが終わらない回は、書かずに止まる。
 
-1:00 のほかの処理 (2026-12-24 にコードで確かめた): アプリの中で 1:00 に決まって走る重い処理は無い。求人一覧の索引の作り直しは起動から 6 時間ごとで、どの時刻とも重なりうる (始める前のメモリの確かめで待つ)。コンサルKPI が古いままの日だけ、1:00〜22:00 に Python の夜の更新を GitHub に頼む見張り (`freshness_watchdog`) がある。頼んだ更新は GitHub の機械で動くのでアプリのメモリは使わないが、HubSpot の鍵の枠を同じ時間に分け合う。
+1:00 のほかの処理 (2026-12-24 にコードで確かめた): アプリの中で 1:00 に決まって走る重い処理は無い。求人一覧の索引の作り直しは起動から 6 時間ごとで、どの時刻とも重なりうる (始める前のメモリの確かめで待つ)。コンサルKPI のデータの日付が今日より前なら、1:00〜22:00 に Python の夜の更新を GitHub に頼む見張り (`freshness_watchdog`、`CONSULTING_NIGHTLY_DISPATCH_TOKEN` があるときだけ動く) がある。前の晩の 21:30 に更新した日も 1:00 には「前の日」なので、毎日 1:00 台に頼むことがある (頼まれた側は済んでいれば何もせず終わる)。頼んだ更新は GitHub の機械で動くのでアプリのメモリは使わないが、HubSpot の鍵の枠を同じ時間に分け合う。
 
 アプリのメモリが混んでいて始められない夜は、2:30 まで空くのを待つ (§6)。
 
@@ -142,8 +142,9 @@ Python は読み取りに失敗した取引を外して続け、次の夜に読�
 始め方:
 
 1. 専用のシートへの切り替え (`docs/consulting_sheet_switchover.md`) が済んでいること。
-2. メモリ (9 章) が上限に収まってから、Render に `CONSULTING_SYNC_ENABLED=1` だけ入れる (数えるだけ)。1:00 のあとのログで「作り終えました」と書く表の行数、「書かない理由」が無いことを確かめる。
-3. C6 が入ったら、非公開リポジトリの夜の更新のワークフローを止め (`Disable workflow`)、共通・専用のどちらのシートにもロックの隠しタブが無いことを確かめてから、`CONSULTING_SYNC_MODE=live` を入れる。両方が同じ専用のシートを書く状態にしない。
+2. 2026-12-24 から、夜の更新はアプリの中でなく §12 の cron job で動かす。アプリ (HR_HW) には `CONSULTING_SYNC_ENABLED` を入れない。cron job に `CONSULTING_SYNC_ENABLED=1` だけ入れる (数えるだけ)。1:00 のあとのログで「作り終えました」と書く表の行数、「書かない理由」が無いことを確かめる。
+3. 会社だけを手がかりに電話・メールを取引へ付ける決まりが外れた版であること (2026-12-24 の決まり。電話は会社にだけ付いたものを使わない。メールは会社にだけ付いたものを新しく付けず、前の夜のシートの `CS_メール履歴` に出ている組だけ残す。`calls.rs` の「取引の側から電話を引く」と `mail/mod.rs` の `fetch_assoc`)。入っていない版では `live` にしない。
+4. C6 が入ったら、非公開リポジトリの夜の更新のワークフローを止め (`Disable workflow`)、同時にアプリ (HR_HW) から `CONSULTING_NIGHTLY_DISPATCH_TOKEN` を外して再起動する (Python の夜の更新を GitHub に頼む見張りを止める。起動ログが「コンサル鮮度見張り: 無効」になる)。共通・専用のどちらのシートにもロックの隠しタブが無いことを確かめてから、cron job に `CONSULTING_SYNC_MODE=live` を入れる。両方が同じ専用のシートを書く状態にしない。
 
 止め方: `CONSULTING_SYNC_MODE` を外す (数えるだけに戻る) か、`CONSULTING_SYNC_ENABLED` を外して再起動する。Python に戻すときは、`CS_日次状態` を最後に HR_HR が書いた夜の中身から Python が続ける。HR_HR は `consulting_ml/histories.json` などの作らないファイルを前の夜の中身のまま引き継ぐので、戻す前に Python の手順書で確かめる。
 
@@ -210,7 +211,7 @@ Render のログの毎分の `mem` の行 (12/21 23:00〜12/24 14:40、約 3,900
 
 ### 要る環境変数
 
-手元の鍵ファイルは変えず、写しの試し用のファイルを別に作る (例: `cp 鍵ファイル 試し用; chmod 600 試し用`)。値はエディタで書き、`echo` や `cat` で画面に出さない。読み込むときは `set -a; source 試し用; set +a`。
+手元の鍵ファイルは丸ごと写さない (読み込むとエラーの行が出て、値が画面に出るおそれがある。名前の違う変数もある)。下の 14 個だけを書いた新しいファイル (`試し用`) を、リポジトリの外に作る (`touch 試し用; chmod 600 試し用` のあとエディタで書く)。1 行に `名前=値` で、引用符は付けない。値は `echo` や `cat` で画面に出さない。読み込むときは `set -a; source 試し用; set +a`。シートの ID は ID だけを入れる (URL を丸ごと貼ると、本番と同じでも「違う」と見なされて止まらない)。
 
 | 変数 | 入れる値 | どこから取るか |
 |---|---|---|
@@ -219,30 +220,34 @@ Render のログの毎分の `mem` の行 (12/21 23:00〜12/24 14:40、約 3,900
 | `CONSULTING_SPREADSHEET_ID` | 専用のシートの ID | 調整役から受け取る (Render にはまだ入っていない) |
 | `CONSULTING_WRITE_SPREADSHEET_ID` | 専用のシートの ID (`CONSULTING_SPREADSHEET_ID` と同じ値) | Render には入っていない (入っていないときの書き先は `CONSULTING_SPREADSHEET_ID`)。同じ値を入れる |
 | `SALES_KPI_SYNC_SPREADSHEET_ID` | 営業KPI の同期の書き先 | Render の HR_HW の Environment。入っていなければ `SPREADSHEET_ID` と同じ値 (入っていないときの既定) |
-| `GOOGLE_SA_KEY_B64` | サービスアカウントの鍵 | 手元の鍵ファイル |
+| `GOOGLE_SA_KEY_B64` | サービスアカウントの鍵の JSON を base64 にしたもの (改行なし) | 手元の鍵ファイルには無い (`GOOGLE_SA_JSON` は鍵の JSON の置き場所で、値の形が違う)。鍵の JSON の置き場所は調整役に聞き、`printf 'GOOGLE_SA_KEY_B64=%s\n' "$(base64 < 鍵.json \| tr -d '\n')" >> 試し用` で足す |
 | `HUBSPOT_ACCESS_TOKEN`・`ZOOM_ACCOUNT_ID`・`ZOOM_CLIENT_ID`・`ZOOM_CLIENT_SECRET` | 組み立ての読み取り | 手元の鍵ファイル |
 | `CONSULTING_INTERNAL_DOMAINS`・`CONSULTING_ZOOM_DEPTS`・`CONSULTING_LINK_SIGNALS_STAMP`・`CONSULTING_DEAL_CHOICE_STAMP` | 夜の更新と同じ値 | Render の HR_HW の Environment |
 
-比べる 4 つ (`SPREADSHEET_ID`・`CONSULTING_SPREADSHEET_ID`・`CONSULTING_WRITE_SPREADSHEET_ID`・`SALES_KPI_SYNC_SPREADSHEET_ID`) のどれかが無い、または写しの ID と同じなら、書かずに止まる。入っているかは名前だけ確かめる (zsh の例。値は出さない):
+比べる 4 つ (`SPREADSHEET_ID`・`CONSULTING_SPREADSHEET_ID`・`CONSULTING_WRITE_SPREADSHEET_ID`・`SALES_KPI_SYNC_SPREADSHEET_ID`) のどれかが無い、または写しの ID と同じなら、書かずに止まる。14 個が入っているかは名前だけ確かめる (zsh の例。値は出さない):
 
 ```sh
 for k in CONSULTING_SYNC_TRIAL_SPREADSHEET_ID SPREADSHEET_ID CONSULTING_SPREADSHEET_ID \
-  CONSULTING_WRITE_SPREADSHEET_ID SALES_KPI_SYNC_SPREADSHEET_ID GOOGLE_SA_KEY_B64 HUBSPOT_ACCESS_TOKEN; do
+  CONSULTING_WRITE_SPREADSHEET_ID SALES_KPI_SYNC_SPREADSHEET_ID GOOGLE_SA_KEY_B64 HUBSPOT_ACCESS_TOKEN \
+  ZOOM_ACCOUNT_ID ZOOM_CLIENT_ID ZOOM_CLIENT_SECRET CONSULTING_INTERNAL_DOMAINS CONSULTING_ZOOM_DEPTS \
+  CONSULTING_LINK_SIGNALS_STAMP CONSULTING_DEAL_CHOICE_STAMP; do
   [ -n "${(P)k}" ] && echo "$k あり" || echo "$k なし"; done
 ```
+
+Linux のコンテナに渡すファイル (`試し用.docker`) は `試し用` と同じ中身でよい (`cp 試し用 試し用.docker`)。Docker の `--env-file` は `名前=値` の行をそのまま読み、引用符も値の一部になるので、`試し用` に引用符を付けないでおく。終わったら 2 つとも消す。
 
 ### 流し方
 
 HubSpot の枠をアプリと分け合うので、営業KPI の同期 (6:30・18:00) の前後 30 分と夜の更新の時間帯 (1:00〜5:00) は避ける。どこで流すかは試す前に調整役と決める。
 
-Mac で流す (書く段の時間と、表の照合を見る。メモリは出ない):
+Mac で流す (書く段の時間と、表の照合を見る。メモリは出ない)。出したファイルはリポジトリの外のフォルダ (`$OUT`) に置く (顧客の情報が入るものがあり、リポジトリの除外にも入っていない):
 
 ```sh
 cargo build --release --bin consulting_sync
 B=./target/release/consulting_sync
-$B --trial-digests > 前.txt                    # 1. 写しの表ごとの行数と要約値 (中身は出ない)
-$B --nightly --trial-write --nightly-dump 組み立て.json > 1回目.txt   # 2. 組み立てて写しに書く
-$B --trial-digests > 後.txt                    # 3. 書いたあとの行数と要約値
+$B --trial-digests > "$OUT/前.txt"                    # 1. 写しの表ごとの行数と要約値 (中身は出ない)
+$B --nightly --trial-write --nightly-dump "$OUT/組み立て.json" > "$OUT/1回目.txt"   # 2. 組み立てて写しに書く
+$B --trial-digests > "$OUT/後.txt"                    # 3. 書いたあとの行数と要約値
 ```
 
 Linux のコンテナで流す (Render と同じ数え方でメモリも見る。§9):
@@ -260,7 +265,7 @@ docker run --rm --env-file 試し用.docker -e GLIBC_TUNABLES=glibc.malloc.tcach
    echo "peak_mb=$(( $(cat /sys/fs/cgroup/memory.peak) / 1048576 ))" >> /out/1回目.txt'
 ```
 
-`$OUT` はリポジトリの外の手元のフォルダ。`anon.txt` の最大を 1,048,576 で割った値が MB。
+`$OUT` はリポジトリの外の手元のフォルダ。メモリの合否は `anon.txt` の最大 (1,048,576 で割った値が MB) で見る。`peak_mb` (`memory.peak`) はファイルの読み書きの分 (約 250MB の一時ファイル) も入って大きめに出るので、合否には使わない。
 
 出るもの:
 
@@ -273,11 +278,14 @@ docker run --rm --env-file 試し用.docker -e GLIBC_TUNABLES=glibc.malloc.tcach
 
 ### わざと止めて戻るかを見る
 
-1. 1 回目を書いた写しで `--trial-digests > 止める前.txt` を出す。
-2. `$B --nightly --trial-write --trial-stop-at 2 > 止めた回.txt` を流す。組み立てたあと、2 枚目の表を書き始めた直後 (2 枚目の入れ替えの最初の更新が通った所) でプロセスが終わる (`[trial stop] 2 枚目の表を書き始めた所で止めます`、終了の番号 3)。ロックと控え (`_consulting_` の隠しタブ) が残る。表は 1 枚目が新しい中身、2 枚目が途中の中身になっている。
-3. `$B --trial-digests > 止めた後.txt` で、隠しタブ (`_consulting_nightly_lock` など) が残っていることを見る。
+書く順は `[nightly table]` の行の順 (取引・顧客・担当履歴・プロパティ履歴…、最後が `CS_日次状態`)。分けて貼る表で最初に来るのは 4 枚目の `CS_プロパティ履歴` なので、まず 4 枚目で止める (2 枚目の `CS_顧客` は小さく 1 回で入れ替わるので、途中の中身にならない)。次に最後の `CS_日次状態` (名前の付け替え) でも 1 回止める。
+
+1. 1 回目を書いた写しで `$B --trial-digests > "$OUT/止める前.txt"` を出す。
+2. `$B --nightly --trial-write --trial-stop-at 4 > "$OUT/止めた回.txt"` を流す。組み立てたあと、4 枚目の表を書き始めた直後 (4 枚目の入れ替えの最初の更新が通った所) でプロセスが終わる (`[trial stop] 4 枚目の表を書き始めた所で止めます`、終了の番号 3)。ロックと控え (`_consulting_` の隠しタブ) が残る。表は 1〜3 枚目が新しい中身、4 枚目が途中の中身になっている。
+3. `$B --trial-digests > "$OUT/止めた後.txt"` で、隠しタブ (`_consulting_nightly_lock` など) が残っていることを見る。
 4. 31 分たってから (別の起動のロックは 30 分は触らない) `$B --trial-recover` を流す。組み立てはしない。`[trial recover] result=RolledBack` なら戻した。31 分たつ前は `result=Busy` で何もしない。
-5. `$B --trial-digests > 戻した後.txt` を出し、`止める前.txt` と比べる。`CS_` の表の行数と要約値が全部同じで、隠しタブが 1 つも無ければよい。
+5. `$B --trial-digests > "$OUT/戻した後.txt"` を出し、`止める前.txt` と比べる。`CS_` の表の行数と要約値が全部同じで、隠しタブが 1 つも無ければよい。
+6. `[nightly table]` の行の数を N として、`--trial-stop-at N` (最後の `CS_日次状態`) で 1.〜5. をもう一度行う。
 
 `--trial-stop-at` を付けずに `--nightly --trial-write` をもう一度流しても戻せるが、先に組み立て (19〜29 分) をしてから戻し、戻したら書かずに終わる (`status=failed … 前の中身に戻しました`、終了の番号 1。これも戻せたという結果)。
 
@@ -285,5 +293,143 @@ docker run --rm --env-file 試し用.docker -e GLIBC_TUNABLES=glibc.malloc.tcach
 
 1. `[trial check] result=ok` (書いた表ごとに、写しの行数と中身が組み立てた表と同じ)。
 2. `CS_日次状態` が名前の付け替えで入れ替わっている: `前.txt` と `後.txt` で、`CS_日次状態` のタブの番号が変わり、ほかの `CS_` の表の番号は変わらない。`後.txt` に `_consulting_` の隠しタブが 1 つも無い。
-3. わざと止めて戻る (上の 5.)。
-4. 書く段の時間 (`write_secs`) が 10 分 (3:05〜3:15) に収まる。Linux で流したときは、メモリの最大 (`peak_mb`) がアプリのふだんの量と足して上限 (`CONSULTING_SYNC_MEM_STOP_MB`、既定 1,900MB) に収まる (夜の更新が足す分の目安 0.8GB 以下)。
+3. わざと止めて戻る (4 枚目と最後の表の両方で、上の 5.)。
+4. 書く段の時間 (`write_secs`) が 10 分 (3:05〜3:15) に収まる。Linux で流したときは、メモリの最大 (`anon.txt` の最大) がアプリのふだんの量と足して上限 (`CONSULTING_SYNC_MEM_STOP_MB`、既定 1,900MB) に収まる (夜の更新が足す分の目安 0.8GB 以下)。
+
+## 12. 夜だけ別の機械で動かす (Render の cron job)
+
+2026-12-24 の決まり (オーナー「3 つとも OK」、調整役から): 夜の更新はアプリの中では動かさず、夜だけ別の機械 (Render の cron job、2GB) で動かす。アプリのメモリと切り離すため。**Render のサービスを作る操作と鍵の設定は調整役が行う。**
+
+### 作り
+
+- イメージ: `Dockerfile.consulting-sync` (`consulting_sync` の bin だけを作る。画面・React・PDF・DB は入れない)。builder の COPY はアプリの `Dockerfile` と同じでなければならない。CI の `scripts/test_check_docker_context.py` が、2 つの COPY の並びが同じかを確かめる。
+- 起動: `./consulting_sync --cron-night`。日本時間 0:55 に起き、1:00〜2:30 に始め、済むか 3:15 を過ぎたら終わる (§2 と同じ時刻)。手順は §3〜§6 と同じ (`tick` を 1 分おきに回す)。
+- 終わりの番号: 0 = 済んだ・動かない日、1 = できなかった (前の表のまま。理由はログと `CS_夜の記録`)、2 = 設定が足りない。
+- アプリの中の定時の更新は使わない: アプリ (HR_HW) には `CONSULTING_SYNC_ENABLED` を入れない。入っていると、アプリの `/health` の `consulting_sync.in_app` が `true` になり、cron job は書かずに止まる。
+
+### 起きた時刻でやること
+
+| 起きた時刻 (日本時間) | やること |
+|---|---|
+| 火〜土の 0:00〜3:15 (定時の 0:55 の回) | 夜の更新を回す。始めるときに `CS_夜の記録` へ `動いている` を書き、終わりに結果で書き直す |
+| それ以外 (昼の「Trigger Run」など) | 確かめだけをする。表も `CS_夜の記録` も書かない (済んだ夜の記録を消さない)。アプリとの版を比べ、残ったロックがあれば戻し、`CS_日次状態` を読んで「今日の分は済んでいます」か「まだ済んでいません」をログに出す |
+
+どちらの回も、書く設定 (`live`) なら、時刻を見る前に残ったロックを見て、書く途中で止まった回の残りを戻す (§4)。戻したら `CS_夜の記録` のその夜の行 (`動いている`・`戻せていない`) を `書かずに止めた` (理由「途中で止まった回の残りを MM/DD HH:MM に戻した」) に書き直す。3:15〜5:00 は朝の台帳がシートを読むので、残ったロックを見ない (5:00 を過ぎてから動かす)。
+
+確かめの回の終わりの番号: 0 = 確かめた (版が合い、残りが無いか戻した)、1 = 版が合わない・残りを戻せていない、2 = 設定が足りない。
+
+写しのシートへの試し書き (§11) も、書くのは火〜土の 0:00〜3:15 に起きた回だけ。昼に「Trigger Run」で動かしても確かめだけで終わる。
+
+### 機械ごと止まった夜の戻し方
+
+強制終了・メモリ不足・機械の障害で書く途中に止まると、その回は自分で戻せず、`CS_夜の記録` は `動いている` のまま残る。画面は 3:30 を過ぎても `動いている` の夜を「書く途中で止まった」として赤く出す。
+
+1. 5:00 を過ぎてから、cron job の画面で「Trigger Run」を 1 回押す (確かめの回が残りを戻す)。
+2. ログに「途中で止まった回の残りを片付けました」が出て、`CS_夜の記録` が `書かずに止めた` になったことを見る。表は前の夜の中身に戻っている。
+3. 「ロックが残っています」「途中で止まった回の残りを戻せていません」で番号 1 で終わったら、押し直さずに調整役へ知らせる (Python や手動の更新が動いている見込み)。
+4. その日の分を書き直すかは、次の夜の定時の回に任せる (昼には書かない)。
+
+### アプリと版が合わないとき
+
+cron job は始める前にアプリの `/health` を読み (`CONSULTING_SYNC_APP_URL`)、`consulting_sync` の 3 つの値を比べる。1 つでも違えば書かずに止まる (夜の回なら `CS_夜の記録` に「始めなかった」と理由を書く。書き先が画面の読むシートと違うときは、記録も画面に出ないので書かない)。書く段に入る直前にももう 1 回読んで比べ、始めたあとでアプリがデプロイされて版が変わっていれば、書かずに止まる。
+
+| 値 | 中身 | 違うとき |
+|---|---|---|
+| `code` | `src/consulting_sync/` の全部のソースの SHA-256 の先頭 12 文字 | 夜の更新のコードがアプリと cron job で違う。1 文字でも直せば変わる (手で上げる番号は持たない) |
+| `in_app` | アプリの中の定時の更新が動いているか | `true` なら二重に動くので止める |
+| `sheet` | アプリの画面が読むシート (`CONSULTING_SPREADSHEET_ID`、無ければ `SPREADSHEET_ID`) の ID の SHA-256 の先頭 12 文字 (ID そのものは出さない) | cron job の書き先と画面の読み先が違う |
+
+写しのシートへの試し書き (`CONSULTING_SYNC_TRIAL_SPREADSHEET_ID` があるとき) は `sheet` を比べない (`code` と `in_app` は比べる)。
+
+### 要る環境変数 (cron job に入れる。値はここに書かない)
+
+| 変数 | 中身 |
+|---|---|
+| `CONSULTING_SYNC_ENABLED` | `1` |
+| `CONSULTING_SYNC_MODE` | 書くときだけ `live` (無ければ作って数えるだけ) |
+| `CONSULTING_SYNC_APP_URL` | アプリの URL (`/health` を読む。末尾の `/` は無くてよい) |
+| `CONSULTING_SPREADSHEET_ID` | 専用のシートの ID (アプリと同じ値) |
+| `CONSULTING_WRITE_SPREADSHEET_ID` | 入れるなら `CONSULTING_SPREADSHEET_ID` と同じ値 |
+| `SPREADSHEET_ID` | 今の共通のシートの ID (書き先と同じでないことを確かめるのに使う) |
+| `GOOGLE_SA_KEY_B64` | サービスアカウントの鍵 (アプリと同じ値) |
+| `HUBSPOT_ACCESS_TOKEN` | アプリと同じ値 |
+| `ZOOM_ACCOUNT_ID`・`ZOOM_CLIENT_ID`・`ZOOM_CLIENT_SECRET` | アプリと同じ値 |
+| `CONSULTING_INTERNAL_DOMAINS`・`CONSULTING_ZOOM_DEPTS`・`CONSULTING_LINK_SIGNALS_STAMP`・`CONSULTING_DEAL_CHOICE_STAMP` | アプリと同じ値 |
+| `CONSULTING_SYNC_MEM_STOP_MB`・`CONSULTING_SYNC_MEM_HEADROOM_MB` | 入れなくてよい (既定 1,900・800。cron job の機械はアプリと別なので、ふだんは空きがある) |
+| `RUST_LOG` | 入れなくてよい (イメージの既定は `info`) |
+
+写しのシートへの試し書きのときだけ、ほかに `CONSULTING_SYNC_TRIAL_SPREADSHEET_ID` (写しの ID) と `SALES_KPI_SYNC_SPREADSHEET_ID` を入れる。`SPREADSHEET_ID`・`CONSULTING_SPREADSHEET_ID`・`CONSULTING_WRITE_SPREADSHEET_ID`・`SALES_KPI_SYNC_SPREADSHEET_ID` の 4 つが全部入っていて、どれも写しの ID と違うときだけ動く (`--trial-write` と同じ確かめ。1 つでも欠けると番号 2 で終わる)。このとき読むのも書くのも写しのシートで、専用のシートには触らない。試し書きが終わったら `CONSULTING_SYNC_TRIAL_SPREADSHEET_ID` を消す。
+
+### Render での作り方 (API で作る場合)
+
+`POST https://api.render.com/v1/services` に次の本文を送る (`ownerId` はワークスペースの ID、鍵の値は `envVars` に入れるか、作ったあと画面で入れる)。
+
+```json
+{
+  "type": "cron_job",
+  "name": "hrhr-consulting-nightly",
+  "ownerId": "<ワークスペースの ID>",
+  "repo": "https://github.com/makimaki1006/HR_HR",
+  "branch": "main",
+  "autoDeployTrigger": "off",
+  "envVars": [{ "key": "CONSULTING_SYNC_ENABLED", "value": "1" }],
+  "serviceDetails": {
+    "schedule": "55 15 * * 1-5",
+    "plan": "1c-2g",
+    "region": "<アプリと同じ地域>",
+    "runtime": "docker",
+    "envSpecificDetails": {
+      "dockerfilePath": "./Dockerfile.consulting-sync",
+      "dockerContext": ".",
+      "dockerCommand": "./consulting_sync --cron-night"
+    }
+  }
+}
+```
+
+- `schedule` は UTC で書く。`55 15 * * 1-5` は UTC の月〜金 15:55 = 日本時間の火〜土 0:55。
+- `plan` の `1c-2g` は 1 CPU・2GB (料金表の名前)。作ったあと画面で 2GB になっているかを見る。
+- `autoDeployTrigger: "off"` で自動デプロイを止める (古い項目の `autoDeploy: "no"` でもよい)。`dockerCommand` はイメージの `CMD` と同じ。
+- 1 本しか同時に動かない。動いている間に画面の「Trigger Run」を押すと、**動いている回が止められて**新しい回が始まる (Render の案内)。押すのは動いていない時だけにする。
+
+### 更新の仕方 (夜の更新のコードが変わったときだけ)
+
+1. アプリ (HR_HW) のデプロイが済み、`/health` の `consulting_sync.code` が変わったことを確かめる。
+2. cron job の画面の「Manual Deploy」で、アプリと同じコミットを選んでデプロイする (API なら `POST /v1/services/{cron job の ID}/deploys`)。
+3. 5:00 を過ぎた日中に「Trigger Run」で 1 回動かす。確かめだけの回になり、版が合えば「今日の分は済んでいます」か「まだ済んでいません」で終わる。版が合わなければ「夜の更新のコードの版がアプリ (…) とこの機械 (…) で違います」で番号 1。表も `CS_夜の記録` も書かない。
+
+アプリだけ先にデプロイして cron job を更新し忘れると、その夜は書かずに止まり、画面に `CS_夜の記録` の 1 行が出る (表は前の夜のまま)。
+
+### 止め方・戻し方
+
+- 止める: cron job の画面の「Suspend」。または `CONSULTING_SYNC_MODE` を外す (作って数えるだけに戻る)。
+- Python に戻す: cron job を Suspend し、非公開リポジトリの夜の更新のワークフローを有効に戻す。`CS_日次状態` は最後に書いた夜の中身から Python が続ける (§8)。
+- アプリの中に戻す: cron job を Suspend してから、アプリに `CONSULTING_SYNC_ENABLED=1` (と必要なら `live`) を入れて再起動する。アプリのメモリの見込みは §9。
+
+### 費用の見込み
+
+料金表 (2026-12-24 に確かめた): cron job の 1 CPU・2GB は 1 分 0.00058 ドル、秒で割って数える。1 つの cron job に月 1 ドルの最低料金がある。
+
+| 1 回の長さ | 月 (火〜土で約 22 回) |
+|---|---|
+| 40 分 (0:55 に起き、組み立て 19〜29 分 + 書く段) | 22 × 40 × 0.00058 = 約 0.5 ドル → 最低料金の 1 ドル |
+| 140 分 (3:15 まで粘った夜ばかりのとき) | 22 × 140 × 0.00058 = 約 1.8 ドル |
+
+ほかに、デプロイのたびにイメージを作る時間がかかる (コードが変わったときだけ。作る時間がワークスペースのビルドの枠に数えられるかは、プランによる)。
+
+## 13. CS_夜の記録 (夜ごとの結果)
+
+cron job は夜の回を始めるときに `動いている` を、終わる前にその夜の結果を、専用のシートの `CS_夜の記録` に 1 行書く (タブが無ければ作る。同じ夜の行があれば書き直す。ただし `済んだ` の行は、あとの回の `済んだ` 以外では書き直さない)。書く設定 (`live`) のときだけで、3:25 を過ぎたら書かない (朝 4:30 に台帳がシートを読むので、3:30〜5:00 は書かない決まり)。書けなくても夜の更新の終わり方は変わらない (ログに出す)。
+
+| 列 | 中身 |
+|---|---|
+| 夜 | 起きた日 (日本時間) |
+| 結果 | `動いている` (始めた印。終わりに書き直す)・`済んだ`・`始めなかった` (メモリの空きが無い・アプリと版が合わない・時刻を過ぎた)・`書かずに止めた` (前の表のまま。あとの回が残りを戻したときもこれ)・`戻せていない` (書く途中で止まり、表をまだ戻せていない) |
+| 理由 | 止まった理由 (200 字まで) |
+| 始めた回数 | その夜に始めた回数 |
+| 起きた時刻・終えた時刻 | 日本時間 |
+| 機械 | `cron` |
+
+画面: コンサルKPI の鮮度の帯 (React の画面と旧画面の両方) に、直近の夜 (3 日以内) の結果が `済んだ` でないとき (`動いている` はその夜の 3:30 を過ぎても書き直されていないときだけ) だけ、「12/26 の夜の更新は書かずに止めた（理由）。コンサルKPI の表は前の夜のままです。」を 1 行出し、帯を赤くする。うまくいった夜・記録が無いときは何も出さない。
+
+夜の更新はこの表を読まない (`NOT_READ`)。画面は読み込みのたびに読み (無いタブは 10 分おきにしか取りに行かない)、プロセス内に覚える。
