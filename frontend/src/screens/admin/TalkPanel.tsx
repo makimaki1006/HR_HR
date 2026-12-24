@@ -17,7 +17,7 @@ import {
   fmtCallTime, fmtPct, fmtPerContact, fmtSeconds, jstToday, periodRange, sortPeople, donePct, judgeItem, judgeAppointment, ratioText, type CellJudgement,
   type TalkSort, TALK_TABS, parseTalkTab, type TalkTab, checksForTab, APO_KINDS, apoKindLabel, APO_VIA_LABEL, fixtureApo,
   HEARING_STAGES, hearingAskedText, hearingBasis, hearingLine, hearingResultText, isHearing,
-  APO_RANKS, APO_RANK_RULE, apoRankChecks, fmtRanks,
+  APO_RANKS, APO_RANK_RULE, apoRankChecks, fmtRanks, workerProblemText,
 } from './talkModel';
 import type { TalkItemDetail } from '../../generated/TalkItemDetail';
 import {
@@ -1047,6 +1047,9 @@ export function TalkPanel({ route, navigate, fixture }: { route: TalkRoute; navi
             <p className="w8-subtle">
               {d.from === d.to ? d.from : `${d.from} 〜 ${d.to}`}（日本時間）。名前を押すと、その人の電話の一覧が見られます。
             </p>
+            {workerProblemText(d.worker_problems) !== null && (
+              <p className="w8-alert" role="alert" data-testid="talk-worker-problem">{workerProblemText(d.worker_problems)}</p>
+            )}
             {d.counting_days.length > 0 && (
               <p className="w8-alert" role="status" data-testid="talk-counting-days">
                 {describeDays(d.counting_days)} のアポは数えている途中です。数え終わるまで、その日のアポは表に入っていません（数え終わると自動で更新します）。

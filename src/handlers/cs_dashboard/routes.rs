@@ -432,6 +432,8 @@ struct DealDetailQuery {
     q: Option<String>,
     /// `1` でキャッシュを捨てて読み直す。
     refresh: Option<String>,
+    /// `1` で、ほかの案件の記録として「過去の連絡」に入っている出来事に印を付ける（案件管理の案件のページ）。
+    contacts: Option<String>,
 }
 
 /// ①案件 →「案件の詳細」。作りは `simple_handler!` と同じ（認証の内側・`freshen` で母集団と鮮度）。
@@ -441,7 +443,6 @@ async fn deal_detail(
     Query(q): Query<DealDetailQuery>,
     session: Session,
 ) -> Result<Response, CqError> {
-    let _ = session;
     let state = cq_state()?;
     if q.refresh.as_deref() == Some("1") {
         // 🔴 `invalidate(None)` にしない（架電クオリティ・営業KPI のキャッシュまで消える）
@@ -471,7 +472,55 @@ async fn deal_detail(
             json!(sales.is_first(&id))
         };
     }
-    Ok(Json(freshen(v, &sheets, today_jst())).into_response())
+    if q.contacts.as_deref() == Some("1") {
+        crate::handlers::job_copy_live::contact_links::mark_elsewhere(&mut v).await;
+    }
+    Ok(detail_reply(&app, &session, v, &sheets, today_jst()).await)
+}
+
+/// 案件の詳細の応答の最後（見ている人で全文を外し、no-store を付ける）。ハンドラとテストが同じものを通る。
+pub(crate) async fn detail_reply(
+    app: &AppState,
+    session: &Session,
+    mut v: Value,
+    sheets: &Sheets,
+    today: NaiveDate,
+) -> Response {
+    // 電話の文字起こしの全文は、その案件の担当と管理者だけに返す（2026-12-24 の決定「本文は担当と管理者だけ」）。
+    // 決められないとき（ログインが無い・担当の情報をまだ読めていない）も返さない。
+    let access = transcript_access(app, session, v["deal"]["deal_id"].as_str()).await;
+    super::deal_detail::gate_transcripts(&mut v, access);
+    // メールの件名も同じ相手だけに返す（応募者あてのメールの件名は担当と管理者だけ）。
+    super::deal_detail::gate_subjects(&mut v, access);
+    // 顧客の話・名前を含むので、共用の端末で戻る操作をしても残さない。
+    (
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(freshen(v, sheets, today)),
+    )
+        .into_response()
+}
+
+/// 見ている人が、この案件の文字起こしの全文を読めるか。ログインが無い・取引が無いときは読めない側に倒す。
+pub(crate) async fn transcript_access(
+    app: &AppState,
+    session: &Session,
+    deal_id: Option<&str>,
+) -> crate::handlers::job_copy_live::deal_access::DealAccess {
+    use crate::handlers::job_copy_live::deal_access::{deal_access, DealAccess};
+    match transcript_viewer(session, deal_id).await {
+        Some((deal, email)) => deal_access(app, &deal, &email).await,
+        None => DealAccess::Unknown,
+    }
+}
+
+/// 判定に使う (取引, 見ている人のメール)。ログインが無い・取引が無いときは None（読めない側）。
+pub(crate) async fn transcript_viewer(
+    session: &Session,
+    deal_id: Option<&str>,
+) -> Option<(String, String)> {
+    let email: String = session.get(SESSION_USER_KEY).await.ok().flatten()?;
+    let deal = deal_id.filter(|d| !d.trim().is_empty())?;
+    (!email.trim().is_empty()).then(|| (deal.to_owned(), email))
 }
 
 /// 返す JSON の `meta` に「このデータをいつ作ったか」を足す。
@@ -4472,16 +4521,30 @@ pub(crate) async fn deal_events(
         .await
         .map_err(|e| format!("コンサルKPIのシートを読めない（{e:#}）"))?;
     let summary = super::load_call_summary(&state.client, &state.store, false).await;
-    let today = today_jst();
-    Ok(deal_ids
+    Ok(events_for(
+        &sheets,
+        summary.as_deref(),
+        deal_ids,
+        today_jst(),
+    ))
+}
+
+/// [`deal_events`] の中身（シートを読んだあと）。テストが同じものを通る。
+pub(crate) fn events_for(
+    sheets: &Sheets,
+    summary: Option<&SheetData>,
+    deal_ids: &[String],
+    today: NaiveDate,
+) -> HashMap<String, Vec<Value>> {
+    deal_ids
         .iter()
         .map(|id| {
-            let v = super::deal_detail::build_deal_detail(
-                &sheets,
-                summary.as_deref(),
-                Some(id),
-                None,
-                today,
+            let v = super::deal_detail::build_deal_detail(sheets, summary, Some(id), None, today);
+            // 求人チェックは画面の外で読むので、文字起こしの全文は持ち出さない。
+            let mut v = v;
+            super::deal_detail::gate_transcripts(
+                &mut v,
+                crate::handlers::job_copy_live::deal_access::DealAccess::Unknown,
             );
             let found = v["meta"]["found"].as_bool() == Some(true)
                 && v["deal"]["deal_id"].as_str() == Some(id.as_str());
@@ -4492,5 +4555,5 @@ pub(crate) async fn deal_events(
             };
             (id.clone(), events)
         })
-        .collect())
+        .collect()
 }

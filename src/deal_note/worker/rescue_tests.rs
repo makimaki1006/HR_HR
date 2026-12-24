@@ -13,6 +13,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 
+use super::super::holds::{self, HoldApi};
 use super::super::note::Stage;
 use super::super::sheet::{self, NoteReservation, Sheet};
 use super::super::zoom::{self, Zoom};
@@ -20,6 +21,8 @@ use super::super::{Config, Mode};
 use super::{Ctx, Roster};
 use crate::handlers::portal_test::google::GoogleSa;
 use crate::hubspot::{ClientOptions, HubSpotClient};
+
+mod hold_tests;
 
 const DEAL: &str = "111";
 const UUID: &str = "rec-uuid-000001";
@@ -46,6 +49,8 @@ struct World {
     /// メモを作ったあと応答を返さない (送信中に落ちた形を作る)
     hang_after_create: bool,
     created: Arc<Notify>,
+    /// 読み書きできないタブ
+    broken: BTreeSet<String>,
 }
 
 type Shared = Arc<std::sync::Mutex<World>>;
@@ -231,6 +236,9 @@ async fn serve(State(w): State<Shared>, method: Method, uri: Uri, body: Bytes) -
     let hang = {
         let mut w = w.lock().unwrap();
         if let Some(p) = path.strip_prefix("/sheets/book") {
+            if w.broken.iter().any(|t| p.contains(&format!("'{t}'!"))) {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
             return Json(w.sheets(&method, p, &body)).into_response();
         }
         if path == "/chat/completions" {
@@ -339,6 +347,7 @@ impl Bed {
                 sheet::LOG,
                 sheet::HEARTBEAT,
                 sheet::QUEUE,
+                holds::TAB,
             ] {
                 w.tabs.insert(t.into(), vec![vec![json!("見出し")]]);
             }
@@ -411,6 +420,14 @@ impl Bed {
         ));
     }
 
+    fn sheet(&self) -> Arc<Sheet> {
+        Arc::new(Sheet::with_api(
+            GoogleSa::for_test(self.base.clone()),
+            "book".into(),
+            &format!("{}/sheets", self.base),
+        ))
+    }
+
     /// アプリを起動し直した形 (メモリは空)
     fn ctx(&self) -> Arc<Ctx> {
         let opts = ClientOptions {
@@ -418,7 +435,10 @@ impl Bed {
             ..Default::default()
         };
         let one = |s: &str| BTreeMap::from([(s.to_string(), String::new())]);
+        let sheet = self.sheet();
         Arc::new(Ctx {
+            hold_api: Arc::new(HoldApi::new(sheet.clone(), self.mode == Mode::Live)),
+            holds: Default::default(),
             cfg: Config {
                 mode: self.mode,
                 spreadsheet_id: "book".into(),
@@ -433,11 +453,7 @@ impl Bed {
                 notify_every: Duration::from_secs(1800),
                 minimax_base_url: self.base.clone(),
             },
-            sheet: Sheet::with_api(
-                GoogleSa::for_test(self.base.clone()),
-                "book".into(),
-                &format!("{}/sheets", self.base),
-            ),
+            sheet,
             zoom: Zoom::for_test(&format!("{}/zoom", self.base)),
             hs: HubSpotClient::new("test".into(), &self.base, opts).unwrap(),
             http: reqwest::Client::new(),

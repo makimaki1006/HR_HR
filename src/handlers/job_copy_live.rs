@@ -5,6 +5,7 @@ mod apply_reasons;
 pub mod ask;
 /// 応募が急に減った案件の画面 (/app/proactive)。テスターだけ。
 pub mod proactive_page;
+pub(crate) mod deal_access;
 #[path = "job_copy_live/recent_changes.rs"]
 mod recent_changes;
 #[path = "job_copy_live/report_snapshot.rs"]
@@ -39,6 +40,7 @@ mod consultant_flags;
 mod consultant_good;
 mod consultant_houjin;
 mod consultant_risk;
+pub(crate) mod contact_links;
 mod deal_application_reasons;
 mod deal_board;
 mod deal_summary;
@@ -2201,6 +2203,8 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
             Arc::new(service)
         });
     if let (Some(service), Some(_)) = (&service, state) {
+        // コンサルKPI の案件の詳細も、案件の担当の判定にこの読み取りを使う（文字起こしの全文）。
+        deal_access::register(service);
         listing_patrol::start_worker(service);
         bruru_patrol::start_worker();
         jobgear_patrol::start_worker();
@@ -2363,6 +2367,7 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         )
         .route("/api/listing-check/fixes", get(listing_checks::read_fixes))
         .merge(drafts::router(state, access.clone()))
+        .merge(contact_links::router())
         .merge(saved_notes::router())
         .merge(transfer::router())
         .merge(report_slides::router())
@@ -3053,3 +3058,6 @@ mod tests {
 #[cfg(test)]
 #[path = "job_copy_live/tests.rs"]
 mod integration_tests;
+#[cfg(test)]
+#[path = "job_copy_live/transcript_access_tests.rs"]
+mod transcript_access_tests;

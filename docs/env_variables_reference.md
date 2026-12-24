@@ -390,6 +390,8 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 
 拾えなかった録画の拾い直し (救済、2026-12-23。`src/deal_note/worker/rescue.rs`、ADR-045) に変数は無く、`DEAL_NOTE_ENABLED=1` なら動く。文字起こし無し・AI の読み取りに 3 回失敗・取引を決められない保留を、録画が終わってから 24 時間、1 時間おきに拾い直す。AI の読み取りに失敗したものは 1 録画 3 回まで (前の失敗から 1・4・12 時間空ける)。MiniMax の枠の上限 (429) は 1 回目も拾い直しも回数に数えず、AI の呼び出しを 30 分ずつ休んで枠が戻るのを待つ。対象・回数・拾えなかった理由は状態シートのタブ `hrhr_rescue` (起動時に自動で作る。HR_HR だけが使う)。読むだけのときも動き、結果は `hrhr_dryrun` に出す。
 
+保留の取引を管理者が選ぶ画面 (`/app/admin?view=deal-note-holds`、タブ `hrhr_hold_pick`、ADR-045 の補足) にも変数は無い。人が選んだ録画は拾い直さない。
+
 `DEAL_NOTE_MODE=live` にする前に GAS の `uninstallTriggers` を実行し、動いている実行が終わったこと (最長 30 分) を確かめる。GAS は HR_HR の送信の予約を見ないので、両方が動くと同じ録画のメモが 2 つになりうる。
 
 ### 営業KPI のシートの日次同期 (既定 OFF、GitHub Actions `sales_kpi_daily.yml` の移植、2026-12-23)
@@ -443,6 +445,15 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | `CONSULTING_SNAPSHOT_MODE` | 数えるだけ | `live` のときだけ台帳に書く。それ以外は数えて、書くはずだった行数をログに出す |
 | `TURSO_RECLOG_URL` | 未設定 (必須) | 台帳の Turso の URL (Actions の Secret と同じ値。公開リポなので値は書かない) |
 | `TURSO_RECLOG_TOKEN` | 未設定 (必須) | 同じ Turso のトークン |
+
+### 案件ごとの「過去の連絡」の一覧 (2026-12-24、ADR-046)
+
+案件管理の案件のページの「過去の連絡」(`src/handlers/job_copy_live/contact_links.rs`)。専用の Turso を読むだけで、書かない。どちらかが無い・つながらないときは、その欄だけ「いまは読めません」になる。
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `CONTACT_LINKS_TURSO_URL` | 未設定 | 連絡の一覧の Turso の URL (公開リポなので値は書かない) |
+| `CONTACT_LINKS_TURSO_TOKEN` | 未設定 | 同じ Turso の**読むだけ**のトークン。書けるトークンは入れない |
 
 ### 架電の練習 (`/app/call-practice`、管理者だけ、第 1 段。設計書 `docs/architecture/call-practice-design.md`)
 

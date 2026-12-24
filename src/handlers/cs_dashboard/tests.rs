@@ -5605,6 +5605,161 @@ fn 案件の詳細は通話要約をcall_idで結び_無いときも開く() {
     assert_eq!(e["meta"]["summary_sheet"], "empty");
 }
 
+/// 要約を作れなかった電話の文字起こしは、返す前に電話番号・名前を伏せる（伏せる処理をつないでいること）。
+#[test]
+fn 案件の詳細の文字起こしは伏せてから返す() {
+    let v = detail("61328438118");
+    let cid = events_of(&v, "call")[0]["call_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sheet = tiny(
+        &["call_id", "summary", "transcript"],
+        &[&[
+            &cid,
+            "",
+            "見本太郎: ぜろきゅうぜろ、いちにさんよん、ごろくななはちです\n先方: 090-1234-5678 にお願いします",
+        ]],
+    );
+    let e = build_deal_detail(
+        &sheets(),
+        Some(&sheet),
+        Some("61328438118"),
+        None,
+        fixture_day(),
+    );
+    let call = events_of(&e, "call")
+        .into_iter()
+        .find(|c| c["call_id"] == cid.as_str())
+        .unwrap();
+    assert_eq!(
+        call["summary"]["transcript"],
+        "＊＊: ＊＊です\n先方: ＊＊ にお願いします"
+    );
+}
+
+/// 文字起こしの全文がある電話を 1 本持つ要約のシート（作り物）と、その電話の ID。
+fn summary_with_transcript(deal: &str) -> (Arc<SheetData>, String) {
+    let v = detail(deal);
+    let cid = events_of(&v, "call")[0]["call_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sheet = tiny(
+        &["call_id", "summary", "transcript"],
+        &[&[&cid, "", "営業: お世話になっております\n先方: はい"]],
+    );
+    (sheet, cid)
+}
+
+/// 案件の詳細の応答（ハンドラの後半 `detail_reply` を通す）を、見ている人ごとに読む。
+async fn detail_reply_for(email: &str) -> (Option<String>, Value, String) {
+    let deal = "61328438118";
+    let (sheet, cid) = summary_with_transcript(deal);
+    let mut state = crate::handlers::admin::contract_tests::test_state(None);
+    Arc::get_mut(&mut state).unwrap().config.admin_emails = vec!["admin@example.test".into()];
+    let session =
+        tower_sessions::Session::new(None, Arc::new(tower_sessions::MemoryStore::default()), None);
+    session
+        .insert(crate::SESSION_USER_KEY, email)
+        .await
+        .unwrap();
+    let sh = sheets();
+    let v = build_deal_detail(&sh, Some(&sheet), Some(deal), None, fixture_day());
+    let resp = super::routes::detail_reply(&state, &session, v, &sh, fixture_day()).await;
+    let cache = resp
+        .headers()
+        .get(axum::http::header::CACHE_CONTROL)
+        .and_then(|h| h.to_str().ok())
+        .map(str::to_owned);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (cache, serde_json::from_slice(&bytes).unwrap(), cid)
+}
+
+/// ハンドラを通しても、担当でない人の応答には全文が無く、no-store が付く。管理者には全文が届く。
+#[tokio::test]
+async fn 案件の詳細の応答は担当でない人に全文を返さずno_storeを付ける() {
+    let (cache, body, cid) = detail_reply_for("member@example.test").await;
+    assert_eq!(cache.as_deref(), Some("private, no-store"));
+    let call = events_of(&body, "call")
+        .into_iter()
+        .find(|c| c["call_id"] == cid.as_str())
+        .unwrap();
+    assert!(call["summary"]["transcript"].is_null(), "{call}");
+    assert_eq!(
+        call["summary"]["transcript_note"],
+        super::deal_detail::TRANSCRIPT_LIMITED_NOTE
+    );
+    assert_eq!(body["meta"]["transcript_access"], "limited");
+
+    let (cache, body, cid) = detail_reply_for("admin@example.test").await;
+    assert_eq!(cache.as_deref(), Some("private, no-store"));
+    let call = events_of(&body, "call")
+        .into_iter()
+        .find(|c| c["call_id"] == cid.as_str())
+        .unwrap();
+    assert_eq!(
+        call["summary"]["transcript"],
+        "営業: お世話になっております\n先方: はい"
+    );
+}
+
+/// メールの件名は、担当でない人の応答に 1 つも入らない。管理者には今までどおり届く。
+#[tokio::test]
+async fn 案件の詳細の応答は担当でない人にメールの件名を返さない() {
+    let reply = |email: &'static str| async move {
+        let mut state = crate::handlers::admin::contract_tests::test_state(None);
+        Arc::get_mut(&mut state).unwrap().config.admin_emails = vec!["admin@example.test".into()];
+        let session = tower_sessions::Session::new(
+            None,
+            Arc::new(tower_sessions::MemoryStore::default()),
+            None,
+        );
+        session
+            .insert(crate::SESSION_USER_KEY, email)
+            .await
+            .unwrap();
+        let v = serde_json::json!({"meta": {}, "deal": {"deal_id": "1"}, "events": [
+            {"kind": "email", "subject": "見本の件名", "mail_type": "応募の報告"},
+            {"kind": "mtg", "subject": "見本の会議"},
+        ]});
+        let resp = super::routes::detail_reply(&state, &session, v, &sheets(), fixture_day()).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    let v = reply("member@example.test").await;
+    assert_eq!(
+        v["events"][0],
+        serde_json::json!({"kind": "email", "subject": null, "mail_type": "応募の報告", "summary": null, "subject_hidden": true})
+    );
+    assert_eq!(v["events"][1]["subject"], "見本の会議");
+    let v = reply("admin@example.test").await;
+    assert_eq!(v["events"][0]["subject"], "見本の件名");
+    assert!(v["events"][0].get("subject_hidden").is_none());
+}
+
+/// 求人チェックの直し方が使う出来事（`deal_events` の中身）には、全文を入れない。
+#[test]
+fn 求人チェックが読む出来事には文字起こしの全文を入れない() {
+    let deal = "61328438118";
+    let (sheet, cid) = summary_with_transcript(deal);
+    let events =
+        super::routes::events_for(&sheets(), Some(&sheet), &[deal.to_owned()], fixture_day());
+    let call = events[deal]
+        .iter()
+        .find(|c| c["kind"] == "call" && c["call_id"] == cid.as_str())
+        .unwrap();
+    assert!(call["summary"]["transcript"].is_null(), "{call}");
+    assert_eq!(
+        call["summary"]["transcript_note"],
+        super::deal_detail::TRANSCRIPT_LIMITED_NOTE
+    );
+}
+
 /// 案件の詳細のパンくず（法人 ＞ 拠点 ＞ この案件、09 の 3・08 の M-3）の鍵。
 /// 法人名は CS_顧客 から引き、拠点の鍵は顧客の応答（build_customer）の `deals[].site` と同じ値であること
 /// （画面は `#deal/customer?houjin=…&site=…` でその拠点を開く。鍵がずれると別の拠点・既定の拠点が開く）。

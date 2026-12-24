@@ -220,6 +220,8 @@ export interface DetailEvent {
   direction?: string | null;
   mail_type?: string | null;
   subject?: string | null;
+  /** メールの件名を、担当と管理者でないため外した。 */
+  subject_hidden?: boolean;
   duration_sec?: number | null;
   contact?: boolean;
   handler?: string | null;
@@ -230,6 +232,10 @@ export interface DetailEvent {
     summary?: string | null;
     next_action?: string | null;
     concern?: string | null;
+    /** 要約を作れなかった通話だけに入る文字起こしの全文（電話番号などは伏せてある）。 */
+    transcript?: string | null;
+    /** 全文があるが、この人には届かないときの一言（担当と管理者だけが読める） */
+    transcript_note?: string | null;
     model?: string | null;
     generated_at?: string | null;
   } | null;
