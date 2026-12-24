@@ -399,9 +399,9 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | `SALES_KPI_SYNC_SPREADSHEET_ID` | `SPREADSHEET_ID` | 書き先のスプレッドシート (Actions と同じもの。公開リポなので値は書かない) |
 | `SALES_KPI_ROSTER_SPREADSHEET_ID` | 未設定 (必須) | 名簿のスプレッドシート (Python の `ROSTER_SPREADSHEET_ID` と同じ値) |
 | `SALES_KPI_ROSTER_SHEET` | 未設定 (必須) | 名簿のシート名 (Python の `ROSTER_SHEET` と同じ値) |
+| `SALES_KPI_SYNC_SA_KEY_B64` | `GOOGLE_SA_KEY_B64` | 書き先と名簿を読み書きできるサービスアカウントの鍵 (base64 の JSON)。共通の鍵が書き先の編集者・名簿の閲覧者でなければ、Actions と同じ鍵をここに入れる |
 
 営業KPI の画面の「名簿を開く」「集計除外を開く」「KPI営業_リスト区分」のリンクも、上の `SALES_KPI_ROSTER_SPREADSHEET_ID` (名簿) と `SALES_KPI_SYNC_SPREADSHEET_ID` → `SPREADSHEET_ID` (集計除外・リスト区分) から作る (`src/handlers/sales_kpi/payload.rs` の `SheetLinks`、2026-12-24 まではコードに URL を書いていた)。無いときはリンクにせず「シートの場所の設定がありません」と出す。日次同期を動かさない場合も、リンクを出すなら `SALES_KPI_ROSTER_SPREADSHEET_ID` を入れる。
-| `SALES_KPI_SYNC_SA_KEY_B64` | `GOOGLE_SA_KEY_B64` | 書き先と名簿を読み書きできるサービスアカウントの鍵 (base64 の JSON)。共通の鍵が書き先の編集者・名簿の閲覧者でなければ、Actions と同じ鍵をここに入れる |
 
 ### コンサルKPI の専用のスプレッドシート (既定は共通のシート、2026-12-24)
 
