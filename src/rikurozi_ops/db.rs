@@ -139,6 +139,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0035_renewal_deal_links",
         include_str!("migrations/0035_renewal_deal_links.sql"),
     ),
+    (
+        "0036_invitation_time_known",
+        include_str!("migrations/0036_invitation_time_known.sql"),
+    ),
 ];
 
 /// 架空のサンプル（`src/rikurozi_ops/fixtures/sample.sql`）。
