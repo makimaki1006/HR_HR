@@ -67,6 +67,23 @@ pub struct PhoneHearing {
     pub total_applicants: usize,
     pub items: Vec<PhoneHearingCard>,
     pub truncated: bool,
+    /// 選択式・数の項目を、この求人の応募全体で数えたもの（回答のある項目だけ）。
+    #[serde(default)]
+    pub summary: Vec<PhoneHearingTally>,
+}
+/// 1 項目の集計。複数選べる項目は、選んだ選択肢ごとに 1 件ずつ数える（足すと回答数より多くなる）。
+#[derive(Debug, Serialize, Deserialize, TS)]
+pub struct PhoneHearingTally {
+    pub label: String,
+    /// その項目に答えのある応募の数
+    pub answered: usize,
+    pub multiple: bool,
+    pub options: Vec<PhoneHearingCount>,
+}
+#[derive(Debug, Serialize, Deserialize, TS)]
+pub struct PhoneHearingCount {
+    pub label: String,
+    pub count: usize,
 }
 #[derive(Debug, Serialize, Deserialize, TS)]
 pub struct PhoneHearingCard {
@@ -178,6 +195,7 @@ fn extract(
         total_applicants: total,
         items: vec![],
         truncated: total > MAX_ITEMS,
+        summary: tally(rows, labels),
     };
     let notes: BTreeMap<_, _> = notes.iter().map(|note| (note.id.as_str(), note)).collect();
     for row in rows {
@@ -249,6 +267,84 @@ fn extract(
             .then(a.applicant.cmp(&b.applicant))
     });
     Ok(result)
+}
+/// 選択式（項目定義に選択肢がある）と数の項目を、応募全体で数える。
+/// 選択肢に無い値は数えない（定義が変わった古い値を、別の選択肢に寄せない）。
+fn tally(rows: &[Record], labels: &OptionLabels) -> Vec<PhoneHearingTally> {
+    const COUNT_PROPERTIES: &[&str] = &["keikenshasuu", "heiganshasuu"];
+    let mut output = vec![];
+    for (properties, label) in FIELDS {
+        let numeric = properties.iter().any(|p| COUNT_PROPERTIES.contains(p));
+        if !numeric && !properties.iter().any(|p| labels.contains_key(*p)) {
+            continue;
+        }
+        let mut counts = BTreeMap::<String, usize>::new();
+        let mut answered = 0;
+        let mut multiple = false;
+        for row in rows {
+            let mut chosen = BTreeSet::new();
+            for property in *properties {
+                let Some(raw) = row.value(property).map(str::trim).filter(|v| !v.is_empty()) else {
+                    continue;
+                };
+                if COUNT_PROPERTIES.contains(property) {
+                    if let Ok(n) = raw.parse::<u32>() {
+                        chosen.insert(if n >= 5 {
+                            "5社以上".to_owned()
+                        } else {
+                            format!("{n}社")
+                        });
+                    }
+                    continue;
+                }
+                let Some(options) = labels.get(*property) else {
+                    continue;
+                };
+                let values: Vec<_> = raw
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .collect();
+                multiple |= values.len() > 1;
+                for value in values {
+                    if let Some(option) = options.get(value) {
+                        chosen.insert(option.clone());
+                    }
+                }
+            }
+            if !chosen.is_empty() {
+                answered += 1;
+                for option in chosen {
+                    *counts.entry(option).or_default() += 1;
+                }
+            }
+        }
+        if answered == 0 {
+            continue;
+        }
+        let mut options: Vec<_> = counts
+            .into_iter()
+            .map(|(label, count)| PhoneHearingCount { label, count })
+            .collect();
+        if numeric {
+            options.sort_by_key(|o| {
+                o.label
+                    .trim_end_matches("社以上")
+                    .trim_end_matches('社')
+                    .parse::<u32>()
+                    .unwrap_or(u32::MAX)
+            });
+        } else {
+            options.sort_by(|a, b| b.count.cmp(&a.count).then(a.label.cmp(&b.label)));
+        }
+        output.push(PhoneHearingTally {
+            label: (*label).into(),
+            answered,
+            multiple,
+            options,
+        });
+    }
+    output
 }
 fn attribute(row: &Record, property: &str) -> Option<String> {
     row.value(property).map(mask_personal_details)
@@ -353,6 +449,7 @@ impl JobReadService {
                 total_applicants: 0,
                 items: vec![],
                 truncated: false,
+                summary: vec![],
             };
             let mut result = bundle(
                 listing,
@@ -1175,6 +1272,52 @@ mod tests {
     }
     /// 一次対応が電話で聞く項目 (選択式・数・自由記述) が、選択肢の名前と単位付きで並ぶ。
     /// 表示だけの項目は、応募理由の材料・件数に入らない。
+    #[test]
+    fn hearing_choices_are_counted_across_applicants() {
+        let rows = vec![
+            record(
+                "1",
+                json!({"tenshokuriyuu":"pay;hours","heiganshasuu":"2","gyoumukeiken":"none"}),
+            ),
+            record(
+                "2",
+                json!({"tenshokuriyuu":"pay","heiganshasuu":"7","gyoumukeiken":"old"}),
+            ),
+            record("3", json!({"tenshokuriyuu":"","heiganshasuu":"0"})),
+        ];
+        let labels = BTreeMap::from([
+            (
+                "tenshokuriyuu".into(),
+                BTreeMap::from([
+                    ("pay".into(), "給与／手当".into()),
+                    ("hours".into(), "勤務時間".into()),
+                ]),
+            ),
+            (
+                "gyoumukeiken".into(),
+                BTreeMap::from([("none".into(), "経験なし".into())]),
+            ),
+        ]);
+        let summary = tally(&rows, &labels);
+        let get = |label: &str| summary.iter().find(|t| t.label == label).unwrap();
+        let reason = get("転職理由（選択）");
+        assert_eq!((reason.answered, reason.multiple), (2, true));
+        let counts: Vec<_> = reason
+            .options
+            .iter()
+            .map(|o| (o.label.as_str(), o.count))
+            .collect();
+        assert_eq!(counts, [("給与／手当", 2), ("勤務時間", 1)]);
+        let rivals: Vec<_> = get("併願社数")
+            .options
+            .iter()
+            .map(|o| (o.label.as_str(), o.count))
+            .collect();
+        assert_eq!(rivals, [("0社", 1), ("2社", 1), ("5社以上", 1)]);
+        // 定義に無い値（old）は数えない
+        assert_eq!(get("業務経験").answered, 1);
+        assert!(summary.iter().all(|t| t.label != "車・バイク通勤の希望"));
+    }
     #[test]
     fn first_response_hearing_fields_are_shown_with_labels() {
         let rows = vec![record(

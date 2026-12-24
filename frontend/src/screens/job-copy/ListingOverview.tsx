@@ -1,5 +1,6 @@
 import { CompetitorMonthDetails } from './CompetitorHistory';
 import { PhoneHearingContent, usePhoneHearing } from './PhoneHearing';
+import { HearingSummary } from './HearingSummary';
 import type { PhoneHearing as Hearing } from '../../generated/PhoneHearing';
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { formatDateJst } from './format';
@@ -294,6 +295,7 @@ export function ListingOverview({ job, events, billing, market, selectedId, onSe
       {pane === 'trend' && (events.length > 0 ? <ListingTrend lifeline={lifeline} events={events} noApplications={job.overallApplications ? null : noApplicationDatesText(job)} selectedId={selected?.id ?? null} onSelect={onSelect} detail={detail} ruleNote={<EventRules />} benchTarget={benchTarget} competitor={competitorRows(job)} /> : <><h2>出来事</h2><p className="lo-note" role="status">掲載の開始や変更の記録がないため、出来事は出せません。</p></>)}
       {pane === 'applicants' && <>
         <h2>応募者<small>{applicantTotal}件（同じ方の2回目以降は数えない）</small></h2>
+        <HearingSummary data={hearing.data} loading={hearing.loading} />
         <ApplicantTable job={job} hearing={hearing.data} loading={hearing.loading} openKey={openKey} onToggle={setOpenKey} onShowHearing={showHearing} />
         <ListingReasons job={job} />
         <details className="lo-hearing" open={hearingOpen} onToggle={event => { setHearingOpen(event.currentTarget.open); }}><summary>電話ヒアリングの記録<span>{hearingSummary}</span></summary>{phonePanel}</details>
