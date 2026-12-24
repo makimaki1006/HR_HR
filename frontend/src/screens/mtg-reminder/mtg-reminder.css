@@ -27,3 +27,6 @@
 .rem-fold { margin-top: 20px; font-size: 13px; }
 .rem-fold summary { color: var(--ask-blue); cursor: pointer; }
 .rem-fold ul { padding-left: 20px; }
+.rem-old { margin-top: 6px; }
+.rem-old > summary { font-size: 13px; color: var(--ask-muted); }
+.rem-unsum ul { margin: 4px 0 0; padding-left: 18px; }

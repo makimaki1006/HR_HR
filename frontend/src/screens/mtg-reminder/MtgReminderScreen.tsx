@@ -161,10 +161,12 @@ function Body({ data }: { data: ReminderAnswer }) {
         <ul>
           <li>MTG の予定は、担当の Zoom の予定、議事の「次回の予定」、メールからの推定の 3 つから取り、どれから取ったかを書いています。Zoom の予定は件名の会社名・案内メールの会議番号・過去の同じ会議番号で取引に当てています（夜の更新の結び付けと同じ決まり）。</li>
           <li>決まったことは、前の MTG の議事の「次回までの約束」と、その後の電話の要約の「次にやること」から出しています。メールは件名しか無いので、決まったことには入れず、件名だけを並べています。</li>
-          <li>「◆ 記録あり」は、求人の変更・送ったメール・電話の記録が見つかったものです。中身が約束と合っているかは分からないので「済み」にはしていません。「○ 確かめてください」は記録から分からないものです。</li>
-          <li>求人の変更は直近 7 日の分だけを見ています。応募の報告のメールは件名に応募者が出るので出していません。</li>
-          <li>議事・電話の要約にある「〇〇さん・〇〇様・〇〇氏」の名前は「（名前）」に伏せています（応募者の名前が入ることがあるため）。</li>
-          <li>「だれ」は、議事の記録か、電話の要約の文の主語（社員の名前・「自社」「顧客」「相手」）で決めています。決められないものは「分からない」です。</li>
+          <li>「◆ 記録あり」は、決まった日から期限まで（期限が無ければ 2 週間）に、求人の変更・送ったメール・電話の記録が見つかったものです。止める約束、職種が違う求人の変更、相手が応募者・候補者の約束（記録は顧客とのもの）は手がかりにしません。中身が約束と合っているかは分からないので「済み」にはしていません。「○ 確かめてください」は記録から分からないものです。</li>
+          <li>求人の変更は直近 7 日の分だけを見ています。応募の報告のメールは件名を出さず、数だけを書いています。</li>
+          <li>議事・電話の要約・メールの件名・Zoom の予定の件名にある「〇〇さん・〇〇さま・〇〇様・〇〇氏・〇〇殿」の名前と、「応募者（〇〇）」のかっこの中は「（名前）」に伏せています（応募者の名前が入ることがあるため）。</li>
+          <li>「だれ」は、議事の記録か、電話の要約の文の中の言い方（「自社は」「顧客は」・社員の名前）で決めています。両方がする文は「両方」、決められないものは「分からない」です。</li>
+          <li>2 週間より前に決まったものと、期限から 1 週間以上過ぎたものは「古い宿題」に畳んでいます（消してはいません）。</li>
+          <li>60 秒以上で要約の無い電話は、本数と記録へのリンクを書いています。そこで決まったことは出ていません。</li>
           <li>11 月からは議事を作る処理が止まっているので、議事が無い取引が多くなっています。</li>
         </ul>
       </details>
@@ -213,32 +215,32 @@ function Card({ card }: { card: ReminderDealCard }) {
         前の MTG: {card.last_mtg ? day(card.last_mtg) : "記録なし"}。
         {card.minutes_date ? `決まったことは ${day(card.minutes_date)} の MTG の議事から。` : card.minutes_note}
       </p>
-      {card.items.length > 0 ? (
-        <div className="ask-table-wrap rem-items">
-          <table className="ask-table">
-            <thead>
-              <tr>
-                <th>だれ</th>
-                <th>やること</th>
-                <th>期限</th>
-                <th>終わったか</th>
-                <th>根拠</th>
-              </tr>
-            </thead>
-            <tbody>
-              {card.items.map((item, i) => (
-                <Row
-                  key={`${item.said_on}-${String(i)}`}
-                  item={item}
-                  // 同じ電話の 2 文目からは、要約を繰り返さない。
-                  repeat={i > 0 && item.link !== null && card.items[i - 1]?.link === item.link}
-                />
-              ))}
-            </tbody>
-          </table>
+      <Items items={card.items.filter((it) => !it.old)} />
+      {card.items.some((it) => it.old) && (
+        <details className="rem-fold rem-old">
+          <summary>古い宿題 {num(card.items.filter((it) => it.old).length)} 件（2 週間より前に決まったもの・期限から 1 週間以上過ぎたもの）</summary>
+          <Items items={card.items.filter((it) => it.old)} />
+        </details>
+      )}
+      {card.unsummarized_count > 0 && (
+        <div className="rem-note rem-unsum">
+          要約の無い電話が {num(card.unsummarized_count)} 本あります。そこで決まったことは上に出ていません。
+          <ul>
+            {card.unsummarized_calls.map((c) => (
+              <li key={`${c.date}-${String(c.secs)}-${c.link ?? ""}`}>
+                {day(c.date)} 約 {num(Math.max(1, Math.round(c.secs / 60)))} 分
+                {c.link && <> <Out href={c.link}>HubSpot の通話</Out></>}
+              </li>
+            ))}
+          </ul>
         </div>
-      ) : (
-        <p className="rem-note">議事にも電話の要約にも、決まったことの記録が見つかりませんでした。</p>
+      )}
+      {card.items.length === 0 && (
+        <p className="rem-note">
+          {card.unsummarized_count > 0
+            ? "議事にも電話の要約にも、決まったことの記録が見つかりませんでした。要約の無い電話で決まったことがあるかもしれません。"
+            : "議事にも電話の要約にも、決まったことの記録が見つかりませんでした（決まったことが無いとは限りません）。"}
+        </p>
       )}
       {(card.mails.length > 0 || card.applicant_mails > 0) && (
         <ul className="rem-mails" aria-label="その後のメール">
@@ -252,6 +254,35 @@ function Card({ card }: { card: ReminderDealCard }) {
         </ul>
       )}
     </section>
+  );
+}
+
+function Items({ items }: { items: ReminderItem[] }) {
+  if (items.length === 0) return null;
+  return (
+    <div className="ask-table-wrap rem-items">
+      <table className="ask-table">
+        <thead>
+          <tr>
+            <th>だれ</th>
+            <th>やること</th>
+            <th>期限</th>
+            <th>終わったか</th>
+            <th>根拠</th>
+          </tr>
+        </thead>
+        <tbody>
+          {items.map((item, i) => (
+            <Row
+              key={`${item.said_on}-${String(i)}`}
+              item={item}
+              // 同じ電話の 2 文目からは、要約を繰り返さない。
+              repeat={i > 0 && item.link !== null && items[i - 1]?.link === item.link}
+            />
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }
 

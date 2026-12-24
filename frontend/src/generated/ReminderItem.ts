@@ -55,4 +55,9 @@ limit: string | null,
 /**
  * 予定を書いただけの文（「25日10時に打ち合わせ」）。やることではないので期限切れにしない。
  */
-event: boolean, };
+event: boolean, 
+/**
+ * 古い宿題（決まった日が `OLD_DAYS` 日より前か、期限を `OVERDUE_OLD_DAYS` 日以上過ぎた）。
+ * 消さずに、画面では「古い宿題」に畳む。
+ */
+old: boolean, };

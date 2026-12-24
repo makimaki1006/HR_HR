@@ -146,6 +146,39 @@ fn 主語でだれかを決め_社外の人の名前は伏せる() {
         mask_names("見本氏が面接で聞く", &internal),
         "（名前）氏が面接で聞く"
     );
+    // 「さま」「殿」、名と敬称の間の空白、姓と名の間の空白も伏せる。「応募者（…）」のかっこの中は敬称が無くても伏せる
+    assert_eq!(
+        mask_names(
+            "例示 花子さま・別例殿・別例 次郎 さんのZoomミーティング",
+            &internal
+        ),
+        "（名前）さま・（名前）殿・（名前）さんのZoomミーティング"
+    );
+    assert_eq!(
+        mask_names(
+            "【応募者（例示 花子さま）の書類ご提出】応募者（26歳）",
+            &internal
+        ),
+        "【応募者（名前）の書類ご提出】応募者（26歳）"
+    );
+    // 名前ではないもの
+    assert_eq!(
+        mask_names("ご苦労さま・お疲れさま・同様・仕様・氏名・様式", &internal),
+        "ご苦労さま・お疲れさま・同様・仕様・氏名・様式"
+    );
+    // 弊社とお客様の両方がする文は両方。お客様がされる側にだけ出る文は弊社
+    assert_eq!(
+        who_of_sentence("顧客は内容を出し、自社は作成して送る", &internal),
+        Who::Both
+    );
+    assert_eq!(
+        who_of_sentence("見本花子は案内を送り、顧客は日時をすぐ確かめる", &internal),
+        Who::Both
+    );
+    assert_eq!(
+        who_of_sentence("少ない場合は、顧客と面接の案を後日相談する", &internal),
+        Who::Ours
+    );
     // 商品名の「電話ワーク」は電話の約束ではない
     assert!(!CALL_WORDS.is_match("電話ワークの見積りをメールで送る"));
     assert!(CALL_WORDS.is_match("この後電話して確かめる"));
@@ -218,6 +251,9 @@ fn 議事が無いときは電話の要約から拾い_議事が無いと書く(
     let events = vec![
         json!({"kind":"call","date":"2026-12-18","call_id":"5001","direction":"outbound","duration_sec":120.0,
             "summary":{"summary":"架空の要約","next_action":"顧客は写真を撮って送る。架空太郎は修正版を明日送る。"}}),
+        // 要約の無い 60 秒以上の電話は、本数とリンクを出す（60 秒未満は出さない）
+        json!({"kind":"call","date":"2026-12-17","call_id":"5003","direction":"outbound","duration_sec":480.0,"summary":null}),
+        json!({"kind":"call","date":"2026-12-17","call_id":"5004","direction":"outbound","duration_sec":40.0,"summary":null}),
         json!({"kind":"zoom_mtg","date":"2026-12-10"}),
         // 120 日より前の議事は使わない
         mtg_event(
@@ -244,6 +280,14 @@ fn 議事が無いときは電話の要約から拾い_議事が無いと書く(
     assert_eq!(c.items[1].who, Who::Ours);
     assert_eq!(c.items[1].due.as_deref(), Some("2026-12-19"));
     assert_eq!(c.items[1].basis.as_deref(), Some("架空の要約"));
+    assert!(c.items.iter().all(|i| !i.old));
+    assert_eq!(c.unsummarized_count, 1);
+    assert_eq!(c.unsummarized_calls[0].secs, 480);
+    assert!(c.unsummarized_calls[0]
+        .link
+        .as_deref()
+        .unwrap()
+        .ends_with("/record/0-48/5003"));
     assert!(c.items[1]
         .link
         .as_deref()
@@ -281,6 +325,8 @@ fn 議事の後に別の_mtg_があれば古いかもしれないと書く() {
     let c = card(&deal, vec![], &events, Some(&[]), &internal, today);
     assert_eq!(c.items.len(), 1);
     assert!(c.items[0].stale.as_deref().unwrap().contains("12/3"));
+    // 2 週間より前に決まったものは古い宿題
+    assert!(c.items[0].old);
     // 送ったメールは手がかり（済みにはしない）
     assert_eq!(c.items[0].state, ItemState::Recorded);
     assert!(
