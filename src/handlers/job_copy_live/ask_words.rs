@@ -120,7 +120,7 @@ pub(super) fn negated(plain: &str) -> bool {
         .any(|w| text.contains(w))
 }
 
-/// 「事務か営業」「山田さんと佐藤さん」のように、2 つ以上の言葉が並んでいる。
+/// 「事務か営業」「架空さんと見本さん」のように、2 つ以上の言葉が並んでいる。
 pub(super) fn several(value: &str) -> bool {
     static JOINED: LazyLock<Regex> = LazyLock::new(|| {
         re(
