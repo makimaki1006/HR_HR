@@ -4,6 +4,8 @@ pub mod audit;
 pub mod auth;
 pub mod call_practice;
 pub mod config;
+pub mod consulting_snapshot;
+pub mod consulting_sync;
 pub mod crm;
 pub mod db;
 pub mod deal_note;
@@ -25,6 +27,8 @@ pub mod mem_watch;
 pub mod minimum_wage;
 pub mod models;
 pub mod portal;
+pub mod rikurozi_ops;
+pub mod sales_kpi_sync;
 pub mod scout;
 pub mod startup_queue;
 pub mod text_util;
@@ -844,6 +848,15 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             post(job_gen::handlers::jobgen_normalize)
                 // PDF/Excel の base64 JSON を受けるため専用上限 (既定2MBでは切断される)
                 .layer(DefaultBodyLimit::max(JOBGEN_NORMALIZE_BODY_LIMIT_BYTES)),
+        )
+        .route(
+            "/api/jobgen/auto/runs",
+            get(job_gen::auto::api_list).post(job_gen::auto::api_start),
+        )
+        .route("/api/jobgen/auto/runs/{id}", get(job_gen::auto::api_get))
+        .route(
+            "/api/jobgen/mtg_digest",
+            post(job_gen::handlers::jobgen_mtg_digest),
         )
         .route(
             "/api/jobgen/extract",

@@ -1,0 +1,4 @@
+{"total":2,"results":[
+ {"id":"9001","properties":{"hs_timestamp":"2027-01-06T02:59:00.000Z","hs_call_direction":"OUTBOUND","hubspot_owner_id":"hs-902","hs_call_duration":"125000","hs_call_to_number":"312345678","hs_lastmodifieddate":"2027-01-06T03:10:00.000Z"}},
+ {"id":"9002","properties":{"hs_timestamp":"2027-01-07T01:00:00.000Z","hs_call_direction":"OUTBOUND","hubspot_owner_id":"","hs_call_duration":"","hs_call_to_number":null,"hs_lastmodifieddate":"2027-01-07T01:05:00.000Z"}}
+]}

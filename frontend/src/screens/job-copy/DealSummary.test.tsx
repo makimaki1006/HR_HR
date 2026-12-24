@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
+import { ConsultingTesterContext } from '../../shell/consultingTester';
 import { DealSummary } from './DealSummary';
 import type { HubSpotListing } from './hubspotListings';
 import { addDays, todayJst } from './timelineModel';
@@ -95,4 +96,21 @@ it('案件の求人を読めなかったら、色付きの帯と「もう一度�
   const band = await screen.findByText('この案件の求人を読み込めませんでした。時間を置いて再取得してください。');
   expect(band.closest('.jc-load-band')?.getAttribute('role')).toBe('alert');
   expect(screen.getByRole('button', { name: 'もう一度読み込む' })).toBeTruthy();
+});
+
+it('「求人の初稿」はテスターにだけ出し、ほかの人の画面からは読みにも行かない', async () => {
+  api.mockResolvedValue({ ok: false, error: new Error('x') });
+  const fetchMock = vi.fn<(url: string) => Promise<Response>>(() => Promise.resolve(new Response(JSON.stringify({ status: 'ok', runs: [] }), { status: 200 })));
+  vi.stubGlobal('fetch', fetchMock);
+  try {
+    const page = (tester: boolean) => <ConsultingTesterContext.Provider value={tester}><DealSummary deal={{ id: '7', name: '案件', prefecture: '', title: '', media: '' }} billingByJob={{}} onOpenListing={vi.fn()} /></ConsultingTesterContext.Provider>;
+    const runs = () => fetchMock.mock.calls.filter(([url]) => url.includes('/api/jobgen/auto/runs')).length;
+    const { rerender } = render(page(false));
+    await screen.findByRole('button', { name: 'もう一度読み込む' });
+    expect(screen.queryByRole('region', { name: '求人の初稿' })).toBeNull();
+    expect(runs()).toBe(0);
+    rerender(page(true));
+    expect(await screen.findByRole('region', { name: '求人の初稿' })).toBeTruthy();
+    await waitFor(() => { expect(runs()).toBe(1); });
+  } finally { vi.unstubAllGlobals(); }
 });

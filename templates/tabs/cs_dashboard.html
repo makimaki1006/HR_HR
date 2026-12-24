@@ -107,6 +107,8 @@
   .fresh.warn{ border-left-color:var(--ki); }
   .fresh.bad{ border-left-color:var(--hi); }
   .fresh.bad b{ color:var(--hi); }
+  .fresh .ledger-stop{ display:block; margin-top:4px; }
+  .fresh .ledger-stop b{ color:var(--hi); }
   /* 絞り込みの結果。何件中の何件を見ているか */
   .count-line{ font-size:12.5px; padding:6px 10px; margin:0 0 var(--space-2);
     background:var(--panel); border:1px solid var(--rule);
@@ -8343,6 +8345,27 @@ function autoRefreshText(meta, age) {
     default: return "";
   }
 }
+/* 日ごとの記録（応募・面接・採用）が止まっているときの知らせ。止まっていなければ空。文言は Ver2 の ledgerStopText と同じ */
+function ledgerStopText(meta) {
+  const l = meta && meta.ledger;
+  if (!l) return "";
+  const unknown = l.unknown ? "応募・面接・採用の日ごとの記録が進んでいるかを確かめられません（" + l.unknown + "）。" : "";
+  // 3 回失敗してやめたときは、確かめられないときも「もう試しません」を出す
+  if (unknown && !l.gave_up) return unknown;
+  if (!l.stalled && !l.gave_up) return "";
+  const last = l.last_run ? "最後に記録できたのは " + l.last_run : "まだ記録できた日がありません";
+  const failure = l.failure ? "前回の失敗: " + l.failure.reason + "（" + l.failure.at + "）。" : "";
+  const head = l.gave_up
+    ? "今日の応募・面接・採用の日ごとの記録は 3 回続けて失敗したため、自動ではもう試しません（" + last + "）。アプリを再起動すると、もう一度試します。"
+    : "応募・面接・採用の日ごとの記録が止まっています（" + last + "）。";
+  const keep = l.today_open ? "今日中に記録できなければ、今日の日付では残りません。" : "止まっていた日の値は、その日の日付では残りません。";
+  return unknown + head + keep + failure;
+}
+function ledgerStopHtml(meta) {
+  const t = ledgerStopText(meta);
+  return t ? '<span class="ledger-stop"><b>' + esc(t) + "</b></span>" : "";
+}
+
 function setFresh(meta) {
   const box = document.getElementById("cs-fresh");
   if (!box) return;
@@ -8356,7 +8379,7 @@ function setFresh(meta) {
   if (!src && !gen) {
     box.className = "fresh bad";
     box.innerHTML = "<b>このデータがいつのものか分かりません。</b>" +
-      (base ? '　<span class="muted">計算の基準日 ' + esc(base) + "</span>" : "");
+      (base ? '　<span class="muted">計算の基準日 ' + esc(base) + "</span>" : "") + ledgerStopHtml(meta);
     return;
   }
 
@@ -8407,6 +8430,9 @@ function setFresh(meta) {
     ? "元データが4日以上前なので、この案内を赤くしています（" +
       (sched ? "予定「" + esc(sched) + "」の更新が入っていません" : "更新が止まっている可能性があります") + "）。"
     : "更新が止まると、この案内が赤くなります（元データが4日以上前）。") + "</span></details>";
+  h += ledgerStopHtml(meta);
+  /* 記録が止まっていれば、データの古さによらず帯を赤くする（横幅いっぱいにして知らせを読めるように） */
+  if (ledgerStopText(meta)) box.className = "fresh bad";
   box.innerHTML = h;
 }
 

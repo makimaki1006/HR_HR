@@ -54,7 +54,7 @@ pub async fn ui_jobgen_applicant_journey_beta() -> axum::response::Html<&'static
 /// 各ツールの画面・API・認証は一切変更しない (iframe はセッション Cookie を共有)。
 /// 全画面で使いたい場合のために「別ウィンドウで開く」も残す。
 pub async fn tab_jobgen_tools() -> axum::response::Html<&'static str> {
-    // iframe は3枚を hidden で切り替える (2026-08-04 レビュー指摘の修正)。
+    // iframe は4枚を hidden で切り替える (2026-08-04 レビュー指摘の修正。12-15 に自動作成を足した)。
     // 単一 iframe の src 差し替えだと、切り替えのたびにページが再ロードされ
     // 入力途中の求人票や診断結果が消える (旧・別ブラウザタブ時代からの機能後退)。
     // src は初回表示時にだけ data-src から設定する遅延ロード。
@@ -71,6 +71,7 @@ pub async fn tab_jobgen_tools() -> axum::response::Html<&'static str> {
     <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-frame="jt-frame-0" data-src="/jobgen" onclick="jobtoolsSwitch(this)">求人票生成</button>
     <button type="button" class="tab-btn" role="tab" aria-selected="false" data-frame="jt-frame-1" data-src="/jobgen/competitive-beta" onclick="jobtoolsSwitch(this)">競合比較から求人作成</button>
     <button type="button" class="tab-btn" role="tab" aria-selected="false" data-frame="jt-frame-2" data-src="/jobgen/applicant-journey-beta" onclick="jobtoolsSwitch(this)">応募者ジャーニー診断</button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-frame="jt-frame-3" data-src="/app/jobgen" onclick="jobtoolsSwitch(this)">自動作成（MiniMax）</button>
   </div>
   <div id="jobtools-frames">
     <iframe id="jt-frame-0" src="/jobgen" title="求人票生成"
@@ -78,6 +79,9 @@ pub async fn tab_jobgen_tools() -> axum::response::Html<&'static str> {
     <iframe id="jt-frame-1" data-src="/jobgen/competitive-beta" title="競合比較から求人作成" hidden
             onload="jobtoolsFit(this)" style="width:100%;height:560px;min-height:560px;border:0;border-radius:12px;background:#fff"></iframe>
     <iframe id="jt-frame-2" data-src="/jobgen/applicant-journey-beta" title="応募者ジャーニー診断" hidden
+            onload="jobtoolsFit(this)" style="width:100%;height:560px;min-height:560px;border:0;border-radius:12px;background:#fff"></iframe>
+    <!-- 2026-12-15 ADR-040: 求人の自動作成 (React の /app/jobgen の上の「裏で作る」)。今の 3 つのタブは変えない。 -->
+    <iframe id="jt-frame-3" data-src="/app/jobgen" title="自動作成（MiniMax）" hidden
             onload="jobtoolsFit(this)" style="width:100%;height:560px;min-height:560px;border:0;border-radius:12px;background:#fff"></iframe>
   </div>
   <script>
@@ -660,7 +664,48 @@ avoided_overlap には、競合と重なるため主軸にしなかった訴求�
         "required":["strategy_summary","persona","title","lead","job_body","comparison_rows","before_after","avoided_overlap","differentiation_points","client_questions","caveats"]
     });
     match jobgen_llm(&prompt, &schema, 0.6).await {
-        Ok(result) => {
+        Ok(mut result) => {
+            // 仕上げの一連 (12-17: 自動作成と同じ)。選んだ戦略とペルソナに向けて書き直す。
+            let mut finish_info = Value::Null;
+            if let (Some(mm), Ok(ng)) = (crate::job_gen::finish::minimax(), load_ng_rules()) {
+                let given = format!(
+                    "選んだ戦略: {}\n打ち出しの要約: {}\n主な対象: {}",
+                    strategy,
+                    result
+                        .get("strategy_summary")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    result.get("persona").and_then(Value::as_str).unwrap_or("")
+                );
+                let (brief, _) =
+                    crate::job_gen::finish::brief_for(&mm, &client, "", &given, true).await;
+                let fields = vec![
+                    (
+                        "/title".to_string(),
+                        "求人タイトル".to_string(),
+                        Some(60),
+                        true,
+                    ),
+                    ("/lead".to_string(), "冒頭文".to_string(), None, true),
+                    (
+                        "/job_body".to_string(),
+                        "求人本文 (条件の節を含む)".to_string(),
+                        None,
+                        true,
+                    ),
+                ];
+                let no_extra = crate::job_gen::finish::no_extra();
+                finish_info = crate::job_gen::finish::finish_json(
+                    &mm,
+                    &client,
+                    &brief,
+                    &mut result,
+                    &fields,
+                    &ng,
+                    &no_extra,
+                )
+                .await;
+            }
             let texts = ["title", "lead", "job_body"]
                 .iter()
                 .filter_map(|key| result.get(*key).and_then(Value::as_str).map(str::to_string))
@@ -671,7 +716,8 @@ avoided_overlap には、競合と重なるため主軸にしなかった訴求�
                 "status":"ok", "result":result,
                 "ng_violations":ng, "expression_warnings":expression,
                 "number_violations":numbers, "number_check":number_check,
-                "review_required":ng_review || number_review
+                "review_required":ng_review || number_review,
+                "finish":finish_info
             }))
         }
         Err(error) => Json(json!({"status":"error","message":error.to_string()})),
@@ -2463,6 +2509,63 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
             "llm_calls":llm_calls
         }));
     }
+    // 仕上げの一連 (12-17: 自動作成と同じ。検査→再レビューと直し→Gemini の仕上げ)。
+    // この案はすでにペルソナごとの対策で書かれているので、ペルソナ向けの書き直しはしない。
+    // 仕上げた結果が品質の関門を通らなければ、仕上げる前の案に戻す。
+    let mut finish_info = Value::Null;
+    if let (Some(mm), Ok(ng)) = (crate::job_gen::finish::minimax(), load_ng_rules()) {
+        let mut fields = vec![
+            ("/headline".to_string(), "見出し".to_string(), None, false),
+            (
+                "/job_description_markdown".to_string(),
+                "仕事内容".to_string(),
+                None,
+                false,
+            ),
+        ];
+        let n_catch = result
+            .get("catch_copy_options")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        for i in 0..n_catch {
+            fields.push((
+                format!("/catch_copy_options/{i}/text"),
+                format!("キャッチコピー案{}", i + 1),
+                None,
+                false,
+            ));
+        }
+        let n_sec = result
+            .get("sections")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        for i in 0..n_sec {
+            fields.push((
+                format!("/sections/{i}/body_markdown"),
+                format!("節{}の本文", i + 1),
+                None,
+                false,
+            ));
+        }
+        let before = result.clone();
+        let no_extra = crate::job_gen::finish::no_extra();
+        finish_info = crate::job_gen::finish::finish_json(
+            &mm,
+            &verified_source,
+            "",
+            &mut result,
+            &fields,
+            &ng,
+            &no_extra,
+        )
+        .await;
+        if !validate_with_coverage(&result).is_empty() {
+            result = before;
+            finish_info["reverted"] = json!(true);
+        }
+    }
     // A7: 顧客提示用レポートの材料としてゲート通過済みドラフトをケースに保存する
     {
         let mut store = journey_case_store().lock().await;
@@ -2477,7 +2580,8 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
         "claim_audit_skipped":audit_skipped,
         "result":result,
         "review_required":false,
-        "llm_calls":llm_calls
+        "llm_calls":llm_calls,
+        "finish":finish_info
     }))
 }
 
@@ -3044,6 +3148,37 @@ pub(crate) fn normalize_ok_response(jobs: &[inputs::NormalizedJob]) -> Value {
     })
 }
 
+/// `POST /api/jobgen/mtg_digest` — 初回MTGの記録から求人に関わる発言を原文のまま抜き出す。
+/// 短い記録 (メモ) はそのまま返す。長い記録は LLM で抜き出し、記録にある引用だけを残す。
+pub async fn jobgen_mtg_digest(Json(body): Json<Value>) -> Json<Value> {
+    let mtg = body_str(&body, "mtg_text");
+    if mtg.trim().is_empty() {
+        return Json(json!({"status":"error","message":"mtg_text が必要です"}));
+    }
+    if mtg.trim().chars().count() <= super::mtg_digest::SHORT_LIMIT_CHARS {
+        return Json(mtg_digest_ok_response(&super::mtg_digest::as_is(&mtg)));
+    }
+    let prompt = super::mtg_digest::build_prompt(&mtg);
+    match jobgen_llm(&prompt, &super::mtg_digest::response_schema(), 0.0).await {
+        Ok(raw) => {
+            let digest = super::mtg_digest::verify(&mtg, &raw);
+            if digest.quoted == 0 {
+                return Json(
+                    json!({"status":"error","message":"初回MTGの記録から、求人に使える発言を抜き出せませんでした。要点をメモにして貼り直してください。"}),
+                );
+            }
+            Json(mtg_digest_ok_response(&digest))
+        }
+        Err(e) => Json(
+            json!({"status":"error","message": format!("初回MTGの記録を読めませんでした: {e}")}),
+        ),
+    }
+}
+
+pub(crate) fn mtg_digest_ok_response(d: &super::mtg_digest::Digest) -> Value {
+    json!({"status":"ok","digest_text": d.text, "quoted": d.quoted, "dropped": d.dropped, "shortened": d.shortened})
+}
+
 /// `POST /api/jobgen/extract` — 工程①: 事実抽出+引用実在チェック (コード照合)。
 pub async fn jobgen_extract(Json(body): Json<Value>) -> Json<Value> {
     let source = body_str(&body, "source_text");
@@ -3297,6 +3432,7 @@ pub async fn jobgen_hrhacker(Json(body): Json<Value>) -> Json<Value> {
     let facts_text = job_types::facts_to_text(&facts);
     let schema = hrhacker::response_schema();
     let mut best: Option<std::collections::BTreeMap<String, hrhacker::GeneratedField>> = None;
+    let mut best_raw = json!({});
     let mut attempts = 0usize;
     for attempt in 0..2 {
         let hint = if attempt == 0 {
@@ -3328,6 +3464,7 @@ pub async fn jobgen_hrhacker(Json(body): Json<Value>) -> Json<Value> {
             .unwrap_or(usize::MAX);
         if review_count < best_review {
             best = Some(generated);
+            best_raw = raw.clone();
         }
         if best
             .as_ref()
@@ -3337,8 +3474,40 @@ pub async fn jobgen_hrhacker(Json(body): Json<Value>) -> Json<Value> {
             break;
         }
     }
-    let generated = best.unwrap_or_default();
-    Json(hrhacker_ok_response(&source, &facts, &generated, attempts))
+    let mut generated = best.unwrap_or_default();
+    // 仕上げの一連 (12-17: 自動作成と同じ。検査→再レビューと直し→ペルソナ向けの書き直し→Gemini の仕上げ)。
+    // 画面で選んだ戦略・ペルソナ (strategy_hint) に向けて書き直す。MiniMax が使えなければ従来どおり。
+    let mut finish_info = Value::Null;
+    if let Some(mm) = crate::job_gen::finish::minimax() {
+        let (brief, _) = crate::job_gen::finish::brief_for(
+            &mm,
+            &source,
+            &body_str(&body, "job_title"),
+            &strategy_hint,
+            false,
+        )
+        .await;
+        let mut slots = crate::job_gen::finish::hrhacker_slots(&best_raw);
+        let no_extra = crate::job_gen::finish::no_extra();
+        finish_info =
+            crate::job_gen::finish::finish(&mm, &source, &brief, &mut slots, &ng, &no_extra).await;
+        let finished = crate::job_gen::finish::hrhacker_raw(&slots);
+        generated = hrhacker::validate_generated(&source, &finished, &ng);
+        for s in &slots {
+            if let Some(g) = generated.get_mut(&s.key) {
+                if !s.issues.is_empty() && g.status == "generated_verified" {
+                    g.status = "review_required".into();
+                    g.issues.extend(s.issues.clone());
+                    g.value.clear();
+                }
+            }
+        }
+    }
+    let mut resp = hrhacker_ok_response(&source, &facts, &generated, attempts);
+    if let Some(o) = resp.as_object_mut() {
+        o.insert("finish".into(), finish_info);
+    }
+    Json(resp)
 }
 
 /// 工程⑦の成功応答 (純粋)。検証済み `generated` と事実から 84 列を組み立てる。

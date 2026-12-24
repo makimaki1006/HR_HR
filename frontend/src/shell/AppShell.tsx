@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from "react";
+import { ConsultingTesterContext } from "./consultingTester";
 import { FiltersContext } from "./filters";
 import { HeaderFilters } from "./HeaderFilters";
 import { NavBar } from "./NavBar";
@@ -81,7 +82,11 @@ export function AppShell({ screen, filters = false, children }: AppShellProps) {
         </ShellTop>
         <main id="content" className="p-6">
           {filterState.ready ? (
-            children
+            <ConsultingTesterContext.Provider
+              value={nav?.consulting_tester === true}
+            >
+              {children}
+            </ConsultingTesterContext.Provider>
           ) : (
             <p className="text-slate-400" data-testid="shell-loading">
               {filterState.error === null

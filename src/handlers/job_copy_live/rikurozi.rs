@@ -172,8 +172,8 @@ struct DraftJob {
 const JOB_KEEP: Duration = Duration::from_secs(60 * 60);
 /// 同時に裏で作る案の上限（MiniMax に同時に頼む量を抑える。1件で26項目を同時に頼む）。
 const MAX_RUNNING: usize = 2;
-/// 1件の作成全体の上限（HubSpot の読み取り + 案の作成）。画面は 1,020 秒まで待つ。
-const BUILD_LIMIT: Duration = Duration::from_secs(960);
+/// 1件の作成全体の上限（HubSpot の読み取り + 案の作成）。画面は 1,620 秒まで待つ。
+const BUILD_LIMIT: Duration = Duration::from_secs(1560);
 impl DraftJobs {
     fn prune(&mut self, now: Instant) {
         // 終わったものは1時間、作っている途中のものは作成の上限を少し過ぎたら捨てる。

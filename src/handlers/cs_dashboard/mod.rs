@@ -1186,6 +1186,35 @@ pub const SHEETS: &[&str] = &[
     SHEET_ZOOM_MTG,
 ];
 
+/// コンサルKPI の `CS_` のシートの覚えた内容を捨てる (夜の更新が書いたあと)。次に開いた人は書いたあとのシートを読む
+pub async fn forget_cached_sheets() {
+    let Ok(state) = crate::handlers::call_quality::routes::cq_state() else {
+        return;
+    };
+    for name in CS_SHEETS {
+        state.store.invalidate(Some(name)).await;
+    }
+}
+
+/// コンサルKPI の夜の更新が書く (書くかもしれない) `CS_` のシート
+const CS_SHEETS: [&str; 15] = [
+    SHEET_DEAL,
+    SHEET_CALL,
+    SHEET_MTG,
+    SHEET_HISTORY,
+    SHEET_CUSTOMER,
+    SHEET_MAIL_MTG,
+    SHEET_MAIL_HISTORY,
+    SHEET_ZOOM_MTG,
+    SHEET_HANDOVER,
+    SHEET_OWNER_HIST,
+    SHEET_PENDING_RECORDINGS,
+    SHEET_META,
+    SHEET_CALL_SUMMARY,
+    "CS_日次状態",
+    "CS_月次スナップショット",
+];
+
 /// 起動時にシートを常駐キャッシュへ載せておく。
 ///
 /// 入れた理由: 先読みが無いと**最初に開いた人だけが 24.4秒待つ**（9枚を一度に取るため。

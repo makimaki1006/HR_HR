@@ -324,8 +324,9 @@ fn build(
     for r in jobgear {
         let st = val(r, "状態");
         let c = status.get_mut("アイデム").expect("アイデム");
-        if st == LOGIN_STOP {
-            *c.entry(LOGIN_STOP.into()).or_default() += 1;
+        // 取れなかった・専用PC から届いていない日も、アプリのエスカレーションに出す（2026-12-15）
+        if st == LOGIN_STOP || st == "取得できない" {
+            *c.entry(st.into()).or_default() += 1;
             esc.push([
                 "アイデム".into(),
                 String::new(),
@@ -781,8 +782,18 @@ pub(super) async fn read_values(
     sheet: &str,
     title: &str,
 ) -> Result<Vec<Vec<String>>, String> {
+    read_range(sa, sheet, title, "A1:Z").await
+}
+
+/// タブの決まった範囲を読む（行末の空のセルは返らない）。
+pub(super) async fn read_range(
+    sa: &GoogleSa,
+    sheet: &str,
+    title: &str,
+    cells: &str,
+) -> Result<Vec<Vec<String>>, String> {
     let url = format!("{SHEETS_API}/{sheet}/values:batchGet");
-    let range = a1(title, "A1:Z");
+    let range = a1(title, cells);
     let v = sa
         .get(
             &url,
@@ -944,6 +955,37 @@ fn jobgear_style(sid: i64, meta: &Value, header: &[String], n_rows: usize) -> Ve
     )
 }
 
+/// 取得したタブ（週の巡回・ブルル・アイデム）のほうが、集計の作成時刻より新しいか。
+/// 取得は書けたのに一覧の作り直しだけ失敗すると、取得は済みの扱いなので、これを見てやり直す。
+pub(super) async fn behind(sa: &GoogleSa, sheet: &str) -> Result<bool, String> {
+    let metas = sheets_meta(sa, sheet).await?;
+    let mut newest = metas
+        .iter()
+        .filter_map(|m| title_of(m).strip_prefix(WEEK_PREFIX))
+        .filter(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok())
+        .max()
+        .unwrap_or_default()
+        .to_string();
+    let mut made = String::new();
+    for (tab, cell) in [
+        (BRURU_TAB, "A2:A2"),
+        (JOBGEAR_TAB, "A2:A2"),
+        (SUM_TAB, "A1:A1"),
+    ] {
+        if !metas.iter().any(|m| title_of(m) == tab) {
+            continue;
+        }
+        let v = read_range(sa, sheet, tab, cell).await?;
+        let v = v.first().and_then(|r| r.first()).map_or("", String::as_str);
+        if tab == SUM_TAB {
+            made = v.trim_start_matches("修正箇所の集計").trim().to_string();
+        } else if v.starts_with("20") {
+            newest = newest.max(v.to_string());
+        }
+    }
+    Ok(newest > made)
+}
+
 /// 一覧と集計を作り直す。戻り値はログ用の件数だけ（会社名・中身は入れない）。
 pub(super) async fn rebuild(sa: &GoogleSa, sheet: &str) -> Result<String, String> {
     let metas = sheets_meta(sa, sheet).await?;
@@ -982,26 +1024,31 @@ pub(super) async fn rebuild(sa: &GoogleSa, sheet: &str) -> Result<String, String
     let _guard = checks::lock().lock().await;
     let mut rec = checks::read(sa, sheet).await?;
     let pulled = checks::pull_sheet_edits(sa, sheet, &mut rec).await?;
-    let mut seeded = 0;
+    // 巡回のタブに書いてあった「済」などを、最初の 1 回だけ「直した」として写す
+    let mut seen = std::collections::HashSet::new();
+    let mut seeds = Vec::new();
+    for x in &items {
+        let k = (x.media.clone(), x.key.clone(), x.category.clone());
+        if !x.key.is_empty()
+            && !x.check.trim().is_empty()
+            && !rec.marks.contains_key(&k)
+            && seen.insert(k.clone())
+        {
+            seeds.push(checks::Edit {
+                key: k,
+                state: checks::DONE.to_string(),
+                by: "巡回のタブのチェック".to_string(),
+                company: x.company.clone(),
+                detail: x.detail.clone(),
+            });
+        }
+    }
+    let seeded = seeds.len();
+    checks::set(sa, sheet, &mut rec, seeds).await?;
     for x in &mut items {
         let k = (x.media.clone(), x.key.clone(), x.category.clone());
         if x.key.is_empty() {
             continue;
-        }
-        if !rec.marks.contains_key(&k) && !x.check.trim().is_empty() {
-            // 巡回のタブに書いてあった「済」などを、最初の 1 回だけ「直した」として写す
-            checks::set(
-                sa,
-                sheet,
-                &mut rec,
-                &k,
-                checks::DONE,
-                "巡回のタブのチェック",
-                &x.company,
-                &x.detail,
-            )
-            .await?;
-            seeded += 1;
         }
         x.state = rec
             .marks
@@ -1017,17 +1064,6 @@ pub(super) async fn rebuild(sa: &GoogleSa, sheet: &str) -> Result<String, String
     }
     let (grid, tables, (chart_head, chart_n)) = summary_grid(&sm, &esc, &jst_now());
 
-    let sw = rewrite_tab(
-        sa,
-        sheet,
-        &metas,
-        SUM_TAB,
-        Some(0),
-        grid.len() + 5,
-        16,
-        grid.clone(),
-    )
-    .await?;
     let mut list: Vec<Vec<Value>> = vec![LIST_HEADER.iter().map(|h| s(h)).collect()];
     list.extend(items.iter().map(|x| {
         LIST_HEADER
@@ -1048,6 +1084,18 @@ pub(super) async fn rebuild(sa: &GoogleSa, sheet: &str) -> Result<String, String
         items.len() + 5,
         LIST_HEADER.len(),
         list,
+    )
+    .await?;
+    // 作成時刻は集計にあるので、一覧を書けてから書く（一覧だけ失敗したときに、作り直せたことにしない）
+    let sw = rewrite_tab(
+        sa,
+        sheet,
+        &metas,
+        SUM_TAB,
+        Some(0),
+        grid.len() + 5,
+        16,
+        grid.clone(),
     )
     .await?;
 

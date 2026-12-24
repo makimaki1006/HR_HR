@@ -28,6 +28,7 @@ use std::{
 use tower_sessions::Session;
 mod applicant_extensions;
 pub mod applicant_reasons;
+mod applicant_report;
 pub mod bruru_patrol;
 pub mod competitor_record;
 mod consultant_flags;
@@ -43,6 +44,8 @@ mod indeed_title;
 pub mod jobgear_patrol;
 mod listing_cache;
 pub mod listing_checks;
+#[cfg(test)]
+mod listing_checks_tests;
 mod listing_fix_hints;
 pub mod listing_fix_list;
 mod listing_flags;
@@ -53,12 +56,15 @@ mod listings;
 mod manual_edit;
 mod owner_todo;
 pub mod phone_hearing;
+mod report_mails;
+mod report_match;
 mod report_slides;
 mod rikurozi;
 mod rikurozi_listing;
 pub mod salary_check;
 mod saved_notes;
 mod todo_signals;
+pub mod transfer;
 mod unlinked_mtg;
 mod weekly_benchmark;
 
@@ -80,6 +86,13 @@ impl IntoResponse for ReadError {
             Json(json!({"code":self.1})),
         )
             .into_response()
+    }
+}
+/// テスターだけの機能で `consulting_testers::require(&session, &state).await?` と書けるようにする。
+impl From<crate::auth::consulting_testers::NotTester> for ReadError {
+    fn from(_: crate::auth::consulting_testers::NotTester) -> Self {
+        use crate::auth::consulting_testers::NotTester;
+        ReadError(NotTester::STATUS, NotTester::CODE)
     }
 }
 fn fail(code: &'static str) -> ReadError {
@@ -230,6 +243,8 @@ pub struct JobReadService {
     apply_reasons: Arc<apply_reasons::Cache>,
     selection_options: Arc<apply_reasons::OptionsCache>,
     owner_todo: Arc<owner_todo::Cache>,
+    /// 応募の報告に当たる送信メール（全員で共有）。
+    report_mails: Arc<report_mails::Cache>,
     /// Every HubSpot read goes through this client (the process-wide gateway: rate limit,
     /// priority, bounded waiting, global 429 pause, coalescing of identical reads).
     hs: crate::hubspot::HubSpotClient,
@@ -324,6 +339,7 @@ impl JobReadService {
             apply_reasons: Arc::default(),
             selection_options: Arc::default(),
             owner_todo: Arc::default(),
+            report_mails: Arc::default(),
             labels: Arc::default(),
             publication: Arc::default(),
             listing_index: Arc::default(),
@@ -2309,6 +2325,10 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         .route("/api/job-copy/consultant-good", get(consultant_good::read))
         .route("/api/job-copy/unlinked-mtg", get(unlinked_mtg::read))
         .route(
+            "/api/job-copy/applicant-reports",
+            get(applicant_report::read),
+        )
+        .route(
             "/api/job-copy/consultant-scope",
             get(consultant_risk::scope),
         )
@@ -2334,6 +2354,7 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         .route("/api/listing-check/fixes", get(listing_checks::read_fixes))
         .merge(drafts::router(state, access.clone()))
         .merge(saved_notes::router())
+        .merge(transfer::router())
         .merge(report_slides::router())
         .layer(Extension(access))
 }

@@ -1,0 +1,6 @@
+owner_id,email,archived
+hs-901,Sample-K@example.invalid,false
+hs-901-old,sample-k@example.invalid,true
+hs-902,sample-l@example.invalid,false
+hs-903,sample-m@example.invalid,false
+hs-pool-1,pool@example.invalid,false

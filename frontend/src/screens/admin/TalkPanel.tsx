@@ -24,6 +24,10 @@ import {
   diffClass, fmtMetric, joinPeople, metricDiff, parsePeople, previousPeriod, sumRows, togglePerson, validCompare, type Diff, type MetricId,
 } from './talkCompare';
 import type { AdminRoute } from './route';
+import { TalkGroupInsight, TalkPersonInsight, TalkTeamScatter } from './TalkInsight';
+import { TalkListCoverage } from './TalkListCoverage';
+import { TalkPersonTrend, TalkTrendTab } from './TalkTrend';
+import { PeerPicker, TalkPeerScores } from './TalkPeerScores';
 import { describeApiError } from './useApiGet';
 
 export type TalkRoute = Extract<AdminRoute, { view: 'talk' }>;
@@ -69,10 +73,13 @@ function useTalkGet<T>(path: string | null): TalkState<T> {
     const ctl = new AbortController();
     let timer: ReturnType<typeof setTimeout> | null = null;
     const put = (state: TalkState<T>) => { setResult({ path, state }); };
+    // 一度表示できたあとの読み直し (数えている途中の取り直し) が失敗しても、表示中の数字は消さずに次の読み直しを待つ
+    let shown = false;
     const load = (n: number): void => {
       void apiGet<T>(path, { signal: ctl.signal, timeoutMs: 30_000 }).then(r => {
         if (ctl.signal.aborted) return;
         if (r.ok) {
+          shown = true;
           put({ status: 'ok', data: r.data });
           if ((countingDaysOf(r.data).length > 0 || breakdownPendingOf(r.data)) && n < TALK_RECOUNT_MAX_TRIES) {
             timer = setTimeout(() => { load(n + 1); }, TALK_RECOUNT_MS);
@@ -81,6 +88,10 @@ function useTalkGet<T>(path: string | null): TalkState<T> {
         }
         if (r.error instanceof AuthRequiredError) { redirectToLogin(); return; }
         if (r.error instanceof ApiAbortedError) return;
+        if (shown) {
+          if (n < TALK_RECOUNT_MAX_TRIES) timer = setTimeout(() => { load(n + 1); }, TALK_RECOUNT_MS);
+          return;
+        }
         const kind = errorKind(r.error);
         if (kind === 'not_configured') { put({ status: 'not_configured' }); return; }
         if (kind === 'counting' && n < TALK_COUNTING_MAX_TRIES) {
@@ -454,6 +465,8 @@ export function TalkSummaryTable({ data, onOpen, view, tab = 'numbers', onTab, a
           ))}
         </div>
       )}
+      {tab === 'judge' && <TalkGroupInsight data={data} selected={selectedRows.map(p => p.owner_id).filter((x): x is string => x !== null)} from={data.from} to={data.to} />}
+      {tab !== 'judge' && <>
       <p className="talk-legend" data-testid="talk-legend">
         <span><i className="talk-swatch red" />赤: できた割合が {rules.item_done_below_pct}% 未満（当てはまる電話が {rules.item_min_applicable} 本以上の人だけ）</span>
         <span><i className="talk-swatch grey" />灰色: 本数が少ないので色を付けていない</span>
@@ -561,6 +574,7 @@ export function TalkSummaryTable({ data, onOpen, view, tab = 'numbers', onTab, a
           <span style={{ display: 'block' }} data-testid="talk-sampling">割合はすべて、判定した電話の中での割合です。判定は 1 人 1 日あたり新しい電話から {data.per_person_day} 本までで、「対象」は判定の対象になる、担当者と話せた電話（接触した電話）の本数です。電話の長さでは絞っていません。資料の全体の割合は 70 秒以上の電話で取った値で、短い電話も入るこの表とは、そのまま比べられません。</span>
         </p>
       </details>
+      </>}
     </>
   );
 }
@@ -574,8 +588,31 @@ function Mark({ status }: { status: string }) {
 export function TalkCallsTable({ data, onOpen }: { data: TalkCallsResponse; onOpen: (callId: string) => void }) {
   // ヒアリングの項目は ○×の列にせず、「先方の答え」の 1 列にまとめる
   const marks = data.checks.filter(c => !isHearing(c));
-  const hasHearing = marks.length < data.checks.length;
+  const judged = data.calls.filter(c => c.status === 'judged');
+  // ランク・先方の答えは、値のある電話が 1 本でもあるときだけ列を出す
+  const hasHearing = marks.length < data.checks.length && judged.some(c => c.apo_rank !== null || hearingLine(data.checks, c.items) !== '');
+  const rates = marks.map(ch => {
+    let done = 0, app = 0;
+    for (const c of judged) {
+      const m = c.items.find(i => i.id === ch.id);
+      if (m === undefined || m.status === 'na') continue;
+      app++;
+      if (m.status === 'done') done++;
+    }
+    return { done, app };
+  });
+  const outcomes = new Map<string, number>();
+  for (const c of data.calls) {
+    const k = c.status === 'judged' ? (c.outcome ?? '-') : callStatusText(c).replace(/（.*）$/, '');
+    outcomes.set(k, (outcomes.get(k) ?? 0) + 1);
+  }
   return (
+    <>
+    <p className="talk-outcomes" data-testid="talk-call-outcomes">
+      {[...outcomes.entries()].sort((a, b) => b[1] - a[1]).map(([k, n]) => (
+        <span key={k} className="talk-outcome"><strong>{n.toLocaleString('ja-JP')}</strong> {k}<span className="w8-muted">（{data.calls.length > 0 ? Math.round((n / data.calls.length) * 100) : 0}%）</span></span>
+      ))}
+    </p>
     <div className="w8-table-wrap">
       <table className="w8-table w8-table-dense talk-calls" data-testid="talk-calls-table">
         <thead>
@@ -589,9 +626,14 @@ export function TalkCallsTable({ data, onOpen }: { data: TalkCallsResponse; onOp
             <th className="w8-right">通話時間</th>
             <th>結果</th>
             {marks.map(c => <th key={c.id} title={c.rule} className="talk-itemhead">{c.title}</th>)}
-            {hasHearing && <th title={APO_RANK_RULE} style={{ whiteSpace: 'nowrap' }}>ランク</th>}
-            {hasHearing && <th title="日程が決まった後に先方から聞けた答え">先方の答え</th>}
-            <th>直すとよい点</th>
+            <th title={hasHearing ? APO_RANK_RULE : undefined}>{hasHearing ? 'ランク・先方の答え／直すとよい点' : '直すとよい点'}</th>
+          </tr>
+          <tr className="talk-calls-rate" data-testid="talk-calls-rate">
+            <th colSpan={3}>できた割合（判定した {judged.length} 本のうち、当てはまる電話）</th>
+            {rates.map((r, i) => (
+              <th key={marks[i]?.id ?? i} title={`${String(r.done)} / ${String(r.app)} 本`}>{r.app === 0 ? '−' : `${String(Math.round((r.done / r.app) * 100))}%`}<span className="talk-calls-n">{r.app}本</span></th>
+            ))}
+            <th />
           </tr>
         </thead>
         <tbody>
@@ -604,15 +646,18 @@ export function TalkCallsTable({ data, onOpen }: { data: TalkCallsResponse; onOp
                 const m = c.items.find(i => i.id === ch.id);
                 return <td key={ch.id}>{c.status === 'judged' && m !== undefined ? <Mark status={m.status} /> : '−'}</td>;
               })}
-              {hasHearing && <td data-testid="talk-call-rank">{c.apo_rank === null ? '' : <RankWithChecks rank={c.apo_rank} items={c.items} />}</td>}
-              {hasHearing && <td data-testid="talk-call-answers">{c.status === 'judged' ? hearingLine(data.checks, c.items) : ''}</td>}
-              <td>{c.summary ?? ''}</td>
+              <td>
+                {hasHearing && c.apo_rank !== null && <div data-testid="talk-call-rank"><RankWithChecks rank={c.apo_rank} items={c.items} /></div>}
+                {hasHearing && c.status === 'judged' && hearingLine(data.checks, c.items) !== '' && <div className="talk-call-answer" data-testid="talk-call-answers">先方の答え: {hearingLine(data.checks, c.items)}</div>}
+                {c.summary ?? ''}
+              </td>
             </tr>
           ))}
-          {data.calls.length === 0 && <tr><td colSpan={4 + marks.length + (hasHearing ? 2 : 0)} className="w8-muted">この期間の電話はありません。</td></tr>}
+          {data.calls.length === 0 && <tr><td colSpan={4 + marks.length} className="w8-muted">この期間の電話はありません。</td></tr>}
         </tbody>
       </table>
     </div>
+    </>
   );
 }
 
@@ -906,6 +951,46 @@ function SummaryWithCompare({ d, route, navigate, fx, teamQ }: { d: TalkSummaryR
   );
 }
 
+const PERSON_TABS: [string, string][] = [
+  ['', '比較'],
+  ['daily', '日ごとの推移'],
+  ['items', 'トークの項目'],
+  ['trend', '時間帯・曜日・月'],
+  ['calls', '電話の一覧'],
+];
+
+/** 人を開いたとき: 上に要点 (数字と低いところ)、下をタブで切り替える */
+function PersonView({ calls, from, to, tab, onTab, onOpenCall }: { calls: TalkCallsResponse; from: string; to: string; tab: string; onTab: (t: string) => void; onOpenCall: (id: string) => void }) {
+  const [peers, setPeers] = useState<string[]>([]);
+  const t = PERSON_TABS.some(([k]) => k === tab) ? tab : '';
+  return (
+    <>
+      <PeerPicker ownerId={calls.owner_id} peers={peers} setPeers={setPeers} from={from} to={to} />
+      <TalkPersonInsight calls={calls} from={from} to={to} show="kpi" peers={peers} />
+      <div role="tablist" aria-label="見る内容" className="talk-tabs talk-pane-tabs">
+        {PERSON_TABS.map(([k, label]) => (
+          <button key={k} type="button" role="tab" aria-selected={t === k} className={t === k ? 'talk-tab is-active' : 'talk-tab'} onClick={() => { onTab(k); }}>{label}</button>
+        ))}
+      </div>
+      {t === '' && <TalkPeerScores ownerId={calls.owner_id} peers={peers} from={from} to={to} />}
+      {t === 'daily' && <TalkPersonInsight calls={calls} from={from} to={to} show="daily" peers={peers} />}
+      {t === 'items' && <TalkPersonInsight calls={calls} from={from} to={to} show="items" peers={peers} />}
+      {t === 'trend' && (
+        <>
+          <TalkPersonTrend ownerId={calls.owner_id} from={from} to={to} peers={peers} show="trend" />
+          <TalkPersonInsight calls={calls} from={from} to={to} show="calls" peers={peers} />
+        </>
+      )}
+      {t === 'calls' && (
+        <>
+          <p className="w8-subtle" data-testid="talk-calls-head">{calls.name} の電話（{calls.from} 〜 {calls.to}、{calls.calls.length} 本）。日時を押すと中身が見られます。</p>
+          <TalkCallsTable data={calls} onOpen={onOpenCall} />
+        </>
+      )}
+    </>
+  );
+}
+
 export function TalkPanel({ route, navigate, fixture }: { route: TalkRoute; navigate: (r: AdminRoute) => void; fixture?: boolean }) {
   const fx = fixture ?? isFixture();
   const today = jstToday();
@@ -936,8 +1021,15 @@ export function TalkPanel({ route, navigate, fixture }: { route: TalkRoute; navi
         <Loader<TalkCallsResponse> path={`/api/crm/talk-review/calls?owner=${encodeURIComponent(route.owner)}&${q}`} fixture={fx ? () => fixtureCalls(route.owner, from, to) : null}>
           {d => (
             <>
-              <p className="w8-subtle" data-testid="talk-calls-head">{d.name} の電話（{d.from} 〜 {d.to}、{d.calls.length} 本）。日時を押すと中身が見られます。</p>
-              <TalkCallsTable data={d} onOpen={id => { navigate({ ...withPeriod, call: id }); }} />
+              <h2 className="w8-h2">{d.name}（{d.from === d.to ? d.from : `${d.from} 〜 ${d.to}`}）</h2>
+              {fx ? (
+                <>
+                  <p className="w8-subtle" data-testid="talk-calls-head">{d.name} の電話（{d.from} 〜 {d.to}、{d.calls.length} 本）。日時を押すと中身が見られます。</p>
+                  <TalkCallsTable data={d} onOpen={id => { navigate({ ...withPeriod, call: id }); }} />
+                </>
+              ) : (
+                <PersonView calls={d} from={from} to={to} tab={route.tab} onTab={t => { navigate({ ...withPeriod, tab: t }); }} onOpenCall={id => { navigate({ ...withPeriod, call: id }); }} />
+              )}
             </>
           )}
         </Loader>
@@ -975,7 +1067,21 @@ export function TalkPanel({ route, navigate, fixture }: { route: TalkRoute; navi
                 {d.dials_fetched_at === null ? '最終日の架電数は途中の数です。' : `最終日の架電数は ${d.dials_fetched_at} 時点の数です。`}
               </p>
             )}
-            <SummaryWithCompare d={d} route={withPeriod} navigate={navigate} fx={fx} teamQ={teamQ} />
+            <div role="tablist" aria-label="見る内容" className="talk-tabs talk-pane-tabs">
+              <button type="button" role="tab" aria-selected={route.tab !== 'trend' && route.tab !== 'list'} className={route.tab !== 'trend' && route.tab !== 'list' ? 'talk-tab is-active' : 'talk-tab'} onClick={() => { navigate({ ...withPeriod, tab: '' }); }}>人ごとの表</button>
+              <button type="button" role="tab" aria-selected={route.tab === 'trend'} className={route.tab === 'trend' ? 'talk-tab is-active' : 'talk-tab'} onClick={() => { navigate({ ...withPeriod, tab: 'trend' }); }}>時間帯・曜日・月の傾向</button>
+              <button type="button" role="tab" aria-selected={route.tab === 'list'} className={route.tab === 'list' ? 'talk-tab is-active' : 'talk-tab'} onClick={() => { navigate({ ...withPeriod, tab: 'list' }); }}>リストの架電状況</button>
+            </div>
+            {route.tab === 'list' ? (
+              <TalkListCoverage />
+            ) : route.tab === 'trend' ? (
+              <>
+                <TalkTrendTab team={route.team} from={d.from} to={d.to} />
+                <TalkTeamScatter data={d} onOpen={id => { navigate({ ...withPeriod, owner: id, call: '', tab: '' }); }} />
+              </>
+            ) : (
+              <SummaryWithCompare d={d} route={withPeriod} navigate={navigate} fx={fx} teamQ={teamQ} />
+            )}
           </>
         )}
       </Loader>

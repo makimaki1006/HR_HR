@@ -1,0 +1,17 @@
+{"status":"COMPLETE","results":[
+ {"id":"101","properties":{"pipeline":"21724969","dealstage":"52035886","createdate":"2027-01-04T01:00:00.000Z","hs_lastmodifieddate":"2027-01-07T09:00:00.123Z","hubspot_owner_id":"hs-901","aposyutokubi":"2027-01-06","shoudanzokusei":""},
+  "propertiesWithHistory":{
+   "dealstage":[{"value":"52035886","timestamp":"2027-01-06T03:00:00.000Z"},{"value":"old-stage-1","timestamp":"2027-01-05T02:00:00.000Z"},{"value":"122445644","timestamp":"2027-01-04T01:00:00.000Z"}],
+   "pipeline":[{"value":"21724969","timestamp":"2027-01-06T03:00:00.000Z"},{"value":"default","timestamp":"2027-01-04T01:00:00.000Z"}],
+   "hubspot_owner_id":[{"value":"hs-901","timestamp":"2027-01-04T01:00:00.000Z"}],
+   "consultant":[{"value":"","timestamp":"2027-01-07T00:00:00.000Z"},{"value":"hs-903","timestamp":"2027-01-06T05:00:00.000Z"}],
+   "aposyutokusya":[{"value":"hs-902","timestamp":"2027-01-06T03:00:01.000Z"}],
+   "bpo_51":[{"value":"true","timestamp":"2027-01-05T02:00:00.000Z"}],
+   "aposyutokubi":[{"value":"2027-01-06","timestamp":"2027-01-06T03:00:00.000Z"}]}},
+ {"id":"102","properties":{"pipeline":"22417753","dealstage":"sample-acct-1","createdate":"2027-01-07T02:00:00.000Z","hs_lastmodifieddate":"2027-01-07T02:00:00.000Z","hubspot_owner_id":"hs-901"},
+  "propertiesWithHistory":{"dealstage":[{"value":"sample-acct-1","timestamp":"2027-01-07T02:00:00.000Z"}]}},
+ {"id":"103","properties":{"pipeline":"99999999","dealstage":"sample-other-1","createdate":"2027-01-02T00:00:00.000Z","hs_lastmodifieddate":"2027-01-03T00:00:00.000Z","hubspot_owner_id":"hs-902"},
+  "propertiesWithHistory":{}},
+ {"id":"104","properties":{"pipeline":"default","dealstage":"122445644","createdate":"2027-01-05T00:00:00.000Z","hs_lastmodifieddate":"2027-01-05T06:00:00.000Z","hubspot_owner_id":"","hs_object_source":"IMPORT","hs_object_source_detail_1":"サンプルリスト (1-50)"},
+  "propertiesWithHistory":{"dealstage":[{"value":"122445644","timestamp":"2027-01-05T06:00:00.000Z"},{"value":"gone-stage","timestamp":"2027-01-05T00:00:00.000Z"}]}}
+]}

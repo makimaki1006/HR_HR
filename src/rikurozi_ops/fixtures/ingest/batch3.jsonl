@@ -1,0 +1,8 @@
+{"source":"hubspot","object_type":"deal","external_id":"ing-d-1","source_updated_at":"2027-01-13T00:00:00.000001Z","data":{"stage":"1435377571","company_id":"ing-c-9"}}
+{"source":"hubspot","object_type":"deal","external_id":"ing-d-1","source_updated_at":"2027-01-13T00:00:00.000002Z","data":{"owner_id":"hs-owner-003"}}
+{"source":"hubspot","object_type":"deal","external_id":"ing-d-1","source_updated_at":"2027-01-13T00:00:00.000003Z","data":{"created_at":"2027/01/13"}}
+{"source":"hubspot","object_type":"deal","external_id":"ing-d-1","source_updated_at":"2027-01-13T00:00:00.0000019Z","data":{"stage":"appointmentscheduled"}}
+{"source":"hubspot","object_type":"company","external_id":"ing-c-9","source_updated_at":"2027-01-13T00:00:00Z","data":{"name":"架空物産"}}
+{"source":"hubspot","object_type":"company","external_id":"ing-c-9","source_updated_at":"2027-01-13T00:00:00.0000001Z","data":{"name":"架空物産_改"}}
+{"source":"zoom_phone","object_type":"call_log","external_id":"zl-2","data":{"start_time":"2027-01-11T01:00:40Z","direction":"outbound","user_id":"zp-user-002","duration":65,"result":"Auto Recorded","callee_number":"00000000001"}}
+{"source":"hubspot","object_type":"call","external_id":"ing-call-3","data":{"occurred_at":"2027-01-13T01:00:00Z","direction":"OUTBOUND","owner_id":"hs-owner-002","disposition":"接続済み","to_number":"00-0000-0009","deal_ids":[],"contact_deal_ids":["ing-d-2"]}}

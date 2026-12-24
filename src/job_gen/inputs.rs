@@ -727,7 +727,7 @@ fn find_title_col(header: &[String]) -> Option<usize> {
 fn extract_pdf_text(bytes: &[u8]) -> Result<String> {
     let text = pdf_extract::extract_text_from_mem(bytes)
         .map_err(|_| anyhow!("PDFを読み取れません。ファイルが開けることを確認し、文字の入ったPDFを選ぶか、本文を貼り付けてください。"))?;
-    let cleaned = normalize_ws(&text);
+    let cleaned = undouble_pdf_runs(&normalize_ws(&text));
     if cleaned.trim().is_empty() {
         return Err(anyhow!(
             "PDFから文字を読み取れませんでした。画像だけのPDFには対応していません。文字の入ったPDFを選ぶか、本文を自由文章の欄に貼り付けてください。"
@@ -740,6 +740,30 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<String> {
 #[cfg(not(feature = "pdf"))]
 fn extract_pdf_text(_bytes: &[u8]) -> Result<String> {
     Err(anyhow!("PDF入力は未対応(ビルド制約)"))
+}
+
+/// ハローワークの PDF などで、太字の部分が二重に読まれる (「月月額額」「229900,,000000円円」)。
+/// 同じ字が 2 つずつ並ぶ箇所が 3 組以上続き、その中に数字以外の組があるときだけ 1 つに戻す
+/// (「110000」のような数字だけの並びは本物の数字の恐れがあるので触らない)。
+fn undouble_pdf_runs(s: &str) -> String {
+    let c: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < c.len() {
+        let mut j = i;
+        while j + 1 < c.len() && c[j] == c[j + 1] && !c[j].is_whitespace() {
+            j += 2;
+        }
+        let pairs = (j - i) / 2;
+        if pairs >= 3 && c[i..j].iter().step_by(2).any(|ch| !ch.is_ascii_digit()) {
+            out.extend(c[i..j].iter().step_by(2));
+            i = j;
+        } else {
+            out.push(c[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 // ───────────────────────── 小物 ─────────────────────────

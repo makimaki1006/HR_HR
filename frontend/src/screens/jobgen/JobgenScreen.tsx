@@ -3,8 +3,14 @@
 // (旧新比較の Playwright と、外部の自動操作が同じセレクタで動くように)。
 import { type ChangeEvent, type ReactNode, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import type { NormalizeRequest } from '../../generated/NormalizeRequest';
+import { ConsultingTesterContext, useConsultingTester } from '../../shell/consultingTester';
+import { apiGet, AuthRequiredError } from '../../api/client';
+import { redirectToLogin } from '../../shell/navigation';
+import type { NavResponse } from '../../shell/types';
 import { postJobgen, type PostFn } from './api';
 import './jobgen.css';
+import { AutoDraftPanel, type AutoResult } from './AutoDraftPanel';
+import { type AutoRun, readDraftQuery } from './autoRuns';
 import { DraftSavePanel } from './DraftSavePanel';
 import { createPipelineController, type PipelineController } from './pipeline';
 import { FailBody, StaleBar } from './parts';
@@ -18,9 +24,12 @@ import { MobileSection } from './sections/MobileSection';
 import { PersonasSection } from './sections/PersonasSection';
 import {
   canRunAll,
+  type Facts,
+  type HrhackerResult,
   initialState,
   type InputKind,
   type PipelineState,
+  resetResults,
   type StepKey,
   STEPS,
   stepView,
@@ -111,6 +120,8 @@ export interface NormalizeInputs {
   url: string;
   file: File | null;
   pasteText: string;
+  /** 初回MTGの文字起こし・メモ (任意)。 */
+  mtgText?: string;
 }
 
 /**
@@ -119,11 +130,22 @@ export interface NormalizeInputs {
  */
 export async function buildNormalizeRequest(
   inp: NormalizeInputs,
-): Promise<{ ok: true; body: NormalizeRequest } | { ok: false; message: string }> {
+): Promise<{ ok: true; body: NormalizeRequest | null; mtgText?: string } | { ok: false; message: string }> {
+  const mtgText = (inp.mtgText ?? '').trim();
+  const r = await buildPostingRequest(inp, mtgText !== '');
+  if (!r.ok) return r;
+  return mtgText ? { ...r, mtgText } : r;
+}
+
+/** 顧客の求人の取り込み。初回MTGの記録があれば、自由文章の求人は空でもよい (MTG だけから作る)。 */
+async function buildPostingRequest(
+  inp: NormalizeInputs,
+  hasMtg: boolean,
+): Promise<{ ok: true; body: NormalizeRequest | null } | { ok: false; message: string }> {
   const k = inp.kind;
   if (k === 'free_text') {
     const t = inp.freeText.trim();
-    if (!t) return { ok: false, message: '求人原文を入力してください。' };
+    if (!t) return hasMtg ? { ok: true, body: null } : { ok: false, message: '求人原文を入力してください。' };
     return { ok: true, body: { kind: k, text: inp.freeText } };
   }
   if (k === 'url') {
@@ -166,6 +188,7 @@ function InputPanel({ s, ctl }: { s: PipelineState; ctl: PipelineController }) {
       url: q('urlInput')?.value ?? '',
       file: fileEl?.files?.[0] ?? null,
       pasteText: q('pasteArea')?.value ?? '',
+      mtgText: q('mtgText')?.value ?? '',
     };
     void ctl.normalize(() => buildNormalizeRequest(inputs));
   };
@@ -220,6 +243,17 @@ function InputPanel({ s, ctl }: { s: PipelineState; ctl: PipelineController }) {
         >
           <label htmlFor="pasteArea">またはテキストを貼り付け</label>
           <textarea id="pasteArea" disabled={busy} placeholder="CSV／HTMLのテキストを直接貼り付けても構いません。" />
+        </div>
+      </div>
+      <div className="in-block" id="in-mtg">
+        <label htmlFor="mtgText">初回MTGの文字起こし・メモ（任意）</label>
+        <textarea
+          id="mtgText"
+          disabled={busy}
+          placeholder={'初回MTGの文字起こしやメモを貼り付けてください。\n顧客の求人に、MTGで話した条件・魅力・求める人物を加えて初稿を作ります。'}
+        />
+        <div className="hint">
+          長い文字起こしは、求人に関わる発言だけを原文のまま抜き出して使います。顧客の求人が無いときは、こちらだけでも作れます。
         </div>
       </div>
       <div style={{ marginTop: '8px' }}>
@@ -395,7 +429,20 @@ function ResultSection({
   );
 }
 
-export function JobgenView({ s, ctl }: { s: PipelineState; ctl: PipelineController }) {
+export function JobgenView({
+  s,
+  ctl,
+  onOpenAuto,
+}: {
+  s: PipelineState;
+  ctl: PipelineController;
+  onOpenAuto?: (run: AutoRun, result: AutoResult) => void;
+}) {
+  // 案件管理の案件から開いたときの ?deal= と ?run=。
+  const [query] = useState(() => readDraftQuery(typeof window === 'undefined' ? '' : window.location.search));
+  // テスターでない人には、案件つきの URL でも案件なしの画面と同じものを見せる (サーバーでも断る)。
+  const tester = useConsultingTester();
+  const draft = query.dealId && !tester ? { dealId: '', runId: '' } : query;
   const [elapsed, setElapsed] = useState(0);
   const busy = s.running || s.normalizing;
   useEffect(() => {
@@ -451,8 +498,19 @@ export function JobgenView({ s, ctl }: { s: PipelineState; ctl: PipelineControll
           </div>
         </header>
 
-        <InputPanel s={s} ctl={ctl} />
-        <StepsPanel s={s} ctl={ctl} />
+        {onOpenAuto ? <AutoDraftPanel key={draft.dealId} onOpen={onOpenAuto} dealId={draft.dealId} runId={draft.runId} /> : null}
+        {draft.dealId ? (
+          <details className="jg-manual">
+            <summary>この画面で工程を進めて作る（作ったものは案件に残りません）</summary>
+            <InputPanel s={s} ctl={ctl} />
+            <StepsPanel s={s} ctl={ctl} />
+          </details>
+        ) : (
+          <>
+            <InputPanel s={s} ctl={ctl} />
+            <StepsPanel s={s} ctl={ctl} />
+          </>
+        )}
 
         <div id="status" role="status" aria-live="polite">
           {msg ? <div className={msg.kind === 'err' ? 'err' : 'loading'}>{msg.text}</div> : null}
@@ -521,10 +579,45 @@ export function JobgenView({ s, ctl }: { s: PipelineState; ctl: PipelineControll
           {s.ab ? <AbSection ab={s.ab} confirmed={s.confirmed.ab} onConfirm={onConfirm} /> : null}
         </ResultSection>
 
-        {s.hrhacker && <DraftSavePanel key={JSON.stringify([s.sourceText, s.sourceKind, s.hrhacker.row])} s={s} />}
+        {s.hrhacker && <DraftSavePanel key={JSON.stringify([s.sourceText, s.sourceKind, s.hrhacker.row, s.dealId])} s={s} dealId={s.dealId || draft.dealId} />}
         <p className="foot">
           作成した文章と出力内容を元の資料と照らし合わせ、確認してから掲載してください。
         </p>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * この画面は AppShell の外にあるので、案件つきで開いたときだけ、テスターかどうかをここで読む。
+ * 分かるまで・読めなかったときは何も始めさせない (案件に結び付かない実行を作らないため)。
+ */
+function WithConsultingTester({ children }: { children: ReactNode }) {
+  const [tester, setTester] = useState<boolean | 'checking' | 'failed'>('checking');
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    void apiGet<Partial<NavResponse>>('/api/nav', { signal: controller.signal }).then((r) => {
+      if (controller.signal.aborted) return;
+      if (!r.ok && r.error instanceof AuthRequiredError) redirectToLogin();
+      setTester(r.ok ? (r.data.consulting_tester ?? 'failed') : 'failed');
+    });
+    return () => { controller.abort(); };
+  }, [attempt]);
+  if (typeof tester === 'boolean')
+    return <ConsultingTesterContext.Provider value={tester}>{children}</ConsultingTesterContext.Provider>;
+  return (
+    <div className="jobgen">
+      <div className="wrap">
+        <header><h1>求人票作成</h1></header>
+        <div className="panel">
+          {tester === 'checking' ? <p role="status">確かめています</p> : (
+            <>
+              <p role="alert">案件につないで始められるか確かめられませんでした</p>
+              <button type="button" className="btn" onClick={() => { setTester('checking'); setAttempt((n) => n + 1); }}>もう一度読み込む</button>
+            </>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -535,5 +628,32 @@ export function JobgenScreen({ post = postJobgen }: { post?: PostFn }) {
   const store: Store<PipelineState> = useMemo(() => createStore(initialState()), []);
   const ctl = useMemo(() => createPipelineController({ store, post }), [store, post]);
   const s = useSyncExternalStore(store.subscribe, store.get, store.get);
-  return <JobgenView s={s} ctl={ctl} />;
+  // 裏で作った結果を、この画面の事実・84列の表示に読み込む (案の保存・CSV も今のまま使える)。
+  const onOpenAuto = (run: AutoRun, result: AutoResult) => {
+    const h = result.hrhacker as HrhackerResult;
+    const review = h.review_required_fields.length > 0 || h.unsupported_numbers.length > 0;
+    store.set((prev) => {
+      const base = resetResults(prev);
+      return {
+        ...base,
+        sourceKind: 'free_text',
+        sourceText: result.source_text,
+        rawSourceText: result.source_text,
+        titleHint: run.title,
+        dealId: run.deal_id ?? '',
+        jobTitle: run.title,
+        jobs: [],
+        facts: result.facts as Facts,
+        factsText: result.facts_text,
+        hrhacker: h,
+        hrhackerCreatedAt: run.updated_at,
+        status: { ...base.status, extract: 'done', hrhacker: review ? 'review' : 'done' },
+        resultReady: { ...base.resultReady, extract: true, hrhacker: true },
+        statusMessage: null,
+      };
+    });
+  };
+  const [fromDeal] = useState(() => typeof window !== 'undefined' && readDraftQuery(window.location.search).dealId !== '');
+  const view = <JobgenView s={s} ctl={ctl} onOpenAuto={onOpenAuto} />;
+  return fromDeal ? <WithConsultingTester>{view}</WithConsultingTester> : view;
 }

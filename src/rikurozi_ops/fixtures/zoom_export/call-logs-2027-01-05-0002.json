@@ -1,0 +1,4 @@
+{"call_logs":[
+ {"id":"zl-2","user_id":"zu-901","direction":"outbound","start_time":"2027-01-05T01:00:00Z","duration":0,"result":"Call Cancel","callee_number":"312345679"},
+ {"id":"zl-3","user_id":"zu-903","direction":"outbound","start_time":"2027-01-05T02:00:00Z","result":"No Answer","callee_number":null}
+]}
