@@ -415,8 +415,12 @@ async fn fetch_account(
     let result = async {
         let (code, _, _) = get_text(&client, &cfg.login_url()).await?;
         check_code(code)?;
+        // ブラウザはフォームを送るときに Origin・Referer を必ず付ける。付けない送信は、2026-12-11 の朝から
+        // ID・パスワードの照合の前に受け付けられなくなった見込み（エラーの文言が無いまま、空のログイン画面が返る）
         let r = client
             .post(cfg.login_url())
+            .header(reqwest::header::ORIGIN, cfg.base.as_str())
+            .header(reqwest::header::REFERER, cfg.login_url())
             .form(&[
                 ("mode", "form"),
                 ("email", account.email.as_str()),
@@ -654,11 +658,12 @@ async fn run(sa: &GoogleSa, cfg: &Config) -> Result<String, String> {
         tracing::warn!("ブルルの毎朝の取得: 全 {total} 社でログインできない。共通の原因の見込み");
         for (_, why) in failed.iter_mut() {
             if let Ok(screen) = why {
-                let mut text = "全社でログインできない。各社の ID ではなく、共通のパスワードかブルルのログインの仕組みが変わった見込み".to_string();
-                if !screen.is_empty() {
-                    text.push_str(&format!("（ブルルの画面の表示: {screen}）"));
-                }
-                *why = Err(text);
+                // パスワードが違うときは「入力エラー」の文言が出る。文言が無いのは、照合の前に止まっている
+                *why = Err(if screen.is_empty() {
+                    "全社でログインできない。ブルルの画面に入力エラーが出ないので、ID・パスワードの違いではなく、ログインの送信が受け付けられていない見込み".to_string()
+                } else {
+                    format!("全社でログインできない。各社の ID ではなく、共通のパスワードかブルルのログインの仕組みが変わった見込み（ブルルの画面の表示: {screen}）")
+                });
             }
         }
     }
