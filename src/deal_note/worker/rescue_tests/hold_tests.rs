@@ -310,8 +310,7 @@ impl Web {
 async fn 見るのも選ぶのも管理者だけで選んだ人と時刻が残る() {
     let bed = held(Mode::Live).await;
     let ctx = bed.ctx();
-    ctx.load_holds().await.unwrap();
-    ctx.refresh_hold_cands().await;
+    ctx.load_holds_for_test(bed.after(61)).await;
     let web = Web::new(&ctx);
     let google = crate::auth::LOGIN_METHOD_GOOGLE_OIDC;
     let boss = web.login(BOSS, google).await;
@@ -388,8 +387,7 @@ async fn 選んだ取引への送信中に落ちてもメモは一つで選び�
     bed.w.lock().unwrap().hang_after_create = false;
 
     let ctx = bed.ctx();
-    ctx.load_holds().await.unwrap();
-    ctx.refresh_hold_cands().await;
+    ctx.load_holds_for_test(bed.after(61)).await;
     let web = Web::new(&ctx);
     let boss = web.login(BOSS, crate::auth::LOGIN_METHOD_GOOGLE_OIDC).await;
     let (s, v) = web
@@ -413,4 +411,303 @@ async fn 選んだ取引への送信中に落ちてもメモは一つで選び�
     }
     assert_eq!(bed.notes(), [OTHER]);
     assert_eq!(bed.hold()[13], "メモを作成した");
+}
+
+// ─── 読むだけの間の選択・表を読めないとき ─────────────────────────────
+
+const SECOND: &str = "rec-uuid-000002";
+
+fn break_tab(bed: &Bed, tab: &str, broken: bool) {
+    let mut w = bed.w.lock().unwrap();
+    if broken {
+        w.broken.insert(tab.into());
+    } else {
+        w.broken.remove(tab);
+    }
+}
+
+#[tokio::test]
+async fn 読むだけの間に選んだ分は書き込みに切り替えたら作られる() {
+    // 切り替えた時点の行列 (状態, 回数) と done の状態。None は行列に行が無い
+    for (queue, done) in [
+        (Some(("", 0)), None),
+        (Some(("hold:中", 0)), Some("hold:中")),
+        (Some(("relink", 0)), Some("hold:中")),
+        (Some(("no_vtt", 0)), Some("no_vtt")),
+        (Some(("extract_failed", 3)), Some("extract_failed")),
+        (None, None),
+    ] {
+        let mut bed = held(Mode::DryRun).await;
+        bed.pick(OTHER);
+        for m in [61, 62] {
+            bed.first_pass(m).await;
+        }
+        let h = bed.hold();
+        assert_eq!(h[8], OTHER, "選んだ内容は残る");
+        assert_eq!(h[12], "", "まだ書いていないので済みにしない");
+        assert!(!h[15].is_empty(), "試した時刻は残す");
+        assert_eq!(h[13], "読むだけ: メモを hrhr_dryrun に出した");
+        assert_eq!(bed.ai_calls(), 2, "試すのは一度だけ");
+        assert!(bed.notes().is_empty());
+
+        bed.mode = Mode::Live;
+        {
+            let mut w = bed.w.lock().unwrap();
+            match queue {
+                Some((st, n)) => w.put("'rec_queue'!F2", &[json!([st, n])]),
+                None => w.tabs.get_mut(sheet::REC_QUEUE).unwrap().truncate(1),
+            }
+            if let Some(st) = done {
+                let deal = if st == "hold:中" { "" } else { DEAL };
+                let row = json!([UUID, deal, "", "", bed.day(), "", "", st, 3]);
+                w.put("'done'!A2", &[row]);
+            }
+        }
+        for m in 70..74 {
+            bed.first_pass(m).await;
+            bed.rescue(m).await;
+        }
+        bed.rescue(140).await;
+        assert_eq!(bed.notes(), [OTHER], "{queue:?} {done:?}");
+        let h = bed.hold();
+        assert!(!h[12].is_empty());
+        assert_eq!(h[13], "メモを作成した");
+    }
+}
+
+#[tokio::test]
+async fn 読むだけの間に選んでも先にできていたメモに重ねない() {
+    let mut bed = held(Mode::DryRun).await;
+    bed.pick(OTHER);
+    bed.first_pass(61).await;
+    bed.mode = Mode::Live;
+    {
+        let mut w = bed.w.lock().unwrap();
+        w.put("'rec_queue'!F2", &[json!(["ok", 0])]);
+        let row = json!([UUID, DEAL, "", "77", bed.day(), "", "", "ok", 0]);
+        w.put("'done'!A2", &[row]);
+    }
+    bed.first_pass(70).await;
+    bed.rescue(140).await;
+    assert!(bed.notes().is_empty());
+    let h = bed.hold();
+    assert!(!h[12].is_empty());
+    assert_eq!(h[13], "選ぶ前に自動で処理した: メモを作成した");
+}
+
+#[tokio::test]
+async fn 読むだけの間は何度でも選び直せる() {
+    let mut bed = held(Mode::DryRun).await;
+    let ctx = bed.ctx();
+    ctx.load_holds_for_test(bed.after(61)).await;
+    let web = Web::new(&ctx);
+    let boss = web.login(BOSS, crate::auth::LOGIN_METHOD_GOOGLE_OIDC).await;
+    for id in [json!(DEAL), Value::Null, json!(OTHER)] {
+        let body = json!({"uuid": UUID, "deal_id": id});
+        let (s, v) = web.call(&boss, "/pick", Some(body), true).await;
+        assert_eq!(s, 200, "{id} {v}");
+        assert_eq!(bed.hold()[15], "", "選び直したら試し直す");
+        bed.first_pass(62).await;
+        bed.first_pass(63).await;
+        assert_eq!(bed.hold()[12], "");
+    }
+    let (_, v) = web.call(&boss, "", None, true).await;
+    assert_ne!(v["rows"][0]["dry_at"], "");
+    bed.mode = Mode::Live;
+    bed.first_pass(70).await;
+    assert_eq!(bed.notes(), [OTHER]);
+
+    // 「付けない」は、書き込みに切り替わったら確定する
+    let mut bed = held(Mode::DryRun).await;
+    bed.pick(holds::PICK_NONE);
+    bed.first_pass(61).await;
+    assert_eq!(bed.hold()[12], "");
+    bed.mode = Mode::Live;
+    bed.first_pass(70).await;
+    bed.rescue(140).await;
+    assert_eq!(bed.hold()[13], "付けない (人が選んだ)");
+    assert!(bed.notes().is_empty());
+}
+
+#[tokio::test]
+async fn 対応表を読めない回は選んだ内容も候補もそのままで後でやり直す() {
+    for empty in [false, true] {
+        for mode in [Mode::Live, Mode::DryRun] {
+            let bed = held(mode).await;
+            let ctx = bed.ctx();
+            ctx.load_holds_for_test(bed.after(61)).await;
+            let web = Web::new(&ctx);
+            let boss = web.login(BOSS, crate::auth::LOGIN_METHOD_GOOGLE_OIDC).await;
+            bed.pick(OTHER);
+            let table = bed.w.lock().unwrap().tabs[sheet::MAPPING].clone();
+            if empty {
+                let mut w = bed.w.lock().unwrap();
+                w.tabs.get_mut(sheet::MAPPING).unwrap().truncate(1);
+            } else {
+                break_tab(&bed, sheet::MAPPING, true);
+            }
+            let roster = Roster::default();
+            ctx.process_once(bed.after(62), &roster).await.unwrap();
+            let h = bed.hold();
+            assert_eq!((h[8].as_str(), h[12].as_str()), (OTHER, ""), "{mode:?}");
+            assert_eq!((h[13].as_str(), h[15].as_str()), ("", ""));
+            let cands = format!("/candidates?uuid={UUID}");
+            let (_, v) = web.call(&boss, &cands, None, true).await;
+            assert_eq!(v["cands"].as_array().unwrap().len(), 2, "候補は前のまま");
+            assert!(ctx.hold_api.working.lock().await.is_empty());
+            assert!(ctx.inflight.lock().await.is_empty());
+
+            break_tab(&bed, sheet::MAPPING, false);
+            let mut w = bed.w.lock().unwrap();
+            w.tabs.insert(sheet::MAPPING.into(), table);
+            drop(w);
+            ctx.process_once(bed.after(63), &roster).await.unwrap();
+            if mode == Mode::Live {
+                assert_eq!(bed.notes(), [OTHER]);
+            } else {
+                assert_eq!(bed.hold()[13], "読むだけ: メモを hrhr_dryrun に出した");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn 選んだ取引が候補から外れたら未選択に戻り選び直せる() {
+    for mode in [Mode::Live, Mode::DryRun] {
+        let bed = held(mode).await;
+        bed.pick(OTHER);
+        bed.w
+            .lock()
+            .unwrap()
+            .put("'mapping'!E3", &[json!(["900000555"])]);
+        let ctx = bed.ctx();
+        let roster = Roster::default();
+        ctx.process_once(bed.after(62), &roster).await.unwrap();
+        let h = bed.hold();
+        assert_eq!((h[8].as_str(), h[12].as_str()), ("", ""), "{mode:?}");
+        assert!(h[13].contains("候補から外れて"), "{}", h[13]);
+        assert!(bed.notes().is_empty());
+
+        let web = Web::new(&ctx);
+        let boss = web.login(BOSS, crate::auth::LOGIN_METHOD_GOOGLE_OIDC).await;
+        let body = json!({"uuid": UUID, "deal_id": DEAL});
+        let (s, v) = web.call(&boss, "/pick", Some(body), true).await;
+        assert_eq!(s, 200, "{v}");
+        ctx.process_once(bed.after(63), &roster).await.unwrap();
+        if mode == Mode::Live {
+            assert_eq!(bed.notes(), [DEAL]);
+            assert_eq!(bed.hold()[13], "メモを作成した");
+        } else {
+            assert_eq!(bed.hold()[13], "読むだけ: メモを hrhr_dryrun に出した");
+        }
+    }
+}
+
+#[tokio::test]
+async fn 選ぶタブを読めなくても保留になったことの無い録画は処理する() {
+    let bed = held(Mode::Live).await;
+    bed.pick(OTHER);
+    // 人が選んだことを知らずに自動で付けてしまわないか (朝の見直しで戻され、手がかりもある形)
+    {
+        let day = bed.day();
+        let mut w = bed.w.lock().unwrap();
+        w.put("'rec_queue'!F2", &[json!(["relink", 0])]);
+        w.put("'mapping'!C2", &[json!([day])]);
+        w.put("'mapping'!K2", &[json!(["15:00"])]);
+        let row = json!([
+            "333",
+            "株式会社見本",
+            day,
+            "p1",
+            "900000002",
+            "",
+            "",
+            "",
+            "9",
+            "s1",
+            "15:00"
+        ]);
+        w.put("'mapping'!A4", &[row]);
+        w.deals.insert(
+            "333".into(),
+            json!({"dealname": "株式会社見本", "scheduled_business_meeting_date": day, "jikan": "15:00",
+                "pipeline": "p1", "dealstage": "s1", "hubspot_owner_id": "9"}),
+        );
+    }
+    bed.add_recording(SECOND, "900000002", "見本様");
+    break_tab(&bed, holds::TAB, true);
+    let _ = bed
+        .ctx()
+        .process_once(bed.after(62), &Roster::default())
+        .await;
+    let done = |u: &str| {
+        let rows = bed.w.lock().unwrap().rows(sheet::DONE);
+        rows.into_iter().find(|r| r[0] == u).map(|r| r[7].clone())
+    };
+    assert_eq!(done(SECOND).as_deref(), Some("no_vtt"), "新しい録画は進む");
+    assert_eq!(
+        done(UUID).as_deref(),
+        Some("hold:中"),
+        "保留の録画は触らない"
+    );
+
+    // 拾い直しも、保留だった録画だけを見送る
+    bed.rescue(63).await;
+    break_tab(&bed, holds::TAB, false);
+    bed.rescue(64).await;
+    break_tab(&bed, holds::TAB, true);
+    bed.transcript(SECOND);
+    let _ = bed
+        .ctx()
+        .rescue_round(bed.after(130), &Roster::default())
+        .await;
+    assert_eq!(bed.notes(), ["333"]);
+
+    break_tab(&bed, holds::TAB, false);
+    bed.first_pass(131).await;
+    assert_eq!(bed.notes(), ["333", OTHER]);
+}
+
+#[tokio::test]
+async fn タブを読めない間に保留になった録画は後から一覧に足す() {
+    let bed = held(Mode::Live).await;
+    bed.add_recording(SECOND, "900000001", "商談");
+    let ctx = bed.ctx();
+    let roster = Roster::default();
+    break_tab(&bed, holds::TAB, true);
+    let _ = ctx.process_once(bed.after(62), &roster).await;
+    assert_eq!(bed.w.lock().unwrap().rows(holds::TAB).len(), 1);
+    break_tab(&bed, holds::TAB, false);
+    for m in [63, 64] {
+        ctx.process_once(bed.after(m), &roster).await.unwrap();
+    }
+    let rows = bed.w.lock().unwrap().rows(holds::TAB);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1][0], SECOND);
+}
+
+#[tokio::test]
+async fn 社外の参加者の名前は三十日で消す() {
+    let bed = held(Mode::Live).await;
+    let set = |days: i64| {
+        let at = (bed.now - chrono::Duration::days(days)).to_rfc3339();
+        let mut w = bed.w.lock().unwrap();
+        w.put(&format!("'{}'!F2", holds::TAB), &[json!(["架空 太郎"])]);
+        w.put(&format!("'{}'!H2", holds::TAB), &[json!([at])]);
+    };
+    set(29);
+    bed.first_pass(0).await;
+    assert_eq!(bed.hold()[5], "架空 太郎");
+    set(31);
+    bed.first_pass(0).await;
+    let h = bed.hold();
+    assert_eq!(h[5], "");
+    assert_eq!((h[0].as_str(), h[8].as_str()), (UUID, ""), "ほかは残す");
+}
+
+impl Ctx {
+    async fn load_holds_for_test(&self, now: DateTime<Utc>) {
+        self.load_holds(now).await.unwrap();
+        self.refresh_hold_cands().await;
+    }
 }

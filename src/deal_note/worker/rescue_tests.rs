@@ -49,6 +49,8 @@ struct World {
     /// メモを作ったあと応答を返さない (送信中に落ちた形を作る)
     hang_after_create: bool,
     created: Arc<Notify>,
+    /// 読み書きできないタブ
+    broken: BTreeSet<String>,
 }
 
 type Shared = Arc<std::sync::Mutex<World>>;
@@ -234,6 +236,9 @@ async fn serve(State(w): State<Shared>, method: Method, uri: Uri, body: Bytes) -
     let hang = {
         let mut w = w.lock().unwrap();
         if let Some(p) = path.strip_prefix("/sheets/book") {
+            if w.broken.iter().any(|t| p.contains(&format!("'{t}'!"))) {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
             return Json(w.sheets(&method, p, &body)).into_response();
         }
         if path == "/chat/completions" {

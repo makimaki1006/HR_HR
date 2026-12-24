@@ -13,15 +13,45 @@ import { describeApiError, useApiGet, type ApiState } from './useApiGet';
 type Tab = 'open' | 'waiting' | 'done';
 const TAB_LABEL: Record<Tab, string> = { open: '未選択', waiting: '反映待ち', done: '済み' };
 const PAGE = 20;
+const NOT_WRITTEN = 'いまは読むだけの設定なので、まだ書いていません。';
+
+/** 「決定」を押す前に出す文 */
+function confirmText(chosen: DealNoteCand | 'none', live: boolean): ReactNode {
+  if (chosen === 'none') {
+    return (
+      <span>
+        この録画を<strong>どの取引にも付けない</strong>ことにします。
+        {live ? '数分後に確定し、そのあとは選び直せません。' : 'いまは読むだけの設定です。書き込みに切り替わったあとに確定し、それまでは選び直せます。'}
+      </span>
+    );
+  }
+  return (
+    <span>
+      この録画を「<strong>{chosen.dealname}</strong>」に付けます。
+      {live
+        ? '数分後に、この取引の商談メモを作ります。メモができたあとは選び直せません。'
+        : 'いまは読むだけの設定なので、HubSpot にはまだ書きません。商談メモは、書き込みに切り替わったあとに作ります。それまでは選び直せます。'}
+    </span>
+  );
+}
+
+/** 反映待ちの録画の「状態」 */
+function waitingText(h: DealNoteHold, live: boolean): string {
+  if (live) return '数分後に反映します。';
+  if (h.pick === 'none') return 'いまは読むだけの設定です。書き込みに切り替わったあとに「付けない」で確定します。';
+  const tried = h.dry_at === '' ? '' : `試した結果: ${h.result}（${jstText(h.dry_at)}）`;
+  return `${NOT_WRITTEN}書き込みに切り替わったあとに、この取引の商談メモを作ります。${tried}`;
+}
 
 function isFixture(): boolean {
   return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('mode') === 'fixture';
 }
 
-function tabOf(h: DealNoteHold): Tab {
+function tabOf(h: DealNoteHold, live: boolean): Tab {
   if (h.applied_at !== '') return 'done';
   if (h.pick !== '') return 'waiting';
-  return 'open';
+  // 読むだけの間に、選ぶ前に自動で決まったもの
+  return !live && h.dry_at !== '' ? 'done' : 'open';
 }
 
 /** "2026-12-11 14:00" / "2026-12-11T14:00" を "2026/12/11 14:00" に */
@@ -48,9 +78,10 @@ function pickedText(h: DealNoteHold): string {
 // ---------------------------------------------------------------- 候補
 
 function CandidateList({
-  hold, portal, cands, onPicked, pick,
+  hold, live, portal, cands, onPicked, pick,
 }: {
   hold: DealNoteHold;
+  live: boolean;
   portal: string;
   cands: DealNoteCand[];
   onPicked: () => void;
@@ -84,11 +115,7 @@ function CandidateList({
     <div style={{ marginTop: 8 }} data-testid={`cands-${hold.uuid}`}>
       {chosen !== null && (
         <div className="w8-alert" role="status" style={{ marginBottom: 8 }}>
-          {chosen === 'none' ? (
-            <span>この録画を<strong>どの取引にも付けない</strong>ことにします。</span>
-          ) : (
-            <span>この録画を「<strong>{chosen.dealname}</strong>」に付けます。数分後に、この取引の商談メモを作ります。</span>
-          )}{' '}
+          {confirmText(chosen, live)}{' '}
           <button type="button" className="w8-button" disabled={busy} onClick={() => { void decide(); }}>決定</button>{' '}
           <button type="button" className="w8-button" disabled={busy} onClick={() => { setChosen(null); }}>やめる</button>
         </div>
@@ -142,7 +169,7 @@ function CandidateList({
   );
 }
 
-function CandidatesLoader({ hold, portal, onPicked }: { hold: DealNoteHold; portal: string; onPicked: () => void }) {
+function CandidatesLoader({ hold, live, portal, onPicked }: { hold: DealNoteHold; live: boolean; portal: string; onPicked: () => void }) {
   const state = useApiGet<DealNoteHoldCandidates>(`/api/admin/deal-note/holds/candidates?uuid=${encodeURIComponent(hold.uuid)}`);
   if (state.status === 'loading') return <p>候補を読み込み中…</p>;
   if (state.status === 'error') {
@@ -157,26 +184,27 @@ function CandidatesLoader({ hold, portal, onPicked }: { hold: DealNoteHold; port
     if (typeof body?.message === 'string') return `${body.message}（何も保存していません）`;
     return '選んだ取引を保存できませんでした。一覧を開き直して、もう一度お試しください。';
   };
-  return <CandidateList hold={hold} portal={portal} cands={state.data.cands} onPicked={onPicked} pick={pick} />;
+  return <CandidateList hold={hold} live={live} portal={portal} cands={state.data.cands} onPicked={onPicked} pick={pick} />;
 }
 
 // ---------------------------------------------------------------- 一覧
 
 function HoldCard({
-  hold, portal, renderCands,
+  hold, live, portal, renderCands,
 }: {
   hold: DealNoteHold;
+  live: boolean;
   portal: string;
   renderCands: (hold: DealNoteHold) => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
-  const tab = tabOf(hold);
+  const tab = tabOf(hold, live);
   return (
     <div className="w8-card" style={{ marginBottom: 12 }} data-testid={`hold-${hold.uuid}`}>
       <table className="w8-table w8-table-dense">
         <tbody>
           <tr><th style={{ width: 140 }}>録画</th><td><strong style={{ marginRight: 12 }}>{recText(hold.start_jst)}</strong>{hold.topic}</td></tr>
-          <tr><th>社外の参加者</th><td>{hold.guests === '' ? '（名前なし）' : hold.guests}</td></tr>
+          <tr><th>社外の参加者</th><td>{hold.guests === '' ? '（なし。名前は30日で消します）' : hold.guests}</td></tr>
           <tr><th>録画した人</th><td>{hold.host_email}</td></tr>
           <tr><th>保留にした理由</th><td>{hold.reason}</td></tr>
           {tab !== 'open' && (
@@ -190,8 +218,9 @@ function HoldCard({
               </td>
             </tr>
           )}
-          {tab === 'waiting' && <tr><th>状態</th><td>数分後に反映します。</td></tr>}
-          {tab === 'done' && <tr><th>結果</th><td>{hold.result}（{jstText(hold.applied_at)}）</td></tr>}
+          {tab === 'open' && !hold.dry_at && hold.result !== '' && <tr><th>お知らせ</th><td><strong>{hold.result}</strong></td></tr>}
+          {tab === 'waiting' && <tr><th>状態</th><td>{waitingText(hold, live)}</td></tr>}
+          {tab === 'done' && <tr><th>結果</th><td>{hold.result}（{jstText(hold.applied_at === '' ? hold.dry_at : hold.applied_at)}）</td></tr>}
         </tbody>
       </table>
       {tab !== 'done' && (
@@ -214,8 +243,8 @@ export function DealNoteHoldsView({
 }) {
   const [tab, setTab] = useState<Tab>('open');
   const counts: Record<Tab, number> = { open: 0, waiting: 0, done: 0 };
-  for (const h of data.rows) counts[tabOf(h)] += 1;
-  const rows = data.rows.filter((h) => tabOf(h) === tab);
+  for (const h of data.rows) counts[tabOf(h, data.live)] += 1;
+  const rows = data.rows.filter((h) => tabOf(h, data.live) === tab);
   return (
     <>
       <h1 className="w8-h1" style={{ marginBottom: 4 }}>商談メモの保留</h1>
@@ -231,7 +260,8 @@ export function DealNoteHoldsView({
       )}
       {data.configured && !data.live && (
         <p className="w8-alert" data-testid="holds-dryrun">
-          いまは読むだけの設定です。取引を選んでも HubSpot には書かず、作ったメモを状態シートのタブ hrhr_dryrun に出します。
+          <strong>{NOT_WRITTEN}</strong>{' '}
+          選んだ内容は残り、書き込みに切り替わったあとに商談メモを作ります。それまでは、試しに作ったメモを状態シートのタブ hrhr_dryrun に出します。
         </p>
       )}
       <div className="w8-pills" role="tablist">
@@ -252,7 +282,7 @@ export function DealNoteHoldsView({
       {rows.length === 0 ? (
         <p className="w8-empty">{tab === 'open' ? '取引を選ぶ録画はありません。' : `${TAB_LABEL[tab]}の録画はありません。`}</p>
       ) : (
-        rows.map((h) => <HoldCard key={h.uuid} hold={h} portal={data.portal_id} renderCands={renderCands} />)
+        rows.map((h) => <HoldCard key={h.uuid} hold={h} live={data.live} portal={data.portal_id} renderCands={renderCands} />)
       )}
       {tab === 'done' && <p className="w8-note">済みは直近 30 日に保留にした分だけを出します。</p>}
     </>
@@ -269,17 +299,17 @@ const FIXTURE: DealNoteHolds = {
     {
       uuid: 'fx-1', start_jst: '2026-12-11 14:00', host_email: 'sales_a@example.com', topic: 'サンプル物流様 ご商談',
       guests: 'サンプル物流 山田', reason: '件名・参加者の社名「サンプルブツリュウ」が会議IDの候補 3件のどれとも合わない',
-      held_at: '2026-12-11T05:40:00Z', pick: '', pick_dealname: '', picked_by: '', picked_at: '', applied_at: '', result: '',
+      held_at: '2026-12-11T05:40:00Z', pick: '', pick_dealname: '', picked_by: '', picked_at: '', applied_at: '', dry_at: '', result: '',
     },
     {
       uuid: 'fx-2', start_jst: '2026-12-10 10:30', host_email: 'sales_b@example.com', topic: 'Zoom ミーティング',
       guests: 'iPhone', reason: '会議IDの候補 3件に、社名・予定時刻・宛名で決まる取引が無い',
-      held_at: '2026-12-10T02:10:00Z', pick: '9002', pick_dealname: 'テスト工業_新規', picked_by: 'admin@example.com', picked_at: '2026-12-14T01:00:00Z', applied_at: '', result: '',
+      held_at: '2026-12-10T02:10:00Z', pick: '9002', pick_dealname: 'テスト工業_新規', picked_by: 'admin@example.com', picked_at: '2026-12-14T01:00:00Z', applied_at: '', dry_at: '2026-12-14T01:05:00Z', result: '読むだけ: メモを hrhr_dryrun に出した',
     },
     {
       uuid: 'fx-3', start_jst: '2026-12-09 16:00', host_email: 'sales_a@example.com', topic: '見本商事様 打ち合わせ',
       guests: '見本商事 佐藤', reason: '同じ日に同じ取引へ付いた別の録画がすでにある',
-      held_at: '2026-12-09T07:30:00Z', pick: '9003', pick_dealname: '見本商事_新規', picked_by: 'admin@example.com', picked_at: '2026-12-13T02:00:00Z', applied_at: '2026-12-13T02:05:00Z', result: '読むだけ: メモを hrhr_dryrun に出した',
+      held_at: '2026-12-09T07:30:00Z', pick: '', pick_dealname: '', picked_by: '', picked_at: '', applied_at: '', dry_at: '2026-12-13T02:05:00Z', result: '選ぶ前に自動で処理した: 読むだけ: メモを hrhr_dryrun に出した',
     },
   ],
 };
@@ -297,7 +327,7 @@ function FixturePanel() {
     <DealNoteHoldsView
       data={FIXTURE}
       renderCands={(hold) => (
-        <CandidateList hold={hold} portal={FIXTURE.portal_id} cands={FIXTURE_CANDS} onPicked={() => undefined} pick={() => Promise.resolve(null)} />
+        <CandidateList hold={hold} live={FIXTURE.live} portal={FIXTURE.portal_id} cands={FIXTURE_CANDS} onPicked={() => undefined} pick={() => Promise.resolve(null)} />
       )}
     />
   );
@@ -315,7 +345,7 @@ function LivePanel() {
   return (
     <DealNoteHoldsView
       data={state.data}
-      renderCands={(hold) => <CandidatesLoader hold={hold} portal={portal} onPicked={() => { setRound((n) => n + 1); }} />}
+      renderCands={(hold) => <CandidatesLoader hold={hold} live={state.data.live} portal={portal} onPicked={() => { setRound((n) => n + 1); }} />}
     />
   );
 }

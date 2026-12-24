@@ -41,6 +41,8 @@ const NOTE_CHECK_WAIT: &str = "note_check_wait";
 const NOTE_WRITE_PENDING: &str = "note_write_pending";
 const NOTE_WRITE_REVIEW: &str = "note_write_review";
 const NOTE_RECHECK_SECS: i64 = 60;
+/// 行列では終わっているが、人が管理画面で取引を選んだので処理する (シートには書かない)
+const PICKED: &str = "picked";
 /// AI (MiniMax) の枠の上限で読み取りを見送った。失敗の回数に数えない
 const AI_WAIT: &str = "ai_wait";
 /// 枠の上限に当たったあと、1 回目も拾い直しも AI を呼ばない時間。過ぎたら呼んで確かめ、まだ上限ならまた休む
@@ -90,6 +92,9 @@ fn dry_limited(note: &str) -> bool {
 /// 済みか (`doneIsTerminalGas_`)
 fn done_terminal(rec: Option<&DoneRec>, queue_status: &str) -> bool {
     let Some(rec) = rec else { return false };
+    if queue_status == PICKED && !rescue::has_note(&rec.status) {
+        return false;
+    }
     if rec.status == "extract_failed" {
         return rec.attempts >= DONE_MAX_ATTEMPTS;
     }
@@ -1801,14 +1806,14 @@ impl Ctx {
 
     // ─── 1 周 ─────────────────────────────
 
-    async fn load_zmap(&self) -> HashMap<String, Vec<Cand>> {
-        let sheet_rows = self.read_mapping_sheet().await;
+    /// 会議ID → 候補の取引。表を読めない・空のときは None (候補が無いこととは分ける)
+    async fn load_zmap(&self) -> Option<HashMap<String, Vec<Cand>>> {
+        let mut out = self.read_mapping_sheet().await?;
         if self.live() {
-            return sheet_rows.unwrap_or_default();
+            return Some(out).filter(|z| !z.is_empty());
         }
         // 読むだけ: 本番と同じく状態シートの mapping (前の日に取った行も残る) を読み、
         // 今日取り直した行で (取引ID, 会議ID) ごとに上書きする (本番の ① の upsert と同じ結果)
-        let mut out = sheet_rows.unwrap_or_default();
         for (mid, fresh) in self.dry_zmap.lock().await.iter() {
             let list = out.entry(mid.clone()).or_default();
             for c in fresh {
@@ -1818,7 +1823,7 @@ impl Ctx {
                 }
             }
         }
-        out
+        Some(out).filter(|z| !z.is_empty())
     }
 
     async fn read_mapping_sheet(&self) -> Option<HashMap<String, Vec<Cand>>> {
@@ -1916,15 +1921,21 @@ impl Ctx {
                     "s1_done" | "processing" | NOTE_CHECK_WAIT | NOTE_WRITE_PENDING
                 )
                 || (retriable(&st) && at < DONE_MAX_ATTEMPTS);
-            let relink = st == "relink";
+            let mut relink = st == "relink";
             if !pending && !relink {
+                if !picked.contains(&r[0]) {
+                    continue;
+                }
                 // 選ばれたが、もう処理に回らない行。理由を残して待ちを終える
-                if picked.contains(&r[0])
-                    && matches!(st.as_str(), "no_recording_files" | NOTE_WRITE_REVIEW)
+                if rescue::has_note(&st)
+                    || matches!(st.as_str(), "no_recording_files" | NOTE_WRITE_REVIEW)
                 {
                     stuck.push((r[0].clone(), st));
+                    continue;
                 }
-                continue;
+                // メモの無いまま終わっていた (読むだけの間に GAS が終えた など)。選んだとおりに処理する
+                st = PICKED.into();
+                relink = true;
             }
             let it = QItem {
                 row: i + 2,
@@ -1950,9 +1961,36 @@ impl Ctx {
         let (np, nr) = (pend.len(), relinks.len());
         pend.extend(relinks);
         for (uuid, st) in stuck {
-            self.close_hold(&uuid, &holds::result_text(&st, true, true))
+            let as_picked = !rescue::has_note(&st);
+            self.close_hold(&uuid, &holds::result_text(&st, true, as_picked))
                 .await;
         }
+        // 読むだけの間に見つけて、行列に入らないまま選ばれた録画を行列に足す (次の周回で処理する)
+        let stamp = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let add: Vec<Vec<Value>> = self
+            .holds
+            .lock()
+            .await
+            .values()
+            .filter(|h| picked.contains(&h.uuid) && !seen.contains(&h.uuid))
+            .map(|h| {
+                vec![
+                    json!(h.uuid),
+                    json!(h.meeting_id),
+                    json!(h.start_jst),
+                    json!(h.host_email),
+                    json!(h.topic),
+                    json!("relink"),
+                    json!(0),
+                    json!(stamp),
+                    json!(""),
+                ]
+            })
+            .collect();
+        self.sheet
+            .append(sheet::REC_QUEUE, add)
+            .await
+            .map_err(|e| format!("rec_queue に積めない {e:?}"))?;
         Ok((pend, np, nr))
     }
 
@@ -1964,20 +2002,46 @@ impl Ctx {
             .lock()
             .await
             .values()
-            .filter(|h| h.waiting())
+            .filter(|h| h.todo(self.live()))
             .map(|h| h.uuid.clone())
             .collect()
     }
 
     /// 周回の初めにタブを読み直す。「付けない」と、すでに決着した録画はここで済みにし、
     /// 読むだけのときは取引を選ばれた録画を行列に戻す (本番は take_queue が再突合として拾う)。
-    /// 読めなければこの周回は処理しない (人が選んだことを知らずに自動で結び付けないため)
-    async fn load_holds(&self) -> Result<(), String> {
-        let rows = holds::read_rows(&self.sheet).await?;
-        *self.holds.lock().await = rows.iter().map(|h| (h.uuid.clone(), h.clone())).collect();
+    /// 読めなければ Err (前に読めた内容は残す)
+    async fn load_holds(&self, now: DateTime<Utc>) -> Result<(), String> {
+        let mut rows = holds::read_rows(&self.sheet).await?;
+        let expired: Vec<usize> = rows
+            .iter_mut()
+            .filter(|h| h.guests_expired(now))
+            .map(|h| {
+                h.guests.clear();
+                h.row
+            })
+            .collect();
+        if let Err(e) = holds::clear_guests(&self.sheet, &expired).await {
+            tracing::warn!("deal note: {e}");
+        }
+        let known: HashSet<&str> = rows.iter().map(|h| h.uuid.as_str()).collect();
+        let missed: Vec<HoldRow> = {
+            let mut all = self.holds.lock().await;
+            let old = std::mem::take(&mut *all);
+            *all = rows.iter().map(|h| (h.uuid.clone(), h.clone())).collect();
+            old.into_values()
+                .filter(|h| h.row == 0 && !known.contains(h.uuid.as_str()))
+                .collect()
+        };
+        // 前の周回でタブに足せなかった保留
+        for h in missed {
+            self.add_hold(h).await;
+        }
         for h in rows.into_iter().filter(|h| h.applied_at.is_empty()) {
             if h.pick == holds::PICK_NONE {
-                self.close_hold(&h.uuid, "付けない (人が選んだ)").await;
+                // 読むだけの間は確定させない (選び直せる)
+                if self.live() {
+                    self.close_hold(&h.uuid, "付けない (人が選んだ)").await;
+                }
                 continue;
             }
             if self.live() {
@@ -1992,9 +2056,16 @@ impl Ctx {
                 };
                 // 選んだ取引と違う取引で先に決まっていたら、選んだとおりになったとは書かない
                 let as_picked = h.picked() && d.deal_id == h.pick;
+                // 選んだとおりに処理する前の記録で、メモが無ければ、選んだ取引で処理する
+                if h.picked()
+                    && !rescue::has_note(&d.status)
+                    && (!as_picked || !h.dry_at.is_empty())
+                {
+                    continue;
+                }
                 self.close_hold(&h.uuid, &holds::result_text(&d.status, true, as_picked))
                     .await;
-            } else if h.waiting() {
+            } else if h.todo(false) {
                 self.dry_done.lock().await.remove(&h.uuid);
                 self.dry_queue
                     .lock()
@@ -2023,28 +2094,25 @@ impl Ctx {
         if self.holds.lock().await.contains_key(&h.uuid) {
             return;
         }
-        h.held_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        if h.held_at.is_empty() {
+            h.held_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        }
         match holds::append_row(&self.sheet, &h).await {
-            Ok(row) => {
-                h.row = row.unwrap_or(0);
-                self.holds.lock().await.insert(h.uuid.clone(), h);
-            }
+            Ok(row) => h.row = row.unwrap_or(0),
+            // 行の番号が 0 のまま覚えておき、次にタブを読めた周回で足す
             Err(e) => tracing::warn!("deal note: {e}"),
         }
+        self.holds.lock().await.insert(h.uuid.clone(), h);
     }
 
-    /// タブの行を済みにする
+    /// タブの行に処理の結果を書く (本番は済みにする。読むだけのときは試した時刻だけ)
     async fn close_hold(&self, uuid: &str, text: &str) {
         let mut all = self.holds.lock().await;
         let Some(h) = all.get_mut(uuid).filter(|h| h.row > 0) else {
             return;
         };
-        match holds::mark_applied(&self.sheet, h.row, text).await {
-            Ok(at) => {
-                h.applied_at = at;
-                h.result = text.into();
-            }
-            Err(e) => tracing::warn!("deal note: {e}"),
+        if let Err(e) = holds::mark_result(&self.sheet, h, self.live(), text).await {
+            tracing::warn!("deal note: {e}");
         }
     }
 
@@ -2075,8 +2143,16 @@ impl Ctx {
             }
             return;
         }
+        if h.picked() && hold_relinkable(status) {
+            if let Some(x) = self.holds.lock().await.get_mut(uuid) {
+                if let Err(e) = holds::reopen(&self.sheet, x).await {
+                    tracing::warn!("deal note: {e}");
+                }
+            }
+            return;
+        }
         if holds::transient(status)
-            || (!h.picked() && hold_relinkable(status))
+            || hold_relinkable(status)
             // 本番は行列の回数まで取り直す。使い切ったら take_queue が済みにする
             || (self.live() && status == "no_recording_files")
         {
@@ -2110,8 +2186,7 @@ impl Ctx {
             .values()
             .any(|h| h.applied_at.is_empty());
         if open && self.hold_api.cands_stale().await {
-            let zmap = self.load_zmap().await;
-            if !zmap.is_empty() {
+            if let Some(zmap) = self.load_zmap().await {
                 self.hold_api.set_zmap(&zmap).await;
             }
         }
@@ -2131,7 +2206,14 @@ impl Ctx {
         // ここから処理中の印を付けるまで、管理画面で選ぶのを待たせる (選んだ直後に自動で結び付けないため)
         let mut working = self.hold_api.working.lock().await;
         // done を読んだ後に読む (反映済みを書けなかった行を done の状態で直すため)
-        self.load_holds().await?;
+        let readable = match self.load_holds(now).await {
+            Ok(()) => true,
+            Err(e) => {
+                self.log(format!("{e}。保留になったことの無い録画だけを処理する"))
+                    .await;
+                false
+            }
+        };
         self.refresh_hold_cands().await;
         let (items, np, nr) = self.take_queue(&reservations).await?;
         // 照会待ちは発見の周回に合わせる。直前に入った予約には送信側が書き戻す時間を置く。
@@ -2150,13 +2232,16 @@ impl Ctx {
             .collect();
         let mut items = items;
         {
-            // 人の選択が済んだ録画 (「付けない」も) は、二度と自動で結び付けない。送信の確認だけは続ける
+            // 人の選択が済んだ録画 (「付けない」も) は、二度と自動で結び付けない。送信の確認だけは続ける。
+            // タブを読めない回は、人が選んだか分からない録画 (保留の一覧にある・処理の記録がある) を次に回す
             let holds = self.holds.lock().await;
+            let done = self.done.lock().await;
             items.retain(|i| {
                 reservations.contains_key(&i.uuid)
-                    || holds
-                        .get(&i.uuid)
-                        .is_none_or(|h| !h.picked() || h.waiting())
+                    || match holds.get(&i.uuid) {
+                        Some(h) => readable && (!h.picked() || h.todo(self.live())),
+                        None => readable || !done.contains_key(&i.uuid),
+                    }
             });
         }
         // 拾い直しがいま触っている録画は次の周回に回す
@@ -2191,9 +2276,29 @@ impl Ctx {
             &format!("{}件", items.len()),
         )
         .await;
-        let zmap = self.load_zmap().await;
-        // 管理画面に出す候補を、周回が結び付けに使う表とそろえる
-        self.hold_api.set_zmap(&zmap).await;
+        let zmap = match self.load_zmap().await {
+            Some(z) => {
+                // 管理画面に出す候補を、周回が結び付けに使う表とそろえる
+                self.hold_api.set_zmap(&z).await;
+                z
+            }
+            None => {
+                // 候補が無いと取り違えないよう、送信の確認だけをして、残りは次の周回でやり直す
+                self.log("取引と会議IDの対応を読めない。次の周回でやり直す".into())
+                    .await;
+                let mut working = self.hold_api.working.lock().await;
+                let mut inflight = self.inflight.lock().await;
+                items.retain(|i| {
+                    let keep = reservations.contains_key(&i.uuid);
+                    if !keep {
+                        inflight.remove(&i.uuid);
+                        working.remove(&i.uuid);
+                    }
+                    keep
+                });
+                HashMap::new()
+            }
+        };
         let picks: HashMap<String, HoldRow> = self
             .holds
             .lock()
@@ -2701,7 +2806,7 @@ async fn run(ctx: Arc<Ctx>) {
             }
         };
         if discovered {
-            let zmap = ctx.load_zmap().await;
+            let zmap = ctx.load_zmap().await.unwrap_or_default();
             ctx.record_missing(now, &zmap).await;
         }
         if Instant::now() >= next_notify {

@@ -7,6 +7,9 @@
 //! - 次の周回が、選んだ取引に結び付けて処理し (読むだけのときは `hrhr_dryrun` に出す)、反映した時刻と結果を書く。
 //! - 人が選んだ録画 (「付けない」も) は、拾い直し (`worker/rescue.rs`) も自動の結び付けもしない。
 //!   選ばれる前に別の手順で結び付いたときも、その結果を書いて一覧から「済み」にする。
+//! - 読むだけのときは済みにせず、試した時刻 (dry_at) と結果だけを書く。選んだ内容は残り、書き込みに切り替わったら作る。
+//! - 選んだ取引が会議IDの候補から外れていたら、未選択に戻して選び直せるようにする。
+//! - 社外の参加者の名前は、保留にしてから 30 日で消す。
 //!
 //! 会議IDが表に無い hold:低 は候補が無いので対象外 (同日決定)。
 //!
@@ -26,7 +29,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing;
 use axum::{Extension, Json, Router};
-use chrono::{NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::Mutex;
@@ -55,12 +58,15 @@ pub const HEADERS: &[&str] = &[
     "applied_at",
     "result",
     "ai_fails",
+    "dry_at",
 ];
-const COLS: usize = 15;
+const COLS: usize = 16;
 /// pick 列の「付けない」
 pub const PICK_NONE: &str = "none";
 /// 一覧に出す期間 (保留にした日から)
 const LIST_DAYS: i64 = 30;
+/// 社外の参加者の名前を残す期間 (保留にした日から)
+const GUEST_DAYS: i64 = 30;
 
 /// タブの 1 行
 #[derive(Debug, Clone, Default)]
@@ -84,6 +90,8 @@ pub struct HoldRow {
     pub result: String,
     /// 選んだあとに AI の読み取りに失敗した回数 (選んだ録画は拾い直しに回らないので、ここで数える)
     pub ai_fails: i64,
+    /// 読むだけのときに試した時刻。HubSpot には書いていないので、済みにはしない
+    pub dry_at: String,
 }
 
 impl HoldRow {
@@ -95,6 +103,18 @@ impl HoldRow {
     /// 取引を選ばれていて、まだ反映していない
     pub fn waiting(&self) -> bool {
         self.picked() && self.pick != PICK_NONE && self.applied_at.is_empty()
+    }
+
+    /// 周回が処理する番か。読むだけのときは一度試したら、選び直されるまで試さない
+    pub fn todo(&self, live: bool) -> bool {
+        self.waiting() && (live || self.dry_at.is_empty())
+    }
+
+    /// 社外の参加者の名前を消す時期が来たか
+    pub fn guests_expired(&self, now: DateTime<Utc>) -> bool {
+        !self.guests.is_empty()
+            && DateTime::parse_from_rfc3339(&self.held_at)
+                .is_ok_and(|t| now.signed_duration_since(t).num_days() >= GUEST_DAYS)
     }
 }
 
@@ -126,6 +146,7 @@ pub async fn read_rows(sheet: &Sheet) -> Result<Vec<HoldRow>, String> {
             applied_at: r[12].clone(),
             result: r[13].clone(),
             ai_fails: r[14].trim().parse().unwrap_or(0),
+            dry_at: r[15].clone(),
         })
         .collect())
 }
@@ -148,17 +169,79 @@ pub async fn append_row(sheet: &Sheet, row: &HoldRow) -> Result<Option<usize>, S
         .map_err(|e| format!("{TAB} に書けない {e:?}"))
 }
 
-/// 反映した時刻と結果を書く (周回から)。書いた時刻を返す
-pub async fn mark_applied(sheet: &Sheet, row: usize, result: &str) -> Result<String, String> {
+/// 処理した時刻と結果を書く (周回・拾い直しから)。読むだけのときは済みにせず、試した時刻だけを残す
+pub async fn mark_result(
+    sheet: &Sheet,
+    h: &mut HoldRow,
+    live: bool,
+    result: &str,
+) -> Result<(), String> {
     let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut x = h.clone();
+    x.result = result.into();
+    if live {
+        x.applied_at = now;
+    } else {
+        // 書き込みに切り替わったあとの失敗の回数は、0 から数える
+        (x.dry_at, x.ai_fails) = (now, 0);
+    }
+    write_state(sheet, &x).await?;
+    *h = x;
+    Ok(())
+}
+
+/// 選んだ取引が候補から外れていたので、未選択に戻す (画面から選び直せる)
+pub async fn reopen(sheet: &Sheet, h: &mut HoldRow) -> Result<(), String> {
+    let x = HoldRow {
+        pick: String::new(),
+        pick_dealname: String::new(),
+        picked_by: String::new(),
+        picked_at: String::new(),
+        applied_at: String::new(),
+        result: format!(
+            "前に選んだ「{}」は、この録画の会議IDの候補から外れていました。選び直してください。",
+            h.pick_dealname
+        ),
+        ai_fails: 0,
+        dry_at: String::new(),
+        ..h.clone()
+    };
+    write_state(sheet, &x).await?;
+    *h = x;
+    Ok(())
+}
+
+/// 選んだ内容と処理の状態 (pick から dry_at まで) を書く
+async fn write_state(sheet: &Sheet, h: &HoldRow) -> Result<(), String> {
+    let r = h.row;
     sheet
         .update(vec![(
-            a1(TAB, &format!("M{row}:N{row}")),
-            vec![vec![json!(now), json!(result)]],
+            a1(TAB, &format!("I{r}:P{r}")),
+            vec![vec![
+                json!(h.pick),
+                json!(h.pick_dealname),
+                json!(h.picked_by),
+                json!(h.picked_at),
+                json!(h.applied_at),
+                json!(h.result),
+                json!(h.ai_fails),
+                json!(h.dry_at),
+            ]],
         )])
         .await
-        .map_err(|e| format!("{TAB} に書けない {e:?}"))?;
-    Ok(now)
+        .map_err(|e| format!("{TAB} に書けない {e:?}"))
+}
+
+/// 社外の参加者の名前を消す
+pub async fn clear_guests(sheet: &Sheet, rows: &[usize]) -> Result<(), String> {
+    sheet
+        .update(
+            rows.iter()
+                .map(|r| (a1(TAB, &format!("F{r}")), vec![vec![json!("")]]))
+                .collect(),
+        )
+        .await
+        .map_err(|e| format!("{TAB} に書けない {e:?}"))
 }
 
 /// AI の読み取りに失敗した回数を書く (周回から)
@@ -182,9 +265,6 @@ pub fn result_text(status: &str, live: bool, picked: bool) -> String {
         }
         "hold:out_of_pipeline" => "メモを書かないパイプラインの取引だった".to_string(),
         "hold:out_of_stage" => "メモを書かないステージの取引だった".to_string(),
-        "hold:中" | "hold:低" if picked => {
-            "選んだ取引が会議IDの候補から外れていたため、保留のまま".to_string()
-        }
         "hold:中" | "hold:低" => "保留のまま".to_string(),
         s if s.starts_with("skipped:") => format!("商談ではなかった ({})", &s[8..]),
         s => s.to_string(),
@@ -213,7 +293,8 @@ pub fn transient(status: &str) -> bool {
     )
 }
 
-/// 選んだ取引で結び付ける。候補から外れていれば保留のまま
+/// 選んだ取引で結び付ける。候補から外れていれば保留にする (周回が未選択に戻す)。
+/// `zmap` は読めた表だけを渡す (読めないときに外れたと見なさないため)
 pub fn picked_link(
     meeting_id: &str,
     row: &HoldRow,
@@ -360,7 +441,9 @@ pub struct DealNoteHold {
     pub picked_at: String,
     /// 周回が反映した時刻 (空は未反映)
     pub applied_at: String,
-    /// 反映の結果 (平易な文)
+    /// 読むだけの設定のときに試した時刻 (空は試していない)。HubSpot には書いていない
+    pub dry_at: String,
+    /// 反映の結果・試した結果・未選択に戻した理由 (平易な文)
     pub result: String,
 }
 
@@ -422,6 +505,7 @@ async fn list(
             picked_by: r.picked_by,
             picked_at: r.picked_at,
             applied_at: r.applied_at,
+            dry_at: r.dry_at,
             result: r.result,
         })
         .collect();
@@ -663,16 +747,19 @@ async fn pick(
         }
     };
     let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let r = row.row;
-    if let Err(e) = api
-        .sheet
-        .update(vec![(
-            a1(TAB, &format!("I{r}:L{r}")),
-            vec![vec![json!(pick), json!(dealname), json!(me), json!(now)]],
-        )])
-        .await
-    {
-        tracing::warn!(error = ?e, "deal note holds: pick を書けない");
+    // 前に試した結果と失敗の回数は消し、選び直した取引で初めからやる
+    let next = HoldRow {
+        pick: pick.clone(),
+        pick_dealname: dealname.clone(),
+        picked_by: me.clone(),
+        picked_at: now.clone(),
+        result: String::new(),
+        ai_fails: 0,
+        dry_at: String::new(),
+        ..row.clone()
+    };
+    if let Err(e) = write_state(&api.sheet, &next).await {
+        tracing::warn!("deal note holds: {e}");
         return err(
             StatusCode::SERVICE_UNAVAILABLE,
             "sheet_unavailable",

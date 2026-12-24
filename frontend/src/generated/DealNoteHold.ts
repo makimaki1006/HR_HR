@@ -22,6 +22,10 @@ pick: string, pick_dealname: string, picked_by: string, picked_at: string,
  */
 applied_at: string, 
 /**
- * 反映の結果 (平易な文)
+ * 読むだけの設定のときに試した時刻 (空は試していない)。HubSpot には書いていない
+ */
+dry_at: string, 
+/**
+ * 反映の結果・試した結果・未選択に戻した理由 (平易な文)
  */
 result: string, };

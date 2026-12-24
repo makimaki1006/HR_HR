@@ -66,7 +66,7 @@ fn ai_failed(status: &str) -> bool {
     matches!(status, "stage1_failed" | "extract_failed")
 }
 
-fn has_note(status: &str) -> bool {
+pub(super) fn has_note(status: &str) -> bool {
     matches!(status, "ok" | "already_has_note" | "ok(読むだけ)")
 }
 
@@ -421,15 +421,28 @@ impl Ctx {
         };
 
         // 人が管理画面で取引 (または「付けない」) を選んだ録画は拾い直さない。
-        // 読めなければ、選んだことを知らずに別の取引へ付けないよう、この回は何もしない
-        let holds = self.hold_rows().await?;
-        let picked = |uuid: &str| holds.get(uuid).is_some_and(HoldRow::picked);
+        // 読めない回は、選んだことを知らずに別の取引へ付けないよう、保留だった録画に触らず、新しい対象も足さない
+        let (mut holds, readable) = match self.hold_rows().await {
+            Ok(h) => (h, true),
+            Err(e) => {
+                self.log(format!("救済: {e}。保留だった録画は次の回に回す"))
+                    .await;
+                (HashMap::new(), false)
+            }
+        };
+        let chosen: HashSet<String> = holds
+            .values()
+            .filter(|h| h.picked())
+            .map(|h| h.uuid.clone())
+            .collect();
+        let picked = |uuid: &str| chosen.contains(uuid);
 
         // 1. 新しい対象を足す
         let known: HashSet<&str> = rows.iter().map(|r| r.uuid.as_str()).collect();
         let since = now - chrono::Duration::hours(REGISTER_HOURS);
         let mut add: Vec<Row> = seen
             .values()
+            .filter(|_| readable)
             .filter(|s| !known.contains(s.item.uuid.as_str()) && !picked(&s.item.uuid))
             .filter(|s| {
                 s.first_seen
@@ -487,6 +500,9 @@ impl Ctx {
                 self.finish_row(&mut r, now, PICKED).await?;
                 continue;
             }
+            if !readable && hold_relinkable(&r.first_status) {
+                continue;
+            }
             match seen.get(&r.uuid).map(|s| &s.now) {
                 Some(Now::Noted) => self.finish_row(&mut r, now, "メモがある").await?,
                 Some(Now::Review) => {
@@ -533,10 +549,10 @@ impl Ctx {
             }
             found.push((r, s, f));
         }
-        let zmap = self.load_zmap().await;
-        if zmap.is_empty() {
-            return Err("取引と会議IDの対応を読めない".into());
-        }
+        let zmap = self
+            .load_zmap()
+            .await
+            .ok_or("取引と会議IDの対応を読めない")?;
         let undecided: Vec<(String, String)> = found
             .iter()
             .filter(|(_, s, _)| s.deal.is_none())
@@ -595,16 +611,21 @@ impl Ctx {
             let duration = f.as_ref().ok().map(|f| f.duration);
             // 管理画面で選ぶのを待たせてから、選ばれていないことを確かめ直して処理中の印を付ける
             let mut working = self.hold_api.working.lock().await;
-            if holds.contains_key(&r.uuid)
-                && self
-                    .hold_rows()
-                    .await?
-                    .get(&r.uuid)
-                    .is_some_and(HoldRow::picked)
-            {
-                drop(working);
-                self.finish_row(&mut r, now, PICKED).await?;
-                continue;
+            if holds.contains_key(&r.uuid) {
+                match self.hold_rows().await {
+                    Ok(h) if !h.get(&r.uuid).is_some_and(HoldRow::picked) => {}
+                    Ok(_) => {
+                        drop(working);
+                        self.finish_row(&mut r, now, PICKED).await?;
+                        continue;
+                    }
+                    Err(e) => {
+                        drop(working);
+                        self.log(format!("救済: {e}。保留だった録画は次の回に回す"))
+                            .await;
+                        continue;
+                    }
+                }
             }
             let Some(l) = self.rescue_claim(&s, l, &decided).await else {
                 continue; // 1 回目がいま触っている
@@ -631,9 +652,9 @@ impl Ctx {
             };
             self.inflight.lock().await.remove(&r.uuid);
             // 選ばれる前にメモが決まったら、保留の一覧からも済みにする
-            if let (Ok(Some(_)), Some(h)) = (&res, holds.get(&r.uuid)) {
+            if let (Ok(Some(_)), Some(h)) = (&res, holds.get_mut(&r.uuid)) {
                 let text = holds::result_text(&r.last_status, self.live(), false);
-                if let Err(e) = holds::mark_applied(&self.sheet, h.row, &text).await {
+                if let Err(e) = holds::mark_result(&self.sheet, h, self.live(), &text).await {
                     self.log(e).await;
                 }
             }
