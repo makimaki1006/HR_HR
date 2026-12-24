@@ -988,7 +988,7 @@ where
     Ok((q, ignored))
 }
 
-/// 見ている人が管理者か（CRM と同じ判定）。データブラウザでメールの件名を見せる相手を決める。
+/// 見ている人が管理者か（CRM と同じ判定）。データブラウザでメールの件名と電話の文字起こしの全文を見せる相手を決める。
 async fn viewer_is_admin(state: &AppState, session: &Session) -> bool {
     use crate::crm::rbac;
     let email: Option<String> = session.get(SESSION_USER_KEY).await.ok().flatten();

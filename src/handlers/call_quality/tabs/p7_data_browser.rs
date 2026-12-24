@@ -203,21 +203,51 @@ fn check_sheet_allowed(sheet: &str) -> Result<()> {
     Ok(())
 }
 
-/// メールの件名は案件の担当と管理者だけに見せる（応募者の名前が入ることがある）。この画面は案件ごとに
-/// 担当を確かめないので、管理者でない人には件名を空にする。検索・絞り込みの前に外し、件名の中身を当てられないようにする。
-fn hide_mail_subjects(sheet: &str, data: Arc<SheetData>, admin: bool) -> Arc<SheetData> {
-    if admin || sheet != crate::handlers::cs_dashboard::SHEET_MAIL_HISTORY {
+/// 管理者だけに見せる列。メールの件名（応募者の名前が入ることがある）と電話の文字起こしの全文は、
+/// 案件の担当と管理者だけに見せる決まり。この画面は案件ごとに担当を確かめないので、管理者だけにする。
+const ADMIN_ONLY_COLUMNS: &[(&str, &str)] = &[
+    (crate::handlers::cs_dashboard::SHEET_MAIL_HISTORY, "件名"),
+    (
+        crate::handlers::cs_dashboard::SHEET_CALL_SUMMARY,
+        "transcript",
+    ),
+];
+
+/// 管理者でない人には [`ADMIN_ONLY_COLUMNS`] を空にする。検索・絞り込み・並べ替えの前に外し、中身を当てられないようにする。
+fn hide_admin_only(sheet: &str, data: Arc<SheetData>, admin: bool) -> Arc<SheetData> {
+    if admin {
         return data;
     }
-    let Some(column) = data.col("件名") else {
+    let columns: Vec<usize> = ADMIN_ONLY_COLUMNS
+        .iter()
+        .filter(|(s, _)| *s == sheet)
+        .filter_map(|(_, column)| data.col(column))
+        .collect();
+    if columns.is_empty() {
         return data;
-    };
+    }
     let mut hidden = (*data).clone();
     let empty: Arc<str> = "".into();
-    for cell in hidden.rows.iter_mut().filter_map(|r| r.get_mut(column)) {
-        *cell = empty.clone();
+    for row in &mut hidden.rows {
+        for &column in &columns {
+            if let Some(cell) = row.get_mut(column) {
+                *cell = empty.clone();
+            }
+        }
     }
     Arc::new(hidden)
+}
+
+/// 表示・CSV・簡易可視化が読むシート。3つとも必ずここを通す（管理者だけの列を外し忘れないため）。
+async fn load_sheet(
+    store: &SheetStore,
+    client: &SheetsClient,
+    sheet: &str,
+    admin: bool,
+) -> Result<(Arc<SheetData>, bool)> {
+    check_sheet_allowed(sheet)?;
+    let (data, from_cache) = store.get(client, sheet).await?;
+    Ok((hide_admin_only(sheet, data, admin), from_cache))
 }
 
 /// フロントが起動時に呼ぶ、シート選択肢の一覧(GAS版 `getRawSheetList`相当)。
@@ -461,9 +491,7 @@ pub async fn handle_browse(
     admin: bool,
 ) -> Result<TabPayload<BrowseData>> {
     let started = Instant::now();
-    check_sheet_allowed(&q.sheet)?;
-    let (data, from_cache) = store.get(client, &q.sheet).await?;
-    let data = hide_mail_subjects(&q.sheet, data, admin);
+    let (data, from_cache) = load_sheet(store, client, &q.sheet, admin).await?;
     let mut audit = ValueAudit::new();
     let out = browse(&data, &q, &mut audit);
     let sources = vec![SourceInfo {
@@ -569,9 +597,7 @@ pub async fn handle_export(
     q: ExportQuery,
     admin: bool,
 ) -> Result<CsvExport> {
-    check_sheet_allowed(&q.sheet)?;
-    let (data, _from_cache) = store.get(client, &q.sheet).await?;
-    let data = hide_mail_subjects(&q.sheet, data, admin);
+    let (data, _from_cache) = load_sheet(store, client, &q.sheet, admin).await?;
     Ok(build_csv(&data, &q.filter, ValueAudit::new()))
 }
 
@@ -724,9 +750,7 @@ pub async fn handle_chart(
     admin: bool,
 ) -> Result<TabPayload<ChartData>> {
     let started = Instant::now();
-    check_sheet_allowed(&q.sheet)?;
-    let (data, from_cache) = store.get(client, &q.sheet).await?;
-    let data = hide_mail_subjects(&q.sheet, data, admin);
+    let (data, from_cache) = load_sheet(store, client, &q.sheet, admin).await?;
     let mut audit = ValueAudit::new();
     let out = aggregate_chart(&data, &q, &mut audit)?;
     let sources = vec![SourceInfo {
@@ -762,30 +786,67 @@ mod tests {
         }
     }
 
-    /// 管理者でない人には、メールの件名を出さず、件名での検索にも掛からない。
-    #[test]
-    fn mail_subjects_are_only_for_admins() {
-        let mail = Arc::new(sheet(
-            &["deal_id", "件名"],
-            vec![vec!["1", "見本の件名"], vec!["2", "別の件名"]],
-        ));
-        let name = crate::handlers::cs_dashboard::SHEET_MAIL_HISTORY;
-        let hits = |admin| {
-            let data = hide_mail_subjects(name, mail.clone(), admin);
-            let filter = RowFilter {
-                search: Some("見本".into()),
-                ..RowFilter::default()
-            };
-            filter_rows(&data, &filter, &mut ValueAudit::new()).len()
-        };
-        assert_eq!((hits(true), hits(false)), (1, 0));
-        let shown = hide_mail_subjects(name, mail.clone(), false);
-        assert_eq!(shown.rows[0][0].as_ref(), "1");
-        assert!(shown.rows.iter().all(|r| r[1].is_empty()));
-        assert_eq!(
-            hide_mail_subjects("CS_MTG", mail.clone(), false).rows[0][1].as_ref(),
-            "見本の件名"
-        );
+    /// 管理者でない人には、メールの件名と電話の文字起こしの全文を、表示・検索・絞り込み・CSV・グラフの
+    /// どれからも出さない。ほかの列と、ほかのシートの同じ名前の列はそのまま。
+    #[tokio::test]
+    async fn admin_only_columns_never_leave_any_of_the_three_exits() {
+        let client = SheetsClient::for_test();
+        for (name, column) in [
+            ("CS_メール履歴", "件名"),
+            ("CS_通話要約", "transcript"),
+            ("CS_MTG", "件名"),
+        ] {
+            let store = SheetStore::new();
+            let data = sheet(
+                &["deal_id", "summary", column],
+                vec![vec!["1", "見本の要約", "秘密の言葉"], vec!["2", "", ""]],
+            );
+            store.put_for_test(name, data).await;
+            for admin in [true, false] {
+                let shown = admin || name == "CS_MTG";
+                let by = |search: Option<&str>, value: Option<&str>| RowFilter {
+                    search: search.map(Into::into),
+                    filters: value
+                        .map(|v| HashMap::from([(column.to_string(), vec![v.to_string()])]))
+                        .unwrap_or_default(),
+                };
+                let secret = Some("秘密の言葉");
+                for (filter, rows) in [
+                    (by(None, None), 2),
+                    (by(Some("見本の要約"), None), 1),
+                    (by(secret, None), usize::from(shown)),
+                    (by(None, secret), usize::from(shown)),
+                ] {
+                    let at = format!("{name} admin={admin} {filter:?}");
+                    let q = BrowseQuery {
+                        sheet: name.into(),
+                        filter: filter.clone(),
+                        ..BrowseQuery::default()
+                    };
+                    let page = handle_browse(&store, &client, q, admin).await.unwrap().data;
+                    let q = ExportQuery {
+                        sheet: name.into(),
+                        filter: filter.clone(),
+                    };
+                    let csv = handle_export(&store, &client, q, admin).await.unwrap();
+                    let q = ChartQuery {
+                        sheet: name.into(),
+                        filter,
+                        x_col: column.into(),
+                        y_col: None,
+                        agg: Agg::Count,
+                        top_n: 10,
+                    };
+                    let chart = handle_chart(&store, &client, q, admin).await.unwrap().data;
+                    assert_eq!((page.matched_rows, csv.matched_rows), (rows, rows), "{at}");
+                    let chart = serde_json::to_string(&chart).unwrap();
+                    for text in [format!("{:?}", page.rows), csv.csv.clone(), chart] {
+                        assert_eq!(text.contains("秘密の言葉"), shown && rows > 0, "{at}");
+                    }
+                    assert_eq!(csv.csv.contains("見本の要約"), rows > 0, "{at}");
+                }
+            }
+        }
     }
 
     fn sample() -> SheetData {
