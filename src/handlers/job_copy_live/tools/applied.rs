@@ -119,6 +119,8 @@ pub(crate) struct AppliedAnswer {
     /// 0 件のときは使った条件の全部、極端に少ないときは外すと大きく増える条件だけの、1 つ外した数
     /// （一番長い期間・契約の状態を問わない）。
     pub(crate) relaxed: Vec<AppliedRelaxed>,
+    /// 会社名が取引先の一覧に当たったとき、ほかの条件を外した、その会社の応募の数（一番長い期間・契約の状態を問わない）。
+    pub(crate) company_applications: Option<usize>,
     /// 応募を読んだ時刻と、求人の一覧の時点。
     pub(crate) applications_at: String,
     pub(crate) listings_at: String,
@@ -480,7 +482,30 @@ pub(crate) async fn run(
     };
     let mut answer = count(&query, owner.as_ref());
     answer.unused = unused;
-    answer.relaxed = relaxed(&answer, &query, owner.as_ref(), count);
+    if let Some(word) = &query.company {
+        if base
+            .index
+            .deals
+            .iter()
+            .any(|d| base.company_matches(d, word))
+        {
+            let only = AppliedQuery {
+                company: query.company.clone(),
+                ..Default::default()
+            };
+            answer.company_applications = Some(totals(&count(&only, None)).1);
+        }
+    }
+    // その会社に応募が無いなら、読み違いを疑わせる数は要らない。
+    if answer.company_applications != Some(0) {
+        answer.relaxed = relaxed(&answer, &query, owner.as_ref(), count);
+        // 会社が一覧に当たっていて、その会社の求人を出せているなら、会社名を外した数は要らない。
+        if answer.company_applications.is_some() && !answer.rows.is_empty() {
+            answer
+                .relaxed
+                .retain(|r| !r.condition.starts_with("会社名"));
+        }
+    }
     Ok(answer)
 }
 
@@ -758,9 +783,7 @@ fn count(
         });
     }
     if let Some(v) = &query.occupation {
-        conditions.push(format!(
-            "職種か求人名に「{v}」を含む、または職種の区分が「{v}」"
-        ));
+        conditions.push(occupation::condition(v));
     }
     if !query.media.is_empty() {
         let names: Vec<_> = query.media.iter().map(|m| media_label(m)).collect();
@@ -819,6 +842,7 @@ fn count(
         notes,
         unused: vec![],
         relaxed: vec![],
+        company_applications: None,
         applications_at: read_at,
         listings_at: base.index.built_at.clone(),
     }

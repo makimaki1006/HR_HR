@@ -32,6 +32,10 @@ unused: Array<string>,
  */
 relaxed: Array<AppliedRelaxed>, 
 /**
+ * 会社名が取引先の一覧に当たったとき、ほかの条件を外した、その会社の応募の数（一番長い期間・契約の状態を問わない）。
+ */
+company_applications: number | null, 
+/**
  * 応募を読んだ時刻と、求人の一覧の時点。
  */
 applications_at: string, listings_at: string, };
