@@ -3,6 +3,7 @@
 mod apply_reasons;
 /// 日本語の質問に答える画面 (/app/ask)。
 pub mod ask;
+pub(crate) mod deal_access;
 #[path = "job_copy_live/recent_changes.rs"]
 mod recent_changes;
 #[path = "job_copy_live/report_snapshot.rs"]
@@ -37,6 +38,7 @@ mod consultant_flags;
 mod consultant_good;
 mod consultant_houjin;
 mod consultant_risk;
+mod contact_links;
 mod deal_application_reasons;
 mod deal_board;
 mod deal_summary;
@@ -2358,6 +2360,7 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         )
         .route("/api/listing-check/fixes", get(listing_checks::read_fixes))
         .merge(drafts::router(state, access.clone()))
+        .merge(contact_links::router())
         .merge(saved_notes::router())
         .merge(transfer::router())
         .merge(report_slides::router())

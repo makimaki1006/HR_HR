@@ -365,6 +365,8 @@ pub fn build_deal_detail(
             json!({
                 "kind": "mtg", "date": day.to_string(), "time": time,
                 "fact": true, "source_label": "Zoom 録画（事実）",
+                // 案件管理の「過去の連絡」の行と結ぶ番号
+                "recording_id": text(g("録画UUID")),
                 "subject": text(g("件名")), "host": text(g("ホスト氏名")),
                 "minutes": opt_num(g("所要分")),
                 "mtg_type": text(g("MTG種別")),
@@ -467,7 +469,7 @@ pub fn build_deal_detail(
         events.push((day, g("送信日時（JST）").get(11..).unwrap_or_default().to_string(), kind_rank("email"), format!("a{i:06}"), json!({
             "kind": "email", "date": day.to_string(), "time": time, "fact": true,
             "source_label": "メール", "direction": text(g("向き")), "mail_type": text(g("種類")),
-            "subject": text(g("件名")),
+            "subject": text(g("件名")), "mail_id": text(mail_id),
             "zoom_held_time": if g("zoom_meeting_id").trim().is_empty() { None } else { hhmm(g("zoom_held")) },
             "attach": attach,
         })));

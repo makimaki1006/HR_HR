@@ -6,6 +6,8 @@ export interface DealInteraction {
   /** 開始時刻（HH:MM）。分からなければ null。 */
   time: string | null;
   kind: 'call' | 'email' | 'mtg';
+  /** 元の記録（「種類.番号」。1 電話・2 メール・3 MTG）。「過去の連絡」の同じ行と照らすのに使う。推定の MTG などは null。 */
+  sourceId: string | null;
   /** 一覧に出す 1 行（札の言葉と重ねない。空のこともある）。 */
   text: string;
   /** 契約期間の外の日（別の契約の期間の出来事）。 */
@@ -24,7 +26,7 @@ export interface DealInteractionData {
   items: DealInteraction[];
 }
 
-interface RawEvent { kind?: string; date?: string; time?: string | null; subject?: string | null; todo?: string | null; concern?: string | null; positive?: string | null; next?: string | null; risk?: string | null; risk_reason?: string | null; extracted?: boolean; direction?: string | null; period?: string | null; duration_sec?: number | null; same_day_recording?: boolean; summary?: { summary?: string | null; next_action?: string | null; concern?: string | null } | null; attach?: { in_span?: boolean } }
+interface RawEvent { kind?: string; call_id?: string | null; mail_id?: string | null; recording_id?: string | null; date?: string; time?: string | null; subject?: string | null; todo?: string | null; concern?: string | null; positive?: string | null; next?: string | null; risk?: string | null; risk_reason?: string | null; extracted?: boolean; direction?: string | null; period?: string | null; duration_sec?: number | null; same_day_recording?: boolean; summary?: { summary?: string | null; next_action?: string | null; concern?: string | null } | null; attach?: { in_span?: boolean } }
 interface RawDetail { meta?: { found?: boolean }; deal?: { start?: string; expiration?: string }; events?: RawEvent[] }
 
 /** 案件の詳細はサーバー側で最大45秒待つことがあるので、画面の打ち切りはそれより長くする。 */
@@ -45,7 +47,7 @@ export function interactionsFromDetail(detail: RawDetail | undefined): DealInter
   const items = events.flatMap((event): DealInteraction[] => {
     const date = day(event.date);
     if (!date) return [];
-    const base = { date, time: typeof event.time === 'string' && event.time ? event.time : null, outside: event.attach?.in_span === false || !!event.period };
+    const base = { sourceId: event.kind === 'call' && event.call_id ? `1.${event.call_id}` : event.kind === 'email' && event.mail_id ? `2.${event.mail_id}` : event.kind === 'mtg' && event.recording_id ? `3.${event.recording_id}` : null, date, time: typeof event.time === 'string' && event.time ? event.time : null, outside: event.attach?.in_span === false || !!event.period };
     const pairs = (rows: [string, string | null | undefined][]) => rows.flatMap(([label, value]) => { const text = value?.trim(); return text ? [{ label, text }] : []; });
     const firstLine = (text: string | null | undefined, max = 60) => { const one = (text ?? '').trim().split(/\n|。/)[0]?.trim() ?? ''; return one.length > max ? `${one.slice(0, max)}…` : one; };
     if (event.kind === 'call') {

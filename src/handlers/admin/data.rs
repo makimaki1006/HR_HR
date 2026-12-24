@@ -172,6 +172,7 @@ pub fn event_label(event_type: &str, target_id: &str) -> String {
         "serp_search" => "検索結果の取得".to_string(),
         "view_company_profile" => "企業カルテを見る".to_string(),
         "view_industry_companies" => "業種別の企業一覧".to_string(),
+        "open_contact_body" => "過去の連絡の本文を開く".to_string(),
         // 媒体分析
         "upload_survey_csv" | "upload" => "CSV取込".to_string(),
         "compare_public_jobs" => "公的求人データと比較".to_string(),
@@ -416,6 +417,7 @@ mod tests {
             "view_survey_report",
             "view_integrated_report",
             "compare_public_jobs",
+            "open_contact_body",
         ];
         for ev in recorded {
             let label = event_label(ev, "/tab/survey");
