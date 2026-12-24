@@ -699,3 +699,13 @@ pub(super) async fn rebuild_lists_from_env() -> Result<String, String> {
     let sa = GoogleSa::from_env_var(ENV_KEY).ok_or(format!("{ENV_KEY} を読めない"))?;
     fix::rebuild(&sa, sheet.trim()).await
 }
+
+/// 一覧・集計が取得より古ければ作り直す（古くなければ None）。
+pub(super) async fn rebuild_lists_if_behind() -> Result<Option<String>, String> {
+    let sheet = std::env::var(ENV_SHEET).map_err(|_| format!("{ENV_SHEET} が未設定"))?;
+    let sa = GoogleSa::from_env_var(ENV_KEY).ok_or(format!("{ENV_KEY} を読めない"))?;
+    if !fix::behind(&sa, sheet.trim()).await? {
+        return Ok(None);
+    }
+    fix::rebuild(&sa, sheet.trim()).await.map(Some)
+}

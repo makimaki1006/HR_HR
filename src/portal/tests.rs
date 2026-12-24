@@ -727,12 +727,8 @@ async fn 顧客のcookieでは社内のルートに入れない() {
                 .iter()
                 .any(|x| p.starts_with(x))
         })
-        // 認証の要らない公開の入口 (MCP 連携・顧客の入口・送ったメールの計測)
-        .filter(|p| {
-            !p.starts_with("/api/v1")
-                && !p.starts_with("/api/portal/")
-                && !p.starts_with("/api/crm/email/t/")
-        })
+        // 認証の要らない公開の入口 (顧客の入口・送ったメールの計測)。/api/v1 は 2026-12-24 に止めた (常に 410)
+        .filter(|p| !p.starts_with("/api/portal/") && !p.starts_with("/api/crm/email/t/"))
         .map(|p| {
             p.split('/')
                 .map(|seg| if seg.starts_with('{') { "1" } else { seg })

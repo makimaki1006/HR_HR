@@ -7,7 +7,7 @@ use super::types::RecordType;
 
 /// HubSpot の portal_id の既定値（リクロジ事業部）。取引ページ
 /// `https://app.hubspot.com/contacts/<portal_id>/record/0-3/<deal_id>/` の一部で、
-/// 公開して困る値ではない（2026-09-28 藤巻さん確認）。
+/// 公開して困る値ではない（2026-09-28 ユーザー確認）。
 pub const HUBSPOT_PORTAL_ID_DEFAULT: &str = "23708633";
 
 /// HubSpot の portal_id。環境変数 `HUBSPOT_PORTAL_ID` で上書きでき、

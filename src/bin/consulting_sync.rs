@@ -21,6 +21,19 @@
 //! CS_日次状態 も読む。社内のドメインは `CONSULTING_INTERNAL_DOMAINS` (カンマ区切り)。Zoom の鍵は C2 と同じ。
 //! `--c3-dump` は作った 3 枚と、読み直したメールの読みを出す (件名が入るので、リポジトリの外に置く)。
 //!
+//! `--nightly [--nightly-dump 出力.json] [--trial-write]`: 夜の更新と同じ流れで作る。`--trial-write` のときだけ、
+//! 画面とつながない写しのシート (`CONSULTING_SYNC_TRIAL_SPREADSHEET_ID`) から読み、そのシートに書く
+//! (書く段の時間とメモリを出す)。写しの ID が `SPREADSHEET_ID`・`CONSULTING_SPREADSHEET_ID`・
+//! `CONSULTING_WRITE_SPREADSHEET_ID`・`SALES_KPI_SYNC_SPREADSHEET_ID` のどれかと同じとき、この 4 つのどれかが
+//! 未設定 (比べられない) のときは書かずに止める。メモリは Linux でだけ測れる (Mac では出ない)。
+//! 書き終えたら、書いた表を 1 枚ずつ読み直して行数と中身を照合する (`[trial check]`)。
+//! `--trial-stop-at N` を足すと、N 枚目の表を書き始めた直後にプロセスを終える (途中で落ちたことにする。ロックと控えが残る)。
+//!
+//! 写しのシートだけに使う道具 (HubSpot の鍵は要らない。写しの ID の確かめは `--trial-write` と同じ):
+//! - `--trial-digests`: 写しのタブの一覧と、`CS_` の表ごとの行数・中身の要約値 (SHA-256) を出す (中身は出さない)。
+//!   止める前と戻したあとに出して比べる。
+//! - `--trial-recover`: 組み立てをせず、残ったロックを見て途中で止まった回を戻すだけ (`writer::recover`)。
+//!
 //! いまは C1 (CS_取引・CS_顧客・CS_担当履歴・CS_プロパティ履歴)。シートには書かない。
 //! `--dump` は作った表を JSON に出す (実データが入るので、リポジトリの外に置く)。環境変数は `HUBSPOT_ACCESS_TOKEN`。
 
@@ -35,6 +48,15 @@ async fn main() {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
+    // 写しのシートだけに使う道具 (HubSpot の鍵は要らない)
+    if args.iter().any(|a| a == "--trial-recover") {
+        trial_recover().await;
+        return;
+    }
+    if args.iter().any(|a| a == "--trial-digests") {
+        trial_digests().await;
+        return;
+    }
     let Some(token) = std::env::var("HUBSPOT_ACCESS_TOKEN")
         .ok()
         .map(|s| s.trim().to_string())
@@ -55,6 +77,19 @@ async fn main() {
                 .with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).expect("日本時間"))
                 .date_naive()
         });
+    if args.iter().any(|a| a == "--nightly") {
+        let trial = args.iter().any(|a| a == "--trial-write");
+        let stop_at = match value("--trial-stop-at").map(|v| v.parse::<usize>()) {
+            None => None,
+            Some(Ok(n)) if n >= 1 && trial => Some(n),
+            Some(_) => {
+                eprintln!("--trial-stop-at は 1 以上の数で、--trial-write と一緒に使います");
+                std::process::exit(2)
+            }
+        };
+        run_nightly(&hubspot, value("--nightly-dump"), trial, stop_at).await;
+        return;
+    }
     let c2 = args.iter().any(|a| a == "--c2");
     let c3 = args.iter().any(|a| a == "--c3");
     let c4 = args.iter().any(|a| a == "--c4");
@@ -130,6 +165,392 @@ async fn main() {
 }
 
 const META: &str = "CS_メタ";
+
+/// 夜の更新と同じ流れで作る (読むだけ。シートには書かない)。読む先は書き先と同じ決め方
+/// (`CONSULTING_WRITE_SPREADSHEET_ID` → `CONSULTING_SPREADSHEET_ID` → `SPREADSHEET_ID`)
+async fn run_nightly(
+    hubspot: &rust_dashboard::hubspot::HubSpotClient,
+    dump: Option<String>,
+    trial: bool,
+    stop_at: Option<usize>,
+) {
+    use rust_dashboard::consulting_sync::{nightly, writer};
+    // 段の始まりを時刻つきで出す (メモリを外から測るときの目印)
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter("rust_dashboard::consulting_sync=info,consulting_sync::mark=debug")
+        .try_init();
+    let id = if trial {
+        match trial_sheet(|k| std::env::var(k).ok()) {
+            Ok(id) => id,
+            Err(e) => {
+                eprintln!("試し書きをしません: {e}");
+                std::process::exit(2)
+            }
+        }
+    } else {
+        let Some(id) = rust_dashboard::db::sheets_client::consulting_write_spreadsheet_id() else {
+            eprintln!("シートの設定がありません");
+            std::process::exit(2)
+        };
+        id
+    };
+    let Some(sa) = rust_dashboard::handlers::portal_test::google::GoogleSa::from_env() else {
+        eprintln!("GOOGLE_SA_KEY_B64 が読めません");
+        std::process::exit(2)
+    };
+    let Some(zoom) = rust_dashboard::crm::talk_review::zoom::ZoomClient::from_env() else {
+        eprintln!("Zoom の鍵が未設定");
+        std::process::exit(2)
+    };
+    let list = |k: &str| -> Vec<String> {
+        std::env::var(k)
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let cfg = nightly::Config {
+        live: trial,
+        spreadsheet_id: id.clone(),
+        internal_domains: list("CONSULTING_INTERNAL_DOMAINS")
+            .into_iter()
+            .map(|d| d.to_lowercase())
+            .collect(),
+        depts: list("CONSULTING_ZOOM_DEPTS"),
+        signals_stamp: std::env::var("CONSULTING_LINK_SIGNALS_STAMP").unwrap_or_default(),
+        choices_stamp: std::env::var("CONSULTING_DEAL_CHOICE_STAMP").unwrap_or_default(),
+    };
+    let api = writer::GoogleSheets::new(sa, id);
+    let started = std::time::Instant::now();
+    match nightly::build(&cfg, &api, hubspot, &zoom, chrono::Utc::now()).await {
+        Ok(b) => {
+            for w in &b.warnings {
+                println!("[nightly warn] {w}");
+            }
+            for x in &b.blockers {
+                println!("[nightly blocker] {x}");
+            }
+            for p in &b.plan {
+                println!(
+                    "[nightly table] {}: {} 行 × {} 列 baseline={}",
+                    p.name,
+                    p.table.rows.len(),
+                    p.table.cols.len(),
+                    p.baseline.is_some()
+                );
+            }
+            println!(
+                "[nightly result] status=ok blockers={} hubspot_requests={} zoom_requests={} took={}s",
+                b.blockers.len(),
+                b.hubspot_requests,
+                b.zoom_requests,
+                started.elapsed().as_secs()
+            );
+            if trial {
+                if !b.blockers.is_empty() {
+                    println!("[trial write] 書いてはいけない理由があるので書きません");
+                    std::process::exit(1)
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60 * 60);
+                let stop = StopAt {
+                    inner: &api,
+                    table: stop_at.unwrap_or(usize::MAX),
+                    armed: std::cell::Cell::new(false),
+                };
+                let (r, secs, peak) = nightly::measure_write(writer::commit(
+                    &stop,
+                    &b.plan,
+                    chrono::Utc::now(),
+                    Some(deadline),
+                ))
+                .await;
+                let peak = peak.map_or("測れません (Linux 以外)".to_string(), |p| {
+                    format!("{} MB", p >> 20)
+                });
+                match r {
+                    Ok(r) => {
+                        println!(
+                            "[trial write] status=ok tables={} peak_cells={} write_secs={secs} peak_mem={peak}",
+                            r.written.len(),
+                            r.peak_cells
+                        );
+                        // 書いた表を 1 枚ずつ読み直して照合する (行数と中身の要約値。中身は出さない)
+                        if !check_written(&api, &b.plan).await {
+                            std::process::exit(1)
+                        }
+                    }
+                    Err(e) => {
+                        println!("[trial write] status=failed write_secs={secs} peak_mem={peak} error={e}");
+                        std::process::exit(1)
+                    }
+                }
+            }
+            if let Some(path) = dump {
+                // 表を複製せずに 1 枚ずつ書く (書き出しでメモリを増やさない)
+                use std::io::Write;
+                let write = || -> std::io::Result<()> {
+                    let mut f = std::io::BufWriter::new(std::fs::File::create(&path)?);
+                    f.write_all(b"{\"tables\":{")?;
+                    let all = b
+                        .plan
+                        .iter()
+                        .map(|p| (&p.name, &p.table))
+                        .chain(b.held.iter().map(|(n, t)| (n, t)));
+                    for (i, (n, t)) in all.enumerate() {
+                        if i > 0 {
+                            f.write_all(b",")?;
+                        }
+                        serde_json::to_writer(&mut f, n)?;
+                        f.write_all(b":{\"cols\":")?;
+                        serde_json::to_writer(&mut f, &t.cols)?;
+                        f.write_all(b",\"rows\":")?;
+                        serde_json::to_writer(&mut f, &t.rows)?;
+                        f.write_all(b"}")?;
+                    }
+                    f.write_all(b"},\"blockers\":")?;
+                    serde_json::to_writer(&mut f, &b.blockers)?;
+                    f.write_all(b",\"warnings\":")?;
+                    serde_json::to_writer(&mut f, &b.warnings)?;
+                    f.write_all(b"}")?;
+                    f.flush()
+                };
+                write().unwrap_or_else(|e| eprintln!("{path} に書けません: {e}"));
+            }
+        }
+        Err(e) => {
+            println!("[nightly result] status=failed error={e}");
+            std::process::exit(1)
+        }
+    }
+}
+
+/// 書いた表を読み直して、組み立てた表と行数・中身が同じかを確かめる (1 枚ずつ読んで捨てる)
+async fn check_written(
+    api: &rust_dashboard::consulting_sync::writer::GoogleSheets,
+    plan: &[rust_dashboard::consulting_sync::writer::Planned],
+) -> bool {
+    use rust_dashboard::consulting_sync::writer::{cells, digest, to_table, SheetApi};
+    let mut all = true;
+    for p in plan {
+        let want = digest(&to_table(&cells(&p.table, &p.numeric)).0);
+        match api.read(&p.name).await {
+            Ok(v) => {
+                let (t, _) = to_table(&v);
+                let same = digest(&t) == want;
+                all &= same && t.rows.len() == p.table.rows.len();
+                println!(
+                    "[trial check] {}: rows={} want_rows={} same={same}",
+                    p.name,
+                    t.rows.len(),
+                    p.table.rows.len()
+                );
+            }
+            Err(e) => {
+                all = false;
+                println!("[trial check] {}: 読めません ({e})", p.name);
+            }
+        }
+    }
+    println!("[trial check] result={}", if all { "ok" } else { "ng" });
+    all
+}
+
+/// 写しのシートに読み書きするクライアント (写しの ID と鍵の確かめを通ったときだけ)
+fn trial_api() -> rust_dashboard::consulting_sync::writer::GoogleSheets {
+    let id = trial_sheet(|k| std::env::var(k).ok()).unwrap_or_else(|e| {
+        eprintln!("写しのシートに使いません: {e}");
+        std::process::exit(2)
+    });
+    let Some(sa) = rust_dashboard::handlers::portal_test::google::GoogleSa::from_env() else {
+        eprintln!("GOOGLE_SA_KEY_B64 が読めません");
+        std::process::exit(2)
+    };
+    rust_dashboard::consulting_sync::writer::GoogleSheets::new(sa, id)
+}
+
+/// 組み立てをせず、写しに残ったロックを見て、途中で止まった回を戻すだけ
+async fn trial_recover() {
+    use rust_dashboard::consulting_sync::writer;
+    let api = trial_api();
+    match writer::recover(&api, chrono::Utc::now()).await {
+        Ok(r) => println!("[trial recover] result={r:?}"),
+        Err(e) => {
+            println!("[trial recover] status=failed error={e}");
+            std::process::exit(1)
+        }
+    }
+}
+
+/// 写しのタブの一覧と、CS_ の表ごとの行数・中身の要約値を出す (中身は出さない)
+async fn trial_digests() {
+    use rust_dashboard::consulting_sync::writer::{digest, to_table, SheetApi};
+    let api = trial_api();
+    let mut tabs = api.sheets().await.unwrap_or_else(|e| {
+        eprintln!("タブの一覧を読めません: {e}");
+        std::process::exit(1)
+    });
+    tabs.sort_by(|a, b| a.title.cmp(&b.title));
+    for m in &tabs {
+        if !m.title.starts_with("CS_") {
+            println!("[trial tab] {} id={}", m.title, m.id);
+            continue;
+        }
+        match api.read(&m.title).await {
+            Ok(v) => {
+                let (t, _) = to_table(&v);
+                println!(
+                    "[trial tab] {} id={} rows={} digest={}",
+                    m.title,
+                    m.id,
+                    t.rows.len(),
+                    digest(&t)
+                );
+            }
+            Err(e) => println!("[trial tab] {} id={} 読めません ({e})", m.title, m.id),
+        }
+    }
+}
+
+/// 試し書きで、N 枚目の表を書き始めた直後にプロセスを終える (途中で落ちたことにする)。
+/// ロックの記録に N 枚目が載ったあとの最初の更新 (入れ替え) が通ったら終える
+struct StopAt<'a> {
+    inner: &'a rust_dashboard::consulting_sync::writer::GoogleSheets,
+    table: usize,
+    armed: std::cell::Cell<bool>,
+}
+
+impl rust_dashboard::consulting_sync::writer::SheetApi for StopAt<'_> {
+    async fn sheets(
+        &self,
+    ) -> Result<
+        Vec<rust_dashboard::consulting_sync::writer::SheetMeta>,
+        rust_dashboard::consulting_sync::writer::WriteError,
+    > {
+        self.inner.sheets().await
+    }
+    async fn read(
+        &self,
+        title: &str,
+    ) -> Result<Vec<Vec<serde_json::Value>>, rust_dashboard::consulting_sync::writer::WriteError>
+    {
+        self.inner.read(title).await
+    }
+    async fn put(
+        &self,
+        title: &str,
+        first_row: usize,
+        rows: &[Vec<serde_json::Value>],
+    ) -> Result<(), rust_dashboard::consulting_sync::writer::WriteError> {
+        let r = self.inner.put(title, first_row, rows).await;
+        if r.is_ok() && title == rust_dashboard::consulting_sync::writer::LOCK_TAB {
+            let steps = rows
+                .first()
+                .and_then(|r| r.first())
+                .and_then(|v| v.as_str())
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .and_then(|v| v["steps"].as_array().map(Vec::len))
+                .unwrap_or(0);
+            if steps >= self.table {
+                self.armed.set(true);
+            }
+        }
+        r
+    }
+    async fn batch(
+        &self,
+        requests: &[serde_json::Value],
+    ) -> Result<serde_json::Value, rust_dashboard::consulting_sync::writer::WriteError> {
+        let r = self.inner.batch(requests).await;
+        if r.is_ok() && self.armed.get() {
+            println!(
+                "[trial stop] {} 枚目の表を書き始めた所で止めます (ロックと控えが残ります)",
+                self.table
+            );
+            std::process::exit(3)
+        }
+        r
+    }
+}
+
+/// 試し書きで比べる本番のシート (どれも設定が要る)
+const TRIAL_COMPARE: [&str; 4] = [
+    "SPREADSHEET_ID",
+    "CONSULTING_SPREADSHEET_ID",
+    "CONSULTING_WRITE_SPREADSHEET_ID",
+    "SALES_KPI_SYNC_SPREADSHEET_ID",
+];
+
+/// 試し書きの写しのシート。画面・ほかの同期が読むシートと同じなら断る
+fn trial_sheet(get: impl Fn(&str) -> Option<String>) -> Result<String, String> {
+    let get = |k: &str| {
+        get(k)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let Some(id) = get("CONSULTING_SYNC_TRIAL_SPREADSHEET_ID") else {
+        return Err("CONSULTING_SYNC_TRIAL_SPREADSHEET_ID が未設定".into());
+    };
+    // 比べる相手 (本番のシート) が 1 つでも未設定なら、取り違えを見分けられないので止める
+    for k in TRIAL_COMPARE {
+        match get(k) {
+            None => return Err(format!("{k} が未設定で、本番のシートと比べられません")),
+            Some(v) if v == id => {
+                return Err(format!(
+                    "写しの ID が {k} と同じ (本番のシートには書きません)"
+                ))
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn 試し書きは本番のシートを断る() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert!(super::trial_sheet(env(&[("SPREADSHEET_ID", "a")])).is_err());
+        assert!(super::trial_sheet(env(&[("CONSULTING_SYNC_TRIAL_SPREADSHEET_ID", "t")])).is_err());
+        assert!(super::trial_sheet(env(&[
+            ("CONSULTING_SYNC_TRIAL_SPREADSHEET_ID", "a"),
+            ("SPREADSHEET_ID", "a")
+        ]))
+        .is_err());
+        assert!(super::trial_sheet(env(&[
+            ("CONSULTING_SYNC_TRIAL_SPREADSHEET_ID", "c"),
+            ("SPREADSHEET_ID", "a"),
+            ("CONSULTING_SPREADSHEET_ID", "c")
+        ]))
+        .is_err());
+        // 比べる相手が 1 つでも未設定なら止める
+        assert!(super::trial_sheet(env(&[
+            ("CONSULTING_SYNC_TRIAL_SPREADSHEET_ID", "t"),
+            ("SPREADSHEET_ID", "a")
+        ]))
+        .is_err());
+        assert_eq!(
+            super::trial_sheet(env(&[
+                ("CONSULTING_SYNC_TRIAL_SPREADSHEET_ID", "t"),
+                ("SPREADSHEET_ID", "a"),
+                ("CONSULTING_SPREADSHEET_ID", "c"),
+                ("CONSULTING_WRITE_SPREADSHEET_ID", "c"),
+                ("SALES_KPI_SYNC_SPREADSHEET_ID", "s")
+            ]))
+            .as_deref(),
+            Ok("t")
+        );
+    }
+}
 
 /// C2 を作って結果を出す (書かない)
 async fn run_c2(
@@ -256,9 +677,17 @@ async fn run_c3(
                     t.cols.len()
                 );
             }
+            for b in &o.write_blockers {
+                println!("[c3 blocker] {b}");
+            }
             println!(
-                "[c3 result] status=ok since={} hubspot_requests={} zoom_requests={} took={}s",
-                o.since, o.hubspot_requests, o.zoom_requests, o.took_secs
+                "[c3 result] status=ok since={} ready_to_write={} artifacts={} hubspot_requests={} zoom_requests={} took={}s",
+                o.since,
+                o.ready_to_write,
+                o.artifacts.len(),
+                o.hubspot_requests,
+                o.zoom_requests,
+                o.took_secs
             );
             if let Some(path) = dump {
                 let v = serde_json::json!({"outcome": o, "tables": o.tables, "changed_signals": o.changed_signals});
@@ -348,10 +777,15 @@ async fn run_c4(
                     t.cols.len()
                 );
             }
+            for b in &o.write_blockers {
+                println!("[c4 blocker] {b}");
+            }
             println!(
-                "[c4 result] status=ok since={} mtg_since={} linked={} waiting={} hubspot_requests={} zoom_requests={} took={}s",
+                "[c4 result] status=ok since={} mtg_since={} ready_to_write={} artifacts={} linked={} waiting={} hubspot_requests={} zoom_requests={} took={}s",
                 o.since,
                 o.mtg_since,
+                o.ready_to_write,
+                o.artifacts.len(),
                 o.linked.len(),
                 o.waiting.len(),
                 o.hubspot_requests,
@@ -368,6 +802,7 @@ async fn run_c4(
                     "handovers": o.handovers,
                     "recording_links": o.c3.recording_links,
                     "ledger": o.ledger,
+                    "artifacts": o.artifacts.to_map(),
                 });
                 std::fs::write(&path, serde_json::to_vec(&v).unwrap_or_default())
                     .unwrap_or_else(|e| eprintln!("{path} に書けません: {e}"));

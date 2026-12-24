@@ -174,7 +174,7 @@ it('担当者の応答に一覧が無くても画面は落ちず、読み込め�
 it('本番の準備中の応答（{"status":"preparing"}）では、顧客・求人の画面に準備中の 1 行を出し、取り直しは間隔を広げる', async () => {
   vi.useFakeTimers();
   try {
-    for (const url of ['?company=9&owner=314945657&owner_field=consultant', '?listing=501&owner=314945657&owner_field=consultant']) {
+    for (const url of ['?company=9&owner=314000001&owner_field=consultant', '?listing=501&owner=314000001&owner_field=consultant']) {
       window.history.replaceState(null, '', `/app/job-copy${url}`);
       const fetchMock = vi.fn(() => Promise.resolve(new Response(JSON.stringify({ status: 'preparing' }), { status: 200, headers: { 'content-type': 'application/json' } })));
       vi.stubGlobal('fetch', fetchMock);
