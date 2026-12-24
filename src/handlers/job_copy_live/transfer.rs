@@ -751,7 +751,9 @@ async fn file(
     }
     let values: Row = draft.fields.into_iter().map(|f| (f.key, f.value)).collect();
     if format == COPY {
-        return Ok(json_no_store(json!({ "values": values })));
+        return Ok(json_no_store(
+            json!({ "values": values, "entries": core::entries(&medium, &values) }),
+        ));
     }
     attachment(&id, &medium, core::export(&medium, &format, &values))
 }

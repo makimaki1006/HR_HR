@@ -37,14 +37,11 @@ pub fn spawn(audit: AuditDb, zoom: Arc<ZoomClient>, judge: Arc<MiniMaxJudge>) {
     tokio::spawn(async move {
         tokio::time::sleep(START_DELAY).await;
         for pass in 0..PASSES {
-            let rows = match store::blocking(&audit, |t| store::not_japanese_rows(t, SINCE)).await {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!(error = %e, "talk review: asr redo load failed");
-                    tokio::time::sleep(Duration::from_secs(600)).await;
-                    continue;
-                }
-            };
+            // 読み取りの失敗では回数 (PASSES) を使わず、読めるまで間を空けてやり直す (`bg_retry`)
+            let rows = crate::bg_retry::until_ok("talk_review.asr_redo_load", || {
+                store::blocking(&audit, |t| store::not_japanese_rows(t, SINCE))
+            })
+            .await;
             if rows.is_empty() {
                 tracing::info!("talk review: asr redo done");
                 return;

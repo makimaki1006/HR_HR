@@ -1,317 +1,244 @@
-use axum::extract::{Path, Query, State};
-use axum::response::Json;
-use serde::Deserialize;
-use serde_json::{json, Value};
-use std::sync::Arc;
+//! `/api/v1/*` (旧: ログイン無しで SalesNow の会社データを返す MCP/AI 連携用の口)。
+//!
+//! 2026-12-24 に止めた。SalesNow のデータはもう更新しておらず使わない (オーナー判断)。
+//! 4 つの口はどれも SalesNow の会社データを返していた (検索・会社の詳細・近くの会社・
+//! 会社に結び付けたハローワーク求人) ので、全部止めて、ログインの有無によらず
+//! **410 Gone** と「この口は終わりました」だけを返す。会社データは一切読まない・返さない。
+//!
+//! 呼ばれたことはログに残す (どの口か・ログインした人ならそのメール・この起動から何回目か)。
+//! 残っている呼び手を見つけるため。検索語や法人番号は残さない。
+//!
+//! 道筋を残すのは、古いブックマークや道具から呼ばれたときに 404 (道を間違えた) でなく
+//! 「終わった口」と分かるようにするため。
 
-use crate::handlers::company::fetch;
-use crate::handlers::helpers::{get_f64, get_i64, get_str};
+use axum::extract::MatchedPath;
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Json, Response};
+use axum::routing::get;
+use axum::Router;
+use serde_json::json;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tower_sessions::Session;
+
 use crate::AppState;
 
-#[derive(Deserialize)]
-pub struct SearchParams {
-    #[serde(default)]
-    pub q: String,
-    #[serde(default = "default_limit")]
-    pub limit: usize,
-}
-fn default_limit() -> usize {
-    20
+/// 止めた口 (ルートの型)。どれも SalesNow の会社データを返していた。
+pub const RETIRED_ROUTES: &[&str] = &[
+    "/api/v1/companies",
+    "/api/v1/companies/{corporate_number}",
+    "/api/v1/companies/{corporate_number}/nearby",
+    "/api/v1/companies/{corporate_number}/postings",
+];
+
+/// 返す文 (画面や道具にそのまま出してよい言葉)
+pub const RETIRED_MESSAGE: &str =
+    "この口は 2026-12-24 に終わりました。SalesNow の会社データはもう返しません。";
+
+/// この起動からの呼び出し回数 (だれが × どの口)。
+static CALLS: Mutex<Option<HashMap<(String, String), u64>>> = Mutex::new(None);
+
+fn count_call(caller: &str, route: &str) -> u64 {
+    let mut guard = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    let n = map
+        .entry((caller.to_string(), route.to_string()))
+        .or_insert(0);
+    *n += 1;
+    *n
 }
 
-#[derive(Deserialize)]
-pub struct MarketParams {
-    pub job_type: String,
-    pub prefecture: String,
-}
-
-/// GET /api/v1/companies?q=xxx&limit=20
-pub async fn search_companies(
-    State(state): State<Arc<AppState>>,
-    Query(params): Query<SearchParams>,
-) -> Json<Value> {
-    if params.q.trim().len() < 2 {
-        return Json(json!({"error": "2文字以上入力してください", "results": [], "count": 0}));
-    }
-    let sn_db = match &state.salesnow_db {
-        Some(t) => t.clone(),
-        None => return Json(json!({"error": "企業DB未接続", "results": [], "count": 0})),
-    };
-    let q = params.q.clone();
-    let results = tokio::task::spawn_blocking(move || fetch::search_companies(&sn_db, &q))
+/// 止めた口の応答。410 と決まった JSON だけを返し、DB には触れない。
+pub async fn retired(matched: Option<MatchedPath>, session: Session) -> Response {
+    let route = matched
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_else(|| "/api/v1".to_string());
+    let caller = match session
+        .get::<String>(crate::auth::SESSION_USER_KEY)
         .await
-        .unwrap_or_default();
+        .ok()
+        .flatten()
+    {
+        Some(email) if !email.trim().is_empty() => email.trim().to_lowercase(),
+        _ => "未ログイン".to_string(),
+    };
+    let n = count_call(&caller, &route);
+    tracing::info!(
+        caller = %caller,
+        route = %route,
+        count = n,
+        "api_v1: 止めた口が呼ばれた (410)"
+    );
+    let mut resp = (
+        StatusCode::GONE,
+        Json(json!({ "error_kind": "retired", "message": RETIRED_MESSAGE })),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
 
-    let items: Vec<Value> = results
-        .iter()
-        .take(params.limit)
-        .map(|r| {
-            json!({
-                "corporate_number": get_str(r, "corporate_number"),
-                "company_name": get_str(r, "company_name"),
-                "prefecture": get_str(r, "prefecture"),
-                "sn_industry": get_str(r, "sn_industry"),
-                "sn_industry2": get_str(r, "sn_industry2"),
-                "employee_count": get_i64(r, "employee_count"),
-                "employee_range": get_str(r, "employee_range"),
-                "sales_range": get_str(r, "sales_range"),
-                "credit_score": get_f64(r, "credit_score"),
-                "salesnow_score": get_f64(r, "salesnow_score"),
-                "listing_category": get_str(r, "listing_category"),
-            })
+/// `/api/v1/*` のルーター。止めた口だけを持つ。
+/// 道筋は [`RETIRED_ROUTES`] と同じ (棚卸しのテストが `.route("...")` を読むので書き並べる)。
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/api/v1/companies", get(retired))
+        .route("/api/v1/companies/{corporate_number}", get(retired))
+        .route("/api/v1/companies/{corporate_number}/nearby", get(retired))
+        .route(
+            "/api/v1/companies/{corporate_number}/postings",
+            get(retired),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use axum::routing::post;
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    fn state() -> Arc<AppState> {
+        Arc::new(AppState {
+            config: crate::config::AppConfig::from_env(),
+            hw_db: None,
+            indeed_db: None,
+            turso_db: None,
+            salesnow_db: None,
+            scout_db: None,
+            cache: crate::db::cache::AppCache::new(60, 10),
+            rate_limiter: crate::auth::session::RateLimiter::new(50, 60),
+            company_geo_cache: None,
+            audit: None,
+            google_oidc: None,
+            crm_hubspot: None,
+            hubspot: None,
         })
-        .collect();
-    let count = items.len();
-    Json(json!({"results": items, "count": count}))
-}
-
-/// GET /api/v1/companies/{corporate_number}
-pub async fn company_profile(
-    State(state): State<Arc<AppState>>,
-    Path(corporate_number): Path<String>,
-) -> Json<Value> {
-    let sn_db = match &state.salesnow_db {
-        Some(t) => t.clone(),
-        None => return Json(json!({"error": "企業DB未接続"})),
-    };
-    let db = match &state.hw_db {
-        Some(db) => db.clone(),
-        None => return Json(json!({"error": "求人DB未接続"})),
-    };
-    let ext_db = state.turso_db.clone();
-    let corp = corporate_number.clone();
-    let ctx = tokio::task::spawn_blocking(move || {
-        fetch::build_company_context(&sn_db, ext_db.as_ref(), &db, &corp)
-    })
-    .await
-    .unwrap_or(None);
-
-    match ctx {
-        Some(ctx) => Json(context_to_json(&ctx)),
-        None => Json(json!({"error": "企業が見つかりません"})),
     }
-}
 
-/// GET /api/v1/companies/{corporate_number}/nearby
-pub async fn nearby_companies(
-    State(state): State<Arc<AppState>>,
-    Path(corporate_number): Path<String>,
-) -> Json<Value> {
-    let sn_db = match &state.salesnow_db {
-        Some(t) => t.clone(),
-        None => return Json(json!({"error": "企業DB未接続"})),
-    };
-    let db = match &state.hw_db {
-        Some(db) => db.clone(),
-        None => return Json(json!({"error": "求人DB未接続"})),
-    };
-    let corp = corporate_number.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let detail = fetch::fetch_company_detail(&sn_db, &corp)?;
-        let postal = get_str(&detail, "postal_code");
-        let pref = get_str(&detail, "prefecture");
-        if postal.is_empty() {
-            return None;
-        }
-        let nearby = fetch::fetch_nearby_companies(&sn_db, &db, &postal, &corp, &pref);
-        Some((postal, nearby))
-    })
-    .await
-    .unwrap_or(None);
-
-    match result {
-        Some((postal, nearby)) => {
-            // 郵便番号は ASCII 数字想定だが、入力経路次第で非 ASCII が混入する可能性があるため
-            // char 単位で先頭 3 文字を切り出し (byte slice の UTF-8 panic を回避)。
-            let prefix_owned: String = postal.chars().take(3).collect();
-            let prefix: &str = if prefix_owned.chars().count() == 3 {
-                &prefix_owned
-            } else {
-                &postal
-            };
-            let items: Vec<Value> = nearby
-                .iter()
-                .map(|nc| {
-                    json!({
-                        "corporate_number": nc.corporate_number,
-                        "company_name": nc.company_name,
-                        "prefecture": nc.prefecture,
-                        "sn_industry": nc.sn_industry,
-                        "employee_count": nc.employee_count,
-                        "credit_score": nc.credit_score,
-                        "postal_code": nc.postal_code,
-                        "hw_posting_count": nc.hw_posting_count,
-                    })
-                })
-                .collect();
-            let count = items.len();
-            Json(json!({"postal_prefix": prefix, "companies": items, "count": count}))
-        }
-        None => Json(json!({"error": "企業が見つかりません", "companies": []})),
-    }
-}
-
-/// GET /api/v1/companies/{corporate_number}/postings
-pub async fn company_postings(
-    State(state): State<Arc<AppState>>,
-    Path(corporate_number): Path<String>,
-) -> Json<Value> {
-    let sn_db = match &state.salesnow_db {
-        Some(t) => t.clone(),
-        None => return Json(json!({"error": "企業DB未接続"})),
-    };
-    let db = match &state.hw_db {
-        Some(db) => db.clone(),
-        None => return Json(json!({"error": "求人DB未接続"})),
-    };
-    let corp = corporate_number.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let detail = fetch::fetch_company_detail(&sn_db, &corp)?;
-        let name = get_str(&detail, "company_name");
-        let pref = get_str(&detail, "prefecture");
-        let total_count = fetch::count_hw_postings(&db, &name, &pref);
-        let postings = fetch::fetch_hw_postings_for_company(&db, &name, &pref);
-        Some((name, total_count, postings))
-    })
-    .await
-    .unwrap_or(None);
-
-    match result {
-        Some((name, total_count, postings)) => {
-            let items: Vec<Value> = postings
-                .iter()
-                .map(|r| {
-                    json!({
-                        "facility_name": get_str(r, "facility_name"),
-                        "job_type": get_str(r, "job_type"),
-                        "employment_type": get_str(r, "employment_type"),
-                        "salary_type": get_str(r, "salary_type"),
-                        "salary_min": get_i64(r, "salary_min"),
-                        "salary_max": get_i64(r, "salary_max"),
-                        "headline": get_str(r, "headline"),
-                        "municipality": get_str(r, "municipality"),
-                    })
-                })
-                .collect();
-            Json(
-                json!({"company_name": name, "postings": items, "count": total_count, "shown": items.len()}),
+    async fn inject(session: Session) -> StatusCode {
+        session
+            .insert(crate::auth::SESSION_USER_KEY, "taro@example.co.jp")
+            .await
+            .unwrap();
+        session
+            .insert(
+                crate::auth::SESSION_LOGIN_METHOD_KEY,
+                crate::auth::LOGIN_METHOD_GOOGLE_OIDC,
             )
-        }
-        None => Json(json!({"error": "企業が見つかりません", "postings": []})),
+            .await
+            .unwrap();
+        StatusCode::NO_CONTENT
     }
-}
 
-/// CompanyContext -> JSON変換
-fn context_to_json(ctx: &fetch::CompanyContext) -> Value {
-    let hw_postings: Vec<Value> = ctx
-        .hw_matched_postings
-        .iter()
-        .map(|r| {
-            json!({
-                "facility_name": get_str(r, "facility_name"),
-                "job_type": get_str(r, "job_type"),
-                "employment_type": get_str(r, "employment_type"),
-                "salary_min": get_i64(r, "salary_min"),
-                "salary_max": get_i64(r, "salary_max"),
-                "headline": get_str(r, "headline"),
-                "municipality": get_str(r, "municipality"),
-            })
+    fn app() -> Router {
+        Router::new()
+            .route("/__test/session", post(inject))
+            .merge(router())
+            .with_state(state())
+            .layer(
+                tower_sessions::SessionManagerLayer::new(tower_sessions::MemoryStore::default())
+                    .with_secure(false),
+            )
+    }
+
+    const URIS: &[&str] = &[
+        "/api/v1/companies?q=%E3%83%86%E3%82%B9%E3%83%88&limit=5",
+        "/api/v1/companies/1234567890123",
+        "/api/v1/companies/1234567890123/nearby",
+        "/api/v1/companies/1234567890123/postings",
+    ];
+
+    async fn get(app: &Router, uri: &str, headers: &[(&str, &str)]) -> (StatusCode, Value, String) {
+        let mut b = Request::builder().method("GET").uri(uri);
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        let res = app
+            .clone()
+            .oneshot(b.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let s = res.status();
+        let cc = res
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_default();
+        let bytes = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        (s, serde_json::from_slice(&bytes).unwrap(), cc)
+    }
+
+    /// 返すのは決まった 2 つの項目だけ (会社データの項目が混ざらない)
+    fn only_retired(body: &Value) -> bool {
+        body.as_object().is_some_and(|o| {
+            o.len() == 2 && o["error_kind"] == "retired" && o["message"] == RETIRED_MESSAGE
         })
-        .collect();
+    }
 
-    let nearby: Vec<Value> = ctx
-        .nearby_companies
-        .iter()
-        .map(|nc| {
-            json!({
-                "corporate_number": nc.corporate_number,
-                "company_name": nc.company_name,
-                "sn_industry": nc.sn_industry,
-                "employee_count": nc.employee_count,
-                "hw_posting_count": nc.hw_posting_count,
-            })
-        })
-        .collect();
+    #[tokio::test]
+    async fn 未ログインでも4つの口は410で会社データを返さない() {
+        let app = app();
+        for uri in URIS {
+            let (s, body, cc) = get(&app, uri, &[("accept", "application/json")]).await;
+            assert_eq!(s, StatusCode::GONE, "{uri}");
+            assert!(only_retired(&body), "{uri}: {body}");
+            assert_eq!(cc, "no-store");
+        }
+    }
 
-    let pitches: Vec<Value> = ctx
-        .sales_pitches
-        .iter()
-        .map(|(h, b)| json!({"headline": h, "body": b}))
-        .collect();
+    #[tokio::test]
+    async fn ログインしていても410で会社データを返さない() {
+        let app = app();
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/__test/session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = res.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        for uri in URIS {
+            let (s, body, _) = get(&app, uri, &[("cookie", &cookie)]).await;
+            assert_eq!(s, StatusCode::GONE, "{uri}");
+            assert!(only_retired(&body), "{uri}: {body}");
+        }
+    }
 
-    json!({
-        "company": {
-            "corporate_number": ctx.corporate_number,
-            "company_name": ctx.company_name,
-            "employee_count": ctx.employee_count,
-            "employee_range": ctx.employee_range,
-            "employee_delta_1y": ctx.employee_delta_1y,
-            "sales_range": ctx.sales_range,
-            "sn_industry": ctx.sn_industry,
-            "sn_industry2": ctx.sn_industry2,
-            "prefecture": ctx.prefecture,
-            "address": ctx.address,
-            "postal_code": ctx.postal_code,
-            "credit_score": ctx.credit_score,
-            "employee_delta_1m": ctx.employee_delta_1m,
-            "employee_delta_3m": ctx.employee_delta_3m,
-            "employee_delta_6m": ctx.employee_delta_6m,
-            "employee_delta_2y": ctx.employee_delta_2y,
-            "capital_stock": ctx.capital_stock,
-            "capital_stock_range": ctx.capital_stock_range,
-            "salesnow_score": ctx.salesnow_score,
-            "business_tags": ctx.business_tags,
-            "established_date": ctx.established_date,
-            "listing_category": ctx.listing_category,
-            "sales_amount": ctx.sales_amount,
-            "tob_toc": ctx.tob_toc,
-            "company_url": ctx.company_url,
-            "group_employee_count": ctx.group_employee_count,
-        },
-        "industry_mapping": {
-            "hw_job_types": ctx.hw_job_types.iter().map(|(jt, conf)| json!({"job_type": jt, "confidence": conf})).collect::<Vec<_>>(),
-            "primary_hw_job_type": ctx.primary_hw_job_type,
-        },
-        "market": {
-            "posting_count": ctx.market_posting_count,
-            "facility_count": ctx.market_facility_count,
-            "avg_salary_min": ctx.market_avg_salary_min,
-            "avg_salary_max": ctx.market_avg_salary_max,
-            "fulltime_rate": ctx.market_fulltime_rate,
-            "vacancy_rate": ctx.market_vacancy_rate,
-            "salary_distribution": ctx.salary_distribution.iter().map(|(b,c)| json!({"band": b, "count": c})).collect::<Vec<_>>(),
-            "recruitment_reasons": ctx.recruitment_reasons.iter().map(|(r,c)| json!({"reason": r, "count": c})).collect::<Vec<_>>(),
-            "benefit_rates": ctx.benefit_rates.iter().map(|(b,r)| json!({"benefit": b, "rate": r})).collect::<Vec<_>>(),
-            "national_avg_salary": ctx.national_avg_salary,
-        },
-        "region": {
-            "population": ctx.population,
-            "daytime_ratio": ctx.daytime_ratio,
-            "aging_rate": ctx.aging_rate,
-        },
-        "cross_analysis": {
-            "region_industry": {
-                "total_employees": ctx.region_industry_total_employees,
-                "net_change": ctx.region_industry_net_change,
-                "avg_delta": ctx.region_industry_avg_delta,
-                "company_count": ctx.region_industry_company_count,
-            },
-            "company_vs_region_gap": ctx.company_vs_region_gap,
-            "company_salary": {
-                "avg_salary_min": ctx.company_avg_salary_min,
-                "salary_count": ctx.company_salary_count,
-                "salary_percentile": ctx.salary_percentile,
-            },
-            "growth_signal": ctx.growth_signal,
-            "growth_postings_count": ctx.growth_postings_count,
-            "replacement_postings_count": ctx.replacement_postings_count,
-            "hiring_risk": {
-                "score": ctx.hiring_risk_score,
-                "grade": ctx.hiring_risk_grade,
-            },
-            "sales_pitches": pitches,
-        },
-        "hw_postings": hw_postings,
-        "nearby_companies": nearby,
-    })
+    #[tokio::test]
+    async fn 鍵らしいヘッダーを付けても410() {
+        let app = app();
+        for uri in URIS {
+            let (s, body, _) = get(
+                &app,
+                uri,
+                &[("authorization", "Bearer x"), ("x-api-key", "x")],
+            )
+            .await;
+            assert_eq!(s, StatusCode::GONE, "{uri}");
+            assert!(only_retired(&body), "{uri}: {body}");
+        }
+    }
+
+    #[test]
+    fn 呼び出しの回数はだれがとどの口で数える() {
+        let a = count_call("test-counter@example.co.jp", RETIRED_ROUTES[0]);
+        let b = count_call("test-counter@example.co.jp", RETIRED_ROUTES[0]);
+        let c = count_call("test-counter@example.co.jp", RETIRED_ROUTES[1]);
+        assert_eq!(b, a + 1);
+        assert_eq!(c, 1);
+    }
 }

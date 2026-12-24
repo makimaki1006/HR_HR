@@ -604,5 +604,8 @@ pub async fn respond(refresh: bool) -> Result<Response, CqError> {
     let today = Utc::now()
         .with_timezone(&FixedOffset::east_opt(9 * 3600).expect("JST"))
         .date_naive();
-    Ok(Json(super::routes::build_payload(&sheets, today)).into_response())
+    Ok(Json(super::routes::with_sheet_links(
+        super::routes::build_payload(&sheets, today),
+    ))
+    .into_response())
 }

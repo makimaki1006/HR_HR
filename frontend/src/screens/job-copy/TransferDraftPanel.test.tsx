@@ -199,3 +199,33 @@ it('根拠のはっきりした候補は一覧で1回で確認し、弱い候補
   expect(table.getByText('直しました（保存前）')).toBeTruthy();
   expect(table.getByRole<HTMLButtonElement>('button', { name: '2件をまとめて確認した' }).disabled).toBe(true);
 });
+
+it('画面に1件ずつ入れる媒体は、確認のあとに入力用の一覧を開き、項目ごとに写せる', async () => {
+  const confirmation = { by: 'a@example.test', at: '2026-12-22T04:00:00Z', content_hash: 'h' };
+  const item = draft({ files: [['copy', '入力用の一覧を開く'], ['xlsx', 'Excelを出す']], confirmation, fields: [field({ key: 'VAL02', label: '職種（表示用）', value: '仕分け', original: '仕分け' })] });
+  let changed = true;
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  vi.stubGlobal('fetch', vi.fn().mockImplementation((url: string) => {
+    if (!url.endsWith('/files/copy')) return Promise.resolve(json({ media: [['aidem', 'アイデム']], drafts: [item] }));
+    return Promise.resolve(changed ? json({ code: 'transfer_source_changed', changes: [{ label: '基本給与 最小', before: '250000', after: '240000' }] }, 409)
+      : json({ values: {}, entries: [{ group: '仕事', label: '給与の種類', text: '月給' }, { group: '仕事', label: '仕事内容', text: '荷物の仕分け。\n運搬。' }] }));
+  }));
+  render(<TransferDraftPanel listingId="1001" />);
+  const open = await screen.findByRole('button', { name: '入力用の一覧を開く' });
+  // 元の求人が変わっていたら、一覧を出さずに違いを出す。
+  fireEvent.click(open);
+  expect(await screen.findByText('240000')).toBeTruthy();
+  expect(screen.queryByRole('region', { name: '入力用の一覧' })).toBeNull();
+  changed = false;
+  fireEvent.click(open);
+  const list = within(await screen.findByRole('region', { name: '入力用の一覧' }));
+  expect(list.getByText('月給')).toBeTruthy();
+  fireEvent.click(list.getByRole('button', { name: '仕事内容をコピー' }));
+  await waitFor(() => { expect(writeText).toHaveBeenCalledWith('荷物の仕分け。\n運搬。'); });
+  fireEvent.click(list.getByLabelText('仕事内容を入れた'));
+  expect(list.getByRole('status').textContent).toContain('2項目のうち1項目');
+  // 案を直し始めたら、古い一覧は出さない。
+  fireEvent.change(screen.getByLabelText('職種（表示用）'), { target: { value: '倉庫の仕分け' } });
+  expect(screen.queryByRole('region', { name: '入力用の一覧' })).toBeNull();
+});
