@@ -63,6 +63,63 @@ pub struct SalesKpiData {
     pub snapshots: Vec<Snapshot>,
     pub meta: BTreeMap<String, String>,
     pub from_cache: bool,
+    /// 「直す場所」(名簿・集計除外・リスト区分) のスプレッドシートの URL。
+    /// シートの ID を公開リポジトリに書かないため、環境変数から `/api/sales-kpi/data` が足す
+    /// (`build_payload` は足さない)。足さないときはキーごと出さない (旧 JSON と同じ形)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sheet_links: Option<SheetLinks>,
+}
+
+/// 「直す場所」のスプレッドシートの URL。環境変数が無い・形が違うものは null (画面は「設定がありません」と出す)。
+#[derive(Debug, Clone, Default, Serialize, TS)]
+#[ts(rename = "SalesKpiSheetLinks")]
+pub struct SheetLinks {
+    /// 名簿 (`SALES_KPI_ROSTER_SPREADSHEET_ID`)
+    pub roster: Option<String>,
+    /// `KPI営業_集計除外` のあるシート (`SALES_KPI_SYNC_SPREADSHEET_ID`、無ければ `SPREADSHEET_ID`)
+    pub exclude: Option<String>,
+    /// `KPI営業_リスト区分` のあるシート (同上)
+    pub list_groups: Option<String>,
+}
+
+impl SheetLinks {
+    /// どれか 1 つでもあるか。
+    pub fn any(&self) -> bool {
+        self.roster.is_some() || self.exclude.is_some() || self.list_groups.is_some()
+    }
+
+    /// 環境変数から作る。
+    pub fn from_env() -> Self {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// `look` で環境変数を引く (試験用に分けてある)。
+    pub fn from_lookup(look: impl Fn(&str) -> Option<String>) -> Self {
+        let id = |k: &str| {
+            look(k)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let ops = id("SALES_KPI_SYNC_SPREADSHEET_ID")
+            .or_else(|| id("SPREADSHEET_ID"))
+            .and_then(|v| sheet_url(&v));
+        SheetLinks {
+            roster: id("SALES_KPI_ROSTER_SPREADSHEET_ID").and_then(|v| sheet_url(&v)),
+            exclude: ops.clone(),
+            list_groups: ops,
+        }
+    }
+}
+
+/// シートの ID から開く URL を作る。ID に使わない文字があれば None (画面の href にそのまま入るため)。
+fn sheet_url(id: &str) -> Option<String> {
+    let ok = !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    ok.then(|| format!("https://docs.google.com/spreadsheets/d/{id}/edit"))
 }
 
 /// カード内訳の行。pool = ③ 当月の母集団、apo = ① アポシート全行、cyomi = ⑨ Cヨミシート全行。

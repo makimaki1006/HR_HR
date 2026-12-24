@@ -1209,6 +1209,11 @@ fn media_references_refuse_common_phone_shapes() {
         "tel0900000",
         "tel-300000000",
         "TEL_12345",
+        "tel0123456789",
+        "phone0123456789",
+        "denwa0123456789",
+        "AB090-0000-0000",
+        "AB-0123456789",
         "JOB-090-0000-0000",
         "https://example.test/jobs?tel=300000000",
         "https://example.test/090-0000-0000",
@@ -1223,6 +1228,14 @@ fn media_references_refuse_common_phone_shapes() {
         "1234567890",
         "2026-1224-0001",
         "hotel12",
+        // アイデムの形（英字 2 文字 + 数字 10 桁）。数字だけを見ると電話番号と同じ並びになる。
+        "AB0123456789",
+        "ab9000000000",
+        "XY8100000000",
+        // AirWork・リクロジの形（数字だけ）と、英字と数字の混じった番号。
+        "12345678",
+        "a1b2c3",
+        "https://example.test/x/article-a1b2c",
         "https://example.test/jobs/1234567890",
         "https://example.test/hotel/12",
     ] {

@@ -131,29 +131,57 @@ pub(super) async fn notice(
     Ok(unseen.then(|| already(posts)))
 }
 
+/// 電話番号の前に付く言葉。
+const PHONE_WORDS: [&str; 7] = [
+    "tel",
+    "telephone",
+    "phone",
+    "denwa",
+    "keitai",
+    "mobile",
+    "fax",
+];
 /// 電話番号のよくある形が入っているか。媒体の番号と見分けられない形（区切りも頭の 0 も無い固定電話など）は通る。
 fn looks_like_phone(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
-    // `tel` のすぐ後に数字が続く形。`hotel12` のような言葉の終わりは除く。
-    let tel = lower.match_indices("tel").any(|(i, _)| {
-        let head = !lower[..i].ends_with(|c: char| c.is_ascii_alphabetic());
-        let rest = lower[i + 3..].trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
-        head && rest.starts_with(|c: char| c.is_ascii_digit())
+    // `tel` などのすぐ後に数字が続く形。`hotel12` のような言葉の終わりは除く。
+    let named = PHONE_WORDS.iter().any(|word| {
+        lower.match_indices(word).any(|(i, _)| {
+            let head = !lower[..i].ends_with(|c: char| c.is_ascii_alphabetic());
+            let rest =
+                lower[i + word.len()..].trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+            head && rest.starts_with(|c: char| c.is_ascii_digit())
+        })
     });
     let is_separator = |c: char| matches!(c, '-' | '_' | '.');
-    tel || lower
-        .split(|c: char| !c.is_ascii_digit() && !is_separator(c))
-        .any(|run| {
-            let groups: Vec<&str> = run.split(is_separator).filter(|g| !g.is_empty()).collect();
-            let digits = groups.concat();
-            let n = digits.len();
-            (digits.starts_with('0') && (10..=11).contains(&n))
-                || (digits.starts_with("81") && (11..=12).contains(&n))
-                // 頭の 0 が無い携帯など（90-1234-5678）。
-                || (n == 10 && ["50", "60", "70", "80", "90"].iter().any(|p| digits.starts_with(p)))
-                // 頭の 0 が無い固定電話（3-1234-5678）。区切りがあるときだけ分かる。
-                || ((9..=10).contains(&n) && groups.len() == 3 && groups[2].len() == 4)
-        })
+    // URL の英字は、`%2B` のように番号の一部でないことがあるので見分けに使わない。
+    let is_url = lower.starts_with("https://");
+    let mut at = 0;
+    named
+        || lower
+            .split(|c: char| !c.is_ascii_digit() && !is_separator(c))
+            .any(|run| {
+                let before = &lower[..at];
+                at += run.len() + 1;
+                let groups: Vec<&str> = run.split(is_separator).filter(|g| !g.is_empty()).collect();
+                let digits = groups.concat();
+                let n = digits.len();
+                // 英字のすぐ後ろに区切りなしで続く数字は、媒体の番号とみなす（アイデムは英字 2 文字 + 数字 10 桁）。
+                if !is_url
+                    && run == digits
+                    && before.ends_with(|c: char| c.is_ascii_alphabetic())
+                    && !PHONE_WORDS.iter().any(|word| before.ends_with(word))
+                {
+                    return false;
+                }
+                (digits.starts_with('0') && (10..=11).contains(&n))
+                    || (digits.starts_with("81") && (11..=12).contains(&n))
+                    // 頭の 0 が無い携帯など（90-1234-5678）。
+                    || (n == 10
+                        && ["50", "60", "70", "80", "90"].iter().any(|p| digits.starts_with(p)))
+                    // 頭の 0 が無い固定電話（3-1234-5678）。区切りがあるときだけ分かる。
+                    || ((9..=10).contains(&n) && groups.len() == 3 && groups[2].len() == 4)
+            })
 }
 /// 媒体の側の番号か、https の URL。電話番号とメールアドレスは、よくある形だけを断る（名前は見分けられない）。
 pub(super) fn valid_ref(value: &str) -> bool {
