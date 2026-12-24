@@ -1348,8 +1348,8 @@ mod tests {
     #[test]
     fn caller_is_the_zoom_user_of_the_closest_outbound_log() {
         let users: HashMap<String, String> = [
-            ("U1".to_string(), "kubo@x".to_string()),
-            ("U2".to_string(), "aikawa@x".to_string()),
+            ("U1".to_string(), "kono@x".to_string()),
+            ("U2".to_string(), "otsuno@x".to_string()),
         ]
         .into();
         let pages = vec![
@@ -1370,8 +1370,8 @@ mod tests {
         // 着信と、メールが分からない人は除く
         assert_eq!(e.len(), 2);
         let at = ms("2026-10-15T01:00:00Z");
-        // 5 秒差の久保さんが、150 秒差の相川さんより近い
-        assert_eq!(pick_caller(&e, "312345678", at), Some("kubo@x"));
+        // 5 秒差の甲野さんが、150 秒差の乙野さんより近い
+        assert_eq!(pick_caller(&e, "312345678", at), Some("kono@x"));
         // 3 分を超えたら別の電話
         assert_eq!(
             pick_caller(&e[1..], "312345678", ms("2026-10-15T00:59:29Z")),
@@ -1379,7 +1379,7 @@ mod tests {
         );
         assert_eq!(
             pick_caller(&e[1..], "312345678", ms("2026-10-15T00:59:30Z")),
-            Some("aikawa@x")
+            Some("otsuno@x")
         );
         assert_eq!(pick_caller(&e, "311111111", at), None);
     }

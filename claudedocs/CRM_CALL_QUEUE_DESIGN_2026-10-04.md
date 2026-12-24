@@ -52,7 +52,7 @@ BPO 担当者が実際に見ている「架電リスト」は HubSpot の保存�
 | Q4 | 停止・除外の条件は? | `bpo_3`(禁止理由)あり、`bpo_4`(ブロック理由)あり、`bpo_10`、停止系ステージ(架電禁止 …878 等)を、キューから外す / 灰色表示で残す、のどちらか。電話番号なしは外す / 残す |
 | Q5 | 1 Deal に複数 Contact がいるとき、誰に架けるか? | 案: Deal に紐づく Contact のうち関連ラベル「主」があればそれ、なければ最初の 1 件 + 件数表示。電話番号の優先順位は `bpo_29` → Contact `phone` / `mobilephone` → Company `phone` でよいか |
 | Q6 | 「今日」の境界は JST 0 時でよいか | Search は UTC 0 時の ms を要求するので換算が必要。案: JST 今日の終わりまでを「来た」とする |
-| Q7 | admin(藤巻さん)がキューを見るときの範囲 | owner を指定して見る / 全員分を見る / 見ない |
+| Q7 | admin(ユーザー)がキューを見るときの範囲 | owner を指定して見る / 全員分を見る / 見ない |
 
 これらは RBAC 提案書(`C:\dev\hr_crm_oidc\claudedocs\HEADLESS_CRM_ROLES_PROPOSAL_2026-09-30.md`)の「BPO はキューに出たレコードだけ読む」(D-15)と同じ論点。BPO 本人 → HubSpot owner の対応(メール → owner id。Owners API の GET で解決できる見込みだが**未検証**)も要決定。
 
