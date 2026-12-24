@@ -1207,6 +1207,15 @@ fn clients() -> Result<(HubSpotClient, std::sync::Arc<ZoomClient>), String> {
 const CODE_FILES: &[(&str, &[u8])] = &[
     ("ai/lang.rs", include_bytes!("ai/lang.rs")),
     ("ai/mod.rs", include_bytes!("ai/mod.rs")),
+    ("call_summary.rs", include_bytes!("call_summary.rs")),
+    (
+        "call_summary_prompt.txt",
+        include_bytes!("call_summary_prompt.txt"),
+    ),
+    (
+        "call_summary_schema.txt",
+        include_bytes!("call_summary_schema.txt"),
+    ),
     ("calls.rs", include_bytes!("calls.rs")),
     ("deals.rs", include_bytes!("deals.rs")),
     ("extras.rs", include_bytes!("extras.rs")),

@@ -115,6 +115,10 @@ async fn main() {
         );
         return;
     }
+    if let Some(dump) = value("--call-summary-targets") {
+        call_summary_targets(&dump, value("--have").as_deref());
+        return;
+    }
     if let Some(saved) = value("--minutes-replay") {
         let need = |k: &str| {
             value(k).unwrap_or_else(|| {
@@ -1540,4 +1544,59 @@ fn minutes_replay(saved: &str, ledger: &str, root_from: &str, root_to: &str, out
 fn sha256_hex(b: &[u8]) -> String {
     use sha2::Digest;
     format!("{:x}", sha2::Sha256::digest(b))
+}
+
+/// 夜の更新の出力から、通話の要約に選ぶ電話を新しい順に出す (呼ばない・書かない)。
+/// `have` はシートの `CS_通話要約` にある電話 (1 行 1 つ)。1 行目に数、続けて 電話 ID・取引 (カンマ区切り)
+fn call_summary_targets(dump: &str, have: Option<&str>) {
+    use rust_dashboard::consulting_sync::{call_summary as cs, calls, state, Table};
+    let d = load_dump(dump).unwrap_or_else(|e| {
+        eprintln!("{dump} が読めません: {e}");
+        std::process::exit(2)
+    });
+    let table = |n: &str| {
+        d.get(n).unwrap_or_else(|| {
+            eprintln!("{n} がありません");
+            std::process::exit(2)
+        })
+    };
+    let st = state::decode_to_files(table(calls::STATE_TABLE)).unwrap_or_else(|e| {
+        eprintln!("CS_日次状態 を読み解けません: {e}");
+        std::process::exit(1)
+    });
+    let ledger = st.arts.get(cs::LEDGER).unwrap_or_default();
+    let done = cs::load_done(&ledger);
+    let active: std::collections::HashSet<String> = calls::pdeals(table("CS_取引"))
+        .into_iter()
+        .filter(|p| p.active && !p.is_option())
+        .map(|p| p.id)
+        .collect();
+    let detail = table(calls::TABLE);
+    let empty = Table::default();
+    let dc = cs::deal_calls(detail, &empty, detail);
+    let rows = cs::targets(&dc, &active);
+    let todo: Vec<cs::Call> = rows
+        .iter()
+        .filter(|c| cs::needs_work(c, done.get(&c.call_id)))
+        .cloned()
+        .collect();
+    let have: std::collections::HashSet<String> = have
+        .map(|p| std::fs::read_to_string(p).unwrap_or_default())
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let n_todo = todo.len();
+    let sel = cs::select(todo, &have, usize::MAX);
+    eprintln!(
+        "[call summary targets] 対象 {} / 未済 {} / シートにある電話 {} / 選ぶ {}",
+        rows.len(),
+        n_todo,
+        have.len(),
+        sel.len()
+    );
+    for c in &sel {
+        println!("{}\t{}\t{}", c.call_id, c.deal_ids.join(","), c.ts);
+    }
 }

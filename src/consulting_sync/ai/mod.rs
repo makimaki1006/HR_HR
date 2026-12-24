@@ -232,6 +232,20 @@ impl MiniMax {
         timeout: Duration,
         extra: Option<&(dyn Fn(&Map<String, Value>) -> Option<(String, String)> + Sync)>,
     ) -> Option<Map<String, Value>> {
+        self.call_checked_full(prompt, instruction, keys, timeout, extra, 0.0)
+            .await
+    }
+
+    /// `call_checked_with` の温度を決めるもの (通話の要約は Python の `default_llm` と同じ 0.01)
+    pub async fn call_checked_full(
+        &self,
+        prompt: &str,
+        instruction: &str,
+        keys: &[&str],
+        timeout: Duration,
+        extra: Option<&(dyn Fn(&Map<String, Value>) -> Option<(String, String)> + Sync)>,
+        temperature: f64,
+    ) -> Option<Map<String, Value>> {
         let body_prompt = format!("{prompt}{instruction}");
         let mut content = body_prompt.clone();
         for i in 0..MAX_RETRIES {
@@ -245,7 +259,7 @@ impl MiniMax {
             }
             self.calls.fetch_add(1, Ordering::Relaxed);
             let payload = json!({
-                "model": self.model, "max_tokens": MAX_TOKENS, "temperature": 0.0,
+                "model": self.model, "max_tokens": MAX_TOKENS, "temperature": temperature,
                 "messages": [{"role": "user", "content": content}],
                 "response_format": {"type": "json_object"},
             });

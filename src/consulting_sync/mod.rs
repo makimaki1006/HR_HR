@@ -5,6 +5,7 @@
 //! 列・値の書き方は Python と同じ (`pyfmt`)。HubSpot は関所の背景の優先度で、読み取りだけ。
 
 pub mod ai;
+pub mod call_summary;
 pub mod calls;
 pub mod deals;
 pub mod extras;
