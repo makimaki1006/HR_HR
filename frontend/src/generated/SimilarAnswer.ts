@@ -9,7 +9,11 @@ export type SimilarAnswer = {
 /**
  * 会社名で複数の取引が当たったとき。空でなければ数えていない。
  */
-choices: Array<AskChoice>, deal_id: string, deal_name: string, deal_url: string, company: string, owner: string | null, occupation: string, media: string, from: string, to: string, conditions: Array<SimilarCondition>, steps: Array<SimilarStep>, 
+choices: Array<AskChoice>, 
+/**
+ * 候補を出した理由。無ければ、会社名で複数の取引が当たったとき。
+ */
+choices_reason: string | null, deal_id: string, deal_name: string, deal_url: string, company: string, owner: string | null, occupation: string, media: string, from: string, to: string, conditions: Array<SimilarCondition>, steps: Array<SimilarStep>, 
 /**
  * 他社の数が足りたか。false なら実績として答えない。
  */
