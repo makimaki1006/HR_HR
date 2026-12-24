@@ -1,7 +1,8 @@
 //! ジモティー。一括登録の公式の案内は見つかっていないので、投稿画面に貼る形で出す。
 //! 項目は第三者の記事、使えない書き方は公式のガイド（https://jmty.jp/about/guide）による。
 use super::{
-    join, xlsx, Field, File, Kind::*, Made, Medium, Must, Need, Row, Source, Where, CELL_MAX,
+    join, xlsx, Field, File, Kind::*, Made, Medium, Must, Need, Placement, Row, Source, Where,
+    CELL_MAX,
 };
 use std::sync::LazyLock;
 
@@ -19,9 +20,14 @@ pub(super) static MEDIUM: Medium = Medium {
     rules,
     cross: |_| Vec::new(),
     writes,
+    placement: Some(Placement {
+        fields: &[],
+        text: "conditions",
+        permit: true,
+    }),
     covers: &[
         "雇用形態", "案件名", "キャッチコピー", "仕事内容", "メリット", "勤務時間", "応募資格", "受動喫煙対策",
-        "受動喫煙についての補足情報", "最寄り駅", "通勤経路", "応募方法", "応募後のプロセス", "問い合わせ電話番号",
+        "受動喫煙についての補足情報", "最寄り駅", "通勤経路", "応募方法", "応募後のプロセス", "問い合わせ電話番号", "採用予定人数",
         "画像1", "画像2", "画像3",
     ],
     other_items: 8,
@@ -68,14 +74,17 @@ fn fields() -> Vec<Field> {
             "カテゴリー",
             Fact,
             "雇用形態",
-            |s| match s.get("雇用形態") {
-                "正社員" => Made::new("正社員"),
-                "アルバイト" | "パート" | "アルバイト・パート" => {
-                    Made::new("アルバイト")
-                }
-                other => Made::blank(format!(
-                    "元の求人は「{other}」です。どちらに載せるか決めてください。"
-                )),
+            |s| {
+                s.employment_made(
+                    |kind| match kind {
+                        "正社員" => Some("正社員"),
+                        "アルバイト" | "パート" | "アルバイト・パート" | "パート・アルバイト" => {
+                            Some("アルバイト")
+                        }
+                        _ => None,
+                    },
+                    "どちらに載せるか決めてください。",
+                )
             },
         )
         .options(&[("正社員", "正社員"), ("アルバイト", "アルバイト")]),
@@ -111,7 +120,7 @@ fn fields() -> Vec<Field> {
                     join(
                         &[
                             s.get("キャッチコピー").into(),
-                            part("仕事内容", s.get("仕事内容").into()),
+                            part("仕事内容", s.own("仕事内容")),
                         ],
                         "\n\n",
                     ),
@@ -125,7 +134,7 @@ fn fields() -> Vec<Field> {
             "conditions",
             "内容（条件）",
             Fact,
-            "勤務時間・休日・応募資格・待遇・試用・受動喫煙・補足など",
+            "勤務時間・休日・応募資格・待遇・試用・受動喫煙・補足・職業紹介の案内など（許可番号は HR_HR の設定）",
             |s| {
                 let mut parts = vec![
                     part("勤務時間", s.get("勤務時間").into()),
@@ -140,8 +149,10 @@ fn fields() -> Vec<Field> {
                 parts.extend(s.other_items().into_iter().map(|(title, text)| {
                     part(if title.is_empty() { "補足" } else { &title }, text)
                 }));
-                parts.push(part("応募方法", s.get("応募方法").into()));
-                parts.push(part("応募後の流れ", s.get("応募後のプロセス").into()));
+                parts.push(part("募集人数", s.people()));
+                parts.push(part("応募方法", s.own("応募方法")));
+                parts.push(part("応募後の流れ", s.own("応募後のプロセス")));
+                parts.push(part("職業紹介", s.placement_text_with_permit()));
                 Made::or_blank(join(&parts, "\n\n"), "元の求人に書かれていません。")
             },
         ),
@@ -149,9 +160,12 @@ fn fields() -> Vec<Field> {
             "投稿の内容",
             "company",
             "会社名",
-            Choice,
-            "",
-            |_| Made::blank("元の求人に項目がありません。"),
+            Fact,
+            "会社概要の「会社名：」",
+            |s| {
+                s.company()
+                    .unwrap_or_else(|| Made::blank("元の求人に会社の名前がありません。"))
+            },
         ),
         Field::new(
             "投稿の内容",
@@ -192,8 +206,11 @@ fn rules(f: &Field, value: &str, _: &Source) -> Vec<String> {
     static URL: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"https?://|www\.").expect("regex"));
     static CONTACT: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"0\d{1,4}[-(（]?\d{1,4}[-)）]\d{3,4}|0\d{9,10}|[\w.+-]+@[\w-]+\.[\w.]+")
-            .expect("regex")
+        regex::Regex::new(concat!(
+            r"0\d{1,4}[-(（]?\d{1,4}[-)）]\d{3,4}|0\d{9,10}|[\w.+-]+@[\w-]+\.[\w.]+",
+            r"|[(（]0\d{1,4}[)）] ?\d{1,4}[-ー－]\d{3,4}"
+        ))
+        .expect("regex")
     });
     let mut out = Vec::new();
     if value.encode_utf16().count() > CELL_MAX {
@@ -203,7 +220,7 @@ fn rules(f: &Field, value: &str, _: &Source) -> Vec<String> {
         if URL.is_match(value) {
             out.push("リンクが入っています。ジモティーの決まりを確かめてください。".into());
         }
-        if CONTACT.is_match(value) {
+        if CONTACT.is_match(value) || !super::contact_lines(value).is_empty() {
             out.push("電話番号かメールアドレスが入っています。本文に連絡先を書くことは制限されています。".into());
         }
     }

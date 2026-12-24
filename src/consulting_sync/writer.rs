@@ -2,17 +2,25 @@
 //!
 //! 考え方は Python の `sheet_transaction.py` と同じで、途中で落ちても前の表を壊さない。
 //!
-//! 1. ロックのタブ (`_consulting_nightly_lock`) を作る。あれば、2 時間以内なら別の回が書いているので止める。
-//!    古ければ途中で止まった回なので、その記録から元に戻してから止める (次の試しで書く)。
+//! 1. ロックのタブ (`_consulting_nightly_lock`) を、記録を書いた状態で作る (1 回の batchUpdate。中身の無いロックを
+//!    残さない)。記録には起動ごとの印と最後の更新の時刻を入れ、書いている間は表ごとに更新する。
+//!    既にあれば: 記録の読めないロック (Python の夜の更新) は触らずに止める。別の起動のもので 30 分以内に更新が
+//!    あれば、書いている途中とみなして止める。それ以外 (この起動の残り・長く更新の無いもの) は途中で止まった回
+//!    なので、記録から元に戻してから止める (書き終えた印があれば、控えとロックを消すだけ)。
+//!    起動したときにも時刻・曜日によらず同じ見直しをする ([`recover`])。
 //! 2. 書く前に、書く表を全部読み直し、前回読んだ中身と同じかを確かめる (読んでから書くまでに誰かが変えていたら止める)。
 //! 3. 1 枚ずつ: 段のタブ (`_consulting_stage_`) に新しい中身を書いて読み戻して確かめる → 今の表を控えのタブ
 //!    (`_consulting_backup_`) に写す → **1 回の batchUpdate** で今の表を消して段から値を貼る (この 1 回は全部入るか
 //!    全部入らないか) → 読み戻して確かめる → 段のタブを消す。
-//! 4. 全部書けたら控えのタブとロックを消す。途中で失敗したら、書いた表を全部控えから戻す。
+//!    - `CS_日次状態` (4,000 万字を超える) は、写さずに名前の付け替えで入れ替える。前の表を控えの名前にして隠し、
+//!      段のタブを表の名前にする (Python の `swap_by_rename`。複製を Google が毎回 500 で断った)。
+//!    - 300 万字を超える表は、行の束に分けて 1 つずつ貼る (Python の `sliced_copies`。大きな一括の写しを Google が
+//!      500 で断った)。全部入るか全部入らないかではなくなるが、途中で止まれば控えから同じ分け方で戻す。
+//! 4. 全部書けたら書き終えた印を残し、控えのタブとロックを消す。消した応答が失われても、タブの一覧を読み直して
+//!    決める (3 回まで)。途中で失敗したら、書いた表を全部控えから戻す。
 //!
 //! Python との違い: 控えを 1 枚ずつ消さず、最後まで全部残す (途中で止まっても全部の表を前の夜に戻せる)。
 //! その分、書いている間のセルは「今の表 + 書く表の控え + いちばん大きい段」まで増える (上限の 95% を超えるなら書かない)。
-//! 大きい表を分けて貼る Python の工夫は入れていない (貼るのは Google の中の写しなので、送る量は増えない)。
 //!
 //! 値の書き方は今のシートにそろえる: 文字は文字のまま (`RAW`)。前回のシートで数として入っていた列は、
 //! 数として読み戻せる値だけ数で書く。真偽の列は `TRUE` / `FALSE` の文字にそろえる (今のシートと同じ)。
@@ -36,8 +44,19 @@ const CELL_GUARD: f64 = 0.95;
 /// 段に書くときの 1 回の大きさ (Python と同じ)
 const PUT_ROWS: usize = 5_000;
 const PUT_CHARS: usize = 1_500_000;
-/// これより新しいロックは、別の回が書いているとみなす
-const LOCK_FRESH_SECS: i64 = 2 * 3600;
+/// 別の起動のロックが、これより長く更新されていなければ、途中で止まった回とみなす
+/// (書いている間は表ごとに更新する。いちばん長い表を書くのに約 10 分)
+const LOCK_STALE_SECS: i64 = 30 * 60;
+/// これを超える表は行の束に分けて貼る (1 回で大きく写すと Google が 500 で断った。Python の `BIG_TAB_CHARS`)
+const BIG_TAB_CHARS: usize = 3_000_000;
+/// 1 回に貼る行の束の目安の字数 (Python の `SLICE_CHARS`)
+const SLICE_CHARS: f64 = 400_000.0;
+/// 片付けをやり直す回数と間
+const CLEANUP_TRIES: u32 = 3;
+#[cfg(not(test))]
+const CLEANUP_WAIT: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const CLEANUP_WAIT: Duration = Duration::from_millis(1);
 
 /// C6 (AI の読み) が入るまで書かない表。AI なしの読みで上書きすると、AI の読みで入っていた行が減るため
 pub const HELD_UNTIL_C6: [&str; 2] = ["CS_メール履歴", "CS_MTG実施日_メール由来"];
@@ -260,12 +279,39 @@ struct Step {
     name: String,
     /// 控えのタブの番号。None は新しく作った表 (戻すときは消す)
     backup: Option<i64>,
+    /// 名前の付け替えで入れ替えた (控えは前の表そのもの。戻すときは名前を戻す)
+    #[serde(default)]
+    renamed: bool,
+    /// 行の束に分けて貼った (戻すときも同じ大きさで分ける)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slice_rows: Option<usize>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct LockRecord {
     started_at: String,
+    /// ロックを作った起動の印 (デプロイで新旧の起動が重なる間を見分ける)
+    #[serde(default)]
+    boot: String,
+    /// 最後にロックを更新した時刻 (書いている間は表ごとに進める)
+    #[serde(default)]
+    updated_at: String,
+    /// 全部の表を書き終えた (残っていても戻さず、控えとロックを消すだけ)
+    #[serde(default)]
+    done: bool,
     steps: Vec<Step>,
+}
+
+/// この起動の印 (プロセスごとに 1 つ)
+pub fn boot_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{:x}-{:x}", std::process::id(), nanos)
+    })
 }
 
 struct Tx<'a, A: SheetApi> {
@@ -274,6 +320,9 @@ struct Tx<'a, A: SheetApi> {
     lock_id: i64,
     record: LockRecord,
     next_id: i64,
+    /// 分けて貼る線と 1 束の目安 (テストで小さくする)
+    big_chars: usize,
+    slice_chars: f64,
 }
 
 fn grid(id: i64, rows: usize, cols: usize) -> Value {
@@ -296,19 +345,96 @@ fn delete(id: i64) -> Value {
     json!({"deleteSheet": {"sheetId": id}})
 }
 
+/// 名前と隠すかを変える
+fn rename(id: i64, title: &str, hidden: bool) -> Value {
+    json!({"updateSheetProperties": {"properties": {"sheetId": id, "title": title, "hidden": hidden},
+        "fields": "title,hidden"}})
+}
+
+fn clear(id: i64, rows: usize, cols: usize) -> Value {
+    json!({"repeatCell": {"range": range(id, rows, cols), "cell": {}, "fields": "userEnteredValue"}})
+}
+
+/// `from` の行 `start..end` を `to` の同じ行に貼る
+fn copy_rows(from: i64, to: i64, start: usize, end: usize, cols: usize) -> Value {
+    let r = |id: i64| {
+        json!({"sheetId": id, "startRowIndex": start, "endRowIndex": end.max(start + 1),
+               "startColumnIndex": 0, "endColumnIndex": cols.max(1)})
+    };
+    json!({"copyPaste": {"source": r(from), "destination": r(to), "pasteType": "PASTE_VALUES"}})
+}
+
 /// 今の表を消して、`from` の値を貼る (1 回の batchUpdate の中身)
 fn replace(to: &SheetMeta, from: i64, rows: usize, cols: usize) -> Vec<Value> {
     vec![
         grid(to.id, rows.max(to.rows), cols.max(to.cols)),
-        json!({"repeatCell": {"range": range(to.id, rows.max(to.rows), cols.max(to.cols)),
-                               "cell": {}, "fields": "userEnteredValue"}}),
-        json!({"copyPaste": {"source": range(from, rows, cols), "destination": range(to.id, rows, cols),
-                              "pasteType": "PASTE_VALUES"}}),
+        clear(to.id, rows.max(to.rows), cols.max(to.cols)),
+        copy_rows(from, to.id, 0, rows, cols),
         grid(to.id, rows, cols),
     ]
 }
 
+/// 1 回に貼る行の数 (長い行は少なく。Python の `slice_rows_for`)
+fn slice_rows_for(values: &[Vec<Value>], slice_chars: f64) -> usize {
+    let chars: usize = values
+        .iter()
+        .flatten()
+        .map(|v| text(v).chars().count())
+        .sum();
+    let avg = chars as f64 / values.len().max(1) as f64;
+    let n = (slice_chars / avg.max(1.0)).clamp(25.0, 5000.0) as usize;
+    n.clamp(1, values.len().max(1))
+}
+
+fn lock_requests(id: i64, body: &str) -> Vec<Value> {
+    vec![
+        add(id, LOCK_TAB, 1, 1),
+        json!({"updateCells": {"start": {"sheetId": id, "rowIndex": 0, "columnIndex": 0},
+            "rows": [{"values": [{"userEnteredValue": {"stringValue": body}}]}],
+            "fields": "userEnteredValue"}}),
+    ]
+}
+
+fn uncertain(e: &WriteError) -> bool {
+    matches!(
+        e,
+        WriteError::Google {
+            uncertain: true,
+            ..
+        }
+    )
+}
+
+/// 残っていたロック
+enum Found {
+    None,
+    /// 記録の読めないロック (Python の夜の更新など)。触らない
+    Foreign,
+    /// 別の起動が今書いている (最後の更新が新しい)
+    Busy,
+    /// 途中で止まった回 (この起動のもの・長く更新されていないもの)
+    Leftover(LockRecord),
+}
+
 impl<'a, A: SheetApi> Tx<'a, A> {
+    fn new(api: &'a A, now: DateTime<Utc>) -> Self {
+        Tx {
+            api,
+            ids: HashMap::new(),
+            lock_id: 0,
+            record: LockRecord {
+                started_at: now.to_rfc3339(),
+                boot: boot_id().to_string(),
+                updated_at: now.to_rfc3339(),
+                done: false,
+                steps: Vec::new(),
+            },
+            next_id: (now.timestamp() % 1_000_000_000).max(1),
+            big_chars: BIG_TAB_CHARS,
+            slice_chars: SLICE_CHARS,
+        }
+    }
+
     fn fresh_id(&mut self) -> i64 {
         loop {
             self.next_id += 1;
@@ -329,16 +455,90 @@ impl<'a, A: SheetApi> Tx<'a, A> {
         Ok(())
     }
 
-    async fn save_record(&self) -> Result<(), WriteError> {
+    fn by_id(&self, id: i64) -> Option<SheetMeta> {
+        self.ids.values().find(|m| m.id == id).cloned()
+    }
+
+    /// 記録を書く (書くたびに更新の時刻を進める)。同じ値を書くだけなので、入ったか分からなければ 1 回書き直す
+    async fn save_record(&mut self) -> Result<(), WriteError> {
+        self.record.updated_at = Utc::now().to_rfc3339();
         let body = serde_json::to_string(&self.record).expect("JSON");
-        self.api
-            .put(LOCK_TAB, 1, &[vec![Value::String(body)]])
-            .await
+        let row = [vec![Value::String(body)]];
+        match self.api.put(LOCK_TAB, 1, &row).await {
+            Err(e) if uncertain(&e) => self.api.put(LOCK_TAB, 1, &row).await,
+            r => r,
+        }
+    }
+
+    /// 同じ結果になる更新 (大きさ・消す・貼る)。入ったか分からなければ 1 回やり直す
+    async fn idem(&self, requests: &[Value]) -> Result<(), WriteError> {
+        match self.api.batch(requests).await {
+            Ok(_) => Ok(()),
+            Err(e) if uncertain(&e) => self.api.batch(requests).await.map(|_| ()),
+            Err(e) => Err(e),
+        }
     }
 
     async fn read_digest(&self, title: &str) -> Result<String, WriteError> {
         let v = self.api.read(title).await?;
         Ok(digest(&to_table(&v).0))
+    }
+
+    /// 残っているロックを調べる
+    async fn inspect(&mut self, now: DateTime<Utc>) -> Result<Found, WriteError> {
+        if !self.ids.contains_key(LOCK_TAB) {
+            return Ok(Found::None);
+        }
+        let raw = self.api.read(LOCK_TAB).await?;
+        let rec: Option<LockRecord> = raw
+            .first()
+            .and_then(|r| r.first())
+            .and_then(|v| serde_json::from_str(&text(v)).ok());
+        let Some(rec) = rec else {
+            return Ok(Found::Foreign);
+        };
+        if rec.boot == boot_id() {
+            // この起動の前の回の残り (書く回は 1 本ずつなので、今書いている回ではない)
+            return Ok(Found::Leftover(rec));
+        }
+        let last = if rec.updated_at.is_empty() {
+            &rec.started_at
+        } else {
+            &rec.updated_at
+        };
+        let stale = DateTime::parse_from_rfc3339(last).map_or(true, |t| {
+            (now - t.with_timezone(&Utc)).num_seconds() >= LOCK_STALE_SECS
+        });
+        Ok(if stale {
+            Found::Leftover(rec)
+        } else {
+            Found::Busy
+        })
+    }
+
+    /// ロックを作る (記録を書いた状態で作るので、中身の無いロックは残らない)
+    async fn acquire(&mut self) -> Result<(), WriteError> {
+        self.lock_id = self.fresh_id();
+        let body = serde_json::to_string(&self.record).expect("JSON");
+        match self.api.batch(&lock_requests(self.lock_id, &body)).await {
+            Ok(_) => Ok(()),
+            Err(e) if uncertain(&e) => {
+                // 入ったか分からない。タブの一覧を読み直して決める
+                self.reload().await?;
+                match self.ids.get(LOCK_TAB).map(|m| m.id) {
+                    Some(id) if id == self.lock_id => Ok(()),
+                    Some(_) => Err(WriteError::Stopped(
+                        "ロックを作る間に、別の回がロックを作りました".into(),
+                    )),
+                    None => self
+                        .api
+                        .batch(&lock_requests(self.lock_id, &body))
+                        .await
+                        .map(|_| ()),
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// 段のタブに書いて読み戻す
@@ -351,10 +551,19 @@ impl<'a, A: SheetApi> Tx<'a, A> {
         let (rows, cols) = (values.len(), width(&p.table));
         let title = format!("{STAGE}{}", p.name);
         if let Some(old) = self.ids.get(&title).map(|m| m.id) {
-            self.api.batch(&[delete(old)]).await?;
+            self.idem(&[delete(old)]).await?;
         }
         let id = self.fresh_id();
-        self.api.batch(&[add(id, &title, rows, cols)]).await?;
+        match self.api.batch(&[add(id, &title, rows, cols)]).await {
+            Ok(_) => {}
+            Err(e) if uncertain(&e) => {
+                self.reload().await?;
+                if self.ids.get(&title).map(|m| m.id) != Some(id) {
+                    self.api.batch(&[add(id, &title, rows, cols)]).await?;
+                }
+            }
+            Err(e) => return Err(e),
+        }
         self.reload().await?;
         let mut start = 0;
         while start < values.len() {
@@ -367,7 +576,12 @@ impl<'a, A: SheetApi> Tx<'a, A> {
                 }
                 end += 1;
             }
-            self.api.put(&title, start + 1, &values[start..end]).await?;
+            match self.api.put(&title, start + 1, &values[start..end]).await {
+                Err(e) if uncertain(&e) => {
+                    self.api.put(&title, start + 1, &values[start..end]).await?
+                }
+                r => r?,
+            }
             start = end;
         }
         if self.read_digest(&title).await? != want {
@@ -379,68 +593,191 @@ impl<'a, A: SheetApi> Tx<'a, A> {
         Ok((id, rows, cols))
     }
 
+    /// `from` の値を `to` に行の束に分けて貼る (1 つずつ。どれも同じ結果になる更新)
+    async fn paste_sliced(
+        &self,
+        to: &SheetMeta,
+        from: i64,
+        rows: usize,
+        cols: usize,
+        slice: usize,
+    ) -> Result<(), WriteError> {
+        let (r, c) = (rows.max(to.rows), cols.max(to.cols));
+        self.idem(&[grid(to.id, r, c), clear(to.id, r, c)]).await?;
+        let mut start = 0;
+        while start < rows {
+            let end = (start + slice.max(1)).min(rows);
+            self.idem(&[copy_rows(from, to.id, start, end, cols)])
+                .await?;
+            start = end;
+        }
+        self.idem(&[grid(to.id, rows, cols)]).await
+    }
+
     /// 1 枚を入れ替える
     async fn swap(&mut self, p: &Planned, report: &mut Report) -> Result<(), WriteError> {
         // 書く値 (真偽の大文字・数の列) で照合する
         let values = cells(&p.table, &p.numeric);
         let want = digest(&to_table(&values).0);
+        let chars: usize = values
+            .iter()
+            .flatten()
+            .map(|v| text(v).chars().count())
+            .sum();
+        let slice = (chars > self.big_chars).then(|| slice_rows_for(&values, self.slice_chars));
         let (stage, rows, cols) = self.stage(p, &values, &want).await?;
         drop(values);
         let target = self.ids.get(&p.name).cloned();
+        if let (true, Some(t)) = (p.name == super::state::STATE_TABLE, &target) {
+            return self
+                .swap_by_rename(p, t.clone(), stage, &want, report)
+                .await;
+        }
         let step = match &target {
             Some(t) => {
                 let id = self.fresh_id();
-                self.api
-                    .batch(&[json!({"duplicateSheet": {"sourceSheetId": t.id, "newSheetId": id,
+                let dup = [
+                    json!({"duplicateSheet": {"sourceSheetId": t.id, "newSheetId": id,
                         "newSheetName": format!("{BACKUP}{}", p.name), "insertSheetIndex": 0}}),
-                        json!({"updateSheetProperties": {"properties": {"sheetId": id, "hidden": true},
-                        "fields": "hidden"}})])
-                    .await?;
+                    json!({"updateSheetProperties": {"properties": {"sheetId": id, "hidden": true},
+                        "fields": "hidden"}}),
+                ];
+                match self.api.batch(&dup).await {
+                    Ok(_) => {}
+                    Err(e) if uncertain(&e) => {
+                        self.reload().await?;
+                        if self.by_id(id).is_none() {
+                            self.api.batch(&dup).await?;
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
                 Step {
                     name: p.name.clone(),
                     backup: Some(id),
+                    renamed: false,
+                    slice_rows: slice,
                 }
             }
             None => Step {
                 name: p.name.clone(),
                 backup: None,
+                renamed: false,
+                slice_rows: slice,
             },
         };
         self.record.steps.push(step);
         self.save_record().await?;
-        let requests = match &target {
-            Some(t) => replace(t, stage, rows, cols),
-            None => {
-                let id = self.fresh_id();
-                let mut r = vec![
-                    json!({"addSheet": {"properties": {"sheetId": id, "title": p.name,
-                    "gridProperties": {"rowCount": rows, "columnCount": cols}}}}),
-                ];
-                r.push(json!({"copyPaste": {"source": range(stage, rows, cols),
-                    "destination": range(id, rows, cols), "pasteType": "PASTE_VALUES"}}));
-                r
+        if let Some(n) = slice {
+            // 大きい表は 1 回の写しを Google が断る (Python の記録)。行の束に分けて貼る
+            let to = match &target {
+                Some(t) => t.clone(),
+                None => {
+                    let id = self.fresh_id();
+                    let req = json!({"addSheet": {"properties": {"sheetId": id, "title": p.name,
+                        "gridProperties": {"rowCount": rows, "columnCount": cols}}}});
+                    match self.api.batch(std::slice::from_ref(&req)).await {
+                        Ok(_) => {}
+                        Err(e) if uncertain(&e) => {
+                            self.reload().await?;
+                            if !self.ids.contains_key(&p.name) {
+                                self.api.batch(&[req]).await?;
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    self.reload().await?;
+                    self.ids.get(&p.name).cloned().ok_or_else(|| {
+                        WriteError::Stopped(format!("{}: 作った表が見つかりません", p.name))
+                    })?
+                }
+            };
+            self.paste_sliced(&to, stage, rows, cols, n).await?;
+        } else {
+            let requests = match &target {
+                Some(t) => replace(t, stage, rows, cols),
+                None => {
+                    let id = self.fresh_id();
+                    vec![
+                        json!({"addSheet": {"properties": {"sheetId": id, "title": p.name,
+                            "gridProperties": {"rowCount": rows, "columnCount": cols}}}}),
+                        copy_rows(stage, id, 0, rows, cols),
+                    ]
+                }
+            };
+            match self.api.batch(&requests).await {
+                Ok(_) => {}
+                Err(e) if uncertain(&e) => {
+                    // 入ったか分からない。読み直して決める (入っていなければ 1 回だけやり直す)
+                    report.settled += 1;
+                    self.reload().await?;
+                    let now = match self.ids.get(&p.name) {
+                        Some(_) => Some(self.read_digest(&p.name).await?),
+                        None => None,
+                    };
+                    if now.as_deref() != Some(want.as_str()) {
+                        if now != p.baseline {
+                            return Err(WriteError::Stopped(format!(
+                                "{}: 入れ替えが途中かどうか分かりません",
+                                p.name
+                            )));
+                        }
+                        self.api.batch(&requests).await?;
+                    }
+                }
+                Err(e) => return Err(e),
             }
-        };
-        match self.api.batch(&requests).await {
+        }
+        self.reload().await?;
+        if self.read_digest(&p.name).await? != want {
+            return Err(WriteError::Stopped(format!(
+                "{}: 入れ替えたあとに読み戻すと違いました",
+                p.name
+            )));
+        }
+        self.idem(&[delete(stage)]).await?;
+        self.reload().await?;
+        report.written.push((p.name.clone(), p.table.rows.len()));
+        Ok(())
+    }
+
+    /// 名前の付け替えで入れ替える (`CS_日次状態`。複製は Google が毎回断った。写さないので大きさによらない)。
+    /// 前の表は控えの名前にして隠し、段のタブを表の名前にする (1 回の batchUpdate)
+    async fn swap_by_rename(
+        &mut self,
+        p: &Planned,
+        old: SheetMeta,
+        stage: i64,
+        want: &str,
+        report: &mut Report,
+    ) -> Result<(), WriteError> {
+        self.record.steps.push(Step {
+            name: p.name.clone(),
+            backup: Some(old.id),
+            renamed: true,
+            slice_rows: None,
+        });
+        self.save_record().await?;
+        let reqs = [
+            rename(old.id, &format!("{BACKUP}{}", p.name), true),
+            rename(stage, &p.name, false),
+        ];
+        match self.api.batch(&reqs).await {
             Ok(_) => {}
-            Err(WriteError::Google {
-                uncertain: true, ..
-            }) => {
-                // 入ったか分からない。読み直して決める (入っていなければ 1 回だけやり直す)
+            Err(e) if uncertain(&e) => {
                 report.settled += 1;
                 self.reload().await?;
-                let now = match self.ids.get(&p.name) {
-                    Some(_) => Some(self.read_digest(&p.name).await?),
-                    None => None,
-                };
-                if now.as_deref() != Some(want.as_str()) {
-                    if now != p.baseline {
-                        return Err(WriteError::Stopped(format!(
-                            "{}: 入れ替えが途中かどうか分かりません",
-                            p.name
-                        )));
+                match self.ids.get(&p.name).map(|m| m.id) {
+                    Some(id) if id == stage => {}
+                    Some(id) if id == old.id => {
+                        self.api.batch(&reqs).await?;
                     }
-                    self.api.batch(&requests).await?;
+                    _ => {
+                        return Err(WriteError::Stopped(format!(
+                            "{}: 付け替えが途中かどうか分かりません",
+                            p.name
+                        )))
+                    }
                 }
             }
             Err(e) => return Err(e),
@@ -452,8 +789,6 @@ impl<'a, A: SheetApi> Tx<'a, A> {
                 p.name
             )));
         }
-        self.api.batch(&[delete(stage)]).await?;
-        self.reload().await?;
         report.written.push((p.name.clone(), p.table.rows.len()));
         Ok(())
     }
@@ -463,24 +798,48 @@ impl<'a, A: SheetApi> Tx<'a, A> {
         self.reload().await?;
         for step in self.record.steps.clone().iter().rev() {
             let target = self.ids.get(&step.name).cloned();
+            let missing = |what: &str| {
+                WriteError::RollbackFailed(format!("{} の{what}がありません", step.name))
+            };
             match (step.backup, target) {
+                (Some(b), t) if step.renamed => {
+                    if t.as_ref().is_some_and(|t| t.id == b) {
+                        // 付け替えの前に止まった
+                        continue;
+                    }
+                    if self.by_id(b).is_none() {
+                        return Err(missing("控えのタブ"));
+                    }
+                    let mut reqs: Vec<Value> = t.iter().map(|t| delete(t.id)).collect();
+                    reqs.push(rename(b, &step.name, false));
+                    match self.api.batch(&reqs).await {
+                        Ok(_) => {}
+                        Err(e) if uncertain(&e) => {
+                            self.reload().await?;
+                            if self.ids.get(&step.name).map(|m| m.id) != Some(b) {
+                                return Err(WriteError::RollbackFailed(format!(
+                                    "{}: 名前を戻せたか分かりません",
+                                    step.name
+                                )));
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    self.reload().await?;
+                }
                 (Some(b), Some(t)) => {
-                    let Some(bk) = self.ids.values().find(|m| m.id == b).cloned() else {
-                        return Err(WriteError::RollbackFailed(format!(
-                            "{} の控えのタブがありません",
-                            step.name
-                        )));
+                    let Some(bk) = self.by_id(b) else {
+                        return Err(missing("控えのタブ"));
                     };
-                    self.api.batch(&replace(&t, b, bk.rows, bk.cols)).await?;
+                    match step.slice_rows {
+                        Some(n) => self.paste_sliced(&t, b, bk.rows, bk.cols, n).await?,
+                        None => self.idem(&replace(&t, b, bk.rows, bk.cols)).await?,
+                    }
                 }
-                (Some(_), None) => {
-                    return Err(WriteError::RollbackFailed(format!(
-                        "{} がありません",
-                        step.name
-                    )))
-                }
+                (Some(_), None) => return Err(missing("表")),
                 (None, Some(t)) => {
-                    self.api.batch(&[delete(t.id)]).await?;
+                    self.idem(&[delete(t.id)]).await?;
+                    self.reload().await?;
                 }
                 (None, None) => {}
             }
@@ -488,29 +847,96 @@ impl<'a, A: SheetApi> Tx<'a, A> {
         self.cleanup().await
     }
 
-    /// 段・控え・ロックのタブを消す
+    /// 段・控え・ロックのタブを消す。応答が失われても、タブの一覧を読み直して決める (3 回まで)
     async fn cleanup(&mut self) -> Result<(), WriteError> {
-        self.reload().await?;
-        let ids: Vec<Value> = self
-            .ids
-            .values()
-            .filter(|m| {
-                m.title.starts_with(STAGE) || m.title.starts_with(BACKUP) || m.title == LOCK_TAB
-            })
-            .map(|m| delete(m.id))
-            .collect();
-        if !ids.is_empty() {
-            self.api.batch(&ids).await?;
+        let mut last: Option<WriteError> = None;
+        for i in 0..=CLEANUP_TRIES {
+            if i > 0 {
+                tokio::time::sleep(CLEANUP_WAIT * i).await;
+            }
+            if let Err(e) = self.reload().await {
+                last = Some(e);
+                continue;
+            }
+            let ids: Vec<Value> = self
+                .ids
+                .values()
+                .filter(|m| {
+                    m.title.starts_with(STAGE) || m.title.starts_with(BACKUP) || m.title == LOCK_TAB
+                })
+                .map(|m| delete(m.id))
+                .collect();
+            if ids.is_empty() {
+                return Ok(());
+            }
+            if i == CLEANUP_TRIES {
+                break;
+            }
+            if let Err(e) = self.api.batch(&ids).await {
+                last = Some(e);
+            }
         }
-        Ok(())
+        Err(last.unwrap_or_else(|| {
+            WriteError::Stopped("控え・ロックのタブが消えずに残っています".into())
+        }))
     }
 }
 
-/// 書く。`plan` の順に入れ替える (`CS_日次状態` を最後に置く)。失敗したら書いた表を戻す
+/// 起動のときなどに、途中で止まった回の残りを片付けた結果
+#[derive(Debug, PartialEq)]
+pub enum Recovery {
+    /// ロックは無い
+    NoLock,
+    /// 書いた表を前の中身に戻した
+    RolledBack,
+    /// 書き終えていたので、控えとロックを消した
+    Cleaned,
+    /// 別の起動が書いている (最後の更新が新しい)。あとで見直す
+    Busy,
+    /// HR_HR の記録ではないロック (触らない)
+    Foreign,
+}
+
+/// 残ったロックを見て、途中で止まった回なら戻す (時刻・曜日によらない)
+pub async fn recover<A: SheetApi>(api: &A, now: DateTime<Utc>) -> Result<Recovery, WriteError> {
+    let mut tx = Tx::new(api, now);
+    tx.reload().await?;
+    match tx.inspect(now).await? {
+        Found::None => Ok(Recovery::NoLock),
+        Found::Foreign => Ok(Recovery::Foreign),
+        Found::Busy => Ok(Recovery::Busy),
+        Found::Leftover(rec) => {
+            let done = rec.done;
+            tx.record = rec;
+            if done {
+                tx.cleanup().await?;
+                Ok(Recovery::Cleaned)
+            } else {
+                tx.rollback().await?;
+                Ok(Recovery::RolledBack)
+            }
+        }
+    }
+}
+
+/// 書く。`plan` の順に入れ替える (`CS_日次状態` を最後に置く)。失敗したら書いた表を戻す。
+/// `deadline` を過ぎたら次の表に進まず、書いた表を戻して止める (書く段の時間の上限)
 pub async fn commit<A: SheetApi>(
     api: &A,
     plan: &[Planned],
     now: DateTime<Utc>,
+    deadline: Option<std::time::Instant>,
+) -> Result<Report, WriteError> {
+    commit_with(api, plan, now, deadline, BIG_TAB_CHARS, SLICE_CHARS).await
+}
+
+async fn commit_with<A: SheetApi>(
+    api: &A,
+    plan: &[Planned],
+    now: DateTime<Utc>,
+    deadline: Option<std::time::Instant>,
+    big_chars: usize,
+    slice_chars: f64,
 ) -> Result<Report, WriteError> {
     for p in plan {
         if !p.name.starts_with("CS_") {
@@ -526,59 +952,63 @@ pub async fn commit<A: SheetApi>(
             )));
         }
     }
-    let mut tx = Tx {
-        api,
-        ids: HashMap::new(),
-        lock_id: 0,
-        record: LockRecord {
-            started_at: now.to_rfc3339(),
-            steps: Vec::new(),
-        },
-        next_id: (now.timestamp() % 1_000_000_000).max(1),
-    };
+    let mut tx = Tx::new(api, now);
+    tx.big_chars = big_chars;
+    tx.slice_chars = slice_chars;
     tx.reload().await?;
     // 1. ロック
-    if tx.ids.contains_key(LOCK_TAB) {
-        let raw = api.read(LOCK_TAB).await?;
-        let rec: Option<LockRecord> = raw
-            .first()
-            .and_then(|r| r.first())
-            .and_then(|v| serde_json::from_str(&text(v)).ok());
+    match tx.inspect(now).await? {
+        Found::None => {}
         // 記録が読めないロックは Python の夜の更新 (中身の無い隠しタブ。期限で消えない) などのもの。触らずに止める
-        let Some(rec) = rec else {
+        Found::Foreign => {
             return Err(WriteError::Stopped(
                 "ロックのタブがあります (HR_HR の記録ではありません。Python の夜の更新が書いているか、途中で止まっています)".into(),
-            ));
-        };
-        let fresh = DateTime::parse_from_rfc3339(&rec.started_at)
-            .is_ok_and(|t| (now - t.with_timezone(&Utc)).num_seconds() < LOCK_FRESH_SECS);
-        if fresh {
+            ))
+        }
+        Found::Busy => {
             return Err(WriteError::Stopped(
                 "別の回が書いています (ロックのタブがあります)".into(),
+            ))
+        }
+        Found::Leftover(rec) => {
+            let done = rec.done;
+            tx.record = rec;
+            if done {
+                tx.cleanup().await?;
+                return Err(WriteError::Stopped(
+                    "前の回は書き終えていたので、残っていた控えとロックを消しました。今回は書いていません"
+                        .into(),
+                ));
+            }
+            tx.rollback().await?;
+            return Err(WriteError::Stopped(
+                "前の回が途中で止まっていたので、書いた表を前の中身に戻しました。今回は書いていません"
+                    .into(),
             ));
         }
-        tx.record = rec;
-        tx.rollback().await?;
-        return Err(WriteError::Stopped(
-            "前の回が途中で止まっていたので、書いた表を前の中身に戻しました。今回は書いていません"
-                .into(),
-        ));
     }
-    tx.lock_id = tx.fresh_id();
-    api.batch(&[add(tx.lock_id, LOCK_TAB, 1, 1)]).await?;
-    tx.save_record().await?;
-    let result = run(&mut tx, plan).await;
+    tx.acquire().await?;
+    let result = run(&mut tx, plan, deadline).await;
     match result {
-        Ok(r) => match tx.cleanup().await {
-            Ok(()) => Ok(r),
-            // 書き終えたあとの片付けだけが失敗。表は新しい中身。ロックが残ると次の回が戻してしまうので知らせる
-            Err(e) => Err(WriteError::RollbackFailed(format!(
-                "書き終えましたが、控え・ロックのタブを消せませんでした ({e})。次の回の前に消してください"
-            ))),
-        },
+        Ok(r) => {
+            // 書き終えた印を先に残す (片付けが途中で止まっても、次の回が戻さない)
+            tx.record.done = true;
+            if let Err(e) = tx.save_record().await {
+                tracing::warn!(error = %e, "consulting sync: 書き終えた印を残せませんでした");
+            }
+            match tx.cleanup().await {
+                Ok(()) => Ok(r),
+                // 書き終えたあとの片付けだけが失敗。表は新しい中身。次の回・起動のときに片付ける
+                Err(e) => Err(WriteError::RollbackFailed(format!(
+                    "書き終えましたが、控え・ロックのタブを消せませんでした ({e})。次に見直すときに消します"
+                ))),
+            }
+        }
         Err(e) => match tx.rollback().await {
             Ok(()) => Err(match e {
-                WriteError::Stopped(m) => WriteError::Stopped(format!("{m} (書いた表は前の中身に戻しました)")),
+                WriteError::Stopped(m) => {
+                    WriteError::Stopped(format!("{m} (書いた表は前の中身に戻しました)"))
+                }
                 other => WriteError::Stopped(format!("{other} (書いた表は前の中身に戻しました)")),
             }),
             Err(r) => Err(WriteError::RollbackFailed(format!("{e} のあと {r}"))),
@@ -586,7 +1016,11 @@ pub async fn commit<A: SheetApi>(
     }
 }
 
-async fn run<A: SheetApi>(tx: &mut Tx<'_, A>, plan: &[Planned]) -> Result<Report, WriteError> {
+async fn run<A: SheetApi>(
+    tx: &mut Tx<'_, A>,
+    plan: &[Planned],
+    deadline: Option<std::time::Instant>,
+) -> Result<Report, WriteError> {
     let mut report = Report::default();
     // 2. 読んでから書くまでに変わっていないか
     for p in plan {
@@ -640,7 +1074,15 @@ async fn run<A: SheetApi>(tx: &mut Tx<'_, A>, plan: &[Planned]) -> Result<Report
     }
     // 3. 1 枚ずつ
     for p in plan {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(WriteError::Stopped(format!(
+                "書く段の時間の上限を過ぎたので {} から先は書きません",
+                p.name
+            )));
+        }
         tx.swap(p, &mut report).await?;
+        // 表ごとにロックの更新の時刻を進める (別の起動が「止まった回」と見なさないように)
+        tx.save_record().await?;
     }
     Ok(report)
 }
@@ -901,6 +1343,14 @@ pub mod fake {
         pub batches: RefCell<usize>,
         /// 読むたびに呼ぶ (読んでから書くまでに変わったことにするため)
         pub on_read: RefCell<Option<Box<dyn Fn(&mut BTreeMap<String, Tab>)>>>,
+        /// これより字の多いタブの複製を断る (Google の 500。入らない)
+        pub refuse_dup_chars: RefCell<Option<usize>>,
+        /// これより字の多い範囲の写しを断る (Google の 500。入らない)
+        pub refuse_copy_chars: RefCell<Option<usize>>,
+        /// この回数より後の batch・put は全部失敗する (書いている途中でアプリが落ちたことにする)
+        pub dead_after: RefCell<Option<usize>>,
+        /// `dead_after` の回数の batch のあとの put も失敗させる
+        pub dead_puts: RefCell<bool>,
     }
 
     impl Fake {
@@ -955,6 +1405,33 @@ pub mod fake {
         )
     }
 
+    fn chars(v: &[Vec<Value>]) -> usize {
+        v.iter().flatten().map(|c| text(c).chars().count()).sum()
+    }
+
+    /// 断る大きさを超えるか (複製・写し)
+    fn too_big(
+        t: &BTreeMap<String, Tab>,
+        req: &Value,
+        dup: Option<usize>,
+        copy: Option<usize>,
+    ) -> bool {
+        let tab = |id: i64| t.values().find(|x| x.id == id);
+        if let (Some(d), Some(lim)) = (req.get("duplicateSheet"), dup) {
+            return tab(d["sourceSheetId"].as_i64().unwrap())
+                .is_some_and(|x| chars(&x.values) > lim);
+        }
+        if let (Some(c), Some(lim)) = (req.get("copyPaste"), copy) {
+            let s = &c["source"];
+            let start = s["startRowIndex"].as_u64().unwrap_or(0) as usize;
+            let (id, end, _) = rect(s);
+            return tab(id).is_some_and(|x| {
+                chars(&x.values[start.min(x.values.len())..end.min(x.values.len())]) > lim
+            });
+        }
+        false
+    }
+
     fn apply(t: &mut BTreeMap<String, Tab>, req: &Value) -> Result<(), String> {
         if let Some(a) = req.get("addSheet") {
             let p = &a["properties"];
@@ -999,7 +1476,20 @@ pub mod fake {
             );
         } else if let Some(u) = req.get("updateSheetProperties") {
             let p = &u["properties"];
-            let tab = by_id(t, p["sheetId"].as_i64().unwrap()).ok_or("無いタブ")?;
+            let id = p["sheetId"].as_i64().unwrap();
+            if let Some(title) = p.get("title").and_then(Value::as_str) {
+                let k = t
+                    .iter()
+                    .find(|(_, x)| x.id == id)
+                    .map(|(k, _)| k.clone())
+                    .ok_or("無いタブ")?;
+                if k != title && t.contains_key(title) {
+                    return Err("同じ名前".into());
+                }
+                let tab = t.remove(&k).unwrap();
+                t.insert(title.to_string(), tab);
+            }
+            let tab = by_id(t, id).ok_or("無いタブ")?;
             if let Some(g) = p.get("gridProperties") {
                 tab.rows = g["rowCount"].as_u64().unwrap() as usize;
                 tab.cols = g["columnCount"].as_u64().unwrap() as usize;
@@ -1016,7 +1506,13 @@ pub mod fake {
                     *c = Value::Null;
                 }
             }
+        } else if let Some(u) = req.get("updateCells") {
+            let id = u["start"]["sheetId"].as_i64().unwrap();
+            let tab = by_id(t, id).ok_or("無いタブ")?;
+            let cell = u["rows"][0]["values"][0]["userEnteredValue"]["stringValue"].clone();
+            tab.values = vec![vec![cell]];
         } else if let Some(c) = req.get("copyPaste") {
+            let start = c["source"]["startRowIndex"].as_u64().unwrap_or(0) as usize;
             let (sid, rows, cols) = rect(&c["source"]);
             let (did, drows, dcols) = rect(&c["destination"]);
             let src = by_id(t, sid).ok_or("無いタブ")?.values.clone();
@@ -1026,7 +1522,7 @@ pub mod fake {
             }
             let mut v = dst.values.clone();
             v.resize(rows.max(v.len()), Vec::new());
-            for (i, row) in v.iter_mut().enumerate().take(rows) {
+            for (i, row) in v.iter_mut().enumerate().take(rows).skip(start) {
                 row.resize(cols.max(row.len()), Value::Null);
                 for (j, cell) in row.iter_mut().enumerate().take(cols) {
                     *cell = src
@@ -1075,6 +1571,12 @@ pub mod fake {
             first_row: usize,
             rows: &[Vec<Value>],
         ) -> Result<(), WriteError> {
+            if self.dead_after.borrow().is_some_and(|n| {
+                let b = *self.batches.borrow();
+                b > n || (*self.dead_puts.borrow() && b >= n)
+            }) {
+                return Err(WriteError::Stopped("落ちた".into()));
+            }
             let mut t = self.tabs.borrow_mut();
             let tab = t
                 .get_mut(title)
@@ -1095,9 +1597,23 @@ pub mod fake {
         async fn batch(&self, requests: &[Value]) -> Result<Value, WriteError> {
             *self.batches.borrow_mut() += 1;
             let n = *self.batches.borrow();
+            if self.dead_after.borrow().is_some_and(|d| n > d) {
+                return Err(WriteError::Stopped("落ちた".into()));
+            }
             let fail = *self.fail_batch.borrow();
             let mut copy = self.tabs.borrow().clone();
+            let (dup, cp) = (
+                *self.refuse_dup_chars.borrow(),
+                *self.refuse_copy_chars.borrow(),
+            );
             for r in requests {
+                if too_big(&copy, r, dup, cp) {
+                    return Err(WriteError::Google {
+                        label: "偽の 500".into(),
+                        kind: "http_500".into(),
+                        uncertain: true,
+                    });
+                }
                 apply(&mut copy, r).map_err(WriteError::Stopped)?;
             }
             match fail {
@@ -1188,7 +1704,7 @@ mod tests {
             ),
             plan_for(&f, "CS_日次状態", &[&["part"], &["new"]]),
         ];
-        let r = block(commit(&f, &plan, now())).unwrap();
+        let r = block(commit(&f, &plan, now(), None)).unwrap();
         assert_eq!(r.written.len(), 2);
         assert_eq!(
             f.values("CS_取引"),
@@ -1215,9 +1731,9 @@ mod tests {
             ),
             plan_for(&f, "CS_日次状態", &[&["part"], &["new"]]),
         ];
-        // 2 枚目の入れ替え (add・delete・duplicate・replace のあと) で入らずに失敗させる
-        *f.fail_batch.borrow_mut() = Some((8, false, false));
-        let e = block(commit(&f, &plan, now())).unwrap_err();
+        // 2 枚目の付け替え (lock・add・duplicate・replace・delete・add のあと) で入らずに失敗させる
+        *f.fail_batch.borrow_mut() = Some((7, false, false));
+        let e = block(commit(&f, &plan, now(), None)).unwrap_err();
         assert!(matches!(e, WriteError::Stopped(_)), "{e}");
         assert_eq!(f.values("CS_取引"), before);
         assert_eq!(f.values("CS_日次状態"), v(&[&["part"], &["old"]]));
@@ -1232,9 +1748,9 @@ mod tests {
     fn 入ったか分からない失敗は読み直して続ける() {
         let f = base();
         let plan = vec![plan_for(&f, "CS_日次状態", &[&["part"], &["new"]])];
-        // add(lock)=1, add(stage)=2, duplicate=3, replace=4 を入れたうえで失敗にする
-        *f.fail_batch.borrow_mut() = Some((4, true, true));
-        let r = block(commit(&f, &plan, now())).unwrap();
+        // lock=1, add(stage)=2, 付け替え=3 を入れたうえで失敗にする
+        *f.fail_batch.borrow_mut() = Some((3, true, true));
+        let r = block(commit(&f, &plan, now(), None)).unwrap();
         assert_eq!(r.settled, 1);
         assert_eq!(f.values("CS_日次状態"), v(&[&["part"], &["new"]]));
     }
@@ -1248,7 +1764,7 @@ mod tests {
                 x.values = vec![vec![json!("part")], vec![json!("other")]];
             }
         }));
-        let e = block(commit(&f, &plan, now())).unwrap_err();
+        let e = block(commit(&f, &plan, now(), None)).unwrap_err();
         assert!(e.to_string().contains("変わっています"), "{e}");
         *f.on_read.borrow_mut() = None;
         assert_eq!(f.values("CS_日次状態"), v(&[&["part"], &["other"]]));
@@ -1258,8 +1774,8 @@ mod tests {
     #[test]
     fn 新しいロックがあれば止め古いロックは戻してから止める() {
         let f = base();
-        // 途中で止まった回: CS_日次状態 を書き替えたが、控えとロックが残っている
-        let started = now() - chrono::Duration::hours(1);
+        // 途中で止まった回 (別の起動): CS_日次状態 を書き替えたが、控えとロックが残っている
+        let started = now() - chrono::Duration::minutes(10);
         {
             let mut t = f.tabs.borrow_mut();
             let mut bk = t["CS_日次状態"].clone();
@@ -1279,12 +1795,12 @@ mod tests {
             );
         }
         let plan = vec![plan_for(&f, "CS_日次状態", &[&["part"], &["new"]])];
-        // 2 時間以内なら別の回が書いているとみなして触らない
-        let e = block(commit(&f, &plan, now())).unwrap_err();
+        // 30 分以内に更新があれば別の起動が書いているとみなして触らない
+        let e = block(commit(&f, &plan, now(), None)).unwrap_err();
         assert!(e.to_string().contains("別の回"), "{e}");
         assert_eq!(f.values("CS_日次状態"), v(&[&["part"], &["half"]]));
-        // 古ければ控えから戻して止める (今回は書かない)
-        let e = block(commit(&f, &plan, now() + chrono::Duration::hours(2))).unwrap_err();
+        // 長く更新が無ければ控えから戻して止める (今回は書かない)
+        let e = block(commit(&f, &plan, now() + chrono::Duration::hours(2), None)).unwrap_err();
         assert!(e.to_string().contains("戻しました"), "{e}");
         assert_eq!(f.values("CS_日次状態"), v(&[&["part"], &["old"]]));
         let names: Vec<String> = f.tabs.borrow().keys().cloned().collect();
@@ -1313,11 +1829,194 @@ mod tests {
             },
         );
         let plan = vec![plan_for(&f, "CS_日次状態", &[&["part"], &["new"]])];
-        let e = block(commit(&f, &plan, now() + chrono::Duration::days(3))).unwrap_err();
+        let e = block(commit(&f, &plan, now() + chrono::Duration::days(3), None)).unwrap_err();
         assert!(e.to_string().contains("HR_HR の記録ではありません"), "{e}");
         assert!(f.tabs.borrow().contains_key(LOCK_TAB));
         assert!(f.tabs.borrow().contains_key(&format!("{BACKUP}CS_取引")));
         assert_eq!(*f.batches.borrow(), 0);
+    }
+
+    /// 大きい表 (`CS_取引` は 1 行が長く、`CS_日次状態` はさらに大きい) を持つシート
+    fn big() -> Fake {
+        let long = "x".repeat(200);
+        let rows = |n: usize, tag: &str| -> Vec<Vec<Value>> {
+            let mut v = vec![vec![json!("deal_id"), json!("memo")]];
+            v.extend((0..n).map(|i| vec![json!(format!("{tag}{i}")), json!(long.clone())]));
+            v
+        };
+        let mut state = v(&[&["part"], &["old"]]);
+        state.extend((0..100).map(|_| vec![json!("y".repeat(300))]));
+        Fake::with(&[
+            ("CS_取引", rows(60, "old")),
+            ("CS_日次状態", state),
+            ("他のタブ", v(&[&["x"]])),
+        ])
+    }
+
+    fn state_old() -> Vec<Vec<Value>> {
+        let mut state = v(&[&["part"], &["old"]]);
+        state.extend((0..100).map(|_| vec![json!("y".repeat(300))]));
+        state
+    }
+
+    fn big_plan(f: &Fake, tag: &str) -> Vec<Planned> {
+        let long = "x".repeat(200);
+        let mut rows: Vec<Vec<String>> = vec![vec!["deal_id".into(), "memo".into()]];
+        rows.extend((0..60).map(|i| vec![format!("{tag}{i}"), long.clone()]));
+        let refs: Vec<Vec<&str>> = rows
+            .iter()
+            .map(|r| r.iter().map(String::as_str).collect())
+            .collect();
+        let slices: Vec<&[&str]> = refs.iter().map(Vec::as_slice).collect();
+        vec![
+            plan_for(f, "CS_取引", &slices),
+            plan_for(f, "CS_日次状態", &[&["part"], &["new"]]),
+        ]
+    }
+
+    #[test]
+    fn 大きい表は分けて貼り日次状態は名前の付け替えで入れ替える() {
+        let f = big();
+        // 1 回の写しは 6,000 字まで、複製は 20,000 字まで (Google が断る大きさの代わり)。
+        // CS_取引 (約 12,000 字) は一括では写せず、CS_日次状態 (約 30,000 字) は複製できない
+        *f.refuse_copy_chars.borrow_mut() = Some(6_000);
+        *f.refuse_dup_chars.borrow_mut() = Some(20_000);
+        let plan = big_plan(&f, "new");
+        // 線を小さくして試す: 3,000 字を超えるので分けて貼る
+        let r = block(commit_with(&f, &plan, now(), None, 3_000, 2_000.0)).unwrap();
+        assert_eq!(r.written.len(), 2);
+        assert_eq!(f.values("CS_取引")[60][0], json!("new59"));
+        assert_eq!(f.values("CS_日次状態"), v(&[&["part"], &["new"]]));
+        let names: Vec<String> = f.tabs.borrow().keys().cloned().collect();
+        assert_eq!(names, ["CS_取引", "CS_日次状態", "他のタブ"]);
+    }
+
+    #[test]
+    fn 分けて貼る途中で失敗しても控えから分けて戻す() {
+        let f = big();
+        *f.refuse_copy_chars.borrow_mut() = Some(6_000);
+        *f.refuse_dup_chars.borrow_mut() = Some(20_000);
+        let before = f.values("CS_取引");
+        let plan = big_plan(&f, "new");
+        // lock=1, add=2, 複製=3, 大きさと消す=4, 1 束目=5, 2 束目=6 で失敗
+        *f.fail_batch.borrow_mut() = Some((6, false, false));
+        let e = block(commit_with(&f, &plan, now(), None, 3_000, 2_000.0)).unwrap_err();
+        assert!(e.to_string().contains("戻しました"), "{e}");
+        assert_eq!(f.values("CS_取引"), before);
+        assert_eq!(f.values("CS_日次状態"), state_old());
+        let names: Vec<String> = f.tabs.borrow().keys().cloned().collect();
+        assert_eq!(names, ["CS_取引", "CS_日次状態", "他のタブ"]);
+    }
+
+    #[test]
+    fn 書いている途中で落ちても次に見直したときに戻す() {
+        let f = big();
+        *f.refuse_copy_chars.borrow_mut() = Some(6_000);
+        let before = f.values("CS_取引");
+        let plan = big_plan(&f, "new");
+        // 2 束目を貼ったところで落ちる (以後の呼び出しは全部失敗。戻せない)
+        *f.dead_after.borrow_mut() = Some(6);
+        let e = block(commit_with(&f, &plan, now(), None, 3_000, 2_000.0)).unwrap_err();
+        assert!(matches!(e, WriteError::RollbackFailed(_)), "{e}");
+        assert_ne!(f.values("CS_取引"), before);
+        // 起動し直した (落ちた回とは別の起動) ことにして、30 分以上たってから見直す
+        *f.dead_after.borrow_mut() = None;
+        set_lock_boot(&f, "前の起動");
+        let r = block(recover(&f, now() + chrono::Duration::minutes(31))).unwrap();
+        assert_eq!(r, Recovery::RolledBack);
+        assert_eq!(f.values("CS_取引"), before);
+        let names: Vec<String> = f.tabs.borrow().keys().cloned().collect();
+        assert_eq!(names, ["CS_取引", "CS_日次状態", "他のタブ"]);
+    }
+
+    /// ロックの記録の起動の印を書き替える (別の起動が残したことにする)
+    fn set_lock_boot(f: &Fake, boot: &str) {
+        let mut t = f.tabs.borrow_mut();
+        let lock = t.get_mut(LOCK_TAB).unwrap();
+        let mut rec: Value = serde_json::from_str(lock.values[0][0].as_str().unwrap()).unwrap();
+        rec["boot"] = json!(boot);
+        rec["updated_at"] = json!(now().to_rfc3339());
+        lock.values = vec![vec![json!(rec.to_string())]];
+    }
+
+    #[test]
+    fn 別の起動のロックは更新が新しければ待ち古ければ戻す() {
+        let f = base();
+        let plan = vec![plan_for(&f, "CS_日次状態", &[&["part"], &["new"]])];
+        // 付け替えの直後に落ちる (以後の put・batch は全部失敗)
+        *f.dead_after.borrow_mut() = Some(3);
+        *f.dead_puts.borrow_mut() = true;
+        assert!(block(commit(&f, &plan, now(), None)).is_err());
+        *f.dead_puts.borrow_mut() = false;
+        *f.dead_after.borrow_mut() = None;
+        set_lock_boot(&f, "新しい起動");
+        assert_eq!(f.values("CS_日次状態"), v(&[&["part"], &["new"]]));
+        // 新旧の起動が重なる間 (更新から 5 分): 書いている途中かもしれないので触らない
+        let r = block(recover(&f, now() + chrono::Duration::minutes(5))).unwrap();
+        assert_eq!(r, Recovery::Busy);
+        assert_eq!(f.values("CS_日次状態"), v(&[&["part"], &["new"]]));
+        // 30 分以上更新が無い: 名前を戻して前の中身にする
+        let r = block(recover(&f, now() + chrono::Duration::minutes(40))).unwrap();
+        assert_eq!(r, Recovery::RolledBack);
+        assert_eq!(f.values("CS_日次状態"), v(&[&["part"], &["old"]]));
+        let names: Vec<String> = f.tabs.borrow().keys().cloned().collect();
+        assert_eq!(names, ["CS_取引", "CS_日次状態", "他のタブ"]);
+    }
+
+    #[test]
+    fn ロックを作った応答や片付けの応答が失われても読み直して続ける() {
+        // ロックを作った応答が失われる (入っている)
+        let f = base();
+        let plan = vec![plan_for(&f, "CS_日次状態", &[&["part"], &["new"]])];
+        *f.fail_batch.borrow_mut() = Some((1, true, true));
+        block(commit(&f, &plan, now(), None)).unwrap();
+        assert_eq!(f.values("CS_日次状態"), v(&[&["part"], &["new"]]));
+        assert!(!f.tabs.borrow().contains_key(LOCK_TAB));
+        // 片付け (lock=1, add=2, 付け替え=3, 片付け=4) の応答が失われる (入っている)
+        let f = base();
+        let plan = vec![plan_for(&f, "CS_日次状態", &[&["part"], &["new"]])];
+        *f.fail_batch.borrow_mut() = Some((4, true, true));
+        block(commit(&f, &plan, now(), None)).unwrap();
+        let names: Vec<String> = f.tabs.borrow().keys().cloned().collect();
+        assert_eq!(names, ["CS_取引", "CS_日次状態", "他のタブ"]);
+    }
+
+    #[test]
+    fn 書き終えた印のある残りは戻さず片付けるだけ() {
+        let f = base();
+        let plan = vec![plan_for(&f, "CS_日次状態", &[&["part"], &["new"]])];
+        // lock=1, add=2, 付け替え=3。片付け (batch の 4 回目) から先が全部失敗する (書き終えた印の put は入る)
+        *f.dead_after.borrow_mut() = Some(3);
+        let e = block(commit(&f, &plan, now(), None)).unwrap_err();
+        assert!(matches!(e, WriteError::RollbackFailed(_)), "{e}");
+        *f.dead_after.borrow_mut() = None;
+        let lock = f.tabs.borrow()[LOCK_TAB].values[0][0].clone();
+        let rec: Value = serde_json::from_str(lock.as_str().unwrap()).unwrap();
+        assert_eq!(rec["done"], json!(true));
+        let r = block(recover(&f, now())).unwrap();
+        assert_eq!(r, Recovery::Cleaned);
+        assert_eq!(f.values("CS_日次状態"), v(&[&["part"], &["new"]]));
+        let names: Vec<String> = f.tabs.borrow().keys().cloned().collect();
+        assert_eq!(names, ["CS_取引", "CS_日次状態", "他のタブ"]);
+    }
+
+    #[test]
+    fn 書く段の時間の上限を過ぎたら次の表に進まず戻す() {
+        let f = base();
+        let before = f.values("CS_取引");
+        let plan = vec![
+            plan_for(
+                &f,
+                "CS_取引",
+                &[&["deal_id", "amount", "is_active"], &["9", "1", "TRUE"]],
+            ),
+            plan_for(&f, "CS_日次状態", &[&["part"], &["new"]]),
+        ];
+        let past = std::time::Instant::now() - Duration::from_secs(1);
+        let e = block(commit(&f, &plan, now(), Some(past))).unwrap_err();
+        assert!(e.to_string().contains("時間の上限"), "{e}");
+        assert_eq!(f.values("CS_取引"), before);
+        assert!(!f.tabs.borrow().contains_key(LOCK_TAB));
     }
 
     #[test]
@@ -1325,7 +2024,7 @@ mod tests {
         let f = base();
         for name in ["CS_メール履歴", "他のタブ"] {
             let plan = vec![plan_for(&f, name, &[&["a"], &["b"]])];
-            assert!(block(commit(&f, &plan, now())).is_err());
+            assert!(block(commit(&f, &plan, now(), None)).is_err());
         }
         assert!(!f.tabs.borrow().contains_key(LOCK_TAB));
     }
