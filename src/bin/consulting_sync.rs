@@ -2396,8 +2396,9 @@ async fn ai_trial(file: &str, out: &str, caps: &str) {
                 tokio::select! {
                     v = &mut work => break v,
                     _ = tick.tick() => eprintln!(
-                        "[ai trial] {stage} 呼び出し {} 回目まで",
-                        mm.calls.load(std::sync::atomic::Ordering::Relaxed)
+                        "[ai trial] {stage} 呼び出し {} 回目まで {:?}",
+                        mm.calls.load(std::sync::atomic::Ordering::Relaxed),
+                        mm.stats.lock().map(|v| v.clone()).unwrap_or_default()
                     ),
                 }
             };
