@@ -1718,7 +1718,15 @@ fn placement_jobs_are_posted_as_placement() {
         };
         let list: Vec<TransferField> = fields.values().cloned().collect();
         assert_eq!(permit(&list), ["aidem", "jmty"].contains(&id), "{id}");
-        let text = format!("{}\n許可番号：00-ユ-000000", values[key]);
+        // 紹介先の会社の説明にある言葉では、書いたことにしない。
+        let text = format!("{}\n事業内容：職業紹介（許可番号あり）", values[key]);
+        values.insert(key.into(), text);
+        assert_eq!(
+            permit(&review(id, &s, &values, &ng()).unwrap()),
+            ["aidem", "jmty"].contains(&id),
+            "{id}"
+        );
+        let text = format!("{}\n紹介会社の許可番号：00-ユ-000000", values[key]);
         values.insert(key.into(), text);
         assert!(!permit(&review(id, &s, &values, &ng()).unwrap()), "{id}");
         // 設定に許可番号があれば、書く欄のある媒体に入れる。
@@ -1800,6 +1808,26 @@ fn placement_jobs_are_posted_as_placement() {
         let (values, fields) = made(id, &s);
         assert!(
             values[key].is_empty() && !fields[key].stops.is_empty(),
+            "{id}"
+        );
+    }
+}
+#[test]
+fn placement_without_a_notice_is_still_written() {
+    let mut s = source();
+    s.row.insert("雇用形態".into(), "職業紹介（正社員）".into());
+    for id in ["aidem", "airwork", "jmty", "rikurozi"] {
+        let (values, fields) = made(id, &s);
+        assert!(
+            values
+                .values()
+                .any(|v| v.contains("※本求人は職業紹介求人です。")),
+            "{id}"
+        );
+        assert!(
+            !fields
+                .values()
+                .any(|f| f.stops.iter().any(|c| c.contains("であることを書いて"))),
             "{id}"
         );
     }

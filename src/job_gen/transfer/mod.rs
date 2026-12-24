@@ -1074,16 +1074,20 @@ fn must_fields(m: &Medium, source: &Source) -> BTreeSet<&'static str> {
 /// 必ず書く内容のうち、書かれていないもの（出す欄, 理由）。専用の欄の空欄は [`field_checks`] と、その欄の理由で出る。
 fn missing(m: &Medium, source: &Source, values: &Row) -> Vec<(&'static str, Check)> {
     let get = |key: &str| values.get(key).map(|v| v.trim()).unwrap_or("");
-    let placement = |word: &str, text: &str| {
-        (source.placement() && !get(m.placement.text).contains(word)).then(|| {
+    // 会社の紹介の「職業紹介の許可番号あり」などを、書いたことにしない。行ごとに見る。
+    let placement = |written: fn(&str) -> bool, text: &str| {
+        (source.placement() && !get(m.placement.text).lines().any(written)).then(|| {
             let text = text.to_owned();
             (m.placement.text, Check { text, stop: true })
         })
     };
     let permit = m.placement.permit.then(|| {
         placement(
-            "許可番号",
-            "紹介会社の許可番号が元の求人にも設定にもありません。「紹介会社の許可番号：」と書いて、人が入れてください。",
+            |line| {
+                line.split_once("紹介会社の許可番号")
+                    .is_some_and(|(_, v)| permit_number(v.trim_start_matches(['：', ':', ' ', '　'])).is_some())
+            },
+            "紹介会社の許可番号が元の求人にも設定にもありません。「紹介会社の許可番号：00-ユ-000000」の形で、人が入れてください。",
         )
     });
     MUST_WRITE
@@ -1108,7 +1112,12 @@ fn missing(m: &Medium, source: &Source, values: &Row) -> Vec<(&'static str, Chec
             Some((key, Check { text, stop }))
         })
         .chain(placement(
-            "職業紹介",
+            |line| {
+                ["本求人は職業紹介", "職業紹介求人", "職業紹介の求人"]
+                    .iter()
+                    .any(|w| line.contains(w))
+                    || (line.contains("職業紹介") && agency_line(line))
+            },
             "元の求人は職業紹介の求人です。職業紹介の求人であることを書いてください。",
         ))
         .chain(permit.flatten())
