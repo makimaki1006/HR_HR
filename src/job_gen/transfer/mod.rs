@@ -63,6 +63,9 @@ pub struct Source {
     /// 候補を入れる仕組みより前に作った案では None で、候補を入れない。
     #[serde(default)]
     pub hints: Option<candidate::Hints>,
+    /// 候補を集めたときの、転載先のログイン ID。アカウントを決めない媒体と、決まらなかった案では空。
+    #[serde(default)]
+    pub hints_login: String,
 }
 /// 直接の募集として載せる媒体で、残っていたら止めるものを見つけるための控え。
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1700,8 +1703,15 @@ pub fn review(
     let cross = (m.cross)(values);
     let mut absent = missing(m, source, values);
     let required = must_fields(m, source);
+    let fields = (m.fields)();
+    // ほかの欄に年齢の指摘がある案では、「年齢で絞る文は見つかりません」をまとめて確かめない。
+    let age_elsewhere = fields.iter().any(|f| {
+        f.options.is_empty()
+            && f.key != "age_limit_reason"
+            && values.get(f.key).is_some_and(|v| mentions_age(v, ng))
+    });
     Some(
-        (m.fields)()
+        fields
             .iter()
             .map(|f| {
                 let need = if required.contains(f.key) {
@@ -1714,6 +1724,18 @@ pub fn review(
                 // 人が候補を消す・変えた欄は、候補の無い空欄として確かめる（元の求人に書いてある値ではないため）。
                 if made.basis.is_some() && made.value != value {
                     made = (f.make)(source);
+                }
+                if f.key == "age_limit" && age_elsewhere {
+                    if let Some(basis) = made.basis.take_if(|b| !b.weak) {
+                        made = Made::candidate(
+                            made.value,
+                            Basis {
+                                weak: true,
+                                ask: "ただし、ほかの欄に年齢の指摘があります。その文が応募を絞るものでないかを確かめてください。".into(),
+                                ..basis
+                            },
+                        );
+                    }
                 }
                 let mut checks = field_checks(m, f, need, &made, &value, source, &facts, ng);
                 for (_, reason) in cross.iter().filter(|(key, _)| *key == f.key) {
@@ -1901,6 +1923,16 @@ fn field_checks(
         add(true, reason);
     }
     out
+}
+/// 年齢の指摘（使えない表現・呼びかけの書き方）が出る文か。
+fn mentions_age(value: &str, ng: &NgRules) -> bool {
+    narrowing_lines(value)
+        .iter()
+        .any(|(what, _)| *what == CALLS_AGE)
+        || ng
+            .detect(&without_allowed(value))
+            .iter()
+            .any(|v| v.reason == "年齢差別")
 }
 /// 直し方の案。使えない表現の種類ごとに 1 つ。言い換えの文は作らず、どう直すかだけを言う。
 fn advice(value: &str, checks: &[String], ng: &NgRules) -> String {

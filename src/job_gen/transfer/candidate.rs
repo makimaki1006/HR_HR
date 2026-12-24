@@ -1,6 +1,7 @@
 //! 空欄の項目に入れる候補（人が直す欄を減らすため）。候補は必ず「要確認」として、出どころと根拠の文を添えて出す。
 //! 出どころは 3 つ。
 //! 1. 同じ顧客の前の案で人が決めた値（[`carry`]）。元の求人の書き方と条件が同じ欄だけ。
+//!    転載先のアカウントを決める媒体では、アカウントが同じ案だけを呼び出し側が渡す。
 //! 2. 元の求人の文（媒体の [`Medium::guess`]）。根拠の文が元の求人に無いものは作らない。
 //! 3. 同じ顧客のいまの AirWork の求人（媒体の側で [`Hint`] にする）。
 //!
@@ -51,8 +52,27 @@ pub struct Prior {
     pub by: String,
     /// 画面に出す日付（「12月24日」）。
     pub on: String,
-    /// 人が全部を見て確認した案か。違えば、人が入れたと分かる値だけを使う。
-    pub confirmed: bool,
+    pub seen: Seen,
+}
+/// 前の案の確認の印。画面の表示と同じ条件で決める。上ほど先に使う。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Seen {
+    /// いまの中身を人が全部見て確認し、期限も切れていない。
+    Confirmed,
+    /// 確認した中身のままだが、期限が切れている。弱い候補にする。
+    Expired,
+    /// 確認していないか、確認のあとで中身が変わった。人が入れたと分かる値だけを、弱い候補にする。
+    Draft,
+}
+impl Seen {
+    /// 「○○さんが○月○日に」の続き。
+    pub fn did(self) -> &'static str {
+        match self {
+            Self::Confirmed => "確認",
+            Self::Expired => "確認、いまは期限切れ",
+            Self::Draft => "入力、まだ確認前",
+        }
+    }
 }
 
 /// 項目の値。元の求人から写せればその値、写せなければ候補。候補も無ければ空欄と理由。
@@ -82,9 +102,17 @@ pub(super) enum Same {
     Never,
     /// 並べた列の値がどれも同じときだけ引き継ぐ。
     Columns(&'static [&'static str]),
+    /// 事業所ごとに違うことがある項目（応募の知らせ先など）。列の条件に加えて、勤務地の住所が
+    /// 番地まで同じと言えなければ、弱い候補にする。
+    Office(&'static [&'static str]),
 }
 /// [`Same::Columns`] で、勤務地の住所を表す名前。
 pub(super) const ADDRESS: &str = "住所";
+/// 番地まで書かれた、同じ住所か。市区町村までの住所が同じだけでは、同じ事業所とは言えない。
+fn same_office(a: &Source, b: &Source) -> bool {
+    let (a, b) = (key(&a.place()), key(&b.place()));
+    a == b && a.contains(|c: char| c.is_ascii_digit())
+}
 
 /// 同じ顧客の前の案から、人が決めた値を引き継ぐ。元の求人で決められない理由（元の文を含む）が同じで、
 /// [`Medium::same`] の列も同じ欄だけ。`priors` は新しい順。
@@ -103,16 +131,17 @@ fn carry(medium_id: &str, source: &Source, priors: &[Prior]) -> Hints {
         }
     };
     // 確認済みの案を先に見る（それぞれの中は新しい順のまま）。
-    let order = priors
-        .iter()
-        .filter(|p| p.confirmed)
-        .chain(priors.iter().filter(|p| !p.confirmed));
+    let mut order: Vec<&Prior> = priors.iter().collect();
+    order.sort_by_key(|p| p.seen);
     for prior in order {
         let before = prior.source.for_medium(m);
+        let office = same_office(&now, &before);
         let value = |k: &str| prior.values.get(k).map_or("", |v| v.trim());
         for f in fields.iter().filter(|f| f.kind != Kind::Text) {
-            let Same::Columns(same) = (m.same)(f.key) else {
-                continue;
+            let (same, by_office) = match (m.same)(f.key) {
+                Same::Never => continue,
+                Same::Columns(same) => (same, same.contains(&ADDRESS)),
+                Same::Office(same) => (same, true),
             };
             let (a, b) = ((f.make)(&now), (f.make)(&before));
             if out.contains_key(f.key)
@@ -123,20 +152,27 @@ fn carry(medium_id: &str, source: &Source, priors: &[Prior]) -> Hints {
                 || a.reason != b.reason
                 || same.iter().any(|c| column(&now, c) != column(&before, c))
                 // 確認していない案では、入れた候補がそのまま残っているだけの値を使わない。
-                || !prior.confirmed && made(m, f, &before).value == value(f.key)
+                || prior.seen == Seen::Draft && made(m, f, &before).value == value(f.key)
             {
                 continue;
             }
+            let other = by_office && !office;
             let basis = |label: &str| Basis {
-                origin: if prior.confirmed {
-                    format!("前の案。{}さんが{}に確認{label}", prior.by, prior.on)
-                } else {
+                origin: format!(
+                    "前の案。{}さんが{}に{}{label}",
+                    prior.by,
+                    prior.on,
+                    prior.seen.did()
+                ),
+                weak: other || prior.seen != Seen::Confirmed,
+                ask: if other {
                     format!(
-                        "前の案。{}さんが{}に入力、まだ確認前{label}",
-                        prior.by, prior.on
+                        "前の案の勤務地は「{}」で、同じ事業所とは言い切れません。この求人でも同じかを確かめてください。",
+                        before.place()
                     )
+                } else {
+                    String::new()
                 },
-                weak: !prior.confirmed,
                 ..Basis::default()
             };
             let mut put = |k: &str, label: &str| {
@@ -173,6 +209,20 @@ pub fn collect(medium_id: &str, source: &Source, bodies: &[String], priors: &[Pr
     }
     out.extend(carry(medium_id, source, priors));
     out
+}
+
+/// 案を作ったあとで転載先のアカウントが変わったとき、アカウントをもとに入れた候補を 1 つずつ見る側にする。
+pub fn mind_account(source: &mut Source, login_id: &str) {
+    if source.hints_login.is_empty() || source.hints_login == login_id {
+        return;
+    }
+    for (key, hint) in source.hints.iter_mut().flatten() {
+        // 住所から引いた郵便番号は、アカウントによらない。
+        if hint.decided || key != "working_location_postcode" {
+            hint.basis.weak = true;
+            hint.basis.ask = "この案を作ったときとログイン ID が違います。いまのアカウントでも同じかを確かめてください。".into();
+        }
+    }
 }
 
 /// 住所を比べるための形。

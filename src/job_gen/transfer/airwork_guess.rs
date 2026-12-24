@@ -16,21 +16,26 @@ const TITLES: &[(&str, &str, bool)] = &[
     ("e1ff7", "提案スタッフ", true),
     ("d6d23", "航空機.*整備", false),
     ("b5010", "(?:介護|福祉|デイ|施設).*送迎|送迎.*(?:介護|福祉|デイ|施設)", false),
+    ("0629b", "(?:タクシー|ハイヤー|バス|トラック).*(?:整備|車検)", true),
     ("fb48e", "タクシー|ハイヤー", false),
     ("ef58f", "バス.*(?:ドライバー|運転[手士])", false),
     ("ffb1f", "役員.*(?:ドライバー|運転手)", false),
     ("0d65d", "ローリー", false),
+    ("0d65d", "燃料.*(?:ドライバ|運転|配送)", true),
     ("5a276", "物流事務|物流.*事務|購買事務|配車事務", false),
     ("4e1cd", "配車|運行管理|運行.*管理", false),
     ("0fd64", "コールセンター.*(?:管理|リーダー|SV)", false),
     ("68be2", "インバウンド|コールセンター", false),
     ("eff29", "引越.*ドライバー", false),
-    ("51dd8", "(?:ダンプ|ミキサー|レッカー|回送|ごみ|ゴミ|廃棄物|トレーラー|コンテナ|送迎|収集).*(?:ドライバ|運転|配送)", true),
+    ("51dd8", "(?:ダンプ|ミキサー|コンクリート|生コン|リサイクル|回収|レッカー|回送|ごみ|ゴミ|廃棄物|トレーラー|コンテナ|送迎|収集).*(?:ドライバ|運転|配送)", true),
     ("928b9", "(?:長距離|中距離|幹線).*(?:ドライバ|運転|配送|輸送)", false),
     ("16865", "フォークリフト|リーチリフト|立ちフォーク|フォーク作業", false),
-    ("0629b", "自動車.*(?:整備|メンテナンス)|整備士|車検|車両整備|タイヤ.*(?:組|交換)|整備スタッフ", false),
+    ("0629b", "(?:自動車|車両|大型車).*(?:整備|メンテナンス)|整備士|車検", false),
+    ("0629b", "整備スタッフ|タイヤ.*(?:組|交換)", true),
     ("eff29", "大型.*(?:ドライバ|運転|配送)", true),
-    ("eff29", "ドライバ|配送(?:員|スタッフ|職)|運転手|集荷", false),
+    ("eff29", "(?:配送|配達|宅配|集配|集荷|ルート|トラック|輸送|運搬|トン|[0-9]t).*(?:ドライバ|運転手)|ドライバ.*(?:配送|配達|宅配|集配|集荷|輸送|運搬)|配送(?:員|スタッフ|職)|集荷", false),
+    // 何を運ぶのかが分からない運転の仕事（ロードサービス・先導車など）は「その他」にして見てもらう。
+    ("51dd8", "ドライバ|運転手", true),
     ("93924", "社内SE|情シス|情報シス", false),
     ("0d39d", "学童|児童クラブ", false),
     ("42110", "保育士", false),
@@ -78,10 +83,14 @@ const TITLES: &[(&str, &str, bool)] = &[
     ("757e1", "経理", false),
     ("6b745", "総務", false),
     ("1d7c0", "人事事務|労務事務", false),
-    ("e7323", "生産管理|製造管理", false),
+    ("e7323", "生産管理", false),
+    // 「製造管理」は、管理職のことも、機械の操作のこともある。
+    ("e7323", "製造管理", true),
     ("75623", "(?:工場|現場).*事務", true),
     ("a271f", "受付", true),
-    ("4e64b", "事務|オフィスワーク|データ入力", false),
+    ("ed6ec", "(?:調剤|薬局).*事務", false),
+    ("4e64b", "配送.*事務|建築.*事務|オフィスワーク", true),
+    ("4e64b", "事務|データ入力", false),
     ("705a4", "(?:倉庫|在庫|入出荷|物流センター).*管理", false),
     ("8eded", "倉庫|ピッキング|入出荷|出荷|仕分|荷受|物流センター", false),
     ("dcacb", "警備|交通誘導", false),
@@ -114,7 +123,8 @@ const TITLES: &[(&str, &str, bool)] = &[
     ("db602", "(?:機械|精密|工具|金型|部品).*(?:製造|組立|加工|オペレーター|組付)|(?:製造|組立|加工).*機械|マシンオペレーター|マシニング|旋盤", true),
     ("c0366", "溶接|板金|プレス", true),
     ("ec171", "製造|組立|加工|オペレーター|ライン作業|軽作業.*工場|工場.*(?:作業|スタッフ)", true),
-    ("750ad", "鳶|とび|大工|左官|電気工事|配管(?:工|作業|スタッフ)|内装工|解体|重機|クレーン|土工|足場|舗装|防水|塗装|設置工事|高所作業|型枠|鉄筋工|造園", false),
+    ("750ad", "鳶|とび|大工|左官|電気工事|配管(?:工|作業|スタッフ)|内装工|解体|重機|クレーン|土工|足場|舗装|防水|設置工事|高所作業|型枠|鉄筋工|造園", false),
+    ("750ad", "塗装", true),
     ("8eded", "軽作業|梱包|検品", true),
     ("b1855", "清掃", false),
     ("e67ec", "携帯", false),
@@ -221,7 +231,10 @@ fn occupation(s: &Source) -> Option<Made> {
     });
     let title: String = s.get("案件名").nfkc().collect();
     // 「製造業の社内SE」の「製造業の」のように、勤め先の業種を言っている所は仕事の名前ではない。
-    let work = title.replace("製造業の", "").replace("倉庫業の", "");
+    // 「新幹線」「鉄道」は、幹線輸送・鉄鋼の仕事と読み違えるので除く。
+    let work = ["製造業の", "倉庫業の", "新幹線", "鉄道"]
+        .iter()
+        .fold(title, |t, w| t.replace(w, ""));
     let (words, id, weak) = RULES.iter().find(|(words, ..)| words.is_match(&work))?;
     // ほかの職種の決まりにも当たる、または当たった言葉のほかに役割の言葉があれば、弱い候補にする。
     const ROLES: &[&str] = &[
@@ -235,8 +248,84 @@ fn occupation(s: &Source) -> Option<Made> {
         "検品",
         "販売",
         "接客",
+        "板金",
+        "溶接",
+        "架装",
+        "塗装",
+        "修理",
+        "点検",
+        "製造",
+        "加工",
+        "組立",
+        "設備",
+        "運転",
+        "ドライバ",
+        "フォーク",
+        "荷役",
+        "CAD",
+        "切削",
+        "金型",
+        "製作",
+        "洗浄",
+        "運営",
+        "土木",
+        "パッケージ",
+        "社内IT",
+        "幹部",
+        "所長",
+        "主任",
+        "責任者",
+        "リーダー",
+        "マネージャー",
+        "マネジメント",
+        "労務",
+        // 「食品メーカーへの営業」のように、相手先の業種を言っている案件名。
+        "メーカーへの",
+        "向けの",
     ];
+    // 「電気設備設計／機械設備設計」のように並べて書いた仕事が、違う職種になるか。
+    let first = |part: &str| {
+        RULES
+            .iter()
+            .find(|(w, ..)| w.is_match(part))
+            .map(|(_, id, _)| *id)
+    };
+    let two_jobs = work
+        .split(['/', '・', '、', ',', '&', '+', '|', '･'])
+        .filter_map(first)
+        .any(|other| other != *id);
+    // 案件名と合っていても、仕事内容に違う仕事が書いてあれば、弱い候補にする（「倉庫内作業」で部品の溶接など）。
+    static OTHER_WORK: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"製造(?:業務|作業)?(?:全般)?を(?:お任せ|担当|お願い|サポート)|製造(?:業務|サポートスタッフ)|(?:を|の)製造する工場で|製造会社の構内",
+            r"|組み?立て?|溶接|金型|運行管理|秘書|労務|ヘルプデスク|購買|発注処理|図面作成|物流サービス|袋詰め|スタッフの管理や|チルド食品を",
+        ))
+        .expect("regex")
+    });
+    // 製造・加工の職種では、組立・溶接・袋詰めなどは仕事の一部。
+    let making = ["製造", "加工", "整備", "調理"]
+        .iter()
+        .any(|w| words.as_str().contains(w));
+    let job: String = s.get("仕事内容").nfkc().collect();
+    let other_work = OTHER_WORK.find_iter(&job).any(|m| {
+        let m = m.as_str();
+        let part = ["組", "溶接", "袋詰め", "製造"]
+            .iter()
+            .any(|w| m.starts_with(w))
+            || m.contains("製造する");
+        !(making && part) && !work.contains(m) && !words.as_str().contains(m)
+    });
+    // 「配送」でも、廃棄物の回収・ダンプ・現金輸送・長距離が中心の求人は、別の職種が合うことがある。
+    static OTHER_HAUL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"廃棄物|スクラップ|ダンプ|現金輸送|観光バス|長距離(?:メイン|中心|の配送)|[・~〜]長距離(?:配送)?[(をの]",
+        )
+        .expect("regex")
+    });
+    let other_work = other_work || *id == "eff29" && OTHER_HAUL.is_match(&job);
     let weak = *weak
+        || two_jobs
+        || other_work
         || RULES
             .iter()
             // バス・タクシーなどの運転手は、運転手全般の決まりにも当たるだけなので弱くしない。
@@ -321,6 +410,7 @@ fn smoking_place_guess(s: &Source) -> Option<Made> {
         "喫煙ブース",
         "分煙",
     ]);
+    // 「屋内原則禁煙」は区分の名前で、喫煙室の有無は分からない。これだけでは候補にしない。
     let principle = has(&["屋内原則禁煙"]);
     let site = has(&[
         "敷地内禁煙",
@@ -358,16 +448,6 @@ fn smoking_place_guess(s: &Source) -> Option<Made> {
             &text,
             true,
             "喫煙できる場所が屋内かを確かめてください。",
-        );
-    }
-    if principle && !has(&["屋内禁煙", "全面禁煙"]) {
-        // 「屋内原則禁煙」は、喫煙専用室などを除いて禁煙という区分の名前。
-        return from(
-            "03",
-            "受動喫煙対策",
-            &text,
-            true,
-            "「屋内原則禁煙」は、屋内に喫煙室がある職場の書き方です。喫煙室が無ければ選び直してください。",
         );
     }
     None
@@ -587,10 +667,24 @@ const VARIES: &[&str] = &[
 fn style(s: &Source) -> Option<Made> {
     let time = s.get("勤務時間");
     let merit = s.get("メリット");
-    let all = plain(&format!("{time}\n{merit}\n{}", s.holidays()));
+    let holidays = s.holidays();
+    let all = plain(&format!("{time}\n{merit}\n{holidays}"));
+    // 「シフト休」「週休2日（シフト制）」は休みの決め方で、勤務形態ではない。
+    static REST_DAY: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"シフト休|週休|公休|休日|休暇|休み|日休").expect("regex")
+    });
+    let rest_day = |l: &str| REST_DAY.is_match(l) && !l.contains("勤務") && bands(l).is_empty();
+    let line_of = |word: &str| {
+        let holidays = if word == "シフト" { "" } else { &holidays };
+        [time, merit, holidays]
+            .into_iter()
+            .flat_map(|t| t.split(['\n', ',']))
+            .find(|l| plain(l).contains(word) && !(word == "シフト" && rest_day(l)))
+            .map(|l| l.trim().to_owned())
+    };
     let kinds: Vec<(&str, &str)> = [("固定時間", "01"), ("シフト", "02"), ("変形労働", "03")]
         .into_iter()
-        .filter(|(w, _)| all.contains(w))
+        .filter(|(w, _)| line_of(w).is_some())
         .collect();
     let other = ["フレックス", "裁量", "みなし労働", "交替", "交代"]
         .iter()
@@ -602,12 +696,7 @@ fn style(s: &Source) -> Option<Made> {
     };
     match kinds.as_slice() {
         [(word, code)] if !other => {
-            let line = [time, merit, &s.holidays()]
-                .into_iter()
-                .flat_map(|t| t.split(['\n', ',']))
-                .find(|l| plain(l).contains(word))
-                .map(str::trim)?
-                .to_owned();
+            let line = line_of(word)?;
             let bands = bands(time);
             // 「固定時間制」と書いてあっても時間帯が 2 つ以上なら、確かめてもらう。
             let ask = if *code == "01" && bands.len() > 1 {
@@ -871,10 +960,11 @@ fn trial(s: &Source, key: &str) -> Option<Made> {
 }
 
 /// 前の案から引き継ぐ条件。勤務地で変わるものは住所、雇用形態で変わるものは雇用形態が同じときだけ。
+/// 応募の知らせ先・出向は、同じアカウントでも事業所で違うことがある。
 pub(super) fn same(key: &str) -> Same {
     Same::Columns(match key {
-        "contact_email" | "entry_form_type" => &[],
-        "job_assignment_system" => &["雇用形態"],
+        "contact_email" | "entry_form_type" => return Same::Office(&[]),
+        "job_assignment_system" => return Same::Office(&["雇用形態"]),
         "commuting_allowance_type" | "others_allowance_type" => &["雇用形態", "給与形態"],
         "social_insurance_health"
         | "social_insurance_wp"

@@ -1,4 +1,5 @@
 //! 例の求人はすべて作り物。
+use super::candidate::Seen;
 use super::*;
 
 fn ng() -> NgRules {
@@ -51,6 +52,7 @@ fn source() -> Source {
         airwork_direct: true,
         direct: None,
         hints: None,
+        hints_login: String::new(),
     }
 }
 fn made(medium: &str, s: &Source) -> (Row, BTreeMap<String, TransferField>) {
@@ -2472,7 +2474,7 @@ fn hinted(edit: &[(&str, &str)]) -> Source {
 #[test]
 fn candidates_show_the_words_they_came_from_and_never_change_old_drafts() {
     let edit = [
-        ("受動喫煙対策", "屋内原則禁煙"),
+        ("受動喫煙対策", "屋内分煙"),
         ("メリット", "主婦（夫）活躍中,制服貸与"),
     ];
     let new = hinted(&edit);
@@ -2481,9 +2483,9 @@ fn candidates_show_the_words_they_came_from_and_never_change_old_drafts() {
     assert_eq!(values["smoking_section_type"], "03");
     let smoking = &fields["smoking_section_type"];
     let basis = smoking.basis.as_ref().unwrap();
-    assert_eq!((basis.text.as_str(), basis.weak), ("屋内原則禁煙", true));
+    assert!(basis.weak && basis.text == "屋内分煙");
     assert!(smoking.stops.is_empty() && smoking.original.is_empty());
-    assert!(smoking.checks[0].contains("「屋内原則禁煙」"));
+    assert!(smoking.checks[0].contains("「屋内分煙」"));
     // 性別: 男女の両方を並べた書き方は、絞っていない候補にして見てもらう。
     let gender = fields["gender_restrictions"].basis.as_ref().unwrap();
     assert_eq!(
@@ -2507,7 +2509,7 @@ fn candidates_show_the_words_they_came_from_and_never_change_old_drafts() {
 
 #[test]
 fn a_person_who_empties_or_changes_a_candidate_is_checked_as_usual() {
-    let s = hinted(&[("受動喫煙対策", "屋内原則禁煙")]);
+    let s = hinted(&[("受動喫煙対策", "屋内分煙")]);
     let mut values = initial_values("airwork", &s).unwrap();
     let field = |values: &Row| {
         review("airwork", &s, values, &ng())
@@ -2539,6 +2541,8 @@ fn doubtful_sources_do_not_become_candidates() {
         "smoking_section_type",
     );
     blank(&[("受動喫煙対策", "屋内禁煙")], "smoking_section_type");
+    // 「屋内原則禁煙」は区分の名前で、喫煙室があるとは言えない。
+    blank(&[("受動喫煙対策", "屋内原則禁煙")], "smoking_section_type");
     blank(&[("応募資格", "45歳以下の方")], "age_limit");
     blank(&[("応募資格", "主婦歓迎")], "gender_restrictions");
     blank(
@@ -2588,6 +2592,34 @@ fn hours_written_differently_in_another_item_are_shown_together() {
         .clone()
         .unwrap();
     assert!(style.weak && style.ask.contains("書かれていません"));
+    // 休みの決め方の「シフト」は、シフト制の根拠にしない。
+    for rest in [
+        ("メリット", "シフト休,制服貸与"),
+        ("自由項目1の内容", "週休2日制（シフト制）"),
+    ] {
+        let (values, _) = made("airwork", &hinted(&[time, rest]));
+        assert_eq!(values["working_style"], "01", "{rest:?}");
+    }
+    let (values, _) = made("airwork", &hinted(&[time, ("メリット", "シフト制")]));
+    assert_eq!(values["working_style"], "02");
+}
+
+/// ほかの欄に年齢の指摘があるときは、年齢の「なし」をまとめて確かめる側に入れない。
+#[test]
+fn no_age_limit_is_looked_at_alone_when_another_item_mentions_an_age() {
+    let s = hinted(&[(
+        "仕事内容",
+        "荷物の仕分け。20代〜50代まで活躍中\n変更の範囲：変更なし",
+    )]);
+    let (mut values, fields) = made("airwork", &s);
+    let basis = fields["age_limit"].basis.as_ref().unwrap();
+    assert!(basis.weak && basis.ask.contains("ほかの欄"));
+    assert!(fields["age_limit"].checks[0].contains("ほかの欄"));
+    // その文を直せば、元の扱いに戻る。
+    values.insert("description".into(), "荷物の仕分け".into());
+    let after = review("airwork", &s, &values, &ng()).unwrap();
+    let after = after.into_iter().find(|f| f.key == "age_limit").unwrap();
+    assert!(!after.basis.unwrap().weak);
 }
 
 #[test]
@@ -2606,8 +2638,26 @@ fn a_job_title_with_two_roles_is_a_weak_candidate() {
         "食品包装用のフィルム製造スタッフ",
         "食品工場の検品スタッフ",
         "食品工場の工場長候補",
+        "大型車両の板金工（タンクローリーの架装）",
+        "ロードサービスのドライバー",
+        "先導車ドライバー",
+        "設備整備スタッフ",
+        "タクシーの整備スタッフ",
+        "電気設備設計／機械設備設計",
+        "施工管理（土木／建築）",
+        "半導体装置のCADオペレーター",
     ] {
         assert!(weak(title), "{title}");
+    }
+    // 案件名がはっきりしていても、仕事内容に違う仕事が書いてあれば弱い候補。
+    for (title, job) in [
+        ("倉庫内作業スタッフ", "金属の部品の製造をお任せします。"),
+        ("事務スタッフ", "役員の秘書をお任せします。"),
+        ("トラックドライバー", "産業廃棄物を回収して運びます。"),
+    ] {
+        let s = hinted(&[("案件名", title), ("仕事内容", job)]);
+        let basis = made("airwork", &s).1["occupation_id_1"].basis.clone();
+        assert!(basis.unwrap().weak, "{title}");
     }
 }
 
@@ -2624,7 +2674,7 @@ fn every_candidate_for_a_job_title_is_in_the_official_list() {
     }
 }
 
-fn prior(source: Source, edit: &[(&str, &str)], confirmed: bool) -> candidate::Prior {
+fn prior(source: Source, edit: &[(&str, &str)], seen: Seen) -> candidate::Prior {
     let mut values = initial_values("airwork", &source).unwrap();
     for (k, v) in edit {
         values.insert((*k).into(), (*v).into());
@@ -2634,7 +2684,7 @@ fn prior(source: Source, edit: &[(&str, &str)], confirmed: bool) -> candidate::P
         values,
         by: "a@example.test".into(),
         on: "12月24日".into(),
-        confirmed,
+        seen,
     }
 }
 
@@ -2650,7 +2700,12 @@ fn choices_of_the_same_customer_are_carried_with_who_and_when() {
         ("案件名", "別の仕事のスタッフ"),
     ]);
     let before = || hinted(&[("受動喫煙対策", "屋内禁煙")]);
-    let hints = candidate::collect("airwork", &now, &[], &[prior(before(), &chosen, true)]);
+    let hints = candidate::collect(
+        "airwork",
+        &now,
+        &[],
+        &[prior(before(), &chosen, Seen::Confirmed)],
+    );
     let hint = &hints["commuting_allowance_type"];
     assert_eq!((hint.value.as_str(), hint.basis.weak), ("01", false));
     assert!(hint
@@ -2659,20 +2714,30 @@ fn choices_of_the_same_customer_are_carried_with_who_and_when() {
         .contains("a@example.testさんが12月24日に確認"));
     assert_eq!(hints["smoking_section_type"].value, "02");
     // 確認前の案は、弱い候補。
-    let draft = candidate::collect("airwork", &now, &[], &[prior(before(), &chosen, false)]);
+    let draft = candidate::collect(
+        "airwork",
+        &now,
+        &[],
+        &[prior(before(), &chosen, Seen::Draft)],
+    );
     assert!(draft["commuting_allowance_type"].basis.weak);
     // 確認済みの案を、新しい未確認の案より先に使う。
-    let newer = prior(before(), &[("commuting_allowance_type", "02")], false);
+    let newer = prior(before(), &[("commuting_allowance_type", "02")], Seen::Draft);
     let both = candidate::collect(
         "airwork",
         &now,
         &[],
-        &[newer, prior(before(), &chosen, true)],
+        &[newer, prior(before(), &chosen, Seen::Confirmed)],
     );
     assert_eq!(both["commuting_allowance_type"].value, "01");
     // 勤務地が違えば、喫煙所は引き継がない。
     now.address = "千葉県見本市別町9".into();
-    let moved = candidate::collect("airwork", &now, &[], &[prior(before(), &chosen, true)]);
+    let moved = candidate::collect(
+        "airwork",
+        &now,
+        &[],
+        &[prior(before(), &chosen, Seen::Confirmed)],
+    );
     assert!(!moved.contains_key("smoking_section_type"));
     assert!(moved.contains_key("commuting_allowance_type"));
     // 引き継いだ値は、案の値と根拠になる。
@@ -2680,6 +2745,76 @@ fn choices_of_the_same_customer_are_carried_with_who_and_when() {
     let (values, fields) = made("airwork", &now);
     assert_eq!(values["commuting_allowance_type"], "01");
     assert!(fields["commuting_allowance_type"].basis.is_some());
+}
+
+/// 応募の知らせ先・出向は、番地まで同じ勤務地でなければ 1 つずつ見る側に入れる。
+#[test]
+fn contacts_of_another_office_are_never_confirmed_together() {
+    let chosen = [
+        ("contact_email", "shop-a@example.test"),
+        ("entry_form_type", "02"),
+        ("job_assignment_system", "01"),
+    ];
+    let carried = |now: &Source, before: Source, seen: Seen| {
+        candidate::collect("airwork", now, &[], &[prior(before, &chosen, seen)])
+    };
+    let at = |address: &str| Source {
+        address: address.into(),
+        ..hinted(&[])
+    };
+    let now = hinted(&[]);
+    for (key, value) in chosen {
+        let same = carried(&now, hinted(&[]), Seen::Confirmed)[key].clone();
+        assert_eq!((same.value.as_str(), same.basis.weak), (value, false));
+        let other = carried(&now, at("千葉県見本市別町9"), Seen::Confirmed)[key].clone();
+        assert!(
+            other.basis.weak && other.basis.ask.contains("別町9"),
+            "{key}"
+        );
+        // 市区町村までの住所が同じだけでは、同じ事業所とは言えない。
+        let city = at("千葉県見本市");
+        assert!(
+            carried(&city, city.clone(), Seen::Confirmed)[key]
+                .basis
+                .weak
+        );
+        // 期限の切れた確認は、弱い候補。
+        let expired = carried(&now, hinted(&[]), Seen::Expired)[key].clone();
+        assert!(expired.basis.weak && expired.basis.origin.contains("期限切れ"));
+    }
+    // ほかの媒体の連絡先も同じ。
+    let mut before = prior(at("千葉県見本市別町9"), &[], Seen::Confirmed);
+    before.values = initial_values("aidem", &before.source).unwrap();
+    before.values.insert("VAL12".into(), "見本市別町9".into());
+    let aidem = candidate::collect("aidem", &now, &[], &[before]);
+    assert!(aidem["VAL12"].basis.weak);
+}
+
+/// 案を作ったあとでログイン ID を変えたら、前のアカウントの値をまとめて確かめない。
+#[test]
+fn a_changed_account_puts_the_carried_values_back_to_one_by_one() {
+    let mut s = hinted(&[]);
+    s.hints = Some(candidate::collect(
+        "airwork",
+        &s,
+        &[],
+        &[prior(
+            hinted(&[]),
+            &[("contact_email", "shop-a@example.test")],
+            Seen::Confirmed,
+        )],
+    ));
+    s.hints_login = "login-a".into();
+    let weak = |login: &str| {
+        let mut s = s.clone();
+        candidate::mind_account(&mut s, login);
+        made("airwork", &s).1["contact_email"]
+            .basis
+            .clone()
+            .unwrap()
+            .weak
+    };
+    assert!(!weak("login-a") && weak("login-b"));
 }
 
 #[test]

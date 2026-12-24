@@ -23,7 +23,7 @@ pub(super) static MEDIUM: Medium = Medium {
     guess: |_, _| None,
     // 番号・連絡先・会社名は、同じ顧客なら前の案から引き継ぐ。
     same: |key| match key {
-        "company" => candidate::Same::Columns(&[]),
+        "company" => candidate::Same::Office(&[]),
         _ => candidate::Same::Never,
     },
     follow: |_, _| Vec::new(),

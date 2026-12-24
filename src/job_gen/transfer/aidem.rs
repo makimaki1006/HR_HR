@@ -29,9 +29,8 @@ pub(super) static MEDIUM: Medium = Medium {
     guess: |_, _| None,
     // 番号・連絡先・会社名は、同じ顧客なら前の案から引き継ぐ。
     same: |key| match key {
-        "雇用形態コード" | "応募種別" | "VAL12" | "VAL19" | "掲載社名" => {
-            candidate::Same::Columns(&["雇用形態"])
-        }
+        "雇用形態コード" => candidate::Same::Columns(&["雇用形態"]),
+        "応募種別" | "VAL12" | "VAL19" | "掲載社名" => candidate::Same::Office(&["雇用形態"]),
         "職種コード" => candidate::Same::Columns(&["案件名"]),
         "勤務地コード" => candidate::Same::Columns(&[candidate::ADDRESS]),
         _ => candidate::Same::Never,

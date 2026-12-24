@@ -8,8 +8,8 @@ use crate::{
     job_gen::{
         handlers::load_ng_rules,
         transfer::{
-            self as core, rikurozi_media, Account, Confirmation, Customer, CustomerAccount, Row,
-            Source, TransferDraft,
+            self as core, candidate::Seen, rikurozi_media, Account, Confirmation, Customer,
+            CustomerAccount, Row, Source, TransferDraft,
         },
     },
     AppState,
@@ -91,6 +91,7 @@ struct ConfirmBody {
     /// 人が見たと印を付けた要確認（項目 → 見たときの文）。元の求人の分は [`core::SEEN_SOURCE`]。
     seen: BTreeMap<String, Vec<String>>,
 }
+#[derive(Clone)]
 struct Saved {
     medium: String,
     source: Source,
@@ -240,6 +241,7 @@ impl JobReadService {
             airwork_direct: true,
             direct: None,
             hints: None,
+            hints_login: String::new(),
         })
     }
 
@@ -371,12 +373,25 @@ fn day(at: &str) -> String {
         },
     )
 }
-/// 前の案の（決めた人, 日付, 確認済みか）。
-fn decided(saved: &Saved) -> (String, String, bool) {
-    match &saved.confirmation {
-        Some((c, _)) => (c.by.clone(), day(&c.at), true),
-        None => (saved.updated_by.clone(), day(&saved.updated_at), false),
+/// 前の案の（決めた人, 日付, 確認の印）。画面に出すときと同じく、いまの中身と合う確認だけを確認とみなす。
+fn decided(saved: &Saved) -> (String, String, Seen) {
+    let shown = draft(saved.clone()).ok();
+    match shown.and_then(|d| Some((d.confirmation?, d.confirmation_expired))) {
+        Some((c, false)) => (c.by, day(&c.at), Seen::Confirmed),
+        Some((c, true)) => (c.by, day(&c.at), Seen::Expired),
+        None => (
+            saved.updated_by.clone(),
+            day(&saved.updated_at),
+            Seen::Draft,
+        ),
     }
+}
+/// AirWork の前の案のうち、値を引き継いでよいもの。いまのアカウントが決まらないときは、どれも使わない。
+/// 職業紹介として載せる決まりで作った案は、紹介会社の連絡先が入っていることがあるので使わない。
+fn usable(prior: &Saved, account: &Account) -> bool {
+    prior.source.airwork_direct
+        && !account.login_id.is_empty()
+        && prior.account.login_id == account.login_id
 }
 /// 同じ顧客の、同じ媒体の前の案。新しい順。作り直すときは、いまの案も入る。
 async fn priors(
@@ -395,25 +410,14 @@ async fn priors(
     )
     .await
 }
-/// クライアントコードを、同じログイン ID の前の案から引き継ぐ。確認済みの案を先に見る。
-fn carry_client_code(account: &mut Account, priors: &[Saved]) {
-    if account.login_id.is_empty() {
-        return;
-    }
-    let same =
-        |s: &&Saved| s.account.login_id == account.login_id && !s.account.client_code.is_empty();
+/// クライアントコードを、前の案（[`usable`] のもの）から引き継ぐ。確認済みの案を先に見る。
+fn carry_client_code(account: &mut Account, priors: &[(Saved, (String, String, Seen))]) {
     let found = priors
         .iter()
-        .filter(same)
-        .find(|s| s.confirmation.is_some())
-        .or_else(|| priors.iter().find(same));
-    if let Some(prior) = found {
-        let (by, on, confirmed) = decided(prior);
-        let did = if confirmed {
-            "確認"
-        } else {
-            "入力、まだ確認前"
-        };
+        .filter(|(s, _)| !s.account.client_code.is_empty())
+        .min_by_key(|(_, (_, _, seen))| *seen);
+    if let Some((prior, (by, on, seen))) = found {
+        let did = seen.did();
         account.client_code = prior.account.client_code.clone();
         account.login_note.push_str(&format!(
             "クライアントコードは前の案の値です（{by}さんが{on}に{did}）。"
@@ -476,6 +480,7 @@ fn draft(mut saved: Saved) -> Result<TransferDraft, ReadError> {
     let account = core::needs_account(&saved.medium).then(|| saved.account.clone());
     let mut account_checks = Vec::new();
     if let Some(account) = &account {
+        core::candidate::mind_account(&mut saved.source, &account.login_id);
         if account.client_code.is_empty() {
             account_checks.push(
                 "クライアントコードは HubSpot から取れません。AirWork の画面で確かめて入れてください。"
@@ -590,7 +595,17 @@ async fn create(
     // 会社が決まらないときは、この求人の前の案（作り直すとき）だけを使う。
     let own = [id.clone()];
     let ids = scope.as_ref().map_or(&own[..], |s| &s.listing_ids[..]);
-    let saved = priors(&state, &medium, ids).await?;
+    let mut saved = priors(&state, &medium, ids).await?;
+    if core::needs_account(&medium) {
+        saved.retain(|s| usable(s, &account));
+    }
+    let saved: Vec<_> = saved
+        .into_iter()
+        .map(|s| {
+            let decided = decided(&s);
+            (s, decided)
+        })
+        .collect();
     carry_client_code(&mut account, &saved);
     let bodies = match &scope {
         Some(scope) if !account.login_id.is_empty() => service
@@ -604,18 +619,16 @@ async fn create(
     };
     let before: Vec<_> = saved
         .into_iter()
-        .map(|saved| {
-            let (by, on, confirmed) = decided(&saved);
-            core::candidate::Prior {
-                source: saved.source,
-                values: saved.values,
-                by,
-                on,
-                confirmed,
-            }
+        .map(|(saved, (by, on, seen))| core::candidate::Prior {
+            source: saved.source,
+            values: saved.values,
+            by,
+            on,
+            seen,
         })
         .collect();
     source.hints = Some(core::candidate::collect(&medium, &source, &bodies, &before));
+    source.hints_login = account.login_id.clone();
     let values = core::initial_values(&medium, &source).ok_or_else(unavailable)?;
     let encode = |v: Value| v.to_string();
     let now = now();
