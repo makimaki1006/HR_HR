@@ -658,8 +658,11 @@ function JobCopyMain() {
     originalListing.current = null;
     if (!original.records.length && snapshotRequested) retrySnapshot();
   }
-  useEffect(() => {
-    const restore = (event: PopStateEvent) => {
+  // 「戻る・進む」の受け手は 1 回だけ登録し、中身だけを最新にする。描き直しのたびに登録し直すと、
+  // ブラウザが知らせている途中の描き直しで受け手が外れ、URL だけ戻って画面が求人のまま残る。
+  const restoreRef = useRef<(event: PopStateEvent) => void>(() => undefined);
+  useLayoutEffect(() => {
+    restoreRef.current = event => {
       const params = new URLSearchParams(window.location.search);
       const next = readTrail(window.location.search);
       const fixed = !next.listing && (params.get('source') === 'fixed' || (params.get('source') !== 'hubspot' && (params.get('demo') === '1' || params.get('data') === 'actual' || params.has('job'))));
@@ -678,9 +681,12 @@ function JobCopyMain() {
       setMobileListingView(next.listing ? 'detail' : 'list');
       restoreScroll();
     };
+  });
+  useEffect(() => {
+    const restore = (event: PopStateEvent) => { restoreRef.current(event); };
     window.addEventListener('popstate', restore);
     return () => { window.removeEventListener('popstate', restore); };
-  }, [records, trail, listingSource, selectedId]);
+  }, []);
   const sideLevel: Level = comparisonDeal ? 'deal' : listingDetail === 'idle' ? trail.company ? 'company' : 'home' : 'listing';
   const sideDealId = comparisonDeal?.id ?? (listingDetail === 'idle' ? undefined : trail.deal);
   const sideMode = sidebarMode(sideLevel, Boolean(sideDealId));
