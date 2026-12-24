@@ -5,7 +5,7 @@
  */
 export type ProactiveListing = { label: string, media: string, 
 /**
- * 掲載中・終了など（求人の状態）。
+ * 掲載中・終了など（求人の状態。終えた日が分かれば添える）。
  */
 status: string, url: string, 
 /**

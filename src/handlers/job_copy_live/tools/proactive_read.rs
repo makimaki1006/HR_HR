@@ -16,45 +16,18 @@ pub(crate) struct Week {
     pub(crate) apps: u64,
     pub(crate) cost: u64,
 }
-/// 本文の変更の種類。提案に使うもの。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ChangeKind {
-    /// 給与の下限を上げた（同じ給与形態のまま）。
-    PayUp,
-    /// Indeed に出す職種名（AirWork は使わない）を変えた。
-    Title,
-    /// キャッチコピーを変えた。
-    Catch,
-    /// 仕事内容を書き直した。
-    Work,
-    /// 年間休日を増やした。
-    HolidaysUp,
-    /// 応募資格を変えた。
-    Qualification,
-}
-impl ChangeKind {
-    /// 「〜した」の形。
-    pub(crate) fn did(self) -> &'static str {
-        match self {
-            Self::PayUp => "給与の下限を上げた",
-            Self::Title => "職種名を変えた",
-            Self::Catch => "キャッチコピーを変えた",
-            Self::Work => "仕事内容を書き直した",
-            Self::HolidaysUp => "年間休日を増やした",
-            Self::Qualification => "応募資格を変えた",
-        }
-    }
-}
-/// 本文の変更 1 回。`day` は HubSpot に記録された日（日本時間）。
+/// 本文の変更 1 回（1 つの項目）。`day` は HubSpot に記録された日（日本時間）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Change {
-    pub(crate) kind: ChangeKind,
+    /// 変えた項目の名前（「給与」「年間休日」「仕事内容」など）。
+    pub(crate) field: &'static str,
     pub(crate) day: NaiveDate,
     /// 給与・休日は前後の値。ほかは空。
     pub(crate) before: String,
     pub(crate) after: String,
 }
+/// 補足・自由項目の変更の名前。
+pub(crate) const EXTRAS: &str = "補足の項目";
 /// 求人 1 件の材料。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Facts {
@@ -67,6 +40,8 @@ pub(crate) struct Facts {
     pub(crate) changes: Vec<Change>,
     /// 求人の状態（`kyuujin_status`）が「公開中」になった日（日本時間）。履歴を読んだ求人だけ。
     pub(crate) published: Vec<NaiveDate>,
+    /// 最後に「公開中」から外れた日（今も外れているときだけ）。履歴を読んだ求人だけ。
+    pub(crate) ended: Option<NaiveDate>,
 }
 
 fn whole(v: &Value) -> Option<u64> {
@@ -98,16 +73,17 @@ pub(crate) fn parse_weeks(perf: &Value) -> BTreeMap<NaiveDate, Week> {
 fn squeeze(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
 }
-/// 給与の形と下限（数字だけ）。
-fn pay_of(fields: &HashMap<&str, String>) -> Option<(String, u64)> {
-    let kind = fields.get("給与形態")?.trim().to_owned();
-    let digits: String = fields
-        .get("基本給与 最小")?
-        .chars()
-        .filter(|c| *c != ',')
-        .take_while(char::is_ascii_digit)
-        .collect();
-    Some((kind, digits.parse().ok().filter(|n| *n > 0)?))
+/// 比べるための形: 全角の英数字を半角にそろえ、文字（漢字・かな・英数字）だけを残す。
+/// 空白・記号・絵文字は落とす。「〜」を「~」に置き換えた・化けた絵文字（「??」）を消したなどの
+/// 取り込み直しを、変更に数えないため。
+pub(crate) fn norm(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            _ => c,
+        })
+        .filter(|c| c.is_alphanumeric())
+        .collect()
 }
 /// 本文の「年間休日」の後ろの最初の数（2〜3 桁）。
 fn holidays_of(body: &str) -> Option<u32> {
@@ -120,154 +96,314 @@ fn holidays_of(body: &str) -> Option<u32> {
         .collect();
     digits.parse().ok().filter(|n| (40..=366).contains(n))
 }
-/// 書き直しとみなす差: 空白を除いた行の、片方にしか無い行が 2 行以上か、差の文字数が 30 以上。
+/// 「年間休日 120日」の数を伏せる（休日の数の変更を、補足の項目の変更と二重に数えないため）。
+fn mask_holidays(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("年間休日") {
+        let (head, tail) = rest.split_at(at + "年間休日".len());
+        out.push_str(head);
+        let skip: usize = tail
+            .char_indices()
+            .take_while(|(_, c)| c.is_ascii_digit() || matches!(c, ':' | '：' | '約'))
+            .map(|(_, c)| c.len_utf8())
+            .sum();
+        out.push('#');
+        rest = &tail[skip..];
+    }
+    out.push_str(rest);
+    out
+}
+/// 書き直しとみなす差: 比べる形の行で、片方にしか無い行が 2 行以上か、差の文字数が 30 以上。
 fn rewritten(a: &str, b: &str) -> bool {
-    let lines = |t: &str| -> BTreeSet<String> {
-        t.lines().map(squeeze).filter(|l| !l.is_empty()).collect()
-    };
+    let lines =
+        |t: &str| -> BTreeSet<String> { t.lines().map(norm).filter(|l| !l.is_empty()).collect() };
     let (la, lb) = (lines(a), lines(b));
     let diff: Vec<&String> = la.symmetric_difference(&lb).collect();
     diff.len() >= 2 || diff.iter().map(|l| l.chars().count()).sum::<usize>() >= 30
 }
-fn yen(kind: &str, n: u64) -> String {
+fn yen(n: u64) -> String {
     let mut digits = n.to_string();
     let mut out = String::new();
     while digits.len() > 3 {
         let tail = digits.split_off(digits.len() - 3);
         out = format!(",{tail}{out}");
     }
-    format!("{kind}{digits}{out}円")
+    format!("{digits}{out}円")
+}
+fn amount(text: Option<&String>) -> Option<u64> {
+    let digits: String = text?
+        .chars()
+        .filter(|c| *c != ',')
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok().filter(|n| *n > 0)
+}
+/// HRハッカーの給与の見出し（「月給 240,000円〜304,000円」）。
+fn hrh_pay(f: &HashMap<&str, String>) -> String {
+    let kind = f.get("給与形態").map(|s| s.trim()).unwrap_or("");
+    match (
+        amount(f.get("基本給与 最小")),
+        amount(f.get("基本給与 最大")),
+    ) {
+        (Some(a), Some(b)) if b > a => format!("{kind} {}〜{}", yen(a), yen(b)),
+        (Some(a), _) => format!("{kind} {}", yen(a)),
+        _ => kind.to_owned(),
+    }
 }
 
-/// HRハッカーの本文の 2 つの版の差。
+/// HRハッカーで比べる項目（名前 → 本文の見出し）。応募方法・応募後のプロセス・通勤・受動喫煙・
+/// 採用予定人数・画像は、求人の中身の打ち手ではないので数えない。
+const HRH_GROUPS: &[(&str, &[&str])] = &[
+    ("求人名", &["案件名"]),
+    ("職種名", &["Indeed表示職種名"]),
+    ("キャッチコピー", &["キャッチコピー"]),
+    ("応募資格", &["応募資格"]),
+    ("雇用形態", &["雇用形態"]),
+    ("メリット", &["メリット"]),
+    (
+        "給与",
+        &[
+            "給与形態",
+            "基本給与 最小",
+            "基本給与 最大",
+            "固定残業代",
+            "想定残業時間",
+            "条件付き給与1 条件",
+            "条件付き給与1 深夜帯",
+            "条件付き給与1 最小給与",
+            "条件付き給与1 最大給与",
+            "条件付き給与2 条件",
+            "条件付き給与2 深夜帯",
+            "条件付き給与2 最小給与",
+            "条件付き給与2 最大給与",
+            "条件付き給与3 条件",
+            "条件付き給与3 深夜帯",
+            "条件付き給与3 最小給与",
+            "条件付き給与3 最大給与",
+            "給与補足",
+        ],
+    ),
+    ("勤務時間", &["勤務時間", "勤務時間帯"]),
+    (
+        "試用・研修の条件",
+        &[
+            "試用・研修の有無",
+            "試用・研修時の雇用条件",
+            "試用・研修期の雇用形態",
+            "試用・研修期の給与のタイプ",
+            "試用・研修期の基本給与 最小",
+            "試用・研修期の基本給与 最大",
+            "試用・研修期の固定残業代",
+            "試用・研修期の想定残業時間",
+            "試用・研修の詳細情報",
+        ],
+    ),
+];
+/// 法令に合わせて一斉に足した・移した項目（「各種変更の範囲」「労働条件の明示」）。
+fn legal_item(title: &str) -> bool {
+    title.contains("変更の範囲") || title.contains("労働条件の明示")
+}
+/// 補足・自由項目（タイトルと内容の組）。並び替えは変更に数えないので、組の集まりで比べる。
+/// 法令の項目（2026-11 にひな形で一斉に入れ替えた）は数えない。
+fn hrh_extras(f: &HashMap<&str, String>) -> Vec<String> {
+    let mut out = vec![];
+    for prefix in ["仕事情報補足", "自由項目"] {
+        for n in 1..=4 {
+            let title = f
+                .get(format!("{prefix}{n}のタイトル").as_str())
+                .map(|s| norm(s))
+                .unwrap_or_default();
+            let body = f
+                .get(format!("{prefix}{n}の内容").as_str())
+                .map(|s| norm(s))
+                .unwrap_or_default();
+            if (title.is_empty() && body.is_empty()) || legal_item(&title) {
+                continue;
+            }
+            out.push(mask_holidays(&format!("{title}|{body}")));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// HRハッカーの本文の 2 つの版の差（上げ下げに関係なく、変えた項目ごと）。
 fn hrh_diff(a: &str, b: &str, day: NaiveDate, out: &mut Vec<Change>) {
     use crate::handlers::job_copy_live::hrh_copy::fields;
     let (fa, fb) = (fields(a), fields(b));
-    let mut push = |kind, before: String, after: String| {
+    let mut push = |field, before: String, after: String| {
         out.push(Change {
-            kind,
+            field,
             day,
             before,
             after,
         })
     };
-    if let (Some((ka, na)), Some((kb, nb))) = (pay_of(&fa), pay_of(&fb)) {
-        if ka == kb && nb > na {
-            push(ChangeKind::PayUp, yen(&ka, na), yen(&kb, nb));
-        }
-    }
-    let text = |f: &HashMap<&str, String>, key: &str| {
-        f.get(key).map(|v| squeeze(v)).filter(|v| !v.is_empty())
+    let group = |f: &HashMap<&str, String>, keys: &[&str]| -> String {
+        keys.iter()
+            .map(|k| format!("{k}={}", f.get(k).map(|v| norm(v)).unwrap_or_default()))
+            .collect::<Vec<_>>()
+            .join("|")
     };
-    for (key, kind) in [
-        ("Indeed表示職種名", ChangeKind::Title),
-        ("キャッチコピー", ChangeKind::Catch),
-        ("応募資格", ChangeKind::Qualification),
-    ] {
-        if let (Some(x), Some(y)) = (text(&fa, key), text(&fb, key)) {
+    for &(name, keys) in HRH_GROUPS {
+        if group(&fa, keys) == group(&fb, keys) {
+            continue;
+        }
+        if name == "給与" {
+            let (x, y) = (hrh_pay(&fa), hrh_pay(&fb));
             if x != y {
-                push(kind, String::new(), String::new());
+                push(name, x, y);
+                continue;
             }
         }
+        push(name, String::new(), String::new());
     }
     if let (Some(x), Some(y)) = (fa.get("仕事内容"), fb.get("仕事内容")) {
         if !x.trim().is_empty() && !y.trim().is_empty() && rewritten(x, y) {
-            push(ChangeKind::Work, String::new(), String::new());
+            push("仕事内容", String::new(), String::new());
         }
     }
     if let (Some(x), Some(y)) = (holidays_of(a), holidays_of(b)) {
-        if y > x {
-            push(ChangeKind::HolidaysUp, format!("{x}日"), format!("{y}日"));
+        if x != y {
+            push("年間休日", format!("{x}日"), format!("{y}日"));
         }
     }
+    if hrh_extras(&fa) != hrh_extras(&fb) {
+        push(EXTRAS, String::new(), String::new());
+    }
 }
-/// AirWork の本文の「見出し：値」の行（給与・キャッチコピー）と、残りの本文。
-fn aw_parts(body: &str) -> (Option<String>, Option<String>, String) {
-    let mut pay = None;
-    let mut catch = None;
-    let mut rest = String::new();
+/// AirWork の本文の見出し（行頭の「見出し：」）と、比べる項目の名前。勤務地・アクセスは数えない。
+const AW_HEADINGS: &[(&str, Option<&str>)] = &[
+    ("キャッチコピー", Some("キャッチコピー")),
+    ("給与", Some("給与")),
+    ("給与の詳細", Some("給与")),
+    ("仕事内容", Some("仕事内容")),
+    ("職種", Some("職種名")),
+    ("求める人材", Some("応募資格")),
+    ("勤務時間", Some("勤務時間")),
+    ("休日休暇", Some("休日")),
+    ("社会保険・福利厚生", Some("福利厚生")),
+    ("試用・研修期間", Some("試用・研修の条件")),
+    ("勤務地", None),
+    ("アクセス", None),
+];
+/// AirWork の本文を見出しごとに分ける。同じ見出しは最初の 1 回だけを区切りにする
+/// （試用期間の中の「給与：本採用時と同じ」などは、その項目の中身として扱う）。
+fn aw_sections(body: &str) -> BTreeMap<&'static str, String> {
+    let mut out: BTreeMap<&'static str, String> = BTreeMap::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut current: Option<&'static str> = None;
     for line in body.lines() {
         let t = line.trim();
-        if let Some(v) = t.strip_prefix("給与：").filter(|_| pay.is_none()) {
-            pay = Some(squeeze(v));
-        } else if let Some(v) = t.strip_prefix("キャッチコピー：") {
-            catch = Some(squeeze(v));
-        } else {
-            rest.push_str(line);
-            rest.push('\n');
+        let head = AW_HEADINGS.iter().find(|(h, _)| {
+            !seen.contains(h)
+                && t.strip_prefix(h)
+                    .is_some_and(|r| r.starts_with('：') || r.starts_with(':'))
+        });
+        if let Some((h, name)) = head {
+            seen.insert(h);
+            current = *name;
+            if let Some(name) = name {
+                let value = t[h.len()..].trim_start_matches(['：', ':']);
+                let e = out.entry(name).or_default();
+                e.push_str(value);
+                e.push('\n');
+            }
+            continue;
+        }
+        if let Some(name) = current {
+            let e = out.entry(name).or_default();
+            e.push_str(line);
+            e.push('\n');
         }
     }
-    (pay, catch, rest)
+    out
 }
-/// 「月給 25万円 〜」の最初の金額（円）。万の単位も読む。
-fn aw_pay_min(text: &str) -> Option<(String, u64)> {
-    let kind: String = text.chars().take_while(|c| !c.is_ascii_digit()).collect();
-    let rest = &text[kind.len()..];
-    let digits: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == ',')
-        .filter(char::is_ascii_digit)
-        .collect();
-    let n: u64 = digits.parse().ok()?;
-    let after = &rest[rest
-        .char_indices()
-        .find(|(_, c)| !(c.is_ascii_digit() || *c == ','))
-        .map_or(rest.len(), |(i, _)| i)..];
-    let n = if after.starts_with('万') {
-        let extra: String = after['万'.len_utf8()..]
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        n * 10_000 + extra.parse::<u64>().unwrap_or(0)
-    } else {
-        n
-    };
-    (n > 0).then(|| (kind, n))
+fn aw_pay_line(body: &str) -> Option<String> {
+    body.lines()
+        .find_map(|l| l.trim().strip_prefix("給与："))
+        .map(|v| v.trim().to_owned())
 }
 fn aw_diff(a: &str, b: &str, day: NaiveDate, out: &mut Vec<Change>) {
-    let (pa, ca, ra) = aw_parts(a);
-    let (pb, cb, rb) = aw_parts(b);
-    if let (Some((ka, na)), Some((kb, nb))) = (
-        pa.as_deref().and_then(aw_pay_min),
-        pb.as_deref().and_then(aw_pay_min),
-    ) {
-        if ka == kb && nb > na {
+    let (sa, sb) = (aw_sections(a), aw_sections(b));
+    let names: BTreeSet<&'static str> = sa.keys().chain(sb.keys()).copied().collect();
+    // 並びは HRハッカーとそろえる。
+    let order = [
+        "職種名",
+        "キャッチコピー",
+        "応募資格",
+        "給与",
+        "勤務時間",
+        "試用・研修の条件",
+        "仕事内容",
+        "休日",
+        "福利厚生",
+    ];
+    for name in order.iter().filter(|n| names.contains(*n)) {
+        let (x, y) = (
+            sa.get(name).map(String::as_str).unwrap_or(""),
+            sb.get(name).map(String::as_str).unwrap_or(""),
+        );
+        let changed = if *name == "仕事内容" {
+            !x.trim().is_empty() && !y.trim().is_empty() && rewritten(x, y)
+        } else {
+            norm(&mask_holidays(x)) != norm(&mask_holidays(y))
+        };
+        if !changed {
+            continue;
+        }
+        let (before, after) = match *name {
+            "給与" => match (aw_pay_line(a), aw_pay_line(b)) {
+                (Some(p), Some(q)) if norm(&p) != norm(&q) => (p, q),
+                _ => (String::new(), String::new()),
+            },
+            _ => (String::new(), String::new()),
+        };
+        out.push(Change {
+            field: name,
+            day,
+            before,
+            after,
+        });
+    }
+    if let (Some(x), Some(y)) = (holidays_of(a), holidays_of(b)) {
+        if x != y {
             out.push(Change {
-                kind: ChangeKind::PayUp,
+                field: "年間休日",
                 day,
-                before: yen(&ka, na),
-                after: yen(&kb, nb),
+                before: format!("{x}日"),
+                after: format!("{y}日"),
             });
         }
-    }
-    if ca.is_some() && cb.is_some() && ca != cb {
-        out.push(Change {
-            kind: ChangeKind::Catch,
-            day,
-            before: String::new(),
-            after: String::new(),
-        });
-    }
-    if rewritten(&ra, &rb) {
-        out.push(Change {
-            kind: ChangeKind::Work,
-            day,
-            before: String::new(),
-            after: String::new(),
-        });
     }
 }
 fn jst_day(at: DateTime<Utc>) -> NaiveDate {
     owner_todo::today(at)
 }
 /// 本文の履歴（新旧どちらの順でもよい）から変更を作る。最初の版と、空からの取り込みは変更に数えない。
-pub(crate) fn changes(history: &[(DateTime<Utc>, String)], hrh: bool) -> Vec<Change> {
+/// 状態の履歴（`status`）で、書き換えた時に「公開中」でなかった求人（終えた後のコピー・出す前の下書き）の
+/// 書き換えは数えない。出した時は「公開した」として別に数える。その時の状態が分からなければ数える。
+pub(crate) fn changes(
+    history: &[(DateTime<Utc>, String)],
+    hrh: bool,
+    status: &[(DateTime<Utc>, String)],
+) -> Vec<Change> {
     let mut versions: Vec<&(DateTime<Utc>, String)> = history.iter().collect();
     versions.sort_by_key(|v| v.0);
+    let mut states: Vec<&(DateTime<Utc>, String)> = status.iter().collect();
+    states.sort_by_key(|v| v.0);
+    let live_at = |at: DateTime<Utc>| -> bool {
+        states
+            .iter()
+            .rev()
+            .find(|(t, _)| *t <= at)
+            .is_none_or(|(_, v)| v.trim() == PUBLISHED)
+    };
     let mut out = vec![];
     for w in versions.windows(2) {
         let (a, b) = (&w[0].1, &w[1].1);
-        if a.trim().is_empty() || b.trim().is_empty() || a == b {
+        if a.trim().is_empty() || b.trim().is_empty() || a == b || !live_at(w[1].0) {
             continue;
         }
         let day = jst_day(w[1].0);
@@ -289,6 +425,24 @@ pub(crate) fn published_days(history: &[(DateTime<Utc>, String)]) -> Vec<NaiveDa
         let now = value.trim();
         if now == PUBLISHED && before != Some(PUBLISHED) {
             out.push(jst_day(*at));
+        }
+        before = Some(now);
+    }
+    out
+}
+/// 今も「公開中」でなければ、最後に「公開中」から外れた日。
+pub(crate) fn ended_day(history: &[(DateTime<Utc>, String)]) -> Option<NaiveDate> {
+    let mut versions: Vec<&(DateTime<Utc>, String)> = history.iter().collect();
+    versions.sort_by_key(|v| v.0);
+    let mut out = None;
+    let mut before: Option<&str> = None;
+    for (at, value) in versions {
+        let now = value.trim();
+        if before == Some(PUBLISHED) && now != PUBLISHED {
+            out = Some(jst_day(*at));
+        }
+        if now == PUBLISHED {
+            out = None;
         }
         before = Some(now);
     }
@@ -400,8 +554,10 @@ async fn batch(
             if with_history {
                 let h = history_of(row, if hrh { HRH_BODY } else { listings::AW_BODY });
                 facts.history_from = h.iter().map(|v| jst_day(v.0)).min();
-                facts.changes = changes(&h, hrh);
-                facts.published = published_days(&history_of(row, STATUS));
+                let status = history_of(row, STATUS);
+                facts.changes = changes(&h, hrh, &status);
+                facts.published = published_days(&status);
+                facts.ended = ended_day(&status);
             }
             Some((id, facts))
         })
@@ -415,13 +571,15 @@ pub(crate) struct Touch {
     pub(crate) email: Option<NaiveDate>,
     pub(crate) call: Option<NaiveDate>,
 }
-/// 1 案件あたり読むメール・MTG の数の上限（新しい順に並ぶとは限らないので、多い案件は一部だけ）。
+/// 1 案件あたり読むメール・MTG・電話の数の上限（番号の新しい方から）。
 const TOUCH_CAP: usize = 300;
 pub(crate) async fn touches(
     service: &JobReadService,
     deals: &[String],
     since: NaiveDate,
 ) -> Result<HashMap<String, Touch>, ToolError> {
+    // これから先の予定（入れてある MTG など）は「最後の連絡」に数えない。
+    let today = jst_day(Utc::now());
     let mut out: HashMap<String, Touch> = HashMap::new();
     for (kind, props) in [
         ("meetings", vec!["hs_timestamp"]),
@@ -431,14 +589,20 @@ pub(crate) async fn touches(
             vec!["hs_timestamp", "hs_email_direction", "hs_email_subject"],
         ),
     ] {
-        // 送ったメールは、一斉の案内（同じ件名を多くの案件に送ったもの・年末年始の案内など）を数えない。
-        // 件名は数えるためだけに読み、画面には出さない。
+        // 送ったメールは、年末年始などの案内と、応募が来たことのお知らせ（決まった形の報告）を数えない。
+        // 打ち合わせの御礼・ご案内のような定型の件名でも、1 社ずつに送ったものは連絡として数える。
+        // 件名は見分けるためだけに読み、画面には出さない。
         let mut found: Vec<(String, NaiveDate, String)> = vec![];
         let links = service.association_map("0-3", deals, kind).await?;
-        let mut owner: HashMap<String, String> = HashMap::new();
+        // 1 つのメール・電話が、いくつもの案件に付いていることがある。どの案件にも数える。
+        let mut owner: HashMap<String, Vec<String>> = HashMap::new();
         for (deal, ids) in &links {
-            for id in ids.iter().rev().take(TOUCH_CAP) {
-                owner.insert(id.clone(), deal.clone());
+            // 番号は新しいものほど大きい。文字の順に並べると桁の違う番号（「4…」と「9…」）が
+            // 入れ替わるので、数として比べて新しい方から読む。
+            let mut ids: Vec<&String> = ids.iter().collect();
+            ids.sort_by_key(|id| std::cmp::Reverse(id.parse::<u64>().unwrap_or(0)));
+            for id in ids.into_iter().take(TOUCH_CAP) {
+                owner.entry(id.clone()).or_default().push(deal.clone());
             }
         }
         let ids: Vec<String> = owner.keys().cloned().collect();
@@ -472,27 +636,17 @@ pub(crate) async fn touches(
                 let Some(day) = DateTime::parse_from_rfc3339(at)
                     .ok()
                     .map(|t| jst_day(t.with_timezone(&Utc)))
-                    .filter(|d| *d >= since)
+                    .filter(|d| *d >= since && *d <= today)
                 else {
                     continue;
                 };
-                let Some(deal) = owner.get(id) else { continue };
-                found.push((deal.clone(), day, subject));
-            }
-        }
-        let mut spread: HashMap<&str, BTreeSet<&str>> = HashMap::new();
-        for (deal, _, subject) in &found {
-            if !subject.is_empty() {
-                spread.entry(subject).or_default().insert(deal);
+                for deal in owner.get(id).into_iter().flatten() {
+                    found.push((deal.clone(), day, subject.clone()));
+                }
             }
         }
         for (deal, day, subject) in &found {
-            if kind == "emails"
-                && (is_notice(subject)
-                    || spread
-                        .get(subject.as_str())
-                        .is_some_and(|d| d.len() >= BULK_DEALS))
-            {
+            if kind == "emails" && (is_notice(subject) || is_applicant_report(subject)) {
                 continue;
             }
             let t = out.entry(deal.clone()).or_default();
@@ -506,8 +660,16 @@ pub(crate) async fn touches(
     }
     Ok(out)
 }
-/// 同じ件名をこの数以上の案件に送ったメールは、一斉の案内とみなす。
-const BULK_DEALS: usize = 5;
+/// 応募が来たことのお知らせ（「応募者発生のご連絡」など）。返信（Re:）は顧客とのやり取りなので数える。
+pub(crate) fn is_applicant_report(subject: &str) -> bool {
+    let reply = ["Re:", "RE:", "re:", "Fw:", "FW:", "Fwd:"]
+        .iter()
+        .any(|p| subject.trim_start().starts_with(p));
+    !reply
+        && ["応募者発生", "応募発生", "応募者のご連絡", "応募のご連絡"]
+            .iter()
+            .any(|w| subject.contains(w))
+}
 /// 一斉の案内の件名（年末年始・休業のお知らせなど）。
 pub(crate) fn is_notice(subject: &str) -> bool {
     [
