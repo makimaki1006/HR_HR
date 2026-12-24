@@ -2,6 +2,7 @@
 #![recursion_limit = "256"]
 pub mod audit;
 pub mod auth;
+pub mod bg_retry;
 pub mod call_practice;
 pub mod config;
 pub mod consulting_snapshot;
