@@ -5786,7 +5786,7 @@ check("共通部品: 注意は赤・山吹・その他の順に2つまで、残�
   const more = h.match(/class="tag c more" title="([^"]*)"/)[1];
   for (const f of flags) ok(more.includes(f), "全文が無い: " + f);
   const pair = run('tags(["採用目標の半分に届いていない", "接触が30日を超えて空いている"])');
-  ok(pair.indexOf('>接触30日以上空き</abbr>') < pair.indexOf('>採用目標の半分未満</abbr>') && !pair.includes('>他'), "山吹が先でないか2つでも残りの印が出る");
+  ok(pair.includes('>接触30日超の空き</abbr>') && pair.indexOf('>接触30日超の空き</abbr>') < pair.indexOf('>採用目標の半分未満</abbr>') && !pair.includes('>他'), "山吹が先でないか2つでも残りの印が出る");
 });
 
 check("短い文言: 金額のカードを短くしても対象・除外件数・途中の値は開いた本文に残る", () => {
