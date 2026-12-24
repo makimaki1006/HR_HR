@@ -915,7 +915,6 @@ pub(super) fn propose(ctx: &Ctx, e: &Eval, effects: &[Effect]) -> Proposal {
     };
     let funnel = Funnel::of(ctx, e);
     let weak = funnel.as_ref().and_then(Funnel::weak);
-    let tail = "近い他社との数字の比べです。変えて応募が増えたかは確かめていません。";
     let numbers = |action: String, grounds: Vec<String>| Proposal {
         action: Some(action),
         unknown: None,
@@ -941,7 +940,6 @@ pub(super) fn propose(ctx: &Ctx, e: &Eval, effects: &[Effect]) -> Proposal {
                         comma(cost.0.round() as u64),
                         comma(cost.1.round() as u64)
                     ),
-                    tail.into(),
                 ],
             );
         }
@@ -984,7 +982,7 @@ pub(super) fn propose(ctx: &Ctx, e: &Eval, effects: &[Effect]) -> Proposal {
         if x.kind == ChangeKind::PayUp {
             if let (Some(own), Some(pool)) = (own_pay, pool_pay) {
                 grounds.push(format!(
-                    "この案件の給与の下限は {}。近い他社の求人の真ん中は {}。",
+                    "この案件の給与の下限は{}。近い他社の求人の真ん中は{}。",
                     pay_text(own),
                     pay_text((own.0, pool))
                 ));
@@ -1038,7 +1036,7 @@ pub(super) fn propose(ctx: &Ctx, e: &Eval, effects: &[Effect]) -> Proposal {
         )),
         Some(Stage::Click) => numbers(
             "求人名とキャッチコピーを見直す（表示のうちクリックされる割合が低い）".into(),
-            vec![stage_line(Stage::Click, &f), tail.into()],
+            vec![stage_line(Stage::Click, &f)],
         ),
         Some(Stage::Apply) => match (pay_low, own_pay, pool_pay) {
             (true, Some(own_pay), Some(pool_pay)) => numbers(
@@ -1050,11 +1048,10 @@ pub(super) fn propose(ctx: &Ctx, e: &Eval, effects: &[Effect]) -> Proposal {
                 vec![
                     stage_line(Stage::Apply, &f),
                     format!(
-                        "給与の下限は {}。近い他社の求人の真ん中は {}。",
+                        "給与の下限は{}。近い他社の求人の真ん中は{}。",
                         pay_text(own_pay),
                         pay_text((own_pay.0, pool_pay))
                     ),
-                    tail.into(),
                 ],
             ),
             _ => unknown(format!(

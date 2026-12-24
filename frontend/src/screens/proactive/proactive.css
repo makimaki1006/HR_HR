@@ -20,3 +20,6 @@
 .pro-card summary { color: var(--ask-blue); cursor: pointer; }
 .pro-waiting { margin-top: 10px; font-size: 13px; }
 .pro-empty { margin-top: 10px; color: var(--ask-muted); }
+.pro-fold { margin-top: 14px; font-size: 13px; }
+.pro-fold > summary { color: var(--ask-blue); cursor: pointer; }
+.pro-fold ul { margin-top: 6px; padding-left: 20px; }

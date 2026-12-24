@@ -128,23 +128,88 @@ function Owner({ owner }: { owner: ProactiveOwner }) {
   return (
     <section className="pro-owner">
       <h2>{owner.name}</h2>
-      {owner.cards.length === 0 && <p className="pro-empty">いま出す案件はありません。</p>}
       {owner.cards.map((c) => (
         <Card key={c.deal_id} card={c} />
       ))}
-      {owner.waiting.length > 0 && (
-        <details className="pro-waiting">
-          <summary>手を打った直後のため、今回は出していない案件（{num(owner.waiting.length)}件）</summary>
+    </section>
+  );
+}
+
+function Ready({ data }: { data: ProactiveResponse }) {
+  const judged = data.excluded.filter((x) => !x.reason.startsWith("（判断しない）"));
+  const holes = judged.filter((x) => x.deals > 0).reduce((n, x) => n + x.deals, 0);
+  const notJudged = data.excluded
+    .filter((x) => x.reason.startsWith("（判断しない）"))
+    .reduce((n, x) => n + x.deals, 0);
+  const withCards = data.owners.filter((o) => o.cards.length > 0);
+  const waiting = data.owners.filter((o) => o.waiting.length > 0);
+  return (
+    <>
+      <div className="pro-summary">
+        <span>
+          比べた 4 週 <b>{data.recent}</b>（その前の 8 週 {data.base}）
+        </span>
+        <span>
+          見た案件 <b>{num(data.checked)}</b>・選んだ <b>{num(data.flagged)}</b>・出した <b>{num(data.shown)}</b>・手を打った直後 <b>{num(data.waiting)}</b>
+        </span>
+        <span>
+          {stamp(data.computed_at)} 時点（求人の一覧は {stamp(data.listings_at)}）
+        </span>
+      </div>
+      <details className="pro-fold">
+        <summary>
+          記録の穴で低く見えているだけのため除いた案件 {num(holes)} 件・判断しなかった案件 {num(notJudged)} 件（内訳）
+        </summary>
+        <div className="ask-table-wrap">
+          <table className="ask-table">
+            <thead>
+              <tr>
+                <th>理由</th>
+                <th className="ask-num">案件</th>
+                <th className="ask-num">求人</th>
+                <th>中身</th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.excluded.map((x) => (
+                <tr key={x.reason}>
+                  <th>{x.reason}</th>
+                  <td className="ask-num">{x.deals ? num(x.deals) : "—"}</td>
+                  <td className="ask-num">{x.listings ? num(x.listings) : "—"}</td>
+                  <td>{x.note}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </details>
+      {withCards.length === 0 && <p className="pro-empty">いま出す案件はありません。</p>}
+      {withCards.map((o) => (
+        <Owner key={o.name} owner={o} />
+      ))}
+      {waiting.length > 0 && (
+        <details className="pro-fold pro-waiting">
+          <summary>手を打った直後のため、今回は出していない案件（{num(data.waiting)}件）</summary>
           <ul>
-            {owner.waiting.map((w) => (
-              <li key={w.deal_url}>
-                <Out href={w.deal_url}>{w.company}</Out>（{w.deal_name}）: {w.what}
-              </li>
-            ))}
+            {waiting.flatMap((o) =>
+              o.waiting.map((w) => (
+                <li key={w.deal_url}>
+                  {o.name}: <Out href={w.deal_url}>{w.company}</Out>（{w.deal_name}）— {w.what}
+                </li>
+              )),
+            )}
           </ul>
         </details>
       )}
-    </section>
+      <section className="ask-notes">
+        <h2>数え方</h2>
+        <ul>
+          {data.notes.map((n) => (
+            <li key={n}>{n}</li>
+          ))}
+        </ul>
+      </section>
+    </>
   );
 }
 
@@ -179,55 +244,7 @@ export function ProactiveScreen() {
         </p>
         {error && <p className="ask-error">{error}</p>}
         {data && data.status !== "ready" && <p className="ask-progress">{data.message}</p>}
-        {data?.status === "ready" && (
-          <>
-            <div className="pro-summary">
-              <span>
-                比べた 4 週 <b>{data.recent}</b>（その前の 8 週 {data.base}）
-              </span>
-              <span>
-                見た案件 <b>{num(data.checked)}</b>・選んだ <b>{num(data.flagged)}</b>・出した <b>{num(data.shown)}</b>・手を打った直後 <b>{num(data.waiting)}</b>
-              </span>
-              <span>
-                {stamp(data.computed_at)} 時点（求人の一覧は {stamp(data.listings_at)}）
-              </span>
-            </div>
-            <div className="ask-table-wrap">
-              <table className="ask-table">
-                <caption>除いた案件・判断しなかった案件</caption>
-                <thead>
-                  <tr>
-                    <th>理由</th>
-                    <th className="ask-num">案件</th>
-                    <th className="ask-num">求人</th>
-                    <th>中身</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {data.excluded.map((x) => (
-                    <tr key={x.reason}>
-                      <th>{x.reason}</th>
-                      <td className="ask-num">{x.deals ? num(x.deals) : "—"}</td>
-                      <td className="ask-num">{x.listings ? num(x.listings) : "—"}</td>
-                      <td>{x.note}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            {data.owners.map((o) => (
-              <Owner key={o.name} owner={o} />
-            ))}
-            <section className="ask-notes">
-              <h2>数え方</h2>
-              <ul>
-                {data.notes.map((n) => (
-                  <li key={n}>{n}</li>
-                ))}
-              </ul>
-            </section>
-          </>
-        )}
+        {data?.status === "ready" && <Ready data={data} />}
       </div>
     </main>
   );
