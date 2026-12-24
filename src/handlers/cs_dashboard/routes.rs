@@ -441,7 +441,6 @@ async fn deal_detail(
     Query(q): Query<DealDetailQuery>,
     session: Session,
 ) -> Result<Response, CqError> {
-    let _ = session;
     let state = cq_state()?;
     if q.refresh.as_deref() == Some("1") {
         // 🔴 `invalidate(None)` にしない（架電クオリティ・営業KPI のキャッシュまで消える）
@@ -471,7 +470,39 @@ async fn deal_detail(
             json!(sales.is_first(&id))
         };
     }
-    Ok(Json(freshen(v, &sheets, today_jst())).into_response())
+    // 電話の文字起こしの全文は、その案件の担当と管理者だけに返す（2026-12-24 の決定「本文は担当と管理者だけ」）。
+    // 決められないとき（ログインが無い・担当の情報をまだ読めていない）も返さない。
+    let access = transcript_access(&app, &session, v["deal"]["deal_id"].as_str()).await;
+    super::deal_detail::gate_transcripts(&mut v, access);
+    // 顧客の話・名前を含むので、共用の端末で戻る操作をしても残さない。
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(freshen(v, &sheets, today_jst())),
+    )
+        .into_response())
+}
+
+/// 見ている人が、この案件の文字起こしの全文を読めるか。ログインが無い・取引が無いときは読めない側に倒す。
+pub(crate) async fn transcript_access(
+    app: &AppState,
+    session: &Session,
+    deal_id: Option<&str>,
+) -> crate::handlers::job_copy_live::deal_access::DealAccess {
+    use crate::handlers::job_copy_live::deal_access::{deal_access, DealAccess};
+    match transcript_viewer(session, deal_id).await {
+        Some((deal, email)) => deal_access(app, &deal, &email).await,
+        None => DealAccess::Unknown,
+    }
+}
+
+/// 判定に使う (取引, 見ている人のメール)。ログインが無い・取引が無いときは None（読めない側）。
+pub(crate) async fn transcript_viewer(
+    session: &Session,
+    deal_id: Option<&str>,
+) -> Option<(String, String)> {
+    let email: String = session.get(SESSION_USER_KEY).await.ok().flatten()?;
+    let deal = deal_id.filter(|d| !d.trim().is_empty())?;
+    (!email.trim().is_empty()).then(|| (deal.to_owned(), email))
 }
 
 /// 返す JSON の `meta` に「このデータをいつ作ったか」を足す。
@@ -4478,6 +4509,12 @@ pub(crate) async fn deal_events(
                 Some(id),
                 None,
                 today,
+            );
+            // 求人チェックは画面の外で読むので、文字起こしの全文は持ち出さない。
+            let mut v = v;
+            super::deal_detail::gate_transcripts(
+                &mut v,
+                crate::handlers::job_copy_live::deal_access::DealAccess::Unknown,
             );
             let found = v["meta"]["found"].as_bool() == Some(true)
                 && v["deal"]["deal_id"].as_str() == Some(id.as_str());

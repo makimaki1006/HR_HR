@@ -181,7 +181,8 @@ fn summary_json(sh: &SheetData, row: usize) -> Value {
         // 要約を作れなかった通話だけ、文字起こし全文が入る（画面は折りたたんで出す）。
         // 古いシートには列が無いので、読めなければ null（`get` は列が無ければ空を返す）。
         // 顧客の話そのものなので、電話番号・住所・メール・名前などは応募の自由記述と同じ決まりで伏せる。
-        "transcript": text(&crate::handlers::job_copy_live::applicant_reasons::mask_personal_details(g("transcript"))),
+        // 返す前に、見ている人が担当か管理者でなければ [`gate_transcripts`] で外す。
+        "transcript": text(&super::transcript_mask::mask_transcript(g("transcript"))),
     })
 }
 
@@ -744,4 +745,31 @@ pub fn build_deal_detail(
         },
         "events": events.into_iter().map(|e| e.4).collect::<Vec<_>>(),
     })
+}
+
+/// 全文を読めない人に返すときの、全文の代わりの一言。
+pub const TRANSCRIPT_LIMITED_NOTE: &str =
+    "文字起こしの全文は、この案件の担当と管理者だけが読めます。";
+
+/// 電話の文字起こしの全文を、読める人（その案件の担当と管理者）のときだけ残す。
+/// ほかの人には全文を null にし、全文があったことと [`TRANSCRIPT_LIMITED_NOTE`] だけを返す。
+pub(crate) fn gate_transcripts(
+    v: &mut Value,
+    access: crate::handlers::job_copy_live::deal_access::DealAccess,
+) {
+    let full = access.is_full();
+    v["meta"]["transcript_access"] = json!(if full { "full" } else { "limited" });
+    if full {
+        return;
+    }
+    let Some(events) = v["events"].as_array_mut() else {
+        return;
+    };
+    for event in events {
+        let summary = &mut event["summary"];
+        if summary.get("transcript").is_some_and(|t| !t.is_null()) {
+            summary["transcript"] = Value::Null;
+            summary["transcript_note"] = json!(TRANSCRIPT_LIMITED_NOTE);
+        }
+    }
 }

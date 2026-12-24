@@ -93,7 +93,7 @@ function ContactBody({ contact }: { contact: DealInteraction }) {
     <span><b className="ds-kind">{INTERACTION_LABEL[contact.kind]}</b>{contact.text}</span>
     {contact.details.length > 0 && <dl className="ds-contact-details">{contact.details.map(detail => <div key={detail.label}><dt>{detail.label}</dt><dd>{detail.text}</dd></div>)}{contact.ai && <p className="ds-note">{contact.kind === 'call' ? 'AI の要約です。誤りを含むことがあります。' : '録画から抜き出した項目です。誤りを含むことがあります。'}</p>}</dl>}
     {contact.kind === 'call' && contact.details.length === 0 && <small>要約なし</small>}
-    <TranscriptFold text={contact.transcript} />
+    <TranscriptFold text={contact.transcript} note={contact.transcriptNote} />
   </>;
 }
 

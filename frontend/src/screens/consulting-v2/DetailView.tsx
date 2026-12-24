@@ -53,9 +53,12 @@ function LongText({ text }: { text: string | null | undefined }) {
   );
 }
 
-/** 要約を作れなかった電話の文字起こし全文。開いたときだけ読む長さなので畳んでおく。 */
-function TranscriptFold({ text }: { text: string | null | undefined }) {
-  if (!text) return null;
+/**
+ * 要約を作れなかった電話の文字起こし全文。長いので畳んでおく。
+ * 全文は案件の担当と管理者にだけ届く。ほかの人には全文の代わりに `note`（読める人の一言）が届くので、それを出す。
+ */
+function TranscriptFold({ text, note }: { text: string | null | undefined; note?: string | null | undefined }) {
+  if (!text) return note ? <p className="cv2-dim">{note}</p> : null;
   return (
     <details className="cv2-long cv2-transcript">
       <summary>文字起こし全文を開く</summary>
@@ -174,7 +177,7 @@ function EventItem({ e }: { e: DetailEvent }) {
     ) : (
       <>
         <p className="cv2-via"><span className="cv2-tag">要約なし</span></p>
-        <TranscriptFold text={s?.transcript} />
+        <TranscriptFold text={s?.transcript} note={s?.transcript_note} />
       </>
     );
   } else if (k === 'handover') {

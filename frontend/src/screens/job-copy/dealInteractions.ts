@@ -16,6 +16,8 @@ export interface DealInteraction {
   ai: boolean;
   /** 要約を作れなかった電話の文字起こし全文（電話番号などは伏せてある）。無ければ null。 */
   transcript: string | null;
+  /** 全文があるが、この人には届かないときの一言（担当と管理者だけが読める）。無ければ省く。 */
+  transcriptNote?: string | null;
   /** グラフの下に出す 1 行（要約の 1 文目など、短く）。 */
   line: string;
 }
@@ -26,7 +28,7 @@ export interface DealInteractionData {
   items: DealInteraction[];
 }
 
-interface RawEvent { kind?: string; date?: string; time?: string | null; subject?: string | null; todo?: string | null; concern?: string | null; positive?: string | null; next?: string | null; risk?: string | null; risk_reason?: string | null; extracted?: boolean; direction?: string | null; period?: string | null; duration_sec?: number | null; same_day_recording?: boolean; summary?: { summary?: string | null; next_action?: string | null; concern?: string | null; transcript?: string | null } | null; attach?: { in_span?: boolean } }
+interface RawEvent { kind?: string; date?: string; time?: string | null; subject?: string | null; todo?: string | null; concern?: string | null; positive?: string | null; next?: string | null; risk?: string | null; risk_reason?: string | null; extracted?: boolean; direction?: string | null; period?: string | null; duration_sec?: number | null; same_day_recording?: boolean; summary?: { summary?: string | null; next_action?: string | null; concern?: string | null; transcript?: string | null; transcript_note?: string | null } | null; attach?: { in_span?: boolean } }
 interface RawDetail { meta?: { found?: boolean }; deal?: { start?: string; expiration?: string }; events?: RawEvent[] }
 
 /** 案件の詳細はサーバー側で最大45秒待つことがあるので、画面の打ち切りはそれより長くする。 */
@@ -56,7 +58,8 @@ export function interactionsFromDetail(detail: RawDetail | undefined): DealInter
       const details = pairs([['AI 要約', s?.summary], ['次にやること', s?.next_action], ['顧客の懸念', s?.concern]]);
       const head = firstLine(s?.summary);
       const transcript = details.length === 0 && s?.transcript?.trim() ? s.transcript.trim() : null;
-      return [{ ...base, kind: 'call', text: length, details, ai: details.length > 0, transcript, line: [length, head].filter(Boolean).join('・') }];
+      const transcriptNote = details.length === 0 && !transcript && s?.transcript_note?.trim() ? s.transcript_note.trim() : null;
+      return [{ ...base, kind: 'call', text: length, details, ai: details.length > 0, transcript, transcriptNote, line: [length, head].filter(Boolean).join('・') }];
     }
     if (event.kind === 'email') {
       const trimmed = event.subject?.trim() ?? '';

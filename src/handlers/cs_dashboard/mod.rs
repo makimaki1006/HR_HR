@@ -61,6 +61,7 @@ pub mod phase;
 pub mod routes;
 pub mod stage_stay;
 mod team_history;
+mod transcript_mask;
 
 #[cfg(test)]
 mod tests;

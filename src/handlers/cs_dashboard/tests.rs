@@ -5605,6 +5605,39 @@ fn 案件の詳細は通話要約をcall_idで結び_無いときも開く() {
     assert_eq!(e["meta"]["summary_sheet"], "empty");
 }
 
+/// 要約を作れなかった電話の文字起こしは、返す前に電話番号・名前を伏せる（伏せる処理をつないでいること）。
+#[test]
+fn 案件の詳細の文字起こしは伏せてから返す() {
+    let v = detail("61328438118");
+    let cid = events_of(&v, "call")[0]["call_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sheet = tiny(
+        &["call_id", "summary", "transcript"],
+        &[&[
+            &cid,
+            "",
+            "見本太郎: ぜろきゅうぜろ、いちにさんよん、ごろくななはちです\n先方: 090-1234-5678 にお願いします",
+        ]],
+    );
+    let e = build_deal_detail(
+        &sheets(),
+        Some(&sheet),
+        Some("61328438118"),
+        None,
+        fixture_day(),
+    );
+    let call = events_of(&e, "call")
+        .into_iter()
+        .find(|c| c["call_id"] == cid.as_str())
+        .unwrap();
+    assert_eq!(
+        call["summary"]["transcript"],
+        "＊＊: ＊＊です\n先方: ＊＊ にお願いします"
+    );
+}
+
 /// 案件の詳細のパンくず（法人 ＞ 拠点 ＞ この案件、09 の 3・08 の M-3）の鍵。
 /// 法人名は CS_顧客 から引き、拠点の鍵は顧客の応答（build_customer）の `deals[].site` と同じ値であること
 /// （画面は `#deal/customer?houjin=…&site=…` でその拠点を開く。鍵がずれると別の拠点・既定の拠点が開く）。

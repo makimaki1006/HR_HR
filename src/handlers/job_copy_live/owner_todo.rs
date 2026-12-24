@@ -171,11 +171,51 @@ impl CacheState {
 }
 pub(super) struct View {
     pub(super) snapshot: Option<Arc<Snapshot>>,
+    /// 取引の全件を読み終えた時刻。索引から仮に作った分では None。
+    pub(super) read_at: Option<Instant>,
     pub(super) failed: bool,
     pub(super) partial: bool,
     pub(super) refreshing: bool,
     pub(super) facts_built_at: Option<chrono::DateTime<Utc>>,
     pub(super) facts_stale: bool,
+}
+/// テスト用: 取引の全件読みをせずに、担当者と取引の担当を決める。
+/// `owners` は (担当者の番号, 名前, メール)、`deals` は (取引の番号, コンサル担当)。
+#[cfg(test)]
+pub(super) async fn set_snapshot_for_test(
+    service: &JobReadService,
+    owners: &[(&str, &str, &str)],
+    deals: &[(&str, &str)],
+) {
+    let owners = owners
+        .iter()
+        .map(|(id, name, email)| Owner {
+            id: (*id).into(),
+            name: (*name).into(),
+            email: (*email).into(),
+            archived: false,
+        })
+        .collect();
+    let deals = deals
+        .iter()
+        .map(|(id, consultant)| {
+            let record = Record {
+                id: (*id).into(),
+                properties: BTreeMap::from([("consultant".into(), Some((*consultant).into()))]),
+            };
+            let assignment = Assignment::from_record(&record);
+            ((*id).into(), WorkDeal { record, assignment })
+        })
+        .collect();
+    let mut state = service.owner_todo.state.lock().await;
+    state.sync_revision(service.hs.deal_write_revision());
+    state.snapshot = Some((
+        Instant::now(),
+        Arc::new(Snapshot {
+            complete: true,
+            ..Snapshot::for_index(deals, owners)
+        }),
+    ));
 }
 /// 初回も待たない。取得中は UI が集計中と表示し、次回の要求で結果を読む。
 pub(super) async fn view(service: &JobReadService) -> View {
@@ -234,6 +274,7 @@ async fn view_inner(service: &JobReadService, include_facts: bool) -> View {
     let refreshing = state.refreshing || (include_facts && state.facts_refreshing);
     let failed = state.failed_at.is_some() || (include_facts && state.facts_failed_at.is_some());
     let partial = include_facts && state.facts_snapshot.is_none();
+    let read_at = state.snapshot.as_ref().map(|(at, _)| *at);
     let snapshot = state.snapshot.as_ref().map(|(_, s)| s.clone());
     let facts_built_at = state.facts_built_at;
     let facts_stale = state
@@ -244,6 +285,7 @@ async fn view_inner(service: &JobReadService, include_facts: bool) -> View {
     if snapshot.is_some() {
         return View {
             snapshot,
+            read_at,
             failed,
             partial,
             refreshing,
@@ -266,6 +308,7 @@ async fn view_inner(service: &JobReadService, include_facts: bool) -> View {
     };
     View {
         snapshot,
+        read_at: None,
         failed,
         partial: true,
         refreshing,

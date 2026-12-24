@@ -1,6 +1,7 @@
 //! Read-only job management. Existing HubSpot associations remain the source of truth.
 #[path = "job_copy_live/apply_reasons.rs"]
 mod apply_reasons;
+pub(crate) mod deal_access;
 #[path = "job_copy_live/recent_changes.rs"]
 mod recent_changes;
 #[path = "job_copy_live/report_snapshot.rs"]
@@ -2191,6 +2192,8 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
             Arc::new(service)
         });
     if let (Some(service), Some(_)) = (&service, state) {
+        // コンサルKPI の案件の詳細も、案件の担当の判定にこの読み取りを使う（文字起こしの全文）。
+        deal_access::register(service);
         listing_patrol::start_worker(service);
         bruru_patrol::start_worker();
         jobgear_patrol::start_worker();
@@ -3041,3 +3044,6 @@ mod tests {
 #[cfg(test)]
 #[path = "job_copy_live/tests.rs"]
 mod integration_tests;
+#[cfg(test)]
+#[path = "job_copy_live/transcript_access_tests.rs"]
+mod transcript_access_tests;
