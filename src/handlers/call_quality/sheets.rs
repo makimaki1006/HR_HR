@@ -14,6 +14,7 @@
 //!   docs\wbs_outputs\ダッシュボード高速化_Rust移行\PoC実測結果_2026-08-14.md
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -198,12 +199,16 @@ impl SheetData {
 /// 全シートの常駐キャッシュ。シート単位で TTL を持つ。
 pub struct SheetStore {
     inner: RwLock<HashMap<String, Arc<SheetData>>>,
+    /// `invalidate` のたびに増やす。取得の途中で捨てられたら、取った値を入れない
+    /// (書き込みの途中に読んだ値を、書き込みが済んだあとに覚えないため)
+    dropped: AtomicU64,
 }
 
 impl SheetStore {
     pub fn new() -> Self {
         Self {
             inner: RwLock::new(HashMap::new()),
+            dropped: AtomicU64::new(0),
         }
     }
 
@@ -272,21 +277,28 @@ impl SheetStore {
     /// そのあいだ同じストアを読む他の画面も全部待たされる。こちらは取ってから
     /// 一瞬だけロックを取って入れ替えるので、取得中も古いデータを返し続けられる。
     /// 先読みの定期更新（`cs_dashboard::prefetch`）が、TTL が切れる前に呼ぶ。
+    ///
+    /// 取得のあいだに `invalidate` が呼ばれたら、取った値は返すが覚えない (次に読む人が取り直す)。
     pub async fn refresh(&self, client: &SheetsClient, sheet: &str) -> Result<Arc<SheetData>> {
+        let before = self.dropped.load(Ordering::SeqCst);
         let data = fetch_sheet(client, sheet)
             .await
             .with_context(|| format!("シート「{sheet}」の取得に失敗"))?;
         let arc = Arc::new(data);
-        self.inner
-            .write()
-            .await
-            .insert(sheet.to_string(), Arc::clone(&arc));
+        let mut g = self.inner.write().await;
+        if self.dropped.load(Ordering::SeqCst) == before {
+            g.insert(sheet.to_string(), Arc::clone(&arc));
+        }
         Ok(arc)
     }
 
     /// 明示的に破棄する（GAS の `?refresh=1` 相当）。
+    ///
+    /// `get` は取得のあいだ書き込みのロックを持つので、取得の途中の値はこの後で消える。
+    /// `refresh` は取得のあいだロックを持たないので、数を増やして、途中で取った値を入れさせない。
     pub async fn invalidate(&self, sheet: Option<&str>) {
         let mut g = self.inner.write().await;
+        self.dropped.fetch_add(1, Ordering::SeqCst);
         match sheet {
             Some(s) => {
                 g.remove(s);

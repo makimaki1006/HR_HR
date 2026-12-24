@@ -152,27 +152,37 @@ async fn data(Query(q): Query<DataQuery>) -> Result<Response, CqError> {
 
     let state = cq_state()?;
     if q.refresh.as_deref() == Some("1") {
-        for name in [
-            super::SHEET_SHODAN,
-            super::SHEET_APO,
-            super::SHEET_CYOMI,
-            super::SHEET_KADEN,
-            super::SHEET_KADEN_LIST,
-            super::SHEET_KADEN_BY_OWNER,
-            super::SHEET_MEMBER,
-            SHEET_META,
-            super::SHEET_WEEKLY,
-            super::SHEET_KETTEI,
-            super::SHEET_LIST_STOCK,
-        ] {
-            state.store.invalidate(Some(name)).await;
-        }
+        forget_cached_sheets().await;
     }
     let sheets = load(&state.client, &state.store)
         .await
         .map_err(|e| CqError::from_anyhow("sales-kpi", e))?;
 
     Ok(Json(build_payload(&sheets, today_jst())).into_response())
+}
+
+/// 営業KPI のシートの覚えた内容を捨てる (`?refresh=1` と、日次同期が書き終えたとき)。
+/// 次に開いた人は、書き込みのあとのシートを読む。シートの設定が無ければ何もしない。
+pub async fn forget_cached_sheets() {
+    let Ok(state) = cq_state() else {
+        return;
+    };
+    for name in [
+        super::SHEET_SHODAN,
+        super::SHEET_APO,
+        super::SHEET_CYOMI,
+        super::SHEET_KADEN,
+        super::SHEET_KADEN_LIST,
+        super::SHEET_KADEN_BY_OWNER,
+        super::SHEET_MEMBER,
+        SHEET_META,
+        super::SHEET_WEEKLY,
+        super::SHEET_KETTEI,
+        super::SHEET_LIST_STOCK,
+        super::hubspot_direct::SHEET_EXCLUDE,
+    ] {
+        state.store.invalidate(Some(name)).await;
+    }
 }
 
 /// シートと「今日」から、画面がそのまま使える JSON を作る。

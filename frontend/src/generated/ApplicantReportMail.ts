@@ -16,4 +16,12 @@ subject: string,
 /**
  * HubSpot のメールの画面。
  */
-url: string, };
+url: string, 
+/**
+ * このメールに名前がある、直近の応募者。
+ */
+names: Array<string>, 
+/**
+ * 件名だけでは応募の知らせと分からないときの、本文の一文。
+ */
+said: string | null, };

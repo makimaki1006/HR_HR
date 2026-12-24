@@ -31,6 +31,10 @@ by_stage: number,
  */
 uncertain: number, 
 /**
+ * 記録ありとした根拠のメール（新しい順）。
+ */
+basis_mails: Array<ApplicantReportMail>, 
+/**
  * `uncertain` のもとになったメール（新しい順）。
  */
 uncertain_mails: Array<ApplicantReportMail>, 
@@ -47,7 +51,7 @@ unread: number,
  */
 report: 'unreported' | 'no_log' | 'unread' | 'check' | 'done' | 'unavailable', 
 /**
- * 応募の知らせのうち最後のもの（`mail_from` 以降。最後の応募より前のものも含む）。
+ * 応募の知らせか、記録ありの根拠にした連絡のうち最後のもの（`mail_from` 以降。最後の応募より前のものも含む）。
  */
 last_mail: ApplicantReportMail | null, 
 /**

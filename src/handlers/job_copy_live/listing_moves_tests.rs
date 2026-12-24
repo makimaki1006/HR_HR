@@ -20,6 +20,14 @@ fn log(id: &str, before: &[(&str, &str)], after: &[(&str, &str)]) -> StatusLog {
         id: id.into(),
         before: steps(before),
         steps: steps(after),
+        vanished: Some(true),
+    }
+}
+/// 媒体の記録に終了と書いてあった求人。
+fn stated(id: &str, after: &[(&str, &str)]) -> StatusLog {
+    StatusLog {
+        vanished: Some(false),
+        ..log(id, LONG_LIVE, after)
     }
 }
 const HRH: &str = "id_hrhakkaa";
@@ -46,6 +54,8 @@ fn deals() -> Vec<Deal> {
             id: id.into(),
             name: Some(format!("合成案件{id}")),
             pipeline: Some("21596025".into()),
+            // 解約済（充足）
+            stage: (id == "closed").then(|| "90598807".into()),
             ..Default::default()
         })
         .into()
@@ -76,6 +86,7 @@ struct Case<'a> {
     logs: &'a [StatusLog],
     companies: Option<&'a home::CompanyMap>,
     sheets: Sheets,
+    pages: Pages,
     index_at: &'a str,
     owner: &'a str,
 }
@@ -96,6 +107,7 @@ impl Case<'_> {
                 logs_at: at("10-20T00"),
                 companies: self.companies,
                 sheets: &self.sheets,
+                pages: &self.pages,
                 now: at("10-20T03"),
             },
             |deal| self.owner.is_empty() || self.owner == deal,
@@ -112,6 +124,7 @@ fn case<'a>(
         logs,
         companies: Some(companies),
         sheets: vec![],
+        pages: Pages::new("checking"),
         index_at: "10-19T00",
         owner: "",
     }
@@ -185,7 +198,7 @@ fn a_move_through_before_publication_is_not_lost() {
     // 公開終了 → 公開前 → 公開中（14日以内）は戻り。
     assert_eq!(
         k(
-            &[("10-10T00", "公開終了")],
+            &[("09-01T00", "公開中"), ("10-10T00", "公開終了")],
             &[("10-15T00", "公開前"), ("10-16T00", "公開中")]
         ),
         Kind::Returned
@@ -357,7 +370,7 @@ fn zero_deals_are_limited_to_active_deals_and_name_other_media() {
     }
     .run();
     assert_eq!(waiting.zero_deals, None);
-    assert_eq!(waiting.ended.len(), 4);
+    assert_eq!(waiting.ended.len(), 3);
 }
 
 /// 終わった求人の代わりに別の求人を載せても、索引は最大 6 時間それを知らない。
@@ -446,4 +459,286 @@ fn only_a_day_with_fetched_listings_is_a_seen_day() {
     assert!(placeholder("unread")
         .iter()
         .all(|s| s.source.state == "unread"));
+}
+
+#[test]
+fn an_end_written_by_the_medium_is_confirmed_and_replacements_are_told_apart() {
+    let mut records = rows(&[
+        ("1", HRH, "公開終了", "2026-10-19", "A"),
+        ("2", HRH, "公開終了", "2026-10-19", "B"),
+        ("3", HRH, "公開終了", "2026-10-19", "C"),
+        // 1 の載せ替え。まだ案件に結び付いていない。
+        ("11", HRH, "公開中", "2026-10-19", ""),
+        // 2 の案件に、別の求人を公開した。
+        ("12", HRH, "公開中", "2026-10-19", "B"),
+    ]);
+    records[3].title = records[0].title.clone();
+    records[3].deal_ids.clear();
+    for i in [1, 4] {
+        records[i].title = Some(format!("合成の配送ドライバー{i}"));
+        records[i].municipality = Some("合成市".into());
+    }
+    let ended: &[(&str, &str)] = &[("10-18T12", "公開終了")];
+    let logs = [
+        stated("1", ended),
+        stated("2", ended),
+        stated("3", ended),
+        log("12", &[], &[("10-19T00", "公開中")]),
+    ];
+    let moves = case(&records, &logs, &companies()).run();
+    let found: Vec<_> = moves
+        .ended
+        .iter()
+        .map(|r| (r.id.as_str(), r.replaced, r.end_state.unwrap()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("1", Some("same"), ListingEndState::Confirmed),
+            ("2", Some("other"), ListingEndState::Confirmed),
+            ("3", None, ListingEndState::Confirmed),
+        ]
+    );
+    // 載せ替えただけの案件 A は 0 件に入れない。
+    let zero = moves.zero_deals.unwrap();
+    assert_eq!(
+        zero.iter().map(|z| z.deal.id.as_str()).collect::<Vec<_>>(),
+        ["C"]
+    );
+
+    // 一覧（索引）を作り直す前に終わった求人は、載せ替えかをまだ言えない。
+    let moves = Case {
+        index_at: "10-18T00",
+        ..case(&records, &logs, &companies())
+    }
+    .run();
+    assert_eq!(moves.ended[2].end_state, Some(ListingEndState::Pending));
+}
+
+#[test]
+fn a_listing_prepared_as_private_is_new_when_it_first_goes_live() {
+    let records = rows(&[("1", HRH, "公開中", "2026-10-19", "A")]);
+    let logs = [log(
+        "1",
+        &[("10-12T00", "公開終了")],
+        &[("10-15T00", "公開中")],
+    )];
+    let moves = case(&records, &logs, &companies()).run();
+    assert_eq!(ids(&moves.published), ["1"]);
+    assert!(moves.returned.is_empty());
+}
+
+#[test]
+fn a_swap_needs_the_same_place_and_a_near_job() {
+    assert_eq!(job_kind("段ボール製造工場の一般事務スタッフ"), Some("事務"));
+    assert_eq!(
+        job_kind("金属製品の営業サポート（未経験歓迎）"),
+        Some("事務")
+    );
+    assert_eq!(job_kind("ルート営業（配送あり）"), Some("営業"));
+    assert_eq!(job_kind("オープニングスタッフ"), None);
+
+    let mut records = rows(&[
+        ("1", HRH, "公開終了", "2026-10-19", "A"),
+        ("2", HRH, "公開終了", "2026-10-19", "A"),
+        ("3", HRH, "公開終了", "2026-10-19", "A"),
+        ("4", HRH, "公開終了", "2026-10-19", "A"),
+        ("5", HRH, "公開終了", "2026-10-19", "A"),
+        ("11", HRH, "公開中", "2026-10-19", "A"),
+        ("12", HRH, "公開中", "2026-10-19", "A"),
+    ]);
+    for (i, title, city) in [
+        (0, "大型ドライバー", "合成市"),
+        (1, "大型ドライバー", "別の市"),
+        (2, "製造スタッフ", "合成市"),
+        (3, "オープニングスタッフ", "合成市"),
+        // 番号だけ変えて載せ替えた。載せ替え先は、製造スタッフの代わりには数えない。
+        (4, "組立スタッフ", "合成市"),
+        (5, "ルート配送ドライバー", "合成市"),
+        (6, "組立スタッフ", "合成市"),
+    ] {
+        records[i].title = Some(title.into());
+        records[i].municipality = Some(city.into());
+    }
+    let ended: &[(&str, &str)] = &[("10-18T12", "公開終了")];
+    let mut logs = ["1", "2", "3", "4", "5"]
+        .map(|id| stated(id, ended))
+        .to_vec();
+    logs.extend(["11", "12"].map(|id| log(id, &[], &[("10-19T00", "公開中")])));
+    let moves = case(&records, &logs, &companies()).run();
+    let found: Vec<_> = moves
+        .ended
+        .iter()
+        .map(|r| (r.id.as_str(), r.replaced))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("1", Some("other")),
+            ("2", None),
+            ("3", None),
+            ("4", None),
+            ("5", Some("same"))
+        ]
+    );
+}
+
+#[test]
+fn a_continued_contract_is_followed_by_the_next_one_of_the_same_company() {
+    let deal = |id: &str, pipeline: &str, stage: &str| Deal {
+        id: id.into(),
+        pipeline: Some(pipeline.into()),
+        stage: Some(stage.into()),
+        ..Default::default()
+    };
+    let deals = [
+        deal("1", "21596025", CONTINUED_STAGE),
+        // 解約済（充足）は HubSpot では未完了だが、終わり。
+        deal("2", "21596025", "90598807"),
+        deal("9", "21596025", "164378752"),
+        deal("10", "21596025", "164378752"),
+        // 次の案件が解約済なら、継続済も終わり。
+        deal("3", "21596025", CONTINUED_STAGE),
+        deal("4", "21596025", "90598807"),
+        // オプションは次の案件に選ばない。
+        deal("11", "21596025", "1281526627"),
+        // 解約済が前の案件だけなら、継続済はまだ契約中とみなす。
+        deal("7", "21596025", "90598807"),
+        deal("8", "21596025", CONTINUED_STAGE),
+        // 1記事納品完了は途中、納品完了（全記事）は終わり。
+        deal("5", "743961896", "1082007424"),
+        deal("6", "743961896", "1082007429"),
+    ];
+    let mut map = home::CompanyMap::default();
+    for (id, company) in [
+        ("1", "x"),
+        ("9", "x"),
+        ("10", "x"),
+        ("3", "y"),
+        ("4", "y"),
+        ("7", "z"),
+        ("8", "z"),
+        ("11", "y"),
+    ] {
+        map.deal_company.insert(id.into(), company.into());
+    }
+    // 二重に登録された同じ名前の会社（y の次の契約が y2 に付いている）。
+    map.deal_company.insert("4".into(), "y2".into());
+    for id in ["y", "y2"] {
+        map.names.insert(id.into(), Some("合成 運輸".into()));
+    }
+    assert_eq!(
+        successors(&deals, Some(&map)),
+        BTreeMap::from([("1", Some("10")), ("3", None)])
+    );
+    assert!(successors(&deals, None).is_empty());
+    let over: Vec<_> = deals
+        .iter()
+        .filter(|d| contract_over(d))
+        .map(|d| d.id.as_str())
+        .collect();
+    assert_eq!(over, ["2", "4", "7", "6"]);
+
+    // 前の契約にだけ結び付いた求人の終了は、次の契約の案件に出る。次も終わっていれば出さない。
+    let mut records = rows(&[("1", HRH, "公開終了", "2026-10-19", "1")]);
+    records.extend(rows(&[("2", HRH, "公開終了", "2026-10-19", "3")]));
+    records.extend(rows(&[("3", HRH, "公開終了", "2026-10-19", "8")]));
+    let logs = [
+        stated("1", &[("10-18T12", "公開終了")]),
+        stated("2", &[("10-18T12", "公開終了")]),
+        stated("3", &[("10-18T12", "公開終了")]),
+    ];
+    let moves = compute(
+        &Input {
+            records: &records,
+            deals: &deals,
+            index_at: at("10-19T00"),
+            logs: &logs,
+            logs_at: at("10-20T00"),
+            companies: Some(&map),
+            sheets: &vec![],
+            pages: &Pages::new("checking"),
+            now: at("10-20T03"),
+        },
+        |_| true,
+    );
+    let found: Vec<_> = moves.ended.iter().map(|r| r.deals[0].id.as_str()).collect();
+    assert_eq!(found, ["10", "8"]);
+}
+
+#[tokio::test]
+async fn pages_that_vanish_all_at_once_are_not_counted() {
+    use axum::{extract::Path, http::StatusCode, routing::get, routing::post, Json, Router};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let site = base.clone();
+    // 求人 ID 1〜9 はページなし、10 以降はあり、403 は断られる。
+    let app = Router::new()
+        .route(
+            "/crm/v3/objects/0-420/batch/read",
+            post(move |Json(body): Json<Value>| async move {
+                let rows: Vec<Value> = body["inputs"].as_array().unwrap().iter().map(|x| {
+                    let id = x["id"].as_str().unwrap();
+                    json!({"id": id, "properties": {"url_reclogi": format!("{site}/job-data/{id}")}})
+                }).collect();
+                Json(json!({ "results": rows }))
+            }),
+        )
+        .route(
+            "/job-data/{id}",
+            get(|Path(id): Path<u16>| async move {
+                match id {
+                    1..=9 => StatusCode::NOT_FOUND,
+                    403 => StatusCode::FORBIDDEN,
+                    _ => StatusCode::OK,
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let service = JobReadService::for_test(base);
+    let read = |ids: Vec<u16>, known: Option<Vec<u16>>| {
+        let service = service.clone();
+        async move {
+            let text = |v: Vec<u16>| v.into_iter().map(|i| i.to_string());
+            let rows: Vec<_> = text(ids).map(|i| (i.clone(), i)).collect();
+            let known = known.map(|v| text(v).collect());
+            read_pages(&service, &rows, known.as_ref(), Duration::ZERO)
+                .await
+                .map(|gone| gone.len())
+        }
+    };
+    assert_eq!(read((8..20).collect(), Some(vec![])).await, Ok(2));
+    assert!(read((1..20).collect(), Some(vec![])).await.is_err());
+    // 起動の直後は前の回が無いので、無いページが 3 分の 1 を超えていても受け入れる。
+    // 確かめられなかった回は、前の回に数えない（次の回も起動の直後と同じ）。
+    assert_eq!(read((1..20).collect(), None).await, Ok(9));
+    assert_eq!(Pages::new("unread").known(), None);
+    // 1 件もページが無いときは、起動の直後でも受け入れない。
+    assert!(read((1..10).collect(), None).await.is_err());
+    // 前から無いと分かっているページは、急に無くなったことにしない。
+    assert_eq!(read((1..20).collect(), Some((1..9).collect())).await, Ok(9));
+    assert!(read(vec![10, 403], None).await.is_err());
+}
+
+#[test]
+fn a_reclogi_listing_without_a_page_is_not_live() {
+    let records = rows(&[
+        ("1", "id_reclogi", "公開中", "", "A"),
+        ("2", "id_reclogi", "公開中", "", "A"),
+    ]);
+    let moves = Case {
+        pages: Pages {
+            day: Some(today()),
+            gone: BTreeSet::from(["m2".to_owned()]),
+            ..Pages::new("ok")
+        },
+        ..case(&records, &[], &companies())
+    }
+    .run();
+    let source = moves.sources.iter().find(|s| s.media == "reclogi").unwrap();
+    assert_eq!(
+        (source.state.as_str(), source.live, source.pages_gone),
+        ("ok", Some(1), 1)
+    );
+    assert_eq!(source.last_seen.as_deref(), Some("2026-10-20"));
 }

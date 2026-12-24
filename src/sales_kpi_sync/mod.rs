@@ -332,7 +332,8 @@ async fn tick(
         dry_run = cfg.mode == Mode::DryRun,
         "sales kpi sync: 開始"
     );
-    match run::run(&mut io, hubspot, zoom, &cfg.roster, &plan, now).await {
+    let result = run::run(&mut io, hubspot, zoom, &cfg.roster, &plan, now).await;
+    match result {
         Ok(sum) => {
             for w in &sum.warnings {
                 tracing::warn!("sales kpi sync: {w}");
@@ -377,6 +378,12 @@ async fn tick(
                 run::record_failure(&mut io, now, &format!("{which}: {}", e.label())).await;
             }
         }
+    }
+    // 書いたら (失敗で終わったときも、途中まで書いているかもしれないので) 画面が覚えたシートを捨てる。
+    // 失敗の理由を取得条件に書いたあとで捨てるので、次に開いた人には失敗の理由も出る。
+    // 書いている途中に開いた人が覚えさせた値も、ここで消える
+    if cfg.mode == Mode::Live {
+        crate::handlers::sales_kpi::routes::forget_cached_sheets().await;
     }
 }
 

@@ -524,7 +524,6 @@ pub async fn run(
                 text(w.week_start.format("%Y-%m-%d").to_string()),
             ],
             vec![text("取得時刻"), text(stamp.clone())],
-            vec![text("取得元"), text(OUR_SOURCE)],
             vec![
                 text("架電リストの集計"),
                 text(format!("{count_requests}リクエスト / {owner_took}秒")),
@@ -615,6 +614,7 @@ pub async fn run(
             .into_iter()
             .map(|(d, c, k, n)| (d.format("%Y-%m-%d").to_string(), c, k, n))
             .collect();
+        sum.warnings.extend(blank_mail_increase(&old, &rows));
         let merged = merge_rows(old, rows, &[0, 2]);
         let cutoff = (today - Duration::days(KADEN_KEEP_DAYS))
             .format("%Y-%m-%d")
@@ -689,7 +689,8 @@ pub async fn run(
         let rec = recorded
             .get(&format!("{COUNT_PREFIX}{SHEET_WEEKLY}"))
             .and_then(|v| v.parse::<usize>().ok());
-        if let Some(why) = shrank(SHEET_WEEKLY, old.len(), rec) {
+        // 週次は作り直せない表なので、1 行でも減ったら止める
+        if let Some(why) = shrank_any(SHEET_WEEKLY, old.len(), rec) {
             return Err(RunError::Stopped {
                 kind: "shrank",
                 why,
@@ -782,6 +783,8 @@ pub async fn run(
             sum.warnings.join(" ／ ")
         }),
     ]);
+    // 取得元はどの便でも書く (架電だけの便でも、次の便が自分を別の書き手と見ないように)
+    meta.push(vec![text("取得元"), text(OUR_SOURCE)]);
     meta.push(vec![text(OUR_MARK), text(stamp.clone())]);
     meta.extend(counts);
     upsert_meta(io, meta).await?;
@@ -837,7 +840,7 @@ mod tests {
         let mut m = meta(&ours);
         m.insert("取得元".into(), "scripts/sales_kpi/sync_daily.py".into());
         assert!(other_writer(&m).is_some());
-        // 夕方の便 (取得元を書かない) が HR_HR の後に架電だけ書いた
+        // 夕方の便 (Python は取得元を書かない) が HR_HR の後に架電だけ書いた
         let mut m = meta(&ours);
         m.insert("架電の取得時刻".into(), "2026-12-25 01:28".into());
         assert!(other_writer(&m).is_some());

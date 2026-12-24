@@ -2,7 +2,8 @@
 //! ここは元の求人をそのまま写す。AI が書き直す案は、これまでどおり「リクロジ向けの案を作る」で作る。
 use super::rikurozi_media as base;
 use super::{
-    join, number, plain, Field, File, Kind, Kind::*, Made, Medium, Must, Need, Row, Source, Where,
+    join, plain, Field, File, Kind, Kind::*, Made, Medium, Must, Need, Placement, Row, Source,
+    Where, NO_LOT,
 };
 
 pub(super) static MEDIUM: Medium = Medium {
@@ -18,10 +19,16 @@ pub(super) static MEDIUM: Medium = Medium {
     fields,
     rules,
     cross: |_| Vec::new(),
+    // 許可番号は、求人サイトの全ページの下に出ている。
     writes,
+    placement: Placement {
+        fields: &["人材紹介会社名"],
+        text: "職務内容",
+        permit: false,
+    },
     covers: &["案件名", "仕事内容", "応募資格", "画像1", "雇用形態", "採用予定人数", "勤務時間", "受動喫煙対策",
-        "受動喫煙についての補足情報", "最寄り駅", "通勤経路"],
-    other_items: 0,
+        "受動喫煙についての補足情報", "最寄り駅", "通勤経路", "キャッチコピー", "メリット", "応募方法", "応募後のプロセス"],
+    other_items: 8,
     account: false,
     files: &[("csv", "CSVを出す")],
     export,
@@ -49,7 +56,6 @@ fn writes(must: Must) -> Where {
 fn row(s: &Source) -> Row {
     let st = s.store.clone().unwrap_or_default();
     let first = |job: &str, store: &str| if job.is_empty() { store.trim() } else { job }.to_owned();
-    let people = s.get("採用予定人数");
     let (prefecture, city) = match s.store {
         Some(_) => (st.prefecture.trim(), st.city.trim()),
         None => (s.prefecture.as_str(), s.city.as_str()),
@@ -58,24 +64,19 @@ fn row(s: &Source) -> Row {
         ("応募タイプ", "直接応募".to_owned()),
         ("ピックアップ", "いいえ".to_owned()),
         ("求人情報タイトル", s.get("案件名").to_owned()),
-        ("職務内容", s.get("仕事内容").to_owned()),
+        ("職務内容", work(s)),
         ("必要資格について", s.get("応募資格").to_owned()),
         ("休日・休暇", s.holidays()),
         ("福利厚生", s.welfare()),
-        ("加入保険", s.titled(&["保険"])),
+        ("加入保険", insurance(s)),
+        ("雇用期間", s.contract().map_or(String::new(), |m| m.value)),
+        ("時間外労働", overtime(s)),
         // 固定残業代・条件付きの給与もここに書く（メディアに分けて書く列が無い）。
         ("給与備考", s.salary_text()),
         ("試用期間", s.trial_or_none()),
         ("アイキャッチ画像", s.get("画像1").to_owned()),
-        ("雇用形態", s.get("雇用形態").to_owned()),
-        (
-            "募集予定人数",
-            if number(people).is_some() {
-                format!("{people}名")
-            } else {
-                people.to_owned()
-            },
-        ),
+        ("雇用形態", s.employment().to_owned()),
+        ("募集予定人数", s.people()),
         (
             "勤務時間",
             base::strip_label(s.get("勤務時間"), &["勤務時間"]),
@@ -101,13 +102,118 @@ fn row(s: &Source) -> Row {
         ("都道府県", prefecture.to_owned()),
         ("市区町村", city.to_owned()),
         ("町域", st.town.trim().to_owned()),
-        ("番地・建物", join(&[st.banchi, st.building], " ")),
+        (
+            "番地・建物",
+            match s.store {
+                Some(_) => join(&[st.banchi, st.building], " "),
+                None => street(s),
+            },
+        ),
         ("最寄駅", first(s.get("最寄り駅"), &st.station)),
         ("最寄駅からのアクセス", first(s.get("通勤経路"), &st.access)),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))
     .collect()
+}
+/// メディアに分けて書く列が無いものを、見出しを付けて仕事内容に続ける。
+fn work(s: &Source) -> String {
+    let mut parts = vec![s.get("キャッチコピー").to_owned(), s.work_with_items()];
+    for (title, text) in [
+        ("応募方法", s.own("応募方法")),
+        ("応募後の流れ", s.own("応募後のプロセス")),
+        ("職業紹介", s.placement_text()),
+    ] {
+        if !text.is_empty() {
+            parts.push(format!("【{title}】\n{text}"));
+        }
+    }
+    join(&parts, "\n\n")
+}
+/// 保険の見出しの項目。無ければ、福利厚生・給与補足・メリットの保険の行を書いてあるとおりに抜き出す。
+fn insurance(s: &Source) -> String {
+    let own = s.titled(&["保険"]);
+    if !own.is_empty() {
+        return own;
+    }
+    const NAMES: &[&str] = &[
+        "社会保険",
+        "社保",
+        "健康保険",
+        "厚生年金",
+        "雇用保険",
+        "労災",
+        "各種保険",
+        "国保",
+        "国民年金",
+        "加入条件",
+    ];
+    let welfare = s.welfare();
+    let mut out: Vec<&str> = Vec::new();
+    let mut lines = welfare.lines().chain(s.get("給与補足").lines()).peekable();
+    while let Some(line) = lines.next() {
+        // 「見舞金制度（社会保険加入者）」のように、別の待遇の行に名前が出てくるだけのもの。
+        let other = ["手当", "見舞金", "常備薬", "保養", "手続", "上乗せ"]
+            .iter()
+            .any(|w| line.contains(w))
+            && !line.contains("完備");
+        if other || !NAMES.iter().any(|w| line.contains(w)) {
+            continue;
+        }
+        out.push(line.trim());
+        // 「※加入条件あり」「（雇用・労災…）」のような続きも一緒に写す。
+        while let Some(next) = lines.next_if(|l| {
+            l.trim_start()
+                .starts_with(['※', '（', '(', '└', '┗', '*', '＊'])
+        }) {
+            out.push(next.trim());
+        }
+    }
+    if out.is_empty() {
+        out = s
+            .get("メリット")
+            .split([',', '\n'])
+            .filter(|t| NAMES.iter().any(|w| t.contains(w)))
+            .map(str::trim)
+            .collect();
+    }
+    out.join("\n")
+}
+/// 勤務時間・補足・仕事内容にある、残業の有無や時間の行。手当・固定残業代の行は給与備考に入る。
+fn overtime(s: &Source) -> String {
+    let pick = |columns: &[&str]| {
+        let mut out: Vec<String> = Vec::new();
+        for (_, text) in s.units().iter().filter(|(c, _)| columns.contains(c)) {
+            for line in text.lines().map(str::trim) {
+                if ["残業", "時間外労働"].iter().any(|w| line.contains(w))
+                    && !["手当", "固定", "残業代", "割増"]
+                        .iter()
+                        .any(|w| line.contains(w))
+                    && !out.iter().any(|l| plain(l) == plain(line))
+                {
+                    out.push(line.to_owned());
+                }
+            }
+        }
+        out.join("\n")
+    };
+    // 勤務時間に書いてあれば、それだけを使う。
+    match pick(&["勤務時間"]) {
+        text if text.is_empty() => pick(&["補足", "仕事内容"]),
+        text => text,
+    }
+}
+/// 店舗一覧が無いときの、求人票の住所の市区町村より後ろ。
+fn street(s: &Source) -> String {
+    let rest = s
+        .address
+        .strip_prefix(&s.prefecture)
+        .unwrap_or(&s.address)
+        .trim();
+    rest.strip_prefix(s.city.as_str())
+        .unwrap_or(rest)
+        .trim()
+        .to_owned()
 }
 /// 店舗一覧と求人票の食い違いなど、写した値をそのまま信じてよいか人に聞くもの。
 fn differs(column: &str, value: &str, s: &Source) -> Option<Made> {
@@ -123,8 +229,18 @@ fn differs(column: &str, value: &str, s: &Source) -> Option<Made> {
         "都道府県" => place(&s.prefecture),
         "市区町村" => place(&s.city),
         "雇用形態" if value.contains("職業紹介") => Some(Made::blank(format!(
-            "元の求人は「{value}」です。人材紹介の求人として載せるかを決めて、雇用形態を入れてください。"
+            "元の求人は「{value}」で、紹介先での雇用形態が書かれていません。確かめて入れてください。"
         ))),
+        "雇用形態" if !value.is_empty() => s.agency_note().map(|note| Made::check(value, note)),
+        "雇用期間" => s.contract(),
+        "番地・建物" if s.store.is_none() && !s.has_lot() => Some(Made::check(value, NO_LOT)),
+        "町域" if s.store.is_none() && s.has_lot() => Some(Made::default()),
+        "勤務先名" if s.store.is_none() => s.company().map(|name| {
+            Made::check(
+                name.value,
+                "会社概要の会社名を入れています。勤務先の名前が違うときは直してください。",
+            )
+        }),
         "勤務先名" => {
             let name = s.store.as_ref()?.name.trim();
             (!value.is_empty() && plain(value) != plain(name)).then(|| {
@@ -139,7 +255,7 @@ fn differs(column: &str, value: &str, s: &Source) -> Option<Made> {
 }
 fn fields() -> Vec<Field> {
     const EMPTY: &str = "元の求人に書かれていません。";
-    const STORE: &str = "店舗の情報を読めないため空欄です。住所と名前を確かめて入れてください。";
+    const STORE: &str = "店舗の情報を読めないため空欄です。確かめて入れてください。";
     let copy = |group, column: &'static str, kind: Kind, from, empty: Option<&'static str>| {
         Field::new(group, column, column, kind, from, move |s: &Source| {
             let value = row(s).remove(column).unwrap_or_default();
@@ -166,28 +282,42 @@ fn fields() -> Vec<Field> {
             "職種",
             "元の求人に職種の名前がありません。メディアの職種を入れてください。",
         ),
-        copy(work, "職務内容", Text, "仕事内容", Some(EMPTY)),
-        copy(work, "必要資格について", Fact, "応募資格", Some(EMPTY)),
-        ask(
+        // 補足には契約の期間などの条件も入るので、AI には渡さない。
+        copy(
             work,
-            "こだわり",
-            "メディアで使われているタグの中から、元の求人に合うものを選んで入れてください。",
+            "職務内容",
+            Fact,
+            "キャッチコピー・仕事内容・補足・メリット・応募方法",
+            Some(EMPTY),
         ),
+        copy(work, "必要資格について", Fact, "応募資格", Some(EMPTY)),
+        Field::new(work, "こだわり", "こだわり", Choice, "メリット", |s| {
+            let tags = s.get("メリット");
+            Made::blank(if tags.is_empty() {
+                "メディアで使われているタグの中から、元の求人に合うものを選んで入れてください。".into()
+            } else {
+                format!("メディアで使われているタグの中から、元の求人に合うものを選んで入れてください。元の求人のメリットは「{tags}」です。")
+            })
+        }),
         ask(work, "求職者へのメッセージ", "元の求人に項目がありません。"),
         copy(work, "アイキャッチ画像", Fact, "画像1", None).need(Need::No),
         copy(terms, "雇用形態", Fact, "雇用形態", Some(EMPTY)),
         copy(terms, "募集予定人数", Fact, "採用予定人数", Some(EMPTY)),
-        ask(
+        copy(
             terms,
             "雇用期間",
-            "契約の期間に定めがあるかを確かめて入れてください。定めがあれば、期間と更新も書いてください。",
+            Fact,
+            "「契約期間：」と書いてある所",
+            Some("契約の期間に定めがあるかを確かめて入れてください。定めがあれば、期間と更新も書いてください。"),
         ),
         copy(terms, "試用期間", Fact, "試用・研修の詳細情報", Some(EMPTY)),
         copy(terms, "勤務時間", Fact, "勤務時間", Some(EMPTY)),
-        ask(
+        copy(
             terms,
             "時間外労働",
-            "残業の有無と時間を、元の求人の勤務時間と給与備考を読んで入れてください。",
+            Fact,
+            "勤務時間・補足・仕事内容の残業の行",
+            Some("残業の有無と時間が元の求人に見当たりません。確かめて入れてください。"),
         ),
         copy(
             terms,
@@ -207,8 +337,8 @@ fn fields() -> Vec<Field> {
             terms,
             "加入保険",
             Fact,
-            "見出しに保険がある項目",
-            Some("元の求人に保険の項目が分かれていません。福利厚生の文を確かめて入れてください。"),
+            "見出しに保険がある項目・福利厚生などの保険の行",
+            Some("元の求人に保険のことが見当たりません。確かめて入れてください。"),
         ),
         copy(
             terms,
@@ -228,6 +358,21 @@ fn fields() -> Vec<Field> {
             None,
         ),
         copy(place, "勤務先名", Fact, "店舗名", Some(STORE)),
+        Field::new(
+            place,
+            "人材紹介会社名",
+            "人材紹介会社名",
+            Fact,
+            "「○○で応募受付」と書いてある会社",
+            |s| match s.placement_agency() {
+                Some(name) => Made::new(name),
+                None if s.placement() => {
+                    Made::blank("紹介会社の名前が元の求人にありません。人が入れてください。")
+                }
+                None => Made::default(),
+            },
+        )
+        .need(Need::No),
         copy(place, "郵便番号", Fact, "店舗の郵便番号", Some(STORE)),
         copy(
             place,

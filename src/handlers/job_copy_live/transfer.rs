@@ -184,6 +184,21 @@ fn store(shop: &str) -> Option<rikurozi_media::Store> {
     })
 }
 
+/// 紹介会社の名前と許可番号の設定（環境変数 `PLACEMENT_PERMIT_COMPANY` と `PLACEMENT_PERMIT_NUMBER`）。
+/// 元の求人の紹介会社がこの会社のときだけ番号を入れる。片方だけ・番号の形が違うときは使わず、人が入れる。
+fn permit() -> Option<core::Permit> {
+    let read = |key| std::env::var(key).unwrap_or_default();
+    let (company, number) = (
+        read("PLACEMENT_PERMIT_COMPANY"),
+        read("PLACEMENT_PERMIT_NUMBER"),
+    );
+    let permit = core::Permit::from_settings(&company, &number);
+    if permit.is_none() && !(company.trim().is_empty() && number.trim().is_empty()) {
+        tracing::warn!("転載案: 許可番号の設定がそろっていないか、形が違うので使わない");
+    }
+    permit
+}
+
 impl JobReadService {
     /// 元の求人 1 件を読む。HRハッカーの求人だけが対象。
     async fn transfer_source(&self, id: &str) -> Result<Source, ReadError> {
@@ -220,6 +235,8 @@ impl JobReadService {
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| text("qinwude")),
             store: record.value("id_shop_hrhakkaa").and_then(store),
+            permit: permit(),
+            permit_changed: false,
         })
     }
 
@@ -340,7 +357,9 @@ async fn load(state: &AppState, id: &str, medium: &str) -> Result<Saved, ReadErr
     .pop()
     .ok_or_else(|| err(StatusCode::NOT_FOUND, "transfer_draft_missing"))
 }
-fn draft(saved: Saved) -> Result<TransferDraft, ReadError> {
+fn draft(mut saved: Saved) -> Result<TransferDraft, ReadError> {
+    // 作り済みの案も、いまの許可番号の設定で確かめる。変わっていれば要確認が増え、前の確認は合わなくなる。
+    saved.source = saved.source.with_permit(permit());
     let account = core::needs_account(&saved.medium).then(|| saved.account.clone());
     let mut account_checks = Vec::new();
     if let Some(account) = &account {
