@@ -14,6 +14,10 @@ state: FixState,
  */
 reasons: Array<string>, listing_id: string, listing_title: string, media: string, 
 /**
+ * 求人の勤務地（同じ名前の求人を見分けるため。書かれていなければ空）。
+ */
+place: string, 
+/**
  * いまの項目の文。
  */
 before: string, 

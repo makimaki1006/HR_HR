@@ -363,3 +363,35 @@ body:has(> #app-root > .fm-page) {
   text-decoration: none;
   white-space: pre-wrap;
 }
+
+/* 給与・変更の範囲・【必須】に触る案の注意 */
+.fm-caution {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border: 2px solid #b45309;
+  border-left-width: 6px;
+  background: #fff7ed;
+  color: #7c2d12;
+}
+.fm-caution strong {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 15px;
+}
+.fm-caution ul {
+  margin: 0;
+  padding-left: 1.2em;
+}
+.fm-left-out {
+  margin-top: 8px;
+  padding: 8px 12px;
+  border: 1px dashed #9ca3af;
+  background: #f9fafb;
+}
+.fm-left-out h4 {
+  margin: 0 0 4px;
+}
+.fm-left-out ul {
+  margin: 0;
+  padding-left: 1.2em;
+}

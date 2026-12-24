@@ -158,12 +158,14 @@ function TargetRow({
           <label className="fm-ok">
             <input type="checkbox" checked={ok} onChange={onToggle} />{" "}
             {mediaLabel(t.media)}「{t.listing_title || t.listing_id}
-            」（番号の末尾 {t.listing_id.slice(-5)}）に当てる
+            」（番号の末尾 {t.listing_id.slice(-5)}
+            {t.place ? `・${t.place}` : ""}）に当てる
           </label>
         ) : (
           <span>
             {mediaLabel(t.media)}「{t.listing_title || t.listing_id}
-            」（番号の末尾 {t.listing_id.slice(-5)}）
+            」（番号の末尾 {t.listing_id.slice(-5)}
+            {t.place ? `・${t.place}` : ""}）
           </span>
         )}
         <span
@@ -189,7 +191,7 @@ function TargetRow({
           )}
         </p>
       ) : null}
-      <details className="fm-whole">
+      <details className="fm-whole" open={p.cautions.length > 0}>
         <summary>この求人の「{p.field}」の全文を並べて見る</summary>
         <div className="fm-diff">
           <div>
@@ -231,6 +233,16 @@ function Card({
           {p.decision === "decided" ? "お客様が決めた" : "弊社の提案"}
         </span>
       </header>
+      {p.cautions.length ? (
+        <div className="fm-caution" role="alert">
+          <strong>全文を見比べてから使ってください</strong>
+          <ul>
+            {p.cautions.map((c) => (
+              <li key={c}>{c}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
       {p.why ? <p className="fm-why">{p.why}</p> : null}
       {p.reasons.length ? (
         <ul className="fm-reasons">
@@ -300,6 +312,21 @@ function Card({
           );
         })}
       </ul>
+      {p.left_out.length ? (
+        <div className="fm-left-out">
+          <h4>当てる求人から外した求人 {p.left_out.length} 件</h4>
+          <ul>
+            {p.left_out.map((x) => (
+              <li key={`${x.listing_id}|${x.listing_title}|${x.reason}`}>
+                {x.media ? `${mediaLabel(x.media)}「` : "「"}
+                {x.listing_title}」
+                {x.listing_id ? `（番号の末尾 ${x.listing_id.slice(-5)}）` : ""}
+                : {x.reason}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
     </article>
   );
 }

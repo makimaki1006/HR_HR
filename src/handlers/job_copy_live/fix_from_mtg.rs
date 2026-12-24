@@ -74,7 +74,8 @@ static ZOOM: LazyLock<Option<crate::deal_note::zoom::Zoom>> =
     LazyLock::new(crate::deal_note::zoom::Zoom::from_env);
 
 pub use self::core::{
-    Decision, FixConsidering, FixDropped, FixProposal, FixQuote, FixState, FixTarget, Side,
+    Decision, FixConsidering, FixDropped, FixLeftOut, FixProposal, FixQuote, FixState, FixTarget,
+    Side,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]

@@ -616,10 +616,12 @@ pub(super) fn parse_answer(text: &str) -> Answer {
         }
     }
     // `{}` や `{"error":…}` のように、直しの形の項目が 1 つも無いものは読めない行に数える
+    // `{"status":"error"}` のように、知らない状態だけのものも数えない
     let (items, odd): (Vec<Value>, Vec<Value>) = items.into_iter().partition(|v| {
-        ["status", "field", "listing", "listings", "to"]
+        ["field", "listing", "listings", "to"]
             .iter()
             .any(|k| v.get(*k).is_some())
+            || ["decided", "proposed", "considering"].contains(&text_of(v, "status").as_str())
     });
     broken += odd.len();
     let raws: Vec<Raw> = items.iter().map(raw_of).collect();
@@ -726,6 +728,8 @@ pub struct FixTarget {
     pub listing_id: String,
     pub listing_title: String,
     pub media: String,
+    /// 求人の勤務地（同じ名前の求人を見分けるため。書かれていなければ空）。
+    pub place: String,
     /// いまの項目の文。
     pub before: String,
     /// 直したあとの項目の文。直す元が見つからないときは `None`。
@@ -753,6 +757,20 @@ pub struct FixProposal {
     /// 置き換える元が、どの求人でも同じか（違えば求人ごとの `replace_from` を見る）。
     pub same_from: bool,
     pub targets: Vec<FixTarget>,
+    /// 給与・「変更の範囲」・【必須】に触る案の注意（画面に目立つように出す）。あれば「すぐ使える」にしない。
+    pub cautions: Vec<String>,
+    /// AI が当てると言ったが、当てる求人から外した求人と理由。
+    pub left_out: Vec<FixLeftOut>,
+}
+
+/// 当てる求人から外した求人 1 件。
+#[derive(Clone, Debug, PartialEq, Serialize, TS)]
+pub struct FixLeftOut {
+    /// 取引に無い番号のときは空。
+    pub listing_id: String,
+    pub listing_title: String,
+    pub media: String,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, TS)]
@@ -937,18 +955,22 @@ const REFUSE_WORDS: [&str; 32] = [
     "できません",
     "無理です",
 ];
-/// 発言の中の断りの言葉。引用の少し前（「いえ、」など）も見る。
-fn refusal(utterance: &str, quote: &str) -> Option<&'static str> {
+/// 発言のうち、引用とその少し前（「いえ、」など）・少しあと（「〜にします」の言い切り）。
+/// 引用が見つからなければ発言の全文。句読点と空白を除いた形。
+fn window(utterance: &str, quote: &str) -> String {
     let u: Vec<char> = norm(utterance).chars().collect();
     let q: Vec<char> = norm(quote).chars().collect();
-    let window: String = match (0..=u.len().saturating_sub(q.len()))
-        .find(|&i| !q.is_empty() && u[i..].starts_with(&q))
-    {
-        Some(i) => u[i.saturating_sub(15)..(i + q.len() + 5).min(u.len())]
+    match (0..=u.len().saturating_sub(q.len())).find(|&i| !q.is_empty() && u[i..].starts_with(&q)) {
+        Some(i) => u[i.saturating_sub(15)..(i + q.len() + 8).min(u.len())]
             .iter()
             .collect(),
         None => u.iter().collect(),
-    };
+    }
+}
+
+/// 発言の中の断りの言葉。引用の少し前（「いえ、」など）も見る。
+fn refusal(utterance: &str, quote: &str) -> Option<&'static str> {
+    let window = window(utterance, quote);
     REFUSE_WORDS
         .iter()
         .copied()
@@ -1014,20 +1036,99 @@ fn hold(text: &str) -> Option<&'static str> {
     let t = norm(text);
     HOLD_WORDS.iter().copied().find(|w| t.contains(w))
 }
+
+/// お客様が自分で決めたと言い切る言葉（句読点と空白を除いた形で探す）。
+const DECIDE_WORDS: [&str; 16] = [
+    "にします",
+    "にしました",
+    "にしましょう",
+    "にしよう",
+    "でいきます",
+    "でいきましょう",
+    "でいこう",
+    "てください",
+    "て下さい",
+    "てほしい",
+    "て欲しい",
+    "にしたい",
+    "変えます",
+    "載せます",
+    "入れます",
+    "書きます",
+];
+/// 条件付き・言い切っていないと読める言葉。はっきりしないときは止める側に倒す。
+const COND_WORDS: [&str; 24] = [
+    "思って",
+    "と思う",
+    "かなと",
+    "かなって",
+    "かなー",
+    "かなあ",
+    "ですかね",
+    "かもしれ",
+    "だったら",
+    "であれば",
+    "でしたら",
+    "なら",
+    "場合",
+    "次第",
+    "けど",
+    "けれど",
+    "ただし",
+    "とりあえず",
+    "一旦",
+    "いったん",
+    "できれば",
+    "出来れば",
+    "なるべく",
+    "様子を見",
+];
+/// 求人の直しとは別の段取りの話と読める言葉（「次回の日程もお願いします」など）。
+const OTHER_TOPIC_WORDS: [&str; 13] = [
+    "日程",
+    "打ち合わせ",
+    "打合せ",
+    "次回",
+    "資料",
+    "見積",
+    "請求",
+    "契約書",
+    "メール",
+    "電話",
+    "連絡",
+    "送って",
+    "スケジュール",
+];
+
+/// 条件付き・言い切っていない言葉（引用とその前後で探す）。
+fn conditional(utterance: &str, quote: &str) -> Option<&'static str> {
+    let w = window(utterance, quote);
+    COND_WORDS.iter().copied().find(|c| w.contains(c))
+}
+/// 別の段取りの話で、求人を直す話の言葉が無い。
+fn other_topic(text: &str) -> bool {
+    let t = norm(text);
+    OTHER_TOPIC_WORDS.iter().any(|w| t.contains(w)) && !LISTING_WORDS.iter().any(|w| t.contains(w))
+}
+/// はっきりした了承・言い切りか（問い・別の段取りの話は除く）。
+fn agree_here(utterance: &str, quote: &str) -> bool {
+    let w = window(utterance, quote);
+    (AGREE_WORDS.iter().any(|a| w.contains(a)) || DECIDE_WORDS.iter().any(|d| w.contains(d)))
+        && !asks(quote)
+        && !other_topic(&w)
+}
 /// 問いで返している（「よろしいですか」など）。
 fn asks(text: &str) -> bool {
     let t: String = text.nfkc().collect::<String>().trim().to_string();
     t.contains('?') || t.contains("ですか") || t.contains("ますか") || t.ends_with('か')
-}
-fn agrees(text: &str) -> bool {
-    let t = norm(text);
-    AGREE_WORDS.iter().any(|w| t.contains(w)) && !asks(text)
 }
 
 enum Reply {
     Agree(FixQuote),
     Refuse(FixQuote, &'static str),
     Hold(FixQuote, &'static str),
+    /// 条件付き・言い切っていない返事。
+    Cond(FixQuote, &'static str),
     /// 返事はあるが、了承か分からない（「はい」「大丈夫です」だけなど）。
     Unclear(FixQuote),
     Nothing,
@@ -1047,6 +1148,7 @@ fn quote_of(c: &Cue, t: &str) -> FixQuote {
 
 /// 根拠の発言（`last` 番目まで）のすぐあとのお客様の返事を見る。
 /// 断り・保留・はっきりした了承のうち最初に出たものを返す。どれも無ければ、最初の返事を「分からない」で返す。
+/// お客様の返事のあとに弊社が話を進めたら、そこで止める（ほかの直しへの了承を拾わない）。
 fn customer_reply(
     last: usize,
     cues: &[Cue],
@@ -1057,6 +1159,10 @@ fn customer_reply(
     for i in last..(last + AGREE_LOOKAHEAD).min(cues.len()) {
         let c = &cues[i];
         if sides.get(&c.speaker).copied() != Some(Side::Customer) {
+            // お客様が返したあとに弊社が話を進めたら、その先の返事は別の話への返事として見ない
+            if first.is_some() {
+                break;
+            }
             continue;
         }
         let t = &masked[i];
@@ -1067,7 +1173,10 @@ fn customer_reply(
         if let Some(w) = hold(t) {
             return Reply::Hold(q, w);
         }
-        if agrees(t) {
+        if let Some(w) = conditional(t, t) {
+            return Reply::Cond(q, w);
+        }
+        if agree_here(t, t) {
             return Reply::Agree(q);
         }
         first.get_or_insert(q);
@@ -1109,9 +1218,6 @@ fn retraction_in(utterance: &str, mark: &str) -> Option<&'static str> {
         .copied()
         .find(|w| tail.contains(w))
 }
-
-/// お客様の返事として短い引用（「はい、大丈夫です」など）か。
-const SHORT_REPLY_CHARS: usize = 12;
 
 // ───────── どの求人の話か ─────────
 
@@ -1257,7 +1363,15 @@ fn place_mismatch(
         .collect();
     let lo = quotes.iter().map(|q| q.n as usize).min()?;
     // 根拠の発言が「全部」「4 つとも」など全部の求人の話なら、勤務地の違いでは止めない
-    if quotes.iter().any(|q| says_all(&q.utterance)) {
+    // （同じ発言に勤務地の名前があれば、「全部」は別の意味かもしれないので止める）
+    if quotes.iter().any(|q| {
+        let u: String = q.utterance.nfkc().collect();
+        says_all(&u)
+            && !own
+                .iter()
+                .chain(others.iter())
+                .any(|w| u.contains(w.as_str()))
+    }) {
         return None;
     }
     // 根拠の発言ごとに、その前後だけを見る（離れた発言の間を全部見ると、ほかの勤務地の話も入る）
@@ -1402,6 +1516,8 @@ struct Grouped {
     raw: Raw,
     /// 求人の番号（または ALL）ごとの、置き換える元。
     froms: BTreeMap<String, String>,
+    /// 求人の番号（または ALL）ごとの根拠の発言。了承は求人ごとに見る（別の求人への了承で通さない）。
+    quotes_by: BTreeMap<String, Vec<(usize, String)>>,
 }
 
 /// 同じ直し（状態・項目・新しい文が同じ）をまとめ、当てる求人・元の文・根拠をつなぐ。
@@ -1433,6 +1549,12 @@ fn group(raws: &[Raw]) -> Vec<Grouped> {
                 let mut all = listing_keys(&o.raw.listing);
                 for k in keys {
                     o.froms.entry(k.clone()).or_insert_with(|| r.from.clone());
+                    let qs = o.quotes_by.entry(k.clone()).or_default();
+                    for q in &r.quotes {
+                        if !qs.iter().any(|x| x.0 == q.0) {
+                            qs.push(q.clone());
+                        }
+                    }
                     if !all.contains(&k) {
                         all.push(k);
                     }
@@ -1448,6 +1570,7 @@ fn group(raws: &[Raw]) -> Vec<Grouped> {
                 }
             }
             None => out.push(Grouped {
+                quotes_by: keys.iter().map(|k| (k.clone(), r.quotes.clone())).collect(),
                 froms: keys.into_iter().map(|k| (k, r.from.clone())).collect(),
                 raw: r.clone(),
             }),
@@ -1465,10 +1588,10 @@ fn listing_keys(s: &str) -> Vec<String> {
 }
 
 /// お客様が決めたかを確かめ、確かめてほしい理由を足す。了承の返事が見つかれば根拠に加える。
-/// はっきりした了承（「お願いします」「それでいきましょう」など）が無ければ「確かめてください」に回す。
+/// はっきりした了承・言い切り（「お願いします」「それでいきましょう」「〜にします」など）が無ければ「確かめてください」に回す。
+/// 長い発言でも、言い切りの言葉が無ければ了承にしない。断り・保留・条件付きの言い方があれば止める。
 fn customer_decision(
     quotes: &mut Vec<FixQuote>,
-    fresh_nums: &BTreeSet<u64>,
     cues: &[Cue],
     masked: &[String],
     sides: &BTreeMap<String, Side>,
@@ -1479,7 +1602,7 @@ fn customer_decision(
         .filter(|q| q.side == Side::Customer)
         .cloned()
         .collect();
-    // お客様と分かる発言の中の断り（「それは変えないでください」など）・保留
+    // お客様と分かる発言の中の断り（「それは変えないでください」など）・保留・条件付きの言い方
     for q in &cust {
         if let Some(w) = refusal(&q.utterance, &q.text) {
             reasons.push(format!(
@@ -1493,44 +1616,27 @@ fn customer_decision(
             ));
             return;
         }
+        if let Some(w) = conditional(&q.utterance, &q.text) {
+            reasons.push(format!(
+                "根拠にしたお客様の発言に、条件付き・言い切っていないと読める言葉（「{w}」）があります"
+            ));
+            return;
+        }
     }
     let last = quotes.iter().map(|q| q.n as usize).max().unwrap_or(0);
-    // お客様が自分で話した中身（短い返事でない・直しの数字を言っている）なら、お客様が決めたこととして読む
-    let statement = cust.iter().any(|q| {
-        norm(&q.text).chars().count() >= SHORT_REPLY_CHARS && !asks(&q.text)
-            || numbers(&q.text).iter().any(|n| fresh_nums.contains(n))
-    });
-    let explicit = cust.iter().any(|q| agrees(&q.text));
-    // 根拠に「はい、大丈夫です」のような短い返事があれば、ほかに長い発言があっても返事で決めたものとして見る
-    let short_reply = cust.iter().any(|q| {
-        norm(&q.text).chars().count() < SHORT_REPLY_CHARS
-            && !agrees(&q.text)
-            && !numbers(&q.text).iter().any(|n| fresh_nums.contains(n))
-    });
-    let statement = statement && !short_reply;
-    let mut agreed_at = last;
-    // 了承の発言の中で、了承のあとに取り消している
-    let mut tail: Option<(String, &'static str)> = cust
+    let mut agreed: Option<FixQuote> = cust
         .iter()
-        .find_map(|q| retraction_in(&q.utterance, &q.text).map(|w| (q.at.clone(), w)));
-    if !statement && !explicit {
+        .find(|q| agree_here(&q.utterance, &q.text))
+        .cloned();
+    if agreed.is_none() {
         if cust.is_empty() && quotes.iter().any(|q| q.side == Side::Unknown) {
             reasons.push("根拠の発言の話し手が、弊社かお客様か分かりません".into());
             return;
         }
         match customer_reply(last, cues, masked, sides) {
             Reply::Agree(q) => {
-                agreed_at = q.n as usize;
-                let n = norm(&q.utterance);
-                if let Some(w) = AGREE_WORDS
-                    .iter()
-                    .filter_map(|w| n.find(w).map(|i| &n[..i + w.len()]))
-                    .min_by_key(|head| head.len())
-                    .and_then(|head| retraction_in(&q.utterance, head))
-                {
-                    tail = Some((q.at.clone(), w));
-                }
-                quotes.push(q);
+                quotes.push(q.clone());
+                agreed = Some(q);
             }
             Reply::Refuse(q, w) => {
                 quotes.push(q);
@@ -1546,6 +1652,13 @@ fn customer_decision(
                 ));
                 return;
             }
+            Reply::Cond(q, w) => {
+                quotes.push(q);
+                reasons.push(format!(
+                    "お客様の返事に、条件付き・言い切っていないと読める言葉（「{w}」）があります"
+                ));
+                return;
+            }
             Reply::Unclear(q) if cust.is_empty() => {
                 let t = cut(q.text.trim(), 20);
                 quotes.push(q);
@@ -1557,7 +1670,7 @@ fn customer_decision(
             Reply::Unclear(_) | Reply::Nothing if !cust.is_empty() => {
                 let t = cut(cust[0].text.trim(), 20);
                 reasons.push(format!(
-                    "お客様の返事（「{t}」）だけでは、了承したか分かりません"
+                    "お客様の発言（「{t}」）は、こう直すと言い切っていません。了承の発言が見つかりません"
                 ));
                 return;
             }
@@ -1567,11 +1680,181 @@ fn customer_decision(
             }
         }
     }
-    if let Some((at, w)) = tail.or_else(|| retraction(agreed_at, cues, masked, sides)) {
+    let Some(q) = agreed else { return };
+    // 了承の発言の中で、了承のあとに取り消している（続けて話すと 1 発言にまとまる）
+    let n = norm(&q.utterance);
+    let head = AGREE_WORDS
+        .iter()
+        .chain(DECIDE_WORDS.iter())
+        .filter_map(|w| n.find(w).map(|i| n[..i + w.len()].to_string()))
+        .min_by_key(String::len);
+    let tail = head
+        .and_then(|h| retraction_in(&q.utterance, &h))
+        .map(|w| (q.at.clone(), w));
+    if let Some((at, w)) = tail.or_else(|| retraction(q.n as usize, cues, masked, sides)) {
         reasons.push(format!(
             "了承のあと（{at}）に、お客様が取り消すような言葉（「{w}」）を言っています"
         ));
     }
+}
+
+/// 求人の勤務地（画面で同じ名前の求人を見分けるため）。
+fn place_of(l: &ListingText) -> String {
+    ["勤務地", "アクセス", "最寄り駅"]
+        .iter()
+        .filter_map(|k| l.field(k))
+        .map(|v| v.nfkc().collect::<String>().replace('\n', " "))
+        .find(|v| !v.trim().is_empty())
+        .map(|v| cut(v.trim(), 40))
+        .unwrap_or_default()
+}
+
+/// 給与と読める言葉（項目名・新しい文）。
+const SALARY_WORDS: [&str; 11] = [
+    "給与",
+    "給料",
+    "賃金",
+    "月給",
+    "時給",
+    "日給",
+    "年収",
+    "年俸",
+    "基本給",
+    "月収",
+    "報酬",
+];
+/// 「変更の範囲」を広く書いていると読める言葉。
+const WIDE_SCOPE_WORDS: [&str; 8] = [
+    "定める",
+    "全て",
+    "すべて",
+    "全国",
+    "全事業所",
+    "全拠点",
+    "会社の",
+    "当社の",
+];
+
+/// 金額と読める数字（1,000 以上）。
+fn amounts(s: &str) -> Vec<u64> {
+    numbers(s)
+        .into_iter()
+        .filter(|n| (1_000..100_000_000).contains(n))
+        .collect()
+}
+fn yen(n: u64) -> String {
+    let d = n.to_string();
+    let mut out = String::new();
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out + "円"
+}
+
+/// 応募の条件を書く欄の見出し。
+const REQUIRED_HEADS: [&str; 2] = ["【必須】", "【応募資格】"];
+
+/// 直す元が【必須】・【応募資格】の欄の中か（項目の文にその見出しがあるとき）。
+fn touches_required(before: &str, from: &str) -> bool {
+    REQUIRED_HEADS.iter().any(|h| {
+        let Some(s) = before.find(h).map(|i| i + h.len()) else {
+            return false;
+        };
+        let e = before[s..].find('【').map_or(before.len(), |i| s + i);
+        if from.trim().is_empty() {
+            // 足すだけの直しは項目の終わりに付くので、その欄が最後なら触る
+            return e == before.len();
+        }
+        // 直す元がその欄の中にある、または見出しごと置き換える
+        before
+            .find(from)
+            .is_some_and(|i| (i >= s && i < e) || (i < s && i + from.len() > s - h.len()))
+    })
+}
+
+/// 給与・「変更の範囲」・【必須】に触る案の注意。中身が分かるものは具体的に書く。
+fn cautions(field: &str, to: &str, targets: &[FixTarget]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |s: String| {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    let field_n: String = field.nfkc().collect();
+    let to_n: String = to.nfkc().collect();
+    let salary = SALARY_WORDS.iter().any(|w| field_n.contains(w))
+        || (SALARY_WORDS.iter().any(|w| to_n.contains(w)) && !amounts(to).is_empty());
+    if salary {
+        push("給与に触る案です。全文を見比べてから使ってください".into());
+        for t in targets {
+            let before: String = t.before.nfkc().collect();
+            let after: String = t.after.as_deref().unwrap_or(to).nfkc().collect();
+            let annual = |x: &str| x.contains("年収") || x.contains("年俸");
+            if (before.contains("月給") || before.contains("月収"))
+                && annual(&after)
+                && !annual(&before)
+            {
+                push(format!(
+                    "「{}」: 月給の求人を年収に変える案です。金額が月の額のまま「年収」になっていないか確かめてください",
+                    t.listing_title
+                ));
+            }
+            if let (Some(b), Some(a)) = (
+                amounts(&before).into_iter().min(),
+                amounts(&after).into_iter().min(),
+            ) {
+                if a < b {
+                    push(format!(
+                        "「{}」: 給与の下限を下げる案です（{} → {}）。いまの額と打ち合わせの額を見比べてください",
+                        t.listing_title,
+                        yen(b),
+                        yen(a)
+                    ));
+                }
+            }
+        }
+    }
+    let scope = field_n.contains("変更の範囲")
+        || to_n.contains("変更の範囲")
+        || targets
+            .iter()
+            .any(|t| t.replace_from.contains("変更の範囲"));
+    if scope {
+        push("「変更の範囲」は、将来の異動・業務の範囲として書く欄です。全文を見比べてから使ってください".into());
+        // 「北野工場」のような名前を先に、県の名前はその中に無いものだけ
+        let mut places: Vec<String> = PLACE
+            .captures_iter(&to_n)
+            .filter(|c| !PLACE_STOP.contains(&&c[1]))
+            .map(|c| c[0].to_string())
+            .collect();
+        for p in PREFS {
+            if to_n.contains(p) && !places.iter().any(|x| x.contains(p)) {
+                places.push(p.to_string());
+            }
+        }
+        if !places.is_empty() && !WIDE_SCOPE_WORDS.iter().any(|w| to_n.contains(w)) {
+            push(format!(
+                "「変更の範囲」を 1 つの場所（{}）に絞る案です。勤務地と取り違えていないか確かめてください",
+                places.join("・")
+            ));
+        }
+    }
+    let required = field_n.contains("必須")
+        || REQUIRED_HEADS.iter().any(|h| to_n.contains(h))
+        || to_n.contains("必須")
+        || targets.iter().any(|t| {
+            t.replace_from.contains("必須") || touches_required(&t.before, &t.replace_from)
+        });
+    if required {
+        push(format!(
+            "【必須】・【応募資格】の条件に触る案です（新しい文「{}」）。応募できる人が変わらないか、全文を見比べてから使ってください",
+            cut(&to.trim().replace('\n', " / "), 40)
+        ));
+    }
+    out
 }
 
 /// AI の答えを確かめて、修正案・確かめてください・検討中・捨てた案に分ける。
@@ -1623,10 +1906,28 @@ pub(super) fn check(
             continue;
         }
         let keys = listing_keys(&r.listing);
-        let targets: Vec<&ListingText> = if keys.iter().any(|k| k.eq_ignore_ascii_case("ALL")) {
+        let all = keys.iter().any(|k| k.eq_ignore_ascii_case("ALL"));
+        let targets: Vec<&ListingText> = if all {
             listings.iter().collect()
         } else {
             listings.iter().filter(|l| keys.contains(&l.key)).collect()
+        };
+        // 外した求人と理由（画面に必ず出す）
+        let mut left_out: Vec<FixLeftOut> = keys
+            .iter()
+            .filter(|k| !k.eq_ignore_ascii_case("ALL") && !listings.iter().any(|l| &l.key == *k))
+            .map(|k| FixLeftOut {
+                listing_id: String::new(),
+                listing_title: k.clone(),
+                media: String::new(),
+                reason: format!("AI が挙げた求人の番号（{k}）が、この取引の求人にありません"),
+            })
+            .collect();
+        let leave = |l: &ListingText, reason: &str| FixLeftOut {
+            listing_id: l.id.clone(),
+            listing_title: l.title.clone(),
+            media: l.media.clone(),
+            reason: reason.into(),
         };
         if targets.is_empty() {
             out.dropped.push(drop("取引の求人に無い求人への直し"));
@@ -1651,22 +1952,31 @@ pub(super) fn check(
             });
             continue;
         }
-        let with_field: Vec<&ListingText> = targets
+        let (with_field, no_field): (Vec<&ListingText>, Vec<&ListingText>) = targets
             .iter()
             .copied()
-            .filter(|l| l.field(&r.field).is_some())
-            .collect();
+            .partition(|l| l.field(&r.field).is_some());
         if with_field.is_empty() {
             out.dropped.push(drop("求人に無い項目への直し"));
             continue;
         }
-        let with_field: Vec<&ListingText> = with_field
-            .into_iter()
-            .filter(|l| {
+        // 「全部」の直しでは、項目の無い媒体の求人は外したと言わない（もともと当てようがない）
+        if !all {
+            for l in &no_field {
+                left_out.push(leave(
+                    l,
+                    &format!("この求人には「{}」の項目がありません", r.field),
+                ));
+            }
+        }
+        let (with_field, same): (Vec<&ListingText>, Vec<&ListingText>) =
+            with_field.into_iter().partition(|l| {
                 let f = from_of(l);
                 !(r.to.trim().is_empty() && f.trim().is_empty()) && r.to.trim() != f.trim()
-            })
-            .collect();
+            });
+        for l in &same {
+            left_out.push(leave(l, "この求人では、直す前と同じ文です"));
+        }
         if with_field.is_empty() {
             out.dropped.push(drop(if r.to.trim().is_empty() {
                 "直したあとの文が無い"
@@ -1687,9 +1997,23 @@ pub(super) fn check(
             common.push("弊社の提案で、お客様が決めたかは文字起こしから分かりません".into());
             Decision::Proposed
         };
-        if decision == Decision::Decided {
-            customer_decision(&mut quotes, &fresh_nums, cues, masked, sides, &mut common);
-        }
+        // この求人への根拠の発言（まとめた直しでも、求人ごとに AI が挙げたものだけ）
+        let quotes_for = |l: &ListingText| -> Vec<(usize, String)> {
+            let mut v: Vec<(usize, String)> = Vec::new();
+            for (k, qs) in &g.quotes_by {
+                if k == &l.key || k.eq_ignore_ascii_case("ALL") {
+                    for q in qs {
+                        if !v.iter().any(|x| x.0 == q.0) {
+                            v.push(q.clone());
+                        }
+                    }
+                }
+            }
+            if v.is_empty() {
+                v = r.quotes.clone();
+            }
+            v
+        };
         // 直したあとの文に新しく入る数字の根拠が、あいまいな発言（「何回目からか忘れました」など）
         if let Some((q, w)) = quotes
             .iter()
@@ -1733,10 +2057,26 @@ pub(super) fn check(
                 "直したあとの文に、日本語でない文字が混じっています（{w}）"
             ));
         }
-        let quote_nums: BTreeSet<u64> = quotes.iter().flat_map(|q| numbers(&q.utterance)).collect();
         let mut found_any = false;
         let mut pending: Vec<FixTarget> = Vec::new();
+        // 求人ごとの、お客様が決めたかの理由
+        let mut decided_why: Vec<Vec<String>> = Vec::new();
         for l in &with_field {
+            let (mut lq, _) = verify_quotes(&quotes_for(l), cues, masked, sides);
+            let mut dec: Vec<String> = Vec::new();
+            if lq.is_empty() {
+                dec.push("この求人への直しの根拠の発言が、文字起こしにありません".into());
+            } else if decision == Decision::Decided {
+                customer_decision(&mut lq, cues, masked, sides, &mut dec);
+                // 返事として足した了承・断りの発言も、カードの引用に出す
+                for q in &lq {
+                    if !quotes.iter().any(|x| x.n == q.n) {
+                        quotes.push(q.clone());
+                    }
+                }
+            }
+            decided_why.push(dec);
+            let quote_nums: BTreeSet<u64> = lq.iter().flat_map(|q| numbers(&q.utterance)).collect();
             let before = l.field(&r.field).unwrap_or("").to_string();
             // AI に「（L1 と同じ）」と見せた項目は、項目の全文を直す元にする
             let given = from_of(l);
@@ -1762,7 +2102,7 @@ pub(super) fn check(
                     new_nums.join("・")
                 ));
             }
-            if let Some(why) = place_mismatch(l, listings, &quotes, masked) {
+            if let Some(why) = place_mismatch(l, listings, &lq, masked) {
                 reasons.push(why);
             }
             if let Some(c) = &l.changed_after {
@@ -1774,26 +2114,48 @@ pub(super) fn check(
                 listing_id: l.id.clone(),
                 listing_title: l.title.clone(),
                 media: l.media.clone(),
+                place: place_of(l),
                 before,
                 after,
                 replace_from: from,
             });
         }
-        // 直す元が見つかった求人だけに当てる。どれにも無ければ 1 件だけ確かめてもらう
-        if found_any {
-            pending.retain(|t| t.after.is_some());
+        // お客様が決めたかの理由が、どの求人でも同じなら共通の理由にする
+        if decided_why.iter().all(|d| d == &decided_why[0]) {
+            common.extend(decided_why[0].iter().cloned());
         } else {
-            pending.truncate(1);
+            for (t, d) in pending.iter_mut().zip(&decided_why) {
+                t.reasons.splice(0..0, d.iter().cloned());
+            }
+        }
+        // 直す元が見つかった求人だけに当てる。どれにも無ければ 1 件だけ確かめてもらう。外した求人は理由を出す
+        let missing_from = "いまの求人の文に、直す元の文が見つかりません";
+        let mut kept: Vec<FixTarget> = Vec::new();
+        for (i, t) in pending.into_iter().enumerate() {
+            if (found_any && t.after.is_none()) || (!found_any && i > 0) {
+                left_out.push(FixLeftOut {
+                    listing_id: t.listing_id,
+                    listing_title: t.listing_title,
+                    media: t.media,
+                    reason: missing_from.into(),
+                });
+            } else {
+                kept.push(t);
+            }
         }
         let mut targets: Vec<FixTarget> = Vec::new();
-        for mut t in pending {
+        for mut t in kept {
             if !seen.insert((t.listing_id.clone(), r.field.clone(), r.to.clone())) {
+                left_out.push(FixLeftOut {
+                    listing_id: t.listing_id,
+                    listing_title: t.listing_title,
+                    media: t.media,
+                    reason: "この求人には、同じ直しをほかの案で出しています".into(),
+                });
                 continue;
             }
             match &t.after {
-                None => t
-                    .reasons
-                    .push("いまの求人の文に、直す元の文が見つかりません".into()),
+                None => t.reasons.push(missing_from.into()),
                 Some(after) => {
                     if let Some(rules) = ng {
                         let before_hits: BTreeSet<String> = rules
@@ -1812,13 +2174,16 @@ pub(super) fn check(
                     }
                 }
             }
-            if !t.reasons.is_empty() || !common.is_empty() {
-                t.state = FixState::Check;
-            }
             targets.push(t);
         }
         if targets.is_empty() {
             continue;
+        }
+        let cautions = cautions(&r.field, &r.to, &targets);
+        for t in &mut targets {
+            if !t.reasons.is_empty() || !common.is_empty() || !cautions.is_empty() {
+                t.state = FixState::Check;
+            }
         }
         quotes.sort_by_key(|q| q.n);
         out.proposals.push(FixProposal {
@@ -1839,6 +2204,8 @@ pub(super) fn check(
                 .all(|t| norm(&t.replace_from) == norm(&targets[0].replace_from)),
             replace_from: targets[0].replace_from.clone(),
             targets,
+            cautions,
+            left_out,
         });
     }
     // 修正案を先に、同じ中は求人・発言の順
