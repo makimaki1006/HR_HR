@@ -23,7 +23,7 @@ const MESSAGES: Record<string, string> = {
   transfer_account_mismatch: 'このログインIDは、元の求人の会社のAirWorkの求人に記録がありません。宛先の取り違えがないか確かめてください。確認は記録していません。',
   transfer_confirmation_expired: '確認から7日を過ぎています。元の求人を見て、もう一度確認してください。',
   transfer_must_fix: '直すまで確認できない項目が残っています。「直すまで確認できない」と書かれた項目を直して保存してから、もう一度押してください。',
-  transfer_unseen: 'まだ見ていない要確認があります。1件ずつ読んで「見ました」に印を付けてから、もう一度押してください。',
+  transfer_unseen: 'まだ見ていない要確認があります。まとめて確かめる候補と、1件ずつの「見ました」に印を付けてから、もう一度押してください。',
   transfer_source_changed: '案を作ったあとに、元の求人が変わっています。下の違いを見て、「元の求人から作り直す」を押してください。',
   transfer_not_confirmed: 'いまの内容はまだ確認されていません。確認してから、もう一度押してください。',
   transfer_file_unavailable: 'ファイルに入れられない文字があります。要確認の項目を直してから、もう一度押してください。',
@@ -52,6 +52,10 @@ function Marked({ text, other }: { text: string; other: string }) {
   const known = new Set(cut(other).map(part => part.trim()));
   return <>{cut(text).map((part, index) => part.trim() === '' || known.has(part.trim()) ? part : <mark key={index}>{part}</mark>)}</>;
 }
+/** 根拠がはっきりした候補だけの項目。一覧でまとめて確かめる。 */
+const isBulk = (field: TransferField) => field.basis !== null && !field.basis.weak && field.stops.length === 0 && field.checks.length === 1;
+const nameOfOption = (field: TransferField, value: string) => field.options.find(([code]) => code === value)?.[1] ?? value;
+const rowId = (key: string) => `td-row-${key}`;
 const valuesOf = (draft: TransferDraft) => Object.fromEntries(draft.fields.map(field => [field.key, field.value]));
 const time = (iso: string) => new Date(iso).toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo', year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
@@ -84,7 +88,6 @@ function FieldRow({ field, value, path, copyable, copyReady, seen, onSeen, onCha
   const goal = Number(target);
   const review = field.checks.length > 0;
   const stopped = field.stops.length > 0;
-  const nameOf = (code: string) => field.options.find(([option]) => option === code)?.[1] ?? code;
   async function shorten() {
     setBusy(true); setMessage('');
     const result = await apiPost<{ text: string | null; issues: string[] }>(`${path}/shorten`, { key: field.key, text: value, max_chars: goal }, { timeoutMs: 260_000 });
@@ -102,11 +105,12 @@ function FieldRow({ field, value, path, copyable, copyReady, seen, onSeen, onCha
     if (!result.ok) { setMessage(messageOf(result.error)); return; }
     try { await navigator.clipboard.writeText(result.data.values[field.key] ?? ''); setMessage('コピーしました。'); } catch { setMessage('コピーできませんでした。欄の文字を選んでコピーしてください。'); }
   }
-  return <div className={review ? 'td-row td-review' : 'td-row'}>
+  const bulk = isBulk(field);
+  return <div id={rowId(field.key)} tabIndex={-1} className={review ? 'td-row td-review' : 'td-row'}>
     <div className="td-name">
       <strong>{field.label}</strong>
       {field.need === 'yes' && <span className="td-need">必須</span>}
-      {review && <span className="td-mark">{stopped ? '直すまで確認できない' : seen ? '見ました' : '要確認'}</span>}
+      {review && <span className="td-mark">{stopped ? '直すまで確認できない' : seen ? '見ました' : bulk ? 'まとめて確認' : field.basis ? '候補を確認' : '要確認'}</span>}
       {field.from && <small>元：{field.from}</small>}
     </div>
     <div className="td-value">
@@ -115,13 +119,14 @@ function FieldRow({ field, value, path, copyable, copyReady, seen, onSeen, onCha
           ? <textarea aria-label={field.label} rows={Math.min(12, Math.max(2, value.split('\n').length + Math.floor(length / 60)))} value={value} onChange={event => { onChange(event.target.value); }} />
           : <input aria-label={field.label} value={value} onChange={event => { onChange(event.target.value); }} />}
       {review && <ul className="td-checks">{field.checks.map(check => <li key={check}>{field.stops.includes(check) && <strong>直す：</strong>}{check}</li>)}</ul>}
+      {field.advice && <p className="td-advice"><strong>直し方：</strong>{field.advice}</p>}
       {field.original !== '' && value !== field.original && (field.options.length > 0 || !field.original.includes('\n') && field.original.length <= 60
-        ? <p className="td-hint">元の求人から写した値：{nameOf(field.original)}</p>
+        ? <p className="td-hint">元の求人から写した値：{nameOfOption(field, field.original)}</p>
         : <div className="td-compare">
           <div><strong>元の文</strong><p><Marked text={field.original} other={value} /></p></div>
           <div><strong>いまの文</strong><p><Marked text={value} other={field.original} /></p></div>
         </div>)}
-      {onSeen && review && !stopped && <label className="td-seen"><input type="checkbox" aria-label={`${field.label}の要確認を見ました`} checked={seen} onChange={event => { onSeen(event.target.checked); }} />見ました（このままでよい）</label>}
+      {onSeen && review && !stopped && !bulk && <label className="td-seen"><input type="checkbox" aria-label={`${field.label}の要確認を見ました`} checked={seen} onChange={event => { onSeen(event.target.checked); }} />見ました（このままでよい）</label>}
       {(field.kind === 'text' || copyable) && value !== '' && <div className="td-tools">
         <span>{length.toLocaleString('ja-JP')}字{field.max_chars !== null && ` ／ ${field.max_chars.toLocaleString('ja-JP')}字まで`}</span>
         {field.kind === 'text' && <>
@@ -179,11 +184,19 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
   const findings = draft?.source_findings ?? [];
   const findingMark = (finding: string) => markOf(SOURCE, '', [finding]);
   const unseenFindings = findings.filter(finding => !seenMarks.has(findingMark(finding))).length;
+  const markAll = (fields: TransferField[], on: boolean) => { setSeenMarks(current => { const next = new Set(current); for (const field of fields) { const name = markOf(field.key, field.value, field.checks); if (on) next.add(name); else next.delete(name); } return next; }); };
+  const goTo = (key: string) => {
+    setOnlyReview(false);
+    window.setTimeout(() => { const row = document.getElementById(rowId(key)); row?.scrollIntoView({ block: 'center' }); row?.querySelector<HTMLElement>('select, input, textarea')?.focus({ preventScroll: true }); }, 0);
+  };
   const mark = (name: string, on: boolean) => { setSeenMarks(current => { const next = new Set(current); if (on) next.add(name); else next.delete(name); return next; }); };
   const review = draft ? draft.fields.filter(field => field.checks.length > 0) : [];
   const mustFix = review.filter(field => field.stops.length > 0);
   const unseen = review.filter(field => field.stops.length === 0 && !isSeen(field)).length + unseenFindings;
-  const shown = draft ? (onlyReview ? review : draft.fields) : [];
+  const bulk = review.filter(isBulk);
+  const bulkSeen = bulk.every(isSeen);
+  const single = review.filter(field => field.stops.length === 0 && !isBulk(field));
+  const shown = draft ? (onlyReview ? review.filter(field => !isBulk(field)) : draft.fields) : [];
   const groups = [...new Set(shown.map(field => field.group))];
   function store(next: TransferDraft) {
     setList(current => current && { ...current, drafts: [...current.drafts.filter(item => item.medium !== next.medium), next] });
@@ -253,9 +266,20 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
         {account.login_note && account.login_id && <p className="td-hint">{account.login_note}</p>}
         {draft.account_checks.length > 0 && <ul className="td-checks">{draft.account_checks.map(check => <li key={check}>要確認：{check}</li>)}</ul>}
       </section>}
+      {bulk.length > 0 && <section className="td-bulk" aria-label="まとめて確かめる候補"><h4>まとめて確かめる候補 {String(bulk.length)}件</h4>
+        <table><thead><tr><th scope="col">項目</th><th scope="col">入れた値</th><th scope="col">どこから</th><th scope="col">根拠の文</th><th scope="col"><span className="td-hidden">操作</span></th></tr></thead>
+          <tbody>{bulk.map(field => { const now = edited[field.key] ?? field.value; return <tr key={field.key}>
+            <th scope="row">{field.label}</th>
+            <td>{now === '' ? '（空欄）' : nameOfOption(field, now)}{now !== field.value && <small>直しました（保存前）</small>}</td>
+            <td>{field.basis?.origin}</td><td>{[field.basis?.text, field.basis?.ask].filter(Boolean).map(line => <p key={line}>{line}</p>)}</td>
+            <td><button type="button" className="jc-button" aria-label={`${field.label}を直す`} onClick={() => { goTo(field.key); }}>直す</button></td></tr>; })}</tbody></table>
+        <div className="td-bulk-action">{bulkSeen
+          ? <><span>{String(bulk.length)}件を確認しました。</span><button type="button" className="jc-button" onClick={() => { markAll(bulk, false); }}>取り消す</button></>
+          : <button type="button" className="jc-button" disabled={bulk.some(field => edited[field.key] !== undefined && edited[field.key] !== field.value)} onClick={() => { markAll(bulk, true); }}>{String(bulk.length)}件をまとめて確認した</button>}</div>
+      </section>}
       <div className="td-summary">
         <strong>要確認 {String(review.length + findings.length)}件</strong>
-        <span>直すまで確認できない項目 {String(mustFix.length)}件・まだ見ていない要確認 {String(unseen)}件</span>
+        <span>直すまで確認できない項目 {String(mustFix.length)}件・まとめて確かめる候補 {String(bulk.length)}件・1つずつ見る項目 {String(single.length + findings.length)}件（まだ見ていない要確認 {String(unseen)}件）</span>
         <label><input type="checkbox" checked={onlyReview} onChange={event => { setOnlyReview(event.target.checked); }} />要確認だけを見る</label>
       </div>
       {groups.map(group => <section key={group} aria-label={group}><h4>{group}</h4>
@@ -271,9 +295,9 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
         {!confirmed && <button type="button" className="jc-button" disabled={busy !== '' || unsaved > 0} onClick={() => { void download('preview'); }}>途中の案を見る表を出す（未確認）</button>}
         <button type="button" className="jc-button" disabled={busy !== ''} onClick={() => { setRemaking(true); }}>元の求人から作り直す</button>
         <span>{unsaved > 0 ? `保存していない変更が${String(unsaved)}件あります。ファイルは保存してから出せます。` : ''}
-          {draft.confirmation && draft.confirmation_expired ? ` ${time(draft.confirmation.at)}の確認から7日を過ぎました。元の求人を見て、もう一度確認してください。` : draft.confirmation ? ` 確認済み：${draft.confirmation.by}、${time(draft.confirmation.at)}（7日間有効。直して保存すると、確認は取り消されます）` : ' まだ確認されていません。項目を直し、要確認を1件ずつ見てから確認してください。媒体に入れるファイルとコピーは、確認のあとに使えます。'}</span>
+          {draft.confirmation && draft.confirmation_expired ? ` ${time(draft.confirmation.at)}の確認から7日を過ぎました。元の求人を見て、もう一度確認してください。` : draft.confirmation ? ` 確認済み：${draft.confirmation.by}、${time(draft.confirmation.at)}（7日間有効。直して保存すると、確認は取り消されます）` : ' まだ確認されていません。項目を直し、候補をまとめて確かめ、残りの要確認を1件ずつ見てから確認してください。媒体に入れるファイルとコピーは、確認のあとに使えます。'}</span>
         {remaking && <div role="alertdialog" aria-label="作り直す前の確認">
-          <p>手で直した内容は消えて、いまの元の求人の内容に戻ります。作り直しますか。</p>
+          <p>いまの元の求人の内容から作り直します。手で直した文章は消えます。選んだ値は、元の求人の書き方が前と同じ項目だけ、候補として残ります。作り直しますか。</p>
           <button type="button" className="jc-button" onClick={() => { setRemaking(false); void create(); }}>作り直す</button>
           <button type="button" className="jc-button" onClick={() => { setRemaking(false); }}>やめる</button>
         </div>}
