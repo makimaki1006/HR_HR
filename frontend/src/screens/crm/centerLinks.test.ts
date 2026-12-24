@@ -58,8 +58,8 @@ describe('embedUrlFor', () => {
     expect(u.searchParams.has('ei')).toBe(false);
   });
   it('handles google.co.jp and an unencoded Japanese query', () => {
-    expect(embed('https://www.google.co.jp/search?q=022-346-0590+求人&hl=ja')).toBe(
-      'https://www.google.co.jp/search?q=022-346-0590+%E6%B1%82%E4%BA%BA&hl=ja&igu=1');
+    expect(embed('https://www.google.co.jp/search?q=022-000-0590+求人&hl=ja')).toBe(
+      'https://www.google.co.jp/search?q=022-000-0590+%E6%B1%82%E4%BA%BA&hl=ja&igu=1');
   });
   it('keeps Bing and ordinary https pages as they are', () => {
     expect(embed('https://www.bing.com/search?q=abc+%E6%B1%82%E4%BA%BA')).toBe('https://www.bing.com/search?q=abc+%E6%B1%82%E4%BA%BA');
@@ -117,11 +117,11 @@ describe('extractUrls / searchUrlFor / isEmptyGoogleSearch', () => {
     expect(dealJobSearchUrl(data, 'company')).toBe(rowJobSearchUrl(row, 'company'));
   });
   it('長野の 10 桁の番号はハイフン区切りで検索し、行を選んだ直後と詳細が届いた後で同じ URL', () => {
-    const row = { phone: '0262765000', company: null, deal_name: '案件A' };
-    const want = 'https://www.google.com/search?q=026-276-5000+%E6%B1%82%E4%BA%BA';
+    const row = { phone: '0262000001', company: null, deal_name: '案件A' };
+    const want = 'https://www.google.com/search?q=026-200-0001+%E6%B1%82%E4%BA%BA';
     expect(rowJobSearchUrl(row, 'phone')).toBe(want);
     const deal = { job_search_url: null, name: '案件A' } as unknown as Parameters<typeof dealJobSearchUrl>[0]['deal'];
-    for (const number of ['0262765000', '+81262765000', '026-276-5000']) {
+    for (const number of ['0262000001', '+81262000001', '026-200-0001']) {
       const data = { deal, dial: { number, source: 'contact' as const }, companies: [] } as unknown as Parameters<typeof dealJobSearchUrl>[0];
       expect(dealJobSearchUrl(data, 'phone')).toBe(want);
     }

@@ -34,7 +34,7 @@ import { withBlankOwner } from './__fixtures__/synthetic';
 const D = loadFixture();
 const TEAM_OF = teamOfMap(D.people);
 const ALL: Scope = { team: ALL_TEAMS, person: null, hidden: new Set() };
-const IZUBO: Scope = { team: '第1チーム', person: null, hidden: new Set() };
+const TEAM1: Scope = { team: '第1チーム', person: null, hidden: new Set() };
 const P1: Scope = { team: ALL_TEAMS, person: '615075002', hidden: new Set() };
 
 describe('fixture の前提', () => {
@@ -72,7 +72,7 @@ describe('今月の成績 (cards1)', () => {
     expect(mv.cards[6]?.avg).toEqual({ label: '1人あたり', value: '1.1件', n: 109 });
   });
   it('第1チーム: ①31 ③66 ④30 ②19 ⑥63.3% ⑨11、1人あたりは 7 名で割る', () => {
-    const mv = monthView(D, IZUBO, TEAM_OF);
+    const mv = monthView(D, TEAM1, TEAM_OF);
     const v = Object.fromEntries(mv.cards.map((c) => [c.key, c.val]));
     expect(v.apo).toBe(31);
     expect(v.pool).toBe(66);
@@ -106,7 +106,7 @@ describe('今月の成績 (cards1)', () => {
   });
   it('scope 文と集計除外', () => {
     expect(scopeText(D, ALL, monthView(D, ALL, TEAM_OF).a)).toBe('全チームの合計を表示しています。チーム名か、右のプルダウンで絞り込めます。');
-    expect(scopeText(D, IZUBO, monthView(D, IZUBO, TEAM_OF).a)).toBe('第1チーム の数字だけを表示しています。');
+    expect(scopeText(D, TEAM1, monthView(D, TEAM1, TEAM_OF).a)).toBe('第1チーム の数字だけを表示しています。');
     expect(scopeText(D, P1, monthView(D, P1, TEAM_OF).a)).toBe('担当001 の数字だけを表示しています。');
     expect(scopeText(D, { ...ALL, hidden: new Set(['615075002', '96115282']) }, {})).toBe(
       '全チームの合計を表示しています。チーム名か、右のプルダウンで絞り込めます。　2名をチェックで外しています。',
@@ -115,8 +115,8 @@ describe('今月の成績 (cards1)', () => {
   });
   it('個人プルダウンに出る人', () => {
     expect(visiblePeople(D.people, ALL)).toHaveLength(109);
-    expect(visiblePeople(D.people, IZUBO)).toHaveLength(7);
-    expect(visiblePeople(D.people, { ...IZUBO, hidden: new Set(['615075002']) })).toHaveLength(6);
+    expect(visiblePeople(D.people, TEAM1)).toHaveLength(7);
+    expect(visiblePeople(D.people, { ...TEAM1, hidden: new Set(['615075002']) })).toHaveLength(6);
   });
 });
 
@@ -132,7 +132,7 @@ describe('いま手を打てること (cards2)', () => {
     ]);
   });
   it('第1チーム: ⑦1 ⑤29 ⑨3 今週33 来週23', () => {
-    const av = actionView(D, IZUBO);
+    const av = actionView(D, TEAM1);
     expect(av.cards.map((c) => c.val)).toEqual([1, 29, 3, 33, 23]);
   });
   it('個人 (担当001): ⑦0 は ok 色で「ありません」', () => {
@@ -243,7 +243,7 @@ describe('架電リストの残り', () => {
     expect(kv.unassignedRows[0]?.base).toBe(70176);
   });
   it('第1チーム: 母数 12,039、手をつけた 50.6%、未配布は出さない', () => {
-    const kv = kadenListView(D, IZUBO, TEAM_OF);
+    const kv = kadenListView(D, TEAM1, TEAM_OF);
     expect(kv.scope?.who).toBe('第1チーム が持っている分');
     expect(kv.scope?.base).toBe(12039);
     expect(kv.cards[3]?.val).toBeCloseTo(50.57, 1);
@@ -256,7 +256,7 @@ describe('架電リストの残り', () => {
     const kv = kadenListView(d2, ALL, TEAM_OF);
     expect(kv.scope?.who).toBe('会社全体');
     expect(kv.scope?.base).toBe(d2.kaden.base);
-    expect(kadenListView(d2, IZUBO, TEAM_OF).scope).toBeNull();
+    expect(kadenListView(d2, TEAM1, TEAM_OF).scope).toBeNull();
   });
 });
 
@@ -319,7 +319,7 @@ describe('決定者・決裁者', () => {
     expect(kv.asof).toBe('9/7（月）');
   });
   it('第1チーム: 1 名、担当なし行は出さない', () => {
-    const kv = ketteiView(D, IZUBO);
+    const kv = ketteiView(D, TEAM1);
     expect(kv.rows).toHaveLength(1);
     expect(kv.no).toBeNull();
     expect(kv.sum['合計']).toBe(289);
@@ -446,12 +446,12 @@ describe('カード内訳: カードの値 == 内訳の合計 == 一覧の行数
     return total;
   }
 
-  const izuboIds = D.people.filter((p) => p.team === '第1チーム').map((p) => p.id);
+  const team1Ids = D.people.filter((p) => p.team === '第1チーム').map((p) => p.id);
   const scopes: { name: string; d: typeof D; scope: Scope }[] = [
     { name: '全社', d: D, scope: ALL },
-    { name: '第1チーム', d: D, scope: IZUBO },
+    { name: '第1チーム', d: D, scope: TEAM1 },
     { name: '個人', d: D, scope: P1 },
-    { name: '第1チーム・3 人外す', d: D, scope: { ...IZUBO, hidden: new Set(izuboIds.slice(0, 3)) } },
+    { name: '第1チーム・3 人外す', d: D, scope: { ...TEAM1, hidden: new Set(team1Ids.slice(0, 3)) } },
     { name: '全社 (担当なし入り)', d: blank, scope: ALL },
     { name: '担当なしを選択', d: blank, scope: { team: ALL_TEAMS, person: '', hidden: new Set() } },
   ];
@@ -611,9 +611,9 @@ describe('商談属性の表 (種別の列がある fixture)', () => {
   });
 
   it('段ごとの種別の表: チーム・担当者を選ぶと、その段の行で数え直す。合計 == その段の件数', () => {
-    const izubo = open('pool', { }, IZUBO);
-    expect(izubo?.ntTable?.level).toBe('team');
-    expect(izubo?.ntTable?.sum).toBe(66);
+    const team1 = open('pool', { }, TEAM1);
+    expect(team1?.ntTable?.level).toBe('team');
+    expect(team1?.ntTable?.sum).toBe(66);
     const id = N.people.find((p) => p.team === '第1チーム')?.id ?? '';
     const p = open('pool', { cardPerson: id }, ALL);
     expect(p?.ntTable?.level).toBe('person');

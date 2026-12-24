@@ -327,7 +327,7 @@ fn successors<'a>(
 }
 /// 求人名の終わりに近い言葉で決める、大まかな職種。「製造工場の一般事務」は事務。
 /// 決めきれない求人名は None（入れ替えとはみなさず、人が確かめる側に残す）。
-fn job_kind(title: &str) -> Option<&'static str> {
+pub(super) fn job_kind(title: &str) -> Option<&'static str> {
     const KINDS: [(&str, &[&str]); 16] = [
         (
             "運転",

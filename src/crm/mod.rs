@@ -19,7 +19,7 @@
 //! - `routes`: `GET /api/crm/metadata` と `GET /api/crm/{contacts|companies|deals}/{id}`
 //!
 //! ルートは `lib.rs` の `protected_routes` **の外**に merge する (未ログインを /login への 303 でなく
-//! JSON の 401 で返すため。認可は各ハンドラの先頭)。認証不要の `/api/v1/*` には置かない。
+//! JSON の 401 で返すため。認可は各ハンドラの先頭)。`/api/v1/*` (2026-12-24 に止めた口) には置かない。
 //! HubSpot への通信は `crate::hubspot::HubSpotClient` (`AppState.hubspot`) に一本化している。
 
 pub mod apo_judge;

@@ -156,20 +156,15 @@ fn undecidable_items_stay_blank_with_a_reason() {
         );
     }
     let (_, aidem) = made("aidem", &s);
-    for key in [
-        "雇用形態コード",
-        "職種コード",
-        "勤務地コード",
-        "給与種別",
-        "応募種別",
-        "給与下限",
-    ] {
+    for key in ["雇用形態コード", "給与種別", "応募種別", "給与下限"] {
         assert!(
             aidem[key].value.is_empty() && !aidem[key].checks.is_empty(),
             "{:?}",
             aidem[key]
         );
     }
+    // 職種は元の求人名を入れて、画面の一覧から選ぶときに確かめてもらう。
+    assert!(!aidem["職種コード"].checks.is_empty());
     let (_, jmty) = made("jmty", &s);
     assert!(jmty["category"].value.is_empty() && !jmty["category"].checks.is_empty());
     // 「なし」と書いてある保険を「あり」にしない。
@@ -205,7 +200,7 @@ fn edits_are_checked_against_the_source_and_the_medium() {
     assert!(check("aidem", "VAL03", "荷物を1日500個仕分けます。").contains("元の求人に無い数字"));
     assert!(check("aidem", "VAL02", "女性歓迎の仕分け").contains("求人に使えない表現"));
     assert!(check("aidem", "VAL35", &"あ".repeat(501)).contains("500字までのところ、501字"));
-    assert!(check("aidem", "VAL02", "仕分け😀").contains("CSV に入らない文字：😀"));
+    assert!(check("aidem", "VAL02", "仕分け😀").contains("使えないことがある文字：😀"));
     assert!(check("aidem", "掲載開始日", "2026-1-5").contains("2026/01/15"));
     assert!(check("airwork", "title", "【急募】仕分け").contains("使えない記号：【】"));
     assert!(check("airwork", "title", "").contains("空"));
@@ -223,33 +218,6 @@ fn edits_are_checked_against_the_source_and_the_medium() {
 #[test]
 fn files_keep_the_official_columns_and_values() {
     let s = source();
-    let values = initial_values("aidem", &s).unwrap();
-    let file = export("aidem", "csv", &values).unwrap();
-    let (text, _, bad) = encoding_rs::SHIFT_JIS.decode(&file.bytes);
-    assert!(!bad);
-    let rows: Vec<Vec<String>> = csv::ReaderBuilder::new()
-        .has_headers(false)
-        .from_reader(text.as_bytes())
-        .records()
-        .map(|r| r.unwrap().iter().map(str::to_owned).collect())
-        .collect();
-    assert_eq!((rows.len(), rows[0].len()), (3, 148));
-    let at = |key: &str| rows[2][rows[1].iter().position(|k| k == key).unwrap()].clone();
-    assert_eq!(at("給与下限"), "250000");
-    assert_eq!(at("VAL25"), "シフト制\n8:00～17:00（休憩60分）");
-    assert_eq!((at("#仕事ID"), at("ステータス")), Default::default());
-    // 取り込んだだけで公開されないよう、非掲載で出す。
-    assert_eq!(at("掲載フラグ"), "0");
-    // 書き出しを読む側のコードでも読める（列の名前が同じ）。
-    let listing = &crate::listing_jobgear::parse_csv(&file.bytes).unwrap()[0];
-    assert_eq!(
-        listing.fields["仕事内容"],
-        crate::listing_bruru::Field::Ok(s.get("仕事内容").into())
-    );
-    let mut emoji = values;
-    emoji.insert("VAL02".into(), "😀".into());
-    assert!(export("aidem", "csv", &emoji).is_err());
-
     let values = initial_values("airwork", &s).unwrap();
     let txt = String::from_utf8(export("airwork", "txt", &values).unwrap().bytes).unwrap();
     let rows: Vec<csv::StringRecord> = csv::ReaderBuilder::new()
@@ -278,7 +246,7 @@ fn files_keep_the_official_columns_and_values() {
 /// 項目の内部名は、書き出す列に必ずある（無いと値が黙って落ちる）。
 #[test]
 fn every_field_has_a_column_and_a_unique_key() {
-    for (medium, columns) in [("aidem", aidem::columns()), ("airwork", airwork::columns())] {
+    for (medium, columns) in [("airwork", airwork::columns())] {
         let names: BTreeSet<&str> = columns.iter().map(|(_, k)| *k).collect();
         assert_eq!(names.len(), columns.len());
         let fields = (super::medium(medium).unwrap().fields)();
@@ -410,6 +378,15 @@ fn rikurozi_uses_the_54_columns_and_never_publishes_by_itself() {
     for key in ["公開", "勤務先名", "郵便番号"] {
         assert_eq!(values[key], "", "{key}");
         assert!(!fields[key].checks.is_empty(), "{key}");
+    }
+    // 「公開」は「いいえ」だけが通る。空・「はい」・見慣れない値は、直すまで確認できない。
+    for value in ["", " ", "はい", "いいえ ", "公開", "0", "false", "いいえ"] {
+        let mut values = values.clone();
+        values.insert("公開".into(), value.into());
+        let fields = review("rikurozi", &s, &values, &ng()).unwrap();
+        let field = fields.iter().find(|f| f.key == "公開").unwrap();
+        assert_eq!(field.stops.is_empty(), value == "いいえ", "{value:?}");
+        assert_eq!(field.checks.is_empty(), value == "いいえ", "{value:?}");
     }
     // 店舗一覧が無ければ、求人票の住所の町名と番地をそのまま使う。
     assert_eq!(values["番地・建物"], "見本町1-2-3");
@@ -733,13 +710,61 @@ fn an_address_without_a_lot_number_is_asked() {
         }
     }
 }
+/// 画面に 1 件ずつ入れる媒体の一覧は、画面で選ぶ名前を出し、空の項目を出さない。
 #[test]
-fn the_yen_sign_does_not_become_a_backslash() {
-    let mut s = source();
-    s.row.insert("勤務時間".into(), "手当 \u{a5}500".into());
-    let file = export("aidem", "csv", &initial_values("aidem", &s).unwrap()).unwrap();
-    let text = encoding_rs::SHIFT_JIS.decode(&file.bytes).0;
-    assert!(text.contains("手当 ￥500") && !text.contains('\\'));
+fn entries_are_what_a_person_types_into_the_screen() {
+    let s = source();
+    let values = initial_values("aidem", &s).unwrap();
+    let list = entries("aidem", &values);
+    let text = |label: &str| list.iter().find(|e| e.label == label).map(|e| &*e.text);
+    assert_eq!(text("給与の種類"), Some("月給"));
+    assert_eq!(text("雇用形態（画面の一覧から選ぶ）"), Some("正社員"));
+    assert_eq!(text("掲載フラグ"), Some("非掲載"));
+    assert!(list.iter().all(|e| !e.text.is_empty()));
+    // 画面では表示名で印を付けるので、同じ名前が 2 つあってはならない。
+    let names: BTreeSet<&str> = list.iter().map(|e| &*e.label).collect();
+    assert_eq!(names.len(), list.len());
+    assert_eq!(text("掲載開始日"), None);
+    // ジモティーの「内容」は 1 つの欄なので、1 つにつなぐ。
+    let values = initial_values("jmty", &s).unwrap();
+    let list = entries("jmty", &values);
+    let body: Vec<_> = list.iter().filter(|e| e.label.contains("内容")).collect();
+    assert_eq!((body.len(), &*body[0].label), (1, "内容"));
+    assert_eq!(
+        body[0].text,
+        format!(
+            "{}\n\n{}",
+            values["body"].trim(),
+            values["conditions"].trim()
+        )
+    );
+    // Excel も同じ中身。ファイルで取り込む媒体には一覧を出さない。
+    use calamine::Reader;
+    let file = export("jmty", "xlsx", &values).unwrap();
+    let mut book = calamine::Xlsx::new(std::io::Cursor::new(file.bytes)).unwrap();
+    let range = book.worksheet_range("Sheet1").unwrap();
+    assert_eq!(range.height(), list.len() + 1);
+    assert!(entries("airwork", &initial_values("airwork", &s).unwrap()).is_empty());
+    assert!(entries("rikurozi", &initial_values("rikurozi", &s).unwrap()).is_empty());
+}
+/// 番号で入れる決まりだったときの案は、そのまま確認できない。
+#[test]
+fn aidem_choices_are_names_not_numbers() {
+    let s = source();
+    for key in ["職種コード", "雇用形態コード", "勤務地コード", "応募種別"] {
+        let mut values = initial_values("aidem", &s).unwrap();
+        for (value, stopped) in [("13104", true), ("１", true), ("電話と応募フォーム", false)]
+        {
+            values.insert(key.into(), value.into());
+            let fields = review("aidem", &s, &values, &ng()).unwrap();
+            let f = fields.iter().find(|f| f.key == key).unwrap();
+            assert_eq!(
+                f.stops.iter().any(|c| c.contains("番号ではなく")),
+                stopped,
+                "{key} {value}"
+            );
+        }
+    }
 }
 #[test]
 fn a_changed_source_is_reported_item_by_item() {
@@ -1609,6 +1634,11 @@ fn aidem_required_items_and_forms_must_be_fixed() {
     assert!(stops("求人タイトル", "未経験から始める").contains("【職種名】"));
     assert!(stops("VAL10", "見本市見本町1-2").contains("都道府県"));
     assert!(stops("VAL25", "午前9時〜午後6時").contains("24 時間"));
+    for value in ["1", "掲載", "非掲載ではない"] {
+        assert!(!stops("掲載フラグ", value).is_empty(), "{value}");
+    }
+    assert!(stops("掲載フラグ", "1").contains("「非掲載」にしてください"));
+    assert_eq!(stops("掲載フラグ", "0"), "");
     assert_eq!(stops("VAL10", "千葉県見本市見本町1-2"), "");
     assert!(made("aidem", &s).0["求人タイトル"].starts_with("【倉庫内の仕分けスタッフ】"));
 }
@@ -2393,20 +2423,16 @@ fn a_training_period_on_another_shift_is_asked() {
     assert_eq!(pay("20:00〜5:00\n※はじめの1か月間は日勤で研修します"), "");
     assert_eq!(pay("8:00〜17:00\n研修制度あり"), "01");
 }
-/// 勤務地の番号は、手元の一覧にある市区町村だけ候補を入れ、必ず人に確かめる。
+/// 勤務地は都道府県と市区町村の名前で入れ、住所と欄が違えば決めずに聞く。
 #[test]
-fn the_aidem_place_number_is_a_candidate() {
+fn the_aidem_place_is_a_name() {
     let mut s = source();
-    let (values, fields) = made("aidem", &s);
-    assert_eq!(values["勤務地コード"], "");
-    assert!(!fields["勤務地コード"].stops.is_empty());
     s.prefecture = "東京都".into();
     s.city = "新宿区".into();
     s.address = "東京都新宿区見本町1-2-3".into();
     let (values, fields) = made("aidem", &s);
-    assert_eq!(values["勤務地コード"], "13104");
-    assert!(fields["勤務地コード"].stops.is_empty());
-    assert!(fields["勤務地コード"].checks[0].contains("東京都新宿区"));
+    assert_eq!(values["勤務地コード"], "東京都新宿区");
+    assert!(fields["勤務地コード"].checks.is_empty());
     // 住所と市区町村の欄が違えば、候補を入れずに両方を見せる。
     s.address = "東京都渋谷区見本町1-2-3".into();
     let (values, fields) = made("aidem", &s);
@@ -2418,7 +2444,9 @@ fn the_aidem_place_number_is_a_candidate() {
     // 町名まで書いた欄、都道府県の無い住所は、同じ勤務地とみなす。
     s.city = "新宿区見本町".into();
     s.address = "新宿区 見本町1-2-3".into();
-    assert_eq!(made("aidem", &s).0["勤務地コード"], "13104");
+    assert_eq!(made("aidem", &s).0["勤務地コード"], "東京都新宿区見本町");
+    s.city = String::new();
+    assert!(!made("aidem", &s).1["勤務地コード"].stops.is_empty());
 }
 /// 国籍で絞る書き方はどれも止め、「シニア歓迎」は聞くだけ、「シニア限定」は止める。
 #[test]

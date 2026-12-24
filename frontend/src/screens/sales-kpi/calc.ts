@@ -23,20 +23,14 @@ export const ALL_TEAMS = 'すべて';
 export const TEAM_NONE = 'チーム未設定';
 export const WD = ['日', '月', '火', '水', '木', '金', '土'] as const;
 
-/** 直す場所 (スプレッドシート)。旧画面の定数をそのまま。 */
+/**
+ * 直す場所 (スプレッドシート)。URL はサーバーが環境変数から作って `data.sheet_links` で渡す
+ * (シートの ID を公開リポジトリに書かないため)。`key` はその中のキー。旧画面と同じ。
+ */
 export const SHEETS = {
-  roster: {
-    url: 'https://docs.google.com/spreadsheets/d/1KLQW1L9SVCqz9_E0qxHbSsoOU4jLh3_2KtC4BK8dCtA/edit',
-    sheet: '②メンバー配置_入力',
-  },
-  exclude: {
-    url: 'https://docs.google.com/spreadsheets/d/1jrUspALKO6CNhSzSWJJoJ3VLuSnqfj_eTu3hocO-o2k/edit',
-    sheet: 'KPI営業_集計除外',
-  },
-  listGroups: {
-    url: 'https://docs.google.com/spreadsheets/d/1jrUspALKO6CNhSzSWJJoJ3VLuSnqfj_eTu3hocO-o2k/edit',
-    sheet: 'KPI営業_リスト区分',
-  },
+  roster: { key: 'roster', sheet: '②メンバー配置_入力' },
+  exclude: { key: 'exclude', sheet: 'KPI営業_集計除外' },
+  listGroups: { key: 'list_groups', sheet: 'KPI営業_リスト区分' },
 } as const;
 export type SheetKey = keyof typeof SHEETS;
 

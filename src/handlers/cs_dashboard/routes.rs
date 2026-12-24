@@ -533,6 +533,10 @@ pub(crate) fn freshen(mut v: Value, sheets: &Sheets, today: NaiveDate) -> Value 
         super::freshness_watchdog::add_meta(m);
         // 日ごとの台帳 (応募・面接・採用) が止まっていないか
         crate::consulting_snapshot::add_meta(m);
+        // 夜の更新 (CS_夜の記録) の直近の夜がうまくいかなかったときだけ 1 行
+        if let Some(t) = super::night_issue() {
+            m.insert("night_issue".into(), json!(t));
+        }
         // 依頼日を全画面で同じJSTの今日と比べられるようにする。
         m.insert("today".into(), json!(today.to_string()));
         m.insert(
@@ -1467,7 +1471,7 @@ fn first_mtg(deals: &[Deal], mtg_first: &HashMap<String, NaiveDate>) -> Value {
     })
 }
 
-/// 稼働中の初回契約で、MTG の記録がまだ見つからないもの（していないのではなく記録が欠けていると読む。2026-09-29 藤巻さん。
+/// 稼働中の初回契約で、MTG の記録がまだ見つからないもの（していないのではなく記録が欠けていると読む。2026-09-29 ユーザー。
 /// 2026-10-01 に初回契約に限った判断であることを確かめた）。
 /// 初回契約は HubSpot の取引の「売上回数」が 1 のもの（2026-11-10 ユーザー決定。前は継続回数 0 で見ていた）。
 fn no_mtg(
@@ -1507,7 +1511,7 @@ fn no_mtg(
         "n": rows.len(),
         "rate": rate(rows.len() as f64, first_time.len() as f64),
         "rows": rows,
-        // 🔴 2026-09-29 藤巻さんの判断（2026-10-01 再確認）: 初回契約で MTG をしないことは実務上ありえない。「していない」と読ませない。
+        // 🔴 2026-09-29 ユーザーの判断（2026-10-01 再確認）: 初回契約で MTG をしないことは実務上ありえない。「していない」と読ませない。
         //    初回契約に限った判断（継続契約も含む MTG途絶の帯の no_record_note までは広げない）
         "note": "稼働中の初回契約（売上回数が1回）のうち、MTG の記録が1件も見つからないもの。初回契約で MTG をしないことは実務上ありません。\
     MTG はしていて、記録が欠けていると読みます\
@@ -2224,7 +2228,7 @@ pub fn build_data_quality(sheets: &Sheets, today: NaiveDate) -> Value {
 /// テスト用データでは1行1人の連番に伏せてある。fixture でまとめを確かめると、拠点キー・担当者・
 /// ホスト氏名で踏んだのと同じ穴（1行1グループ）にはまる。
 /// 例外は 2026-09-24 に足した「交代の前後の接触」の担当者ごとのまとめ（`handover_contact::summarize`）で、
-/// 藤巻さんの要望で from / to それぞれの人ごとに数える。まとめ方の正しさは fixture ではなく
+/// ユーザーの要望で from / to それぞれの人ごとに数える。まとめ方の正しさは fixture ではなく
 /// tests.rs の合成データで見ている。
 pub fn build_handover(sheets: &Sheets, today: NaiveDate) -> Value {
     // 🔴 引き当ては**オプション込みの全取引**で行い、オプション契約の行は外す。
@@ -2381,7 +2385,7 @@ pub fn build_handover(sheets: &Sheets, today: NaiveDate) -> Value {
         "n_gap": gaps.len(),
         "gap_rule": "「記録の遅れ」は、実際に替わった日（MTG のホストが替わった日）と HubSpot の担当者欄が直された日の差です。プラスなら HubSpot のほうが後。マイナスは、先に欄だけ直して実務の引き継ぎが後になったことを表します",
         "source_rule": "交代日は MTG のホストが替わった日で取っています。HubSpot の担当者欄が直された日は使っていません",
-        // 交代の前後の接触（2026-09-24 藤巻さんの要望。決まりごとは handover_contact.rs の頭）
+        // 交代の前後の接触（2026-09-24 ユーザーの要望。決まりごとは handover_contact.rs の頭）
         "contact_cmp": contact_cmp_json(&cx, &items, cmp_unavailable, &unresolved_no),
     })
 }
@@ -3227,7 +3231,7 @@ pub(super) struct ActView {
 
 /// 集計の「手を打つ先」の表4つを、名札（`deal_rows` の印）に寄せ直したもの。
 ///
-/// 🔴 2026-09-29 藤巻さんの判断（09 の 10 章②）: 表ごとに違っていた定義を、案件一覧の名札と帯に揃える。
+/// 🔴 2026-09-29 ユーザーの判断（09 の 10 章②）: 表ごとに違っていた定義を、案件一覧の名札と帯に揃える。
 ///    前の定義で入っていて外れる案件は、`act_view_diff` が件数と理由つきで返す（黙って消さない）。
 ///    どれも名札・帯・行の値だけで決まる（行を見れば、なぜ入ったかが分かる）。
 pub(super) const ACT_VIEWS: [ActView; 7] = [
@@ -3247,7 +3251,7 @@ pub(super) const ACT_VIEWS: [ActView; 7] = [
     },
     ActView {
         key: "no_mtg",
-        // 🔴 2026-09-29 藤巻さんの判断（2026-10-01 再確認）: 初回契約で MTG をしないことは実務上ありえない。ここに残る案件は
+        // 🔴 2026-09-29 ユーザーの判断（2026-10-01 再確認）: 初回契約で MTG をしないことは実務上ありえない。ここに残る案件は
         //    「していない」ではなく「記録が欠けている」と読む。名前・定義文とも「見つからない」にそろえる。
         //    初回契約に限った判断なので、定義文にもそう書く（継続契約まで広げて言い切らない）
         label: "初回契約で MTG の記録が見つからない",
@@ -3758,7 +3762,7 @@ pub(super) fn deal_rows_uncached(sheets: &Sheets, today: NaiveDate) -> (Vec<Valu
         //    ④成果とリスクの3軸目はこれを「未測定」として赤にしないので、画面によって扱いが逆。
         //    ただし電話の「沈黙している取引」は接触ゼロを先頭（いちばん拾うべきもの）に出し、
         //    担当者一覧も「1案件でも接触ゼロなら拾いたい」としている。どちらに揃えるかは
-        //    藤巻さんの判断待ち。一度ここで名札を外したが、方向を決めないまま
+        //    ユーザーの判断待ち。一度ここで名札を外したが、方向を決めないまま
         //    今日動く先（名札2本以上）から案件が落ちるので戻した
         //    （fixture で開始済み・接触ゼロの稼働中は61件）。
         //    開始日が空のものは「開始前」とは分からないので、開始済みと同じに扱う（N6）
@@ -3954,7 +3958,7 @@ pub(super) fn deal_rows_uncached(sheets: &Sheets, today: NaiveDate) -> (Vec<Valu
                 super::MTG_GAP_YELLOW_DAYS, super::MTG_GAP_CRITICAL_DAYS - 1,
                 super::MTG_GAP_CRITICAL_DAYS, super::MTG_ONBOARDING_GRACE_DAYS,
                 super::MTG_PRE_TERMINATION_DAYS, super::MTG_PRE_TERMINATION_GAP_DAYS),
-            // 🔴 2026-09-29 藤巻さんの判断: 初回契約で MTG をしないことは実務上ない。記録が欠ける理由の候補を添える。
+            // 🔴 2026-09-29 ユーザーの判断: 初回契約で MTG をしないことは実務上ない。記録が欠ける理由の候補を添える。
             //    ただし判断は初回契約について。帯には初回契約でない案件も入る（fixture 2026-09-18: 帯 44 件のうち
             //    初回契約 21 件）。継続の期間まで「MTG はしていた」と言い切ると推定を事実のように書くので、分けて書く
             "no_record_note": "「記録が見つからない」は「MTGをしていない」とは限りません。\
@@ -4139,7 +4143,7 @@ pub(super) fn build_today_board_with_sales(
         .cloned()
         .collect();
     let n_hit = picked.len();
-    // D-1a（2026-09-28 藤巻さんの判断。08_UIUX改善案 M-4 の最小版）: 画面が担当で絞れるように、
+    // D-1a（2026-09-28 ユーザーの判断。08_UIUX改善案 M-4 の最小版）: 画面が担当で絞れるように、
     // 名札2本以上の全候補も `candidates` で返す。fixture では候補 243 件・23 名に対して、24 件に
     // 切った後は 11 名しか出ず、12 名は自分の案件が 1 件も 24 件に入らなかった（候補を 1 件も
     // 持たない 4 名を足すと 27 名中 16 名）。
@@ -4351,7 +4355,7 @@ fn pending_recordings(sheet: Option<&super::SheetData>) -> Value {
 ///    表の数を押すと案件そのもの・今日動く先をその担当と名札で開くので、同じ行から数えないと押した先の件数と合わない。
 /// 🔴 「接触の記録なし」は名札（開始前は立てない）で数える。担当者の一覧の `no_contact`（開始前も数える）とは別の数なので、
 ///    画面は名札の方だけを出す（押した先の件数と合わせるため）。
-/// 🔴 人ごとの金額は出さない（2026-09-29 藤巻さんの判断④「金額は会社全体だけ」）。ATV 最大はここでは使わない。
+/// 🔴 人ごとの金額は出さない（2026-09-29 ユーザーの判断④「金額は会社全体だけ」）。ATV 最大はここでは使わない。
 pub fn build_team(sheets: &Sheets, today: NaiveDate) -> Value {
     let consultants = build_consultants(sheets, today);
     let (rows, _) = deal_rows(sheets, today);

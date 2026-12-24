@@ -36,7 +36,9 @@ fn listing(id: &str, deals: &[&str], status: &str, apps: Option<(i64, i64)>) -> 
         summary: Summary::default(),
         body_summary: None,
         indexed_application_count: None,
+        current_deal: None,
         perf: apps.map(|(a, c)| home::PerfDigest {
+            year: None,
             comparison_recent: None,
             latest_end: chrono::NaiveDate::from_ymd_opt(2026, 10, 4).unwrap(),
             recent_apps: a,
