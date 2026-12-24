@@ -140,7 +140,7 @@ pub struct PDeal {
 }
 
 impl PDeal {
-    fn is_option(&self) -> bool {
+    pub fn is_option(&self) -> bool {
         OPTION_KINDS.contains(&self.kind.as_str()) || OPTION_STAGES.contains(&self.stage.as_str())
     }
 }

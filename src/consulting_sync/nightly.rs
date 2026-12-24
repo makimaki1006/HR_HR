@@ -57,6 +57,10 @@ const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
 /// 書いてはいけない理由で止めた回のあとの間隔
 const RETRY_AFTER_BLOCKED: Duration = Duration::from_secs(45 * 60);
 const MAX_ATTEMPTS: u32 = 3;
+/// MTG の内容の読み取りは、組み立ての締め切りのこの長さ前で新しい件を止める (Python は 40 分)
+const AI_RESERVE: Duration = Duration::from_secs(40 * 60);
+/// この長さ前には、読んでいる途中の件も待たずに終える
+const AI_HARD_RESERVE: Duration = Duration::from_secs(8 * 60);
 const BUILD_LIMIT: Duration = Duration::from_secs(80 * 60);
 /// 残ったロックを見直す間隔 (戻せなかったあと・別の起動が書いていたあと)
 const RECOVER_EVERY: Duration = Duration::from_secs(15 * 60);
@@ -87,6 +91,12 @@ pub struct Config {
     pub depts: Vec<String>,
     pub signals_stamp: String,
     pub choices_stamp: String,
+    /// AI の段 (C6) を動かすか (`CONSULTING_NIGHTLY_AI=1`。鍵は `MINIMAX_API_KEY`)
+    pub ai: bool,
+    /// MTG の内容の読み取りの 1 晩の件数の上限 (`CONSULTING_MTG_LIMIT`、既定 1000。Python の `--mtg-limit`)
+    pub mtg_limit: usize,
+    /// MTG の内容の読み取りの並列 (`CONSULTING_MTG_WORKERS`、既定 8)
+    pub mtg_workers: usize,
 }
 
 fn list(v: Option<String>) -> Vec<String> {
@@ -130,6 +140,14 @@ impl Config {
             depts: list(get("CONSULTING_ZOOM_DEPTS")),
             signals_stamp: get("CONSULTING_LINK_SIGNALS_STAMP").unwrap_or_default(),
             choices_stamp: get("CONSULTING_DEAL_CHOICE_STAMP").unwrap_or_default(),
+            ai: get("CONSULTING_NIGHTLY_AI").as_deref() == Some("1"),
+            mtg_limit: get("CONSULTING_MTG_LIMIT")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1000),
+            mtg_workers: get("CONSULTING_MTG_WORKERS")
+                .and_then(|v| v.parse().ok())
+                .filter(|&n: &usize| n > 0)
+                .unwrap_or(8),
         }))
     }
 }
@@ -542,6 +560,7 @@ pub async fn build(
     hubspot: &HubSpotClient,
     zoom: &ZoomClient,
     started: DateTime<Utc>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Built, NightlyError> {
     let now_jst = started.with_timezone(&jst());
     let today = now_jst.date_naive();
@@ -638,6 +657,24 @@ pub async fn build(
     let added_calls = extras.add_calls(&mut c2.table);
     drop(mem);
     super::mark("c2.end");
+    // MTG の内容の読み取り (C6)。Python と同じく、組み立ての締め切りの 40 分前で新しい件を止め
+    // (読んでいる途中の件の分)、8 分前には途中の件も待たずに終える
+    let mm = if cfg.ai {
+        let m = super::ai::MiniMax::from_env(0);
+        if m.is_none() {
+            tracing::warn!("consulting sync: MINIMAX_API_KEY が無いので、MTG の内容は読みません");
+        }
+        m
+    } else {
+        None
+    };
+    let minutes_cfg = mtg::minutes::MinutesConfig {
+        limit: cfg.mtg_limit,
+        workers: cfg.mtg_workers,
+        stop_at: deadline.map(|d| d - AI_RESERVE),
+        hard_stop: deadline.map(|d| d - AI_HARD_RESERVE),
+        capture: false,
+    };
     let mem = crate::mem_watch::task("consulting_sync.c4");
     tracing::info!("consulting sync: C3・C4 (メール・MTG) を始めます");
     let mut c4 = stage("C4", || {
@@ -654,6 +691,10 @@ pub async fn build(
                 depts: cfg.depts.clone(),
                 signals_stamp: cfg.signals_stamp.clone(),
                 choices_stamp: cfg.choices_stamp.clone(),
+                minutes: mm.as_ref().map(|mm| mtg::MinutesRun {
+                    mm,
+                    cfg: minutes_cfg,
+                }),
             },
         )
     })
@@ -874,8 +915,9 @@ pub async fn run_once(
     // 待たずに一気に増える所の手前でも、同じ上限で確かめる (`super::near_limit`)
     let _armed = super::ArmedLimit::new(limit);
     let build_limit = BUILD_LIMIT.min(until(started, BUILD_END));
+    let build_deadline = std::time::Instant::now() + build_limit;
     let built = tokio::select! {
-        r = tokio::time::timeout(build_limit, build(cfg, &api, hubspot, zoom, started)) => r
+        r = tokio::time::timeout(build_limit, build(cfg, &api, hubspot, zoom, started, Some(build_deadline))) => r
             .map_err(|_| {
                 NightlyError::Transient(format!(
                     "読み取りと組み立てが {} 分で終わりませんでした",
@@ -1163,6 +1205,8 @@ fn clients() -> Result<(HubSpotClient, std::sync::Arc<ZoomClient>), String> {
 
 /// 夜の更新のソース (`src/consulting_sync/` の全部の `.rs`)。版を比べるためだけに埋め込む
 const CODE_FILES: &[(&str, &[u8])] = &[
+    ("ai/lang.rs", include_bytes!("ai/lang.rs")),
+    ("ai/mod.rs", include_bytes!("ai/mod.rs")),
     ("calls.rs", include_bytes!("calls.rs")),
     ("deals.rs", include_bytes!("deals.rs")),
     ("extras.rs", include_bytes!("extras.rs")),
@@ -1179,6 +1223,15 @@ const CODE_FILES: &[(&str, &[u8])] = &[
     ("mod.rs", include_bytes!("mod.rs")),
     ("mtg/ledger.rs", include_bytes!("mtg/ledger.rs")),
     ("mtg/link.rs", include_bytes!("mtg/link.rs")),
+    ("mtg/minutes.rs", include_bytes!("mtg/minutes.rs")),
+    (
+        "mtg/minutes_prompt.txt",
+        include_bytes!("mtg/minutes_prompt.txt"),
+    ),
+    (
+        "mtg/minutes_schema.txt",
+        include_bytes!("mtg/minutes_schema.txt"),
+    ),
     ("mtg/mod.rs", include_bytes!("mtg/mod.rs")),
     ("mtg/sheet.rs", include_bytes!("mtg/sheet.rs")),
     ("night_log.rs", include_bytes!("night_log.rs")),
@@ -2145,7 +2198,7 @@ mod tests {
                 let p = e.unwrap().path();
                 if p.is_dir() {
                     stack.push(p);
-                } else if p.extension().is_some_and(|x| x == "rs") {
+                } else if p.extension().is_some_and(|x| x == "rs" || x == "txt") {
                     found.push(
                         p.strip_prefix(&dir)
                             .unwrap()
@@ -2159,7 +2212,7 @@ mod tests {
         let listed: Vec<String> = CODE_FILES.iter().map(|(n, _)| n.to_string()).collect();
         assert_eq!(
             listed, found,
-            "CODE_FILES に src/consulting_sync/ の .rs を全部並べる"
+            "CODE_FILES に src/consulting_sync/ の .rs と .txt を全部並べる"
         );
     }
 

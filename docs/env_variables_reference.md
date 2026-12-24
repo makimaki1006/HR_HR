@@ -428,6 +428,9 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | `CONSULTING_SYNC_MEM_STOP_MB` | `1900` | 夜の更新の読み取りと組み立ての間に、匿名メモリ (cgroup の `memory.stat` の anon。読めなければプロセスの `RssAnon`) がこの MB を超えたら、夜の更新だけを止める (書かない・前の表のまま)。待たずに一気に増える所 (メールの段の始めと終わり) の手前では、今の量に増える見込みを足して確かめる。Linux 以外では測らない |
 | `CONSULTING_SYNC_MEM_HEADROOM_MB` | `800` | 夜の更新を始める前に、`CONSULTING_SYNC_MEM_STOP_MB` までこの MB の空きが無ければ始めない (回数に数えず、空いたら 3:30 までに始める)。Linux 以外では測らない |
 | `CONSULTING_SYNC_TRIAL_SPREADSHEET_ID` | 未設定 | 手元の道具の試し書き (`consulting_sync --nightly --trial-write`) だけが使う写しのシート。`SPREADSHEET_ID` などの本番のシートと同じなら断る。アプリは読まない |
+| `CONSULTING_NIGHTLY_AI` | 未設定 (AI を使わない) | `1` のとき夜の更新の AI の段 (C6。いまは MTG の内容の読み取り) を動かす。鍵は `MINIMAX_API_KEY`、モデルは `MINIMAX_MODEL` (既定 `MiniMax-M3`)。1 週間の枠の残りが `CONSULTING_MINIMAX_MIN_WEEKLY_PCT` (既定 30) % を切ったら止める |
+| `CONSULTING_MTG_LIMIT` | `1000` | 夜の更新が 1 晩に MTG の内容を読む録画の数の上限 |
+| `CONSULTING_MTG_WORKERS` | `8` | MTG の内容の読み取りの並列 |
 
 ### コンサルKPI の日ごとの台帳 (既定 OFF、GitHub Actions `consulting_snapshot_daily.yml` の移植、2026-12-23)
 

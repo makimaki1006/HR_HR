@@ -9,6 +9,7 @@
 
 pub mod ledger;
 pub mod link;
+pub mod minutes;
 pub mod sheet;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -37,6 +38,7 @@ const A_REVIEWS: &str = "consulting_mtg/link_zero/reviews.json";
 const A_SIGNALS: &str = "consulting_mtg/link_zero/link_signals.json";
 const A_CHOICES: &str = "consulting_mtg/link_zero/deal_choices.json";
 const A_FAILURES: &str = "consulting_dashboard/failures.json";
+const A_EXTRACT_FAILURES: &str = "consulting_mtg/extract_failures.json";
 /// 手で選んだ取引を読むページの上限 (100 件ずつ)
 const MANUAL_PAGES: usize = 200;
 
@@ -118,6 +120,9 @@ pub struct C4Outcome {
     pub ready_to_write: bool,
     /// 書いてはいけない理由 (空なら書いてよい)
     pub write_blockers: Vec<String>,
+    /// MTG の内容の読み取りで残した、渡した文と受け取った JSON (試しのときだけ)
+    #[serde(skip)]
+    pub minutes_capture: Vec<minutes::Capture>,
 }
 
 fn jsonl(s: Option<String>) -> Result<Vec<Value>, C4Error> {
@@ -252,6 +257,14 @@ pub struct C4Input<'a> {
     /// 会社名の読み取り・取引の選択の結果のうち使う印 (未設定ならその段は使わない)
     pub signals_stamp: String,
     pub choices_stamp: String,
+    /// MTG の内容の読み取り (C6)。None なら読まず、前の夜の抽出のまま
+    pub minutes: Option<MinutesRun<'a>>,
+}
+
+/// MTG の内容を読む段の設定 (Python の `llm-mtg`)
+pub struct MinutesRun<'a> {
+    pub mm: &'a crate::consulting_sync::ai::MiniMax,
+    pub cfg: minutes::MinutesConfig,
 }
 
 /// C4 を作る (書かない)
@@ -335,12 +348,6 @@ pub async fn build_c4(
     out.stats
         .insert("抽出を前回の表から補った録画".into(), seeded.to_string());
     let have = done.clone();
-    // 録画ごとの抽出 (同じ録画が 2 行あれば後の行。行は写さず指すだけ)
-    let extracted: HashMap<String, &Value> = extracted_next
-        .iter()
-        .map(|e| (s(e, "uuid"), e))
-        .filter(|(u, _)| !u.is_empty())
-        .collect();
 
     super::mark("c4.ledger");
     // Zoom の台帳 (Python の `zoom-fetch`。始める日は Python の `mtg_since`)
@@ -384,7 +391,7 @@ pub async fn build_c4(
         zoom,
         requests: std::sync::atomic::AtomicU32::new(0),
     };
-    let lo = ledger::refresh(
+    let mut lo = ledger::refresh(
         &z,
         ledger::LedgerInput {
             ledger: prev_ledger,
@@ -556,6 +563,56 @@ pub async fn build_c4(
             .push("取引の選択の印 (CONSULTING_DEAL_CHOICE_STAMP) がありません".into());
     }
 
+    // MTG の内容の読み取り (C6。Python の `llm-mtg`)。稼働中の本体取引の契約期間中の録画のうち、
+    // まだ読んでいないものを古い順に読む。読めた分を抽出に足し、読めなかった分は次の夜に同じ対象として読む
+    let mut extract_failures: Option<String> = None;
+    if let Some(run) = &input.minutes {
+        super::mark("c4.minutes");
+        let pdeals = super::calls::pdeals(input.deals_table);
+        let act = minutes::active_contract_uuids(&pdeals, linked.iter().map(|r| &r.cells));
+        let targets = minutes::select_targets(&lo.ledger, &act, &done, &out.mtg_since);
+        out.stats
+            .insert("MTG の内容を読む対象".into(), targets.len().to_string());
+        let mo = minutes::run(&z, run.mm, targets, &run.cfg).await;
+        minutes::apply_vtt(&mut lo.ledger, &mo.vtt);
+        out.stats.insert(
+            "MTG の内容を読んだ録画".into(),
+            mo.results.len().to_string(),
+        );
+        out.stats.insert(
+            "MTG の内容を読めなかった録画".into(),
+            mo.failures.len().to_string(),
+        );
+        for (why, n) in &mo.skipped {
+            out.stats.insert(
+                format!("MTG の内容を読まなかった録画 ({why})"),
+                n.to_string(),
+            );
+        }
+        if let Some(why) = &mo.stopped {
+            out.stats
+                .insert("MTG の内容の読み取りを止めた理由".into(), why.clone());
+        }
+        // 読めた分を足す (Python は終わった順に追記する)
+        let ok: HashSet<String> = mo.results.iter().map(|r| s(r, "uuid")).collect();
+        extracted_next.extend(mo.results);
+        // 読めなかった録画 (読めたものは除く。Python の `extract_failures.json`)
+        let fails: Map<String, Value> = mo
+            .failures
+            .into_iter()
+            .filter(|(u, _)| !ok.contains(u))
+            .map(|(u, why)| (u, Value::String(why)))
+            .collect();
+        extract_failures = Some(Value::Object(fails).to_string());
+        out.minutes_capture = mo.capture;
+    }
+    // 録画ごとの抽出 (同じ録画が 2 行あれば後の行。行は写さず指すだけ)
+    let extracted: HashMap<String, &Value> = extracted_next
+        .iter()
+        .map(|e| (s(e, "uuid"), e))
+        .filter(|(u, _)| !u.is_empty())
+        .collect();
+
     super::mark("c4.tables");
     // 表
     let (mtg_table, plain) = sheet::build_mtg(mtg_base, &linked, &extracted, &c3.recording_links);
@@ -606,6 +663,9 @@ pub async fn build_c4(
         crate::consulting_sync::state::lines(extracted_next.iter()),
     );
     out.artifacts.insert(A_OWNER.into(), oh.to_string());
+    if let Some(f) = extract_failures {
+        out.artifacts.insert(A_EXTRACT_FAILURES.into(), f);
+    }
     out.linked = linked.into_iter().map(|r| r.cells).collect();
     out.waiting = waiting.into_iter().map(|r| r.cells).collect();
     out.handovers = handovers;

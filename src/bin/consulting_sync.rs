@@ -38,6 +38,11 @@
 //!   止める前と戻したあとに出して比べる。
 //! - `--trial-recover`: 組み立てをせず、残ったロックを見て途中で止まった回を戻すだけ (`writer::recover`)。
 //!
+//! `--minutes-trial 録画の一覧.txt --minutes-out フォルダ`: MTG の内容の読み取り (C6) を、一覧の録画だけで試す。
+//! 録画の台帳と読み終えた録画は、書き先のシートの `CS_日次状態` から読む (読むだけ)。MiniMax の呼び出しは
+//! 20 回まで (失敗した試行も数える)。渡した文・文字起こし・受け取った JSON・読んだ結果を、フォルダに 1 件ずつ出す
+//! (実データなので、リポジトリの外に置き、確かめたら消す)。シート・HubSpot には書かない。
+//!
 //! いまは C1 (CS_取引・CS_顧客・CS_担当履歴・CS_プロパティ履歴)。シートには書かない。
 //! `--dump` は作った表を JSON に出す (実データが入るので、リポジトリの外に置く)。環境変数は `HUBSPOT_ACCESS_TOKEN`。
 
@@ -102,6 +107,14 @@ async fn main() {
                 .with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).expect("日本時間"))
                 .date_naive()
         });
+    if let Some(list) = value("--minutes-trial") {
+        let Some(out) = value("--minutes-out") else {
+            eprintln!("--minutes-out (出力のフォルダ) が要ります");
+            std::process::exit(2)
+        };
+        run_minutes_trial(&list, &out).await;
+        return;
+    }
     if args.iter().any(|a| a == "--nightly") {
         let trial = args.iter().any(|a| a == "--trial-write");
         let stop_at = match value("--trial-stop-at").map(|v| v.parse::<usize>()) {
@@ -246,6 +259,10 @@ async fn run_nightly(
         depts: list("CONSULTING_ZOOM_DEPTS"),
         signals_stamp: std::env::var("CONSULTING_LINK_SIGNALS_STAMP").unwrap_or_default(),
         choices_stamp: std::env::var("CONSULTING_DEAL_CHOICE_STAMP").unwrap_or_default(),
+        // 手元の道具では AI を呼ばない (MTG の内容は前の夜のまま)
+        ai: false,
+        mtg_limit: 0,
+        mtg_workers: 1,
     };
     let api = writer::GoogleSheets::new(sa, id);
     // 突き合わせ用 (書かない回だけ): 台帳のタブ 4 つを別のシートから読む。
@@ -278,7 +295,7 @@ async fn run_nightly(
         previous: previous_dump.as_ref(),
     };
     let started = std::time::Instant::now();
-    match nightly::build(&cfg, &reader, hubspot, &zoom, chrono::Utc::now()).await {
+    match nightly::build(&cfg, &reader, hubspot, &zoom, chrono::Utc::now(), None).await {
         Ok(b) => {
             for w in &b.warnings {
                 println!("[nightly warn] {w}");
@@ -659,6 +676,142 @@ const TRIAL_COMPARE: [&str; 4] = [
     "SALES_KPI_SYNC_SPREADSHEET_ID",
 ];
 
+/// MTG の内容の読み取りを、一覧の録画だけで試す (書かない)
+async fn run_minutes_trial(list: &str, out: &str) {
+    use rust_dashboard::consulting_sync::{ai::MiniMax, calls, mtg, state, writer};
+    use serde_json::Value;
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter("rust_dashboard::consulting_sync=info")
+        .try_init();
+    let want: Vec<String> = std::fs::read_to_string(list)
+        .unwrap_or_else(|e| {
+            eprintln!("{list} が読めません: {e}");
+            std::process::exit(2)
+        })
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let Some(id) = rust_dashboard::db::sheets_client::consulting_write_spreadsheet_id() else {
+        eprintln!("シートの設定がありません");
+        std::process::exit(2)
+    };
+    let Some(sa) = rust_dashboard::handlers::portal_test::google::GoogleSa::from_env() else {
+        eprintln!("GOOGLE_SA_KEY_B64 が読めません");
+        std::process::exit(2)
+    };
+    let Some(zoom) = rust_dashboard::crm::talk_review::zoom::ZoomClient::from_env() else {
+        eprintln!("Zoom の鍵が未設定");
+        std::process::exit(2)
+    };
+    let Some(mm) = MiniMax::from_env(20) else {
+        eprintln!("MINIMAX_API_KEY が未設定");
+        std::process::exit(2)
+    };
+    let api = writer::GoogleSheets::new(sa, id);
+    use writer::SheetApi;
+    let v = api.read(calls::STATE_TABLE).await.unwrap_or_else(|e| {
+        eprintln!("CS_日次状態 を読めません: {e}");
+        std::process::exit(1)
+    });
+    let (t, _) = writer::to_table(&v);
+    let st = state::decode_to_files(&t).unwrap_or_else(|e| {
+        eprintln!("CS_日次状態 を読み解けません: {e}");
+        std::process::exit(1)
+    });
+    let rows = |k: &str| -> Vec<Value> {
+        st.arts
+            .get(k)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    };
+    let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let done: std::collections::HashSet<String> =
+        rows("consulting_mtg/consulting_extracted_main.jsonl")
+            .iter()
+            .map(|r| s(r, "uuid"))
+            .collect();
+    let ledger = rows("meeting_digest/meetings.jsonl");
+    // 夜の更新と同じ選び方: 読み終えた録画は読まない
+    let act: Vec<(String, String)> = want.iter().map(|u| (u.clone(), String::new())).collect();
+    let targets = mtg::minutes::select_targets(&ledger, &act, &done, "");
+    let already = want.iter().filter(|u| done.contains(*u)).count();
+    println!(
+        "[minutes trial] 一覧 {} 件 / 台帳にある未読 {} 件 / 読み終えていたので外した {} 件",
+        want.len(),
+        targets.len(),
+        already
+    );
+    let before = mm.weekly_remaining_percent().await;
+    // 試しは、1 週間の枠の残りが読めて、下限以上のときだけ始める
+    if !before.is_some_and(|p| p >= mm.min_weekly_pct()) {
+        println!(
+            "[minutes trial] 始めません: 1 週間の枠の残り {before:?} % (下限 {} %)",
+            mm.min_weekly_pct()
+        );
+        return;
+    }
+    let z = mtg::ledger::Z {
+        zoom: &zoom,
+        requests: std::sync::atomic::AtomicU32::new(0),
+    };
+    let cfg = mtg::minutes::MinutesConfig {
+        limit: 20,
+        workers: 4,
+        stop_at: None,
+        hard_stop: None,
+        capture: true,
+    };
+    let started = std::time::Instant::now();
+    let mo = mtg::minutes::run(&z, &mm, targets, &cfg).await;
+    let after = mm.weekly_remaining_percent().await;
+    std::fs::create_dir_all(out).unwrap_or_else(|e| {
+        eprintln!("{out} を作れません: {e}");
+        std::process::exit(1)
+    });
+    let write = |name: &str, body: &str| {
+        let p = std::path::Path::new(out).join(name);
+        if let Err(e) = std::fs::write(&p, body) {
+            eprintln!("{} に書けません: {e}", p.display());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+        }
+    };
+    let results: std::collections::HashMap<String, &Value> =
+        mo.results.iter().map(|r| (s(r, "uuid"), r)).collect();
+    for (i, c) in mo.capture.iter().enumerate() {
+        let body = serde_json::json!({
+            "uuid": c.uuid,
+            "transcript": c.transcript,
+            "prompt": c.prompt,
+            "raw": c.raw,
+            "result": results.get(&c.uuid),
+        });
+        write(&format!("capture_{i:02}.json"), &body.to_string());
+    }
+    let summary = serde_json::json!({
+        "read": mo.results.len(),
+        "failed": mo.failures,
+        "skipped": mo.skipped,
+        "stopped": mo.stopped,
+        "minimax_calls": mm.calls.load(std::sync::atomic::Ordering::Relaxed),
+        "tokens_in": mm.tokens_in.load(std::sync::atomic::Ordering::Relaxed),
+        "tokens_out": mm.tokens_out.load(std::sync::atomic::Ordering::Relaxed),
+        "stats": *mm.stats.lock().unwrap(),
+        "weekly_remaining_before": before,
+        "weekly_remaining_after": after,
+        "secs": started.elapsed().as_secs(),
+    });
+    write("summary.json", &summary.to_string());
+    println!("[minutes trial] {summary}");
+}
+
 /// 試し書きの写しのシート。画面・ほかの同期が読むシートと同じなら断る
 fn trial_sheet(get: impl Fn(&str) -> Option<String>) -> Result<String, String> {
     let get = |k: &str| {
@@ -938,6 +1091,7 @@ async fn run_c4(
         depts,
         signals_stamp: std::env::var("CONSULTING_LINK_SIGNALS_STAMP").unwrap_or_default(),
         choices_stamp: std::env::var("CONSULTING_DEAL_CHOICE_STAMP").unwrap_or_default(),
+        minutes: None,
     };
     match mtg::build_c4(hubspot, &zoom, input).await {
         Ok(o) => {
