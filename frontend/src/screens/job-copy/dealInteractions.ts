@@ -16,6 +16,10 @@ export interface DealInteraction {
   details: { label: string; text: string }[];
   /** 要約が AI によるもの（誤りを含むことがある）。 */
   ai: boolean;
+  /** 要約を作れなかった電話の文字起こし全文（電話番号などは伏せてある）。無ければ null。 */
+  transcript: string | null;
+  /** 全文があるが、この人には届かないときの一言（担当と管理者だけが読める）。無ければ省く。 */
+  transcriptNote?: string | null;
   /** グラフの下に出す 1 行（要約の 1 文目など、短く）。 */
   line: string;
 }
@@ -26,7 +30,7 @@ export interface DealInteractionData {
   items: DealInteraction[];
 }
 
-interface RawEvent { kind?: string; call_id?: string | null; mail_id?: string | null; recording_id?: string | null; date?: string; time?: string | null; subject?: string | null; todo?: string | null; concern?: string | null; positive?: string | null; next?: string | null; risk?: string | null; risk_reason?: string | null; extracted?: boolean; direction?: string | null; period?: string | null; duration_sec?: number | null; same_day_recording?: boolean; summary?: { summary?: string | null; next_action?: string | null; concern?: string | null } | null; attach?: { in_span?: boolean } }
+interface RawEvent { kind?: string; call_id?: string | null; mail_id?: string | null; recording_id?: string | null; date?: string; time?: string | null; subject?: string | null; todo?: string | null; concern?: string | null; positive?: string | null; next?: string | null; risk?: string | null; risk_reason?: string | null; extracted?: boolean; direction?: string | null; period?: string | null; duration_sec?: number | null; same_day_recording?: boolean; summary?: { summary?: string | null; next_action?: string | null; concern?: string | null; transcript?: string | null; transcript_note?: string | null } | null; elsewhere?: boolean; attach?: { in_span?: boolean } }
 interface RawDetail { meta?: { found?: boolean }; deal?: { start?: string; expiration?: string }; events?: RawEvent[] }
 
 /** 案件の詳細はサーバー側で最大45秒待つことがあるので、画面の打ち切りはそれより長くする。 */
@@ -55,22 +59,24 @@ export function interactionsFromDetail(detail: RawDetail | undefined): DealInter
       const s = event.summary;
       const details = pairs([['AI 要約', s?.summary], ['次にやること', s?.next_action], ['顧客の懸念', s?.concern]]);
       const head = firstLine(s?.summary);
-      return [{ ...base, kind: 'call', text: length, details, ai: details.length > 0, line: [length, head].filter(Boolean).join('・') }];
+      const transcript = details.length === 0 && s?.transcript?.trim() ? s.transcript.trim() : null;
+      const transcriptNote = details.length === 0 && !transcript && s?.transcript_note?.trim() ? s.transcript_note.trim() : null;
+      return [{ ...base, kind: 'call', text: length, details, ai: details.length > 0, transcript, transcriptNote, line: [length, head].filter(Boolean).join('・') }];
     }
     if (event.kind === 'email') {
       const trimmed = event.subject?.trim() ?? '';
       const subject = trimmed !== '' ? trimmed : '件名なし';
       const text = event.direction?.trim() ? `${event.direction.trim()}・${subject}` : subject;
-      return [{ ...base, kind: 'email', text, details: [], ai: false, line: text }];
+      return [{ ...base, kind: 'email', text, details: [], ai: false, transcript: null, line: text }];
     }
     // メール由来の MTG は推定。同じ日に録画があれば同じ MTG を2回出さない。
-    if (event.kind === 'mail_mtg') return event.same_day_recording === true ? [] : [{ ...base, kind: 'mtg', text: 'メールからの推定', details: [], ai: false, line: 'メールからの推定' }];
-    if (event.kind === 'zoom_mtg') return [{ ...base, kind: 'mtg', text: 'Zoom の開催記録', details: [], ai: false, line: 'Zoom の開催記録' }];
+    if (event.kind === 'mail_mtg') return event.same_day_recording === true ? [] : [{ ...base, kind: 'mtg', text: 'メールからの推定', details: [], ai: false, transcript: null, line: 'メールからの推定' }];
+    if (event.kind === 'zoom_mtg') return [{ ...base, kind: 'mtg', text: 'Zoom の開催記録', details: [], ai: false, transcript: null, line: 'Zoom の開催記録' }];
     if (event.kind === 'mtg') {
       const subject = event.subject?.trim() ?? '';
-      if (event.extracted !== true) return [{ ...base, kind: 'mtg', text: subject ? `${subject}（やること等はまだ抽出していません）` : 'やること等はまだ抽出していません', details: [], ai: false, line: subject !== '' ? subject : '録画あり' }];
+      if (event.extracted !== true) return [{ ...base, kind: 'mtg', text: subject ? `${subject}（やること等はまだ抽出していません）` : 'やること等はまだ抽出していません', details: [], ai: false, transcript: null, line: subject !== '' ? subject : '録画あり' }];
       const details = pairs([['やること', event.todo], ['顧客の懸念', event.concern], ['前向きな点', event.positive], ['リスク', event.risk ? `${event.risk}${event.risk_reason ? `（${event.risk_reason}）` : ''}` : null], ['次回予定', event.next]]);
-      return [{ ...base, kind: 'mtg', text: subject, details, ai: true, line: [subject, event.todo ? `やること：${firstLine(event.todo, 40)}` : ''].filter(Boolean).join('・') }];
+      return [{ ...base, kind: 'mtg', text: subject, details, ai: true, transcript: null, line: [subject, event.todo ? `やること：${firstLine(event.todo, 40)}` : ''].filter(Boolean).join('・') }];
     }
     return [];
   });
