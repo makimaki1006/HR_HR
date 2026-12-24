@@ -24,7 +24,7 @@
 //! `--nightly [--nightly-dump 出力.json] [--trial-write]`: 夜の更新と同じ流れで作る。`--trial-write` のときだけ、
 //! 画面とつながない写しのシート (`CONSULTING_SYNC_TRIAL_SPREADSHEET_ID`) から読み、そのシートに書く
 //! (書く段の時間とメモリを出す)。写しの ID が `SPREADSHEET_ID`・`CONSULTING_SPREADSHEET_ID`・
-//! `CONSULTING_WRITE_SPREADSHEET_ID`・`SALES_KPI_SYNC_SPREADSHEET_ID` のどれかと同じとき、`SPREADSHEET_ID` が
+//! `CONSULTING_WRITE_SPREADSHEET_ID`・`SALES_KPI_SYNC_SPREADSHEET_ID` のどれかと同じとき、この 4 つのどれかが
 //! 未設定 (比べられない) のときは書かずに止める。メモリは Linux でだけ測れる (Mac では出ない)。
 //!
 //! いまは C1 (CS_取引・CS_顧客・CS_担当履歴・CS_プロパティ履歴)。シートには書かない。
@@ -290,6 +290,14 @@ async fn run_nightly(
     }
 }
 
+/// 試し書きで比べる本番のシート (どれも設定が要る)
+const TRIAL_COMPARE: [&str; 4] = [
+    "SPREADSHEET_ID",
+    "CONSULTING_SPREADSHEET_ID",
+    "CONSULTING_WRITE_SPREADSHEET_ID",
+    "SALES_KPI_SYNC_SPREADSHEET_ID",
+];
+
 /// 試し書きの写しのシート。画面・ほかの同期が読むシートと同じなら断る
 fn trial_sheet(get: impl Fn(&str) -> Option<String>) -> Result<String, String> {
     let get = |k: &str| {
@@ -300,19 +308,16 @@ fn trial_sheet(get: impl Fn(&str) -> Option<String>) -> Result<String, String> {
     let Some(id) = get("CONSULTING_SYNC_TRIAL_SPREADSHEET_ID") else {
         return Err("CONSULTING_SYNC_TRIAL_SPREADSHEET_ID が未設定".into());
     };
-    if get("SPREADSHEET_ID").is_none() {
-        return Err("SPREADSHEET_ID が未設定で、本番のシートと比べられません".into());
-    }
-    for k in [
-        "SPREADSHEET_ID",
-        "CONSULTING_SPREADSHEET_ID",
-        "CONSULTING_WRITE_SPREADSHEET_ID",
-        "SALES_KPI_SYNC_SPREADSHEET_ID",
-    ] {
-        if get(k).as_deref() == Some(id.as_str()) {
-            return Err(format!(
-                "写しの ID が {k} と同じ (本番のシートには書きません)"
-            ));
+    // 比べる相手 (本番のシート) が 1 つでも未設定なら、取り違えを見分けられないので止める
+    for k in TRIAL_COMPARE {
+        match get(k) {
+            None => return Err(format!("{k} が未設定で、本番のシートと比べられません")),
+            Some(v) if v == id => {
+                return Err(format!(
+                    "写しの ID が {k} と同じ (本番のシートには書きません)"
+                ))
+            }
+            Some(_) => {}
         }
     }
     Ok(id)
@@ -343,10 +348,19 @@ mod tests {
             ("CONSULTING_SPREADSHEET_ID", "c")
         ]))
         .is_err());
+        // 比べる相手が 1 つでも未設定なら止める
+        assert!(super::trial_sheet(env(&[
+            ("CONSULTING_SYNC_TRIAL_SPREADSHEET_ID", "t"),
+            ("SPREADSHEET_ID", "a")
+        ]))
+        .is_err());
         assert_eq!(
             super::trial_sheet(env(&[
                 ("CONSULTING_SYNC_TRIAL_SPREADSHEET_ID", "t"),
-                ("SPREADSHEET_ID", "a")
+                ("SPREADSHEET_ID", "a"),
+                ("CONSULTING_SPREADSHEET_ID", "c"),
+                ("CONSULTING_WRITE_SPREADSHEET_ID", "c"),
+                ("SALES_KPI_SYNC_SPREADSHEET_ID", "s")
             ]))
             .as_deref(),
             Ok("t")
