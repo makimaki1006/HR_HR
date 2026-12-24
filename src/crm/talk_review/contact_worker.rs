@@ -299,15 +299,13 @@ impl<Z: TranscriptSource + 'static, J: ContactJudge + 'static> ContactWorker<Z, 
 
 impl ContactWorker<ZoomClient, super::judge::MiniMaxJudge> {
     async fn run(mut self) {
-        let since =
-            store::ts_text(Utc::now() - chrono::Duration::days(self.cfg.contact_backfill_days + 2));
-        match store::blocking(&self.audit, move |t| cstore::known_ids(t, &since)).await {
-            Ok(k) => self.known = k,
-            Err(e) => {
-                tracing::warn!(error = %e, "contact marks: cannot read known ids; worker stops");
-                return;
-            }
-        }
+        // 一時的な失敗で worker ごと終わらないよう、読めるまで間を空けてやり直す (`bg_retry`)
+        let (audit, days) = (self.audit.clone(), self.cfg.contact_backfill_days);
+        self.known = crate::bg_retry::until_ok("talk_review.contact_known_ids", || {
+            let since = store::ts_text(Utc::now() - chrono::Duration::days(days + 2));
+            store::blocking(&audit, move |t| cstore::known_ids(t, &since))
+        })
+        .await;
         loop {
             if let Err(e) = self.discover(Utc::now()).await {
                 tracing::warn!(error = %e, "contact marks discover failed");

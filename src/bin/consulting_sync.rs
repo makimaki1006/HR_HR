@@ -29,6 +29,10 @@
 //! 書き終えたら、書いた表を 1 枚ずつ読み直して行数と中身を照合する (`[trial check]`)。
 //! `--trial-stop-at N` を足すと、N 枚目の表を書き始めた直後にプロセスを終える (途中で落ちたことにする。ロックと控えが残る)。
 //!
+//! `--cron-night`: 夜だけ別の機械 (Render の cron job) で夜の更新を回す (手順書 `docs/consulting_nightly_in_app.md` §12)。
+//! 環境変数はアプリの中で回すときと同じで、ほかに `CONSULTING_SYNC_APP_URL` (アプリの URL。`/health` と比べる) が要る。
+//! `CONSULTING_SYNC_TRIAL_SPREADSHEET_ID` があれば写しのシートから読んで写しに書く (ID の確かめは `--trial-write` と同じ)。
+//!
 //! 写しのシートだけに使う道具 (HubSpot の鍵は要らない。写しの ID の確かめは `--trial-write` と同じ):
 //! - `--trial-digests`: 写しのタブの一覧と、`CS_` の表ごとの行数・中身の要約値 (SHA-256) を出す (中身は出さない)。
 //!   止める前と戻したあとに出して比べる。
@@ -48,6 +52,27 @@ async fn main() {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
+    // 夜だけ別の機械 (Render の cron job) で動かす入口。済むか 3:15 を過ぎたら終わる
+    if args.iter().any(|a| a == "--cron-night") {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            )
+            .init();
+        // 写しの ID があれば写しへの試し書き (本番の 4 つのシートと同じ・比べられないときは動かさない)
+        let trial = match std::env::var("CONSULTING_SYNC_TRIAL_SPREADSHEET_ID") {
+            Ok(v) if !v.trim().is_empty() => match trial_sheet(|k| std::env::var(k).ok()) {
+                Ok(id) => Some(id),
+                Err(e) => {
+                    tracing::error!("consulting sync (cron): 写しへの試し書きを断りました: {e}");
+                    std::process::exit(2);
+                }
+            },
+            _ => None,
+        };
+        std::process::exit(rust_dashboard::consulting_sync::nightly::run_cron(trial).await);
+    }
     // 写しのシートだけに使う道具 (HubSpot の鍵は要らない)
     if args.iter().any(|a| a == "--trial-recover") {
         trial_recover().await;

@@ -141,7 +141,7 @@ async fn data(Query(q): Query<DataQuery>) -> Result<Response, CqError> {
         let sheets = super::fixture::sheets_from_dir(&dir)
             .map_err(|e| CqError::from_anyhow("sales-kpi", e))?;
         let today = super::fixture::today_from_env().unwrap_or_else(today_jst);
-        return Ok(Json(build_payload(&sheets, today)).into_response());
+        return Ok(Json(with_sheet_links(build_payload(&sheets, today))).into_response());
     }
 
     // `SALES_KPI_HUBSPOT_DIRECT=1` のときだけ、HubSpot 由来の 6 ブロックを常駐キャッシュから組む
@@ -158,7 +158,15 @@ async fn data(Query(q): Query<DataQuery>) -> Result<Response, CqError> {
         .await
         .map_err(|e| CqError::from_anyhow("sales-kpi", e))?;
 
-    Ok(Json(build_payload(&sheets, today_jst())).into_response())
+    Ok(Json(with_sheet_links(build_payload(&sheets, today_jst()))).into_response())
+}
+
+/// 画面に返す直前に、「直す場所」のシートの URL を環境変数から足す。
+/// 1 つも無いときはキーごと出さない (旧 JSON と同じ形。画面は「設定がありません」と出す)。
+pub(super) fn with_sheet_links(mut p: SalesKpiData) -> SalesKpiData {
+    let links = super::payload::SheetLinks::from_env();
+    p.sheet_links = links.any().then_some(links);
+    p
 }
 
 /// 営業KPI のシートの覚えた内容を捨てる (`?refresh=1` と、日次同期が書き終えたとき)。
@@ -615,6 +623,8 @@ pub fn build_payload(sheets: &Sheets, today: NaiveDate) -> SalesKpiData {
         snapshots: snapshots_of(&sheets.weekly),
         meta,
         from_cache: sheets.all_cached,
+        // 環境変数から作るので、純粋な build_payload では足さない (`with_sheet_links`)
+        sheet_links: None,
     }
 }
 

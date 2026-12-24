@@ -21,6 +21,8 @@ pub const HEARTBEAT: &str = "heartbeat";
 pub const REC_QUEUE: &str = "rec_queue";
 /// 読むだけの試し (HubSpot にも GAS のシートにも書かない) の結果を出すタブ
 pub const DRYRUN: &str = "hrhr_dryrun";
+/// 拾えなかった録画の拾い直し (救済) の対象と回数。HR_HR だけが読み書きする (読むだけのときも使う)
+pub const RESCUE: &str = "hrhr_rescue";
 
 const NOTE_RESERVATION_KEY: &str = "hrhr_deal_note_reservation";
 
@@ -83,6 +85,23 @@ pub const DRYRUN_HEADERS: &[&str] = &[
     "model",
     "note",
     "note_html",
+];
+
+pub const RESCUE_HEADERS: &[&str] = &[
+    "uuid",
+    "start_jst",
+    "topic",
+    "first_status",
+    "registered_at",
+    "tries",
+    "last_try_at",
+    "last_status",
+    "last_reason",
+    "until",
+    "finished_at",
+    "result",
+    "ai_tries",
+    "last_ai_at",
 ];
 
 pub fn defs() -> Vec<(&'static str, Vec<&'static str>)> {
@@ -189,14 +208,21 @@ fn cell(v: &Value) -> String {
 pub struct Sheet {
     sa: GoogleSa,
     id: String,
+    api: String,
     write: Mutex<()>,
 }
 
 impl Sheet {
     pub fn new(sa: GoogleSa, id: String) -> Self {
+        Self::with_api(sa, id, SHEETS_API)
+    }
+
+    /// 接続先を指定して作る (テストで偽のシートにつなぐ)
+    pub fn with_api(sa: GoogleSa, id: String, api: &str) -> Self {
         Self {
             sa,
             id,
+            api: api.to_string(),
             write: Mutex::new(()),
         }
     }
@@ -206,7 +232,7 @@ impl Sheet {
     }
 
     fn url(&self, rest: &str) -> String {
-        format!("{SHEETS_API}/{}{rest}", self.id)
+        format!("{}/{}{rest}", self.api, self.id)
     }
 
     /// 429・5xx・通信の失敗は間を空けて3回まで
@@ -280,6 +306,14 @@ impl Sheet {
                     .collect()
             })
             .unwrap_or_default())
+    }
+
+    /// 1 つのセル (空なら空文字)
+    pub async fn read_cell(&self, tab: &str, cell_ref: &str) -> Result<String, GoogleError> {
+        let range = a1(tab, cell_ref);
+        let url = self.url(&format!("/values/{}", urlencoding::encode(&range)));
+        let v = self.retry(|| self.sa.get(&url, &[])).await?;
+        Ok(v.pointer("/values/0/0").map(cell).unwrap_or_default())
     }
 
     /// 1 行目 (見出し)

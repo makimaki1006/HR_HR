@@ -84,6 +84,7 @@
 | 29 | `PORTAL_GOOGLE_SA_KEY_B64` | `""` | 顧客のシートを読み書きするサービスアカウントの鍵 (base64 の JSON)。PR1 では社内の管理画面の「試しに読む」に使う。対象のシートにこのアドレスを編集者として共有する | 「試しに読む」・シートの登録ができない (管理画面に案内を出す) | `src/portal/sheets.rs` |
 | 30 | `PORTAL_MAIL_SENDER` | `""` | 顧客向け応募者画面の確認コードのメールの送信元にする社員のメールアドレス (公開リポなので値は書かない)。その人の Gmail から送る。許可は社内の管理画面 `/app/portal-admin?view=mail` で送信元本人が押して取る (gmail.send だけ。監査 Turso の `portal_mail_grants`、ADR-036)。CRM のメール送信の許可 (`crm_gmail_grants`) は使わない。31・`CRM_EMAIL_TOKEN_KEY`・Google の設定・`AUDIT_TURSO_*` も必要 (`CRM_EMAIL_ENABLED` は要らない)。ログにはアドレス・トークンを出さない | 確認コードを送れないので、顧客の `/api/portal/*` は 503。設定はあるが許可が無い・取り消された・切れた・送信元が HR_HR で無効化されたときは、確認コードを送る操作 (新しい端末のログイン・送り直し) だけを 503 `mail_failed` で断り、ログイン中の画面・覚えた端末のログインは使える。確認コードはアカウントごとに 1 時間 5 回・全体で 1 時間 200 通まで | `src/portal/mail.rs` (`GmailMailer`) |
 | 31 | `PORTAL_MAIL_REDIRECT_URL` | `""` | 送信元の Gmail の許可の戻り先。パスは `/api/admin/portal/mail/callback` 固定、HTTPS 必須 (localhost は HTTP 可)。例 `https://hr-hw.onrender.com/api/admin/portal/mail/callback`。使う Google の OAuth クライアント (`CRM_EMAIL_GOOGLE_CLIENT_ID` があればそれ、無ければ `GOOGLE_OIDC_CLIENT_ID`) の承認済みリダイレクト URI に登録する | 30 と同じ (送信の設定がそろわない扱い) | `src/portal/mail_grant.rs` |
+| 31b | `PORTAL_TEST_SPREADSHEET_ID` | `""` | 顧客向け応募者画面の社内向けテスト版 (`/app/portal-test`、`/api/portal-test/*`) が読み書きする試し用のスプレッドシートの ID。2026-12-24 まではコードに書いていた (公開リポなので値は書かない)。鍵は `GOOGLE_SA_KEY_B64`。手元の橋渡しサーバー `scripts/portal_dev/sheet_bridge.py` も同じ名前で読む | `/api/portal-test/*` だけが 503「試し用のシートの設定がありません」。ほかの画面は動く | `src/handlers/portal_test/mod.rs` |
 
 ユーザー側の準備 (Google Cloud): OAuth 同意画面を「内部」で作成 → OAuth クライアント ID (ウェブアプリ) を作成 → 承認済みリダイレクト URI に上の URL を登録 → 4 つを Render の環境変数に設定 (`render.yaml` は `sync: false` で名前だけ)。
 
@@ -387,6 +388,10 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | `DEAL_NOTE_DISCOVER_SECS` | `600` | 録画を見つける間隔 (秒、60〜3600)。処理する録画が残っていれば待たずに続け、無ければ 1 分待つ |
 | `DEAL_NOTE_NOTIFY_SECS` | `1800` | 知らせをまとめる間隔 (秒、300〜86400) |
 
+拾えなかった録画の拾い直し (救済、2026-12-23。`src/deal_note/worker/rescue.rs`、ADR-045) に変数は無く、`DEAL_NOTE_ENABLED=1` なら動く。文字起こし無し・AI の読み取りに 3 回失敗・取引を決められない保留を、録画が終わってから 24 時間、1 時間おきに拾い直す。AI の読み取りに失敗したものは 1 録画 3 回まで (前の失敗から 1・4・12 時間空ける)。MiniMax の枠の上限 (429) は 1 回目も拾い直しも回数に数えず、AI の呼び出しを 30 分ずつ休んで枠が戻るのを待つ。対象・回数・拾えなかった理由は状態シートのタブ `hrhr_rescue` (起動時に自動で作る。HR_HR だけが使う)。読むだけのときも動き、結果は `hrhr_dryrun` に出す。
+
+`DEAL_NOTE_MODE=live` にする前に GAS の `uninstallTriggers` を実行し、動いている実行が終わったこと (最長 30 分) を確かめる。GAS は HR_HR の送信の予約を見ないので、両方が動くと同じ録画のメモが 2 つになりうる。
+
 ### 営業KPI のシートの日次同期 (既定 OFF、GitHub Actions `sales_kpi_daily.yml` の移植、2026-12-23)
 
 画面 (`/sales-kpi`・`/app/sales-kpi`) が読む `KPI営業_*` のシートを HR_HR の中で作る (`src/sales_kpi_sync/`)。数え方・列・並びは非公開リポジトリの `scripts/sales_kpi/sync_daily.py` と同じ。定時は月〜土 6:30 (全部)・月〜金 18:00 (当日の架電と週次)、日本時間。再起動で逃した枠は起動後に取り戻す。切り替え手順は [`docs/sales_kpi_sync_switchover.md`](sales_kpi_sync_switchover.md)。`HUBSPOT_ACCESS_TOKEN`・`ZOOM_ACCOUNT_ID` / `_CLIENT_ID` / `_CLIENT_SECRET` は他と共通。
@@ -399,6 +404,8 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | `SALES_KPI_ROSTER_SPREADSHEET_ID` | 未設定 (必須) | 名簿のスプレッドシート (Python の `ROSTER_SPREADSHEET_ID` と同じ値) |
 | `SALES_KPI_ROSTER_SHEET` | 未設定 (必須) | 名簿のシート名 (Python の `ROSTER_SHEET` と同じ値) |
 | `SALES_KPI_SYNC_SA_KEY_B64` | `GOOGLE_SA_KEY_B64` | 書き先と名簿を読み書きできるサービスアカウントの鍵 (base64 の JSON)。共通の鍵が書き先の編集者・名簿の閲覧者でなければ、Actions と同じ鍵をここに入れる |
+
+営業KPI の画面の「名簿を開く」「集計除外を開く」「KPI営業_リスト区分」のリンクも、上の `SALES_KPI_ROSTER_SPREADSHEET_ID` (名簿) と `SALES_KPI_SYNC_SPREADSHEET_ID` → `SPREADSHEET_ID` (集計除外・リスト区分) から作る (`src/handlers/sales_kpi/payload.rs` の `SheetLinks`、2026-12-24 まではコードに URL を書いていた)。無いときはリンクにせず「シートの場所の設定がありません」と出す。日次同期を動かさない場合も、リンクを出すなら `SALES_KPI_ROSTER_SPREADSHEET_ID` を入れる。
 
 ### コンサルKPI の専用のスプレッドシート (既定は共通のシート、2026-12-24)
 

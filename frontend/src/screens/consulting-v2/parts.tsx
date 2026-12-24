@@ -186,6 +186,11 @@ export function autoRefreshText(meta: FreshMeta, age: number | null): string {
  * 文言は Ver1 の setFresh（ledgerStopText）と同じ。
  */
 export function ledgerStopText(meta: FreshMeta): string {
+  const night = meta.night_issue ?? '';
+  return `${ledgerOnlyText(meta)}${night}`;
+}
+
+function ledgerOnlyText(meta: FreshMeta): string {
   const l = meta.ledger;
   if (l == null) return '';
   const unknown = l.unknown != null && l.unknown !== '' ? `応募・面接・採用の日ごとの記録が進んでいるかを確かめられません（${l.unknown}）。` : '';

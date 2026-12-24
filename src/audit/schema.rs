@@ -126,6 +126,16 @@ const TABLE_DDL: &[&str] = &[
         updated_by TEXT NOT NULL, updated_at TEXT NOT NULL,
         PRIMARY KEY(source_listing_id, medium)
     )"#,
+    // ADR-042: 転載案を媒体に入れた記録。足すだけで、書き換えも消しもしない（取り消しも 1 行足す）。
+    // 応募者や顧客の担当者の情報は入れない。
+    r#"CREATE TABLE IF NOT EXISTS job_copy_transfer_posts (
+        id TEXT PRIMARY KEY, source_listing_id TEXT NOT NULL, medium TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('started','posted','voided')),
+        visibility TEXT NOT NULL CHECK(visibility IN ('','private','public')),
+        media_ref TEXT NOT NULL, voids TEXT NOT NULL,
+        by_email TEXT NOT NULL, at TEXT NOT NULL
+    )"#,
+    "CREATE INDEX IF NOT EXISTS job_copy_transfer_posts_listing ON job_copy_transfer_posts(source_listing_id)",
     r#"CREATE TABLE IF NOT EXISTS crm_saved_views (
         id TEXT PRIMARY KEY, creator_email TEXT NOT NULL, name TEXT NOT NULL,
         scope TEXT NOT NULL CHECK(scope IN ('private','shared')), query TEXT NOT NULL,
