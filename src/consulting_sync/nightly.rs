@@ -1385,6 +1385,10 @@ const CODE_FILES: &[(&str, &[u8])] = &[
         "call_summary_schema.txt",
         include_bytes!("call_summary_schema.txt"),
     ),
+    (
+        "call_summary_verify.txt",
+        include_bytes!("call_summary_verify.txt"),
+    ),
     ("calls.rs", include_bytes!("calls.rs")),
     ("deals.rs", include_bytes!("deals.rs")),
     ("extras.rs", include_bytes!("extras.rs")),

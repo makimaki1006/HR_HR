@@ -43,6 +43,10 @@
 //! 20 回まで (失敗した試行も数える)。渡した文・文字起こし・受け取った JSON・読んだ結果を、フォルダに 1 件ずつ出す
 //! (実データなので、リポジトリの外に置き、確かめたら消す)。シート・HubSpot には書かない。
 //!
+//! `--ai-trial 入力.jsonl --trial-out フォルダ [--caps 段=回数,...]`: C6 の AI の段を、入力の件だけで MiniMax に渡して試す。
+//! 1 行 1 件 (`stage` が minutes・calls・mail・classify・identify・choose)。段ごとに呼び出しの回数の上限を持ち
+//! (既定は各 4 回)、始める前と段ごとに枠の残りを確かめ、下限を切っていれば始めない。答えは `out.jsonl` に出す
+//! (実データなので、リポジトリの外に置き、確かめたら消す)。シート・HubSpot には書かない。
 //! いまは C1 (CS_取引・CS_顧客・CS_担当履歴・CS_プロパティ履歴)。シートには書かない。
 //! `--dump` は作った表を JSON に出す (実データが入るので、リポジトリの外に置く)。環境変数は `HUBSPOT_ACCESS_TOKEN`。
 
@@ -125,6 +129,14 @@ async fn main() {
             std::process::exit(2)
         };
         link_ai_check(&root, &out);
+        return;
+    }
+    if let Some(file) = value("--ai-trial") {
+        let Some(out) = value("--trial-out") else {
+            eprintln!("--trial-out (出力のフォルダ) が要ります");
+            std::process::exit(2)
+        };
+        ai_trial(&file, &out, value("--caps").as_deref().unwrap_or("")).await;
         return;
     }
     if let Some(file) = value("--mail-llm-replay") {
@@ -2205,4 +2217,189 @@ fn mail_llm_replay(file: &str) {
             }
         }
     }
+}
+
+/// `--ai-trial`: 入力の件だけを、段ごとに上限つきで MiniMax に渡す (書き込みはしない)
+async fn ai_trial(file: &str, out: &str, caps: &str) {
+    use rust_dashboard::consulting_sync::ai::{AskFail, MiniMax};
+    use rust_dashboard::consulting_sync::call_summary as cs;
+    use rust_dashboard::consulting_sync::mail::llm;
+    use rust_dashboard::consulting_sync::mtg::link::{s, LDeal};
+    use rust_dashboard::consulting_sync::mtg::{ledger, link_ai as A, minutes};
+    use serde_json::{json, Value};
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter("rust_dashboard::consulting_sync=info")
+        .try_init();
+    let items: Vec<Value> = std::fs::read_to_string(file)
+        .unwrap_or_else(|e| {
+            eprintln!("{file} が読めません: {e}");
+            std::process::exit(2)
+        })
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let cap_of = |stage: &str| -> u64 {
+        caps.split(',')
+            .filter_map(|kv| kv.split_once('='))
+            .find(|(k, _)| k.trim() == stage)
+            .and_then(|(_, v)| v.trim().parse().ok())
+            .unwrap_or(4)
+    };
+    let Some(zoom) = rust_dashboard::crm::talk_review::zoom::ZoomClient::from_env() else {
+        eprintln!("Zoom の鍵が未設定");
+        std::process::exit(2)
+    };
+    let z = ledger::Z {
+        zoom: &zoom,
+        requests: std::sync::atomic::AtomicU32::new(0),
+    };
+    let texts = A::Texts::new(&z);
+    std::fs::create_dir_all(out).unwrap_or_else(|e| {
+        eprintln!("{out} を作れません: {e}");
+        std::process::exit(1)
+    });
+    let p = std::path::Path::new(out).join("out.jsonl");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&p)
+        .unwrap_or_else(|e| {
+            eprintln!("{} を開けません: {e}", p.display());
+            std::process::exit(1)
+        });
+    // 段の名前を指定すれば、その段だけ回す (時間を分けて回すため)
+    let only: Vec<String> = std::env::var("AI_TRIAL_STAGES")
+        .unwrap_or_default()
+        .split(',')
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty())
+        .collect();
+    let mut used: Vec<(String, u64)> = Vec::new();
+    let fail = |e: AskFail| json!({"ask_fail": format!("{e:?}")});
+    for stage in ["minutes", "calls", "mail", "classify", "identify", "choose"] {
+        let todo: Vec<&Value> = items
+            .iter()
+            .filter(|v| v.get("stage").and_then(Value::as_str) == Some(stage))
+            .collect();
+        if todo.is_empty() || (!only.is_empty() && !only.iter().any(|o| o == stage)) {
+            continue;
+        }
+        let Some(mm) = MiniMax::from_env(cap_of(stage)) else {
+            eprintln!("MINIMAX_API_KEY が未設定");
+            std::process::exit(2)
+        };
+        if let Some(why) = mm.reason_to_stop().await {
+            println!("[ai trial] {stage} を始めません: {why}");
+            break;
+        }
+        let before = mm.weekly_remaining_percent().await;
+        for it in todo {
+            if mm.exhausted() {
+                break;
+            }
+            let id = it
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let got: Value = match stage {
+                "minutes" => {
+                    let row = it.get("row").cloned().unwrap_or(Value::Null);
+                    let cfg = minutes::MinutesConfig {
+                        limit: 1,
+                        workers: 1,
+                        stop_at: None,
+                        hard_stop: None,
+                        capture: false,
+                    };
+                    let mo = minutes::run(&z, &mm, vec![row], &cfg).await;
+                    json!({
+                        "results": mo.results,
+                        "failures": mo.failures,
+                        "skipped": mo.skipped,
+                        "stopped": mo.stopped,
+                    })
+                }
+                "calls" => {
+                    let c = it.get("call").cloned().unwrap_or(Value::Null);
+                    let call = cs::Call {
+                        call_id: s(&c, "call_id"),
+                        ts: s(&c, "ts"),
+                        duration: c.get("duration_sec").cloned().unwrap_or(json!(0)),
+                        recording_id: s(&c, "recording_id"),
+                        direction: s(&c, "direction"),
+                        deal_ids: vec![],
+                    };
+                    let (rec, _) = cs::summarize_one(&call, None, &zoom, &mm).await;
+                    Value::Object(rec)
+                }
+                "mail" => {
+                    let m = it.get("mail").cloned().unwrap_or(Value::Null);
+                    let (mid, sub, text, ts, dir) = (
+                        s(&m, "id"),
+                        s(&m, "subject"),
+                        s(&m, "text"),
+                        s(&m, "ts"),
+                        s(&m, "direction"),
+                    );
+                    let mail = llm::Mail {
+                        id: &mid,
+                        subject: &sub,
+                        text: &text,
+                        ts: &ts,
+                        direction: &dir,
+                    };
+                    llm::read_mail(&mm, &mail)
+                        .await
+                        .map(Value::Object)
+                        .unwrap_or(Value::Null)
+                }
+                "classify" | "identify" => {
+                    let row = it.get("row").cloned().unwrap_or(Value::Null);
+                    let r = if stage == "classify" {
+                        A::classify_one(&mm, &texts, &row).await
+                    } else {
+                        A::identify_one(&mm, &texts, &row).await
+                    };
+                    r.map(Value::Object).unwrap_or_else(fail)
+                }
+                _ => {
+                    let row = it.get("row").cloned().unwrap_or(Value::Null);
+                    let deals: Vec<LDeal> = it
+                        .get("deals")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .map(|d| {
+                            LDeal::new(
+                                s(d, "id"),
+                                s(d, "name"),
+                                s(d, "start"),
+                                s(d, "end"),
+                                s(d, "owner"),
+                            )
+                        })
+                        .collect();
+                    A::choose_one(&mm, &texts, &row, &s(it, "host"), &deals)
+                        .await
+                        .map(Value::Object)
+                        .unwrap_or_else(fail)
+                }
+            };
+            use std::io::Write;
+            let line = json!({"stage": stage, "id": id, "model": mm.model, "got": got}).to_string();
+            if let Err(e) = writeln!(file, "{line}") {
+                eprintln!("{} に書けません: {e}", p.display());
+                std::process::exit(1)
+            }
+        }
+        let after = mm.weekly_remaining_percent().await;
+        let n = mm.calls.load(std::sync::atomic::Ordering::Relaxed);
+        let stats = mm.stats.lock().map(|v| v.clone()).unwrap_or_default();
+        println!("[ai trial] {stage}: 呼び出し {n} 回 {stats:?} / 週の残り {before:?} → {after:?}");
+        used.push((stage.to_string(), n));
+    }
+    let total: u64 = used.iter().map(|(_, n)| n).sum();
+    println!("[ai trial] 合計の呼び出し {total} 回 → {}", p.display());
 }

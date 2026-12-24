@@ -11,6 +11,11 @@
 //! - 結果は台帳に 1 電話 1 行で足す。シートには、要約できた電話と、要約を作れなかった電話 (文字起こしをこの夜に
 //!   読めたもの) だけを取引ごとに 1 行で出し、前の表に無い (電話, 取引) の組だけを足す。
 //!
+//! - 2 段目 (Python の `verify`): 書いた要約を、もう一度文字起こしと照らして直させる。`CONSULTING_CALL_VERIFY` が
+//!   `1` なら動かし、`0` なら動かさない。未設定なら AI の段を動かす夜 (`CONSULTING_NIGHTLY_AI=1`) だけ動かす
+//!   (Python の夜の更新は、AI の段と一緒にこの段も動かしていた)。直した答えが検査を通らなければ 1 段目を残す。
+//!   台帳の `verify` に結果の短い印を残す。2 段目の呼び出しは `tokens_in`・`elapsed_sec` に数えない (Python と同じ)。
+//!
 //! Python との違い: 失敗した回の要約の持ち越し (`llm_carry`) は無い (書かない回の要約は次の夜に作り直す)。
 //! 台帳の `tokens_in`・`tokens_out` は、通った試行の分だけ (Python はやり直しの分も足す)。
 
@@ -29,6 +34,105 @@ use crate::crm::talk_review::zoom::{ZoomClient, ZoomError};
 
 pub const PROMPT: &str = include_str!("call_summary_prompt.txt");
 pub const INSTRUCTION: &str = include_str!("call_summary_schema.txt");
+/// 2 段目の指示の文 (Python の `VERIFY_PROMPT`)
+pub const VERIFY_PROMPT: &str = include_str!("call_summary_verify.txt");
+
+/// 2 段目を動かすか (上の説明)
+pub fn verify_enabled() -> bool {
+    verify_on(
+        std::env::var("CONSULTING_CALL_VERIFY").ok().as_deref(),
+        super::ai::enabled(),
+    )
+}
+
+fn verify_on(setting: Option<&str>, ai: bool) -> bool {
+    match setting.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => ai,
+    }
+}
+
+/// `{名前}` を 1 回の走査で置き換える (Python の `str.format`。置き換えた値の中の `{…}` は触らない)
+fn fill(template: &str, vals: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        match vals
+            .iter()
+            .find(|(k, _)| tail.starts_with(&format!("{{{k}}}")))
+        {
+            Some((k, v)) => {
+                out.push_str(v);
+                rest = &tail[k.len() + 2..];
+            }
+            None => {
+                out.push('{');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 1 段目の指示の文の頭から、`見出し: ` の行の残りを取る (Python の `re.search(r"見出し: (.*)")`)
+fn head_value(head: &str, label: &str) -> String {
+    let key = format!("{label}: ");
+    head.find(&key)
+        .map(|i| {
+            let v = &head[i + key.len()..];
+            v.split('\n').next().unwrap_or("").to_string()
+        })
+        .unwrap_or_default()
+}
+
+/// 2 段目の指示の文 (Python の `verify` の prompt)
+pub fn verify_prompt(call: &Call, clean: &Map<String, Value>, numbered: &str) -> String {
+    let head = build_prompt(call, "");
+    let direction = head_value(&head, "向き");
+    let start = head_value(&head, "日時(JST)");
+    let draft = py_dumps(&Value::Object(clean.clone()));
+    fill(
+        VERIFY_PROMPT,
+        &[
+            ("direction", &direction),
+            ("start_jst", &start),
+            ("draft", &draft),
+            ("transcript", numbered),
+        ],
+    )
+}
+
+/// 2 段目 (Python の `verify`): (直した要約 or None, 結果の短い印)
+async fn verify(
+    mm: &MiniMax,
+    call: &Call,
+    clean: &Map<String, Value>,
+    numbered: &str,
+) -> (Option<Map<String, Value>>, String) {
+    let prompt = verify_prompt(call, clean, numbered);
+    let Some(mut obj) = mm
+        .call_checked_full(&prompt, INSTRUCTION, &KEYS, TIMEOUT, None, TEMPERATURE)
+        .await
+    else {
+        return (None, "2段目応答なし".into());
+    };
+    obj.remove("_usage");
+    match validate(&obj, Some(&numbered.to_lowercase())) {
+        Err(why) => (None, format!("2段目の出力を捨てた: {why}")),
+        Ok(checked) => {
+            let note = if &checked == clean {
+                "変更なし"
+            } else {
+                "直した"
+            };
+            (Some(checked), note.into())
+        }
+    }
+}
 pub const KEYS: [&str; 3] = ["summary", "next_action", "concern"];
 pub const TABLE: &str = "CS_通話要約";
 pub const LEDGER: &str = "consulting_call/call_summaries.jsonl";
@@ -682,7 +786,15 @@ pub async fn summarize_one(
                 Some(tl),
             )
         }
-        Ok(clean) => {
+        Ok(mut clean) => {
+            let mut rec = rec;
+            if verify_enabled() {
+                let (checked, note) = verify(mm, call, &clean, &numbered).await;
+                rec.insert("verify".into(), json!(note));
+                if let Some(c) = checked {
+                    clean = c;
+                }
+            }
             let mut kv = vec![
                 ("status", json!("ok")),
                 (
@@ -916,6 +1028,42 @@ mod tests {
             direction: "outbound".into(),
             deal_ids: vec!["d1".into()],
         }
+    }
+
+    #[test]
+    fn 二段目の指示の文はpythonと同じ() {
+        use sha2::Digest;
+        let clean: Map<String, Value> = serde_json::from_str(
+            r#"{"summary": "要約 {transcript} です\"", "next_action": "", "concern": "気がかり"}"#,
+        )
+        .unwrap();
+        let numbered = "[1] 自社: こんにちは {draft}\n[2] 顧客: はい";
+        let mut a = call("2026-12-01T01:02:03Z", 125.0, "r");
+        let mut b = call("2026-11-30T23:59:00Z", 61.5, "r");
+        b.direction = "INBOUND".into();
+        // 期待値は Python (`summarize_calls.verify` の prompt) で作った文の SHA-256
+        for (c, want) in [
+            (
+                &mut a,
+                "302dfbf94e28ec8a952758b597b0a7ff9c232a15484f3f3e4230a8698c71d7e2",
+            ),
+            (
+                &mut b,
+                "5000c4159d33a7d47ae6977b1f4be10458db40160991dd8c55adf61badf5fd52",
+            ),
+        ] {
+            let p = verify_prompt(c, &clean, numbered);
+            assert_eq!(format!("{:x}", sha2::Sha256::digest(p.as_bytes())), want);
+        }
+    }
+
+    #[test]
+    fn 二段目は設定かaiの夜で動く() {
+        assert!(verify_on(Some("1"), false));
+        assert!(!verify_on(Some("0"), true));
+        assert!(verify_on(None, true));
+        assert!(!verify_on(None, false));
+        assert!(verify_on(Some(" "), true));
     }
 
     #[test]
