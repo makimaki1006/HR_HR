@@ -581,6 +581,75 @@ impl ZoomClient {
         Ok(out)
     }
 
+    /// `GET /phone/recordings` (アカウントの録音の一覧。`from`/`to` は UTC の日付)。全ページを読み、
+    /// 録音 1 件の JSON をそのまま返す (コンサルKPI の夜の更新の通話の突き合わせが使う)。上限 400 ページで止める
+    pub async fn phone_recordings(&self, from: &str, to: &str) -> Result<Vec<Value>, ZoomError> {
+        let mut out = Vec::new();
+        let mut token: Option<String> = None;
+        for _ in 0..400 {
+            let mut q = vec![("from", from), ("to", to), ("page_size", "300")];
+            if let Some(t) = token.as_deref() {
+                q.push(("next_page_token", t));
+            }
+            let url =
+                reqwest::Url::parse_with_params("https://api.zoom.us/v2/phone/recordings", &q)
+                    .map_err(|_| ZoomError::Transient("url".into()))?;
+            let mut page = self.get_json(url.as_str()).await?;
+            if let Some(a) = page.get_mut("recordings").and_then(Value::as_array_mut) {
+                out.append(a);
+            }
+            match page
+                .get("next_page_token")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                Some(t) => token = Some(t.to_string()),
+                None => return Ok(out),
+            }
+        }
+        Err(ZoomError::Transient("recordings: too many pages".into()))
+    }
+
+    /// `GET https://api.zoom.us/v2{path}` (読み取り)。状態と本文の JSON をそのまま返す
+    /// (コンサルKPI の夜の更新の MTG の突き合わせが、400・403・404 も結果として控えるため)。
+    /// `path` は `/` で始まり、空白・`..`・`//`・`#` を含まないもの (呼び出し側で値を百分率符号化する)。
+    /// 429・5xx・通信の失敗は `Transient`。本文が JSON でなければ空の JSON
+    pub async fn get_v2(&self, path: &str) -> Result<(u16, Value), ZoomError> {
+        let safe = path.starts_with('/')
+            && !path.contains("..")
+            && !path.contains("//")
+            && !path.contains('#')
+            && path.bytes().all(|b| b.is_ascii_graphic());
+        if !safe {
+            return Err(ZoomError::Transient("invalid path".into()));
+        }
+        let tok = self.bearer().await?;
+        let r = self
+            .http
+            .get(format!("https://api.zoom.us/v2{path}"))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .map_err(|e| ZoomError::Transient(format!("get: {}", e.without_url())))?;
+        let st = r.status().as_u16();
+        if st == 401 {
+            *self.token.lock().await = None;
+            return Err(ZoomError::Transient("http 401".into()));
+        }
+        if st == 429 || st >= 500 {
+            return Err(ZoomError::Transient(format!("http {st}")));
+        }
+        let body = r
+            .bytes()
+            .await
+            .map_err(|_| ZoomError::Transient("body".into()))?;
+        crate::mem_watch::received(crate::mem_watch::Peer::Zoom, body.len());
+        Ok((
+            st,
+            serde_json::from_slice(&body).unwrap_or_else(|_| serde_json::json!({})),
+        ))
+    }
+
     /// 1 日分 (UTC の `from`/`to`) の軽い通話ログ。上限 `MAX_LIVE_PAGES` ページ
     pub async fn call_log_pages(&self, from: &str, to: &str) -> Result<Vec<CallLog>, ZoomError> {
         let mut pages = Vec::new();

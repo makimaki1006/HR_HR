@@ -5,6 +5,7 @@ pub mod auth;
 pub mod call_practice;
 pub mod config;
 pub mod consulting_snapshot;
+pub mod consulting_sync;
 pub mod crm;
 pub mod db;
 pub mod deal_note;
