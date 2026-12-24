@@ -103,6 +103,8 @@ pub struct Config {
     pub call_limit: usize,
     /// 通話の要約の並列 (`CONSULTING_CALL_WORKERS`、既定 8)
     pub call_workers: usize,
+    /// 種別の判定・会社名の読み取り・取引の選択のそれぞれの 1 晩の件数 (`CONSULTING_CLASSIFY_LIMIT`、既定 1000)
+    pub classify_limit: usize,
 }
 
 fn list(v: Option<String>) -> Vec<String> {
@@ -161,6 +163,9 @@ impl Config {
                 .and_then(|v| v.parse().ok())
                 .filter(|&n: &usize| n > 0)
                 .unwrap_or(8),
+            classify_limit: get("CONSULTING_CLASSIFY_LIMIT")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1000),
         }))
     }
 }
@@ -709,6 +714,15 @@ pub async fn build(
                 minutes: mm.as_ref().map(|mm| mtg::MinutesRun {
                     mm,
                     cfg: minutes_cfg,
+                }),
+                // 種別の判定などは Python と同じく並列 8
+                link_ai: mm.as_ref().map(|mm| mtg::LinkAiRun {
+                    mm,
+                    cfg: mtg::link_ai::LinkAiConfig {
+                        limit: cfg.classify_limit,
+                        workers: 8,
+                        stop_at: deadline.map(|d| d - AI_RESERVE),
+                    },
                 }),
             },
         )
@@ -1388,8 +1402,33 @@ const CODE_FILES: &[(&str, &[u8])] = &[
     ("mail/topic.rs", include_bytes!("mail/topic.rs")),
     ("mail/zcache.rs", include_bytes!("mail/zcache.rs")),
     ("mod.rs", include_bytes!("mod.rs")),
+    (
+        "mtg/choose_policy.txt",
+        include_bytes!("mtg/choose_policy.txt"),
+    ),
+    (
+        "mtg/choose_schema.txt",
+        include_bytes!("mtg/choose_schema.txt"),
+    ),
+    (
+        "mtg/classify_policy.txt",
+        include_bytes!("mtg/classify_policy.txt"),
+    ),
+    (
+        "mtg/classify_schema.txt",
+        include_bytes!("mtg/classify_schema.txt"),
+    ),
+    (
+        "mtg/identify_policy_extra.txt",
+        include_bytes!("mtg/identify_policy_extra.txt"),
+    ),
+    (
+        "mtg/identify_schema.txt",
+        include_bytes!("mtg/identify_schema.txt"),
+    ),
     ("mtg/ledger.rs", include_bytes!("mtg/ledger.rs")),
     ("mtg/link.rs", include_bytes!("mtg/link.rs")),
+    ("mtg/link_ai.rs", include_bytes!("mtg/link_ai.rs")),
     ("mtg/minutes.rs", include_bytes!("mtg/minutes.rs")),
     (
         "mtg/minutes_prompt.txt",

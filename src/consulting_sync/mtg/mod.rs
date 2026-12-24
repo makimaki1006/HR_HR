@@ -9,6 +9,7 @@
 
 pub mod ledger;
 pub mod link;
+pub mod link_ai;
 pub mod minutes;
 pub mod sheet;
 pub mod strict;
@@ -260,6 +261,14 @@ pub struct C4Input<'a> {
     pub choices_stamp: String,
     /// MTG の内容の読み取り (C6)。None なら読まず、前の夜の抽出のまま
     pub minutes: Option<MinutesRun<'a>>,
+    /// 結び付けの前の種別の判定・会社名の読み取り・取引の選択 (C6)。None なら前の夜の結果のまま
+    pub link_ai: Option<LinkAiRun<'a>>,
+}
+
+/// 結び付けの前に MiniMax で読む段の設定 (Python の `classify-mtg`)
+pub struct LinkAiRun<'a> {
+    pub mm: &'a crate::consulting_sync::ai::MiniMax,
+    pub cfg: link_ai::LinkAiConfig,
 }
 
 /// MTG の内容を読む段の設定 (Python の `llm-mtg`)
@@ -516,12 +525,132 @@ pub async fn build_c4(
             None
         }
     };
-    let signals = json_obj(&arts, A_SIGNALS)?;
-    let choices = json_obj(&arts, A_CHOICES)?;
+    let mut signals = json_obj(&arts, A_SIGNALS)?;
+    let mut choices = json_obj(&arts, A_CHOICES)?;
+    let mut reviews = json_obj(&arts, A_REVIEWS)?;
+    let failures: Value = match arts.get(A_FAILURES) {
+        Some(t) => serde_json::from_str(&t)
+            .map_err(|_| C4Error::Stopped(format!("{A_FAILURES} が読めません")))?,
+        None => json!({}),
+    };
+    let mut link_ai_files: Option<Vec<(&str, String)>> = None;
+    let mut signals_stamp = input.signals_stamp.clone();
+    let mut choices_stamp = input.choices_stamp.clone();
+    // 種別の判定・会社名の読み取り・取引の選択 (C6。Python の `classify-mtg`)。結び付けの前に回す
+    if let Some(run) = &input.link_ai {
+        super::mark("c4.link_ai");
+        let baseline: HashSet<String> = base_rows
+            .iter()
+            .map(|r| s(&Value::Object(r.clone()), "録画UUID"))
+            .collect();
+        let baseline_linked: HashSet<String> = base_rows
+            .iter()
+            .filter(|r| minutes::truthy(r.get("deal_id").unwrap_or(&Value::Null)))
+            .map(|r| s(&Value::Object(r.clone()), "録画UUID"))
+            .collect();
+        let choose_ids: HashSet<&str> = deals
+            .iter()
+            .filter(|d| !d.owner.is_empty())
+            .map(|d| d.owner.as_str())
+            .collect();
+        let choose_hosts: HashMap<String, String> = owners
+            .iter()
+            .filter(|(id, o)| choose_ids.contains(id.as_str()) && !s(o, "email").is_empty())
+            .map(|(id, o)| (s(o, "email").to_lowercase(), id.clone()))
+            .collect();
+        let failing: HashMap<String, HashSet<String>> = failures
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            v.as_object()
+                                .map(|o| o.keys().cloned().collect())
+                                .unwrap_or_default(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let scope: Vec<String> = match arts.get(link_ai::A_SCOPE) {
+            Some(t) => serde_json::from_str::<Vec<String>>(&t)
+                .map_err(|_| C4Error::Stopped(format!("{} が読めません", link_ai::A_SCOPE)))?,
+            None => Vec::new(),
+        };
+        let texts = link_ai::Texts::new(&z);
+        let consultant_emails: HashSet<String> = hosts.keys().cloned().collect();
+        let res = link_ai::run(
+            run.mm,
+            &texts,
+            link_ai::LinkAiInput {
+                ledger: &lo.ledger,
+                baseline: &baseline,
+                baseline_linked: &baseline_linked,
+                hosts: &consultant_emails,
+                deals: &deals,
+                choose_hosts: &choose_hosts,
+                reviews: reviews.clone(),
+                ai_reviews: json_obj(&arts, link_ai::A_AI_REVIEWS)?,
+                scope,
+                signals: signals.clone(),
+                choices: choices.clone(),
+                failing,
+            },
+            &run.cfg,
+        )
+        .await;
+        match res {
+            Ok(o) => {
+                for (k, v) in &o.stats {
+                    out.stats.insert(k.clone(), v.clone());
+                }
+                for (what, why) in &o.stopped {
+                    out.warnings
+                        .push(format!("{what}を途中で止めました ({why})"));
+                }
+                // ここで読んだ結果は今の基準の印で入る。設定の印が違えば結び付けで使われないので書く回は止める
+                for (what, set, now) in [
+                    (
+                        "会社名の読み取り",
+                        &mut signals_stamp,
+                        link_ai::signals_stamp(),
+                    ),
+                    ("取引の選択", &mut choices_stamp, link_ai::choose_stamp()),
+                ] {
+                    if !set.is_empty() && *set != now {
+                        out.write_blockers
+                            .push(format!("{what}の印の設定が、移した読み方の印と違います"));
+                    }
+                    *set = now;
+                }
+                reviews = o.reviews;
+                signals = o.signals;
+                choices = o.choices;
+                link_ai_files = Some(vec![
+                    (A_REVIEWS, Value::Object(reviews.clone()).to_string()),
+                    (
+                        link_ai::A_AI_REVIEWS,
+                        Value::Object(o.ai_reviews).to_string(),
+                    ),
+                    (link_ai::A_SCOPE, json!(o.scope).to_string()),
+                    (link_ai::A_PROGRESS, o.classify_progress.to_string()),
+                    (A_SIGNALS, Value::Object(signals.clone()).to_string()),
+                    (A_CHOICES, Value::Object(choices.clone()).to_string()),
+                ]);
+            }
+            Err(e) => {
+                out.warnings.push(format!(
+                    "種別の判定を回しませんでした ({e})。前の夜の結果で結び付けます"
+                ));
+                out.write_blockers.push(format!("種別の判定: {e}"));
+            }
+        }
+    }
     // 印が前の夜の読みのどれとも合わなければ、Python 側で読み方が変わって印が古い。書く回は止める
     for (what, rows, stamp) in [
-        ("会社名の読み取り", &signals, &input.signals_stamp),
-        ("取引の選択", &choices, &input.choices_stamp),
+        ("会社名の読み取り", &signals, &signals_stamp),
+        ("取引の選択", &choices, &choices_stamp),
     ] {
         if !stamp.is_empty()
             && !rows.is_empty()
@@ -538,27 +667,23 @@ pub async fn build_c4(
         hosts,
         mail: mail_ix,
         old_by,
-        reviews: json_obj(&arts, A_REVIEWS)?,
+        reviews,
         signals,
         choices,
-        signals_stamp: input.signals_stamp.clone(),
-        choices_stamp: input.choices_stamp.clone(),
+        signals_stamp: signals_stamp.clone(),
+        choices_stamp: choices_stamp.clone(),
         manual,
-        failures: match arts.get(A_FAILURES) {
-            Some(t) => serde_json::from_str(&t)
-                .map_err(|_| C4Error::Stopped(format!("{A_FAILURES} が読めません")))?,
-            None => json!({}),
-        },
+        failures,
         today: today.to_string(),
     });
     // 印が無いと AI の読みで付いた結び付けが外れる。書く回は止める
-    if input.signals_stamp.is_empty() {
+    if signals_stamp.is_empty() {
         out.warnings
             .push("会社名の読み取りの印が未設定なので、その結果は使っていません".into());
         out.write_blockers
             .push("会社名の読み取りの印 (CONSULTING_LINK_SIGNALS_STAMP) がありません".into());
     }
-    if input.choices_stamp.is_empty() {
+    if choices_stamp.is_empty() {
         out.warnings
             .push("取引の選択の印が未設定なので、その結果は使っていません".into());
         out.write_blockers
@@ -673,6 +798,9 @@ pub async fn build_c4(
     out.artifacts.insert(A_OWNER.into(), oh.to_string());
     if let Some(f) = extract_failures {
         out.artifacts.insert(A_EXTRACT_FAILURES.into(), f);
+    }
+    for (k, v) in link_ai_files.unwrap_or_default() {
+        out.artifacts.insert(k.into(), v);
     }
     out.linked = linked.into_iter().map(|r| r.cells).collect();
     out.waiting = waiting.into_iter().map(|r| r.cells).collect();

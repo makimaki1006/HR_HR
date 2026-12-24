@@ -52,7 +52,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(600);
 /// これ以下の文字起こしは読まない
 const MIN_CHARS: usize = 500;
 
-fn truthy(v: &Value) -> bool {
+pub(super) fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
         Value::Bool(b) => *b,
@@ -64,7 +64,7 @@ fn truthy(v: &Value) -> bool {
 }
 
 /// Python の `str(x)` (文字はそのまま)
-fn py_str(v: &Value) -> String {
+pub(super) fn py_str(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Null => "None".into(),

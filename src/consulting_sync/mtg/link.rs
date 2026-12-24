@@ -165,7 +165,7 @@ impl LDeal {
         }
     }
 
-    fn period(&self, day: &str) -> bool {
+    pub(super) fn period(&self, day: &str) -> bool {
         let (a, b) = (head10(&self.start), head10(&self.end));
         !a.is_empty() && !b.is_empty() && a.as_str() <= day && day <= b.as_str()
     }

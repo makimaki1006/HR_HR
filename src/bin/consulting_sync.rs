@@ -115,6 +115,14 @@ async fn main() {
         );
         return;
     }
+    if let Some(root) = value("--link-ai-check") {
+        let Some(out) = value("--replay-out") else {
+            eprintln!("--replay-out (出力のフォルダ) が要ります");
+            std::process::exit(2)
+        };
+        link_ai_check(&root, &out);
+        return;
+    }
     if let Some(file) = value("--mail-llm-replay") {
         mail_llm_replay(&file);
         return;
@@ -306,6 +314,7 @@ async fn run_nightly(
         mtg_workers: 1,
         call_limit: 0,
         call_workers: 1,
+        classify_limit: 0,
     };
     let api = writer::GoogleSheets::new(sa, id);
     // 突き合わせ用 (書かない回だけ): 台帳のタブ 4 つを別のシートから読む。
@@ -1133,6 +1142,7 @@ async fn run_c4(
         signals_stamp: std::env::var("CONSULTING_LINK_SIGNALS_STAMP").unwrap_or_default(),
         choices_stamp: std::env::var("CONSULTING_DEAL_CHOICE_STAMP").unwrap_or_default(),
         minutes: None,
+        link_ai: None,
     };
     match mtg::build_c4(hubspot, &zoom, input).await {
         Ok(o) => {
@@ -1555,6 +1565,353 @@ fn minutes_replay(saved: &str, ledger: &str, root_from: &str, root_to: &str, out
         "{}",
         serde_json::to_string_pretty(&Value::Object(n)).unwrap_or_default()
     );
+}
+
+/// 録画の種別・会社名・取引の選択の突き合わせ (呼ばない・書かない)。Python の作業フォルダ (`data/` の上) を読み、
+/// 3 段の対象と取引の候補を `<out>/rs_targets.tsv` に、`<out>/sample.json` の録画の指示の文の要約値と、
+/// 保存の値から作り直した答えの検査の結果を `<out>/rs.jsonl` に出す
+fn link_ai_check(root: &str, out: &str) {
+    use rust_dashboard::consulting_sync::mtg::link::{s, LDeal};
+    use rust_dashboard::consulting_sync::mtg::link_ai as A;
+    use serde_json::{json, Map, Value};
+    use std::collections::{HashMap, HashSet};
+    let d = std::path::Path::new(root).join("data");
+    let read = |rel: &str| -> Value {
+        std::fs::read_to_string(d.join(rel))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null)
+    };
+    let lz = |f: &str| -> Map<String, Value> {
+        read(&format!("consulting_mtg/link_zero/{f}"))
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
+    };
+    let ledger: Vec<Value> = std::fs::read_to_string(d.join("meeting_digest/meetings.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let baseline: Vec<Value> = read("consulting_dashboard/fill_from_sheet/baseline.json")
+        .pointer("/CS_MTG/rows")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let oh = read("consulting_owner/owner_history.json");
+    let empty = Map::new();
+    let owners = oh
+        .get("owners")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    let oh_deals = oh.get("deals").and_then(Value::as_object).unwrap_or(&empty);
+    let ids: HashSet<String> = oh_deals.values().map(|v| s(v, "consultant_now")).collect();
+    let hosts: HashSet<String> = owners
+        .iter()
+        .filter(|(i, o)| ids.contains(*i) && !s(o, "email").is_empty())
+        .map(|(_, o)| s(o, "email").to_lowercase())
+        .collect();
+    let deals: Vec<LDeal> = read("consulting_dataset/payload.json")
+        .get("deals")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|x| {
+            let id = s(x, "deal_id");
+            let owner = match s(x, "consultant") {
+                c if !c.is_empty() => c,
+                _ => oh_deals
+                    .get(&id)
+                    .map(|v| s(v, "consultant_now"))
+                    .unwrap_or_default(),
+            };
+            LDeal::new(
+                id,
+                s(x, "dealname"),
+                s(x, "contract_start_date"),
+                s(x, "contract_expiration_date"),
+                owner,
+            )
+        })
+        .collect();
+    let dids: HashSet<&str> = deals
+        .iter()
+        .filter(|x| !x.owner.is_empty())
+        .map(|x| x.owner.as_str())
+        .collect();
+    let dhosts: HashMap<String, String> = owners
+        .iter()
+        .filter(|(i, o)| dids.contains(i.as_str()) && !s(o, "email").is_empty())
+        .map(|(i, o)| (s(o, "email").to_lowercase(), i.clone()))
+        .collect();
+    let failures = read("consulting_dashboard/failures.json");
+    let failing = |k: &str| -> HashSet<String> {
+        failures
+            .get(k)
+            .and_then(Value::as_object)
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    let reviews = lz("reviews.json");
+    let scope: Vec<String> = read("consulting_mtg/link_zero/nightly_scope.json")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    let base_all: HashSet<String> = baseline.iter().map(|r| s(r, "録画UUID")).collect();
+    let base_linked: HashSet<String> = baseline
+        .iter()
+        .filter(|r| !s(r, "deal_id").is_empty())
+        .map(|r| s(r, "録画UUID"))
+        .collect();
+    let mut lines_out = Vec::new();
+    match A::classify_targets(
+        &ledger,
+        &reviews,
+        &base_all,
+        &hosts,
+        &scope,
+        &failing("classify"),
+    ) {
+        Ok((_, t)) => lines_out.extend(t.iter().map(|r| format!("classify\t{}", s(r, "uuid")))),
+        Err(e) => eprintln!("classify: {e}"),
+    }
+    let un = A::unlinked_consulting(&ledger, &reviews, &base_linked);
+    for r in A::pending_targets(
+        &un,
+        &lz("link_signals.json"),
+        &A::signals_stamp(),
+        &failing("identify"),
+    ) {
+        lines_out.push(format!("identify\t{}", s(r, "uuid")));
+    }
+    let host_of = |r: &Value| {
+        dhosts
+            .get(&s(r, "host_email").to_lowercase())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let cands = |r: &Value| -> Vec<usize> {
+        A::candidates(
+            &deals,
+            &host_of(r),
+            &s(r, "start_jst").chars().take(10).collect::<String>(),
+        )
+    };
+    let ids_of = |v: &[usize]| {
+        v.iter()
+            .map(|&i| deals[i].id.clone())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    for r in A::pending_targets(
+        &un,
+        &lz("deal_choices.json"),
+        &A::choose_stamp(),
+        &failing("choose"),
+    ) {
+        lines_out.push(format!(
+            "choose\t{}\t{}\t{}",
+            s(r, "uuid"),
+            host_of(r),
+            ids_of(&cands(r))
+        ));
+    }
+    let mut all: Vec<&Value> = un.clone();
+    all.sort_by_key(|r| s(r, "uuid"));
+    for r in all {
+        lines_out.push(format!(
+            "cand\t{}\t{}\t{}",
+            s(r, "uuid"),
+            host_of(r),
+            ids_of(&cands(r))
+        ));
+    }
+    let o = std::path::Path::new(out);
+    std::fs::write(o.join("rs_targets.tsv"), lines_out.join("\n") + "\n").expect("write");
+
+    // 指示の文と答えの検査
+    let Ok(sample) = std::fs::read_to_string(o.join("sample.json")) else {
+        eprintln!("sample.json が無いので、対象だけを出しました");
+        return;
+    };
+    let sample: Value = serde_json::from_str(&sample).expect("sample");
+    let by: HashMap<String, &Value> = ledger.iter().map(|r| (s(r, "uuid"), r)).collect();
+    let text = |u: &str| {
+        std::fs::read_to_string(
+            o.join("texts")
+                .join(format!("{}.txt", sha256_hex(u.as_bytes()))),
+        )
+        .ok()
+    };
+    let list = |k: &str| -> Vec<String> {
+        sample
+            .pointer(&format!("/sample/{k}"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect()
+    };
+    let dump = |v: &Value| {
+        // Python の json.dumps(sort_keys=True, ensure_ascii=False) と同じ形
+        rust_dashboard::consulting_sync::pyfmt::py_dumps(&sorted(v))
+    };
+    fn sorted(v: &Value) -> Value {
+        match v {
+            Value::Object(m) => {
+                let mut k: Vec<&String> = m.keys().collect();
+                k.sort();
+                Value::Object(k.into_iter().map(|k| (k.clone(), sorted(&m[k]))).collect())
+            }
+            Value::Array(a) => Value::Array(a.iter().map(sorted).collect()),
+            v => v.clone(),
+        }
+    }
+    let ai = lz("ai_reviews.json");
+    let sig = lz("link_signals.json");
+    let ch = lz("deal_choices.json");
+    let mut rows = Vec::new();
+    for u in list("classify") {
+        let Some(t) = text(&u) else { continue };
+        let v = &ai[&u];
+        let (lines, body) = A::numbered(&t);
+        let topic = by.get(&u).map(|r| s(r, "topic")).unwrap_or_default();
+        let prompt = format!(
+            "{}{}",
+            A::classify_prompt(&topic, &body),
+            A::CLASSIFY_INSTRUCTION
+        );
+        let raw: Map<String, Value> = [
+            "category",
+            "reason",
+            "evidence_lines",
+            "company_hint",
+            "office_hint",
+        ]
+        .iter()
+        .map(|k| (k.to_string(), v.get(*k).cloned().unwrap_or(Value::Null)))
+        .collect();
+        let d = match A::decode_classify(&raw, &lines) {
+            Ok(m) => {
+                let keep: Map<String, Value> = [
+                    "consulting",
+                    "category",
+                    "reason",
+                    "quote",
+                    "evidence_lines",
+                    "company_hint",
+                    "office_hint",
+                ]
+                .iter()
+                .map(|k| (k.to_string(), m[*k].clone()))
+                .collect();
+                dump(&Value::Object(keep))
+            }
+            Err(e) => format!("{e:?}"),
+        };
+        rows.push(json!({"stage": "classify", "uuid": u, "prompt": sha256_hex(prompt.as_bytes()), "decode": d}));
+    }
+    let py: HashMap<String, Value> = std::fs::read_to_string(o.join("py.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| s(v, "stage") == "identify")
+        .map(|v| (s(&v, "uuid"), v))
+        .collect();
+    for u in list("identify") {
+        let Some(t) = text(&u) else { continue };
+        let (lines, body) = A::numbered(&t);
+        let prompt = format!("{}{}", A::identify_prompt(&body), A::IDENTIFY_INSTRUCTION);
+        let raw = py
+            .get(&u)
+            .and_then(|v| v.get("raw"))
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let d = match A::decode_signal(&raw, &lines) {
+            Ok(m) => dump(&Value::Object(m)),
+            Err(e) => format!("{e:?}"),
+        };
+        rows.push(json!({"stage": "identify", "uuid": u, "prompt": sha256_hex(prompt.as_bytes()), "decode": d}));
+    }
+    for u in list("choose") {
+        let Some(t) = text(&u) else { continue };
+        let v = &ch[&u];
+        let Some(r) = by.get(&u) else { continue };
+        let ids = cands(r);
+        let (lines, body) = A::numbered(&t);
+        let mut votes: Vec<String> = v
+            .get("votes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|x| x.as_str().unwrap_or("").to_string())
+            .collect();
+        if let Some(sec) = v.get("second").and_then(Value::as_str) {
+            votes.push(sec.to_string());
+        }
+        let seeds: Vec<String> = (0..A::RUNS)
+            .map(|i| format!("{u}:{i}"))
+            .chain(std::iter::once(format!("{u}:second")))
+            .collect();
+        let (mut prompts, mut picks) = (Vec::new(), Vec::new());
+        for (seed, vote) in seeds.iter().zip(&votes) {
+            let (p, order) = A::choose_prompt(&deals, &ids, &body, seed);
+            prompts.push(sha256_hex(
+                format!("{p}{}", A::CHOOSE_INSTRUCTION).as_bytes(),
+            ));
+            let choice = order
+                .iter()
+                .position(|&i| deals[i].id == *vote)
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let cited: Vec<usize> = if choice > 0 && seed.ends_with(":0") {
+                v.get("quotes")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|q| {
+                        lines
+                            .iter()
+                            .position(|l| Some(l.as_str()) == q.as_str())
+                            .map(|i| i + 1)
+                    })
+                    .collect()
+            } else if choice > 0 {
+                vec![1]
+            } else {
+                vec![]
+            };
+            let raw: Map<String, Value> = [
+                ("choice".to_string(), json!(choice)),
+                ("lines".to_string(), json!(cited)),
+                ("reason".to_string(), json!(s(v, "reason"))),
+            ]
+            .into_iter()
+            .collect();
+            picks.push(match A::decode_choice(&raw, &lines, order.len()) {
+                Ok((c, q, why)) => json!([
+                    if c > 0 {
+                        deals[order[c - 1]].id.clone()
+                    } else {
+                        String::new()
+                    },
+                    q,
+                    why
+                ]),
+                Err(e) => json!(format!("{e:?}")),
+            });
+        }
+        rows.push(json!({"stage": "choose", "uuid": u, "host": host_of(r),
+            "ids": ids.iter().map(|&i| deals[i].id.clone()).collect::<Vec<_>>(),
+            "prompts": prompts, "picks": dump(&Value::Array(picks))}));
+    }
+    let body: String = rows.iter().map(|r| format!("{r}\n")).collect();
+    std::fs::write(o.join("rs.jsonl"), body).expect("write");
+    eprintln!("[link ai check] {} 件", rows.len());
 }
 
 fn sha256_hex(b: &[u8]) -> String {

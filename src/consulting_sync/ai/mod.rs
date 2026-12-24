@@ -389,6 +389,124 @@ impl MiniMax {
     }
 }
 
+/// `ask_plain` が返せなかった理由
+#[derive(Debug, Clone, PartialEq)]
+pub enum AskFail {
+    /// 新しい件を投げるのをやめる (Python の `ProviderStop` の種類)
+    Stop(&'static str),
+    /// 答えが JSON の辞書でない・上限で切れた (Python の `ValueError("invalid model response")`)
+    Invalid,
+}
+
+impl MiniMax {
+    /// 1 回呼ぶ (録画の種別・会社名・取引の選択。Python の `classify_recordings.ask`)。
+    /// `content` は指示の文 + 答えの形。キー・日本語の検査はしない (呼ぶ側が答えを検査する)。
+    /// 通信の失敗だけ 2 秒あけて 3 回まで試す。429・1002・1008 は利用の上限、401・403・1004 は認証、
+    /// それ以外の失敗は接続先の問題として、この回はもう投げない
+    pub async fn ask_plain(
+        &self,
+        content: &str,
+        model: &str,
+        timeout: Duration,
+    ) -> Result<(Map<String, Value>, Value), AskFail> {
+        for attempt in 0..3 {
+            if self.exhausted() {
+                return Err(AskFail::Stop("run_limit"));
+            }
+            if !self.ok().await {
+                return Err(AskFail::Stop("provider_limit"));
+            }
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let payload = json!({
+                "model": model, "max_tokens": MAX_TOKENS, "temperature": 0.0,
+                "messages": [{"role": "user", "content": content}],
+                "response_format": {"type": "json_object"},
+            });
+            let sent = self
+                .http
+                .post(format!("{}/chat/completions", self.base))
+                .bearer_auth(&self.key)
+                .timeout(timeout)
+                .json(&payload)
+                .send()
+                .await;
+            let got = match sent {
+                Ok(r) => {
+                    let st = r.status().as_u16();
+                    crate::mem_watch::read_body(crate::mem_watch::Peer::MiniMax, r)
+                        .await
+                        .map(|b| (st, b))
+                        .map_err(|_| ())
+                }
+                Err(_) => Err(()),
+            };
+            let Ok((st, body)) = got else {
+                self.count("接続_失敗");
+                if attempt == 2 {
+                    return Err(AskFail::Stop("connection_error"));
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            };
+            let d: Value = serde_json::from_slice(&body)
+                .ok()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            let code = d
+                .pointer("/base_resp/status_code")
+                .filter(|v| !v.is_null())
+                .and_then(Value::as_f64);
+            let has_code = d
+                .pointer("/base_resp/status_code")
+                .is_some_and(|v| !v.is_null());
+            if st == 429 || matches!(code, Some(c) if c == 1002.0 || c == 1008.0) {
+                if st == 429 {
+                    self.hit.store(true, Ordering::Relaxed);
+                }
+                self.count("利用の上限");
+                return Err(AskFail::Stop("provider_limit"));
+            }
+            if st == 401 || st == 403 || code == Some(1004.0) {
+                self.count("認証");
+                return Err(AskFail::Stop("authentication_error"));
+            }
+            if st >= 400 || (has_code && code != Some(0.0)) {
+                self.count(&format!("HTTP{st}"));
+                return Err(AskFail::Stop("provider_error"));
+            }
+            let u = d.get("usage").cloned().unwrap_or(json!({}));
+            let num = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+            self.tokens_in
+                .fetch_add(num("prompt_tokens"), Ordering::Relaxed);
+            self.tokens_out
+                .fetch_add(num("completion_tokens"), Ordering::Relaxed);
+            let choice = d.pointer("/choices/0");
+            let obj = choice
+                .and_then(|c| c.pointer("/message/content"))
+                .and_then(Value::as_str)
+                .and_then(extract_json);
+            let cut = choice
+                .and_then(|c| c.get("finish_reason"))
+                .and_then(Value::as_str)
+                == Some("length");
+            return match obj {
+                Some(o) if !o.is_empty() && !cut => {
+                    let usage = match u {
+                        Value::Object(m) if !m.is_empty() => Value::Object(m),
+                        _ => json!({}),
+                    };
+                    Ok((o, usage))
+                }
+                _ => {
+                    self.count("JSONを取り出せない");
+                    Err(AskFail::Invalid)
+                }
+            };
+        }
+        Err(AskFail::Stop("connection_error"))
+    }
+}
+
 /// `<think>` やコードブロックを剥がして JSON の辞書を取り出す (Python の `_extract_json`)
 pub fn extract_json(text: &str) -> Option<Map<String, Value>> {
     static THINK: std::sync::LazyLock<regex::Regex> =
