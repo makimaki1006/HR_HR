@@ -12,7 +12,8 @@
 //!   ただし、AI の答えが読めなかった・途中で切れた・読めない行があった結果は覚えない。
 //! - 時間は全体で 600 秒の 1 つの枠。1 回の呼び出しは残りの時間まで待ち、時間切れはやり直さない
 //!   （やり直す時間が残らず、枠を 2 回使うだけになるため）。すぐ返った失敗（送れない・混雑）だけ、
-//!   残りが [`RETRY_MIN`] 以上あれば 1 回送り直す。
+//!   残りが [`RETRY_MIN`] 以上あれば 1 回送り直す。考えるうちに長さの上限に達して 1 件も読めなかったときも、
+//!   残りが [`RETRY_MIN`] 以上あれば 1 回だけ送り直す。
 //! - 見られるのは案件管理の認可を通ったテスターだけ。
 #[path = "fix_from_mtg_core.rs"]
 mod core;
@@ -72,7 +73,9 @@ static CACHE: LazyLock<StdMutex<BTreeMap<CacheKey, (Instant, FixRunResponse)>>> 
 static ZOOM: LazyLock<Option<crate::deal_note::zoom::Zoom>> =
     LazyLock::new(crate::deal_note::zoom::Zoom::from_env);
 
-pub use self::core::{Decision, FixConsidering, FixDropped, FixProposal, FixQuote, FixState, Side};
+pub use self::core::{
+    Decision, FixConsidering, FixDropped, FixProposal, FixQuote, FixState, FixTarget, Side,
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 pub struct FixMeeting {
@@ -700,6 +703,37 @@ async fn call_ai(prompt: &str, deadline: Instant) -> Result<(String, bool), Read
     Err(ReadError(StatusCode::BAD_GATEWAY, "fix_ai_unreachable"))
 }
 
+/// 1 つの頼みを MiniMax に送り、答えを読む。空・断りの文・別の形の答えは「直す所なし」にせず失敗にする。
+/// 考えるうちに長さの上限に達して 1 件も読めなかったときは、残りが [`RETRY_MIN`] 以上あれば 1 回だけ送り直す。
+async fn ask(prompt: &str, deadline: Instant) -> Result<(core::Answer, bool), ReadError> {
+    for attempt in 0..2 {
+        let (text, cut) = call_ai(prompt, deadline).await?;
+        let a = core::parse_answer(&text);
+        if a.understood {
+            return Ok((a, cut));
+        }
+        tracing::warn!(
+            attempt,
+            answer_chars = text.chars().count(),
+            broken = a.broken,
+            truncated = cut,
+            "fix_from_mtg: AI の答えを読めない"
+        );
+        let left = deadline.saturating_duration_since(Instant::now());
+        if !cut || attempt > 0 || left < RETRY_MIN {
+            return Err(ReadError(
+                StatusCode::BAD_GATEWAY,
+                if cut {
+                    "fix_ai_cut_off"
+                } else {
+                    "fix_ai_bad_answer"
+                },
+            ));
+        }
+    }
+    Err(ReadError(StatusCode::BAD_GATEWAY, "fix_ai_cut_off"))
+}
+
 fn strip_think(s: &str) -> String {
     let mut out = s.to_string();
     while let Some(a) = out.find("<think>") {
@@ -764,28 +798,10 @@ async fn make(
             core::build_prompt(&shown, part, (n_parts > 1).then_some((i + 1, n_parts)))
         })
         .collect();
-    let answers = futures::future::join_all(prompts.iter().map(|p| call_ai(p, deadline))).await;
+    let answers = futures::future::join_all(prompts.iter().map(|p| ask(p, deadline))).await;
     let calls = (CALLS.load(Ordering::SeqCst) - before) as u32;
     for answer in answers {
-        let (text, cut) = answer?;
-        let a = core::parse_answer(&text);
-        // 空・断りの文・別の形の答えは「直す所なし」にしない
-        if !a.understood {
-            tracing::warn!(
-                answer_chars = text.chars().count(),
-                broken = a.broken,
-                truncated = cut,
-                "fix_from_mtg: AI の答えを読めない"
-            );
-            return Err(ReadError(
-                StatusCode::BAD_GATEWAY,
-                if cut {
-                    "fix_ai_cut_off"
-                } else {
-                    "fix_ai_bad_answer"
-                },
-            ));
-        }
+        let (a, cut) = answer?;
         truncated |= cut;
         broken += a.broken;
         raws.extend(a.raws);

@@ -72,7 +72,7 @@ fn a_decision_by_the_customer_with_matching_numbers_is_ready() {
     assert_eq!(out.proposals.len(), 1);
     let p = &out.proposals[0];
     assert_eq!(p.state, FixState::Ready, "{:?}", p.reasons);
-    assert_eq!(p.after.as_deref(), Some("月給25万円"));
+    assert_eq!(p.targets[0].after.as_deref(), Some("月給25万円"));
     assert_eq!(p.quotes[0].at, "01:05");
 }
 
@@ -141,7 +141,8 @@ fn checks_drop_or_hold_what_the_transcript_does_not_support() {
     assert_eq!(out.considering.len(), 1);
     assert_eq!(out.proposals.len(), 2);
     assert!(out.proposals.iter().all(|p| p.state == FixState::Check));
-    assert!(out.proposals.iter().any(|p| p
+    // 数字は求人ごとの元の文と比べる
+    assert!(out.proposals.iter().flat_map(|p| &p.targets).any(|t| t
         .reasons
         .iter()
         .any(|r| r.contains("28") && r.contains("ありません"))));
@@ -464,10 +465,12 @@ fn a_fix_for_another_place_is_not_ready() {
         ("乙", "北野は未経験者に広げる求人にします"),
     ];
     let out = run_check(&lines, "甲", &l, &[raw("L1"), raw("L2")]);
-    let by: BTreeMap<&str, &FixProposal> = out
-        .proposals
+    // 同じ直しは 1 件にまとめ、求人ごとに確かめる
+    assert_eq!(out.proposals.len(), 1);
+    let by: BTreeMap<&str, &FixTarget> = out.proposals[0]
+        .targets
         .iter()
-        .map(|p| (p.listing_id.as_str(), p))
+        .map(|t| (t.listing_id.as_str(), t))
         .collect();
     assert_eq!(by["1"].state, FixState::Ready, "{:?}", by["1"].reasons);
     assert_eq!(by["2"].state, FixState::Check);
@@ -501,7 +504,10 @@ fn deletions_dropped_quotes_markers_and_later_changes_are_shown() {
         "求人の月給は25万円に上げることにしました",
     );
     let out = check(&[del.clone()], &cues, &masked, &sides, &listings, None);
-    assert_eq!(out.proposals[0].after.as_deref(), Some("月給23万円"));
+    assert_eq!(
+        out.proposals[0].targets[0].after.as_deref(),
+        Some("月給23万円")
+    );
     assert_eq!(
         out.proposals[0].state,
         FixState::Ready,
@@ -530,7 +536,10 @@ fn deletions_dropped_quotes_markers_and_later_changes_are_shown() {
     // MTG のあとに変わった求人
     listings[0].changed_after = Some("この求人の本文は MTG のあと（12/05）に変わっています".into());
     let out = check(&[del], &cues, &masked, &sides, &listings, None);
-    assert!(out.proposals[0].reasons.iter().any(|r| r.contains("12/05")));
+    assert!(out.proposals[0].targets[0]
+        .reasons
+        .iter()
+        .any(|r| r.contains("12/05")));
 }
 
 #[test]
@@ -736,11 +745,13 @@ fn recheck_saved_trial() {
             "{base_name}: すぐ使える {} / 確かめて {}",
             out.proposals
                 .iter()
-                .filter(|p| p.state == FixState::Ready)
+                .flat_map(|p| &p.targets)
+                .filter(|t| t.state == FixState::Ready)
                 .count(),
             out.proposals
                 .iter()
-                .filter(|p| p.state == FixState::Check)
+                .flat_map(|p| &p.targets)
+                .filter(|t| t.state == FixState::Check)
                 .count()
         );
     }
@@ -769,4 +780,185 @@ fn a_number_the_customer_is_not_sure_of_is_not_ready() {
     );
     assert_eq!(out.proposals[0].state, FixState::Check);
     assert!(out.proposals[0].reasons.iter().any(|r| r.contains("忘れ")));
+}
+
+/// 弊社の提案への返事は、はっきりした了承が無ければ「確かめてください」。了承のあとの取り消しも見る。
+#[test]
+fn only_a_clear_yes_makes_our_proposal_ready() {
+    let l = vec![listing("L1", "1", "倉庫スタッフ", "架空県架空市")];
+    let proposal = "求人の応募資格を未経験歓迎に変えてはどうでしょうか";
+    let to_raw = Raw {
+        status: "decided".into(),
+        listing: "L1".into(),
+        field: "求める人材".into(),
+        from: "経験者".into(),
+        to: "未経験歓迎".into(),
+        quotes: vec![(1, proposal.into())],
+        why: String::new(),
+    };
+    let state = |replies: &[&str]| {
+        let mut lines = vec![("甲", proposal)];
+        lines.extend(replies.iter().map(|r| ("乙", *r)));
+        let out = run_check(&lines, "甲", &l, std::slice::from_ref(&to_raw));
+        (out.proposals[0].state, out.proposals[0].reasons.clone())
+    };
+    for reply in [
+        "そのままで大丈夫です",
+        "経験者のままでお願いします",
+        "いらないです、大丈夫です",
+        "間に合ってます、大丈夫です",
+        "それはちょっと、大丈夫です",
+        "一旦社内で確認します、よろしいですか",
+        "大丈夫です",
+        "はい",
+        "わかりました",
+    ] {
+        let (st, reasons) = state(&[reply]);
+        assert_eq!(st, FixState::Check, "{reply} {reasons:?}");
+    }
+    // 了承のあとの取り消し（続けて話すと 1 発言にまとまる）
+    let (st, reasons) = state(&[
+        "はい、それでお願いします",
+        "やっぱり経験者だけにしてください",
+    ]);
+    assert_eq!(st, FixState::Check);
+    assert!(
+        reasons.iter().any(|r| r.contains("取り消す")),
+        "{reasons:?}"
+    );
+    // 弊社の発言を挟んだあとの取り消し
+    let lines = [
+        ("甲", proposal),
+        ("乙", "はい、それでお願いします"),
+        ("甲", "承知しました、ほかに直すところはありますか"),
+        ("乙", "やっぱり経験者だけにしてください"),
+    ];
+    let out = run_check(&lines, "甲", &l, std::slice::from_ref(&to_raw));
+    assert_eq!(out.proposals[0].state, FixState::Check);
+    // はっきりした了承
+    for reply in ["はい、それでお願いします", "それでいきましょう"] {
+        let (st, reasons) = state(&[reply]);
+        assert_eq!(st, FixState::Ready, "{reply} {reasons:?}");
+    }
+}
+
+/// 同じ直しは 1 件にまとめて当てる求人を並べる。「全部」と言った引用は、勤務地の違いで止めない。
+#[test]
+fn the_same_fix_is_one_card_and_all_means_all() {
+    let l = vec![
+        listing("L1", "1", "整備スタッフ", "架空県北野市"),
+        listing("L2", "2", "整備スタッフ", "架空県南野市"),
+    ];
+    let line = r#"{"status":"decided","listings":["L1","L2"],"field":"求める人材","from":"経験者","to":"未経験歓迎","quotes":[{"n":2,"text":"今出している求人は全部未経験歓迎にします"}],"why":""}"#;
+    let a = parse_answer(line);
+    assert_eq!(a.raws[0].listing, "L1,L2");
+    let out = run_check(
+        &[
+            ("甲", "北野の求人の応募資格の話です"),
+            ("乙", "今出している求人は全部未経験歓迎にします"),
+        ],
+        "甲",
+        &l,
+        &a.raws,
+    );
+    assert_eq!(out.proposals.len(), 1);
+    let p = &out.proposals[0];
+    assert_eq!(p.targets.len(), 2);
+    assert_eq!(p.state, FixState::Ready, "{:?}", p.targets);
+    // 求人ごとに書いた同じ直しも 1 件にまとめる
+    let single = |k: &str| Raw {
+        listing: k.into(),
+        ..a.raws[0].clone()
+    };
+    let out = run_check(
+        &[
+            ("甲", "北野の求人の応募資格の話です"),
+            ("乙", "今出している求人は4つとも未経験歓迎にします"),
+        ],
+        "甲",
+        &l,
+        &[
+            Raw {
+                quotes: vec![(2, "今出している求人は4つとも未経験歓迎にします".into())],
+                ..single("L1")
+            },
+            Raw {
+                quotes: vec![(2, "今出している求人は4つとも未経験歓迎にします".into())],
+                ..single("L2")
+            },
+        ],
+    );
+    assert_eq!(out.proposals.len(), 1);
+    assert_eq!(out.proposals[0].targets.len(), 2);
+    assert_eq!(out.proposals[0].state, FixState::Ready);
+}
+
+#[test]
+fn an_object_without_a_fix_is_not_an_answer() {
+    for bad in ["{}", r#"{"error":"rate limit"}"#, "[{}]"] {
+        let a = parse_answer(bad);
+        assert!(!a.understood, "{bad:?} {a:?}");
+    }
+}
+
+/// 新しい文が同じなら、元の文が求人ごとに違っても 1 件にまとめ、求人ごとの元の文で当てる。
+#[test]
+fn the_same_new_text_with_different_old_texts_is_one_card() {
+    let mut a = listing("L1", "1", "整備スタッフ", "架空県北野市");
+    let mut b = listing("L2", "2", "整備スタッフ", "架空県北野市");
+    a.fields[0].1 = "経験者".into();
+    b.fields[0].1 = "経験3年以上".into();
+    let raw = |k: &str, from: &str| Raw {
+        status: "decided".into(),
+        listing: k.into(),
+        field: "求める人材".into(),
+        from: from.into(),
+        to: "未経験歓迎".into(),
+        quotes: vec![(2, "どの求人も未経験歓迎の求人にします".into())],
+        why: String::new(),
+    };
+    let out = run_check(
+        &[
+            ("甲", "応募資格の話です"),
+            ("乙", "どの求人も未経験歓迎の求人にします"),
+        ],
+        "甲",
+        &[a, b],
+        &[raw("L1", "経験者"), raw("L2", "経験3年以上")],
+    );
+    assert_eq!(out.proposals.len(), 1);
+    let p = &out.proposals[0];
+    assert!(!p.same_from);
+    let afters: Vec<Option<&str>> = p.targets.iter().map(|t| t.after.as_deref()).collect();
+    assert_eq!(afters, [Some("未経験歓迎"), Some("未経験歓迎")]);
+    assert_eq!(p.state, FixState::Ready, "{:?}", p.targets);
+}
+
+/// 「はい、大丈夫です」だけの返事は、別の話の長い発言が根拠に混じっていても了承にしない。
+#[test]
+fn a_short_yes_is_not_saved_by_a_long_unrelated_quote() {
+    let l = vec![listing("L1", "1", "倉庫スタッフ", "架空県架空市")];
+    let out = run_check(
+        &[
+            ("甲", "求人の応募資格を未経験歓迎に変えてはどうでしょうか"),
+            ("乙", "はい、大丈夫です。"),
+            ("甲", "資格のお話もお伺いします"),
+            ("乙", "仕事に関わる資格の費用はもちろん全部出しています"),
+        ],
+        "甲",
+        &l,
+        &[Raw {
+            status: "decided".into(),
+            listing: "L1".into(),
+            field: "求める人材".into(),
+            from: "経験者".into(),
+            to: "未経験歓迎".into(),
+            quotes: vec![
+                (2, "はい、大丈夫です。".into()),
+                (4, "仕事に関わる資格の費用はもちろん全部出しています".into()),
+            ],
+            why: String::new(),
+        }],
+    );
+    assert_eq!(out.proposals[0].state, FixState::Check);
 }

@@ -305,3 +305,61 @@ body:has(> #app-root > .fm-page) {
   margin: 0 0 8px;
   font-size: 15px;
 }
+
+.fm-notice {
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-left: 3px solid #3d5a80;
+  background: #f2f4f7;
+}
+.fm-targets {
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.fm-targets > li {
+  padding: 6px 0 4px 10px;
+  border-top: 1px dotted var(--fm-line);
+  border-left: 3px solid var(--fm-blue);
+}
+.fm-targets > li.fm-check {
+  border-left: 3px dashed var(--fm-amber);
+}
+.fm-target-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  align-items: baseline;
+}
+.fm-target-head .fm-ok {
+  margin-top: 0;
+}
+.fm-badge {
+  padding: 0 6px;
+  border: 1px solid var(--fm-blue);
+  font-size: 12px;
+}
+.fm-badge-check {
+  border-style: dashed;
+  border-color: var(--fm-amber);
+}
+.fm-old {
+  margin-top: 24px;
+  padding: 8px 12px;
+  border: 1px solid var(--fm-line);
+  background: #faf9f6;
+}
+.fm-old > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.fm-target-from {
+  margin-top: 4px;
+  font-size: 13px;
+}
+.fm-target-from del {
+  padding: 0 4px;
+  background: #faf9f6;
+  text-decoration: none;
+  white-space: pre-wrap;
+}

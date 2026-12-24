@@ -2,25 +2,29 @@
 import type { FixDecision } from "./FixDecision";
 import type { FixQuote } from "./FixQuote";
 import type { FixState } from "./FixState";
+import type { FixTarget } from "./FixTarget";
 
-export type FixProposal = { state: FixState, decision: FixDecision, 
 /**
- * 確かめてほしい理由（`Check` のとき）。
+ * 直し 1 つ。同じ直しを当てる求人は `targets` に並べる（人が求人ごとに選ぶ）。
  */
-reasons: Array<string>, listing_id: string, listing_title: string, media: string, field: string, 
+export type FixProposal = { 
 /**
- * いまの項目の文。
+ * すべての求人で当ててよく、共通の理由も無ければ `Ready`。
  */
-before: string, 
+state: FixState, decision: FixDecision, 
 /**
- * 直したあとの項目の文。直す元が見つからないときは `None`。
+ * どの求人にも当てはまる、確かめてほしい理由。
  */
-after: string | null, 
+reasons: Array<string>, field: string, 
 /**
- * AI が書いた、置き換える元と新しい文。
+ * 置き換える元（最初の求人の）と新しい文。
  */
 replace_from: string, replace_to: string, why: string, quotes: Array<FixQuote>, 
 /**
  * AI が根拠に挙げたが、文字起こしに無かったので捨てた引用。
  */
-dropped_quotes: Array<string>, };
+dropped_quotes: Array<string>, 
+/**
+ * 置き換える元が、どの求人でも同じか（違えば求人ごとの `replace_from` を見る）。
+ */
+same_from: boolean, targets: Array<FixTarget>, };
