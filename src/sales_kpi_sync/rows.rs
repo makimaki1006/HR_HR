@@ -842,6 +842,46 @@ pub fn shrank(name: &str, read: usize, recorded: Option<usize>) -> Option<String
     })
 }
 
+/// 作り直せない表 (週次) 用。前回書いた行数より 1 行でも減っていたら `Some(理由)`。
+pub fn shrank_any(name: &str, read: usize, recorded: Option<usize>) -> Option<String> {
+    let r = recorded?;
+    (read < r).then(|| {
+        format!("{name} が前回書いた {r} 行から {read} 行に減っています。書かずに止めます (版の履歴を確かめる)")
+    })
+}
+
+/// 架電日次を取り直した日に、Zoom のメールが空の行が前より増えていないか。
+/// 辞めた人 (Zoom で無効) のメールが引けなくなると、前の行 (メールあり) と新しい行 (メール空) が
+/// 別の行として並び、その人の架電が二重に数えられる。増えた日を注意として返す (止めない)。
+pub fn blank_mail_increase(old: &[Row], new: &[Row]) -> Vec<String> {
+    let count = |rows: &[Row]| {
+        let mut m: BTreeMap<String, usize> = BTreeMap::new();
+        for r in rows {
+            let day = r.first().map(cell_text).unwrap_or_default();
+            let mail = r.get(2).map(cell_text).unwrap_or_default();
+            if mail.trim().is_empty() {
+                *m.entry(day.trim().to_string()).or_default() += 1;
+            }
+        }
+        m
+    };
+    let (before, after) = (count(old), count(new));
+    let days: Vec<String> = after
+        .iter()
+        .filter_map(|(day, n)| {
+            let b = before.get(day).copied().unwrap_or(0);
+            (*n > b).then(|| format!("{day} ({b}→{n} 行)"))
+        })
+        .collect();
+    if days.is_empty() {
+        return Vec::new();
+    }
+    vec![format!(
+        "架電日次でメールが空の行が増えた日があります: {}。辞めた人の架電が二重に数えられていないかを確かめる",
+        days.join("、")
+    )]
+}
+
 /// 書く前の確かめ (Python `verify_sheets.py` から移したもの)。止めずに注意として残す。
 pub struct Sanity<'a> {
     pub deals: &'a [Row],
@@ -1007,6 +1047,9 @@ mod tests {
         assert!(shrank("x", 89, Some(100)).is_some());
         assert!(shrank("x", 0, Some(3500)).is_some());
         assert!(shrank("x", 3600, Some(3500)).is_none());
+        assert!(shrank_any("x", 15, Some(15)).is_none());
+        assert!(shrank_any("x", 14, Some(15)).is_some());
+        assert!(shrank_any("x", 0, None).is_none());
     }
 
     #[test]
