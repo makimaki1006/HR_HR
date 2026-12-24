@@ -823,6 +823,11 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             "/api/admin/crm-stage-rules-drift",
             get(crm::stage_rules::api_stage_rules_drift),
         )
+        // 裏の処理の起動時の読み取りが、やり直している最中・止まっていないか (`bg_retry`。エラーの文は返さない)
+        .route(
+            "/api/admin/background-tasks",
+            get(bg_retry::api_admin_background_tasks),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_admin_mw,
