@@ -107,6 +107,10 @@ async fn main() {
                 .with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).expect("日本時間"))
                 .date_naive()
         });
+    if let Some(dump) = value("--minutes-targets") {
+        minutes_targets(&dump, &value("--since").unwrap_or_default());
+        return;
+    }
     if let Some(list) = value("--minutes-trial") {
         let Some(out) = value("--minutes-out") else {
             eprintln!("--minutes-out (出力のフォルダ) が要ります");
@@ -737,7 +741,7 @@ async fn run_minutes_trial(list: &str, out: &str) {
     let ledger = rows("meeting_digest/meetings.jsonl");
     // 夜の更新と同じ選び方: 読み終えた録画は読まない
     let act: Vec<(String, String)> = want.iter().map(|u| (u.clone(), String::new())).collect();
-    let targets = mtg::minutes::select_targets(&ledger, &act, &done, "");
+    let targets = mtg::minutes::select_targets(&ledger, &act, &done, "", false);
     let already = want.iter().filter(|u| done.contains(*u)).count();
     println!(
         "[minutes trial] 一覧 {} 件 / 台帳にある未読 {} 件 / 読み終えていたので外した {} 件",
@@ -746,12 +750,9 @@ async fn run_minutes_trial(list: &str, out: &str) {
         already
     );
     let before = mm.weekly_remaining_percent().await;
-    // 試しは、1 週間の枠の残りが読めて、下限以上のときだけ始める
-    if !before.is_some_and(|p| p >= mm.min_weekly_pct()) {
-        println!(
-            "[minutes trial] 始めません: 1 週間の枠の残り {before:?} % (下限 {} %)",
-            mm.min_weekly_pct()
-        );
+    // 試しは、枠の残りが読めて、どちらの下限も上回るときだけ始める (夜の更新と同じ歯止め)
+    if let Some(why) = mm.reason_to_stop().await {
+        println!("[minutes trial] 始めません: {why}");
         return;
     }
     let z = mtg::ledger::Z {
@@ -1253,4 +1254,65 @@ fn read_previous(v: &serde_json::Value) -> rust_dashboard::consulting_sync::Prev
         }
     }
     out
+}
+
+/// 書かない回の出力 (`--nightly-dump`) から、MTG の内容を読む録画を夜の更新と同じ選び方で並べる (呼ばない・読まない)。
+/// Python の選び方と突き合わせるため。録画の番号だけを 1 行ずつ出す
+fn minutes_targets(dump: &str, since: &str) {
+    use rust_dashboard::consulting_sync::{calls, mtg, state};
+    use serde_json::{Map, Value};
+    let d = load_dump(dump).unwrap_or_else(|e| {
+        eprintln!("{dump} が読めません: {e}");
+        std::process::exit(2)
+    });
+    let table = |n: &str| {
+        d.get(n).unwrap_or_else(|| {
+            eprintln!("{n} がありません");
+            std::process::exit(2)
+        })
+    };
+    let st = state::decode_to_files(table(calls::STATE_TABLE)).unwrap_or_else(|e| {
+        eprintln!("CS_日次状態 を読み解けません: {e}");
+        std::process::exit(1)
+    });
+    let rows = |k: &str| -> Vec<Value> {
+        st.arts
+            .get(k)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    };
+    let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let done: std::collections::HashSet<String> =
+        rows("consulting_mtg/consulting_extracted_main.jsonl")
+            .iter()
+            .map(|r| s(r, "uuid"))
+            .collect();
+    let ledger = rows("meeting_digest/meetings.jsonl");
+    let pdeals = calls::pdeals(table("CS_取引"));
+    let m = table(mtg::TAB_MTG);
+    let linked: Vec<Map<String, Value>> = m
+        .rows
+        .iter()
+        .map(|r| {
+            m.cols
+                .iter()
+                .zip(r)
+                .map(|(c, v)| (c.clone(), Value::String(v.clone())))
+                .collect()
+        })
+        .collect();
+    let act = mtg::minutes::active_contract_uuids(&pdeals, linked.iter());
+    let targets =
+        mtg::minutes::select_targets(&ledger, &act, &done, since, mtg::minutes::newest_first());
+    eprintln!(
+        "[minutes targets] 対象の録画 {} / 読み終えた録画 {} / 読む録画 {}",
+        act.len(),
+        done.len(),
+        targets.len()
+    );
+    for r in &targets {
+        println!("{}", s(r, "uuid"));
+    }
 }

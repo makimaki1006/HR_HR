@@ -2,11 +2,15 @@
 //! (`extract_consulting.minimax_call_checked`・`minimax_gateway`・`minimax_quota`)。
 //!
 //! - モデルは `MINIMAX_MODEL` (既定 `MiniMax-M3`)、`max_tokens` 24000、`temperature` 0、`response_format` json_object。
-//! - 本文の `base_resp.status_code` まで見て成否を決める。429・5xx・529・通信の失敗・`base_resp` の失敗は待って
-//!   投げ直す (最大 5 回)。それ以外の HTTP の失敗はその場で諦める。
+//! - 本文の `base_resp.status_code` まで見て成否を決める。500・502・503・504・529・通信の失敗・`base_resp` の失敗は
+//!   待って投げ直す (最大 5 回)。429 は投げ直さず、その回はもう呼ばない。それ以外の HTTP の失敗はその場で諦める。
 //! - JSON が取り出せない・キーが半分以上違う・日本語以外が混ざったときは、プロンプトに一言足して投げ直す。
-//! - 1 週間の枠の残り (`GET /token_plan/remains`、枠は使わない) が下限 (`CONSULTING_MINIMAX_MIN_WEEKLY_PCT`、
-//!   既定 30) を切ったら、新しい件を投げない。読めないときは止めない (Python と同じ)。
+//! - 枠の歯止め (Python の `minimax_quota`、2026-12-24 のオーナー指示の形): 次のどれかで、その回はもう呼ばない。
+//!   投げる前の毎回 (`QUOTA_EVERY` に 1 回だけ読み直す) と、新しい件を投げる前に見る。
+//!   - 1 週間の枠の残り (`GET /token_plan/remains`、枠は使わない) が下限 (`CONSULTING_MINIMAX_MIN_WEEKLY_PCT`、既定 40) 未満
+//!   - 5 時間の枠の残りが下限 (`CONSULTING_MINIMAX_MIN_INTERVAL_PCT`、既定 30) 未満
+//!   - 残りを読めない
+//!   - MiniMax が 429 (利用の上限) を返した
 //! - 呼び出しの回数の上限 (`max_calls`) を超える呼び出しはしない (試しで回数を決めて回すため。0 は上限なし)。
 
 pub mod lang;
@@ -22,7 +26,9 @@ const DEFAULT_BASE_URL: &str = "https://api.minimax.io/v1";
 const MAX_TOKENS: u32 = 24000;
 const MAX_RETRIES: u32 = 5;
 /// 1 週間の枠の残りの下限 (%)
-const DEFAULT_MIN_WEEKLY_PCT: f64 = 30.0;
+const DEFAULT_MIN_WEEKLY_PCT: f64 = 40.0;
+/// 5 時間の枠の残りの下限 (%)
+const DEFAULT_MIN_INTERVAL_PCT: f64 = 30.0;
 /// 枠の残りを読み直す間隔
 const QUOTA_EVERY: Duration = Duration::from_secs(120);
 
@@ -33,6 +39,9 @@ pub struct MiniMax {
     base: String,
     pub model: String,
     min_weekly_pct: f64,
+    min_interval_pct: f64,
+    /// 429 (利用の上限) が返った。この回はもう呼ばない
+    hit: std::sync::atomic::AtomicBool,
     /// 呼び出しの回数の上限 (0 は上限なし)
     max_calls: u64,
     /// 送った回数 (失敗した試行も含む)
@@ -42,7 +51,8 @@ pub struct MiniMax {
     pub tokens_out: AtomicU64,
     /// 再試行・失敗の内訳 (Python の `MINIMAX_STATS`)
     pub stats: Mutex<Vec<(String, u64)>>,
-    quota: Mutex<Option<(Instant, Option<f64>)>>,
+    /// 最後に読んだ枠の残りから決めた、呼ばない理由 (呼んでよければ None)
+    quota: Mutex<Option<(Instant, Option<String>)>>,
 }
 
 fn env_text(k: &str) -> Option<String> {
@@ -72,6 +82,10 @@ impl MiniMax {
             min_weekly_pct: env_text("CONSULTING_MINIMAX_MIN_WEEKLY_PCT")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(DEFAULT_MIN_WEEKLY_PCT),
+            min_interval_pct: env_text("CONSULTING_MINIMAX_MIN_INTERVAL_PCT")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_MIN_INTERVAL_PCT),
+            hit: std::sync::atomic::AtomicBool::new(false),
             max_calls,
             calls: AtomicU64::new(0),
             tokens_in: AtomicU64::new(0),
@@ -100,6 +114,11 @@ impl MiniMax {
 
     /// 1 週間の枠の残り (%)。読めなければ None (枠は使わない)
     pub async fn weekly_remaining_percent(&self) -> Option<f64> {
+        self.remaining().await.ok().map(|(w, _)| w)
+    }
+
+    /// (1 週間の枠の残り %, 5 時間の枠の残り %)。読めなければ理由 (Python の `remaining`)
+    pub async fn remaining(&self) -> Result<(f64, Option<f64>), String> {
         let r = self
             .http
             .get(format!("{}/token_plan/remains", self.base))
@@ -107,45 +126,87 @@ impl MiniMax {
             .timeout(Duration::from_secs(20))
             .send()
             .await
-            .ok()?;
+            .map_err(|_| "通信の失敗".to_string())?;
+        let st = r.status().as_u16();
         let b = crate::mem_watch::read_body(crate::mem_watch::Peer::MiniMax, r)
             .await
-            .ok()?;
-        let d: Value = serde_json::from_slice(&b).ok()?;
+            .map_err(|_| "通信の失敗".to_string())?;
+        let d: Value =
+            serde_json::from_slice(&b).map_err(|_| format!("HTTP {st} / 本文が読めません"))?;
         let code = d.pointer("/base_resp/status_code");
         if !matches!(code, None | Some(Value::Null)) && code.and_then(Value::as_i64) != Some(0) {
-            return None;
+            return Err(format!(
+                "HTTP {st} / {}",
+                code.map(Value::to_string).unwrap_or_default()
+            ));
         }
-        let rows = d.get("model_remains").and_then(Value::as_array)?;
+        let num = |v: Option<&Value>| match v {
+            Some(Value::Number(n)) => n.as_f64(),
+            Some(Value::String(s)) => s.trim().parse().ok(),
+            _ => None,
+        };
+        let rows = d
+            .get("model_remains")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         let row = rows
             .iter()
             .find(|r| r.get("model_name").and_then(Value::as_str) == Some("general"))
-            .or_else(|| rows.first())?;
-        match row.get("current_weekly_remaining_percent")? {
-            Value::Number(n) => n.as_f64(),
-            Value::String(s) => s.trim().parse().ok(),
-            _ => None,
+            .or_else(|| rows.first());
+        let Some(weekly) = row.and_then(|r| num(r.get("current_weekly_remaining_percent"))) else {
+            return Err(format!("HTTP {st} / 残りの欄がありません"));
+        };
+        Ok((
+            weekly,
+            row.and_then(|r| num(r.get("current_interval_remaining_percent"))),
+        ))
+    }
+
+    /// 呼ばない理由。呼んでよければ None (Python の `reason_to_stop`)
+    pub async fn reason_to_stop(&self) -> Option<String> {
+        if self.hit.load(Ordering::Relaxed) {
+            return Some("MiniMax が利用の上限 (429) を返したため".into());
+        }
+        let g = |p: f64| format!("{p}").trim_end_matches(".0").to_string();
+        match self.remaining().await {
+            Err(why) => {
+                tracing::warn!(reason = %why, "consulting_sync: MiniMax の枠の残りを読めませんでした。MiniMax の段を止めます");
+                Some("MiniMax の枠の残りを読めないため".into())
+            }
+            Ok((w, _)) if w < self.min_weekly_pct => Some(format!(
+                "MiniMax の 1 週間の枠の残りが {}% で、下限 {}% を切ったため",
+                g(w),
+                g(self.min_weekly_pct)
+            )),
+            Ok((_, Some(i))) if i < self.min_interval_pct => Some(format!(
+                "MiniMax の 5 時間の枠の残りが {}% で、下限 {}% を切ったため",
+                g(i),
+                g(self.min_interval_pct)
+            )),
+            Ok(_) => None,
         }
     }
 
-    /// (残りが下限を切ったか, 残り %)。読めなければ (false, None)
-    pub async fn low(&self) -> (bool, Option<f64>) {
-        let pct = self.weekly_remaining_percent().await;
-        (pct.is_some_and(|p| p < self.min_weekly_pct), pct)
+    /// 新しい件を投げてよいか。残りは `QUOTA_EVERY` に 1 回だけ読む (Python の `ok`)
+    pub async fn ok(&self) -> bool {
+        self.stop_reason().await.is_none()
     }
 
-    /// 新しい件を投げてよいか (残りは `QUOTA_EVERY` に 1 回だけ読む。読めなければ投げてよい)
-    pub async fn ok(&self) -> bool {
-        let cached = *self.quota.lock().expect("quota");
-        let pct = match cached {
-            Some((at, pct)) if at.elapsed() < QUOTA_EVERY => pct,
+    /// 今の呼ばない理由 (`QUOTA_EVERY` に 1 回だけ読み直す)
+    pub async fn stop_reason(&self) -> Option<String> {
+        if self.hit.load(Ordering::Relaxed) {
+            return Some("MiniMax が利用の上限 (429) を返したため".into());
+        }
+        let cached = self.quota.lock().expect("quota").clone();
+        match cached {
+            Some((at, why)) if at.elapsed() < QUOTA_EVERY => why,
             _ => {
-                let pct = self.weekly_remaining_percent().await;
-                *self.quota.lock().expect("quota") = Some((Instant::now(), pct));
-                pct
+                let why = self.reason_to_stop().await;
+                *self.quota.lock().expect("quota") = Some((Instant::now(), why.clone()));
+                why
             }
-        };
-        pct.is_none_or(|p| p >= self.min_weekly_pct)
+        }
     }
 
     /// 呼んで、使える JSON を返す。使えなければ None (理由は `stats` に数える)。
@@ -162,6 +223,10 @@ impl MiniMax {
         for i in 0..MAX_RETRIES {
             if self.exhausted() {
                 self.count("回数の上限");
+                return None;
+            }
+            // 枠の歯止め (Python の `MQ.blocked()`。投げ直す前にも見る)
+            if !self.ok().await {
                 return None;
             }
             self.calls.fetch_add(1, Ordering::Relaxed);
@@ -192,7 +257,13 @@ impl MiniMax {
                 }
             };
             let st = r.status().as_u16();
-            if [429, 500, 502, 503, 504, 529].contains(&st) {
+            if st == 429 {
+                // 利用の上限。この回はもう呼ばない (Python の `MQ.hit_limit()`。2026-12-24)
+                self.count("HTTP429");
+                self.hit.store(true, Ordering::Relaxed);
+                return None;
+            }
+            if [500, 502, 503, 504, 529].contains(&st) {
                 self.count(&format!("HTTP{st}"));
                 wait((3.0 * (i + 1) as f64).min(20.0)).await;
                 continue;

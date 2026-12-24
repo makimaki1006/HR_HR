@@ -544,12 +544,19 @@ pub fn active_contract_uuids<'a>(
     out
 }
 
-/// 読む録画 (台帳の行のうち、`since` 以降・対象・未読。古い順)
+/// 新しい順に読むか (Python は夜の更新の中では `CONSULTING_MTG_NEWEST_FIRST=1` のときだけ新しい順。Mac の夜の更新は 1)
+pub fn newest_first() -> bool {
+    std::env::var("CONSULTING_MTG_NEWEST_FIRST").ok().as_deref() == Some("1")
+}
+
+/// 読む録画 (台帳の行のうち、`since` 以降・対象・未読)。開いた日時の古い順、`newest` なら新しい順。
+/// 同じ日時は台帳の並びのまま (Python の `sort(reverse=...)` と同じく安定)
 pub fn select_targets(
     ledger: &[Value],
     act: &[(String, String)],
     done: &HashSet<String>,
     since: &str,
+    newest: bool,
 ) -> Vec<Value> {
     let act: HashSet<&str> = act.iter().map(|(u, _)| u.as_str()).collect();
     let mut rows: Vec<Value> = ledger
@@ -562,7 +569,11 @@ pub fn select_targets(
         })
         .cloned()
         .collect();
-    rows.sort_by_key(|r| s(r, "start_jst"));
+    if newest {
+        rows.sort_by_key(|r| std::cmp::Reverse(s(r, "start_jst")));
+    } else {
+        rows.sort_by_key(|r| s(r, "start_jst"));
+    }
     rows
 }
 
@@ -916,9 +927,12 @@ mod tests {
             json!({"uuid": "x", "start_jst": "2026-11-01 10:00"}),
         ];
         let done: HashSet<String> = HashSet::new();
-        assert_eq!(select_targets(&ledger, &act, &done, "2026-11-01").len(), 1);
+        assert_eq!(
+            select_targets(&ledger, &act, &done, "2026-11-01", false).len(),
+            1
+        );
         let done: HashSet<String> = ["a".to_string()].into();
-        assert!(select_targets(&ledger, &act, &done, "2026-11-01").is_empty());
+        assert!(select_targets(&ledger, &act, &done, "2026-11-01", false).is_empty());
     }
 
     #[test]

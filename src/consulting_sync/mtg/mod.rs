@@ -570,7 +570,13 @@ pub async fn build_c4(
         super::mark("c4.minutes");
         let pdeals = super::calls::pdeals(input.deals_table);
         let act = minutes::active_contract_uuids(&pdeals, linked.iter().map(|r| &r.cells));
-        let targets = minutes::select_targets(&lo.ledger, &act, &done, &out.mtg_since);
+        let targets = minutes::select_targets(
+            &lo.ledger,
+            &act,
+            &done,
+            &out.mtg_since,
+            minutes::newest_first(),
+        );
         out.stats
             .insert("MTG の内容を読む対象".into(), targets.len().to_string());
         let mo = minutes::run(&z, run.mm, targets, &run.cfg).await;
