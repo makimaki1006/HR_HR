@@ -1,6 +1,8 @@
 //! Read-only job management. Existing HubSpot associations remain the source of truth.
 #[path = "job_copy_live/apply_reasons.rs"]
 mod apply_reasons;
+/// 日本語の質問に答える画面 (/app/ask)。
+pub mod ask;
 #[path = "job_copy_live/recent_changes.rs"]
 mod recent_changes;
 #[path = "job_copy_live/report_snapshot.rs"]
@@ -256,6 +258,8 @@ pub struct JobReadService {
     /// 案件ページの応募の読み込み（案件の全求人の分）と会社の案件の応答（5 分、全員で共有）。
     /// 案件を開き直す・タブを行き来するたびに HubSpot を読まない（2026-12-08 負荷試験の結果から）。
     pub(super) page_cache: Arc<PageCache>,
+    /// 「質問に答える」の、直近に読んだ期間の応募 (プロセス内だけ)。
+    ask_applications: Arc<listings::tools::applied::Cache>,
 }
 
 /// 案件ページの読み取りの短いキャッシュ（鍵 → 読んだ時刻と応答）。単一インスタンス前提。
@@ -344,6 +348,7 @@ impl JobReadService {
             detail_cache: Arc::default(),
             applicants: Arc::default(),
             page_cache: Arc::default(),
+            ask_applications: Arc::default(),
         }
     }
     /// The HubSpot client (the image bridge's operator writes wait on its gateway too).
@@ -2354,6 +2359,7 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         .merge(saved_notes::router())
         .merge(transfer::router())
         .merge(report_slides::router())
+        .merge(ask::router())
         .layer(Extension(access))
 }
 

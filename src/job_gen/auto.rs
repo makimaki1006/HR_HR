@@ -59,20 +59,20 @@ const FACT_LABELS: [(&str, &str); 8] = [
 /// 考える量。どの工程も「深く」を明示する (既定のままだと 9 分考えて答えが空になることがあった。
 /// 浅くすると英語や記号が混じり、考えさせないと長い MTG から料金の話などを拾った。12-15 実測)。
 #[derive(Clone, Copy)]
-pub(super) enum Think {
-    #[allow(dead_code)]
+pub(crate) enum Think {
+    /// 短い質問の読み取り（`ask`）だけで使う。
     Off,
     High,
 }
 
-pub(super) struct MiniMax {
+pub(crate) struct MiniMax {
     http: reqwest::Client,
     key: String,
     model: String,
 }
 
 impl MiniMax {
-    pub(super) fn from_env() -> Option<Self> {
+    pub(crate) fn from_env() -> Option<Self> {
         let key = std::env::var("MINIMAX_API_KEY").ok()?.trim().to_string();
         if key.is_empty() {
             return None;
@@ -89,7 +89,7 @@ impl MiniMax {
 
     /// 1 回の呼び出し。MiniMax はときどき 1 回の応答が数分以上止まる (12-15、初稿 1 件で 19.5 分)。
     /// HEDGE_AFTER たっても返らなければ同じ依頼をもう 1 本送り、先に返った答えを使う。
-    pub(super) async fn chat(&self, prompt: &str, think: Think) -> Result<String, String> {
+    pub(crate) async fn chat(&self, prompt: &str, think: Think) -> Result<String, String> {
         let t0 = Instant::now();
         let first = self.chat_once(prompt, think);
         tokio::pin!(first);

@@ -1,0 +1,666 @@
+//! 応募が来ている求人。
+//!
+//! 応募の日は、案件管理と同じく応募日（空なら記録が作られた日、日本時間）。氏名・電話・メールを読まないので、
+//! 同じ人の 2 件目以降は除いていない（案件管理の画面は除く）。
+use super::*;
+
+/// 1 回に読める期間の上限（日）。
+pub(crate) const MAX_DAYS: i64 = 92;
+/// 応募の読み取りを使い回す時間。同じ期間・その中に入る期間は HubSpot を読まない。
+const APPS_TTL: Duration = Duration::from_secs(10 * 60);
+/// 「応募受付」のステージ（一次対応・採用管理の 2 つのパイプライン）。
+const RECEIVED: [&str; 2] = ["1343099551", "1480130154"];
+/// コンサル側の「未対応案件」のステージ。
+const UNHANDLED: &str = "1470659590";
+/// HRハッカーの応募の記録が HubSpot に無い期間（2026-12-24 に確かめた）。
+const HRH_GAP: ((i32, u32, u32), (i32, u32, u32)) = ((2026, 2, 1), (2026, 3, 31));
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ContractState {
+    /// 契約中
+    Active,
+    /// 満了日は過ぎたが、ステージは契約中のまま
+    Expired,
+    /// 契約が終わった先
+    Ended,
+    /// 納品管理の契約に結び付いていない
+    Unlinked,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct AppliedQuery {
+    /// 期間 (YYYY-MM-DD)。無ければ直近 7 日と直近 30 日の両方。
+    pub(crate) from: Option<String>,
+    pub(crate) to: Option<String>,
+    /// 担当コンサルの名前の一部。「me」は質問した本人。
+    pub(crate) owner: Option<String>,
+    /// 候補から選んだ担当。
+    pub(crate) owner_id: Option<String>,
+    pub(crate) company: Option<String>,
+    pub(crate) occupation: Option<String>,
+    /// hrh / airwork / reclogi
+    pub(crate) media: Vec<String>,
+    pub(crate) prefecture: Vec<String>,
+    /// 空なら絞らない（答えの見出しは契約中の数）。
+    pub(crate) contract: Vec<ContractState>,
+    /// 掲載中 / 掲載終了
+    pub(crate) publication: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+pub(crate) struct AppliedWindow {
+    pub(crate) label: String,
+    pub(crate) from: String,
+    pub(crate) to: String,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, TS)]
+pub(crate) struct AppliedCount {
+    pub(crate) listings: usize,
+    /// 求人ごとの応募の合計（2 つの求人に付いた応募は 2 回数える）。
+    pub(crate) applications: usize,
+    pub(crate) companies: usize,
+    /// 段階が「応募受付」のままの数（一次対応の要否によらない）。
+    pub(crate) received: usize,
+    /// そのうち一次対応が「必要」のもの。
+    pub(crate) received_needed: usize,
+    /// コンサル側の「未対応案件」の数。
+    pub(crate) unhandled: usize,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+pub(crate) struct AppliedGroup {
+    pub(crate) contract: ContractState,
+    /// `windows` と同じ順。
+    pub(crate) counts: Vec<AppliedCount>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+pub(crate) struct AppliedRow {
+    pub(crate) id: String,
+    pub(crate) url: String,
+    pub(crate) contract: ContractState,
+    pub(crate) company: String,
+    pub(crate) occupation: Option<String>,
+    pub(crate) title: Option<String>,
+    pub(crate) place: Option<String>,
+    pub(crate) media: String,
+    pub(crate) publication: Option<String>,
+    /// `windows` と同じ順の応募の数。
+    pub(crate) counts: Vec<usize>,
+    pub(crate) last: String,
+    pub(crate) owner: Option<String>,
+    pub(crate) received: usize,
+    pub(crate) unhandled: usize,
+    pub(crate) expires: Option<String>,
+    pub(crate) deal_name: Option<String>,
+    pub(crate) deal_url: Option<String>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, TS)]
+pub(crate) struct AppliedAnswer {
+    /// 短い期間から順。
+    pub(crate) windows: Vec<AppliedWindow>,
+    pub(crate) groups: Vec<AppliedGroup>,
+    pub(crate) rows: Vec<AppliedRow>,
+    /// 担当の名前が複数の人に当たったとき。空でなければ数えていない。
+    pub(crate) owner_choices: Vec<AskChoice>,
+    /// 使った条件（画面に出す文）。
+    pub(crate) conditions: Vec<String>,
+    /// 答えの文に必ず出す、データの穴の断り。
+    pub(crate) warning: Option<String>,
+    pub(crate) notes: Vec<String>,
+    /// 応募を読んだ時刻と、求人の一覧の時点。
+    pub(crate) applications_at: String,
+    pub(crate) listings_at: String,
+}
+
+/// 応募 1 件（ID・日・段階・結び付いた求人だけ）。
+#[derive(Clone, Debug)]
+struct App {
+    day: NaiveDate,
+    received: bool,
+    needed: bool,
+    unhandled: bool,
+    listings: Vec<String>,
+}
+struct Window {
+    from: NaiveDate,
+    to: NaiveDate,
+    at: Instant,
+    read_at: String,
+    apps: Arc<Vec<App>>,
+}
+/// 直近に読んだ期間の応募。プロセス内だけ・1 つだけ。
+#[derive(Default)]
+pub(in crate::handlers::job_copy_live) struct Cache(tokio::sync::Mutex<Option<Window>>);
+
+fn epoch_ms(day: NaiveDate) -> i64 {
+    day.and_time(chrono::NaiveTime::MIN)
+        .and_utc()
+        .timestamp_millis()
+}
+/// 応募日（日付。UTC 0 時で持つ）が期間内か、応募日が空で作成日（日本時間）が期間内。
+fn search_body(from: NaiveDate, to: NaiveDate, after: Option<&str>) -> Value {
+    const JST_MS: i64 = 9 * 3600 * 1000;
+    let mut body = json!({
+        "filterGroups": [
+            {"filters": [{"propertyName": "yingmuri", "operator": "BETWEEN",
+                "value": epoch_ms(from).to_string(), "highValue": epoch_ms(to).to_string()}]},
+            {"filters": [
+                {"propertyName": "yingmuri", "operator": "NOT_HAS_PROPERTY"},
+                {"propertyName": "hs_createdate", "operator": "BETWEEN",
+                 "value": (epoch_ms(from) - JST_MS).to_string(),
+                 "highValue": (epoch_ms(to + Days::new(1)) - JST_MS - 1).to_string()}
+            ]}
+        ],
+        // 氏名・電話・メールは読まない。
+        "properties": ["yingmuri", "hs_createdate", "hs_pipeline_stage", "ichijitaiounoumu"],
+        "sorts": [{"propertyName": "hs_object_id", "direction": "ASCENDING"}],
+        "limit": 200
+    });
+    if let Some(after) = after {
+        body["after"] = json!(after);
+    }
+    body
+}
+async fn fetch(
+    service: &JobReadService,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<Vec<App>, ToolError> {
+    let mut records: BTreeMap<String, Record> = BTreeMap::new();
+    let mut after: Option<String> = None;
+    loop {
+        let data = service
+            .hs
+            .search("0-421", search_body(from, to, after.as_deref()))
+            .await
+            .map_err(client_error)?;
+        if data["total"].as_u64().unwrap_or(0) > 10_000 {
+            return Err(ToolError::Cannot(
+                "この期間の応募が 1 万件を超えるため数えられません。期間を短くしてください。"
+                    .into(),
+            ));
+        }
+        let page: Page =
+            serde::Deserialize::deserialize(&data).map_err(|_| fail("hubspot_invalid_response"))?;
+        records.extend(page.results.into_iter().map(|r| (r.id.clone(), r)));
+        let next = page.paging.and_then(|p| p.next).map(|n| n.after);
+        if next.is_some() && next == after {
+            return Err(fail("hubspot_invalid_response").into());
+        }
+        after = next;
+        if after.is_none() {
+            break;
+        }
+    }
+    let ids: Vec<String> = records.keys().cloned().collect();
+    let mut linked = service.association_map("0-421", &ids, "0-420").await?;
+    Ok(records
+        .into_iter()
+        .filter_map(|(id, r)| {
+            let day = r
+                .application_day()
+                .and_then(|(d, _)| owner_todo::date(&d))?;
+            let stage = r.value("hs_pipeline_stage").unwrap_or("");
+            Some(App {
+                day,
+                received: RECEIVED.contains(&stage),
+                needed: r.value("ichijitaiounoumu") == Some("必要"),
+                unhandled: stage == UNHANDLED,
+                listings: linked.remove(&id).unwrap_or_default(),
+            })
+        })
+        .filter(|a| a.day >= from && a.day <= to)
+        .collect())
+}
+/// 期間の応募。10 分以内に読んだ期間に入っていれば使い回す。同時の要求は 1 本にまとまる。
+async fn applications(
+    service: &JobReadService,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<(Arc<Vec<App>>, String), ToolError> {
+    let mut slot = service.ask_applications.0.lock().await;
+    if let Some(w) = slot
+        .as_ref()
+        .filter(|w| w.at.elapsed() < APPS_TTL && w.from <= from && w.to >= to)
+    {
+        return Ok((w.apps.clone(), w.read_at.clone()));
+    }
+    // 終わりが今日までの短い期間は、続けて聞かれやすい直近 30 日をまとめて読む。
+    let today = today();
+    let month = today - Days::new(29);
+    let (from, to) = if from >= month && to <= today {
+        (month, today)
+    } else {
+        (from, to)
+    };
+    let apps = Arc::new(fetch(service, from, to).await?);
+    let read_at = chrono::Utc::now().to_rfc3339();
+    *slot = Some(Window {
+        from,
+        to,
+        at: Instant::now(),
+        read_at: read_at.clone(),
+        apps: apps.clone(),
+    });
+    Ok((apps, read_at))
+}
+
+/// 数える期間。指定が無ければ直近 7 日と 30 日（今日を含む）。
+fn windows(
+    query: &AppliedQuery,
+    today: NaiveDate,
+) -> Result<Vec<(String, NaiveDate, NaiveDate)>, ToolError> {
+    let last = |n: u64| (format!("直近{n}日"), today - Days::new(n - 1), today);
+    if query.from.is_none() && query.to.is_none() {
+        return Ok(vec![last(7), last(30)]);
+    }
+    let day = |v: &Option<String>| v.as_deref().and_then(owner_todo::date);
+    let to = day(&query.to).unwrap_or(today).min(today);
+    let from = day(&query.from).unwrap_or(to);
+    if from > to {
+        return Err(ToolError::Cannot(
+            "期間の始まりが終わり（または今日）より後になっています。".into(),
+        ));
+    }
+    let days = (to - from).num_days() + 1;
+    if days > MAX_DAYS {
+        return Err(ToolError::Cannot(format!(
+            "一度に数えられる期間は {MAX_DAYS} 日までです。期間を短くしてください。"
+        )));
+    }
+    let label = if from == to {
+        to.format("%-m/%-d").to_string()
+    } else if to == today {
+        format!("直近{days}日")
+    } else {
+        format!("{}〜{}", from.format("%-m/%-d"), to.format("%-m/%-d"))
+    };
+    Ok(vec![(label, from, to)])
+}
+
+fn squeeze(v: &str) -> String {
+    let v: String = v.chars().filter(|c| !c.is_whitespace()).collect();
+    ["さん", "氏", "様"]
+        .iter()
+        .find_map(|s| v.strip_suffix(s))
+        .unwrap_or(&v)
+        .to_owned()
+}
+/// 担当の名前 → 担当者。取引の担当コンサルになっている人の中から探す。
+fn owner_of(
+    query: &AppliedQuery,
+    base: &Base,
+    owners: &[owner_todo::Owner],
+    email: &str,
+) -> Result<Result<Option<owner_todo::Owner>, Vec<AskChoice>>, ToolError> {
+    if let Some(id) = &query.owner_id {
+        return owners
+            .iter()
+            .find(|o| &o.id == id)
+            .cloned()
+            .map(|o| Ok(Some(o)))
+            .ok_or_else(|| ToolError::Cannot("選んだ担当が見つかりません。".into()));
+    }
+    let Some(word) = query
+        .owner
+        .as_deref()
+        .map(squeeze)
+        .filter(|w| !w.is_empty())
+    else {
+        return Ok(Ok(None));
+    };
+    let mut load: HashMap<&str, usize> = HashMap::new();
+    for d in base.index.deals.iter().filter(|d| Base::active(d)) {
+        if let Some(id) = d.assignment.consultant.as_deref() {
+            *load.entry(id).or_default() += 1;
+        }
+    }
+    let hits: Vec<&owner_todo::Owner> = if word == "me" {
+        owners.iter().filter(|o| o.is_email(email)).collect()
+    } else {
+        owners
+            .iter()
+            .filter(|o| load.contains_key(o.id.as_str()) && squeeze(&o.name).contains(&word))
+            .collect()
+    };
+    match hits.as_slice() {
+        [one] => Ok(Ok(Some((*one).clone()))),
+        [] if word == "me" => Err(ToolError::Cannot(
+            "ログインしている方の担当者情報が見つかりません。担当の名前を入れて聞いてください。"
+                .into(),
+        )),
+        [] => Err(ToolError::Cannot(format!(
+            "担当コンサル「{word}」が見つかりません（契約中の取引を持つ人から探しました）。"
+        ))),
+        many => Ok(Err(many
+            .iter()
+            .map(|o| AskChoice {
+                id: o.id.clone(),
+                label: o.name.clone(),
+                note: format!(
+                    "契約中の取引 {}件",
+                    load.get(o.id.as_str()).copied().unwrap_or(0)
+                ),
+            })
+            .collect())),
+    }
+}
+
+pub(crate) fn media_label(media: &str) -> &'static str {
+    match media {
+        "hrh" => "HRハッカー",
+        "airwork" => "AirWork",
+        _ => "リクロジ",
+    }
+}
+pub(crate) fn contract_label(state: ContractState) -> &'static str {
+    match state {
+        ContractState::Active => "契約中",
+        ContractState::Expired => "満了日は過ぎたが契約中のステージ",
+        ContractState::Ended => "契約が終わった先",
+        ContractState::Unlinked => "契約に結び付いていない",
+    }
+}
+
+#[derive(Default)]
+struct Tally {
+    counts: Vec<usize>,
+    received: Vec<usize>,
+    needed: Vec<usize>,
+    unhandled: Vec<usize>,
+    last: Option<NaiveDate>,
+}
+/// 応募が来ている求人を数える。
+pub(crate) async fn run(
+    service: &JobReadService,
+    query: &AppliedQuery,
+    email: &str,
+) -> Result<AppliedAnswer, ToolError> {
+    let today = today();
+    let windows = windows(query, today)?;
+    let base = Base::load(service).await?;
+    let owners = owner_todo::owners(service).await?;
+    let owner = match owner_of(query, &base, &owners, email)? {
+        Ok(owner) => owner,
+        Err(choices) => {
+            return Ok(AppliedAnswer {
+                owner_choices: choices,
+                ..Default::default()
+            })
+        }
+    };
+    let from = windows.iter().map(|w| w.1).min().unwrap_or(today);
+    let to = windows.iter().map(|w| w.2).max().unwrap_or(today);
+    let (apps, read_at) = applications(service, from, to).await?;
+    Ok(count(
+        &base,
+        &owners,
+        owner.as_ref(),
+        query,
+        &windows,
+        &apps,
+        read_at,
+        today,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn count(
+    base: &Base,
+    owners: &[owner_todo::Owner],
+    owner: Option<&owner_todo::Owner>,
+    query: &AppliedQuery,
+    windows: &[(String, NaiveDate, NaiveDate)],
+    apps: &[App],
+    read_at: String,
+    today: NaiveDate,
+) -> AppliedAnswer {
+    let n = windows.len();
+    let mut tally: HashMap<&str, Tally> = HashMap::new();
+    let mut no_listing = 0;
+    for app in apps {
+        let inside: Vec<bool> = windows
+            .iter()
+            .map(|(_, from, to)| app.day >= *from && app.day <= *to)
+            .collect();
+        if !inside.contains(&true) {
+            continue;
+        }
+        no_listing += usize::from(app.listings.is_empty());
+        for id in &app.listings {
+            let t = tally.entry(id.as_str()).or_insert_with(|| Tally {
+                counts: vec![0; n],
+                received: vec![0; n],
+                needed: vec![0; n],
+                unhandled: vec![0; n],
+                last: None,
+            });
+            for (i, _) in inside.iter().enumerate().filter(|(_, v)| **v) {
+                t.counts[i] += 1;
+                t.received[i] += usize::from(app.received);
+                t.needed[i] += usize::from(app.received && app.needed);
+                t.unhandled[i] += usize::from(app.unhandled);
+            }
+            t.last = t.last.max(Some(app.day));
+        }
+    }
+    let names: HashMap<&str, &str> = owners
+        .iter()
+        .map(|o| (o.id.as_str(), o.name.as_str()))
+        .collect();
+    let mut rows = vec![];
+    let mut groups: Vec<(AppliedGroup, Vec<BTreeSet<String>>)> = [
+        ContractState::Active,
+        ContractState::Expired,
+        ContractState::Ended,
+        ContractState::Unlinked,
+    ]
+    .into_iter()
+    .map(|contract| {
+        (
+            AppliedGroup {
+                contract,
+                counts: vec![AppliedCount::default(); n],
+            },
+            vec![BTreeSet::new(); n],
+        )
+    })
+    .collect();
+    let mut found = BTreeSet::new();
+    for row in &base.index.records {
+        let Some(t) = tally.get(row.id.as_str()) else {
+            continue;
+        };
+        found.insert(row.id.as_str());
+        let contract = base.contract(row);
+        let expires = contract
+            .and_then(|c| c.deal.assignment.contract_expiration_date.as_deref())
+            .and_then(owner_todo::date);
+        let state = match contract {
+            None => ContractState::Unlinked,
+            Some(c) if !c.active => ContractState::Ended,
+            // 満了日が空の取引は、過ぎたとは言えないので契約中に入れる。
+            Some(_) if expires.is_some_and(|d| d < today) => ContractState::Expired,
+            Some(_) => ContractState::Active,
+        };
+        let deal = contract.map(|c| c.deal);
+        let consultant = deal.and_then(|d| d.assignment.consultant.as_deref());
+        if (!query.contract.is_empty() && !query.contract.contains(&state))
+            || (!query.media.is_empty() && !query.media.iter().any(|m| m == row.media))
+            || (!query.prefecture.is_empty()
+                && !row
+                    .prefecture
+                    .as_ref()
+                    .is_some_and(|p| query.prefecture.contains(p)))
+            || query
+                .publication
+                .as_deref()
+                .is_some_and(|p| row.publication_status.as_deref() != Some(p))
+            || owner.is_some_and(|o| consultant != Some(o.id.as_str()))
+            || query
+                .company
+                .as_deref()
+                .is_some_and(|w| !deal.is_some_and(|d| base.company_matches(d, w)))
+            || query
+                .occupation
+                .as_deref()
+                .is_some_and(|w| !occupation::matches(row, w))
+        {
+            continue;
+        }
+        let company = deal.map_or_else(|| "（契約に結び付いていない）".into(), |d| base.company(d));
+        let company_key = deal.map(|d| {
+            base.company_id(d)
+                .map_or_else(|| format!("取引{}", d.id), str::to_owned)
+        });
+        let (group, companies) = groups
+            .iter_mut()
+            .find(|(g, _)| g.contract == state)
+            .expect("すべての契約の状態を並べてある");
+        for (i, c) in group.counts.iter_mut().enumerate() {
+            if t.counts[i] == 0 {
+                continue;
+            }
+            c.listings += 1;
+            c.applications += t.counts[i];
+            c.received += t.received[i];
+            c.received_needed += t.needed[i];
+            c.unhandled += t.unhandled[i];
+            if let Some(key) = &company_key {
+                companies[i].insert(key.clone());
+            }
+        }
+        rows.push(AppliedRow {
+            id: row.id.clone(),
+            url: listing_url(&row.id),
+            contract: state,
+            company,
+            occupation: occupation::label(row).map(str::to_owned),
+            title: row.title.clone(),
+            place: row.summary.location.clone(),
+            media: media_label(row.media).into(),
+            publication: row.publication_status.clone(),
+            counts: t.counts.clone(),
+            last: t.last.map(|d| d.to_string()).unwrap_or_default(),
+            owner: consultant
+                .and_then(|id| names.get(id))
+                .map(|n| (*n).to_owned()),
+            received: t.received[n - 1],
+            unhandled: t.unhandled[n - 1],
+            expires: expires.map(|d| d.to_string()),
+            deal_name: deal.and_then(|d| d.name.clone()),
+            deal_url: deal.map(|d| deal_url(&d.id)),
+        });
+    }
+    let order = |c: ContractState| groups.iter().position(|(g, _)| g.contract == c);
+    rows.sort_by(|a, b| {
+        (order(a.contract), &b.counts, &b.last, &a.id).cmp(&(
+            order(b.contract),
+            &a.counts,
+            &a.last,
+            &b.id,
+        ))
+    });
+    let groups: Vec<AppliedGroup> = groups
+        .into_iter()
+        .map(|(mut g, companies)| {
+            for (c, names) in g.counts.iter_mut().zip(companies) {
+                c.companies = names.len();
+            }
+            g
+        })
+        .filter(|g| query.contract.is_empty() || query.contract.contains(&g.contract))
+        .collect();
+
+    let mut conditions = vec![];
+    if let Some(o) = owner {
+        conditions.push(format!("担当コンサル: {}", o.name));
+    }
+    if let Some(v) = &query.company {
+        let companies: BTreeSet<&str> = rows.iter().map(|r| r.company.as_str()).collect();
+        conditions.push(match companies.len() {
+            0 => format!("会社名か取引名に「{v}」を含む"),
+            _ => format!(
+                "会社名か取引名に「{v}」を含む（{}{}）",
+                companies
+                    .iter()
+                    .take(5)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join("、"),
+                if companies.len() > 5 { " など" } else { "" }
+            ),
+        });
+    }
+    if let Some(v) = &query.occupation {
+        conditions.push(format!(
+            "職種か求人名に「{v}」を含む、または職種の区分が「{v}」"
+        ));
+    }
+    if !query.media.is_empty() {
+        let names: Vec<_> = query.media.iter().map(|m| media_label(m)).collect();
+        conditions.push(format!("媒体: {}", names.join("・")));
+    }
+    if !query.prefecture.is_empty() {
+        conditions.push(format!("勤務地: {}", query.prefecture.join("・")));
+    }
+    if !query.contract.is_empty() {
+        let names: Vec<_> = query.contract.iter().map(|c| contract_label(*c)).collect();
+        conditions.push(format!("契約: {}", names.join("・")));
+    }
+    if let Some(v) = &query.publication {
+        conditions.push(format!("求人の状態: {v}"));
+    }
+
+    let mut notes = vec![
+        "応募日が空の応募は、HubSpot に記録ができた日で数えています。".to_owned(),
+        "同じ人の 2 回目以降の応募も数えています（氏名や電話を読まないため）。案件管理の画面より少し多く出ることがあります。".into(),
+        "「受付のまま」は、段階が「応募受付」から動いていない数です。対応したあとに段階を動かしていない応募も入ります。".into(),
+        "アイデム・ブルルの求人は HubSpot に無いため、入っていません。".into(),
+    ];
+    let day = |(y, m, d): (i32, u32, u32)| NaiveDate::from_ymd_opt(y, m, d).unwrap_or(today);
+    let warning = windows
+        .iter()
+        .any(|(_, from, to)| *from <= day(HRH_GAP.1) && *to >= day(HRH_GAP.0))
+        .then(|| {
+            "2026年2〜3月は、HRハッカーの応募の記録が HubSpot にありません。この期間の数は実際より少なく出ています。".to_owned()
+        });
+    if no_listing > 0 {
+        notes.push(format!(
+            "求人に結び付いていない応募が期間内に {no_listing}件あり、入っていません。"
+        ));
+    }
+    let missing = tally.keys().filter(|id| !found.contains(*id)).count();
+    if missing > 0 {
+        notes.push(format!(
+            "応募はあるが、求人の一覧（{} 時点）にまだ無い求人が {missing}件あり、入っていません。",
+            jst_minute(&base.index.built_at)
+        ));
+    }
+    AppliedAnswer {
+        windows: windows
+            .iter()
+            .map(|(label, from, to)| AppliedWindow {
+                label: label.clone(),
+                from: from.to_string(),
+                to: to.to_string(),
+            })
+            .collect(),
+        groups,
+        rows,
+        owner_choices: vec![],
+        conditions,
+        warning,
+        notes,
+        applications_at: read_at,
+        listings_at: base.index.built_at.clone(),
+    }
+}
+/// 「12/24 16:05」（日本時間）。
+pub(super) fn jst_minute(at: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(at)
+        .ok()
+        .zip(chrono::FixedOffset::east_opt(9 * 3600))
+        .map(|(t, jst)| t.with_timezone(&jst).format("%-m/%-d %H:%M").to_string())
+        .unwrap_or_default()
+}

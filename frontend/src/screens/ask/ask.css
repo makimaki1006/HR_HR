@@ -1,0 +1,64 @@
+/* 質問の画面。.ask-page の中だけに効かせる。求人チェックと同じ、紙のレポートに寄せた配色。 */
+body:has(> #app-root > .ask-page) { margin: 0; }
+.ask-page {
+  --ask-line: #d9d5cc;
+  --ask-muted: #6a6f76;
+  --ask-ink: #23272c;
+  --ask-blue: #24517c;
+  min-height: 100vh;
+  padding: 32px 24px 64px;
+  background: #efece5;
+  color: var(--ask-ink);
+  font-family: -apple-system, BlinkMacSystemFont, "Hiragino Kaku Gothic ProN", "Yu Gothic", Meiryo, sans-serif;
+  font-size: 14px;
+  line-height: 1.7;
+  font-variant-numeric: tabular-nums;
+}
+.ask-page *, .ask-page *::before, .ask-page *::after { box-sizing: border-box; }
+.ask-page h1, .ask-page h2, .ask-page p, .ask-page ul { margin: 0; }
+.ask-page a { color: var(--ask-blue); }
+.ask-page :is(a, button, input):focus-visible { outline: 2px solid var(--ask-blue); outline-offset: 2px; }
+.ask-page button { font: inherit; cursor: pointer; }
+.ask-page button:disabled { cursor: default; opacity: 0.55; }
+.ask-sheet { max-width: 1240px; margin: 0 auto; padding: 32px 40px 48px; background: #fffefb; border: 1px solid var(--ask-line); }
+.ask-nav { font-size: 13px; }
+.ask-page h1 { margin-top: 12px; font-size: 24px; line-height: 1.4; }
+.ask-page h2 { font-size: 15px; }
+.ask-form { margin-top: 20px; }
+.ask-form label { display: block; margin-bottom: 4px; color: var(--ask-muted); font-size: 13px; }
+.ask-line { display: flex; gap: 8px; }
+.ask-line input { flex: 1; min-width: 0; padding: 10px 12px; border: 1px solid #a8a398; border-radius: 4px; background: #fff; color: inherit; font: inherit; font-size: 16px; }
+.ask-line button { padding: 0 24px; border: 1px solid var(--ask-blue); border-radius: 4px; background: var(--ask-blue); color: #fff; }
+.ask-examples { margin-top: 16px; color: var(--ask-muted); font-size: 13px; }
+.ask-examples ul { padding: 0; list-style: none; }
+.ask-examples button { padding: 3px 0; border: 0; background: none; color: var(--ask-blue); text-align: left; text-decoration: underline; text-underline-offset: 3px; }
+.ask-progress { min-height: 24px; margin-top: 12px; color: var(--ask-muted); }
+.ask-error, .ask-warn { margin-top: 8px; padding: 8px 12px; border: 1px solid #b98a3a; background: #fbf4e4; }
+.ask-answer { margin-top: 12px; font-size: 16px; line-height: 1.8; }
+.ask-answer p:first-child { font-size: 18px; font-weight: 600; }
+.ask-answer p + p { margin-top: 6px; }
+.ask-choices { margin-top: 12px; padding: 0; list-style: none; }
+.ask-choices li { display: flex; gap: 12px; align-items: baseline; padding: 6px 0; border-bottom: 1px solid var(--ask-line); }
+.ask-choices button { padding: 4px 12px; border: 1px solid #a8a398; border-radius: 4px; background: #fff; color: inherit; text-align: left; }
+.ask-choices span { color: var(--ask-muted); font-size: 13px; }
+.ask-basis { margin-top: 24px; }
+.ask-basis ul, .ask-notes ul { padding-left: 20px; }
+.ask-table-wrap { margin-top: 20px; overflow-x: auto; }
+.ask-table { width: 100%; border-collapse: collapse; font-size: 13px; line-height: 1.5; }
+.ask-table caption { padding-bottom: 6px; font-size: 14px; font-weight: 600; text-align: left; }
+.ask-table th, .ask-table td { padding: 7px 10px; border-bottom: 1px solid var(--ask-line); text-align: left; vertical-align: top; }
+.ask-table thead th { border-bottom: 1px solid #8f8a7f; background: #f6f3ec; font-weight: 600; white-space: nowrap; }
+.ask-table tbody th { font-weight: 400; }
+.ask-table small { display: block; color: var(--ask-muted); font-size: 12px; }
+.ask-table .ask-num { text-align: right; white-space: nowrap; }
+.ask-table.ask-sum { width: auto; min-width: 60%; }
+.ask-table .ask-adopted > * { background: #e9eff5; font-weight: 600; }
+.ask-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 24px; }
+.ask-tabs button { padding: 4px 12px; border: 1px solid #a8a398; border-radius: 4px; background: #fff; color: inherit; }
+.ask-tabs button[aria-pressed="true"] { border-color: var(--ask-blue); background: var(--ask-blue); color: #fff; }
+.ask-more { margin-top: 12px; padding: 6px 16px; border: 1px solid #a8a398; border-radius: 4px; background: #fff; color: inherit; }
+.ask-notes { margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--ask-line); color: #454a50; font-size: 13px; }
+@media (max-width: 720px) {
+  .ask-page { padding: 0; }
+  .ask-sheet { padding: 20px 16px 40px; border: 0; }
+}
