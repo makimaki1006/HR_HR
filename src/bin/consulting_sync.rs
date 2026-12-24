@@ -108,7 +108,27 @@ async fn main() {
                 .date_naive()
         });
     if let Some(dump) = value("--minutes-targets") {
-        minutes_targets(&dump, &value("--since").unwrap_or_default());
+        minutes_targets(
+            &dump,
+            &value("--since").unwrap_or_default(),
+            value("--relink").as_deref(),
+        );
+        return;
+    }
+    if let Some(saved) = value("--minutes-replay") {
+        let need = |k: &str| {
+            value(k).unwrap_or_else(|| {
+                eprintln!("{k} が要ります");
+                std::process::exit(2)
+            })
+        };
+        minutes_replay(
+            &saved,
+            &need("--ledger"),
+            &value("--root-from").unwrap_or_default(),
+            &value("--root-to").unwrap_or_default(),
+            &need("--replay-out"),
+        );
         return;
     }
     if let Some(list) = value("--minutes-trial") {
@@ -1258,7 +1278,9 @@ fn read_previous(v: &serde_json::Value) -> rust_dashboard::consulting_sync::Prev
 
 /// 書かない回の出力 (`--nightly-dump`) から、MTG の内容を読む録画を夜の更新と同じ選び方で並べる (呼ばない・読まない)。
 /// Python の選び方と突き合わせるため。録画の番号だけを 1 行ずつ出す
-fn minutes_targets(dump: &str, since: &str) {
+/// `relink` を渡すと、その夜の結び付け (Python の `nouhin_relink.jsonl`) から対象を決める (夜の更新と同じ)。
+/// 渡さなければ出力の CS_MTG から決める (前の夜からシートに残る結び付けも入るので、少し多くなる)
+fn minutes_targets(dump: &str, since: &str, relink: Option<&str>) {
     use rust_dashboard::consulting_sync::{calls, mtg, state};
     use serde_json::{Map, Value};
     let d = load_dump(dump).unwrap_or_else(|e| {
@@ -1291,18 +1313,29 @@ fn minutes_targets(dump: &str, since: &str) {
             .collect();
     let ledger = rows("meeting_digest/meetings.jsonl");
     let pdeals = calls::pdeals(table("CS_取引"));
-    let m = table(mtg::TAB_MTG);
-    let linked: Vec<Map<String, Value>> = m
-        .rows
-        .iter()
-        .map(|r| {
-            m.cols
+    let linked: Vec<Map<String, Value>> = match relink {
+        Some(p) => std::fs::read_to_string(p)
+            .unwrap_or_else(|e| {
+                eprintln!("{p} が読めません: {e}");
+                std::process::exit(2)
+            })
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Map<String, Value>>(l).ok())
+            .collect(),
+        None => {
+            let m = table(mtg::TAB_MTG);
+            m.rows
                 .iter()
-                .zip(r)
-                .map(|(c, v)| (c.clone(), Value::String(v.clone())))
+                .map(|r| {
+                    m.cols
+                        .iter()
+                        .zip(r)
+                        .map(|(c, v)| (c.clone(), Value::String(v.clone())))
+                        .collect()
+                })
                 .collect()
-        })
-        .collect();
+        }
+    };
     let act = mtg::minutes::active_contract_uuids(&pdeals, linked.iter());
     let targets =
         mtg::minutes::select_targets(&ledger, &act, &done, since, mtg::minutes::newest_first());
@@ -1315,4 +1348,196 @@ fn minutes_targets(dump: &str, since: &str) {
     for r in &targets {
         println!("{}", s(r, "uuid"));
     }
+}
+
+/// Python が保存した議事 (`consulting_extracted_main.jsonl`) を、手元の文字起こしで Rust に作り直させて比べる
+/// (呼ばない・書かない)。見るのは 3 つ: 文字起こし (Zoom の VTT → 本文)・指示の文の長さ・答えを受けた後の処理
+fn minutes_replay(saved: &str, ledger: &str, root_from: &str, root_to: &str, out: &str) {
+    use rust_dashboard::consulting_sync::mtg::minutes;
+    use serde_json::{json, Map, Value};
+    let read = |p: &str| {
+        std::fs::read_to_string(p).unwrap_or_else(|e| {
+            eprintln!("{p} が読めません: {e}");
+            std::process::exit(2)
+        })
+    };
+    let rows: Vec<Map<String, Value>> = read(saved)
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let mut by_uuid: std::collections::HashMap<String, Value> = Default::default();
+    for l in read(ledger).lines() {
+        if let Ok(v) = serde_json::from_str::<Value>(l) {
+            if let Some(u) = v.get("uuid").and_then(Value::as_str) {
+                by_uuid.insert(u.to_string(), v);
+            }
+        }
+    }
+    let here = |p: &str| {
+        if root_from.is_empty() {
+            p.to_string()
+        } else {
+            p.replacen(root_from, root_to, 1)
+        }
+    };
+    const META: [&str; 13] = [
+        "uuid",
+        "start_jst",
+        "topic",
+        "host_name",
+        "model",
+        "vtt_chars",
+        "prompt_chars",
+        "elapsed_sec",
+        "extracted_at",
+        "_usage",
+        "_chunks",
+        "provider",
+        "_retry",
+    ];
+    let strip_meta = |m: &mut Map<String, Value>| {
+        for k in META {
+            m.remove(k);
+        }
+    };
+    let mut n = Map::new();
+    let mut add = |k: &str| {
+        let v = n.get(k).and_then(Value::as_u64).unwrap_or(0) + 1;
+        n.insert(k.into(), json!(v));
+    };
+    let mut bad: Vec<Value> = Vec::new();
+    for r in &rows {
+        add("保存された議事");
+        let uuid = r
+            .get("uuid")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let Some(row) = by_uuid.get(&uuid) else {
+            add("台帳に無い");
+            continue;
+        };
+        let path = |k: &str| {
+            row.get(k)
+                .and_then(Value::as_str)
+                .map(here)
+                .unwrap_or_default()
+        };
+        let (tp, rp) = (path("vtt_path"), path("vtt_raw_path"));
+        let (Ok(text), Ok(raw)) = (std::fs::read_to_string(&tp), std::fs::read_to_string(&rp))
+        else {
+            add("文字起こしの控えが手元に無い");
+            continue;
+        };
+        add("比べた");
+        // 1. 文字起こし: Rust の vtt_to_text が Python の本文と同じか
+        let mine = rust_dashboard::deal_note::zoom::vtt_to_text(&raw);
+        if mine == text {
+            add("文字起こし_同じ");
+        } else if mine.trim() == text.trim() {
+            add("文字起こし_前後の空白だけ違う");
+        } else {
+            add("文字起こし_違う");
+            bad.push(json!({"uuid": uuid, "what": "文字起こし"}));
+        }
+        let utt = minutes::utterances(&text);
+        // 2. 指示の文の長さ (その夜の出席者で作ったもの。台帳の出席者が後で変わると違いうる)
+        let prompt = minutes::build_prompt(row, &minutes::number_transcript(&utt));
+        let pc = prompt.chars().count() as u64;
+        match r.get("prompt_chars").and_then(Value::as_u64) {
+            Some(x) if x == pc => {
+                add("指示の文の長さ_同じ");
+                bad.push(
+                    json!({"uuid": uuid, "what": "指示の文の長さ_同じ", "saved": x, "rust": pc,
+                                "rust_sha256": sha256_hex(prompt.as_bytes())}),
+                );
+            }
+            Some(x) => {
+                add("指示の文の長さ_違う");
+                bad.push(
+                    json!({"uuid": uuid, "what": "指示の文の長さ", "saved": x, "rust": pc,
+                                "rust_sha256": sha256_hex(prompt.as_bytes())}),
+                );
+            }
+            None => add("指示の文の長さ_記録なし"),
+        }
+        // 3. 答えを受けた後の処理: 保存の値から答えを作り直し、resolve を通して保存の値と比べる
+        if r.contains_key("_next_mtg_time_dropped") {
+            add("後の処理_次回の時刻を外した回は作り直せないので比べない");
+            continue;
+        }
+        let mut answer = r.clone();
+        strip_meta(&mut answer);
+        answer.remove("_quote_stats");
+        answer.remove("_utterances");
+        for key in ["kenen", "zenmuki", "shisaku"] {
+            if let Some(Value::Array(items)) = answer.get_mut(key) {
+                for it in items.iter_mut() {
+                    if let Value::Object(m) = it {
+                        for k in ["quote", "話者", "話者の側", "番号"] {
+                            m.remove(k);
+                        }
+                        if let Some(w) = m.remove("書き写し") {
+                            m.insert("quote".into(), w);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(Value::Object(k)) = answer.get_mut("keiyaku") {
+            if k.contains_key("番号") {
+                for x in ["quote", "話者", "話者の側", "番号"] {
+                    k.remove(x);
+                }
+            }
+        }
+        if let Some(Value::Object(k)) = answer.get_mut("kaiyaku_risk") {
+            k.remove("quotes");
+        }
+        minutes::resolve(&mut answer, &utt, row);
+        let mut want = r.clone();
+        strip_meta(&mut want);
+        if answer == want {
+            add("後の処理_同じ");
+        } else {
+            // 話者の側だけの違いは、台帳の出席者が後で変わったため (その夜の値は残っていない)
+            let side_only = {
+                fn blank(v: &mut Value) {
+                    match v {
+                        Value::Object(m) => {
+                            m.remove("_quote_stats");
+                            if let Some(s) = m.get_mut("話者の側") {
+                                *s = Value::Null;
+                            }
+                            m.values_mut().for_each(blank);
+                        }
+                        Value::Array(a) => a.iter_mut().for_each(blank),
+                        _ => {}
+                    }
+                }
+                let (mut a, mut w) = (Value::Object(answer.clone()), Value::Object(want.clone()));
+                blank(&mut a);
+                blank(&mut w);
+                a == w
+            };
+            if side_only {
+                add("後の処理_話者の側だけ違う");
+            } else {
+                add("後の処理_違う");
+            }
+            bad.push(
+                json!({"uuid": uuid, "what": if side_only { "話者の側" } else { "後の処理" }}),
+            );
+        }
+    }
+    std::fs::write(out, serde_json::to_string(&bad).unwrap_or_default()).ok();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&Value::Object(n)).unwrap_or_default()
+    );
+}
+
+fn sha256_hex(b: &[u8]) -> String {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(b))
 }
