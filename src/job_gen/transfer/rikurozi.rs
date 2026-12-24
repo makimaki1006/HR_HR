@@ -1,10 +1,10 @@
-//! リクロジメディア。列・写し方・書き出しは [`rikurozi_media`](super::rikurozi_media)。
+//! リクロジメディア。列・店舗一覧・写した値の検査・書き出しは「リクロジ向けの案」と同じ [`job_gen::rikurozi`](crate::job_gen::rikurozi) を使う。
 //! ここは元の求人をそのまま写す。AI が書き直す案は、これまでどおり「リクロジ向けの案を作る」で作る。
-use super::rikurozi_media as base;
 use super::{
     candidate, join, plain, Field, File, Kind, Kind::*, Made, Medium, Must, Need, Placement, Row,
     Source, Where, NO_LOT,
 };
+use crate::job_gen::rikurozi as base;
 
 pub(super) static MEDIUM: Medium = Medium {
     id: "rikurozi",
@@ -417,7 +417,7 @@ fn rules(f: &Field, value: &str, _: &Source) -> Vec<String> {
         "番地・建物" => "勤務地",
         other => other,
     };
-    let mut out: Vec<String> = base::damaged_reason(label, value)
+    let mut out: Vec<String> = base::value_damaged_reason(label, value)
         .map(str::to_owned)
         .into_iter()
         .collect();
