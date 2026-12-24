@@ -30,6 +30,7 @@ import { formatDay, formatYen, jstDate, todayJst } from './timelineModel';
 import type { BillingEntry } from './timelineModel';
 import './ab-comparison.css';
 import './deal-summary.css';
+import { TranscriptFold } from './TranscriptFold';
 
 export type SummarySource = { status: 'loading'; /** 読み込み中に出す文（無ければ「○○のまとめを読み込んでいます…」） */ message?: string } | { status: 'error'; message: string } | { status: 'ready'; datas: DealData[]; notes?: string[] };
 type Source = SummarySource;
@@ -92,6 +93,7 @@ function ContactBody({ contact }: { contact: DealInteraction }) {
     <span><b className="ds-kind">{INTERACTION_LABEL[contact.kind]}</b>{contact.text}</span>
     {contact.details.length > 0 && <dl className="ds-contact-details">{contact.details.map(detail => <div key={detail.label}><dt>{detail.label}</dt><dd>{detail.text}</dd></div>)}{contact.ai && <p className="ds-note">{contact.kind === 'call' ? 'AI の要約です。誤りを含むことがあります。' : '録画から抜き出した項目です。誤りを含むことがあります。'}</p>}</dl>}
     {contact.kind === 'call' && contact.details.length === 0 && <small>要約なし</small>}
+    <TranscriptFold text={contact.transcript} note={contact.transcriptNote} />
   </>;
 }
 

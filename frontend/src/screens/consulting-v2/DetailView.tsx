@@ -53,6 +53,21 @@ function LongText({ text }: { text: string | null | undefined }) {
   );
 }
 
+/**
+ * 要約を作れなかった電話の文字起こし全文。長いので畳んでおく。
+ * 全文は案件の担当と管理者にだけ届く。ほかの人には全文の代わりに `note`（読める人の一言）が届くので、それを出す。
+ */
+function TranscriptFold({ text, note }: { text: string | null | undefined; note?: string | null | undefined }) {
+  if (!text) return note ? <p className="cv2-dim">{note}</p> : null;
+  return (
+    <details className="cv2-long cv2-transcript">
+      <summary>文字起こし全文を開く</summary>
+      <div>{text}</div>
+      <p className="cv2-dim">電話番号・住所・メールなどは伏せています（すべてを伏せられるとは限りません）。</p>
+    </details>
+  );
+}
+
 function Pairs({ rows }: { rows: [string, string | null | undefined][] }) {
   const shown = rows.filter(([, v]) => v !== null && v !== undefined && v !== '');
   if (shown.length === 0) return null;
@@ -160,7 +175,10 @@ function EventItem({ e }: { e: DetailEvent }) {
         <div><dt>顧客の懸念</dt><dd><LongText text={s.concern} /></dd></div>
       </dl>
     ) : (
-      <p className="cv2-via"><span className="cv2-tag">要約なし</span></p>
+      <>
+        <p className="cv2-via"><span className="cv2-tag">要約なし</span></p>
+        <TranscriptFold text={s?.transcript} note={s?.transcript_note} />
+      </>
     );
   } else if (k === 'handover') {
     head = (
