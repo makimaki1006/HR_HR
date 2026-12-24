@@ -19,7 +19,7 @@ use serde_json::{json, Map, Value};
 
 use self::link::{s, LDeal, LinkInput, LinkReport, Row};
 use self::sheet::Handover;
-use super::mail::{self, state_artifacts, C3Error, C3Outcome};
+use super::mail::{self, C3Error, C3Outcome};
 use super::{Previous, Table, WriteKind};
 use crate::crm::talk_review::zoom::{ZoomClient, ZoomError};
 use crate::hubspot::{HubSpotClient, HubSpotError};
@@ -271,7 +271,7 @@ pub async fn build_c4(
         .tables
         .get(STATE_TABLE)
         .ok_or_else(|| C4Error::Stopped(format!("{STATE_TABLE} を読めていません")))?;
-    let arts = state_artifacts(state).map_err(C4Error::Stopped)?;
+    let arts = mail::previous_artifacts(prev, state).map_err(C4Error::Stopped)?;
     let mtg_base = prev
         .tables
         .get(TAB_MTG)

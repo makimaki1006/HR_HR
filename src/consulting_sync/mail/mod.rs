@@ -168,6 +168,17 @@ pub fn state_artifacts(t: &Table) -> Result<HashMap<String, String>, String> {
     Ok(super::state::decode(t)?.artifacts)
 }
 
+/// 前回の `CS_日次状態` の中のファイル。読み解いた中身があればそれを使う (同じ中身を段ごとに複製しない)
+pub fn previous_artifacts(
+    previous: &super::Previous,
+    t: &Table,
+) -> Result<std::sync::Arc<HashMap<String, String>>, String> {
+    match &previous.artifacts {
+        Some(a) => Ok(a.clone()),
+        None => Ok(std::sync::Arc::new(state_artifacts(t)?)),
+    }
+}
+
 pub(crate) fn jsonl(s: Option<&String>) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     for line in s.map(String::as_str).unwrap_or("").lines() {
@@ -675,7 +686,7 @@ pub async fn build_c3(
         .tables
         .get(STATE_TABLE)
         .ok_or_else(|| C3Error::Stopped(format!("{STATE_TABLE} を読めていません")))?;
-    let arts = state_artifacts(state).map_err(C3Error::Stopped)?;
+    let arts = previous_artifacts(previous, state).map_err(C3Error::Stopped)?;
     let empty = Table::default();
     let prev = |n: &str| previous.tables.get(n).unwrap_or(&empty);
     for n in [TAB_HISTORY, TAB_MAIL_DATES, TAB_ZOOM, "CS_MTG"] {

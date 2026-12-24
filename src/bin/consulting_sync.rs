@@ -139,6 +139,11 @@ const META: &str = "CS_メタ";
 /// (`CONSULTING_WRITE_SPREADSHEET_ID` → `CONSULTING_SPREADSHEET_ID` → `SPREADSHEET_ID`)
 async fn run_nightly(hubspot: &rust_dashboard::hubspot::HubSpotClient, dump: Option<String>) {
     use rust_dashboard::consulting_sync::{nightly, writer};
+    // 段の始まりを時刻つきで出す (メモリを外から測るときの目印)
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter("rust_dashboard::consulting_sync=info")
+        .try_init();
     let Some(id) = rust_dashboard::db::sheets_client::consulting_write_spreadsheet_id() else {
         eprintln!("シートの設定がありません");
         std::process::exit(2)

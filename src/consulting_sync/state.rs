@@ -68,6 +68,65 @@ pub struct State {
     pub extra: Map<String, Value>,
 }
 
+/// 読みながら照合の値を数える
+struct HashingReader<R> {
+    inner: R,
+    hash: Sha256,
+    failed: bool,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.inner.read(buf) {
+            Ok(n) => {
+                self.hash.update(&buf[..n]);
+                Ok(n)
+            }
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+}
+
+/// 書きながら照合の値を数える
+struct HashingWriter<W> {
+    inner: W,
+    hash: Sha256,
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hash.update(&buf[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// 書く中身 (`version`・`through` などの項目のあとに `artifacts`)。中身の文字は借りたまま書く
+struct Encoded<'a> {
+    head: &'a Map<String, Value>,
+    artifacts: &'a BTreeMap<&'a str, &'a String>,
+}
+
+impl serde::Serialize for Encoded<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut m = s.serialize_map(Some(self.head.len() + 1))?;
+        for (k, v) in self.head {
+            if k != "artifacts" {
+                m.serialize_entry(k, v)?;
+            }
+        }
+        m.serialize_entry("artifacts", self.artifacts)?;
+        m.end()
+    }
+}
+
 /// `CS_日次状態` を読む。Python と同じ確かめで、合わなければ止める
 pub fn decode(t: &Table) -> Result<State, String> {
     let col = |n: &str| t.cols.iter().position(|c| c == n);
@@ -95,16 +154,27 @@ pub fn decode(t: &Table) -> Result<State, String> {
     let packed = base64::engine::general_purpose::STANDARD
         .decode(joined.as_bytes())
         .map_err(|_| format!("{STATE_TABLE}: 読めません"))?;
-    let mut raw = Vec::new();
-    flate2::read::GzDecoder::new(&packed[..])
-        .read_to_end(&mut raw)
-        .map_err(|_| format!("{STATE_TABLE}: 展開できません"))?;
-    let digest = hex(&Sha256::digest(&raw));
+    drop(joined);
+    // 展開した中身 (200MB を超える) を一度に持たない。読みながら照合の値を数え、読み終えてから確かめる
+    let mut reader = HashingReader {
+        inner: flate2::read::GzDecoder::new(&packed[..]),
+        hash: Sha256::new(),
+        failed: false,
+    };
+    let parsed: Result<Value, _> = serde_json::from_reader(&mut reader);
+    if reader.failed {
+        return Err(format!("{STATE_TABLE}: 展開できません"));
+    }
+    // 中身の後ろに残りがあっても照合の値に入れる (Python は全体の sha256)
+    let mut rest = Vec::new();
+    if reader.read_to_end(&mut rest).is_err() || reader.failed {
+        return Err(format!("{STATE_TABLE}: 展開できません"));
+    }
+    let digest = hex(&reader.hash.finalize());
     if parts.iter().any(|p| p.1.trim() != digest) {
         return Err(format!("{STATE_TABLE}: 照合の値が合いません"));
     }
-    let v: Value =
-        serde_json::from_slice(&raw).map_err(|_| format!("{STATE_TABLE}: 中身が読めません"))?;
+    let v = parsed.map_err(|_| format!("{STATE_TABLE}: 中身が読めません"))?;
     let Value::Object(mut m) = v else {
         return Err(format!("{STATE_TABLE}: 中身の形が違います"));
     };
@@ -166,23 +236,26 @@ pub fn encode(st: &State) -> Result<Table, String> {
     if REQUIRED.iter().any(|r| !st.artifacts.contains_key(*r)) {
         return Err(format!("{STATE_TABLE}: 必ず要るファイルがそろっていません"));
     }
-    // 並びは決まった一覧の順 (Python は読んだ順。中身の比べ方には影響しない)
-    let mut am = Map::new();
-    for (k, v) in arts {
-        am.insert(k.to_string(), Value::String(v.clone()));
-    }
-    m.insert("artifacts".into(), Value::Object(am));
     for (k, v) in &st.extra {
         m.entry(k.clone()).or_insert_with(|| v.clone());
     }
-    let raw = serde_json::to_vec(&Value::Object(m)).map_err(|e| e.to_string())?;
-    let mut gz = flate2::GzBuilder::new()
+    // 中身の文字を複製せず、書きながら圧縮して照合の値を数える (200MB を超える JSON を一度に持たない)。
+    // 並びは決まった一覧の順 (Python は読んだ順。中身の比べ方には影響しない)
+    let out = Encoded {
+        head: &m,
+        artifacts: &arts,
+    };
+    let gz = flate2::GzBuilder::new()
         .mtime(0)
         .write(Vec::new(), flate2::Compression::default());
-    gz.write_all(&raw).map_err(|e| e.to_string())?;
-    let packed =
-        base64::engine::general_purpose::STANDARD.encode(gz.finish().map_err(|e| e.to_string())?);
-    let digest = hex(&Sha256::digest(&raw));
+    let mut w = HashingWriter {
+        inner: gz,
+        hash: Sha256::new(),
+    };
+    serde_json::to_writer(&mut w, &out).map_err(|e| e.to_string())?;
+    let digest = hex(&w.hash.finalize());
+    let packed = base64::engine::general_purpose::STANDARD
+        .encode(w.inner.finish().map_err(|e| e.to_string())?);
     let rows = packed
         .as_bytes()
         .chunks(PART_CHARS)

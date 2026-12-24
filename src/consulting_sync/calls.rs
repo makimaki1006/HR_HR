@@ -518,7 +518,11 @@ pub fn window_since(state: Option<&Table>) -> Result<NaiveDate, String> {
     let Some(t) = state.filter(|t| !t.rows.is_empty()) else {
         return Ok(fallback_since());
     };
-    let st = super::state::decode(t)?;
+    window_since_of(&super::state::decode(t)?)
+}
+
+/// `window_since` の、読み解いた状態から決める版 (同じ中身を何度も読み解かない)
+pub fn window_since_of(st: &super::state::State) -> Result<NaiveDate, String> {
     let through = DateTime::parse_from_rfc3339(&st.through)
         .map_err(|_| format!("{STATE_TABLE}: 時刻が読めません"))?;
     let day = |d: i64| {
@@ -530,7 +534,7 @@ pub fn window_since(state: Option<&Table>) -> Result<NaiveDate, String> {
     let boundary = day(1);
     let floor = day(3);
     let mut oldest = boundary.clone();
-    for since in retry_pending_in(&st)?.into_values() {
+    for since in retry_pending_in(st)?.into_values() {
         if since < oldest {
             oldest = since;
         }
@@ -549,7 +553,15 @@ pub fn retry_pending(state: Option<&Table>) -> Result<BTreeMap<String, String>, 
 }
 
 fn retry_pending_in(st: &super::state::State) -> Result<BTreeMap<String, String>, String> {
-    let Some(rr) = st.artifacts.get("consulting_dashboard/read_retry.json") else {
+    retry_pending_from(
+        st.artifacts
+            .get("consulting_dashboard/read_retry.json")
+            .map(String::as_str),
+    )
+}
+
+fn retry_pending_from(rr: Option<&str>) -> Result<BTreeMap<String, String>, String> {
+    let Some(rr) = rr else {
         return Ok(BTreeMap::new());
     };
     let v: Value =
@@ -974,8 +986,14 @@ pub async fn build_c2(
     let added_set: HashSet<String> = added.iter().cloned().collect();
     targets.extend(added.iter().cloned());
     // 読み直し待ちの取引も足す (Python の `consulting_targets`: 対象の一覧にあるものだけ)
-    let pending = retry_pending(previous.and_then(|p| p.tables.get(STATE_TABLE)))
-        .map_err(C2Error::Stopped)?;
+    let pending = match previous.and_then(|p| p.artifacts.as_ref()) {
+        Some(a) => retry_pending_from(
+            a.get("consulting_dashboard/read_retry.json")
+                .map(String::as_str),
+        ),
+        None => retry_pending(previous.and_then(|p| p.tables.get(STATE_TABLE))),
+    }
+    .map_err(C2Error::Stopped)?;
     let mut in_targets: HashSet<String> = targets.iter().cloned().collect();
     let mut from_retry = 0;
     for did in pending.keys() {

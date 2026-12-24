@@ -223,6 +223,207 @@ pub struct Built {
     pub zoom_requests: u32,
 }
 
+const FAILURES: &str = "consulting_dashboard/failures.json";
+/// 夜の更新が使わないので読まない表 (読むと 20MB 近くになる)
+const NOT_READ: [&str; 2] = ["CS_通話要約", "CS_月次スナップショット"];
+const REPEATED: u64 = 3;
+/// 段の並び (Python の `failure_ledger` の `_current` と同じ)
+const FAILURE_STAGES: [(&str, &str); 6] = [
+    ("classify", "種別判定"),
+    ("identify", "会社名の読み取り"),
+    ("choose", "取引の選択"),
+    ("zoom", "Zoomの取得"),
+    ("extract", "MTGの要約"),
+    ("call_summary", "通話の要約"),
+];
+
+fn chars(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+/// 失敗の台帳を、その夜の終わりの状態で更新する (Python の `failure_ledger.update` と `summary_text`)。
+/// 残っているものは晩の数を 1 つ進め (同じ夜に 2 回は進めない)、終わったものは外す。
+/// (更新した台帳の JSON, CS_メタ の「失敗の再試行」の文)
+pub fn update_failures(
+    arts: &std::collections::HashMap<String, String>,
+    night: &str,
+) -> Result<(String, String), String> {
+    use serde_json::{json, Map, Value};
+    let read = |rel: &str| -> Result<Value, String> {
+        match arts.get(rel) {
+            None => Ok(Value::Null),
+            Some(s) => serde_json::from_str(s).map_err(|_| format!("{rel} が読めません")),
+        }
+    };
+    let lines = |rel: &str| -> Result<Vec<Value>, String> {
+        let mut out = Vec::new();
+        for l in arts.get(rel).map(String::as_str).unwrap_or("").lines() {
+            if !l.trim().is_empty() {
+                out.push(serde_json::from_str(l).map_err(|_| format!("{rel} が読めません"))?);
+            }
+        }
+        Ok(out)
+    };
+    let text = |v: Option<&Value>| match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Bool(b)) => if *b { "True" } else { "False" }.to_string(),
+        Some(v) => v.to_string(),
+    };
+    let mut now: Vec<(&str, Vec<(String, String)>)> = Vec::new();
+    // 種別判定・会社名の読み取り・取引の選択: 結果の置き場で done / no_transcript でないもの
+    let scope: std::collections::HashSet<String> =
+        read("consulting_mtg/link_zero/nightly_scope.json")?
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+    for (stage, rel) in [
+        ("classify", "consulting_mtg/link_zero/ai_reviews.json"),
+        ("identify", "consulting_mtg/link_zero/link_signals.json"),
+        ("choose", "consulting_mtg/link_zero/deal_choices.json"),
+    ] {
+        let mut items = Vec::new();
+        if let Some(m) = read(rel)?.as_object() {
+            for (uid, r) in m {
+                let Some(r) = r.as_object() else { continue };
+                let status = r.get("status").and_then(Value::as_str);
+                if matches!(status, Some("done" | "no_transcript")) {
+                    continue;
+                }
+                if stage == "classify" && !scope.contains(uid) {
+                    continue;
+                }
+                let e = text(r.get("error"));
+                let e = if e.is_empty() {
+                    text(r.get("status"))
+                } else {
+                    e
+                };
+                items.push((uid.clone(), e));
+            }
+        }
+        now.push((stage, items));
+    }
+    // Zoom の取得: 試した録画のうち、参加者が読めていない・文字起こしが待ちのもの
+    let mut rows: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+    for r in lines("meeting_digest/meetings.jsonl")? {
+        rows.insert(text(r.get("uuid")), r);
+    }
+    let mut zoom = Vec::new();
+    if let Some(m) = read("consulting_mtg/nightly_attempts.json")?.as_object() {
+        for uid in m.keys() {
+            let row = rows.get(uid);
+            let ps = row.and_then(|r| r.get("participants_status"));
+            let pending =
+                row.and_then(|r| r.get("vtt_state")).and_then(Value::as_str) == Some("pending");
+            if ps.and_then(Value::as_i64) != Some(200) || pending {
+                let shown = match ps {
+                    None | Some(Value::Null) => "None".to_string(),
+                    Some(v) => text(Some(v)),
+                };
+                zoom.push((uid.clone(), format!("participants:{shown}")));
+            }
+        }
+    }
+    now.push(("zoom", zoom));
+    let mut extract = Vec::new();
+    if let Some(m) = read("consulting_mtg/extract_failures.json")?.as_object() {
+        for (uid, e) in m {
+            extract.push((uid.clone(), text(Some(e))));
+        }
+    }
+    now.push(("extract", extract));
+    // 通話の要約: 通話ごとの最後の行が失敗のもの
+    let mut latest: Vec<(String, Value)> = Vec::new();
+    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for r in lines("consulting_call/call_summaries.jsonl")? {
+        let id = text(r.get("call_id"));
+        match at.get(&id) {
+            Some(&i) => latest[i].1 = r,
+            None => {
+                at.insert(id.clone(), latest.len());
+                latest.push((id, r));
+            }
+        }
+    }
+    let mut calls = Vec::new();
+    for (id, r) in latest {
+        let st = text(r.get("status"));
+        if ["failed", "llm_failed", "invalid_output", "fetch_failed"].contains(&st.as_str()) {
+            calls.push((id, format!("{st}: {}", chars(&text(r.get("reason")), 40))));
+        }
+    }
+    now.push(("call_summary", calls));
+
+    let previous = read(FAILURES)?;
+    let mut ledger = Map::new();
+    let mut parts = Vec::new();
+    for (stage, items) in now {
+        let before = previous.get(stage).and_then(Value::as_object);
+        let mut out = Map::new();
+        let mut repeated = 0;
+        for (uid, error) in items {
+            let mut e = before
+                .and_then(|b| b.get(&uid))
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_else(|| {
+                    let mut m = Map::new();
+                    m.insert("first_night".into(), json!(night));
+                    m.insert("nights".into(), json!(0));
+                    m
+                });
+            if e.get("last_night").and_then(Value::as_str) != Some(night) {
+                let n = e.get("nights").and_then(Value::as_u64).unwrap_or(0);
+                e.insert("nights".into(), json!(n + 1));
+                e.insert("last_night".into(), json!(night));
+            }
+            e.insert("error".into(), json!(chars(&error, 80)));
+            if e.get("nights").and_then(Value::as_u64).unwrap_or(0) >= REPEATED {
+                repeated += 1;
+            }
+            out.insert(uid, Value::Object(e));
+        }
+        let resolved = before.map_or(0, |b| b.keys().filter(|k| !out.contains_key(*k)).count());
+        let label = FAILURE_STAGES
+            .iter()
+            .find(|(s, _)| *s == stage)
+            .map_or(stage, |(_, l)| l);
+        if !out.is_empty() || resolved > 0 {
+            parts.push(format!(
+                "{label} 未解決{}件（うち{REPEATED}晩以上 {repeated}件）・今回解決{resolved}件",
+                out.len()
+            ));
+        }
+        ledger.insert(stage.to_string(), Value::Object(out));
+    }
+    let summary = format!(
+        "失敗の再試行: {}",
+        if parts.is_empty() {
+            "なし".to_string()
+        } else {
+            parts.join("、")
+        }
+    );
+    Ok((Value::Object(ledger).to_string(), summary))
+}
+
+fn meta_set(t: &mut Table, k: &str, v: String) {
+    match t
+        .rows
+        .iter_mut()
+        .find(|r| r.first().map(String::as_str) == Some(k))
+    {
+        Some(r) => {
+            r.resize(2, String::new());
+            r[1] = v;
+        }
+        None => t.rows.push(vec![k.to_string(), v]),
+    }
+}
+
 /// 前回の `CS_メタ` を引き継いで作る (Python の `build_meta` と夜の更新の追記)
 pub fn build_meta(
     previous: Option<&Table>,
@@ -289,10 +490,15 @@ pub async fn build(
 ) -> Result<Built, NightlyError> {
     let now_jst = started.with_timezone(&jst());
     let today = now_jst.date_naive();
-    let reads = writer::read_all(api).await.map_err(|e| match e {
-        WriteError::Google { .. } => NightlyError::Transient(format!("前回の表を読めません: {e}")),
-        other => NightlyError::Stopped(format!("前回の表を読めません: {other}")),
-    })?;
+    let _mem = crate::mem_watch::task("consulting_sync.read");
+    let reads = writer::read_all(api, |n| !NOT_READ.contains(&n))
+        .await
+        .map_err(|e| match e {
+            WriteError::Google { .. } => {
+                NightlyError::Transient(format!("前回の表を読めません: {e}"))
+            }
+            other => NightlyError::Stopped(format!("前回の表を読めません: {other}")),
+        })?;
     let mut previous = Previous::default();
     let mut digests: BTreeMap<String, (String, Vec<bool>)> = BTreeMap::new();
     for (name, r) in reads {
@@ -303,7 +509,7 @@ pub async fn build(
         previous.tables.insert(name, r.table);
     }
     let state_table = previous.tables.get(calls::STATE_TABLE);
-    let prev_state = match state_table {
+    let mut prev_state = match state_table {
         Some(t) => state::decode(t).map_err(NightlyError::Stopped)?,
         None => {
             return Err(NightlyError::Stopped(format!(
@@ -312,20 +518,33 @@ pub async fn build(
             )))
         }
     };
-    let since = calls::window_since(state_table).map_err(NightlyError::Stopped)?;
+    let since = calls::window_since_of(&prev_state).map_err(NightlyError::Stopped)?;
+    // 読み解いた中身は C3・C4 と共有する (約 200MB を段ごとに複製しない)
+    previous.artifacts = Some(std::sync::Arc::new(std::mem::take(
+        &mut prev_state.artifacts,
+    )));
+    drop(_mem);
 
-    let c1 = stage("C1", || super::build_c1(hubspot, today, Some(&previous))).await?;
+    let mem = crate::mem_watch::task("consulting_sync.c1");
+    tracing::info!("consulting sync: C1 (取引) を始めます");
+    let mut c1 = stage("C1", || super::build_c1(hubspot, today, Some(&previous))).await?;
+    drop(mem);
     let deals = c1
         .tables
         .iter()
         .find(|(n, _)| n == "CS_取引")
         .map(|(_, t)| t.clone())
         .ok_or_else(|| NightlyError::Stopped("C1 の CS_取引 がありません".into()))?;
-    let c2 = stage("C2", || {
+    let mem = crate::mem_watch::task("consulting_sync.c2");
+    tracing::info!("consulting sync: C2 (通話) を始めます");
+    let mut c2 = stage("C2", || {
         calls::build_c2(hubspot, zoom, &deals, Some(&previous), since, started)
     })
     .await?;
-    let c4 = stage("C4", || {
+    drop(mem);
+    let mem = crate::mem_watch::task("consulting_sync.c4");
+    tracing::info!("consulting sync: C3・C4 (メール・MTG) を始めます");
+    let mut c4 = stage("C4", || {
         mtg::build_c4(
             hubspot,
             zoom,
@@ -343,6 +562,9 @@ pub async fn build(
         )
     })
     .await?;
+    drop(mem);
+    let _mem = crate::mem_watch::task("consulting_sync.assemble");
+    tracing::info!("consulting sync: 書く表と次の夜の中身を組み立てます");
 
     let mut blockers = Vec::new();
     if !c1.ready_to_write {
@@ -373,44 +595,56 @@ pub async fn build(
     warnings.extend(c4.c3.warnings.iter().cloned());
 
     // 書く表 (CS_日次状態 は最後)
-    let mut tables: Vec<(String, Table)> = c1.tables.clone();
-    tables.push((calls::TABLE.to_string(), c2.table.clone()));
-    for (n, t) in &c4.tables {
-        tables.push((n.clone(), t.clone()));
+    // 表は複製せずに移す (作った中身の残りは使わないので手放す)
+    let hubspot_requests = c1.hubspot_requests + c2.hubspot_requests + c4.hubspot_requests;
+    let zoom_requests = c2.zoom_requests + c4.zoom_requests;
+    let waiting = c4.tables.get(mtg::TAB_WAIT).map_or(0, |t| t.rows.len());
+    let mut tables: Vec<(String, Table)> = std::mem::take(&mut c1.tables);
+    drop(c1);
+    tables.push((calls::TABLE.to_string(), std::mem::take(&mut c2.table)));
+    drop(c2);
+    tables.extend(std::mem::take(&mut c4.tables));
+    if let Some(t) = c4.c3.tables.remove(mail::TAB_ZOOM) {
+        tables.push((mail::TAB_ZOOM.to_string(), t));
     }
-    if let Some(t) = c4.c3.tables.get(mail::TAB_ZOOM) {
-        tables.push((mail::TAB_ZOOM.to_string(), t.clone()));
-    }
-    // 次の夜へ (前回の中身に、作り直したファイルを重ねる)
-    let mut next = prev_state.clone();
-    for (k, v) in &c4.artifacts {
-        next.artifacts.insert(k.clone(), v.clone());
-    }
+    let held: Vec<(String, Table)> = writer::HELD_UNTIL_C6
+        .iter()
+        .filter_map(|n| c4.c3.tables.remove(*n).map(|t| (n.to_string(), t)))
+        .collect();
+    let new_files = std::mem::take(&mut c4.artifacts);
+    drop(c4);
+    let prev_meta = previous.tables.remove(META);
+    let shared = previous.artifacts.take();
+    drop(previous);
+    drop(deals);
+    // 次の夜へ (前回の中身に、作り直したファイルを重ねる)。共有していた中身は、ほかに持つ段が無ければ複製せずに使う
+    let mut next = prev_state;
+    next.artifacts = shared
+        .map(|a| std::sync::Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone()))
+        .unwrap_or_default();
     let rr = state::read_retry_after_clean_night(
-        prev_state
-            .artifacts
+        next.artifacts
             .get("consulting_dashboard/read_retry.json")
             .map(String::as_str),
         &since.to_string(),
         &today.to_string(),
     )
     .map_err(NightlyError::Stopped)?;
+    next.artifacts.extend(new_files);
     next.artifacts
         .insert("consulting_dashboard/read_retry.json".into(), rr);
+    let (ledger, failures_text) =
+        update_failures(&next.artifacts, &today.to_string()).map_err(NightlyError::Stopped)?;
+    next.artifacts.insert(FAILURES.into(), ledger);
     next.through = now_jst.to_rfc3339();
     let st = state::encode(&next).map_err(NightlyError::Stopped)?;
-    let mut written: BTreeMap<String, usize> = tables
+    let written: BTreeMap<String, usize> = tables
         .iter()
         .map(|(n, t)| (n.clone(), t.rows.len()))
         .collect();
-    written.insert(calls::STATE_TABLE.to_string(), st.rows.len());
-    let meta = build_meta(
-        previous.tables.get(META),
-        &written,
-        c4.tables.get(mtg::TAB_WAIT).map_or(0, |t| t.rows.len()),
-        now_jst,
-        since,
-    );
+    // Python の `build_meta` は CS_日次状態 を作る前に数えるので、その行数は書かない
+    let mut meta = build_meta(prev_meta.as_ref(), &written, waiting, now_jst, since);
+    meta_set(&mut meta, "失敗の再試行", failures_text);
     tables.push((META.to_string(), meta));
     tables.push((calls::STATE_TABLE.to_string(), st));
 
@@ -429,17 +663,13 @@ pub async fn build(
             }
         })
         .collect();
-    let held = writer::HELD_UNTIL_C6
-        .iter()
-        .filter_map(|n| c4.c3.tables.get(*n).map(|t| (n.to_string(), t.clone())))
-        .collect();
     Ok(Built {
         plan,
         held,
         blockers,
         warnings,
-        hubspot_requests: c1.hubspot_requests + c2.hubspot_requests + c4.hubspot_requests,
-        zoom_requests: c2.zoom_requests + c4.zoom_requests,
+        hubspot_requests,
+        zoom_requests,
     })
 }
 
@@ -741,5 +971,32 @@ mod tests {
             Some("2026-12-24 02:00:00")
         );
         assert_eq!(get("結び付け待ち件数").as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn 失敗の台帳は晩の数を進めて終わったものを外す() {
+        let mut a = std::collections::HashMap::new();
+        a.insert(
+            "consulting_mtg/extract_failures.json".to_string(),
+            r#"{"u1":"llm","u2":"llm"}"#.to_string(),
+        );
+        a.insert(
+            super::FAILURES.to_string(),
+            r#"{"extract":{"u1":{"first_night":"2026-12-21","nights":2,"last_night":"2026-12-23","error":"llm"},"u9":{"first_night":"2026-12-22","nights":1,"last_night":"2026-12-23","error":"x"}}}"#.to_string(),
+        );
+        let (ledger, text) = super::update_failures(&a, "2026-12-24").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&ledger).unwrap();
+        assert_eq!(v["extract"]["u1"]["nights"], 3);
+        assert_eq!(v["extract"]["u2"]["nights"], 1);
+        assert!(v["extract"].get("u9").is_none());
+        assert_eq!(
+            text,
+            "失敗の再試行: MTGの要約 未解決2件（うち3晩以上 1件）・今回解決1件"
+        );
+        // 同じ夜にもう一度流しても進めない
+        a.insert(super::FAILURES.to_string(), ledger);
+        let (again, _) = super::update_failures(&a, "2026-12-24").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&again).unwrap();
+        assert_eq!(v["extract"]["u1"]["nights"], 3);
     }
 }

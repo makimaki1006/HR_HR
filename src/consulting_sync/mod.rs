@@ -107,6 +107,8 @@ pub fn carry_over(
 pub struct Previous {
     pub tables: HashMap<String, Table>,
     pub recorded_rows: HashMap<String, usize>,
+    /// `CS_日次状態` を読み解いた中身 (夜の更新が 1 回だけ読み解いて C3・C4 に渡す。無ければ各段が読み解く)
+    pub artifacts: Option<std::sync::Arc<HashMap<String, String>>>,
 }
 
 impl Previous {

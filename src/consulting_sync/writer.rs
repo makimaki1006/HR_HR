@@ -647,6 +647,15 @@ async fn run<A: SheetApi>(tx: &mut Tx<'_, A>, plan: &[Planned]) -> Result<Report
 
 // ------------------------------------------------------------------ 本物のシート
 
+/// 1 回に読む行の数。`CS_日次状態` は 1 行が約 4 万字なので少なくする
+fn read_step(title: &str) -> usize {
+    if title == super::state::STATE_TABLE {
+        100
+    } else {
+        5_000
+    }
+}
+
 /// Google のスプレッドシート
 pub struct GoogleSheets {
     sa: GoogleSa,
@@ -749,32 +758,61 @@ impl SheetApi for GoogleSheets {
             .collect())
     }
 
+    /// 行のかたまりに分けて読む (1 回の呼び出しは 30 秒で打ち切られる。40MB 近い `CS_日次状態` を 1 回で読むと
+    /// Google が遅いときに間に合わない)。表の行数を先に読み、その中だけを頼む。途中の空の行は Google が
+    /// 返さないので、かたまりの大きさまで空の行で埋める
     async fn read(&self, title: &str) -> Result<Vec<Vec<Value>>, WriteError> {
-        let r = format!("'{}'", title.replace('\'', "''"));
-        let url = format!(
-            "{SHEETS_API}/{}/values/{}",
-            self.id,
-            urlencoding::encode(&r)
-        );
-        let v = self
-            .call(&format!("{title} の読み取り"), false, || {
-                self.sa.get(
-                    &url,
-                    &[
-                        ("majorDimension", "ROWS"),
-                        ("valueRenderOption", "UNFORMATTED_VALUE"),
-                        ("dateTimeRenderOption", "FORMATTED_STRING"),
-                    ],
-                )
-            })
-            .await?;
-        Ok(match v.get("values") {
-            Some(Value::Array(rows)) => rows
-                .iter()
-                .map(|r| r.as_array().cloned().unwrap_or_default())
-                .collect(),
-            _ => Vec::new(),
-        })
+        let label = format!("{title} の読み取り");
+        let Some(total) = self
+            .sheets()
+            .await?
+            .into_iter()
+            .find(|m| m.title == title)
+            .map(|m| m.rows)
+        else {
+            return Err(WriteError::Google {
+                label,
+                kind: "no_sheet".into(),
+                uncertain: false,
+            });
+        };
+        let step = read_step(title);
+        let q = format!("'{}'", title.replace('\'', "''"));
+        let mut out: Vec<Vec<Value>> = Vec::new();
+        let mut first = 1usize;
+        while first <= total {
+            let last = (first + step - 1).min(total);
+            let range = format!("{q}!{first}:{last}");
+            let url = format!(
+                "{SHEETS_API}/{}/values/{}",
+                self.id,
+                urlencoding::encode(&range)
+            );
+            let v = self
+                .call(&label, false, || {
+                    self.sa.get(
+                        &url,
+                        &[
+                            ("majorDimension", "ROWS"),
+                            ("valueRenderOption", "UNFORMATTED_VALUE"),
+                            ("dateTimeRenderOption", "FORMATTED_STRING"),
+                        ],
+                    )
+                })
+                .await?;
+            if let Some(Value::Array(rows)) = v.get("values") {
+                out.extend(
+                    rows.iter()
+                        .map(|r| r.as_array().cloned().unwrap_or_default()),
+                );
+            }
+            out.resize(last, Vec::new());
+            first = last + 1;
+        }
+        while out.last().is_some_and(|r| r.is_empty()) {
+            out.pop();
+        }
+        Ok(out)
     }
 
     async fn put(
@@ -815,10 +853,13 @@ pub struct Read {
 }
 
 /// `CS_` で始まるタブを全部読む (1 枚ずつ。読んだ値はすぐ表にして捨てる)
-pub async fn read_all<A: SheetApi>(api: &A) -> Result<BTreeMap<String, Read>, WriteError> {
+pub async fn read_all<A: SheetApi>(
+    api: &A,
+    want: impl Fn(&str) -> bool,
+) -> Result<BTreeMap<String, Read>, WriteError> {
     let mut out = BTreeMap::new();
     for m in api.sheets().await? {
-        if !m.title.starts_with("CS_") {
+        if !m.title.starts_with("CS_") || !want(&m.title) {
             continue;
         }
         let v = api.read(&m.title).await?;
