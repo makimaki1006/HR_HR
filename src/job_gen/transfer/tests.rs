@@ -156,12 +156,7 @@ fn undecidable_items_stay_blank_with_a_reason() {
         );
     }
     let (_, aidem) = made("aidem", &s);
-    for key in [
-        "雇用形態コード",
-        "給与種別",
-        "応募種別",
-        "給与下限",
-    ] {
+    for key in ["雇用形態コード", "給与種別", "応募種別", "給与下限"] {
         assert!(
             aidem[key].value.is_empty() && !aidem[key].checks.is_empty(),
             "{:?}",
