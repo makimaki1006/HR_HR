@@ -9,6 +9,8 @@
 
 mod aidem;
 mod airwork;
+mod airwork_guess;
+pub mod candidate;
 mod jmty;
 mod rikurozi;
 pub mod rikurozi_media;
@@ -22,6 +24,8 @@ use std::future::Future;
 use std::sync::LazyLock;
 use ts_rs::TS;
 use unicode_normalization::UnicodeNormalization;
+
+use candidate::Basis;
 
 pub type Row = BTreeMap<String, String>;
 
@@ -55,6 +59,13 @@ pub struct Source {
     /// 直接の募集として載せるために整えた写しか（[`Source::as_direct`]）。保存しない。
     #[serde(skip)]
     pub direct: Option<Direct>,
+    /// 空欄に入れる候補のうち、元の求人の外から来たもの（同じ顧客の前の案・AirWork の求人）。
+    /// 候補を入れる仕組みより前に作った案では None で、候補を入れない。
+    #[serde(default)]
+    pub hints: Option<candidate::Hints>,
+    /// 候補を集めたときの、転載先のログイン ID。アカウントを決めない媒体と、決まらなかった案では空。
+    #[serde(default)]
+    pub hints_login: String,
 }
 /// 直接の募集として載せる媒体で、残っていたら止めるものを見つけるための控え。
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1101,12 +1112,23 @@ struct Check {
 struct Made {
     value: String,
     reason: Option<String>,
+    /// 元の求人から写した値ではなく、候補として入れた値のときの根拠。
+    basis: Option<Basis>,
 }
 impl Made {
     fn new(value: impl Into<String>) -> Self {
         Self {
             value: value.into(),
             reason: None,
+            basis: None,
+        }
+    }
+    /// 候補。人が確かめるまで済んだことにしない。
+    fn candidate(value: impl Into<String>, basis: Basis) -> Self {
+        Self {
+            value: value.into(),
+            reason: Some(basis.check()),
+            basis: Some(basis),
         }
     }
     /// 空欄にして理由を出す。
@@ -1117,6 +1139,7 @@ impl Made {
         Self {
             value: value.into(),
             reason: Some(reason.into()),
+            basis: None,
         }
     }
     /// 値があればそのまま、空なら理由を出す。
@@ -1468,6 +1491,12 @@ struct Medium {
     covers: &'static [&'static str],
     /// 休日・福利厚生でない補足を、何個まで写すか。
     other_items: usize,
+    /// 元の求人から写せない項目の候補を、元の求人の文から作る（[`candidate`]）。無ければ None。
+    guess: fn(&Source, &str) -> Option<Made>,
+    /// 同じ顧客の前の案から、人が決めた値を引き継ぐ条件。
+    same: fn(&str) -> candidate::Same,
+    /// 引き継いだ値（項目, 値）と一緒に引き継ぐ項目。
+    follow: fn(&str, &str) -> Vec<&'static str>,
     /// 転載先の顧客のアカウントを決める必要があるか。
     account: bool,
     /// (形式, ボタンの名前)。
@@ -1594,8 +1623,12 @@ pub struct TransferField {
     pub max_chars: Option<u32>,
     pub options: Vec<(String, String)>,
     pub value: String,
-    /// 元の求人から写した値。人が直したかを見る。
+    /// 元の求人から写した値。人が直したかを見る。候補のときは空。
     pub original: String,
+    /// 候補として入れた値のときの根拠。人が変えたら null。
+    pub basis: Option<Basis>,
+    /// 直し方の案（1 文）。無ければ空。
+    pub advice: String,
     /// 確かめてほしい理由。1 つでもあれば「要確認」。
     pub checks: Vec<String>,
     /// `checks` のうち、直すまで確認済みにできないもの。残りは人が見たと印を付ければ確認できる。
@@ -1638,7 +1671,7 @@ pub fn initial_values(medium_id: &str, source: &Source) -> Option<Row> {
     Some(
         (m.fields)()
             .iter()
-            .map(|f| (f.key.to_owned(), (f.make)(source).value))
+            .map(|f| (f.key.to_owned(), candidate::made(m, f, source).value))
             .collect(),
     )
 }
@@ -1670,8 +1703,15 @@ pub fn review(
     let cross = (m.cross)(values);
     let mut absent = missing(m, source, values);
     let required = must_fields(m, source);
+    let fields = (m.fields)();
+    // ほかの欄に年齢の指摘がある案では、「年齢で絞る文は見つかりません」をまとめて確かめない。
+    let age_elsewhere = fields.iter().any(|f| {
+        f.options.is_empty()
+            && f.key != "age_limit_reason"
+            && values.get(f.key).is_some_and(|v| mentions_age(v, ng))
+    });
     Some(
-        (m.fields)()
+        fields
             .iter()
             .map(|f| {
                 let need = if required.contains(f.key) {
@@ -1679,8 +1719,24 @@ pub fn review(
                 } else {
                     f.need
                 };
-                let made = (f.make)(source);
                 let value = values.get(f.key).cloned().unwrap_or_default();
+                let mut made = candidate::made(m, f, source);
+                // 人が候補を消す・変えた欄は、候補の無い空欄として確かめる（元の求人に書いてある値ではないため）。
+                if made.basis.is_some() && made.value != value {
+                    made = (f.make)(source);
+                }
+                if f.key == "age_limit" && age_elsewhere {
+                    if let Some(basis) = made.basis.take_if(|b| !b.weak) {
+                        made = Made::candidate(
+                            made.value,
+                            Basis {
+                                weak: true,
+                                ask: "ただし、ほかの欄に年齢の指摘があります。その文が応募を絞るものでないかを確かめてください。".into(),
+                                ..basis
+                            },
+                        );
+                    }
+                }
                 let mut checks = field_checks(m, f, need, &made, &value, source, &facts, ng);
                 for (_, reason) in cross.iter().filter(|(key, _)| *key == f.key) {
                     checks.push(Check {
@@ -1722,7 +1778,10 @@ pub fn review(
                         .iter()
                         .map(|(v, l)| ((*v).into(), (*l).into()))
                         .collect(),
-                    original: made.value,
+                    // 候補は、元の求人から写した値ではない。
+                    original: if made.basis.is_some() { String::new() } else { made.value },
+                    basis: made.basis,
+                    advice: advice(&value, &checks, ng),
                     value,
                     stops: checks
                         .iter()
@@ -1864,6 +1923,46 @@ fn field_checks(
         add(true, reason);
     }
     out
+}
+/// 年齢の指摘（使えない表現・呼びかけの書き方）が出る文か。
+fn mentions_age(value: &str, ng: &NgRules) -> bool {
+    narrowing_lines(value)
+        .iter()
+        .any(|(what, _)| *what == CALLS_AGE)
+        || ng
+            .detect(&without_allowed(value))
+            .iter()
+            .any(|v| v.reason == "年齢差別")
+}
+/// 直し方の案。使えない表現の種類ごとに 1 つ。言い換えの文は作らず、どう直すかだけを言う。
+fn advice(value: &str, checks: &[String], ng: &NgRules) -> String {
+    if !checks.iter().any(|c| c.starts_with("求人に使えない表現")) {
+        return String::new();
+    }
+    let mut out: Vec<&str> = Vec::new();
+    let found = ng.detect(&without_allowed(value));
+    if checks
+        .iter()
+        .any(|c| c.contains("日本人") || c.contains("外国"))
+    {
+        out.push("国籍の条件を消し、要る日本語の力（例：日常会話ができる方）を書きます。");
+    }
+    for v in &found {
+        let text = match (v.reason.as_str(), v.major.as_str()) {
+            (_, "シニア") if v.minor != "限定" => continue,
+            ("年齢差別", _) => "年齢の部分を消します。定年が理由なら「64歳以下の方（定年が65歳のため）」のように理由を続けて書きます。",
+            ("性別差別表現", _) => "性別や家庭での立場の言葉を消し、どなたでも応募できる書き方にします。",
+            ("心身差別", _) => "人の性質の言葉を、仕事でしてほしいこと（例：「明るい方」→「お客様にあいさつができる方」）に書き換えます。",
+            ("出身・居住地制限", _) => "住んでいる所や国籍の条件を消し、通い方や要る日本語の力で書きます。",
+            ("固有名詞", _) => "ほかの会社やサービスの名前を消し、一般の言葉で書きます。",
+            (_, "入社祝い金/入社定着金/入職祝い金") => "祝い金の行を消します。",
+            _ => "その言葉を消すか、一般の言葉に書き換えます。",
+        };
+        if !out.contains(&text) {
+            out.push(text);
+        }
+    }
+    out.join("")
 }
 const CALLS_AGE: &str = "年齢を挙げて応募を呼びかける書き方に見えます。年齢で応募を絞ると、法令や媒体の基準で載せられないことがあります。";
 const LIMITS_WHO: &str = "応募できる人を絞る書き方に見えます。家族の状況や立場などで応募を絞ると、媒体の基準で載せられないことがあります。";

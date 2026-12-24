@@ -46,6 +46,8 @@ mod indeed_title;
 pub mod jobgear_patrol;
 mod listing_cache;
 pub mod listing_checks;
+#[cfg(test)]
+mod listing_checks_tests;
 mod listing_fix_hints;
 pub mod listing_fix_list;
 mod listing_flags;

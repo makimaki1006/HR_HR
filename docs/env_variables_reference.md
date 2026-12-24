@@ -62,7 +62,7 @@
 
 | # | 変数 | デフォルト | 用途 | 未設定時影響 | 参照行 |
 |---|------|----------|------|-------------|--------|
-| 20 | `HUBSPOT_PORTAL_ID` | `23708633` (リクロジ事業部) | コンサルダッシュボードの「HubSpot で開く」「HS」リンク先 `https://app.hubspot.com/contacts/<portal_id>/record/0-3/<deal_id>/` の portal_id。全 `/api/consulting/*` の `meta.hubspot_portal_id` に載せる。`/api/crm/*` の `deep_link` (`record/0-1|0-2|0-3/{id}/`) にも使う | 既定値を使う（公開して困る値ではない。2026-09-28 藤巻さん確認）。空白だけでも既定値 | `src/hubspot/deep_link.rs` `hubspot_portal_id()` (cs_dashboard からはここを経由) |
+| 20 | `HUBSPOT_PORTAL_ID` | `23708633` (リクロジ事業部) | コンサルダッシュボードの「HubSpot で開く」「HS」リンク先 `https://app.hubspot.com/contacts/<portal_id>/record/0-3/<deal_id>/` の portal_id。全 `/api/consulting/*` の `meta.hubspot_portal_id` に載せる。`/api/crm/*` の `deep_link` (`record/0-1|0-2|0-3/{id}/`) にも使う | 既定値を使う（公開して困る値ではない。2026-09-28 ユーザー確認）。空白だけでも既定値 | `src/hubspot/deep_link.rs` `hubspot_portal_id()` (cs_dashboard からはここを経由) |
 | 20b | `APPLICANT_MAIL_APP_URL` | - | 案件管理「応募の報告」(`/app/job-copy?view=applicants`) から開く、報告メールの確認画面 (社内の GAS の Web アプリ) の URL。`https://script.google.com/` で始まり `/exec` で終わるものだけ受け付け、`?sheet=<シートの ID>` を付けて開く。開くだけではメールを送らない | 確認画面のリンクを出さず、シートのメニューからの開き方を案内する。一覧とシートのリンクは出る | `src/handlers/job_copy_live/applicant_report.rs` (2026-12-22 追加) |
 
 `freshen()`（全 API の meta を組む関数）は `AppState` を受け取らず `Sheets` だけで動くため、`AppConfig` を通さず `std::env::var` を直接読んでいる。統合するなら `freshen` の 7 か所の呼び出しに config を通す必要がある（UI/UX 改善の範囲外として据え置き）。
@@ -409,6 +409,23 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | `CONSULTING_SPREADSHEET_ID` | 未設定 (`SPREADSHEET_ID` を読む) | 画面が `CS_` のタブを読むスプレッドシート。コンサルKPI・コンサルKPI v2・案件管理・架電クオリティのデータブラウザ・鮮度の見張りは同じクライアントを使うので、1 つの設定で全部が切り替わる。`CS_` 以外のタブは今までどおり `SPREADSHEET_ID` から読む。起動ログに「CS_ のタブは 専用のシート / 共通のシート から読みます」を出す (ID は出さない) |
 | `CONSULTING_WRITE_SPREADSHEET_ID` | `CONSULTING_SPREADSHEET_ID` → `SPREADSHEET_ID` | コンサルKPI の表を書くスプレッドシート (HR_HR の夜の更新。いまは書く段が無く、`consulting_sync --previous-from-sheet` が前回の表をここから読むだけ)。読み先と同じでよい。切り替えのあいだ書き先だけ先に移すときに分ける |
 
+### コンサルKPI の夜の更新を作る段 (`src/consulting_sync/`、2026-12-24)
+
+`consulting_sync` (手元の確かめ) と、これから足す定時の実行が読む。値は社内の情報なので、Render の設定と手元の鍵ファイルにだけ置き、リポジトリには書かない。
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `CONSULTING_INTERNAL_DOMAINS` | 空 (メールの段を止める) | 社内のメールのドメイン (カンマ区切り)。社内の人どうしのメールと、社外の相手を分けるのに使う。**会社で使っているドメインを全部書く** (1 つでも抜けると、そのドメインの社員が社外の相手として数えられる) |
+| `CONSULTING_ZOOM_DEPTS` | 空 (MTG の段を止める) | 録画を読む Zoom の部署名 (カンマ区切り、完全一致)。Python は 1 つの名前から新旧両方の部署名を読むが、こちらは書いた名前だけを読む。**部署の名前を全部書く** (古い名前を残して並べてよい)。書いた部署の全部で 1 人もいないときは止まる。書いていない似た名前の部署があるときは、その数を注意として出す (読まない) |
+| `CONSULTING_LINK_SIGNALS_STAMP` | 空 | 録画の会社名の読み取り (AI) の結果のうち使う印。Python の `extract_link_signals.stamp()` の値と同じものを入れる。空のとき・前の夜の結果のどれとも合わないとき、書く回は止まる (AI で付いた結び付けが外れた表で上書きしないため)。Python 側の読み方を変えたら同じ日に入れ替える |
+| `CONSULTING_DEAL_CHOICE_STAMP` | 空 | 録画の取引の選択 (AI) の結果のうち使う印。Python の `choose_deal.stamp()` の値。扱いは上と同じ |
+| `CONSULTING_MAIL_BODY_LIMIT` | `200000` | 1 晩に本文を読むメールの上限 (Python と同じ) |
+| `CONSULTING_SYNC_ENABLED` | 未設定 (動かさない) | `1` のときだけ夜の更新の定時の周回を始める (火〜土 2:00〜3:30)。始め方は [`docs/consulting_nightly_in_app.md`](consulting_nightly_in_app.md) |
+| `CONSULTING_SYNC_MODE` | 未設定 (作って数えるだけ) | `live` のときだけ専用のシート (`CONSULTING_SPREADSHEET_ID`) に書く。`CONSULTING_SPREADSHEET_ID` が無い・`SPREADSHEET_ID` と同じ・`CONSULTING_WRITE_SPREADSHEET_ID` と違うときは始めない |
+| `CONSULTING_SYNC_MEM_STOP_MB` | `1900` | 夜の更新の読み取りと組み立ての間に、匿名メモリ (cgroup の `memory.stat` の anon。読めなければプロセスの `RssAnon`) がこの MB を超えたら、夜の更新だけを止める (書かない・前の表のまま)。待たずに一気に増える所 (メールの段の始めと終わり) の手前では、今の量に増える見込みを足して確かめる。Linux 以外では測らない |
+| `CONSULTING_SYNC_MEM_HEADROOM_MB` | `800` | 夜の更新を始める前に、`CONSULTING_SYNC_MEM_STOP_MB` までこの MB の空きが無ければ始めない (回数に数えず、空いたら 3:30 までに始める)。Linux 以外では測らない |
+| `CONSULTING_SYNC_TRIAL_SPREADSHEET_ID` | 未設定 | 手元の道具の試し書き (`consulting_sync --nightly --trial-write`) だけが使う写しのシート。`SPREADSHEET_ID` などの本番のシートと同じなら断る。アプリは読まない |
+
 ### コンサルKPI の日ごとの台帳 (既定 OFF、GitHub Actions `consulting_snapshot_daily.yml` の移植、2026-12-23)
 
 納品管理パイプラインの取引の応募数・面接数・採用数などを、台帳の Turso (Actions と同じ DB) の `consulting_snapshot` 表に日ごとに積む (`src/consulting_snapshot/`)。表・列・差分の決まりは非公開リポジトリの `scripts/consulting_snapshot/collect_snapshot.py` と同じ。毎朝 4:30 (日本時間) にその日の日付で書く (これまでの Actions と同じ日付の意味)。逃したらその日の 23:50 まで取り戻す。書く設定のときに止まっていれば、コンサルKPI の画面 (新旧) の鮮度の帯に出す。手順は [`docs/consulting_snapshot_switchover.md`](consulting_snapshot_switchover.md)。`HUBSPOT_ACCESS_TOKEN` は他と共通。
@@ -459,6 +476,8 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 - 点検は `src/listing_bruru.rs` (区分は求人チェックと共有)。結果を「ブルル 取得」に書き直し、「修正箇所 一覧・集計」を作り直す。
 - ログインできない会社は「ログインで止まっている」としてエスカレーションに出す (実行の失敗にはしない)。403・429 が返ったら残りの会社は回さずに止める。
 - 手で 1 回回す: `cargo run --bin bruru_patrol_once`。
+- 「チェックの記録」の行が足りなくなったら 200 行ずつ足して書く (`src/portal/sheets.rs` の `write_values`)。シート全体のセルが上限 (1,000 万) に近く足せないときは書かず、ログ (error) と求人チェックの画面に出す。
+- 取得は書けたのに「修正箇所 一覧・集計」の作り直しだけ失敗したときは、週の巡回の見回り (30 分おき) が集計の作成時刻と取得日時を比べてやり直す。
 
 ### アイデム（jobギア求人管理）の毎朝の点検 (2026-12-14、2026-12-15 に CSV の元を専用PC へ)
 
