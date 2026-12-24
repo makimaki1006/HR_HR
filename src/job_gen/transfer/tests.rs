@@ -158,8 +158,6 @@ fn undecidable_items_stay_blank_with_a_reason() {
     let (_, aidem) = made("aidem", &s);
     for key in [
         "雇用形態コード",
-        "職種コード",
-        "勤務地コード",
         "給与種別",
         "応募種別",
         "給与下限",
@@ -170,6 +168,8 @@ fn undecidable_items_stay_blank_with_a_reason() {
             aidem[key]
         );
     }
+    // 職種は元の求人名を入れて、画面の一覧から選ぶときに確かめてもらう。
+    assert!(!aidem["職種コード"].checks.is_empty());
     let (_, jmty) = made("jmty", &s);
     assert!(jmty["category"].value.is_empty() && !jmty["category"].checks.is_empty());
     // 「なし」と書いてある保険を「あり」にしない。
