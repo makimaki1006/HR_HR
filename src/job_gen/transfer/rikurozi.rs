@@ -2,8 +2,8 @@
 //! ここは元の求人をそのまま写す。AI が書き直す案は、これまでどおり「リクロジ向けの案を作る」で作る。
 use super::rikurozi_media as base;
 use super::{
-    join, plain, Field, File, Kind, Kind::*, Made, Medium, Must, Need, Placement, Row, Source,
-    Where, NO_LOT,
+    candidate, join, plain, Field, File, Kind, Kind::*, Made, Medium, Must, Need, Placement, Row,
+    Source, Where, NO_LOT,
 };
 
 pub(super) static MEDIUM: Medium = Medium {
@@ -21,6 +21,14 @@ pub(super) static MEDIUM: Medium = Medium {
     cross: |_| Vec::new(),
     // 許可番号は、求人サイトの全ページの下に出ている。
     writes,
+    guess: |_, _| None,
+    // 番号・連絡先・会社名は、同じ顧客なら前の案から引き継ぐ。
+    same: |key| match key {
+        "勤務先名" | "受動喫煙防止措置事項" => candidate::Same::Columns(&[candidate::ADDRESS]),
+        "試用期間" | "雇用期間" => candidate::Same::Columns(&["雇用形態"]),
+        _ => candidate::Same::Never,
+    },
+    follow: |_, _| Vec::new(),
     placement: Some(Placement {
         fields: &["人材紹介会社名"],
         text: "職務内容",
@@ -395,9 +403,10 @@ fn fields() -> Vec<Field> {
         ask(
             setting,
             "公開",
-            "「はい」で取り込むと、そのまま公開されるおそれがあります。人が決めて選んでください。",
+            "「いいえ」を選んでください。空や「はい」で取り込むと、そのまま公開されるおそれがあります。公開は、リクロジメディアの画面で中身を見てから人が決めます。",
         )
-        .options(yes_no),
+        .options(yes_no)
+        .need(Need::Yes),
         copy(setting, "応募タイプ", Fact, "決まった値（直接応募）", None),
         copy(setting, "ピックアップ", Fact, "決まった値（いいえ）", None).options(yes_no),
     ]
@@ -412,6 +421,10 @@ fn rules(f: &Field, value: &str, _: &Source) -> Vec<String> {
         .map(str::to_owned)
         .into_iter()
         .collect();
+    // 取り込んだだけで公開されないよう、「いいえ」のほかは進ませない（空欄は必須の項目として止まる）。
+    if f.key == "公開" && value != "いいえ" {
+        out.push("「いいえ」にしてください。公開は、リクロジメディアの画面で中身を見てから人が決めます。".into());
+    }
     if ["給与下限", "給与上限"].contains(&f.key) && !value.bytes().all(|b| b.is_ascii_digit())
     {
         out.push("半角の数字だけで入れてください。".into());

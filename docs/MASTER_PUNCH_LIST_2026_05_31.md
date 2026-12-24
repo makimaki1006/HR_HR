@@ -68,7 +68,7 @@ hr-hw.onrender.com で MI variant レポート視覚確認:
 | 項目 | 状態 | 着手判断 |
 |------|------|---------|
 | **security-audit 6 件 advisory** | main CI で連続 fail (依存クレート脆弱性 6 件) | cargo update / 個別 dep アップデート |
-| **fac_2026 plaintext credentials** | 監査 D Critical 指摘済、ユーザー「アプリが使えるようになったら対処」と明言 | 後回し |
+| **<旧パスワード> plaintext credentials** | 監査 D Critical 指摘済、ユーザー「アプリが使えるようになったら対処」と明言 | 後回し |
 | **巨大ファイル top 20** | unwrap() top 20 は #263 で対応済 | navy_report 分割で 1 件 (`navy_report.rs` 8004 行) 解消、残り別ファイル |
 
 ---

@@ -206,6 +206,8 @@ pub(super) struct Invitation {
     pub recipient_names: Option<String>,
     pub sent_at: Option<String>,
     pub source_updated_at: Option<String>,
+    /// 予定の時刻が分かるか（`scheduled_time_known`）。false なら `scheduled_at` の 0 時は仮の値（RL40c）。
+    pub time_known: bool,
 }
 
 /// 取引の今の値（`Cand` に使う）。
@@ -260,6 +262,7 @@ fn freshness(inv: &Invitation) -> (Option<&str>, i64) {
 /// 1 つの取引の回（最新の案内）の中から、その録画に当てる回を 1 つ選ぶ。
 ///
 /// 録画と同じ業務日の回があれば、予定の時刻が録画の開始にいちばん近い回（同じなら `occurrence_key` の順）。
+/// 時刻が分からない回（仮の 0 時）は、同じ日の時刻が分かる回より後に回す（RL40c）。
 /// 無ければ予定がいちばん新しい回（同じなら `occurrence_key` の順）。録画より後の回が選ばれることもあるが、
 /// `link_one` は同じ日の回しか予定・宛名に使わず、決まり 5 も日付が違えば同じ結果になるので、結果は変わらない。
 pub(super) fn choose_occurrence<'a>(
@@ -273,9 +276,14 @@ pub(super) fn choose_occurrence<'a>(
         if inv.scheduled_date != start_date {
             continue;
         }
-        let gap = (time::parse_utc(&inv.scheduled_at)? - start)
-            .num_seconds()
-            .abs();
+        // 時刻が分からない回の差は使わない（どれも同じ差として扱い、`occurrence_key` の順にする）。
+        let gap = if inv.time_known {
+            (time::parse_utc(&inv.scheduled_at)? - start)
+                .num_seconds()
+                .abs()
+        } else {
+            i64::MAX
+        };
         let better = match same_day {
             None => true,
             Some((best_gap, best)) => {
@@ -322,6 +330,9 @@ pub(super) fn jst_minute(s: &str) -> Result<String> {
 }
 
 /// 選んだ回から `link_one` の候補 `Cand` を作る。
+///
+/// 時刻が分からない回は `jikan` を空にする。#577 は時刻が読めない取引を予定の手がかりに使わない
+/// （`time_diff_min` が `None`）ので、仮の 0 時で「予定が合う」にならないようにそろえる（RL40c）。
 pub(super) fn build_cand(deal_id: i64, deal: &DealInfo, occurrence: &Invitation) -> Result<Cand> {
     let mail_persons = occurrence
         .recipient_names
@@ -343,7 +354,11 @@ pub(super) fn build_cand(deal_id: i64, deal: &DealInfo, occurrence: &Invitation)
         mail_persons,
         owner_id: String::new(),
         dealstage: deal.stage.clone(),
-        jikan: jst_hhmm(&occurrence.scheduled_at)?,
+        jikan: if occurrence.time_known {
+            jst_hhmm(&occurrence.scheduled_at)?
+        } else {
+            String::new()
+        },
     })
 }
 
@@ -781,7 +796,7 @@ fn read_invitations(tx: &Transaction) -> Result<HashMap<String, Vec<Invitation>>
     let mut stmt = tx
         .prepare(
             "SELECT invitation_id, deal_id, zoom_meeting_id, occurrence_key, scheduled_at, scheduled_date,
-                    recipient_names, sent_at, source_updated_at
+                    recipient_names, sent_at, source_updated_at, scheduled_time_known
                FROM ops_meeting_invitations ORDER BY invitation_id",
         )
         .map_err(|e| anyhow!("案内を読めません（{}）", sqlite_reason(&e)))?;
@@ -798,6 +813,7 @@ fn read_invitations(tx: &Transaction) -> Result<HashMap<String, Vec<Invitation>>
                     recipient_names: row.get(6)?,
                     sent_at: row.get(7)?,
                     source_updated_at: row.get(8)?,
+                    time_known: row.get::<_, i64>(9)? != 0,
                 },
             ))
         })

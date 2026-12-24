@@ -129,7 +129,7 @@ _tmp_*.js
 _tmp_*.py
 .playwright-mcp/
 
-# 2026-05-17: 過去 audit セッションの成果物 (`fac_2026` 等の sensitive 文言含む)
+# 2026-05-17: 過去 audit セッションの成果物 (`<旧パスワード>` 等の sensitive 文言含む)
 audit_results/
 
 # 2026-06-11: 職種カルテ(driver) 重量データと生成 SQL

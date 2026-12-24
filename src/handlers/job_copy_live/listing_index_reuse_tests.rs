@@ -155,7 +155,13 @@ fn acquired_empty_values_are_reusable_but_missing_provenance_and_binding_changes
     let mut old = light(&record);
     let mut row = light(&record);
     assert!(!reuse_ended_summary(&mut row, Some(&old)));
+    // 雇用形態を読む前の控えは使い回さない。
     old.body_summary = Some(Summary::default());
+    assert!(!reuse_ended_summary(&mut row, Some(&old)));
+    old.body_summary = Some(Summary {
+        employment: Some(String::new()),
+        ..Default::default()
+    });
     assert!(reuse_ended_summary(&mut row, Some(&old)));
     assert!(row.summary.salary_min.is_none());
     row.media_job_id = "new-binding".into();

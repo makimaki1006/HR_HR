@@ -774,8 +774,34 @@ pub(crate) fn factual_mtg<'a>(
     })
 }
 
+/// `CS_夜の記録` (夜の更新が 1 夜 1 行で書く結果)。鮮度の帯に、うまくいかなかった夜だけ 1 行出すのに使う。
+/// 読み込みのたびに覚え直す (無いタブは空。`optional_sheet` が失敗を 10 分覚える)
+static NIGHT_LOG: std::sync::Mutex<Option<Arc<SheetData>>> = std::sync::Mutex::new(None);
+
+/// 直近の夜の更新がうまくいかなかったときの 1 行 (`consulting_sync::night_log::issue_text`)
+pub(crate) fn night_issue() -> Option<String> {
+    let now = (chrono::Utc::now() + chrono::Duration::hours(9)).naive_utc();
+    let d = NIGHT_LOG.lock().ok()?.clone()?;
+    let rows: Vec<Vec<String>> = d
+        .rows
+        .iter()
+        .map(|r| r.iter().map(|c| c.to_string()).collect())
+        .collect();
+    crate::consulting_sync::night_log::issue_text(&d.header, &rows, now)
+}
+
 pub async fn load(client: &SheetsClient, store: &SheetStore) -> Result<Sheets> {
     let mut cached = true;
+    let night = optional_sheet(
+        client,
+        store,
+        crate::consulting_sync::night_log::TAB,
+        &mut cached,
+    )
+    .await;
+    if let Ok(mut g) = NIGHT_LOG.lock() {
+        *g = Some(night);
+    }
     macro_rules! fetch {
         ($name:expr) => {{
             let (data, hit) = store
@@ -1184,6 +1210,35 @@ pub const SHEETS: &[&str] = &[
     SHEET_PENDING_RECORDINGS,
     SHEET_MAIL_HISTORY,
     SHEET_ZOOM_MTG,
+];
+
+/// コンサルKPI の `CS_` のシートの覚えた内容を捨てる (夜の更新が書いたあと)。次に開いた人は書いたあとのシートを読む
+pub async fn forget_cached_sheets() {
+    let Ok(state) = crate::handlers::call_quality::routes::cq_state() else {
+        return;
+    };
+    for name in CS_SHEETS {
+        state.store.invalidate(Some(name)).await;
+    }
+}
+
+/// コンサルKPI の夜の更新が書く (書くかもしれない) `CS_` のシート
+const CS_SHEETS: [&str; 15] = [
+    SHEET_DEAL,
+    SHEET_CALL,
+    SHEET_MTG,
+    SHEET_HISTORY,
+    SHEET_CUSTOMER,
+    SHEET_MAIL_MTG,
+    SHEET_MAIL_HISTORY,
+    SHEET_ZOOM_MTG,
+    SHEET_HANDOVER,
+    SHEET_OWNER_HIST,
+    SHEET_PENDING_RECORDINGS,
+    SHEET_META,
+    SHEET_CALL_SUMMARY,
+    "CS_日次状態",
+    "CS_月次スナップショット",
 ];
 
 /// 起動時にシートを常駐キャッシュへ載せておく。
@@ -1807,7 +1862,7 @@ impl MtgBand {
             MtgBand::Critical => "MTGが60日以上空いている",
             MtgBand::Yellow => "MTGが30〜59日空いている",
             MtgBand::Recent => "直近30日にMTGあり",
-            // 🔴 2026-09-29 藤巻さんの判断: 初回契約で MTG をしないことは実務上ありえない。
+            // 🔴 2026-09-29 ユーザーの判断: 初回契約で MTG をしないことは実務上ありえない。
             //    記録が欠けている（台帳の遅れ・録画なし・紐付け漏れ）と読めるよう「見つからない」にする
             MtgBand::NoRecord => "MTGの記録が見つからない",
             MtgBand::Onboarding => "立ち上がり期（契約開始30日以内）",
