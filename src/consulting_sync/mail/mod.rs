@@ -6,7 +6,9 @@
 //! → `history.py` (メールに出た Zoom の会議番号の開催を Zoom で確かめ、件名の会社名でも付け、3 つの表を作る)。
 //!
 //! HubSpot のメールと Zoom は読むだけ。範囲は今の夜の更新と同じ (追っている取引のメールと、その会議番号)。
-//! AI の段 (`mail_kind_backfill`・MiniMax の読み) は使わない。AI なしの Python と同じ値になる (C6 で扱う)。
+//! AI の段 (`mail_kind_backfill`・MiniMax で新しく読む所) は使わない (C6 で扱う)。ただし、前の夜までに MiniMax が
+//! 読んで 1 通ごとの読みに残した種類と日付 (`_llm`) は、Python の夜の更新 (`CONSULTING_MAIL_LLM=1`) と同じく使う
+//! (`apply_llm`)。使わないと、保存済みの読みで種類の付いたメールが「種類なし」になったり表から消えたりする。
 //! メールの本文・相手の名前・会議の名前はログに出さない (数だけ)。
 //!
 //! Python と違うところ: 一時的な失敗で取引を 1 件ずつ外して続ける仕組み (`read_retry` の `exclude` / `read_one`)
@@ -282,7 +284,10 @@ pub(crate) struct Sig {
 }
 
 impl Sig {
-    fn new(v: &Value) -> Self {
+    /// `llm` のときは、保存済みの MiniMax の読み (`_llm`) を当てた値で組み立てる (`line` は元の行のまま)
+    fn new(raw: &Value, llm: bool) -> Self {
+        let applied = if llm { apply_llm(raw) } else { None };
+        let v = applied.as_ref().unwrap_or(raw);
         let obj = |k: &str| {
             v.get(k)
                 .filter(|x| !x.is_null())
@@ -290,7 +295,7 @@ impl Sig {
         };
         let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
         Self {
-            line: v.to_string().into_boxed_str(),
+            line: raw.to_string().into_boxed_str(),
             id: sv(v, "id"),
             subject: sv(v, "subject"),
             direction: sv(v, "direction"),
@@ -316,6 +321,117 @@ impl Sig {
             scheduling: flag("_scheduling"),
         }
     }
+}
+
+/// 保存済みの MiniMax の読みを使うか (Python は `CONSULTING_MAIL_LLM=1` のとき。本番の夜の更新は 1)。`0` で使わない
+fn llm_enabled() -> bool {
+    std::env::var("CONSULTING_MAIL_LLM").map_or(true, |v| v.trim() != "0")
+}
+
+/// `_llm` の種類 (Python の `llm_kind.KINDS`)
+const LLM_KINDS: [&str; 6] = [
+    "MTG実施",
+    "MTG予定",
+    "MTG候補",
+    "MTG取り下げ",
+    "応募の報告",
+    "出さない",
+];
+/// `_llm` の形の版 (Python の `llm_kind.VERSION`)
+const LLM_VERSION: i64 = 1;
+
+/// 件名と本文の印 (Python の `llm_kind.body_hash`)。中身が同じなら前の読みを使い回す
+fn body_hash(subject: &str, text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(format!("{subject}\n{text}").as_bytes());
+    d.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// 読み直したメールに、前の読みの `_llm` を引き継ぐか (Python の `llm_kind.read_changed`。新しくは読まない)
+fn kept_llm(previous_line: &str, subject: &str, text: &str) -> Option<Value> {
+    let prev: Value = serde_json::from_str(previous_line).ok()?;
+    let old = prev.get("_llm")?;
+    let o = old.as_object()?;
+    let same = o.get("hash").and_then(Value::as_str) == Some(body_hash(subject, text).as_str())
+        && o.get("v").and_then(Value::as_i64) == Some(LLM_VERSION);
+    same.then(|| old.clone())
+}
+
+/// MiniMax の読みの 1 件 (Python の `llm_kind._hit`)
+fn llm_hit(
+    kind: &str,
+    date: Value,
+    sent: &str,
+    old: Option<&Map<String, Value>>,
+) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("kind".into(), json!(kind));
+    m.insert("date".into(), date);
+    m.insert("basis".into(), json!("MiniMax"));
+    m.insert("confidence".into(), json!("中"));
+    m.insert("sent".into(), json!(sent));
+    for k in ["scheduling", "resched", "zoom", "is_reply"] {
+        let v = old.and_then(|o| o.get(k)).cloned().unwrap_or(json!(false));
+        m.insert(k.into(), v);
+    }
+    m
+}
+
+/// 1 通の読みの決まりの読みを、保存済みの `_llm` の読みに置き換えた写し (Python の `llm_kind.apply_llm`)。
+/// 置き換えるのは 1 通の中で決まること (種類と日付) だけ。当てられないときは `None`
+fn apply_llm(sig: &Value) -> Option<Value> {
+    let llm = sig.get("_llm")?.as_object()?;
+    let kind = llm.get("kind")?.as_str()?;
+    if !LLM_KINDS.contains(&kind) {
+        return None;
+    }
+    // 送信時刻が分からないと日付を確かめられないので、決まりの読みのまま
+    let t = parse_ts(&sv(sig, "ts"))?;
+    let sent = py_iso(&t);
+    let old = sig.get("_base").and_then(Value::as_object);
+    let field = |k: &str| llm.get(k).cloned().unwrap_or(json!(""));
+    let truthy = |v: &Value| match v {
+        Value::String(s) => !s.is_empty(),
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        _ => true,
+    };
+    let mut out = sig.as_object()?.clone();
+    out.insert("_application".into(), json!(false));
+    out.insert("_resched".into(), json!(false));
+    out.insert("_scheduling".into(), json!(false));
+    out.insert("_previous".into(), Value::Null);
+    let hit = match kind {
+        "MTG実施" => Some(llm_hit("held", field("mtg_date"), &sent, old)),
+        "MTG予定" => Some(llm_hit("planned", field("mtg_date"), &sent, old)),
+        "MTG候補" => {
+            out.insert("_scheduling".into(), json!(true));
+            match old {
+                Some(o) if o.get("kind").and_then(Value::as_str) == Some("candidates") => {
+                    Some(o.clone())
+                }
+                _ => {
+                    let mut h = llm_hit("candidates", Value::Null, &sent, old);
+                    h.insert("candidates".into(), json!([]));
+                    Some(h)
+                }
+            }
+        }
+        "MTG取り下げ" => {
+            // 日時の変更で新しい日が書いてあれば、その日を予定にする (前の予定は resolve_deal が流れた日にする)
+            out.insert("_resched".into(), json!(true));
+            let next = field("next_planned");
+            truthy(&next).then(|| llm_hit("planned", next, &sent, old))
+        }
+        _ => {
+            out.insert("_application".into(), json!(kind == "応募の報告"));
+            None
+        }
+    };
+    let hit = hit.map_or(Value::Null, Value::Object);
+    out.insert("_base".into(), hit.clone());
+    out.insert("_reply".into(), hit);
+    Some(Value::Object(out))
 }
 
 pub(crate) fn sv(v: &Value, k: &str) -> String {
@@ -989,8 +1105,9 @@ pub async fn build_c3(
     // 1 通ごとの読み (前回の並びのまま。読み直したものは置き換え、無かったものは末尾)
     let mut sig_order: Vec<String> = Vec::new();
     let mut signals: HashMap<String, Sig> = HashMap::new();
+    let llm = llm_enabled();
     jsonl_each(arts.get(A_SIGNALS), |v| {
-        let s = Sig::new(&v);
+        let s = Sig::new(&v, llm);
         let id = s.id.clone();
         if signals.insert(id.clone(), s).is_none() {
             sig_order.push(id);
@@ -999,8 +1116,17 @@ pub async fn build_c3(
     .map_err(C3Error::Stopped)?;
     super::mark("c3.signals.file");
     for (mid, o) in &objects {
-        let s = signal(mid, &o.subject, &o.text, &o.ts, &o.direction);
-        let sig = Sig::new(&s);
+        let mut s = signal(mid, &o.subject, &o.text, &o.ts, &o.direction);
+        // 中身が同じなら前の夜の MiniMax の読みを引き継ぐ (Python は追っているメールだけ。新しくは読まない)
+        if llm && available.contains(mid) {
+            let kept = signals
+                .get(mid)
+                .and_then(|p| kept_llm(&p.line, &o.subject, &o.text));
+            if let (Some(k), Some(m)) = (kept, s.as_object_mut()) {
+                m.insert("_llm".into(), k);
+            }
+        }
+        let sig = Sig::new(&s, llm);
         out.changed_signals.insert(mid.clone(), s);
         if signals.insert(mid.clone(), sig).is_none() {
             sig_order.push(mid.clone());
@@ -1786,6 +1912,15 @@ pub async fn build_c3(
 }
 
 fn with_cols(rows: Vec<Vec<(&'static str, String)>>, cols: &[&str]) -> Table {
+    // Python は TSV に書くときに、値のタブと改行を空白にしていた (`build_sheets.write_tsv`)。件名にタブがあるメールがある
+    let rows = rows
+        .into_iter()
+        .map(|r| {
+            r.into_iter()
+                .map(|(k, v)| (k, super::pyfmt::cell(v)))
+                .collect()
+        })
+        .collect();
     let mut t = Table::from_rows(rows);
     if t.cols.is_empty() {
         t.cols = cols.iter().map(|c| c.to_string()).collect();
@@ -1979,6 +2114,71 @@ mod assoc_tests {
             .unwrap()
             .rows = vec![vec!["通話".into(), "1".into(), "2".into()]];
         assert!(drop_excluded(&previous, &mut graph).is_err());
+    }
+
+    #[test]
+    fn 保存済みのminimaxの読みで種類と日付を置き換える() {
+        use super::{apply_llm, body_hash, kept_llm, Sig};
+        let sig = |kind: &str, extra: serde_json::Value| {
+            let mut v = json!({
+                "id": "m1", "subject": "s", "direction": "EMAIL", "ts": "2026-11-02T01:00:00Z",
+                "_base": {"kind": "candidates", "date": null, "scheduling": true, "zoom": true},
+                "_reply": null, "_application": false, "_previous": {"kind": "held"},
+                "_resched": false, "_scheduling": true,
+                "_llm": {"kind": kind, "mtg_date": "2026-11-05", "next_planned": "", "v": 1, "hash": "h"},
+            });
+            for (k, x) in extra.as_object().unwrap() {
+                v["_llm"][k] = x.clone();
+            }
+            v
+        };
+        // MTG予定: 決まりの読みの印 (scheduling・zoom) は残し、日付と出どころを読みにする
+        let a = apply_llm(&sig("MTG予定", json!({}))).unwrap();
+        assert_eq!(a["_base"]["kind"], "planned");
+        assert_eq!(a["_base"]["date"], "2026-11-05");
+        assert_eq!(a["_base"]["basis"], "MiniMax");
+        assert_eq!(a["_base"]["sent"], "2026-11-02T10:00:00+09:00");
+        assert_eq!(a["_base"]["zoom"], true);
+        assert_eq!(a["_base"]["is_reply"], false);
+        assert_eq!(a["_reply"], a["_base"]);
+        assert_eq!(a["_previous"], serde_json::Value::Null);
+        assert_eq!(a["_scheduling"], false);
+        // 応募の報告: 日付の読みは無く、応募の報告の印だけ
+        let b = apply_llm(&sig("応募の報告", json!({}))).unwrap();
+        assert_eq!(b["_base"], serde_json::Value::Null);
+        assert_eq!(b["_application"], true);
+        // 取り下げ: 新しい日が無ければ読みは無く、日時の変更の印だけ。あればその日を予定にする
+        let c = apply_llm(&sig("MTG取り下げ", json!({}))).unwrap();
+        assert_eq!(
+            (c["_base"].clone(), c["_resched"].clone()),
+            (serde_json::Value::Null, json!(true))
+        );
+        let c2 = apply_llm(&sig("MTG取り下げ", json!({"next_planned": "2026-11-09"}))).unwrap();
+        assert_eq!(c2["_base"]["date"], "2026-11-09");
+        // 候補: 決まりの読みが候補ならそれを使う
+        let d = apply_llm(&sig("MTG候補", json!({}))).unwrap();
+        assert_eq!(d["_base"]["basis"], serde_json::Value::Null);
+        assert_eq!(d["_scheduling"], true);
+        // 選択肢に無い種類・送信時刻が無い・読みが無いときは当てない
+        assert!(apply_llm(&sig("その他", json!({}))).is_none());
+        let mut no_ts = sig("MTG予定", json!({}));
+        no_ts["ts"] = json!("");
+        assert!(apply_llm(&no_ts).is_none());
+        // Sig は当てた値で組み立て、保存する行は元のまま
+        let raw = sig("応募の報告", json!({}));
+        let s = Sig::new(&raw, true);
+        assert!(s.application && s.base.is_none());
+        assert_eq!(&*s.line, raw.to_string().as_str());
+        assert!(
+            !Sig::new(&raw, false).application,
+            "使わない設定では元の読みのまま"
+        );
+        // 読み直したメールは、件名と本文が同じなら前の読みを引き継ぐ
+        let h = body_hash("件名", "本文");
+        assert_eq!(h, "7960c6f7de72b62f", "Python の body_hash と同じ");
+        let line = json!({"id": "m1", "_llm": {"kind": "MTG予定", "v": 1, "hash": h}}).to_string();
+        assert!(kept_llm(&line, "件名", "本文").is_some());
+        assert!(kept_llm(&line, "件名", "変わった本文").is_none());
     }
 
     #[test]
