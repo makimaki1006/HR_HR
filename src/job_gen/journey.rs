@@ -1938,7 +1938,14 @@ pub fn validate_prepare_result(
                 .get("must_have_conditions")
                 .and_then(Value::as_array)
             {
-                for condition in conditions.iter().filter_map(Value::as_str) {
+                // 出典を求めるのは数字と変えられない条件 (給与・休日・勤務の条件・資格など) を言う条件だけ
+                // (12-22 ユーザー: 出典必須の線は変えられない数字の部分)。「未経験者も対象に含むこと」の
+                // 「対象」のような一般語で止めない。
+                for condition in conditions
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|c| super::claim_audit::is_fixed_condition_claim(c))
+                {
                     let terms = interview_topic_terms(std::slice::from_ref(&condition.to_string()));
                     let ungrounded: Vec<String> = terms
                         .into_iter()
@@ -2275,6 +2282,7 @@ pub fn build_detail_repair_prompt(
 
 # 前回出力の品質ゲート不合格
 次の問題だけでなく、全品質条件を満たす完全なJSONを最初から返してください。
+journey の各段階の evidence_refs は、その段階で離れる理由の根拠です。対策の根拠種別が「一般的な採用施策」でも、段階の evidence_refs は空にせず、離れる理由の根拠になる番号を付けてください。根拠番号を空にするのは、priority_actions のうち根拠種別が「一般的な採用施策」の対策だけです。
 <quality_issues>
 - {issues}
 </quality_issues>
@@ -2368,7 +2376,6 @@ pub fn build_note_draft_prompt(
 - 構成: lead → sections 3〜5件 (heading + body_markdown 200〜400字 + この節が応えるペルソナの不安 purpose + target_query)。
 - body_markdown は段落と箇条書きだけの素朴なマークダウンにする (リンク・画像記法は使わない)。
 - eyecatch_idea はアイキャッチ画像の撮影・素材指示を1文で (生成画像ではなく実物の撮影指示)。
-- photo_ideas: 記事の途中に挿む写真の撮影案を1〜3件 (例:「点検作業中の手元と工具」)。実在の職場で撮れる指示にし、生成画像やイメージ素材を前提にしない。
 - hashtags は4〜8個、#は付けずに語だけ。
 - 各 section の evidence_refs は次の許可一覧の値だけを完全一致で使う: {allowed_evidence_refs}
 - 確認できない前提や限界は limitations に明示する。
@@ -2430,7 +2437,6 @@ pub fn note_draft_schema_with_evidence_refs(
                 }
             },
             "cta_text":{"type":"string"},
-            "photo_ideas":string_array(),
             "hashtags":string_array(),
             "interview_items":string_array(),
             "target_dropoffs":{
@@ -2441,7 +2447,7 @@ pub fn note_draft_schema_with_evidence_refs(
         },
         "required":[
             "title_options","eyecatch_idea","lead","primary_keyword","supporting_keywords",
-            "sections","cta_text","photo_ideas","hashtags","interview_items",
+            "sections","cta_text","hashtags","interview_items",
             "target_dropoffs","limitations"
         ]
     })
@@ -2701,22 +2707,6 @@ pub fn validate_note_draft(
         .unwrap_or(0);
     if !(4..=8).contains(&hashtags) {
         issues.push(format!("ハッシュタグは4〜8個必要ですが{hashtags}個です。"));
-    }
-    let photo_ideas = result
-        .get("photo_ideas")
-        .and_then(Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|text| !text.trim().is_empty())
-                .count()
-        })
-        .unwrap_or(0);
-    if !(1..=3).contains(&photo_ideas) {
-        issues.push(format!(
-            "記事中の写真案 (photo_ideas) は1〜3件必要ですが{photo_ideas}件です。"
-        ));
     }
     let dropoffs = result
         .get("target_dropoffs")
@@ -3095,6 +3085,96 @@ pub fn playbook_practice_issues(
     }
 }
 
+/// `offset` (バイト位置) を含む1文 (「。」・改行で区切る) を返す。長ければ前後を切る。
+fn sentence_around(text: &str, offset: usize) -> String {
+    let offset = offset.min(text.len());
+    let start = text[..offset]
+        .rfind(['。', '\n'])
+        .map(|i| i + text[i..].chars().next().map(char::len_utf8).unwrap_or(1))
+        .unwrap_or(0);
+    let end = text[offset..]
+        .find(['。', '\n'])
+        .map(|i| {
+            offset
+                + i
+                + text[offset + i..]
+                    .chars()
+                    .next()
+                    .map(char::len_utf8)
+                    .unwrap_or(1)
+        })
+        .unwrap_or(text.len());
+    let sentence = text[start..end].trim();
+    if sentence.chars().count() > 80 {
+        sentence.chars().take(80).collect::<String>() + "…"
+    } else {
+        sentence.to_string()
+    }
+}
+
+/// 求人票案に取材項目があるのに本文に【取材で確認: 】が1つも無いとき、最後のセクションの末尾に
+/// 取材項目を【取材で確認: …】として足す (12-18 手元: 断定を消すときに確認の欄まで消され、直しても戻らなかった)。
+/// 取材項目そのものを書くだけなので、未確認の内容を本文に足すことにはならない。
+pub fn ensure_interview_placeholder(value: &mut Value) {
+    // 件数の上限を超えた一覧は先頭から上限までにする (検査の上限: 検索語6件・キャッチコピー4案)。
+    for (key, max) in [("seo_keywords", 6usize), ("catch_copy_options", 4usize)] {
+        if let Some(list) = value.get_mut(key).and_then(Value::as_array_mut) {
+            list.truncate(max);
+        }
+    }
+    let items: Vec<String> = value
+        .get("interview_items")
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if items.is_empty() {
+        return;
+    }
+    let Some(sections) = value.get_mut("sections").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let has_placeholder = sections.iter().any(|section| {
+        section
+            .get("body_markdown")
+            .and_then(Value::as_str)
+            .is_some_and(|body| body.contains(NOTE_INTERVIEW_PLACEHOLDER))
+    });
+    if has_placeholder {
+        return;
+    }
+    let Some(last) = sections.last_mut().and_then(Value::as_object_mut) else {
+        return;
+    };
+    let body = last
+        .get("body_markdown")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let added = items
+        .iter()
+        .take(3)
+        .map(|item| format!("{NOTE_INTERVIEW_PLACEHOLDER}{item}】"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    last.insert(
+        "body_markdown".to_string(),
+        Value::String(format!("{}\n\n{added}", body.trim_end())),
+    );
+}
+
+/// 漢字・カタカナ (複合語を作る字) か。
+fn is_compound_char(c: char) -> bool {
+    matches!(c as u32, 0x4E00..=0x9FFF | 0x30A0..=0x30FF | 0x3005)
+}
+
 /// P0-1 自己矛盾ゲート: 未確認トピックの断定を差し戻す。
 /// 実例: 「横乗り研修があるか取材で確認」と書きながらタイトルが「横乗り研修あり!」。
 ///
@@ -3127,13 +3207,67 @@ fn self_contradiction_issues(
             let mut search = cleaned.as_str();
             while let Some(pos) = search.find(term.as_str()) {
                 let after = &search[pos + term.len()..];
-                let window: String = after.chars().take(12).collect();
-                if ASSERTIVE_MARKERS
-                    .iter()
-                    .any(|marker| window.contains(marker))
+                // 語が長い複合語の一部で、その複合語が照合済みソースにそのまま有るなら断定扱いしない
+                // (12-18 手元: 未確認トピック「休日」が、求人票にある「休日出勤手当」の文で止められた)。
+                let tail: String = after
+                    .chars()
+                    .take_while(|c| is_compound_char(*c))
+                    .take(8)
+                    .collect();
+                if tail.chars().count() >= 2
+                    && verified_source_text.contains(&format!("{term}{tail}"))
                 {
+                    search = after;
+                    continue;
+                }
+                // 断定かどうかは、その語のすぐ後ろだけで見る。「、」「。」の先は別の語の話なので見ない
+                // (12-19 手元: 「残業時間の実績と、残業代支給の運用」の「支給」で止められた)。
+                // 「と」「や」「・」では打ち切らない (12-23 レビュー指摘 2:「研修がしっかりと整っています」
+                // 「研修と資格支援があります」が通っていた)。
+                let window: String = after
+                    .chars()
+                    .take(12)
+                    .take_while(|c| !matches!(c, '、' | '。' | '\n'))
+                    .collect();
+                // 求人票の書き方やデータそのものについての文 (「〜の記載もありません」「〜を示すもの
+                // ではありません」) は、顧客の条件を断定していない (12-19 手元で止められた2文)。
+                // 「転勤の心配ありません」のような条件の打ち消しは断定なので、ここには入れない。
+                let rest_of_sentence: String =
+                    after.chars().take_while(|c| *c != '。').take(40).collect();
+                // 質問・確認を促す文も断定ではない (12-21 luna の試し: 「判断基準はありますか。」で止められた)。
+                // 「確認」「記載」の語があるだけでは除外しない (12-23 レビュー指摘 2:「研修あり（入社後に
+                // 確認しながら進めます）」が通っていた)。書き方・データの打ち消しと、問いかけだけを除く。
+                let negated = [
+                    "記載がありません",
+                    "記載はありません",
+                    "記載もありません",
+                    "記載されていません",
+                    "ではありません",
+                    "ではない",
+                    "示すもの",
+                    "ますか",
+                    "ですか",
+                    "でしょうか",
+                    "？",
+                    "?",
+                ]
+                .iter()
+                .any(|marker| rest_of_sentence.contains(marker));
+                let offset = cleaned.len() - search.len() + pos;
+                let sentence = sentence_around(&cleaned, offset);
+                // 元の求人の同じ事柄の行にある費用負担 (会社負担の資格取得支援など) は、取材の項目に
+                // 費用の語があっても言い切ってよい (12-23 手元: 元にある事実を書いた文で止められた)。
+                let source_cost_fact =
+                    super::posting_rules::cost_sentence_supported(&sentence, verified_source_text);
+                if !negated
+                    && !source_cost_fact
+                    && ASSERTIVE_MARKERS
+                        .iter()
+                        .any(|marker| window.contains(marker))
+                {
+                    // 直す側が場所を探せるよう、断定している文を添える (12-18 手元: 語だけでは直らなかった)。
                     issues.push(format!(
-                        "{label}が取材項目のトピック「{term}」を断定しています。未確認事項は本文で断定せず、【取材で確認: 】プレースホルダに置いてください。"
+                        "{label}が取材項目のトピック「{term}」を断定しています。未確認事項は本文で断定せず、【取材で確認: 】プレースホルダに置いてください。該当の文:「{sentence}」"
                     ));
                     break;
                 }
@@ -3294,8 +3428,15 @@ pub fn unconfirmed_company_adjacency_issues(
     let mut issues = Vec::new();
     // 入力は語単位 (unconfirmed_persona_condition_texts の出力)。社名と重なる語は
     // 自己マッチになるため除外する。
+    // 条件そのものを指さない一般語 (12-21 手元: 「…月給の下限〜の条件」が「条件」で止まった)。
+    // 12-21 luna だけの試しで「希望」「工程」でも止まったので足した。
+    const GENERIC: [&str; 16] = [
+        "条件", "求人", "仕事", "応募", "募集", "会社", "職場", "希望", "工程", "経験", "収入",
+        "内訳", "判断", "比較", "不安", "担当",
+    ];
     let terms: Vec<String> = interview_topic_terms(unconfirmed_texts)
         .into_iter()
+        .filter(|term| !GENERIC.contains(&term.as_str()))
         .filter(|term| {
             !company_terms
                 .iter()
@@ -3310,6 +3451,14 @@ pub fn unconfirmed_company_adjacency_issues(
             .iter()
             .any(|company| !company.trim().is_empty() && sentence.contains(company.as_str()));
         if !company_hit {
+            continue;
+        }
+        // 問いかけの文は、条件を企業の事実として書いていない。「確認」の語だけでは除外しない
+        // (12-23 レビュー指摘 2。応募者に確認を任せる文は求人票案では別の検査で止める)。
+        if ["ますか", "ですか", "でしょうか", "？", "?"]
+            .iter()
+            .any(|m| sentence.contains(m))
+        {
             continue;
         }
         for term in &terms {
@@ -3489,9 +3638,16 @@ pub fn build_posting_draft_prompt(
 - catch_copy_options は3案。各案がどのペルソナの、どんな感情 (mind_voice・不安) に刺さる設計かを target_persona / addressed_emotion で明示する。
 - sections は媒体の求人ページの訴求ブロック (仕事内容の魅力・働き方・成長・職場環境など)。各節の applied_for でどのペルソナ向けか (全員向けなら「全体」) を示す。
 - seo_keywords は各ペルソナの search_queries (実測対象) から、この原稿が答える語を選ぶ。実在しない語を作らない。
-- photo_ideas: 原稿に添える写真の撮影案1〜3件 (実在の職場で撮れる指示)。
 - 各 evidence_refs は次の許可一覧の値だけを完全一致で使う: {allowed_evidence_refs}
+- sections の各節の evidence_refs は空にしない。その節が使った事実の番号を必ず1つ以上入れる (空だと検査で差し戻される)。
 - 給与・休日などの募集要項の羅列は書かない (照合済み事実は画面側が直接表示する)。訴求文に織り込むのは良い。
+
+# 読み手は求職者 (12-21 手元のレビューで追加)
+- 給与の下限額と休日はキャッチコピーで伝える (headline は職種名だけ。下の「職種名の決まり」に従う)。
+- 本文・見出し・キャッチは求職者に向けた文だけにする。「〜を整える必要があります」「確定した内容を求人票に追記します」「確認後に案内します」のような、社内の作業メモ・今後の作業の約束を書かない。確認が要ることは「{placeholder}◯◯】」と interview_items にだけ置く。
+- 年齢・性別で人を表す言葉 (男性・女性・主婦・若手・シニア・20代 など) を書かない。元求人にあっても写さない。
+- 求人票に使ってはいけない表現 (法令に関わる): 居住地で絞る言い方 (地元の方・近隣にお住まいの方)、車を持つ人に限る言い方 (車通勤できる方)、心身で人を選ぶ言い方 (体力のある方・元気な方・明るい方・素直な方・まじめな方・手先が器用な方・清潔感のある方)、入社祝い金、SNS・施設の固有名詞。元求人にあっても写さず、仕事の事実 (重い物を運ぶ・立ち仕事 など) で書く。
+- 勤務時間・休日・勤務形態について元求人の中に食い違う記載 (例: 「日勤8:00〜17:00」と「交替制・夜勤」) があれば、片方を言い切らず「{placeholder}◯◯】」に回す。
 "#,
         placeholder = NOTE_INTERVIEW_PLACEHOLDER,
         stages = stages,
@@ -3576,19 +3732,78 @@ pub fn posting_draft_schema_with_evidence_refs(
                 }
             },
             "seo_keywords":seo_schema,
-            "photo_ideas":string_array(),
             "interview_items":string_array(),
             "limitations":string_array()
         },
         "required":[
             "catch_copy_options","headline","job_description_markdown","sections",
-            "applied_countermeasures","seo_keywords","photo_ideas","interview_items","limitations"
+            "applied_countermeasures","seo_keywords","interview_items","limitations"
         ]
     })
 }
 
 /// ジャーニー内求人票案の品質ゲート。外部公開素材の数値照合に加え、
 /// 「診断の対策が反映されたか」(対象ペルソナ網羅) を機械検証する。
+/// 求人票案の公開する文に、年齢・性別で人を表す言葉があれば差し戻す (12-21 手元: 元の求人の性別・年代で
+/// 人を表す言葉を AI がそのまま本文に写した)。【取材で確認…】の中は取材の質問なので見ない。
+/// 年齢の数字そのものは、求人票案では別の検査 (age_in_public_text_issues) が止める。
+pub fn demographic_word_issues(label: &str, text: &str, verified_source_text: &str) -> Vec<String> {
+    const WORDS: [&str; 13] = [
+        "男性",
+        "女性",
+        "男女",
+        "主婦",
+        "主夫",
+        "ママ",
+        "パパ",
+        "シニア",
+        "若手",
+        "若年",
+        "年配",
+        "中高年",
+        "ミドル",
+    ];
+    let mut visible = String::new();
+    let mut depth = 0usize;
+    for c in text.chars() {
+        match c {
+            '【' => depth += 1,
+            '】' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => visible.push(c),
+            _ => {}
+        }
+    }
+    let mut found: Vec<String> = WORDS
+        .iter()
+        .filter(|w| visible.contains(**w))
+        .map(|w| w.to_string())
+        .collect();
+    let chars: Vec<char> = visible.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        if *c != '代' && *c != '歳' {
+            continue;
+        }
+        let mut j = i;
+        while j > 0 && (chars[j - 1].is_ascii_digit() || ('０'..='９').contains(&chars[j - 1])) {
+            j -= 1;
+        }
+        if j == i {
+            continue;
+        }
+        let token: String = chars[j..=i].iter().collect();
+        if *c == '歳' && verified_source_text.contains(&token) {
+            continue;
+        }
+        found.push(token);
+    }
+    found.sort();
+    found.dedup();
+    found
+        .into_iter()
+        .map(|w| format!("{label}に年齢・性別で人を表す言葉「{w}」があります。求人票の本文には年齢・性別を書かず、仕事・経験・働き方で表してください。"))
+        .collect()
+}
+
 pub fn validate_posting_draft(
     result: &Value,
     allowed_evidence_refs: &HashSet<String>,
@@ -3667,6 +3882,33 @@ pub fn validate_posting_draft(
         );
     }
     check_numbers("仕事内容", job_description, &mut issues);
+    {
+        let mut public = String::new();
+        for key in ["headline", "job_description_markdown"] {
+            public.push_str(result.get(key).and_then(Value::as_str).unwrap_or(""));
+            public.push('\n');
+        }
+        for catch in catches {
+            public.push_str(catch.get("text").and_then(Value::as_str).unwrap_or(""));
+            public.push('\n');
+        }
+        for section in result
+            .get("sections")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            for key in ["heading", "body_markdown"] {
+                public.push_str(section.get(key).and_then(Value::as_str).unwrap_or(""));
+                public.push('\n');
+            }
+        }
+        issues.extend(demographic_word_issues(
+            "求人票案",
+            &public,
+            verified_source_text,
+        ));
+    }
     let sections = result
         .get("sections")
         .and_then(Value::as_array)
@@ -3764,27 +4006,9 @@ pub fn validate_posting_draft(
                 .count()
         })
         .unwrap_or(0);
-    if interview_count > 0 && !has_placeholder {
-        issues.push(
-            "取材項目があるのに本文に【取材で確認: 】プレースホルダがありません。未確認内容を本文に書いていないか確認してください。".to_string(),
-        );
-    }
-    let photo_ideas = result
-        .get("photo_ideas")
-        .and_then(Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|text| !text.trim().is_empty())
-                .count()
-        })
-        .unwrap_or(0);
-    if !(1..=3).contains(&photo_ideas) {
-        issues.push(format!(
-            "写真案 (photo_ideas) は1〜3件必要ですが{photo_ideas}件です。"
-        ));
-    }
+    // 求人票案は本文に【取材で確認】を置かない (12-23 審査: コピーすると求人に載る)。
+    // 確認が要ることは interview_items に出し、本文に残ったものは作成の最後に移す。
+    let _ = (interview_count, has_placeholder);
     let seo = result
         .get("seo_keywords")
         .and_then(Value::as_array)
@@ -4387,6 +4611,170 @@ pub fn build_popular_job_evidence(
     (evidence, warnings)
 }
 
+/// 競合求人の本文 (任意、2026-12-17)。競合CSVには一覧の短い説明しか入らないため、
+/// 仕事内容・入社後の流れ・教育・訴求の書き方を比べたいときに担当者が本文を貼る。
+/// 人気かどうかは問わない (人気の根拠が要る P 番号とは別の K 番号にする)。
+pub const COMPETITOR_TEXT_ITEMS_LIMIT: usize = 10;
+const COMPETITOR_FULLTEXT_MIN_CHARS: usize = 30;
+const COMPETITOR_FULLTEXT_LIMIT_CHARS: usize = 2_000;
+/// CSV の本文の列から足すのは5件まで (指示文が長いと MiniMax の答えが遅く、切れやすい)。
+const CSV_TEXT_FILL_LIMIT: usize = 5;
+
+/// 貼られた本文 (HTML は呼び出し側で本文にしておく) を K 番号の根拠にする。
+/// 短すぎるもの・上限を超えたものは止めずに理由を warning で返して除く。
+pub fn build_competitor_text_evidence(texts: &[String]) -> (Vec<Value>, Vec<String>) {
+    let mut evidence = Vec::new();
+    let mut warnings = Vec::new();
+    for (index, text) in texts.iter().enumerate() {
+        let position = index + 1;
+        let content = text.trim();
+        if content.is_empty() {
+            continue;
+        }
+        if content.chars().count() < COMPETITOR_FULLTEXT_MIN_CHARS {
+            warnings.push(format!(
+                "競合求人の本文{position}は{COMPETITOR_FULLTEXT_MIN_CHARS}文字未満のため使用しませんでした。"
+            ));
+            continue;
+        }
+        if evidence.len() >= COMPETITOR_TEXT_ITEMS_LIMIT {
+            warnings.push(format!(
+                "競合求人の本文は{COMPETITOR_TEXT_ITEMS_LIMIT}件まで使用します。本文{position}以降は使用しませんでした。"
+            ));
+            break;
+        }
+        let chars = content.chars().count();
+        if chars > COMPETITOR_FULLTEXT_LIMIT_CHARS {
+            warnings.push(format!(
+                "競合求人の本文{position}は{chars}文字あるため、先頭の{COMPETITOR_FULLTEXT_LIMIT_CHARS}文字だけを使いました。"
+            ));
+        }
+        evidence.push(json!({
+            "source_ref":format!("K{}", evidence.len() + 1),
+            "chars":chars,
+            "content":truncate_text_chars(content, COMPETITOR_FULLTEXT_LIMIT_CHARS)
+        }));
+    }
+    (evidence, warnings)
+}
+
+/// 競合CSVに求人の本文の列 (求人ページの詳細まで取った CSV) があれば、比べる範囲に入った
+/// 求人の本文を K 番号に足す (2026-12-17 ユーザー決定)。手で貼った本文を先に置き、残りの枠を埋める。
+/// 列の名前は取得の道具の版で変わるので、中身 (長い本文が多く入っている列か) で見分ける。
+/// 足した件数の説明を返す (本文の列が無ければ None)。
+pub fn append_csv_competitor_texts(
+    evidence: &mut Vec<Value>,
+    bytes: &[u8],
+    competitor: &CompetitorSummary,
+) -> Option<String> {
+    let room = COMPETITOR_TEXT_ITEMS_LIMIT
+        .saturating_sub(evidence.len())
+        .min(CSV_TEXT_FILL_LIMIT);
+    if room == 0 || competitor.briefs.is_empty() {
+        return None;
+    }
+    let (decoded, _) = upload::decode_csv_bytes(bytes);
+    let rows: Vec<Option<csv::StringRecord>> = csv::ReaderBuilder::new()
+        .flexible(true)
+        .has_headers(true)
+        .from_reader(decoded.as_slice())
+        .records()
+        .map(Result::ok)
+        .collect();
+    let column = csv_body_column(&rows)?;
+    // C番号 = 元CSVのデータ行番号 (1始まり)。比べる範囲から等間隔に抜いた要約の行を使う。
+    let candidates: Vec<(String, String)> = competitor
+        .briefs
+        .iter()
+        .filter_map(|brief| {
+            let index = brief
+                .source_ref
+                .strip_prefix('C')?
+                .parse::<usize>()
+                .ok()?
+                .checked_sub(1)?;
+            let text = clean_csv_body(rows.get(index)?.as_ref()?.get(column)?);
+            (text.chars().count() >= 200).then(|| (brief.source_ref.clone(), text))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut used = Vec::new();
+    for index in sample_indices(candidates.len(), room) {
+        let (csv_ref, text) = &candidates[index];
+        let chars = text.chars().count();
+        evidence.push(json!({
+            "source_ref":format!("K{}", evidence.len() + 1),
+            "csv_ref":csv_ref,
+            "chars":chars,
+            "content":truncate_text_chars(text, COMPETITOR_FULLTEXT_LIMIT_CHARS)
+        }));
+        used.push(csv_ref.clone());
+    }
+    Some(format!(
+        "競合CSVの本文の列から、比べる範囲の求人{}件の本文を比較に使いました（{}）。",
+        used.len(),
+        used.join("・")
+    ))
+}
+
+/// 本文の列: 800文字以上の値が入っている行が最も多い列 (データ行の3分の1以上、3行以上)。
+fn csv_body_column(rows: &[Option<csv::StringRecord>]) -> Option<usize> {
+    let width = rows.iter().flatten().map(|row| row.len()).max()?;
+    let (column, count) = (0..width)
+        .map(|column| {
+            let count = rows
+                .iter()
+                .flatten()
+                .filter(|row| row.get(column).is_some_and(|v| v.chars().count() >= 800))
+                .count();
+            (column, count)
+        })
+        .max_by_key(|(_, count)| *count)?;
+    (count >= 3 && count * 3 >= rows.len()).then_some(column)
+}
+
+/// 画面の操作の文字 (写真の送り・ボタン) を除き、空行を詰める。
+fn clean_csv_body(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !matches!(
+                    *line,
+                    "表示を減らす" | "応募画面に進む" | "もっと見る" | "続きを読む"
+                )
+                && !(line.starts_with("slide") && line.contains(" of "))
+                && !(line.len() <= 7
+                    && line.contains(" / ")
+                    && line
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || c == ' ' || c == '/'))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// K 番号の本文を指示文の末尾に足す部分。本文が無ければ空文字 (従来どおりの指示文)。
+pub fn competitor_text_prompt_block(items: &[Value]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    format!(
+        r#"
+
+# 競合求人の本文 (K番号)
+<competitor_full_texts>{items}</competitor_full_texts>
+- K番号は担当者が貼り付けた他社の求人の本文で、人気かどうかは分からない。
+- 仕事内容・入社後の流れ・教育や支援・職場の様子・訴求の書き方を比べるときの根拠に使い、そうした比較を書いた項目では evidence_refs に K番号を入れる。
+- 顧客の求人の事実の根拠には使わない。K番号の数字 (給与・日数・人数など) を顧客の求人の条件として書かない。
+- 給与・件数・人気の比較は、これまでどおり C番号・競合条件集計・競合給与集計を優先する。
+- 他社の文をそのまま写さず、顧客の求人で差を付けられる点・重なる点として書く。"#,
+        items = prompt_json(items, "[]")
+    )
+}
+
 fn truncate_text_chars(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         text.to_string()
@@ -4442,7 +4830,29 @@ pub fn allowed_evidence_refs(
 ///
 /// 入力ブロック名は正規の根拠へ変換しない。意味の異なる参照を「補修」すると、
 /// 不正な根拠が品質ゲートを通過するため、そのまま validator で拒否する。
+/// 根拠種別が「一般的な採用施策」の優先対策は、根拠番号を空にする (検査が求める形)。
+/// 12-17 手元: MiniMax・Gemini に直させても番号を付けたまま返すことがあったので、コードで揃える。
+pub fn clear_general_action_refs(value: &mut Value) {
+    if let Some(actions) = value
+        .get_mut("priority_actions")
+        .and_then(Value::as_array_mut)
+    {
+        for action in actions {
+            if action.get("basis_type").and_then(Value::as_str) == Some("一般的な採用施策")
+            {
+                if let Some(object) = action.as_object_mut() {
+                    object.insert("evidence_refs".to_string(), Value::Array(Vec::new()));
+                }
+            }
+        }
+    }
+}
+
 pub fn normalize_evidence_aliases(value: &mut Value) {
+    // 検索語は 6 件まで (多すぎるのは崩れではないので、検査で止めずに先頭 6 件に詰める)。
+    if let Some(seo) = value.get_mut("seo_keywords").and_then(Value::as_array_mut) {
+        seo.truncate(6);
+    }
     match value {
         Value::Object(map) => {
             for (key, child) in map {
@@ -6395,7 +6805,6 @@ https://example.com/b,投稿者B,2 件,1 年前,,\n";
                 {"heading":"入社までの流れ","body_markdown":"応募から面接までの流れを説明します。詳細は【取材で確認: 選考日程の実際】","purpose":"応募への不安","target_query":"回答なし","evidence_refs":["職種一般仮説"]}
             ],
             "cta_text":"まずは求人票で勤務条件の詳細を確認してみてください。",
-            "photo_ideas":["点検作業中の手元と工具","営業所の朝礼の様子"],
             "hashtags":["ドライバー転職","川崎","中型免許","採用広報"],
             "interview_items":["手当と経験による給与幅の内訳","希望休の通りやすさ","選考日程の実際"],
             "target_dropoffs":["求人閲覧","他求人比較"],
@@ -6695,7 +7104,6 @@ https://example.com/b,投稿者B,2 件,1 年前,,\n";
                 {"persona_id":"persona_2","stage":"他求人比較","countermeasure_summary":"給与レンジの根拠提示","where_in_posting":"給与セクション"}
             ],
             "seo_keywords":["川崎 配送 求人"],
-            "photo_ideas":["点検作業中の手元"],
             "interview_items":["希望休の通りやすさ","1日の流れ"],
             "limitations":["社員の声は取材後に追加"]
         });
@@ -6861,6 +7269,45 @@ https://example.com/b,投稿者B,2 件,1 年前,,\n";
         assert!(html.contains("検索需要は仮説のまま8段階診断へ進めます"));
     }
 
+    /// 12-23 レビュー指摘 2: 取材で確かめる事柄を、「しっかりと」「〜と〜」「確認しながら」の言い方で
+    /// 言い切っていたら止める。問いかけ・資料の打ち消しは止めない。
+    #[test]
+    fn assertion_of_unconfirmed_topic_is_caught_in_common_phrasings() {
+        let hard = vec!["横乗り研修の期間を教えてください".to_string()];
+        for text in [
+            "横乗り研修がしっかりと整っています。",
+            "横乗り研修と資格支援があります。",
+            "横乗り研修あり（入社後に確認しながら進めます）。",
+        ] {
+            let mut issues = Vec::new();
+            self_contradiction_issues(&[], &hard, &[("節1", text)], "月給25万円", &mut issues);
+            assert!(!issues.is_empty(), "止まらなかった: {text}");
+        }
+        // 元の求人の同じ事柄の行にある費用負担は止めない。元に無ければ止める
+        let cost = vec!["資格の費用の上限を教えてください".to_string()];
+        let text = "資格取得を会社が費用負担で支援しています。";
+        let mut issues = Vec::new();
+        self_contradiction_issues(
+            &[],
+            &cost,
+            &[("節1", text)],
+            "資格取得支援制度（費用は会社が全額負担）",
+            &mut issues,
+        );
+        assert!(issues.is_empty(), "止めすぎ: {issues:?}");
+        let mut issues = Vec::new();
+        self_contradiction_issues(&[], &cost, &[("節1", text)], "月給25万円", &mut issues);
+        assert!(!issues.is_empty());
+        for text in [
+            "横乗り研修の期間はどのくらいですか。",
+            "横乗り研修の記載はありません。",
+        ] {
+            let mut issues = Vec::new();
+            self_contradiction_issues(&[], &hard, &[("節1", text)], "月給25万円", &mut issues);
+            assert!(issues.is_empty(), "止めすぎ: {text} {issues:?}");
+        }
+    }
+
     /// ジャーニー内求人票案のUI契約。
     #[test]
     fn journey_ui_renders_posting_draft() {
@@ -6869,10 +7316,11 @@ https://example.com/b,投稿者B,2 件,1 年前,,\n";
             "postingdraftbtn",
             "/api/jobgen/journey-posting-draft",
             "※この求人票案はあくまでイメージです",
-            "募集要項（求人票と照合済みの事実のみ）",
+            "募集要項（求人票と照合済みの事実と、元の求人から抜き出した必須記載事項）",
             "応募する（イメージ）",
             "反映した診断対策",
-            "posting_drafts:Object.fromEntries(S.postingDrafts)",
+            "posting_drafts:Object.fromEntries([...S.postingDrafts]",
+            "確認前の下書きです。このまま載せないでください。",
             "job_description_markdown",
         ] {
             assert!(
@@ -6896,8 +7344,6 @@ https://example.com/b,投稿者B,2 件,1 年前,,\n";
             "答える検索",
             "主要キーワード",
             "ncta",
-            "nphoto",
-            "写真案",
             "notetip",
             "この節の意図",
         ] {

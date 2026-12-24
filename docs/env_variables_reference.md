@@ -562,3 +562,24 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 毎分の `mem` の行の `trims=` / `trimmed_mb=` / `trim_ms=` で、返した回数・量・時間を見る。
 手元の 10 人・10 分の試験 (Linux の debug ビルド、同じ乱数) で、負荷の終わりの RSS 208→174MB、
 無負荷 3 分後 182→144MB。1 回 3 ミリ秒で、操作の応答時間は変わらなかった。
+
+### 応募者ジャーニー診断のモデル (2026-12-19)
+
+MiniMax が下書きを作り、Gemini は下書きが崩れたとき・検査の指摘を直すとき・主張の点検に使う。鍵は `MINIMAX_API_KEY` と `GEMINI_API_KEY` を共有する。
+
+| 変数 | 既定値 | 用途・未設定時の挙動 |
+|------|--------|---------------------|
+| `JOURNEY_MODEL` | `MiniMax-M4` | 応募者ジャーニー診断で使う MiniMax のモデル。自動作成 (`JOBGEN_AUTO_MODEL`) とは別。M3 は同じ依頼で韓国語・中国語が混じったため M4 にした |
+| `JOURNEY_GEMINI_ALT_MODEL` | `gemini-3.5-flash` | Gemini が混雑 (503・429) を返したとき、2 回目と 4 回目のやり直しで使うモデル。1 回目と 3 回目は `GEMINI_MODEL` |
+
+#### luna だけで作る (2026-12-22)
+
+`JOURNEY_PROVIDER=openai` のとき、下書き・確認 (主張の点検)・直しをすべて OpenAI の `gpt-6-luna` で行い、Gemini と MiniMax は使わない (仕上げの Gemini の手直しも省く)。下書きが失敗しても Gemini には切り替えず、失敗として返す。手元の試し (ペルソナ 2 人) で 1 回約 0.11 ドル。1 回の作成 (診断・ペルソナ詳細・メモ・求人票案の各要求) で AI の呼び出しは 40 回・20 分までで、超えたら止める。使った回数は応答の `ai_calls_used` に入る。ペルソナは同時に 3 人まで。有料の OpenAI / Claude には同じ要求を重ねて送らない。出力の上限 (max_tokens 80,000) はこの診断だけで、他の流れは 40,000 のまま。
+
+| 変数 | 既定値 | 用途・未設定時の挙動 |
+|------|--------|---------------------|
+| `JOURNEY_PROVIDER` | (なし) | 応募者ジャーニー診断だけに効く。`openai` で luna だけで作る。`claude` は比較の試し用 (Claude API)。未設定なら上の MiniMax + Gemini。鍵の無い `openai` / `claude` や、それ以外の値は MiniMax に切り替えず失敗を返す。自動作成・競合調査など他の流れは切り替わらない |
+| `OPENAI_API_KEY` | (なし) | `JOURNEY_PROVIDER=openai` のときの鍵。未設定なら作成は失敗を返す |
+| `JOURNEY_OPENAI_MODEL` | `gpt-6-luna` | 使うモデル |
+| `JOURNEY_OPENAI_EFFORT` | `medium` | 下書きの考える量。確認役は常に `high` |
+| `ANTHROPIC_API_KEY` / `JOURNEY_CLAUDE_MODEL` / `JOURNEY_CLAUDE_EFFORT` | (なし) / `claude-haiku-5-5` / `medium` | `JOURNEY_PROVIDER=claude` の試し用 |

@@ -229,7 +229,11 @@ pub fn material_fact_coverage_issues(facts: &MaterialFacts, posting_text: &str) 
 
     // 6. 必須資格。
     if let Some(required) = facts.required_qualifications.as_deref() {
-        if !QUALIFICATION_WORDS.iter().any(|w| posting_text.contains(w)) {
+        // 必須条件が免許・資格でなく経験の条件 (例:「溶接の経験があり…」) のこともあるので、
+        // 元の値の一部 (記号・空白と決まり文句を除いた5字の並び) が本文にあれば書かれているとみなす (12-23 手元で止められた)。
+        if !QUALIFICATION_WORDS.iter().any(|w| posting_text.contains(w))
+            && !shares_phrase(required, posting_text, 5)
+        {
             issues.push(format!(
                 "求人票に必須資格が記載されていません。事実値「{}」を本文に明記してください(応募可否が変わる条件です)。",
                 required.trim()
@@ -238,6 +242,28 @@ pub fn material_fact_coverage_issues(facts: &MaterialFacts, posting_text: &str) 
     }
 
     issues
+}
+
+/// 記号・空白を除いた `span` 字の並びを、2 つの文が共有しているか。並びには、決まり文句によく出る字
+/// (経・験・方・持・資格・免許など) 以外の漢字・カタカナ・英数字が 2 字以上入っていなければならない
+/// (12-23 レビュー指摘 11: 「をお持ちの方」「の経験がある方」のような決まり文句の 6 字だけで、別の条件の文でも通っていた)。
+fn shares_phrase(fact: &str, posting_text: &str, span: usize) -> bool {
+    const COMMON: &str = "経験方持資格免許以上歓迎必須不問者有無";
+    let compact = |text: &str| -> String { text.chars().filter(|c| c.is_alphanumeric()).collect() };
+    let is_specific = |c: char| {
+        (('一'..='龿').contains(&c) || ('ァ'..='ヶ').contains(&c) || c.is_ascii_alphanumeric())
+            && !COMMON.contains(c)
+    };
+    let fact: Vec<char> = compact(fact).chars().collect();
+    let posting = compact(posting_text);
+    if fact.len() < span {
+        return false;
+    }
+    (0..=fact.len() - span).any(|start| {
+        let window = &fact[start..start + span];
+        window.iter().filter(|c| is_specific(**c)).count() >= 2
+            && posting.contains(&window.iter().collect::<String>())
+    })
 }
 
 /// 金額が原稿 (正規化済み) に含まれるか。
@@ -628,5 +654,28 @@ mod tests {
         assert!(amount_notations(254_200).contains(&"254200".to_string()));
         assert_eq!(normalize_numeric("２５４，２００円"), "254200円");
         assert_eq!(normalize_numeric("254,200円"), "254200円");
+    }
+
+    #[test]
+    fn experience_requirement_counts_when_written() {
+        // 作り物の例 (実在の求人ではない)
+        let fact = "溶接の経験があり、図面を読んで作業を進められる方";
+        assert!(super::shares_phrase(
+            fact,
+            "溶接の経験がある方を募集しています。",
+            5
+        ));
+        assert!(!super::shares_phrase(fact, "未経験の方も歓迎します。", 5));
+        // 決まり文句だけでは通さない
+        assert!(!super::shares_phrase(
+            "普通自動車免許をお持ちの方",
+            "フォークリフト免許をお持ちの方",
+            5
+        ));
+        assert!(!super::shares_phrase(
+            "調理の経験がある方",
+            "接客の経験がある方",
+            5
+        ));
     }
 }

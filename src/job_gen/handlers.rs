@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::job_gen::{
-    coverage_gate, fact_extract, hrhacker, inputs, journey, knowledge, ng_words, strategy,
-    types as job_types,
+    check_list, coverage_gate, fact_extract, hrhacker, inputs, journey, knowledge, ng_words,
+    posting_rules, strategy, types as job_types,
 };
 use crate::media_engine::config::{gemini_api_key, gemini_model};
 use crate::media_engine::gemini;
@@ -125,11 +125,79 @@ const EMBEDDED_NG_WORDS_JSON: &str = include_str!("../../assets/ng_words.json");
 const EMBEDDED_EXPRESSION_RULES_JSON: &str =
     include_str!("../../assets/expression_review_rules.json");
 
-const JOURNEY_CASE_TTL: Duration = Duration::from_secs(30 * 60);
+/// 診断の結果を後の工程のために持つ時間。MiniMax で作るようにしてから1回の流れが1時間を超えるので
+/// (12-18 手元: 診断〜note で約70分)、30分から3時間に延ばした。
+const JOURNEY_CASE_TTL: Duration = Duration::from_secs(3 * 60 * 60);
 const JOURNEY_GOOGLE_ADS_WINDOW: Duration = Duration::from_secs(60);
 const JOURNEY_GOOGLE_ADS_REQUEST_LIMIT: usize = 15;
 // 地域解決1回 + 履歴指標1回 + 429時の最大3再試行を保守的に予約する。
 const JOURNEY_GOOGLE_ADS_RESERVED_REQUESTS: usize = 5;
+
+#[derive(Clone)]
+struct PostingReview {
+    created_at: Instant,
+    case_id: String,
+    result: Value,
+    facts: Value,
+    terms: Value,
+    withheld_lines: Vec<String>,
+    items: Vec<check_list::CheckItem>,
+}
+
+/// 求人票案ごとの「確かめる一覧」(review_id → 一覧と、文を組み立てる材料)。判断がそろうまで
+/// 求人に載せる文を返さないために持つ (12-23 4 回目)。ケースと同じ期限で消す。
+fn posting_review_store() -> &'static AsyncMutex<HashMap<String, PostingReview>> {
+    static STORE: OnceLock<AsyncMutex<HashMap<String, PostingReview>>> = OnceLock::new();
+    STORE.get_or_init(|| AsyncMutex::new(HashMap::new()))
+}
+
+/// 作成した求人票案から確かめる一覧を作り、元に手がかりの無い文を本文から外して、一覧を保存する。
+/// 戻り値は (外した後の結果, review_id, 一覧)。
+#[allow(clippy::too_many_arguments)]
+async fn register_posting_review(
+    case_id: &str,
+    result: Value,
+    facts: &Value,
+    terms_json: &Value,
+    benefits_value: Option<&str>,
+    withheld_lines: &[String],
+    source: &str,
+    workplace_phrase: Option<&str>,
+) -> (Value, String, check_list::CheckList) {
+    let checks = check_list::build(
+        &result,
+        facts,
+        benefits_value,
+        withheld_lines,
+        source,
+        workplace_phrase,
+    );
+    // 元に手がかりの無い文は本文から外した後の結果を使う (一覧の文の位置はこの結果での位置)
+    let mut result = checks.result.clone();
+    check_list::move_removed_to_interview(&mut result, &checks.removed);
+    let review_id = uuid::Uuid::new_v4().to_string();
+    tracing::info!(
+        target: "jobgen_journey",
+        check_items = checks.items.len(),
+        removed = checks.removed.len(),
+        "posting check list built"
+    );
+    let mut store = posting_review_store().lock().await;
+    store.retain(|_, r| r.created_at.elapsed() < JOURNEY_CASE_TTL);
+    store.insert(
+        review_id.clone(),
+        PostingReview {
+            created_at: Instant::now(),
+            case_id: case_id.to_string(),
+            result: result.clone(),
+            facts: facts.clone(),
+            terms: terms_json.clone(),
+            withheld_lines: withheld_lines.to_vec(),
+            items: checks.items.clone(),
+        },
+    );
+    (result, review_id, checks)
+}
 
 #[derive(Clone)]
 struct PreparedJourneyCase {
@@ -141,6 +209,8 @@ struct PreparedJourneyCase {
     reviews: journey::ReviewSummary,
     /// 人気求人オプションのP番号根拠 (未入力なら空)。詳細プロンプトにも渡す。
     popular_jobs: Vec<Value>,
+    /// 担当者が貼った競合求人の本文のK番号根拠 (任意、未入力なら空)。
+    competitor_texts: Vec<Value>,
     /// 元求人の内部矛盾 (引用ペア実在照合済み)。生成物での断定禁止とBlocker表示に使う。
     fact_conflicts: Vec<Value>,
     /// 給与の相対位置 (実測)。「高月給」等の比較主張の出典としてClaim監査に渡す。
@@ -159,6 +229,8 @@ struct PreparedJourneyCase {
     /// 品質ゲート通過済みの下書き (生成順)。顧客レポートは先頭を抜粋表示する。
     note_drafts: Vec<Value>,
     posting_drafts: Vec<Value>,
+    /// 確かめる一覧の判断がまだの求人票案がある (顧客向けレポートでは「確認が済むと表示されます」)。
+    posting_pending: bool,
     /// 照合済み事実の値 (休日・必須資格等)。Coverage Gateに使う。
     verified_holidays: String,
     verified_required_qualifications: String,
@@ -391,6 +463,744 @@ fn missing_required_keys(schema: &Value, got: &Value) -> Vec<String> {
         .collect()
 }
 
+/// 応募者ジャーニー診断の答えを小さく分けて作るための1区切り (2026-12-18 ユーザー決定:
+/// 「答えを小さく分けて作り直す」)。MiniMax は長い答え (診断 約3.3万字・詳細 約1.5万字) の途中で
+/// 引用符や言葉が崩れたため、1回に書かせる量を小さくする。
+struct Piece {
+    /// この回に返させる上位の項目
+    keys: Vec<&'static str>,
+    /// 配列の一部だけを作らせるとき: (項目, 何件目から (1始まり), 何件目まで)
+    slice: Option<(&'static str, usize, usize)>,
+    /// この回の範囲の説明
+    note: String,
+}
+
+/// 全体の答えの形から、この区切りで返させる項目だけの形を作る。
+fn piece_schema(schema: &Value, piece: &Piece) -> Value {
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut properties = serde_json::Map::new();
+    let mut piece_required = Vec::new();
+    for key in &piece.keys {
+        if let Some(sub) = schema.pointer(&format!("/properties/{key}")) {
+            properties.insert((*key).to_string(), sub.clone());
+            if required.contains(key) || piece.slice.is_some_and(|(k, _, _)| k == *key) {
+                piece_required.push(Value::String((*key).to_string()));
+            }
+        }
+    }
+    json!({"type":"object","properties":properties,"required":piece_required})
+}
+
+/// 前回の答えから、この区切りの分だけを取り出す。
+fn piece_part_of(value: &Value, piece: &Piece) -> Value {
+    let mut part = serde_json::Map::new();
+    for key in &piece.keys {
+        let Some(item) = value.get(*key) else {
+            continue;
+        };
+        let item = match piece.slice {
+            Some((slice_key, from, to)) if slice_key == *key => Value::Array(
+                item.as_array()
+                    .map(|a| {
+                        a.iter()
+                            .skip(from - 1)
+                            .take(to + 1 - from)
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            ),
+            _ => item.clone(),
+        };
+        part.insert((*key).to_string(), item);
+    }
+    Value::Object(part)
+}
+
+/// 区切りの答えを全体に足す。配列の一部は、決めた件数までを後ろに足す。
+fn merge_piece(merged: &mut Value, part: &Value, piece: &Piece) {
+    if !merged.is_object() {
+        *merged = json!({});
+    }
+    for key in &piece.keys {
+        let Some(item) = part.get(*key) else { continue };
+        match piece.slice {
+            Some((slice_key, from, to)) if slice_key == *key => {
+                let items: Vec<Value> = item
+                    .as_array()
+                    .map(|a| a.iter().take(to + 1 - from).cloned().collect())
+                    .unwrap_or_default();
+                if !merged[*key].is_array() {
+                    merged[*key] = json!([]);
+                }
+                if let Some(list) = merged[*key].as_array_mut() {
+                    list.extend(items);
+                }
+            }
+            _ => merged[*key] = item.clone(),
+        }
+    }
+}
+
+/// 区切りを順に作ってつなぐ。`steps` の中の区切りは並べて (同時に最大4本) 作り、次の段には
+/// それまでに作った答えを渡す。`previous` があるときは、`targets` の区切りだけを指摘つきで
+/// 作り直し、ほかは前回の答えのまま使う。
+async fn journey_pieces_llm(
+    prompt: &str,
+    schema: &Value,
+    temperature: f64,
+    steps: &[Vec<Piece>],
+    previous: Option<&Value>,
+    targets: &HashMap<usize, Vec<String>>,
+) -> anyhow::Result<Value> {
+    use futures::StreamExt;
+    let mut merged = json!({});
+    let mut index = 0usize;
+    for step in steps {
+        let context = if merged.as_object().is_some_and(|m| !m.is_empty()) {
+            format!(
+                "\n<already_written>\n{}\n</already_written>\n上はこの答えのうち、すでに作った部分です。これと食い違わないように書いてください。",
+                serde_json::to_string(&merged).unwrap_or_default()
+            )
+        } else {
+            String::new()
+        };
+        let jobs: Vec<_> = step
+            .iter()
+            .enumerate()
+            .map(|(offset, piece)| {
+                let global = index + offset;
+                let context = context.clone();
+                async move {
+                    let redo = previous.is_none() || targets.contains_key(&global);
+                    if !redo {
+                        return Ok(piece_part_of(previous.unwrap_or(&Value::Null), piece));
+                    }
+                    let repair = match (previous, targets.get(&global)) {
+                        (Some(prev), Some(part_issues)) => format!(
+                            "\n\n# この範囲の前回の出力の問題\n次の問題を直した、この範囲の完全なJSONを返してください。\n<quality_issues>{}</quality_issues>\n<previous_part>{}</previous_part>",
+                            serde_json::to_string(part_issues).unwrap_or_default(),
+                            serde_json::to_string(&piece_part_of(prev, piece)).unwrap_or_default()
+                        ),
+                        _ => String::new(),
+                    };
+                    let part_prompt = format!(
+                        "{prompt}\n\n# この回に返す範囲\nこの回は答えの一部だけを作ります。{}{context}{repair}",
+                        piece.note
+                    );
+                    journey_llm(&part_prompt, &piece_schema(schema, piece), temperature).await
+                }
+            })
+            .collect();
+        let results: Vec<anyhow::Result<Value>> =
+            futures::stream::iter(jobs).buffered(4).collect().await;
+        for (piece, result) in step.iter().zip(results) {
+            merge_piece(&mut merged, &result?, piece);
+        }
+        index += step.len();
+    }
+    Ok(merged)
+}
+
+/// 指摘を区切りに振り分ける。どこにも当たらない指摘は、作り直す区切りすべてに添える。
+/// どれにも当たらなければ全部の区切りを作り直す。
+fn route_issues(
+    issues: &[String],
+    piece_count: usize,
+    route: impl Fn(&str) -> Vec<usize>,
+) -> HashMap<usize, Vec<String>> {
+    let mut targets: HashMap<usize, Vec<String>> = HashMap::new();
+    let mut unrouted = Vec::new();
+    for issue in issues {
+        let hit = route(issue);
+        if hit.is_empty() {
+            unrouted.push(issue.clone());
+        }
+        for index in hit {
+            targets.entry(index).or_default().push(issue.clone());
+        }
+    }
+    if targets.is_empty() {
+        for index in 0..piece_count {
+            targets.insert(index, unrouted.clone());
+        }
+    } else {
+        for list in targets.values_mut() {
+            list.extend(unrouted.iter().cloned());
+        }
+    }
+    targets
+}
+
+/// 検査の指摘の「ペルソナ2の〜」「persona_5」から何人目かを読む。
+fn persona_number_in_issue(issue: &str) -> Option<usize> {
+    for marker in ["ペルソナ", "persona_"] {
+        if let Some(pos) = issue.find(marker) {
+            let digits: String = issue[pos + marker.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(n) = digits.parse::<usize>() {
+                if (1..=6).contains(&n) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 指摘の「N番目の段階」から何番目かを読む。
+fn stage_number_in_issue(issue: &str) -> Option<usize> {
+    let pos = issue.find("番目の段階")?;
+    let digits: String = issue[..pos]
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    digits.parse().ok()
+}
+
+/// 直しの回: 1 回目は MiniMax が指摘のあった区切りだけを作り直し、2 回目は Gemini が全体を直す。
+const JOURNEY_GEMINI_REPAIR_ROUND: usize = 1;
+
+/// 診断 (ペルソナ6人と検索仮説) を作る。まず6人の骨組み (番号・名前・行動・分け方) だけを
+/// 短く決め、その骨組みに沿って1人ずつ書かせる。ペルソナ以外は2回に分ける。
+/// 下書きの送り先が無い (JOURNEY_PROVIDER 未設定で MiniMax の鍵も無い) ときは従来どおり Gemini で1回に作る。
+async fn journey_prepare_llm(
+    prompt: &str,
+    schema: &Value,
+    temperature: f64,
+    previous: Option<&Value>,
+    issues: &[String],
+    round: usize,
+) -> anyhow::Result<Value> {
+    let repair_whole = || match previous {
+        Some(prev) => journey::build_prepare_repair_prompt(prompt, prev, issues),
+        None => prompt.to_string(),
+    };
+    // 送り先は下書きと同じ判定で決める (12-23 レビュー指摘 9: MiniMax の鍵の有無で決めると、
+    // luna の設定でも MiniMax の鍵が無いだけで Gemini に回っていた)。
+    if journey_drafter().map_err(|e| anyhow::anyhow!(e))?.is_none() {
+        return jobgen_llm(&repair_whole(), schema, temperature).await;
+    }
+    if previous.is_some() && round >= JOURNEY_GEMINI_REPAIR_ROUND {
+        match journey_review_llm(&repair_whole(), schema).await {
+            Ok(value) => return Ok(value),
+            Err(error) => tracing::warn!(
+                target: "jobgen_journey",
+                error_kind = ai_error_kind(&error.to_string()),
+                "Gemini で診断を直せなかったので MiniMax に分けて直させる"
+            ),
+        }
+    }
+    // 骨組み: 前回があればそれを使い、無ければ短い1回で決める。
+    let outline: Vec<Value> = match previous {
+        Some(prev) => prev
+            .get("personas")
+            .and_then(Value::as_array)
+            .map(|list| list.iter().map(persona_outline_of).collect())
+            .unwrap_or_default(),
+        None => journey_persona_outline(prompt, schema, temperature).await?,
+    };
+    let outline_text = serde_json::to_string(&outline).unwrap_or_default();
+    let mut steps = vec![vec![
+        Piece {
+            keys: vec!["case_profile", "analysis_summary", "condition_findings"],
+            slice: None,
+            note: "case_profile・analysis_summary・condition_findings だけを返す (ペルソナなどほかの項目は別の回で作る)。".to_string(),
+        },
+        Piece {
+            keys: vec!["review_findings", "popular_analysis", "client_questions", "limitations"],
+            slice: None,
+            note: "review_findings・popular_analysis・client_questions・limitations だけを返す (ペルソナなどほかの項目は別の回で作る)。".to_string(),
+        },
+    ]];
+    let persona_pieces: Vec<Piece> = outline
+        .iter()
+        .enumerate()
+        .map(|(i, item)| Piece {
+            keys: vec!["personas"],
+            slice: Some(("personas", i + 1, i + 1)),
+            note: format!(
+                "personas には次の1人だけを入れる (全体で6人を作るうちの{n}人目。ほかの人は別の回で作る)。id・label・likely_behavior・eligibility は次の骨組みのとおりにし、骨組みの market_basis の分け方で書く。ほかの5人と切り口・対象の人・転職の理由を重ねない。\n<this_persona>{this}</this_persona>\n<all_personas_outline>{outline_text}</all_personas_outline>",
+                n = i + 1,
+                this = serde_json::to_string(item).unwrap_or_default(),
+            ),
+        })
+        .collect();
+    steps[0].extend(persona_pieces);
+    let piece_count = steps[0].len();
+    let targets = if previous.is_some() {
+        route_issues(issues, piece_count, |issue| {
+            if let Some(n) = persona_number_in_issue(issue) {
+                return vec![1 + n];
+            }
+            if issue.contains("ペルソナ") || issue.contains("行動類型") {
+                return (2..piece_count).collect();
+            }
+            if issue.contains("条件比較") || issue.contains("分析") {
+                return vec![0];
+            }
+            if issue.contains("口コミ") || issue.contains("人気求人") || issue.contains("質問")
+            {
+                return vec![1];
+            }
+            Vec::new()
+        })
+    } else {
+        HashMap::new()
+    };
+    let mut merged =
+        journey_pieces_llm(prompt, schema, temperature, &steps, previous, &targets).await?;
+    // 番号・名前・行動・資格は骨組みのとおりにそろえる (1人ずつ書かせると揺れるため)。
+    if let Some(list) = merged.get_mut("personas").and_then(Value::as_array_mut) {
+        for (persona, item) in list.iter_mut().zip(&outline) {
+            for key in ["id", "label", "likely_behavior", "eligibility"] {
+                if let Some(value) = item.get(key) {
+                    persona[key] = value.clone();
+                }
+            }
+        }
+    }
+    Ok(merged)
+}
+
+fn persona_outline_of(persona: &Value) -> Value {
+    let mut outline = serde_json::Map::new();
+    for key in [
+        "id",
+        "label",
+        "likely_behavior",
+        "eligibility",
+        "market_basis",
+    ] {
+        if let Some(value) = persona.get(key) {
+            outline.insert(key.to_string(), value.clone());
+        }
+    }
+    Value::Object(outline)
+}
+
+/// 6人の骨組みだけを決める短い1回。番号は persona_1〜6 に、行動の3類型 (応募へ進む・
+/// 検索・比較する・求人閲覧段階で離脱する) が必ずそろうように頼み、番号はコードで振り直す。
+async fn journey_persona_outline(
+    prompt: &str,
+    schema: &Value,
+    temperature: f64,
+) -> anyhow::Result<Vec<Value>> {
+    let item = schema
+        .pointer("/properties/personas/items/properties")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let mut props = serde_json::Map::new();
+    for key in [
+        "id",
+        "label",
+        "likely_behavior",
+        "eligibility",
+        "market_basis",
+    ] {
+        if let Some(sub) = item.get(key) {
+            props.insert(key.to_string(), sub.clone());
+        }
+    }
+    let outline_schema = json!({
+        "type":"object",
+        "properties":{"personas":{"type":"array","items":{
+            "type":"object","properties":props,
+            "required":["id","label","likely_behavior","eligibility","market_basis"]
+        }}},
+        "required":["personas"]
+    });
+    let part_prompt = format!(
+        "{prompt}\n\n# この回に返す範囲\nこの回はペルソナ6人の骨組みだけを返す (各人の中身は別の回で書く)。personas に6人を入れ、id は persona_1〜persona_6、label は短い呼び名、market_basis はどの観測からこの層に分けたかを1〜2文で書く。likely_behavior は「応募へ進む」「検索・比較する」「求人閲覧段階で離脱する」の3つがどれも1人以上になるようにする。"
+    );
+    let mut last = Vec::new();
+    for _ in 0..2 {
+        let value = journey_llm(&part_prompt, &outline_schema, temperature).await?;
+        let mut list: Vec<Value> = value
+            .get("personas")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        list.truncate(6);
+        for (i, persona) in list.iter_mut().enumerate() {
+            persona["id"] = json!(format!("persona_{}", i + 1));
+        }
+        let behaviors: HashSet<&str> = list
+            .iter()
+            .filter_map(|p| p.get("likely_behavior").and_then(Value::as_str))
+            .collect();
+        let complete = list.len() == 6
+            && ["応募へ進む", "検索・比較する", "求人閲覧段階で離脱する"]
+                .iter()
+                .all(|b| behaviors.contains(b));
+        last = list;
+        if complete {
+            break;
+        }
+        tracing::warn!(target: "jobgen_journey", "ペルソナの骨組みが6人・3類型にそろわないので作り直す");
+    }
+    Ok(last)
+}
+
+/// 8段階のジャーニー (ペルソナの詳細) を作る。検索の評価などの項目・前半4段階・後半4段階を
+/// 並べて作り、そのあとで8段階をもとに優先対策を作る。
+async fn journey_detail_llm(
+    prompt: &str,
+    schema: &Value,
+    temperature: f64,
+    previous: Option<&Value>,
+    issues: &[String],
+    round: usize,
+) -> anyhow::Result<Value> {
+    let repair_whole = || match previous {
+        Some(prev) => journey::build_detail_repair_prompt(prompt, prev, issues),
+        None => prompt.to_string(),
+    };
+    // 送り先は下書きと同じ判定で決める (12-23 レビュー指摘 9: MiniMax の鍵の有無で決めると、
+    // luna の設定でも MiniMax の鍵が無いだけで Gemini に回っていた)。
+    if journey_drafter().map_err(|e| anyhow::anyhow!(e))?.is_none() {
+        return jobgen_llm(&repair_whole(), schema, temperature).await;
+    }
+    if previous.is_some() && round >= JOURNEY_GEMINI_REPAIR_ROUND {
+        match journey_review_llm(&repair_whole(), schema).await {
+            Ok(value) => return Ok(value),
+            Err(error) => tracing::warn!(
+                target: "jobgen_journey",
+                error_kind = ai_error_kind(&error.to_string()),
+                "Gemini で詳細を直せなかったので MiniMax に分けて直させる"
+            ),
+        }
+    }
+    let stages = journey::REQUIRED_JOURNEY_STAGES;
+    let stage_list = |from: usize, to: usize| {
+        stages[from - 1..to]
+            .iter()
+            .map(|s| format!("「{s}」"))
+            .collect::<Vec<_>>()
+            .join("")
+    };
+    let steps = vec![
+        vec![
+            Piece {
+                keys: vec![
+                    "persona_id",
+                    "search_assessment",
+                    "if_employer_wants_actions",
+                    "if_not_target_action",
+                    "client_questions",
+                    "limitations",
+                ],
+                slice: None,
+                note: "persona_id・search_assessment・if_employer_wants_actions・if_not_target_action・client_questions・limitations だけを返す (8段階と対策は別の回で作る)。".to_string(),
+            },
+            Piece {
+                keys: vec!["journey"],
+                slice: Some(("journey", 1, 4)),
+                note: format!(
+                    "journey には8段階のうち前半の4段階 {} だけを、この順に入れる (後半は別の回で作る)。",
+                    stage_list(1, 4)
+                ),
+            },
+            Piece {
+                keys: vec!["journey"],
+                slice: Some(("journey", 5, 8)),
+                note: format!(
+                    "journey には8段階のうち後半の4段階 {} だけを、この順に入れる (前半は別の回で作る)。",
+                    stage_list(5, 8)
+                ),
+            },
+        ],
+        vec![Piece {
+            keys: vec!["priority_actions", "post_application_actions"],
+            slice: None,
+            note: "priority_actions・post_application_actions だけを返す。すでに作った8段階をもとに、優先して打つ対策を選ぶ。".to_string(),
+        }],
+    ];
+    let targets = if previous.is_some() {
+        route_issues(issues, 4, |issue| {
+            if let Some(n) = stage_number_in_issue(issue) {
+                return vec![if n <= 4 { 1 } else { 2 }];
+            }
+            if issue.contains("優先対策") {
+                return vec![3];
+            }
+            if issue.contains("他求人比較") {
+                return vec![1];
+            }
+            if issue.contains("検索") {
+                return vec![0];
+            }
+            Vec::new()
+        })
+    } else {
+        HashMap::new()
+    };
+    journey_pieces_llm(prompt, schema, temperature, &steps, previous, &targets).await
+}
+
+/// 応募者ジャーニー診断の呼び出し (2026-12-17 ユーザー決定: MiniMax が作り、Gemini が確認する)。
+/// MiniMax の下書きが読めて日本語として問題なければそのまま使い、Gemini は呼ばない。
+/// 下書きが崩れた (JSON が読めない・日本語以外や意味の無い文字が混じる) ときだけ、元の依頼と
+/// 下書きを Gemini に渡して直させる。MiniMax の鍵が無ければ従来どおり Gemini だけで作る。
+async fn journey_llm(prompt: &str, schema: &Value, temperature: f64) -> anyhow::Result<Value> {
+    let Some(mm) = journey_drafter().map_err(|e| anyhow::anyhow!(e))? else {
+        return jobgen_llm(prompt, schema, temperature).await;
+    };
+    // 検査の指摘を直す依頼は Gemini が直す (12-17 手元: MiniMax に直させると同じ指摘が残り続けた)。
+    // Gemini が使えないときだけ MiniMax に直させる。
+    if prompt.contains(QUALITY_REPAIR_MARK) {
+        match journey_review_llm(prompt, schema).await {
+            Ok(value) => return Ok(value),
+            Err(error) => tracing::warn!(
+                target: "jobgen_journey",
+                error_kind = ai_error_kind(&error.to_string()),
+                "Gemini で直せなかったので MiniMax に直させる"
+            ),
+        }
+    }
+    let full = format!("{prompt}{JOURNEY_MINIMAX_RULES}");
+    // 崩れた下書きは、まず MiniMax にもう一度だけ書かせる (小さく分けた答えなら書き直しが軽い)。
+    // それでも崩れたら Gemini に直させる。
+    let mut attempt = 0;
+    let (parsed, draft, problem) = loop {
+        attempt += 1;
+        let (parsed, draft) = match super::auto::minimax_draft(&mm, &full, schema).await {
+            Ok(result) => result,
+            Err(minimax_error) => {
+                if matches!(journey_luna_only(), Ok(Some(_))) {
+                    return Err(anyhow::anyhow!("luna が答えませんでした: {minimax_error}"));
+                }
+                tracing::warn!(target: "jobgen_journey", error_kind = ai_error_kind(&minimax_error.to_string()), "MiniMax が答えなかったので Gemini で作る");
+                return jobgen_llm(prompt, schema, temperature)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("MiniMax: {minimax_error} / Gemini: {e}"));
+            }
+        };
+        let problem = match &parsed {
+            None => Some("JSON として読めない".to_string()),
+            // 項目名 (headline・sections など) を説明に使うのは崩れではない (12-21 手元: luna が「headline に…」と書いて書き直しになった)。
+            Some(value) => broken_prose(value, &format!("{full}{schema}")),
+        };
+        match problem {
+            None => return Ok(parsed.unwrap_or(Value::Null)),
+            Some(problem) if attempt >= 2 => break (parsed, draft, problem),
+            Some(problem) => {
+                tracing::warn!(target: "jobgen_journey", problem_chars = problem.chars().count(), "下書きが崩れたので書き直させる");
+            }
+        }
+    };
+    tracing::warn!(target: "jobgen_journey", problem_chars = problem.chars().count(), "下書きを Gemini に直させる");
+    let review = format!(
+        "{prompt}\n\n# 下書きの確認\n上の依頼に沿って別の担当が書いた下書きが次にあります。次の点だけを直し、指定の形の完全なJSONで返してください。\n- JSON の崩れ (引用符・括弧)\n- 日本語以外 (中国語・韓国語・英語) の混じり、意味の無い文字列\n- 上の資料と食い違う所\n判断の中身・根拠の番号・項目の数は、問題が無いかぎり下書きのままにする。\n見つかった問題: {problem}\n<draft>\n{draft}\n</draft>"
+    );
+    match journey_review_llm(&review, schema).await {
+        Ok(value) => Ok(value),
+        // Gemini が使えなくても、読めた下書きがあれば返す (後の検査が止める)。
+        Err(gemini_error) => match parsed {
+            Some(value) => {
+                tracing::warn!(target: "jobgen_journey", error_kind = ai_error_kind(&gemini_error.to_string()), "Gemini が使えないので MiniMax の下書きのまま返す");
+                Ok(value)
+            }
+            None => Err(anyhow::anyhow!(
+                "MiniMax の下書きが崩れていて、Gemini でも直せませんでした: {gemini_error}"
+            )),
+        },
+    }
+}
+
+/// Gemini に下書きを直させる。Gemini は混雑 (503)・上限 (429) で答えないことがあり、
+/// 本番のジャーニーもそれで止まった (12-17 までに確認)。そのときは 20 秒・60 秒・120 秒待って
+/// やり直す (`jobgen_llm` の中のやり直しは合わせて約12秒しか待たない)。混雑のときは
+/// 2 回目と 4 回目を `JOURNEY_GEMINI_ALT_MODEL` (既定 gemini-3.5-flash) に切り替える
+/// (12-17 手元: 4 万字ほどの依頼で flash-lite だけ 503 が続いた)。
+async fn journey_review_llm(prompt: &str, schema: &Value) -> anyhow::Result<Value> {
+    // luna で作るときは、確認・直しも luna が行う (Gemini を使わない)。
+    let luna = journey_luna_only().map_err(|e| anyhow::anyhow!(e))?;
+    if let Some(luna) = luna {
+        // 確認・直しは考える量を上げる (12-21 手元: medium だと求人にある言葉を出典なしとすることが多かった)。
+        let luna = luna.with_effort("high");
+        let full = format!("{prompt}{JOURNEY_MINIMAX_RULES}");
+        for _ in 0..2 {
+            if let Ok((Some(value), _)) = super::auto::minimax_draft(&luna, &full, schema).await {
+                return Ok(value);
+            }
+        }
+        return Err(anyhow::anyhow!("luna の確認が答えを返さなかった"));
+    }
+    let main_model = gemini_model();
+    let alt_model = std::env::var("JOURNEY_GEMINI_ALT_MODEL")
+        .ok()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| "gemini-3.5-flash".to_string());
+    let mut last = None;
+    for (attempt, wait_secs) in [0u64, 20, 60, 120].into_iter().enumerate() {
+        if wait_secs > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+        }
+        let model = if attempt % 2 == 1 {
+            &alt_model
+        } else {
+            &main_model
+        };
+        match jobgen_llm_with_model(prompt, schema, 0.0, model).await {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                let text = error.to_string();
+                let busy = [
+                    "503",
+                    "429",
+                    "UNAVAILABLE",
+                    "RESOURCE_EXHAUSTED",
+                    "overloaded",
+                ]
+                .iter()
+                .any(|mark| text.contains(mark))
+                // 402 (前払いの残高切れ) は待っても戻らない。
+                && !text.contains("402");
+                tracing::warn!(target: "jobgen_journey", %text, busy, "Gemini の確認が失敗した");
+                last = Some(error);
+                if !busy {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("Gemini の確認が失敗した")))
+}
+
+/// JSON の中の文章に、日本語以外や意味の無い文字列が混じっていればその一部を返す。
+/// 依頼文にある英字 (persona_1・項目名など) は許す。
+fn broken_prose(value: &Value, prompt: &str) -> Option<String> {
+    match value {
+        Value::String(text) => {
+            if text.contains("???") || text.contains('\u{FFFD}') {
+                return Some(text.chars().take(40).collect());
+            }
+            crate::crm::talk_review::lang::find_foreign(text, prompt)
+        }
+        Value::Array(items) => items.iter().find_map(|item| broken_prose(item, prompt)),
+        Value::Object(map) => map.values().find_map(|item| broken_prose(item, prompt)),
+        _ => None,
+    }
+}
+
+/// ジャーニー診断の下書きの送り先 (12-23 レビュー指摘 9: 説明どおりに動かす)。
+/// - `JOURNEY_PROVIDER=openai` / `claude`: その鍵 (`OPENAI_API_KEY` / `ANTHROPIC_API_KEY`) で作る。
+///   鍵が無ければ失敗を返す (MiniMax・Gemini に黙って切り替えない)。
+/// - 未設定: `MINIMAX_API_KEY` があれば MiniMax、無ければ `Ok(None)` (従来どおり Gemini だけで作る)。
+/// - それ以外の値: 失敗を返す。
+///
+/// ジャーニー診断の中だけで使い、競合比較の求人作成などほかの導線は切り替えない。
+fn journey_drafter() -> Result<Option<super::auto::MiniMax>, String> {
+    let provider = std::env::var("JOURNEY_PROVIDER").unwrap_or_default();
+    let drafter = match provider.trim() {
+        "openai" => Some(
+            super::auto::MiniMax::openai_from_env()
+                .ok_or("JOURNEY_PROVIDER=openai ですが OPENAI_API_KEY がありません")?,
+        ),
+        "claude" => Some(
+            super::auto::MiniMax::anthropic_from_env()
+                .ok_or("JOURNEY_PROVIDER=claude ですが ANTHROPIC_API_KEY がありません")?,
+        ),
+        "" => super::finish::minimax().map(|mm| mm.with_model(&journey_minimax_model())),
+        other => {
+            return Err(format!(
+                "JOURNEY_PROVIDER の値「{other}」は使えません (openai / claude / 未設定)"
+            ))
+        }
+    };
+    Ok(drafter.map(|mm| mm.with_max_tokens(super::auto::JOURNEY_MAX_TOKENS)))
+}
+
+/// luna (OpenAI のモデル) で作るときは、ジャーニー診断で Gemini を一切使わない (12-21 ユーザー決定)。
+/// `JOURNEY_PROVIDER=openai` で鍵が無いときは `Err` (Gemini に切り替えない)。
+fn journey_luna_only() -> Result<Option<super::auto::MiniMax>, String> {
+    if std::env::var("JOURNEY_PROVIDER").as_deref() == Ok("openai") {
+        journey_drafter()
+    } else {
+        Ok(None)
+    }
+}
+
+/// AI の呼び出しの失敗の種類。ログには本文・応答の文を出さず、種類だけを出す (12-23 再レビュー 1-8)。
+fn ai_error_kind(error: &str) -> &'static str {
+    let has = |words: &[&str]| words.iter().any(|w| error.contains(w));
+    if has(&["429", "RESOURCE_EXHAUSTED", "rate"]) {
+        "rate_limited"
+    } else if has(&["503", "UNAVAILABLE", "overloaded", "529"]) {
+        "busy"
+    } else if has(&["timeout", "タイムアウト", "timed out"]) {
+        "timeout"
+    } else if has(&["通信", "connect"]) {
+        "network"
+    } else if has(&["上限"]) {
+        "budget"
+    } else if has(&["JSON", "json", "読めない"]) {
+        "bad_answer"
+    } else if has(&["鍵", "KEY", "key"]) {
+        "not_configured"
+    } else {
+        "other"
+    }
+}
+
+/// ジャーニー診断の求人票案の仕上げの送り先 (下書きと同じ。未設定なら MiniMax)。
+fn journey_finish_minimax() -> Option<super::auto::MiniMax> {
+    journey_drafter().ok().flatten()
+}
+
+/// 応募者ジャーニー診断で使う MiniMax のモデル (`JOURNEY_MODEL`、既定 MiniMax-M4)。
+fn journey_minimax_model() -> String {
+    std::env::var("JOURNEY_MODEL")
+        .ok()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| "MiniMax-M4".to_string())
+}
+
+/// ジャーニー診断の 1 つの要求で AI を呼べる回数と時間 (12-23 レビュー指摘 8)。
+/// 求人票案の最も多い流れ (下書き 1・直し 2・点検 2・点検の直し 2・仕上げ・レビュー基準の確認と、
+/// それぞれの書き直し・混雑のやり直し) が収まる大きさにしている。
+const JOURNEY_MAX_CALLS: usize = 40;
+const JOURNEY_MAX_TIME: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+
+async fn with_journey_budget(
+    label: &'static str,
+    inner: impl std::future::Future<Output = Json<Value>>,
+) -> Json<Value> {
+    let budget = Arc::new(super::auto::CallBudget::new(
+        JOURNEY_MAX_CALLS,
+        JOURNEY_MAX_TIME,
+    ));
+    let Json(mut out) = super::auto::CALL_BUDGET.scope(budget.clone(), inner).await;
+    let used = budget.used();
+    tracing::info!(target: "jobgen_journey", handler = label, ai_calls = used, "journey request finished");
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("ai_calls_used".into(), json!(used));
+        obj.insert("ai_calls_limit".into(), json!(JOURNEY_MAX_CALLS));
+    }
+    Json(out)
+}
+
+/// 検査の指摘を直す依頼の見出し (`journey::build_*_repair_prompt` が付ける)。
+const QUALITY_REPAIR_MARK: &str = "# 前回出力の品質ゲート不合格";
+
+/// MiniMax が混ぜやすいもの (12-17 手元の試しで検査に止められた注記・中国語の語) を先に断る。
+const JOURNEY_MINIMAX_RULES: &str = "\n\n# 書き方の決まり\n\
+- 日本語だけで書く。中国語・英語の語を混ぜない (例: 「本次」「承担」は使わない)。\n\
+- 根拠の番号 (J1・C3・K1 など) は evidence_refs などの根拠の欄にだけ入れる。文章の中に「（J1で確認）」「顧客求人で確認」のような注記を書かない。\n\
+- 顧客の求人の条件を書くときは、顧客の求人に書かれた言葉をそのまま使う。\n\
+- 段階ごとの evidence_refs は、その段階で離れる理由の根拠。対策が一般的な採用施策でも空にしない。";
+
 /// 戦略工程の LLM 呼び出し。**キーが欠けていたら 1 回だけやり直す。**
 ///
 /// # なぜやり直すのか
@@ -411,9 +1221,20 @@ pub(crate) async fn jobgen_llm(
     schema: &Value,
     temperature: f64,
 ) -> anyhow::Result<Value> {
+    jobgen_llm_with_model(prompt, schema, temperature, &gemini_model()).await
+}
+
+/// `jobgen_llm` のモデルを指定できる版 (ジャーニーの確認で、混雑のとき別のモデルに切り替える)。
+async fn jobgen_llm_with_model(
+    prompt: &str,
+    schema: &Value,
+    temperature: f64,
+    model: &str,
+) -> anyhow::Result<Value> {
+    super::auto::take_call_budget().map_err(|e| anyhow::anyhow!(e))?;
     let key = gemini_api_key();
     anyhow::ensure!(!key.is_empty(), "GEMINI_API_KEY が未設定です");
-    let model = gemini_model();
+    let model = model.to_string();
 
     let first = gemini::generate_json(prompt, Some(schema), &key, &model, temperature).await?;
     let missing = missing_required_keys(schema, &first);
@@ -892,11 +1713,65 @@ async fn jobgen_journey_diagnose_legacy(
     }))
 }
 
+/// 貼られた競合求人の本文を素の文章にする。HTML らしければ本文だけを取り出し、
+/// 取り出せなければ貼られたままを使う (止めずに続ける)。
+async fn competitor_text_plain(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !(trimmed.contains("</") || trimmed.to_ascii_lowercase().contains("<html")) {
+        return trimmed.to_string();
+    }
+    match inputs::normalize(
+        inputs::InputKind::Html,
+        Some(truncate_text(trimmed, 2 * 1024 * 1024)),
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(jobs) if !jobs.is_empty() => jobs
+            .iter()
+            .map(|job| job.source_text.trim().to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => trimmed.to_string(),
+    }
+}
+
+/// 画面に出す K 番号の一覧 (本文の全文は返さず、先頭だけ)。
+fn competitor_text_overview(items: &[Value]) -> Value {
+    Value::Array(
+        items
+            .iter()
+            .map(|item| {
+                let content = item.get("content").and_then(Value::as_str).unwrap_or("");
+                json!({
+                    "source_ref":item.get("source_ref").cloned().unwrap_or(Value::Null),
+                    "chars":item.get("chars").cloned().unwrap_or(Value::Null),
+                    "csv_ref":item.get("csv_ref").cloned().unwrap_or(Value::Null),
+                    "head":content.chars().take(80).collect::<String>()
+                })
+            })
+            .collect(),
+    )
+}
+
 /// `POST /api/jobgen/journey-diagnose` — 品質優先モードの準備工程。
 ///
 /// 引用照合済みの求人事実、比較可能な競合母集団、口コミ原文を確定してから、
 /// 6ペルソナと検索仮説を作る。品質基準を満たすまで後工程用の case_id は発行しない。
+/// 1 回の作成で AI を呼べる回数と時間に上限を置き、使った回数を応答とログに残す (12-23 レビュー指摘 8)。
 pub async fn jobgen_journey_diagnose(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    with_journey_budget(
+        "jobgen_journey_diagnose",
+        jobgen_journey_diagnose_inner(State(state), Json(body)),
+    )
+    .await
+}
+
+async fn jobgen_journey_diagnose_inner(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
@@ -1013,6 +1888,21 @@ pub async fn jobgen_journey_diagnose(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    // 競合求人の本文 (任意、2026-12-17)。HTML は本文だけにしてから K 番号にする。
+    let mut competitor_text_inputs = Vec::new();
+    for raw in body
+        .get("competitor_texts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(Value::as_str)
+        .take(journey::COMPETITOR_TEXT_ITEMS_LIMIT * 2)
+    {
+        competitor_text_inputs.push(competitor_text_plain(raw).await);
+    }
+    let (mut competitor_texts, competitor_texts_warnings) =
+        journey::build_competitor_text_evidence(&competitor_text_inputs);
 
     let competitor_source_summary = match journey::summarize_competitor_csv(
         &competitor_bytes,
@@ -1048,7 +1938,7 @@ pub async fn jobgen_journey_diagnose(
 
     // 1回目: 顧客求人の8項目を抽出し、コードで引用の実在を照合する。
     let fact_prompt = fact_extract::build_extract_prompt(&normalized.source_text);
-    let fact_raw = match jobgen_llm(&fact_prompt, &fact_extract::response_schema(), 0.0).await {
+    let fact_raw = match journey_llm(&fact_prompt, &fact_extract::response_schema(), 0.0).await {
         Ok(value) => value,
         Err(error) => {
             return Json(json!({
@@ -1064,7 +1954,7 @@ pub async fn jobgen_journey_diagnose(
     // P0-3 (2026-08-07): 元求人の内部矛盾を引用ペア付きで検出する。
     // 実例: 正社員表記と1年契約社員スタートの併記、賞与3回実績と2回+決算の食い違い。
     // 検出失敗 (LLMエラー) でも診断は止めない (矛盾ゼロ扱いにはせず notes で明示)。
-    let (fact_conflicts, conflict_check_failed) = match jobgen_llm(
+    let (fact_conflicts, conflict_check_failed) = match journey_llm(
         &fact_extract::build_conflict_prompt(&normalized.source_text),
         &fact_extract::conflict_schema(),
         0.0,
@@ -1076,14 +1966,14 @@ pub async fn jobgen_journey_diagnose(
             false,
         ),
         Err(error) => {
-            tracing::warn!(target: "jobgen_journey", %error, "conflict check failed");
+            tracing::warn!(target: "jobgen_journey", error_kind = ai_error_kind(&error.to_string()), "conflict check failed");
             (Vec::new(), true)
         }
     };
     // 2回目: 比較母集団を選ぶための職種・地域プロフィールだけを抽出する。
     let profile_prompt = journey::build_case_profile_prompt(&normalized.source_text, &facts_value);
     let mut case_profile =
-        match jobgen_llm(&profile_prompt, &journey::case_profile_schema(), 0.0).await {
+        match journey_llm(&profile_prompt, &journey::case_profile_schema(), 0.0).await {
             Ok(value) => value,
             Err(error) => {
                 return Json(json!({
@@ -1158,6 +2048,9 @@ pub async fn jobgen_journey_diagnose(
     // (比較不能CSVは候補が空。根拠なし・照合不能の手貼りは警告して除外)。
     let (popular_jobs, popular_warnings) =
         journey::build_popular_job_evidence(&popular_raw, &competitor);
+    // 競合CSVに本文の列があれば、比べる範囲の求人の本文で K 番号の残りの枠を埋める。
+    let competitor_text_source_note =
+        journey::append_csv_competitor_texts(&mut competitor_texts, &competitor_bytes, &competitor);
 
     let client_salary =
         journey::client_salary_position(&salary_text, &employment_type, &competitor);
@@ -1181,6 +2074,12 @@ pub async fn jobgen_journey_diagnose(
         &competitor,
         &reviews,
         &popular_jobs,
+    );
+    allowed_evidence_refs.extend(
+        competitor_texts
+            .iter()
+            .filter_map(|item| item.get("source_ref").and_then(Value::as_str))
+            .map(str::to_string),
     );
     if client_salary.is_some() {
         allowed_evidence_refs.insert("給与比較".to_string());
@@ -1206,18 +2105,19 @@ pub async fn jobgen_journey_diagnose(
         &employer_note,
         &popular_jobs,
         &allowed_evidence_refs,
-    );
+    ) + &journey::competitor_text_prompt_block(&competitor_texts);
     let prepare_schema = journey::prepare_schema_with_evidence_refs(&allowed_evidence_refs);
     let mut llm_calls = 3;
-    let mut result = match jobgen_llm(&prepare_prompt, &prepare_schema, 0.25).await {
-        Ok(value) => value,
-        Err(error) => {
-            return Json(json!({
-                "status":"error",
-                "message":format!("ペルソナと検索仮説の生成に失敗しました: {error}")
-            }))
-        }
-    };
+    let mut result =
+        match journey_prepare_llm(&prepare_prompt, &prepare_schema, 0.25, None, &[], 0).await {
+            Ok(value) => value,
+            Err(error) => {
+                return Json(json!({
+                    "status":"error",
+                    "message":format!("ペルソナと検索仮説の生成に失敗しました: {error}")
+                }))
+            }
+        };
     journey::normalize_evidence_aliases(&mut result);
     set_case_profile(&mut result, &case_profile);
     let mut quality_issues =
@@ -1226,17 +2126,24 @@ pub async fn jobgen_journey_diagnose(
         tracing::warn!(
             target: "jobgen_journey",
             attempt = 0,
-            issues = ?quality_issues,
+            issues = quality_issues.len(),
             "prepare quality gate requested repair"
         );
     }
-    for _ in 0..2 {
+    for round in 0..2 {
         if quality_issues.is_empty() {
             break;
         }
-        let repair_prompt =
-            journey::build_prepare_repair_prompt(&prepare_prompt, &result, &quality_issues);
-        result = match jobgen_llm(&repair_prompt, &prepare_schema, 0.1).await {
+        result = match journey_prepare_llm(
+            &prepare_prompt,
+            &prepare_schema,
+            0.1,
+            Some(&result),
+            &quality_issues,
+            round,
+        )
+        .await
+        {
             Ok(value) => value,
             Err(error) => {
                 quality_issues.push(format!("自動補修APIに失敗しました: {error}"));
@@ -1251,7 +2158,7 @@ pub async fn jobgen_journey_diagnose(
         if !quality_issues.is_empty() {
             tracing::warn!(
                 target: "jobgen_journey",
-                issues = ?quality_issues,
+                issues = quality_issues.len(),
                 "prepare quality gate still failing after repair"
             );
         }
@@ -1275,6 +2182,9 @@ pub async fn jobgen_journey_diagnose(
             "conflict_check_failed":conflict_check_failed,
             "popular_job_evidence":popular_jobs,
             "popular_jobs_warnings":popular_warnings,
+            "competitor_text_evidence":competitor_text_overview(&competitor_texts),
+            "competitor_texts_warnings":competitor_texts_warnings,
+            "competitor_text_source_note":competitor_text_source_note,
             "client_salary_position":client_salary,
             "salary_breakdown":salary_breakdown_value,
             "fact_ledger":fact_ledger.clone(),
@@ -1300,6 +2210,7 @@ pub async fn jobgen_journey_diagnose(
                 competitor: competitor.clone(),
                 reviews: reviews.clone(),
                 popular_jobs: popular_jobs.clone(),
+                competitor_texts: competitor_texts.clone(),
                 fact_conflicts: fact_conflicts.clone(),
                 client_salary_position: serde_json::to_value(&client_salary).unwrap_or(Value::Null),
                 client_job_source: truncate_text(&normalized.source_text, 8_000),
@@ -1310,6 +2221,7 @@ pub async fn jobgen_journey_diagnose(
                 cohort_value: serde_json::to_value(&cohort).unwrap_or(Value::Null),
                 note_drafts: Vec::new(),
                 posting_drafts: Vec::new(),
+                posting_pending: false,
                 verified_holidays: verified_fact_value(&facts, "holidays"),
                 verified_required_qualifications: verified_fact_value(
                     &facts,
@@ -1331,8 +2243,10 @@ pub async fn jobgen_journey_diagnose(
 
     // ready 以外 (limited=小標本 / blocked=縮退続行)・口コミCSVや人気求人の入力が
     // 使えなかった場合はコンサル確認を促す
-    let review_required =
-        cohort.status != "ready" || review_csv_warning.is_some() || !popular_warnings.is_empty();
+    let review_required = cohort.status != "ready"
+        || review_csv_warning.is_some()
+        || !popular_warnings.is_empty()
+        || !competitor_texts_warnings.is_empty();
     Json(json!({
         "status":"ok",
         "phase":"prepared",
@@ -1352,6 +2266,9 @@ pub async fn jobgen_journey_diagnose(
         "conflict_check_failed":conflict_check_failed,
         "popular_job_evidence":popular_jobs,
         "popular_jobs_warnings":popular_warnings,
+        "competitor_text_evidence":competitor_text_overview(&competitor_texts),
+        "competitor_texts_warnings":competitor_texts_warnings,
+            "competitor_text_source_note":competitor_text_source_note,
         "client_salary_position":client_salary,
         "salary_breakdown":salary_breakdown_value,
         "fact_ledger":fact_ledger,
@@ -1781,7 +2698,16 @@ pub async fn jobgen_journey_keywords(Json(body): Json<Value>) -> Json<Value> {
 }
 
 /// `POST /api/jobgen/journey-persona-detail` — 検索実測値を反映して1ペルソナを診断。
+/// 1 回の作成で AI を呼べる回数と時間に上限を置き、使った回数を応答とログに残す (12-23 レビュー指摘 8)。
 pub async fn jobgen_journey_persona_detail(Json(body): Json<Value>) -> Json<Value> {
+    with_journey_budget(
+        "jobgen_journey_persona_detail",
+        jobgen_journey_persona_detail_inner(Json(body)),
+    )
+    .await
+}
+
+async fn jobgen_journey_persona_detail_inner(Json(body): Json<Value>) -> Json<Value> {
     let case_id = body_str(&body, "case_id");
     let persona_id = body_str(&body, "persona_id");
     if case_id.is_empty() || persona_id.is_empty() {
@@ -1850,20 +2776,22 @@ pub async fn jobgen_journey_persona_detail(Json(body): Json<Value>) -> Json<Valu
         &prepared.popular_jobs,
         &popular_analysis,
         &prepared.allowed_evidence_refs,
-    );
+    ) + &journey::competitor_text_prompt_block(&prepared.competitor_texts);
     let detail_schema =
         journey::persona_detail_schema_with_evidence_refs(&prepared.allowed_evidence_refs);
     let mut llm_calls = 1;
-    let mut result = match jobgen_llm(&base_prompt, &detail_schema, 0.25).await {
-        Ok(value) => value,
-        Err(error) => {
-            return Json(json!({
-                "status":"error",
-                "message":format!("8段階ジャーニーの生成に失敗しました: {error}")
-            }))
-        }
-    };
+    let mut result =
+        match journey_detail_llm(&base_prompt, &detail_schema, 0.25, None, &[], 0).await {
+            Ok(value) => value,
+            Err(error) => {
+                return Json(json!({
+                    "status":"error",
+                    "message":format!("8段階ジャーニーの生成に失敗しました: {error}")
+                }))
+            }
+        };
     journey::normalize_evidence_aliases(&mut result);
+    journey::clear_general_action_refs(&mut result);
     let mut quality_issues = journey::validate_persona_detail(
         &result,
         &persona,
@@ -1874,17 +2802,24 @@ pub async fn jobgen_journey_persona_detail(Json(body): Json<Value>) -> Json<Valu
         tracing::warn!(
             target: "jobgen_journey",
             persona_id = %persona_id,
-            issues = ?quality_issues,
+            issues = quality_issues.len(),
             "persona detail quality gate requested repair"
         );
     }
-    for _ in 0..2 {
+    for round in 0..2 {
         if quality_issues.is_empty() {
             break;
         }
-        let repair_prompt =
-            journey::build_detail_repair_prompt(&base_prompt, &result, &quality_issues);
-        result = match jobgen_llm(&repair_prompt, &detail_schema, 0.1).await {
+        result = match journey_detail_llm(
+            &base_prompt,
+            &detail_schema,
+            0.1,
+            Some(&result),
+            &quality_issues,
+            round,
+        )
+        .await
+        {
             Ok(value) => value,
             Err(error) => {
                 quality_issues.push(format!("自動補修APIに失敗しました: {error}"));
@@ -1893,6 +2828,7 @@ pub async fn jobgen_journey_persona_detail(Json(body): Json<Value>) -> Json<Valu
         };
         llm_calls += 1;
         journey::normalize_evidence_aliases(&mut result);
+        journey::clear_general_action_refs(&mut result);
         quality_issues = journey::validate_persona_detail(
             &result,
             &persona,
@@ -1903,7 +2839,7 @@ pub async fn jobgen_journey_persona_detail(Json(body): Json<Value>) -> Json<Valu
             tracing::warn!(
                 target: "jobgen_journey",
                 persona_id = %persona_id,
-                issues = ?quality_issues,
+                issues = quality_issues.len(),
                 "persona detail quality gate still failing after repair"
             );
         }
@@ -1941,7 +2877,16 @@ pub async fn jobgen_journey_persona_detail(Json(body): Json<Value>) -> Json<Valu
 /// `POST /api/jobgen/journey-note-draft` — ペルソナの離脱要因に応えるnote記事案を作る。
 /// 8段階診断 (persona-detail) 完了後のみ。外部公開素材のため、本文の数値は確認済み
 /// ソースとの機械照合ゲートを通す。
+/// 1 回の作成で AI を呼べる回数と時間に上限を置き、使った回数を応答とログに残す (12-23 レビュー指摘 8)。
 pub async fn jobgen_journey_note_draft(Json(body): Json<Value>) -> Json<Value> {
+    with_journey_budget(
+        "jobgen_journey_note_draft",
+        jobgen_journey_note_draft_inner(Json(body)),
+    )
+    .await
+}
+
+async fn jobgen_journey_note_draft_inner(Json(body): Json<Value>) -> Json<Value> {
     let case_id = body_str(&body, "case_id");
     // P1-5 (2026-08-08): 記事の単位はペルソナでなく「論点」。topic + persona_ids を受ける。
     // 旧形式 persona_id 単独も後方互換で受ける (topicなし=先頭候補の論点)。
@@ -2120,7 +3065,7 @@ pub async fn jobgen_journey_note_draft(Json(body): Json<Value>) -> Json<Value> {
     );
     let verified_source = verified_source;
     let mut llm_calls = 1;
-    let mut result = match jobgen_llm(&base_prompt, &schema, 0.3).await {
+    let mut result = match journey_llm(&base_prompt, &schema, 0.3).await {
         Ok(value) => value,
         Err(error) => {
             return Json(json!({
@@ -2162,13 +3107,13 @@ pub async fn jobgen_journey_note_draft(Json(body): Json<Value>) -> Json<Value> {
         }
         tracing::warn!(
             target: "jobgen_journey",
-            topic = %topic,
-            issues = ?quality_issues,
+            topic_chars = topic.chars().count(),
+            issues = quality_issues.len(),
             "note draft quality gate requested repair"
         );
         let repair_prompt =
             journey::build_detail_repair_prompt(&base_prompt, &result, &quality_issues);
-        result = match jobgen_llm(&repair_prompt, &schema, 0.1).await {
+        result = match journey_llm(&repair_prompt, &schema, 0.1).await {
             Ok(value) => value,
             Err(error) => {
                 quality_issues.push(format!("自動補修APIに失敗しました: {error}"));
@@ -2267,6 +3212,7 @@ pub async fn jobgen_journey_customer_report(Json(body): Json<Value>) -> Json<Val
         persona_details: &prepared.persona_details,
         note_drafts: &prepared.note_drafts,
         posting_drafts: &prepared.posting_drafts,
+        posting_pending: prepared.posting_pending && prepared.posting_drafts.is_empty(),
     };
     let html = crate::job_gen::customer_report::render_customer_report(&input);
     Json(json!({
@@ -2277,7 +3223,16 @@ pub async fn jobgen_journey_customer_report(Json(body): Json<Value>) -> Json<Val
     }))
 }
 
+/// 1 回の作成で AI を呼べる回数と時間に上限を置き、使った回数を応答とログに残す (12-23 レビュー指摘 8)。
 pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value> {
+    with_journey_budget(
+        "jobgen_journey_posting_draft",
+        jobgen_journey_posting_draft_inner(Json(body)),
+    )
+    .await
+}
+
+async fn jobgen_journey_posting_draft_inner(Json(body): Json<Value>) -> Json<Value> {
     let case_id = body_str(&body, "case_id");
     let requested_ids: Vec<String> = body
         .get("persona_ids")
@@ -2381,6 +3336,19 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
         .filter(|bundle| !bundle.sections.is_empty())
         .map(|bundle| knowledge::bundle_to_text(&bundle))
         .unwrap_or_default();
+    // レビュー基準 (12-22) の必須記載事項: 元の求人から決まった形で抜き出す (変えられない条件を LLM に作らせない)
+    let mut required_terms = posting_rules::extract_required_terms(&prepared.client_job_source);
+    posting_rules::fill_terms_from_facts(
+        &mut required_terms,
+        &[(
+            "required_qualifications",
+            prepared.verified_required_qualifications.as_str(),
+        )],
+    );
+    let work_address = required_terms
+        .iter()
+        .find(|t| t.label == "勤務地（住所）")
+        .and_then(|t| t.value.clone());
     let base_prompt = journey::build_posting_draft_prompt(
         &prepared.case_profile,
         &Value::Array(personas_with_details),
@@ -2393,7 +3361,9 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
         &popular_analysis,
         &prepared.keyword_suggestions,
         &prepared.allowed_evidence_refs,
-    );
+    ) + &journey::competitor_text_prompt_block(&prepared.competitor_texts)
+        + &posting_rules::required_terms_prompt_block(&required_terms)
+        + &posting_rules::strengths_prompt_block(&prepared.client_job_source);
     let schema = journey::posting_draft_schema_with_evidence_refs(
         &prepared.allowed_evidence_refs,
         &requested_ids,
@@ -2414,7 +3384,7 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
             .to_string(),
     );
     let mut llm_calls = 1;
-    let mut result = match jobgen_llm(&base_prompt, &schema, 0.3).await {
+    let mut result = match journey_llm(&base_prompt, &schema, 0.3).await {
         Ok(value) => value,
         Err(error) => {
             return Json(json!({
@@ -2424,6 +3394,7 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
         }
     };
     journey::normalize_evidence_aliases(&mut result);
+    journey::ensure_interview_placeholder(&mut result);
     let conflict_texts = journey::conflict_unconfirmed_texts(&prepared.fact_conflicts);
     // P0-2: ペルソナ希望条件のうち顧客求人から照合できないものをsoft項目として渡す
     let unconfirmed_persona_texts =
@@ -2432,6 +3403,15 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
     let material_facts = build_material_facts(&prepared);
     let company_terms =
         journey::company_name_terms(&value_text(&prepared.case_profile, "company_name"));
+    // 使ってはいけない文言 (社内の NG ワード表。性別・年齢・居住地・心身など法令に関わるもの) を
+    // 求人票案の検査に入れる (12-22)。読めなければ検査を止めずに警告だけ出す。
+    let ng_rules = match load_ng_rules() {
+        Ok(rules) => Some(rules),
+        Err(error) => {
+            tracing::warn!(target: "jobgen_journey", %error, "NG word rules unavailable");
+            None
+        }
+    };
     let validate_with_coverage = |value: &Value| -> Vec<String> {
         let mut issues = journey::validate_posting_draft(
             value,
@@ -2450,8 +3430,120 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
             &company_terms,
             &posting_full_text(value),
         ));
+        let full_text = posting_full_text(value);
+        issues.extend(posting_rules::headline_issues(
+            value.get("headline").and_then(Value::as_str).unwrap_or(""),
+        ));
+        issues.extend(posting_rules::banned_expression_issues(&full_text));
+        issues.extend(posting_rules::writer_note_issues(&full_text));
+        // 12-23 審査の 4 点のうち、費用負担の言い切り・同じ説明の繰り返し・キャッチの重なり
+        let interview_items: Vec<String> = value
+            .get("interview_items")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        issues.extend(posting_rules::unsupported_cost_claim_issues(
+            &full_text,
+            &prepared.client_job_source,
+            &interview_items,
+        ));
+        let mut body_text = value
+            .get("job_description_markdown")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        for section in value
+            .get("sections")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            body_text.push('\n');
+            body_text.push_str(
+                section
+                    .get("body_markdown")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
+        }
+        issues.extend(posting_rules::repeated_content_issues(&body_text));
+        issues.extend(posting_rules::delegation_issues(&full_text));
+        let headings: Vec<String> = value
+            .get("sections")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|s| s.get("heading").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        issues.extend(posting_rules::empty_heading_issues(&headings));
+        issues.extend(posting_rules::overtime_pay_issues(
+            &full_text,
+            &required_terms,
+        ));
+        let job_description = value
+            .get("job_description_markdown")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let section_bodies: Vec<String> = value
+            .get("sections")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|s| s.get("body_markdown").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        issues.extend(posting_rules::duplicated_detail_issues(
+            job_description,
+            &section_bodies,
+        ));
+        let catches: Vec<String> = value
+            .get("catch_copy_options")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|c| c.get("text").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        issues.extend(posting_rules::catch_overlap_issues(&catches));
+        issues.extend(posting_rules::catch_condition_list_issues(&catches));
+        issues.extend(posting_rules::catch_salary_issues(
+            &catches,
+            &prepared.client_job_source,
+        ));
+        issues.extend(posting_rules::location_issues(
+            &full_text,
+            work_address.as_deref(),
+        ));
+        // 年齢の数字は本文に書かない (12-23 再レビュー 1-4。人が確かめてから載せる)
+        issues.extend(posting_rules::age_in_public_text_issues(&full_text));
+        issues.extend(posting_rules::workplace_scope_issues(
+            &full_text,
+            &required_terms,
+        ));
+        if let Some(rules) = &ng_rules {
+            let text = posting_full_text(value);
+            for v in rules.detect(&text) {
+                issues.push(format!(
+                    "求人票に使ってはいけない文言「{}」（{}）があります。言い換えるか削除してください。",
+                    v.matched, v.reason
+                ));
+            }
+        }
         issues
     };
+    posting_rules::tidy_headline(&mut result);
     let mut quality_issues = validate_with_coverage(&result);
     for _ in 0..2 {
         if quality_issues.is_empty() {
@@ -2459,12 +3551,12 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
         }
         tracing::warn!(
             target: "jobgen_journey",
-            issues = ?quality_issues,
+            issues = quality_issues.len(),
             "posting draft quality gate requested repair"
         );
         let repair_prompt =
             journey::build_detail_repair_prompt(&base_prompt, &result, &quality_issues);
-        result = match jobgen_llm(&repair_prompt, &schema, 0.1).await {
+        let mut repaired = match journey_llm(&repair_prompt, &schema, 0.1).await {
             Ok(value) => value,
             Err(error) => {
                 quality_issues.push(format!("自動補修APIに失敗しました: {error}"));
@@ -2472,8 +3564,45 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
             }
         };
         llm_calls += 1;
-        journey::normalize_evidence_aliases(&mut result);
-        quality_issues = validate_with_coverage(&result);
+        journey::normalize_evidence_aliases(&mut repaired);
+        journey::ensure_interview_placeholder(&mut repaired);
+        posting_rules::tidy_headline(&mut repaired);
+        let repaired_issues = validate_with_coverage(&repaired);
+        // 直した結果が元より悪ければ (指摘が増えた)、直す前の案を残す (12-22)。
+        if repaired_issues.len() <= quality_issues.len() {
+            result = repaired;
+            quality_issues = repaired_issues;
+        } else {
+            tracing::warn!(target: "jobgen_journey", before = quality_issues.len(), after = repaired_issues.len(), "repair made posting worse; kept previous draft");
+        }
+    }
+    // 書き直しても残った指摘のうち、文が特定できるもの (「該当の文」・作成者向けの言葉) は、その文を
+    // 本文から外して取材で確認することへ回し、検査し直して通れば続ける (12-23 再レビュー: 止めた文は確認の欄へ)。
+    if !quality_issues.is_empty() {
+        let sentences = gate_flagged_sentences(&result, &quality_issues);
+        let mut trimmed = result.clone();
+        if !sentences.is_empty()
+            && crate::job_gen::claim_audit::remove_flagged_sentences(&mut trimmed, &sentences)
+            && validate_with_coverage(&trimmed).is_empty()
+        {
+            if let Some(obj) = trimmed.as_object_mut() {
+                let removed = obj.entry("removed_claims").or_insert_with(|| json!([]));
+                if let Some(list) = removed.as_array_mut() {
+                    list.extend(sentences.iter().map(|t| Value::String(t.clone())));
+                }
+                let items = obj.entry("interview_items").or_insert_with(|| json!([]));
+                if let Some(list) = items.as_array_mut() {
+                    for text in &sentences {
+                        list.push(Value::String(format!(
+                            "検査で止めたため本文から外した文: 「{text}」。載せるなら言い方を直し、顧客に確かめてください。"
+                        )));
+                    }
+                }
+            }
+            tracing::warn!(target: "jobgen_journey", removed = sentences.len(), "posting gate: 直せなかった文を本文から外し、取材で確認することに回した");
+            result = trimmed;
+            quality_issues.clear();
+        }
     }
     if !quality_issues.is_empty() {
         return Json(json!({
@@ -2485,35 +3614,12 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
             "llm_calls":llm_calls
         }));
     }
-    // P0-2 LLM層: Claim監査 (出典なし主張の検出と1回補修)
-    let mut llm_calls_i64 = llm_calls as i64;
-    let (claim_issues, audit_skipped) = run_claim_audit_and_repair(
-        "求人票案",
-        &base_prompt,
-        &schema,
-        &mut result,
-        &mut llm_calls_i64,
-        &verified_source,
-        posting_draft_audit_text,
-        |value| validate_with_coverage(value),
-    )
-    .await;
-    let llm_calls = llm_calls_i64;
-    if !claim_issues.is_empty() {
-        return Json(json!({
-            "status":"ok",
-            "phase":"quality_blocked",
-            "quality_gate":{"passed":false,"issues":claim_issues},
-            "result":result,
-            "review_required":true,
-            "llm_calls":llm_calls
-        }));
-    }
     // 仕上げの一連 (12-17: 自動作成と同じ。検査→再レビューと直し→Gemini の仕上げ)。
+    // 主張の点検より前に行う (12-23 レビュー指摘 4: 点検の後に本文を書き換えると、書き換えた文が点検されない)。
     // この案はすでにペルソナごとの対策で書かれているので、ペルソナ向けの書き直しはしない。
     // 仕上げた結果が品質の関門を通らなければ、仕上げる前の案に戻す。
     let mut finish_info = Value::Null;
-    if let (Some(mm), Ok(ng)) = (crate::job_gen::finish::minimax(), load_ng_rules()) {
+    if let (Some(mm), Ok(ng)) = (journey_finish_minimax(), load_ng_rules()) {
         let mut fields = vec![
             ("/headline".to_string(), "見出し".to_string(), None, false),
             (
@@ -2566,11 +3672,152 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
             finish_info["reverted"] = json!(true);
         }
     }
-    // A7: 顧客提示用レポートの材料としてゲート通過済みドラフトをケースに保存する
+    // P0-2 LLM層: Claim監査 (出典なし主張の検出と1回補修)
+    let mut llm_calls_i64 = llm_calls as i64;
+    let (claim_issues, audit_skipped) = run_claim_audit_and_repair(
+        "求人票案",
+        &base_prompt,
+        &schema,
+        &mut result,
+        &mut llm_calls_i64,
+        &verified_source,
+        posting_draft_audit_text,
+        |value| validate_with_coverage(value),
+    )
+    .await;
+    let mut llm_calls = llm_calls_i64;
+    if !claim_issues.is_empty() {
+        return Json(json!({
+            "status":"ok",
+            "phase":"quality_blocked",
+            "quality_gate":{"passed":false,"issues":claim_issues},
+            "result":result,
+            "review_required":true,
+            "llm_calls":llm_calls
+        }));
+    }
+    // 元の求人に記載の無い必須事項は取材で確かめる項目へ (12-22)
+    // 本文に残った【取材で確認: …】は取材で確認すること (interview_items) に移す (12-23 審査)
+    posting_rules::move_placeholders_to_interview(&mut result);
+    posting_rules::add_missing_terms_to_interview(&mut result, &required_terms);
+    // 元の求人の強みで、本文にも募集要項にも出ていないものを作成者向けのメモに出す (12-23 審査 2 回目)
+    {
+        let mut shown = posting_full_text(&result);
+        for fact in &prepared.job_facts {
+            shown.push_str(&fact.to_string());
+        }
+        for term in &required_terms {
+            shown.push_str(term.value.as_deref().unwrap_or(""));
+        }
+        // 年齢の行は掲載前に確かめることに回しているので、強みとしては勧めない (12-23 再レビュー 1-4)
+        let unused: Vec<_> =
+            posting_rules::unused_source_strengths(&prepared.client_job_source, &shown)
+                .into_iter()
+                .filter(|s| !posting_rules::has_age_number(s))
+                .collect();
+        if !unused.is_empty() {
+            if let Some(list) = result
+                .as_object_mut()
+                .map(|o| o.entry("limitations").or_insert_with(|| json!([])))
+                .and_then(Value::as_array_mut)
+            {
+                list.push(Value::String(format!(
+                    "元の求人の強みで、本文にも募集要項にも出ていないもの: {}",
+                    unused.join(" ／ ")
+                )));
+            }
+        }
+    }
+    posting_rules::tidy_catch_copies(&mut result);
+    // 検査の後に本文を変えたので、検査し直す (12-23 レビュー指摘 4)。
+    let after_edit = validate_with_coverage(&result);
+    if !after_edit.is_empty() {
+        return Json(json!({
+            "status":"ok",
+            "phase":"quality_blocked",
+            "quality_gate":{"passed":false,"issues":after_edit},
+            "result":result,
+            "review_required":true,
+            "llm_calls":llm_calls
+        }));
+    }
+    // レビュー基準での確認 (12-22)。合否はユーザーが決めるので、指摘を並べるだけ。
+    let criteria_review = {
+        let mut text = format!(
+            "職種名 (headline): {}\n",
+            result.get("headline").and_then(Value::as_str).unwrap_or("")
+        );
+        text.push_str(&posting_full_text(&result));
+        llm_calls += 1;
+        match journey_review_llm(
+            &posting_rules::review_prompt(&text, &required_terms),
+            &posting_rules::review_schema(),
+        )
+        .await
+        {
+            Ok(value) => {
+                json!({"status":"ok","findings":value.get("findings").cloned().unwrap_or(json!([]))})
+            }
+            Err(error) => {
+                tracing::warn!(target: "jobgen_journey", error_kind = ai_error_kind(&error.to_string()), "criteria review failed");
+                json!({"status":"error","findings":[]})
+            }
+        }
+    };
+    // 年齢の行 (照合済みの事実) と、レビュー基準の確認で指摘された待遇・応募資格の行は、募集要項に
+    // 写さず掲載前に確かめることに回す (12-23 再レビュー 1-4)。
+    let mut withheld = posting_rules::withheld_fact_lines(&prepared.job_facts);
+    let quotes =
+        posting_rules::review_quotes(criteria_review.get("findings").unwrap_or(&Value::Null));
+    withheld.extend(posting_rules::withhold_reviewed_lines(
+        &mut required_terms,
+        &prepared.job_facts,
+        &quotes,
+    ));
+    let mut confirm_notices =
+        posting_rules::confirm_notices(&posting_full_text(&result), &required_terms);
+    // 入社時の勤務先が決まっていない求人は、顧客に決めてもらうまで止める (12-23 3 回目 5 章、暫定の決め)
+    let workplace_undecided =
+        posting_rules::workplace_undecided_phrase(&prepared.client_job_source);
+    if let Some(phrase) = &workplace_undecided {
+        confirm_notices.insert(0, posting_rules::workplace_decision_notice(phrase));
+    }
+    let mut withheld_lines: Vec<String> = Vec::new();
+    for (line, notice) in withheld {
+        if withheld_lines.contains(&line) {
+            continue;
+        }
+        // 応募資格・待遇の欄の知らせに同じ行が出ていれば、知らせは重ねない (行は募集要項から外す)
+        let bare = line.trim().trim_start_matches('・').to_string();
+        if !confirm_notices.iter().any(|n| n.contains(&bare)) {
+            confirm_notices.push(notice);
+        }
+        withheld_lines.push(line);
+    }
+    // 確かめる一覧 (12-23 4 回目): 元と一字一句同じでない事実の文を、元の求人の該当箇所と並べる。
+    // 元に手がかりが 1 つも無い事実の文は本文から外して取材へ。判断がそろうまでコピーの文は返さない。
+    let terms_json = posting_rules::required_terms_json(&required_terms);
+    let benefits_value = required_terms
+        .iter()
+        .find(|t| t.label == "待遇")
+        .and_then(|t| t.value.clone());
+    let (result, review_id, checks) = register_posting_review(
+        &case_id,
+        result,
+        &prepared.facts_value,
+        &terms_json,
+        benefits_value.as_deref(),
+        &withheld_lines,
+        &prepared.client_job_source,
+        workplace_undecided.as_deref(),
+    )
+    .await;
+    // A7: 顧客提示用レポートには、確かめる一覧の判断を当てた文だけを出す (12-23 6 回目)。
+    // ここでは「確認前の案がある」ことだけを残し、文はコピーの API で判断がそろったときに保存する。
     {
         let mut store = journey_case_store().lock().await;
         if let Some(case) = store.get_mut(&case_id) {
-            case.posting_drafts.push(result.clone());
+            case.posting_pending = true;
         }
     }
     Json(json!({
@@ -2579,9 +3826,125 @@ pub async fn jobgen_journey_posting_draft(Json(body): Json<Value>) -> Json<Value
         "quality_gate":{"passed":true,"issues":[]},
         "claim_audit_skipped":audit_skipped,
         "result":result,
-        "review_required":false,
+        "review_required":true,
+        "approval":"pending",
+        "required_terms":terms_json,
+        "review_id":review_id,
+        "check_items":checks.items_json(),
+        "criteria_review":criteria_review,
+        "confirm_notices":confirm_notices,
+        "withheld_lines":withheld_lines,
+        "workplace_decision_required":workplace_undecided,
         "llm_calls":llm_calls,
         "finish":finish_info
+    }))
+}
+
+/// 求人に載せる文を返す (12-23 4 回目)。確かめる一覧の判断 (元と合っている／外す／直す、他社名の確認、
+/// 入社時の勤務先) がすべてそろったときだけ、判断を当てた文を返す。そろっていなければ文を返さない。
+pub async fn jobgen_journey_posting_copy(Json(body): Json<Value>) -> Json<Value> {
+    let case_id = body_str(&body, "case_id");
+    let review_id = body_str(&body, "review_id");
+    let review = {
+        let mut store = posting_review_store().lock().await;
+        store.retain(|_, r| r.created_at.elapsed() < JOURNEY_CASE_TTL);
+        store
+            .get(&review_id)
+            .filter(|r| r.case_id == case_id)
+            .cloned()
+    };
+    let Some(review) = review else {
+        return Json(json!({
+            "status":"error",
+            "message":"この求人票案の確認の記録が見つかりません (有効期限が切れた可能性があります)。求人票案を作り直してください。"
+        }));
+    };
+    let decisions = check_list::parse_decisions(body.get("decisions").unwrap_or(&Value::Null));
+    match check_list::build_copy_text(
+        &review.result,
+        &review.facts,
+        &review.terms,
+        &review.withheld_lines,
+        &review.items,
+        &decisions,
+    ) {
+        Ok(out) => {
+            // 判断を当てた結果だけを、顧客向けレポートの材料にする (同じ案は置き換える)
+            let mut store = journey_case_store().lock().await;
+            if let Some(case) = store.get_mut(&case_id) {
+                let mut confirmed = out.result.clone();
+                if let Some(obj) = confirmed.as_object_mut() {
+                    obj.insert("_review_id".into(), Value::String(review_id.clone()));
+                }
+                case.posting_drafts.retain(|d| {
+                    d.get("_review_id").and_then(Value::as_str) != Some(review_id.as_str())
+                });
+                case.posting_drafts.insert(0, confirmed);
+            }
+            Json(json!({"status":"ok","text":out.text,"result":out.result}))
+        }
+        Err(missing) => Json(json!({
+            "status":"error",
+            "message":format!(
+                "確かめる一覧のうち {} 件の判断がまだです。すべて確かめるまで、求人に載せる文は出せません。",
+                missing.len()
+            ),
+            "missing":missing
+        })),
+    }
+}
+
+/// 画面テスト用 (debug ビルドで `JOBGEN_E2E_FIXTURE=1` のときだけ動く。本番の release ビルドでは常に断る)。
+/// AI が作る求人票案の代わりに、決まった応答 (body の `result`) から確かめる一覧を作って保存し、
+/// `/api/jobgen/journey-posting-draft` と同じ形で返す。コピーの API は本物を通す。
+pub async fn jobgen_journey_posting_e2e_fixture(Json(body): Json<Value>) -> Json<Value> {
+    if !cfg!(debug_assertions) || std::env::var("JOBGEN_E2E_FIXTURE").as_deref() != Ok("1") {
+        return Json(json!({"status":"error","message":"使えません"}));
+    }
+    let case_id = body_str(&body, "case_id");
+    let source = body_str(&body, "source");
+    let terms = body.get("required_terms").cloned().unwrap_or(json!([]));
+    let benefits = terms
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|t| t.get("label").and_then(Value::as_str) == Some("待遇"))
+        .and_then(|t| t.get("value").and_then(Value::as_str))
+        .map(str::to_string);
+    let withheld: Vec<String> = body
+        .get("withheld_lines")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    let workplace = posting_rules::workplace_undecided_phrase(&source);
+    let (result, review_id, checks) = register_posting_review(
+        &case_id,
+        body.get("result").cloned().unwrap_or(Value::Null),
+        body.get("facts").unwrap_or(&Value::Null),
+        &terms,
+        benefits.as_deref(),
+        &withheld,
+        &source,
+        workplace.as_deref(),
+    )
+    .await;
+    Json(json!({
+        "status":"ok",
+        "phase":"complete",
+        "quality_gate":{"passed":true,"issues":[]},
+        "claim_audit_skipped":false,
+        "result":result,
+        "review_required":true,
+        "approval":"pending",
+        "required_terms":terms,
+        "review_id":review_id,
+        "check_items":checks.items_json(),
+        "criteria_review":{"status":"ok","findings":[]},
+        "confirm_notices":[],
+        "withheld_lines":withheld,
+        "workplace_decision_required":workplace,
     }))
 }
 
@@ -2649,6 +4012,93 @@ fn posting_full_text(result: &Value) -> String {
 /// P0-2 LLM層 (2026-08-08): 生成物のClaim監査。構造ゲート通過後に主張単位の出典を検査し、
 /// 出典なし主張があれば1回だけ自動補修する。監査自体の失敗は生成を止めない (audit_skippedで明示)。
 #[allow(clippy::too_many_arguments)]
+/// 出典の無い主張を含む文を本文から外し、取材で確認することに回す。外した後の案が構造の検査を
+/// 通ったときだけ `result` を置き換えて true を返す。
+/// 検査の指摘から、外せる文を取り出す。「該当の文:「…」」の文と、作成者向けの言葉
+/// (「作成者向けの説明「…」」) を含む本文の文。どちらも本文に字句どおりある文だけ。
+fn gate_flagged_sentences(result: &Value, issues: &[String]) -> Vec<String> {
+    let full = posting_full_text(result);
+    let mut out: Vec<String> = Vec::new();
+    let quoted = regex::Regex::new(r"該当の文:「([^」]{2,300})」").expect("正規表現");
+    let writer = regex::Regex::new(r"作成者向けの説明「([^」]{2,40})」").expect("正規表現");
+    for issue in issues {
+        for cap in quoted.captures_iter(issue) {
+            let text = cap[1].trim().to_string();
+            if full.contains(text.trim_end_matches(['。', '！', '？'])) && !out.contains(&text) {
+                out.push(text);
+            }
+        }
+        for cap in writer.captures_iter(issue) {
+            let word = cap[1].to_string();
+            for sentence in full.split(['。', '\n']) {
+                let sentence = sentence.trim();
+                if sentence.contains(&word)
+                    && !sentence.contains('【')
+                    && !out
+                        .iter()
+                        .any(|o| o.contains(sentence) || sentence.contains(o.as_str()))
+                {
+                    out.push(sentence.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn move_flagged_to_interview(
+    result: &mut Value,
+    audit: &Value,
+    revalidate: &impl Fn(&Value) -> Vec<String>,
+) -> bool {
+    use crate::job_gen::claim_audit;
+    let flagged = claim_audit::flagged_claim_texts(audit);
+    let mut trimmed = result.clone();
+    if flagged.is_empty() || !claim_audit::remove_flagged_sentences(&mut trimmed, &flagged) {
+        return false;
+    }
+    // 見出し (職種名) は消さずに残し、顧客に確かめる項目にする (12-23 手元: 見出しごと消えて止まった)。
+    let original_headline = result.get("headline").and_then(Value::as_str).unwrap_or("");
+    let emptied = trimmed
+        .get("headline")
+        .and_then(Value::as_str)
+        .map(|h| h.trim().is_empty())
+        .unwrap_or(true);
+    if emptied && !original_headline.trim().is_empty() {
+        let headline = original_headline.to_string();
+        if let Some(obj) = trimmed.as_object_mut() {
+            obj.insert("headline".into(), Value::String(headline.clone()));
+            if let Some(list) = obj
+                .entry("interview_items")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+            {
+                list.push(Value::String(format!(
+                    "見出しの職種名「{headline}」は元の求人の言い方と違います。この職種名で載せてよいか顧客に確かめてください。"
+                )));
+            }
+        }
+    }
+    if !revalidate(&trimmed).is_empty() {
+        return false;
+    }
+    // ログには本文を出さず件数だけ (12-23 レビュー指摘 11)。
+    tracing::warn!(target: "jobgen_journey", removed = flagged.len(), "claim audit: 出典の無い主張を含む文を本文から外し、取材で確認することに回した");
+    let kept_headline = trimmed
+        .get("headline")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let removed: Vec<String> = flagged
+        .into_iter()
+        .filter(|text| text.trim() != kept_headline.trim())
+        .collect();
+    claim_audit::record_removed_claims(&mut trimmed, &removed);
+    *result = trimmed;
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_claim_audit_and_repair(
     draft_label: &str,
     base_prompt: &str,
@@ -2663,43 +4113,84 @@ async fn run_claim_audit_and_repair(
     let mut audit_skipped = false;
     for attempt in 0..2 {
         let draft_text = collect_text(result);
-        let audit = match jobgen_llm(
+        // 主張の点検は確認の役なので Gemini が行う (12-19 手元: MiniMax に点検させると、求人票に
+        // ある「週休2日(土日休み)」を出典なしとした)。混雑のときは待ってやり直す。
+        let mut audit = match journey_review_llm(
             &claim_audit::build_claim_audit_prompt(draft_label, &draft_text, verified_source),
             &claim_audit::claim_audit_schema(),
-            0.0,
         )
         .await
         {
             Ok(value) => value,
             Err(error) => {
-                tracing::warn!(target: "jobgen_journey", %error, "claim audit skipped");
+                tracing::warn!(target: "jobgen_journey", error_kind = ai_error_kind(&error.to_string()), "claim audit skipped");
                 audit_skipped = true;
                 return (Vec::new(), audit_skipped);
             }
         };
         *llm_calls += 1;
+        let accepted = claim_audit::accept_claims_found_in_source(&mut audit, verified_source);
+        if accepted > 0 {
+            tracing::info!(target: "jobgen_journey", accepted, "claim audit: 資料に字句どおりある主張を出典ありに直した");
+        }
+        // 数字も条件の語も含まない文 (研修・制度の説明など) は、止めても消さず「確かめて残す」に出す
+        // (12-23 3 回目 4 章)。比べる主張は除く。
+        let kept = claim_audit::keep_soft_claims(&mut audit);
+        if !kept.is_empty() {
+            tracing::info!(target: "jobgen_journey", kept = kept.len(), "claim audit: 数字・条件の無い文は消さず確かめる欄に回した");
+            claim_audit::record_kept_claims(result, &kept);
+        }
         let claim_issues = claim_audit::unsupported_claim_issues(&audit, draft_label);
         if claim_issues.is_empty() {
             return (Vec::new(), audit_skipped);
         }
         if attempt == 1 {
+            // 直しても出典の無い主張が残った。最後の手段として、その主張を含む文を本文から外し、
+            // 取材で確認することに回す (12-22。止めずに作り切るため)。
+            if move_flagged_to_interview(result, &audit, &revalidate) {
+                return (Vec::new(), audit_skipped);
+            }
             return (claim_issues, audit_skipped);
         }
         tracing::warn!(
             target: "jobgen_journey",
-            issues = ?claim_issues,
+            issues = claim_issues.len(),
             "claim audit requested repair"
         );
         let repair_prompt = journey::build_detail_repair_prompt(base_prompt, result, &claim_issues);
-        match jobgen_llm(&repair_prompt, schema, 0.1).await {
+        match journey_llm(&repair_prompt, schema, 0.1).await {
             Ok(mut value) => {
                 journey::normalize_evidence_aliases(&mut value);
+                journey::ensure_interview_placeholder(&mut value);
                 *llm_calls += 1;
-                let structural = revalidate(&value);
+                let mut structural = revalidate(&value);
+                if !structural.is_empty() {
+                    // 主張の直しで構造が崩れた (節が減ったなど)。直す前の案に、主張の指摘と
+                    // 崩れた点を合わせてもう一度だけ直させる (12-22)。
+                    let mut combined = claim_issues.clone();
+                    combined.extend(structural.iter().cloned());
+                    let retry_prompt =
+                        journey::build_detail_repair_prompt(base_prompt, result, &combined);
+                    if let Ok(mut retried) = journey_llm(&retry_prompt, schema, 0.1).await {
+                        journey::normalize_evidence_aliases(&mut retried);
+                        journey::ensure_interview_placeholder(&mut retried);
+                        *llm_calls += 1;
+                        structural = revalidate(&retried);
+                        if structural.is_empty() {
+                            value = retried;
+                        }
+                    }
+                }
                 if structural.is_empty() {
                     *result = value;
                 } else {
-                    return (structural, audit_skipped);
+                    // 直しても構造が戻らなければ、直す前の案から該当の文を外して確認の欄へ回す (12-23)。
+                    // それでも構造の検査を通らなければ、主張の指摘を返す。
+                    tracing::warn!(target: "jobgen_journey", issues = structural.len(), "claim repair broke structure; kept previous draft");
+                    if move_flagged_to_interview(result, &audit, &revalidate) {
+                        return (Vec::new(), audit_skipped);
+                    }
+                    return (claim_issues, audit_skipped);
                 }
             }
             Err(error) => {

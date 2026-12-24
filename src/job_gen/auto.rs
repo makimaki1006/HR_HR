@@ -30,7 +30,58 @@ use crate::{audit::AuditDb, crm::pending, AppState};
 const BASE_URL: &str = "https://api.minimax.io/v1";
 const DEFAULT_MODEL: &str = "MiniMax-M3";
 /// MiniMax-M3 は答える前に 1 万トークン以上考えることがある。上限が小さいと考えるだけで尽きて答えが空になる (12-15 実測)。
+/// 考えた分も含む上限。自動作成・案件からの初稿はこの値 (main と同じ)。
 const MAX_TOKENS: u32 = 40_000;
+/// 応募者ジャーニー診断だけの上限。長い答え (ペルソナ6人分) が 4 万で切れた (12-17) ため 8 万にする
+/// (12-23 レビュー指摘 8: ほかの機能には効かせない)。
+pub(super) const JOURNEY_MAX_TOKENS: u32 = 80_000;
+
+/// 1 回の作成 (1 つの要求) で AI を呼べる回数と時間の上限 (12-23 レビュー指摘 8)。
+/// 応募者ジャーニー診断の各要求だけが `CALL_BUDGET` を置く。置いていない機能には効かない。
+pub(crate) struct CallBudget {
+    used: std::sync::atomic::AtomicUsize,
+    max_calls: usize,
+    deadline: Instant,
+}
+
+impl CallBudget {
+    pub(crate) fn new(max_calls: usize, max_time: Duration) -> Self {
+        Self {
+            used: std::sync::atomic::AtomicUsize::new(0),
+            max_calls,
+            deadline: Instant::now() + max_time,
+        }
+    }
+
+    pub(crate) fn used(&self) -> usize {
+        self.used.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+tokio::task_local! {
+    pub(crate) static CALL_BUDGET: std::sync::Arc<CallBudget>;
+}
+
+/// AI を 1 回呼ぶ前に上限を確かめて数える。上限を置いていない要求では何もしない。
+pub(crate) fn take_call_budget() -> Result<(), String> {
+    CALL_BUDGET
+        .try_with(|budget| {
+            if Instant::now() >= budget.deadline {
+                return Err("1 回の作成にかけてよい時間の上限を超えました".to_string());
+            }
+            let used = budget
+                .used
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if used >= budget.max_calls {
+                return Err(format!(
+                    "1 回の作成で AI を呼べる回数の上限 ({} 回) を超えました",
+                    budget.max_calls
+                ));
+            }
+            Ok(())
+        })
+        .unwrap_or(Ok(()))
+}
 const CALL_TIMEOUT: Duration = Duration::from_secs(900);
 /// これを過ぎても返らない呼び出しは、同じ依頼をもう 1 本送って先に返った方を使う。
 const HEDGE_AFTER: Duration = Duration::from_secs(90);
@@ -69,9 +120,47 @@ pub(super) struct MiniMax {
     http: reqwest::Client,
     key: String,
     model: String,
+    base_url: String,
+    /// OpenAI の chat completions として送る (温度・max_tokens を送らず、使った量をログに出す)。
+    openai: bool,
+    /// 試し: Anthropic の Messages API として送る。
+    anthropic: bool,
+    /// OpenAI の考える量 (無ければ `JOURNEY_OPENAI_EFFORT`、既定 medium)。
+    effort: Option<String>,
+    /// 答えの上限 (考えた分を含む)。既定は `MAX_TOKENS`、ジャーニーだけ `JOURNEY_MAX_TOKENS`。
+    max_tokens: u32,
 }
 
 impl MiniMax {
+    /// モデルだけを替える (応募者ジャーニー診断は MiniMax-M4 を使う。12-19 手元の比べ方で、
+    /// M3 は同じ依頼で3回とも韓国語・中国語が混じり、M4 は6回で簡体字1字だけだった)。
+    /// 考える量を変える (OpenAI のモデルのときだけ効く)。
+    pub(super) fn with_effort(mut self, effort: &str) -> Self {
+        self.effort = Some(effort.to_string());
+        self
+    }
+
+    pub(super) fn with_max_tokens(mut self, max_tokens: u32) -> Self {
+        self.max_tokens = max_tokens;
+        self
+    }
+
+    /// ログに出す送り先の名前。
+    fn provider_name(&self) -> &'static str {
+        if self.openai {
+            "OpenAI"
+        } else if self.anthropic {
+            "Claude"
+        } else {
+            "MiniMax"
+        }
+    }
+
+    pub(super) fn with_model(mut self, model: &str) -> Self {
+        self.model = model.to_string();
+        self
+    }
+
     pub(super) fn from_env() -> Option<Self> {
         let key = std::env::var("MINIMAX_API_KEY").ok()?.trim().to_string();
         if key.is_empty() {
@@ -84,13 +173,72 @@ impl MiniMax {
                 .ok()?,
             key,
             model: std::env::var("JOBGEN_AUTO_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into()),
+            base_url: BASE_URL.into(),
+            openai: false,
+            anthropic: false,
+            effort: None,
+            max_tokens: MAX_TOKENS,
+        })
+    }
+
+    /// 試し: OpenAI のモデルで下書きを作る (`OPENAI_API_KEY`・`JOURNEY_OPENAI_MODEL`、既定 gpt-6-luna)。
+    pub(super) fn openai_from_env() -> Option<Self> {
+        let key = std::env::var("OPENAI_API_KEY").ok()?.trim().to_string();
+        if key.is_empty() {
+            return None;
+        }
+        Some(Self {
+            http: reqwest::Client::builder()
+                .timeout(CALL_TIMEOUT)
+                .build()
+                .ok()?,
+            key,
+            model: std::env::var("JOURNEY_OPENAI_MODEL").unwrap_or_else(|_| "gpt-6-luna".into()),
+            base_url: "https://api.openai.com/v1".into(),
+            openai: true,
+            anthropic: false,
+            effort: None,
+            max_tokens: MAX_TOKENS,
+        })
+    }
+
+    /// OpenAI のモデルで作っているか (このときジャーニー診断は Gemini を使わない、12-21 ユーザー決定)。
+    pub(crate) fn is_openai(&self) -> bool {
+        self.openai
+    }
+
+    /// 試し: Claude のモデルで下書きを作る (`ANTHROPIC_API_KEY`・`JOURNEY_CLAUDE_MODEL`、既定 claude-haiku-5-5)。
+    pub(super) fn anthropic_from_env() -> Option<Self> {
+        let key = std::env::var("ANTHROPIC_API_KEY").ok()?.trim().to_string();
+        if key.is_empty() {
+            return None;
+        }
+        Some(Self {
+            http: reqwest::Client::builder()
+                .timeout(CALL_TIMEOUT)
+                .build()
+                .ok()?,
+            key,
+            model: std::env::var("JOURNEY_CLAUDE_MODEL")
+                .unwrap_or_else(|_| "claude-haiku-5-5".into()),
+            base_url: "https://api.anthropic.com/v1".into(),
+            openai: false,
+            anthropic: true,
+            effort: None,
+            max_tokens: MAX_TOKENS,
         })
     }
 
     /// 1 回の呼び出し。MiniMax はときどき 1 回の応答が数分以上止まる (12-15、初稿 1 件で 19.5 分)。
     /// HEDGE_AFTER たっても返らなければ同じ依頼をもう 1 本送り、先に返った答えを使う。
+    /// 有料の OpenAI・Claude では同じ依頼を二重に送らない (12-23 レビュー指摘 8)。
     pub(super) async fn chat(&self, prompt: &str, think: Think) -> Result<String, String> {
         let t0 = Instant::now();
+        if self.openai || self.anthropic {
+            let out = self.chat_once(prompt, think).await;
+            tracing::info!(target: "jobgen_auto", provider = self.provider_name(), ms = t0.elapsed().as_millis() as u64, ok = out.is_ok(), prompt_chars = prompt.chars().count(), "AI call");
+            return out;
+        }
         let first = self.chat_once(prompt, think);
         tokio::pin!(first);
         let out = tokio::select! {
@@ -105,31 +253,49 @@ impl MiniMax {
                 }
             }
         };
-        tracing::info!(target: "jobgen_auto", ms = t0.elapsed().as_millis() as u64, ok = out.is_ok(), prompt_chars = prompt.chars().count(), "MiniMax");
+        tracing::info!(target: "jobgen_auto", provider = self.provider_name(), ms = t0.elapsed().as_millis() as u64, ok = out.is_ok(), prompt_chars = prompt.chars().count(), "AI call");
         out
     }
 
     /// 混雑・通信の失敗・空の答えは 3 回まで間を空けて試し直す。考えた部分 (<think>) は捨てる。
     async fn chat_once(&self, prompt: &str, think: Think) -> Result<String, String> {
-        let mut body = json!({"model": self.model, "temperature": 0, "max_tokens": MAX_TOKENS,
+        let mut body = json!({"model": self.model, "temperature": 0, "max_tokens": self.max_tokens,
             "messages": [{"role": "user", "content": prompt}]});
         match think {
             Think::Off => body["thinking"] = json!({"type": "disabled"}),
             Think::High => body["reasoning_effort"] = json!("high"),
+        }
+        if self.openai {
+            let effort = self.effort.clone().unwrap_or_else(|| {
+                std::env::var("JOURNEY_OPENAI_EFFORT").unwrap_or_else(|_| "medium".into())
+            });
+            body = json!({"model": self.model, "reasoning_effort": effort,
+                "messages": [{"role": "user", "content": prompt}]});
+        }
+        if self.anthropic {
+            let effort = std::env::var("JOURNEY_CLAUDE_EFFORT").unwrap_or_else(|_| "medium".into());
+            body = json!({"model": self.model, "max_tokens": self.max_tokens.min(32_000),
+                "output_config": {"effort": effort},
+                "messages": [{"role": "user", "content": prompt}]});
         }
         let mut last = String::new();
         for attempt in 0..3u64 {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_secs(10 * attempt)).await;
             }
-            let r = match self
-                .http
-                .post(format!("{BASE_URL}/chat/completions"))
-                .bearer_auth(&self.key)
-                .json(&body)
-                .send()
-                .await
-            {
+            // 上限は実際に送る回数で数える (送り直し・二重送信も 1 回ずつ。12-23 再レビュー 1-8)
+            take_call_budget()?;
+            let req = if self.anthropic {
+                self.http
+                    .post(format!("{}/messages", self.base_url))
+                    .header("x-api-key", &self.key)
+                    .header("anthropic-version", "2023-06-01")
+            } else {
+                self.http
+                    .post(format!("{}/chat/completions", self.base_url))
+                    .bearer_auth(&self.key)
+            };
+            let r = match req.json(&body).send().await {
                 Ok(r) => r,
                 Err(e) => {
                     last = format!("通信: {}", e.without_url());
@@ -151,10 +317,55 @@ impl MiniMax {
                     continue;
                 }
             };
+            if self.openai {
+                let n = |p: &str| v.pointer(p).and_then(Value::as_u64).unwrap_or(0);
+                tracing::info!(target: "jobgen_openai", model = %self.model,
+                    input = n("/usage/prompt_tokens"),
+                    cached = n("/usage/prompt_tokens_details/cached_tokens"),
+                    output = n("/usage/completion_tokens"),
+                    reasoning = n("/usage/completion_tokens_details/reasoning_tokens"),
+                    "OpenAI usage");
+            }
+            if self.anthropic {
+                let n = |p: &str| v.pointer(p).and_then(Value::as_u64).unwrap_or(0);
+                let stop = v
+                    .pointer("/stop_reason")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                tracing::info!(target: "jobgen_claude", model = %self.model,
+                    input = n("/usage/input_tokens"),
+                    cached = n("/usage/cache_read_input_tokens"),
+                    output = n("/usage/output_tokens"),
+                    stop = %stop,
+                    "Claude usage");
+                let text: String = v
+                    .pointer("/content")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter(|b| b["type"] == "text")
+                            .filter_map(|b| b["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("")
+                    })
+                    .unwrap_or_default();
+                if text.trim().is_empty() {
+                    last = "答えが空".into();
+                    continue;
+                }
+                return Ok(strip_think(&text));
+            }
             let content = v
                 .pointer("/choices/0/message/content")
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            if v.pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str)
+                == Some("length")
+            {
+                tracing::warn!(target: "jobgen_auto", "MiniMax の答えが長さの上限で切れた");
+            }
             let text = strip_think(content);
             if text.trim().is_empty() {
                 last = "答えが空".into();
@@ -315,7 +526,7 @@ async fn minimax_json(mm: &MiniMax, prompt: &str, schema: &Value) -> Result<Valu
     Err(last)
 }
 
-/// ②-2 市場分析とペルソナ (12-16 藤巻さん: 既存の求人票生成のように、ペルソナに合わせて打ち出しを変えるくらいは変えてよい)。
+/// ②-2 市場分析とペルソナ (12-16 ユーザー決定: 既存の求人票生成のように、ペルソナに合わせて打ち出しを変えるくらいは変えてよい)。
 /// 今の求人票生成の指示 (strategy.rs) と職種ごとの知識をそのまま使い、MiniMax で答えさせる。
 /// 失敗しても作成は止めない (分析なしで書く)。
 pub(super) async fn analysis_and_persona(mm: &MiniMax, source: &str, title: &str) -> Value {
@@ -472,7 +683,7 @@ pub(super) fn appeal_issues(
             more.push(format!("作り方の言葉が混じった: {w}"));
         }
     }
-    // 採用の法令で求人広告に使えない言葉のうち、共通の NG 一覧に無いもの (12-16 藤巻さん指定のページから)。
+    // 採用の法令で求人広告に使えない言葉のうち、共通の NG 一覧に無いもの (12-16 ユーザー指定のページから)。
     for w in [
         "若者",
         "若い方",
@@ -1784,6 +1995,27 @@ pub fn spawn_recover(state: Arc<AppState>) {
         })
         .await;
     });
+}
+
+/// MiniMax に1回だけ答えさせ、読めた JSON (必要なキーがそろったもの) と答えの文をそのまま返す。
+/// 応募者ジャーニー診断で、崩れた答えを Gemini に直させるために使う (12-17)。
+pub(super) async fn minimax_draft(
+    mm: &MiniMax,
+    prompt: &str,
+    schema: &Value,
+) -> Result<(Option<Value>, String), String> {
+    let full = format!(
+        "{prompt}\n\n# 出力の形 (JSON Schema。キー名は 1 文字も変えない)\n{}\n説明やコードブロックは付けず、JSON だけを出力してください。",
+        serde_json::to_string(schema).unwrap_or_default()
+    );
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let text = mm.chat(&full, Think::High).await?;
+    let parsed = crate::crm::talk_review::judge::extract_json(&text)
+        .filter(|v| required.iter().all(|k| v.get(*k).is_some()));
+    Ok((parsed, text))
 }
 
 #[cfg(test)]

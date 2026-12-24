@@ -901,6 +901,14 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             post(job_gen::handlers::jobgen_journey_posting_draft),
         )
         .route(
+            "/api/jobgen/journey-posting-copy",
+            post(job_gen::handlers::jobgen_journey_posting_copy),
+        )
+        .route(
+            "/api/jobgen/journey-posting-e2e-fixture",
+            post(job_gen::handlers::jobgen_journey_posting_e2e_fixture),
+        )
+        .route(
             "/api/jobgen/journey-customer-report",
             post(job_gen::handlers::jobgen_journey_customer_report),
         )
