@@ -388,6 +388,10 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | `DEAL_NOTE_DISCOVER_SECS` | `600` | 録画を見つける間隔 (秒、60〜3600)。処理する録画が残っていれば待たずに続け、無ければ 1 分待つ |
 | `DEAL_NOTE_NOTIFY_SECS` | `1800` | 知らせをまとめる間隔 (秒、300〜86400) |
 
+拾えなかった録画の拾い直し (救済、2026-12-23。`src/deal_note/worker/rescue.rs`、ADR-045) に変数は無く、`DEAL_NOTE_ENABLED=1` なら動く。文字起こし無し・AI の読み取りに 3 回失敗・取引を決められない保留を、録画が終わってから 24 時間、1 時間おきに拾い直す。AI の読み取りに失敗したものは 1 録画 3 回まで (前の失敗から 1・4・12 時間空ける)。MiniMax の枠の上限 (429) は 1 回目も拾い直しも回数に数えず、AI の呼び出しを 30 分ずつ休んで枠が戻るのを待つ。対象・回数・拾えなかった理由は状態シートのタブ `hrhr_rescue` (起動時に自動で作る。HR_HR だけが使う)。読むだけのときも動き、結果は `hrhr_dryrun` に出す。
+
+`DEAL_NOTE_MODE=live` にする前に GAS の `uninstallTriggers` を実行し、動いている実行が終わったこと (最長 30 分) を確かめる。GAS は HR_HR の送信の予約を見ないので、両方が動くと同じ録画のメモが 2 つになりうる。
+
 ### 営業KPI のシートの日次同期 (既定 OFF、GitHub Actions `sales_kpi_daily.yml` の移植、2026-12-23)
 
 画面 (`/sales-kpi`・`/app/sales-kpi`) が読む `KPI営業_*` のシートを HR_HR の中で作る (`src/sales_kpi_sync/`)。数え方・列・並びは非公開リポジトリの `scripts/sales_kpi/sync_daily.py` と同じ。定時は月〜土 6:30 (全部)・月〜金 18:00 (当日の架電と週次)、日本時間。再起動で逃した枠は起動後に取り戻す。切り替え手順は [`docs/sales_kpi_sync_switchover.md`](sales_kpi_sync_switchover.md)。`HUBSPOT_ACCESS_TOKEN`・`ZOOM_ACCOUNT_ID` / `_CLIENT_ID` / `_CLIENT_SECRET` は他と共通。

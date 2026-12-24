@@ -42,6 +42,7 @@ pub struct Zoom {
     client_id: String,
     client_secret: String,
     http: reqwest::Client,
+    api: String,
     token: Mutex<Option<(String, Instant)>>,
 }
 
@@ -61,8 +62,25 @@ impl Zoom {
                 .timeout(Duration::from_secs(120))
                 .build()
                 .ok()?,
+            api: API.to_string(),
             token: Mutex::new(None),
         })
+    }
+
+    /// 偽の Zoom につなぐ (トークンは取得済みにする)
+    #[cfg(test)]
+    pub fn for_test(api: &str) -> Self {
+        Self {
+            account_id: String::new(),
+            client_id: String::new(),
+            client_secret: String::new(),
+            http: reqwest::Client::new(),
+            api: api.to_string(),
+            token: Mutex::new(Some((
+                "test".into(),
+                Instant::now() + Duration::from_secs(3600),
+            ))),
+        }
     }
 
     async fn bearer(&self) -> Result<String, String> {
@@ -102,7 +120,7 @@ impl Zoom {
         let url = if path.starts_with("http") {
             path.to_string()
         } else {
-            format!("{API}{path}")
+            format!("{}{path}", self.api)
         };
         let tok = self.bearer().await.ok()?;
         let mut last: Option<Reply> = None;
