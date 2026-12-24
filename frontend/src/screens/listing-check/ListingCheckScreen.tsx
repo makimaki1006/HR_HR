@@ -54,6 +54,8 @@ interface ChecksResponse {
     at: string;
     by: string;
   }[];
+  /** シートで付けた対応を記録に移せていないときに出す文。 */
+  warning: string | null;
 }
 export function checkKey(
   media: string,
@@ -277,6 +279,7 @@ export function ListingCheckScreen() {
           ),
         );
         setChecksReady(true);
+        setCheckError(result.data.warning);
       } else {
         setCheckError(
           "「直した」「問題ない」の記録を読めませんでした。いまは付けられません。",

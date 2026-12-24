@@ -21,14 +21,14 @@ CSRF / SQL injection / stored-XSS は今回の検査範囲で重大な未対応�
 ## P0: git 履歴に E2E credentials 平文残存
 
 **evidence**:
-- commit `db81296` (2026-05-12) で `docs/ROUND12_REVIEW_REQUEST_2026_05_12.md:30` の `s_fujimaki@f-a-c.co.jp` / `fac_2026` 平文を redact
-- `git log --all -p -S "fac_2026"` で `db81296^` 以前 (`3e74ee5` 含む) に平文が残存
+- commit `db81296` (2026-05-12) で `docs/ROUND12_REVIEW_REQUEST_2026_05_12.md:30` の管理者のアドレスとパスワードの平文を redact
+- `git log --all -p -S "<旧パスワード>"` で `db81296^` 以前 (`3e74ee5` 含む) に平文が残存
 - public repo (`makimaki1006/HR_HR`) 履歴に commit が残っているため、redact は表層的措置のみ
 
-**risk**: 当該アカウントで本番 `https://hr-hw.onrender.com` にログイン可能。`fac_2026` は弱パスワード (推測容易、辞書攻撃に脆弱)。アカウントロックアウト (5回) は IP 単位なのでパスワードスプレー (異 IP) に耐えない。
+**risk**: 当該アカウントで本番 `https://hr-hw.onrender.com` にログイン可能。`<旧パスワード>` は弱パスワード (推測容易、辞書攻撃に脆弱)。アカウントロックアウト (5回) は IP 単位なのでパスワードスプレー (異 IP) に耐えない。
 
 **remediation**:
-1. **即時 rotation**: `s_fujimaki@f-a-c.co.jp` の認証情報を変更。`AUTH_PASSWORD_HASH` (bcrypt) を新値で `.env` 更新、Render 環境変数を更新
+1. **即時 rotation**: 管理者のアカウントの認証情報を変更。`AUTH_PASSWORD_HASH` (bcrypt) を新値で `.env` 更新、Render 環境変数を更新
 2. **強度向上**: 12 文字以上+記号必須+辞書語禁止
 3. **git 履歴消去 (可能なら)**: `git filter-repo` で当該文字列を全 commit から除去し force-push。ただし fork/clone への漏出は不可逆
 4. **検出**: pre-commit hook (`gitleaks`/`trufflehog`) を `.git/hooks` または CI に導入
@@ -187,7 +187,7 @@ None => {
 
 ## 推奨優先順序
 
-1. **P0 fac_2026 revoke** (1 時間)
+1. **P0 <旧パスワード> revoke** (1 時間)
 2. **P1 Cookie Secure + api/v1 API key + USER_EMAIL escape** (各 30 分)
 3. **P1 geojson path traversal** (1 時間 - 許可リスト導入)
 4. **P2 security headers** (30 分 - middleware layer 追加)
