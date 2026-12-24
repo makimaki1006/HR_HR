@@ -2,7 +2,8 @@
 //! ここは元の求人をそのまま写す。AI が書き直す案は、これまでどおり「リクロジ向けの案を作る」で作る。
 use super::rikurozi_media as base;
 use super::{
-    join, plain, Field, File, Kind, Kind::*, Made, Medium, Must, Need, Row, Source, Where, NO_LOT,
+    join, plain, Field, File, Kind, Kind::*, Made, Medium, Must, Need, Placement, Row, Source,
+    Where, NO_LOT,
 };
 
 pub(super) static MEDIUM: Medium = Medium {
@@ -18,7 +19,13 @@ pub(super) static MEDIUM: Medium = Medium {
     fields,
     rules,
     cross: |_| Vec::new(),
+    // 許可番号は、求人サイトの全ページの下に出ている。
     writes,
+    placement: Placement {
+        fields: &["人材紹介会社名"],
+        text: "職務内容",
+        permit: false,
+    },
     covers: &["案件名", "仕事内容", "応募資格", "画像1", "雇用形態", "採用予定人数", "勤務時間", "受動喫煙対策",
         "受動喫煙についての補足情報", "最寄り駅", "通勤経路", "キャッチコピー", "メリット", "応募方法", "応募後のプロセス"],
     other_items: 8,
@@ -115,6 +122,7 @@ fn work(s: &Source) -> String {
     for (title, text) in [
         ("応募方法", s.own("応募方法")),
         ("応募後の流れ", s.own("応募後のプロセス")),
+        ("職業紹介", s.placement_text()),
     ] {
         if !text.is_empty() {
             parts.push(format!("【{title}】\n{text}"));
@@ -220,13 +228,10 @@ fn differs(column: &str, value: &str, s: &Source) -> Option<Made> {
     match column {
         "都道府県" => place(&s.prefecture),
         "市区町村" => place(&s.city),
-        "雇用形態" if !value.is_empty() => s.agency_note().map(|note| {
-            if value.contains("職業紹介") {
-                Made::blank(note)
-            } else {
-                Made::check(value, note)
-            }
-        }),
+        "雇用形態" if value.contains("職業紹介") => Some(Made::blank(format!(
+            "元の求人は「{value}」で、紹介先での雇用形態が書かれていません。確かめて入れてください。"
+        ))),
+        "雇用形態" if !value.is_empty() => s.agency_note().map(|note| Made::check(value, note)),
         "雇用期間" => s.contract(),
         "番地・建物" if s.store.is_none() && !s.has_lot() => Some(Made::check(value, NO_LOT)),
         "町域" if s.store.is_none() && s.has_lot() => Some(Made::default()),
@@ -353,6 +358,21 @@ fn fields() -> Vec<Field> {
             None,
         ),
         copy(place, "勤務先名", Fact, "店舗名", Some(STORE)),
+        Field::new(
+            place,
+            "人材紹介会社名",
+            "人材紹介会社名",
+            Fact,
+            "「○○で応募受付」と書いてある会社",
+            |s| match s.placement_agency() {
+                Some(name) => Made::new(name),
+                None if s.placement() => {
+                    Made::blank("紹介会社の名前が元の求人にありません。人が入れてください。")
+                }
+                None => Made::default(),
+            },
+        )
+        .need(Need::No),
         copy(place, "郵便番号", Fact, "店舗の郵便番号", Some(STORE)),
         copy(
             place,

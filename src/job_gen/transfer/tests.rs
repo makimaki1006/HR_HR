@@ -46,6 +46,8 @@ fn source() -> Source {
         city: "見本市".into(),
         address: "千葉県見本市見本町1-2-3".into(),
         store: None,
+        permit: None,
+        permit_changed: false,
     }
 }
 fn made(medium: &str, s: &Source) -> (Row, BTreeMap<String, TransferField>) {
@@ -812,9 +814,9 @@ fn rikurozi_asks_about_store_and_employment_differences() {
         ..Default::default()
     });
     let (mut values, fields) = made("rikurozi", &s);
-    // かっこの中の雇用形態を写し、職業紹介の求人として載せるかは人に聞く。
+    // 職業紹介の求人は、かっこの中の雇用形態を写し、人に聞かない。
     assert_eq!(values["雇用形態"], "正社員");
-    assert!(fields["雇用形態"].checks[0].contains("職業紹介（正社員）"));
+    assert!(fields["雇用形態"].checks.is_empty());
     assert!(fields["都道府県"].checks.join("").contains("千葉県"));
     assert!(fields["市区町村"].checks.join("").contains("見本市"));
     assert!(fields["勤務先名"].checks.join("").contains("見本モール109"));
@@ -1266,10 +1268,8 @@ fn common_ways_of_writing_are_copied_without_asking() {
         assert_eq!(air[key], want, "{key} {:?}", fields[key].checks);
         assert!(fields[key].checks.is_empty(), "{key}");
     }
-    // 雇用形態は写したうえで、職業紹介の求人をどう載せるかを聞く。止めはしない。
     assert_eq!(air["job_type"], "4");
-    assert!(fields["job_type"].checks[0].contains("職業紹介の求人"));
-    assert!(fields["job_type"].stops.is_empty());
+    assert!(fields["job_type"].checks.is_empty());
     // 正社員で期間の定めが無ければ、契約更新期間は聞かない。
     assert!(fields["contract_renewal_period"].checks.is_empty());
     assert!(air["description"].contains("契約期間：期間の定めなし（正社員）"));
@@ -1280,15 +1280,8 @@ fn common_ways_of_writing_are_copied_without_asking() {
             all.contains("就業場所の変更の範囲：会社の定める場所"),
             "{id}"
         );
-        // 元の媒体での応募受付の案内は写さず、雇用形態の要確認で知らせる。
-        assert!(all.contains("面接1回") && !all.contains("応募受付"), "{id}");
+        assert!(all.contains("面接1回"), "{id}");
         let checks: Vec<String> = fields.values().flat_map(|f| f.checks.clone()).collect();
-        assert!(
-            checks
-                .iter()
-                .any(|c| c.contains("案内の行は写していません")),
-            "{id}"
-        );
         assert!(
             !checks.iter().any(|c| c.contains("使えない表現")),
             "{id} {checks:?}"
@@ -1685,6 +1678,293 @@ fn an_age_limit_beside_an_allowance_or_retirement_is_stopped() {
         "看護休暇（小学校就学前の子ども、6歳まで）",
     ] {
         assert!(!banned(text), "{text}");
+    }
+}
+/// 職業紹介の求人は、転載先でも職業紹介として載せる（2026-12-24 オーナー決定）。
+#[test]
+fn placement_jobs_are_posted_as_placement() {
+    const LINE: &str = "※本求人は職業紹介事業者が雇用主の依頼を受け行う職業紹介求人です。";
+    // 媒体ごとの、職業紹介と書く欄。
+    let places = [
+        ("aidem", "VAL20"),
+        ("airwork", "selection_flow"),
+        ("jmty", "conditions"),
+        ("rikurozi", "職務内容"),
+    ];
+    let checks = |fields: &BTreeMap<String, TransferField>| -> Vec<String> {
+        fields.values().flat_map(|f| f.checks.clone()).collect()
+    };
+    let mut s = agency_source();
+    // 同じ案内が 2 か所にあっても、決まった場所に 1 度だけ書く。
+    s.row.insert(
+        "仕事内容".into(),
+        format!("荷物を行き先ごとに仕分けます。\n{LINE}"),
+    );
+    for (id, key) in places {
+        let (mut values, fields) = made(id, &s);
+        let all = values.values().cloned().collect::<Vec<_>>().join("\n");
+        assert_eq!(all.matches(LINE).count(), 1, "{id}");
+        assert!(
+            values[key].contains(LINE) && values[key].contains("※株式会社見本紹介で応募受付"),
+            "{id}"
+        );
+        assert!(
+            !checks(&fields).iter().any(|c| c.contains("直接の募集")),
+            "{id}"
+        );
+        // 許可番号は元の求人に無い。書く欄がある媒体では、人が書くまで止める。
+        let permit = |fields: &[TransferField]| {
+            let field = fields.iter().find(|f| f.key == key).unwrap();
+            field.stops.iter().any(|c| c.contains("許可番号"))
+        };
+        let list: Vec<TransferField> = fields.values().cloned().collect();
+        assert_eq!(permit(&list), ["aidem", "jmty"].contains(&id), "{id}");
+        // 紹介先の会社の説明にある言葉では、書いたことにしない。
+        let text = format!("{}\n事業内容：職業紹介（許可番号あり）", values[key]);
+        values.insert(key.into(), text);
+        assert_eq!(
+            permit(&review(id, &s, &values, &ng()).unwrap()),
+            ["aidem", "jmty"].contains(&id),
+            "{id}"
+        );
+        let text = format!("{}\n紹介会社の許可番号：00-ユ-000000", values[key]);
+        values.insert(key.into(), text);
+        assert!(!permit(&review(id, &s, &values, &ng()).unwrap()), "{id}");
+        // 設定に許可番号があれば、書く欄のある媒体に入れる。
+        let mut set = s.clone();
+        set.permit = Permit::from_settings("株式会社 見本紹介", "00-ユ-000000");
+        let (values_set, fields_set) = made(id, &set);
+        let list: Vec<TransferField> = fields_set.values().cloned().collect();
+        assert!(!permit(&list), "{id}");
+        assert_eq!(
+            values_set[key].contains("許可番号：00-ユ-000000"),
+            ["aidem", "jmty"].contains(&id),
+            "{id}"
+        );
+        assert!(!fields_set[key].checks.iter().any(|c| c.contains("数字")));
+        // 職業紹介と書いた文を消したら止める。
+        values.insert(key.into(), "面接1回".into());
+        let fields = review(id, &s, &values, &ng()).unwrap();
+        let field = fields.iter().find(|f| f.key == key).unwrap();
+        assert!(
+            field.stops.iter().any(|c| c.contains("職業紹介の求人")),
+            "{id}"
+        );
+    }
+    // AirWork は印を付け、勤務地名を紹介先の会社にする。列は職業紹介の求人のときだけ付く。
+    let air = made("airwork", &s).0;
+    assert_eq!(air["is_placement"], "1");
+    assert_eq!(air["working_location_id_jp"], "見本物流株式会社");
+    let head = |values: &Row| {
+        let bytes = export("airwork", "txt", values).unwrap().bytes;
+        String::from_utf8(bytes).unwrap().contains("is_placement")
+    };
+    assert!(head(&air));
+    assert_eq!(made("rikurozi", &s).0["人材紹介会社名"], "株式会社見本紹介");
+
+    // 案内の行が無い求人は、欄から言える 1 文だけを書き、紹介会社の名前は人が入れる。
+    s.row.insert("仕事内容".into(), "荷物を仕分けます。".into());
+    s.row.insert("応募後のプロセス".into(), "面接1回".into());
+    for (id, key) in places {
+        assert!(made(id, &s).0[key].contains("職業紹介求人です"), "{id}");
+    }
+    let (values, fields) = made("rikurozi", &s);
+    assert_eq!(values["人材紹介会社名"], "");
+    assert!(fields["人材紹介会社名"].stops[0].contains("人が入れて"));
+
+    // 雇用形態の欄に職業紹介と無い求人は、案内があってもどちらか分からないので、人に聞く。
+    let mut s = agency_source();
+    s.row.insert("雇用形態".into(), "正社員".into());
+    for (id, _) in places {
+        let (values, fields) = made(id, &s);
+        assert!(
+            checks(&fields).iter().any(|c| c.contains("直接の募集")),
+            "{id}"
+        );
+        assert!(!values.values().any(|v| v.contains(LINE)), "{id}");
+    }
+    let air = made("airwork", &s).0;
+    assert_eq!(air["is_placement"], "");
+    assert!(!head(&air));
+    // 案内も職業紹介の文字も無い求人には、何も足さない。
+    let mut s = source();
+    s.permit = Permit::from_settings("株式会社見本紹介", "00-ユ-000000");
+    s.row.insert("雇用形態".into(), "正社員".into());
+    for (id, _) in places {
+        let (values, fields) = made(id, &s);
+        assert!(!values.values().any(|v| v.contains("職業紹介")), "{id}");
+        assert!(
+            !checks(&fields).iter().any(|c| c.contains("職業紹介")),
+            "{id}"
+        );
+    }
+    // かっこの中が無ければ、雇用形態は推測しない。
+    s.row.insert("雇用形態".into(), "職業紹介".into());
+    for (id, key) in [
+        ("airwork", "job_type"),
+        ("jmty", "category"),
+        ("rikurozi", "雇用形態"),
+        ("aidem", "雇用形態コード"),
+    ] {
+        let (values, fields) = made(id, &s);
+        assert!(
+            values[key].is_empty() && !fields[key].stops.is_empty(),
+            "{id}"
+        );
+    }
+}
+#[test]
+fn placement_without_a_notice_is_still_written() {
+    let mut s = source();
+    s.row.insert("雇用形態".into(), "職業紹介（正社員）".into());
+    for id in ["aidem", "airwork", "jmty", "rikurozi"] {
+        let (values, fields) = made(id, &s);
+        assert!(
+            values
+                .values()
+                .any(|v| v.contains("※本求人は職業紹介求人です。")),
+            "{id}"
+        );
+        assert!(
+            !fields
+                .values()
+                .any(|f| f.stops.iter().any(|c| c.contains("であることを書いて"))),
+            "{id}"
+        );
+    }
+}
+/// 許可番号は、元の求人の紹介会社が設定の会社だと確かめられるときだけ入れる。
+#[test]
+fn the_permit_number_is_used_only_for_its_own_company() {
+    let stops = |id: &str, key: &str, s: &Source, values: &Row| -> Vec<String> {
+        let fields = review(id, s, values, &ng()).unwrap();
+        let field = fields.into_iter().find(|f| f.key == key).unwrap();
+        let of = |c: &String| c.contains("紹介会社") || c.contains("許可番号");
+        field.stops.into_iter().filter(of).collect()
+    };
+    for (id, key) in [("aidem", "VAL20"), ("jmty", "conditions")] {
+        // 紹介会社が分からない求人: 番号を入れず、名前と番号の両方を人が入れる。
+        let mut s = source();
+        s.row.insert("雇用形態".into(), "職業紹介（正社員）".into());
+        s.permit = Permit::from_settings("株式会社見本紹介", "00-ユ-000000");
+        let mut values = made(id, &s).0;
+        assert!(!values[key].contains("許可番号"), "{id}");
+        let found = stops(id, key, &s, &values);
+        assert_eq!(found.len(), 2, "{id}: {found:?}");
+        assert!(
+            found[0].contains("名前") && found[1].contains("設定にある許可番号を入れていません")
+        );
+        let base = values[key].clone();
+        let mut with = |name: &str, number: &str| {
+            let text = format!("{base}\n紹介会社の名前：{name}\n紹介会社の許可番号：{number}");
+            values.insert(key.into(), text);
+            stops(id, key, &s, &values)
+        };
+        assert!(with("株式会社見本紹介", "00-ユ-000000").is_empty(), "{id}");
+        assert!(with("株式会社ほか紹介", "11-ユ-111111").is_empty(), "{id}");
+        // 会社と番号の組が設定と合わなければ止める。
+        assert!(with("株式会社ほか紹介", "00-ユ-000000")[0].contains("別の会社"));
+        assert!(with("株式会社見本紹介", "11-ユ-111111")[0].contains("いまの設定"));
+
+        // 紹介会社が設定の会社と違う求人: 番号を入れずに止める。
+        let mut s = agency_source();
+        s.permit = Permit::from_settings("株式会社ほか紹介", "00-ユ-000000");
+        let values = made(id, &s).0;
+        assert!(!values[key].contains("許可番号"), "{id}");
+        let found = stops(id, key, &s, &values);
+        assert!(
+            found.len() == 1 && found[0].contains("別の会社のものなので"),
+            "{id}"
+        );
+    }
+    // 会社と番号の片方だけの設定は使わない。
+    assert_eq!(Permit::from_settings("", "00-ユ-000000"), None);
+    assert_eq!(Permit::from_settings("株式会社見本紹介", "0-ユ-1"), None);
+}
+/// 許可番号の設定を変えたら、作り済みの案は確認し直しになり、古い番号のままでは進めない。
+#[test]
+fn changing_the_permit_setting_reopens_the_draft() {
+    let old = Permit::from_settings("株式会社見本紹介", "00-ユ-000000");
+    let new = Permit::from_settings("株式会社見本紹介", "11-ユ-111111");
+    let mut s = agency_source();
+    s.permit = old.clone();
+    // 保存して読み直しても、作ったときの設定が残る。
+    let s: Source = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+    for (id, key) in [("aidem", "VAL20"), ("jmty", "conditions")] {
+        let values = made(id, &s).0;
+        let look = |now: &Option<Permit>| {
+            let fields = review(id, &s.clone().with_permit(now.clone()), &values, &ng()).unwrap();
+            fields.into_iter().find(|f| f.key == key).unwrap()
+        };
+        let same = look(&old);
+        assert!(!same.checks.iter().any(|c| c.contains("設定")), "{id}");
+        let changed = look(&new);
+        assert!(
+            changed.stops.iter().any(|c| c.contains("いまの設定")),
+            "{id}"
+        );
+        assert_ne!(same.checks, changed.checks);
+        // 設定を消したとき・会社だけ変えたときも、確認し直しにする。
+        let gone = look(&None);
+        assert!(gone.checks.iter().any(|c| c.contains("いまの設定：なし")));
+        assert!(gone.stops.len() == same.stops.len());
+        let other = look(&Permit::from_settings("株式会社ほか紹介", "00-ユ-000000"));
+        assert!(other.stops.iter().any(|c| c.contains("別の会社")), "{id}");
+    }
+    // 許可番号を書かない媒体の案は変わらない。
+    for id in ["airwork", "rikurozi"] {
+        let values = made(id, &s).0;
+        let checks = |s: &Source| -> Vec<Vec<String>> {
+            let fields = review(id, s, &values, &ng()).unwrap();
+            fields.into_iter().map(|f| f.checks).collect()
+        };
+        assert_eq!(
+            checks(&s),
+            checks(&s.clone().with_permit(new.clone())),
+            "{id}"
+        );
+    }
+}
+/// 言い回しの違う・途中で改行された職業紹介の文も、決まった場所に 1 度だけ書く。
+#[test]
+fn placement_notices_in_other_words_are_written_once() {
+    for notice in [
+        "※本求人は、職業紹介事業者が雇用主の依頼を受けて行う職業紹介求人です。",
+        "※本求人は、職業紹介事業者が企業様より依頼を受けて行う紹介案件です。",
+        "＊本求人は職業紹介事業者が\n雇用主の依頼を受け行う職業紹介求人です",
+        "依頼を受け行う職業紹介求人です",
+    ] {
+        for with_usual in [true, false] {
+            let mut s = if with_usual {
+                agency_source()
+            } else {
+                source()
+            };
+            s.row.insert("雇用形態".into(), "職業紹介（正社員）".into());
+            let work = format!("荷物を仕分けます。\n{notice}\n重い物はありません。");
+            s.row.insert("仕事内容".into(), work);
+            for id in ["aidem", "airwork", "jmty", "rikurozi"] {
+                let values = made(id, &s).0;
+                let all = values.values().cloned().collect::<Vec<_>>().join("\n");
+                let count = all.matches("本求人は").count();
+                assert_eq!(count, 1, "{id} {notice} {with_usual}");
+                assert_eq!(all.matches("依頼を受け").count().max(1), 1, "{id} {notice}");
+                assert!(all.contains("荷物を仕分けます。") && all.contains("重い物はありません。"));
+            }
+        }
+    }
+    // 案内にならない続きは、つながずに残す。
+    let (kept, agency) = split_agency("本求人は職業紹介事業者が\n運営する倉庫の仕事です");
+    assert!(kept.len() == 2 && agency.is_empty());
+}
+#[test]
+fn only_a_well_formed_permit_number_is_used() {
+    assert_eq!(
+        permit_number(" ００-ユ-００００００\n").as_deref(),
+        Some("00-ユ-000000")
+    );
+    for bad in ["", "00-派-000000", "00-ユ-00000", "許可番号 00-ユ-000000"] {
+        assert_eq!(permit_number(bad), None, "{bad}");
     }
 }
 /// 会社概要の電話・FAX と、除けなかった職業紹介の文は、残っていることを知らせる。
