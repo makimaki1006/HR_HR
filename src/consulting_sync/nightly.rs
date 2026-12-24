@@ -807,6 +807,8 @@ pub async fn run_once(
     if !cfg.live {
         return Ok(());
     }
+    // 別の機械で動かすときは、書く直前にもう一度アプリと比べる (組み立ての間にデプロイされたら書かない)
+    pre_write_check().await?;
     let left = until(Utc::now(), WRITE_END);
     if left.is_zero() {
         return Err(NightlyError::Stopped(
@@ -1054,6 +1056,7 @@ fn clients() -> Result<(HubSpotClient, std::sync::Arc<ZoomClient>), String> {
 const CODE_FILES: &[(&str, &[u8])] = &[
     ("calls.rs", include_bytes!("calls.rs")),
     ("deals.rs", include_bytes!("deals.rs")),
+    ("fake_hubspot.rs", include_bytes!("fake_hubspot.rs")),
     ("history.rs", include_bytes!("history.rs")),
     ("mail/ev.rs", include_bytes!("mail/ev.rs")),
     ("mail/mod.rs", include_bytes!("mail/mod.rs")),
@@ -1187,30 +1190,51 @@ pub fn spawn_worker() {
     }
 }
 
+/// アプリの `/health` と合わなかった理由。`sheet` はアプリの読むシートと書き先が違うとき
+#[derive(Debug, PartialEq)]
+pub struct AppMismatch {
+    pub msg: String,
+    pub sheet: bool,
+}
+
+impl AppMismatch {
+    fn new(msg: impl Into<String>) -> Self {
+        Self {
+            msg: msg.into(),
+            sheet: false,
+        }
+    }
+}
+
 /// アプリの `/health` の夜の更新の値と比べる。合わなければ理由 (書かずに止める)
 ///
 /// `spreadsheet_id` が `None` のとき (写しのシートへの試し書き) は、書き先のシートは比べない。
-pub fn check_app(app: &serde_json::Value, spreadsheet_id: Option<&str>) -> Result<(), String> {
-    let c = app
-        .get("consulting_sync")
-        .ok_or("アプリの /health に夜の更新の値がありません (アプリの版が古い)")?;
+pub fn check_app(app: &serde_json::Value, spreadsheet_id: Option<&str>) -> Result<(), AppMismatch> {
+    let c = app.get("consulting_sync").ok_or_else(|| {
+        AppMismatch::new("アプリの /health に夜の更新の値がありません (アプリの版が古い)")
+    })?;
     let code = c
         .get("code")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
     if code != code_version() {
-        return Err(format!(
+        return Err(AppMismatch::new(format!(
             "夜の更新のコードの版がアプリ ({code}) とこの機械 ({}) で違います (同じコミットから作り直す)",
             code_version()
-        ));
+        )));
     }
     if c.get("in_app").and_then(serde_json::Value::as_bool) != Some(false) {
-        return Err("アプリの中の定時の更新が動いています (二重に動かさない)".into());
+        return Err(AppMismatch::new(
+            "アプリの中の定時の更新が動いています (二重に動かさない)",
+        ));
     }
     if let Some(id) = spreadsheet_id {
         let tag = sheet_tag(id);
         if c.get("sheet").and_then(serde_json::Value::as_str) != Some(tag.as_str()) {
-            return Err("アプリが読むシートと、この機械の書き先のシートが違います".into());
+            return Err(AppMismatch {
+                msg: "アプリが読むシートと、この機械の書き先のシートが違います".into(),
+                sheet: true,
+            });
         }
     }
     Ok(())
@@ -1243,10 +1267,90 @@ async fn read_app_health(url: &str) -> Result<serde_json::Value, String> {
     Err(format!("アプリの /health を読めません: {last}"))
 }
 
+/// 読んで比べる (読めないのも合わないのと同じに扱う。書き先が違うのではない)
+async fn app_matches(url: &str, expect: Option<&str>) -> Result<(), AppMismatch> {
+    let v = read_app_health(url).await.map_err(AppMismatch::new)?;
+    check_app(&v, expect)
+}
+
+/// 別の機械で動かすとき、書く直前にもう一度アプリと比べるための値 (アプリの URL と、比べる書き先)。
+/// アプリの中で動かすときは入れない (比べない)
+static PRE_WRITE_CHECK: std::sync::OnceLock<(String, Option<String>)> = std::sync::OnceLock::new();
+
+/// 書く直前の確かめ。組み立ての 20〜30 分の間にアプリがデプロイされて版が変わっていたら書かない
+async fn pre_write_check() -> Result<(), NightlyError> {
+    let Some((url, expect)) = PRE_WRITE_CHECK.get() else {
+        return Ok(());
+    };
+    app_matches(url, expect.as_deref()).await.map_err(|m| {
+        NightlyError::Stopped(format!("書く直前にアプリと合いませんでした: {}", m.msg))
+    })
+}
+
+/// 起きた時刻で決める動き方
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Wake {
+    /// 火〜土の 0:00〜3:15 に起きた。夜の更新を回す
+    Night,
+    /// それ以外 (昼の Trigger Run など)。版を比べ、残ったロックを戻し、済んだかを見て終わる。書かない
+    Check,
+}
+
+pub fn wake_mode(now: DateTime<FixedOffset>) -> Wake {
+    if runs_on(now.date_naive()) && now.time() < hm(WRITE_END) {
+        Wake::Night
+    } else {
+        Wake::Check
+    }
+}
+
+/// 夜の周回を終えるかと、終えるときの (終了の番号, `CS_夜の記録` の結果, 理由)。続けるなら None
+fn night_end(w: &Worker, now: DateTime<FixedOffset>) -> Option<(i32, &'static str, String)> {
+    let today = now.date_naive();
+    if w.done == Some(today) && !w.broken {
+        return Some((0, night_log::DONE, String::new()));
+    }
+    let msg = || w.last_msg.clone().unwrap_or_default();
+    let tried = w.tries.as_ref().filter(|t| t.day == today);
+    if tried.is_some_and(|t| t.give_up || t.n >= MAX_ATTEMPTS) && !w.broken {
+        return Some((1, night_log::STOPPED, msg()));
+    }
+    let past_end = now.time() >= hm(WRITE_END);
+    let past_start = now.time() >= hm(LAST_START) && !w.broken && w.recover_due.is_none();
+    if !(past_end || past_start) {
+        return None;
+    }
+    Some(if w.broken {
+        (1, night_log::BROKEN, msg())
+    } else if tried.is_some() {
+        (1, night_log::STOPPED, msg())
+    } else if w.short_logged.is_some() {
+        (
+            1,
+            night_log::NOT_STARTED,
+            "メモリの空きが足りないまま 2:30 を過ぎた".to_string(),
+        )
+    } else if w.recover_due.is_some() {
+        (
+            1,
+            night_log::NOT_STARTED,
+            "残ったロックを片付けられないまま 3:15 を過ぎた".to_string(),
+        )
+    } else {
+        (
+            1,
+            night_log::NOT_STARTED,
+            "2:30 までに始められなかった".to_string(),
+        )
+    })
+}
+
 /// 夜だけ別の機械 (Render の cron job) で動かす。0:55 ごろに起こされ、1:00〜2:30 に始め、済むか 3:15 を過ぎたら終わる。
-/// 始める前にアプリの `/health` と比べ (形式の版・アプリの中で動いていないか・書き先)、合わなければ書かずに止まる。
-/// やり直し・メモリの確かめ・途中で止まった回の戻しは、アプリの中で回すときと同じ (`tick`)。
-/// 戻り値は終了の番号 (0 = 済んだ・今日は動かさない日、1 = 済まなかった・止めた、2 = 設定が足りない)
+/// 始める前にアプリの `/health` と比べ (コードの版・アプリの中で動いていないか・書き先)、合わなければ書かずに止まる。
+/// 書く直前にももう一度比べる。途中で機械ごと止まった回の残り (ロック) は、時刻を見る前に戻す (3:15〜5:00 は待つ)。
+/// 火〜土の 0:00〜3:15 以外に起きた回 (昼の Trigger Run) は、比べて・戻して・済んだかを見て終わる (表も `CS_夜の記録` も書かない)。
+/// やり直し・メモリの確かめは、アプリの中で回すときと同じ (`tick`)。
+/// 戻り値は終了の番号 (0 = 済んだ・今日は動かさない日・確かめの回で問題なし、1 = 済まなかった・止めた・合わない、2 = 設定が足りない)
 ///
 /// `trial` は写しのシートの ID (確かめ済み)。あれば、そのシートから読んでそのシートに書く (画面の読むシートには書かない)。
 pub async fn run_cron(trial: Option<String>) -> i32 {
@@ -1279,94 +1383,97 @@ pub async fn run_cron(trial: Option<String>) -> i32 {
         tracing::error!("consulting sync (cron): CONSULTING_SYNC_APP_URL が未設定 (アプリと版を比べられないので動かしません)");
         return 2;
     };
-    if !runs_on(woke.date_naive()) {
-        tracing::info!("consulting sync (cron): 今日は動かさない日です");
-        return 0;
-    }
+    let expect = if trial.is_some() {
+        None
+    } else {
+        Some(cfg.spreadsheet_id.clone())
+    };
     if let Some(id) = &trial {
         cfg.spreadsheet_id = id.clone();
         tracing::warn!(
             "consulting sync (cron): 写しのシートへの試し書きです (画面の読むシートには書きません)"
         );
     }
+    let mode = wake_mode(woke);
     let mut w = Worker::default();
-    if woke.time() >= hm(WRITE_END) {
-        tracing::warn!("consulting sync (cron): 書く段の時刻 (3:15) を過ぎているので動かしません");
-        let reason = "起きた時刻が 3:15 を過ぎていた".to_string();
-        log_night(&cfg, woke, night_log::NOT_STARTED, reason, &w).await;
+    if let Err(m) = app_matches(&url, expect.as_deref()).await {
+        tracing::error!("consulting sync (cron): 書かずに止めました: {}", m.msg);
+        // 書き先が画面の読むシートと違うときは、そのシートに記録しても画面に出ないので書かない
+        if mode == Wake::Night && !m.sheet {
+            log_night(&cfg, woke, night_log::NOT_STARTED, m.msg, &w).await;
+        }
         return 1;
     }
-    let expect = if trial.is_some() {
-        None
-    } else {
-        Some(cfg.spreadsheet_id.clone())
-    };
-    match read_app_health(&url)
-        .await
-        .and_then(|v| check_app(&v, expect.as_deref()))
-    {
-        Ok(()) => {}
-        Err(e) => {
-            tracing::error!("consulting sync (cron): 書かずに止めました: {e}");
-            log_night(&cfg, woke, night_log::NOT_STARTED, e, &w).await;
-            return 1;
+    let _ = PRE_WRITE_CHECK.set((url, expect));
+    // 途中で機械ごと止まった回の残りを、時刻を見る前に戻す (3:15〜5:00 は台帳が読むので戻さない)
+    if cfg.live {
+        if no_write_now(woke) {
+            tracing::warn!("consulting sync (cron): 3:15〜5:00 は残ったロックを見ません (5:00 を過ぎてから動かしてください)");
+        } else {
+            recover_lock(&cfg, &mut w).await;
         }
+    }
+    if mode == Wake::Check {
+        return check_only(&cfg, woke, &w).await;
+    }
+    if !runs_on(woke.date_naive()) {
+        tracing::info!("consulting sync (cron): 今日は動かさない日です");
+        return 0;
     }
     tracing::info!(
         live = cfg.live,
         temp_fs = super::temp_dir_fstype().as_deref().unwrap_or("-"),
         "consulting sync (cron): 夜の更新を始めます (1:00〜2:30 に始め、3:15 までに終える)"
     );
-    if cfg.live {
-        w.recover_due = Some(std::time::Instant::now());
-    }
+    // 始めた印。終わりに書き直す。機械ごと止まって書き直せなかったら、朝の画面に出る
+    log_night(&cfg, woke, night_log::RUNNING, String::new(), &w).await;
     loop {
         tick(&cfg, &hubspot, &zoom, &mut w).await;
         let now = Utc::now().with_timezone(&jst());
-        let today = now.date_naive();
-        if w.done == Some(today) && !w.broken {
-            log_night(&cfg, woke, night_log::DONE, String::new(), &w).await;
-            return 0;
-        }
-        let tried = w.tries.as_ref().filter(|t| t.day == today);
-        if tried.is_some_and(|t| t.give_up || t.n >= MAX_ATTEMPTS) && !w.broken {
-            tracing::error!("consulting sync (cron): 今夜はもう始めません (前の表のまま)");
-            let reason = w.last_msg.clone().unwrap_or_default();
-            log_night(&cfg, woke, night_log::STOPPED, reason, &w).await;
-            return 1;
-        }
-        let past_end = now.time() >= hm(WRITE_END);
-        let past_start = now.time() >= hm(LAST_START) && !w.broken && w.recover_due.is_none();
-        if past_end || past_start {
-            let (result, reason) = if w.broken {
-                (night_log::BROKEN, w.last_msg.clone().unwrap_or_default())
-            } else if tried.is_some() {
-                (night_log::STOPPED, w.last_msg.clone().unwrap_or_default())
-            } else if w.short_logged.is_some() {
-                (
-                    night_log::NOT_STARTED,
-                    "メモリの空きが足りないまま 2:30 を過ぎた".to_string(),
-                )
-            } else {
-                (
-                    night_log::NOT_STARTED,
-                    "2:30 までに始められなかった".to_string(),
-                )
-            };
-            if past_end {
-                tracing::error!(
-                    "consulting sync (cron): 3:15 を過ぎたので終わります (済んでいません)"
-                );
-            } else {
-                tracing::error!(
-                    "consulting sync (cron): 2:30 までに始められませんでした (前の表のまま)"
-                );
+        if let Some((code, result, reason)) = night_end(&w, now) {
+            match result {
+                night_log::DONE => tracing::info!("consulting sync (cron): 済みました"),
+                _ => {
+                    tracing::error!(result, reason = %reason, "consulting sync (cron): 今夜は済んでいません (前の表のまま)")
+                }
             }
             log_night(&cfg, woke, result, reason, &w).await;
-            return 1;
+            return code;
         }
         tokio::time::sleep(Duration::from_secs(60)).await;
     }
+}
+
+/// 昼に起きた回 (確かめの回)。表も `CS_夜の記録` も書かない
+async fn check_only(cfg: &Config, now: DateTime<FixedOffset>, w: &Worker) -> i32 {
+    tracing::info!("consulting sync (cron): 夜の更新の時間の外なので、確かめだけをします (アプリとの版は合っています)");
+    if w.broken || w.recover_due.is_some() {
+        tracing::error!("consulting sync (cron): 途中で止まった回の残りを戻せていません");
+        return 1;
+    }
+    let Some(sa) = GoogleSa::from_env() else {
+        return 0;
+    };
+    let api = GoogleSheets::new(sa, cfg.spreadsheet_id.clone());
+    match api.read(calls::STATE_TABLE).await {
+        Ok(v) => {
+            let (t, _) = writer::to_table(&v);
+            match state::decode_to_files(&t) {
+                Ok(s) if done_today(&s.through, now) => {
+                    tracing::info!("consulting sync (cron): 今日の分は済んでいます")
+                }
+                Ok(s) => tracing::info!(
+                    through = %s.through,
+                    "consulting sync (cron): 今日の分はまだ済んでいません"
+                ),
+                Err(e) => {
+                    tracing::warn!(error = %e, "consulting sync (cron): CS_日次状態 を読み解けません")
+                }
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "consulting sync (cron): CS_日次状態 を読めません"),
+    }
+    0
 }
 
 /// `CS_夜の記録` に書いてよい最後の時刻 (4:30 に台帳がシートを読むので、3:30 より前に終える)
@@ -1407,6 +1514,35 @@ async fn log_night(
     }
 }
 
+/// 残ったロックを見たあとの状態
+#[derive(Debug, PartialEq)]
+pub enum LockState {
+    /// ロックは無い・片付けた
+    Clear,
+    /// 途中で止まった回の残りを戻した・片付けた
+    Recovered(writer::Recovery),
+    /// まだ片付けられない (別の起動が書いている・読めない)。理由
+    Wait(String),
+}
+
+/// 残ったロックを見て、途中で止まった回なら戻す。戻したら `CS_夜の記録` の止まった夜の行も書き直す
+pub async fn recover_at<A: SheetApi>(api: &A, now: DateTime<Utc>) -> LockState {
+    match writer::recover(api, now).await {
+        Ok(writer::Recovery::NoLock) => LockState::Clear,
+        Ok(r @ (writer::Recovery::RolledBack | writer::Recovery::Cleaned)) => {
+            let at = now.with_timezone(&jst());
+            if let Err(e) = night_log::mark_recovered(api, at).await {
+                tracing::warn!(error = %e, "consulting sync: CS_夜の記録 を書き直せませんでした");
+            }
+            LockState::Recovered(r)
+        }
+        Ok(r @ (writer::Recovery::Busy | writer::Recovery::Foreign)) => {
+            LockState::Wait(format!("{r:?}"))
+        }
+        Err(e) => LockState::Wait(e.to_string()),
+    }
+}
+
 /// 残ったロックを見て、途中で止まった回なら戻す
 async fn recover_lock(cfg: &Config, w: &mut Worker) {
     let Some(sa) = GoogleSa::from_env() else {
@@ -1414,23 +1550,19 @@ async fn recover_lock(cfg: &Config, w: &mut Worker) {
         return;
     };
     let api = GoogleSheets::new(sa, cfg.spreadsheet_id.clone());
-    match writer::recover(&api, Utc::now()).await {
-        Ok(writer::Recovery::NoLock) => {
+    match recover_at(&api, Utc::now()).await {
+        LockState::Clear => {
             w.recover_due = None;
             w.broken = false;
         }
-        Ok(r @ (writer::Recovery::RolledBack | writer::Recovery::Cleaned)) => {
+        LockState::Recovered(r) => {
             tracing::warn!(result = ?r, "consulting sync: 途中で止まった回の残りを片付けました");
             crate::handlers::cs_dashboard::forget_cached_sheets().await;
             w.recover_due = None;
             w.broken = false;
         }
-        Ok(r @ (writer::Recovery::Busy | writer::Recovery::Foreign)) => {
-            tracing::warn!(result = ?r, "consulting sync: ロックが残っています。15 分後に見直します");
-            w.recover_due = Some(std::time::Instant::now() + RECOVER_EVERY);
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "consulting sync: 残ったロックを片付けられません。15 分後に見直します");
+        LockState::Wait(why) => {
+            tracing::warn!(why = %why, "consulting sync: ロックが残っています。15 分後に見直します");
             w.recover_due = Some(std::time::Instant::now() + RECOVER_EVERY);
         }
     }
@@ -1617,15 +1749,13 @@ mod tests {
         let v = code_version();
         let s = Some("s");
         assert!(check_app(&ok(false, v, "s"), s).is_ok());
-        assert!(check_app(&ok(true, v, "s"), s)
-            .unwrap_err()
-            .contains("二重"));
-        assert!(check_app(&ok(false, "古い版", "s"), s)
-            .unwrap_err()
-            .contains("版"));
-        assert!(check_app(&ok(false, v, "別"), s)
-            .unwrap_err()
-            .contains("シート"));
+        let e = check_app(&ok(true, v, "s"), s).unwrap_err();
+        assert!(e.msg.contains("二重") && !e.sheet);
+        let e = check_app(&ok(false, "古い版", "s"), s).unwrap_err();
+        assert!(e.msg.contains("版") && !e.sheet);
+        // 書き先が違うときは、その書き先に夜の記録も書かない
+        let e = check_app(&ok(false, v, "別"), s).unwrap_err();
+        assert!(e.msg.contains("シート") && e.sheet);
         assert!(check_app(&serde_json::json!({"status": "healthy"}), s).is_err());
         // 写しへの試し書きは書き先を比べないが、版と二重はいつも見る
         assert!(check_app(&ok(false, v, "別"), None).is_ok());
@@ -1661,6 +1791,80 @@ mod tests {
         assert_eq!(
             listed, found,
             "CODE_FILES に src/consulting_sync/ の .rs を全部並べる"
+        );
+    }
+
+    #[test]
+    fn 別の機械は火から土の3時15分までに起きた回だけ夜の更新を回す() {
+        let t = |s: &str| DateTime::parse_from_rfc3339(s).unwrap();
+        // 2026-12-24 は木曜、2026-12-28 は月曜
+        assert_eq!(wake_mode(t("2026-12-24T00:55:00+09:00")), Wake::Night);
+        assert_eq!(wake_mode(t("2026-12-24T03:14:00+09:00")), Wake::Night);
+        assert_eq!(wake_mode(t("2026-12-24T03:15:00+09:00")), Wake::Check);
+        assert_eq!(
+            wake_mode(t("2026-12-24T13:00:00+09:00")),
+            Wake::Check,
+            "昼の Trigger Run は確かめだけ"
+        );
+        assert_eq!(wake_mode(t("2026-12-28T00:55:00+09:00")), Wake::Check);
+    }
+
+    #[test]
+    fn 夜の周回の終わり方と記録() {
+        let t = |s: &str| DateTime::parse_from_rfc3339(s).unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let tries = |n: u32, give_up: bool| Tries {
+            day,
+            n,
+            ended: std::time::Instant::now(),
+            last: Ended::Other,
+            give_up,
+        };
+        let mut w = Worker::default();
+        // 始める前は続ける
+        assert_eq!(night_end(&w, t("2026-12-24T01:10:00+09:00")), None);
+        // 2:30 までに始められなければ「始めなかった」
+        let (code, r, why) = night_end(&w, t("2026-12-24T02:30:00+09:00")).unwrap();
+        assert_eq!((code, r), (1, night_log::NOT_STARTED));
+        assert!(why.contains("2:30"));
+        w.short_logged = Some(std::time::Instant::now());
+        assert!(night_end(&w, t("2026-12-24T02:30:00+09:00"))
+            .unwrap()
+            .2
+            .contains("メモリ"));
+        // 済んだ
+        w.done = Some(day);
+        assert_eq!(
+            night_end(&w, t("2026-12-24T01:40:00+09:00")),
+            Some((0, night_log::DONE, String::new()))
+        );
+        // 3 回失敗したら「書かずに止めた」と最後の理由
+        let mut w = Worker {
+            tries: Some(tries(MAX_ATTEMPTS, false)),
+            last_msg: Some("書いてはいけない理由: x".into()),
+            ..Worker::default()
+        };
+        assert_eq!(
+            night_end(&w, t("2026-12-24T02:10:00+09:00")),
+            Some((1, night_log::STOPPED, "書いてはいけない理由: x".into()))
+        );
+        // 1 回失敗して 2:30 を過ぎた
+        w.tries = Some(tries(1, false));
+        assert_eq!(
+            night_end(&w, t("2026-12-24T02:31:00+09:00")).unwrap().1,
+            night_log::STOPPED
+        );
+        // 書く途中で止まって戻せないまま 3:15 を過ぎた
+        w.broken = true;
+        w.recover_due = Some(std::time::Instant::now());
+        assert_eq!(
+            night_end(&w, t("2026-12-24T02:45:00+09:00")),
+            None,
+            "戻せるまで待つ"
+        );
+        assert_eq!(
+            night_end(&w, t("2026-12-24T03:15:00+09:00")).unwrap().1,
+            night_log::BROKEN
         );
     }
 

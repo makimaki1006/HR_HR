@@ -1897,3 +1897,62 @@ async fn collect_pmis(zoom: &ZoomClient) -> Result<(HashMap<String, String>, u32
     }
     Ok((out, n))
 }
+
+#[cfg(test)]
+mod assoc_tests {
+    use std::collections::{BTreeSet, HashMap, HashSet};
+
+    use serde_json::json;
+
+    use crate::consulting_sync::fake_hubspot::{start, FakeHubSpot};
+
+    #[tokio::test]
+    async fn 会社にだけ付いたメールは前の夜にシートに出ていた組だけ残す() {
+        let mut f = FakeHubSpot::default();
+        // 取引 11: 直接 201、担当者 21 の 202、会社 31 の 203 (前の夜に出ていた) と 204 (出ていない)
+        f.link("deals", "emails", "11", &["201"]);
+        f.link("deals", "contacts", "11", &["21"]);
+        f.link("contacts", "emails", "21", &["202"]);
+        f.link("deals", "companies", "11", &["31"]);
+        f.link("companies", "emails", "31", &["203", "204"]);
+        // 取引 12: 前の夜に何も出ていない。会社のメールは付けない
+        f.link("deals", "companies", "12", &["31"]);
+        for id in ["203", "204"] {
+            f.object(
+                "emails",
+                id,
+                json!({"hs_timestamp": "2026-12-01T00:00:00Z"}),
+            );
+        }
+        let (fake, client) = start(f).await;
+        let hs = super::Hs {
+            client: &client,
+            requests: std::cell::Cell::new(0),
+        };
+        let starts: HashMap<String, String> = [("11", "2026-11-01"), ("12", "2026-11-01")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let shown: HashMap<String, HashSet<String>> =
+            [("11".to_string(), HashSet::from(["203".to_string()]))].into();
+        let got = super::fetch_assoc(
+            &hs,
+            &["11".into(), "12".into()],
+            &starts,
+            "2026-12-24",
+            &shown,
+        )
+        .await
+        .unwrap();
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+        assert_eq!(got.get("11"), Some(&ids(&["201", "202", "203"])));
+        assert!(got.get("12").is_none_or(BTreeSet::is_empty), "{got:?}");
+        // 会社の関連は、前の夜に出ていた取引の分だけ読む
+        let company_reads = fake
+            .paths()
+            .iter()
+            .filter(|p| p.contains("/deals/companies/"))
+            .count();
+        assert_eq!(company_reads, 1);
+    }
+}

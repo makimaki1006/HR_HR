@@ -23,7 +23,7 @@ WORKDIR /app
 #
 # 仕組み: 中身が空の src/main.rs と src/lib.rs を置いて依存だけコンパイルする。
 #   - src/bin/ を置かないので、cargo のターゲット自動検出には何も引っかからない
-#   - ビルド対象を --bin consulting_sync に固定しているが、依存だけを作るのでダミーはこの 2 つで足りる
+#   - この段には src/bin/ が無いので、--bin consulting_sync ではなく --lib で依存だけを作る (bin を指すと「no bin target」で止まる)
 #     (cargo-chef を使わずに済むのはこのため。複数バイナリを全部ビルドするなら
 #      ダミーも全部用意する必要があり、その場合は cargo-chef の方が向く)
 #   - 最後の cargo clean -p はダミー本体の成果物だけを捨てる。依存 312 個は残る。
@@ -33,7 +33,7 @@ COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src \
     && echo 'fn main() {}' > src/main.rs \
     && : > src/lib.rs \
-    && cargo build --release --locked --bin consulting_sync \
+    && cargo build --release --locked --lib \
     && cargo clean --release -p rust_dashboard \
     && rm -rf src
 

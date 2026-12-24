@@ -779,14 +779,15 @@ pub(crate) fn factual_mtg<'a>(
 static NIGHT_LOG: std::sync::Mutex<Option<Arc<SheetData>>> = std::sync::Mutex::new(None);
 
 /// 直近の夜の更新がうまくいかなかったときの 1 行 (`consulting_sync::night_log::issue_text`)
-pub(crate) fn night_issue(today: NaiveDate) -> Option<String> {
+pub(crate) fn night_issue() -> Option<String> {
+    let now = (chrono::Utc::now() + chrono::Duration::hours(9)).naive_utc();
     let d = NIGHT_LOG.lock().ok()?.clone()?;
     let rows: Vec<Vec<String>> = d
         .rows
         .iter()
         .map(|r| r.iter().map(|c| c.to_string()).collect())
         .collect();
-    crate::consulting_sync::night_log::issue_text(&d.header, &rows, today)
+    crate::consulting_sync::night_log::issue_text(&d.header, &rows, now)
 }
 
 pub async fn load(client: &SheetsClient, store: &SheetStore) -> Result<Sheets> {

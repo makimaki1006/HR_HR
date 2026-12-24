@@ -592,6 +592,32 @@ fn retry_pending_from(rr: Option<&str>) -> Result<BTreeMap<String, String>, Stri
 
 /// C2 を作る (書かない)。`deals` は同じ回の C1 の `CS_取引`、`previous` は前回の表 (通話明細と `CS_メタ`)。
 /// `since` は検索の開始日 (日本時間)
+/// 取引の側から引く (電話, 取引) の組。取引に付いた電話と、取引の担当者 (コンタクト) に付いた電話だけ。
+/// 会社にだけ付いた電話は使わない (会社の関連は読まない)
+async fn deal_call_pairs(
+    hs: &mut Hs<'_>,
+    tracked: &[String],
+) -> Result<HashSet<(String, String)>, HubSpotError> {
+    let direct = hs.assoc("deals", "calls", tracked).await?;
+    let contacts = hs.assoc("deals", "contacts", tracked).await?;
+    let contact_ids = sorted(contacts.values().flatten().cloned().collect());
+    let contact_calls = hs.assoc("contacts", "calls", &contact_ids).await?;
+    let mut pairs: HashSet<(String, String)> = HashSet::new();
+    for (d, cs) in &direct {
+        for c in cs {
+            pairs.insert((c.clone(), d.clone()));
+        }
+    }
+    for (d, ps) in &contacts {
+        for p in ps {
+            for c in contact_calls.get(p).into_iter().flatten() {
+                pairs.insert((c.clone(), d.clone()));
+            }
+        }
+    }
+    Ok(pairs)
+}
+
 pub async fn build_c2(
     client: &HubSpotClient,
     zoom: &ZoomClient,
@@ -724,23 +750,7 @@ pub async fn build_c2(
             .map(|d| d.id.clone())
             .collect(),
     );
-    let direct = hs.assoc("deals", "calls", &tracked).await?;
-    let contacts = hs.assoc("deals", "contacts", &tracked).await?;
-    let contact_ids = sorted(contacts.values().flatten().cloned().collect());
-    let contact_calls = hs.assoc("contacts", "calls", &contact_ids).await?;
-    let mut pairs: HashSet<(String, String)> = HashSet::new();
-    for (d, cs) in &direct {
-        for c in cs {
-            pairs.insert((c.clone(), d.clone()));
-        }
-    }
-    for (d, ps) in &contacts {
-        for p in ps {
-            for c in contact_calls.get(p).into_iter().flatten() {
-                pairs.insert((c.clone(), d.clone()));
-            }
-        }
-    }
+    let pairs = deal_call_pairs(&mut hs, &tracked).await?;
     let ci = old.cols.iter().position(|c| c == "call_id");
     let sheet_calls: HashSet<&str> = old
         .rows
@@ -1312,6 +1322,38 @@ fn new_row_duplicates(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn 取引の側から引く電話は会社にだけ付いた電話を使わない() {
+        use crate::consulting_sync::fake_hubspot::{start, FakeHubSpot};
+        let mut f = FakeHubSpot::default();
+        // 取引 11: 直接の電話 101、担当者 21 の電話 102、会社 31 の電話 103 (会社にだけ付いている)
+        f.link("deals", "calls", "11", &["101"]);
+        f.link("deals", "contacts", "11", &["21"]);
+        f.link("contacts", "calls", "21", &["102"]);
+        f.link("deals", "companies", "11", &["31"]);
+        f.link("companies", "calls", "31", &["103"]);
+        // 取引 12: 会社にだけ電話がある
+        f.link("deals", "companies", "12", &["31"]);
+        let (fake, client) = start(f).await;
+        let mut hs = super::Hs {
+            client: &client,
+            requests: 0,
+        };
+        let got = super::deal_call_pairs(&mut hs, &["11".into(), "12".into()])
+            .await
+            .unwrap();
+        let want: std::collections::HashSet<(String, String)> = [("101", "11"), ("102", "11")]
+            .iter()
+            .map(|(c, d)| (c.to_string(), d.to_string()))
+            .collect();
+        assert_eq!(got, want);
+        assert!(
+            !fake.paths().iter().any(|p| p.contains("companies")),
+            "会社の関連は読まない: {:?}",
+            fake.paths()
+        );
+    }
+
     use super::*;
 
     #[test]

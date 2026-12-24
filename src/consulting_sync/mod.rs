@@ -6,6 +6,8 @@
 
 pub mod calls;
 pub mod deals;
+#[cfg(test)]
+pub(crate) mod fake_hubspot;
 pub mod history;
 pub mod mail;
 pub mod mtg;
