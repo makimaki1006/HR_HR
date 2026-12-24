@@ -499,9 +499,9 @@ fn head10(x: &str) -> String {
 
 /// 稼働中の本体取引の契約期間中の録画 → 稼働中の取引 (Python の `active_contract_uuids`)。
 /// `linked` は取引に結び付いた録画 (`nouhin_relink.jsonl` の行)
-pub fn active_contract_uuids(
+pub fn active_contract_uuids<'a>(
     deals: &[PDeal],
-    linked: &[Map<String, Value>],
+    linked: impl IntoIterator<Item = &'a Map<String, Value>>,
 ) -> Vec<(String, String)> {
     let by_id: HashMap<&str, &PDeal> = deals.iter().map(|d| (d.id.as_str(), d)).collect();
     let kyoten = |did: &str| -> String {
@@ -575,8 +575,11 @@ pub struct Vtt {
 }
 
 /// 試しのときだけ残すもの (渡した文と受け取った JSON。実データなのでリポジトリの外に置く)
+#[derive(Debug)]
 pub struct Capture {
     pub uuid: String,
+    /// 文字起こし (VTT を本文にしたもの)
+    pub transcript: String,
     pub prompt: String,
     pub raw: Option<Map<String, Value>>,
 }
@@ -597,10 +600,14 @@ pub struct MinutesOutcome {
     pub capture: Vec<Capture>,
 }
 
+#[derive(Clone, Copy)]
 pub struct MinutesConfig {
     pub limit: usize,
     pub workers: usize,
+    /// この時刻を過ぎたら新しい件を投げない
     pub stop_at: Option<Instant>,
+    /// この時刻を過ぎたら、読んでいる途中の件も待たずに終える (その件は次の夜に読む)
+    pub hard_stop: Option<Instant>,
     pub capture: bool,
 }
 
@@ -692,13 +699,14 @@ async fn one(
         return One::Stopped("件数の上限".into());
     }
     let utt = utterances(&text);
-    drop(text);
+    let kept = if cfg.capture { text } else { String::new() };
     let prompt = build_prompt(&row, &number_transcript(&utt));
     let t1 = Instant::now();
     let res = mm.call_checked(&prompt, INSTRUCTION, &KEYS, TIMEOUT).await;
     let cap = |raw: Option<&Map<String, Value>>| {
         cfg.capture.then(|| Capture {
             uuid: uuid.clone(),
+            transcript: kept.clone(),
             prompt: prompt.clone(),
             raw: raw.cloned(),
         })
@@ -760,7 +768,18 @@ pub async fn run(
         Some((_, n)) => *n += 1,
         None => out.skipped.push((why, 1)),
     };
-    while let Some(r) = stream.next().await {
+    loop {
+        let r = match cfg.hard_stop {
+            Some(t) => tokio::select! {
+                r = stream.next() => r,
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(t)) => {
+                    out.stopped = Some("夜の更新の残り時間 (読んでいる途中の件は次の夜に読む)".into());
+                    break;
+                }
+            },
+            None => stream.next().await,
+        };
+        let Some(r) = r else { break };
         match r {
             One::Done(v, c, vtt) => {
                 out.results.push(*v);
