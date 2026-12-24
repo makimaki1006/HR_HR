@@ -96,7 +96,7 @@ impl Source {
         self
     }
     /// お客様の直接の募集として載せるための写し。機械で確かに言えるものだけを直す。
-    /// 職業紹介・応募受付の案内の行を除き、欄の値の「職業紹介（正社員）」はかっこの中にする。
+    /// 職業紹介・応募受付の案内の行と、同じ欄にある紹介会社の側の行（[`agency_aside`]）を除き、欄の値の「職業紹介（正社員）」はかっこの中にする。
     /// 文の途中に残った言葉は書き換えず、[`direct_checks`] で人に直してもらう。
     fn as_direct(&self) -> Self {
         static KIND: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -129,6 +129,8 @@ impl Source {
             let (kept, agency) = split_agency(value);
             let text = kept
                 .into_iter()
+                // 紹介会社の案内のひとかたまりにある行だけを除く。ほかの欄の同じ言葉は、お客様の説明かもしれない。
+                .filter(|l| agency.is_empty() || !agency_aside(l, own.as_deref()))
                 .map(|l| {
                     let l = KIND.replace(l, "$1$2");
                     ASIDE.replace_all(&l, aside).into_owned()
@@ -824,6 +826,32 @@ fn agency_line(line: &str) -> bool {
     });
     AGENCY.is_match(&plain(line))
 }
+/// 応募受付・職業紹介の案内と同じ欄にある、紹介会社の側の行か。`own` はお客様の会社の名前（[`plain`] で比べる形）。
+/// 「当社は採用コンサルタント会社として…求人を出稿しております」のような自己紹介は、立場と、求人を出していることの
+/// 両方が書かれているときだけ。「雇用主：○○株式会社」は、名前だけの行で、お客様の会社の名前と食い違わないときだけ。
+fn agency_aside(line: &str, own: Option<&str>) -> bool {
+    static INTRO: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^(?:当社|弊社|私たち|私ども|当方)は、?.{0,20}(?:採用コンサル|採用支援|採用代行|求人広告|求人代理)",
+            r".{0,20}(?:として|で|であり)、?.{0,40}(?:求人|募集).{0,10}(?:出稿|掲載|代行|代理)",
+            r"[^、]{0,12}(?:ます|です)$"
+        ))
+        .expect("regex")
+    });
+    static EMPLOYER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"^雇用主:((?:株式会社|有限会社|合同会社)[^、,:()]{1,30}|[^、,:()]{1,30}(?:株式会社|有限会社|合同会社))$",
+        )
+        .expect("regex")
+    });
+    // 2 文以上ある行は、お客様の言葉が混ざることがあるので消さない。
+    let one = !line.trim().trim_end_matches('。').contains('。');
+    let line = plain(line);
+    one && INTRO.is_match(&line)
+        || EMPLOYER
+            .captures(&line)
+            .is_some_and(|m| own.is_none_or(|own| own == &m[1]))
+}
 /// 文を、案内の行を除いた行と、案内の行に分ける。「…職業紹介事業者が」で改行された案内は、
 /// 次の行とつないで案内になるときだけ、1 つの案内として除く。
 fn split_agency(text: &str) -> (Vec<&str>, Vec<String>) {
@@ -876,9 +904,21 @@ fn direct_checks(source: &Source, value: &str) -> Vec<Check> {
         ))
         .expect("regex")
     });
+    // よその会社の求人を出している側の文。元が職業紹介の求人なら、お客様の言葉ではない。
+    static POSTER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?:求人|募集)(?:広告|情報)?(?:を|の)?\s*(?:出稿|代理掲載|代行掲載|掲載代行)",
+            r"|(?:当社|弊社|私たち|私ども|当方).{0,40}(?:採用コンサル|採用支援|採用代行|求人広告|求人代理)",
+            r".{0,60}(?:求人|募集).{0,15}(?:掲載|代行|代理|代わ|預か|紹介)"
+        ))
+        .expect("regex")
+    });
     static MAYBE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"職業紹介|人材紹介|[0-9]{2}\s*-\s*ユ\s*-\s*[0-9]{6}|雇用主")
-            .expect("regex")
+        regex::Regex::new(concat!(
+            r"職業紹介|人材紹介|[0-9]{2}\s*-\s*ユ\s*-\s*[0-9]{6}|雇用主",
+            r"|(?:採用|求人|募集|掲載)企業|採用コンサル|採用支援|採用代行|求人代理"
+        ))
+        .expect("regex")
     });
     let Some(direct) = &source.direct else {
         return Vec::new();
@@ -902,14 +942,14 @@ fn direct_checks(source: &Source, value: &str) -> Vec<Check> {
             .agencies
             .iter()
             .any(|name| plain(line).contains(short(&plain(name))));
-        if named || LEFT.is_match(&text) {
+        if named || LEFT.is_match(&text) || direct.referred && POSTER.is_match(&text) {
             out.push(Check {
-                text: format!("お客様の直接の募集として載せるので、職業紹介の言葉や紹介会社の名前は書けません。人が直してください：「{}」", quote(line)),
+                text: format!("お客様の直接の募集として載せるので、職業紹介の言葉や、紹介会社の名前・立場の文は書けません。人が直してください：「{}」", quote(line)),
                 stop: true,
             });
         } else if direct.referred && MAYBE.is_match(&text) {
             out.push(Check {
-                text: format!("お客様の事業の説明か、職業紹介の案内の残りかを確かめてください。案内の残りなら消してください：「{}」", quote(line)),
+                text: format!("お客様の事業の説明か、紹介会社の立場の文の残りかを確かめてください。残りなら消すか、お客様の言葉に直してください：「{}」", quote(line)),
                 stop: false,
             });
         }
@@ -1651,7 +1691,7 @@ pub fn review(
                 checks.extend(direct_checks(source, &value));
                 if outdated && f.key == "job_type" {
                     checks.push(Check {
-                        text: "この案は、職業紹介として載せる前の決まりで作ったものです。「元の求人から作り直す」を押してください。".into(),
+                        text: "AirWork は、お客様の直接の募集として載せることになりました。この案は、職業紹介の求人として作ったものなので使えません。「元の求人から作り直す」を押してください。".into(),
                         stop: true,
                     });
                 }

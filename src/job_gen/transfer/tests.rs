@@ -2007,7 +2007,7 @@ fn airwork_stops_at_placement_words_it_cannot_remove() {
         let (values, mut fields) = made("airwork", &s);
         assert!(values["description"].contains(text), "{text}");
         let field = fields.remove("description").unwrap();
-        let of = |c: &&String| c.contains("職業紹介の");
+        let of = |c: &&String| c.contains("紹介会社の");
         (
             field.stops.iter().filter(of).count(),
             field.checks.iter().filter(of).count(),
@@ -2022,6 +2022,8 @@ fn airwork_stops_at_placement_words_it_cannot_remove() {
         "面接は株式会社見本紹介が案内します。",
         "面接は見本紹介の担当が案内します。",
         "この求人は職業紹介事業者が\n紹介します。",
+        "弊社は採用支援を行っており、企業様に代わって求人を掲載しています。",
+        "物流の求人を出稿している会社です。",
     ] {
         let (stop, _, said) = stops(&s, text);
         assert_eq!(stop, 1, "{text}: {said}");
@@ -2031,6 +2033,9 @@ fn airwork_stops_at_placement_words_it_cannot_remove() {
     for text in [
         "事業内容：人材紹介業",
         "有料職業紹介事業許可番号：11-ユ-111111",
+        "当社は採用支援の会社です。営業の仲間を募集します。",
+        "手当は採用企業の規定によります。",
+        "雇用主：株式会社見本物流",
     ] {
         let (stop, check, said) = stops(&s, text);
         assert_eq!((stop, check), (0, 1), "{text}: {said}");
@@ -2049,6 +2054,50 @@ fn airwork_stops_at_placement_words_it_cannot_remove() {
     own.row
         .insert("自由項目3の内容".into(), "会社名：株式会社見本紹介".into());
     assert_eq!(stops(&own, "株式会社見本紹介の倉庫です。").0, 0);
+}
+/// 案内と同じ欄にある、紹介会社の自己紹介と「雇用主：」だけの行は除く。形が違えば残して人に見せる。
+#[test]
+fn airwork_drops_the_agencys_own_lines_beside_its_notice() {
+    let flow = |kind: &str, line: &str| {
+        let mut s = agency_source();
+        s.row.insert("雇用形態".into(), kind.into());
+        let text =
+            format!("面接1回\n{line}\n※株式会社見本紹介で応募受付\n※応募書類は返却しません。");
+        s.row.insert("応募後のプロセス".into(), text);
+        let (values, fields) = made("airwork", &s);
+        (
+            values["selection_flow"].clone(),
+            fields["selection_flow"].stops.len(),
+            fields["selection_flow"].checks.len(),
+        )
+    };
+    let rest = "面接1回\n※応募書類は返却しません。".to_owned();
+    for kind in ["職業紹介（正社員）", "正社員"] {
+        for line in [
+            "※当社は採用コンサルタント会社として製造の求人を出稿しております。",
+            "弊社は、採用支援会社として、各社の求人を掲載しています",
+            "※雇用主：見本物流株式会社",
+        ] {
+            assert_eq!(flow(kind, line), (rest.clone(), 0, 0), "{kind} {line}");
+        }
+        // 消してよいと言い切れないものは残し、止めるか確かめてもらう。
+        for (line, stop) in [
+            (
+                "※当社は採用支援会社です。求人の掲載は企業様に代わって行い、募集を代行しています。",
+                1,
+            ),
+            ("※雇用主：別の会社株式会社", 0),
+            ("※雇用主：見本物流株式会社、勤務先は本社です。", 0),
+        ] {
+            let (value, stops, checks) = flow(kind, line);
+            assert!(value.contains(line), "{kind} {line}");
+            assert_eq!((stops, checks), (stop, 1), "{kind} {line}");
+        }
+        // お客様の会社の言葉は消さず、聞きもしない。
+        let line = "※当社の採用担当よりご連絡します。";
+        let (value, stops, checks) = flow(kind, line);
+        assert!(value.contains(line) && stops + checks == 0, "{kind}");
+    }
 }
 /// 職業紹介として載せる決まりで作った AirWork の案は、作り直すまで進ませない。
 #[test]
