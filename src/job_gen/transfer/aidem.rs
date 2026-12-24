@@ -25,11 +25,11 @@ pub(super) static MEDIUM: Medium = Medium {
     rules,
     cross: |_| Vec::new(),
     writes,
-    placement: Placement {
+    placement: Some(Placement {
         fields: &[],
         text: "VAL20",
         permit: true,
-    },
+    }),
     covers: &[
         "案件名", "雇用形態", "最寄り駅", "通勤経路", "仕事内容", "勤務時間", "応募資格", "受動喫煙対策",
         "受動喫煙についての補足情報", "キャッチコピー", "メリット", "画像1", "画像2", "画像3", "応募方法",
