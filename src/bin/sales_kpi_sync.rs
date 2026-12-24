@@ -6,7 +6,8 @@
 //!     [--redo-days N] [--allow-other-writer] [--dump 出力.json]
 //! ```
 //!
-//! 既定は書かない (`--live` のときだけ書く)。`--redo-days 14` で定時の便と同じく、直近 14 日の
+//! 既定は書かない (`--live` のときだけ書く)。架電の日は `--kaden-from` (省くと昨日) から
+//! `--kaden-to` (省くと今日) まで。`--redo-days 14` で定時の便と同じく、直近 14 日の
 //! 取れていない日・途中の日も取り直す (既定は 0 = 指定した日だけ)。`--allow-other-writer` は
 //! 別の書き手 (Actions) が書いた後でも止めない (止まっていることを確かめたときだけ)。`--dump` は書くはずだった表を JSON に出す
 //! (実データが入るので、リポジトリの外に置く)。設定は `sales_kpi_sync::Config::read` と同じ環境変数。
@@ -51,10 +52,8 @@ async fn main() {
         let from = value("--kaden-from")
             .map(|s| day(&s))
             .unwrap_or(today - Duration::days(1));
-        let to = value("--kaden-to")
-            .map(|s| day(&s))
-            .or_else(|| value("--kaden-from").map(|s| day(&s)))
-            .unwrap_or(today);
+        // 終わりの日を省いたら今日まで (--kaden-from だけでも)
+        let to = value("--kaden-to").map(|s| day(&s)).unwrap_or(today);
         let mut v = Vec::new();
         let mut d = from;
         while d <= to {

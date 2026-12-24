@@ -1,22 +1,27 @@
-.ar-main { max-width: 1240px; margin: 0 auto; padding: 16px 0; min-height: calc(100dvh - 140px); box-sizing: border-box; }
-.ar-main header { display: flex; justify-content: space-between; align-items: end; gap: 12px; }
-.ar-main h1 { margin: 0 0 4px; font-size: 22px; }
-.ar-sub { margin: 4px 0 0; font-size: 13px; color: #52697a; }
-.ar-scroll { overflow-x: auto; margin-top: 12px; background: #fff; border: 1px solid #d4dfe7; border-radius: 8px; }
-.ar-table { width: 100%; border-collapse: collapse; font-size: 14px; color: #223746; }
-.ar-table th, .ar-table td { padding: 12px 14px; text-align: left; vertical-align: top; border-bottom: 1px solid #e3ebf0; }
-.ar-table thead th { font-size: 12px; font-weight: 600; color: #52697a; white-space: nowrap; }
-.ar-table tbody th { font-weight: 400; min-width: 220px; overflow-wrap: anywhere; }
-.ar-table tbody tr:last-child > * { border-bottom: 0; }
-.ar-table small { display: block; margin-top: 4px; font-size: 12px; color: #52697a; overflow-wrap: anywhere; }
-.ar-nowrap { white-space: nowrap; }
-.ar-count { font-size: 18px; font-weight: 700; }
+.arp-main { max-width: 1240px; margin: 0 auto; padding: 16px 20px; min-height: calc(100dvh - 140px); box-sizing: border-box; }
+.arp-main header { display: flex; justify-content: space-between; align-items: end; gap: 12px; }
+.arp-main h1 { margin: 0 0 4px; font-size: 22px; }
+.arp-sub { margin: 4px 0 0; font-size: 13px; color: #52697a; }
+.arp-scroll { overflow-x: auto; margin-top: 12px; background: #fff; border: 1px solid #d4dfe7; border-radius: 8px; }
+/* 列の幅を決めて、長い案件名や件名は折り返す。「報告する」の列が、横に動かさなくても見えるようにする */
+.arp-table { width: 100%; min-width: 960px; table-layout: fixed; border-collapse: collapse; font-size: 14px; color: #223746; }
+.arp-table th, .arp-table td { padding: 12px 14px; text-align: left; vertical-align: top; border-bottom: 1px solid #e3ebf0; }
+.arp-col-deal { width: 23%; }
+.arp-col-owner { width: 124px; }
+.arp-col-count { width: 172px; }
+.arp-col-links { width: 208px; }
+.arp-table .jc-out { display: inline; white-space: normal; }
+.arp-table thead th { font-size: 12px; font-weight: 600; color: #52697a; white-space: nowrap; }
+.arp-table tbody th { font-weight: 400; overflow-wrap: anywhere; }
+.arp-table tbody tr:last-child > * { border-bottom: 0; }
+.arp-table small { display: block; margin-top: 4px; font-size: 12px; color: #52697a; overflow-wrap: anywhere; }
+.arp-nowrap { white-space: nowrap; }
+.arp-count { font-size: 18px; font-weight: 700; }
 /* 状態は色だけに頼らず、言葉と枠の形（太い枠＝記録なし、点線＝不明）で分ける */
-.ar-state { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 13px; font-weight: 600; border: 1px solid #b6c7d3; background: #f4f8fa; }
-.ar-state.is-unknown { border: 1px dashed #b45f06; background: #fff7ed; color: #8a4b08; }
-.ar-state.is-missing { border: 2px solid #b45f06; background: #fff7ed; color: #8a4b08; }
-.ar-updating { margin: 12px 0 0; padding: 10px 12px; border: 1px solid #94a3b8; border-radius: 6px; background: #f8fafc; color: #334155; font-size: 14px; }
-.ar-stale { margin: 12px 0 0; padding: 10px 12px; border: 2px solid #b45f06; border-radius: 6px; background: #fff7ed; color: #6b3a06; font-size: 14px; }
-.ar-links { display: grid; gap: 8px; justify-items: start; white-space: nowrap; }
-.ar-problem { white-space: normal; max-width: 260px; }
-.ar-line-failed { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.arp-state { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 13px; font-weight: 600; border: 1px solid #b6c7d3; background: #f4f8fa; }
+.arp-state.is-unknown { border: 1px dashed #b45f06; background: #fff7ed; color: #8a4b08; }
+.arp-state.is-missing { border: 2px solid #b45f06; background: #fff7ed; color: #8a4b08; }
+.arp-updating { margin: 12px 0 0; padding: 10px 12px; border: 1px solid #94a3b8; border-radius: 6px; background: #f8fafc; color: #334155; font-size: 14px; }
+.arp-stale { margin: 12px 0 0; padding: 10px 12px; border: 2px solid #b45f06; border-radius: 6px; background: #fff7ed; color: #6b3a06; font-size: 14px; }
+.arp-links { display: grid; gap: 8px; justify-items: start; }
+.arp-line-failed { display: flex; flex-wrap: wrap; gap: 4px 16px; }

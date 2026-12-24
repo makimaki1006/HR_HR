@@ -500,6 +500,8 @@ pub(crate) fn freshen(mut v: Value, sheets: &Sheets, today: NaiveDate) -> Value 
     let age = super::generated_age_days(&sheets.meta, today);
     if let Some(m) = v.get_mut("meta").and_then(Value::as_object_mut) {
         super::freshness_watchdog::add_meta(m);
+        // 日ごとの台帳 (応募・面接・採用) が止まっていないか
+        crate::consulting_snapshot::add_meta(m);
         // 依頼日を全画面で同じJSTの今日と比べられるようにする。
         m.insert("today".into(), json!(today.to_string()));
         m.insert(
