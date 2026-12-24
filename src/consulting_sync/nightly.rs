@@ -4,9 +4,9 @@
 //! (それ以外は作って数えるだけ)。書き先は `CONSULTING_SPREADSHEET_ID` の専用のシートだけで、無いとき・
 //! `SPREADSHEET_ID` (今の共通のシート) と同じとき・書き先だけ別 (`CONSULTING_WRITE_SPREADSHEET_ID`) のときは始めない。
 //!
-//! 時刻: 日本時間の火〜土の 2:00〜3:30 に始める (Python の夜の更新は月〜金の 21:30 で、同じ夜を受け持つ)。
-//! 営業KPI の同期 (6:30・18:00) とコンサルKPI の台帳 (4:30) に重ならないよう、読み取りと組み立ては 80 分か 4:05 の
-//! 早い方で打ち切り、書く段は 4:20 を過ぎたら次の表に進まず戻す。
+//! 時刻: 日本時間の火〜土の 2:00〜2:30 に始める (Python の夜の更新は月〜金の 21:30 で、同じ夜を受け持つ)。
+//! 3:30〜5:00 はシートに書かない (朝 4:30 にコンサルKPI の台帳がシートを読むため)。読み取りと組み立ては 80 分か 3:05 の
+//! 早い方で打ち切り、書く段は 3:15 を過ぎたら次の表に進まず戻す。途中で止まった回の残りを戻すのも 3:30〜5:00 は待つ。
 //!
 //! やり直し: 間隔は前の回が終わった時刻から 15 分 (書いてはいけない理由で止めた回は 45 分)、1 晩 3 回まで。
 //! - 始める前にアプリのメモリを測り、上限まで `CONSULTING_SYNC_MEM_HEADROOM_MB` (既定 800MB) の空きが無ければ始めない
@@ -43,11 +43,13 @@ use crate::hubspot::{HubSpotClient, HubSpotError};
 pub const META: &str = "CS_メタ";
 const AT: (u32, u32) = (2, 0);
 /// これより後には始めない
-const LAST_START: (u32, u32) = (3, 30);
+const LAST_START: (u32, u32) = (2, 30);
 /// 読み取りと組み立てはこの時刻で打ち切る (80 分より早ければ)
-const BUILD_END: (u32, u32) = (4, 5);
+const BUILD_END: (u32, u32) = (3, 5);
 /// 書く段はこの時刻を過ぎたら次の表に進まない (4:30 の台帳の前に終える)
-const WRITE_END: (u32, u32) = (4, 20);
+const WRITE_END: (u32, u32) = (3, 15);
+/// シートに書かない時間帯 (朝 4:30 に台帳がシートを読む)。この間は残りの戻しも待つ
+const NO_WRITE: ((u32, u32), (u32, u32)) = ((3, 30), (5, 0));
 /// やり直しの間隔 (前の回が終わった時刻から)
 const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
 /// 書いてはいけない理由で止めた回のあとの間隔
@@ -140,7 +142,12 @@ fn until(from: DateTime<Utc>, at: (u32, u32)) -> Duration {
     (end - local).to_std().unwrap_or(Duration::ZERO)
 }
 
-/// 今が始めてよい時刻か (曜日・2:00〜3:30)
+/// 今がシートに書かない時間帯 (3:30〜5:00) か
+pub fn no_write_now(now: DateTime<FixedOffset>) -> bool {
+    now.time() >= hm(NO_WRITE.0) && now.time() < hm(NO_WRITE.1)
+}
+
+/// 今が始めてよい時刻か (曜日・2:00〜2:30)
 pub fn in_window(now: DateTime<FixedOffset>) -> bool {
     runs_on(now.date_naive()) && now.time() >= hm(AT) && now.time() < hm(LAST_START)
 }
@@ -541,9 +548,9 @@ pub async fn build(
         })?;
     super::mark("read.tables");
     let mut previous = Previous::default();
-    let mut digests: BTreeMap<String, (String, Vec<bool>)> = BTreeMap::new();
+    let mut digests: BTreeMap<String, (String, Vec<bool>, usize)> = BTreeMap::new();
     for (name, r) in reads {
-        digests.insert(name.clone(), (r.digest, r.numeric));
+        digests.insert(name.clone(), (r.digest, r.numeric, r.chars));
         if name == META {
             previous.read_meta(&r.table);
         }
@@ -709,15 +716,16 @@ pub async fn build(
     let plan = tables
         .into_iter()
         .map(|(name, table)| {
-            let (baseline, numeric) = match digests.get(&name) {
-                Some((d, n)) => (Some(d.clone()), n.clone()),
-                None => (None, Vec::new()),
+            let (baseline, numeric, prev_chars) = match digests.get(&name) {
+                Some((d, n, c)) => (Some(d.clone()), n.clone(), *c),
+                None => (None, Vec::new(), 0),
             };
             Planned {
                 name,
                 table,
                 numeric,
                 baseline,
+                prev_chars,
             }
         })
         .collect();
@@ -793,7 +801,13 @@ pub async fn run_once(
     if !cfg.live {
         return Ok(());
     }
-    let deadline = std::time::Instant::now() + until(Utc::now(), WRITE_END);
+    let left = until(Utc::now(), WRITE_END);
+    if left.is_zero() {
+        return Err(NightlyError::Stopped(
+            "書く段の時刻 (3:15) を過ぎたので書きません (前の表のまま)".into(),
+        ));
+    }
+    let deadline = std::time::Instant::now() + left;
     let (result, write_secs, write_peak) = measure_write(writer::commit(
         &api,
         &built.plan,
@@ -1047,7 +1061,7 @@ pub fn spawn_worker() {
     tracing::info!(
         live = cfg.live,
         temp_fs = super::temp_dir_fstype().as_deref().unwrap_or("-"),
-        "consulting sync: 定時の更新を始めます (火〜土 2:00〜3:30)"
+        "consulting sync: 定時の更新を始めます (火〜土 2:00〜2:30)"
     );
     // C3・C4 はスレッドをまたげない値 (RefCell) を持つので、専用のスレッドの 1 本の実行器で回す
     let spawned = std::thread::Builder::new()
@@ -1112,12 +1126,14 @@ async fn recover_lock(cfg: &Config, w: &mut Worker) {
 
 async fn tick(cfg: &Config, hubspot: &HubSpotClient, zoom: &ZoomClient, w: &mut Worker) {
     let Some(_guard) = Guard::take() else { return };
+    let now = Utc::now().with_timezone(&jst());
+    // 戻すのもシートに書くので、3:30〜5:00 は待つ (時刻が過ぎたら次の周回で見る)
     if w.recover_due
         .is_some_and(|t| t <= std::time::Instant::now())
+        && !no_write_now(now)
     {
         recover_lock(cfg, w).await;
     }
-    let now = Utc::now().with_timezone(&jst());
     let today = now.date_naive();
     if w.broken || w.done == Some(today) || !in_window(now) {
         return;
@@ -1281,8 +1297,12 @@ mod tests {
         let t = |s: &str| DateTime::parse_from_rfc3339(s).unwrap();
         // 2026-12-24 は木曜
         assert!(in_window(t("2026-12-24T02:10:00+09:00")));
-        assert!(in_window(t("2026-12-24T03:29:00+09:00")));
-        assert!(!in_window(t("2026-12-24T03:30:00+09:00")));
+        assert!(in_window(t("2026-12-24T02:29:00+09:00")));
+        assert!(!in_window(t("2026-12-24T02:30:00+09:00")));
+        assert!(no_write_now(t("2026-12-24T03:30:00+09:00")));
+        assert!(no_write_now(t("2026-12-24T04:59:00+09:00")));
+        assert!(!no_write_now(t("2026-12-24T05:00:00+09:00")));
+        assert!(!no_write_now(t("2026-12-24T03:29:00+09:00")));
         assert!(!in_window(t("2026-12-24T01:59:00+09:00")));
         assert!(
             !in_window(t("2026-12-28T02:10:00+09:00")),
@@ -1291,14 +1311,14 @@ mod tests {
         let now = t("2026-12-24T02:30:00+09:00");
         assert!(done_today("2026-12-24T02:05:00+09:00", now));
         assert!(!done_today("2026-12-23T21:30:00+09:00", now));
-        // 組み立ては 4:05、書く段は 4:20 まで (4:30 の台帳の前)
+        // 組み立ては 3:05、書く段は 3:15 まで (3:30〜5:00 は書かない)
         let u = |s: &str| t(s).with_timezone(&Utc);
         assert_eq!(
-            until(u("2026-12-24T03:30:00+09:00"), BUILD_END),
+            until(u("2026-12-24T02:30:00+09:00"), BUILD_END),
             Duration::from_secs(35 * 60)
         );
         assert_eq!(
-            until(u("2026-12-24T04:25:00+09:00"), WRITE_END),
+            until(u("2026-12-24T03:20:00+09:00"), WRITE_END),
             Duration::ZERO
         );
     }
