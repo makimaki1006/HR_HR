@@ -922,6 +922,7 @@ fn window_text(w: &applied::AppliedWindow) -> String {
 fn from_applied(a: AppliedAnswer) -> AskAnswerResponse {
     let (status, sentences) = if a.owner_choices.is_empty() {
         let mut sentences = applied_sentences(&a);
+        sentences.extend(machine_sentence(&a));
         sentences.extend(a.warning.clone());
         (AskStatus::Ready, sentences)
     } else {
@@ -959,6 +960,15 @@ fn relaxed_sentence(a: &AppliedAnswer) -> Option<String> {
         "条件の読み違いがないかを確かめてください。{}です（契約が終わった先も含む数）。",
         parts.join("、")
     ))
+}
+/// 機械・設備の運転を、聞かれた職種に含めなかったこと。1 件も無ければ言わない。
+fn machine_sentence(a: &AppliedAnswer) -> Option<String> {
+    (a.machine_listings > 0).then(|| {
+        format!(
+            "機械・設備・施設の運転の求人（{}求人）は含めていません。見るときは「設備運転」「クレーン運転手」のように聞いてください。",
+            commas(a.machine_listings)
+        )
+    })
 }
 fn applied_sentences(a: &AppliedAnswer) -> Vec<String> {
     if a.rows.is_empty() {

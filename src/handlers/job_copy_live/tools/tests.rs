@@ -298,6 +298,7 @@ async fn conditions_are_checked_against_the_known_lists() {
     })
     .await;
     assert_eq!((a.rows.len(), a.unused.len()), (0, 0));
+    assert_eq!(a.machine_listings, 0);
     let a = run(AppliedQuery {
         company: word("架空運輸7803"),
         occupation: word("運転手"),
@@ -442,4 +443,43 @@ async fn a_few_replaced_listings_do_not_make_an_old_index_ready() {
     };
     assert!(!has_tool_columns(&index(0)) && !has_tool_columns(&index(2)));
     assert!(has_tool_columns(&index(25)));
+}
+
+/// ドライバーから外した機械の運転の求人は、応募があり、ほかの条件に合うものだけを数えて知らせる。
+#[tokio::test]
+async fn left_out_machine_jobs_are_counted_within_the_other_conditions() {
+    let titled = |id: &str, title: &str| {
+        let mut row = job(id, &[], "280000", 1, 0);
+        row.title = Some(title.into());
+        row.summary.occupation = None;
+        row
+    };
+    let s = service(
+        vec![
+            titled("1", "架空の配送ドライバー"),
+            titled("2", "架空工場の設備運転"),
+            titled("3", "応募の無い設備運転"),
+        ],
+        vec![],
+        vec![app("91", "1", 0, "done"), app("92", "2", 0, "done")],
+    )
+    .await;
+    for (word, prefecture, rows, left_out) in [
+        ("ドライバー", "奈良県", 1, 1),
+        ("ドライバー", "大阪府", 0, 0),
+        ("設備運転", "奈良県", 1, 0),
+        ("営業", "奈良県", 0, 0),
+    ] {
+        let query = AppliedQuery {
+            occupation: Some(word.into()),
+            prefecture: vec![prefecture.into()],
+            ..Default::default()
+        };
+        let a = applied::run(&s, &query, "").await.unwrap();
+        assert_eq!(
+            (a.rows.len(), a.machine_listings),
+            (rows, left_out),
+            "{word} {prefecture}"
+        );
+    }
 }

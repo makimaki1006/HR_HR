@@ -473,6 +473,16 @@ fn an_empty_answer_shows_what_was_used() {
         ..Default::default()
     });
     assert_eq!(none, ["この会社への応募はありません。"]);
+    let told = |machine_listings| {
+        from_applied(AppliedAnswer {
+            machine_listings,
+            ..Default::default()
+        })
+        .sentences
+        .concat()
+    };
+    assert!(told(3).contains("運転の求人（3求人）は含めていません"));
+    assert!(!told(0).contains("含めていません"));
 }
 
 /// 期間は質問の文からコードが決める。`None` は、使えなかった条件に出して、期間を使わない。

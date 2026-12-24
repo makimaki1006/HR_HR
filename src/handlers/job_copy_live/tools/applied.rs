@@ -122,6 +122,8 @@ pub(crate) struct AppliedAnswer {
     pub(crate) relaxed: Vec<AppliedRelaxed>,
     /// 会社名が取引先の一覧に当たったとき、ほかの条件を外した、その会社の応募の数（一番長い期間・契約の状態を問わない）。
     pub(crate) company_applications: Option<usize>,
+    /// 機械・設備の運転なので、聞かれた職種（ドライバーなど）に含めなかった求人の数（ほかの条件には合うもの）。
+    pub(crate) machine_listings: usize,
     /// 応募を読んだ時刻と、求人の一覧の時点。
     pub(crate) applications_at: String,
     pub(crate) listings_at: String,
@@ -756,6 +758,7 @@ fn count(
     })
     .collect();
     let mut found = BTreeSet::new();
+    let mut machine_listings = 0;
     for row in &base.index.records {
         let Some(t) = tally.get(row.id.as_str()) else {
             continue;
@@ -790,12 +793,14 @@ fn count(
                 .company
                 .as_deref()
                 .is_some_and(|w| !deal.is_some_and(|d| base.company_matches(d, w)))
-            || query
-                .occupation
-                .as_deref()
-                .is_some_and(|w| !occupation::matches(row, w))
         {
             continue;
+        }
+        if let Some(word) = &query.occupation {
+            if !occupation::matches(row, word) {
+                machine_listings += usize::from(occupation::is_left_out(row, word));
+                continue;
+            }
         }
         let company = deal.map_or_else(|| "（契約に結び付いていない）".into(), |d| base.company(d));
         let company_key = deal.map(|d| {
@@ -945,6 +950,7 @@ fn count(
         unused: vec![],
         relaxed: vec![],
         company_applications: None,
+        machine_listings,
         applications_at: read_at,
         listings_at: base.index.built_at.clone(),
     }
