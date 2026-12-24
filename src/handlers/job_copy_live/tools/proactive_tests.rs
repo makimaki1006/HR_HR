@@ -225,8 +225,12 @@ fn a_deal_far_below_near_companies_is_flagged_with_numbers_and_since() {
     assert!(p.action.is_none());
     assert!(p.unknown.unwrap().starts_with("理由は分からない。"));
 
-    // 応募の記録が 2 件以上多ければ、媒体の数字の穴として除く。
+    // 応募の記録で数え直しても低ければ、そのまま選ぶ（2 件 → 1 求人 4 週あたり 1 件、近い他社の半分以下）。
     let records: HashMap<String, u64> = [("1".to_owned(), 2)].into_iter().collect();
+    let ctx_low = Ctx { records: Some(&records), ..ctx };
+    assert!(matches!(evaluate(&ctx_low, &unit), Verdict::Flag(_)));
+    // 記録で数えると近い他社並みなら、媒体の数字の穴として除く。
+    let records: HashMap<String, u64> = [("1".to_owned(), 4)].into_iter().collect();
     let ctx2 = Ctx { records: Some(&records), ..ctx };
     assert!(matches!(evaluate(&ctx2, &unit), Verdict::Skip(s, _) if format!("{s:?}") == "RecordGap"));
 }

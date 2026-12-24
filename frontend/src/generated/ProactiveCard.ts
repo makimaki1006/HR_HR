@@ -27,4 +27,8 @@ listings: Array<ProactiveLink>,
 /**
  * HubSpot に入っている次のアクションの予定（あれば）。
  */
-next_action: string | null, notes: Array<string>, };
+next_action: string | null, 
+/**
+ * 直近 14 日の MTG・送ったメールの最後の日（あれば）。
+ */
+recent_touch: string | null, notes: Array<string>, };

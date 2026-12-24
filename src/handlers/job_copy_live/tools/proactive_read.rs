@@ -411,3 +411,65 @@ async fn batch(
         })
         .collect())
 }
+
+/// 案件ごとの直近の接触（HubSpot の MTG と、こちらから送ったメール）の最後の日。中身は読まない。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Touch {
+    pub(crate) meeting: Option<NaiveDate>,
+    pub(crate) email: Option<NaiveDate>,
+}
+/// 1 案件あたり読むメール・MTG の数の上限（新しい順に並ぶとは限らないので、多い案件は一部だけ）。
+const TOUCH_CAP: usize = 300;
+pub(crate) async fn touches(
+    service: &JobReadService,
+    deals: &[String],
+    since: NaiveDate,
+) -> Result<HashMap<String, Touch>, ToolError> {
+    let mut out: HashMap<String, Touch> = HashMap::new();
+    for (kind, props) in [
+        ("meetings", vec!["hs_timestamp"]),
+        ("emails", vec!["hs_timestamp", "hs_email_direction"]),
+    ] {
+        let links = service.association_map("0-3", deals, kind).await?;
+        let mut owner: HashMap<String, String> = HashMap::new();
+        for (deal, ids) in &links {
+            for id in ids.iter().rev().take(TOUCH_CAP) {
+                owner.insert(id.clone(), deal.clone());
+            }
+        }
+        let ids: Vec<String> = owner.keys().cloned().collect();
+        for chunk in ids.chunks(100) {
+            let data = service
+                .request(
+                    &format!("/crm/v3/objects/{kind}/batch/read"),
+                    &[],
+                    Some(json!({
+                        "inputs": chunk.iter().map(|id| json!({"id": id})).collect::<Vec<_>>(),
+                        "properties": props,
+                    })),
+                )
+                .await?;
+            for row in data["results"].as_array().into_iter().flatten() {
+                let (Some(id), Some(at)) = (row["id"].as_str(), row["properties"]["hs_timestamp"].as_str())
+                else {
+                    continue;
+                };
+                if kind == "emails" && row["properties"]["hs_email_direction"].as_str() != Some("EMAIL") {
+                    continue;
+                }
+                let Some(day) = DateTime::parse_from_rfc3339(at)
+                    .ok()
+                    .map(|t| jst_day(t.with_timezone(&Utc)))
+                    .filter(|d| *d >= since)
+                else {
+                    continue;
+                };
+                let Some(deal) = owner.get(id) else { continue };
+                let t = out.entry(deal.clone()).or_default();
+                let slot = if kind == "meetings" { &mut t.meeting } else { &mut t.email };
+                *slot = (*slot).max(Some(day));
+            }
+        }
+    }
+    Ok(out)
+}

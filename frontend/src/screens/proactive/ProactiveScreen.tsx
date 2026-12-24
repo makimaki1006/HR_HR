@@ -96,8 +96,12 @@ function Card({ card }: { card: ProactiveCard }) {
           )}
         </section>
       )}
-      {card.next_action && (
-        <p className="pro-block pro-meta">HubSpot の次のアクション: {card.next_action}</p>
+      {(card.recent_touch ?? card.next_action) && (
+        <p className="pro-block pro-meta">
+          {card.recent_touch}
+          {card.recent_touch && card.next_action && <br />}
+          {card.next_action && `HubSpot の次のアクション: ${card.next_action}`}
+        </p>
       )}
       <details>
         <summary>この案件の求人（{num(card.listings.length)}件）と注記</summary>
