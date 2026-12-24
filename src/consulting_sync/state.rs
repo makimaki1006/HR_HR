@@ -274,6 +274,433 @@ pub fn encode(st: &State) -> Result<Table, String> {
     })
 }
 
+/// ファイルの中身を読む口 (メモリの表と、一時ファイルの両方で使う)
+pub trait ArtGet {
+    fn art(&self, k: &str) -> Option<String>;
+}
+
+impl ArtGet for HashMap<String, String> {
+    fn art(&self, k: &str) -> Option<String> {
+        self.get(k).cloned()
+    }
+}
+
+/// 前の夜の中身を置く一時フォルダの名前の頭 (落ちたあとに残ったものを次の回で消すため)
+const TMP_PREFIX: &str = "hrhr-consulting-sync-";
+
+/// 次の夜へ渡すファイルを、メモリでなく手元の一時フォルダに置く (中身は 200MB を超えるため)。
+/// フォルダは本人だけが読める作りで、手放したとき (失敗・取り消しを含む) に消える。
+/// 顧客の情報が入るので、プロセスが落ちて残った分は `clean_stale` が次の回の始めに消す
+#[derive(Debug)]
+pub struct Arts {
+    dir: tempfile::TempDir,
+    have: std::sync::Mutex<std::collections::BTreeSet<String>>,
+}
+
+impl Arts {
+    pub fn new() -> Result<Self, String> {
+        let dir = tempfile::Builder::new()
+            .prefix(TMP_PREFIX)
+            .tempdir()
+            .map_err(|_| "一時フォルダを作れません".to_string())?;
+        Ok(Self {
+            dir,
+            have: Default::default(),
+        })
+    }
+
+    fn path(&self, k: &str) -> std::path::PathBuf {
+        self.dir.path().join(k.replace('/', "__"))
+    }
+
+    pub fn contains(&self, k: &str) -> bool {
+        self.have
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(k)
+    }
+
+    pub fn keys(&self) -> Vec<String> {
+        self.have
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn get(&self, k: &str) -> Option<String> {
+        if !self.contains(k) {
+            return None;
+        }
+        std::fs::read_to_string(self.path(k)).ok()
+    }
+
+    pub fn put(&self, k: &str, v: &str) -> Result<(), String> {
+        std::fs::write(self.path(k), v).map_err(|_| format!("{k} を一時フォルダに書けません"))?;
+        self.have
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(k.to_string());
+        Ok(())
+    }
+
+    /// メモリの表から作る (テストと、ほかの段の入口用)
+    pub fn from_map(m: HashMap<String, String>) -> Result<Self, String> {
+        let a = Self::new()?;
+        for (k, v) in m {
+            a.put(&k, &v)?;
+        }
+        Ok(a)
+    }
+}
+
+impl ArtGet for Arts {
+    fn art(&self, k: &str) -> Option<String> {
+        self.get(k)
+    }
+}
+
+/// 段が作った次の回へのファイル (パス → 中身)。1MB を超えるものはできた時点で一時フォルダに書き、
+/// メモリに持たない (一時フォルダを作れない・書けないときはメモリに持つ)。手放すと一時フォルダは消える
+#[derive(Debug, Default)]
+pub struct OutArts {
+    mem: BTreeMap<String, String>,
+    files: Option<Arts>,
+    spilled: std::collections::BTreeSet<String>,
+}
+
+const SPILL_BYTES: usize = 1 << 20;
+
+impl OutArts {
+    pub fn insert(&mut self, k: String, v: String) {
+        if v.len() > SPILL_BYTES {
+            if self.files.is_none() {
+                self.files = Arts::new().ok();
+            }
+            if let Some(f) = &self.files {
+                if f.put(&k, &v).is_ok() {
+                    self.mem.remove(&k);
+                    self.spilled.insert(k);
+                    return;
+                }
+            }
+        }
+        self.spilled.remove(&k);
+        self.mem.insert(k, v);
+    }
+
+    pub fn len(&self) -> usize {
+        self.mem.len() + self.spilled.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn keys(&self) -> Vec<String> {
+        let mut k: Vec<String> = self.mem.keys().chain(&self.spilled).cloned().collect();
+        k.sort();
+        k
+    }
+
+    pub fn get(&self, k: &str) -> Option<String> {
+        if let Some(v) = self.mem.get(k) {
+            return Some(v.clone());
+        }
+        if self.spilled.contains(k) {
+            return self.files.as_ref().and_then(|f| f.get(k));
+        }
+        None
+    }
+
+    /// 全部をメモリの表にする (突き合わせの書き出し用)
+    pub fn to_map(&self) -> BTreeMap<String, String> {
+        self.keys()
+            .into_iter()
+            .filter_map(|k| self.get(&k).map(|v| (k, v)))
+            .collect()
+    }
+}
+
+impl ArtGet for OutArts {
+    fn art(&self, k: &str) -> Option<String> {
+        self.get(k)
+    }
+}
+
+/// 前の回が落ちて残した一時フォルダを消す (12 時間より古いもの)
+pub fn clean_stale() {
+    let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        if !name.to_string_lossy().starts_with(TMP_PREFIX) {
+            continue;
+        }
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|d| d > std::time::Duration::from_secs(12 * 3600));
+        if old {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// 一時フォルダに置いた状態
+#[derive(Debug)]
+pub struct FileState {
+    pub through: String,
+    pub arts: Arts,
+    pub extra: Map<String, Value>,
+}
+
+/// `CS_日次状態` を読み、ファイルを 1 つずつ一時フォルダに書く (全部を一度にメモリに持たない)。
+/// 確かめは `decode` と同じ
+pub fn decode_to_files(t: &Table) -> Result<FileState, String> {
+    use serde::de::{DeserializeSeed, MapAccess, Visitor};
+    let (parts, packed) = unpack(t)?;
+    let arts = Arts::new()?;
+
+    struct Files<'a>(&'a Arts);
+    impl<'de> Visitor<'de> for Files<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("ファイルの表")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<(), A::Error> {
+            use serde::de::Error;
+            while let Some(k) = m.next_key::<String>()? {
+                if !ARTIFACTS.contains(&k.as_str()) {
+                    return Err(A::Error::custom("unknown"));
+                }
+                let v: Value = m.next_value()?;
+                let Value::String(v) = v else {
+                    return Err(A::Error::custom("not_string"));
+                };
+                self.0.put(&k, &v).map_err(A::Error::custom)?;
+            }
+            Ok(())
+        }
+    }
+    impl<'de> DeserializeSeed<'de> for Files<'_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_map(self)
+        }
+    }
+    struct Top<'a>(&'a Arts);
+    impl<'de> Visitor<'de> for Top<'_> {
+        type Value = Map<String, Value>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("状態")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
+            let mut out = Map::new();
+            while let Some(k) = m.next_key::<String>()? {
+                if k == "artifacts" {
+                    m.next_value_seed(Files(self.0))?;
+                } else {
+                    let v: Value = m.next_value()?;
+                    out.insert(k, v);
+                }
+            }
+            Ok(out)
+        }
+    }
+    impl<'de> DeserializeSeed<'de> for Top<'_> {
+        type Value = Map<String, Value>;
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_map(self)
+        }
+    }
+
+    let mut reader = std::io::BufReader::new(HashingReader {
+        inner: flate2::read::GzDecoder::new(&packed[..]),
+        hash: Sha256::new(),
+        failed: false,
+    });
+    let mut de = serde_json::Deserializer::from_reader(&mut reader);
+    let parsed = Top(&arts)
+        .deserialize(&mut de)
+        .and_then(|m| de.end().map(|_| m));
+    drop(de);
+    let mut rest = Vec::new();
+    if reader.read_to_end(&mut rest).is_err() || reader.get_ref().failed {
+        return Err(format!("{STATE_TABLE}: 展開できません"));
+    }
+    let digest = hex(&reader.into_inner().hash.finalize());
+    if parts.iter().any(|p| p.trim() != digest) {
+        return Err(format!("{STATE_TABLE}: 照合の値が合いません"));
+    }
+    let mut m = parsed.map_err(|e| {
+        let e = e.to_string();
+        if e.contains("unknown") {
+            format!("{STATE_TABLE}: 決まった一覧に無いファイルがあります")
+        } else if e.contains("not_string") {
+            format!("{STATE_TABLE}: ファイルの中身が文字でありません")
+        } else {
+            format!("{STATE_TABLE}: 中身が読めません")
+        }
+    })?;
+    if m.get("version").and_then(Value::as_i64) != Some(1) {
+        return Err(format!("{STATE_TABLE}: 版が違います"));
+    }
+    let through = m
+        .get("through")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if chrono::DateTime::parse_from_rfc3339(&through).is_err() {
+        return Err(format!("{STATE_TABLE}: 時刻に時差がありません"));
+    }
+    if REQUIRED.iter().any(|r| !arts.contains(r)) {
+        return Err(format!("{STATE_TABLE}: 必ず要るファイルがそろっていません"));
+    }
+    m.remove("version");
+    m.remove("through");
+    Ok(FileState {
+        through,
+        arts,
+        extra: m,
+    })
+}
+
+/// 一時フォルダの中身から `CS_日次状態` の行を作る。ファイルは 1 つずつ読んで書く
+pub fn encode_files(
+    through: &str,
+    extra: &Map<String, Value>,
+    arts: &Arts,
+) -> Result<Table, String> {
+    struct FileMap<'a>(&'a Arts);
+    impl serde::Serialize for FileMap<'_> {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::{Error, SerializeMap};
+            let mut m = s.serialize_map(None)?;
+            for k in ARTIFACTS {
+                if let Some(v) = self.0.get(k) {
+                    m.serialize_entry(k, &v)?;
+                } else if self.0.contains(k) {
+                    return Err(S::Error::custom("一時フォルダのファイルが読めません"));
+                }
+            }
+            m.end()
+        }
+    }
+    struct Out<'a> {
+        through: &'a str,
+        extra: &'a Map<String, Value>,
+        arts: FileMap<'a>,
+    }
+    impl serde::Serialize for Out<'_> {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut m = s.serialize_map(None)?;
+            m.serialize_entry("version", &1)?;
+            m.serialize_entry("through", self.through)?;
+            for (k, v) in self.extra {
+                if !["version", "through", "artifacts"].contains(&k.as_str()) {
+                    m.serialize_entry(k, v)?;
+                }
+            }
+            m.serialize_entry("artifacts", &self.arts)?;
+            m.end()
+        }
+    }
+    if arts.keys().iter().any(|k| !ARTIFACTS.contains(&k.as_str())) {
+        return Err(format!(
+            "{STATE_TABLE}: 決まった一覧に無いファイルは書けません"
+        ));
+    }
+    if REQUIRED.iter().any(|r| !arts.contains(r)) {
+        return Err(format!("{STATE_TABLE}: 必ず要るファイルがそろっていません"));
+    }
+    pack(&Out {
+        through,
+        extra,
+        arts: FileMap(arts),
+    })
+}
+
+/// 書きながら圧縮して照合の値を数え、`CS_日次状態` の行にする
+fn pack(v: &impl serde::Serialize) -> Result<Table, String> {
+    let gz = flate2::GzBuilder::new()
+        .mtime(0)
+        .write(Vec::new(), flate2::Compression::default());
+    let mut w = HashingWriter {
+        inner: std::io::BufWriter::new(gz),
+        hash: Sha256::new(),
+    };
+    serde_json::to_writer(&mut w, v).map_err(|e| e.to_string())?;
+    let digest = hex(&w.hash.finalize());
+    let gz = w.inner.into_inner().map_err(|e| e.to_string())?;
+    let packed =
+        base64::engine::general_purpose::STANDARD.encode(gz.finish().map_err(|e| e.to_string())?);
+    let rows = packed
+        .as_bytes()
+        .chunks(PART_CHARS)
+        .enumerate()
+        .map(|(i, c)| {
+            vec![
+                i.to_string(),
+                digest.clone(),
+                String::from_utf8_lossy(c).into_owned(),
+            ]
+        })
+        .collect();
+    Ok(Table {
+        cols: vec!["part".into(), "sha256".into(), "data".into()],
+        rows,
+    })
+}
+
+/// 行を並べて base64 を外す。(行ごとの照合の値, 圧縮した中身)
+fn unpack(t: &Table) -> Result<(Vec<String>, Vec<u8>), String> {
+    let col = |n: &str| t.cols.iter().position(|c| c == n);
+    let (Some(pi), Some(si), Some(di)) = (col("part"), col("sha256"), col("data")) else {
+        return Err(format!("{STATE_TABLE}: 列が足りません"));
+    };
+    let mut parts: Vec<(i64, &str, &str)> = Vec::new();
+    for r in &t.rows {
+        let p = r
+            .get(pi)
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|p| p.fract() == 0.0)
+            .ok_or_else(|| format!("{STATE_TABLE}: 番号が読めません"))?;
+        parts.push((
+            p as i64,
+            r.get(si).map(String::as_str).unwrap_or(""),
+            r.get(di).map(String::as_str).unwrap_or(""),
+        ));
+    }
+    parts.sort_by_key(|p| p.0);
+    if parts.is_empty() || parts.iter().enumerate().any(|(i, p)| p.0 != i as i64) {
+        return Err(format!("{STATE_TABLE}: 途中が欠けています"));
+    }
+    let mut packed = Vec::new();
+    {
+        // 行の base64 を 1 行ずつ外す (つないだ文字を持たない)。40,000 文字は 4 の倍数なので行の境で切れる
+        let mut carry = String::new();
+        for p in &parts {
+            carry.push_str(p.2);
+            let cut = carry.len() / 4 * 4;
+            let chunk = base64::engine::general_purpose::STANDARD
+                .decode(&carry.as_bytes()[..cut])
+                .map_err(|_| format!("{STATE_TABLE}: 読めません"))?;
+            packed.extend(chunk);
+            carry.drain(..cut);
+        }
+        if !carry.is_empty() {
+            return Err(format!("{STATE_TABLE}: 読めません"));
+        }
+    }
+    Ok((parts.iter().map(|p| p.1.to_string()).collect(), packed))
+}
+
 /// 1 行 1 つの JSON (Python の `save_lines`)
 pub fn lines<'a>(rows: impl IntoIterator<Item = &'a Value>) -> String {
     rows.into_iter().map(|r| format!("{r}\n")).collect()
@@ -353,6 +780,45 @@ mod tests {
             back.extra.get("budget_day"),
             Some(&Value::from("2026-12-24"))
         );
+    }
+
+    #[test]
+    fn 一時フォルダに置く読み書きはメモリの読み書きと同じ中身になる() {
+        // 1 行に入りきらない大きさ (行をまたぐ base64 を 1 行ずつ外せるか)
+        let mut st = sample();
+        let mut x: u64 = 7;
+        let noisy: String = (0..120_000)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                char::from(b'a' + ((x >> 33) % 26) as u8)
+            })
+            .collect();
+        st.artifacts
+            .insert(ARTIFACTS[19].to_string(), format!("{noisy}\n\"引用\"\n"));
+        let t = encode(&st).unwrap();
+        assert!(t.rows.len() > 1);
+        let fs = decode_to_files(&t).unwrap();
+        assert_eq!(fs.through, st.through);
+        assert_eq!(fs.extra.get("budget_day"), st.extra.get("budget_day"));
+        for (k, v) in &st.artifacts {
+            assert_eq!(fs.arts.get(k).as_ref(), Some(v), "{k}");
+        }
+        assert_eq!(fs.arts.keys().len(), st.artifacts.len());
+        // 一時フォルダから書いたものを、メモリの読み方で読む
+        let t2 = encode_files(&fs.through, &fs.extra, &fs.arts).unwrap();
+        let back = decode(&t2).unwrap();
+        assert_eq!(back.artifacts, st.artifacts);
+        assert_eq!(back.extra.get("budget_day"), st.extra.get("budget_day"));
+        // 照合の値が違えば止める。手放したら一時フォルダは消える
+        let mut bad = t;
+        bad.rows[0][1] = "0".repeat(64);
+        assert!(decode_to_files(&bad).unwrap_err().contains("照合"));
+        let dir = fs.arts.dir.path().to_path_buf();
+        assert!(dir.exists());
+        drop(fs);
+        assert!(!dir.exists());
     }
 
     #[test]

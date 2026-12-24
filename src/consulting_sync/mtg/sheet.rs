@@ -102,7 +102,7 @@ const FIELD_MAP: [(&str, &str, &str); 3] = [
 /// 取引ごとの MTG (Python の `sections.load_mtg`)。取引の順と、取引の中は開催日の順
 pub fn load_mtg(
     linked: &[Row],
-    extracted: &HashMap<String, Value>,
+    extracted: &HashMap<String, &Value>,
 ) -> Vec<(String, Vec<Map<String, Value>>)> {
     let mut order: Vec<String> = Vec::new();
     let mut by_deal: HashMap<String, Vec<Map<String, Value>>> = HashMap::new();
@@ -143,7 +143,7 @@ pub fn load_mtg(
             m.insert(k.into(), json!(""));
         }
         m.insert("_src".into(), json!("未抽出"));
-        if let Some(e) = uuid.as_str().and_then(|u| extracted.get(u)) {
+        if let Some(e) = uuid.as_str().and_then(|u| extracted.get(u).copied()) {
             m.insert("_src".into(), json!("実データ"));
             m.insert("MTG種別".into(), or_empty(e.get("mtg_type")));
             for (jp, key, sub) in FIELD_MAP {
@@ -331,7 +331,7 @@ pub fn correct_sheet_links(
 pub fn build_mtg(
     baseline: &Table,
     linked: &[Row],
-    extracted: &HashMap<String, Value>,
+    extracted: &HashMap<String, &Value>,
     links: &[Value],
 ) -> (Table, Vec<Map<String, Value>>) {
     let grouped = load_mtg(linked, extracted);

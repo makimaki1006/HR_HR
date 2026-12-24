@@ -224,6 +224,7 @@ pub struct Built {
 }
 
 const FAILURES: &str = "consulting_dashboard/failures.json";
+const READ_RETRY: &str = "consulting_dashboard/read_retry.json";
 /// 夜の更新が使わないので読まない表 (読むと 20MB 近くになる)
 const NOT_READ: [&str; 2] = ["CS_通話要約", "CS_月次スナップショット"];
 const REPEATED: u64 = 3;
@@ -244,20 +245,17 @@ fn chars(s: &str, n: usize) -> String {
 /// 失敗の台帳を、その夜の終わりの状態で更新する (Python の `failure_ledger.update` と `summary_text`)。
 /// 残っているものは晩の数を 1 つ進め (同じ夜に 2 回は進めない)、終わったものは外す。
 /// (更新した台帳の JSON, CS_メタ の「失敗の再試行」の文)
-pub fn update_failures(
-    arts: &std::collections::HashMap<String, String>,
-    night: &str,
-) -> Result<(String, String), String> {
+pub fn update_failures(arts: &impl state::ArtGet, night: &str) -> Result<(String, String), String> {
     use serde_json::{json, Map, Value};
     let read = |rel: &str| -> Result<Value, String> {
-        match arts.get(rel) {
+        match arts.art(rel) {
             None => Ok(Value::Null),
-            Some(s) => serde_json::from_str(s).map_err(|_| format!("{rel} が読めません")),
+            Some(s) => serde_json::from_str(&s).map_err(|_| format!("{rel} が読めません")),
         }
     };
     let lines = |rel: &str| -> Result<Vec<Value>, String> {
         let mut out = Vec::new();
-        for l in arts.get(rel).map(String::as_str).unwrap_or("").lines() {
+        for l in arts.art(rel).unwrap_or_default().lines() {
             if !l.trim().is_empty() {
                 out.push(serde_json::from_str(l).map_err(|_| format!("{rel} が読めません"))?);
             }
@@ -509,8 +507,10 @@ pub async fn build(
         previous.tables.insert(name, r.table);
     }
     let state_table = previous.tables.get(calls::STATE_TABLE);
-    let mut prev_state = match state_table {
-        Some(t) => state::decode(t).map_err(NightlyError::Stopped)?,
+    // 前の夜の中身は手元の一時フォルダに 1 ファイルずつ置く (200MB を超える中身をメモリに持たない)
+    state::clean_stale();
+    let prev_state = match state_table {
+        Some(t) => state::decode_to_files(t).map_err(NightlyError::Stopped)?,
         None => {
             return Err(NightlyError::Stopped(format!(
                 "{} がありません",
@@ -518,11 +518,20 @@ pub async fn build(
             )))
         }
     };
-    let since = calls::window_since_of(&prev_state).map_err(NightlyError::Stopped)?;
-    // 読み解いた中身は C3・C4 と共有する (約 200MB を段ごとに複製しない)
-    previous.artifacts = Some(std::sync::Arc::new(std::mem::take(
-        &mut prev_state.artifacts,
-    )));
+    let since = calls::window_since_from(
+        &prev_state.through,
+        prev_state.arts.get(READ_RETRY).as_deref(),
+    )
+    .map_err(NightlyError::Stopped)?;
+    let state::FileState {
+        arts: prev_arts,
+        extra: prev_extra,
+        ..
+    } = prev_state;
+    // 読み解いた中身は C2〜C4 と共有する (段ごとに読み解き直さない)
+    previous.artifacts = Some(std::sync::Arc::new(prev_arts));
+    // 前回の表の CS_日次状態 はもう要らない (40MB 近い)
+    previous.tables.remove(calls::STATE_TABLE);
     drop(_mem);
 
     let mem = crate::mem_watch::task("consulting_sync.c1");
@@ -617,27 +626,30 @@ pub async fn build(
     let shared = previous.artifacts.take();
     drop(previous);
     drop(deals);
-    // 次の夜へ (前回の中身に、作り直したファイルを重ねる)。共有していた中身は、ほかに持つ段が無ければ複製せずに使う
-    let mut next = prev_state;
-    next.artifacts = shared
-        .map(|a| std::sync::Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone()))
-        .unwrap_or_default();
+    // 次の夜へ (前回の中身に、作り直したファイルを重ねる。一時フォルダの上で 1 ファイルずつ)
+    let arts = shared.ok_or_else(|| NightlyError::Stopped("前の夜の中身がありません".into()))?;
     let rr = state::read_retry_after_clean_night(
-        next.artifacts
-            .get("consulting_dashboard/read_retry.json")
-            .map(String::as_str),
+        arts.get(READ_RETRY).as_deref(),
         &since.to_string(),
         &today.to_string(),
     )
     .map_err(NightlyError::Stopped)?;
-    next.artifacts.extend(new_files);
-    next.artifacts
-        .insert("consulting_dashboard/read_retry.json".into(), rr);
+    for k in new_files.keys() {
+        let v = new_files
+            .get(&k)
+            .ok_or_else(|| NightlyError::Stopped(format!("{k} を一時フォルダから読めません")))?;
+        arts.put(&k, &v).map_err(NightlyError::Stopped)?;
+    }
+    drop(new_files);
+    arts.put(READ_RETRY, &rr).map_err(NightlyError::Stopped)?;
     let (ledger, failures_text) =
-        update_failures(&next.artifacts, &today.to_string()).map_err(NightlyError::Stopped)?;
-    next.artifacts.insert(FAILURES.into(), ledger);
-    next.through = now_jst.to_rfc3339();
-    let st = state::encode(&next).map_err(NightlyError::Stopped)?;
+        update_failures(&*arts, &today.to_string()).map_err(NightlyError::Stopped)?;
+    arts.put(FAILURES, &ledger).map_err(NightlyError::Stopped)?;
+    super::mark("assemble.encode");
+    let st = state::encode_files(&now_jst.to_rfc3339(), &prev_extra, &arts)
+        .map_err(NightlyError::Stopped)?;
+    drop(arts);
+    super::mark("assemble.encoded");
     let written: BTreeMap<String, usize> = tables
         .iter()
         .map(|(n, t)| (n.clone(), t.rows.len()))
@@ -686,11 +698,27 @@ pub async fn run_once(
     };
     let api = GoogleSheets::new(sa, cfg.spreadsheet_id.clone());
     let started = Utc::now();
-    let built = tokio::time::timeout(BUILD_LIMIT, build(cfg, &api, hubspot, zoom, started))
-        .await
-        .map_err(|_| {
-            NightlyError::Transient("読み取りと組み立てが 80 分で終わりませんでした".into())
-        })??;
+    let limit = mem_stop_bytes(std::env::var(MEM_STOP_ENV).ok().as_deref());
+    let built = tokio::select! {
+        r = tokio::time::timeout(BUILD_LIMIT, build(cfg, &api, hubspot, zoom, started)) => r
+            .map_err(|_| {
+                NightlyError::Transient("読み取りと組み立てが 80 分で終わりませんでした".into())
+            })??,
+        (used, place) = over_memory(limit, crate::mem_watch::anon_in_use) => {
+            // ここで返ると、組み立て中の値は build ごと捨てられる
+            tracing::error!(
+                used_mb = used / MB,
+                limit_mb = limit / MB,
+                measured = place,
+                "consulting sync: メモリが上限を超えたので夜の更新だけを止めます (前の表のまま)"
+            );
+            return Err(NightlyError::Stopped(format!(
+                "メモリが {} MB を超えました ({} MB)",
+                limit / MB,
+                used / MB
+            )));
+        }
+    };
     for w in &built.warnings {
         tracing::warn!(warning = %w, "consulting sync: 注意");
     }
@@ -731,6 +759,41 @@ pub async fn run_once(
         Err(WriteError::RollbackFailed(m)) => Err(NightlyError::Broken(m)),
         Err(e @ WriteError::Google { .. }) => Err(NightlyError::Transient(e.to_string())),
         Err(e) => Err(NightlyError::Stopped(e.to_string())),
+    }
+}
+
+// ------------------------------------------------------------------ メモリの上限
+
+/// 夜の更新を止めるメモリの上限 (MB)。アプリごと落ちる前に、夜の更新だけを止める
+const MEM_STOP_ENV: &str = "CONSULTING_SYNC_MEM_STOP_MB";
+/// 既定は 1,700MB (機械 2GB のうち、アプリがふだん使う 0.4〜0.9GB と夜の更新の目安 0.8GB の和)
+const MEM_STOP_DEFAULT_MB: u64 = 1700;
+const MEM_CHECK_EVERY: Duration = Duration::from_secs(2);
+const MB: u64 = 1024 * 1024;
+
+fn mem_stop_bytes(v: Option<&str>) -> u64 {
+    v.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(MEM_STOP_DEFAULT_MB)
+        * MB
+}
+
+/// 匿名メモリが上限を超えたら返る (2 秒おきに測る)。測れない所 (Linux 以外) ではずっと返らない。
+/// 実行器は 1 本なので、測るのは組み立てが待ちに入ったとき (HubSpot・Zoom・シートを待つ間)
+async fn over_memory(
+    limit: u64,
+    measure: impl Fn() -> Option<(u64, &'static str)>,
+) -> (u64, &'static str) {
+    if measure().is_none() {
+        return std::future::pending().await;
+    }
+    loop {
+        tokio::time::sleep(MEM_CHECK_EVERY).await;
+        if let Some((used, place)) = measure() {
+            if used > limit {
+                return (used, place);
+            }
+        }
     }
 }
 
@@ -844,7 +907,8 @@ async fn tick(cfg: &Config, hubspot: &HubSpotClient, zoom: &ZoomClient, w: &mut 
             let api = GoogleSheets::new(sa, cfg.spreadsheet_id.clone());
             if let Ok(v) = api.read(calls::STATE_TABLE).await {
                 let (t, _) = writer::to_table(&v);
-                if state::decode(&t).is_ok_and(|s| done_today(&s.through, now)) {
+                // 控えは一時フォルダに書き出して読む (メモリに丸ごと載せない。読み終えたら消える)
+                if state::decode_to_files(&t).is_ok_and(|s| done_today(&s.through, now)) {
                     tracing::info!("consulting sync: 今日の分は済んでいます");
                     w.done = Some(today);
                     return;
@@ -909,6 +973,31 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(!c.live, "既定は書かない");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn メモリが上限を超えたら組み立てを待たずに返る() {
+        assert_eq!(mem_stop_bytes(None), 1700 * MB);
+        assert_eq!(mem_stop_bytes(Some(" 900 ")), 900 * MB);
+        assert_eq!(mem_stop_bytes(Some("0")), 1700 * MB);
+        let used = std::sync::atomic::AtomicU64::new(100 * MB);
+        let measure = || Some((used.load(Ordering::SeqCst), "test"));
+        let slow = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            used.store(2000 * MB, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        };
+        let got = tokio::select! {
+            _ = slow => None,
+            r = over_memory(1700 * MB, measure) => Some(r),
+        };
+        assert_eq!(got, Some((2000 * MB, "test")));
+        // 測れない所では返らない (組み立てが先に終わる)
+        let got = tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(60)) => "done",
+            _ = over_memory(1, || None) => "stopped",
+        };
+        assert_eq!(got, "done");
     }
 
     #[test]

@@ -102,13 +102,27 @@ pub fn carry_over(
     Ok(n)
 }
 
+/// 段の中の区切り。測れる所 (Linux) では、その時点の匿名メモリを添えて info で出す
+/// (Render のログで、夜の更新のどこで増えたかが分かる)。測れない所では debug
+pub fn mark(name: &'static str) {
+    match crate::mem_watch::anon_in_use() {
+        Some((used, place)) => tracing::info!(
+            target: "consulting_sync::mark",
+            anon_mb = used >> 20,
+            measured = place,
+            "consulting sync: 区切り {name}"
+        ),
+        None => tracing::debug!(target: "consulting_sync::mark", "区切り {name}"),
+    }
+}
+
 /// 前回の表 (書き先のシートの今の中身)。履歴の 2 表と、前回書いた行数 (`CS_メタ` の `行数:<表>`)。
 #[derive(Debug, Default)]
 pub struct Previous {
     pub tables: HashMap<String, Table>,
     pub recorded_rows: HashMap<String, usize>,
     /// `CS_日次状態` を読み解いた中身 (夜の更新が 1 回だけ読み解いて C3・C4 に渡す。無ければ各段が読み解く)
-    pub artifacts: Option<std::sync::Arc<HashMap<String, String>>>,
+    pub artifacts: Option<std::sync::Arc<state::Arts>>,
 }
 
 impl Previous {

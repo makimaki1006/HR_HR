@@ -670,6 +670,16 @@ fn sample() -> Option<Sample> {
     })
 }
 
+/// 今使っている匿名メモリ (バイト) と測った所。cgroup が読めればコンテナ全体 (`memory.stat` の anon)、
+/// 読めなければこのプロセスの `RssAnon`。ファイルの読み込みのように手放せる分は入れない。Linux 以外では None
+pub fn anon_in_use() -> Option<(u64, &'static str)> {
+    let s = sample()?;
+    Some(match s.cgroup_anon {
+        Some(v) => (v, "cgroup_anon"),
+        None => (s.rss_anon, "rss_anon"),
+    })
+}
+
 /// 今の RSS だけ (裏の処理の始めと終わりに読む。`/proc/self/status` の 1 ファイル。Linux 以外では None)
 fn rss_now() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;

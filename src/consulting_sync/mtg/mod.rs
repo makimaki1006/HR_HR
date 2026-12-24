@@ -28,7 +28,6 @@ pub const TAB_MTG: &str = "CS_MTG";
 pub const TAB_WAIT: &str = "CS_MTG結び付け待ち";
 pub const TAB_HANDOVER: &str = "CS_担当交代";
 const TAB_ZOOM: &str = "CS_MTG実施日_Zoom由来";
-const STATE_TABLE: &str = "CS_日次状態";
 
 const A_LEDGER: &str = "meeting_digest/meetings.jsonl";
 const A_EXTRACTED: &str = "consulting_mtg/consulting_extracted_main.jsonl";
@@ -106,7 +105,7 @@ pub struct C4Outcome {
     pub ledger: Vec<Value>,
     /// 次の夜へ引き継ぐファイル (C3 の分を含む。`CS_日次状態` に入れるパス → 中身)
     #[serde(skip)]
-    pub artifacts: BTreeMap<String, String>,
+    pub artifacts: crate::consulting_sync::state::OutArts,
     pub since: String,
     pub mtg_since: String,
     pub link: LinkReport,
@@ -121,9 +120,9 @@ pub struct C4Outcome {
     pub write_blockers: Vec<String>,
 }
 
-fn jsonl(s: Option<&String>) -> Result<Vec<Value>, C4Error> {
+fn jsonl(s: Option<String>) -> Result<Vec<Value>, C4Error> {
     let mut out = Vec::new();
-    for line in s.map(String::as_str).unwrap_or("").lines() {
+    for line in s.as_deref().unwrap_or("").lines() {
         let line = line.trim();
         if !line.is_empty() {
             out.push(
@@ -135,10 +134,10 @@ fn jsonl(s: Option<&String>) -> Result<Vec<Value>, C4Error> {
     Ok(out)
 }
 
-fn json_obj(arts: &HashMap<String, String>, k: &str) -> Result<Map<String, Value>, C4Error> {
+fn json_obj(arts: &super::state::Arts, k: &str) -> Result<Map<String, Value>, C4Error> {
     match arts.get(k) {
         None => Ok(Map::new()),
-        Some(t) => match serde_json::from_str::<Value>(t) {
+        Some(t) => match serde_json::from_str::<Value>(&t) {
             Ok(Value::Object(m)) => Ok(m),
             Ok(_) => Ok(Map::new()),
             Err(_) => Err(C4Error::Stopped(format!("{k} が読めません"))),
@@ -172,9 +171,9 @@ fn parse_extracted(text: &str) -> Option<Map<String, Value>> {
 }
 
 /// 担当の変更履歴を前の夜の分に重ねる (Python の `{**previous, **fresh}`。担当者の名簿は今回の分だけ)
-fn merge_owner_history(previous: Option<&String>, fresh: &Value) -> Result<Value, C4Error> {
+fn merge_owner_history(previous: Option<String>, fresh: &Value) -> Result<Value, C4Error> {
     let prev: Value = match previous {
-        Some(t) => serde_json::from_str(t)
+        Some(t) => serde_json::from_str(&t)
             .map_err(|_| C4Error::Stopped("owner_history.json が読めません".into()))?,
         None => json!({}),
     };
@@ -267,11 +266,7 @@ pub async fn build_c4(
         ..Default::default()
     };
     let prev = input.previous;
-    let state = prev
-        .tables
-        .get(STATE_TABLE)
-        .ok_or_else(|| C4Error::Stopped(format!("{STATE_TABLE} を読めていません")))?;
-    let arts = mail::previous_artifacts(prev, state).map_err(C4Error::Stopped)?;
+    let arts = mail::previous_artifacts(prev).map_err(C4Error::Stopped)?;
     let mtg_base = prev
         .tables
         .get(TAB_MTG)
@@ -283,6 +278,7 @@ pub async fn build_c4(
     let jst = chrono::FixedOffset::east_opt(9 * 3600).expect("jst");
     let today = input.now.with_timezone(&jst).date_naive();
 
+    super::mark("c4.owner");
     // 担当の変更履歴 (前の夜の分 + 今回)
     let oh = merge_owner_history(arts.get(A_OWNER), input.owner_history)?;
     let empty = Map::new();
@@ -301,18 +297,14 @@ pub async fn build_c4(
         }
     }
 
+    super::mark("c4.extracted");
     // 内容を読み終えた録画 (前回の表の「抽出」から補う。Python の `seed_meeting_results`)
     let base_rows = sheet::table_maps(mtg_base);
-    let mut extracted: HashMap<String, Value> = HashMap::new();
     let mut done: HashSet<String> = HashSet::new();
     // 次の夜へ引き継ぐ `consulting_extracted_main.jsonl` (前の行のまま + 補った行。Python と同じ並び)
     let mut extracted_next: Vec<Value> = jsonl(arts.get(A_EXTRACTED))?;
-    for e in extracted_next.clone() {
-        let u = s(&e, "uuid");
-        done.insert(u.clone());
-        if !u.is_empty() {
-            extracted.insert(u, e);
-        }
+    for e in &extracted_next {
+        done.insert(s(e, "uuid"));
     }
     let mut seeded = 0;
     for r in &base_rows {
@@ -326,8 +318,7 @@ pub async fn build_c4(
         match parse_extracted(&s(&Value::Object(r.clone()), "抽出")) {
             Some(mut m) => {
                 m.insert("uuid".into(), json!(uid));
-                extracted_next.push(Value::Object(m.clone()));
-                extracted.insert(uid.clone(), Value::Object(m));
+                extracted_next.push(Value::Object(m));
                 done.insert(uid);
                 seeded += 1;
             }
@@ -344,7 +335,14 @@ pub async fn build_c4(
     out.stats
         .insert("抽出を前回の表から補った録画".into(), seeded.to_string());
     let have = done.clone();
+    // 録画ごとの抽出 (同じ録画が 2 行あれば後の行。行は写さず指すだけ)
+    let extracted: HashMap<String, &Value> = extracted_next
+        .iter()
+        .map(|e| (s(e, "uuid"), e))
+        .filter(|(u, _)| !u.is_empty())
+        .collect();
 
+    super::mark("c4.ledger");
     // Zoom の台帳 (Python の `zoom-fetch`。始める日は Python の `mtg_since`)
     let prev_ledger = jsonl(arts.get(A_LEDGER))?;
     let mut mtg_since = input.since;
@@ -395,7 +393,7 @@ pub async fn build_c4(
             held,
             attempts: match arts.get(A_ATTEMPTS) {
                 // 壊れていたら空にせず止める (Python も json.loads で止まる)
-                Some(t) => serde_json::from_str(t)
+                Some(t) => serde_json::from_str(&t)
                     .map_err(|_| C4Error::Stopped(format!("{A_ATTEMPTS} が読めません")))?,
                 None => json!({}),
             },
@@ -419,8 +417,9 @@ pub async fn build_c4(
         ));
     }
 
+    super::mark("c4.c3");
     // メールの段 (C3)。最新の台帳を渡す
-    let c3 = mail::build_c3(
+    let mut c3 = mail::build_c3(
         client,
         zoom,
         input.deals_table,
@@ -432,6 +431,7 @@ pub async fn build_c4(
     )
     .await?;
 
+    super::mark("c4.link");
     // 結び付け
     let col = |n: &str| input.deals_table.cols.iter().position(|c| c == n);
     let (ci, cn, cs, ce) = (
@@ -536,7 +536,7 @@ pub async fn build_c4(
         choices_stamp: input.choices_stamp.clone(),
         manual,
         failures: match arts.get(A_FAILURES) {
-            Some(t) => serde_json::from_str(t)
+            Some(t) => serde_json::from_str(&t)
                 .map_err(|_| C4Error::Stopped(format!("{A_FAILURES} が読めません")))?,
             None => json!({}),
         },
@@ -556,6 +556,7 @@ pub async fn build_c4(
             .push("取引の選択の印 (CONSULTING_DEAL_CHOICE_STAMP) がありません".into());
     }
 
+    super::mark("c4.tables");
     // 表
     let (mtg_table, plain) = sheet::build_mtg(mtg_base, &linked, &extracted, &c3.recording_links);
     let wait_table = sheet::build_waiting(&waiting);
@@ -590,8 +591,10 @@ pub async fn build_c4(
     }
     out.write_blockers.extend(c3.write_blockers.iter().cloned());
     out.ready_to_write = out.write_blockers.is_empty();
+    super::mark("c4.next");
     // 次の夜へ (C3 の分 + 台帳・読もうとした回数・抽出・担当の変更履歴)
-    out.artifacts = c3.artifacts.clone();
+    // C3 の中身は複製せずに移す (C3 の結果にはもう要らない)
+    out.artifacts = std::mem::take(&mut c3.artifacts);
     out.artifacts.insert(
         A_LEDGER.into(),
         crate::consulting_sync::state::lines(lo.ledger.iter()),
@@ -612,5 +615,6 @@ pub async fn build_c4(
     out.zoom_requests = c3.zoom_requests + z.requests.load(std::sync::atomic::Ordering::Relaxed);
     out.c3 = c3;
     out.took_secs = started.elapsed().as_secs();
+    super::mark("c4.end");
     Ok(out)
 }

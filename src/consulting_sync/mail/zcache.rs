@@ -23,6 +23,67 @@ pub struct Entry {
     pub at: f64,
 }
 
+/// 手元に持つ控えの 1 件。本文は詰めた JSON の文字のまま持ち、使うときに読む
+/// (JSON の値のまま全部を持つと、控え 30MB ほどで 0.4GB 近くになる)
+#[derive(Debug, Clone)]
+pub struct Stored {
+    status: u16,
+    body: Box<str>,
+    at: f64,
+}
+
+impl Stored {
+    fn new(status: u16, body: &Value, at: f64) -> Self {
+        Self {
+            status,
+            body: compact(body).to_string().into_boxed_str(),
+            at,
+        }
+    }
+
+    fn entry(&self) -> Entry {
+        Entry {
+            status: self.status,
+            // 自分で書いた JSON なので読めないことは無い
+            body: serde_json::from_str(&self.body).unwrap_or(Value::Null),
+            at: self.at,
+        }
+    }
+}
+
+/// `zoom_cache.json` を 1 件ずつ読む (全体を JSON の値にしない)。一番外が null なら空
+struct Loader {
+    legacy_at: f64,
+}
+
+impl<'de> serde::de::Visitor<'de> for Loader {
+    type Value = BTreeMap<String, Stored>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("zoom_cache.json の形")
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(BTreeMap::new())
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
+        let mut data = BTreeMap::new();
+        while let Some((k, e)) = a.next_entry::<String, Value>()? {
+            let status = e.get("status").and_then(Value::as_u64).unwrap_or(0) as u16;
+            let at = e
+                .get("at")
+                .and_then(Value::as_f64)
+                .unwrap_or(self.legacy_at);
+            data.insert(
+                k,
+                Stored::new(status, e.get("body").unwrap_or(&Value::Null), at),
+            );
+        }
+        Ok(data)
+    }
+}
+
 fn pick(body: &Value, keys: &[&str]) -> Map<String, Value> {
     let mut m = Map::new();
     if let Some(o) = body.as_object() {
@@ -128,7 +189,7 @@ static REPORT_TO: LazyLock<Regex> =
 
 pub struct ZoomCache<'a> {
     zoom: &'a ZoomClient,
-    pub data: RefCell<BTreeMap<String, Entry>>,
+    pub data: RefCell<BTreeMap<String, Stored>>,
     pub hot: HashSet<String>,
     now: f64,
     /// 2 日前 (日本時間) の日付
@@ -155,14 +216,7 @@ impl<'a> ZoomCache<'a> {
             .unwrap_or(0.0);
         let mut data = BTreeMap::new();
         if let Some(s) = cache_json {
-            let v: Value =
-                serde_json::from_str(s).map_err(|_| "zoom_cache.json が読めません".to_string())?;
-            for (k, e) in v.as_object().into_iter().flatten() {
-                let status = e.get("status").and_then(Value::as_u64).unwrap_or(0) as u16;
-                let body = compact(e.get("body").unwrap_or(&Value::Null));
-                let at = e.get("at").and_then(Value::as_f64).unwrap_or(legacy_at);
-                data.insert(k.clone(), Entry { status, body, at });
-            }
+            data = load_data(s, legacy_at)?;
         }
         Ok(Self {
             zoom,
@@ -201,9 +255,9 @@ impl<'a> ZoomCache<'a> {
 
     /// 1 つの読み取り。控えが使えればそれを返す。一時的な失敗は間を空けて 5 回までやり直す
     pub async fn fetch(&self, path: &str) -> Result<Entry, String> {
-        if let Some(e) = self.data.borrow().get(path) {
-            if !self.stale(path, e) {
-                return Ok(e.clone());
+        if let Some(e) = self.data.borrow().get(path).map(Stored::entry) {
+            if !self.stale(path, &e) {
+                return Ok(e);
             }
         }
         let mut last = String::new();
@@ -216,12 +270,10 @@ impl<'a> ZoomCache<'a> {
                     }
                     let kind = path.split('/').nth(1).unwrap_or("").to_string();
                     *self.calls.borrow_mut().entry(kind).or_default() += 1;
-                    let e = Entry {
-                        status,
-                        body: compact(&body),
-                        at: Utc::now().timestamp_micros() as f64 / 1e6,
-                    };
-                    self.data.borrow_mut().insert(path.to_string(), e.clone());
+                    let stored =
+                        Stored::new(status, &body, Utc::now().timestamp_micros() as f64 / 1e6);
+                    let e = stored.entry();
+                    self.data.borrow_mut().insert(path.to_string(), stored);
                     return Ok(e);
                 }
                 Err(ZoomError::Transient(s)) => {
@@ -296,16 +348,36 @@ impl<'a> ZoomCache<'a> {
     }
 
     /// 次の回へ引き継ぐ控え (`zoom_cache.json`)
-    pub fn to_json(&self) -> Value {
-        let mut m = Map::new();
-        for (k, e) in self.data.borrow().iter() {
-            m.insert(
-                k.clone(),
-                json!({"status": e.status, "body": e.body, "at": e.at}),
-            );
-        }
-        Value::Object(m)
+    pub fn to_json_string(&self) -> String {
+        dump_data(&self.data.borrow())
     }
+}
+
+/// `{"status", "body", "at"}` を 1 件ずつ文字でつなぐ (JSON の値の全体を作らない。
+/// 出る文字は値を作って書いたときと同じ)
+fn dump_data(data: &BTreeMap<String, Stored>) -> String {
+    let mut out = String::from("{");
+    for (i, (k, e)) in data.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&Value::from(k.as_str()).to_string());
+        out.push_str(&format!(
+            ":{{\"status\":{},\"body\":{},\"at\":{}}}",
+            e.status,
+            e.body,
+            Value::from(e.at)
+        ));
+    }
+    out.push('}');
+    out
+}
+
+fn load_data(s: &str, legacy_at: f64) -> Result<BTreeMap<String, Stored>, String> {
+    let mut d = serde_json::Deserializer::from_str(s);
+    serde::Deserializer::deserialize_any(&mut d, Loader { legacy_at })
+        .and_then(|m| d.end().map(|_| m))
+        .map_err(|_| "zoom_cache.json が読めません".to_string())
 }
 
 /// 開催した会議 1 回
@@ -339,4 +411,29 @@ pub fn participants_path(uuid: &str) -> String {
         "/report/meetings/{}/participants?page_size=300",
         uuid_path(uuid)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 控えは一件ずつ読み書きしても値で読み書きしたときと同じ文字になる() {
+        let src = r#"{"/b":{"status":200,"body":{"topic":"会議\u00e9","id":12,"passcode":"x","meetings":[{"uuid":"u/1","start_time":"2026-12-01T00:00:00Z","join_url":"y"}],"next_page_token":"t"},"at":1733000000.5},
+                     "/a":{"status":404,"body":null},"/c":{"body":{"participants":[{"name":"","user_email":null}]},"at":1733000000}}"#;
+        // 前の作り: 全体を値で読み、本文を詰め、値を作って書く
+        let v: Value = serde_json::from_str(src).unwrap();
+        let mut m = Map::new();
+        for (k, e) in v.as_object().unwrap() {
+            let status = e.get("status").and_then(Value::as_u64).unwrap_or(0) as u16;
+            let body = compact(e.get("body").unwrap_or(&Value::Null));
+            let at = e.get("at").and_then(Value::as_f64).unwrap_or(7.0);
+            m.insert(k.clone(), json!({"status": status, "body": body, "at": at}));
+        }
+        let sorted: BTreeMap<String, Value> = m.into_iter().collect();
+        let expected = Value::Object(sorted.into_iter().collect()).to_string();
+        assert_eq!(dump_data(&load_data(src, 7.0).unwrap()), expected);
+        assert!(load_data("null", 0.0).unwrap().is_empty());
+        assert!(load_data("[1]", 0.0).is_err());
+    }
 }

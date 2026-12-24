@@ -523,7 +523,17 @@ pub fn window_since(state: Option<&Table>) -> Result<NaiveDate, String> {
 
 /// `window_since` の、読み解いた状態から決める版 (同じ中身を何度も読み解かない)
 pub fn window_since_of(st: &super::state::State) -> Result<NaiveDate, String> {
-    let through = DateTime::parse_from_rfc3339(&st.through)
+    window_since_from(
+        &st.through,
+        st.artifacts
+            .get("consulting_dashboard/read_retry.json")
+            .map(String::as_str),
+    )
+}
+
+/// `window_since` の、どこまで読んだかと `read_retry.json` の中身から決める版
+pub fn window_since_from(through: &str, read_retry: Option<&str>) -> Result<NaiveDate, String> {
+    let through = DateTime::parse_from_rfc3339(through)
         .map_err(|_| format!("{STATE_TABLE}: 時刻が読めません"))?;
     let day = |d: i64| {
         (through - chrono::Duration::days(d))
@@ -534,7 +544,7 @@ pub fn window_since_of(st: &super::state::State) -> Result<NaiveDate, String> {
     let boundary = day(1);
     let floor = day(3);
     let mut oldest = boundary.clone();
-    for since in retry_pending_in(st)?.into_values() {
+    for since in retry_pending_from(read_retry)?.into_values() {
         if since < oldest {
             oldest = since;
         }
@@ -987,10 +997,7 @@ pub async fn build_c2(
     targets.extend(added.iter().cloned());
     // 読み直し待ちの取引も足す (Python の `consulting_targets`: 対象の一覧にあるものだけ)
     let pending = match previous.and_then(|p| p.artifacts.as_ref()) {
-        Some(a) => retry_pending_from(
-            a.get("consulting_dashboard/read_retry.json")
-                .map(String::as_str),
-        ),
+        Some(a) => retry_pending_from(a.get("consulting_dashboard/read_retry.json").as_deref()),
         None => retry_pending(previous.and_then(|p| p.tables.get(STATE_TABLE))),
     }
     .map_err(C2Error::Stopped)?;

@@ -142,7 +142,7 @@ async fn run_nightly(hubspot: &rust_dashboard::hubspot::HubSpotClient, dump: Opt
     // 段の始まりを時刻つきで出す (メモリを外から測るときの目印)
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter("rust_dashboard::consulting_sync=info")
+        .with_env_filter("rust_dashboard::consulting_sync=info,consulting_sync::mark=debug")
         .try_init();
     let Some(id) = rust_dashboard::db::sheets_client::consulting_write_spreadsheet_id() else {
         eprintln!("シートの設定がありません");
@@ -202,16 +202,35 @@ async fn run_nightly(hubspot: &rust_dashboard::hubspot::HubSpotClient, dump: Opt
                 started.elapsed().as_secs()
             );
             if let Some(path) = dump {
-                let tables: serde_json::Map<String, serde_json::Value> = b
-                    .plan
-                    .iter()
-                    .map(|p| (p.name.clone(), &p.table))
-                    .chain(b.held.iter().map(|(n, t)| (n.clone(), t)))
-                    .map(|(n, t)| (n, serde_json::json!({"cols": t.cols, "rows": t.rows})))
-                    .collect();
-                let v = serde_json::json!({"tables": tables, "blockers": b.blockers, "warnings": b.warnings});
-                std::fs::write(&path, serde_json::to_vec(&v).unwrap_or_default())
-                    .unwrap_or_else(|e| eprintln!("{path} に書けません: {e}"));
+                // 表を複製せずに 1 枚ずつ書く (書き出しでメモリを増やさない)
+                use std::io::Write;
+                let write = || -> std::io::Result<()> {
+                    let mut f = std::io::BufWriter::new(std::fs::File::create(&path)?);
+                    f.write_all(b"{\"tables\":{")?;
+                    let all = b
+                        .plan
+                        .iter()
+                        .map(|p| (&p.name, &p.table))
+                        .chain(b.held.iter().map(|(n, t)| (n, t)));
+                    for (i, (n, t)) in all.enumerate() {
+                        if i > 0 {
+                            f.write_all(b",")?;
+                        }
+                        serde_json::to_writer(&mut f, n)?;
+                        f.write_all(b":{\"cols\":")?;
+                        serde_json::to_writer(&mut f, &t.cols)?;
+                        f.write_all(b",\"rows\":")?;
+                        serde_json::to_writer(&mut f, &t.rows)?;
+                        f.write_all(b"}")?;
+                    }
+                    f.write_all(b"},\"blockers\":")?;
+                    serde_json::to_writer(&mut f, &b.blockers)?;
+                    f.write_all(b",\"warnings\":")?;
+                    serde_json::to_writer(&mut f, &b.warnings)?;
+                    f.write_all(b"}")?;
+                    f.flush()
+                };
+                write().unwrap_or_else(|e| eprintln!("{path} に書けません: {e}"));
             }
         }
         Err(e) => {
@@ -471,7 +490,7 @@ async fn run_c4(
                     "handovers": o.handovers,
                     "recording_links": o.c3.recording_links,
                     "ledger": o.ledger,
-                    "artifacts": o.artifacts,
+                    "artifacts": o.artifacts.to_map(),
                 });
                 std::fs::write(&path, serde_json::to_vec(&v).unwrap_or_default())
                     .unwrap_or_else(|e| eprintln!("{path} に書けません: {e}"));
