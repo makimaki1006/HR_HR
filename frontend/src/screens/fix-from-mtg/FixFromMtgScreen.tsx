@@ -1,0 +1,538 @@
+// /app/fix-from-mtg: MTG の文字起こしから、求人のどこをどう直すかを、発言の引用つきで並べる。
+// テスターにだけ返る。求人・媒体には何も送らない。OK にした直しを「求人の下書きに渡す形」のファイルにするだけ。
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ApiHttpError,
+  apiGet,
+  apiPost,
+  AuthRequiredError,
+  type ApiError,
+} from "../../api/client";
+import type { FixMeeting } from "../../generated/FixMeeting";
+import type { FixMeetingsResponse } from "../../generated/FixMeetingsResponse";
+import type { FixProposal } from "../../generated/FixProposal";
+import type { FixQuote } from "../../generated/FixQuote";
+import type { FixRunResponse } from "../../generated/FixRunResponse";
+
+const RUN_TIMEOUT_MS = 620_000;
+
+export function errorText(error: ApiError): string {
+  if (error instanceof AuthRequiredError)
+    return "ログインが切れています。開き直してログインしてください。";
+  if (error instanceof ApiHttpError) {
+    const body = error.body as { code?: unknown; error?: unknown } | null;
+    const code = body?.code ?? body?.error;
+    switch (code) {
+      case "consulting_tester_only":
+        return "この画面は、いまは決まった人だけが使えます。";
+      case "invalid_record_id":
+        return "取引の番号か URL を入れてください。";
+      case "mtg_sheet_unavailable":
+        return "MTG の一覧（コンサルKPI のシート）を読めませんでした。少し待ってからもう一度押してください。";
+      case "mtg_not_in_deal":
+        return "この MTG は、この取引の録画ではありません。一覧から選び直してください。";
+      case "recording_not_found":
+      case "transcript_not_found":
+        return "この MTG の文字起こしが Zoom にありません。";
+      case "zoom_not_configured":
+      case "zoom_unreachable":
+      case "zoom_failed":
+        return "Zoom から録画を読めませんでした。少し待ってからもう一度押してください。";
+      case "no_listing_in_deal":
+        return "この取引に、読める求人（HRハッカー・AirWork）がありません。";
+      case "fix_busy":
+        return "ほかの修正案を作っています。終わってからもう一度押してください。";
+      case "fix_timeout":
+        return "時間内に作り終わりませんでした。少し待ってからもう一度押してください。";
+      case "fix_ai_not_configured":
+      case "fix_ai_failed":
+      case "fix_ai_unreachable":
+      case "fix_ai_limit":
+        return "修正案を作る AI につながりませんでした。少し待ってからもう一度押してください。";
+      case "listing_changed":
+        return "求人の文が、修正案を作ったあとに変わっています。作り直してください。";
+      case "hubspot_busy":
+      case "hubspot_rate_limited":
+        return "HubSpot が混み合っています。少し待ってからもう一度押してください。";
+    }
+    if (error.status === 403) return "この画面を見る権限がありません。";
+  }
+  return "読み込めませんでした。少し待ってからもう一度押してください。";
+}
+
+/** 取引の URL か番号から、取引の番号を取り出す。 */
+export function dealIdOf(text: string): string | null {
+  const t = text.trim();
+  const url = /\/(?:record\/0-3|deal)\/(\d{1,20})/.exec(t);
+  if (url?.[1]) return url[1];
+  return /^\d{1,20}$/.test(t) ? t : null;
+}
+
+const mediaLabel = (m: string) =>
+  m === "hrh" ? "HRハッカー" : m === "airwork" ? "AirWork" : m;
+const sideLabel = (s: FixQuote["side"]) =>
+  s === "ours" ? "弊社" : s === "customer" ? "お客様" : "話し手不明";
+
+function recordingLink(run: FixRunResponse, q: FixQuote): string | null {
+  if (!run.share_url) return null;
+  const start = run.recording_start ? Date.parse(run.recording_start) : NaN;
+  if (Number.isNaN(start)) return run.share_url;
+  const sep = run.share_url.includes("?") ? "&" : "?";
+  return `${run.share_url}${sep}startTime=${String(start + q.offset_sec * 1000)}`;
+}
+
+function Quotes({ run, quotes }: { run: FixRunResponse; quotes: FixQuote[] }) {
+  return (
+    <ul className="fm-quotes">
+      {quotes.map((q) => {
+        const href = recordingLink(run, q);
+        return (
+          <li key={`${String(q.n)}-${q.text}`}>
+            <span className="fm-who">
+              {q.at}・{q.speaker || "話し手不明"}（{sideLabel(q.side)}）
+            </span>
+            <q>{q.text}</q>
+            {href ? (
+              <a href={href} target="_blank" rel="noreferrer">
+                録画で聞く
+              </a>
+            ) : null}
+            <details>
+              <summary>発言の全文</summary>
+              <p>{q.utterance}</p>
+            </details>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function proposalKey(p: FixProposal) {
+  return `${p.listing_id}|${p.field}|${p.replace_to}`;
+}
+
+function Card({
+  run,
+  p,
+  ok,
+  onToggle,
+}: {
+  run: FixRunResponse;
+  p: FixProposal;
+  ok: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <article className={`fm-card ${p.state === "check" ? "fm-check" : ""}`}>
+      <header>
+        <span className="fm-field">{p.field}</span>
+        <span className="fm-listing">
+          {mediaLabel(p.media)}「{p.listing_title || p.listing_id}」
+        </span>
+        <span className="fm-decision">
+          {p.decision === "decided" ? "お客様が決めた" : "弊社の提案"}
+        </span>
+      </header>
+      {p.why ? <p className="fm-why">{p.why}</p> : null}
+      {p.reasons.length ? (
+        <ul className="fm-reasons">
+          {p.reasons.map((r) => (
+            <li key={r}>{r}</li>
+          ))}
+        </ul>
+      ) : null}
+      <div className="fm-change">
+        <div>
+          <h4>
+            {p.replace_from.trim()
+              ? "直すところ"
+              : "足すところ（いまの文に無い）"}
+          </h4>
+          {p.replace_from.trim() ? <del>{p.replace_from}</del> : null}
+        </div>
+        <div>
+          <h4>こう直す</h4>
+          <ins>{p.replace_to}</ins>
+        </div>
+      </div>
+      <details className="fm-whole">
+        <summary>項目の全文を並べて見る</summary>
+        <div className="fm-diff">
+          <div>
+            <h4>いまの文</h4>
+            <pre>{p.before || "（空）"}</pre>
+          </div>
+          <div>
+            <h4>直したあとの文</h4>
+            <pre>
+              {p.after ??
+                `（いまの文に「${p.replace_from}」が見つかりません。入れたい文: ${p.replace_to}）`}
+            </pre>
+          </div>
+        </div>
+      </details>
+      <h4>根拠の発言</h4>
+      <Quotes run={run} quotes={p.quotes} />
+      {p.after !== null ? (
+        <label className="fm-ok">
+          <input type="checkbox" checked={ok} onChange={onToggle} /> この直しで
+          OK
+        </label>
+      ) : null}
+    </article>
+  );
+}
+
+export function FixFromMtgScreen() {
+  const initial = new URLSearchParams(window.location.search).get("deal") ?? "";
+  const [dealText, setDealText] = useState(initial);
+  const [deal, setDeal] = useState<string | null>(dealIdOf(initial));
+  const [meetings, setMeetings] = useState<FixMeeting[] | null>(null);
+  const [uuid, setUuid] = useState("");
+  const [run, setRun] = useState<FixRunResponse | null>(null);
+  const [busy, setBusy] = useState<"" | "list" | "run" | "file">("");
+  const [error, setError] = useState("");
+  const [ok, setOk] = useState<Set<string>>(new Set());
+  const running = useRef<AbortController | null>(null);
+  useEffect(
+    () => () => {
+      running.current?.abort();
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!deal) return;
+    const ctrl = new AbortController();
+    /* eslint-disable react-hooks/set-state-in-effect -- 案件を変えたら、その案件の MTG を読み直す（前の結果を消してから） */
+    setBusy("list");
+    setError("");
+    setMeetings(null);
+    setRun(null);
+    /* eslint-enable react-hooks/set-state-in-effect */
+    void apiGet<FixMeetingsResponse>(
+      `/api/fix-from-mtg/meetings?deal=${deal}`,
+      { signal: ctrl.signal },
+    ).then((r) => {
+      if (ctrl.signal.aborted) return;
+      setBusy("");
+      if (!r.ok) {
+        setError(errorText(r.error));
+        return;
+      }
+      setMeetings(r.data.meetings);
+      setUuid(r.data.meetings[0]?.uuid ?? "");
+    });
+    return () => {
+      ctrl.abort();
+    };
+  }, [deal]);
+
+  const make = async (fresh: boolean) => {
+    if (!deal || !uuid) return;
+    running.current?.abort();
+    const ctrl = new AbortController();
+    running.current = ctrl;
+    setBusy("run");
+    setError("");
+    setRun(null);
+    setOk(new Set());
+    const r = await apiPost<FixRunResponse>(
+      "/api/fix-from-mtg/run",
+      { deal_id: deal, uuid, fresh },
+      { timeoutMs: RUN_TIMEOUT_MS, signal: ctrl.signal },
+    );
+    if (ctrl.signal.aborted) return;
+    setBusy("");
+    if (!r.ok) {
+      setError(errorText(r.error));
+      return;
+    }
+    setRun(r.data);
+  };
+
+  const ready = useMemo(
+    () => run?.proposals.filter((p) => p.state === "ready") ?? [],
+    [run],
+  );
+  const check = useMemo(
+    () => run?.proposals.filter((p) => p.state === "check") ?? [],
+    [run],
+  );
+  const chosen = useMemo(
+    () =>
+      run?.proposals.filter(
+        (p) => ok.has(proposalKey(p)) && p.after !== null,
+      ) ?? [],
+    [run, ok],
+  );
+  const byListing = useMemo(() => {
+    const m = new Map<string, FixProposal[]>();
+    for (const p of chosen)
+      m.set(p.listing_id, [...(m.get(p.listing_id) ?? []), p]);
+    return [...m.entries()];
+  }, [chosen]);
+  const toggle = (p: FixProposal) => {
+    setOk((s) => {
+      const n = new Set(s);
+      const k = proposalKey(p);
+      if (n.has(k)) n.delete(k);
+      else n.add(k);
+      return n;
+    });
+  };
+
+  const download = async (listingId: string, items: FixProposal[]) => {
+    if (!run) return;
+    // 同じ項目への直しが 2 つあるときは、先の直しのあとに次を当てる
+    const changes: { field: string; before: string; after: string }[] = [];
+    for (const p of items) {
+      const prev = changes.find((c) => c.field === p.field);
+      if (prev) prev.after = prev.after.replace(p.replace_from, p.replace_to);
+      else
+        changes.push({
+          field: p.field,
+          before: p.before,
+          after: p.after ?? p.before,
+        });
+    }
+    setBusy("file");
+    setError("");
+    const r = await apiPost<unknown>("/api/fix-from-mtg/handoff", {
+      deal_id: run.deal_id,
+      listing_id: listingId,
+      meeting_uuid: run.meeting.uuid,
+      changes,
+    });
+    setBusy("");
+    if (!r.ok) {
+      setError(errorText(r.error));
+      return;
+    }
+    const blob = new Blob([JSON.stringify(r.data, null, 2)], {
+      type: "application/json",
+    });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `fix-from-mtg-${listingId}-${run.meeting.date}.json`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+
+  return (
+    <div className="fm-page">
+      <main className="fm-sheet">
+        <nav className="fm-nav">
+          <a href="/app/job-copy">案件管理へ戻る</a>
+        </nav>
+        <h1>MTG から求人の修正案</h1>
+        <p className="fm-lead">
+          MTG
+          の文字起こしから、求人のどこをどう直すかを、発言の引用つきで並べます。求人・媒体・HubSpot
+          には何も書きません。
+        </p>
+        <form
+          className="fm-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const id = dealIdOf(dealText);
+            if (!id) {
+              setError("取引の番号か URL を入れてください。");
+              return;
+            }
+            setDeal(id);
+          }}
+        >
+          <label htmlFor="fm-deal">取引（HubSpot の URL か番号）</label>
+          <div className="fm-line">
+            <input
+              id="fm-deal"
+              value={dealText}
+              onChange={(e) => {
+                setDealText(e.target.value);
+              }}
+            />
+            <button type="submit" disabled={busy !== ""}>
+              MTG を探す
+            </button>
+          </div>
+        </form>
+        {busy === "list" ? (
+          <p className="fm-progress">MTG の一覧を読んでいます…</p>
+        ) : null}
+        {meetings?.length === 0 ? (
+          <p className="fm-warn">
+            この取引の録画 MTG は、コンサルKPI のシートにありません。
+          </p>
+        ) : null}
+        {meetings && meetings.length > 0 ? (
+          <section className="fm-meetings">
+            <h2>MTG を選ぶ（新しい順）</h2>
+            <ul>
+              {meetings.map((m) => (
+                <li key={m.uuid}>
+                  <label>
+                    <input
+                      type="radio"
+                      name="fm-mtg"
+                      checked={uuid === m.uuid}
+                      onChange={() => {
+                        setUuid(m.uuid);
+                      }}
+                    />
+                    <span>
+                      {m.at || m.date} {m.subject || "（件名なし）"} {m.host}
+                      {m.minutes ? ` ${m.minutes}分` : ""}
+                      {m.link_certainty && m.link_certainty !== "高"
+                        ? ` （この取引の録画か: ${m.link_certainty}）`
+                        : ""}
+                    </span>
+                  </label>
+                </li>
+              ))}
+            </ul>
+            <button
+              type="button"
+              className="fm-primary"
+              disabled={busy !== "" || !uuid}
+              onClick={() => void make(false)}
+            >
+              修正案を作る
+            </button>
+          </section>
+        ) : null}
+        {busy === "run" ? (
+          <p className="fm-progress">
+            文字起こしを読んで、修正案を作っています。2〜5 分ほどかかります。
+          </p>
+        ) : null}
+        {error ? <p className="fm-error">{error}</p> : null}
+        {run ? (
+          <section className="fm-result">
+            <div className="fm-summary">
+              <p>
+                {run.meeting.at || run.meeting.date}「{run.meeting.subject}」
+                発言 {run.utterances.toLocaleString("ja-JP")} 件・
+                {run.transcript_chars.toLocaleString("ja-JP")} 字を読みました。
+              </p>
+              <p>
+                修正案 {ready.length} 件・確かめてほしいもの {check.length}{" "}
+                件・検討中 {run.considering.length} 件
+                {run.cached ? `（${run.made_at} に作った結果）` : ""}
+                <button
+                  type="button"
+                  className="fm-link"
+                  disabled={busy !== ""}
+                  onClick={() => void make(true)}
+                >
+                  作り直す
+                </button>
+              </p>
+              <p className="fm-muted">
+                見た求人:{" "}
+                {run.listings
+                  .filter((l) => l.shown)
+                  .map(
+                    (l) =>
+                      `${mediaLabel(l.media)}「${l.title}」（${l.publication}）`,
+                  )
+                  .join("、")}
+                {run.listings.some((l) => !l.shown)
+                  ? ` ほか ${String(run.listings.filter((l) => !l.shown).length)} 件は見ていません`
+                  : ""}
+              </p>
+              {run.ai.truncated ? (
+                <p className="fm-warn">
+                  AI
+                  の答えが長すぎて途中で切れました。後ろの方の直しが欠けているかもしれません。
+                </p>
+              ) : null}
+            </div>
+            <h2>修正案（お客様が決めたこと）</h2>
+            {ready.length === 0 ? (
+              <p className="fm-muted">ありません。</p>
+            ) : null}
+            {ready.map((p) => (
+              <Card
+                key={proposalKey(p)}
+                run={run}
+                p={p}
+                ok={ok.has(proposalKey(p))}
+                onToggle={() => {
+                  toggle(p);
+                }}
+              />
+            ))}
+            <h2>確かめてください</h2>
+            <p className="fm-muted">
+              数字が発言と合わない・弊社の提案だけ・求人を直す話か分からない・いまの文に直す元が無い・日本語でない字が混じる・使えない表現の疑い、のどれかです。理由は各案に書いています。
+            </p>
+            {check.length === 0 ? (
+              <p className="fm-muted">ありません。</p>
+            ) : null}
+            {check.map((p) => (
+              <Card
+                key={proposalKey(p)}
+                run={run}
+                p={p}
+                ok={ok.has(proposalKey(p))}
+                onToggle={() => {
+                  toggle(p);
+                }}
+              />
+            ))}
+            <h2>まだ検討中のこと（修正案にしていません）</h2>
+            {run.considering.length === 0 ? (
+              <p className="fm-muted">ありません。</p>
+            ) : null}
+            {run.considering.map((c) => (
+              <article className="fm-card fm-plain" key={`${c.field}-${c.why}`}>
+                <header>
+                  <span className="fm-field">{c.field || "（項目なし）"}</span>
+                  <span className="fm-listing">{c.listing_title}</span>
+                </header>
+                {c.why ? <p className="fm-why">{c.why}</p> : null}
+                <Quotes run={run} quotes={c.quotes} />
+              </article>
+            ))}
+            {run.dropped.length ? (
+              <details className="fm-dropped">
+                <summary>使わなかった案 {run.dropped.length} 件</summary>
+                <ul>
+                  {run.dropped.map((d, i) => (
+                    <li key={`${d.field}-${String(i)}`}>
+                      {d.reason}: {d.field}
+                      {d.why ? `（${d.why}）` : ""}
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            ) : null}
+            <section className="fm-handoff">
+              <h2>OK にした直しを、求人の下書きに渡す</h2>
+              <p className="fm-muted">
+                押すと、求人ごとに直したあとの全項目のファイル（JSON）ができます。媒体にも
+                HubSpot にも送りません。
+              </p>
+              {byListing.length === 0 ? (
+                <p className="fm-muted">まだ OK にした直しはありません。</p>
+              ) : null}
+              {byListing.map(([id, items]) => (
+                <button
+                  key={id}
+                  type="button"
+                  disabled={busy !== ""}
+                  onClick={() => void download(id, items)}
+                >
+                  「{items[0]?.listing_title ?? id}」の {items.length}{" "}
+                  件をファイルにする
+                </button>
+              ))}
+            </section>
+          </section>
+        ) : null}
+      </main>
+    </div>
+  );
+}

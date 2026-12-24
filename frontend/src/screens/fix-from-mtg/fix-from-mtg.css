@@ -1,0 +1,289 @@
+/* MTG から求人の修正案。.fm-page の中だけに効かせる。質問の画面と同じ、紙のレポートに寄せた配色。 */
+body:has(> #app-root > .fm-page) {
+  margin: 0;
+}
+.fm-page {
+  --fm-line: #d9d5cc;
+  --fm-muted: #6a6f76;
+  --fm-ink: #23272c;
+  --fm-blue: #24517c;
+  --fm-amber: #b98a3a;
+  min-height: 100vh;
+  padding: 20px 24px 64px;
+  background: #efece5;
+  color: var(--fm-ink);
+  font-family:
+    -apple-system, BlinkMacSystemFont, "Hiragino Kaku Gothic ProN", "Yu Gothic",
+    Meiryo, sans-serif;
+  font-size: 14px;
+  line-height: 1.7;
+  font-variant-numeric: tabular-nums;
+}
+.fm-page *,
+.fm-page *::before,
+.fm-page *::after {
+  box-sizing: border-box;
+}
+.fm-page h1,
+.fm-page h2,
+.fm-page h4,
+.fm-page p,
+.fm-page ul {
+  margin: 0;
+}
+.fm-page a {
+  color: var(--fm-blue);
+}
+.fm-page :is(a, button, input, summary):focus-visible {
+  outline: 2px solid var(--fm-blue);
+  outline-offset: 2px;
+}
+.fm-page button {
+  font: inherit;
+  cursor: pointer;
+}
+.fm-page button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+.fm-sheet {
+  max-width: 1240px;
+  margin: 0 auto;
+  padding: 20px 40px 48px;
+  background: #fffefb;
+  border: 1px solid var(--fm-line);
+}
+.fm-nav {
+  font-size: 13px;
+}
+.fm-page h1 {
+  margin-top: 4px;
+  font-size: 24px;
+  line-height: 1.4;
+}
+.fm-page h2 {
+  margin-top: 28px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--fm-line);
+  font-size: 16px;
+}
+.fm-page h4 {
+  margin-top: 8px;
+  color: var(--fm-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+.fm-lead,
+.fm-muted {
+  color: var(--fm-muted);
+}
+.fm-lead {
+  margin-top: 4px;
+}
+.fm-form {
+  margin-top: 16px;
+}
+.fm-form label {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--fm-muted);
+  font-size: 13px;
+}
+.fm-line {
+  display: flex;
+  gap: 8px;
+}
+.fm-line input {
+  flex: 1;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid #a8a398;
+  border-radius: 4px;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+  font-size: 16px;
+}
+.fm-line button,
+.fm-primary,
+.fm-handoff button {
+  padding: 8px 20px;
+  border: 1px solid var(--fm-blue);
+  border-radius: 4px;
+  background: var(--fm-blue);
+  color: #fff;
+}
+.fm-meetings ul {
+  margin-top: 8px;
+  padding: 0;
+  list-style: none;
+}
+.fm-meetings li label {
+  display: flex;
+  gap: 8px;
+  padding: 4px 0;
+  cursor: pointer;
+}
+.fm-primary {
+  margin-top: 12px;
+}
+.fm-progress {
+  margin-top: 12px;
+  color: var(--fm-muted);
+}
+.fm-error,
+.fm-warn {
+  margin-top: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--fm-amber);
+  background: #fbf4e4;
+}
+.fm-summary {
+  margin-top: 20px;
+  padding: 12px 16px;
+  border: 1px solid var(--fm-line);
+  background: #f7f5f0;
+}
+.fm-summary p + p {
+  margin-top: 4px;
+}
+.fm-link {
+  margin-left: 12px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fm-blue);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.fm-card {
+  margin-top: 12px;
+  padding: 12px 16px;
+  border: 1px solid var(--fm-line);
+  border-left: 4px solid var(--fm-blue);
+  background: #fff;
+}
+.fm-card.fm-check {
+  border-left-color: var(--fm-amber);
+}
+.fm-card.fm-plain {
+  border-left-color: #9a9ea4;
+}
+.fm-card header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  align-items: baseline;
+}
+.fm-field {
+  font-size: 16px;
+  font-weight: 700;
+}
+.fm-listing {
+  color: var(--fm-muted);
+}
+.fm-decision {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--fm-muted);
+}
+.fm-why {
+  margin-top: 4px;
+}
+.fm-reasons {
+  margin-top: 6px;
+  padding: 6px 12px 6px 28px;
+  background: #fbf4e4;
+}
+.fm-change {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-top: 6px;
+}
+.fm-change del,
+.fm-change ins {
+  display: block;
+  margin-top: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--fm-line);
+  white-space: pre-wrap;
+  word-break: break-word;
+  text-decoration: none;
+}
+.fm-change del {
+  background: #faf9f6;
+  color: #5b5850;
+}
+.fm-change ins {
+  background: #eef3f8;
+  font-weight: 600;
+}
+.fm-whole {
+  margin: 6px 0 8px;
+}
+.fm-whole summary {
+  cursor: pointer;
+  color: #3d5a80;
+}
+.fm-diff {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.fm-diff pre {
+  margin: 2px 0 0;
+  padding: 8px 10px;
+  max-height: 260px;
+  overflow: auto;
+  border: 1px solid var(--fm-line);
+  background: #faf9f6;
+  font: inherit;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.fm-diff > div:last-child pre {
+  background: #eef3f8;
+}
+.fm-quotes {
+  margin-top: 2px;
+  padding: 0;
+  list-style: none;
+}
+.fm-quotes li {
+  padding: 4px 0;
+  border-top: 1px dotted var(--fm-line);
+}
+.fm-quotes li:first-child {
+  border-top: 0;
+}
+.fm-who {
+  margin-right: 8px;
+  color: var(--fm-muted);
+  font-size: 13px;
+}
+.fm-quotes q {
+  margin-right: 8px;
+}
+.fm-quotes details {
+  font-size: 13px;
+  color: var(--fm-muted);
+}
+.fm-ok {
+  display: inline-flex;
+  gap: 6px;
+  margin-top: 8px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.fm-dropped {
+  margin-top: 20px;
+  color: var(--fm-muted);
+}
+.fm-dropped ul {
+  padding-left: 20px;
+}
+.fm-handoff button {
+  display: block;
+  margin-top: 8px;
+}

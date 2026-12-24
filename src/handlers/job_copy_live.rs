@@ -3,6 +3,8 @@
 mod apply_reasons;
 /// 日本語の質問に答える画面 (/app/ask)。
 pub mod ask;
+/// MTG の文字起こしから求人の修正案を出す画面 (/app/fix-from-mtg)。
+pub mod fix_from_mtg;
 #[path = "job_copy_live/recent_changes.rs"]
 mod recent_changes;
 #[path = "job_copy_live/report_snapshot.rs"]
@@ -2362,6 +2364,7 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         .merge(transfer::router())
         .merge(report_slides::router())
         .merge(ask::router())
+        .merge(fix_from_mtg::router())
         .layer(Extension(access))
 }
 

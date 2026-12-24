@@ -360,6 +360,17 @@ pub const NAV_DEFS: &[NavDef] = &[
         requires: Some(Feature::Ask),
         hidden: None,
     },
+    // MTG から求人の修正案 (React 画面 /app/fix-from-mtg)。テスターだけに出す (質問と同じ条件)。
+    NavDef {
+        id: "fix-from-mtg",
+        label: "MTGから修正案",
+        title: Some("MTG の文字起こしから、求人のどこをどう直すかを、発言の引用つきで出す"),
+        kind: NavKind::App,
+        target: "/app/fix-from-mtg",
+        group: None,
+        requires: Some(Feature::Ask),
+        hidden: None,
+    },
     // 求人チェック (React 画面 /app/listing-check)。データ (`/api/listing-check/salary`) は案件管理と同じく
     // 会社ドメインの Google ログインの人にだけ返す。
     NavDef {
