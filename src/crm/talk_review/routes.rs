@@ -527,6 +527,15 @@ fn check_ids() -> Vec<String> {
         .collect()
 }
 
+/// 画面の上の 1 行に出す、判定の裏の処理の起動時の読み取り (`bg_retry` の名前)
+const WATCHED_TASKS: [&str; 2] = ["talk_review.known_ids", "talk_review.contact_known_ids"];
+
+/// やり直している・止まっている処理があればその状態。全部動いていれば None (応答に項目を出さない)
+fn worker_problems() -> Option<Vec<crate::bg_retry::BgTaskStatus>> {
+    let v = crate::bg_retry::troubled(&WATCHED_TASKS);
+    (!v.is_empty()).then_some(v)
+}
+
 fn now_text(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
@@ -631,6 +640,7 @@ pub(in crate::crm) async fn get_summary(
         dial_breakdown_pending: breakdown_pending,
         total,
         team_totals,
+        worker_problems: worker_problems(),
     };
     if !cfg.enabled || state.audit.is_none() {
         return Json(base(

@@ -168,6 +168,11 @@ pub struct TalkSummaryResponse {
     pub total: TalkPersonRow,
     /// チームごとの全体の行 (name と team はチーム名)。total と同じ数え方で、そのチームの人だけを合わせたもの
     pub team_totals: Vec<TalkPersonRow>,
+    /// 判定の裏の処理が、起動時の読み取りに失敗してやり直している・止まっているとき、その処理の状態。
+    /// 動いていれば項目ごと出さない (画面は何も出さない)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub worker_problems: Option<Vec<crate::bg_retry::BgTaskStatus>>,
 }
 
 /// 1 本の電話の 1 項目の判定 (一覧用)
