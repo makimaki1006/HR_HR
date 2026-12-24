@@ -262,17 +262,18 @@ describe('トークの振り返り: 電話の一覧と詳細', () => {
     const rows = screen.getAllByTestId('talk-call-row');
     expect(rows).toHaveLength(6);
     expect(Array.from(rows[0]?.querySelectorAll('td') ?? []).map(td => td.textContent)).toEqual(
-      ['10/19 15:42', '3分32秒', '日程が決まらなかった', '×', '○', '×', '−', '×', '−', '×', '−', '−', '−', '', '', '前回の時期と用件を言っていません。']);
+      // ランク・先方の答えと直すとよい点は最後の 1 列にまとめる (日程が決まらなかった電話は直すとよい点だけ)
+      ['10/19 15:42', '3分32秒', '日程が決まらなかった', '×', '○', '×', '−', '×', '−', '×', '−', '−', '−', '前回の時期と用件を言っていません。']);
     // ヒアリングの項目は ○× の列にせず、先方の答えを 1 行で出す (答えが得られなかった項目は「得られず」)
     expect(screen.getAllByRole('columnheader').map(h => h.textContent)).not.toContain('予算');
     expect(rows[1]?.querySelector('[data-testid="talk-call-answers"]')?.textContent)
-      .toBe('入社 3か月以内・職種 現場系・理由 欠員・予算 得られず（未定）・本人が判断者');
-    expect(rows[3]?.querySelector('[data-testid="talk-call-answers"]')?.textContent).toBe('');
+      .toBe('先方の答え: 入社 3か月以内・職種 現場系・理由 欠員・予算 得られず（未定）・本人が判断者');
+    expect(rows[3]?.querySelector('[data-testid="talk-call-answers"]')).toBeNull();
     // ランク: 予算は未定・入社時期は3か月以内・判断する人は本人で、満たすのは 2 つなので A。日程が決まらなかった電話は空
     // ランクの下に、3 つの条件 (予算・時期・判断) のどれを満たしたかを出す
     expect(rows[1]?.querySelector('[data-testid="talk-call-rank"] .talk-rank')?.textContent).toBe('A');
     expect(rows[1]?.querySelector('[data-testid="talk-call-rank-checks"]')?.textContent).toBe('予算×時期○判断○');
-    expect(rows[0]?.querySelector('[data-testid="talk-call-rank"]')?.textContent).toBe('');
+    expect(rows[0]?.querySelector('[data-testid="talk-call-rank"]')).toBeNull();
     expect(rows[3]?.textContent).toContain('文字起こし待ち');
     // 取れない・判定できなかった電話は理由を添える
     expect(rows[4]?.querySelector('[data-testid="talk-call-status"]')?.textContent).toBe('取れない（録音が残っていません）');
@@ -535,8 +536,8 @@ describe('トークの振り返り: タブとアポの内訳', () => {
     expect(screen.getByRole('tab', { name: '数字' }).getAttribute('aria-selected')).toBe('true');
     expect(heads()).toContain('アポ率');
     expect(heads().some(h => h.startsWith('判定した電話数'))).toBe(false);
-    // 「ヒアリング」「アポの質」の列は無いのでタブも出さない
-    expect(screen.getAllByRole('tab').map(t => t.textContent)).toEqual(['数字', 'アポ前', 'アポ後']);
+    // 上は 人ごとの表 / 時間帯・曜日・月 / リストの架電状況、表の中は 数字 / アポ前 / アポ後 / トークの判定（グラフ）
+    expect(within(screen.getByTestId('talk-tabs')).getAllByRole('tab').map(t => t.textContent)).toEqual(['数字', 'アポ前', 'アポ後', 'トークの判定（グラフ）']);
     fireEvent.click(screen.getByRole('tab', { name: 'アポ前' }));
     expect(navigate).toHaveBeenLastCalledWith(route({ tab: 'talk' }));
     unmount();
@@ -650,9 +651,9 @@ describe('トークの振り返り: タブとアポの内訳', () => {
     }
   });
 
-  it('タブは数字・アポ前・アポ後の3つで、アポ前とアポ後で出す項目が分かれる', () => {
+  it('表のタブは数字・アポ前・アポ後・トークの判定で、アポ前とアポ後で出す項目が分かれる', () => {
     const { unmount } = render(<TalkPanel route={route({ tab: 'talk' })} navigate={() => undefined} fixture />);
-    expect(within(screen.getByTestId('talk-tabs')).getAllByRole('tab').map(b => b.textContent)).toEqual(['数字', 'アポ前', 'アポ後']);
+    expect(within(screen.getByTestId('talk-tabs')).getAllByRole('tab').map(b => b.textContent)).toEqual(['数字', 'アポ前', 'アポ後', 'トークの判定（グラフ）']);
     const before = within(screen.getByTestId('talk-table')).getAllByRole('columnheader').map(h => h.textContent);
     expect(before.some(t => t.includes('前回の時期と用件を言う'))).toBe(true);
     expect(before.some(t => t.includes('時期改め'))).toBe(false);

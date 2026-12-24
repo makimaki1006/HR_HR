@@ -2,8 +2,11 @@
 #![recursion_limit = "256"]
 pub mod audit;
 pub mod auth;
+pub mod bg_retry;
 pub mod call_practice;
 pub mod config;
+pub mod consulting_snapshot;
+pub mod consulting_sync;
 pub mod crm;
 pub mod db;
 pub mod deal_note;
@@ -17,6 +20,7 @@ pub mod job_copy_date;
 pub mod job_gen;
 pub mod listing_airwork_check;
 pub mod listing_bruru;
+pub mod listing_jobgear;
 pub mod listing_salary_check;
 pub mod listing_text_check;
 pub mod media_engine;
@@ -24,6 +28,8 @@ pub mod mem_watch;
 pub mod minimum_wage;
 pub mod models;
 pub mod portal;
+pub mod rikurozi_ops;
+pub mod sales_kpi_sync;
 pub mod scout;
 pub mod startup_queue;
 pub mod text_util;
@@ -117,6 +123,9 @@ mod router_startup_test;
 // 本物の build_app() + ログイン済み cookie で通す結合テスト。
 #[cfg(test)]
 mod platform_api_tests;
+// 2026-12-24: ログイン無しで中身を返す口の棚卸し (わざと公開している口の一覧と照らす)。
+#[cfg(test)]
+mod public_routes_audit_test;
 
 pub fn build_app(state: Arc<AppState>) -> Router {
     let login_cookie = auth::login_cookie::CookieState::from_env(state.clone());
@@ -845,6 +854,15 @@ pub fn build_app(state: Arc<AppState>) -> Router {
                 .layer(DefaultBodyLimit::max(JOBGEN_NORMALIZE_BODY_LIMIT_BYTES)),
         )
         .route(
+            "/api/jobgen/auto/runs",
+            get(job_gen::auto::api_list).post(job_gen::auto::api_start),
+        )
+        .route("/api/jobgen/auto/runs/{id}", get(job_gen::auto::api_get))
+        .route(
+            "/api/jobgen/mtg_digest",
+            post(job_gen::handlers::jobgen_mtg_digest),
+        )
+        .route(
             "/api/jobgen/extract",
             post(job_gen::handlers::jobgen_extract),
         )
@@ -924,21 +942,9 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             http::HeaderValue::from_static("public, max-age=604800, immutable"),
         ));
 
-    // JSON REST API v1（認証不要 - MCP/AI連携用）
-    let api_v1 = Router::new()
-        .route("/api/v1/companies", get(handlers::api_v1::search_companies))
-        .route(
-            "/api/v1/companies/{corporate_number}",
-            get(handlers::api_v1::company_profile),
-        )
-        .route(
-            "/api/v1/companies/{corporate_number}/nearby",
-            get(handlers::api_v1::nearby_companies),
-        )
-        .route(
-            "/api/v1/companies/{corporate_number}/postings",
-            get(handlers::api_v1::company_postings),
-        );
+    // JSON REST API v1（旧 MCP/AI 連携用。ログイン無しで SalesNow の会社データを返していた）。
+    // 2026-12-24 に止めた。どの口も 410 と「終わりました」だけを返す (handlers::api_v1)。
+    let api_v1 = handlers::api_v1::router();
 
     // 2026-05-22 セキュリティ修正 (Agent A3 H5): セキュリティヘッダ追加。
     // CSP / X-Frame-Options / X-Content-Type-Options / HSTS / Referrer-Policy を
@@ -1095,7 +1101,7 @@ fn origin_allowed(origin: &str) -> bool {
 /// Origin も Referer も付けずに書き込みできる「機械向け経路」 (パスの前方一致)。
 ///
 /// 2026-09-30 の棚卸しでは該当が無かった。理由:
-/// - `/scout/*` (独自トークン)・`/login`・`/auth/google/*`・`/api/v1/*` (GET のみ) は
+/// - `/scout/*` (独自トークン)・`/login`・`/auth/google/*`・`/api/v1/*` (2026-12-24 に止めた口、常に 410) は
 ///   そもそも `auth_middleware` の外にあり、この検査を通らない。
 /// - `/api/jobgen/*` の掲載点検スクリプト (`scripts/journey_smoke.py`、`X-Api-Token`) は
 ///   `jobgen_auth_middleware` がトークン一致で先に通すので、この検査に来ない。
@@ -2047,6 +2053,8 @@ async fn health_check(
         "turso_external": turso_external_status,
         "salesnow": salesnow_status,
         "audit": audit_status,
+        // 夜だけ別の機械で動かすコンサルKPI の夜の更新が、アプリと版・書き先が合っているかを見る値
+        "consulting_sync": crate::consulting_sync::nightly::health_fields(),
     }))
 }
 

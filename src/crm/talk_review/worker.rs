@@ -1658,6 +1658,7 @@ impl<Z: TranscriptSource + 'static, J: Judge + 'static> Worker<Z, J> {
                     self.apo_scan_day = Some(today);
                     // 9/1 からそろったので画面に出してよい (書けていない分はメモリにあり、次の周回で書く)
                     st.counts.set_ready();
+                    st.counts.set_scanned();
                 }
                 Err(e) => {
                     tracing::warn!(error = %e.error_kind(), "talk review: apo events rescan failed")
@@ -2055,19 +2056,13 @@ impl<Z: TranscriptSource + 'static, J: Judge + 'static> Worker<Z, J> {
     }
 
     async fn run(mut self) {
-        match store::blocking(&self.audit, {
-            let since =
-                store::ts_text(Utc::now() - chrono::Duration::days(self.cfg.backfill_days + 2));
-            move |t| store::known_ids(t, &since)
+        // 一時的な失敗で worker ごと終わらないよう、読めるまで間を空けてやり直す (`bg_retry`)
+        let (audit, days) = (self.audit.clone(), self.cfg.backfill_days);
+        self.known = crate::bg_retry::until_ok("talk_review.known_ids", || {
+            let since = store::ts_text(Utc::now() - chrono::Duration::days(days + 2));
+            store::blocking(&audit, move |t| store::known_ids(t, &since))
         })
-        .await
-        {
-            Ok(k) => self.known = k,
-            Err(e) => {
-                tracing::warn!(error = %e, "talk review: cannot read known ids; worker stops");
-                return;
-            }
-        }
+        .await;
         // 起動後に 1 回: 録音 URL が無いとして取れなかった古い行を、通話履歴から探して試し直す
         {
             let since =
@@ -2174,6 +2169,10 @@ pub fn spawn_worker(state: Arc<AppState>) {
         judge.clone(),
         cfg.clone(),
     );
+    // 12/1 以降に「日本語でない」で取れなかった電話を、録音から起こし直して接触からやり直す (一度きり)
+    super::asr_redo::spawn(audit.clone(), zoom.clone(), judge.clone());
+    // その日の数字の途中経過を Slack の DM で送る (送り先の設定があるときだけ)
+    super::progress::spawn(audit.clone(), client.clone(), zoom.clone(), cfg.clone());
     let w = Worker {
         audit,
         zoom: Arc::new(super::hs_store::Stored {
@@ -2236,7 +2235,7 @@ mod tests {
         }
         async fn find_caller(&self, number: &str, _: i64) -> Result<Option<String>, ZoomError> {
             match number {
-                "03-1111-2222" => Ok(Some("Kubo@X".into())),
+                "03-1111-2222" => Ok(Some("Kono@X".into())),
                 "03-3333-4444" => Ok(Some("outsider@x".into())),
                 "err" => Err(ZoomError::Transient("x".into())),
                 "gone" => Err(ZoomError::Gone),
@@ -2694,15 +2693,15 @@ mod tests {
     async fn rows_go_to_the_zoom_caller_not_the_hubspot_owner() {
         let z = FakeZoom(Ok(vec![]));
         let m: HashMap<String, String> = [
-            ("kubo@x".to_string(), "11".to_string()),
-            ("aikawa@x".to_string(), "22".to_string()),
+            ("kono@x".to_string(), "11".to_string()),
+            ("otsuno@x".to_string(), "22".to_string()),
         ]
         .into();
         let who = |n: Option<&'static str>| {
             let (z, m) = (&z, &m);
             async move { caller_owner(z, "22", n, 0, m).await }
         };
-        // HubSpot では相川さん (22) の名前でも、Zoom でかけたのは久保さん (11)。メールの大小文字は区別しない
+        // HubSpot では乙野さん (22) の名前でも、Zoom でかけたのは甲野さん (11)。メールの大小文字は区別しない
         assert_eq!(who(Some("03-1111-2222")).await, Ok("11".into()));
         // かけた人が担当者に居ない・Zoom に見つからない・番号が無い・通話が消えた → HubSpot の担当者のまま
         assert_eq!(who(Some("03-3333-4444")).await, Ok("22".into()));

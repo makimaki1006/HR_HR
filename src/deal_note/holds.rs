@@ -5,6 +5,7 @@
 //! - 周回が録画を hold:中 にしたとき、録画の日時・件名・社外の参加者・理由を 1 行足す。
 //! - 管理画面で候補の取引 (または「付けない」) を選ぶと、同じ行の pick 列に書く。
 //! - 次の周回が、選んだ取引に結び付けて処理し (読むだけのときは `hrhr_dryrun` に出す)、反映した時刻と結果を書く。
+//! - 人が選んだ録画 (「付けない」も) は、拾い直し (`worker/rescue.rs`) も自動の結び付けもしない。
 //!   選ばれる前に別の手順で結び付いたときも、その結果を書いて一覧から「済み」にする。
 //!
 //! 会議IDが表に無い hold:低 は候補が無いので対象外 (同日決定)。
@@ -16,8 +17,9 @@
 //! 管理者だけ (CRM と同じ会社の Google ログイン + 管理者)。**単一インスタンス前提** (worker と同じ)。
 #![allow(clippy::result_large_err)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -52,8 +54,9 @@ pub const HEADERS: &[&str] = &[
     "picked_at",
     "applied_at",
     "result",
+    "ai_fails",
 ];
-const COLS: usize = 14;
+const COLS: usize = 15;
 /// pick 列の「付けない」
 pub const PICK_NONE: &str = "none";
 /// 一覧に出す期間 (保留にした日から)
@@ -79,12 +82,19 @@ pub struct HoldRow {
     pub picked_at: String,
     pub applied_at: String,
     pub result: String,
+    /// 選んだあとに AI の読み取りに失敗した回数 (選んだ録画は拾い直しに回らないので、ここで数える)
+    pub ai_fails: i64,
 }
 
 impl HoldRow {
-    /// 選ばれていて、まだ反映していない
+    /// 人が選んだ (「付けない」も)。拾い直しも自動の結び付けもしない
+    pub fn picked(&self) -> bool {
+        !self.pick.is_empty()
+    }
+
+    /// 取引を選ばれていて、まだ反映していない
     pub fn waiting(&self) -> bool {
-        !self.pick.is_empty() && self.applied_at.is_empty()
+        self.picked() && self.pick != PICK_NONE && self.applied_at.is_empty()
     }
 }
 
@@ -93,10 +103,12 @@ pub async fn read_rows(sheet: &Sheet) -> Result<Vec<HoldRow>, String> {
         .read(TAB, COLS)
         .await
         .map_err(|e| format!("{TAB} を読めない {e:?}"))?;
+    let mut seen = HashSet::new();
     Ok(rows
         .into_iter()
         .enumerate()
-        .filter(|(_, r)| !r[0].is_empty())
+        // 同じ録画の行が 2 つあれば上の行だけを使う (選ぶ側と周回で同じ行を見る)
+        .filter(|(_, r)| !r[0].is_empty() && seen.insert(r[0].clone()))
         .map(|(i, r)| HoldRow {
             row: i + 2,
             uuid: r[0].clone(),
@@ -113,6 +125,7 @@ pub async fn read_rows(sheet: &Sheet) -> Result<Vec<HoldRow>, String> {
             picked_at: r[11].clone(),
             applied_at: r[12].clone(),
             result: r[13].clone(),
+            ai_fails: r[14].trim().parse().unwrap_or(0),
         })
         .collect())
 }
@@ -135,14 +148,23 @@ pub async fn append_row(sheet: &Sheet, row: &HoldRow) -> Result<Option<usize>, S
         .map_err(|e| format!("{TAB} に書けない {e:?}"))
 }
 
-/// 反映した時刻と結果を書く (周回から)
-pub async fn mark_applied(sheet: &Sheet, row: usize, result: &str) -> Result<(), String> {
+/// 反映した時刻と結果を書く (周回から)。書いた時刻を返す
+pub async fn mark_applied(sheet: &Sheet, row: usize, result: &str) -> Result<String, String> {
     let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     sheet
         .update(vec![(
             a1(TAB, &format!("M{row}:N{row}")),
             vec![vec![json!(now), json!(result)]],
         )])
+        .await
+        .map_err(|e| format!("{TAB} に書けない {e:?}"))?;
+    Ok(now)
+}
+
+/// AI の読み取りに失敗した回数を書く (周回から)
+pub async fn save_ai_fails(sheet: &Sheet, row: usize, n: i64) -> Result<(), String> {
+    sheet
+        .update(vec![(a1(TAB, &format!("O{row}")), vec![vec![json!(n)]])])
         .await
         .map_err(|e| format!("{TAB} に書けない {e:?}"))
 }
@@ -151,9 +173,13 @@ pub async fn mark_applied(sheet: &Sheet, row: usize, result: &str) -> Result<(),
 pub fn result_text(status: &str, live: bool, picked: bool) -> String {
     let base = match status {
         "ok" if live => "メモを作成した".to_string(),
-        "ok" => "読むだけ: メモを hrhr_dryrun に出した".to_string(),
+        "ok" | "ok(読むだけ)" => "読むだけ: メモを hrhr_dryrun に出した".to_string(),
         "already_has_note" => "取引にこの商談のメモがすでにあった".to_string(),
         "no_vtt" => "文字起こしが無いためメモを作らなかった".to_string(),
+        "no_recording_files" => "Zoom の録画の詳細を取れなかった".to_string(),
+        "note_write_review" => {
+            "メモの送信結果を確かめられていない (状態シートの rec_queue を人が確かめる)".to_string()
+        }
         "hold:out_of_pipeline" => "メモを書かないパイプラインの取引だった".to_string(),
         "hold:out_of_stage" => "メモを書かないステージの取引だった".to_string(),
         "hold:中" | "hold:低" if picked => {
@@ -183,6 +209,7 @@ pub fn transient(status: &str) -> bool {
             | "note_check_wait"
             | "note_write_pending"
             | "note_write_review"
+            | "ai_wait"
     )
 }
 
@@ -224,24 +251,39 @@ pub struct HoldApi {
     pub live: bool,
     /// 周回が最後に使った会議ID → 候補 (画面の候補と周回の結び付けをそろえる)
     zmap: Mutex<Arc<HashMap<String, Vec<Cand>>>>,
+    zmap_at: Mutex<Option<Instant>>,
+    /// 周回・拾い直しがいま処理している録画。この間は選べない。
+    /// 周回は「タブを読む → 印を付ける」を、管理画面は「印を見る → 選んだ取引を書く」を、これを持ったまま行う
+    pub working: Mutex<HashSet<String>>,
 }
 
 static API: OnceLock<Arc<HoldApi>> = OnceLock::new();
 
 impl HoldApi {
     pub fn install(sheet: Arc<Sheet>, live: bool) -> Arc<HoldApi> {
-        API.get_or_init(|| {
-            Arc::new(HoldApi {
-                sheet,
-                live,
-                zmap: Mutex::new(Arc::new(HashMap::new())),
-            })
-        })
-        .clone()
+        API.get_or_init(|| Arc::new(Self::new(sheet, live))).clone()
+    }
+
+    pub fn new(sheet: Arc<Sheet>, live: bool) -> Self {
+        Self {
+            sheet,
+            live,
+            zmap: Default::default(),
+            zmap_at: Mutex::new(None),
+            working: Default::default(),
+        }
+    }
+
+    pub async fn cands_stale(&self) -> bool {
+        self.zmap_at
+            .lock()
+            .await
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3600))
     }
 
     pub async fn set_zmap(&self, zmap: &HashMap<String, Vec<Cand>>) {
         *self.zmap.lock().await = Arc::new(zmap.clone());
+        *self.zmap_at.lock().await = Some(Instant::now());
     }
 
     async fn zmap(&self) -> Arc<HashMap<String, Vec<Cand>>> {
@@ -252,9 +294,21 @@ impl HoldApi {
 #[derive(Clone)]
 struct Ctx {
     access: CrmAccess,
+    /// テストで差し替える。None なら周回が入れたもの
+    api: Option<Arc<HoldApi>>,
+}
+
+impl Ctx {
+    fn api(&self) -> Option<&Arc<HoldApi>> {
+        self.api.as_ref().or_else(|| API.get())
+    }
 }
 
 pub fn router(access: CrmAccess) -> Router<Arc<AppState>> {
+    router_with(access, None)
+}
+
+pub(super) fn router_with(access: CrmAccess, api: Option<Arc<HoldApi>>) -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/admin/deal-note/holds", routing::get(list))
         .route(
@@ -262,7 +316,7 @@ pub fn router(access: CrmAccess) -> Router<Arc<AppState>> {
             routing::get(candidates),
         )
         .route("/api/admin/deal-note/holds/pick", routing::post(pick))
-        .layer(Extension(Arc::new(Ctx { access })))
+        .layer(Extension(Arc::new(Ctx { access, api })))
 }
 
 fn err(status: StatusCode, code: &str, message: &str) -> Response {
@@ -330,7 +384,7 @@ async fn list(
         return r;
     }
     let portal_id = crate::hubspot::deep_link::hubspot_portal_id();
-    let Some(api) = API.get() else {
+    let Some(api) = ctx.api() else {
         return Json(DealNoteHolds {
             configured: false,
             live: false,
@@ -476,7 +530,7 @@ async fn candidates(
     if let Err(r) = admin_email(&session, &state, &ctx).await {
         return r;
     }
-    let Some(api) = API.get() else {
+    let Some(api) = ctx.api() else {
         return not_running();
     };
     let row = match find_row(api, &q.uuid).await {
@@ -544,9 +598,18 @@ async fn pick(
             "送った内容を読めません",
         );
     };
-    let Some(api) = API.get() else {
+    let Some(api) = ctx.api() else {
         return not_running();
     };
+    // 書き終えるまで持つ (この間に周回・拾い直しが同じ録画を始めない)
+    let working = api.working.lock().await;
+    if working.contains(&body.uuid) {
+        return err(
+            StatusCode::CONFLICT,
+            "processing",
+            "この録画はいま自動で処理しています。数分待ってから、一覧を開き直してください。",
+        );
+    }
     let row = match find_row(api, &body.uuid).await {
         Ok(Some(r)) => r,
         Ok(None) => return not_found(),
@@ -558,6 +621,27 @@ async fn pick(
             "already_applied",
             "この録画はもう反映済みです。選び直せません。",
         );
+    }
+    // 送信の結果を確かめている録画に別の取引を選ばせない
+    if api.live {
+        match api.sheet.note_reservations().await {
+            Ok(m) if !m.contains_key(&row.uuid) => {}
+            Ok(_) => {
+                return err(
+                    StatusCode::CONFLICT,
+                    "note_sending",
+                    "この録画のメモは送信の結果を確かめています。しばらく待ってから、一覧を開き直してください。",
+                )
+            }
+            Err(e) => {
+                tracing::warn!(error = ?e, "deal note holds: 送信の予約を読めない");
+                return err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "sheet_unavailable",
+                    "状態シートを読めませんでした。少し待ってからもう一度お試しください。",
+                );
+            }
+        }
     }
     let (pick, dealname) = match body.deal_id.as_deref().map(str::trim) {
         None | Some("") => (PICK_NONE.to_string(), String::new()),
@@ -595,6 +679,17 @@ async fn pick(
             "状態シートに書けませんでした。少し待ってからもう一度お試しください。",
         );
     }
+    drop(working);
+    // タブには最後に選んだ人と時刻だけが残る。選び直しの前の分も含めて、操作の記録に 1 件ずつ残す
+    crate::audit::record_event(
+        &state.audit,
+        &session,
+        "deal_note_hold_pick",
+        "recording",
+        &row.uuid,
+        &json!({ "pick": pick, "before": row.pick }).to_string(),
+    )
+    .await;
     Json(json!({ "uuid": row.uuid, "pick": pick, "pick_dealname": dealname, "picked_by": me, "picked_at": now }))
         .into_response()
 }

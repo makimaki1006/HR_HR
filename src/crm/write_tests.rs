@@ -382,6 +382,7 @@ fn test_config() -> AppConfig {
         password_login_emails: Vec::new(),
         hellowork_db_path: String::new(),
         hellowork_db_enabled: false,
+        consulting_testers: Default::default(),
         indeed_db_path: String::new(),
         cache_ttl_secs: 60,
         cache_max_entries: 10,
@@ -2108,7 +2109,16 @@ async fn 台帳に記録したあとで締め切りが来ても_打ち切らず�
             .as_deref(),
         Some("新メモ")
     );
-    let (_, v) = get_status(&e, &e.op, "op-to-000001").await;
+    // 台帳の更新 → 状態の表の更新は別々の手順なので、台帳が saved になった直後はまだ表が
+    // in_progress (照会では pending) のことがある (CI が混んでいると間に入る)。表が追いつくのを待つ
+    let mut v = Value::Null;
+    for _ in 0..100 {
+        v = get_status(&e, &e.op, "op-to-000001").await.1;
+        if v["status"] == "saved" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(v["status"], "saved");
     wait_until("鍵が放される", || e.write.locks.is_empty()).await;
 }

@@ -956,7 +956,7 @@ mod tests {
     #[test]
     fn 担当者名がid形式ならフェーズkpiにフォールバックする() {
         assert_eq!(
-            resolve_consultant_name("1867408508", Some("担当417")),
+            resolve_consultant_name("1867000001", Some("担当417")),
             "担当417"
         );
         assert_eq!(resolve_consultant_name("", Some("担当417")), "担当417");

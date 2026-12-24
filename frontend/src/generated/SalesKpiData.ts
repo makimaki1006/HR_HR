@@ -8,6 +8,7 @@ import type { SalesKpiKaden } from "./SalesKpiKaden";
 import type { SalesKpiKettei } from "./SalesKpiKettei";
 import type { SalesKpiListStock } from "./SalesKpiListStock";
 import type { SalesKpiPerson } from "./SalesKpiPerson";
+import type { SalesKpiSheetLinks } from "./SalesKpiSheetLinks";
 import type { SalesKpiSnapshot } from "./SalesKpiSnapshot";
 
 /**
@@ -37,4 +38,10 @@ deal_attr_fixed: Array<string>,
 /**
  * 商談の集計から外した件数。`件数` と HubSpotチーム別。
  */
-excluded: { [key in string]: number }, kaden: SalesKpiKaden, kaden_base: number, kettei: SalesKpiKettei, list_stock: SalesKpiListStock, calls: SalesKpiCalls, snapshots: Array<SalesKpiSnapshot>, meta: { [key in string]: string }, from_cache: boolean, };
+excluded: { [key in string]: number }, kaden: SalesKpiKaden, kaden_base: number, kettei: SalesKpiKettei, list_stock: SalesKpiListStock, calls: SalesKpiCalls, snapshots: Array<SalesKpiSnapshot>, meta: { [key in string]: string }, from_cache: boolean, 
+/**
+ * 「直す場所」(名簿・集計除外・リスト区分) のスプレッドシートの URL。
+ * シートの ID を公開リポジトリに書かないため、環境変数から `/api/sales-kpi/data` が足す
+ * (`build_payload` は足さない)。足さないときはキーごと出さない (旧 JSON と同じ形)。
+ */
+sheet_links?: SalesKpiSheetLinks, };

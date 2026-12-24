@@ -76,10 +76,37 @@ struct CachedToken {
 
 // ---- 公開クライアント --------------------------------------------------
 
+/// コンサルKPI の `CS_` のタブを読むスプレッドシート (画面の読み先)。無ければ `SPREADSHEET_ID`
+pub const ENV_CONSULTING_SPREADSHEET: &str = "CONSULTING_SPREADSHEET_ID";
+/// コンサルKPI の表を書くスプレッドシート (前回の表もここから読む)。無ければ `CONSULTING_SPREADSHEET_ID`、
+/// それも無ければ `SPREADSHEET_ID`。読み先と別にできるのは、切り替えのあいだ書き先だけ先に移すため
+pub const ENV_CONSULTING_WRITE_SPREADSHEET: &str = "CONSULTING_WRITE_SPREADSHEET_ID";
+/// コンサルKPI のタブの名前の頭。これで始まるタブだけを `CONSULTING_SPREADSHEET_ID` から読む
+pub const CONSULTING_TAB_PREFIX: &str = "CS_";
+
+fn env_nonempty(k: &str) -> Option<String> {
+    std::env::var(k)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// コンサルKPI の表の書き先のスプレッドシート ID (`CONSULTING_WRITE_SPREADSHEET_ID` →
+/// `CONSULTING_SPREADSHEET_ID` → `SPREADSHEET_ID`)
+pub fn consulting_write_spreadsheet_id() -> Option<String> {
+    env_nonempty(ENV_CONSULTING_WRITE_SPREADSHEET)
+        .or_else(|| env_nonempty(ENV_CONSULTING_SPREADSHEET))
+        .or_else(|| env_nonempty("SPREADSHEET_ID"))
+}
+
 pub struct SheetsClient {
     http: reqwest::Client,
     sa_key: ServiceAccountKey,
     spreadsheet_id: String,
+    /// `CS_` で始まるタブだけを読むスプレッドシート (`CONSULTING_SPREADSHEET_ID`)。
+    /// 1 つのクライアントの中で切り替えるので、コンサルKPI・案件管理・架電クオリティなど
+    /// `CS_` を読む画面は全部同じ読み先になる (古いシートと新しいシートが混ざらない)
+    consulting_spreadsheet_id: Option<String>,
     token_cache: Arc<RwLock<Option<CachedToken>>>,
 }
 
@@ -87,10 +114,26 @@ impl SheetsClient {
     /// 環境変数から初期化:
     ///   - GOOGLE_SA_KEY_B64 : base64 化された SA JSON
     ///   - SPREADSHEET_ID    : 対象スプシ ID
+    ///   - CONSULTING_SPREADSHEET_ID : (任意) `CS_` で始まるタブだけをこちらから読む
     pub fn from_env() -> Result<Self> {
         let spreadsheet_id =
             std::env::var("SPREADSHEET_ID").context("環境変数 SPREADSHEET_ID が未設定")?;
-        Self::from_env_for(spreadsheet_id)
+        let mut c = Self::from_env_for(spreadsheet_id)?;
+        c.consulting_spreadsheet_id = env_nonempty(ENV_CONSULTING_SPREADSHEET);
+        Ok(c)
+    }
+
+    /// `CS_` のタブを専用のスプレッドシートから読んでいるか (ID は出さない)
+    pub fn reads_consulting_elsewhere(&self) -> bool {
+        self.consulting_spreadsheet_id.is_some()
+    }
+
+    /// そのタブを読むスプレッドシート
+    fn spreadsheet_for(&self, sheet_name: &str) -> &str {
+        match &self.consulting_spreadsheet_id {
+            Some(id) if sheet_name.starts_with(CONSULTING_TAB_PREFIX) => id,
+            _ => &self.spreadsheet_id,
+        }
     }
 
     /// `GOOGLE_SA_KEY_B64` の同じサービスアカウントで、`SPREADSHEET_ID` とは別のスプレッドシートを読む
@@ -116,6 +159,7 @@ impl SheetsClient {
             http,
             sa_key,
             spreadsheet_id,
+            consulting_spreadsheet_id: None,
             token_cache: Arc::new(RwLock::new(None)),
         })
     }
@@ -249,7 +293,7 @@ impl SheetsClient {
         let url = format!(
             "{base}/{ss_id}/values/{range}?majorDimension=ROWS&valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING",
             base = SHEETS_API,
-            ss_id = self.spreadsheet_id,
+            ss_id = self.spreadsheet_for(sheet_name),
             range = encoded_range,
         );
 

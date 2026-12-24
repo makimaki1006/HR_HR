@@ -1,0 +1,5 @@
+member_id,display_name,email,role,department,cohort,joined_on,left_on
+m-901,サンプルK,sample-k@example.invalid,player,fs,2026,2026-04-01,
+m-902,サンプルL,sample-l@example.invalid,unit_lead,fs,,2025-04-01,
+m-903,サンプルM,sample-m@example.invalid,player,bpo,,2026-06-01,
+m-904,サンプルN,,player,bpo,,2026-06-01,

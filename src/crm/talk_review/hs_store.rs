@@ -187,8 +187,15 @@ pub async fn fetch_stored<Z: TranscriptSource + ?Sized>(
     hubspot_call_id: &str,
     call_log_id: Option<&str>,
 ) -> Result<Vec<TalkTurn>, ZoomError> {
+    // 日本語になっていない文字起こし (Zoom が言語を取り違えたもの) は、Zoom から取り直して起こし直す。
+    // 取り直せなければ残っていたものを返す
+    let mut kept_foreign: Option<Vec<TalkTurn>> = None;
     let read_failed = match load_transcript(hubspot, hubspot_call_id).await {
-        Ok(Some(Kept::Turns(t))) => return Ok(t),
+        Ok(Some(Kept::Turns(t))) if super::graph::ja_ratio(&t) >= 0.5 => return Ok(t),
+        Ok(Some(Kept::Turns(t))) => {
+            kept_foreign = Some(t);
+            false
+        }
         // 印の文があれば Zoom を呼ばない (画面の文言は Zoom の 404・12000 と同じになる)
         Ok(Some(Kept::Gone)) => return Err(ZoomError::Gone),
         Ok(Some(Kept::Untranscribable)) => return Err(ZoomError::Untranscribable),
@@ -203,6 +210,13 @@ pub async fn fetch_stored<Z: TranscriptSource + ?Sized>(
         None => Err(ZoomError::Gone),
     };
     let r = after_read_failure(read_failed, r);
+    if let Some(old) = kept_foreign {
+        match &r {
+            Ok(t) if super::graph::ja_ratio(t) >= 0.5 => {}
+            Err(ZoomError::Transient(_)) => return r,
+            _ => return Ok(old),
+        }
+    }
     if let Ok(t) = &r {
         if !t.is_empty() {
             if let Err(e) = save_transcript(hubspot, hubspot_call_id, t).await {

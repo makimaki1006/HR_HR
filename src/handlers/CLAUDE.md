@@ -42,7 +42,7 @@
 |---------|------|
 | `helpers.rs` | 共通ユーティリティ (`escape_html`, `escape_url_attr`, `get_str/i64/f64`, `format_number`, `Row` 型) |
 | `api.rs` | フィルタカスケード API (`/api/prefectures`, `/api/municipalities_cascade`, `/api/industry_tree`, `/api/geojson/*`) |
-| `api_v1.rs` | 認証不要 MCP/AI 連携 (`/api/v1/companies/*`) |
+| `api_v1.rs` | 旧 MCP/AI 連携 (`/api/v1/companies/*`)。2026-12-24 に止め、常に 410 |
 | `guide.rs` | `/tab/guide` 使い方ガイド + 凡例 + 用語解説 |
 | `admin/` | `/admin/*` 管理者画面 (role=admin 必須、audit DB 必須) |
 | `my/` | `/my/profile`, `/my/activity` 自己サービス |

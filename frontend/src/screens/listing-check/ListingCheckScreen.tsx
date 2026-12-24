@@ -54,6 +54,8 @@ interface ChecksResponse {
     at: string;
     by: string;
   }[];
+  /** シートで付けた対応を記録に移せていないときに出す文。 */
+  warning: string | null;
 }
 export function checkKey(
   media: string,
@@ -277,6 +279,7 @@ export function ListingCheckScreen() {
           ),
         );
         setChecksReady(true);
+        setCheckError(result.data.warning);
       } else {
         setCheckError(
           "「直した」「問題ない」の記録を読めませんでした。いまは付けられません。",
@@ -406,7 +409,7 @@ export function ListingCheckScreen() {
             <h1>求人チェック</h1>
             <p className="lc-lead">
               {view === "fixes"
-                ? "HRハッカー・AirWork・ブルルの直すところと、その対応"
+                ? "HRハッカー・AirWork・ブルル・アイデムの直すところと、その対応"
                 : "HRハッカーと AirWork に掲載中の求人の、給与の入力・最低賃金・記載の誤り（いまの HubSpot の値）"}
             </p>
           </div>

@@ -44,6 +44,7 @@ fn test_config() -> AppConfig {
         ],
         hellowork_db_path: String::new(),
         hellowork_db_enabled: false,
+        consulting_testers: Default::default(),
         indeed_db_path: String::new(),
         cache_ttl_secs: 60,
         cache_max_entries: 10,
@@ -519,18 +520,19 @@ async fn 未ログインのapiはaccept_jsonかつhx_request無しのときだ�
     )
     .await;
     assert_eq!(res.status(), StatusCode::OK);
-    // /api/v1 (認証不要) は変わらない: 401 にも 303 にもならない
-    let res = send(
-        &app,
-        "GET",
-        "/api/v1/companies?q=x",
-        None,
-        &[("accept", "application/json")],
-        None,
-    )
-    .await;
-    assert_ne!(res.status(), StatusCode::UNAUTHORIZED);
-    assert_ne!(res.status(), StatusCode::SEE_OTHER);
+    // /api/v1 は 2026-12-24 に止めた: ログインの有無によらず 410 (303 にも 401 にもしない)
+    for c in [None, Some(cookie.as_str())] {
+        let res = send(
+            &app,
+            "GET",
+            "/api/v1/companies?q=x",
+            c,
+            &[("accept", "application/json")],
+            None,
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::GONE);
+    }
 }
 
 /// jobgen は `jobgen_auth_middleware` → `require_auth` の別経路。同じ条件で 401 JSON になる。

@@ -4,11 +4,18 @@ pinSidebarBeforeEach(() => { localStorage.setItem('hrhr-job-copy-sidebar-pinned'
 clearSidebarAfterEach(() => { localStorage.removeItem('hrhr-job-copy-sidebar-pinned'); });
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ConsultingTesterContext } from '../../shell/consultingTester';
 import { JobCopyScreen } from './JobCopyScreen';
 
 vi.mock('../../components/EChart', () => ({ EChart: () => <div>グラフ</div> }));
-beforeEach(() => { window.history.replaceState(null, '', '/app/job-copy?demo=1'); });
-afterEach(() => { cleanup(); });
+// 操作デモの出来事は 9 月の固定の日付。推移は今日から 12 週前までを出すので、今日の日付を固定する
+// （固定しないと 2026-12-14 以降は出来事が表から外れる）。
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2026-12-01T12:00:00+09:00'));
+  window.history.replaceState(null, '', '/app/job-copy?demo=1');
+});
+afterEach(() => { cleanup(); vi.useRealTimers(); });
 function query(selector: string): HTMLElement {
   const element = document.querySelector<HTMLElement>(selector);
   if (!element) throw new Error(`${selector} が見つかりません`);
@@ -66,6 +73,18 @@ describe('求人の画面（案3-2）', () => {
     expect(days.length).toBe(12);
     expect(query('.lt-weeks').textContent).not.toMatch(/増えた|減った|効果|効いた/u);
     expect(within(screen.getByRole('tabpanel')).queryByText(/媒体の集計/u)).toBeNull();
+  });
+
+  it('ほかの媒体に載せる案のボタンは、テスターにだけ出す', () => {
+    const names = () => within(screen.getByRole('region', { name: 'この求人の要点' })).getAllByRole('button').map(button => button.textContent);
+    const { unmount } = render(<JobCopyScreen />);
+    const others = names();
+    expect(others).not.toContain('ほかの媒体に載せる案');
+    unmount();
+    render(<ConsultingTesterContext.Provider value={true}><JobCopyScreen /></ConsultingTesterContext.Provider>);
+    // 増えるのはこのボタンだけ。
+    expect(names().filter(name => name !== 'ほかの媒体に載せる案')).toEqual(others);
+    expect(names()).toContain('ほかの媒体に載せる案');
   });
 
   it('作業のボタンは操作デモの求人では押せず、理由を title に出す', () => {

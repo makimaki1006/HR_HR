@@ -1,6 +1,8 @@
 //! Read-only job management. Existing HubSpot associations remain the source of truth.
 #[path = "job_copy_live/apply_reasons.rs"]
 mod apply_reasons;
+/// 日本語の質問に答える画面 (/app/ask)。
+pub mod ask;
 #[path = "job_copy_live/recent_changes.rs"]
 mod recent_changes;
 #[path = "job_copy_live/report_snapshot.rs"]
@@ -28,6 +30,7 @@ use std::{
 use tower_sessions::Session;
 mod applicant_extensions;
 pub mod applicant_reasons;
+mod applicant_report;
 pub mod bruru_patrol;
 pub mod competitor_record;
 mod consultant_flags;
@@ -40,8 +43,11 @@ mod deal_summary;
 mod drafts;
 mod hrh_copy;
 mod indeed_title;
+pub mod jobgear_patrol;
 mod listing_cache;
 pub mod listing_checks;
+#[cfg(test)]
+mod listing_checks_tests;
 mod listing_fix_hints;
 pub mod listing_fix_list;
 mod listing_flags;
@@ -52,12 +58,15 @@ mod listings;
 mod manual_edit;
 mod owner_todo;
 pub mod phone_hearing;
+mod report_mails;
+mod report_match;
 mod report_slides;
 mod rikurozi;
 mod rikurozi_listing;
 pub mod salary_check;
 mod saved_notes;
 mod todo_signals;
+pub mod transfer;
 mod unlinked_mtg;
 mod weekly_benchmark;
 
@@ -79,6 +88,13 @@ impl IntoResponse for ReadError {
             Json(json!({"code":self.1})),
         )
             .into_response()
+    }
+}
+/// テスターだけの機能で `consulting_testers::require(&session, &state).await?` と書けるようにする。
+impl From<crate::auth::consulting_testers::NotTester> for ReadError {
+    fn from(_: crate::auth::consulting_testers::NotTester) -> Self {
+        use crate::auth::consulting_testers::NotTester;
+        ReadError(NotTester::STATUS, NotTester::CODE)
     }
 }
 fn fail(code: &'static str) -> ReadError {
@@ -229,6 +245,8 @@ pub struct JobReadService {
     apply_reasons: Arc<apply_reasons::Cache>,
     selection_options: Arc<apply_reasons::OptionsCache>,
     owner_todo: Arc<owner_todo::Cache>,
+    /// 応募の報告に当たる送信メール（全員で共有）。
+    report_mails: Arc<report_mails::Cache>,
     /// Every HubSpot read goes through this client (the process-wide gateway: rate limit,
     /// priority, bounded waiting, global 429 pause, coalescing of identical reads).
     hs: crate::hubspot::HubSpotClient,
@@ -242,6 +260,8 @@ pub struct JobReadService {
     /// 案件ページの応募の読み込み（案件の全求人の分）と会社の案件の応答（5 分、全員で共有）。
     /// 案件を開き直す・タブを行き来するたびに HubSpot を読まない（2026-12-08 負荷試験の結果から）。
     pub(super) page_cache: Arc<PageCache>,
+    /// 「質問に答える」の、直近に読んだ期間の応募 (プロセス内だけ)。
+    ask_applications: Arc<listings::tools::applied::Cache>,
 }
 
 /// 案件ページの読み取りの短いキャッシュ（鍵 → 読んだ時刻と応答）。単一インスタンス前提。
@@ -323,12 +343,14 @@ impl JobReadService {
             apply_reasons: Arc::default(),
             selection_options: Arc::default(),
             owner_todo: Arc::default(),
+            report_mails: Arc::default(),
             labels: Arc::default(),
             publication: Arc::default(),
             listing_index: Arc::default(),
             detail_cache: Arc::default(),
             applicants: Arc::default(),
             page_cache: Arc::default(),
+            ask_applications: Arc::default(),
         }
     }
     /// The HubSpot client (the image bridge's operator writes wait on its gateway too).
@@ -2176,6 +2198,7 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
     if let (Some(service), Some(_)) = (&service, state) {
         listing_patrol::start_worker(service);
         bruru_patrol::start_worker();
+        jobgear_patrol::start_worker();
         listing_fix_hints::start_worker(service);
     }
     if let Some(service) = &service {
@@ -2307,6 +2330,10 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         .route("/api/job-copy/consultant-good", get(consultant_good::read))
         .route("/api/job-copy/unlinked-mtg", get(unlinked_mtg::read))
         .route(
+            "/api/job-copy/applicant-reports",
+            get(applicant_report::read),
+        )
+        .route(
             "/api/job-copy/consultant-scope",
             get(consultant_risk::scope),
         )
@@ -2332,7 +2359,9 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         .route("/api/listing-check/fixes", get(listing_checks::read_fixes))
         .merge(drafts::router(state, access.clone()))
         .merge(saved_notes::router())
+        .merge(transfer::router())
         .merge(report_slides::router())
+        .merge(ask::router())
         .layer(Extension(access))
 }
 

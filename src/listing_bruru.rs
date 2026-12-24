@@ -436,8 +436,27 @@ fn prefecture(text: &str) -> Option<&'static str> {
         .map(|(_, p)| p)
 }
 
+/// 給与を文ではなく入力した数値で持つ媒体（アイデムの CSV の給与種別・下限・上限）の値。
+#[derive(Clone, Debug, Default)]
+pub struct SalaryNumbers {
+    /// 時給 / 日給 / 月給 / 年収。分からないときは None。
+    pub kind: Option<&'static str>,
+    pub lo: Option<f64>,
+    pub hi: Option<f64>,
+}
+
 /// 掲載中（公開中）の 1 求人の指摘。ほかの状態は空。
 pub fn check(rec: &Record) -> Vec<Finding> {
+    check_with(rec, &[], None)
+}
+
+/// [`check`] に、共通の項目に無い文（`extra`）と、給与の数値（`numbers`）を足して点検する。
+/// `numbers` があれば給与の種類と額は数値から読み（文からは読まない）、種類か下限が空なら「必要な欄が空」に入れる。
+pub fn check_with(
+    rec: &Record,
+    extra: &[(&'static str, String)],
+    numbers: Option<&SalaryNumbers>,
+) -> Vec<Finding> {
     if rec.row.tab != PUBLISHED {
         return Vec::new();
     }
@@ -448,6 +467,7 @@ pub fn check(rec: &Record) -> Vec<Finding> {
     };
     let mut texts: Vec<(&str, String)> = vec![("キャッチコピー", title.clone())];
     texts.extend(TEXT_FIELDS.iter().map(|k| (*k, text(k))));
+    texts.extend(extra.iter().cloned());
     let get = |k: &str| {
         texts
             .iter()
@@ -455,6 +475,11 @@ pub fn check(rec: &Record) -> Vec<Finding> {
             .map_or(String::new(), |(_, v)| v.clone())
     };
     let mut hits: Vec<(Category, String)> = Vec::new();
+    let src_lab = if numbers.is_some() {
+        "給与の数値"
+    } else {
+        "給与"
+    };
 
     // 書きかけの語 / 文字化け
     static GARBLED: OnceLock<Regex> = OnceLock::new();
@@ -509,6 +534,33 @@ pub fn check(rec: &Record) -> Vec<Finding> {
             .copied()
             .filter(|k| rec.fields.get(k) == Some(&Field::Empty)),
     );
+    let head = match numbers {
+        Some(n) => {
+            for (v, lab) in [(n.lo, "下限"), (n.hi, "上限")] {
+                if let Some(v) = v.filter(|v| *v >= 1e8) {
+                    hits.push((
+                        Category::AmountTypo,
+                        format!("給与の数値の{lab}が1億円以上 {}", yen_f(v)),
+                    ));
+                }
+            }
+            if n.kind.is_none() {
+                empty.push("給与の種類");
+            }
+            if !n.lo.is_some_and(|v| v != 0.0) {
+                empty.push("給与の下限");
+            }
+            match (n.kind, n.lo) {
+                (Some(kind), Some(lo)) => Some(Pay {
+                    kind,
+                    lo: Some(lo),
+                    hi: n.hi,
+                }),
+                _ => None,
+            }
+        }
+        None => parse_structured(&get("給与")),
+    };
     if !empty.is_empty() {
         hits.push((
             Category::EmptyFields,
@@ -520,7 +572,7 @@ pub fn check(rec: &Record) -> Vec<Finding> {
         kind,
         lo: Some(lo),
         hi,
-    }) = parse_structured(&get("給与")).filter(|p| p.lo.is_some_and(|v| v != 0.0))
+    }) = head.filter(|p| p.lo.is_some_and(|v| v != 0.0))
     {
         let top = hi.filter(|h| *h >= lo);
         if let Some((_, blo, bhi)) = BAND.iter().find(|(k, _, _)| *k == kind) {
@@ -529,7 +581,7 @@ pub fn check(rec: &Record) -> Vec<Finding> {
                     hits.push((
                         Category::TypeBand,
                         format!(
-                            "給与{lab}：{kind} {} 円（{kind}の目安 {}〜{}）",
+                            "{src_lab}{lab}：{kind} {} 円（{kind}の目安 {}〜{}）",
                             yen_f(v),
                             yen_f(*blo),
                             yen_f(*bhi)
@@ -542,7 +594,7 @@ pub fn check(rec: &Record) -> Vec<Finding> {
             hits.push((
                 Category::TypeBand,
                 format!(
-                    "給与：上限 {} 円が下限 {} 円より小さい",
+                    "{src_lab}：上限 {} 円が下限 {} 円より小さい",
                     yen_f(h),
                     yen_f(lo)
                 ),
@@ -563,7 +615,7 @@ pub fn check(rec: &Record) -> Vec<Finding> {
                 };
                 hits.push((
                     Category::HeadlineAmount,
-                    format!("キャッチコピー「{}」／給与 {kind} {range}", a.text),
+                    format!("キャッチコピー「{}」／{src_lab} {kind} {range}", a.text),
                 ));
             }
         }
@@ -632,7 +684,7 @@ pub fn check(rec: &Record) -> Vec<Finding> {
                     hits.push((
                         Category::BelowMinWage,
                         format!(
-                            "給与：{how} = {} 円（{pref} {} 円）",
+                            "{src_lab}：{how} = {} 円（{pref} {} 円）",
                             yen_f(hourly),
                             yen(mw)
                         ),

@@ -3,6 +3,8 @@ import { ApplyReasonCrosstab } from './ApplyReasonCrosstab';
 import { ConsultantMenu, ConsultantMenuHeader } from './ConsultantMenu';
 import { ConsultantRisk } from './ConsultantRisk';
 import { UnlinkedMtg } from './UnlinkedMtg';
+import { ApplicantReports } from './ApplicantReports';
+import { useConsultingTester } from '../../shell/consultingTester';
 import { DealBoard } from './DealBoard';
 import { ListingBoard, ListingTabs } from './ListingBoard';
 import { ReportSlides } from './ReportSlides';
@@ -49,6 +51,7 @@ import { ApplicantComposition } from './ApplicantComposition';
 import { HrhPerformance } from './HrhPerformance';
 import { MarketContext } from './MarketContext';
 import type { IndeedTitleChange } from './MarketOccupationSlot';
+import type { CompetitorMonth } from '../../generated/CompetitorMonth';
 import { ApplicationTrend } from './ApplicationTrend';
 import { MarketFactors } from './MarketFactors';
 import { ApplicantReasonReview } from './ApplicantReasonReview';
@@ -63,6 +66,7 @@ import { ConsultantReview } from './ConsultantReview';
 import { ReceivedTextSaver } from './ReceivedTextSaver';
 import { HubSpotReadPanel } from './HubSpotReadPanel';
 import { RikuroziDraftPanel } from './RikuroziDraftPanel';
+import { TransferDraftPanel } from './TransferDraftPanel';
 import { HubSpotListingsPanel } from './HubSpotListingsPanel';
 import { loadCompany, loadVersions, peekCompany, prefetchNeighbors } from './listingDetailCache';
 import { HUBSPOT_BODY_SOURCE } from './liveApplications';
@@ -139,7 +143,7 @@ function ApplicationSummary({ job, version, live = false, listingStart = null }:
 /** 画面の外（データ取込など）から、この求人の機能を開くための依頼。nonce が変わるたびに 1 回だけ開く。 */
 export interface FeatureRequest { feature: JobFeature; nonce: number }
 
-function CopyDetail({ job, records, comparisonSource, popupNavigation, onAdd, onDraftSaved, onIndeedTitleChanged, billing, demo = false, request = null, showDummyBilling = DUMMY_BILLING_ENABLED }: { job: JobCopyRecord; records: JobCopyRecord[]; comparisonSource: 'fixed' | 'hubspot'; popupNavigation: ListingNavigation; onAdd: (version: CopyVersion) => void; onDraftSaved: (draft: DraftSnapshot, revision: string) => void; onIndeedTitleChanged: (change: IndeedTitleChange) => void; billing?: readonly BillingEntry[] | undefined; demo?: boolean; request?: FeatureRequest | null; showDummyBilling?: boolean }) {
+function CopyDetail({ job, records, comparisonSource, popupNavigation, onAdd, onDraftSaved, onIndeedTitleChanged, onCompetitorRecorded, billing, demo = false, request = null, showDummyBilling = DUMMY_BILLING_ENABLED }: { job: JobCopyRecord; records: JobCopyRecord[]; comparisonSource: 'fixed' | 'hubspot'; popupNavigation: ListingNavigation; onAdd: (version: CopyVersion) => void; onDraftSaved: (draft: DraftSnapshot, revision: string) => void; onIndeedTitleChanged: (change: IndeedTitleChange) => void; onCompetitorRecorded?: (months: CompetitorMonth[]) => void; billing?: readonly BillingEntry[] | undefined; demo?: boolean; request?: FeatureRequest | null; showDummyBilling?: boolean }) {
   const detailElement = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
     const scroll = detailElement.current?.closest('.jc-main');
@@ -261,6 +265,7 @@ function CopyDetail({ job, records, comparisonSource, popupNavigation, onAdd, on
   // 上の帯の「最新の変更」は、応募を除いたいちばん新しい出来事。
   const latestChange = [...listingEvents].reverse().find(event => event.kind !== 'application' && event.kind !== 'competitor') ?? null;
   const canStartEdit = Boolean(job.canWriteDrafts && current?.body && editing === null);
+  const tester = useConsultingTester();
   const rikuroziReady = job.id.startsWith('hubspot-history-') && job.media === 'HRハッカー' && Boolean(job.hubspotId);
   const fromHubSpot = job.id.startsWith('hubspot-history-') && current?.source !== 'HubSpotの現在の本文';
   const versionInfo = current ? { label: current.label, detail: <><p>{fromHubSpot ? 'HubSpotに記録された日時' : '本文を確認した日時'}：{date(current.observedAt)}</p><p>{current.source === 'HubSpotの現在の本文' ? '今回本文を確認した日時です。本文が記録された日時は不明です。' : job.id.startsWith('hubspot-history-') ? '本文がHubSpotに記録された日時です。' : 'ファイルの本文を確認した日時です。'}{listingStartSentence(listingPeriod.start)}</p></> } : null;
@@ -280,6 +285,10 @@ function CopyDetail({ job, records, comparisonSource, popupNavigation, onAdd, on
       disabled: rikuroziReady ? null : 'HRハッカーの求人だけで作れます',
       panel: rikuroziReady && job.hubspotId ? <RikuroziDraftPanel listingId={job.hubspotId} /> : null,
     },
+    ...(tester ? { transfer: {
+      disabled: rikuroziReady ? null : 'HRハッカーの求人だけで作れます',
+      panel: rikuroziReady && job.hubspotId ? <TransferDraftPanel key={job.hubspotId} listingId={job.hubspotId} /> : null,
+    } } : {}),
     onAnalysis: () => { openFeatureFromContent(jobFeatureMenu.some(feature => feature.id === tab) ? tab : 'body'); },
   };
   return <article ref={detailElement} className="jc-detail" id="job-details" tabIndex={-1}>
@@ -296,7 +305,7 @@ function CopyDetail({ job, records, comparisonSource, popupNavigation, onAdd, on
     <ListingOverview job={job} events={listingEvents} billing={realBillingEntries} market={listingMarket} selectedId={selectedEventId} onSelect={setSelectedEventId}
       onCompare={(left, right) => { setEventCompare({ left, right }); }}
       onOpenDrawer={(kind, event) => { setWhoSelection(event?.previousVersionId && event.versionId ? [event.previousVersionId, event.versionId] : undefined); setDrawer({ kind, event }); }}
-      marketSlot={<div className="lo-pair"><MarketNowBar job={job} mode={demo ? 'demo' : 'api'} onIndeedTitleChanged={onIndeedTitleChanged} onOpenMarket={() => { setDrawer({ kind: 'market', event: null }); }} /><CompetitorHistory job={job} /></div>}
+      marketSlot={<div className="lo-pair"><MarketNowBar job={job} mode={demo ? 'demo' : 'api'} onIndeedTitleChanged={onIndeedTitleChanged} onOpenMarket={() => { setDrawer({ kind: 'market', event: null }); }} /><CompetitorHistory job={job} onRecorded={onCompetitorRecorded} /></div>}
       tasks={tasks} pane={pane} onPaneChange={setPane}
       contentSlot={<ListingGist job={job} version={version} onOpenListing={() => { setListingPopupOpen(true); }} onCompare={() => { setBandCompareOpen(true); }} />}
       />
@@ -711,15 +720,16 @@ function JobCopyMain() {
         if (!signal.aborted) prefetchNeighbors(popupRows.map(item => item.id), row.id);
         return listingRecord(result.data, row);
       },
-    } : { ids: visible.map(item => item.id), load: id => { const next = visible.find(item => item.id === id); return next ? Promise.resolve(next) : Promise.reject(new Error('求人を取得できません')); } }} billing={billingByJob[selected.id]} showDummyBilling={showDummyBilling} demo={demoMode} request={featureRequest} onIndeedTitleChanged={change => { setRecords(items => items.map(item => item.id === selected.id ? { ...item, ...change } : item)); }} onDraftSaved={(draft, revision) => { setListingRevision(value => value + 1); setRecords(items => items.map(item => item.id === selected.id ? { ...item, draftRevision: revision, latestDraftId: draft.draft_id, versions: item.versions.some(version => version.draft?.draft_id === draft.draft_id) ? item.versions.map((version, index) => version.draft?.draft_id === draft.draft_id ? draftVersion(draft, item.versions.slice(0, index).filter(v => v.draft).length) : version) : [...item.versions, draftVersion(draft, item.versions.filter(v => v.draft).length)] } : item)); }} onAdd={version => { setRecords(items => items.map(job => job.id === selected.id ? { ...job, versions: [...job.versions, version] } : job)); }} /> : <main className="jc-detail jc-empty"><h1>{snapshotLoading ? '求人データを読み込んでいます' : records.length ? '一致する求人はありません' : '表示できる求人がありません'}</h1><p>{snapshotLoading ? '読み込み後に本文と応募集計を表示します。' : records.length ? '検索・顧客・媒体・変更判定の条件を見直すか、一覧の「検索条件をリセット」を押してください。' : 'データの取得状況と、画面上部の案内を確認してください。'}</p></main>}</>}</div></div>
+    } : { ids: visible.map(item => item.id), load: id => { const next = visible.find(item => item.id === id); return next ? Promise.resolve(next) : Promise.reject(new Error('求人を取得できません')); } }} billing={billingByJob[selected.id]} showDummyBilling={showDummyBilling} demo={demoMode} request={featureRequest} onIndeedTitleChanged={change => { setRecords(items => items.map(item => item.id === selected.id ? { ...item, ...change } : item)); }} onCompetitorRecorded={months => { setRecords(items => items.map(item => item.id === selected.id ? { ...item, competitorMonthly: months } : item)); }} onDraftSaved={(draft, revision) => { setListingRevision(value => value + 1); setRecords(items => items.map(item => item.id === selected.id ? { ...item, draftRevision: revision, latestDraftId: draft.draft_id, versions: item.versions.some(version => version.draft?.draft_id === draft.draft_id) ? item.versions.map((version, index) => version.draft?.draft_id === draft.draft_id ? draftVersion(draft, item.versions.slice(0, index).filter(v => v.draft).length) : version) : [...item.versions, draftVersion(draft, item.versions.filter(v => v.draft).length)] } : item)); }} onAdd={version => { setRecords(items => items.map(job => job.id === selected.id ? { ...job, versions: [...job.versions, version] } : job)); }} /> : <main className="jc-detail jc-empty"><h1>{snapshotLoading ? '求人データを読み込んでいます' : records.length ? '一致する求人はありません' : '表示できる求人がありません'}</h1><p>{snapshotLoading ? '読み込み後に本文と応募集計を表示します。' : records.length ? '検索・顧客・媒体・変更判定の条件を見直すか、一覧の「検索条件をリセット」を押してください。' : 'データの取得状況と、画面上部の案内を確認してください。'}</p></main>}</>}</div></div>
   </div></MarketCacheContext.Provider>;
 }
 
 /** `?view=occupations` は職種の一括指定画面。`?report=deal:ID` / `listing:ID` は顧客報告のスライド。それ以外は従来の案件管理。 */
 export function JobCopyScreen() {
+  const tester = useConsultingTester(); // 応募の報告（view=applicants）はテスターだけ
   const search = new URLSearchParams(useJobCopySearch());
   const view = search.get('view');
   const report = parseReportTarget(search.get('report'));
   const [menuVisit, setMenuVisit] = useState(0);
-  return <ConsultantMenu onNavigate={() => { setMenuVisit(n => n + 1); }} inlineHeader={!report && !['risk', 'good', 'houjin', 'deals', 'listings', 'occupations', 'reasons', 'unlinked'].includes(view ?? '')}>{report ? <ReportSlides target={report} /> : view === 'risk' || view === 'good' ? <ConsultantRisk key={view} good={view === 'good'} /> : view === 'houjin' ? <HoujinView /> : view === 'deals' ? <DealBoard /> : view === 'listings' ? <ListingBoard /> : view === 'occupations' ? <><ListingTabs current="occupations" /><OccupationBulk /></> : view === 'reasons' ? <><ListingTabs current="reasons" /><ApplyReasonCrosstab /></> : view === 'unlinked' ? <UnlinkedMtg /> : <JobCopyMain key={menuVisit} />}</ConsultantMenu>;
+  return <ConsultantMenu onNavigate={() => { setMenuVisit(n => n + 1); }} inlineHeader={!report && !['risk', 'good', 'houjin', 'deals', 'listings', 'occupations', 'reasons', 'unlinked', ...(tester ? ['applicants'] : [])].includes(view ?? '')}>{report ? <ReportSlides target={report} /> : view === 'risk' || view === 'good' ? <ConsultantRisk key={view} good={view === 'good'} /> : view === 'houjin' ? <HoujinView /> : view === 'deals' ? <DealBoard /> : view === 'listings' ? <ListingBoard /> : view === 'occupations' ? <><ListingTabs current="occupations" /><OccupationBulk /></> : view === 'reasons' ? <><ListingTabs current="reasons" /><ApplyReasonCrosstab /></> : view === 'unlinked' ? <UnlinkedMtg /> : view === 'applicants' && tester ? <ApplicantReports /> : <JobCopyMain key={menuVisit} />}</ConsultantMenu>;
 }

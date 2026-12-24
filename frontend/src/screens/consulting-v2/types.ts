@@ -8,6 +8,8 @@ export interface FreshMeta {
   source_age_days?: number | null;
   generated_at?: string | null;
   update_schedule?: string | null;
+  /** 直近の夜の更新 (CS_夜の記録) がうまくいかなかったときの 1 行。うまくいった・記録が無いときは項目ごと無い */
+  night_issue?: string | null;
   /** 自動の更新の依頼（見張り）が動いているか。false なら自動の依頼のことは出さない */
   auto_refresh?: boolean;
   /** 更新を依頼した日時（JST、RFC3339）。更新完了の日時ではない */
@@ -16,6 +18,19 @@ export interface FreshMeta {
   latest_run_state?: 'running' | 'failed' | null;
   /** 画面に出す自動の更新の案内の種類（freshness_watchdog.rs の auto_state）。見張りが動いていなければ null */
   auto_state?: 'running' | 'done' | 'failed' | 'unknown' | 'tomorrow' | 'after_one' | 'requested' | 'request_failed' | 'pending' | null;
+  /** 応募・面接・採用の日ごとの記録（consulting_snapshot の add_meta）。記録の周回が動いていなければ無い */
+  ledger?: {
+    stalled: boolean;
+    /** 今日は 3 回失敗して、自動ではもう試さない */
+    gave_up?: boolean;
+    /** 止まりとして見ている日が今日で、まだ書ける時刻（「今日中に記録できなければ」と出す） */
+    today_open?: boolean;
+    /** 確かめられない理由（設定が足りない・台帳を読めない）。確かめられれば null */
+    unknown?: string | null;
+    /** 最後に記録できた時刻（JST、YYYY-MM-DD HH:MM） */
+    last_run?: string | null;
+    failure?: { at: string; reason: string } | null;
+  } | null;
 }
 
 export interface DealRow {

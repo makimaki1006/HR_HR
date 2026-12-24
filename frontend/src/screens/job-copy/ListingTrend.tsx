@@ -16,6 +16,8 @@ import { benchLines, expectedFrom, pickRate, rowViews, useWeeklyBenchmark } from
 import type { BenchmarkState, BenchTarget } from './weeklyBenchmark';
 import { benchmarkSeries, BenchmarkLegend, endLabelOffsets, ExpectedBlock } from './WeeklyBenchmarkParts';
 import './weekly-benchmark.css';
+import { CompetitorSalaryChart } from './CompetitorSalaryChart';
+import type { CompetitorRow } from './competitorHistoryModel';
 
 type Mode = 'cumulative' | 'weekly' | 'table';
 const LINE = '#0d6e7a';
@@ -41,7 +43,9 @@ const eventsOf = (events: readonly ListingEvent[], week: LifelineWeek) => events
  * 推移：週ごとの応募のグラフ（累計・週ごと・表の3種類）と、週を縦に並べた「週ごとの数字と出来事」。
  * 応募は HubSpot に記録された応募日で数える。出来事を押すと、下に詳細（detail）が開く。
  */
-export function ListingTrend({ lifeline, events, noApplications, selectedId, onSelect, detail, ruleNote, benchTarget = null }: {
+export function ListingTrend({ lifeline, events, noApplications, selectedId, onSelect, detail, ruleNote, benchTarget = null, competitor = [] }: {
+  /** 競合調査の月ごとの記録（給与と競合の推移のグラフに使う）。無ければグラフを出さない。 */
+  competitor?: readonly CompetitorRow[];
   /** 比べる線（弊社の全求人・同じ職種の平均）を読む相手。無ければ線を出さない。 */
   benchTarget?: BenchTarget | null;
   lifeline: Lifeline | null;
@@ -159,6 +163,7 @@ export function ListingTrend({ lifeline, events, noApplications, selectedId, onS
           {rateMetrics.filter(metric => recent.some(week => metric.pick(week) !== null)).map(metric => <tr key={metric.label} className="lt-heat-rate"><th scope="row">{metric.label}</th>{recent.map(week => <td key={week.start}>{pct(metric.pick(week))}</td>)}</tr>)}
           <tr className="lt-heat-events"><th scope="row">出来事</th>{recent.map(week => { const found = eventsOf(events, week); return <td key={week.start} title={found.map(event => event.title).join('\n')}>{found.length > 0 ? <span aria-label={`出来事 ${String(found.length)}件：${found.map(event => event.title).join('、')}`}>▲</span> : ''}</td>; })}</tr>
         </tbody></table></div>{eventNote}</>}
+    {competitor.length > 0 && <CompetitorSalaryChart rows={competitor} />}
     <div className="lt-head lt-head-week"><h2>週ごとの数字と出来事<small>新しい週が上・{scope}を表示中</small></h2>{ruleNote && <InfoTip className="jc-infotip-left" iconFirst label="出来事の数え方">{ruleNote}</InfoTip>}</div>
     {split && <p className="lo-note">HubSpot の応募は有料・無料に分けられません。</p>}
     <table className="lt-weeks" aria-label="週ごとの数字と出来事"><thead><tr><th scope="col">週</th><th scope="col" className="lt-n">応募（HubSpot）</th><th scope="col" className="lt-n">課金</th><th scope="col" className="lt-n">閲覧</th><th scope="col" className="lt-n">クリック</th><th scope="col" className="lt-n">応募開始</th><th scope="col" className="lt-n">応募（媒体）</th><th scope="col">出来事</th></tr></thead>

@@ -82,7 +82,7 @@ hellowork.db (~1.6GB)          axum::serve (port 9216)
    ▼                               │ ┌─ /tab/* (HTML partial)
 GitHub Release (db-v2.0)       │ ├─ /api/* (JSON)
    │ download_db.sh                │ ├─ /report/* (印刷 HTML)
-   ▼                               │ └─ /api/v1/* (認証不要 MCP)
+   ▼                               │ └─ /api/v1/* (2026-12-24 に止めた。常に 410)
 Docker build                   ▼
    │ + Render env vars         Browser (HTMX swap, ECharts auto-init)
    ▼
@@ -179,7 +179,7 @@ hellowork-deploy/
 | 企業検索 | `/api/company/{search,profile/{cn},bulk-csv}`, `/report/company/{cn}` | SalesNow + HW 結合 |
 | 求人検索 | `/api/competitive/{filter,municipalities,facility_types,service_types,analysis,analysis/filter}`, `/api/report` | フィルタ + 集計レポート |
 | 条件診断 | `/api/diagnostic/{evaluate,reset}` | 6 軸診断 |
-| 認証なし | `/api/v1/companies(/...)` | MCP/AI 連携用 (api_v1.rs) |
+| 止めた口 | `/api/v1/companies(/...)` | 旧 MCP/AI 連携用。ログイン無しで SalesNow の会社データを返していたため 2026-12-24 に止め、常に 410 (api_v1.rs) |
 | 自己サービス | `/my/profile`, `/my/activity` | プロフィール / 活動履歴 |
 | 管理者 | `/admin/{users,users/{aid},login-failures}` | role=admin のみ |
 | 静的 | `/static/*`, `/api/geojson/{filename}` | precompressed_gzip 配信 |
@@ -379,6 +379,7 @@ Panel 5 の emp_type は `condition_gap.rs` で `emp_classifier::from_ui_value` 
 | `AUDIT_TURSO_TOKEN` | "" | 監査 DB トークン | 同上 |
 | `AUDIT_IP_SALT` | `hellowork-default-salt` | IP ハッシュ用 salt | ⚠ デフォルトのままだとレインボーテーブル攻撃容易、本番では必須変更 |
 | `ADMIN_EMAILS` | "" | 管理者メール | role=admin 付与なし |
+| `CONSULTING_TESTER_EMAILS` | "" | コンサル側の自動化を見せるテスターのメール（カンマ区切り。`src/auth/consulting_testers.rs`） | 誰にも見せない |
 
 ### 8.2 main.rs 直接読出 (4 個、🔴 config.rs 統合違反、P0)
 
@@ -389,11 +390,12 @@ Panel 5 の emp_type は `condition_gap.rs` で `emp_classifier::from_ui_value` 
 | `SALESNOW_TURSO_URL` | SalesNow URL | 企業検索 / 採用診断 Panel 4 / 地図 labor-flow / company-markers 空応答 |
 | `SALESNOW_TURSO_TOKEN` | SalesNow トークン | 同上 |
 
-### 8.2b handler 直接読出 (1 個、2026-09-28 追加)
+### 8.2b handler 直接読出 (2 個、2026-09-28・2026-12-22 追加)
 
 | 変数 | デフォルト | 用途 | 未設定時影響 |
 |------|----------|------|-------------|
 | `HUBSPOT_PORTAL_ID` | `23708633` | コンサルダッシュボードの HubSpot 取引ページへのリンク（`src/handlers/cs_dashboard/routes.rs hubspot_portal_id()`、全 `/api/consulting/*` の `meta.hubspot_portal_id`） | 既定値を使う（公開して困る値ではない） |
+| `APPLICANT_MAIL_APP_URL` | - | 案件管理「応募の報告」から開く報告メールの確認画面（社内の GAS）の URL。`/exec` で終わるものだけ | 確認画面のリンクを出さない |
 
 ### 8.3 アップロード上限
 
@@ -418,7 +420,7 @@ Panel 5 の emp_type は `condition_gap.rs` で `emp_classifier::from_ui_value` 
 10. 採用診断 → 業種×エリア → 8 panel 並列ロード (各 200 OK)
 11. 企業検索 → 法人検索 → プロフィール
 12. 媒体分析 → CSV アップ → 統合分析 → 印刷 HTML
-13. /api/v1/companies?q=○○ → JSON
+13. /api/v1/companies?q=○○ → 410 (2026-12-24 に止めた口)
 14. /admin/users → role=admin で 200、それ以外 403
 ```
 
@@ -506,6 +508,10 @@ turso db shell salesnow "SELECT COUNT(*) FROM v2_salesnow_companies"
 
 - [CRM 画面 案内と操作マニュアル](docs/crm/manual/index.html) — BPO アポインター（取引）と一次対応（応募）向け。「この画面について」（趣旨・HubSpot との関係）と「操作マニュアル」のタブ。ファイル 1 つで開ける
 - [リクロジメディア向け求人案の計画](docs/architecture/rikurozi-draft-plan.md)
+- 転載案 (HRハッカーの求人から、アイデム・AirWork・ジモティーの入力の形の案を作る): `src/job_gen/transfer/`、`src/handlers/job_copy_live/transfer.rs`、ADR-042
+- [`docs/architecture/rikurozi-ops-data-foundation.md`](docs/architecture/rikurozi-ops-data-foundation.md) — リクロジ FS・CS のデータ基盤（モック版）の設計。手元の SQLite・`ops_` の表・HubSpot と Zoom のどこから作るかの案（ADR-041）
+- [`docs/rikurozi_ops/tasks/README.md`](docs/rikurozi_ops/tasks/README.md) — 上の基盤の実装タスク RL01〜RL07 と、実装役への決まり
+- [`docs/architecture/jobgen-auto-draft-plan.html`](docs/architecture/jobgen-auto-draft-plan.html) — 求人の自動作成（顧客の求人票で初稿→初回MTGで完全体、MiniMax で裏で回す。Gemini との比較・決定・工程。ADR-040）
 - [`docs/job_copy/rikurozi-expression-types-2026-11-11.html`](docs/job_copy/rikurozi-expression-types-2026-11-11.html) — リクロジメディア向け求人の条件の書き方の型（給与・勤務時間・休日など。求人サイトの詳細ページ853件から）
 - [`docs/job_copy/rikurozi-column-mapping-2026-11-11.html`](docs/job_copy/rikurozi-column-mapping-2026-11-11.html) — 上の型と HRハッカーの列の対応（案。未決定の点あり、別途議論）
 - [`docs/architecture/customer-applicant-portal-plan.html`](docs/architecture/customer-applicant-portal-plan.html) — 顧客向け応募者画面の計画（シートと 1 分以内で連動・メールとパスワードのログイン・アプリの情報も社内用シート）
@@ -552,6 +558,10 @@ turso db shell salesnow "SELECT COUNT(*) FROM v2_salesnow_companies"
 | [`docs/turso_import_agoop.md`](docs/turso_import_agoop.md) | Agoop 人流投入手順 |
 | [`docs/maintenance_posting_mesh1km.md`](docs/maintenance_posting_mesh1km.md) | posting_mesh1km メンテ |
 | [`docs/flow_ctas_restore.md`](docs/flow_ctas_restore.md) | ★ 5/1 後の CTAS 戻し手順 |
+| [`docs/sales_kpi_sync_switchover.md`](docs/sales_kpi_sync_switchover.md) | 営業KPI のシートの日次同期を GitHub Actions から HR_HR (`src/sales_kpi_sync/`) に切り替える手順・戻し方 (2026-12-23) |
+| [`docs/consulting_sheet_switchover.md`](docs/consulting_sheet_switchover.md) | コンサルKPI の `CS_` の 15 枚を専用のスプレッドシートに移す手順・戻し方・読んでいる所の一覧 (設定 `CONSULTING_SPREADSHEET_ID` / `CONSULTING_WRITE_SPREADSHEET_ID`、2026-12-24) |
+| [`docs/consulting_nightly_in_app.md`](docs/consulting_nightly_in_app.md) | コンサルKPI の夜の更新を HR_HR の中で回す (C5)。既定は動かさない・書くのは `live` のときだけ・前の表を壊さない書き方・C6 の前に書く回を始めない理由 (2026-12-24) |
+| [`docs/consulting_snapshot_switchover.md`](docs/consulting_snapshot_switchover.md) | コンサルKPI の日ごとの台帳 (応募・面接・採用) を GitHub Actions から HR_HR (`src/consulting_snapshot/`) に切り替える手順 (2026-12-23) |
 | [`docs/contract_audit_2026_04_23.md`](docs/contract_audit_2026_04_23.md) | 全タブ契約監査 (Mismatch #1-#5) |
 | [`docs/qa_integration_round_1_3.md`](docs/qa_integration_round_1_3.md) | Round 1-3 QA 統合 |
 

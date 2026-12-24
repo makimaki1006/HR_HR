@@ -181,6 +181,37 @@ export function autoRefreshText(meta: FreshMeta, age: number | null): string {
   }
 }
 
+/**
+ * 日ごとの記録（応募・面接・採用）が止まっているときの知らせ。止まっていなければ空。
+ * 文言は Ver1 の setFresh（ledgerStopText）と同じ。
+ */
+export function ledgerStopText(meta: FreshMeta): string {
+  const night = meta.night_issue ?? '';
+  return `${ledgerOnlyText(meta)}${night}`;
+}
+
+function ledgerOnlyText(meta: FreshMeta): string {
+  const l = meta.ledger;
+  if (l == null) return '';
+  const unknown = l.unknown != null && l.unknown !== '' ? `応募・面接・採用の日ごとの記録が進んでいるかを確かめられません（${l.unknown}）。` : '';
+  const gaveUp = l.gave_up === true;
+  // 3 回失敗してやめたときは、確かめられないときも「もう試しません」を出す
+  if (unknown !== '' && !gaveUp) return unknown;
+  if (!l.stalled && !gaveUp) return '';
+  const last = l.last_run != null && l.last_run !== '' ? `最後に記録できたのは ${l.last_run}` : 'まだ記録できた日がありません';
+  const failure = l.failure != null ? `前回の失敗: ${l.failure.reason}（${l.failure.at}）。` : '';
+  const head = gaveUp
+    ? `今日の応募・面接・採用の日ごとの記録は 3 回続けて失敗したため、自動ではもう試しません（${last}）。アプリを再起動すると、もう一度試します。`
+    : `応募・面接・採用の日ごとの記録が止まっています（${last}）。`;
+  const keep = l.today_open === true ? '今日中に記録できなければ、今日の日付では残りません。' : '止まっていた日の値は、その日の日付では残りません。';
+  return `${unknown}${head}${keep}${failure}`;
+}
+
+function LedgerStop({ meta }: { meta: FreshMeta }) {
+  const text = ledgerStopText(meta);
+  return text === '' ? null : <div className="cv2-ledger-stop"><b>{text}</b></div>;
+}
+
 /** データの取得日時と古さ。今のコンサルKPI の鮮度の帯 (setFresh) と同じ線引き。いつのものか分からないときは分からないと書く */
 export function Fresh({ meta }: { meta: FreshMeta }) {
   const src = meta.source_as_of ?? '';
@@ -193,14 +224,17 @@ export function Fresh({ meta }: { meta: FreshMeta }) {
       <div className="cv2-fresh cv2-fresh-bad" role="status">
         <b>このデータがいつのものか分かりません。</b>
         {meta.today ? <span className="cv2-dim"> 計算の基準日 {meta.today}</span> : null}
+        <LedgerStop meta={meta} />
       </div>
     );
   }
   const tone = age === null ? 'warn' : age <= 1 ? 'ok' : age <= 3 ? 'warn' : 'bad';
   const word = age === null ? '' : age <= 0 ? '今日' : age === 1 ? '昨日' : `${String(age)}日前`;
   const stamp = when.replace(/^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}):\d{2}$/, '$1');
+  // 記録が止まっていれば、データの古さによらず帯を赤くする
+  const boxTone = ledgerStopText(meta) === '' ? tone : 'bad';
   return (
-    <div className={`cv2-fresh cv2-fresh-${tone}`} role="status">
+    <div className={`cv2-fresh cv2-fresh-${boxTone}`} role="status">
       {tone === 'ok' ? (
         <>
           <b>{word} {shortWhen(when)}</b> 時点のデータ<span className="cv2-dim">{src === '' ? '（シートを作った時刻）' : '（HubSpot から落とした時刻）'}</span>
@@ -208,6 +242,7 @@ export function Fresh({ meta }: { meta: FreshMeta }) {
       ) : (
         <b>{word === '' ? '取得日が分からない' : `${word}の`}データです（{stamp}）。</b>
       )}
+      <LedgerStop meta={meta} />
       <details className="cv2-more">
         <summary>ほかの時刻</summary>
         <p className="cv2-dim">

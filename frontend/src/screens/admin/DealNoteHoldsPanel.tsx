@@ -2,7 +2,7 @@
 // 一覧は GET /api/admin/deal-note/holds、候補は GET /api/admin/deal-note/holds/candidates?uuid=、
 // 選ぶのは POST /api/admin/deal-note/holds/pick。&mode=fixture で架空のデータ。
 import { useMemo, useState, type ReactNode } from 'react';
-import { apiPost } from '../../api/client';
+import { ApiHttpError, apiPost } from '../../api/client';
 import type { DealNoteCand } from '../../generated/DealNoteCand';
 import type { DealNoteHold } from '../../generated/DealNoteHold';
 import type { DealNoteHoldCandidates } from '../../generated/DealNoteHoldCandidates';
@@ -87,7 +87,7 @@ function CandidateList({
           {chosen === 'none' ? (
             <span>この録画を<strong>どの取引にも付けない</strong>ことにします。</span>
           ) : (
-            <span>この録画を「<strong>{chosen.dealname}</strong>」に付けます。次の周回でこの取引のメモを作ります。</span>
+            <span>この録画を「<strong>{chosen.dealname}</strong>」に付けます。数分後に、この取引の商談メモを作ります。</span>
           )}{' '}
           <button type="button" className="w8-button" disabled={busy} onClick={() => { void decide(); }}>決定</button>{' '}
           <button type="button" className="w8-button" disabled={busy} onClick={() => { setChosen(null); }}>やめる</button>
@@ -152,6 +152,9 @@ function CandidatesLoader({ hold, portal, onPicked }: { hold: DealNoteHold; port
   const pick = async (dealId: string | null): Promise<string | null> => {
     const r = await apiPost<unknown>('/api/admin/deal-note/holds/pick', { uuid: hold.uuid, deal_id: dealId });
     if (r.ok) return null;
+    // 処理中・送信の確認中・反映済みなど、断った理由をそのまま出す
+    const body = r.error instanceof ApiHttpError ? (r.error.body as { message?: unknown } | null | undefined) : null;
+    if (typeof body?.message === 'string') return `${body.message}（何も保存していません）`;
     return '選んだ取引を保存できませんでした。一覧を開き直して、もう一度お試しください。';
   };
   return <CandidateList hold={hold} portal={portal} cands={state.data.cands} onPicked={onPicked} pick={pick} />;
@@ -187,7 +190,7 @@ function HoldCard({
               </td>
             </tr>
           )}
-          {tab === 'waiting' && <tr><th>状態</th><td>次の周回で反映します（数分かかります）。</td></tr>}
+          {tab === 'waiting' && <tr><th>状態</th><td>数分後に反映します。</td></tr>}
           {tab === 'done' && <tr><th>結果</th><td>{hold.result}（{jstText(hold.applied_at)}）</td></tr>}
         </tbody>
       </table>
@@ -217,8 +220,9 @@ export function DealNoteHoldsView({
     <>
       <h1 className="w8-h1" style={{ marginBottom: 4 }}>商談メモの保留</h1>
       <p className="w8-subtle">
-        商談の録画を取引に結び付けられず、保留にしたものです。候補の取引から正しいものを選ぶと、次の周回でその取引の商談メモを作ります。
+        商談の録画を取引に結び付けられず、保留にしたものです。候補の取引から正しいものを選ぶと、数分後にその取引の商談メモを作ります。
         どれにも当たらなければ「取引に付けない」を選んでください。会議IDが取引の表に無い録画は、候補が無いのでここには出ません。
+        選んだ録画は選んだとおりに 1 回だけ処理し、文字起こしが無かったときなども自動ではやり直しません。
       </p>
       {!data.configured && (
         <p className="w8-alert" data-testid="holds-not-configured">

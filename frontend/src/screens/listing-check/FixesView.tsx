@@ -1,4 +1,4 @@
-// 求人チェックの「修正箇所」: 巡回の結果（HRハッカー・AirWork は週 1 回、ブルルは毎朝）の直すところを、担当ごとに並べる。
+// 求人チェックの「修正箇所」: 巡回の結果（HRハッカー・AirWork は週 1 回、ブルル・アイデムは毎朝）の直すところを、担当ごとに並べる。
 // データは GET /api/listing-check/fixes（巡回のシートの「修正箇所 一覧」と「チェックの記録」）。
 // 「直した」「問題ない」はシートと同じ記録に残る（POST /api/listing-check/checks）。
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -37,9 +37,11 @@ interface FixHint {
 interface FixesResponse {
   made: string;
   rows: FixRow[];
+  /** 記録に移せていない・一覧が古いなど、止まっているときに出す文。 */
+  warnings: string[];
 }
 
-const MEDIA = ["HRハッカー", "AirWork", "ブルル"] as const;
+const MEDIA = ["HRハッカー", "AirWork", "ブルル", "アイデム"] as const;
 const NO_OWNER = "（担当なし）";
 
 function keyOf(r: FixRow): string {
@@ -61,6 +63,7 @@ function counts(rows: FixRow[]): { open: number; done: number; fine: number } {
 export function FixesView() {
   const [rows, setRows] = useState<FixRow[] | null>(null);
   const [made, setMade] = useState("");
+  const [warnings, setWarnings] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [owner, setOwner] = useState("");
@@ -77,6 +80,7 @@ export function FixesView() {
       if (result.ok) {
         setRows(result.data.rows);
         setMade(result.data.made);
+        setWarnings(result.data.warnings);
       } else {
         setError(
           result.error instanceof ApiHttpError && result.error.status === 403
@@ -169,11 +173,16 @@ export function FixesView() {
 
   return (
     <div className="fx">
+      {warnings.map((w) => (
+        <p key={w} className="lc-error" role="alert">
+          {w}
+        </p>
+      ))}
       <p className="lc-meta">
         {made}
         <span aria-hidden="true">｜</span>
         HRハッカー・AirWork
-        は毎週月曜の巡回、ブルルは毎朝の取得。「直した」「問題ない」は巡回のシートと同じ記録です。
+        は毎週月曜の巡回、ブルル・アイデムは毎朝の取得。「直した」「問題ない」は巡回のシートと同じ記録です。
       </p>
 
       <section className="fx-summary" aria-label="対応の状況">

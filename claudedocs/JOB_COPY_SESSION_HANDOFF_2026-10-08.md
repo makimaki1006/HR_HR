@@ -50,7 +50,7 @@ AirWork と HRハッカーの媒体求人を CSV から取り込み、**給与�
 
 ## 6. 環境・道具
 
-- 秘密値: `/Users/s_fujimaki/Downloads/env` (`HUBSPOT_ACCESS_TOKEN` 等)。値は表示しない。HubSpot は**読み取りのみ**、書き込みはユーザーの明示許可が要る。鍵は既存バッチ (sales-automation-api) と共有なので、Search は 1 秒 1 回以下・少回数に。429 が出たら止める。
+- 秘密値: `~/Downloads/env` (`HUBSPOT_ACCESS_TOKEN` 等)。値は表示しない。HubSpot は**読み取りのみ**、書き込みはユーザーの明示許可が要る。鍵は既存バッチ (sales-automation-api) と共有なので、Search は 1 秒 1 回以下・少回数に。429 が出たら止める。
 - Rust のビルド置き場は **作業ごとに分ける** (`CARGO_TARGET_DIR=$PWD/target-private` など)。共有の置き場は別ブランチのテストを実行してしまう事故があった。
 - E2E: `cargo build --bin rust_dashboard` → `python3 scripts/e2e/make_fixture_db.py /tmp/<dir>/hellowork.db` → `E2E_BIN=… E2E_FIXTURE_DB=… npx playwright test -c tests/e2e/pr/playwright.pr.config.ts`。求人管理は `tests/e2e/job-copy-server.config.ts` も。
 - 既知の失敗: 競合調査の PDF ダウンロード E2E (503) は main でも失敗する既存問題。`frontend/src/screens/job-copy/timelineRound3.test.tsx` の「再試行後のフォーカス」テストはたまに落ちる (CI 再実行で通った)。直すなら別 PR で。

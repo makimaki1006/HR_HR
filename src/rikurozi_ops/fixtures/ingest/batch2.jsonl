@@ -1,0 +1,6 @@
+{"source":"hubspot","object_type":"deal","external_id":"ing-d-1","source_updated_at":"2027-01-09T00:00:00Z","data":{"stage":"1435377571"}}
+{"source":"hubspot","object_type":"deal","external_id":"ing-d-1","source_updated_at":"2027-01-12T00:00:00Z","data":{"stage":"1366400580","owner_id":null}}
+{"source":"hubspot","object_type":"deal","external_id":"ing-d-2","source_updated_at":"2027-01-12T00:00:00Z","data":{"name":"架空商事_計上","pipeline":"22417753","stage":"sample-stage-acct-1","created_at":"2027-01-12T00:00:00Z"}}
+{"source":"zoom_phone","object_type":"call_log","external_id":"zl-3","data":{"start_time":"2027-01-11T01:30:00Z","direction":"outbound","user_id":"zp-user-003","result":"No Answer","callee_number":"0000000003"}}
+{"source":"zoom_phone","object_type":"call_log","external_id":"zl-2","data":{"start_time":"2027-01-11T01:00:30Z","direction":"sideways"}}
+{"source":"hubspot","object_type":"deal","external_id":"ing-d-1","source_updated_at":"2027-01-12T00:00:00Z","data":{"properties":{"number_of_sales":null}}}

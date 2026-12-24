@@ -36,6 +36,8 @@ pub(super) const DEAL_PROPERTIES: &[&str] = &[
     // 契約の回数（売上回数）と再契約の印（契約種別）。`todo_signals::{is_first_contract, contract_count, is_recontract}`
     "number_of_sales",
     "contract_type",
+    // 応募者管理シート（応募の報告 `applicant_report`）
+    "customer_sheet_url",
 ];
 /// HubSpot の closed / probability は業務上の終了と異なるため参照しない。
 pub(super) const ENDED_STAGES: [&str; 6] = [
@@ -95,6 +97,11 @@ pub(super) struct Assignment {
     pub(super) actionyotei: Option<String>,
     pub(super) actionnaiyou: Option<String>,
     pub(super) contract_expiration_date: Option<String>,
+}
+impl Owner {
+    pub(super) fn is_email(&self, email: &str) -> bool {
+        !self.email.is_empty() && self.email.eq_ignore_ascii_case(email.trim())
+    }
 }
 impl Assignment {
     pub(super) fn from_record(record: &Record) -> Self {
@@ -517,7 +524,7 @@ impl Snapshot {
                 let ids: BTreeSet<_> = self
                     .owners
                     .iter()
-                    .filter(|o| !o.email.is_empty() && o.email.eq_ignore_ascii_case(email.trim()))
+                    .filter(|o| o.is_email(email))
                     .map(|o| o.id.clone())
                     .collect();
                 if ids.len() == 1 {

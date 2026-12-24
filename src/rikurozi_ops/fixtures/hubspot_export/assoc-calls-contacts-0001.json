@@ -1,0 +1,4 @@
+{"status":"COMPLETE","results":[
+ {"from":{"id":"9001"},"to":[{"toObjectId":801,"associationTypes":[{"category":"HUBSPOT_DEFINED","typeId":207,"label":null}]}]},
+ {"from":{"id":"9002"},"to":[{"toObjectId":802,"associationTypes":[{"category":"HUBSPOT_DEFINED","typeId":207,"label":null}]}]}
+]}

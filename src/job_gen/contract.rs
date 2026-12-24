@@ -67,6 +67,27 @@ pub struct NormalizeResponse {
     pub jobs: Vec<NormalizedJob>,
 }
 
+// ───────── 初回MTGの抜き書き ─────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct MtgDigestRequest {
+    pub mtg_text: String,
+}
+
+/// `POST /api/jobgen/mtg_digest` の成功応答。`digest_text` を顧客の求人の後ろに付けて原文にする。
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct MtgDigestResponse {
+    pub status: String,
+    pub digest_text: String,
+    /// 記録にあった引用の数 (そのまま使ったときは 0)。
+    pub quoted: u32,
+    /// 記録に無かった・短すぎた・重なった・上限を超えた引用の数。
+    pub dropped: u32,
+    /// 長いので抜き出したか (false = 記録をそのまま使った)。
+    pub shortened: bool,
+}
+
 // ───────── 工程① 事実抽出 ─────────
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -345,6 +366,8 @@ pub fn export_ts(cfg: &ts_rs::Config) -> Result<(), ts_rs::ExportError> {
     JobgenErrorResponse::export_all(cfg)?;
     NormalizeRequest::export_all(cfg)?;
     NormalizeResponse::export_all(cfg)?;
+    MtgDigestRequest::export_all(cfg)?;
+    MtgDigestResponse::export_all(cfg)?;
     ExtractRequest::export_all(cfg)?;
     ExtractResponse::export_all(cfg)?;
     AnalyzeRequest::export_all(cfg)?;

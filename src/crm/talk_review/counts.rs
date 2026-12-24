@@ -144,6 +144,9 @@ struct Inner {
     stored: BTreeMap<NaiveDate, Vec<ApoDeal>>,
     /// 控えを起動時に読み終えたか。読み終えるまで `apo_events::START` 以降の日は数え終わっていない扱い
     stored_ready: bool,
+    /// この起動で HubSpot のステージの履歴を読み直し、控えに足し終えたか。済んでいれば、今日より前の日は
+    /// HubSpot の数えを待たずに控えだけで答える (再起動の直後に「数えている途中」を長く出さないため)
+    stored_scanned: bool,
     /// 控えにまだ書いていないアポ (worker が書く)
     unsaved: Vec<super::apo_events::ApoEvent>,
 }
@@ -167,9 +170,16 @@ impl Inner {
     }
 
     /// その日のアポ。控えと HubSpot の数えを合わせる (同じ取引は控えを使う)。数え終わっていなければ None
-    fn day_deals(&self, d: NaiveDate) -> Option<Vec<ApoDeal>> {
-        let live = self.apo.get(&d)?;
-        if d < super::apo_events::start_day() {
+    fn day_deals(&self, d: NaiveDate, today: NaiveDate) -> Option<Vec<ApoDeal>> {
+        let start = super::apo_events::start_day();
+        let Some(live) = self.apo.get(&d) else {
+            // HubSpot でまだ数えていない日。控えがそろっていて今日より前なら、控えだけで答える
+            if d >= start && d < today && self.stored_ready && self.stored_scanned {
+                return Some(self.stored.get(&d).cloned().unwrap_or_default());
+            }
+            return None;
+        };
+        if d < start {
             return Some(live.deals.clone());
         }
         if !self.stored_ready {
@@ -235,10 +245,11 @@ impl CountsCache {
     /// 期間のアポ (取引ごとに付いた担当者の一覧)。持っている日だけで答え、持っていない日は `counting` に入れる。
     /// 今日と昨日の古い数字は、読み直しが済むまでそのまま使う。
     pub fn snapshot(&self, from: NaiveDate, to: NaiveDate) -> Snapshot {
+        let today = jst_day(Utc::now()).0;
         let g = self.inner.lock().unwrap();
         let mut out = Snapshot::default();
         for d in days(from, to) {
-            match g.day_deals(d) {
+            match g.day_deals(d, today) {
                 Some(v) => out.deals.extend(v.into_iter().map(|x| x.who)),
                 None => out.counting.push(d),
             }
@@ -248,11 +259,12 @@ impl CountsCache {
 
     /// 期間のアポを取引ごとに (内訳用)。2 つめは、まだ数え終わっていない日
     pub fn deals_in(&self, from: NaiveDate, to: NaiveDate) -> (Vec<ApoDeal>, Vec<NaiveDate>) {
+        let today = jst_day(Utc::now()).0;
         let g = self.inner.lock().unwrap();
         let mut deals = Vec::new();
         let mut counting = Vec::new();
         for d in days(from, to) {
-            match g.day_deals(d) {
+            match g.day_deals(d, today) {
                 Some(v) => deals.extend(v),
                 None => counting.push(d),
             }
@@ -277,6 +289,11 @@ impl CountsCache {
     /// 控えがそろった (DB を読み、9/1 からの作り直しも済んだ)。これより前は 9/1 以降の日を数え終わっていない扱い
     pub fn set_ready(&self) {
         self.inner.lock().unwrap().stored_ready = true;
+    }
+
+    /// この起動でステージの履歴を読み直し、控えに足し終えた
+    pub fn set_scanned(&self) {
+        self.inner.lock().unwrap().stored_scanned = true;
     }
 
     pub fn stored_ready(&self) -> bool {

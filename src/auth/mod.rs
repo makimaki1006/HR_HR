@@ -1,3 +1,4 @@
+pub mod consulting_testers;
 pub mod google_oidc;
 pub(crate) mod login_cookie;
 #[cfg(test)]
@@ -39,7 +40,7 @@ pub const LOGIN_METHOD_PASSWORD: &str = "password";
 /// 2. `HX-Request` ヘッダーが無い (HTMX の既存呼び出しは 303 のまま。HTMX は必ず付ける)
 /// 3. `Accept` に `application/json` を含む (React の client.ts は付ける。`*/*` だけなら 303)
 ///
-/// `/api/v1/*` (認証不要) や `/scout/*` は `auth_middleware` に入らないので影響しない。
+/// `/api/v1/*` (2026-12-24 に止めた口、常に 410) や `/scout/*` は `auth_middleware` に入らないので影響しない。
 pub fn wants_json_401(request: &Request) -> bool {
     if !request.uri().path().starts_with("/api/") {
         return false;

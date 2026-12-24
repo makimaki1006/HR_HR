@@ -1,7 +1,7 @@
 /**
  * 「競合の推移」：競合調査の月ごとの記録（HubSpot の求人の competitor_monthly）を、月ごとの行にする。
- * 競合の件数・競合の給与の中央値（下限）・その月に記録した自社の給与・その月の自社の応募を並べるだけで、
- * 高い・低い・良い・悪いの判定は付けない（並んだ月に、ほかの事情も動いているため）。
+ * 競合の件数・その月に記録した自社の給与・その月の自社の応募と、基準の給与（3 つ）との差を並べる。
+ * 高い・低いは「自社の給与（下限）と基準の差」だけで決め、応募の良し悪しの判定は付けない。
  */
 import type { CompetitorMonth } from '../../generated/CompetitorMonth';
 import { competitorUrl } from '../competitor/listingLink';
@@ -29,7 +29,51 @@ export interface CompetitorRow {
   converted: boolean;
   /** 前の月の記録と違う条件の名前（職種名・地域・上位の件数・給与の単位・媒体・雇用形態）。最初の月は空。 */
   changed: string[];
+  /** 基準ごとの値と、自社の給与（下限）との差。並びは BASELINES と同じ。 */
+  baselines: BaselineCell[];
   entry: CompetitorMonth;
+}
+
+export type BaselineKey = 'all_median' | 'all_mean' | 'popular_median';
+export type Verdict = '高い' | '低い' | '同じ';
+/** 自社の給与と比べる基準。どれも競合調査の記録にある給与の下限の値。 */
+export const BASELINES: readonly { key: BaselineKey; label: string; color: string; pick: (entry: CompetitorMonth) => number | null }[] = [
+  { key: 'all_median', label: '競合の中央値', color: '#3f6fb0', pick: entry => entry.salary.all.min_median },
+  { key: 'all_mean', label: '競合の平均', color: '#8a6d3b', pick: entry => entry.salary.all.min_mean },
+  { key: 'popular_median', label: '人気求人の中央値', color: '#b0473f', pick: entry => entry.salary.popular.min_median },
+];
+export interface BaselineCell {
+  key: BaselineKey;
+  label: string;
+  value: number | null;
+  /** 自社 − 基準。表示の桁（万円は 0.1 万円、円は 1 円）で丸めた値。どちらかが無ければ null。 */
+  diff: number | null;
+  verdict: Verdict | null;
+}
+
+/** 表示の桁で丸める（万円は 0.1 万円、それ以外は 1 円）。 */
+const roundFor = (value: number, unit: string) => unit === '万円' ? Math.round(value * 10) / 10 : Math.round(value);
+
+/** 自社の給与（下限）と基準の差。丸めた差が 0 なら「同じ」。 */
+export function compareToBaseline(own: number | null, baseline: number | null, unit: string): { diff: number | null; verdict: Verdict | null } {
+  if (own === null || baseline === null) return { diff: null, verdict: null };
+  const diff = roundFor(own - baseline, unit);
+  return { diff, verdict: diff > 0 ? '高い' : diff < 0 ? '低い' : '同じ' };
+}
+
+/** +1.2万円 ／ −300円 ／ ±0万円。 */
+export function diffText(diff: number, unit: string): string {
+  const sign = diff > 0 ? '+' : diff < 0 ? '−' : '±';
+  const abs = Math.abs(diff);
+  return unit === '万円' ? `${sign}${abs.toLocaleString('ja-JP', { maximumFractionDigits: 1 })}万円` : `${sign}${Math.round(abs).toLocaleString('ja-JP')}円`;
+}
+
+export function baselineCells(entry: CompetitorMonth): BaselineCell[] {
+  const own = entry.own_salary?.min ?? null;
+  return BASELINES.map(baseline => {
+    const value = baseline.pick(entry);
+    return { key: baseline.key, label: baseline.label, value, ...compareToBaseline(own, value, entry.salary.unit) };
+  });
 }
 
 /** 2026-11 → 2026年11月 */
@@ -94,6 +138,7 @@ export function competitorRows(job: Pick<JobCopyRecord, 'competitorMonthly' | 'o
       salaryN: entry.count.salary_median_n,
       converted: entry.conditions.salary_converted === true,
       changed: previous ? changedConditions(previous, entry) : [],
+      baselines: baselineCells(entry),
       entry,
     };
   });

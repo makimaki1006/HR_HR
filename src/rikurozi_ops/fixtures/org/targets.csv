@@ -1,0 +1,4 @@
+month,scope_type,scope_id,metric,target_value
+2027-01,member,m-901,connected_calls,300
+2027-01,member,m-901,appointments,8
+2027-01,unit,u-fs-9,appointments,20

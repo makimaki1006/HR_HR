@@ -40,8 +40,10 @@ const FIELD_LABELS: [(&str, &str); 8] = [
 /// 数値+単位ペアでの補完照合を許す項目(Python `fact_validation.NUMERIC_FACT_FIELDS`)。
 const NUMERIC_FACT_FIELDS: [&str; 4] = ["salary", "working_hours", "holidays", "allowances"];
 
-/// 原文長の上限(Python `source_text[:8000]` と同じ「文字数」でのカット)。
-const SOURCE_LIMIT_CHARS: usize = 8000;
+/// 原文長の上限(文字数でのカット)。
+/// 2026-12-15: 8000 → 16000。顧客の求人に初回MTGの抜き書き (最大 6000 字、`mtg_digest`) を付けても
+/// MTG の部分が切れないようにする。求人 1 件だけの原文は 8000 字に届かないことが多く、従来の結果は変わらない。
+const SOURCE_LIMIT_CHARS: usize = 16000;
 
 /// 抽出プロンプトを組み立てる(純粋)。Python `build_extract_prompt` の忠実移植。
 ///
@@ -203,7 +205,7 @@ fn quote_exists_in_source(source_norm: &str, quote_norm: &str) -> bool {
 /// 手順: 全角数字→ASCII / 全角カンマ・ピリオド・コロン→ASCII → 空白を全除去 → カンマを全除去。
 /// (ピリオドとコロンは残す。カンマだけ除去するのは Python の `s.replace(",", "")` に合わせる。)
 // ───────── 内部矛盾検出 (P0-3、2026-08-07 レビュー。仕様: JOURNEY_FACT_GUARD_SPEC) ─────────
-// 実例: 上部「職業紹介(正社員)」vs 詳細「最初の1年は契約社員」/「賞与年3回実績」vs「年2回+決算賞与」。
+// 実例の型: 上部の雇用形態 vs 詳細の初年度の雇用形態 / 賞与の回数の実績 vs 制度の回数。
 // システムが勝手に片方を採用せず、引用ペア付きの「要確認」として抽出する。
 
 /// 内部矛盾の検出プロンプト。引用は一字一句原文どおりを要求し、コード側で実在照合する。
@@ -282,7 +284,7 @@ pub fn verify_conflicts(source_text: &str, raw: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-fn normalize_text(s: &str) -> String {
+pub(crate) fn normalize_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         let mapped = match ch {
@@ -795,11 +797,11 @@ mod tests {
     }
 
     #[test]
-    fn プロンプトは8000文字で原文を切る() {
-        let long = "あ".repeat(9000);
+    fn プロンプトは16000文字で原文を切る() {
+        let long = "あ".repeat(17000);
         let p = build_extract_prompt(&long);
         let count = p.matches('あ').count();
-        assert_eq!(count, 8000);
+        assert_eq!(count, 16000);
     }
 
     #[test]
@@ -1113,11 +1115,11 @@ mod tests {
     /// P0-3 矛盾検出: 引用ペアの実在照合。捏造引用は落とす (逆証明)。
     #[test]
     fn conflict_quotes_must_exist_in_source() {
-        let source = "雇用形態: 職業紹介（正社員）。入社後、最初の1年は契約社員としてスタートします。賞与年3回実績。詳細: 賞与年2回＋決算賞与あり。";
+        let source = "雇用形態: 人材紹介（正社員）。入社後2年間は契約社員です。賞与年4回実績。詳細: 賞与年2回＋業績賞与あり。";
         let raw = serde_json::json!({
             "conflicts":[
-                {"topic":"休日","quote_a":"雇用形態: 職業紹介（正社員）","quote_b":"賞与年3回実績","explanation":"検証用: 実在引用ペア"},
-                {"topic":"賞与","quote_a":"賞与年3回実績","quote_b":"賞与年2回＋決算賞与","explanation":"回数の食い違い"},
+                {"topic":"休日","quote_a":"雇用形態: 人材紹介（正社員）","quote_b":"賞与年4回実績","explanation":"検証用: 実在引用ペア"},
+                {"topic":"賞与","quote_a":"賞与年4回実績","quote_b":"賞与年2回＋業績賞与","explanation":"回数の食い違い"},
                 {"topic":"給与","quote_a":"月給50万円を保証","quote_b":"基本給20万円","explanation":"捏造された引用"}
             ]
         });

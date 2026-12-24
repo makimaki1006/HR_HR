@@ -670,6 +670,31 @@ fn sample() -> Option<Sample> {
     })
 }
 
+/// 今すぐ glibc が手元に持っている空きを OS に返す (Linux の glibc のときだけ。`MEM_TRIM_AFTER_TASKS=0` で止まる)。
+/// arena のロックを順に取るので、ほかの要求を受ける非同期の実行スレッドでは呼ばない (専用のスレッドから呼ぶ)
+pub fn trim_now() {
+    if trim_supported() && *TRIM_ENABLED {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        glibc::trim();
+    }
+}
+
+/// 今使っている匿名メモリ (バイト) と測った所。cgroup が読めればコンテナ全体 (`memory.stat` の anon)、
+/// 読めなければこのプロセスの `RssAnon`。ファイルの読み込みのように手放せる分は入れない。Linux 以外では None
+pub fn anon_in_use() -> Option<(u64, &'static str)> {
+    let s = sample()?;
+    Some(match s.cgroup_anon {
+        Some(v) => (v, "cgroup_anon"),
+        None => (s.rss_anon, "rss_anon"),
+    })
+}
+
+/// コンテナの共有メモリ (`memory.stat` の shmem。tmpfs に置いたファイルはここに入る)。読めなければ None
+pub fn shmem_in_use() -> Option<u64> {
+    let stat = std::fs::read_to_string("/sys/fs/cgroup/memory.stat").ok()?;
+    stat_value(&stat, "shmem")
+}
+
 /// 今の RSS だけ (裏の処理の始めと終わりに読む。`/proc/self/status` の 1 ファイル。Linux 以外では None)
 fn rss_now() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;

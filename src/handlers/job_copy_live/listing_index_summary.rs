@@ -32,7 +32,8 @@ fn reuse_ended_summary(row: &mut Listing, previous: Option<&Listing>) -> bool {
     }) else {
         return false;
     };
-    let Some(body) = &old.body_summary else {
+    // 雇用形態を読む前に作った控えは読み直す。
+    let Some(body) = old.body_summary.as_ref().filter(|b| b.employment.is_some()) else {
         return false;
     };
     // Keep current structured properties (location and AirWork columns) from the page.
@@ -41,6 +42,7 @@ fn reuse_ended_summary(row: &mut Listing, previous: Option<&Listing>) -> bool {
     row.summary.body_changed_at = body.body_changed_at.clone();
     if row.media == "hrh" {
         row.summary.occupation = body.occupation.clone();
+        row.summary.employment = body.employment.clone();
         row.summary.salary_kind = body.salary_kind.clone();
         row.summary.hours = body.hours.clone();
         row.summary.holidays = body.holidays.clone();
@@ -231,6 +233,7 @@ mod tests {
         for row in old_rows.iter_mut().chain(rows.iter_mut()) {
             row.deal_ids = vec!["901".into()];
             row.perf = Some(super::super::home::PerfDigest {
+                year: None,
                 comparison_recent: None,
                 latest_end: chrono::NaiveDate::from_ymd_opt(2026, 10, 11).unwrap(),
                 recent_apps: 5,

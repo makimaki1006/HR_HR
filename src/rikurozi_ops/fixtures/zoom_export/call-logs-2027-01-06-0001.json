@@ -1,0 +1,3 @@
+{"call_logs":[
+ {"id":"zl-4","user_id":"zu-903","direction":"outbound","start_time":"2027-01-05T16:00:00Z","duration":30,"result":"Call connected","callee_number":"498765432"}
+]}

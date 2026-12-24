@@ -584,22 +584,7 @@ pub async fn respond(refresh: bool) -> Result<Response, CqError> {
     direct.touch();
     if refresh {
         // シートの側も読み直す(従来の ?refresh=1 と同じ)。HubSpot の側は最短間隔を守って背景で更新する
-        for name in [
-            super::SHEET_SHODAN,
-            super::SHEET_APO,
-            super::SHEET_CYOMI,
-            SHEET_KADEN,
-            super::SHEET_KADEN_LIST,
-            SHEET_KADEN_BY_OWNER,
-            SHEET_MEMBER,
-            SHEET_META,
-            SHEET_WEEKLY,
-            SHEET_KETTEI,
-            SHEET_LIST_STOCK,
-            SHEET_EXCLUDE,
-        ] {
-            state.store.invalidate(Some(name)).await;
-        }
+        super::routes::forget_cached_sheets().await;
         direct.request_refresh();
     }
     let snap = direct.snapshot();
@@ -619,5 +604,8 @@ pub async fn respond(refresh: bool) -> Result<Response, CqError> {
     let today = Utc::now()
         .with_timezone(&FixedOffset::east_opt(9 * 3600).expect("JST"))
         .date_naive();
-    Ok(Json(super::routes::build_payload(&sheets, today)).into_response())
+    Ok(Json(super::routes::with_sheet_links(
+        super::routes::build_payload(&sheets, today),
+    ))
+    .into_response())
 }

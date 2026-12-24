@@ -157,6 +157,65 @@ regex!(HOLD, r"シンギング|ボウル");
 static ABSENT_FIX: LazyLock<Regex> =
     LazyLock::new(|| re(&ABSENT_WORD_SRC.replace("|いません|", "|(?<![すさ])いません|")));
 regex!(HOLD_HELLO, r"もしもし|です|と申します");
+// 受付の止め (2026-12-16 ユーザー決定: 受付が名乗らず・取り次がずに会社として答えた電話は「担当者と話せていない」)
+// 言葉は 2026-12-17 に本番の 12/16 の 1,039 本で読み合わせて足した (`reception_gate`)
+regex!(
+    REQ_PERSON,
+    r"いらっしゃ|おられ|お手すき|手すき|お手数き|お手つき|ご在席|在席|おつなぎ|お繋ぎ|戻り(ありました|ですか|でしょうか|あります)|お戻り|戻られ|(さん|様|さま|方|社長|部長|課長|所長|専務|常務)[はって]?[^。？?]{0,6}(いますか|おりますか|お見えですか)|(様|さま|さん|社長|部長|課長|所長|専務|常務|代表|担当[^。？?]{0,6})[をに、\s]?お願い(でき|いたし|します|致し)|宛て(に|で)"
+);
+// 名乗り (最初の返事以外)
+regex!(
+    SELF_ID,
+    r"(私|わたし|わたくし|僕|自分)(?!ども|では|の方|から|が(お伝え|伝え|確認|代わり|お預か|預か))|本人です"
+);
+// 名乗り (最初の返事。「ですけれども、どういったご用件でしょうか」も本人)
+regex!(
+    SELF_ID_FIRST,
+    r"(私|わたし|わたくし|僕|自分)(?!ども|では|の方|から|が(お伝え|伝え|確認|代わり|お預か|預か))|本人です|^(はい[、。]?\s*)?(です|でございます)(けれども|けれど|けど|が)"
+);
+regex!(
+    ASK_YOUKEN,
+    r"用件|どういう件|どういった件|どのような件|どういったこと|何の件|何のですか|何の(お電話|ご用)|どちら様|どういうご用|どういった内容|どのような内容|ご相談|ご提案|(営業|セールス)の?お電話|お電話でしょうか|件(とか)?でしょうか|ご伝言|どういう(お話|こと)|どういった(お話|こと)|どのような(お話|こと)|どういった(ご意見|ご用)|(ご用件|内容|件)を.{0,8}(お伺い|お聞き|伺)"
+);
+// 受付が伝える不在 (「申し訳ございません」は不在にしない)
+regex!(
+    GATE_ABSENT,
+    r"出社|営業所|別の(事務所|拠点|店)|席を?外|外し|会議|外出|出て(おり|い|る)|休み|不在|(?<![すさざ])いません|いない|おりません|おらない|戻り|戻って(い|な|お)|戻らな|出張|手が離せ|対応中|電話中|接客|打ち合わせ|現場|育休|産休|在宅|休暇|休職|葬儀|帰宅|退社|退職|異動|移動に|辞め|来客|講習|研修|面接中|商談中|出ない|出られ(ない|ません)|つながらない|繋がらない|つながりません"
+);
+// 名前・社名の聞き直し (最初の返事なら次の返事を見る)
+regex!(
+    NAME_Q,
+    r"もう一度|お名前|御社名|社名|会社名|どちら(さん|様|さま)"
+);
+// 営業が「お声で気づかず」= 出た人が本人だった
+regex!(RECOG, r"お声(で|に)?(気づ|気付|きづ|聞か|聞き)|お声だけで");
+// 取り次ぎ (受付の止めで使う。過去の「確認しましたところ」は入れない)
+regex!(
+    GATE_HANDOFF,
+    r"待ち|待って|待たせ|確認(いた)?しま(す|すね|すので)|確認して(き|まい|参)|代わ|変わ|かわり|替わ|つな|繋|呼んで|お呼び|回し|転送"
+);
+// 取り次ぎの後に飛ばす発言 (句読点を除いて見る)
+regex!(
+    GATE_SKIP,
+    r"よろしい(です|でしょう)か|お待ち|少々|(様|さん|さま)ですね|でお間違い|失礼(します|いたします)|よろし(く)?(お願い)?いたします|シンギング|ボウ"
+);
+// 「いるタイミングでおつなぎできる」のような、これからの取り次ぎ (今の取り次ぎではない)
+regex!(
+    GATE_HYPO,
+    r"(つな|繋|回|お呼び|代わ)[^。]{0,6}(でき|られ)|タイミング"
+);
+// 1 つの発言の中で「お待ちください。もしもし」と本人が続いた
+regex!(
+    HOLD_THEN_HELLO,
+    r"(待って|待ち|お待ち)[^。？?]*[。？?、]\s*(あ、?\s*)?もしもし"
+);
+// 取り次ぎの後に受付が戻って会社として断った (2026-12-17 の 7 版目)
+regex!(GATE_REFUSE, r"お断り(する|して|させ)");
+// 取り次ぎの後に出た人の名乗り
+regex!(
+    GATE_HELLO,
+    r"もしもし|[^様]です[。、！!]?$|と申します|でございます[。、]?$"
+);
 regex!(JA, r"[぀-ヿ一-鿿]");
 regex!(
     EMPLOY_ONLY,
@@ -1318,6 +1377,134 @@ fn n1_check(
     )
 }
 
+/// 受付の止めの結果
+#[derive(Debug, Clone, PartialEq)]
+enum Gate {
+    /// 取り次がれず、受付で止まった
+    Reception,
+    /// 受付のあと、この発言で担当者が出た (名乗った・取り次がれた)
+    PersonAt(i64),
+}
+
+/// 営業が冒頭で人を呼んだ (「○○さん／担当の方いらっしゃいますか」) のに、直後の先方の返事が
+/// 用件の聞き返しか不在で、名乗りも無い電話を受付とみなす。その後に名乗り・取り次ぎがあればそこから担当者。
+/// どちらも無ければ受付で止まった。MiniMax の答えによらずコードで決める。人を呼んでいない電話は None (N1 のまま)。
+fn reception_gate(c: &Ctx, hi: i64) -> Option<Gate> {
+    let ei: Vec<&GTurn> = c
+        .turns
+        .iter()
+        .filter(|t| t.sp == "営" && t.n <= hi)
+        .collect();
+    // 出だしが聞き取れず発言が増えることがあるので、営業の最初の 4 発言まで見る
+    let req = ei.iter().take(4).find(|t| hit(&REQ_PERSON, &t.text))?;
+    if hit(&RECOG, &req.text) {
+        return None;
+    }
+    let req = req.n;
+    let sen: Vec<&GTurn> = c
+        .turns
+        .iter()
+        .filter(|t| t.sp == "先" && t.n > req && t.n <= hi)
+        .collect();
+    // 営業がこの発言の直後に「お声で気づかず」と言った
+    let recog_after = |n: i64| {
+        ei.iter()
+            .find(|u| u.n > n)
+            .is_some_and(|u| hit(&RECOG, &u.text))
+    };
+    let mut gi = 0;
+    if let Some(f) = sen.first() {
+        if hit(&NAME_Q, &f.text) && !hit(&ASK_YOUKEN, &f.text) && !hit(&GATE_ABSENT, &f.text) {
+            gi = 1;
+        }
+    }
+    let g = sen.get(gi)?;
+    if hit(&SELF_ID_FIRST, &g.text)
+        || recog_after(g.n)
+        || !(hit(&ASK_YOUKEN, &g.text) || hit(&GATE_ABSENT, &g.text))
+    {
+        return None;
+    }
+    // 最初の返事の中で「お待ちください…お電話代わりました」と本人に代わった
+    if hit(&CHANGED_STRONG, &g.text) {
+        return Some(Gate::PersonAt(g.n));
+    }
+    let absent_next = |j: usize| {
+        sen.iter()
+            .skip(j + 1)
+            .take(2)
+            .any(|u| hit(&GATE_ABSENT, &u.text))
+    };
+    for (i, t) in sen.iter().enumerate().skip(gi + 1) {
+        if hit(&SELF_ID, &t.text) || hit(&CHANGED_STRONG, &t.text) || recog_after(t.n) {
+            return Some(Gate::PersonAt(t.n));
+        }
+        if !hit(&GATE_HANDOFF, &t.text) || hit(&GATE_HYPO, &t.text) {
+            continue;
+        }
+        if hit(&HOLD_THEN_HELLO, &t.text) {
+            return Some(Gate::PersonAt(t.n));
+        }
+        // 取り次ぎの後: 不在なら受付、名乗り・代わりましたなら担当者、名前の確かめ・保留・相づちは飛ばす
+        for (j, u) in sen.iter().enumerate().skip(i + 1) {
+            let n: String = u
+                .text
+                .chars()
+                .filter(|ch| !matches!(ch, '、' | '。' | ' ' | '　'))
+                .collect();
+            if hit(&GATE_ABSENT, &u.text) {
+                return Some(Gate::Reception);
+            }
+            if hit(&SELF_ID, &u.text) || hit(&CHANGED_STRONG, &u.text) || recog_after(u.n) {
+                return Some(Gate::PersonAt(u.n));
+            }
+            if hit(&GATE_SKIP, &n) {
+                continue;
+            }
+            let hello = hit(&GATE_HELLO, &u.text);
+            if !hello
+                && (hit(&GATE_HANDOFF, &u.text) || hit(&NAME_Q, &u.text) || n.chars().count() < 6)
+            {
+                continue;
+            }
+            // 取り次ぎの後に名乗らず「お断りしております」と会社として断った = 受付が戻ってきた
+            if !hello && hit(&GATE_REFUSE, &u.text) {
+                return Some(Gate::Reception);
+            }
+            return Some(if absent_next(j) {
+                Gate::Reception
+            } else {
+                Gate::PersonAt(u.n)
+            });
+        }
+        return Some(Gate::Reception);
+    }
+    Some(Gate::Reception)
+}
+
+/// N1 の答えに受付の止めを当てる
+fn apply_gate(c: &Ctx, mut n1: Value) -> Value {
+    let hi = c.last.min(40);
+    match reception_gate(c, hi) {
+        None => {}
+        Some(Gate::Reception) => {
+            n1["gate"] = json!("受付で止まった");
+            n1["reached"] = json!(false);
+            n1["reached_turn"] = Value::Null;
+            n1["person"] = json!(PERSON_KINDS[2]);
+            n1["reception"] = json!(true);
+        }
+        Some(Gate::PersonAt(t)) => {
+            n1["gate"] = json!(format!("受付のあと {t} で担当者"));
+            n1["reached"] = json!(true);
+            n1["reached_turn"] = json!(t);
+            n1["person"] = json!(PERSON_KINDS[0]);
+            n1["reception"] = json!(true);
+        }
+    }
+    n1
+}
+
 // ---- N2 ----
 
 fn n2_prompt(c: &Ctx, start: i64) -> String {
@@ -2099,7 +2286,7 @@ pub async fn run<C: Chat>(
     }
     let mut h = Harness::new(chat, turns, jst_day(call_ms));
     let mut facts = Map::new();
-    let n1 = h.n1().await?;
+    let n1 = h.n1().await?.map(|v| apply_gate(&h.ctx, v));
     facts.insert("N1".into(), n1.clone().unwrap_or(Value::Null));
     let Some(n1) = n1 else {
         return Ok(GraphResult {

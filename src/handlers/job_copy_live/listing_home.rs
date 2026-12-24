@@ -50,6 +50,9 @@ pub(super) struct PerfDigest {
     pub(super) recent_cost: i64,
     /// その前の 4 週の応募。
     pub(super) prev_apps: i64,
+    /// 直近 52 週の合計（質問に答える道具用。`tools::year_perf`）。古い控えには無い。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) year: Option<super::tools::YearPerf>,
 }
 fn day(value: &Value) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(value.as_str()?, "%Y-%m-%d").ok()
@@ -84,6 +87,7 @@ impl PerfDigest {
         let mut digest = Self {
             latest_end,
             comparison_recent: comparison_recent(perf, today),
+            year: super::tools::year_perf(perf, today),
             recent_apps: 0,
             recent_cost: 0,
             prev_apps: 0,
@@ -738,6 +742,18 @@ async fn companies_or_refresh(
         });
     }
     state.map.clone()
+}
+
+/// いま持っている事業所の対応表（読み込みは始めない）。
+pub(super) async fn cached_companies(service: &JobReadService) -> Option<Arc<CompanyMap>> {
+    service
+        .listing_index
+        .home
+        .companies
+        .lock()
+        .await
+        .map
+        .clone()
 }
 
 /// テスト用: 事業所の対応表をすでに読んだ状態にする（HubSpot を読まない）。

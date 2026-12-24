@@ -76,7 +76,7 @@ describe('商談属性: 旧画面と React 版が同じ (種別の列がある f
     const id = D.people.find((p) => p.team === '第1チーム')?.id ?? '';
     await same(D, (s, l) => {
       s.clickTeam('第1チーム');
-      ntCards(s, l, '伊壺');
+      ntCards(s, l, '第1チーム');
       s.clickTeam('すべて');
       s.selectPerson(id);
       ntCards(s, l, '個人');

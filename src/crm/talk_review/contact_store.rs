@@ -131,6 +131,20 @@ pub fn mark_judged(
     )
 }
 
+/// 判定し直した結果で上書きする (起こし直しのやり直し `asr_redo`。状態を問わない)
+pub fn rejudge(t: &TursoDb, id: &str, r: &ContactResult, now: &str) -> Result<(), String> {
+    t.execute(
+        "UPDATE call_contact_marks SET status = 'judged', next_retry_at = NULL, contacted = ?2, \
+         date_proposals = ?3, updated_at = ?4 WHERE zoom_call_id = ?1",
+        &[
+            &id,
+            &i64::from(r.contacted),
+            &i64::from(r.date_proposals),
+            &now,
+        ],
+    )
+}
+
 pub fn mark_retry(
     t: &TursoDb,
     id: &str,

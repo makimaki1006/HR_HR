@@ -5,7 +5,7 @@
  */
 export const ORIGIN_LABELS: Readonly<Record<string, string>> = {
   today: 'サマリー', risk: 'アラート案件', good: '順調な案件', deals: '案件一覧', houjin: '法人管理',
-  listings: '求人一覧', occupations: '職種の指定', reasons: '応募理由', unlinked: '案件が決まっていないMTG録画',
+  listings: '求人一覧', occupations: '職種の指定', reasons: '応募理由', unlinked: '案件が決まっていないMTG録画', applicants: '応募の報告',
 };
 export function originOf(search: string): string | null {
   const from = new URLSearchParams(search).get('from');

@@ -8,7 +8,7 @@ import { JobCopyApp } from './JobCopyApp';
 import { jobs } from './data';
 
 const nav = {
-  user_email: 'synthetic@example.co.jp', is_admin: false, header_links: [], groups: [],
+  user_email: 'synthetic@example.co.jp', is_admin: false, consulting_tester: false, header_links: [], groups: [],
   items: [{ id: 'job-copy', label: '求人文面', title: null, kind: 'app', href: '/app/job-copy', group: null, hidden: false, hidden_reason: null, hidden_since: null }],
 };
 const response = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });

@@ -10,13 +10,13 @@
 use super::listing_fix_list::{self as fix, LIST_TAB};
 use super::{authorized_user, Access, ReadError};
 use crate::handlers::portal_test::google::{GoogleSa, SHEETS_API};
-use crate::portal::sheets::a1;
+use crate::portal::sheets::{a1, write_values};
 use crate::AppState;
 use axum::extract::{Extension, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::Utc;
+use chrono::{NaiveDateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -137,58 +137,55 @@ pub(super) async fn read(sa: &GoogleSa, sheet: &str) -> Result<Records, String> 
     })
 }
 
-/// 1 件の対応を記録に書く（あれば上書き、無ければ末尾に足す）。
+/// 記録に書く対応 1 件。
+pub(super) struct Edit {
+    pub key: Key,
+    pub state: String,
+    pub by: String,
+    pub company: String,
+    pub detail: String,
+}
+
+/// 対応をまとめて 1 回で記録に書く（あれば上書き、無ければ末尾に足す）。タブの行が足りなければ増える。
+/// 書けなかったときは `rec` を変えない。
 pub(super) async fn set(
     sa: &GoogleSa,
     sheet: &str,
     rec: &mut Records,
-    key: &Key,
-    state: &str,
-    by: &str,
-    company: &str,
-    detail: &str,
+    edits: Vec<Edit>,
 ) -> Result<(), String> {
+    if edits.is_empty() {
+        return Ok(());
+    }
     let at = now_jst();
-    let (range, values) = match rec.marks.get(key) {
-        Some(m) => (
-            a1(RECORD_TAB, &format!("D{}:F{}", m.row + 1, m.row + 1)),
-            vec![vec![json!(state), json!(at), json!(by)]],
-        ),
-        None => {
-            let row = rec.rows;
-            rec.rows += 1;
-            (
-                a1(RECORD_TAB, &format!("A{}:H{}", row + 1, row + 1)),
-                vec![vec![
-                    json!(key.0),
-                    json!(key.1),
-                    json!(key.2),
-                    json!(state),
-                    json!(at),
-                    json!(by),
-                    json!(company),
-                    json!(detail),
-                ]],
-            )
-        }
-    };
-    sa.post(
-        &format!("{SHEETS_API}/{sheet}/values:batchUpdate"),
-        &[],
-        &json!({"valueInputOption": "RAW", "data": [{"range": range, "values": values}]}),
-    )
-    .await
-    .map_err(|e| format!("チェックの記録に書けなかった ({e:?})"))?;
-    let row = rec.marks.get(key).map_or(rec.rows - 1, |m| m.row);
-    rec.marks.insert(
-        key.clone(),
-        Mark {
-            state: state.to_string(),
-            at,
-            by: by.to_string(),
+    let mut rows = rec.rows;
+    let mut placed: HashMap<Key, Mark> = HashMap::new();
+    let mut data = Vec::new();
+    for e in edits {
+        let known = placed.get(&e.key).or_else(|| rec.marks.get(&e.key));
+        let row = known.map_or(rows, |m| m.row);
+        let n = row + 1;
+        data.push(if known.is_some() {
+            json!({"range": a1(RECORD_TAB, &format!("D{n}:F{n}")), "values": [[e.state, at, e.by]]})
+        } else {
+            rows += 1;
+            json!({"range": a1(RECORD_TAB, &format!("A{n}:H{n}")), "values": [[
+                e.key.0, e.key.1, e.key.2, e.state, at, e.by, e.company, e.detail]]})
+        });
+        let mark = Mark {
+            state: e.state,
+            at: at.clone(),
+            by: e.by,
             row,
-        },
-    );
+        };
+        placed.insert(e.key, mark);
+    }
+    let body = json!({"valueInputOption": "RAW", "data": data});
+    write_values(sa, sheet, &body)
+        .await
+        .map_err(|e| format!("チェックの記録に書けなかった ({e:?})"))?;
+    rec.rows = rows;
+    rec.marks.extend(placed);
     Ok(())
 }
 
@@ -235,7 +232,7 @@ pub(super) async fn pull_sheet_edits(
             .cloned()
             .unwrap_or_default()
     };
-    let mut n = 0;
+    let mut edits = Vec::new();
     for r in &values[1..] {
         let Some(key) = key_of_list_row(head, r) else {
             continue;
@@ -246,12 +243,17 @@ pub(super) async fn pull_sheet_edits(
         );
         let before = rec.marks.get(&key).map_or("", |m| m.state.as_str());
         if state != before {
-            let company = col(r, "会社名・事業所名");
-            let detail = col(r, "直すところ（内容）");
-            set(sa, sheet, rec, &key, state, BY_SHEET, &company, &detail).await?;
-            n += 1;
+            edits.push(Edit {
+                key,
+                state: state.to_string(),
+                by: BY_SHEET.to_string(),
+                company: col(r, "会社名・事業所名"),
+                detail: col(r, "直すところ（内容）"),
+            });
         }
     }
+    let n = edits.len();
+    set(sa, sheet, rec, edits).await?;
     Ok(n)
 }
 
@@ -277,6 +279,17 @@ fn cache() -> &'static Mutex<Option<(Instant, Value)>> {
 
 fn unavailable() -> ReadError {
     ReadError(StatusCode::SERVICE_UNAVAILABLE, "checks_unavailable")
+}
+
+/// シートで付けたチェックを記録に写せなかったとき、画面に出す文。
+const PULL_FAILED: &str = "巡回のシートで付けた「直した」「問題ない」を、記録に移せていません。シートのチェックは消さずに、システムの担当に知らせてください。";
+
+/// 一覧は毎朝作り直す。30 時間より古ければ、止まっているとみなして画面に出す文を返す。
+pub(super) fn old_list(made: &str, now: &str) -> Option<String> {
+    let time = |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").ok();
+    let at = made.trim_end_matches("作成").trim();
+    let old = time(now)? - time(at)? > chrono::Duration::hours(30);
+    old.then(|| format!("この一覧は {at} から作り直せていません。それより後に見つかった指摘は入っていません。システムの担当に知らせてください。"))
 }
 
 fn marks_json(rec: &Records) -> Value {
@@ -310,10 +323,13 @@ pub(super) async fn read_checks(
         tracing::warn!("修正箇所のチェック: {e}");
         unavailable()
     })?;
-    if let Err(e) = pull_sheet_edits(sa, sheet, &mut rec).await {
-        tracing::warn!("修正箇所のチェック: シートの一覧を読めなかった（{e}）");
+    let pulled = pull_sheet_edits(sa, sheet, &mut rec).await;
+    let mut v = marks_json(&rec);
+    v["warning"] = Value::Null;
+    if let Err(e) = pulled {
+        tracing::error!("修正箇所のチェック: シートのチェックを記録に写せなかった（{e}）");
+        v["warning"] = json!(PULL_FAILED);
     }
-    let v = marks_json(&rec);
     *held = Some((Instant::now(), v.clone()));
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(v)).into_response())
 }
@@ -365,7 +381,7 @@ pub(super) async fn write_check(
     );
     let _guard = lock().lock().await;
     let fail = |e: String| {
-        tracing::warn!("修正箇所のチェック: {e}");
+        tracing::error!("修正箇所のチェック: アプリで付けた対応を保存できなかった（{e}）");
         unavailable()
     };
     let mut rec = read(sa, sheet).await.map_err(fail)?;
@@ -377,11 +393,13 @@ pub(super) async fn write_check(
         sa,
         sheet,
         &mut rec,
-        &key,
-        &body.state,
-        &actor,
-        &body.company,
-        &body.detail,
+        vec![Edit {
+            key: key.clone(),
+            state: body.state,
+            by: actor.clone(),
+            company: body.company,
+            detail: body.detail,
+        }],
     )
     .await
     .map_err(fail)?;
@@ -459,8 +477,10 @@ pub(super) async fn read_fixes(
         unavailable()
     };
     let mut rec = read(sa, sheet).await.map_err(fail)?;
+    let mut warnings = Vec::new();
     if let Err(e) = pull_sheet_edits(sa, sheet, &mut rec).await {
-        tracing::warn!("修正箇所の一覧: シートの一覧を読めなかった（{e}）");
+        tracing::error!("修正箇所の一覧: シートのチェックを記録に写せなかった（{e}）");
+        warnings.push(PULL_FAILED.to_string());
     }
     let values = fix::read_values(sa, sheet, LIST_TAB).await.map_err(fail)?;
     let hints = super::listing_fix_hints::read_hints(sa, sheet).await;
@@ -502,7 +522,9 @@ pub(super) async fn read_fixes(
         .collect();
     let mut rows = rows;
     fill_urls(&access, &mut rows).await;
-    let v = json!({ "made": made.trim_start_matches("修正箇所の集計").trim(), "rows": rows });
+    let made = made.trim_start_matches("修正箇所の集計").trim();
+    warnings.extend(old_list(made, &now_jst()));
+    let v = json!({ "made": made, "rows": rows, "warnings": warnings });
     *held = Some((Instant::now(), v.clone()));
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(v)).into_response())
 }

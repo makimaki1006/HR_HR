@@ -69,6 +69,8 @@ pub struct NavGroup {
 pub struct NavResponse {
     pub user_email: String,
     pub is_admin: bool,
+    /// コンサル側の自動化を見せてよいテスターか (`auth::consulting_testers`)。
+    pub consulting_tester: bool,
     /// ヘッダー右側: ガイド (?) / 管理 (admin のみ) / 設定 / ログアウト。
     pub header_links: Vec<NavItem>,
     /// 旧ナビの表示順。hidden の項目も含む (React は hidden=false だけ描く)。
@@ -85,6 +87,8 @@ pub enum Feature {
     JobgenTools,
     /// CRM (`/app/crm`)。`/api/crm/*` を使える人に出す (`crm_visible`)。
     Crm,
+    /// 質問に答える画面 (`/app/ask`)。決めたテスターだけ (`auth::consulting_testers`)。
+    Ask,
 }
 
 /// 環境変数の判定結果。ハンドラは `from_env()`、テストは任意の値を渡す。
@@ -94,6 +98,8 @@ pub struct NavFeatures {
     pub jobgen_tools: bool,
     /// CRM を出すか。環境変数ではなく利用者の認可で決まる (`crm_visible`)。`from_env()` では false で、`api_nav` が入れる。
     pub crm: bool,
+    /// 質問に答える画面を出すか。利用者で決まるので `from_env()` では false。
+    pub ask: bool,
 }
 
 impl NavFeatures {
@@ -103,6 +109,7 @@ impl NavFeatures {
             keyword_tools: crate::media_engine::handlers::media_engine_enabled(),
             jobgen_tools: !crate::media_engine::config::gemini_api_key().is_empty(),
             crm: false,
+            ask: false,
         }
     }
 
@@ -111,6 +118,7 @@ impl NavFeatures {
             Feature::KeywordTools => self.keyword_tools,
             Feature::JobgenTools => self.jobgen_tools,
             Feature::Crm => self.crm,
+            Feature::Ask => self.ask,
         }
     }
 }
@@ -339,6 +347,17 @@ pub const NAV_DEFS: &[NavDef] = &[
         target: "/app/job-copy",
         group: None,
         requires: None,
+        hidden: None,
+    },
+    // 質問に答える (React 画面 /app/ask)。テスターだけに出す。データは /api/ask/* が同じ条件で返す。
+    NavDef {
+        id: "ask",
+        label: "質問",
+        title: Some("応募が来ている求人・近い顧客の応募実績を、日本語で聞く"),
+        kind: NavKind::App,
+        target: "/app/ask",
+        group: None,
+        requires: Some(Feature::Ask),
         hidden: None,
     },
     // 求人チェック (React 画面 /app/listing-check)。データ (`/api/listing-check/salary`) は案件管理と同じく
@@ -656,6 +675,7 @@ pub fn build_nav_response(
     NavResponse {
         user_email,
         is_admin,
+        consulting_tester: false,
         header_links: header_links(is_admin),
         items: nav_items(NAV_DEFS, features),
         groups: nav_groups(),
@@ -768,6 +788,9 @@ pub async fn features_for_session(session: &Session, state: &Arc<AppState>) -> N
             &crate::crm::rbac::CrmAccess::from_env(),
         )
         .await,
+        ask: crate::auth::consulting_testers::require(session, state)
+            .await
+            .is_ok(),
         ..NavFeatures::from_env()
     }
 }
@@ -782,7 +805,9 @@ pub async fn api_nav(State(state): State<Arc<AppState>>, session: Session) -> Js
         .unwrap_or_else(|| "unknown".to_string());
     let admin = is_admin(&state.config, &user_email);
     let features = features_for_session(&session, &state).await;
-    Json(build_nav_response(user_email, admin, &features))
+    let mut nav = build_nav_response(user_email, admin, &features);
+    nav.consulting_tester = features.ask;
+    Json(nav)
 }
 
 /// `/api/nav` のルータ。`protected_routes` に merge する。
@@ -799,6 +824,7 @@ mod tests {
             keyword_tools,
             jobgen_tools,
             crm: false,
+            ask: false,
         }
     }
 
@@ -1025,7 +1051,14 @@ mod tests {
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(
             keys,
-            ["user_email", "is_admin", "header_links", "items", "groups"]
+            [
+                "user_email",
+                "is_admin",
+                "consulting_tester",
+                "header_links",
+                "items",
+                "groups"
+            ]
         );
         let item_keys: Vec<&str> = v["items"][0]
             .as_object()
@@ -1100,6 +1133,7 @@ mod tests {
             NAV_DEFS,
             &NavFeatures {
                 crm: true,
+                ask: false,
                 ..features(false, false)
             },
         );
@@ -1127,6 +1161,7 @@ mod tests {
                 is_admin,
                 &NavFeatures {
                     crm: true,
+                    ask: false,
                     ..features(false, false)
                 },
             );
@@ -1157,6 +1192,7 @@ mod tests {
                 is_admin,
                 &NavFeatures {
                     crm: true,
+                    ask: false,
                     ..features(false, false)
                 },
             );

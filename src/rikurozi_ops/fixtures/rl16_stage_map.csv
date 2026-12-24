@@ -1,0 +1,3 @@
+pipeline,stage,from_pipeline,event_type,decision_level,agreed,detail,credit_role,credit_date_property,once_per
+unknown,gone-stage,,contact,person,,,owner,,deal_day
+default,old-stage-1,,contact,person,,,owner,,deal_day

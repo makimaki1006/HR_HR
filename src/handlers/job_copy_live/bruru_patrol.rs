@@ -54,6 +54,7 @@ fn jst_text(t: DateTime<Utc>) -> String {
     t.with_timezone(&jst()).format("%Y-%m-%d %H:%M").to_string()
 }
 
+#[derive(Clone)]
 struct Config {
     sheet: String,
     accounts_sheet: String,
@@ -322,7 +323,8 @@ async fn read_accounts(sa: &GoogleSa, cfg: &Config) -> Result<(Vec<Account>, usi
 // ---- 1 社の取得 ----
 
 enum FetchError {
-    Login(String),
+    /// (ログ用の文, シートに書く画面の文言)
+    Login(String, String),
     Blocked(u16),
     Other(String),
 }
@@ -359,7 +361,8 @@ fn check_code(code: u16) -> Result<(), FetchError> {
 }
 
 /// ログインに失敗したときの手がかり。画面の文言だけ（メールアドレス・パスワード・会社名は出さない）。
-fn login_hint(path: &str, body: &str, mypage: &str) -> String {
+/// 返すのは (ログ用の文, シートに書く画面の文言)。
+fn login_hint(path: &str, body: &str, mypage: &str) -> (String, String) {
     let form = |h: &str| h.contains("name=\"passwd\"") || h.contains("name='passwd'");
     let words = [
         "正しく",
@@ -385,7 +388,8 @@ fn login_hint(path: &str, body: &str, mypage: &str) -> String {
         }
     }
     let after = path.split("/mycom/").nth(1).unwrap_or("(別の場所)");
-    format!(
+    let screen = msgs.join(" / ");
+    let log = format!(
         "ログインの後の画面={after} ログイン欄が{} マイページを開くと{} 文言={msgs:?}",
         if form(body) { "残る" } else { "無い" },
         if form(mypage) {
@@ -393,7 +397,8 @@ fn login_hint(path: &str, body: &str, mypage: &str) -> String {
         } else {
             "ほかの画面"
         }
-    )
+    );
+    (log, screen)
 }
 
 async fn fetch_account(
@@ -431,10 +436,11 @@ async fn fetch_account(
         let (code, _, html) = get_text(&client, &cfg.mypage_url()).await?;
         check_code(code)?;
         if !parse::is_mypage(&html) {
-            return Err(FetchError::Login(format!(
-                "{LOGIN_FAILED} (マイページが出ない): {}",
-                login_hint(&path, &posted, &html)
-            )));
+            let (log, screen) = login_hint(&path, &posted, &html);
+            return Err(FetchError::Login(
+                format!("{LOGIN_FAILED} (マイページが出ない): {log}"),
+                screen,
+            ));
         }
         let (rows, _skipped) = parse::parse_mypage(&html).map_err(FetchError::Other)?;
         let mut stats = Stats {
@@ -491,7 +497,7 @@ fn detail_label(status: &str) -> &str {
 fn build_rows(
     cfg: &Config,
     records: &[Record],
-    failed: &[(String, Result<(), String>)],
+    failed: &[(String, Result<String, String>)],
     observed_at: &str,
 ) -> Vec<Vec<String>> {
     let mut rows: Vec<Vec<String>> = Vec::new();
@@ -499,12 +505,16 @@ fn build_rows(
     for (company, why) in failed {
         let mut r = vec![observed_at.to_string(), company.clone(), String::new()];
         match why {
-            Ok(()) => {
+            Ok(screen) => {
                 // シート側（顧客管理シートのブルルの ID か、共通パスワード）の問題。担当へエスカレーションする
                 r.push("ログインで止まっている".into());
                 r.extend(blank(5));
                 r.push(ESCALATE.into());
-                r.push("ログインできない。顧客管理シートのブルルの ID (メールアドレス) か、パスワードが違う".into());
+                let mut text = "ログインできない。顧客管理シートのブルルの ID (メールアドレス) か、パスワードが違う".to_string();
+                if !screen.is_empty() {
+                    text.push_str(&format!("（ブルルの画面の表示: {screen}）"));
+                }
+                r.push(text);
             }
             Err(e) => {
                 r.push("取得できない".into());
@@ -559,6 +569,27 @@ fn build_rows(
     rows
 }
 
+/// ログイン画面が別のホストへ転送される（例: `www.` の有無）ときは、転送先を基準にする。
+/// ログインの送信（POST）が転送されると中身が落ちて、全社でログインできなくなるため（2026-12-14 に全 93 社で起きた）。
+async fn resolve_base(cfg: &Config, public: &reqwest::Client) -> Config {
+    let mut cfg = cfg.clone();
+    if let Ok(r) = public.get(cfg.login_url()).send().await {
+        let u = r.url();
+        let origin = format!("{}://{}", u.scheme(), u.host_str().unwrap_or_default());
+        let origin = match u.port() {
+            Some(p) => format!("{origin}:{p}"),
+            None => origin,
+        };
+        if u.path().ends_with("/mycom/login.html") && origin != cfg.base {
+            tracing::info!(
+                "ブルルの毎朝の取得: ログイン画面が別のホストへ転送されるため、転送先を使う"
+            );
+            cfg.base = origin;
+        }
+    }
+    cfg
+}
+
 async fn run(sa: &GoogleSa, cfg: &Config) -> Result<String, String> {
     let observed_at = jst_text(Utc::now());
     let (accounts, not_mail) = read_accounts(sa, cfg).await?;
@@ -570,8 +601,9 @@ async fn run(sa: &GoogleSa, cfg: &Config) -> Result<String, String> {
         .timeout(TIMEOUT)
         .build()
         .map_err(|_| "HTTP の準備に失敗".to_string())?;
+    let cfg = &resolve_base(cfg, &public).await;
     let mut records: Vec<Record> = Vec::new();
-    let mut failed: Vec<(String, Result<(), String>)> = Vec::new();
+    let mut failed: Vec<(String, Result<String, String>)> = Vec::new();
     let (mut ok, mut login_failed, mut other_failed, mut detail_failed) = (0, 0, 0, 0);
     let mut blocked = false;
     let total = accounts.len();
@@ -590,13 +622,13 @@ async fn run(sa: &GoogleSa, cfg: &Config) -> Result<String, String> {
                 );
                 records.extend(recs);
             }
-            Err(FetchError::Login(hint)) => {
+            Err(FetchError::Login(hint, screen)) => {
                 login_failed += 1;
                 tracing::info!(
                     "ブルルの毎朝の取得: {}/{total} 社目 ログインできない（{hint}）",
                     i + 1
                 );
-                failed.push((acc.company.clone(), Ok(())));
+                failed.push((acc.company.clone(), Ok(screen)));
             }
             Err(FetchError::Blocked(code)) => {
                 tracing::warn!("ブルルの毎朝の取得: {}/{total} 社目で応答 {code}（弾かれた）。残りの会社は回さずに止める", i + 1);
@@ -615,6 +647,20 @@ async fn run(sa: &GoogleSa, cfg: &Config) -> Result<String, String> {
             }
         }
         tokio::time::sleep(INTERVAL).await;
+    }
+    // 全社でログインできないのは、各社の ID（シート側）ではなく共通の原因（共通パスワード・媒体の変更）。
+    // 担当ごとのエスカレーションにせず、1 つの原因として出す。
+    if ok == 0 && total >= 5 && login_failed == total {
+        tracing::warn!("ブルルの毎朝の取得: 全 {total} 社でログインできない。共通の原因の見込み");
+        for (_, why) in failed.iter_mut() {
+            if let Ok(screen) = why {
+                let mut text = "全社でログインできない。各社の ID ではなく、共通のパスワードかブルルのログインの仕組みが変わった見込み".to_string();
+                if !screen.is_empty() {
+                    text.push_str(&format!("（ブルルの画面の表示: {screen}）"));
+                }
+                *why = Err(text);
+            }
+        }
     }
 
     let rows = build_rows(cfg, &records, &failed, &observed_at);
@@ -652,4 +698,14 @@ pub(super) async fn rebuild_lists_from_env() -> Result<String, String> {
     let sheet = std::env::var(ENV_SHEET).map_err(|_| format!("{ENV_SHEET} が未設定"))?;
     let sa = GoogleSa::from_env_var(ENV_KEY).ok_or(format!("{ENV_KEY} を読めない"))?;
     fix::rebuild(&sa, sheet.trim()).await
+}
+
+/// 一覧・集計が取得より古ければ作り直す（古くなければ None）。
+pub(super) async fn rebuild_lists_if_behind() -> Result<Option<String>, String> {
+    let sheet = std::env::var(ENV_SHEET).map_err(|_| format!("{ENV_SHEET} が未設定"))?;
+    let sa = GoogleSa::from_env_var(ENV_KEY).ok_or(format!("{ENV_KEY} を読めない"))?;
+    if !fix::behind(&sa, sheet.trim()).await? {
+        return Ok(None);
+    }
+    fix::rebuild(&sa, sheet.trim()).await.map(Some)
 }
