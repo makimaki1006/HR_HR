@@ -1418,6 +1418,11 @@ const CODE_FILES: &[(&str, &[u8])] = &[
         "mtg/classify_schema.txt",
         include_bytes!("mtg/classify_schema.txt"),
     ),
+    ("mtg/first_goals.rs", include_bytes!("mtg/first_goals.rs")),
+    (
+        "mtg/first_goals_prompt.txt",
+        include_bytes!("mtg/first_goals_prompt.txt"),
+    ),
     (
         "mtg/identify_policy_extra.txt",
         include_bytes!("mtg/identify_policy_extra.txt"),

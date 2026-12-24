@@ -246,6 +246,43 @@ impl MiniMax {
         extra: Option<&(dyn Fn(&Map<String, Value>) -> Option<(String, String)> + Sync)>,
         temperature: f64,
     ) -> Option<Map<String, Value>> {
+        self.call_inner(
+            prompt,
+            instruction,
+            keys,
+            timeout,
+            extra,
+            temperature,
+            MAX_TOKENS,
+            true,
+        )
+        .await
+    }
+
+    /// 答えの形を付けずに呼ぶ (初回MTGの目標。Python の `llm_call_minimax(strict_keys=False, max_tokens=…)`。
+    /// 答えの形を渡さないので `response_format` も付けない)
+    pub async fn call_text_json(
+        &self,
+        prompt: &str,
+        timeout: Duration,
+        max_tokens: u32,
+    ) -> Option<Map<String, Value>> {
+        self.call_inner(prompt, "", &[], timeout, None, 0.0, max_tokens, false)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_inner(
+        &self,
+        prompt: &str,
+        instruction: &str,
+        keys: &[&str],
+        timeout: Duration,
+        extra: Option<&(dyn Fn(&Map<String, Value>) -> Option<(String, String)> + Sync)>,
+        temperature: f64,
+        max_tokens: u32,
+        json_format: bool,
+    ) -> Option<Map<String, Value>> {
         let body_prompt = format!("{prompt}{instruction}");
         let mut content = body_prompt.clone();
         for i in 0..MAX_RETRIES {
@@ -258,11 +295,13 @@ impl MiniMax {
                 return None;
             }
             self.calls.fetch_add(1, Ordering::Relaxed);
-            let payload = json!({
-                "model": self.model, "max_tokens": MAX_TOKENS, "temperature": temperature,
+            let mut payload = json!({
+                "model": self.model, "max_tokens": max_tokens, "temperature": temperature,
                 "messages": [{"role": "user", "content": content}],
-                "response_format": {"type": "json_object"},
             });
+            if json_format {
+                payload["response_format"] = json!({"type": "json_object"});
+            }
             let wait = |s: f64| tokio::time::sleep(Duration::from_secs_f64(s));
             let r = match self
                 .http

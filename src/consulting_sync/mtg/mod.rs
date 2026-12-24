@@ -7,6 +7,7 @@
 //! 読むだけ (Zoom・HubSpot の GET と検索)。AI を使う段 (種別の判定・会社名の読み取り・取引の選択・
 //! MTG の内容の読み取り) は C6 に残し、その段の前の夜までの結果 (`CS_日次状態` の中) だけを使う。
 
+pub mod first_goals;
 pub mod ledger;
 pub mod link;
 pub mod link_ai;

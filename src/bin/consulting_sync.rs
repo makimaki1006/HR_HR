@@ -115,6 +115,10 @@ async fn main() {
         );
         return;
     }
+    if let Some(file) = value("--first-goals-check") {
+        first_goals_check(&file);
+        return;
+    }
     if let Some(root) = value("--link-ai-check") {
         let Some(out) = value("--replay-out") else {
             eprintln!("--replay-out (出力のフォルダ) が要ります");
@@ -1771,7 +1775,6 @@ fn link_ai_check(root: &str, out: &str) {
         }
     }
     let ai = lz("ai_reviews.json");
-    let sig = lz("link_signals.json");
     let ch = lz("deal_choices.json");
     let mut rows = Vec::new();
     for u in list("classify") {
@@ -1912,6 +1915,70 @@ fn link_ai_check(root: &str, out: &str) {
     let body: String = rows.iter().map(|r| format!("{r}\n")).collect();
     std::fs::write(o.join("rs.jsonl"), body).expect("write");
     eprintln!("[link ai check] {} 件", rows.len());
+}
+
+/// 初回MTGの目標の決まりを Python と比べる (呼ばない・書かない)。1 行 1 つの問いを読み、答えを 1 行ずつ出す
+fn first_goals_check(file: &str) {
+    use rust_dashboard::consulting_sync::mtg::first_goals as G;
+    use serde_json::{json, Value};
+    let text = std::fs::read_to_string(file).unwrap_or_else(|e| {
+        eprintln!("{file} が読めません: {e}");
+        std::process::exit(2)
+    });
+    let mut ledgers: std::collections::HashMap<String, Vec<Value>> = Default::default();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let q: Value = serde_json::from_str(line).expect("json");
+        let st = |k: &str| q.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let a = match st("op").as_str() {
+            "groups" => {
+                let path = st("ledger");
+                let rows = ledgers.entry(path.clone()).or_insert_with(|| {
+                    std::fs::read_to_string(&path)
+                        .unwrap_or_default()
+                        .lines()
+                        .filter_map(|l| serde_json::from_str(l).ok())
+                        .collect()
+                });
+                let g = G::first_meetings(rows, &st("from"), &st("to"));
+                json!(g
+                    .iter()
+                    .map(|g| g.iter().map(|r| r["uuid"].clone()).collect::<Vec<_>>())
+                    .collect::<Vec<_>>())
+            }
+            "normalize" => {
+                let n = G::normalize(q["out"].as_object().expect("out"));
+                let mut r = n.clone();
+                for k in ["start_jst", "topic", "sources", "extracted_at"] {
+                    r.insert(k.into(), q[k].clone());
+                }
+                json!({"n": n, "status": G::status(&n), "payload": G::draft_payload(&r)})
+            }
+            "may" => {
+                let (ok, note) = G::may_write(&q["props"]);
+                json!([
+                    ok,
+                    note,
+                    G::nightly_skip_reason(
+                        &q["props"],
+                        &st("start"),
+                        q["has_now"].as_bool().unwrap_or(false)
+                    )
+                ])
+            }
+            "terms" => json!(G::search_terms(&st("company"))),
+            "same" => json!(G::same_company(&st("company"), &st("dealname"))),
+            "choose" => {
+                let deals = q["deals"].as_array().cloned().unwrap_or_default();
+                let (d, why) = G::choose_deal(&deals, &st("date"));
+                json!([d.map(|d| d["id"].clone()), why])
+            }
+            "prompt" => json!(sha256_hex(
+                G::extract_prompt(&st("talk"), &st("kind"), &st("date")).as_bytes()
+            )),
+            other => json!(format!("unknown {other}")),
+        };
+        println!("{}", rust_dashboard::consulting_sync::pyfmt::py_dumps(&a));
+    }
 }
 
 fn sha256_hex(b: &[u8]) -> String {
