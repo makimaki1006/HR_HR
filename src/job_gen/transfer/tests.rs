@@ -411,6 +411,15 @@ fn rikurozi_uses_the_54_columns_and_never_publishes_by_itself() {
         assert_eq!(values[key], "", "{key}");
         assert!(!fields[key].checks.is_empty(), "{key}");
     }
+    // 「公開」は「いいえ」だけが通る。空・「はい」・見慣れない値は、直すまで確認できない。
+    for value in ["", " ", "はい", "いいえ ", "公開", "0", "false", "いいえ"] {
+        let mut values = values.clone();
+        values.insert("公開".into(), value.into());
+        let fields = review("rikurozi", &s, &values, &ng()).unwrap();
+        let field = fields.iter().find(|f| f.key == "公開").unwrap();
+        assert_eq!(field.stops.is_empty(), value == "いいえ", "{value:?}");
+        assert_eq!(field.checks.is_empty(), value == "いいえ", "{value:?}");
+    }
     // 店舗一覧が無ければ、求人票の住所の町名と番地をそのまま使う。
     assert_eq!(values["番地・建物"], "見本町1-2-3");
     assert!(fields["番地・建物"].checks.is_empty() && fields["町域"].checks.is_empty());
