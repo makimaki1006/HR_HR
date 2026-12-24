@@ -8,7 +8,7 @@
 .cl-table td { padding: 6px 8px; border-bottom: 1px solid #e3e3e3; vertical-align: middle; }
 .cl-table .ds-kind { margin-right: 0; white-space: nowrap; }
 .cl-time, .cl-nowrap { white-space: nowrap; font-variant-numeric: tabular-nums; }
-.cl-subject { width: 45%; overflow-wrap: anywhere; }
+.cl-subject { width: 38%; overflow-wrap: anywhere; }
 .cl-table .cl-open td { padding: 8px 12px 14px; background: #f7f9fb; }
 .cl-body { display: grid; gap: 8px; justify-items: start; }
 .cl-body > * { margin: 0; max-width: 100%; }
@@ -23,3 +23,4 @@
 .cl-body .cl-html a { color: #0b5cad; text-decoration: underline; }
 .cl-quote { color: var(--jc-muted, #5b5b5b); }
 .cl-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.cl-who { min-width: 6em; }

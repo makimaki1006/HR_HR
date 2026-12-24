@@ -34,10 +34,15 @@ async fn setup() -> Fixture {
             .filter_map(|v| v["id"].as_str().map(str::to_owned))
             .collect();
         seen.lock().unwrap().push((uri.path().to_owned(), ids.clone()));
+        let assoc = uri.path().contains("/associations/");
         let rows: Vec<Value> = ids
             .iter()
             .map(|id| {
+                if assoc {
+                    return json!({"from": {"id": id}, "to": [{"toObjectId": 31}]});
+                }
                 json!({"id": id, "properties": {
+                    "lastname": "見本", "firstname": "次郎",
                     "hs_email_subject": format!("件名{id}"), "hs_email_text": format!("メール本文{id}"),
                     "hs_email_html": format!("<p>メール本文{id}</p>"), "hs_call_body": format!("電話の記録{id}"),
                 }})
@@ -54,6 +59,7 @@ async fn setup() -> Fixture {
         .unwrap()
         .execute_batch(
             "CREATE TABLE cs_contact_links(deal_id integer not null,at integer not null,src integer not null,item_id text not null,owner_id integer,role integer not null,dir integer,dur integer,term integer not null,basis integer not null,flags integer not null,primary key(deal_id,at,src,item_id)) without rowid;
+             CREATE INDEX cs_contact_links_item ON cs_contact_links(src,item_id);
              CREATE TABLE cs_contact_link_runs(id integer primary key,built_at text not null,total integer not null,added integer not null,removed integer not null,changed integer not null);
              INSERT INTO cs_contact_link_runs VALUES(1,'2026-12-24T01:00:00+09:00',5,5,0,0);
              INSERT INTO cs_contact_links VALUES
@@ -191,7 +197,12 @@ async fn the_owner_and_an_admin_see_subjects_and_bodies() {
             "/crm/v3/objects/emails/batch/read".to_owned(),
             vec!["501".to_owned(), "502".to_owned()],
         );
-        assert_eq!(f.hubspot_calls(), [mails]);
+        let calls = f.hubspot_calls();
+        assert!(calls.contains(&mails), "{calls:?}");
+        // ほかに、相手の名前の 3 回（電話の関連・メールの関連・担当者）。
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        let who = json!("見本 次郎");
+        assert_eq!(of("counterpart"), [&who, &who, &who, &Value::Null]);
 
         let mail = f.body(Some(email), DEAL, APPLICANT_MAIL).await.unwrap();
         assert_eq!(mail["title"], "件名502");
@@ -211,6 +222,7 @@ async fn others_see_the_list_without_subjects_and_cannot_read_a_body() {
     assert_eq!(rows[0]["person"], "見本 花子");
     for row in rows {
         assert_eq!(row["subject"], Value::Null);
+        assert_eq!(row["counterpart"], Value::Null);
         assert_eq!(row["can_open"], false);
         assert_eq!(row["subject_hidden"], row["kind"] == "email");
     }
@@ -460,13 +472,105 @@ fn minutes_come_from_the_row_of_the_same_recording() {
             flags: 0,
         };
         let names = HashMap::new();
-        to_row(&link, level, SUBJECT_RULE, &names, &BTreeMap::new(), sheet).can_open
+        to_row(
+            &link,
+            level,
+            SUBJECT_RULE,
+            &names,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            sheet,
+        )
+        .can_open
     };
     assert!(can_open("aa==", DealAccess::Full, Some(&sheet)));
     assert!(!can_open("bb==", DealAccess::Full, Some(&sheet)));
     assert!(!can_open("cc==", DealAccess::Full, Some(&sheet)));
     assert!(can_open("cc==", DealAccess::Full, None));
     assert!(!can_open("aa==", DealAccess::Limited, Some(&sheet)));
+}
+
+fn detail_events() -> Value {
+    json!({"meta": {}, "deal": {"deal_id": DEAL}, "events": [
+        {"kind": "email", "mail_id": "501"},      // この案件の行
+        {"kind": "email", "mail_id": "901"},      // ほかの案件の行
+        {"kind": "email", "mail_id": "999"},      // どの案件にも無い
+        {"kind": "call", "call_id": "901"},       // 番号は同じでも種類が違う
+        {"kind": "email", "mail_id": "701"},      // この案件とほかの案件の両方
+        {"kind": "zoom_mtg"},
+    ]})
+}
+
+/// ほかの案件の行になっている記録にだけ印を付ける。索引が無いときは、表を全部読まずに「分からない」にする。
+#[tokio::test(flavor = "multi_thread")]
+async fn records_of_another_deal_are_marked_only_through_the_index() {
+    let f = setup().await;
+    f.conn
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO cs_contact_links VALUES
+               (100,1700000010,2,'701',11,1,0,null,0,0,16),(200,1700000010,2,'701',11,1,0,null,0,0,16);",
+        )
+        .unwrap();
+    let mut v = detail_events();
+    mark_elsewhere_with(f.source.clone(), &mut v).await;
+    assert_eq!(v["meta"]["elsewhere"], "ok");
+    let marked = |v: &Value| -> Vec<bool> {
+        let events = v["events"].as_array().unwrap();
+        events.iter().map(|e| e["elsewhere"] == true).collect()
+    };
+    assert_eq!(marked(&v), [false, true, false, false, false, false]);
+
+    {
+        let conn = f.conn.lock().unwrap();
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {ELSEWHERE_SQL}"))
+            .unwrap()
+            .query_map(rusqlite::params![100, "[]"], |r| r.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|p| p.contains("SEARCH l") && p.contains("src=? AND item_id=?")),
+            "{plan:?}"
+        );
+        conn.execute_batch("DROP INDEX cs_contact_links_item")
+            .unwrap();
+    }
+    let mut v = detail_events();
+    mark_elsewhere_with(f.source.clone(), &mut v).await;
+    assert_eq!(v["meta"]["elsewhere"], "unknown");
+    assert_eq!(marked(&v), [false; 6]);
+}
+
+/// 応答しない間に何人かが同時に開いても、待つのは 1 人分だけ。そのあとはすぐ返る。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_database_is_waited_for_only_once() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let source = Arc::new(Source {
+        config: Some((url, "x".into())),
+        ..Source::default()
+    });
+    let started = Instant::now();
+    let waiting: Vec<_> = (0..4)
+        .map(|_| {
+            let source = source.clone();
+            tokio::spawn(async move { source.connect().await.is_err() })
+        })
+        .collect();
+    for task in waiting {
+        assert!(task.await.unwrap());
+    }
+    let took = started.elapsed();
+    assert!(took >= DB_WAIT && took < DB_WAIT * 2, "{took:?}");
+    let again = Instant::now();
+    assert!(source.connect().await.is_err());
+    assert!(again.elapsed() < Duration::from_secs(1));
+    // つながらないままの接続が、テストの終わりを待たせないようにする。
+    drop(listener);
 }
 
 #[test]

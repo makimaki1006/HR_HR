@@ -140,20 +140,27 @@ function Row({ dealId, row, access, details }: { dealId: string; row: ContactLin
   // MTG の本文は、要約と同じ元（録画から抜き出した項目）なので、本文を見られる人には 1 回だけ出す。
   const showSummary = summary !== null && !(row.can_open && row.kind === 'mtg');
   const label = row.can_open ? '本文' : '要約';
+  const full = access === 'full';
+  const note = (text: string) => <span className="ds-note">{text}</span>;
+  // 件名の欄: メールは件名、MTG は会議名、電話は要約の 1 文目（要約を開かなくても、何の連絡か分かるように）。
+  const callHead = details?.details.find(item => item.label === 'AI 要約')?.text.split(/\n|。/)[0]?.trim() ?? '';
+  const subject = row.kind === 'email' ? row.subject_hidden ? note('非表示') : row.subject ?? note('件名なし')
+    : row.kind === 'zoom_call' ? note('Zoom の記録だけ（本文なし）')
+      : row.kind === 'mtg' ? <>{details?.text}{full && !row.can_open && <> {note('議事はありません')}</>}</>
+        : details === undefined ? '—' : summary === null ? note('要約なし') : full && callHead !== '' ? callHead : note('要約あり');
   return <>
     <tr>
       <td className="cl-time">{contactTime(row.at)}</td>
       <td><b className="ds-kind">{KIND_LABEL[row.kind]}</b></td>
       <td className="cl-nowrap">{row.direction === 'out' ? 'こちらから' : row.direction === 'in' ? '相手から' : '—'}</td>
+      <td className="cl-who">{row.kind === 'zoom_call' || row.kind === 'mtg' ? '—' : full ? row.counterpart ?? '—' : note('非表示')}</td>
       <td>{row.person ?? '—'}</td>
       <td className="cl-nowrap">{contactLength(row.seconds) || '—'}</td>
       <td className="cl-nowrap">{row.term ? TERM_LABEL[row.term] : '—'}</td>
-      <td className="cl-subject">{row.kind === 'email' ? row.subject_hidden ? <span className="ds-note">件名は担当と管理者だけに出します</span> : row.subject ?? <span className="ds-note">件名なし</span>
-        : row.kind === 'zoom_call' ? <span className="ds-note">Zoom の記録だけ（本文なし）</span>
-          : row.kind === 'mtg' && access === 'full' && !row.can_open ? <span className="ds-note">議事はありません</span> : null}</td>
+      <td className="cl-subject">{subject}</td>
       <td className="cl-nowrap">{(row.can_open || summary !== null) && <button type="button" className="jc-button" aria-expanded={open} aria-label={`${contactTime(row.at)}の${KIND_LABEL[row.kind]}の${label}を${open ? '閉じる' : '開く'}`} onClick={() => { setOpen(value => !value); }}>{open ? '閉じる' : `${label}を開く`}</button>}</td>
     </tr>
-    {open && <tr className="cl-open"><td colSpan={8}>
+    {open && <tr className="cl-open"><td colSpan={9}>
       {showSummary && <dl className="ds-contact-details">{summary.details.map(item => <div key={item.label}><dt>{item.label}</dt><dd>{item.text}</dd></div>)}<p className="ds-note">{row.kind === 'mtg' ? '録画から抜き出した項目です。' : 'AI の要約です。'}誤りを含むことがあります。</p></dl>}
       {row.can_open && <Body dealId={dealId} row={row} />}
     </td></tr>}
@@ -161,23 +168,23 @@ function Row({ dealId, row, access, details }: { dealId: string; row: ContactLin
 }
 
 /** `interactions` は、いまの画面が読んでいる電話・MTG の要約（同じ記録の行に添える）。 */
-export function ContactLinks({ dealId, state, interactions }: { dealId: string; state: ContactLinksState; interactions: readonly DealInteraction[] }) {
+export function ContactLinks({ dealId, state, interactions, fallback }: { dealId: string; state: ContactLinksState; interactions: readonly DealInteraction[]; /** 読めないときに添える、今までの記録のある場所。 */ fallback?: string }) {
   const { status, data, kind, setKind, reload, more, moreState } = state;
   const summaries = useMemo(() => new Map(interactions.flatMap(item => item.sourceId === null ? [] : [[item.sourceId, item] as const])), [interactions]);
   const filter = <div className="cl-kinds" role="group" aria-label="種類で絞る">{KINDS.map(item => <button key={item.key} type="button" className="jc-button" aria-pressed={kind === item.key} onClick={() => { setKind(item.key); }}>{item.label}</button>)}</div>;
   if (status === 'loading') return <>{filter}<p className="ds-note" role="status">過去の連絡を読み込んでいます…</p></>;
-  if (status === 'unavailable' || data === null) return <p className="ds-note" role="alert">過去の連絡は、いまは読めません。<button type="button" className="jc-button" onClick={reload}>もう一度読み込む</button></p>;
+  if (status === 'unavailable' || data === null) return <p className="ds-note" role="alert">過去の連絡は、いまは読めません。{fallback}<button type="button" className="jc-button" onClick={reload}>もう一度読み込む</button></p>;
   return <>
     <div className="cl-head">{filter}
       <p className="ds-note">{data.as_of ? `${data.as_of.slice(0, 16).replace('T', ' ').replaceAll('-', '/')} 時点` : ''}</p>
       <InfoTip className="jc-infotip-left" iconFirst label="見方"><p>この案件の電話・メール・MTGを新しい順に並べています。毎晩まとめて更新するので、今日の連絡はまだ出ません。</p>
         <p>「契約」は、その日がこの案件の契約期間の前・中・後のどれかです。Zoom の記録だけの電話は、HubSpot に記録が無いため本文がありません。</p>
-        <p>一覧は社内の全員が見られます。本文とメールの件名は、この案件の担当と管理者だけに出します。本文を開いたことは記録に残ります。</p></InfoTip></div>
-    {data.access === 'limited' && <p className="ds-note">本文とメールの件名を見られるのは、この案件の担当と管理者だけです。</p>}
-    {data.access === 'unknown' && <p className="ds-note" role="status">担当の情報を読み込んでいるところなので、本文とメールの件名はまだ出していません。<button type="button" className="jc-button" onClick={reload}>もう一度読み込む</button></p>}
-    {data.subjects_failed && <p className="ds-note" role="alert">メールの件名を HubSpot から読み込めませんでした。<button type="button" className="jc-button" onClick={reload}>もう一度読み込む</button></p>}
+        <p>一覧は社内の全員が見られます。本文・メールの件名・相手の名前は、この案件の担当と管理者だけに出します。本文を開くと、開いた人と日時を記録します（記録の保存先が使えない間は残りません）。</p></InfoTip></div>
+    {data.access === 'limited' && <p className="ds-note">本文・メールの件名・相手の名前を見られるのは、この案件の担当と管理者だけです。</p>}
+    {data.access === 'unknown' && <p className="ds-note" role="status">担当の情報を読み込んでいるところなので、本文・メールの件名・相手の名前はまだ出していません。<button type="button" className="jc-button" onClick={reload}>もう一度読み込む</button></p>}
+    {data.subjects_failed && <p className="ds-note" role="alert">メールの件名か相手の名前を HubSpot から読み込めませんでした。<button type="button" className="jc-button" onClick={reload}>もう一度読み込む</button></p>}
     {data.rows.length === 0 ? <p className="ds-note">{kind === 'all' ? '連絡の記録はありません。' : 'この種類の連絡の記録はありません。'}</p>
-      : <div className="cl-scroll"><table className="cl-table" aria-label="過去の連絡"><thead><tr><th>日時</th><th>種類</th><th>向き</th><th>社内の人</th><th>電話の長さ</th><th>契約</th><th>件名</th><th><span className="cl-sr">開く</span></th></tr></thead>
+      : <div className="cl-scroll"><table className="cl-table" aria-label="過去の連絡"><thead><tr><th>日時</th><th>種類</th><th>向き</th><th>相手</th><th>社内の人</th><th>電話の長さ</th><th>契約</th><th>件名・内容</th><th><span className="cl-sr">開く</span></th></tr></thead>
         <tbody>{data.rows.map(row => <Row key={row.key} dealId={dealId} row={row} access={data.access} details={summaries.get(`${row.kind === 'call' ? '1' : row.kind === 'email' ? '2' : '3'}.${row.item_id}`)} />)}</tbody></table></div>}
     {data.next !== null && <button type="button" className="jc-button" disabled={moreState === 'loading'} onClick={more}>{moreState === 'loading' ? '読み込んでいます…' : '続きを見る（次の50件）'}</button>}
     {moreState === 'failed' && <p className="ds-note" role="alert">続きを読み込めませんでした。もう一度押してください。</p>}

@@ -432,6 +432,8 @@ struct DealDetailQuery {
     q: Option<String>,
     /// `1` でキャッシュを捨てて読み直す。
     refresh: Option<String>,
+    /// `1` で、ほかの案件の記録として「過去の連絡」に入っている出来事に印を付ける（案件管理の案件のページ）。
+    contacts: Option<String>,
 }
 
 /// ①案件 →「案件の詳細」。作りは `simple_handler!` と同じ（認証の内側・`freshen` で母集団と鮮度）。
@@ -470,6 +472,9 @@ async fn deal_detail(
             json!(sales.is_first(&id))
         };
     }
+    if q.contacts.as_deref() == Some("1") {
+        crate::handlers::job_copy_live::contact_links::mark_elsewhere(&mut v).await;
+    }
     Ok(detail_reply(&app, &session, v, &sheets, today_jst()).await)
 }
 
@@ -485,6 +490,8 @@ pub(crate) async fn detail_reply(
     // 決められないとき（ログインが無い・担当の情報をまだ読めていない）も返さない。
     let access = transcript_access(app, session, v["deal"]["deal_id"].as_str()).await;
     super::deal_detail::gate_transcripts(&mut v, access);
+    // メールの件名も同じ相手だけに返す（応募者あてのメールの件名は担当と管理者だけ）。
+    super::deal_detail::gate_subjects(&mut v, access);
     // 顧客の話・名前を含むので、共用の端末で戻る操作をしても残さない。
     (
         [(axum::http::header::CACHE_CONTROL, "private, no-store")],

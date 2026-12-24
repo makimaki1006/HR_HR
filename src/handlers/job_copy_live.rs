@@ -38,7 +38,7 @@ mod consultant_flags;
 mod consultant_good;
 mod consultant_houjin;
 mod consultant_risk;
-mod contact_links;
+pub(crate) mod contact_links;
 mod deal_application_reasons;
 mod deal_board;
 mod deal_summary;

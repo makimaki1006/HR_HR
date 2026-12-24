@@ -775,3 +775,22 @@ pub(crate) fn gate_transcripts(
         }
     }
 }
+
+/// メールの件名を、その案件の担当と管理者のときだけ残す（応募者の名前が入ることがあるため）。
+/// 応募者あてのメールの印はシートに無く、件名だけでは見分けきれないので、メールは全部外す
+/// （案件管理の「過去の連絡」と同じ。`contact_links::SUBJECT_RULE`）。
+/// ほかの人には件名を null にし、外したことだけを `subject_hidden` で返す（件名があったかは伝えない）。
+pub(crate) fn gate_subjects(
+    v: &mut Value,
+    access: crate::handlers::job_copy_live::deal_access::DealAccess,
+) {
+    if access.is_full() {
+        return;
+    }
+    for event in v["events"].as_array_mut().into_iter().flatten() {
+        if event["kind"] == "email" {
+            event["subject"] = Value::Null;
+            event["subject_hidden"] = json!(true);
+        }
+    }
+}

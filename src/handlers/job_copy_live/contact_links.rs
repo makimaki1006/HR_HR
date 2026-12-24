@@ -22,8 +22,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 use tower_sessions::Session;
@@ -35,6 +35,10 @@ const ENV_TOKEN: &str = "CONTACT_LINKS_TURSO_TOKEN";
 const PAGE: usize = 50;
 /// Turso を待つ上限。超えたら「いまは読めません」。
 const DB_WAIT: Duration = Duration::from_secs(8);
+/// つながらなかったあと、次に試すまでの時間（応答しない間、開いた人が 1 人ずつ待たないように）。
+const RETRY_AFTER: Duration = Duration::from_secs(30);
+/// 「出来事」の記録がほかの案件のものかを確かめるのに待つ上限。超えたら分からないまま返す。
+const ELSEWHERE_WAIT: Duration = Duration::from_secs(5);
 /// 「○時点」（最後の更新）を覚えておく時間。
 const RUN_TTL: Duration = Duration::from_secs(60);
 
@@ -76,7 +80,14 @@ fn no_store(value: impl Serialize) -> Response {
 pub(super) struct Source {
     config: Option<(String, String)>,
     db: tokio::sync::Mutex<Option<TursoDb>>,
+    /// 最後につながらなかった時刻。
+    failed_at: std::sync::Mutex<Option<Instant>>,
     run: std::sync::Mutex<Option<(Instant, String)>>,
+}
+/// 本番で使う 1 つ（接続と失敗の覚えを、一覧とコンサルKPI の案件の詳細で共有する）。
+fn shared() -> Arc<Source> {
+    static SOURCE: OnceLock<Arc<Source>> = OnceLock::new();
+    SOURCE.get_or_init(|| Arc::new(Source::from_env())).clone()
 }
 impl Source {
     fn from_env() -> Self {
@@ -96,6 +107,11 @@ impl Source {
         if let Some(db) = slot.as_ref() {
             return Ok(db.clone());
         }
+        // 順番を待っていた人は、先に試した人の失敗をここで見て、すぐ返る。
+        let failed = self.failed_at.lock().ok().and_then(|at| *at);
+        if failed.is_some_and(|at| at.elapsed() < RETRY_AFTER) {
+            return Err(unavailable());
+        }
         let (url, token) = self.config.clone().ok_or_else(unavailable)?;
         // reqwest::blocking は async の中で作れない。
         let task = tokio::task::spawn_blocking(move || TursoDb::new(&url, &token).ok());
@@ -107,6 +123,9 @@ impl Source {
         if db.is_none() {
             // 失敗の文には接続先が入るので出さない。
             tracing::warn!("contact links: could not connect");
+            if let Ok(mut at) = self.failed_at.lock() {
+                *at = Some(Instant::now());
+            }
         }
         slot.clone_from(&db);
         db.ok_or_else(unavailable)
@@ -206,6 +225,32 @@ impl Source {
             })
             .collect())
     }
+    /// `keys`（種類と番号）のうち、この案件の行には無く、ほかの案件の行としてあるもの。
+    ///
+    /// 表の主キーは案件の番号から始まるので、番号だけで引くには索引 `cs_contact_links_item (src,item_id)` が要る。
+    /// `INDEXED BY` を付け、索引が無いときは表の全部を読まずに失敗させる（分からない扱い）。
+    async fn elsewhere(
+        &self,
+        deal: i64,
+        keys: &[(i64, String)],
+    ) -> Result<HashSet<(i64, String)>, ReadError> {
+        self.as_of().await?;
+        let rows = self
+            .query(
+                ELSEWHERE_SQL,
+                vec![Box::new(deal), Box::new(json!(keys).to_string())],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row.get("src")?.as_i64()?,
+                    row.get("item_id")?.as_str()?.to_owned(),
+                ))
+            })
+            .collect())
+    }
     /// この記録が、この案件の行として表にあるか。
     async fn has(&self, deal: i64, key: &Key) -> Result<bool, ReadError> {
         let rows = self
@@ -221,6 +266,54 @@ impl Source {
             )
             .await?;
         Ok(!rows.is_empty())
+    }
+}
+
+const ELSEWHERE_SQL: &str = "SELECT l.src AS src,l.item_id AS item_id \
+     FROM json_each(?2) AS k CROSS JOIN cs_contact_links AS l INDEXED BY cs_contact_links_item \
+     ON l.src=json_extract(k.value,'$[0]') AND l.item_id=json_extract(k.value,'$[1]') \
+     GROUP BY l.src,l.item_id HAVING MAX(l.deal_id=?1)=0";
+
+/// コンサルKPI の案件の詳細の出来事に、ほかの案件の記録として一覧に入っているものの印（`elsewhere: true`）を付ける。
+/// シートの記録は付け直す前の案件に付いたままのことがあり、そのまま出すと同じ連絡が 2 つの案件に出る。
+/// 確かめられたかを `meta.elsewhere` に入れる（`ok` / `unknown`。`unknown` のときは印を付けない）。
+pub(crate) async fn mark_elsewhere(v: &mut Value) {
+    mark_elsewhere_with(shared(), v).await;
+}
+async fn mark_elsewhere_with(source: Arc<Source>, v: &mut Value) {
+    let key_of = |event: &Value| {
+        let (src, id) = match event["kind"].as_str()? {
+            "call" => (SRC_CALL, &event["call_id"]),
+            "email" => (SRC_EMAIL, &event["mail_id"]),
+            "mtg" => (SRC_MTG, &event["recording_id"]),
+            _ => return None,
+        };
+        let id = id.as_str().filter(|id| !id.is_empty())?;
+        Some((src, id.to_owned()))
+    };
+    let deal = v["deal"]["deal_id"].as_str().and_then(|d| d.parse().ok());
+    let keys: Vec<_> = v["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(key_of)
+        .collect();
+    let (Some(deal), false) = (deal, keys.is_empty()) else {
+        return;
+    };
+    // 別のタスクで待つ。先に返すときも、接続の失敗は最後まで見て覚える。
+    let task = tokio::spawn(async move { source.elsewhere(deal, &keys).await });
+    let found = tokio::time::timeout(ELSEWHERE_WAIT, task)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(Result::ok);
+    v["meta"]["elsewhere"] = json!(if found.is_some() { "ok" } else { "unknown" });
+    let Some(found) = found else { return };
+    for event in v["events"].as_array_mut().into_iter().flatten() {
+        if key_of(event).is_some_and(|key| found.contains(&key)) {
+            event["elsewhere"] = json!(true);
+        }
     }
 }
 
@@ -308,7 +401,7 @@ struct ContactLinks {
     /// full = 担当か管理者 / limited = それ以外 / unknown = 担当の情報をまだ読めていない。
     #[ts(type = "'full' | 'limited' | 'unknown'")]
     access: &'static str,
-    /// 件名を HubSpot から読めなかった。
+    /// 件名か相手の名前を HubSpot から読めなかった。
     subjects_failed: bool,
     rows: Vec<ContactLinkRow>,
     /// 最初のページだけ: この一覧に入っている記録の全部（「種類.番号」。種類は 1 電話・2 メール・3 MTG・4 Zoom だけの電話）。
@@ -329,6 +422,8 @@ struct ContactLinkRow {
     at: i64,
     /// 社内のだれが。担当者の一覧に無ければ null。
     person: Option<String>,
+    /// 相手の名前（HubSpot でその記録に付いている担当者）。担当と管理者だけに返す。
+    counterpart: Option<String>,
     #[ts(type = "'out' | 'in' | null")]
     direction: Option<&'static str>,
     /// 電話の長さ（秒）。
@@ -362,6 +457,7 @@ fn to_row(
     rule: SubjectRule,
     names: &HashMap<&str, &str>,
     subjects: &BTreeMap<String, String>,
+    counterparts: &BTreeMap<String, String>,
     mtg: Option<&SheetData>,
 ) -> ContactLinkRow {
     let email = link.key.src == SRC_EMAIL;
@@ -381,6 +477,9 @@ fn to_row(
             .as_deref()
             .and_then(|id| names.get(id))
             .map(|name| (*name).to_owned()),
+        counterpart: (level == DealAccess::Full)
+            .then(|| counterparts.get(&link.key.item_id).cloned())
+            .flatten(),
         direction: match link.dir {
             Some(0) => Some("out"),
             Some(1) => Some("in"),
@@ -441,6 +540,100 @@ async fn read_subjects(
     Ok(found)
 }
 
+/// 電話・メールに付いている担当者の名前（記録の番号 → 名前）。1 画面で HubSpot は最大 3 回、同じ組は 5 分覚える。
+async fn read_counterparts(
+    service: &JobReadService,
+    links: &[Link],
+) -> Result<BTreeMap<String, String>, ReadError> {
+    let ids = |src: i64| -> Vec<String> {
+        links
+            .iter()
+            .filter(|l| l.key.src == src)
+            .map(|l| l.key.item_id.clone())
+            .collect()
+    };
+    let (calls, emails) = (ids(SRC_CALL), ids(SRC_EMAIL));
+    if calls.is_empty() && emails.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let cache_key = format!(
+        "contact_counterparts:{}:{}",
+        calls.join(","),
+        emails.join(",")
+    );
+    if let Some(found) = service
+        .page_cache
+        .get(&cache_key)
+        .and_then(|v| serde_json::from_value(v).ok())
+    {
+        return Ok(found);
+    }
+    let contacts_of = |object: &'static str, ids: Vec<String>| async move {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        service
+            .hs
+            .batch_association_ids(object, "contacts", &ids)
+            .await
+            .map_err(super::client_error)
+    };
+    let (mut linked, more) =
+        tokio::try_join!(contacts_of("calls", calls), contacts_of("emails", emails))?;
+    linked.extend(more);
+    let contacts: Vec<String> = linked
+        .values()
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut names: HashMap<String, String> = HashMap::new();
+    if !contacts.is_empty() {
+        let records = service
+            .hs
+            .batch_read("contacts", &contacts, &["lastname", "firstname"])
+            .await
+            .map_err(super::client_error)?;
+        for record in records {
+            let name = ["lastname", "firstname"]
+                .iter()
+                .filter_map(|key| record.properties.get(*key)?.as_deref())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !name.is_empty() {
+                names.insert(record.id, name);
+            }
+        }
+    }
+    let found: BTreeMap<String, String> = linked
+        .into_iter()
+        .filter_map(|(item, contacts)| {
+            let mut all: Vec<&str> = contacts
+                .iter()
+                .filter_map(|id| names.get(id).map(String::as_str))
+                .collect();
+            all.sort_unstable();
+            all.dedup();
+            let more = all.len().saturating_sub(2);
+            all.truncate(2);
+            let text = all.join("、");
+            (!text.is_empty()).then(|| {
+                let text = if more > 0 {
+                    format!("{text} ほか{more}人")
+                } else {
+                    text
+                };
+                (item, text)
+            })
+        })
+        .collect();
+    service.page_cache.put(cache_key, json!(found));
+    Ok(found)
+}
+
 #[derive(Deserialize)]
 struct ListQuery {
     #[serde(default)]
@@ -495,10 +688,15 @@ async fn list(
         .filter(|l| l.key.src == SRC_EMAIL && subject_visible(SUBJECT_RULE, level, l.flags))
         .map(|l| l.key.item_id.clone())
         .collect();
-    let subjects = match service {
-        Some(service) => read_subjects(service, &wanted).await,
-        None if wanted.is_empty() => Ok(BTreeMap::new()),
-        None => Err(unavailable()),
+    // 相手の名前は、担当と管理者のときだけ読む。
+    let shown: &[Link] = if level.is_full() { &links } else { &[] };
+    let (subjects, counterparts) = match service {
+        Some(service) => tokio::join!(
+            read_subjects(service, &wanted),
+            read_counterparts(service, shown)
+        ),
+        None if wanted.is_empty() => (Ok(BTreeMap::new()), Ok(BTreeMap::new())),
+        None => (Err(unavailable()), Err(unavailable())),
     };
     let names: HashMap<&str, &str> = snapshot
         .iter()
@@ -514,8 +712,9 @@ async fn list(
         }
         Err(_) => None,
     };
-    let subjects_failed = subjects.is_err();
+    let subjects_failed = subjects.is_err() || counterparts.is_err();
     let subjects = subjects.unwrap_or_default();
+    let counterparts = counterparts.unwrap_or_default();
     Ok(no_store(ContactLinks {
         status: "ready",
         as_of: Some(as_of),
@@ -527,7 +726,17 @@ async fn list(
         subjects_failed,
         rows: links
             .iter()
-            .map(|l| to_row(l, level, SUBJECT_RULE, &names, &subjects, mtg.as_deref()))
+            .map(|l| {
+                to_row(
+                    l,
+                    level,
+                    SUBJECT_RULE,
+                    &names,
+                    &subjects,
+                    &counterparts,
+                    mtg.as_deref(),
+                )
+            })
             .collect(),
         listed_ids,
         next,
@@ -716,7 +925,7 @@ pub(super) fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/job-copy/deals/{id}/contacts", get(list))
         .route("/api/job-copy/deals/{id}/contacts/body", get(body))
-        .layer(Extension(Arc::new(Source::from_env())))
+        .layer(Extension(shared()))
 }
 
 #[cfg(test)]

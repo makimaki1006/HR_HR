@@ -8,18 +8,20 @@ const api = vi.hoisted(() => vi.fn<(path: string) => Promise<unknown>>());
 vi.mock('../../api/client', async original => ({ ...await original<typeof import('../../api/client')>(), apiGet: api }));
 vi.mock('../../components/EChart', () => ({ EChart: () => <div /> }));
 
-const row = (over: Partial<ContactLinkRow>): ContactLinkRow => ({ key: '1.1.601', item_id: '601', kind: 'call', at: 1_700_000_100, person: '見本 花子', direction: 'out', seconds: 75, term: 'in', subject: null, subject_hidden: false, can_open: false, ...over });
+const row = (over: Partial<ContactLinkRow>): ContactLinkRow => ({ key: '1.1.601', item_id: '601', kind: 'call', at: 1_700_000_100, person: '見本 花子', counterpart: null, direction: 'out', seconds: 75, term: 'in', subject: null, subject_hidden: false, can_open: false, ...over });
 const page = (over: Partial<ContactLinks>): ContactLinks => ({ status: 'ready', as_of: '2026-12-24T01:00:00+09:00', access: 'limited', subjects_failed: false, rows: [], listed_ids: [], next: null, ...over });
-const DETAIL = { meta: { found: true }, deal: {}, events: [
+const DETAIL = { meta: { found: true, elsewhere: 'ok' }, deal: {}, events: [
   { kind: 'call', call_id: '601', date: '2023-11-15', time: '07:15', duration_sec: 75, summary: { summary: '見本の要約' } },
   { kind: 'zoom_mtg', date: '2023-11-16', time: '10:00' },
 ] };
+let detail: unknown = DETAIL;
 let list: (path: string) => unknown = () => ({ ok: true, data: page({}) });
 const ok = (data: unknown) => ({ ok: true, data });
 beforeEach(() => {
+  detail = DETAIL;
   api.mockImplementation(path => Promise.resolve(
     path.includes('/contacts') ? list(path)
-      : path.includes('deal-detail') ? ok(DETAIL)
+      : path.includes('deal-detail') ? ok(detail)
         : path.includes('deal-applications') ? ok({ shared_applications: 0, listings: [] })
           : path.includes('listing-body-dates') ? ok({ dates: {} })
             : path.includes('/api/job-copy/listings') ? ok({ status: 'ready', total: 0, listings: [], titles: [], offset: 0, next_offset: null, refreshing: false, refresh_failed: false, index_built_at: '2026-10-12T00:00:00Z' })
@@ -32,11 +34,11 @@ it('担当でない人: 種類・日時・人は出し、件名と本文のボ�
   list = () => ok(page({ listed_ids: ['1.601', '2.501'], rows: [row({}), row({ key: '1.2.501', item_id: '501', kind: 'email', seconds: null, subject_hidden: true, direction: 'in', term: 'before' })] }));
   open();
   const table = await screen.findByRole('table', { name: '過去の連絡' });
-  const cells = within(table).getAllByRole('row').slice(1).map(tr => [...tr.querySelectorAll('td')].map(td => td.textContent));
-  expect(cells[0]?.slice(0, 6)).toEqual(['2023/11/15 07:15', '電話', 'こちらから', '見本 花子', '1分15秒', '契約中']);
-  expect(cells[1]?.slice(1, 7)).toEqual(['メール', '相手から', '見本 花子', '—', '契約の前', '件名は担当と管理者だけに出します']);
-  expect(screen.queryByRole('button', { name: /本文を開く/ })).toBeNull();
   await waitFor(() => { expect(within(table).getAllByRole('button')).toHaveLength(1); });
+  const cells = within(table).getAllByRole('row').slice(1).map(tr => [...tr.querySelectorAll('td')].map(td => td.textContent));
+  expect(cells[0]?.slice(0, 8)).toEqual(['2023/11/15 07:15', '電話', 'こちらから', '非表示', '見本 花子', '1分15秒', '契約中', '要約あり']);
+  expect(cells[1]?.slice(1, 8)).toEqual(['メール', '相手から', '非表示', '見本 花子', '—', '契約の前', '非表示']);
+  expect(screen.queryByRole('button', { name: /本文を開く/ })).toBeNull();
   fireEvent.click(within(table).getByRole('button', { name: /要約を開く/ }));
   expect(within(table).getByText('見本の要約')).toBeTruthy();
   // 同じ電話は 1 回だけ。一覧に入っていない記録（録画の無い MTG）は消さずに下に出す。
@@ -50,10 +52,12 @@ it('担当: 本文は押したときだけ読み、危ない HTML は落とす�
   list = path => path.includes('/contacts/body')
     ? path.includes('501') ? ok({ title: '見本の件名', from: 'a@example.test', to: 'b@example.test', text: null, html: '<p>見本の本文<img src=x onerror="window.bad=1"></p><script>window.bad=1</script>', items: [] })
       : { ok: false, error: Object.assign(new Error('x'), { body: { code: 'contact_body_denied' } }) }
-    : ok(page({ access: 'full', rows: [row({ key: '1.2.501', item_id: '501', kind: 'email', subject: '見本の件名', can_open: true }), row({ can_open: true })] }));
+    : ok(page({ access: 'full', rows: [row({ key: '1.2.501', item_id: '501', kind: 'email', subject: '見本の件名', counterpart: '見本 次郎', can_open: true }), row({ can_open: true })] }));
   open();
   const table = await screen.findByRole('table', { name: '過去の連絡' });
   expect(within(table).getByText('見本の件名')).toBeTruthy();
+  expect(within(table).getByText('見本 次郎')).toBeTruthy();
+  expect(await within(table).findByText('見本の要約')).toBeTruthy();
   expect(api.mock.calls.some(([path]) => path.includes('/contacts/body'))).toBe(false);
   fireEvent.click(within(table).getByRole('button', { name: /のメールの本文を開く/ }));
   expect((await within(table).findByText('見本の本文')).closest('.cl-html')?.innerHTML).toBe('<p>見本の本文</p>');
@@ -92,4 +96,19 @@ it('議事の無い MTG には、担当にもボタンを出さない', async ()
   open();
   expect(await screen.findByText('議事はありません')).toBeTruthy();
   expect(screen.queryByRole('button', { name: /本文を開く/ })).toBeNull();
+});
+
+it('別の案件の記録は出さず、件数だけを伝える。確かめられないときは、そう書いて残す', async () => {
+  const events = [{ kind: 'email', mail_id: '801', date: '2023-11-15', direction: '送った', subject: null, subject_hidden: true, elsewhere: true }, { kind: 'zoom_mtg', date: '2023-11-16' }];
+  detail = { ...DETAIL, events };
+  list = () => ok(page({}));
+  open();
+  expect(await screen.findByText('Zoom の開催記録')).toBeTruthy();
+  expect(screen.getByText(/別の案件の記録になっているものが 1件あります/)).toBeTruthy();
+  expect(screen.queryByText(/件名は非表示/)).toBeNull();
+  cleanup();
+  detail = { ...DETAIL, meta: { found: true, elsewhere: 'unknown' }, events: events.map(event => ({ ...event, elsewhere: undefined })) };
+  open();
+  expect(await screen.findByText(/別の案件の記録も混ざっていることがあります/)).toBeTruthy();
+  expect(screen.getByText(/件名は非表示/)).toBeTruthy();
 });

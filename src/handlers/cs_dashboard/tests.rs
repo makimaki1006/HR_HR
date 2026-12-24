@@ -5706,6 +5706,42 @@ async fn 案件の詳細の応答は担当でない人に全文を返さずno_st
     );
 }
 
+/// メールの件名は、担当でない人の応答に 1 つも入らない。管理者には今までどおり届く。
+#[tokio::test]
+async fn 案件の詳細の応答は担当でない人にメールの件名を返さない() {
+    let reply = |email: &'static str| async move {
+        let mut state = crate::handlers::admin::contract_tests::test_state(None);
+        Arc::get_mut(&mut state).unwrap().config.admin_emails = vec!["admin@example.test".into()];
+        let session = tower_sessions::Session::new(
+            None,
+            Arc::new(tower_sessions::MemoryStore::default()),
+            None,
+        );
+        session
+            .insert(crate::SESSION_USER_KEY, email)
+            .await
+            .unwrap();
+        let v = serde_json::json!({"meta": {}, "deal": {"deal_id": "1"}, "events": [
+            {"kind": "email", "subject": "見本の件名", "mail_type": "応募の報告"},
+            {"kind": "mtg", "subject": "見本の会議"},
+        ]});
+        let resp = super::routes::detail_reply(&state, &session, v, &sheets(), fixture_day()).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    let v = reply("member@example.test").await;
+    assert_eq!(
+        v["events"][0],
+        serde_json::json!({"kind": "email", "subject": null, "mail_type": "応募の報告", "summary": null, "subject_hidden": true})
+    );
+    assert_eq!(v["events"][1]["subject"], "見本の会議");
+    let v = reply("admin@example.test").await;
+    assert_eq!(v["events"][0]["subject"], "見本の件名");
+    assert!(v["events"][0].get("subject_hidden").is_none());
+}
+
 /// 求人チェックの直し方が使う出来事（`deal_events` の中身）には、全文を入れない。
 #[test]
 fn 求人チェックが読む出来事には文字起こしの全文を入れない() {

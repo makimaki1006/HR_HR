@@ -111,6 +111,10 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
     void loadDealInteractions(dealId, controller.signal).then(data => { if (!controller.signal.aborted) setLoaded({ dealId, data }); });
     return () => { controller.abort(); };
   }, [scope, dealId]);
+  // 別の案件の記録として一覧に入っているものは、この案件には出さない（同じ連絡を 2 つの案件に出さない）。
+  const ownContacts = useMemo(() => (interactions?.items ?? []).filter(item => !item.elsewhere), [interactions]);
+  const elsewhereCount = (interactions?.items.length ?? 0) - ownContacts.length;
+  const elsewhereNote = elsewhereCount > 0 && <p className="ds-note">ほかに、別の案件の記録になっているものが {String(elsewhereCount)}件あります。その案件の「過去の連絡」に出ます。</p>;
   // 過去の連絡の一覧は、それを使うタブ（求人の無い案件ではその欄）を開いたときだけ読む。
   const contactsOn = scope === 'deal' && !!dealId;
   const noListings = source.status === 'ready' && source.datas.every(data => data.rows.length === 0);
@@ -152,7 +156,7 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
   if (!model?.inputs.length) {
     // 求人が無い案件でも、電話・メール・MTG の出来事は案件に付くので出す。
     const items = scope === 'deal' && dealId ? interactions?.items ?? [] : [];
-    const rest = items.filter(contactLinks.outside);
+    const rest = ownContacts.filter(contactLinks.outside);
     const waiting = scope === 'deal' && !!dealId && loaded?.dealId !== dealId;
     return <section className="ds-root" aria-label={aria}><p>この{noun}の求人はありません。応募・閲覧・課金の数字は、求人が結び付くと出ます。</p>
       {scope === 'deal' && !!dealId && <section className="ds-card" aria-label="電話・メール・MTG">
@@ -161,8 +165,8 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
         <ContactLinks key={dealId} dealId={dealId} state={contactLinks} interactions={items} />
         {contactLinks.status === 'loading' ? null : waiting ? <p className="ds-note" role="status">電話・メール・MTGの記録を読み込んでいます…</p>
           : interactions === null ? <p className="ds-note" role="alert">電話・メール・MTGの記録を読み込めませんでした。</p>
-            : rest.length === 0 ? contactLinks.status === 'ready' ? null : <p className="ds-note">記録はありません。</p>
-              : <>{contactLinks.status === 'ready' && <p className="ds-note">上の一覧にまだ入っていない記録です。</p>}<ol className="ds-events">{[...rest].sort((a, b) => b.date.localeCompare(a.date)).map((contact, index) => <li key={`${contact.date}-${contact.kind}-${String(index)}`}><time>{formatDay(contact.date)}{contact.time ? ` ${contact.time}` : ''}</time><ContactBody contact={contact} />{contact.outside && <small>契約期間の外の日です。</small>}</li>)}</ol></>}
+            : rest.length === 0 ? contactLinks.status === 'ready' ? elsewhereNote : <p className="ds-note">記録はありません。</p>
+              : <>{contactLinks.status === 'ready' && <p className="ds-note">{interactions.elsewhereKnown ? '上の一覧にまだ入っていない記録です。' : '上の一覧に無い記録です。別の案件の記録も混ざっていることがあります。'}</p>}{elsewhereNote}<ol className="ds-events">{[...rest].sort((a, b) => b.date.localeCompare(a.date)).map((contact, index) => <li key={`${contact.date}-${contact.kind}-${String(index)}`}><time>{formatDay(contact.date)}{contact.time ? ` ${contact.time}` : ''}</time><ContactBody contact={contact} />{contact.outside && <small>契約期間の外の日です。</small>}</li>)}</ol></>}
       </section>}
     </section>;
   }
@@ -223,7 +227,7 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
   // 電話・メール・MTG は「過去の連絡」に全部ある。一覧が読めるときは、出来事の並びには一覧に無いものだけを足す。
   const allMerged: { date: string; event?: DealEvent; contact?: DealInteraction }[] = [
     ...events.map(event => ({ date: event.date, event })),
-    ...(interactions?.items ?? []).map(contact => ({ date: contact.date, contact })),
+    ...ownContacts.map(contact => ({ date: contact.date, contact })),
   ].sort((a, b) => b.date.localeCompare(a.date));
   const merged = allMerged.filter(item => !item.contact || contactLinks.outside(item.contact));
   const eventLines = allMerged.map(item => ({ date: item.date, text: item.event ? item.event.text : item.contact ? `${INTERACTION_LABEL[item.contact.kind]}${item.contact.line ? ` ${item.contact.line}` : ''}` : '' })).reverse();
@@ -288,11 +292,12 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
         </section>}
 
       {part === 'contacts' && dealId && <section className="ds-card" role="tabpanel" id="ds-panel-contacts" aria-labelledby="ds-tab-contacts">
-        <ContactLinks key={dealId} dealId={dealId} state={contactLinks} interactions={interactions?.items ?? []} />
+        <ContactLinks key={dealId} dealId={dealId} state={contactLinks} interactions={interactions?.items ?? []} fallback="今までの電話・メール・MTGの記録は「出来事」に出しています。" />
       </section>}
 
       {part === 'events' && <section className="ds-card" role="tabpanel" id="ds-panel-events" aria-labelledby="ds-tab-events">
-        {contactLinks.status === 'ready' && <p className="ds-note">電話・メール・MTGは<button type="button" className="jc-button" onClick={() => { setPart('contacts'); }}>過去の連絡</button>にまとめています。そこにまだ入っていない記録だけを、ここに出します。</p>}
+        {contactLinks.status === 'ready' && <p className="ds-note">電話・メール・MTGは「過去の連絡」にまとめています。ここには{interactions?.elsewhereKnown === false ? '、この案件の一覧に無い記録だけを出します（別の案件の記録も混ざっていることがあります）。' : 'まだ一覧に入っていない記録だけを出します。'}<button type="button" className="jc-button" onClick={() => { setPart('contacts'); }}>過去の連絡を見る</button></p>}
+        {elsewhereNote}
         {contactsOn && contactLinks.status === 'loading' && !interactionsLoading && <p className="ds-note" role="status">電話・メール・MTGの記録を確かめています…</p>}
         {merged.length ? <ol className="ds-events">{merged.slice(0, showAllEvents ? merged.length : EVENT_LIMIT).map((item, index) => item.event
           ? <li key={`${item.date}-${item.event.kind}-${item.event.listingId}-${String(index)}`}>

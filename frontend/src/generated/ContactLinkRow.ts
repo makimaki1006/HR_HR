@@ -12,7 +12,11 @@ at: number,
 /**
  * 社内のだれが。担当者の一覧に無ければ null。
  */
-person: string | null, direction: 'out' | 'in' | null, 
+person: string | null, 
+/**
+ * 相手の名前（HubSpot でその記録に付いている担当者）。担当と管理者だけに返す。
+ */
+counterpart: string | null, direction: 'out' | 'in' | null, 
 /**
  * 電話の長さ（秒）。
  */

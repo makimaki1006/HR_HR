@@ -203,6 +203,23 @@ fn check_sheet_allowed(sheet: &str) -> Result<()> {
     Ok(())
 }
 
+/// メールの件名は案件の担当と管理者だけに見せる（応募者の名前が入ることがある）。この画面は案件ごとに
+/// 担当を確かめないので、管理者でない人には件名を空にする。検索・絞り込みの前に外し、件名の中身を当てられないようにする。
+fn hide_mail_subjects(sheet: &str, data: Arc<SheetData>, admin: bool) -> Arc<SheetData> {
+    if admin || sheet != crate::handlers::cs_dashboard::SHEET_MAIL_HISTORY {
+        return data;
+    }
+    let Some(column) = data.col("件名") else {
+        return data;
+    };
+    let mut hidden = (*data).clone();
+    let empty: Arc<str> = "".into();
+    for cell in hidden.rows.iter_mut().filter_map(|r| r.get_mut(column)) {
+        *cell = empty.clone();
+    }
+    Arc::new(hidden)
+}
+
 /// フロントが起動時に呼ぶ、シート選択肢の一覧(GAS版 `getRawSheetList`相当)。
 pub fn list_sheets() -> Vec<&'static str> {
     ALLOWED_SHEETS.to_vec()
@@ -441,10 +458,12 @@ pub async fn handle_browse(
     store: &SheetStore,
     client: &SheetsClient,
     q: BrowseQuery,
+    admin: bool,
 ) -> Result<TabPayload<BrowseData>> {
     let started = Instant::now();
     check_sheet_allowed(&q.sheet)?;
     let (data, from_cache) = store.get(client, &q.sheet).await?;
+    let data = hide_mail_subjects(&q.sheet, data, admin);
     let mut audit = ValueAudit::new();
     let out = browse(&data, &q, &mut audit);
     let sources = vec![SourceInfo {
@@ -548,9 +567,11 @@ pub async fn handle_export(
     store: &SheetStore,
     client: &SheetsClient,
     q: ExportQuery,
+    admin: bool,
 ) -> Result<CsvExport> {
     check_sheet_allowed(&q.sheet)?;
     let (data, _from_cache) = store.get(client, &q.sheet).await?;
+    let data = hide_mail_subjects(&q.sheet, data, admin);
     Ok(build_csv(&data, &q.filter, ValueAudit::new()))
 }
 
@@ -700,10 +721,12 @@ pub async fn handle_chart(
     store: &SheetStore,
     client: &SheetsClient,
     q: ChartQuery,
+    admin: bool,
 ) -> Result<TabPayload<ChartData>> {
     let started = Instant::now();
     check_sheet_allowed(&q.sheet)?;
     let (data, from_cache) = store.get(client, &q.sheet).await?;
+    let data = hide_mail_subjects(&q.sheet, data, admin);
     let mut audit = ValueAudit::new();
     let out = aggregate_chart(&data, &q, &mut audit)?;
     let sources = vec![SourceInfo {
@@ -737,6 +760,32 @@ mod tests {
                 .collect(),
             fetched_at: Instant::now(),
         }
+    }
+
+    /// 管理者でない人には、メールの件名を出さず、件名での検索にも掛からない。
+    #[test]
+    fn mail_subjects_are_only_for_admins() {
+        let mail = Arc::new(sheet(
+            &["deal_id", "件名"],
+            vec![vec!["1", "見本の件名"], vec!["2", "別の件名"]],
+        ));
+        let name = crate::handlers::cs_dashboard::SHEET_MAIL_HISTORY;
+        let hits = |admin| {
+            let data = hide_mail_subjects(name, mail.clone(), admin);
+            let filter = RowFilter {
+                search: Some("見本".into()),
+                ..RowFilter::default()
+            };
+            filter_rows(&data, &filter, &mut ValueAudit::new()).len()
+        };
+        assert_eq!((hits(true), hits(false)), (1, 0));
+        let shown = hide_mail_subjects(name, mail.clone(), false);
+        assert_eq!(shown.rows[0][0].as_ref(), "1");
+        assert!(shown.rows.iter().all(|r| r[1].is_empty()));
+        assert_eq!(
+            hide_mail_subjects("CS_MTG", mail.clone(), false).rows[0][1].as_ref(),
+            "見本の件名"
+        );
     }
 
     fn sample() -> SheetData {

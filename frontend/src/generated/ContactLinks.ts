@@ -11,7 +11,7 @@ as_of: string | null,
  */
 access: 'full' | 'limited' | 'unknown', 
 /**
- * 件名を HubSpot から読めなかった。
+ * 件名か相手の名前を HubSpot から読めなかった。
  */
 subjects_failed: boolean, rows: Array<ContactLinkRow>, 
 /**

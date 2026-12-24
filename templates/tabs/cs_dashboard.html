@@ -7897,7 +7897,7 @@ function detailItem(e) {
   } else if (e.kind === "email") {
     head = '<span class="mark">メール</span>' + meta(esc(e.direction || "")) +
       (e.mail_type ? '<span class="tag">' + esc(e.mail_type) + "</span>" : "");
-    body += '<div class="subj">' + esc(e.subject || "件名なし") + "</div>" +
+    body += '<div class="subj">' + esc(e.subject_hidden ? "件名は非表示（担当と管理者だけ）" : e.subject || "件名なし") + "</div>" +
       (e.zoom_held_time ? '<span class="via">Zoom で開催 ' + esc(e.zoom_held_time) + "</span>" : "");
   } else if (e.kind === "mail_mtg") {
     cls += " est";
