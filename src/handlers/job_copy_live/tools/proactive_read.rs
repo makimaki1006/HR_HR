@@ -1,4 +1,4 @@
-//! 先回りの提案（`proactive`）が使う、求人ごとの週の数字と本文の変更を HubSpot から読む。読むだけ。
+//! 急に減った案件の知らせ（`proactive`）が使う、求人ごとの週の数字と本文・状態の変更、案件の最後の連絡を HubSpot から読む。読むだけ。
 //!
 //! - 週の数字: 求人票の `indeed_weekly_perf`（HRハッカー → Indeed）と `airwork_weekly_perf`。表示の数が入っていない週
 //!   （AirWork の有料広告が無い週など）は「数字の無い週」で、0 件とはみなさない。
@@ -34,14 +34,6 @@ pub(crate) enum ChangeKind {
     Qualification,
 }
 impl ChangeKind {
-    pub(crate) const ALL: [ChangeKind; 6] = [
-        ChangeKind::PayUp,
-        ChangeKind::Title,
-        ChangeKind::Catch,
-        ChangeKind::Work,
-        ChangeKind::HolidaysUp,
-        ChangeKind::Qualification,
-    ];
     /// 「〜した」の形。
     pub(crate) fn did(self) -> &'static str {
         match self {
@@ -51,17 +43,6 @@ impl ChangeKind {
             Self::Work => "仕事内容を書き直した",
             Self::HolidaysUp => "年間休日を増やした",
             Self::Qualification => "応募資格を変えた",
-        }
-    }
-    /// 「〜する」の形（提案の文）。
-    pub(crate) fn todo(self) -> &'static str {
-        match self {
-            Self::PayUp => "給与の下限を上げる",
-            Self::Title => "職種名（Indeed に出す名前）を変える",
-            Self::Catch => "キャッチコピーを変える",
-            Self::Work => "仕事内容を書き直す",
-            Self::HolidaysUp => "年間休日を増やす",
-            Self::Qualification => "応募資格を見直す",
         }
     }
 }
@@ -427,11 +408,12 @@ async fn batch(
         .collect())
 }
 
-/// 案件ごとの直近の接触（HubSpot の MTG と、こちらから送ったメール）の最後の日。中身は読まない。
+/// 案件ごとの最後の連絡（HubSpot の MTG・こちらから送ったメール・電話）の日。中身は読まない。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Touch {
     pub(crate) meeting: Option<NaiveDate>,
     pub(crate) email: Option<NaiveDate>,
+    pub(crate) call: Option<NaiveDate>,
 }
 /// 1 案件あたり読むメール・MTG の数の上限（新しい順に並ぶとは限らないので、多い案件は一部だけ）。
 const TOUCH_CAP: usize = 300;
@@ -443,6 +425,7 @@ pub(crate) async fn touches(
     let mut out: HashMap<String, Touch> = HashMap::new();
     for (kind, props) in [
         ("meetings", vec!["hs_timestamp"]),
+        ("calls", vec!["hs_timestamp"]),
         (
             "emails",
             vec!["hs_timestamp", "hs_email_direction", "hs_email_subject"],
@@ -513,10 +496,10 @@ pub(crate) async fn touches(
                 continue;
             }
             let t = out.entry(deal.clone()).or_default();
-            let slot = if kind == "meetings" {
-                &mut t.meeting
-            } else {
-                &mut t.email
+            let slot = match kind {
+                "meetings" => &mut t.meeting,
+                "calls" => &mut t.call,
+                _ => &mut t.email,
             };
             *slot = (*slot).max(Some(*day));
         }

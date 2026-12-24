@@ -3,7 +3,7 @@
 mod apply_reasons;
 /// 日本語の質問に答える画面 (/app/ask)。
 pub mod ask;
-/// 先回りの提案の画面 (/app/proactive)。テスターだけ。
+/// 応募が急に減った案件の画面 (/app/proactive)。テスターだけ。
 pub mod proactive_page;
 #[path = "job_copy_live/recent_changes.rs"]
 mod recent_changes;
@@ -264,7 +264,7 @@ pub struct JobReadService {
     pub(super) page_cache: Arc<PageCache>,
     /// 「質問に答える」の、直近に読んだ期間の応募 (プロセス内だけ)。
     ask_applications: Arc<listings::tools::applied::Cache>,
-    /// 先回りの提案の結果（プロセス内だけ、12 時間）。
+    /// 応募が急に減った案件の結果（プロセス内だけ、12 時間）。
     proactive: Arc<listings::tools::proactive::Cache>,
 }
 

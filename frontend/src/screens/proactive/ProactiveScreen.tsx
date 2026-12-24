@@ -1,14 +1,15 @@
-// /app/proactive: 成績が芳しくない案件と、何をするとよいか（担当ごとに 3 件まで）。
+// /app/proactive: 応募が急に減った案件の知らせ（HubSpot の応募の記録で決める）。
 // テスターにだけ返る。読むだけ・送らない。数と文はすべてサーバのコードが作る。
 import { useEffect, useState } from "react";
 import { apiGet, ApiHttpError, AuthRequiredError, type ApiError } from "../../api/client";
-import type { ProactiveCard } from "../../generated/ProactiveCard";
-import type { ProactiveOwner } from "../../generated/ProactiveOwner";
+import type { ProactiveItem } from "../../generated/ProactiveItem";
 import type { ProactiveResponse } from "../../generated/ProactiveResponse";
 import { runWhenDue } from "../../shared/preparingRetry";
 import { num, Out, stamp } from "../ask/parts";
 
 const PREPARING_RETRY_MS = 20_000;
+/// 12 週のうち、後ろの 4 週が直近。
+const RECENT_WEEKS = 4;
 
 function errorText(error: ApiError): string {
   if (error instanceof AuthRequiredError) return "ログインが切れています。開き直してログインしてください。";
@@ -20,268 +21,187 @@ function errorText(error: ApiError): string {
   return "読み込めませんでした。少し待ってから開き直してください。";
 }
 
-const GROUND_LABEL = {
-  change_effect: "近い他社が変えた後の応募（変えていない他社と同じ週で比べた）",
-  numbers: "近い他社との数字の比べ（変えて増えたかは確かめていない）",
-  none: "",
-} as const;
+/// 12 週の応募の記録。直近 4 週は太い枠で分ける（色だけに頼らない）。
+function Weekly({ weekly, weeks }: { weekly: number[]; weeks: string[] }) {
+  const recentFrom = weekly.length - RECENT_WEEKS;
+  return (
+    <div className="pro-weeks" aria-label="週ごとの応募の記録">
+      {weekly.map((n, i) => (
+        <div key={weeks[i] ?? i} className={i >= recentFrom ? "pro-week pro-week-recent" : "pro-week"}>
+          <span className="pro-week-day">{weeks[i]}</span>
+          <b>{n}</b>
+        </div>
+      ))}
+      <span className="pro-weeks-note">前の 8 週 ｜ 直近 4 週（太枠）</span>
+    </div>
+  );
+}
 
-function Card({ card }: { card: ProactiveCard }) {
+function Item({ item, weeks, showOwner }: { item: ProactiveItem; weeks: string[]; showOwner: boolean }) {
   return (
     <article className="pro-card">
       <div className="pro-head">
         <h3>
-          <Out href={card.deal_url}>{card.company}</Out>
+          <Out href={item.deal_url}>{item.company}</Out>
         </h3>
         <span className="pro-meta">
-          {card.deal_name}・{card.occupation}・{card.media}
+          {item.deal_name}
+          {showOwner && `・${item.owner}`}
         </span>
-        <span className="pro-since">
-          {card.reason}: {card.since}
-        </span>
+        {item.since && <span className="pro-since">{item.since}</span>}
       </div>
-      <p className="pro-scope">{card.scope}</p>
-      <section className="pro-block">
-        <h4>なぜこの案件か</h4>
-        <ul>
-          {card.why.map((w) => (
-            <li key={w}>{w}</li>
-          ))}
-          {card.other_media && <li>{card.other_media}</li>}
-        </ul>
-      </section>
-      <section className="pro-block">
-        <h4>何をするとよいか</h4>
-        {card.action ? (
-          <p className="pro-action">{card.action}</p>
-        ) : (
-          <p className="pro-unknown">{card.unknown}</p>
-        )}
-      </section>
-      {card.grounds.length > 0 && (
-        <section className="pro-block">
-          <h4>そう言える根拠</h4>
-          <span className={`pro-kind${card.ground_kind === "numbers" ? " pro-kind-numbers" : ""}`}>
-            {GROUND_LABEL[card.ground_kind]}
-          </span>
-          <ul>
-            {card.grounds.map((g) => (
-              <li key={g}>{g}</li>
-            ))}
-          </ul>
-          {card.examples.length > 0 && (
-            <div className="ask-table-wrap">
-              <table className="ask-table">
-                <caption>近い他社の例（増えた順）。社内だけ。顧客に見せない</caption>
-                <thead>
-                  <tr>
-                    <th>会社</th>
-                    <th>変えたこと</th>
-                    <th>変えた日</th>
-                    <th className="ask-num">前の 4 週</th>
-                    <th className="ask-num">後の 4 週</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {card.examples.map((x) => (
-                    <tr key={x.url}>
-                      <th>
-                        <Out href={x.url}>{x.company}</Out>
-                      </th>
-                      <td>{x.did}</td>
-                      <td>{x.day}</td>
-                      <td className="ask-num">{x.before}</td>
-                      <td className="ask-num">{x.after}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
-      )}
-      {(card.recent_touch ?? card.next_action) && (
-        <p className="pro-block pro-meta">
-          {card.recent_touch}
-          {card.recent_touch && card.next_action && <br />}
-          {card.next_action && `HubSpot の次のアクション: ${card.next_action}`}
+      {item.expires && (
+        <p className="pro-expires">
+          契約の満了日: <b>{item.expires}</b>・HubSpot のステージ: {item.stage}
         </p>
       )}
-      <details>
-        <summary>この案件の求人（{num(card.listings.length)}件）と注記</summary>
+      <section className="pro-block">
+        <h4>応募の数（HubSpot の応募の記録）</h4>
+        <p className="pro-counts">{item.counts}</p>
+        <Weekly weekly={item.weekly} weeks={weeks} />
+        {item.chance && <p className="pro-chance">{item.chance}</p>}
+      </section>
+      {item.after && (
+        <section className="pro-block">
+          <h4>手を打った後の応募</h4>
+          <p>{item.after}</p>
+        </section>
+      )}
+      <section className="pro-block">
+        <h4>同じ職種・地域の他社（前の 8 週の 1 週あたりを 100% とした直近 4 週）</h4>
         <ul>
-          {card.listings.map((l) => (
-            <li key={l.url}>
-              <Out href={l.url}>{l.label}</Out>
-            </li>
+          {item.peers.map((p) => (
+            <li key={p}>{p}</li>
           ))}
         </ul>
-        {card.notes.length > 0 && (
-          <ul>
-            {card.notes.map((n) => (
-              <li key={n}>{n}</li>
-            ))}
-          </ul>
+      </section>
+      <section className="pro-block">
+        <h4>どの求人で減ったか</h4>
+        <div className="ask-table-wrap">
+          <table className="ask-table pro-listings">
+            <thead>
+              <tr>
+                <th>求人</th>
+                <th>媒体</th>
+                <th>状態</th>
+                <th className="ask-num">応募の記録（前 → 直近）</th>
+                <th>媒体の週の数字</th>
+              </tr>
+            </thead>
+            <tbody>
+              {item.listings.map((l) => (
+                <tr key={l.url}>
+                  <th>
+                    <Out href={l.url}>{l.label}</Out>
+                  </th>
+                  <td className="pro-nowrap">{l.media}</td>
+                  <td className="pro-nowrap">{l.status}</td>
+                  <td className="ask-num">{l.records}</td>
+                  <td>{l.media_line ?? "—"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {item.listings_more > 0 && (
+          <p className="pro-meta">ほかに {num(item.listings_more)} 件の求人（12 週とも応募の記録が 0 件の掲載中の求人など）</p>
         )}
-      </details>
+      </section>
+      {item.budget && <p className="pro-budget">確かめること: {item.budget}</p>}
+      <section className="pro-block">
+        <h4>最後に手を打った日（求人の本文の変更・公開）</h4>
+        <p>{item.last_action}</p>
+      </section>
+      <section className="pro-block">
+        <h4>最後の連絡（一斉の案内は除く）と次の予定</h4>
+        <p>
+          {item.contact}
+          <br />
+          HubSpot の次のアクション: {item.next_action ?? "（入っていない）"}
+        </p>
+      </section>
     </article>
   );
 }
 
-function Owner({ owner }: { owner: ProactiveOwner }) {
-  return (
-    <section className="pro-owner">
-      <h2>{owner.name}</h2>
-      {owner.cards.map((c) => (
-        <Card key={c.deal_id} card={c} />
-      ))}
-      {owner.more.length > 0 && (
-        <details className="pro-fold">
-          <summary>ほかに選んだ案件（{num(owner.more.length)}件。担当ごとに 3 件までのため、カードにしていません）</summary>
-          <ul>
-            {owner.more.map((w) => (
-              <li key={w.deal_url}>
-                <Out href={w.deal_url}>{w.company}</Out>（{w.deal_name}）— {w.what}
-              </li>
-            ))}
-          </ul>
-        </details>
-      )}
-    </section>
-  );
-}
-
 function Ready({ data }: { data: ProactiveResponse }) {
-  const judged = data.excluded.filter((x) => !x.reason.startsWith("（判断しない）"));
-  const holes = judged.filter((x) => x.deals > 0).reduce((n, x) => n + x.deals, 0);
-  const notJudged = data.excluded
-    .filter((x) => x.reason.startsWith("（判断しない）"))
-    .reduce((n, x) => n + x.deals, 0);
-  const withCards = data.owners.filter((o) => o.cards.length > 0 || o.more.length > 0);
-  const waiting = data.owners.filter((o) => o.waiting.length > 0);
-  const expiring = data.owners.filter((o) => o.expiring.length > 0);
+  const openCount = data.open.reduce((n, o) => n + o.items.length, 0);
   return (
     <>
       <div className="pro-summary">
         <span>
-          比べた 4 週 <b>{data.recent}</b>（その前の 8 週 {data.base}）
+          直近 4 週 <b>{data.recent}</b>（その前の 8 週 {data.base}）
         </span>
         <span>
-          見た案件 <b>{num(data.checked)}</b>・選んだ <b>{num(data.flagged)}</b>・出した <b>{num(data.shown)}</b>・手を打った直後 <b>{num(data.waiting)}</b>・満了が近い <b>{num(data.expiring)}</b>
+          見た案件 <b>{num(data.checked)}</b>・前の 8 週に 8 件以上 <b>{num(data.eligible)}</b>・急に減った{" "}
+          <b>{num(data.dropped)}</b>（手を打っていない {num(openCount)}・手を打った後 {num(data.acted.length)}・満了が近い{" "}
+          {num(data.expiring.length)}）
         </span>
         <span>
           {stamp(data.computed_at)} 時点（求人の一覧は {stamp(data.listings_at)}）
         </span>
       </div>
-      <details className="pro-fold">
+      {data.overall && <p className="pro-overall">{data.overall}</p>}
+
+      <section className="pro-section">
+        <h2>手を打っていない案件（{num(openCount)}件）</h2>
+        {openCount === 0 && <p className="pro-empty">いまはありません。</p>}
+        {data.open.map((o) => (
+          <section key={o.name} className="pro-owner">
+            <h3 className="pro-owner-name">{o.name}</h3>
+            {o.items.map((i) => (
+              <Item key={i.deal_id} item={i} weeks={data.weeks} showOwner={false} />
+            ))}
+          </section>
+        ))}
+      </section>
+
+      <details className="pro-fold pro-section">
         <summary>
-          記録の穴で低く見えているだけのため除いた案件 {num(holes)} 件・判断しなかった案件 {num(notJudged)} 件（内訳。職種が 2 つある案件は、2 つの理由に入ることがある）
+          手を打った後の案件（{num(data.acted.length)}件）。打った日より後の応募を並べています。3 週たっても減ったままなら上に移ります
         </summary>
+        {data.acted.map((i) => (
+          <Item key={i.deal_id} item={i} weeks={data.weeks} showOwner />
+        ))}
+      </details>
+
+      <section className="pro-section">
+        <h2>満了が近い案件（{num(data.expiring.length)}件。満了日を過ぎたものを含む）</h2>
+        {data.expiring.length === 0 && <p className="pro-empty">いまはありません。</p>}
+        {data.expiring.map((i) => (
+          <Item key={i.deal_id} item={i} weeks={data.weeks} showOwner />
+        ))}
+      </section>
+
+      <details className="pro-fold pro-section">
+        <summary>
+          もともと件数が少ない案件（前の 8 週が 4〜7 件で直近 0 件: {num(data.few.length)}件・12 週とも 0 件: {num(data.zero)}件）
+        </summary>
+        <p className="pro-meta">件数が少ないと、たまたま 0 件の週が続くこともよくあります。数だけを並べています。</p>
         <div className="ask-table-wrap">
           <table className="ask-table">
             <thead>
               <tr>
-                <th>理由</th>
-                <th className="ask-num">案件</th>
-                <th className="ask-num">求人</th>
-                <th>中身</th>
+                <th>担当</th>
+                <th>会社（案件）</th>
+                <th>応募の記録</th>
               </tr>
             </thead>
             <tbody>
-              {data.excluded.map((x) => (
-                <tr key={x.reason}>
-                  <th>{x.reason}</th>
-                  <td className="ask-num">{x.deals ? num(x.deals) : "—"}</td>
-                  <td className="ask-num">{x.listings ? num(x.listings) : "—"}</td>
-                  <td>{x.note}</td>
+              {data.few.map((f) => (
+                <tr key={f.deal_url}>
+                  <td>{f.owner}</td>
+                  <th>
+                    <Out href={f.deal_url}>{f.company}</Out>（{f.deal_name}）
+                  </th>
+                  <td>{f.counts}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       </details>
-      {withCards.length === 0 && <p className="pro-empty">いま出す案件はありません。</p>}
-      {withCards.map((o) => (
-        <Owner key={o.name} owner={o} />
-      ))}
-      {expiring.length > 0 && (
-        <section className="pro-expiring">
-          <h2>契約の満了が 30 日以内のため、提案していない案件（{num(data.expiring)}件）</h2>
-          <div className="ask-table-wrap">
-            <table className="ask-table">
-              <thead>
-                <tr>
-                  <th>担当</th>
-                  <th>会社（案件）</th>
-                  <th>満了日</th>
-                  <th>HubSpot のステージ</th>
-                  <th>選んだ理由</th>
-                </tr>
-              </thead>
-              <tbody>
-                {expiring.flatMap((o) =>
-                  o.expiring.map((x) => (
-                    <tr key={x.deal_url}>
-                      <td>{o.name}</td>
-                      <th>
-                        <Out href={x.deal_url}>{x.company}</Out>（{x.deal_name}）
-                      </th>
-                      <td>{x.expires}</td>
-                      <td>{x.stage}</td>
-                      <td>{x.why}</td>
-                    </tr>
-                  )),
-                )}
-              </tbody>
-            </table>
-          </div>
-        </section>
-      )}
-      {data.dropped.length > 0 && (
-        <details className="pro-fold">
-          <summary>
-            HubSpot の応募の記録が前の 8 週より大きく落ちたが、カードにしていない案件（{num(data.dropped.length)}件。理由つき）
-          </summary>
-          <div className="ask-table-wrap">
-            <table className="ask-table">
-              <thead>
-                <tr>
-                  <th>担当</th>
-                  <th>会社（案件）</th>
-                  <th>応募の記録（前の 8 週 → 直近 4 週）</th>
-                  <th>カードにしていない理由</th>
-                </tr>
-              </thead>
-              <tbody>
-                {data.dropped.map((x) => (
-                  <tr key={x.deal_url}>
-                    <td>{x.owner}</td>
-                    <th>
-                      <Out href={x.deal_url}>{x.company}</Out>（{x.deal_name}）
-                    </th>
-                    <td>{x.records}</td>
-                    <td>{x.reason}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </details>
-      )}
-      {waiting.length > 0 && (
-        <details className="pro-fold pro-waiting">
-          <summary>手を打った直後のため、今回は出していない案件（{num(data.waiting)}件）</summary>
-          <ul>
-            {waiting.flatMap((o) =>
-              o.waiting.map((w) => (
-                <li key={w.deal_url}>
-                  {o.name}: <Out href={w.deal_url}>{w.company}</Out>（{w.deal_name}）— {w.what}
-                </li>
-              )),
-            )}
-          </ul>
-        </details>
-      )}
+
       <section className="ask-notes">
         <h2>数え方</h2>
         <ul>
@@ -310,7 +230,9 @@ export function ProactiveScreen() {
       if (result.data.status === "preparing") runWhenDue(stop.signal, PREPARING_RETRY_MS, () => void load());
     };
     void load();
-    return () => { stop.abort(); };
+    return () => {
+      stop.abort();
+    };
   }, []);
 
   return (
@@ -319,9 +241,9 @@ export function ProactiveScreen() {
         <p className="ask-nav">
           <a href="/app/job-copy">案件管理へ</a>
         </p>
-        <h1>先回りの提案（試し）</h1>
+        <h1>応募が急に減った案件（試し）</h1>
         <p className="pro-lead">
-          直近 4 週の応募が近い他社の半分以下か、その案件の前の 8 週から大きく落ちた案件を、担当ごとに 3 件まで出します。誰にも送っていません。
+          HubSpot の応募の記録が、前の 8 週より大きく減った案件の知らせです。「落ちた」と決めつけず、件数をそのまま並べています。誰にも送っていません。
         </p>
         {error && <p className="ask-error">{error}</p>}
         {data && data.status !== "ready" && <p className="ask-progress">{data.message}</p>}

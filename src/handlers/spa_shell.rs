@@ -69,7 +69,7 @@ pub const KNOWN_SCREENS: &[&str] = &[
     "listing-check",
     // 2026-12-24: 日本語の質問に答える画面 (/app/ask)。データは /api/ask/* がテスターにだけ返す
     "ask",
-    // 2026-12-24: 先回りの提案 (/app/proactive)。データは /api/job-copy/proactive がテスターにだけ返す
+    // 2026-12-24: 応募が急に減った案件 (/app/proactive)。データは /api/job-copy/proactive がテスターにだけ返す
     "proactive",
 ];
 

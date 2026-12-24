@@ -1,28 +1,32 @@
-/* 先回りの提案。質問の画面（ask.css）の配色と表を使い、案件のカードだけを足す。 */
+/* 応募が急に減った案件。質問の画面（ask.css）の配色と表を使い、案件のカードと週の並びだけを足す。 */
 .pro-lead { margin-top: 6px; color: var(--ask-muted); }
 .pro-summary { display: flex; flex-wrap: wrap; gap: 4px 24px; margin-top: 12px; font-size: 13px; }
 .pro-summary b { font-size: 16px; }
-.pro-owner { margin-top: 32px; }
-.pro-owner > h2 { padding-bottom: 4px; border-bottom: 2px solid var(--ask-ink); font-size: 17px; }
-.pro-card { margin-top: 14px; padding: 14px 18px; border: 1px solid var(--ask-line); background: #fff; }
+.pro-overall { margin: 6px 0 0; font-size: 13px; }
+.pro-section { margin-top: 28px; }
+.pro-section > h2 { padding-bottom: 4px; border-bottom: 2px solid var(--ask-ink); font-size: 17px; }
+.pro-owner { margin-top: 18px; }
+.pro-owner-name { margin: 0; font-size: 15px; }
+.pro-card { margin-top: 12px; padding: 14px 18px; border: 1px solid var(--ask-line); background: #fff; }
 .pro-head { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
 .pro-head h3 { margin: 0; font-size: 16px; }
 .pro-meta { color: var(--ask-muted); font-size: 13px; }
 .pro-since { display: inline-block; padding: 1px 8px; border: 1px solid #8f8a7f; background: #f6f3ec; font-size: 12px; }
+.pro-expires { margin: 6px 0 0; font-size: 13px; }
 .pro-block { margin-top: 10px; }
 .pro-block h4 { margin: 0 0 2px; color: var(--ask-muted); font-size: 12px; font-weight: 600; }
+.pro-block p { margin: 0; }
 .pro-block ul { margin: 0; padding-left: 20px; }
-.pro-action { margin: 0; font-size: 16px; font-weight: 600; }
-.pro-unknown { margin: 0; color: #5b4a22; }
-.pro-kind { display: inline-block; margin-bottom: 2px; padding: 0 6px; border-left: 3px solid var(--ask-blue); font-size: 12px; }
-.pro-kind.pro-kind-numbers { border-left-color: #8f8a7f; }
-.pro-card details { margin-top: 8px; font-size: 13px; }
-.pro-card summary { color: var(--ask-blue); cursor: pointer; }
-.pro-waiting { margin-top: 10px; font-size: 13px; }
+.pro-counts { font-size: 15px; font-weight: 600; }
+.pro-chance { margin-top: 2px !important; color: var(--ask-muted); font-size: 12px; }
+.pro-weeks { display: flex; flex-wrap: wrap; gap: 3px; align-items: flex-end; margin-top: 4px; }
+.pro-week { display: flex; flex-direction: column; align-items: center; min-width: 38px; padding: 1px 2px; border: 1px solid var(--ask-line); font-size: 12px; }
+.pro-week b { font-size: 14px; }
+.pro-week-day { color: var(--ask-muted); font-size: 10px; }
+.pro-week-recent { border: 2px solid var(--ask-ink); }
+.pro-weeks-note { margin-left: 6px; color: var(--ask-muted); font-size: 11px; }
+.pro-listings td, .pro-listings th { font-size: 12px; }
+.pro-budget { margin: 10px 0 0; padding: 4px 10px; border-left: 3px solid var(--ask-blue); background: #f4f6f8; font-size: 13px; }
 .pro-empty { margin-top: 10px; color: var(--ask-muted); }
-.pro-fold { margin-top: 14px; font-size: 13px; }
-.pro-fold > summary { color: var(--ask-blue); cursor: pointer; }
-.pro-fold ul { margin-top: 6px; padding-left: 20px; }
-.pro-scope { margin: 4px 0 0; color: var(--ask-muted); font-size: 12px; }
-.pro-expiring { margin-top: 32px; }
-.pro-expiring > h2 { padding-bottom: 4px; border-bottom: 2px solid var(--ask-ink); font-size: 16px; }
+.pro-fold > summary { color: var(--ask-blue); cursor: pointer; font-size: 15px; font-weight: 600; }
+.pro-nowrap { white-space: nowrap; }

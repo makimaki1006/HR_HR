@@ -1,4 +1,4 @@
-//! 先回りの提案の画面 `/app/proactive` の API。案件管理の認可を通ったテスターだけ。読むだけで、送らない・書かない。
+//! 応募が急に減った案件の画面 `/app/proactive` の API。案件管理の認可を通ったテスターだけ。読むだけで、送らない・書かない。
 //! 中身は `listings::tools::proactive`。
 use super::listings::tools::proactive::{self, ProactiveResponse};
 use super::*;

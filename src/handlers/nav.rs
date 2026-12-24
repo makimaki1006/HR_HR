@@ -360,11 +360,11 @@ pub const NAV_DEFS: &[NavDef] = &[
         requires: Some(Feature::Ask),
         hidden: None,
     },
-    // 先回りの提案 (React 画面 /app/proactive)。質問と同じく、テスターだけに出す。
+    // 応募が急に減った案件 (React 画面 /app/proactive)。質問と同じく、テスターだけに出す。
     NavDef {
         id: "proactive",
-        label: "先回りの提案",
-        title: Some("成績が芳しくない案件と、何をするとよいか（担当ごとに 3 件まで）"),
+        label: "応募が急に減った案件",
+        title: Some("HubSpot の応募の記録が急に減った案件の知らせ（テスターだけ）"),
         kind: NavKind::App,
         target: "/app/proactive",
         group: None,
