@@ -43,7 +43,14 @@ export function errorText(error: ApiError): string {
       case "fix_busy":
         return "ほかの修正案を作っています。終わってからもう一度押してください。";
       case "fix_timeout":
-        return "時間内に作り終わりませんでした。少し待ってからもう一度押してください。";
+      case "fix_ai_timeout":
+        return "AI が 10 分以内に答えを返しませんでした。少し待ってからもう一度押してください。";
+      case "fix_ai_bad_answer":
+        return "AI の答えを読めませんでした（空の答え・断りの文・別の形の答え）。直す所が無いという意味ではありません。少し待ってから「修正案を作る」をもう一度押してください。";
+      case "fix_ai_cut_off":
+        return "AI が考えるうちに答えの長さの上限に達し、案を 1 件も読めませんでした。直す所が無いという意味ではありません。少し待ってから「修正案を作る」をもう一度押してください。";
+      case "change_not_applicable":
+        return "選んだ直しを、いまの求人の文に当てられませんでした。作り直してください。";
       case "fix_ai_not_configured":
       case "fix_ai_failed":
       case "fix_ai_unreachable":
@@ -108,6 +115,18 @@ function Quotes({ run, quotes }: { run: FixRunResponse; quotes: FixQuote[] }) {
   );
 }
 
+/** 下書きに渡すファイル（サーバーが作る。画面はこの中身をそのまま見せて保存する）。 */
+interface HandoffFile {
+  changes: { field: string; before: string; after: string }[];
+  not_applied: { field: string; replace_from: string; replace_to: string }[];
+}
+interface Preview {
+  listingId: string;
+  title: string;
+  keys: string;
+  file: HandoffFile;
+}
+
 function proposalKey(p: FixProposal) {
   return `${p.listing_id}|${p.field}|${p.replace_to}`;
 }
@@ -145,15 +164,21 @@ function Card({
       <div className="fm-change">
         <div>
           <h4>
-            {p.replace_from.trim()
-              ? "直すところ"
-              : "足すところ（いまの文に無い）"}
+            {!p.replace_from.trim()
+              ? "足すところ（いまの文に無い）"
+              : p.replace_to.trim()
+                ? "直すところ"
+                : "消すところ"}
           </h4>
           {p.replace_from.trim() ? <del>{p.replace_from}</del> : null}
         </div>
         <div>
           <h4>こう直す</h4>
-          <ins>{p.replace_to}</ins>
+          {p.replace_to.trim() ? (
+            <ins>{p.replace_to}</ins>
+          ) : (
+            <p className="fm-muted">（左の文を消す）</p>
+          )}
         </div>
       </div>
       <details className="fm-whole">
@@ -174,6 +199,20 @@ function Card({
       </details>
       <h4>根拠の発言</h4>
       <Quotes run={run} quotes={p.quotes} />
+      {p.dropped_quotes.length ? (
+        <details className="fm-dropped-quotes" open>
+          <summary>
+            文字起こしに無かったので捨てた引用 {p.dropped_quotes.length} 個
+          </summary>
+          <ul>
+            {p.dropped_quotes.map((q) => (
+              <li key={q}>
+                <q>{q}</q>
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
       {p.after !== null ? (
         <label className="fm-ok">
           <input type="checkbox" checked={ok} onChange={onToggle} /> この直しで
@@ -194,6 +233,7 @@ export function FixFromMtgScreen() {
   const [busy, setBusy] = useState<"" | "list" | "run" | "file">("");
   const [error, setError] = useState("");
   const [ok, setOk] = useState<Set<string>>(new Set());
+  const [preview, setPreview] = useState<Preview | null>(null);
   const running = useRef<AbortController | null>(null);
   useEffect(
     () => () => {
@@ -238,6 +278,7 @@ export function FixFromMtgScreen() {
     setError("");
     setRun(null);
     setOk(new Set());
+    setPreview(null);
     const r = await apiPost<FixRunResponse>(
       "/api/fix-from-mtg/run",
       { deal_id: deal, uuid, fresh },
@@ -274,6 +315,7 @@ export function FixFromMtgScreen() {
     return [...m.entries()];
   }, [chosen]);
   const toggle = (p: FixProposal) => {
+    setPreview(null);
     setOk((s) => {
       const n = new Set(s);
       const k = proposalKey(p);
@@ -283,39 +325,47 @@ export function FixFromMtgScreen() {
     });
   };
 
-  const download = async (listingId: string, items: FixProposal[]) => {
+  const keysOf = (items: FixProposal[]) => items.map(proposalKey).join("\n");
+
+  // 同じ項目の直しは、サーバーが OK にした順に重ねる。画面は返ってきたファイルの中身をそのまま見せ、
+  // 「保存する」で同じ中身を保存する（見せた文と保存する文が違わないように）。
+  const makeFile = async (listingId: string, items: FixProposal[]) => {
     if (!run) return;
-    // 同じ項目への直しが 2 つあるときは、先の直しのあとに次を当てる
-    const changes: { field: string; before: string; after: string }[] = [];
-    for (const p of items) {
-      const prev = changes.find((c) => c.field === p.field);
-      if (prev) prev.after = prev.after.replace(p.replace_from, p.replace_to);
-      else
-        changes.push({
-          field: p.field,
-          before: p.before,
-          after: p.after ?? p.before,
-        });
-    }
     setBusy("file");
     setError("");
-    const r = await apiPost<unknown>("/api/fix-from-mtg/handoff", {
+    setPreview(null);
+    const r = await apiPost<HandoffFile>("/api/fix-from-mtg/handoff", {
       deal_id: run.deal_id,
       listing_id: listingId,
       meeting_uuid: run.meeting.uuid,
-      changes,
+      changes: items.map((p) => ({
+        field: p.field,
+        before: p.before,
+        replace_from: p.replace_from,
+        replace_to: p.replace_to,
+      })),
     });
     setBusy("");
     if (!r.ok) {
       setError(errorText(r.error));
       return;
     }
-    const blob = new Blob([JSON.stringify(r.data, null, 2)], {
+    setPreview({
+      listingId,
+      title: items[0]?.listing_title ?? listingId,
+      keys: keysOf(items),
+      file: r.data,
+    });
+  };
+
+  const save = (p: Preview) => {
+    if (!run) return;
+    const blob = new Blob([JSON.stringify(p.file, null, 2)], {
       type: "application/json",
     });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = `fix-from-mtg-${listingId}-${run.meeting.date}.json`;
+    a.download = `fix-from-mtg-${p.listingId}-${run.meeting.date}.json`;
     a.click();
     URL.revokeObjectURL(a.href);
   };
@@ -404,7 +454,8 @@ export function FixFromMtgScreen() {
         ) : null}
         {busy === "run" ? (
           <p className="fm-progress">
-            文字起こしを読んで、修正案を作っています。2〜5 分ほどかかります。
+            文字起こしを読んで、修正案を作っています。2〜6 分ほど、長いと 10
+            分かかります。
           </p>
         ) : null}
         {error ? <p className="fm-error">{error}</p> : null}
@@ -442,6 +493,23 @@ export function FixFromMtgScreen() {
                   ? ` ほか ${String(run.listings.filter((l) => !l.shown).length)} 件は見ていません`
                   : ""}
               </p>
+              {run.listings.some((l) => l.shown && l.changed_after) ? (
+                <ul className="fm-warn">
+                  {run.listings
+                    .filter((l) => l.shown && l.changed_after)
+                    .map((l) => (
+                      <li key={l.listing_id}>
+                        {mediaLabel(l.media)}「{l.title}」: {l.changed_after}
+                      </li>
+                    ))}
+                </ul>
+              ) : null}
+              {run.ai.broken_lines > 0 ? (
+                <p className="fm-warn">
+                  AI の答えのうち {run.ai.broken_lines}{" "}
+                  行が形が崩れていて読めず、捨てました。直しが欠けているかもしれません。「作り直す」を押すと、もう一度作ります。
+                </p>
+              ) : null}
               {run.ai.truncated ? (
                 <p className="fm-warn">
                   AI
@@ -466,7 +534,9 @@ export function FixFromMtgScreen() {
             ))}
             <h2>確かめてください</h2>
             <p className="fm-muted">
-              数字が発言と合わない・弊社の提案だけ・求人を直す話か分からない・いまの文に直す元が無い・日本語でない字が混じる・使えない表現の疑い、のどれかです。理由は各案に書いています。
+              数字が発言と合わない・弊社の提案だけ・話し手が分からない・お客様が断っている・別の勤務地の話に読める・MTG
+              のあとに求人が変わった・AI
+              が挙げた引用の一部が文字起こしに無い・求人を直す話か分からない・いまの文に直す元が無い・日本語でない字が混じる・使えない表現の疑い、のどれかです。理由は各案に書いています。
             </p>
             {check.length === 0 ? (
               <p className="fm-muted">ありません。</p>
@@ -523,12 +593,58 @@ export function FixFromMtgScreen() {
                   key={id}
                   type="button"
                   disabled={busy !== ""}
-                  onClick={() => void download(id, items)}
+                  onClick={() => void makeFile(id, items)}
                 >
                   「{items[0]?.listing_title ?? id}」の {items.length}{" "}
-                  件をファイルにする
+                  件でファイルの中身を作る
                 </button>
               ))}
+              {preview &&
+              byListing.some(
+                ([id, items]) =>
+                  id === preview.listingId && keysOf(items) === preview.keys,
+              ) ? (
+                <div className="fm-preview">
+                  <h3>「{preview.title}」のファイルに入る文</h3>
+                  {preview.file.not_applied.length ? (
+                    <div className="fm-warn">
+                      <p>
+                        次の直しは、先に OK
+                        にした同じ項目の直しで直す元の文が変わったため、当てられませんでした。ファイルには入っていません。
+                      </p>
+                      <ul>
+                        {preview.file.not_applied.map((n, i) => (
+                          <li key={`${n.field}-${String(i)}`}>
+                            {n.field}:「{n.replace_from}」→「
+                            {n.replace_to || "（消す）"}」
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
+                  {preview.file.changes.map((c) => (
+                    <div className="fm-diff" key={c.field}>
+                      <div>
+                        <h4>{c.field}（いまの文）</h4>
+                        <pre>{c.before || "（空）"}</pre>
+                      </div>
+                      <div>
+                        <h4>{c.field}（ファイルに入る文）</h4>
+                        <pre>{c.after || "（空）"}</pre>
+                      </div>
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    className="fm-primary"
+                    onClick={() => {
+                      save(preview);
+                    }}
+                  >
+                    この中身でファイルを保存する
+                  </button>
+                </div>
+              ) : null}
             </section>
           </section>
         ) : null}

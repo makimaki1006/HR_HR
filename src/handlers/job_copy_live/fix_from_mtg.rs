@@ -9,6 +9,10 @@
 //! - 求人・HubSpot・媒体には書かない。下書きの形を返すだけで、保存もしない。
 //! - AI に渡す前に、応募者の氏名（取引の求人の応募から読む）・電話・メールを伏せ、話し手の名前は「話者A」などにする。
 //! - MiniMax は MTG 1 件につき 1 回（長い文字起こしは分けた数だけ）。同じ MTG の結果は 30 分覚える。
+//!   ただし、AI の答えが読めなかった・途中で切れた・読めない行があった結果は覚えない。
+//! - 時間は全体で 600 秒の 1 つの枠。1 回の呼び出しは残りの時間まで待ち、時間切れはやり直さない
+//!   （やり直す時間が残らず、枠を 2 回使うだけになるため）。すぐ返った失敗（送れない・混雑）だけ、
+//!   残りが [`RETRY_MIN`] 以上あれば 1 回送り直す。
 //! - 見られるのは案件管理の認可を通ったテスターだけ。
 #[path = "fix_from_mtg_core.rs"]
 mod core;
@@ -25,8 +29,9 @@ use std::sync::{
 };
 use ts_rs::TS;
 
-const LISTING_PROPS: [&str; 8] = [
+const LISTING_PROPS: [&str; 9] = [
     "hs_name",
+    "hs_createdate",
     "kyuujin_status",
     "baitai_genjoukyou_hrhakkaa",
     "baitai_genjoukyou_airwork",
@@ -45,8 +50,12 @@ const PART_CHARS: usize = 60_000;
 const MAX_TOKENS: u32 = 40_000;
 const BASE_URL: &str = "https://api.minimax.io/v1";
 const DEFAULT_MODEL: &str = "MiniMax-M3";
-const CALL_TIMEOUT: Duration = Duration::from_secs(420);
+/// 全体の打ち切り。1 回の呼び出しもこの中に収める。
 const RUN_TIMEOUT: Duration = Duration::from_secs(600);
+/// 送り直すのに要る残りの時間（試しで成功した呼び出しの長いもので 341 秒）。
+const RETRY_MIN: Duration = Duration::from_secs(360);
+/// 打ち切りの手前に残す余裕。
+const DEADLINE_MARGIN: Duration = Duration::from_secs(5);
 const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const CACHE_MAX: usize = 50;
 const INTERNAL_DOMAINS: [&str; 2] = ["f-a-c.co.jp", "cyxen.co.jp"];
@@ -90,6 +99,8 @@ pub struct FixListingBrief {
     pub publication: String,
     /// AI に見せたか（掲載中から上限まで）。
     pub shown: bool,
+    /// MTG のあとに作られた・本文が変わった求人なら、その説明。
+    pub changed_after: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, TS)]
 pub struct FixAi {
@@ -135,12 +146,14 @@ struct RunBody {
     #[serde(default)]
     fresh: bool,
 }
+/// OK にした直し 1 つ。同じ項目の直しは、送った順に `core::apply` で重ねる（画面の見せる文も同じ関数で作る）。
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HandoffChange {
     field: String,
     before: String,
-    after: String,
+    replace_from: String,
+    replace_to: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -254,9 +267,13 @@ async fn run(
     let _permit = RUNNING
         .try_acquire()
         .map_err(|_| ReadError(StatusCode::TOO_MANY_REQUESTS, "fix_busy"))?;
-    let out = tokio::time::timeout(RUN_TIMEOUT, make(service, &body.deal_id, meeting))
-        .await
-        .map_err(|_| ReadError(StatusCode::GATEWAY_TIMEOUT, "fix_timeout"))??;
+    let deadline = Instant::now() + RUN_TIMEOUT;
+    let out = tokio::time::timeout(
+        RUN_TIMEOUT + DEADLINE_MARGIN,
+        make(service, &body.deal_id, meeting, deadline),
+    )
+    .await
+    .map_err(|_| ReadError(StatusCode::GATEWAY_TIMEOUT, "fix_timeout"))??;
     let mut cache = CACHE.lock().expect("cache");
     if cache.len() >= CACHE_MAX {
         if let Some(oldest) = cache
@@ -267,7 +284,10 @@ async fn run(
             cache.remove(&oldest);
         }
     }
-    cache.insert(key, (Instant::now(), out.clone()));
+    // 欠けがあるかもしれない結果は覚えない（作り直したとき、同じ欠けを見せないため）
+    if !out.ai.truncated && out.ai.broken_lines == 0 {
+        cache.insert(key, (Instant::now(), out.clone()));
+    }
     Ok(no_store(out))
 }
 
@@ -331,15 +351,131 @@ async fn read_recording(uuid: &str) -> Result<Recording, ReadError> {
     })
 }
 
+/// 本文の項目。値の変わった時刻を、変更の記録から読む。
+const BODY_PROPS: [&str; 2] = ["hrh_kyuujinhyou_honbun", "aw_kyuujinhyou_honbun"];
+
+/// いまの値になった時刻（変更の記録は新しい順。同じ値を書き直しただけの記録は変更に数えない）。
+fn value_since(history: &Value) -> Option<String> {
+    let mut rows: Vec<(&str, &str)> = history
+        .as_array()?
+        .iter()
+        .filter_map(|h| {
+            Some((
+                h.get("timestamp")?.as_str()?,
+                h.get("value").and_then(Value::as_str).unwrap_or(""),
+            ))
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(a.0));
+    let now = rows.first()?.1;
+    rows.iter()
+        .take_while(|(_, v)| *v == now)
+        .last()
+        .map(|(t, _)| (*t).to_string())
+}
+
+/// 求人を読む（本文の変更の記録も。HubSpot の決まりで 1 回 50 件まで）。
+/// 戻り値は (求人, 本文がいまの値になった時刻)。
+async fn read_listing_records(
+    service: &JobReadService,
+    ids: &[String],
+) -> Result<Vec<(Record, Option<String>)>, ReadError> {
+    let mut out = Vec::new();
+    for chunk in ids.chunks(50) {
+        let data = service
+            .request(
+                "/crm/v3/objects/0-420/batch/read",
+                &[],
+                Some(json!({
+                    "properties": LISTING_PROPS,
+                    "propertiesWithHistory": BODY_PROPS,
+                    "inputs": chunk.iter().map(|id| json!({"id": id})).collect::<Vec<_>>(),
+                })),
+            )
+            .await?;
+        if data
+            .get("errors")
+            .and_then(Value::as_array)
+            .is_some_and(|v| !v.is_empty())
+        {
+            return Err(fail("hubspot_partial_read"));
+        }
+        for row in data["results"]
+            .as_array()
+            .ok_or_else(|| fail("hubspot_invalid_response"))?
+        {
+            let record: Record = serde::Deserialize::deserialize(row)
+                .map_err(|_| fail("hubspot_invalid_response"))?;
+            let key = if record.value("hrh_kyuujinhyou_honbun").is_some()
+                && record.value("id_hrhakkaa").is_some()
+            {
+                BODY_PROPS[0]
+            } else {
+                BODY_PROPS[1]
+            };
+            let since = row
+                .pointer(&format!("/propertiesWithHistory/{key}"))
+                .and_then(value_since);
+            out.push((record, since));
+        }
+    }
+    Ok(out)
+}
+
+/// MTG のあとに作られた・本文が変わった求人の説明。時刻は HubSpot の記録（UTC の RFC 3339）。
+fn changed_after(
+    recording_start: Option<&str>,
+    created: Option<&str>,
+    body_since: Option<&str>,
+) -> Option<String> {
+    use chrono::{DateTime, FixedOffset};
+    let at = |s: &str| DateTime::parse_from_rfc3339(s.trim()).ok();
+    let start = at(recording_start?)?;
+    let jst = FixedOffset::east_opt(9 * 3600).expect("JST");
+    let day = |t: DateTime<FixedOffset>| t.with_timezone(&jst).format("%m/%d").to_string();
+    if let Some(c) = created.and_then(at).filter(|c| *c > start) {
+        return Some(format!(
+            "この求人は MTG のあと（{}）に作られています。MTG で話した直しが、もう入っているかもしれません",
+            day(c)
+        ));
+    }
+    body_since.and_then(at).filter(|b| *b > start).map(|b| {
+        format!(
+            "この求人の本文は MTG のあと（{}）に変わっています。MTG で話した直しが、もう入っているかもしれません",
+            day(b)
+        )
+    })
+}
+
+/// 読んだ求人 1 件の作成時刻と、本文がいまの値になった時刻。
+type ListingTimes = BTreeMap<String, (Option<String>, Option<String>)>;
+
 /// 取引の求人（AI に見せる分と、画面に出す一覧）と、応募者の氏名。
 async fn read_listings(
     service: &JobReadService,
     deal: &str,
-) -> Result<(Vec<ListingText>, Vec<FixListingBrief>, Vec<String>), ReadError> {
+) -> Result<
+    (
+        Vec<ListingText>,
+        Vec<FixListingBrief>,
+        Vec<String>,
+        ListingTimes,
+    ),
+    ReadError,
+> {
     let ids = service.all_associations("deals", deal, "0-420").await?;
-    let records = service.batch("0-420", &ids, &LISTING_PROPS).await?;
+    let records = read_listing_records(service, &ids).await?;
+    let times: ListingTimes = records
+        .iter()
+        .map(|(r, since)| {
+            (
+                r.id.clone(),
+                (r.value("hs_createdate").map(str::to_owned), since.clone()),
+            )
+        })
+        .collect();
     let mut rows: Vec<(u8, ListingText)> = Vec::new();
-    for r in &records {
+    for (r, _) in &records {
         let (media, fields): (&str, Vec<(String, String)>) = if let Some(body) = r
             .value("hrh_kyuujinhyou_honbun")
             .filter(|_| r.value("id_hrhakkaa").is_some())
@@ -415,6 +551,7 @@ async fn read_listings(
                 title: r.value("hs_name").unwrap_or("").trim().to_string(),
                 publication,
                 fields,
+                changed_after: None,
             },
         ));
     }
@@ -434,6 +571,7 @@ async fn read_listings(
             media: l.media.clone(),
             publication: l.publication.clone(),
             shown: show,
+            changed_after: None,
         });
         if show {
             l.key = format!("L{}", shown.len() + 1);
@@ -464,12 +602,13 @@ async fn read_listings(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    Ok((shown, briefs, names))
+    Ok((shown, briefs, names, times))
 }
 
-/// MiniMax を 1 回呼ぶ（混雑・通信の失敗は 1 回だけ送り直す。送り直しも回数に数える）。
+/// MiniMax を 1 回呼ぶ。待つのは `deadline` まで。時間切れはやり直さない。
+/// すぐ返った失敗（送れない・混雑）は、残りが [`RETRY_MIN`] 以上あるときだけ 1 回送り直す（送り直しも回数に数える）。
 /// 戻り値は (答え, 途中で切れたか)。
-async fn call_ai(prompt: &str) -> Result<(String, bool), ReadError> {
+async fn call_ai(prompt: &str, deadline: Instant) -> Result<(String, bool), ReadError> {
     let key = std::env::var("MINIMAX_API_KEY")
         .ok()
         .map(|k| k.trim().to_string())
@@ -480,42 +619,64 @@ async fn call_ai(prompt: &str) -> Result<(String, bool), ReadError> {
         ))?;
     let model = std::env::var("JOBGEN_AUTO_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into());
     let http = reqwest::Client::builder()
-        .timeout(CALL_TIMEOUT)
         .build()
         .map_err(|_| ReadError(StatusCode::INTERNAL_SERVER_ERROR, "http_client"))?;
     let body = json!({"model": model, "temperature": 0, "max_tokens": MAX_TOKENS,
         "reasoning_effort": "high", "messages": [{"role": "user", "content": prompt}]});
+    let timed_out = || ReadError(StatusCode::GATEWAY_TIMEOUT, "fix_ai_timeout");
     for attempt in 0..2u64 {
         if CALLS.load(Ordering::SeqCst) >= CALL_LIMIT.load(Ordering::SeqCst) {
             return Err(ReadError(StatusCode::TOO_MANY_REQUESTS, "fix_ai_limit"));
         }
         if attempt > 0 {
             tokio::time::sleep(Duration::from_secs(10)).await;
+            // 送り直しても、成功に要る時間が残っていなければ、すぐ知らせる
+            if deadline.saturating_duration_since(Instant::now()) < RETRY_MIN {
+                return Err(ReadError(StatusCode::BAD_GATEWAY, "fix_ai_unreachable"));
+            }
+        }
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .saturating_sub(DEADLINE_MARGIN);
+        if left.is_zero() {
+            return Err(timed_out());
         }
         CALLS.fetch_add(1, Ordering::SeqCst);
         let t0 = Instant::now();
-        let r = http
-            .post(format!("{BASE_URL}/chat/completions"))
-            .bearer_auth(&key)
-            .json(&body)
-            .send()
-            .await;
-        let r = match r {
-            Ok(r) => r,
-            Err(e) => {
+        let sent = tokio::time::timeout(left, async {
+            let r = http
+                .post(format!("{BASE_URL}/chat/completions"))
+                .bearer_auth(&key)
+                .json(&body)
+                .send()
+                .await?;
+            let st = r.status();
+            Ok::<_, reqwest::Error>((st, r.json::<Value>().await))
+        })
+        .await;
+        let (st, v) = match sent {
+            Err(_) => {
+                tracing::warn!(
+                    ms = t0.elapsed().as_millis() as u64,
+                    "fix_from_mtg: MiniMax が時間内に返さない"
+                );
+                return Err(timed_out());
+            }
+            Ok(Err(e)) => {
                 tracing::warn!(error = %e.without_url(), "fix_from_mtg: MiniMax に送れない");
                 continue;
             }
+            Ok(Ok(x)) => x,
         };
-        let st = r.status().as_u16();
-        if !r.status().is_success() {
+        if !st.is_success() {
+            let st = st.as_u16();
             tracing::warn!(status = st, "fix_from_mtg: MiniMax が失敗");
             if matches!(st, 429 | 500 | 502 | 503 | 504) {
                 continue;
             }
             return Err(ReadError(StatusCode::BAD_GATEWAY, "fix_ai_failed"));
         }
-        let Ok(v) = r.json::<Value>().await else {
+        let Ok(v) = v else {
             continue;
         };
         let content = v
@@ -550,17 +711,32 @@ fn strip_think(s: &str) -> String {
     out
 }
 
+/// 試しで、AI の答えと確かめに使った材料を残す（MiniMax を呼ばずに確かめ直すため）。
+#[cfg(test)]
+static TRACE: LazyLock<StdMutex<Option<Value>>> = LazyLock::new(Default::default);
+
 /// 1 件の MTG から修正案を作る（読むだけ。書かない）。
 async fn make(
     service: &JobReadService,
     deal: &str,
     meeting: FixMeeting,
+    deadline: Instant,
 ) -> Result<FixRunResponse, ReadError> {
     let started = Instant::now();
     let (rec, listing_read) =
         tokio::join!(read_recording(&meeting.uuid), read_listings(service, deal));
     let rec = rec?;
-    let (shown, briefs, names) = listing_read?;
+    let (mut shown, mut briefs, names, times) = listing_read?;
+    let after = |id: &str| {
+        let (created, since) = times.get(id).cloned().unwrap_or_default();
+        changed_after(rec.start.as_deref(), created.as_deref(), since.as_deref())
+    };
+    for l in &mut shown {
+        l.changed_after = after(&l.id);
+    }
+    for b in &mut briefs {
+        b.changed_after = after(&b.listing_id);
+    }
     if shown.is_empty() {
         return Err(ReadError(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -588,14 +764,31 @@ async fn make(
             core::build_prompt(&shown, part, (n_parts > 1).then_some((i + 1, n_parts)))
         })
         .collect();
-    let answers = futures::future::join_all(prompts.iter().map(|p| call_ai(p))).await;
+    let answers = futures::future::join_all(prompts.iter().map(|p| call_ai(p, deadline))).await;
     let calls = (CALLS.load(Ordering::SeqCst) - before) as u32;
     for answer in answers {
         let (text, cut) = answer?;
+        let a = core::parse_answer(&text);
+        // 空・断りの文・別の形の答えは「直す所なし」にしない
+        if !a.understood {
+            tracing::warn!(
+                answer_chars = text.chars().count(),
+                broken = a.broken,
+                truncated = cut,
+                "fix_from_mtg: AI の答えを読めない"
+            );
+            return Err(ReadError(
+                StatusCode::BAD_GATEWAY,
+                if cut {
+                    "fix_ai_cut_off"
+                } else {
+                    "fix_ai_bad_answer"
+                },
+            ));
+        }
         truncated |= cut;
-        let (r, b) = core::parse_answer(&text);
-        broken += b;
-        raws.extend(r);
+        broken += a.broken;
+        raws.extend(a.raws);
     }
     let ng = crate::job_gen::handlers::load_ng_rules()
         .map_err(|e| tracing::warn!(error = %e, "fix_from_mtg: 使えない表現の決まりを読めない"))
@@ -605,6 +798,12 @@ async fn make(
         considering,
         dropped,
     } = core::check(&raws, &cues, &masked, &sides, &shown, ng.as_ref());
+    #[cfg(test)]
+    {
+        *TRACE.lock().expect("trace") = Some(json!({
+            "raws": raws, "masked": masked, "sides": sides, "listings": shown,
+        }));
+    }
     tracing::info!(
         proposals = proposals.len(),
         considering = considering.len(),
@@ -731,19 +930,49 @@ fn handoff_file(
                 "listing_body_missing",
             ));
         };
-    let mut list = Vec::new();
+    // 同じ項目の直しは、送った順に重ねる。先の直しで直す元が変わって当てられないものは、黙って捨てずに返す
+    let mut list: Vec<(String, String, String)> = Vec::new();
+    let mut not_applied = Vec::new();
     for c in changes {
         let editable = media != "hrh" || core::editable_hrh_column(&c.field);
-        let Some(now) = row.get(&c.field).filter(|_| editable) else {
+        let Some(now) = row.get(&c.field).filter(|_| editable).cloned() else {
             return Err(ReadError(StatusCode::BAD_REQUEST, "field_unknown"));
         };
-        if now.trim() != c.before.trim() {
-            return Err(ReadError(StatusCode::CONFLICT, "listing_changed"));
+        let i = match list.iter().position(|(f, ..)| *f == c.field) {
+            Some(i) => i,
+            None => {
+                if now.trim() != c.before.trim() {
+                    return Err(ReadError(StatusCode::CONFLICT, "listing_changed"));
+                }
+                // 画面の文と同じく、前後の空白を落とした文に当てる
+                let now = now.trim().to_string();
+                list.push((c.field.clone(), now.clone(), now));
+                list.len() - 1
+            }
+        };
+        match core::apply(&list[i].2, &c.replace_from, &c.replace_to) {
+            Some(after) => list[i].2 = after,
+            None => not_applied.push(json!({
+                "field": c.field, "replace_from": c.replace_from, "replace_to": c.replace_to,
+            })),
         }
-        list.push(json!({"field": c.field, "before": now, "after": c.after}));
-        row.insert(c.field.clone(), c.after.clone());
     }
-    let fields: Vec<&str> = changes.iter().map(|c| c.field.as_str()).collect();
+    if list.iter().all(|(_, before, after)| before == after) {
+        return Err(ReadError(StatusCode::CONFLICT, "change_not_applicable"));
+    }
+    for (field, _, after) in &list {
+        row.insert(field.clone(), after.clone());
+    }
+    let list: Vec<Value> = list
+        .iter()
+        .map(|(field, before, after)| json!({"field": field, "before": before, "after": after}))
+        .collect();
+    let fields: Vec<&str> = changes
+        .iter()
+        .map(|c| c.field.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     Ok(json!({
         "format": "fix-from-mtg/1",
         "note": "媒体・HubSpot には何も送っていません。求人の下書き（手で直した案）に渡すときは、受け取る画面が operation_id と base_revision を付けます。",
@@ -753,6 +982,7 @@ fn handoff_file(
         "row": row,
         "reason": format!("MTG（{}「{}」）で決まったことから直す: {}", meeting.date, meeting.subject, fields.join("・")),
         "changes": list,
+        "not_applied": not_applied,
         "meeting": {"uuid": meeting.uuid, "date": meeting.date, "subject": meeting.subject},
         "accepted_by": email,
         "accepted_at": now_jst(),

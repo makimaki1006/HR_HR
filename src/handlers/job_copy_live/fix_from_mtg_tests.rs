@@ -22,6 +22,7 @@ fn setup() -> (
             ("給与補足".into(), "月給23万円".into()),
             ("応募資格".into(), "経験者".into()),
         ],
+        changed_after: None,
     };
     (cues, sides, masked, vec![listing])
 }
@@ -205,9 +206,13 @@ async fn real_meeting_trial() {
         if std::path::Path::new(&file).exists() {
             continue;
         }
-        match make(&service, deal, meeting).await {
+        let deadline = Instant::now() + RUN_TIMEOUT;
+        match make(&service, deal, meeting, deadline).await {
             Ok(r) => {
                 std::fs::write(&file, serde_json::to_string_pretty(&r).unwrap()).unwrap();
+                if let Some(t) = TRACE.lock().unwrap().take() {
+                    std::fs::write(format!("{file}.trace"), t.to_string()).unwrap();
+                }
                 // 見比べるための文字起こし（伏せる前）も同じ場所に置く
                 if let Ok(rec) = read_recording(uuid.trim()).await {
                     std::fs::write(format!("{file}.vtt"), rec.vtt).unwrap();
@@ -249,7 +254,8 @@ fn handoff_applies_changes_and_refuses_a_changed_listing() {
     let change = |before: &str| HandoffChange {
         field: "給与補足".into(),
         before: before.into(),
-        after: "月給25万円".into(),
+        replace_from: "月給23万円".into(),
+        replace_to: "月給25万円".into(),
     };
     let out = handoff_file(
         &record,
@@ -263,4 +269,479 @@ fn handoff_applies_changes_and_refuses_a_changed_listing() {
     assert_eq!(out["base_body_hash"], crate::job_gen::drafts::hash(body));
     let err = handoff_file(&record, &meeting, &[change("月給22万円")], "t").unwrap_err();
     assert_eq!(err.1, "listing_changed");
+}
+
+#[test]
+fn an_empty_refusing_or_odd_answer_is_not_read_as_no_fix() {
+    assert!(parse_answer("なし").understood);
+    assert!(parse_answer("なし。直す話はありませんでした。").understood);
+    for bad in [
+        "",
+        "   ",
+        "申し訳ありませんが、お手伝いできません。",
+        "{\"status\":\"decided\", \"listing\":",
+    ] {
+        let a = parse_answer(bad);
+        assert!(!a.understood, "{bad:?} {a:?}");
+    }
+    // 配列や ```json の囲みで返っても読む
+    let line = r#"{"status":"decided","listing":"L1","field":"給与補足","from":"a","to":"b","quotes":[{"n":2,"text":"月給は25万円に上げることにしました"}],"why":""}"#;
+    for text in [format!("[{line}]"), format!("```json\n{line}\n```")] {
+        let a = parse_answer(&text);
+        assert!(a.understood && a.raws.len() == 1, "{text} {a:?}");
+    }
+    // 読めない行は数える
+    let a = parse_answer(&format!("{line}\n{{\"status\":"));
+    assert_eq!((a.raws.len(), a.broken, a.understood), (1, 1, true));
+}
+
+#[test]
+fn apply_keeps_other_newlines_deletes_lines_and_appends_after() {
+    // 改行だけ違う文に当てても、ほかの行の改行は消えない
+    let before = "【仕事】\n倉庫の\n仕分け作業\n【時間】\n9時から";
+    assert_eq!(
+        apply(before, "倉庫の 仕分け作業", "倉庫の検品作業").as_deref(),
+        Some("【仕事】\n倉庫の検品作業\n【時間】\n9時から")
+    );
+    // 消すだけ（行ごと）
+    assert_eq!(
+        apply("月給25万円\n※4月入社の方\n賞与あり", "※4月入社の方", "").as_deref(),
+        Some("月給25万円\n賞与あり")
+    );
+    assert_eq!(
+        apply("月給25万円\n※4月入社の方", "※4月入社の方", "").as_deref(),
+        Some("月給25万円")
+    );
+    // 足すのは後ろ（重ねても順は変わらない）
+    let once = apply("月給23万円\n賞与あり", "月給23万円", "月給25万円").unwrap();
+    assert_eq!(
+        apply(&once, "", "昇給年1回").as_deref(),
+        Some("月給25万円\n賞与あり\n昇給年1回")
+    );
+    assert_eq!(apply("月給23万円", "", ""), None);
+    assert_eq!(apply("月給23万円", "月給30万円", "月給35万円"), None);
+}
+
+fn listing(key: &str, id: &str, title: &str, place: &str) -> ListingText {
+    ListingText {
+        key: key.into(),
+        id: id.into(),
+        media: "airwork".into(),
+        title: title.into(),
+        publication: "掲載中".into(),
+        fields: vec![
+            ("求める人材".into(), "経験者".into()),
+            ("勤務地".into(), place.into()),
+        ],
+        changed_after: None,
+    }
+}
+
+fn vtt(lines: &[(&str, &str)]) -> String {
+    let mut s = String::from("WEBVTT\n\n");
+    for (i, (who, text)) in lines.iter().enumerate() {
+        s.push_str(&format!(
+            "{}\n00:{:02}:00.000 --> 00:{:02}:05.000\n{who}: {text}\n\n",
+            i + 1,
+            i,
+            i
+        ));
+    }
+    s
+}
+
+fn run_check(
+    lines: &[(&str, &str)],
+    host: &str,
+    listings: &[ListingText],
+    raws: &[Raw],
+) -> FixChecked {
+    let cues = parse_vtt(&vtt(lines));
+    let sides = sides(&cues, host, &[], &["example.test"]);
+    let masked: Vec<String> = cues.iter().map(|c| mask(&c.text, &[])).collect();
+    check(raws, &cues, &masked, &sides, listings, None)
+}
+
+#[test]
+fn unknown_speakers_refusals_and_no_thanks_are_not_ready() {
+    let l = vec![listing("L1", "1", "倉庫スタッフ", "架空県架空市")];
+    let to_raw = |n: usize, q: &str| Raw {
+        status: "decided".into(),
+        listing: "L1".into(),
+        field: "求める人材".into(),
+        from: "経験者".into(),
+        to: "未経験歓迎".into(),
+        quotes: vec![(n, q.into())],
+        why: String::new(),
+    };
+    // 話し手が分からない（ホストが分からない）
+    let out = run_check(
+        &[
+            ("甲", "求人の応募資格を未経験歓迎に変えましょう"),
+            ("乙", "はい、それでお願いします"),
+        ],
+        "",
+        &l,
+        &[to_raw(2, "はい、それでお願いします")],
+    );
+    let p = &out.proposals[0];
+    assert_eq!(p.state, FixState::Check);
+    assert!(
+        p.reasons.iter().any(|r| r.contains("分かりません")),
+        "{:?}",
+        p.reasons
+    );
+    // お客様が断った発言を根拠にした
+    let out = run_check(
+        &[
+            ("甲", "求人の応募資格を未経験歓迎に変えましょうか"),
+            ("乙", "いや、応募資格は変えないでください"),
+        ],
+        "甲",
+        &l,
+        &[to_raw(2, "応募資格は変えないでください")],
+    );
+    assert_eq!(out.proposals[0].state, FixState::Check);
+    assert!(out.proposals[0]
+        .reasons
+        .iter()
+        .any(|r| r.contains("変えないで")));
+    // 弊社の提案に「いえ、今のままで大丈夫です」
+    let out = run_check(
+        &[
+            ("甲", "求人の応募資格を未経験歓迎に変えてはどうでしょうか"),
+            ("乙", "いえ、今のままで大丈夫です"),
+        ],
+        "甲",
+        &l,
+        &[to_raw(1, "応募資格を未経験歓迎に変えてはどうでしょうか")],
+    );
+    assert_eq!(
+        out.proposals[0].state,
+        FixState::Check,
+        "{:?}",
+        out.proposals[0].reasons
+    );
+    assert!(out.proposals[0]
+        .reasons
+        .iter()
+        .any(|r| r.contains("断る言葉")));
+    // 弊社の提案に「はい、それでお願いします」は、お客様が決めたことにする
+    let out = run_check(
+        &[
+            ("甲", "求人の応募資格を未経験歓迎に変えてはどうでしょうか"),
+            ("乙", "はい、それでお願いします"),
+        ],
+        "甲",
+        &l,
+        &[to_raw(1, "応募資格を未経験歓迎に変えてはどうでしょうか")],
+    );
+    assert_eq!(
+        out.proposals[0].state,
+        FixState::Ready,
+        "{:?}",
+        out.proposals[0].reasons
+    );
+}
+
+#[test]
+fn a_fix_for_another_place_is_not_ready() {
+    let l = vec![
+        listing("L1", "1", "整備スタッフ", "架空県北野市"),
+        listing("L2", "2", "整備スタッフ", "架空県南野市"),
+    ];
+    let raw = |key: &str| Raw {
+        status: "decided".into(),
+        listing: key.into(),
+        field: "求める人材".into(),
+        from: "経験者".into(),
+        to: "未経験歓迎".into(),
+        quotes: vec![(2, "北野は未経験者に広げる求人にします".into())],
+        why: String::new(),
+    };
+    let lines = [
+        ("甲", "北野の求人のお話です"),
+        ("乙", "北野は未経験者に広げる求人にします"),
+    ];
+    let out = run_check(&lines, "甲", &l, &[raw("L1"), raw("L2")]);
+    let by: BTreeMap<&str, &FixProposal> = out
+        .proposals
+        .iter()
+        .map(|p| (p.listing_id.as_str(), p))
+        .collect();
+    assert_eq!(by["1"].state, FixState::Ready, "{:?}", by["1"].reasons);
+    assert_eq!(by["2"].state, FixState::Check);
+    assert!(by["2"].reasons.iter().any(|r| r.contains("北野")));
+    // どちらの勤務地か分からない
+    let out = run_check(
+        &[
+            ("甲", "求人の応募資格の話です"),
+            ("乙", "未経験者に広げる求人にします"),
+        ],
+        "甲",
+        &l,
+        &[Raw {
+            quotes: vec![(2, "未経験者に広げる求人にします".into())],
+            ..raw("L1")
+        }],
+    );
+    assert_eq!(out.proposals[0].state, FixState::Check);
+}
+
+#[test]
+fn deletions_dropped_quotes_markers_and_later_changes_are_shown() {
+    let (cues, sides, masked, mut listings) = setup();
+    listings[0].fields[0].1 = "月給23万円\n※4月入社".into();
+    let mut del = raw(
+        "decided",
+        "給与補足",
+        "※4月入社",
+        "",
+        2,
+        "求人の月給は25万円に上げることにしました",
+    );
+    let out = check(&[del.clone()], &cues, &masked, &sides, &listings, None);
+    assert_eq!(out.proposals[0].after.as_deref(), Some("月給23万円"));
+    assert_eq!(
+        out.proposals[0].state,
+        FixState::Ready,
+        "{:?}",
+        out.proposals[0].reasons
+    );
+    // 引用の一部が作り話
+    del.quotes.push((2, "賞与は年4回にすると決めました".into()));
+    let out = check(&[del.clone()], &cues, &masked, &sides, &listings, None);
+    assert_eq!(out.proposals[0].state, FixState::Check);
+    assert_eq!(
+        out.proposals[0].dropped_quotes,
+        ["賞与は年4回にすると決めました"]
+    );
+    // 「（L1 と同じ）」
+    let marker = raw(
+        "decided",
+        "給与補足",
+        "（L1 と同じ）",
+        "月給25万円",
+        2,
+        "求人の月給は25万円に上げることにしました",
+    );
+    let out = check(&[marker], &cues, &masked, &sides, &listings, None);
+    assert_eq!(out.proposals[0].state, FixState::Check);
+    // MTG のあとに変わった求人
+    listings[0].changed_after = Some("この求人の本文は MTG のあと（12/05）に変わっています".into());
+    let out = check(&[del], &cues, &masked, &sides, &listings, None);
+    assert!(out.proposals[0].reasons.iter().any(|r| r.contains("12/05")));
+}
+
+#[test]
+fn listing_changes_after_the_meeting_are_named() {
+    use super::*;
+    let start = Some("2026-12-04T01:00:00Z");
+    assert!(changed_after(start, Some("2026-12-04T03:00:00Z"), None)
+        .unwrap()
+        .contains("作られて"));
+    assert!(changed_after(
+        start,
+        Some("2026-11-01T00:00:00Z"),
+        Some("2026-12-05T00:00:00Z")
+    )
+    .unwrap()
+    .contains("12/05"));
+    assert_eq!(
+        changed_after(
+            start,
+            Some("2026-11-01T00:00:00Z"),
+            Some("2026-11-02T00:00:00Z")
+        ),
+        None
+    );
+    // 同じ値の書き直しは変更に数えない
+    let h = serde_json::json!([
+        {"timestamp":"2026-12-06T00:00:00Z","value":"b"},
+        {"timestamp":"2026-12-02T00:00:00Z","value":"b"},
+        {"timestamp":"2026-11-01T00:00:00Z","value":"a"}
+    ]);
+    assert_eq!(value_since(&h).as_deref(), Some("2026-12-02T00:00:00Z"));
+}
+
+#[test]
+fn two_fixes_to_one_field_make_the_same_text_as_the_screen() {
+    use super::*;
+    let body = "仕事内容：事務\n給与補足：月給23万円\n賞与あり\n";
+    let record = Record {
+        id: "7".into(),
+        properties: [
+            ("id_hrhakkaa".to_string(), Some("1".to_string())),
+            ("hrh_kyuujinhyou_honbun".to_string(), Some(body.to_string())),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let meeting = FixMeeting {
+        uuid: "u".into(),
+        date: "2026-12-01".into(),
+        at: String::new(),
+        subject: "定例".into(),
+        host: String::new(),
+        minutes: String::new(),
+        mtg_type: String::new(),
+        link_certainty: "高".into(),
+    };
+    let before = super::super::hrh_copy::fields84(body)["給与補足"].clone();
+    let ch = |from: &str, to: &str| HandoffChange {
+        field: "給与補足".into(),
+        before: before.clone(),
+        replace_from: from.into(),
+        replace_to: to.into(),
+    };
+    let out = handoff_file(
+        &record,
+        &meeting,
+        &[
+            ch("月給23万円", "月給25万円"),
+            ch("", "昇給年1回"),
+            ch("月給23万円", "月給24万円"),
+        ],
+        "t",
+    )
+    .unwrap();
+    let want = apply(
+        &apply(&before, "月給23万円", "月給25万円").unwrap(),
+        "",
+        "昇給年1回",
+    )
+    .unwrap();
+    assert_eq!(out["row"]["給与補足"], want.as_str());
+    assert!(want.ends_with("\n昇給年1回"), "{want}");
+    // 先の直しで直す元が変わった直しは、黙って捨てずに返す
+    assert_eq!(out["not_applied"][0]["replace_to"], "月給24万円");
+}
+
+/// ログインなしは 401、テスター以外・社外・要求元の印なしは 403（3 つの API とも）。
+#[tokio::test]
+async fn the_three_routes_are_for_testers_only() {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    use tower_sessions::{MemoryStore, SessionManagerLayer};
+    for (email, listed, header, status, code) in [
+        (None, false, true, 401, "login_required"),
+        (
+            Some("one@f-a-c.co.jp"),
+            false,
+            true,
+            403,
+            "consulting_tester_only",
+        ),
+        (Some("one@f-a-c.co.jp"), true, false, 403, "csrf_required"),
+        (
+            Some("one@example.invalid"),
+            true,
+            true,
+            403,
+            "job_copy_access_denied",
+        ),
+    ] {
+        let mut state = crate::handlers::admin::contract_tests::test_state(None);
+        let config = &mut Arc::get_mut(&mut state).unwrap().config;
+        config.allowed_domains = vec!["f-a-c.co.jp".into()];
+        if let (true, Some(email)) = (listed, email) {
+            config.consulting_testers =
+                crate::auth::consulting_testers::ConsultingTesters::from_list(email);
+        }
+        let app = super::super::router()
+            .layer(axum::middleware::from_fn(
+                move |session: Session,
+                      req: axum::extract::Request,
+                      next: axum::middleware::Next| async move {
+                    if let Some(email) = email {
+                        session.insert(SESSION_USER_KEY, email).await.unwrap();
+                        session
+                            .insert(SESSION_LOGIN_METHOD_KEY, LOGIN_METHOD_GOOGLE_OIDC)
+                            .await
+                            .unwrap();
+                    }
+                    next.run(req).await
+                },
+            ))
+            .layer(SessionManagerLayer::new(MemoryStore::default()))
+            .with_state(state);
+        for (method, path, body) in [
+            ("GET", "/api/fix-from-mtg/meetings?deal=1", None),
+            (
+                "POST",
+                "/api/fix-from-mtg/run",
+                Some(json!({"deal_id":"1","uuid":"u"})),
+            ),
+            (
+                "POST",
+                "/api/fix-from-mtg/handoff",
+                Some(json!({"deal_id":"1","listing_id":"2","meeting_uuid":"u","changes":[]})),
+            ),
+        ] {
+            let mut req = Request::builder().method(method).uri(path);
+            if body.is_some() {
+                req = req.header("content-type", "application/json");
+            }
+            if header {
+                req = req.header("x-requested-with", "fetch");
+            }
+            let res = app
+                .clone()
+                .oneshot(
+                    req.body(Body::from(body.map(|b| b.to_string()).unwrap_or_default()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status().as_u16(), status, "{path} {email:?}");
+            let bytes = axum::body::to_bytes(res.into_body(), 10_000).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap()["code"],
+                code,
+                "{path}"
+            );
+        }
+    }
+}
+
+/// 試しで残した AI の答えを、いまの確かめ方で確かめ直す（明示実行だけ。MiniMax・HubSpot・Zoom を呼ばない）。
+/// FIX_TRIAL_OUT のフォルダの `*.json.trace` と `*.json.vtt` を読み、`*.recheck.json` に書く。
+#[test]
+#[ignore]
+fn recheck_saved_trial() {
+    use super::*;
+    let dir = std::env::var("FIX_TRIAL_OUT").expect("FIX_TRIAL_OUT");
+    for e in std::fs::read_dir(&dir).unwrap().flatten() {
+        let path = e.path().display().to_string();
+        let Some(base) = path.strip_suffix(".trace") else {
+            continue;
+        };
+        let t: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let vtt = std::fs::read_to_string(format!("{base}.vtt")).unwrap();
+        let cues = parse_vtt(&vtt);
+        let raws: Vec<Raw> = serde_json::from_value(t["raws"].clone()).unwrap();
+        let masked: Vec<String> = serde_json::from_value(t["masked"].clone()).unwrap();
+        let sides: BTreeMap<String, Side> = serde_json::from_value(t["sides"].clone()).unwrap();
+        let listings: Vec<ListingText> = serde_json::from_value(t["listings"].clone()).unwrap();
+        let ng = crate::job_gen::handlers::load_ng_rules().ok();
+        let out = check(&raws, &cues, &masked, &sides, &listings, ng.as_ref());
+        let base_name = base.strip_suffix(".json").unwrap();
+        std::fs::write(
+            format!("{base_name}.recheck.json"),
+            serde_json::to_string_pretty(&out).unwrap(),
+        )
+        .unwrap();
+        eprintln!(
+            "{base_name}: すぐ使える {} / 確かめて {}",
+            out.proposals
+                .iter()
+                .filter(|p| p.state == FixState::Ready)
+                .count(),
+            out.proposals
+                .iter()
+                .filter(|p| p.state == FixState::Check)
+                .count()
+        );
+    }
 }

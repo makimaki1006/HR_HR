@@ -19,4 +19,8 @@ after: string | null,
 /**
  * AI が書いた、置き換える元と新しい文。
  */
-replace_from: string, replace_to: string, why: string, quotes: Array<FixQuote>, };
+replace_from: string, replace_to: string, why: string, quotes: Array<FixQuote>, 
+/**
+ * AI が根拠に挙げたが、文字起こしに無かったので捨てた引用。
+ */
+dropped_quotes: Array<string>, };

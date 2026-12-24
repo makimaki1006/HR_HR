@@ -4,4 +4,8 @@ export type FixListingBrief = { listing_id: string, title: string, media: string
 /**
  * AI に見せたか（掲載中から上限まで）。
  */
-shown: boolean, };
+shown: boolean, 
+/**
+ * MTG のあとに作られた・本文が変わった求人なら、その説明。
+ */
+changed_after: string | null, };
