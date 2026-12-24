@@ -129,8 +129,44 @@ pub fn near_limit(jump_mb: u64) -> Option<(u64, u64)> {
         return None;
     }
     crate::mem_watch::trim_now();
-    let (used, _) = crate::mem_watch::anon_in_use()?;
+    let (used, _) = mem_in_use()?;
     (used + (jump_mb << 20) > limit).then_some((used, limit))
+}
+
+/// 夜の更新が数えるメモリ: 匿名メモリと、一時ファイルが tmpfs のときに使う共有メモリ (cgroup の shmem)。
+/// 一時ファイルが disk にあれば shmem はほぼ 0 なので、いつも足す。Linux 以外では None
+pub fn mem_in_use() -> Option<(u64, &'static str)> {
+    let (anon, place) = crate::mem_watch::anon_in_use()?;
+    Some(match crate::mem_watch::shmem_in_use() {
+        Some(sh) if place == "cgroup_anon" => (anon + sh, "cgroup_anon+shmem"),
+        _ => (anon, place),
+    })
+}
+
+/// 一時ファイルの置き場 (`std::env::temp_dir()`) の種類 (`/proc/mounts` の、一番長く一致する置き場の種類)。
+/// 読めなければ None (Linux 以外)
+pub fn temp_dir_fstype() -> Option<String> {
+    let mounts = std::fs::read_to_string("/proc/mounts").ok()?;
+    let dir = std::env::temp_dir();
+    let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+    fstype_of(&mounts, &dir.to_string_lossy())
+}
+
+fn fstype_of(mounts: &str, path: &str) -> Option<String> {
+    mounts
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let _dev = it.next()?;
+            let at = it.next()?.replace("\\040", " ");
+            let ty = it.next()?;
+            let inside = path == at
+                || at == "/"
+                || path.starts_with(&format!("{}/", at.trim_end_matches('/')));
+            inside.then(|| (at.len(), ty.to_string()))
+        })
+        .max_by_key(|(n, _)| *n)
+        .map(|(_, t)| t)
 }
 
 /// 段の中の区切り。測れる所 (Linux) では、その時点の匿名メモリを添えて info で出す
@@ -658,4 +694,16 @@ pub async fn build_c1(
     out.hubspot_requests = hs.requests;
     out.took_secs = started.elapsed().as_secs();
     Ok(out)
+}
+
+#[cfg(test)]
+mod temp_fs_tests {
+    #[test]
+    fn 一時ファイルの置き場の種類は一番長く一致する所() {
+        let m = "overlay / overlay rw 0 0\ntmpfs /tmp tmpfs rw 0 0\n/dev/x /data ext4 rw 0 0\n";
+        assert_eq!(super::fstype_of(m, "/tmp").as_deref(), Some("tmpfs"));
+        assert_eq!(super::fstype_of(m, "/tmp/a").as_deref(), Some("tmpfs"));
+        assert_eq!(super::fstype_of(m, "/tmpx").as_deref(), Some("overlay"));
+        assert_eq!(super::fstype_of(m, "/var/tmp").as_deref(), Some("overlay"));
+    }
 }

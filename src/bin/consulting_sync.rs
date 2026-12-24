@@ -21,6 +21,12 @@
 //! CS_日次状態 も読む。社内のドメインは `CONSULTING_INTERNAL_DOMAINS` (カンマ区切り)。Zoom の鍵は C2 と同じ。
 //! `--c3-dump` は作った 3 枚と、読み直したメールの読みを出す (件名が入るので、リポジトリの外に置く)。
 //!
+//! `--nightly [--nightly-dump 出力.json] [--trial-write]`: 夜の更新と同じ流れで作る。`--trial-write` のときだけ、
+//! 画面とつながない写しのシート (`CONSULTING_SYNC_TRIAL_SPREADSHEET_ID`) から読み、そのシートに書く
+//! (書く段の時間とメモリを出す)。写しの ID が `SPREADSHEET_ID`・`CONSULTING_SPREADSHEET_ID`・
+//! `CONSULTING_WRITE_SPREADSHEET_ID`・`SALES_KPI_SYNC_SPREADSHEET_ID` のどれかと同じとき、`SPREADSHEET_ID` が
+//! 未設定 (比べられない) のときは書かずに止める。メモリは Linux でだけ測れる (Mac では出ない)。
+//!
 //! いまは C1 (CS_取引・CS_顧客・CS_担当履歴・CS_プロパティ履歴)。シートには書かない。
 //! `--dump` は作った表を JSON に出す (実データが入るので、リポジトリの外に置く)。環境変数は `HUBSPOT_ACCESS_TOKEN`。
 
@@ -56,7 +62,8 @@ async fn main() {
                 .date_naive()
         });
     if args.iter().any(|a| a == "--nightly") {
-        run_nightly(&hubspot, value("--nightly-dump")).await;
+        let trial = args.iter().any(|a| a == "--trial-write");
+        run_nightly(&hubspot, value("--nightly-dump"), trial).await;
         return;
     }
     let c2 = args.iter().any(|a| a == "--c2");
@@ -137,16 +144,31 @@ const META: &str = "CS_メタ";
 
 /// 夜の更新と同じ流れで作る (読むだけ。シートには書かない)。読む先は書き先と同じ決め方
 /// (`CONSULTING_WRITE_SPREADSHEET_ID` → `CONSULTING_SPREADSHEET_ID` → `SPREADSHEET_ID`)
-async fn run_nightly(hubspot: &rust_dashboard::hubspot::HubSpotClient, dump: Option<String>) {
+async fn run_nightly(
+    hubspot: &rust_dashboard::hubspot::HubSpotClient,
+    dump: Option<String>,
+    trial: bool,
+) {
     use rust_dashboard::consulting_sync::{nightly, writer};
     // 段の始まりを時刻つきで出す (メモリを外から測るときの目印)
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter("rust_dashboard::consulting_sync=info,consulting_sync::mark=debug")
         .try_init();
-    let Some(id) = rust_dashboard::db::sheets_client::consulting_write_spreadsheet_id() else {
-        eprintln!("シートの設定がありません");
-        std::process::exit(2)
+    let id = if trial {
+        match trial_sheet(|k| std::env::var(k).ok()) {
+            Ok(id) => id,
+            Err(e) => {
+                eprintln!("試し書きをしません: {e}");
+                std::process::exit(2)
+            }
+        }
+    } else {
+        let Some(id) = rust_dashboard::db::sheets_client::consulting_write_spreadsheet_id() else {
+            eprintln!("シートの設定がありません");
+            std::process::exit(2)
+        };
+        id
     };
     let Some(sa) = rust_dashboard::handlers::portal_test::google::GoogleSa::from_env() else {
         eprintln!("GOOGLE_SA_KEY_B64 が読めません");
@@ -165,7 +187,7 @@ async fn run_nightly(hubspot: &rust_dashboard::hubspot::HubSpotClient, dump: Opt
             .collect()
     };
     let cfg = nightly::Config {
-        live: false,
+        live: trial,
         spreadsheet_id: id.clone(),
         internal_domains: list("CONSULTING_INTERNAL_DOMAINS")
             .into_iter()
@@ -201,6 +223,34 @@ async fn run_nightly(hubspot: &rust_dashboard::hubspot::HubSpotClient, dump: Opt
                 b.zoom_requests,
                 started.elapsed().as_secs()
             );
+            if trial {
+                if !b.blockers.is_empty() {
+                    println!("[trial write] 書いてはいけない理由があるので書きません");
+                    std::process::exit(1)
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60 * 60);
+                let (r, secs, peak) = nightly::measure_write(writer::commit(
+                    &api,
+                    &b.plan,
+                    chrono::Utc::now(),
+                    Some(deadline),
+                ))
+                .await;
+                let peak = peak.map_or("測れません (Linux 以外)".to_string(), |p| {
+                    format!("{} MB", p >> 20)
+                });
+                match r {
+                    Ok(r) => println!(
+                        "[trial write] status=ok tables={} peak_cells={} write_secs={secs} peak_mem={peak}",
+                        r.written.len(),
+                        r.peak_cells
+                    ),
+                    Err(e) => {
+                        println!("[trial write] status=failed write_secs={secs} peak_mem={peak} error={e}");
+                        std::process::exit(1)
+                    }
+                }
+            }
             if let Some(path) = dump {
                 // 表を複製せずに 1 枚ずつ書く (書き出しでメモリを増やさない)
                 use std::io::Write;
@@ -237,6 +287,70 @@ async fn run_nightly(hubspot: &rust_dashboard::hubspot::HubSpotClient, dump: Opt
             println!("[nightly result] status=failed error={e}");
             std::process::exit(1)
         }
+    }
+}
+
+/// 試し書きの写しのシート。画面・ほかの同期が読むシートと同じなら断る
+fn trial_sheet(get: impl Fn(&str) -> Option<String>) -> Result<String, String> {
+    let get = |k: &str| {
+        get(k)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let Some(id) = get("CONSULTING_SYNC_TRIAL_SPREADSHEET_ID") else {
+        return Err("CONSULTING_SYNC_TRIAL_SPREADSHEET_ID が未設定".into());
+    };
+    if get("SPREADSHEET_ID").is_none() {
+        return Err("SPREADSHEET_ID が未設定で、本番のシートと比べられません".into());
+    }
+    for k in [
+        "SPREADSHEET_ID",
+        "CONSULTING_SPREADSHEET_ID",
+        "CONSULTING_WRITE_SPREADSHEET_ID",
+        "SALES_KPI_SYNC_SPREADSHEET_ID",
+    ] {
+        if get(k).as_deref() == Some(id.as_str()) {
+            return Err(format!(
+                "写しの ID が {k} と同じ (本番のシートには書きません)"
+            ));
+        }
+    }
+    Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn 試し書きは本番のシートを断る() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert!(super::trial_sheet(env(&[("SPREADSHEET_ID", "a")])).is_err());
+        assert!(super::trial_sheet(env(&[("CONSULTING_SYNC_TRIAL_SPREADSHEET_ID", "t")])).is_err());
+        assert!(super::trial_sheet(env(&[
+            ("CONSULTING_SYNC_TRIAL_SPREADSHEET_ID", "a"),
+            ("SPREADSHEET_ID", "a")
+        ]))
+        .is_err());
+        assert!(super::trial_sheet(env(&[
+            ("CONSULTING_SYNC_TRIAL_SPREADSHEET_ID", "c"),
+            ("SPREADSHEET_ID", "a"),
+            ("CONSULTING_SPREADSHEET_ID", "c")
+        ]))
+        .is_err());
+        assert_eq!(
+            super::trial_sheet(env(&[
+                ("CONSULTING_SYNC_TRIAL_SPREADSHEET_ID", "t"),
+                ("SPREADSHEET_ID", "a")
+            ]))
+            .as_deref(),
+            Ok("t")
+        );
     }
 }
 

@@ -4,9 +4,19 @@
 //! (それ以外は作って数えるだけ)。書き先は `CONSULTING_SPREADSHEET_ID` の専用のシートだけで、無いとき・
 //! `SPREADSHEET_ID` (今の共通のシート) と同じとき・書き先だけ別 (`CONSULTING_WRITE_SPREADSHEET_ID`) のときは始めない。
 //!
-//! 時刻: 日本時間の火〜土の 2:00 (Python の夜の更新は月〜金の 21:30 で、同じ夜を受け持つ)。
-//! 営業KPI の同期 (6:30・18:00) とコンサルKPI の台帳 (4:30) に重ならないよう、始めるのは 3:00 まで、
-//! 読み取りと組み立ては 80 分で打ち切る。失敗したら 15 分あけて 3 回まで。
+//! 時刻: 日本時間の火〜土の 2:00〜3:30 に始める (Python の夜の更新は月〜金の 21:30 で、同じ夜を受け持つ)。
+//! 営業KPI の同期 (6:30・18:00) とコンサルKPI の台帳 (4:30) に重ならないよう、読み取りと組み立ては 80 分か 4:05 の
+//! 早い方で打ち切り、書く段は 4:20 を過ぎたら次の表に進まず戻す。
+//!
+//! やり直し: 間隔は前の回が終わった時刻から 15 分 (書いてはいけない理由で止めた回は 45 分)、1 晩 3 回まで。
+//! - 始める前にアプリのメモリを測り、上限まで `CONSULTING_SYNC_MEM_HEADROOM_MB` (既定 800MB) の空きが無ければ始めない
+//!   (回数に数えない。空いたら同じ時間帯の中で始める)。
+//! - メモリで止めた回のあとは、アプリの量がそのときより 200MB 以上減るまで始めない。
+//! - 書いてはいけない理由で止めた回のあと、次の回も同じ理由で止まったら、その夜はもう始めない。
+//!
+//! 途中で止まった書き込み: 起動したとき (時刻・曜日によらない) と、書く途中で戻せなかったあと・別の起動が書いていたあとは
+//! 15 分おきに、残ったロックを見て戻す (`writer::recover`)。ロックには起動ごとの印と最後の更新時刻があり、
+//! 入れ替えで新旧 2 つの起動が重なる間は、別の起動のロックを 30 分は触らない。
 //!
 //! 1 回の流れ: 専用のシートの `CS_` のタブを全部読む → C1 → C2 → C4 (C3 を含む) → 書く表・`CS_メタ`・
 //! `CS_日次状態` を作る → 書く (`writer::commit`) → 画面が覚えた表を捨てる。
@@ -33,10 +43,24 @@ use crate::hubspot::{HubSpotClient, HubSpotError};
 pub const META: &str = "CS_メタ";
 const AT: (u32, u32) = (2, 0);
 /// これより後には始めない
-const LAST_START: (u32, u32) = (3, 0);
+const LAST_START: (u32, u32) = (3, 30);
+/// 読み取りと組み立てはこの時刻で打ち切る (80 分より早ければ)
+const BUILD_END: (u32, u32) = (4, 5);
+/// 書く段はこの時刻を過ぎたら次の表に進まない (4:30 の台帳の前に終える)
+const WRITE_END: (u32, u32) = (4, 20);
+/// やり直しの間隔 (前の回が終わった時刻から)
 const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
+/// 書いてはいけない理由で止めた回のあとの間隔
+const RETRY_AFTER_BLOCKED: Duration = Duration::from_secs(45 * 60);
 const MAX_ATTEMPTS: u32 = 3;
 const BUILD_LIMIT: Duration = Duration::from_secs(80 * 60);
+/// 残ったロックを見直す間隔 (戻せなかったあと・別の起動が書いていたあと)
+const RECOVER_EVERY: Duration = Duration::from_secs(15 * 60);
+/// 始める前に要る空き (MB)。夜の更新が足す分の目安
+const HEADROOM_ENV: &str = "CONSULTING_SYNC_MEM_HEADROOM_MB";
+const HEADROOM_DEFAULT_MB: u64 = 800;
+/// メモリで止めた回のあと、アプリの量がこれだけ減るまで始めない (MB)
+const MEM_RETRY_DROP_MB: u64 = 200;
 
 fn jst() -> FixedOffset {
     FixedOffset::east_opt(9 * 3600).expect("日本時間")
@@ -106,7 +130,17 @@ impl Config {
     }
 }
 
-/// 今が始めてよい時刻か (曜日・2:00〜3:00)
+/// `from` から、その日 (日本時間) の `at` までの長さ。過ぎていれば 0
+fn until(from: DateTime<Utc>, at: (u32, u32)) -> Duration {
+    let local = from.with_timezone(&jst());
+    let end = jst()
+        .from_local_datetime(&local.date_naive().and_time(hm(at)))
+        .single()
+        .expect("時刻");
+    (end - local).to_std().unwrap_or(Duration::ZERO)
+}
+
+/// 今が始めてよい時刻か (曜日・2:00〜3:30)
 pub fn in_window(now: DateTime<FixedOffset>) -> bool {
     runs_on(now.date_naive()) && now.time() >= hm(AT) && now.time() < hm(LAST_START)
 }
@@ -131,6 +165,10 @@ pub enum NightlyError {
     Transient(String),
     /// 書かずに止めた
     Stopped(String),
+    /// 書いてはいけない理由があるので書かずに止めた
+    Blocked(Vec<String>),
+    /// メモリが上限を超えたので止めた (始めたときのアプリの量)
+    OverMemory { message: String, at_start: u64 },
     /// 書く途中で止まり、元に戻せなかった (ロックと控えのタブが残っている)
     Broken(String),
 }
@@ -138,8 +176,12 @@ pub enum NightlyError {
 impl std::fmt::Display for NightlyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            NightlyError::Transient(m) | NightlyError::Stopped(m) | NightlyError::Broken(m) => {
-                write!(f, "{m}")
+            NightlyError::Transient(m)
+            | NightlyError::Stopped(m)
+            | NightlyError::Broken(m)
+            | NightlyError::OverMemory { message: m, .. } => write!(f, "{m}"),
+            NightlyError::Blocked(b) => {
+                write!(f, "書いてはいけない理由があります: {}", b.join(" / "))
             }
         }
     }
@@ -703,14 +745,19 @@ pub async fn run_once(
     let api = GoogleSheets::new(sa, cfg.spreadsheet_id.clone());
     let started = Utc::now();
     let limit = mem_stop_bytes(std::env::var(MEM_STOP_ENV).ok().as_deref());
+    let at_start = super::mem_in_use().map(|(u, _)| u).unwrap_or(0);
     // 待たずに一気に増える所の手前でも、同じ上限で確かめる (`super::near_limit`)
     let _armed = super::ArmedLimit::new(limit);
+    let build_limit = BUILD_LIMIT.min(until(started, BUILD_END));
     let built = tokio::select! {
-        r = tokio::time::timeout(BUILD_LIMIT, build(cfg, &api, hubspot, zoom, started)) => r
+        r = tokio::time::timeout(build_limit, build(cfg, &api, hubspot, zoom, started)) => r
             .map_err(|_| {
-                NightlyError::Transient("読み取りと組み立てが 80 分で終わりませんでした".into())
+                NightlyError::Transient(format!(
+                    "読み取りと組み立てが {} 分で終わりませんでした",
+                    build_limit.as_secs() / 60
+                ))
             })??,
-        (used, place) = over_memory(limit, crate::mem_watch::anon_in_use) => {
+        (used, place) = over_memory(limit, super::mem_in_use) => {
             // ここで返ると、組み立て中の値は build ごと捨てられる
             tracing::error!(
                 used_mb = used / MB,
@@ -718,11 +765,10 @@ pub async fn run_once(
                 measured = place,
                 "consulting sync: メモリが上限を超えたので夜の更新だけを止めます (前の表のまま)"
             );
-            return Err(NightlyError::Stopped(format!(
-                "メモリが {} MB を超えました ({} MB)",
-                limit / MB,
-                used / MB
-            )));
+            return Err(NightlyError::OverMemory {
+                message: format!("メモリが {} MB を超えました ({} MB)", limit / MB, used / MB),
+                at_start,
+            });
         }
     };
     for w in &built.warnings {
@@ -742,14 +788,24 @@ pub async fn run_once(
         for b in &built.blockers {
             tracing::warn!(blocker = %b, "consulting sync: 書かない理由");
         }
-        return Err(NightlyError::Stopped(
-            "書いてはいけない理由があります".into(),
-        ));
+        return Err(NightlyError::Blocked(built.blockers.clone()));
     }
     if !cfg.live {
         return Ok(());
     }
-    let result = writer::commit(&api, &built.plan, Utc::now()).await;
+    let deadline = std::time::Instant::now() + until(Utc::now(), WRITE_END);
+    let (result, write_secs, write_peak) = measure_write(writer::commit(
+        &api,
+        &built.plan,
+        Utc::now(),
+        Some(deadline),
+    ))
+    .await;
+    tracing::info!(
+        write_secs,
+        peak_mb = write_peak.map(|p| p / MB),
+        "consulting sync: 書く段の時間とメモリ"
+    );
     // 書けても、戻しても、画面は次に開いた人がシートを読み直す
     crate::handlers::cs_dashboard::forget_cached_sheets().await;
     match result {
@@ -766,6 +822,28 @@ pub async fn run_once(
         Err(e @ WriteError::Google { .. }) => Err(NightlyError::Transient(e.to_string())),
         Err(e) => Err(NightlyError::Stopped(e.to_string())),
     }
+}
+
+/// 書く段の時間 (秒) と、その間のメモリの最大 (2 秒おき。測れない所では None)
+pub async fn measure_write<T>(fut: impl std::future::Future<Output = T>) -> (T, u64, Option<u64>) {
+    let t0 = std::time::Instant::now();
+    let peak = std::cell::Cell::new(super::mem_in_use().map(|(u, _)| u));
+    let sample = async {
+        loop {
+            tokio::time::sleep(MEM_CHECK_EVERY).await;
+            if let Some((u, _)) = super::mem_in_use() {
+                peak.set(Some(peak.get().map_or(u, |p| p.max(u))));
+            }
+        }
+    };
+    let out = tokio::select! {
+        v = fut => v,
+        _ = sample => unreachable!(),
+    };
+    if let Some((u, _)) = super::mem_in_use() {
+        peak.set(Some(peak.get().map_or(u, |p| p.max(u))));
+    }
+    (out, t0.elapsed().as_secs(), peak.get())
 }
 
 // ------------------------------------------------------------------ メモリの上限
@@ -825,14 +903,116 @@ impl Drop for Guard {
     }
 }
 
+/// 前の回がどう終わったか (次に始めてよいかを決める)
+#[derive(Debug, Clone, PartialEq)]
+enum Ended {
+    Other,
+    Blocked(Vec<String>),
+    /// メモリで止めた。始めたときのアプリの量
+    Memory(u64),
+}
+
+#[derive(Debug, Clone)]
+struct Tries {
+    day: NaiveDate,
+    n: u32,
+    /// 前の回が終わった時刻
+    ended: std::time::Instant,
+    last: Ended,
+    /// 書いてはいけない理由で 2 回続けて同じ理由で止まった。この夜はもう始めない
+    give_up: bool,
+}
+
 #[derive(Default)]
 struct Worker {
     /// 済んだ日 (シートの through で決めたか、この起動で済ませた)
     done: Option<NaiveDate>,
-    /// その日の試した回数と最後の時刻
-    tries: Option<(NaiveDate, u32, std::time::Instant)>,
-    /// 書く途中で戻せなかった。人が直すまで書かない
+    tries: Option<Tries>,
+    /// 書く途中で戻せなかった。残りを戻せるまで書かない
     broken: bool,
+    /// 次に残ったロックを見る時刻
+    recover_due: Option<std::time::Instant>,
+    /// 空きが足りないと最後に知らせた時刻 (10 分に 1 回まで)
+    short_logged: Option<std::time::Instant>,
+}
+
+/// 始めてよいか (時刻・回数・前の回の終わり方・今のアプリの量)。`used` は測れないとき None
+#[derive(Debug, PartialEq)]
+enum Gate {
+    Go,
+    Wait,
+    /// 空きが足りない (回数に数えない)
+    Short {
+        used: u64,
+        limit: u64,
+        need: u64,
+    },
+}
+
+fn gate(
+    tries: Option<&Tries>,
+    today: NaiveDate,
+    now: std::time::Instant,
+    used: Option<u64>,
+    limit: u64,
+    need: u64,
+) -> Gate {
+    if let Some(t) = tries.filter(|t| t.day == today) {
+        if t.give_up || t.n >= MAX_ATTEMPTS {
+            return Gate::Wait;
+        }
+        let wait = match t.last {
+            Ended::Blocked(_) => RETRY_AFTER_BLOCKED,
+            _ => RETRY_AFTER,
+        };
+        if now.saturating_duration_since(t.ended) < wait {
+            return Gate::Wait;
+        }
+        // メモリで止めた回のあとは、アプリの量がそのときより減るまで同じことを繰り返さない
+        if let (Ended::Memory(before), Some(u)) = (&t.last, used) {
+            if u + MEM_RETRY_DROP_MB * MB > *before {
+                return Gate::Short {
+                    used: u,
+                    limit,
+                    need,
+                };
+            }
+        }
+    }
+    match used {
+        Some(u) if u + need > limit => Gate::Short {
+            used: u,
+            limit,
+            need,
+        },
+        _ => Gate::Go,
+    }
+}
+
+/// 終わった回を記録する
+fn record_end(
+    prev: Option<Tries>,
+    today: NaiveDate,
+    ended: std::time::Instant,
+    last: Ended,
+) -> Tries {
+    let prev = prev.filter(|t| t.day == today);
+    let n = prev.as_ref().map_or(0, |t| t.n) + 1;
+    // 同じ理由で 2 回続けて止まったら、その夜はもう始めない
+    let give_up = matches!((&last, prev.as_ref().map(|t| &t.last)), (Ended::Blocked(a), Some(Ended::Blocked(b))) if a == b);
+    Tries {
+        day: today,
+        n,
+        ended,
+        last,
+        give_up,
+    }
+}
+
+fn headroom_bytes(v: Option<&str>) -> u64 {
+    v.and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(HEADROOM_DEFAULT_MB)
+        * MB
 }
 
 /// 起動時に定時の周回を始める (`CONSULTING_SYNC_ENABLED=1` のときだけ)
@@ -866,7 +1046,8 @@ pub fn spawn_worker() {
     };
     tracing::info!(
         live = cfg.live,
-        "consulting sync: 定時の更新を始めます (火〜土 2:00)"
+        temp_fs = super::temp_dir_fstype().as_deref().unwrap_or("-"),
+        "consulting sync: 定時の更新を始めます (火〜土 2:00〜3:30)"
     );
     // C3・C4 はスレッドをまたげない値 (RefCell) を持つので、専用のスレッドの 1 本の実行器で回す
     let spawned = std::thread::Builder::new()
@@ -885,6 +1066,10 @@ pub fn spawn_worker() {
             rt.block_on(async move {
                 tokio::time::sleep(Duration::from_secs(120)).await;
                 let mut w = Worker::default();
+                // 起動したら時刻・曜日によらず、途中で止まった回の残りを見る (書く回だけ)
+                if cfg.live {
+                    w.recover_due = Some(std::time::Instant::now());
+                }
                 loop {
                     tick(&cfg, &hubspot, &zoom, &mut w).await;
                     tokio::time::sleep(Duration::from_secs(60)).await;
@@ -896,18 +1081,76 @@ pub fn spawn_worker() {
     }
 }
 
+/// 残ったロックを見て、途中で止まった回なら戻す
+async fn recover_lock(cfg: &Config, w: &mut Worker) {
+    let Some(sa) = GoogleSa::from_env() else {
+        w.recover_due = None;
+        return;
+    };
+    let api = GoogleSheets::new(sa, cfg.spreadsheet_id.clone());
+    match writer::recover(&api, Utc::now()).await {
+        Ok(writer::Recovery::NoLock) => {
+            w.recover_due = None;
+            w.broken = false;
+        }
+        Ok(r @ (writer::Recovery::RolledBack | writer::Recovery::Cleaned)) => {
+            tracing::warn!(result = ?r, "consulting sync: 途中で止まった回の残りを片付けました");
+            crate::handlers::cs_dashboard::forget_cached_sheets().await;
+            w.recover_due = None;
+            w.broken = false;
+        }
+        Ok(r @ (writer::Recovery::Busy | writer::Recovery::Foreign)) => {
+            tracing::warn!(result = ?r, "consulting sync: ロックが残っています。15 分後に見直します");
+            w.recover_due = Some(std::time::Instant::now() + RECOVER_EVERY);
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "consulting sync: 残ったロックを片付けられません。15 分後に見直します");
+            w.recover_due = Some(std::time::Instant::now() + RECOVER_EVERY);
+        }
+    }
+}
+
 async fn tick(cfg: &Config, hubspot: &HubSpotClient, zoom: &ZoomClient, w: &mut Worker) {
+    let Some(_guard) = Guard::take() else { return };
+    if w.recover_due
+        .is_some_and(|t| t <= std::time::Instant::now())
+    {
+        recover_lock(cfg, w).await;
+    }
     let now = Utc::now().with_timezone(&jst());
     let today = now.date_naive();
     if w.broken || w.done == Some(today) || !in_window(now) {
         return;
     }
-    if let Some((d, n, at)) = w.tries {
-        if d == today && (n >= MAX_ATTEMPTS || at.elapsed() < RETRY_AFTER) {
+    let limit = mem_stop_bytes(std::env::var(MEM_STOP_ENV).ok().as_deref());
+    let need = headroom_bytes(std::env::var(HEADROOM_ENV).ok().as_deref());
+    crate::mem_watch::trim_now();
+    let used = super::mem_in_use().map(|(u, _)| u);
+    match gate(
+        w.tries.as_ref(),
+        today,
+        std::time::Instant::now(),
+        used,
+        limit,
+        need,
+    ) {
+        Gate::Go => {}
+        Gate::Wait => return,
+        Gate::Short { used, limit, need } => {
+            if w.short_logged
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(600))
+            {
+                w.short_logged = Some(std::time::Instant::now());
+                tracing::warn!(
+                    used_mb = used / MB,
+                    limit_mb = limit / MB,
+                    need_mb = need / MB,
+                    "consulting sync: アプリのメモリの空きが足りないので、まだ始めません (空いたら始めます)"
+                );
+            }
             return;
         }
     }
-    let Some(_guard) = Guard::take() else { return };
     // 済んだか (書く回だけ。数えるだけの回はこの起動の記録だけで決める)
     if cfg.live {
         if let Some(sa) = GoogleSa::from_env() {
@@ -923,24 +1166,50 @@ async fn tick(cfg: &Config, hubspot: &HubSpotClient, zoom: &ZoomClient, w: &mut 
             }
         }
     }
-    let n = match w.tries {
-        Some((d, n, _)) if d == today => n + 1,
-        _ => 1,
-    };
-    w.tries = Some((today, n, std::time::Instant::now()));
-    tracing::info!(attempt = n, live = cfg.live, "consulting sync: 始めます");
-    match run_once(cfg, hubspot, zoom).await {
+    let n = w
+        .tries
+        .as_ref()
+        .filter(|t| t.day == today)
+        .map_or(0, |t| t.n)
+        + 1;
+    tracing::info!(
+        attempt = n,
+        live = cfg.live,
+        used_mb = used.map(|u| u / MB),
+        "consulting sync: 始めます"
+    );
+    let result = run_once(cfg, hubspot, zoom).await;
+    let ended = std::time::Instant::now();
+    let last = match &result {
         Ok(()) => {
             w.done = Some(today);
             tracing::info!("consulting sync: 済みました");
+            Ended::Other
         }
         Err(NightlyError::Broken(m)) => {
             w.broken = true;
-            tracing::error!(error = %m, "consulting sync: 書く途中で止まり、戻せませんでした。再起動か手で直すまで書きません");
+            w.recover_due = Some(ended + RECOVER_EVERY);
+            tracing::error!(error = %m, "consulting sync: 書く途中で止まり、戻せませんでした。15 分おきに見直して戻します");
+            Ended::Other
+        }
+        Err(NightlyError::Blocked(b)) => {
+            tracing::error!(attempt = n, error = %b.join(" / "), "consulting sync: 書いてはいけない理由があるので止めました (前の表のまま)");
+            let mut b = b.clone();
+            b.sort();
+            Ended::Blocked(b)
+        }
+        Err(NightlyError::OverMemory { message, at_start }) => {
+            tracing::error!(attempt = n, error = %message, "consulting sync: メモリで止めました (前の表のまま)");
+            Ended::Memory(*at_start)
         }
         Err(e) => {
-            tracing::error!(attempt = n, error = %e, "consulting sync: 失敗しました (前の表のまま)")
+            tracing::error!(attempt = n, error = %e, "consulting sync: 失敗しました (前の表のまま)");
+            Ended::Other
         }
+    };
+    w.tries = Some(record_end(w.tries.take(), today, ended, last));
+    if w.tries.as_ref().is_some_and(|t| t.give_up) {
+        tracing::error!("consulting sync: 同じ理由で 2 回止まったので、今夜はもう始めません");
     }
 }
 
@@ -1012,7 +1281,8 @@ mod tests {
         let t = |s: &str| DateTime::parse_from_rfc3339(s).unwrap();
         // 2026-12-24 は木曜
         assert!(in_window(t("2026-12-24T02:10:00+09:00")));
-        assert!(!in_window(t("2026-12-24T03:00:00+09:00")));
+        assert!(in_window(t("2026-12-24T03:29:00+09:00")));
+        assert!(!in_window(t("2026-12-24T03:30:00+09:00")));
         assert!(!in_window(t("2026-12-24T01:59:00+09:00")));
         assert!(
             !in_window(t("2026-12-28T02:10:00+09:00")),
@@ -1021,6 +1291,107 @@ mod tests {
         let now = t("2026-12-24T02:30:00+09:00");
         assert!(done_today("2026-12-24T02:05:00+09:00", now));
         assert!(!done_today("2026-12-23T21:30:00+09:00", now));
+        // 組み立ては 4:05、書く段は 4:20 まで (4:30 の台帳の前)
+        let u = |s: &str| t(s).with_timezone(&Utc);
+        assert_eq!(
+            until(u("2026-12-24T03:30:00+09:00"), BUILD_END),
+            Duration::from_secs(35 * 60)
+        );
+        assert_eq!(
+            until(u("2026-12-24T04:25:00+09:00"), WRITE_END),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn やり直しは終わった時刻から数え同じ理由では繰り返さない() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let t0 = std::time::Instant::now();
+        let min = Duration::from_secs(60);
+        let (limit, need) = (1900 * MB, 800 * MB);
+        // 空きが足りなければ始めない (回数に数えない)
+        assert_eq!(
+            gate(None, day, t0, Some(1200 * MB), limit, need),
+            Gate::Short {
+                used: 1200 * MB,
+                limit,
+                need
+            }
+        );
+        assert_eq!(gate(None, day, t0, Some(900 * MB), limit, need), Gate::Go);
+        assert_eq!(
+            gate(None, day, t0, None, limit, need),
+            Gate::Go,
+            "測れない所では止めない"
+        );
+        // 読み取りの失敗: 終わってから 15 分
+        let tr = record_end(None, day, t0, Ended::Other);
+        assert_eq!(
+            gate(Some(&tr), day, t0 + 14 * min, Some(500 * MB), limit, need),
+            Gate::Wait
+        );
+        assert_eq!(
+            gate(Some(&tr), day, t0 + 15 * min, Some(500 * MB), limit, need),
+            Gate::Go
+        );
+        // 書いてはいけない理由: 45 分あけ、同じ理由で 2 回止まったらその夜はやめる
+        let b = |x: &str| Ended::Blocked(vec![x.to_string()]);
+        let tr = record_end(None, day, t0, b("a"));
+        assert_eq!(
+            gate(Some(&tr), day, t0 + 30 * min, Some(500 * MB), limit, need),
+            Gate::Wait
+        );
+        assert_eq!(
+            gate(Some(&tr), day, t0 + 45 * min, Some(500 * MB), limit, need),
+            Gate::Go
+        );
+        let again = record_end(Some(tr.clone()), day, t0 + 90 * min, b("a"));
+        assert!(again.give_up);
+        assert_eq!(
+            gate(
+                Some(&again),
+                day,
+                t0 + 300 * min,
+                Some(500 * MB),
+                limit,
+                need
+            ),
+            Gate::Wait
+        );
+        assert!(
+            !record_end(Some(tr), day, t0 + 90 * min, b("b")).give_up,
+            "理由が変われば続ける"
+        );
+        // メモリ: 始めたときより 200MB 以上減るまで始めない
+        let tr = record_end(None, day, t0, Ended::Memory(800 * MB));
+        assert!(matches!(
+            gate(Some(&tr), day, t0 + 20 * min, Some(700 * MB), limit, need),
+            Gate::Short { .. }
+        ));
+        assert_eq!(
+            gate(Some(&tr), day, t0 + 20 * min, Some(600 * MB), limit, need),
+            Gate::Go
+        );
+        // 3 回まで。翌日は数え直す
+        let mut tr = None;
+        for _ in 0..3 {
+            tr = Some(record_end(tr, day, t0, Ended::Other));
+        }
+        assert_eq!(
+            gate(tr.as_ref(), day, t0 + 60 * min, Some(500 * MB), limit, need),
+            Gate::Wait
+        );
+        assert_eq!(
+            gate(
+                tr.as_ref(),
+                day.succ_opt().unwrap(),
+                t0,
+                Some(500 * MB),
+                limit,
+                need
+            ),
+            Gate::Go
+        );
     }
 
     #[test]
