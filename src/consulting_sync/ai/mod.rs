@@ -1,0 +1,345 @@
+//! コンサルKPI の夜の更新の C6 (AI を使う段) の共通部分。MiniMax の呼び方は非公開リポジトリの夜の更新と同じ
+//! (`extract_consulting.minimax_call_checked`・`minimax_gateway`・`minimax_quota`)。
+//!
+//! - モデルは `MINIMAX_MODEL` (既定 `MiniMax-M3`)、`max_tokens` 24000、`temperature` 0、`response_format` json_object。
+//! - 本文の `base_resp.status_code` まで見て成否を決める。429・5xx・529・通信の失敗・`base_resp` の失敗は待って
+//!   投げ直す (最大 5 回)。それ以外の HTTP の失敗はその場で諦める。
+//! - JSON が取り出せない・キーが半分以上違う・日本語以外が混ざったときは、プロンプトに一言足して投げ直す。
+//! - 1 週間の枠の残り (`GET /token_plan/remains`、枠は使わない) が下限 (`CONSULTING_MINIMAX_MIN_WEEKLY_PCT`、
+//!   既定 30) を切ったら、新しい件を投げない。読めないときは止めない (Python と同じ)。
+//! - 呼び出しの回数の上限 (`max_calls`) を超える呼び出しはしない (試しで回数を決めて回すため。0 は上限なし)。
+
+pub mod lang;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Map, Value};
+
+pub const DEFAULT_MODEL: &str = "MiniMax-M3";
+const DEFAULT_BASE_URL: &str = "https://api.minimax.io/v1";
+const MAX_TOKENS: u32 = 24000;
+const MAX_RETRIES: u32 = 5;
+/// 1 週間の枠の残りの下限 (%)
+const DEFAULT_MIN_WEEKLY_PCT: f64 = 30.0;
+/// 枠の残りを読み直す間隔
+const QUOTA_EVERY: Duration = Duration::from_secs(120);
+
+/// MiniMax の呼び出し
+pub struct MiniMax {
+    http: reqwest::Client,
+    key: String,
+    base: String,
+    pub model: String,
+    min_weekly_pct: f64,
+    /// 呼び出しの回数の上限 (0 は上限なし)
+    max_calls: u64,
+    /// 送った回数 (失敗した試行も含む)
+    pub calls: AtomicU64,
+    /// 返ってきた usage の合計 (失敗した試行の分も含む)
+    pub tokens_in: AtomicU64,
+    pub tokens_out: AtomicU64,
+    /// 再試行・失敗の内訳 (Python の `MINIMAX_STATS`)
+    pub stats: Mutex<Vec<(String, u64)>>,
+    quota: Mutex<Option<(Instant, Option<f64>)>>,
+}
+
+fn env_text(k: &str) -> Option<String> {
+    std::env::var(k)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// AI を使う段を動かすか (Python の `ai_stage_enabled`。`CONSULTING_NIGHTLY_AI` が `1`)
+pub fn enabled() -> bool {
+    env_text("CONSULTING_NIGHTLY_AI").as_deref() == Some("1")
+}
+
+impl MiniMax {
+    /// 鍵 (`MINIMAX_API_KEY`) が無ければ None
+    pub fn from_env(max_calls: u64) -> Option<Self> {
+        let key = env_text("MINIMAX_API_KEY")?;
+        Some(Self {
+            http: reqwest::Client::builder().build().ok()?,
+            key,
+            base: env_text("MINIMAX_BASE_URL")
+                .unwrap_or_else(|| DEFAULT_BASE_URL.into())
+                .trim_end_matches('/')
+                .to_string(),
+            model: env_text("MINIMAX_MODEL").unwrap_or_else(|| DEFAULT_MODEL.into()),
+            min_weekly_pct: env_text("CONSULTING_MINIMAX_MIN_WEEKLY_PCT")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_MIN_WEEKLY_PCT),
+            max_calls,
+            calls: AtomicU64::new(0),
+            tokens_in: AtomicU64::new(0),
+            tokens_out: AtomicU64::new(0),
+            stats: Mutex::new(Vec::new()),
+            quota: Mutex::new(None),
+        })
+    }
+
+    pub fn min_weekly_pct(&self) -> f64 {
+        self.min_weekly_pct
+    }
+
+    fn count(&self, k: &str) {
+        let mut s = self.stats.lock().expect("stats");
+        match s.iter_mut().find(|(x, _)| x == k) {
+            Some((_, n)) => *n += 1,
+            None => s.push((k.to_string(), 1)),
+        }
+    }
+
+    /// 回数の上限に達したか
+    pub fn exhausted(&self) -> bool {
+        self.max_calls > 0 && self.calls.load(Ordering::Relaxed) >= self.max_calls
+    }
+
+    /// 1 週間の枠の残り (%)。読めなければ None (枠は使わない)
+    pub async fn weekly_remaining_percent(&self) -> Option<f64> {
+        let r = self
+            .http
+            .get(format!("{}/token_plan/remains", self.base))
+            .bearer_auth(&self.key)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .ok()?;
+        let b = crate::mem_watch::read_body(crate::mem_watch::Peer::MiniMax, r)
+            .await
+            .ok()?;
+        let d: Value = serde_json::from_slice(&b).ok()?;
+        let code = d.pointer("/base_resp/status_code");
+        if !matches!(code, None | Some(Value::Null)) && code.and_then(Value::as_i64) != Some(0) {
+            return None;
+        }
+        let rows = d.get("model_remains").and_then(Value::as_array)?;
+        let row = rows
+            .iter()
+            .find(|r| r.get("model_name").and_then(Value::as_str) == Some("general"))
+            .or_else(|| rows.first())?;
+        match row.get("current_weekly_remaining_percent")? {
+            Value::Number(n) => n.as_f64(),
+            Value::String(s) => s.trim().parse().ok(),
+            _ => None,
+        }
+    }
+
+    /// (残りが下限を切ったか, 残り %)。読めなければ (false, None)
+    pub async fn low(&self) -> (bool, Option<f64>) {
+        let pct = self.weekly_remaining_percent().await;
+        (pct.is_some_and(|p| p < self.min_weekly_pct), pct)
+    }
+
+    /// 新しい件を投げてよいか (残りは `QUOTA_EVERY` に 1 回だけ読む。読めなければ投げてよい)
+    pub async fn ok(&self) -> bool {
+        let cached = *self.quota.lock().expect("quota");
+        let pct = match cached {
+            Some((at, pct)) if at.elapsed() < QUOTA_EVERY => pct,
+            _ => {
+                let pct = self.weekly_remaining_percent().await;
+                *self.quota.lock().expect("quota") = Some((Instant::now(), pct));
+                pct
+            }
+        };
+        pct.is_none_or(|p| p >= self.min_weekly_pct)
+    }
+
+    /// 呼んで、使える JSON を返す。使えなければ None (理由は `stats` に数える)。
+    /// `prompt` はスキーマの指示文を足す前のもの (日本語の検査で元の文章として使う)
+    pub async fn call_checked(
+        &self,
+        prompt: &str,
+        instruction: &str,
+        keys: &[&str],
+        timeout: Duration,
+    ) -> Option<Map<String, Value>> {
+        let body_prompt = format!("{prompt}{instruction}");
+        let mut content = body_prompt.clone();
+        for i in 0..MAX_RETRIES {
+            if self.exhausted() {
+                self.count("回数の上限");
+                return None;
+            }
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let payload = json!({
+                "model": self.model, "max_tokens": MAX_TOKENS, "temperature": 0.0,
+                "messages": [{"role": "user", "content": content}],
+                "response_format": {"type": "json_object"},
+            });
+            let wait = |s: f64| tokio::time::sleep(Duration::from_secs_f64(s));
+            let r = match self
+                .http
+                .post(format!("{}/chat/completions", self.base))
+                .bearer_auth(&self.key)
+                .timeout(timeout)
+                .json(&payload)
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    self.count(if e.is_timeout() {
+                        "接続_Timeout"
+                    } else {
+                        "接続_失敗"
+                    });
+                    wait((3.0 * (i + 1) as f64).min(20.0)).await;
+                    continue;
+                }
+            };
+            let st = r.status().as_u16();
+            if [429, 500, 502, 503, 504, 529].contains(&st) {
+                self.count(&format!("HTTP{st}"));
+                wait((3.0 * (i + 1) as f64).min(20.0)).await;
+                continue;
+            }
+            if !r.status().is_success() {
+                self.count(&format!("HTTP{st}"));
+                tracing::warn!("consulting_sync: MiniMax HTTP {st}");
+                return None;
+            }
+            let Ok(b) = crate::mem_watch::read_body(crate::mem_watch::Peer::MiniMax, r).await
+            else {
+                self.count("JSONでない応答");
+                continue;
+            };
+            let Ok(d) = serde_json::from_slice::<Value>(&b) else {
+                self.count("JSONでない応答");
+                continue;
+            };
+            let u = d.get("usage").cloned().unwrap_or(json!({}));
+            let num = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+            self.tokens_in
+                .fetch_add(num("prompt_tokens"), Ordering::Relaxed);
+            self.tokens_out
+                .fetch_add(num("completion_tokens"), Ordering::Relaxed);
+            let code = d.pointer("/base_resp/status_code").cloned();
+            if !matches!(code, None | Some(Value::Null))
+                && code.as_ref().and_then(Value::as_i64) != Some(0)
+            {
+                self.count(&format!(
+                    "base_resp_{}",
+                    code.map(|c| c.to_string()).unwrap_or_default()
+                ));
+                wait((5.0 * (i + 1) as f64).min(30.0)).await;
+                continue;
+            }
+            let Some(choice) = d.pointer("/choices/0") else {
+                self.count("choicesが無い");
+                continue;
+            };
+            let text = choice
+                .pointer("/message/content")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let Some(mut obj) = extract_json(text) else {
+                let cut = choice.get("finish_reason").and_then(Value::as_str) == Some("length");
+                self.count(if cut {
+                    "出力が上限で切れた"
+                } else {
+                    "JSONを取り出せない"
+                });
+                if cut {
+                    content = format!(
+                        "{body_prompt}\n\n【重要】考える過程は書かずに、指定の JSON だけを出力すること。"
+                    );
+                }
+                continue;
+            };
+            let miss: Vec<&str> = keys
+                .iter()
+                .copied()
+                .filter(|k| !obj.contains_key(*k))
+                .collect();
+            if !keys.is_empty() && miss.len() as f64 > keys.len() as f64 / 2.0 {
+                self.count("キーが指示と違う");
+                let mut m = miss.clone();
+                m.sort();
+                content = format!(
+                    "{body_prompt}\n\n【やり直し】前回の出力はキー名が指示と違った。次のキーを必ずそのまま使うこと: {}",
+                    m.join(", ")
+                );
+                continue;
+            }
+            if let Some((_, bad)) = lang::scan_obj(&Value::Object(obj.clone()), prompt) {
+                self.count("日本語以外の混入");
+                content = format!("{body_prompt}{}", lang::retry_note(&bad));
+                continue;
+            }
+            obj.insert(
+                "_usage".into(),
+                json!({"prompt_tokens": u.get("prompt_tokens").cloned().unwrap_or(Value::Null),
+                       "completion_tokens": u.get("completion_tokens").cloned().unwrap_or(Value::Null)}),
+            );
+            if i > 0 {
+                self.count(&format!("{}回目で成功", i + 1));
+            }
+            return Some(obj);
+        }
+        self.count("最終的に失敗");
+        None
+    }
+}
+
+/// `<think>` やコードブロックを剥がして JSON の辞書を取り出す (Python の `_extract_json`)
+pub fn extract_json(text: &str) -> Option<Map<String, Value>> {
+    static THINK: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)<think>.*?</think>").expect("re"));
+    static FENCE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)```(?:json)?\s*(.*?)```").expect("re"));
+    let s = THINK.replace_all(text, "");
+    let mut s = s.trim().to_string();
+    if let Some(c) = FENCE.captures(&s) {
+        s = c
+            .get(1)
+            .map(|m| m.as_str().trim().to_string())
+            .unwrap_or_default();
+    }
+    let i = s.find('{')?;
+    let j = s.rfind('}')?;
+    if j <= i {
+        return None;
+    }
+    let obj = |t: &str| match serde_json::from_str::<Value>(t) {
+        Ok(Value::Object(m)) => Some(Some(m)),
+        // Python は辞書でない JSON もそのまま返すが、呼び出し側が辞書として使うので使えない扱いにする
+        Ok(_) => Some(None),
+        Err(_) => None,
+    };
+    if let Some(r) = obj(&s[i..=j]) {
+        return r;
+    }
+    // 末尾が切れている場合に備えて、対応が取れる最大の範囲を試す
+    for (end, ch) in s[..j].char_indices().rev() {
+        if end <= i {
+            break;
+        }
+        if ch == '}' {
+            if let Some(r) = obj(&s[i..=end]) {
+                return r;
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 考えとコードブロックを剥がしてjsonを取り出す() {
+        let t = "<think>x { y }</think>\n```json\n{\"a\": 1}\n```";
+        assert_eq!(extract_json(t).unwrap()["a"], 1);
+        assert_eq!(
+            extract_json("前置き {\"a\": {\"b\": 2}} 後ろ").unwrap()["a"]["b"],
+            2
+        );
+        assert_eq!(extract_json("{\"a\": 1}} }").unwrap()["a"], 1);
+        assert!(extract_json("なし").is_none());
+    }
+}

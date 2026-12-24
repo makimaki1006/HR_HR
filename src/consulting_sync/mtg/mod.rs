@@ -9,6 +9,7 @@
 
 pub mod ledger;
 pub mod link;
+pub mod minutes;
 pub mod sheet;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};

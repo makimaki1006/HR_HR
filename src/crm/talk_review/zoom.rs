@@ -655,6 +655,60 @@ impl ZoomClient {
         }
     }
 
+    /// 録画のファイル (`recording_files[].download_url`) を文字として読む (コンサルKPI の夜の更新の文字起こし)。
+    /// Zoom のホストの https の URL だけ。先に認証の見出しで読み、読めなければ `access_token` を付けて読み直す
+    /// (非公開リポジトリの `download_vtt_raw` と同じ順)。(状態, 中身)。中身は 200 で空でないときだけ
+    pub async fn download_text(&self, url: &str) -> Result<(u16, Option<String>), ZoomError> {
+        let zoom_host = url.starts_with("https://")
+            && url
+                .split('/')
+                .nth(2)
+                .is_some_and(|h| h == "zoom.us" || h.ends_with(".zoom.us"));
+        if !zoom_host {
+            return Ok((0, None));
+        }
+        let tok = self.bearer().await?;
+        let read = |r: reqwest::Response| async move {
+            let st = r.status().as_u16();
+            if st != 200 {
+                return (st, None);
+            }
+            match crate::mem_watch::read_body(crate::mem_watch::Peer::Zoom, r).await {
+                Ok(b) if !b.is_empty() => (st, Some(String::from_utf8_lossy(&b).into_owned())),
+                _ => (st, None),
+            }
+        };
+        let mut first = 0;
+        if let Ok(r) = self
+            .http
+            .get(url)
+            .bearer_auth(&tok)
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+        {
+            let (st, body) = read(r).await;
+            if body.is_some() {
+                return Ok((st, body));
+            }
+            first = st;
+        }
+        if let Ok(r) = self
+            .http
+            .get(url)
+            .query(&[("access_token", tok.as_str())])
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+        {
+            let (st, body) = read(r).await;
+            if body.is_some() {
+                return Ok((st, body));
+            }
+        }
+        Ok((first, None))
+    }
+
     /// 1 日分 (UTC の `from`/`to`) の軽い通話ログ。上限 `MAX_LIVE_PAGES` ページ
     pub async fn call_log_pages(&self, from: &str, to: &str) -> Result<Vec<CallLog>, ZoomError> {
         let mut pages = Vec::new();
