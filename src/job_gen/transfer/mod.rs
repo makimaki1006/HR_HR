@@ -13,7 +13,6 @@ mod airwork_guess;
 pub mod candidate;
 mod jmty;
 mod rikurozi;
-pub mod rikurozi_media;
 
 use super::{finish, hrhacker::HRHACKER_COLUMNS, ng_words::NgRules, validate};
 use serde::{Deserialize, Serialize};
@@ -45,7 +44,7 @@ pub struct Source {
     pub address: String,
     /// HRハッカーの店舗一覧の行。一覧が置かれていない・店舗が無いときは None。
     #[serde(default)]
-    pub store: Option<rikurozi_media::Store>,
+    pub store: Option<crate::job_gen::rikurozi::Store>,
     /// 案を作ったときの、紹介会社と許可番号の設定。元の求人には番号が無いので、会社が合うときだけ使う。
     #[serde(default)]
     pub permit: Option<Permit>,

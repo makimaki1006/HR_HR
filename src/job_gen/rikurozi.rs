@@ -1,7 +1,8 @@
 //! リクロジメディアの案。外部への送信・保存はしない。
+//! メディアの 54 列・店舗一覧の読み方・写した値の検査・CSV の書き出しは、転載案（`job_gen::transfer::rikurozi`）もここのものを使う。
 use super::{copy_display, handlers, hrhacker};
 use futures::{StreamExt, TryStreamExt};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -179,8 +180,8 @@ pub const KODAWARI_TAGS: [&str; 70] = [
     "中国語",
     "面接時マスク着用",
 ];
-/// HRハッカーの店舗一覧（店舗管理の書き出し）の1行。
-#[derive(Clone, Default)]
+/// HRハッカーの店舗一覧（店舗管理の書き出し）の1行。転載案では元の求人の控えに入れるので保存できる形にする。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Store {
     pub name: String,
     pub zip: String,
@@ -191,6 +192,24 @@ pub struct Store {
     pub building: String,
     pub station: String,
     pub access: String,
+}
+/// 店舗の住所・店舗名は HRハッカーの店舗一覧（店舗管理の書き出し）から入れる。
+/// 置き場所は環境変数 `RIKUROZI_BRANCHES_CSV`（ファイルのパス）。無い・読めない・店舗が無いときは None
+/// （呼ぶ側は住所を空にし、勤務先名を要確認に出す）。「リクロジ向けの案」と転載案の両方が使う。
+pub fn store_from_env(shop_id: &str) -> Option<Store> {
+    let path = std::env::var("RIKUROZI_BRANCHES_CSV")
+        .ok()
+        .filter(|p| !p.trim().is_empty())?;
+    match std::fs::read(path.trim())
+        .map_err(anyhow::Error::from)
+        .and_then(|b| find_store(&b, shop_id))
+    {
+        Ok(found) => found,
+        Err(_) => {
+            tracing::warn!("rikurozi branches csv could not be read");
+            None
+        }
+    }
 }
 /// 店舗一覧の CSV（HRハッカーの店舗管理の「ファイル出力」。Shift_JIS、BOM 付き UTF-8 も読む）から店舗を探す。
 pub fn find_store(bytes: &[u8], shop_id: &str) -> anyhow::Result<Option<Store>> {
@@ -504,25 +523,35 @@ fn copied(source: &Source) -> Vec<Check> {
     .collect()
 }
 /// 写した値の破損（文字化けの「?」・日付に化けた番地・勤務時間に入った金額）の理由。無ければ None。
-fn damaged_reason(label: &str, value: Option<&str>, store: Option<&Store>) -> Option<&'static str> {
-    let v = value.unwrap_or("");
+/// 「勤務地」は値そのものが番地（転載案の「番地・建物」）のときに日付の形を見る。
+pub fn value_damaged_reason(label: &str, value: &str) -> Option<&'static str> {
+    let v = value;
     if ["勤務地", "最寄駅", "最寄駅からのアクセス", "勤務時間"].contains(&label) && v.contains('?')
     {
         return Some("書き出しで読めなくなった字（?）が入っています。確認してください。");
     }
-    if label == "勤務地" && store.is_some_and(|st| date_like(&st.banchi)) {
-        return Some("店舗一覧の番地が日付の形（2001-8-3 など）に化けています。正しい番地を確認してください。");
+    if label == "勤務地" && date_like(v) {
+        return Some(
+            "番地が日付の形（2001-8-3 など）に化けています。正しい番地を確認してください。",
+        );
     }
     if label == "勤務時間" && v.contains('円') {
         return Some("勤務時間に金額が入っています（元の求人の列のずれ）。確認してください。");
     }
     None
 }
+/// 案の写した列の破損の理由。勤務地は住所をつないだ値なので、店舗一覧の番地も見る。
+fn damaged_reason(label: &str, value: Option<&str>, store: Option<&Store>) -> Option<&'static str> {
+    if label == "勤務地" && store.is_some_and(|st| date_like(&st.banchi)) {
+        return Some("店舗一覧の番地が日付の形（2001-8-3 など）に化けています。正しい番地を確認してください。");
+    }
+    value_damaged_reason(label, value.unwrap_or(""))
+}
 fn damaged(label: &str, value: Option<&str>, store: Option<&Store>) -> bool {
     damaged_reason(label, value, store).is_some()
 }
 /// 値の頭に重なった見出し（「勤務時間：」など）を除く（点検の指摘 4-5）。
-fn strip_label(value: &str, labels: &[&str]) -> String {
+pub fn strip_label(value: &str, labels: &[&str]) -> String {
     let v = value.trim();
     for label in labels {
         for sep in ['：', ':'] {
@@ -679,7 +708,7 @@ pub fn workplace_name(name: &str) -> Option<String> {
 }
 /// 郵便番号はメディアの書き方（123-4567）にそろえる。7桁でなければそのまま。
 /// 店舗一覧の書き出しは郵便番号の頭の0が落ちる（003-0029 → 30029）ので、7桁に戻してからつなぐ。
-fn zip(value: &str) -> String {
+pub fn zip(value: &str) -> String {
     let mut digits: String = value.nfkc().filter(char::is_ascii_digit).collect();
     if (5..7).contains(&digits.len()) {
         digits = format!("{digits:0>7}");
