@@ -46,7 +46,8 @@ fn source() -> Source {
         city: "見本市".into(),
         address: "千葉県見本市見本町1-2-3".into(),
         store: None,
-        permit: String::new(),
+        permit: None,
+        permit_changed: false,
     }
 }
 fn made(medium: &str, s: &Source) -> (Row, BTreeMap<String, TransferField>) {
@@ -1731,7 +1732,7 @@ fn placement_jobs_are_posted_as_placement() {
         assert!(!permit(&review(id, &s, &values, &ng()).unwrap()), "{id}");
         // 設定に許可番号があれば、書く欄のある媒体に入れる。
         let mut set = s.clone();
-        set.permit = "00-ユ-000000".into();
+        set.permit = Permit::from_settings("株式会社 見本紹介", "00-ユ-000000");
         let (values_set, fields_set) = made(id, &set);
         let list: Vec<TransferField> = fields_set.values().cloned().collect();
         assert!(!permit(&list), "{id}");
@@ -1787,7 +1788,7 @@ fn placement_jobs_are_posted_as_placement() {
     assert!(!head(&air));
     // 案内も職業紹介の文字も無い求人には、何も足さない。
     let mut s = source();
-    s.permit = "00-ユ-000000".into();
+    s.permit = Permit::from_settings("株式会社見本紹介", "00-ユ-000000");
     s.row.insert("雇用形態".into(), "正社員".into());
     for (id, _) in places {
         let (values, fields) = made(id, &s);
@@ -1831,6 +1832,130 @@ fn placement_without_a_notice_is_still_written() {
             "{id}"
         );
     }
+}
+/// 許可番号は、元の求人の紹介会社が設定の会社だと確かめられるときだけ入れる。
+#[test]
+fn the_permit_number_is_used_only_for_its_own_company() {
+    let stops = |id: &str, key: &str, s: &Source, values: &Row| -> Vec<String> {
+        let fields = review(id, s, values, &ng()).unwrap();
+        let field = fields.into_iter().find(|f| f.key == key).unwrap();
+        let of = |c: &String| c.contains("紹介会社") || c.contains("許可番号");
+        field.stops.into_iter().filter(of).collect()
+    };
+    for (id, key) in [("aidem", "VAL20"), ("jmty", "conditions")] {
+        // 紹介会社が分からない求人: 番号を入れず、名前と番号の両方を人が入れる。
+        let mut s = source();
+        s.row.insert("雇用形態".into(), "職業紹介（正社員）".into());
+        s.permit = Permit::from_settings("株式会社見本紹介", "00-ユ-000000");
+        let mut values = made(id, &s).0;
+        assert!(!values[key].contains("許可番号"), "{id}");
+        let found = stops(id, key, &s, &values);
+        assert_eq!(found.len(), 2, "{id}: {found:?}");
+        assert!(
+            found[0].contains("名前") && found[1].contains("設定にある許可番号を入れていません")
+        );
+        let base = values[key].clone();
+        let mut with = |name: &str, number: &str| {
+            let text = format!("{base}\n紹介会社の名前：{name}\n紹介会社の許可番号：{number}");
+            values.insert(key.into(), text);
+            stops(id, key, &s, &values)
+        };
+        assert!(with("株式会社見本紹介", "00-ユ-000000").is_empty(), "{id}");
+        assert!(with("株式会社ほか紹介", "11-ユ-111111").is_empty(), "{id}");
+        // 会社と番号の組が設定と合わなければ止める。
+        assert!(with("株式会社ほか紹介", "00-ユ-000000")[0].contains("別の会社"));
+        assert!(with("株式会社見本紹介", "11-ユ-111111")[0].contains("いまの設定"));
+
+        // 紹介会社が設定の会社と違う求人: 番号を入れずに止める。
+        let mut s = agency_source();
+        s.permit = Permit::from_settings("株式会社ほか紹介", "00-ユ-000000");
+        let values = made(id, &s).0;
+        assert!(!values[key].contains("許可番号"), "{id}");
+        let found = stops(id, key, &s, &values);
+        assert!(
+            found.len() == 1 && found[0].contains("別の会社のものなので"),
+            "{id}"
+        );
+    }
+    // 会社と番号の片方だけの設定は使わない。
+    assert_eq!(Permit::from_settings("", "00-ユ-000000"), None);
+    assert_eq!(Permit::from_settings("株式会社見本紹介", "0-ユ-1"), None);
+}
+/// 許可番号の設定を変えたら、作り済みの案は確認し直しになり、古い番号のままでは進めない。
+#[test]
+fn changing_the_permit_setting_reopens_the_draft() {
+    let old = Permit::from_settings("株式会社見本紹介", "00-ユ-000000");
+    let new = Permit::from_settings("株式会社見本紹介", "11-ユ-111111");
+    let mut s = agency_source();
+    s.permit = old.clone();
+    // 保存して読み直しても、作ったときの設定が残る。
+    let s: Source = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+    for (id, key) in [("aidem", "VAL20"), ("jmty", "conditions")] {
+        let values = made(id, &s).0;
+        let look = |now: &Option<Permit>| {
+            let fields = review(id, &s.clone().with_permit(now.clone()), &values, &ng()).unwrap();
+            fields.into_iter().find(|f| f.key == key).unwrap()
+        };
+        let same = look(&old);
+        assert!(!same.checks.iter().any(|c| c.contains("設定")), "{id}");
+        let changed = look(&new);
+        assert!(
+            changed.stops.iter().any(|c| c.contains("いまの設定")),
+            "{id}"
+        );
+        assert_ne!(same.checks, changed.checks);
+        // 設定を消したとき・会社だけ変えたときも、確認し直しにする。
+        let gone = look(&None);
+        assert!(gone.checks.iter().any(|c| c.contains("いまの設定：なし")));
+        assert!(gone.stops.len() == same.stops.len());
+        let other = look(&Permit::from_settings("株式会社ほか紹介", "00-ユ-000000"));
+        assert!(other.stops.iter().any(|c| c.contains("別の会社")), "{id}");
+    }
+    // 許可番号を書かない媒体の案は変わらない。
+    for id in ["airwork", "rikurozi"] {
+        let values = made(id, &s).0;
+        let checks = |s: &Source| -> Vec<Vec<String>> {
+            let fields = review(id, s, &values, &ng()).unwrap();
+            fields.into_iter().map(|f| f.checks).collect()
+        };
+        assert_eq!(
+            checks(&s),
+            checks(&s.clone().with_permit(new.clone())),
+            "{id}"
+        );
+    }
+}
+/// 言い回しの違う・途中で改行された職業紹介の文も、決まった場所に 1 度だけ書く。
+#[test]
+fn placement_notices_in_other_words_are_written_once() {
+    for notice in [
+        "※本求人は、職業紹介事業者が雇用主の依頼を受けて行う職業紹介求人です。",
+        "※本求人は、職業紹介事業者が企業様より依頼を受けて行う紹介案件です。",
+        "＊本求人は職業紹介事業者が\n雇用主の依頼を受け行う職業紹介求人です",
+        "依頼を受け行う職業紹介求人です",
+    ] {
+        for with_usual in [true, false] {
+            let mut s = if with_usual {
+                agency_source()
+            } else {
+                source()
+            };
+            s.row.insert("雇用形態".into(), "職業紹介（正社員）".into());
+            let work = format!("荷物を仕分けます。\n{notice}\n重い物はありません。");
+            s.row.insert("仕事内容".into(), work);
+            for id in ["aidem", "airwork", "jmty", "rikurozi"] {
+                let values = made(id, &s).0;
+                let all = values.values().cloned().collect::<Vec<_>>().join("\n");
+                let count = all.matches("本求人は").count();
+                assert_eq!(count, 1, "{id} {notice} {with_usual}");
+                assert_eq!(all.matches("依頼を受け").count().max(1), 1, "{id} {notice}");
+                assert!(all.contains("荷物を仕分けます。") && all.contains("重い物はありません。"));
+            }
+        }
+    }
+    // 案内にならない続きは、つながずに残す。
+    let (kept, agency) = split_agency("本求人は職業紹介事業者が\n運営する倉庫の仕事です");
+    assert!(kept.len() == 2 && agency.is_empty());
 }
 #[test]
 fn only_a_well_formed_permit_number_is_used() {
