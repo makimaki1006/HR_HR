@@ -9,7 +9,7 @@ export type BgTaskStatus = {
  */
 name: string, 
 /**
- * "ok" (動いている) | "retrying" (失敗してやり直している最中) | "stuck" (続けて失敗し、動いていない)
+ * "ok" (起動時の読み取りは済んだ) | "retrying" (失敗してやり直している最中) | "stuck" (続けて失敗し、動いていない)
  */
 state: string, 
 /**

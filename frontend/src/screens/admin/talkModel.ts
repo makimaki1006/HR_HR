@@ -103,22 +103,19 @@ export function fmtCallTime(rfc3339: string): string {
 }
 
 /**
- * 判定の裏の処理が起動時の読み取りでやり直している・止まっているときの 1 行。
- * 全部動いていれば (項目が無い・空) null で、画面には何も出さない。
+ * 判定の裏の処理が起動時の読み取りに続けて失敗し、止まっているときの 1 行。
+ * 止まっていなければ (項目が無い・空・やり直し中だけ) null で、画面には何も出さない。
+ * やり直し中は管理者の口 (/api/admin/background-tasks) だけで見る。
  */
 export function workerProblemText(problems: BgTaskStatus[] | undefined): string | null {
-  if (problems === undefined || problems.length === 0) return null;
-  const worst = [...problems].sort((a, b) => b.failures - a.failures)[0];
+  const stuck = (problems ?? []).filter(p => p.state === 'stuck');
+  const worst = stuck.sort((a, b) => b.failures - a.failures)[0];
   if (worst === undefined) return null;
   const lastOk = worst.last_ok_at === null
     ? 'この起動では、まだ一度も動き始めていません。'
     : `最後に動き始めたのは ${fmtCallTime(worst.last_ok_at)} です。`;
-  if (worst.state === 'stuck') {
-    const since = worst.failing_since === null ? '' : `${fmtCallTime(worst.failing_since)} から`;
-    return `判定の裏の処理が動いていません（${since}データベースを続けて ${String(worst.failures)} 回読めず、10 分おきにやり直しています）。その間、新しい電話の判定は進みません。${lastOk}`;
-  }
-  const next = worst.next_try_at === null ? '' : `、次は ${fmtCallTime(worst.next_try_at)} ごろ`;
-  return `判定の裏の処理がデータベースを読めず、やり直しています（${String(worst.failures)} 回失敗${next}）。その間、新しい電話の判定は進みません。${lastOk}`;
+  const since = worst.failing_since === null ? '' : `${fmtCallTime(worst.failing_since)} から`;
+  return `判定の裏の処理が動いていません（${since}データベースを続けて ${String(worst.failures)} 回読めず、10 分おきにやり直しています）。その間、新しい電話の判定は進みません。${lastOk}管理者に知らせてください。`;
 }
 
 export function fmtSeconds(sec: number): string {

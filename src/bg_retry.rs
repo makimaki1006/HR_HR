@@ -40,7 +40,7 @@ fn wait_after(n: u32) -> Duration {
 pub struct BgTaskStatus {
     /// 処理の名前 (`talk_review.known_ids` など。ログの `task=` と同じ)
     pub name: String,
-    /// "ok" (動いている) | "retrying" (失敗してやり直している最中) | "stuck" (続けて失敗し、動いていない)
+    /// "ok" (起動時の読み取りは済んだ) | "retrying" (失敗してやり直している最中) | "stuck" (続けて失敗し、動いていない)
     pub state: String,
     /// 続けて失敗した回数 (成功したら 0)
     pub failures: u32,
@@ -114,13 +114,14 @@ pub fn snapshot() -> Vec<BgTaskStatus> {
     with_tasks(|t| t.iter().map(|(n, e)| to_status(n, e)).collect())
 }
 
-/// `names` のうち、失敗してやり直している・止まっている処理だけ。全部動いていれば空
-pub fn troubled(names: &[&str]) -> Vec<BgTaskStatus> {
+/// `names` のうち、続けて失敗して止まっている (`stuck`) 処理だけ。やり直し中 (`retrying`) は
+/// 含めない (管理者の口だけに出す)。止まっているものが無ければ空
+pub fn stuck(names: &[&str]) -> Vec<BgTaskStatus> {
     with_tasks(|t| {
         names
             .iter()
             .filter_map(|n| t.get_key_value(n))
-            .filter(|(_, e)| e.failures > 0)
+            .filter(|(_, e)| e.failures >= ALERT_AFTER)
             .map(|(n, e)| to_status(n, e))
             .collect()
     })
@@ -175,7 +176,8 @@ where
 }
 
 /// `GET /api/admin/background-tasks` (管理者だけ。`require_admin_mw` の内側)。
-/// 処理ごとの状態だけを返す。エラーの文は返さない (ログで見る)
+/// 処理ごとの状態だけを返す。エラーの文は返さない (ログで見る)。
+/// この起動で一度でも `until_ok` を通った処理だけが出る (まだ通っていない処理・`until_ok` を使わない処理は出ない)
 pub async fn api_admin_background_tasks() -> axum::response::Response {
     use axum::response::IntoResponse;
     (
@@ -232,12 +234,16 @@ mod tests {
         assert_eq!((s.state.as_str(), s.failures), ("retrying", 1));
         assert!(s.failing_since.is_some() && s.next_try_at.is_some());
         assert_eq!(s.last_ok_at, None, "まだ一度も成功していない");
-        assert_eq!(troubled(&[NAME, "test.unknown"]).len(), 1);
+        assert!(
+            stuck(&[NAME, "test.unknown"]).is_empty(),
+            "やり直し中は画面には出さない"
+        );
 
         // 5 回目の失敗は 30 + 60 + 120 + 240 = 450 秒後。その直後は止まっている扱い
         tokio::time::sleep(Duration::from_secs(450)).await;
         let s = status_of(NAME).expect("状態がある");
         assert_eq!((s.state.as_str(), s.failures), ("stuck", 5));
+        assert_eq!(stuck(&[NAME, "test.unknown"]).len(), 1, "止まっていれば画面に出す");
 
         // 7 回目で成功して値が返る
         assert_eq!(task.await.expect("終わる"), 7);
@@ -249,7 +255,7 @@ mod tests {
         assert_eq!((s.failing_since, s.next_try_at), (None, None));
         assert!(s.last_ok_at.is_some(), "成功した時刻が残る");
         assert!(
-            troubled(&[NAME]).is_empty(),
+            stuck(&[NAME]).is_empty(),
             "動いていれば画面には何も出さない"
         );
     }
@@ -258,7 +264,7 @@ mod tests {
     async fn 一度で成功すれば何も出さない() {
         const NAME: &str = "test.ok_first_time";
         assert_eq!(until_ok(NAME, || async { Ok::<_, String>(1) }).await, 1);
-        assert!(troubled(&[NAME]).is_empty());
+        assert!(stuck(&[NAME]).is_empty());
         assert_eq!(status_of(NAME).map(|s| s.state), Some("ok".to_string()));
     }
 }

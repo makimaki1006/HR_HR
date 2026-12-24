@@ -706,15 +706,16 @@ describe('トークの振り返り: 判定の裏の処理の状態の 1 行', ()
     expect(workerProblemText(undefined)).toBeNull();
     expect(workerProblemText([])).toBeNull();
   });
-  it('やり直し中は回数と次に試す時刻、止まっていれば続けて読めない回数と最後に動き始めた時刻', () => {
-    expect(workerProblemText([{ ...base, state: 'retrying', failures: 2 }])).toBe(
-      '判定の裏の処理がデータベースを読めず、やり直しています（2 回失敗、次は 12/23 18:48 ごろ）。その間、新しい電話の判定は進みません。この起動では、まだ一度も動き始めていません。',
-    );
+  it('やり直し中だけなら出さない。止まっていれば続けて読めない回数と最後に動き始めた時刻、管理者への知らせ', () => {
+    expect(workerProblemText([{ ...base, state: 'retrying', failures: 2 }])).toBeNull();
     expect(workerProblemText([
       { ...base, state: 'retrying', failures: 1 },
       { ...base, name: 'talk_review.contact_known_ids', state: 'stuck', failures: 6, last_ok_at: '2026-12-22T23:00:00Z' },
     ])).toBe(
-      '判定の裏の処理が動いていません（12/23 18:46 からデータベースを続けて 6 回読めず、10 分おきにやり直しています）。その間、新しい電話の判定は進みません。最後に動き始めたのは 12/23 08:00 です。',
+      '判定の裏の処理が動いていません（12/23 18:46 からデータベースを続けて 6 回読めず、10 分おきにやり直しています）。その間、新しい電話の判定は進みません。最後に動き始めたのは 12/23 08:00 です。管理者に知らせてください。',
+    );
+    expect(workerProblemText([{ ...base, state: 'stuck', failures: 5 }])).toBe(
+      '判定の裏の処理が動いていません（12/23 18:46 からデータベースを続けて 5 回読めず、10 分おきにやり直しています）。その間、新しい電話の判定は進みません。この起動では、まだ一度も動き始めていません。管理者に知らせてください。',
     );
   });
 });
