@@ -196,6 +196,8 @@ pub struct C3Outcome {
     pub ready_to_write: bool,
     /// 書いてはいけない理由 (空なら書いてよい)
     pub write_blockers: Vec<String>,
+    /// 前の夜の控えが無くて、メールの表を前の夜と比べられなかった所 (`CS_メタ` と `CS_夜の記録` に出す)
+    pub compare_notes: Vec<String>,
 }
 
 /// `CS_日次状態` (gzip の JSON を base64 で分けた行) の中のファイル (パス → 中身の文字)
@@ -1110,6 +1112,7 @@ pub async fn build_c3(
     let mut signals: HashMap<String, Sig> = HashMap::new();
     let llm = llm_enabled();
     let mut prev_llm = 0usize;
+    let prev_signals = arts.contains(A_SIGNALS);
     jsonl_each(arts.get(A_SIGNALS), |v| {
         let s = Sig::new(&v, llm);
         prev_llm += usize::from(s.has_llm);
@@ -1903,12 +1906,17 @@ pub async fn build_c3(
         );
     }
     // 保存済みの読みが別の原因でまた効かなくなっても書かないように、前の夜と比べる (行の数だけでは種類が消えても通る)
-    out.write_blockers.extend(kept_reads_blockers(
-        prev_llm,
+    let (blockers, notes) = kept_reads_check(
+        prev_signals.then_some(prev_llm),
         now_llm,
         arts.get(A_MAIL_HISTORY).as_deref(),
         &out.tables[TAB_HISTORY],
-    ));
+    );
+    for n in &notes {
+        tracing::warn!(note = %n, "consulting sync: メールの表を前の夜と比べていません");
+    }
+    out.write_blockers.extend(blockers);
+    out.compare_notes = notes;
     for n in [TAB_HISTORY, TAB_MAIL_DATES, TAB_ZOOM] {
         if let Err(e) =
             super::write_ready(n, &out.tables[n], previous, super::WriteKind::Rebuilt, true)
@@ -1927,37 +1935,67 @@ pub async fn build_c3(
 /// 1 晩で減ってよい割合 (Python の書く直前の下限と同じ 1%)
 const KEEP_RATIO: f64 = 0.99;
 
-/// 保存済みの MiniMax の読みと、それで種類の付いたメールの行が、前の夜より 1% を超えて減ったら止める理由。
-/// - `prev_llm` / `now_llm`: 1 通ごとの読み (`mail_history_signals.jsonl`) のうち `_llm` が付いた数
+/// 保存済みの MiniMax の読みと、それで種類の付いたメールの行が、前の夜より 1% を超えて減ったら止める理由と、
+/// 前の夜の控えが無くて比べられなかった所 (止める理由, 比べていない所)。
+/// - `prev_llm`: 前の夜の 1 通ごとの読み (`mail_history_signals.jsonl`) のうち `_llm` が付いた数。ファイルが無ければ None
+/// - `now_llm`: 今夜の同じ数
 /// - `prev_history`: 前の夜の `mail_history.jsonl` (`CS_日次状態` の中。毎晩作り直す)。行の数と「種類なし」以外の行の数を比べる
 ///
-/// 前の夜の値が無い (初めての回)・0 のときは比べない。シートの行数とは比べない (Rust はメールの 2 表を書かないので、
+/// 読めない行が 1 行でもあれば止める (黙って比べずに通さない)。ファイルが無い・空 (初めての回、Python が書いた次の夜など)
+/// ときは比べず、比べていないことを返す。シートの行数とは比べない (Rust はメールの 2 表を書かないので、
 /// シートには古い行数が残る)。
-fn kept_reads_blockers(
-    prev_llm: usize,
+fn kept_reads_check(
+    prev_llm: Option<usize>,
     now_llm: usize,
     prev_history: Option<&str>,
     history: &Table,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<String>) {
     let dropped =
         |before: usize, now: usize| before > 0 && (now as f64) < before as f64 * KEEP_RATIO;
     let kinded = |k: &str| !k.is_empty() && k != NO_KIND;
-    let mut out = Vec::new();
-    if dropped(prev_llm, now_llm) {
-        out.push(format!(
-            "保存済みの MiniMax のメールの読みが前の夜より 1% を超えて減りました ({prev_llm} → {now_llm} 通)"
-        ));
+    let (mut stop, mut notes) = (Vec::new(), Vec::new());
+    match prev_llm {
+        None => notes.push(format!(
+            "前の夜の {A_SIGNALS} が無いので、保存済みの MiniMax の読みの数を前の夜と比べていません"
+        )),
+        Some(0) => notes.push(
+            "前の夜の保存済みの MiniMax の読みが 0 通なので、読みの数を前の夜と比べていません".into(),
+        ),
+        Some(before) if dropped(before, now_llm) => stop.push(format!(
+            "保存済みの MiniMax のメールの読みが前の夜より 1% を超えて減りました ({before} → {now_llm} 通)"
+        )),
+        Some(_) => {}
     }
-    let Some(text) = prev_history else {
-        return out;
-    };
-    let (mut rows, mut with_kind) = (0usize, 0usize);
-    for l in text.lines().filter(|l| !l.trim().is_empty()) {
-        rows += 1;
-        if serde_json::from_str::<Value>(l).is_ok_and(|v| kinded(&sv(&v, "種類"))) {
-            with_kind += 1;
+    let lines: Vec<&str> = prev_history
+        .unwrap_or("")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if lines.is_empty() {
+        notes.push(format!(
+            "前の夜の {A_MAIL_HISTORY} が{}ので、{TAB_HISTORY} を前の夜と比べていません",
+            if prev_history.is_none() {
+                "無い"
+            } else {
+                "空な"
+            }
+        ));
+        return (stop, notes);
+    }
+    let (mut with_kind, mut broken) = (0usize, 0usize);
+    for l in &lines {
+        match serde_json::from_str::<Value>(l) {
+            Ok(v) => with_kind += usize::from(kinded(&sv(&v, "種類"))),
+            Err(_) => broken += 1,
         }
     }
+    if broken > 0 {
+        stop.push(format!(
+            "前の夜の {A_MAIL_HISTORY} に読めない行が {broken} 行あり、{TAB_HISTORY} を前の夜と比べられません"
+        ));
+        return (stop, notes);
+    }
+    let rows = lines.len();
     let ki = history.cols.iter().position(|c| c == "種類");
     let now_kind = ki.map_or(0, |i| {
         history
@@ -1967,17 +2005,17 @@ fn kept_reads_blockers(
             .count()
     });
     if dropped(rows, history.rows.len()) {
-        out.push(format!(
+        stop.push(format!(
             "{TAB_HISTORY} の行が前の夜より 1% を超えて減りました ({rows} → {} 行)",
             history.rows.len()
         ));
     }
     if dropped(with_kind, now_kind) {
-        out.push(format!(
+        stop.push(format!(
             "{TAB_HISTORY} の種類の付いた行が前の夜より 1% を超えて減りました ({with_kind} → {now_kind} 行)"
         ));
     }
-    out
+    (stop, notes)
 }
 
 fn with_cols(rows: Vec<Vec<(&'static str, String)>>, cols: &[&str]) -> Table {
@@ -2252,7 +2290,7 @@ mod assoc_tests {
 
     #[test]
     fn 保存済みの読みが効かなくなった夜は書かない() {
-        use super::{kept_reads_blockers, Table, NO_KIND};
+        use super::{kept_reads_check, Table, NO_KIND};
         // 前の夜: 100 行 (種類の付いた行 90、種類なし 10)、読みの付いたメール 50 通
         let row = |kind: &str| vec!["d1".to_string(), kind.to_string()];
         let table = |kinded: usize, none: usize| Table {
@@ -2268,7 +2306,11 @@ mod assoc_tests {
                 format!("{}\n", json!({"deal_id": "d1", "種類": k}))
             })
             .collect::<String>();
-        let stop = |llm: usize, t: &Table| kept_reads_blockers(50, llm, Some(&prev), t);
+        let stop = |llm: usize, t: &Table| {
+            let (e, notes) = kept_reads_check(Some(50), llm, Some(&prev), t);
+            assert!(notes.is_empty(), "前の夜の控えがあれば比べる: {notes:?}");
+            e
+        };
         // 1. 行が 2% 減る (1% の下限は書く表だけを見ていたので止まらなかった)
         assert!(stop(50, &table(88, 10))
             .iter()
@@ -2282,12 +2324,47 @@ mod assoc_tests {
         // 4. 保存済みの読みの一部が欠ける (表はまだ変わらない)
         let e = stop(45, &table(90, 10));
         assert!(e.iter().any(|e| e.contains("読みが前の夜より")), "{e:?}");
-        // 通る: 変わらない・1% 以内・増える・前の夜の値が無い・前の夜が 0
+        // 通る: 変わらない・1% 以内・増える
         assert!(stop(50, &table(90, 10)).is_empty());
-        assert!(kept_reads_blockers(1000, 991, Some(&prev), &table(90, 10)).is_empty());
+        assert!(
+            kept_reads_check(Some(1000), 991, Some(&prev), &table(90, 10))
+                .0
+                .is_empty()
+        );
         assert!(stop(60, &table(95, 20)).is_empty());
-        assert!(kept_reads_blockers(0, 0, None, &table(0, 0)).is_empty());
-        assert!(kept_reads_blockers(0, 0, Some(""), &table(0, 0)).is_empty());
+    }
+
+    #[test]
+    fn 前の夜のメールの控えが無い夜は比べていないと出し_読めない夜は書かない() {
+        use super::{kept_reads_check, Table};
+        let now = Table {
+            cols: vec!["deal_id".into(), "種類".into()],
+            rows: vec![vec!["d1".into(), "MTG実施".into()]],
+        };
+        // 初めての回・Python が書いた次の夜: 両方とも無い。止めずに、比べていないことを 2 つ返す
+        let (e, notes) = kept_reads_check(None, 10, None, &now);
+        assert!(e.is_empty(), "{e:?}");
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes
+            .iter()
+            .any(|n| n.contains("mail_history.jsonl が無い")));
+        assert!(notes
+            .iter()
+            .any(|n| n.contains("mail_history_signals.jsonl が無い")));
+        // 空のファイル・読みが 0 通も、比べていないと出す
+        let (e, notes) = kept_reads_check(Some(0), 10, Some("\n"), &now);
+        assert!(e.is_empty());
+        assert!(notes.iter().any(|n| n.contains("が空な")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("0 通")), "{notes:?}");
+        // 読めない行が 1 行でもあれば止める (行の数・種類の数は比べられない)
+        let prev = format!(
+            "{}\n{{壊れた行\n",
+            serde_json::json!({"deal_id": "d1", "種類": "MTG実施"})
+        );
+        let (e, notes) = kept_reads_check(Some(10), 10, Some(&prev), &now);
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(e[0].contains("読めない行が 1 行"), "{e:?}");
+        assert!(notes.is_empty());
     }
 
     #[test]
