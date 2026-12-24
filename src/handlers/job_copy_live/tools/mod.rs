@@ -11,7 +11,7 @@ use crate::handlers::cs_dashboard as cs;
 use chrono::{Days, NaiveDate};
 use ts_rs::TS;
 pub(crate) mod applied;
-mod occupation;
+pub(crate) mod occupation;
 pub(crate) mod similar;
 
 /// 直近 52 週の実績の合計。求人の索引に、求人ごとに 1 つ持つ。

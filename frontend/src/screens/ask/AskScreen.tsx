@@ -29,6 +29,8 @@ export function errorText(error: ApiError): string {
         return "この画面は、いまは決まった人だけが使えます。";
       case "ask_read_failed":
         return "質問を読み取れませんでした。もう一度押すか、言い方を変えてみてください。";
+      case "ask_ai_unreachable":
+        return "質問を読み取る AI につながりません。少し待ってからもう一度押してください。";
       case "ask_ai_not_configured":
         return "質問を読み取る AI が設定されていません。";
       case "question_invalid":
@@ -37,7 +39,7 @@ export function errorText(error: ApiError): string {
       case "hubspot_rate_limited":
         return "HubSpot が混み合っています。少し待ってからもう一度押してください。";
       case "ask_timeout":
-        return "時間内に数え終わりませんでした。もう一度押すと、続きから速く答えられることがあります。";
+        return "時間内に数え終わりませんでした。期間を短くするか、少し待ってからもう一度押してください。";
     }
     if (error.status === 403) return "この画面を見る権限がありません。";
   }
@@ -139,6 +141,7 @@ export function AskScreen() {
               id="ask-question"
               value={question}
               maxLength={300}
+              aria-describedby="ask-care"
               autoComplete="off"
               onChange={(e) => { setQuestion(e.target.value); }}
             />
@@ -146,6 +149,7 @@ export function AskScreen() {
               聞く
             </button>
           </div>
+          <p id="ask-care" className="ask-care">応募者の氏名や電話は書かないでください。</p>
         </form>
         {phase === "idle" && <Examples items={EXAMPLES} onPick={setQuestion} />}
         <p className="ask-progress" role="status">

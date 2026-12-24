@@ -8,7 +8,7 @@
 use super::*;
 
 /// 表に出す区分の名前。2 で決めたものは大まかだと分かるようにする。
-pub(super) fn of_text(text: &str) -> Option<String> {
+pub(crate) fn of_text(text: &str) -> Option<String> {
     super::moves::job_kind(text)
         .map(str::to_owned)
         .or_else(|| crate::handlers::job_copy_live::apply_reasons::classify(text).map(coarse))

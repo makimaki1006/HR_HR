@@ -18,7 +18,7 @@ fn applied(r: &AskReadResponse) -> &AppliedQuery {
 fn only_words_in_the_question_become_filters() {
     let r = read(
         "先週、架空さんの担当で大阪の事務に応募が来た求人は？ 年収400万円以上で",
-        json!({"kind":"applied","period":{"type":"last_week"},"owner":"架空","company":"よその会社","occupation":"事務",
+        json!({"kind":"applied","period":"先週","owner":"架空","company":"よその会社","occupation":"事務",
             "media":["AirWork"],"prefecture":["大阪府","東京都"],"contract":"ended","unused":["年収400万円以上","質問に無い条件"]}),
     );
     let q = applied(&r);
@@ -61,20 +61,20 @@ fn unanswerable_questions_are_refused() {
 
 #[test]
 fn deal_numbers_are_read_by_code_and_urls_are_not_sent_to_the_ai() {
-    let url = "https://app.example.invalid/contacts/1/record/0-3/12345678901/ に近い実績は？";
-    assert_eq!(deal_id(url).as_deref(), Some("12345678901"));
+    let url = "https://app.example.invalid/contacts/1/record/0-3/12345678901に、先月近い実績は？";
+    assert_eq!(words::deal_id(url).as_deref(), Some("12345678901"));
     assert_eq!(
-        deal_id("取引12345678901に近い実績").as_deref(),
+        words::deal_id("取引12345678901に近い実績").as_deref(),
         Some("12345678901")
     );
     assert_eq!(
-        deal_id("https://app.example.invalid/contacts/1/record/0-420/12345678901 に近い"),
+        words::deal_id("https://app.example.invalid/contacts/1/record/0-420/12345678901 に近い"),
         None
     );
-    assert!(!prompt(url, today()).contains("12345678901"));
+    assert!(!prompt(url).contains("12345678901"));
     let r = read(
         url,
-        json!({"kind":"similar","deal":"架空物流","period":{"type":"last_month"}}),
+        json!({"kind":"similar","deal":"架空物流","period":"先月"}),
     );
     assert_eq!(
         r.query,
@@ -86,30 +86,268 @@ fn deal_numbers_are_read_by_code_and_urls_are_not_sent_to_the_ai() {
     assert_eq!(r.unused.len(), 1);
 }
 
+/// URL のすぐ後ろに日本語が続いても、後ろの文を AI に渡す。番号はコードが読む。
 #[test]
-fn periods_are_computed_by_code() {
-    let p = |v: Value| period(&serde_json::from_value(v).unwrap(), today());
-    let d = |v: &str| v.parse::<NaiveDate>().unwrap();
+fn text_after_a_url_reaches_the_ai() {
+    let url = "https://app.example.invalid/contacts/1/record/0-3/12345678901";
+    for q in [
+        format!("{url}に近い顧客・職種の応募獲得実績は？"),
+        format!("（{url}）に近い顧客・職種の応募獲得実績は？"),
+        format!("「{url}/?eschref=%2Fcontacts」に近い顧客・職種の応募獲得実績は？"),
+        format!("{url}　に近い顧客・職種の応募獲得実績は？"),
+        "app.example.invalid/contacts/1/record/0-3/12345678901に近い顧客・職種の応募獲得実績は？"
+            .into(),
+    ] {
+        assert_eq!(words::deal_id(&q).as_deref(), Some("12345678901"), "{q}");
+        let sent = words::masked(&q);
+        assert!(sent.contains("に近い顧客・職種の応募獲得実績は?"), "{sent}");
+        assert!(
+            sent.contains("（取引のURL）") && !sent.contains("example"),
+            "{sent}"
+        );
+    }
+}
+
+#[test]
+fn phones_and_mails_are_masked_and_never_a_deal_number() {
+    for (q, secret) in [
+        (
+            "架空花子 090-1234-5678 hanako@example.invalid の応募",
+            "5678",
+        ),
+        ("架空花子さん（09012345678）に近い実績は？", "9012345678"),
+        ("電話０９０ １２３４ ５６７８の人", "5678"),
+        ("+81 90-1234-5678に近い", "5678"),
+        ("03(1234)5678 と 0120-123-456", "123"),
+    ] {
+        let sent = words::masked(q);
+        assert!(!sent.contains(secret) && !sent.contains('@'), "{sent}");
+        assert!(words::has_contact(q), "{q}");
+        assert_eq!(words::deal_id(q), None, "{q}");
+    }
+    for q in [
+        "2026-01-10 2026-01-20の応募",
+        "0-3 10件",
+        "12/10〜12/15",
+        "取引12345678901",
+    ] {
+        assert!(!words::has_contact(q), "{q}");
+    }
+    let r = read(
+        "架空花子 090-1234-5678 の応募が来ている求人は？",
+        json!({"kind":"applied"}),
+    );
+    assert!(r.query.is_none() && r.message.contains("電話番号"));
+}
+
+/// 「以外」は、AI がどう読んでも断る。頼み方の「ない」では断らない。
+#[test]
+fn excluding_questions_are_refused() {
+    for q in [
+        "事務以外で応募が来ている求人は？",
+        "応募が来ている求人で、事務を除いたものは？",
+        "AirWork以外で応募が来ている求人は？",
+        "架空さんの担当ではない求人で応募が来ているのは？",
+        "契約していない先で応募が来ている求人は？",
+    ] {
+        assert!(
+            read(q, json!({"kind":"applied","occupation":"事務"}))
+                .query
+                .is_none(),
+            "{q}"
+        );
+    }
+    for q in [
+        "応募が来ている求人を教えてくれない？",
+        "すみません、応募が来ている求人は？",
+    ] {
+        assert!(read(q, json!({"kind":"applied"})).query.is_some(), "{q}");
+    }
+}
+
+#[test]
+fn employment_words_are_not_searched_as_occupation() {
+    let r = read(
+        "契約中で、正社員の求人で応募が来ているのは？",
+        json!({"kind":"applied","occupation":"正社員","contract":"active"}),
+    );
+    assert_eq!(applied(&r).occupation, None);
+    assert_eq!(applied(&r).contract, [ContractState::Active]);
+    assert_eq!(r.unused, ["雇用形態「正社員」"]);
+    let r = read(
+        "契約社員の事務の応募は？",
+        json!({"kind":"applied","occupation":"契約社員の事務","contract":"active","unused":["契約社員"]}),
+    );
+    assert_eq!(applied(&r).occupation.as_deref(), Some("事務"));
+    assert!(applied(&r).contract.is_empty());
+    let (rest, found) = words::split_employment("パートナー営業");
+    assert!(rest == "パートナー営業" && found.is_empty());
+}
+
+/// AI が黙って落とした条件も、使えなかった条件に出す。
+#[test]
+fn dropped_words_are_shown() {
+    let unused = |q: &str, r: Value| read(q, r).unused;
     assert_eq!(
-        p(json!({"type":"last_days","days":14})),
-        Ok(Some((d("2026-12-11"), today())))
+        unused(
+            "女性の応募が5件以上来ている事務の求人は？",
+            json!({"kind":"applied","occupation":"事務"})
+        ),
+        ["「女性」", "「5件以上」"]
     );
     assert_eq!(
-        p(json!({"type":"last_month"})),
-        Ok(Some((d("2026-11-01"), d("2026-11-30"))))
+        unused(
+            "先週、大阪の製造でAirWorkに応募が来ている求人を多い順に一覧で教えて",
+            json!({"kind":"applied","period":"先週","occupation":"製造","prefecture":["大阪府"],"media":["AirWork"],"unused":["多い順"]})
+        ),
+        Vec::<String>::new()
+    );
+    let r = read(
+        "架空さんの担当で応募が来ている求人は？",
+        json!({"kind":"applied","company":"架空さん"}),
     );
     assert_eq!(
-        p(json!({"type":"this_week"})),
-        Ok(Some((d("2026-12-21"), today())))
+        (applied(&r).owner.as_deref(), &applied(&r).company),
+        (Some("架空"), &None)
     );
-    // 「3月」を来年と読んだときは、前の年にする。
-    let march = Ok(Some((d("2026-03-01"), d("2026-03-31"))));
+    // 契約の状態は、はっきり書いてあるときだけ使う。
+    let r = read(
+        "契約が切れそうな会社で応募が来ている求人は？",
+        json!({"kind":"applied","contract":"ended"}),
+    );
+    assert!(applied(&r).contract.is_empty() && !r.unused.is_empty());
+    let r = read(
+        "契約が終わっている会社の応募は？",
+        json!({"kind":"applied","contract":"ended"}),
+    );
     assert_eq!(
-        p(json!({"type":"range","from":"2027-03-01","to":"2027-03-31"})),
-        march
+        (applied(&r).contract.as_slice(), r.unused.len()),
+        (&[ContractState::Ended][..], 0)
     );
-    assert!(p(json!({"type":"last_days","days":400})).is_err());
-    assert!(p(json!({"type":"range","from":"12月1日"})).is_err());
+    assert_eq!(
+        unused(
+            "派遣の求人で応募が来ているのは？",
+            json!({"kind":"applied","occupation":"派遣"})
+        )[0],
+        "雇用形態「派遣」"
+    );
+    let r = read("介護の応募は？", json!({"kind":"applied","company":"介護"}));
+    assert_eq!(
+        (applied(&r).occupation.as_deref(), &applied(&r).company),
+        (Some("介護"), &None)
+    );
+    let r = read(
+        "札幌の警備員か清掃で応募が来ている求人は？",
+        json!({"kind":"applied","occupation":"警備員か清掃"}),
+    );
+    assert!(applied(&r).occupation.is_none() && r.unused.join("").contains("警備員か清掃"));
+    let r = read(
+        "札幌の警備員で応募が来ている求人は？",
+        json!({"kind":"applied","occupation":"札幌の警備員"}),
+    );
+    assert_eq!(
+        (applied(&r).occupation.as_deref(), r.unused.clone()),
+        (Some("警備員"), vec!["「札幌」".to_owned()])
+    );
+    assert_eq!(
+        unused(
+            "取引12345678901に近い先で、大阪のAirWorkの実績は？",
+            json!({"kind":"similar"})
+        )
+        .len(),
+        2
+    );
+    assert!(read("応募が少ない求人は？", json!({"kind":"applied"}))
+        .query
+        .is_none());
+}
+
+/// 期間は質問の文からコードが決める。`None` は、使えなかった条件に出して、期間を使わない。
+#[test]
+fn periods_are_read_from_the_question_by_code() {
+    for (q, want, unused) in [
+        (
+            "３月に応募が来た求人は？",
+            Some(("2026-03-01", "2026-03-31")),
+            "",
+        ),
+        ("3月の応募", Some(("2026-03-01", "2026-03-31")), ""),
+        ("2025年12月の応募", Some(("2025-12-01", "2025-12-31")), ""),
+        ("去年の11月の応募", Some(("2025-11-01", "2025-11-30")), ""),
+        ("12月の応募", Some(("2026-12-01", "2026-12-24")), ""),
+        ("10月から11月の応募", Some(("2026-10-01", "2026-11-30")), ""),
+        ("先々週に応募が来た", Some(("2026-12-07", "2026-12-13")), ""),
+        ("先週の応募", Some(("2026-12-14", "2026-12-20")), ""),
+        (
+            "先週から応募が来ている",
+            Some(("2026-12-14", "2026-12-24")),
+            "",
+        ),
+        ("今週の応募", Some(("2026-12-21", "2026-12-24")), ""),
+        ("先月の応募", Some(("2026-11-01", "2026-11-30")), ""),
+        ("先々月の応募", Some(("2026-10-01", "2026-10-31")), ""),
+        ("一昨日の応募", Some(("2026-12-22", "2026-12-22")), ""),
+        ("直近１４日の応募", Some(("2026-12-11", "2026-12-24")), ""),
+        ("ここ二週間の応募", Some(("2026-12-11", "2026-12-24")), ""),
+        ("直近3か月の応募", Some(("2026-09-25", "2026-12-24")), ""),
+        ("10日以内の応募", Some(("2026-12-15", "2026-12-24")), ""),
+        ("3日前からの応募", Some(("2026-12-21", "2026-12-24")), ""),
+        ("12/10〜12/15の応募", Some(("2026-12-10", "2026-12-15")), ""),
+        (
+            "12月10日から15日の応募",
+            Some(("2026-12-10", "2026-12-15")),
+            "",
+        ),
+        (
+            "2026-12-01から2026-12-05まで",
+            Some(("2026-12-01", "2026-12-05")),
+            "",
+        ),
+        ("11/20〜12/31の応募", Some(("2026-11-20", "2026-12-24")), ""),
+        (
+            "先月の後半に応募が来た",
+            Some(("2026-11-01", "2026-11-30")),
+            "後半",
+        ),
+        ("3月上旬の応募", Some(("2026-03-01", "2026-03-31")), "上旬"),
+        ("先週末に応募が来た", None, "先週末"),
+        ("先月末の応募", None, "先月末"),
+        ("12/10から15日間の応募", None, "12/10から15日間"),
+        ("先週より応募が多い", None, "先週との比較"),
+        ("先週と今週の応募", None, "先週"),
+        ("今年の応募", None, "今年"),
+        ("直近400日の応募", None, "直近400日"),
+        ("12/20〜1/5の応募", None, "12/20~1/5"),
+        ("最近応募が来た求人", None, ""),
+        ("四日市の求人", None, ""),
+    ] {
+        let p = words::period(q, "", today());
+        let got = p.window.map(|w| (w.0.to_string(), w.1.to_string()));
+        let want = want.map(|w| (w.0.to_owned(), w.1.to_owned()));
+        assert_eq!(got, want, "{q} {p:?}");
+        assert_eq!(p.unused.is_empty(), unused.is_empty(), "{q} {p:?}");
+        assert!(p.unused.join("").contains(unused), "{q} {p:?}");
+    }
+    // コードが拾えない言い方は、AI が写した言葉から気づく。
+    assert_eq!(
+        words::period("お盆前の夏の応募", "夏", today())
+            .unused
+            .len(),
+        2
+    );
+    assert!(words::period("先週の応募", "先週", today())
+        .unused
+        .is_empty());
+}
+
+#[test]
+fn a_part_of_a_period_that_cannot_be_used_is_shown() {
+    let r = read(
+        "先月の後半に、土日休みの事務に応募が来た求人は？",
+        json!({"kind":"applied","period":"先月の後半","occupation":"事務","unused":["土日休み"]}),
+    );
+    assert_eq!(applied(&r).from.as_deref(), Some("2026-11-01"));
+    assert_eq!(r.unused, ["土日休み", "期間「後半」"]);
 }
 
 /// ログイン・テスター・要求元の 3 つを、両方の API で確かめる。

@@ -18,7 +18,7 @@ export function AppliedResult({ data }: { data: AppliedAnswer }) {
   const last = data.windows.at(-1);
   return (
     <>
-      <section className="ask-basis">
+      <section className="ask-basis ask-basis-line">
         <h2>使った条件</h2>
         <ul>
           <li>
@@ -35,41 +35,6 @@ export function AppliedResult({ data }: { data: AppliedAnswer }) {
           </li>
         </ul>
       </section>
-      {groups.length > 0 && (
-        <div className="ask-table-wrap">
-          <table className="ask-table ask-sum">
-            <caption>契約の状態ごとの数</caption>
-            <thead>
-              <tr>
-                <th scope="col">契約</th>
-                {data.windows.map((w) => (
-                  <th scope="col" key={w.label}>{w.label}の求人 / 応募 / 会社</th>
-                ))}
-                <th scope="col">応募受付のまま{last && `（${last.label}）`}</th>
-                <th scope="col">コンサル側の未対応案件</th>
-              </tr>
-            </thead>
-            <tbody>
-              {groups.map((g) => {
-                const c = g.counts.at(-1);
-                return (
-                  <tr key={g.contract}>
-                    <th scope="row">{LABEL[g.contract]}</th>
-                    {g.counts.map((n, i) => (
-                      <td className="ask-num" key={data.windows[i]?.label ?? i}>
-                        {num(n.listings)} / {num(n.applications)} /{" "}
-                        {g.contract === "unlinked" ? "—" : num(n.companies)}
-                      </td>
-                    ))}
-                    <td className="ask-num">{num(c?.received ?? 0)}</td>
-                    <td className="ask-num">{num(c?.unhandled ?? 0)}</td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      )}
       {groups.length > 1 && (
         <div className="ask-tabs" role="group" aria-label="一覧に出す契約の状態">
           {groups.map((g) => (
@@ -129,6 +94,41 @@ export function AppliedResult({ data }: { data: AppliedAnswer }) {
             </tr>
           )}
         />
+      )}
+      {groups.length > 0 && (
+        <details className="ask-fold">
+          <summary>契約の状態ごとの数</summary>
+          <table className="ask-table ask-sum" aria-label="契約の状態ごとの数">
+            <thead>
+              <tr>
+                <th scope="col">契約</th>
+                {data.windows.map((w) => (
+                  <th scope="col" key={w.label}>{w.label}の求人 / 応募 / 会社</th>
+                ))}
+                <th scope="col">応募受付のまま{last && `（${last.label}）`}</th>
+                <th scope="col">コンサル側の未対応案件</th>
+              </tr>
+            </thead>
+            <tbody>
+              {groups.map((g) => {
+                const c = g.counts.at(-1);
+                return (
+                  <tr key={g.contract}>
+                    <th scope="row">{LABEL[g.contract]}</th>
+                    {g.counts.map((n, i) => (
+                      <td className="ask-num" key={data.windows[i]?.label ?? i}>
+                        {num(n.listings)} / {num(n.applications)} /{" "}
+                        {g.contract === "unlinked" ? "—" : num(n.companies)}
+                      </td>
+                    ))}
+                    <td className="ask-num">{num(c?.received ?? 0)}</td>
+                    <td className="ask-num">{num(c?.unhandled ?? 0)}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </details>
       )}
       <Notes items={data.notes} />
     </>

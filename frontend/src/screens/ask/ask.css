@@ -6,7 +6,7 @@ body:has(> #app-root > .ask-page) { margin: 0; }
   --ask-ink: #23272c;
   --ask-blue: #24517c;
   min-height: 100vh;
-  padding: 32px 24px 64px;
+  padding: 20px 24px 64px;
   background: #efece5;
   color: var(--ask-ink);
   font-family: -apple-system, BlinkMacSystemFont, "Hiragino Kaku Gothic ProN", "Yu Gothic", Meiryo, sans-serif;
@@ -20,12 +20,13 @@ body:has(> #app-root > .ask-page) { margin: 0; }
 .ask-page :is(a, button, input):focus-visible { outline: 2px solid var(--ask-blue); outline-offset: 2px; }
 .ask-page button { font: inherit; cursor: pointer; }
 .ask-page button:disabled { cursor: default; opacity: 0.55; }
-.ask-sheet { max-width: 1240px; margin: 0 auto; padding: 32px 40px 48px; background: #fffefb; border: 1px solid var(--ask-line); }
+.ask-sheet { max-width: 1240px; margin: 0 auto; padding: 20px 40px 48px; background: #fffefb; border: 1px solid var(--ask-line); }
 .ask-nav { font-size: 13px; }
-.ask-page h1 { margin-top: 12px; font-size: 24px; line-height: 1.4; }
+.ask-page h1 { margin-top: 4px; font-size: 24px; line-height: 1.4; }
 .ask-page h2 { font-size: 15px; }
-.ask-form { margin-top: 20px; }
+.ask-form { margin-top: 12px; }
 .ask-form label { display: block; margin-bottom: 4px; color: var(--ask-muted); font-size: 13px; }
+.ask-form .ask-care { margin-top: 4px; color: var(--ask-muted); font-size: 13px; }
 .ask-line { display: flex; gap: 8px; }
 .ask-line input { flex: 1; min-width: 0; padding: 10px 12px; border: 1px solid #a8a398; border-radius: 4px; background: #fff; color: inherit; font: inherit; font-size: 16px; }
 .ask-line button { padding: 0 24px; border: 1px solid var(--ask-blue); border-radius: 4px; background: var(--ask-blue); color: #fff; }
@@ -43,6 +44,15 @@ body:has(> #app-root > .ask-page) { margin: 0; }
 .ask-choices span { color: var(--ask-muted); font-size: 13px; }
 .ask-basis { margin-top: 24px; }
 .ask-basis ul, .ask-notes ul { padding-left: 20px; }
+/* 求人の一覧が最初の画面に入るように、条件は続けて並べる。 */
+.ask-basis-line { display: flex; gap: 4px 16px; margin-top: 12px; font-size: 13px; }
+.ask-basis-line h2 { flex: none; font-size: 13px; }
+.ask-basis-line ul { display: flex; flex-wrap: wrap; gap: 0 20px; padding: 0; list-style: none; }
+.ask-basis-line ~ .ask-tabs { margin-top: 12px; }
+.ask-basis-line ~ .ask-table-wrap { margin-top: 12px; }
+.ask-fold { margin-top: 20px; overflow-x: auto; font-size: 13px; }
+.ask-fold summary { color: var(--ask-blue); cursor: pointer; }
+.ask-fold table { margin-top: 8px; }
 .ask-table-wrap { margin-top: 20px; overflow-x: auto; }
 .ask-table { width: 100%; border-collapse: collapse; font-size: 13px; line-height: 1.5; }
 .ask-table caption { padding-bottom: 6px; font-size: 14px; font-weight: 600; text-align: left; }
@@ -59,6 +69,7 @@ body:has(> #app-root > .ask-page) { margin: 0; }
 .ask-more { margin-top: 12px; padding: 6px 16px; border: 1px solid #a8a398; border-radius: 4px; background: #fff; color: inherit; }
 .ask-notes { margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--ask-line); color: #454a50; font-size: 13px; }
 @media (max-width: 720px) {
+  .ask-basis-line { display: block; }
   .ask-page { padding: 0; }
   .ask-sheet { padding: 20px 16px 40px; border: 0; }
 }
