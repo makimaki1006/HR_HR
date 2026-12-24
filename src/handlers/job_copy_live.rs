@@ -38,6 +38,7 @@ mod consultant_flags;
 mod consultant_good;
 mod consultant_houjin;
 mod consultant_risk;
+pub(crate) mod contact_links;
 mod deal_application_reasons;
 mod deal_board;
 mod deal_summary;
@@ -2361,6 +2362,7 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         )
         .route("/api/listing-check/fixes", get(listing_checks::read_fixes))
         .merge(drafts::router(state, access.clone()))
+        .merge(contact_links::router())
         .merge(saved_notes::router())
         .merge(transfer::router())
         .merge(report_slides::router())

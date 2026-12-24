@@ -153,7 +153,7 @@ function EventItem({ e }: { e: DetailEvent }) {
         {e.mail_type ? <span className="cv2-tag">{e.mail_type}</span> : null}
       </>
     );
-    body = <p className="cv2-subj">{orText(e.subject, '件名なし')}</p>;
+    body = <p className="cv2-subj">{e.subject_hidden ? '件名は非表示（担当と管理者だけ）' : orText(e.subject, '件名なし')}</p>;
   } else if (k === 'call') {
     const who = e.handler_label ?? e.handler ?? e.owner;
     head = (

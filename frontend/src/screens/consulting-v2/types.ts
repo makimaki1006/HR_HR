@@ -220,6 +220,8 @@ export interface DetailEvent {
   direction?: string | null;
   mail_type?: string | null;
   subject?: string | null;
+  /** メールの件名を、担当と管理者でないため外した。 */
+  subject_hidden?: boolean;
   duration_sec?: number | null;
   contact?: boolean;
   handler?: string | null;

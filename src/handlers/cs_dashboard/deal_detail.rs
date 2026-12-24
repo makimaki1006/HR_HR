@@ -370,6 +370,8 @@ pub fn build_deal_detail(
             json!({
                 "kind": "mtg", "date": day.to_string(), "time": time,
                 "fact": true, "source_label": "Zoom 録画（事実）",
+                // 案件管理の「過去の連絡」の行と結ぶ番号
+                "recording_id": text(g("録画UUID")),
                 "subject": text(g("件名")), "host": text(g("ホスト氏名")),
                 "minutes": opt_num(g("所要分")),
                 "mtg_type": text(g("MTG種別")),
@@ -472,7 +474,7 @@ pub fn build_deal_detail(
         events.push((day, g("送信日時（JST）").get(11..).unwrap_or_default().to_string(), kind_rank("email"), format!("a{i:06}"), json!({
             "kind": "email", "date": day.to_string(), "time": time, "fact": true,
             "source_label": "メール", "direction": text(g("向き")), "mail_type": text(g("種類")),
-            "subject": text(g("件名")),
+            "subject": text(g("件名")), "mail_id": text(mail_id),
             "zoom_held_time": if g("zoom_meeting_id").trim().is_empty() { None } else { hhmm(g("zoom_held")) },
             "attach": attach,
         })));
@@ -770,6 +772,25 @@ pub(crate) fn gate_transcripts(
         if summary.get("transcript").is_some_and(|t| !t.is_null()) {
             summary["transcript"] = Value::Null;
             summary["transcript_note"] = json!(TRANSCRIPT_LIMITED_NOTE);
+        }
+    }
+}
+
+/// メールの件名を、その案件の担当と管理者のときだけ残す（応募者の名前が入ることがあるため）。
+/// 応募者あてのメールの印はシートに無く、件名だけでは見分けきれないので、メールは全部外す
+/// （案件管理の「過去の連絡」と同じ。`contact_links::SUBJECT_RULE`）。
+/// ほかの人には件名を null にし、外したことだけを `subject_hidden` で返す（件名があったかは伝えない）。
+pub(crate) fn gate_subjects(
+    v: &mut Value,
+    access: crate::handlers::job_copy_live::deal_access::DealAccess,
+) {
+    if access.is_full() {
+        return;
+    }
+    for event in v["events"].as_array_mut().into_iter().flatten() {
+        if event["kind"] == "email" {
+            event["subject"] = Value::Null;
+            event["subject_hidden"] = json!(true);
         }
     }
 }
