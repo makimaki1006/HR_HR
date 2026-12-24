@@ -1,9 +1,9 @@
 //! Read-only job management. Existing HubSpot associations remain the source of truth.
 #[path = "job_copy_live/apply_reasons.rs"]
 mod apply_reasons;
-pub(crate) mod deal_access;
 /// 日本語の質問に答える画面 (/app/ask)。
 pub mod ask;
+pub(crate) mod deal_access;
 #[path = "job_copy_live/recent_changes.rs"]
 mod recent_changes;
 #[path = "job_copy_live/report_snapshot.rs"]
