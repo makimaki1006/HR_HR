@@ -9,6 +9,10 @@ export type ProactiveRow = {
  */
 counts: string, 
 /**
+ * 比べた前の 8 週（「9/28〜11/22」）。減る前の 8 週と比べ続けている案件は、画面の上の期間と違う。
+ */
+period: string, 
+/**
  * 「11/16 の週」
  */
 since: string | null, 
@@ -19,4 +23,8 @@ peer: string | null,
 /**
  * 最後に手を打った日（M/D）。
  */
-last_action: string | null, next_action: string | null, expires: string | null, };
+last_action: string | null, 
+/**
+ * この欄に入る理由（「12/3 に手を打ってから 3 週を過ぎても減ったまま」など）。
+ */
+reason: string | null, next_action: string | null, expires: string | null, };

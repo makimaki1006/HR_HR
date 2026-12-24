@@ -214,12 +214,18 @@ function Table({
                   <td className="pro-nowrap">{i.owner}</td>
                   <td className="ask-num">
                     {i.row.counts}
+                    <small>前 {i.row.period}</small>
                     {i.small && <small>件数が少ない</small>}
                   </td>
                   <td className="pro-nowrap">{i.row.since ?? "—"}</td>
                   <td>{i.row.peer ?? "—"}</td>
-                  <td className="pro-nowrap">
-                    {i.row.last_action ?? "記録なし"}
+                  <td>
+                    <span className="pro-nowrap">
+                      {i.row.last_action ?? "記録なし"}
+                    </span>
+                    {i.row.reason && (
+                      <small className="pro-reason">{i.row.reason}</small>
+                    )}
                   </td>
                   <td>{i.row.next_action ?? "（入っていない）"}</td>
                   {withExpiry && (
@@ -360,9 +366,13 @@ function Ready({ data }: { data: ProactiveResponse }) {
       </label>
 
       <section className="pro-section">
-        <h2>手を打っていない案件（{num(open.length)}件）</h2>
+        <h2>
+          手を打ってから 3 週たった・打っていない案件（{num(open.length)}件）
+        </h2>
         <p className="pro-note">
-          会社名を押すと、週ごとの数・どの求人で減ったか・最後の連絡が開きます。
+          会社名を押すと、週ごとの数・どの求人で減ったか・最後の連絡が開きます。「前の
+          8
+          週」の期間は行ごとに違います（減る前の週と比べ続けている案件があるため）。
         </p>
         {open.length === 0 ? (
           <p className="pro-empty">いまはありません。</p>
@@ -375,7 +385,7 @@ function Ready({ data }: { data: ProactiveResponse }) {
         <h2>手を打った後の案件（{num(acted.length)}件）</h2>
         <p className="pro-note">
           打った日から 3
-          週たっても減ったままなら、上の「手を打っていない案件」に移ります。
+          週たっても減ったままなら、別の欄に移ります。移る先は、行を開いた「手を打った後の応募」に書いています。
         </p>
         {acted.length === 0 ? (
           <p className="pro-empty">いまはありません。</p>

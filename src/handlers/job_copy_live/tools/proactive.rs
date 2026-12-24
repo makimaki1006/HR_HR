@@ -98,12 +98,16 @@ pub(crate) struct ProactiveListing {
 pub(crate) struct ProactiveRow {
     /// 「20 → 2」
     pub(crate) counts: String,
+    /// 比べた前の 8 週（「9/28〜11/22」）。減る前の 8 週と比べ続けている案件は、画面の上の期間と違う。
+    pub(crate) period: String,
     /// 「11/16 の週」
     pub(crate) since: Option<String>,
     /// 「事務・中国・四国の他社 86%」
     pub(crate) peer: Option<String>,
     /// 最後に手を打った日（M/D）。
     pub(crate) last_action: Option<String>,
+    /// この欄に入る理由（「12/3 に手を打ってから 3 週を過ぎても減ったまま」など）。
+    pub(crate) reason: Option<String>,
     pub(crate) next_action: Option<String>,
     pub(crate) expires: Option<String>,
 }
@@ -738,23 +742,36 @@ pub(super) fn actions(
     done.reverse();
     done
 }
-/// 「手を打った」とみなす日。公開し直しが 21 日以内の間を空けて続くとき（同じ求人を毎日出し直すなど）は、
+/// 出し直しが何回続いたら、続きの最初の日から数えるか。
+const CHAIN_MIN: usize = 3;
+/// 「手を打った」とみなす日。ふだんは最後に手を打った日。
+/// 公開し直しが 21 日以内の間を空けて 3 回以上続くとき（同じ求人を毎日出し直すなど）だけ、
 /// 続きの最初の日（その前の本文の変更・公開を含む）から数える。
 /// そうしないと、出し直すたびに日が動き、いつまでも「手を打った後」のままになる。
+/// 1〜2 回出し直しただけなら、その日に手を打ったとみなす。
 pub(super) fn acted_from(done: &[Action]) -> Option<NaiveDate> {
     let mut asc: Vec<&Action> = done.iter().collect();
     asc.sort_by_key(|a| a.day);
+    let last = asc.last()?.day;
     let mut start: Option<NaiveDate> = None;
-    let mut prev: Option<&Action> = None;
+    let mut again: BTreeSet<NaiveDate> = BTreeSet::new();
+    let mut prev: Option<NaiveDate> = None;
     for a in asc {
-        let chained =
-            a.again && prev.is_some_and(|p| (a.day - p.day).num_days() <= ACTED_DAYS as i64);
+        let chained = a.again && prev.is_some_and(|p| (a.day - p).num_days() <= ACTED_DAYS as i64);
         if !chained {
             start = Some(a.day);
+            again.clear();
         }
-        prev = Some(a);
+        if a.again {
+            again.insert(a.day);
+        }
+        prev = Some(a.day);
     }
-    start
+    if again.len() >= CHAIN_MIN {
+        start
+    } else {
+        Some(last)
+    }
 }
 /// 何をしたか（日ごとにまとめ、新しい 3 日分）。
 fn action_text(done: &[Action]) -> String {
@@ -1036,9 +1053,14 @@ fn budget(input: &Inputs, rows: &[usize]) -> Option<String> {
             if health(row, Some(f), cal) != Health::Usable {
                 continue;
             }
-            // 前の 8 週と、直近 4 週の最後の週まで掲載していた求人だけ（途中で終えた求人は入れない）。
+            // 前の 8 週と、直近 4 週の最後の日まで掲載していた求人だけ（途中で終えた求人は入れない）。
+            // 終えた後の週にも表示が少し残るので、表示の数でなく求人の状態の履歴で見る。
             let (x, y) = (cal.sum(f, cal.base()), cal.sum(f, cal.recent()));
-            let to_the_end = f.weeks.get(&cal.latest).is_some_and(|w| w.impressions > 0);
+            let (_, last_week) = cal.recent();
+            let to_the_end = match f.history_from {
+                Some(_) => f.ended.is_none_or(|d| d > last_week + Days::new(6)),
+                None => is_live(row),
+            } && f.weeks.get(&cal.latest).is_some_and(|w| w.impressions > 0);
             if x.weeks == 0 || y.weeks == 0 || !to_the_end {
                 continue;
             }
@@ -1082,11 +1104,64 @@ pub(super) enum Group {
     /// 減ってから 12 週を過ぎても減ったまま（手を打った後の 21 日は「手を打った後」に出す）。
     Long,
 }
+impl Group {
+    /// 画面の欄の名前（「…に移ります」の文に使う）。
+    fn label(self) -> &'static str {
+        match self {
+            Group::Open => "手を打ってから 3 週たった・打っていない案件",
+            Group::Acted => "手を打った後の案件",
+            Group::Expiring => "満了が近い案件",
+            Group::Expired => "満了日が過ぎたままの案件（畳んだ欄）",
+            Group::Long => "12 週を過ぎても減ったままの案件（畳んだ欄）",
+        }
+    }
+}
+/// 欄の決め方。`k` は減ったと見た時点（何週前か）。オプションの契約は、満了日が過ぎていても正しい値なので、
+/// 過ぎた満了日を見ない（ほかの案件と同じ欄に入れる）。
+fn group_of(
+    expiry: Option<NaiveDate>,
+    option: bool,
+    start: Option<NaiveDate>,
+    k: usize,
+    today: NaiveDate,
+) -> Group {
+    let expiry = expiry.filter(|d| !(option && *d < today));
+    if expiry.is_some_and(|d| d < today) {
+        Group::Expired
+    } else if expiry.is_some_and(|d| d <= today + Days::new(EXPIRY_DAYS)) {
+        Group::Expiring
+    } else if start.is_some_and(|d| d + Days::new(ACTED_DAYS) >= today) {
+        Group::Acted
+    } else if k > FOLLOW_WEEKS as usize {
+        Group::Long
+    } else {
+        Group::Open
+    }
+}
+/// オプションの契約のステージ（「オプション（求人追加・一次対応）」「満了済オプション（一次対応・追加）」）。
+/// 追加の契約が終わったもので、満了日が過ぎていても直す日付ではない。
+const OPTION_STAGES: [&str; 2] = ["1049738304", "1281526627"];
+pub(super) fn is_option(deal: &Deal) -> bool {
+    deal.stage
+        .as_deref()
+        .is_some_and(|s| OPTION_STAGES.contains(&s))
+}
 fn ymd(d: NaiveDate) -> String {
     d.format("%Y/%m/%d").to_string()
 }
 
+/// 日付を 1〜4 週進めて同じ決まりで計算したときの、案件ごとの欄（`sections` の値）。週の数 → 案件 → 欄。
+pub(super) type Ahead = HashMap<u64, BTreeMap<String, &'static str>>;
+
 pub(super) fn assemble(input: &Inputs) -> (ProactiveResponse, Vec<Value>) {
+    assemble_with(input, None)
+}
+/// `ahead` があれば、手を打った後の案件の「移る先」を、日付を進めた計算の結果から書く。
+/// 無ければ、今の決まりから見込む（減ったと見た時点が同じだけ古くなるとして）。
+pub(super) fn assemble_with(
+    input: &Inputs,
+    ahead: Option<&Ahead>,
+) -> (ProactiveResponse, Vec<Value>) {
     let base = input.base;
     let records = &base.index.records;
     let layout = layout(base);
@@ -1137,7 +1212,8 @@ pub(super) fn assemble(input: &Inputs) -> (ProactiveResponse, Vec<Value>) {
             .contract_expiration_date
             .as_deref()
             .and_then(owner_todo::date);
-        let past_expiry = expiry.filter(|d| *d < input.today);
+        let option = is_option(deal);
+        let past_expiry = expiry.filter(|d| *d < input.today && !option);
         let picked = anchor(rec, &counted.totals);
         let Some(anchor) = picked else {
             if let Some(d) = past_expiry {
@@ -1191,22 +1267,13 @@ pub(super) fn assemble(input: &Inputs) -> (ProactiveResponse, Vec<Value>) {
         let done = actions(input, &layout, deal, &template);
         let start = acted_from(&done);
         let last = done.first().map(|a| a.day);
-        let group = if past_expiry.is_some() {
-            Group::Expired
-        } else if expiry.is_some_and(|d| d <= input.today + Days::new(EXPIRY_DAYS)) {
-            Group::Expiring
-        } else if start.is_some_and(|d| d + Days::new(ACTED_DAYS) >= input.today) {
-            Group::Acted
-        } else if anchor.k > FOLLOW_WEEKS as usize {
-            Group::Long
-        } else {
-            Group::Open
-        };
+        let group = group_of(expiry, option, start, anchor.k, input.today);
+        let chained = start.is_some() && last != start;
         let after = match (group, start) {
             (Group::Acted, Some(a)) => {
                 let days = (input.today - a).num_days().max(0) as u64;
                 let expected = b as f64 / (BASE_WEEKS * 7) as f64 * days as f64;
-                let chain = if last != Some(a) {
+                let chain = if chained {
                     format!(
                         "（公開し直しが続いているので、続きの最初の {} から数えています）",
                         md(a)
@@ -1214,14 +1281,55 @@ pub(super) fn assemble(input: &Inputs) -> (ProactiveResponse, Vec<Value>) {
                 } else {
                     String::new()
                 };
+                // 移る先: 3 週を過ぎた日の週に、日付を進めて同じ決まりで欄を決める（減ったと見た時点も同じだけ古くなる）。
+                let moved = a + Days::new(ACTED_DAYS + 1);
+                let n = ((moved - input.today).num_days().max(0) as u64).div_ceil(7);
+                let k = anchor.k + n as usize;
+                let gone = format!(
+                    "ここまでの応募の数なら、この知らせから外れます（減る前の {:.0}% を超えるか、比べられる {LONG_WEEKS} 週を過ぎるため）",
+                    DROP_RATIO * 100.0
+                );
+                let to = match ahead.and_then(|x| x.get(&n)) {
+                    Some(later) => match later.get(&deal.id).copied() {
+                        Some("open") => format!("「{}」に移ります", Group::Open.label()),
+                        Some("long") => format!("「{}」に移ります", Group::Long.label()),
+                        Some("expiring") => format!("「{}」に移ります", Group::Expiring.label()),
+                        Some("expired_dropped" | "expired") => {
+                            format!("「{}」に移ります", Group::Expired.label())
+                        }
+                        Some("few") => "「もともと件数が少ない案件（畳んだ欄）」に移ります".into(),
+                        _ => gone,
+                    },
+                    None if k > LONG_WEEKS as usize => gone,
+                    None => {
+                        let later =
+                            group_of(expiry, option, start, k, input.today + Days::new(7 * n));
+                        format!("「{}」に移ります", later.label())
+                    }
+                };
                 Some(format!(
-                    "{} より後の {days} 日: 応募 {} 件（前の 8 週の調子なら 約 {} 件）{chain}。{} を過ぎても減ったままなら「手を打っていない案件」に移ります。",
+                    "{} より後の {days} 日: 応募 {} 件（前の 8 週の調子なら 約 {} 件）{chain}。{} を過ぎても減ったままなら{to}。",
                     md(a),
                     rec.after(a),
                     n1(expected),
                     md(a + Days::new(ACTED_DAYS))
                 ))
             }
+            _ => None,
+        };
+        // 手を打っていない・12 週を過ぎた欄に入る理由。
+        let reason = match (group, start) {
+            (Group::Open | Group::Long, None) => {
+                Some("記録の範囲で、求人の本文の変更・公開が無い".to_owned())
+            }
+            (Group::Open | Group::Long, Some(a)) if chained => Some(format!(
+                "{} から出し直しが続き、その日から 3 週を過ぎても減ったまま",
+                md(a)
+            )),
+            (Group::Open | Group::Long, Some(a)) => Some(format!(
+                "{} に手を打ってから 3 週を過ぎても減ったまま",
+                md(a)
+            )),
             _ => None,
         };
         // 比べる前の 8 週から今週までの並び。
@@ -1271,9 +1379,11 @@ pub(super) fn assemble(input: &Inputs) -> (ProactiveResponse, Vec<Value>) {
             owner: owner_name(deal),
             row: ProactiveRow {
                 counts: format!("{b} → {r}"),
+                period: format!("{}〜{}", md(base_from), md(base_to)),
                 since: since_text.clone(),
                 peer: peer_short,
                 last_action: last.map(md),
+                reason,
                 next_action: next.clone(),
                 expires: expires.clone(),
             },
@@ -1407,8 +1517,9 @@ pub(super) fn assemble(input: &Inputs) -> (ProactiveResponse, Vec<Value>) {
         "応募は HubSpot の応募の記録です（全部の媒体。応募日、無ければ作成日）。媒体の週の数字は「どの求人で減ったか」と予算の確かめにだけ使います。".into(),
         format!("選ぶ決まり（仮）: 前の 8 週に {MIN_BASE_APPS} 件以上あり、直近 4 週の 1 週あたりが前の 8 週の {:.0}% 以下で、全部の案件の落ち方の半分以下。", DROP_RATIO * 100.0),
         format!("一度そうなった案件は、減る前の 8 週と比べ続けます。直近 4 週が減る前の {:.0}% を超えたら外れます。減ってから {FOLLOW_WEEKS} 週を過ぎても減ったままの案件は別の欄に移し、{LONG_WEEKS} 週まで比べます。", DROP_RATIO * 100.0),
-        format!("「手を打った」は、直近 {ACTED_DAYS} 日に案件のどれかの求人の本文を変えたか、公開した（求人の状態が「公開中」になった）こと。公開し直しだけが続くときは、続きの最初の日から数えます。"),
-        format!("「満了が近い」は、契約の満了日が {EXPIRY_DAYS} 日以内のこと。HubSpot の満了日が過ぎたままの契約中の案件は、別に並べます（日付を直すと上の欄で見ます）。"),
+        format!("「手を打った」は、直近 {ACTED_DAYS} 日に案件のどれかの求人の本文を変えたか、公開した（求人の状態が「公開中」になった）こと。公開し直しが {ACTED_DAYS} 日以内の間で {CHAIN_MIN} 回以上続くときだけ、続きの最初の日から数えます。"),
+        "表の「前の 8 週」の期間は行ごとに違います。減る前の 8 週と比べ続けている案件は、画面の上の期間より前の 8 週です。".into(),
+        format!("「満了が近い」は、契約の満了日が {EXPIRY_DAYS} 日以内のこと。HubSpot の満了日が過ぎたままの契約中の案件は、別に並べます（日付を直すと上の欄で見ます）。オプションの契約（「オプション」「満了済オプション」のステージ）は、満了日が過ぎていても正しい値なので、過ぎた満了日を見ずにほかの案件と同じ欄に入れます。"),
         format!("他社との比べは、同じ職種・同じ地方の他社の求人の応募の記録です（同じ会社の求人は入れない）。他社の前の 8 週が {PEER_MIN_BASE} 件に満たなければ、地方を外して職種だけで比べます。"),
         "最後の連絡は HubSpot の電話・送ったメール・MTG と、録画に記録された MTG（コンサルKPI のシート）の日です。送ったメールのうち、年末年始などの案内と、応募が来たことのお知らせ（返信は除く）は数えません。これから先の予定は数えません。".into(),
         "媒体の週の数字は、媒体ごとの週で数えるため、応募の記録の週と 1〜数日ずれることがあります。".into(),
@@ -1558,7 +1669,7 @@ async fn build_inner(
                 .as_deref()
                 .and_then(owner_todo::date)
                 .is_some_and(|x| x < today);
-            if past {
+            if past && !is_option(d) {
                 expired.push(d.id.clone());
             }
         }
@@ -1632,14 +1743,21 @@ async fn build_inner(
             mtgs: &mtgs,
             stages: &stages,
         };
-        let (response, detail) = assemble(&input(windows, today));
-        let mut shifted = serde_json::Map::new();
-        for n in &shifts {
+        // 日付を 1〜4 週進めた欄を先に出し、手を打った後の案件の「移る先」に使う。
+        let mut ahead: Ahead = HashMap::new();
+        for n in SHIFTS {
             let (r, _) = assemble(&input(
                 Windows::of(latest + Days::new(7 * n)),
                 today + Days::new(7 * n),
             ));
-            shifted.insert(n.to_string(), json!(sections(&r)));
+            ahead.insert(n, sections(&r));
+        }
+        let (response, detail) = assemble_with(&input(windows, today), Some(&ahead));
+        let mut shifted = serde_json::Map::new();
+        for n in &shifts {
+            if let Some(at) = ahead.get(n) {
+                shifted.insert(n.to_string(), json!(at));
+            }
         }
         let calendars: Value = calendars
             .iter()

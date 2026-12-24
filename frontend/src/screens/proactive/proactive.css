@@ -50,6 +50,14 @@
 .pro-rows th {
   font-size: 13px;
 }
+.pro-rows small {
+  display: block;
+  color: var(--ask-muted);
+  font-size: 11px;
+}
+.pro-reason {
+  min-width: 12em;
+}
 .pro-row-open > * {
   border-bottom: none;
   background: #f6f3ec;

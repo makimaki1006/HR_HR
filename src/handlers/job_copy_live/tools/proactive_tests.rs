@@ -369,6 +369,26 @@ fn republishing_every_day_counts_from_the_first_time() {
         act("2026-12-01", true, false),
     ];
     assert_eq!(acted_from(&done), Some(d("2026-12-30")));
+    // 本文を変えた後に 1〜2 回出し直しただけなら、続きにせず最後に出し直した日に手を打ったとみなす。
+    let once = vec![
+        act("2026-12-08", true, false),
+        act("2026-11-27", false, true),
+    ];
+    assert_eq!(acted_from(&once), Some(d("2026-12-08")));
+    let twice = vec![
+        act("2026-12-14", true, false),
+        act("2026-12-08", true, false),
+        act("2026-11-27", false, true),
+    ];
+    assert_eq!(acted_from(&twice), Some(d("2026-12-14")));
+    // 3 回続けば、続きの最初の日（その前の本文の変更）から。
+    let three = vec![
+        act("2026-12-20", true, false),
+        act("2026-12-14", true, false),
+        act("2026-12-08", true, false),
+        act("2026-11-27", false, true),
+    ];
+    assert_eq!(acted_from(&three), Some(d("2026-11-27")));
 }
 
 struct Scenario {
@@ -512,6 +532,11 @@ fn dropped_deals_are_split_into_sections() {
     assert_eq!(a.row.counts, "12 → 1");
     assert_eq!(a.row.since.as_deref(), Some("11/16 の週"));
     assert_eq!(a.row.last_action.as_deref(), Some("11/24"));
+    assert_eq!(a.row.period, "9/28〜11/22");
+    assert_eq!(
+        a.row.reason.as_deref(),
+        Some("11/24 に手を打ってから 3 週を過ぎても減ったまま")
+    );
     assert_eq!(
         a.last_action,
         "11/24 給与（月給 300,000円 → 月給 240,000円）を変えた／10/20 仕事内容を変えた（最後は 11/24）"
@@ -555,7 +580,7 @@ fn dropped_deals_are_split_into_sections() {
     );
     assert_eq!(
         bb.after.as_deref(),
-        Some("12/9 より後の 15 日: 応募 1 件（前の 8 週の調子なら 約 3.2 件）。12/30 を過ぎても減ったままなら「手を打っていない案件」に移ります。")
+        Some("12/9 より後の 15 日: 応募 1 件（前の 8 週の調子なら 約 3.2 件）。12/30 を過ぎても減ったままなら「手を打ってから 3 週たった・打っていない案件」に移ります。")
     );
     // 満了が近い: E だけ（満了日が過ぎた C は混ぜない）。
     assert_eq!(r.expiring.len(), 1);
@@ -627,6 +652,9 @@ fn dropped_deals_never_disappear_when_the_weeks_move_on() {
         .find(|i| i.deal_id == "A")
         .unwrap();
     assert_eq!(a.row.counts, "12 → 0");
+    // 減る前の 8 週と比べているので、行の期間は画面の上の期間（2 週進めた 10/12〜12/6）と違う。
+    assert_eq!(r.base, "10/12〜12/6");
+    assert_eq!(a.row.period, "9/28〜11/22");
     assert_eq!(
         a.anchor.as_deref(),
         Some("2 週前の時点で急に減っていて、今も減ったままです。減る前の 8 週と比べています。")
@@ -720,6 +748,35 @@ fn budget_hint_when_cost_and_views_fall_together() {
         a.budget.as_deref(),
         Some("HRハッカー: 前の 8 週から直近 4 週の最後まで掲載していた求人の 1 求人 1 週あたりの費用 800 → 150 円、表示 1,000 → 200 回と、一緒に減っています。予算が下がっていないか確かめてください。")
     );
+    // 状態の履歴で直近 4 週の中（12/15）に終えていたら、表示が最後の週まで残っていても出さない。
+    let with_end = |end: &str| {
+        let mut m = facts_map.clone();
+        let f = m.get_mut("A-0").unwrap();
+        f.history_from = Some(d("2026-10-09"));
+        f.ended = Some(d(end));
+        m
+    };
+    let ended = with_end("2026-12-15");
+    let (r, _) = assemble(&Inputs {
+        facts: &ended,
+        ..input
+    });
+    assert!(r.open[0].items[0].budget.is_none());
+    // 直近 4 週の後（12/21）に終えたなら、最後まで掲載していたので出す。
+    let later = with_end("2026-12-21");
+    let (r, _) = assemble(&Inputs {
+        base: &b,
+        facts: &later,
+        calendars: &cals,
+        windows: Windows::of(d("2026-12-14")),
+        apps: &apps,
+        today: d("2026-12-24"),
+        owners: &[],
+        touches: &HashMap::new(),
+        mtgs: &HashMap::new(),
+        stages: &HashMap::new(),
+    });
+    assert!(r.open[0].items[0].budget.is_some());
 }
 
 #[test]
@@ -799,4 +856,104 @@ fn extras_edited_on_many_deals_the_same_day_are_a_template() {
         .collect();
     assert_eq!(days, vec![d("2026-12-01")]);
     assert!(actions(&input, &l, deal("T1"), &t).is_empty());
+}
+
+#[test]
+fn option_contracts_are_not_listed_as_past_expiry() {
+    // O: オプションの契約で、満了日が過ぎていて、応募が急に減った。Q: オプションで、満了日が過ぎていて、減っていない。
+    // R: ふつうの契約で、満了日が過ぎていて、減っていない。
+    let mut records = vec![];
+    let mut deals = vec![];
+    for id in ["O", "Q", "R"] {
+        deal_with_jobs(&mut records, &mut deals, id, 1);
+    }
+    for x in deals.iter_mut() {
+        x.assignment.contract_expiration_date = Some("2026-11-30".into());
+        if x.id != "R" {
+            x.stage = Some("1281526627".into());
+        }
+    }
+    let b = base(records, deals);
+    let mut apps = apps_for("O-0", &[2, 1, 2, 1, 2, 1, 2, 1, 0, 1, 0, 0]);
+    for id in ["Q", "R"] {
+        apps.extend(apps_for(&format!("{id}-0"), &[2; 12]));
+    }
+    let input = Inputs {
+        base: &b,
+        facts: &HashMap::new(),
+        calendars: &HashMap::new(),
+        windows: Windows::of(d("2026-12-14")),
+        apps: &apps,
+        today: d("2026-12-24"),
+        owners: &[],
+        touches: &HashMap::new(),
+        mtgs: &HashMap::new(),
+        stages: &HashMap::new(),
+    };
+    let (r, _) = assemble(&input);
+    let at = sections(&r);
+    assert_eq!(at.get("O").copied(), Some("open"));
+    assert_eq!(at.get("Q"), None);
+    assert_eq!(at.get("R").copied(), Some("expired"));
+    let o = &r.open[0].items[0];
+    assert!(o.expires.is_none() && o.stage.is_none());
+}
+
+#[test]
+fn acted_deals_say_where_they_move() {
+    // 12 週前の時点で減った（7/6〜8/30 に週 2 件、その後 0 件）案件に、12/9 に手を打った。
+    // 3 週を過ぎる頃には 12 週を過ぎるので、畳んだ欄に移る。
+    let mut records = vec![];
+    let mut deals = vec![];
+    deal_with_jobs(&mut records, &mut deals, "L", 1);
+    let b = base(records, deals);
+    let apps: Vec<(NaiveDate, Vec<String>)> = (0..16)
+        .map(|i| {
+            (
+                d("2026-07-06") + Days::new(7 * (i / 2)),
+                vec!["L-0".to_owned()],
+            )
+        })
+        .collect();
+    let facts: HashMap<String, Facts> = [(
+        "L-0".to_owned(),
+        Facts {
+            published: vec![d("2026-10-01"), d("2026-12-09")],
+            ..Default::default()
+        },
+    )]
+    .into_iter()
+    .collect();
+    let input = Inputs {
+        base: &b,
+        facts: &facts,
+        calendars: &HashMap::new(),
+        windows: Windows::of(d("2026-12-14")),
+        apps: &apps,
+        today: d("2026-12-24"),
+        owners: &[],
+        touches: &HashMap::new(),
+        mtgs: &HashMap::new(),
+        stages: &HashMap::new(),
+    };
+    let (r, _) = assemble(&input);
+    let l = &r.acted[0];
+    assert!(
+        l.after
+            .as_deref()
+            .is_some_and(|t| t.ends_with("12/30 を過ぎても減ったままなら「12 週を過ぎても減ったままの案件（畳んだ欄）」に移ります。")),
+        "{:?}",
+        l.after
+    );
+    // 日付を進めた計算があれば、その結果から書く（1 週先で外れるなら「外れます」）。
+    let ahead: Ahead = [(1u64, BTreeMap::new())].into_iter().collect();
+    let (r, _) = assemble_with(&input, Some(&ahead));
+    assert!(
+        r.acted[0]
+            .after
+            .as_deref()
+            .is_some_and(|t| t.contains("この知らせから外れます")),
+        "{:?}",
+        r.acted[0].after
+    );
 }
