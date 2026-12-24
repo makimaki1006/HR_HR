@@ -41,6 +41,7 @@
 | 15 | `ADMIN_EMAILS` | `""` | 管理者メール (カンマ区切り) | role=admin 付与なし | `config.rs:108` |
 | 15b | `CONSULTING_TESTER_EMAILS` | `""` | コンサル側の自動化を見せるテスターのメール (カンマ区切り、完全一致、大文字小文字は区別しない)。今ある認可に加えて絞る。管理者も一覧に無ければ見えない。変更後は再起動 | **誰にも見せない** (アドレスの形でない項目・途中に空白や引用符がある項目は使わず、件数だけログに出す) | `src/auth/consulting_testers.rs` |
 | 15c | `RIKUROZI_BRANCHES_CSV` | 未設定 | HRハッカーの店舗一覧 (店舗管理の「ファイル出力」) のパス。転載案のリクロジメディアで、勤務先名と住所を入れるのに使う | 勤務先名・住所が空欄の要確認になる | `src/handlers/job_copy_live/transfer.rs` |
+| 15d | `PLACEMENT_PERMIT_COMPANY` / `PLACEMENT_PERMIT_NUMBER` | 未設定 | 紹介会社の名前と、その会社の有料職業紹介の許可番号 (`00-ユ-000000` の形)。必ず両方入れる。転載案のアイデム・ジモティーで、元の求人の紹介会社がこの会社のときだけ番号を入れる。変えると、作り済みの案は確認し直しになる | 番号を入れずに「人が入れる」と出し、書くまで確認済みにできない (片方だけ・形が違うとき、紹介会社が違う・分からないときも同じ) | `src/handlers/job_copy_live/transfer.rs` |
 
 ---
 
@@ -386,9 +387,42 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | `DEAL_NOTE_DISCOVER_SECS` | `600` | 録画を見つける間隔 (秒、60〜3600)。処理する録画が残っていれば待たずに続け、無ければ 1 分待つ |
 | `DEAL_NOTE_NOTIFY_SECS` | `1800` | 知らせをまとめる間隔 (秒、300〜86400) |
 
-拾えなかった録画の拾い直し (救済、2026-12-23。`src/deal_note/worker/rescue.rs`、ADR-043) に変数は無く、`DEAL_NOTE_ENABLED=1` なら動く。文字起こし無し・AI の読み取りに 3 回失敗・取引を決められない保留を、録画が終わってから 24 時間、1 時間おきに拾い直す。AI の読み取りに失敗したものは 1 録画 3 回まで (前の失敗から 1・4・12 時間空ける)。MiniMax の枠の上限 (429) は 1 回目も拾い直しも回数に数えず、AI の呼び出しを 30 分ずつ休んで枠が戻るのを待つ。対象・回数・拾えなかった理由は状態シートのタブ `hrhr_rescue` (起動時に自動で作る。HR_HR だけが使う)。読むだけのときも動き、結果は `hrhr_dryrun` に出す。
+拾えなかった録画の拾い直し (救済、2026-12-23。`src/deal_note/worker/rescue.rs`、ADR-045) に変数は無く、`DEAL_NOTE_ENABLED=1` なら動く。文字起こし無し・AI の読み取りに 3 回失敗・取引を決められない保留を、録画が終わってから 24 時間、1 時間おきに拾い直す。AI の読み取りに失敗したものは 1 録画 3 回まで (前の失敗から 1・4・12 時間空ける)。MiniMax の枠の上限 (429) は 1 回目も拾い直しも回数に数えず、AI の呼び出しを 30 分ずつ休んで枠が戻るのを待つ。対象・回数・拾えなかった理由は状態シートのタブ `hrhr_rescue` (起動時に自動で作る。HR_HR だけが使う)。読むだけのときも動き、結果は `hrhr_dryrun` に出す。
 
 `DEAL_NOTE_MODE=live` にする前に GAS の `uninstallTriggers` を実行し、動いている実行が終わったこと (最長 30 分) を確かめる。GAS は HR_HR の送信の予約を見ないので、両方が動くと同じ録画のメモが 2 つになりうる。
+
+### 営業KPI のシートの日次同期 (既定 OFF、GitHub Actions `sales_kpi_daily.yml` の移植、2026-12-23)
+
+画面 (`/sales-kpi`・`/app/sales-kpi`) が読む `KPI営業_*` のシートを HR_HR の中で作る (`src/sales_kpi_sync/`)。数え方・列・並びは非公開リポジトリの `scripts/sales_kpi/sync_daily.py` と同じ。定時は月〜土 6:30 (全部)・月〜金 18:00 (当日の架電と週次)、日本時間。再起動で逃した枠は起動後に取り戻す。切り替え手順は [`docs/sales_kpi_sync_switchover.md`](sales_kpi_sync_switchover.md)。`HUBSPOT_ACCESS_TOKEN`・`ZOOM_ACCOUNT_ID` / `_CLIENT_ID` / `_CLIENT_SECRET` は他と共通。
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `SALES_KPI_SYNC_ENABLED` | 未設定 | `1` のときだけ定時に動く |
+| `SALES_KPI_SYNC_MODE` | 数えるだけ | `live` のときだけシートに書く (Actions のワークフローを止めてから)。それ以外は数えて、書くはずだった行数をログに出す |
+| `SALES_KPI_SYNC_SPREADSHEET_ID` | `SPREADSHEET_ID` | 書き先のスプレッドシート (Actions と同じもの。公開リポなので値は書かない) |
+| `SALES_KPI_ROSTER_SPREADSHEET_ID` | 未設定 (必須) | 名簿のスプレッドシート (Python の `ROSTER_SPREADSHEET_ID` と同じ値) |
+| `SALES_KPI_ROSTER_SHEET` | 未設定 (必須) | 名簿のシート名 (Python の `ROSTER_SHEET` と同じ値) |
+| `SALES_KPI_SYNC_SA_KEY_B64` | `GOOGLE_SA_KEY_B64` | 書き先と名簿を読み書きできるサービスアカウントの鍵 (base64 の JSON)。共通の鍵が書き先の編集者・名簿の閲覧者でなければ、Actions と同じ鍵をここに入れる |
+
+### コンサルKPI の専用のスプレッドシート (既定は共通のシート、2026-12-24)
+
+コンサルKPI の `CS_` で始まる 15 枚のタブを、専用のスプレッドシートに分けるための設定。切り替えの順番と戻し方は [`docs/consulting_sheet_switchover.md`](consulting_sheet_switchover.md)。鍵は共通の `GOOGLE_SA_KEY_B64` (専用のシートにこのサービスアカウントを編集者として共有する)。
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `CONSULTING_SPREADSHEET_ID` | 未設定 (`SPREADSHEET_ID` を読む) | 画面が `CS_` のタブを読むスプレッドシート。コンサルKPI・コンサルKPI v2・案件管理・架電クオリティのデータブラウザ・鮮度の見張りは同じクライアントを使うので、1 つの設定で全部が切り替わる。`CS_` 以外のタブは今までどおり `SPREADSHEET_ID` から読む。起動ログに「CS_ のタブは 専用のシート / 共通のシート から読みます」を出す (ID は出さない) |
+| `CONSULTING_WRITE_SPREADSHEET_ID` | `CONSULTING_SPREADSHEET_ID` → `SPREADSHEET_ID` | コンサルKPI の表を書くスプレッドシート (HR_HR の夜の更新。いまは書く段が無く、`consulting_sync --previous-from-sheet` が前回の表をここから読むだけ)。読み先と同じでよい。切り替えのあいだ書き先だけ先に移すときに分ける |
+
+### コンサルKPI の日ごとの台帳 (既定 OFF、GitHub Actions `consulting_snapshot_daily.yml` の移植、2026-12-23)
+
+納品管理パイプラインの取引の応募数・面接数・採用数などを、台帳の Turso (Actions と同じ DB) の `consulting_snapshot` 表に日ごとに積む (`src/consulting_snapshot/`)。表・列・差分の決まりは非公開リポジトリの `scripts/consulting_snapshot/collect_snapshot.py` と同じ。毎朝 4:30 (日本時間) にその日の日付で書く (これまでの Actions と同じ日付の意味)。逃したらその日の 23:50 まで取り戻す。書く設定のときに止まっていれば、コンサルKPI の画面 (新旧) の鮮度の帯に出す。手順は [`docs/consulting_snapshot_switchover.md`](consulting_snapshot_switchover.md)。`HUBSPOT_ACCESS_TOKEN` は他と共通。
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `CONSULTING_SNAPSHOT_ENABLED` | 未設定 | `1` のときだけ定時に動く |
+| `CONSULTING_SNAPSHOT_MODE` | 数えるだけ | `live` のときだけ台帳に書く。それ以外は数えて、書くはずだった行数をログに出す |
+| `TURSO_RECLOG_URL` | 未設定 (必須) | 台帳の Turso の URL (Actions の Secret と同じ値。公開リポなので値は書かない) |
+| `TURSO_RECLOG_TOKEN` | 未設定 (必須) | 同じ Turso のトークン |
 
 ### 架電の練習 (`/app/call-practice`、管理者だけ、第 1 段。設計書 `docs/architecture/call-practice-design.md`)
 

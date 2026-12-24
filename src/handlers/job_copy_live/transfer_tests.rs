@@ -691,7 +691,16 @@ async fn every_medium_needs_a_confirmation_and_an_unchanged_source() {
                     let value = f["value"].as_str().unwrap();
                     let value = match key {
                         "VAL02" | "title" | "求人情報タイトル" => title,
-                        "雇用形態コード" => "1",
+                        "雇用形態コード" | "職種コード" | "応募種別" => "1",
+                        "勤務地コード" => "12345",
+                        "求人タイトル" => "【倉庫の仕分け】見本の見出し",
+                        "IMG01_HTTPS_URL" => "https://example.com/sample.jpg",
+                        "IMG01_COMMENT" => "倉庫の様子",
+                        "VAL20" => "応募フォームから応募してください。",
+                        "VAL12" => "千葉県見本市見本町1-2-3",
+                        "VAL19" => "見本の担当",
+                        "掲載開始日" => "2026/01/15",
+                        "掲載終了日" => "2026/02/14",
                         "掲載社名" | "company" | "勤務先名" => "見本の会社",
                         "VAL10" | "place" => "千葉県見本市見本町1-2-3",
                         "番地・建物" => "1-2-3",

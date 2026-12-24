@@ -450,6 +450,39 @@ $('range').textContent=(TODAY?TODAY.slice(0,4)+'年'+Number(TODAY.slice(5,7))+'�
   }
 })();
 
+// シートの日次の更新 (朝 6:30・夕方 18:00) が済んでいないときだけ、画面上部に出す。
+// 文言・条件は frontend/src/screens/sales-kpi/syncStatus.ts と同じ。
+(function(){
+  const meta=(D&&D.meta&&typeof D.meta==='object')?D.meta:{};
+  const GRACE=90, p2=n=>String(n).padStart(2,'0');
+  const jst=t=>{const d=new Date(t+9*3600000), day=d.getUTCFullYear()+'-'+p2(d.getUTCMonth()+1)+'-'+p2(d.getUTCDate());
+    return {stamp:day+' '+p2(d.getUTCHours())+':'+p2(d.getUTCMinutes()),day,wd:d.getUTCDay()};};
+  const isStamp=v=>typeof v==='string'&&/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(v);
+  const now=Date.now(); let best=null;
+  for(let back=0;back<=3&&best===null;back++){
+    const b=jst(now-back*86400000), slots=[];
+    if(b.wd!==0) slots.push([6,30,false]);
+    if(b.wd!==0&&b.wd!==6) slots.push([18,0,true]);
+    slots.forEach(([h,m,ev])=>{
+      const at=b.day+' '+p2(h)+':'+p2(m);
+      const dl=jst(Date.parse(b.day+'T'+p2(h)+':'+p2(m)+':00+09:00')+GRACE*60000).stamp;
+      if(dl<=jst(now).stamp&&(best===null||at>best.at)) best={at,day:b.day,ev};
+    });
+  }
+  if(best===null) return;
+  const last=meta['架電の取得時刻'];
+  if(isStamp(last)&&last>=best.at) return;
+  const when=best.day===jst(now).day?'今日':Number(best.day.slice(5,7))+'/'+Number(best.day.slice(8,10));
+  const fail=meta['同期の失敗'];
+  const head=when+'の'+(best.ev?'夕方':'朝')+'の更新が済んでいません（最後に済んだのは '+(isStamp(last)?last:'記録なし')+'）';
+  const sub=(typeof fail==='string'&&fail.trim()!==''?'最後の失敗: '+fail.trim()+'。':'')+'架電・週次などの数字は最後に済んだ時点のものです。';
+  const el=document.createElement('div');
+  el.id='syncstatus'; el.className='hsstatus stale'; el.setAttribute('role','status');
+  [['hs-head',head],['hs-sub',sub]].forEach(([c,t])=>{const d=document.createElement('div'); d.className=c; d.textContent=t; el.appendChild(d);});
+  const prev=document.getElementById('hsstatus')||document.querySelector('.wrap > header');
+  if(prev) prev.insertAdjacentElement('afterend',el);
+})();
+
 ['すべて'].concat(D.teams).forEach(t=>{
   const b=document.createElement('button');
   b.className='chip'+(t===team?' on':''); b.textContent=t;

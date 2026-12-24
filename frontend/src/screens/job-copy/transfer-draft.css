@@ -4,6 +4,7 @@
 .td-media { display: flex; flex-wrap: wrap; gap: 8px; }
 .td-media button { display: flex; align-items: center; gap: 8px; }
 .td-media button[aria-pressed="true"] { border: 2px solid var(--jc-accent); background: var(--jc-soft); font-weight: 700; }
+.td-posting { padding: 8px 12px; border: 1px solid var(--jc-border); border-left: 4px solid var(--jc-accent); background: var(--jc-soft); }
 .td-notes, .td-findings ul, .td-checks { margin: 0; padding-left: 20px; list-style: disc; }
 .td-notes { color: var(--jc-muted); font-size: 12px; }
 .td-findings { padding: 10px 14px; border: 1px solid var(--jc-border); border-left: 4px solid #b45f06; background: #fffaf2; }

@@ -229,6 +229,7 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
         {name}<small>{list.drafts.some(item => item.medium === id) ? '案あり' : '案なし'}</small>
       </button>)}
     </div>
+    {selected === 'airwork' && <p className="td-posting"><strong>お客様の直接の募集として載せます。</strong>元の求人が職業紹介でも、職業紹介の印・紹介会社の名前・許可番号は入れません。</p>}
     {!draft && <div>
       <p>この求人の内容を、{mediumName}の入力項目に写した案を作ります。媒体への登録と公開は行いません。</p>
       <button type="button" className="jc-button jc-primary" disabled={busy !== ''} onClick={() => { void create(); }}>{busy === 'create' ? '作っています' : `${mediumName}向けの案を作る`}</button>

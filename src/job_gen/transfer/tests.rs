@@ -46,6 +46,10 @@ fn source() -> Source {
         city: "見本市".into(),
         address: "千葉県見本市見本町1-2-3".into(),
         store: None,
+        permit: None,
+        permit_changed: false,
+        airwork_direct: true,
+        direct: None,
     }
 }
 fn made(medium: &str, s: &Source) -> (Row, BTreeMap<String, TransferField>) {
@@ -85,15 +89,16 @@ fn facts_are_copied_without_changing_a_character() {
         aidem["VAL04"],
         "月給 250,000円〜300,000円\n固定残業代：30,000円（20時間分）\n■賞与：年2回"
     );
-    // 給与の印は下限の額だけで決まる。ほかの印は本文から決めない。
+    // 固定残業代があるときは、給与の印を人が選ぶ。ほかの印は本文から決めない。
     assert_eq!(
         (
             aidem["VAL61"].as_str(),
             aidem["VAL62"].as_str(),
             aidem["VAL57"].as_str()
         ),
-        ("1", "", "")
+        ("", "", "")
     );
+    assert!(fields["VAL61"].checks[0].contains("条件があります"));
     assert_eq!(aidem["VAL70"], "");
 
     let (air, _) = made("airwork", &s);
@@ -119,8 +124,10 @@ fn facts_are_copied_without_changing_a_character() {
 #[test]
 fn undecidable_items_stay_blank_with_a_reason() {
     let mut s = source();
-    s.row.insert("雇用形態".into(), "職業紹介（正社員）".into());
+    s.row.insert("雇用形態".into(), "職業紹介".into());
     s.row.insert("受動喫煙対策".into(), "屋内禁煙".into());
+    s.row
+        .insert("試用・研修の詳細情報".into(), "入社後に相談".into());
     s.row.insert("給与形態".into(), "完全歩合制".into());
     s.row.remove("基本給与 最小");
     s.address.clear();
@@ -147,12 +154,11 @@ fn undecidable_items_stay_blank_with_a_reason() {
     }
     let (_, aidem) = made("aidem", &s);
     for key in [
-        "契約ID",
         "雇用形態コード",
         "職種コード",
         "勤務地コード",
         "給与種別",
-        "応募受付先ID",
+        "応募種別",
         "給与下限",
     ] {
         assert!(
@@ -170,7 +176,9 @@ fn undecidable_items_stay_blank_with_a_reason() {
     for key in ["social_insurance_health", "social_insurance_ei"] {
         assert_eq!(air[key].value, "");
         assert!(
-            air[key].checks[0].contains("健康保険なし／雇用保険"),
+            ["健康保険なし", "雇用保険"]
+                .iter()
+                .all(|w| air[key].checks[0].contains(w)),
             "{key}"
         );
     }
@@ -226,10 +234,9 @@ fn files_keep_the_official_columns_and_values() {
     let at = |key: &str| rows[2][rows[1].iter().position(|k| k == key).unwrap()].clone();
     assert_eq!(at("給与下限"), "250000");
     assert_eq!(at("VAL25"), "シフト制\n8:00～17:00（休憩60分）");
-    assert_eq!(
-        (at("#仕事ID"), at("ステータス"), at("掲載フラグ")),
-        Default::default()
-    );
+    assert_eq!((at("#仕事ID"), at("ステータス")), Default::default());
+    // 取り込んだだけで公開されないよう、非掲載で出す。
+    assert_eq!(at("掲載フラグ"), "0");
     // 書き出しを読む側のコードでも読める（列の名前が同じ）。
     let listing = &crate::listing_jobgear::parse_csv(&file.bytes).unwrap()[0];
     assert_eq!(
@@ -397,10 +404,13 @@ fn rikurozi_uses_the_54_columns_and_never_publishes_by_itself() {
     assert!(values["職務内容"].contains(s.get("仕事内容")));
     assert_eq!(values["都道府県"], "千葉県");
     // 公開・店舗から取る住所は、分からなければ空欄で要確認。
-    for key in ["公開", "勤務先名", "郵便番号", "番地・建物"] {
+    for key in ["公開", "勤務先名", "郵便番号"] {
         assert_eq!(values[key], "", "{key}");
         assert!(!fields[key].checks.is_empty(), "{key}");
     }
+    // 店舗一覧が無ければ、求人票の住所の町名と番地をそのまま使う。
+    assert_eq!(values["番地・建物"], "見本町1-2-3");
+    assert!(fields["番地・建物"].checks.is_empty() && fields["町域"].checks.is_empty());
     let file = export("rikurozi", "csv", &values).unwrap();
     let mut csv = csv::Reader::from_reader(&file.bytes[3..]);
     let head = csv.headers().unwrap().clone();
@@ -496,10 +506,20 @@ fn trial_pay_and_loose_overtime_stay_in_every_medium() {
         assert!(source_findings(id, &s)
             .contains(&"写していない元の項目　試用・研修時の雇用条件：2".to_owned()));
     }
-    // AirWork に写し先の無いメリットと補足は、列名と値で出す。
-    let found = source_findings("airwork", &s).join("\n");
-    assert!(found.contains("メリット：・制服貸与\n・食堂あり"));
-    assert!(found.contains("自由項目3：1日の流れ：8:00 朝礼"));
+    // 専用の欄の無いメリットと補足は、見出しを付けて仕事内容に続ける。
+    for (id, key) in [("airwork", "description"), ("rikurozi", "職務内容")] {
+        let text = &made(id, &s).0[key];
+        assert!(text.contains("【1日の流れ】\n8:00 朝礼"), "{id}");
+        assert!(
+            text.contains("【メリット】\n・制服貸与\n・食堂あり"),
+            "{id}"
+        );
+    }
+    s.row
+        .insert("画像1".into(), "https://img.example.test/1.jpg".into());
+    assert!(source_findings("airwork", &s)
+        .join("\n")
+        .contains("画像（1枚）：https://img.example.test/1.jpg"));
 }
 /// 選択肢は、意味が同じと言い切れる短い文のときだけ入る。
 #[test]
@@ -754,11 +774,12 @@ fn rikurozi_keeps_the_pay_conditions_and_adds_nothing() {
     }
     assert!(values["受動喫煙防止措置事項"].contains("喫煙所は駐車場の横"));
     // 元に「変更なし」とあるのに、逆の条件を足さない。
-    assert_eq!(values["職務内容"], s.get("仕事内容"));
+    assert!(values["職務内容"].contains(s.get("仕事内容")));
+    assert_eq!(values["職務内容"].matches("変更の範囲").count(), 1);
     assert!(fields["職務内容"].checks.is_empty());
     s.row.insert("仕事内容".into(), "荷物の仕分け".into());
     let (values, fields) = made("rikurozi", &s);
-    assert_eq!(values["職務内容"], "荷物の仕分け");
+    assert!(values["職務内容"].contains("荷物の仕分け"));
     assert!(fields["職務内容"].checks.join("").contains("変更の範囲"));
     // 条件は事実なので AI に渡さず、変えたら知らせる。
     for key in [
@@ -795,8 +816,9 @@ fn rikurozi_asks_about_store_and_employment_differences() {
         ..Default::default()
     });
     let (mut values, fields) = made("rikurozi", &s);
-    assert_eq!(values["雇用形態"], "");
-    assert!(fields["雇用形態"].checks[0].contains("職業紹介（正社員）"));
+    // 職業紹介の求人は、かっこの中の雇用形態を写し、人に聞かない。
+    assert_eq!(values["雇用形態"], "正社員");
+    assert!(fields["雇用形態"].checks.is_empty());
     assert!(fields["都道府県"].checks.join("").contains("千葉県"));
     assert!(fields["市区町村"].checks.join("").contains("見本市"));
     assert!(fields["勤務先名"].checks.join("").contains("見本モール109"));
@@ -1178,4 +1200,1260 @@ fn a_clear_no_trial_period_is_copied_and_does_not_stop() {
         }
         assert!(trial(id, "", "", "8:00 朝礼").1, "{id}");
     }
+}
+
+/// HRハッカーの求人でよくある書き方（文は作り物）。
+fn agency_source() -> Source {
+    let mut s = source();
+    for (k, v) in [
+        ("雇用形態", "職業紹介（正社員）"),
+        ("仕事内容", "荷物を行き先ごとに仕分けます。"),
+        ("メリット", "未経験者歓迎,主婦（夫）活躍中,固定時間制,禁煙・分煙,社会保険完備"),
+        ("仕事情報補足1のタイトル", "各種変更の範囲"),
+        (
+            "仕事情報補足1の内容",
+            "従事すべき業務の変更の範囲：会社の定める業務\n就業場所の変更の範囲：会社の定める場所\n契約期間：期間の定めなし（正社員）",
+        ),
+        ("固定残業代", ""),
+        ("想定残業時間", ""),
+        (
+            "給与補足",
+            "※経験・能力を考慮の上決定\n※固定残業代なし、超過分は別途全額支給いたします。\n\n【手当】\n・通勤手当（月上限2万円まで）\n・資格手当\n\n【年収例】\n・400万円／入社3年目",
+        ),
+        ("勤務時間", "8:30〜17:30（実働7時間45分／休憩75分）\n※月平均残業20〜25時間"),
+        ("受動喫煙対策", "屋内禁煙"),
+        ("受動喫煙についての補足情報", "屋外に喫煙場所あり"),
+        ("自由項目1の内容", "週休2日制\n年間休日115日"),
+        (
+            "自由項目2の内容",
+            "・社会保険完備（雇用・労災・健康・厚生年金）\n・退職金制度（勤続3年以上）\n・マイカー通勤OK\n・資格取得支援制度（全額負担）",
+        ),
+        ("自由項目3のタイトル", "会社概要"),
+        ("自由項目3の内容", "会社名：見本物流株式会社\n設立：2001年"),
+        (
+            "応募後のプロセス",
+            "面接1回\n※株式会社見本紹介で応募受付\n※本求人は職業紹介事業者が雇用主の依頼を受け行う職業紹介求人です。",
+        ),
+        ("採用予定人数", "3"),
+        ("平均稼働時間", "8"),
+        ("平均稼働日数", "21"),
+        ("試用・研修の有無", "2"),
+        ("試用・研修の詳細情報", "試用期間：3ヶ月（期間中の給与・条件の変更はありません）"),
+        ("試用・研修時の雇用条件", "1"),
+        ("試用・研修期の給与のタイプ", "1"),
+        ("試用・研修期の平均稼働時間", "1"),
+    ] {
+        s.row.insert(k.into(), v.into());
+    }
+    s
+}
+/// 元に書いてあることは写し、人に聞かない。
+#[test]
+fn common_ways_of_writing_are_copied_without_asking() {
+    let s = agency_source();
+    let (air, fields) = made("airwork", &s);
+    for (key, want) in [
+        ("fixed_overtime_type", "01"),
+        ("working_style", "01"),
+        ("smoking_section_type", "02"),
+        ("social_insurance_health", "1"),
+        ("social_insurance_wp", "1"),
+        ("social_insurance_ei", "1"),
+        ("social_insurance_wc", "1"),
+        ("working_hours_display_method", "02"),
+        ("working_hours_hour", "7"),
+        ("working_hours_minute", "45"),
+        ("is_probationary_period", "02"),
+        ("probationary_time", "3ヶ月"),
+        ("probationary_salary", "01"),
+    ] {
+        assert_eq!(air[key], want, "{key} {:?}", fields[key].checks);
+        assert!(fields[key].checks.is_empty(), "{key}");
+    }
+    assert_eq!(air["job_type"], "4");
+    assert!(fields["job_type"].checks.is_empty());
+    // 正社員で期間の定めが無ければ、契約更新期間は聞かない。
+    assert!(fields["contract_renewal_period"].checks.is_empty());
+    assert!(air["description"].contains("契約期間：期間の定めなし（正社員）"));
+    for (id, _) in media() {
+        let (values, fields) = made(id, &s);
+        let all = values.values().cloned().collect::<Vec<_>>().join("\n");
+        assert!(
+            all.contains("就業場所の変更の範囲：会社の定める場所"),
+            "{id}"
+        );
+        assert!(all.contains("面接1回"), "{id}");
+        let checks: Vec<String> = fields.values().flat_map(|f| f.checks.clone()).collect();
+        assert!(
+            !checks.iter().any(|c| c.contains("使えない表現")),
+            "{id} {checks:?}"
+        );
+        for word in ["変更の範囲」が", "契約の期間（", "試用期間（"] {
+            assert!(!checks.iter().any(|c| c.starts_with(word)), "{id} {word}");
+        }
+        // 初めから入っている番号は、写していない項目として出さない。
+        assert_eq!(source_findings(id, &s), Vec::<String>::new(), "{id}");
+    }
+    assert_eq!(made("jmty", &s).0["company"], "見本物流株式会社");
+    assert_eq!(made("aidem", &s).0["掲載社名"], "見本物流株式会社");
+    let rikurozi = made("rikurozi", &s).0;
+    for (key, want) in [
+        ("雇用期間", "期間の定めなし（正社員）"),
+        ("加入保険", "・社会保険完備（雇用・労災・健康・厚生年金）"),
+        ("時間外労働", "※月平均残業20〜25時間"),
+        ("募集予定人数", "3名"),
+    ] {
+        assert_eq!(rikurozi[key], want, "{key}");
+    }
+}
+/// 同じ項目を、条件の付いた書き方や食い違う書き方に変えると、必ず人に聞く。
+#[test]
+fn doubtful_ways_of_writing_are_still_asked() {
+    for (column, text, key) in [
+        // 保険
+        (
+            "自由項目2の内容",
+            "社会保険完備（雇用・労災）",
+            "social_insurance_health",
+        ),
+        (
+            "自由項目2の内容",
+            "社会保険（加入条件あり）",
+            "social_insurance_health",
+        ),
+        (
+            "自由項目2の内容",
+            "社会保険完備（法定基準に基づき適用）",
+            "social_insurance_ei",
+        ),
+        (
+            "自由項目2の内容",
+            "社会保険完備\n※上記の手当と制度は正社員のみ",
+            "social_insurance_wp",
+        ),
+        (
+            "仕事内容",
+            "週30時間未満の方は社会保険に入れません",
+            "social_insurance_wc",
+        ),
+        // 固定残業代
+        (
+            "給与補足",
+            "※上記金額には固定残業代30,000円（20時間分）を含みます。",
+            "fixed_overtime_type",
+        ),
+        (
+            "給与補足",
+            "固定残業代なし\n※月給に残業10時間分を含みます",
+            "fixed_overtime_type",
+        ),
+        (
+            "給与補足",
+            "［想定残業］\n10時間 平均16,200円\n※上記給与に含みます",
+            "fixed_overtime_type",
+        ),
+        // 勤務の形と時間
+        (
+            "勤務時間",
+            "8:30〜17:30\nシフト制の日もあります",
+            "working_style",
+        ),
+        (
+            "勤務時間",
+            "8:30〜17:30（実働8時間）\n※現場により変わる場合があります",
+            "working_style",
+        ),
+        (
+            "勤務時間",
+            "早番 実働7時間\n遅番 実働8時間",
+            "working_hours_hour",
+        ),
+        (
+            "勤務時間",
+            "9:00〜18:00の間で実働4〜8時間",
+            "working_hours_hour",
+        ),
+        // 喫煙所
+        ("受動喫煙対策", "敷地内禁煙", "smoking_section_type"),
+        (
+            "受動喫煙についての補足情報",
+            "喫煙所あり",
+            "smoking_section_type",
+        ),
+        (
+            "受動喫煙についての補足情報",
+            "屋内に喫煙所あり",
+            "smoking_section_type",
+        ),
+        // 試用
+        (
+            "試用・研修の詳細情報",
+            "試用期間：1〜3ヶ月（経験により短縮あり）",
+            "probationary_time",
+        ),
+        (
+            "試用・研修の詳細情報",
+            "3ヶ月\n※期間中は職務手当なし、時給1,300円",
+            "probationary_salary",
+        ),
+    ] {
+        let mut s = agency_source();
+        s.row.insert(column.into(), text.into());
+        let (values, fields) = made("airwork", &s);
+        assert_eq!(values[key], "", "{key} {text}");
+        assert!(!fields[key].checks.is_empty(), "{key} {text}");
+    }
+    // 契約の期間と雇用形態が食い違うときは、写したうえで聞く。
+    let mut s = agency_source();
+    s.row
+        .insert("雇用形態".into(), "職業紹介（パート・アルバイト）".into());
+    let (values, fields) = made("airwork", &s);
+    assert_eq!(values["job_type"], "3");
+    assert!(fields["contract_renewal_period"].checks[0].contains("期間の定めなし(正社員)"));
+    // 本採用と違う試用中の給与は、額と形態を写す。
+    let mut s = agency_source();
+    for (k, v) in [
+        ("試用・研修の詳細情報", "3ヶ月"),
+        ("試用・研修時の雇用条件", "2"),
+        ("試用・研修期の給与のタイプ", "1"),
+        ("試用・研修期の基本給与 最小", "1300"),
+    ] {
+        s.row.insert(k.into(), v.into());
+    }
+    let values = made("airwork", &s).0;
+    assert_eq!(values["probationary_salary"], "02");
+    assert_eq!(values["probationary_salary_form"], "01");
+    assert!(values["probationary_period_supplement"].contains("時給 1,300円〜"));
+    // 番号と額の桁が合わなければ、形態を決めつけない。
+    s.row
+        .insert("試用・研修期の基本給与 最小".into(), "210000".into());
+    assert!(!made("airwork", &s).0["probationary_period_supplement"].contains("時給"));
+    assert!(source_findings("airwork", &s)
+        .join("")
+        .contains("試用・研修期の給与のタイプ：1"));
+}
+/// ほかの媒体向けの文と、読めなくなった記号は、止めずに知らせる。
+#[test]
+fn leftovers_of_the_first_medium_are_pointed_out() {
+    let mut s = agency_source();
+    s.row.insert(
+        "仕事内容".into(),
+        "荷物の仕分け\nIndeedで求人を保存！\n? 早番：7:00〜".into(),
+    );
+    let f = &made("airwork", &s).1["description"];
+    assert!(f.checks.iter().any(|c| c.contains("Indeedで求人を保存！")));
+    assert!(f.checks.iter().any(|c| c.contains("? 早番")));
+    assert!(f.stops.is_empty());
+    s.row.insert(
+        "仕事内容".into(),
+        "興味はありますか？ 荷物の仕分けです".into(),
+    );
+    assert!(made("airwork", &s).1["description"].checks.is_empty());
+}
+/// 法律で決まる年齢と、男女を並べた書き方は、使えない表現に数えない。理由の無い年齢は止める。
+#[test]
+fn lawful_words_are_not_banned() {
+    let stops = |text: &str| {
+        let mut s = agency_source();
+        s.row.insert("応募資格".into(), text.into());
+        made("airwork", &s).1["personal"].stops.join("")
+    };
+    assert_eq!(stops("18歳以上（深夜業務があるため）"), "");
+    assert_eq!(stops("・18歳以上の方\n（労働基準法による）"), "");
+    assert_eq!(stops("主婦・主夫の方も活躍中"), "");
+    for text in [
+        "18歳以上の方",
+        "35歳以上の方（深夜業務）",
+        "主婦歓迎",
+        "女性歓迎",
+    ] {
+        assert!(stops(text).contains("使えない表現"), "{text}");
+    }
+}
+/// 定年・再雇用の年齢、家族の手当、体や財布の話は、求める人を限る表現ではない。
+#[test]
+fn ages_and_words_that_are_not_about_applicants_are_not_banned() {
+    let stops = |column: &str, key: &str, text: &str| {
+        let mut s = agency_source();
+        s.row.insert(column.into(), text.into());
+        made("airwork", &s).1[key].stops.join("")
+    };
+    for text in [
+        "定年60歳、再雇用制度あり（65歳まで）",
+        "・再雇用制度（上限70歳まで）",
+        "・家族手当（18歳未満の子供1人につき5,000円）",
+        "・家庭や子供の用事でお休み調整可",
+        "・お財布に優しい社員食堂",
+        "・団体長期障害所得補償保険",
+    ] {
+        assert_eq!(stops("自由項目2の内容", "welfare", text), "", "{text}");
+    }
+    assert_eq!(
+        stops("応募資格", "personal", "64歳以下の方（定年が65歳のため）"),
+        ""
+    );
+    for text in [
+        "60歳以下の方（定年が65歳のため）",
+        "35歳以下の方",
+        "再雇用制度あり。50歳まで応募できます",
+        "優しい方を歓迎",
+        "子供が好きな方",
+    ] {
+        assert!(
+            stops("応募資格", "personal", text).contains("使えない表現"),
+            "{text}"
+        );
+    }
+}
+/// 会社名の見出しが無いときは、会社の紹介の始まりから取って確かめてもらう。取れないときは空のまま。
+#[test]
+fn company_name_is_taken_from_the_introduction() {
+    let name = |title: &str, text: &str| {
+        let mut s = agency_source();
+        s.row.insert("自由項目3のタイトル".into(), title.into());
+        s.row.insert("自由項目3の内容".into(), text.into());
+        let f = &made("jmty", &s).1["company"];
+        (f.value.clone(), !f.checks.is_empty())
+    };
+    for (title, text, want) in [
+        (
+            "会社概要",
+            "見本運輸株式会社は、見本市の会社です。",
+            "見本運輸株式会社",
+        ),
+        ("会社概要", "【株式会社見本】\n設立：2000年", "株式会社見本"),
+        ("会社概要", "名称：見本商事株式会社", "見本商事株式会社"),
+        (
+            "株式会社見本について",
+            "見本市で部品を作っています。",
+            "株式会社見本",
+        ),
+    ] {
+        assert_eq!(name(title, text), (want.to_owned(), true), "{title} {text}");
+    }
+    for text in ["見本株式会社が100%出資する製造の会社です。", "設立：2000年"]
+    {
+        assert_eq!(name("会社概要", text).0, "", "{text}");
+    }
+}
+/// 保険と関係の無い待遇の注記があっても「あり」を写す。保険への注記は人に聞く。
+#[test]
+fn notes_on_other_benefits_do_not_hide_insurance() {
+    let health = |text: &str| {
+        let mut s = agency_source();
+        s.row.insert("自由項目2の内容".into(), text.into());
+        made("airwork", &s).1["social_insurance_health"]
+            .value
+            .clone()
+    };
+    for text in [
+        "・社会保険完備\n・資格取得支援\n（技能検定 2級〜1級）\n・新任研修あり",
+        "〇社会保険完備\n・ゴルフの会（年2回）",
+        "・社会保険（雇用・労災・健康・厚生年金）",
+    ] {
+        assert_eq!(health(text), "1", "{text}");
+    }
+    for text in [
+        "・社会保険完備\n※週20時間以上の方",
+        "・社会保険完備\n・制服貸与\n\n※一部対象外あり",
+        "・社会保険制度あり",
+        "・社会保険完備（勤務条件による）",
+    ] {
+        assert_eq!(health(text), "", "{text}");
+    }
+}
+/// アイデムの登録の画面で必須の項目は、空のまま確認できない。
+#[test]
+fn aidem_required_items_and_forms_must_be_fixed() {
+    let s = agency_source();
+    let stops = |key: &str, value: &str| {
+        let mut values = initial_values("aidem", &s).unwrap();
+        values.insert(key.into(), value.into());
+        let fields = review("aidem", &s, &values, &ng()).unwrap();
+        fields
+            .into_iter()
+            .find(|f| f.key == key)
+            .unwrap()
+            .stops
+            .join("|")
+    };
+    for key in [
+        "掲載開始日",
+        "掲載終了日",
+        "掲載フラグ",
+        "雇用形態コード",
+        "職種コード",
+        "給与種別",
+        "給与下限",
+        "勤務地コード",
+        "VAL02",
+        "VAL04",
+        "VAL10",
+        "VAL25",
+        "VAL03",
+        "求人タイトル",
+        "VAL34",
+        "IMG01_HTTPS_URL",
+        "IMG01_COMMENT",
+        "応募種別",
+        "VAL20",
+        "VAL12",
+        "VAL19",
+    ] {
+        assert!(!stops(key, "").is_empty(), "{key}");
+    }
+    assert!(stops("IMG01_COMMENT", &"あ".repeat(201)).contains("200字"));
+    assert!(stops("求人タイトル", "未経験から始める").contains("【職種名】"));
+    assert!(stops("VAL10", "見本市見本町1-2").contains("都道府県"));
+    assert!(stops("VAL25", "午前9時〜午後6時").contains("24 時間"));
+    assert_eq!(stops("VAL10", "千葉県見本市見本町1-2"), "");
+    assert!(made("aidem", &s).0["求人タイトル"].starts_with("【倉庫内の仕分けスタッフ】"));
+}
+
+/// 試用中の条件に例外・別の条件があれば、「同じ」と決めずに元の文を見せて聞く。
+#[test]
+fn a_trial_period_with_an_exception_is_never_the_same() {
+    let asked = |note: &str, column: &str, text: &str| {
+        let mut s = source();
+        s.row.insert("試用・研修の詳細情報".into(), note.into());
+        if !column.is_empty() {
+            s.row.insert(column.into(), text.into());
+        }
+        let (air, fields) = made("airwork", &s);
+        let field = &fields["probationary_salary"];
+        if air["probationary_salary"].is_empty() {
+            assert!(field.checks[0].contains(note), "{note}: {:?}", field.checks);
+            assert!(field.checks[0].contains(text), "{text}: {:?}", field.checks);
+            true
+        } else {
+            assert_eq!(air["probationary_salary"], "01");
+            false
+        }
+    };
+    for note in [
+        "試用期間3か月（住宅手当は対象外、その他は本採用と同じ）",
+        "試用期間3か月（条件は同じ。ただし賞与なし）",
+        "試用期間3か月（給与は同じ、期間中は契約社員）",
+        "試用期間3か月（夜勤なし／ほかの条件に変更なし）",
+        "試用期間3か月（1か月目のみ待遇の変更あり）",
+    ] {
+        assert!(asked(note, "", ""), "{note}");
+    }
+    assert!(asked(
+        "試用期間3か月（条件は同じ）",
+        "給与補足",
+        "・家族手当：5,000円（試用期間終了後に支給）"
+    ));
+    for note in [
+        "試用期間3か月（条件は同じ）",
+        "試用期間3か月（期間中の給与・待遇に変更はありません）",
+        "試用期間3か月（条件変動なし）",
+    ] {
+        assert!(!asked(note, "", ""), "{note}");
+    }
+}
+/// 手当・定年・再雇用と同じ行でも、応募できる人の年齢は止める。
+#[test]
+fn an_age_limit_beside_an_allowance_or_retirement_is_stopped() {
+    let banned = |text: &str| {
+        let mut s = source();
+        s.row.insert("自由項目2の内容".into(), text.into());
+        let (_, fields) = made("aidem", &s);
+        fields["VAL06"]
+            .stops
+            .iter()
+            .any(|c| c.starts_with("求人に使えない表現"))
+    };
+    for text in [
+        "家族手当あり／35歳まで",
+        "定年60歳／35歳まで",
+        "再雇用制度あり。40歳以下",
+        "住宅手当（30歳まで）",
+        "扶養手当あり、35歳以下の方を募集",
+    ] {
+        assert!(banned(text), "{text}");
+    }
+    for text in [
+        "家族手当（子供1名につき5,000円※18歳以下）",
+        "定年60歳（再雇用制度で70歳まで）",
+        "再雇用制度あり（65歳まで）",
+        "看護休暇（小学校就学前の子ども、6歳まで）",
+    ] {
+        assert!(!banned(text), "{text}");
+    }
+}
+/// 職業紹介の求人は、転載先でも職業紹介として載せる（2026-12-24 オーナー決定）。
+#[test]
+fn placement_jobs_are_posted_as_placement() {
+    const LINE: &str = "※本求人は職業紹介事業者が雇用主の依頼を受け行う職業紹介求人です。";
+    // 媒体ごとの、職業紹介と書く欄。
+    let places = [
+        ("aidem", "VAL20"),
+        ("jmty", "conditions"),
+        ("rikurozi", "職務内容"),
+    ];
+    let checks = |fields: &BTreeMap<String, TransferField>| -> Vec<String> {
+        fields.values().flat_map(|f| f.checks.clone()).collect()
+    };
+    let mut s = agency_source();
+    // 同じ案内が 2 か所にあっても、決まった場所に 1 度だけ書く。
+    s.row.insert(
+        "仕事内容".into(),
+        format!("荷物を行き先ごとに仕分けます。\n{LINE}"),
+    );
+    for (id, key) in places {
+        let (mut values, fields) = made(id, &s);
+        let all = values.values().cloned().collect::<Vec<_>>().join("\n");
+        assert_eq!(all.matches(LINE).count(), 1, "{id}");
+        assert!(
+            values[key].contains(LINE) && values[key].contains("※株式会社見本紹介で応募受付"),
+            "{id}"
+        );
+        assert!(
+            !checks(&fields).iter().any(|c| c.contains("直接の募集")),
+            "{id}"
+        );
+        // 許可番号は元の求人に無い。書く欄がある媒体では、人が書くまで止める。
+        let permit = |fields: &[TransferField]| {
+            let field = fields.iter().find(|f| f.key == key).unwrap();
+            field.stops.iter().any(|c| c.contains("許可番号"))
+        };
+        let list: Vec<TransferField> = fields.values().cloned().collect();
+        assert_eq!(permit(&list), ["aidem", "jmty"].contains(&id), "{id}");
+        // 紹介先の会社の説明にある言葉では、書いたことにしない。
+        let text = format!("{}\n事業内容：職業紹介（許可番号あり）", values[key]);
+        values.insert(key.into(), text);
+        assert_eq!(
+            permit(&review(id, &s, &values, &ng()).unwrap()),
+            ["aidem", "jmty"].contains(&id),
+            "{id}"
+        );
+        let text = format!("{}\n紹介会社の許可番号：00-ユ-000000", values[key]);
+        values.insert(key.into(), text);
+        assert!(!permit(&review(id, &s, &values, &ng()).unwrap()), "{id}");
+        // 設定に許可番号があれば、書く欄のある媒体に入れる。
+        let mut set = s.clone();
+        set.permit = Permit::from_settings("株式会社 見本紹介", "00-ユ-000000");
+        let (values_set, fields_set) = made(id, &set);
+        let list: Vec<TransferField> = fields_set.values().cloned().collect();
+        assert!(!permit(&list), "{id}");
+        assert_eq!(
+            values_set[key].contains("許可番号：00-ユ-000000"),
+            ["aidem", "jmty"].contains(&id),
+            "{id}"
+        );
+        assert!(!fields_set[key].checks.iter().any(|c| c.contains("数字")));
+        // 職業紹介と書いた文を消したら止める。
+        values.insert(key.into(), "面接1回".into());
+        let fields = review(id, &s, &values, &ng()).unwrap();
+        let field = fields.iter().find(|f| f.key == key).unwrap();
+        assert!(
+            field.stops.iter().any(|c| c.contains("職業紹介の求人")),
+            "{id}"
+        );
+    }
+    assert_eq!(made("rikurozi", &s).0["人材紹介会社名"], "株式会社見本紹介");
+
+    // 案内の行が無い求人は、欄から言える 1 文だけを書き、紹介会社の名前は人が入れる。
+    s.row.insert("仕事内容".into(), "荷物を仕分けます。".into());
+    s.row.insert("応募後のプロセス".into(), "面接1回".into());
+    for (id, key) in places {
+        assert!(made(id, &s).0[key].contains("職業紹介求人です"), "{id}");
+    }
+    let (values, fields) = made("rikurozi", &s);
+    assert_eq!(values["人材紹介会社名"], "");
+    assert!(fields["人材紹介会社名"].stops[0].contains("人が入れて"));
+
+    // 雇用形態の欄に職業紹介と無い求人は、案内があってもどちらか分からないので、人に聞く。
+    let mut s = agency_source();
+    s.row.insert("雇用形態".into(), "正社員".into());
+    for (id, _) in places {
+        let (values, fields) = made(id, &s);
+        assert!(
+            checks(&fields).iter().any(|c| c.contains("直接の募集")),
+            "{id}"
+        );
+        assert!(!values.values().any(|v| v.contains(LINE)), "{id}");
+    }
+    // 案内も職業紹介の文字も無い求人には、何も足さない。
+    let mut s = source();
+    s.permit = Permit::from_settings("株式会社見本紹介", "00-ユ-000000");
+    s.row.insert("雇用形態".into(), "正社員".into());
+    for (id, _) in places {
+        let (values, fields) = made(id, &s);
+        assert!(!values.values().any(|v| v.contains("職業紹介")), "{id}");
+        assert!(
+            !checks(&fields).iter().any(|c| c.contains("職業紹介")),
+            "{id}"
+        );
+    }
+    // かっこの中が無ければ、雇用形態は推測しない。
+    s.row.insert("雇用形態".into(), "職業紹介".into());
+    for (id, key) in [
+        ("airwork", "job_type"),
+        ("jmty", "category"),
+        ("rikurozi", "雇用形態"),
+        ("aidem", "雇用形態コード"),
+    ] {
+        let (values, fields) = made(id, &s);
+        assert!(
+            values[key].is_empty() && !fields[key].stops.is_empty(),
+            "{id}"
+        );
+    }
+}
+#[test]
+fn placement_without_a_notice_is_still_written() {
+    let mut s = source();
+    s.row.insert("雇用形態".into(), "職業紹介（正社員）".into());
+    for id in ["aidem", "jmty", "rikurozi"] {
+        let (values, fields) = made(id, &s);
+        assert!(
+            values
+                .values()
+                .any(|v| v.contains("※本求人は職業紹介求人です。")),
+            "{id}"
+        );
+        assert!(
+            !fields
+                .values()
+                .any(|f| f.stops.iter().any(|c| c.contains("であることを書いて"))),
+            "{id}"
+        );
+    }
+}
+/// 許可番号は、元の求人の紹介会社が設定の会社だと確かめられるときだけ入れる。
+#[test]
+fn the_permit_number_is_used_only_for_its_own_company() {
+    let stops = |id: &str, key: &str, s: &Source, values: &Row| -> Vec<String> {
+        let fields = review(id, s, values, &ng()).unwrap();
+        let field = fields.into_iter().find(|f| f.key == key).unwrap();
+        let of = |c: &String| c.contains("紹介会社") || c.contains("許可番号");
+        field.stops.into_iter().filter(of).collect()
+    };
+    for (id, key) in [("aidem", "VAL20"), ("jmty", "conditions")] {
+        // 紹介会社が分からない求人: 番号を入れず、名前と番号の両方を人が入れる。
+        let mut s = source();
+        s.row.insert("雇用形態".into(), "職業紹介（正社員）".into());
+        s.permit = Permit::from_settings("株式会社見本紹介", "00-ユ-000000");
+        let mut values = made(id, &s).0;
+        assert!(!values[key].contains("許可番号"), "{id}");
+        let found = stops(id, key, &s, &values);
+        assert_eq!(found.len(), 2, "{id}: {found:?}");
+        assert!(
+            found[0].contains("名前") && found[1].contains("設定にある許可番号を入れていません")
+        );
+        let base = values[key].clone();
+        let mut with = |name: &str, number: &str| {
+            let text = format!("{base}\n紹介会社の名前：{name}\n紹介会社の許可番号：{number}");
+            values.insert(key.into(), text);
+            stops(id, key, &s, &values)
+        };
+        assert!(with("株式会社見本紹介", "00-ユ-000000").is_empty(), "{id}");
+        assert!(with("株式会社ほか紹介", "11-ユ-111111").is_empty(), "{id}");
+        // 会社と番号の組が設定と合わなければ止める。
+        assert!(with("株式会社ほか紹介", "00-ユ-000000")[0].contains("別の会社"));
+        assert!(with("株式会社見本紹介", "11-ユ-111111")[0].contains("いまの設定"));
+
+        // 紹介会社が設定の会社と違う求人: 番号を入れずに止める。
+        let mut s = agency_source();
+        s.permit = Permit::from_settings("株式会社ほか紹介", "00-ユ-000000");
+        let values = made(id, &s).0;
+        assert!(!values[key].contains("許可番号"), "{id}");
+        let found = stops(id, key, &s, &values);
+        assert!(
+            found.len() == 1 && found[0].contains("別の会社のものなので"),
+            "{id}"
+        );
+    }
+    // 会社と番号の片方だけの設定は使わない。
+    assert_eq!(Permit::from_settings("", "00-ユ-000000"), None);
+    assert_eq!(Permit::from_settings("株式会社見本紹介", "0-ユ-1"), None);
+}
+/// 許可番号の設定を変えたら、作り済みの案は確認し直しになり、古い番号のままでは進めない。
+#[test]
+fn changing_the_permit_setting_reopens_the_draft() {
+    let old = Permit::from_settings("株式会社見本紹介", "00-ユ-000000");
+    let new = Permit::from_settings("株式会社見本紹介", "11-ユ-111111");
+    let mut s = agency_source();
+    s.permit = old.clone();
+    // 保存して読み直しても、作ったときの設定が残る。
+    let s: Source = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+    for (id, key) in [("aidem", "VAL20"), ("jmty", "conditions")] {
+        let values = made(id, &s).0;
+        let look = |now: &Option<Permit>| {
+            let fields = review(id, &s.clone().with_permit(now.clone()), &values, &ng()).unwrap();
+            fields.into_iter().find(|f| f.key == key).unwrap()
+        };
+        let same = look(&old);
+        assert!(!same.checks.iter().any(|c| c.contains("設定")), "{id}");
+        let changed = look(&new);
+        assert!(
+            changed.stops.iter().any(|c| c.contains("いまの設定")),
+            "{id}"
+        );
+        assert_ne!(same.checks, changed.checks);
+        // 設定を消したとき・会社だけ変えたときも、確認し直しにする。
+        let gone = look(&None);
+        assert!(gone.checks.iter().any(|c| c.contains("いまの設定：なし")));
+        assert!(gone.stops.len() == same.stops.len());
+        let other = look(&Permit::from_settings("株式会社ほか紹介", "00-ユ-000000"));
+        assert!(other.stops.iter().any(|c| c.contains("別の会社")), "{id}");
+    }
+    // 許可番号を書かない媒体の案は変わらない。
+    for id in ["airwork", "rikurozi"] {
+        let values = made(id, &s).0;
+        let checks = |s: &Source| -> Vec<Vec<String>> {
+            let fields = review(id, s, &values, &ng()).unwrap();
+            fields.into_iter().map(|f| f.checks).collect()
+        };
+        assert_eq!(
+            checks(&s),
+            checks(&s.clone().with_permit(new.clone())),
+            "{id}"
+        );
+    }
+}
+/// 言い回しの違う・途中で改行された職業紹介の文も、決まった場所に 1 度だけ書く。
+#[test]
+fn placement_notices_in_other_words_are_written_once() {
+    for notice in [
+        "※本求人は、職業紹介事業者が雇用主の依頼を受けて行う職業紹介求人です。",
+        "※本求人は、職業紹介事業者が企業様より依頼を受けて行う紹介案件です。",
+        "＊本求人は職業紹介事業者が\n雇用主の依頼を受け行う職業紹介求人です",
+        "依頼を受け行う職業紹介求人です",
+    ] {
+        for with_usual in [true, false] {
+            let mut s = if with_usual {
+                agency_source()
+            } else {
+                source()
+            };
+            s.row.insert("雇用形態".into(), "職業紹介（正社員）".into());
+            let work = format!("荷物を仕分けます。\n{notice}\n重い物はありません。");
+            s.row.insert("仕事内容".into(), work);
+            for id in ["aidem", "jmty", "rikurozi"] {
+                let values = made(id, &s).0;
+                let all = values.values().cloned().collect::<Vec<_>>().join("\n");
+                let count = all.matches("本求人は").count();
+                assert_eq!(count, 1, "{id} {notice} {with_usual}");
+                assert_eq!(all.matches("依頼を受け").count().max(1), 1, "{id} {notice}");
+                assert!(all.contains("荷物を仕分けます。") && all.contains("重い物はありません。"));
+            }
+        }
+    }
+    // 案内にならない続きは、つながずに残す。
+    let (kept, agency) = split_agency("本求人は職業紹介事業者が\n運営する倉庫の仕事です");
+    assert!(kept.len() == 2 && agency.is_empty());
+}
+/// AirWork は、元の求人が職業紹介でも、お客様の直接の募集として作る（2026-12-24 オーナー決定）。
+#[test]
+fn airwork_is_posted_as_the_customers_own_job() {
+    let words = ["職業紹介", "見本紹介", "応募受付", "ユ-"];
+    let mut s = agency_source();
+    s.permit = Permit::from_settings("株式会社見本紹介", "00-ユ-000000");
+    s.row.insert(
+        "仕事内容".into(),
+        "荷物を仕分けます。\n※本求人は、職業紹介事業者が雇用主の依頼を受けて行う職業紹介求人です。\n雇用形態：職業紹介（正社員）".into(),
+    );
+    s.row.insert(
+        "試用・研修期の雇用形態".into(),
+        "職業紹介（契約社員）".into(),
+    );
+    s.row.insert(
+        "自由項目3の内容".into(),
+        "会社名：見本物流株式会社（紹介先：株式会社見本紹介 第一部）\n設立：2001年".into(),
+    );
+    let (values, fields) = made("airwork", &s);
+    for (key, value) in &values {
+        assert!(!words.iter().any(|w| value.contains(w)), "{key}: {value}");
+    }
+    assert!(values["description"].contains("荷物を仕分けます。\n雇用形態：正社員"));
+    assert!(values["description"].contains("会社名：見本物流株式会社\n"));
+    assert_eq!(values["selection_flow"], "面接1回");
+    // 雇用形態はかっこの中。直接の募集にしてよいかは聞かない。
+    assert_eq!(values["job_type"], "4");
+    assert!(fields["job_type"].checks.is_empty());
+    // 事業所の名前は作らない。
+    assert_eq!(values["working_location_id_jp"], "");
+    assert!(!fields["working_location_id_jp"].stops.is_empty());
+    assert!(!source_findings("airwork", &s)
+        .iter()
+        .any(|f| f.contains("紹介")));
+    // 印の列は、ファイルにも出ない。
+    let bytes = export("airwork", "txt", &values).unwrap().bytes;
+    assert!(!String::from_utf8(bytes).unwrap().contains("is_placement"));
+    // ほかの媒体は職業紹介のまま。
+    assert!(made("jmty", &s).0["conditions"].contains("職業紹介求人です"));
+
+    // 雇用形態の欄が「正社員」で案内だけがある求人も、直接の募集として作る。
+    let mut plain_kind = agency_source();
+    plain_kind.row.insert("雇用形態".into(), "正社員".into());
+    let (values, fields) = made("airwork", &plain_kind);
+    assert_eq!(values["job_type"], "4");
+    assert!(fields["job_type"].checks.is_empty());
+    assert!(!values["selection_flow"].contains("見本紹介"));
+    // かっこの中が無ければ、人が選ぶまで止める。
+    s.row.insert("雇用形態".into(), "職業紹介".into());
+    let (values, fields) = made("airwork", &s);
+    assert!(values["job_type"].is_empty() && !fields["job_type"].stops.is_empty());
+}
+/// 文の途中に残った職業紹介の言葉は書き換えず、文を見せて止める。
+#[test]
+fn airwork_stops_at_placement_words_it_cannot_remove() {
+    let stops = |s: &Source, text: &str| {
+        let mut s = s.clone();
+        s.row.insert("仕事内容".into(), text.into());
+        let (values, mut fields) = made("airwork", &s);
+        assert!(values["description"].contains(text), "{text}");
+        let field = fields.remove("description").unwrap();
+        let of = |c: &&String| c.contains("紹介会社の");
+        (
+            field.stops.iter().filter(of).count(),
+            field.checks.iter().filter(of).count(),
+            field.checks.join("\n"),
+        )
+    };
+    let s = agency_source();
+    for text in [
+        "倉庫の担当（職業紹介・正社員）を募集します。",
+        "事業所からの依頼に基づく紹介会社経由の求人となります。",
+        "会社名：見本物流（紹介先：株式会社別の会社）",
+        "面接は株式会社見本紹介が案内します。",
+        "面接は見本紹介の担当が案内します。",
+        "この求人は職業紹介事業者が\n紹介します。",
+        "弊社は採用支援を行っており、企業様に代わって求人を掲載しています。",
+        "物流の求人を出稿している会社です。",
+    ] {
+        let (stop, _, said) = stops(&s, text);
+        assert_eq!(stop, 1, "{text}: {said}");
+        assert!(said.contains(text.lines().next().unwrap()), "{text}");
+    }
+    // お客様の事業の説明とも読めるものは、止めずに確かめてもらう。
+    for text in [
+        "事業内容：人材紹介業",
+        "有料職業紹介事業許可番号：11-ユ-111111",
+        "当社は採用支援の会社です。営業の仲間を募集します。",
+        "手当は採用企業の規定によります。",
+        "雇用主：株式会社見本物流",
+    ] {
+        let (stop, check, said) = stops(&s, text);
+        assert_eq!((stop, check), (0, 1), "{text}: {said}");
+        // もともと直接の募集の求人では聞かない。
+        assert_eq!(stops(&source(), text).1, 0, "{text}");
+    }
+    // 案内の行に関係の無い言葉では止めない。
+    for text in [
+        "電話でも応募受付中です。",
+        "新しい店舗や紹介先へご案内します。",
+    ] {
+        assert_eq!(stops(&s, text).1, 0, "{text}");
+    }
+    // お客様の会社が、応募を受け付ける会社と同じときは、その名前では止めない。
+    let mut own = agency_source();
+    own.row
+        .insert("自由項目3の内容".into(), "会社名：株式会社見本紹介".into());
+    assert_eq!(stops(&own, "株式会社見本紹介の倉庫です。").0, 0);
+}
+/// 案内と同じ欄にある、紹介会社の自己紹介と「雇用主：」だけの行は除く。形が違えば残して人に見せる。
+#[test]
+fn airwork_drops_the_agencys_own_lines_beside_its_notice() {
+    let flow = |kind: &str, line: &str| {
+        let mut s = agency_source();
+        s.row.insert("雇用形態".into(), kind.into());
+        let text =
+            format!("面接1回\n{line}\n※株式会社見本紹介で応募受付\n※応募書類は返却しません。");
+        s.row.insert("応募後のプロセス".into(), text);
+        let (values, fields) = made("airwork", &s);
+        (
+            values["selection_flow"].clone(),
+            fields["selection_flow"].stops.len(),
+            fields["selection_flow"].checks.len(),
+        )
+    };
+    let rest = "面接1回\n※応募書類は返却しません。".to_owned();
+    for kind in ["職業紹介（正社員）", "正社員"] {
+        for line in [
+            "※当社は採用コンサルタント会社として製造の求人を出稿しております。",
+            "弊社は、採用支援会社として、各社の求人を掲載しています",
+            "※雇用主：見本物流株式会社",
+        ] {
+            assert_eq!(flow(kind, line), (rest.clone(), 0, 0), "{kind} {line}");
+        }
+        // 消してよいと言い切れないものは残し、止めるか確かめてもらう。
+        for (line, stop) in [
+            (
+                "※当社は採用支援会社です。求人の掲載は企業様に代わって行い、募集を代行しています。",
+                1,
+            ),
+            ("※雇用主：別の会社株式会社", 0),
+            ("※雇用主：見本物流株式会社、勤務先は本社です。", 0),
+        ] {
+            let (value, stops, checks) = flow(kind, line);
+            assert!(value.contains(line), "{kind} {line}");
+            assert_eq!((stops, checks), (stop, 1), "{kind} {line}");
+        }
+        // お客様の会社の言葉は消さず、聞きもしない。
+        let line = "※当社の採用担当よりご連絡します。";
+        let (value, stops, checks) = flow(kind, line);
+        assert!(value.contains(line) && stops + checks == 0, "{kind}");
+    }
+}
+/// 職業紹介として載せる決まりで作った AirWork の案は、作り直すまで進ませない。
+#[test]
+fn airwork_drafts_made_as_placement_must_be_remade() {
+    // 前の決まりで保存した控えには、新しい印が無い。
+    let mut saved = serde_json::to_value(agency_source()).unwrap();
+    saved.as_object_mut().unwrap().remove("airwork_direct");
+    let old: Source = serde_json::from_value(saved).unwrap();
+    let mut values = made("airwork", &old).0;
+    values.insert("is_placement".into(), "1".into());
+    let fields = review("airwork", &old, &values, &ng()).unwrap();
+    assert!(fields.iter().all(|f| f.key != "is_placement"));
+    let kind = fields.iter().find(|f| f.key == "job_type").unwrap();
+    assert!(kind.stops.iter().any(|c| c.contains("作り直す")));
+    // 前の案に入っていた案内の文も止める。
+    values.insert(
+        "selection_flow".into(),
+        "※株式会社見本紹介で応募受付".into(),
+    );
+    let fields = review("airwork", &old, &values, &ng()).unwrap();
+    let flow = fields.iter().find(|f| f.key == "selection_flow").unwrap();
+    assert_eq!(flow.stops.len(), 1);
+    // 新しく作った案・職業紹介でない求人・ほかの媒体の案は止めない。
+    let remake = |medium: &str, s: &Source| {
+        made(medium, s)
+            .1
+            .values()
+            .any(|f| f.stops.iter().any(|c| c.contains("作り直す")))
+    };
+    assert!(!remake("airwork", &agency_source()));
+    let mut direct = source();
+    direct.airwork_direct = false;
+    assert!(!remake("airwork", &direct));
+    for medium in ["aidem", "jmty", "rikurozi"] {
+        assert!(!remake(medium, &old), "{medium}");
+    }
+}
+#[test]
+fn only_a_well_formed_permit_number_is_used() {
+    assert_eq!(
+        permit_number(" ００-ユ-００００００\n").as_deref(),
+        Some("00-ユ-000000")
+    );
+    for bad in ["", "00-派-000000", "00-ユ-00000", "許可番号 00-ユ-000000"] {
+        assert_eq!(permit_number(bad), None, "{bad}");
+    }
+}
+/// 会社概要の電話・FAX と、除けなかった職業紹介の文は、残っていることを知らせる。
+#[test]
+fn contacts_and_agency_words_left_in_the_text_are_told() {
+    let mut s = source();
+    s.row.insert(
+        "仕事内容".into(),
+        "荷物を運びます。\nTEL：03-0000-0000\nこの求人は職業紹介事業者が\n紹介します。".into(),
+    );
+    for (medium, key) in [("airwork", "description"), ("aidem", "VAL03")] {
+        let (values, fields) = made(medium, &s);
+        assert!(values[key].contains("03-0000-0000"));
+        assert!(
+            fields[key]
+                .checks
+                .iter()
+                .any(|c| c.contains("03-0000-0000")),
+            "{medium} {:?}",
+            fields[key].checks
+        );
+        let all: Vec<String> = fields.values().flat_map(|f| f.checks.clone()).collect();
+        // AirWork は直接の募集として載せるので、直すまで止める。
+        let said = if medium == "airwork" {
+            "人が直してください：「この求人は職業紹介事業者が」"
+        } else {
+            "本文に残っています：「この求人は職業紹介事業者が」"
+        };
+        assert!(all.iter().any(|c| c.contains(said)), "{medium}");
+        assert!(
+            !all.iter().any(|c| c.contains("写していません。職業紹介")),
+            "{medium}"
+        );
+    }
+}
+/// 正社員に付いた短い契約期間は、試用期間のことかもしれないので写さない。
+#[test]
+fn a_short_contract_of_a_regular_employee_is_asked() {
+    let mut s = source();
+    s.row.insert("雇用形態".into(), "正社員".into());
+    s.row
+        .insert("自由項目3のタイトル".into(), "契約期間".into());
+    s.row.insert("自由項目3の内容".into(), "3ヶ月".into());
+    let (rikurozi, _) = made("rikurozi", &s);
+    assert!(!rikurozi.values().any(|v| v == "3ヶ月"));
+    for (id, _) in media() {
+        let (_, fields) = made(id, &s);
+        let mut all: Vec<String> = fields.values().flat_map(|f| f.checks.clone()).collect();
+        all.extend(source_findings(id, &s));
+        assert!(
+            all.iter().any(|c| c.contains("試用期間のことではないか")),
+            "{id} {all:?}"
+        );
+    }
+}
+/// ほかの項目に「残業代を含む」とあれば、固定残業代を「なし」と決めない。
+#[test]
+fn overtime_pay_mentioned_elsewhere_is_asked() {
+    let kind = |text: &str| {
+        let mut s = source();
+        s.row.insert("固定残業代".into(), String::new());
+        s.row.insert("想定残業時間".into(), String::new());
+        s.row.insert(
+            "給与補足".into(),
+            "※固定残業代なし、超過分は別途全額支給".into(),
+        );
+        s.row.insert("自由項目3の内容".into(), text.into());
+        made("airwork", &s).0["fixed_overtime_type"].clone()
+    };
+    assert_eq!(kind("月給には残業代を含みます"), "");
+    assert_eq!(kind("時間外手当：50,000円（30時間分）"), "");
+    assert_eq!(kind("飛び込み営業なし・残業は月10時間"), "01");
+    assert_eq!(kind("残業した分は時間外手当として別途支給"), "01");
+}
+/// 名前が分からない会社・説明の付いた会社名は、そのまま載せない。
+#[test]
+fn a_hidden_or_annotated_company_name_is_asked() {
+    let name = |text: &str| {
+        let mut s = source();
+        s.row.insert("自由項目3のタイトル".into(), "会社名".into());
+        s.row.insert("自由項目3の内容".into(), text.into());
+        let (values, fields) = made("jmty", &s);
+        let field = fields.values().find(|f| f.label == "会社名").unwrap();
+        (values[&field.key].clone(), field.checks.clone())
+    };
+    assert_eq!(name("非公開").0, "");
+    let (value, checks) = name("見本運輸株式会社（紹介先：見本紹介株式会社）");
+    assert!(value.starts_with("見本運輸株式会社") && !checks.is_empty());
+    // 「：」が重なっていても、名前だけを入れる。
+    let mut s = source();
+    s.row.insert(
+        "自由項目3の内容".into(),
+        "会社名：：見本運輸株式会社\n設立：平成元年".into(),
+    );
+    assert_eq!(s.company().unwrap().value, "見本運輸株式会社");
+    assert!(s.company().unwrap().reason.is_none());
+}
+
+/// 年齢や家族の状況・国籍などで応募できる人を絞る書き方は、止めずに人に聞く。
+#[test]
+fn ways_to_narrow_applicants_are_asked() {
+    let asked =
+        |text: &str| {
+            let mut s = source();
+            s.row.insert("仕事内容".into(), text.into());
+            media().iter().any(|(id, _)| {
+                made(id, &s).1.values().flat_map(|f| &f.checks).any(|c| {
+                    c.contains("書き方に見えます") && c.contains("載せられないことがあります")
+                })
+            })
+        };
+    for text in [
+        "20代・30代から収入アップを目指したい方も歓迎",
+        "20代・30代から倉庫の仕事で新しいキャリアを始めていきたいという方も歓迎します",
+        "若い人を迎えて倉庫の班を広げます",
+        "シニア世代の方も倉庫で歓迎",
+        "50代・60代からでも、倉庫で活躍したい方を歓迎します",
+        "主婦（夫）限定のお仕事です",
+        "学生のみ応募できます",
+        "主婦（夫）限定／交通費支給あり",
+        "主婦（夫）限定・寮完備",
+        "住宅手当あり、学生のみ",
+        "母子家庭の方のみ",
+        "シニア歓迎",
+        "シニアの方まで倉庫では幅広く歓迎",
+        "休まない女性を希望",
+        "子供手当対象外の独身者を希望",
+    ] {
+        assert!(asked(text), "{text}");
+    }
+    for text in [
+        "20代〜30代が活躍中／未経験歓迎",
+        "30代を迎えるタイミングで正社員として採用された先輩もいます",
+        "若手社員の育成を任せ、班長を育てる仕事です",
+        "主婦（夫）歓迎",
+        "中高年スタッフや、子育て中の人が多数活躍中",
+        "男女問わず歓迎",
+        "女性スタッフ活躍中",
+        "扶養内OK・午前だけの勤務も可",
+        "住宅手当（月5,000円、独身・一人暮らしのみ）",
+        "社宅あり（単身者のみ）",
+        "寮は独身者のみ",
+    ] {
+        assert!(!asked(text), "{text}");
+    }
+}
+/// 法令の年齢・定年と同じ年齢までの更新・手当の対象の年齢は、応募の条件ではない。
+#[test]
+fn lawful_ages_in_other_forms_are_not_banned() {
+    let banned = |text: &str| {
+        let mut s = source();
+        s.row.insert("自由項目2の内容".into(), text.into());
+        made("aidem", &s).1["VAL06"]
+            .stops
+            .iter()
+            .any(|c| c.starts_with("求人に使えない表現"))
+    };
+    for text in [
+        "※18歳未満の方は深夜の勤務ができません（労働基準法による）",
+        "62歳定年制のため、契約の更新は62歳まで",
+        "家賃手当：12,000円（入社から3年、32歳まで）",
+        "定年60歳、再雇?制度あり（65歳まで）",
+        "再雇用制度あり（定年62歳／68歳まで）",
+    ] {
+        assert!(!banned(text), "{text}");
+    }
+    for text in [
+        "62歳定年制、契約の更新は50歳まで",
+        "住宅手当あり（入社時の応募は30歳まで）",
+        "再雇用制度あり（65歳まで）／35歳まで募集",
+        "再雇用制度あり（定年62歳／40歳まで）",
+    ] {
+        assert!(banned(text), "{text}");
+    }
+}
+/// 保険に触れていない注記だけで迷ったときは、その行を理由にせず説明の全体を見せる。
+#[test]
+fn insurance_question_shows_the_whole_note() {
+    let mut s = agency_source();
+    s.row.insert(
+        "自由項目2の内容".into(),
+        "・社会保険完備\n・制服貸与\n※一部対象外あり".into(),
+    );
+    let (values, fields) = made("airwork", &s);
+    assert_eq!(values["social_insurance_health"], "");
+    let text = &fields["social_insurance_health"].checks[0];
+    assert!(
+        text.contains("・社会保険完備／・制服貸与／※一部対象外あり"),
+        "{text}"
+    );
+}
+/// 契約の長さが書かれていない・ほかの項目に更新の話がある契約は、決めずに聞く。
+#[test]
+fn a_contract_without_a_length_is_asked() {
+    let mut s = source();
+    s.row.insert("雇用形態".into(), "契約社員".into());
+    s.row
+        .insert("自由項目3のタイトル".into(), "契約期間".into());
+    let all = |s: &Source| -> String {
+        made("rikurozi", s)
+            .1
+            .values()
+            .flat_map(|f| f.checks.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    s.row
+        .insert("自由項目3の内容".into(), "期間の定めあり".into());
+    assert!(all(&s).contains("長さが書かれていません"), "{}", all(&s));
+    s.row.insert(
+        "自由項目3の内容".into(),
+        "期間の定めあり（6か月ごとに更新）".into(),
+    );
+    assert!(!all(&s).contains("長さが書かれていません"), "{}", all(&s));
+    s.row
+        .insert("自由項目3の内容".into(), "期間の定めなし".into());
+    s.row
+        .insert("給与補足".into(), "契約更新時に昇給あり".into());
+    assert!(all(&s).contains("どちらが正しいか"), "{}", all(&s));
+}
+/// 市外局番をかっこで囲んだ番号も、ジモティーでは止める。
+#[test]
+fn a_phone_number_in_parentheses_stops_jmty() {
+    for text in ["電話でどうぞ\n（03）0000-0000", "（03）0000-0000"] {
+        let mut s = source();
+        s.row.insert("仕事内容".into(), text.into());
+        let (_, fields) = made("jmty", &s);
+        assert!(
+            fields
+                .values()
+                .flat_map(|f| &f.stops)
+                .any(|c| c.contains("電話番号かメールアドレス")),
+            "{text}"
+        );
+    }
+}
+/// 研修の間だけ勤務の時間帯が違うときは、試用中の条件を「同じ」と決めない。
+#[test]
+fn a_training_period_on_another_shift_is_asked() {
+    let pay = |text: &str| {
+        let mut s = source();
+        s.row.insert("勤務時間".into(), text.into());
+        made("airwork", &s).0["probationary_salary"].clone()
+    };
+    assert_eq!(pay("20:00〜5:00\n※はじめの1か月間は日勤で研修します"), "");
+    assert_eq!(pay("8:00〜17:00\n研修制度あり"), "01");
+}
+/// 勤務地の番号は、手元の一覧にある市区町村だけ候補を入れ、必ず人に確かめる。
+#[test]
+fn the_aidem_place_number_is_a_candidate() {
+    let mut s = source();
+    let (values, fields) = made("aidem", &s);
+    assert_eq!(values["勤務地コード"], "");
+    assert!(!fields["勤務地コード"].stops.is_empty());
+    s.prefecture = "東京都".into();
+    s.city = "新宿区".into();
+    s.address = "東京都新宿区見本町1-2-3".into();
+    let (values, fields) = made("aidem", &s);
+    assert_eq!(values["勤務地コード"], "13104");
+    assert!(fields["勤務地コード"].stops.is_empty());
+    assert!(fields["勤務地コード"].checks[0].contains("東京都新宿区"));
+    // 住所と市区町村の欄が違えば、候補を入れずに両方を見せる。
+    s.address = "東京都渋谷区見本町1-2-3".into();
+    let (values, fields) = made("aidem", &s);
+    assert_eq!(values["勤務地コード"], "");
+    let text = fields["勤務地コード"].stops.join("|") + &fields["勤務地コード"].checks.join("|");
+    assert!(text.contains("住所と市区町村の欄が違います"), "{text}");
+    assert!(text.contains("東京都渋谷区見本町1-2-3") && text.contains("東京都新宿区"));
+    assert!(!fields["勤務地コード"].stops.is_empty());
+    // 町名まで書いた欄、都道府県の無い住所は、同じ勤務地とみなす。
+    s.city = "新宿区見本町".into();
+    s.address = "新宿区 見本町1-2-3".into();
+    assert_eq!(made("aidem", &s).0["勤務地コード"], "13104");
+}
+/// 国籍で絞る書き方はどれも止め、「シニア歓迎」は聞くだけ、「シニア限定」は止める。
+#[test]
+fn nationality_stops_and_senior_welcome_is_only_asked() {
+    let stopped = |text: &str| {
+        let mut s = source();
+        s.row.insert("自由項目2の内容".into(), text.into());
+        made("aidem", &s).1["VAL06"]
+            .stops
+            .iter()
+            .filter(|c| c.starts_with("求人に使えない表現"))
+            .count()
+    };
+    for text in [
+        "日本人の方のみ",
+        "日本人限定／住宅手当あり",
+        "外国人不可",
+        "外国籍の方は応募できません",
+        "日本国籍の方に限ります",
+        "日本人スタッフを募集",
+        "シニア限定",
+    ] {
+        assert_eq!(stopped(text), 1, "{text}");
+    }
+    for text in ["シニア歓迎", "外国人に日本語を教える仕事です"] {
+        assert_eq!(stopped(text), 0, "{text}");
+    }
+}
+/// 「18歳未満」は、次の行が「深夜手当」というだけでは見逃さない。
+#[test]
+fn a_minor_age_without_a_reason_is_stopped() {
+    let mut s = source();
+    s.row.insert(
+        "自由項目2の内容".into(),
+        "18歳未満の方はご遠慮ください\n深夜手当あり".into(),
+    );
+    assert!(made("aidem", &s).1["VAL06"]
+        .stops
+        .iter()
+        .any(|c| c.contains("18歳未満")));
 }

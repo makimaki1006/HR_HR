@@ -1209,6 +1209,29 @@ impl HubSpotClient {
         to: &str,
         ids: &[String],
     ) -> Result<std::collections::HashMap<String, Vec<String>>, HubSpotError> {
+        self.association_ids(from, to, ids, false).await
+    }
+
+    /// `batch_association_ids` と同じだが、「関連が無い」(`NO_ASSOCIATIONS_FOUND`) 以外の失敗が
+    /// 1 件でもあれば `Err` にする (一部だけ読めた関連で表を作らないため)。
+    pub async fn batch_association_ids_strict(
+        &self,
+        from: &str,
+        to: &str,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<String>>, HubSpotError> {
+        self.association_ids(from, to, ids, true).await
+    }
+
+    /// `batch_association_ids_strict` に加えて、聞いた ID が全部 (関連あり・関連なしのどちらかで) 返ったかを確かめ、
+    /// 1 件に 500 を超える関連があれば続き (`paging.next.after`) を 1 件ずつ読む。関連の無い ID は空の一覧で返す。
+    /// 返らなかった ID がある・続きの位置が進まないときは `Err` (取りこぼした関連で表を作らない)
+    pub async fn batch_association_ids_complete(
+        &self,
+        from: &str,
+        to: &str,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<String>>, HubSpotError> {
         check_object(from)?;
         check_object(to)?;
         for id in ids {
@@ -1222,6 +1245,125 @@ impl HubSpotClient {
                 "inputs": chunk.iter().map(|id| json!({ "id": id })).collect::<Vec<_>>(),
             });
             let v = self.send(Method::POST, &path, &[], Some(&body)).await?;
+            let mut answered: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for e in v
+                .get("errors")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if e.get("subCategory").and_then(Value::as_str)
+                    != Some("crm.associations.NO_ASSOCIATIONS_FOUND")
+                {
+                    return Err(HubSpotError::Decode(
+                        "関連を読めなかったものがあります".into(),
+                    ));
+                }
+                for id in e
+                    .pointer("/context/fromObjectId")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(id_string)
+                {
+                    out.entry(id.clone()).or_default();
+                    answered.insert(id);
+                }
+            }
+            let mut more: Vec<(String, String)> = Vec::new();
+            for r in batch_results(&v, "batch association ids")? {
+                let Some(from_id) = r.pointer("/from/id").and_then(id_string) else {
+                    continue;
+                };
+                let tos = r
+                    .get("to")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|t| t.get("toObjectId").and_then(id_string))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                out.entry(from_id.clone()).or_default().extend(tos);
+                if let Some(after) = r.pointer("/paging/next/after").and_then(id_string) {
+                    more.push((from_id.clone(), after));
+                }
+                answered.insert(from_id);
+            }
+            if chunk.iter().any(|id| !answered.contains(id)) {
+                return Err(HubSpotError::Decode(
+                    "関連の応答に返らなかった ID があります".into(),
+                ));
+            }
+            for (key, first) in more {
+                let item = format!("/crm/v4/objects/{from}/{key}/associations/{to}");
+                let mut after = Some(first);
+                let mut seen = std::collections::HashSet::new();
+                while let Some(a) = after {
+                    if !seen.insert(a.clone()) {
+                        return Err(HubSpotError::Decode("関連の続きの位置が進みません".into()));
+                    }
+                    let page = self
+                        .send(
+                            Method::GET,
+                            &item,
+                            &[("limit", "500".to_string()), ("after", a)],
+                            None,
+                        )
+                        .await?;
+                    let tos = page
+                        .get("results")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| HubSpotError::Decode("associations without results".into()))?
+                        .iter()
+                        .filter_map(|t| t.get("toObjectId").and_then(id_string));
+                    out.entry(key.clone()).or_default().extend(tos);
+                    after = page.pointer("/paging/next/after").and_then(id_string);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn association_ids(
+        &self,
+        from: &str,
+        to: &str,
+        ids: &[String],
+        strict: bool,
+    ) -> Result<std::collections::HashMap<String, Vec<String>>, HubSpotError> {
+        check_object(from)?;
+        check_object(to)?;
+        for id in ids {
+            check_id(id)?;
+        }
+        let path = format!("/crm/v4/associations/{from}/{to}/batch/read");
+        let mut out: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for chunk in ids.chunks(500) {
+            let body = json!({
+                "inputs": chunk.iter().map(|id| json!({ "id": id })).collect::<Vec<_>>(),
+            });
+            let v = self.send(Method::POST, &path, &[], Some(&body)).await?;
+            if strict {
+                let failed = v
+                    .get("errors")
+                    .and_then(Value::as_array)
+                    .map(|e| {
+                        e.iter()
+                            .filter(|e| {
+                                e.get("subCategory").and_then(Value::as_str)
+                                    != Some("crm.associations.NO_ASSOCIATIONS_FOUND")
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if failed > 0 {
+                    return Err(HubSpotError::Decode(format!(
+                        "関連を読めなかったものがあります ({failed} 件)"
+                    )));
+                }
+            }
             for r in batch_results(&v, "batch association ids")? {
                 let Some(from_id) = r.pointer("/from/id").and_then(id_string) else {
                     continue;
