@@ -49,6 +49,20 @@ const NO_KIND_SINCE: &str = "2026-10-01";
 /// 上の日を変える (空にすると「種類なし」を出さない)
 const NO_KIND_SINCE_ENV: &str = "CONSULTING_MAIL_NO_KIND_SINCE";
 
+/// 読んで別の拠点と決めた組は付け直さない (会議番号をたどる段にも渡らない。Python の `drop_mails`)。
+/// `CS_外した結び付け` が無ければ何もしない (無いときに止めるのは夜の更新の `extras::Extras::read`)
+fn drop_excluded(
+    previous: &Previous,
+    graph: &mut BTreeMap<String, BTreeSet<String>>,
+) -> Result<(), C3Error> {
+    if let Some(t) = previous.tables.get(super::extras::TAB_EXCLUDED) {
+        super::extras::Excluded::from_table(t)
+            .map_err(C3Error::Stopped)?
+            .drop_from_graph(graph);
+    }
+    Ok(())
+}
+
 /// 種類。決まらないものは「種類なし」(送受信が `since` 以降のとき)、書かないものは空
 fn kind_or_none(kind: String, sent: Option<&DateTime<FixedOffset>>, since: &str) -> String {
     if !kind.is_empty() {
@@ -903,12 +917,7 @@ pub async fn build_c3(
     }
     let mut graph = fetch_assoc(&hs, &valid_v, &starts, &today_s, &shown).await?;
     drop(shown);
-    // 読んで別の拠点と決めた組は付け直さない (会議番号をたどる段にも渡らない。Python の `drop_mails`)
-    if let Some(t) = previous.tables.get(super::extras::TAB_EXCLUDED) {
-        super::extras::Excluded::from_table(t)
-            .map_err(C3Error::Stopped)?
-            .drop_from_graph(&mut graph);
-    }
+    drop_excluded(previous, &mut graph)?;
     let mut newly: BTreeSet<String> = BTreeSet::new();
     for (did, mids) in &graph {
         let old: HashSet<&String> = old_graph.get(did).into_iter().flatten().collect();
@@ -1933,6 +1942,44 @@ mod assoc_tests {
     use serde_json::json;
 
     use crate::consulting_sync::fake_hubspot::{start, FakeHubSpot};
+
+    #[test]
+    fn 外した結び付けのメールは取引の結び付けから外れる() {
+        use super::{drop_excluded, Previous, Table};
+        let mut graph: std::collections::BTreeMap<String, BTreeSet<String>> = [
+            (
+                "d1".to_string(),
+                ["m1", "m2"].iter().map(|s| s.to_string()).collect(),
+            ),
+            (
+                "d2".to_string(),
+                ["m2"].iter().map(|s| s.to_string()).collect(),
+            ),
+        ]
+        .into();
+        let mut previous = Previous::default();
+        // 無ければ何もしない
+        drop_excluded(&previous, &mut graph).unwrap();
+        assert_eq!(graph["d1"].len(), 2);
+        previous.tables.insert(
+            crate::consulting_sync::extras::TAB_EXCLUDED.into(),
+            Table {
+                cols: vec!["種類".into(), "番号".into(), "deal_id".into()],
+                rows: vec![vec!["メール".into(), "m2".into(), "d1".into()]],
+            },
+        );
+        drop_excluded(&previous, &mut graph).unwrap();
+        // (m2, d1) だけ外れ、同じメールのほかの取引 (d2) は残る
+        assert_eq!(graph["d1"], BTreeSet::from(["m1".to_string()]));
+        assert_eq!(graph["d2"], BTreeSet::from(["m2".to_string()]));
+        // 読めない一覧なら止める
+        previous
+            .tables
+            .get_mut(crate::consulting_sync::extras::TAB_EXCLUDED)
+            .unwrap()
+            .rows = vec![vec!["通話".into(), "1".into(), "2".into()]];
+        assert!(drop_excluded(&previous, &mut graph).is_err());
+    }
 
     #[test]
     fn 種類の決まらないメールは決めた日以降だけ種類なしで出す() {

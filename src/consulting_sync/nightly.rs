@@ -586,9 +586,8 @@ pub async fn build(
         ..
     } = prev_state;
     // 台帳 (Mac) が足す行と外す組。無い・読めないときは書かずに止める
-    let extras =
-        super::extras::Extras::read(&previous, prev_arts.get(super::extras::ART).as_deref())
-            .map_err(NightlyError::Stopped)?;
+    let extras = super::extras::Extras::read(&previous, prev_extra.get(super::extras::STATE_KEY))
+        .map_err(NightlyError::Stopped)?;
     for t in [
         super::extras::TAB_CALLS,
         super::extras::TAB_MAILS,
@@ -729,13 +728,11 @@ pub async fn build(
     }
     drop(new_files);
     arts.put(READ_RETRY, &rr).map_err(NightlyError::Stopped)?;
-    arts.put(super::extras::ART, &extras.artifact())
-        .map_err(NightlyError::Stopped)?;
     let (ledger, failures_text) =
         update_failures(&*arts, &today.to_string()).map_err(NightlyError::Stopped)?;
     arts.put(FAILURES, &ledger).map_err(NightlyError::Stopped)?;
     super::mark("assemble.encode");
-    let st = state::encode_files(&now_jst.to_rfc3339(), &prev_extra, &arts)
+    let st = next_state(&now_jst.to_rfc3339(), prev_extra, &extras, &arts)
         .map_err(NightlyError::Stopped)?;
     drop(arts);
     super::mark("assemble.encoded");
@@ -774,6 +771,19 @@ pub async fn build(
         hubspot_requests,
         zoom_requests,
     })
+}
+
+/// 次の夜の `CS_日次状態` を作る。台帳のメールの行数は、ファイルの決まった一覧 (`state::ARTIFACTS`) に
+/// 足さず、ファイル以外の値 (`extras::STATE_KEY`) に入れる (一覧に無いファイルは書けず、Python も読めない)
+fn next_state(
+    through: &str,
+    prev_extra: serde_json::Map<String, serde_json::Value>,
+    extras: &super::extras::Extras,
+    arts: &state::Arts,
+) -> Result<Table, String> {
+    let mut extra = prev_extra;
+    extra.insert(super::extras::STATE_KEY.to_string(), extras.state_value());
+    state::encode_files(through, &extra, arts)
 }
 
 /// 台帳が見つけたメールを足し、外した組を外してから、書く直前の行数の下限を見る
@@ -883,7 +893,7 @@ pub async fn run_once(
         return Ok(());
     }
     // 別の機械で動かすときは、書く直前にもう一度アプリと比べる (組み立ての間にデプロイされたら書かない)
-    let left = write_window(PRE_WRITE_CHECK.get(), Utc::now()).await?;
+    let left = write_window(PRE_WRITE_CHECK.get(), Utc::now).await?;
     let deadline = std::time::Instant::now() + left;
     let (result, write_secs, write_peak) = measure_write(writer::commit(
         &api,
@@ -1288,16 +1298,8 @@ pub fn check_app(app: &serde_json::Value, spreadsheet_id: Option<&str>) -> Resul
     let c = app.get("consulting_sync").ok_or_else(|| {
         AppMismatch::new("アプリの /health に夜の更新の値がありません (アプリの版が古い)")
     })?;
-    let code = c
-        .get("code")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    if code != code_version() {
-        return Err(AppMismatch::new(format!(
-            "夜の更新のコードの版がアプリ ({code}) とこの機械 ({}) で違います (同じコミットから作り直す)",
-            code_version()
-        )));
-    }
+    // 二重の動きと書き先を、版より先に見る (版も違うときに、アプリの中で動いていても戻しに行ったり、
+    // 画面が読まないシートに夜の記録を書いたりしないように)
     if c.get("in_app").and_then(serde_json::Value::as_bool) != Some(false) {
         return Err(AppMismatch {
             twice: true,
@@ -1312,6 +1314,16 @@ pub fn check_app(app: &serde_json::Value, spreadsheet_id: Option<&str>) -> Resul
                 ..AppMismatch::new("アプリが読むシートと、この機械の書き先のシートが違います")
             });
         }
+    }
+    let code = c
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if code != code_version() {
+        return Err(AppMismatch::new(format!(
+            "夜の更新のコードの版がアプリ ({code}) とこの機械 ({}) で違います (同じコミットから作り直す)",
+            code_version()
+        )));
     }
     Ok(())
 }
@@ -1357,14 +1369,15 @@ static PRE_WRITE_CHECK: std::sync::OnceLock<(String, Option<String>)> = std::syn
 /// いたら書かない (`check` は別の機械で動かすときだけある)。3:15 を過ぎていたら書かない
 async fn write_window(
     check: Option<&(String, Option<String>)>,
-    now: DateTime<Utc>,
+    now: impl Fn() -> DateTime<Utc>,
 ) -> Result<Duration, NightlyError> {
     if let Some((url, expect)) = check {
         app_matches(url, expect.as_deref()).await.map_err(|m| {
             NightlyError::Stopped(format!("書く直前にアプリと合いませんでした: {}", m.msg))
         })?;
     }
-    let left = until(now, WRITE_END);
+    // 残りは /health を読んだあとの時刻で数える (読むのに最大で 2 分半ほどかかる)
+    let left = until(now(), WRITE_END);
     if left.is_zero() {
         return Err(NightlyError::Stopped(
             "書く段の時刻 (3:15) を過ぎたので書きません (前の表のまま)".into(),
@@ -1848,6 +1861,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn 台帳のメールの行数は次の夜の状態に残り大きく減れば次の夜が止まる() {
+        use super::super::extras::{self, Extras};
+        let mail_rows = |n: usize| Table {
+            cols: mail::HISTORY_COLS.iter().map(|c| c.to_string()).collect(),
+            rows: (0..n)
+                .map(|i| {
+                    let mut r = vec![String::new(); mail::HISTORY_COLS.len()];
+                    r[0] = "d1".into();
+                    r[7] = format!("m{i}");
+                    r
+                })
+                .collect(),
+        };
+        // 夜の更新が読む台帳のタブ (メール n 行・作った時刻 at)
+        let tabs = |n: usize, at: &str| {
+            let mut p = Previous::default();
+            let kv = |k: &str, v: String| vec![k.to_string(), v];
+            p.tables.insert(
+                extras::TAB_STATE.into(),
+                Table {
+                    cols: vec!["key".into(), "value".into()],
+                    rows: vec![
+                        kv("作った時刻", at.into()),
+                        kv("通話の行数", "0".into()),
+                        kv("メールの行数", n.to_string()),
+                        kv(extras::KEY_EXCLUDED, "0".into()),
+                    ],
+                },
+            );
+            p.tables.insert(
+                extras::TAB_CALLS.into(),
+                Table {
+                    cols: calls::COLS.iter().map(|c| c.to_string()).collect(),
+                    rows: vec![],
+                },
+            );
+            p.tables.insert(extras::TAB_MAILS.into(), mail_rows(n));
+            p.tables.insert(
+                extras::TAB_EXCLUDED.into(),
+                Table {
+                    cols: vec!["種類".into(), "番号".into(), "deal_id".into()],
+                    rows: vec![],
+                },
+            );
+            p
+        };
+        // 1 晩目: 前の夜の値が無い。読んで、次の夜の状態を作る (一覧に無いファイルとして断られない)
+        let first = Extras::read(&tabs(20, "2026-12-24T00:40:00+09:00"), None).unwrap();
+        let arts = state::Arts::new().unwrap();
+        for f in state::REQUIRED {
+            arts.put(f, "").unwrap();
+        }
+        let mut prev_extra = serde_json::Map::new();
+        prev_extra.insert("budget_day".into(), serde_json::json!("2026-12-24"));
+        let st = next_state("2026-12-25T01:00:00+09:00", prev_extra, &first, &arts)
+            .expect("次の夜の状態を作れる");
+        // 2 晩目: 書いた状態を読み戻し、台帳のメールが 1 割を超えて減っていれば止める
+        let back = state::decode_to_files(&st).unwrap();
+        assert_eq!(
+            back.extra.get("budget_day"),
+            Some(&serde_json::json!("2026-12-24"))
+        );
+        let prev = back.extra.get(extras::STATE_KEY);
+        assert!(prev.is_some(), "台帳のメールの行数が残る");
+        let err = Extras::read(&tabs(15, "2026-12-25T00:40:00+09:00"), prev).unwrap_err();
+        assert!(err.contains("減りました"), "{err}");
+        // 1 割以内なら通る。作った時刻が同じ (Mac が動かなかった夜) なら比べない
+        assert!(Extras::read(&tabs(18, "2026-12-25T00:40:00+09:00"), prev).is_ok());
+        assert!(Extras::read(&tabs(15, "2026-12-24T00:40:00+09:00"), prev).is_ok());
+    }
+
+    #[test]
     fn 通話明細の途中にある電話を外しても止まらず次の夜も続く() {
         let row = |call: &str, deal: &str| {
             calls::COLS
@@ -2009,6 +2094,9 @@ mod tests {
         let e = check_app(&ok(false, v, "別"), s).unwrap_err();
         assert!(e.msg.contains("シート") && e.sheet);
         assert!(check_app(&serde_json::json!({"status": "healthy"}), s).is_err());
+        // 版も違うときも、二重の動きと書き先の違いを先に見分ける
+        assert!(check_app(&ok(true, "古い版", "s"), s).unwrap_err().twice);
+        assert!(check_app(&ok(false, "古い版", "別"), s).unwrap_err().sheet);
         // 写しへの試し書きは書き先を比べないが、版と二重はいつも見る
         assert!(check_app(&ok(false, v, "別"), None).is_ok());
         assert!(check_app(&ok(true, v, "別"), None).is_err());
@@ -2216,18 +2304,47 @@ mod tests {
             {"code": "古い版", "in_app": false, "sheet": sheet_tag("s")}}))
         .await;
         let check = |u: &str| (u.to_string(), Some("s".to_string()));
-        assert!(write_window(Some(&check(&ok)), before).await.is_ok());
-        let e = write_window(Some(&check(&old)), before).await.unwrap_err();
+        assert!(write_window(Some(&check(&ok)), || before).await.is_ok());
+        let e = write_window(Some(&check(&old)), || before)
+            .await
+            .unwrap_err();
         assert!(
             matches!(&e, NightlyError::Stopped(m) if m.contains("書く直前")),
             "{e:?}"
         );
         // アプリの中で回すとき (比べる値が無い) は比べない。3:15 を過ぎたら書かない
-        assert!(write_window(None, before).await.is_ok());
+        assert!(write_window(None, || before).await.is_ok());
         let late = DateTime::parse_from_rfc3339("2026-12-24T03:16:00+09:00")
             .unwrap()
             .with_timezone(&Utc);
-        assert!(write_window(None, late).await.is_err());
+        assert!(write_window(None, || late).await.is_err());
+        // 時刻は /health を読み終えてから取る (読む前の時刻で残りを数えない)
+        let read = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = read.clone();
+        let app = Router::new().route(
+            "/health",
+            get(move || {
+                let flag = flag.clone();
+                async move {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Json(serde_json::json!({"consulting_sync":
+                        {"code": code_version(), "in_app": false, "sheet": sheet_tag("s")}}))
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let seen = read.clone();
+        assert!(write_window(Some(&check(&url)), move || {
+            assert!(
+                seen.load(std::sync::atomic::Ordering::SeqCst),
+                "読む前に時刻を取った"
+            );
+            before
+        })
+        .await
+        .is_ok());
     }
 
     #[test]

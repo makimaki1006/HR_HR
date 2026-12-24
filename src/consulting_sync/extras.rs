@@ -28,14 +28,17 @@ pub const TAB_EXCLUDED: &str = "CS_外した結び付け";
 pub const TABS: [&str; 4] = [TAB_CALLS, TAB_MAILS, TAB_STATE, TAB_EXCLUDED];
 /// 台帳が書いている途中の仮のタブ (夜の更新は読まない)
 pub const DRAFT_PREFIX: &str = "_台帳_書きかけ_";
-/// 前の夜に読んだメールの行数 (`CS_日次状態` に入れて次の夜が比べる)
-pub const ART: &str = "consulting_dashboard/ledger_extra.json";
+/// 前の夜に読んだメールの行数を入れる、`CS_日次状態` のファイル以外の値の名前 (次の夜が比べる)。
+/// ファイルの決まった一覧 (`state::ARTIFACTS`) には足さない (Python の夜の更新が知らないファイルで止まるため)
+pub const STATE_KEY: &str = "ledger_extra";
 /// `CS_メタ` に入れる、台帳の追加を作った時刻
 pub const META_KEY: &str = "台帳の追加の時点";
 
 const KEY_AT: &str = "作った時刻";
 const KEY_CALLS: &str = "通話の行数";
 const KEY_MAILS: &str = "メールの行数";
+/// `CS_外した結び付け` の行数 (見出しを除く。空の行は数えない)
+pub const KEY_EXCLUDED: &str = "外した組の行数";
 /// メールの行がこれより減ったら書かない (台帳で外したものが自然に抜ける分は、この幅に収まる)
 const MAIL_KEEP: f64 = 0.9;
 
@@ -170,8 +173,8 @@ fn reorder(t: &Table, name: &str, cols: &[&str]) -> Result<Table, String> {
 }
 
 impl Extras {
-    /// 前回の表 (シートから読んだ全部) から読む。`prev_art` は前の夜の `ART` の中身
-    pub fn read(previous: &Previous, prev_art: Option<&str>) -> Result<Self, String> {
+    /// 前回の表 (シートから読んだ全部) から読む。`prev` は前の夜の `CS_日次状態` の `STATE_KEY` の値
+    pub fn read(previous: &Previous, prev: Option<&Value>) -> Result<Self, String> {
         let tab = |n: &str| {
             previous
                 .tables
@@ -185,23 +188,30 @@ impl Extras {
         }
         let calls = reorder(tab(TAB_CALLS)?, TAB_CALLS, &super::calls::COLS)?;
         let mails = reorder(tab(TAB_MAILS)?, TAB_MAILS, &super::mail::HISTORY_COLS)?;
-        for (key, t, name) in [
-            (KEY_CALLS, &calls, TAB_CALLS),
-            (KEY_MAILS, &mails, TAB_MAILS),
+        let excluded_t = tab(TAB_EXCLUDED)?;
+        let excluded_rows = excluded_t
+            .rows
+            .iter()
+            .filter(|r| r.iter().any(|v| !v.trim().is_empty()))
+            .count();
+        for (key, n_rows, name) in [
+            (KEY_CALLS, calls.rows.len(), TAB_CALLS),
+            (KEY_MAILS, mails.rows.len(), TAB_MAILS),
+            // 見出しだけになった (人が消した・台帳が空で書いた) ときに、外した組が表に戻らないように
+            (KEY_EXCLUDED, excluded_rows, TAB_EXCLUDED),
         ] {
-            // 数で入っていても読む ("806" と "806.0" のどちらでも)
+            // 数で入っていても読む ("12" と "12.0" のどちらでも)
             let n: Option<usize> = state_value(state, key)
                 .and_then(|s| s.parse::<f64>().ok())
                 .filter(|v| *v >= 0.0 && v.fract() == 0.0)
                 .map(|v| v as usize);
-            if n != Some(t.rows.len()) {
+            if n != Some(n_rows) {
                 return Err(format!(
-                    "{name} の行数 ({}) が {TAB_STATE} の{key}と合いません (台帳が書いている途中の見込み)",
-                    t.rows.len()
+                    "{name} の行数 ({n_rows}) が {TAB_STATE} の{key}と合いません (台帳が書いている途中の見込み)"
                 ));
             }
         }
-        if let Some(prev) = prev_art.and_then(|s| serde_json::from_str::<Value>(s).ok()) {
+        if let Some(prev) = prev {
             let before = prev.get("mails").and_then(Value::as_u64).unwrap_or(0) as usize;
             let same = prev.get("made_at").and_then(Value::as_str) == Some(made_at.as_str());
             if !same && (mails.rows.len() as f64) < before as f64 * MAIL_KEEP {
@@ -211,7 +221,7 @@ impl Extras {
                 ));
             }
         }
-        let excluded = Excluded::from_table(tab(TAB_EXCLUDED)?)?;
+        let excluded = Excluded::from_table(excluded_t)?;
         Ok(Self {
             calls,
             mails,
@@ -220,9 +230,9 @@ impl Extras {
         })
     }
 
-    /// 次の夜が比べる中身 (`ART`)
-    pub fn artifact(&self) -> String {
-        json!({"made_at": self.made_at, "mails": self.mails.rows.len()}).to_string()
+    /// 次の夜が比べる中身 (`CS_日次状態` の `STATE_KEY` に入れる)
+    pub fn state_value(&self) -> Value {
+        json!({"made_at": self.made_at, "mails": self.mails.rows.len()})
     }
 
     /// 通話明細に無い (電話, 取引) の組を足す。足した数
@@ -346,7 +356,12 @@ mod tests {
     fn 台帳のタブが揃って行数が合うときだけ読む() {
         let m1: &[&str] = &["d1", "", "受けた", "", NO_KIND, "", "", "m1"];
         let ok = previous(
-            &[&[KEY_AT, AT], &[KEY_CALLS, "1"], &[KEY_MAILS, "1"]],
+            &[
+                &[KEY_AT, AT],
+                &[KEY_CALLS, "1"],
+                &[KEY_MAILS, "1"],
+                &[KEY_EXCLUDED, "2"],
+            ],
             &[m1],
         );
         let e = Extras::read(&ok, None).unwrap();
@@ -356,30 +371,65 @@ mod tests {
 
         // 行数が合わない (書いている途中)
         let half = previous(
-            &[&[KEY_AT, AT], &[KEY_CALLS, "1"], &[KEY_MAILS, "2"]],
+            &[
+                &[KEY_AT, AT],
+                &[KEY_CALLS, "1"],
+                &[KEY_MAILS, "2"],
+                &[KEY_EXCLUDED, "2"],
+            ],
             &[m1],
         );
         assert!(Extras::read(&half, None)
             .unwrap_err()
             .contains("合いません"));
+        // 外した結び付けが見出しだけになった (状態の行数と合わない)
+        let mut empty = previous(
+            &[
+                &[KEY_AT, AT],
+                &[KEY_CALLS, "1"],
+                &[KEY_MAILS, "1"],
+                &[KEY_EXCLUDED, "2"],
+            ],
+            &[m1],
+        );
+        empty.tables.get_mut(TAB_EXCLUDED).unwrap().rows.clear();
+        assert!(Extras::read(&empty, None)
+            .unwrap_err()
+            .contains(TAB_EXCLUDED));
+        // 外した組の行数が状態に無い
+        let no_n = previous(
+            &[&[KEY_AT, AT], &[KEY_CALLS, "1"], &[KEY_MAILS, "1"]],
+            &[m1],
+        );
+        assert!(Extras::read(&no_n, None)
+            .unwrap_err()
+            .contains(KEY_EXCLUDED));
         // 作った時刻が無い
-        let no_at = previous(&[&[KEY_CALLS, "1"], &[KEY_MAILS, "1"]], &[m1]);
+        let no_at = previous(
+            &[&[KEY_CALLS, "1"], &[KEY_MAILS, "1"], &[KEY_EXCLUDED, "2"]],
+            &[m1],
+        );
         assert!(Extras::read(&no_at, None).is_err());
         // タブが無い
         for t in TABS {
             let mut p = previous(
-                &[&[KEY_AT, AT], &[KEY_CALLS, "1"], &[KEY_MAILS, "1"]],
+                &[
+                    &[KEY_AT, AT],
+                    &[KEY_CALLS, "1"],
+                    &[KEY_MAILS, "1"],
+                    &[KEY_EXCLUDED, "2"],
+                ],
                 &[m1],
             );
             p.tables.remove(t);
             assert!(Extras::read(&p, None).unwrap_err().contains(t));
         }
         // メールの行が前の夜より大きく減った (同じ時刻なら前と同じ中身なので比べない)
-        let before = json!({"made_at": "2026-12-24T00:40:00+09:00", "mails": 20}).to_string();
+        let before = json!({"made_at": "2026-12-24T00:40:00+09:00", "mails": 20});
         assert!(Extras::read(&ok, Some(&before))
             .unwrap_err()
             .contains("減りました"));
-        let same = json!({"made_at": AT, "mails": 20}).to_string();
+        let same = json!({"made_at": AT, "mails": 20});
         assert!(Extras::read(&ok, Some(&same)).is_ok());
     }
 
@@ -388,7 +438,12 @@ mod tests {
         let m1: &[&str] = &["d1", "", "受けた", "", NO_KIND, "", "", "m1"];
         let m2: &[&str] = &["d2", "", "受けた", "", NO_KIND, "", "", "m2"];
         let p = previous(
-            &[&[KEY_AT, AT], &[KEY_CALLS, "1"], &[KEY_MAILS, "2"]],
+            &[
+                &[KEY_AT, AT],
+                &[KEY_CALLS, "1"],
+                &[KEY_MAILS, "2"],
+                &[KEY_EXCLUDED, "2"],
+            ],
             &[m1, m2],
         );
         let e = Extras::read(&p, None).unwrap();
