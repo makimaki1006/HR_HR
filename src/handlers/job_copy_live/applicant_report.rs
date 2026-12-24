@@ -40,6 +40,8 @@ struct ApplicantReportRow {
     /// 知らせのメールはあるが、この応募のことか決めきれない応募の数（同じ日で前後が分からないものを含む）。
     #[ts(type = "number")]
     uncertain: usize,
+    /// 記録ありとした根拠のメール（新しい順）。
+    basis_mails: Vec<ApplicantReportMail>,
     /// `uncertain` のもとになったメール（新しい順）。
     uncertain_mails: Vec<ApplicantReportMail>,
     /// いまのメールで確かめられていない応募の数（読み直しに失敗している間の「記録が無い」応募と、
@@ -52,7 +54,7 @@ struct ApplicantReportRow {
     /// / done = 全部に記録がある / unavailable = メールを読めていない
     #[ts(type = "'unreported' | 'no_log' | 'unread' | 'check' | 'done' | 'unavailable'")]
     report: &'static str,
-    /// 応募の知らせのうち最後のもの（`mail_from` 以降。最後の応募より前のものも含む）。
+    /// 応募の知らせか、記録ありの根拠にした連絡のうち最後のもの（`mail_from` 以降。最後の応募より前のものも含む）。
     last_mail: Option<ApplicantReportMail>,
     /// 応募者管理シート。出せないときは null（理由は `sheet_problem`）。
     sheet_url: Option<String>,
@@ -76,6 +78,10 @@ struct ApplicantReportMail {
     subject: String,
     /// HubSpot のメールの画面。
     url: String,
+    /// このメールに名前がある、直近の応募者。
+    names: Vec<String>,
+    /// 件名だけでは応募の知らせと分からないときの、本文の一文。
+    said: Option<String>,
 }
 #[derive(Serialize, ts_rs::TS)]
 struct ApplicantReportList {
@@ -285,10 +291,21 @@ fn build(
             };
             let waiting = if current { missing } else { vec![] };
             let (mut uncertain, mut sources) = (0, BTreeSet::new());
-            for e in &results {
-                if let Evidence::Check(n) | Evidence::Earlier(n) = e {
-                    uncertain += 1;
-                    sources.insert(*n);
+            // 記録ありの根拠にしたメール → 名前がある応募者。
+            let mut basis: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
+            for (e, (_, who)) in results.iter().zip(&known) {
+                match e {
+                    Evidence::Check(n) | Evidence::Earlier(n) => {
+                        uncertain += 1;
+                        sources.insert(*n);
+                    }
+                    Evidence::Named(n) => {
+                        basis.entry(*n).or_default().insert(&who.name);
+                    }
+                    Evidence::Told(n) => {
+                        basis.entry(*n).or_default();
+                    }
+                    _ => {}
                 }
             }
             let screened = count(Evidence::Screened);
@@ -306,16 +323,25 @@ fn build(
                 _ if uncertain + screened > 0 => "check",
                 _ => "done",
             };
-            let sent = |m: &Mail| ApplicantReportMail {
-                at: m.at.to_rfc3339(),
-                days_ago: (today - m.at.date_naive()).num_days(),
-                subject: m.subject.clone(),
+            let sent = |n: usize| ApplicantReportMail {
+                at: found[n].at.to_rfc3339(),
+                days_ago: (today - found[n].at.date_naive()).num_days(),
+                subject: found[n].subject.clone(),
                 url: format!(
                     "https://app.hubspot.com/contacts/{portal}/record/0-49/{}",
-                    m.id
+                    found[n].id
                 ),
+                names: basis
+                    .get(&n)
+                    .into_iter()
+                    .flatten()
+                    .filter(|name| !name.is_empty())
+                    .map(ToString::to_string)
+                    .collect(),
+                said: found[n].content.said.clone(),
             };
-            let last = last_report(&found);
+            // 知らせのメールか、記録ありの根拠にしたメールのうち、新しいほう。
+            let last = last_report(&found).max(basis.keys().next_back().copied());
             // 並べ替え用: 記録が無い応募の、待たせている日数の合計。
             let waited: i64 = waiting.iter().map(|d| (today - *d).num_days() + 1).sum();
             let sheet_url = g.sheet.as_ref().and_then(|(_, url)| web_url(url));
@@ -336,7 +362,8 @@ fn build(
                 by_stage: count(Evidence::Stage),
                 report,
                 uncertain,
-                uncertain_mails: sources.iter().rev().map(|n| sent(found[*n])).collect(),
+                basis_mails: basis.keys().rev().map(|n| sent(*n)).collect(),
+                uncertain_mails: sources.iter().rev().map(|n| sent(*n)).collect(),
                 unread,
                 last_mail: last.map(sent),
                 sheet_from_other_deal: g.sheet.as_ref().is_some_and(|(d, _)| *d != id),
@@ -660,6 +687,28 @@ mod tests {
         assert_eq!((r.report, r.uncertain, r.unreported), ("check", 2, 0));
         assert_eq!(r.uncertain_mails[0].subject, NEWS);
         assert!(r.uncertain_mails[0].url.ends_with("/record/0-49/0"));
+    }
+
+    #[test]
+    fn a_record_shows_its_mail_even_when_it_is_not_news() {
+        let mut s = Snapshot::default();
+        add(&mut s, "1", LIVE, "2026-10-01", "", &[("a", "2026-12-20")]);
+        let people = [["a", "2026-12-20T10:00:00+09:00", "合成 花子", "応募受付"]];
+        let papers = "【架空】書類提出";
+        let body = "合成様の履歴書をお送りします。";
+        let later = "2026-12-22T09:00:00+09:00";
+        let mails = [
+            ["1", "2026-12-21T09:00:00+09:00", papers, body],
+            ["1", later, "Re: 原稿の件", "応募の条件を直しました。"],
+        ];
+        let r = &run(&s, Some(&store(&people, &mails)), None)[0];
+        assert_eq!((r.report, r.basis_mails.len()), ("done", 1));
+        assert_eq!(r.basis_mails[0].subject, papers);
+        assert_eq!(r.basis_mails[0].names, ["合成 花子"]);
+        assert_eq!(r.last_mail.as_ref(), Some(&r.basis_mails[0]));
+        // 応募の知らせでないメールだけなら、最後の報告に出さない
+        let r = &run(&s, Some(&store(&people, &mails[1..])), None)[0];
+        assert_eq!((r.report, &r.last_mail), ("unreported", &None));
     }
 
     #[test]

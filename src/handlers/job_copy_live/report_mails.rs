@@ -442,12 +442,9 @@ impl<'a> Index<'a> {
         found
     }
 }
-pub(super) fn last_report<'a>(mails: &[&'a Mail]) -> Option<&'a Mail> {
-    mails
-        .iter()
-        .rev()
-        .find(|m| m.content.kind == Kind::Report)
-        .copied()
+/// 応募の知らせのうち、いちばん新しいもの（`mails` の番号）。
+pub(super) fn last_report(mails: &[&Mail]) -> Option<usize> {
+    mails.iter().rposition(|m| m.content.kind == Kind::Report)
 }
 
 #[cfg(test)]

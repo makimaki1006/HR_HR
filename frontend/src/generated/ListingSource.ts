@@ -3,12 +3,12 @@
 export type ListingSource = { media: 'hrh' | 'airwork' | 'reclogi' | 'jobgear' | 'bruru', 
 /**
  * ok: 取得できている / partial: 一部のアカウントの取得が止まっている / stopped: 取得が止まっている /
- * no_end_check: 終わりを確かめる仕組みが無い / not_tracked: 取得はできているが、変化を比べる記録が無い /
- * unread: 取得の結果のシートを読めなかった / checking: シートを読んでいる途中
+ * not_tracked: 取得はできているが、変化を比べる記録が無い /
+ * unread: 取得の結果（シート・求人ページ）を読めなかった / checking: 読んでいる途中
  */
-state: 'ok' | 'partial' | 'stopped' | 'no_end_check' | 'not_tracked' | 'unread' | 'checking', 
+state: 'ok' | 'partial' | 'stopped' | 'not_tracked' | 'unread' | 'checking', 
 /**
- * 最後に見た日（YYYY-MM-DD）。
+ * 最後に見た日（YYYY-MM-DD）。リクロジは求人ページを確かめた日。
  */
 last_seen: string | null, 
 /**
@@ -30,4 +30,12 @@ stopped: number,
 /**
  * そのうち、最後に見た日が最も古いものの日付。
  */
-stopped_last_seen: string | null, };
+stopped_last_seen: string | null, 
+/**
+ * AirWork だけ: 取得が止まっているアカウントの会社名（分かるものだけ。ログインの ID は出さない）。
+ */
+stopped_companies: Array<string>, 
+/**
+ * リクロジだけ: 記録では掲載中だが、求人ページがもう無い求人の数。`live` には入れない。
+ */
+pages_gone: number, };

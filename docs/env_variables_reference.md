@@ -41,6 +41,7 @@
 | 15 | `ADMIN_EMAILS` | `""` | 管理者メール (カンマ区切り) | role=admin 付与なし | `config.rs:108` |
 | 15b | `CONSULTING_TESTER_EMAILS` | `""` | コンサル側の自動化を見せるテスターのメール (カンマ区切り、完全一致、大文字小文字は区別しない)。今ある認可に加えて絞る。管理者も一覧に無ければ見えない。変更後は再起動 | **誰にも見せない** (アドレスの形でない項目・途中に空白や引用符がある項目は使わず、件数だけログに出す) | `src/auth/consulting_testers.rs` |
 | 15c | `RIKUROZI_BRANCHES_CSV` | 未設定 | HRハッカーの店舗一覧 (店舗管理の「ファイル出力」) のパス。転載案のリクロジメディアで、勤務先名と住所を入れるのに使う | 勤務先名・住所が空欄の要確認になる | `src/handlers/job_copy_live/transfer.rs` |
+| 15d | `PLACEMENT_PERMIT_COMPANY` / `PLACEMENT_PERMIT_NUMBER` | 未設定 | 紹介会社の名前と、その会社の有料職業紹介の許可番号 (`00-ユ-000000` の形)。必ず両方入れる。転載案のアイデム・ジモティーで、元の求人の紹介会社がこの会社のときだけ番号を入れる。変えると、作り済みの案は確認し直しになる | 番号を入れずに「人が入れる」と出し、書くまで確認済みにできない (片方だけ・形が違うとき、紹介会社が違う・分からないときも同じ) | `src/handlers/job_copy_live/transfer.rs` |
 
 ---
 
@@ -398,6 +399,17 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | `SALES_KPI_ROSTER_SPREADSHEET_ID` | 未設定 (必須) | 名簿のスプレッドシート (Python の `ROSTER_SPREADSHEET_ID` と同じ値) |
 | `SALES_KPI_ROSTER_SHEET` | 未設定 (必須) | 名簿のシート名 (Python の `ROSTER_SHEET` と同じ値) |
 | `SALES_KPI_SYNC_SA_KEY_B64` | `GOOGLE_SA_KEY_B64` | 書き先と名簿を読み書きできるサービスアカウントの鍵 (base64 の JSON)。共通の鍵が書き先の編集者・名簿の閲覧者でなければ、Actions と同じ鍵をここに入れる |
+
+### コンサルKPI の日ごとの台帳 (既定 OFF、GitHub Actions `consulting_snapshot_daily.yml` の移植、2026-12-23)
+
+納品管理パイプラインの取引の応募数・面接数・採用数などを、台帳の Turso (Actions と同じ DB) の `consulting_snapshot` 表に日ごとに積む (`src/consulting_snapshot/`)。表・列・差分の決まりは非公開リポジトリの `scripts/consulting_snapshot/collect_snapshot.py` と同じ。毎朝 4:30 (日本時間) にその日の日付で書く (これまでの Actions と同じ日付の意味)。逃したらその日の 23:50 まで取り戻す。書く設定のときに止まっていれば、コンサルKPI の画面 (新旧) の鮮度の帯に出す。手順は [`docs/consulting_snapshot_switchover.md`](consulting_snapshot_switchover.md)。`HUBSPOT_ACCESS_TOKEN` は他と共通。
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `CONSULTING_SNAPSHOT_ENABLED` | 未設定 | `1` のときだけ定時に動く |
+| `CONSULTING_SNAPSHOT_MODE` | 数えるだけ | `live` のときだけ台帳に書く。それ以外は数えて、書くはずだった行数をログに出す |
+| `TURSO_RECLOG_URL` | 未設定 (必須) | 台帳の Turso の URL (Actions の Secret と同じ値。公開リポなので値は書かない) |
+| `TURSO_RECLOG_TOKEN` | 未設定 (必須) | 同じ Turso のトークン |
 
 ### 架電の練習 (`/app/call-practice`、管理者だけ、第 1 段。設計書 `docs/architecture/call-practice-design.md`)
 

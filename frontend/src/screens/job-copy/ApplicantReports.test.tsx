@@ -36,6 +36,24 @@ it('決めきれない応募は、もとのメールを開ける', () => {
   expect(within(row).getByText('報告が要るか確かめる')).toBeTruthy();
   expect(within(row).getByRole('link', { name: /応募者発生のご連絡をHubSpotで開く/u }).getAttribute('href')).toBe('https://example.test/mail/2026-11-02T09:10:00');
 });
+it('記録ありの案件は、根拠のメールと理由を出し、記録が無いとは言わない', async () => {
+  window.history.replaceState(null, '', '/app/job-copy?view=applicants&owner=all');
+  const done = demoApplicantReports.rows.filter(r => r.report === 'done');
+  respond({ ...demoApplicantReports, rows: [...done, ...done.map(r => ({ ...r, deal_id: '990', deal_name: '選考だけの案件', applications: 1, basis_mails: [], last_mail: null }))] });
+  render(<ApplicantReports />);
+  const row = await screen.findByRole('row', { name: /合成食品 採用支援/ });
+  expect(within(row).getByRole('link', { name: '2026/11/04 15:00 書類ご提出の件をHubSpotで開く（新しいタブ）' })).toBeTruthy();
+  expect(row.textContent).toContain('合成 花子さんの名前が入っています');
+  expect(row.textContent).toContain('応募 3件のうち 1件は、書類選考・面接など');
+  expect(within(row).getByText('最後の報告：1日前（2026/11/04 15:00）')).toBeTruthy();
+  expect(screen.getByRole('row', { name: /選考だけの案件/ }).textContent).toContain('報告のメールは見つかっていません');
+  expect(document.body.textContent).not.toContain('報告の記録がありません');
+});
+it('件名で応募の知らせと分からない報告は、本文の一文を添える', () => {
+  window.history.replaceState(null, '', '/app/job-copy?view=applicants&demo=1');
+  render(<ApplicantReports />);
+  expect(screen.getByRole('row', { name: /合成建材 採用支援/ }).textContent).toContain('Re: 掲載先の件（本文に「本日製造職の求人に1名応募が発生しております」とあります）');
+});
 it('メールの読み直しに失敗している間は、いつまでの記録かを出し「記録なし」と言わない', async () => {
   window.history.replaceState(null, '', '/app/job-copy?view=applicants&owner=all');
   respond({ ...demoApplicantReports, mail_status: 'stale', rows: demoApplicantReports.rows.slice(0, 1).map(r => ({ ...r, report: 'unread', unreported: 0, unreported_since: null, unreported_days: null, unread: 3 })) });
