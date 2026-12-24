@@ -1,7 +1,7 @@
 // 営業KPI の見た目。状態は親 (SalesKpiScreen) が持ち、ここは props だけで描く
 // (renderToStaticMarkup で値を検証できるように、描画中に DOM を触らない)。
 // 文言・並び・色分けは旧画面 templates/tabs/sales_kpi.html と同じにする。
-import { Fragment, useState, type ReactNode } from 'react';
+import { Fragment, createContext, useContext, useState, type ReactNode } from 'react';
 import { ListSegmentsPanel } from './ListSegments';
 import {
   ALL_TEAMS,
@@ -118,9 +118,18 @@ const warn = { color: 'var(--warn)' } as const;
 const alert = { color: 'var(--alert)' } as const;
 const toneColor = (t: 'ok' | 'alert' | 'faint'): string => `var(--${t})`;
 
+/** 「直す場所」のシートの URL (サーバーが環境変数から作る)。無ければリンクにしない。 */
+const SheetLinksCtx = createContext<SalesKpiData['sheet_links'] | null>(null);
+const SHEET_URL_HEAD = 'https://docs.google.com/spreadsheets/d/';
+
 function SheetA({ k, label }: { k: keyof typeof SHEETS; label: string }) {
+  const links = useContext(SheetLinksCtx);
+  const url = links ? links[SHEETS[k].key] : null;
+  if (typeof url !== 'string' || !url.startsWith(SHEET_URL_HEAD)) {
+    return <>{label}（シートの場所の設定がありません）</>;
+  }
   return (
-    <a href={SHEETS[k].url} target="_blank" rel="noopener">
+    <a href={url} target="_blank" rel="noopener">
       {label} ↗
     </a>
   );
@@ -1624,6 +1633,7 @@ export function SalesKpiView({ data, ui, actions, directExhausted }: SalesKpiVie
   const hiddenN = hiddenCount(data.people, ui.scope.hidden);
   const people = visiblePeople(data.people, ui.scope);
   return (
+    <SheetLinksCtx.Provider value={data.sheet_links ?? null}>
     <div className="wrap">
       <header>
         <div>
@@ -1793,5 +1803,6 @@ export function SalesKpiView({ data, ui, actions, directExhausted }: SalesKpiVie
         )
       ) : null}
     </div>
+    </SheetLinksCtx.Provider>
   );
 }

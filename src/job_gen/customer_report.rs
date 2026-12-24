@@ -651,7 +651,7 @@ fn yen_amount(value: &Value) -> Option<i64> {
     value.as_f64().map(|f| f.round() as i64)
 }
 
-/// 桁区切り表記 (例: 254200 → 254,200)。
+/// 桁区切り表記 (例: 252600 → 252,600)。
 fn with_thousands_separator(value: i64) -> String {
     let negative = value < 0;
     let digits = value.unsigned_abs().to_string();
@@ -777,7 +777,7 @@ mod tests {
             "salary": {"value": "月給250,000円〜", "evidence_quote": "月給250,000円〜", "status": "verified"},
             "holidays": {"value": "週休2日制", "evidence_quote": "週休2日制", "status": "verified"},
             // 未照合の項目は表に出さない (逆証明用)。
-            "bonus": {"value": "賞与年3回", "evidence_quote": "賞与年3回", "status": "unverified"}
+            "bonus": {"value": "賞与年4回", "evidence_quote": "賞与年4回", "status": "unverified"}
         })
     }
 
@@ -860,8 +860,8 @@ mod tests {
     fn fact_conflicts() -> Vec<Value> {
         vec![json!({
             "topic": "賞与",
-            "quote_a": "賞与年3回実績",
-            "quote_b": "賞与年2回＋決算賞与",
+            "quote_a": "賞与年4回実績",
+            "quote_b": "賞与年2回＋業績賞与",
             "explanation": "回数の食い違い"
         })]
     }
@@ -1124,7 +1124,7 @@ mod tests {
         assert!(html.contains("月給250,000円〜"));
         assert!(html.contains("<td>休日</td>"));
         // status が verified でない賞与は出ない。
-        assert!(!html.contains("賞与年3回実績</td>"));
+        assert!(!html.contains("賞与年4回実績</td>"));
         assert!(!html.contains("<td>賞与</td>"));
     }
 

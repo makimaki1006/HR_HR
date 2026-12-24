@@ -23,7 +23,7 @@ describe('カード内訳: 旧画面と React 版が同じ (fixture)', () => {
   it('第1チームを選んでいる: 担当者の表から始まる', async () => {
     await same(D, (s, l) => {
       s.clickTeam('第1チーム');
-      allCards(s, l, '伊壺');
+      allCards(s, l, '第1チーム');
     });
   }, 60_000);
   it('個人を選んでいる: いきなり取引一覧', async () => {
@@ -85,7 +85,7 @@ describe('カード内訳: 担当なし・名簿外の行 (合成データ)', ()
     await same(d, (s, l) => {
       allCards(s, l, '名簿外(全社)');
       s.clickTeam('第1チーム');
-      allCards(s, l, '名簿外(伊壺)');
+      allCards(s, l, '名簿外(第1チーム)');
     });
   }, 120_000);
 });

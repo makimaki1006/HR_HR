@@ -1,30 +1,35 @@
-//! アイデム（jobギア求人管理）。列は「媒体別求人CSVダウンロード」の 148 列（2026-11-20 の書き出し）。
-//! アップロードが同じ形かは公開資料で確かめられていない。コード表も公開されていないので空欄にする。
+//! アイデム（jobギア求人管理）。画面から 1 件ずつ入れる（2026-12-24 から）。
+//! まとめて取り込む CSV の形が、公式に書かれていないため。項目の内部名は、管理画面の「媒体別求人CSVダウンロード」の列の名前。
+//! 雇用形態・職種・勤務地・応募の受付方法は、画面の一覧から選ぶ。ここには番号でなく、選ぶものの名前を持つ。
 use super::{
-    join, number, Field, File, Kind::*, Made, Medium, Must, Need, Placement, Row, Source, Where,
+    candidate, entry_file, join, number, Field, Kind::*, Made, Medium, Must, Need, Placement, Row,
+    Source, Where,
 };
 use unicode_normalization::UnicodeNormalization;
-
-const COLUMNS: &str = include_str!("aidem_columns.tsv");
-/// 書き出しで、勤務地の住所と合っていた番号（番号・都道府県・市区町村）。全国の市区町村コードと同じ 5 桁。
-const CITIES: &str = include_str!("aidem_cities.tsv");
 
 pub(super) static MEDIUM: Medium = Medium {
     id: "aidem",
     name: "アイデム",
     notes: &[
-        "CSV は、確認済みにしてから出せます。",
-        "CSV はアイデムの管理画面から書き出したものと同じ 148 列です。このまま取り込めるかは、まだ確かめていません。",
-        "取り込み用の CSV は、表計算ソフトで開いて保存し直さないでください（頭の 0 が落ちる・文が式になることがあります）。",
-        "雇用形態・職種・応募受付などの番号の一覧は公開されていないため、空欄にしています。勤務地の番号は、書き出しで使われていた市区町村だけ候補を入れます。",
-        "契約と媒体は、アップロードするときにアイデムの画面で選びます。契約ID・媒体コード・お客様ID は空のまま出します。",
+        "アイデムの画面で 1 件ずつ入れます。確認済みにしてから「入力用の一覧を開く」を押し、上から順に画面へ写してください。",
+        "雇用形態・職種・勤務地・応募の受付方法は、アイデムの画面の一覧から選びます。ここには番号でなく、選ぶものの名前を入れてください。",
+        "契約と媒体は、アイデムの画面で選びます。",
         "画像は、先にアイデムの画像管理に登録してください。ここに入っているのは元の求人の画像の場所です。",
-        "掲載フラグは「非掲載」で出します。掲載はアイデムの画面で人が決めてください。",
+        "掲載フラグは「非掲載」で入れてください。掲載は、画面で中身を見てから人が決めてください。",
     ],
     fields,
     rules,
     cross: |_| Vec::new(),
     writes,
+    guess: |_, _| None,
+    // 一覧から選ぶ名前・連絡先・会社名は、同じ顧客なら前の案から引き継ぐ。
+    same: |key| match key {
+        "雇用形態コード" => candidate::Same::Columns(&["雇用形態"]),
+        "応募種別" | "VAL12" | "VAL19" | "掲載社名" => candidate::Same::Office(&["雇用形態"]),
+        "勤務地コード" => candidate::Same::Columns(&[candidate::ADDRESS]),
+        _ => candidate::Same::Never,
+    },
+    follow: |_, _| Vec::new(),
     placement: Some(Placement {
         fields: &[],
         text: "VAL20",
@@ -37,13 +42,23 @@ pub(super) static MEDIUM: Medium = Medium {
     ],
     other_items: 6,
     account: false,
-    files: &[("csv", "CSVを出す")],
-    export,
+    files: &[("copy", "入力用の一覧を開く"), ("xlsx", "Excelを出す")],
+    export: |_, values| entry_file(&MEDIUM, values),
 };
 
 const SALARY_KINDS: &[(&str, &str)] = &[("1", "時給"), ("2", "日給"), ("3", "月給"), ("4", "年収")];
 const FLAG: &[(&str, &str)] = &[("1", "あり"), ("0", "なし")];
-const CODE: &str = "番号の一覧が公開されていません。アイデムの画面で確かめて入れてください。";
+const PICK: &str = "アイデムの画面の一覧から選ぶ名前を入れてください。";
+/// 元の求人の雇用形態の書き方。アイデムの一覧の名前と同じとは限らないので、画面では近いものを選ぶ。
+const EMPLOYMENT: [&str; 7] = [
+    "正社員",
+    "契約社員",
+    "パート・アルバイト",
+    "アルバイト・パート",
+    "アルバイト",
+    "パート",
+    "派遣社員",
+];
 
 /// 給与の印の (項目, 表示名, 給与の種類, 円)。
 const PAY_FLAGS: [(&str, &str, &str, i64); 6] = [
@@ -128,10 +143,12 @@ fn yen(column: &'static str) -> impl Fn(&Source) -> Made {
 fn copy(column: &'static str) -> impl Fn(&Source) -> Made {
     move |s| Made::or_blank(s.get(column), "元の求人に書かれていません。")
 }
-/// 勤務地の番号の候補。案に載せる勤務地の住所から、書き出しで使われていた市区町村だけを引き、人が確かめる。
-/// 住所と、求人票の都道府県・市区町村の欄が違うときは、どちらが正しいか分からないので決めない。
-fn place_code(s: &Source) -> Made {
+/// 画面の一覧から選ぶ勤務地。住所と、求人票の都道府県・市区町村の欄が違うときは、どちらが正しいか分からないので決めない。
+fn place_name(s: &Source) -> Made {
     let plain = |t: &str| -> String { t.nfkc().filter(|c| !c.is_whitespace()).collect() };
+    if s.prefecture.is_empty() || s.city.is_empty() {
+        return Made::blank("元の求人に勤務地の市区町村がありません。確かめて入れてください。");
+    }
     let field = plain(&format!("{}{}", s.prefecture, s.city));
     let mut address = plain(&s.place());
     if !address.starts_with(&plain(&s.prefecture)) {
@@ -140,34 +157,13 @@ fn place_code(s: &Source) -> Made {
     // 欄に町名まで書いた求人も、住所が市区町村までの求人もある。
     if !address.starts_with(&field) && !field.starts_with(&address) {
         return Made::blank(format!(
-            "住所と市区町村の欄が違います。住所は「{}」、市区町村の欄は「{}{}」です。正しい勤務地を確かめて、番号を入れてください。",
+            "住所と市区町村の欄が違います。住所は「{}」、市区町村の欄は「{}{}」です。正しい勤務地を確かめて、都道府県と市区町村を入れてください。",
             s.place().trim(),
             s.prefecture,
             s.city
         ));
     }
-    let found = CITIES
-        .lines()
-        .filter_map(|l| {
-            let mut c = l.split('\t');
-            Some((c.next()?, c.next()?, c.next()?))
-        })
-        .filter(|(_, pref, city)| {
-            address
-                .strip_prefix(pref)
-                .is_some_and(|rest| rest.starts_with(city))
-        })
-        .max_by_key(|(_, _, city)| city.len());
-    match found {
-        Some((code, pref, city)) => Made::check(
-            code,
-            format!("「{pref}{city}」の番号の候補です。アイデムの画面で、勤務地と合っているか確かめてください。"),
-        ),
-        None => Made::blank(format!(
-            "「{}{}」の番号は、手元の一覧にありません。アイデムの画面で確かめて入れてください。",
-            s.prefecture, s.city
-        )),
-    }
+    Made::new(format!("{}{}", s.prefecture, s.city))
 }
 fn fixed(reason: &'static str) -> impl Fn(&Source) -> Made {
     move |_| Made::blank(reason)
@@ -185,18 +181,26 @@ fn fields() -> Vec<Field> {
         Field::new(
             "職種・給与・勤務地",
             "職種コード",
-            "職種の番号",
+            "職種（画面の一覧から選ぶ）",
             Choice,
-            "",
-            fixed(CODE),
+            "案件名",
+            |s| {
+                match s.get("案件名") {
+                "" => Made::blank(PICK),
+                title => Made::check(
+                    title,
+                    "元の求人名を入れています。アイデムの画面の一覧から、仕事の中身に近い職種を選んでください。",
+                ),
+            }
+            },
         ),
         Field::new(
             "職種・給与・勤務地",
             "雇用形態コード",
-            "雇用形態の番号",
+            "雇用形態（画面の一覧から選ぶ）",
             Choice,
             "雇用形態",
-            |s| s.employment_made(|_| None, CODE),
+            |s| s.employment_made(|kind| EMPLOYMENT.into_iter().find(|k| *k == kind), PICK),
         ),
         Field::new(
             "職種・給与・勤務地",
@@ -248,16 +252,16 @@ fn fields() -> Vec<Field> {
         Field::new(
             "職種・給与・勤務地",
             "勤務地コード",
-            "勤務地の番号",
+            "勤務地（画面の一覧から選ぶ）",
             Choice,
             "求人票の勤務地",
-            place_code,
+            place_name,
         ),
-        // 必須ではないので、番号が分からなければ空のままにする。駅の名前は「交通アクセス」に入る。
+        // 必須ではないので空のままにする。駅の名前は「交通アクセス」に入る。
         Field::new(
             "職種・給与・勤務地",
             "駅コード",
-            "路線・駅の番号",
+            "路線・駅（画面の一覧から選ぶ）",
             Choice,
             "最寄り駅",
             |_| Made::default(),
@@ -491,10 +495,10 @@ fn fields() -> Vec<Field> {
         Field::new(
             "応募と会社",
             "応募種別",
-            "応募受付方法の種類",
+            "応募の受付方法（画面の一覧から選ぶ）",
             Choice,
             "",
-            fixed("電話・応募フォーム・履歴書の郵送のどれで受けるかを、アイデムの画面で確かめて番号を入れてください。"),
+            fixed("電話・応募フォーム・履歴書の郵送のどれで受けるかを確かめて、名前で入れてください。"),
         ),
         Field::new(
             "応募と会社",
@@ -581,7 +585,7 @@ fn fields() -> Vec<Field> {
             |_| Made::default(),
         )
         .need(Need::No),
-        // 0 は非掲載、1 は掲載。取り込んだだけで公開されないよう、非掲載で出す。
+        // 0 は非掲載、1 は掲載。入れただけで公開されないよう、非掲載にする。
         Field::new(
             "契約と管理",
             "掲載フラグ",
@@ -667,25 +671,12 @@ fn lower_pay(line: &str) -> bool {
     .iter()
     .any(|w| line.contains(w))
 }
-/// 書き出しの文字コード（cp932）に入る字へそろえる。見た目が同じ記号だけを置き換える。
-fn cp932_text(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| match c {
-            '\u{301c}' => '\u{ff5e}',
-            '\u{2014}' => '\u{2015}',
-            '\u{2016}' => '\u{2225}',
-            '\u{a0}' => ' ',
-            // cp932 には半角の円記号が無く、そのままだと「\」になる。
-            '\u{a5}' => '\u{ffe5}',
-            c => c,
-        })
-        .collect()
-}
-/// 書き出しに入らない字。
+/// アイデムの書き出し（cp932）に無い字。画面に入れても、書き出しや表示で化けることがある。
 fn unmappable(value: &str) -> String {
     let mut out = String::new();
-    for c in cp932_text(value).chars() {
+    // 波線・ダッシュ・円記号などは、字の幅の違う同じ記号が cp932 にある。
+    let same = |c: &char| "\u{301c}\u{2014}\u{2016}\u{a0}\u{a5}".contains(*c);
+    for c in value.chars().filter(|c| !same(c)) {
         let mut buf = [0u8; 4];
         if encoding_rs::SHIFT_JIS.encode(c.encode_utf8(&mut buf)).2 && !out.contains(c) {
             out.push(c);
@@ -697,15 +688,23 @@ fn rules(f: &Field, value: &str, _: &Source) -> Vec<String> {
     let mut out = Vec::new();
     let bad = unmappable(value);
     if !bad.is_empty() {
-        out.push(format!("アイデムの CSV に入らない文字：{bad}"));
+        out.push(format!("アイデムで使えないことがある文字：{bad}"));
     }
     if ["給与下限", "給与上限"].contains(&f.key) && !value.bytes().all(|b| b.is_ascii_digit())
     {
         out.push("半角の数字だけで入れてください。".into());
     }
-    if f.key == "勤務地コード" && !(value.len() == 5 && value.bytes().all(|b| b.is_ascii_digit()))
+    // 番号で入れる決まりだったときの案を、そのまま進ませない。
+    if ["勤務地コード", "職種コード", "雇用形態コード", "応募種別"].contains(&f.key)
+        && value.chars().all(|c| c.is_numeric())
     {
-        out.push("勤務地の番号は、半角の数字 5 桁で入れてください（例：01101）。".into());
+        out.push("番号ではなく、アイデムの画面の一覧から選ぶ名前で入れてください。".into());
+    }
+    // 入れただけで公開されないよう、「非掲載」のほかは進ませない。
+    if f.key == "掲載フラグ" && value != "0" {
+        out.push(
+            "「非掲載」にしてください。掲載は、アイデムの画面で中身を見てから人が決めます。".into(),
+        );
     }
     if f.key == "求人タイトル" && !value.starts_with('【') {
         out.push("キャッチコピーの先頭に【職種名】を入れてください。".into());
@@ -735,28 +734,4 @@ fn rules(f: &Field, value: &str, _: &Source) -> Vec<String> {
         out.push("2026/01/15 の形で入れてください。".into());
     }
     out
-}
-pub(super) fn columns() -> Vec<(&'static str, &'static str)> {
-    COLUMNS.lines().filter_map(|l| l.split_once('\t')).collect()
-}
-fn export(_: &str, values: &Row) -> anyhow::Result<File> {
-    let columns = columns();
-    let mut w = csv::WriterBuilder::new()
-        .terminator(csv::Terminator::CRLF)
-        .from_writer(Vec::new());
-    w.write_record(columns.iter().map(|(label, _)| *label))?;
-    w.write_record(columns.iter().map(|(_, key)| *key))?;
-    w.write_record(
-        columns
-            .iter()
-            .map(|(_, key)| cp932_text(values.get(*key).map(String::as_str).unwrap_or(""))),
-    )?;
-    let text = String::from_utf8(w.into_inner()?)?;
-    let (bytes, _, bad) = encoding_rs::SHIFT_JIS.encode(&text);
-    anyhow::ensure!(!bad, "CSV に入らない文字がある");
-    Ok(File {
-        name: "aidem.csv".into(),
-        mime: "text/csv; charset=Shift_JIS",
-        bytes: bytes.into_owned(),
-    })
 }

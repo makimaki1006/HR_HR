@@ -434,7 +434,7 @@ impl Bed {
                 minimax_base_url: self.base.clone(),
             },
             sheet: Sheet::with_api(
-                GoogleSa::for_test(),
+                GoogleSa::for_test(self.base.clone()),
                 "book".into(),
                 &format!("{}/sheets", self.base),
             ),

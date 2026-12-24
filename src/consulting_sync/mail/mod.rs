@@ -98,6 +98,10 @@ const A_REPOINT: &str = "consulting_mtg_mail/repoint_mails.jsonl";
 const A_ZOOM_CACHE: &str = "consulting_mtg_mail/zoom_cache.json";
 const A_ZOOM_CACHE_DATE: &str = "consulting_mtg_mail/zoom_cache_date.json";
 const A_READ_RETRY: &str = "consulting_dashboard/read_retry.json";
+const A_MAIL_HISTORY: &str = "consulting_mtg_mail/mail_history.jsonl";
+const A_ZOOM_HELD: &str = "consulting_mtg_mail/zoom_held_dates.json";
+const A_RECORDING_LINKS: &str = "consulting_mtg_mail/recording_id_links.jsonl";
+const A_TOPIC_CONFLICTS: &str = "consulting_mtg_mail/id_topic_conflicts.jsonl";
 
 /// C3 が止まった理由
 #[derive(Debug)]
@@ -143,56 +147,142 @@ pub struct C3Outcome {
     /// 案内メールの会議番号で取引が分かる録画 (`recording_id_links.jsonl`。台帳を渡したときだけ)
     #[serde(skip)]
     pub recording_links: Vec<Value>,
+    /// 次の夜へ引き継ぐファイル (`CS_日次状態` に入れるパス → 中身)。Python の `nightly_delta.py` と
+    /// `history.py` が書くもの
+    #[serde(skip)]
+    pub artifacts: crate::consulting_sync::state::OutArts,
     pub since: String,
     pub warnings: Vec<String>,
     pub stats: BTreeMap<String, String>,
     pub hubspot_requests: u32,
     pub zoom_requests: u32,
     pub took_secs: u64,
+    /// 書いてよい形か (前回の表との確かめが全部通ったか)
+    pub ready_to_write: bool,
+    /// 書いてはいけない理由 (空なら書いてよい)
+    pub write_blockers: Vec<String>,
 }
 
 /// `CS_日次状態` (gzip の JSON を base64 で分けた行) の中のファイル (パス → 中身の文字)
 pub fn state_artifacts(t: &Table) -> Result<HashMap<String, String>, String> {
-    let col = |n: &str| t.cols.iter().position(|c| c == n);
-    let (Some(pi), Some(di)) = (col("part"), col("data")) else {
-        return Err(format!("{STATE_TABLE}: 列が足りません"));
-    };
-    let mut parts: Vec<(i64, &str)> = Vec::new();
-    for r in &t.rows {
-        let p = r
-            .get(pi)
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .ok_or_else(|| format!("{STATE_TABLE}: 番号が読めません"))?;
-        parts.push((p as i64, r.get(di).map(String::as_str).unwrap_or("")));
-    }
-    parts.sort_by_key(|p| p.0);
-    if parts.is_empty() || parts.iter().enumerate().any(|(i, p)| p.0 != i as i64) {
-        return Err(format!("{STATE_TABLE}: 途中が欠けています"));
-    }
-    let joined: String = parts.iter().map(|p| p.1).collect();
-    use base64::Engine as _;
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(joined.as_bytes())
-        .map_err(|_| format!("{STATE_TABLE}: 読めません"))?;
-    #[derive(serde::Deserialize)]
-    struct State {
-        #[serde(default)]
-        artifacts: HashMap<String, String>,
-    }
-    let st: State = serde_json::from_reader(flate2::read::GzDecoder::new(&raw[..]))
-        .map_err(|_| format!("{STATE_TABLE}: 中身が読めません"))?;
-    Ok(st.artifacts)
+    Ok(super::state::decode(t)?.artifacts)
 }
 
-pub(crate) fn jsonl(s: Option<&String>) -> Result<Vec<Value>, String> {
+/// 前回の `CS_日次状態` の中のファイル。読み解いた中身があればそれを使う (同じ中身を段ごとに複製しない)
+/// 前回の控え。夜の更新が読み解いて渡していればそれを使い、無ければ `CS_日次状態` の表を読み解く
+/// (夜の更新は読み解いた後に表を手放すので、表が無くてもよい)
+pub fn previous_artifacts(
+    previous: &super::Previous,
+) -> Result<std::sync::Arc<super::state::Arts>, String> {
+    match &previous.artifacts {
+        Some(a) => Ok(a.clone()),
+        None => {
+            let t = previous
+                .tables
+                .get(STATE_TABLE)
+                .ok_or_else(|| format!("{STATE_TABLE} を読めていません"))?;
+            Ok(std::sync::Arc::new(super::state::decode_to_files(t)?.arts))
+        }
+    }
+}
+
+pub(crate) fn jsonl(s: Option<String>) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
-    for line in s.map(String::as_str).unwrap_or("").lines() {
+    for line in s.as_deref().unwrap_or("").lines() {
         let line = line.trim();
         if !line.is_empty() {
             out.push(serde_json::from_str(line).map_err(|_| "状態の行が読めません".to_string())?);
         }
     }
     Ok(out)
+}
+
+/// 1 行ずつ読んで渡す (全部の行を JSON の値で同時に持たない)
+pub(crate) fn jsonl_each(s: Option<String>, mut f: impl FnMut(Value)) -> Result<(), String> {
+    for line in s.as_deref().unwrap_or("").lines() {
+        let line = line.trim();
+        if !line.is_empty() {
+            f(serde_json::from_str(line).map_err(|_| "状態の行が読めません".to_string())?);
+        }
+    }
+    Ok(())
+}
+
+/// 一気に増える所の手前で、上限を超えそうなら止める (書かない・前の表のまま)
+fn near_limit_or_stop(jump_mb: u64) -> Result<(), C3Error> {
+    match super::near_limit(jump_mb) {
+        Some((used, limit)) => {
+            tracing::error!(
+                used_mb = used >> 20,
+                limit_mb = limit >> 20,
+                jump_mb,
+                "consulting sync: メモリが上限に近いので夜の更新だけを止めます (前の表のまま)"
+            );
+            Err(C3Error::Stopped(format!(
+                "メモリが上限 {} MB に近いので止めました ({} MB に、この先 {jump_mb} MB 増える見込み)",
+                limit >> 20,
+                used >> 20
+            )))
+        }
+        None => Ok(()),
+    }
+}
+
+/// 1 通の読み (`mail_history_signals.jsonl` の 1 行) のうち、組み立てに使う所。
+/// 次の回へは `line` (JSON の値をそのまま書いた文字) を書く。
+/// JSON の値のまま 10 万通余りを持つと 0.3GB を超えるため、使う所だけを取り出して持つ
+pub(crate) struct Sig {
+    line: Box<str>,
+    id: String,
+    subject: String,
+    direction: String,
+    ts: String,
+    times: Vec<(String, i64)>,
+    zoom_ids: Vec<String>,
+    // 1 割ほどの通にしか無い。JSON の値のまま持つと重いので文字で持ち、使うときに読む
+    base: Option<Box<str>>,
+    reply: Option<Box<str>>,
+    previous: Option<Box<str>>,
+    application: bool,
+    resched: bool,
+    scheduling: bool,
+}
+
+impl Sig {
+    fn new(v: &Value) -> Self {
+        let obj = |k: &str| {
+            v.get(k)
+                .filter(|x| !x.is_null())
+                .map(|x| x.to_string().into_boxed_str())
+        };
+        let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
+        Self {
+            line: v.to_string().into_boxed_str(),
+            id: sv(v, "id"),
+            subject: sv(v, "subject"),
+            direction: sv(v, "direction"),
+            ts: sv(v, "ts"),
+            times: v
+                .get("_times")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|t| {
+                    Some((
+                        t.get(0).and_then(Value::as_str)?.to_string(),
+                        t.get(1).and_then(Value::as_i64)?,
+                    ))
+                })
+                .collect(),
+            zoom_ids: strs(v.get("zoom_ids")),
+            base: obj("_base"),
+            reply: obj("_reply"),
+            previous: obj("_previous"),
+            application: flag("_application"),
+            resched: flag("_resched"),
+            scheduling: flag("_scheduling"),
+        }
+    }
 }
 
 pub(crate) fn sv(v: &Value, k: &str) -> String {
@@ -300,7 +390,8 @@ impl Hs<'_> {
 struct MailObj {
     subject: String,
     text: String,
-    html: String,
+    /// 案内メールの Zoom の証拠 (HTML はここで読み終え、持たない)
+    evidence: Value,
     ts: String,
     direction: String,
     to: String,
@@ -310,10 +401,14 @@ struct MailObj {
 impl MailObj {
     fn from(p: &BTreeMap<String, String>) -> Self {
         let g = |k: &str| p.get(k).cloned().unwrap_or_default();
+        let (subject, text) = (g("hs_email_subject"), g("hs_email_text"));
+        let html = p.get("hs_email_html").map(String::as_str).unwrap_or("");
+        let evidence =
+            ev::extract(&ev::fields("", "", "", Some((&text, html, &subject)))).to_value();
         Self {
-            subject: g("hs_email_subject"),
-            text: g("hs_email_text"),
-            html: g("hs_email_html"),
+            subject,
+            text,
+            evidence,
             ts: g("hs_timestamp"),
             direction: g("hs_email_direction"),
             to: g("hs_email_to_email"),
@@ -458,12 +553,14 @@ async fn search_changed(
     Ok(out)
 }
 
-/// 取引 → メール (取引・その担当者 (コンタクト)・会社に付いたもの。Python の `fetch_assoc`)
+/// 取引 → メール (取引・その担当者 (コンタクト) に付いたもの。Python の `fetch_assoc`)。
+/// `shown` は前の夜のシートに出ている (取引 → メール) の組 (会社にだけ付いたメールは、この組だけ残す)
 async fn fetch_assoc(
     hs: &Hs<'_>,
     deal_ids: &[String],
     starts: &HashMap<String, String>,
     today: &str,
+    shown: &HashMap<String, HashSet<String>>,
 ) -> Result<BTreeMap<String, BTreeSet<String>>, C3Error> {
     let mut graph = hs.assoc("deals", "emails", deal_ids).await?;
     let contacts = hs.assoc("deals", "contacts", deal_ids).await?;
@@ -481,31 +578,39 @@ async fn fetch_assoc(
             e.extend(contact_mail.get(c).into_iter().flatten().cloned());
         }
     }
-    let companies = hs.assoc("deals", "companies", deal_ids).await?;
-    let mut deals_of: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (did, cos) in &companies {
-        for co in cos {
-            deals_of.entry(co.clone()).or_default().insert(did.clone());
-        }
-    }
-    let single: Vec<String> = deals_of
+    // 会社にだけ付いたメール (取引にもコンタクトにも付いていない) は新しく付けない (2026-12-24、Python の夜の
+    // 更新と同じ)。HubSpot はドメインで会社を結ぶので、グループの別会社や別拠点のメールが付く。
+    // 前の夜までに付けてシート (CS_メール履歴) に出ている組だけは、黙って消えないよう残す
+    let with_shown: Vec<String> = deal_ids
         .iter()
-        .filter(|(_, ds)| ds.len() == 1)
-        .map(|(c, _)| c.clone())
+        .filter(|d| shown.contains_key(d.as_str()))
+        .cloned()
         .collect();
-    let company_mail = hs.assoc("companies", "emails", &single).await?;
+    let companies = hs.assoc("deals", "companies", &with_shown).await?;
+    let cos: Vec<String> = companies
+        .values()
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let company_mail = hs.assoc("companies", "emails", &cos).await?;
     let mut extra: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for co in &single {
-        let did = deals_of[co].iter().next().expect("1 件").clone();
-        let have = graph.get(&did).cloned().unwrap_or_default();
-        extra.entry(did).or_default().extend(
-            company_mail
-                .get(co)
-                .into_iter()
-                .flatten()
-                .filter(|m| !have.contains(*m))
-                .cloned(),
-        );
+    for (did, cs) in &companies {
+        let have = graph.get(did).cloned().unwrap_or_default();
+        let Some(seen) = shown.get(did.as_str()) else {
+            continue;
+        };
+        for co in cs {
+            extra.entry(did.clone()).or_default().extend(
+                company_mail
+                    .get(co)
+                    .into_iter()
+                    .flatten()
+                    .filter(|m| seen.contains(m.as_str()) && !have.contains(*m))
+                    .cloned(),
+            );
+        }
     }
     let start_of = |did: &str| starts.get(did).map(String::as_str).unwrap_or("9999");
     let pre: Vec<String> = graph
@@ -581,23 +686,25 @@ fn repoint_row(id: &str, m: &MailObj) -> Value {
 }
 
 /// 取引のメールから読みを選ぶ (Python の `extract_deal`)
-fn extract_deal<'a>(ms: &[&'a Value], reply: bool, previous: bool) -> Vec<(&'a Value, Value)> {
-    let key = if reply { "_reply" } else { "_base" };
-    let rows: Vec<&Value> = ms
+fn extract_deal<'a>(ms: &[&'a Sig], reply: bool, previous: bool) -> Vec<(&'a Sig, Value)> {
+    let parse = |t: &Option<Box<str>>| {
+        t.as_deref()
+            .and_then(|t| serde_json::from_str::<Value>(t).ok())
+    };
+    let keys: Vec<Option<Value>> = ms
         .iter()
-        .filter_map(|m| m.get(key))
-        .filter(|v| !v.is_null())
+        .map(|m| parse(if reply { &m.reply } else { &m.base }))
         .collect();
+    let rows: Vec<&Value> = keys.iter().flatten().collect();
     let plans = strs(resolve_deal(&rows).get("planned_dates"));
     let mut out = Vec::new();
-    for m in ms {
-        let mut r = m.get(key).filter(|v| !v.is_null()).cloned();
-        let prev = m.get("_previous").filter(|v| !v.is_null());
+    for (m, key) in ms.iter().zip(keys.iter()) {
+        let mut r = key.clone();
         if r.is_none() && previous {
-            if let Some(p) = prev {
+            if let Some(p) = parse(&m.previous) {
                 let is_reply = p.get("is_reply").and_then(Value::as_bool).unwrap_or(false);
                 if reply || !is_reply {
-                    if let Some(sent) = parse_ts(&sv(m, "ts")).map(|s| s.date_naive()) {
+                    if let Some(sent) = parse_ts(&m.ts).map(|s| s.date_naive()) {
                         let eligible = plans.iter().filter(|d| {
                             date10(d).is_some_and(|d| {
                                 let n = (sent - d).num_days();
@@ -605,7 +712,7 @@ fn extract_deal<'a>(ms: &[&'a Value], reply: bool, previous: bool) -> Vec<(&'a V
                             })
                         });
                         if let Some(best) = eligible.max() {
-                            let mut v = p.clone();
+                            let mut v = p;
                             v["date"] = json!(best);
                             r = Some(v);
                         }
@@ -619,9 +726,6 @@ fn extract_deal<'a>(ms: &[&'a Value], reply: bool, previous: bool) -> Vec<(&'a V
     }
     out
 }
-
-/// 取引ごとに選んだ (メール, 読み)
-type Chosen<'a> = Vec<(&'a Value, Value)>;
 
 /// 実施日の読みと Zoom の事実の突き合わせ (Python の `agreement`)
 fn agreement(
@@ -687,11 +791,7 @@ pub async fn build_c3(
             "社内のドメイン (CONSULTING_INTERNAL_DOMAINS) がありません".into(),
         ));
     }
-    let state = previous
-        .tables
-        .get(STATE_TABLE)
-        .ok_or_else(|| C3Error::Stopped(format!("{STATE_TABLE} を読めていません")))?;
-    let arts = state_artifacts(state).map_err(C3Error::Stopped)?;
+    let arts = previous_artifacts(previous).map_err(C3Error::Stopped)?;
     let empty = Table::default();
     let prev = |n: &str| previous.tables.get(n).unwrap_or(&empty);
     for n in [TAB_HISTORY, TAB_MAIL_DATES, TAB_ZOOM, "CS_MTG"] {
@@ -706,16 +806,19 @@ pub async fn build_c3(
     let today = now.with_timezone(&jst()).date_naive();
     let today_s = today.to_string();
 
+    super::mark("c3.delta");
     // ---------------------------------------------------------------- nightly_delta
     let old_graph: BTreeMap<String, Vec<String>> = arts
         .get(A_GRAPH)
-        .map(|s| serde_json::from_str(s))
+        .map(|s| serde_json::from_str(&s))
         .transpose()
         .map_err(|_| C3Error::Stopped("deal_email_map.json が読めません".into()))?
         .unwrap_or_default();
     let read_retry: Value = arts
         .get(A_READ_RETRY)
-        .and_then(|s| serde_json::from_str(s).ok())
+        .map(|s| serde_json::from_str(&s))
+        .transpose()
+        .map_err(|_| C3Error::Stopped("read_retry.json が読めません".into()))?
         .unwrap_or(Value::Null);
     let retry_pending: BTreeSet<String> = read_retry
         .get("pending")
@@ -763,7 +866,24 @@ pub async fn build_c3(
         .collect();
     let changed = search_changed(&hs, since, now).await?;
     let valid_v: Vec<String> = valid.iter().cloned().collect();
-    let graph = fetch_assoc(&hs, &valid_v, &starts, &today_s).await?;
+    // 前の夜のシートに出ている (取引 → メール) の組
+    let mut shown: HashMap<String, HashSet<String>> = HashMap::new();
+    {
+        let t = prev(TAB_HISTORY);
+        let (di, mi) = (
+            t.cols.iter().position(|c| c == "deal_id"),
+            t.cols.iter().position(|c| c == "mail_id"),
+        );
+        if let (Some(di), Some(mi)) = (di, mi) {
+            for r in &t.rows {
+                if let (Some(d), Some(m)) = (r.get(di), r.get(mi)) {
+                    shown.entry(d.clone()).or_default().insert(m.clone());
+                }
+            }
+        }
+    }
+    let graph = fetch_assoc(&hs, &valid_v, &starts, &today_s, &shown).await?;
+    drop(shown);
     let mut newly: BTreeSet<String> = BTreeSet::new();
     for (did, mids) in &graph {
         let old: HashSet<&String> = old_graph.get(did).into_iter().flatten().collect();
@@ -771,7 +891,9 @@ pub async fn build_c3(
     }
     let backlog: BTreeSet<String> = arts
         .get(A_BACKLOG)
-        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .map(|s| serde_json::from_str::<Vec<String>>(&s))
+        .transpose()
+        .map_err(|_| C3Error::Stopped("nightly_body_backlog.json が読めません".into()))?
         .unwrap_or_default()
         .into_iter()
         .collect();
@@ -782,7 +904,7 @@ pub async fn build_c3(
         .get(A_EVIDENCE_VERSION)
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0);
-    if !arts.contains_key(A_EVIDENCE) || version != ZOOM_EVIDENCE_VERSION {
+    if !arts.contains(A_EVIDENCE) || version != ZOOM_EVIDENCE_VERSION {
         newly.extend(available.iter().cloned());
     }
     let retry_mails: BTreeSet<String> = retry_pending
@@ -827,35 +949,48 @@ pub async fn build_c3(
     out.stats
         .insert("追っている取引".into(), valid.len().to_string());
 
+    super::mark("c3.signals");
+    // ここから Zoom の段までは待たずに続き、前の控えを読んで 0.3GB 近く増える
+    near_limit_or_stop(300)?;
     // 1 通ごとの読み (前回の並びのまま。読み直したものは置き換え、無かったものは末尾)
     let mut sig_order: Vec<String> = Vec::new();
-    let mut signals: HashMap<String, Value> = HashMap::new();
-    for v in jsonl(arts.get(A_SIGNALS)).map_err(C3Error::Stopped)? {
-        let id = sv(&v, "id");
-        if signals.insert(id.clone(), v).is_none() {
+    let mut signals: HashMap<String, Sig> = HashMap::new();
+    jsonl_each(arts.get(A_SIGNALS), |v| {
+        let s = Sig::new(&v);
+        let id = s.id.clone();
+        if signals.insert(id.clone(), s).is_none() {
             sig_order.push(id);
         }
-    }
+    })
+    .map_err(C3Error::Stopped)?;
+    super::mark("c3.signals.file");
     for (mid, o) in &objects {
         let s = signal(mid, &o.subject, &o.text, &o.ts, &o.direction);
-        out.changed_signals.insert(mid.clone(), s.clone());
-        if signals.insert(mid.clone(), s).is_none() {
+        let sig = Sig::new(&s);
+        out.changed_signals.insert(mid.clone(), s);
+        if signals.insert(mid.clone(), sig).is_none() {
             sig_order.push(mid.clone());
         }
     }
     sig_order.retain(|m| available.contains(m));
+    super::mark("c3.repoint");
     // 番号のメールの件名・本文の頭
-    let mut repoint: BTreeMap<String, Value> = BTreeMap::new();
-    for v in jsonl(arts.get(A_REPOINT)).map_err(C3Error::Stopped)? {
-        repoint.insert(sv(&v, "id"), v);
-    }
+    // 1 行の文字のまま持ち、使うときに読む (JSON の値のまま持つと、控えの文字の倍近くになる)
+    // 行の文字は手元の一時ファイルに置き、位置だけを持つ (控えは 50MB を超える)
+    let mut repoint = super::state::LineStore::new();
+    jsonl_each(arts.get(A_REPOINT), |v| {
+        repoint.insert(sv(&v, "id"), &v.to_string());
+    })
+    .map_err(C3Error::Stopped)?;
+    super::mark("c3.repoint.file");
     for (mid, o) in &objects {
         repoint.remove(mid);
-        if !strs(signals[mid].get("zoom_ids")).is_empty() {
-            repoint.insert(mid.clone(), repoint_row(mid, o));
+        if !signals[mid].zoom_ids.is_empty() {
+            repoint.insert(mid.clone(), &repoint_row(mid, o).to_string());
         }
     }
-    repoint.retain(|m, _| available.contains(m));
+    repoint.retain(|m| available.contains(m));
+    super::mark("c3.hits");
     // メールの実施日・予定日の読み (取引ごと)
     let mut hits: Vec<Value> = jsonl(arts.get(A_HITS))
         .map_err(C3Error::Stopped)?
@@ -875,6 +1010,48 @@ pub async fn build_c3(
             }
         }
     }
+    super::mark("c3.next");
+    // 次の夜へ (件名・向きは残さない。Python と同じ)
+    let backlog_next: BTreeSet<&String> = pending
+        .iter()
+        .filter(|m| !object_set.contains(m.as_str()))
+        .collect();
+    let hits_next: Vec<Value> = hits
+        .iter()
+        .map(|h| {
+            let mut h = h.clone();
+            if let Some(m) = h.as_object_mut() {
+                m.remove("subject");
+                m.remove("direction");
+            }
+            h
+        })
+        .collect();
+    out.artifacts.insert(
+        A_SIGNALS.into(),
+        sig_order
+            .iter()
+            .flat_map(|m| [&*signals[m].line, "\n"])
+            .collect::<String>(),
+    );
+    super::mark("c3.next.signals_out");
+    // 1 通ごとの行の文字は次の夜のファイルに書いたので、もう要らない
+    for sig in signals.values_mut() {
+        sig.line = Box::default();
+    }
+    out.artifacts.insert(
+        A_REPOINT.into(),
+        repoint.joined().ok_or_else(|| {
+            C3Error::Stopped("番号のメールの控えを一時ファイルから読めません".into())
+        })?,
+    );
+    super::mark("c3.next.repoint_out");
+    out.artifacts
+        .insert(A_HITS.into(), super::state::lines(hits_next.iter()));
+    drop(hits_next);
+    out.artifacts
+        .insert(A_BACKLOG.into(), json!(backlog_next).to_string());
+    super::mark("c3.next.hits_out");
     let mut grouped: HashMap<String, Vec<&Value>> = HashMap::new();
     for h in &hits {
         grouped.entry(sv(h, "deal_id")).or_default().push(h);
@@ -891,6 +1068,10 @@ pub async fn build_c3(
             )
         })
         .collect();
+    // 使い終わった読みは手放す (メールの数に比例して大きい)
+    drop(grouped);
+    drop(hits);
+    super::mark("c3.evidence");
     // 案内メールの Zoom の証拠 (Python の `link_zero.update_mail_evidence`)
     {
         let mut order: Vec<String> = Vec::new();
@@ -902,14 +1083,8 @@ pub async fn build_c3(
             }
         }
         for (mid, o) in &objects {
-            let e = ev::extract(&ev::fields(
-                "",
-                "",
-                "",
-                Some((&o.text, &o.html, &o.subject)),
-            ));
             let mut v = json!({"id": mid});
-            if let (Some(m), Value::Object(x)) = (v.as_object_mut(), e.to_value()) {
+            if let (Some(m), Value::Object(x)) = (v.as_object_mut(), o.evidence.clone()) {
                 m.extend(x);
             }
             if rows.insert(mid.clone(), v).is_none() {
@@ -931,7 +1106,10 @@ pub async fn build_c3(
         );
     }
     let hs_after_delta = hs.requests.get();
+    // 本文を読んだメール (本文と HTML) はここまでで使い終わる
+    drop(objects);
 
+    super::mark("c3.shared_room");
     // ---------------------------------------------------------------- shared_room
     let owners = collect_owners(&hs).await?;
     let all_ids: Vec<String> = deals
@@ -943,8 +1121,9 @@ pub async fn build_c3(
     let contacts = collect_contacts(&hs, &all_ids).await?;
     let (pmis, pmi_requests) = collect_pmis(zoom).await.map_err(C3Error::Zoom)?;
 
+    super::mark("c3.history");
     // ---------------------------------------------------------------- history
-    let mails: Vec<&Value> = sig_order.iter().map(|m| &signals[m]).collect();
+    let mails: Vec<&Sig> = sig_order.iter().map(|m| &signals[m]).collect();
     let mut reverse: HashMap<&str, BTreeSet<String>> = HashMap::new();
     for (did, mids) in &graph {
         for m in mids {
@@ -953,9 +1132,9 @@ pub async fn build_c3(
     }
     let mut index: HashMap<String, BTreeSet<String>> = HashMap::new();
     for m in &mails {
-        let id = sv(m, "id");
-        let mut found = ev::extract(&ev::fields("", "", &sv(m, "subject"), None)).zoom_ids;
-        found.extend(strs(m.get("zoom_ids")));
+        let id = m.id.clone();
+        let mut found = ev::extract(&ev::fields("", "", &m.subject, None)).zoom_ids;
+        found.extend(m.zoom_ids.iter().cloned());
         for value in found {
             if let Some(mid) = ev::meeting_id(&value) {
                 index
@@ -966,28 +1145,20 @@ pub async fn build_c3(
         }
     }
     index.retain(|_, v| !v.is_empty());
-    let mut r = Resolver::new(deals.clone(), index.clone());
+    super::mark("c3.history.index");
+    // 会議番号の索引は Resolver に移し、以後は r.mail を読む (写しを持たない)
+    let mut r = Resolver::new(deals.clone(), index);
+    super::mark("c3.history.resolver");
     let dir = Directory::new(&owners, contacts, internal_domains);
     let pmi_set: HashSet<String> = pmis.keys().cloned().collect();
     r.shared = shared_numbers(&r, &pmi_set);
-    let by_id: HashMap<String, &Value> = mails.iter().map(|m| (sv(m, "id"), *m)).collect();
+    let by_id: HashMap<String, &Sig> = mails.iter().map(|m| (m.id.clone(), *m)).collect();
     let mut times: HashMap<String, BTreeSet<(String, i64)>> = HashMap::new();
     for (did, mids) in &graph {
         let mut got = BTreeSet::new();
         for m in mids {
-            for t in by_id
-                .get(m)
-                .and_then(|v| v.get("_times"))
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if let (Some(d), Some(n)) = (
-                    t.get(0).and_then(Value::as_str),
-                    t.get(1).and_then(Value::as_i64),
-                ) {
-                    got.insert((d.to_string(), n));
-                }
+            if let Some(sig) = by_id.get(m) {
+                got.extend(sig.times.iter().cloned());
             }
         }
         if !got.is_empty() {
@@ -997,21 +1168,23 @@ pub async fn build_c3(
     let recent = now - chrono::Duration::days(60);
     let mut hot: HashSet<String> = r.shared.keys().cloned().collect();
     for m in &mails {
-        if parse_ts(&sv(m, "ts")).is_some_and(|t| t > recent) {
-            hot.extend(strs(m.get("zoom_ids")));
+        if parse_ts(&m.ts).is_some_and(|t| t > recent) {
+            hot.extend(m.zoom_ids.iter().cloned());
         }
     }
+    super::mark("c3.history.before_cache");
     let mut cache = ZoomCache::load(
         zoom,
-        arts.get(A_ZOOM_CACHE).map(String::as_str),
-        arts.get(A_ZOOM_CACHE_DATE).map(String::as_str),
+        arts.get(A_ZOOM_CACHE).as_deref(),
+        arts.get(A_ZOOM_CACHE_DATE).as_deref(),
         now,
         today,
     )
     .map_err(C3Error::Stopped)?;
+    super::mark("c3.history.cache_loaded");
     cache.hot = hot;
     let cached_before = cache.data.borrow().len();
-    let mut mids: Vec<String> = index.keys().cloned().collect();
+    let mut mids: Vec<String> = r.mail.keys().cloned().collect();
     mids.sort();
     let r_ref = &r;
     let cache_ref = &cache;
@@ -1061,6 +1234,7 @@ pub async fn build_c3(
         })
         .buffered(6);
     let mut facts: Vec<Fact> = Vec::new();
+    super::mark("c3.recordings");
     // (取引, 開始, uuid, 件名, 会議番号)
     let mut recordings: Vec<(String, String, String, String, String)> = Vec::new();
     let mut decisions = Vec::new();
@@ -1151,30 +1325,35 @@ pub async fn build_c3(
     }
     drop(stream);
 
+    super::mark("c3.topic");
     // 件名の会社名で付ける (番号が届かない会議)
-    let mut number_mails: HashMap<String, Vec<RepointMail>> = HashMap::new();
-    {
-        let mut ids: HashMap<String, BTreeSet<String>> = HashMap::new();
-        for m in &mails {
-            for z in strs(m.get("zoom_ids")) {
-                ids.entry(z).or_default().insert(sv(m, "id"));
-            }
-        }
-        for (z, v) in ids {
-            let rows = v
-                .iter()
-                .filter_map(|i| repoint.get(i))
-                .map(|x| RepointMail {
-                    subject: sv(x, "subject"),
-                    text: sv(x, "text"),
-                    to: sv(x, "to"),
-                    from: sv(x, "from"),
-                })
-                .collect();
-            number_mails.insert(z, rows);
+    // 会議番号 → その番号のメール。件名・本文は写さず、使うときに控えの行から読む
+    let mut number_ids: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for m in &mails {
+        for z in &m.zoom_ids {
+            number_ids
+                .entry(z.clone())
+                .or_default()
+                .insert(m.id.clone());
         }
     }
-    let mails_for_mid = |mid: &str| number_mails.get(mid).cloned().unwrap_or_default();
+    let mails_for_mid = |mid: &str| -> Vec<RepointMail> {
+        number_ids
+            .get(mid)
+            .into_iter()
+            .flatten()
+            .filter_map(|i| repoint.get(i))
+            .map(|line| {
+                let x: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                RepointMail {
+                    subject: sv(&x, "subject"),
+                    text: sv(&x, "text"),
+                    to: sv(&x, "to"),
+                    from: sv(&x, "from"),
+                }
+            })
+            .collect()
+    };
     let topic_out = topic::run(
         cache_ref,
         r_ref,
@@ -1186,7 +1365,29 @@ pub async fn build_c3(
     )
     .await
     .map_err(C3Error::Zoom)?;
+    if repoint.broken() {
+        return Err(C3Error::Stopped(
+            "番号のメールの控えを一時ファイルから読めません".into(),
+        ));
+    }
+    drop(repoint);
+    // Zoom はこのあと呼ばないので、控えはここで次の夜のファイルに書いて手放す
+    out.stats.insert(
+        "Zoom の控え (前→後)".into(),
+        format!("{cached_before}→{}", cache.data.borrow().len()),
+    );
+    out.stats.insert(
+        "Zoom の呼び出し (種類別)".into(),
+        format!("{:?}", cache.calls.borrow()),
+    );
+    let cache_requests = *cache.requests.borrow();
+    out.artifacts
+        .insert(A_ZOOM_CACHE.into(), cache.to_json_string());
+    drop(cache);
 
+    super::mark("c3.choose");
+    // ここから終わりまでは待たずに続き、3 つの表と次の夜のファイルを作って 0.15GB 近く増える
+    near_limit_or_stop(150)?;
     // 実施日の読みの選び方 (Zoom の事実と ±1 日で合う割合が下がらないもの)
     let mut truth: HashMap<String, BTreeSet<String>> = HashMap::new();
     for f in facts
@@ -1216,7 +1417,7 @@ pub async fn build_c3(
     for days in truth.values_mut() {
         days.retain(|d| parse_ts(d).is_some());
     }
-    let groups: Vec<(String, Vec<&Value>)> = graph
+    let groups: Vec<(String, Vec<&Sig>)> = graph
         .iter()
         .map(|(d, ids)| {
             (
@@ -1231,13 +1432,17 @@ pub async fn build_c3(
         ("previous", false, true),
         ("both", true, true),
     ];
-    let mut extracted: HashMap<&str, HashMap<String, Chosen>> = HashMap::new();
-    let mut rates: HashMap<&str, (usize, usize, Option<f64>)> = HashMap::new();
-    for (name, reply, previous) in variants {
-        let hits: HashMap<String, Vec<(&Value, Value)>> = groups
+    // 読み方ごとの読みは合う割合を数えたら手放し、選んだ読み方だけを作り直す
+    // (4 通りを全部持つと、メールの数に比例して 0.1GB を超える)
+    let extract_all = |reply: bool, previous: bool| -> HashMap<String, Vec<(&Sig, Value)>> {
+        groups
             .iter()
             .map(|(d, ms)| (d.clone(), extract_deal(ms, reply, previous)))
-            .collect();
+            .collect()
+    };
+    let mut rates: HashMap<&str, (usize, usize, Option<f64>)> = HashMap::new();
+    for (name, reply, previous) in variants {
+        let hits = extract_all(reply, previous);
         let rows: Vec<(String, String)> = hits
             .iter()
             .flat_map(|(d, rs)| {
@@ -1247,7 +1452,6 @@ pub async fn build_c3(
             })
             .collect();
         rates.insert(name, agreement(&rows, &truth, r_ref));
-        extracted.insert(name, hits);
     }
     let base = rates["before"].2;
     let mut accepted: Vec<&str> = ["reply", "previous", "both"]
@@ -1266,8 +1470,15 @@ pub async fn build_c3(
         }
     }
     out.stats.insert("選んだ読み方".into(), selected.into());
-    let hits = &extracted[selected];
+    let (_, sel_reply, sel_previous) = variants
+        .iter()
+        .copied()
+        .find(|(n, _, _)| *n == selected)
+        .expect("読み方");
+    let hits_selected = extract_all(sel_reply, sel_previous);
+    let hits = &hits_selected;
 
+    super::mark("c3.tables");
     // 3 つの表
     let mut fact_by: HashMap<(String, String), Vec<&Fact>> = HashMap::new();
     for f in &facts {
@@ -1279,12 +1490,12 @@ pub async fn build_c3(
     let mut history: Vec<Vec<(&'static str, String)>> = Vec::new();
     let mut date_rows: Vec<Vec<(&'static str, String)>> = Vec::new();
     for (d, ms) in &groups {
-        let chosen: HashMap<String, &Value> =
-            hits[d].iter().map(|(m, r)| (sv(m, "id"), r)).collect();
+        let chosen: HashMap<&str, &Value> =
+            hits[d].iter().map(|(m, r)| (m.id.as_str(), r)).collect();
         let mut chosen_rows: Vec<&Value> = Vec::new();
         let mut seen_ids = HashSet::new();
         for (m, r) in hits[d].iter().rev() {
-            if seen_ids.insert(sv(m, "id")) {
+            if seen_ids.insert(m.id.as_str()) {
                 chosen_rows.push(r);
             }
         }
@@ -1308,13 +1519,10 @@ pub async fn build_c3(
         }
         let dropped = strs(resolved.get("dropped_planned"));
         for m in ms {
-            let ids = strs(m.get("zoom_ids"));
-            let sent = parse_ts(&sv(m, "ts"));
-            let r = chosen.get(&sv(m, "id")).copied();
-            let application = m
-                .get("_application")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let ids = &m.zoom_ids;
+            let sent = parse_ts(&m.ts);
+            let r = chosen.get(m.id.as_str()).copied();
+            let application = m.application;
             let mut kind = String::new();
             if application {
                 kind = "応募の報告".into();
@@ -1330,13 +1538,9 @@ pub async fn build_c3(
                     kind = "MTG取り下げ".into();
                 }
             }
-            if !application && m.get("_resched").and_then(Value::as_bool).unwrap_or(false) {
+            if !application && m.resched {
                 kind = "MTG取り下げ".into();
-            } else if kind.is_empty()
-                && m.get("_scheduling")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-            {
+            } else if kind.is_empty() && m.scheduling {
                 kind = "MTG候補".into();
             }
             if kind.is_empty() {
@@ -1360,21 +1564,21 @@ pub async fn build_c3(
                 ),
                 (
                     "向き",
-                    if sv(m, "direction") == "EMAIL" {
+                    if m.direction == "EMAIL" {
                         "送った"
                     } else {
                         "受けた"
                     }
                     .to_string(),
                 ),
-                ("件名", sv(m, "subject")),
+                ("件名", m.subject.clone()),
                 ("種類", kind),
                 ("zoom_meeting_id", ids.join(",")),
                 (
                     "zoom_held",
                     starts.into_iter().collect::<Vec<_>>().join(","),
                 ),
-                ("mail_id", sv(m, "id")),
+                ("mail_id", m.id.clone()),
             ]);
         }
     }
@@ -1420,7 +1624,8 @@ pub async fn build_c3(
                 .collect(),
         );
     }
-    out.stats.insert("会議番号".into(), index.len().to_string());
+    out.stats
+        .insert("会議番号".into(), r.mail.len().to_string());
     out.stats
         .insert("共有の部屋の番号".into(), r.shared.len().to_string());
     out.stats
@@ -1436,14 +1641,6 @@ pub async fn build_c3(
     out.stats
         .insert("前回から残した開催".into(), carried.len().to_string());
     out.stats.insert(
-        "Zoom の控え (前→後)".into(),
-        format!("{cached_before}→{}", cache.data.borrow().len()),
-    );
-    out.stats.insert(
-        "Zoom の呼び出し (種類別)".into(),
-        format!("{:?}", cache.calls.borrow()),
-    );
-    out.stats.insert(
         "HubSpot (差分の読み取りまで)".into(),
         hs_after_delta.to_string(),
     );
@@ -1456,6 +1653,13 @@ pub async fn build_c3(
         .insert(TAB_HISTORY.into(), with_cols(history, &HISTORY_COLS));
     out.tables
         .insert(TAB_ZOOM.into(), with_cols(zoom_rows, &ZOOM_COLS));
+    // 1 通ごとの読みは 3 つの表を作り終えたら要らない (10 万通余りで 0.1GB 近い)
+    drop(hits_selected);
+    drop(groups);
+    drop(by_id);
+    drop(mails);
+    drop(signals);
+    super::mark("c3.links");
     // 案内メールの会議番号で取引が分かる録画 (Python の `history.run` の最後。台帳は C4 が渡す)
     {
         let by_decision: HashMap<&str, &resolver::Decision> =
@@ -1469,7 +1673,7 @@ pub async fn build_c3(
         }
         for row in ledger {
             let mid = sv(row, "meeting_id");
-            if !index.contains_key(&mid) {
+            if !r.mail.contains_key(&mid) {
                 continue;
             }
             let uuid = sv(row, "uuid");
@@ -1498,9 +1702,49 @@ pub async fn build_c3(
         .iter()
         .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
         .collect();
+    {
+        let a = &mut out.artifacts;
+        a.insert(
+            A_EVIDENCE.into(),
+            super::state::lines(out.zoom_evidence.iter()),
+        );
+        a.insert(A_EVIDENCE_VERSION.into(), ZOOM_EVIDENCE_VERSION.to_string());
+        a.insert(
+            A_GRAPH.into(),
+            serde_json::to_string(&out.graph).expect("JSON"),
+        );
+        if let Some(d) = arts.get(A_ZOOM_CACHE_DATE) {
+            a.insert(A_ZOOM_CACHE_DATE.into(), d);
+        }
+        a.insert(
+            A_MAIL_HISTORY.into(),
+            super::state::record_lines(&out.tables[TAB_HISTORY]),
+        );
+        a.insert(
+            A_ZOOM_HELD.into(),
+            Value::Array(super::state::records(&out.tables[TAB_ZOOM])).to_string(),
+        );
+        a.insert(
+            A_RECORDING_LINKS.into(),
+            super::state::lines(out.recording_links.iter()),
+        );
+        a.insert(
+            A_TOPIC_CONFLICTS.into(),
+            super::state::lines(r.id_topic_conflicts.borrow().values()),
+        );
+    }
+    for n in [TAB_HISTORY, TAB_MAIL_DATES, TAB_ZOOM] {
+        if let Err(e) =
+            super::write_ready(n, &out.tables[n], previous, super::WriteKind::Rebuilt, true)
+        {
+            out.write_blockers.push(e);
+        }
+    }
+    out.ready_to_write = out.write_blockers.is_empty();
     out.hubspot_requests = hs.requests.get();
-    out.zoom_requests = *cache.requests.borrow() + pmi_requests;
+    out.zoom_requests = cache_requests + pmi_requests;
     out.took_secs = started.elapsed().as_secs();
+    super::mark("c3.end");
     Ok(out)
 }
 
@@ -1652,4 +1896,63 @@ async fn collect_pmis(zoom: &ZoomClient) -> Result<(HashMap<String, String>, u32
         }
     }
     Ok((out, n))
+}
+
+#[cfg(test)]
+mod assoc_tests {
+    use std::collections::{BTreeSet, HashMap, HashSet};
+
+    use serde_json::json;
+
+    use crate::consulting_sync::fake_hubspot::{start, FakeHubSpot};
+
+    #[tokio::test]
+    async fn 会社にだけ付いたメールは前の夜にシートに出ていた組だけ残す() {
+        let mut f = FakeHubSpot::default();
+        // 取引 11: 直接 201、担当者 21 の 202、会社 31 の 203 (前の夜に出ていた) と 204 (出ていない)
+        f.link("deals", "emails", "11", &["201"]);
+        f.link("deals", "contacts", "11", &["21"]);
+        f.link("contacts", "emails", "21", &["202"]);
+        f.link("deals", "companies", "11", &["31"]);
+        f.link("companies", "emails", "31", &["203", "204"]);
+        // 取引 12: 前の夜に何も出ていない。会社のメールは付けない
+        f.link("deals", "companies", "12", &["31"]);
+        for id in ["203", "204"] {
+            f.object(
+                "emails",
+                id,
+                json!({"hs_timestamp": "2026-12-01T00:00:00Z"}),
+            );
+        }
+        let (fake, client) = start(f).await;
+        let hs = super::Hs {
+            client: &client,
+            requests: std::cell::Cell::new(0),
+        };
+        let starts: HashMap<String, String> = [("11", "2026-11-01"), ("12", "2026-11-01")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let shown: HashMap<String, HashSet<String>> =
+            [("11".to_string(), HashSet::from(["203".to_string()]))].into();
+        let got = super::fetch_assoc(
+            &hs,
+            &["11".into(), "12".into()],
+            &starts,
+            "2026-12-24",
+            &shown,
+        )
+        .await
+        .unwrap();
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+        assert_eq!(got.get("11"), Some(&ids(&["201", "202", "203"])));
+        assert!(got.get("12").is_none_or(BTreeSet::is_empty), "{got:?}");
+        // 会社の関連は、前の夜に出ていた取引の分だけ読む
+        let company_reads = fake
+            .paths()
+            .iter()
+            .filter(|p| p.contains("/deals/companies/"))
+            .count();
+        assert_eq!(company_reads, 1);
+    }
 }

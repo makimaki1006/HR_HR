@@ -67,6 +67,8 @@ pub const KNOWN_SCREENS: &[&str] = &[
     // 2026-11-21: 求人チェック (/app/listing-check)。データは /api/listing-check/salary が
     // 案件管理と同じ条件 (会社ドメインの Google ログイン) の人にだけ返す
     "listing-check",
+    // 2026-12-24: 日本語の質問に答える画面 (/app/ask)。データは /api/ask/* がテスターにだけ返す
+    "ask",
 ];
 
 /// 注記ページの見出し。テストと E2E が文言で判定する。

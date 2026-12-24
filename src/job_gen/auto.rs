@@ -59,20 +59,20 @@ const FACT_LABELS: [(&str, &str); 8] = [
 /// 考える量。どの工程も「深く」を明示する (既定のままだと 9 分考えて答えが空になることがあった。
 /// 浅くすると英語や記号が混じり、考えさせないと長い MTG から料金の話などを拾った。12-15 実測)。
 #[derive(Clone, Copy)]
-pub(super) enum Think {
-    #[allow(dead_code)]
+pub(crate) enum Think {
+    /// 短い質問の読み取り（`ask`）だけで使う。
     Off,
     High,
 }
 
-pub(super) struct MiniMax {
+pub(crate) struct MiniMax {
     http: reqwest::Client,
     key: String,
     model: String,
 }
 
 impl MiniMax {
-    pub(super) fn from_env() -> Option<Self> {
+    pub(crate) fn from_env() -> Option<Self> {
         let key = std::env::var("MINIMAX_API_KEY").ok()?.trim().to_string();
         if key.is_empty() {
             return None;
@@ -89,7 +89,7 @@ impl MiniMax {
 
     /// 1 回の呼び出し。MiniMax はときどき 1 回の応答が数分以上止まる (12-15、初稿 1 件で 19.5 分)。
     /// HEDGE_AFTER たっても返らなければ同じ依頼をもう 1 本送り、先に返った答えを使う。
-    pub(super) async fn chat(&self, prompt: &str, think: Think) -> Result<String, String> {
+    pub(crate) async fn chat(&self, prompt: &str, think: Think) -> Result<String, String> {
         let t0 = Instant::now();
         let first = self.chat_once(prompt, think);
         tokio::pin!(first);
@@ -315,7 +315,7 @@ async fn minimax_json(mm: &MiniMax, prompt: &str, schema: &Value) -> Result<Valu
     Err(last)
 }
 
-/// ②-2 市場分析とペルソナ (12-16 藤巻さん: 既存の求人票生成のように、ペルソナに合わせて打ち出しを変えるくらいは変えてよい)。
+/// ②-2 市場分析とペルソナ (12-16 ユーザー決定: 既存の求人票生成のように、ペルソナに合わせて打ち出しを変えるくらいは変えてよい)。
 /// 今の求人票生成の指示 (strategy.rs) と職種ごとの知識をそのまま使い、MiniMax で答えさせる。
 /// 失敗しても作成は止めない (分析なしで書く)。
 pub(super) async fn analysis_and_persona(mm: &MiniMax, source: &str, title: &str) -> Value {
@@ -472,7 +472,7 @@ pub(super) fn appeal_issues(
             more.push(format!("作り方の言葉が混じった: {w}"));
         }
     }
-    // 採用の法令で求人広告に使えない言葉のうち、共通の NG 一覧に無いもの (12-16 藤巻さん指定のページから)。
+    // 採用の法令で求人広告に使えない言葉のうち、共通の NG 一覧に無いもの (12-16 ユーザー指定のページから)。
     for w in [
         "若者",
         "若い方",

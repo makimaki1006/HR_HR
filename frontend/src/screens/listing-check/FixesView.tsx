@@ -37,6 +37,8 @@ interface FixHint {
 interface FixesResponse {
   made: string;
   rows: FixRow[];
+  /** 記録に移せていない・一覧が古いなど、止まっているときに出す文。 */
+  warnings: string[];
 }
 
 const MEDIA = ["HRハッカー", "AirWork", "ブルル", "アイデム"] as const;
@@ -61,6 +63,7 @@ function counts(rows: FixRow[]): { open: number; done: number; fine: number } {
 export function FixesView() {
   const [rows, setRows] = useState<FixRow[] | null>(null);
   const [made, setMade] = useState("");
+  const [warnings, setWarnings] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [owner, setOwner] = useState("");
@@ -77,6 +80,7 @@ export function FixesView() {
       if (result.ok) {
         setRows(result.data.rows);
         setMade(result.data.made);
+        setWarnings(result.data.warnings);
       } else {
         setError(
           result.error instanceof ApiHttpError && result.error.status === 403
@@ -169,6 +173,11 @@ export function FixesView() {
 
   return (
     <div className="fx">
+      {warnings.map((w) => (
+        <p key={w} className="lc-error" role="alert">
+          {w}
+        </p>
+      ))}
       <p className="lc-meta">
         {made}
         <span aria-hidden="true">｜</span>
