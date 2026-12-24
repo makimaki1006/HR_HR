@@ -11,8 +11,10 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::Value;
 
-/// 読み書きしてよい唯一のシート (社内向けテスト用のダミー)。
-pub const ALLOWED_SPREADSHEET_ID: &str = "1m5DRb117MXqCQw4GhJC21spHE6N3lqE0dtqP7zxwLeg";
+/// 読み書きしてよい唯一のシート (社内向けテスト用のダミー) の ID を持つ環境変数。
+/// 公開リポジトリにシートの ID を書かないため、コードには置かない。無ければこの API だけ 503。
+pub const ENV_SPREADSHEET_ID: &str = "PORTAL_TEST_SPREADSHEET_ID";
+/// そのシートの中で読み書きしてよいタブ (gid)。タブの番号だけではシートを開けないのでコードに置く。
 pub const ALLOWED_SHEET_ID: i64 = 510300204;
 
 /// 見出しの行 (1 始まり)。
@@ -31,8 +33,9 @@ pub const WRITABLE_HEADERS: &[&str] = &[
     "入社予定日",
 ];
 
-pub fn is_allowed_sheet(spreadsheet_id: &str, sheet_id: i64) -> bool {
-    spreadsheet_id == ALLOWED_SPREADSHEET_ID && sheet_id == ALLOWED_SHEET_ID
+/// `allowed` は環境変数 [`ENV_SPREADSHEET_ID`] の値。
+pub fn is_allowed_sheet(allowed: &str, spreadsheet_id: &str, sheet_id: i64) -> bool {
+    !allowed.is_empty() && spreadsheet_id == allowed && sheet_id == ALLOWED_SHEET_ID
 }
 
 /// 書けないときの理由 (画面にそのまま出す文)。
@@ -367,9 +370,10 @@ mod tests {
 
     #[test]
     fn 読み書きできるのは決めた1枚だけ() {
-        assert!(is_allowed_sheet(ALLOWED_SPREADSHEET_ID, ALLOWED_SHEET_ID));
-        assert!(!is_allowed_sheet(ALLOWED_SPREADSHEET_ID, 0));
-        assert!(!is_allowed_sheet("other", ALLOWED_SHEET_ID));
+        assert!(is_allowed_sheet("sheet-a", "sheet-a", ALLOWED_SHEET_ID));
+        assert!(!is_allowed_sheet("sheet-a", "sheet-a", 0));
+        assert!(!is_allowed_sheet("sheet-a", "other", ALLOWED_SHEET_ID));
+        assert!(!is_allowed_sheet("", "", ALLOWED_SHEET_ID));
     }
 
     #[test]

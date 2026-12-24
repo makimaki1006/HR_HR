@@ -9,6 +9,8 @@ use tower::ServiceExt;
 use tower_sessions::{MemoryStore, SessionManagerLayer};
 
 const ME: &str = "tester@f-a-c.co.jp";
+/// 試験用のシートの ID (架空)。本番は環境変数 `PORTAL_TEST_SPREADSHEET_ID`
+const SID: &str = "test-sheet-id";
 
 fn test_state() -> Arc<AppState> {
     let mut config = crate::config::AppConfig::from_env();
@@ -49,8 +51,12 @@ async fn inject(session: Session, Json(v): Json<Inject>) -> StatusCode {
 }
 
 fn app() -> Router {
+    app_with(Some(SID.to_string()))
+}
+
+fn app_with(spreadsheet_id: Option<String>) -> Router {
     Router::new()
-        .merge(router_with(CrmAccess::from_list(""), None))
+        .merge(router_with(CrmAccess::from_list(""), None, spreadsheet_id))
         .route("/__test/session", post_route(inject))
         .with_state(test_state())
         .layer(SessionManagerLayer::new(MemoryStore::default()))
@@ -114,7 +120,6 @@ fn cell_req(cookie: &str, body: Value, requested_with: bool) -> Request<Body> {
 
 fn cell_body(header: &str, row: usize) -> Value {
     json!({
-        "sid": sheet::ALLOWED_SPREADSHEET_ID,
         "gid": sheet::ALLOWED_SHEET_ID,
         "rowNumber": row,
         "header": header,
@@ -123,8 +128,7 @@ fn cell_body(header: &str, row: usize) -> Value {
     })
 }
 
-const SHEET_URI: &str =
-    "/api/portal-test/sheet?sid=1m5DRb117MXqCQw4GhJC21spHE6N3lqE0dtqP7zxwLeg&gid=510300204";
+const SHEET_URI: &str = "/api/portal-test/sheet?gid=510300204";
 
 #[tokio::test]
 async fn 未ログインはjsonの401でキャッシュさせない() {
@@ -155,7 +159,8 @@ async fn 決めたシート以外は403() {
     let c = login(&app, ME, crate::auth::LOGIN_METHOD_GOOGLE_OIDC).await;
     for uri in [
         "/api/portal-test/sheet?sid=other&gid=510300204",
-        "/api/portal-test/sheet?sid=1m5DRb117MXqCQw4GhJC21spHE6N3lqE0dtqP7zxwLeg&gid=0",
+        "/api/portal-test/sheet?sid=test-sheet-id&gid=0",
+        "/api/portal-test/sheet?gid=0",
         "/api/portal-test/version?sid=other",
     ] {
         let (s, cache, body) = call(&app, get_req(uri, Some(&c))).await;
@@ -163,12 +168,38 @@ async fn 決めたシート以外は403() {
         assert_eq!(cache.as_deref(), Some("no-store"));
         assert_eq!(body["error"], "このシートは読み書きできません");
     }
-    // 決めたシートなら鍵の確認まで進む (鍵を渡していないので 503)
-    let (s, _, body) = call(&app, get_req(SHEET_URI, Some(&c))).await;
+    // 決めたシートなら鍵の確認まで進む (鍵を渡していないので 503)。古い画面が送る sid も一致すれば通す
+    for uri in [
+        SHEET_URI,
+        "/api/portal-test/sheet?sid=test-sheet-id&gid=510300204",
+    ] {
+        let (s, _, body) = call(&app, get_req(uri, Some(&c))).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        assert_eq!(
+            body["error"],
+            "サービスアカウントの鍵（GOOGLE_SA_KEY_B64）が設定されていません"
+        );
+    }
+}
+
+#[tokio::test]
+async fn シートの設定が無ければ503で止まる() {
+    let app = app_with(None);
+    let c = login(&app, ME, crate::auth::LOGIN_METHOD_GOOGLE_OIDC).await;
+    for uri in [SHEET_URI, "/api/portal-test/version"] {
+        let (s, cache, body) = call(&app, get_req(uri, Some(&c))).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        assert_eq!(cache.as_deref(), Some("no-store"));
+        assert_eq!(
+            body["error"],
+            "試し用のシートの設定がありません（PORTAL_TEST_SPREADSHEET_ID）"
+        );
+    }
+    let (s, _, body) = call(&app, cell_req(&c, cell_body("状況", 3), true)).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         body["error"],
-        "サービスアカウントの鍵（GOOGLE_SA_KEY_B64）が設定されていません"
+        "試し用のシートの設定がありません（PORTAL_TEST_SPREADSHEET_ID）"
     );
 }
 

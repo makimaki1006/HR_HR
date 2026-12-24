@@ -211,6 +211,8 @@ mod tests {
         // 転載案 (案件管理の求人のページ)
         crate::handlers::job_copy_live::transfer::TransferList::export_all(&cfg)
             .expect("TransferList の TS 型を書き出せない");
+        crate::job_gen::transfer::TransferEntry::export_all(&cfg)
+            .expect("TransferEntry の TS 型を書き出せない");
         crate::job_gen::transfer::SourceChange::export_all(&cfg)
             .expect("TransferSourceChange の TS 型を書き出せない");
         // 競合調査 (/app/competitor): レポート本体 (CompetitorReport と依存型)・選択肢・エラー

@@ -3,10 +3,14 @@ import { ApiHttpError, ApiTimeoutError, AuthRequiredError, apiGet, apiPost, apiP
 import type { ApiError } from '../../api/client';
 import type { TransferAccount } from '../../generated/TransferAccount';
 import type { TransferDraft } from '../../generated/TransferDraft';
+import type { TransferEntry } from '../../generated/TransferEntry';
 import type { TransferField } from '../../generated/TransferField';
+import type { TransferPost } from '../../generated/TransferPost';
 import type { TransferSourceChange } from '../../generated/TransferSourceChange';
 import type { TransferList } from '../../generated/TransferList';
 import { HUBSPOT_BUSY_MESSAGE, isHubSpotBusy } from './SnapshotErrorNotice';
+import { PostedWarning, TransferPosts, isConcern, postsOf } from './TransferPosts';
+import { TransferEntries } from './TransferEntries';
 import './transfer-draft.css';
 
 const MESSAGES: Record<string, string> = {
@@ -26,6 +30,9 @@ const MESSAGES: Record<string, string> = {
   transfer_unseen: 'まだ見ていない要確認があります。まとめて確かめる候補と、1件ずつの「見ました」に印を付けてから、もう一度押してください。',
   transfer_source_changed: '案を作ったあとに、元の求人が変わっています。下の違いを見て、「元の求人から作り直す」を押してください。',
   transfer_not_confirmed: 'いまの内容はまだ確認されていません。確認してから、もう一度押してください。',
+  transfer_already_posted: 'この求人は、もう入れた（または、ほかの人が入れ始めた）記録があります。上の記録を見て確かめ、印を付けてから、もう一度押してください。',
+  transfer_post_invalid: '記録できませんでした。番号は半角の英数字（数字を含む）か、https:// で始まるURLで入れてください。電話番号やメールアドレスに見えるものは記録できません。',
+  transfer_post_missing: '取り消す記録が見つかりません。画面を開き直して、いまの記録を確かめてください。',
   transfer_file_unavailable: 'ファイルに入れられない文字があります。要確認の項目を直してから、もう一度押してください。',
 };
 function messageOf(error: ApiError): string {
@@ -80,7 +87,7 @@ function OptionInput({ field, value, onChange }: { field: TransferField; value: 
   </>;
 }
 
-function FieldRow({ field, value, path, copyable, copyReady, seen, onSeen, onChange }: { field: TransferField; value: string; path: string; copyable: boolean; copyReady: boolean; seen: boolean; onSeen: ((seen: boolean) => void) | null; onChange: (value: string) => void }) {
+function FieldRow({ field, value, path, copyable, copyReady, seenPosts, seen, onSeen, onChange, onRefused }: { field: TransferField; value: string; path: string; copyable: boolean; copyReady: boolean; seenPosts: string; seen: boolean; onSeen: ((seen: boolean) => void) | null; onChange: (value: string) => void; onRefused: (error: ApiError) => void }) {
   const [target, setTarget] = useState(String(field.max_chars ?? ''));
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
@@ -100,9 +107,9 @@ function FieldRow({ field, value, path, copyable, copyReady, seen, onSeen, onCha
   async function copy() {
     // ファイルと同じく、確認済みで元の求人も変わっていないときだけ、サーバの文を写す。
     setBusy(true); setMessage('');
-    const result = await apiGet<{ values: Record<string, string> }>(`${path}/files/copy`, { timeoutMs: 60_000 });
+    const result = await apiGet<{ values: Record<string, string> }>(`${path}/files/copy${seenPosts}`, { timeoutMs: 60_000 });
     setBusy(false);
-    if (!result.ok) { setMessage(messageOf(result.error)); return; }
+    if (!result.ok) { setMessage(messageOf(result.error)); onRefused(result.error); return; }
     try { await navigator.clipboard.writeText(result.data.values[field.key] ?? ''); setMessage('コピーしました。'); } catch { setMessage('コピーできませんでした。欄の文字を選んでコピーしてください。'); }
   }
   const bulk = isBulk(field);
@@ -155,6 +162,9 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
   const [seenMarks, setSeenMarks] = useState<ReadonlySet<string>>(new Set());
   const [notice, setNotice] = useState('');
   const [remaking, setRemaking] = useState(false);
+  // 入れた記録を見た印。記録が増えると外れる。
+  const [ackedPosts, setAckedPosts] = useState('');
+  const [entries, setEntries] = useState<TransferEntry[] | null>(null);
   // 入力欄の中の状態（探している文字など）を、保存・作り直しのあとに作り直すための番号。
   const [version, setVersion] = useState(0);
   const alive = useRef(true);
@@ -179,6 +189,13 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
   const accountChanged = draft?.account != null && account !== null && (account.client_code !== draft.account.client_code || account.login_id !== draft.account.login_id);
   const unsaved = changed.length + (accountChanged ? 1 : 0);
   const confirmed = draft?.confirmation != null && !draft.confirmation_expired;
+  const posts = list.posts.filter(post => post.medium === selected);
+  const concerns = posts.filter(post => isConcern(post, list.me));
+  const concernIds = concerns.map(post => post.id).join(',');
+  const blocked = concernIds !== '' && ackedPosts !== concernIds;
+  const seenPosts = concernIds !== '' && !blocked ? `?seen=${encodeURIComponent(concernIds)}` : '';
+  const setPosts = (next: TransferPost[]) => { if (alive.current) setList(current => current && { ...current, posts: next }); };
+  const refused = (error: unknown) => { const next = postsOf(error); if (next) setPosts(next); };
   const markOf = (key: string, value: string, checks: string[]) => JSON.stringify([listingId, selected, key, value, checks]);
   const isSeen = (field: TransferField) => seenMarks.has(markOf(field.key, field.value, field.checks));
   const findings = draft?.source_findings ?? [];
@@ -201,7 +218,7 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
   function store(next: TransferDraft) {
     setList(current => current && { ...current, drafts: [...current.drafts.filter(item => item.medium !== next.medium), next] });
     setEdits(current => ({ ...current, [next.medium]: {} }));
-    setAccountEdit(null);
+    setAccountEdit(null); setEntries(null);
     setVersion(current => current + 1);
   }
   async function act(name: string, work: () => Promise<{ ok: true; data: TransferDraft } | { ok: false; error: ApiError }>, done: string) {
@@ -219,14 +236,25 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
     base: draft.updated_at,
     seen: Object.fromEntries([...(findings.length > 0 && unseenFindings === 0 ? [[SOURCE, findings] as const] : []), ...review.filter(isSeen).map(field => [field.key, field.checks] as const)]),
   }, { timeoutMs: 60_000 }), '確認を記録しました。'); };
+  /** 媒体の画面に 1 件ずつ入れるときの一覧。ファイルと同じく、確認済みで元の求人も変わっていないときだけサーバが返す。 */
+  async function openEntries() {
+    setBusy('copy'); setError(''); setNotice(''); setChanges([]);
+    const result = await apiGet<{ entries: TransferEntry[] }>(`${path}/files/copy${seenPosts}`, { timeoutMs: 60_000 });
+    if (!alive.current) return;
+    setBusy('');
+    if (result.ok) { setEntries(result.data.entries); return; }
+    setError(messageOf(result.error)); refused(result.error);
+    if (result.error instanceof ApiHttpError) setChanges(changesOf(result.error.body));
+  }
   async function download(format: string) {
     setBusy(format); setError(''); setNotice(''); setChanges([]);
     try {
-      const response = await fetch(`${path}/files/${encodeURIComponent(format)}`, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+      const response = await fetch(`${path}/files/${encodeURIComponent(format)}${seenPosts}`, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
       if (!response.ok) {
         const body: unknown = await response.json().catch(() => null);
         setError(response.status === 401 ? messageOf(new AuthRequiredError()) : messageOf(new ApiHttpError(response.status, body)));
         setChanges(changesOf(body));
+        refused(body);
       } else {
         const url = URL.createObjectURL(await response.blob());
         const link = document.createElement('a');
@@ -238,11 +266,12 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
   }
   return <div className="td-panel">
     <div className="td-media" role="group" aria-label="媒体">
-      {list.media.map(([id, name]) => <button key={id} type="button" className="jc-button" aria-pressed={selected === id} disabled={busy !== ''} onClick={() => { setSelected(id); setAccountEdit(null); setError(''); setNotice(''); setChanges([]); setRemaking(false); setOnlyReview(false); }}>
-        {name}<small>{list.drafts.some(item => item.medium === id) ? '案あり' : '案なし'}</small>
+      {list.media.map(([id, name]) => <button key={id} type="button" className="jc-button" aria-pressed={selected === id} disabled={busy !== ''} onClick={() => { setSelected(id); setAccountEdit(null); setError(''); setNotice(''); setChanges([]); setRemaking(false); setOnlyReview(false); setEntries(null); }}>
+        {name}<small>{list.drafts.some(item => item.medium === id) ? '案あり' : '案なし'}{list.posts.some(post => post.medium === id && post.posted && post.voided === null) && '・入れた記録あり'}</small>
       </button>)}
     </div>
     {selected === 'airwork' && <p className="td-posting"><strong>お客様の直接の募集として載せます。</strong>元の求人が職業紹介でも、職業紹介の印・紹介会社の名前・許可番号は入れません。</p>}
+    <PostedWarning posts={concerns} mediumName={mediumName} acked={!blocked} onAck={on => { setAckedPosts(on ? concernIds : ''); }} />
     {!draft && <div>
       <p>この求人の内容を、{mediumName}の入力項目に写した案を作ります。媒体への登録と公開は行いません。</p>
       <button type="button" className="jc-button jc-primary" disabled={busy !== ''} onClick={() => { void create(); }}>{busy === 'create' ? '作っています' : `${mediumName}向けの案を作る`}</button>
@@ -256,6 +285,7 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
     {draft && <>
       <p>元の求人：{draft.source_name || '求人名なし'}（HRハッカーの求人番号 {draft.source_hrh_id}）<br />
         <small>作った日時：{time(draft.created_at)}／最後に保存：{draft.updated_by}、{time(draft.updated_at)}</small></p>
+      <TransferPosts key={`posts-${selected}`} posts={posts} me={list.me} mediumName={mediumName} path={path} confirmed={confirmed && unsaved === 0} blocked={blocked} messageOf={messageOf} onPosts={setPosts} />
       <ul className="td-notes">{draft.notes.map(note => <li key={note}>{note}</li>)}</ul>
       {findings.length > 0 && <div className="td-findings"><strong>元の求人で確かめること</strong>
         <ul>{findings.map(finding => <li key={finding}><p>{finding}</p>
@@ -266,6 +296,7 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
         {account.login_note && account.login_id && <p className="td-hint">{account.login_note}</p>}
         {draft.account_checks.length > 0 && <ul className="td-checks">{draft.account_checks.map(check => <li key={check}>要確認：{check}</li>)}</ul>}
       </section>}
+      {entries && confirmed && unsaved === 0 && !blocked && <TransferEntries key={draft.updated_at} medium={mediumName} entries={entries} onClose={() => { setEntries(null); }} />}
       {bulk.length > 0 && <section className="td-bulk" aria-label="まとめて確かめる候補"><h4>まとめて確かめる候補 {String(bulk.length)}件</h4>
         <table><thead><tr><th scope="col">項目</th><th scope="col">入れた値</th><th scope="col">どこから</th><th scope="col">根拠の文</th><th scope="col"><span className="td-hidden">操作</span></th></tr></thead>
           <tbody>{bulk.map(field => { const now = edited[field.key] ?? field.value; return <tr key={field.key}>
@@ -283,19 +314,19 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
         <label><input type="checkbox" checked={onlyReview} onChange={event => { setOnlyReview(event.target.checked); }} />要確認だけを見る</label>
       </div>
       {groups.map(group => <section key={group} aria-label={group}><h4>{group}</h4>
-        {shown.filter(field => field.group === group).map(field => <FieldRow key={`${selected}-${field.key}-${String(version)}`} field={field} path={path} copyable={selected === 'jmty'} copyReady={confirmed && unsaved === 0}
+        {shown.filter(field => field.group === group).map(field => <FieldRow key={`${selected}-${field.key}-${String(version)}`} field={field} path={path} copyable={selected === 'jmty'} copyReady={confirmed && unsaved === 0 && !blocked} seenPosts={seenPosts} onRefused={refused}
           seen={isSeen(field)} onSeen={edited[field.key] === undefined ? on => { mark(markOf(field.key, field.value, field.checks), on); } : null}
           value={edited[field.key] ?? field.value} onChange={value => { setNotice(''); setEdits(current => ({ ...current, [selected]: { ...current[selected], [field.key]: value } })); }} />)}
       </section>)}
       <div className="td-actions">
         <button type="button" className="jc-button jc-primary" disabled={busy !== '' || unsaved === 0} onClick={save}>{busy === 'save' ? '保存しています' : '保存して確かめ直す'}</button>
-        {draft.files.map(([format, label]) => <button key={format} type="button" className="jc-button" disabled={busy !== '' || unsaved > 0 || !confirmed} onClick={() => { void download(format); }}>{label}</button>)}
+        {draft.files.map(([format, label]) => <button key={format} type="button" className="jc-button" disabled={busy !== '' || unsaved > 0 || !confirmed || blocked} onClick={() => { void (format === 'copy' ? openEntries() : download(format)); }}>{label}</button>)}
         <button type="button" className="jc-button" disabled={busy !== '' || unsaved > 0 || confirmed || draft.account_checks.length > 0 || mustFix.length > 0 || unseen > 0} onClick={confirm}>{busy === 'confirm' ? '記録しています' : 'この内容で確認した'}</button>
-        {account && <button type="button" className="jc-button" disabled={busy !== '' || unsaved > 0 || !confirmed} onClick={() => { void download('handoff'); }}>転載作業へ渡すファイルを出す</button>}
+        {account && <button type="button" className="jc-button" disabled={busy !== '' || unsaved > 0 || !confirmed || blocked} onClick={() => { void download('handoff'); }}>転載作業へ渡すファイルを出す</button>}
         {!confirmed && <button type="button" className="jc-button" disabled={busy !== '' || unsaved > 0} onClick={() => { void download('preview'); }}>途中の案を見る表を出す（未確認）</button>}
         <button type="button" className="jc-button" disabled={busy !== ''} onClick={() => { setRemaking(true); }}>元の求人から作り直す</button>
         <span>{unsaved > 0 ? `保存していない変更が${String(unsaved)}件あります。ファイルは保存してから出せます。` : ''}
-          {draft.confirmation && draft.confirmation_expired ? ` ${time(draft.confirmation.at)}の確認から7日を過ぎました。元の求人を見て、もう一度確認してください。` : draft.confirmation ? ` 確認済み：${draft.confirmation.by}、${time(draft.confirmation.at)}（7日間有効。直して保存すると、確認は取り消されます）` : ' まだ確認されていません。項目を直し、候補をまとめて確かめ、残りの要確認を1件ずつ見てから確認してください。媒体に入れるファイルとコピーは、確認のあとに使えます。'}</span>
+          {draft.confirmation && draft.confirmation_expired ? ` ${time(draft.confirmation.at)}の確認から7日を過ぎました。元の求人を見て、もう一度確認してください。` : draft.confirmation ? ` 確認済み：${draft.confirmation.by}、${time(draft.confirmation.at)}（7日間有効。直して保存すると、確認は取り消されます）` : ' まだ確認されていません。項目を直し、候補をまとめて確かめ、残りの要確認を1件ずつ見てから確認してください。媒体に入れるファイルとコピーは、確認のあとに使えます。'}{confirmed && blocked ? ' 入れた記録があります。上の記録を確かめて印を付けると、ファイルとコピーを使えます。' : ''}</span>
         {remaking && <div role="alertdialog" aria-label="作り直す前の確認">
           <p>いまの元の求人の内容から作り直します。手で直した文章は消えます。選んだ値は、元の求人の書き方が前と同じ項目だけ、候補として残ります。作り直しますか。</p>
           <button type="button" className="jc-button" onClick={() => { setRemaking(false); void create(); }}>作り直す</button>

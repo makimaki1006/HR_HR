@@ -2642,3 +2642,56 @@ fn 見出しの月は固定文字でなく取得日から作る() {
         "見出しの月を TODAY から作っていない: {line}"
     );
 }
+
+/// 「直す場所」のリンクは環境変数から作る。無い・形が違うときは null で、シートの ID はコードに無い。
+#[test]
+fn 直す場所のリンクは環境変数から作る() {
+    let env = |pairs: &'static [(&'static str, &'static str)]| {
+        move |k: &str| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        }
+    };
+    let l = super::SheetLinks::from_lookup(env(&[]));
+    assert_eq!((l.roster, l.exclude, l.list_groups), (None, None, None));
+
+    let l = super::SheetLinks::from_lookup(env(&[
+        ("SALES_KPI_ROSTER_SPREADSHEET_ID", " roster-id "),
+        ("SPREADSHEET_ID", "ops_id"),
+    ]));
+    assert_eq!(
+        l.roster.as_deref(),
+        Some("https://docs.google.com/spreadsheets/d/roster-id/edit")
+    );
+    assert_eq!(
+        l.exclude.as_deref(),
+        Some("https://docs.google.com/spreadsheets/d/ops_id/edit")
+    );
+    assert_eq!(l.list_groups, l.exclude);
+
+    // 日次同期の書き先があればそちら (集計除外・リスト区分は日次同期が読むシートにある)
+    let l = super::SheetLinks::from_lookup(env(&[
+        ("SALES_KPI_SYNC_SPREADSHEET_ID", "sync-id"),
+        ("SPREADSHEET_ID", "ops-id"),
+    ]));
+    assert_eq!(
+        l.exclude.as_deref(),
+        Some("https://docs.google.com/spreadsheets/d/sync-id/edit")
+    );
+
+    // href にそのまま入るので、ID に使わない文字があれば出さない
+    let l = super::SheetLinks::from_lookup(env(&[
+        ("SALES_KPI_ROSTER_SPREADSHEET_ID", "x\"><script>"),
+        ("SPREADSHEET_ID", "a/b"),
+    ]));
+    assert_eq!((l.roster, l.exclude), (None, None));
+}
+
+/// `build_payload` は環境変数を読まず、`sheet_links` のキーを出さない (旧 JSON と同じ形)。
+#[test]
+fn build_payloadは直す場所のキーを出さない() {
+    let body = payload();
+    assert!(body.get("sheet_links").is_none());
+}
