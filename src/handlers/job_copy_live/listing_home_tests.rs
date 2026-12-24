@@ -66,6 +66,7 @@ pub(super) fn listing(
         summary: Summary::default(),
         body_summary: None,
         indexed_application_count: None,
+        current_deal: None,
         perf: perf.and_then(PerfDigest::from_json),
     }
 }
@@ -445,6 +446,7 @@ fn zero_stay_is_first_and_sorted_by_recent_cost_before_capping() {
 #[test]
 fn trend_percentage_multiplication_handles_large_integer_counts() {
     let perf = PerfDigest {
+        year: None,
         comparison_recent: None,
         latest_end: date("2026-10-04"),
         recent_apps: i64::MAX - 1,
@@ -454,6 +456,7 @@ fn trend_percentage_multiplication_handles_large_integer_counts() {
     assert_eq!(trend_key(&perf), "flat");
     assert_eq!(
         trend_key(&PerfDigest {
+            year: None,
             comparison_recent: None,
             recent_apps: 1,
             ..perf
@@ -598,6 +601,7 @@ fn recent_breakdown_counts_jobs_and_matches_home_rules_and_membership() {
     ] {
         let mut row = listing(id, &["d1", "d2"], "掲載中", "unset", None);
         row.perf = Some(PerfDigest {
+            year: None,
             latest_end: date(end),
             recent_apps: recent,
             prev_apps: prev,
@@ -696,6 +700,7 @@ fn recent_breakdown_is_not_limited_by_home_card_list_cap() {
         .map(|i| {
             let mut row = listing(&i.to_string(), &["d1"], "掲載中", "unset", None);
             row.perf = Some(PerfDigest {
+                year: None,
                 latest_end: date("2026-10-15"),
                 recent_apps: 0,
                 prev_apps: 0,
@@ -790,6 +795,7 @@ async fn customer_listing_flags_match_home_cards_with_and_without_owner_scope() 
     ] {
         let mut row = listing(id, &[deal], "掲載中", "unset", None);
         row.perf = Some(PerfDigest {
+            year: None,
             latest_end: date("2026-10-15"),
             recent_apps: recent,
             prev_apps: prev,
