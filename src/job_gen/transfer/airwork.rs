@@ -627,7 +627,27 @@ fn insurance(name: &'static str) -> impl Fn(&Source) -> Made {
             }
         }
         let own = if !unclear.is_empty() {
-            format!("「{}」とあるため決めていません。", unclear.join("／"))
+            // 保険に触れていない行は、理由として挙げない。保険にも掛かる注記かは、説明の全体を見せて決めてもらう。
+            const ABOUT: &[&str] = &["加入", "適用", "国保", "国民"];
+            let about = unclear
+                .iter()
+                .all(|l| WORDS.iter().chain(ABOUT).any(|w| l.contains(w)));
+            if !about {
+                let whole: Vec<&str> = units
+                    .iter()
+                    .filter(|(c, text)| {
+                        *c != "メリット"
+                            && text.lines().any(|l| unclear.iter().any(|u| u == l.trim()))
+                    })
+                    .flat_map(|(_, text)| text.lines().map(str::trim).filter(|l| !l.is_empty()))
+                    .collect();
+                format!(
+                    "同じ項目に、保険にも掛かるか分からない注記があります。説明の全体を読んで決めてください：「{}」。",
+                    whole.join("／")
+                )
+            } else {
+                format!("「{}」とあるため決めていません。", unclear.join("／"))
+            }
         } else if stated != 0 && tagged & !stated != 0 {
             "メリットの印と、保険の説明で、書いてある保険が違います。".into()
         } else if stated == 0 && tagged != 0 && s.employment() != "正社員" {
@@ -1134,6 +1154,13 @@ fn trial_exception(note: &str) -> bool {
     let rest = same_terms().replace_all(&text, "").replace("変更なし", "");
     LIMITS.iter().any(|w| text.contains(w)) || DIFFERENT.iter().any(|w| rest.contains(w))
 }
+/// 「はじめの1か月間は日勤で研修」のように、研修の間だけ勤務の時間帯が違う行か。
+fn training_shift(line: &str) -> bool {
+    let has = |words: &[&str]| words.iter().any(|w| line.contains(w));
+    line.contains("研修")
+        && has(&["日勤", "夜勤"])
+        && has(&["期間", "まで", "入社後", "最初", "はじめ", "初め", "間は"])
+}
 /// 試用の列のほかの項目（給与補足・福利厚生など）で、試用・研修中の条件に触れている行。
 /// 「試用期間終了後に支給」も、試用中は付かないということなので含める。
 fn trial_elsewhere_terms(s: &Source) -> Vec<String> {
@@ -1172,7 +1199,7 @@ fn trial_elsewhere_terms(s: &Source) -> Vec<String> {
                 .collect::<Vec<_>>()
         })
         .filter(|l| {
-            TRIAL.iter().any(|w| l.contains(w))
+            (TRIAL.iter().any(|w| l.contains(w)) || training_shift(l))
                 && TERMS.iter().any(|w| l.contains(w))
                 && !l.contains("有給休暇")
                 && (!same_terms().is_match(&l.nfkc().collect::<String>()) || trial_exception(l))

@@ -691,7 +691,8 @@ async fn every_medium_needs_a_confirmation_and_an_unchanged_source() {
                     let value = f["value"].as_str().unwrap();
                     let value = match key {
                         "VAL02" | "title" | "求人情報タイトル" => title,
-                        "雇用形態コード" | "職種コード" | "勤務地コード" | "応募種別" => "1",
+                        "雇用形態コード" | "職種コード" | "応募種別" => "1",
+                        "勤務地コード" => "12345",
                         "求人タイトル" => "【倉庫の仕分け】見本の見出し",
                         "IMG01_HTTPS_URL" => "https://example.com/sample.jpg",
                         "IMG01_COMMENT" => "倉庫の様子",
