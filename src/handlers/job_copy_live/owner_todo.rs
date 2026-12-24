@@ -98,6 +98,11 @@ pub(super) struct Assignment {
     pub(super) actionnaiyou: Option<String>,
     pub(super) contract_expiration_date: Option<String>,
 }
+impl Owner {
+    pub(super) fn is_email(&self, email: &str) -> bool {
+        !self.email.is_empty() && self.email.eq_ignore_ascii_case(email.trim())
+    }
+}
 impl Assignment {
     pub(super) fn from_record(record: &Record) -> Self {
         let get = |key| {
@@ -519,7 +524,7 @@ impl Snapshot {
                 let ids: BTreeSet<_> = self
                     .owners
                     .iter()
-                    .filter(|o| !o.email.is_empty() && o.email.eq_ignore_ascii_case(email.trim()))
+                    .filter(|o| o.is_email(email))
                     .map(|o| o.id.clone())
                     .collect();
                 if ids.len() == 1 {

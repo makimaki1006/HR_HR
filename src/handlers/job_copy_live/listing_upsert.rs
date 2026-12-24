@@ -139,6 +139,7 @@ pub(in crate::handlers::job_copy_live) async fn refresh_listing(
                             .value("createdate")
                             .map(|v| v.chars().take(10).collect()),
                         assignment: owner_todo::Assignment::from_record(&record),
+                        profile: deals::DealProfile::from_record(&record),
                         count: 0,
                     });
                 }
@@ -231,6 +232,7 @@ mod tests {
             stage: None,
             created_at: None,
             assignment: Default::default(),
+            profile: Default::default(),
             count,
         }
     }

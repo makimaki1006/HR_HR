@@ -2,6 +2,7 @@
 #![recursion_limit = "256"]
 pub mod audit;
 pub mod auth;
+pub mod bg_retry;
 pub mod call_practice;
 pub mod config;
 pub mod consulting_snapshot;
@@ -2049,6 +2050,8 @@ async fn health_check(
         "turso_external": turso_external_status,
         "salesnow": salesnow_status,
         "audit": audit_status,
+        // 夜だけ別の機械で動かすコンサルKPI の夜の更新が、アプリと版・書き先が合っているかを見る値
+        "consulting_sync": crate::consulting_sync::nightly::health_fields(),
     }))
 }
 

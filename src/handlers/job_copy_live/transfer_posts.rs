@@ -131,24 +131,46 @@ pub(super) async fn notice(
     Ok(unseen.then(|| already(posts)))
 }
 
-/// 媒体の側の番号か、https の URL。電話番号・メールアドレス・人の名前は受け取らない。
+/// 電話番号のよくある形が入っているか。媒体の番号と見分けられない形（区切りも頭の 0 も無い固定電話など）は通る。
+fn looks_like_phone(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    // `tel` のすぐ後に数字が続く形。`hotel12` のような言葉の終わりは除く。
+    let tel = lower.match_indices("tel").any(|(i, _)| {
+        let head = !lower[..i].ends_with(|c: char| c.is_ascii_alphabetic());
+        let rest = lower[i + 3..].trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+        head && rest.starts_with(|c: char| c.is_ascii_digit())
+    });
+    let is_separator = |c: char| matches!(c, '-' | '_' | '.');
+    tel || lower
+        .split(|c: char| !c.is_ascii_digit() && !is_separator(c))
+        .any(|run| {
+            let groups: Vec<&str> = run.split(is_separator).filter(|g| !g.is_empty()).collect();
+            let digits = groups.concat();
+            let n = digits.len();
+            (digits.starts_with('0') && (10..=11).contains(&n))
+                || (digits.starts_with("81") && (11..=12).contains(&n))
+                // 頭の 0 が無い携帯など（90-1234-5678）。
+                || (n == 10 && ["50", "60", "70", "80", "90"].iter().any(|p| digits.starts_with(p)))
+                // 頭の 0 が無い固定電話（3-1234-5678）。区切りがあるときだけ分かる。
+                || ((9..=10).contains(&n) && groups.len() == 3 && groups[2].len() == 4)
+        })
+}
+/// 媒体の側の番号か、https の URL。電話番号とメールアドレスは、よくある形だけを断る（名前は見分けられない）。
 pub(super) fn valid_ref(value: &str) -> bool {
+    if looks_like_phone(value) {
+        return false;
+    }
     if let Some(rest) = value.strip_prefix("https://") {
         return value.len() <= 300
             && !rest.is_empty()
             && rest.bytes().all(|b| b.is_ascii_graphic() && b != b'@')
             && !rest.contains("%40");
     }
-    let digits: String = value.chars().filter(|c| *c != '-').collect();
-    let phone = digits.starts_with('0')
-        && (10..=11).contains(&digits.len())
-        && digits.bytes().all(|b| b.is_ascii_digit());
     value.len() <= 64
         && value.bytes().any(|b| b.is_ascii_digit())
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        && !phone
 }
 
 /// 記録を 1 つ足し、この求人の記録を全部返す。

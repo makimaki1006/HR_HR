@@ -261,3 +261,70 @@ it('入れ始めと入れたことを記録し、押し直しは同じ番号で�
   expect(bodies[0]?.id).not.toBe(bodies[1]?.id);
   expect(screen.getByText('この求人は、もうアイデムに入れた記録があります。')).toBeTruthy();
 });
+
+it('画面に1件ずつ入れる媒体は、確認のあとに入力用の一覧を開き、項目ごとに写せる', async () => {
+  const confirmation = { by: 'a@example.test', at: '2026-12-22T04:00:00Z', content_hash: 'h' };
+  const item = draft({ files: [['copy', '入力用の一覧を開く'], ['xlsx', 'Excelを出す']], confirmation, fields: [field({ key: 'VAL02', label: '職種（表示用）', value: '仕分け', original: '仕分け' })] });
+  let changed = true;
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  vi.stubGlobal('fetch', vi.fn().mockImplementation((url: string) => {
+    if (!url.endsWith('/files/copy')) return Promise.resolve(json({ media: [['aidem', 'アイデム']], drafts: [item], posts: [], me: 'a@example.test' }));
+    return Promise.resolve(changed ? json({ code: 'transfer_source_changed', changes: [{ label: '基本給与 最小', before: '250000', after: '240000' }] }, 409)
+      : json({ values: {}, entries: [{ group: '仕事', label: '給与の種類', text: '月給' }, { group: '仕事', label: '仕事内容', text: '荷物の仕分け。\n運搬。' }] }));
+  }));
+  render(<TransferDraftPanel listingId="1001" />);
+  const open = await screen.findByRole('button', { name: '入力用の一覧を開く' });
+  // 元の求人が変わっていたら、一覧を出さずに違いを出す。
+  fireEvent.click(open);
+  expect(await screen.findByText('240000')).toBeTruthy();
+  expect(screen.queryByRole('region', { name: '入力用の一覧' })).toBeNull();
+  changed = false;
+  fireEvent.click(open);
+  const list = within(await screen.findByRole('region', { name: '入力用の一覧' }));
+  expect(list.getByText('月給')).toBeTruthy();
+  fireEvent.click(list.getByRole('button', { name: '仕事内容をコピー' }));
+  await waitFor(() => { expect(writeText).toHaveBeenCalledWith('荷物の仕分け。\n運搬。'); });
+  fireEvent.click(list.getByLabelText('仕事内容を入れた'));
+  expect(list.getByRole('status').textContent).toContain('2項目のうち1項目');
+  // 案を直し始めたら、古い一覧は出さない。
+  fireEvent.change(screen.getByLabelText('職種（表示用）'), { target: { value: '倉庫の仕分け' } });
+  expect(screen.queryByRole('region', { name: '入力用の一覧' })).toBeNull();
+});
+
+it('入力用の一覧も、記録を見た印を付けてから開き、記録が増えたら隠す', async () => {
+  const urls: string[] = [];
+  const old = post({}), newer = post({ id: 'p2' });
+  let more = false;
+  const item = { ...ready(), files: [['copy', '入力用の一覧を開く'], ['xlsx', 'Excelを出す']] };
+  vi.stubGlobal('fetch', vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+    urls.push(url);
+    if (init?.method === 'POST') return Promise.resolve(json([old, newer]));
+    if (!url.includes('/files/copy')) return Promise.resolve(json({ media: [['aidem', 'アイデム']], drafts: [item], posts: [old], me: 'a@example.test' }));
+    return Promise.resolve(more ? json({ code: 'transfer_already_posted', posts: [old, newer, post({ id: 'p3', by: 'c@example.test' })] }, 409)
+      : json({ values: {}, entries: [{ group: '仕事', label: '仕事内容', text: '荷物の仕分け' }] }));
+  }));
+  render(<TransferDraftPanel listingId="1001" />);
+  const open = await screen.findByRole<HTMLButtonElement>('button', { name: '入力用の一覧を開く' });
+  const box = screen.getByLabelText<HTMLInputElement>('記録を見て確かめた。このまま進める');
+  const region = () => screen.queryByRole('region', { name: '入力用の一覧' });
+  expect(open.disabled).toBe(true);
+  fireEvent.click(box);
+  fireEvent.click(open);
+  await waitFor(() => { expect(region()).toBeTruthy(); });
+  expect(urls.at(-1)).toBe('/api/job-copy/listings/1001/transfer-drafts/aidem/files/copy?seen=p1');
+  // 一覧を開いたまま記録が増えたら、隠して知らせ直す。
+  fireEvent.click(screen.getByRole('button', { name: '入れた' }));
+  fireEvent.click(screen.getByLabelText('公開されている'));
+  fireEvent.click(screen.getByLabelText('番号もURLも画面に出ていない'));
+  fireEvent.click(screen.getByRole('button', { name: '入れたことを記録する' }));
+  await waitFor(() => { expect(box.checked).toBe(false); });
+  expect(region()).toBeNull();
+  // 開くときに断られたら、返ってきた記録を出す。
+  more = true;
+  fireEvent.click(box);
+  fireEvent.click(open);
+  await waitFor(() => { expect(screen.getAllByText(/c@example\.test/).length).toBeGreaterThan(0); });
+  expect(box.checked).toBe(false);
+  expect(region()).toBeNull();
+});

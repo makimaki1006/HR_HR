@@ -3,12 +3,14 @@ import { ApiHttpError, ApiTimeoutError, AuthRequiredError, apiGet, apiPost, apiP
 import type { ApiError } from '../../api/client';
 import type { TransferAccount } from '../../generated/TransferAccount';
 import type { TransferDraft } from '../../generated/TransferDraft';
+import type { TransferEntry } from '../../generated/TransferEntry';
 import type { TransferField } from '../../generated/TransferField';
 import type { TransferPost } from '../../generated/TransferPost';
 import type { TransferSourceChange } from '../../generated/TransferSourceChange';
 import type { TransferList } from '../../generated/TransferList';
 import { HUBSPOT_BUSY_MESSAGE, isHubSpotBusy } from './SnapshotErrorNotice';
 import { PostedWarning, TransferPosts, isConcern, postsOf } from './TransferPosts';
+import { TransferEntries } from './TransferEntries';
 import './transfer-draft.css';
 
 const MESSAGES: Record<string, string> = {
@@ -29,7 +31,7 @@ const MESSAGES: Record<string, string> = {
   transfer_source_changed: '案を作ったあとに、元の求人が変わっています。下の違いを見て、「元の求人から作り直す」を押してください。',
   transfer_not_confirmed: 'いまの内容はまだ確認されていません。確認してから、もう一度押してください。',
   transfer_already_posted: 'この求人は、もう入れた（または、ほかの人が入れ始めた）記録があります。上の記録を見て確かめ、印を付けてから、もう一度押してください。',
-  transfer_post_invalid: '記録できませんでした。番号は半角の英数字（数字を含む）か、https:// で始まるURLで入れてください。電話番号・メールアドレス・名前は記録できません。',
+  transfer_post_invalid: '記録できませんでした。番号は半角の英数字（数字を含む）か、https:// で始まるURLで入れてください。電話番号やメールアドレスに見えるものは記録できません。',
   transfer_post_missing: '取り消す記録が見つかりません。画面を開き直して、いまの記録を確かめてください。',
   transfer_file_unavailable: 'ファイルに入れられない文字があります。要確認の項目を直してから、もう一度押してください。',
 };
@@ -162,6 +164,7 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
   const [remaking, setRemaking] = useState(false);
   // 入れた記録を見た印。記録が増えると外れる。
   const [ackedPosts, setAckedPosts] = useState('');
+  const [entries, setEntries] = useState<TransferEntry[] | null>(null);
   // 入力欄の中の状態（探している文字など）を、保存・作り直しのあとに作り直すための番号。
   const [version, setVersion] = useState(0);
   const alive = useRef(true);
@@ -215,7 +218,7 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
   function store(next: TransferDraft) {
     setList(current => current && { ...current, drafts: [...current.drafts.filter(item => item.medium !== next.medium), next] });
     setEdits(current => ({ ...current, [next.medium]: {} }));
-    setAccountEdit(null);
+    setAccountEdit(null); setEntries(null);
     setVersion(current => current + 1);
   }
   async function act(name: string, work: () => Promise<{ ok: true; data: TransferDraft } | { ok: false; error: ApiError }>, done: string) {
@@ -233,6 +236,16 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
     base: draft.updated_at,
     seen: Object.fromEntries([...(findings.length > 0 && unseenFindings === 0 ? [[SOURCE, findings] as const] : []), ...review.filter(isSeen).map(field => [field.key, field.checks] as const)]),
   }, { timeoutMs: 60_000 }), '確認を記録しました。'); };
+  /** 媒体の画面に 1 件ずつ入れるときの一覧。ファイルと同じく、確認済みで元の求人も変わっていないときだけサーバが返す。 */
+  async function openEntries() {
+    setBusy('copy'); setError(''); setNotice(''); setChanges([]);
+    const result = await apiGet<{ entries: TransferEntry[] }>(`${path}/files/copy${seenPosts}`, { timeoutMs: 60_000 });
+    if (!alive.current) return;
+    setBusy('');
+    if (result.ok) { setEntries(result.data.entries); return; }
+    setError(messageOf(result.error)); refused(result.error);
+    if (result.error instanceof ApiHttpError) setChanges(changesOf(result.error.body));
+  }
   async function download(format: string) {
     setBusy(format); setError(''); setNotice(''); setChanges([]);
     try {
@@ -253,7 +266,7 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
   }
   return <div className="td-panel">
     <div className="td-media" role="group" aria-label="媒体">
-      {list.media.map(([id, name]) => <button key={id} type="button" className="jc-button" aria-pressed={selected === id} disabled={busy !== ''} onClick={() => { setSelected(id); setAccountEdit(null); setError(''); setNotice(''); setChanges([]); setRemaking(false); setOnlyReview(false); }}>
+      {list.media.map(([id, name]) => <button key={id} type="button" className="jc-button" aria-pressed={selected === id} disabled={busy !== ''} onClick={() => { setSelected(id); setAccountEdit(null); setError(''); setNotice(''); setChanges([]); setRemaking(false); setOnlyReview(false); setEntries(null); }}>
         {name}<small>{list.drafts.some(item => item.medium === id) ? '案あり' : '案なし'}{list.posts.some(post => post.medium === id && post.posted && post.voided === null) && '・入れた記録あり'}</small>
       </button>)}
     </div>
@@ -283,6 +296,7 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
         {account.login_note && account.login_id && <p className="td-hint">{account.login_note}</p>}
         {draft.account_checks.length > 0 && <ul className="td-checks">{draft.account_checks.map(check => <li key={check}>要確認：{check}</li>)}</ul>}
       </section>}
+      {entries && confirmed && unsaved === 0 && !blocked && <TransferEntries key={draft.updated_at} medium={mediumName} entries={entries} onClose={() => { setEntries(null); }} />}
       {bulk.length > 0 && <section className="td-bulk" aria-label="まとめて確かめる候補"><h4>まとめて確かめる候補 {String(bulk.length)}件</h4>
         <table><thead><tr><th scope="col">項目</th><th scope="col">入れた値</th><th scope="col">どこから</th><th scope="col">根拠の文</th><th scope="col"><span className="td-hidden">操作</span></th></tr></thead>
           <tbody>{bulk.map(field => { const now = edited[field.key] ?? field.value; return <tr key={field.key}>
@@ -306,7 +320,7 @@ export function TransferDraftPanel({ listingId }: { listingId: string }) {
       </section>)}
       <div className="td-actions">
         <button type="button" className="jc-button jc-primary" disabled={busy !== '' || unsaved === 0} onClick={save}>{busy === 'save' ? '保存しています' : '保存して確かめ直す'}</button>
-        {draft.files.map(([format, label]) => <button key={format} type="button" className="jc-button" disabled={busy !== '' || unsaved > 0 || !confirmed || blocked} onClick={() => { void download(format); }}>{label}</button>)}
+        {draft.files.map(([format, label]) => <button key={format} type="button" className="jc-button" disabled={busy !== '' || unsaved > 0 || !confirmed || blocked} onClick={() => { void (format === 'copy' ? openEntries() : download(format)); }}>{label}</button>)}
         <button type="button" className="jc-button" disabled={busy !== '' || unsaved > 0 || confirmed || draft.account_checks.length > 0 || mustFix.length > 0 || unseen > 0} onClick={confirm}>{busy === 'confirm' ? '記録しています' : 'この内容で確認した'}</button>
         {account && <button type="button" className="jc-button" disabled={busy !== '' || unsaved > 0 || !confirmed || blocked} onClick={() => { void download('handoff'); }}>転載作業へ渡すファイルを出す</button>}
         {!confirmed && <button type="button" className="jc-button" disabled={busy !== '' || unsaved > 0} onClick={() => { void download('preview'); }}>途中の案を見る表を出す（未確認）</button>}

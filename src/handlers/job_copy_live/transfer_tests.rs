@@ -651,6 +651,7 @@ async fn every_medium_needs_a_confirmation_and_an_unchanged_source() {
             .unwrap()
             .iter()
             .map(|f| f[0].as_str().unwrap().to_owned())
+            .filter(|f| f != "copy")
             .chain(["copy".to_owned()])
             .collect();
         let get = |format: String| {
@@ -729,8 +730,10 @@ async fn every_medium_needs_a_confirmation_and_an_unchanged_source() {
                     let value = f["value"].as_str().unwrap();
                     let value = match key {
                         "VAL02" | "title" | "求人情報タイトル" => title,
-                        "雇用形態コード" | "職種コード" | "応募種別" => "1",
-                        "勤務地コード" => "12345",
+                        "雇用形態コード" => "正社員",
+                        "職種コード" => "倉庫の仕分け",
+                        "応募種別" => "応募フォーム",
+                        "勤務地コード" => "千葉県見本市",
                         "求人タイトル" => "【倉庫の仕分け】見本の見出し",
                         "IMG01_HTTPS_URL" => "https://example.com/sample.jpg",
                         "IMG01_COMMENT" => "倉庫の様子",
@@ -804,8 +807,14 @@ async fn every_medium_needs_a_confirmation_and_an_unchanged_source() {
         for f in &formats {
             let sent = get(f.clone()).await.unwrap();
             if f == "copy" {
-                let values = body(Ok(sent)).await.unwrap()["values"].to_string();
-                assert!(values.contains("倉庫の仕分け"));
+                let sent = body(Ok(sent)).await.unwrap();
+                assert!(sent["values"].to_string().contains("倉庫の仕分け"));
+                // 画面に 1 件ずつ入れる媒体だけ、入力用の一覧が付く。
+                assert_eq!(
+                    sent["entries"].to_string().contains("倉庫の仕分け"),
+                    ["aidem", "jmty"].contains(&medium),
+                    "{medium}"
+                );
             } else {
                 let name = sent.headers()[header::CONTENT_DISPOSITION]
                     .to_str()
@@ -1105,4 +1114,118 @@ async fn posting_records_are_only_added_and_warn_before_a_second_entry() {
         add(USER, post_body(33, "posted", None, "1", "", &[])).await,
         Err((400, "transfer_post_invalid"))
     );
+}
+
+/// 知らせるのは、同じ媒体の、取り消していない記録だけ。自分が入れた記録でも知らせる。
+#[tokio::test(flavor = "multi_thread")]
+async fn posting_notices_follow_the_medium_and_the_cancellation() {
+    const OTHER: &str = "b@example.test";
+    let c = airwork_setup(&["login-sample"]).await;
+    let add =
+        |who: &'static str, to: (&'static str, &'static str), h: HeaderMap, b: posts::PostBody| {
+            let c = c.clone();
+            async move {
+                let path = Path((to.0.to_owned(), to.1.to_owned()));
+                let (s, a) = (State(c.0), Extension(c.1));
+                body(posts::add(s, a, member(who).await, path, h, Json(b)).await).await
+            }
+        };
+    let get = || {
+        let c = c.clone();
+        async move {
+            let path = Path(("1001".into(), "airwork".into(), "handoff".into()));
+            let (s, a) = (State(c.0), Extension(c.1));
+            body(file(s, a, member(USER).await, path, unseen()).await)
+                .await
+                .unwrap()
+        }
+    };
+    let count = || {
+        let c = c.clone();
+        async move {
+            let sql = "SELECT id FROM job_copy_transfer_posts".to_owned();
+            rows(&c.0, sql, vec![])
+                .await
+                .map_err(|e| e.1)
+                .unwrap()
+                .len()
+        }
+    };
+    let (airwork, jmty, elsewhere) = (("1001", "airwork"), ("1001", "jmty"), ("1002", "airwork"));
+    let posted = |n| post_body(n, "posted", Some(true), "JOB-1", "", &[]);
+    let void = |n, target: &str| post_body(n, "voided", None, "", target, &[]);
+    let saved = save_with(&c, &make(&c).await, "C-SAMPLE", "倉庫の仕分け").await;
+    confirm_at(&c, &saved).await.unwrap();
+
+    // 決まった見出しの無い要求は、何も書かずに断る。
+    assert_eq!(
+        add(USER, airwork, HeaderMap::new(), posted(1)).await,
+        Err((403, "csrf_required"))
+    );
+    assert_eq!(count().await, 0);
+    // 別の媒体・別の求人の記録では知らせない。
+    add(OTHER, jmty, fetch(), posted(2)).await.unwrap();
+    add(OTHER, elsewhere, fetch(), posted(3)).await.unwrap();
+    assert_eq!(get().await["format"], "tensai-handoff/2");
+    // 自分が入れた記録だけでも知らせる。
+    add(USER, airwork, fetch(), posted(4)).await.unwrap();
+    assert_eq!(get().await["code"], "transfer_already_posted");
+    // 別の媒体・別の求人からは取り消せず、行も増えない。
+    for (n, from) in [(5, jmty), (6, elsewhere)] {
+        assert_eq!(
+            add(OTHER, from, fetch(), void(n, &post_id(4))).await,
+            Err((404, "transfer_post_missing"))
+        );
+    }
+    assert_eq!(count().await, 3);
+    assert_eq!(get().await["code"], "transfer_already_posted");
+    // 取り消した記録では知らせず、ほかの人も入れ始められる。
+    add(OTHER, airwork, fetch(), void(7, &post_id(4)))
+        .await
+        .unwrap();
+    assert_eq!(get().await["format"], "tensai-handoff/2");
+    let started = add(
+        OTHER,
+        airwork,
+        fetch(),
+        post_body(8, "started", None, "", "", &[]),
+    )
+    .await;
+    assert!(started.unwrap().is_array());
+}
+
+#[test]
+fn media_references_refuse_common_phone_shapes() {
+    for bad in [
+        "090-0000-0000",
+        "09000000000",
+        "0300000000",
+        "81-90-0000-0000",
+        "819000000000",
+        "81300000000",
+        "90-0000-0000",
+        "9000000000",
+        "3-0000-0000",
+        "tel0900000",
+        "tel-300000000",
+        "TEL_12345",
+        "JOB-090-0000-0000",
+        "https://example.test/jobs?tel=300000000",
+        "https://example.test/090-0000-0000",
+        "https://example.test/?p=%2B819000000000",
+        "https://example.test/?m=a@example.test",
+    ] {
+        assert!(!posts::valid_ref(bad), "{bad}");
+    }
+    for good in [
+        "JOB-123",
+        "1234567",
+        "1234567890",
+        "2026-1224-0001",
+        "hotel12",
+        "https://example.test/jobs/1234567890",
+        "https://example.test/hotel/12",
+    ] {
+        assert!(posts::valid_ref(good), "{good}");
+    }
 }

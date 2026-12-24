@@ -7,6 +7,10 @@ pub(super) struct Summary {
     /// 求人票の項目「職種」（募集職種名）。職種の一括指定の手がかり。媒体によらず同じ項目。
     #[serde(default)]
     pub(super) job_kind: Option<String>,
+    /// 雇用形態（HRハッカーは本文、ほかは求人票の項目）。読んだが空なら空文字。
+    /// None は、この項目を読む前に作った控え。
+    #[serde(default)]
+    pub(super) employment: Option<String>,
     pub(super) location: Option<String>,
     pub(super) salary_kind: Option<String>,
     pub(super) salary_min: Option<String>,
@@ -28,7 +32,28 @@ pub(super) struct Deal {
     pub(super) created_at: Option<String>,
     #[serde(skip)]
     pub(super) assignment: owner_todo::Assignment,
+    #[serde(skip)]
+    pub(super) profile: DealProfile,
     pub(super) count: usize,
+}
+/// 取引の会社の業種と人数（質問に答える道具で「近い会社」を探すのに使う）。画面には返さない。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct DealProfile {
+    pub(super) industry: Option<String>,
+    pub(super) employees: Option<u32>,
+}
+impl DealProfile {
+    pub(super) const PROPERTIES: [&'static str; 2] = ["gyoukai", "kigyouzentaininzuu"];
+    pub(super) fn from_record(record: &Record) -> Self {
+        Self {
+            industry: record.value("gyoukai").map(str::to_owned),
+            employees: record
+                .value("kigyouzentaininzuu")
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| *v >= 0.0)
+                .map(|v| v as u32),
+        }
+    }
 }
 /// [`summary`] が読む欄 (本文 2 欄と、求人票の構造化された欄)。
 /// 本文のまとめ読みはこの欄だけを頼む。`summary` で読む欄を足したらここにも足す
@@ -43,6 +68,7 @@ pub(super) const SUMMARY_PROPERTIES: &[&str] = &[
     "kyuuyokeitai",
     "kinmujikan",
     "kyuujitsu",
+    "guyongxingtai",
 ];
 pub(super) fn summary(record: &Record, media: &str) -> Summary {
     let body = record
@@ -74,6 +100,11 @@ pub(super) fn summary(record: &Record, media: &str) -> Summary {
             record.value("zhizhong").map(str::to_owned)
         },
         job_kind: record.value("zhizhong").map(str::to_owned),
+        employment: Some(
+            get("雇用形態")
+                .or_else(|| record.value("guyongxingtai").map(str::to_owned))
+                .unwrap_or_default(),
+        ),
         location: if media == "hrh" {
             let parts: Vec<_> = [record.value("todoufuken"), record.value("shikuchouson")]
                 .into_iter()
@@ -294,7 +325,10 @@ pub(super) async fn index_deal_records(
             let (reader, ids) = (reader.clone(), chunk.to_vec());
             tasks.spawn(async move {
                 let body = json!({
-                    "properties": owner_todo::DEAL_PROPERTIES,
+                    "properties": owner_todo::DEAL_PROPERTIES
+                        .iter()
+                        .chain(&DealProfile::PROPERTIES)
+                        .collect::<Vec<_>>(),
                     "inputs": ids.iter().map(|id| json!({"id": id})).collect::<Vec<_>>()
                 });
                 let data = reader
