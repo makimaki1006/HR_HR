@@ -308,7 +308,9 @@ pub(super) fn to_local(index: &Index) -> Option<Vec<u8>> {
 }
 #[cfg(test)]
 pub(super) fn from_local(bytes: &[u8]) -> Option<Index> {
-    decode(bytes, chrono::Utc::now(), None).ok().map(|(index, _)| index)
+    decode(bytes, chrono::Utc::now(), None)
+        .ok()
+        .map(|(index, _)| index)
 }
 
 #[cfg(test)]

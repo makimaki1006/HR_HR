@@ -117,7 +117,8 @@ fn calendars(facts: &HashMap<String, Facts>) -> HashMap<&'static str, Calendar> 
 
 #[test]
 fn reformatting_is_not_a_change_but_pay_and_holidays_are() {
-    let at = |s: &str| -> DateTime<Utc> { DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc) };
+    let at =
+        |s: &str| -> DateTime<Utc> { DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc) };
     let v1 = "案件名：架空\n仕事内容：配送です\n荷物を運びます\nキャッチコピー：未経験歓迎\n応募資格：普通免許\n給与形態：月給\n基本給与 最小：220000\n仕事情報補足1のタイトル：休日\n年間休日105日";
     // 補足の並びだけを変えた版（取り込み直し）。
     let v2 = "案件名：架空\n仕事内容：配送です\n荷物を運びます\nキャッチコピー：未経験歓迎\n応募資格：普通免許\n給与形態：月給\n基本給与 最小：220000\n自由項目1のタイトル：休日\n年間休日105日";
@@ -132,21 +133,38 @@ fn reformatting_is_not_a_change_but_pay_and_holidays_are() {
     let kinds: Vec<ChangeKind> = found.iter().map(|c| c.kind).collect();
     assert_eq!(kinds, vec![ChangeKind::PayUp, ChangeKind::HolidaysUp]);
     assert_eq!(found[0].day, d("2026-11-24"));
-    assert_eq!((found[0].before.as_str(), found[0].after.as_str()), ("月給220,000円", "月給250,000円"));
-    assert_eq!((found[1].before.as_str(), found[1].after.as_str()), ("105日", "120日"));
+    assert_eq!(
+        (found[0].before.as_str(), found[0].after.as_str()),
+        ("月給220,000円", "月給250,000円")
+    );
+    assert_eq!(
+        (found[1].before.as_str(), found[1].after.as_str()),
+        ("105日", "120日")
+    );
 }
 
 #[test]
 fn airwork_pay_line_in_man_yen_is_read() {
-    let at = |s: &str| -> DateTime<Utc> { DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc) };
+    let at =
+        |s: &str| -> DateTime<Utc> { DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc) };
     let a = "キャッチコピー：A\n給与：月給 22万710円 〜 26万円\n仕事内容：\n配送";
     let b = "キャッチコピー：A\n給与：月給 24万円 〜 26万円\n仕事内容：\n配送";
     let found = changes(
-        &[(at("2026-12-01T00:00:00Z"), a.into()), (at("2026-12-10T00:00:00Z"), b.into())],
+        &[
+            (at("2026-12-01T00:00:00Z"), a.into()),
+            (at("2026-12-10T00:00:00Z"), b.into()),
+        ],
         false,
     );
     assert_eq!(found.len(), 1);
-    assert_eq!((found[0].kind, found[0].before.as_str(), found[0].after.as_str()), (ChangeKind::PayUp, "月給220,710円", "月給240,000円"));
+    assert_eq!(
+        (
+            found[0].kind,
+            found[0].before.as_str(),
+            found[0].after.as_str()
+        ),
+        (ChangeKind::PayUp, "月給220,710円", "月給240,000円")
+    );
 }
 
 #[test]
@@ -157,7 +175,15 @@ fn weeks_without_numbers_are_not_zero() {
     ]});
     let w = parse_weeks(&perf);
     assert_eq!(w.len(), 1);
-    assert_eq!(w[&d("2026-10-12")], Week { impressions: 120, clicks: 4, apps: 1, cost: 300 });
+    assert_eq!(
+        w[&d("2026-10-12")],
+        Week {
+            impressions: 120,
+            clicks: 4,
+            apps: 1,
+            cost: 300
+        }
+    );
 }
 
 #[test]
@@ -208,31 +234,58 @@ fn a_deal_far_below_near_companies_is_flagged_with_numbers_and_since() {
     assert_eq!(e.shortfall, 4.0);
     let (lines, since) = why(&ctx, &e);
     assert_eq!(since, "11/9 の週を最後に応募なし");
-    assert!(lines[2].contains("11/9 の週。そこから 5 週"), "{}", lines[2]);
-    assert!(lines[0].starts_with("直近 4 週（11/23〜12/20）の応募は 0 件（求人 2 件"), "{}", lines[0]);
+    assert!(
+        lines[2].contains("11/9 の週。そこから 5 週"),
+        "{}",
+        lines[2]
+    );
+    assert!(
+        lines[0].starts_with("直近 4 週（11/23〜12/20）の応募は 0 件（求人 2 件"),
+        "{}",
+        lines[0]
+    );
     assert!(lines[1].contains("1 求人 4 週あたり 2 件"), "{}", lines[1]);
     // 変えた後の効果が無ければ、近い他社との数字の比べ（応募になる割合が半分・給与が低い）。
     let p = propose(&ctx, &e, &[]);
     assert_eq!(p.ground_kind, GroundKind::Numbers);
-    assert!(p.action.as_deref().unwrap().starts_with("給与の下限を見直す"));
+    assert!(p
+        .action
+        .as_deref()
+        .unwrap()
+        .starts_with("給与の下限を見直す"));
     // 給与も近い他社並みなら、根拠が無いので提案しない。
     let mut same = w.base.index.records.clone();
     for r in same.iter_mut().filter(|r| r.deal_ids == ["A"]) {
         r.summary.salary_min = Some("260000".into());
     }
     let same_base = base(same, w.base.index.deals.clone());
-    let p = propose(&Ctx { base: &same_base, ..ctx }, &e, &[]);
+    let p = propose(
+        &Ctx {
+            base: &same_base,
+            ..ctx
+        },
+        &e,
+        &[],
+    );
     assert!(p.action.is_none());
     assert!(p.unknown.unwrap().starts_with("理由は分からない。"));
 
     // 応募の記録で数え直しても低ければ、そのまま選ぶ（2 件 → 1 求人 4 週あたり 1 件、近い他社の半分以下）。
     let records: HashMap<String, u64> = [("1".to_owned(), 2)].into_iter().collect();
-    let ctx_low = Ctx { records: Some(&records), ..ctx };
+    let ctx_low = Ctx {
+        records: Some(&records),
+        ..ctx
+    };
     assert!(matches!(evaluate(&ctx_low, &unit), Verdict::Flag(_)));
     // 記録で数えると近い他社並みなら、媒体の数字の穴として除く。
     let records: HashMap<String, u64> = [("1".to_owned(), 4)].into_iter().collect();
-    let ctx2 = Ctx { records: Some(&records), ..ctx };
-    assert!(matches!(evaluate(&ctx2, &unit), Verdict::Skip(s, _) if format!("{s:?}") == "RecordGap"));
+    let ctx2 = Ctx {
+        records: Some(&records),
+        ..ctx
+    };
+    assert!(
+        matches!(evaluate(&ctx2, &unit), Verdict::Skip(s, _) if format!("{s:?}") == "RecordGap")
+    );
 }
 
 #[test]
@@ -351,7 +404,11 @@ fn change_effect_is_used_only_when_enough_and_bigger_than_unchanged_peers() {
     };
     let p = propose(&ctx, &e, &fx);
     assert_eq!(p.action.as_deref(), Some("給与の下限を上げる"));
-    assert!(p.grounds[0].contains("給与の下限を上げた6 件（6 社）"), "{}", p.grounds[0]);
+    assert!(
+        p.grounds[0].contains("給与の下限を上げた6 件（6 社）"),
+        "{}",
+        p.grounds[0]
+    );
     assert!(p.grounds[0].contains("0 件 → 2 件"), "{}", p.grounds[0]);
     assert_eq!(p.examples.len(), 3);
 
@@ -375,7 +432,10 @@ fn change_effect_is_used_only_when_enough_and_bigger_than_unchanged_peers() {
         r.summary.salary_min = Some("300000".into());
     }
     let rich_base = base(rich, w.base.index.deals.clone());
-    let ctx3 = Ctx { base: &rich_base, ..ctx };
+    let ctx3 = Ctx {
+        base: &rich_base,
+        ..ctx
+    };
     assert!(propose(&ctx3, &e, &fx).action.is_none());
 }
 

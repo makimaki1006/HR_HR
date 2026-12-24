@@ -574,7 +574,6 @@ fn compare(
     corporations: Option<&HashMap<String, String>>,
     kind_cache: Option<(&[Option<String>], NaiveDate)>,
 ) -> Result<(SimilarAnswer, &'static str, Vec<usize>), ToolError> {
-
     let company_key = |d: &Deal| {
         corporations
             .and_then(|m| m.get(&d.id))

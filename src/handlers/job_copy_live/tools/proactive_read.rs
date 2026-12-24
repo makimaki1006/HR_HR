@@ -140,10 +140,7 @@ fn holidays_of(body: &str) -> Option<u32> {
 /// 書き直しとみなす差: 空白を除いた行の、片方にしか無い行が 2 行以上か、差の文字数が 30 以上。
 fn rewritten(a: &str, b: &str) -> bool {
     let lines = |t: &str| -> BTreeSet<String> {
-        t.lines()
-            .map(squeeze)
-            .filter(|l| !l.is_empty())
-            .collect()
+        t.lines().map(squeeze).filter(|l| !l.is_empty()).collect()
     };
     let (la, lb) = (lines(a), lines(b));
     let diff: Vec<&String> = la.symmetric_difference(&lb).collect();
@@ -177,9 +174,7 @@ fn hrh_diff(a: &str, b: &str, day: NaiveDate, out: &mut Vec<Change>) {
         }
     }
     let text = |f: &HashMap<&str, String>, key: &str| {
-        f.get(key)
-            .map(|v| squeeze(v))
-            .filter(|v| !v.is_empty())
+        f.get(key).map(|v| squeeze(v)).filter(|v| !v.is_empty())
     };
     for (key, kind) in [
         ("Indeed表示職種名", ChangeKind::Title),
@@ -450,11 +445,15 @@ pub(crate) async fn touches(
                 )
                 .await?;
             for row in data["results"].as_array().into_iter().flatten() {
-                let (Some(id), Some(at)) = (row["id"].as_str(), row["properties"]["hs_timestamp"].as_str())
-                else {
+                let (Some(id), Some(at)) = (
+                    row["id"].as_str(),
+                    row["properties"]["hs_timestamp"].as_str(),
+                ) else {
                     continue;
                 };
-                if kind == "emails" && row["properties"]["hs_email_direction"].as_str() != Some("EMAIL") {
+                if kind == "emails"
+                    && row["properties"]["hs_email_direction"].as_str() != Some("EMAIL")
+                {
                     continue;
                 }
                 let Some(day) = DateTime::parse_from_rfc3339(at)
@@ -466,7 +465,11 @@ pub(crate) async fn touches(
                 };
                 let Some(deal) = owner.get(id) else { continue };
                 let t = out.entry(deal.clone()).or_default();
-                let slot = if kind == "meetings" { &mut t.meeting } else { &mut t.email };
+                let slot = if kind == "meetings" {
+                    &mut t.meeting
+                } else {
+                    &mut t.email
+                };
                 *slot = (*slot).max(Some(day));
             }
         }

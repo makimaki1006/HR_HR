@@ -203,7 +203,9 @@ pub(super) struct Calendar {
 impl Calendar {
     /// 求人ごとの週の数字から作る。数字のある求人が、直近 16 週の一番多い週の半分以上ある最後の週を「最後の週」、
     /// 3 割未満の週を「数字の無い週」とする。
-    pub(crate) fn of<'a>(weeks: impl Iterator<Item = &'a BTreeMap<NaiveDate, Week>>) -> Option<Self> {
+    pub(crate) fn of<'a>(
+        weeks: impl Iterator<Item = &'a BTreeMap<NaiveDate, Week>>,
+    ) -> Option<Self> {
         let mut counts: BTreeMap<NaiveDate, usize> = BTreeMap::new();
         for w in weeks {
             for day in w.keys() {
@@ -226,14 +228,14 @@ impl Calendar {
         Some(Self { latest, holes })
     }
     pub(crate) fn recent(&self) -> (NaiveDate, NaiveDate) {
-        (self.latest - Days::new(7 * (RECENT_WEEKS as u64 - 1)), self.latest)
+        (
+            self.latest - Days::new(7 * (RECENT_WEEKS as u64 - 1)),
+            self.latest,
+        )
     }
     pub(crate) fn base(&self) -> (NaiveDate, NaiveDate) {
         let (from, _) = self.recent();
-        (
-            from - Days::new(7 * BASE_WEEKS as u64),
-            from - Days::new(7),
-        )
+        (from - Days::new(7 * BASE_WEEKS as u64), from - Days::new(7))
     }
     fn has_hole(&self, (from, to): (NaiveDate, NaiveDate)) -> bool {
         self.holes.iter().any(|d| *d >= from && *d <= to)
@@ -293,7 +295,10 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 fn n2(v: f64) -> String {
-    format!("{:.2}", round2(v)).trim_end_matches('0').trim_end_matches('.').to_owned()
+    format!("{:.2}", round2(v))
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
 }
 fn pct(a: u64, b: u64) -> Option<f64> {
     (b > 0).then(|| a as f64 / b as f64 * 100.0)
@@ -515,7 +520,11 @@ pub(super) fn evaluate<'a>(ctx: &Ctx<'a>, unit: &Unit<'a>) -> Verdict<'a> {
     for i in &usable {
         let f = ctx.facts(*i).expect("usable");
         let s = window(f, recent_w);
-        if f.weeks.keys().next().is_some_and(|d| *d >= recent_w.0 - Days::new(7)) {
+        if f.weeks
+            .keys()
+            .next()
+            .is_some_and(|d| *d >= recent_w.0 - Days::new(7))
+        {
             fresh += s.weeks;
         }
         recent.add(&s);
@@ -639,7 +648,12 @@ pub(super) fn acted(ctx: &Ctx, deal: &Deal) -> Option<String> {
             let again = row.title.as_deref().is_some_and(|t| older.contains(t));
             done.push((
                 d,
-                if again { "同じ求人名で出し直した" } else { "求人を出した" }.into(),
+                if again {
+                    "同じ求人名で出し直した"
+                } else {
+                    "求人を出した"
+                }
+                .into(),
             ));
         }
     }
@@ -652,11 +666,7 @@ pub(super) fn acted(ctx: &Ctx, deal: &Deal) -> Option<String> {
         .take(3)
         .map(|(d, t)| format!("{} {t}", md(*d)))
         .collect();
-    Some(format!(
-        "{}（最後は {}）",
-        what.join("・"),
-        md(last)
-    ))
+    Some(format!("{}（最後は {}）", what.join("・"), md(last)))
 }
 
 // ---------------------------------------------------------------- 変えた後の効果（差の差）
@@ -761,7 +771,11 @@ pub(super) fn effects(ctx: &Ctx, pool: &[usize], latest: NaiveDate) -> Vec<Effec
         if events.is_empty() {
             continue;
         }
-        let companies = events.iter().map(|e| &e.company).collect::<BTreeSet<_>>().len();
+        let companies = events
+            .iter()
+            .map(|e| &e.company)
+            .collect::<BTreeSet<_>>()
+            .len();
         let lift = events.iter().map(Event::lift).sum::<f64>() / events.len() as f64;
         let positive_share =
             events.iter().filter(|e| e.lift() > 0.0).count() as f64 / events.len() as f64;
@@ -797,9 +811,17 @@ fn pay_median(ctx: &Ctx, rows: &[usize], kind: &str) -> Option<f64> {
     median(&mut v)
 }
 fn own_pay(ctx: &Ctx, e: &Eval) -> Option<(&'static str, f64)> {
-    let pays: Vec<(&'static str, f64)> = e.own.iter().filter_map(|i| similar::pay_of(ctx.row(*i))).collect();
+    let pays: Vec<(&'static str, f64)> = e
+        .own
+        .iter()
+        .filter_map(|i| similar::pay_of(ctx.row(*i)))
+        .collect();
     let kind = pays.first()?.0;
-    let mut same: Vec<f64> = pays.iter().filter(|(k, _)| *k == kind).map(|(_, n)| *n).collect();
+    let mut same: Vec<f64> = pays
+        .iter()
+        .filter(|(k, _)| *k == kind)
+        .map(|(_, n)| *n)
+        .collect();
     median(&mut same).map(|m| (kind, m))
 }
 fn pay_text((kind, n): (&str, f64)) -> String {
@@ -869,7 +891,10 @@ impl Funnel {
         )
     }
     fn cost(&self) -> (f64, f64) {
-        (Self::per(&self.own, self.own.cost), Self::per(&self.pool, self.pool.cost))
+        (
+            Self::per(&self.own, self.own.cost),
+            Self::per(&self.pool, self.pool.cost),
+        )
     }
     fn ctr(&self) -> Option<(f64, f64)> {
         Some((
@@ -1006,7 +1031,12 @@ pub(super) fn propose(ctx: &Ctx, e: &Eval, effects: &[Effect]) -> Proposal {
                     did: if v.change.before.is_empty() {
                         x.kind.did().into()
                     } else {
-                        format!("{}（{} → {}）", x.kind.did(), v.change.before, v.change.after)
+                        format!(
+                            "{}（{} → {}）",
+                            x.kind.did(),
+                            v.change.before,
+                            v.change.after
+                        )
                     },
                     day: md(v.change.day),
                     before: round2(v.before),
@@ -1159,9 +1189,15 @@ pub(super) fn why(ctx: &Ctx, e: &Eval) -> (Vec<String>, String) {
                 .filter_map(|f| f.weeks.keys().next().copied())
                 .min();
             if let Some(f) = first {
-                lines.push(format!("数字のある {} の週から、応募は 1 件も無い。", md(f)));
+                lines.push(format!(
+                    "数字のある {} の週から、応募は 1 件も無い。",
+                    md(f)
+                ));
             }
-            since = first.map_or_else(|| "応募が無い".into(), |f| format!("{} の週から応募なし", md(f)));
+            since = first.map_or_else(
+                || "応募が無い".into(),
+                |f| format!("{} の週から応募なし", md(f)),
+            );
         }
         _ => {
             since = match (base_rate, e.pool_base_rate) {
@@ -1261,14 +1297,20 @@ pub(super) fn assemble(input: &Inputs) -> (ProactiveResponse, Vec<Value>, Vec<Va
     let mut detail: Vec<Value> = vec![];
     let mut waiting = 0;
     let flagged_n = flagged.len();
-    flagged.sort_by(|a, b| b.shortfall.total_cmp(&a.shortfall).then_with(|| a.deal.id.cmp(&b.deal.id)));
+    flagged.sort_by(|a, b| {
+        b.shortfall
+            .total_cmp(&a.shortfall)
+            .then_with(|| a.deal.id.cmp(&b.deal.id))
+    });
     for e in &flagged {
         let name = owner_name(e.deal);
-        let group = groups.entry(name.clone()).or_insert_with(|| ProactiveOwner {
-            name,
-            cards: vec![],
-            waiting: vec![],
-        });
+        let group = groups
+            .entry(name.clone())
+            .or_insert_with(|| ProactiveOwner {
+                name,
+                cards: vec![],
+                waiting: vec![],
+            });
         let done = acted(ctx, e.deal);
         let empty = vec![];
         let fx = if e.media == "hrh" {
@@ -1291,7 +1333,10 @@ pub(super) fn assemble(input: &Inputs) -> (ProactiveResponse, Vec<Value>, Vec<Va
                 parts.push(format!("送ったメール {}", md(d)));
             }
             (!parts.is_empty()).then(|| {
-                format!("直近 {TOUCH_DAYS} 日の HubSpot の記録: {}", parts.join("・"))
+                format!(
+                    "直近 {TOUCH_DAYS} 日の HubSpot の記録: {}",
+                    parts.join("・")
+                )
             })
         });
         if let Some(r) = e.records {
@@ -1378,15 +1423,20 @@ pub(super) fn assemble(input: &Inputs) -> (ProactiveResponse, Vec<Value>, Vec<Va
             note: "掲載中で週の数字もあるが、どの取引にも結び付いていない求人。どの案件の数字にも入れていない。".into(),
         });
     }
-    excluded.extend(skips.iter().filter(|(s, _)| !s.is_hole()).map(|(s, (d, l))| {
-        let (reason, note) = s.label();
-        ProactiveExcluded {
-            reason: format!("（判断しない）{reason}"),
-            deals: *d,
-            listings: *l,
-            note: note.into(),
-        }
-    }));
+    excluded.extend(
+        skips
+            .iter()
+            .filter(|(s, _)| !s.is_hole())
+            .map(|(s, (d, l))| {
+                let (reason, note) = s.label();
+                ProactiveExcluded {
+                    reason: format!("（判断しない）{reason}"),
+                    deals: *d,
+                    listings: *l,
+                    note: note.into(),
+                }
+            }),
+    );
     let hrh = ctx.calendars.get("hrh");
     let mut notes = vec![
         "「応募」は媒体の週の数字（HRハッカーは Indeed に出した分、AirWork は AirWork の数字）です。HubSpot の応募の記録とは数え方が違います。".into(),
@@ -1397,7 +1447,11 @@ pub(super) fn assemble(input: &Inputs) -> (ProactiveResponse, Vec<Value>, Vec<Va
         if !c.holes.is_empty() {
             notes.push(format!(
                 "HRハッカーの数字の無い週: {}",
-                c.holes.iter().map(|d| md(*d)).collect::<Vec<_>>().join("・")
+                c.holes
+                    .iter()
+                    .map(|d| md(*d))
+                    .collect::<Vec<_>>()
+                    .join("・")
             ));
         }
     }
@@ -1466,7 +1520,8 @@ async fn build_inner(service: &JobReadService) -> Result<(ProactiveResponse, Val
     let worked = {
         let base = base.clone();
         tokio::task::spawn_blocking(move || {
-            let kinds: Vec<Option<String>> = base.index.records.iter().map(occupation::of).collect();
+            let kinds: Vec<Option<String>> =
+                base.index.records.iter().map(occupation::of).collect();
             let (by_deal, companies) = layout(&base);
             let deals: Vec<String> = candidates(&base).iter().map(|d| d.id.clone()).collect();
             let mut units = vec![];
@@ -1487,7 +1542,14 @@ async fn build_inner(service: &JobReadService) -> Result<(ProactiveResponse, Val
                     None => not_comparable += 1,
                 }
             }
-            (kinds, units, not_comparable, no_listings, by_deal, companies)
+            (
+                kinds,
+                units,
+                not_comparable,
+                no_listings,
+                by_deal,
+                companies,
+            )
         })
         .await
         .map_err(|_| fail("proactive_worker_failed"))?
@@ -1505,7 +1567,9 @@ async fn build_inner(service: &JobReadService) -> Result<(ProactiveResponse, Val
     let records = match calendars.get("hrh").or_else(|| calendars.values().next()) {
         Some(cal) => {
             let (from, to) = cal.recent();
-            applied::counts_by_listing(service, from, to + Days::new(6)).await.ok()
+            applied::counts_by_listing(service, from, to + Days::new(6))
+                .await
+                .ok()
         }
         None => None,
     };
@@ -1529,7 +1593,8 @@ async fn build_inner(service: &JobReadService) -> Result<(ProactiveResponse, Val
                     kind: kind.clone(),
                     pool: pool.clone(),
                 };
-                matches!(evaluate(&ctx, &unit), Verdict::Flag(_)).then(|| (id.clone(), kind.clone()))
+                matches!(evaluate(&ctx, &unit), Verdict::Flag(_))
+                    .then(|| (id.clone(), kind.clone()))
             })
             .collect()
     };
@@ -1547,7 +1612,9 @@ async fn build_inner(service: &JobReadService) -> Result<(ProactiveResponse, Val
     for (i, r) in base.index.records.iter().enumerate() {
         let mine = mine_rows.contains(&i);
         let peer = r.media == "hrh"
-            && kinds[i].as_deref().is_some_and(|k| wanted_kinds.contains(k))
+            && kinds[i]
+                .as_deref()
+                .is_some_and(|k| wanted_kinds.contains(k))
             && r.perf.as_ref().is_some_and(|p| p.latest_end >= hrh_from);
         if mine || peer {
             history.insert(r.id.clone());
@@ -1686,7 +1753,10 @@ struct State {
 /// 覚えている結果を返す。無い・古いときは裏で作り始める（同時に 1 本）。
 pub(crate) async fn current(service: &JobReadService) -> Arc<ProactiveResponse> {
     let mut state = service.proactive.0.lock().await;
-    let fresh = state.result.as_ref().is_some_and(|(at, _)| at.elapsed() < TTL);
+    let fresh = state
+        .result
+        .as_ref()
+        .is_some_and(|(at, _)| at.elapsed() < TTL);
     let cooling = state.failed_at.is_some_and(|at| at.elapsed() < RETRY);
     if !fresh && !state.running && !cooling {
         state.running = true;

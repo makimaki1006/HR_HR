@@ -230,6 +230,6 @@ pub(crate) struct AskChoice {
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod proactive_tests;
+#[cfg(test)]
+mod tests;
