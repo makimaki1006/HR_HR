@@ -58,7 +58,7 @@ pub const KOYOU_TERMS: [&str; 8] = [
 /// 顧客向けに出さない語の印。
 ///
 /// 社名・施設名・公的機関名。`insight_pref_unique` の上位は
-/// 「米子鬼太郎空港」「隠岐汽船株式会社」のようなものが並ぶ。
+/// 「架空みなと空港」「架空汽船株式会社」のようなものが並ぶ。
 const NG_MARKS: [&str; 10] = [
     "株式会社",
     "有限会社",
@@ -742,9 +742,9 @@ mod tests {
 
     #[test]
     fn 社名を含む語は落とす() {
-        assert!(!is_safe_term("ヤンマーキャステクノ株式会社"));
-        assert!(!is_safe_term("出雲公共職業安定所"));
-        assert!(!is_safe_term("米子鬼太郎空港"));
+        assert!(!is_safe_term("架空キャステクノ株式会社"));
+        assert!(!is_safe_term("架空公共職業安定所"));
+        assert!(!is_safe_term("架空みなと空港"));
         assert!(is_safe_term("一般事務"));
         assert!(is_safe_term("アルバイト"));
     }
