@@ -400,6 +400,17 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | `SALES_KPI_ROSTER_SHEET` | 未設定 (必須) | 名簿のシート名 (Python の `ROSTER_SHEET` と同じ値) |
 | `SALES_KPI_SYNC_SA_KEY_B64` | `GOOGLE_SA_KEY_B64` | 書き先と名簿を読み書きできるサービスアカウントの鍵 (base64 の JSON)。共通の鍵が書き先の編集者・名簿の閲覧者でなければ、Actions と同じ鍵をここに入れる |
 
+### コンサルKPI の日ごとの台帳 (既定 OFF、GitHub Actions `consulting_snapshot_daily.yml` の移植、2026-12-23)
+
+納品管理パイプラインの取引の応募数・面接数・採用数などを、台帳の Turso (Actions と同じ DB) の `consulting_snapshot` 表に日ごとに積む (`src/consulting_snapshot/`)。表・列・差分の決まりは非公開リポジトリの `scripts/consulting_snapshot/collect_snapshot.py` と同じ。毎朝 4:30 (日本時間) にその日の日付で書く (これまでの Actions と同じ日付の意味)。逃したらその日の 23:50 まで取り戻す。書く設定のときに止まっていれば、コンサルKPI の画面 (新旧) の鮮度の帯に出す。手順は [`docs/consulting_snapshot_switchover.md`](consulting_snapshot_switchover.md)。`HUBSPOT_ACCESS_TOKEN` は他と共通。
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `CONSULTING_SNAPSHOT_ENABLED` | 未設定 | `1` のときだけ定時に動く |
+| `CONSULTING_SNAPSHOT_MODE` | 数えるだけ | `live` のときだけ台帳に書く。それ以外は数えて、書くはずだった行数をログに出す |
+| `TURSO_RECLOG_URL` | 未設定 (必須) | 台帳の Turso の URL (Actions の Secret と同じ値。公開リポなので値は書かない) |
+| `TURSO_RECLOG_TOKEN` | 未設定 (必須) | 同じ Turso のトークン |
+
 ### 架電の練習 (`/app/call-practice`、管理者だけ、第 1 段。設計書 `docs/architecture/call-practice-design.md`)
 
 | 変数 | 既定 | 用途 |
