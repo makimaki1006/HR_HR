@@ -335,6 +335,8 @@ struct Tx<'a, A: SheetApi> {
     /// 分けて貼る線と 1 束の目安 (テストで小さくする)
     big_chars: usize,
     slice_chars: f64,
+    /// 受け持つときに印を書いてから読み直すまで待つ長さ (試験で本番と同じ長さにする)
+    settle: Duration,
 }
 
 fn grid(id: i64, rows: usize, cols: usize) -> Value {
@@ -433,6 +435,7 @@ impl<'a, A: SheetApi> Tx<'a, A> {
             next_id: (now.timestamp() % 1_000_000_000).max(1),
             big_chars: BIG_TAB_CHARS,
             slice_chars: SLICE_CHARS,
+            settle: TAKEOVER_SETTLE,
         }
     }
 
@@ -523,7 +526,7 @@ impl<'a, A: SheetApi> Tx<'a, A> {
         self.record = rec;
         self.record.boot = self.boot.clone();
         self.save_record().await?;
-        tokio::time::sleep(TAKEOVER_SETTLE).await;
+        tokio::time::sleep(self.settle).await;
         if self.mine().await? {
             Ok(())
         } else {
@@ -904,10 +907,44 @@ impl<'a, A: SheetApi> Tx<'a, A> {
                 }
                 (None, None) => {}
             }
+            // 時刻を進める前にも確かめる (別の起動の印を自分の印で上書きしない)
+            self.still_mine().await?;
             self.save_record().await?;
         }
+        // 控えを消す前に、戻した中身が控えと同じかを確かめる (別の起動が途中で貼った・欠けた、を見逃さない)
+        self.verify_restored().await?;
         self.still_mine().await?;
         self.cleanup().await
+    }
+
+    /// 戻した表が前の中身と同じかを確かめる。違えば控えとロックを残して止める (次の見直しでもう一度戻す)
+    async fn verify_restored(&mut self) -> Result<(), WriteError> {
+        self.reload().await?;
+        for step in self.record.steps.clone() {
+            let target = self.ids.get(&step.name).cloned();
+            let ok = match (step.backup, target) {
+                // 名前を付け替えた表: 控えのタブがその名前に戻っていること
+                (Some(b), t) if step.renamed => t.is_some_and(|t| t.id == b),
+                // 貼って戻した表: 控えと同じ中身
+                (Some(b), Some(t)) => match self.by_id(b) {
+                    Some(bk) => {
+                        let back = self.read_digest(&bk.title).await?;
+                        t.id != b && self.read_digest(&step.name).await? == back
+                    }
+                    None => false,
+                },
+                (Some(_), None) => false,
+                // 新しく作った表: 消えていること
+                (None, t) => t.is_none(),
+            };
+            if !ok {
+                return Err(WriteError::RollbackFailed(format!(
+                    "{}: 戻した中身が前の中身と違います。控えとロックを残しました (次の見直しでもう一度戻します)",
+                    step.name
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// 段・控え・ロックのタブを消す。応答が失われても、タブの一覧を読み直して決める (3 回まで)
@@ -970,8 +1007,18 @@ async fn recover_as<A: SheetApi>(
     now: DateTime<Utc>,
     boot: &str,
 ) -> Result<Recovery, WriteError> {
+    recover_with(api, now, boot, TAKEOVER_SETTLE).await
+}
+
+async fn recover_with<A: SheetApi>(
+    api: &A,
+    now: DateTime<Utc>,
+    boot: &str,
+    settle: Duration,
+) -> Result<Recovery, WriteError> {
     let mut tx = Tx::new(api, now);
     tx.boot = boot.to_string();
+    tx.settle = settle;
     tx.reload().await?;
     match tx.inspect(now).await? {
         Found::None => Ok(Recovery::NoLock),
@@ -2200,6 +2247,155 @@ mod tests {
         assert!(
             bad.is_empty(),
             "{} / {cases} 通りで元に戻らない: {:#?}",
+            bad.len(),
+            &bad[..bad.len().min(5)]
+        );
+    }
+
+    /// 時間のかかる偽のシート (1 つの起動から見た呼び出し)。読み書きに 0.1 秒、写しを含む batch の返事に `paste`、
+    /// `slow_put` 回目の印の書き込みだけ `put_delay` 遅れて入る (Google に 429 で待たされたことにする)
+    struct Slow<'a> {
+        inner: &'a Fake,
+        paste: Duration,
+        slow_put: usize,
+        put_delay: Duration,
+        puts: std::cell::Cell<usize>,
+    }
+
+    impl SheetApi for Slow<'_> {
+        async fn sheets(&self) -> Result<Vec<SheetMeta>, WriteError> {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            self.inner.sheets().await
+        }
+        async fn read(&self, title: &str) -> Result<Vec<Vec<Value>>, WriteError> {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            self.inner.read(title).await
+        }
+        async fn put(
+            &self,
+            title: &str,
+            first_row: usize,
+            rows: &[Vec<Value>],
+        ) -> Result<(), WriteError> {
+            self.puts.set(self.puts.get() + 1);
+            let wait = if self.puts.get() == self.slow_put {
+                self.put_delay
+            } else {
+                Duration::from_millis(100)
+            };
+            tokio::time::sleep(wait).await;
+            self.inner.put(title, first_row, rows).await
+        }
+        async fn batch(&self, requests: &[Value]) -> Result<Value, WriteError> {
+            let copies = requests.iter().any(|r| r.get("copyPaste").is_some());
+            let wait = if copies {
+                self.paste
+            } else {
+                Duration::from_millis(100)
+            };
+            // 写しは頼んだ直後に入り、返事が遅れて届く (返事を待つ間に、相手の起動が次の手を進める)
+            let r = self.inner.batch(requests).await;
+            tokio::time::sleep(wait).await;
+            r
+        }
+    }
+
+    #[test]
+    fn 貼り付けが遅く印の書き込みが遅れても欠けたまま戻したとは言わない() {
+        // レビューで見つかった条件: 2 つの起動が数秒の差で同じ残りを見つけ、片方の印の書き込みが 65 秒遅れ、
+        // 貼り付け 1 回が 5 秒の待ちより長い。待ちは本番と同じ 5 秒。時刻は止めた時計で進める
+        let mut cases = 0;
+        let mut bad: Vec<String> = Vec::new();
+        for crash in 1..=14 {
+            let seed = big();
+            *seed.refuse_copy_chars.borrow_mut() = Some(6_000);
+            *seed.refuse_dup_chars.borrow_mut() = Some(20_000);
+            let old = (seed.values("CS_取引"), seed.values("CS_日次状態"));
+            let plan = big_plan(&seed, "new");
+            *seed.dead_after.borrow_mut() = Some(crash);
+            if block(commit_with(&seed, &plan, now(), None, 3_000, 2_000.0)).is_ok() {
+                continue;
+            }
+            *seed.dead_after.borrow_mut() = None;
+            if !seed.tabs.borrow().contains_key(LOCK_TAB) {
+                continue;
+            }
+            set_lock_boot(&seed, "前の起動");
+            let done = {
+                let t = seed.tabs.borrow();
+                let rec: Value =
+                    serde_json::from_str(t[LOCK_TAB].values[0][0].as_str().unwrap()).unwrap();
+                rec["done"].as_bool().unwrap_or(false)
+            };
+            let want = if done {
+                (
+                    plan_values(&plan, "CS_取引"),
+                    plan_values(&plan, "CS_日次状態"),
+                )
+            } else {
+                old.clone()
+            };
+            for gap in [0u64, 1, 3, 6] {
+                for paste in [0u64, 4, 8, 12, 16, 20] {
+                    for slow_side in ["A", "B"] {
+                        for slow_put in 1..=4 {
+                            cases += 1;
+                            let f = copy_of(&seed);
+                            let side = |me: &str| Slow {
+                                inner: &f,
+                                paste: Duration::from_secs(paste),
+                                slow_put: if me == slow_side { slow_put } else { 0 },
+                                put_delay: Duration::from_secs(65),
+                                puts: Default::default(),
+                            };
+                            let (sa, sb) = (side("A"), side("B"));
+                            let later = now() + chrono::Duration::minutes(31);
+                            let settle = Duration::from_secs(5);
+                            let (a, b) = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .start_paused(true)
+                                .build()
+                                .unwrap()
+                                .block_on(async {
+                                    tokio::join!(recover_with(&sa, later, "A", settle), async {
+                                        tokio::time::sleep(Duration::from_secs(gap)).await;
+                                        recover_with(&sb, later, "B", settle).await
+                                    })
+                                });
+                            let got = (f.values("CS_取引"), f.values("CS_日次状態"));
+                            let said_restored =
+                                matches!(a, Ok(Recovery::RolledBack | Recovery::Cleaned))
+                                    || matches!(b, Ok(Recovery::RolledBack | Recovery::Cleaned));
+                            let lock_left = f.tabs.borrow().contains_key(LOCK_TAB);
+                            // 「戻した」と言ったのに欠けている、または控えとロックを消したのに欠けている
+                            if got != want && (said_restored || !lock_left) {
+                                bad.push(format!(
+                                    "crash={crash} gap={gap} paste={paste} slow={slow_side}{slow_put} a={a:?} b={b:?} lock={lock_left}"
+                                ));
+                                continue;
+                            }
+                            // 残ったら、次の見直し (別の起動 C) が片付けて元に戻る
+                            if lock_left {
+                                let _ =
+                                    block(recover_as(&f, now() + chrono::Duration::hours(3), "C"));
+                            }
+                            let got = (f.values("CS_取引"), f.values("CS_日次状態"));
+                            let names: Vec<String> = f.tabs.borrow().keys().cloned().collect();
+                            if got != want || names != ["CS_取引", "CS_日次状態", "他のタブ"]
+                            {
+                                bad.push(format!(
+                                    "あとで戻らない crash={crash} gap={gap} paste={paste} slow={slow_side}{slow_put} a={a:?} b={b:?} tabs={names:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cases > 500, "試した組み合わせが少ない: {cases}");
+        assert!(
+            bad.is_empty(),
+            "{} / {cases} 通りで欠けたまま: {:#?}",
             bad.len(),
             &bad[..bad.len().min(5)]
         );

@@ -4,9 +4,10 @@
 //! (それ以外は作って数えるだけ)。書き先は `CONSULTING_SPREADSHEET_ID` の専用のシートだけで、無いとき・
 //! `SPREADSHEET_ID` (今の共通のシート) と同じとき・書き先だけ別 (`CONSULTING_WRITE_SPREADSHEET_ID`) のときは始めない。
 //!
-//! 時刻: 日本時間の火〜土の 2:00〜2:30 に始める (Python の夜の更新は月〜金の 21:30 で、同じ夜を受け持つ)。
+//! 時刻: 日本時間の火〜土の 1:00〜2:30 に始める (Python の夜の更新は月〜金の 21:30 で、同じ夜を受け持つ)。
 //! 3:30〜5:00 はシートに書かない (朝 4:30 にコンサルKPI の台帳がシートを読むため)。読み取りと組み立ては 80 分か 3:05 の
-//! 早い方で打ち切り、書く段は 3:15 を過ぎたら次の表に進まず戻す。途中で止まった回の残りを戻すのも 3:30〜5:00 は待つ。
+//! 早い方で打ち切り、書く段は 3:15 を過ぎたら次の表に進まず戻す。途中で止まった回の残りを片付ける・戻すのを始めるのも
+//! 3:15 までで、3:15〜5:00 は待つ。1:00 に始めるので、失敗した夜も 2:30 までにやり直せる。
 //!
 //! やり直し: 間隔は前の回が終わった時刻から 15 分 (書いてはいけない理由で止めた回は 45 分)、1 晩 3 回まで。
 //! - 始める前にアプリのメモリを測り、上限まで `CONSULTING_SYNC_MEM_HEADROOM_MB` (既定 800MB) の空きが無ければ始めない
@@ -23,7 +24,7 @@
 //! 書かない表: `CS_メール履歴`・`CS_MTG実施日_メール由来` (C6 まで。`writer::HELD_UNTIL_C6`)、`CS_通話要約` (C6 が作る)、
 //! `CS_月次スナップショット` (台帳から作る。この更新では作らない)。
 //!
-//! 済んだかは `CS_日次状態` の「どこまで読んだか」(through) で決める。今日の 2:00 より後なら済み
+//! 済んだかは `CS_日次状態` の「どこまで読んだか」(through) で決める。今日の 1:00 より後なら済み
 //! (再起動しても流し直さない)。読み取りに失敗した取引を外して続ける Python の仕組みは無い。読み取りの
 //! 一時的な失敗は、HubSpot は 1 回の呼び出しで 6 回まで、段 (C1・C2・C4) ごとに 2 回まで (30 秒・90 秒あけて)、
 //! 周回で 3 回までやり直し、それでも駄目ならその夜は書かずに前の表のまま残す。
@@ -41,15 +42,16 @@ use crate::handlers::portal_test::google::GoogleSa;
 use crate::hubspot::{HubSpotClient, HubSpotError};
 
 pub const META: &str = "CS_メタ";
-const AT: (u32, u32) = (2, 0);
+const AT: (u32, u32) = (1, 0);
 /// これより後には始めない
 const LAST_START: (u32, u32) = (2, 30);
 /// 読み取りと組み立てはこの時刻で打ち切る (80 分より早ければ)
 const BUILD_END: (u32, u32) = (3, 5);
 /// 書く段はこの時刻を過ぎたら次の表に進まない (4:30 の台帳の前に終える)
 const WRITE_END: (u32, u32) = (3, 15);
-/// シートに書かない時間帯 (朝 4:30 に台帳がシートを読む)。この間は残りの戻しも待つ
-const NO_WRITE: ((u32, u32), (u32, u32)) = ((3, 30), (5, 0));
+/// 残りの片付け・戻しを始めない時間帯。3:30〜5:00 はシートに書かない (朝 4:30 に台帳がシートを読む) ので、
+/// 書く段の終わり (3:15) から待つ
+const NO_WRITE: ((u32, u32), (u32, u32)) = ((3, 15), (5, 0));
 /// やり直しの間隔 (前の回が終わった時刻から)
 const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
 /// 書いてはいけない理由で止めた回のあとの間隔
@@ -147,12 +149,12 @@ pub fn no_write_now(now: DateTime<FixedOffset>) -> bool {
     now.time() >= hm(NO_WRITE.0) && now.time() < hm(NO_WRITE.1)
 }
 
-/// 今が始めてよい時刻か (曜日・2:00〜2:30)
+/// 今が始めてよい時刻か (曜日・1:00〜2:30)
 pub fn in_window(now: DateTime<FixedOffset>) -> bool {
     runs_on(now.date_naive()) && now.time() >= hm(AT) && now.time() < hm(LAST_START)
 }
 
-/// `CS_日次状態` の through が今日の 2:00 より後なら済み
+/// `CS_日次状態` の through が今日の 1:00 より後なら済み
 pub fn done_today(through: &str, now: DateTime<FixedOffset>) -> bool {
     let Ok(t) = DateTime::parse_from_rfc3339(through) else {
         return false;
@@ -1061,7 +1063,7 @@ pub fn spawn_worker() {
     tracing::info!(
         live = cfg.live,
         temp_fs = super::temp_dir_fstype().as_deref().unwrap_or("-"),
-        "consulting sync: 定時の更新を始めます (火〜土 2:00〜2:30)"
+        "consulting sync: 定時の更新を始めます (火〜土 1:00〜2:30)"
     );
     // C3・C4 はスレッドをまたげない値 (RefCell) を持つので、専用のスレッドの 1 本の実行器で回す
     let spawned = std::thread::Builder::new()
@@ -1127,7 +1129,7 @@ async fn recover_lock(cfg: &Config, w: &mut Worker) {
 async fn tick(cfg: &Config, hubspot: &HubSpotClient, zoom: &ZoomClient, w: &mut Worker) {
     let Some(_guard) = Guard::take() else { return };
     let now = Utc::now().with_timezone(&jst());
-    // 戻すのもシートに書くので、3:30〜5:00 は待つ (時刻が過ぎたら次の周回で見る)
+    // 戻すのもシートに書くので、3:15〜5:00 は始めない (時刻が過ぎたら次の周回で見る)
     if w.recover_due
         .is_some_and(|t| t <= std::time::Instant::now())
         && !no_write_now(now)
@@ -1299,17 +1301,19 @@ mod tests {
         assert!(in_window(t("2026-12-24T02:10:00+09:00")));
         assert!(in_window(t("2026-12-24T02:29:00+09:00")));
         assert!(!in_window(t("2026-12-24T02:30:00+09:00")));
-        assert!(no_write_now(t("2026-12-24T03:30:00+09:00")));
+        assert!(no_write_now(t("2026-12-24T03:15:00+09:00")));
         assert!(no_write_now(t("2026-12-24T04:59:00+09:00")));
         assert!(!no_write_now(t("2026-12-24T05:00:00+09:00")));
-        assert!(!no_write_now(t("2026-12-24T03:29:00+09:00")));
-        assert!(!in_window(t("2026-12-24T01:59:00+09:00")));
+        assert!(!no_write_now(t("2026-12-24T03:14:00+09:00")));
+        assert!(in_window(t("2026-12-24T01:00:00+09:00")));
+        assert!(!in_window(t("2026-12-24T00:59:00+09:00")));
         assert!(
             !in_window(t("2026-12-28T02:10:00+09:00")),
             "月曜は動かさない"
         );
         let now = t("2026-12-24T02:30:00+09:00");
-        assert!(done_today("2026-12-24T02:05:00+09:00", now));
+        assert!(done_today("2026-12-24T01:05:00+09:00", now));
+        assert!(!done_today("2026-12-24T00:55:00+09:00", now));
         assert!(!done_today("2026-12-23T21:30:00+09:00", now));
         // 組み立ては 3:05、書く段は 3:15 まで (3:30〜5:00 は書かない)
         let u = |s: &str| t(s).with_timezone(&Utc);
