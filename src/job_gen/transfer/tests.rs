@@ -1625,6 +1625,11 @@ fn aidem_required_items_and_forms_must_be_fixed() {
     assert!(stops("求人タイトル", "未経験から始める").contains("【職種名】"));
     assert!(stops("VAL10", "見本市見本町1-2").contains("都道府県"));
     assert!(stops("VAL25", "午前9時〜午後6時").contains("24 時間"));
+    for value in ["1", "掲載", "非掲載ではない"] {
+        assert!(!stops("掲載フラグ", value).is_empty(), "{value}");
+    }
+    assert!(stops("掲載フラグ", "1").contains("「非掲載」にしてください"));
+    assert_eq!(stops("掲載フラグ", "0"), "");
     assert_eq!(stops("VAL10", "千葉県見本市見本町1-2"), "");
     assert!(made("aidem", &s).0["求人タイトル"].starts_with("【倉庫内の仕分けスタッフ】"));
 }
