@@ -377,6 +377,14 @@ async fn run_minutes_trial(list: &str, out: &str) {
         already
     );
     let before = mm.weekly_remaining_percent().await;
+    // 試しは、1 週間の枠の残りが読めて、下限以上のときだけ始める
+    if !before.is_some_and(|p| p >= mm.min_weekly_pct()) {
+        println!(
+            "[minutes trial] 始めません: 1 週間の枠の残り {before:?} % (下限 {} %)",
+            mm.min_weekly_pct()
+        );
+        return;
+    }
     let z = mtg::ledger::Z {
         zoom: &zoom,
         requests: std::sync::atomic::AtomicU32::new(0),
