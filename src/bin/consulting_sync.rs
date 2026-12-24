@@ -115,6 +115,10 @@ async fn main() {
         );
         return;
     }
+    if let Some(file) = value("--mail-llm-replay") {
+        mail_llm_replay(&file);
+        return;
+    }
     if let Some(ledger) = value("--call-summary-replay") {
         let Some(out) = value("--replay-out") else {
             eprintln!("--replay-out (出力のフォルダ) が要ります");
@@ -1026,6 +1030,7 @@ async fn run_c3(
         chrono::Utc::now(),
         internal,
         &[],
+        None,
     )
     .await
     {
@@ -1729,4 +1734,51 @@ async fn call_summary_replay(ledger: &str, out: &str, n: usize) {
         "{}",
         serde_json::to_string_pretty(&tally).unwrap_or_default()
     );
+}
+
+/// メールの種類の読みの突き合わせ (呼ばない)。1 行 1 つの JSON:
+/// `{"mail": {id, subject, text, ts, direction}}` なら指示の文の SHA-256 を、
+/// `{"raw": 答え, "ts": 送信時刻}` なら答えの検査の結果を出す
+fn mail_llm_replay(file: &str) {
+    use rust_dashboard::consulting_sync::mail::llm;
+    use serde_json::{json, Value};
+    let text = std::fs::read_to_string(file).unwrap_or_else(|e| {
+        eprintln!("{file} が読めません: {e}");
+        std::process::exit(2)
+    });
+    let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if let Some(m) = v.get("mail") {
+            let (id, subject, body, ts, dir) = (
+                s(m, "id"),
+                s(m, "subject"),
+                s(m, "text"),
+                s(m, "ts"),
+                s(m, "direction"),
+            );
+            let mail = llm::Mail {
+                id: &id,
+                subject: &subject,
+                text: &body,
+                ts: &ts,
+                direction: &dir,
+            };
+            let prompt = format!("{}{}", llm::PROMPT, llm::mail_text(&mail));
+            println!(
+                "{}",
+                json!({"id": id, "prompt_sha256": sha256_hex(prompt.as_bytes()),
+                                   "hash": llm::body_hash(&subject, &body)})
+            );
+        } else if let Some(Value::Object(raw)) = v.get("raw") {
+            let sent = rust_dashboard::consulting_sync::mail::text::parse_ts(&s(&v, "ts"))
+                .map(|t| t.date_naive());
+            match llm::check(raw, sent) {
+                Ok(o) => println!("{}", json!({"ok": o})),
+                Err(e) => println!("{}", json!({"err": e})),
+            }
+        }
+    }
 }

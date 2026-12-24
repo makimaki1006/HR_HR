@@ -436,6 +436,7 @@ pub async fn build_c4(
         input.now,
         input.internal_domains.clone(),
         &lo.ledger,
+        input.minutes.as_ref().map(|r| r.mm),
     )
     .await?;
 

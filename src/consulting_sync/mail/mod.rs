@@ -15,6 +15,7 @@
 //! は写していない。失敗したら段ごと止める。
 
 pub mod ev;
+pub mod llm;
 pub mod names;
 pub mod resolver;
 pub mod text;
@@ -930,6 +931,8 @@ pub async fn build_c3(
     now: DateTime<Utc>,
     internal_domains: Vec<String>,
     ledger: &[Value],
+    // C6: MiniMax でメールの種類と日付を新しく読む (無ければ前の夜の読みを引き継ぐだけ)
+    mm: Option<&crate::consulting_sync::ai::MiniMax>,
 ) -> Result<C3Outcome, C3Error> {
     let started = Instant::now();
     let hs = Hs {
@@ -1123,13 +1126,42 @@ pub async fn build_c3(
     })
     .map_err(C3Error::Stopped)?;
     super::mark("c3.signals.file");
+    // 前の夜の読みと中身が違うメールを MiniMax で新しく読む (C6。Python の `llm_kind.read_changed`)
+    let mut fresh: HashMap<String, Value> = HashMap::new();
+    if let (true, Some(mm)) = (llm, mm) {
+        let todo: Vec<llm::Mail> = objects
+            .iter()
+            .filter(|(mid, o)| {
+                available.contains(mid)
+                    && signals
+                        .get(mid)
+                        .and_then(|p| kept_llm(&p.line, &o.subject, &o.text))
+                        .is_none()
+            })
+            .take(llm::night_limit())
+            .map(|(mid, o)| llm::Mail {
+                id: mid,
+                subject: &o.subject,
+                text: &o.text,
+                ts: &o.ts,
+                direction: &o.direction,
+            })
+            .collect();
+        super::mark("c3.llm");
+        fresh = llm::read_changed(mm, &todo).await.into_iter().collect();
+        out.stats.insert(
+            "メールの種類を新しく読んだメール".into(),
+            format!("{} / {}", fresh.len(), todo.len()),
+        );
+    }
     for (mid, o) in &objects {
         let mut s = signal(mid, &o.subject, &o.text, &o.ts, &o.direction);
-        // 中身が同じなら前の夜の MiniMax の読みを引き継ぐ (Python は追っているメールだけ。新しくは読まない)
+        // 中身が同じなら前の夜の MiniMax の読みを引き継ぎ、違えばこの夜に読んだもの (Python は追っているメールだけ)
         if llm && available.contains(mid) {
             let kept = signals
                 .get(mid)
-                .and_then(|p| kept_llm(&p.line, &o.subject, &o.text));
+                .and_then(|p| kept_llm(&p.line, &o.subject, &o.text))
+                .or_else(|| fresh.remove(mid));
             if let (Some(k), Some(m)) = (kept, s.as_object_mut()) {
                 m.insert("_llm".into(), k);
             }
