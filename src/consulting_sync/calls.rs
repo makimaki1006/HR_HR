@@ -591,7 +591,7 @@ fn retry_pending_from(rr: Option<&str>) -> Result<BTreeMap<String, String>, Stri
 }
 
 /// C2 を作る (書かない)。`deals` は同じ回の C1 の `CS_取引`、`previous` は前回の表 (通話明細と `CS_メタ`)。
-/// `consultant` は取引の今のコンサル担当 (取引 ID → owner ID)。`since` は検索の開始日 (日本時間)
+/// `since` は検索の開始日 (日本時間)
 pub async fn build_c2(
     client: &HubSpotClient,
     zoom: &ZoomClient,
@@ -712,7 +712,9 @@ pub async fn build_c2(
     out.stats
         .insert("検索で見つけた電話".into(), objects.keys.len().to_string());
 
-    // 2) 取引の側から電話を引く (後から取引に結び付いた電話)
+    // 2) 取引の側から電話を引く (後から取引に結び付いた電話)。取引に付いた電話と、取引の担当者 (コンタクト) に
+    // 付いた電話だけ。会社にだけ付いた電話は使わない (2026-12-24、Python の夜の更新と同じ)。HubSpot はメールの
+    // ドメインなどで会社を結ぶので、同じ会社の別拠点・グループの別会社への電話が付くため
     let by_id: HashMap<&str, &PDeal> = deals.iter().map(|d| (d.id.as_str(), d)).collect();
     let today_s = today.to_string();
     let tracked = sorted(
@@ -726,21 +728,6 @@ pub async fn build_c2(
     let contacts = hs.assoc("deals", "contacts", &tracked).await?;
     let contact_ids = sorted(contacts.values().flatten().cloned().collect());
     let contact_calls = hs.assoc("contacts", "calls", &contact_ids).await?;
-    let companies = hs.assoc("deals", "companies", &tracked).await?;
-    let mut deals_of: HashMap<String, HashSet<String>> = HashMap::new();
-    for (d, cos) in &companies {
-        for co in cos {
-            deals_of.entry(co.clone()).or_default().insert(d.clone());
-        }
-    }
-    let single = sorted(
-        deals_of
-            .iter()
-            .filter(|(_, ds)| ds.len() == 1)
-            .map(|(co, _)| co.clone())
-            .collect(),
-    );
-    let company_calls = hs.assoc("companies", "calls", &single).await?;
     let mut pairs: HashSet<(String, String)> = HashSet::new();
     for (d, cs) in &direct {
         for c in cs {
@@ -754,13 +741,6 @@ pub async fn build_c2(
             }
         }
     }
-    let mut by_company: HashSet<(String, String)> = HashSet::new();
-    for co in &single {
-        let d = deals_of[co].iter().next().cloned().unwrap_or_default();
-        for c in company_calls.get(co).into_iter().flatten() {
-            by_company.insert((c.clone(), d.clone()));
-        }
-    }
     let ci = old.cols.iter().position(|c| c == "call_id");
     let sheet_calls: HashSet<&str> = old
         .rows
@@ -770,7 +750,6 @@ pub async fn build_c2(
     let want = sorted(
         pairs
             .iter()
-            .chain(by_company.iter())
             .map(|(c, _)| c.clone())
             .filter(|c| !sheet_calls.contains(c.as_str()) && !objects.map.contains_key(c))
             .collect(),
@@ -786,23 +765,6 @@ pub async fn build_c2(
             found.insert(r.id.clone(), props_of(&r.properties));
         }
     }
-    // コンサル担当 (会社にだけ付いた電話を、その取引の担当がかけたときだけ足す)
-    let consultant: HashMap<String, String> = {
-        let mut m = HashMap::new();
-        for chunk in tracked.chunks(100) {
-            let ids = chunk.to_vec();
-            let recs = hs
-                .retry(|| client.batch_read("deals", &ids, &["consultant"]))
-                .await?;
-            complete("取引", &ids, &recs)?;
-            for r in recs {
-                if let Some(Some(v)) = r.properties.get("consultant") {
-                    m.insert(r.id.clone(), v.clone());
-                }
-            }
-        }
-        m
-    };
     let in_contract = |cid: &str, did: &str| -> bool {
         let ts = found
             .map
@@ -817,36 +779,11 @@ pub async fn build_c2(
             .unwrap_or_else(|| "9999".into());
         head10(ts) >= start.as_str()
     };
-    let mut keep: HashSet<String> = pairs
+    let keep: HashSet<String> = pairs
         .iter()
         .filter(|(c, d)| found.map.contains_key(c) && in_contract(c, d))
         .map(|(c, _)| c.clone())
         .collect();
-    let mut company_links: HashMap<String, HashSet<String>> = HashMap::new();
-    for (c, d) in &by_company {
-        let Some(p) = found.map.get(c) else { continue };
-        if !in_contract(c, d) {
-            continue;
-        }
-        let who = consultant
-            .get(d)
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .or_else(|| {
-                by_id
-                    .get(d.as_str())
-                    .map(|x| x.owner.clone())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_else(|| "-".into());
-        if p.get("hubspot_owner_id").map(String::as_str).unwrap_or("") == who {
-            company_links
-                .entry(c.clone())
-                .or_default()
-                .insert(d.clone());
-            keep.insert(c.clone());
-        }
-    }
     let mut n_backfill = 0;
     for (k, v) in found.iter() {
         if keep.contains(k) {
@@ -871,7 +808,6 @@ pub async fn build_c2(
         for c in contacts2.get(cid).into_iter().flatten() {
             targets.extend(c2d.get(c).into_iter().flatten());
         }
-        targets.extend(company_links.get(cid).into_iter().flatten());
         let mut targets: Vec<&String> = targets
             .into_iter()
             .filter(|t| valid.contains(t.as_str()))

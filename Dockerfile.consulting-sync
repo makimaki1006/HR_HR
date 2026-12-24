@@ -1,0 +1,93 @@
+# ===== コンサルKPI の夜の更新だけを動かすイメージ (Render の cron job 用) =====
+# 夜だけ別の機械で動かす (docs/consulting_nightly_in_app.md §12)。アプリ本体のイメージ (Dockerfile) とは別に作る。
+# builder の COPY は Dockerfile と同じでなければならない (include_str! の入力が欠けるとビルドが失敗する)。
+# scripts/test_check_docker_context.py の test_consulting_sync_builder_matches_app が、2 つの COPY の並びが同じかを CI で確かめる。
+# Dockerfile の builder の COPY を直したら、ここも同じに直す。
+#
+# 画面・React・PDF・DB は使わないので入れない。
+
+FROM rust:1.98-slim-bookworm AS builder
+
+# ビルドに必要なシステムライブラリ
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config \
+    libssl-dev \
+    build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# ---- 依存クレートだけを先にビルドする層 ----
+# Cargo.toml / Cargo.lock が変わらない限り、この RUN はキャッシュに乗る。
+# ソースを 1 文字直しただけで 312 個の依存クレートを再ビルドしないための層。
+#
+# 仕組み: 中身が空の src/main.rs と src/lib.rs を置いて依存だけコンパイルする。
+#   - src/bin/ を置かないので、cargo のターゲット自動検出には何も引っかからない
+#   - ビルド対象を --bin consulting_sync に固定しているが、依存だけを作るのでダミーはこの 2 つで足りる
+#     (cargo-chef を使わずに済むのはこのため。複数バイナリを全部ビルドするなら
+#      ダミーも全部用意する必要があり、その場合は cargo-chef の方が向く)
+#   - 最後の cargo clean -p はダミー本体の成果物だけを捨てる。依存 312 個は残る。
+#     これをやらないと、COPY したソースの mtime がダミーのビルド時刻より古い場合に
+#     cargo が「変更なし」と誤判定し、空のダミーバイナリをそのまま出荷してしまう。
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir -p src \
+    && echo 'fn main() {}' > src/main.rs \
+    && : > src/lib.rs \
+    && cargo build --release --locked --bin consulting_sync \
+    && cargo clean --release -p rust_dashboard \
+    && rm -rf src
+
+# ---- アプリ本体 ----
+# ソースコード + テンプレート（include_str!がコンパイル時に参照）
+COPY src/ src/
+# HRハッカー本文の列順をフロントと共有（include_str! の入力）
+COPY frontend/src/screens/job-copy/hrhCopyColumns.json frontend/src/screens/job-copy/hrhCopyColumns.json
+COPY frontend/src/screens/job-copy/manualEditPolicy.json frontend/src/screens/job-copy/manualEditPolicy.json
+COPY frontend/src/screens/job-copy/hrhCodeLabels.json frontend/src/screens/job-copy/hrhCodeLabels.json
+COPY templates/ templates/
+# include_str! で driver/data.rs が wage_census → 国勢調査中分類のマッピングを参照
+COPY data/wage_census_to_occupation_middle_map.json data/wage_census_to_occupation_middle_map.json
+COPY data/minimum_wage_rates.csv data/minimum_wage_rates.csv
+# include_str! で media_engine/handlers.rs がキーワード需要ビューアの UI を埋め込む
+COPY static/keywords.html static/keywords.html
+# include_str! で job_gen が求人票生成 UI と知識データ (NGワード/職種知識) を埋め込む
+COPY static/jobgen.html static/jobgen.html
+COPY static/jobgen_competitive_beta.html static/jobgen_competitive_beta.html
+COPY static/jobgen_applicant_journey_beta.html static/jobgen_applicant_journey_beta.html
+COPY assets/ assets/
+# include_str! で採用提案の試作モックページを埋め込む
+COPY static/proposal_mock.html static/proposal_mock.html
+# include_str! で競合調査ダッシュボードのCSS・タブ操作を埋め込む
+COPY static/css/competitor-dashboard.css static/css/competitor-dashboard.css
+COPY static/js/competitor-tabs.js static/js/competitor-tabs.js
+# 競合調査のキーワード図の再描画 (competitor_report.rs が include_str! で埋め込む。2026-10-06 #79 で追加。
+# ここに無いと Render のビルドだけが「ファイルが無い」で失敗する。ローカルと CI はリポジトリ全体があるので通る)
+COPY static/js/competitor-keywords.js static/js/competitor-keywords.js
+COPY scripts/pdf/render.cjs scripts/pdf/render.cjs
+
+# lib は -j 1 で作る (Dockerfile と同じ理由。Render のビルド機の上限 8GB に収める)。
+RUN touch src/main.rs src/lib.rs \
+    && cargo build --release --locked -j 1 --lib \
+    && cargo build --release --locked -j 4 --bin consulting_sync
+
+# ===== ランタイムステージ =====
+FROM debian:bookworm-slim
+
+# 証明書の束は Dockerfile と同じ版以上にする (2026-10-23 の eMudhra への対策)。
+ARG CA_REFRESH=2026-10-23
+RUN echo "ca-certificates refresh: ${CA_REFRESH}" && apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    libssl3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && v="$(dpkg-query -W -f='${Version}' ca-certificates)" && echo "ca-certificates ${v}" \
+    && dpkg --compare-versions "${v}" ge "20250419~deb12u2"
+
+WORKDIR /app
+COPY --from=builder /app/target/release/consulting_sync .
+
+ENV RUST_LOG=info
+# アプリと同じ (解放したメモリを OS に返しやすくする)
+ENV GLIBC_TUNABLES=glibc.malloc.tcache_count=0
+
+# 済むか 3:15 を過ぎたら終わる。終わりの番号: 0 = 済んだ・動かない日、1 = できなかった、2 = 設定が足りない
+CMD ["./consulting_sync", "--cron-night"]

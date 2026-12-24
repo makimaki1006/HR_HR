@@ -9,6 +9,7 @@ pub mod deals;
 pub mod history;
 pub mod mail;
 pub mod mtg;
+pub mod night_log;
 pub mod nightly;
 pub mod pyfmt;
 pub mod renewal;

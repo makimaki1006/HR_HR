@@ -553,12 +553,14 @@ async fn search_changed(
     Ok(out)
 }
 
-/// 取引 → メール (取引・その担当者 (コンタクト)・会社に付いたもの。Python の `fetch_assoc`)
+/// 取引 → メール (取引・その担当者 (コンタクト) に付いたもの。Python の `fetch_assoc`)。
+/// `shown` は前の夜のシートに出ている (取引 → メール) の組 (会社にだけ付いたメールは、この組だけ残す)
 async fn fetch_assoc(
     hs: &Hs<'_>,
     deal_ids: &[String],
     starts: &HashMap<String, String>,
     today: &str,
+    shown: &HashMap<String, HashSet<String>>,
 ) -> Result<BTreeMap<String, BTreeSet<String>>, C3Error> {
     let mut graph = hs.assoc("deals", "emails", deal_ids).await?;
     let contacts = hs.assoc("deals", "contacts", deal_ids).await?;
@@ -576,31 +578,39 @@ async fn fetch_assoc(
             e.extend(contact_mail.get(c).into_iter().flatten().cloned());
         }
     }
-    let companies = hs.assoc("deals", "companies", deal_ids).await?;
-    let mut deals_of: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (did, cos) in &companies {
-        for co in cos {
-            deals_of.entry(co.clone()).or_default().insert(did.clone());
-        }
-    }
-    let single: Vec<String> = deals_of
+    // 会社にだけ付いたメール (取引にもコンタクトにも付いていない) は新しく付けない (2026-12-24、Python の夜の
+    // 更新と同じ)。HubSpot はドメインで会社を結ぶので、グループの別会社や別拠点のメールが付く。
+    // 前の夜までに付けてシート (CS_メール履歴) に出ている組だけは、黙って消えないよう残す
+    let with_shown: Vec<String> = deal_ids
         .iter()
-        .filter(|(_, ds)| ds.len() == 1)
-        .map(|(c, _)| c.clone())
+        .filter(|d| shown.contains_key(d.as_str()))
+        .cloned()
         .collect();
-    let company_mail = hs.assoc("companies", "emails", &single).await?;
+    let companies = hs.assoc("deals", "companies", &with_shown).await?;
+    let cos: Vec<String> = companies
+        .values()
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let company_mail = hs.assoc("companies", "emails", &cos).await?;
     let mut extra: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for co in &single {
-        let did = deals_of[co].iter().next().expect("1 件").clone();
-        let have = graph.get(&did).cloned().unwrap_or_default();
-        extra.entry(did).or_default().extend(
-            company_mail
-                .get(co)
-                .into_iter()
-                .flatten()
-                .filter(|m| !have.contains(*m))
-                .cloned(),
-        );
+    for (did, cs) in &companies {
+        let have = graph.get(did).cloned().unwrap_or_default();
+        let Some(seen) = shown.get(did.as_str()) else {
+            continue;
+        };
+        for co in cs {
+            extra.entry(did.clone()).or_default().extend(
+                company_mail
+                    .get(co)
+                    .into_iter()
+                    .flatten()
+                    .filter(|m| seen.contains(m.as_str()) && !have.contains(*m))
+                    .cloned(),
+            );
+        }
     }
     let start_of = |did: &str| starts.get(did).map(String::as_str).unwrap_or("9999");
     let pre: Vec<String> = graph
@@ -856,7 +866,24 @@ pub async fn build_c3(
         .collect();
     let changed = search_changed(&hs, since, now).await?;
     let valid_v: Vec<String> = valid.iter().cloned().collect();
-    let graph = fetch_assoc(&hs, &valid_v, &starts, &today_s).await?;
+    // 前の夜のシートに出ている (取引 → メール) の組
+    let mut shown: HashMap<String, HashSet<String>> = HashMap::new();
+    {
+        let t = prev(TAB_HISTORY);
+        let (di, mi) = (
+            t.cols.iter().position(|c| c == "deal_id"),
+            t.cols.iter().position(|c| c == "mail_id"),
+        );
+        if let (Some(di), Some(mi)) = (di, mi) {
+            for r in &t.rows {
+                if let (Some(d), Some(m)) = (r.get(di), r.get(mi)) {
+                    shown.entry(d.clone()).or_default().insert(m.clone());
+                }
+            }
+        }
+    }
+    let graph = fetch_assoc(&hs, &valid_v, &starts, &today_s, &shown).await?;
+    drop(shown);
     let mut newly: BTreeSet<String> = BTreeSet::new();
     for (did, mids) in &graph {
         let old: HashSet<&String> = old_graph.get(did).into_iter().flatten().collect();
