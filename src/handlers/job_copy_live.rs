@@ -413,7 +413,9 @@ impl JobReadService {
         valid_id(id)?;
         let mut query = vec![("limit", "100".into())];
         if let Some(after) = after {
-            valid_id(after)?;
+            if after.is_empty() {
+                return Err(fail("association_paging_invalid"));
+            }
             query.push(("after", after.into()));
         }
         let data = self
@@ -459,7 +461,8 @@ impl JobReadService {
         let mut ids = BTreeSet::new();
         let mut after = None;
         let mut seen = BTreeSet::new();
-        for _ in 0..20 {
+        // 件数では打ち切らない。同じ続きの印が 2 度返ったら誤りとして止める。
+        loop {
             let (page, next) = self.associations(from, id, to, after.as_deref()).await?;
             ids.extend(page);
             match next {
@@ -468,10 +471,6 @@ impl JobReadService {
                 _ => return Err(fail("association_paging_invalid")),
             }
         }
-        Err(ReadError(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "association_scope_too_large",
-        ))
     }
     async fn batch(
         &self,
