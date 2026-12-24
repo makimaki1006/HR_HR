@@ -115,6 +115,15 @@ async fn main() {
         );
         return;
     }
+    if let Some(ledger) = value("--call-summary-replay") {
+        let Some(out) = value("--replay-out") else {
+            eprintln!("--replay-out (出力のフォルダ) が要ります");
+            std::process::exit(2)
+        };
+        let n = value("--n").and_then(|v| v.parse().ok()).unwrap_or(30);
+        call_summary_replay(&ledger, &out, n).await;
+        return;
+    }
     if let Some(dump) = value("--call-summary-targets") {
         call_summary_targets(&dump, value("--have").as_deref());
         return;
@@ -291,6 +300,8 @@ async fn run_nightly(
         ai: false,
         mtg_limit: 0,
         mtg_workers: 1,
+        call_limit: 0,
+        call_workers: 1,
     };
     let api = writer::GoogleSheets::new(sa, id);
     // 突き合わせ用 (書かない回だけ): 台帳のタブ 4 つを別のシートから読む。
@@ -1599,4 +1610,123 @@ fn call_summary_targets(dump: &str, have: Option<&str>) {
     for c in &sel {
         println!("{}\t{}\t{}", c.call_id, c.deal_ids.join(","), c.ts);
     }
+}
+
+/// 保存済みの通話の要約の台帳から、要約できた電話と、検査で捨てた電話を `n` 件ずつ選び、文字起こしを Zoom から
+/// 読み直して (読むだけ) Rust で作り直す。番号付きの本文・指示の文の長さ・検査で捨てた理由を比べる (AI は呼ばない)。
+/// `out` に文字起こし (`<call_id>.json`) と、Rust の結果 (`rust.json`) を置く (実データ。比べたら消す)
+async fn call_summary_replay(ledger: &str, out: &str, n: usize) {
+    use rust_dashboard::consulting_sync::call_summary as cs;
+    use serde_json::{json, Value};
+    let Some(zoom) = rust_dashboard::crm::talk_review::zoom::ZoomClient::from_env() else {
+        eprintln!("Zoom の鍵が未設定");
+        std::process::exit(2)
+    };
+    let text = std::fs::read_to_string(ledger).unwrap_or_else(|e| {
+        eprintln!("{ledger} が読めません: {e}");
+        std::process::exit(2)
+    });
+    let done = cs::load_done(&text);
+    let mut ids: Vec<&String> = done.keys().collect();
+    ids.sort();
+    // 決まった並べ方で混ぜる (呼ぶたびに同じ件)
+    ids.sort_by_key(|k| {
+        use sha2::Digest;
+        format!(
+            "{:x}",
+            sha2::Sha256::digest(format!("20261225:{k}").as_bytes())
+        )
+    });
+    let pick = |st: &str| -> Vec<&String> {
+        ids.iter()
+            .copied()
+            .filter(|k| {
+                let r = &done[*k];
+                r.get("status").and_then(Value::as_str) == Some(st)
+                    && r.get("recording_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                    && (st != "ok" || r.get("attempts").and_then(Value::as_i64) == Some(1))
+            })
+            .take(n)
+            .collect()
+    };
+    let chosen: Vec<&String> = pick("ok")
+        .into_iter()
+        .chain(pick("invalid_output"))
+        .collect();
+    std::fs::create_dir_all(out).ok();
+    let mut res = Vec::new();
+    let mut tally: std::collections::BTreeMap<String, u64> = Default::default();
+    let mut add = |k: &str| *tally.entry(k.to_string()).or_default() += 1;
+    for cid in chosen {
+        let r = &done[cid];
+        let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let call = cs::Call {
+            call_id: cid.clone(),
+            ts: s("ts"),
+            duration: r.get("duration_sec").cloned().unwrap_or(json!(0)),
+            recording_id: s("recording_id"),
+            direction: s("direction"),
+            deal_ids: vec![],
+        };
+        let tl = match cs::fetch_timeline(&zoom, &call.recording_id).await {
+            cs::Fetched::Timeline(t) => t,
+            _ => {
+                add("文字起こしを読めなかった");
+                continue;
+            }
+        };
+        std::fs::write(
+            format!("{out}/{cid}.json"),
+            serde_json::to_string(&tl).unwrap_or_default(),
+        )
+        .ok();
+        let (utt, numbered, chars) = cs::speakers_and_lines(&tl);
+        let prompt = cs::build_prompt(&call, &numbered);
+        let mut item = json!({"call_id": cid, "status": s("status"),
+            "n_utterances": utt.len(), "chars": chars, "prompt_chars": prompt.chars().count(),
+            "numbered_sha256": sha256_hex(numbered.as_bytes()), "prompt_sha256": sha256_hex(prompt.as_bytes())});
+        let same = |k: &str, v: u64| r.get(k).and_then(Value::as_u64) == Some(v);
+        add(
+            if same("n_utterances", utt.len() as u64) && same("chars", chars as u64) {
+                "発話数と文字数_保存と同じ"
+            } else {
+                "発話数と文字数_保存と違う"
+            },
+        );
+        if s("status") == "ok" {
+            add(if same("prompt_chars", prompt.chars().count() as u64) {
+                "指示の文の長さ_保存と同じ"
+            } else {
+                "指示の文の長さ_保存と違う"
+            });
+        }
+        if s("status") == "invalid_output" {
+            match serde_json::from_str::<Value>(&s("raw")) {
+                Ok(Value::Object(raw)) => {
+                    let why = cs::validate(&raw, Some(&numbered.to_lowercase()))
+                        .err()
+                        .unwrap_or_default();
+                    item["rust_reason"] = json!(why);
+                    add(if why == s("reason") {
+                        "捨てた理由_保存と同じ"
+                    } else {
+                        "捨てた理由_保存と違う"
+                    });
+                }
+                _ => add("捨てた答えが切れていて読めない"),
+            }
+        }
+        res.push(item);
+    }
+    std::fs::write(
+        format!("{out}/rust.json"),
+        serde_json::to_string(&res).unwrap_or_default(),
+    )
+    .ok();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&tally).unwrap_or_default()
+    );
 }
