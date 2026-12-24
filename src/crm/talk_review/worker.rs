@@ -2241,7 +2241,7 @@ mod tests {
         }
         async fn find_caller(&self, number: &str, _: i64) -> Result<Option<String>, ZoomError> {
             match number {
-                "03-1111-2222" => Ok(Some("Kubo@X".into())),
+                "03-1111-2222" => Ok(Some("Kono@X".into())),
                 "03-3333-4444" => Ok(Some("outsider@x".into())),
                 "err" => Err(ZoomError::Transient("x".into())),
                 "gone" => Err(ZoomError::Gone),
@@ -2699,15 +2699,15 @@ mod tests {
     async fn rows_go_to_the_zoom_caller_not_the_hubspot_owner() {
         let z = FakeZoom(Ok(vec![]));
         let m: HashMap<String, String> = [
-            ("kubo@x".to_string(), "11".to_string()),
-            ("aikawa@x".to_string(), "22".to_string()),
+            ("kono@x".to_string(), "11".to_string()),
+            ("otsuno@x".to_string(), "22".to_string()),
         ]
         .into();
         let who = |n: Option<&'static str>| {
             let (z, m) = (&z, &m);
             async move { caller_owner(z, "22", n, 0, m).await }
         };
-        // HubSpot では相川さん (22) の名前でも、Zoom でかけたのは久保さん (11)。メールの大小文字は区別しない
+        // HubSpot では乙野さん (22) の名前でも、Zoom でかけたのは甲野さん (11)。メールの大小文字は区別しない
         assert_eq!(who(Some("03-1111-2222")).await, Ok("11".into()));
         // かけた人が担当者に居ない・Zoom に見つからない・番号が無い・通話が消えた → HubSpot の担当者のまま
         assert_eq!(who(Some("03-3333-4444")).await, Ok("22".into()));

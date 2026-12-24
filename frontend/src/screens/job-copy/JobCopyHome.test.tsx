@@ -325,7 +325,7 @@ it('担当者を集計している間もカードと顧客の検索欄を表示�
 });
 
 it('サマリーは、ホームが準備中で担当者の一覧が無い間、選択欄の代わりに準備中の 1 行を出す', async () => {
-  window.history.replaceState(null, '', '/app/job-copy?owner=314945657&owner_field=consultant');
+  window.history.replaceState(null, '', '/app/job-copy?owner=314000001&owner_field=consultant');
   api.mockResolvedValue({ ok: true, data: { status: 'preparing' } });
   renderHome();
   await act(() => Promise.resolve());
