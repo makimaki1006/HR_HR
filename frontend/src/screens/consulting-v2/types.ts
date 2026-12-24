@@ -228,6 +228,8 @@ export interface DetailEvent {
     summary?: string | null;
     next_action?: string | null;
     concern?: string | null;
+    /** 要約を作れなかった通話だけに入る文字起こしの全文（電話番号などは伏せてある）。 */
+    transcript?: string | null;
     model?: string | null;
     generated_at?: string | null;
   } | null;

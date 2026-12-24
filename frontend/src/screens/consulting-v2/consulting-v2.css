@@ -120,6 +120,7 @@
 .cv2-pairs dd { margin: 0; line-height: 1.7; }
 .cv2-long summary { cursor: pointer; }
 .cv2-long div { margin-top: 6px; white-space: pre-wrap; }
+.cv2-transcript > div { max-height: 24em; overflow: auto; }
 .cv2-goals { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
 .cv2-goals ul { margin: 0; padding-left: 20px; }
 
