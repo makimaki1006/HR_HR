@@ -2303,88 +2303,102 @@ async fn ai_trial(file: &str, out: &str, caps: &str) {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let got: Value = match stage {
-                "minutes" => {
-                    let row = it.get("row").cloned().unwrap_or(Value::Null);
-                    let cfg = minutes::MinutesConfig {
-                        limit: 1,
-                        workers: 1,
-                        stop_at: None,
-                        hard_stop: None,
-                        capture: false,
-                    };
-                    let mo = minutes::run(&z, &mm, vec![row], &cfg).await;
-                    json!({
-                        "results": mo.results,
-                        "failures": mo.failures,
-                        "skipped": mo.skipped,
-                        "stopped": mo.stopped,
-                    })
-                }
-                "calls" => {
-                    let c = it.get("call").cloned().unwrap_or(Value::Null);
-                    let call = cs::Call {
-                        call_id: s(&c, "call_id"),
-                        ts: s(&c, "ts"),
-                        duration: c.get("duration_sec").cloned().unwrap_or(json!(0)),
-                        recording_id: s(&c, "recording_id"),
-                        direction: s(&c, "direction"),
-                        deal_ids: vec![],
-                    };
-                    let (rec, _) = cs::summarize_one(&call, None, &zoom, &mm).await;
-                    Value::Object(rec)
-                }
-                "mail" => {
-                    let m = it.get("mail").cloned().unwrap_or(Value::Null);
-                    let (mid, sub, text, ts, dir) = (
-                        s(&m, "id"),
-                        s(&m, "subject"),
-                        s(&m, "text"),
-                        s(&m, "ts"),
-                        s(&m, "direction"),
-                    );
-                    let mail = llm::Mail {
-                        id: &mid,
-                        subject: &sub,
-                        text: &text,
-                        ts: &ts,
-                        direction: &dir,
-                    };
-                    llm::read_mail(&mm, &mail)
-                        .await
-                        .map(Value::Object)
-                        .unwrap_or(Value::Null)
-                }
-                "classify" | "identify" => {
-                    let row = it.get("row").cloned().unwrap_or(Value::Null);
-                    let r = if stage == "classify" {
-                        A::classify_one(&mm, &texts, &row).await
-                    } else {
-                        A::identify_one(&mm, &texts, &row).await
-                    };
-                    r.map(Value::Object).unwrap_or_else(fail)
-                }
-                _ => {
-                    let row = it.get("row").cloned().unwrap_or(Value::Null);
-                    let deals: Vec<LDeal> = it
-                        .get("deals")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .map(|d| {
-                            LDeal::new(
-                                s(d, "id"),
-                                s(d, "name"),
-                                s(d, "start"),
-                                s(d, "end"),
-                                s(d, "owner"),
-                            )
+            let work = async {
+                match stage {
+                    "minutes" => {
+                        let row = it.get("row").cloned().unwrap_or(Value::Null);
+                        let cfg = minutes::MinutesConfig {
+                            limit: 1,
+                            workers: 1,
+                            stop_at: None,
+                            hard_stop: None,
+                            capture: false,
+                        };
+                        let mo = minutes::run(&z, &mm, vec![row], &cfg).await;
+                        json!({
+                            "results": mo.results,
+                            "failures": mo.failures,
+                            "skipped": mo.skipped,
+                            "stopped": mo.stopped,
                         })
-                        .collect();
-                    A::choose_one(&mm, &texts, &row, &s(it, "host"), &deals)
-                        .await
-                        .map(Value::Object)
-                        .unwrap_or_else(fail)
+                    }
+                    "calls" => {
+                        let c = it.get("call").cloned().unwrap_or(Value::Null);
+                        let call = cs::Call {
+                            call_id: s(&c, "call_id"),
+                            ts: s(&c, "ts"),
+                            duration: c.get("duration_sec").cloned().unwrap_or(json!(0)),
+                            recording_id: s(&c, "recording_id"),
+                            direction: s(&c, "direction"),
+                            deal_ids: vec![],
+                        };
+                        let (rec, _) = cs::summarize_one(&call, None, &zoom, &mm).await;
+                        Value::Object(rec)
+                    }
+                    "mail" => {
+                        let m = it.get("mail").cloned().unwrap_or(Value::Null);
+                        let (mid, sub, text, ts, dir) = (
+                            s(&m, "id"),
+                            s(&m, "subject"),
+                            s(&m, "text"),
+                            s(&m, "ts"),
+                            s(&m, "direction"),
+                        );
+                        let mail = llm::Mail {
+                            id: &mid,
+                            subject: &sub,
+                            text: &text,
+                            ts: &ts,
+                            direction: &dir,
+                        };
+                        llm::read_mail(&mm, &mail)
+                            .await
+                            .map(Value::Object)
+                            .unwrap_or(Value::Null)
+                    }
+                    "classify" | "identify" => {
+                        let row = it.get("row").cloned().unwrap_or(Value::Null);
+                        let r = if stage == "classify" {
+                            A::classify_one(&mm, &texts, &row).await
+                        } else {
+                            A::identify_one(&mm, &texts, &row).await
+                        };
+                        r.map(Value::Object).unwrap_or_else(fail)
+                    }
+                    _ => {
+                        let row = it.get("row").cloned().unwrap_or(Value::Null);
+                        let deals: Vec<LDeal> = it
+                            .get("deals")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .map(|d| {
+                                LDeal::new(
+                                    s(d, "id"),
+                                    s(d, "name"),
+                                    s(d, "start"),
+                                    s(d, "end"),
+                                    s(d, "owner"),
+                                )
+                            })
+                            .collect();
+                        A::choose_one(&mm, &texts, &row, &s(it, "host"), &deals)
+                            .await
+                            .map(Value::Object)
+                            .unwrap_or_else(fail)
+                    }
+                }
+            };
+            tokio::pin!(work);
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+            tick.tick().await;
+            let got: Value = loop {
+                tokio::select! {
+                    v = &mut work => break v,
+                    _ = tick.tick() => eprintln!(
+                        "[ai trial] {stage} 呼び出し {} 回目まで",
+                        mm.calls.load(std::sync::atomic::Ordering::Relaxed)
+                    ),
                 }
             };
             use std::io::Write;
