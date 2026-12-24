@@ -12,7 +12,9 @@ use super::listing_fix_list::{self as fix, BRURU_TAB};
 use crate::handlers::portal_test::google::GoogleSa;
 use crate::listing_bruru::{self as parse, Record, PUBLISHED};
 use chrono::{DateTime, FixedOffset, Timelike, Utc};
+use reqwest::cookie::CookieStore;
 use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const ENV_SHEET: &str = "LISTING_PATROL_SHEET_ID";
@@ -401,20 +403,83 @@ fn login_hint(path: &str, body: &str, mypage: &str) -> (String, String) {
     (log, screen)
 }
 
+/// 画面の文を 1 行ずつ（スクリプト・コメント・タグは除く）。
+fn screen_lines(html: &str) -> Vec<String> {
+    let body = regex::Regex::new(
+        r"(?is)<!--.*?-->|<script\b.*?</script>|<style\b.*?</style>|<title\b.*?</title>|<[^>]*>",
+    )
+    .expect("タグ")
+    .replace_all(html, "\n")
+    .into_owned();
+    body.lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// ログインを送った後に初めて出た文（ログ用）。言葉を決めずに拾うので、出すのはログイン画面のままのときだけにし、
+/// メールアドレス・パスワード・会社名を含む行は除く（ほかの画面には会社名が出うる）。
+fn new_screen_text(before: &str, after: &str, account: &Account, password: &str) -> String {
+    if !after.contains("name=\"passwd\"") && !after.contains("name='passwd'") {
+        return "(ログイン画面ではないので出さない)".into();
+    }
+    let old = screen_lines(before);
+    let company = norm(&account.company);
+    let mut out: Vec<String> = Vec::new();
+    for l in screen_lines(after) {
+        let secret = l.contains('@')
+            || l.contains(password)
+            || (!company.is_empty() && norm(&l).contains(&company));
+        let l: String = l.chars().take(60).collect();
+        if !secret && !old.iter().any(|o| o.starts_with(&l)) && !out.contains(&l) && out.len() < 5 {
+            out.push(l);
+        }
+    }
+    format!("{out:?}")
+}
+
 async fn fetch_account(
     cfg: &Config,
     account: &Account,
     public: &reqwest::Client,
 ) -> Result<(Vec<Record>, Stats), FetchError> {
+    // 転送の応答とパスだけを控える（転送の扱いは標準のまま。クエリと Cookie の値は控えない）
+    let hops: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = hops.clone();
+    let jar = Arc::new(reqwest::cookie::Jar::default());
     let client = reqwest::Client::builder()
-        .cookie_store(true)
+        .cookie_provider(jar.clone())
+        .redirect(reqwest::redirect::Policy::custom(move |a| {
+            let same = a.previous().last().and_then(|u| u.host_str()) == a.url().host_str();
+            let to = if same {
+                a.url().path()
+            } else {
+                "(別のホスト)"
+            };
+            if let Ok(mut h) = seen.lock() {
+                h.push(format!("{}→{to}", a.status().as_u16()));
+            }
+            reqwest::redirect::Policy::default().redirect(a)
+        }))
         .user_agent(UA)
         .timeout(TIMEOUT)
         .build()
         .map_err(|_| FetchError::Other("HTTP の準備に失敗".into()))?;
     let result = async {
-        let (code, _, _) = get_text(&client, &cfg.login_url()).await?;
+        let (code, _, before) = get_text(&client, &cfg.login_url()).await?;
         check_code(code)?;
+        let take_hops = || {
+            hops.lock()
+                .map(|mut h| std::mem::take(&mut *h))
+                .unwrap_or_default()
+        };
+        let cookies = || {
+            cfg.mypage_url()
+                .parse()
+                .ok()
+                .and_then(|u| jar.cookies(&u))
+        };
+        let (_, cookie_before) = (take_hops(), cookies());
         // ブラウザはフォームを送るときに Origin・Referer を必ず付ける。付けない送信は、2026-12-11 の朝から
         // ID・パスワードの照合の前に受け付けられなくなった見込み（エラーの文言が無いまま、空のログイン画面が返る）
         let r = client
@@ -432,6 +497,7 @@ async fn fetch_account(
         let code = r.status().as_u16();
         let path = r.url().path().to_string();
         let posted = r.text().await.unwrap_or_default();
+        let (login_hops, cookie_after) = (take_hops(), cookies());
         check_code(code).map_err(|e| match e {
             FetchError::Other(_) => FetchError::Other(format!("ログインの応答 {code}")),
             e => e,
@@ -441,8 +507,17 @@ async fn fetch_account(
         check_code(code)?;
         if !parse::is_mypage(&html) {
             let (log, screen) = login_hint(&path, &posted, &html);
+            let cookie = match (&cookie_before, &cookie_after) {
+                (_, None) => "無い",
+                (b, a) if b == a => "送信の前と同じ",
+                _ => "送信で替わった",
+            };
             return Err(FetchError::Login(
-                format!("{LOGIN_FAILED} (マイページが出ない): {log}"),
+                format!(
+                    "{LOGIN_FAILED} (マイページが出ない): {log} 送信の後の転送={login_hops:?} マイページの転送={:?} Cookie={cookie} 送信の後に出た文={}",
+                    take_hops(),
+                    new_screen_text(&before, &posted, account, &cfg.password)
+                ),
                 screen,
             ));
         }
@@ -658,9 +733,9 @@ async fn run(sa: &GoogleSa, cfg: &Config) -> Result<String, String> {
         tracing::warn!("ブルルの毎朝の取得: 全 {total} 社でログインできない。共通の原因の見込み");
         for (_, why) in failed.iter_mut() {
             if let Ok(screen) = why {
-                // パスワードが違うときは「入力エラー」の文言が出る。文言が無いのは、照合の前に止まっている
+                // 文言が無いときは原因を言い切れない（手がかりの言葉に当たらない文が出ていることもある）。ログの「送信の後に出た文」を見る
                 *why = Err(if screen.is_empty() {
-                    "全社でログインできない。ブルルの画面に入力エラーが出ないので、ID・パスワードの違いではなく、ログインの送信が受け付けられていない見込み".to_string()
+                    "全社でログインできない（原因は未確定）。ブルルの画面に、読み取れる入力エラーが出ていない。ログインの送信が受け付けられていないか、ログインの仕組みが変わった見込み".to_string()
                 } else {
                     format!("全社でログインできない。各社の ID ではなく、共通のパスワードかブルルのログインの仕組みが変わった見込み（ブルルの画面の表示: {screen}）")
                 });
