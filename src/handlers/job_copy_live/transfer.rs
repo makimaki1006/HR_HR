@@ -9,9 +9,10 @@ use crate::{
     crm::pending,
     job_gen::{
         handlers::load_ng_rules,
+        rikurozi,
         transfer::{
-            self as core, candidate::Seen, rikurozi_media, Account, Confirmation, Customer,
-            CustomerAccount, Row, Source, TransferDraft,
+            self as core, candidate::Seen, Account, Confirmation, Customer, CustomerAccount, Row,
+            Source, TransferDraft,
         },
     },
     AppState,
@@ -180,21 +181,6 @@ pub(super) fn router() -> Router<Arc<AppState>> {
         )
 }
 
-/// 店舗の名前と住所は、HRハッカーの店舗一覧（店舗管理の書き出し）から入れる。
-/// 置き場所は環境変数 `RIKUROZI_BRANCHES_CSV`。無い・読めないときは空欄のまま、要確認に出す。
-fn store(shop: &str) -> Option<rikurozi_media::Store> {
-    let path = std::env::var("RIKUROZI_BRANCHES_CSV")
-        .ok()
-        .filter(|p| !p.trim().is_empty())?;
-    let found = std::fs::read(path.trim())
-        .map_err(anyhow::Error::from)
-        .and_then(|bytes| rikurozi_media::find_store(&bytes, shop));
-    found.unwrap_or_else(|_| {
-        tracing::warn!("転載案: 店舗一覧を読めない");
-        None
-    })
-}
-
 /// 紹介会社の名前と許可番号の設定（環境変数 `PLACEMENT_PERMIT_COMPANY` と `PLACEMENT_PERMIT_NUMBER`）。
 /// 元の求人の紹介会社がこの会社のときだけ番号を入れる。片方だけ・番号の形が違うときは使わず、人が入れる。
 fn permit() -> Option<core::Permit> {
@@ -245,7 +231,9 @@ impl JobReadService {
             address: Some(text("kinmuchi_juusho"))
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| text("qinwude")),
-            store: record.value("id_shop_hrhakkaa").and_then(store),
+            store: record
+                .value("id_shop_hrhakkaa")
+                .and_then(rikurozi::store_from_env),
             permit: permit(),
             permit_changed: false,
             airwork_direct: true,

@@ -143,7 +143,7 @@ export function RikuroziDraftPanel({ listingId }: { listingId: string }) {
       setExportMessage(result.error instanceof AuthRequiredError ? 'Googleでログインしてから、もう一度押してください。'
         : isHubSpotBusy(result.error) ? HUBSPOT_BUSY_MESSAGE
         : code === 'deal_relation_missing' ? '元の求人に関連する案件がないため、求人を作っていません。案件との関連を確認してください。'
-        : code === 'listing_title_missing' ? '案件名の案が空欄のため、求人を作っていません。案を作り直してください。'
+        : code === 'listing_title_missing' ? '求人情報タイトルの案が空欄のため、求人を作っていません。案を作り直してください。'
         : 'HubSpotに求人を作れなかったため、CSVは出していません。少し待ってからもう一度押してください。');
       return;
     }
@@ -160,8 +160,9 @@ export function RikuroziDraftPanel({ listingId }: { listingId: string }) {
     <button type="button" className="jc-button" disabled={busy} onClick={() => { void generate(); }}>リクロジメディア向けの案を作る</button>
     {busy && <div className="jc-rikurozi-busy" role="status"><span className="jc-spinner" aria-hidden="true" />作っています（数分かかります）。この画面を開いたままお待ちください。</div>}
     <p>選んだHRハッカーの求人を基準に、同じ顧客のAirWork求人と文章を比べます。</p>
-    <p>新しい求人として取り込むCSVを作成します。画像は元の求人と同じ順序で最大3枚を使います。</p>
-    <p>元の求人から取得できない連絡先・フォーム設定・公開設定などの項目は空欄で出力します。</p>
+    <p>新しい求人として取り込むCSVを作成します。画像は元の求人の画像1を、アイキャッチ画像に使います。</p>
+    <p>公開は「いいえ」で出力します。媒体で公開するときは、担当者が媒体の画面で公開してください。</p>
+    <p>元の求人から取得できない連絡先・フォーム設定などの項目は空欄で出力します。</p>
     {error && <p role="alert">{error}</p>}
     <ReclogiIdField listingId={listingId} reload={reload} />
     {draft && <>
