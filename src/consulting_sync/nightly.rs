@@ -1234,6 +1234,7 @@ const CODE_FILES: &[(&str, &[u8])] = &[
     ),
     ("mtg/mod.rs", include_bytes!("mtg/mod.rs")),
     ("mtg/sheet.rs", include_bytes!("mtg/sheet.rs")),
+    ("mtg/strict.rs", include_bytes!("mtg/strict.rs")),
     ("night_log.rs", include_bytes!("night_log.rs")),
     ("nightly.rs", include_bytes!("nightly.rs")),
     ("pyfmt.rs", include_bytes!("pyfmt.rs")),

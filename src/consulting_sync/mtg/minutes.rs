@@ -3,7 +3,9 @@
 //! (`minutes_prompt.txt`・`minutes_schema.txt` は Python が作った文をそのまま置いたもの)。
 //!
 //! - 対象: 稼働中の本体取引 (オプション除外) と同じ拠点の取引に結び付いた録画のうち、その取引の契約期間内に
-//!   開いたもの (`active_contract_uuids`)。前の夜までに読み終えた録画は読まない。古い順。
+//!   開いたもの (`active_contract_uuids`)。前の夜までに読み終えた録画は読まない。古い順
+//!   (`CONSULTING_MTG_NEWEST_FIRST=1` なら新しい順)。
+//! - `CONSULTING_MTG_STRICT=1` のときだけ、M4 を使う前の直しを入れる (`strict.rs`)。既定では入れない。
 //! - 文字起こしは読む直前に Zoom から取る (500 字以下・無いものは読まない)。
 //! - 引用は発話の番号で受け取り、こちらで原文を引き当てる (`resolve`)。使えない出力は捨てる (`broken_reason`)。
 //! - 読めなかった録画は失敗として返す (前の値は変えない。次の夜にまた対象になる)。
@@ -711,9 +713,19 @@ async fn one(
     }
     let utt = utterances(&text);
     let kept = if cfg.capture { text } else { String::new() };
+    let strict = super::strict::enabled();
     let prompt = build_prompt(&row, &number_transcript(&utt));
+    let prompt = if strict {
+        super::strict::with_rule(&prompt)
+    } else {
+        prompt
+    };
     let t1 = Instant::now();
-    let res = mm.call_checked(&prompt, INSTRUCTION, &KEYS, TIMEOUT).await;
+    let typo: &(dyn Fn(&Map<String, Value>) -> Option<(String, String)> + Sync) =
+        &super::strict::typo_retry;
+    let res = mm
+        .call_checked_with(&prompt, INSTRUCTION, &KEYS, TIMEOUT, strict.then_some(typo))
+        .await;
     let cap = |raw: Option<&Map<String, Value>>| {
         cfg.capture.then(|| Capture {
             uuid: uuid.clone(),
@@ -727,6 +739,10 @@ async fn one(
     };
     let captured = cap(Some(&res));
     resolve(&mut res, &utt, &row);
+    if strict {
+        let smap = side_map(&row);
+        super::strict::fix_greeting_contract(&mut res, &utt, |sp| speaker_side(sp, &smap));
+    }
     let why = broken_reason(&res);
     if !why.is_empty() {
         return One::Failed(uuid, format!("壊れた出力が続いた({why})"), captured, vtt);

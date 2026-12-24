@@ -11,6 +11,7 @@ pub mod ledger;
 pub mod link;
 pub mod minutes;
 pub mod sheet;
+pub mod strict;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;

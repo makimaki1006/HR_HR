@@ -218,6 +218,20 @@ impl MiniMax {
         keys: &[&str],
         timeout: Duration,
     ) -> Option<Map<String, Value>> {
+        self.call_checked_with(prompt, instruction, keys, timeout, None)
+            .await
+    }
+
+    /// `call_checked` に、答えの検査を 1 つ足したもの。`extra` が (数える名前, やり直しの一言) を返したら、
+    /// その一言を足して投げ直す。キーの検査の後、日本語の検査の前に見る
+    pub async fn call_checked_with(
+        &self,
+        prompt: &str,
+        instruction: &str,
+        keys: &[&str],
+        timeout: Duration,
+        extra: Option<&(dyn Fn(&Map<String, Value>) -> Option<(String, String)> + Sync)>,
+    ) -> Option<Map<String, Value>> {
         let body_prompt = format!("{prompt}{instruction}");
         let mut content = body_prompt.clone();
         for i in 0..MAX_RETRIES {
@@ -334,6 +348,11 @@ impl MiniMax {
                     "{body_prompt}\n\n【やり直し】前回の出力はキー名が指示と違った。次のキーを必ずそのまま使うこと: {}",
                     m.join(", ")
                 );
+                continue;
+            }
+            if let Some((label, note)) = extra.and_then(|f| f(&obj)) {
+                self.count(&label);
+                content = format!("{body_prompt}{note}");
                 continue;
             }
             if let Some((_, bad)) = lang::scan_obj(&Value::Object(obj.clone()), prompt) {
