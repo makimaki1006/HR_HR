@@ -18,14 +18,50 @@ static URL: LazyLock<Regex> = LazyLock::new(|| {
         r"(?i)(?:https?://[a-z0-9.\-:]+|[a-z0-9\-]+(?:\.[a-z0-9\-]+)*\.[a-z]{2,}/)[a-z0-9\-._~:/?#\[\]@!$&'*+;=%]*",
     )
 });
-static MAIL: LazyLock<Regex> =
-    LazyLock::new(|| re(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*"));
-/// 0 か +81 で始まる電話番号。区切りは無し・横棒・空白・かっこ。
-static PHONE: LazyLock<Regex> = LazyLock::new(|| {
+static MAIL: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"(^|[^0-9\-/.]|[^0-9]-)(?:\+81[\-‐‑–−ー \u{3000}]?(?:\(0\))?|\(?0)[0-9]{1,4}[()\-‐‑–−ー ]{0,2}[0-9]{1,4}[()\-‐‑–−ー ]{0,2}[0-9]{3,4}[0-9]*",
+        r"[A-Za-z0-9._%+\-]+\s{0,2}@\s{0,2}[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*|[^\s@()（）「」、。,]{1,20}\s{0,2}@\s{0,2}[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+",
     )
 });
+/// 電話番号の形。0・+81・81・頭の 0 が無い 70/80/90 で始まる 3 つの固まり。区切りは無し・横棒・点・中点・斜線・下線・空白・かっこ。
+/// 日付なども当たるので、桁数は `is_phone` で確かめる。
+static PHONE: LazyLock<Regex> = LazyLock::new(|| {
+    const SEP: &str = r"[()\-‐‑‒–—―−ー~〜.・·/_ ]{0,3}";
+    re(&format!(
+        r"(^|[^0-9\-/.]|[^0-9][\-/.])((?:\+?81{SEP}0?{SEP}|\(?0|[789]0){SEP}[0-9]{{1,4}}{SEP}[0-9]{{1,4}}{SEP}[0-9]{{3,4}}[0-9]*)"
+    ))
+});
+fn is_phone(raw: &str) -> bool {
+    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+    let split = !raw.chars().all(|c| c.is_ascii_digit());
+    let mobile = |d: &str| ["70", "80", "90"].iter().any(|h| d.starts_with(h));
+    if let Some(rest) = digits.strip_prefix("81").filter(|_| !raw.starts_with('0')) {
+        let rest = rest.trim_start_matches('0');
+        // 81 で始まる長い番号は取引の番号かもしれないので、+ か区切りがあるか、携帯の形のときだけ。
+        return (8..=10).contains(&rest.len()) && (split || (rest.len() == 10 && mobile(rest)));
+    }
+    if digits.starts_with('0') {
+        // 点・斜線・空白でつながった日付は、10 桁にならない。
+        let loose = raw.contains(['.', '/', '・', '·', '_', ' ']);
+        return (10..=11).contains(&digits.len()) || (!loose && digits.len() >= 8);
+    }
+    digits.len() == 10 && mobile(&digits)
+}
+/// 電話番号を `with` に置き換える。
+fn without_phones(text: &str, with: &str) -> String {
+    // 「取引 9012345678」のような 10 桁の番号は、取引と書いてあれば電話とみなさない。
+    let deal = text.contains("取引");
+    PHONE
+        .replace_all(text, |c: &Captures| {
+            let bare = c[2].chars().all(|c| c.is_ascii_digit()) && !c[2].starts_with('0');
+            if is_phone(&c[2]) && !(bare && deal) {
+                format!("{}{with}", &c[1])
+            } else {
+                c[0].to_owned()
+            }
+        })
+        .into_owned()
+}
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| re(r"[0-9]{9,}"));
 
 /// AI に渡す文。URL・メール・電話・長い番号は、種類の名前に置き換える。
@@ -33,7 +69,7 @@ pub(super) fn masked(question: &str) -> String {
     let text: String = question.nfkc().collect();
     let text = URL.replace_all(&text, "（取引のURL）");
     let text = MAIL.replace_all(&text, "（メール）");
-    let text = PHONE.replace_all(&text, "$1（電話番号）");
+    let text = without_phones(&text, "（電話番号）");
     NUMBER.replace_all(&text, "（取引の番号）").into_owned()
 }
 /// 電話番号かメールアドレスが書いてある。
@@ -42,58 +78,73 @@ pub(super) fn has_contact(question: &str) -> bool {
     text.contains("（メール）") || text.contains("（電話番号）")
 }
 /// 取引の番号（HubSpot の取引の URL、または 9〜20 桁の数字）。電話番号と、取引でない URL の番号は使わない。
-pub(super) fn deal_id(question: &str) -> Option<String> {
+/// 書いてある順で、同じ番号は 1 つにまとめる。
+pub(super) fn deal_ids(question: &str) -> Vec<String> {
     static DEAL: LazyLock<Regex> = LazyLock::new(|| re(r"/(?:record/0-3|deal)/([0-9]{1,20})"));
     let text: String = question.nfkc().collect();
-    URL.find_iter(&text)
-        .find_map(|url| DEAL.captures(url.as_str()).map(|c| c[1].to_owned()))
-        .or_else(|| {
-            let text = URL.replace_all(&text, " ");
-            let text = MAIL.replace_all(&text, " ");
-            let text = PHONE.replace_all(&text, "$1 ");
-            let found = NUMBER
-                .find_iter(&text)
-                .map(|m| m.as_str().to_owned())
-                .find(|n| n.len() <= 20);
-            found
-        })
+    let mut ids: Vec<String> = URL
+        .find_iter(&text)
+        .filter_map(|url| DEAL.captures(url.as_str()).map(|c| c[1].to_owned()))
+        .collect();
+    let rest = URL.replace_all(&text, " ");
+    let rest = MAIL.replace_all(&rest, " ");
+    let rest = without_phones(&rest, " ");
+    ids.extend(
+        NUMBER
+            .find_iter(&rest)
+            .map(|m| m.as_str().to_owned())
+            .filter(|n| n.len() <= 20),
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    ids.retain(|id| seen.insert(id.clone()));
+    ids
 }
 
 /// 「以外」「除く」のように、何かを外す言い方がある。
 pub(super) fn excludes(plain: &str) -> bool {
-    [
-        "以外",
-        "いがい",
-        "除く",
-        "除い",
-        "除き",
-        "除け",
-        "除外",
-        "覗い",
-        "のぞく",
-        "のぞい",
-        "のぞき",
-        "省く",
-        "省い",
-        "抜き",
-        "抜い",
-        "外し",
-        "外す",
-        "ではない",
-        "ではなく",
-        "じゃない",
-        "じゃなく",
-        "でない",
-        "でなく",
-        "含まない",
-        "含まず",
-        "含めない",
-        "含めず",
-        "なしで",
-        "無しで",
-    ]
-    .iter()
-    .any(|w| plain.contains(w))
+    static NG: LazyLock<Regex> = LazyLock::new(|| re(r"(?:^|[^a-z])ng(?:[^a-z]|$)"));
+    NG.is_match(plain)
+        || [
+            "以外",
+            "いがい",
+            "除く",
+            "除い",
+            "除き",
+            "除け",
+            "除外",
+            "覗い",
+            "のぞく",
+            "のぞい",
+            "のぞき",
+            "省く",
+            "省い",
+            "抜き",
+            "抜い",
+            "外し",
+            "外す",
+            "ではない",
+            "ではなく",
+            "じゃない",
+            "じゃなく",
+            "でない",
+            "でなく",
+            "含まない",
+            "含まず",
+            "含めない",
+            "含めず",
+            "なしで",
+            "無しで",
+            "抜かし",
+            "カットし",
+            "カットで",
+            "省略",
+            "無視し",
+            "スキップ",
+            "いらない",
+            "要らない",
+        ]
+        .iter()
+        .any(|w| plain.contains(w))
 }
 /// 「〜ない」「〜のほか」が残っている（「教えてくれない？」のような頼み方は数えない）。
 pub(super) fn negated(plain: &str) -> bool {
@@ -124,7 +175,7 @@ pub(super) fn negated(plain: &str) -> bool {
 pub(super) fn several(value: &str) -> bool {
     static JOINED: LazyLock<Regex> = LazyLock::new(|| {
         re(
-            r"[\p{Han}\p{Katakana}](?:さん|の担当)?(?:か|と|や|または|もしくは|、|,|・|/)[\p{Han}\p{Katakana}]",
+            r"[\p{Han}\p{Katakana}ーA-Za-z0-9](?:さん|の担当)?(?:か|と|や|または|もしくは|および|及び)[\p{Han}\p{Katakana}A-Za-z0-9]|[^\s][、,・/&][^\s]",
         )
     });
     JOINED.is_match(value)
@@ -414,7 +465,7 @@ fn tokens(text: &str, today: NaiveDate) -> Vec<Token> {
             }),
             // 日付を決められない言い方。使えなかった条件に出す。
             (
-                re(r"前半|後半|上旬|中旬|下旬|初旬|月初め?|月末|月頭|週末|週明け|週初め|年末|年始|年度|半月|半年|半期|四半期|上期|下期|連休|お盆|平日|土日|祝日|[月火水木金土日]曜日?|午前中?|午後|今朝|昨夜|昨晩|一昨年|毎[日週月年]|数(?:日|週|[かヶカケヵ箇]月|年)間?|来[週月年]|(?:\d{1,3}|[一二三四五六七八九十]{1,3})(?:週|[かヶカケヵ箇]月|年|時間)間?前?|\d{1,3}[日時]|[一二三四五六七八九十]{1,3}日[にのかま]"),
+                re(r"前半|後半|上旬|中旬|下旬|初旬|月初め?|月末|月頭|週末|週明け|週初め|年末|年始|年度|半月|半年|半期|四半期|上期|下期|連休|お盆|平日|土日|祝日|[月火水木金土日]曜日?|午前中?|午後|今朝|ゆうべ|夕べ|昨夜|昨晩|一昨年|毎[日週月年]|数(?:日|週|[かヶカケヵ箇]月|年)間?|来[週月年]|(?:\d{1,3}|[一二三四五六七八九十]{1,3})(?:週|[かヶカケヵ箇]月|年|時間)間?前?|\d{1,3}[日時]|[一二三四五六七八九十]{1,3}日[にのかま]"),
                 |_, _| None,
             ),
         ]

@@ -241,6 +241,64 @@ async fn applied_separates_ended_contracts_and_filters() {
     ));
 }
 
+/// 一覧に当たらない条件は使わずに知らせ、担当と会社名の取り違えは直し、0 件なら 1 つ外した数を出す。
+#[tokio::test]
+async fn conditions_are_checked_against_the_known_lists() {
+    let s = service(
+        vec![
+            job("1", &["801"], "280000", 1, 0),
+            job("2", &["802"], "280000", 1, 0),
+        ],
+        vec![
+            deal("801", "a", "2026-01-01", 150),
+            deal("802", "a", "2026-01-01", 150),
+        ],
+        vec![app("91", "1", 0, "done"), app("92", "2", 0, "done")],
+    )
+    .await;
+    let run = |q: AppliedQuery| {
+        let s = s.clone();
+        async move { applied::run(&s, &q, "").await.unwrap() }
+    };
+    let word = |w: &str| Some(w.to_owned());
+    let a = run(AppliedQuery {
+        occupation: word("高時給"),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!((a.rows.len(), a.unused.len()), (2, 1));
+    assert!(a.unused[0].contains("高時給"));
+    // 担当の名前が会社名に入っている。
+    let a = run(AppliedQuery {
+        company: word("一郎"),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(a.rows.len(), 1);
+    assert_eq!(a.rows[0].owner.as_deref(), Some("架空 一郎"));
+    // 会社名が担当に入っている。
+    let a = run(AppliedQuery {
+        owner: word("架空運輸7802"),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(a.rows[0].id, "2");
+    let a = run(AppliedQuery {
+        company: word("見本の無い会社"),
+        occupation: word("配送"),
+        ..Default::default()
+    })
+    .await;
+    assert!(a.rows.is_empty());
+    assert_eq!(
+        a.relaxed
+            .iter()
+            .map(|r| (r.condition.as_str(), r.listings, r.applications))
+            .collect::<Vec<_>>(),
+        [("職種「配送」", 0, 0), ("会社名「見本の無い会社」", 2, 2)]
+    );
+}
+
 #[tokio::test]
 async fn similar_relaxes_in_order_and_refuses_when_few() {
     let mut records = vec![job("1", &["900"], "280000", 8, 4)];

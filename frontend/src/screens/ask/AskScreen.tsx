@@ -118,6 +118,8 @@ export function AskScreen() {
   };
 
   const busy = phase === "reading" || phase === "counting";
+  // 質問を読んだ段で使えなかった条件と、一覧に当たらず使わなかった条件。
+  const unused = [...(read?.unused ?? []), ...(answer?.applied?.unused ?? [])];
   const choices = answer?.similar?.choices.length
     ? answer.similar.choices
     : (answer?.applied?.owner_choices ?? []);
@@ -166,9 +168,9 @@ export function AskScreen() {
             <Examples items={read.examples} onPick={setQuestion} />
           </section>
         )}
-        {read && read.unused.length > 0 && (
+        {unused.length > 0 && (
           <p className="ask-warn">
-            次の条件は使えていません（絞り込まずに数えています）: {read.unused.join("、")}
+            次の条件は使えていません（絞り込まずに数えています）: {unused.join("、")}
           </p>
         )}
         {answer && answer.status !== "preparing" && (

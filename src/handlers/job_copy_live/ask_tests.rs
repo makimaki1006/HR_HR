@@ -18,7 +18,7 @@ fn applied(r: &AskReadResponse) -> &AppliedQuery {
 fn only_words_in_the_question_become_filters() {
     let r = read(
         "先週、架空さんの担当で大阪の事務に応募が来た求人は？ 年収400万円以上で",
-        json!({"kind":"applied","period":"先週","owner":"架空","company":"よその会社","occupation":"事務",
+        json!({"kind":"applied","period":"先週","owner":"架空","company":"よその商事","occupation":"事務",
             "media":["AirWork"],"prefecture":["大阪府","東京都"],"contract":"ended","unused":["年収400万円以上","質問に無い条件"]}),
     );
     let q = applied(&r);
@@ -62,15 +62,15 @@ fn unanswerable_questions_are_refused() {
 #[test]
 fn deal_numbers_are_read_by_code_and_urls_are_not_sent_to_the_ai() {
     let url = "https://app.example.invalid/contacts/1/record/0-3/12345678901に、先月近い実績は？";
-    assert_eq!(words::deal_id(url).as_deref(), Some("12345678901"));
+    assert_eq!(words::deal_ids(url), ["12345678901"]);
     assert_eq!(
-        words::deal_id("取引12345678901に近い実績").as_deref(),
-        Some("12345678901")
+        words::deal_ids("取引12345678901に近い実績"),
+        ["12345678901"]
     );
-    assert_eq!(
-        words::deal_id("https://app.example.invalid/contacts/1/record/0-420/12345678901 に近い"),
-        None
-    );
+    assert!(words::deal_ids(
+        "https://app.example.invalid/contacts/1/record/0-420/12345678901 に近い"
+    )
+    .is_empty());
     assert!(!prompt(url).contains("12345678901"));
     let r = read(
         url,
@@ -98,7 +98,7 @@ fn text_after_a_url_reaches_the_ai() {
         "app.example.invalid/contacts/1/record/0-3/12345678901に近い顧客・職種の応募獲得実績は？"
             .into(),
     ] {
-        assert_eq!(words::deal_id(&q).as_deref(), Some("12345678901"), "{q}");
+        assert_eq!(words::deal_ids(&q), ["12345678901"], "{q}");
         let sent = words::masked(&q);
         assert!(sent.contains("に近い顧客・職種の応募獲得実績は?"), "{sent}");
         assert!(
@@ -119,17 +119,32 @@ fn phones_and_mails_are_masked_and_never_a_deal_number() {
         ("電話０９０ １２３４ ５６７８の人", "5678"),
         ("+81 90-1234-5678に近い", "5678"),
         ("03(1234)5678 と 0120-123-456", "123"),
+        ("090.1234.5678 の応募", "5678"),
+        ("090・1234・5678 の応募", "5678"),
+        ("090/1234/5678 の応募", "5678"),
+        ("090 - 1234 - 5678 の応募", "5678"),
+        ("090_1234_5678 の応募", "5678"),
+        ("090―1234—5678 の応募", "5678"),
+        ("90-1234-5678 の応募", "5678"),
+        ("9012345678 の応募", "5678"),
+        ("81-90-1234-5678 の応募", "5678"),
+        ("hanako @ example.invalid の応募", "invalid"),
+        ("花子@example.invalid の応募", "invalid"),
     ] {
         let sent = words::masked(q);
         assert!(!sent.contains(secret) && !sent.contains('@'), "{sent}");
         assert!(words::has_contact(q), "{q}");
-        assert_eq!(words::deal_id(q), None, "{q}");
+        assert!(words::deal_ids(q).is_empty(), "{q}");
     }
     for q in [
         "2026-01-10 2026-01-20の応募",
         "0-3 10件",
         "12/10〜12/15",
         "取引12345678901",
+        "取引9012345678",
+        "2026.12.01から2026.12.10",
+        "01/10/2026 の応募",
+        "819012345678901",
     ] {
         assert!(!words::has_contact(q), "{q}");
     }
@@ -149,6 +164,10 @@ fn excluding_questions_are_refused() {
         "AirWork以外で応募が来ている求人は？",
         "架空さんの担当ではない求人で応募が来ているのは？",
         "契約していない先で応募が来ている求人は？",
+        "事務は抜かして、応募が来ている求人は？",
+        "事務NGで応募が来ている求人は？",
+        "事務をカットして応募が来ている求人は？",
+        "事務は省略して応募が来ている求人は？",
     ] {
         assert!(
             read(q, json!({"kind":"applied","occupation":"事務"}))
@@ -247,7 +266,7 @@ fn dropped_words_are_shown() {
     );
     assert_eq!(
         (applied(&r).occupation.as_deref(), r.unused.clone()),
-        (Some("警備員"), vec!["「札幌」".to_owned()])
+        (Some("警備"), vec!["「札幌」".to_owned()])
     );
     assert_eq!(
         unused(
@@ -260,6 +279,94 @@ fn dropped_words_are_shown() {
     assert!(read("応募が少ない求人は？", json!({"kind":"applied"}))
         .query
         .is_none());
+}
+
+/// 語尾を外して職種を探し、並べた職種と、職種でない言葉は使わない。
+#[test]
+fn occupations_are_trimmed_and_taken_one_at_a_time() {
+    let ask = |w: &str| {
+        read(
+            &format!("{w}で応募が来ている求人は？"),
+            json!({"kind":"applied","occupation":w}),
+        )
+    };
+    for (word, want) in [
+        ("事務職", "事務"),
+        ("営業職", "営業"),
+        ("製造業", "製造"),
+        ("事務の仕事", "事務"),
+        ("事務関係", "事務"),
+    ] {
+        let r = ask(word);
+        assert_eq!(applied(&r).occupation.as_deref(), Some(want), "{word}");
+        assert!(r.unused.is_empty(), "{:?}", r.unused);
+    }
+    for word in [
+        "ドライバーと倉庫",
+        "ドライバーか倉庫",
+        "ドライバー、倉庫",
+        "オペレーターと事務",
+        "マネージャーや事務",
+        "夜の仕事",
+    ] {
+        let r = ask(word);
+        assert!(
+            applied(&r).occupation.is_none() && r.unused.join("").contains(word),
+            "{word} {:?}",
+            r.unused
+        );
+    }
+    let r = read(
+        "取引12345678901と取引12345678902に近い実績は？",
+        json!({"kind":"similar"}),
+    );
+    assert!(r.query.is_none() && r.message.contains("1 つずつ"));
+}
+
+/// 会社を言い表した言葉は会社名にせず、名前の中の県では絞らない。
+#[test]
+fn descriptions_are_not_company_names() {
+    let r = read(
+        "広島の会社で応募が来ている求人は？",
+        json!({"kind":"applied","company":"広島の会社","prefecture":["広島県"]}),
+    );
+    assert_eq!(
+        (&applied(&r).company, applied(&r).prefecture.as_slice()),
+        (&None, &["広島県".to_owned()][..])
+    );
+    assert!(r.unused.is_empty(), "{:?}", r.unused);
+    let r = read(
+        "担当が架空さんの会社で応募が来ている求人は？",
+        json!({"kind":"applied","owner":"担当","company":"架空さんの会社"}),
+    );
+    assert_eq!(
+        (applied(&r).owner.as_deref(), &applied(&r).company),
+        (Some("架空"), &None)
+    );
+    let r = read(
+        "大阪見本運輸の応募は？",
+        json!({"kind":"applied","company":"大阪見本運輸","prefecture":["大阪府"]}),
+    );
+    assert_eq!(applied(&r).company.as_deref(), Some("大阪見本運輸"));
+    assert!(applied(&r).prefecture.is_empty() && r.unused.is_empty());
+}
+
+/// 0 件のときは、使った条件と、1 つ外した数を並べる。
+#[test]
+fn an_empty_answer_shows_what_was_used() {
+    let relaxed = |condition: &str, listings| applied::AppliedRelaxed {
+        condition: condition.into(),
+        listings,
+        applications: listings * 2,
+    };
+    let text = applied_sentences(&AppliedAnswer {
+        relaxed: vec![relaxed("職種「見本」", 1200), relaxed("会社名「架空」", 0)],
+        ..Default::default()
+    })
+    .concat();
+    assert!(text.contains("使った条件は、職種「見本」・会社名「架空」です"));
+    assert!(text.contains("職種「見本」を外すと 1,200求人・2,400応募"));
+    assert!(!text.contains("会社名「架空」を外すと"));
 }
 
 /// 期間は質問の文からコードが決める。`None` は、使えなかった条件に出して、期間を使わない。

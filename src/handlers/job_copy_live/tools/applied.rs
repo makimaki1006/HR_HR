@@ -94,6 +94,13 @@ pub(crate) struct AppliedRow {
     pub(crate) deal_name: Option<String>,
     pub(crate) deal_url: Option<String>,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+pub(crate) struct AppliedRelaxed {
+    /// 外した条件（「職種「事務」」）。
+    pub(crate) condition: String,
+    pub(crate) listings: usize,
+    pub(crate) applications: usize,
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, TS)]
 pub(crate) struct AppliedAnswer {
     /// 短い期間から順。
@@ -107,6 +114,11 @@ pub(crate) struct AppliedAnswer {
     /// 答えの文に必ず出す、データの穴の断り。
     pub(crate) warning: Option<String>,
     pub(crate) notes: Vec<String>,
+    /// 一覧（職種の区分・担当・取引先）に当たらず、使わなかった条件。
+    pub(crate) unused: Vec<String>,
+    /// 0 件のときは使った条件の全部、極端に少ないときは外すと大きく増える条件だけの、1 つ外した数
+    /// （一番長い期間・契約の状態を問わない）。
+    pub(crate) relaxed: Vec<AppliedRelaxed>,
     /// 応募を読んだ時刻と、求人の一覧の時点。
     pub(crate) applications_at: String,
     pub(crate) listings_at: String,
@@ -286,6 +298,74 @@ fn squeeze(v: &str) -> String {
         .unwrap_or(&v)
         .to_owned()
 }
+/// 契約中の取引の担当コンサルのうち、名前にその言葉が入っている人。
+fn owners_named<'a>(
+    load: &HashMap<&str, usize>,
+    owners: &'a [owner_todo::Owner],
+    word: &str,
+) -> Vec<&'a owner_todo::Owner> {
+    let word = squeeze(word);
+    owners
+        .iter()
+        .filter(|o| {
+            !word.is_empty() && load.contains_key(o.id.as_str()) && squeeze(&o.name).contains(&word)
+        })
+        .collect()
+}
+/// 担当コンサルごとの、契約中の取引の数。
+fn loads(base: &Base) -> HashMap<&str, usize> {
+    let mut load = HashMap::new();
+    for d in base.index.deals.iter().filter(|d| Base::active(d)) {
+        if let Some(id) = d.assignment.consultant.as_deref() {
+            *load.entry(id).or_default() += 1;
+        }
+    }
+    load
+}
+/// 条件の言葉を、知っている一覧（職種の区分・担当・取引先）に当てる。
+///
+/// 当たらない職種は使わず、使わなかった条件として返す。担当と会社名は、取り違えて返ることがあるので、
+/// もう片方の一覧にだけ当たるなら移す。会社名がどこにも当たらなければそのまま残し、0 件と理由を出す。
+fn ground(
+    base: &Base,
+    owners: &[owner_todo::Owner],
+    query: &AppliedQuery,
+) -> (AppliedQuery, Vec<String>) {
+    let mut q = query.clone();
+    let mut unused = vec![];
+    let load = loads(base);
+    let company_known = |w: &str| base.index.deals.iter().any(|d| base.company_matches(d, w));
+    let person_known = |w: &str| !owners_named(&load, owners, w).is_empty();
+    if let Some(word) = q.company.clone() {
+        if !company_known(&word) {
+            if q.owner.is_none()
+                && q.owner_id.is_none()
+                && owners_named(&load, owners, &word).len() == 1
+            {
+                q.owner = q.company.take();
+            } else if q.occupation.is_none() && occupation::of_text(&word).is_some() {
+                q.occupation = q.company.take();
+            }
+        }
+    } else if let Some(word) = q.owner.clone().filter(|w| w != "me") {
+        // 「福島」のような短い名前は、会社名の一部にも当たるので移さない（担当が見つからないと答える）。
+        if q.owner_id.is_none()
+            && word.chars().count() > 4
+            && !person_known(&word)
+            && company_known(&squeeze(&word))
+        {
+            q.company = q.owner.take().map(|w| squeeze(&w));
+        }
+    }
+    if let Some(word) = q.occupation.take() {
+        match occupation::core(&word).filter(|w| occupation::known(&base.index.records, w)) {
+            Some(core) => q.occupation = Some(core),
+            None => unused.push(format!("職種「{word}」（求人の職種に無い言葉）")),
+        }
+    }
+    (q, unused)
+}
+
 /// 担当の名前 → 担当者。取引の担当コンサルになっている人の中から探す。
 fn owner_of(
     query: &AppliedQuery,
@@ -309,19 +389,11 @@ fn owner_of(
     else {
         return Ok(Ok(None));
     };
-    let mut load: HashMap<&str, usize> = HashMap::new();
-    for d in base.index.deals.iter().filter(|d| Base::active(d)) {
-        if let Some(id) = d.assignment.consultant.as_deref() {
-            *load.entry(id).or_default() += 1;
-        }
-    }
+    let load = loads(base);
     let hits: Vec<&owner_todo::Owner> = if word == "me" {
         owners.iter().filter(|o| o.is_email(email)).collect()
     } else {
-        owners
-            .iter()
-            .filter(|o| load.contains_key(o.id.as_str()) && squeeze(&o.name).contains(&word))
-            .collect()
+        owners_named(&load, owners, &word)
     };
     match hits.as_slice() {
         [one] => Ok(Ok(Some((*one).clone()))),
@@ -380,11 +452,13 @@ pub(crate) async fn run(
     let windows = windows(query, today)?;
     let base = Base::load(service).await?;
     let owners = owner_todo::owners(service).await?;
-    let owner = match owner_of(query, &base, &owners, email)? {
+    let (query, unused) = ground(&base, &owners, query);
+    let owner = match owner_of(&query, &base, &owners, email)? {
         Ok(owner) => owner,
         Err(choices) => {
             return Ok(AppliedAnswer {
                 owner_choices: choices,
+                unused,
                 ..Default::default()
             })
         }
@@ -392,16 +466,104 @@ pub(crate) async fn run(
     let from = windows.iter().map(|w| w.1).min().unwrap_or(today);
     let to = windows.iter().map(|w| w.2).max().unwrap_or(today);
     let (apps, read_at) = applications(service, from, to).await?;
-    Ok(count(
-        &base,
-        &owners,
-        owner.as_ref(),
-        query,
-        &windows,
-        &apps,
-        read_at,
-        today,
-    ))
+    let count = |query: &AppliedQuery, owner: Option<&owner_todo::Owner>| {
+        count(
+            &base,
+            &owners,
+            owner,
+            query,
+            &windows,
+            &apps,
+            read_at.clone(),
+            today,
+        )
+    };
+    let mut answer = count(&query, owner.as_ref());
+    answer.unused = unused;
+    answer.relaxed = relaxed(&answer, &query, owner.as_ref(), count);
+    Ok(answer)
+}
+
+/// 一番長い期間の求人と応募（契約の状態を問わない）。
+fn totals(a: &AppliedAnswer) -> (usize, usize) {
+    a.groups
+        .iter()
+        .filter_map(|g| g.counts.last())
+        .fold((0, 0), |(l, n), c| (l + c.listings, n + c.applications))
+}
+/// 0 件か極端に少ないとき、条件を 1 つずつ外して数え直す。読み違いに、聞いた人が気づけるようにする。
+fn relaxed(
+    answer: &AppliedAnswer,
+    query: &AppliedQuery,
+    owner: Option<&owner_todo::Owner>,
+    count: impl Fn(&AppliedQuery, Option<&owner_todo::Owner>) -> AppliedAnswer,
+) -> Vec<AppliedRelaxed> {
+    /// これ以下で、外すと `TIMES` 倍以上になるなら知らせる（仮）。
+    const FEW: usize = 5;
+    const TIMES: usize = 10;
+    let (now, _) = totals(answer);
+    if now > FEW || !answer.owner_choices.is_empty() {
+        return vec![];
+    }
+    used(query, owner)
+        .into_iter()
+        .filter_map(|(condition, without, owner)| {
+            let (listings, applications) = totals(&count(&without, owner));
+            (listings >= now * TIMES).then_some(AppliedRelaxed {
+                condition,
+                listings,
+                applications,
+            })
+        })
+        .collect()
+}
+/// 使った条件と、それだけを外した条件。
+fn used<'a>(
+    q: &AppliedQuery,
+    owner: Option<&'a owner_todo::Owner>,
+) -> Vec<(String, AppliedQuery, Option<&'a owner_todo::Owner>)> {
+    let without = |f: fn(&mut AppliedQuery)| {
+        let mut q = q.clone();
+        f(&mut q);
+        q
+    };
+    let mut out = vec![];
+    if let Some(v) = &q.occupation {
+        out.push((
+            format!("職種「{v}」"),
+            without(|q| q.occupation = None),
+            owner,
+        ));
+    }
+    if let Some(v) = &q.company {
+        out.push((
+            format!("会社名「{v}」"),
+            without(|q| q.company = None),
+            owner,
+        ));
+    }
+    if let Some(o) = owner {
+        out.push((format!("担当「{}」", o.name), q.clone(), None));
+    }
+    if !q.prefecture.is_empty() {
+        let name = format!("勤務地「{}」", q.prefecture.join("・"));
+        out.push((name, without(|q| q.prefecture.clear()), owner));
+    }
+    if !q.media.is_empty() {
+        let names: Vec<_> = q.media.iter().map(|m| media_label(m)).collect();
+        let name = format!("媒体「{}」", names.join("・"));
+        out.push((name, without(|q| q.media.clear()), owner));
+    }
+    if !q.contract.is_empty() {
+        let names: Vec<_> = q.contract.iter().map(|c| contract_label(*c)).collect();
+        let name = format!("契約「{}」", names.join("・"));
+        out.push((name, without(|q| q.contract.clear()), owner));
+    }
+    if let Some(v) = &q.publication {
+        let name = format!("求人の状態「{v}」");
+        out.push((name, without(|q| q.publication = None), owner));
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -579,6 +741,9 @@ fn count(
     if let Some(v) = &query.company {
         let companies: BTreeSet<&str> = rows.iter().map(|r| r.company.as_str()).collect();
         conditions.push(match companies.len() {
+            0 if !base.index.deals.iter().any(|d| base.company_matches(d, v)) => {
+                format!("会社名か取引名に「{v}」を含む（取引先の一覧に、当たる会社がありません）")
+            }
             0 => format!("会社名か取引名に「{v}」を含む"),
             _ => format!(
                 "会社名か取引名に「{v}」を含む（{}{}）",
@@ -652,6 +817,8 @@ fn count(
         conditions,
         warning,
         notes,
+        unused: vec![],
+        relaxed: vec![],
         applications_at: read_at,
         listings_at: base.index.built_at.clone(),
     }

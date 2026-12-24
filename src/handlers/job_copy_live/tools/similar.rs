@@ -553,21 +553,20 @@ fn compare(
             .or_else(|| base.company_id(d).map(|c| format!("会社{c}")))
             .unwrap_or_else(|| format!("取引{}", d.id))
     };
+    let word = query
+        .occupation
+        .as_deref()
+        .map(|w| occupation::core(w).unwrap_or_else(|| w.to_owned()));
     // この取引の求人。職種と媒体をここから決める。
     let mine: Vec<&Listing> = base
         .index
         .records
         .iter()
         .filter(|r| base.contract(r).is_some_and(|c| c.deal.id == deal.id))
-        .filter(|r| {
-            query
-                .occupation
-                .as_deref()
-                .is_none_or(|w| occupation::matches(r, w))
-        })
+        .filter(|r| word.as_deref().is_none_or(|w| occupation::matches(r, w)))
         .collect();
     if mine.is_empty() {
-        return Err(ToolError::Cannot(match &query.occupation {
+        return Err(ToolError::Cannot(match &word {
             Some(w) => format!("この取引に「{w}」の求人が無いため、比べられません。"),
             None => "この取引を今の契約とする求人が無いため、職種や地域が分からず比べられません。"
                 .into(),
