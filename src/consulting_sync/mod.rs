@@ -9,9 +9,12 @@ pub mod deals;
 pub mod history;
 pub mod mail;
 pub mod mtg;
+pub mod nightly;
 pub mod pyfmt;
 pub mod renewal;
 pub mod stages;
+pub mod state;
+pub mod writer;
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -99,11 +102,96 @@ pub fn carry_over(
     Ok(n)
 }
 
+/// 夜の更新の定時の回 (`nightly::run_once`) が組み立てている間だけ入る、匿名メモリの上限 (バイト。0 は見ない)
+static ARMED_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 組み立ての間だけ上限を入れ、手放したら外す
+pub(crate) struct ArmedLimit;
+
+impl ArmedLimit {
+    pub(crate) fn new(limit: u64) -> Self {
+        ARMED_LIMIT.store(limit, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for ArmedLimit {
+    fn drop(&mut self) {
+        ARMED_LIMIT.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 待たずに一気に増える所 (2 秒おきの見張りが測れない所) の手前で呼ぶ。今の匿名メモリに `jump_mb` を足すと
+/// 上限を超えるなら、(今の量, 上限) を返す。上限が入っていない回 (手元の道具・試験) と、測れない所 (Linux 以外) では None
+pub fn near_limit(jump_mb: u64) -> Option<(u64, u64)> {
+    let limit = ARMED_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+    if limit == 0 {
+        return None;
+    }
+    crate::mem_watch::trim_now();
+    let (used, _) = mem_in_use()?;
+    (used + (jump_mb << 20) > limit).then_some((used, limit))
+}
+
+/// 夜の更新が数えるメモリ: 匿名メモリと、一時ファイルが tmpfs のときに使う共有メモリ (cgroup の shmem)。
+/// 一時ファイルが disk にあれば shmem はほぼ 0 なので、いつも足す。Linux 以外では None
+pub fn mem_in_use() -> Option<(u64, &'static str)> {
+    let (anon, place) = crate::mem_watch::anon_in_use()?;
+    Some(match crate::mem_watch::shmem_in_use() {
+        Some(sh) if place == "cgroup_anon" => (anon + sh, "cgroup_anon+shmem"),
+        _ => (anon, place),
+    })
+}
+
+/// 一時ファイルの置き場 (`std::env::temp_dir()`) の種類 (`/proc/mounts` の、一番長く一致する置き場の種類)。
+/// 読めなければ None (Linux 以外)
+pub fn temp_dir_fstype() -> Option<String> {
+    let mounts = std::fs::read_to_string("/proc/mounts").ok()?;
+    let dir = std::env::temp_dir();
+    let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+    fstype_of(&mounts, &dir.to_string_lossy())
+}
+
+fn fstype_of(mounts: &str, path: &str) -> Option<String> {
+    mounts
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let _dev = it.next()?;
+            let at = it.next()?.replace("\\040", " ");
+            let ty = it.next()?;
+            let inside = path == at
+                || at == "/"
+                || path.starts_with(&format!("{}/", at.trim_end_matches('/')));
+            inside.then(|| (at.len(), ty.to_string()))
+        })
+        .max_by_key(|(n, _)| *n)
+        .map(|(_, t)| t)
+}
+
+/// 段の中の区切り。測れる所 (Linux) では、その時点の匿名メモリを添えて info で出す
+/// (Render のログで、夜の更新のどこで増えたかが分かる)。測れない所では debug
+pub fn mark(name: &'static str) {
+    // 夜の更新は専用のスレッドで動くので、ここで手放した分を OS に返してから測る (Linux の glibc のときだけ)
+    crate::mem_watch::trim_now();
+    match crate::mem_watch::anon_in_use() {
+        Some((used, place)) => tracing::info!(
+            target: "consulting_sync::mark",
+            anon_mb = used >> 20,
+            measured = place,
+            "consulting sync: 区切り {name}"
+        ),
+        None => tracing::debug!(target: "consulting_sync::mark", "区切り {name}"),
+    }
+}
+
 /// 前回の表 (書き先のシートの今の中身)。履歴の 2 表と、前回書いた行数 (`CS_メタ` の `行数:<表>`)。
 #[derive(Debug, Default)]
 pub struct Previous {
     pub tables: HashMap<String, Table>,
     pub recorded_rows: HashMap<String, usize>,
+    /// `CS_日次状態` を読み解いた中身 (夜の更新が 1 回だけ読み解いて C3・C4 に渡す。無ければ各段が読み解く)
+    pub artifacts: Option<std::sync::Arc<state::Arts>>,
 }
 
 impl Previous {
@@ -146,6 +234,64 @@ pub fn check_previous(name: &str, cols: &[String], previous: &Previous) -> Resul
             prev.rows.len()
         )),
         Some(_) => Ok(()),
+    }
+}
+
+/// 書く段に渡してよい表か (Python の `sheet_transaction.validate` と `finalize` の確かめ)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteKind {
+    /// 毎回作り直す表。前回より 2 割を超えて減ったら止める
+    Rebuilt,
+    /// 前回の行を残して足す表。前回が 0 行で読めたとき・前回より減ったときは止める
+    Appended,
+    /// 前回の行を残して足す表のうち、前回が 0 行でもよいもの (担当交代)。減ったら止める
+    Growing,
+    /// 行が 0 でもよい表 (結び付け待ち)。列と前回の読み取りだけ見る
+    Free,
+}
+
+/// `may_create`: 前回の表が無くてもよい (Python が新しく作るのを許している表)
+pub fn write_ready(
+    name: &str,
+    new: &Table,
+    previous: &Previous,
+    kind: WriteKind,
+    may_create: bool,
+) -> Result<(), String> {
+    let Some(prev) = previous.tables.get(name) else {
+        return if may_create {
+            Ok(())
+        } else {
+            Err(format!("{name}: 前回の表を読めていません"))
+        };
+    };
+    if prev.cols != new.cols {
+        return Err(format!(
+            "{name}: 列の並びが前回と違います (前回 {} 列・今 {} 列)",
+            prev.cols.len(),
+            new.cols.len()
+        ));
+    }
+    match previous.recorded_rows.get(name) {
+        None => return Err(format!("{name}: 前回書いた行数が CS_メタ にありません")),
+        Some(&n) if n != prev.rows.len() => {
+            return Err(format!(
+                "{name}: 前回の表が途中までしか読めていません ({} 行。前回書いたのは {n} 行)",
+                prev.rows.len()
+            ))
+        }
+        Some(_) => {}
+    }
+    let (old, now) = (prev.rows.len(), new.rows.len());
+    match kind {
+        WriteKind::Rebuilt if (now as f64) < old as f64 * 0.8 => Err(format!(
+            "{name}: 前回より 2 割を超えて減りました ({old} → {now} 行)"
+        )),
+        WriteKind::Appended if old == 0 => Err(format!("{name}: 前回の表に行がありません")),
+        WriteKind::Appended | WriteKind::Growing if now < old => Err(format!(
+            "{name}: 前回の行を残して足す表なのに減りました ({old} → {now} 行)"
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -548,4 +694,16 @@ pub async fn build_c1(
     out.hubspot_requests = hs.requests;
     out.took_secs = started.elapsed().as_secs();
     Ok(out)
+}
+
+#[cfg(test)]
+mod temp_fs_tests {
+    #[test]
+    fn 一時ファイルの置き場の種類は一番長く一致する所() {
+        let m = "overlay / overlay rw 0 0\ntmpfs /tmp tmpfs rw 0 0\n/dev/x /data ext4 rw 0 0\n";
+        assert_eq!(super::fstype_of(m, "/tmp").as_deref(), Some("tmpfs"));
+        assert_eq!(super::fstype_of(m, "/tmp/a").as_deref(), Some("tmpfs"));
+        assert_eq!(super::fstype_of(m, "/tmpx").as_deref(), Some("overlay"));
+        assert_eq!(super::fstype_of(m, "/var/tmp").as_deref(), Some("overlay"));
+    }
 }

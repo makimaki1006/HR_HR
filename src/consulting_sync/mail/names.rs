@@ -397,8 +397,8 @@ mod tests {
     #[test]
     fn office_split() {
         assert_eq!(
-            split_office("サブスク継続①＿テスト株式会社　筑波工場"),
-            ("テスト株式会社".to_string(), "筑波工場".to_string())
+            split_office("サブスク継続①＿テスト株式会社　第一工場"),
+            ("テスト株式会社".to_string(), "第一工場".to_string())
         );
         assert_eq!(split_office("テスト株式会社＿本社").1, "");
     }
