@@ -258,12 +258,14 @@ async fn applications(
 }
 
 /// 期間の応募の数を求人ごとに（先回りの提案が、媒体の数字の穴を見つけるのに使う）。応募者の中身は読まない。
+/// 質問の画面の入れ物（[`Cache`]）は使わない。裏の計算が質問の画面の読み取りを待たせず、覚えた分も上書きしないため。
 pub(crate) async fn counts_by_listing(
     service: &JobReadService,
     from: NaiveDate,
     to: NaiveDate,
 ) -> Result<HashMap<String, u64>, ToolError> {
-    let (apps, _) = applications(service, from, to.min(today())).await?;
+    let to = to.min(today());
+    let apps = fetch(service, from, to).await?;
     let mut out: HashMap<String, u64> = HashMap::new();
     for a in apps.iter().filter(|a| a.day >= from && a.day <= to) {
         for l in &a.listings {

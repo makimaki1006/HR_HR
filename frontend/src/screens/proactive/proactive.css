@@ -23,3 +23,6 @@
 .pro-fold { margin-top: 14px; font-size: 13px; }
 .pro-fold > summary { color: var(--ask-blue); cursor: pointer; }
 .pro-fold ul { margin-top: 6px; padding-left: 20px; }
+.pro-scope { margin: 4px 0 0; color: var(--ask-muted); font-size: 12px; }
+.pro-expiring { margin-top: 32px; }
+.pro-expiring > h2 { padding-bottom: 4px; border-bottom: 2px solid var(--ask-ink); font-size: 16px; }

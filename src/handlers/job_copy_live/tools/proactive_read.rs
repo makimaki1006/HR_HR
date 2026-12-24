@@ -84,6 +84,8 @@ pub(crate) struct Facts {
     /// 履歴を読んだ求人だけ Some。読んだ履歴の一番古い日（これより前の変更は分からない）。
     pub(crate) history_from: Option<NaiveDate>,
     pub(crate) changes: Vec<Change>,
+    /// 求人の状態（`kyuujin_status`）が「公開中」になった日（日本時間）。履歴を読んだ求人だけ。
+    pub(crate) published: Vec<NaiveDate>,
 }
 
 fn whole(v: &Value) -> Option<u64> {
@@ -296,6 +298,23 @@ pub(crate) fn changes(history: &[(DateTime<Utc>, String)], hrh: bool) -> Vec<Cha
     }
     out
 }
+/// 状態の履歴から、「公開中」になった日（それより前が公開中でなかった版）を古い順に。
+pub(crate) fn published_days(history: &[(DateTime<Utc>, String)]) -> Vec<NaiveDate> {
+    let mut versions: Vec<&(DateTime<Utc>, String)> = history.iter().collect();
+    versions.sort_by_key(|v| v.0);
+    let mut out = vec![];
+    let mut before: Option<&str> = None;
+    for (at, value) in versions {
+        let now = value.trim();
+        if now == PUBLISHED && before != Some(PUBLISHED) {
+            out.push(jst_day(*at));
+        }
+        before = Some(now);
+    }
+    out
+}
+const PUBLISHED: &str = "公開中";
+const STATUS: &str = "kyuujin_status";
 fn history_of(row: &Value, key: &str) -> Vec<(DateTime<Utc>, String)> {
     row["propertiesWithHistory"][key]
         .as_array()
@@ -358,7 +377,7 @@ async fn batch(
         ],
     });
     if with_history {
-        body["propertiesWithHistory"] = json!([HRH_BODY, listings::AW_BODY]);
+        body["propertiesWithHistory"] = json!([HRH_BODY, listings::AW_BODY, STATUS]);
     }
     let data = service
         .request("/crm/v3/objects/0-420/batch/read", &[], Some(body))
@@ -401,6 +420,7 @@ async fn batch(
                 let h = history_of(row, if hrh { HRH_BODY } else { listings::AW_BODY });
                 facts.history_from = h.iter().map(|v| jst_day(v.0)).min();
                 facts.changes = changes(&h, hrh);
+                facts.published = published_days(&history_of(row, STATUS));
             }
             Some((id, facts))
         })
@@ -423,8 +443,14 @@ pub(crate) async fn touches(
     let mut out: HashMap<String, Touch> = HashMap::new();
     for (kind, props) in [
         ("meetings", vec!["hs_timestamp"]),
-        ("emails", vec!["hs_timestamp", "hs_email_direction"]),
+        (
+            "emails",
+            vec!["hs_timestamp", "hs_email_direction", "hs_email_subject"],
+        ),
     ] {
+        // 送ったメールは、一斉の案内（同じ件名を多くの案件に送ったもの・年末年始の案内など）を数えない。
+        // 件名は数えるためだけに読み、画面には出さない。
+        let mut found: Vec<(String, NaiveDate, String)> = vec![];
         let links = service.association_map("0-3", deals, kind).await?;
         let mut owner: HashMap<String, String> = HashMap::new();
         for (deal, ids) in &links {
@@ -456,6 +482,10 @@ pub(crate) async fn touches(
                 {
                     continue;
                 }
+                let subject = row["properties"]["hs_email_subject"]
+                    .as_str()
+                    .map(squeeze)
+                    .unwrap_or_default();
                 let Some(day) = DateTime::parse_from_rfc3339(at)
                     .ok()
                     .map(|t| jst_day(t.with_timezone(&Utc)))
@@ -464,15 +494,48 @@ pub(crate) async fn touches(
                     continue;
                 };
                 let Some(deal) = owner.get(id) else { continue };
-                let t = out.entry(deal.clone()).or_default();
-                let slot = if kind == "meetings" {
-                    &mut t.meeting
-                } else {
-                    &mut t.email
-                };
-                *slot = (*slot).max(Some(day));
+                found.push((deal.clone(), day, subject));
             }
+        }
+        let mut spread: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+        for (deal, _, subject) in &found {
+            if !subject.is_empty() {
+                spread.entry(subject).or_default().insert(deal);
+            }
+        }
+        for (deal, day, subject) in &found {
+            if kind == "emails"
+                && (is_notice(subject)
+                    || spread
+                        .get(subject.as_str())
+                        .is_some_and(|d| d.len() >= BULK_DEALS))
+            {
+                continue;
+            }
+            let t = out.entry(deal.clone()).or_default();
+            let slot = if kind == "meetings" {
+                &mut t.meeting
+            } else {
+                &mut t.email
+            };
+            *slot = (*slot).max(Some(*day));
         }
     }
     Ok(out)
+}
+/// 同じ件名をこの数以上の案件に送ったメールは、一斉の案内とみなす。
+const BULK_DEALS: usize = 5;
+/// 一斉の案内の件名（年末年始・休業のお知らせなど）。
+pub(crate) fn is_notice(subject: &str) -> bool {
+    [
+        "年末年始",
+        "休業",
+        "夏季休暇",
+        "お盆",
+        "ゴールデンウィーク",
+        "GW期間",
+        "一斉",
+    ]
+    .iter()
+    .any(|w| subject.contains(w))
 }

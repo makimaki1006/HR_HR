@@ -16,6 +16,14 @@ const PAY_RANGE: f64 = 0.15;
 const MIN_COMPANY_WEEKS: u32 = 8;
 /// 見出しの数字がこの倍率以上変わったら「決め方で変わる」と書く。
 const SWING: f64 = 1.5;
+/// 先回りの提案で外す順（雇用形態は外さない）。
+const PROACTIVE_STEPS: [Relax; 5] = [
+    Relax::Size,
+    Relax::Pay,
+    Relax::Industry,
+    Relax::Region,
+    Relax::Nation,
+];
 /// 外す順。
 const STEPS: [Relax; 6] = [
     Relax::Size,
@@ -541,22 +549,70 @@ pub(crate) async fn run(
     compare(&base, deal, owner, query, corporations.as_ref(), None).map(|(answer, ..)| answer)
 }
 
-/// 先回りの提案（`proactive`）用: この取引の媒体・職種と、近い他社の求人（索引の位置）。
-/// `kinds` は索引の全求人の職種（`occupation::of`）。比べられなければ None。
+/// 先回りの提案（`proactive`）が使う、近い他社の選び方の結果。
+pub(super) struct Picked {
+    pub(super) media: &'static str,
+    pub(super) kind: String,
+    /// 近い他社の求人（索引の位置）。
+    pub(super) pool: Vec<usize>,
+    /// この取引の雇用形態（比べる相手も同じ雇用形態だけ）。分からなければ None。
+    pub(super) employment: Option<&'static str>,
+    /// 地方を全国に広げたか。
+    pub(super) nationwide: bool,
+    /// どこまで広げた比べか（カードに出す 1 行）。
+    pub(super) scope: String,
+}
+/// 先回りの提案（`proactive`）用: この取引の媒体・職種と、近い他社の求人。
+/// 雇用形態は外さない（[`PROACTIVE_STEPS`]）。`kinds` は索引の全求人の職種（`occupation::of`）。比べられなければ None。
 pub(super) fn pool(
     base: &Base,
     deal: &Deal,
     kinds: &[Option<String>],
-) -> Option<(&'static str, String, Vec<usize>)> {
+    kind: &str,
+) -> Option<Picked> {
     let query = SimilarQuery {
         deal_id: Some(deal.id.clone()),
         ..Default::default()
     };
     // 直近 2 週にも数字のある求人だけで「近い他社」を選ぶ（もう出ていない求人で数をそろえない）。
     let since = last_sunday(today()) - Days::new(7);
-    let (answer, media, pool) =
-        compare(base, deal, None, &query, None, Some((kinds, since))).ok()?;
-    Some((media, answer.occupation, pool))
+    let (answer, media, pool, employment) =
+        compare(base, deal, None, &query, None, Some((kinds, since, kind))).ok()?;
+    let nationwide = answer
+        .conditions
+        .iter()
+        .any(|c| c.name == "地方" && c.state == ConditionState::Relaxed);
+    let used: Vec<String> = answer
+        .conditions
+        .iter()
+        .filter(|c| c.state == ConditionState::Used)
+        .map(|c| format!("{} {}", c.name, c.value))
+        .collect();
+    let off: Vec<&str> = answer
+        .conditions
+        .iter()
+        .filter(|c| c.state != ConditionState::Used)
+        .map(|c| c.name.as_str())
+        .collect();
+    let mut scope = format!("比べた近い他社: {}", used.join("・"));
+    if nationwide {
+        scope.push_str("・全国");
+    }
+    if !off.is_empty() {
+        scope.push_str(&format!("（使っていない条件: {}）", off.join("・")));
+    }
+    Some(Picked {
+        media,
+        kind: answer.occupation,
+        pool,
+        employment,
+        nationwide,
+        scope,
+    })
+}
+/// 求人の雇用形態（正社員 / パート・アルバイト / 契約・派遣など）。
+pub(super) fn employment_of(row: &Listing) -> Option<&'static str> {
+    employment(row)
 }
 /// 求人の給与の形と下限（月給か時給。年俸は月あたり）。
 pub(super) fn pay_of(row: &Listing) -> Option<(&'static str, f64)> {
@@ -572,8 +628,16 @@ fn compare(
     owner: Option<String>,
     query: &SimilarQuery,
     corporations: Option<&HashMap<String, String>>,
-    kind_cache: Option<(&[Option<String>], NaiveDate)>,
-) -> Result<(SimilarAnswer, &'static str, Vec<usize>), ToolError> {
+    kind_cache: Option<(&[Option<String>], NaiveDate, &str)>,
+) -> Result<
+    (
+        SimilarAnswer,
+        &'static str,
+        Vec<usize>,
+        Option<&'static str>,
+    ),
+    ToolError,
+> {
     let company_key = |d: &Deal| {
         corporations
             .and_then(|m| m.get(&d.id))
@@ -586,12 +650,18 @@ fn compare(
         .as_deref()
         .map(|w| occupation::core(w).unwrap_or_else(|| w.to_owned()));
     // この取引の求人。職種と媒体をここから決める。
+    // 先回りの提案は、決めた職種の区分（`occupation::of`）の求人だけ。
     let mine: Vec<&Listing> = base
         .index
         .records
         .iter()
-        .filter(|r| base.contract(r).is_some_and(|c| c.deal.id == deal.id))
-        .filter(|r| word.as_deref().is_none_or(|w| occupation::matches(r, w)))
+        .enumerate()
+        .filter(|(_, r)| base.contract(r).is_some_and(|c| c.deal.id == deal.id))
+        .filter(|(pos, r)| match kind_cache {
+            Some((k, _, want)) => k[*pos].as_deref() == Some(want),
+            None => word.as_deref().is_none_or(|w| occupation::matches(r, w)),
+        })
+        .map(|(_, r)| r)
         .collect();
     if mine.is_empty() {
         return Err(ToolError::Cannot(match &word {
@@ -643,7 +713,7 @@ fn compare(
             .filter_map(|(pos, row)| {
                 let year = live(row)?;
                 let same = match kind_cache {
-                    Some((k, since)) => {
+                    Some((k, since, _)) => {
                         k[pos].as_deref() == Some(kind.as_str())
                             && row.perf.as_ref().is_some_and(|p| p.latest_end >= since)
                     }
@@ -699,14 +769,20 @@ fn compare(
         industry: industry(deal),
         size: size(deal),
     };
+    // 先回りの提案では雇用形態を外さない（違う雇用形態と比べない）。
+    let order: &[Relax] = if kind_cache.is_some() {
+        &PROACTIVE_STEPS
+    } else {
+        &STEPS
+    };
     let mut steps: Vec<SimilarStep> = vec![];
     let mut adopted: Option<usize> = None;
     let mut chosen: Vec<&Item> = vec![];
-    for n in 0..=STEPS.len() {
+    for n in 0..=order.len() {
         let hits: Vec<&Item> = others
             .iter()
             .copied()
-            .filter(|i| target.fits(i, &STEPS[..n]))
+            .filter(|i| target.fits(i, &order[..n]))
             .collect();
         let stats = stats(&hits, base);
         let take =
@@ -714,21 +790,21 @@ fn compare(
         if take {
             adopted = Some(n);
         }
-        if take || (n == STEPS.len() && adopted.is_none()) {
+        if take || (n == order.len() && adopted.is_none()) {
             chosen = hits;
         }
         steps.push(SimilarStep {
             relaxed: n
                 .checked_sub(1)
                 .map_or("なし（全部の条件を使う）", |i| {
-                    relax_label(STEPS[i])
+                    relax_label(order[i])
                 })
                 .into(),
             stats,
             adopted: take,
         });
     }
-    let at = adopted.unwrap_or(STEPS.len());
+    let at = adopted.unwrap_or(order.len());
     let swing = adopted
         .and_then(|n| steps.get(n + 1))
         .filter(|next| swings(&steps[at].stats, &next.stats))
@@ -778,7 +854,7 @@ fn compare(
         media: applied::media_label(media).into(),
         from: (to - Days::new(YEAR_DAYS - 1)).to_string(),
         to: to.to_string(),
-        conditions: conditions(&target, &STEPS[..at]),
+        conditions: conditions(&target, &order[..at]),
         enough: adopted.is_some(),
         stats: steps[at].stats.clone(),
         swing,
@@ -791,7 +867,7 @@ fn compare(
         notes,
         listings_at: base.index.built_at.clone(),
     };
-    Ok((answer, media, pool))
+    Ok((answer, media, pool, target.employment))
 }
 /// 見出しの 2 つの数字のどちらかが `SWING` 倍以上、上か下に変わるか。
 fn swings(a: &SimilarStats, b: &SimilarStats) -> bool {

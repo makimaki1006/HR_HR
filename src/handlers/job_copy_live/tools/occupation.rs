@@ -7,8 +7,23 @@
 //! 見る文字は、Indeed に出している職種名（AirWork は「職種」）→ 求人票の「職種」→ 求人名の順。
 use super::*;
 
+/// 建設の現場の仕事。「足場組立」が「組立」で製造に入らないよう、1 より先に見る。
+const CONSTRUCTION: [&str; 9] = [
+    "足場",
+    "建設現場",
+    "施工管理",
+    "土木",
+    "解体",
+    "とび職",
+    "鳶",
+    "型枠",
+    "鉄筋",
+];
 /// 表に出す区分の名前。2 で決めたものは大まかだと分かるようにする。
 pub(crate) fn of_text(text: &str) -> Option<String> {
+    if CONSTRUCTION.iter().any(|w| text.contains(w)) {
+        return Some("建設".into());
+    }
     super::moves::job_kind(text)
         .map(str::to_owned)
         .or_else(|| crate::handlers::job_copy_live::apply_reasons::classify(text).map(coarse))

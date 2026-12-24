@@ -36,14 +36,18 @@ function Card({ card }: { card: ProactiveCard }) {
         <span className="pro-meta">
           {card.deal_name}・{card.occupation}・{card.media}
         </span>
-        <span className="pro-since">{card.since}</span>
+        <span className="pro-since">
+          {card.reason}: {card.since}
+        </span>
       </div>
+      <p className="pro-scope">{card.scope}</p>
       <section className="pro-block">
         <h4>なぜこの案件か</h4>
         <ul>
           {card.why.map((w) => (
             <li key={w}>{w}</li>
           ))}
+          {card.other_media && <li>{card.other_media}</li>}
         </ul>
       </section>
       <section className="pro-block">
@@ -68,7 +72,7 @@ function Card({ card }: { card: ProactiveCard }) {
           {card.examples.length > 0 && (
             <div className="ask-table-wrap">
               <table className="ask-table">
-                <caption>近い他社の例（増えた順）</caption>
+                <caption>近い他社の例（増えた順）。社内だけ。顧客に見せない</caption>
                 <thead>
                   <tr>
                     <th>会社</th>
@@ -131,6 +135,18 @@ function Owner({ owner }: { owner: ProactiveOwner }) {
       {owner.cards.map((c) => (
         <Card key={c.deal_id} card={c} />
       ))}
+      {owner.more.length > 0 && (
+        <details className="pro-fold">
+          <summary>ほかに選んだ案件（{num(owner.more.length)}件。担当ごとに 3 件までのため、カードにしていません）</summary>
+          <ul>
+            {owner.more.map((w) => (
+              <li key={w.deal_url}>
+                <Out href={w.deal_url}>{w.company}</Out>（{w.deal_name}）— {w.what}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
     </section>
   );
 }
@@ -141,8 +157,9 @@ function Ready({ data }: { data: ProactiveResponse }) {
   const notJudged = data.excluded
     .filter((x) => x.reason.startsWith("（判断しない）"))
     .reduce((n, x) => n + x.deals, 0);
-  const withCards = data.owners.filter((o) => o.cards.length > 0);
+  const withCards = data.owners.filter((o) => o.cards.length > 0 || o.more.length > 0);
   const waiting = data.owners.filter((o) => o.waiting.length > 0);
+  const expiring = data.owners.filter((o) => o.expiring.length > 0);
   return (
     <>
       <div className="pro-summary">
@@ -150,7 +167,7 @@ function Ready({ data }: { data: ProactiveResponse }) {
           比べた 4 週 <b>{data.recent}</b>（その前の 8 週 {data.base}）
         </span>
         <span>
-          見た案件 <b>{num(data.checked)}</b>・選んだ <b>{num(data.flagged)}</b>・出した <b>{num(data.shown)}</b>・手を打った直後 <b>{num(data.waiting)}</b>
+          見た案件 <b>{num(data.checked)}</b>・選んだ <b>{num(data.flagged)}</b>・出した <b>{num(data.shown)}</b>・手を打った直後 <b>{num(data.waiting)}</b>・満了が近い <b>{num(data.expiring)}</b>
         </span>
         <span>
           {stamp(data.computed_at)} 時点（求人の一覧は {stamp(data.listings_at)}）
@@ -158,7 +175,7 @@ function Ready({ data }: { data: ProactiveResponse }) {
       </div>
       <details className="pro-fold">
         <summary>
-          記録の穴で低く見えているだけのため除いた案件 {num(holes)} 件・判断しなかった案件 {num(notJudged)} 件（内訳）
+          記録の穴で低く見えているだけのため除いた案件 {num(holes)} 件・判断しなかった案件 {num(notJudged)} 件（内訳。職種が 2 つある案件は、2 つの理由に入ることがある）
         </summary>
         <div className="ask-table-wrap">
           <table className="ask-table">
@@ -187,6 +204,70 @@ function Ready({ data }: { data: ProactiveResponse }) {
       {withCards.map((o) => (
         <Owner key={o.name} owner={o} />
       ))}
+      {expiring.length > 0 && (
+        <section className="pro-expiring">
+          <h2>契約の満了が 30 日以内のため、提案していない案件（{num(data.expiring)}件）</h2>
+          <div className="ask-table-wrap">
+            <table className="ask-table">
+              <thead>
+                <tr>
+                  <th>担当</th>
+                  <th>会社（案件）</th>
+                  <th>満了日</th>
+                  <th>HubSpot のステージ</th>
+                  <th>選んだ理由</th>
+                </tr>
+              </thead>
+              <tbody>
+                {expiring.flatMap((o) =>
+                  o.expiring.map((x) => (
+                    <tr key={x.deal_url}>
+                      <td>{o.name}</td>
+                      <th>
+                        <Out href={x.deal_url}>{x.company}</Out>（{x.deal_name}）
+                      </th>
+                      <td>{x.expires}</td>
+                      <td>{x.stage}</td>
+                      <td>{x.why}</td>
+                    </tr>
+                  )),
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+      {data.dropped.length > 0 && (
+        <details className="pro-fold">
+          <summary>
+            HubSpot の応募の記録が前の 8 週より大きく落ちたが、カードにしていない案件（{num(data.dropped.length)}件。理由つき）
+          </summary>
+          <div className="ask-table-wrap">
+            <table className="ask-table">
+              <thead>
+                <tr>
+                  <th>担当</th>
+                  <th>会社（案件）</th>
+                  <th>応募の記録（前の 8 週 → 直近 4 週）</th>
+                  <th>カードにしていない理由</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.dropped.map((x) => (
+                  <tr key={x.deal_url}>
+                    <td>{x.owner}</td>
+                    <th>
+                      <Out href={x.deal_url}>{x.company}</Out>（{x.deal_name}）
+                    </th>
+                    <td>{x.records}</td>
+                    <td>{x.reason}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      )}
       {waiting.length > 0 && (
         <details className="pro-fold pro-waiting">
           <summary>手を打った直後のため、今回は出していない案件（{num(data.waiting)}件）</summary>
@@ -240,7 +321,7 @@ export function ProactiveScreen() {
         </p>
         <h1>先回りの提案（試し）</h1>
         <p className="pro-lead">
-          直近 4 週の応募が、近い他社の半分以下の案件を、担当ごとに 3 件まで出します。誰にも送っていません。
+          直近 4 週の応募が近い他社の半分以下か、その案件の前の 8 週から大きく落ちた案件を、担当ごとに 3 件まで出します。誰にも送っていません。
         </p>
         {error && <p className="ask-error">{error}</p>}
         {data && data.status !== "ready" && <p className="ask-progress">{data.message}</p>}

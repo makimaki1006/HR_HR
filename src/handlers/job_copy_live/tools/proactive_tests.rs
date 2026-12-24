@@ -110,6 +110,9 @@ fn world() -> World {
         pool,
     }
 }
+fn kinds_of(b: &Base) -> Vec<Option<String>> {
+    b.index.records.iter().map(occupation::of).collect()
+}
 fn calendars(facts: &HashMap<String, Facts>) -> HashMap<&'static str, Calendar> {
     let cal = Calendar::of(facts.values().map(|f| &f.weeks)).unwrap();
     [("hrh", cal)].into_iter().collect()
@@ -209,27 +212,33 @@ fn a_deal_far_below_near_companies_is_flagged_with_numbers_and_since() {
     let w = world();
     let cals = calendars(&w.facts);
     let (by_deal, companies) = layout(&w.base);
+    let kinds = kinds_of(&w.base);
     let ctx = Ctx {
         base: &w.base,
         facts: &w.facts,
         calendars: &cals,
         records: None,
+        records_base: None,
         today: d("2026-12-24"),
         by_deal: &by_deal,
         companies: &companies,
+        kinds: &kinds,
     };
     let unit = Unit {
         deal: w.base.deal("A").unwrap(),
         media: "hrh",
-        kind: "運転".into(),
+        kind: kinds[0].clone().unwrap(),
         pool: w.pool.clone(),
+        employment: Some("正社員"),
+        nationwide: false,
+        scope: String::new(),
     };
     let Verdict::Flag(e) = evaluate(&ctx, &unit) else {
         panic!("not flagged")
     };
     // 直近 4 週（11/23〜12/20）: 2 求人 × 4 週 = 8 週、応募 0。他社は 4 週で 2 件。
     assert_eq!((e.recent.weeks, e.recent.apps), (8, 0));
-    assert_eq!(e.pool_rate, 2.0);
+    assert_eq!(e.pool_rate, Some(2.0));
     assert_eq!(e.pool_companies, 6);
     assert_eq!(e.shortfall, 4.0);
     let (lines, since) = why(&ctx, &e);
@@ -270,8 +279,8 @@ fn a_deal_far_below_near_companies_is_flagged_with_numbers_and_since() {
     assert!(p.action.is_none());
     assert!(p.unknown.unwrap().starts_with("理由は分からない。"));
 
-    // 応募の記録で数え直しても低ければ、そのまま選ぶ（2 件 → 1 求人 4 週あたり 1 件、近い他社の半分以下）。
-    let records: HashMap<String, u64> = [("1".to_owned(), 2)].into_iter().collect();
+    // 応募の記録で数え直しても低ければ、そのまま選ぶ（1 件 → 1 求人 4 週あたり 0.5 件、3 件足りない）。
+    let records: HashMap<String, u64> = [("1".to_owned(), 1)].into_iter().collect();
     let ctx_low = Ctx {
         records: Some(&records),
         ..ctx
@@ -293,6 +302,7 @@ fn holes_are_excluded_not_flagged() {
     let mut w = world();
     let cals = calendars(&w.facts);
     let (by_deal, companies) = layout(&w.base);
+    let kinds = kinds_of(&w.base);
     // 掲載中なのに最後の 2 週の数字が無い → 取得の止まった週。
     for id in ["1", "2"] {
         let f = w.facts.get_mut(id).unwrap();
@@ -302,8 +312,11 @@ fn holes_are_excluded_not_flagged() {
     let unit = Unit {
         deal: w.base.deal("A").unwrap(),
         media: "hrh",
-        kind: "運転".into(),
+        kind: kinds[0].clone().unwrap(),
         pool: w.pool.clone(),
+        employment: Some("正社員"),
+        nationwide: false,
+        scope: String::new(),
     };
     let skip = |facts: &HashMap<String, Facts>| {
         let ctx = Ctx {
@@ -311,9 +324,11 @@ fn holes_are_excluded_not_flagged() {
             facts,
             calendars: &cals,
             records: None,
+            records_base: None,
             today: d("2026-12-24"),
             by_deal: &by_deal,
             companies: &companies,
+            kinds: &kinds,
         };
         match evaluate(&ctx, &unit) {
             Verdict::Skip(s, n) => format!("{s:?}:{n}"),
@@ -378,14 +393,17 @@ fn change_effect_is_used_only_when_enough_and_bigger_than_unchanged_peers() {
     w.base = base(records, deals);
     let cals = calendars(&w.facts);
     let (by_deal, companies) = layout(&w.base);
+    let kinds = kinds_of(&w.base);
     let ctx = Ctx {
         base: &w.base,
         facts: &w.facts,
         calendars: &cals,
         records: None,
+        records_base: None,
         today: d("2026-12-24"),
         by_deal: &by_deal,
         companies: &companies,
+        kinds: &kinds,
     };
     let fx = effects(&ctx, &pool, d("2026-12-14"));
     let pay = fx.iter().find(|x| x.kind == ChangeKind::PayUp).unwrap();
@@ -396,8 +414,11 @@ fn change_effect_is_used_only_when_enough_and_bigger_than_unchanged_peers() {
     let unit = Unit {
         deal: w.base.deal("A").unwrap(),
         media: "hrh",
-        kind: "運転".into(),
+        kind: kinds[0].clone().unwrap(),
         pool: w.pool.clone(),
+        employment: Some("正社員"),
+        nationwide: false,
+        scope: String::new(),
     };
     let Verdict::Flag(e) = evaluate(&ctx, &unit) else {
         panic!("not flagged")
@@ -444,6 +465,7 @@ fn recent_changes_mark_the_deal_as_waiting() {
     let mut w = world();
     let cals = calendars(&w.facts);
     let (by_deal, companies) = layout(&w.base);
+    let kinds = kinds_of(&w.base);
     w.facts.get_mut("1").unwrap().changes = vec![Change {
         kind: ChangeKind::Catch,
         day: d("2026-12-15"),
@@ -456,9 +478,11 @@ fn recent_changes_mark_the_deal_as_waiting() {
             facts,
             calendars: &cals,
             records: None,
+            records_base: None,
             today: d("2026-12-24"),
             by_deal: &by_deal,
             companies: &companies,
+            kinds: &kinds,
         };
         acted(&ctx, w.base.deal("A").unwrap())
     };
@@ -470,4 +494,136 @@ fn recent_changes_mark_the_deal_as_waiting() {
     let mut older = w.facts.clone();
     older.get_mut("1").unwrap().changes[0].day = d("2026-12-02");
     assert!(acted_text(&older).is_none());
+}
+
+#[test]
+fn a_sharp_drop_from_its_own_past_is_flagged_even_when_near_companies_are_not_low() {
+    // 自分: 前の 8 週は 1 求人 1 週 2 件、直近 4 週は 2 求人で計 2 件（1 求人 4 週あたり 1 件）。
+    // 近い他社: 前も後も 1 求人 4 週あたり 1 件（落ちていない）。近い他社並みなので「低い」では選ばれない。
+    let mut w = world();
+    for id in ["1", "2"] {
+        w.facts.insert(
+            id.to_owned(),
+            facts(weeks(14, |i| match i {
+                2..=9 => 2,
+                10 | 12 => u64::from(id == "1"),
+                _ => 0,
+            })),
+        );
+    }
+    for c in 0..6 {
+        w.facts
+            .insert(format!("P{c}"), facts(weeks(14, |i| u64::from(i % 4 == 0))));
+    }
+    let cals = calendars(&w.facts);
+    let (by_deal, companies) = layout(&w.base);
+    let kinds = kinds_of(&w.base);
+    let ctx = Ctx {
+        base: &w.base,
+        facts: &w.facts,
+        calendars: &cals,
+        records: None,
+        records_base: None,
+        today: d("2026-12-24"),
+        by_deal: &by_deal,
+        companies: &companies,
+        kinds: &kinds,
+    };
+    let unit = Unit {
+        deal: w.base.deal("A").unwrap(),
+        media: "hrh",
+        kind: kinds[0].clone().unwrap(),
+        pool: w.pool.clone(),
+        employment: Some("正社員"),
+        nationwide: false,
+        scope: String::new(),
+    };
+    let Verdict::Flag(e) = evaluate(&ctx, &unit) else {
+        panic!("not flagged")
+    };
+    assert!(matches!(
+        e.path,
+        Pick::Drop {
+            ref_label: "同じ媒体の全体",
+            ..
+        }
+    ));
+    // 前 8 週: 32 件 / 16 求人週 → 4 週あたり 8 件。媒体全体は 4 週あたり 2.75 件 → 1 件（36%）。
+    // 全体並みに落ちていたら 8 求人週で約 5.82 件。実際は 2 件で、3.82 件足りない。
+    assert_eq!((e.base.apps, e.recent.apps, e.shortfall), (32, 2, 3.82));
+    let (lines, since) = why(&ctx, &e);
+    assert_eq!(since, "11/23 の週から前の 8 週より大きく落ちた");
+    assert!(
+        lines[1].contains("4 週あたり 8 件（応募 32 件）。直近 4 週はその 13%"),
+        "{}",
+        lines[1]
+    );
+
+    // 掲載中の求人が 1 件も無い案件は、数字があっても出さない。
+    let mut ended = w.base.index.records.clone();
+    for r in ended.iter_mut().filter(|r| r.deal_ids == ["A"]) {
+        r.publication_status = Some("掲載終了".into());
+    }
+    let ended_base = base(ended, w.base.index.deals.clone());
+    let unit2 = Unit {
+        deal: ended_base.deal("A").unwrap(),
+        ..unit
+    };
+    let ctx2 = Ctx {
+        base: &ended_base,
+        ..ctx
+    };
+    assert!(matches!(evaluate(&ctx2, &unit2), Verdict::Skip(s, _) if format!("{s:?}") == "Ended"));
+}
+
+#[test]
+fn zero_impression_rows_do_not_make_earlier_weeks_look_like_holes() {
+    // 表示のある求人は毎週 3 件。12/7 の週からは表示 0 の行も 20 件入る（AirWork の 11/30 の週からの形）。
+    let mut all = vec![];
+    for _ in 0..3 {
+        all.push(weeks(16, |_| 0));
+    }
+    for _ in 0..20 {
+        let mut w = weeks(2, |_| 0);
+        for v in w.values_mut() {
+            v.impressions = 0;
+        }
+        all.push(w);
+    }
+    let cal = Calendar::of(all.iter()).unwrap();
+    assert_eq!(cal.latest, d("2026-12-14"));
+    assert!(cal.holes.is_empty(), "{:?}", cal.holes);
+}
+
+#[test]
+fn publishing_again_is_read_from_the_status_history() {
+    let at =
+        |s: &str| -> DateTime<Utc> { DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc) };
+    let h = vec![
+        (at("2026-12-01T01:00:00Z"), "公開前".to_owned()),
+        (at("2026-12-09T01:00:00Z"), "公開中".to_owned()),
+        (at("2026-12-10T01:00:00Z"), "公開中".to_owned()),
+    ];
+    assert_eq!(published_days(&h), vec![d("2026-12-09")]);
+    let mut w = world();
+    let cals = calendars(&w.facts);
+    let (by_deal, companies) = layout(&w.base);
+    let kinds = kinds_of(&w.base);
+    w.facts.get_mut("1").unwrap().published = vec![d("2026-10-01"), d("2026-12-09")];
+    let ctx = Ctx {
+        base: &w.base,
+        facts: &w.facts,
+        calendars: &cals,
+        records: None,
+        records_base: None,
+        today: d("2026-12-24"),
+        by_deal: &by_deal,
+        companies: &companies,
+        kinds: &kinds,
+    };
+    assert_eq!(
+        acted(&ctx, w.base.deal("A").unwrap()).as_deref(),
+        Some("12/9 求人を公開し直した（最後は 12/9）")
+    );
+    assert!(is_notice("年末年始の応募者対応について"));
 }

@@ -3,15 +3,20 @@
 //! 流れ（数はすべてこのファイルのコードが数える。AI は使わない）:
 //! 1. 契約中の納品管理の案件ごとに、`similar` と同じ決まりで「近い他社の求人」を選ぶ。
 //! 2. 求人の週の数字を HubSpot から読み（`proactive_read`）、直近 4 週の「1 求人 4 週あたりの応募」を、
-//!    同じ 4 週の近い他社（応募が最多の 1 社を除いた全体の値）と比べる。半分以下で、1 件以上足りない案件を選ぶ。
+//!    同じ 4 週の近い他社（応募が最多の 1 社を除いた全体の値）と比べる。半分以下で、3 件以上足りない案件を選ぶ。
 //! 3. 記録の穴で低く見えているだけの案件は除き、理由ごとに数を出す（数字が無い・結び付けの誤り・取得の止まった週・
 //!    掲載を切り替えた直後・応募の記録の方が多い）。
-//! 4. 直近 21 日に本文を変えた・求人を出した案件は「手を打った直後」として提案しない。
+//!    もう 1 つの選び方: 案件のその媒体の求人すべて（職種を問わない）が前の 8 週から大きく落ち、その落ち方が近い他社（足りなければ媒体全体）の落ち方より
+//!    ずっと大きい案件（近い他社もみな少ない時期でも拾う）。
+//! 4. 直近 21 日に本文を変えた・求人を公開した（状態が「公開中」になった）案件は「手を打った直後」として提案しない。
+//!    掲載中の求人が 1 件も無い案件は出さない。契約の満了が 30 日以内の案件は提案せず、満了日とステージを分けて並べる。
 //! 5. 提案は 1 つ。根拠は 2 種類だけ:
 //!    - 近い他社が本文を変えた後に応募が増えたか。変えていない同じ職種の他社と、同じ週どうしで比べる（差の差）。
 //!      件数・会社数が足りない、増え方が小さいときは使わない。
 //!    - 近い他社との数字の比べ（表示・クリック・応募・費用・給与）。変えて増えたかは確かめていない、と書く。
 //!    どちらも足りなければ「理由は分からない」。
+//!
+//! 比べるのは同じ職種・同じ雇用形態の求人だけ（案件の側も近い他社の側も）。地方を全国まで広げた比べでは給与の提案を出さない。
 //!
 //! 人の順位は作らない。担当は名前の順に並べ、案件の並びは「足りない応募の数」の順。
 //! 決まりの数はすべて下の定数（仮。未合意）。
@@ -32,7 +37,8 @@ const MIN_POOL_RATE: f64 = 0.2;
 /// 近い他社の値に対する割合がこれ以下なら「芳しくない」。
 const LOW_RATIO: f64 = 0.5;
 /// 足りない応募（近い他社並みなら来ていた数 − 実際の数）がこれ未満なら選ばない。
-const MIN_SHORTFALL: f64 = 1.0;
+/// 来ていた数が 1〜2 件なら、たまたま 0 件のことはよくある（1 件なら 3 回に 1 回）ので、根拠にしない。
+const MIN_SHORTFALL: f64 = 3.0;
 /// 新しく出した求人の分が、直近 4 週の「求人 × 週」のこの割合以上なら「切り替えた直後」。
 const SWITCH_SHARE: f64 = 0.5;
 /// 同じ案件のほかの媒体の求人に、直近 4 週の応募の記録がこの数以上あれば、案件としては低いと言えない。
@@ -63,6 +69,23 @@ const MIN_CLICKS: u64 = 40;
 const MIN_POOL_IMPRESSIONS: u64 = 5000;
 /// 給与を上げる提案は、近い他社の真ん中よりこの割合以上低いときだけ。
 const PAY_BELOW: f64 = 0.95;
+/// 自社の前からの落ち方: 前の 8 週に、少なくともこの週数と応募があること。
+const DROP_MIN_BASE_WEEKS: u32 = 8;
+const DROP_MIN_BASE_APPS: u64 = 8;
+/// 直近 4 週の 1 求人 4 週あたりの応募が、前の 8 週のこの割合以下。
+const DROP_RATIO: f64 = 0.35;
+/// その落ち方（直近 ÷ 前）が、近い他社か媒体全体の落ち方のこの割合以下。
+const DROP_VS_REF: f64 = 0.5;
+/// 全体並みに落ちていたら来ていた数 − 実際の数が、この数以上。
+const DROP_MIN_LOST: f64 = 3.0;
+/// 前から落ちた案件で、HubSpot の応募の記録（全媒体）がこの割合より落ちていなければ、媒体の数字の穴とみる。
+const RECORDS_HALF: f64 = 0.5;
+/// 契約の満了がこの日数以内なら、提案せずに分けて並べる。
+const EXPIRY_DAYS: u64 = 30;
+/// もう片方の媒体の費用がこの倍以上なら、この媒体の予算の提案はしない。
+const OTHER_COST_TIMES: f64 = 3.0;
+/// 1 回の計算の時間の上限。
+const BUILD_LIMIT: Duration = Duration::from_secs(25 * 60);
 /// 結果を覚える時間。
 const TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const RETRY: Duration = Duration::from_secs(5 * 60);
@@ -122,6 +145,12 @@ pub(crate) struct ProactiveCard {
     pub(crate) ground_kind: GroundKind,
     pub(crate) grounds: Vec<String>,
     pub(crate) examples: Vec<ProactiveExample>,
+    /// 選んだ理由の種類（「近い他社より低い」か「前より大きく落ちた」）。
+    pub(crate) reason: String,
+    /// どこまで広げた比べか（職種・雇用形態・地域など）。
+    pub(crate) scope: String,
+    /// もう片方の媒体の、同じ 4 週の費用と応募（両方に出している案件だけ）。
+    pub(crate) other_media: Option<String>,
     /// この案件の求人（直近 4 週に数えたもの）。
     pub(crate) listings: Vec<ProactiveLink>,
     /// HubSpot に入っている次のアクションの予定（あれば）。
@@ -138,11 +167,37 @@ pub(crate) struct ProactiveWaiting {
     pub(crate) company: String,
     pub(crate) what: String,
 }
+/// 契約の満了が近いため、提案しなかった案件。
+#[derive(Clone, Debug, PartialEq, Serialize, TS)]
+pub(crate) struct ProactiveExpiring {
+    pub(crate) deal_name: String,
+    pub(crate) deal_url: String,
+    pub(crate) company: String,
+    /// 満了日（YYYY/MM/DD）とステージ。
+    pub(crate) expires: String,
+    pub(crate) stage: String,
+    /// 選んだ理由の短い文。
+    pub(crate) why: String,
+}
+/// HubSpot の応募の記録が前の 8 週より大きく落ちたのに、カードにしなかった案件と、その理由。
+#[derive(Clone, Debug, PartialEq, Serialize, TS)]
+pub(crate) struct ProactiveDropped {
+    pub(crate) owner: String,
+    pub(crate) deal_name: String,
+    pub(crate) deal_url: String,
+    pub(crate) company: String,
+    /// 前の 8 週 → 直近 4 週の応募の記録（全部の媒体）。
+    pub(crate) records: String,
+    pub(crate) reason: String,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, TS)]
 pub(crate) struct ProactiveOwner {
     pub(crate) name: String,
     pub(crate) cards: Vec<ProactiveCard>,
     pub(crate) waiting: Vec<ProactiveWaiting>,
+    pub(crate) expiring: Vec<ProactiveExpiring>,
+    /// 担当ごとの数（3 件）を超えたため、カードにしなかった案件。
+    pub(crate) more: Vec<ProactiveWaiting>,
 }
 /// 除いた・判断しなかった案件の数（理由ごと）。
 #[derive(Clone, Debug, PartialEq, Serialize, TS)]
@@ -167,8 +222,11 @@ pub(crate) struct ProactiveResponse {
     pub(crate) flagged: usize,
     pub(crate) shown: usize,
     pub(crate) waiting: usize,
+    pub(crate) expiring: usize,
     pub(crate) excluded: Vec<ProactiveExcluded>,
     pub(crate) owners: Vec<ProactiveOwner>,
+    /// 応募の記録で大きく落ちたが、カードにしなかった案件。
+    pub(crate) dropped: Vec<ProactiveDropped>,
     pub(crate) notes: Vec<String>,
 }
 impl ProactiveResponse {
@@ -184,8 +242,10 @@ impl ProactiveResponse {
             flagged: 0,
             shown: 0,
             waiting: 0,
+            expiring: 0,
             excluded: vec![],
             owners: vec![],
+            dropped: vec![],
             notes: vec![],
         }
     }
@@ -201,15 +261,18 @@ pub(super) struct Calendar {
     pub(crate) holes: BTreeSet<NaiveDate>,
 }
 impl Calendar {
-    /// 求人ごとの週の数字から作る。数字のある求人が、直近 16 週の一番多い週の半分以上ある最後の週を「最後の週」、
-    /// 3 割未満の週を「数字の無い週」とする。
+    /// 求人ごとの週の数字から作る。表示が 1 回以上ある求人が、直近 16 週の一番多い週の半分以上ある最後の週を
+    /// 「最後の週」、3 割未満の週を「数字の無い週」とする。表示 0 回の行は数えない（AirWork は 11/30 の週から、
+    /// 表示の無い求人にも 0 が入るようになり、それより前の週が穴に見えるため）。
     pub(crate) fn of<'a>(
         weeks: impl Iterator<Item = &'a BTreeMap<NaiveDate, Week>>,
     ) -> Option<Self> {
         let mut counts: BTreeMap<NaiveDate, usize> = BTreeMap::new();
         for w in weeks {
-            for day in w.keys() {
-                *counts.entry(*day).or_default() += 1;
+            for (day, week) in w {
+                if week.impressions > 0 {
+                    *counts.entry(*day).or_default() += 1;
+                }
             }
         }
         let last = *counts.keys().next_back()?;
@@ -236,6 +299,14 @@ impl Calendar {
     pub(crate) fn base(&self) -> (NaiveDate, NaiveDate) {
         let (from, _) = self.recent();
         (from - Days::new(7 * BASE_WEEKS as u64), from - Days::new(7))
+    }
+    /// 窓の中の合計。媒体全体で数字の無い週は抜く（1 求人 1 週あたりで比べるので、抜いても値は偏らない）。
+    pub(crate) fn sum(&self, f: &Facts, (from, to): (NaiveDate, NaiveDate)) -> Sum {
+        let mut s = window(f, (from, to));
+        for hole in self.holes.iter().filter(|d| **d >= from && **d <= to) {
+            s.sub(&window(f, (*hole, *hole)));
+        }
+        s
     }
     fn has_hole(&self, (from, to): (NaiveDate, NaiveDate)) -> bool {
         self.holes.iter().any(|d| *d >= from && *d <= to)
@@ -264,6 +335,13 @@ pub(super) struct Sum {
     pub(crate) cost: u64,
 }
 impl Sum {
+    fn sub(&mut self, o: &Sum) {
+        self.weeks -= o.weeks;
+        self.impressions -= o.impressions;
+        self.clicks -= o.clicks;
+        self.apps -= o.apps;
+        self.cost -= o.cost;
+    }
     fn add(&mut self, o: &Sum) {
         self.weeks += o.weeks;
         self.impressions += o.impressions;
@@ -325,22 +403,39 @@ pub(super) enum Health {
     WrongJob,
     /// 掲載中なのに、最後の週まで数字が来ていない（取得が止まった）。
     Stale,
+    /// 掲載中だが、最後の週より後に出したので、まだ数字が無い。
+    New,
     /// 掲載していない（終わった・出す前）で、直近 4 週に数字も無い。
     Off,
 }
+pub(super) fn is_live(row: &Listing) -> bool {
+    row.publication_status.as_deref() == Some("掲載中")
+}
+/// 求人の状態。掲載が終わった求人も、直近 4 週に数字があれば数える（HRハッカーは番号を変えて出し直すことが多く、
+/// 終わった求人を外すと、出し直した案件の直近の数字が無くなるため）。掲載中の求人が無い案件は [`evaluate`] で除く。
 pub(super) fn health(row: &Listing, facts: Option<&Facts>, cal: &Calendar) -> Health {
-    let live = row.publication_status.as_deref() == Some("掲載中");
+    let live = is_live(row);
+    // 最後の週（月曜）の後に出した求人は、まだ数字が無くて当たり前。
+    let new = || {
+        row.listing_started_on
+            .as_deref()
+            .and_then(owner_todo::date)
+            .is_some_and(|d| d >= cal.latest)
+    };
+    let missing = || match (live, new()) {
+        (false, _) => Health::Off,
+        (true, true) => Health::New,
+        (true, false) => Health::NoData,
+    };
     let Some(f) = facts else {
-        return if live { Health::NoData } else { Health::Off };
+        return missing();
     };
     if f.wrong_job {
         return Health::WrongJob;
     }
     let (from, _) = cal.recent();
-    let last = f.weeks.keys().next_back().copied();
-    match last {
-        None if live => Health::NoData,
-        None => Health::Off,
+    match f.weeks.keys().next_back().copied() {
+        None => missing(),
         Some(d) if d >= from && (d >= cal.latest || !live) => Health::Usable,
         Some(_) if live => Health::Stale,
         Some(_) => Health::Off,
@@ -364,6 +459,10 @@ pub(super) enum Skip {
     PoolLow,
     NotComparable,
     NotListed,
+    /// 比べる職種の掲載中の求人が 1 件も無い。
+    Ended,
+    /// 掲載中の求人が、出したばかりで数字がまだ無いものだけ。
+    NewOnly,
 }
 impl Skip {
     fn label(self) -> (&'static str, &'static str) {
@@ -379,7 +478,9 @@ impl Skip {
             Skip::NoPool => ("近い他社が足りず判断しない", "直近 4 週に数字のある近い他社が 5 社未満。"),
             Skip::PoolLow => ("近い他社もみな少ない", "近い他社の値（最多の 1 社を除いた全体）が 1 求人 4 週あたり 0.2 件未満で、低いとは言えない。"),
             Skip::NotComparable => ("職種が分からず比べない", "求人の職種が今の区分で分けられない、または比べる求人が無い。"),
-            Skip::NotListed => ("HRハッカー・AirWork の掲載が無い", "HRハッカー・AirWork の求人が無いか、掲載中の求人も直近 4 週の数字も無い。"),
+            Skip::NotListed => ("比べる職種の掲載が無い", "HRハッカー・AirWork の求人が無いか、比べる職種・雇用形態の掲載中の求人が無い。"),
+            Skip::Ended => ("掲載中の求人が無い", "比べる職種・雇用形態の掲載中の求人が無い（掲載が終わった）。成績の提案は出さない。"),
+            Skip::NewOnly => ("出したばかりで数字がまだ無い", "掲載中の求人が、最後の週の数字より後に出したものだけ（掲載の切り替え）。"),
         }
     }
     /// 記録の穴（低く見えているだけ）か。
@@ -393,27 +494,46 @@ impl Skip {
                 | Skip::Switched
                 | Skip::RecordGap
                 | Skip::OtherMedia
+                | Skip::NewOnly
         )
     }
 }
 
+/// 選んだ理由の種類。
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Pick {
+    /// 同じ 4 週の近い他社より低い。
+    Low,
+    /// 案件のその媒体の求人すべてが、前の 8 週から大きく落ちた。`ref_ratio` は比べた相手（近い他社か媒体全体）の落ち方（直近 ÷ 前）。
+    Drop {
+        ref_ratio: f64,
+        ref_label: &'static str,
+        ref_before: f64,
+        ref_after: f64,
+    },
+}
 /// 1 案件の見立て。
 #[derive(Clone, Debug)]
 pub(super) struct Eval<'a> {
     pub(crate) deal: &'a Deal,
     pub(crate) media: &'static str,
     pub(crate) kind: String,
+    pub(crate) path: Pick,
     /// 数えた求人（索引の位置）。
     pub(crate) own: Vec<usize>,
     pub(crate) pool: Vec<usize>,
     pub(crate) recent: Sum,
     pub(crate) base: Sum,
-    pub(crate) pool_rate: f64,
+    pub(crate) pool_rate: Option<f64>,
     pub(crate) pool_base_rate: Option<f64>,
     pub(crate) pool_companies: usize,
+    /// 足りない応募（近い他社並み、または全体並みに落ちていたら来ていた数 − 実際の数）。
     pub(crate) shortfall: f64,
-    /// 媒体の数字に無い、HubSpot の応募の記録（直近 4 週）。
+    /// HubSpot の応募の記録（直近 4 週・その前の 8 週）。読めなければ None。
     pub(crate) records: Option<u64>,
+    pub(crate) records_base: Option<u64>,
+    pub(crate) nationwide: bool,
+    pub(crate) scope: String,
 }
 pub(super) enum Verdict<'a> {
     Flag(Eval<'a>),
@@ -427,19 +547,26 @@ pub(super) struct Unit<'a> {
     pub(crate) media: &'static str,
     pub(crate) kind: String,
     pub(crate) pool: Vec<usize>,
+    /// この案件の雇用形態（同じ雇用形態の求人だけを数える）。分からなければ問わない。
+    pub(crate) employment: Option<&'static str>,
+    pub(crate) nationwide: bool,
+    pub(crate) scope: String,
 }
 
 pub(super) struct Ctx<'a> {
     pub(crate) base: &'a Base,
     pub(crate) facts: &'a HashMap<String, Facts>,
     pub(crate) calendars: &'a HashMap<&'static str, Calendar>,
-    /// 求人 → 直近 4 週の HubSpot の応募の数。読めなければ None。
+    /// 求人 → 直近 4 週・その前の 8 週の HubSpot の応募の数。読めなければ None。
     pub(crate) records: Option<&'a HashMap<String, u64>>,
+    pub(crate) records_base: Option<&'a HashMap<String, u64>>,
     pub(crate) today: NaiveDate,
     /// 取引 → 今の契約をその取引とする求人（索引の位置）。
     pub(crate) by_deal: &'a HashMap<String, Vec<usize>>,
     /// 求人（索引の位置）→ 同じ会社かを見る鍵。
     pub(crate) companies: &'a [String],
+    /// 求人（索引の位置）→ 職種の区分。
+    pub(crate) kinds: &'a [Option<String>],
 }
 /// 索引から 1 回だけ作る、取引ごとの求人と会社の鍵。
 pub(super) fn layout(base: &Base) -> (HashMap<String, Vec<usize>>, Vec<String>) {
@@ -473,21 +600,164 @@ impl Ctx<'_> {
     fn deal_rows(&self, deal: &Deal) -> &[usize] {
         self.by_deal.get(&deal.id).map_or(&[], Vec::as_slice)
     }
-    /// この案件の、この媒体の求人（索引の位置）。
-    pub(crate) fn own(&self, deal: &Deal, media: &str) -> Vec<usize> {
-        self.deal_rows(deal)
+    /// この案件の、この媒体・この職種・この雇用形態の求人（索引の位置）。職種の分からない求人は入れない。
+    pub(crate) fn own(&self, unit: &Unit) -> Vec<usize> {
+        self.deal_rows(unit.deal)
             .iter()
             .copied()
-            .filter(|i| self.row(*i).media == media)
+            .filter(|i| self.row(*i).media == unit.media)
+            .filter(|i| self.kinds.get(*i).and_then(|k| k.as_deref()) == Some(unit.kind.as_str()))
+            .filter(|i| {
+                unit.employment
+                    .is_none_or(|e| similar::employment_of(self.row(*i)) == Some(e))
+            })
             .collect()
     }
+    /// 媒体全体の、前の 8 週と直近 4 週の 1 求人 4 週あたりの応募。
+    fn media_trend(&self, media: &str) -> Option<(f64, f64)> {
+        let cal = self.calendars.get(media)?;
+        let (mut before, mut after) = (Sum::default(), Sum::default());
+        for (i, row) in self.base.index.records.iter().enumerate() {
+            if row.media != media {
+                continue;
+            }
+            let Some(f) = self.facts(i).filter(|f| !f.wrong_job) else {
+                continue;
+            };
+            before.add(&cal.sum(f, cal.base()));
+            after.add(&cal.sum(f, cal.recent()));
+        }
+        Some((before.rate()?, after.rate()?))
+    }
+}
+
+/// 案件のこの媒体の求人すべて（職種を問わない）の、直近 4 週と前の 8 週。
+/// 数字の穴（取得の止まった・数字の無い・番号の違う・出したばかり）の求人は、前後どちらにも入れない。
+/// 前の 8 週には、もう終わった求人も入れる（求人を出すのをやめて減ったのも「落ちた」に入る）。
+struct Wide {
+    usable: Vec<usize>,
+    base_rows: Vec<usize>,
+    recent: Sum,
+    base: Sum,
+}
+fn deal_wide(ctx: &Ctx, unit: &Unit, cal: &Calendar) -> Wide {
+    let mut w = Wide {
+        usable: vec![],
+        base_rows: vec![],
+        recent: Sum::default(),
+        base: Sum::default(),
+    };
+    for &i in ctx.deal_rows(unit.deal) {
+        if ctx.row(i).media != unit.media {
+            continue;
+        }
+        let Some(f) = ctx.facts(i) else { continue };
+        let h = health(ctx.row(i), Some(f), cal);
+        if h == Health::Usable {
+            w.usable.push(i);
+            w.recent.add(&cal.sum(f, cal.recent()));
+        }
+        if matches!(h, Health::Usable | Health::Off) {
+            let b = cal.sum(f, cal.base());
+            if b.weeks > 0 {
+                w.base_rows.push(i);
+                w.base.add(&b);
+            }
+        }
+    }
+    w
+}
+/// 案件の全部の媒体の求人の、HubSpot の応募の記録（直近 4 週・前の 8 週）。
+fn deal_records(ctx: &Ctx, deal: &Deal) -> Option<(u64, u64)> {
+    let (m, mb) = (ctx.records?, ctx.records_base?);
+    let rows = ctx.deal_rows(deal);
+    let n = |m: &HashMap<String, u64>| {
+        rows.iter()
+            .map(|i| m.get(&ctx.row(*i).id).copied().unwrap_or(0))
+            .sum::<u64>()
+    };
+    Some((n(m), n(mb)))
+}
+/// 記録全体（全案件）の落ち方（直近 4 週の 1 週あたり ÷ 前の 8 週の 1 週あたり）。
+fn records_trend(ctx: &Ctx) -> Option<f64> {
+    let (m, mb) = (ctx.records?, ctx.records_base?);
+    let (a, b) = (m.values().sum::<u64>(), mb.values().sum::<u64>());
+    (b > 0).then(|| (a as f64 / 4.0) / (b as f64 / 8.0))
+}
+/// 案件の記録が、前の 8 週から大きく、全体よりずっと大きく落ちたか。
+fn records_dropped(ctx: &Ctx, r: u64, rb: u64) -> bool {
+    let ratio = (r as f64 / 4.0) / (rb as f64 / 8.0);
+    ratio <= DROP_RATIO && records_trend(ctx).is_none_or(|t| ratio <= t * DROP_VS_REF)
+}
+/// 前の 8 週からの落ち方。落ちていなければ None。
+/// 比べる相手は同じ媒体の全体（近い他社もみな落ちた時期でも、全体よりずっと大きく落ちた案件を拾う）。
+fn drop_path(ctx: &Ctx, unit: &Unit, recent: &Sum, base: &Sum) -> Option<(Pick, f64)> {
+    if base.weeks < DROP_MIN_BASE_WEEKS || base.apps < DROP_MIN_BASE_APPS {
+        return None;
+    }
+    let before = base.rate()?;
+    let after = recent.rate().unwrap_or(0.0);
+    let own_ratio = after / before;
+    if own_ratio > DROP_RATIO {
+        return None;
+    }
+    let (ref_before, ref_after) = ctx.media_trend(unit.media)?;
+    let ref_label = "同じ媒体の全体";
+    if ref_before <= 0.0 {
+        return None;
+    }
+    let ref_ratio = ref_after / ref_before;
+    if own_ratio > ref_ratio * DROP_VS_REF {
+        return None;
+    }
+    let lost = before * ref_ratio * f64::from(recent.weeks) / 4.0 - recent.apps as f64;
+    if lost < DROP_MIN_LOST {
+        return None;
+    }
+    Some((
+        Pick::Drop {
+            ref_ratio,
+            ref_label,
+            ref_before,
+            ref_after,
+        },
+        lost,
+    ))
+}
+
+/// 確かめ用（画面には出さない）: この案件の直近 4 週・前の 8 週の数字と、媒体全体の落ち方。
+fn numbers(ctx: &Ctx, unit: &Unit) -> Value {
+    let Some(cal) = ctx.calendars.get(unit.media) else {
+        return Value::Null;
+    };
+    let (mut recent, mut base) = (Sum::default(), Sum::default());
+    for i in ctx.own(unit) {
+        let Some(f) = ctx.facts(i).filter(|f| !f.wrong_job) else {
+            continue;
+        };
+        if health(ctx.row(i), Some(f), cal) == Health::Usable {
+            recent.add(&cal.sum(f, cal.recent()));
+        }
+        base.add(&cal.sum(f, cal.base()));
+    }
+    json!({
+        "recent": [recent.weeks, recent.apps, recent.impressions],
+        "base": [base.weeks, base.apps, base.impressions],
+        "media_trend": ctx.media_trend(unit.media),
+    })
 }
 
 pub(super) fn evaluate<'a>(ctx: &Ctx<'a>, unit: &Unit<'a>) -> Verdict<'a> {
     let Some(cal) = ctx.calendars.get(unit.media) else {
         return Verdict::Skip(Skip::Hole, 0);
     };
-    let own = ctx.own(unit.deal, unit.media);
+    let own = ctx.own(unit);
+    if own.is_empty() {
+        return Verdict::Skip(Skip::NotListed, 0);
+    }
+    if !own.iter().any(|i| is_live(ctx.row(*i))) {
+        return Verdict::Skip(Skip::Ended, 0);
+    }
     let healths: Vec<(usize, Health)> = own
         .iter()
         .map(|i| (*i, health(ctx.row(*i), ctx.facts(*i), cal)))
@@ -503,6 +773,7 @@ pub(super) fn evaluate<'a>(ctx: &Ctx<'a>, unit: &Unit<'a>) -> Verdict<'a> {
             (Health::NoData, Skip::NoData),
             (Health::WrongJob, Skip::WrongJob),
             (Health::Stale, Skip::Stale),
+            (Health::New, Skip::NewOnly),
         ] {
             if bad(h) > 0 {
                 return Verdict::Skip(skip, bad(h));
@@ -510,10 +781,25 @@ pub(super) fn evaluate<'a>(ctx: &Ctx<'a>, unit: &Unit<'a>) -> Verdict<'a> {
         }
         return Verdict::Skip(Skip::NotListed, 0);
     }
+    // 掲載中の求人が出したばかりのものだけなら、数えた数字は終わった求人のもの（切り替えの途中）。
+    if healths
+        .iter()
+        .filter(|(i, _)| is_live(ctx.row(*i)))
+        .all(|(_, h)| *h == Health::New)
+    {
+        return Verdict::Skip(Skip::NewOnly, 0);
+    }
     let recent_w = cal.recent();
     if cal.has_hole(recent_w) {
         return Verdict::Skip(Skip::Hole, 0);
     }
+    // 前の 8 週は、媒体全体で数字の無い週を抜いて数える。抜いた残りが半分未満なら前とは比べない。
+    let base_ok = cal
+        .holes
+        .iter()
+        .filter(|d| **d >= cal.base().0 && **d <= cal.base().1)
+        .count()
+        <= (BASE_WEEKS / 2) as usize;
     let mut recent = Sum::default();
     let mut base = Sum::default();
     let mut fresh = 0u32;
@@ -528,13 +814,16 @@ pub(super) fn evaluate<'a>(ctx: &Ctx<'a>, unit: &Unit<'a>) -> Verdict<'a> {
             fresh += s.weeks;
         }
         recent.add(&s);
-        if !cal.has_hole(cal.base()) {
-            base.add(&window(f, cal.base()));
+    }
+    // 前の 8 週は、その間に数字のあった同じ職種の求人すべて（終わった求人・番号を変える前の求人も）。
+    if base_ok {
+        for i in &own {
+            if let Some(f) = ctx.facts(*i).filter(|f| !f.wrong_job) {
+                base.add(&cal.sum(f, cal.base()));
+            }
         }
     }
-    if recent.weeks < MIN_LISTING_WEEKS {
-        return Verdict::Skip(Skip::Few, 0);
-    }
+    let few = recent.weeks < MIN_LISTING_WEEKS;
     // 近い他社: 直近 4 週に 2 週以上数字のある会社の、応募の合計 ÷ 求人 × 週（1 社が大きく引っぱらないよう、
     // 応募が最多の 1 社を除く。質問の画面の「最多の 1 社を除いた値」と同じ考え）。
     let pooled = |w: (NaiveDate, NaiveDate)| -> (Option<f64>, usize) {
@@ -546,7 +835,7 @@ pub(super) fn evaluate<'a>(ctx: &Ctx<'a>, unit: &Unit<'a>) -> Verdict<'a> {
             }
             by.entry(ctx.company_key(*i).to_owned())
                 .or_default()
-                .add(&window(f, w));
+                .add(&cal.sum(f, w));
         }
         let mut kept: Vec<Sum> = by.into_values().filter(|s| s.weeks >= 2).collect();
         let companies = kept.len();
@@ -560,56 +849,102 @@ pub(super) fn evaluate<'a>(ctx: &Ctx<'a>, unit: &Unit<'a>) -> Verdict<'a> {
         }
         (total.rate(), companies)
     };
-    let (rate, pool_companies) = pooled(recent_w);
-    let Some(pool_rate) = rate else {
-        return Verdict::Skip(Skip::NoPool, 0);
-    };
-    if pool_companies < MIN_POOL_COMPANIES {
-        return Verdict::Skip(Skip::NoPool, 0);
-    }
-    if pool_rate < MIN_POOL_RATE {
-        return Verdict::Skip(Skip::PoolLow, 0);
-    }
+    let (pool_rate, pool_companies) = pooled(recent_w);
+    let pool_base_rate = base_ok.then(|| pooled(cal.base()).0).flatten();
     let own_rate = recent.rate().unwrap_or(0.0);
-    let shortfall = pool_rate * f64::from(recent.weeks) / 4.0 - recent.apps as f64;
-    if own_rate > pool_rate * LOW_RATIO || shortfall < MIN_SHORTFALL {
-        return Verdict::Fine;
-    }
-    // ここから先は「低い」案件。記録の穴で低く見えているだけのものを除く。
-    if f64::from(fresh) >= f64::from(recent.weeks) * SWITCH_SHARE {
+    // 1 つ目の選び方: 同じ 4 週の近い他社より低い。
+    let low: Result<f64, Option<Skip>> = match pool_rate {
+        _ if few => Err(Some(Skip::Few)),
+        None => Err(Some(Skip::NoPool)),
+        Some(_) if pool_companies < MIN_POOL_COMPANIES => Err(Some(Skip::NoPool)),
+        Some(p) if p < MIN_POOL_RATE => Err(Some(Skip::PoolLow)),
+        Some(p) => {
+            let shortfall = p * f64::from(recent.weeks) / 4.0 - recent.apps as f64;
+            if own_rate > p * LOW_RATIO || shortfall < MIN_SHORTFALL {
+                Err(None)
+            } else {
+                Ok(shortfall)
+            }
+        }
+    };
+    // 2 つ目の選び方は、案件のこの媒体の求人すべて（職種を問わない）で、自分の前の 8 週と比べる。
+    let wide = base_ok.then(|| deal_wide(ctx, unit, cal));
+    let (path, shortfall) = match low {
+        Ok(short) => (Pick::Low, short),
+        Err(skip) => {
+            // 2 つ目の選び方: 前の 8 週から、近い他社（または媒体全体）よりずっと大きく落ちた。
+            let dropped = wide.as_ref().and_then(|w| {
+                (w.recent.weeks >= MIN_LISTING_WEEKS)
+                    .then(|| drop_path(ctx, unit, &w.recent, &w.base))
+                    .flatten()
+            });
+            match (dropped, skip) {
+                (Some(d), _) => d,
+                (None, Some(s)) => return Verdict::Skip(s, 0),
+                (None, None) => return Verdict::Fine,
+            }
+        }
+    };
+    // 落ちた案件は、案件のこの媒体の求人すべての数字を出す。
+    let (usable, recent, base, base_rows, kind) = match (&path, wide) {
+        (Pick::Drop { .. }, Some(w)) => (
+            w.usable,
+            w.recent,
+            w.base,
+            w.base_rows,
+            "この媒体の求人すべて（職種を問わない）".to_owned(),
+        ),
+        _ => (usable, recent, base, own.clone(), unit.kind.clone()),
+    };
+    // ここから先は「低い」「落ちた」案件。記録の穴で低く見えているだけのものを除く。
+    // 切り替えた直後は、近い他社との比べでだけ除く（前から落ちた案件は、切り替えた後に落ちたこと自体を知らせる）。
+    if path == Pick::Low && f64::from(fresh) >= f64::from(recent.weeks) * SWITCH_SHARE {
         return Verdict::Skip(Skip::Switched, 0);
     }
-    let records = ctx.records.map(|m| {
-        usable
-            .iter()
-            .map(|i| m.get(&ctx.row(*i).id).copied().unwrap_or(0))
-            .sum::<u64>()
-    });
-    // HubSpot の応募の記録の方が多いときは、記録で数え直しても低いかを見る（媒体の数字の穴で低く見えているだけなら除く）。
-    if let Some(r) = records.filter(|r| *r > recent.apps) {
-        let rate = r as f64 / f64::from(recent.weeks) * 4.0;
-        let short = pool_rate * f64::from(recent.weeks) / 4.0 - r as f64;
-        if rate > pool_rate * LOW_RATIO || short < MIN_SHORTFALL {
-            return Verdict::Skip(Skip::RecordGap, 0);
+    let count = |m: Option<&HashMap<String, u64>>, rows: &[usize]| {
+        m.map(|m| {
+            rows.iter()
+                .map(|i| m.get(&ctx.row(*i).id).copied().unwrap_or(0))
+                .sum::<u64>()
+        })
+    };
+    let records = count(ctx.records, &usable);
+    let records_base = count(ctx.records_base, &base_rows);
+    // HubSpot の応募の記録の方が多いときは、記録で数え直しても低い・落ちたかを見る（媒体の数字の穴なら除く）。
+    match &path {
+        Pick::Low => {
+            if let (Some(r), Some(p)) = (records.filter(|r| *r > recent.apps), pool_rate) {
+                let rate = r as f64 / f64::from(recent.weeks) * 4.0;
+                let short = p * f64::from(recent.weeks) / 4.0 - r as f64;
+                if rate > p * LOW_RATIO || short < MIN_SHORTFALL {
+                    return Verdict::Skip(Skip::RecordGap, 0);
+                }
+            }
+        }
+        Pick::Drop { .. } => {
+            // 記録は日付で数えるので、4 週と 8 週の 1 週あたりで比べる。案件の全部の媒体の記録で、
+            // 前の 8 週より大きく落ちていなければ（ほかの媒体に移っただけ・媒体の数字の穴なら）除く。
+            if let Some((r, rb)) = deal_records(ctx, unit.deal) {
+                if rb >= 4 && (r as f64 / 4.0) / (rb as f64 / 8.0) > RECORDS_HALF {
+                    return Verdict::Skip(Skip::RecordGap, 0);
+                }
+            }
         }
     }
-    let other_media = ctx.records.map(|m| {
-        ctx.deal_rows(unit.deal)
-            .iter()
-            .filter(|i| ctx.row(**i).media != unit.media)
-            .map(|i| m.get(&ctx.row(*i).id).copied().unwrap_or(0))
-            .sum::<u64>()
-    });
-    if other_media.is_some_and(|n| n >= OTHER_MEDIA_APPS) {
+    let other_rows: Vec<usize> = ctx
+        .deal_rows(unit.deal)
+        .iter()
+        .copied()
+        .filter(|i| ctx.row(*i).media != unit.media)
+        .collect();
+    if path == Pick::Low && count(ctx.records, &other_rows).is_some_and(|n| n >= OTHER_MEDIA_APPS) {
         return Verdict::Skip(Skip::OtherMedia, 0);
     }
-    let pool_base_rate = (!cal.has_hole(cal.base()))
-        .then(|| pooled(cal.base()).0)
-        .flatten();
     Verdict::Flag(Eval {
         deal: unit.deal,
         media: unit.media,
-        kind: unit.kind.clone(),
+        kind,
+        path,
         own: usable,
         pool: unit.pool.clone(),
         recent,
@@ -619,22 +954,36 @@ pub(super) fn evaluate<'a>(ctx: &Ctx<'a>, unit: &Unit<'a>) -> Verdict<'a> {
         pool_companies,
         shortfall: round2(shortfall),
         records,
+        records_base,
+        nationwide: unit.nationwide,
+        scope: unit.scope.clone(),
     })
 }
 
 // ---------------------------------------------------------------- 手を打った直後
 
-/// この案件のどれかの求人（媒体を問わない）を、直近 21 日に変えた・出したか。何をしたかの文。
+/// この案件のどれかの求人（媒体を問わない）を、直近 21 日に変えた・公開したか。何をしたかの文。
+/// 公開した日は、求人の状態（`kyuujin_status`）の履歴で「公開中」になった日（求人の「公開開始日時」は使わない。
+/// 前から入っている日のまま公開し直すことがあるため）。
 pub(super) fn acted(ctx: &Ctx, deal: &Deal) -> Option<String> {
     let since = ctx.today - Days::new(ACTED_DAYS);
-    let started = |row: &Listing| row.listing_started_on.as_deref().and_then(owner_todo::date);
-    // それより前から出していた求人の名前（同じ名前で出し直したのか、新しい求人なのかを分ける）。
+    let fresh = |i: usize| -> Option<NaiveDate> {
+        ctx.facts(i)?
+            .published
+            .iter()
+            .copied()
+            .filter(|d| *d >= since)
+            .max()
+    };
+    // それより前から公開していた求人の名前（同じ名前で公開し直したのか、新しい求人なのかを分ける）。
     let older: BTreeSet<&str> = ctx
         .deal_rows(deal)
         .iter()
-        .map(|i| ctx.row(*i))
-        .filter(|r| started(r).is_none_or(|d| d < since))
-        .filter_map(|r| r.title.as_deref())
+        .filter(|i| {
+            ctx.facts(**i)
+                .is_some_and(|f| f.published.iter().any(|d| *d < since))
+        })
+        .filter_map(|i| ctx.row(*i).title.as_deref())
         .collect();
     let mut done: Vec<(NaiveDate, String)> = vec![];
     for &i in ctx.deal_rows(deal) {
@@ -644,14 +993,17 @@ pub(super) fn acted(ctx: &Ctx, deal: &Deal) -> Option<String> {
                 done.push((c.day, c.kind.did().to_owned()));
             }
         }
-        if let Some(d) = started(row).filter(|d| *d >= since) {
-            let again = row.title.as_deref().is_some_and(|t| older.contains(t));
+        if let Some(d) = fresh(i) {
+            let again = row.title.as_deref().is_some_and(|t| older.contains(t))
+                || ctx
+                    .facts(i)
+                    .is_some_and(|f| f.published.iter().any(|x| *x < since));
             done.push((
                 d,
                 if again {
-                    "同じ求人名で出し直した"
+                    "求人を公開し直した"
                 } else {
-                    "求人を出した"
+                    "求人を公開した"
                 }
                 .into(),
             ));
@@ -704,9 +1056,16 @@ impl Effect {
             && self.lift >= MIN_LIFT
             && self.positive_share >= MIN_POSITIVE_SHARE
             && self.mean(|e| e.after - e.before) >= MIN_GAIN
+            // 平均は 1〜2 件の大きな増えで決まることがあるので、真ん中の値でも同じ線を超えること。
+            && self.middle(Event::lift) >= MIN_LIFT
+            && self.middle(|e| e.after - e.before) >= MIN_GAIN
     }
     fn mean(&self, f: impl Fn(&Event) -> f64) -> f64 {
         self.events.iter().map(f).sum::<f64>() / self.events.len().max(1) as f64
+    }
+    pub(crate) fn middle(&self, f: impl Fn(&Event) -> f64) -> f64 {
+        let mut v: Vec<f64> = self.events.iter().map(f).collect();
+        median(&mut v).unwrap_or(0.0)
     }
 }
 /// 窓の中の、数字のある週の数と 1 求人 4 週あたりの応募。
@@ -931,13 +1290,43 @@ impl Funnel {
     }
 }
 
+/// もう片方の媒体（HRハッカー ⇔ AirWork）の、この案件の掲載中の求人の直近 4 週。求人が無ければ None。
+pub(super) fn other_media(ctx: &Ctx, e: &Eval) -> Option<(&'static str, usize, Sum)> {
+    let other = if e.media == "hrh" { "airwork" } else { "hrh" };
+    let cal = ctx.calendars.get(other)?;
+    let rows: Vec<usize> = ctx
+        .deal_rows(e.deal)
+        .iter()
+        .copied()
+        .filter(|i| ctx.row(*i).media == other && is_live(ctx.row(*i)))
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let mut s = Sum::default();
+    for i in &rows {
+        if let Some(f) = ctx.facts(*i) {
+            s.add(&window(f, cal.recent()));
+        }
+    }
+    Some((other, rows.len(), s))
+}
+
 pub(super) fn propose(ctx: &Ctx, e: &Eval, effects: &[Effect]) -> Proposal {
+    if let Pick::Drop { .. } = e.path {
+        return propose_drop(ctx, e);
+    }
     let own_pay = own_pay(ctx, e);
     let pool_pay = own_pay.and_then(|(k, _)| pay_median(ctx, &e.pool, k));
-    let pay_low = match (own_pay, pool_pay) {
-        (Some((_, own)), Some(pool)) => own <= pool * PAY_BELOW,
-        _ => false,
-    };
+    // 全国まで広げた比べでは、地域で違う給与を比べることになるので、給与の提案はしない。
+    let pay_low = !e.nationwide
+        && match (own_pay, pool_pay) {
+            (Some((_, own)), Some(pool)) => own <= pool * PAY_BELOW,
+            _ => false,
+        };
+    // もう片方の媒体に、ずっと多くの費用をかけている案件では、この媒体の予算の提案はしない。
+    let other_heavy = other_media(ctx, e)
+        .is_some_and(|(_, _, o)| o.cost as f64 > (e.recent.cost.max(1)) as f64 * OTHER_COST_TIMES);
     let funnel = Funnel::of(ctx, e);
     let weak = funnel.as_ref().and_then(Funnel::weak);
     let numbers = |action: String, grounds: Vec<String>| Proposal {
@@ -950,7 +1339,7 @@ pub(super) fn propose(ctx: &Ctx, e: &Eval, effects: &[Effect]) -> Proposal {
     // 1. 表示が少なく、費用も近い他社より少ない: まず予算。
     if let (Some(Stage::Show), Some(f)) = (weak, &funnel) {
         let (imp, cost) = (f.impressions(), f.cost());
-        if f.pool.cost > 0 && cost.0 <= cost.1 * 0.6 {
+        if f.pool.cost > 0 && cost.0 <= cost.1 * 0.6 && !other_heavy {
             return numbers(
                 "掲載の予算（クリック単価）を、近い他社並みに見直す".into(),
                 vec![
@@ -988,7 +1377,7 @@ pub(super) fn propose(ctx: &Ctx, e: &Eval, effects: &[Effect]) -> Proposal {
         .max_by(|a, b| a.lift.total_cmp(&b.lift));
     if let Some(x) = best {
         let mut grounds = vec![format!(
-            "同じ職種（{}）の他社の求人で、{}{} 件（{} 社）は、変えた後の 4 週の応募が 1 求人あたり {} 件 → {} 件。同じ週に何も変えていない同じ職種の他社の求人は {} 件 → {} 件で、差し引き {} 件多く増えた（{} 件中 {} 件で増えた）。",
+            "同じ職種（{}）の他社の求人で、{}{} 件（{} 社）は、変えた後の 4 週の応募が 1 求人あたり {} 件 → {} 件。同じ週に何も変えていない同じ職種の他社の求人は {} 件 → {} 件で、差し引き {} 件多く増えた（{} 件中 {} 件で増えた。真ん中の値でも差し引き {} 件）。",
             e.kind,
             x.kind.did(),
             x.events.len(),
@@ -1000,6 +1389,7 @@ pub(super) fn propose(ctx: &Ctx, e: &Eval, effects: &[Effect]) -> Proposal {
             n2(x.lift),
             x.events.len(),
             x.events.iter().filter(|v| v.lift() > 0.0).count(),
+            n2(x.middle(Event::lift)),
         )];
         if let (Some(stage), Some(f)) = (weak, &funnel) {
             grounds.push(stage_line(stage, f));
@@ -1060,6 +1450,10 @@ pub(super) fn propose(ctx: &Ctx, e: &Eval, effects: &[Effect]) -> Proposal {
         );
     };
     match weak {
+        Some(Stage::Show) if other_heavy => unknown(format!(
+            "{}。ただしこの案件は、もう片方の媒体に費用の多くをかけているため、この媒体だけの予算の提案はしません。",
+            stage_line(Stage::Show, &f).trim_end_matches('。')
+        )),
         Some(Stage::Show) => unknown(format!(
             "{}。ただし費用は近い他社並みで、何を変えるとよいかの根拠が無いため。",
             stage_line(Stage::Show, &f).trim_end_matches('。')
@@ -1084,6 +1478,10 @@ pub(super) fn propose(ctx: &Ctx, e: &Eval, effects: &[Effect]) -> Proposal {
                     ),
                 ],
             ),
+            _ if e.nationwide => unknown(format!(
+                "{}。近い他社を全国まで広げて比べたため、給与の比べはしていません。",
+                stage_line(Stage::Apply, &f).trim_end_matches('。')
+            )),
             _ => unknown(format!(
                 "{}。ただし給与は近い他社並みかそれ以上で、何を変えるとよいかの根拠が無いため。",
                 stage_line(Stage::Apply, &f).trim_end_matches('。')
@@ -1094,6 +1492,69 @@ pub(super) fn propose(ctx: &Ctx, e: &Eval, effects: &[Effect]) -> Proposal {
             f.label
         )),
     }
+}
+/// 前の 8 週から落ちた案件の提案。この媒体の求人の前と後の、表示・クリック・応募の割合を比べる。
+fn propose_drop(ctx: &Ctx, e: &Eval) -> Proposal {
+    let (b, a) = (&e.base, &e.recent);
+    let per = |s: &Sum, v: u64| v as f64 / f64::from(s.weeks.max(1));
+    let cal = &ctx.calendars[e.media];
+    let (bl, al) = (range_label(cal.base()), range_label(cal.recent()));
+    let other_heavy = other_media(ctx, e)
+        .is_some_and(|(_, _, o)| o.cost as f64 > (a.cost.max(1)) as f64 * OTHER_COST_TIMES);
+    let imp = (per(b, b.impressions), per(a, a.impressions));
+    let cost = (per(b, b.cost), per(a, a.cost));
+    let show_line = format!(
+        "この案件のこの媒体の求人の 1 求人 1 週あたりの表示は、前の 8 週（{bl}）{} 回 → 直近 4 週（{al}）{} 回。費用は {} 円 → {} 円。",
+        comma(imp.0.round() as u64),
+        comma(imp.1.round() as u64),
+        comma(cost.0.round() as u64),
+        comma(cost.1.round() as u64)
+    );
+    if b.impressions >= MIN_IMPRESSIONS && imp.1 <= imp.0 * FUNNEL_LOW {
+        if cost.0 > 0.0 && cost.1 <= cost.0 * 0.6 && !other_heavy {
+            return Proposal {
+                action: Some("掲載の予算（クリック単価）が前より下がっていないか確かめ、前の 8 週並みに戻すかを決める".into()),
+                unknown: None,
+                ground_kind: GroundKind::Numbers,
+                grounds: vec![
+                    show_line,
+                    "表示も費用も同じ時期に下がっています。予算を戻して応募が戻るかは確かめていません。".into(),
+                ],
+                examples: vec![],
+            };
+        }
+        return unknown(format!(
+            "{}表示は減ったが、費用は前と同じくらいで、何を変えるとよいかの根拠が無いため。",
+            show_line
+        ));
+    }
+    let ctr = (pct(b.clicks, b.impressions), pct(a.clicks, a.impressions));
+    if let (Some(cb), Some(ca)) = ctr {
+        if a.impressions >= MIN_IMPRESSIONS && ca <= cb * CTR_LOW {
+            return Proposal {
+                action: Some("求人名とキャッチコピーを見直す（前より、表示のうちクリックされる割合が下がった）".into()),
+                unknown: None,
+                ground_kind: GroundKind::Numbers,
+                grounds: vec![format!(
+                    "この案件のこの媒体の求人の、表示のうちクリックされた割合は、前の 8 週（{bl}）{cb:.1}% → 直近 4 週（{al}）{ca:.1}%（表示 {} 回）。",
+                    comma(a.impressions)
+                ), "変えて戻るかは確かめていません。".into()],
+                examples: vec![],
+            };
+        }
+    }
+    let rate = (pct(b.apps, b.clicks), pct(a.apps, a.clicks));
+    let apply = match rate {
+        (Some(rb), Some(ra)) if b.clicks >= MIN_CLICKS => format!(
+            "クリックのうち応募になった割合は {rb:.1}% → {ra:.1}%（クリック {} 回 → {} 回）。",
+            comma(b.clicks),
+            comma(a.clicks)
+        ),
+        _ => String::new(),
+    };
+    unknown(format!(
+        "{show_line}{apply}どこで減ったかの差が小さいか、何を変えるとよいかの根拠が無いため。"
+    ))
 }
 /// 弱い段の数字の文。
 fn stage_line(stage: Stage, f: &Funnel) -> String {
@@ -1155,13 +1616,34 @@ pub(super) fn why(ctx: &Ctx, e: &Eval) -> (Vec<String>, String) {
         e.recent.weeks,
         n2(own_rate)
     )];
-    lines.push(format!(
-        "同じ 4 週の近い他社（{} 社。応募が最多の 1 社を除く）は 1 求人 4 週あたり {} 件。近い他社並みなら約 {} 件来ていた計算で、{} 件足りない。",
-        e.pool_companies,
-        n2(e.pool_rate),
-        n2(e.pool_rate * f64::from(e.recent.weeks) / 4.0),
-        n2(e.shortfall)
-    ));
+    match (&e.path, e.pool_rate) {
+        (Pick::Low, Some(p)) => lines.push(format!(
+            "同じ 4 週の近い他社（{} 社。応募が最多の 1 社を除く）は 1 求人 4 週あたり {} 件。近い他社並みなら約 {} 件来ていた計算で、{} 件足りない。",
+            e.pool_companies,
+            n2(p),
+            n2(p * f64::from(e.recent.weeks) / 4.0),
+            n2(e.shortfall)
+        )),
+        (Pick::Drop { ref_ratio, ref_label, ref_before, ref_after }, _) => {
+            let before = e.base.rate().unwrap_or(0.0);
+            lines.push(format!(
+                "この案件のこの媒体の求人の、前の 8 週（{}）は 1 求人 4 週あたり {} 件（応募 {} 件）。直近 4 週はその {}%。",
+                range_label(cal.base()),
+                n2(before),
+                e.base.apps,
+                (own_rate / before.max(1e-9) * 100.0).round()
+            ));
+            lines.push(format!(
+                "同じ時期の{ref_label}は {} 件 → {} 件（{}%）。{ref_label}並みの落ち方なら約 {} 件来ていた計算で、{} 件足りない。",
+                n2(*ref_before),
+                n2(*ref_after),
+                (ref_ratio * 100.0).round(),
+                n2(before * ref_ratio * f64::from(e.recent.weeks) / 4.0),
+                n2(e.shortfall)
+            ));
+        }
+        _ => {}
+    }
     // 最後に応募があった週。
     let last_app = e
         .own
@@ -1201,6 +1683,9 @@ pub(super) fn why(ctx: &Ctx, e: &Eval) -> (Vec<String>, String) {
         }
         _ => {
             since = match (base_rate, e.pool_base_rate) {
+                _ if matches!(e.path, Pick::Drop { .. }) => {
+                    format!("{} の週から前の 8 週より大きく落ちた", md(recent_w.0))
+                }
                 (Some(b), Some(p)) if b >= p * LOW_RATIO => {
                     format!("{} の週から下がった", md(recent_w.0))
                 }
@@ -1209,7 +1694,7 @@ pub(super) fn why(ctx: &Ctx, e: &Eval) -> (Vec<String>, String) {
             };
         }
     }
-    if let (Some(b), Some(p)) = (base_rate, e.pool_base_rate) {
+    if let (Pick::Low, Some(b), Some(p)) = (&e.path, base_rate, e.pool_base_rate) {
         lines.push(format!(
             "その前の 8 週（{}）は 1 求人 4 週あたり {} 件、近い他社は {} 件。",
             range_label(cal.base()),
@@ -1229,6 +1714,8 @@ pub(super) struct Inputs<'a> {
     pub(crate) not_comparable: usize,
     /// HRハッカー・AirWork の求人が 1 件も無い案件の数。
     pub(crate) no_listings: usize,
+    /// HRハッカー・AirWork の掲載中の求人が 1 件も無い案件の数。
+    pub(crate) ended: usize,
     pub(crate) owners: &'a [owner_todo::Owner],
     /// 職種 → 効果（HRハッカーだけ）。
     pub(crate) effects: &'a HashMap<String, Vec<Effect>>,
@@ -1236,24 +1723,37 @@ pub(super) struct Inputs<'a> {
     pub(crate) unlinked: usize,
     /// 案件 → 直近 14 日の MTG・送ったメールの最後の日。読めなければ空。
     pub(crate) touches: &'a HashMap<String, read::Touch>,
+    /// 取引 → HubSpot のステージの名前。
+    pub(crate) stages: &'a HashMap<String, String>,
 }
 
 pub(super) fn assemble(input: &Inputs) -> (ProactiveResponse, Vec<Value>, Vec<Value>) {
     let ctx = &input.ctx;
-    let mut skips: BTreeMap<Skip, (usize, usize)> = BTreeMap::new();
+    // 案件の数は、職種ごとに比べても 1 案件 1 回に数える（理由ごと）。
+    let mut skip_deals: BTreeMap<Skip, (BTreeSet<&str>, usize)> = BTreeMap::new();
+    let mut why_not: BTreeMap<&str, BTreeSet<&'static str>> = BTreeMap::new();
     let mut flagged: Vec<Eval> = vec![];
     let mut skipped: Vec<Value> = vec![];
     for unit in &input.units {
         match evaluate(ctx, unit) {
             Verdict::Flag(e) => flagged.push(e),
-            Verdict::Fine => {}
+            Verdict::Fine => {
+                why_not
+                    .entry(unit.deal.id.as_str())
+                    .or_default()
+                    .insert("媒体の週の数字では、近い他社の半分より多く、前の 8 週からの落ち方も全体と大きく違わない");
+            }
             Verdict::Skip(s, n) => {
-                let entry = skips.entry(s).or_default();
-                entry.0 += 1;
+                why_not
+                    .entry(unit.deal.id.as_str())
+                    .or_default()
+                    .insert(s.label().0);
+                let entry = skip_deals.entry(s).or_default();
+                entry.0.insert(unit.deal.id.as_str());
                 entry.1 += n;
                 // 確かめ用の明細（画面には出さない）。
                 let own: Vec<Value> = ctx
-                    .own(unit.deal, unit.media)
+                    .own(unit)
                     .iter()
                     .map(|i| {
                         let f = ctx.facts(*i);
@@ -1270,16 +1770,55 @@ pub(super) fn assemble(input: &Inputs) -> (ProactiveResponse, Vec<Value>, Vec<Va
                 skipped.push(json!({
                     "deal_id": unit.deal.id, "reason": format!("{s:?}"), "media": unit.media,
                     "kind": unit.kind, "pool": unit.pool.len(), "own": own,
+                    "numbers": numbers(ctx, unit),
                 }));
             }
         }
     }
+    // 同じ案件のほかの職種で選んだ・除いた案件は、判断しない理由には数えない。
+    let decided: BTreeSet<&str> = flagged.iter().map(|e| e.deal.id.as_str()).collect();
+    let mut skips: BTreeMap<Skip, (usize, usize)> = skip_deals
+        .into_iter()
+        .map(|(s, (deals, n))| {
+            let d = deals
+                .iter()
+                .filter(|d| s.is_hole() || !decided.contains(*d))
+                .count();
+            (s, (d, n))
+        })
+        .filter(|(_, (d, _))| *d > 0)
+        .collect();
     if input.not_comparable > 0 {
         skips.entry(Skip::NotComparable).or_default().0 += input.not_comparable;
     }
     if input.no_listings > 0 {
         skips.entry(Skip::NotListed).or_default().0 += input.no_listings;
     }
+    if input.ended > 0 {
+        skips.entry(Skip::Ended).or_default().0 += input.ended;
+    }
+    // 1 案件で職種が 2 つ以上選ばれたら、足りない数の多い方を出し、ほかは注記にする。
+    flagged.sort_by(|a, b| {
+        b.shortfall
+            .total_cmp(&a.shortfall)
+            .then_with(|| a.deal.id.cmp(&b.deal.id))
+    });
+    let mut also: HashMap<String, Vec<String>> = HashMap::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    flagged.retain(|e| {
+        if seen.insert(e.deal.id.clone()) {
+            true
+        } else {
+            if e.path == Pick::Low {
+                also.entry(e.deal.id.clone()).or_default().push(format!(
+                    "{}（{}）",
+                    e.kind,
+                    applied::media_label(e.media)
+                ));
+            }
+            false
+        }
+    });
     let names: HashMap<&str, &str> = input
         .owners
         .iter()
@@ -1296,6 +1835,7 @@ pub(super) fn assemble(input: &Inputs) -> (ProactiveResponse, Vec<Value>, Vec<Va
     let mut groups: BTreeMap<String, ProactiveOwner> = BTreeMap::new();
     let mut detail: Vec<Value> = vec![];
     let mut waiting = 0;
+    let mut expiring = 0;
     let flagged_n = flagged.len();
     flagged.sort_by(|a, b| {
         b.shortfall
@@ -1310,8 +1850,17 @@ pub(super) fn assemble(input: &Inputs) -> (ProactiveResponse, Vec<Value>, Vec<Va
                 name,
                 cards: vec![],
                 waiting: vec![],
+                expiring: vec![],
+                more: vec![],
             });
         let done = acted(ctx, e.deal);
+        let expires = e
+            .deal
+            .assignment
+            .contract_expiration_date
+            .as_deref()
+            .and_then(owner_todo::date)
+            .filter(|d| *d <= ctx.today + Days::new(EXPIRY_DAYS));
         let empty = vec![];
         let fx = if e.media == "hrh" {
             input.effects.get(&e.kind).unwrap_or(&empty)
@@ -1321,6 +1870,12 @@ pub(super) fn assemble(input: &Inputs) -> (ProactiveResponse, Vec<Value>, Vec<Va
         let p = propose(ctx, e, fx);
         let (why, since) = why(ctx, e);
         let mut notes = vec![];
+        if let Some(more) = also.get(&e.deal.id) {
+            notes.push(format!(
+                "同じ案件の {} の求人も、同じ決まりで選ばれています。",
+                more.join("・")
+            ));
+        }
         if e.media != "hrh" {
             notes.push("AirWork の求人は、本文の変更の記録が 11 月下旬からしか無いため、「近い他社が変えた後」の比べは使っていません。".into());
         }
@@ -1340,10 +1895,29 @@ pub(super) fn assemble(input: &Inputs) -> (ProactiveResponse, Vec<Value>, Vec<Va
             })
         });
         if let Some(r) = e.records {
+            let a = e.recent.apps;
+            let close = (r as f64 - a as f64).abs() <= 0.2 * r.max(a) as f64;
+            notes.push(if close {
+                format!("HubSpot の応募の記録（直近 4 週、この求人の分）は {r} 件。媒体の週の数字（{a} 件）とほぼ同じため、記録の穴ではないとみています。")
+            } else if r > a {
+                format!("HubSpot の応募の記録（直近 4 週、この求人の分）は {r} 件で、媒体の週の数字（{a} 件）より多い。記録で数え直しても低いため選んでいます。")
+            } else {
+                format!("HubSpot の応募の記録（直近 4 週、この求人の分）は {r} 件で、媒体の週の数字（{a} 件）より少ない。")
+            });
+        }
+        if let (Pick::Drop { .. }, Some(r), Some(rb)) = (&e.path, e.records, e.records_base) {
             notes.push(format!(
-                "HubSpot の応募の記録（直近 4 週、この求人の分）は {r} 件。媒体の週の数字とほぼ同じため、記録の穴ではないとみています。"
+                "HubSpot の応募の記録（この求人の分）は、前の 8 週 {rb} 件 → 直近 4 週 {r} 件。記録でも落ちています。"
             ));
         }
+        let other_line = other_media(ctx, e).map(|(m, n, o)| {
+            format!(
+                "{}（同じ案件の掲載中 {n} 件、同じ 4 週）: 応募 {} 件・費用 {} 円",
+                applied::media_label(m),
+                o.apps,
+                comma(o.cost)
+            )
+        });
         let card = ProactiveCard {
             deal_id: e.deal.id.clone(),
             deal_name: e.deal.name.clone().unwrap_or_default(),
@@ -1359,6 +1933,12 @@ pub(super) fn assemble(input: &Inputs) -> (ProactiveResponse, Vec<Value>, Vec<Va
             ground_kind: p.ground_kind,
             grounds: p.grounds,
             examples: p.examples,
+            reason: match e.path {
+                Pick::Low => "近い他社より低い".into(),
+                Pick::Drop { .. } => "前より大きく落ちた".into(),
+            },
+            scope: e.scope.clone(),
+            other_media: other_line,
             listings: e
                 .own
                 .iter()
@@ -1370,15 +1950,17 @@ pub(super) fn assemble(input: &Inputs) -> (ProactiveResponse, Vec<Value>, Vec<Va
                     }
                 })
                 .collect(),
-            next_action: next_action(e.deal),
+            next_action: next_action(e.deal, ctx.today),
             recent_touch,
             notes,
         };
-        let shown = done.is_none() && group.cards.len() < PER_OWNER;
+        let shown = done.is_none() && expires.is_none() && group.cards.len() < PER_OWNER;
         detail.push(json!({
             "owner": group.name,
             "shown": shown,
             "acted": done,
+            "expires": expires,
+            "path": format!("{:?}", e.path),
             "recent": {"weeks": e.recent.weeks, "apps": e.recent.apps, "impressions": e.recent.impressions, "clicks": e.recent.clicks},
             "base": {"weeks": e.base.weeks, "apps": e.base.apps},
             "pool_rate": e.pool_rate,
@@ -1389,7 +1971,21 @@ pub(super) fn assemble(input: &Inputs) -> (ProactiveResponse, Vec<Value>, Vec<Va
             "listing_ids": e.own.iter().map(|i| ctx.row(*i).id.clone()).collect::<Vec<_>>(),
             "card": serde_json::to_value(&card).unwrap_or_default(),
         }));
-        if let Some(what) = done {
+        if let Some(day) = expires {
+            expiring += 1;
+            group.expiring.push(ProactiveExpiring {
+                deal_name: e.deal.name.clone().unwrap_or_default(),
+                deal_url: deal_url(&e.deal.id),
+                company: ctx.base.company(e.deal),
+                expires: day.format("%Y/%m/%d").to_string(),
+                stage: input
+                    .stages
+                    .get(&e.deal.id)
+                    .cloned()
+                    .unwrap_or_else(|| "（ステージが分からない）".into()),
+                why: card.since.clone(),
+            });
+        } else if let Some(what) = done {
             waiting += 1;
             group.waiting.push(ProactiveWaiting {
                 deal_name: e.deal.name.clone().unwrap_or_default(),
@@ -1399,9 +1995,41 @@ pub(super) fn assemble(input: &Inputs) -> (ProactiveResponse, Vec<Value>, Vec<Va
             });
         } else if shown {
             group.cards.push(card);
+        } else {
+            group.more.push(ProactiveWaiting {
+                deal_name: e.deal.name.clone().unwrap_or_default(),
+                deal_url: deal_url(&e.deal.id),
+                company: ctx.base.company(e.deal),
+                what: format!("{}（{}）", card.since, card.reason),
+            });
         }
     }
     let shown = groups.values().map(|g| g.cards.len()).sum();
+    // 応募の記録（全部の媒体）で前の 8 週より大きく落ちたのに、カードにしなかった案件を、理由つきで並べる。
+    let picked: BTreeSet<&str> = flagged.iter().map(|e| e.deal.id.as_str()).collect();
+    let mut dropped: Vec<(u64, ProactiveDropped)> = why_not
+        .iter()
+        .filter(|(id, _)| !picked.contains(*id))
+        .filter_map(|(id, reasons)| {
+            let deal = ctx.base.deal(id)?;
+            let (r, rb) = deal_records(ctx, deal)?;
+            (rb >= DROP_MIN_BASE_APPS && records_dropped(ctx, r, rb)).then(|| {
+                (
+                    rb.saturating_sub(r * 2),
+                    ProactiveDropped {
+                        owner: owner_name(deal),
+                        deal_name: deal.name.clone().unwrap_or_default(),
+                        deal_url: deal_url(&deal.id),
+                        company: ctx.base.company(deal),
+                        records: format!("{rb} 件 → {r} 件"),
+                        reason: reasons.iter().copied().collect::<Vec<_>>().join("・"),
+                    },
+                )
+            })
+        })
+        .collect();
+    dropped.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.deal_url.cmp(&b.1.deal_url)));
+    let dropped: Vec<ProactiveDropped> = dropped.into_iter().map(|(_, d)| d).collect();
     let mut excluded: Vec<ProactiveExcluded> = skips
         .iter()
         .filter(|(s, _)| s.is_hole())
@@ -1440,7 +2068,7 @@ pub(super) fn assemble(input: &Inputs) -> (ProactiveResponse, Vec<Value>, Vec<Va
     let hrh = ctx.calendars.get("hrh");
     let mut notes = vec![
         "「応募」は媒体の週の数字（HRハッカーは Indeed に出した分、AirWork は AirWork の数字）です。HubSpot の応募の記録とは数え方が違います。".into(),
-        "「近い他社」は、質問の画面の「近い顧客の実績」と同じ決まりで選んだ他社の求人です（職種・都道府県・雇用形態・業種・会社の人数・給与から、足りるまで条件を外す）。".into(),
+        "「近い他社」は、質問の画面の「近い顧客の実績」と同じ決まりで選んだ他社の求人です（職種・都道府県・業種・会社の人数・給与から、足りるまで条件を外す）。ただし職種と雇用形態は外さず、案件の側も同じ職種・同じ雇用形態の求人だけを数えます。全国まで広げた比べでは給与の提案を出しません。".into(),
         "担当は名前の順です。人の成績の順位ではありません。".into(),
     ];
     if let Some(c) = hrh {
@@ -1470,22 +2098,38 @@ pub(super) fn assemble(input: &Inputs) -> (ProactiveResponse, Vec<Value>, Vec<Va
         listings_at: ctx.base.index.built_at.clone(),
         recent: hrh.map(|c| range_label(c.recent())).unwrap_or_default(),
         base: hrh.map(|c| range_label(c.base())).unwrap_or_default(),
-        checked: input.units.len() + input.not_comparable + input.no_listings,
+        checked: input
+            .units
+            .iter()
+            .map(|u| u.deal.id.as_str())
+            .collect::<BTreeSet<_>>()
+            .len()
+            + input.not_comparable
+            + input.no_listings
+            + input.ended,
         flagged: flagged_n,
         shown,
         waiting,
+        expiring,
         excluded,
         owners,
+        dropped,
         notes,
     };
     (response, detail, skipped)
 }
-fn next_action(deal: &Deal) -> Option<String> {
-    let day = deal.assignment.actionyotei.as_deref()?;
-    let day = owner_todo::date(day).map_or_else(|| day.to_owned(), md);
+fn next_action(deal: &Deal, today: NaiveDate) -> Option<String> {
+    let raw = deal.assignment.actionyotei.as_deref()?;
+    let parsed = owner_todo::date(raw);
+    let day = parsed.map_or_else(|| raw.to_owned(), md);
+    let past = if parsed.is_some_and(|d| d < today) {
+        "（過ぎています）"
+    } else {
+        ""
+    };
     Some(match deal.assignment.actionnaiyou.as_deref() {
-        Some(what) => format!("{day} {what}"),
-        None => format!("{day}（内容は未入力）"),
+        Some(what) => format!("{day}{past} {what}"),
+        None => format!("{day}{past}（内容は未入力）"),
     })
 }
 
@@ -1527,19 +2171,39 @@ async fn build_inner(service: &JobReadService) -> Result<(ProactiveResponse, Val
             let mut units = vec![];
             let mut not_comparable = 0;
             let mut no_listings = 0;
+            let mut ended = 0;
             for id in deals {
                 let deal = base.deal(&id).expect("candidate");
-                let listed = by_deal.get(&id).is_some_and(|rows| {
-                    rows.iter()
-                        .any(|i| ["hrh", "airwork"].contains(&base.index.records[*i].media))
-                });
-                if !listed {
+                let rows: Vec<usize> = by_deal
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|i| ["hrh", "airwork"].contains(&base.index.records[*i].media))
+                    .collect();
+                if rows.is_empty() {
                     no_listings += 1;
                     continue;
                 }
-                match similar::pool(&base, deal, &kinds) {
-                    Some((media, kind, pool)) => units.push((id, media, kind, pool)),
-                    None => not_comparable += 1,
+                // 掲載中の求人がある職種ごとに比べる（案件に職種が 2 つあれば 2 回）。
+                let live: BTreeSet<&str> = rows
+                    .iter()
+                    .filter(|i| is_live(&base.index.records[**i]))
+                    .filter_map(|i| kinds[*i].as_deref())
+                    .collect();
+                if !rows.iter().any(|i| is_live(&base.index.records[*i])) {
+                    ended += 1;
+                    continue;
+                }
+                let picked: Vec<similar::Picked> = live
+                    .iter()
+                    .filter_map(|k| similar::pool(&base, deal, &kinds, k))
+                    .collect();
+                if picked.is_empty() {
+                    not_comparable += 1;
+                }
+                for p in picked {
+                    units.push((id.clone(), p));
                 }
             }
             (
@@ -1547,6 +2211,7 @@ async fn build_inner(service: &JobReadService) -> Result<(ProactiveResponse, Val
                 units,
                 not_comparable,
                 no_listings,
+                ended,
                 by_deal,
                 companies,
             )
@@ -1554,24 +2219,41 @@ async fn build_inner(service: &JobReadService) -> Result<(ProactiveResponse, Val
         .await
         .map_err(|_| fail("proactive_worker_failed"))?
     };
-    let (kinds, raw_units, not_comparable, no_listings, by_deal, companies) = worked;
+    let (kinds, raw_units, not_comparable, no_listings, ended, by_deal, companies) = worked;
     // 1 回目: 案件の求人と近い他社の求人の、週の数字だけ。
     let mut ids: BTreeSet<String> = BTreeSet::new();
-    for (id, _, _, pool) in &raw_units {
-        for i in by_deal.get(id).into_iter().flatten().chain(pool) {
+    for (id, p) in &raw_units {
+        for i in by_deal.get(id).into_iter().flatten().chain(&p.pool) {
             ids.insert(base.index.records[*i].id.clone());
         }
     }
     let facts1 = read::read(service, &ids, &BTreeSet::new()).await?;
     let calendars = calendars(&base, &facts1);
-    let records = match calendars.get("hrh").or_else(|| calendars.values().next()) {
+    // HubSpot の応募の記録（直近 4 週と、その前の 8 週）。質問の画面の入れ物は使わない。
+    let (records, records_base) = match calendars.get("hrh").or_else(|| calendars.values().next()) {
         Some(cal) => {
             let (from, to) = cal.recent();
-            applied::counts_by_listing(service, from, to + Days::new(6))
+            let (bfrom, bto) = cal.base();
+            let recent = applied::counts_by_listing(service, from, to + Days::new(6))
                 .await
-                .ok()
+                .ok();
+            let base = applied::counts_by_listing(service, bfrom, bto + Days::new(6))
+                .await
+                .ok();
+            (recent, base)
         }
-        None => None,
+        None => (None, None),
+    };
+    let unit_of = |id: &str, p: &similar::Picked| -> Option<Unit> {
+        Some(Unit {
+            deal: base.deal(id)?,
+            media: p.media,
+            kind: p.kind.clone(),
+            pool: p.pool.clone(),
+            employment: p.employment,
+            nationwide: p.nationwide,
+            scope: p.scope.clone(),
+        })
     };
     // 2 回目: 選んだ案件の求人（媒体を問わない）と、同じ職種の HRハッカーの求人の本文の履歴。
     let flagged_ids: Vec<(String, String)> = {
@@ -1580,21 +2262,18 @@ async fn build_inner(service: &JobReadService) -> Result<(ProactiveResponse, Val
             facts: &facts1,
             calendars: &calendars,
             records: records.as_ref(),
+            records_base: records_base.as_ref(),
             today,
             by_deal: &by_deal,
             companies: &companies,
+            kinds: &kinds,
         };
         raw_units
             .iter()
-            .filter_map(|(id, media, kind, pool)| {
-                let unit = Unit {
-                    deal: base.deal(id)?,
-                    media,
-                    kind: kind.clone(),
-                    pool: pool.clone(),
-                };
+            .filter_map(|(id, p)| {
+                let unit = unit_of(id, p)?;
                 matches!(evaluate(&ctx, &unit), Verdict::Flag(_))
-                    .then(|| (id.clone(), kind.clone()))
+                    .then(|| (id.clone(), p.kind.clone()))
             })
             .collect()
     };
@@ -1638,6 +2317,17 @@ async fn build_inner(service: &JobReadService) -> Result<(ProactiveResponse, Val
         .filter(|r| base.contract(r).is_none())
         .filter(|r| facts.get(&r.id).is_some_and(|f| !f.weeks.is_empty()))
         .count();
+    // ステージの名前（満了が近い案件に出す）。
+    let defs = pipelines::load_defs(service).await;
+    let stages: HashMap<String, String> = deal_list
+        .iter()
+        .filter_map(|id| {
+            let d = base.deal(id)?;
+            let (label, _) =
+                pipelines::stage_state(&defs, d.pipeline.as_deref(), d.stage.as_deref());
+            Some((id.clone(), label?))
+        })
+        .collect();
     let base2 = base.clone();
     let result = tokio::task::spawn_blocking(move || {
         let ctx = Ctx {
@@ -1645,9 +2335,11 @@ async fn build_inner(service: &JobReadService) -> Result<(ProactiveResponse, Val
             facts: &facts,
             calendars: &calendars,
             records: records.as_ref(),
+            records_base: records_base.as_ref(),
             today,
             by_deal: &by_deal,
             companies: &companies,
+            kinds: &kinds,
         };
         // 職種ごとの効果（同じ職種の HRハッカーの求人で、履歴を読んだもの）。
         let mut by_kind: HashMap<String, Vec<usize>> = HashMap::new();
@@ -1668,12 +2360,15 @@ async fn build_inner(service: &JobReadService) -> Result<(ProactiveResponse, Val
         };
         let units: Vec<Unit> = raw_units
             .iter()
-            .filter_map(|(id, media, kind, pool)| {
+            .filter_map(|(id, p)| {
                 Some(Unit {
                     deal: base2.deal(id)?,
-                    media,
-                    kind: kind.clone(),
-                    pool: pool.clone(),
+                    media: p.media,
+                    kind: p.kind.clone(),
+                    pool: p.pool.clone(),
+                    employment: p.employment,
+                    nationwide: p.nationwide,
+                    scope: p.scope.clone(),
                 })
             })
             .collect();
@@ -1682,10 +2377,12 @@ async fn build_inner(service: &JobReadService) -> Result<(ProactiveResponse, Val
             units,
             not_comparable,
             no_listings,
+            ended,
             owners: &owners,
             effects: &effects,
             unlinked,
             touches: &touches,
+            stages: &stages,
         });
         let table: Vec<Value> = effects
             .iter()
@@ -1763,7 +2460,20 @@ pub(crate) async fn current(service: &JobReadService) -> Arc<ProactiveResponse> 
         let mut worker = service.clone();
         worker.hs = service.hs.background();
         tokio::spawn(async move {
-            let result = build(&worker).await;
+            // 中の計算が落ちても（panic）・時間の上限を超えても、必ず「作成中」を戻す。
+            let job = {
+                let worker = worker.clone();
+                tokio::spawn(async move { build(&worker).await })
+            };
+            let abort = job.abort_handle();
+            let result = match tokio::time::timeout(BUILD_LIMIT, job).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(_)) => Err(fail("proactive_worker_failed").into()),
+                Err(_) => {
+                    abort.abort();
+                    Err(fail("proactive_timeout").into())
+                }
+            };
             let mut state = worker.proactive.0.lock().await;
             state.running = false;
             match result {

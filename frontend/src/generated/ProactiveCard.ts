@@ -21,6 +21,18 @@ shortfall: number,
  */
 action: string | null, unknown: string | null, ground_kind: GroundKind, grounds: Array<string>, examples: Array<ProactiveExample>, 
 /**
+ * 選んだ理由の種類（「近い他社より低い」か「前より大きく落ちた」）。
+ */
+reason: string, 
+/**
+ * どこまで広げた比べか（職種・雇用形態・地域など）。
+ */
+scope: string, 
+/**
+ * もう片方の媒体の、同じ 4 週の費用と応募（両方に出している案件だけ）。
+ */
+other_media: string | null, 
+/**
  * この案件の求人（直近 4 週に数えたもの）。
  */
 listings: Array<ProactiveLink>, 
