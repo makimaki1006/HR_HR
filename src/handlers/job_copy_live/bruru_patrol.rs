@@ -5,7 +5,9 @@
 //!
 //! 🔴 開くのはログイン・マイページ・ログアウト・公開ページの 4 種類だけ。マイページのリンク（受付中止・再掲載）は開かない。
 //! 🔴 ログインの ID（メールアドレス）は実行のたびに顧客管理シートの決めたタブ（`BRURU_SHEET_GID`）から読む。ほかのタブは読まない。
-//!    パスワードは全社共通で環境変数 `BRURU_PASSWORD`。どちらも書き出さない・ログに出さない（ログは何社目かと件数だけ）。
+//!    パスワードは全社共通で環境変数 `BRURU_PASSWORD`。どちらも書き出さない・ログに出さない。
+//!    ログに出すのは、何社目か・件数・失敗の種類と、ログインできなかったときの手がかり（転送の番号とパス、Cookie が替わったか、
+//!    ログイン画面に出た文）。会社名・Cookie の値は出さない。画面の文は、送信の後のパスが login.html のときだけ出す。
 //! 🔴 403・429 で弾かれたら残りの会社は回さずに止める（回避しない）。
 //! 媒体の URL は環境変数 `BRURU_BASE_URL`（このリポジトリは公開のため、ホストをコードに書かない）。
 use super::listing_fix_list::{self as fix, BRURU_TAB};
@@ -391,6 +393,9 @@ fn login_hint(path: &str, body: &str, mypage: &str) -> (String, String) {
     }
     let after = path.split("/mycom/").nth(1).unwrap_or("(別の場所)");
     let screen = msgs.join(" / ");
+    if !on_login_page(path) {
+        msgs.clear(); // シートには書くが、ログには出さない
+    }
     let log = format!(
         "ログインの後の画面={after} ログイン欄が{} マイページを開くと{} 文言={msgs:?}",
         if form(body) { "残る" } else { "無い" },
@@ -417,10 +422,24 @@ fn screen_lines(html: &str) -> Vec<String> {
         .collect()
 }
 
+/// 送信の後もログイン画面のままか。ほかの画面（パスワード欄のある変更の画面など）には会社名・担当者名が出うるので、
+/// 画面の文をログに出すのはこのときだけにする。
+fn on_login_page(path: &str) -> bool {
+    path.ends_with("/login.html")
+}
+
 /// ログインを送った後に初めて出た文（ログ用）。言葉を決めずに拾うので、出すのはログイン画面のままのときだけにし、
-/// メールアドレス・パスワード・会社名を含む行は除く（ほかの画面には会社名が出うる）。
-fn new_screen_text(before: &str, after: &str, account: &Account, password: &str) -> String {
-    if !after.contains("name=\"passwd\"") && !after.contains("name='passwd'") {
+/// メールアドレス・パスワード・会社名を含む行は除く。
+fn new_screen_text(
+    path: &str,
+    before: &str,
+    after: &str,
+    account: &Account,
+    password: &str,
+) -> String {
+    if !on_login_page(path)
+        || !after.contains("name=\"passwd\"") && !after.contains("name='passwd'")
+    {
         return "(ログイン画面ではないので出さない)".into();
     }
     let old = screen_lines(before);
@@ -516,7 +535,7 @@ async fn fetch_account(
                 format!(
                     "{LOGIN_FAILED} (マイページが出ない): {log} 送信の後の転送={login_hops:?} マイページの転送={:?} Cookie={cookie} 送信の後に出た文={}",
                     take_hops(),
-                    new_screen_text(&before, &posted, account, &cfg.password)
+                    new_screen_text(&path, &before, &posted, account, &cfg.password)
                 ),
                 screen,
             ));
@@ -788,4 +807,30 @@ pub(super) async fn rebuild_lists_if_behind() -> Result<Option<String>, String> 
         return Ok(None);
     }
     fix::rebuild(&sa, sheet.trim()).await.map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ログインの後にパスワード欄のある別の画面が挟まっても、その画面の文（担当者名など）をログに出さない。
+    #[test]
+    fn screen_text_is_logged_only_on_the_login_page() {
+        let account = Account {
+            company: "見本運輸株式会社".into(),
+            email: "sample@example.com".into(),
+        };
+        let before = "<p>ログイン</p><input name=\"passwd\">";
+        let after = "<p>ログイン</p><p>担当 見本太郎 様</p>\
+                     <p>見本太郎 様のパスワードは無効です</p><input name=\"passwd\">";
+        let logged = |path: &str| {
+            let (log, _) = login_hint(path, after, "");
+            log + &new_screen_text(path, before, after, &account, "pw-sample")
+        };
+        // 同じ中身でも、ログイン画面なら出す（出ないのが中身のせいでないことの確かめ）
+        assert!(logged("/mycom/login.html").contains("担当 見本太郎 様"));
+        for path in ["/mycom/password_change.html", "/mycom/"] {
+            assert!(!logged(path).contains("見本太郎"), "{path}");
+        }
+    }
 }
