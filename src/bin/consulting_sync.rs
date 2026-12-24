@@ -26,6 +26,13 @@
 //! (書く段の時間とメモリを出す)。写しの ID が `SPREADSHEET_ID`・`CONSULTING_SPREADSHEET_ID`・
 //! `CONSULTING_WRITE_SPREADSHEET_ID`・`SALES_KPI_SYNC_SPREADSHEET_ID` のどれかと同じとき、この 4 つのどれかが
 //! 未設定 (比べられない) のときは書かずに止める。メモリは Linux でだけ測れる (Mac では出ない)。
+//! 書き終えたら、書いた表を 1 枚ずつ読み直して行数と中身を照合する (`[trial check]`)。
+//! `--trial-stop-at N` を足すと、N 枚目の表を書き始めた直後にプロセスを終える (途中で落ちたことにする。ロックと控えが残る)。
+//!
+//! 写しのシートだけに使う道具 (HubSpot の鍵は要らない。写しの ID の確かめは `--trial-write` と同じ):
+//! - `--trial-digests`: 写しのタブの一覧と、`CS_` の表ごとの行数・中身の要約値 (SHA-256) を出す (中身は出さない)。
+//!   止める前と戻したあとに出して比べる。
+//! - `--trial-recover`: 組み立てをせず、残ったロックを見て途中で止まった回を戻すだけ (`writer::recover`)。
 //!
 //! いまは C1 (CS_取引・CS_顧客・CS_担当履歴・CS_プロパティ履歴)。シートには書かない。
 //! `--dump` は作った表を JSON に出す (実データが入るので、リポジトリの外に置く)。環境変数は `HUBSPOT_ACCESS_TOKEN`。
@@ -41,6 +48,15 @@ async fn main() {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
+    // 写しのシートだけに使う道具 (HubSpot の鍵は要らない)
+    if args.iter().any(|a| a == "--trial-recover") {
+        trial_recover().await;
+        return;
+    }
+    if args.iter().any(|a| a == "--trial-digests") {
+        trial_digests().await;
+        return;
+    }
     let Some(token) = std::env::var("HUBSPOT_ACCESS_TOKEN")
         .ok()
         .map(|s| s.trim().to_string())
@@ -63,7 +79,15 @@ async fn main() {
         });
     if args.iter().any(|a| a == "--nightly") {
         let trial = args.iter().any(|a| a == "--trial-write");
-        run_nightly(&hubspot, value("--nightly-dump"), trial).await;
+        let stop_at = match value("--trial-stop-at").map(|v| v.parse::<usize>()) {
+            None => None,
+            Some(Ok(n)) if n >= 1 && trial => Some(n),
+            Some(_) => {
+                eprintln!("--trial-stop-at は 1 以上の数で、--trial-write と一緒に使います");
+                std::process::exit(2)
+            }
+        };
+        run_nightly(&hubspot, value("--nightly-dump"), trial, stop_at).await;
         return;
     }
     let c2 = args.iter().any(|a| a == "--c2");
@@ -148,6 +172,7 @@ async fn run_nightly(
     hubspot: &rust_dashboard::hubspot::HubSpotClient,
     dump: Option<String>,
     trial: bool,
+    stop_at: Option<usize>,
 ) {
     use rust_dashboard::consulting_sync::{nightly, writer};
     // 段の始まりを時刻つきで出す (メモリを外から測るときの目印)
@@ -229,8 +254,13 @@ async fn run_nightly(
                     std::process::exit(1)
                 }
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60 * 60);
+                let stop = StopAt {
+                    inner: &api,
+                    table: stop_at.unwrap_or(usize::MAX),
+                    armed: std::cell::Cell::new(false),
+                };
                 let (r, secs, peak) = nightly::measure_write(writer::commit(
-                    &api,
+                    &stop,
                     &b.plan,
                     chrono::Utc::now(),
                     Some(deadline),
@@ -240,11 +270,17 @@ async fn run_nightly(
                     format!("{} MB", p >> 20)
                 });
                 match r {
-                    Ok(r) => println!(
-                        "[trial write] status=ok tables={} peak_cells={} write_secs={secs} peak_mem={peak}",
-                        r.written.len(),
-                        r.peak_cells
-                    ),
+                    Ok(r) => {
+                        println!(
+                            "[trial write] status=ok tables={} peak_cells={} write_secs={secs} peak_mem={peak}",
+                            r.written.len(),
+                            r.peak_cells
+                        );
+                        // 書いた表を 1 枚ずつ読み直して照合する (行数と中身の要約値。中身は出さない)
+                        if !check_written(&api, &b.plan).await {
+                            std::process::exit(1)
+                        }
+                    }
                     Err(e) => {
                         println!("[trial write] status=failed write_secs={secs} peak_mem={peak} error={e}");
                         std::process::exit(1)
@@ -287,6 +323,154 @@ async fn run_nightly(
             println!("[nightly result] status=failed error={e}");
             std::process::exit(1)
         }
+    }
+}
+
+/// 書いた表を読み直して、組み立てた表と行数・中身が同じかを確かめる (1 枚ずつ読んで捨てる)
+async fn check_written(
+    api: &rust_dashboard::consulting_sync::writer::GoogleSheets,
+    plan: &[rust_dashboard::consulting_sync::writer::Planned],
+) -> bool {
+    use rust_dashboard::consulting_sync::writer::{cells, digest, to_table, SheetApi};
+    let mut all = true;
+    for p in plan {
+        let want = digest(&to_table(&cells(&p.table, &p.numeric)).0);
+        match api.read(&p.name).await {
+            Ok(v) => {
+                let (t, _) = to_table(&v);
+                let same = digest(&t) == want;
+                all &= same && t.rows.len() == p.table.rows.len();
+                println!(
+                    "[trial check] {}: rows={} want_rows={} same={same}",
+                    p.name,
+                    t.rows.len(),
+                    p.table.rows.len()
+                );
+            }
+            Err(e) => {
+                all = false;
+                println!("[trial check] {}: 読めません ({e})", p.name);
+            }
+        }
+    }
+    println!("[trial check] result={}", if all { "ok" } else { "ng" });
+    all
+}
+
+/// 写しのシートに読み書きするクライアント (写しの ID と鍵の確かめを通ったときだけ)
+fn trial_api() -> rust_dashboard::consulting_sync::writer::GoogleSheets {
+    let id = trial_sheet(|k| std::env::var(k).ok()).unwrap_or_else(|e| {
+        eprintln!("写しのシートに使いません: {e}");
+        std::process::exit(2)
+    });
+    let Some(sa) = rust_dashboard::handlers::portal_test::google::GoogleSa::from_env() else {
+        eprintln!("GOOGLE_SA_KEY_B64 が読めません");
+        std::process::exit(2)
+    };
+    rust_dashboard::consulting_sync::writer::GoogleSheets::new(sa, id)
+}
+
+/// 組み立てをせず、写しに残ったロックを見て、途中で止まった回を戻すだけ
+async fn trial_recover() {
+    use rust_dashboard::consulting_sync::writer;
+    let api = trial_api();
+    match writer::recover(&api, chrono::Utc::now()).await {
+        Ok(r) => println!("[trial recover] result={r:?}"),
+        Err(e) => {
+            println!("[trial recover] status=failed error={e}");
+            std::process::exit(1)
+        }
+    }
+}
+
+/// 写しのタブの一覧と、CS_ の表ごとの行数・中身の要約値を出す (中身は出さない)
+async fn trial_digests() {
+    use rust_dashboard::consulting_sync::writer::{digest, to_table, SheetApi};
+    let api = trial_api();
+    let mut tabs = api.sheets().await.unwrap_or_else(|e| {
+        eprintln!("タブの一覧を読めません: {e}");
+        std::process::exit(1)
+    });
+    tabs.sort_by(|a, b| a.title.cmp(&b.title));
+    for m in &tabs {
+        if !m.title.starts_with("CS_") {
+            println!("[trial tab] {} id={}", m.title, m.id);
+            continue;
+        }
+        match api.read(&m.title).await {
+            Ok(v) => {
+                let (t, _) = to_table(&v);
+                println!(
+                    "[trial tab] {} id={} rows={} digest={}",
+                    m.title,
+                    m.id,
+                    t.rows.len(),
+                    digest(&t)
+                );
+            }
+            Err(e) => println!("[trial tab] {} id={} 読めません ({e})", m.title, m.id),
+        }
+    }
+}
+
+/// 試し書きで、N 枚目の表を書き始めた直後にプロセスを終える (途中で落ちたことにする)。
+/// ロックの記録に N 枚目が載ったあとの最初の更新 (入れ替え) が通ったら終える
+struct StopAt<'a> {
+    inner: &'a rust_dashboard::consulting_sync::writer::GoogleSheets,
+    table: usize,
+    armed: std::cell::Cell<bool>,
+}
+
+impl rust_dashboard::consulting_sync::writer::SheetApi for StopAt<'_> {
+    async fn sheets(
+        &self,
+    ) -> Result<
+        Vec<rust_dashboard::consulting_sync::writer::SheetMeta>,
+        rust_dashboard::consulting_sync::writer::WriteError,
+    > {
+        self.inner.sheets().await
+    }
+    async fn read(
+        &self,
+        title: &str,
+    ) -> Result<Vec<Vec<serde_json::Value>>, rust_dashboard::consulting_sync::writer::WriteError>
+    {
+        self.inner.read(title).await
+    }
+    async fn put(
+        &self,
+        title: &str,
+        first_row: usize,
+        rows: &[Vec<serde_json::Value>],
+    ) -> Result<(), rust_dashboard::consulting_sync::writer::WriteError> {
+        let r = self.inner.put(title, first_row, rows).await;
+        if r.is_ok() && title == rust_dashboard::consulting_sync::writer::LOCK_TAB {
+            let steps = rows
+                .first()
+                .and_then(|r| r.first())
+                .and_then(|v| v.as_str())
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .and_then(|v| v["steps"].as_array().map(Vec::len))
+                .unwrap_or(0);
+            if steps >= self.table {
+                self.armed.set(true);
+            }
+        }
+        r
+    }
+    async fn batch(
+        &self,
+        requests: &[serde_json::Value],
+    ) -> Result<serde_json::Value, rust_dashboard::consulting_sync::writer::WriteError> {
+        let r = self.inner.batch(requests).await;
+        if r.is_ok() && self.armed.get() {
+            println!(
+                "[trial stop] {} 枚目の表を書き始めた所で止めます (ロックと控えが残ります)",
+                self.table
+            );
+            std::process::exit(3)
+        }
+        r
     }
 }
 
