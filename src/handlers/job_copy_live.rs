@@ -4,6 +4,8 @@ mod apply_reasons;
 /// 日本語の質問に答える画面 (/app/ask)。
 pub mod ask;
 pub(crate) mod deal_access;
+/// MTG の文字起こしから求人の修正案を出す画面 (/app/fix-from-mtg)。
+pub mod fix_from_mtg;
 /// MTG の前に、前回までに決まったことを知らせる画面 (/app/mtg-reminder)。
 pub mod mtg_reminder;
 #[path = "job_copy_live/recent_changes.rs"]
@@ -2368,6 +2370,7 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         .merge(transfer::router())
         .merge(report_slides::router())
         .merge(ask::router())
+        .merge(fix_from_mtg::router())
         .merge(mtg_reminder::router())
         .layer(Extension(access))
 }

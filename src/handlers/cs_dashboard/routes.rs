@@ -4550,6 +4550,35 @@ pub(super) fn build_results_with_sales(
 
 /// 取引ごとの「案件の詳細」の出来事（電話・メール・MTG。新しい順）を、画面を通さずに読む。
 /// 求人チェックの「やり取りからの直し方」（`job_copy_live::listing_fix_hints`）が、コンサルKPI v2・案件管理と同じ元を使うため。
+/// 取引 1 件の録画 MTG（`CS_MTG` の行で、取引の番号がそのまま一致するもの）。新しい順。
+/// 「MTG から求人の修正案」（`job_copy_live::fix_from_mtg`）が、選べる MTG の一覧と、選ばれた録画がこの取引のものかの確かめに使う。
+/// 付け直し（同じ拠点の別の取引の録画）は見ない。
+pub(crate) async fn deal_recordings(deal_id: &str) -> Result<Vec<Value>, String> {
+    let state = cq_state().map_err(|_| "コンサルKPIのシートが未設定".to_string())?;
+    let sheets = load(&state.client, &state.store)
+        .await
+        .map_err(|e| format!("コンサルKPIのシートを読めない（{e:#}）"))?;
+    let mtg = &sheets.mtg;
+    let mut rows: Vec<Value> = mtg
+        .rows
+        .iter()
+        .filter(|r| mtg.get(r, "deal_id").trim() == deal_id)
+        .filter(|r| !mtg.get(r, "録画UUID").trim().is_empty())
+        .map(|r| {
+            let g = |c: &str| mtg.get(r, c).trim().to_string();
+            json!({
+                "uuid": g("録画UUID"), "date": g("開催日"), "at": g("開催日時(JST)"),
+                "subject": g("件名"), "host": g("ホスト氏名"), "minutes": g("所要分"),
+                "mtg_type": g("MTG種別"), "link_certainty": g("確度"),
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        (b["date"].as_str(), b["at"].as_str()).cmp(&(a["date"].as_str(), a["at"].as_str()))
+    });
+    Ok(rows)
+}
+
 pub(crate) async fn deal_events(
     deal_ids: &[String],
 ) -> Result<HashMap<String, Vec<Value>>, String> {
