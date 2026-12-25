@@ -6,13 +6,27 @@ use applicant_reasons::{
 use axum::extract::Path as AxumPath;
 use ts_rs::TS;
 
+/// 一次対応 (BPO) が電話で聞く項目 (2026-12-24 追加分は `DISPLAY_ONLY`)。
+/// 応募動機・勤務条件の優先順位①〜③の選択式は「応募理由の分類」として別に出すので、ここには入れない。
 const FIELDS: &[(&[&str], &str)] = &[
+    (&["renrakukanouyoubijikantai"], "連絡可能曜日・時間帯"),
+    (&["mensetsukanounichiji"], "面接可能日時"),
+    (&["ouboshakaranoshitsumonshubetsu"], "質問の種類"),
+    (&["hoyuushikakusentaku"], "保有資格（選択）"),
     (&["hoyuushikaku_hiaringu"], "保有資格"),
+    (&["gyoumukeiken"], "業務経験"),
     (&["kanrengyoumukeiken"], "関連業務経験"),
+    (&["keikenshasuu"], "経験社数"),
     (
         &["shuugyoujoukyou", "ichijitaiou_shuugyou_joukyou"],
         "就業状況",
     ),
+    (&["rishokujikirishokuyoteijiki"], "離職時期・離職予定時期"),
+    (&["heiganshasuu"], "併願社数"),
+    (&["tashasenkoushinchoku"], "他社選考進捗"),
+    (&["shigotosagashinohani"], "仕事探しの範囲"),
+    (&["kurumabaikutsuukinkibounoumu"], "車・バイク通勤の希望"),
+    (&["tenshokuriyuu"], "転職理由（選択）"),
     (&["genshokumaeshokukaranotenshokuriyuu"], "転職理由"),
     (&["oubodouki"], "応募動機"),
     (&["kinmujoukennoyuusenjuni"], "勤務条件の優先順位"),
@@ -32,11 +46,44 @@ const FIELDS: &[(&[&str], &str)] = &[
     (&["tokukijikou"], "特記事項"),
     (&["bikou_hiaringu"], "備考"),
 ];
+/// 電話ヒアリングに表示するだけで、応募理由の件数・材料には入れない項目 (2026-12-24 追加)。
+/// 画面は応募理由の材料の種類を決まった一覧で読むので、材料を増やすと読み取りが変わる。
+const DISPLAY_ONLY: &[&str] = &[
+    "renrakukanouyoubijikantai",
+    "mensetsukanounichiji",
+    "ouboshakaranoshitsumonshubetsu",
+    "hoyuushikakusentaku",
+    "gyoumukeiken",
+    "keikenshasuu",
+    "rishokujikirishokuyoteijiki",
+    "heiganshasuu",
+    "tashasenkoushinchoku",
+    "shigotosagashinohani",
+    "kurumabaikutsuukinkibounoumu",
+    "tenshokuriyuu",
+];
 #[derive(Debug, Serialize, Deserialize, TS)]
 pub struct PhoneHearing {
     pub total_applicants: usize,
     pub items: Vec<PhoneHearingCard>,
     pub truncated: bool,
+    /// 選択式・数の項目を、この求人の応募全体で数えたもの（回答のある項目だけ）。
+    #[serde(default)]
+    pub summary: Vec<PhoneHearingTally>,
+}
+/// 1 項目の集計。複数選べる項目は、選んだ選択肢ごとに 1 件ずつ数える（足すと回答数より多くなる）。
+#[derive(Debug, Serialize, Deserialize, TS)]
+pub struct PhoneHearingTally {
+    pub label: String,
+    /// その項目に答えのある応募の数
+    pub answered: usize,
+    pub multiple: bool,
+    pub options: Vec<PhoneHearingCount>,
+}
+#[derive(Debug, Serialize, Deserialize, TS)]
+pub struct PhoneHearingCount {
+    pub label: String,
+    pub count: usize,
 }
 #[derive(Debug, Serialize, Deserialize, TS)]
 pub struct PhoneHearingCard {
@@ -113,6 +160,10 @@ fn bounded(raw: &str, truncated: &mut bool) -> String {
 }
 fn display(row: &Record, property: &str, labels: &OptionLabels) -> Option<String> {
     let raw = row.value(property)?.trim();
+    // 数だけの項目は単位を付ける
+    if matches!(property, "keikenshasuu" | "heiganshasuu") && !raw.is_empty() {
+        return Some(format!("{raw}社"));
+    }
     Some(match labels.get(property) {
         Some(options) => raw
             .split(';')
@@ -144,6 +195,7 @@ fn extract(
         total_applicants: total,
         items: vec![],
         truncated: total > MAX_ITEMS,
+        summary: tally(rows, labels),
     };
     let notes: BTreeMap<_, _> = notes.iter().map(|note| (note.id.as_str(), note)).collect();
     for row in rows {
@@ -215,6 +267,110 @@ fn extract(
             .then(a.applicant.cmp(&b.applicant))
     });
     Ok(result)
+}
+/// 1 件の応募の、1 項目の答え（選択肢の名前。社数は 0〜4 社・5 社以上）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct HearingChoice {
+    pub(super) field: String,
+    pub(super) options: Vec<String>,
+}
+const COUNT_PROPERTIES: &[&str] = &["keikenshasuu", "heiganshasuu"];
+/// 応募理由の全体集計が読む項目（電話ヒアリングの全項目。数えるのは選択式と社数だけ）。
+pub(super) fn hearing_properties() -> impl Iterator<Item = &'static str> {
+    FIELDS.iter().flat_map(|(p, _)| p.iter().copied())
+}
+/// 項目の並び（画面の図の順）。
+pub(super) fn hearing_field_labels() -> Vec<String> {
+    FIELDS
+        .iter()
+        .map(|(_, label)| (*label).to_owned())
+        .collect()
+}
+/// 選択式（項目定義に選択肢がある）と社数の項目の答え。選択肢に無い値は数えない
+/// （定義が変わった古い値を、別の選択肢に寄せない）。
+pub(super) fn hearing_choices(
+    value: impl Fn(&str) -> Option<String>,
+    labels: &OptionLabels,
+) -> Vec<HearingChoice> {
+    let mut output = vec![];
+    for (properties, label) in FIELDS {
+        let mut chosen = BTreeSet::new();
+        for property in *properties {
+            let Some(raw) = value(property) else { continue };
+            let raw = raw.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            if COUNT_PROPERTIES.contains(property) {
+                if let Ok(n) = raw.parse::<u32>() {
+                    chosen.insert(if n >= 5 {
+                        "5社以上".to_owned()
+                    } else {
+                        format!("{n}社")
+                    });
+                }
+                continue;
+            }
+            let Some(options) = labels.get(*property) else {
+                continue;
+            };
+            for value in raw.split(';').map(str::trim).filter(|v| !v.is_empty()) {
+                if let Some(option) = options.get(value) {
+                    chosen.insert(option.clone());
+                }
+            }
+        }
+        if !chosen.is_empty() {
+            output.push(HearingChoice {
+                field: (*label).into(),
+                options: chosen.into_iter().collect(),
+            });
+        }
+    }
+    output
+}
+fn tally(rows: &[Record], labels: &OptionLabels) -> Vec<PhoneHearingTally> {
+    let answers: Vec<_> = rows
+        .iter()
+        .map(|row| hearing_choices(|p| row.value(p).map(str::to_owned), labels))
+        .collect();
+    let mut output = vec![];
+    for (_, label) in FIELDS {
+        let mut counts = BTreeMap::<String, usize>::new();
+        let (mut answered, mut multiple) = (0, false);
+        for choice in answers.iter().flatten().filter(|c| c.field == *label) {
+            answered += 1;
+            multiple |= choice.options.len() > 1;
+            for option in &choice.options {
+                *counts.entry(option.clone()).or_default() += 1;
+            }
+        }
+        if answered == 0 {
+            continue;
+        }
+        let mut options: Vec<_> = counts
+            .into_iter()
+            .map(|(label, count)| PhoneHearingCount { label, count })
+            .collect();
+        if label.ends_with("社数") {
+            options.sort_by_key(|o| {
+                o.label
+                    .trim_end_matches("社以上")
+                    .trim_end_matches('社')
+                    .parse::<u32>()
+                    .unwrap_or(u32::MAX)
+            });
+        } else {
+            options.sort_by(|a, b| b.count.cmp(&a.count).then(a.label.cmp(&b.label)));
+        }
+        output.push(PhoneHearingTally {
+            label: (*label).into(),
+            answered,
+            multiple,
+            options,
+        });
+    }
+    output
 }
 fn attribute(row: &Record, property: &str) -> Option<String> {
     row.value(property).map(mask_personal_details)
@@ -319,6 +475,7 @@ impl JobReadService {
                 total_applicants: 0,
                 items: vec![],
                 truncated: false,
+                summary: vec![],
             };
             let mut result = bundle(
                 listing,
@@ -469,10 +626,9 @@ fn bundle(
         .map(|card| (card.applicant.as_str(), card))
         .collect();
     // These additional sources use the same missing/blank/nonblank rules as reason fields.
-    for (properties, label) in FIELDS
-        .iter()
-        .filter(|(p, _)| !applicant_reasons::TEXT_PROPERTIES.contains(&p[0]))
-    {
+    for (properties, label) in FIELDS.iter().filter(|(p, _)| {
+        !applicant_reasons::TEXT_PROPERTIES.contains(&p[0]) && !DISPLAY_ONLY.contains(&p[0])
+    }) {
         let property = properties[0];
         let mut counts = applicant_reasons::SourceCounts::default();
         for row in rows {
@@ -1139,6 +1295,103 @@ mod tests {
         );
         assert_eq!(card.applicant, applicant_key("30", "101"));
         assert!(!out.truncated);
+    }
+    /// 一次対応が電話で聞く項目 (選択式・数・自由記述) が、選択肢の名前と単位付きで並ぶ。
+    /// 表示だけの項目は、応募理由の材料・件数に入らない。
+    #[test]
+    fn first_response_hearing_fields_are_shown_with_labels() {
+        let rows = vec![record(
+            "101",
+            json!({"yingmuri":"2026-12-20",
+                "hoyuushikakusentaku":"forklift;ordinary_at", "hoyuushikaku_hiaringu":"玉掛け",
+                "gyoumukeiken":"lt1", "keikenshasuu":"3", "rishokujikirishokuyoteijiki":"within_month",
+                "heiganshasuu":"2", "tashasenkoushinchoku":"interview",
+                "shigotosagashinohani":"to30", "kurumabaikutsuukinkibounoumu":"yes",
+                "tenshokuriyuu":"pay", "ouboshakaranoshitsumonshubetsu":"dorm",
+                "ichijitaiou_azukatta_shitsumon":"寮の空きはあるか"}),
+        )];
+        let opt = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(v, l)| ((*v).into(), (*l).into()))
+                .collect()
+        };
+        let labels = BTreeMap::from([
+            (
+                "hoyuushikakusentaku".into(),
+                opt(&[
+                    ("forklift", "フォークリフト運転技能講習"),
+                    ("ordinary_at", "普通自動車免許（AT限定）"),
+                ]),
+            ),
+            ("gyoumukeiken".into(), opt(&[("lt1", "経験あり／1年未満")])),
+            (
+                "rishokujikirishokuyoteijiki".into(),
+                opt(&[("within_month", "今月中に離職予定")]),
+            ),
+            (
+                "tashasenkoushinchoku".into(),
+                opt(&[("interview", "面接予定あり")]),
+            ),
+            (
+                "shigotosagashinohani".into(),
+                opt(&[("to30", "0分～30分くらいまで")]),
+            ),
+            (
+                "kurumabaikutsuukinkibounoumu".into(),
+                opt(&[("yes", "はい")]),
+            ),
+            ("tenshokuriyuu".into(), opt(&[("pay", "給与／手当")])),
+            (
+                "ouboshakaranoshitsumonshubetsu".into(),
+                opt(&[("dorm", "寮")]),
+            ),
+        ]);
+        let out = extract(
+            "30",
+            &rows,
+            &[],
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &labels,
+            None,
+            1,
+        )
+        .unwrap();
+        let fields: Vec<(&str, &str)> = out.items[0]
+            .fields
+            .iter()
+            .map(|f| (f.label.as_str(), f.text.as_str()))
+            .collect();
+        assert_eq!(
+            fields,
+            vec![
+                ("質問の種類", "寮"),
+                (
+                    "保有資格（選択）",
+                    "フォークリフト運転技能講習・普通自動車免許（AT限定）"
+                ),
+                ("保有資格", "玉掛け"),
+                ("業務経験", "経験あり／1年未満"),
+                ("経験社数", "3社"),
+                ("離職時期・離職予定時期", "今月中に離職予定"),
+                ("併願社数", "2社"),
+                ("他社選考進捗", "面接予定あり"),
+                ("仕事探しの範囲", "0分～30分くらいまで"),
+                ("車・バイク通勤の希望", "はい"),
+                ("転職理由（選択）", "給与／手当"),
+                ("預かった質問", "寮の空きはあるか"),
+            ]
+        );
+        let bundle = bundle("30", &rows, &labels, &out, &BTreeSet::new(), 1, None);
+        let sources = &bundle["applicant_reasons"]["source_counts"];
+        for property in DISPLAY_ONLY {
+            assert!(
+                sources.get(*property).is_none(),
+                "{property} は応募理由の材料に入れない"
+            );
+        }
+        assert_eq!(sources["hoyuushikaku_hiaringu"]["nonblank"], 1);
     }
     #[test]
     fn no_record_is_empty_and_long_unicode_text_is_explicitly_partial() {

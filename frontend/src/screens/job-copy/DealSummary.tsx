@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { EChartsCoreOption } from 'echarts/core';
 import { EChart } from '../../components/EChart';
+import { DealReasonCharts } from './DealReasonCharts';
 import { mediaLabel, publicationLabel } from './hubspotListings';
 import type { DealSelection, HubSpotListing } from './hubspotListings';
 import { companyRollup, dealCutoff, dealEvents, dealTotals, eventSourceOf, cumulativeSeries, listingNumbers, mediaCutoffs, occupationStatus, regionText, ROLLUP_RULES, shareOfDeal, shortYen, weeklySeries } from './dealSummaryModel';
@@ -44,7 +45,7 @@ const ENDED_MARK = '#6b6b6b';
 /** 求人ごとの出来事・応募を読む求人の数（案件ごとの先頭。dealSummaryLoad と同じ）。 */
 const EVENT_LISTING_LIMIT = 30;
 const EVENT_LIMIT = 10;
-const PARTS = [{ key: 'weekly', label: '週ごとの応募' }, { key: 'media', label: '媒体ごと' }, { key: 'listings', label: '求人' }, { key: 'events', label: '出来事' }, { key: 'contacts', label: '過去の連絡' }] as const;
+const PARTS = [{ key: 'weekly', label: '週ごとの応募' }, { key: 'media', label: '媒体ごと' }, { key: 'listings', label: '求人' }, { key: 'reasons', label: '応募理由' }, { key: 'events', label: '出来事' }, { key: 'contacts', label: '過去の連絡' }] as const;
 const PART_KEYS = PARTS.map(item => item.key);
 const yen = (value: number | null) => value === null ? '—' : formatYen(value);
 const count = (value: number | null) => value === null ? '—' : `${String(value)}件`;
@@ -314,6 +315,10 @@ export function SummaryView({ scope, dealId, wide = false, dealInfo = null, sour
             <tbody>{shown(allRows).length ? shown(allRows).map(listingRow) : emptyRow}</tbody>
           </table></div>
         </section>}
+
+      {part === 'reasons' && <section className="ds-card" role="tabpanel" id="ds-panel-reasons" aria-labelledby="ds-tab-reasons">
+        <DealReasonCharts listingIds={allRows.map(row => row.id)} noun={noun} />
+      </section>}
 
       {part === 'contacts' && dealId && <section className="ds-card" role="tabpanel" id="ds-panel-contacts" aria-labelledby="ds-tab-contacts">
         <ContactLinks key={dealId} dealId={dealId} state={contactLinks} interactions={interactions?.items ?? []} fallback="今までの電話・メール・MTGの記録は「出来事」に出しています。" />
