@@ -11,7 +11,9 @@
 //! - 今の下書きがあるときは、その上に重ねるか、掲載中の文から作って置き換えるかを人が選ぶ。どちらも初めから選ばない。
 //!   確かめたあとにほかの人が保存していれば 409 をそのまま返し、自動でやり直さない。
 //! - OK にした直しが 1 つでも当てられなければ、何も入れない（一部だけの下書きを作らない）。
-//!   今の下書きにすでに入っている直しは「すでに入っている」として分けて見せ、当てられない扱いにはしない。
+//!   「すでに入っている」は、掲載中の文のその欄に直しを当てた結果が、今の下書きのその欄と同じときだけ（分けて見せ、入れ直さない）。
+//!   違うときに直す元が無い直しは「当てられない」として止め、その欄の今の全文を見せる。
+//! - 同じ操作の番号がもう受け付けられていれば、今の下書きと比べる前にその結果を返す（2 回目は保存しない）。
 //! - 今の下書きに値があるのに読めないときは、上書きさせずに止める（409 `draft_unreadable`）。
 //! - 今の下書きの上に重ねるとき、番号の 3 項目（求人id・店舗id・職種id）だけは掲載中の値にする
 //!   （求人票の作成で作った案は空のため。保存の処理は掲載中の番号と同じことを求める）。
@@ -47,12 +49,15 @@ pub struct FixDraftDiff {
     pub before: String,
     pub after: String,
 }
-/// 先に当てた同じ欄の直しで直す元が変わり、当てられなかった直し。1 つでもあれば入れられない。
+/// 当てられなかった直し（直す元が無い・当てても変わらない）、または「すでに入っている」直し。
+/// 当てられない直しが 1 つでもあれば入れられない。
 #[derive(Debug, Clone, Serialize, PartialEq, TS)]
 pub struct FixDraftNotApplied {
     pub field: String,
     pub replace_from: String,
     pub replace_to: String,
+    /// その欄の今の全文（重ねるときは今の下書き、掲載中の文から作るときは掲載中の文）。
+    pub now: String,
 }
 /// 直す元の文が、その欄に 2 か所以上ある直し（最初の 1 か所だけが変わる）。
 #[derive(Debug, Clone, Serialize, PartialEq, TS)]
@@ -66,7 +71,7 @@ pub struct FixDraftRepeated {
 pub struct FixDraftOption {
     pub changes: Vec<FixDraftDiff>,
     pub not_applied: Vec<FixDraftNotApplied>,
-    /// もう入っている直し（直したあとの文がすでにある）。入れなくてよいので、当てられない扱いにはしない。
+    /// もう入っている直し（掲載中の文にその欄の直しを当てた結果が、その欄の今の文と同じ）。当てられない扱いにはしない。
     pub already: Vec<FixDraftNotApplied>,
     /// 直す元の文が、その欄に 2 か所以上ある直し。
     pub repeated: Vec<FixDraftRepeated>,
@@ -105,7 +110,7 @@ pub struct FixDraftPreview {
 }
 #[derive(Debug, Clone, Serialize, TS)]
 pub struct FixDraftResult {
-    /// saved = 入った / pending = HubSpot への反映待ち（まだ入っていない） / failed = 入らなかった。
+    /// saved = 入った / pending = HubSpot への反映を確かめている途中（入ったかはまだ分からない） / failed = 入らなかった。
     pub status: String,
     pub code: String,
     pub operation_id: String,
@@ -183,65 +188,78 @@ pub(super) fn check_published(
 
 /// `base_row` に OK にした直しを順に当てる。同じ欄は送った順に重ねる（`handoff` と同じ）。
 /// 返すのは直したあとの全欄と、画面に見せる変わり方。
+///
+/// 「すでに入っている」は、掲載中の文（`published`）のその欄に、その欄の直しを全部当てた結果が、
+/// `base_row` のその欄と同じときだけ。違うときに直す元が無い・当てても変わらない直しは「当てられない」として止める
+/// （直したあとの文がほかの所に出てくるだけでは、入っているとはみなさない）。
 pub(super) fn plan(
     base_row: &BTreeMap<String, String>,
+    published: &BTreeMap<String, String>,
     base: Base<'_>,
     changes: &[HandoffChange],
 ) -> Result<(BTreeMap<String, String>, FixDraftOption), ReadError> {
-    let mut list: Vec<(String, String, String)> = Vec::new();
+    let mut fields: Vec<(&str, Vec<&HandoffChange>)> = Vec::new();
+    for c in changes {
+        if !core::editable_hrh_column(&c.field) || !base_row.contains_key(&c.field) {
+            return Err(ReadError(StatusCode::BAD_REQUEST, "field_unknown"));
+        }
+        match fields.iter_mut().find(|(f, _)| *f == c.field) {
+            Some((_, list)) => list.push(c),
+            None => fields.push((c.field.as_str(), vec![c])),
+        }
+    }
     let mut not_applied = Vec::new();
     let mut already = Vec::new();
     let mut repeated = Vec::new();
-    for c in changes {
-        let Some(now) = base_row
-            .get(&c.field)
-            .filter(|_| core::editable_hrh_column(&c.field))
-        else {
-            return Err(ReadError(StatusCode::BAD_REQUEST, "field_unknown"));
-        };
-        let i = match list.iter().position(|(f, ..)| *f == c.field) {
-            Some(i) => i,
-            None => {
-                let now = now.trim().to_string();
-                list.push((c.field.clone(), now.clone(), now));
-                list.len() - 1
-            }
-        };
-        let text = list[i].2.clone();
-        let item = || FixDraftNotApplied {
+    let mut row = base_row.clone();
+    let mut diffs = Vec::new();
+    for (field, list) in fields {
+        let now = base_row
+            .get(field)
+            .map(|v| v.trim())
+            .unwrap_or("")
+            .to_owned();
+        let item = |c: &HandoffChange| FixDraftNotApplied {
             field: c.field.clone(),
             replace_from: c.replace_from.clone(),
             replace_to: c.replace_to.clone(),
+            now: now.clone(),
         };
-        if !c.replace_from.trim().is_empty() {
-            let count = text.matches(c.replace_from.as_str()).count();
-            if count > 1 {
-                repeated.push(FixDraftRepeated {
-                    field: c.field.clone(),
-                    text: c.replace_from.clone(),
-                    count: count as u32,
-                });
+        let from_published = list.iter().try_fold(
+            published
+                .get(field)
+                .map(|v| v.trim())
+                .unwrap_or("")
+                .to_owned(),
+            |text, c| core::apply(&text, &c.replace_from, &c.replace_to),
+        );
+        if from_published.as_deref() == Some(now.as_str()) {
+            already.extend(list.iter().map(|c| item(c)));
+            continue;
+        }
+        let mut text = now.clone();
+        for c in list {
+            if !c.replace_from.trim().is_empty() {
+                let count = text.matches(c.replace_from.as_str()).count();
+                if count > 1 {
+                    repeated.push(FixDraftRepeated {
+                        field: c.field.clone(),
+                        text: c.replace_from.clone(),
+                        count: count as u32,
+                    });
+                }
+            }
+            match core::apply(&text, &c.replace_from, &c.replace_to) {
+                Some(after) if after != text => text = after,
+                _ => not_applied.push(item(c)),
             }
         }
-        let to = c.replace_to.trim();
-        match core::apply(&text, &c.replace_from, &c.replace_to) {
-            // 直しても文が変わらない（直したあとの文がもうある）
-            Some(after) if after == text => already.push(item()),
-            Some(after) => list[i].2 = after,
-            // 直す元は無いが、直したあとの文はある（今の下書きにもう入っている）
-            None if !to.is_empty() && text.contains(to) => already.push(item()),
-            None => not_applied.push(item()),
-        }
-    }
-    let mut row = base_row.clone();
-    let mut diffs = Vec::new();
-    for (field, before, after) in list {
-        if before != after {
-            row.insert(field.clone(), after.clone());
+        if text != now {
+            row.insert(field.to_owned(), text.clone());
             diffs.push(FixDraftDiff {
-                field,
-                before,
-                after,
+                field: field.to_owned(),
+                before: now,
+                after: text,
             });
         }
     }
@@ -430,11 +448,16 @@ pub(super) async fn preview(
         &body.changes,
     )
     .await?;
-    let (_, published) = plan(&l.published, Base::Published, &body.changes)?;
+    let (_, published) = plan(&l.published, &l.published, Base::Published, &body.changes)?;
     let current = match current_draft(&l.properties)? {
         Some(d) => {
             let base_row = stack_row(&d.row, &l.published);
-            let (_, on_draft) = plan(&base_row, Base::Draft(&d.draft_id), &body.changes)?;
+            let (_, on_draft) = plan(
+                &base_row,
+                &l.published,
+                Base::Draft(&d.draft_id),
+                &body.changes,
+            )?;
             let edit = d.manual_edit.as_ref();
             Some(FixDraftCurrent {
                 draft_id: d.draft_id.clone(),
@@ -486,6 +509,14 @@ pub(super) async fn save(
     if body.quotes.len() > MAX_QUOTES {
         return Err(ReadError(StatusCode::BAD_REQUEST, "quotes_invalid"));
     }
+    // 同じ操作の 2 回目（応答が返らず、もう一度押した、など）。今の下書きと比べる前に見る。
+    // 1 回目で下書きが変わっていても「ほかの人が保存した」にしない。記録は足さない。
+    if let Some(res) =
+        draft_store::accepted_from_mtg(&state, &l.email, &body.listing_id, &body.operation_id)
+            .await?
+    {
+        return Ok(result_response(res, body.listing_id));
+    }
     let current = current_draft(&l.properties)?;
     let current_id = current.as_ref().map(|d| d.draft_id.as_str());
     // 確かめたときの今の下書きと違えば止める（だれの案が置き換わるか・どれに重ねるかを、人が見たものに限る）
@@ -512,7 +543,7 @@ pub(super) async fn save(
         ("draft", None) => return Err(ReadError(StatusCode::CONFLICT, "draft_changed")),
         _ => return Err(ReadError(StatusCode::BAD_REQUEST, "base_invalid")),
     };
-    let (row, option) = plan(&base_row, base, &body.changes)?;
+    let (row, option) = plan(&base_row, &l.published, base, &body.changes)?;
     if !option.not_applied.is_empty() {
         return Err(ReadError(StatusCode::CONFLICT, "change_not_applicable"));
     }
@@ -591,11 +622,7 @@ pub(super) async fn save(
             return Err(e);
         }
     };
-    let status = match res.status {
-        DraftOperationStatus::Saved => "saved",
-        DraftOperationStatus::Pending => "pending",
-        DraftOperationStatus::Failed => "failed",
-    };
+    let status = status_label(&res.status);
     // 同じ操作の 2 回目（受け付け済み）は記録を足さない
     if fresh && status != "failed" {
         crate::audit::record_event(
@@ -608,16 +635,28 @@ pub(super) async fn save(
         )
         .await;
     }
-    Ok((
+    Ok(result_response(res, body.listing_id))
+}
+
+fn status_label(s: &DraftOperationStatus) -> &'static str {
+    match s {
+        DraftOperationStatus::Saved => "saved",
+        DraftOperationStatus::Pending => "pending",
+        DraftOperationStatus::Failed => "failed",
+    }
+}
+
+fn result_response(res: drafts::DraftOperationResponse, listing_id: String) -> Response {
+    (
         [(header::CACHE_CONTROL, "private, no-store")],
         Json(FixDraftResult {
-            status: status.into(),
+            status: status_label(&res.status).into(),
             code: res.code,
             operation_id: res.operation_id,
-            listing_id: body.listing_id,
+            listing_id,
         }),
     )
-        .into_response())
+        .into_response()
 }
 
 #[cfg(test)]
@@ -671,7 +710,7 @@ mod tests {
             change("給与", "月給25万円", "25万円", "26万円"),
             change("休日", "土日祝", "土日祝", "土日祝"),
         ];
-        let (after, option) = plan(&base, Base::Published, &changes).unwrap();
+        let (after, option) = plan(&base, &base, Base::Published, &changes).unwrap();
         assert_eq!(after["給与"], "月給27万円");
         assert_eq!(after["仕事内容"], "配送");
         assert_eq!(
@@ -692,19 +731,19 @@ mod tests {
     fn preview_hash_depends_on_the_base_and_the_changes() {
         let base = row(&[("給与", "月給25万円")]);
         let c = [change("給与", "月給25万円", "25万円", "27万円")];
-        let (_, a) = plan(&base, Base::Published, &c).unwrap();
-        let (_, b) = plan(&base, Base::Draft("d1"), &c).unwrap();
-        let (_, again) = plan(&base, Base::Published, &c).unwrap();
+        let (_, a) = plan(&base, &base, Base::Published, &c).unwrap();
+        let (_, b) = plan(&base, &base, Base::Draft("d1"), &c).unwrap();
+        let (_, again) = plan(&base, &base, Base::Published, &c).unwrap();
         assert_ne!(a.preview_hash, b.preview_hash);
         assert_eq!(a.preview_hash, again.preview_hash);
         // 今の下書きの上に重ねると、下書きの文から変わる
         let draft = row(&[("給与", "月給25万円（賞与あり）")]);
-        let (after, on_draft) = plan(&draft, Base::Draft("d1"), &c).unwrap();
+        let (after, on_draft) = plan(&draft, &base, Base::Draft("d1"), &c).unwrap();
         assert_eq!(after["給与"], "月給27万円（賞与あり）");
         assert_eq!(on_draft.changes[0].before, "月給25万円（賞与あり）");
         // 下書きで直す元が消えていれば当てられない（一部だけの下書きは作らない）
         let gone = row(&[("給与", "時給1,200円")]);
-        let (_, none) = plan(&gone, Base::Draft("d1"), &c).unwrap();
+        let (_, none) = plan(&gone, &base, Base::Draft("d1"), &c).unwrap();
         assert!(none.changes.is_empty());
         assert_eq!(none.not_applied.len(), 1);
     }

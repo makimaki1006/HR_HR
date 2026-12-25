@@ -65,6 +65,9 @@ struct Operation {
     status: String,
     attempts: i64,
     code: String,
+    /// `/app/fix-from-mtg` から入れた手直しの操作か（確認状態の変更などは false）。古い行には無いので false。
+    #[serde(default)]
+    from_mtg: bool,
 }
 fn err(status: StatusCode, code: &'static str) -> ReadError {
     ReadError(status, code)
@@ -247,18 +250,14 @@ async fn process(
     tracing::info!(status=%op.status, code=%op.code, "job_copy_draft_write");
     Ok(())
 }
-/// 裏の再送で 1 回送る。MTG の修正案から入れた下書き（手直しの記録に MTG の日付がある）が、
+/// 裏の再送で 1 回送る。MTG の修正案から入れた手直しの操作（`from_mtg`）が、
 /// 保存済み・入らなかったに決まったら、その結果を監査の記録に足す（最初の記録は反映待ち・結果が分からないのまま残る）。
 async fn retry_once(state: &AppState, access: &Access, writes: &Writes, op: &mut Operation) {
     if process(state, access, writes, op).await.is_err() {
         return;
     }
-    let from_mtg = op
-        .snapshot
-        .manual_edit
-        .as_ref()
-        .is_some_and(|e| e.mtg_date.is_some());
-    if !from_mtg || !matches!(op.status.as_str(), "saved" | "failed") {
+    // MTG から入れた手直しの操作だけ。MTG から入れた下書きの確認状態の変更（採用・見送り）は記録しない。
+    if !op.from_mtg || !matches!(op.status.as_str(), "saved" | "failed") {
         return;
     }
     let Some(audit) = state.audit.clone() else {
@@ -576,6 +575,7 @@ async fn accept_op(
         status: "in_progress".into(),
         attempts: 0,
         code: String::new(),
+        from_mtg: stamp.is_some(),
     };
     persist(audit, &op, true).await?;
     process(state, access, writes, &mut op).await?;
@@ -622,6 +622,24 @@ pub(super) async fn save_manual_stamped(
     )
     .await?;
     Ok((operation_body(&op), fresh))
+}
+/// MTG の修正案から入れる操作で、同じ番号がもう受け付けられていれば、その結果を返す（2 回目は保存しない）。
+/// 今の下書きと比べる前に呼ぶ（自分の 1 回目で下書きが変わっていても「ほかの人が保存した」にしないため）。
+/// 別の人・別の求人・MTG から入れたのでない操作の番号なら 409 `operation_id_conflict`。
+pub(super) async fn accepted_from_mtg(
+    state: &AppState,
+    actor: &str,
+    listing: &str,
+    id: &str,
+) -> Result<Option<drafts::DraftOperationResponse>, ReadError> {
+    let audit = state.audit.as_ref().ok_or_else(unavailable)?;
+    let Some(op) = find(audit, id.to_owned()).await? else {
+        return Ok(None);
+    };
+    if op.actor != actor.to_lowercase() || op.listing != listing || !op.from_mtg {
+        return Err(err(StatusCode::CONFLICT, "operation_id_conflict"));
+    }
+    Ok(Some(operation_body(&op)))
 }
 async fn operation(
     State(state): State<Arc<AppState>>,

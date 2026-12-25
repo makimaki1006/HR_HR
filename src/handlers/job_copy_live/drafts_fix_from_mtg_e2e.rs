@@ -583,3 +583,97 @@ async fn a_pending_save_is_recorded_once_and_its_result_is_added() {
         .collect();
     assert!(!raw.contains("架空の発言") && !raw.contains(MEETING));
 }
+
+/// 2 回目のレビューの必ず直す 1: 直したあとの文が同じ欄のほかの所にあるだけでは「すでに入っている」にしない。
+/// 掲載中の文に直しを当てた結果と今の下書きの欄が違えば「当てられない」として何も入れず、今の全文を見せる。
+#[tokio::test(flavor = "multi_thread")]
+async fn already_only_when_the_listing_with_the_change_matches_the_draft() {
+    let e = env().await;
+    // 今の下書き: 勤務時間をまったく別の文に直している（17時は休憩の話として出てくる）
+    let c0 = change(
+        "勤務時間",
+        "9時〜18時",
+        "9時〜18時",
+        "8時〜20時（17時に休憩）",
+    );
+    let (_, p) = e.preview(OWNER, &c0).await;
+    let (st, r) = e
+        .save(OWNER, e.save_body(&c0, &p, "published", &op()))
+        .await;
+    assert_eq!((st, r["status"].as_str()), (200, Some("saved")), "{r}");
+    let both = json!([
+        {"field": "勤務時間", "before": "9時〜18時", "replace_from": "18時", "replace_to": "17時"},
+        {"field": "案件名", "before": "架空配送", "replace_from": "配送", "replace_to": "集配"},
+    ]);
+    let (_, p) = e.preview(OWNER, &both).await;
+    let on = &p["current"]["on_draft"];
+    assert!(on["already"].as_array().unwrap().is_empty(), "{on}");
+    assert_eq!(
+        on["not_applied"],
+        json!([{"field": "勤務時間", "replace_from": "18時", "replace_to": "17時", "now": "8時〜20時（17時に休憩）"}]),
+        "{on}"
+    );
+    let n = e.patches();
+    let (st, r) = e.save(OWNER, e.save_body(&both, &p, "draft", &op())).await;
+    assert_eq!(
+        (st, r["code"].as_str()),
+        (409, Some("change_not_applicable")),
+        "{r}"
+    );
+    assert_eq!(e.patches(), n);
+    let d = e.saved();
+    assert_eq!(
+        (d.row["勤務時間"].as_str(), d.row["案件名"].as_str()),
+        ("8時〜20時（17時に休憩）", "架空配送")
+    );
+}
+
+/// あわせて直す 1: 同じ番号で 2 回押すと、今の下書きと比べる前に 1 回目の結果を返す（「ほかの人が保存した」にしない）。
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_operation_pressed_again_returns_its_result() {
+    let e = env().await;
+    let c = change("勤務時間", "9時〜18時", "18時", "17時");
+    let (_, p) = e.preview(OWNER, &c).await;
+    let b = e.save_body(&c, &p, "published", &op());
+    let (st, r) = e.save(OWNER, b.clone()).await;
+    assert_eq!((st, r["status"].as_str()), (200, Some("saved")), "{r}");
+    let (st, r) = e.save(OWNER, b.clone()).await;
+    assert_eq!((st, r["status"].as_str()), (200, Some("saved")), "{r}");
+    assert_eq!(e.patches(), 1);
+    assert_eq!(e.audit_rows().len(), 1);
+    // 別の人が同じ番号を使っても、その結果は返さない
+    let (st, r) = e.save(BOSS, b).await;
+    assert_eq!(
+        (st, r["code"].as_str()),
+        (409, Some("operation_id_conflict")),
+        "{r}"
+    );
+}
+
+/// あわせて直す 2: MTG から入れた下書きの確認状態の変更（採用）が裏の再送で決まっても、MTG から入れた記録にしない。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_of_a_draft_from_mtg_is_not_recorded_as_from_mtg() {
+    let e = env().await;
+    let d = first_save(&e).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(e.audit_rows().len(), 1);
+    let rev = drafts::revision(&e.remote.lock().unwrap().p);
+    let id = op();
+    e.remote.lock().unwrap().fail = 503;
+    let (st, r) = e
+        .call(
+            OWNER,
+            "PATCH",
+            &format!("/api/job-copy/listings/{LISTING}/draft"),
+            json!({"operation_id": id, "base_revision": rev, "draft_id": d.draft_id, "status": "adopted"}),
+        )
+        .await;
+    assert_eq!(r["status"].as_str(), Some("pending"), "{st} {r}");
+    e.remote.lock().unwrap().fail = 0;
+    let audit = e.state.audit.clone().unwrap();
+    let mut o = find(&audit, id).await.unwrap().unwrap();
+    retry_once(&e.state, &e.access, &e.writes, &mut o).await;
+    assert_eq!(o.status, "saved");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(e.audit_rows().len(), 1, "{:?}", e.audit_rows());
+}

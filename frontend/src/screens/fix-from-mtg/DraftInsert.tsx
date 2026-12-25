@@ -3,7 +3,7 @@
 // 媒体への公開・送信にはつながない。途中で失敗したときは「入った」と見せない。
 // 結果が分からない失敗（5xx・待ち時間切れ・通信切れ）は「入ったか確かめられません」とし、同じ操作の番号で確かめる
 // （案件管理の手で直した案の保存と同じ扱い）。
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ApiHttpError,
   AuthRequiredError,
@@ -70,7 +70,7 @@ export function draftErrorText(
       case "draft_identity_changed":
         return "求人の番号が変わっているため、何も入れていません。";
       case "draft_unreadable":
-        return "この求人の今の下書きを読めないため、上書きしないように止めました。何も入れていません。案件管理で今の下書きを確かめてください。";
+        return "この求人の今の下書きを読めないため、上書きしないように止めました。何も入れていません。案件管理でもこの下書きは開けないので、管理者に「この求人の下書きが読めない」と知らせてください。";
       case "already_applied":
         return "OK にした直しは、どれも今の下書きにすでに入っています。何も入れていません。";
       case "operation_id_conflict":
@@ -117,6 +117,15 @@ function quoteRefs(items: DraftChange[]) {
   return out.slice(0, 80);
 }
 
+function NowText({ label, text }: { label: string; text: string }) {
+  return (
+    <div className="fm-now">
+      <h4>{label}のこの欄の全文</h4>
+      <pre>{text || "（空）"}</pre>
+    </div>
+  );
+}
+
 function Diffs({
   option,
   beforeLabel,
@@ -129,11 +138,16 @@ function Diffs({
     <>
       {option.already.length ? (
         <div className="fm-notice">
-          <p>次の直しは、すでに入っています（入れ直しません）。</p>
+          <p>
+            次の直しは、すでに入っています（掲載中の文に当てた結果と、
+            {beforeLabel}
+            のその欄が同じです。入れ直しません）。
+          </p>
           <ul>
             {option.already.map((n, i) => (
               <li key={`${n.field}-${String(i)}`}>
-                {n.field}:「{n.replace_to}」
+                {n.field}:「{n.replace_from}」→「{n.replace_to || "（消す）"}」
+                <NowText label={beforeLabel} text={n.now} />
               </li>
             ))}
           </ul>
@@ -163,6 +177,7 @@ function Diffs({
             {option.not_applied.map((n, i) => (
               <li key={`${n.field}-${String(i)}`}>
                 {n.field}:「{n.replace_from}」→「{n.replace_to || "（消す）"}」
+                <NowText label={beforeLabel} text={n.now} />
               </li>
             ))}
           </ul>
@@ -205,16 +220,23 @@ export function DraftInsert({
   listingId,
   title,
   items,
+  itemsKey,
   disabled,
   fallbackError,
+  onHold,
 }: {
   dealId: string;
   meetingUuid: string;
   listingId: string;
   title: string;
+  /** OK にした直し。結果を確かめている間に OK を全部外すと空になる。 */
   items: DraftChange[];
+  /** OK にした直しの並び（変われば、確かめた内容は使えない）。 */
+  itemsKey: string;
   disabled: boolean;
   fallbackError: (e: ApiError) => string;
+  /** 結果を確かめる操作・結果を見せている間は true（親は OK を外しても、この求人の欄を残す）。 */
+  onHold?: (listingId: string, title: string, hold: boolean) => void;
 }) {
   const [preview, setPreview] = useState<FixDraftPreview | null>(null);
   const [base, setBase] = useState<Base | null>(null);
@@ -224,6 +246,19 @@ export function DraftInsert({
   const [result, setResult] = useState<FixDraftResult | null>(null);
   // 保存の結果が分からない（5xx・待ち時間切れ・通信切れ）
   const [unsure, setUnsure] = useState(false);
+  // 結果を確かめたら、まだ見つからなかった（受け付ける前で、これから入ることもある）
+  const [notFound, setNotFound] = useState(false);
+  // 確かめた内容を作ったときの OK の並び
+  const [previewKey, setPreviewKey] = useState("");
+  // 操作の番号を作ったときの OK の並び（結果を確かめる操作がどの直しのものか）
+  const [opKey, setOpKey] = useState("");
+  const holding = unsure || notFound || result !== null;
+  useEffect(() => {
+    onHold?.(listingId, title, holding);
+  }, [onHold, listingId, title, holding]);
+  // OK の選び方が変わった。確かめた内容は使えない（結果を確かめる操作と番号は残す）
+  const stale = preview !== null && previewKey !== itemsKey;
+  const opStale = opId !== "" && opKey !== itemsKey;
   const changes = items.map((c) => ({
     field: c.field,
     before: c.before,
@@ -236,8 +271,10 @@ export function DraftInsert({
     setError("");
     setResult(null);
     setUnsure(false);
+    setNotFound(false);
     setPreview(null);
     setBase(null);
+    const key = itemsKey;
     const r = await apiPost<FixDraftPreview>(
       "/api/fix-from-mtg/draft/preview",
       {
@@ -253,9 +290,11 @@ export function DraftInsert({
       return;
     }
     setPreview(r.data);
+    setPreviewKey(key);
     // 今の下書きが無ければ置き換わる案は無いので、掲載中の文から作る入れ方だけになる
     setBase(r.data.current ? null : "published");
     setOpId(crypto.randomUUID());
+    setOpKey(key);
   };
 
   const insert = async (p: FixDraftPreview, b: Base) => {
@@ -264,6 +303,7 @@ export function DraftInsert({
     setBusy(true);
     setError("");
     setUnsure(false);
+    setNotFound(false);
     const r = await apiPost<FixDraftResult>(
       "/api/fix-from-mtg/draft",
       {
@@ -317,6 +357,7 @@ export function DraftInsert({
         body?.status === "failed"
       ) {
         setUnsure(false);
+        setNotFound(false);
         setPreview(null);
         setResult({
           status: "failed",
@@ -327,12 +368,10 @@ export function DraftInsert({
         return;
       }
       if (r.error instanceof ApiHttpError && r.error.status === 404) {
-        // 受け付けられていない（何も入っていない）。同じ番号のまま、もう一度押せる
+        // まだ見つからない。受け付ける前で、これから入ることもある（言い切らない）。同じ番号のまま、もう一度押せる
         setUnsure(false);
+        setNotFound(true);
         setResult(null);
-        setError(
-          "まだ受け付けられていません（下書きには何も入っていません）。もう一度「この内容で下書きに入れる」を押せます。",
-        );
         return;
       }
       setError(
@@ -341,6 +380,7 @@ export function DraftInsert({
       return;
     }
     setUnsure(false);
+    setNotFound(false);
     const status = r.data.status;
     setResult({
       status,
@@ -351,29 +391,64 @@ export function DraftInsert({
     if (status !== "pending") setPreview(null);
   };
 
+  const shown = stale ? null : preview;
   const chosen =
-    preview && base
-      ? base === "draft" && preview.current
-        ? preview.current.on_draft
-        : preview.published
+    shown && base
+      ? base === "draft" && shown.current
+        ? shown.current.on_draft
+        : shown.published
       : null;
-  const cur = preview?.current ?? null;
+  const cur = shown?.current ?? null;
   const author = cur?.author ?? "作った人は不明";
 
   return (
     <div className="fm-draft">
-      <button
-        type="button"
-        disabled={disabled || busy || unsure || result?.status === "pending"}
-        onClick={() => void check()}
-      >
-        「{title}」の {items.length} 件を下書きに入れる内容を確かめる
-      </button>
+      {items.length ? (
+        <button
+          type="button"
+          disabled={disabled || busy || unsure || result?.status === "pending"}
+          onClick={() => void check()}
+        >
+          「{title}」の {items.length} 件を下書きに入れる内容を確かめる
+        </button>
+      ) : (
+        <p className="fm-muted">
+          「{title}」には、いま OK にした直しはありません。
+        </p>
+      )}
+      {holding && opStale ? (
+        <p className="fm-muted">
+          下の結果は、OK の選び方を変える前に入れようとした直しのものです。
+        </p>
+      ) : null}
+      {stale && !holding ? (
+        <p className="fm-muted">
+          OK
+          の選び方が変わったので、もう一度「下書きに入れる内容を確かめる」を押してください。
+        </p>
+      ) : null}
       {error ? <p className="fm-error">{error}</p> : null}
       {unsure ? (
         <div className="fm-draft-result" role="status">
           <p className="fm-warn">
             入ったか確かめられません（応答が返らなかったか、途中で失敗しました）。あとで入ることもあります。
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void recheck()}
+            >
+              結果を確かめる
+            </button>
+          </p>
+        </div>
+      ) : null}
+      {notFound ? (
+        <div className="fm-draft-result" role="status">
+          <p className="fm-warn">
+            まだ見つかりません。受け付けの途中で、これから入ることもあります。少し待ってから「結果を確かめる」を押してください。
+            {shown
+              ? "もう一度「この内容で下書きに入れる」を押しても、同じ操作の番号なので二重には入りません。"
+              : ""}
             <button
               type="button"
               disabled={busy}
@@ -397,7 +472,9 @@ export function DraftInsert({
             </p>
           ) : result.status === "pending" ? (
             <p>
-              HubSpot への反映待ちです。まだ下書きには入っていません。
+              HubSpot
+              への反映を確かめている途中です。入ったかどうかは、まだ分かりません。10
+              分ほどしてから「結果を確かめる」を押してください。
               <button
                 type="button"
                 disabled={busy}
@@ -414,10 +491,10 @@ export function DraftInsert({
           )}
         </div>
       ) : null}
-      {preview ? (
+      {shown ? (
         <div className="fm-preview">
-          <h3>「{preview.listing_title || title}」の下書きに入れる内容</h3>
-          {!preview.can_write ? (
+          <h3>「{shown.listing_title || title}」の下書きに入れる内容</h3>
+          {!shown.can_write ? (
             <p className="fm-warn">
               いまは下書きを保存できない設定です。内容だけ確かめられます。
             </p>
@@ -450,7 +527,7 @@ export function DraftInsert({
                     type="radio"
                     name={`base-${listingId}`}
                     checked={base === "published"}
-                    disabled={!usable(preview.published)}
+                    disabled={!usable(shown.published)}
                     onChange={() => {
                       setBase("published");
                     }}
@@ -471,7 +548,7 @@ export function DraftInsert({
                   <h4>今の下書きの上に重ねたとき</h4>
                   <Diffs option={cur.on_draft} beforeLabel="今の下書き" />
                   <h4>掲載中の文から作ったとき</h4>
-                  <Diffs option={preview.published} beforeLabel="掲載中の文" />
+                  <Diffs option={shown.published} beforeLabel="掲載中の文" />
                 </>
               ) : null}
             </>
@@ -492,14 +569,10 @@ export function DraftInsert({
               type="button"
               className="fm-primary"
               disabled={
-                busy ||
-                !preview.can_write ||
-                !chosen ||
-                !usable(chosen) ||
-                !base
+                busy || !shown.can_write || !chosen || !usable(chosen) || !base
               }
               onClick={() => {
-                if (base) void insert(preview, base);
+                if (base) void insert(shown, base);
               }}
             >
               この内容で下書きに入れる

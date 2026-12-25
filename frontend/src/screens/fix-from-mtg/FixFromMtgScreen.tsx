@@ -1,7 +1,7 @@
 // /app/fix-from-mtg: MTG の文字起こしから、求人のどこをどう直すかを、発言の引用つきで並べる。
 // テスターにだけ返る。OK にした直しは、確かめてから求人の下書き（案件管理の手で直した案）に入れられる（DraftInsert）。
 // 掲載中の求人と媒体には何も送らない。
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiHttpError,
   apiGet,
@@ -391,6 +391,27 @@ function RunView({
     });
   };
   const keysOf = (items: Chosen[]) => items.map((c) => c.key).join("\n");
+  // 下書きに入れた結果を確かめている・見せている求人（OK を全部外しても、その求人の欄を残す）
+  const [holding, setHolding] = useState<Map<string, string>>(new Map());
+  const onHold = useCallback((id: string, title: string, hold: boolean) => {
+    setHolding((m) => {
+      if (hold === m.has(id)) return m;
+      const n = new Map(m);
+      if (hold) n.set(id, title);
+      else n.delete(id);
+      return n;
+    });
+  }, []);
+  const draftRows: [string, Chosen[], string][] = [
+    ...byListing.map(([id, items]): [string, Chosen[], string] => [
+      id,
+      items,
+      items[0]?.title ?? id,
+    ]),
+    ...[...holding.entries()]
+      .filter(([id]) => !byListing.some(([b]) => b === id))
+      .map(([id, title]): [string, Chosen[], string] => [id, [], title]),
+  ];
 
   // 同じ項目の直しは、サーバーが OK にした順に重ねる。画面は返ってきたファイルの中身をそのまま見せ、
   // 「保存する」で同じ中身を保存する（見せた文と保存する文が違わないように）。
@@ -563,16 +584,19 @@ function RunView({
         {byListing.length === 0 ? (
           <p className="fm-muted">まだ OK にした直しはありません。</p>
         ) : null}
-        {byListing.map(([id, items]) => (
+        {/* 求人ごとに 1 つ。OK の選び方を変えても作り直さない（結果を確かめる操作の番号を消さないため） */}
+        {draftRows.map(([id, items, title]) => (
           <DraftInsert
-            key={`${id}|${keysOf(items)}`}
+            key={id}
             dealId={run.deal_id}
             meetingUuid={run.meeting.uuid}
             listingId={id}
-            title={items[0]?.title ?? id}
+            title={title}
             items={items}
+            itemsKey={keysOf(items)}
             disabled={busy !== ""}
             fallbackError={errorText}
+            onHold={onHold}
           />
         ))}
         <h3>ファイルにする（下書きに入れない）</h3>

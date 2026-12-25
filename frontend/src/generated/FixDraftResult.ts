@@ -2,6 +2,6 @@
 
 export type FixDraftResult = { 
 /**
- * saved = 入った / pending = HubSpot への反映待ち（まだ入っていない） / failed = 入らなかった。
+ * saved = 入った / pending = HubSpot への反映を確かめている途中（入ったかはまだ分からない） / failed = 入らなかった。
  */
 status: string, code: string, operation_id: string, listing_id: string, };

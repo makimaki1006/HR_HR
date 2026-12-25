@@ -8,7 +8,7 @@ import type { FixDraftRepeated } from "./FixDraftRepeated";
  */
 export type FixDraftOption = { changes: Array<FixDraftDiff>, not_applied: Array<FixDraftNotApplied>, 
 /**
- * もう入っている直し（直したあとの文がすでにある）。入れなくてよいので、当てられない扱いにはしない。
+ * もう入っている直し（掲載中の文にその欄の直しを当てた結果が、その欄の今の文と同じ）。当てられない扱いにはしない。
  */
 already: Array<FixDraftNotApplied>, 
 /**

@@ -9,7 +9,8 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FixDraftPreview } from "../../generated/FixDraftPreview";
-import { DraftInsert } from "./DraftInsert";
+import { DraftInsert, draftErrorText, type DraftChange } from "./DraftInsert";
+import { ApiHttpError } from "../../api/client";
 
 const json = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), {
@@ -45,36 +46,41 @@ const preview = (current: boolean): FixDraftPreview => ({
     : null,
 });
 
-function renderIt() {
-  return render(
+const salary: DraftChange = {
+  field: "給与",
+  before: "月給25万円",
+  replaceFrom: "25万円",
+  replaceTo: "27万円",
+  quotes: [
+    {
+      n: 3,
+      at: "01:05",
+      offset_sec: 65,
+      speaker: "話者B",
+      side: "customer",
+      text: "27万円にします",
+      utterance: "27万円にします",
+    },
+  ],
+};
+
+function insertWith(items: DraftChange[], itemsKey: string) {
+  return (
     <DraftInsert
       dealId="100"
       meetingUuid="m-1"
       listingId="30"
       title="架空の配送スタッフ"
-      items={[
-        {
-          field: "給与",
-          before: "月給25万円",
-          replaceFrom: "25万円",
-          replaceTo: "27万円",
-          quotes: [
-            {
-              n: 3,
-              at: "01:05",
-              offset_sec: 65,
-              speaker: "話者B",
-              side: "customer",
-              text: "27万円にします",
-              utterance: "27万円にします",
-            },
-          ],
-        },
-      ]}
+      items={items}
+      itemsKey={itemsKey}
       disabled={false}
       fallbackError={() => "読み込めませんでした。"}
-    />,
+    />
   );
+}
+
+function renderIt() {
+  return render(insertWith([salary], "k1"));
 }
 
 afterEach(() => {
@@ -180,7 +186,8 @@ describe("DraftInsert", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "この内容で下書きに入れる" }),
     );
-    await screen.findByText(/まだ下書きには入っていません/);
+    await screen.findByText(/入ったかどうかは、まだ分かりません/);
+    expect(screen.queryByText(/まだ下書きには入っていません/)).toBeNull();
     expect(screen.queryByText(/下書きに入りました/)).toBeNull();
   });
 
@@ -287,7 +294,9 @@ describe("DraftInsert", () => {
     );
     await screen.findByText(/入ったか確かめられません/);
     fireEvent.click(screen.getByRole("button", { name: "結果を確かめる" }));
-    await screen.findByText(/まだ受け付けられていません/);
+    await screen.findByText(/まだ見つかりません/);
+    // 受け付ける前で、これから入ることもあるので、入っていないと言い切らない
+    expect(screen.queryByText(/何も入っていません/)).toBeNull();
     fireEvent.click(
       screen.getByRole("button", { name: "この内容で下書きに入れる" }),
     );
@@ -328,7 +337,8 @@ describe("DraftInsert", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "この内容で下書きに入れる" }),
     );
-    await screen.findByText(/まだ下書きには入っていません/);
+    await screen.findByText(/入ったかどうかは、まだ分かりません/);
+    expect(screen.queryByText(/まだ下書きには入っていません/)).toBeNull();
     expect(
       screen.queryByRole("button", { name: "この内容で下書きに入れる" }),
     ).toBeNull();
@@ -350,7 +360,12 @@ describe("DraftInsert", () => {
     p.published.repeated = [{ field: "給与", text: "25万円", count: 2 }];
     if (p.current) {
       p.current.on_draft.already = [
-        { field: "休日", replace_from: "土日", replace_to: "土日祝" },
+        {
+          field: "休日",
+          replace_from: "土日",
+          replace_to: "土日祝",
+          now: "架空の休日の全文（土日祝）",
+        },
       ];
     }
     vi.stubGlobal(
@@ -373,6 +388,9 @@ describe("DraftInsert", () => {
       screen.getByRole("button", { name: /下書きに入れる内容を確かめる/ }),
     );
     await screen.findByText(/すでに入っています/);
+    // すでに入っている・当てられない直しには、今の下書きのその欄の全文を出す
+    expect(screen.getByText("架空の休日の全文（土日祝）")).toBeTruthy();
+    expect(screen.getAllByText("今の下書きのこの欄の全文").length).toBe(1);
     expect(screen.getByText(/「25万円」が 2 か所/)).toBeTruthy();
     expect(
       screen.getByText(
@@ -390,5 +408,89 @@ describe("DraftInsert", () => {
     // 入らなかった理由は、内部の言葉を出さない
     await screen.findByText(/下書きには入りませんでした/);
     expect(screen.queryByText(/draft_conflict/)).toBeNull();
+  });
+  it("結果が分からない間に OK の選び方を変えても、操作の番号と「結果を確かめる」を残す", async () => {
+    const gets: string[] = [];
+    let sent = "";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url.endsWith("/draft/preview"))
+          return Promise.resolve(json(preview(false)));
+        if (url.endsWith("/api/fix-from-mtg/draft")) {
+          sent = (
+            JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
+              operation_id: string;
+            }
+          ).operation_id;
+          return Promise.resolve(
+            json({ code: "draft_queue_unavailable" }, 503),
+          );
+        }
+        gets.push(url);
+        return Promise.resolve(
+          json({ status: "saved", code: "", operation_id: sent }),
+        );
+      }),
+    );
+    const view = renderIt();
+    fireEvent.click(
+      screen.getByRole("button", { name: /下書きに入れる内容を確かめる/ }),
+    );
+    await screen.findByText(/今の下書きはありません/);
+    fireEvent.click(
+      screen.getByRole("button", { name: "この内容で下書きに入れる" }),
+    );
+    await screen.findByText(/入ったか確かめられません/);
+    // OK を全部外した（親は、この求人の欄を残して空の直しを渡す）
+    view.rerender(insertWith([], ""));
+    expect(screen.getByText(/入ったか確かめられません/)).toBeTruthy();
+    expect(screen.getByText(/OK の選び方を変える前に/)).toBeTruthy();
+    // 確かめた内容は使えないので、入れるボタンは出さない
+    expect(
+      screen.queryByRole("button", { name: "この内容で下書きに入れる" }),
+    ).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "結果を確かめる" }));
+    await screen.findByText(/下書きに入りました/);
+    expect(gets).toEqual([
+      `/api/job-copy/draft-operations/${encodeURIComponent(sent)}`,
+    ]);
+  });
+
+  it("読めない下書きは、管理者に知らせる文にする", () => {
+    const text = draftErrorText(
+      new ApiHttpError(409, { code: "draft_unreadable" }),
+      () => "x",
+    );
+    expect(text).toMatch(/管理者/);
+    expect(text).not.toMatch(/案件管理で今の下書きを確かめてください/);
+  });
+  it("当てられない直しには、今の下書きのその欄の全文を出し、重ねる入れ方を選ばせない", async () => {
+    const p = preview(true);
+    if (p.current) {
+      p.current.on_draft.not_applied = [
+        {
+          field: "勤務時間",
+          replace_from: "18時",
+          replace_to: "17時",
+          now: "8時〜20時（17時に休憩）",
+        },
+      ];
+    }
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(json(p))),
+    );
+    renderIt();
+    fireEvent.click(
+      screen.getByRole("button", { name: /下書きに入れる内容を確かめる/ }),
+    );
+    await screen.findByText(/当てられないため/);
+    expect(screen.getByText("8時〜20時（17時に休憩）")).toBeTruthy();
+    expect(screen.getByText("今の下書きのこの欄の全文")).toBeTruthy();
+    expect(
+      screen.getByLabelText<HTMLInputElement>(/今の下書きの上に重ねる/)
+        .disabled,
+    ).toBe(true);
   });
 });
