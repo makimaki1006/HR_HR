@@ -36,6 +36,10 @@ relaxed: Array<AppliedRelaxed>,
  */
 company_applications: number | null, 
 /**
+ * 機械・設備の運転なので、聞かれた職種（ドライバーなど）に含めなかった求人の数（ほかの条件には合うもの）。
+ */
+machine_listings: number, 
+/**
  * 応募を読んだ時刻と、求人の一覧の時点。
  */
 applications_at: string, listings_at: string, };

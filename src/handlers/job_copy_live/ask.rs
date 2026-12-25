@@ -405,7 +405,14 @@ fn place_or_company(
     words: &[String],
 ) -> Option<AskReadResponse> {
     // 「大阪市内」「東京方面」は、場所の言い方。
-    const AREA: [&str; 27] = [
+    const AREA: [&str; 34] = [
+        "都心部",
+        "都心",
+        "郊外",
+        "市街地",
+        "湾岸",
+        "空港",
+        "駅前",
         "23区",
         "市内",
         "区内",
@@ -434,9 +441,20 @@ fn place_or_company(
         "付近",
         "支店",
     ];
-    let area = |word: &str| {
+    // 「大阪市北区」「東京港区」「福岡博多」のような、その県にある市区町村の名前も、場所の言い方。
+    let area = |prefecture: &str, stem: &str, word: &str| {
         let rest = AREA.iter().fold(word.to_owned(), |w, a| w.replace(a, ""));
         rest.chars().count() < 2
+            || crate::geo::city_code::cities_of(prefecture)
+                .iter()
+                .any(|(city, _)| {
+                    let ward = city.rsplit_once('市').map_or("", |(_, ward)| ward);
+                    let short = ward.strip_suffix('区').or(city.strip_suffix('区'));
+                    *city == format!("{stem}{rest}")
+                        || *city == rest
+                        || ward == rest
+                        || (rest != "中央" && short == Some(rest.as_str()))
+                })
     };
     let text: String = question.nfkc().flat_map(char::to_lowercase).collect();
     for prefecture in prefectures {
@@ -445,7 +463,7 @@ fn place_or_company(
             .unwrap_or(prefecture);
         for word in words {
             let word = word.split('の').next().unwrap_or("");
-            if area(word) {
+            if area(prefecture, stem, word) {
                 continue;
             }
             let name = format!("{stem}{word}");
@@ -560,6 +578,7 @@ fn interpret(question: &str, mut r: Reading, today: NaiveDate) -> AskReadRespons
     };
     // 「札幌の警備員」と写されたら、後ろだけを職種にする。前の言葉は、使えなかった条件に出る。
     let occupation = match occupation.rsplit_once('の') {
+        _ if occupation::operates_machines(&occupation) => occupation,
         Some((_, last)) if !last.is_empty() && !words::several(&occupation) => last.to_owned(),
         _ => occupation,
     };
@@ -772,7 +791,9 @@ fn interpret(question: &str, mut r: Reading, today: NaiveDate) -> AskReadRespons
                     used.extend(words.iter().map(|w| (*w).to_owned()));
                 }
             }
-            let dropped = words::leftover(&text.replace('〜', "~"), &used);
+            // 「東京都心」を「東京都」と「心」に分けない。
+            let rest = text.replace('〜', "~").replace("都心", " 都心");
+            let dropped = words::leftover(&rest, &used);
             let mut apart: Vec<String> = r.unused.iter().map(|w| plain(w)).collect();
             apart.extend(dropped.iter().cloned());
             apart.extend(company.iter().map(|w| plain(w)));
@@ -901,6 +922,7 @@ fn window_text(w: &applied::AppliedWindow) -> String {
 fn from_applied(a: AppliedAnswer) -> AskAnswerResponse {
     let (status, sentences) = if a.owner_choices.is_empty() {
         let mut sentences = applied_sentences(&a);
+        sentences.extend(machine_sentence(&a));
         sentences.extend(a.warning.clone());
         (AskStatus::Ready, sentences)
     } else {
@@ -938,6 +960,15 @@ fn relaxed_sentence(a: &AppliedAnswer) -> Option<String> {
         "条件の読み違いがないかを確かめてください。{}です（契約が終わった先も含む数）。",
         parts.join("、")
     ))
+}
+/// 機械・設備の運転を、聞かれた職種に含めなかったこと。1 件も無ければ言わない。
+fn machine_sentence(a: &AppliedAnswer) -> Option<String> {
+    (a.machine_listings > 0).then(|| {
+        format!(
+            "機械・設備・施設の運転の求人（{}求人）は含めていません。見るときは「設備運転」「クレーン運転手」のように聞いてください。",
+            commas(a.machine_listings)
+        )
+    })
 }
 fn applied_sentences(a: &AppliedAnswer) -> Vec<String> {
     if a.rows.is_empty() {

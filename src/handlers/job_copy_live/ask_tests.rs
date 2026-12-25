@@ -336,6 +336,16 @@ fn occupations_are_trimmed_and_taken_one_at_a_time() {
     assert!(r.query.is_none() && r.message.contains("1 つずつ"));
 }
 
+/// 「機械の運転」は、後ろの「運転」だけにしてドライバーを数えない。
+#[test]
+fn operating_machines_is_not_driving() {
+    let r = read(
+        "機械の運転で応募が来ている求人は？",
+        json!({"kind":"applied","occupation":"機械の運転"}),
+    );
+    assert_eq!(applied(&r).occupation.as_deref(), Some("機械の運転"));
+}
+
 /// 会社を言い表した言葉は会社名にせず、名前の中の県では絞らない。
 #[test]
 fn descriptions_are_not_company_names() {
@@ -398,12 +408,43 @@ fn a_prefecture_followed_by_an_unknown_word_is_asked_back() {
             json!({"kind":"applied","prefecture":["大阪府"]}),
         ),
         (
+            "大阪市北区の応募は？",
+            json!({"kind":"applied","prefecture":["大阪府"]}),
+        ),
+        (
+            "大阪市中央区周辺の応募は？",
+            json!({"kind":"applied","prefecture":["大阪府"],"unused":["市中央区周辺"]}),
+        ),
+        (
+            "大阪空港の応募は？",
+            json!({"kind":"applied","prefecture":["大阪府"]}),
+        ),
+        (
             "大阪製造の応募は？",
             json!({"kind":"applied","prefecture":["大阪府"],"occupation":"製造"}),
         ),
     ] {
         assert_eq!(applied(&read(q, reading)).prefecture, ["大阪府"], "{q}");
     }
+    for (place, prefecture) in [
+        ("東京都心", "東京都"),
+        ("東京港区", "東京都"),
+        ("福岡空港", "福岡県"),
+        ("福岡博多", "福岡県"),
+    ] {
+        let r = read(
+            &format!("{place}で応募が来ている求人は？"),
+            json!({"kind":"applied","prefecture":[prefecture]}),
+        );
+        assert_eq!(applied(&r).prefecture, [prefecture], "{place}");
+        assert!(!r.unused.is_empty(), "{place}");
+    }
+    // 場所の言葉で始まっても、会社名らしければ聞く。
+    let r = read(
+        "福岡空港見本の応募は？",
+        json!({"kind":"applied","prefecture":["福岡県"]}),
+    );
+    assert!(r.query.is_none() && r.message.contains("福岡空港見本"));
     let r = read(
         "大阪営業の応募は？",
         json!({"kind":"applied","prefecture":["大阪府"],"occupation":"大阪営業"}),
@@ -432,6 +473,16 @@ fn an_empty_answer_shows_what_was_used() {
         ..Default::default()
     });
     assert_eq!(none, ["この会社への応募はありません。"]);
+    let told = |machine_listings| {
+        from_applied(AppliedAnswer {
+            machine_listings,
+            ..Default::default()
+        })
+        .sentences
+        .concat()
+    };
+    assert!(told(3).contains("運転の求人（3求人）は含めていません"));
+    assert!(!told(0).contains("含めていません"));
 }
 
 /// 期間は質問の文からコードが決める。`None` は、使えなかった条件に出して、期間を使わない。

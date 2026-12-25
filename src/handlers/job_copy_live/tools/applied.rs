@@ -122,6 +122,8 @@ pub(crate) struct AppliedAnswer {
     pub(crate) relaxed: Vec<AppliedRelaxed>,
     /// 会社名が取引先の一覧に当たったとき、ほかの条件を外した、その会社の応募の数（一番長い期間・契約の状態を問わない）。
     pub(crate) company_applications: Option<usize>,
+    /// 機械・設備の運転なので、聞かれた職種（ドライバーなど）に含めなかった求人の数（ほかの条件には合うもの）。
+    pub(crate) machine_listings: usize,
     /// 応募を読んだ時刻と、求人の一覧の時点。
     pub(crate) applications_at: String,
     pub(crate) listings_at: String,
@@ -141,7 +143,7 @@ const PART_DAYS: i64 = 10;
 /// 1 つの質問で同時に読む区切りの数。
 const PARTS_AT_ONCE: usize = 4;
 /// HubSpot を同時に呼ぶ数（プロセス全体）。直近の応募と古い応募で枠を分け、長い期間の質問が、
-/// よく聞かれる直近 30 日の質問を待たせないようにする。検索の枠は CRM の画面と分け合うため、増やしすぎない。
+/// よく聞かれる直近 30 日の質問を待たせないようにする。どちらも「背景」の優先度で並ぶ。
 const CALLS_AT_ONCE: usize = 6;
 /// 覚えておく区切りの数（400 日分）。
 const PARTS_KEPT: usize = 40;
@@ -319,6 +321,11 @@ async fn part(service: &JobReadService, part: i64) -> Result<(Arc<Vec<App>>, Str
     if let Some(p) = slot.as_ref().filter(|p| p.at.elapsed() < APPS_TTL) {
         return Ok((p.apps.clone(), p.read_at.clone()));
     }
+    // 件数が多いので、HubSpot の順番待ちではほかの画面の操作を先に通す。
+    let service = &JobReadService {
+        hs: service.hs.background(),
+        ..service.clone()
+    };
     let from = NaiveDate::default() + chrono::Duration::days(part * PART_DAYS);
     let to = from + chrono::Duration::days(PART_DAYS - 1);
     let turn = if to >= today() - Days::new(30) {
@@ -751,6 +758,7 @@ fn count(
     })
     .collect();
     let mut found = BTreeSet::new();
+    let mut machine_listings = 0;
     for row in &base.index.records {
         let Some(t) = tally.get(row.id.as_str()) else {
             continue;
@@ -785,12 +793,14 @@ fn count(
                 .company
                 .as_deref()
                 .is_some_and(|w| !deal.is_some_and(|d| base.company_matches(d, w)))
-            || query
-                .occupation
-                .as_deref()
-                .is_some_and(|w| !occupation::matches(row, w))
         {
             continue;
+        }
+        if let Some(word) = &query.occupation {
+            if !occupation::matches(row, word) {
+                machine_listings += usize::from(occupation::is_left_out(row, word));
+                continue;
+            }
         }
         let company = deal.map_or_else(|| "（契約に結び付いていない）".into(), |d| base.company(d));
         let company_key = deal.map(|d| {
@@ -940,6 +950,7 @@ fn count(
         unused: vec![],
         relaxed: vec![],
         company_applications: None,
+        machine_listings,
         applications_at: read_at,
         listings_at: base.index.built_at.clone(),
     }
@@ -952,3 +963,7 @@ pub(super) fn jst_minute(at: &str) -> String {
         .map(|(t, jst)| t.with_timezone(&jst).format("%-m/%-d %H:%M").to_string())
         .unwrap_or_default()
 }
+
+#[cfg(test)]
+#[path = "applied_tests.rs"]
+mod tests;
