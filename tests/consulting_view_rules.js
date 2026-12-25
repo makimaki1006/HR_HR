@@ -5256,6 +5256,8 @@ check("接触・MTG の記録が無い行を「していない」と読ませな
   const early = run("touchCell({ n_contact: 0, contact_early: true, not_started: false })");
   ok(early.includes("始まって30日未満") && !early.includes("--hi") && !early.includes("見つからない"), "始めたばかりの契約の接触が赤い、または理由が無い: " + early);
   ok(run("touchCell({ n_contact: 0, contact_early: true, not_started: true })").includes("開始前"), "開始前の契約の接触に「開始前」と出ない");
+  const rate = (e) => run('BOARD_COLS.find((c) => c.k === "contact_rate").fmt({ n_contact: 0, contact_rate: 0, contact_touched: 0, contact_months: 1, contact_early: ' + e + " })");
+  ok(rate(true).includes("0%") && !rate(true).includes("--hi") && rate(false).includes("--hi"), "始めたばかりの契約の接触率が赤い、または30日たった契約が赤くない: " + rate(true));
   const np = run('focusNpsTable({ rows: [{ deal_id: "1", name: "a", stage: "s", nps: 3, nps_month: "2026-08", amount: 1, days_to_expiry: 10, no_contact_record: true, n_contact: 0 }] })');
   ok(textOf(np).includes("記録が見つからない") && !textOf(np).includes("記録なし"), "NPS の表の接触の記録が「記録なし」のまま");
   const dn = textOf(run('detailNext({ deal: { stage: "s", start: "2026-01-01", expiration: "2026-12-31", amount: 1, flags: [] }, events: [], meta: { today: "2026-09-18" } })'));

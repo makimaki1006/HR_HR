@@ -196,7 +196,9 @@ function Goal({ r }: { r: DealRow }) {
 function ContactRate({ r }: { r: DealRow }) {
   if (r.not_started === true) return <small>開始前</small>;
   if (r.contact_rate === null || r.contact_rate === undefined) return <span className="cv2-dim">{DASH}</span>;
-  const cls = r.contact_rate < 40 ? 'cv2-red' : r.contact_rate < 70 ? 'cv2-amber' : 'cv2-green';
+  // 始めたばかりで接触が無い契約は、「最後の接触」と同じく赤くしない
+  const early = r.n_contact === 0 && r.contact_early === true;
+  const cls = early ? 'cv2-dim' : r.contact_rate < 40 ? 'cv2-red' : r.contact_rate < 70 ? 'cv2-amber' : 'cv2-green';
   return (
     <>
       <b className={cls}>{pct1(r.contact_rate, 0)}</b>
