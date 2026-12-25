@@ -8,6 +8,8 @@ pub(crate) mod deal_access;
 pub mod fix_from_mtg;
 /// MTG の前に、前回までに決まったことを知らせる画面 (/app/mtg-reminder)。
 pub mod mtg_reminder;
+/// 応募が急に減った案件の画面 (/app/proactive)。テスターだけ。
+pub mod proactive_page;
 #[path = "job_copy_live/recent_changes.rs"]
 mod recent_changes;
 #[path = "job_copy_live/report_snapshot.rs"]
@@ -268,6 +270,8 @@ pub struct JobReadService {
     pub(super) page_cache: Arc<PageCache>,
     /// 「質問に答える」の、直近に読んだ期間の応募 (プロセス内だけ)。
     ask_applications: Arc<listings::tools::applied::Cache>,
+    /// 応募が急に減った案件の結果（プロセス内だけ、12 時間）。
+    proactive: Arc<listings::tools::proactive::Cache>,
 }
 
 /// 案件ページの読み取りの短いキャッシュ（鍵 → 読んだ時刻と応答）。単一インスタンス前提。
@@ -357,6 +361,7 @@ impl JobReadService {
             applicants: Arc::default(),
             page_cache: Arc::default(),
             ask_applications: Arc::default(),
+            proactive: Arc::default(),
         }
     }
     /// The HubSpot client (the image bridge's operator writes wait on its gateway too).
@@ -2370,6 +2375,7 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         .merge(transfer::router())
         .merge(report_slides::router())
         .merge(ask::router())
+        .merge(proactive_page::router())
         .merge(fix_from_mtg::router())
         .merge(mtg_reminder::router())
         .layer(Extension(access))

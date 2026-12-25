@@ -9,8 +9,23 @@ use super::*;
 use regex::Regex;
 use std::sync::LazyLock;
 
+/// 建設の現場の仕事。「足場組立」が「組立」で製造に入らないよう、1 より先に見る。
+const CONSTRUCTION: [&str; 9] = [
+    "足場",
+    "建設現場",
+    "施工管理",
+    "土木",
+    "解体",
+    "とび職",
+    "鳶",
+    "型枠",
+    "鉄筋",
+];
 /// 表に出す区分の名前。2 で決めたものは大まかだと分かるようにする。
 pub(crate) fn of_text(text: &str) -> Option<String> {
+    if CONSTRUCTION.iter().any(|w| text.contains(w)) {
+        return Some("建設".into());
+    }
     let text = &without_machines(text);
     super::moves::job_kind(text)
         .map(str::to_owned)
@@ -409,6 +424,71 @@ mod tests {
             ("書き写し", None),
         ] {
             assert_eq!(of_text(text).as_deref(), kind, "{text}");
+        }
+    }
+    /// 建設の言葉（応募が急に減った案件の画面で足した）と、機械の運転を除く読み方（質問の画面で足した）を
+    /// 一緒にしても、互いの見分けを崩さない。2 つの画面は同じ決まりを使うので、建設の言葉がある仕事は
+    /// 質問の画面でも建設、機械だけの運転は応募が急に減った案件の画面でもドライバーに数えない。
+    #[test]
+    fn construction_and_machine_rules_do_not_change_each_other() {
+        // 質問の画面の読み方そのもの（建設の言葉を見ない）。
+        let ask_only = |text: &str| {
+            let text = &without_machines(text);
+            super::super::moves::job_kind(text)
+                .map(str::to_owned)
+                .or_else(|| {
+                    crate::handlers::job_copy_live::apply_reasons::classify(text).map(coarse)
+                })
+        };
+        // 応募が急に減った案件の画面の読み方そのもの（機械の運転を除かない）。
+        let proactive_only = |text: &str| {
+            if CONSTRUCTION.iter().any(|w| text.contains(w)) {
+                return Some("建設".to_owned());
+            }
+            super::super::moves::job_kind(text)
+                .map(str::to_owned)
+                .or_else(|| {
+                    crate::handlers::job_copy_live::apply_reasons::classify(text).map(coarse)
+                })
+        };
+        // 建設の言葉があれば、どちらの画面でも建設。
+        for text in [
+            "足場組立スタッフ",
+            "施工管理",
+            "土木作業員",
+            "解体工",
+            "型枠大工",
+            "鉄筋工",
+        ] {
+            assert_eq!(of_text(text), proactive_only(text), "{text}");
+            assert_eq!(of_text(text).as_deref(), Some("建設"), "{text}");
+        }
+        // 建設の言葉が無ければ、質問の画面の読み方のまま（機械の運転を除く）。
+        for text in [
+            "クレーン運転手",
+            "設備運転",
+            "車両系建設機械運転手",
+            "大型車輌及び車輌系建設機械運転手",
+            "大型トラック・重機運転手",
+            "福祉施設の運転手",
+            "ルート配送ドライバー",
+            "化学製造オペレーター",
+            "部品の組立",
+            "工場の一般事務",
+        ] {
+            assert_eq!(of_text(text), ask_only(text), "{text}");
+        }
+        for text in ["クレーン運転手", "設備運転"] {
+            assert_ne!(of_text(text).as_deref(), Some("運転"), "{text}");
+        }
+        // 「運転」を含まない言葉は、応募が急に減った案件の画面の読み方のまま。
+        for text in [
+            "部品の組立",
+            "倉庫内の仕分け",
+            "工場の一般事務",
+            "化学製造オペレーター",
+        ] {
+            assert_eq!(of_text(text), proactive_only(text), "{text}");
         }
     }
 }

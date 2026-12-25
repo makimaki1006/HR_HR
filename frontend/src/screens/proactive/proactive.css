@@ -1,0 +1,192 @@
+/* 応募が急に減った案件。質問の画面（ask.css）の配色と表を使い、1 案件 1 行の表・開いた中身・週の並びだけを足す。 */
+.pro-sheet {
+  max-width: 1320px;
+}
+.pro-lead {
+  margin-top: 6px;
+  color: var(--ask-muted);
+}
+.pro-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 24px;
+  margin-top: 12px;
+  font-size: 13px;
+}
+.pro-summary b {
+  font-size: 16px;
+}
+.pro-overall {
+  margin: 6px 0 0;
+  font-size: 13px;
+}
+.pro-filter {
+  display: inline-block;
+  margin-top: 14px;
+  font-size: 13px;
+}
+.pro-filter select {
+  margin-left: 6px;
+  padding: 3px 6px;
+  font-size: 13px;
+}
+.pro-section {
+  margin-top: 28px;
+}
+.pro-section > h2 {
+  padding-bottom: 4px;
+  border-bottom: 2px solid var(--ask-ink);
+  font-size: 17px;
+}
+.pro-note {
+  margin: 4px 0 0;
+  color: var(--ask-muted);
+  font-size: 12px;
+}
+.pro-table-wrap {
+  margin-top: 8px;
+}
+.pro-rows td,
+.pro-rows th {
+  font-size: 13px;
+}
+.pro-rows small {
+  display: block;
+  color: var(--ask-muted);
+  font-size: 11px;
+}
+.pro-reason {
+  min-width: 12em;
+}
+.pro-row-open > * {
+  border-bottom: none;
+  background: #f6f3ec;
+}
+.pro-toggle {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--ask-blue);
+  cursor: pointer;
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+}
+.pro-toggle:hover {
+  text-decoration: underline;
+}
+.pro-mark {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 0 6px;
+  border: 1px solid var(--ask-ink);
+  color: var(--ask-ink);
+  font-size: 11px;
+  font-weight: 600;
+}
+.pro-detail-row > td {
+  padding: 4px 14px 16px;
+  border-bottom: 2px solid #8f8a7f;
+  background: #fbfaf7;
+}
+.pro-detail {
+  max-width: 1100px;
+}
+.pro-meta {
+  color: var(--ask-muted);
+  font-size: 13px;
+}
+.pro-block {
+  margin-top: 10px;
+}
+.pro-block h4 {
+  margin: 0 0 2px;
+  color: var(--ask-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+.pro-block p {
+  margin: 0;
+}
+.pro-block ul {
+  margin: 0;
+  padding-left: 20px;
+}
+.pro-counts {
+  font-size: 15px;
+  font-weight: 600;
+}
+.pro-inner {
+  margin-top: 4px;
+}
+.pro-weeks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  align-items: flex-end;
+  margin-top: 6px;
+}
+.pro-week {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 38px;
+  padding: 1px 2px;
+  border: 1px solid var(--ask-line);
+  background: #fff;
+  font-size: 12px;
+}
+.pro-week b {
+  font-size: 14px;
+}
+.pro-week-day {
+  color: var(--ask-muted);
+  font-size: 10px;
+}
+.pro-week-base {
+  background: #ece7dc;
+}
+.pro-week-gap {
+  border-style: solid;
+}
+.pro-week-recent {
+  border: 2px solid var(--ask-ink);
+}
+.pro-week-now {
+  border: 2px dashed var(--ask-ink);
+}
+.pro-weeks-note {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 4px 0 0 !important;
+  color: var(--ask-muted);
+  font-size: 11px;
+}
+.pro-key {
+  padding: 0 6px;
+}
+.pro-listings td,
+.pro-listings th {
+  font-size: 12px;
+}
+.pro-budget {
+  margin: 10px 0 0;
+  padding: 4px 10px;
+  border-left: 3px solid var(--ask-blue);
+  background: #f4f6f8;
+  font-size: 13px;
+}
+.pro-empty {
+  margin-top: 10px;
+  color: var(--ask-muted);
+}
+.pro-fold > summary {
+  color: var(--ask-blue);
+  cursor: pointer;
+  font-size: 15px;
+  font-weight: 600;
+}
+.pro-nowrap {
+  white-space: nowrap;
+}

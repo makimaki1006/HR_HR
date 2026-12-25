@@ -101,6 +101,7 @@ mod tests {
         crate::handlers::job_copy_live::salary_check::SalaryCheckResponse::export_all(&cfg)
             .expect("SalaryCheckResponse");
         crate::handlers::job_copy_live::ask::export_ts(&cfg);
+        crate::handlers::job_copy_live::proactive_page::export_ts(&cfg);
         crate::handlers::job_copy_live::fix_from_mtg::export_ts(&cfg);
         crate::handlers::job_copy_live::mtg_reminder::export_ts(&cfg);
         AppPingResponse::export_all(&cfg).expect("AppPingResponse の TS 型を書き出せない");

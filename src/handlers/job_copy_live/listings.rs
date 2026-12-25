@@ -201,6 +201,22 @@ mod cache_tests;
 mod deal_tests;
 #[path = "listing_snapshot.rs"]
 mod snapshot;
+/// 手元の確かめ用: 今の索引をファイルの中身にする・ファイルの中身から索引を戻す（運用者の試験だけ）。
+#[cfg(test)]
+pub(super) async fn index_to_local(cache: &Cache) -> Option<Vec<u8>> {
+    let index = cache.state.read().await.snapshot.clone()?;
+    snapshot::to_local(&index)
+}
+#[cfg(test)]
+pub(super) async fn index_from_local(cache: &Cache, bytes: &[u8]) -> bool {
+    match snapshot::from_local(bytes) {
+        Some(index) => {
+            cache.state.write().await.snapshot = Some(Arc::new(index));
+            true
+        }
+        None => false,
+    }
+}
 #[path = "listing_upsert.rs"]
 mod upsert;
 pub(super) use upsert::refresh_listing;

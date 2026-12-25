@@ -54,6 +54,8 @@ export default defineConfig({
         'listing-check': fromHere('src/entries/listing-check.tsx'),
         // 日本語の質問に答える (2026-12-24): /app/ask。テスターだけ
         ask: fromHere('src/entries/ask.tsx'),
+        // 先回りの提案 (2026-12-24): /app/proactive。テスターだけ
+        proactive: fromHere('src/entries/proactive.tsx'),
         // MTG の文字起こしから求人の修正案 (2026-12-24): /app/fix-from-mtg。テスターだけ
         'fix-from-mtg': fromHere('src/entries/fix-from-mtg.tsx'),
         // MTG の前に、前回までに決まったことを見る (2026-12-24): /app/mtg-reminder。テスターだけ

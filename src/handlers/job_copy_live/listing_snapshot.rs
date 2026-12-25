@@ -301,6 +301,18 @@ pub(super) async fn persist(
 #[path = "listing_snapshot_tests.rs"]
 mod tests;
 
+/// 手元の確かめ用: 索引をファイルに控える・読み戻す（`proactive_page` の運用者の試験だけが使う）。
+#[cfg(test)]
+pub(super) fn to_local(index: &Index) -> Option<Vec<u8>> {
+    encode(index).ok().map(|(bytes, _)| bytes)
+}
+#[cfg(test)]
+pub(super) fn from_local(bytes: &[u8]) -> Option<Index> {
+    decode(bytes, chrono::Utc::now(), None)
+        .ok()
+        .map(|(index, _)| index)
+}
+
 #[cfg(test)]
 pub(super) async fn test_round_trip(index: Index) -> Index {
     let (audit, _) = crate::audit::fake_turso::start_sqlite_audit().await;
