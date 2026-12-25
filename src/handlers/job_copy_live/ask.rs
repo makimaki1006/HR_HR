@@ -535,7 +535,10 @@ fn interpret(question: &str, mut r: Reading, today: NaiveDate) -> AskReadRespons
     }
     // 「介護」「事務」だけが会社名として返ったら、職種の写し間違い。
     let company = plain(&r.company);
+    // 「会社「○○」」と書いてある名前と、「林土木」のように職種の言葉の前に名前が付いた言葉は、会社名のまま探す。
+    let named = quoted_company(question).is_some() || occupation::has_head(&company);
     if r.occupation.trim().is_empty()
+        && !named
         && (company == "派遣" || company == "ドライバー" || company.chars().count() <= 3)
         && (company == "派遣" || occupation::of_text(&company).is_some())
     {

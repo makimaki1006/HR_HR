@@ -463,7 +463,12 @@ fn ground(
                 && owners_named(&load, owners, &word).len() == 1
             {
                 q.owner = q.company.take();
-            } else if q.occupation.is_none() && occupation::of_text(&word).is_some() {
+            } else if q.occupation.is_none()
+                && occupation::of_text(&word).is_some()
+                // その職種の求人が 1 件も無ければ、会社名のまま残して「見つからない」と答える（「林土木」など）。
+                && occupation::core(&word)
+                    .is_some_and(|w| base.index.records.iter().any(|r| occupation::matches(r, &w)))
+            {
                 q.occupation = q.company.take();
             }
         }

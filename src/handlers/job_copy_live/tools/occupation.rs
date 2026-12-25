@@ -31,6 +31,17 @@ pub(crate) fn of_text(text: &str) -> Option<String> {
         .map(str::to_owned)
         .or_else(|| crate::handlers::job_copy_live::apply_reasons::classify(text).map(coarse))
 }
+/// 職種の言葉の前に、名前のような言葉が付いている（「林土木」「東製造」）。会社名のことが多い。
+/// 「看護師」「製造業」「軽作業」は、後ろだけでは職種の言葉にならないので含めない。
+pub(crate) fn has_head(word: &str) -> bool {
+    word.char_indices()
+        .skip(1)
+        .any(|(at, _)| of_text(&word[at..]).is_some())
+}
+/// 質問の「工事」。前は「工事」の区分だった施工管理・土木などが「建設」に移ったので、両方を数える。
+fn asks_works(word: &str) -> bool {
+    normalize(word) == "工事"
+}
 fn coarse(group: &str) -> String {
     format!("{group}（大まかな区分）")
 }
@@ -228,6 +239,9 @@ fn same(word: &str) -> Option<(String, &'static [&'static str], bool)> {
 }
 /// 画面に出す、使った条件の文。
 pub(super) fn condition(word: &str) -> String {
+    if asks_works(word) {
+        return format!("職種か求人名に「{word}」を含む、または職種の区分が「{word}」か「建設」");
+    }
     let base = format!("職種か求人名に「{word}」を含む、または職種の区分が「{word}」");
     match machine(word) {
         Some((head, true)) => {
@@ -308,6 +322,7 @@ fn fits(row: &Listing, word: &str, clean: fn(&str) -> String) -> bool {
         .any(|text| hit(&normalize(text)))
         || of(row).is_some_and(|kind| {
             named(&kind, word)
+                || (asks_works(word) && kind == "建設")
                 || same.as_ref().is_some_and(|(head, search, _)| {
                     head.is_empty() && search.iter().any(|w| named(&kind, w))
                 })
@@ -489,6 +504,80 @@ mod tests {
             "化学製造オペレーター",
         ] {
             assert_eq!(of_text(text), proactive_only(text), "{text}");
+        }
+    }
+    /// 「工事」と聞かれたら「建設」の区分も数える。「建設」と聞かれたときは「工事」の区分を足さない。
+    #[test]
+    fn works_include_construction_but_not_the_other_way() {
+        let job = |title: &str| {
+            let mut row = super::super::tests::job("1", &[], "280000", 1, 0);
+            row.title = Some(title.into());
+            row.summary.occupation = None;
+            row.summary.job_kind = None;
+            row
+        };
+        for title in ["施工管理", "土木作業員", "型枠大工", "現場監督", "内装工事"]
+        {
+            assert!(matches(&job(title), "工事"), "{title}");
+        }
+        assert!(!matches(&job("部品の組立"), "工事"));
+        assert!(matches(&job("土木作業員"), "建設"));
+        assert!(!matches(&job("内装工事"), "建設"));
+        assert!(condition("工事").ends_with("区分が「工事」か「建設」"));
+        assert!(condition("建設").ends_with("区分が「建設」"));
+    }
+    /// 建設の言葉と機械の運転が、1 つの求人名に両方あるとき。区分は建設で、ドライバーには数えない。
+    #[test]
+    fn construction_words_with_machine_driving() {
+        let job = |title: &str| {
+            let mut row = super::super::tests::job("1", &[], "280000", 1, 0);
+            row.title = Some(title.into());
+            row.summary.occupation = None;
+            row.summary.job_kind = None;
+            row
+        };
+        for title in [
+            "土木の重機運転手",
+            "解体現場の重機運転手",
+            "鉄筋工場のクレーン運転手",
+        ] {
+            assert_eq!(of_text(title).as_deref(), Some("建設"), "{title}");
+            let row = job(title);
+            assert!(matches(&row, "工事") && matches(&row, "建設"), "{title}");
+            assert!(!matches(&row, "ドライバー"), "{title}");
+            assert!(is_left_out(&row, "ドライバー"), "{title}");
+        }
+        assert!(matches(&job("土木の重機運転手"), "重機運転手"));
+        // 車の運転も書いてあれば、区分は建設でも、ドライバーと聞かれたら数える。
+        let row = job("土木現場のダンプ運転手");
+        assert_eq!(of(&row).as_deref(), Some("建設"));
+        assert!(matches(&row, "ドライバー") && matches(&row, "工事"));
+    }
+    #[test]
+    fn a_name_before_a_job_word_is_noticed() {
+        for word in ["林土木", "東鉄筋", "林製造", "南運転"] {
+            assert!(has_head(word), "{word}");
+        }
+        for word in [
+            "土木",
+            "鉄筋",
+            "鉄筋工",
+            "製造",
+            "製造業",
+            "介護",
+            "介護士",
+            "看護師",
+            "事務員",
+            "営業職",
+            "警備員",
+            "軽作業",
+            "配送",
+            "溶接工",
+            "大工",
+            "とび職",
+            "レジ",
+        ] {
+            assert!(!has_head(word), "{word}");
         }
     }
 }

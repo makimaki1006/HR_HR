@@ -336,6 +336,32 @@ fn occupations_are_trimmed_and_taken_one_at_a_time() {
     assert!(r.query.is_none() && r.message.contains("1 つずつ"));
 }
 
+/// 会社名として返った短い職種は職種に直すが、前に名前が付いたもの・「会社「○○」」は会社名のまま。
+#[test]
+fn short_company_names_with_job_words_stay_companies() {
+    let ask = |question: &str, company: &str| {
+        let r = read(question, json!({"kind":"applied","company":company}));
+        let q = applied(&r);
+        (q.company.clone(), q.occupation.clone())
+    };
+    for word in ["林土木", "東鉄筋", "林製造"] {
+        assert_eq!(
+            ask(&format!("{word}に応募が来ている求人は？"), word),
+            (Some(word.into()), None)
+        );
+    }
+    for word in ["土木", "製造", "介護", "軽作業"] {
+        assert_eq!(
+            ask(&format!("{word}に応募が来ている求人は？"), word),
+            (None, Some(word.into()))
+        );
+    }
+    assert_eq!(
+        ask("会社「介護」に応募が来ている求人は？", "介護"),
+        (Some("介護".into()), None)
+    );
+}
+
 /// 「機械の運転」は、後ろの「運転」だけにしてドライバーを数えない。
 #[test]
 fn operating_machines_is_not_driving() {
