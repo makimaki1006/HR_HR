@@ -31,6 +31,7 @@ pub mod portal;
 pub mod rikurozi_ops;
 pub mod sales_kpi_sync;
 pub mod scout;
+pub mod sheet_sync; // 2026-12-04: 顧客の採用管理表 → HubSpot の応募の同期 (応募者画面の段階 2)
 pub mod startup_queue;
 pub mod text_util;
 
