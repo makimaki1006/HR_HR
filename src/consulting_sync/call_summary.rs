@@ -701,6 +701,24 @@ pub async fn summarize_one(
             )
         }
     };
+    summarize_timeline(call, prev, mm, rec, tl).await
+}
+
+/// 文字起こしを読めた電話を要約して台帳の 1 行を返す (`summarize_one` の後半。試験で Zoom を通さずに呼ぶため分けた)
+pub(crate) async fn summarize_timeline(
+    call: &Call,
+    prev: Option<&Map<String, Value>>,
+    mm: &MiniMax,
+    mut rec: Map<String, Value>,
+    tl: Vec<Value>,
+) -> (Map<String, Value>, Option<Vec<Value>>) {
+    let attempts = py_int(prev.and_then(|p| p.get("attempts")));
+    let end = |mut rec: Map<String, Value>, kv: Vec<(&str, Value)>| {
+        for (k, v) in kv {
+            rec.insert(k.into(), v);
+        }
+        rec
+    };
     let (utt, numbered, chars) = speakers_and_lines(&tl);
     rec.insert("n_utterances".into(), json!(utt.len()));
     rec.insert("chars".into(), json!(chars));
@@ -733,11 +751,15 @@ pub async fn summarize_one(
     let source = numbered.to_lowercase();
     let mut note = String::new();
     let mut obj: Option<Map<String, Value>> = None;
+    // 答えは返ったのに使えなかった (切れた・形が合わない) か。MiniMax 側の都合なら false
+    let mut answered = false;
     for k in 0..=LANG_RETRIES {
         let p = format!("{prompt}{note}");
-        obj = mm
-            .call_checked_full(&p, INSTRUCTION, &KEYS, TIMEOUT, None, TEMPERATURE)
+        let r = mm
+            .call_checked_full_reply(&p, INSTRUCTION, &KEYS, TIMEOUT, TEMPERATURE)
             .await;
+        answered = r.answered;
+        obj = r.obj;
         let Some(o) = &obj else { break };
         let Some((_, bad)) = lang::scan_obj(&Value::Object(o.clone()), &source) else {
             break;
@@ -759,6 +781,25 @@ pub async fn summarize_one(
     rec.insert("tokens_out".into(), json!(tok("completion_tokens")));
     rec.insert("prompt_chars".into(), json!(prompt.chars().count()));
     let Some(mut obj) = obj else {
+        if !answered {
+            // MiniMax 側の都合 (401・402・403・429・通信の失敗・枠の停止・回数の上限) で読めなかった。
+            // 議事と同じく回数に数えず (`attempts` を戻す)、表の「失敗」の行にも出さない (次の夜に読み直す)
+            return (
+                end(
+                    rec,
+                    vec![
+                        ("attempts", json!(attempts)),
+                        ("status", json!("llm_failed")),
+                        ("uncounted", json!(true)),
+                        (
+                            "reason",
+                            json!("LLM応答なし（MiniMax 側の都合のため数えない）"),
+                        ),
+                    ],
+                ),
+                Some(tl),
+            );
+        }
         return (
             end(
                 rec,
@@ -1001,6 +1042,10 @@ pub fn sheet_rows(
         if st != "ok" && !failed {
             continue;
         }
+        // MiniMax 側の都合で読めなかった電話は、表に「失敗」として出さない (出すと表にある電話は選ばれず、読み直さなくなる)
+        if r.get("uncounted").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
         let transcript = if failed {
             r.get("recording_id")
                 .and_then(Value::as_str)
@@ -1078,6 +1123,69 @@ mod tests {
             direction: "outbound".into(),
             deal_ids: vec!["d1".into()],
         }
+    }
+
+    /// 失敗の数え方は議事と同じ: 答えが返って使えなかった電話だけ `attempts` に足し、表の「失敗」の行に出す
+    #[tokio::test]
+    async fn minimax側の都合で読めなかった電話は数えず表にも出さない() {
+        use crate::consulting_sync::ai::fake;
+        let tl: Vec<Value> = (0..6)
+            .map(|i| {
+                let who = if i % 2 == 0 { "山田" } else { "0312345678" };
+                json!({"users": [{"username": who, "zoom_userid": format!("u{i}")}],
+                       "text": "採用の進み具合について、今月の応募と面接の数を確かめました"})
+            })
+            .collect();
+        let c = call("2026-12-24T10:00:00+09:00", 120.0, "r1");
+        let prev: Map<String, Value> =
+            serde_json::from_value(json!({"status": "llm_failed", "attempts": 1})).unwrap();
+        let mut transcripts = HashMap::new();
+        transcripts.insert("r1".to_string(), tl.clone());
+        // summarize_one が文字起こしの前に入れる欄
+        let base: Map<String, Value> = serde_json::from_value(
+            json!({"call_id": c.call_id, "recording_id": "r1", "deal_ids": ["d1"]}),
+        )
+        .unwrap();
+        // (返し方, 数えるか)
+        let cases: Vec<(Vec<(u16, &'static str, &'static str)>, bool)> = vec![
+            (vec![(401, "", "")], false),
+            (vec![(402, "", "")], false),
+            (vec![(403, "", "")], false),
+            (vec![(429, "", "")], false),
+            (vec![(200, "答えです", "stop")], true),
+            (vec![(200, "{\"summary\": ", "length")], true),
+        ];
+        for (steps, counted) in cases {
+            let label = format!("{steps:?}");
+            let (_, url) = fake::scripted(steps, 90).await;
+            let mm = MiniMax::for_test(&url);
+            let (rec, got) =
+                summarize_timeline(&c, Some(&prev), &mm, base.clone(), tl.clone()).await;
+            assert_eq!(rec["status"], "llm_failed", "{label}");
+            assert!(got.is_some());
+            let ledger = Value::Object(rec.clone()).to_string();
+            let rows = sheet_rows(&ledger, &[], &transcripts);
+            if counted {
+                assert_eq!(rec["attempts"], 2, "{label}: 数える");
+                assert!(rec.get("uncounted").is_none());
+                assert_eq!(rows.len(), 1, "{label}: 表に「失敗」の行を出す");
+                assert_eq!(rows[0]["status"], "failed");
+            } else {
+                assert_eq!(rec["attempts"], 1, "{label}: 数えない");
+                assert_eq!(rec["uncounted"], true);
+                assert!(rows.is_empty(), "{label}: 表に出さない");
+                assert!(needs_work(&c, Some(&rec)), "{label}: 次の夜に読み直す");
+            }
+        }
+        // 枠の残りが下限を切っていた: 送らずに終わる。数えない
+        let (n, url) = fake::scripted(vec![(200, "{}", "stop")], 10).await;
+        let mm = MiniMax::for_test(&url);
+        let (rec, _) = summarize_timeline(&c, Some(&prev), &mm, base.clone(), tl.clone()).await;
+        assert_eq!(
+            (rec["attempts"].clone(), rec["uncounted"].clone()),
+            (json!(1), json!(true))
+        );
+        assert_eq!(n.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

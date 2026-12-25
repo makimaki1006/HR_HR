@@ -884,6 +884,12 @@ pub async fn build(
             }
         }
     }
+    // 過去分のメールの途中で 429・401・402 が返ったときも、CS_メタ の「MiniMax の枠」に止めた理由を出す
+    if quota_stopped.is_none() {
+        if let Some(why) = mm.as_ref().and_then(|m| m.halted()) {
+            quota_stopped = Some(super::ai::stopped_text(&why));
+        }
+    }
     if let Some(m) = mm.as_ref() {
         use std::sync::atomic::Ordering::Relaxed;
         let weekly_after = m.weekly_remaining_percent().await;
