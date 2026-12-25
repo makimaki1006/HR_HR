@@ -69,6 +69,8 @@ pub const KNOWN_SCREENS: &[&str] = &[
     "listing-check",
     // 2026-12-24: 日本語の質問に答える画面 (/app/ask)。データは /api/ask/* がテスターにだけ返す
     "ask",
+    // 2026-12-24: MTG の前に、前回までに決まったことを見る画面 (/app/mtg-reminder)。データは /api/mtg-reminder がテスターにだけ返す
+    "mtg-reminder",
 ];
 
 /// 注記ページの見出し。テストと E2E が文言で判定する。

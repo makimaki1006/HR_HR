@@ -4,6 +4,8 @@ mod apply_reasons;
 /// 日本語の質問に答える画面 (/app/ask)。
 pub mod ask;
 pub(crate) mod deal_access;
+/// MTG の前に、前回までに決まったことを知らせる画面 (/app/mtg-reminder)。
+pub mod mtg_reminder;
 #[path = "job_copy_live/recent_changes.rs"]
 mod recent_changes;
 #[path = "job_copy_live/report_snapshot.rs"]
@@ -2366,6 +2368,7 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         .merge(transfer::router())
         .merge(report_slides::router())
         .merge(ask::router())
+        .merge(mtg_reminder::router())
         .layer(Extension(access))
 }
 

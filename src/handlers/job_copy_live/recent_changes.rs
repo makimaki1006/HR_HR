@@ -578,6 +578,36 @@ async fn resolve(
     }
     Ok(report)
 }
+/// 直近7日に本文・給与・求人名が変わった求人の 1 件（MTG の前の知らせが、約束が反映されたかの手がかりに使う）。
+pub(super) struct DealListingChange {
+    pub listing_id: String,
+    pub title: Option<String>,
+    pub fields: Vec<&'static str>,
+    pub at: DateTime<Utc>,
+}
+/// いまある集計を、取引ごとに引ける形で返す（読み直しは始めない）。集計が無ければ None。
+/// (集計した時刻, 取引 → 変わった求人)
+pub(super) async fn changes_by_deal(
+    service: &JobReadService,
+) -> Option<(DateTime<Utc>, BTreeMap<String, Vec<DealListingChange>>)> {
+    let cache = service.recent_changes.state.lock().await;
+    let (_, _, report) = cache.snapshot.as_ref()?;
+    let built = cache.built_at?;
+    let mut out: BTreeMap<String, Vec<DealListingChange>> = BTreeMap::new();
+    for l in &report.listings {
+        for d in &l.deals {
+            out.entry(d.id.clone())
+                .or_default()
+                .push(DealListingChange {
+                    listing_id: l.id.clone(),
+                    title: l.title.clone(),
+                    fields: l.fields.iter().copied().collect(),
+                    at: l.last_changed_at,
+                });
+        }
+    }
+    Some((built, out))
+}
 pub(super) struct ListingDetails {
     pub title: Option<String>,
     pub media: Option<String>,

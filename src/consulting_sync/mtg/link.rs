@@ -385,7 +385,27 @@ impl Resolver {
         v.iter().map(|&i| &self.deals[i].key).collect()
     }
 
-    fn resolve(&self, m: &Meeting, hint: &str) -> Selection {
+    /// 過去に結び付いた会議を 1 件足す（同じ会議番号の次の会議を、同じ取引に当てるため）。
+    /// 夜の更新は前回の `CS_MTG` から作る。MTG の前の知らせは `CS_MTG実施日_Zoom由来` から作る。
+    pub fn push_history(
+        &mut self,
+        meeting_id: &str,
+        host_email: &str,
+        start_jst: &str,
+        uuid: &str,
+        deal_id: &str,
+    ) {
+        self.history.push(Hist {
+            meeting_id: meeting_id.to_string(),
+            host_email: host_email.to_string(),
+            start_jst: start_jst.to_string(),
+            uuid: uuid.to_string(),
+            deal_id: deal_id.to_string(),
+        });
+    }
+
+    /// 会議 1 件を取引に当てる。(選んだ取引の位置, 理由, 候補の位置)。`hint` は会社名の手がかり（無ければ空）。
+    pub fn resolve(&self, m: &Meeting, hint: &str) -> (Option<usize>, String, Vec<usize>) {
         let mid = meeting_id(&m.meeting_id);
         let mut room_shared = false;
         if let Some(ids) = self

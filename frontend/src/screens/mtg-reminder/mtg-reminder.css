@@ -1,0 +1,32 @@
+/* MTG の前の知らせ。質問の画面（ask.css）の枠を使い、.rem- だけを足す。色だけで区別しない（記号と文字を添える）。 */
+.rem-controls { display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center; margin-top: 12px; font-size: 13px; }
+.rem-controls select { padding: 4px 8px; border: 1px solid #a8a398; border-radius: 4px; background: #fff; font: inherit; }
+.rem-summary { margin-top: 14px; font-size: 15px; line-height: 1.8; }
+.rem-summary strong { font-size: 17px; }
+.rem-card { margin-top: 22px; padding-top: 14px; border-top: 2px solid #8f8a7f; }
+.rem-when { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; }
+.rem-when time { font-size: 17px; font-weight: 600; }
+.rem-src { color: var(--ask-muted); font-size: 12px; }
+.rem-src b { color: var(--ask-ink); font-weight: 600; }
+.rem-title { margin-top: 4px; font-size: 16px; font-weight: 600; }
+.rem-title small { margin-left: 8px; color: var(--ask-muted); font-size: 13px; font-weight: 400; }
+.rem-links { display: flex; gap: 14px; font-size: 13px; }
+.rem-note { margin-top: 6px; padding: 6px 10px; border-left: 3px solid #8f8a7f; background: #f6f3ec; font-size: 13px; }
+.rem-items { margin-top: 8px; }
+.rem-items td { font-size: 13px; }
+.rem-items td:first-child { white-space: nowrap; }
+.rem-items td:nth-child(2) { min-width: 240px; }
+.rem-items td:nth-child(3) { white-space: nowrap; }
+.rem-items td:nth-child(4) { min-width: 180px; }
+.rem-state-rec { font-weight: 600; }
+.rem-state-check { color: var(--ask-ink); }
+.rem-tag { display: inline-block; margin: 2px 4px 0 0; padding: 0 6px; border: 1px solid #8f8a7f; border-radius: 3px; font-size: 12px; white-space: nowrap; }
+.rem-tag-over { border-color: #8a4a00; background: #fbf0e2; }
+.rem-quote { color: var(--ask-muted); font-size: 12px; }
+.rem-mails { margin-top: 6px; padding-left: 18px; font-size: 13px; color: var(--ask-muted); }
+.rem-fold { margin-top: 20px; font-size: 13px; }
+.rem-fold summary { color: var(--ask-blue); cursor: pointer; }
+.rem-fold ul { padding-left: 20px; }
+.rem-old { margin-top: 6px; }
+.rem-old > summary { font-size: 13px; color: var(--ask-muted); }
+.rem-unsum ul { margin: 4px 0 0; padding-left: 18px; }

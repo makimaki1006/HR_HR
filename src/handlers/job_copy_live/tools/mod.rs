@@ -3,6 +3,7 @@
 //!
 //! - [`applied`]: 応募が来ている求人
 //! - [`similar`]: この取引に近い顧客・職種の、弊社の応募獲得実績
+//! - [`mtg_reminder`]: これからの MTG と、前回までに決まったこと
 //!
 //! 材料は求人の索引（メモリにある控え。求人を読み直さない）で、HubSpot を新しく読むのは期間の応募だけ。
 //! 応募者の氏名・電話・メールは読まない。
@@ -11,6 +12,7 @@ use crate::handlers::cs_dashboard as cs;
 use chrono::{Days, NaiveDate};
 use ts_rs::TS;
 pub(crate) mod applied;
+pub(crate) mod mtg_reminder;
 pub(crate) mod occupation;
 pub(crate) mod similar;
 
