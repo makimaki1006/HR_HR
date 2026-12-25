@@ -4,12 +4,12 @@ mod apply_reasons;
 /// 日本語の質問に答える画面 (/app/ask)。
 pub mod ask;
 pub(crate) mod deal_access;
-/// 応募が急に減った案件の画面 (/app/proactive)。テスターだけ。
-pub mod proactive_page;
 /// MTG の文字起こしから求人の修正案を出す画面 (/app/fix-from-mtg)。
 pub mod fix_from_mtg;
 /// MTG の前に、前回までに決まったことを知らせる画面 (/app/mtg-reminder)。
 pub mod mtg_reminder;
+/// 応募が急に減った案件の画面 (/app/proactive)。テスターだけ。
+pub mod proactive_page;
 #[path = "job_copy_live/recent_changes.rs"]
 mod recent_changes;
 #[path = "job_copy_live/report_snapshot.rs"]

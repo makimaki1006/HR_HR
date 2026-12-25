@@ -371,7 +371,9 @@ pub(crate) async fn days_of(
     to: NaiveDate,
 ) -> Result<Vec<(NaiveDate, Vec<String>)>, ToolError> {
     let to = to.min(today());
-    let apps = fetch(service, from, to).await?;
+    // 質問の画面の枠（直近・古い応募）も使わず、1 本ずつ読む。
+    let turn = tokio::sync::Semaphore::new(1);
+    let apps = fetch(service, &turn, from, to).await?;
     Ok(apps.into_iter().map(|a| (a.day, a.listings)).collect())
 }
 

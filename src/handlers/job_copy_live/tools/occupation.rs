@@ -427,7 +427,8 @@ mod tests {
         }
     }
     /// 建設の言葉（応募が急に減った案件の画面で足した）と、機械の運転を除く読み方（質問の画面で足した）を
-    /// 一緒にしても、どちらの画面の見分けも変わらない。
+    /// 一緒にしても、互いの見分けを崩さない。2 つの画面は同じ決まりを使うので、建設の言葉がある仕事は
+    /// 質問の画面でも建設、機械だけの運転は応募が急に減った案件の画面でもドライバーに数えない。
     #[test]
     fn construction_and_machine_rules_do_not_change_each_other() {
         // 質問の画面の読み方そのもの（建設の言葉を見ない）。
@@ -435,7 +436,9 @@ mod tests {
             let text = &without_machines(text);
             super::super::moves::job_kind(text)
                 .map(str::to_owned)
-                .or_else(|| crate::handlers::job_copy_live::apply_reasons::classify(text).map(coarse))
+                .or_else(|| {
+                    crate::handlers::job_copy_live::apply_reasons::classify(text).map(coarse)
+                })
         };
         // 応募が急に減った案件の画面の読み方そのもの（機械の運転を除かない）。
         let proactive_only = |text: &str| {
@@ -444,10 +447,19 @@ mod tests {
             }
             super::super::moves::job_kind(text)
                 .map(str::to_owned)
-                .or_else(|| crate::handlers::job_copy_live::apply_reasons::classify(text).map(coarse))
+                .or_else(|| {
+                    crate::handlers::job_copy_live::apply_reasons::classify(text).map(coarse)
+                })
         };
         // 建設の言葉があれば、どちらの画面でも建設。
-        for text in ["足場組立スタッフ", "施工管理", "土木作業員", "解体工", "型枠大工", "鉄筋工"] {
+        for text in [
+            "足場組立スタッフ",
+            "施工管理",
+            "土木作業員",
+            "解体工",
+            "型枠大工",
+            "鉄筋工",
+        ] {
             assert_eq!(of_text(text), proactive_only(text), "{text}");
             assert_eq!(of_text(text).as_deref(), Some("建設"), "{text}");
         }
@@ -466,8 +478,16 @@ mod tests {
         ] {
             assert_eq!(of_text(text), ask_only(text), "{text}");
         }
+        for text in ["クレーン運転手", "設備運転"] {
+            assert_ne!(of_text(text).as_deref(), Some("運転"), "{text}");
+        }
         // 「運転」を含まない言葉は、応募が急に減った案件の画面の読み方のまま。
-        for text in ["部品の組立", "倉庫内の仕分け", "工場の一般事務", "化学製造オペレーター"] {
+        for text in [
+            "部品の組立",
+            "倉庫内の仕分け",
+            "工場の一般事務",
+            "化学製造オペレーター",
+        ] {
             assert_eq!(of_text(text), proactive_only(text), "{text}");
         }
     }
