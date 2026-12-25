@@ -10,7 +10,7 @@ import type { AreaKind, CrosstabRow, ApplyReasonResponse, ReasonKind } from './a
 import { demoApplyReasons } from './demoApplyReasons';
 import { InfoTip } from './InfoTip';
 import { TallyGrid } from './HearingSummary';
-import { tallyReport } from './hearingTally';
+import { HEARING_SCOPE_NOTE, HEARING_UNAVAILABLE_NOTE, tallyReport } from './hearingTally';
 import './apply-reason-crosstab.css';
 
 const PERIODS = [[1, '直近1か月'], [3, '直近3か月'], [6, '直近6か月']] as const;
@@ -98,6 +98,8 @@ export function ApplyReasonCrosstab() {
 
     {overview && <section className="hs-section ar-overview" aria-label="応募理由と電話ヒアリングの全体の傾向">
       <h3>全体の傾向<small>{PERIODS.find(([m]) => m === months)?.[1]}・{occupation ?? 'すべての職種'}：応募理由か電話ヒアリングに答えのある応募 {formatCount(overview.answeredRows)} 件を、項目ごとに答えのあった応募で数えています</small></h3>
+      {overview.hearingUnavailable && <p role="status" className="lo-note">{HEARING_UNAVAILABLE_NOTE}</p>}
+      <p className="lo-note">{HEARING_SCOPE_NOTE}</p>
       {overview.tallies.length ? <TallyGrid tallies={overview.tallies} prefix="ar-overview" /> : <p className="lo-note">この条件に当たる応募はありません。</p>}
     </section>}
 

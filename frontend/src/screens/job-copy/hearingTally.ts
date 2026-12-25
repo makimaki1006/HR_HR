@@ -48,8 +48,12 @@ export function tallyRows(rows: readonly ApplyReasonRow[], fieldOrder: readonly 
 }
 
 /** 期間（と職種）で絞った応募を数える。 */
+/** 電話ヒアリングの答えだけがある応募の読み方（画面に添える）。 */
+export const HEARING_SCOPE_NOTE = '電話ヒアリングの答えだけがある応募は、就業状況が記録されている応募から数えています。同じ求人への同じ方の2回目以降は数えません。';
+export const HEARING_UNAVAILABLE_NOTE = '電話ヒアリングの選択肢を読めなかったため、いまは応募理由だけを数えています。電話ヒアリングの項目は出していません。';
+
 export function tallyReport(report: ApplyReasonReport, opts: { months: number; occupation?: string | null }) {
   const since = report.periods.find(p => p.months === opts.months)?.since ?? '';
   const rows = report.rows.filter(row => row.date >= since && (!opts.occupation || (row.occupation ?? UNCATEGORIZED_OCCUPATION) === opts.occupation));
-  return { since, rows: rows.length, ...tallyRows(rows, report.hearing_fields ?? []) };
+  return { since, rows: rows.length, hearingUnavailable: report.hearing_unavailable === true, ...tallyRows(rows, report.hearing_fields ?? []) };
 }

@@ -42,7 +42,7 @@ describe('電話ヒアリング', () => {
     expect(container.querySelector('h3')?.textContent).toBe('応募者：女性');
   });
   it('記録なしは失敗と区別し、上限で切った場合に注記する', () => {
-    const { rerender } = render(<PhoneHearingContent data={{ total_applicants: 22, items: [], truncated: false }} />);
+    const { rerender } = render(<PhoneHearingContent data={{ total_applicants: 22, items: [], truncated: false, summary: [] }} />);
     expect(screen.getByText('電話ヒアリング（記録あり 0件 / 応募 22件）')).toBeDefined();
     expect(screen.getByText('この求人の応募には、電話で聞いた内容の記録がありません')).toBeDefined();
     rerender(<PhoneHearingContent data={null} />);

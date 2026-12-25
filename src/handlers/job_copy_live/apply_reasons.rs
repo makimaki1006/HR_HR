@@ -29,7 +29,9 @@ const TEXT_PROPERTIES: [&str; 3] = [
 const HEARING_MARKER: &str = "ichijitaiou_shuugyou_joukyou";
 fn app_properties() -> Vec<&'static str> {
     let mut properties = APP_PROPERTIES.to_vec();
-    for p in super::phone_hearing::hearing_properties() {
+    // 同じ人の見分けにだけ使う（応答・ログには出さない）。
+    let identity = super::deal_summary::IDENTITY_PROPERTIES.into_iter();
+    for p in super::phone_hearing::hearing_properties().chain(identity) {
         if !properties.contains(&p) {
             properties.push(p);
         }
@@ -123,6 +125,8 @@ struct Report {
     occupation_groups: Vec<&'static str>,
     /// 電話ヒアリングの項目の並び（図の順）。
     hearing_fields: Vec<String>,
+    /// 電話ヒアリングの選択肢を読めず、電話ヒアリングの項目を数えていない。
+    hearing_unavailable: bool,
     rows: Vec<Row>,
 }
 
@@ -192,6 +196,8 @@ struct App {
     texts: Vec<Text>,
     hearing: Vec<super::phone_hearing::HearingChoice>,
     listing_ids: BTreeSet<String>,
+    /// 同じ人の見分けにだけ使う（電話・メール・氏名・生年月日と応募日）。応答には出さない。
+    identity: Record,
 }
 impl App {
     /// 応募動機・優先順位のどれかを選んだ応募（表と「理由を聞けた応募」の数はこれで数える）。
@@ -223,7 +229,11 @@ pub(super) fn is_unset(value: &str, label: Option<&str>) -> bool {
         || plain(value) == "未設定"
         || label.is_some_and(|l| plain(l) == "未設定")
 }
-fn parse_app(row: &Value, labels: Option<&applicant_reasons::OptionLabels>) -> Option<App> {
+fn parse_app(
+    row: &Value,
+    labels: Option<&applicant_reasons::OptionLabels>,
+    hearing_ready: bool,
+) -> Option<App> {
     let id = row["id"].as_str()?.to_owned();
     let p = &row["properties"];
     let date = app_date(p)?;
@@ -268,10 +278,20 @@ fn parse_app(row: &Value, labels: Option<&applicant_reasons::OptionLabels>) -> O
         })
         .collect();
     let hearing = labels
+        .filter(|_| hearing_ready)
         .map(|labels| super::phone_hearing::hearing_choices(|key| nonblank(p, key), labels))
         .unwrap_or_default();
+    let identity = Record {
+        id: id.clone(),
+        properties: super::deal_summary::IDENTITY_PROPERTIES
+            .into_iter()
+            .chain(["yingmuri", super::deal_summary::CREATED])
+            .map(|key| (key.to_owned(), nonblank(p, key)))
+            .collect(),
+    };
     Some(App {
         hearing,
+        identity,
         id,
         date,
         area: area(p["todoufuken"].as_str(), p["shikuchouson"].as_str()),
@@ -290,6 +310,8 @@ pub(super) struct Options {
     /// 応募動機の選択肢の名前（displayOrder の順）。
     pub(super) order: Vec<String>,
     pub(super) definitions: BTreeMap<String, Vec<Value>>,
+    /// 電話ヒアリングの選択肢の名前を読めたか。読めなければ電話ヒアリングの項目は数えない（0 件と見せない）。
+    pub(super) hearing_ready: bool,
 }
 pub(super) fn parse_options(data: &Value) -> Option<Options> {
     let mut labels = applicant_reasons::OptionLabels::new();
@@ -349,6 +371,7 @@ pub(super) fn parse_options(data: &Value) -> Option<Options> {
         labels,
         order,
         definitions,
+        hearing_ready: true,
     })
 }
 #[derive(Default)]
@@ -358,7 +381,8 @@ pub(super) struct OptionsCache {
 pub(super) async fn read_options(service: &JobReadService) -> Option<Options> {
     let mut cached = service.selection_options.value.lock().await;
     if let Some((at, value)) = cached.as_ref() {
-        if at.elapsed() < if value.is_some() { TTL } else { RETRY } {
+        let complete = value.as_ref().is_some_and(|o| o.hearing_ready);
+        if at.elapsed() < if complete { TTL } else { RETRY } {
             return value.clone();
         }
     }
@@ -379,17 +403,20 @@ async fn fetch_options(service: &JobReadService) -> Option<Options> {
     let hearing: Vec<&str> = super::phone_hearing::hearing_properties()
         .filter(|p| !SELECT_PROPERTIES.contains(p))
         .collect();
-    match read(hearing).await {
-        Ok(extra) => {
-            if let (Some(results), Some(more)) =
-                (data["results"].as_array_mut(), extra["results"].as_array())
-            {
+    let hearing_ready = match read(hearing).await {
+        Ok(extra) => match (data["results"].as_array_mut(), extra["results"].as_array()) {
+            (Some(results), Some(more)) => {
                 results.extend(more.iter().cloned());
+                true
             }
-        }
-        Err(_) => tracing::warn!("job-copy apply reasons: hearing option labels unavailable"),
+            _ => false,
+        },
+        Err(_) => false,
+    };
+    if !hearing_ready {
+        tracing::warn!("job-copy apply reasons: hearing option labels unavailable");
     }
-    parse_options(&data)
+    parse_options(&data).map(|o| Options { hearing_ready, ..o })
 }
 #[derive(Default)]
 struct Stats {
@@ -408,6 +435,7 @@ async fn read_apps(
     since: NaiveDate,
     today: NaiveDate,
     labels: Option<&applicant_reasons::OptionLabels>,
+    hearing_ready: bool,
     stats: &mut Stats,
 ) -> Result<Vec<App>, ReadError> {
     // 作成日は応募日より前にならないので、作成日が起点以降なら期間の応募を取りこぼさない
@@ -441,7 +469,7 @@ async fn read_apps(
             .as_array()
             .ok_or_else(|| fail("apply_reasons_invalid_search"))?
         {
-            let Some(app) = parse_app(row, labels) else {
+            let Some(app) = parse_app(row, labels, hearing_ready) else {
                 continue;
             };
             if app.date > today || app.date < since || !app.has_anything() {
@@ -698,8 +726,86 @@ fn assemble(
         periods,
         occupation_groups: OCCUPATION_GROUPS.to_vec(),
         hearing_fields: super::phone_hearing::hearing_field_labels(),
+        hearing_unavailable: false,
         rows,
     }
+}
+/// 同じ求人への同じ人の 2 件目以降は、その求人では数えない（2026-11-15 ユーザー決定。電話ヒアリングの画面と同じ判定）。
+/// 求人ごとに見て、2 件目以降になった求人を関連から外す。どの求人でも 2 件目以降になった応募は行から外し、
+/// その答え（応募理由・電話ヒアリング）を、残す 1 件にまだ無い項目だけ寄せる（同じ人なら 1 回だけ数える）。
+fn merge_repeats(mut apps: Vec<App>) -> Vec<App> {
+    let mut by_listing = BTreeMap::<&str, Vec<usize>>::new();
+    for (i, app) in apps.iter().enumerate() {
+        for listing in &app.listing_ids {
+            by_listing.entry(listing.as_str()).or_default().push(i);
+        }
+    }
+    // (2 件目以降の応募, 求人, 残す応募)
+    let mut repeats: Vec<(usize, String, usize)> = vec![];
+    for (listing, members) in by_listing {
+        if members.len() < 2 {
+            continue;
+        }
+        let records: Vec<Record> = members.iter().map(|&i| apps[i].identity.clone()).collect();
+        let index: BTreeMap<&str, usize> =
+            members.iter().map(|&i| (apps[i].id.as_str(), i)).collect();
+        for (id, kept) in super::deal_summary::applicant_groups(&records) {
+            if id != kept {
+                repeats.push((index[id.as_str()], listing.to_owned(), index[kept.as_str()]));
+            }
+        }
+    }
+    if repeats.is_empty() {
+        return apps;
+    }
+    let mut target = BTreeMap::<usize, usize>::new();
+    for (i, listing, kept) in repeats {
+        apps[i].listing_ids.remove(&listing);
+        target.entry(i).or_insert(kept);
+    }
+    let mut dropped: Vec<usize> = target
+        .keys()
+        .copied()
+        .filter(|&i| apps[i].listing_ids.is_empty())
+        .collect();
+    // 応募日の早い 2 件目から寄せる（残す 1 件に無い項目だけ埋める）。
+    dropped.sort_by(|&a, &b| {
+        apps[a]
+            .date
+            .cmp(&apps[b].date)
+            .then(apps[a].id.cmp(&apps[b].id))
+    });
+    for &i in &dropped {
+        let to = target[&i];
+        let (selections, texts, hearing) = (
+            apps[i].selections.clone(),
+            apps[i].texts.clone(),
+            apps[i].hearing.clone(),
+        );
+        let kept = &mut apps[to];
+        let have: BTreeSet<String> = kept.selections.iter().map(|(p, _)| p.clone()).collect();
+        kept.selections
+            .extend(selections.into_iter().filter(|(p, _)| !have.contains(p)));
+        let have: BTreeSet<String> = kept
+            .texts
+            .iter()
+            .map(|t| t.source_property.clone())
+            .collect();
+        kept.texts.extend(
+            texts
+                .into_iter()
+                .filter(|t| !have.contains(&t.source_property)),
+        );
+        let have: BTreeSet<String> = kept.hearing.iter().map(|h| h.field.clone()).collect();
+        kept.hearing
+            .extend(hearing.into_iter().filter(|h| !have.contains(&h.field)));
+    }
+    let dropped: BTreeSet<usize> = dropped.into_iter().collect();
+    apps.into_iter()
+        .enumerate()
+        .filter(|(i, _)| !dropped.contains(i))
+        .map(|(_, app)| app)
+        .collect()
 }
 async fn fetch(service: &JobReadService, today: NaiveDate) -> Result<Report, ReadError> {
     // メモリ計測: 応募理由の集計の作り直し 1 回
@@ -707,11 +813,13 @@ async fn fetch(service: &JobReadService, today: NaiveDate) -> Result<Report, Rea
     let since = since_for(today, *MONTHS.last().unwrap());
     let mut stats = Stats::default();
     let options = read_options(service).await;
+    let hearing_ready = options.as_ref().is_some_and(|o| o.hearing_ready);
     let mut apps = read_apps(
         service,
         since,
         today,
         options.as_ref().map(|o| &o.labels),
+        hearing_ready,
         &mut stats,
     )
     .await?;
@@ -724,6 +832,7 @@ async fn fetch(service: &JobReadService, today: NaiveDate) -> Result<Report, Rea
     for app in &mut apps {
         app.listing_ids = links.remove(&app.id).unwrap_or_default();
     }
+    let apps = merge_repeats(apps);
     let ids: Vec<String> = apps
         .iter()
         .flat_map(|a| a.listing_ids.iter().cloned())
@@ -739,7 +848,9 @@ async fn fetch(service: &JobReadService, today: NaiveDate) -> Result<Report, Rea
         "job-copy apply reasons reads"
     );
     let order = options.map(|o| o.order).unwrap_or_default();
-    Ok(assemble(today, order, &totals, &apps, &listings))
+    let mut report = assemble(today, order, &totals, &apps, &listings);
+    report.hearing_unavailable = !hearing_ready;
+    Ok(report)
 }
 
 // ---- API ----
@@ -822,6 +933,7 @@ fn scoped(report: &Report, listing_ids: &BTreeSet<String>) -> Report {
         periods,
         occupation_groups: report.occupation_groups.clone(),
         hearing_fields: report.hearing_fields.clone(),
+        hearing_unavailable: report.hearing_unavailable,
         rows,
     }
 }
