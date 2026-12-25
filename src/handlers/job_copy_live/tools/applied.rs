@@ -363,6 +363,20 @@ async fn applications(
     ))
 }
 
+/// 期間の応募 1 件ずつの日と、結び付いた求人（急に減った案件の知らせが使う）。応募者の中身は読まない。
+/// 質問の画面の入れ物（[`Cache`]）は使わない。裏の計算が質問の画面の読み取りを待たせず、覚えた分も上書きしないため。
+pub(crate) async fn days_of(
+    service: &JobReadService,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<Vec<(NaiveDate, Vec<String>)>, ToolError> {
+    let to = to.min(today());
+    // 質問の画面の枠（直近・古い応募）も使わず、1 本ずつ読む。
+    let turn = tokio::sync::Semaphore::new(1);
+    let apps = fetch(service, &turn, from, to).await?;
+    Ok(apps.into_iter().map(|a| (a.day, a.listings)).collect())
+}
+
 /// 数える期間。指定が無ければ直近 7 日と 30 日（今日を含む）。
 fn windows(
     query: &AppliedQuery,

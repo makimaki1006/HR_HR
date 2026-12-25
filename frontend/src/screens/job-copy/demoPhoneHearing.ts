@@ -3,6 +3,10 @@ import type { PhoneHearing } from '../../generated/PhoneHearing';
 /** Fictional phone records; never derived from production. */
 export const demoPhoneHearing: PhoneHearing = {
   total_applicants: 28, truncated: false,
+  summary: [
+    { label: '就業状況', answered: 12, multiple: false, options: [{ label: '在職中', count: 7 }, { label: '離職中', count: 5 }] },
+    { label: '併願社数', answered: 9, multiple: false, options: [{ label: '0社', count: 3 }, { label: '1社', count: 4 }, { label: '2社', count: 2 }] },
+  ],
   items: [
     { applicant: '8'.repeat(64), application_date: '2026-09-24', media: '求人検索サイト', multi_listing: false,
       fields: [{ label: '転職理由', text: '通勤に片道1時間かかるため' }, { label: '勤務条件の優先順位', text: '通勤時間、休日、給与の順で希望' }, { label: '入社希望時期', text: '翌月から' }],

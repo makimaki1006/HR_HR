@@ -538,9 +538,11 @@ fn リスク2軸の帯が実データと一致する() {
     //   動いたのは1件で、UTC の日付だと契約開始の前日になっていた通話が、日本時間では
     //   開始日当日になり「契約後に一度も接触していない（赤）」から白に移った
     //   （Python で別に数えて一致を確認）。
-    assert_eq!(v["risk"]["ax3"]["白"], 401);
-    assert_eq!(v["risk"]["ax3"]["赤"], 139);
-    assert_eq!(v["risk"]["ax3"]["未測定"], 54);
+    // 2026-12-25: 接触を契約の期間で付け直すようにした（contract_contacts）。更新した契約に付いた
+    //   前の契約の期間の接触が前の契約へ移り、移った先の契約が接触ありに変わる。
+    assert_eq!(v["risk"]["ax3"]["白"], 406);
+    assert_eq!(v["risk"]["ax3"]["赤"], 138);
+    assert_eq!(v["risk"]["ax3"]["未測定"], 50);
 
     // 2026-09-21: 白 548 -> 547 / 未測定 1 -> 2。
     //   金額 0 を「入っていない」扱いに変えたため（0円の契約は存在しない）。
@@ -549,8 +551,8 @@ fn リスク2軸の帯が実データと一致する() {
     assert_eq!(v["risk"]["ax4"]["赤"], 154);
     assert_eq!(v["risk"]["ax4"]["未測定"], 2);
 
-    assert_eq!(band_n(&v, "0＝安定"), 327);
-    assert_eq!(band_n(&v, "1＝要注意"), 241);
+    assert_eq!(band_n(&v, "0＝安定"), 328);
+    assert_eq!(band_n(&v, "1＝要注意"), 240);
     assert_eq!(band_n(&v, "2＝最優先"), 26);
 
     let top = v["risk"]["top"].as_array().unwrap();
@@ -566,7 +568,7 @@ fn リスク2軸の帯が実データと一致する() {
 fn 接触の記録が無いものは赤にしない() {
     let v = build_outcome(&sheets(), fixture_day());
     let unmeasured = v["risk"]["ax3"]["未測定"].as_i64().unwrap();
-    assert_eq!(unmeasured, 54);
+    assert_eq!(unmeasured, 50);
 
     // 未測定は帯の計算にも入らない（3軸目が赤でないので、2軸目だけでは最優先にならない）
     let top = v["risk"]["top"].as_array().unwrap();
@@ -626,7 +628,7 @@ fn 開始日が空の取引を契約後に接触ゼロと言い切らない() {
     contacts.insert("空".to_string(), vec![d("2026-03-01"), d("2026-08-01")]);
     contacts.insert("前だけ".to_string(), vec![d("2026-03-01")]);
 
-    let v = super::routes::risk(&[&no_start, &before], &contacts, today, true);
+    let v = super::routes::risk(&[&no_start, &before], &contacts, &contacts, today, true);
     let top = v["top"].as_array().unwrap();
     let row = |id: &str| top.iter().find(|r| r["deal_id"] == id).unwrap().clone();
 
@@ -2928,9 +2930,9 @@ fn 今日動く先は名札2本以上の全候補も返す() {
     let cand = v["candidates"].as_array().expect("candidates が無い");
     let rows = v["rows"].as_array().unwrap();
     assert_eq!(v["meta"]["keep"], 24, "meta.keep");
-    // 売上回数を未取得の fixture では初回契約を推定しない。注意2つ以上243件 + 満足度だけで4以下8件。
-    assert_eq!(cand.len(), 251, "売上回数未取得時の候補の件数");
-    assert_eq!(v["meta"]["n_hit"], 251, "n_hit は候補の件数");
+    // 売上回数を未取得の fixture では初回契約を推定しない。注意2つ以上237件 + 満足度だけで4以下8件。
+    assert_eq!(cand.len(), 245, "売上回数未取得時の候補の件数");
+    assert_eq!(v["meta"]["n_hit"], 245, "n_hit は候補の件数");
     assert_eq!(rows.len(), 24, "rows は今までどおり keep 件");
     assert_eq!(
         &cand[..rows.len()],
@@ -2956,10 +2958,10 @@ fn 今日動く先は名札2本以上の全候補も返す() {
         }
     }
     assert_eq!(one_flag_low, 8, "注意1本で満足度が低いだけの候補");
-    assert_eq!(v["meta"]["n_flags2"], 243);
+    assert_eq!(v["meta"]["n_flags2"], 237);
     assert_eq!(v["meta"]["n_low_only"], 8);
     assert_eq!(v["meta"]["n_first_overdue"], 0);
-    assert_eq!(v["meta"]["n_hit"], 251);
+    assert_eq!(v["meta"]["n_hit"], 245);
     // 全社の表（rows 24 件）に入らなかった満足度が低い案件は、同じ並びで後ろに続く
     let rows = v["rows"].as_array().unwrap();
     let extra = v["extra_low_satisfaction"].as_array().unwrap();
@@ -2994,14 +2996,14 @@ fn 今日動く先は名札2本以上の全候補も返す() {
     );
     assert!(extra.iter().all(|r| pos(r) >= 24), "上位24件と重なっている");
     let rule = v["meta"]["filter_rule"].as_str().unwrap();
-    assert!(rule.contains("243 件") && rule.contains("8 件"), "{rule}");
+    assert!(rule.contains("237 件") && rule.contains("8 件"), "{rule}");
     let owners = |rs: &[Value]| -> std::collections::BTreeSet<String> {
         rs.iter()
             .map(|r| r["consultant"].as_str().unwrap_or("").to_string())
             .collect()
     };
     let (o24, oall) = (owners(rows), owners(cand));
-    assert_eq!(o24.len(), 11, "24 件に出る担当者の数");
+    assert_eq!(o24.len(), 10, "24 件に出る担当者の数");
     assert_eq!(oall.len(), 23, "売上回数未取得時に候補に出る担当者の数");
     assert!(
         o24.is_subset(&oall),
@@ -3134,7 +3136,7 @@ fn 今日の接触の記録が無いの札は名札と同じ集合を開始済�
     );
     assert_eq!(
         flag_n, 51,
-        "fixture の開始済み・接触ゼロの稼働中（routes.rs の注意の注記と同じ 61 件）"
+        "fixture の契約開始から30日たち、その契約の期間に接触が無い稼働中"
     );
     let started = rows.iter().filter(|r| r["not_started"] != true).count() as u64;
     assert_eq!(
@@ -3532,13 +3534,9 @@ fn 月次推移は暦でまたがる月数を返す() {
     assert_eq!(mm["expiration"], d.contract_expiration_date.as_str());
 }
 
-/// N19: 「接触の記録が無い」の名札は、開始済みで接触ゼロの案件に立てる（いまの仕様のまま）。
-///
-/// 一度外したが、④成果とリスク（赤にしない）と電話・担当者一覧（いちばん拾うべきもの）の
-/// どちらに揃えるかが決まっていないので戻した。ユーザーの判断待ち。
-/// 方向を変えるときは、このテストの期待を判断に合わせて書き換える。
+/// N19: 「接触の記録が無い」の名札は、契約を始めて30日たち、接触ゼロの案件にだけ立てる（2026-12-25 オーナー決定）。
 #[test]
-fn 接触の記録が無い名札は開始済みで接触ゼロのときだけ() {
+fn 接触の記録が無い名札は契約開始から30日たって接触ゼロのときだけ() {
     let sh = sheets();
     let b = build_deal_board(&sh, fixture_day());
     let mut tagged = 0;
@@ -3548,13 +3546,14 @@ fn 接触の記録が無い名札は開始済みで接触ゼロのときだけ()
             .unwrap()
             .iter()
             .any(|f| f == "接触の記録が無い");
-        let want = r["not_started"] == false && r["n_contact"] == 0;
-        assert_eq!(has, want, "{r}");
+        let old_enough = super::date10(r["start"].as_str().unwrap())
+            .is_some_and(|start| (fixture_day() - start).num_days() >= 30);
+        assert_eq!(has, old_enough && r["n_contact"] == 0, "{r}");
         if has {
             tagged += 1;
         }
     }
-    // fixture で開始済み・接触ゼロの稼働中は 61件（2026-09-18 時点）
+    // 2026-12-25: 契約の期間で数えるようにして 51 -> 87、始めて30日たっていない契約を外して 87 -> 51
     assert_eq!(tagged, 51);
 }
 
@@ -3838,9 +3837,12 @@ fn trend_pairs(v: &Value, unit: &str, key: &str) -> Vec<(i64, i64)> {
 /// Python 側は担当を**1日ずつ**引いて数えた（Rust は担当が替わった日だけを見る）。
 /// 数え方の違う2つが同じ数になることを見る（基準日 2026-09-18）。
 /// | 月 | 持ち案件 | 接触 |（担当が決まった分。担当が決められない分は別）
-/// | 2026-07 | 627 | 1,183 |
-/// | 2026-08 | 644 | 1,401 |
-/// | 2026-09（未確定） | 604 | 1,274 |
+/// | 2026-07 | 626 | 1,724 |
+/// | 2026-08 | 643 | 1,652 |
+/// | 2026-09（未確定） | 604 | 1,376 |
+///
+/// 同じ通話・同じ MTG が前後の契約の両方に付いているものは1回だけ数える
+/// （2回数えていたときの値は、7月 1,930・8月 1,812・9月 1,486。分母と担当が決められない分は同じ）。
 #[test]
 fn 担当者ごとの接触の分母と接触が別の数え方と一致する() {
     let v = build_contact_trend(&sheets(), fixture_day());
@@ -3850,28 +3852,28 @@ fn 担当者ごとの接触の分母と接触が別の数え方と一致する()
         (596, 227),
         (593, 242),
         (610, 217),
-        (631, 621),
-        (607, 1402),
-        (614, 1397),
-        (601, 1500),
-        (626, 1930),
-        (643, 1812),
-        (604, 1486),
+        (631, 556),
+        (607, 1176),
+        (614, 1159),
+        (601, 1359),
+        (626, 1724),
+        (643, 1652),
+        (604, 1376),
     ];
     assert_eq!(trend_pairs(&v, "month", "team"), month, "月ごとの全体");
     let week: Vec<(i64, i64)> = vec![
-        (518, 386),
-        (522, 417),
-        (533, 417),
-        (535, 391),
-        (557, 473),
-        (542, 476),
-        (533, 82),
-        (546, 581),
-        (566, 548),
-        (567, 600),
-        (564, 493),
-        (567, 518),
+        (518, 339),
+        (522, 357),
+        (533, 373),
+        (535, 356),
+        (557, 436),
+        (542, 428),
+        (533, 77),
+        (546, 528),
+        (566, 507),
+        (567, 556),
+        (564, 452),
+        (567, 480),
     ];
     assert_eq!(trend_pairs(&v, "week", "team"), week, "週ごとの全体");
     // 担当が決められない分（どの担当者にも数えていない）
@@ -3895,11 +3897,11 @@ fn 担当者ごとの接触の分母と接触が別の数え方と一致する()
     // 付け直して数えた接触（担当が決まった分。team の接触の内数）
     assert_eq!(
         v["month"]["moved"],
-        serde_json::json!([3, 1, 2, 4, 1, 279, 888, 833, 756, 747, 411, 212])
+        serde_json::json!([3, 1, 2, 4, 1, 214, 662, 595, 615, 541, 251, 102])
     );
     assert_eq!(
         v["week"]["moved"],
-        serde_json::json!([176, 211, 172, 127, 130, 129, 21, 133, 105, 103, 68, 64])
+        serde_json::json!([129, 151, 128, 92, 93, 81, 16, 80, 64, 59, 27, 26])
     );
     let week_und: Vec<i64> = trend_pairs(&v, "week", "undetermined")
         .iter()
@@ -4489,7 +4491,7 @@ fn 交代の前後の接触が別の数え方と一致する() {
     assert_eq!(c["n_down"], 6);
     assert_eq!(c["n_same"], 0);
     let mean = c["mean_change"].as_f64().unwrap();
-    assert!((mean - 1.6139506008744027).abs() < 1e-9, "平均 {mean}");
+    assert!((mean - 1.6966573677916958).abs() < 1e-9, "平均 {mean}");
     let med = c["median_change"].as_f64().unwrap();
     assert!((med - 0.8823529411764706).abs() < 1e-9, "真ん中の値 {med}");
     assert_eq!(c["meta"]["n_unavailable_rows"], 1);
@@ -4559,7 +4561,7 @@ fn 交代の前後の接触が別の数え方と一致する() {
         ("2026-05-15", "2026-03-23", "2026-05-14", 53, 6, "2026-05-15", "2026-09-13", 122, 25, true),
         ("2026-05-19", "2026-03-23", "2026-05-18", 57, 1, "2026-05-19", "2026-09-13", 118, 4, true),
         ("2026-05-20", "2026-03-23", "2026-05-19", 58, 2, "2026-05-20", "2026-08-22", 95, 1, false),
-        ("2026-06-01", "2026-03-23", "2026-05-31", 70, 26, "2026-06-01", "2026-09-13", 105, 30, true),
+        ("2026-06-01", "2026-03-23", "2026-05-31", 70, 13, "2026-06-01", "2026-09-13", 105, 16, true),
         ("2026-07-08", "2026-05-26", "2026-07-07", 43, 0, "2026-07-08", "2026-09-13", 68, 2, true),
         ("2026-07-22", "2026-04-08", "2026-07-21", 105, 11, "2026-07-22", "2026-09-13", 54, 4, true),
         ("2026-07-23", "2026-06-22", "2026-07-22", 31, 0, "2026-07-23", "2026-09-13", 53, 1, true),
@@ -4583,7 +4585,7 @@ fn 交代の前後の接触が別の数え方と一致する() {
             .map(|&(k, n)| (k.to_string(), n))
             .collect();
     assert_eq!(rows_by, want_rows);
-    assert_eq!(sums, [7017, 792, 25058, 3709]);
+    assert_eq!(sums, [7017, 715, 25058, 3090]);
     assert_eq!(lost, [27472, 1092, 23657, 9940, 0, 16189]);
 }
 
@@ -6295,7 +6297,7 @@ fn team_status_matches_today_and_board() {
         flags2_in_cands,
         "注意2つ以上の合計が今日動く先の候補（注意2つ以上）と違う"
     );
-    assert_eq!(today["meta"]["n_hit"], 251);
+    assert_eq!(today["meta"]["n_hit"], 245);
     let sum = |k: &str| rows.iter().map(|r| r[k].as_u64().unwrap()).sum::<u64>();
     assert_eq!(
         sum("n_active") + st["meta"]["unknown"]["n_active"].as_u64().unwrap(),
@@ -6606,8 +6608,8 @@ fn act_view_diff_counts_on_fixture() {
     };
     // (新しい件数, 前の件数, 残った, 外れた, 入った)
     let want = [
-        ("top", 35, 26, 26, 0, 9),
-        ("silent", 68, 107, 68, 39, 0),
+        ("top", 34, 26, 26, 0, 8),
+        ("silent", 57, 107, 46, 61, 11),
         ("no_mtg", 11, 104, 11, 93, 0),
     ];
     for (k, n, old, kept, dropped, added) in want {
@@ -6651,7 +6653,8 @@ fn act_view_diff_counts_on_fixture() {
     let r = get("mtg_risk");
     assert!(r["old"].is_null());
     assert_eq!(r["n"], 0);
-    // 外れた理由の内訳（fixture）。接触90日超: 開始前 8・MTG を含めると90日以内 31
+    // 外れた理由の内訳（fixture）。接触90日超: 開始前 8・MTG と付け直した接触を含めると90日以内 37・
+    // 接触は無いが契約を始めて30日たっていない 16
     let reasons = |k: &str, pat: &str| {
         get(k)["old"]["dropped_rows"]
             .as_array()
@@ -6661,7 +6664,8 @@ fn act_view_diff_counts_on_fixture() {
             .count()
     };
     assert_eq!(reasons("silent", "契約開始前"), 8);
-    assert_eq!(reasons("silent", "90日以内"), 31);
+    assert_eq!(reasons("silent", "90日以内"), 37);
+    assert_eq!(reasons("silent", "契約を始めて30日たっていない"), 16);
     // 初回MTG無し: 立ち上がり期 38・メール由来の実施日がある 55
     assert_eq!(reasons("no_mtg", "立ち上がり期"), 38);
     assert_eq!(reasons("no_mtg", "メール由来"), 55);
@@ -7466,10 +7470,10 @@ fn team_without_audit_keeps_counts_and_omits_comparison() {
     assert_eq!(team, before);
     assert!(team["comparison"].is_null());
     assert_eq!(team["status"]["meta"]["n_active"], 594);
-    assert_eq!(team["status"]["meta"]["n_flags2"], 243);
-    // チームの注意2つ以上は243件。売上回数未取得の今日の候補は満足度だけ8件を加えた251件。
+    assert_eq!(team["status"]["meta"]["n_flags2"], 237);
+    // チームの注意2つ以上は237件。売上回数未取得の今日の候補は満足度だけ8件を加えた245件。
     let today = build_today_board(&sh, fixture_day());
-    assert_eq!(today["meta"]["n_hit"], 251);
+    assert_eq!(today["meta"]["n_hit"], 245);
     assert_eq!(
         team["status"]["meta"]["n_flags2"].as_u64().unwrap() as usize,
         today["candidates"]
@@ -7562,7 +7566,7 @@ fn team_unattended_counts_overlapping_flags_once_per_deal() {
                 "sample-c",
                 "x",
                 "(新規)",
-                "2026-09-17",
+                "2026-08-01",
                 "2027-03-31",
                 "TRUE",
             ],
@@ -8166,6 +8170,197 @@ fn 初回契約は売上回数で決まる() {
         .unwrap()
         .iter()
         .all(|r| !r["reason"].as_str().unwrap().contains("初回契約ではない")));
+}
+
+/// 接触は、その日に動いていた契約の接触として数える。一覧・注意・案件の詳細で同じ付け先になる。
+#[test]
+fn 接触は契約期間で付け直して数える() {
+    let day = super::date10("2026-06-20").unwrap();
+    let mut sh = trend_tiny("2026-06-20");
+    sh.deal = tiny(
+        &[
+            "deal_id",
+            "kyoten_key",
+            "contract_start_date",
+            "contract_expiration_date",
+            "is_active",
+        ],
+        &[
+            &["old", "A", "2026-05-01", "2026-06-09", "TRUE"],
+            &["new", "A", "2026-06-10", "2026-12-09", "TRUE"],
+            &["over", "B", "2026-05-01", "2026-06-10", "TRUE"],
+            &["blank", "C", "", "", "TRUE"],
+            &["day29", "D", "2026-05-22", "2026-11-21", "TRUE"],
+            &["day30", "E", "2026-05-21", "2026-11-20", "TRUE"],
+            &["no_start", "F", "", "", "TRUE"],
+        ],
+    );
+    sh.mtg = tiny(&["deal_id", "開催日"], &[]);
+    sh.call = tiny(
+        &["deal_id", "ts", "duration_sec", "call_id"],
+        &[
+            &["new", "2026-06-05", "61", "1"], // 前の契約の期間の電話が、更新後の契約に付いている
+            &["over", "2026-06-15", "61", "2"], // 満了日を過ぎても稼働中の契約の、満了後の電話
+            &["over", "2026-06-25", "61", "3"], // 基準日より後
+            &["over", "2026-04-20", "61", "4"], // 契約の開始前
+            &["blank", "2026-06-01", "61", "5"], // 契約の期間が分からない
+        ],
+    );
+    let rows = super::routes::deal_rows(&sh, day).0;
+    let row = |id: &str| rows.iter().find(|r| r["deal_id"] == id).unwrap();
+    let got = |id: &str| {
+        (
+            row(id)["n_contact"].as_u64(),
+            row(id)["days_since_contact"].as_i64(),
+        )
+    };
+    assert_eq!(got("old"), (Some(1), Some(15)));
+    assert_eq!(got("new"), (Some(0), None));
+    assert_eq!(got("over"), (Some(1), Some(5)));
+    assert_eq!(got("blank"), (Some(1), Some(19)));
+    let flags = |id: &str| row(id)["flags"].to_string();
+    // 接触が無くても、契約を始めて30日たつまで（と開始日が分からない契約）は注意を付けない
+    for (id, has) in [
+        ("new", false),
+        ("day29", false),
+        ("day30", true),
+        ("no_start", false),
+    ] {
+        assert_eq!(got(id), (Some(0), None), "{id}");
+        assert_eq!(flags(id).contains("接触の記録が無い"), has, "{id}");
+    }
+    assert!(!flags("old").contains("接触") && !flags("over").contains("接触"));
+}
+
+/// 同じ通話・同じ MTG が前後 2 つの契約の取引に付いていても、付け直した契約に 1 回だけ数える。
+#[test]
+fn 前後の契約に付いた同じ接触は一回だけ数える() {
+    let day = super::date10("2026-06-20").unwrap();
+    let mut sh = trend_tiny("2026-06-20");
+    sh.deal = tiny(
+        &[
+            "deal_id",
+            "kyoten_key",
+            "contract_start_date",
+            "contract_expiration_date",
+            "is_active",
+        ],
+        &[
+            &["old", "A", "2026-05-01", "2026-06-09", "TRUE"],
+            &["new", "A", "2026-06-10", "2026-12-09", "TRUE"],
+        ],
+    );
+    sh.call = tiny(
+        &["deal_id", "ts", "duration_sec", "call_id"],
+        &[
+            &["old", "2026-05-20", "61", "1"],
+            &["new", "2026-05-20", "61", "1"], // 同じ通話が新しい契約にも付いている
+            &["new", "2026-05-20", "61", "2"], // 同じ日の別の通話
+            &["old", "2026-06-15", "61", "3"],
+            &["new", "2026-06-15", "61", "3"], // 新しい契約の期間の通話
+        ],
+    );
+    sh.mtg = tiny(
+        &["deal_id", "開催日", "録画UUID"],
+        &[
+            &["old", "2026-05-25", "r1"],
+            &["new", "2026-05-25", "r1"], // 同じ録画
+            &["old", "2026-05-25", "r2"], // 同じ日の別の録画
+        ],
+    );
+    // 録画のある同じ日の MTG が、Zoom の開催記録では新しい契約に付いている
+    sh.zoom_mtg = tiny(
+        &["deal_id", "date", "kind"],
+        &[
+            &["new", "2026-05-25", "実施"],
+            &["new", "2026-05-28", "実施"],
+            &["old", "2026-05-28", "実施"],
+        ],
+    );
+    let rows = super::routes::deal_rows(&sh, day).0;
+    let n = |id: &str| rows.iter().find(|r| r["deal_id"] == id).unwrap()["n_contact"].clone();
+    // 前の契約: 通話 1・2、MTG r1・r2、5/28 の MTG。新しい契約: 通話 3
+    assert_eq!(
+        (n("old"), n("new")),
+        (serde_json::json!(5), serde_json::json!(1))
+    );
+}
+
+/// 「接触の推移」も、同じ通話・同じ MTG は1つの契約に1回だけ数える。
+/// 付け直した数（`moved`）と、付け先を決められなかった数も二重にしない。
+#[test]
+fn 接触の推移も前後の契約に付いた同じ接触は一回だけ数える() {
+    let day = super::date10("2026-06-20").unwrap();
+    let mut sh = trend_tiny("2026-06-20");
+    sh.deal = tiny(
+        &[
+            "deal_id",
+            "kyoten_key",
+            "contract_kind",
+            "contract_start_date",
+            "contract_expiration_date",
+            "is_active",
+        ],
+        &[
+            &["old", "A", "(新規)", "2026-05-01", "2026-06-09", "TRUE"],
+            &["new", "A", "継続", "2026-06-10", "2026-12-09", "TRUE"],
+            // 契約期間の重なる本体の契約が2件ある拠点と、そのオプション契約2件
+            &["b1", "B", "(新規)", "2026-05-01", "2026-12-31", "TRUE"],
+            &["b2", "B", "継続", "2026-05-01", "2026-12-31", "TRUE"],
+            &["o1", "B", "求人追加", "2026-05-01", "2026-12-31", "TRUE"],
+            &["o2", "B", "求人追加", "2026-05-01", "2026-12-31", "TRUE"],
+        ],
+    );
+    sh.owner_hist = tiny(
+        &["date", "owner", "retired", "deal_id"],
+        &[
+            &["2026-01-01", "E", "FALSE", "old"],
+            &["2026-01-01", "E", "FALSE", "new"],
+            &["2026-01-01", "G", "FALSE", "b1"],
+            &["2026-01-01", "G", "FALSE", "b2"],
+        ],
+    );
+    sh.call = tiny(
+        &["deal_id", "ts", "duration_sec", "call_id"],
+        &[
+            &["new", "2026-05-20", "61", "1"], // 同じ通話が新しい契約にも付いている
+            &["old", "2026-05-20", "61", "1"],
+            &["new", "2026-05-20", "61", "2"], // 新しい契約にだけ付いた、同じ日の別の通話
+            &["old", "2026-06-15", "61", "3"],
+            &["new", "2026-06-15", "61", "3"], // 新しい契約の期間の通話
+            &["o1", "2026-05-21", "61", "8"],  // どちらの契約か決められない同じ通話
+            &["o2", "2026-05-21", "61", "8"],
+            &["o1", "2026-05-22", "61", "9"], // b1 で数えるので、決められなかった数に入れない
+            &["b1", "2026-05-22", "61", "9"],
+        ],
+    );
+    sh.mtg = tiny(
+        &["deal_id", "開催日", "録画UUID"],
+        &[
+            &["old", "2026-05-25", "r1"],
+            &["new", "2026-05-25", "r1"], // 同じ録画
+            &["old", "2026-05-25", "r2"], // 同じ日の別の録画
+        ],
+    );
+    sh.zoom_mtg = tiny(
+        &["deal_id", "date", "kind"],
+        &[
+            &["new", "2026-05-25", "実施"], // 録画のある同じ日の MTG
+            &["new", "2026-05-28", "実施"],
+            &["old", "2026-05-28", "実施"],
+        ],
+    );
+    let v = build_contact_trend(&sh, day);
+    let june = super::contact_trend::N_MONTHS - 1;
+    let n = |who: &str, i: usize| row_of(&v, "month", who)["cells"][i]["contacts"].clone();
+    // 5月: 通話 1・2、MTG r1・r2、5/28 の MTG。6月: 通話 3
+    assert_eq!(n("E", june - 1), 5);
+    assert_eq!(n("E", june), 1);
+    assert_eq!(n("G", june - 1), 1);
+    // 付け直したのは、新しい契約にだけ付いていた通話 2 だけ
+    assert_eq!(v["month"]["moved"][june - 1], 1);
+    assert_eq!(v["month"]["moved"][june], 0);
+    assert_eq!(v["meta"]["n_ambiguous"], 1);
 }
 
 #[test]

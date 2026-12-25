@@ -17,8 +17,8 @@ last_email?: string | null, last_mtg: string | null, mtg_status: 'ready' | 'outs
  */
 applications_out_of_scope: boolean, recent_application_ids: Array<string> | null, previous_application_ids: Array<string> | null, unknown_application_ids: Array<string> | null, previous_applications: number | null, applications_change: number | null, interviews: number | null, hires: number | null, target: number | null, achievement: number | null, cpa: number | null, amount: number | null, first_contract: boolean, contract_count: number | null, recontract: boolean, launch: Launch, listing_count: number | null, zero_applicants: boolean, 
 /**
- * 契約開始から30日が過ぎていない（開始日が今日より後も含む）。「接触の記録が無い」と同じ境目。
- * 開始日が空なら false。案件一覧の「応募ゼロの案件」には出さない。
+ * 契約開始から30日が過ぎていない（開始日が今日より後も含む）。「接触の記録が無い」と同じ境目
+ * （`cs_dashboard::contact_early`）。開始日が空なら false。案件一覧の「応募ゼロの案件」には出さない。
  */
 onboarding: boolean, 
 /**

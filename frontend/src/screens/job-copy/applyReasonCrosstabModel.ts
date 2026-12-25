@@ -15,9 +15,11 @@ export interface ApplyReasonRow {
   occupation_status: OccupationStatus;
   selections: { source_property: string; label: string }[];
   texts: { source_property: string; text: string }[];
+  /** 電話ヒアリングの選択式・社数の答え（古い応答には無い） */
+  hearing?: { field: string; options: string[] }[];
 }
 export interface ApplyReasonPeriod { months: number; since: string; total: number | null; with_reason: number }
-export interface ApplyReasonReport { today: string; options: string[]; periods: ApplyReasonPeriod[]; occupation_groups: string[]; rows: ApplyReasonRow[] }
+export interface ApplyReasonReport { today: string; options: string[]; periods: ApplyReasonPeriod[]; occupation_groups: string[]; hearing_fields?: string[]; hearing_unavailable?: boolean; rows: ApplyReasonRow[] }
 export interface ApplyReasonResponse {
   status: 'ready' | 'preparing' | 'failed';
   built_at?: string | null; refreshing?: boolean; stale?: boolean; refresh_failed?: boolean;

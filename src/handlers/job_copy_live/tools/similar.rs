@@ -159,7 +159,7 @@ struct Item<'a> {
     pay: Option<(&'static str, f64)>,
 }
 
-fn region(pref: &str) -> Option<&'static str> {
+pub(super) fn region(pref: &str) -> Option<&'static str> {
     const REGIONS: [(&str, &str); 6] = [
         (
             "北海道・東北",

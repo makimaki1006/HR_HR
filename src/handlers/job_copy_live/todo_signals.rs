@@ -8,13 +8,6 @@ pub(super) const EXPIRATION_DAYS: i64 = 60;
 /// 接触が空いている: 最後の接触からこの日数を**超えた**とき（31日以上）。危ない案件の名札
 /// 「接触が30日を超えて空いている」（`cs_dashboard::routes`、`days_since > 30`）と同じ境目にする。
 pub(super) const CONTACT_GAP_DAYS: i64 = 30;
-/// 接触の記録が無いと言うのは、契約開始からこの日数が過ぎてから（立ち上がり直後は言わない）。
-const NO_CONTACT_START_DAYS: i64 = 30;
-/// 契約開始から `NO_CONTACT_START_DAYS` 日が過ぎたか（開始日が空なら false）。
-/// 「接触の記録が無い」の印と、案件一覧の「応募ゼロの案件」から立ち上がり直後の案件を外すときに使う。
-pub(super) fn no_contact_due(start: Option<NaiveDate>, today: NaiveDate) -> bool {
-    start.is_some_and(|start| (today - start).num_days() >= NO_CONTACT_START_DAYS)
-}
 const APPLICATION_DAYS: i64 = 14;
 const FIRST_CONTRACT_TARGETS: [(i64, usize); 2] = [(30, 5), (60, 10)];
 
@@ -204,7 +197,7 @@ pub(super) fn reasons(
             "contact",
             format!("最後の接触から {} 日", (today - last).num_days()),
         ),
-        Contact::Last(None) if no_contact_due(start, today) => {
+        Contact::Last(None) if crate::handlers::cs_dashboard::no_contact_due(start, today) => {
             add("contact", "接触の記録が無い".into())
         }
         _ => {}

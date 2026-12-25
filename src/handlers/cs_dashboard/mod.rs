@@ -983,7 +983,7 @@ pub async fn load_call_summary(
 
 // ---------------------------------------------------------------- 接触
 
-/// 取引ごとの接触日（昇順）。
+/// 接触 1 件。
 ///
 /// 🔴 **接触 = MTG または60秒超の通話。メールは数えない。**
 /// 既存の `deal_contact_rollup.json` は使わない。あれの `last_contact_at_post` は
@@ -992,6 +992,80 @@ pub async fn load_call_summary(
 ///
 /// 🔴 **接触は検知にだけ使う。処方には使わない。** 中盤の接触急増は「火消し」で、
 /// 結果が原因より後に来ている。「接触が減っているから増やせ」とはこの検証からは言えない。
+struct ContactRow<'a> {
+    deal: &'a str,
+    day: NaiveDate,
+    is_call: bool,
+    /// 通話は `call_id`、MTG は録画の番号。無ければ空（Zoom の開催記録から足した MTG など）
+    key: &'a str,
+}
+
+fn call_contacts(call: &SheetData) -> impl Iterator<Item = ContactRow<'_>> {
+    call.rows.iter().filter_map(|row| {
+        let deal = call.get(row, "deal_id");
+        let secs = opt_num(call.get(row, "duration_sec")).unwrap_or(0.0);
+        if secs <= CONTACT_SEC || deal.is_empty() {
+            return None;
+        }
+        Some(ContactRow {
+            deal,
+            day: call_date_jst(call.get(row, "ts"))?,
+            is_call: true,
+            key: call.get(row, "call_id").trim(),
+        })
+    })
+}
+
+fn mtg_contacts(mtg: &SheetData) -> impl Iterator<Item = ContactRow<'_>> {
+    mtg.rows.iter().filter_map(|row| {
+        // 🔴 取引に紐づかない MTG は数えられない。実測で 2,500件中 376件（15.0%）。
+        //    法人だけでは拠点の違う取引を分けられないので、ここでは捨てる。
+        let deal = mtg.get(row, "deal_id");
+        if deal.is_empty() {
+            return None;
+        }
+        Some(ContactRow {
+            deal,
+            day: date10(mtg.get(row, "開催日"))?,
+            is_call: false,
+            key: mtg.get(row, "録画UUID").trim(),
+        })
+    })
+}
+
+/// 接触の行。番号のある行を先に並べる（番号の無い MTG は、同じ日の MTG が無いときだけ数えるため）。
+fn contact_rows<'a>(call: &'a SheetData, mtg: &'a SheetData) -> Vec<ContactRow<'a>> {
+    let mut rows: Vec<ContactRow> = call_contacts(call).chain(mtg_contacts(mtg)).collect();
+    rows.sort_by_key(|c| c.key.is_empty());
+    rows
+}
+
+/// 同じ接触を、1 つの契約に 1 回だけ数えるための控え（契約ごとの接触と「接触の推移」が共通で使う）。
+///
+/// 同じ通話が前後 2 つの契約の取引に付いていることがあり、付け直すと同じ契約に集まる。
+/// MTG も同じ録画は 1 回。録画の番号が無い MTG は、同じ契約・同じ日の MTG があれば数えない
+/// （`factual_mtg` と同じ決まり）。行は `contact_rows` の並び（番号のある行が先）で渡す。
+#[derive(Default)]
+struct ContactOnce<'a> {
+    /// 数え終わった (付け先, 通話か, 番号)
+    seen: HashSet<(&'a str, bool, &'a str)>,
+    /// MTG があった (付け先, 日)
+    mtg_days: HashSet<(&'a str, NaiveDate)>,
+}
+
+impl<'a> ContactOnce<'a> {
+    /// 付け先 `to` で、この接触を数えるのが初めてか。
+    fn first(&mut self, to: &'a str, c: &ContactRow<'a>) -> bool {
+        let first_mtg_of_day = !c.is_call && self.mtg_days.insert((to, c.day));
+        if c.key.is_empty() {
+            c.is_call || first_mtg_of_day
+        } else {
+            self.seen.insert((to, c.is_call, c.key))
+        }
+    }
+}
+
+/// 取引ごとの接触日（昇順）。接触の定義は `ContactRow`。
 pub fn contacts_by_deal(
     call: &SheetData,
     mtg: &SheetData,
@@ -999,39 +1073,86 @@ pub fn contacts_by_deal(
     let mut by: HashMap<String, Vec<NaiveDate>> = HashMap::new();
     let mut n_call = 0usize;
     let mut n_mtg = 0usize;
-
-    for row in &call.rows {
-        let secs = opt_num(call.get(row, "duration_sec")).unwrap_or(0.0);
-        if secs <= CONTACT_SEC {
-            continue;
-        }
-        let deal = call.get(row, "deal_id");
-        if deal.is_empty() {
-            continue;
-        }
-        if let Some(d) = call_date_jst(call.get(row, "ts")) {
-            by.entry(deal.to_string()).or_default().push(d);
+    for c in call_contacts(call).chain(mtg_contacts(mtg)) {
+        by.entry(c.deal.to_string()).or_default().push(c.day);
+        if c.is_call {
             n_call += 1;
-        }
-    }
-
-    for row in &mtg.rows {
-        // 🔴 取引に紐づかない MTG は数えられない。実測で 2,500件中 376件（15.0%）。
-        //    法人だけでは拠点の違う取引を分けられないので、ここでは捨てる。
-        let deal = mtg.get(row, "deal_id");
-        if deal.is_empty() {
-            continue;
-        }
-        if let Some(d) = date10(mtg.get(row, "開催日")) {
-            by.entry(deal.to_string()).or_default().push(d);
+        } else {
             n_mtg += 1;
         }
     }
-
     for v in by.values_mut() {
         v.sort();
     }
     (by, n_call, n_mtg)
+}
+
+/// 「接触の記録が無い」と言うのは、契約の開始からこの日数がたってから（始めたばかりの契約には言わない）。
+/// コンサルKPIの注意と案件管理の「接触」のタグが同じ判定を使う（2026-12-25 オーナー決定）。
+const NO_CONTACT_START_DAYS: i64 = 30;
+
+/// 接触が 1 件も無い契約に「接触の記録が無い」を出してよいか。開始日が分からない契約には出さない。
+pub(crate) fn no_contact_due(start: Option<NaiveDate>, today: NaiveDate) -> bool {
+    start.is_some_and(|start| (today - start).num_days() >= NO_CONTACT_START_DAYS)
+}
+
+/// 契約が始まる前か、始めて `NO_CONTACT_START_DAYS` 日たっていない（接触が無くても、まだ何も言えない）。
+pub(crate) fn contact_early(start: Option<NaiveDate>, today: NaiveDate) -> bool {
+    start.is_some() && !no_contact_due(start, today)
+}
+
+/// 接触を、その日に動いていた契約の接触として数え直す (一覧・注意・接触率・案件管理が共通で使う)。
+///
+/// 付け先の決まりは「接触の推移」「案件の詳細」と同じ `contact_trend::AttachIndex`。
+/// 更新した契約に付いた前の契約の期間の電話は前の契約へ、オプションに付いた電話は本体の契約へ移す。
+/// 契約の開始前で動いていた契約が無い接触と、付け先を 1 つに決められない接触は数えない。
+/// 次の 2 つは、付いている取引の接触のまま数える (接触が無いように見せないため)。
+/// - 契約の開始日か満了日が空、または取引の一覧にまだ無く、期間が分からない取引
+/// - 満了日より後の接触 (満了日を過ぎても稼働中の取引)
+///
+/// 基準日より後の日付は数えない。
+///
+/// 同じ通話・同じ MTG は、1 つの契約に 1 回だけ数える（`ContactOnce`）。
+pub(crate) fn contract_contacts(
+    deal: &SheetData,
+    call: &SheetData,
+    mtg: &SheetData,
+    today: NaiveDate,
+) -> HashMap<String, Vec<NaiveDate>> {
+    use contact_trend::Target;
+    let all = deals_all_of(deal);
+    let main = deals_of(deal);
+    let (spans, _) = contact_trend::main_spans(&main);
+    let ends: HashMap<&str, NaiveDate> = spans.iter().map(|&(id, _, end)| (id, end)).collect();
+    let options: HashSet<&str> = all
+        .iter()
+        .filter(|d| d.is_excluded())
+        .map(|d| d.id.as_str())
+        .collect();
+    let index = contact_trend::AttachIndex::new(&all, &spans);
+    let mut out: HashMap<String, Vec<NaiveDate>> = HashMap::new();
+    let mut once = ContactOnce::default();
+    let rows = contact_rows(call, mtg);
+    for c in rows.iter().filter(|c| c.day <= today) {
+        let to = match index.target(c.deal, c.day) {
+            Target::Own => c.deal,
+            Target::Moved(to) => to,
+            Target::Ambiguous => continue,
+            Target::Dropped
+                if !options.contains(c.deal) && ends.get(c.deal).is_none_or(|end| c.day > *end) =>
+            {
+                c.deal
+            }
+            Target::Dropped => continue,
+        };
+        if once.first(to, c) {
+            out.entry(to.to_string()).or_default().push(c.day);
+        }
+    }
+    for days in out.values_mut() {
+        days.sort();
+    }
+    out
 }
 
 /// `yyyy-MM-dd…` の先頭10文字だけ見る。時刻とタイムゾーンは落とす。
