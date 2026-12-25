@@ -389,6 +389,40 @@ async fn similar_relaxes_in_order_and_refuses_when_few() {
     ));
 }
 
+/// 「林土木」のような短い会社名は会社として探す。一覧に無ければ会社名のまま 0 件にし、
+/// 求人のある職種の言葉（「軽配送」）が会社名として返ったときだけ、職種に直す。
+#[tokio::test]
+async fn short_company_names_with_job_words_are_searched_as_companies() {
+    let mut named = deal("801", "a", "2026-01-01", 150);
+    named.name = Some("林土木".into());
+    let mut light = job("2", &["802"], "280000", 1, 0);
+    light.title = Some("軽配送".into());
+    let s = service(
+        vec![job("1", &["801"], "280000", 1, 0), light],
+        vec![named, deal("802", "a", "2026-01-01", 150)],
+        vec![app("91", "1", 0, "done"), app("92", "2", 0, "done")],
+    )
+    .await;
+    for (word, want) in [
+        ("林土木", vec!["1"]),
+        ("東鉄筋", vec![]),
+        ("軽配送", vec!["2"]),
+    ] {
+        let query = AppliedQuery {
+            company: Some(word.into()),
+            ..Default::default()
+        };
+        let a = applied::run(&s, &query, "").await.unwrap();
+        let ids: Vec<&str> = a.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, want, "{word}");
+        let as_company = a
+            .conditions
+            .iter()
+            .any(|c| c.contains(&format!("会社名か取引名に「{word}」")));
+        assert_eq!(as_company, word != "軽配送", "{:?}", a.conditions);
+    }
+}
+
 /// 求人が同じ会社の別の契約に付いていれば、その契約を候補に出す。
 #[tokio::test]
 async fn similar_offers_the_sister_contract_that_has_the_listings() {
