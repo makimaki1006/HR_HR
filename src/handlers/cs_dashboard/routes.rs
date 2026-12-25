@@ -1008,6 +1008,9 @@ fn efficiency(deals: &[Deal], act: &[&Deal]) -> Value {
 ///   - 記録はあるが契約後がゼロ … **赤のまま**（いちばん拾うべきもの）
 pub(super) fn risk(
     act: &[&Deal],
+    // 取引に付いている接触 (`contacts_by_deal`)。記録が 1 つも無いかを見る
+    raw: &HashMap<String, Vec<NaiveDate>>,
+    // その契約の接触 (`contract_contacts`)。最後の接触の日を見る
     contacts: &HashMap<String, Vec<NaiveDate>>,
     today: NaiveDate,
     contacts_known: bool,
@@ -1021,7 +1024,9 @@ pub(super) fn risk(
     for d in act {
         let start = date10(&d.contract_start_date);
         let all = contacts.get(&d.id);
-        let n_contact = all.map(|v| v.len()).unwrap_or(0);
+        let n_contact = all
+            .map_or(0, Vec::len)
+            .max(raw.get(&d.id).map_or(0, Vec::len));
         let last_post = match (all, start) {
             (Some(v), Some(st)) => v.iter().filter(|x| **x >= st).max().copied(),
             _ => None,
@@ -1107,7 +1112,7 @@ pub(super) fn risk(
         "n_act": act.len(),
         "ax3": {
             "白": a3.0, "赤": a3.1, "未測定": a3.2,
-            "rule": "契約後の最終接触から30日超。接触＝MTG または60秒超の通話（メールは数えない）",
+            "rule": "契約後の最終接触から30日超。接触＝MTG または60秒超の通話（メールは数えない）。その契約の期間の接触だけを数えます（前の契約の接触は前の契約に数えます）",
         },
         "ax4": {
             "白": a4.0, "赤": a4.1, "未測定": a4.2,
@@ -1131,7 +1136,9 @@ pub fn build_outcome(sheets: &Sheets, today: NaiveDate) -> Value {
     let deals = deals_of(&sheets.deal);
     let act: Vec<&Deal> = deals.iter().filter(|d| d.is_active).collect();
     let all: Vec<&Deal> = deals.iter().collect();
-    let (contacts, n_call, n_mtg) = contacts_by_deal(&sheets.call, &sheets.factual_mtg());
+    let (raw, n_call, n_mtg) = contacts_by_deal(&sheets.call, &sheets.factual_mtg());
+    let contacts =
+        super::contract_contacts(&sheets.deal, &sheets.call, &sheets.factual_mtg(), today);
 
     json!({
         "meta": {
@@ -1143,13 +1150,13 @@ pub fn build_outcome(sheets: &Sheets, today: NaiveDate) -> Value {
         "contact_source": {
             "calls_over_threshold": n_call,
             "mtgs_linked": sheets.contact_count(n_mtg),
-            "deals_with_contact": sheets.contact_count(contacts.len()),
+            "deals_with_contact": sheets.contact_count(raw.len()),
             "threshold_sec": super::CONTACT_SEC,
         },
         "goal_all": goal_of(&all),
         "goal_act": goal_of(&act),
         "efficiency": efficiency(&deals, &act),
-        "risk": risk(&act, &contacts, today, sheets.contacts_known()),
+        "risk": risk(&act, &raw, &contacts, today, sheets.contacts_known()),
     })
 }
 
@@ -1218,6 +1225,8 @@ fn nps_low(
             "n_contact": sheets.contact_count(n_contact),
             // 接触の記録が1つも無いものは別に立てる（赤ではなく未測定）
             "no_contact_record": sheets.contacts_known().then_some(n_contact == 0),
+            "contact_early": super::contact_early(date10(&d.contract_start_date), today),
+            "not_started": date10(&d.contract_start_date).is_some_and(|st| st > today),
         }));
     }
     rows.sort_by(|a, b| {
@@ -1394,7 +1403,8 @@ pub fn build_focus(sheets: &Sheets, today: NaiveDate) -> Value {
     let deals = deals_of(&sheets.deal);
     let act: Vec<&Deal> = deals.iter().filter(|d| d.is_active).collect();
     let cust = customers_of(&sheets.customer);
-    let (contacts, _, _) = contacts_by_deal(&sheets.call, &sheets.factual_mtg());
+    let contacts =
+        super::contract_contacts(&sheets.deal, &sheets.call, &sheets.factual_mtg(), today);
     let nps = latest_nps(&sheets.history);
 
     json!({
@@ -3130,7 +3140,8 @@ pub fn build_consultants(sheets: &Sheets, today: NaiveDate) -> Value {
     let act: Vec<&Deal> = deals.iter().filter(|d| d.is_active).collect();
     let who = consultant_of(&sheets.owner_hist);
     let focus = focus_of(&sheets.customer);
-    let (contacts, _, _) = contacts_by_deal(&sheets.call, &sheets.factual_mtg());
+    let contacts =
+        super::contract_contacts(&sheets.deal, &sheets.call, &sheets.factual_mtg(), today);
     let nps = latest_nps(&sheets.history);
 
     struct Agg {
@@ -3236,6 +3247,7 @@ pub fn build_consultants(sheets: &Sheets, today: NaiveDate) -> Value {
             "all_cached": sheets.all_cached,
         },
         "contact_rule": "接触 ＝ MTG または60秒超の通話（メールは数えない）。\
+    その契約の期間の接触だけを数えます（前の契約の接触は前の契約に数えます）。\
     接触率 ＝ 接触があった月 ÷（案件 × 経過月）。件数ではなく率で見るのは、\
     件数だと持ち案件が多い人ほど大きく出て、手が回っているかが分からなくなるため",
         "small_n_rule": format!(
@@ -3258,6 +3270,9 @@ pub fn build_consultants(sheets: &Sheets, today: NaiveDate) -> Value {
 
 /// 名札「接触が30日を超えて空いている」。文字は `deal_rows` の名札そのもの
 const FLAG_CONTACT_GAP30: &str = "接触が30日を超えて空いている";
+/// 接触の記録が無いのに注意を付けていない理由（`no_contact_due`）
+const NO_CONTACT_EARLY: &str =
+    "接触の記録は無いが、契約を始めて30日たっていない（か開始日が空の）ため注意を付けていない";
 /// 見方「最優先」の金額の線。前の成果とリスクの軸（満了60日以内 かつ 50万円以上）と同じ
 const ACT_TOP_MIN_AMOUNT: f64 = 500_000.0;
 /// 見方「接触が90日を超えて無い」の日数。前の電話の「沈黙している取引」（最後の接触から90日超）と同じ
@@ -3294,7 +3309,7 @@ pub(super) const ACT_VIEWS: [ActView; 7] = [
         key: "silent",
         label: "接触が90日を超えて無い",
         rule: "注意「接触の記録が無い」、または注意「接触が30日を超えて空いている」のうち最後の接触から90日を超える案件。\
-接触は MTG または60秒超の通話です（電話だけでは数えません）。契約開始前の案件は注意と同じく入れていません",
+接触は MTG または60秒超の通話です（電話だけでは数えません）。契約開始前の案件と、契約を始めたばかりで接触の記録が無い案件は、注意と同じく入れていません",
         old: Some("電話の「沈黙している取引」（60秒超の通話だけで数え、マーケ関連を外していた）"),
     },
     ActView {
@@ -3489,7 +3504,9 @@ pub(super) fn act_view_diff(
     let want = |k: &str| only.is_none_or(|o| o == k);
     let deals = deals_of(&sheets.deal);
     let act: Vec<&Deal> = deals.iter().filter(|d| d.is_active).collect();
-    let (contacts, _, _) = contacts_by_deal(&sheets.call, &sheets.factual_mtg());
+    let (raw, _, _) = contacts_by_deal(&sheets.call, &sheets.factual_mtg());
+    let contacts =
+        super::contract_contacts(&sheets.deal, &sheets.call, &sheets.factual_mtg(), today);
     let ids = |v: &Value| -> Vec<String> {
         v.as_array()
             .map(|a| {
@@ -3500,7 +3517,7 @@ pub(super) fn act_view_diff(
             .unwrap_or_default()
     };
     let old_top = if want("top") {
-        ids(&risk(&act, &contacts, today, sheets.contacts_known())["top"])
+        ids(&risk(&act, &raw, &contacts, today, sheets.contacts_known())["top"])
     } else {
         Vec::new()
     };
@@ -3539,11 +3556,10 @@ pub(super) fn act_view_diff(
                 }
                 if r["not_started"] == true {
                     why.push("契約開始前（接触の注意を立てない）".into());
+                } else if r["n_contact"] == 0 && !has_flag(r, TEAM_FLAG_NO_CONTACT) {
+                    why.push(NO_CONTACT_EARLY.into());
                 } else if !has_flag(r, TEAM_FLAG_NO_CONTACT) && !has_flag(r, FLAG_CONTACT_GAP30) {
-                    why.push(format!(
-                        "接触の注意が無い（{}。契約前の接触も数えるため）",
-                        contact_words()
-                    ));
+                    why.push(format!("接触の注意が無い（{}）", contact_words()));
                 }
                 if !matches!(r["amount"].as_f64(), Some(a) if a >= ACT_TOP_MIN_AMOUNT) {
                     why.push("金額が50万円未満か空".into());
@@ -3552,6 +3568,8 @@ pub(super) fn act_view_diff(
             "silent" => {
                 if r["not_started"] == true {
                     why.push("契約開始前（接触の注意を立てない）".into());
+                } else if r["n_contact"] == 0 {
+                    why.push(NO_CONTACT_EARLY.into());
                 } else {
                     why.push(format!("{}（90日以内）", contact_words()));
                 }
@@ -3672,7 +3690,8 @@ pub(super) fn deal_rows_uncached(sheets: &Sheets, today: NaiveDate) -> (Vec<Valu
     let act: Vec<&Deal> = deals.iter().filter(|d| d.is_active).collect();
     let who = consultant_of(&sheets.owner_hist);
     let focus = focus_of(&sheets.customer);
-    let (contacts, _, _) = contacts_by_deal(&sheets.call, &sheets.factual_mtg());
+    let contacts =
+        super::contract_contacts(&sheets.deal, &sheets.call, &sheets.factual_mtg(), today);
     let nps = latest_nps(&sheets.history);
     let series = super::series_of(&sheets.history);
     let until = today.format("%Y-%m").to_string();
@@ -3810,18 +3829,16 @@ pub(super) fn deal_rows_uncached(sheets: &Sheets, today: NaiveDate) -> (Vec<Valu
             flags.push("満了まで60日以内");
         }
         // 🔴 契約開始がまだ先なら「接触が無い」は当たり前。名札にしない
-        // 🔴 接触の記録が1つも無いものには名札を立てる（いまの仕様のまま）。
-        //    ④成果とリスクの3軸目はこれを「未測定」として赤にしないので、画面によって扱いが逆。
-        //    ただし電話の「沈黙している取引」は接触ゼロを先頭（いちばん拾うべきもの）に出し、
-        //    担当者一覧も「1案件でも接触ゼロなら拾いたい」としている。どちらに揃えるかは
-        //    ユーザーの判断待ち。一度ここで名札を外したが、方向を決めないまま
-        //    今日動く先（名札2本以上）から案件が落ちるので戻した
-        //    （fixture で開始済み・接触ゼロの稼働中は61件）。
-        //    開始日が空のものは「開始前」とは分からないので、開始済みと同じに扱う（N6）
+        // 🔴 接触の記録が1つも無いものには名札を立てる。ただし契約を始めて間もないもの（と開始日が空のもの）には
+        //    立てない。案件管理の「接触」のタグと同じ `no_contact_due`（2026-12-25 オーナー決定）。
+        //    ④成果とリスクの3軸目はこれを「未測定」として赤にしない。
+        //    接触はその契約の期間のものだけを数える（`contract_contacts`）
         if not_started || !sheets.contacts_known() {
             // 開始前、または Zoom の開催記録が未取得。ここでは接触の名札を立てない
         } else if n_contact == 0 {
-            flags.push("接触の記録が無い");
+            if super::no_contact_due(start, today) {
+                flags.push("接触の記録が無い");
+            }
         } else if matches!(days_since, Some(x) if x > 30) {
             flags.push("接触が30日を超えて空いている");
         }
@@ -3905,6 +3922,8 @@ pub(super) fn deal_rows_uncached(sheets: &Sheets, today: NaiveDate) -> (Vec<Valu
             "nps_month": np.map(|(m, _)| m.clone()),
             "days_since_contact": days_since,
             "n_contact": sheets.contact_count(n_contact),
+            // 始めて30日たっていない。接触が無くても画面は赤くせず「始まって30日未満」と出す
+            "contact_early": super::contact_early(start, today),
             // 🔴 現在値ではなくプロパティ履歴の最新。carry は「その月に書き換えが無い」
             "oubo": oubo.as_ref().map(|x| x.1), "oubo_carry": oubo.as_ref().map(|x| x.2),
             "mensetu": mensetu.as_ref().map(|x| x.1),

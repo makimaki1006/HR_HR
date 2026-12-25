@@ -64,6 +64,8 @@ export interface DealRow {
   nps?: number | null;
   nps_month?: string | null;
   n_contact?: number | null;
+  /** 契約の開始前か、始めて30日たっていない */
+  contact_early?: boolean;
   days_since_contact?: number | null;
   mtg_band?: string | null;
   mtg_days?: number | null;
@@ -477,7 +479,7 @@ export interface StageStayResponse {
 }
 export interface FocusResponse {
   meta: FreshMeta & { hubspot_portal_id?: string };
-  nps_low: { threshold: number; n: number; n_have_nps: number; n_act: number; coverage: number | null; dist: { v: number; n: number }[]; rows: { deal_id: string; name?: string | null; nps: number; nps_month: string; amount: number | null; days_to_expiry: number | null; n_contact: number | null }[]; note: string };
+  nps_low: { threshold: number; n: number; n_have_nps: number; n_act: number; coverage: number | null; dist: { v: number; n: number }[]; rows: { deal_id: string; name?: string | null; nps: number; nps_month: string; amount: number | null; days_to_expiry: number | null; n_contact: number | null; contact_early?: boolean; not_started?: boolean }[]; note: string };
   cpa: { worse: number; judged: number; skipped_censored: number; skipped_no_site: number; truncated?: boolean; rows: { site: string; site_name: string | null; prev: number; last: number; ratio: number | null; n_points: number }[]; note: string };
   mtg_layers: { n_act: number; both: number; only_recording: number; only_mail: number; neither: number; note: string };
   shape: { n_display: number; multi_site: number; ltv: BoxStats | null; multi_site_note: string };

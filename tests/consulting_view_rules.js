@@ -3477,7 +3477,7 @@ check("案件の詳細: 長文は先頭だけにして全文を表示で読め�
 /* ================================================================ 段1（2026-09-28、08_UIUX改善案の S-3） */
 check("S-3: 今日動く先の3表は9列（案件・注意・満足度・担当・段階・満了まで・最後の接触・最後のMTG・金額）で、注意が2列目", () => {
   const cols = run("TODAY_COLS.map((c) => c.t)");
-  ok(JSON.stringify(cols) === JSON.stringify(["案件", "注意", "満足度", "担当", "段階", "満了まで", "最後の接触", "最後のMTG", "金額"]),
+  ok(JSON.stringify(cols) === JSON.stringify(["案件", "注意", "満足度", "担当", "段階", "満了まで", "最後の接触（契約期間内）", "最後のMTG", "金額"]),
     "今日動く先の列が違う: " + cols.join(" / "));
   // 案件そのものは 15 列のまま。名札（並びの根拠）だけ案件名の隣へ
   ok(run("BOARD_COLS[1].k") === "n_flags", "案件そのものの注意の列が2列目でない");
@@ -5253,6 +5253,9 @@ check("前の画面名（今日動く先・案件そのもの・案件の契約�
 check("接触・MTG の記録が無い行を「していない」と読ませない（最後の接触・NPS の表・案件の詳細）", () => {
   const tc = run("touchCell({ n_contact: 0 })");
   ok(tc.includes("記録が見つからない") && !tc.includes("記録なし"), "最後の接触が「記録なし」のまま: " + tc);
+  const early = run("touchCell({ n_contact: 0, contact_early: true, not_started: false })");
+  ok(early.includes("始まって30日未満") && !early.includes("--hi") && !early.includes("見つからない"), "始めたばかりの契約の接触が赤い、または理由が無い: " + early);
+  ok(run("touchCell({ n_contact: 0, contact_early: true, not_started: true })").includes("開始前"), "開始前の契約の接触に「開始前」と出ない");
   const np = run('focusNpsTable({ rows: [{ deal_id: "1", name: "a", stage: "s", nps: 3, nps_month: "2026-08", amount: 1, days_to_expiry: 10, no_contact_record: true, n_contact: 0 }] })');
   ok(textOf(np).includes("記録が見つからない") && !textOf(np).includes("記録なし"), "NPS の表の接触の記録が「記録なし」のまま");
   const dn = textOf(run('detailNext({ deal: { stage: "s", start: "2026-01-01", expiration: "2026-12-31", amount: 1, flags: [] }, events: [], meta: { today: "2026-09-18" } })'));
@@ -5289,7 +5292,7 @@ check("09 の 3章 1: 今日の札「接触の記録が無い」は件数に対�
   const btn = kp.slice(kp.lastIndexOf("<button", i), kp.indexOf("</button>", i));
   ok(/class="kpi"/.test(btn), "札を赤（is-bad）などで塗っている（接触の記録が無いのは未測定。色で良し悪しを言わない）: " + btn.slice(0, 80));
   const tb = textOf(btn);
-  ok(/61\s*件/.test(tb) && tb.includes("開始済みの稼働中 590 件のうち（10.3%）") && tb.includes("開始前の契約は数えていません") && tb.includes("案件一覧で見る"),
+  ok(/61\s*件/.test(tb) && tb.includes("開始済みの稼働中 590 件のうち（10.3%）") && tb.includes("開始前の契約と、始めて30日たっていない契約には付けていません") && tb.includes("案件一覧で見る"),
     "件数・対象・率・開始前を数えていないこと・行き先が無い: " + tb);
   // 札の並び: 今日動く先 → 今週満了 → MTG途絶 → 接触の記録が無い（09 の 3章 1 の 2）。今日のコードは MTG 途絶の直後に置く
   ok(kp.indexOf("MTGが60日以上空いている") < i, "MTGが空いている期間より前に置いている");

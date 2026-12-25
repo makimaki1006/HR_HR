@@ -29,14 +29,14 @@ const HEAD: Record<DealColumn, string> = {
   months: '何ヶ月目',
   days_left: '満了まで',
   nps: '満足度',
-  contact: '最後の接触',
+  contact: '最後の接触（契約期間内）',
   mtg: '最後のMTG',
   amount: '金額',
   oubo: '応募',
   mensetu: '面接',
   syoudaku: '採用',
   goal: '採用目標に対して',
-  contact_rate: '接触率',
+  contact_rate: '接触率（契約期間内）',
   cpa: '採用単価',
   link: '案件管理',
 };
@@ -133,6 +133,8 @@ function Nps({ r }: { r: DealRow }) {
 }
 
 function Contact({ r }: { r: DealRow }) {
+  // 始めたばかりの契約は、接触が無くても赤くしない（注意も付けない）
+  if (r.n_contact === 0 && r.contact_early === true) return <span className="cv2-dim">{r.not_started === true ? '開始前' : '始まって30日未満'}</span>;
   if (r.n_contact === 0) return <b className="cv2-red">記録が見つからない</b>;
   const d = r.days_since_contact;
   if (d === null || d === undefined) return <span className="cv2-dim">{DASH}</span>;

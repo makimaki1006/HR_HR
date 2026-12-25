@@ -3773,7 +3773,7 @@ function renderTeam(D) {
   const low = pickLowContact(rows);
   if ((D.meta || {}).zoom_status !== "missing") h += '<p class="muted small">いま 40% 未満の担当者は ' + num(low.n) + ' 名です' + (low.n ? '（持ち案件 ' + num(low.deals) + ' 件）' : '') + '。対象が小さい ' + num(low.skipped) + ' 名は数えていません。</p>';
   if (C.meta && C.meta.owner_ties) h += '<p class="muted small">担当が割れている稼働中の案件が ' + num(C.meta.owner_ties) + ' 件。</p>';
-  h += '<p class="muted small">接触した月の割合 ＝ 接触があった月 ÷（持ち案件 × 経過月）。1件あたりの接触回数 ＝ その月の接触回数 ÷ その月の持ち案件数。接触 ＝ MTG または60秒超の通話。</p>';
+  h += '<p class="muted small">接触した月の割合 ＝ 接触があった月 ÷（持ち案件 × 経過月）。1件あたりの接触回数 ＝ その月の接触回数 ÷ その月の持ち案件数。接触 ＝ MTG または60秒超の通話。その契約の期間の接触だけを数えます（前の契約の接触は前の契約に数えます）。</p>';
 
   /* 表の決まりごとは表のすぐ下（2つの定義の説明の次）に置く。
      🔴 2026-09-29 検証（1440px）: 前は担当の交代の後ろ（全高 8,076px の末尾 y≈7,822）にあり、表（y≈656）から離れていた。
@@ -4025,7 +4025,7 @@ function focusNpsTable(n) {
     "</div>";
   h += scroll(table(
     [{ t: "取引", w: "l" }, { t: "ステージ", w: "s" }, { t: "満足度", n: 1 }, { t: "回答月" },
-     { t: "金額", n: 1 }, { t: "満了まで", n: 1 }, { t: "接触の記録", n: 1 }],
+     { t: "金額", n: 1 }, { t: "満了まで", n: 1 }, { t: "接触の記録（契約期間内）", n: 1 }],
     n.rows.slice(0, 200).map((r) => [
       /* 🔴 2026-09-28 UI/UX 改善 S-4: 文字だけで行き止まりだった（名前を覚えて案件の詳細の探す欄に打ち直す4手順）。
          データに deal_id があるので、案件そのものの表と同じ dealLink で詳細へ */
@@ -4038,7 +4038,7 @@ function focusNpsTable(n) {
       yen(r.amount),
       r.days_to_expiry == null ? DASH : num(r.days_to_expiry) + "日",
       /* 記録について言う（接触していないとは限らない）。案件一覧の「最後の接触」と同じ言い方 */
-      r.no_contact_record ? '<span class="n0">記録が見つからない</span>' : r.n_contact == null ? DASH : num(r.n_contact) + "件",
+      r.no_contact_record ? '<span class="n0">' + (r.not_started ? "開始前" : r.contact_early ? "始まって30日未満" : "記録が見つからない") + "</span>" : r.n_contact == null ? DASH : num(r.n_contact) + "件",
     ])), 420, n.rows.length);   /* 200 件で切るので元の件数を渡す（V12） */
   return h;
 }
@@ -5947,7 +5947,7 @@ function renderOutcome(D, id, part) {
   /* M-5: 取り決めだけの箱なので畳む。「接触は検知にだけ…処方には使いません」は畳まず summary に（keep）。
      担当者ごとの接触が「接触は検知専用です」を summary に残すのと揃える（2026-09-29 検証: 丸ごと畳まれていた）。
      節を分けたとき（part）は、接触を使うリスクの節の頭にだけ置く（同じ畳みを 2 回出さない） */
-  const defs = '<p class="muted small">接触 ＝ MTG または60秒超の通話。</p>';
+  const defs = '<p class="muted small">接触 ＝ MTG または60秒超の通話。その契約の期間の接触だけを数えます（前の契約の接触は前の契約に数えます）。</p>';
   if (part === "risk") return outcomeRisk(R, cs, sec("節", "リスク", id) + defs);
   let h = sec("節", part === "goal" ? "成果" : "成果とリスク", id) +
     (part === "goal" ? "" : defs);
@@ -6226,6 +6226,8 @@ function touchCell(r) {
      この列だけ「記録なし」で、接触していないと読めた（fixture の先頭 12 行のうち 5 行）。接触は MTG か60秒超の通話なので、
      MTG の記録が欠ければこちらも同じ理由で欠けうる。記録について言う「見つからない」に揃える。
      名札「接触の記録が無い」は拾いたい印（継続の期間は本当に接触していないこともある）なので、赤の太字はそのまま */
+  /* 2026-12-25: 始めたばかりの契約は、接触が無くても赤くしない（注意も付けない。サーバの contact_early） */
+  if (r.n_contact === 0 && r.contact_early) return '<span class="muted">' + (r.not_started ? "開始前" : "始まって30日未満") + "</span>";
   if (r.n_contact === 0) return '<b style="color:var(--hi)">記録が見つからない</b>';
   if (r.days_since_contact == null) return DASH;
   const col = r.days_since_contact > 30 ? "hi" : r.days_since_contact > 14 ? "ki" : "ink-2";
@@ -6307,7 +6309,7 @@ const BOARD_COLS = [
         : num(r.days_left) + "日";
     } },
   { k: "nps",        t: "満足度",     n: 1, fmt: npsCell },
-  { k: "days_since_contact", t: "最後の接触", n: 1, fmt: touchCell },
+  { k: "days_since_contact", t: "最後の接触（契約期間内）", n: 1, fmt: touchCell },
   /* 🔴 「最後の接触」（MTG＋60秒超の通話）とは別の列。こちらは MTG だけ。
      2つ並べているのは、電話でつないでいるだけで MTG が落ちている先を見つけるため */
   { k: "mtg_days",   t: "最後のMTG",   n: 1, fmt: mtgCell },
@@ -6317,7 +6319,7 @@ const BOARD_COLS = [
   { k: "syoudaku",   t: "採用",        n: 1, fmt: (r) => numCarry(r.syoudaku, r.syoudaku_carry) },
   { k: "rate_tassei", t: "採用目標に対して", n: 1, fmt: goalCell },
   /* 🔴 接触率は②コンサルタント一覧と同じ定義。必ず分母つき */
-  { k: "contact_rate", t: "接触率",    n: 1, fmt: (r) => {
+  { k: "contact_rate", t: "接触率（契約期間内）", n: 1, fmt: (r) => {
       /* 開始前は分母（経過月）が0。「0%」ではなく理由を出す */
       if (r.not_started) return '<span class="muted small">開始前</span>';
       if (r.contact_rate == null) return DASH;
@@ -6646,7 +6648,8 @@ function boardStartedOnlyWords(D) {
   const pre = (D.rows || []).filter((r) => r.not_started).length;
   if (!pre) return "";
   return "。この注意は開始前の契約には立てていません（" + num(D.rows.length) + " 件のうち開始前 " + num(pre) +
-    " 件・開始済み " + num(D.rows.length - pre) + " 件）";
+    " 件・開始済み " + num(D.rows.length - pre) + " 件）" +
+    (f === "接触の記録が無い" ? "。契約を始めて30日たっていない契約にも立てていません" : "");
 }
 /** 満了日を過ぎても稼働中の契約は案件一覧に出さず、「満了日超過の稼働中」の画面だけで見る（2026-10-27 ユーザー決定）。
     表・件数・絞り込みはこの形（overdue_n に外した件数）で数える。何度通しても同じ */
@@ -7191,7 +7194,7 @@ function todayNoContactKpi(D0, c) {
     (mine ? "この担当の" : "") + "開始済みの稼働中 " + num(base) + " 件のうち" +
       (base ? "（" + pct1(n / base * 100) + "）" : "") + "。" +
       (mine ? "全社では " + num(nc.n) + " / " + num(nc.base) + " 件。" : "") +
-      "開始前の契約は数えていません",
+      "開始前の契約と、始めて30日たっていない契約には付けていません",
     "", { flag: nc.label, consultant: c || "", text: c ? "この担当の一覧を見る" : "案件一覧で見る" });
 }
 

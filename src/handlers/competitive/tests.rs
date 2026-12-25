@@ -403,6 +403,32 @@ fn test_normalize_hourly_boundary_50000() {
     assert_eq!(normalize_hourly_salary("時給", 50_000), 313);
 }
 
+/// 件数が偶数のときの給与の中央値は、中央の 2 件の平均 (レポートと同じ `calc_median_str`)。
+#[test]
+fn salary_median_in_sql_averages_the_two_middle_rows() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    rusqlite::Connection::open(file.path())
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE postings(prefecture, salary_type, salary_min INTEGER, salary_max INTEGER,
+                 bonus_months REAL, annual_holidays INTEGER, benefits, raise_amount, bonus_amount);
+             INSERT INTO postings(prefecture,salary_type,salary_min,salary_max) VALUES
+                 ('P','月給',200000,250000),('P','月給',240000,290000),
+                 ('P','月給',250000,300000),('P','月給',300000,400000);",
+        )
+        .unwrap();
+    let db = crate::db::local_sqlite::LocalDb::new(file.path().to_str().unwrap()).unwrap();
+    let filters = crate::handlers::overview::SessionFilters {
+        job_types: Vec::new(),
+        industry_raws: Vec::new(),
+        prefecture: String::new(),
+        municipality: String::new(),
+    };
+    let stats = super::fetch::fetch_salary_stats_sql(&db, &filters, "P", None, "", "", "");
+    assert_eq!(stats.salary_min_median, "245,000円");
+    assert_eq!(stats.salary_max_median, "295,000円");
+}
+
 #[tokio::test]
 async fn tab_read_regression_jobs_pages() {
     use crate::db::local_sqlite::LocalDb;

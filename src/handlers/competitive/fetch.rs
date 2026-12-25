@@ -603,51 +603,29 @@ pub(crate) fn fetch_salary_stats_sql(
         };
     }
 
-    // クエリ3: salary_min の中央値（LIMIT 1 OFFSET count/2）
-    let min_median = if min_count > 0 {
-        let offset = min_count / 2;
+    // 中央の1件または2件だけを取得し、HTMLレポートと同じ整数円の中央値を使う。
+    let median = |column: &str, filter: &str, count: i64| {
+        if count == 0 {
+            return "-".to_string();
+        }
+        let limit = 2 - count % 2;
+        let offset = (count - 1) / 2;
         let sql = format!(
-            "SELECT salary_min FROM postings{} ORDER BY salary_min LIMIT 1 OFFSET {}",
-            sal_min_filter, offset
+            "SELECT {column} FROM postings{filter} ORDER BY {column} LIMIT {limit} OFFSET {offset}"
         );
         let params: Vec<&dyn rusqlite::types::ToSql> = param_values
             .iter()
             .map(|s| s as &dyn rusqlite::types::ToSql)
             .collect();
-        match db.query(&sql, &params) {
-            Ok(rows) => rows
-                .first()
-                .and_then(|r| r.get("salary_min"))
-                .map(value_to_i64)
-                .unwrap_or(0),
-            Err(_) => 0,
-        }
-    } else {
-        0
-    };
-
-    // クエリ4: salary_max の中央値
-    let max_median = if max_count > 0 {
-        let offset = max_count / 2;
-        let sql = format!(
-            "SELECT salary_max FROM postings{} ORDER BY salary_max LIMIT 1 OFFSET {}",
-            sal_max_filter, offset
-        );
-        let params: Vec<&dyn rusqlite::types::ToSql> = param_values
+        let rows = db.query(&sql, &params).unwrap_or_default();
+        let values: Vec<i64> = rows
             .iter()
-            .map(|s| s as &dyn rusqlite::types::ToSql)
+            .filter_map(|row| row.get(column).map(value_to_i64))
             .collect();
-        match db.query(&sql, &params) {
-            Ok(rows) => rows
-                .first()
-                .and_then(|r| r.get("salary_max"))
-                .map(value_to_i64)
-                .unwrap_or(0),
-            Err(_) => 0,
-        }
-    } else {
-        0
+        super::analysis::calc_median_str(&values)
     };
+    let min_median = median("salary_min", &sal_min_filter, min_count);
+    let max_median = median("salary_max", &sal_max_filter, max_count);
 
     // クエリ5: salary_min の最頻値（1万円帯）
     let min_mode = if min_count > 0 {
@@ -760,10 +738,10 @@ pub(crate) fn fetch_salary_stats_sql(
 
     SalaryStats {
         count: total_count,
-        salary_min_median: fmt(min_median),
+        salary_min_median: min_median,
         salary_min_avg: fmt(min_avg),
         salary_min_mode: fmt(min_mode),
-        salary_max_median: fmt(max_median),
+        salary_max_median: max_median,
         salary_max_avg: fmt(max_avg),
         salary_max_mode: fmt(max_mode),
         bonus_rate,
