@@ -23,10 +23,22 @@ static MAIL: LazyLock<Regex> = LazyLock::new(|| {
         r"[A-Za-z0-9._%+\-]+\s{0,2}@\s{0,2}[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*|[^\s@()（）「」、。,]{1,20}\s{0,2}@\s{0,2}[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+",
     )
 });
-/// 電話番号の形。0・+81・81・頭の 0 が無い 70/80/90 で始まる 3 つの固まり。区切りは無し・横棒・点・中点・斜線・下線・空白・かっこ。
+/// 「taro(at)example.com」「taroアットマークexample.com」のように、@ や点を言葉で書いたもの。
+static SPELLED_MAIL: LazyLock<Regex> = LazyLock::new(|| {
+    const DOT: &str = r"(?:\s?[(\[<{【]\s?(?:dot|ドット)\s?[)\]>}】]\s?|ドット|\sdot\s|\.)";
+    re(&format!(
+        r"(?i)[a-z0-9._%+\-]+(?:\s{{0,2}}(?:[(\[<{{【]\s?(?:at|アットマーク|アット|あっと|@)\s?[)\]>}}】]|アットマーク|アット|あっと)\s{{0,2}}[a-z0-9\-]+(?:{DOT}[a-z0-9\-]+)*|\sat\s[a-z0-9\-]+(?:{DOT}[a-z0-9\-]+)+)"
+    ))
+});
+/// メールアドレスを `with` に置き換える。
+fn without_mails(text: &str, with: &str) -> String {
+    let text = MAIL.replace_all(text, with);
+    SPELLED_MAIL.replace_all(&text, with).into_owned()
+}
+/// 電話番号の形。0・+81・81・頭の 0 が無い 70/80/90 で始まる 3 つの固まり。区切りは無し・横棒・点・中点・斜線・下線・空白・かっこ・読点・コロン・「の」。
 /// 日付なども当たるので、桁数は `is_phone` で確かめる。
 static PHONE: LazyLock<Regex> = LazyLock::new(|| {
-    const SEP: &str = r"[()\-‐‑‒–—―−ー~〜.・·/_ ]{0,3}";
+    const SEP: &str = r"[()\-‐‑‒–—―−ー~〜.・·/_ 、,:;の]{0,3}";
     re(&format!(
         r"(^|[^0-9\-/.]|[^0-9][\-/.])((?:\+?81{SEP}0?{SEP}|\(?0|[789]0){SEP}[0-9]{{1,4}}{SEP}[0-9]{{1,4}}{SEP}[0-9]{{3,4}}[0-9]*)"
     ))
@@ -42,15 +54,49 @@ fn is_phone(raw: &str) -> bool {
     }
     if digits.starts_with('0') {
         // 点・斜線・空白でつながった日付は、10 桁にならない。
-        let loose = raw.contains(['.', '/', '・', '·', '_', ' ']);
+        let loose = raw.contains(['.', '/', '・', '·', '_', ' ', '、', ',', ':', ';', 'の']);
         return (10..=11).contains(&digits.len()) || (!loose && digits.len() >= 8);
     }
     digits.len() == 10 && mobile(&digits)
 }
-/// 電話番号を `with` に置き換える。
+/// 電話番号を `with` に置き換える。「〇九〇…」のような漢数字の番号は、数字に直してから見る。
 fn without_phones(text: &str, with: &str) -> String {
-    // 「取引 9012345678」のような 10 桁の番号は、取引と書いてあれば電話とみなさない。
+    const DIGITS: &str = "〇一二三四五六七八九";
+    static KANJI: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"[〇○零一二三四五六七八九0-9][〇○零一二三四五六七八九0-9()\-‐‑‒–—―−ー~〜.・·/_ 、,:;の]{7,}",
+        )
+    });
+    let text = KANJI.replace_all(text, |c: &Captures| {
+        if c[0]
+            .chars()
+            .all(|c| c != '○' && c != '零' && !DIGITS.contains(c))
+        {
+            return c[0].to_owned();
+        }
+        let digits: String = c[0]
+            .chars()
+            .map(|c| match c {
+                '○' | '零' => '0',
+                c => DIGITS
+                    .chars()
+                    .position(|d| d == c)
+                    .and_then(|i| char::from_digit(i as u32, 10))
+                    .unwrap_or(c),
+            })
+            .collect();
+        let hidden = without_ascii_phones(&digits, with, false);
+        if hidden == digits {
+            c[0].to_owned()
+        } else {
+            hidden
+        }
+    });
     let deal = text.contains("取引");
+    without_ascii_phones(&text, with, deal)
+}
+fn without_ascii_phones(text: &str, with: &str, deal: bool) -> String {
+    // 「取引 9012345678」のような 10 桁の番号は、取引と書いてあれば（`deal`）電話とみなさない。
     PHONE
         .replace_all(text, |c: &Captures| {
             let bare = c[2].chars().all(|c| c.is_ascii_digit()) && !c[2].starts_with('0');
@@ -68,7 +114,7 @@ static NUMBER: LazyLock<Regex> = LazyLock::new(|| re(r"[0-9]{9,}"));
 pub(super) fn masked(question: &str) -> String {
     let text: String = question.nfkc().collect();
     let text = URL.replace_all(&text, "（取引のURL）");
-    let text = MAIL.replace_all(&text, "（メール）");
+    let text = without_mails(&text, "（メール）");
     let text = without_phones(&text, "（電話番号）");
     NUMBER.replace_all(&text, "（取引の番号）").into_owned()
 }
@@ -87,7 +133,7 @@ pub(super) fn deal_ids(question: &str) -> Vec<String> {
         .filter_map(|url| DEAL.captures(url.as_str()).map(|c| c[1].to_owned()))
         .collect();
     let rest = URL.replace_all(&text, " ");
-    let rest = MAIL.replace_all(&rest, " ");
+    let rest = without_mails(&rest, " ");
     let rest = without_phones(&rest, " ");
     ids.extend(
         NUMBER

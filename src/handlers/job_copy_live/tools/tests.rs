@@ -28,7 +28,7 @@ fn deal(id: &str, stage: &str, created: &str, employees: u32) -> Deal {
     }
 }
 /// 配送の求人。`weeks` 週で `apps` 件の応募。
-fn job(id: &str, deals: &[&str], pay: &str, weeks: i64, apps: u64) -> Listing {
+pub(super) fn job(id: &str, deals: &[&str], pay: &str, weeks: i64, apps: u64) -> Listing {
     let end = last_sunday(today());
     let rows: Vec<Value> = (0..weeks)
         .map(|w| {
@@ -252,6 +252,7 @@ async fn conditions_are_checked_against_the_known_lists() {
         vec![
             deal("801", "a", "2026-01-01", 150),
             deal("802", "a", "2026-01-01", 150),
+            deal("803", "a", "2026-01-01", 150),
         ],
         vec![app("91", "1", 0, "done"), app("92", "2", 0, "done")],
     )
@@ -283,6 +284,31 @@ async fn conditions_are_checked_against_the_known_lists() {
     })
     .await;
     assert_eq!(a.rows[0].id, "2");
+    // 職種は話し言葉でも同じ数。会社が一覧にあり応募が無ければ、ほかの条件を外した数は出さない。
+    let a = run(AppliedQuery {
+        occupation: word("運転手"),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(a.rows.len(), 2);
+    // 設備の運転も職種として探す（ドライバーは数えない。知らない言葉として外して、全部を数えることもしない）。
+    let a = run(AppliedQuery {
+        occupation: word("設備運転"),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!((a.rows.len(), a.unused.len()), (0, 0));
+    assert_eq!(a.machine_listings, 0);
+    let a = run(AppliedQuery {
+        company: word("架空運輸7803"),
+        occupation: word("運転手"),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(
+        (a.rows.len(), a.relaxed.len(), a.company_applications),
+        (0, 0, Some(0))
+    );
     let a = run(AppliedQuery {
         company: word("見本の無い会社"),
         occupation: word("配送"),
@@ -361,4 +387,99 @@ async fn similar_relaxes_in_order_and_refuses_when_few() {
         similar::run(&s, &ask("12345")).await,
         Err(ToolError::Cannot(_))
     ));
+}
+
+/// 求人が同じ会社の別の契約に付いていれば、その契約を候補に出す。
+#[tokio::test]
+async fn similar_offers_the_sister_contract_that_has_the_listings() {
+    let s = service(
+        vec![job("1", &["802"], "280000", 8, 4)],
+        vec![
+            deal("801", "a", "2026-01-01", 150),
+            deal("802", "a", "2026-02-01", 150),
+        ],
+        vec![],
+    )
+    .await;
+    let base = Base::load(&s).await.unwrap();
+    let run = |houjin: [&str; 2]| {
+        let map = HashMap::from([
+            ("801".to_owned(), houjin[0].to_owned()),
+            ("802".to_owned(), houjin[1].to_owned()),
+        ]);
+        let query = SimilarQuery::default();
+        similar::compare(&base, base.deal("801").unwrap(), None, &query, Some(&map))
+    };
+    let a = run(["9", "9"]).unwrap();
+    assert_eq!((a.choices.len(), a.choices[0].id.as_str()), (1, "802"));
+    assert!(
+        a.choices[0].note.contains("求人 1件（奈良県）"),
+        "{}",
+        a.choices[0].note
+    );
+    assert!(a.choices_reason.unwrap().contains("架空の案件801"));
+    assert!(matches!(run(["9", "8"]), Err(ToolError::Cannot(_))));
+}
+
+/// 数件だけ差し替わった古い控えは、まだ使わない。
+#[tokio::test]
+async fn a_few_replaced_listings_do_not_make_an_old_index_ready() {
+    let records = |with: usize| {
+        (0..30)
+            .map(|n| {
+                let mut row = job(&n.to_string(), &[], "280000", 1, 0);
+                if n >= with {
+                    row.perf.as_mut().unwrap().year = None;
+                }
+                row
+            })
+            .collect::<Vec<_>>()
+    };
+    let index = |with| Index {
+        records: records(with),
+        titles: vec![],
+        built_at: String::new(),
+        deals: vec![],
+    };
+    assert!(!has_tool_columns(&index(0)) && !has_tool_columns(&index(2)));
+    assert!(has_tool_columns(&index(25)));
+}
+
+/// ドライバーから外した機械の運転の求人は、応募があり、ほかの条件に合うものだけを数えて知らせる。
+#[tokio::test]
+async fn left_out_machine_jobs_are_counted_within_the_other_conditions() {
+    let titled = |id: &str, title: &str| {
+        let mut row = job(id, &[], "280000", 1, 0);
+        row.title = Some(title.into());
+        row.summary.occupation = None;
+        row
+    };
+    let s = service(
+        vec![
+            titled("1", "架空の配送ドライバー"),
+            titled("2", "架空工場の設備運転"),
+            titled("3", "応募の無い設備運転"),
+        ],
+        vec![],
+        vec![app("91", "1", 0, "done"), app("92", "2", 0, "done")],
+    )
+    .await;
+    for (word, prefecture, rows, left_out) in [
+        ("ドライバー", "奈良県", 1, 1),
+        ("ドライバー", "大阪府", 0, 0),
+        ("設備運転", "奈良県", 1, 0),
+        ("営業", "奈良県", 0, 0),
+    ] {
+        let query = AppliedQuery {
+            occupation: Some(word.into()),
+            prefecture: vec![prefecture.into()],
+            ..Default::default()
+        };
+        let a = applied::run(&s, &query, "").await.unwrap();
+        assert_eq!(
+            (a.rows.len(), a.machine_listings),
+            (rows, left_out),
+            "{word} {prefecture}"
+        );
+    }
 }

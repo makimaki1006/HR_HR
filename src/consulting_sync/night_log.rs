@@ -156,6 +156,56 @@ pub async fn mark_recovered<A: SheetApi>(
     api.put(TAB, i + 1, &[row]).await
 }
 
+/// ロックが残っていないのに最後の行が「動いている」のまま (組み立て中か、終わりの記録を書く前に機械ごと止まった)
+/// なら、済んだか (`done(夜)`) で「済んだ」か「書かずに止めた」に書き直す。昼の確かめの回が呼ぶ
+pub async fn settle_running<A: SheetApi>(
+    api: &A,
+    done: impl Fn(NaiveDate) -> bool,
+    at: DateTime<FixedOffset>,
+) -> Result<Option<&'static str>, WriteError> {
+    if !api.sheets().await?.iter().any(|m| m.title == TAB) {
+        return Ok(None);
+    }
+    let values = api.read(TAB).await?;
+    let Some((i, row)) = values
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, r)| !r.first().map(text).unwrap_or_default().is_empty())
+        .max_by_key(|(_, r)| r.first().map(text).unwrap_or_default())
+    else {
+        return Ok(None);
+    };
+    if row.get(1).map(text).unwrap_or_default() != RUNNING {
+        return Ok(None);
+    }
+    let Some(night) = row
+        .first()
+        .map(text)
+        .and_then(|d| NaiveDate::parse_from_str(d.get(..10).unwrap_or(""), "%Y-%m-%d").ok())
+    else {
+        return Ok(None);
+    };
+    let (result, reason) = if done(night) {
+        (DONE, String::new())
+    } else {
+        (
+            STOPPED,
+            format!(
+                "終わりの記録が無いまま止まった (書く前。{} に確かめた)",
+                at.format("%m/%d %H:%M")
+            ),
+        )
+    };
+    let mut row: Vec<Value> = row.clone();
+    row.resize(HEADER.len(), json!(""));
+    row[1] = json!(result);
+    row[2] = json!(reason);
+    row[5] = json!(at.format("%Y-%m-%d %H:%M").to_string());
+    api.put(TAB, i + 1, &[row]).await?;
+    Ok(Some(result))
+}
+
 /// 「動いている」の行が、終わっているはずの時刻 (その夜の 3:30) を過ぎても残っているか
 fn stale_running(night: NaiveDate, now: chrono::NaiveDateTime) -> bool {
     let end = night.and_hms_opt(3, 30, 0).unwrap_or_default();
@@ -278,6 +328,40 @@ mod tests {
         assert!(text(&api.values(TAB)[2][2]).contains("13:00"));
         // タブが無ければ何もしない
         mark_recovered(&Fake::default(), at(26, 13)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn 動いているのまま残った夜は昼の回が済んだかで書き直す() {
+        let api = Fake::default();
+        append(&api, &entry(25, DONE, "")).await.unwrap();
+        append(&api, &entry(26, RUNNING, "")).await.unwrap();
+        // 済んでいない (組み立て中に止まった)
+        let r = settle_running(&api, |_| false, at(26, 13)).await.unwrap();
+        assert_eq!(r, Some(STOPPED));
+        let v = api.values(TAB);
+        assert_eq!(text(&v[2][1]), STOPPED);
+        assert!(text(&v[2][2]).contains("終わりの記録が無い"));
+        assert_eq!(text(&v[1][1]), DONE, "ほかの夜は触らない");
+        // もう「動いている」でなければ何もしない
+        assert_eq!(
+            settle_running(&api, |_| true, at(26, 14)).await.unwrap(),
+            None
+        );
+        // 済んでいた (終わりの記録を書く前に止まった)。済んだかは、その夜の日で見る
+        let api = Fake::default();
+        append(&api, &entry(26, RUNNING, "")).await.unwrap();
+        let night = NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
+        let r = settle_running(&api, |d| d == night, at(28, 13))
+            .await
+            .unwrap();
+        assert_eq!(r, Some(DONE));
+        assert_eq!(text(&api.values(TAB)[1][1]), DONE);
+        assert_eq!(
+            settle_running(&Fake::default(), |_| true, at(26, 13))
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

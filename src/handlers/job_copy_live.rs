@@ -6,6 +6,10 @@ pub mod ask;
 pub(crate) mod deal_access;
 /// 応募が急に減った案件の画面 (/app/proactive)。テスターだけ。
 pub mod proactive_page;
+/// MTG の文字起こしから求人の修正案を出す画面 (/app/fix-from-mtg)。
+pub mod fix_from_mtg;
+/// MTG の前に、前回までに決まったことを知らせる画面 (/app/mtg-reminder)。
+pub mod mtg_reminder;
 #[path = "job_copy_live/recent_changes.rs"]
 mod recent_changes;
 #[path = "job_copy_live/report_snapshot.rs"]
@@ -420,7 +424,9 @@ impl JobReadService {
         valid_id(id)?;
         let mut query = vec![("limit", "100".into())];
         if let Some(after) = after {
-            valid_id(after)?;
+            if after.is_empty() {
+                return Err(fail("association_paging_invalid"));
+            }
             query.push(("after", after.into()));
         }
         let data = self
@@ -466,7 +472,8 @@ impl JobReadService {
         let mut ids = BTreeSet::new();
         let mut after = None;
         let mut seen = BTreeSet::new();
-        for _ in 0..20 {
+        // 件数では打ち切らない。同じ続きの印が 2 度返ったら誤りとして止める。
+        loop {
             let (page, next) = self.associations(from, id, to, after.as_deref()).await?;
             ids.extend(page);
             match next {
@@ -475,10 +482,6 @@ impl JobReadService {
                 _ => return Err(fail("association_paging_invalid")),
             }
         }
-        Err(ReadError(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "association_scope_too_large",
-        ))
     }
     async fn batch(
         &self,
@@ -2373,6 +2376,8 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         .merge(report_slides::router())
         .merge(ask::router())
         .merge(proactive_page::router())
+        .merge(fix_from_mtg::router())
+        .merge(mtg_reminder::router())
         .layer(Extension(access))
 }
 

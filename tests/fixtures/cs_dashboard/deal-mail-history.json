@@ -115,6 +115,7 @@
       "source_label": "メール",
       "direction": "送った",
       "mail_type": "応募の報告",
+      "mail_id": null,
       "subject": "架空の応募報告",
       "mail_id": null,
       "zoom_held_time": null,
@@ -149,6 +150,7 @@
       "source_label": "メール",
       "direction": "受けた",
       "mail_type": "MTG取り下げ",
+      "mail_id": null,
       "subject": "架空の取り下げ連絡",
       "mail_id": null,
       "zoom_held_time": null,
@@ -167,6 +169,7 @@
       "source_label": "メール",
       "direction": "送った",
       "mail_type": "MTG候補",
+      "mail_id": "fictional-candidate",
       "subject": "架空の候補連絡",
       "mail_id": "fictional-candidate",
       "zoom_held_time": null,
@@ -200,6 +203,7 @@
       "source_label": "メール",
       "direction": "受けた",
       "mail_type": "MTG予定",
+      "mail_id": null,
       "subject": "架空の日程連絡",
       "mail_id": null,
       "zoom_held_time": null,
@@ -234,6 +238,7 @@
       "source_label": "メール",
       "direction": "送った",
       "mail_type": "MTG実施",
+      "mail_id": null,
       "subject": "架空の打ち合わせ報告",
       "mail_id": null,
       "zoom_held_time": "10:00",
@@ -273,7 +278,10 @@
         "in_span": true,
         "moved_from": null,
         "moved_to": null
-      }
+      },
+      "uuid": null,
+      "promises": [],
+      "decided": []
     },
     {
       "kind": "call",

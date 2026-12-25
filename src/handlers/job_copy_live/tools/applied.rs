@@ -3,6 +3,7 @@
 //! 応募の日は、案件管理と同じく応募日（空なら記録が作られた日、日本時間）。氏名・電話・メールを読まないので、
 //! 同じ人の 2 件目以降は除いていない（案件管理の画面は除く）。
 use super::*;
+use crate::hubspot::HubSpotError;
 
 /// 1 回に読める期間の上限（日）。
 pub(crate) const MAX_DAYS: i64 = 92;
@@ -119,6 +120,10 @@ pub(crate) struct AppliedAnswer {
     /// 0 件のときは使った条件の全部、極端に少ないときは外すと大きく増える条件だけの、1 つ外した数
     /// （一番長い期間・契約の状態を問わない）。
     pub(crate) relaxed: Vec<AppliedRelaxed>,
+    /// 会社名が取引先の一覧に当たったとき、ほかの条件を外した、その会社の応募の数（一番長い期間・契約の状態を問わない）。
+    pub(crate) company_applications: Option<usize>,
+    /// 機械・設備の運転なので、聞かれた職種（ドライバーなど）に含めなかった求人の数（ほかの条件には合うもの）。
+    pub(crate) machine_listings: usize,
     /// 応募を読んだ時刻と、求人の一覧の時点。
     pub(crate) applications_at: String,
     pub(crate) listings_at: String,
@@ -133,16 +138,60 @@ struct App {
     unhandled: bool,
     listings: Vec<String>,
 }
-struct Window {
-    from: NaiveDate,
-    to: NaiveDate,
+/// 応募を区切って読む日数。1970-01-01 から数えて切るので、違う期間の質問でも同じ区切りを使い回せる。
+const PART_DAYS: i64 = 10;
+/// 1 つの質問で同時に読む区切りの数。
+const PARTS_AT_ONCE: usize = 4;
+/// HubSpot を同時に呼ぶ数（プロセス全体）。直近の応募と古い応募で枠を分け、長い期間の質問が、
+/// よく聞かれる直近 30 日の質問を待たせないようにする。どちらも「背景」の優先度で並ぶ。
+const CALLS_AT_ONCE: usize = 6;
+/// 覚えておく区切りの数（400 日分）。
+const PARTS_KEPT: usize = 40;
+
+/// 1 区切り分の応募。
+struct Part {
     at: Instant,
     read_at: String,
     apps: Arc<Vec<App>>,
 }
-/// 直近に読んだ期間の応募。プロセス内だけ・1 つだけ。
-#[derive(Default)]
-pub(in crate::handlers::job_copy_live) struct Cache(tokio::sync::Mutex<Option<Window>>);
+type Slot = Arc<tokio::sync::Mutex<Option<Part>>>;
+/// 直近に読んだ応募。プロセス内だけ。
+/// 鍵は区切りごとなので、長い期間を読んでいる間も、読み終えた区切りだけで足りる質問は待たない。
+pub(in crate::handlers::job_copy_live) struct Cache {
+    /// 区切りの番号 → 使った時刻と中身。
+    parts: std::sync::Mutex<HashMap<i64, (Instant, Slot)>>,
+    recent: tokio::sync::Semaphore,
+    old: tokio::sync::Semaphore,
+}
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            parts: std::sync::Mutex::default(),
+            recent: tokio::sync::Semaphore::new(CALLS_AT_ONCE),
+            old: tokio::sync::Semaphore::new(CALLS_AT_ONCE),
+        }
+    }
+}
+impl Cache {
+    fn slot(&self, part: i64) -> Slot {
+        let mut parts = self
+            .parts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = parts
+            .entry(part)
+            .or_insert_with(|| (Instant::now(), Slot::default()));
+        entry.0 = Instant::now();
+        let slot = entry.1.clone();
+        while parts.len() > PARTS_KEPT {
+            let Some(oldest) = parts.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| *k) else {
+                break;
+            };
+            parts.remove(&oldest);
+        }
+        slot
+    }
+}
 
 fn epoch_ms(day: NaiveDate) -> i64 {
     day.and_time(chrono::NaiveTime::MIN)
@@ -173,39 +222,79 @@ fn search_body(from: NaiveDate, to: NaiveDate, after: Option<&str>) -> Value {
     }
     body
 }
+/// HubSpot を 1 回呼ぶ。`turn` の枠が空くまで待ち、混雑で断られたら少し待って 2 回まで呼び直す。
+async fn call<T, F>(turn: &tokio::sync::Semaphore, read: impl Fn() -> F) -> Result<T, HubSpotError>
+where
+    F: std::future::Future<Output = Result<T, HubSpotError>>,
+{
+    let _turn = turn.acquire().await;
+    for wait in [2, 4] {
+        match read().await {
+            Err(HubSpotError::Busy) => tokio::time::sleep(Duration::from_secs(wait)).await,
+            done => return done,
+        }
+    }
+    read().await
+}
 async fn fetch(
     service: &JobReadService,
+    turn: &tokio::sync::Semaphore,
     from: NaiveDate,
     to: NaiveDate,
 ) -> Result<Vec<App>, ToolError> {
-    let mut records: BTreeMap<String, Record> = BTreeMap::new();
-    let mut after: Option<String> = None;
-    loop {
-        let data = service
-            .hs
-            .search("0-421", search_body(from, to, after.as_deref()))
+    use futures::{StreamExt, TryStreamExt};
+    /// 検索の 1 ページの件数。
+    const PAGE: usize = 200;
+    let page = |offset: usize| async move {
+        let after = (offset > 0).then(|| offset.to_string());
+        let body = search_body(from, to, after.as_deref());
+        call(turn, || service.hs.search("0-421", body.clone()))
             .await
-            .map_err(client_error)?;
-        if data["total"].as_u64().unwrap_or(0) > 10_000 {
-            return Err(ToolError::Cannot(
-                "この期間の応募が 1 万件を超えるため数えられません。期間を短くしてください。"
-                    .into(),
-            ));
-        }
+            .map_err(client_error)
+    };
+    let first = page(0).await?;
+    let total = first["total"].as_u64().unwrap_or(0) as usize;
+    if total > 10_000 {
+        return Err(ToolError::Cannot(
+            "この期間の応募が 1 万件を超えるため数えられません。期間を短くしてください。".into(),
+        ));
+    }
+    // 続きの位置は件数なので、2 ページ目からは並べて読む。
+    let rest: Vec<Value> = futures::stream::iter((PAGE..total).step_by(PAGE).map(page))
+        .buffered(CALLS_AT_ONCE)
+        .try_collect()
+        .await?;
+    let mut records: BTreeMap<String, Record> = BTreeMap::new();
+    for data in std::iter::once(&first).chain(&rest) {
         let page: Page =
-            serde::Deserialize::deserialize(&data).map_err(|_| fail("hubspot_invalid_response"))?;
+            serde::Deserialize::deserialize(data).map_err(|_| fail("hubspot_invalid_response"))?;
         records.extend(page.results.into_iter().map(|r| (r.id.clone(), r)));
-        let next = page.paging.and_then(|p| p.next).map(|n| n.after);
-        if next.is_some() && next == after {
-            return Err(fail("hubspot_invalid_response").into());
-        }
-        after = next;
-        if after.is_none() {
-            break;
-        }
     }
     let ids: Vec<String> = records.keys().cloned().collect();
-    let mut linked = service.association_map("0-421", &ids, "0-420").await?;
+    let links = |ids: Vec<String>| {
+        async move {
+            let read = || {
+                service
+                    .hs
+                    .batch_association_ids_complete("0-421", "0-420", &ids)
+            };
+            match call(turn, read).await {
+                Ok(map) => Ok(map.into_iter().collect::<BTreeMap<_, _>>()),
+                // 読んでいる間に消えた応募が混ざると、まとめては読めない。1 件ずつの扱いがある方で読み直す。
+                Err(HubSpotError::Decode(_)) => {
+                    service.association_map("0-421", &ids, "0-420").await
+                }
+                Err(e) => Err(client_error(e)),
+            }
+        }
+    };
+    let ids: Vec<Vec<String>> = ids.chunks(500).map(<[String]>::to_vec).collect();
+    let linked: Vec<BTreeMap<String, Vec<String>>> =
+        futures::stream::iter(ids.into_iter().map(links))
+            .buffered(CALLS_AT_ONCE)
+            .try_collect()
+            .await?;
+    let mut linked: BTreeMap<String, Vec<String>> = linked.into_iter().flatten().collect();
     Ok(records
         .into_iter()
         .filter_map(|(id, r)| {
@@ -224,37 +313,54 @@ async fn fetch(
         .filter(|a| a.day >= from && a.day <= to)
         .collect())
 }
-/// 期間の応募。10 分以内に読んだ期間に入っていれば使い回す。同時の要求は 1 本にまとまる。
-async fn applications(
-    service: &JobReadService,
-    from: NaiveDate,
-    to: NaiveDate,
-) -> Result<(Arc<Vec<App>>, String), ToolError> {
-    let mut slot = service.ask_applications.0.lock().await;
-    if let Some(w) = slot
-        .as_ref()
-        .filter(|w| w.at.elapsed() < APPS_TTL && w.from <= from && w.to >= to)
-    {
-        return Ok((w.apps.clone(), w.read_at.clone()));
+/// 1 区切り分の応募。10 分以内に読んだものは使い回す。同じ区切りの同時の要求は 1 本にまとまる。
+async fn part(service: &JobReadService, part: i64) -> Result<(Arc<Vec<App>>, String), ToolError> {
+    let cache = &service.ask_applications;
+    let slot = cache.slot(part);
+    let mut slot = slot.lock().await;
+    if let Some(p) = slot.as_ref().filter(|p| p.at.elapsed() < APPS_TTL) {
+        return Ok((p.apps.clone(), p.read_at.clone()));
     }
-    // 終わりが今日までの短い期間は、続けて聞かれやすい直近 30 日をまとめて読む。
-    let today = today();
-    let month = today - Days::new(29);
-    let (from, to) = if from >= month && to <= today {
-        (month, today)
-    } else {
-        (from, to)
+    // 件数が多いので、HubSpot の順番待ちではほかの画面の操作を先に通す。
+    let service = &JobReadService {
+        hs: service.hs.background(),
+        ..service.clone()
     };
-    let apps = Arc::new(fetch(service, from, to).await?);
+    let from = NaiveDate::default() + chrono::Duration::days(part * PART_DAYS);
+    let to = from + chrono::Duration::days(PART_DAYS - 1);
+    let turn = if to >= today() - Days::new(30) {
+        &cache.recent
+    } else {
+        &cache.old
+    };
+    let apps = Arc::new(fetch(service, turn, from, to).await?);
     let read_at = chrono::Utc::now().to_rfc3339();
-    *slot = Some(Window {
-        from,
-        to,
+    *slot = Some(Part {
         at: Instant::now(),
         read_at: read_at.clone(),
         apps: apps.clone(),
     });
     Ok((apps, read_at))
+}
+/// 期間を含む区切りの応募（期間の外の日も入っている）と、一番古い読み取りの時刻。
+async fn applications(
+    service: &JobReadService,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<(Vec<Arc<Vec<App>>>, String), ToolError> {
+    use futures::{StreamExt, TryStreamExt};
+    let number = |d: NaiveDate| (d - NaiveDate::default()).num_days().div_euclid(PART_DAYS);
+    // 新しい区切りから読む。時間切れになっても、読み終えた区切りは次の質問で使える。
+    let parts: Vec<(Arc<Vec<App>>, String)> =
+        futures::stream::iter((number(from)..=number(to)).rev().map(|n| part(service, n)))
+            .buffered(PARTS_AT_ONCE)
+            .try_collect()
+            .await?;
+    let read_at = parts.iter().map(|(_, at)| at.clone()).min();
+    Ok((
+        parts.into_iter().map(|(apps, _)| apps).collect(),
+        read_at.unwrap_or_default(),
+    ))
 }
 
 /// 期間の応募 1 件ずつの日と、結び付いた求人（急に減った案件の知らせが使う）。応募者の中身は読まない。
@@ -492,7 +598,30 @@ pub(crate) async fn run(
     };
     let mut answer = count(&query, owner.as_ref());
     answer.unused = unused;
-    answer.relaxed = relaxed(&answer, &query, owner.as_ref(), count);
+    if let Some(word) = &query.company {
+        if base
+            .index
+            .deals
+            .iter()
+            .any(|d| base.company_matches(d, word))
+        {
+            let only = AppliedQuery {
+                company: query.company.clone(),
+                ..Default::default()
+            };
+            answer.company_applications = Some(totals(&count(&only, None)).1);
+        }
+    }
+    // その会社に応募が無いなら、読み違いを疑わせる数は要らない。
+    if answer.company_applications != Some(0) {
+        answer.relaxed = relaxed(&answer, &query, owner.as_ref(), count);
+        // 会社が一覧に当たっていて、その会社の求人を出せているなら、会社名を外した数は要らない。
+        if answer.company_applications.is_some() && !answer.rows.is_empty() {
+            answer
+                .relaxed
+                .retain(|r| !r.condition.starts_with("会社名"));
+        }
+    }
     Ok(answer)
 }
 
@@ -585,14 +714,14 @@ fn count(
     owner: Option<&owner_todo::Owner>,
     query: &AppliedQuery,
     windows: &[(String, NaiveDate, NaiveDate)],
-    apps: &[App],
+    apps: &[Arc<Vec<App>>],
     read_at: String,
     today: NaiveDate,
 ) -> AppliedAnswer {
     let n = windows.len();
     let mut tally: HashMap<&str, Tally> = HashMap::new();
     let mut no_listing = 0;
-    for app in apps {
+    for app in apps.iter().flat_map(|part| part.iter()) {
         let inside: Vec<bool> = windows
             .iter()
             .map(|(_, from, to)| app.day >= *from && app.day <= *to)
@@ -641,6 +770,7 @@ fn count(
     })
     .collect();
     let mut found = BTreeSet::new();
+    let mut machine_listings = 0;
     for row in &base.index.records {
         let Some(t) = tally.get(row.id.as_str()) else {
             continue;
@@ -675,12 +805,14 @@ fn count(
                 .company
                 .as_deref()
                 .is_some_and(|w| !deal.is_some_and(|d| base.company_matches(d, w)))
-            || query
-                .occupation
-                .as_deref()
-                .is_some_and(|w| !occupation::matches(row, w))
         {
             continue;
+        }
+        if let Some(word) = &query.occupation {
+            if !occupation::matches(row, word) {
+                machine_listings += usize::from(occupation::is_left_out(row, word));
+                continue;
+            }
         }
         let company = deal.map_or_else(|| "（契約に結び付いていない）".into(), |d| base.company(d));
         let company_key = deal.map(|d| {
@@ -770,9 +902,7 @@ fn count(
         });
     }
     if let Some(v) = &query.occupation {
-        conditions.push(format!(
-            "職種か求人名に「{v}」を含む、または職種の区分が「{v}」"
-        ));
+        conditions.push(occupation::condition(v));
     }
     if !query.media.is_empty() {
         let names: Vec<_> = query.media.iter().map(|m| media_label(m)).collect();
@@ -831,6 +961,8 @@ fn count(
         notes,
         unused: vec![],
         relaxed: vec![],
+        company_applications: None,
+        machine_listings,
         applications_at: read_at,
         listings_at: base.index.built_at.clone(),
     }
@@ -843,3 +975,7 @@ pub(super) fn jst_minute(at: &str) -> String {
         .map(|(t, jst)| t.with_timezone(&jst).format("%-m/%-d %H:%M").to_string())
         .unwrap_or_default()
 }
+
+#[cfg(test)]
+#[path = "applied_tests.rs"]
+mod tests;

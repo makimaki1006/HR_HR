@@ -651,6 +651,8 @@ pub struct Sheets {
     pub mail_mtg: Arc<SheetData>,
     pub mail_history: Arc<SheetData>,
     pub zoom_mtg: Arc<SheetData>,
+    /// `CS_ZoomMTG` を今回読めず、前に読めた値を使っている
+    pub zoom_stale: bool,
     pub handover: Arc<SheetData>,
     pub owner_hist: Arc<SheetData>,
     /// 生成時刻。シートが無い環境もあるので、読めなくても画面は出す。
@@ -659,29 +661,35 @@ pub struct Sheets {
     pub all_cached: bool,
 }
 
-/// 未作成タブは空として扱い、失敗を10分覚えて全画面からの再試行を抑える。
+/// 読めなくても画面を止めないシート。読めなければ前に読めた値、一度も読めていなければ空を返し、
+/// 失敗を10分覚えて全画面からの再試行を抑える (`force` = 画面の「読み直す」のときは待たない)。
+/// 戻り値の bool は「今回は読めず、前の値か空を返した」。
 async fn optional_sheet(
     client: &SheetsClient,
     store: &SheetStore,
     name: &'static str,
+    force: bool,
     cached: &mut bool,
-) -> Arc<SheetData> {
+) -> (Arc<SheetData>, bool) {
     static MISSES: std::sync::Mutex<Vec<(&'static str, std::time::Instant)>> =
         std::sync::Mutex::new(Vec::new());
-    if let Some(data) = store.fresh(name).await {
-        return data;
+    if !force {
+        if let Some(data) = store.fresh(name).await {
+            return (data, false);
+        }
     }
-    let missed = MISSES.lock().ok().is_some_and(|g| {
-        g.iter()
-            .any(|(n, t)| *n == name && t.elapsed() < CALL_SUMMARY_RETRY)
-    });
+    let missed = !force
+        && MISSES.lock().ok().is_some_and(|g| {
+            g.iter()
+                .any(|(n, t)| *n == name && t.elapsed() < CALL_SUMMARY_RETRY)
+        });
     if !missed {
         *cached = false;
         if let Ok(data) = store.refresh(client, name).await {
             if let Ok(mut g) = MISSES.lock() {
                 g.retain(|(n, _)| *n != name);
             }
-            return data;
+            return (data, false);
         }
         if let Ok(mut g) = MISSES.lock() {
             g.retain(|(n, _)| *n != name);
@@ -689,7 +697,8 @@ async fn optional_sheet(
         }
         tracing::warn!("コンサルの追加シートを読めません: {name}");
     }
-    empty_history_sheet()
+    let last = store.latest(name).await;
+    (last.unwrap_or_else(empty_history_sheet), true)
 }
 
 pub(crate) fn empty_history_sheet() -> Arc<SheetData> {
@@ -710,6 +719,38 @@ impl Sheets {
     /// メール履歴・メール推定はここには渡さない。
     pub fn factual_mtg(&self) -> std::borrow::Cow<'_, SheetData> {
         factual_mtg(&self.mtg, &self.zoom_mtg)
+    }
+
+    /// Zoom の開催記録を一度でも読めているか。読めていない間は接触・MTG が実際より少なく数えられるので、
+    /// 接触の数を「未取得」にし、接触・MTG の名札を立てない。前の値があるときは、その値で数える。
+    pub fn contacts_known(&self) -> bool {
+        ["deal_id", "date", "kind"]
+            .iter()
+            .all(|c| self.zoom_mtg.col(c).is_some())
+    }
+
+    /// 画面の注記用。`ready` = 読めた / `stale` = 前に読めた値 / `missing` = 一度も読めていない
+    pub fn zoom_status(&self) -> &'static str {
+        match (self.contacts_known(), self.zoom_stale) {
+            (false, _) => "missing",
+            (true, true) => "stale",
+            (true, false) => "ready",
+        }
+    }
+
+    /// Zoom の開催記録を最後に読めた時刻 (日本時間)
+    pub fn zoom_last_success_at(&self) -> Option<String> {
+        if !self.contacts_known() {
+            return None;
+        }
+        let ago = chrono::Duration::from_std(self.zoom_mtg.fetched_at.elapsed()).ok()?;
+        let at = chrono::Utc::now() + chrono::Duration::hours(9) - ago;
+        Some(at.format("%Y-%m-%d %H:%M").to_string())
+    }
+
+    /// 接触の数。数えられないときは `None` (画面は「未取得」)
+    pub fn contact_count(&self, n: usize) -> Option<usize> {
+        self.contacts_known().then_some(n)
     }
 }
 
@@ -792,34 +833,67 @@ pub(crate) fn night_issue() -> Option<String> {
 }
 
 pub async fn load(client: &SheetsClient, store: &SheetStore) -> Result<Sheets> {
+    load_with_refresh(client, store, &[]).await
+}
+
+/// `refresh` に並べたシートだけを取り直して読む (画面の「読み直す」)。
+/// 先に捨てずに取ってから差し替えるので、取り直しに失敗しても手元の値は消えない。
+pub async fn load_with_refresh(
+    client: &SheetsClient,
+    store: &SheetStore,
+    refresh: &[&str],
+) -> Result<Sheets> {
     let mut cached = true;
-    let night = optional_sheet(
+    let (night, _) = optional_sheet(
         client,
         store,
         crate::consulting_sync::night_log::TAB,
+        false,
         &mut cached,
     )
     .await;
     if let Ok(mut g) = NIGHT_LOG.lock() {
         *g = Some(night);
     }
+    let read = |name: &'static str| async move {
+        if refresh.contains(&name) {
+            store.refresh(client, name).await.map(|d| (d, false))
+        } else {
+            store.get(client, name).await
+        }
+    };
     macro_rules! fetch {
         ($name:expr) => {{
-            let (data, hit) = store
-                .get(client, $name)
+            let (data, hit) = read($name)
                 .await
                 .with_context(|| format!("シート「{}」が読めません", $name))?;
             cached &= hit;
             data
         }};
     }
-    let pending_recordings = match store.get(client, SHEET_PENDING_RECORDINGS).await {
+    let pending_recordings = match read(SHEET_PENDING_RECORDINGS).await {
         Ok((data, hit)) => {
             cached &= hit;
             Some(data)
         }
         Err(_) => None,
     };
+    let (mail_history, _) = optional_sheet(
+        client,
+        store,
+        SHEET_MAIL_HISTORY,
+        refresh.contains(&SHEET_MAIL_HISTORY),
+        &mut cached,
+    )
+    .await;
+    let (zoom_mtg, zoom_stale) = optional_sheet(
+        client,
+        store,
+        SHEET_ZOOM_MTG,
+        refresh.contains(&SHEET_ZOOM_MTG),
+        &mut cached,
+    )
+    .await;
     Ok(Sheets {
         pending_recordings,
         deal: fetch!(SHEET_DEAL),
@@ -828,13 +902,14 @@ pub async fn load(client: &SheetsClient, store: &SheetStore) -> Result<Sheets> {
         history: fetch!(SHEET_HISTORY),
         customer: fetch!(SHEET_CUSTOMER),
         mail_mtg: fetch!(SHEET_MAIL_MTG),
-        mail_history: optional_sheet(client, store, SHEET_MAIL_HISTORY, &mut cached).await,
-        zoom_mtg: optional_sheet(client, store, SHEET_ZOOM_MTG, &mut cached).await,
+        mail_history,
+        zoom_mtg,
+        zoom_stale,
         handover: fetch!(SHEET_HANDOVER),
         owner_hist: fetch!(SHEET_OWNER_HIST),
         // 🔴 これだけは**読めなくても落とさない**。鮮度が出ないだけで、
         //    画面そのものは開けるべきなので、失敗したら空のシートとして扱う。
-        meta: match store.get(client, SHEET_META).await {
+        meta: match read(SHEET_META).await {
             Ok((data, hit)) => {
                 cached &= hit;
                 data
@@ -2182,6 +2257,20 @@ fn meta_value(meta: &SheetData, key: &str) -> Option<String> {
 /// 取れないときは `None`。**推測で埋めない**（埋めると嘘になる）。
 pub fn generated_at(meta: &SheetData) -> Option<String> {
     meta_value(meta, "生成時刻(JST)")
+}
+
+/// 台帳 (Mac) が足す電話・メールが、表を作った夜より前のままなら 1 行 (Mac が動かなかった夜)。
+/// `CS_メタ` に作った時刻が無ければ (Python の夜の更新のシート) 出さない
+pub fn extras_note(meta: &SheetData) -> Option<String> {
+    let made = meta_value(meta, crate::consulting_sync::extras::META_KEY)?;
+    let made = chrono::DateTime::parse_from_rfc3339(made.trim()).ok()?;
+    let built = date10(&generated_at(meta)?)?;
+    (made.date_naive() < built).then(|| {
+        format!(
+            "台帳が足す電話・メールは {} の時点のままです（その後の分はまだ入っていません）。",
+            made.format("%m/%d %H:%M")
+        )
+    })
 }
 
 /// 生成時刻から基準日まで何日たったか。日付部分（先頭10文字）だけで数える。

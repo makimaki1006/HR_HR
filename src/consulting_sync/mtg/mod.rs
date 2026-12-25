@@ -7,9 +7,15 @@
 //! 読むだけ (Zoom・HubSpot の GET と検索)。AI を使う段 (種別の判定・会社名の読み取り・取引の選択・
 //! MTG の内容の読み取り) は C6 に残し、その段の前の夜までの結果 (`CS_日次状態` の中) だけを使う。
 
+pub mod first_goals;
+pub mod hiring;
 pub mod ledger;
 pub mod link;
+pub mod link_ai;
+pub mod minutes;
 pub mod sheet;
+pub mod strict;
+pub mod tries;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
@@ -37,6 +43,7 @@ const A_REVIEWS: &str = "consulting_mtg/link_zero/reviews.json";
 const A_SIGNALS: &str = "consulting_mtg/link_zero/link_signals.json";
 const A_CHOICES: &str = "consulting_mtg/link_zero/deal_choices.json";
 const A_FAILURES: &str = "consulting_dashboard/failures.json";
+const A_EXTRACT_FAILURES: &str = "consulting_mtg/extract_failures.json";
 /// 手で選んだ取引を読むページの上限 (100 件ずつ)
 const MANUAL_PAGES: usize = 200;
 
@@ -118,6 +125,14 @@ pub struct C4Outcome {
     pub ready_to_write: bool,
     /// 書いてはいけない理由 (空なら書いてよい)
     pub write_blockers: Vec<String>,
+    /// MTG の内容の読み取りで残した、渡した文と受け取った JSON (試しのときだけ)
+    #[serde(skip)]
+    pub minutes_capture: Vec<minutes::Capture>,
+    /// まだ内容を読んでいない MTG の数 (CS_メタ の「要約の積み残し」。Python の `failure_ledger.backlog`)
+    pub mtg_backlog: usize,
+    /// 読めなかった議事の回数 (`tries.rs`。MTG の内容を読んだ夜だけ。次の夜の `CS_日次状態` の `mtg_tries` に入れる)
+    #[serde(skip)]
+    pub mtg_tries: Option<Value>,
 }
 
 fn jsonl(s: Option<String>) -> Result<Vec<Value>, C4Error> {
@@ -252,6 +267,26 @@ pub struct C4Input<'a> {
     /// 会社名の読み取り・取引の選択の結果のうち使う印 (未設定ならその段は使わない)
     pub signals_stamp: String,
     pub choices_stamp: String,
+    /// MTG の内容の読み取り (C6)。None なら読まず、前の夜の抽出のまま
+    pub minutes: Option<MinutesRun<'a>>,
+    /// 結び付けの前の種別の判定・会社名の読み取り・取引の選択 (C6)。None なら前の夜の結果のまま
+    pub link_ai: Option<LinkAiRun<'a>>,
+    /// メールを新しく読む締め切り (C6)
+    pub mail_stops: mail::llm::Stops,
+    /// 前の夜の、読めなかった議事の回数 (`CS_日次状態` の `mtg_tries`。無ければ Null)
+    pub mtg_tries: Value,
+}
+
+/// 結び付けの前に MiniMax で読む段の設定 (Python の `classify-mtg`)
+pub struct LinkAiRun<'a> {
+    pub mm: &'a crate::consulting_sync::ai::MiniMax,
+    pub cfg: link_ai::LinkAiConfig,
+}
+
+/// MTG の内容を読む段の設定 (Python の `llm-mtg`)
+pub struct MinutesRun<'a> {
+    pub mm: &'a crate::consulting_sync::ai::MiniMax,
+    pub cfg: minutes::MinutesConfig,
 }
 
 /// C4 を作る (書かない)
@@ -335,12 +370,6 @@ pub async fn build_c4(
     out.stats
         .insert("抽出を前回の表から補った録画".into(), seeded.to_string());
     let have = done.clone();
-    // 録画ごとの抽出 (同じ録画が 2 行あれば後の行。行は写さず指すだけ)
-    let extracted: HashMap<String, &Value> = extracted_next
-        .iter()
-        .map(|e| (s(e, "uuid"), e))
-        .filter(|(u, _)| !u.is_empty())
-        .collect();
 
     super::mark("c4.ledger");
     // Zoom の台帳 (Python の `zoom-fetch`。始める日は Python の `mtg_since`)
@@ -384,7 +413,7 @@ pub async fn build_c4(
         zoom,
         requests: std::sync::atomic::AtomicU32::new(0),
     };
-    let lo = ledger::refresh(
+    let mut lo = ledger::refresh(
         &z,
         ledger::LedgerInput {
             ledger: prev_ledger,
@@ -428,6 +457,8 @@ pub async fn build_c4(
         input.now,
         input.internal_domains.clone(),
         &lo.ledger,
+        input.minutes.as_ref().map(|r| r.mm),
+        input.mail_stops,
     )
     .await?;
 
@@ -507,12 +538,132 @@ pub async fn build_c4(
             None
         }
     };
-    let signals = json_obj(&arts, A_SIGNALS)?;
-    let choices = json_obj(&arts, A_CHOICES)?;
+    let mut signals = json_obj(&arts, A_SIGNALS)?;
+    let mut choices = json_obj(&arts, A_CHOICES)?;
+    let mut reviews = json_obj(&arts, A_REVIEWS)?;
+    let failures: Value = match arts.get(A_FAILURES) {
+        Some(t) => serde_json::from_str(&t)
+            .map_err(|_| C4Error::Stopped(format!("{A_FAILURES} が読めません")))?,
+        None => json!({}),
+    };
+    let mut link_ai_files: Option<Vec<(&str, String)>> = None;
+    let mut signals_stamp = input.signals_stamp.clone();
+    let mut choices_stamp = input.choices_stamp.clone();
+    // 種別の判定・会社名の読み取り・取引の選択 (C6。Python の `classify-mtg`)。結び付けの前に回す
+    if let Some(run) = &input.link_ai {
+        super::mark("c4.link_ai");
+        let baseline: HashSet<String> = base_rows
+            .iter()
+            .map(|r| s(&Value::Object(r.clone()), "録画UUID"))
+            .collect();
+        let baseline_linked: HashSet<String> = base_rows
+            .iter()
+            .filter(|r| minutes::truthy(r.get("deal_id").unwrap_or(&Value::Null)))
+            .map(|r| s(&Value::Object(r.clone()), "録画UUID"))
+            .collect();
+        let choose_ids: HashSet<&str> = deals
+            .iter()
+            .filter(|d| !d.owner.is_empty())
+            .map(|d| d.owner.as_str())
+            .collect();
+        let choose_hosts: HashMap<String, String> = owners
+            .iter()
+            .filter(|(id, o)| choose_ids.contains(id.as_str()) && !s(o, "email").is_empty())
+            .map(|(id, o)| (s(o, "email").to_lowercase(), id.clone()))
+            .collect();
+        let failing: HashMap<String, HashSet<String>> = failures
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            v.as_object()
+                                .map(|o| o.keys().cloned().collect())
+                                .unwrap_or_default(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let scope: Vec<String> = match arts.get(link_ai::A_SCOPE) {
+            Some(t) => serde_json::from_str::<Vec<String>>(&t)
+                .map_err(|_| C4Error::Stopped(format!("{} が読めません", link_ai::A_SCOPE)))?,
+            None => Vec::new(),
+        };
+        let texts = link_ai::Texts::new(&z);
+        let consultant_emails: HashSet<String> = hosts.keys().cloned().collect();
+        let res = link_ai::run(
+            run.mm,
+            &texts,
+            link_ai::LinkAiInput {
+                ledger: &lo.ledger,
+                baseline: &baseline,
+                baseline_linked: &baseline_linked,
+                hosts: &consultant_emails,
+                deals: &deals,
+                choose_hosts: &choose_hosts,
+                reviews: reviews.clone(),
+                ai_reviews: json_obj(&arts, link_ai::A_AI_REVIEWS)?,
+                scope,
+                signals: signals.clone(),
+                choices: choices.clone(),
+                failing,
+            },
+            &run.cfg,
+        )
+        .await;
+        match res {
+            Ok(o) => {
+                for (k, v) in &o.stats {
+                    out.stats.insert(k.clone(), v.clone());
+                }
+                for (what, why) in &o.stopped {
+                    out.warnings
+                        .push(format!("{what}を途中で止めました ({why})"));
+                }
+                // ここで読んだ結果は今の基準の印で入る。設定の印が違えば結び付けで使われないので書く回は止める
+                for (what, set, now) in [
+                    (
+                        "会社名の読み取り",
+                        &mut signals_stamp,
+                        link_ai::signals_stamp(),
+                    ),
+                    ("取引の選択", &mut choices_stamp, link_ai::choose_stamp()),
+                ] {
+                    if !set.is_empty() && *set != now {
+                        out.write_blockers
+                            .push(format!("{what}の印の設定が、移した読み方の印と違います"));
+                    }
+                    *set = now;
+                }
+                reviews = o.reviews;
+                signals = o.signals;
+                choices = o.choices;
+                link_ai_files = Some(vec![
+                    (A_REVIEWS, Value::Object(reviews.clone()).to_string()),
+                    (
+                        link_ai::A_AI_REVIEWS,
+                        Value::Object(o.ai_reviews).to_string(),
+                    ),
+                    (link_ai::A_SCOPE, json!(o.scope).to_string()),
+                    (link_ai::A_PROGRESS, o.classify_progress.to_string()),
+                    (A_SIGNALS, Value::Object(signals.clone()).to_string()),
+                    (A_CHOICES, Value::Object(choices.clone()).to_string()),
+                ]);
+            }
+            Err(e) => {
+                out.warnings.push(format!(
+                    "種別の判定を回しませんでした ({e})。前の夜の結果で結び付けます"
+                ));
+                out.write_blockers.push(format!("種別の判定: {e}"));
+            }
+        }
+    }
     // 印が前の夜の読みのどれとも合わなければ、Python 側で読み方が変わって印が古い。書く回は止める
     for (what, rows, stamp) in [
-        ("会社名の読み取り", &signals, &input.signals_stamp),
-        ("取引の選択", &choices, &input.choices_stamp),
+        ("会社名の読み取り", &signals, &signals_stamp),
+        ("取引の選択", &choices, &choices_stamp),
     ] {
         if !stamp.is_empty()
             && !rows.is_empty()
@@ -529,32 +680,124 @@ pub async fn build_c4(
         hosts,
         mail: mail_ix,
         old_by,
-        reviews: json_obj(&arts, A_REVIEWS)?,
+        reviews,
         signals,
         choices,
-        signals_stamp: input.signals_stamp.clone(),
-        choices_stamp: input.choices_stamp.clone(),
+        signals_stamp: signals_stamp.clone(),
+        choices_stamp: choices_stamp.clone(),
         manual,
-        failures: match arts.get(A_FAILURES) {
-            Some(t) => serde_json::from_str(&t)
-                .map_err(|_| C4Error::Stopped(format!("{A_FAILURES} が読めません")))?,
-            None => json!({}),
-        },
+        failures,
         today: today.to_string(),
     });
     // 印が無いと AI の読みで付いた結び付けが外れる。書く回は止める
-    if input.signals_stamp.is_empty() {
+    if signals_stamp.is_empty() {
         out.warnings
             .push("会社名の読み取りの印が未設定なので、その結果は使っていません".into());
         out.write_blockers
             .push("会社名の読み取りの印 (CONSULTING_LINK_SIGNALS_STAMP) がありません".into());
     }
-    if input.choices_stamp.is_empty() {
+    if choices_stamp.is_empty() {
         out.warnings
             .push("取引の選択の印が未設定なので、その結果は使っていません".into());
         out.write_blockers
             .push("取引の選択の印 (CONSULTING_DEAL_CHOICE_STAMP) がありません".into());
     }
+
+    // MTG の内容の読み取り (C6。Python の `llm-mtg`)。稼働中の本体取引の契約期間中の録画のうち、
+    // まだ読んでいないものを古い順に読む。読めた分を抽出に足し、読めなかった分は次の夜に同じ対象として読む
+    let mut extract_failures: Option<String> = None;
+    if let Some(run) = &input.minutes {
+        super::mark("c4.minutes");
+        let pdeals = super::calls::pdeals(input.deals_table);
+        let act = minutes::active_contract_uuids(&pdeals, linked.iter().map(|r| &r.cells));
+        let targets = minutes::select_targets(
+            &lo.ledger,
+            &act,
+            &done,
+            &out.mtg_since,
+            minutes::newest_first(),
+        );
+        // その夜の新しい録画を先に読み、たまった録画は残りの時間で読む。前に読めなかった録画は最後に回し、
+        // 今の読み方で決めた回数 (別々の夜) 答えが使えなかった録画は読み直さない (`tries.rs`)
+        let mut tries = tries::parse(Some(&input.mtg_tries));
+        let give_up = tries::give_up_after();
+        let plan = minutes::plan_mark(&run.mm.model);
+        let (targets, gave_up) =
+            tries::order(targets, &input.since.to_string(), &tries, give_up, &plan);
+        out.stats
+            .insert("MTG の内容を読む対象".into(), targets.len().to_string());
+        if gave_up > 0 {
+            out.stats.insert(
+                "MTG の内容を読めないとして読まなかった録画".into(),
+                gave_up.to_string(),
+            );
+        }
+        let mo = minutes::run(&z, run.mm, targets, &run.cfg).await;
+        minutes::apply_vtt(&mut lo.ledger, &mo.vtt);
+        out.stats.insert(
+            "MTG の内容を読んだ録画".into(),
+            mo.results.len().to_string(),
+        );
+        out.stats.insert(
+            "MTG の内容を読めなかった録画".into(),
+            mo.failures.len().to_string(),
+        );
+        for (why, n) in &mo.skipped {
+            out.stats.insert(
+                format!("MTG の内容を読まなかった録画 ({why})"),
+                n.to_string(),
+            );
+        }
+        if let Some(why) = &mo.stopped {
+            out.stats
+                .insert("MTG の内容の読み取りを止めた理由".into(), why.clone());
+        }
+        // 読めた分を足す (Python は終わった順に追記する)
+        let ok: HashSet<String> = mo.results.iter().map(|r| s(r, "uuid")).collect();
+        tries::update(
+            &mut tries,
+            &today.to_string(),
+            &plan,
+            &ok,
+            &mo.failures,
+            &mo.counted,
+        );
+        out.mtg_tries = Some(tries::to_value(&tries));
+        extracted_next.extend(mo.results);
+        // 読めなかった録画 (読めたものは除く。Python の `extract_failures.json`)
+        let fails: Map<String, Value> = mo
+            .failures
+            .into_iter()
+            .filter(|(u, _)| !ok.contains(u))
+            .map(|(u, why)| (u, Value::String(why)))
+            .collect();
+        extract_failures = Some(Value::Object(fails).to_string());
+        out.minutes_capture = mo.capture;
+    }
+    // まだ内容を読んでいない MTG (稼働中の本体取引の契約期間中の録画のうち、抽出に無く、
+    // 台帳の文字起こしが読めていて 500 字を超えるもの。期間では区切らない。Python の `failure_ledger.backlog`)
+    {
+        let pdeals = super::calls::pdeals(input.deals_table);
+        let act = minutes::active_contract_uuids(&pdeals, linked.iter().map(|r| &r.cells));
+        let read: HashSet<String> = extracted_next.iter().map(|e| s(e, "uuid")).collect();
+        let rows: HashMap<String, &Value> = lo.ledger.iter().map(|r| (s(r, "uuid"), r)).collect();
+        out.mtg_backlog = act
+            .iter()
+            .filter(|(u, _)| !read.contains(u))
+            .filter(|(u, _)| {
+                rows.get(u).is_some_and(|r| {
+                    s(r, "vtt_state") == "ok"
+                        && r.get("vtt_chars").and_then(Value::as_f64).unwrap_or(0.0) > 500.0
+                })
+            })
+            .count();
+    }
+    // 録画ごとの抽出 (同じ録画が 2 行あれば後の行。行は写さず指すだけ)
+    let extracted: HashMap<String, &Value> = extracted_next
+        .iter()
+        .map(|e| (s(e, "uuid"), e))
+        .filter(|(u, _)| !u.is_empty())
+        .collect();
 
     super::mark("c4.tables");
     // 表
@@ -606,6 +849,12 @@ pub async fn build_c4(
         crate::consulting_sync::state::lines(extracted_next.iter()),
     );
     out.artifacts.insert(A_OWNER.into(), oh.to_string());
+    if let Some(f) = extract_failures {
+        out.artifacts.insert(A_EXTRACT_FAILURES.into(), f);
+    }
+    for (k, v) in link_ai_files.unwrap_or_default() {
+        out.artifacts.insert(k.into(), v);
+    }
     out.linked = linked.into_iter().map(|r| r.cells).collect();
     out.waiting = waiting.into_iter().map(|r| r.cells).collect();
     out.handovers = handovers;

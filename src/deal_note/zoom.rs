@@ -314,6 +314,12 @@ impl Zoom {
 
     /// 文字起こし (VTT をテキストにしたもの) と状態
     pub async fn transcript(&self, files: &[Value]) -> (Option<String>, String) {
+        let (vtt, state) = self.transcript_vtt(files).await;
+        (vtt.map(|t| vtt_to_text(&t)), state)
+    }
+
+    /// 文字起こしの VTT をそのまま (発言の時刻と話し手を残す) と状態
+    pub async fn transcript_vtt(&self, files: &[Value]) -> (Option<String>, String) {
         let ft = |f: &Value, k: &str| f.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let tf = files
             .iter()
@@ -344,7 +350,7 @@ impl Zoom {
                 if let Ok(b) = crate::mem_watch::read_body(crate::mem_watch::Peer::Zoom, r).await {
                     let t = String::from_utf8_lossy(&b).into_owned();
                     if !t.is_empty() {
-                        return (Some(vtt_to_text(&t)), "ok".into());
+                        return (Some(t), "ok".into());
                     }
                 }
             }
@@ -354,7 +360,7 @@ impl Zoom {
                 if let Ok(b) = crate::mem_watch::read_body(crate::mem_watch::Peer::Zoom, r).await {
                     let t = String::from_utf8_lossy(&b).into_owned();
                     if !t.is_empty() {
-                        return (Some(vtt_to_text(&t)), "ok".into());
+                        return (Some(t), "ok".into());
                     }
                 }
             }

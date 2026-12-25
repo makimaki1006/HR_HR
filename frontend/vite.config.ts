@@ -56,6 +56,10 @@ export default defineConfig({
         ask: fromHere('src/entries/ask.tsx'),
         // 先回りの提案 (2026-12-24): /app/proactive。テスターだけ
         proactive: fromHere('src/entries/proactive.tsx'),
+        // MTG の文字起こしから求人の修正案 (2026-12-24): /app/fix-from-mtg。テスターだけ
+        'fix-from-mtg': fromHere('src/entries/fix-from-mtg.tsx'),
+        // MTG の前に、前回までに決まったことを見る (2026-12-24): /app/mtg-reminder。テスターだけ
+        'mtg-reminder': fromHere('src/entries/mtg-reminder.tsx'),
       },
     },
   },

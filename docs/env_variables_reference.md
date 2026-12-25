@@ -434,6 +434,22 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | `CONSULTING_SYNC_MEM_STOP_MB` | `1900` | 夜の更新の読み取りと組み立ての間に、匿名メモリ (cgroup の `memory.stat` の anon。読めなければプロセスの `RssAnon`) がこの MB を超えたら、夜の更新だけを止める (書かない・前の表のまま)。待たずに一気に増える所 (メールの段の始めと終わり) の手前では、今の量に増える見込みを足して確かめる。Linux 以外では測らない |
 | `CONSULTING_SYNC_MEM_HEADROOM_MB` | `800` | 夜の更新を始める前に、`CONSULTING_SYNC_MEM_STOP_MB` までこの MB の空きが無ければ始めない (回数に数えず、空いたら 3:30 までに始める)。Linux 以外では測らない |
 | `CONSULTING_SYNC_TRIAL_SPREADSHEET_ID` | 未設定 | 手元の道具の試し書き (`consulting_sync --nightly --trial-write`) だけが使う写しのシート。`SPREADSHEET_ID` などの本番のシートと同じなら断る。アプリは読まない |
+| `CONSULTING_NIGHTLY_AI` | 未設定 (AI を使わない) | `1` のとき夜の更新の AI の段 (C6) を全部動かす (種別の判定・会社名・取引の選択・MTG の内容・メールの種類・通話の要約)。鍵は `MINIMAX_API_KEY`、モデルは `MINIMAX_MODEL` (既定 `MiniMax-M3`)。1 週間の枠の残りが `CONSULTING_MINIMAX_MIN_WEEKLY_PCT` (既定 40) %、5 時間の枠が `CONSULTING_MINIMAX_MIN_INTERVAL_PCT` (既定 30) % を切ったら止める。鍵が無いと `CS_メタ` に「止まっています」と出す |
+| `CONSULTING_MTG_LIMIT` | `1000` | 夜の更新が 1 晩に MTG の内容を読む録画の数の上限 |
+| `CONSULTING_MTG_WORKERS` | `8` | MTG の内容の読み取りの並列 |
+| `CONSULTING_MTG_MODEL` | 未設定 (`MINIMAX_MODEL` と同じ) | 議事 (MTG の内容) だけモデルを替える。M3 以外は採用の進捗の数の決まりと検査を足す |
+| `CONSULTING_MTG_CUT_MODEL` | 未設定 (使わない) | 答えが上限で切れた議事だけ、このモデルで読み直す。入れたときは、ふだんのモデルが 1 回切れた所で 2 回目からこのモデルに回す |
+| `CONSULTING_MTG_NEWEST_FIRST` | 未設定 (古い順) | `1` で、たまった議事を新しい順に読む。その夜の新しい録画はどちらでも先に読む |
+| `CONSULTING_MTG_GIVE_UP_TRIES` | `3` | MiniMax の答えが使えなかった夜 (切れた・形が合わない) が何回 (続けてでなくてよい) になったら、その議事を読み直さないとするか。401・402・429・通信の失敗・枠の停止・時間切れの夜は数えない。読み直さない議事は `CS_メタ` の「読めない議事」に出す (消さない)。議事の読み方の設定を替えると 0 から数え直す |
+| `CONSULTING_MTG_STREAM` / `CONSULTING_MTG_REASONING_EFFORT` | `1` / `low` | 議事を M3 以外で読むときの受け取り方と考える量 |
+| `CONSULTING_MTG_STRICT` | 未設定 | `1` で議事のあいさつだけの契約判定と欄の名前の書き違いを止める |
+| `CONSULTING_CALL_LIMIT` / `CONSULTING_CALL_WORKERS` | `395` / `8` | 通話の要約の 1 晩の件数と並列 |
+| `CONSULTING_CALL_VERIFY` | 未設定 (AI の夜だけ動かす) | 通話の要約の 2 段目。`1` で動かし `0` で止める |
+| `CONSULTING_CLASSIFY_LIMIT` | `1000` | 種別の判定・会社名・取引の選択のそれぞれの 1 晩の件数 |
+| `CONSULTING_MAIL_LLM_LIMIT` | `5000` | 1 晩に新しく読むメールの種類の上限 (毎晩の新しい分) |
+| `CONSULTING_MAIL_BACKFILL_SECONDS` / `CONSULTING_MAIL_BACKFILL_WORKERS` | `3600` / `16` | 過去分のメールの種類の読み取りの時間の上限と並列 (ほかの段のあと、残りの時間で読む) |
+| `CONSULTING_MAIL_BACKFILL_MIN_WEEKLY_PCT` | `60` | 1 週間の MiniMax の枠の残りがこの % を切ったら、過去分のメールは読まない (毎晩の分は `CONSULTING_MINIMAX_MIN_WEEKLY_PCT` まで読む) |
+| `MINIMAX_STREAM` / `MINIMAX_REASONING_EFFORT` | 未設定 | 議事・通話の要約・メールの種類の答えを少しずつ受け取る (`1`) ・考える量 (`low`〜`max`、M3 では効かない) |
 
 ### コンサルKPI の日ごとの台帳 (既定 OFF、GitHub Actions `consulting_snapshot_daily.yml` の移植、2026-12-23)
 

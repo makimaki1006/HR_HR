@@ -88,7 +88,8 @@ fn sheets() -> Sheets {
     Sheets {
         pending_recordings: None,
         mail_history: crate::handlers::cs_dashboard::empty_history_sheet(),
-        zoom_mtg: crate::handlers::cs_dashboard::empty_history_sheet(),
+        zoom_stale: false,
+        zoom_mtg: tiny(&["deal_id", "date", "kind"], &[]),
         deal: load_tsv("CS_取引"),
         call: load_tsv("CS_通話明細"),
         mtg: load_tsv("CS_MTG"),
@@ -625,7 +626,7 @@ fn 開始日が空の取引を契約後に接触ゼロと言い切らない() {
     contacts.insert("空".to_string(), vec![d("2026-03-01"), d("2026-08-01")]);
     contacts.insert("前だけ".to_string(), vec![d("2026-03-01")]);
 
-    let v = super::routes::risk(&[&no_start, &before], &contacts, today);
+    let v = super::routes::risk(&[&no_start, &before], &contacts, today, true);
     let top = v["top"].as_array().unwrap();
     let row = |id: &str| top.iter().find(|r| r["deal_id"] == id).unwrap().clone();
 
@@ -1650,6 +1651,32 @@ fn 生成時刻が無ければ分からないと返す() {
         super::generated_age_days(&empty, fixture_day()).is_none(),
         "空なのに経過日数を返した（0日＝今日 と誤認させる）"
     );
+}
+
+/// 台帳 (Mac) が足す分が、表を作った夜より前のままなら時点を出す。作った時刻が無いシートでは出さない。
+#[test]
+fn 台帳が足す分が古いままなら時点を出す() {
+    let meta = |rows: &[(&str, &str)]| SheetData {
+        header: vec!["key".into(), "value".into()],
+        rows: rows
+            .iter()
+            .map(|(k, v)| vec![Arc::from(*k), Arc::from(*v)])
+            .collect(),
+        fetched_at: Instant::now(),
+    };
+    let key = crate::consulting_sync::extras::META_KEY;
+    let old = meta(&[
+        ("生成時刻(JST)", "2026-12-26 01:40:00"),
+        (key, "2026-12-24T00:20:00+09:00"),
+    ]);
+    let note = super::extras_note(&old).expect("古いので出す");
+    assert!(note.contains("12/24 00:20"), "{note}");
+    let fresh = meta(&[
+        ("生成時刻(JST)", "2026-12-26 01:40:00"),
+        (key, "2026-12-26T00:20:00+09:00"),
+    ]);
+    assert!(super::extras_note(&fresh).is_none());
+    assert!(super::extras_note(&meta(&[("生成時刻(JST)", "2026-12-26 01:40:00")])).is_none());
 }
 
 /// 自動更新の予定（S-9）。時刻をコードに直書きせず、CS_メタ → 環境変数 の順で引き、
@@ -3958,7 +3985,8 @@ fn trend_tiny(meta_asof: &str) -> Sheets {
     Sheets {
         pending_recordings: None,
         mail_history: crate::handlers::cs_dashboard::empty_history_sheet(),
-        zoom_mtg: crate::handlers::cs_dashboard::empty_history_sheet(),
+        zoom_stale: false,
+        zoom_mtg: tiny(&["deal_id", "date", "kind"], &[]),
         deal: tiny(
             &[
                 "deal_id",
@@ -4225,7 +4253,8 @@ fn trend_sites() -> Sheets {
     Sheets {
         pending_recordings: None,
         mail_history: crate::handlers::cs_dashboard::empty_history_sheet(),
-        zoom_mtg: crate::handlers::cs_dashboard::empty_history_sheet(),
+        zoom_stale: false,
+        zoom_mtg: tiny(&["deal_id", "date", "kind"], &[]),
         deal: tiny(
             &[
                 "deal_id",
@@ -4592,7 +4621,8 @@ fn handover_tiny() -> Sheets {
     Sheets {
         pending_recordings: None,
         mail_history: crate::handlers::cs_dashboard::empty_history_sheet(),
-        zoom_mtg: crate::handlers::cs_dashboard::empty_history_sheet(),
+        zoom_stale: false,
+        zoom_mtg: tiny(&["deal_id", "date", "kind"], &[]),
         deal: tiny(
             &dh,
             &[
@@ -5882,7 +5912,8 @@ fn 案件の詳細の付け直しの印と要約の結合を小さなシート�
     let sh = Sheets {
         pending_recordings: None,
         mail_history: crate::handlers::cs_dashboard::empty_history_sheet(),
-        zoom_mtg: crate::handlers::cs_dashboard::empty_history_sheet(),
+        zoom_stale: false,
+        zoom_mtg: tiny(&["deal_id", "date", "kind"], &[]),
         deal: tiny(
             &[
                 "deal_id",
@@ -6484,12 +6515,12 @@ fn act_views_are_defined_by_the_deal_flags() {
     for r in rows {
         let f = &r["flags"];
         let views = &r["views"];
-        let contact = has_str(f, "接触の記録が無い") || has_str(f, "接触が30日以上空いている");
+        let contact = has_str(f, "接触の記録が無い") || has_str(f, "接触が30日を超えて空いている");
         let want_top = has_str(f, "満了まで60日以内")
             && contact
             && r["amount"].as_f64().is_some_and(|a| a >= 500_000.0);
         let want_silent = has_str(f, "接触の記録が無い")
-            || (has_str(f, "接触が30日以上空いている")
+            || (has_str(f, "接触が30日を超えて空いている")
                 && r["days_since_contact"].as_i64().is_some_and(|x| x > 90));
         // 初回契約は売上回数が1回（first_sales）。この fixture では継続0回と同じ集合にしてある
         assert_eq!(
@@ -6791,7 +6822,8 @@ fn deal_rows_memo_matches_uncached_and_follows_refetch() {
     let flip = Sheets {
         pending_recordings: None,
         mail_history: crate::handlers::cs_dashboard::empty_history_sheet(),
-        zoom_mtg: crate::handlers::cs_dashboard::empty_history_sheet(),
+        zoom_stale: false,
+        zoom_mtg: tiny(&["deal_id", "date", "kind"], &[]),
         all_cached: !sh.all_cached,
         deal: sh.deal.clone(),
         call: sh.call.clone(),
@@ -6871,7 +6903,8 @@ fn act_view_diff_memo_reuses_only_for_the_same_sheets_and_day() {
     let sh2 = Sheets {
         pending_recordings: None,
         mail_history: crate::handlers::cs_dashboard::empty_history_sheet(),
-        zoom_mtg: crate::handlers::cs_dashboard::empty_history_sheet(),
+        zoom_stale: false,
+        zoom_mtg: tiny(&["deal_id", "date", "kind"], &[]),
         deal: sh.deal.clone(),
         call: Arc::new(SheetData {
             header: sh.call.header.clone(),
@@ -7338,7 +7371,7 @@ fn 開始前に立てない名札は開始前の行に無く今日の札の分�
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert_eq!(only, ["接触の記録が無い", "接触が30日以上空いている"]);
+    assert_eq!(only, ["接触の記録が無い", "接触が30日を超えて空いている"]);
     let rows = b["rows"].as_array().unwrap();
     let pre: Vec<&Value> = rows.iter().filter(|r| r["not_started"] == true).collect();
     assert!(
@@ -8133,4 +8166,69 @@ fn 初回契約は売上回数で決まる() {
         .unwrap()
         .iter()
         .all(|r| !r["reason"].as_str().unwrap().contains("初回契約ではない")));
+}
+
+#[test]
+fn zoom_partial_does_not_create_contact_alerts_or_zeroes() {
+    let day = super::date10("2026-09-18").unwrap();
+    let mut sh = trend_tiny("2026-09-18");
+    sh.call = tiny(&[], &[]);
+    sh.mtg = tiny(&[], &[]);
+    sh.zoom_mtg = tiny(
+        &["deal_id", "date", "kind"],
+        &[&["d1", "2026-08-05", "実施"]],
+    );
+    let row = |sh: &Sheets, id: &str| {
+        super::routes::deal_rows(sh, day)
+            .0
+            .into_iter()
+            .find(|r| r["deal_id"] == id)
+            .unwrap()
+    };
+    let ready = row(&sh, "d1");
+    assert_eq!(ready["days_since_contact"], 44);
+    sh.zoom_stale = true;
+    let stale = row(&sh, "d1");
+    assert_eq!(stale["n_contact"], 1);
+    assert_eq!(stale["days_since_contact"], 44);
+    assert_eq!(stale["contact_rate"], 50.0);
+    // 前に読めた値があるときは、その値で数え、名札も同じに立てる (画面には前回の値と注記を出す)
+    assert_eq!(stale["flags"], ready["flags"]);
+    let meta = super::routes::freshen(serde_json::json!({"meta":{}}), &sh, day);
+    assert_eq!(meta["meta"]["zoom_status"], "stale");
+    assert!(meta["meta"]["zoom_last_success_at"].is_string());
+    sh.zoom_mtg = super::empty_history_sheet();
+    let cold = row(&sh, "d1");
+    for key in [
+        "days_since_contact",
+        "contact_rate",
+        "n_contact",
+        "contact_touched",
+    ] {
+        assert!(cold[key].is_null(), "{key}: {cold}");
+    }
+    assert_eq!(cold["contact_months"], 2);
+    assert!(!cold["flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f == "接触の記録が無い"));
+    let team = super::routes::build_team(&sh, day);
+    assert!(team["status"]["rows"][0]["no_contact"].is_null());
+    assert!(team["contact"]["month"]["team"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["contacts"]
+        .is_null());
+    sh.zoom_mtg = tiny(&["deal_id", "date", "kind"], &[]);
+    sh.zoom_stale = false;
+    let recovered = row(&sh, "d1");
+    assert_eq!(recovered["n_contact"], 0);
+    assert_eq!(recovered["contact_rate"], 0.0);
+    assert!(recovered["flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f == "接触の記録が無い"));
 }

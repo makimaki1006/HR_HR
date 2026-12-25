@@ -1,7 +1,10 @@
 // URL の状態: ?view=team|today|board|detail&c=担当&flag=名札&band=区分&id=取引ID
 export type View = 'first' | 'team' | 'today' | 'board' | 'detail' | 'customer' | 'renewal' | 'results';
 
+export type TodayFilter = '' | 'today' | 'soon' | 'started' | 'before' | 'flags2';
+
 export interface Route {
+  todayFilter?: TodayFilter;
   view: View;
   /** 担当 (コンサル担当者) で絞る */
   c: string;
@@ -26,16 +29,25 @@ export const VIEWS: { key: View; label: string; note: string; group: string }[] 
   { key: 'results', label: '成果と継続', note: '月に1回、継続・成果・記録の確認', group: '月1の確認' },
 ];
 
+/** 名前を変えた注意。貼られた古い URL の絞り込みも開く (旧画面の LEGACY_FLAGS と同じ) */
+const LEGACY_FLAGS: Record<string, string | undefined> = {
+  '接触が30日以上空いている': '接触が30日を超えて空いている',
+};
+
 export function parseRoute(search: string): Route {
   const q = new URLSearchParams(search);
   const v = q.get('view');
   const view: View = v === 'first' || v === 'today' || v === 'board' || v === 'detail' || v === 'customer' || v === 'renewal' || v === 'results' ? v : 'team';
-  return { view, c: q.get('c') ?? '', flag: q.get('flag') ?? '', band: q.get('band') ?? '', id: q.get('id') ?? '', houjin: q.get('houjin') ?? '' };
+  const filter = q.get('todayFilter');
+  const todayFilter = filter === 'today' || filter === 'soon' || filter === 'started' || filter === 'before' || filter === 'flags2' ? filter : '';
+  const flag = q.get('flag') ?? '';
+  return { view, todayFilter, c: q.get('c') ?? '', flag: LEGACY_FLAGS[flag] ?? flag, band: q.get('band') ?? '', id: q.get('id') ?? '', houjin: q.get('houjin') ?? '' };
 }
 
 export function routeHref(route: Route): string {
   const q = new URLSearchParams();
   if (route.view !== 'team') q.set('view', route.view);
+  if (route.view === 'today' && route.todayFilter) q.set('todayFilter', route.todayFilter);
   if (route.c !== '') q.set('c', route.c);
   if (route.flag !== '') q.set('flag', route.flag);
   if (route.band !== '') q.set('band', route.band);

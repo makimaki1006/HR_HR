@@ -117,6 +117,8 @@ pub(crate) struct SimilarRow {
 pub(crate) struct SimilarAnswer {
     /// 会社名で複数の取引が当たったとき。空でなければ数えていない。
     pub(crate) choices: Vec<AskChoice>,
+    /// 候補を出した理由。無ければ、会社名で複数の取引が当たったとき。
+    pub(crate) choices_reason: Option<String>,
     pub(crate) deal_id: String,
     pub(crate) deal_name: String,
     pub(crate) deal_url: String,
@@ -539,7 +541,73 @@ pub(crate) async fn run(
     compare(&base, deal, owner, query, corporations.as_ref())
 }
 
-fn compare(
+/// 勤務地の市区町村を、求人の多い順に 2 つまで。別の営業所の契約だと気づけるようにする。
+fn places(rows: &[&Listing]) -> String {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for row in rows {
+        let city = row.municipality.as_deref().unwrap_or("");
+        let place = format!("{}{city}", row.prefecture.as_deref().unwrap_or(""));
+        if !place.is_empty() {
+            *counts.entry(place).or_default() += 1;
+        }
+    }
+    let mut counts: Vec<(String, usize)> = counts.into_iter().collect();
+    counts.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let rest = counts.len().saturating_sub(2);
+    let names: Vec<String> = counts.into_iter().take(2).map(|(name, _)| name).collect();
+    match (names.is_empty(), rest) {
+        (true, _) => "勤務地の記録なし".into(),
+        (_, 0) => names.join("・"),
+        _ => format!("{} ほか{rest}か所", names.join("・")),
+    }
+}
+/// 同じ会社の別の契約のうち、（その職種の）求人が付いているもの。契約中・新しい順。
+fn sister_choices(
+    base: &Base,
+    deal: &Deal,
+    word: Option<&str>,
+    company_key: &dyn Fn(&Deal) -> String,
+) -> Vec<AskChoice> {
+    let own = company_key(deal);
+    let mut found: BTreeMap<&str, (Contract, Vec<&Listing>)> = BTreeMap::new();
+    for row in &base.index.records {
+        let Some(c) = base.contract(row).filter(|c| c.deal.id != deal.id) else {
+            continue;
+        };
+        if company_key(c.deal) == own && word.is_none_or(|w| occupation::matches(row, w)) {
+            found
+                .entry(c.deal.id.as_str())
+                .or_insert((c, vec![]))
+                .1
+                .push(row);
+        }
+    }
+    let mut found: Vec<(Contract, Vec<&Listing>)> = found.into_values().collect();
+    found.sort_by(|(a, _), (b, _)| {
+        (b.active, &b.deal.created_at, &a.deal.id).cmp(&(a.active, &a.deal.created_at, &b.deal.id))
+    });
+    found
+        .into_iter()
+        .take(20)
+        .map(|(c, listings)| AskChoice {
+            id: c.deal.id.clone(),
+            label: c.deal.name.clone().unwrap_or_else(|| base.company(c.deal)),
+            note: format!(
+                "{}・求人 {}件（{}）・{}",
+                base.company(c.deal),
+                listings.len(),
+                places(&listings),
+                if c.active {
+                    "契約中"
+                } else {
+                    "契約終了"
+                }
+            ),
+        })
+        .collect()
+}
+
+pub(super) fn compare(
     base: &Base,
     deal: &Deal,
     owner: Option<String>,
@@ -566,6 +634,21 @@ fn compare(
         .filter(|r| word.as_deref().is_none_or(|w| occupation::matches(r, w)))
         .collect();
     if mine.is_empty() {
+        // 求人が、同じ会社の別の契約に付いていることがある。その契約を選んでもらう。
+        let choices = sister_choices(base, deal, word.as_deref(), &company_key);
+        if !choices.is_empty() {
+            let what = word
+                .as_ref()
+                .map_or_else(|| "求人".into(), |w| format!("「{w}」の求人"));
+            return Ok(SimilarAnswer {
+                choices,
+                choices_reason: Some(format!(
+                    "「{}」には{what}が付いていません。同じ会社の次の契約に付いています。どれに近い実績かを選んでください。",
+                    deal.name.clone().unwrap_or_else(|| base.company(deal))
+                )),
+                ..Default::default()
+            });
+        }
         return Err(ToolError::Cannot(match &word {
             Some(w) => format!("この取引に「{w}」の求人が無いため、比べられません。"),
             None => "この取引を今の契約とする求人が無いため、職種や地域が分からず比べられません。"
@@ -730,6 +813,7 @@ fn compare(
     }
     Ok(SimilarAnswer {
         choices: vec![],
+        choices_reason: None,
         deal_id: deal.id.clone(),
         deal_name: deal.name.clone().unwrap_or_default(),
         deal_url: deal_url(&deal.id),

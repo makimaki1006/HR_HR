@@ -198,7 +198,10 @@ impl SheetData {
 
 /// 全シートの常駐キャッシュ。シート単位で TTL を持つ。
 pub struct SheetStore {
-    inner: RwLock<HashMap<String, Arc<SheetData>>>,
+    /// 値と、その値を取りに行き始めた順番
+    inner: RwLock<HashMap<String, (u64, Arc<SheetData>)>>,
+    /// 取りに行き始めた順番。先に始めて後から終わった取得が、新しい値を上書きしないために使う
+    started: AtomicU64,
     /// `invalidate` のたびに増やす。取得の途中で捨てられたら、取った値を入れない
     /// (書き込みの途中に読んだ値を、書き込みが済んだあとに覚えないため)
     dropped: AtomicU64,
@@ -208,6 +211,7 @@ impl SheetStore {
     pub fn new() -> Self {
         Self {
             inner: RwLock::new(HashMap::new()),
+            started: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
         }
     }
@@ -220,7 +224,7 @@ impl SheetStore {
     pub async fn get(&self, client: &SheetsClient, sheet: &str) -> Result<(Arc<SheetData>, bool)> {
         {
             let g = self.inner.read().await;
-            if let Some(d) = g.get(sheet) {
+            if let Some((_, d)) = g.get(sheet) {
                 if d.fetched_at.elapsed() < CACHE_TTL {
                     return Ok((Arc::clone(d), true));
                 }
@@ -228,16 +232,17 @@ impl SheetStore {
         }
         // 書き込みロックを取り直して再確認（同時リクエストで二重fetchしない）
         let mut g = self.inner.write().await;
-        if let Some(d) = g.get(sheet) {
+        if let Some((_, d)) = g.get(sheet) {
             if d.fetched_at.elapsed() < CACHE_TTL {
                 return Ok((Arc::clone(d), true));
             }
         }
+        let order = self.start();
         let data = fetch_sheet(client, sheet)
             .await
             .with_context(|| format!("シート「{sheet}」の取得に失敗"))?;
         let arc = Arc::new(data);
-        g.insert(sheet.to_string(), Arc::clone(&arc));
+        g.insert(sheet.to_string(), (order, Arc::clone(&arc)));
         Ok((arc, false))
     }
 
@@ -248,6 +253,7 @@ impl SheetStore {
     pub async fn fresh(&self, sheet: &str) -> Option<Arc<SheetData>> {
         let g = self.inner.read().await;
         g.get(sheet)
+            .map(|(_, d)| d)
             .filter(|d| d.fetched_at.elapsed() < CACHE_TTL)
             .map(Arc::clone)
     }
@@ -259,16 +265,21 @@ impl SheetStore {
     /// 案件管理の画面は読み込みを待たない作りなので、夜のあいだ取り直さず期限が切れていても
     /// 前回の値で答える (2026-11-16。取り直しは `cs_dashboard::note_view` が裏で始める)。
     pub async fn latest(&self, sheet: &str) -> Option<Arc<SheetData>> {
-        self.inner.read().await.get(sheet).map(Arc::clone)
+        self.inner
+            .read()
+            .await
+            .get(sheet)
+            .map(|(_, d)| Arc::clone(d))
     }
 
     /// テスト用: 取得したことにして入れる
     #[cfg(test)]
     pub async fn put_for_test(&self, sheet: &str, data: SheetData) {
+        let order = self.start();
         self.inner
             .write()
             .await
-            .insert(sheet.to_string(), Arc::new(data));
+            .insert(sheet.to_string(), (order, Arc::new(data)));
     }
 
     /// 取り直して差し替える。**取得のあいだロックを持たない。**
@@ -280,16 +291,35 @@ impl SheetStore {
     ///
     /// 取得のあいだに `invalidate` が呼ばれたら、取った値は返すが覚えない (次に読む人が取り直す)。
     pub async fn refresh(&self, client: &SheetsClient, sheet: &str) -> Result<Arc<SheetData>> {
+        self.refresh_with(sheet, fetch_sheet(client, sheet)).await
+    }
+
+    /// `refresh` の本体。先に始めた取得が後から終わったときは入れずに、入っている新しい値を返す。
+    async fn refresh_with(
+        &self,
+        sheet: &str,
+        fetch: impl std::future::Future<Output = Result<SheetData>>,
+    ) -> Result<Arc<SheetData>> {
         let before = self.dropped.load(Ordering::SeqCst);
-        let data = fetch_sheet(client, sheet)
+        let order = self.start();
+        let data = fetch
             .await
             .with_context(|| format!("シート「{sheet}」の取得に失敗"))?;
         let arc = Arc::new(data);
         let mut g = self.inner.write().await;
+        if let Some((held, newer)) = g.get(sheet) {
+            if *held > order {
+                return Ok(Arc::clone(newer));
+            }
+        }
         if self.dropped.load(Ordering::SeqCst) == before {
-            g.insert(sheet.to_string(), Arc::clone(&arc));
+            g.insert(sheet.to_string(), (order, Arc::clone(&arc)));
         }
         Ok(arc)
+    }
+
+    fn start(&self) -> u64 {
+        self.started.fetch_add(1, Ordering::SeqCst)
     }
 
     /// 明示的に破棄する（GAS の `?refresh=1` 相当）。
@@ -312,7 +342,7 @@ impl SheetStore {
         let g = self.inner.read().await;
         let mut v: Vec<_> = g
             .iter()
-            .map(|(k, d)| (k.clone(), d.rows.len(), d.fetched_at.elapsed().as_secs()))
+            .map(|(k, (_, d))| (k.clone(), d.rows.len(), d.fetched_at.elapsed().as_secs()))
             .collect();
         v.sort_by(|a, b| b.1.cmp(&a.1));
         v
@@ -508,6 +538,34 @@ mod tests {
             ],
             fetched_at: Instant::now(),
         }
+    }
+
+    /// 「読み直す」のあとに、先に始まっていた定期の取り直しが終わっても、古い値で上書きしない。
+    #[tokio::test]
+    async fn 先に始めた取り直しが後から終わっても新しい値を残す() {
+        let store = SheetStore::new();
+        let named = |name: &str| SheetData {
+            header: vec![name.into()],
+            rows: vec![],
+            fetched_at: Instant::now(),
+        };
+        let (finish, wait) = tokio::sync::oneshot::channel::<()>();
+        let old = store.refresh_with("CS_取引", async {
+            wait.await.unwrap();
+            Ok(named("古い"))
+        });
+        let new = async {
+            let data = store
+                .refresh_with("CS_取引", async { Ok(named("新しい")) })
+                .await
+                .unwrap();
+            finish.send(()).unwrap();
+            data
+        };
+        let (old, new) = tokio::join!(old, new);
+        assert_eq!(new.header[0], "新しい");
+        assert_eq!(old.unwrap().header[0], "新しい");
+        assert_eq!(store.latest("CS_取引").await.unwrap().header[0], "新しい");
     }
 
     #[test]

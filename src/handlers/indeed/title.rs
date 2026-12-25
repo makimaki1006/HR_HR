@@ -21,6 +21,7 @@ use super::render::{
     arrow, dec1_opt, dir_class, dual_line_chart, dumbbell_chart, esc, hbar_chart, json_str,
     line_chart, metric_card, num_opt, pct_opt, small_multiples, url_query,
 };
+use crate::db::turso_http::TursoDb;
 use crate::indeed::aggregate::Overview;
 use crate::indeed::data::snapshot;
 use crate::indeed::detail::{self, TitleDetail};
@@ -71,18 +72,19 @@ struct MinWages {
     rates: std::collections::HashMap<String, crate::minimum_wage::Rate>,
 }
 
-fn load_min_wages(state: &AppState) -> MinWages {
-    let rows = state
-        .turso_db
-        .as_ref()
-        .map(|tdb| {
-            tdb.query("SELECT * FROM v2_external_minimum_wage", &[])
-                .unwrap_or_else(|e| {
-                    tracing::warn!("最低賃金DB参照失敗、公式CSVを使用: {e}");
-                    Vec::new()
-                })
-        })
-        .unwrap_or_default();
+async fn load_min_wages(turso: Option<TursoDb>) -> MinWages {
+    let Some(db) = turso else {
+        return min_wages_from_rows(&[]);
+    };
+    let rows = tokio::task::spawn_blocking(move || {
+        db.query("SELECT * FROM v2_external_minimum_wage", &[])
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("最低賃金の取得タスクが終了: {e}")))
+    .unwrap_or_else(|e| {
+        tracing::warn!("最低賃金DB参照失敗、公式CSVを使用: {e}");
+        Vec::new()
+    });
     min_wages_from_rows(&rows)
 }
 
@@ -548,7 +550,7 @@ pub async fn tab_indeed_title(
             .map(|r| Overview::from_series(name, &r.series, &snap.meta.months)),
     };
 
-    let wages = load_min_wages(&state);
+    let wages = load_min_wages(state.turso_db.clone()).await;
     // 検索語まわり。引けなければその節を出さないだけ
     // 検索エンジン側の月次。Indeed 側と重ねるのに使う
     let season = crate::indeed::season::load(db)
@@ -1742,6 +1744,37 @@ mod tests {
         assert_eq!(w.by_pref["東京都"], expected.hourly_min_wage as f64);
         assert_eq!(w.rates["東京都"].source, "official_csv");
         assert_eq!(w.rates["東京都"].effective_date, expected.effective_date);
+    }
+
+    #[tokio::test]
+    async fn minimum_wage_remote_read_falls_back_and_recovers() {
+        let (remote, conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+        let read = || load_min_wages(Some(remote.turso().clone()));
+        let execute = |sql| conn.lock().unwrap().execute_batch(sql).unwrap();
+        let table = "CREATE TABLE v2_external_minimum_wage
+                     (prefecture TEXT, hourly_min_wage INTEGER, fiscal_year INTEGER, effective_date TEXT)";
+        let add =
+            "INSERT INTO v2_external_minimum_wage VALUES ('合成県', 1700, 2024, '2024-01-01')";
+        execute(table);
+        execute(add);
+        let wages = read().await;
+        assert_eq!(wages.by_pref["合成県"], 1700.0);
+        assert_eq!(wages.rates["合成県"].source, "database");
+
+        for sql in [
+            "DELETE FROM v2_external_minimum_wage",
+            "DROP TABLE v2_external_minimum_wage",
+        ] {
+            execute(sql);
+            let wages = read().await;
+            assert!(!wages.by_pref.contains_key("合成県"));
+            assert_eq!(wages.rates["東京都"].source, "official_csv");
+        }
+
+        execute(table);
+        execute(add);
+        execute("UPDATE v2_external_minimum_wage SET hourly_min_wage = 1800");
+        assert_eq!(read().await.by_pref["合成県"], 1800.0);
     }
 
     #[test]

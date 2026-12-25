@@ -4,7 +4,7 @@ import { EChart } from '../../components/EChart';
 import { mediaLabel, publicationLabel } from './hubspotListings';
 import type { DealSelection, HubSpotListing } from './hubspotListings';
 import { companyRollup, dealCutoff, dealEvents, dealTotals, eventSourceOf, cumulativeSeries, listingNumbers, mediaCutoffs, occupationStatus, regionText, ROLLUP_RULES, shareOfDeal, shortYen, weeklySeries } from './dealSummaryModel';
-import { dealGroup, loadDealData } from './dealSummaryLoad';
+import { dealGroup, loadDealData, readDealCompany } from './dealSummaryLoad';
 import { DealNextTodo } from './NextTodo';
 import { DealContract } from './DealContract';
 import { DealFirstGoals } from './DealFirstGoals';
@@ -63,7 +63,7 @@ export function DealSummary({ deal, billingByJob, onOpenListing, onOpenCompany, 
   useEffect(() => { onWideRef.current = onWide; onCompanyRef.current = onCompanyKnown; });
   useEffect(() => {
     const controller = new AbortController();
-    void loadDealData(deal.id, deal.name, controller.signal).then(async data => {
+    void loadDealData(deal.id, deal.name, controller.signal, true).then(async data => {
       if (controller.signal.aborted) return;
       setWide(false);
       setInfo(null);
@@ -79,13 +79,37 @@ export function DealSummary({ deal, billingByJob, onOpenListing, onOpenCompany, 
       // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- aborted can change while awaiting
       if (controller.signal.aborted) return;
       if (mine) setInfo(mine);
+      if (!deals.ok) data.companyLookupFailed = true;
       dealOnly();
     });
     return () => { controller.abort(); setCompanyScope(null); onWideRef.current?.(false); };
   }, [deal.id, deal.name, revision]);
   const retry = useCallback(() => { setSource({ status: 'loading' }); setRevision(value => value + 1); }, []);
+  // 事業所だけを読めなかったとき。求人と応募の表はそのままにして、事業所だけを読み直す。
+  const [retryingCompany, setRetryingCompany] = useState(false);
+  const companyRetry = useRef<AbortController | null>(null);
+  useEffect(() => () => { companyRetry.current?.abort(); companyRetry.current = null; setRetryingCompany(false); }, [deal.id, revision]);
+  const single = source.status === 'ready' ? source.datas[0] : undefined;
+  const retryCompany = async () => {
+    if (!single || companyRetry.current) return;
+    const controller = new AbortController();
+    companyRetry.current = controller;
+    setRetryingCompany(true);
+    const read = single.company ? { company: single.company, companyLookupFailed: false } : await readDealCompany(deal.id, controller.signal);
+    const deals = read.company ? await loadCompanyDeals(read.company.id) : null;
+    if (controller.signal.aborted) return;
+    companyRetry.current = null;
+    setRetryingCompany(false);
+    if (read.company) onCompanyRef.current?.(read.company);
+    const mine = deals?.ok ? deals.data.deals.find(item => item.id === deal.id) : undefined;
+    if (mine) setInfo(mine);
+    setSource({ status: 'ready', datas: [{ ...single, company: read.company, companyLookupFailed: read.companyLookupFailed === true || deals?.ok === false }] });
+  };
   // 上段：左に契約・成果、右に次の予定と初回MTGの目標（常に見るものをまとめて上に置く）。
-  return <><div className="nt-contract-grid ds-top"><DealContract key={deal.id} dealId={deal.id} onSaved={saved} onQueued={saved} onDetail={onDetail} /><div className="ds-side"><DealNextTodo key={`todo-${deal.id}`} dealId={deal.id} onSaved={saved} /><DealFirstGoals key={`goals-${deal.id}`} dealId={deal.id} />{tester && <DealDrafts key={`drafts-${deal.id}`} dealId={deal.id} />}</div></div><SummaryView scope="deal" dealId={deal.id} wide={wide} dealInfo={info} source={source} billingByJob={billingByJob} onOpenListing={onOpenListing} onRetry={retry} {...(onOpenCompany ? { onOpenCompany } : {})} /></>;
+  return <><div className="nt-contract-grid ds-top"><DealContract key={deal.id} dealId={deal.id} onSaved={saved} onQueued={saved} onDetail={onDetail} /><div className="ds-side"><DealNextTodo key={`todo-${deal.id}`} dealId={deal.id} onSaved={saved} /><DealFirstGoals key={`goals-${deal.id}`} dealId={deal.id} />{tester && <DealDrafts key={`drafts-${deal.id}`} dealId={deal.id} />}</div></div>
+    {single?.applicationsFailed ? <div role="alert" className="jc-load-band"><span>応募を読み込めませんでした。表の「—」は応募なしではありません。</span><button type="button" className="jc-button" onClick={retry}>もう一度読み込む</button></div>
+      : single?.companyLookupFailed && <div role="status" className="jc-load-band"><span>この案件の事業所を確かめられませんでした。求人と応募は表示しています。</span><button type="button" className="jc-button" disabled={retryingCompany} onClick={() => { void retryCompany(); }}>{retryingCompany ? '事業所を読み込んでいます…' : '事業所を再取得'}</button></div>}
+    <SummaryView scope="deal" dealId={deal.id} wide={wide} dealInfo={info} source={source} billingByJob={billingByJob} onOpenListing={onOpenListing} onRetry={retry} {...(onOpenCompany ? { onOpenCompany } : {})} /></>;
 }
 
 /** 出来事の 1 件（電話・メール・MTG）の中身。札・1 行・要約の欄（AI の要約には断り書き）。 */

@@ -116,9 +116,10 @@ export function DealBoard() {
     if (!isReady) return;
     const controller = new AbortController(); const wait = backoff(3_000);
     const load = async () => {
-      const result = await apiGet<{ status: string; rows?: RiskRow[] }>(`/api/job-copy/consultant-good?${ownerQuery}`, { signal: controller.signal, timeoutMs: 120_000 });
+      const result = await apiGet<{ status: string; rows?: RiskRow[]; zoom_status?: string }>(`/api/job-copy/consultant-good?${ownerQuery}`, { signal: controller.signal, timeoutMs: 120_000 });
       if (controller.signal.aborted) return;
-      if (!result.ok || result.data.status === 'failed') { setGood({ key: ownerQuery, value: 'failed' }); return; }
+      // Zoom を一度も読めていない間の「順調」は未取得。0 件と見せない。
+      if (!result.ok || result.data.status === 'failed' || result.data.zoom_status === 'missing') { setGood({ key: ownerQuery, value: 'failed' }); return; }
       if (result.data.status !== 'ready') { runWhenDue(controller.signal, wait(), () => { void load(); }); return; }
       setGood({ key: ownerQuery, value: new Map((result.data.rows ?? []).map(row => [row.deal_id, row.good_flags ?? []] as const)) });
     };
