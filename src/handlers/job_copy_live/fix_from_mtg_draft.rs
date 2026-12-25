@@ -11,6 +11,10 @@
 //! - 今の下書きがあるときは、その上に重ねるか、掲載中の文から作って置き換えるかを人が選ぶ。どちらも初めから選ばない。
 //!   確かめたあとにほかの人が保存していれば 409 をそのまま返し、自動でやり直さない。
 //! - OK にした直しが 1 つでも当てられなければ、何も入れない（一部だけの下書きを作らない）。
+//!   今の下書きにすでに入っている直しは「すでに入っている」として分けて見せ、当てられない扱いにはしない。
+//! - 今の下書きに値があるのに読めないときは、上書きさせずに止める（409 `draft_unreadable`）。
+//! - 今の下書きの上に重ねるとき、番号の 3 項目（求人id・店舗id・職種id）だけは掲載中の値にする
+//!   （求人票の作成で作った案は空のため。保存の処理は掲載中の番号と同じことを求める）。
 //! - HubSpot の下書きに足すのは、作った人のメールと MTG の日付だけ。MTG の番号・引用は監査の記録（管理者だけ）に残す。
 //! - 今回は HRハッカーの求人だけ。AirWork の求人は 422 `airwork_not_supported`（画面はファイルを使う道を示す）。
 use super::super::drafts::{self as draft_store, ManualStamp, Writes};
@@ -50,11 +54,22 @@ pub struct FixDraftNotApplied {
     pub replace_from: String,
     pub replace_to: String,
 }
+/// 直す元の文が、その欄に 2 か所以上ある直し（最初の 1 か所だけが変わる）。
+#[derive(Debug, Clone, Serialize, PartialEq, TS)]
+pub struct FixDraftRepeated {
+    pub field: String,
+    pub text: String,
+    pub count: u32,
+}
 /// 入れ方 1 つ（掲載中の文から作る／今の下書きの上に重ねる）で、どう変わるか。
 #[derive(Debug, Clone, Serialize, TS)]
 pub struct FixDraftOption {
     pub changes: Vec<FixDraftDiff>,
     pub not_applied: Vec<FixDraftNotApplied>,
+    /// もう入っている直し（直したあとの文がすでにある）。入れなくてよいので、当てられない扱いにはしない。
+    pub already: Vec<FixDraftNotApplied>,
+    /// 直す元の文が、その欄に 2 か所以上ある直し。
+    pub repeated: Vec<FixDraftRepeated>,
     /// 保存のときに同じ中身かを確かめるための値（画面はそのまま送り返す）。
     pub preview_hash: String,
 }
@@ -71,6 +86,8 @@ pub struct FixDraftCurrent {
     pub manual: bool,
     /// 確認状態（pending / adopted / rejected）。
     pub review_status: String,
+    /// 今の下書きにだけある直しの欄（掲載中の文と違う欄）。置き換えると下書きからは消える（過去の案には残る）。
+    pub only_in_draft: Vec<String>,
     /// この下書きの上に重ねたときの変わり方。
     pub on_draft: FixDraftOption,
 }
@@ -173,6 +190,8 @@ pub(super) fn plan(
 ) -> Result<(BTreeMap<String, String>, FixDraftOption), ReadError> {
     let mut list: Vec<(String, String, String)> = Vec::new();
     let mut not_applied = Vec::new();
+    let mut already = Vec::new();
+    let mut repeated = Vec::new();
     for c in changes {
         let Some(now) = base_row
             .get(&c.field)
@@ -188,13 +207,30 @@ pub(super) fn plan(
                 list.len() - 1
             }
         };
-        match core::apply(&list[i].2, &c.replace_from, &c.replace_to) {
+        let text = list[i].2.clone();
+        let item = || FixDraftNotApplied {
+            field: c.field.clone(),
+            replace_from: c.replace_from.clone(),
+            replace_to: c.replace_to.clone(),
+        };
+        if !c.replace_from.trim().is_empty() {
+            let count = text.matches(c.replace_from.as_str()).count();
+            if count > 1 {
+                repeated.push(FixDraftRepeated {
+                    field: c.field.clone(),
+                    text: c.replace_from.clone(),
+                    count: count as u32,
+                });
+            }
+        }
+        let to = c.replace_to.trim();
+        match core::apply(&text, &c.replace_from, &c.replace_to) {
+            // 直しても文が変わらない（直したあとの文がもうある）
+            Some(after) if after == text => already.push(item()),
             Some(after) => list[i].2 = after,
-            None => not_applied.push(FixDraftNotApplied {
-                field: c.field.clone(),
-                replace_from: c.replace_from.clone(),
-                replace_to: c.replace_to.clone(),
-            }),
+            // 直す元は無いが、直したあとの文はある（今の下書きにもう入っている）
+            None if !to.is_empty() && text.contains(to) => already.push(item()),
+            None => not_applied.push(item()),
         }
     }
     let mut row = base_row.clone();
@@ -210,13 +246,16 @@ pub(super) fn plan(
         }
     }
     let preview_hash = drafts::hash(
-        &json!({"base": base.key(), "changes": &diffs, "not_applied": &not_applied}).to_string(),
+        &json!({"base": base.key(), "changes": &diffs, "not_applied": &not_applied, "already": &already})
+            .to_string(),
     );
     Ok((
         row,
         FixDraftOption {
             changes: diffs,
             not_applied,
+            already,
+            repeated,
             preview_hash,
         },
     ))
@@ -232,13 +271,54 @@ pub(super) fn reason(mtg_date: &str, diffs: &[FixDraftDiff]) -> String {
     text.chars().take(2000).collect()
 }
 
-fn current_draft(properties: &BTreeMap<String, Option<String>>) -> Option<DraftSnapshot> {
-    properties
+/// 今の下書き。値があるのに読めないときは、黙って「無い」にせず止める（上書きで消す道にしない）。
+fn current_draft(
+    properties: &BTreeMap<String, Option<String>>,
+) -> Result<Option<DraftSnapshot>, ReadError> {
+    let Some(raw) = properties
         .get(drafts::FACTS)
         .and_then(|v| v.as_deref())
         .filter(|v| !v.trim().is_empty())
-        .and_then(|raw| serde_json::from_str::<DraftSnapshot>(raw).ok())
+    else {
+        return Ok(None);
+    };
+    serde_json::from_str::<DraftSnapshot>(raw)
+        .ok()
         .filter(DraftSnapshot::valid)
+        .map(Some)
+        .ok_or(ReadError(StatusCode::CONFLICT, "draft_unreadable"))
+}
+
+/// 番号の 3 項目。下書きに重ねるときも掲載中の値にする（求人票の作成で作った案は空のため）。
+const ID_COLUMNS: [&str; 3] = ["求人id", "店舗id", "職種id"];
+
+/// 今の下書きの上に重ねるときの元の行。番号の 3 項目だけ掲載中の値にする。
+pub(super) fn stack_row(
+    draft: &BTreeMap<String, String>,
+    published: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut row = draft.clone();
+    for k in ID_COLUMNS {
+        row.insert(k.into(), published.get(k).cloned().unwrap_or_default());
+    }
+    row
+}
+
+/// 今の下書きにだけある直しの欄（掲載中の文と違う、直せる欄）。並びは HRハッカーの列の順。
+pub(super) fn only_in_draft(
+    draft: &BTreeMap<String, String>,
+    published: &BTreeMap<String, String>,
+) -> Vec<String> {
+    crate::job_gen::hrhacker::HRHACKER_COLUMNS
+        .iter()
+        .filter(|k| core::editable_hrh_column(k))
+        .filter(|k| {
+            let a = draft.get(**k).map(|v| v.trim()).unwrap_or("");
+            let b = published.get(**k).map(|v| v.trim()).unwrap_or("");
+            a != b
+        })
+        .map(|k| (*k).to_owned())
+        .collect()
 }
 
 fn review_label(d: &DraftSnapshot) -> String {
@@ -351,9 +431,10 @@ pub(super) async fn preview(
     )
     .await?;
     let (_, published) = plan(&l.published, Base::Published, &body.changes)?;
-    let current = match current_draft(&l.properties) {
+    let current = match current_draft(&l.properties)? {
         Some(d) => {
-            let (_, on_draft) = plan(&d.row, Base::Draft(&d.draft_id), &body.changes)?;
+            let base_row = stack_row(&d.row, &l.published);
+            let (_, on_draft) = plan(&base_row, Base::Draft(&d.draft_id), &body.changes)?;
             let edit = d.manual_edit.as_ref();
             Some(FixDraftCurrent {
                 draft_id: d.draft_id.clone(),
@@ -362,6 +443,7 @@ pub(super) async fn preview(
                 mtg_date: edit.and_then(|e| e.mtg_date.clone()),
                 manual: edit.is_some(),
                 review_status: review_label(&d),
+                only_in_draft: only_in_draft(&d.row, &l.published),
                 on_draft,
             })
         }
@@ -404,7 +486,7 @@ pub(super) async fn save(
     if body.quotes.len() > MAX_QUOTES {
         return Err(ReadError(StatusCode::BAD_REQUEST, "quotes_invalid"));
     }
-    let current = current_draft(&l.properties);
+    let current = current_draft(&l.properties)?;
     let current_id = current.as_ref().map(|d| d.draft_id.as_str());
     // 確かめたときの今の下書きと違えば止める（だれの案が置き換わるか・どれに重ねるかを、人が見たものに限る）
     if body.draft_id.as_deref() != current_id {
@@ -416,22 +498,26 @@ pub(super) async fn save(
     let (base, base_row, base_body_hash, base_draft_id) = match (body.base.as_str(), &current) {
         ("published", _) => (
             Base::Published,
-            &l.published,
+            l.published.clone(),
             drafts::hash(&l.published_body),
             None,
         ),
+        // 確かめの値（base_body_hash）は今の下書きそのもので作り、入れる行は番号だけ掲載中の値にする
         ("draft", Some(d)) => (
             Base::Draft(&d.draft_id),
-            &d.row,
+            stack_row(&d.row, &l.published),
             drafts::hash(&drafts::compose_body(&d.row)),
             Some(d.draft_id.clone()),
         ),
         ("draft", None) => return Err(ReadError(StatusCode::CONFLICT, "draft_changed")),
         _ => return Err(ReadError(StatusCode::BAD_REQUEST, "base_invalid")),
     };
-    let (row, option) = plan(base_row, base, &body.changes)?;
-    if !option.not_applied.is_empty() || option.changes.is_empty() {
+    let (row, option) = plan(&base_row, base, &body.changes)?;
+    if !option.not_applied.is_empty() {
         return Err(ReadError(StatusCode::CONFLICT, "change_not_applicable"));
+    }
+    if option.changes.is_empty() {
+        return Err(ReadError(StatusCode::CONFLICT, "already_applied"));
     }
     if option.preview_hash != body.preview_hash {
         return Err(ReadError(StatusCode::CONFLICT, "preview_changed"));
@@ -444,7 +530,36 @@ pub(super) async fn save(
         row,
         reason: reason(&l.meeting.date, &option.changes),
     };
-    let res = draft_store::save_manual_stamped(
+    // だれが・いつ・どの MTG の引用を元に入れたか（管理者だけが見る監査の記録。HubSpot には入れない）
+    let quotes: Vec<_> = body
+        .quotes
+        .iter()
+        .map(|q| {
+            json!({
+                "field": q.field.chars().take(60).collect::<String>(),
+                "n": q.n,
+                "at": q.at.chars().take(12).collect::<String>(),
+                "text": q.text.chars().take(QUOTE_CHARS).collect::<String>(),
+            })
+        })
+        .collect();
+    let meta = |status: &str, code: &str| {
+        json!({
+            "by": l.email,
+            "deal_id": body.deal_id,
+            "meeting_uuid": l.meeting.uuid,
+            "meeting_date": l.meeting.date,
+            "base": base.key(),
+            "replaced_draft_id": if body.base == "published" { body.draft_id.clone() } else { None },
+            "fields": option.changes.iter().map(|d| d.field.clone()).collect::<Vec<_>>(),
+            "status": status,
+            "code": code,
+            "operation_id": body.operation_id,
+            "quotes": quotes,
+        })
+        .to_string()
+    };
+    let saved = draft_store::save_manual_stamped(
         &state,
         &access,
         &writes,
@@ -456,45 +571,40 @@ pub(super) async fn save(
             mtg_date: l.meeting.date.clone(),
         },
     )
-    .await?;
+    .await;
+    let (res, fresh) = match saved {
+        Ok(v) => v,
+        Err(e) => {
+            // 結果が分からない失敗（HubSpot に書けたあと台帳の更新に失敗した、など）も記録に残す。
+            // 入ったかは、同じ操作の番号で裏の再送が決め、その結果を足す（`drafts::retry_once`）。
+            if e.0.is_server_error() {
+                crate::audit::record_event(
+                    &state.audit,
+                    &session,
+                    "fix_from_mtg_draft",
+                    "listing",
+                    &body.listing_id,
+                    &meta("unknown", e.1),
+                )
+                .await;
+            }
+            return Err(e);
+        }
+    };
     let status = match res.status {
         DraftOperationStatus::Saved => "saved",
         DraftOperationStatus::Pending => "pending",
         DraftOperationStatus::Failed => "failed",
     };
-    if status != "failed" {
-        // だれが・いつ・どの MTG の引用を元に入れたか（管理者だけが見る監査の記録。HubSpot には入れない）
-        let quotes: Vec<_> = body
-            .quotes
-            .iter()
-            .map(|q| {
-                json!({
-                    "field": q.field.chars().take(60).collect::<String>(),
-                    "n": q.n,
-                    "at": q.at.chars().take(12).collect::<String>(),
-                    "text": q.text.chars().take(QUOTE_CHARS).collect::<String>(),
-                })
-            })
-            .collect();
-        let meta = json!({
-            "by": l.email,
-            "deal_id": body.deal_id,
-            "meeting_uuid": l.meeting.uuid,
-            "meeting_date": l.meeting.date,
-            "base": base.key(),
-            "replaced_draft_id": if body.base == "published" { body.draft_id.clone() } else { None },
-            "fields": option.changes.iter().map(|d| d.field.clone()).collect::<Vec<_>>(),
-            "status": status,
-            "operation_id": res.operation_id,
-            "quotes": quotes,
-        });
+    // 同じ操作の 2 回目（受け付け済み）は記録を足さない
+    if fresh && status != "failed" {
         crate::audit::record_event(
             &state.audit,
             &session,
             "fix_from_mtg_draft",
             "listing",
             &body.listing_id,
-            &meta.to_string(),
+            &meta(status, &res.code),
         )
         .await;
     }

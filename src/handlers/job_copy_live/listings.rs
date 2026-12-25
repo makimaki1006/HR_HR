@@ -2404,13 +2404,12 @@ pub(super) async fn read_versions(
             .detail_cache
             .store_detail(&id, data_arc.clone(), epoch);
     }
-    let (mut drafts, draft_history_may_be_incomplete) = crate::job_gen::drafts::history(data);
+    let (drafts, draft_history_may_be_incomplete) = crate::job_gen::drafts::history(data);
     // 下書きの作った人は `/app/fix-from-mtg`（テスターだけ）にだけ出す。案件管理の画面の応答には入れない。
-    for d in &mut drafts {
-        if let Some(edit) = d.manual_edit.as_mut() {
-            edit.author = None;
-        }
-    }
+    let drafts: Vec<_> = drafts
+        .into_iter()
+        .map(crate::job_gen::drafts::DraftSnapshot::without_author)
+        .collect();
     // Independent conditions are current values, not historical conditions.
     let current_fields = deals::comparison_fields(&record, row.media);
     let draft_revision = crate::job_gen::drafts::revision(&record.properties);

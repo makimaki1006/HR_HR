@@ -181,6 +181,11 @@ pub(crate) fn export_ts(cfg: &ts_rs::Config) {
 }
 
 pub(super) fn router() -> Router<Arc<AppState>> {
+    router_with(super::drafts::Writes::from_env())
+}
+
+/// `writes` は下書きの書き込みの設定（試験は環境変数を変えずに渡す）。
+pub(super) fn router_with(writes: super::drafts::Writes) -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/fix-from-mtg/meetings", get(meetings))
         .route("/api/fix-from-mtg/run", post(run))
@@ -189,7 +194,7 @@ pub(super) fn router() -> Router<Arc<AppState>> {
         .route("/api/fix-from-mtg/draft", post(draft::save))
         .layer(DefaultBodyLimit::max(512 * 1024))
         // 下書きの保存は、手で直した案と同じ書き込みの設定に従う
-        .layer(Extension(super::drafts::Writes::from_env()))
+        .layer(Extension(writes))
 }
 
 /// 案件管理と同じ認可を通したうえで、テスターだけを通す。
@@ -235,7 +240,19 @@ fn no_store(v: impl Serialize) -> Response {
     ([(header::CACHE_CONTROL, "private, no-store")], Json(v)).into_response()
 }
 
+/// 試験用の偽のシート（`CS_MTG` を読んだあとの行と同じ形）。取引の番号ごとに置く。
+#[cfg(test)]
+pub(super) static TEST_MTG_ROWS: LazyLock<StdMutex<BTreeMap<String, Vec<Value>>>> =
+    LazyLock::new(Default::default);
+
 async fn deal_meetings(deal: &str) -> Result<Vec<FixMeeting>, ReadError> {
+    #[cfg(test)]
+    if let Some(rows) = TEST_MTG_ROWS.lock().unwrap().get(deal).cloned() {
+        return Ok(rows
+            .into_iter()
+            .filter_map(|v| serde_json::from_value(v).ok())
+            .collect());
+    }
     let rows = crate::handlers::cs_dashboard::routes::deal_recordings(deal)
         .await
         .map_err(|e| {

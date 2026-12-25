@@ -167,6 +167,14 @@ pub fn compose_body(row: &BTreeMap<String, String>) -> String {
         .join("\n")
 }
 impl DraftSnapshot {
+    /// 画面に返す写し。作った人（`manual_edit.author`）は `/app/fix-from-mtg`（テスターだけ）にだけ出すので外す。
+    /// 保存する中身と `revision` は、外す前の値で作ること（この写しから作らない）。
+    pub fn without_author(mut self) -> Self {
+        if let Some(edit) = self.manual_edit.as_mut() {
+            edit.author = None;
+        }
+        self
+    }
     pub fn from_request(req: &SaveDraftRequest, now: DateTime<Utc>) -> Result<Self, &'static str> {
         if !valid_operation(&req.operation_id, &req.base_revision)
             || req.source_text.len() > 1_000_000

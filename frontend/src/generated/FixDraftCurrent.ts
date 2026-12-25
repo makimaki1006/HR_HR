@@ -22,6 +22,10 @@ manual: boolean,
  */
 review_status: string, 
 /**
+ * 今の下書きにだけある直しの欄（掲載中の文と違う欄）。置き換えると下書きからは消える（過去の案には残る）。
+ */
+only_in_draft: Array<string>, 
+/**
  * この下書きの上に重ねたときの変わり方。
  */
 on_draft: FixDraftOption, };

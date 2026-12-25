@@ -1,8 +1,16 @@
 // OK にした直しを、求人の下書き（案件管理の「手で直した案」）に入れる。
 // 押す前に、どの欄が何から何に変わるかと、今の下書き（だれの・いつの）を全部見せる。保存は案件管理の下書きと同じ道で、
 // 媒体への公開・送信にはつながない。途中で失敗したときは「入った」と見せない。
+// 結果が分からない失敗（5xx・待ち時間切れ・通信切れ）は「入ったか確かめられません」とし、同じ操作の番号で確かめる
+// （案件管理の手で直した案の保存と同じ扱い）。
 import { useState } from "react";
-import { ApiHttpError, apiGet, apiPost, type ApiError } from "../../api/client";
+import {
+  ApiHttpError,
+  AuthRequiredError,
+  apiGet,
+  apiPost,
+  type ApiError,
+} from "../../api/client";
 import type { FixDraftOption } from "../../generated/FixDraftOption";
 import type { FixDraftPreview } from "../../generated/FixDraftPreview";
 import type { FixDraftResult } from "../../generated/FixDraftResult";
@@ -18,6 +26,9 @@ export interface DraftChange {
 }
 
 type Base = "published" | "draft";
+
+/** 保存とその結果の確かめの待ち時間（案件管理の手で直した案の保存と同じ）。 */
+const SAVE_TIMEOUT_MS = 120_000;
 
 const STATUS_LABEL: Record<string, string> = {
   pending: "確認待ち",
@@ -58,11 +69,38 @@ export function draftErrorText(
         return "いまは保存を受け付けられません。少し待ってから押してください。何も入れていません。";
       case "draft_identity_changed":
         return "求人の番号が変わっているため、何も入れていません。";
+      case "draft_unreadable":
+        return "この求人の今の下書きを読めないため、上書きしないように止めました。何も入れていません。案件管理で今の下書きを確かめてください。";
+      case "already_applied":
+        return "OK にした直しは、どれも今の下書きにすでに入っています。何も入れていません。";
       case "operation_id_conflict":
         return "同じ操作の番号が別の内容で使われています。もう一度確かめてください。何も入れていません。";
     }
   }
   return fallback(error);
+}
+
+/** 失敗したと分かっている（何も入っていないと言える）か。5xx・待ち時間切れ・通信切れは結果が分からない。 */
+export function certainlyNotSaved(error: ApiError): boolean {
+  if (error instanceof AuthRequiredError) return true;
+  return error instanceof ApiHttpError && error.status < 500;
+}
+
+/** 入らなかった（failed）ときの理由。内部の言葉は出さない。 */
+export function failedText(code: string): string {
+  switch (code) {
+    case "draft_conflict":
+      return "保存する前に、ほかの人がこの求人の下書きか掲載中の文を変えました";
+    case "draft_forbidden":
+      return "下書きを保存できる設定・権限ではありません";
+    case "listing_media_unknown":
+      return "媒体が分からない求人です";
+    case "draft_write_failed":
+    case "draft_read_failed":
+      return "HubSpot に保存できませんでした";
+    default:
+      return "理由は分かりません";
+  }
 }
 
 function quoteRefs(items: DraftChange[]) {
@@ -79,9 +117,43 @@ function quoteRefs(items: DraftChange[]) {
   return out.slice(0, 80);
 }
 
-function Diffs({ option }: { option: FixDraftOption }) {
+function Diffs({
+  option,
+  beforeLabel,
+}: {
+  option: FixDraftOption;
+  /** 「（いま）」の中身: 重ねるときは今の下書き、掲載中の文から作るときは掲載中の文。 */
+  beforeLabel: string;
+}) {
   return (
     <>
+      {option.already.length ? (
+        <div className="fm-notice">
+          <p>次の直しは、すでに入っています（入れ直しません）。</p>
+          <ul>
+            {option.already.map((n, i) => (
+              <li key={`${n.field}-${String(i)}`}>
+                {n.field}:「{n.replace_to}」
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      {option.repeated.length ? (
+        <div className="fm-warn">
+          <p>
+            次の直しは、直す元の文が同じ欄にほかにもあります。最初の 1
+            か所だけが変わります。下の全文で確かめてください。
+          </p>
+          <ul>
+            {option.repeated.map((r, i) => (
+              <li key={`${r.field}-${String(i)}`}>
+                {r.field}:「{r.text}」が {r.count} か所
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
       {option.not_applied.length ? (
         <div className="fm-warn">
           <p>
@@ -102,7 +174,9 @@ function Diffs({ option }: { option: FixDraftOption }) {
       {option.changes.map((c) => (
         <div className="fm-diff" key={c.field}>
           <div>
-            <h4>{c.field}（いま）</h4>
+            <h4>
+              {c.field}（{beforeLabel}）
+            </h4>
             <pre>{c.before || "（空）"}</pre>
           </div>
           <div>
@@ -148,6 +222,8 @@ export function DraftInsert({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<FixDraftResult | null>(null);
+  // 保存の結果が分からない（5xx・待ち時間切れ・通信切れ）
+  const [unsure, setUnsure] = useState(false);
   const changes = items.map((c) => ({
     field: c.field,
     before: c.before,
@@ -159,6 +235,7 @@ export function DraftInsert({
     setBusy(true);
     setError("");
     setResult(null);
+    setUnsure(false);
     setPreview(null);
     setBase(null);
     const r = await apiPost<FixDraftPreview>(
@@ -186,20 +263,30 @@ export function DraftInsert({
       b === "draft" && p.current ? p.current.on_draft : p.published;
     setBusy(true);
     setError("");
-    const r = await apiPost<FixDraftResult>("/api/fix-from-mtg/draft", {
-      deal_id: dealId,
-      listing_id: listingId,
-      meeting_uuid: meetingUuid,
-      changes,
-      base: b,
-      draft_id: p.current?.draft_id ?? null,
-      base_revision: p.draft_revision,
-      preview_hash: option.preview_hash,
-      operation_id: opId,
-      quotes: quoteRefs(items),
-    });
+    setUnsure(false);
+    const r = await apiPost<FixDraftResult>(
+      "/api/fix-from-mtg/draft",
+      {
+        deal_id: dealId,
+        listing_id: listingId,
+        meeting_uuid: meetingUuid,
+        changes,
+        base: b,
+        draft_id: p.current?.draft_id ?? null,
+        base_revision: p.draft_revision,
+        preview_hash: option.preview_hash,
+        operation_id: opId,
+        quotes: quoteRefs(items),
+      },
+      { timeoutMs: SAVE_TIMEOUT_MS },
+    );
     setBusy(false);
     if (!r.ok) {
+      if (!certainlyNotSaved(r.error)) {
+        // 入ったかどうか分からない。同じ操作の番号で確かめる（もう一度は押させない）
+        setUnsure(true);
+        return;
+      }
       // 確かめた内容はもう使えない（自動でやり直さない）
       setPreview(null);
       setBase(null);
@@ -210,20 +297,58 @@ export function DraftInsert({
     if (r.data.status !== "pending") setPreview(null);
   };
 
-  // 反映待ちの結果を確かめる（案件管理の下書きの保存と同じ口）
-  const recheck = async (res: FixDraftResult) => {
+  // 結果を確かめる（案件管理の下書きの保存と同じ口。同じ操作の番号で照会する）
+  const recheck = async () => {
     setBusy(true);
+    setError("");
     const r = await apiGet<{ status: string; code: string }>(
-      `/api/job-copy/draft-operations/${encodeURIComponent(res.operation_id)}`,
+      `/api/job-copy/draft-operations/${encodeURIComponent(opId)}`,
+      { timeoutMs: SAVE_TIMEOUT_MS },
     );
     setBusy(false);
     if (!r.ok) {
+      const body =
+        r.error instanceof ApiHttpError
+          ? (r.error.body as { status?: unknown; code?: unknown } | null)
+          : null;
+      if (
+        r.error instanceof ApiHttpError &&
+        r.error.status === 409 &&
+        body?.status === "failed"
+      ) {
+        setUnsure(false);
+        setPreview(null);
+        setResult({
+          status: "failed",
+          code: typeof body.code === "string" ? body.code : "",
+          operation_id: opId,
+          listing_id: listingId,
+        });
+        return;
+      }
+      if (r.error instanceof ApiHttpError && r.error.status === 404) {
+        // 受け付けられていない（何も入っていない）。同じ番号のまま、もう一度押せる
+        setUnsure(false);
+        setResult(null);
+        setError(
+          "まだ受け付けられていません（下書きには何も入っていません）。もう一度「この内容で下書きに入れる」を押せます。",
+        );
+        return;
+      }
       setError(
         "結果を確かめられませんでした。少し待ってからもう一度押してください。",
       );
       return;
     }
-    setResult({ ...res, status: r.data.status, code: r.data.code });
+    setUnsure(false);
+    const status = r.data.status;
+    setResult({
+      status,
+      code: r.data.code,
+      operation_id: opId,
+      listing_id: listingId,
+    });
+    if (status !== "pending") setPreview(null);
   };
 
   const chosen =
@@ -239,12 +364,26 @@ export function DraftInsert({
     <div className="fm-draft">
       <button
         type="button"
-        disabled={disabled || busy}
+        disabled={disabled || busy || unsure || result?.status === "pending"}
         onClick={() => void check()}
       >
         「{title}」の {items.length} 件を下書きに入れる内容を確かめる
       </button>
       {error ? <p className="fm-error">{error}</p> : null}
+      {unsure ? (
+        <div className="fm-draft-result" role="status">
+          <p className="fm-warn">
+            入ったか確かめられません（応答が返らなかったか、途中で失敗しました）。あとで入ることもあります。
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void recheck()}
+            >
+              結果を確かめる
+            </button>
+          </p>
+        </div>
+      ) : null}
       {result ? (
         <div className="fm-draft-result" role="status">
           {result.status === "saved" ? (
@@ -262,14 +401,14 @@ export function DraftInsert({
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => void recheck(result)}
+                onClick={() => void recheck()}
               >
                 結果を確かめる
               </button>
             </p>
           ) : (
             <p className="fm-error">
-              下書きには入りませんでした（{result.code || "理由は不明"}
+              下書きには入りませんでした（{failedText(result.code)}
               ）。何も入れていません。
             </p>
           )}
@@ -321,12 +460,18 @@ export function DraftInsert({
                   に作成）を置き換える。前の案は案件管理の過去の案に残ります。
                 </label>
               </fieldset>
+              {base !== "draft" && cur.only_in_draft.length ? (
+                <p className="fm-warn">
+                  置き換えると、今の下書きにだけある次の欄の直しは下書きから消えます（過去の案には残ります）:{" "}
+                  {cur.only_in_draft.join("・")}
+                </p>
+              ) : null}
               {base === null ? (
                 <>
                   <h4>今の下書きの上に重ねたとき</h4>
-                  <Diffs option={cur.on_draft} />
+                  <Diffs option={cur.on_draft} beforeLabel="今の下書き" />
                   <h4>掲載中の文から作ったとき</h4>
-                  <Diffs option={preview.published} />
+                  <Diffs option={preview.published} beforeLabel="掲載中の文" />
                 </>
               ) : null}
             </>
@@ -335,19 +480,31 @@ export function DraftInsert({
               この求人に今の下書きはありません。掲載中の文から作ります。
             </p>
           )}
-          {chosen ? <Diffs option={chosen} /> : null}
-          <button
-            type="button"
-            className="fm-primary"
-            disabled={
-              busy || !preview.can_write || !chosen || !usable(chosen) || !base
-            }
-            onClick={() => {
-              if (base) void insert(preview, base);
-            }}
-          >
-            この内容で下書きに入れる
-          </button>
+          {chosen ? (
+            <Diffs
+              option={chosen}
+              beforeLabel={base === "draft" ? "今の下書き" : "掲載中の文"}
+            />
+          ) : null}
+          {/* 反映待ち・結果が分からない間は、もう一度入れさせない（結果は同じ操作の番号で確かめる） */}
+          {unsure || result?.status === "pending" ? null : (
+            <button
+              type="button"
+              className="fm-primary"
+              disabled={
+                busy ||
+                !preview.can_write ||
+                !chosen ||
+                !usable(chosen) ||
+                !base
+              }
+              onClick={() => {
+                if (base) void insert(preview, base);
+              }}
+            >
+              この内容で下書きに入れる
+            </button>
+          )}
           <p className="fm-muted">
             入れるのは OK
             にした直しだけです。掲載中の求人と媒体には何も送りません。公開は案件管理で人が押します。

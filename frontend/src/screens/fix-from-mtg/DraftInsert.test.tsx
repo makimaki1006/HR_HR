@@ -20,6 +20,8 @@ const json = (body: unknown, status = 200): Response =>
 const option = (before: string, after: string) => ({
   changes: [{ field: "給与", before, after }],
   not_applied: [],
+  already: [],
+  repeated: [],
   preview_hash: `h-${after}`,
 });
 
@@ -37,6 +39,7 @@ const preview = (current: boolean): FixDraftPreview => ({
         mtg_date: null,
         manual: true,
         review_status: "pending",
+        only_in_draft: ["給与"],
         on_draft: option("月給25万円（賞与あり）", "月給27万円（賞与あり）"),
       }
     : null,
@@ -195,5 +198,197 @@ describe("DraftInsert", () => {
     await screen.findByText(
       /AirWork の求人は、いまは下書きに入れられません。.*ファイルの中身を作る/,
     );
+  });
+  it("結果が分からない失敗は「入ったか確かめられません」とし、同じ操作の番号で確かめる", async () => {
+    const calls: { url: string; body: unknown }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        calls.push({
+          url,
+          body: typeof init?.body === "string" ? JSON.parse(init.body) : null,
+        });
+        if (url.endsWith("/draft/preview"))
+          return Promise.resolve(json(preview(false)));
+        if (url.endsWith("/api/fix-from-mtg/draft"))
+          return Promise.resolve(
+            json({ code: "draft_queue_unavailable" }, 503),
+          );
+        return Promise.resolve(
+          json({ status: "saved", code: "", operation_id: "x" }),
+        );
+      }),
+    );
+    renderIt();
+    fireEvent.click(
+      screen.getByRole("button", { name: /下書きに入れる内容を確かめる/ }),
+    );
+    await screen.findByText(/今の下書きはありません/);
+    fireEvent.click(
+      screen.getByRole("button", { name: "この内容で下書きに入れる" }),
+    );
+    await screen.findByText(/入ったか確かめられません/);
+    expect(screen.queryByText(/何も入れていません/)).toBeNull();
+    // 結果が分かるまで、もう一度入れるボタンは出さない
+    expect(
+      screen.queryByRole("button", { name: "この内容で下書きに入れる" }),
+    ).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "結果を確かめる" }));
+    await screen.findByText(/下書きに入りました/);
+    const saved = calls.find((c) => c.url.endsWith("/api/fix-from-mtg/draft"))
+      ?.body as { operation_id: string };
+    const check = calls.find((c) => c.url.includes("/draft-operations/"));
+    expect(check?.url).toContain(encodeURIComponent(saved.operation_id));
+    expect(
+      screen.queryByRole("button", { name: "この内容で下書きに入れる" }),
+    ).toBeNull();
+  });
+
+  it("通信が切れたときも「入ったか確かめられません」。受け付けられていなければ、同じ番号でもう一度押せる", async () => {
+    const ids: string[] = [];
+    let saves = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url.endsWith("/draft/preview"))
+          return Promise.resolve(json(preview(false)));
+        if (url.endsWith("/api/fix-from-mtg/draft")) {
+          ids.push(
+            (
+              JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
+                operation_id: string;
+              }
+            ).operation_id,
+          );
+          saves += 1;
+          return saves === 1
+            ? Promise.reject(new TypeError("network"))
+            : Promise.resolve(
+                json({
+                  status: "saved",
+                  code: "",
+                  operation_id: "x",
+                  listing_id: "30",
+                }),
+              );
+        }
+        return Promise.resolve(
+          json({ code: "draft_operation_not_found" }, 404),
+        );
+      }),
+    );
+    renderIt();
+    fireEvent.click(
+      screen.getByRole("button", { name: /下書きに入れる内容を確かめる/ }),
+    );
+    await screen.findByText(/今の下書きはありません/);
+    fireEvent.click(
+      screen.getByRole("button", { name: "この内容で下書きに入れる" }),
+    );
+    await screen.findByText(/入ったか確かめられません/);
+    fireEvent.click(screen.getByRole("button", { name: "結果を確かめる" }));
+    await screen.findByText(/まだ受け付けられていません/);
+    fireEvent.click(
+      screen.getByRole("button", { name: "この内容で下書きに入れる" }),
+    );
+    await screen.findByText(/下書きに入りました/);
+    expect(ids.length).toBe(2);
+    expect(ids[0]).toBe(ids[1]);
+  });
+
+  it("反映待ちの間と保存済みのあとは、保存のボタンを出さない", async () => {
+    let checks = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url.endsWith("/draft/preview"))
+          return Promise.resolve(json(preview(false)));
+        if (url.endsWith("/api/fix-from-mtg/draft"))
+          return Promise.resolve(
+            json({
+              status: "pending",
+              code: "draft_write_failed",
+              operation_id: "op",
+              listing_id: "30",
+            }),
+          );
+        checks += 1;
+        return Promise.resolve(
+          checks === 1
+            ? json({ status: "pending", code: "", operation_id: "op" }, 202)
+            : json({ status: "saved", code: "", operation_id: "op" }),
+        );
+      }),
+    );
+    renderIt();
+    fireEvent.click(
+      screen.getByRole("button", { name: /下書きに入れる内容を確かめる/ }),
+    );
+    await screen.findByText(/今の下書きはありません/);
+    fireEvent.click(
+      screen.getByRole("button", { name: "この内容で下書きに入れる" }),
+    );
+    await screen.findByText(/まだ下書きには入っていません/);
+    expect(
+      screen.queryByRole("button", { name: "この内容で下書きに入れる" }),
+    ).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "結果を確かめる" }));
+    await waitFor(() => {
+      expect(checks).toBe(1);
+    });
+    expect(
+      screen.queryByRole("button", { name: "この内容で下書きに入れる" }),
+    ).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "結果を確かめる" }));
+    await screen.findByText(/下書きに入りました/);
+    expect(
+      screen.queryByRole("button", { name: "この内容で下書きに入れる" }),
+    ).toBeNull();
+  });
+  it("すでに入っている直し・同じ文が 2 か所・置き換えで消える欄を出し、見出しを書き分ける", async () => {
+    const p = preview(true);
+    p.published.repeated = [{ field: "給与", text: "25万円", count: 2 }];
+    if (p.current) {
+      p.current.on_draft.already = [
+        { field: "休日", replace_from: "土日", replace_to: "土日祝" },
+      ];
+    }
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) =>
+        Promise.resolve(
+          url.endsWith("/draft/preview")
+            ? json(p)
+            : json({
+                status: "failed",
+                code: "draft_conflict",
+                operation_id: "op",
+                listing_id: "30",
+              }),
+        ),
+      ),
+    );
+    renderIt();
+    fireEvent.click(
+      screen.getByRole("button", { name: /下書きに入れる内容を確かめる/ }),
+    );
+    await screen.findByText(/すでに入っています/);
+    expect(screen.getByText(/「25万円」が 2 か所/)).toBeTruthy();
+    expect(
+      screen.getByText(
+        /今の下書きにだけある次の欄の直しは下書きから消えます.*給与/,
+      ),
+    ).toBeTruthy();
+    expect(screen.getByText("給与（今の下書き）")).toBeTruthy();
+    expect(screen.getByText("給与（掲載中の文）")).toBeTruthy();
+    fireEvent.click(screen.getByLabelText(/今の下書きの上に重ねる/));
+    // 重ねるときは、消える欄の注意を出さない
+    expect(screen.queryByText(/下書きから消えます/)).toBeNull();
+    fireEvent.click(
+      screen.getByRole("button", { name: "この内容で下書きに入れる" }),
+    );
+    // 入らなかった理由は、内部の言葉を出さない
+    await screen.findByText(/下書きには入りませんでした/);
+    expect(screen.queryByText(/draft_conflict/)).toBeNull();
   });
 });
