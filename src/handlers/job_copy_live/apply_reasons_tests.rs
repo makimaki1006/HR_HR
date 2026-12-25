@@ -224,10 +224,10 @@ async fn builds_crosstab_from_select_fields_and_caches_it() {
         r8["texts"][0]["text"].as_str().unwrap().chars().count(),
         2000
     );
-    // 呼び出し: 項目定義1 + 理由の Search 2 + 件数の Search 3 + 関連1 + 求人票1。
+    // 呼び出し: 項目定義2（応募理由・電話ヒアリング） + 理由の Search 2 + 件数の Search 3 + 関連1 + 求人票1。
     {
         let calls = log.lock().unwrap();
-        assert_eq!(calls.len(), 8, "{calls:?}");
+        assert_eq!(calls.len(), 9, "{calls:?}");
         let first = calls.iter().find(|c| c.contains("HAS_PROPERTY")).unwrap();
         assert!(
             first.contains("oubodouki_1")
@@ -248,7 +248,7 @@ async fn builds_crosstab_from_select_fields_and_caches_it() {
     }
     // 2回目は HubSpot を呼ばず同じ内容を返す。
     assert_eq!(answer(&service, today(), None).await, data);
-    assert_eq!(log.lock().unwrap().len(), 8);
+    assert_eq!(log.lock().unwrap().len(), 9);
     server.abort();
 }
 
@@ -416,6 +416,52 @@ async fn selection_options_are_shared_and_cached_between_refreshes() {
         read_options(&service.clone()).await.unwrap().order,
         ["休日", "給与"]
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // 応募理由と電話ヒアリングの定義を 1 回ずつ。2 回目はキャッシュから。
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     server.abort();
+}
+
+/// 同じ求人への同じ人の 2 件目は数えず、答えは 1 件目に寄せる。別の求人への応募は数える。
+#[test]
+fn repeat_application_to_the_same_listing_is_counted_once() {
+    let app = |id: &str, date: &str, listings: &[&str], phone: &str, hearing: Option<&str>| App {
+        id: id.into(),
+        date: NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap(),
+        area: area(None, None),
+        occupation_text: None,
+        selections: if hearing.is_none() {
+            vec![(MOTIVE.into(), "給与".into())]
+        } else {
+            vec![]
+        },
+        texts: vec![],
+        hearing: hearing
+            .map(|o| {
+                vec![super::super::phone_hearing::HearingChoice {
+                    field: "就業状況".into(),
+                    options: vec![o.into()],
+                }]
+            })
+            .unwrap_or_default(),
+        listing_ids: listings.iter().map(|s| (*s).to_owned()).collect(),
+        identity: Record {
+            id: id.into(),
+            properties: BTreeMap::from([
+                ("denwabangou".into(), Some(phone.into())),
+                ("yingmuri".into(), Some(format!("{date}T00:00:00Z"))),
+            ]),
+        },
+    };
+    let apps = vec![
+        app("1", "2026-12-01", &["10"], "09012345678", None),
+        app("2", "2026-12-05", &["10"], "090-1234-5678", Some("在職中")),
+        app("3", "2026-12-06", &["20"], "09012345678", Some("離職中")),
+        app("4", "2026-12-07", &["10"], "08098765432", Some("在職中")),
+    ];
+    let kept = merge_repeats(apps);
+    let ids: Vec<&str> = kept.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, ["1", "3", "4"]);
+    // 2 件目の電話ヒアリングは 1 件目に寄せる（応募理由は 1 件目のまま）。
+    assert_eq!(kept[0].selections.len(), 1);
+    assert_eq!(kept[0].hearing[0].options, ["在職中"]);
 }
