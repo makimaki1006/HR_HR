@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { DASH, num, orText, pct1, yen } from './format';
+import { DASH, num, nz, orText, pct1, yen } from './format';
 import { Async, Fresh, Kpi, Section } from './parts';
 import type { Route } from './route';
 import type { MtgQualityResponse, PhoneResponse, ResultsResponse } from './types';
@@ -54,7 +54,7 @@ function Phone({ result, retry, go }: { result: ReturnType<typeof useApi<PhoneRe
           <>
             <div className="cv2-kpis">
               <Kpi label="通話の記録が1本も無い稼働中の契約" value={num(p.reach?.no_call ?? 0)} unit="件" note={p.reach?.no_call_rate === null || p.reach?.no_call_rate === undefined ? undefined : `稼働中の ${pct1(p.reach.no_call_rate)}`} />
-              <Kpi label={`${num(p.meta.threshold_sec ?? 60)}秒超の接触が無い稼働中の契約`} value={num(p.reach?.no_contact ?? 0)} unit="件" note={p.reach?.no_contact_rate === null || p.reach?.no_contact_rate === undefined ? undefined : `稼働中の ${pct1(p.reach.no_contact_rate)}`} />
+              <Kpi label={`${num(p.meta.threshold_sec ?? 60)}秒超の接触が無い稼働中の契約`} value={nz(p.reach?.no_contact)} unit="件" note={p.reach?.no_contact_rate === null || p.reach?.no_contact_rate === undefined ? undefined : `稼働中の ${pct1(p.reach.no_contact_rate)}`} />
             </div>
             {p.reach?.note ? <p className="cv2-dim">{p.reach.note}</p> : null}
             {(p.monthly ?? []).length > 0 && (
@@ -72,11 +72,12 @@ function Phone({ result, retry, go }: { result: ReturnType<typeof useApi<PhoneRe
             {p.silent && p.silent.n > 0 && (
               <details className="cv2-more">
                 <summary>接触が途絶えている契約（{num(p.silent.n)} 件）{p.silent.rule ? `: ${p.silent.rule}` : ''}</summary>
+                <p className="cv2-dim">{num(p.silent.rows?.length ?? 0)} 件を表示</p>
                 <ul className="cv2-results">
-                  {(p.silent.rows ?? []).slice(0, 50).map((r) => (
+                  {(p.silent.rows ?? []).map((r) => (
                     <li key={r.deal_id}>
                       <button type="button" className="cv2-link" onClick={() => { go({ view: 'detail', id: r.deal_id }); }}>{orText(r.name, '取引名なし')}</button>
-                      <small> {r.stage ?? ''} ／ 通話 {num(r.n_calls ?? 0)} 本・接触 {num(r.n_contact ?? 0)} 本 ／ 最後の接触 {r.last_contact ?? '記録なし'}</small>
+                      <small> {r.stage ?? ''} ／ 通話 {num(r.n_calls ?? 0)} 本・接触 {nz(r.n_contact)} 本 ／ 最後の接触 {r.last_contact ?? '記録なし'}</small>
                     </li>
                   ))}
                 </ul>
@@ -106,7 +107,10 @@ export function ResultsView({ go }: { go: (r: Partial<Route>) => void }) {
           const moneyRows = money?.retention?.rows ?? [];
           const lastMoney = last ? (moneyRows.find((r) => r.month === last.month) ?? null) : null;
           const ga = d.outcome?.goal_act;
-          const reached = ga?.bands?.find((b) => b.label.startsWith('100%'))?.n;
+          const reached = ga?.both ? ga.bands?.find((b) => b.label.startsWith('100%'))?.n : undefined;
+          const goalNote = ga?.has_goal == null || ga.both == null ? '採用目標の集計は未取得です'
+            : ga.has_goal === 0 ? '目標が入っている稼働中の契約がありません'
+            : `目標あり ${num(ga.has_goal)} 件。目標・承諾数あり ${num(ga.both)} 件（途中）、承諾数未入力 ${num(ga.has_goal - ga.both)} 件`;
           return (
             <>
               <Fresh meta={d.meta} />
@@ -122,7 +126,7 @@ export function ResultsView({ go }: { go: (r: Partial<Route>) => void }) {
                   value={lastMoney ? pct1(lastMoney.rate) : DASH}
                   note={lastMoney ? `${lastMoney.month} に満了。継続 ${yen(lastMoney.keep)} / 母数 ${yen(lastMoney.denom)}` : '件数の継続率と同じ満了月が出せません'}
                 />
-                <Kpi label="採用目標に届いた稼働中の契約" value={reached === undefined ? DASH : num(reached)} unit={reached === undefined ? undefined : '件'} note={ga?.both ? `目標・承諾数あり ${num(ga.both)} 件（途中）` : '目標が入っている稼働中の契約がありません'} />
+                <Kpi label="採用目標に届いた稼働中の契約" value={reached === undefined ? DASH : num(reached)} unit={reached === undefined ? undefined : '件'} note={goalNote} />
               </div>
               <Section title="月ごとの継続率（満了月ごと）">
                 <div className="cv2-table-wrap">
@@ -201,11 +205,12 @@ export function ResultsView({ go }: { go: (r: Partial<Route>) => void }) {
               {d.headquarters && (
                 <Section title="本部向け（法人ごとの拠点と契約）">
                   <p className="cv2-dim">{d.headquarters.meta?.cancel_rule ?? ''}</p>
+                  {d.headquarters.truncated && <p className="cv2-dim">複数拠点の法人は上位80法人まで取得します。{num(d.headquarters.rows?.length)} 法人を表示しています。</p>}
                   <div className="cv2-table-wrap">
                     <table className="cv2-table">
                       <thead><tr><th scope="col">法人</th><th scope="col" className="cv2-num">拠点数</th><th scope="col" className="cv2-num">契約数</th><th scope="col" className="cv2-num">稼働中</th></tr></thead>
                       <tbody>
-                        {(d.headquarters.rows ?? []).slice(0, 50).map((r) => (
+                        {(d.headquarters.rows ?? []).map((r) => (
                           <tr key={r.houjin}>
                             <td><button type="button" className="cv2-link" onClick={() => { go({ view: 'customer', houjin: r.houjin }); }}>{orText(r.name, '法人名なし')}</button></td>
                             <td className="cv2-num">{num(r.sites)}</td>

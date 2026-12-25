@@ -4,23 +4,28 @@ import { ConsultantSelect, filterRows } from './BoardView';
 import { DealTable, TODAY_COLUMNS } from './DealTable';
 import { num } from './format';
 import { Async, Fresh, Kpi, Section } from './parts';
-import type { Route } from './route';
+import type { Route, TodayFilter } from './route';
 import type { TodayResponse } from './types';
 import { useApi } from './useApi';
 
-const FILTER_LABELS = { today: '今日動く候補', soon: '今週満了', started: '今週始まった契約', before: '開始前の契約' };
-type TodayFilter = keyof typeof FILTER_LABELS | '';
+const FILTER_LABELS = { today: '今日動く候補', soon: '今週満了', started: '今週始まった契約', before: '開始前の契約', flags2: '注意2つ以上' };
 
 export function TodayView({ route, go }: { route: Route; go: (r: Partial<Route>) => void }) {
-  const [selected, setSelected] = useState<TodayFilter>('');
-  const toggle = (key: Exclude<TodayFilter, ''>): void => { setSelected((v) => v === key ? '' : key); };
+  const selected = route.todayFilter ?? '';
+  const toggle = (key: Exclude<TodayFilter, ''>): void => { go({ todayFilter: selected === key ? '' : key }); };
   const [reload, setReload] = useState(0);
   const result = useApi<TodayResponse>('/api/consulting/today', reload);
   return (
     <Async result={result} onRetry={() => { setReload((n) => n + 1); }}>
       {(d) => {
         const only = { c: route.c, flag: '', band: '' };
-        const source = selected === 'soon' ? d.expiring_this_week ?? [] : selected === 'started' ? d.started_this_week ?? [] : selected === 'before' ? d.not_started ?? [] : route.c !== '' ? d.candidates ?? d.rows : d.rows.concat(d.extra_low_satisfaction ?? []);
+        const candidates = d.candidates ?? d.rows;
+        const today = route.c !== '' ? candidates : d.rows.concat(d.extra_low_satisfaction ?? []);
+        const groups = {
+          '': today, today, soon: d.expiring_this_week ?? [], started: d.started_this_week ?? [],
+          before: d.not_started ?? [], flags2: candidates.filter((r) => (r.n_flags ?? 0) >= 2),
+        };
+        const source = groups[selected];
         const rows = filterRows(source, only);
         const soon = filterRows(d.expiring_this_week ?? [], only);
         const started = filterRows(d.started_this_week ?? [], only);
@@ -38,7 +43,7 @@ export function TodayView({ route, go }: { route: Route; go: (r: Partial<Route>)
             <div className="cv2-filters">
               <ConsultantSelect value={route.c} names={d.consultants ?? []} onChange={(v) => { go({ c: v }); }} />
             </div>
-            {selected !== '' && <p className="cv2-note" role="status">絞り込み中: {FILTER_LABELS[selected]} <button type="button" onClick={() => { setSelected(''); }}>解除</button></p>}
+            {selected !== '' && <p className="cv2-note" role="status">絞り込み中: {FILTER_LABELS[selected]} <button type="button" onClick={() => { go({ todayFilter: '' }); }}>解除</button></p>}
             <Section title={`${selected === '' || selected === 'today' ? '今日動く先' : FILTER_LABELS[selected]}（${num(rows.length)} 件）`}>
               {(selected === '' || selected === 'today') && d.meta.filter_rule ? <p className="cv2-dim">{d.meta.filter_rule}</p> : null}
               <DealTable rows={rows} columns={TODAY_COLUMNS} onOpen={open} caption="今日動く案件" portal={d.meta.hubspot_portal_id} />

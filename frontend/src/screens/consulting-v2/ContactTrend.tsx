@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { num } from './format';
+import { num, nz } from './format';
 import { Section } from './parts';
 import type { ContactCell, TeamResponse } from './types';
 
@@ -75,7 +75,7 @@ export function ContactTrend({ contact }: { contact: NonNullable<TeamResponse['c
                       <td>{r.consultant}</td>
                       {periods.map((p) => {
                         const c = r.cells[p.i];
-                        return <td key={p.label} className="cv2-num">{c?.deals ? <>{num(c.avg ?? null, 2)}<small> {num(c.contacts ?? null)}/{num(c.deals)}件</small></> : '—'}</td>;
+                        return <td key={p.label} className="cv2-num">{c?.deals ? <>{c.avg == null ? '未取得' : num(c.avg, 2)}<small> {nz(c.contacts)}/{num(c.deals)}件</small></> : '—'}</td>;
                       })}
                     </tr>
                   ))}

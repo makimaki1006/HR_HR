@@ -1,3 +1,4 @@
+import { zoomNote } from '../../shared/zoomNote';
 import type { ReactNode } from 'react';
 import { caseManagementHref, flagTone, hubspotDealUrl, shortFlag } from './format';
 import type { FreshMeta } from './types';
@@ -219,6 +220,7 @@ export function Fresh({ meta }: { meta: FreshMeta }) {
   const gen = meta.generated_at ?? '';
   const age = meta.source_age_days ?? null;
   const when = src === '' ? gen : src;
+  const zoom = zoomNote(meta);
   const auto = autoRefreshText(meta, age);
   if (when === '') {
     return (
@@ -226,6 +228,7 @@ export function Fresh({ meta }: { meta: FreshMeta }) {
         <b>このデータがいつのものか分かりません。</b>
         {meta.today ? <span className="cv2-dim"> 計算の基準日 {meta.today}</span> : null}
         <LedgerStop meta={meta} />
+        {zoom}
       </div>
     );
   }
@@ -244,6 +247,7 @@ export function Fresh({ meta }: { meta: FreshMeta }) {
         <b>{word === '' ? '取得日が分からない' : `${word}の`}データです（{stamp}）。</b>
       )}
       <LedgerStop meta={meta} />
+      {zoom}
       <details className="cv2-more">
         <summary>ほかの時刻</summary>
         <p className="cv2-dim">

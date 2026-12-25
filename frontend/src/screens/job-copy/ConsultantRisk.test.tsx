@@ -233,3 +233,25 @@ it('小窓は次へ進むボタンを記録の上に出し、記録は最新3件
   fireEvent.click(within(dialog).getByRole('button', { name: '残りを見る（2件） ▾' }));
   expect(within(dialog).getAllByRole('article')).toHaveLength(5);
 });
+
+it.each([true, false])('Zoom を読めていないことを注記に出す（順調=%s）', async good => {
+  const show = async (patch: Partial<typeof riskFixture>) => {
+    const fixture = good ? goodFixture : riskFixture;
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(Response.json({ ...fixture, ...patch }))));
+    render(<ConsultantRisk good={good} />);
+    await screen.findByText(/のデータ/);
+  };
+  await show({ zoom_status: 'missing', ...(good ? { rows: [] } : {}) });
+  expect(screen.getByText(/Zoom 開催記録は未取得です/)).toBeTruthy();
+  if (good) {
+    // 0 件と見せない
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('順調な案件 未取得');
+    expect(screen.queryByRole('table')).toBeNull();
+  } else expect(screen.getAllByRole('table').length).toBeGreaterThan(0);
+  cleanup();
+  await show({ zoom_status: 'stale', zoom_last_success_at: '2026-10-19 08:30' });
+  expect(screen.getByText(/前回取得分を表示しています（最終取得 2026-10-19 08:30）/)).toBeTruthy();
+  cleanup();
+  await show({ zoom_status: 'ready' });
+  expect(screen.queryByText(/Zoom 開催記録/)).toBeNull();
+});
