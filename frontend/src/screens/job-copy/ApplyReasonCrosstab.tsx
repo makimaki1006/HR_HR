@@ -90,6 +90,7 @@ export function ApplyReasonCrosstab() {
       <ul className="ar-notes">
         {late && <li>選択式の記録は {late.replaceAll('-', '/')} の応募からです。それより前の応募には値がありません。</li>}
         <li>一次対応のヒアリングで選んだ値を、そのまま数えています。</li>
+        <li>同じ求人への同じ方の2回目以降の応募は数えません。全応募の件数には2回目以降も含むので、割合は少し低めに出ます。</li>
         {kind === 'motive' ? <li>応募動機は複数選べるので、1 件の応募が複数の列に入ることがあります。</li> : <li>①〜③のどれかに選んだ応募を数えています。1 件の応募が最大 3 つの列に入ります。</li>}
         <li>地域・職種と理由の重なりは、理由の原因を示すとは限りません。</li>
         <li className="ar-excluded">表から外した応募: 地域が読めない {formatCount(excluded.noArea)} 件（地域別の表）・職種が分からない {formatCount(excluded.noOccupation)} 件（職種が無い {formatCount(excluded.occupationMissing)}・対応表に無い {formatCount(excluded.occupationUnmatched)}・求人票が食い違う {formatCount(excluded.occupationConflict)}。職種別の表では「未分類」の行）。外した応募も上の {formatCount(crosstab.inTable)} 件に含みます。</li>

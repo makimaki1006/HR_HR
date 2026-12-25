@@ -224,10 +224,18 @@ async fn builds_crosstab_from_select_fields_and_caches_it() {
         r8["texts"][0]["text"].as_str().unwrap().chars().count(),
         2000
     );
-    // 呼び出し: 項目定義2（応募理由・電話ヒアリング） + 理由の Search 2 + 件数の Search 3 + 関連1 + 求人票1。
+    // 呼び出し: 項目定義2（応募理由・電話ヒアリング） + 理由の Search 2 + 電話ヒアリングの目印の Search 2
+    // + 件数の Search 3 + 関連1 + 求人票1。2 回目の Search で同じ応募が返っても 1 回だけ持つ。
     {
         let calls = log.lock().unwrap();
-        assert_eq!(calls.len(), 9, "{calls:?}");
+        assert_eq!(calls.len(), 11, "{calls:?}");
+        let extra = calls
+            .iter()
+            .filter(|c| {
+                c.contains("HAS_PROPERTY") && c.contains("hoyuushikakusentaku\",\"operator")
+            })
+            .count();
+        assert_eq!(extra, 2, "{calls:?}");
         let first = calls.iter().find(|c| c.contains("HAS_PROPERTY")).unwrap();
         assert!(
             first.contains("oubodouki_1")
@@ -248,7 +256,7 @@ async fn builds_crosstab_from_select_fields_and_caches_it() {
     }
     // 2回目は HubSpot を呼ばず同じ内容を返す。
     assert_eq!(answer(&service, today(), None).await, data);
-    assert_eq!(log.lock().unwrap().len(), 9);
+    assert_eq!(log.lock().unwrap().len(), 11);
     server.abort();
 }
 

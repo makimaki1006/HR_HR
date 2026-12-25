@@ -27,6 +27,14 @@ const TEXT_PROPERTIES: [&str; 3] = [
 ];
 /// 電話ヒアリングだけ記録がある応募も読むための目印（一次対応の就業状況。ヒアリングの項目で最も多く入る）。
 const HEARING_MARKER: &str = "ichijitaiou_shuugyou_joukyou";
+/// 上の目印・応募理由のどれも無いのに電話ヒアリングの答えがある応募を拾う、2 回目の Search の目印。
+/// 1 回目の Search の filterGroups は HubSpot の上限 (5) に達しているので、別の Search にする。
+const EXTRA_HEARING_MARKERS: [&str; 4] = [
+    "hoyuushikakusentaku",
+    "keikenshasuu",
+    "gyoumukeiken",
+    "shuugyoujoukyou",
+];
 fn app_properties() -> Vec<&'static str> {
     let mut properties = APP_PROPERTIES.to_vec();
     // 同じ人の見分けにだけ使う（応答・ログには出さない）。
@@ -429,7 +437,8 @@ fn search_total(data: &Value) -> Result<u64, ReadError> {
         .as_u64()
         .ok_or_else(|| fail("apply_reasons_invalid_search"))
 }
-/// 選択式の理由が1つでも入っている応募（どれかの項目 HAS_PROPERTY の OR）。
+/// 選択式の理由か電話ヒアリングの目印が1つでも入っている応募（どれかの項目 HAS_PROPERTY の OR）。
+/// 目印は 2 回の Search に分けて読み、同じ応募は 1 回だけ持つ。
 async fn read_apps(
     service: &JobReadService,
     since: NaiveDate,
@@ -441,16 +450,52 @@ async fn read_apps(
     // 作成日は応募日より前にならないので、作成日が起点以降なら期間の応募を取りこぼさない
     // （古い応募が後から作られた分は、下で応募日を見て外す）。
     let created_since = jst_ms(since).to_string();
-    let groups: Vec<Value> = SELECT_PROPERTIES
-        .iter()
-        .chain([HEARING_MARKER].iter())
-        .map(|p| {
-            json!({"filters":[{"propertyName":p,"operator":"HAS_PROPERTY"},
-                {"propertyName":"hs_createdate","operator":"GTE","value":created_since}]})
-        })
-        .collect();
+    let groups_of = |markers: &[&str]| -> Vec<Value> {
+        markers
+            .iter()
+            .map(|p| {
+                json!({"filters":[{"propertyName":p,"operator":"HAS_PROPERTY"},
+                    {"propertyName":"hs_createdate","operator":"GTE","value":created_since}]})
+            })
+            .collect()
+    };
+    let mut first: Vec<&str> = SELECT_PROPERTIES.to_vec();
+    first.push(HEARING_MARKER);
+    let mut searches = vec![groups_of(&first)];
+    // 電話ヒアリングの選択肢を読めないときは数えないので、2 回目は読まない。
+    if hearing_ready {
+        searches.push(groups_of(&EXTRA_HEARING_MARKERS));
+    }
     let mut apps = Vec::new();
     let mut ids = BTreeSet::new();
+    for groups in searches {
+        search_apps(
+            service,
+            &groups,
+            since,
+            today,
+            labels,
+            hearing_ready,
+            stats,
+            &mut ids,
+            &mut apps,
+        )
+        .await?;
+    }
+    Ok(apps)
+}
+#[allow(clippy::too_many_arguments)] // read_apps の 1 回の Search を最後のページまで読むだけの手続き。
+async fn search_apps(
+    service: &JobReadService,
+    groups: &[Value],
+    since: NaiveDate,
+    today: NaiveDate,
+    labels: Option<&applicant_reasons::OptionLabels>,
+    hearing_ready: bool,
+    stats: &mut Stats,
+    ids: &mut BTreeSet<String>,
+    apps: &mut Vec<App>,
+) -> Result<(), ReadError> {
     let mut after: Option<Value> = None;
     for _ in 0..MAX_SEARCH_PAGES {
         let mut body = json!({"filterGroups":groups,"properties":app_properties(),"limit":200,
@@ -480,7 +525,7 @@ async fn read_apps(
             }
         }
         match data.pointer("/paging/next/after").cloned() {
-            None => return Ok(apps),
+            None => return Ok(()),
             Some(next) if after.as_ref() != Some(&next) => after = Some(next),
             _ => return Err(fail("apply_reasons_invalid_paging")),
         }
@@ -944,10 +989,16 @@ async fn answer(
     scope: Option<(BTreeSet<String>, Option<String>)>,
 ) -> Value {
     let mut cache = service.apply_reasons.state.lock().await;
-    let fresh = cache
-        .snapshot
-        .as_ref()
-        .is_some_and(|(day, at, _)| *day == today && at.elapsed() < TTL);
+    // 電話ヒアリングの選択肢を読めなかった集計は長く覚えず、1 分で作り直す。
+    let fresh = cache.snapshot.as_ref().is_some_and(|(day, at, report)| {
+        *day == today
+            && at.elapsed()
+                < if report.hearing_unavailable {
+                    RETRY
+                } else {
+                    TTL
+                }
+    });
     if !fresh && !cache.refreshing && !cache.failed_at.is_some_and(|at| at.elapsed() < RETRY) {
         cache.refreshing = true;
         let mut service = service.clone();
