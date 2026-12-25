@@ -20,7 +20,10 @@
 //! - Zoom を読めなかったところは `RunOutcome::zoom_misses` に残し、次の `run` の `carry` で、その会議・その回だけを
 //!   読み直す。期間の始まりは最初のまま、終わりだけ最後に失敗した日まで伸ばす。最初に失敗してから 14 日でやめる。
 //!   404 (会議が無い) は読み直さず数だけ残す。1 人の会議の一覧で通信が失敗しても止めずに次の人へ進む。
-//!   読もうとした人がいるのに一覧を読めた人が 0 人のとき、HubSpot を全部読めなかったときは `run` が失敗を返す。
+//!   読もうとした人がいるのに一覧を読めた人が 0 人のとき、開いた回・要約が全部読めなかったとき、HubSpot を全部
+//!   読めなかったときは `run` が失敗を返す。
+//! - 要約の文だけで取引を探す道への入り口は `link_company` の 1 か所。Zoom の既定の件名 (「○○さんのZoomミーティング」・
+//!   個人の会議室) も、その語と担当者の名前を外してからほかの件名と同じ決まりに通す。
 //! - 取引に別の会議の案があれば上書きしない (`previous_draft_reason`)。1 回の中で同じ取引に当たった組は古い会議だけを読む。
 //! - 保存: HubSpot の取引の 3 項目に「案」として入れる値まで作る。**書く口は止めてある** (`write_gate`)。
 //!   設定 `CONSULTING_FIRST_MTG_GOALS_WRITE=1` を入れても、C6 では書く前に止まる。
@@ -153,8 +156,12 @@ pub fn group_meetings<K: Fn(&Value) -> String>(mut rows: Vec<&Value>, key: K) ->
 // ------------------------------------------------------------------ 録画の無い回も見つける (Python の PR #31)
 
 static FIRST_WORDS: LazyLock<Regex> = LazyLock::new(|| rx(r"初回|キックオフ|顔合わせ"));
-static GENERIC_TOPIC: LazyLock<Regex> =
-    LazyLock::new(|| rx(r"(?i)Zoom\s*ミーティング|Zoom\s*meeting|パーソナルミーティングルーム"));
+/// Zoom が付ける既定の件名の語 (個人の会議室・「○○さんのZoomミーティング」)
+static GENERIC_TOPIC: LazyLock<Regex> = LazyLock::new(|| {
+    rx(
+        r"(?i)zoom\s*ミーティング|zoom\s*meeting|(?:パーソナル|個人)\s*ミーティング\s*ルーム|personal\s*meeting\s*room",
+    )
+});
 static FIRST_PHRASE: LazyLock<Regex> =
     LazyLock::new(|| rx(r"初回\s*(MTG|MT|ミーティング|お?打ち?合わ?せ)"));
 
@@ -329,6 +336,12 @@ pub struct Reads {
     /// HubSpot で取引を探そうとした会議の数と、そのうち HubSpot を読めなかった数
     pub hubspot_tried: usize,
     pub hubspot_failed: usize,
+    /// 開いた回の一覧を読もうとした数と、そのうち読めなかった数 (404 は読めた側に数える)
+    pub instances_attempted: usize,
+    pub instances_failed: usize,
+    /// 要約を読もうとした数と、そのうち読めなかった数 (404 は読めた側に数える)
+    pub summaries_attempted: usize,
+    pub summaries_failed: usize,
     today: String,
     failed_meetings: std::collections::HashSet<String>,
 }
@@ -384,6 +397,16 @@ enum Summary {
     Failed(String),
 }
 
+/// 要約を読み、読もうとした数と読めなかった数を数える
+async fn read_summary<G: ZoomGet>(z: &G, uuid: &str, reads: &mut Reads) -> Summary {
+    reads.summaries_attempted += 1;
+    let got = summary_overview(z, uuid).await;
+    if matches!(got, Summary::Failed(_)) {
+        reads.summaries_failed += 1;
+    }
+    got
+}
+
 /// 会議の AI Companion の要約の概要
 async fn summary_overview<G: ZoomGet>(z: &G, uuid: &str) -> Summary {
     match z
@@ -413,7 +436,8 @@ fn in_windows(day: &str, windows: &[(String, String)]) -> bool {
 fn meeting_row(u: &Value, uuid: &str, start_jst: &str, topic: &str, mid: &str) -> Value {
     json!({"uuid": uuid, "uuid_key": ledger::uuid_key(uuid), "start_jst": start_jst,
         "topic": topic, "meeting_id": mid, "host_id": s(u, "id"), "host_email": s(u, "email"),
-        "host_name": format!("{}{}", s(u, "last_name"), s(u, "first_name"))})
+        "host_name": format!("{}{}", s(u, "last_name"), s(u, "first_name")),
+        "host_last": s(u, "last_name"), "host_first": s(u, "first_name")})
 }
 
 /// 1 つの会議の開いた回のうち、期間に入る回を行にする。404 は数だけ、ほかの失敗は `reads` に残す
@@ -438,6 +462,7 @@ async fn read_instances<G: ZoomGet>(
         .map(|w| w.1.clone())
         .max()
         .unwrap_or_default();
+    reads.instances_attempted += 1;
     let v = match z.zget(&format!("/past_meetings/{mid}/instances")).await {
         Ok((200, v)) => v,
         Ok((404, _)) => {
@@ -445,6 +470,7 @@ async fn read_instances<G: ZoomGet>(
             return false;
         }
         Ok((st, _)) => {
+            reads.instances_failed += 1;
             reads.miss(
                 "instances",
                 &s(u, "id"),
@@ -457,6 +483,7 @@ async fn read_instances<G: ZoomGet>(
             return false;
         }
         Err(e) => {
+            reads.instances_failed += 1;
             reads.miss(
                 "instances",
                 &s(u, "id"),
@@ -703,7 +730,7 @@ pub async fn first_candidates<G: ZoomGet>(z: &G, rows: &[Value], reads: &mut Rea
                 out.push(c);
             }
             FirstCheck::AskSummary => {
-                let text = match summary_overview(z, &s(r, "uuid")).await {
+                let text = match read_summary(z, &s(r, "uuid"), reads).await {
                     Summary::Text(t) => t,
                     Summary::NotFound => {
                         reads.summary_not_found_no_hint += 1;
@@ -1641,7 +1668,7 @@ fn deal_name(d: &Value) -> String {
 /// `topic` は件名に会社名があるときの件名 (無ければ空)。空でなければ、取引の社名の鍵が**件名**に出る取引だけを候補にする
 /// (要約に出た別の会社の事例などで、別の会社の取引に決めないため)。空なら件名と要約の文 (`text`) で探す。
 /// 1 件に絞れても、同じ会社の取引が担当者に 2 件以上あれば決めない (2026-12-25 PR #740 のレビュー)
-pub fn choose_by_host(
+fn choose_by_host(
     deals: &[Value],
     mtg_date: &str,
     text: &str,
@@ -1727,8 +1754,10 @@ where
     Ok(None)
 }
 
-/// 担当者 (コンサル担当) の納品管理の取引から探す (読むだけ。Python の `find_deal_by_host`)
-pub async fn find_deal_by_host(
+/// 担当者 (コンサル担当) の納品管理の取引から探す (読むだけ。Python の `find_deal_by_host`)。
+/// 要約の文 (`text`) で探すのはこの関数と `choose_by_host` だけで、どちらも外からは呼べない。
+/// 呼ぶのは `link_meeting` だけで、`link_company` が「会社名が無い」と返したときだけ `topic` を空にして要約で探す
+async fn find_deal_by_host(
     client: &HubSpotClient,
     host_email: &str,
     mtg_date: &str,
@@ -1789,7 +1818,9 @@ static NOT_COMPANY: LazyLock<Regex> = LazyLock::new(|| {
         // 会議の呼び方
         r"mtg|meeting|ミーティング|お?打ち?合わ?せ|面談|定例|オンライン|zoom|web|会議|ご?挨拶|ご?相談|再送|",
         // 日時
-        r"[0-9]+(?:年|月|日|時|分|秒|h|min)?|午前|午後",
+        r"[0-9]+(?:年|月|日|時|分|秒|h|min)?|午前|午後|",
+        // 「○○さんのZoomミーティング」から名前と既定の語を外した残り
+        r"さんの|の",
         r")+$"
     ))
 });
@@ -1843,6 +1874,35 @@ pub fn topic_company(topic: &str) -> TopicCompany {
     }
 }
 
+/// 取引を決めるときの件名の会社名。**要約の文だけで取引を探す道へは、ここで `TopicCompany::None` が返ったときだけ入る**
+/// (入り口はこの 1 か所)。Zoom の既定の件名の語 (「Zoomミーティング」・個人の会議室) は、語そのものと
+/// 担当者 (会議を開いた人) の名前を外してから、ほかの件名と同じ `topic_company` の決まりに通す。
+/// 外して何も残らないときだけ「会社名が無い」になり、会社名・ほかの人の名前が残れば会社名があるものとして扱う
+/// (2026-12-25 PR #740 のレビュー「サンプル急便様 初回Zoomミーティング」)
+pub fn link_company(topic: &str, host_last: &str, host_first: &str) -> TopicCompany {
+    let mut t = nfkc(topic);
+    if GENERIC_TOPIC.is_match(&t) {
+        t = GENERIC_TOPIC.replace_all(&t, " ").into_owned();
+        let (last, first) = (nfkc(host_last), nfkc(host_first));
+        let mut names: Vec<String> = vec![
+            format!("{last}{first}"),
+            format!("{first}{last}"),
+            last,
+            first,
+        ];
+        names.retain(|n| !n.trim().is_empty());
+        for n in names {
+            t = t.replace(&n, " ");
+        }
+    }
+    topic_company(&t)
+}
+
+/// 会議の行から `link_company` を呼ぶ
+fn link_company_of(r: &Value) -> TopicCompany {
+    link_company(&s(r, "topic"), &s(r, "host_last"), &s(r, "host_first"))
+}
+
 /// 件名の会社名で探し、決まらなければ担当者の取引から探す (Python の `link_meeting`)。
 /// 件名に会社名があれば、担当者の取引も件名に社名が出るものだけを候補にする。
 /// 要約を読む必要があって読めなければ、決めずに `reads` に残す
@@ -1854,12 +1914,8 @@ pub async fn link_meeting<G: ZoomGet>(
 ) -> Result<(Option<Value>, String), String> {
     let date: String = s(r, "start_jst").chars().take(10).collect();
     let topic = s(r, "topic");
-    let generic = GENERIC_TOPIC.is_match(&topic);
-    let company = if generic {
-        TopicCompany::None
-    } else {
-        topic_company(&topic)
-    };
+    // 要約の文だけで探す道へ入るかは、この 1 か所で決める
+    let company = link_company_of(r);
     let mut deal = None;
     let mut tried = false;
     let mut why = "件名に会社名がありません".to_string();
@@ -1877,17 +1933,6 @@ pub async fn link_meeting<G: ZoomGet>(
             }
             (deal, why) = find_deal_by_company(client, c, &date).await?
         }
-        TopicCompany::None if generic && s(r, "found_by") != "summary" => {
-            // 個人の会議室の名前に初回の言葉を足した件名は、#31 と同じく件名の文字で探す
-            let c = company_from_topic(&topic_without_first_words(&topic));
-            if !c.is_empty() {
-                if !tried {
-                    reads.hubspot_tried += 1;
-                    tried = true;
-                }
-                (deal, why) = find_deal_by_company(client, &c, &date).await?;
-            }
-        }
         TopicCompany::None => {}
     }
     let host = s(r, "host_email");
@@ -1899,7 +1944,7 @@ pub async fn link_meeting<G: ZoomGet>(
     } else {
         let summary = match r.get("summary_text").and_then(Value::as_str) {
             Some(t) => t.to_string(),
-            None => match summary_overview(z, &s(r, "uuid")).await {
+            None => match read_summary(z, &s(r, "uuid"), reads).await {
                 Summary::Text(t) => t,
                 Summary::NotFound => String::new(),
                 Summary::Failed(status) => {
@@ -2029,6 +2074,11 @@ pub struct RunOutcome {
     /// HubSpot で取引を探した会議の数と、そのうち HubSpot を読めなかった数 (全部なら `run` は失敗を返す)
     pub hubspot_tried: usize,
     pub hubspot_failed: usize,
+    /// 開いた回の一覧・要約を読もうとした数と、そのうち読めなかった数 (全部読めなければ `run` は失敗を返す)
+    pub instances_attempted: usize,
+    pub instances_failed: usize,
+    pub summaries_attempted: usize,
+    pub summaries_failed: usize,
 }
 
 /// 組を古い会議から並べ、同じ取引の 2 組目以降に、先に読む組の会議の日を付ける。
@@ -2133,6 +2183,18 @@ pub struct Linked {
     pub out: RunOutcome,
 }
 
+/// 読めなかった開いた回・要約の状態を、回数つきで並べる (例: 「429 が 3 回」)
+fn status_counts(misses: &[ZoomMiss], kind: &str) -> String {
+    let mut by: BTreeMap<String, usize> = BTreeMap::new();
+    for m in misses.iter().filter(|m| m.kind == kind) {
+        *by.entry(m.status.clone()).or_default() += 1;
+    }
+    by.iter()
+        .map(|(st, n)| format!("{st} が {n} 回"))
+        .collect::<Vec<_>>()
+        .join("・")
+}
+
 /// 読めなかった会議の一覧の状態を、人数つきで並べる (例: 「401 が 3 人・429 が 1 人」)
 fn list_status_counts(misses: &[ZoomMiss]) -> String {
     let mut by: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
@@ -2177,6 +2239,10 @@ pub async fn find_and_link<G: ZoomGet>(
             lists_read: reads.lists_read,
             hubspot_tried: reads.hubspot_tried,
             hubspot_failed: reads.hubspot_failed,
+            instances_attempted: reads.instances_attempted,
+            instances_failed: reads.instances_failed,
+            summaries_attempted: reads.summaries_attempted,
+            summaries_failed: reads.summaries_failed,
             ..Default::default()
         };
     if reads.users_attempted > 0 && reads.lists_read == 0 {
@@ -2195,6 +2261,16 @@ pub async fn find_and_link<G: ZoomGet>(
             outcome: outcome(&mut reads, rows.len(), 0, gave_up),
         }));
     }
+    if reads.instances_attempted > 0 && reads.instances_failed == reads.instances_attempted {
+        let statuses = status_counts(&reads.misses, "instances");
+        return Err(Box::new(RunFailed {
+            reason: format!(
+                "会議の一覧は読めましたが、開いた回を読もうとした {} 回が全部読めませんでした ({statuses})",
+                reads.instances_attempted
+            ),
+            outcome: outcome(&mut reads, rows.len(), 0, gave_up),
+        }));
+    }
     merge_ledger(&mut rows, ledger_rows);
     let cands = first_candidates(z, &rows, &mut reads).await;
     let mut links: std::collections::HashMap<String, (Option<Value>, String)> = Default::default();
@@ -2208,7 +2284,17 @@ pub async fn find_and_link<G: ZoomGet>(
         };
         links.insert(s(c, "uuid"), l);
     }
+    let summary_statuses = status_counts(&reads.misses, "summary");
     let out = outcome(&mut reads, rows.len(), cands.len(), gave_up);
+    if out.summaries_attempted > 0 && out.summaries_failed == out.summaries_attempted {
+        return Err(Box::new(RunFailed {
+            reason: format!(
+                "要約を読もうとした {} 回が全部読めませんでした ({summary_statuses})",
+                out.summaries_attempted
+            ),
+            outcome: out,
+        }));
+    }
     if out.hubspot_tried > 0 && out.hubspot_failed == out.hubspot_tried {
         return Err(Box::new(RunFailed {
             reason: format!(
@@ -3189,5 +3275,137 @@ mod tests {
             (1, 1)
         );
         assert_eq!(err.outcome.first, 1);
+    }
+
+    // ---- 2026-12-25 PR #740 の 4 回目のレビュー (名前は作り物)
+
+    #[test]
+    fn 既定の件名の語があっても会社名の決まりを通す() {
+        let (last, first) = ("山田", "太郎");
+        let other = deal("1", "株式会社テスト物流＿本社", "2026-01-08");
+        // レビューの表の件名。どれも要約に出た別の会社 (テスト物流) には決まらない
+        for (topic, company) in [
+            ("サンプル急便様 初回Zoomミーティング", "サンプル急便"),
+            (
+                "株式会社サンプル急便 初回Zoomミーティング",
+                "株式会社サンプル急便",
+            ),
+            ("【初回】サンプル急便様 Zoomミーティング", "サンプル急便"),
+            ("【サンプル急便様】初回 Zoom Meeting", "サンプル急便"),
+            ("サンプル急便様 初回Zoom打ち合わせ", "サンプル急便"),
+        ] {
+            assert_eq!(
+                link_company(topic, last, first),
+                TopicCompany::Name(company.into()),
+                "{topic}"
+            );
+            let text = format!("{topic} テスト物流様の事例を紹介した");
+            let (d, why) = choose_by_host(std::slice::from_ref(&other), "2026-01-19", &text, topic);
+            assert!(d.is_none(), "{topic}: {why}");
+        }
+        // 担当者の名前と既定の語だけなら、会社名は無い (要約の文で探してよい)
+        for topic in [
+            "山田太郎さんのZoomミーティング",
+            "山田 太郎 さんのZoomミーティング",
+            "太郎 山田のZoomミーティング",
+            "山田太郎のパーソナルミーティングルーム",
+            "山田 太郎 の個人ミーティングルーム",
+            "Zoomミーティング",
+            "パーソナルミーティングルーム",
+            "初回 山田太郎さんのZoom Meeting",
+        ] {
+            assert_eq!(
+                link_company(topic, last, first),
+                TopicCompany::None,
+                "{topic}"
+            );
+        }
+        // 会社名・ほかの人の名前が付けば、会社名がある側に倒す
+        for topic in [
+            "サンプル急便 個人ミーティングルーム",
+            "サンプル急便様 Zoom Meeting",
+            "ミーティング サンプル急便",
+            "山田太郎さんのZoomミーティング サンプル急便",
+            "鈴木様のZoomミーティング",
+            "鈴木 一郎のパーソナルミーティングルーム",
+        ] {
+            assert_ne!(
+                link_company(topic, last, first),
+                TopicCompany::None,
+                "{topic}"
+            );
+        }
+        // 担当者の名前が分からなければ、名前が残るので会社名がある側に倒す
+        assert_ne!(
+            link_company("山田太郎さんのZoomミーティング", "", ""),
+            TopicCompany::None
+        );
+    }
+
+    #[tokio::test]
+    async fn 開いた回や要約が全部読めない晩もrunは失敗を返す() {
+        let l1 = list_path("u1");
+        let today = NaiveDate::from_ymd_opt(2026, 1, 20).unwrap();
+        // 一覧は読めるが、開いた回が全部読めない
+        let z = FakeZoom::new(vec![
+            (&l1, Ok((200, meetings(&[("m1", 8, "a"), ("m2", 8, "b")])))),
+            ("/past_meetings/m1/instances", Err("http 429")),
+            ("/past_meetings/m2/instances", Err("http 429")),
+        ]);
+        let err = find_and_link(&dead_hubspot(), &z, &[user("u1")], &[], today, &[])
+            .await
+            .err()
+            .expect("失敗を返す");
+        assert!(err.reason.contains("開いた回"), "{}", err.reason);
+        assert!(err.reason.contains("429 が 2 回"), "{}", err.reason);
+        assert_eq!(
+            (
+                err.outcome.instances_attempted,
+                err.outcome.instances_failed
+            ),
+            (2, 2)
+        );
+        assert_eq!(err.outcome.zoom_misses.len(), 2);
+        // 開いた回は読めるが、要約が全部読めない
+        let z = FakeZoom::new(vec![
+            (
+                &l1,
+                Ok((
+                    200,
+                    meetings(&[("m1", 8, "山田 太郎 さんのZoomミーティング")]),
+                )),
+            ),
+            (
+                "/past_meetings/m1/instances",
+                Ok((200, instances(&[("uu1", "2026-01-19T01:00:00Z")]))),
+            ),
+            ("/meetings/uu1/meeting_summary", Err("http 401")),
+        ]);
+        let err = find_and_link(&dead_hubspot(), &z, &[user("u1")], &[], today, &[])
+            .await
+            .err()
+            .expect("失敗を返す");
+        assert!(err.reason.contains("要約"), "{}", err.reason);
+        assert!(err.reason.contains("401 が 1 回"), "{}", err.reason);
+        assert_eq!(
+            (
+                err.outcome.summaries_attempted,
+                err.outcome.summaries_failed
+            ),
+            (1, 1)
+        );
+        // 一部だけ読めないなら失敗にしない (会議 0 件の静かな晩と同じく成功)
+        let z = FakeZoom::new(vec![
+            (&l1, Ok((200, meetings(&[("m1", 8, "a"), ("m2", 8, "b")])))),
+            ("/past_meetings/m1/instances", Err("http 429")),
+            ("/past_meetings/m2/instances", Ok((200, instances(&[])))),
+        ]);
+        let ok = find_and_link(&dead_hubspot(), &z, &[user("u1")], &[], today, &[])
+            .await
+            .expect("成功を返す");
+        assert_eq!(
+            (ok.out.instances_attempted, ok.out.instances_failed),
+            (2, 1)
+        );
     }
 }
