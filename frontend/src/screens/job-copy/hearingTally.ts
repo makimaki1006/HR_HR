@@ -49,7 +49,7 @@ export function tallyRows(rows: readonly ApplyReasonRow[], fieldOrder: readonly 
 
 /** 期間（と職種）で絞った応募を数える。 */
 /** 電話ヒアリングの答えだけがある応募の読み方（画面に添える）。 */
-export const HEARING_SCOPE_NOTE = '電話ヒアリングの答えだけがある応募は、就業状況が記録されている応募から数えています。同じ求人への同じ方の2回目以降は数えません。';
+export const HEARING_SCOPE_NOTE = '電話ヒアリングの答えだけがある応募は、就業状況・保有資格（選択）・業務経験・経験社数のどれかが記録されている応募から数えています。同じ求人への同じ方の2回目以降は数えません。';
 export const HEARING_UNAVAILABLE_NOTE = '電話ヒアリングの選択肢を読めなかったため、いまは応募理由だけを数えています。電話ヒアリングの項目は出していません。';
 
 export function tallyReport(report: ApplyReasonReport, opts: { months: number; occupation?: string | null }) {
