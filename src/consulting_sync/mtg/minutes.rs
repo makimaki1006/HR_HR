@@ -496,11 +496,11 @@ pub fn speakers_in_vtt(plain: &str) -> Value {
     Value::Object(c.into_iter().map(|(k, v)| (k, json!(v))).collect())
 }
 
-fn s(v: &Value, k: &str) -> String {
+pub(crate) fn s(v: &Value, k: &str) -> String {
     super::link::s(v, k)
 }
 
-fn head10(x: &str) -> String {
+pub(crate) fn head10(x: &str) -> String {
     x.chars().take(10).collect()
 }
 

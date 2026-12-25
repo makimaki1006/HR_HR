@@ -2233,7 +2233,7 @@ pub struct BackfillConfig {
     pub stops: llm::Stops,
     pub workers: usize,
     /// 1 週間の枠の残りがこの % を切ったら、過去分は新しいメールを投げない (毎晩の分の下限より高くし、
-    /// 過去分が枠を使い切って次の夜からの毎晩の分を止めないようにする。Python の過去分と同じ 60)
+    /// 過去分が枠を使い切って次の夜からの毎晩の分を止めないようにする。60 は Claude の案。非公開リポジトリの今の main は 40)
     pub min_weekly_pct: f64,
 }
 

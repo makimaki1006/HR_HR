@@ -821,11 +821,14 @@ pub async fn build(
                     stop_new: times.mail_stop,
                     hard_stop: times.mail_hard,
                 },
+                mtg_tries: prev_extra
+                    .get(mtg::tries::STATE_KEY)
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
             },
         )
     });
-    let (c4, calls_out) = tokio::join!(c4_fut, calls_fut);
-    let mut c4 = c4?;
+    let (mut c4, calls_out) = c4_with_calls(c4_fut, calls_fut).await?;
     drop(mem);
     if quota_stopped.is_none() {
         if let Some(m) = mm.as_ref() {
@@ -977,6 +980,14 @@ pub async fn build(
     );
     blockers.extend(floor_stop);
     let new_files = std::mem::take(&mut c4.artifacts);
+    // 読めなかった議事の回数と、CS_メタ の「読めない議事」(AI の夜だけ出す)
+    let mtg_tries = c4.mtg_tries.take();
+    let tries_meta = cfg.ai.then(|| {
+        let t = mtg_tries
+            .as_ref()
+            .or_else(|| prev_extra.get(mtg::tries::STATE_KEY));
+        mtg::tries::meta_text(&mtg::tries::parse(t), mtg::tries::give_up_after())
+    });
     drop(c4);
     let prev_meta = previous.tables.remove(META);
     let shared = previous.artifacts.take();
@@ -1006,7 +1017,7 @@ pub async fn build(
         update_failures(&*arts, &today.to_string()).map_err(NightlyError::Stopped)?;
     arts.put(FAILURES, &ledger).map_err(NightlyError::Stopped)?;
     super::mark("assemble.encode");
-    let st = next_state(&now_jst.to_rfc3339(), prev_extra, &extras, &arts)
+    let st = next_state(&now_jst.to_rfc3339(), prev_extra, &extras, mtg_tries, &arts)
         .map_err(NightlyError::Stopped)?;
     drop(arts);
     super::mark("assemble.encoded");
@@ -1022,6 +1033,9 @@ pub async fn build(
         "要約の積み残し",
         backlog_text(Some(mtg_left), Some(call_left), Some(mail_left)),
     );
+    if let Some(t) = tries_meta {
+        meta_set(&mut meta, mtg::tries::META_KEY, t);
+    }
     meta_set(
         &mut meta,
         "MiniMax の枠",
@@ -1057,6 +1071,30 @@ pub async fn build(
         hubspot_requests,
         zoom_requests,
     })
+}
+
+/// C4 と通話の要約を並べて動かす。C4 が失敗したら通話の要約を待たずに止める
+/// (読めた答えはその夜の覚えに残るので、次の回で送り直さない)。C4 が済めば通話の要約の終わりを待つ
+async fn c4_with_calls<A, B, T, E, C>(c4: A, calls: B) -> Result<(T, C), E>
+where
+    A: std::future::Future<Output = Result<T, E>>,
+    B: std::future::Future<Output = C>,
+{
+    tokio::pin!(c4);
+    tokio::pin!(calls);
+    let mut done: Option<C> = None;
+    let r = loop {
+        tokio::select! {
+            r = &mut c4 => break r,
+            c = &mut calls, if done.is_none() => done = Some(c),
+        }
+    };
+    let t = r?;
+    let c = match done {
+        Some(c) => c,
+        None => calls.await,
+    };
+    Ok((t, c))
 }
 
 struct CallsOut {
@@ -1236,10 +1274,15 @@ fn next_state(
     through: &str,
     prev_extra: serde_json::Map<String, serde_json::Value>,
     extras: &super::extras::Extras,
+    mtg_tries: Option<serde_json::Value>,
     arts: &state::Arts,
 ) -> Result<Table, String> {
     let mut extra = prev_extra;
     extra.insert(super::extras::STATE_KEY.to_string(), extras.state_value());
+    // 読めなかった議事の回数 (MTG の内容を読まなかった夜は前の夜のまま)
+    if let Some(t) = mtg_tries {
+        extra.insert(mtg::tries::STATE_KEY.to_string(), t);
+    }
     state::encode_files(through, &extra, arts)
 }
 
@@ -1672,6 +1715,7 @@ const CODE_FILES: &[(&str, &[u8])] = &[
     ("mtg/mod.rs", include_bytes!("mtg/mod.rs")),
     ("mtg/sheet.rs", include_bytes!("mtg/sheet.rs")),
     ("mtg/strict.rs", include_bytes!("mtg/strict.rs")),
+    ("mtg/tries.rs", include_bytes!("mtg/tries.rs")),
     ("night_log.rs", include_bytes!("night_log.rs")),
     ("nightly.rs", include_bytes!("nightly.rs")),
     ("pyfmt.rs", include_bytes!("pyfmt.rs")),
@@ -2382,11 +2426,17 @@ mod tests {
 
     /// たまった夜の作り物 (MiniMax は呼ばない)。1 分を 10 ミリ秒に縮め (待ちの誤差で 1 割ほど遅く出る)、1 晩 80 分の組み立てのうち
     /// 取引・通話・台帳 (C1・C2) に 15 分、メールの新しい分と種別の判定に 5 分かかるとみる。
-    /// 議事は 1 件 6 分 (並列 8)、10 件に 1 件は答えが切れる (`cut_min` 分かかる)。通話は 1 本 1 分 (並列 8)。
-    /// 毎晩、新しい議事 8 件・新しい電話 35 本が増える。(夜, 議事の残り, 通話の残り) を返す
-    async fn たまった夜を回す(cut_min: u32, nights: usize) -> Vec<(usize, usize, usize)> {
+    /// 議事は 1 件 6 分 (並列 8)。たまった議事の `bad_every` 件に 1 件は答えが切れる: `cut_model` が無ければ
+    /// M3 の 5 回 (30 分) のあと読めず、あれば M3 1 回 + M4 1 回 (11 分) で読める。通話は 1 本 1 分 (並列 8)。
+    /// 読めなかった議事は本番と同じく `tries.rs` で後ろへ回し、3 回の夜で読めなければ読み直さない。
+    /// 毎晩、新しい議事 8 件・新しい電話 35 本が増える。読める議事と通話を読み終えた夜で止める
+    async fn たまった夜を回す(
+        bad_every: usize,
+        cut_model: bool,
+        nights: usize,
+    ) -> Vec<Night> {
         use super::super::call_summary as cs;
-        use super::super::mtg::minutes as mn;
+        use super::super::mtg::{minutes as mn, tries};
         use serde_json::json;
         use std::collections::HashSet;
         use std::sync::atomic::AtomicUsize;
@@ -2396,10 +2446,15 @@ mod tests {
             (chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap() + chrono::Days::new(n as u64))
                 .to_string()
         };
+        let is_bad = move |id: &str| {
+            id.strip_prefix("old")
+                .is_some_and(|k| k.parse::<usize>().unwrap() % bad_every == 0)
+        };
         // たまった議事 500 件・通話 1,700 本
         let mut ledger: Vec<serde_json::Value> = (0..500)
             .map(|i| json!({"uuid": format!("old{i}"), "start_jst": format!("2026-10-{:02} 10:00", 1 + i % 28)}))
             .collect();
+        let bad_total = (0..500).filter(|i| i % bad_every == 0).count();
         let mut calls: Vec<cs::Call> = (0..1700)
             .map(|i| cs::Call {
                 call_id: format!("oc{i}"),
@@ -2412,6 +2467,7 @@ mod tests {
             .collect();
         let mut mtg_done: HashSet<String> = HashSet::new();
         let mut call_done: HashSet<String> = HashSet::new();
+        let mut t = tries::Tries::new();
         let mut out = Vec::new();
         for n in 0..nights {
             let today = day(n);
@@ -2437,9 +2493,11 @@ mod tests {
                 .iter()
                 .map(|r| (r["uuid"].as_str().unwrap().to_string(), "d".to_string()))
                 .collect();
-            let targets = mn::fresh_first(
+            let (targets, _) = tries::order(
                 mn::select_targets(&ledger, &act, &mtg_done, "2020-01-01", false),
                 &today,
+                &t,
+                3,
             );
             let todo: Vec<cs::Call> = calls
                 .iter()
@@ -2470,19 +2528,21 @@ mod tests {
                     || async { None },
                     |row| async move {
                         let id = row["uuid"].as_str().unwrap().to_string();
-                        let cut =
-                            id.starts_with("old") && id[3..].parse::<usize>().unwrap() % 10 == 0;
-                        tokio::time::sleep(u * if cut { cut_min } else { 6 }).await;
-                        mn::One::Done(
-                            Box::new(json!({"uuid": id})),
-                            None,
-                            mn::Vtt {
-                                uuid: id,
-                                state: "ok".into(),
-                                chars: 1000,
-                                speakers: json!({}),
-                            },
-                        )
+                        let vtt = mn::Vtt {
+                            uuid: id.clone(),
+                            state: "ok".into(),
+                            chars: 1000,
+                            speakers: json!({}),
+                        };
+                        if !is_bad(&id) {
+                            tokio::time::sleep(u * 6).await;
+                        } else if cut_model {
+                            tokio::time::sleep(u * 11).await;
+                        } else {
+                            tokio::time::sleep(u * 30).await;
+                            return mn::One::Failed(id, "LLM応答なし".into(), None, vtt);
+                        }
+                        mn::One::Done(Box::new(json!({"uuid": id})), None, vtt)
                     },
                 )
                 .await
@@ -2500,9 +2560,13 @@ mod tests {
             );
             let (mo, co) = tokio::join!(mtg_side, call_side);
             assert!(start.elapsed() < u * 80, "その夜の表を書く時間が残る");
-            for r in &mo.results {
-                mtg_done.insert(r["uuid"].as_str().unwrap().to_string());
-            }
+            let ok: HashSet<String> = mo
+                .results
+                .iter()
+                .map(|r| r["uuid"].as_str().unwrap().to_string())
+                .collect();
+            tries::update(&mut t, &today, &ok, &mo.failures);
+            mtg_done.extend(ok);
             for r in &co.rows {
                 call_done.insert(r["call_id"].as_str().unwrap().to_string());
             }
@@ -2515,37 +2579,113 @@ mod tests {
                 new_calls.iter().all(|x| call_done.contains(x)),
                 "{n} 晩目の新しい電話"
             );
-            let mtg_left = ledger.len() - mtg_done.len();
-            let call_left = calls.len() - call_done.len();
-            out.push((n + 1, mtg_left, call_left));
-            if mtg_left == 0 && call_left == 0 {
+            let bad_done = mtg_done.iter().filter(|x| is_bad(x)).count();
+            let readable_left = ledger.len() - mtg_done.len() - (bad_total - bad_done);
+            let night = Night {
+                n: n + 1,
+                readable_left: if cut_model {
+                    ledger.len() - mtg_done.len()
+                } else {
+                    readable_left
+                },
+                unreadable_left: if cut_model { 0 } else { bad_total - bad_done },
+                gave_up: tries::gave_up(&t, 3).len(),
+                call_left: calls.len() - call_done.len(),
+            };
+            let finished = night.readable_left == 0 && night.call_left == 0;
+            out.push(night);
+            if finished {
                 break;
             }
         }
         out
     }
 
+    /// 作り物の 1 晩のあとの数
+    #[derive(Debug)]
+    struct Night {
+        n: usize,
+        /// まだ読んでいない、読める議事
+        readable_left: usize,
+        /// まだ読めないと決めていない、読めない議事 (読み直すモデルが無いときだけ)
+        unreadable_left: usize,
+        /// 3 回の夜で読めず、読み直さないとした議事
+        gave_up: usize,
+        call_left: usize,
+    }
+
     #[tokio::test]
-    async fn たまった議事と通話は毎晩の新しい分を先に読み_何晩かで追いつく() {
-        // 読み直すモデルが無い (切れた議事は M3 を 5 回、30 分) / ある (M3 1 回 + M4 1 回、11 分)
-        for (cut_min, label) in [
-            (30, "読み直すモデルなし"),
-            (11, "切れた議事を M4 で読み直す"),
+    async fn たまった議事と通話は毎晩の新しい分を先に読み_読めない議事にふさがれず追いつく() {
+        // 手元では 18 晩・28 晩・14 晩 (通話はどれも 8 晩)。遅い機械の分の余裕を見る。
+        // 読めない議事も 1 回は試す (M3 の 5 回で 30 分) ので、その割合が高いほど読める議事が遅れる
+        for (bad_every, cut_model, max_nights, label) in [
+            (10, false, 24, "10 件に 1 件読めない (読み直すモデルなし)"),
+            (3, false, 36, "3 件に 1 件読めない (読み直すモデルなし)"),
+            (10, true, 20, "10 件に 1 件切れ、M4 で読み直す"),
         ] {
-            let r = たまった夜を回す(cut_min, 40).await;
-            let mtg_night = r.iter().find(|x| x.1 == 0).map(|x| x.0);
-            let call_night = r.iter().find(|x| x.2 == 0).map(|x| x.0);
-            eprintln!("{label}: 議事が追いつく夜 {mtg_night:?}・通話が追いつく夜 {call_night:?}");
-            for (n, m, c) in &r {
-                eprintln!("  {n} 晩目のあと: 議事の残り {m}・通話の残り {c}");
+            let r = たまった夜を回す(bad_every, cut_model, 40).await;
+            let mtg_night = r.iter().find(|x| x.readable_left == 0).map(|x| x.n);
+            let call_night = r.iter().find(|x| x.call_left == 0).map(|x| x.n);
+            let last = r.last().unwrap();
+            eprintln!(
+                "{label}: 読める議事が追いつく夜 {mtg_night:?}・通話が追いつく夜 {call_night:?}・そのときの読めない議事 {} 件 (うち読み直さないとした {} 件)",
+                last.unreadable_left, last.gave_up
+            );
+            for x in &r {
+                eprintln!(
+                    "  {} 晩目のあと: 読める議事の残り {}・読めない議事の残り {} (読み直さない {})・通話の残り {}",
+                    x.n, x.readable_left, x.unreadable_left, x.gave_up, x.call_left
+                );
             }
-            // 通話は議事のたまりに関わらず進む (手元では 8 晩、議事は 18 晩・読み直しありで 14 晩。遅い機械の分の余裕を見る)
+            // 読めない議事が先頭をふさがず、読める議事は毎晩減っていく
+            assert!(
+                r.windows(2)
+                    .all(|w| w[1].readable_left < w[0].readable_left || w[1].readable_left == 0),
+                "{label}: {r:?}"
+            );
             assert!(
                 call_night.is_some_and(|n| n <= 10),
                 "{label}: {call_night:?}"
             );
-            assert!(mtg_night.is_some_and(|n| n <= 24), "{label}: {mtg_night:?}");
+            assert!(
+                mtg_night.is_some_and(|n| n <= max_nights),
+                "{label}: {mtg_night:?}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn c4が失敗したら通話の要約を待たずに止める() {
+        let started = Instant::now();
+        let slow_calls = async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            "通話"
+        };
+        let failed = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Err::<(), _>("C4 の失敗")
+        };
+        assert_eq!(c4_with_calls(failed, slow_calls).await, Err("C4 の失敗"));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        // C4 が済めば通話の要約の終わりを待つ (先に終わっていても、あとから終わっても)
+        let calls = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            "通話"
+        };
+        let ok = async { Ok::<_, &str>("C4") };
+        assert_eq!(c4_with_calls(ok, calls).await, Ok(("C4", "通話")));
+        let late_c4 = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok::<_, &str>("C4")
+        };
+        assert_eq!(
+            c4_with_calls(late_c4, async { "通話" }).await,
+            Ok(("C4", "通話"))
+        );
     }
 
     #[test]
@@ -2658,7 +2798,7 @@ mod tests {
         }
         let mut prev_extra = serde_json::Map::new();
         prev_extra.insert("budget_day".into(), serde_json::json!("2026-12-24"));
-        let st = next_state("2026-12-25T01:00:00+09:00", prev_extra, &first, &arts)
+        let st = next_state("2026-12-25T01:00:00+09:00", prev_extra, &first, None, &arts)
             .expect("次の夜の状態を作れる");
         // 2 晩目: 書いた状態を読み戻し、台帳のメールが 1 割を超えて減っていれば止める
         let back = state::decode_to_files(&st).unwrap();
