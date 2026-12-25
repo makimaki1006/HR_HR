@@ -711,6 +711,8 @@ pub async fn build_c4(
             &out.mtg_since,
             minutes::newest_first(),
         );
+        // その夜の新しい録画を先に読み、たまった録画は残りの時間で読む
+        let targets = minutes::fresh_first(targets, &input.since.to_string());
         out.stats
             .insert("MTG の内容を読む対象".into(), targets.len().to_string());
         let mo = minutes::run(&z, run.mm, targets, &run.cfg).await;

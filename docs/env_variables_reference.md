@@ -432,7 +432,8 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | `CONSULTING_MTG_LIMIT` | `1000` | 夜の更新が 1 晩に MTG の内容を読む録画の数の上限 |
 | `CONSULTING_MTG_WORKERS` | `8` | MTG の内容の読み取りの並列 |
 | `CONSULTING_MTG_MODEL` | 未設定 (`MINIMAX_MODEL` と同じ) | 議事 (MTG の内容) だけモデルを替える。M3 以外は採用の進捗の数の決まりと検査を足す |
-| `CONSULTING_MTG_CUT_MODEL` | 未設定 (使わない) | 答えが上限で切れて読めなかった議事だけ、このモデルで 1 回読み直す |
+| `CONSULTING_MTG_CUT_MODEL` | 未設定 (使わない) | 答えが上限で切れた議事だけ、このモデルで読み直す。入れたときは、ふだんのモデルが 1 回切れた所で 2 回目からこのモデルに回す |
+| `CONSULTING_MTG_NEWEST_FIRST` | 未設定 (古い順) | `1` で、たまった議事を新しい順に読む。その夜の新しい録画はどちらでも先に読む |
 | `CONSULTING_MTG_STREAM` / `CONSULTING_MTG_REASONING_EFFORT` | `1` / `low` | 議事を M3 以外で読むときの受け取り方と考える量 |
 | `CONSULTING_MTG_STRICT` | 未設定 | `1` で議事のあいさつだけの契約判定と欄の名前の書き違いを止める |
 | `CONSULTING_CALL_LIMIT` / `CONSULTING_CALL_WORKERS` | `395` / `8` | 通話の要約の 1 晩の件数と並列 |
@@ -440,6 +441,7 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | `CONSULTING_CLASSIFY_LIMIT` | `1000` | 種別の判定・会社名・取引の選択のそれぞれの 1 晩の件数 |
 | `CONSULTING_MAIL_LLM_LIMIT` | `5000` | 1 晩に新しく読むメールの種類の上限 (毎晩の新しい分) |
 | `CONSULTING_MAIL_BACKFILL_SECONDS` / `CONSULTING_MAIL_BACKFILL_WORKERS` | `3600` / `16` | 過去分のメールの種類の読み取りの時間の上限と並列 (ほかの段のあと、残りの時間で読む) |
+| `CONSULTING_MAIL_BACKFILL_MIN_WEEKLY_PCT` | `60` | 1 週間の MiniMax の枠の残りがこの % を切ったら、過去分のメールは読まない (毎晩の分は `CONSULTING_MINIMAX_MIN_WEEKLY_PCT` まで読む) |
 | `MINIMAX_STREAM` / `MINIMAX_REASONING_EFFORT` | 未設定 | 議事・通話の要約・メールの種類の答えを少しずつ受け取る (`1`) ・考える量 (`low`〜`max`、M3 では効かない) |
 
 ### コンサルKPI の日ごとの台帳 (既定 OFF、GitHub Actions `consulting_snapshot_daily.yml` の移植、2026-12-23)

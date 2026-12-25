@@ -584,6 +584,16 @@ pub fn select_targets(
     rows
 }
 
+/// その夜の新しい録画 (開いた日が `fresh` 以降) を前に出す。ほかの並びは変えない (夜の更新では、たまった録画より
+/// 毎晩の新しい分を先に読む。たまった分は残りの時間で `select_targets` の並びのとおりに読む)
+pub fn fresh_first(rows: Vec<Value>, fresh: &str) -> Vec<Value> {
+    let (mut new, old): (Vec<Value>, Vec<Value>) = rows
+        .into_iter()
+        .partition(|r| head10(&s(r, "start_jst")).as_str() >= fresh);
+    new.extend(old);
+    new
+}
+
 /// 文字起こしを取った結果 (台帳に入れる)
 pub struct Vtt {
     pub uuid: String,
@@ -662,6 +672,7 @@ fn opts_for(model: &str) -> CallOpts {
                 .filter(|v| ["low", "medium", "high", "xhigh", "max"].contains(&v.as_str()))
                 .unwrap_or_else(|| "low".into()),
         ),
+        stop_on_cut: false,
     }
 }
 
@@ -714,27 +725,33 @@ async fn ask(
     (r, prompt, model, rule)
 }
 
-/// 設定どおりに読む。答えが上限で切れて読めなかった議事だけ、`plan.cut` のモデルで 1 回読み直す
+/// 設定どおりに読む。答えが上限で切れて読めなかった議事だけ、`plan.cut` のモデルで 1 回読み直す。
+/// 読み直すモデルがあるときは、ふだんのモデルの答えが 1 回切れた所で試し直しをやめ、2 回目から読み直すモデルに回す
 async fn ask_planned(
     mm: &MiniMax,
     base_prompt: &str,
     plan: &ModelPlan,
     strict: bool,
 ) -> (Reply, String, String, bool) {
-    let first = ask(mm, base_prompt, &plan.main, strict).await;
+    let main_model = plan.main.model.clone().unwrap_or_else(|| mm.model.clone());
+    let cut = plan
+        .cut
+        .as_ref()
+        .filter(|c| c.model.as_deref() != Some(main_model.as_str()));
+    let main = CallOpts {
+        stop_on_cut: cut.is_some(),
+        ..plan.main.clone()
+    };
+    let first = ask(mm, base_prompt, &main, strict).await;
     if first.0.obj.is_none() && first.0.cut {
-        if let Some(cut) = plan
-            .cut
-            .as_ref()
-            .filter(|c| c.model.as_deref() != Some(&first.2))
-        {
+        if let Some(cut) = cut {
             return ask(mm, base_prompt, cut, strict).await;
         }
     }
     first
 }
 
-enum One {
+pub(crate) enum One {
     Done(Box<Value>, Option<Capture>, Vtt),
     Failed(String, String, Option<Capture>, Vtt),
     Skipped(String, Option<Vtt>),
@@ -789,15 +806,6 @@ async fn one(
     cfg: &MinutesConfig,
     attempted: &AtomicUsize,
 ) -> One {
-    if cfg.stop_at.is_some_and(|t| Instant::now() >= t) {
-        return One::Stopped("夜の更新の残り時間".into());
-    }
-    if mm.exhausted() {
-        return One::Stopped("呼び出しの回数の上限".into());
-    }
-    if !mm.ok().await {
-        return One::Stopped("MiniMax の 1 週間の枠の残りが下限を切った".into());
-    }
     let uuid = s(&row, "uuid");
     let (state, text) = match transcript(z, &uuid).await {
         Ok(x) => x,
@@ -887,6 +895,17 @@ async fn one(
     One::Done(Box::new(Value::Object(res)), captured, vtt)
 }
 
+/// MiniMax に新しい件を投げてよいか (呼んではいけない理由)
+async fn gate(mm: &MiniMax) -> Option<String> {
+    if mm.exhausted() {
+        return Some("呼び出しの回数の上限".into());
+    }
+    if !mm.ok().await {
+        return Some("MiniMax の 1 週間の枠の残りが下限を切った".into());
+    }
+    None
+}
+
 /// 対象の録画を読む (並列は `workers` 本。止まる条件を満たしたら新しい件を投げない)
 pub async fn run(
     z: &ledger::Z<'_>,
@@ -894,10 +913,44 @@ pub async fn run(
     targets: Vec<Value>,
     cfg: &MinutesConfig,
 ) -> MinutesOutcome {
-    let mut out = MinutesOutcome::default();
     let attempted = AtomicUsize::new(0);
+    run_with(
+        targets,
+        cfg,
+        &attempted,
+        || gate(mm),
+        |row| one(z, mm, row, cfg, &attempted),
+    )
+    .await
+}
+
+/// `run` の中身。新しい件を投げてよいかの確かめ (`gate`) と 1 件の読み方を差し替えられる (試験でたまった夜を作るため)
+/// (`attempted` は読もうとした件数。`f` が数え、件数の上限に使う)
+pub(crate) async fn run_with<G, GF, F, FF>(
+    targets: Vec<Value>,
+    cfg: &MinutesConfig,
+    attempted: &AtomicUsize,
+    gate: G,
+    f: F,
+) -> MinutesOutcome
+where
+    G: Fn() -> GF,
+    GF: std::future::Future<Output = Option<String>>,
+    F: Fn(Value) -> FF,
+    FF: std::future::Future<Output = One>,
+{
+    let mut out = MinutesOutcome::default();
+    let (gate, f) = (&gate, &f);
     let mut stream = futures::stream::iter(targets)
-        .map(|row| one(z, mm, row, cfg, &attempted))
+        .map(|row| async move {
+            if cfg.stop_at.is_some_and(|t| Instant::now() >= t) {
+                return One::Stopped("夜の更新の残り時間".into());
+            }
+            if let Some(w) = gate().await {
+                return One::Stopped(w);
+            }
+            f(row).await
+        })
         .buffer_unordered(cfg.workers.max(1));
     let skip = |out: &mut MinutesOutcome, why: String| match out
         .skipped
@@ -997,10 +1050,36 @@ mod tests {
             .as_str()
             .unwrap()
             .contains(hiring::KEY_SCOPE));
-        // M3 の 5 回 + M4 の 1 回
-        assert_eq!(f.chats(), m3_calls * 2 + 1);
+        // 読み直すモデルがあるときは、M3 は 1 回切れた所でやめて M4 に回す (M3 の 1 回 + M4 の 1 回)
+        assert_eq!(m3_calls, 5);
+        assert_eq!(f.chats(), m3_calls + 2);
         // M3 の呼び方には決まりを足さない
         assert_eq!(opts_for("MiniMax-M3").stream, None);
+    }
+
+    #[tokio::test]
+    async fn 切れた議事は覚え_段のやり直しでm3を呼び直さない() {
+        use crate::consulting_sync::ai::{fake, Memo};
+        let (f, url) = fake::start(Box::new(|_: &Value| {
+            (Duration::ZERO, "{\"mtg_type\": ".into(), "length")
+        }))
+        .await;
+        let memo = std::sync::Arc::new(Memo::new("2026-12-25"));
+        let base = "前\n【このMTGのメタ情報】\n後";
+        let mm = MiniMax::for_test(&url).with_memo(memo.clone());
+        let first = ask_planned(&mm, base, &ModelPlan::default(), false).await;
+        assert!(first.0.obj.is_none() && first.0.cut);
+        assert_eq!(f.chats(), 5);
+        // 段のやり直し (呼び出しを作り直しても、同じ夜の覚えなら呼ばない)
+        let again = MiniMax::for_test(&url).with_memo(memo.clone());
+        let second = ask_planned(&again, base, &ModelPlan::default(), false).await;
+        assert!(second.0.obj.is_none() && second.0.cut);
+        assert_eq!(f.chats(), 5);
+        assert_eq!(again.stat("その夜に切れた問いを呼び直さなかった"), 1);
+        // 別の夜は覚えていない
+        let next = MiniMax::for_test(&url).with_memo(std::sync::Arc::new(Memo::new("2026-12-26")));
+        ask_planned(&next, base, &ModelPlan::default(), false).await;
+        assert_eq!(f.chats(), 10);
     }
     use sha2::{Digest, Sha256};
 

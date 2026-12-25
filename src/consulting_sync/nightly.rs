@@ -31,7 +31,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveTime, TimeZone, Utc, Weekday};
 
@@ -57,11 +57,14 @@ const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
 /// 書いてはいけない理由で止めた回のあとの間隔
 const RETRY_AFTER_BLOCKED: Duration = Duration::from_secs(45 * 60);
 const MAX_ATTEMPTS: u32 = 3;
-/// MTG の内容の読み取りは、組み立ての締め切りのこの長さ前で新しい件を止める (Python は 40 分)
+/// 種別の判定・会社名の読み取り・取引の選択は、組み立ての締め切りのこの長さ前で新しい件を止める (Python の 40 分)
 const AI_RESERVE: Duration = Duration::from_secs(40 * 60);
 /// この長さ前には、読んでいる途中の件も待たずに終える
 /// 通話の要約は締め切りの 25 分前で新しい件を止める (Python の `stop_at(1500)`)
 const CALL_RESERVE: Duration = Duration::from_secs(25 * 60);
+/// MTG の内容の読み取り (議事) の新しい件は締め切りの 25 分前まで始める。通話の要約と並べて動かすので、
+/// Python の 40 分 (議事のあとに通話を回すための残し) より遅くまで始められる。途中の件は 8 分前に打ち切る
+const MTG_RESERVE: Duration = Duration::from_secs(25 * 60);
 const AI_HARD_RESERVE: Duration = Duration::from_secs(8 * 60);
 /// 毎晩の新しいメールの読み取りは締め切りの 55 分前で新しいメールを止め、50 分前で途中のメールも待たずに終える
 /// (MTG の内容の読み取りと通話の要約の時間を残す。読めなかったメールは過去分の読み取りに回る)
@@ -70,6 +73,45 @@ const MAIL_HARD_RESERVE: Duration = Duration::from_secs(50 * 60);
 /// 過去分のメールの読み取りは、ほかの段のあと、締め切りの 10 分前で新しいメールを止める (途中のメールは 8 分前で打ち切る)
 const BACKFILL_RESERVE: Duration = Duration::from_secs(10 * 60);
 const BUILD_LIMIT: Duration = Duration::from_secs(80 * 60);
+
+/// AI の段の時刻 (組み立ての締め切りから逆に数える)。議事と通話の要約は並べて動かし、
+/// どちらも毎晩の新しい分から読む (たまった分は残りの時間で読む)
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AiTimes {
+    /// 毎晩の新しいメールを止める・打ち切る
+    pub mail_stop: Option<Instant>,
+    pub mail_hard: Option<Instant>,
+    /// 種別の判定・会社名の読み取り・取引の選択の新しい件を止める
+    pub link_stop: Option<Instant>,
+    /// 議事の新しい件を止める
+    pub mtg_stop: Option<Instant>,
+    /// 通話の要約の新しい電話を止める
+    pub call_stop: Option<Instant>,
+    /// 過去分のメールの新しいメールを止める
+    pub backfill_stop: Option<Instant>,
+    /// 読んでいる途中の件も待たずに終える (議事・取引の選択・通話・過去分のメール)
+    pub hard: Option<Instant>,
+}
+
+impl AiTimes {
+    pub fn new(deadline: Option<Instant>) -> Self {
+        Self::scaled(deadline, 1, 1)
+    }
+
+    /// 試験用に時間を縮める (`num / den` 倍)
+    pub fn scaled(deadline: Option<Instant>, num: u32, den: u32) -> Self {
+        let at = |r: Duration| deadline.map(|d| d - r * num / den);
+        Self {
+            mail_stop: at(MAIL_RESERVE),
+            mail_hard: at(MAIL_HARD_RESERVE),
+            link_stop: at(AI_RESERVE),
+            mtg_stop: at(MTG_RESERVE),
+            call_stop: at(CALL_RESERVE),
+            backfill_stop: at(BACKFILL_RESERVE),
+            hard: at(AI_HARD_RESERVE),
+        }
+    }
+}
 /// 残ったロックを見直す間隔 (戻せなかったあと・別の起動が書いていたあと)
 const RECOVER_EVERY: Duration = Duration::from_secs(15 * 60);
 /// 始める前に要る空き (MB)。夜の更新が足す分の目安
@@ -683,8 +725,7 @@ pub async fn build(
     let added_calls = extras.add_calls(&mut c2.table);
     drop(mem);
     super::mark("c2.end");
-    // MTG の内容の読み取り (C6)。Python と同じく、組み立ての締め切りの 40 分前で新しい件を止め
-    // (読んでいる途中の件の分)、8 分前には途中の件も待たずに終える
+    // AI の段 (C6)。新しい件を止める時刻と、途中の件も待たずに終える時刻 (8 分前) は `AiTimes`。
     // その夜に読めた答えは覚えておき、段のやり直しと同じ夜の次の回で MiniMax に送り直さない
     let mm = if cfg.ai {
         super::ai::MiniMax::from_env(0)
@@ -707,16 +748,48 @@ pub async fn build(
             quota_stopped = Some(super::ai::stopped_text(&why));
         }
     }
+    // AI の段の始めの枠の残りと時刻 (終わりに、呼んだ回数・枠の減り・かかった時間を 1 行出す)
+    let ai_started = Instant::now();
+    let weekly_before = match mm.as_ref() {
+        Some(m) => m.weekly_left().await,
+        None => None,
+    };
+    let times = AiTimes::new(deadline);
     let minutes_cfg = mtg::minutes::MinutesConfig {
         limit: cfg.mtg_limit,
         workers: cfg.mtg_workers,
-        stop_at: deadline.map(|d| d - AI_RESERVE),
-        hard_stop: deadline.map(|d| d - AI_HARD_RESERVE),
+        stop_at: times.mtg_stop,
+        hard_stop: times.hard,
         capture: false,
+    };
+    // 通話の要約 (C6。Python の `llm-calls`) は C4 (メール・MTG) と並べて動かす。
+    // 議事がたまっていても通話の時間を食いつぶさないように (締め切りの 25 分前まで新しい電話を始める)。
+    // 通話は新しい順に読むので、毎晩の新しい電話が先になる
+    let calls_fut = async {
+        match mm.as_ref() {
+            Some(mm) => {
+                let _m = crate::mem_watch::task("consulting_sync.call_summary");
+                tracing::info!("consulting sync: 通話の要約を始めます");
+                Some(
+                    run_call_summary(
+                        zoom,
+                        mm,
+                        &previous,
+                        &deals,
+                        &c2,
+                        cfg,
+                        times.call_stop,
+                        times.hard,
+                    )
+                    .await,
+                )
+            }
+            None => None,
+        }
     };
     let mem = crate::mem_watch::task("consulting_sync.c4");
     tracing::info!("consulting sync: C3・C4 (メール・MTG) を始めます");
-    let mut c4 = stage("C4", || {
+    let c4_fut = stage("C4", || {
         mtg::build_c4(
             hubspot,
             zoom,
@@ -740,17 +813,19 @@ pub async fn build(
                     cfg: mtg::link_ai::LinkAiConfig {
                         limit: cfg.classify_limit,
                         workers: 8,
-                        stop_at: deadline.map(|d| d - AI_RESERVE),
+                        stop_at: times.link_stop,
+                        hard_stop: times.hard,
                     },
                 }),
                 mail_stops: mail::llm::Stops {
-                    stop_new: deadline.map(|d| d - MAIL_RESERVE),
-                    hard_stop: deadline.map(|d| d - MAIL_HARD_RESERVE),
+                    stop_new: times.mail_stop,
+                    hard_stop: times.mail_hard,
                 },
             },
         )
-    })
-    .await?;
+    });
+    let (c4, calls_out) = tokio::join!(c4_fut, calls_fut);
+    let mut c4 = c4?;
     drop(mem);
     if quota_stopped.is_none() {
         if let Some(m) = mm.as_ref() {
@@ -760,27 +835,6 @@ pub async fn build(
             }
         }
     }
-    // 通話の要約 (C6。Python の `llm-calls`)。MTG の内容の読み取りの後に、締め切りの 25 分前まで
-    let calls_out = match mm.as_ref() {
-        Some(mm) => {
-            let _m = crate::mem_watch::task("consulting_sync.call_summary");
-            tracing::info!("consulting sync: 通話の要約を始めます");
-            Some(
-                run_call_summary(
-                    zoom,
-                    mm,
-                    &previous,
-                    &deals,
-                    &c2,
-                    cfg,
-                    deadline.map(|d| d - CALL_RESERVE),
-                    deadline.map(|d| d - AI_HARD_RESERVE),
-                )
-                .await,
-            )
-        }
-        None => None,
-    };
     // 過去分のメールの読み取り (Python の `mail_kind_backfill`)。ほかの段のあと、残りの時間と枠だけで読む。
     // 足した読みは次の夜のメールの表から使う (この夜の表はもう組み立てた)
     let mut mail_backfilled = 0usize;
@@ -789,11 +843,16 @@ pub async fn build(
             let _m = crate::mem_watch::task("consulting_sync.mail_backfill");
             let secs = env_secs("CONSULTING_MAIL_BACKFILL_SECONDS", 3600);
             let cap = std::time::Instant::now() + Duration::from_secs(secs);
-            let stop_new = Some(match deadline {
-                Some(d) => cap.min(d - BACKFILL_RESERVE),
+            let stop_new = Some(match times.backfill_stop {
+                Some(d) => cap.min(d),
                 None => cap,
             });
             let workers = env_secs("CONSULTING_MAIL_BACKFILL_WORKERS", 16) as usize;
+            let min_weekly_pct = std::env::var("CONSULTING_MAIL_BACKFILL_MIN_WEEKLY_PCT")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| (0.0..=100.0).contains(v))
+                .unwrap_or(mail::BACKFILL_MIN_WEEKLY_PCT);
             tracing::info!("consulting sync: 過去分のメールの読み取りを始めます");
             let b = mail::backfill(
                 hubspot,
@@ -802,9 +861,10 @@ pub async fn build(
                 mail::BackfillConfig {
                     stops: mail::llm::Stops {
                         stop_new,
-                        hard_stop: deadline.map(|d| d - AI_HARD_RESERVE),
+                        hard_stop: times.hard,
                     },
                     workers,
+                    min_weekly_pct,
                 },
             )
             .await;
@@ -820,6 +880,20 @@ pub async fn build(
                 c4.artifacts.insert(mail::SIGNALS_FILE.to_string(), t);
             }
         }
+    }
+    if let Some(m) = mm.as_ref() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let weekly_after = m.weekly_remaining_percent().await;
+        tracing::info!(
+            ai_secs = ai_started.elapsed().as_secs(),
+            calls = m.calls.load(Relaxed),
+            tokens_in = m.tokens_in.load(Relaxed),
+            tokens_out = m.tokens_out.load(Relaxed),
+            weekly_before = ?weekly_before,
+            weekly_after = ?weekly_after,
+            mail_backfilled,
+            "consulting sync: AI の段の結果"
+        );
     }
     // まだ要約していない電話の数 (AI の段を動かさない夜も、Python と同じく前の台帳で数える)
     let call_left = match &calls_out {
@@ -2306,9 +2380,192 @@ async fn tick(cfg: &Config, hubspot: &HubSpotClient, zoom: &ZoomClient, w: &mut 
 mod tests {
     use super::*;
 
+    /// たまった夜の作り物 (MiniMax は呼ばない)。1 分を 10 ミリ秒に縮め (待ちの誤差で 1 割ほど遅く出る)、1 晩 80 分の組み立てのうち
+    /// 取引・通話・台帳 (C1・C2) に 15 分、メールの新しい分と種別の判定に 5 分かかるとみる。
+    /// 議事は 1 件 6 分 (並列 8)、10 件に 1 件は答えが切れる (`cut_min` 分かかる)。通話は 1 本 1 分 (並列 8)。
+    /// 毎晩、新しい議事 8 件・新しい電話 35 本が増える。(夜, 議事の残り, 通話の残り) を返す
+    async fn たまった夜を回す(cut_min: u32, nights: usize) -> Vec<(usize, usize, usize)> {
+        use super::super::call_summary as cs;
+        use super::super::mtg::minutes as mn;
+        use serde_json::json;
+        use std::collections::HashSet;
+        use std::sync::atomic::AtomicUsize;
+        const DEN: u32 = 6_000; // 60 秒 → 10 ミリ秒
+        let u = Duration::from_millis(10);
+        let day = |n: usize| {
+            (chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap() + chrono::Days::new(n as u64))
+                .to_string()
+        };
+        // たまった議事 500 件・通話 1,700 本
+        let mut ledger: Vec<serde_json::Value> = (0..500)
+            .map(|i| json!({"uuid": format!("old{i}"), "start_jst": format!("2026-10-{:02} 10:00", 1 + i % 28)}))
+            .collect();
+        let mut calls: Vec<cs::Call> = (0..1700)
+            .map(|i| cs::Call {
+                call_id: format!("oc{i}"),
+                ts: format!("2026-11-{:02}T{:02}:00:00+09:00", 1 + i % 28, i % 24),
+                duration: json!(120),
+                recording_id: format!("or{i}"),
+                direction: "outbound".into(),
+                deal_ids: Vec::new(),
+            })
+            .collect();
+        let mut mtg_done: HashSet<String> = HashSet::new();
+        let mut call_done: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        for n in 0..nights {
+            let today = day(n);
+            let new_mtg: Vec<String> = (0..8).map(|i| format!("n{n}m{i}")).collect();
+            let new_calls: Vec<String> = (0..35).map(|i| format!("n{n}c{i}")).collect();
+            for u_ in &new_mtg {
+                ledger.push(json!({"uuid": u_, "start_jst": format!("{today} 15:00")}));
+            }
+            for (i, c) in new_calls.iter().enumerate() {
+                calls.push(cs::Call {
+                    call_id: c.clone(),
+                    ts: format!("{today}T{:02}:30:00+09:00", 9 + i % 9),
+                    duration: json!(120),
+                    recording_id: format!("r{c}"),
+                    direction: "outbound".into(),
+                    deal_ids: Vec::new(),
+                });
+            }
+            let start = Instant::now();
+            let times = AiTimes::scaled(Some(start + u * 80), 1, DEN);
+            tokio::time::sleep(u * 15).await;
+            let act: Vec<(String, String)> = ledger
+                .iter()
+                .map(|r| (r["uuid"].as_str().unwrap().to_string(), "d".to_string()))
+                .collect();
+            let targets = mn::fresh_first(
+                mn::select_targets(&ledger, &act, &mtg_done, "2020-01-01", false),
+                &today,
+            );
+            let todo: Vec<cs::Call> = calls
+                .iter()
+                .filter(|c| !call_done.contains(&c.call_id))
+                .cloned()
+                .collect();
+            let todo = cs::select(todo, &HashSet::new(), 395);
+            let mcfg = mn::MinutesConfig {
+                limit: 1000,
+                workers: 8,
+                stop_at: times.mtg_stop,
+                hard_stop: times.hard,
+                capture: false,
+            };
+            let ccfg = cs::Config {
+                limit: 395,
+                workers: 8,
+                stop_at: times.call_stop,
+                hard_stop: times.hard,
+            };
+            let attempted = AtomicUsize::new(0);
+            let mtg_side = async {
+                tokio::time::sleep(u * 5).await;
+                mn::run_with(
+                    targets,
+                    &mcfg,
+                    &attempted,
+                    || async { None },
+                    |row| async move {
+                        let id = row["uuid"].as_str().unwrap().to_string();
+                        let cut =
+                            id.starts_with("old") && id[3..].parse::<usize>().unwrap() % 10 == 0;
+                        tokio::time::sleep(u * if cut { cut_min } else { 6 }).await;
+                        mn::One::Done(
+                            Box::new(json!({"uuid": id})),
+                            None,
+                            mn::Vtt {
+                                uuid: id,
+                                state: "ok".into(),
+                                chars: 1000,
+                                speakers: json!({}),
+                            },
+                        )
+                    },
+                )
+                .await
+            };
+            let call_side = cs::run_with(
+                todo,
+                &ccfg,
+                || async { None },
+                |c: cs::Call| async move {
+                    tokio::time::sleep(u).await;
+                    let mut m = serde_json::Map::new();
+                    m.insert("call_id".into(), json!(c.call_id));
+                    (m, None)
+                },
+            );
+            let (mo, co) = tokio::join!(mtg_side, call_side);
+            assert!(start.elapsed() < u * 80, "その夜の表を書く時間が残る");
+            for r in &mo.results {
+                mtg_done.insert(r["uuid"].as_str().unwrap().to_string());
+            }
+            for r in &co.rows {
+                call_done.insert(r["call_id"].as_str().unwrap().to_string());
+            }
+            // 毎晩の新しい分は必ず読む
+            assert!(
+                new_mtg.iter().all(|x| mtg_done.contains(x)),
+                "{n} 晩目の新しい議事"
+            );
+            assert!(
+                new_calls.iter().all(|x| call_done.contains(x)),
+                "{n} 晩目の新しい電話"
+            );
+            let mtg_left = ledger.len() - mtg_done.len();
+            let call_left = calls.len() - call_done.len();
+            out.push((n + 1, mtg_left, call_left));
+            if mtg_left == 0 && call_left == 0 {
+                break;
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn たまった議事と通話は毎晩の新しい分を先に読み_何晩かで追いつく() {
+        // 読み直すモデルが無い (切れた議事は M3 を 5 回、30 分) / ある (M3 1 回 + M4 1 回、11 分)
+        for (cut_min, label) in [
+            (30, "読み直すモデルなし"),
+            (11, "切れた議事を M4 で読み直す"),
+        ] {
+            let r = たまった夜を回す(cut_min, 40).await;
+            let mtg_night = r.iter().find(|x| x.1 == 0).map(|x| x.0);
+            let call_night = r.iter().find(|x| x.2 == 0).map(|x| x.0);
+            eprintln!("{label}: 議事が追いつく夜 {mtg_night:?}・通話が追いつく夜 {call_night:?}");
+            for (n, m, c) in &r {
+                eprintln!("  {n} 晩目のあと: 議事の残り {m}・通話の残り {c}");
+            }
+            // 通話は議事のたまりに関わらず進む (手元では 8 晩、議事は 18 晩・読み直しありで 14 晩。遅い機械の分の余裕を見る)
+            assert!(
+                call_night.is_some_and(|n| n <= 10),
+                "{label}: {call_night:?}"
+            );
+            assert!(mtg_night.is_some_and(|n| n <= 24), "{label}: {mtg_night:?}");
+        }
+    }
+
     #[test]
     fn 段の締め切りは順に並び_最後に表を作る時間が残る() {
-        // メールの新しい分 → MTG・種別 → 通話 → メールの過去分 の順に新しい件を止め、途中の件は 8 分前に打ち切る
+        // メールの新しい分 → 種別・会社名・取引の選択 → 議事と通話 (並べて動かす) → メールの過去分 の順に新しい件を止め、
+        // 途中の件は 8 分前に打ち切る
+        let order = [
+            MAIL_RESERVE,
+            MAIL_HARD_RESERVE,
+            AI_RESERVE,
+            MTG_RESERVE,
+            BACKFILL_RESERVE,
+            AI_HARD_RESERVE,
+        ];
+        assert!(order.windows(2).all(|w| w[0] >= w[1]), "{order:?}");
+        let t = AiTimes::new(Some(Instant::now() + BUILD_LIMIT));
+        assert_eq!(t.mtg_stop, t.call_stop);
+        assert!(
+            t.link_stop < t.mtg_stop && t.mtg_stop < t.backfill_stop && t.backfill_stop < t.hard
+        );
         let order = [
             MAIL_RESERVE,
             MAIL_HARD_RESERVE,

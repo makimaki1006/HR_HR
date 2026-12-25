@@ -35,6 +35,8 @@ const STREAM_MAX_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_BASE_URL: &str = "https://api.minimax.io/v1";
 const MAX_TOKENS: u32 = 24000;
 const MAX_RETRIES: u32 = 5;
+/// その夜の覚えに置く「答えが上限で切れて読めなかった」の印
+const CUT_MARK: &str = "__cut__";
 /// 1 週間の枠の残りの下限 (%)
 const DEFAULT_MIN_WEEKLY_PCT: f64 = 40.0;
 /// 5 時間の枠の残りの下限 (%)
@@ -109,6 +111,8 @@ pub struct CallOpts {
     pub model: Option<String>,
     pub stream: Option<bool>,
     pub effort: Option<String>,
+    /// 答えが上限で切れたら、同じモデルで試し直さずにすぐ返す (切れた議事を別のモデルで読み直すとき)
+    pub stop_on_cut: bool,
 }
 
 /// `call_checked_reply` の結果。`cut` は試した回のどれかで答えが上限で切れたか
@@ -139,6 +143,8 @@ pub struct MiniMax {
     pub stats: Mutex<Vec<(String, u64)>>,
     /// 最後に読んだ枠の残りから決めた、呼ばない理由 (呼んでよければ None)
     quota: Mutex<Option<(Instant, Option<String>)>>,
+    /// 1 週間の枠の残り (%) を読んだ時刻と値 (`QUOTA_EVERY` に 1 回だけ読み直す)
+    weekly: Mutex<Option<(Instant, Option<f64>)>>,
     /// 答えを少しずつ受け取るか (`MINIMAX_STREAM=1`)
     pub stream: bool,
     /// 考える量 (`MINIMAX_REASONING_EFFORT`。無ければ送らない)
@@ -268,6 +274,7 @@ impl MiniMax {
             tokens_out: AtomicU64::new(0),
             stats: Mutex::new(Vec::new()),
             quota: Mutex::new(None),
+            weekly: Mutex::new(None),
             stream: env_text("MINIMAX_STREAM").as_deref() == Some("1"),
             reasoning_effort: effort_of(env_text("MINIMAX_REASONING_EFFORT")),
             memo: None,
@@ -291,6 +298,7 @@ impl MiniMax {
             tokens_out: AtomicU64::new(0),
             stats: Mutex::new(Vec::new()),
             quota: Mutex::new(None),
+            weekly: Mutex::new(None),
             stream: false,
             reasoning_effort: None,
             memo: None,
@@ -403,6 +411,19 @@ impl MiniMax {
                 g(self.min_interval_pct)
             )),
             Ok(_) => None,
+        }
+    }
+
+    /// 1 週間の枠の残り (%)。`QUOTA_EVERY` に 1 回だけ読み直す。読めなければ None
+    pub async fn weekly_left(&self) -> Option<f64> {
+        let cached = *self.weekly.lock().expect("weekly");
+        match cached {
+            Some((at, w)) if at.elapsed() < QUOTA_EVERY => w,
+            _ => {
+                let w = self.weekly_remaining_percent().await;
+                *self.weekly.lock().expect("weekly") = Some((Instant::now(), w));
+                w
+            }
         }
     }
 
@@ -561,18 +582,30 @@ impl MiniMax {
             "checked",
             model,
             effort.unwrap_or(""),
+            if opts.stop_on_cut { "cut1" } else { "" },
             &temperature.to_string(),
             &max_tokens.to_string(),
             if json_format { "json" } else { "text" },
             &keys.join("\u{1f}"),
             &body_prompt,
         ]);
-        if let Some(Value::Object(o)) = self.memo.as_ref().and_then(|m| m.get(&key)) {
-            self.count("その夜に読んだ答えを使った");
-            return Reply {
-                obj: Some(o),
-                cut: false,
-            };
+        match self.memo.as_ref().and_then(|m| m.get(&key)) {
+            Some(Value::Object(o)) => {
+                self.count("その夜に読んだ答えを使った");
+                return Reply {
+                    obj: Some(o),
+                    cut: false,
+                };
+            }
+            // その夜に答えが上限で切れて読めなかった問い (段のやり直しで同じ回数を使い直さない)
+            Some(Value::String(m)) if m == CUT_MARK => {
+                self.count("その夜に切れた問いを呼び直さなかった");
+                return Reply {
+                    obj: None,
+                    cut: true,
+                };
+            }
+            _ => {}
         }
         let mut cut_seen = false;
         let mut content = body_prompt.clone();
@@ -726,6 +759,13 @@ impl MiniMax {
                 });
                 if cut {
                     cut_seen = true;
+                    if opts.stop_on_cut {
+                        self.remember_cut(&key);
+                        return Reply {
+                            obj: None,
+                            cut: true,
+                        };
+                    }
                     content = format!(
                         "{body_prompt}\n\n【重要】考える過程は書かずに、指定の JSON だけを出力すること。"
                     );
@@ -774,9 +814,19 @@ impl MiniMax {
             };
         }
         self.count("最終的に失敗");
+        if cut_seen {
+            self.remember_cut(&key);
+        }
         Reply {
             obj: None,
             cut: cut_seen,
+        }
+    }
+
+    /// 答えが上限で切れて読めなかった問いを、その夜の間だけ覚える
+    fn remember_cut(&self, key: &str) {
+        if let Some(m) = &self.memo {
+            m.put(key.to_string(), Value::String(CUT_MARK.into()));
         }
     }
 }
@@ -974,6 +1024,8 @@ pub(crate) mod fake {
         pub answer: Box<Answer>,
         pub chats: AtomicUsize,
         pub bodies: Mutex<Vec<Value>>,
+        /// `/token_plan/remains` が返す 1 週間の枠の残り (%)
+        pub weekly: AtomicUsize,
     }
 
     impl Fake {
@@ -985,8 +1037,9 @@ pub(crate) mod fake {
     async fn handle(State(f): State<Arc<Fake>>, req: Request<Body>) -> Response {
         let path = req.uri().path().to_string();
         if path.ends_with("/token_plan/remains") {
+            let w = f.weekly.load(Ordering::SeqCst);
             return Json(json!({"model_remains": [{"model_name": "general",
-                "current_weekly_remaining_percent": 90, "current_interval_remaining_percent": 90}],
+                "current_weekly_remaining_percent": w, "current_interval_remaining_percent": 90}],
                 "base_resp": {"status_code": 0}}))
             .into_response();
         }
@@ -1016,6 +1069,7 @@ pub(crate) mod fake {
             answer,
             chats: AtomicUsize::new(0),
             bodies: Mutex::new(Vec::new()),
+            weekly: AtomicUsize::new(90),
         });
         let app = Router::new().fallback(handle).with_state(f.clone());
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1061,6 +1115,7 @@ mod tests {
             model: Some("MiniMax-M4".into()),
             stream: None,
             effort: Some("low".into()),
+            ..Default::default()
         };
         let r = again
             .call_checked_reply("問い", "", &["a"], t, None, &opts)
@@ -1070,12 +1125,18 @@ mod tests {
         let sent = f.bodies.lock().unwrap().last().cloned().unwrap();
         assert_eq!(sent["model"], "MiniMax-M4");
         assert_eq!(sent["reasoning_effort"], "low");
-        // 切れた答えは使えず、切れたことを返す。控えには入れない
+        // 切れた答えは使えず、切れたことを返す。答えは控えに入れず、切れた印だけを覚える
         let r = again
             .call_checked_reply("切れる問い", "", &["a"], t, None, &CallOpts::default())
             .await;
         assert!(r.obj.is_none() && r.cut);
-        assert_eq!(memo.len(), 2);
+        assert_eq!(memo.len(), 3);
+        let sent = f.chats();
+        let r = again
+            .call_checked_reply("切れる問い", "", &["a"], t, None, &CallOpts::default())
+            .await;
+        assert!(r.obj.is_none() && r.cut);
+        assert_eq!(f.chats(), sent);
         // 日が変われば控えを作り直す
         let a = night_memo("2026-12-25");
         a.put("x".into(), json!(1));
