@@ -67,7 +67,7 @@ pub fn meeting_id(v: &str) -> String {
 
 // ------------------------------------------------------------------ 名前のキー
 
-static DL_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+pub(super) static DL_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     rx(r"^(サブスク新規|サブスク継続[①-⑨0-9]*|分括払|分割[①-⑨0-9]*|【[^】]*】|新規|継続)[_＿]*")
 });
 pub(super) static DL_CORP: LazyLock<Regex> = LazyLock::new(|| {
