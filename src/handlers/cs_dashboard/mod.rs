@@ -1033,6 +1033,38 @@ fn mtg_contacts(mtg: &SheetData) -> impl Iterator<Item = ContactRow<'_>> {
     })
 }
 
+/// 接触の行。番号のある行を先に並べる（番号の無い MTG は、同じ日の MTG が無いときだけ数えるため）。
+fn contact_rows<'a>(call: &'a SheetData, mtg: &'a SheetData) -> Vec<ContactRow<'a>> {
+    let mut rows: Vec<ContactRow> = call_contacts(call).chain(mtg_contacts(mtg)).collect();
+    rows.sort_by_key(|c| c.key.is_empty());
+    rows
+}
+
+/// 同じ接触を、1 つの契約に 1 回だけ数えるための控え（契約ごとの接触と「接触の推移」が共通で使う）。
+///
+/// 同じ通話が前後 2 つの契約の取引に付いていることがあり、付け直すと同じ契約に集まる。
+/// MTG も同じ録画は 1 回。録画の番号が無い MTG は、同じ契約・同じ日の MTG があれば数えない
+/// （`factual_mtg` と同じ決まり）。行は `contact_rows` の並び（番号のある行が先）で渡す。
+#[derive(Default)]
+struct ContactOnce<'a> {
+    /// 数え終わった (付け先, 通話か, 番号)
+    seen: HashSet<(&'a str, bool, &'a str)>,
+    /// MTG があった (付け先, 日)
+    mtg_days: HashSet<(&'a str, NaiveDate)>,
+}
+
+impl<'a> ContactOnce<'a> {
+    /// 付け先 `to` で、この接触を数えるのが初めてか。
+    fn first(&mut self, to: &'a str, c: &ContactRow<'a>) -> bool {
+        let first_mtg_of_day = !c.is_call && self.mtg_days.insert((to, c.day));
+        if c.key.is_empty() {
+            c.is_call || first_mtg_of_day
+        } else {
+            self.seen.insert((to, c.is_call, c.key))
+        }
+    }
+}
+
 /// 取引ごとの接触日（昇順）。接触の定義は `ContactRow`。
 pub fn contacts_by_deal(
     call: &SheetData,
@@ -1080,8 +1112,7 @@ pub(crate) fn contact_early(start: Option<NaiveDate>, today: NaiveDate) -> bool 
 ///
 /// 基準日より後の日付は数えない。
 ///
-/// 同じ通話が前後 2 つの契約の取引に付いていることがあり、付け直すと同じ契約に集まる。1 つの契約に 1 回だけ数える。
-/// MTG も同じ録画は 1 回。録画の番号が無い MTG は、同じ契約・同じ日の MTG があれば数えない（`factual_mtg` と同じ決まり）。
+/// 同じ通話・同じ MTG は、1 つの契約に 1 回だけ数える（`ContactOnce`）。
 pub(crate) fn contract_contacts(
     deal: &SheetData,
     call: &SheetData,
@@ -1100,16 +1131,9 @@ pub(crate) fn contract_contacts(
         .collect();
     let index = contact_trend::AttachIndex::new(&all, &spans);
     let mut out: HashMap<String, Vec<NaiveDate>> = HashMap::new();
-    // 数え終わった (契約, 通話か, 番号) と、MTG があった (契約, 日)
-    let mut seen: HashSet<(&str, bool, &str)> = HashSet::new();
-    let mut mtg_days: HashSet<(&str, NaiveDate)> = HashSet::new();
-    // 録画のある MTG を先に見る（番号の無い MTG は、同じ日の MTG が無いときだけ数えるため）
-    let mut rows: Vec<ContactRow> = call_contacts(call)
-        .chain(mtg_contacts(mtg))
-        .filter(|c| c.day <= today)
-        .collect();
-    rows.sort_by_key(|c| c.key.is_empty());
-    for c in &rows {
+    let mut once = ContactOnce::default();
+    let rows = contact_rows(call, mtg);
+    for c in rows.iter().filter(|c| c.day <= today) {
         let to = match index.target(c.deal, c.day) {
             Target::Own => c.deal,
             Target::Moved(to) => to,
@@ -1121,13 +1145,7 @@ pub(crate) fn contract_contacts(
             }
             Target::Dropped => continue,
         };
-        let first_mtg_of_day = !c.is_call && mtg_days.insert((to, c.day));
-        let first = if c.key.is_empty() {
-            c.is_call || first_mtg_of_day
-        } else {
-            seen.insert((to, c.is_call, c.key))
-        };
-        if first {
+        if once.first(to, c) {
             out.entry(to.to_string()).or_default().push(c.day);
         }
     }

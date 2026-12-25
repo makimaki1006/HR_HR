@@ -14,7 +14,7 @@
 //!   画面の頭にこの断りを出す。色も「減った＝赤」のように良し悪しで塗らない（接触は検知専用）。
 //! - **接触の定義は作り直さない。** `contacts_by_deal`（MTG または60秒超の通話。メールは数えない。
 //!   通話は日本時間）を、「担当者ごとの接触」と同じ `attach_contacts` で付け直したものを数える
-//!   （関数を共用している。`main_spans` も同じもの）。
+//!   （関数を共用している。`main_spans` も同じもの）。同じ通話・同じ MTG は1つの契約に1回だけ数える。
 //! - **窓 ＝ それぞれの担当の期間の全体（通期）。** 2026-09-24 ユーザーの判断
 //!   （「平均か最頻、中央値で良い。通期のね」）で、前後60日から変えた。
 //!   - 前 ＝ 同じ拠点の**一つ前の交代日**から、この交代日の前日まで。一つ前の交代が無ければ、
@@ -72,7 +72,7 @@ use serde_json::{json, Value};
 
 use super::contact_trend::{attach_contacts, call_from, cutoff_of, main_spans, Attached};
 use super::routes::{median_of, person_label};
-use super::{contacts_by_deal, Deal, Sheets};
+use super::{Deal, Sheets};
 
 /// これより短い窓は「比べるには短い」。
 pub const MIN_WINDOW_DAYS: i64 = 30;
@@ -236,8 +236,8 @@ impl<'a> Ctx<'a> {
     /// `deals` はオプション除外（`deals_of`）、`all` はオプション込み（`deals_all_of`）。
     pub fn new(sheets: &Sheets, today: NaiveDate, deals: &'a [Deal], all: &[Deal]) -> Self {
         let (spans, _) = main_spans(deals);
-        let (raw, _, _) = contacts_by_deal(&sheets.call, &sheets.factual_mtg());
-        let (contacts, n_ambiguous) = attach_contacts(&raw, all, &spans);
+        let mtg = sheets.factual_mtg();
+        let (contacts, n_ambiguous) = attach_contacts(&sheets.call, &mtg, all, &spans);
         let site: HashMap<&'a str, &'a str> = deals
             .iter()
             .map(|d| (d.id.as_str(), d.kyoten_key.trim()))
