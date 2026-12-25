@@ -6,10 +6,8 @@ use chrono::NaiveDate;
 // ユーザー決定 2026-10-16。判定に使う閾値の正本。
 pub(super) const EXPIRATION_DAYS: i64 = 60;
 /// 接触が空いている: 最後の接触からこの日数を**超えた**とき（31日以上）。危ない案件の名札
-/// 「接触が30日以上空いている」（`cs_dashboard::routes`、`days_since > 30`）と同じ境目にする。
+/// 「接触が30日を超えて空いている」（`cs_dashboard::routes`、`days_since > 30`）と同じ境目にする。
 pub(super) const CONTACT_GAP_DAYS: i64 = 30;
-/// 接触の記録が無いと言うのは、契約開始からこの日数が過ぎてから（立ち上がり直後は言わない）。
-const NO_CONTACT_START_DAYS: i64 = 30;
 const APPLICATION_DAYS: i64 = 14;
 const FIRST_CONTRACT_TARGETS: [(i64, usize); 2] = [(30, 5), (60, 10)];
 
@@ -192,17 +190,14 @@ pub(super) fn reasons(
     {
         add("expired", format!("満了日から {days} 日が過ぎている"));
     }
-    let elapsed = deal
-        .record
-        .value("contract_start_date")
-        .and_then(date)
-        .map(|d| (today - d).num_days());
+    let start = deal.record.value("contract_start_date").and_then(date);
+    let elapsed = start.map(|d| (today - d).num_days());
     match contact {
         Contact::Last(Some(last)) if (today - last).num_days() > CONTACT_GAP_DAYS => add(
             "contact",
             format!("最後の接触から {} 日", (today - last).num_days()),
         ),
-        Contact::Last(None) if elapsed.is_some_and(|n| n >= NO_CONTACT_START_DAYS) => {
+        Contact::Last(None) if crate::handlers::cs_dashboard::no_contact_due(start, today) => {
             add("contact", "接触の記録が無い".into())
         }
         _ => {}

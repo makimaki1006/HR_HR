@@ -428,3 +428,60 @@ fn salary_median_in_sql_averages_the_two_middle_rows() {
     assert_eq!(stats.salary_min_median, "245,000円");
     assert_eq!(stats.salary_max_median, "295,000円");
 }
+
+#[tokio::test]
+async fn tab_read_regression_jobs_pages() {
+    use crate::db::local_sqlite::LocalDb;
+    use crate::handlers::admin::contract_tests::{get, login, test_state, USER_EMAIL};
+    use axum::http::StatusCode;
+    use std::sync::Arc;
+
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let conn = rusqlite::Connection::open(file.path()).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE municipality_geocode(prefecture,municipality,latitude,longitude);
+         INSERT INTO municipality_geocode VALUES ('Tokyo','Chiyoda',35.6,139.7);
+         CREATE TABLE postings (
+             facility_name, job_type, prefecture, municipality, employment_type, salary_type,
+             salary_min INTEGER, salary_max INTEGER, requirements, annual_holidays, tier3_label_short,
+             job_number, hello_work_office, recruitment_reason, benefits, working_hours,
+             experience_required, occupation_detail, education_required, raise_amount, bonus_amount,
+             bonus_months, employee_count, company_features, latitude REAL, longitude REAL);
+         WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<73)
+         INSERT INTO postings(facility_name,prefecture,municipality,employment_type,salary_type,
+                              salary_min,salary_max,latitude,longitude)
+         SELECT printf('求人%03d',i),'Tokyo','Chiyoda',CASE WHEN i<20 THEN 'full' ELSE 'other' END,
+                '月給',150000+10000*i+(i>=10),200000+10000*i+(i>=10),35.6,139.7 FROM n;"
+    ).unwrap();
+    let mut state = test_state(None);
+    Arc::get_mut(&mut state).unwrap().hw_db =
+        Some(LocalDb::new(file.path().to_str().unwrap()).unwrap());
+    let app = crate::build_app(state);
+    let cookie = login(&app, USER_EMAIL).await;
+    for (extra, range, row) in [
+        ("&page=1", "1〜50件", "求人073"),
+        ("&page=2", "51〜74件", "求人000"),
+        ("&page=9223372036854775807", "51〜74件", "求人000"),
+        (
+            "&municipality=Chiyoda&nearby=true&page=9223372036854775807",
+            "51〜74件",
+            "求人",
+        ),
+    ] {
+        let path = format!("/api/competitive/filter?prefecture=Tokyo{extra}");
+        let (status, _, html) = get(&app, &path, Some(&cookie)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.contains(&format!("全74件中 {range}")) && html.contains(row),
+            "{extra}"
+        );
+    }
+    let (_, _, empty) = get(
+        &app,
+        "/api/competitive/filter?prefecture=Absent",
+        Some(&cookie),
+    )
+    .await;
+    assert!(empty.contains("該当する求人はありません（0件）"));
+    assert!(!empty.contains("〜"));
+}

@@ -64,7 +64,7 @@ const CLEANUP_WAIT: Duration = Duration::from_secs(2);
 const CLEANUP_WAIT: Duration = Duration::from_millis(1);
 
 /// C6 (AI の読み) が入るまで書かない表。AI なしの読みで上書きすると、AI の読みで入っていた行が減るため
-pub const HELD_UNTIL_C6: [&str; 2] = ["CS_メール履歴", "CS_MTG実施日_メール由来"];
+pub const HELD_UNTIL_C6: [&str; 3] = ["CS_メール履歴", "CS_MTG実施日_メール由来", "CS_通話要約"];
 
 /// 真偽の列 (今のシートでは全部 `TRUE` / `FALSE` の文字)
 pub const BOOL_COLS: [&str; 7] = [

@@ -23,13 +23,14 @@ const rows: DealRow[] = [
   { ...row(2), interviews: 0, listing_count: 1, contract_applications: null, period_applications: null, first_contract: false },
   { ...row(3), interviews: 3, listing_count: null, contract_applications: null, period_applications: null, first_contract: false },
 ];
-function stub(goodIds: string[] | 'fail' = ['101', '103'], deals: DealRow[] = rows) {
+function stub(goodIds: string[] | 'fail' | 'zoom' = ['101', '103'], deals: DealRow[] = rows) {
   const urls: string[] = [];
   vi.stubGlobal('fetch', vi.fn((input: string) => {
     urls.push(input);
     const u = new URL(input, location.origin);
     if (u.pathname.endsWith('/consultant-good')) {
       if (goodIds === 'fail') return Promise.resolve(new Response('{}', { status: 500 }));
+      if (goodIds === 'zoom') return Promise.resolve(Response.json({ status: 'ready', rows: [], zoom_status: 'missing' }));
       return Promise.resolve(Response.json({ status: 'ready', data_day: '2026-10-20', previous_day: null, comparison: 'unavailable', rows: goodIds.map(id => ({ deal_id: id, name: `案件${id}`, company: null, consultant: '合成担当A', flags: [], risk_flags: [], good_flags: [{ key: 'applications', label: '応募 3 → 7', new: false, since: null }], days_left: null, days_since_contact: null, mtg_last: null, actionyotei: null, actionnaiyou: null })) }));
     }
     if (u.pathname.endsWith('/deals')) return Promise.resolve(Response.json({ ...boardFixture, rows: deals, work: demoOwnerTodo }));
@@ -69,8 +70,8 @@ it('「順調」は印の先頭に並び、いい案件の集計にある案件�
   expect(urls.some(u => u.includes('/api/job-copy/consultant-good?') && u.includes('owner=11'))).toBe(true);
 });
 
-it('いい案件の集計を読めないときは、印を押せず件数を出さない', async () => {
-  stub('fail'); await open();
+it.each(['fail', 'zoom'] as const)('いい案件の集計（または Zoom の開催記録）を読めないときは、印を押せず件数を出さない（%s）', async kind => {
+  stub(kind); await open();
   const chip = await screen.findByRole('button', { name: /^順調/u });
   await waitFor(() => { expect((chip as HTMLButtonElement).disabled).toBe(true); });
   expect(chip.textContent).toContain('—');

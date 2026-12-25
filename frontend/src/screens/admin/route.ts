@@ -9,6 +9,7 @@
 //   /app/admin?view=callers        -> today's callers   (new 2026-10-13; add &mode=fixture for fake data)
 //   /app/admin?view=crm-failed     -> HubSpot に保存できなかった操作 (2026-10-25)
 //   /app/admin?view=calendar       -> 応募の日付のカレンダー (ADR-037)
+//   /app/admin?view=deal-note-holds -> 商談メモの保留の録画に取引を選ぶ (2026-12-14; add &mode=fixture for fake data)
 //   /app/admin?view=talk&from=&to=&team=&owner=&call=&tab= -> トークの振り返り (ADR-033; add &mode=fixture for fake data)
 
 export type AdminRoute =
@@ -20,6 +21,7 @@ export type AdminRoute =
   | { view: 'callers' }
   | { view: 'crm-failed' }
   | { view: 'calendar' }
+  | { view: 'deal-note-holds' }
   | { view: 'talk'; from: string; to: string; team: string; subteams: string; owner: string; call: string; people: string; only: string; cmp_from: string; cmp_to: string; vs_team: string; tab: string };
 
 /** Same default as the Rust handler (`q.days.unwrap_or(30)`). */
@@ -44,6 +46,8 @@ export function parseAdminRoute(search: string): AdminRoute {
       return { view: 'crm-failed' };
     case 'calendar':
       return { view: 'calendar' };
+    case 'deal-note-holds':
+      return { view: 'deal-note-holds' };
     case 'talk':
       return {
         view: 'talk',
@@ -104,6 +108,8 @@ export function adminApiPath(route: AdminRoute): string {
       return '/api/admin/crm-operations?status=failed';
     case 'calendar':
       return '/api/admin/applicant-calendar';
+    case 'deal-note-holds':
+      return '/api/admin/deal-note/holds';
     case 'talk':
       return '/api/crm/talk-review/summary';
   }

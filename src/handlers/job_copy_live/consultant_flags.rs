@@ -5,6 +5,14 @@ use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+/// 名前を変えた名札。前の名前で保存した日とも、続いている名札として比べる。
+fn current_name(key: &str) -> &str {
+    match key {
+        "接触が30日以上空いている" => "接触が30日を超えて空いている",
+        _ => key,
+    }
+}
+
 type Flags = BTreeMap<(String, String), String>;
 #[derive(Clone, Default)]
 pub(super) struct Comparison {
@@ -55,7 +63,10 @@ impl Cache {
             }
             result.previous_day = Some(row_day.to_string());
             result.previous.insert(
-                (get("deal_id")?.to_string(), get("flag_key")?.to_string()),
+                (
+                    get("deal_id")?.to_string(),
+                    current_name(get("flag_key")?).to_string(),
+                ),
                 get("since_day")?.to_string(),
             );
         }
@@ -182,6 +193,34 @@ mod tests {
                 queries.lock().unwrap().len(),
                 reads,
                 "failed read is cached for 60 seconds"
+            );
+        })
+        .await
+        .unwrap();
+    }
+    /// 名札の名前を変えた日に、続いている名札が「新しく付いた」にならない。
+    #[tokio::test]
+    async fn renamed_flag_keeps_its_first_day() {
+        let (audit, _conn, _queries) = start_sqlite_audit_with_queries().await;
+        tokio::task::spawn_blocking(move || {
+            let flag = |name: &str| vec![("101".to_string(), name.to_string())];
+            let mut c = Cache::default();
+            c.load(
+                audit.turso(),
+                "2026-12-24",
+                &flag("接触が30日以上空いている"),
+            )
+            .unwrap();
+            let name = "接触が30日を超えて空いている";
+            let next = c.load(audit.turso(), "2026-12-25", &flag(name)).unwrap();
+            let flags = next.flags("101", &[json!(name)], Some("2026-12-25"));
+            assert_eq!(flags[0]["new"], false);
+            assert_eq!(flags[0]["since"], "2026-12-24");
+            // 翌日以降にも、前の名前で付いた日を引き継ぐ
+            let later = c.load(audit.turso(), "2026-12-26", &flag(name)).unwrap();
+            assert_eq!(
+                later.flags("101", &[json!(name)], Some("2026-12-26"))[0]["since"],
+                "2026-12-24"
             );
         })
         .await

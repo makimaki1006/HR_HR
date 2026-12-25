@@ -3,6 +3,7 @@
 mod apply_reasons;
 /// 日本語の質問に答える画面 (/app/ask)。
 pub mod ask;
+pub(crate) mod deal_access;
 #[path = "job_copy_live/recent_changes.rs"]
 mod recent_changes;
 #[path = "job_copy_live/report_snapshot.rs"]
@@ -37,6 +38,7 @@ mod consultant_flags;
 mod consultant_good;
 mod consultant_houjin;
 mod consultant_risk;
+pub(crate) mod contact_links;
 mod deal_application_reasons;
 mod deal_board;
 mod deal_summary;
@@ -413,7 +415,9 @@ impl JobReadService {
         valid_id(id)?;
         let mut query = vec![("limit", "100".into())];
         if let Some(after) = after {
-            valid_id(after)?;
+            if after.is_empty() {
+                return Err(fail("association_paging_invalid"));
+            }
             query.push(("after", after.into()));
         }
         let data = self
@@ -459,7 +463,8 @@ impl JobReadService {
         let mut ids = BTreeSet::new();
         let mut after = None;
         let mut seen = BTreeSet::new();
-        for _ in 0..20 {
+        // 件数では打ち切らない。同じ続きの印が 2 度返ったら誤りとして止める。
+        loop {
             let (page, next) = self.associations(from, id, to, after.as_deref()).await?;
             ids.extend(page);
             match next {
@@ -468,10 +473,6 @@ impl JobReadService {
                 _ => return Err(fail("association_paging_invalid")),
             }
         }
-        Err(ReadError(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "association_scope_too_large",
-        ))
     }
     async fn batch(
         &self,
@@ -2196,6 +2197,8 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
             Arc::new(service)
         });
     if let (Some(service), Some(_)) = (&service, state) {
+        // コンサルKPI の案件の詳細も、案件の担当の判定にこの読み取りを使う（文字起こしの全文）。
+        deal_access::register(service);
         listing_patrol::start_worker(service);
         bruru_patrol::start_worker();
         jobgear_patrol::start_worker();
@@ -2358,6 +2361,7 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         )
         .route("/api/listing-check/fixes", get(listing_checks::read_fixes))
         .merge(drafts::router(state, access.clone()))
+        .merge(contact_links::router())
         .merge(saved_notes::router())
         .merge(transfer::router())
         .merge(report_slides::router())
@@ -3047,3 +3051,6 @@ mod tests {
 #[cfg(test)]
 #[path = "job_copy_live/tests.rs"]
 mod integration_tests;
+#[cfg(test)]
+#[path = "job_copy_live/transcript_access_tests.rs"]
+mod transcript_access_tests;

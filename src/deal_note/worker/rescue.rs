@@ -12,6 +12,7 @@
 //! - 対象と回数は状態シートのタブ `hrhr_rescue` に置く。対象は行列と done (読むだけのときは `hrhr_dryrun`) から
 //!   毎回見つけるので、1 回目の直後に落ちても漏れない。
 //! - 1 回目とは別の流れで 1 本ずつ動く。1 回目が動いている間は次の録画を始めない。
+//! - 人が管理画面で取引 (または「付けない」) を選んだ録画は拾い直さない (`holds`)。
 //! - 1 回目に決まった取引はそのまま使う。保留だけ、今の HubSpot の値で直した対応表で同じ決まり (`link`) に当てる。
 //! - メモの作成は 1 回目と同じ `publish_note` (送信の予約・done と既存メモの読み直し) を通る。
 //!   行列と done は、メモが決まるまで 1 回目の結果のままにする。
@@ -25,6 +26,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use futures::StreamExt;
 use serde_json::{json, Value};
 
+use super::super::holds::{self, HoldRow};
 use super::super::link::{self, Cand, LinkResult};
 use super::super::sheet::{self, a1};
 use super::super::zoom;
@@ -49,6 +51,8 @@ const REGISTER_HOURS: i64 = 48;
 const AI_WAITS_MIN: [i64; 3] = [60, 240, 720];
 /// AI は読めたが、メモの送信を確かめられなかった
 const NOTE_WAIT: &str = "note_wait";
+/// 人が選んだ録画を対象から外したときに残す文
+const PICKED: &str = "人が管理画面で選んだため、拾い直さない";
 
 /// 拾い直しの間も行列に書く状態 (メモの送信に関わるものだけ)
 pub(super) fn settles(status: &str) -> bool {
@@ -62,7 +66,7 @@ fn ai_failed(status: &str) -> bool {
     matches!(status, "stage1_failed" | "extract_failed")
 }
 
-fn has_note(status: &str) -> bool {
+pub(super) fn has_note(status: &str) -> bool {
     matches!(status, "ok" | "already_has_note" | "ok(読むだけ)")
 }
 
@@ -393,6 +397,12 @@ impl Ctx {
         Ok(out)
     }
 
+    /// 保留を人が選ぶタブ (uuid → 行)
+    async fn hold_rows(&self) -> Result<HashMap<String, HoldRow>, String> {
+        let rows = holds::read_rows(&self.sheet).await?;
+        Ok(rows.into_iter().map(|h| (h.uuid.clone(), h)).collect())
+    }
+
     /// 1 回分。拾い直した録画の数を返す
     pub(super) async fn rescue_round(
         &self,
@@ -410,12 +420,30 @@ impl Ctx {
             HashMap::new()
         };
 
+        // 人が管理画面で取引 (または「付けない」) を選んだ録画は拾い直さない。
+        // 読めない回は、選んだことを知らずに別の取引へ付けないよう、保留だった録画に触らず、新しい対象も足さない
+        let (mut holds, readable) = match self.hold_rows().await {
+            Ok(h) => (h, true),
+            Err(e) => {
+                self.log(format!("救済: {e}。保留だった録画は次の回に回す"))
+                    .await;
+                (HashMap::new(), false)
+            }
+        };
+        let chosen: HashSet<String> = holds
+            .values()
+            .filter(|h| h.picked())
+            .map(|h| h.uuid.clone())
+            .collect();
+        let picked = |uuid: &str| chosen.contains(uuid);
+
         // 1. 新しい対象を足す
         let known: HashSet<&str> = rows.iter().map(|r| r.uuid.as_str()).collect();
         let since = now - chrono::Duration::hours(REGISTER_HOURS);
         let mut add: Vec<Row> = seen
             .values()
-            .filter(|s| !known.contains(s.item.uuid.as_str()))
+            .filter(|_| readable)
+            .filter(|s| !known.contains(s.item.uuid.as_str()) && !picked(&s.item.uuid))
             .filter(|s| {
                 s.first_seen
                     .or_else(|| zoom::jst_to_utc(&s.item.start_jst))
@@ -468,6 +496,13 @@ impl Ctx {
                 }
                 continue;
             }
+            if picked(&r.uuid) {
+                self.finish_row(&mut r, now, PICKED).await?;
+                continue;
+            }
+            if !readable && hold_relinkable(&r.first_status) {
+                continue;
+            }
             match seen.get(&r.uuid).map(|s| &s.now) {
                 Some(Now::Noted) => self.finish_row(&mut r, now, "メモがある").await?,
                 Some(Now::Review) => {
@@ -514,10 +549,10 @@ impl Ctx {
             }
             found.push((r, s, f));
         }
-        let zmap = self.load_zmap().await;
-        if zmap.is_empty() {
-            return Err("取引と会議IDの対応を読めない".into());
-        }
+        let zmap = self
+            .load_zmap()
+            .await
+            .ok_or("取引と会議IDの対応を読めない")?;
         let undecided: Vec<(String, String)> = found
             .iter()
             .filter(|(_, s, _)| s.deal.is_none())
@@ -574,9 +609,29 @@ impl Ctx {
                 continue;
             }
             let duration = f.as_ref().ok().map(|f| f.duration);
+            // 管理画面で選ぶのを待たせてから、選ばれていないことを確かめ直して処理中の印を付ける
+            let mut working = self.hold_api.working.lock().await;
+            if holds.contains_key(&r.uuid) {
+                match self.hold_rows().await {
+                    Ok(h) if !h.get(&r.uuid).is_some_and(HoldRow::picked) => {}
+                    Ok(_) => {
+                        drop(working);
+                        self.finish_row(&mut r, now, PICKED).await?;
+                        continue;
+                    }
+                    Err(e) => {
+                        drop(working);
+                        self.log(format!("救済: {e}。保留だった録画は次の回に回す"))
+                            .await;
+                        continue;
+                    }
+                }
+            }
             let Some(l) = self.rescue_claim(&s, l, &decided).await else {
                 continue; // 1 回目がいま触っている
             };
+            working.insert(r.uuid.clone());
+            drop(working);
             n += 1;
             r.tries += 1;
             r.last_try_at = stamp(now);
@@ -596,6 +651,14 @@ impl Ctx {
                 Err(e) => Err(e),
             };
             self.inflight.lock().await.remove(&r.uuid);
+            // 選ばれる前にメモが決まったら、保留の一覧からも済みにする
+            if let (Ok(Some(_)), Some(h)) = (&res, holds.get_mut(&r.uuid)) {
+                let text = holds::result_text(&r.last_status, self.live(), false);
+                if let Err(e) = holds::mark_result(&self.sheet, h, self.live(), &text).await {
+                    self.log(e).await;
+                }
+            }
+            self.hold_api.working.lock().await.remove(&r.uuid);
             if let Some(key) = res? {
                 ok += 1;
                 decided.insert(key);

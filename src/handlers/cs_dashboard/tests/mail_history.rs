@@ -52,6 +52,7 @@ fn fixture() -> Sheets {
         mail_history: tab(include_str!(
             "../../../../tests/fixtures/cs_dashboard/CS_メール履歴.tsv"
         )),
+        zoom_stale: false,
         zoom_mtg: tab(include_str!(
             "../../../../tests/fixtures/cs_dashboard/CS_MTG実施日_Zoom由来.tsv"
         )),
@@ -196,7 +197,7 @@ fn mail_does_not_count_as_contact_but_zoom_is_factual_mtg() {
 fn missing_additional_tabs_preserve_existing_events_and_contacts() {
     let mut sh = fixture();
     sh.mail_history = empty_history_sheet();
-    sh.zoom_mtg = empty_history_sheet();
+    sh.zoom_mtg = tiny(&["deal_id", "date", "kind"], &[]);
     let v = detail(&sh);
     assert_eq!(events_of(&v, "email").len(), 0);
     assert_eq!(events_of(&v, "zoom_mtg").len(), 0);
@@ -259,7 +260,7 @@ fn zoom_changes_flags_using_the_production_aggregation() {
         changed,
         vec![
             ("MTGが60日以上空いている".into(), 77, 76),
-            ("接触が30日以上空いている".into(), 42, 41),
+            ("接触が30日を超えて空いている".into(), 42, 41),
         ]
     );
     assert_eq!(
@@ -273,7 +274,7 @@ fn application_report_alone_leaves_contact_missing() {
     let mut sh = fixture();
     sh.call = empty_history_sheet();
     sh.mtg = empty_history_sheet();
-    sh.zoom_mtg = empty_history_sheet();
+    sh.zoom_mtg = tiny(&["deal_id", "date", "kind"], &[]);
     let (contacts, calls, meetings) = super::super::contacts_by_deal(&sh.call, &sh.factual_mtg());
     assert_eq!((contacts.len(), calls, meetings), (0, 0, 0));
     let (rows, _) = super::super::routes::deal_rows_uncached(

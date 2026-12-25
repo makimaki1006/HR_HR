@@ -2050,7 +2050,7 @@ check("記録と数字の信頼度: データ品質・MTG の品質・定義と�
   ok(/\.toc\{/.test(html) && /h2\.sec\.mincho\.mid\{/.test(html), "目次（.toc）・節の見出し（h2.sec.mincho.mid）の CSS が無い");
   // MTG の品質の応答が無いとき（形の違う応答）は、黙って節を消さず、無いと書く
   const h2 = run("viewOf('monthly', 'trust').render(__DQ)");
-  ok(h2.includes('id="trust-mtgq"') && h2.includes("MTG の品質 のデータがありません"), "MTG の品質の応答が無いのに黙って節を消している");
+  ok(h2.includes('id="trust-mtgq"') && h2.includes("MTG の品質 のデータは未取得です"), "MTG の品質の応答が無いのに黙って節を消している");
 });
 
 // 2026-09-29 組み替え 段A の検証: 前の画面を節として並べた画面（顧客・チームと担当・成果と継続・記録と数字の信頼度）で、
@@ -4483,7 +4483,7 @@ check("M-12: 帯（svgStack）の中の文字は、空（--sora）の上でも 4
 
 /* ================================================================ 段2 表と図（2026-09-28）: A / M-8 / M-11 / S-2 の残り */
 check("段2 A: 今日動く先の注意は短い書き方（正式名は title と決まりごとの畳み）を詰めた枡（tag c）で 25.5em の列（wf）に並べる。案件一覧も同じ短い注意で2つまで", () => {
-  const row = TD_ROW({ deal_id: "a1", name: "案件A", n_flags: 5, flags: ["満足度が4以下", "接触が30日以上空いている",
+  const row = TD_ROW({ deal_id: "a1", name: "案件A", n_flags: 5, flags: ["満足度が4以下", "接触が30日を超えて空いている",
     "採用単価が同じ進捗の区分の1.5倍以上", "MTGが60日以上空いている", "採用目標の半分に届いていない"] });
   const odd = TD_ROW({ deal_id: "a2", name: "案件B", n_flags: 1, flags: ["見たことのない注意"] });
   ctx.__A1 = { rows: [row, odd], expiring_this_week: [], started_this_week: [],
@@ -4758,7 +4758,7 @@ check("09 の 6 チームと担当: 表の数は押すとその担当とその�
   /* 属性の中なので & は &amp;（esc） */
   const href = (v, p) => run("esc(hashFor(" + JSON.stringify(v) + ", " + JSON.stringify(p) + "))");
   ok(h.includes('href="' + href("byowner", { c: who }) + '"'), "担当者名が担当者ごとの案件（その担当）へのリンクでない");
-  ok(row.includes('<a class="drill" href="' + href("today", { c: who }) + '"') && row.includes(">3</a>"), "注意2つ以上が今日動く先（その担当）へのリンクでない: " + row);
+  ok(row.includes('<a class="drill" href="' + href("today", { c: who, flags2: "1" }) + '"') && row.includes(">3</a>"), "注意2つ以上が今日動く先（その担当）へのリンクでない: " + row);
   ok(row.includes('href="' + href("byowner", { band: "critical", c: who }) + '"'), "MTGが空いている期間がその担当・重大の区分へのリンクでない");
   ok(row.includes('href="' + href("byowner", { c: who, flag: "接触の記録が無い" }) + '"'), "接触の記録が無いが注意で絞ったリンクでない");
   ok(row.includes('href="' + href("byowner", { c: who, flag: "満足度が4以下" }) + '"'), "NPS 4以下が注意で絞ったリンクでない");
@@ -4985,6 +4985,19 @@ check("09 の 7 成果と継続: 満了月ごとの約60行の表の代わりの
   const sr = (fg.match(/<ul class="sr">([\s\S]*?)<\/ul>/) || [])[1] || "";
   ok((sr.match(/<li>/g) || []).length === n, "読み上げの一覧が満了月ごとでない");
   ok((fg.match(/class="fold figsay"/g) || []).length === 1 && (fg.match(/<ul class="sr">/g) || []).length === 1, "「数字で読む」が二重に出ている");
+});
+
+check("採用目標あり・実績未入力と、本当に達成0件の契約を区別する", () => {
+  const card = (both) => run('resultsKpis({outcome:{goal_act:{has_goal:1,pop:1,both:' + both + ',bands:[{label:"100%以上",n:0}]}}})').split("採用目標に届いた稼働中の契約")[1];
+  ok(card(0).includes("目標あり 1 件") && card(0).includes("承諾数未入力 1 件") && !card(0).includes('class="big">0'), "実績未入力を0件と表示した");
+  ok(card(1).includes('class="big">0') && card(1).includes("承諾数未入力 0 件"), "測定済みの0件がない");
+});
+
+check("Zoom取得失敗では週・月の接触セルと未接触の札を未取得にする", () => {
+  ok(run("contactCell({deals:3, contacts:null, avg:null})").includes("未取得（持ち案件 3 件）"), "欠測の分母を消した");
+  ok(run("contactCell({deals:3, contacts:0, avg:0})").includes("0.00"), "実測ゼロが欠測になった");
+  const html = run('todayNoContactKpi({meta:{no_contact:{label:"接触の記録が無い", n:null, base:3}}}, "")');
+  ok(html.includes("未取得") && !html.includes("0%"), "欠測を0%にした");
 });
 
 check("09 の 7 成果と継続: 札（月次の継続率は結果がそろった月で分母つき・採用目標に届いた件数は対象つき）。money の無い応答では金額の札を出さない", () => {
@@ -5276,7 +5289,7 @@ check("09 の 3章 1: 今日の札「接触の記録が無い」は件数に対�
   const btn = kp.slice(kp.lastIndexOf("<button", i), kp.indexOf("</button>", i));
   ok(/class="kpi"/.test(btn), "札を赤（is-bad）などで塗っている（接触の記録が無いのは未測定。色で良し悪しを言わない）: " + btn.slice(0, 80));
   const tb = textOf(btn);
-  ok(/61\s*件/.test(tb) && tb.includes("開始済みの稼働中 590 件のうち（10.3%）") && tb.includes("開始前の契約は数えていません") && tb.includes("案件一覧で見る"),
+  ok(/61\s*件/.test(tb) && tb.includes("開始済みの稼働中 590 件のうち（10.3%）") && tb.includes("開始前の契約と、始めて30日たっていない契約には付けていません") && tb.includes("案件一覧で見る"),
     "件数・対象・率・開始前を数えていないこと・行き先が無い: " + tb);
   // 札の並び: 今日動く先 → 今週満了 → MTG途絶 → 接触の記録が無い（09 の 3章 1 の 2）。今日のコードは MTG 途絶の直後に置く
   ok(kp.indexOf("MTGが60日以上空いている") < i, "MTGが空いている期間より前に置いている");
@@ -5361,7 +5374,7 @@ check("09 の 3章 2: 案件一覧の契約総額の区分。金額が空はど�
 
 check("今日の札「接触の記録が無い」の分母（開始済み）と、押した先の件数の行（開始前を含む稼働中）をつなぐ", () => {
   const reset = 'boardFilter = { consultant: "", flag: "", expiry: "", q: "", band: "", view: "", amount: "" }; boardShowAll = false;';
-  const meta = Object.assign({}, ctx.__BD.meta, { started_only_flags: ["接触の記録が無い", "接触が30日以上空いている"] });
+  const meta = Object.assign({}, ctx.__BD.meta, { started_only_flags: ["接触の記録が無い", "接触が30日を超えて空いている"] });
   ctx.__BS = { meta, rows: [
     { deal_id: "s1", name: "済1", consultant: "田中", flags: ["接触の記録が無い"], amount: 1 },
     { deal_id: "s2", name: "済2", consultant: "田中", flags: [], amount: 1 },
@@ -5764,7 +5777,7 @@ check("共通部品: カードの説明全文をHTMLなしのtitleに残す", ()
   ok(h.includes('<b>対象40件</b><br>30件未満'), "説明本文が消えている");
 });
 check("共通部品: 注意は赤・山吹・その他の順に2つまで、残りと全文も残す", () => {
-  const flags = ["採用目標の半分に届いていない", "接触が30日以上空いている", "MTGが60日以上空いている", "満足度が4以下"];
+  const flags = ["採用目標の半分に届いていない", "接触が30日を超えて空いている", "MTGが60日以上空いている", "満足度が4以下"];
   const h = run('tags(' + JSON.stringify(flags) + ')');
   ok(h === run('tagsShort(' + JSON.stringify(flags) + ')'), "注意の表示が共通でない");
   ok((h.match(/<abbr /g) || []).length === 2 && h.includes('>他2</span>'), "2つと残りの数でない");
@@ -5772,8 +5785,8 @@ check("共通部品: 注意は赤・山吹・その他の順に2つまで、残�
   ok(h.indexOf('>満足度4以下</abbr>') < h.indexOf('>MTG60日以上空いている</abbr>'), "満足度の名札が先頭でない");
   const more = h.match(/class="tag c more" title="([^"]*)"/)[1];
   for (const f of flags) ok(more.includes(f), "全文が無い: " + f);
-  const pair = run('tags(["採用目標の半分に届いていない", "接触が30日以上空いている"])');
-  ok(pair.indexOf('>接触30日以上空き</abbr>') < pair.indexOf('>採用目標の半分未満</abbr>') && !pair.includes('>他'), "山吹が先でないか2つでも残りの印が出る");
+  const pair = run('tags(["採用目標の半分に届いていない", "接触が30日を超えて空いている"])');
+  ok(pair.includes('>接触30日超の空き</abbr>') && pair.indexOf('>接触30日超の空き</abbr>') < pair.indexOf('>採用目標の半分未満</abbr>') && !pair.includes('>他'), "山吹が先でないか2つでも残りの印が出る");
 });
 
 check("短い文言: 金額のカードを短くしても対象・除外件数・途中の値は開いた本文に残る", () => {

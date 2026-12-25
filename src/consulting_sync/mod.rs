@@ -4,8 +4,11 @@
 //! この段ではシートに書かない。`bin/consulting_sync` で書かずに作り、元の表と比べる。
 //! 列・値の書き方は Python と同じ (`pyfmt`)。HubSpot は関所の背景の優先度で、読み取りだけ。
 
+pub mod ai;
+pub mod call_summary;
 pub mod calls;
 pub mod deals;
+pub mod extras;
 #[cfg(test)]
 pub(crate) mod fake_hubspot;
 pub mod history;
