@@ -879,6 +879,18 @@ pub async fn build(
                 "consulting sync: 過去分のメールの読み取り"
             );
             mail_backfilled = b.read;
+            // 続けて読めなかったので止めた夜は、CS_メタ の「MiniMax の枠」にも出す (429・401・402 は下で出す)
+            if let Some(w) = b
+                .stopped
+                .as_deref()
+                .filter(|w| w.contains("続けて読めなかった"))
+            {
+                if quota_stopped.is_none() && mm.halted().is_none() {
+                    quota_stopped = Some(format!(
+                        "過去分のメールを {w}ため、過去分のメールの読み取りを止めました。次の夜に続きを読みます"
+                    ));
+                }
+            }
             if let Some(t) = b.signals {
                 c4.artifacts.insert(mail::SIGNALS_FILE.to_string(), t);
             }
@@ -1210,7 +1222,7 @@ async fn run_call_summary(
         })
         .collect();
     let eligible = todo.iter().filter(|c| !have.contains(&c.call_id)).count();
-    let new = cs::select(todo, &have, cfg.call_limit);
+    let new = cs::select_with(todo, &have, cfg.call_limit, &done);
     let mut notes = Vec::new();
     let out = cs::run(
         zoom,

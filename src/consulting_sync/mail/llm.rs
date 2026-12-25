@@ -32,7 +32,7 @@ const KINDS: [&str; 6] = [
 pub(crate) const VERSION: i64 = 1;
 const MAX_BODY: usize = 12000;
 const TIMEOUT: Duration = Duration::from_secs(300);
-const STOP_AFTER_FAILURES: usize = 10;
+pub(crate) const STOP_AFTER_FAILURES: usize = 10;
 pub const WORKERS: usize = 4;
 
 /// 1 晩に読む数 (`CONSULTING_MAIL_LLM_LIMIT`、既定 5000)
