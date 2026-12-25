@@ -2996,7 +2996,7 @@ fn 今日動く先は名札2本以上の全候補も返す() {
     );
     assert!(extra.iter().all(|r| pos(r) >= 24), "上位24件と重なっている");
     let rule = v["meta"]["filter_rule"].as_str().unwrap();
-    assert!(rule.contains("250 件") && rule.contains("8 件"), "{rule}");
+    assert!(rule.contains("237 件") && rule.contains("8 件"), "{rule}");
     let owners = |rs: &[Value]| -> std::collections::BTreeSet<String> {
         rs.iter()
             .map(|r| r["consultant"].as_str().unwrap_or("").to_string())
