@@ -84,16 +84,21 @@ export function mailHref(v: string): string | null {
   return /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/.test(t) ? `mailto:${t}` : null;
 }
 
-/** URL の ?sheet=&row= を読む。 */
-export function readUrl(search: string): { sheet: string | null; row: number | null } {
+/** ログイン後の画面: ダッシュボード（最初の画面）か応募者の一覧か。 */
+export type Tab = 'dashboard' | 'list';
+
+/** URL の ?sheet=&row=&tab= を読む。行を開いているときは一覧。 */
+export function readUrl(search: string): { sheet: string | null; row: number | null; tab: Tab } {
   const p = new URLSearchParams(search);
   const row = Number(p.get('row'));
-  return { sheet: p.get('sheet'), row: Number.isInteger(row) && row > 0 ? row : null };
+  const okRow = Number.isInteger(row) && row > 0 ? row : null;
+  return { sheet: p.get('sheet'), row: okRow, tab: p.get('tab') === 'list' || okRow !== null ? 'list' : 'dashboard' };
 }
 
-export function urlFor(path: string, sheet: string | null, row: number | null): string {
+export function urlFor(path: string, sheet: string | null, row: number | null, tab: Tab = 'list'): string {
   const p = new URLSearchParams();
   if (sheet) p.set('sheet', sheet);
+  if (tab === 'list' && row === null) p.set('tab', 'list');
   if (row !== null) p.set('row', String(row));
   const q = p.toString();
   return q === '' ? path : `${path}?${q}`;
