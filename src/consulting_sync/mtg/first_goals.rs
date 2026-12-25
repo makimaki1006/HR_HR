@@ -13,12 +13,14 @@
 //! - 取引: 件名の会社名で納品管理の取引を探し、会議の日を契約期間に含む取引が 1 件のときだけ。
 //!   決まらなければ、担当者 (コンサル担当) の納品管理の取引のうち、契約の始まりの前 60 日〜後 45 日に会議があり、
 //!   件名か要約に社名が出るものが 1 件のときだけ。取引が決まらない回は読まずに、理由を `RunOutcome::skipped` に残す。
-//!   担当者の取引は続きを最後まで読む。件名に会社名があれば (かっこの中の社名も含む)、取引の社名の鍵が件名に出る取引だけを
-//!   候補にし、同じ会社の取引が担当者に 2 件以上あれば決めない。かっこの中の社名を取り出せなければ決めない
-//!   (2026-12-25 PR #740 のレビュー)。
+//!   担当者の取引は続きを最後まで読む。要約の文だけで取引を探してよいのは、初回の言葉・会議の呼び方・日時・記号・
+//!   敬称を外して何も残らない件名だけ (`topic_company`。外してよい語の一覧は `NOT_COMPANY` の 1 か所)。1 語でも残れば
+//!   会社名があるものとして扱い、取引の社名の鍵が件名に出る取引だけを候補にする。取り出せなければ決めない。
+//!   同じ会社の取引が担当者に 2 件以上あれば決めない (2026-12-25 PR #740 のレビュー)。
 //! - Zoom を読めなかったところは `RunOutcome::zoom_misses` に残し、次の `run` の `carry` で、その会議・その回だけを
-//!   元の期間で読み直す。最初に失敗してから 14 日でやめる。404 (会議が無い) は読み直さず数だけ残す。
-//!   1 人の会議の一覧で通信が失敗しても止めずに次の人へ進む。
+//!   読み直す。期間の始まりは最初のまま、終わりだけ最後に失敗した日まで伸ばす。最初に失敗してから 14 日でやめる。
+//!   404 (会議が無い) は読み直さず数だけ残す。1 人の会議の一覧で通信が失敗しても止めずに次の人へ進む。
+//!   読もうとした人がいるのに一覧を読めた人が 0 人のとき、HubSpot を全部読めなかったときは `run` が失敗を返す。
 //! - 取引に別の会議の案があれば上書きしない (`previous_draft_reason`)。1 回の中で同じ取引に当たった組は古い会議だけを読む。
 //! - 保存: HubSpot の取引の 3 項目に「案」として入れる値まで作る。**書く口は止めてある** (`write_gate`)。
 //!   設定 `CONSULTING_FIRST_MTG_GOALS_WRITE=1` を入れても、C6 では書く前に止まる。
@@ -247,6 +249,29 @@ impl ZoomMiss {
 /// 最初に失敗した日からこの日数たったものは読み直さず、`RunOutcome::zoom_gave_up` に出す
 pub const RETRY_DAYS: i64 = 14;
 
+/// 失敗の状態の文字。401 (認証切れ) と 429 (混雑) などを見分けられるよう、HTTP の状態があればその数を返す。
+/// 通信の失敗は `network`
+pub fn err_status(e: &crate::crm::talk_review::zoom::ZoomError) -> String {
+    use crate::crm::talk_review::zoom::ZoomError;
+    match e {
+        ZoomError::Transient(msg) => {
+            let code: String = msg
+                .split("http ")
+                .nth(1)
+                .unwrap_or("")
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if code.is_empty() {
+                "network".into()
+            } else {
+                code
+            }
+        }
+        _ => "error".into(),
+    }
+}
+
 /// 前の回の読めなかったところを、読み直すものとあきらめるものに分ける
 pub fn split_carry(carry: &[ZoomMiss], today: NaiveDate) -> (Vec<ZoomMiss>, Vec<ZoomMiss>) {
     let oldest = (today - chrono::Duration::days(RETRY_DAYS)).to_string();
@@ -256,17 +281,31 @@ pub fn split_carry(carry: &[ZoomMiss], today: NaiveDate) -> (Vec<ZoomMiss>, Vec<
         .partition(|m| m.first_failed.as_str() > oldest.as_str())
 }
 
-/// 今回読めなかったところを、次の回に渡す形にする。前の回から続く失敗は、最初の期間と最初に失敗した日を引き継ぐ
+/// 今回読めなかったところを、次の回に渡す形にする。前の回から続く失敗は、期間の始まりと最初に失敗した日を引き継ぐ。
+/// 会議の一覧・開いた回は、期間の終わりだけを最後に失敗した日まで伸ばす (8 晩以上続いても間の日を抜かさない)。
+/// やめるのは最初に失敗した日から `RETRY_DAYS` のまま
 pub fn carry_forward(kept: &[ZoomMiss], now: Vec<ZoomMiss>) -> Vec<ZoomMiss> {
     let mut out: Vec<ZoomMiss> = Vec::new();
     for mut m in now {
         if let Some(k) = kept.iter().find(|k| k.key() == m.key()) {
+            let failed_on = std::mem::replace(&mut m.first_failed, k.first_failed.clone());
             m.from = k.from.clone();
-            m.to = k.to.clone();
-            m.first_failed = k.first_failed.clone();
+            m.to = if m.kind == "summary" {
+                k.to.clone()
+            } else {
+                [k.to.clone(), m.to.clone(), failed_on]
+                    .into_iter()
+                    .max()
+                    .unwrap_or_default()
+            };
         }
-        if !out.iter().any(|x| x.key() == m.key()) {
-            out.push(m);
+        match out.iter_mut().find(|x| x.key() == m.key()) {
+            Some(x) => {
+                if m.to > x.to {
+                    x.to = m.to;
+                }
+            }
+            None => out.push(m),
         }
     }
     out
@@ -283,6 +322,13 @@ pub struct Reads {
     pub meeting_not_found: usize,
     /// 件名に手がかりの無い会議で、要約が 404 だった数
     pub summary_not_found_no_hint: usize,
+    /// 会議の一覧を読もうとした人の数
+    pub users_attempted: usize,
+    /// 会議の一覧を (1 ページ目だけでも) 読めた人の数
+    pub lists_read: usize,
+    /// HubSpot で取引を探そうとした会議の数と、そのうち HubSpot を読めなかった数
+    pub hubspot_tried: usize,
+    pub hubspot_failed: usize,
     today: String,
     failed_meetings: std::collections::HashSet<String>,
 }
@@ -293,6 +339,15 @@ impl Reads {
             today: today.to_string(),
             ..Default::default()
         }
+    }
+
+    /// 前の回から続く失敗を、今日また失敗したものとして残す (最初の日と期間は `carry_forward` で引き継ぐ)
+    fn again(&mut self, m: &ZoomMiss, status: String) {
+        self.misses.push(ZoomMiss {
+            status,
+            first_failed: self.today.clone(),
+            ..m.clone()
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -345,7 +400,7 @@ async fn summary_overview<G: ZoomGet>(z: &G, uuid: &str) -> Summary {
         ),
         Ok((404, _)) => Summary::NotFound,
         Ok((st, _)) => Summary::Failed(st.to_string()),
-        Err(_) => Summary::Failed("error".into()),
+        Err(e) => Summary::Failed(err_status(&e)),
     }
 }
 
@@ -401,7 +456,7 @@ async fn read_instances<G: ZoomGet>(
             );
             return false;
         }
-        Err(_) => {
+        Err(e) => {
             reads.miss(
                 "instances",
                 &s(u, "id"),
@@ -409,7 +464,7 @@ async fn read_instances<G: ZoomGet>(
                 "",
                 &from,
                 &to,
-                "error".into(),
+                err_status(&e),
             );
             return false;
         }
@@ -444,6 +499,7 @@ async fn read_user<G: ZoomGet>(
     seen: &mut std::collections::HashSet<String>,
 ) {
     let uid = s(u, "id");
+    reads.users_attempted += 1;
     let first = windows
         .iter()
         .map(|w| w.0.clone())
@@ -461,6 +517,9 @@ async fn read_user<G: ZoomGet>(
         }
         let failed = match z.zget(&path).await {
             Ok((200, v)) => {
+                if token.is_none() {
+                    reads.lists_read += 1;
+                }
                 for m in v
                     .get("meetings")
                     .and_then(Value::as_array)
@@ -492,7 +551,7 @@ async fn read_user<G: ZoomGet>(
                 break;
             }
             Ok((st, _)) => st.to_string(),
-            Err(_) => "error".to_string(),
+            Err(e) => err_status(&e),
         };
         // 一覧が途中までしか読めなければ、読めた分は使い、期間ごと次の回の読み直しに回す
         for (f, t) in windows {
@@ -570,17 +629,11 @@ async fn retry_misses<G: ZoomGet>(
                         continue;
                     }
                     Ok((st, _)) => {
-                        reads.misses.push(ZoomMiss {
-                            status: st.to_string(),
-                            ..m.clone()
-                        });
+                        reads.again(m, st.to_string());
                         continue;
                     }
-                    Err(_) => {
-                        reads.misses.push(ZoomMiss {
-                            status: "error".into(),
-                            ..m.clone()
-                        });
+                    Err(e) => {
+                        reads.again(m, err_status(&e));
                         continue;
                     }
                 };
@@ -601,17 +654,11 @@ async fn retry_misses<G: ZoomGet>(
                         continue;
                     }
                     Ok((st, _)) => {
-                        reads.misses.push(ZoomMiss {
-                            status: st.to_string(),
-                            ..m.clone()
-                        });
+                        reads.again(m, st.to_string());
                         continue;
                     }
-                    Err(_) => {
-                        reads.misses.push(ZoomMiss {
-                            status: "error".into(),
-                            ..m.clone()
-                        });
+                    Err(e) => {
+                        reads.again(m, err_status(&e));
                         continue;
                     }
                 };
@@ -1732,59 +1779,63 @@ pub fn topic_without_first_words(topic: &str) -> String {
 }
 
 static BRACKET_MARKS: LazyLock<Regex> = LazyLock::new(|| rx(r"[【】\[\]<>＜＞「」『』〔〕(（)）]"));
-static BRACKETED: LazyLock<Regex> = LazyLock::new(|| {
-    rx(
-        r"【([^】]*)】|\[([^\]]*)\]|<([^>]*)>|＜([^＞]*)＞|「([^」]*)」|『([^』]*)』|〔([^〕]*)〕|[(（]([^)）]*)[)）]",
-    )
+/// 件名の中で、会社名でないと分かっている語 (この一覧だけで決める)。語は件名を記号・空白で切ったひと続きの文字で比べ、
+/// その全体がこの語の並びだけでできているときに外す。迷う語は入れない (入れなければ「会社名がある」として決めない側に倒れる)
+static NOT_COMPANY: LazyLock<Regex> = LazyLock::new(|| {
+    rx(concat!(
+        r"(?i)^(?:",
+        // 初回の言葉
+        r"初回|キックオフ|kickoff|顔合わせ|",
+        // 会議の呼び方
+        r"mtg|meeting|ミーティング|お?打ち?合わ?せ|面談|定例|オンライン|zoom|web|会議|ご?挨拶|ご?相談|再送|",
+        // 日時
+        r"[0-9]+(?:年|月|日|時|分|秒|h|min)?|午前|午後",
+        r")+$"
+    ))
 });
-/// かっこの中の、会社名でない言葉 (会議の呼び方など)
-static MEETING_WORDS: LazyLock<Regex> = LazyLock::new(|| {
-    rx(
-        r"(?i)mtg|ミーティング|お?打ち?合わ?せ|面談|定例|オンライン|zoom|会議|ご?挨拶|説明会?|ご?相談|再送|御中|様|さん|殿",
-    )
-});
-static NOT_WORD: LazyLock<Regex> = LazyLock::new(|| rx(r"[\s　・,、。．.:：/／|｜\-–—_＿~〜]+"));
+/// 曜日 (1 語のときだけ外す)
+static WEEKDAY: LazyLock<Regex> = LazyLock::new(|| rx(r"^[月火水木金土日](?:曜日?)?$"));
+/// 語の終わりの敬称
+static HONORIFIC_TAIL: LazyLock<Regex> =
+    LazyLock::new(|| rx(r"(?:様|さま|さん|御中|殿|氏|各位)+$"));
+/// 語の区切り (文字と数字でないもの全部。記号・かっこ・空白)
+static NOT_LETTER: LazyLock<Regex> = LazyLock::new(|| rx(r"[^\p{L}\p{N}]+"));
+
+/// 件名から、会社名でないと分かっている語・敬称・記号を外して残る語
+pub fn company_words(topic: &str) -> Vec<String> {
+    NOT_LETTER
+        .split(&nfkc(topic))
+        .map(|w| HONORIFIC_TAIL.replace(w, "").into_owned())
+        .filter(|w| !w.is_empty() && !NOT_COMPANY.is_match(w) && !WEEKDAY.is_match(w))
+        .collect()
+}
 
 /// 件名の会社名の分かり方
 #[derive(Debug, PartialEq, Eq)]
 pub enum TopicCompany {
-    /// 件名に会社名が無い
+    /// 件名に会社名が無いと言い切れる (残る語が無い)
     None,
     /// 件名の会社名
     Name(String),
-    /// かっこの中に文字が残るが、会社名を取り出せない (決めない)
+    /// 語が残るが、会社名を取り出せない (決めない)
     Unreadable,
 }
 
-/// 件名の会社名。初回の言葉を外したあと、かっこの外に会社名が無くても、かっこの中に文字が残れば
-/// 会社名があるものとして扱う (2026-12-25 PR #740 のレビュー「件名のかっこの中に社名があると別の会社に決まる」)
+/// 件名の会社名 (2026-12-25 PR #740 のレビュー)。要約の文だけで取引を探してよいのは、
+/// 初回の言葉・会議の呼び方・日時・記号・敬称を外して何も残らない件名だけ。
+/// 1 語でも残れば、かっこの有無にかかわらず会社名があるものとして扱う。知らない形は決めない側に倒す
 pub fn topic_company(topic: &str) -> TopicCompany {
-    let t = topic_without_first_words(topic);
+    let t = topic_without_first_words(&nfkc(topic));
     let c = company_from_topic(&t);
-    if !c.is_empty() {
+    if !c.is_empty() && !company_words(&c).is_empty() {
+        // #31 と同じ取り出し方で会社名が取れた
         return TopicCompany::Name(c);
     }
-    let inner: Vec<String> = BRACKETED
-        .captures_iter(&nfkc(&t))
-        .filter_map(|m| {
-            m.iter()
-                .skip(1)
-                .flatten()
-                .next()
-                .map(|g| g.as_str().to_string())
-        })
-        .map(|g| {
-            NOT_WORD
-                .replace_all(&MEETING_WORDS.replace_all(&g, " "), " ")
-                .trim()
-                .to_string()
-        })
-        .filter(|g| !g.is_empty())
-        .collect();
-    if inner.is_empty() {
+    let words = company_words(&t);
+    if words.is_empty() {
         return TopicCompany::None;
     }
-    let c = company_from_topic(&inner.join(" "));
+    let c = company_from_topic(&words.join(" "));
     if c.is_empty() {
         TopicCompany::Unreadable
     } else {
@@ -1795,9 +1846,9 @@ pub fn topic_company(topic: &str) -> TopicCompany {
 /// 件名の会社名で探し、決まらなければ担当者の取引から探す (Python の `link_meeting`)。
 /// 件名に会社名があれば、担当者の取引も件名に社名が出るものだけを候補にする。
 /// 要約を読む必要があって読めなければ、決めずに `reads` に残す
-pub async fn link_meeting(
+pub async fn link_meeting<G: ZoomGet>(
     client: &HubSpotClient,
-    z: &ledger::Z<'_>,
+    z: &G,
     r: &Value,
     reads: &mut Reads,
 ) -> Result<(Option<Value>, String), String> {
@@ -1810,18 +1861,30 @@ pub async fn link_meeting(
         topic_company(&topic)
     };
     let mut deal = None;
+    let mut tried = false;
     let mut why = "件名に会社名がありません".to_string();
     match &company {
-        TopicCompany::Unreadable => return Ok((
-            None,
-            "件名のかっこの中に会社名らしい文字がありますが、会社名を取り出せないため決めません"
-                .into(),
-        )),
-        TopicCompany::Name(c) => (deal, why) = find_deal_by_company(client, c, &date).await?,
+        TopicCompany::Unreadable => {
+            return Ok((
+                None,
+                "件名に会社名らしい文字がありますが、会社名を取り出せないため決めません".into(),
+            ))
+        }
+        TopicCompany::Name(c) => {
+            if !tried {
+                reads.hubspot_tried += 1;
+                tried = true;
+            }
+            (deal, why) = find_deal_by_company(client, c, &date).await?
+        }
         TopicCompany::None if generic && s(r, "found_by") != "summary" => {
             // 個人の会議室の名前に初回の言葉を足した件名は、#31 と同じく件名の文字で探す
             let c = company_from_topic(&topic_without_first_words(&topic));
             if !c.is_empty() {
+                if !tried {
+                    reads.hubspot_tried += 1;
+                    tried = true;
+                }
                 (deal, why) = find_deal_by_company(client, &c, &date).await?;
             }
         }
@@ -1850,6 +1913,10 @@ pub async fn link_meeting(
         };
         (format!("{topic} {summary}"), String::new())
     };
+    // HubSpot を読んだ会議を 1 回だけ数える (全部読めなければ run を失敗にする)
+    if !tried {
+        reads.hubspot_tried += 1;
+    }
     let (found, why2) = find_deal_by_host(client, &host, &date, &text, &topic_for_match).await?;
     Ok(match found {
         Some(d) => (Some(d), why2),
@@ -1955,6 +2022,13 @@ pub struct RunOutcome {
     pub meeting_not_found: usize,
     /// 件名に手がかりの無い会議で、要約が 404 だった数 (要約が無いのか読めないのかは見分けられない)
     pub summary_not_found_no_hint: usize,
+    /// 会議の一覧を読もうとした人の数
+    pub users_attempted: usize,
+    /// 会議の一覧を読めた人の数 (0 人なら `run` は失敗を返す)
+    pub lists_read: usize,
+    /// HubSpot で取引を探した会議の数と、そのうち HubSpot を読めなかった数 (全部なら `run` は失敗を返す)
+    pub hubspot_tried: usize,
+    pub hubspot_failed: usize,
 }
 
 /// 組を古い会議から並べ、同じ取引の 2 組目以降に、先に読む組の会議の日を付ける。
@@ -2041,6 +2115,112 @@ pub async fn collect_meetings<G: ZoomGet>(
     }
 }
 
+/// `run` を失敗として返すとき。`outcome` にはそこまでに分かったこと (`zoom_misses` など) が入る。
+/// 呼ぶ側は失敗でも `outcome.zoom_misses` を次の回に渡す
+#[derive(Debug)]
+pub struct RunFailed {
+    pub reason: String,
+    pub outcome: RunOutcome,
+}
+
+/// `find_and_link` の結果
+pub struct Linked {
+    /// 初回MTGらしい回
+    pub cands: Vec<Value>,
+    /// 回の UUID → (決まった取引, 理由)
+    pub links: std::collections::HashMap<String, (Option<Value>, String)>,
+    /// 数と読めなかったところを入れた結果 (`results`・`skipped` はまだ空)
+    pub out: RunOutcome,
+}
+
+/// 読めなかった会議の一覧の状態を、人数つきで並べる (例: 「401 が 3 人・429 が 1 人」)
+fn list_status_counts(misses: &[ZoomMiss]) -> String {
+    let mut by: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    for m in misses.iter().filter(|m| m.kind == "meeting_list") {
+        by.entry(m.status.clone())
+            .or_default()
+            .insert(m.user_id.clone());
+    }
+    by.iter()
+        .map(|(st, us)| format!("{st} が {} 人", us.len()))
+        .collect::<Vec<_>>()
+        .join("・")
+}
+
+/// 会議を見つけて取引を決めるまで (`run` の前半。読み取りだけ)。
+/// 読もうとした人がいるのに会議の一覧を読めた人が 0 人のとき、HubSpot で取引を探した会議が全部 HubSpot を
+/// 読めなかったときは、静かな日と見分けがつかないので失敗として返す (2026-12-25 PR #740 のレビュー)
+pub async fn find_and_link<G: ZoomGet>(
+    client: &HubSpotClient,
+    z: &G,
+    users: &[Value],
+    ledger_rows: &[Value],
+    today: NaiveDate,
+    carry: &[ZoomMiss],
+) -> Result<Linked, Box<RunFailed>> {
+    let Collected {
+        mut rows,
+        mut reads,
+        kept,
+        gave_up,
+    } = collect_meetings(z, users, today, carry).await;
+    let outcome =
+        |reads: &mut Reads, rows: usize, first: usize, gave_up: Vec<ZoomMiss>| RunOutcome {
+            held: rows,
+            first,
+            zoom_misses: carry_forward(&kept, std::mem::take(&mut reads.misses)),
+            zoom_gave_up: gave_up,
+            list_not_found: reads.list_not_found,
+            meeting_not_found: reads.meeting_not_found,
+            summary_not_found_no_hint: reads.summary_not_found_no_hint,
+            users_attempted: reads.users_attempted,
+            lists_read: reads.lists_read,
+            hubspot_tried: reads.hubspot_tried,
+            hubspot_failed: reads.hubspot_failed,
+            ..Default::default()
+        };
+    if reads.users_attempted > 0 && reads.lists_read == 0 {
+        let mut statuses = list_status_counts(&reads.misses);
+        if reads.list_not_found > 0 {
+            if !statuses.is_empty() {
+                statuses.push('・');
+            }
+            statuses.push_str(&format!("404 が {} 人", reads.list_not_found));
+        }
+        return Err(Box::new(RunFailed {
+            reason: format!(
+                "会議の一覧を読めた人が 0 人でした (読もうとした {} 人。{statuses})",
+                reads.users_attempted
+            ),
+            outcome: outcome(&mut reads, rows.len(), 0, gave_up),
+        }));
+    }
+    merge_ledger(&mut rows, ledger_rows);
+    let cands = first_candidates(z, &rows, &mut reads).await;
+    let mut links: std::collections::HashMap<String, (Option<Value>, String)> = Default::default();
+    for c in &cands {
+        let l = match link_meeting(client, z, c, &mut reads).await {
+            Ok(l) => l,
+            Err(e) => {
+                reads.hubspot_failed += 1;
+                (None, format!("取引を探せませんでした ({e})"))
+            }
+        };
+        links.insert(s(c, "uuid"), l);
+    }
+    let out = outcome(&mut reads, rows.len(), cands.len(), gave_up);
+    if out.hubspot_tried > 0 && out.hubspot_failed == out.hubspot_tried {
+        return Err(Box::new(RunFailed {
+            reason: format!(
+                "HubSpot で取引を探した {} 回が、全部 HubSpot を読めませんでした",
+                out.hubspot_tried
+            ),
+            outcome: out,
+        }));
+    }
+    Ok(Linked { cands, links, out })
+}
+
 /// 直近 7 日に開いた初回MTGを、録画の有無を問わず読む (読み取りだけ。書く口は `write_gate` で止まる)。
 /// `users` は `ledger::list_users` で絞った人、`ledger_rows` は録画の台帳 (社内MTG を外すのに使う)、
 /// `carry` は前の回の `RunOutcome::zoom_misses` (読めなかった会議・回だけをもう一度読む)。
@@ -2053,32 +2233,12 @@ pub async fn run(
     ledger_rows: &[Value],
     today: NaiveDate,
     carry: &[ZoomMiss],
-) -> RunOutcome {
-    let Collected {
-        mut rows,
-        mut reads,
-        kept,
-        gave_up,
-    } = collect_meetings(z, users, today, carry).await;
-    merge_ledger(&mut rows, ledger_rows);
-    let cands = first_candidates(z, &rows, &mut reads).await;
-    let mut links: std::collections::HashMap<String, (Option<Value>, String)> = Default::default();
-    for c in &cands {
-        let l = link_meeting(client, z, c, &mut reads)
-            .await
-            .unwrap_or_else(|e| (None, format!("取引を探せませんでした ({e})")));
-        links.insert(s(c, "uuid"), l);
-    }
-    let mut out = RunOutcome {
-        held: rows.len(),
-        first: cands.len(),
-        zoom_misses: carry_forward(&kept, std::mem::take(&mut reads.misses)),
-        zoom_gave_up: gave_up,
-        list_not_found: reads.list_not_found,
-        meeting_not_found: reads.meeting_not_found,
-        summary_not_found_no_hint: reads.summary_not_found_no_hint,
-        ..Default::default()
-    };
+) -> Result<RunOutcome, Box<RunFailed>> {
+    let Linked {
+        cands,
+        links,
+        mut out,
+    } = find_and_link(client, z, users, ledger_rows, today, carry).await?;
     let deal_id = |r: &Value| match links.get(&s(r, "uuid")) {
         Some((Some(d), _)) => Some(s(d, "id")),
         _ => None,
@@ -2149,7 +2309,7 @@ pub async fn run(
         }
         out.results.push(r);
     }
-    out
+    Ok(out)
 }
 
 async fn has_transcript_now(z: &ledger::Z<'_>, group: &[&Value]) -> bool {
@@ -2613,12 +2773,15 @@ mod tests {
             (m.from.as_str(), m.to.as_str()),
             ("2026-01-14", "2026-01-20")
         );
+        // 429 と 401 を見分けられるよう、状態の数を残す
+        assert_eq!(m.status, "429");
         assert_eq!(reads.list_not_found, 1);
         assert_eq!(reads.meeting_not_found, 1);
+        assert_eq!((reads.users_attempted, reads.lists_read), (3, 1));
     }
 
     #[tokio::test]
-    async fn 同じ失敗が15晩続いても期間は伸びず14日であきらめる() {
+    async fn 同じ失敗が15晩続いても間の日を抜かさず14日であきらめる() {
         let l1 = list_path("u1");
         let z = FakeZoom::new(vec![
             (&l1, Ok((200, meetings(&[("m9", 8, "サンプル商事 定例")])))),
@@ -2648,23 +2811,24 @@ mod tests {
             assert_eq!(carry.len(), 1, "{night} 晩目");
             if night < 14 {
                 assert!(c.gave_up.is_empty(), "{night} 晩目にあきらめた");
-                // 期間と最初に失敗した日は、最初の晩のまま
+                // 始まりと最初に失敗した日は最初の晩のまま。終わりだけ最後に失敗した日 (今夜) まで伸びるので、
+                // 8 晩以上続いても間の日が抜けない
                 assert_eq!(
                     (
                         carry[0].from.as_str(),
                         carry[0].to.as_str(),
                         carry[0].first_failed.as_str()
                     ),
-                    ("2025-12-26", "2026-01-01", "2026-01-01"),
+                    ("2025-12-26", today.to_string().as_str(), "2026-01-01"),
                     "{night} 晩目"
                 );
             } else {
-                // 15 晩目 (最初に失敗してから 14 日) であきらめる。あきらめた記録も最初の期間のまま
+                // 15 晩目 (最初に失敗してから 14 日) であきらめる。終わりは最後に失敗した 14 晩目
                 assert_eq!(c.gave_up.len(), 1);
                 let g = &c.gave_up[0];
                 assert_eq!(
                     (g.from.as_str(), g.to.as_str(), g.first_failed.as_str()),
-                    ("2025-12-26", "2026-01-01", "2026-01-01")
+                    ("2025-12-26", "2026-01-14", "2026-01-01")
                 );
                 // その晩も読めなければ、新しい失敗として残る
                 assert_eq!(carry[0].first_failed, "2026-01-15");
@@ -2794,11 +2958,8 @@ mod tests {
         let right = deal("2", "株式会社サンプル急便＿東センター", "2026-01-08");
         let (d, _) = choose_by_host(&[other, right], "2026-01-19", &text, topic);
         assert_eq!(d.unwrap()["id"], json!("2"));
-        // かっこの中に文字が残るのに会社名を取り出せなければ決めない
-        assert_eq!(
-            topic_company("【初回MTG】（山田氏）"),
-            TopicCompany::Unreadable
-        );
+        // かっこの中に人の名前だけでも、会社名があるものとして扱う (要約の文で探さない)
+        assert_ne!(topic_company("【初回MTG】（山田氏）"), TopicCompany::None);
         // かっこの中が会議の呼び方だけなら、会社名は無い
         assert_eq!(topic_company("【初回MTG】"), TopicCompany::None);
         assert_eq!(
@@ -2893,5 +3054,140 @@ mod tests {
                 ("new", Some("2026-01-19 10:00".to_string())),
             ]
         );
+    }
+
+    // ---- 2026-12-25 PR #740 の 3 回目のレビュー (名前は作り物)
+
+    #[test]
+    fn 文字が残る件名は会社名があるものとして扱う() {
+        let other = deal("1", "株式会社テスト物流＿本社", "2026-01-08");
+        // レビューの表の 6 つの件名。どれも要約に出た別の会社 (テスト物流) には決まらない
+        for (topic, company) in [
+            ("サンプル急便様 初回MTG", "サンプル急便"),
+            ("【初回MTG】サンプル急便様", "サンプル急便"),
+            ("サンプル急便さん 初回打ち合わせ", "サンプル急便"),
+            ("【サンプル急便様 初回MTG", "サンプル急便"),
+            ("【サンプル急便様】初回MTG", "サンプル急便"),
+            ("株式会社サンプル急便 初回MTG", "株式会社サンプル急便"),
+        ] {
+            assert_eq!(
+                topic_company(topic),
+                TopicCompany::Name(company.into()),
+                "{topic}"
+            );
+            let text = format!("{topic} テスト物流様の事例を紹介した");
+            let (d, why) = choose_by_host(std::slice::from_ref(&other), "2026-01-19", &text, topic);
+            assert!(d.is_none(), "{topic}: {why}");
+        }
+        // 敬称なし・人の名前だけ・英字の社名・全角と半角の混在も、会社名がある側に倒す
+        for topic in [
+            "サンプル急便 初回MTG",
+            "山田 初回MTG",
+            "山田様 初回MTG",
+            "Sample Logistics 初回MTG",
+            "ＡＢＣ物流様　初回ＭＴＧ",
+            "サンプル急便 初回MTG 11/20 10:00〜 30分",
+        ] {
+            assert_ne!(topic_company(topic), TopicCompany::None, "{topic}");
+        }
+        assert_eq!(
+            topic_company("ＡＢＣ物流様　初回ＭＴＧ"),
+            TopicCompany::Name("ABC物流".into())
+        );
+        // 決まった語・日時・記号・敬称だけなら、会社名は無い (要約の文で探してよい)
+        for topic in [
+            "【初回MTG】",
+            "初回MTG 11/20 10:00〜 30分",
+            "【初回お打ち合わせ】(Web)",
+            "キックオフ（水）",
+            "初回 Zoom ミーティング",
+            "【初回面談】様",
+        ] {
+            assert_eq!(topic_company(topic), TopicCompany::None, "{topic}");
+        }
+    }
+
+    /// 使えない番地の HubSpot (読むと必ず失敗する)
+    fn dead_hubspot() -> HubSpotClient {
+        let opts = crate::hubspot::ClientOptions {
+            timeout: Duration::from_secs(2),
+            max_retries: 0,
+            retry_base_delay: Duration::from_millis(1),
+            search_min_interval: Duration::from_millis(1),
+            rate_limited_min_wait: Duration::from_millis(1),
+        };
+        HubSpotClient::new("tok".into(), "http://127.0.0.1:1", opts).unwrap()
+    }
+
+    #[tokio::test]
+    async fn 一覧を読めた人が0人ならrunは失敗を返す() {
+        let (l1, l2) = (list_path("u1"), list_path("u2"));
+        let z = FakeZoom::new(vec![(&l1, Err("http 401")), (&l2, Err("http 429"))]);
+        let today = NaiveDate::from_ymd_opt(2026, 1, 20).unwrap();
+        let err = find_and_link(
+            &dead_hubspot(),
+            &z,
+            &[user("u1"), user("u2")],
+            &[],
+            today,
+            &[],
+        )
+        .await
+        .err()
+        .expect("失敗を返す");
+        assert!(err.reason.contains("読めた人が 0 人"), "{}", err.reason);
+        assert!(
+            err.reason.contains("401 が 1 人") && err.reason.contains("429 が 1 人"),
+            "{}",
+            err.reason
+        );
+        assert_eq!(
+            (err.outcome.users_attempted, err.outcome.lists_read),
+            (2, 0)
+        );
+        // 失敗でも、次の回に読み直すところは残す
+        assert_eq!(err.outcome.zoom_misses.len(), 2);
+        // 全員が 404 のときも失敗
+        let z = FakeZoom::new(vec![(&l1, Ok((404, json!({}))))]);
+        let err = find_and_link(&dead_hubspot(), &z, &[user("u1")], &[], today, &[])
+            .await
+            .err()
+            .expect("失敗を返す");
+        assert!(err.reason.contains("404 が 1 人"), "{}", err.reason);
+        // 読もうとした人がいなければ失敗にしない
+        let z = FakeZoom::new(vec![]);
+        assert!(find_and_link(&dead_hubspot(), &z, &[], &[], today, &[])
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn hubspotが全部だめならrunは失敗を返す() {
+        let l1 = list_path("u1");
+        let z = FakeZoom::new(vec![
+            (
+                &l1,
+                Ok((200, meetings(&[("m1", 8, "サンプル商事 初回MTG")]))),
+            ),
+            (
+                "/past_meetings/m1/instances",
+                Ok((200, instances(&[("uu1", "2026-01-19T01:00:00Z")]))),
+            ),
+        ]);
+        let today = NaiveDate::from_ymd_opt(2026, 1, 20).unwrap();
+        let err = find_and_link(&dead_hubspot(), &z, &[user("u1")], &[], today, &[])
+            .await
+            .err()
+            .expect("失敗を返す");
+        assert!(
+            err.reason.contains("全部 HubSpot を読めませんでした"),
+            "{}",
+            err.reason
+        );
+        assert_eq!(
+            (err.outcome.hubspot_tried, err.outcome.hubspot_failed),
+            (1, 1)
+        );
+        assert_eq!(err.outcome.first, 1);
     }
 }
