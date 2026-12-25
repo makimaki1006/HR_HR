@@ -619,6 +619,9 @@ pub struct MinutesOutcome {
     pub results: Vec<Value>,
     /// 読めなかった録画 (録画 → 理由)
     pub failures: Vec<(String, String)>,
+    /// 読めなかった録画のうち、答えは返ってきたのに使えなかったもの (切れた・形が合わない)。
+    /// 読めなかった夜の回数に数えるのはこれだけ (`tries.rs`)。MiniMax 側の都合で終わったものは入らない
+    pub counted: HashSet<String>,
     pub vtt: Vec<Vtt>,
     /// 読まなかった理由 → 数
     pub skipped: Vec<(String, u64)>,
@@ -674,6 +677,31 @@ fn opts_for(model: &str) -> CallOpts {
         ),
         stop_on_cut: false,
     }
+}
+
+/// 議事の読み方の印 (モデル・考える量・受け取り方・読み直すモデル・厳しい決まり)。
+/// 読めなかった夜の回数は、この印が同じあいだだけ数える。設定を替えると印が変わり、読めないとした議事も 0 から数え直す (`tries.rs`)。
+/// `default_model` は `CONSULTING_MTG_MODEL` が無いときに使うモデル (通話・メールと同じ)
+pub fn plan_mark(default_model: &str) -> String {
+    let p = model_plan();
+    let one = |o: &CallOpts| {
+        format!(
+            "{}/{}/{}",
+            o.model.as_deref().unwrap_or(default_model),
+            o.effort.as_deref().unwrap_or("-"),
+            match o.stream {
+                Some(true) => "stream",
+                Some(false) => "whole",
+                None => "-",
+            }
+        )
+    };
+    format!(
+        "main={};cut={};strict={}",
+        one(&p.main),
+        p.cut.as_ref().map(one).unwrap_or_else(|| "-".into()),
+        u8::from(super::strict::enabled())
+    )
 }
 
 /// 議事のモデルの設定 (`CONSULTING_MTG_MODEL`・`CONSULTING_MTG_CUT_MODEL`)
@@ -753,7 +781,8 @@ async fn ask_planned(
 
 pub(crate) enum One {
     Done(Box<Value>, Option<Capture>, Vtt),
-    Failed(String, String, Option<Capture>, Vtt),
+    /// 読めなかった (録画, 理由, 試しの記録, 文字起こしの状態, 答えは返ったのに使えなかったか = 回数に数えるか)
+    Failed(String, String, Option<Capture>, Vtt, bool),
     Skipped(String, Option<Vtt>),
     Stopped(String),
 }
@@ -849,7 +878,14 @@ async fn one(
         })
     };
     let Some(mut res) = reply.obj else {
-        return One::Failed(uuid.clone(), "LLM応答なし".into(), cap(None, &prompt), vtt);
+        // 理由の文は Python と同じ。回数に数えるのは、答えが返ったのに使えなかったときだけ
+        return One::Failed(
+            uuid.clone(),
+            "LLM応答なし".into(),
+            cap(None, &prompt),
+            vtt,
+            reply.answered,
+        );
     };
     let captured = cap(Some(&res), &prompt);
     if rule {
@@ -865,7 +901,13 @@ async fn one(
     }
     let why = broken_reason(&res);
     if !why.is_empty() {
-        return One::Failed(uuid, format!("壊れた出力が続いた({why})"), captured, vtt);
+        return One::Failed(
+            uuid,
+            format!("壊れた出力が続いた({why})"),
+            captured,
+            vtt,
+            true,
+        );
     }
     let elapsed = (t1.elapsed().as_secs_f64() * 10.0).round() / 10.0;
     for (k, v) in [
@@ -978,7 +1020,10 @@ where
                 out.capture.extend(c);
                 out.vtt.push(vtt);
             }
-            One::Failed(u, why, c, vtt) => {
+            One::Failed(u, why, c, vtt, counted) => {
+                if counted {
+                    out.counted.insert(u.clone());
+                }
                 out.failures.push((u, why));
                 out.capture.extend(c);
                 out.vtt.push(vtt);

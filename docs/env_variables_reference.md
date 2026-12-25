@@ -434,7 +434,7 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | `CONSULTING_MTG_MODEL` | 未設定 (`MINIMAX_MODEL` と同じ) | 議事 (MTG の内容) だけモデルを替える。M3 以外は採用の進捗の数の決まりと検査を足す |
 | `CONSULTING_MTG_CUT_MODEL` | 未設定 (使わない) | 答えが上限で切れた議事だけ、このモデルで読み直す。入れたときは、ふだんのモデルが 1 回切れた所で 2 回目からこのモデルに回す |
 | `CONSULTING_MTG_NEWEST_FIRST` | 未設定 (古い順) | `1` で、たまった議事を新しい順に読む。その夜の新しい録画はどちらでも先に読む |
-| `CONSULTING_MTG_GIVE_UP_TRIES` | `3` | 何夜続けて読めなかった議事を読み直さないとするか。読み直さない議事は `CS_メタ` の「読めない議事」に出す (消さない) |
+| `CONSULTING_MTG_GIVE_UP_TRIES` | `3` | MiniMax の答えが使えなかった夜 (切れた・形が合わない) が何回 (続けてでなくてよい) になったら、その議事を読み直さないとするか。401・402・429・通信の失敗・枠の停止・時間切れの夜は数えない。読み直さない議事は `CS_メタ` の「読めない議事」に出す (消さない)。議事の読み方の設定を替えると 0 から数え直す |
 | `CONSULTING_MTG_STREAM` / `CONSULTING_MTG_REASONING_EFFORT` | `1` / `low` | 議事を M3 以外で読むときの受け取り方と考える量 |
 | `CONSULTING_MTG_STRICT` | 未設定 | `1` で議事のあいさつだけの契約判定と欄の名前の書き違いを止める |
 | `CONSULTING_CALL_LIMIT` / `CONSULTING_CALL_WORKERS` | `395` / `8` | 通話の要約の 1 晩の件数と並列 |

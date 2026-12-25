@@ -986,7 +986,12 @@ pub async fn build(
         let t = mtg_tries
             .as_ref()
             .or_else(|| prev_extra.get(mtg::tries::STATE_KEY));
-        mtg::tries::meta_text(&mtg::tries::parse(t), mtg::tries::give_up_after())
+        let plan = mtg::minutes::plan_mark(
+            mm.as_ref()
+                .map(|m| m.model.as_str())
+                .unwrap_or(crate::consulting_sync::ai::DEFAULT_MODEL),
+        );
+        mtg::tries::meta_text(&mtg::tries::parse(t), mtg::tries::give_up_after(), &plan)
     });
     drop(c4);
     let prev_meta = previous.tables.remove(META);
@@ -2498,6 +2503,7 @@ mod tests {
                 &today,
                 &t,
                 3,
+                "p",
             );
             let todo: Vec<cs::Call> = calls
                 .iter()
@@ -2540,7 +2546,8 @@ mod tests {
                             tokio::time::sleep(u * 11).await;
                         } else {
                             tokio::time::sleep(u * 30).await;
-                            return mn::One::Failed(id, "LLM応答なし".into(), None, vtt);
+                            // 答えは返ったが使えなかった (回数に数える)
+                            return mn::One::Failed(id, "LLM応答なし".into(), None, vtt, true);
                         }
                         mn::One::Done(Box::new(json!({"uuid": id})), None, vtt)
                     },
@@ -2565,7 +2572,7 @@ mod tests {
                 .iter()
                 .map(|r| r["uuid"].as_str().unwrap().to_string())
                 .collect();
-            tries::update(&mut t, &today, &ok, &mo.failures);
+            tries::update(&mut t, &today, "p", &ok, &mo.failures, &mo.counted);
             mtg_done.extend(ok);
             for r in &co.rows {
                 call_done.insert(r["call_id"].as_str().unwrap().to_string());
@@ -2589,7 +2596,7 @@ mod tests {
                     readable_left
                 },
                 unreadable_left: if cut_model { 0 } else { bad_total - bad_done },
-                gave_up: tries::gave_up(&t, 3).len(),
+                gave_up: tries::gave_up(&t, 3, "p").len(),
                 call_left: calls.len() - call_done.len(),
             };
             let finished = night.readable_left == 0 && night.call_left == 0;

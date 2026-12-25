@@ -718,10 +718,12 @@ pub async fn build_c4(
             minutes::newest_first(),
         );
         // その夜の新しい録画を先に読み、たまった録画は残りの時間で読む。前に読めなかった録画は最後に回し、
-        // 決めた回数続けて読めなかった録画は読み直さない (`tries.rs`)
+        // 今の読み方で決めた回数 (別々の夜) 答えが使えなかった録画は読み直さない (`tries.rs`)
         let mut tries = tries::parse(Some(&input.mtg_tries));
         let give_up = tries::give_up_after();
-        let (targets, gave_up) = tries::order(targets, &input.since.to_string(), &tries, give_up);
+        let plan = minutes::plan_mark(&run.mm.model);
+        let (targets, gave_up) =
+            tries::order(targets, &input.since.to_string(), &tries, give_up, &plan);
         out.stats
             .insert("MTG の内容を読む対象".into(), targets.len().to_string());
         if gave_up > 0 {
@@ -752,7 +754,14 @@ pub async fn build_c4(
         }
         // 読めた分を足す (Python は終わった順に追記する)
         let ok: HashSet<String> = mo.results.iter().map(|r| s(r, "uuid")).collect();
-        tries::update(&mut tries, &today.to_string(), &ok, &mo.failures);
+        tries::update(
+            &mut tries,
+            &today.to_string(),
+            &plan,
+            &ok,
+            &mo.failures,
+            &mo.counted,
+        );
         out.mtg_tries = Some(tries::to_value(&tries));
         extracted_next.extend(mo.results);
         // 読めなかった録画 (読めたものは除く。Python の `extract_failures.json`)
