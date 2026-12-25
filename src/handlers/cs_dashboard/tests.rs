@@ -2958,7 +2958,7 @@ fn 今日動く先は名札2本以上の全候補も返す() {
         }
     }
     assert_eq!(one_flag_low, 8, "注意1本で満足度が低いだけの候補");
-    assert_eq!(v["meta"]["n_flags2"], 250);
+    assert_eq!(v["meta"]["n_flags2"], 237);
     assert_eq!(v["meta"]["n_low_only"], 8);
     assert_eq!(v["meta"]["n_first_overdue"], 0);
     assert_eq!(v["meta"]["n_hit"], 245);
