@@ -47,7 +47,7 @@
           <option value="時給">時給</option>
         </select>
       </div>
-      <button id="jm-search-btn" onclick="postingMap.search()"
+      <button id="jm-search-btn" disabled onclick="postingMap.search()"
               class="bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium rounded px-4 py-1.5 transition-colors">
         🔍 検索
       </button>
@@ -508,6 +508,10 @@
   <div id="jm-main-container" class="flex gap-0" style="height: calc(100vh - 420px); min-height: 400px;">
     <!-- 地図 -->
     <div id="jm-map-container" class="flex-1 relative rounded-l-lg overflow-hidden border border-gray-700" style="min-width: 300px;">
+      <div id="jm-map-error" hidden class="p-4" role="alert">
+        <p>地図を読み込めませんでした。通信状況を確認してください。</p>
+        <button type="button" class="text-blue-300 underline" onclick="postingMap.init()">地図を再読み込み</button>
+      </div>
       <div id="jm-map" style="width:100%; height:100%; z-index:1;"></div>
       <!-- SVG接続線レイヤー -->
       <svg id="jm-connection-svg" style="position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;z-index:999;"></svg>
@@ -645,10 +649,10 @@
     border-top-color: #475569 !important;
   }
 </style>
-<script src="/static/js/laborflow.js?v=3"></script>
-<script src="/static/js/postingmap.js?v=5"></script>
+<script src="/static/js/laborflow.js?v=4"></script>
+<script src="/static/js/postingmap.js?v=6" onload="if (this.isConnected) postingMap.init()"></script>
 <script src="/static/js/companymap.js?v=3"></script>
-<script src="/static/js/choropleth_overlay.js?v=1" defer></script>
+<script src="/static/js/choropleth_overlay.js?v=2" onload="if (this.isConnected) choroplethOverlay.init()"></script>
 <script>
   function toggleJobmapFullscreen() {
     var wrap = document.querySelector('#tab-content > div > div.space-y-4') ||
@@ -675,9 +679,7 @@
     if (breadcrumb) breadcrumb.style.display = isFs ? 'none' : '';
     if (mainEl) mainEl.style.padding = isFs ? '0' : '';
 
-    if (typeof postingMap !== 'undefined') {
-      setTimeout(function() { postingMap.init(); }, 100);
-    }
+    if (window.__jmMap) window.__jmMap.invalidateSize();
   }
   document.addEventListener('keydown', function(e) {
     if (e.key === 'Escape') {
@@ -685,57 +687,6 @@
       if (wrap) toggleJobmapFullscreen();
     }
   });
-
-  // 初期化（HTMX タブ切り替え・DOMContentLoaded 両対応）
-  // 2026-05-15: token guard で前 swap の retry chain を無効化 (Map double init 修正)
-  (function() {
-    // 既存 retry chain があれば clearTimeout、新規 token で前回呼出しを invalidate
-    if (window.__jmTryInitToken) { try { clearTimeout(window.__jmTryInitToken); } catch (_) {} }
-    var myToken = {};
-    window.__jmTryInitGuard = myToken;
-    var maxRetries = 10;
-    var retryCount = 0;
-    function tryInit() {
-      // 前 swap 由来の古い chain は guard 不一致で即 return
-      if (window.__jmTryInitGuard !== myToken) return;
-      if (typeof postingMap !== 'undefined' && document.getElementById('jm-map')) {
-        postingMap.init();
-        // Leaflet マップインスタンスへの参照を DOM 要素に設定
-        // choropleth_overlay.js がマップにアクセスするためのフォールバック
-        setTimeout(function() {
-          if (window.__jmTryInitGuard !== myToken) return;
-          var el = document.getElementById('jm-map');
-          if (el && typeof L !== 'undefined' && !el.__choroplethMapRef) {
-            // el._leaflet_id がある場合、Leaflet 内部のマップ参照を探す
-            for (var key in el) {
-              if (!el.hasOwnProperty(key)) continue;
-              try {
-                var v = el[key];
-                if (v && typeof v === 'object' && typeof v._zoom !== 'undefined' && typeof v.addLayer === 'function') {
-                  el.__choroplethMapRef = v;
-                  break;
-                }
-              } catch(e) {}
-            }
-          }
-          // choroplethOverlay の初期化
-          if (typeof choroplethOverlay !== 'undefined' && choroplethOverlay.init) {
-            choroplethOverlay.init();
-          }
-        }, 200);
-        return;
-      }
-      retryCount++;
-      if (retryCount < maxRetries) {
-        window.__jmTryInitToken = setTimeout(tryInit, 100 * retryCount);
-      }
-    }
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', tryInit);
-    } else {
-      window.__jmTryInitToken = setTimeout(tryInit, 100);
-    }
-  })();
 
   // 都道府県選択時に地域統計をロード
   // Note: Server-rendered HTML (pre-escaped, XSS safe) inserted via HTMX pattern
@@ -771,6 +722,7 @@
 
   // セッション選択済み都道府県・市区町村がある場合、自動で地図をロード
   (function autoLoadFromSession() {
+    var mapElement = document.getElementById('jm-map');
     var sessionPref = '{{PREFECTURE}}';
     var sessionMuni = '{{MUNICIPALITY}}';
     if (!sessionPref) return;
@@ -796,6 +748,7 @@
       fetch('/api/jobmap/municipalities?prefecture=' + encodeURIComponent(sessionPref))
         .then(function(r) { return r.text(); })
         .then(function(html) {
+          if (!mapElement.isConnected) return;
           var muniSel = document.getElementById('jm-muni');
           if (!muniSel) return;
           muniSel.innerHTML = '<option value="">-- 市区町村 --</option>' + html;
@@ -807,14 +760,11 @@
             }
           }
           // 地図検索を自動実行（マップ初期化完了を待つ）
-          function trySearch() {
-            if (typeof postingMap !== 'undefined' && window.__jmMap) {
-              postingMap.search();
-            } else {
-              setTimeout(trySearch, 300);
-            }
+          if (window.__jmMap && window.__jmMap.getContainer() === mapElement) {
+            postingMap.search();
+          } else {
+            mapElement.addEventListener('jobmap:ready', function() { postingMap.search(); }, {once: true});
           }
-          setTimeout(trySearch, 500);
         });
     }
   })();
