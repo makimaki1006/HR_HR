@@ -4,4 +4,12 @@ export type ReminderMail = { date: string,
 /**
  * `sent`（弊社が送った）/ `received`（受けた）
  */
-direction: string, kind: string, subject: string, link: string | null, };
+direction: string, kind: string, 
+/**
+ * 件名（担当と管理者でない人には空。[`hide_mail_subjects`]）。
+ */
+subject: string, 
+/**
+ * 件名を外したか（担当と管理者でない人）。
+ */
+subject_hidden: boolean, link: string | null, };

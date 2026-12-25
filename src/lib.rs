@@ -823,6 +823,11 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             "/api/admin/crm-stage-rules-drift",
             get(crm::stage_rules::api_stage_rules_drift),
         )
+        // 裏の処理の起動時の読み取りが、やり直している最中・止まっていないか (`bg_retry`。エラーの文は返さない)
+        .route(
+            "/api/admin/background-tasks",
+            get(bg_retry::api_admin_background_tasks),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_admin_mw,
@@ -994,6 +999,9 @@ pub fn build_app(state: Arc<AppState>) -> Router {
             crm::applicant_calendar::ApplicantCalendar::global(state.audit.clone()),
             crm::rbac::CrmAccess::from_env(),
         ))
+        // 商談メモの保留の録画の取引を人が選ぶ (/api/admin/deal-note/holds*)。管理者だけ。
+        // 認可は各ハンドラ (CRM と同じ + 管理者だけ)、書き込みの CSRF も各ハンドラで行う
+        .merge(deal_note::holds::router(crm::rbac::CrmAccess::from_env()))
         .merge(protected_routes)
         .merge(admin_routes)
         .merge(jobgen_routes)

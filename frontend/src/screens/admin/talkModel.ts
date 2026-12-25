@@ -9,6 +9,7 @@ import type { TalkApoRanks } from '../../generated/TalkApoRanks';
 import type { TalkPersonRow } from '../../generated/TalkPersonRow';
 import type { TalkSummaryResponse } from '../../generated/TalkSummaryResponse';
 import type { TalkApoResponse } from '../../generated/TalkApoResponse';
+import type { BgTaskStatus } from '../../generated/BgTaskStatus';
 
 // ------------------------------------------------------------ 期間 (JST、週は月曜始まり)
 
@@ -99,6 +100,22 @@ export function fmtCallTime(rfc3339: string): string {
   if (Number.isNaN(d.getTime())) return rfc3339;
   const p = Object.fromEntries(dtFmt.formatToParts(d).map(x => [x.type, x.value]));
   return `${p.month ?? ''}/${p.day ?? ''} ${p.hour ?? ''}:${p.minute ?? ''}`;
+}
+
+/**
+ * 判定の裏の処理が起動時の読み取りに続けて失敗し、止まっているときの 1 行。
+ * 止まっていなければ (項目が無い・空・やり直し中だけ) null で、画面には何も出さない。
+ * やり直し中は管理者の口 (/api/admin/background-tasks) だけで見る。
+ */
+export function workerProblemText(problems: BgTaskStatus[] | undefined): string | null {
+  const stuck = (problems ?? []).filter(p => p.state === 'stuck');
+  const worst = stuck.sort((a, b) => b.failures - a.failures)[0];
+  if (worst === undefined) return null;
+  const lastOk = worst.last_ok_at === null
+    ? 'この起動では、まだ一度も動き始めていません。'
+    : `最後に動き始めたのは ${fmtCallTime(worst.last_ok_at)} です。`;
+  const since = worst.failing_since === null ? '' : `${fmtCallTime(worst.failing_since)} から`;
+  return `判定の裏の処理が動いていません（${since}データベースを続けて ${String(worst.failures)} 回読めず、10 分おきにやり直しています）。その間、新しい電話の判定は進みません。${lastOk}管理者に知らせてください。`;
 }
 
 export function fmtSeconds(sec: number): string {

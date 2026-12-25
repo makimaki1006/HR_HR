@@ -117,9 +117,8 @@ pub fn render_search_results(results: &[Row]) -> String {
         html.push_str("<div class=\"px-4 py-3 hover:bg-slate-700 cursor-pointer border-b border-slate-700/50 transition-colors\" ");
         write!(html, "hx-get=\"/api/company/profile/{}\" ", corp).unwrap();
         html.push_str("hx-target=\"#company-profile-area\" hx-swap=\"innerHTML\" ");
-        html.push_str(
-            "onclick=\"document.getElementById('company-search-results').textContent=''\">",
-        );
+        // HTMX がクリック元から詳細を要求するまで DOM に残し、候補だけを閉じる。
+        html.push_str("onclick=\"this.parentElement.hidden=true\">");
         write!(
             html,
             r##"<div class="flex justify-between items-start">

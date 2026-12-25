@@ -338,21 +338,56 @@ fn perf_by_listing(records: &[Record]) -> BTreeMap<String, (&'static str, Value)
 }
 
 /// The one company related to the deal (id, name). None when there are none or several.
+/// The name is None when only the name could not be read, so the screen can still open the company.
 async fn deal_company(
     service: &super::JobReadService,
     deal: &str,
-) -> Result<Option<(String, String)>, ReadError> {
+) -> Result<Option<(String, Option<String>)>, ReadError> {
     let companies = service.all_associations("deals", deal, "companies").await?;
     let [company] = companies.as_slice() else {
         return Ok(None);
     };
-    let records = service
+    let name = match service
         .batch("companies", std::slice::from_ref(company), &["name"])
-        .await?;
-    Ok(records
-        .first()
-        .and_then(|record| record.value("name"))
-        .map(|name| (company.clone(), name.to_owned())))
+        .await
+    {
+        Ok(records) => records
+            .first()
+            .and_then(|record| record.value("name"))
+            .map(str::to_owned),
+        Err(error) => {
+            tracing::warn!(code = error.1, "job-copy deal company name unavailable");
+            None
+        }
+    };
+    Ok(Some((company.clone(), name)))
+}
+
+/// 応募の集計に事業所を添える。読めなかったら `company_lookup_failed` を立て、覚えない
+/// (応募の集計は別に覚えているので、もう一度頼むと事業所だけを読み直す)。
+async fn with_company(service: &super::JobReadService, deal: &str, mut body: Value) -> Value {
+    let key = format!("deal-company:{deal}");
+    let found = match service.page_cache.get(&key) {
+        Some(cached) => Ok(cached),
+        None => deal_company(service, deal).await.map(|company| {
+            let value = json!(company
+                .as_ref()
+                .map(|(id, name)| json!({"id": id, "name": name})));
+            if company.is_none_or(|(_, name)| name.is_some()) {
+                service.page_cache.put(key, value.clone());
+            }
+            value
+        }),
+    };
+    body["company_lookup_failed"] = json!(found.is_err());
+    body["company"] = found.unwrap_or_else(|error| {
+        tracing::warn!(
+            code = error.1,
+            "job-copy deal company association unavailable"
+        );
+        Value::Null
+    });
+    body
 }
 
 /// 事業所の画面は求人 30 件ぶんをまとめて読む。この時間を超えた求人は「読めなかった」にする。
@@ -448,6 +483,7 @@ pub(super) async fn read(
         .as_deref()
         .and_then(|key| service.page_cache.get(key))
     {
+        let body = with_company(service, &query.deal, body).await;
         return Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(body)));
     }
     let deadline = tokio::time::Instant::now() + DEAL_DEADLINE;
@@ -519,10 +555,8 @@ pub(super) async fn read(
             entry[*key] = value.clone();
         }
     }
-    let company = deal_company(service, &query.deal).await.ok().flatten();
     let body = json!({
         "deal_id": query.deal,
-        "company": company.map(|(id, name)| json!({"id": id, "name": name})),
         "fetched_at": chrono::Utc::now().to_rfc3339(),
         "listings": listings,
         "shared_applications": shared,
@@ -532,6 +566,7 @@ pub(super) async fn read(
     if let Some(key) = cache_key {
         service.page_cache.put(key, body.clone());
     }
+    let body = with_company(service, &query.deal, body).await;
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(body)))
 }
 

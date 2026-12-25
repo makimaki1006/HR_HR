@@ -1,0 +1,87 @@
+//! 案件の本文（連絡の本文・電話の文字起こしの全文など）を、その案件の担当と管理者だけに見せるための判定。
+//! 案件管理の連絡の一覧と、コンサルKPI の案件の詳細が同じものを使う（2 つ作らない）。
+//!
+//! - 担当 = 案件管理の「自分の担当」と同じ判定。HubSpot の取引の「コンサル担当」（担当者の番号）が、
+//!   本人のメールの担当者の番号と同じ人。名前や担当の履歴では比べない（同じ名字の人・前の担当を通さないため）。
+//!   取引の担当者（営業）も含まない。
+//! - 管理者 = CRM と同じ判定（`ADMIN_EMAILS` か `accounts.role = admin`）。
+//! - 担当の情報をまだ読めていない・古すぎるときは、見せない側に倒す（[`DealAccess::Unknown`]）。
+use super::{owner_todo, JobReadService};
+use crate::{crm::rbac, AppState};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+/// 担当の情報がこれより古いときは、担当を決めない（更新の失敗が続くと、前の担当のまま残るため）。
+/// ふだんは画面の要求のときに 5 分、開く人がいない間も 30 分おきに読み直している。
+const MAX_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// この案件の本文を見られるか。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DealAccess {
+    /// 担当コンサルか管理者。
+    Full,
+    /// それ以外の社内の人。
+    Limited,
+    /// 担当の情報をまだ読めていない・古すぎる（見せない側に倒す）。
+    Unknown,
+}
+
+impl DealAccess {
+    pub(crate) fn is_full(self) -> bool {
+        self == Self::Full
+    }
+}
+
+/// 担当者の一覧を持つ案件管理の読み取り。本番で 1 つだけ登録し、案件管理の外（コンサルKPI）から使う。
+static SERVICE: OnceLock<Arc<JobReadService>> = OnceLock::new();
+
+/// 案件管理の読み取りを登録する（起動時に 1 回）。
+pub(super) fn register(service: &Arc<JobReadService>) {
+    let _ = SERVICE.set(service.clone());
+}
+
+/// 担当の情報（担当者と取引のコンサル担当）を持つ案件管理の読み取りを渡して判定する。
+pub(crate) async fn deal_access_with(
+    state: &AppState,
+    service: Option<&JobReadService>,
+    deal: &str,
+    email: &str,
+) -> DealAccess {
+    let lookup = rbac::lookup_role(state, &rbac::global_role_cache(), email, Instant::now()).await;
+    if rbac::finalize_role(lookup, email, &state.config.admin_emails).is_admin() {
+        return DealAccess::Full;
+    }
+    let Some(service) = service else {
+        return DealAccess::Unknown;
+    };
+    let view = owner_todo::view(service).await;
+    owner_access(view.snapshot.as_deref(), view.read_at, deal, email)
+}
+
+fn owner_access(
+    snapshot: Option<&owner_todo::Snapshot>,
+    read_at: Option<Instant>,
+    deal: &str,
+    email: &str,
+) -> DealAccess {
+    // 全件を読み終える前の、索引から仮に作った分には、読んだ時刻が無い。
+    let fresh = read_at.is_some_and(|at| at.elapsed() < MAX_AGE);
+    let Some(snapshot) = snapshot.filter(|s| fresh && s.complete) else {
+        return DealAccess::Unknown;
+    };
+    let query = owner_todo::OwnerQuery::default();
+    match snapshot.selection(&query, email).0 {
+        // `selection` の None は「全員」の意味（本人の担当者が無い・2 つ以上ある）なので、担当とはみなさない。
+        Some(me) if snapshot.matches(deal, query.field(), Some(&me)) => DealAccess::Full,
+        _ => DealAccess::Limited,
+    }
+}
+
+/// 登録した案件管理の読み取りで判定する（案件管理の外から呼ぶとき）。
+pub(crate) async fn deal_access(state: &AppState, deal: &str, email: &str) -> DealAccess {
+    deal_access_with(state, SERVICE.get().map(Arc::as_ref), deal, email).await
+}
+
+#[cfg(test)]
+#[path = "deal_access_tests.rs"]
+mod tests;

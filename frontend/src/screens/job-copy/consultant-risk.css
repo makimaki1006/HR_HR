@@ -80,6 +80,7 @@
 
 /* ── 見やすさ（2026-11-24）: 一覧は行を低く、札を小さく。詳細は「理由・次の予定・満了まで」を上にまとめる。 ── */
 .cr-main > header p { margin: 4px 0 0; }
+.cr-main .cr-zoom { margin: 8px 0 12px; padding: 8px 12px; border-left: 4px solid #b45309; background: #fffbeb; font-size: 13px; color: #33475b; }
 .cr-main .cr-asof { font-size: 13px; color: #52697a; }
 .cr-main .cr-scope { margin-top: 8px; color: #52697a; }
 .cr-main section + section { margin-top: 32px; }

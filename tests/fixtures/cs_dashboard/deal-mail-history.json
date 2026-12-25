@@ -117,6 +117,7 @@
       "mail_type": "応募の報告",
       "mail_id": null,
       "subject": "架空の応募報告",
+      "mail_id": null,
       "zoom_held_time": null,
       "attach": {
         "state": "own",
@@ -151,6 +152,7 @@
       "mail_type": "MTG取り下げ",
       "mail_id": null,
       "subject": "架空の取り下げ連絡",
+      "mail_id": null,
       "zoom_held_time": null,
       "attach": {
         "state": "own",
@@ -169,6 +171,7 @@
       "mail_type": "MTG候補",
       "mail_id": "fictional-candidate",
       "subject": "架空の候補連絡",
+      "mail_id": "fictional-candidate",
       "zoom_held_time": null,
       "attach": {
         "state": "own",
@@ -202,6 +205,7 @@
       "mail_type": "MTG予定",
       "mail_id": null,
       "subject": "架空の日程連絡",
+      "mail_id": null,
       "zoom_held_time": null,
       "attach": {
         "state": "own",
@@ -236,6 +240,7 @@
       "mail_type": "MTG実施",
       "mail_id": null,
       "subject": "架空の打ち合わせ報告",
+      "mail_id": null,
       "zoom_held_time": "10:00",
       "attach": {
         "state": "moved_in",
@@ -254,6 +259,7 @@
       "time": "09:00",
       "fact": true,
       "source_label": "Zoom 録画（事実）",
+      "recording_id": null,
       "subject": null,
       "host": null,
       "minutes": null,

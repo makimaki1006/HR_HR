@@ -69,13 +69,14 @@ pub(super) fn year_perf(perf: &Value, today: NaiveDate) -> Option<YearPerf> {
     (out.weeks > 0).then_some(out)
 }
 /// 道具が使う値を持っている索引か。値を足す前の控えなら false（起動時に作り直す）。
+/// 作り直しの間に差し替わった数件だけが値を持つことがあるので、実績のある求人の 1 割以上が持つかで見る。
 pub(super) fn has_tool_columns(index: &Index) -> bool {
-    let mut perfs = index
-        .records
-        .iter()
-        .filter_map(|r| r.perf.as_ref())
-        .peekable();
-    perfs.peek().is_none() || perfs.any(|p| p.year.is_some())
+    let (mut all, mut with) = (0usize, 0usize);
+    for perf in index.records.iter().filter_map(|r| r.perf.as_ref()) {
+        all += 1;
+        with += usize::from(perf.year.is_some());
+    }
+    all == 0 || with * 10 >= all
 }
 
 /// 道具が答えを出せない理由。画面にそのまま出せる文を持つ。

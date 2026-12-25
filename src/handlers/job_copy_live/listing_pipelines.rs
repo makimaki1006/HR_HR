@@ -287,15 +287,23 @@ pub(in crate::handlers::job_copy_live) async fn company_deals(
     let name_key = format!("company-name:{}", query.company);
     let name: Option<String> = match service.page_cache.get(&name_key) {
         Some(cached) => cached.as_str().map(str::to_owned),
-        None => {
-            let name = service
-                .batch("companies", std::slice::from_ref(&query.company), &["name"])
-                .await?
-                .first()
-                .and_then(|record| record.value("name").map(str::to_owned));
-            service.page_cache.put(name_key, json!(name));
-            name
-        }
+        // 名前だけが読めないときは、案件の一覧は返す (画面は「事業所 ID」と出す)。失敗は覚えない。
+        None => match service
+            .batch("companies", std::slice::from_ref(&query.company), &["name"])
+            .await
+        {
+            Ok(records) => {
+                let name = records
+                    .first()
+                    .and_then(|record| record.value("name").map(str::to_owned));
+                service.page_cache.put(name_key, json!(name));
+                name
+            }
+            Err(error) => {
+                tracing::warn!(code = error.1, "job-copy company name unavailable");
+                None
+            }
+        },
     };
     let pipelines: Vec<Value> = DELIVERY_PIPELINES
         .iter()

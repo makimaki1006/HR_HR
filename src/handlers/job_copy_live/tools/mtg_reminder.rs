@@ -183,7 +183,10 @@ pub(crate) struct MailRef {
     /// `sent`（弊社が送った）/ `received`（受けた）
     pub(crate) direction: String,
     pub(crate) kind: String,
+    /// 件名（担当と管理者でない人には空。[`hide_mail_subjects`]）。
     pub(crate) subject: String,
+    /// 件名を外したか（担当と管理者でない人）。
+    pub(crate) subject_hidden: bool,
     pub(crate) link: Option<String>,
 }
 
@@ -629,7 +632,7 @@ impl Internal {
     /// 社員の姓名（空白なし、3 文字以上）と同じか。
     fn is_full_name(&self, name: &str) -> bool {
         let k = name_key(name);
-        k.chars().count() >= 3 && self.names.iter().any(|n| *n == k)
+        k.chars().count() >= 3 && self.names.contains(&k)
     }
     /// 文に「社員の姓（または姓名）＋から・が・は・：」があるか（「架空から顧客へ連絡する」「架空太郎は送る」）。
     fn acts(&self, head: &str) -> bool {
@@ -1533,6 +1536,7 @@ pub(crate) fn card(
             .into(),
             kind: s(e, "mail_type").to_string(),
             subject: mask_names(s(e, "subject"), internal),
+            subject_hidden: false,
             link: (!id.is_empty()).then(|| mail_url(id)),
         });
     }
@@ -2302,6 +2306,16 @@ pub(crate) fn assemble(l: Loaded) -> ReminderAnswer {
     answer.counts = counts;
     answer.unknown_deals = unknown;
     answer.later_deals = later;
+    // Zoom の開催記録のシートは読めなくても画面を出す（コンサルKPI と同じ）。そのときは MTG の日が欠けることを書く。
+    match l.sheets.zoom_status() {
+        "missing" => answer.notes.push(
+            "Zoom の開催記録を読めていません。開いた MTG の日は、録画の議事とメールからの推定だけで数えています".into(),
+        ),
+        "stale" => answer.notes.push(
+            "Zoom の開催記録は今回読めなかったので、前に読めた分を使っています".into(),
+        ),
+        _ => {}
+    }
     if l.listing.is_none() {
         answer.notes.push(
             "求人の変更の記録（直近 7 日）をまだ読めていません。求人の約束は「確かめてください」のままです".into(),
@@ -2348,6 +2362,33 @@ pub(crate) fn assemble(l: Loaded) -> ReminderAnswer {
     });
     answer.cards = cards;
     answer
+}
+
+/// 「記録あり」の手がかりの文に入れたメールの件名（`…に送ったメールがあります（種類「件名」）`）。
+static EVIDENCE_SUBJECT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"に送ったメールがあります（([^「（）]*)「.*」）$").expect("regex")
+});
+
+/// メールの件名を外す。件名は、その案件の担当と管理者だけに出す（ADR-046。応募者あてのメールの件名に
+/// 応募者の名前が入ることがあり、印で見分けられないので全部外す。コンサルKPI の案件の詳細の `gate_subjects` と同じ）。
+/// 件名の一覧と、「記録あり」の手がかりに入れた件名の両方から外す。
+pub(crate) fn hide_mail_subjects(card: &mut DealCard) {
+    for m in &mut card.mails {
+        m.subject.clear();
+        m.subject_hidden = true;
+    }
+    for it in &mut card.items {
+        if let Some(e) = it.evidence.as_mut() {
+            if EVIDENCE_SUBJECT.is_match(e) {
+                *e = EVIDENCE_SUBJECT
+                    .replace(
+                        e,
+                        "に送ったメールがあります（$1。件名は担当と管理者だけに出します）",
+                    )
+                    .into_owned();
+            }
+        }
+    }
 }
 
 pub(crate) async fn run(

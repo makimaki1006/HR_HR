@@ -7,6 +7,7 @@ use super::listings::tools::{
     ToolError,
 };
 use super::*;
+#[cfg(test)]
 use ts_rs::TS;
 
 const TIMEOUT: Duration = Duration::from_secs(110);
@@ -42,7 +43,7 @@ async fn read(
     let result = tokio::time::timeout(TIMEOUT, mtg_reminder::run(service, &query, &email))
         .await
         .map_err(|_| ReadError(StatusCode::GATEWAY_TIMEOUT, "reminder_timeout"))?;
-    let body = match result {
+    let mut body = match result {
         Ok(body) => body,
         Err(ToolError::Preparing) => ReminderAnswer {
             status: ReminderStatus::Preparing,
@@ -56,6 +57,16 @@ async fn read(
         },
         Err(ToolError::Read(error)) => return Err(error),
     };
+    // メールの件名は、その案件の担当と管理者だけに出す（コンサルKPI の案件の詳細・過去の連絡と同じ判定）。
+    // 決められないとき（担当の情報をまだ読めていない）も出さない。
+    for card in &mut body.cards {
+        if !super::deal_access::deal_access_with(&state, Some(service), &card.deal_id, &email)
+            .await
+            .is_full()
+        {
+            mtg_reminder::hide_mail_subjects(card);
+        }
+    }
     tracing::info!(
         elapsed_ms = started.elapsed().as_millis() as u64,
         cards = body.cards.len(),

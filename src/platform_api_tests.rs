@@ -179,11 +179,11 @@ async fn api_navはログイン済みなら定義どおりのjsonを返す() {
         .collect();
     assert_eq!(
         header_ids,
-        ["guide", "settings", "logout"],
+        ["settings", "logout"],
         "非 admin に「管理」は出ない"
     );
-    assert_eq!(v["header_links"][1]["href"], "/my/profile");
-    assert_eq!(v["header_links"][2]["href"], "/logout");
+    assert_eq!(v["header_links"][0]["href"], "/my/profile");
+    assert_eq!(v["header_links"][1]["href"], "/logout");
     assert_eq!(
         v["groups"],
         serde_json::json!([{"id": "explore", "label": "調べる"}])
@@ -255,7 +255,7 @@ async fn api_navは管理者にだけ管理リンクを出す() {
     assert_eq!(admin["label"], "管理");
     assert_eq!(admin["href"], "/admin/usage");
     assert_eq!(admin["kind"], "page");
-    assert_eq!(v["header_links"].as_array().unwrap().len(), 4);
+    assert_eq!(v["header_links"].as_array().unwrap().len(), 3);
     // CRM は Google ログイン (会社ドメイン) の人だけ。このテストはパスワードログインなので、管理者でも出ない
     assert!(
         v["items"]

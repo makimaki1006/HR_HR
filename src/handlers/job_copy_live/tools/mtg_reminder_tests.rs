@@ -676,6 +676,7 @@ fn 本物のデータの写しを組み立てに通す() {
         mail_mtg: sheet("CS_MTG実施日_メール由来"),
         mail_history: sheet("CS_メール履歴"),
         zoom_mtg: sheet("CS_MTG実施日_Zoom由来"),
+        zoom_stale: false,
         handover: sheet("CS_担当交代"),
         owner_hist: sheet("CS_担当履歴"),
         meta: sheet("CS_メタ"),
@@ -829,4 +830,35 @@ fn 本物のデータの写しを組み立てに通す() {
         serde_json::to_vec_pretty(&answer).unwrap(),
     )
     .unwrap();
+}
+
+#[test]
+fn 担当と管理者でない人にはメールの件名を外す() {
+    let today = d(2026, 12, 20);
+    let internal = Internal::new(["架空 太郎"]);
+    let events = vec![
+        mtg_event(
+            "2026-12-10",
+            json!([{"task":"資料を送る","owner":"自社","due":"今週中"}]),
+            json!([]),
+        ),
+        json!({"kind":"email","date":"2026-12-11","direction":"送った","mail_type":"MTG実施","subject":"架空の御礼と資料","mail_id":"7"}),
+    ];
+    let deal = DealIn {
+        id: "9".into(),
+        ..Default::default()
+    };
+    let mut c = card(&deal, vec![], &events, Some(&[]), &internal, today);
+    assert!(c.mails[0].subject.contains("架空の御礼"));
+    assert!(c.items[0]
+        .evidence
+        .as_deref()
+        .unwrap()
+        .contains("架空の御礼"));
+    hide_mail_subjects(&mut c);
+    assert!(c.mails[0].subject.is_empty() && c.mails[0].subject_hidden);
+    assert_eq!(
+        c.items[0].evidence.as_deref(),
+        Some("12/11 に送ったメールがあります（MTG実施。件名は担当と管理者だけに出します）")
+    );
 }

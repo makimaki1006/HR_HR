@@ -6,7 +6,7 @@ use chrono::NaiveDate;
 // ユーザー決定 2026-10-16。判定に使う閾値の正本。
 pub(super) const EXPIRATION_DAYS: i64 = 60;
 /// 接触が空いている: 最後の接触からこの日数を**超えた**とき（31日以上）。危ない案件の名札
-/// 「接触が30日以上空いている」（`cs_dashboard::routes`、`days_since > 30`）と同じ境目にする。
+/// 「接触が30日を超えて空いている」（`cs_dashboard::routes`、`days_since > 30`）と同じ境目にする。
 pub(super) const CONTACT_GAP_DAYS: i64 = 30;
 /// 接触の記録が無いと言うのは、契約開始からこの日数が過ぎてから（立ち上がり直後は言わない）。
 const NO_CONTACT_START_DAYS: i64 = 30;

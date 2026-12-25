@@ -389,6 +389,102 @@ fn settle_company(r: &mut Reading) {
         r.company.clear();
     }
 }
+/// 「会社「架空製作所」」と書いてあれば、その名前。聞き返したあとの書き方なので、AI の読みより優先する。
+fn quoted_company(question: &str) -> Option<String> {
+    static QUOTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"会社(?:名は?)?[「『]([^「」『』]{1,50})[」』]").expect("固定の正規表現")
+    });
+    let text: String = question.nfkc().collect();
+    Some(QUOTED.captures(&text)?[1].trim().to_owned()).filter(|v| !plain(v).is_empty())
+}
+/// 県の名前のすぐ後ろに、条件に使えない言葉が続いている（「大阪見本製作所」）。県で数えず、会社名かを聞く。
+/// `words` は、県と切り離して読まれた言葉。
+fn place_or_company(
+    question: &str,
+    prefectures: &[String],
+    words: &[String],
+) -> Option<AskReadResponse> {
+    // 「大阪市内」「東京方面」は、場所の言い方。
+    const AREA: [&str; 34] = [
+        "都心部",
+        "都心",
+        "郊外",
+        "市街地",
+        "湾岸",
+        "空港",
+        "駅前",
+        "23区",
+        "市内",
+        "区内",
+        "町内",
+        "近郊",
+        "近辺",
+        "近隣",
+        "周辺",
+        "方面",
+        "地区",
+        "地域",
+        "地方",
+        "エリア",
+        "全域",
+        "全体",
+        "中心部",
+        "中心",
+        "北部",
+        "南部",
+        "東部",
+        "西部",
+        "中部",
+        "限定",
+        "在住",
+        "勤務",
+        "付近",
+        "支店",
+    ];
+    // 「大阪市北区」「東京港区」「福岡博多」のような、その県にある市区町村の名前も、場所の言い方。
+    let area = |prefecture: &str, stem: &str, word: &str| {
+        let rest = AREA.iter().fold(word.to_owned(), |w, a| w.replace(a, ""));
+        rest.chars().count() < 2
+            || crate::geo::city_code::cities_of(prefecture)
+                .iter()
+                .any(|(city, _)| {
+                    let ward = city.rsplit_once('市').map_or("", |(_, ward)| ward);
+                    let short = ward.strip_suffix('区').or(city.strip_suffix('区'));
+                    *city == format!("{stem}{rest}")
+                        || *city == rest
+                        || ward == rest
+                        || (rest != "中央" && short == Some(rest.as_str()))
+                })
+    };
+    let text: String = question.nfkc().flat_map(char::to_lowercase).collect();
+    for prefecture in prefectures {
+        let stem = prefecture
+            .strip_suffix(['都', '府', '県'])
+            .unwrap_or(prefecture);
+        for word in words {
+            let word = word.split('の').next().unwrap_or("");
+            if area(prefecture, stem, word) {
+                continue;
+            }
+            let name = format!("{stem}{word}");
+            if !text.contains(&name) {
+                continue;
+            }
+            return Some(AskReadResponse {
+                query: None,
+                unused: vec![],
+                message: format!(
+                    "「{name}」は会社名ですか、都道府県（{prefecture}）ですか。下のどちらかの書き方で、もう一度聞いてください。"
+                ),
+                examples: vec![
+                    text.replace(&name, &format!("会社「{name}」")),
+                    text.replace(&name, prefecture),
+                ],
+            });
+        }
+    }
+    None
+}
 /// AI の答えを、質問の文と照らして条件にする。質問に無い言葉で絞らない。
 fn interpret(question: &str, mut r: Reading, today: NaiveDate) -> AskReadResponse {
     const NOT_YET: &str = "この質問には、まだ答えられません。いま答えられるのは「応募が来ている求人」と「近い顧客・職種の応募獲得実績」の 2 つです。";
@@ -427,6 +523,15 @@ fn interpret(question: &str, mut r: Reading, today: NaiveDate) -> AskReadRespons
     unused.extend(employment.iter().map(|w| format!("雇用形態「{w}」")));
     if r.kind == "applied" {
         settle_company(&mut r);
+        if let Some(name) = quoted_company(question) {
+            // 名前の一部が、職種や担当に写されていても使わない。
+            for part in [&mut r.occupation, &mut r.owner] {
+                if plain(&name).contains(&plain(part)) {
+                    part.clear();
+                }
+            }
+            r.company = name;
+        }
     }
     // 「介護」「事務」だけが会社名として返ったら、職種の写し間違い。
     let company = plain(&r.company);
@@ -473,6 +578,7 @@ fn interpret(question: &str, mut r: Reading, today: NaiveDate) -> AskReadRespons
     };
     // 「札幌の警備員」と写されたら、後ろだけを職種にする。前の言葉は、使えなかった条件に出る。
     let occupation = match occupation.rsplit_once('の') {
+        _ if occupation::operates_machines(&occupation) => occupation,
         Some((_, last)) if !last.is_empty() && !words::several(&occupation) => last.to_owned(),
         _ => occupation,
     };
@@ -584,6 +690,14 @@ fn interpret(question: &str, mut r: Reading, today: NaiveDate) -> AskReadRespons
                 })
                 .map(|p| (*p).to_owned())
                 .collect();
+            // 「東京営業」と続けて写されたら、県を除いた「営業」で探す。
+            let occupation = occupation.map(|w| {
+                prefecture
+                    .iter()
+                    .filter_map(|p| w.strip_prefix(p.strip_suffix(['都', '府', '県']).unwrap_or(p)))
+                    .find(|w| occupation::of_text(w).is_some())
+                    .map_or_else(|| w.clone(), str::to_owned)
+            });
             // 「契約が切れそうな」などを、終わった先・契約中と取り違えない。
             let contract = match r.contract.as_str() {
                 "active" if said(&ACTIVE) => vec![ContractState::Active],
@@ -677,7 +791,21 @@ fn interpret(question: &str, mut r: Reading, today: NaiveDate) -> AskReadRespons
                     used.extend(words.iter().map(|w| (*w).to_owned()));
                 }
             }
-            let dropped = words::leftover(&text.replace('〜', "~"), &used);
+            // 「東京都心」を「東京都」と「心」に分けない。
+            let rest = text.replace('〜', "~").replace("都心", " 都心");
+            let dropped = words::leftover(&rest, &used);
+            let mut apart: Vec<String> = r.unused.iter().map(|w| plain(w)).collect();
+            apart.extend(dropped.iter().cloned());
+            apart.extend(company.iter().map(|w| plain(w)));
+            apart.extend(
+                occupation
+                    .iter()
+                    .filter(|w| occupation::of_text(w).is_none())
+                    .map(|w| plain(w)),
+            );
+            if let Some(ask) = place_or_company(question, &prefecture, &apart) {
+                return ask;
+            }
             unused.extend(dropped.into_iter().map(|w| format!("「{w}」")));
             AskQuery::Applied(AppliedQuery {
                 from,
@@ -794,6 +922,7 @@ fn window_text(w: &applied::AppliedWindow) -> String {
 fn from_applied(a: AppliedAnswer) -> AskAnswerResponse {
     let (status, sentences) = if a.owner_choices.is_empty() {
         let mut sentences = applied_sentences(&a);
+        sentences.extend(machine_sentence(&a));
         sentences.extend(a.warning.clone());
         (AskStatus::Ready, sentences)
     } else {
@@ -832,10 +961,22 @@ fn relaxed_sentence(a: &AppliedAnswer) -> Option<String> {
         parts.join("、")
     ))
 }
+/// 機械・設備の運転を、聞かれた職種に含めなかったこと。1 件も無ければ言わない。
+fn machine_sentence(a: &AppliedAnswer) -> Option<String> {
+    (a.machine_listings > 0).then(|| {
+        format!(
+            "機械・設備・施設の運転の求人（{}求人）は含めていません。見るときは「設備運転」「クレーン運転手」のように聞いてください。",
+            commas(a.machine_listings)
+        )
+    })
+}
 fn applied_sentences(a: &AppliedAnswer) -> Vec<String> {
     if a.rows.is_empty() {
         let range = a.windows.last().map(|w| format!("{}に、", window_text(w)));
         let range = range.unwrap_or_default();
+        if a.company_applications == Some(0) {
+            return vec![format!("{range}この会社への応募はありません。")];
+        }
         if a.relaxed.is_empty() {
             return vec![format!(
                 "{range}この条件に合う、応募が来ている求人はありません。"
@@ -897,7 +1038,9 @@ fn from_similar(a: SimilarAnswer) -> AskAnswerResponse {
     let (status, sentences) = if !a.choices.is_empty() {
         (
             AskStatus::Choose,
-            vec!["当てはまる取引が複数あります。どれに近い実績かを選んでください。".into()],
+            vec![a.choices_reason.clone().unwrap_or_else(|| {
+                "当てはまる取引が複数あります。どれに近い実績かを選んでください。".into()
+            })],
         )
     } else if a.enough {
         (AskStatus::Ready, similar_sentences(&a))

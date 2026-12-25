@@ -8,3 +8,6 @@ pub use handlers::{
     ext_business_dynamics, ext_car_ownership, ext_climate, ext_company_segments,
     ext_establishments, ext_industry_structure, ext_land_price, tab_company,
 };
+
+#[cfg(test)]
+mod tests;
