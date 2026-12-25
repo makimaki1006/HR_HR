@@ -32,7 +32,7 @@ const KINDS: [&str; 6] = [
 pub(crate) const VERSION: i64 = 1;
 const MAX_BODY: usize = 12000;
 const TIMEOUT: Duration = Duration::from_secs(300);
-const STOP_AFTER_FAILURES: usize = 10;
+pub(crate) const STOP_AFTER_FAILURES: usize = 10;
 pub const WORKERS: usize = 4;
 
 /// 1 晩に読む数 (`CONSULTING_MAIL_LLM_LIMIT`、既定 5000)
@@ -178,29 +178,38 @@ fn retry_note(why: &str) -> String {
 
 /// 1 通を読む (Python の `read_mail`。形が崩れていれば 1 回だけ読み直す)
 pub async fn read_mail(mm: &MiniMax, m: &Mail<'_>) -> Option<Map<String, Value>> {
+    read_mail_why(mm, m).await.ok()
+}
+
+/// `read_mail` と同じ。読めなかったときは、最後の試しが MiniMax 側の都合 (HTTP の失敗・通信の失敗・枠の停止など。
+/// `Reply::answered` でない) で終わったかを返す (true なら MiniMax 側の都合、false なら答えは返ったが使えなかった)
+pub async fn read_mail_why(mm: &MiniMax, m: &Mail<'_>) -> Result<Map<String, Value>, bool> {
     let sent = sent_date(m.ts);
     let mut note = String::new();
+    let mut side = false;
     for _ in 0..2 {
         let prompt = format!("{PROMPT}{}{note}", mail_text(m));
-        let got = mm
-            .call_checked(
+        let reply = mm
+            .call_checked_full_reply(
                 &prompt,
                 INSTRUCTION,
                 &["kind", "mtg_date", "next_planned"],
                 TIMEOUT,
+                0.0,
             )
             .await;
+        side = reply.obj.is_none() && !reply.answered;
         // Python の check は None を「JSONでない」とする
-        let r = match &got {
+        let r = match &reply.obj {
             Some(o) => check(o, sent),
             None => Err("JSONでない".into()),
         };
         match r {
-            Ok(o) => return Some(o),
+            Ok(o) => return Ok(o),
             Err(why) => note = retry_note(&why),
         }
     }
-    None
+    Err(side)
 }
 
 /// 件名と本文の印 (Python の `llm_kind.body_hash`)

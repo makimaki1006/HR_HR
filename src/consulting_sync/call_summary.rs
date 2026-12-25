@@ -351,13 +351,119 @@ pub fn needs_work(call: &Call, prev: Option<&Map<String, Value>>) -> bool {
 
 /// シートに無い電話を新しい順に `limit` 件 (Python の `nightly.select_calls`)
 pub fn select(todo: Vec<Call>, summarized: &HashSet<String>, limit: usize) -> Vec<Call> {
-    let mut v: Vec<Call> = todo
+    select_with(todo, summarized, limit, &HashMap::new(), &HashSet::new())
+}
+
+/// `CS_通話要約` の行がどれも「失敗」の電話 (Python の作りで 1 回目の失敗で入った行。読み直す)
+pub fn failed_only(rows: &[Map<String, Value>]) -> HashSet<String> {
+    let mut failed = HashSet::new();
+    let mut other = HashSet::new();
+    for r in rows {
+        let id = r.get("call_id").and_then(Value::as_str).unwrap_or("");
+        if id.is_empty() {
+            continue;
+        }
+        if r.get("status").and_then(Value::as_str) == Some("failed") {
+            failed.insert(id.to_string());
+        } else {
+            other.insert(id.to_string());
+        }
+    }
+    failed.retain(|id| !other.contains(id));
+    failed
+}
+
+/// 表に「失敗」の行がある電話は、少なくとも 1 回読めなかったものとして台帳の回数を数える
+/// (台帳に回数が無い・0 なら 1 にする)。答えが使えなかった夜が 3 回になったら読み直さない
+pub fn seed_failed(done: &mut HashMap<String, Map<String, Value>>, failed: &HashSet<String>) {
+    for id in failed {
+        let r = done.entry(id.clone()).or_insert_with(|| {
+            let mut m = Map::new();
+            m.insert("status".into(), json!("llm_failed"));
+            m
+        });
+        let st = r
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if matches!(st.as_str(), "ok" | "too_short") {
+            continue;
+        }
+        if py_int(r.get("attempts")) < 1 {
+            r.insert("attempts".into(), json!(1));
+            if !FAILED.contains(&st.as_str()) {
+                r.insert("status".into(), json!("llm_failed"));
+            }
+        }
+    }
+}
+
+/// 前の表の「失敗」の行のうち、この夜に新しい行ができた電話の分を外す (読めた要約・3 回目の失敗の行に差し替える)
+pub fn drop_replaced_failed(
+    old: Vec<Map<String, Value>>,
+    new_rows: &[Map<String, Value>],
+) -> Vec<Map<String, Value>> {
+    let renewed: HashSet<&str> = new_rows
+        .iter()
+        .filter_map(|r| r.get("call_id").and_then(Value::as_str))
+        .collect();
+    old.into_iter()
+        .filter(|r| {
+            r.get("status").and_then(Value::as_str) != Some("failed")
+                || !renewed.contains(r.get("call_id").and_then(Value::as_str).unwrap_or(""))
+        })
+        .collect()
+}
+
+/// 台帳の最後の行が数えない失敗 (`uncounted`。MiniMax 側の都合・時間切れなど) の電話は、その確かめた時刻
+fn uncounted_at(prev: Option<&Map<String, Value>>) -> Option<String> {
+    let p = prev?;
+    (p.get("uncounted").and_then(Value::as_bool) == Some(true)).then(|| {
+        p.get("checked_at")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    })
+}
+
+/// `select` と同じだが、前の夜に数えない失敗で終わった電話と、`behind` の電話 (表に前からある「失敗」の行だけの電話) は、
+/// まだ試していない電話の後ろへ回す (前に試した時刻が古い順)。毎晩かならず時間切れになる電話があっても、
+/// ほかの電話が進むようにする。`done` は台帳の電話ごとの最後の行 (`load_done`)
+pub fn select_with(
+    todo: Vec<Call>,
+    summarized: &HashSet<String>,
+    limit: usize,
+    done: &HashMap<String, Map<String, Value>>,
+    behind: &HashSet<String>,
+) -> Vec<Call> {
+    let mut first: Vec<Call> = Vec::new();
+    let mut later: Vec<(String, Call)> = Vec::new();
+    for c in todo
         .into_iter()
         .filter(|c| !summarized.contains(&c.call_id))
-        .collect();
-    v.sort_by(|a, b| (&b.ts, &b.call_id).cmp(&(&a.ts, &a.call_id)));
-    v.truncate(limit);
-    v
+    {
+        let prev = done.get(&c.call_id);
+        let at = uncounted_at(prev).or_else(|| {
+            behind.contains(&c.call_id).then(|| {
+                prev.and_then(|p| p.get("checked_at"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            })
+        });
+        match at {
+            Some(at) => later.push((at, c)),
+            None => first.push(c),
+        }
+    }
+    first.sort_by(|a, b| (&b.ts, &b.call_id).cmp(&(&a.ts, &a.call_id)));
+    later.sort_by(|(x, a), (y, b)| (x, &b.ts, &b.call_id).cmp(&(y, &a.ts, &a.call_id)));
+    first
+        .into_iter()
+        .chain(later.into_iter().map(|(_, c)| c))
+        .take(limit)
+        .collect()
 }
 
 /// Zoom の timeline を (話者, 発言) の並びと、話者の側の表にする (Python の `extract_call_shisaku.speakers`)
@@ -701,6 +807,24 @@ pub async fn summarize_one(
             )
         }
     };
+    summarize_timeline(call, prev, mm, rec, tl).await
+}
+
+/// 文字起こしを読めた電話を要約して台帳の 1 行を返す (`summarize_one` の後半。試験で Zoom を通さずに呼ぶため分けた)
+pub(crate) async fn summarize_timeline(
+    call: &Call,
+    prev: Option<&Map<String, Value>>,
+    mm: &MiniMax,
+    mut rec: Map<String, Value>,
+    tl: Vec<Value>,
+) -> (Map<String, Value>, Option<Vec<Value>>) {
+    let attempts = py_int(prev.and_then(|p| p.get("attempts")));
+    let end = |mut rec: Map<String, Value>, kv: Vec<(&str, Value)>| {
+        for (k, v) in kv {
+            rec.insert(k.into(), v);
+        }
+        rec
+    };
     let (utt, numbered, chars) = speakers_and_lines(&tl);
     rec.insert("n_utterances".into(), json!(utt.len()));
     rec.insert("chars".into(), json!(chars));
@@ -733,11 +857,15 @@ pub async fn summarize_one(
     let source = numbered.to_lowercase();
     let mut note = String::new();
     let mut obj: Option<Map<String, Value>> = None;
+    // 答えは返ったのに使えなかった (切れた・形が合わない) か。MiniMax 側の都合なら false
+    let mut answered = false;
     for k in 0..=LANG_RETRIES {
         let p = format!("{prompt}{note}");
-        obj = mm
-            .call_checked_full(&p, INSTRUCTION, &KEYS, TIMEOUT, None, TEMPERATURE)
+        let r = mm
+            .call_checked_full_reply(&p, INSTRUCTION, &KEYS, TIMEOUT, TEMPERATURE)
             .await;
+        answered = r.answered;
+        obj = r.obj;
         let Some(o) = &obj else { break };
         let Some((_, bad)) = lang::scan_obj(&Value::Object(o.clone()), &source) else {
             break;
@@ -759,6 +887,25 @@ pub async fn summarize_one(
     rec.insert("tokens_out".into(), json!(tok("completion_tokens")));
     rec.insert("prompt_chars".into(), json!(prompt.chars().count()));
     let Some(mut obj) = obj else {
+        if !answered {
+            // MiniMax 側の都合 (401・402・403・429・通信の失敗・枠の停止・回数の上限) で読めなかった。
+            // 議事と同じく回数に数えず (`attempts` を戻す)、表の「失敗」の行にも出さない (次の夜に読み直す)
+            return (
+                end(
+                    rec,
+                    vec![
+                        ("attempts", json!(attempts)),
+                        ("status", json!("llm_failed")),
+                        ("uncounted", json!(true)),
+                        (
+                            "reason",
+                            json!("LLM応答なし（MiniMax 側の都合のため数えない）"),
+                        ),
+                    ],
+                ),
+                Some(tl),
+            );
+        }
         return (
             end(
                 rec,
@@ -1001,6 +1148,15 @@ pub fn sheet_rows(
         if st != "ok" && !failed {
             continue;
         }
+        // 「失敗」の行は、答えが使えなかった夜が `MAX_ATTEMPTS` 回 (要約をあきらめた) になってから出す。
+        // 表にある電話は次の夜に選ばれないので、1 回目で出すと 1 回で終わってしまう (議事の 3 回の夜とそろえる)。
+        // MiniMax 側の都合で読めなかった電話 (`uncounted`) も出さない
+        if failed
+            && (r.get("uncounted").and_then(Value::as_bool) == Some(true)
+                || py_int(r.get("attempts")) < MAX_ATTEMPTS)
+        {
+            continue;
+        }
         let transcript = if failed {
             r.get("recording_id")
                 .and_then(Value::as_str)
@@ -1077,6 +1233,272 @@ mod tests {
             recording_id: rid.into(),
             direction: "outbound".into(),
             deal_ids: vec!["d1".into()],
+        }
+    }
+
+    /// 失敗の数え方は議事と同じ: 答えが返って使えなかった電話だけ `attempts` に足し、表の「失敗」の行に出す
+    #[tokio::test]
+    async fn minimax側の都合で読めなかった電話は数えず表にも出さない() {
+        use crate::consulting_sync::ai::fake;
+        let tl: Vec<Value> = (0..6)
+            .map(|i| {
+                let who = if i % 2 == 0 { "山田" } else { "0312345678" };
+                json!({"users": [{"username": who, "zoom_userid": format!("u{i}")}],
+                       "text": "採用の進み具合について、今月の応募と面接の数を確かめました"})
+            })
+            .collect();
+        let c = call("2026-12-24T10:00:00+09:00", 120.0, "r1");
+        let prev: Map<String, Value> =
+            serde_json::from_value(json!({"status": "llm_failed", "attempts": 1})).unwrap();
+        let mut transcripts = HashMap::new();
+        transcripts.insert("r1".to_string(), tl.clone());
+        // summarize_one が文字起こしの前に入れる欄
+        let base: Map<String, Value> = serde_json::from_value(
+            json!({"call_id": c.call_id, "recording_id": "r1", "deal_ids": ["d1"]}),
+        )
+        .unwrap();
+        // (返し方, 数えるか)
+        type Steps = Vec<(u16, &'static str, &'static str)>;
+        let cases: Vec<(Steps, bool)> = vec![
+            (vec![(401, "", "")], false),
+            (vec![(402, "", "")], false),
+            (vec![(403, "", "")], false),
+            (vec![(429, "", "")], false),
+            (vec![(200, "答えです", "stop")], true),
+            (vec![(200, "{\"summary\": ", "length")], true),
+        ];
+        for (steps, counted) in cases {
+            let label = format!("{steps:?}");
+            let (_, url) = fake::scripted(steps, 90).await;
+            let mm = MiniMax::for_test(&url);
+            let (rec, got) =
+                summarize_timeline(&c, Some(&prev), &mm, base.clone(), tl.clone()).await;
+            assert_eq!(rec["status"], "llm_failed", "{label}");
+            assert!(got.is_some());
+            let ledger = Value::Object(rec.clone()).to_string();
+            let rows = sheet_rows(&ledger, &[], &transcripts);
+            if counted {
+                assert_eq!(rec["attempts"], 2, "{label}: 数える");
+                assert!(rec.get("uncounted").is_none());
+                // 2 回目なので、まだ表に「失敗」の行を出さず、次の夜に読み直す
+                assert!(rows.is_empty(), "{label}: 2 回目は表に出さない");
+                assert!(
+                    needs_work(&c, Some(&rec)),
+                    "{label}: 2 回目は次の夜に読み直す"
+                );
+            } else {
+                assert_eq!(rec["attempts"], 1, "{label}: 数えない");
+                assert_eq!(rec["uncounted"], true);
+                assert!(rows.is_empty(), "{label}: 表に出さない");
+                assert!(needs_work(&c, Some(&rec)), "{label}: 次の夜に読み直す");
+            }
+        }
+        // 答えが使えなかった夜が 3 回目: あきらめて、表に「失敗」の行を出す
+        let prev2: Map<String, Value> =
+            serde_json::from_value(json!({"status": "llm_failed", "attempts": 2})).unwrap();
+        let (_, url) = fake::scripted(vec![(200, "答えです", "stop")], 90).await;
+        let mm = MiniMax::for_test(&url);
+        let (rec, _) = summarize_timeline(&c, Some(&prev2), &mm, base.clone(), tl.clone()).await;
+        assert_eq!(rec["attempts"], 3);
+        assert!(!needs_work(&c, Some(&rec)), "3 回の夜で要約しない");
+        let rows = sheet_rows(&Value::Object(rec).to_string(), &[], &transcripts);
+        assert_eq!(rows.len(), 1, "3 回目で表に「失敗」の行を出す");
+        assert_eq!(rows[0]["status"], "failed");
+        // 枠の残りが下限を切っていた: 送らずに終わる。数えない
+        let (n, url) = fake::scripted(vec![(200, "{}", "stop")], 10).await;
+        let mm = MiniMax::for_test(&url);
+        let (rec, _) = summarize_timeline(&c, Some(&prev), &mm, base.clone(), tl.clone()).await;
+        assert_eq!(
+            (rec["attempts"].clone(), rec["uncounted"].clone()),
+            (json!(1), json!(true))
+        );
+        assert_eq!(n.load(Ordering::SeqCst), 0);
+    }
+
+    /// 数えない失敗 (時間切れなど) で終わった電話は、まだ試していない電話の後ろへ回す
+    #[test]
+    fn 数えない失敗の電話は後ろへ回す() {
+        let mk = |id: &str, ts: &str| {
+            let mut c = call(ts, 120.0, &format!("r{id}"));
+            c.call_id = id.to_string();
+            c
+        };
+        let todo = vec![
+            mk("new", "2026-12-24T10:00:00+09:00"),
+            mk("slow1", "2026-12-23T10:00:00+09:00"),
+            mk("slow2", "2026-12-22T10:00:00+09:00"),
+            mk("old", "2026-12-01T10:00:00+09:00"),
+            mk("bad", "2026-12-20T10:00:00+09:00"),
+        ];
+        let rec = |v: Value| -> Map<String, Value> { serde_json::from_value(v).unwrap() };
+        let mut done = HashMap::new();
+        done.insert(
+            "slow1".to_string(),
+            rec(
+                json!({"status": "llm_failed", "uncounted": true, "attempts": 0,
+                       "checked_at": "2026-12-24T03:00:00+09:00"}),
+            ),
+        );
+        done.insert(
+            "slow2".to_string(),
+            rec(
+                json!({"status": "llm_failed", "uncounted": true, "attempts": 0,
+                       "checked_at": "2026-12-23T03:00:00+09:00"}),
+            ),
+        );
+        // 答えが使えなかった (数えた) 電話は、今までどおり新しい順の中に並ぶ
+        done.insert(
+            "bad".to_string(),
+            rec(json!({"status": "llm_failed", "attempts": 1, "checked_at": "2026-12-24T03:00:00+09:00"})),
+        );
+        let ids = |v: Vec<Call>| v.into_iter().map(|c| c.call_id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(select_with(
+                todo.clone(),
+                &HashSet::new(),
+                10,
+                &done,
+                &HashSet::new()
+            )),
+            ["new", "bad", "old", "slow2", "slow1"],
+            "数えない電話は後ろ (前に試した時刻が古い順)"
+        );
+        // 枠が足りなければ、数えない電話から外れる (たまった分が進む)
+        assert_eq!(
+            ids(select_with(
+                todo.clone(),
+                &HashSet::new(),
+                3,
+                &done,
+                &HashSet::new()
+            )),
+            ["new", "bad", "old"]
+        );
+        // 台帳を渡さなければ今までの並び
+        assert_eq!(
+            ids(select(todo, &HashSet::new(), 10)),
+            ["new", "slow1", "slow2", "bad", "old"]
+        );
+    }
+
+    /// 表に前からある「失敗」の行の電話は 1 回読めなかったものとして、まだ試していない電話の後ろで読み直し、
+    /// 読めたら行を差し替える。答えが使えなかった夜が 3 回になったら読み直さない
+    #[test]
+    fn 表に前からある失敗の行の電話は後ろで読み直す() {
+        let m = |v: Value| -> Map<String, Value> { serde_json::from_value(v).unwrap() };
+        let base = vec![
+            m(json!({"call_id": "f1", "deal_id": "d1", "status": "failed"})),
+            m(json!({"call_id": "f1", "deal_id": "d2", "status": "failed"})),
+            m(json!({"call_id": "f2", "deal_id": "d1", "status": "failed"})),
+            m(json!({"call_id": "ok1", "deal_id": "d1", "status": "ok"})),
+            // 同じ電話に読めた行もあれば読み直さない
+            m(json!({"call_id": "mix", "deal_id": "d1", "status": "failed"})),
+            m(json!({"call_id": "mix", "deal_id": "d2", "status": "ok"})),
+        ];
+        let failed = failed_only(&base);
+        assert_eq!(
+            failed,
+            ["f1", "f2"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<HashSet<_>>()
+        );
+        // 台帳: f1 は 1 回の失敗 (Python の作り)、f2 は台帳に無い
+        let mut done = HashMap::new();
+        done.insert(
+            "f1".to_string(),
+            m(json!({"status": "llm_failed", "attempts": 1, "checked_at": "2026-12-20T03:00:00+09:00"})),
+        );
+        seed_failed(&mut done, &failed);
+        assert_eq!(done["f2"]["attempts"], 1, "台帳に無くても 1 回と数える");
+        assert_eq!(done["f1"]["attempts"], 1);
+        let mk = |id: &str, ts: &str| {
+            let mut c = call(ts, 120.0, &format!("r{id}"));
+            c.call_id = id.to_string();
+            c
+        };
+        let todo: Vec<Call> = vec![
+            mk("f1", "2026-12-24T10:00:00+09:00"),
+            mk("f2", "2026-12-23T10:00:00+09:00"),
+            mk("new", "2026-12-01T10:00:00+09:00"),
+        ]
+        .into_iter()
+        .filter(|c| needs_work(c, done.get(&c.call_id)))
+        .collect();
+        assert_eq!(todo.len(), 3, "失敗の行の電話も読み直す対象");
+        let have: HashSet<String> = ["ok1", "mix"].iter().map(|s| s.to_string()).collect();
+        let ids: Vec<String> = select_with(todo, &have, 10, &done, &failed)
+            .into_iter()
+            .map(|c| c.call_id)
+            .collect();
+        assert_eq!(ids, ["new", "f2", "f1"], "まだ試していない電話の後ろ");
+        // f1 が読めた: 前の「失敗」の行 2 つを、読めた行に差し替える (ほかの電話の行は残す)
+        let new_rows = vec![m(json!({"call_id": "f1", "deal_id": "d1", "status": "ok"}))];
+        let kept = drop_replaced_failed(base, &new_rows);
+        assert!(kept.iter().all(|r| r["call_id"] != "f1"));
+        assert_eq!(kept.len(), 4);
+        // 答えが使えなかった夜を足して 3 回になったら、読み直さない
+        let c = mk("f2", "2026-12-23T10:00:00+09:00");
+        assert!(needs_work(
+            &c,
+            Some(&m(json!({"status": "llm_failed", "attempts": 2})))
+        ));
+        assert!(!needs_work(
+            &c,
+            Some(&m(json!({"status": "llm_failed", "attempts": 3})))
+        ));
+    }
+
+    /// 毎晩かならず時間切れになる電話 (数えない) が 1 晩に読める本数より多くても、たまった分は毎晩進む
+    #[test]
+    fn 毎晩時間切れになる電話が多くてもたまった分が進む() {
+        let cap = 40;
+        for bad_n in [0usize, 8, 16, 40, 120] {
+            // たまった 1,700 本。新しい方の bad_n 本は毎晩かならず時間切れ (数えない)
+            let mut todo: Vec<Call> = (0..1700)
+                .map(|i| {
+                    let mut c = call(
+                        &format!("2026-11-{:02}T{:02}:00:00+09:00", 28 - (i % 28), i % 24),
+                        120.0,
+                        &format!("r{i}"),
+                    );
+                    c.call_id = format!("c{i:04}");
+                    c
+                })
+                .collect();
+            todo.sort_by(|a, b| (&b.ts, &b.call_id).cmp(&(&a.ts, &a.call_id)));
+            let bad: HashSet<String> = todo.iter().take(bad_n).map(|c| c.call_id.clone()).collect();
+            let mut done: HashMap<String, Map<String, Value>> = HashMap::new();
+            let mut left_before = todo.len() - bad_n;
+            for night in 0..60 {
+                // 時間切れの電話を一度ずつ試し終えたか (それまでは、まだ試していない電話として前に並ぶ)
+                let all_known = bad.iter().all(|b| done.contains_key(b));
+                let sel = select_with(todo.clone(), &HashSet::new(), cap, &done, &HashSet::new());
+                let mut ok = HashSet::new();
+                for c in sel {
+                    if bad.contains(&c.call_id) {
+                        let r: Map<String, Value> = serde_json::from_value(json!({
+                            "status": "llm_failed", "uncounted": true, "attempts": 0,
+                            "checked_at": format!("2026-12-{:02}T03:00:00+09:00", 1 + night)
+                        }))
+                        .unwrap();
+                        done.insert(c.call_id.clone(), r);
+                    } else {
+                        ok.insert(c.call_id);
+                    }
+                }
+                todo.retain(|c| !ok.contains(&c.call_id));
+                let left = todo.len() - bad_n;
+                if left_before > 0 && all_known {
+                    // 時間切れの電話を一度ずつ試し終えたあとは、何本あっても毎晩必ず減る
+                    assert!(left < left_before, "{bad_n} 本: {night} 晩目");
+                }
+                left_before = left;
+                if left == 0 {
+                    break;
+                }
+            }
+            assert_eq!(left_before, 0, "{bad_n} 本: 60 晩で読める電話を読み終える");
         }
     }
 

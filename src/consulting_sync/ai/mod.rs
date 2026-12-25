@@ -10,7 +10,9 @@
 //!   - 1 週間の枠の残り (`GET /token_plan/remains`、枠は使わない) が下限 (`CONSULTING_MINIMAX_MIN_WEEKLY_PCT`、既定 40) 未満
 //!   - 5 時間の枠の残りが下限 (`CONSULTING_MINIMAX_MIN_INTERVAL_PCT`、既定 30) 未満
 //!   - 残りを読めない
-//!   - MiniMax が 429 (利用の上限) を返した
+//!   - MiniMax が 429 (利用の上限)・401 (鍵を受け付けない)・402 (枠切れ・支払い) を返した。
+//!     どの段で返っても、その夜は議事・種別・通話の要約・メールのどれも新しく呼ばない (403 は「そのモデルだけ使えない」
+//!     ことがあるので止めない)。止めた理由はログに 1 回出し、`CS_メタ` の「MiniMax の枠」にも出る (`reason_to_stop`)
 //! - 呼び出しの回数の上限 (`max_calls`) を超える呼び出しはしない (試しで回数を決めて回すため。0 は上限なし)。
 //! - M4 に向けた呼び方 (どちらも既定では使わない。今の夜の更新の呼び方は変わらない):
 //!   どちらも `call_checked` の系統 (議事・通話の要約・メールの読み・初回MTGの目標) だけに効く。種別・会社名・取引の選択 (`ask_plain`) は Python と同じく今のまま。
@@ -134,8 +136,8 @@ pub struct MiniMax {
     pub model: String,
     min_weekly_pct: f64,
     min_interval_pct: f64,
-    /// 429 (利用の上限) が返った。この回はもう呼ばない
-    hit: std::sync::atomic::AtomicBool,
+    /// 429・401・402 が返った (その理由)。この回はもう呼ばない
+    halt: Mutex<Option<String>>,
     /// 呼び出しの回数の上限 (0 は上限なし)
     max_calls: u64,
     /// 送った回数 (失敗した試行も含む)
@@ -173,6 +175,8 @@ fn effort_of(v: Option<String>) -> Option<String> {
 pub fn assemble_stream(raw: &[u8]) -> Value {
     let (mut content, mut finish, mut usage, mut base) =
         (String::new(), Value::Null, Value::Null, Value::Null);
+    // `choices` が一度でも届いたか。届かなければ答えは無い (HTTP 200 のまま中身でエラー・空の本文)
+    let mut got_choice = false;
     for line in raw.split(|b| *b == b'\n') {
         let line = String::from_utf8_lossy(line);
         let line = line.trim_end_matches('\r');
@@ -201,6 +205,7 @@ pub fn assemble_stream(raw: &[u8]) -> Value {
             .into_iter()
             .flatten()
         {
+            got_choice = true;
             if let Some(piece) = c.pointer("/delta/content").and_then(Value::as_str) {
                 content.push_str(piece);
             }
@@ -211,6 +216,14 @@ pub fn assemble_stream(raw: &[u8]) -> Value {
                 finish = f.clone();
             }
         }
+    }
+    if !got_choice {
+        // 少しずつの形でなく、普通の JSON で返ってきたとき (中身の `base_resp` でエラーなど) はそのまま渡す。
+        // どちらでもなければ `choices` を付けずに渡す。呼ぶ側は「MiniMax 側の都合」として扱い、答えが使えなかったとは数えない
+        if let Ok(d @ Value::Object(_)) = serde_json::from_slice::<Value>(raw) {
+            return d;
+        }
+        return json!({"usage": usage, "base_resp": base});
     }
     json!({"choices": [{"message": {"content": content}, "finish_reason": finish}],
            "usage": usage, "base_resp": base})
@@ -271,7 +284,7 @@ impl MiniMax {
             min_interval_pct: env_text("CONSULTING_MINIMAX_MIN_INTERVAL_PCT")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(DEFAULT_MIN_INTERVAL_PCT),
-            hit: std::sync::atomic::AtomicBool::new(false),
+            halt: Mutex::new(None),
             max_calls,
             calls: AtomicU64::new(0),
             tokens_in: AtomicU64::new(0),
@@ -295,7 +308,7 @@ impl MiniMax {
             model: DEFAULT_MODEL.into(),
             min_weekly_pct: DEFAULT_MIN_WEEKLY_PCT,
             min_interval_pct: DEFAULT_MIN_INTERVAL_PCT,
-            hit: std::sync::atomic::AtomicBool::new(false),
+            halt: Mutex::new(None),
             max_calls: 0,
             calls: AtomicU64::new(0),
             tokens_in: AtomicU64::new(0),
@@ -335,6 +348,31 @@ impl MiniMax {
             Some((_, n)) => *n += 1,
             None => s.push((k.to_string(), 1)),
         }
+    }
+
+    /// 429・401・402 で止めた理由 (止めていなければ None)
+    pub fn halted(&self) -> Option<String> {
+        self.halt.lock().expect("halt").clone()
+    }
+
+    /// 429・401・402 が返ったら、その夜は新しく呼ばない。理由はログに 1 回だけ出す。止める状態なら true
+    fn halt_on(&self, st: u16) -> bool {
+        let why = match st {
+            429 => "MiniMax が利用の上限 (429) を返したため",
+            401 => "MiniMax が鍵を受け付けなかった (401) ため",
+            402 => "MiniMax が枠切れ・支払いの失敗 (402) を返したため",
+            _ => return false,
+        };
+        let mut h = self.halt.lock().expect("halt");
+        if h.is_none() {
+            tracing::warn!(
+                status = st,
+                reason = why,
+                "consulting_sync: MiniMax の呼び出しをこの夜は止めます"
+            );
+            *h = Some(why.to_string());
+        }
+        true
     }
 
     /// 回数の上限に達したか
@@ -395,8 +433,8 @@ impl MiniMax {
 
     /// 呼ばない理由。呼んでよければ None (Python の `reason_to_stop`)
     pub async fn reason_to_stop(&self) -> Option<String> {
-        if self.hit.load(Ordering::Relaxed) {
-            return Some("MiniMax が利用の上限 (429) を返したため".into());
+        if let Some(why) = self.halted() {
+            return Some(why);
         }
         let g = |p: f64| format!("{p}").trim_end_matches(".0").to_string();
         match self.remaining().await {
@@ -438,8 +476,8 @@ impl MiniMax {
 
     /// 今の呼ばない理由 (`QUOTA_EVERY` に 1 回だけ読み直す)
     pub async fn stop_reason(&self) -> Option<String> {
-        if self.hit.load(Ordering::Relaxed) {
-            return Some("MiniMax が利用の上限 (429) を返したため".into());
+        if let Some(why) = self.halted() {
+            return Some(why);
         }
         let cached = self.quota.lock().expect("quota").clone();
         match cached {
@@ -498,6 +536,29 @@ impl MiniMax {
             temperature,
             MAX_TOKENS,
             true,
+        )
+        .await
+    }
+
+    /// `call_checked_full` と同じで、答えが使えなかったか (`Reply::answered`) も返す (通話の要約の失敗の数え方に使う)
+    pub async fn call_checked_full_reply(
+        &self,
+        prompt: &str,
+        instruction: &str,
+        keys: &[&str],
+        timeout: Duration,
+        temperature: f64,
+    ) -> Reply {
+        self.call_reply(
+            prompt,
+            instruction,
+            keys,
+            timeout,
+            None,
+            temperature,
+            MAX_TOKENS,
+            true,
+            &CallOpts::default(),
         )
         .await
     }
@@ -670,10 +731,10 @@ impl MiniMax {
                 }
             };
             let st = r.status().as_u16();
-            if st == 429 {
-                // 利用の上限。この回はもう呼ばない (Python の `MQ.hit_limit()`。2026-12-24)
-                self.count("HTTP429");
-                self.hit.store(true, Ordering::Relaxed);
+            if [429, 401, 402].contains(&st) {
+                // 利用の上限・鍵・枠切れ。この回はもう呼ばない (429 は Python の `MQ.hit_limit()`。2026-12-24)
+                self.count(&format!("HTTP{st}"));
+                self.halt_on(st);
                 return Reply {
                     obj: None,
                     cut: cut_seen,
@@ -937,17 +998,18 @@ impl MiniMax {
                 .pointer("/base_resp/status_code")
                 .is_some_and(|v| !v.is_null());
             if st == 429 || matches!(code, Some(c) if c == 1002.0 || c == 1008.0) {
-                if st == 429 {
-                    self.hit.store(true, Ordering::Relaxed);
-                }
+                self.halt_on(st);
                 self.count("利用の上限");
                 return Err(AskFail::Stop("provider_limit"));
             }
             if st == 401 || st == 403 || code == Some(1004.0) {
+                self.halt_on(st);
                 self.count("認証");
                 return Err(AskFail::Stop("authentication_error"));
             }
             if st >= 400 || (has_code && code != Some(0.0)) {
+                // 402 (枠切れ・支払い) はその夜のほかの段も止める
+                self.halt_on(st);
                 self.count(&format!("HTTP{st}"));
                 return Err(AskFail::Stop("provider_error"));
             }
@@ -1092,6 +1154,51 @@ pub(crate) mod fake {
         .into_response()
     }
 
+    /// 決めた順に HTTP の状態と答えを返す偽の MiniMax (使い切ったら最後の段を返す。枠の残りは `weekly` %)。
+    /// 答えが `EMPTY` なら HTTP 200 で空の本文を返す。(送られた回数, URL)
+    pub async fn scripted(
+        steps: Vec<(u16, &'static str, &'static str)>,
+        weekly: usize,
+    ) -> (Arc<AtomicUsize>, String) {
+        use axum::http::StatusCode;
+        let n = Arc::new(AtomicUsize::new(0));
+        let n2 = n.clone();
+        let app = Router::new().fallback(move |req: Request<Body>| {
+            let n = n2.clone();
+            let steps = steps.clone();
+            async move {
+                if req.uri().path().ends_with("/token_plan/remains") {
+                    return Json(json!({"model_remains": [{"model_name": "general",
+                        "current_weekly_remaining_percent": weekly,
+                        "current_interval_remaining_percent": 90}],
+                        "base_resp": {"status_code": 0}}))
+                    .into_response();
+                }
+                let i = n.fetch_add(1, Ordering::SeqCst).min(steps.len() - 1);
+                let (st, content, finish) = steps[i];
+                if st != 200 {
+                    return (StatusCode::from_u16(st).unwrap(), "{}").into_response();
+                }
+                if content == EMPTY {
+                    return "".into_response();
+                }
+                Json(
+                    json!({"choices": [{"message": {"content": content}, "finish_reason": finish}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                    "base_resp": {"status_code": 0}}),
+                )
+                .into_response()
+            }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (n, url)
+    }
+
+    /// `scripted` で HTTP 200 の空の本文を返す印
+    pub const EMPTY: &str = "<empty>";
+
     pub async fn start(answer: Box<Answer>) -> (Arc<Fake>, String) {
         let f = Arc::new(Fake {
             answer,
@@ -1215,44 +1322,6 @@ data: [DONE]\n";
         assert!(extract_json("なし").is_none());
     }
 
-    /// 決めた順に HTTP の状態と答えを返す偽の MiniMax (使い切ったら最後の段を返す。枠の残りは `weekly` %)
-    async fn scripted(
-        steps: Vec<(u16, &'static str, &'static str)>,
-        weekly: usize,
-    ) -> (Arc<std::sync::atomic::AtomicUsize>, String) {
-        use axum::{http::StatusCode, response::IntoResponse, Json, Router};
-        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let n2 = n.clone();
-        let app = Router::new().fallback(move |req: axum::http::Request<axum::body::Body>| {
-            let n = n2.clone();
-            let steps = steps.clone();
-            async move {
-                if req.uri().path().ends_with("/token_plan/remains") {
-                    return Json(json!({"model_remains": [{"model_name": "general",
-                        "current_weekly_remaining_percent": weekly,
-                        "current_interval_remaining_percent": 90}],
-                        "base_resp": {"status_code": 0}}))
-                    .into_response();
-                }
-                let i = n.fetch_add(1, Ordering::SeqCst).min(steps.len() - 1);
-                let (st, content, finish) = steps[i];
-                if st != 200 {
-                    return (StatusCode::from_u16(st).unwrap(), "{}").into_response();
-                }
-                Json(
-                    json!({"choices": [{"message": {"content": content}, "finish_reason": finish}],
-                    "usage": {"prompt_tokens": 1, "completion_tokens": 1},
-                    "base_resp": {"status_code": 0}}),
-                )
-                .into_response()
-            }
-        });
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", l.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        (n, url)
-    }
-
     /// 読めなかった理由ごとに、「答えは返ったのに使えなかった」(議事の読めなかった夜に数える) かどうか
     #[tokio::test]
     async fn 読めなかった理由ごとに_答えが使えなかったかを分ける() {
@@ -1264,22 +1333,22 @@ data: [DONE]\n";
         };
         // MiniMax 側の都合: 数えない
         for st in [401u16, 402, 403, 429] {
-            let (n, url) = scripted(vec![(st, "", "")], 90).await;
+            let (n, url) = fake::scripted(vec![(st, "", "")], 90).await;
             let r = ask(url).await;
             assert!(r.obj.is_none() && !r.answered, "HTTP {st}");
             assert_eq!(n.load(Ordering::SeqCst), 1, "HTTP {st} は投げ直さない");
         }
         // 枠の残りが下限を切った: 送らずに終わる。数えない
-        let (n, url) = scripted(vec![(200, "{\"a\": \"はい\"}", "stop")], 10).await;
+        let (n, url) = fake::scripted(vec![(200, "{\"a\": \"はい\"}", "stop")], 10).await;
         let r = ask(url).await;
         assert!(r.obj.is_none() && !r.answered);
         assert_eq!(n.load(Ordering::SeqCst), 0);
         // 答えが上限で切れ続けた: 数える
-        let (_, url) = scripted(vec![(200, "{\"a\": ", "length")], 90).await;
+        let (_, url) = fake::scripted(vec![(200, "{\"a\": ", "length")], 90).await;
         let r = ask(url).await;
         assert!(r.obj.is_none() && r.cut && r.answered);
         // 形が合わない (JSON にならない・キーが違う) が続いた: 数える
-        let (_, url) = scripted(
+        let (_, url) = fake::scripted(
             vec![(200, "答えです", "stop"), (200, "{\"b\": 1}", "stop")],
             90,
         )
@@ -1288,7 +1357,7 @@ data: [DONE]\n";
         assert!(r.obj.is_none() && !r.cut && r.answered);
         // 使えない答えのあとに 429・402: 分けにくいので数えない
         for st in [429u16, 402] {
-            let (_, url) = scripted(vec![(200, "答えです", "stop"), (st, "", "")], 90).await;
+            let (_, url) = fake::scripted(vec![(200, "答えです", "stop"), (st, "", "")], 90).await;
             let r = ask(url).await;
             assert!(
                 r.obj.is_none() && !r.answered,
@@ -1296,11 +1365,11 @@ data: [DONE]\n";
             );
         }
         // 500 (投げ直す失敗) をはさんで使えない答えが続いた: 数えない
-        let (_, url) = scripted(vec![(500, "", ""), (200, "答えです", "stop")], 90).await;
+        let (_, url) = fake::scripted(vec![(500, "", ""), (200, "答えです", "stop")], 90).await;
         let r = ask(url).await;
         assert!(r.obj.is_none() && !r.answered);
         // 使えない答えのあとに回数の上限: 数えない
-        let (_, url) = scripted(vec![(200, "答えです", "stop")], 90).await;
+        let (_, url) = fake::scripted(vec![(200, "答えです", "stop")], 90).await;
         let mut mm = MiniMax::for_test(&url);
         mm.max_calls = 2;
         let r = mm
@@ -1308,8 +1377,94 @@ data: [DONE]\n";
             .await;
         assert!(r.obj.is_none() && !r.answered);
         // 読めたとき
-        let (_, url) = scripted(vec![(200, "{\"a\": \"はい\"}", "stop")], 90).await;
+        let (_, url) = fake::scripted(vec![(200, "{\"a\": \"はい\"}", "stop")], 90).await;
         let r = ask(url).await;
         assert!(r.obj.is_some());
+    }
+
+    /// 401・402 (と 429) が返ったら、その夜は新しく呼ばない。403 は止めない
+    #[tokio::test]
+    async fn 鍵の誤りと枠切れはその夜の呼び出しを止める() {
+        let t = Duration::from_secs(5);
+        for (st, word) in [(401u16, "401"), (402, "402"), (429, "429")] {
+            let (n, url) =
+                fake::scripted(vec![(st, "", ""), (200, "{\"a\": \"はい\"}", "stop")], 90).await;
+            let mm = MiniMax::for_test(&url);
+            assert!(mm.halted().is_none());
+            let r = mm
+                .call_checked_reply("問い", "", &["a"], t, None, &CallOpts::default())
+                .await;
+            assert!(r.obj.is_none());
+            let why = mm.halted().expect("止めた理由");
+            assert!(why.contains(word), "{why}");
+            // CS_メタ の「MiniMax の枠」と、段ごとの新しい件の確かめに同じ理由が出る
+            assert_eq!(mm.reason_to_stop().await.as_deref(), Some(why.as_str()));
+            assert_eq!(mm.stop_reason().await.as_deref(), Some(why.as_str()));
+            assert!(!mm.ok().await);
+            // 次の問い (別の段) も送らない
+            let again = mm.call_checked("別の問い", "", &["a"], t).await;
+            assert!(again.is_none());
+            assert!(matches!(
+                mm.ask_plain("別の問い", DEFAULT_MODEL, t).await,
+                Err(AskFail::Stop(_))
+            ));
+            assert_eq!(n.load(Ordering::SeqCst), 1, "HTTP {st} のあとは送らない");
+        }
+        // 403 は「そのモデルだけ使えない」ことがあるので止めない
+        let (n, url) =
+            fake::scripted(vec![(403, "", ""), (200, "{\"a\": \"はい\"}", "stop")], 90).await;
+        let mm = MiniMax::for_test(&url);
+        assert!(mm.call_checked("問い", "", &["a"], t).await.is_none());
+        assert!(mm.halted().is_none());
+        assert!(mm.call_checked("問い", "", &["a"], t).await.is_some());
+        assert_eq!(n.load(Ordering::SeqCst), 2);
+        // 種別・会社名・取引の選択 (ask_plain) で返っても止める
+        for st in [401u16, 402] {
+            let (n, url) =
+                fake::scripted(vec![(st, "", ""), (200, "{\"a\": \"はい\"}", "stop")], 90).await;
+            let mm = MiniMax::for_test(&url);
+            assert!(mm.ask_plain("問い", DEFAULT_MODEL, t).await.is_err());
+            assert!(mm.halted().is_some(), "ask_plain の HTTP {st}");
+            assert!(mm.call_checked("問い", "", &["a"], t).await.is_none());
+            assert_eq!(n.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    /// 少しずつ受け取る形で、HTTP 200 のまま中身でエラー・空の本文が来たら、答えが使えなかったとは数えない
+    #[test]
+    fn 少しずつの形で答えが届かなければchoicesを付けない() {
+        // 普通の JSON で中身のエラー (残高不足 1008): そのまま渡す (呼ぶ側は base_resp の失敗として扱う)
+        let d = assemble_stream(br#"{"base_resp": {"status_code": 1008, "status_msg": "x"}}"#);
+        assert_eq!(d.pointer("/base_resp/status_code"), Some(&json!(1008)));
+        assert!(d.get("choices").is_none());
+        // data: の行でエラー
+        let d = assemble_stream(b"data: {\"error\": {\"message\": \"x\"}}\n\ndata: [DONE]\n");
+        assert!(d.get("choices").is_none());
+        // 空の本文
+        assert!(assemble_stream(b"").get("choices").is_none());
+        // 中身が空でも choices が届いた答えは、今までどおり組み立てる
+        let d = assemble_stream(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}]}\n",
+        );
+        assert_eq!(d.pointer("/choices/0/message/content"), Some(&json!("")));
+    }
+
+    #[tokio::test]
+    async fn 少しずつの形で空の本文が続いても数えない() {
+        let (_, url) = fake::scripted(vec![(200, fake::EMPTY, "")], 90).await;
+        let mut mm = MiniMax::for_test(&url);
+        mm.stream = true;
+        let r = mm
+            .call_checked_reply(
+                "問い",
+                "",
+                &["a"],
+                Duration::from_secs(5),
+                None,
+                &CallOpts::default(),
+            )
+            .await;
+        assert!(r.obj.is_none() && !r.answered);
+        assert!(mm.stat("choicesが無い") >= 1);
     }
 }

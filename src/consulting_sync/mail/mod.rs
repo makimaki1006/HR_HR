@@ -2301,9 +2301,22 @@ pub async fn backfill(
     let mut pos = 0usize;
     let mut running = FuturesUnordered::new();
     let workers = cfg.workers.max(1);
+    // MiniMax 側の都合 (HTTP の失敗・通信の失敗など) で続けて読めなかった数。10 通続けば、その夜の過去分は止める。
+    // 答えは返ったのに使えなかったメールは MiniMax が動いているので 0 に戻す (前の夜に読めなかったメールが
+    // 先頭に並んでも止まらないように)
+    let mut in_a_row = 0usize;
     loop {
         if out.stopped.is_none() {
-            let why = if cfg.stops.passed_new() {
+            let why = if in_a_row >= llm::STOP_AFTER_FAILURES {
+                tracing::warn!(
+                    "consulting sync: 過去分のメールを MiniMax 側の都合で {} 通続けて読めなかったので、この夜の過去分は止めます",
+                    llm::STOP_AFTER_FAILURES
+                );
+                Some(format!(
+                    "MiniMax 側の都合で {} 通続けて読めなかった",
+                    llm::STOP_AFTER_FAILURES
+                ))
+            } else if cfg.stops.passed_new() {
                 Some("夜の更新の残り時間".to_string())
             } else if mm.exhausted() {
                 Some("呼び出しの回数の上限".to_string())
@@ -2366,7 +2379,7 @@ pub async fn backfill(
                     ts: &o.ts,
                     direction: &o.direction,
                 };
-                let got = llm::read_mail(mm, &m).await.map(|mut g| {
+                let got = llm::read_mail_why(mm, &m).await.map(|mut g| {
                     g.insert("hash".into(), json!(llm::body_hash(&o.subject, &o.text)));
                     Value::Object(g)
                 });
@@ -2387,11 +2400,19 @@ pub async fn backfill(
             None => running.next().await,
         };
         match next {
-            Some((id, Some(v))) => {
+            Some((id, Ok(v))) => {
                 out.read += 1;
+                in_a_row = 0;
                 fresh.insert(id, v);
             }
-            Some((_, None)) => out.failed += 1,
+            Some((_, Err(side))) => {
+                out.failed += 1;
+                if side {
+                    in_a_row += 1;
+                } else {
+                    in_a_row = 0;
+                }
+            }
             None => break,
         }
     }
@@ -2811,5 +2832,130 @@ mod assoc_tests {
             .as_deref()
             .unwrap_or("")
             .contains("過去分の下限 60%"));
+    }
+
+    /// 毎晩の分と同じく、理由を問わず 10 通続けて読めなければ、その夜の過去分は止める (403 が続く夜など)
+    #[tokio::test]
+    async fn 過去分は10通続けて読めなければその夜は止める() {
+        use super::{backfill, llm, BackfillConfig};
+        use crate::consulting_sync::ai::{fake, MiniMax};
+        use crate::consulting_sync::fake_hubspot::{start, FakeHubSpot};
+        let mut h = FakeHubSpot::default();
+        let mut lines = String::new();
+        for i in 0..40 {
+            let id = format!("{}", 200 + i);
+            h.object(
+                "emails",
+                &id,
+                json!({"hs_email_subject": "件名", "hs_email_text": "本文",
+                       "hs_timestamp": "2026-12-20T01:00:00Z", "hs_email_direction": "EMAIL"}),
+            );
+            lines.push_str(&format!(
+                "{}\n",
+                json!({"id": id, "ts": format!("2026-11-{:02}T00:00:00Z", 1 + i % 28)})
+            ));
+        }
+        let (_h, client) = start(h).await;
+        let cfg = BackfillConfig {
+            stops: llm::Stops::default(),
+            workers: 2,
+            min_weekly_pct: super::BACKFILL_MIN_WEEKLY_PCT,
+        };
+        // 403 (止める理由にならない失敗) が続く
+        let (n, url) = fake::scripted(vec![(403, "", "")], 90).await;
+        let mm = MiniMax::for_test(&url);
+        let night = backfill(&client, &mm, &lines, cfg).await;
+        assert_eq!(night.todo, 40);
+        assert_eq!(night.read, 0);
+        assert!(
+            (10..=12).contains(&night.failed),
+            "読んでいた途中の分まで: {}",
+            night.failed
+        );
+        assert!(night
+            .stopped
+            .as_deref()
+            .unwrap_or("")
+            .contains("10 通続けて読めなかった"));
+        assert!(mm.halted().is_none(), "403 ではほかの段は止めない");
+        let sent = n.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(sent <= 12 * 2, "送った回数: {sent}");
+        // 読めた答えが間にあれば、続けての数は戻る (止まらずに最後まで読む)
+        let answer = "{\"kind\": \"出さない\", \"mtg_date\": \"\", \"next_planned\": \"\"}";
+        let mut steps: Vec<(u16, &'static str, &'static str)> = Vec::new();
+        for _ in 0..40 {
+            steps.extend([
+                (403, "", ""),
+                (403, "", ""),
+                (403, "", ""),
+                (200, answer, "stop"),
+            ]);
+        }
+        let (_, url) = fake::scripted(steps, 90).await;
+        let mm = MiniMax::for_test(&url);
+        let night = backfill(&client, &mm, &lines, BackfillConfig { workers: 1, ..cfg }).await;
+        assert!(night.stopped.is_none(), "{:?}", night.stopped);
+        assert_eq!(night.read + night.failed, 40);
+    }
+
+    /// 答えは返ったのに使えなかったメールは、続けての数に入れない。前の夜に読めなかったメールが先頭に
+    /// 並んでも (2 晩目から)、100 通に 1 通だめなメールがあっても、1 晩に読める数はほとんど落ちない
+    #[tokio::test]
+    async fn 答えが使えないメールが先頭に並んでも過去分は進む() {
+        use super::{backfill, llm, BackfillConfig};
+        use crate::consulting_sync::ai::{fake, MiniMax};
+        use crate::consulting_sync::fake_hubspot::{start, FakeHubSpot};
+        use serde_json::Value;
+        use std::time::Duration;
+        let mut h = FakeHubSpot::default();
+        let mut lines = String::new();
+        let mut bad = 0;
+        for i in 0..300 {
+            let id = format!("{}", 1000 + i);
+            // 新しい 15 通 (前の夜に読めずに先頭に残った分) と、残りの 100 通に 1 通は、いつも使えない答えが返る
+            let is_bad = i < 15 || i % 100 == 50;
+            bad += usize::from(is_bad);
+            h.object(
+                "emails",
+                &id,
+                json!({"hs_email_subject": if is_bad { "だめ" } else { "ふつう" }, "hs_email_text": "本文",
+                       "hs_timestamp": "2026-12-20T01:00:00Z", "hs_email_direction": "EMAIL"}),
+            );
+            // i が小さいほど新しい (先に読む)
+            lines.push_str(&format!(
+                "{}\n",
+                json!({"id": id, "ts": format!("2026-12-{:02}T{:02}:{:02}:00Z", 20 - i / 100, 23 - (i % 100) / 5, (i % 5) * 10)})
+            ));
+        }
+        let (_h, client) = start(h).await;
+        let answer = "{\"kind\": \"出さない\", \"mtg_date\": \"\", \"next_planned\": \"\"}";
+        let (_f, url) = fake::start(Box::new(move |b: &Value| {
+            let t = b
+                .pointer("/messages/0/content")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let a = if t.contains("件名: だめ") {
+                "答えです"
+            } else {
+                answer
+            };
+            (Duration::ZERO, a.into(), "stop")
+        }))
+        .await;
+        let mm = MiniMax::for_test(&url);
+        let night = backfill(
+            &client,
+            &mm,
+            &lines,
+            BackfillConfig {
+                stops: llm::Stops::default(),
+                workers: 2,
+                min_weekly_pct: super::BACKFILL_MIN_WEEKLY_PCT,
+            },
+        )
+        .await;
+        assert!(night.stopped.is_none(), "止めない: {:?}", night.stopped);
+        assert_eq!(night.todo, 300);
+        assert_eq!((night.read, night.failed), (300 - bad, bad));
     }
 }

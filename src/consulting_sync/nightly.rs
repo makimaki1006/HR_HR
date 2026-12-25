@@ -879,9 +879,27 @@ pub async fn build(
                 "consulting sync: 過去分のメールの読み取り"
             );
             mail_backfilled = b.read;
+            // 続けて読めなかったので止めた夜は、CS_メタ の「MiniMax の枠」にも出す (429・401・402 は下で出す)
+            if let Some(w) = b
+                .stopped
+                .as_deref()
+                .filter(|w| w.contains("続けて読めなかった"))
+            {
+                if quota_stopped.is_none() && mm.halted().is_none() {
+                    quota_stopped = Some(format!(
+                        "過去分のメールを {w}ため、過去分のメールの読み取りを止めました。次の夜に続きを読みます"
+                    ));
+                }
+            }
             if let Some(t) = b.signals {
                 c4.artifacts.insert(mail::SIGNALS_FILE.to_string(), t);
             }
+        }
+    }
+    // 過去分のメールの途中で 429・401・402 が返ったときも、CS_メタ の「MiniMax の枠」に止めた理由を出す
+    if quota_stopped.is_none() {
+        if let Some(why) = mm.as_ref().and_then(|m| m.halted()) {
+            quota_stopped = Some(super::ai::stopped_text(&why));
         }
     }
     if let Some(m) = mm.as_ref() {
@@ -1187,24 +1205,29 @@ async fn run_call_summary(
         .as_ref()
         .and_then(|a| a.get(cs::LEDGER))
         .unwrap_or_default();
-    let done = cs::load_done(&old);
+    let base = previous.tables.get(cs::TABLE).cloned().unwrap_or_default();
+    let base_maps = mtg::sheet::table_maps(&base);
+    // 表に前からある「失敗」の行だけの電話は、1 回読めなかったものとして、まだ試していない電話の後ろで読み直す
+    let failed_rows = cs::failed_only(&base_maps);
+    let mut done = cs::load_done(&old);
+    cs::seed_failed(&mut done, &failed_rows);
     let (dc, rows) = call_targets(previous, deals, c2);
     let todo: Vec<cs::Call> = rows
         .iter()
         .filter(|c| cs::needs_work(c, done.get(&c.call_id)))
         .cloned()
         .collect();
-    let base = previous.tables.get(cs::TABLE).cloned().unwrap_or_default();
-    let have: std::collections::HashSet<String> = mtg::sheet::table_maps(&base)
+    let have: std::collections::HashSet<String> = base_maps
         .iter()
         .filter_map(|r| {
             r.get("call_id")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string)
         })
+        .filter(|id| !failed_rows.contains(id))
         .collect();
     let eligible = todo.iter().filter(|c| !have.contains(&c.call_id)).count();
-    let new = cs::select(todo, &have, cfg.call_limit);
+    let new = cs::select_with(todo, &have, cfg.call_limit, &done, &failed_rows);
     let mut notes = Vec::new();
     let out = cs::run(
         zoom,
@@ -1242,7 +1265,7 @@ async fn run_call_summary(
     }
     let new_rows = cs::sheet_rows(&ledger, &dc, &out.transcripts);
     let merged = mtg::sheet::append_events(
-        mtg::sheet::table_maps(&base),
+        cs::drop_replaced_failed(base_maps, &new_rows),
         &new_rows,
         &["call_id", "deal_id"],
         "ts",
