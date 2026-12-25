@@ -15,6 +15,7 @@
 //! は写していない。失敗したら段ごと止める。
 
 pub mod ev;
+pub mod llm;
 pub mod names;
 pub mod resolver;
 pub mod text;
@@ -126,6 +127,8 @@ const REPOINT_TEXT: usize = 20000;
 const A_HITS: &str = "consulting_mtg_mail/mail_hits.jsonl";
 const A_GRAPH: &str = "consulting_mtg_mail/deal_email_map.json";
 const A_SIGNALS: &str = "consulting_mtg_mail/mail_history_signals.jsonl";
+/// 1 通ごとの読み (`CS_日次状態` の中のファイル)。過去分の読み取りがこの中の `_llm` を足す
+pub const SIGNALS_FILE: &str = A_SIGNALS;
 const A_EVIDENCE: &str = "consulting_mtg_mail/zoom_evidence.jsonl";
 const A_EVIDENCE_VERSION: &str = "consulting_mtg_mail/zoom_evidence_version.json";
 const A_BACKLOG: &str = "consulting_mtg_mail/nightly_body_backlog.json";
@@ -186,6 +189,8 @@ pub struct C3Outcome {
     /// `history.py` が書くもの
     #[serde(skip)]
     pub artifacts: crate::consulting_sync::state::OutArts,
+    /// 次の夜へ渡す 1 通ごとの読みのうち、今の版の MiniMax の読み (`_llm`) が無い通の数
+    pub mail_backlog: usize,
     pub since: String,
     pub warnings: Vec<String>,
     pub stats: BTreeMap<String, String>,
@@ -285,6 +290,8 @@ pub(crate) struct Sig {
     scheduling: bool,
     /// 保存済みの MiniMax の読み (`_llm`) が付いているか (前の夜と数を比べる)
     has_llm: bool,
+    /// `_llm` が今の版 (`llm::VERSION`) か (積み残しを数える。Python の `failure_ledger.backlog`)
+    llm_current: bool,
 }
 
 impl Sig {
@@ -324,12 +331,13 @@ impl Sig {
             resched: flag("_resched"),
             scheduling: flag("_scheduling"),
             has_llm: raw.get("_llm").is_some_and(Value::is_object),
+            llm_current: raw.pointer("/_llm/v").and_then(Value::as_i64) == Some(llm::VERSION),
         }
     }
 }
 
 /// 保存済みの MiniMax の読みを使うか (Python は `CONSULTING_MAIL_LLM=1` のとき。本番の夜の更新は 1)。`0` で使わない
-fn llm_enabled() -> bool {
+pub fn llm_enabled() -> bool {
     std::env::var("CONSULTING_MAIL_LLM").map_or(true, |v| v.trim() != "0")
 }
 
@@ -930,6 +938,10 @@ pub async fn build_c3(
     now: DateTime<Utc>,
     internal_domains: Vec<String>,
     ledger: &[Value],
+    // C6: MiniMax でメールの種類と日付を新しく読む (無ければ前の夜の読みを引き継ぐだけ)
+    mm: Option<&crate::consulting_sync::ai::MiniMax>,
+    // 新しく読むメールの締め切り (読めなかったメールは過去分の読み取りに回る)
+    mail_stops: llm::Stops,
 ) -> Result<C3Outcome, C3Error> {
     let started = Instant::now();
     let hs = Hs {
@@ -1123,13 +1135,46 @@ pub async fn build_c3(
     })
     .map_err(C3Error::Stopped)?;
     super::mark("c3.signals.file");
+    // 前の夜の読みと中身が違うメールを MiniMax で新しく読む (C6。Python の `llm_kind.read_changed`)
+    let mut fresh: HashMap<String, Value> = HashMap::new();
+    if let (true, Some(mm)) = (llm, mm) {
+        let todo: Vec<llm::Mail> = objects
+            .iter()
+            .filter(|(mid, o)| {
+                available.contains(mid)
+                    && signals
+                        .get(mid)
+                        .and_then(|p| kept_llm(&p.line, &o.subject, &o.text))
+                        .is_none()
+            })
+            .take(llm::night_limit())
+            .map(|(mid, o)| llm::Mail {
+                id: mid,
+                subject: &o.subject,
+                text: &o.text,
+                ts: &o.ts,
+                direction: &o.direction,
+            })
+            .collect();
+        super::mark("c3.llm");
+        let r = llm::read_changed(mm, &todo, llm::WORKERS, mail_stops).await;
+        if let Some(why) = &r.stopped {
+            tracing::warn!(reason = %why, read = r.got.len(), todo = todo.len(), "consulting sync: メールの読み取りを途中で止めました (残りは過去分として後で読みます)");
+        }
+        fresh = r.got.into_iter().collect();
+        out.stats.insert(
+            "メールの種類を新しく読んだメール".into(),
+            format!("{} / {}", fresh.len(), todo.len()),
+        );
+    }
     for (mid, o) in &objects {
         let mut s = signal(mid, &o.subject, &o.text, &o.ts, &o.direction);
-        // 中身が同じなら前の夜の MiniMax の読みを引き継ぐ (Python は追っているメールだけ。新しくは読まない)
+        // 中身が同じなら前の夜の MiniMax の読みを引き継ぎ、違えばこの夜に読んだもの (Python は追っているメールだけ)
         if llm && available.contains(mid) {
             let kept = signals
                 .get(mid)
-                .and_then(|p| kept_llm(&p.line, &o.subject, &o.text));
+                .and_then(|p| kept_llm(&p.line, &o.subject, &o.text))
+                .or_else(|| fresh.remove(mid));
             if let (Some(k), Some(m)) = (kept, s.as_object_mut()) {
                 m.insert("_llm".into(), k);
             }
@@ -1196,6 +1241,11 @@ pub async fn build_c3(
         })
         .collect();
     let now_llm = sig_order.iter().filter(|m| signals[*m].has_llm).count();
+    // まだ MiniMax で読んでいないメール (CS_メタ の「要約の積み残し」)
+    out.mail_backlog = sig_order
+        .iter()
+        .filter(|m| !signals[*m].llm_current)
+        .count();
     out.artifacts.insert(
         A_SIGNALS.into(),
         sig_order
@@ -2177,6 +2227,183 @@ async fn collect_pmis(zoom: &ZoomClient) -> Result<(HashMap<String, String>, u32
     Ok((out, n))
 }
 
+/// 過去分の読み取りの設定
+#[derive(Clone, Copy, Debug)]
+pub struct BackfillConfig {
+    pub stops: llm::Stops,
+    pub workers: usize,
+}
+
+/// 過去分の読み取りの結果
+#[derive(Debug, Default)]
+pub struct BackfillOut {
+    /// `_llm` を足した 1 通ごとの読み (1 通も読めなければ None = 前のまま)
+    pub signals: Option<String>,
+    /// まだ今の版の `_llm` が無かったメール (読む前)
+    pub todo: usize,
+    pub read: usize,
+    pub failed: usize,
+    /// 途中で新しいメールを投げるのをやめた理由
+    pub stopped: Option<String>,
+}
+
+/// 過去分の読み取りで本文を読む項目 (印は件名と本文だけで作るので HTML は読まない)
+const BACKFILL_PROPS: [&str; 4] = [
+    "hs_email_subject",
+    "hs_email_text",
+    "hs_timestamp",
+    "hs_email_direction",
+];
+
+/// 1 通ごとの読みのうち、今の版の `_llm` が無いメールを新しい順に読み、`_llm` を足す
+/// (Python の `fill_from_sheet.mail_kind_backfill` → `llm_kind.backfill`)。
+/// 毎晩の新しい分を読み終えたあとに、夜の更新の残りの時間と枠だけで読む。読めなかったメールは次の夜に続きから読む。
+/// 本文は HubSpot から 100 通ずつ読み、残さない
+pub async fn backfill(
+    client: &HubSpotClient,
+    mm: &crate::consulting_sync::ai::MiniMax,
+    signals: &str,
+    cfg: BackfillConfig,
+) -> BackfillOut {
+    use futures::stream::FuturesUnordered;
+    let mut out = BackfillOut::default();
+    let mut todo: Vec<(String, String)> = Vec::new();
+    for line in signals.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if v.pointer("/_llm/v").and_then(Value::as_i64) == Some(llm::VERSION) {
+            continue;
+        }
+        let id = sv(&v, "id");
+        if !id.is_empty() {
+            todo.push((sv(&v, "ts"), id));
+        }
+    }
+    // 新しいメールから読む (画面で見る直近の分を先に埋める)
+    todo.sort_by(|a, b| b.0.cmp(&a.0));
+    out.todo = todo.len();
+    let hs = Hs {
+        client,
+        requests: std::cell::Cell::new(0),
+    };
+    let stop_reason = |stopped: &mut Option<String>, w: String| {
+        stopped.get_or_insert(w);
+    };
+    let mut fresh: HashMap<String, Value> = HashMap::new();
+    let mut queue: std::collections::VecDeque<(String, MailObj)> = Default::default();
+    let mut pos = 0usize;
+    let mut running = FuturesUnordered::new();
+    let workers = cfg.workers.max(1);
+    loop {
+        if out.stopped.is_none() {
+            let why = if cfg.stops.passed_new() {
+                Some("夜の更新の残り時間".to_string())
+            } else if mm.exhausted() {
+                Some("呼び出しの回数の上限".to_string())
+            } else {
+                mm.stop_reason().await
+            };
+            if let Some(w) = why {
+                stop_reason(&mut out.stopped, w);
+            }
+        }
+        // 本文を先に読み、終わった順に次を投げる
+        while out.stopped.is_none() && queue.len() < workers * 2 && pos < todo.len() {
+            let ids: Vec<String> = todo[pos..(pos + 100).min(todo.len())]
+                .iter()
+                .map(|t| t.1.clone())
+                .collect();
+            pos += ids.len();
+            match hs.read_mails(&ids, &BACKFILL_PROPS).await {
+                Ok(got) => {
+                    for id in ids {
+                        if let Some(p) = got.get(&id) {
+                            let g = |k: &str| p.get(k).cloned().unwrap_or_default();
+                            queue.push_back((
+                                id,
+                                MailObj {
+                                    subject: g("hs_email_subject"),
+                                    text: g("hs_email_text"),
+                                    ts: g("hs_timestamp"),
+                                    direction: g("hs_email_direction"),
+                                    ..Default::default()
+                                },
+                            ));
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "consulting sync: 過去分のメールの本文を読めないので、残りは次の夜に読みます");
+                    stop_reason(&mut out.stopped, "HubSpot から本文を読めない".into());
+                }
+            }
+        }
+        while out.stopped.is_none() && running.len() < workers {
+            let Some((id, o)) = queue.pop_front() else {
+                break;
+            };
+            running.push(async move {
+                let m = llm::Mail {
+                    id: &id,
+                    subject: &o.subject,
+                    text: &o.text,
+                    ts: &o.ts,
+                    direction: &o.direction,
+                };
+                let got = llm::read_mail(mm, &m).await.map(|mut g| {
+                    g.insert("hash".into(), json!(llm::body_hash(&o.subject, &o.text)));
+                    Value::Object(g)
+                });
+                (id, got)
+            });
+        }
+        if running.is_empty() {
+            break;
+        }
+        let next = match cfg.stops.hard_stop {
+            Some(t) => tokio::select! {
+                r = running.next() => r,
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(t)) => {
+                    stop_reason(&mut out.stopped, "夜の更新の残り時間 (読んでいる途中のメールは次の夜に読む)".into());
+                    break;
+                }
+            },
+            None => running.next().await,
+        };
+        match next {
+            Some((id, Some(v))) => {
+                out.read += 1;
+                fresh.insert(id, v);
+            }
+            Some((_, None)) => out.failed += 1,
+            None => break,
+        }
+    }
+    drop(running);
+    if fresh.is_empty() {
+        return out;
+    }
+    let mut text = String::with_capacity(signals.len() + fresh.len() * 120);
+    for line in signals.lines() {
+        let id = serde_json::from_str::<Value>(line)
+            .ok()
+            .map(|v| (sv(&v, "id"), v));
+        match id {
+            Some((id, mut v)) if fresh.contains_key(&id) => {
+                if let Some(m) = v.as_object_mut() {
+                    m.insert("_llm".into(), fresh.remove(&id).unwrap_or(Value::Null));
+                }
+                text.push_str(&v.to_string());
+            }
+            _ => text.push_str(line),
+        }
+        text.push('\n');
+    }
+    out.signals = Some(text);
+    out
+}
+
 #[cfg(test)]
 mod assoc_tests {
     use std::collections::{BTreeSet, HashMap, HashSet};
@@ -2444,5 +2671,101 @@ mod assoc_tests {
             .filter(|p| p.contains("/deals/companies/"))
             .count();
         assert_eq!(company_reads, 1);
+    }
+
+    #[tokio::test]
+    async fn 過去分は新しい順に残りの時間だけ読み_読めなかった分は次の夜に読む() {
+        use super::{backfill, llm, BackfillConfig};
+        use crate::consulting_sync::ai::{fake, MiniMax};
+        use crate::consulting_sync::fake_hubspot::{start, FakeHubSpot};
+        use serde_json::Value;
+        use std::time::{Duration, Instant};
+        let mut h = FakeHubSpot::default();
+        for (id, subject) in [
+            ("102", "遅い"),
+            ("103", "遅い"),
+            ("104", "遅い"),
+            ("105", "早い"),
+        ] {
+            h.object(
+                "emails",
+                id,
+                json!({"hs_email_subject": subject, "hs_email_text": "本文",
+                       "hs_timestamp": "2026-12-20T01:00:00Z", "hs_email_direction": "EMAIL"}),
+            );
+        }
+        let (_h, client) = start(h).await;
+        let signals: String = [
+            json!({"id": "101", "ts": "2026-12-24T00:00:00Z",
+                   "_llm": {"kind": "出さない", "mtg_date": "", "next_planned": "", "v": llm::VERSION, "hash": "x"}}),
+            json!({"id": "102", "ts": "2026-12-01T00:00:00Z"}),
+            json!({"id": "103", "ts": "2026-12-02T00:00:00Z"}),
+            json!({"id": "104", "ts": "2026-12-03T00:00:00Z"}),
+            json!({"id": "105", "ts": "2026-12-04T00:00:00Z"}),
+        ]
+        .iter()
+        .map(|v| format!("{v}\n"))
+        .collect();
+        let answer = "{\"kind\": \"出さない\", \"mtg_date\": \"\", \"next_planned\": \"\"}";
+        // 遅い夜: 件名「早い」だけすぐ返り、ほかは 30 秒かかる
+        let (_slow, url) = fake::start(Box::new(move |b: &Value| {
+            let t = b
+                .pointer("/messages/0/content")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let wait = if t.contains("件名: 早い") { 0 } else { 30 };
+            (Duration::from_secs(wait), answer.into(), "stop")
+        }))
+        .await;
+        let mm = MiniMax::for_test(&url);
+        let started = Instant::now();
+        let cfg = BackfillConfig {
+            stops: llm::Stops {
+                stop_new: Some(started + Duration::from_millis(300)),
+                hard_stop: Some(started + Duration::from_millis(1500)),
+            },
+            workers: 2,
+        };
+        let night1 = backfill(&client, &mm, &signals, cfg).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!((night1.todo, night1.read), (4, 1));
+        assert!(night1.stopped.as_deref().unwrap_or("").contains("残り時間"));
+        let text1 = night1.signals.unwrap();
+        let has = |t: &str, id: &str| {
+            t.lines().any(|l| {
+                let v: Value = serde_json::from_str(l).unwrap();
+                v["id"] == id && v.pointer("/_llm/v").and_then(Value::as_i64) == Some(llm::VERSION)
+            })
+        };
+        // 一番新しい m5 を読み、ほかの行は前のまま
+        assert!(has(&text1, "105") && has(&text1, "101"));
+        assert!(!has(&text1, "102") && !has(&text1, "103") && !has(&text1, "104"));
+        assert_eq!(text1.lines().count(), 5);
+        assert!(text1.lines().next().unwrap().contains("\"hash\":\"x\""));
+        // 次の夜: 残りの 3 通を読む
+        let (_fast, url2) = fake::start(Box::new(move |_: &Value| {
+            (Duration::ZERO, answer.into(), "stop")
+        }))
+        .await;
+        let mm2 = MiniMax::for_test(&url2);
+        let night2 = backfill(
+            &client,
+            &mm2,
+            &text1,
+            BackfillConfig {
+                stops: llm::Stops::default(),
+                workers: 2,
+            },
+        )
+        .await;
+        assert_eq!((night2.todo, night2.read, night2.failed), (3, 3, 0));
+        let text2 = night2.signals.unwrap();
+        assert!(["101", "102", "103", "104", "105"]
+            .iter()
+            .all(|m| has(&text2, m)));
     }
 }

@@ -57,6 +57,18 @@ const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
 /// 書いてはいけない理由で止めた回のあとの間隔
 const RETRY_AFTER_BLOCKED: Duration = Duration::from_secs(45 * 60);
 const MAX_ATTEMPTS: u32 = 3;
+/// MTG の内容の読み取りは、組み立ての締め切りのこの長さ前で新しい件を止める (Python は 40 分)
+const AI_RESERVE: Duration = Duration::from_secs(40 * 60);
+/// この長さ前には、読んでいる途中の件も待たずに終える
+/// 通話の要約は締め切りの 25 分前で新しい件を止める (Python の `stop_at(1500)`)
+const CALL_RESERVE: Duration = Duration::from_secs(25 * 60);
+const AI_HARD_RESERVE: Duration = Duration::from_secs(8 * 60);
+/// 毎晩の新しいメールの読み取りは締め切りの 55 分前で新しいメールを止め、50 分前で途中のメールも待たずに終える
+/// (MTG の内容の読み取りと通話の要約の時間を残す。読めなかったメールは過去分の読み取りに回る)
+const MAIL_RESERVE: Duration = Duration::from_secs(55 * 60);
+const MAIL_HARD_RESERVE: Duration = Duration::from_secs(50 * 60);
+/// 過去分のメールの読み取りは、ほかの段のあと、締め切りの 10 分前で新しいメールを止める (途中のメールは 8 分前で打ち切る)
+const BACKFILL_RESERVE: Duration = Duration::from_secs(10 * 60);
 const BUILD_LIMIT: Duration = Duration::from_secs(80 * 60);
 /// 残ったロックを見直す間隔 (戻せなかったあと・別の起動が書いていたあと)
 const RECOVER_EVERY: Duration = Duration::from_secs(15 * 60);
@@ -87,6 +99,18 @@ pub struct Config {
     pub depts: Vec<String>,
     pub signals_stamp: String,
     pub choices_stamp: String,
+    /// AI の段 (C6) を動かすか (`CONSULTING_NIGHTLY_AI=1`。鍵は `MINIMAX_API_KEY`)
+    pub ai: bool,
+    /// MTG の内容の読み取りの 1 晩の件数の上限 (`CONSULTING_MTG_LIMIT`、既定 1000。Python の `--mtg-limit`)
+    pub mtg_limit: usize,
+    /// MTG の内容の読み取りの並列 (`CONSULTING_MTG_WORKERS`、既定 8)
+    pub mtg_workers: usize,
+    /// 通話の要約の 1 晩の件数の上限 (`CONSULTING_CALL_LIMIT`、既定 395。Python の `call_limit`)
+    pub call_limit: usize,
+    /// 通話の要約の並列 (`CONSULTING_CALL_WORKERS`、既定 8)
+    pub call_workers: usize,
+    /// 種別の判定・会社名の読み取り・取引の選択のそれぞれの 1 晩の件数 (`CONSULTING_CLASSIFY_LIMIT`、既定 1000)
+    pub classify_limit: usize,
 }
 
 fn list(v: Option<String>) -> Vec<String> {
@@ -130,6 +154,24 @@ impl Config {
             depts: list(get("CONSULTING_ZOOM_DEPTS")),
             signals_stamp: get("CONSULTING_LINK_SIGNALS_STAMP").unwrap_or_default(),
             choices_stamp: get("CONSULTING_DEAL_CHOICE_STAMP").unwrap_or_default(),
+            ai: get("CONSULTING_NIGHTLY_AI").as_deref() == Some("1"),
+            mtg_limit: get("CONSULTING_MTG_LIMIT")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1000),
+            mtg_workers: get("CONSULTING_MTG_WORKERS")
+                .and_then(|v| v.parse().ok())
+                .filter(|&n: &usize| n > 0)
+                .unwrap_or(8),
+            call_limit: get("CONSULTING_CALL_LIMIT")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(395),
+            call_workers: get("CONSULTING_CALL_WORKERS")
+                .and_then(|v| v.parse().ok())
+                .filter(|&n: &usize| n > 0)
+                .unwrap_or(8),
+            classify_limit: get("CONSULTING_CLASSIFY_LIMIT")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1000),
         }))
     }
 }
@@ -542,13 +584,16 @@ pub async fn build(
     hubspot: &HubSpotClient,
     zoom: &ZoomClient,
     started: DateTime<Utc>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Built, NightlyError> {
     let now_jst = started.with_timezone(&jst());
     let today = now_jst.date_naive();
     let _mem = crate::mem_watch::task("consulting_sync.read");
     // 台帳が書いている途中の仮のタブは読まない (名前で見分ける)
     let reads = writer::read_all(api, |n| {
-        !NOT_READ.contains(&n) && !n.starts_with(super::extras::DRAFT_PREFIX)
+        // 通話の要約 (C6) を動かす夜だけ CS_通話要約 を読む (シートに無い電話を選び、前の行を残して足すため)
+        (!NOT_READ.contains(&n) || (cfg.ai && n == super::call_summary::TABLE))
+            && !n.starts_with(super::extras::DRAFT_PREFIX)
     })
     .await
     .map_err(|e| match e {
@@ -638,6 +683,37 @@ pub async fn build(
     let added_calls = extras.add_calls(&mut c2.table);
     drop(mem);
     super::mark("c2.end");
+    // MTG の内容の読み取り (C6)。Python と同じく、組み立ての締め切りの 40 分前で新しい件を止め
+    // (読んでいる途中の件の分)、8 分前には途中の件も待たずに終える
+    // その夜に読めた答えは覚えておき、段のやり直しと同じ夜の次の回で MiniMax に送り直さない
+    let mm = if cfg.ai {
+        super::ai::MiniMax::from_env(0)
+            .map(|m| m.with_memo(super::ai::night_memo(&today.to_string())))
+    } else {
+        None
+    };
+    // MiniMax の枠の残りが下限を切っていたら、CS_メタ に止めたことを書く (Python は AI の段の手前ごとに見て、
+    // 最初に切った所で以後の段の件数を 0 にする。Rust の段は 1 件ごとに枠を見て、新しい件を投げない)
+    let mut quota_stopped: Option<String> = None;
+    if cfg.ai && mm.is_none() {
+        tracing::warn!(
+            "consulting sync: MINIMAX_API_KEY が無いので、MiniMax を使う段は止まっています"
+        );
+        quota_stopped = Some(KEY_MISSING.to_string());
+    }
+    if let Some(m) = mm.as_ref() {
+        if let Some(why) = m.reason_to_stop().await {
+            tracing::warn!(reason = %why, "consulting sync: MiniMax の枠が下限を切っています");
+            quota_stopped = Some(super::ai::stopped_text(&why));
+        }
+    }
+    let minutes_cfg = mtg::minutes::MinutesConfig {
+        limit: cfg.mtg_limit,
+        workers: cfg.mtg_workers,
+        stop_at: deadline.map(|d| d - AI_RESERVE),
+        hard_stop: deadline.map(|d| d - AI_HARD_RESERVE),
+        capture: false,
+    };
     let mem = crate::mem_watch::task("consulting_sync.c4");
     tracing::info!("consulting sync: C3・C4 (メール・MTG) を始めます");
     let mut c4 = stage("C4", || {
@@ -654,11 +730,111 @@ pub async fn build(
                 depts: cfg.depts.clone(),
                 signals_stamp: cfg.signals_stamp.clone(),
                 choices_stamp: cfg.choices_stamp.clone(),
+                minutes: mm.as_ref().map(|mm| mtg::MinutesRun {
+                    mm,
+                    cfg: minutes_cfg,
+                }),
+                // 種別の判定などは Python と同じく並列 8
+                link_ai: mm.as_ref().map(|mm| mtg::LinkAiRun {
+                    mm,
+                    cfg: mtg::link_ai::LinkAiConfig {
+                        limit: cfg.classify_limit,
+                        workers: 8,
+                        stop_at: deadline.map(|d| d - AI_RESERVE),
+                    },
+                }),
+                mail_stops: mail::llm::Stops {
+                    stop_new: deadline.map(|d| d - MAIL_RESERVE),
+                    hard_stop: deadline.map(|d| d - MAIL_HARD_RESERVE),
+                },
             },
         )
     })
     .await?;
     drop(mem);
+    if quota_stopped.is_none() {
+        if let Some(m) = mm.as_ref() {
+            if let Some(why) = m.reason_to_stop().await {
+                tracing::warn!(reason = %why, "consulting sync: MiniMax の枠が下限を切っています");
+                quota_stopped = Some(super::ai::stopped_text(&why));
+            }
+        }
+    }
+    // 通話の要約 (C6。Python の `llm-calls`)。MTG の内容の読み取りの後に、締め切りの 25 分前まで
+    let calls_out = match mm.as_ref() {
+        Some(mm) => {
+            let _m = crate::mem_watch::task("consulting_sync.call_summary");
+            tracing::info!("consulting sync: 通話の要約を始めます");
+            Some(
+                run_call_summary(
+                    zoom,
+                    mm,
+                    &previous,
+                    &deals,
+                    &c2,
+                    cfg,
+                    deadline.map(|d| d - CALL_RESERVE),
+                    deadline.map(|d| d - AI_HARD_RESERVE),
+                )
+                .await,
+            )
+        }
+        None => None,
+    };
+    // 過去分のメールの読み取り (Python の `mail_kind_backfill`)。ほかの段のあと、残りの時間と枠だけで読む。
+    // 足した読みは次の夜のメールの表から使う (この夜の表はもう組み立てた)
+    let mut mail_backfilled = 0usize;
+    if let (Some(mm), true) = (mm.as_ref(), mail::llm_enabled()) {
+        if let Some(sig) = c4.artifacts.get(mail::SIGNALS_FILE) {
+            let _m = crate::mem_watch::task("consulting_sync.mail_backfill");
+            let secs = env_secs("CONSULTING_MAIL_BACKFILL_SECONDS", 3600);
+            let cap = std::time::Instant::now() + Duration::from_secs(secs);
+            let stop_new = Some(match deadline {
+                Some(d) => cap.min(d - BACKFILL_RESERVE),
+                None => cap,
+            });
+            let workers = env_secs("CONSULTING_MAIL_BACKFILL_WORKERS", 16) as usize;
+            tracing::info!("consulting sync: 過去分のメールの読み取りを始めます");
+            let b = mail::backfill(
+                hubspot,
+                mm,
+                &sig,
+                mail::BackfillConfig {
+                    stops: mail::llm::Stops {
+                        stop_new,
+                        hard_stop: deadline.map(|d| d - AI_HARD_RESERVE),
+                    },
+                    workers,
+                },
+            )
+            .await;
+            tracing::info!(
+                todo = b.todo,
+                read = b.read,
+                failed = b.failed,
+                stopped = ?b.stopped,
+                "consulting sync: 過去分のメールの読み取り"
+            );
+            mail_backfilled = b.read;
+            if let Some(t) = b.signals {
+                c4.artifacts.insert(mail::SIGNALS_FILE.to_string(), t);
+            }
+        }
+    }
+    // まだ要約していない電話の数 (AI の段を動かさない夜も、Python と同じく前の台帳で数える)
+    let call_left = match &calls_out {
+        Some(co) => co.backlog,
+        None => {
+            let old = previous
+                .artifacts
+                .as_ref()
+                .and_then(|a| a.get(super::call_summary::LEDGER))
+                .unwrap_or_default();
+            call_backlog(&call_targets(&previous, &deals, &c2).1, &old)
+        }
+    };
+    let mtg_left = c4.mtg_backlog;
+    let mail_left = c4.c3.mail_backlog.saturating_sub(mail_backfilled);
     let _mem = crate::mem_watch::task("consulting_sync.assemble");
     tracing::info!("consulting sync: 書く表と次の夜の中身を組み立てます");
 
@@ -710,6 +886,13 @@ pub async fn build(
         .iter()
         .filter_map(|n| c4.c3.tables.remove(*n).map(|t| (n.to_string(), t)))
         .collect();
+    let mut call_ledger: Option<String> = None;
+    if let Some(co) = calls_out {
+        warnings.extend(co.notes.iter().cloned());
+        call_ledger = Some(co.ledger);
+        // 通話の要約の表は作るが、まだ書かない (C6 の書く回を始めるまで)
+        held.push((super::call_summary::TABLE.to_string(), co.table));
+    }
     let (added_mails, removed, floor_stop) = apply_extras(&extras, &mut tables, &mut held, &floor);
     tracing::info!(
         calls = added_calls,
@@ -740,6 +923,10 @@ pub async fn build(
         arts.put(&k, &v).map_err(NightlyError::Stopped)?;
     }
     drop(new_files);
+    if let Some(l) = &call_ledger {
+        arts.put(super::call_summary::LEDGER, l)
+            .map_err(NightlyError::Stopped)?;
+    }
     arts.put(READ_RETRY, &rr).map_err(NightlyError::Stopped)?;
     let (ledger, failures_text) =
         update_failures(&*arts, &today.to_string()).map_err(NightlyError::Stopped)?;
@@ -756,6 +943,16 @@ pub async fn build(
     // Python の `build_meta` は CS_日次状態 を作る前に数えるので、その行数は書かない
     let mut meta = build_meta(prev_meta.as_ref(), &written, waiting, now_jst, since);
     meta_set(&mut meta, "失敗の再試行", failures_text);
+    meta_set(
+        &mut meta,
+        "要約の積み残し",
+        backlog_text(Some(mtg_left), Some(call_left), Some(mail_left)),
+    );
+    meta_set(
+        &mut meta,
+        "MiniMax の枠",
+        quota_stopped.unwrap_or_else(|| format!("止めていません。{}", super::ai::limit_text())),
+    );
     meta_set(&mut meta, super::extras::META_KEY, extras.made_at.clone());
     meta_set(&mut meta, META_COMPARED, compared_text(&notes));
     tables.push((META.to_string(), meta));
@@ -786,6 +983,166 @@ pub async fn build(
         hubspot_requests,
         zoom_requests,
     })
+}
+
+struct CallsOut {
+    /// 次の夜の台帳 (前の夜の行 + この夜の行)
+    ledger: String,
+    /// `CS_通話要約` (前の表 + 足した行)
+    table: Table,
+    notes: Vec<String>,
+    /// まだ要約していない電話の数 (この夜の分を足した台帳で数える)
+    backlog: usize,
+}
+
+/// 要約の対象の電話と、その元の (取引, 電話) の組 (Python の `summarize_calls.plan('1970-01-01')` の rows)
+fn call_targets(
+    previous: &Previous,
+    deals: &Table,
+    c2: &calls::C2Outcome,
+) -> (
+    Vec<(String, serde_json::Map<String, serde_json::Value>)>,
+    Vec<super::call_summary::Call>,
+) {
+    use super::call_summary as cs;
+    let active: std::collections::HashSet<String> = calls::pdeals(deals)
+        .into_iter()
+        .filter(|p| p.active && !p.is_option())
+        .map(|p| p.id)
+        .collect();
+    let empty = Table::default();
+    let base_detail = previous.tables.get(calls::TABLE).unwrap_or(&empty);
+    let built = Table {
+        cols: c2.table.cols.clone(),
+        rows: c2.built.clone(),
+    };
+    let dc = cs::deal_calls(&c2.table, &built, base_detail);
+    let rows = cs::targets(&dc, &active);
+    (dc, rows)
+}
+
+/// まだ要約していない電話の数 (Python の `failure_ledger.backlog` の calls。台帳はこの夜の分を足したもの)
+fn call_backlog(rows: &[super::call_summary::Call], ledger: &str) -> usize {
+    use super::call_summary as cs;
+    let done = cs::load_done(ledger);
+    rows.iter()
+        .filter(|c| cs::needs_work(c, done.get(&c.call_id)))
+        .count()
+}
+
+/// `CS_メタ` の「要約の積み残し」(Python の `failure_ledger.backlog_text`)
+pub fn backlog_text(mtg: Option<usize>, calls: Option<usize>, mail: Option<usize>) -> String {
+    let show = |v: Option<usize>| v.map_or_else(|| "不明".to_string(), |n| n.to_string());
+    format!(
+        "要約の積み残し: MTGの要約 {}件・通話の要約 {}件・メールの種類の読み取り {}通（次の夜に続きから読む）",
+        show(mtg),
+        show(calls),
+        show(mail)
+    )
+}
+
+/// AI の夜なのに MiniMax の鍵が無いときの `CS_メタ` の「MiniMax の枠」
+pub const KEY_MISSING: &str = "MiniMax の鍵 (MINIMAX_API_KEY) が無いため、MiniMax を使う段 (要約・メールの読み取り・種別判定) は止まっています";
+
+/// 数の設定 (無い・読めないときは既定)
+fn env_secs(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+/// 通話の要約を選んで作り、台帳とシートの表にする (Python の `fill_from_sheet.llm(kind='calls')` と
+/// `finalize` の `CS_通話要約` の部分)
+async fn run_call_summary(
+    zoom: &ZoomClient,
+    mm: &super::ai::MiniMax,
+    previous: &Previous,
+    deals: &Table,
+    c2: &calls::C2Outcome,
+    cfg: &Config,
+    stop_at: Option<std::time::Instant>,
+    hard_stop: Option<std::time::Instant>,
+) -> CallsOut {
+    use super::call_summary as cs;
+    let old = previous
+        .artifacts
+        .as_ref()
+        .and_then(|a| a.get(cs::LEDGER))
+        .unwrap_or_default();
+    let done = cs::load_done(&old);
+    let (dc, rows) = call_targets(previous, deals, c2);
+    let todo: Vec<cs::Call> = rows
+        .iter()
+        .filter(|c| cs::needs_work(c, done.get(&c.call_id)))
+        .cloned()
+        .collect();
+    let base = previous.tables.get(cs::TABLE).cloned().unwrap_or_default();
+    let have: std::collections::HashSet<String> = mtg::sheet::table_maps(&base)
+        .iter()
+        .filter_map(|r| {
+            r.get("call_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    let eligible = todo.iter().filter(|c| !have.contains(&c.call_id)).count();
+    let new = cs::select(todo, &have, cfg.call_limit);
+    let mut notes = Vec::new();
+    let out = cs::run(
+        zoom,
+        mm,
+        new.clone(),
+        &done,
+        &cs::Config {
+            limit: cfg.call_limit,
+            workers: cfg.call_workers,
+            stop_at,
+            hard_stop,
+        },
+    )
+    .await;
+    if let Some((why, n)) = &out.skipped {
+        notes.push(format!(
+            "通話の要約: {why}のため {n} 件は読まずに次の夜へ回しました"
+        ));
+    }
+    tracing::info!(
+        eligible,
+        selected = new.len(),
+        made = out.rows.len(),
+        "consulting sync: 通話の要約"
+    );
+    let mut ledger = old;
+    if !ledger.is_empty() && !ledger.ends_with('\n') {
+        ledger.push('\n');
+    }
+    for r in &out.rows {
+        ledger.push_str(&super::pyfmt::py_dumps(&serde_json::Value::Object(
+            r.clone(),
+        )));
+        ledger.push('\n');
+    }
+    let new_rows = cs::sheet_rows(&ledger, &dc, &out.transcripts);
+    let merged = mtg::sheet::append_events(
+        mtg::sheet::table_maps(&base),
+        &new_rows,
+        &["call_id", "deal_id"],
+        "ts",
+        "1970-01-01",
+    );
+    let cols: Vec<String> = if base.cols.is_empty() {
+        cs::COLS.iter().map(|c| c.to_string()).collect()
+    } else {
+        base.cols.clone()
+    };
+    let backlog = call_backlog(&rows, &ledger);
+    CallsOut {
+        ledger,
+        table: mtg::sheet::to_table(&cols, &merged),
+        notes,
+        backlog,
+    }
 }
 
 /// `CS_メタ` の、メールの表と台帳を前の夜と比べたかの項目
@@ -874,8 +1231,9 @@ pub async fn run_once(
     // 待たずに一気に増える所の手前でも、同じ上限で確かめる (`super::near_limit`)
     let _armed = super::ArmedLimit::new(limit);
     let build_limit = BUILD_LIMIT.min(until(started, BUILD_END));
+    let build_deadline = std::time::Instant::now() + build_limit;
     let built = tokio::select! {
-        r = tokio::time::timeout(build_limit, build(cfg, &api, hubspot, zoom, started)) => r
+        r = tokio::time::timeout(build_limit, build(cfg, &api, hubspot, zoom, started, Some(build_deadline))) => r
             .map_err(|_| {
                 NightlyError::Transient(format!(
                     "読み取りと組み立てが {} 分で終わりませんでした",
@@ -1163,12 +1521,30 @@ fn clients() -> Result<(HubSpotClient, std::sync::Arc<ZoomClient>), String> {
 
 /// 夜の更新のソース (`src/consulting_sync/` の全部の `.rs`)。版を比べるためだけに埋め込む
 const CODE_FILES: &[(&str, &[u8])] = &[
+    ("ai/lang.rs", include_bytes!("ai/lang.rs")),
+    ("ai/mod.rs", include_bytes!("ai/mod.rs")),
+    ("call_summary.rs", include_bytes!("call_summary.rs")),
+    (
+        "call_summary_prompt.txt",
+        include_bytes!("call_summary_prompt.txt"),
+    ),
+    (
+        "call_summary_schema.txt",
+        include_bytes!("call_summary_schema.txt"),
+    ),
+    (
+        "call_summary_verify.txt",
+        include_bytes!("call_summary_verify.txt"),
+    ),
     ("calls.rs", include_bytes!("calls.rs")),
     ("deals.rs", include_bytes!("deals.rs")),
     ("extras.rs", include_bytes!("extras.rs")),
     ("fake_hubspot.rs", include_bytes!("fake_hubspot.rs")),
     ("history.rs", include_bytes!("history.rs")),
     ("mail/ev.rs", include_bytes!("mail/ev.rs")),
+    ("mail/llm.rs", include_bytes!("mail/llm.rs")),
+    ("mail/llm_prompt.txt", include_bytes!("mail/llm_prompt.txt")),
+    ("mail/llm_schema.txt", include_bytes!("mail/llm_schema.txt")),
     ("mail/mod.rs", include_bytes!("mail/mod.rs")),
     ("mail/names.rs", include_bytes!("mail/names.rs")),
     ("mail/resolver.rs", include_bytes!("mail/resolver.rs")),
@@ -1177,10 +1553,51 @@ const CODE_FILES: &[(&str, &[u8])] = &[
     ("mail/topic.rs", include_bytes!("mail/topic.rs")),
     ("mail/zcache.rs", include_bytes!("mail/zcache.rs")),
     ("mod.rs", include_bytes!("mod.rs")),
+    (
+        "mtg/choose_policy.txt",
+        include_bytes!("mtg/choose_policy.txt"),
+    ),
+    (
+        "mtg/choose_schema.txt",
+        include_bytes!("mtg/choose_schema.txt"),
+    ),
+    (
+        "mtg/classify_policy.txt",
+        include_bytes!("mtg/classify_policy.txt"),
+    ),
+    (
+        "mtg/classify_schema.txt",
+        include_bytes!("mtg/classify_schema.txt"),
+    ),
+    ("mtg/first_goals.rs", include_bytes!("mtg/first_goals.rs")),
+    (
+        "mtg/first_goals_prompt.txt",
+        include_bytes!("mtg/first_goals_prompt.txt"),
+    ),
+    ("mtg/hiring.rs", include_bytes!("mtg/hiring.rs")),
+    (
+        "mtg/identify_policy_extra.txt",
+        include_bytes!("mtg/identify_policy_extra.txt"),
+    ),
+    (
+        "mtg/identify_schema.txt",
+        include_bytes!("mtg/identify_schema.txt"),
+    ),
     ("mtg/ledger.rs", include_bytes!("mtg/ledger.rs")),
     ("mtg/link.rs", include_bytes!("mtg/link.rs")),
+    ("mtg/link_ai.rs", include_bytes!("mtg/link_ai.rs")),
+    ("mtg/minutes.rs", include_bytes!("mtg/minutes.rs")),
+    (
+        "mtg/minutes_prompt.txt",
+        include_bytes!("mtg/minutes_prompt.txt"),
+    ),
+    (
+        "mtg/minutes_schema.txt",
+        include_bytes!("mtg/minutes_schema.txt"),
+    ),
     ("mtg/mod.rs", include_bytes!("mtg/mod.rs")),
     ("mtg/sheet.rs", include_bytes!("mtg/sheet.rs")),
+    ("mtg/strict.rs", include_bytes!("mtg/strict.rs")),
     ("night_log.rs", include_bytes!("night_log.rs")),
     ("nightly.rs", include_bytes!("nightly.rs")),
     ("pyfmt.rs", include_bytes!("pyfmt.rs")),
@@ -1890,6 +2307,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn 段の締め切りは順に並び_最後に表を作る時間が残る() {
+        // メールの新しい分 → MTG・種別 → 通話 → メールの過去分 の順に新しい件を止め、途中の件は 8 分前に打ち切る
+        let order = [
+            MAIL_RESERVE,
+            MAIL_HARD_RESERVE,
+            AI_RESERVE,
+            CALL_RESERVE,
+            BACKFILL_RESERVE,
+            AI_HARD_RESERVE,
+        ];
+        assert!(order.windows(2).all(|w| w[0] > w[1]), "{order:?}");
+        assert!(AI_HARD_RESERVE >= Duration::from_secs(5 * 60));
+        assert!(MAIL_RESERVE < BUILD_LIMIT);
+        assert!(KEY_MISSING.contains("止まっています"));
+    }
+
+    #[test]
+    fn 積み残しと枠の文はpythonと同じ() {
+        // 期待値は Python の failure_ledger.backlog_text・minimax_quota の文
+        assert_eq!(
+            backlog_text(Some(3), None, Some(120)),
+            "要約の積み残し: MTGの要約 3件・通話の要約 不明件・メールの種類の読み取り 120通（次の夜に続きから読む）"
+        );
+        assert_eq!(
+            super::super::ai::stopped_text(
+                "MiniMax の 1 週間の枠の残りが 37.5% で、下限 40% を切ったため"
+            ),
+            "MiniMax の 1 週間の枠の残りが 37.5% で、下限 40% を切ったため、MiniMax を使う段 (要約・メールの読み取り・種別判定) を止めました。次の夜以降に続きを読みます"
+        );
+        if std::env::var("CONSULTING_MINIMAX_MIN_WEEKLY_PCT").is_err()
+            && std::env::var("CONSULTING_MINIMAX_MIN_INTERVAL_PCT").is_err()
+        {
+            assert_eq!(
+                super::super::ai::limit_text(),
+                "下限 1 週間 40%・5 時間 30%"
+            );
+        }
+    }
+
+    #[test]
     fn 台帳のメールの行数は次の夜の状態に残り大きく減れば次の夜が止まる() {
         use super::super::extras::{self, Extras};
         let mail_rows = |n: usize| Table {
@@ -2145,7 +2602,7 @@ mod tests {
                 let p = e.unwrap().path();
                 if p.is_dir() {
                     stack.push(p);
-                } else if p.extension().is_some_and(|x| x == "rs") {
+                } else if p.extension().is_some_and(|x| x == "rs" || x == "txt") {
                     found.push(
                         p.strip_prefix(&dir)
                             .unwrap()
@@ -2159,7 +2616,7 @@ mod tests {
         let listed: Vec<String> = CODE_FILES.iter().map(|(n, _)| n.to_string()).collect();
         assert_eq!(
             listed, found,
-            "CODE_FILES に src/consulting_sync/ の .rs を全部並べる"
+            "CODE_FILES に src/consulting_sync/ の .rs と .txt を全部並べる"
         );
     }
 
