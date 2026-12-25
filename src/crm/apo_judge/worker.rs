@@ -39,6 +39,10 @@ pub const START_AFTER: chrono::Duration = chrono::Duration::minutes(30);
 const MAX_CANDIDATES: usize = 3;
 /// 判定が続けて失敗したら諦める回数
 const MAX_JUDGE_FAILURES: u32 = 3;
+/// 待ちになった取引を次に読み直すまでの間 (待ちの取引を周回のたびに読み直さない)
+pub const RECHECK_AFTER: chrono::Duration = chrono::Duration::minutes(15);
+/// 1 周に電話を読む取引の数の上限は、判定する数 (`APO_JUDGE_MAX_PER_CYCLE`) のこの倍
+const READS_PER_JUDGE: usize = 2;
 /// 取引の Search の 1 ページの件数 (HubSpot の上限) と、1 周に読むページの上限
 pub const DEAL_PAGE: usize = 200;
 const MAX_DEAL_PAGES: usize = 10;
@@ -154,6 +158,23 @@ pub fn deal_search_body(stages: &[String], since_ms: i64, after: Option<&str>) -
     body
 }
 
+/// ページの合間に対象が増えると、同じ取引が 2 つのページに出ることがある。ID で 1 件にし、
+/// ステージに入った時刻は新しい方を使う (最初に出た順は保つ)
+pub fn unique_deals(deals: Vec<Deal>) -> Vec<Deal> {
+    let mut at: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<Deal> = Vec::with_capacity(deals.len());
+    for d in deals {
+        match at.get(&d.id) {
+            Some(&i) => out[i].entered_ms = out[i].entered_ms.max(d.entered_ms),
+            None => {
+                at.insert(d.id.clone(), out.len());
+                out.push(d);
+            }
+        }
+    }
+    out
+}
+
 /// Search の応答の次のページの位置
 pub fn next_after(v: &Value) -> Option<String> {
     match v.pointer("/paging/next/after")? {
@@ -240,7 +261,7 @@ impl ApoHubSpot for HubSpotClient {
             match next_after(&v) {
                 // 位置が進まなければ打ち切る (同じページを読み続けない)
                 Some(a) if after.as_deref() != Some(a.as_str()) => after = Some(a),
-                _ => return Ok(out),
+                _ => return Ok(unique_deals(out)),
             }
         }
         tracing::warn!(
@@ -248,7 +269,7 @@ impl ApoHubSpot for HubSpotClient {
             deals = out.len(),
             "apo judge: deal search stopped at the page limit"
         );
-        Ok(out)
+        Ok(unique_deals(out))
     }
 
     async fn deal_calls(&self, deal_id: &str) -> Result<DealCalls, String> {
@@ -534,6 +555,8 @@ pub struct Cycle {
     /// 判定は済んだが書き込みに失敗したもの。次の周回で書き込みだけやり直す (再判定しない)
     unwritten: HashMap<String, Verdict>,
     judge_failures: HashMap<String, u32>,
+    /// 待ちになった取引と、次に読み直してよい時刻 (`RECHECK_AFTER` の後)
+    next_check: HashMap<String, DateTime<Utc>>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -561,9 +584,19 @@ impl Cycle {
             ..Default::default()
         };
         let start_before = (now - START_AFTER).timestamp_millis();
-        let mut handled = 0;
+        // 古い待ちの記録は捨てる (Search から外れた取引の分)
+        self.next_check
+            .retain(|_, t| *t > now - chrono::Duration::days(1));
+        let max_judged = cfg.max_per_cycle.max(1);
+        let max_reads = max_judged * READS_PER_JUDGE;
+        // 判定まで進んだ取引 (MiniMax を呼んだ・書き込みをやり直した) の数。待ちは数えない
+        let mut judged = 0;
+        // 電話を読んだ取引の数 (待ちも数える。HubSpot・Zoom の呼び出しの歯止め)
+        let mut reads = 0;
+        // 1 周の中で同じ取引を 2 回扱わない
+        let mut seen: HashSet<String> = HashSet::new();
         for deal in deals {
-            if self.done.contains(&deal.id) {
+            if self.done.contains(&deal.id) || !seen.insert(deal.id.clone()) {
                 continue;
             }
             // ステージに入って間もない取引は、HubSpot を読まずに次の周回へ (1 周の上限にも数えない)
@@ -571,21 +604,37 @@ impl Cycle {
                 stats.waiting += 1;
                 continue;
             }
-            if handled >= cfg.max_per_cycle {
+            // 待ちになった取引は `RECHECK_AFTER` たつまで読み直さない
+            if self.next_check.get(&deal.id).is_some_and(|t| *t > now) {
+                stats.waiting += 1;
+                continue;
+            }
+            if judged >= max_judged {
                 break;
             }
-            handled += 1;
             let verdict = if let Some(v) = self.unwritten.remove(&deal.id) {
+                judged += 1;
                 v
             } else {
+                if reads >= max_reads {
+                    break;
+                }
+                reads += 1;
                 match process_deal(hs, zoom, judge, cfg, &deal, now).await {
-                    Outcome::Verdict(v) => v,
+                    Outcome::Verdict(v) => {
+                        self.next_check.remove(&deal.id);
+                        judged += 1;
+                        v
+                    }
                     Outcome::Wait(why) => {
                         tracing::debug!(deal = %deal.id, why, "apo judge: waiting");
+                        self.next_check.insert(deal.id.clone(), now + RECHECK_AFTER);
                         stats.waiting += 1;
                         continue;
                     }
                     Outcome::JudgeError => {
+                        self.next_check.remove(&deal.id);
+                        judged += 1;
                         let n = self.judge_failures.entry(deal.id.clone()).or_default();
                         *n += 1;
                         if *n < MAX_JUDGE_FAILURES {
@@ -722,6 +771,8 @@ mod tests {
         deals: Vec<Deal>,
         has_contacts: bool,
         calls: Vec<CallRef>,
+        /// 取引ごとの電話 (あればこちらを返す)
+        calls_by_deal: HashMap<String, Vec<CallRef>>,
         written: Mutex<Vec<Written>>,
         fail_writes: Mutex<u32>,
         search_args: Mutex<Vec<(Vec<String>, i64)>>,
@@ -741,7 +792,7 @@ mod tests {
             self.call_reads.lock().unwrap().push(id.to_string());
             Ok(DealCalls {
                 has_contacts: self.has_contacts,
-                calls: self.calls.clone(),
+                calls: self.calls_by_deal.get(id).unwrap_or(&self.calls).clone(),
             })
         }
         async fn write(
@@ -1382,6 +1433,114 @@ mod tests {
         );
     }
 
+    fn deal_id(id: &str, age_min: i64) -> Deal {
+        Deal {
+            id: id.into(),
+            entered_ms: NOW_MS - age_min * 60_000,
+        }
+    }
+
+    fn reads_of(hs: &FakeHs, id: &str) -> usize {
+        hs.call_reads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|d| *d == id)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn waiting_deals_do_not_use_up_the_per_cycle_judge_limit() {
+        // 待ちの取引 (電話がまだ無い) が先に並んでも、後ろの取引を判定する
+        let mut hs = hs_with(
+            vec![deal_id("W1", 40), deal_id("W2", 40), deal_id("J", 40)],
+            vec![],
+        );
+        hs.calls_by_deal
+            .insert("J".into(), vec![call("C", 50, 120, &url_body())]);
+        let mut c = cfg();
+        // 判定は 2 件まで (直す前は待ちの 2 件で上限に届き、J を読まなかった)
+        c.max_per_cycle = 2;
+        let s = run(
+            &hs,
+            &FakeZoom::ok(),
+            vec![Ok(good_json())],
+            &c,
+            &mut Cycle::default(),
+        )
+        .await;
+        assert_eq!((s.written, s.waiting), (1, 2));
+        assert_eq!(hs.written.lock().unwrap()[0].0, "J");
+    }
+
+    #[tokio::test]
+    async fn waiting_deals_are_read_again_only_after_the_recheck_interval() {
+        let hs = hs_with(vec![deal_id("W", 40)], vec![]);
+        let zoom = FakeZoom::ok();
+        let mut cycle = Cycle::default();
+        let at = |minutes: i64| now() + chrono::Duration::minutes(minutes);
+        let judge = FakeJudge(Mutex::new(vec![]));
+        cycle
+            .run_once(&hs, &zoom, &judge, &cfg(), at(0))
+            .await
+            .unwrap();
+        assert_eq!(reads_of(&hs, "W"), 1);
+        // 5 分後・14 分後の周回では読まない
+        for m in [5, 14] {
+            let s = cycle
+                .run_once(&hs, &zoom, &judge, &cfg(), at(m))
+                .await
+                .unwrap();
+            assert_eq!(s.waiting, 1);
+            assert_eq!(reads_of(&hs, "W"), 1);
+        }
+        // 15 分たったら読み直す
+        cycle
+            .run_once(&hs, &zoom, &judge, &cfg(), at(15))
+            .await
+            .unwrap();
+        assert_eq!(reads_of(&hs, "W"), 2);
+    }
+
+    #[tokio::test]
+    async fn reads_per_cycle_are_capped_at_twice_the_judge_limit() {
+        let deals: Vec<Deal> = (0..5).map(|i| deal_id(&format!("W{i}"), 40)).collect();
+        let hs = hs_with(deals, vec![]);
+        let mut c = cfg();
+        c.max_per_cycle = 1;
+        let mut cycle = Cycle::default();
+        run(&hs, &FakeZoom::ok(), vec![], &c, &mut cycle).await;
+        assert_eq!(hs.call_reads.lock().unwrap().len(), 2);
+        // 次の周回は読み直しを待つ 2 件を飛ばし、残りから読む
+        run(&hs, &FakeZoom::ok(), vec![], &c, &mut cycle).await;
+        assert_eq!(*hs.call_reads.lock().unwrap(), vec!["W0", "W1", "W2", "W3"]);
+    }
+
+    #[tokio::test]
+    async fn the_same_deal_is_handled_once_per_cycle_even_if_listed_twice() {
+        // 待ちになる取引が 2 回並んでも、電話を読むのは 1 回
+        let hs = hs_with(vec![deal_id("W", 40), deal_id("W", 40)], vec![]);
+        let s = run(&hs, &FakeZoom::ok(), vec![], &cfg(), &mut Cycle::default()).await;
+        assert_eq!(s.waiting, 1);
+        assert_eq!(reads_of(&hs, "W"), 1);
+    }
+
+    #[test]
+    fn duplicate_deals_across_pages_are_merged_by_id() {
+        let d = |id: &str, ms: i64| Deal {
+            id: id.into(),
+            entered_ms: ms,
+        };
+        let got = unique_deals(vec![
+            d("1", 10),
+            d("2", 20),
+            d("1", 30),
+            d("3", 5),
+            d("2", 1),
+        ]);
+        assert_eq!(got, vec![d("1", 30), d("2", 20), d("3", 5)]);
+    }
+
     #[test]
     fn dry_run_detail_has_ids_flags_and_counts_but_no_text() {
         let j = super::super::judge::parse_judgement(&json!({
@@ -1497,9 +1656,15 @@ mod integration_tests {
         let start: usize = after.as_deref().map_or(0, |a| a.parse().unwrap());
         // 全部で 250 件 (以前の 1 回 60 件の上限を超える)
         let end = (start + 200).min(250);
-        let results: Vec<Value> = (start..end)
+        let mut results: Vec<Value> = (start..end)
             .map(|i| json!({"id": (1000 + i).to_string(), "properties": {"hs_v2_date_entered_111": "1790000000000"}}))
             .collect();
+        // ページの合間に対象が増えると、前のページの取引がもう一度出る
+        if start > 0 {
+            results.push(
+                json!({"id": "1000", "properties": {"hs_v2_date_entered_111": "1790000000000"}}),
+            );
+        }
         let mut v = json!({"total": 250, "results": results});
         if end < 250 {
             v["paging"] = json!({"next": {"after": end.to_string()}});
@@ -1544,7 +1709,8 @@ mod integration_tests {
         .await;
         let deals = client.find_deals(&["111".into()], 0).await.unwrap();
         assert_eq!(*seen.hits.lock().unwrap(), 2);
-        assert_eq!(deals.len(), 2);
+        // 2 ページとも同じ取引なので 1 件
+        assert_eq!(deals.len(), 1);
     }
 
     async fn associations(
