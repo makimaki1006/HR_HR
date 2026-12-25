@@ -28,7 +28,7 @@ fn deal(id: &str, stage: &str, created: &str, employees: u32) -> Deal {
     }
 }
 /// 配送の求人。`weeks` 週で `apps` 件の応募。
-fn job(id: &str, deals: &[&str], pay: &str, weeks: i64, apps: u64) -> Listing {
+pub(super) fn job(id: &str, deals: &[&str], pay: &str, weeks: i64, apps: u64) -> Listing {
     let end = last_sunday(today());
     let rows: Vec<Value> = (0..weeks)
         .map(|w| {
@@ -252,6 +252,7 @@ async fn conditions_are_checked_against_the_known_lists() {
         vec![
             deal("801", "a", "2026-01-01", 150),
             deal("802", "a", "2026-01-01", 150),
+            deal("803", "a", "2026-01-01", 150),
         ],
         vec![app("91", "1", 0, "done"), app("92", "2", 0, "done")],
     )
@@ -283,6 +284,23 @@ async fn conditions_are_checked_against_the_known_lists() {
     })
     .await;
     assert_eq!(a.rows[0].id, "2");
+    // 職種は話し言葉でも同じ数。会社が一覧にあり応募が無ければ、ほかの条件を外した数は出さない。
+    let a = run(AppliedQuery {
+        occupation: word("運転手"),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(a.rows.len(), 2);
+    let a = run(AppliedQuery {
+        company: word("架空運輸7803"),
+        occupation: word("運転手"),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(
+        (a.rows.len(), a.relaxed.len(), a.company_applications),
+        (0, 0, Some(0))
+    );
     let a = run(AppliedQuery {
         company: word("見本の無い会社"),
         occupation: word("配送"),

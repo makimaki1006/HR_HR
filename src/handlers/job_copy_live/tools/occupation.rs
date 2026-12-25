@@ -64,18 +64,79 @@ pub(crate) fn core(word: &str) -> Option<String> {
             word = v.trim().to_owned();
         }
     }
-    for tail in ["系", "職", "業", "員", "スタッフ", "マン"] {
-        let short = word.strip_suffix(tail).map(str::to_owned);
+    for tail in ["系", "職員", "職", "業", "員", "スタッフ", "マン"] {
+        // 「ライン作業」の「業」は語尾ではない。
+        let whole = tail == "業" && word.ends_with("作業");
+        let short = word
+            .strip_suffix(tail)
+            .filter(|_| !whole)
+            .map(str::to_owned);
         if let Some(v) = short.filter(|v| v.chars().count() > 1 && of_text(v).is_some()) {
             word = v;
         }
     }
     (word.chars().count() > 1 && !GENERIC.contains(&word.as_str())).then_some(word)
 }
+/// 同じ職種とみなす言い方（仮）。（求人を探す言葉, 聞かれたときだけ受ける言葉）。
+///
+/// 求人には書き手の言葉（ドライバー）で書いてあり、話し言葉（運転手）のままでは大きく取りこぼすもの。
+/// 2 つ目に置くのは、そのまま探すと関係ない求人が当たる言葉（「コック」は会社名、「掃除」は掃除機の販売など）。
+/// 資格の名前（看護師・調理師など）は、補助の求人と混ざるので入れない。`normalize` で変わらない文字で書く。
+type Same = (&'static [&'static str], &'static [&'static str]);
+const SAME: [Same; 14] = [
+    (&["運転", "運転手", "運転士", "ドライバー"], &[]),
+    (&["フォークリフト", "フォークマン", "リフトマン"], &[]),
+    (&["整備", "メカニック"], &["整備士", "整備工"]),
+    (&["溶接"], &["溶接工", "溶接士"]),
+    (&["塗装"], &["塗装工"]),
+    (&["清掃"], &["掃除"]),
+    (&["警備"], &["ガードマン"]),
+    (&["介護", "ヘルパー"], &["介護士"]),
+    (&["調理", "料理人"], &["コック"]),
+    (&["販売", "店員"], &[]),
+    (&["電気工事"], &["電気工事士", "電工"]),
+    (&["施工管理", "現場監督"], &[]),
+    (&["配車"], &["配車係"]),
+    (&["運行管理"], &["運行管理者"]),
+];
+/// 言葉の終わりにある言い方の、前の言葉・探す言葉・その言い方のまま探してよいか。
+/// 「トラック運転手」は（トラック, 運転など, true）。
+fn same(word: &str) -> Option<(String, &'static [&'static str], bool)> {
+    let word = normalize(word);
+    SAME.iter()
+        .flat_map(|(search, asked)| {
+            let search = *search;
+            let named = search.iter().map(move |w| (*w, search, true));
+            named.chain(asked.iter().map(move |w| (*w, search, false)))
+        })
+        .filter_map(|(w, search, exact)| Some((word.strip_suffix(w)?.to_owned(), search, exact)))
+        .min_by_key(|(head, _, _)| head.len())
+}
+/// 画面に出す、使った条件の文。
+pub(super) fn condition(word: &str) -> String {
+    let base = format!("職種か求人名に「{word}」を含む、または職種の区分が「{word}」");
+    let Some((head, search, exact)) = same(word) else {
+        return base;
+    };
+    let others: Vec<&str> = search
+        .iter()
+        .copied()
+        .filter(|w| !head.is_empty() || *w != normalize(word))
+        .collect();
+    let others = others.join("・");
+    if !exact {
+        format!("職種「{word}」（「{others}」で探しています）")
+    } else if others.is_empty() {
+        base
+    } else {
+        format!("{base}（{others}も同じ職種として数えています）")
+    }
+}
 /// 職種の言葉か: 区分に当たるか、求人の「職種」の欄がその言葉で終わっている。求人名は見ない（「高時給」などが当たるため）。
 pub(super) fn known(records: &[Listing], word: &str) -> bool {
     let needle = normalize(word);
     of_text(word).is_some()
+        || same(word).is_some()
         || records.iter().any(|r| {
             [&r.summary.occupation, &r.summary.job_kind]
                 .into_iter()
@@ -84,17 +145,32 @@ pub(super) fn known(records: &[Listing], word: &str) -> bool {
         })
 }
 /// 質問の言葉との一致: 職種・求人名にその言葉があるか、言葉が区分の名前そのもの。
+/// 同じ職種とみなす言い方（[`SAME`]）があれば、そのどれかでもよい。
 pub(super) fn matches(row: &Listing, word: &str) -> bool {
     let needle = normalize(word);
     if needle.is_empty() {
         return true;
     }
+    let same = same(word);
+    let exact = same.as_ref().is_none_or(|(_, _, exact)| *exact);
+    let hit = |text: &str| {
+        exact && text.contains(&needle)
+            || same.as_ref().is_some_and(|(head, search, _)| {
+                text.contains(head.as_str()) && search.iter().any(|w| text.contains(w))
+            })
+    };
+    let named = |kind: &str, w: &str| {
+        normalize(kind) == normalize(w) || normalize(kind) == normalize(&coarse(w.trim()))
+    };
     [&row.summary.occupation, &row.summary.job_kind, &row.title]
         .into_iter()
         .flatten()
-        .any(|text| normalize(text).contains(&needle))
+        .any(|text| hit(&normalize(text)))
         || of(row).is_some_and(|kind| {
-            normalize(&kind) == needle || normalize(&kind) == normalize(&coarse(word.trim()))
+            named(&kind, word)
+                || same.as_ref().is_some_and(|(head, search, _)| {
+                    head.is_empty() && search.iter().any(|w| named(&kind, w))
+                })
         })
 }
 
@@ -114,12 +190,37 @@ mod tests {
             ("事務関係の仕事", Some("事務")),
             ("営業", Some("営業")),
             ("軽作業", Some("軽作業")),
+            ("ライン作業", Some("ライン作業")),
+            ("介護職員", Some("介護")),
             ("管理職", Some("管理職")),
             ("夜の仕事", None),
             ("仕事", None),
         ] {
             assert_eq!(core(word).as_deref(), want, "{word}");
         }
+    }
+    #[test]
+    fn spoken_names_mean_the_same_job() {
+        assert!(condition("運転手")
+            .ends_with("（運転・運転士・ドライバーも同じ職種として数えています）"));
+        assert_eq!(
+            condition("ガードマン"),
+            "職種「ガードマン」（「警備」で探しています）"
+        );
+        assert!(condition("警備").ends_with("区分が「警備」"));
+        assert_eq!(same("トラック運転手").unwrap().0, normalize("トラック"));
+        assert_eq!(same("看護師"), None);
+        // 「コック」は調理で探し、会社名に入った「コック」は数えない。
+        let job = |title: &str| {
+            let mut row = super::super::tests::job("1", &[], "280000", 1, 0);
+            row.title = Some(title.into());
+            row.summary.occupation = None;
+            row.summary.job_kind = None;
+            row
+        };
+        assert!(matches(&job("学校の調理"), "コック"));
+        assert!(!matches(&job("架空コックの品質管理"), "コック"));
+        assert!(matches(&job("大型トラックドライバー"), "トラック運転手"));
     }
     #[test]
     fn kinds_come_from_the_existing_tables() {
