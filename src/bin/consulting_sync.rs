@@ -1173,6 +1173,7 @@ async fn run_c4(
         minutes: None,
         link_ai: None,
         mail_stops: rust_dashboard::consulting_sync::mail::llm::Stops::default(),
+        mtg_tries: serde_json::Value::Null,
     };
     match mtg::build_c4(hubspot, &zoom, input).await {
         Ok(o) => {

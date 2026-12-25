@@ -2232,7 +2232,13 @@ async fn collect_pmis(zoom: &ZoomClient) -> Result<(HashMap<String, String>, u32
 pub struct BackfillConfig {
     pub stops: llm::Stops,
     pub workers: usize,
+    /// 1 週間の枠の残りがこの % を切ったら、過去分は新しいメールを投げない (毎晩の分の下限より高くし、
+    /// 過去分が枠を使い切って次の夜からの毎晩の分を止めないようにする。60 は Claude の案。非公開リポジトリの今の main は 40)
+    pub min_weekly_pct: f64,
 }
+
+/// 過去分のメールの、1 週間の枠の残りの下限の既定 (%)
+pub const BACKFILL_MIN_WEEKLY_PCT: f64 = 60.0;
 
 /// 過去分の読み取りの結果
 #[derive(Debug, Default)]
@@ -2301,8 +2307,17 @@ pub async fn backfill(
                 Some("夜の更新の残り時間".to_string())
             } else if mm.exhausted() {
                 Some("呼び出しの回数の上限".to_string())
+            } else if let Some(w) = mm.stop_reason().await {
+                Some(w)
             } else {
-                mm.stop_reason().await
+                match mm.weekly_left().await {
+                    Some(w) if w >= cfg.min_weekly_pct => None,
+                    Some(w) => Some(format!(
+                        "MiniMax の 1 週間の枠の残りが {}% で、過去分の下限 {}% を切った",
+                        w, cfg.min_weekly_pct
+                    )),
+                    None => Some("MiniMax の枠の残りを読めない".to_string()),
+                }
             };
             if let Some(w) = why {
                 stop_reason(&mut out.stopped, w);
@@ -2725,6 +2740,7 @@ mod assoc_tests {
                 hard_stop: Some(started + Duration::from_millis(1500)),
             },
             workers: 2,
+            min_weekly_pct: super::BACKFILL_MIN_WEEKLY_PCT,
         };
         let night1 = backfill(&client, &mm, &signals, cfg).await;
         assert!(
@@ -2759,6 +2775,7 @@ mod assoc_tests {
             BackfillConfig {
                 stops: llm::Stops::default(),
                 workers: 2,
+                min_weekly_pct: super::BACKFILL_MIN_WEEKLY_PCT,
             },
         )
         .await;
@@ -2767,5 +2784,32 @@ mod assoc_tests {
         assert!(["101", "102", "103", "104", "105"]
             .iter()
             .all(|m| has(&text2, m)));
+        // 1 週間の枠の残りが 60% を切った夜は、過去分は 1 通も投げない (毎晩の分の下限 40% より上でも)
+        let (low, url3) = fake::start(Box::new(move |_: &Value| {
+            (Duration::ZERO, answer.into(), "stop")
+        }))
+        .await;
+        low.weekly.store(55, std::sync::atomic::Ordering::SeqCst);
+        let mm3 = MiniMax::for_test(&url3);
+        assert!(mm3.ok().await, "毎晩の分は止めない");
+        let night3 = backfill(
+            &client,
+            &mm3,
+            &signals,
+            BackfillConfig {
+                stops: llm::Stops::default(),
+                workers: 2,
+                min_weekly_pct: super::BACKFILL_MIN_WEEKLY_PCT,
+            },
+        )
+        .await;
+        assert_eq!((night3.todo, night3.read), (4, 0));
+        assert_eq!(low.chats(), 0);
+        assert!(night3.signals.is_none());
+        assert!(night3
+            .stopped
+            .as_deref()
+            .unwrap_or("")
+            .contains("過去分の下限 60%"));
     }
 }

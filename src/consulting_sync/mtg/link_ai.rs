@@ -1102,6 +1102,9 @@ pub struct LinkAiConfig {
     pub workers: usize,
     /// この時刻を過ぎたら新しい件を投げない
     pub stop_at: Option<Instant>,
+    /// この時刻を過ぎたら、読んでいる途中の件も待たずに終える (その件は次の夜に読む。議事と同じ)。
+    /// 取引の選択は 1 件で 4 回続けて呼ぶので、新しい件を止めるだけでは締め切りに収まらないことがある
+    pub hard_stop: Option<Instant>,
 }
 
 /// この段に渡すもの
@@ -1169,7 +1172,7 @@ where
     let stopped: Mutex<Option<&'static str>> = Mutex::new(None);
     let stopped_ref = &stopped;
     let f = &f;
-    let results: Vec<One> = futures::stream::iter(targets)
+    let mut stream = futures::stream::iter(targets)
         .map(|row| async move {
             let uid = s(row, "uuid");
             if stopped_ref.lock().expect("stopped").is_some() {
@@ -1191,9 +1194,23 @@ where
                 Err(AskFail::Invalid) => One::Stop(""),
             }
         })
-        .buffer_unordered(cfg.workers.max(1))
-        .collect()
-        .await;
+        .buffer_unordered(cfg.workers.max(1));
+    let mut results: Vec<One> = Vec::new();
+    loop {
+        let r = match cfg.hard_stop {
+            Some(t) => tokio::select! {
+                r = stream.next() => r,
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(t)) => {
+                    stopped.lock().expect("stopped").get_or_insert("time_limit");
+                    break;
+                }
+            },
+            None => stream.next().await,
+        };
+        let Some(r) = r else { break };
+        results.push(r);
+    }
+    drop(stream);
     let limit_hits = results
         .iter()
         .filter(|r| matches!(r, One::Stop("provider_limit")))
@@ -1355,6 +1372,34 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn 取引の選択は打ち切りの時刻で途中の件を待たずに終える() {
+        let rows: Vec<Value> = (0..4).map(|i| json!({"uuid": format!("u{i}")})).collect();
+        let started = Instant::now();
+        let cfg = LinkAiConfig {
+            limit: 10,
+            workers: 2,
+            stop_at: Some(started + Duration::from_secs(60)),
+            hard_stop: Some(started + Duration::from_millis(300)),
+        };
+        // 1 件目だけすぐ返り、ほかは 1 件で 4 回の呼び出しがどれも遅い形 (30 秒)
+        let (done, why, _) = drive(rows.iter().collect(), &cfg, |row| async move {
+            if s(row, "uuid") != "u0" {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            Ok(Map::new())
+        })
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].0, "u0");
+        assert_eq!(why, Some("time_limit"));
+    }
 
     #[test]
     fn 印はpythonの印と同じ() {

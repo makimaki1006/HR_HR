@@ -841,18 +841,30 @@ pub async fn run(
     done: &HashMap<String, Map<String, Value>>,
     cfg: &Config,
 ) -> Outcome {
-    run_with(mm, todo, cfg, |c: Call| async move {
-        summarize_one(&c, done.get(&c.call_id), zoom, mm).await
-    })
+    run_with(
+        todo,
+        cfg,
+        || mm.stop_reason(),
+        |c: Call| async move { summarize_one(&c, done.get(&c.call_id), zoom, mm).await },
+    )
     .await
 }
 
-/// `run` の中身 (1 本の要約の仕方を差し替えられる。試験で遅い返事を作るため)
-async fn run_with<F, Fut>(mm: &MiniMax, todo: Vec<Call>, cfg: &Config, one: F) -> Outcome
+/// `run` の中身。新しい電話を始めてよいかの確かめ (`gate`。MiniMax の枠) と 1 本の要約の仕方を差し替えられる
+/// (試験で遅い返事・たまった夜を作るため)
+pub(crate) async fn run_with<G, GF, F, Fut>(
+    todo: Vec<Call>,
+    cfg: &Config,
+    gate: G,
+    one: F,
+) -> Outcome
 where
+    G: Fn() -> GF,
+    GF: std::future::Future<Output = Option<String>>,
     F: Fn(Call) -> Fut,
     Fut: std::future::Future<Output = (Map<String, Value>, Option<Vec<Value>>)>,
 {
+    let gate = &gate;
     let skipped = AtomicUsize::new(0);
     let why: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let mut out = Outcome::default();
@@ -867,7 +879,7 @@ where
                 let stop = if cfg.stop_at.is_some_and(|t| Instant::now() >= t) {
                     Some("夜の更新の残り時間".to_string())
                 } else {
-                    mm.stop_reason().await
+                    gate().await
                 };
                 if let Some(w) = stop {
                     skipped.fetch_add(1, Ordering::Relaxed);
@@ -1089,13 +1101,18 @@ mod tests {
             hard_stop: Some(started + Duration::from_millis(1200)),
         };
         // 1 本目だけ早く、ほかは 1 分かかる
-        let out = run_with(&mm, todo, &cfg, |c: Call| async move {
-            let wait = if c.call_id == "c0" { 0 } else { 60 };
-            tokio::time::sleep(Duration::from_secs(wait)).await;
-            let mut m = Map::new();
-            m.insert("call_id".into(), json!(c.call_id));
-            (m, None)
-        })
+        let out = run_with(
+            todo,
+            &cfg,
+            || mm.stop_reason(),
+            |c: Call| async move {
+                let wait = if c.call_id == "c0" { 0 } else { 60 };
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                let mut m = Map::new();
+                m.insert("call_id".into(), json!(c.call_id));
+                (m, None)
+            },
+        )
         .await;
         assert!(
             started.elapsed() < Duration::from_secs(5),

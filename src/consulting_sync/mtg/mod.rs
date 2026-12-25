@@ -15,6 +15,7 @@ pub mod link_ai;
 pub mod minutes;
 pub mod sheet;
 pub mod strict;
+pub mod tries;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
@@ -129,6 +130,9 @@ pub struct C4Outcome {
     pub minutes_capture: Vec<minutes::Capture>,
     /// まだ内容を読んでいない MTG の数 (CS_メタ の「要約の積み残し」。Python の `failure_ledger.backlog`)
     pub mtg_backlog: usize,
+    /// 読めなかった議事の回数 (`tries.rs`。MTG の内容を読んだ夜だけ。次の夜の `CS_日次状態` の `mtg_tries` に入れる)
+    #[serde(skip)]
+    pub mtg_tries: Option<Value>,
 }
 
 fn jsonl(s: Option<String>) -> Result<Vec<Value>, C4Error> {
@@ -269,6 +273,8 @@ pub struct C4Input<'a> {
     pub link_ai: Option<LinkAiRun<'a>>,
     /// メールを新しく読む締め切り (C6)
     pub mail_stops: mail::llm::Stops,
+    /// 前の夜の、読めなかった議事の回数 (`CS_日次状態` の `mtg_tries`。無ければ Null)
+    pub mtg_tries: Value,
 }
 
 /// 結び付けの前に MiniMax で読む段の設定 (Python の `classify-mtg`)
@@ -711,8 +717,21 @@ pub async fn build_c4(
             &out.mtg_since,
             minutes::newest_first(),
         );
+        // その夜の新しい録画を先に読み、たまった録画は残りの時間で読む。前に読めなかった録画は最後に回し、
+        // 今の読み方で決めた回数 (別々の夜) 答えが使えなかった録画は読み直さない (`tries.rs`)
+        let mut tries = tries::parse(Some(&input.mtg_tries));
+        let give_up = tries::give_up_after();
+        let plan = minutes::plan_mark(&run.mm.model);
+        let (targets, gave_up) =
+            tries::order(targets, &input.since.to_string(), &tries, give_up, &plan);
         out.stats
             .insert("MTG の内容を読む対象".into(), targets.len().to_string());
+        if gave_up > 0 {
+            out.stats.insert(
+                "MTG の内容を読めないとして読まなかった録画".into(),
+                gave_up.to_string(),
+            );
+        }
         let mo = minutes::run(&z, run.mm, targets, &run.cfg).await;
         minutes::apply_vtt(&mut lo.ledger, &mo.vtt);
         out.stats.insert(
@@ -735,6 +754,15 @@ pub async fn build_c4(
         }
         // 読めた分を足す (Python は終わった順に追記する)
         let ok: HashSet<String> = mo.results.iter().map(|r| s(r, "uuid")).collect();
+        tries::update(
+            &mut tries,
+            &today.to_string(),
+            &plan,
+            &ok,
+            &mo.failures,
+            &mo.counted,
+        );
+        out.mtg_tries = Some(tries::to_value(&tries));
         extracted_next.extend(mo.results);
         // 読めなかった録画 (読めたものは除く。Python の `extract_failures.json`)
         let fails: Map<String, Value> = mo
