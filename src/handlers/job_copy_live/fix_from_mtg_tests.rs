@@ -1227,8 +1227,8 @@ fn all_in_another_sense_does_not_skip_the_place_check() {
 /// MTG の文字起こしを使えるのは担当コンサルと管理者だけ（ADR-046）。人・取引は作り物。
 #[tokio::test(flavor = "multi_thread")]
 async fn only_the_owner_and_an_admin_may_use_the_transcript() {
-    use super::super::JobReadService;
     use super::super::owner_todo;
+    use super::super::JobReadService;
     use super::require_deal_access;
     let mut state = super::super::integration_tests::moc_state();
     std::sync::Arc::get_mut(&mut state)
