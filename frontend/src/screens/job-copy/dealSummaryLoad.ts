@@ -12,11 +12,16 @@ import type { DealGroup, DealListingInput, ListingChanges } from './dealSummaryM
 import { publicationLabel } from './hubspotListings';
 import type { BillingEntry } from './timelineModel';
 
-interface DealApplications {
+/** 案件の事業所。`company_lookup_failed` は、事業所が無いのではなく読めなかったとき true。 */
+interface DealCompanyResponse {
+  company?: { id: string; name?: string | null } | null;
+  company_lookup_failed?: boolean;
+}
+
+interface DealApplications extends DealCompanyResponse {
   listings: { listing_id: string; total?: number; missing_date?: number; by_date?: Record<string, number>; application_days?: Record<string, string | null>; fetched_at?: string; error?: string; indeed_weekly_perf?: unknown; airwork_weekly_perf?: unknown }[];
   shared_applications: number;
   shared_by_date?: Record<string, number>;
-  company?: { id: string; name: string } | null;
 }
 
 export interface DealData {
@@ -37,6 +42,10 @@ export interface DealData {
   /** 求人ごとの、応募の ID → 数える日（日付が分からなければ null）。顧客の合計で同じ応募を 1 回だけ数えるのに使う。古い応答には無い。 */
   applicationDays?: Map<string, Record<string, string | null>> | undefined;
   company: { id: string; name: string } | null;
+  /** 事業所を読めなかった（事業所が結び付いていないのとは別）。 */
+  companyLookupFailed?: boolean;
+  /** 応募の集計そのものを読めなかった。 */
+  applicationsFailed?: boolean;
 }
 
 /** 案件ひとつの 1 回の読み取りの待ち。サーバーの締め切り（40 秒）より少し長い。 */
@@ -49,7 +58,22 @@ const COMPANY_PARALLEL = 3;
 /** 案件の求人を読む上限（ページ 50 件 × 60）。サーバーの応募の読み取り上限（3000 件）と同じ。 */
 const MAX_DEAL_LISTINGS = 3000;
 
-export async function loadDealData(dealId: string, name: string, signal: AbortSignal): Promise<DealData | null> {
+function companyFields(response: DealCompanyResponse | null): Pick<DealData, 'company' | 'companyLookupFailed'> {
+  const ref = response?.company;
+  const name = ref?.name?.trim() ?? '';
+  return { company: ref ? { id: ref.id, name: name === '' ? `事業所 ${ref.id}` : name } : null, companyLookupFailed: response === null || response.company_lookup_failed === true };
+}
+
+const readApplications = (dealId: string, signal: AbortSignal) => apiGet<DealApplications>(`/api/job-copy/deal-applications?deal=${encodeURIComponent(dealId)}`, { signal, timeoutMs: DEAL_STEP_TIMEOUT_MS });
+
+/** 事業所だけを読み直す。応募の集計はサーバーが覚えているので、HubSpot は事業所の分だけ読む。 */
+export async function readDealCompany(dealId: string, signal: AbortSignal) {
+  const result = await readApplications(dealId, signal);
+  return companyFields(result.ok ? result.data : null);
+}
+
+/** `companyWhenEmpty`: 求人が 0 件の案件でも、事業所を確かめる（案件の画面から事業所へ移れるように）。 */
+export async function loadDealData(dealId: string, name: string, signal: AbortSignal, companyWhenEmpty = false): Promise<DealData | null> {
   // 求人は 50 件ずつ返るので、最後のページまで読む。
   const rows: HubSpotListing[] = [];
   let offset: number | null = 0;
@@ -65,10 +89,10 @@ export async function loadDealData(dealId: string, name: string, signal: AbortSi
     id: dealId, name, rows, capped: offset !== null,
     applications: new Map(rows.map(row => [row.id, null])), shared: 0, overlap: {}, fetched: new Map(), bodyDates: {}, changes: {}, perf: new Map(), company: null,
   };
-  if (!rows.length) return data;
+  if (!rows.length) return companyWhenEmpty ? { ...data, ...await readDealCompany(dealId, signal) } : data;
   // 応募は案件に結び付いた全部の求人をサーバーがまとめて読む（ids を付けない）。
   const [apps, dates] = await Promise.all([
-    apiGet<DealApplications>(`/api/job-copy/deal-applications?deal=${encodeURIComponent(dealId)}`, { signal, timeoutMs: DEAL_STEP_TIMEOUT_MS }),
+    readApplications(dealId, signal),
     // 本文の日付の API は 1 回 50 件まで。
     Promise.all(Array.from({ length: Math.ceil(rows.length / 50) }, (_, index) => fetchBodyDates(rows.slice(index * 50, index * 50 + 50).map(row => row.id)))),
   ]);
@@ -83,8 +107,9 @@ export async function loadDealData(dealId: string, name: string, signal: AbortSi
     data.undated = new Map(rows.map(row => [row.id, find(row.id)?.missing_date ?? 0]));
     data.applicationDays = new Map(rows.flatMap(row => { const found = find(row.id); return found?.application_days && !found.error ? [[row.id, found.application_days] as const] : []; }));
     data.perf = new Map(rows.map(row => [row.id, indeedWeeklyPerformance(weeklyPerfRaw(find(row.id) ?? {}, row.media), row.media, row.media_job_id)]));
-    data.company = apps.data.company ?? null;
   }
+  data.applicationsFailed = !apps.ok;
+  Object.assign(data, companyFields(apps.ok ? apps.data : null));
   for (const part of dates) {
     if (part.ok && part.data.dates) Object.assign(data.bodyDates, part.data.dates);
     if (part.ok && part.data.changes) Object.assign(data.changes ?? {}, part.data.changes);
