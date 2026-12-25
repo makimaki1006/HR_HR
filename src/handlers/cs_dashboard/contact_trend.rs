@@ -18,13 +18,15 @@
 //!   別の本体案件の契約期間に入るものが 2026-04 で 697件、05 で 623件、06 で 599件、07 で 567件、
 //!   08 で 283件。前の契約と継続の契約の組で見ると、継続の開始前の60秒超の通話は継続先に 2,318件・
 //!   前の契約に 278件付いていた（MTG は前の契約に 432件・継続先に 1件。通話だけが付き直されている）。
-//!   付け直さないと 2026-04 の全体は 1件あたり 0.85 回（514/608）、付け直すと 2.31 回（1,402/608。
+//!   付け直さないと 2026-04 の全体は 1件あたり 0.85 回（514/608）、付け直すと 1.93 回（1,176/608。
 //!   オプションの取引に付いていた通話を同じ拠点の本体案件へ付け直した分も入る）。
 //!   付け直しの決まり: 付いている取引の契約期間の中ならそのまま。外なら（オプション契約に
 //!   付いている接触も）、同じ `kyoten_key` の本体案件のうち**その日が契約期間に入るものが1件だけ**
 //!   のときにその案件へ付け直す。0件（初めての契約の開始前・契約と契約のすき間）と、
 //!   2件以上（どれか決められない）は数えない。拠点キーが空の取引の接触も付け直さない。
 //!   `contacts_by_deal`（接触の定義）は作り直していない。付け先を決め直すだけ。
+//!   同じ通話・同じ MTG は1つの契約に1回だけ数える（前後の契約の両方に付いた通話が、付け直しで
+//!   同じ契約に集まるため。判定は契約ごとの接触と同じ `ContactOnce`）。
 //!   付け直した接触の数は期間ごとに `moved` で出す。拠点をまたいで付いた通話は直せないので、
 //!   確定した期間でもその分はあとで動きうる（画面に書く）。
 //! - **分母 ＝ その期間に担当として持っていた本体案件の数。** `deals_of`（オプション除外）
@@ -63,7 +65,7 @@
 //!   画面は中空＋破線で描く（規律「未確定は中空＋破線。実線と混ぜない」）。
 //! - 🔴 **通話の記録が始まる前の期間は比べられない。** `CS_通話明細` は fixture で 2026-03-23（日本時間）から
 //!   しか無く（MTG は 2025-08 以前からある）、それより前の月は MTG だけで数えることになる。
-//!   月で 12か月並べると 2025-10〜2026-02 が 1件あたり 0.3〜0.4 回、2026-04 以降が 2.3〜3.1 回に
+//!   月で 12か月並べると 2025-10〜2026-02 が 1件あたり 0.3〜0.4 回、2026-04 以降が 1.9〜2.8 回に
 //!   なり、「接触が増えた」ように見えるがデータの範囲が変わっただけ。
 //!   通話の記録が始まった日（`call_from`）より前に始まる期間には `calls_missing` を立て、
 //!   画面は図にも表にも出さない（出さない理由を書く）。
@@ -78,8 +80,8 @@ use chrono::{Datelike, Duration, NaiveDate};
 use serde_json::{json, Value};
 
 use super::{
-    call_date_jst, contacts_by_deal, data_as_of, date10, deals_all_of, deals_of, flag_true, Deal,
-    Sheets,
+    call_date_jst, contact_rows, data_as_of, date10, deals_all_of, deals_of, flag_true,
+    ContactOnce, ContactRow, Deal, Sheets,
 };
 use crate::handlers::call_quality::sheets::SheetData;
 
@@ -281,28 +283,55 @@ impl<'a> AttachIndex<'a> {
 
 /// 接触を、その日に動いていた本体案件に付ける（モジュールの頭の「付け直し」）。
 ///
-/// - `raw`: `contacts_by_deal` の結果（接触の定義はそのまま）
+/// - `call` / `mtg`: 接触の元（接触の定義は `contacts_by_deal` と同じ `ContactRow`）
 /// - `all`: オプションも含む全取引（付いている取引の拠点を引くため）
 /// - `spans`: 本体案件の契約期間（数える側と同じもの）
 ///
+/// 同じ通話・同じ MTG は、1つの契約に1回だけ数える（`ContactOnce`）。前後の契約の両方に付いた通話は、
+/// 付け直しでない方を残す（付け直した数 `moved` を増やさない）。
+///
 /// 返り値の2つめは、同じ拠点で契約期間の重なる本体案件が2件以上あって付け先を決められず、
-/// 数えなかった接触の数。
-pub fn attach_contacts(
-    raw: &HashMap<String, Vec<NaiveDate>>,
-    all: &[Deal],
-    spans: &[(&str, NaiveDate, NaiveDate)],
+/// 数えなかった接触の数（同じ拠点のどれかの契約で数えた接触は入れない）。
+pub fn attach_contacts<'a>(
+    call: &'a SheetData,
+    mtg: &'a SheetData,
+    all: &'a [Deal],
+    spans: &[(&'a str, NaiveDate, NaiveDate)],
 ) -> (Attached, usize) {
     let ix = AttachIndex::new(all, spans);
+    let mut rows: Vec<(ContactRow, Target)> = contact_rows(call, mtg)
+        .into_iter()
+        .map(|c| {
+            let to = ix.target(c.deal, c.day);
+            (c, to)
+        })
+        .collect();
+    // 決められなかった接触は最後に見る。ほかは番号のある行を先に、その中で付け直しでない行を先に
+    rows.sort_by_key(|(c, to)| {
+        (
+            matches!(to, Target::Ambiguous),
+            c.key.is_empty(),
+            matches!(to, Target::Moved(_)),
+        )
+    });
     let mut out: Attached = HashMap::new();
     let mut ambiguous = 0usize;
-    for (id, days) in raw {
-        for &d in days {
-            match ix.target(id, d) {
-                Target::Own => out.entry(id.clone()).or_default().push((d, false)),
-                Target::Moved(to) => out.entry(to.to_string()).or_default().push((d, true)),
-                Target::Ambiguous => ambiguous += 1,
-                Target::Dropped => {}
+    let mut once = ContactOnce::default();
+    // 拠点の中でどこかに数えた接触か（決められなかった接触を二重に数えないため）
+    let mut in_site = ContactOnce::default();
+    for (c, target) in &rows {
+        let first_in_site = ix.site_of(c.deal).is_none_or(|k| in_site.first(k, c));
+        let (to, moved) = match *target {
+            Target::Own => (c.deal, false),
+            Target::Moved(to) => (to, true),
+            Target::Ambiguous => {
+                ambiguous += usize::from(first_in_site);
+                continue;
             }
+            Target::Dropped => continue,
+        };
+        if once.first(to, c) {
+            out.entry(to.to_string()).or_default().push((c.day, moved));
         }
     }
     for v in out.values_mut() {
@@ -530,14 +559,14 @@ fn unit_json(
 /// ②コンサルタント →「担当者ごとの接触」。月と週の両方を1回で返す（画面の切り替えで取り直さない）。
 pub fn build_contact_trend(sheets: &Sheets, today: NaiveDate) -> Value {
     let deals = deals_of(&sheets.deal);
-    let (raw, _, _) = contacts_by_deal(&sheets.call, &sheets.factual_mtg());
+    let mtg = sheets.factual_mtg();
     let all = deals_all_of(&sheets.deal);
     let tl = owner_timeline(&sheets.owner_hist);
     let cutoff = cutoff_of(sheets, today);
     let calls = call_from(&sheets.call);
 
     let (spans, no_span) = main_spans(&deals);
-    let (contacts, n_ambiguous) = attach_contacts(&raw, &all, &spans);
+    let (contacts, n_ambiguous) = attach_contacts(&sheets.call, &mtg, &all, &spans);
     let no_history = spans
         .iter()
         .filter(|(id, _, _)| !tl.contains_key(*id))
@@ -564,7 +593,8 @@ pub fn build_contact_trend(sheets: &Sheets, today: NaiveDate) -> Value {
     オプションの取引に付いていることがよくあります。付いている取引の契約期間だけで数えると、継続の前の月ほど\
     通話が「契約の前」として落ち、昔の月ほど低く出て、確定した月もあとで下がります。\
     そこでこの画面では、付いている取引の契約期間の外の接触を、その日に契約期間の中にある同じ拠点の本体案件が\
-    1件だけあれば、その案件に付け直して数えています（表の「接触した月の割合」は付け直していないので、数が違います）。\
+    1件だけあれば、その案件に付け直して数えています。\
+    同じ通話・同じ MTG が前後の契約の両方に付いているときは、1つの契約に1回だけ数えます。\
     同じ拠点に動いている案件が無い日（初めての契約の前・契約と契約のすき間）と、2件以上あって決められない日の接触は数えていません。\
     別の拠点の取引に付いた通話は直せないので、確定した期間でも、その分はあとで少し動くことがあります",
         "denom_rule": format!(
