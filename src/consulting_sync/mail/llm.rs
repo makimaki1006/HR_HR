@@ -4,10 +4,13 @@
 //! - 指示の文と答えの形は Python が作った文をそのまま置く (`llm_prompt.txt`・`llm_schema.txt`)。
 //! - 答えの形が崩れていれば、理由を示して 1 回だけ読み直す。読めなければ決まりの読みのまま (`_llm` を付けない)。
 //! - 1 晩に読むのは `CONSULTING_MAIL_LLM_LIMIT` 通まで (既定 5000)。10 通続けて読めなければ残りは読まない。
+//! - 時刻の締め切りを持つ (`Stops`)。`stop_new` を過ぎたら新しいメールを投げず、`hard_stop` を過ぎたら読んでいる途中の
+//!   メールも待たずに終える。読めなかったメールは `_llm` が付かないまま残り、過去分の読み取り (`mod.rs` の `backfill`) が
+//!   その夜の残りの時間か次の夜に読む。
 //! - 本文は残さない。結果 (種類・MTG の日・次回の日・版・印) だけを `_llm` に入れる。
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{Duration as Days, NaiveDate};
 use futures::StreamExt;
@@ -38,6 +41,30 @@ pub fn night_limit() -> usize {
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(5000)
+}
+
+/// 読み取りの締め切り
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stops {
+    /// この時刻を過ぎたら新しいメールを投げない
+    pub stop_new: Option<Instant>,
+    /// この時刻を過ぎたら、読んでいる途中のメールも待たずに終える
+    pub hard_stop: Option<Instant>,
+}
+
+impl Stops {
+    pub fn passed_new(&self) -> bool {
+        self.stop_new.is_some_and(|t| Instant::now() >= t)
+    }
+}
+
+/// 読み取りの結果
+#[derive(Debug, Default)]
+pub struct ReadOut {
+    /// (メールの id, `_llm`)。読めなかったメールは入らない
+    pub got: Vec<(String, Value)>,
+    /// 途中で新しいメールを投げるのをやめた理由
+    pub stopped: Option<String>,
 }
 
 /// 読むメール 1 通
@@ -183,17 +210,35 @@ pub fn body_hash(subject: &str, text: &str) -> String {
     d.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-/// 読む: (メールの id, `_llm`)。読めなかったメールは入らない。並列は `WORKERS` 本
-pub async fn read_changed(mm: &MiniMax, todo: &[Mail<'_>]) -> Vec<(String, Value)> {
+/// 読む。並列は `workers` 本。締め切り (`stops`) と枠を見て、新しいメールを投げるのをやめる
+pub async fn read_changed(
+    mm: &MiniMax,
+    todo: &[Mail<'_>],
+    workers: usize,
+    stops: Stops,
+) -> ReadOut {
     let in_a_row = AtomicUsize::new(0);
     let stopped = AtomicBool::new(false);
-    let mut out = Vec::new();
+    let why: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let mut out = ReadOut::default();
     let mut stream = futures::stream::iter(todo.iter())
         .map(|m| {
             let in_a_row = &in_a_row;
             let stopped = &stopped;
+            let why = &why;
             async move {
-                if stopped.load(Ordering::Relaxed) || !mm.ok().await {
+                if stopped.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let stop = if stops.passed_new() {
+                    Some("夜の更新の残り時間".to_string())
+                } else if mm.exhausted() {
+                    Some("呼び出しの回数の上限".to_string())
+                } else {
+                    mm.stop_reason().await
+                };
+                if let Some(w) = stop {
+                    why.lock().expect("why").get_or_insert(w);
                     return None;
                 }
                 let got = read_mail(mm, m).await;
@@ -205,6 +250,9 @@ pub async fn read_changed(mm: &MiniMax, todo: &[Mail<'_>]) -> Vec<(String, Value
                     tracing::warn!(
                         "consulting sync: メールの読み取り: {STOP_AFTER_FAILURES} 通続けて読めなかったので、残りは決まりの読みのままにします"
                     );
+                    why.lock()
+                        .expect("why")
+                        .get_or_insert(format!("{STOP_AFTER_FAILURES} 通続けて読めなかった"));
                 }
                 got.map(|mut g| {
                     g.insert("hash".into(), json!(body_hash(m.subject, m.text)));
@@ -212,10 +260,23 @@ pub async fn read_changed(mm: &MiniMax, todo: &[Mail<'_>]) -> Vec<(String, Value
                 })
             }
         })
-        .buffered(WORKERS);
-    while let Some(r) = stream.next().await {
-        out.extend(r);
+        .buffer_unordered(workers.max(1));
+    loop {
+        let r = match stops.hard_stop {
+            Some(t) => tokio::select! {
+                r = stream.next() => r,
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(t)) => {
+                    why.lock().expect("why").get_or_insert_with(|| "夜の更新の残り時間 (読んでいる途中のメールは後で読む)".into());
+                    break;
+                }
+            },
+            None => stream.next().await,
+        };
+        let Some(r) = r else { break };
+        out.got.extend(r);
     }
+    drop(stream);
+    out.stopped = why.into_inner().expect("why");
     out
 }
 
@@ -282,5 +343,54 @@ mod tests {
             "件名: 件名\n送信: 2026-12-25 (送った)\n\n本文"
         );
         assert_eq!(body_hash("a", "b").len(), 16);
+    }
+
+    #[tokio::test]
+    async fn 遅い夜は締め切りで止め_読めなかったメールは返さない() {
+        use crate::consulting_sync::ai::fake;
+        // 1 通目は早く、ほかは 30 秒かかる
+        let (f, url) = fake::start(Box::new(|b: &Value| {
+            let t = b
+                .pointer("/messages/0/content")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let wait = if t.contains("早い") { 0 } else { 30 };
+            (
+                Duration::from_secs(wait),
+                "{\"kind\": \"出さない\", \"mtg_date\": \"\", \"next_planned\": \"\"}".into(),
+                "stop",
+            )
+        }))
+        .await;
+        let mm = MiniMax::for_test(&url);
+        let subjects = ["早い", "遅い1", "遅い2", "遅い3", "遅い4"];
+        let todo: Vec<Mail> = subjects
+            .iter()
+            .enumerate()
+            .map(|(i, s)| Mail {
+                id: ["m0", "m1", "m2", "m3", "m4"][i],
+                subject: s,
+                text: "本文",
+                ts: "2026-12-24T16:00:00Z",
+                direction: "EMAIL",
+            })
+            .collect();
+        let started = Instant::now();
+        let stops = Stops {
+            stop_new: Some(started + Duration::from_millis(300)),
+            hard_stop: Some(started + Duration::from_millis(1500)),
+        };
+        let out = read_changed(&mm, &todo, 2, stops).await;
+        // 打ち切りの時刻で終わる (遅いメールの 30 秒を待たない)
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(out.got.len(), 1);
+        assert_eq!(out.got[0].0, "m0");
+        assert!(out.stopped.as_deref().unwrap_or("").contains("残り時間"));
+        // 締め切りの後は新しいメールを投げていない (並列 2 本 + 最初に終わった 1 本の次の 1 本まで)
+        assert!(f.chats() <= 3, "{}", f.chats());
     }
 }

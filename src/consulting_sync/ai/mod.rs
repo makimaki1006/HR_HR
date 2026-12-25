@@ -16,11 +16,15 @@
 //!   どちらも `call_checked` の系統 (議事・通話の要約・メールの読み・初回MTGの目標) だけに効く。種別・会社名・取引の選択 (`ask_plain`) は Python と同じく今のまま。
 //!   - `MINIMAX_STREAM=1`: 答えを少しずつ受け取る (`stream`)。受け取り終えたら、普通の応答と同じ形に組み立てて同じ検査を通す。
 //!   - `MINIMAX_REASONING_EFFORT` (`low`・`medium`・`high`・`xhigh`・`max`): 考える量を指定する。M3 では効かない (MiniMax の案内)。
+//! - その夜に読めた答えは、夜の更新のときだけ覚えておく (`night_memo`)。段のやり直し (HubSpot・Zoom の一時的な失敗) や
+//!   その夜の次の回で同じ問いを送るときは、MiniMax を呼ばずに覚えた答えを使う。日本時間の日が変わったら捨てる。
+//! - 1 回の呼び出しだけモデル・受け取り方・考える量を替えられる (`CallOpts`。議事のモデルの設定に使う)。
 
 pub mod lang;
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
@@ -37,6 +41,82 @@ const DEFAULT_MIN_WEEKLY_PCT: f64 = 40.0;
 const DEFAULT_MIN_INTERVAL_PCT: f64 = 30.0;
 /// 枠の残りを読み直す間隔
 const QUOTA_EVERY: Duration = Duration::from_secs(120);
+/// その夜に覚える答えの数の上限 (これを超えたら新しくは覚えない)
+const MEMO_MAX: usize = 50_000;
+
+/// その夜に読めた答え (問いの印 → 答え)。段のやり直しや同じ夜の次の回で、同じ問いを MiniMax に送り直さない
+pub struct Memo {
+    day: String,
+    answers: Mutex<HashMap<String, Value>>,
+}
+
+impl Memo {
+    pub fn new(day: &str) -> Self {
+        Self {
+            day: day.to_string(),
+            answers: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<Value> {
+        self.answers.lock().expect("memo").get(key).cloned()
+    }
+
+    fn put(&self, key: String, v: Value) {
+        let mut m = self.answers.lock().expect("memo");
+        if m.len() < MEMO_MAX || m.contains_key(&key) {
+            m.insert(key, v);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.answers.lock().expect("memo").len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+static NIGHT_MEMO: Mutex<Option<Arc<Memo>>> = Mutex::new(None);
+
+/// 夜の更新の答えの控え。`day` (日本時間の日) が前と違えば作り直す (前の日の答えは捨てる)
+pub fn night_memo(day: &str) -> Arc<Memo> {
+    let mut g = NIGHT_MEMO.lock().expect("night memo");
+    match g.as_ref() {
+        Some(m) if m.day == day => m.clone(),
+        _ => {
+            let m = Arc::new(Memo::new(day));
+            *g = Some(m.clone());
+            m
+        }
+    }
+}
+
+fn memo_key(parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p.len().to_le_bytes());
+        h.update(p.as_bytes());
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 1 回の呼び出しだけ替える設定 (無い項目は `MiniMax` の値のまま)
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CallOpts {
+    pub model: Option<String>,
+    pub stream: Option<bool>,
+    pub effort: Option<String>,
+}
+
+/// `call_checked_reply` の結果。`cut` は試した回のどれかで答えが上限で切れたか
+#[derive(Debug, Default)]
+pub struct Reply {
+    pub obj: Option<Map<String, Value>>,
+    pub cut: bool,
+}
 
 /// MiniMax の呼び出し
 pub struct MiniMax {
@@ -63,6 +143,8 @@ pub struct MiniMax {
     pub stream: bool,
     /// 考える量 (`MINIMAX_REASONING_EFFORT`。無ければ送らない)
     pub reasoning_effort: Option<String>,
+    /// その夜に読めた答えの控え (夜の更新のときだけ)
+    memo: Option<Arc<Memo>>,
 }
 
 /// `MINIMAX_REASONING_EFFORT` の値 (決まった値だけ。ほかは使わない)
@@ -188,7 +270,47 @@ impl MiniMax {
             quota: Mutex::new(None),
             stream: env_text("MINIMAX_STREAM").as_deref() == Some("1"),
             reasoning_effort: effort_of(env_text("MINIMAX_REASONING_EFFORT")),
+            memo: None,
         })
+    }
+
+    /// 試験用: 決まった接続先と既定の設定で作る (環境変数を読まない)
+    #[cfg(test)]
+    pub fn for_test(base: &str) -> Self {
+        Self {
+            http: reqwest::Client::new(),
+            key: "k".into(),
+            base: base.trim_end_matches('/').to_string(),
+            model: DEFAULT_MODEL.into(),
+            min_weekly_pct: DEFAULT_MIN_WEEKLY_PCT,
+            min_interval_pct: DEFAULT_MIN_INTERVAL_PCT,
+            hit: std::sync::atomic::AtomicBool::new(false),
+            max_calls: 0,
+            calls: AtomicU64::new(0),
+            tokens_in: AtomicU64::new(0),
+            tokens_out: AtomicU64::new(0),
+            stats: Mutex::new(Vec::new()),
+            quota: Mutex::new(None),
+            stream: false,
+            reasoning_effort: None,
+            memo: None,
+        }
+    }
+
+    /// その夜に読めた答えを覚えて使い回す
+    pub fn with_memo(mut self, memo: Arc<Memo>) -> Self {
+        self.memo = Some(memo);
+        self
+    }
+
+    /// 回数の内訳の 1 つ (試験・ログ用)
+    pub fn stat(&self, k: &str) -> u64 {
+        self.stats
+            .lock()
+            .expect("stats")
+            .iter()
+            .find(|(x, _)| x == k)
+            .map_or(0, |(_, n)| *n)
     }
 
     pub fn min_weekly_pct(&self) -> f64 {
@@ -355,6 +477,30 @@ impl MiniMax {
         .await
     }
 
+    /// `call_checked_with` と同じ検査で、1 回だけモデルなどを替えて呼ぶ。答えが上限で切れたかも返す
+    pub async fn call_checked_reply(
+        &self,
+        prompt: &str,
+        instruction: &str,
+        keys: &[&str],
+        timeout: Duration,
+        extra: Option<&(dyn Fn(&Map<String, Value>) -> Option<(String, String)> + Sync)>,
+        opts: &CallOpts,
+    ) -> Reply {
+        self.call_reply(
+            prompt,
+            instruction,
+            keys,
+            timeout,
+            extra,
+            0.0,
+            MAX_TOKENS,
+            true,
+            opts,
+        )
+        .await
+    }
+
     /// 答えの形を付けずに呼ぶ (初回MTGの目標。Python の `llm_call_minimax(strict_keys=False, max_tokens=…)`。
     /// 答えの形を渡さないので `response_format` も付けない)
     pub async fn call_text_json(
@@ -379,30 +525,85 @@ impl MiniMax {
         max_tokens: u32,
         json_format: bool,
     ) -> Option<Map<String, Value>> {
+        self.call_reply(
+            prompt,
+            instruction,
+            keys,
+            timeout,
+            extra,
+            temperature,
+            max_tokens,
+            json_format,
+            &CallOpts::default(),
+        )
+        .await
+        .obj
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_reply(
+        &self,
+        prompt: &str,
+        instruction: &str,
+        keys: &[&str],
+        timeout: Duration,
+        extra: Option<&(dyn Fn(&Map<String, Value>) -> Option<(String, String)> + Sync)>,
+        temperature: f64,
+        max_tokens: u32,
+        json_format: bool,
+        opts: &CallOpts,
+    ) -> Reply {
+        let model = opts.model.as_deref().unwrap_or(&self.model);
+        let stream = opts.stream.unwrap_or(self.stream);
+        let effort = opts.effort.as_deref().or(self.reasoning_effort.as_deref());
         let body_prompt = format!("{prompt}{instruction}");
+        let key = memo_key(&[
+            "checked",
+            model,
+            effort.unwrap_or(""),
+            &temperature.to_string(),
+            &max_tokens.to_string(),
+            if json_format { "json" } else { "text" },
+            &keys.join("\u{1f}"),
+            &body_prompt,
+        ]);
+        if let Some(Value::Object(o)) = self.memo.as_ref().and_then(|m| m.get(&key)) {
+            self.count("その夜に読んだ答えを使った");
+            return Reply {
+                obj: Some(o),
+                cut: false,
+            };
+        }
+        let mut cut_seen = false;
         let mut content = body_prompt.clone();
         for i in 0..MAX_RETRIES {
+            let none = Reply {
+                obj: None,
+                cut: cut_seen,
+            };
             if self.exhausted() {
                 self.count("回数の上限");
-                return None;
+                return none;
             }
             // 枠の歯止め (Python の `MQ.blocked()`。投げ直す前にも見る)
             if !self.ok().await {
-                return None;
+                return none;
             }
             self.calls.fetch_add(1, Ordering::Relaxed);
             let mut payload = json!({
-                "model": self.model, "max_tokens": max_tokens, "temperature": temperature,
+                "model": model, "max_tokens": max_tokens, "temperature": temperature,
                 "messages": [{"role": "user", "content": content}],
             });
             if json_format {
                 payload["response_format"] = json!({"type": "json_object"});
             }
-            if let Some(e) = &self.reasoning_effort {
+            if let Some(e) = effort {
                 payload["reasoning_effort"] = json!(e);
             }
-            if self.stream {
+            if stream {
                 payload["stream"] = json!(true);
+                // 使った量 (トークン数) を最後の行に入れてもらう
+                payload["stream_options"] = json!({"include_usage": true});
             }
             let wait = |s: f64| tokio::time::sleep(Duration::from_secs_f64(s));
             let r = match self
@@ -430,7 +631,10 @@ impl MiniMax {
                 // 利用の上限。この回はもう呼ばない (Python の `MQ.hit_limit()`。2026-12-24)
                 self.count("HTTP429");
                 self.hit.store(true, Ordering::Relaxed);
-                return None;
+                return Reply {
+                    obj: None,
+                    cut: cut_seen,
+                };
             }
             if [500, 502, 503, 504, 529].contains(&st) {
                 self.count(&format!("HTTP{st}"));
@@ -440,9 +644,12 @@ impl MiniMax {
             if !r.status().is_success() {
                 self.count(&format!("HTTP{st}"));
                 tracing::warn!("consulting_sync: MiniMax HTTP {st}");
-                return None;
+                return Reply {
+                    obj: None,
+                    cut: cut_seen,
+                };
             }
-            let d = if self.stream {
+            let d = if stream {
                 let mut r = r;
                 let mut raw: Vec<u8> = Vec::new();
                 let mut broken = false;
@@ -518,6 +725,7 @@ impl MiniMax {
                     "JSONを取り出せない"
                 });
                 if cut {
+                    cut_seen = true;
                     content = format!(
                         "{body_prompt}\n\n【重要】考える過程は書かずに、指定の JSON だけを出力すること。"
                     );
@@ -557,10 +765,19 @@ impl MiniMax {
             if i > 0 {
                 self.count(&format!("{}回目で成功", i + 1));
             }
-            return Some(obj);
+            if let Some(m) = &self.memo {
+                m.put(key, Value::Object(obj.clone()));
+            }
+            return Reply {
+                obj: Some(obj),
+                cut: cut_seen,
+            };
         }
         self.count("最終的に失敗");
-        None
+        Reply {
+            obj: None,
+            cut: cut_seen,
+        }
     }
 }
 
@@ -584,6 +801,13 @@ impl MiniMax {
         model: &str,
         timeout: Duration,
     ) -> Result<(Map<String, Value>, Value), AskFail> {
+        let key = memo_key(&["plain", model, content]);
+        if let Some(Value::Array(a)) = self.memo.as_ref().and_then(|m| m.get(&key)) {
+            if let [Value::Object(o), usage] = a.as_slice() {
+                self.count("その夜に読んだ答えを使った");
+                return Ok((o.clone(), usage.clone()));
+            }
+        }
         for attempt in 0..3 {
             if self.exhausted() {
                 return Err(AskFail::Stop("run_limit"));
@@ -670,6 +894,9 @@ impl MiniMax {
                         Value::Object(m) if !m.is_empty() => Value::Object(m),
                         _ => json!({}),
                     };
+                    if let Some(m) = &self.memo {
+                        m.put(key, json!([Value::Object(o.clone()), usage.clone()]));
+                    }
                     Ok((o, usage))
                 }
                 _ => {
@@ -724,9 +951,137 @@ pub fn extract_json(text: &str) -> Option<Map<String, Value>> {
     None
 }
 
+/// 試験用の偽の MiniMax (枠の残りは 90%。答えは渡した関数が決め、決めた長さだけ待ってから返す)
+#[cfg(test)]
+pub(crate) mod fake {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use axum::{
+        body::Body,
+        extract::State,
+        http::Request,
+        response::{IntoResponse, Response},
+        Json, Router,
+    };
+    use serde_json::{json, Value};
+
+    /// 送られた本文 → (待つ長さ, 返す内容の文字, finish_reason)
+    pub type Answer = dyn Fn(&Value) -> (Duration, String, &'static str) + Send + Sync;
+
+    pub struct Fake {
+        pub answer: Box<Answer>,
+        pub chats: AtomicUsize,
+        pub bodies: Mutex<Vec<Value>>,
+    }
+
+    impl Fake {
+        pub fn chats(&self) -> usize {
+            self.chats.load(Ordering::SeqCst)
+        }
+    }
+
+    async fn handle(State(f): State<Arc<Fake>>, req: Request<Body>) -> Response {
+        let path = req.uri().path().to_string();
+        if path.ends_with("/token_plan/remains") {
+            return Json(json!({"model_remains": [{"model_name": "general",
+                "current_weekly_remaining_percent": 90, "current_interval_remaining_percent": 90}],
+                "base_resp": {"status_code": 0}}))
+            .into_response();
+        }
+        let b = axum::body::to_bytes(req.into_body(), usize::MAX)
+            .await
+            .unwrap_or_default();
+        let body: Value = serde_json::from_slice(&b).unwrap_or(json!({}));
+        f.chats.fetch_add(1, Ordering::SeqCst);
+        f.bodies.lock().unwrap().push(body.clone());
+        let (wait, content, finish) = (f.answer)(&body);
+        tokio::time::sleep(wait).await;
+        if body["stream"] == json!(true) {
+            let chunk = json!({"choices": [{"delta": {"content": content}, "finish_reason": finish}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1}, "base_resp": {"status_code": 0}});
+            return format!("data: {chunk}\n\ndata: [DONE]\n").into_response();
+        }
+        Json(
+            json!({"choices": [{"message": {"content": content}, "finish_reason": finish}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                    "base_resp": {"status_code": 0}}),
+        )
+        .into_response()
+    }
+
+    pub async fn start(answer: Box<Answer>) -> (Arc<Fake>, String) {
+        let f = Arc::new(Fake {
+            answer,
+            chats: AtomicUsize::new(0),
+            bodies: Mutex::new(Vec::new()),
+        });
+        let app = Router::new().fallback(handle).with_state(f.clone());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (f, url)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn その夜に読めた答えは同じ問いで使い回し_切れた答えは知らせる() {
+        let (f, url) = fake::start(Box::new(|b: &Value| {
+            let text = b
+                .pointer("/messages/0/content")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if text.contains("切れる") {
+                (Duration::ZERO, "{\"a\": ".into(), "length")
+            } else {
+                (Duration::ZERO, "{\"a\": \"はい\"}".into(), "stop")
+            }
+        }))
+        .await;
+        let memo = Arc::new(Memo::new("2026-12-25"));
+        let mm = MiniMax::for_test(&url).with_memo(memo.clone());
+        let t = Duration::from_secs(5);
+        assert!(mm.call_checked("問い", "", &["a"], t).await.is_some());
+        assert_eq!(f.chats(), 1);
+        // 段のやり直しで作り直した呼び出しでも、同じ控えなら送らない
+        let again = MiniMax::for_test(&url).with_memo(memo.clone());
+        assert_eq!(
+            again.call_checked("問い", "", &["a"], t).await.unwrap()["a"],
+            "はい"
+        );
+        assert_eq!(f.chats(), 1);
+        assert_eq!(again.stat("その夜に読んだ答えを使った"), 1);
+        // モデルを替えた問いは別の問い
+        let opts = CallOpts {
+            model: Some("MiniMax-M4".into()),
+            stream: None,
+            effort: Some("low".into()),
+        };
+        let r = again
+            .call_checked_reply("問い", "", &["a"], t, None, &opts)
+            .await;
+        assert!(r.obj.is_some() && !r.cut);
+        assert_eq!(f.chats(), 2);
+        let sent = f.bodies.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(sent["model"], "MiniMax-M4");
+        assert_eq!(sent["reasoning_effort"], "low");
+        // 切れた答えは使えず、切れたことを返す。控えには入れない
+        let r = again
+            .call_checked_reply("切れる問い", "", &["a"], t, None, &CallOpts::default())
+            .await;
+        assert!(r.obj.is_none() && r.cut);
+        assert_eq!(memo.len(), 2);
+        // 日が変われば控えを作り直す
+        let a = night_memo("2026-12-25");
+        a.put("x".into(), json!(1));
+        assert_eq!(night_memo("2026-12-25").len(), 1);
+        assert!(night_memo("2026-12-26").is_empty());
+    }
 
     #[test]
     fn 少しずつ受け取った応答を普通の応答の形に組み立てる() {

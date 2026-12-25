@@ -817,6 +817,8 @@ pub struct Config {
     pub workers: usize,
     /// この時刻を過ぎたら新しい電話を始めない
     pub stop_at: Option<Instant>,
+    /// この時刻を過ぎたら、要約している途中の電話も待たずに終える (その電話は次の夜に読む。議事と同じ)
+    pub hard_stop: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -825,8 +827,10 @@ pub struct Outcome {
     pub rows: Vec<Map<String, Value>>,
     /// この夜に読めた文字起こし (録音 ID → timeline。要約を作れなかった電話の行に添える)
     pub transcripts: HashMap<String, Vec<Value>>,
-    /// まだ始めていない電話を飛ばした理由と数
+    /// まだ始めていない電話を飛ばした理由と数 (打ち切ったときは途中の電話も入れる)
     pub skipped: Option<(String, usize)>,
+    /// 打ち切りの時刻で、要約している途中の電話を待たずに終えたか
+    pub cut_off: bool,
 }
 
 /// 選んだ電話を要約する (並列は `workers` 本)
@@ -837,11 +841,25 @@ pub async fn run(
     done: &HashMap<String, Map<String, Value>>,
     cfg: &Config,
 ) -> Outcome {
+    run_with(mm, todo, cfg, |c: Call| async move {
+        summarize_one(&c, done.get(&c.call_id), zoom, mm).await
+    })
+    .await
+}
+
+/// `run` の中身 (1 本の要約の仕方を差し替えられる。試験で遅い返事を作るため)
+async fn run_with<F, Fut>(mm: &MiniMax, todo: Vec<Call>, cfg: &Config, one: F) -> Outcome
+where
+    F: Fn(Call) -> Fut,
+    Fut: std::future::Future<Output = (Map<String, Value>, Option<Vec<Value>>)>,
+{
     let skipped = AtomicUsize::new(0);
     let why: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let mut out = Outcome::default();
     let todo: Vec<Call> = todo.into_iter().take(cfg.limit).collect();
-    let mut stream = futures::stream::iter(todo.iter())
+    let total = todo.len();
+    let one = &one;
+    let mut stream = futures::stream::iter(todo)
         .map(|c| {
             let skipped = &skipped;
             let why = &why;
@@ -856,18 +874,38 @@ pub async fn run(
                     why.lock().expect("why").get_or_insert(w);
                     return None;
                 }
-                let (r, tl) = summarize_one(c, done.get(&c.call_id), zoom, mm).await;
-                Some((c.recording_id.clone(), r, tl))
+                let rid = c.recording_id.clone();
+                let (r, tl) = one(c).await;
+                Some((rid, r, tl))
             }
         })
         .buffer_unordered(cfg.workers.max(1));
-    while let Some(r) = stream.next().await {
+    loop {
+        let r = match cfg.hard_stop {
+            Some(t) => tokio::select! {
+                r = stream.next() => r,
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(t)) => {
+                    out.cut_off = true;
+                    why.lock()
+                        .expect("why")
+                        .get_or_insert_with(|| "夜の更新の残り時間".into());
+                    break;
+                }
+            },
+            None => stream.next().await,
+        };
+        let Some(r) = r else { break };
         if let Some((rid, row, tl)) = r {
             out.rows.push(row);
             if let Some(tl) = tl {
                 out.transcripts.insert(rid, tl);
             }
         }
+    }
+    drop(stream);
+    // 打ち切ったときは、始めなかった電話と途中の電話を合わせて数える
+    if out.cut_off {
+        skipped.store(total.saturating_sub(out.rows.len()), Ordering::Relaxed);
     }
     let n = skipped.load(Ordering::Relaxed);
     if n > 0 {
@@ -1028,6 +1066,46 @@ mod tests {
             direction: "outbound".into(),
             deal_ids: vec!["d1".into()],
         }
+    }
+
+    #[tokio::test]
+    async fn 遅い夜は打ち切りの時刻で途中の電話を待たずに終える() {
+        use crate::consulting_sync::ai::fake;
+        let (_f, url) =
+            fake::start(Box::new(|_: &Value| (Duration::ZERO, "{}".into(), "stop"))).await;
+        let mm = MiniMax::for_test(&url);
+        let todo: Vec<Call> = (0..6)
+            .map(|i| {
+                let mut c = call("2026-12-24T10:00:00+09:00", 120.0, &format!("r{i}"));
+                c.call_id = format!("c{i}");
+                c
+            })
+            .collect();
+        let started = Instant::now();
+        let cfg = Config {
+            limit: 10,
+            workers: 2,
+            stop_at: Some(started + Duration::from_millis(300)),
+            hard_stop: Some(started + Duration::from_millis(1200)),
+        };
+        // 1 本目だけ早く、ほかは 1 分かかる
+        let out = run_with(&mm, todo, &cfg, |c: Call| async move {
+            let wait = if c.call_id == "c0" { 0 } else { 60 };
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            let mut m = Map::new();
+            m.insert("call_id".into(), json!(c.call_id));
+            (m, None)
+        })
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(out.cut_off);
+        assert_eq!(out.rows.len(), 1);
+        // 途中の電話と始めなかった電話は台帳に書かず、次の夜に読む
+        assert_eq!(out.skipped, Some(("夜の更新の残り時間".to_string(), 5)));
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //! MTG の内容の読み取り) は C6 に残し、その段の前の夜までの結果 (`CS_日次状態` の中) だけを使う。
 
 pub mod first_goals;
+pub mod hiring;
 pub mod ledger;
 pub mod link;
 pub mod link_ai;
@@ -266,6 +267,8 @@ pub struct C4Input<'a> {
     pub minutes: Option<MinutesRun<'a>>,
     /// 結び付けの前の種別の判定・会社名の読み取り・取引の選択 (C6)。None なら前の夜の結果のまま
     pub link_ai: Option<LinkAiRun<'a>>,
+    /// メールを新しく読む締め切り (C6)
+    pub mail_stops: mail::llm::Stops,
 }
 
 /// 結び付けの前に MiniMax で読む段の設定 (Python の `classify-mtg`)
@@ -449,6 +452,7 @@ pub async fn build_c4(
         input.internal_domains.clone(),
         &lo.ledger,
         input.minutes.as_ref().map(|r| r.mm),
+        input.mail_stops,
     )
     .await?;
 

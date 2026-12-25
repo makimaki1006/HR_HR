@@ -6,6 +6,11 @@
 //!   開いたもの (`active_contract_uuids`)。前の夜までに読み終えた録画は読まない。古い順
 //!   (`CONSULTING_MTG_NEWEST_FIRST=1` なら新しい順)。
 //! - `CONSULTING_MTG_STRICT=1` のときだけ、M4 を使う前の直しを入れる (`strict.rs`)。既定では入れない。
+//! - 議事だけモデルを替えられる (`model_plan`。既定は通話・メールと同じ M3):
+//!   - `CONSULTING_MTG_MODEL`: 議事を読むモデル。
+//!   - `CONSULTING_MTG_CUT_MODEL`: 答えが上限で切れて読めなかった議事だけ、このモデルで 1 回読み直す (既定は使わない)。
+//!   - M3 以外のモデルは、答えを少しずつ受け取り (`CONSULTING_MTG_STREAM=0` で止める)、考える量は
+//!     `CONSULTING_MTG_REASONING_EFFORT` (既定 low)。採用の進捗の数の決まりと検査を足す (`hiring.rs`)。
 //! - 文字起こしは読む直前に Zoom から取る (500 字以下・無いものは読まない)。
 //! - 引用は発話の番号で受け取り、こちらで原文を引き当てる (`resolve`)。使えない出力は捨てる (`broken_reason`)。
 //! - 読めなかった録画は失敗として返す (前の値は変えない。次の夜にまた対象になる)。
@@ -18,8 +23,8 @@ use futures::StreamExt;
 use serde_json::{json, Map, Value};
 use unicode_normalization::UnicodeNormalization;
 
-use super::ledger;
-use crate::consulting_sync::ai::MiniMax;
+use super::{hiring, ledger};
+use crate::consulting_sync::ai::{CallOpts, MiniMax, Reply, DEFAULT_MODEL};
 use crate::consulting_sync::calls::PDeal;
 
 pub const PROMPT: &str = include_str!("minutes_prompt.txt");
@@ -624,6 +629,111 @@ pub struct MinutesConfig {
     pub capture: bool,
 }
 
+/// 議事を読むモデルの呼び方
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelPlan {
+    /// ふだんの呼び方 (設定が無ければ通話・メールと同じ)
+    pub main: CallOpts,
+    /// 答えが上限で切れて読めなかったときに、1 回だけ読み直す呼び方
+    pub cut: Option<CallOpts>,
+}
+
+fn env_text(k: &str) -> Option<String> {
+    std::env::var(k)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// M3 以外のモデルの呼び方 (少しずつ受け取る・考える量は既定 low)
+fn opts_for(model: &str) -> CallOpts {
+    if model == DEFAULT_MODEL {
+        return CallOpts {
+            model: Some(model.into()),
+            ..Default::default()
+        };
+    }
+    CallOpts {
+        model: Some(model.into()),
+        stream: Some(env_text("CONSULTING_MTG_STREAM").as_deref() != Some("0")),
+        effort: Some(
+            env_text("CONSULTING_MTG_REASONING_EFFORT")
+                .map(|v| v.to_lowercase())
+                .filter(|v| ["low", "medium", "high", "xhigh", "max"].contains(&v.as_str()))
+                .unwrap_or_else(|| "low".into()),
+        ),
+    }
+}
+
+/// 議事のモデルの設定 (`CONSULTING_MTG_MODEL`・`CONSULTING_MTG_CUT_MODEL`)
+pub fn model_plan() -> ModelPlan {
+    ModelPlan {
+        main: env_text("CONSULTING_MTG_MODEL")
+            .map(|m| opts_for(&m))
+            .unwrap_or_default(),
+        cut: env_text("CONSULTING_MTG_CUT_MODEL").map(|m| opts_for(&m)),
+    }
+}
+
+/// 1 回読む (モデルが M3 以外なら採用の数の決まりを足す)。(答え, 渡した文, 使ったモデル, 決まりを足したか)
+async fn ask(
+    mm: &MiniMax,
+    base_prompt: &str,
+    opts: &CallOpts,
+    strict: bool,
+) -> (Reply, String, String, bool) {
+    let model = opts.model.clone().unwrap_or_else(|| mm.model.clone());
+    let rule = model != DEFAULT_MODEL;
+    let prompt = if rule {
+        hiring::with_rule(base_prompt)
+    } else {
+        base_prompt.to_string()
+    };
+    let instruction = if rule {
+        format!("{INSTRUCTION}{}", hiring::SCHEMA_NOTE)
+    } else {
+        INSTRUCTION.to_string()
+    };
+    let check = move |o: &Map<String, Value>| {
+        strict
+            .then(|| super::strict::typo_retry(o))
+            .flatten()
+            .or_else(|| rule.then(|| hiring::retry(o)).flatten())
+    };
+    let extra: &(dyn Fn(&Map<String, Value>) -> Option<(String, String)> + Sync) = &check;
+    let r = mm
+        .call_checked_reply(
+            &prompt,
+            &instruction,
+            &KEYS,
+            TIMEOUT,
+            (strict || rule).then_some(extra),
+            opts,
+        )
+        .await;
+    (r, prompt, model, rule)
+}
+
+/// 設定どおりに読む。答えが上限で切れて読めなかった議事だけ、`plan.cut` のモデルで 1 回読み直す
+async fn ask_planned(
+    mm: &MiniMax,
+    base_prompt: &str,
+    plan: &ModelPlan,
+    strict: bool,
+) -> (Reply, String, String, bool) {
+    let first = ask(mm, base_prompt, &plan.main, strict).await;
+    if first.0.obj.is_none() && first.0.cut {
+        if let Some(cut) = plan
+            .cut
+            .as_ref()
+            .filter(|c| c.model.as_deref() != Some(&first.2))
+        {
+            return ask(mm, base_prompt, cut, strict).await;
+        }
+    }
+    first
+}
+
 enum One {
     Done(Box<Value>, Option<Capture>, Vtt),
     Failed(String, String, Option<Capture>, Vtt),
@@ -714,30 +824,32 @@ async fn one(
     let utt = utterances(&text);
     let kept = if cfg.capture { text } else { String::new() };
     let strict = super::strict::enabled();
-    let prompt = build_prompt(&row, &number_transcript(&utt));
-    let prompt = if strict {
-        super::strict::with_rule(&prompt)
+    let base_prompt = build_prompt(&row, &number_transcript(&utt));
+    let base_prompt = if strict {
+        super::strict::with_rule(&base_prompt)
     } else {
-        prompt
+        base_prompt
     };
     let t1 = Instant::now();
-    let typo: &(dyn Fn(&Map<String, Value>) -> Option<(String, String)> + Sync) =
-        &super::strict::typo_retry;
-    let res = mm
-        .call_checked_with(&prompt, INSTRUCTION, &KEYS, TIMEOUT, strict.then_some(typo))
-        .await;
-    let cap = |raw: Option<&Map<String, Value>>| {
+    let (reply, prompt, model, rule) = ask_planned(mm, &base_prompt, &model_plan(), strict).await;
+    let cap = |raw: Option<&Map<String, Value>>, prompt: &str| {
         cfg.capture.then(|| Capture {
             uuid: uuid.clone(),
             transcript: kept.clone(),
-            prompt: prompt.clone(),
+            prompt: prompt.to_string(),
             raw: raw.cloned(),
         })
     };
-    let Some(mut res) = res else {
-        return One::Failed(uuid.clone(), "LLM応答なし".into(), cap(None), vtt);
+    let Some(mut res) = reply.obj else {
+        return One::Failed(uuid.clone(), "LLM応答なし".into(), cap(None, &prompt), vtt);
     };
-    let captured = cap(Some(&res));
+    let captured = cap(Some(&res), &prompt);
+    if rule {
+        let why = hiring::check(&mut res, &utt);
+        if !why.is_empty() {
+            tracing::info!(reasons = ?why, "consulting sync: 議事の採用の数のうち、決まりに合わないものを空にしました");
+        }
+    }
     resolve(&mut res, &utt, &row);
     if strict {
         let smap = side_map(&row);
@@ -759,7 +871,7 @@ async fn one(
             "host_name",
             row.get("host_name").cloned().unwrap_or(Value::Null),
         ),
-        ("model", json!(mm.model)),
+        ("model", json!(model)),
         ("vtt_chars", json!(chars)),
         ("prompt_chars", json!(prompt.chars().count())),
         ("elapsed_sec", json!(elapsed)),
@@ -849,6 +961,47 @@ pub fn apply_vtt(ledger: &mut [Value], vtt: &[Vtt]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn m3で切れた議事だけ設定したモデルで読み直し_採用の数の決まりを足す() {
+        use crate::consulting_sync::ai::fake;
+        let (f, url) = fake::start(Box::new(|b: &Value| {
+            if b["model"] == "MiniMax-M3" {
+                (Duration::ZERO, "{\"mtg_type\": ".into(), "length")
+            } else {
+                (Duration::ZERO, json!({"customer_name": "", "mtg_type": "その他",
+                    "saiyou_shinchoku": {"oubo": ""}, "kenen": [], "zenmuki": [], "shisaku": [],
+                    "yakusoku": [], "keiyaku": {}, "kaiyaku_risk": {"level": "判定不可", "riyuu": "根拠なし"},
+                    "next_mtg": "", "kazu_no": [], "kazu_hani": "分からない"}).to_string(), "stop")
+            }
+        }))
+        .await;
+        let mm = MiniMax::for_test(&url);
+        let base = "前\n【このMTGのメタ情報】\n後";
+        // 既定 (切れたら読み直さない)
+        let none = ask_planned(&mm, base, &ModelPlan::default(), false).await;
+        assert!(none.0.obj.is_none() && none.0.cut && !none.3);
+        let m3_calls = f.chats();
+        let plan = ModelPlan {
+            main: CallOpts::default(),
+            cut: Some(opts_for("MiniMax-M4")),
+        };
+        let (r, prompt, model, rule) = ask_planned(&mm, base, &plan, false).await;
+        assert!(r.obj.is_some());
+        assert_eq!(model, "MiniMax-M4");
+        assert!(rule && prompt.contains(hiring::RULE));
+        let sent = f.bodies.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(sent["stream"], true);
+        assert_eq!(sent["reasoning_effort"], "low");
+        assert!(sent["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains(hiring::KEY_SCOPE));
+        // M3 の 5 回 + M4 の 1 回
+        assert_eq!(f.chats(), m3_calls * 2 + 1);
+        // M3 の呼び方には決まりを足さない
+        assert_eq!(opts_for("MiniMax-M3").stream, None);
+    }
     use sha2::{Digest, Sha256};
 
     #[test]

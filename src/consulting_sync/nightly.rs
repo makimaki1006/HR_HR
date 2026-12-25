@@ -63,6 +63,12 @@ const AI_RESERVE: Duration = Duration::from_secs(40 * 60);
 /// 通話の要約は締め切りの 25 分前で新しい件を止める (Python の `stop_at(1500)`)
 const CALL_RESERVE: Duration = Duration::from_secs(25 * 60);
 const AI_HARD_RESERVE: Duration = Duration::from_secs(8 * 60);
+/// 毎晩の新しいメールの読み取りは締め切りの 55 分前で新しいメールを止め、50 分前で途中のメールも待たずに終える
+/// (MTG の内容の読み取りと通話の要約の時間を残す。読めなかったメールは過去分の読み取りに回る)
+const MAIL_RESERVE: Duration = Duration::from_secs(55 * 60);
+const MAIL_HARD_RESERVE: Duration = Duration::from_secs(50 * 60);
+/// 過去分のメールの読み取りは、ほかの段のあと、締め切りの 10 分前で新しいメールを止める (途中のメールは 8 分前で打ち切る)
+const BACKFILL_RESERVE: Duration = Duration::from_secs(10 * 60);
 const BUILD_LIMIT: Duration = Duration::from_secs(80 * 60);
 /// 残ったロックを見直す間隔 (戻せなかったあと・別の起動が書いていたあと)
 const RECOVER_EVERY: Duration = Duration::from_secs(15 * 60);
@@ -679,18 +685,22 @@ pub async fn build(
     super::mark("c2.end");
     // MTG の内容の読み取り (C6)。Python と同じく、組み立ての締め切りの 40 分前で新しい件を止め
     // (読んでいる途中の件の分)、8 分前には途中の件も待たずに終える
+    // その夜に読めた答えは覚えておき、段のやり直しと同じ夜の次の回で MiniMax に送り直さない
     let mm = if cfg.ai {
-        let m = super::ai::MiniMax::from_env(0);
-        if m.is_none() {
-            tracing::warn!("consulting sync: MINIMAX_API_KEY が無いので、MTG の内容は読みません");
-        }
-        m
+        super::ai::MiniMax::from_env(0)
+            .map(|m| m.with_memo(super::ai::night_memo(&today.to_string())))
     } else {
         None
     };
     // MiniMax の枠の残りが下限を切っていたら、CS_メタ に止めたことを書く (Python は AI の段の手前ごとに見て、
     // 最初に切った所で以後の段の件数を 0 にする。Rust の段は 1 件ごとに枠を見て、新しい件を投げない)
     let mut quota_stopped: Option<String> = None;
+    if cfg.ai && mm.is_none() {
+        tracing::warn!(
+            "consulting sync: MINIMAX_API_KEY が無いので、MiniMax を使う段は止まっています"
+        );
+        quota_stopped = Some(KEY_MISSING.to_string());
+    }
     if let Some(m) = mm.as_ref() {
         if let Some(why) = m.reason_to_stop().await {
             tracing::warn!(reason = %why, "consulting sync: MiniMax の枠が下限を切っています");
@@ -733,6 +743,10 @@ pub async fn build(
                         stop_at: deadline.map(|d| d - AI_RESERVE),
                     },
                 }),
+                mail_stops: mail::llm::Stops {
+                    stop_new: deadline.map(|d| d - MAIL_RESERVE),
+                    hard_stop: deadline.map(|d| d - MAIL_HARD_RESERVE),
+                },
             },
         )
     })
@@ -760,12 +774,53 @@ pub async fn build(
                     &c2,
                     cfg,
                     deadline.map(|d| d - CALL_RESERVE),
+                    deadline.map(|d| d - AI_HARD_RESERVE),
                 )
                 .await,
             )
         }
         None => None,
     };
+    // 過去分のメールの読み取り (Python の `mail_kind_backfill`)。ほかの段のあと、残りの時間と枠だけで読む。
+    // 足した読みは次の夜のメールの表から使う (この夜の表はもう組み立てた)
+    let mut mail_backfilled = 0usize;
+    if let (Some(mm), true) = (mm.as_ref(), mail::llm_enabled()) {
+        if let Some(sig) = c4.artifacts.get(mail::SIGNALS_FILE) {
+            let _m = crate::mem_watch::task("consulting_sync.mail_backfill");
+            let secs = env_secs("CONSULTING_MAIL_BACKFILL_SECONDS", 3600);
+            let cap = std::time::Instant::now() + Duration::from_secs(secs);
+            let stop_new = Some(match deadline {
+                Some(d) => cap.min(d - BACKFILL_RESERVE),
+                None => cap,
+            });
+            let workers = env_secs("CONSULTING_MAIL_BACKFILL_WORKERS", 16) as usize;
+            tracing::info!("consulting sync: 過去分のメールの読み取りを始めます");
+            let b = mail::backfill(
+                hubspot,
+                mm,
+                &sig,
+                mail::BackfillConfig {
+                    stops: mail::llm::Stops {
+                        stop_new,
+                        hard_stop: deadline.map(|d| d - AI_HARD_RESERVE),
+                    },
+                    workers,
+                },
+            )
+            .await;
+            tracing::info!(
+                todo = b.todo,
+                read = b.read,
+                failed = b.failed,
+                stopped = ?b.stopped,
+                "consulting sync: 過去分のメールの読み取り"
+            );
+            mail_backfilled = b.read;
+            if let Some(t) = b.signals {
+                c4.artifacts.insert(mail::SIGNALS_FILE.to_string(), t);
+            }
+        }
+    }
     // まだ要約していない電話の数 (AI の段を動かさない夜も、Python と同じく前の台帳で数える)
     let call_left = match &calls_out {
         Some(co) => co.backlog,
@@ -779,7 +834,7 @@ pub async fn build(
         }
     };
     let mtg_left = c4.mtg_backlog;
-    let mail_left = c4.c3.mail_backlog;
+    let mail_left = c4.c3.mail_backlog.saturating_sub(mail_backfilled);
     let _mem = crate::mem_watch::task("consulting_sync.assemble");
     tracing::info!("consulting sync: 書く表と次の夜の中身を組み立てます");
 
@@ -986,6 +1041,17 @@ pub fn backlog_text(mtg: Option<usize>, calls: Option<usize>, mail: Option<usize
     )
 }
 
+/// AI の夜なのに MiniMax の鍵が無いときの `CS_メタ` の「MiniMax の枠」
+pub const KEY_MISSING: &str = "MiniMax の鍵 (MINIMAX_API_KEY) が無いため、MiniMax を使う段 (要約・メールの読み取り・種別判定) は止まっています";
+
+/// 数の設定 (無い・読めないときは既定)
+fn env_secs(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
 /// 通話の要約を選んで作り、台帳とシートの表にする (Python の `fill_from_sheet.llm(kind='calls')` と
 /// `finalize` の `CS_通話要約` の部分)
 async fn run_call_summary(
@@ -996,6 +1062,7 @@ async fn run_call_summary(
     c2: &calls::C2Outcome,
     cfg: &Config,
     stop_at: Option<std::time::Instant>,
+    hard_stop: Option<std::time::Instant>,
 ) -> CallsOut {
     use super::call_summary as cs;
     let old = previous
@@ -1031,6 +1098,7 @@ async fn run_call_summary(
             limit: cfg.call_limit,
             workers: cfg.call_workers,
             stop_at,
+            hard_stop,
         },
     )
     .await;
@@ -1506,6 +1574,7 @@ const CODE_FILES: &[(&str, &[u8])] = &[
         "mtg/first_goals_prompt.txt",
         include_bytes!("mtg/first_goals_prompt.txt"),
     ),
+    ("mtg/hiring.rs", include_bytes!("mtg/hiring.rs")),
     (
         "mtg/identify_policy_extra.txt",
         include_bytes!("mtg/identify_policy_extra.txt"),
@@ -2236,6 +2305,23 @@ async fn tick(cfg: &Config, hubspot: &HubSpotClient, zoom: &ZoomClient, w: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 段の締め切りは順に並び_最後に表を作る時間が残る() {
+        // メールの新しい分 → MTG・種別 → 通話 → メールの過去分 の順に新しい件を止め、途中の件は 8 分前に打ち切る
+        let order = [
+            MAIL_RESERVE,
+            MAIL_HARD_RESERVE,
+            AI_RESERVE,
+            CALL_RESERVE,
+            BACKFILL_RESERVE,
+            AI_HARD_RESERVE,
+        ];
+        assert!(order.windows(2).all(|w| w[0] > w[1]), "{order:?}");
+        assert!(AI_HARD_RESERVE >= Duration::from_secs(5 * 60));
+        assert!(MAIL_RESERVE < BUILD_LIMIT);
+        assert!(KEY_MISSING.contains("止まっています"));
+    }
 
     #[test]
     fn 積み残しと枠の文はpythonと同じ() {

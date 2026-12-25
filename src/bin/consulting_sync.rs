@@ -1068,6 +1068,7 @@ async fn run_c3(
         internal,
         &[],
         None,
+        mail::llm::Stops::default(),
     )
     .await
     {
@@ -1171,6 +1172,7 @@ async fn run_c4(
         choices_stamp: std::env::var("CONSULTING_DEAL_CHOICE_STAMP").unwrap_or_default(),
         minutes: None,
         link_ai: None,
+        mail_stops: rust_dashboard::consulting_sync::mail::llm::Stops::default(),
     };
     match mtg::build_c4(hubspot, &zoom, input).await {
         Ok(o) => {
@@ -2324,9 +2326,25 @@ async fn ai_trial(file: &str, out: &str, caps: &str) {
                             workers: 1,
                             stop_at: None,
                             hard_stop: None,
-                            capture: false,
+                            capture: true,
                         };
                         let mo = minutes::run(&z, &mm, vec![row], &cfg).await;
+                        // 文字起こしと検査の前の答えは、照らし合わせ用に別のファイルへ (実データ。--trial-out の外に出さない)
+                        let cp = std::path::Path::new(out).join("capture.jsonl");
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&cp)
+                        {
+                            use std::io::Write;
+                            for c in &mo.capture {
+                                let _ = writeln!(
+                                    f,
+                                    "{}",
+                                    json!({"uuid": c.uuid, "transcript": c.transcript, "raw": c.raw})
+                                );
+                            }
+                        }
                         json!({
                             "results": mo.results,
                             "failures": mo.failures,
