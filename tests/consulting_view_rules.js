@@ -3477,7 +3477,7 @@ check("案件の詳細: 長文は先頭だけにして全文を表示で読め�
 /* ================================================================ 段1（2026-09-28、08_UIUX改善案の S-3） */
 check("S-3: 今日動く先の3表は9列（案件・注意・満足度・担当・段階・満了まで・最後の接触・最後のMTG・金額）で、注意が2列目", () => {
   const cols = run("TODAY_COLS.map((c) => c.t)");
-  ok(JSON.stringify(cols) === JSON.stringify(["案件", "注意", "満足度", "担当", "段階", "満了まで", "最後の接触", "最後のMTG", "金額"]),
+  ok(JSON.stringify(cols) === JSON.stringify(["案件", "注意", "満足度", "担当", "段階", "満了まで", "最後の接触（契約期間内）", "最後のMTG", "金額"]),
     "今日動く先の列が違う: " + cols.join(" / "));
   // 案件そのものは 15 列のまま。名札（並びの根拠）だけ案件名の隣へ
   ok(run("BOARD_COLS[1].k") === "n_flags", "案件そのものの注意の列が2列目でない");
@@ -5253,6 +5253,9 @@ check("前の画面名（今日動く先・案件そのもの・案件の契約�
 check("接触・MTG の記録が無い行を「していない」と読ませない（最後の接触・NPS の表・案件の詳細）", () => {
   const tc = run("touchCell({ n_contact: 0 })");
   ok(tc.includes("記録が見つからない") && !tc.includes("記録なし"), "最後の接触が「記録なし」のまま: " + tc);
+  const early = run("touchCell({ n_contact: 0, contact_early: true, not_started: false })");
+  ok(early.includes("始まって30日未満") && !early.includes("--hi") && !early.includes("見つからない"), "始めたばかりの契約の接触が赤い、または理由が無い: " + early);
+  ok(run("touchCell({ n_contact: 0, contact_early: true, not_started: true })").includes("開始前"), "開始前の契約の接触に「開始前」と出ない");
   const np = run('focusNpsTable({ rows: [{ deal_id: "1", name: "a", stage: "s", nps: 3, nps_month: "2026-08", amount: 1, days_to_expiry: 10, no_contact_record: true, n_contact: 0 }] })');
   ok(textOf(np).includes("記録が見つからない") && !textOf(np).includes("記録なし"), "NPS の表の接触の記録が「記録なし」のまま");
   const dn = textOf(run('detailNext({ deal: { stage: "s", start: "2026-01-01", expiration: "2026-12-31", amount: 1, flags: [] }, events: [], meta: { today: "2026-09-18" } })'));

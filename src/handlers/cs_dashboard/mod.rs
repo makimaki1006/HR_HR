@@ -983,7 +983,7 @@ pub async fn load_call_summary(
 
 // ---------------------------------------------------------------- 接触
 
-/// 取引ごとの接触日（昇順）。
+/// 接触 1 件。
 ///
 /// 🔴 **接触 = MTG または60秒超の通話。メールは数えない。**
 /// 既存の `deal_contact_rollup.json` は使わない。あれの `last_contact_at_post` は
@@ -992,6 +992,48 @@ pub async fn load_call_summary(
 ///
 /// 🔴 **接触は検知にだけ使う。処方には使わない。** 中盤の接触急増は「火消し」で、
 /// 結果が原因より後に来ている。「接触が減っているから増やせ」とはこの検証からは言えない。
+struct ContactRow<'a> {
+    deal: &'a str,
+    day: NaiveDate,
+    is_call: bool,
+    /// 通話は `call_id`、MTG は録画の番号。無ければ空（Zoom の開催記録から足した MTG など）
+    key: &'a str,
+}
+
+fn call_contacts(call: &SheetData) -> impl Iterator<Item = ContactRow<'_>> {
+    call.rows.iter().filter_map(|row| {
+        let deal = call.get(row, "deal_id");
+        let secs = opt_num(call.get(row, "duration_sec")).unwrap_or(0.0);
+        if secs <= CONTACT_SEC || deal.is_empty() {
+            return None;
+        }
+        Some(ContactRow {
+            deal,
+            day: call_date_jst(call.get(row, "ts"))?,
+            is_call: true,
+            key: call.get(row, "call_id").trim(),
+        })
+    })
+}
+
+fn mtg_contacts(mtg: &SheetData) -> impl Iterator<Item = ContactRow<'_>> {
+    mtg.rows.iter().filter_map(|row| {
+        // 🔴 取引に紐づかない MTG は数えられない。実測で 2,500件中 376件（15.0%）。
+        //    法人だけでは拠点の違う取引を分けられないので、ここでは捨てる。
+        let deal = mtg.get(row, "deal_id");
+        if deal.is_empty() {
+            return None;
+        }
+        Some(ContactRow {
+            deal,
+            day: date10(mtg.get(row, "開催日"))?,
+            is_call: false,
+            key: mtg.get(row, "録画UUID").trim(),
+        })
+    })
+}
+
+/// 取引ごとの接触日（昇順）。接触の定義は `ContactRow`。
 pub fn contacts_by_deal(
     call: &SheetData,
     mtg: &SheetData,
@@ -999,35 +1041,14 @@ pub fn contacts_by_deal(
     let mut by: HashMap<String, Vec<NaiveDate>> = HashMap::new();
     let mut n_call = 0usize;
     let mut n_mtg = 0usize;
-
-    for row in &call.rows {
-        let secs = opt_num(call.get(row, "duration_sec")).unwrap_or(0.0);
-        if secs <= CONTACT_SEC {
-            continue;
-        }
-        let deal = call.get(row, "deal_id");
-        if deal.is_empty() {
-            continue;
-        }
-        if let Some(d) = call_date_jst(call.get(row, "ts")) {
-            by.entry(deal.to_string()).or_default().push(d);
+    for c in call_contacts(call).chain(mtg_contacts(mtg)) {
+        by.entry(c.deal.to_string()).or_default().push(c.day);
+        if c.is_call {
             n_call += 1;
-        }
-    }
-
-    for row in &mtg.rows {
-        // 🔴 取引に紐づかない MTG は数えられない。実測で 2,500件中 376件（15.0%）。
-        //    法人だけでは拠点の違う取引を分けられないので、ここでは捨てる。
-        let deal = mtg.get(row, "deal_id");
-        if deal.is_empty() {
-            continue;
-        }
-        if let Some(d) = date10(mtg.get(row, "開催日")) {
-            by.entry(deal.to_string()).or_default().push(d);
+        } else {
             n_mtg += 1;
         }
     }
-
     for v in by.values_mut() {
         v.sort();
     }
@@ -1043,6 +1064,11 @@ pub(crate) fn no_contact_due(start: Option<NaiveDate>, today: NaiveDate) -> bool
     start.is_some_and(|start| (today - start).num_days() >= NO_CONTACT_START_DAYS)
 }
 
+/// 契約が始まる前か、始めて `NO_CONTACT_START_DAYS` 日たっていない（接触が無くても、まだ何も言えない）。
+pub(crate) fn contact_early(start: Option<NaiveDate>, today: NaiveDate) -> bool {
+    start.is_some() && !no_contact_due(start, today)
+}
+
 /// 接触を、その日に動いていた契約の接触として数え直す (一覧・注意・接触率・案件管理が共通で使う)。
 ///
 /// 付け先の決まりは「接触の推移」「案件の詳細」と同じ `contact_trend::AttachIndex`。
@@ -1052,10 +1078,14 @@ pub(crate) fn no_contact_due(start: Option<NaiveDate>, today: NaiveDate) -> bool
 /// - 契約の開始日か満了日が空、または取引の一覧にまだ無く、期間が分からない取引
 /// - 満了日より後の接触 (満了日を過ぎても稼働中の取引)
 ///
-/// 基準日より後の日付は数えない。`raw` は `contacts_by_deal` の結果。
+/// 基準日より後の日付は数えない。
+///
+/// 同じ通話が前後 2 つの契約の取引に付いていることがあり、付け直すと同じ契約に集まる。1 つの契約に 1 回だけ数える。
+/// MTG も同じ録画は 1 回。録画の番号が無い MTG は、同じ契約・同じ日の MTG があれば数えない（`factual_mtg` と同じ決まり）。
 pub(crate) fn contract_contacts(
     deal: &SheetData,
-    raw: &HashMap<String, Vec<NaiveDate>>,
+    call: &SheetData,
+    mtg: &SheetData,
     today: NaiveDate,
 ) -> HashMap<String, Vec<NaiveDate>> {
     use contact_trend::Target;
@@ -1070,21 +1100,35 @@ pub(crate) fn contract_contacts(
         .collect();
     let index = contact_trend::AttachIndex::new(&all, &spans);
     let mut out: HashMap<String, Vec<NaiveDate>> = HashMap::new();
-    for (id, days) in raw {
-        for &day in days.iter().filter(|day| **day <= today) {
-            let to = match index.target(id, day) {
-                Target::Own => id.as_str(),
-                Target::Moved(to) => to,
-                Target::Ambiguous => continue,
-                Target::Dropped
-                    if !options.contains(id.as_str())
-                        && ends.get(id.as_str()).is_none_or(|end| day > *end) =>
-                {
-                    id.as_str()
-                }
-                Target::Dropped => continue,
-            };
-            out.entry(to.to_string()).or_default().push(day);
+    // 数え終わった (契約, 通話か, 番号) と、MTG があった (契約, 日)
+    let mut seen: HashSet<(&str, bool, &str)> = HashSet::new();
+    let mut mtg_days: HashSet<(&str, NaiveDate)> = HashSet::new();
+    // 録画のある MTG を先に見る（番号の無い MTG は、同じ日の MTG が無いときだけ数えるため）
+    let mut rows: Vec<ContactRow> = call_contacts(call)
+        .chain(mtg_contacts(mtg))
+        .filter(|c| c.day <= today)
+        .collect();
+    rows.sort_by_key(|c| c.key.is_empty());
+    for c in &rows {
+        let to = match index.target(c.deal, c.day) {
+            Target::Own => c.deal,
+            Target::Moved(to) => to,
+            Target::Ambiguous => continue,
+            Target::Dropped
+                if !options.contains(c.deal) && ends.get(c.deal).is_none_or(|end| c.day > *end) =>
+            {
+                c.deal
+            }
+            Target::Dropped => continue,
+        };
+        let first_mtg_of_day = !c.is_call && mtg_days.insert((to, c.day));
+        let first = if c.key.is_empty() {
+            c.is_call || first_mtg_of_day
+        } else {
+            seen.insert((to, c.is_call, c.key))
+        };
+        if first {
+            out.entry(to.to_string()).or_default().push(c.day);
         }
     }
     for days in out.values_mut() {

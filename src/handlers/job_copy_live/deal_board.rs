@@ -132,8 +132,7 @@ fn last_contacts(
     mtg: &SheetData,
     today: NaiveDate,
 ) -> HashMap<String, NaiveDate> {
-    let (raw, _, _) = cs::contacts_by_deal(call, mtg);
-    cs::contract_contacts(deal, &raw, today)
+    cs::contract_contacts(deal, call, mtg, today)
         .into_iter()
         .filter_map(|(id, days)| days.last().copied().map(|d| (id, d)))
         .collect()

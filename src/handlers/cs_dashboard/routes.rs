@@ -1112,7 +1112,7 @@ pub(super) fn risk(
         "n_act": act.len(),
         "ax3": {
             "白": a3.0, "赤": a3.1, "未測定": a3.2,
-            "rule": "契約後の最終接触から30日超。接触＝MTG または60秒超の通話（メールは数えない）",
+            "rule": "契約後の最終接触から30日超。接触＝MTG または60秒超の通話（メールは数えない）。その契約の期間の接触だけを数えます（前の契約の接触は前の契約に数えます）",
         },
         "ax4": {
             "白": a4.0, "赤": a4.1, "未測定": a4.2,
@@ -1137,7 +1137,8 @@ pub fn build_outcome(sheets: &Sheets, today: NaiveDate) -> Value {
     let act: Vec<&Deal> = deals.iter().filter(|d| d.is_active).collect();
     let all: Vec<&Deal> = deals.iter().collect();
     let (raw, n_call, n_mtg) = contacts_by_deal(&sheets.call, &sheets.factual_mtg());
-    let contacts = super::contract_contacts(&sheets.deal, &raw, today);
+    let contacts =
+        super::contract_contacts(&sheets.deal, &sheets.call, &sheets.factual_mtg(), today);
 
     json!({
         "meta": {
@@ -1224,6 +1225,8 @@ fn nps_low(
             "n_contact": sheets.contact_count(n_contact),
             // 接触の記録が1つも無いものは別に立てる（赤ではなく未測定）
             "no_contact_record": sheets.contacts_known().then_some(n_contact == 0),
+            "contact_early": super::contact_early(date10(&d.contract_start_date), today),
+            "not_started": date10(&d.contract_start_date).is_some_and(|st| st > today),
         }));
     }
     rows.sort_by(|a, b| {
@@ -1400,8 +1403,8 @@ pub fn build_focus(sheets: &Sheets, today: NaiveDate) -> Value {
     let deals = deals_of(&sheets.deal);
     let act: Vec<&Deal> = deals.iter().filter(|d| d.is_active).collect();
     let cust = customers_of(&sheets.customer);
-    let (raw, _, _) = contacts_by_deal(&sheets.call, &sheets.factual_mtg());
-    let contacts = super::contract_contacts(&sheets.deal, &raw, today);
+    let contacts =
+        super::contract_contacts(&sheets.deal, &sheets.call, &sheets.factual_mtg(), today);
     let nps = latest_nps(&sheets.history);
 
     json!({
@@ -3137,8 +3140,8 @@ pub fn build_consultants(sheets: &Sheets, today: NaiveDate) -> Value {
     let act: Vec<&Deal> = deals.iter().filter(|d| d.is_active).collect();
     let who = consultant_of(&sheets.owner_hist);
     let focus = focus_of(&sheets.customer);
-    let (raw, _, _) = contacts_by_deal(&sheets.call, &sheets.factual_mtg());
-    let contacts = super::contract_contacts(&sheets.deal, &raw, today);
+    let contacts =
+        super::contract_contacts(&sheets.deal, &sheets.call, &sheets.factual_mtg(), today);
     let nps = latest_nps(&sheets.history);
 
     struct Agg {
@@ -3244,6 +3247,7 @@ pub fn build_consultants(sheets: &Sheets, today: NaiveDate) -> Value {
             "all_cached": sheets.all_cached,
         },
         "contact_rule": "接触 ＝ MTG または60秒超の通話（メールは数えない）。\
+    その契約の期間の接触だけを数えます（前の契約の接触は前の契約に数えます）。\
     接触率 ＝ 接触があった月 ÷（案件 × 経過月）。件数ではなく率で見るのは、\
     件数だと持ち案件が多い人ほど大きく出て、手が回っているかが分からなくなるため",
         "small_n_rule": format!(
@@ -3501,7 +3505,8 @@ pub(super) fn act_view_diff(
     let deals = deals_of(&sheets.deal);
     let act: Vec<&Deal> = deals.iter().filter(|d| d.is_active).collect();
     let (raw, _, _) = contacts_by_deal(&sheets.call, &sheets.factual_mtg());
-    let contacts = super::contract_contacts(&sheets.deal, &raw, today);
+    let contacts =
+        super::contract_contacts(&sheets.deal, &sheets.call, &sheets.factual_mtg(), today);
     let ids = |v: &Value| -> Vec<String> {
         v.as_array()
             .map(|a| {
@@ -3685,8 +3690,8 @@ pub(super) fn deal_rows_uncached(sheets: &Sheets, today: NaiveDate) -> (Vec<Valu
     let act: Vec<&Deal> = deals.iter().filter(|d| d.is_active).collect();
     let who = consultant_of(&sheets.owner_hist);
     let focus = focus_of(&sheets.customer);
-    let (raw, _, _) = contacts_by_deal(&sheets.call, &sheets.factual_mtg());
-    let contacts = super::contract_contacts(&sheets.deal, &raw, today);
+    let contacts =
+        super::contract_contacts(&sheets.deal, &sheets.call, &sheets.factual_mtg(), today);
     let nps = latest_nps(&sheets.history);
     let series = super::series_of(&sheets.history);
     let until = today.format("%Y-%m").to_string();
@@ -3917,6 +3922,8 @@ pub(super) fn deal_rows_uncached(sheets: &Sheets, today: NaiveDate) -> (Vec<Valu
             "nps_month": np.map(|(m, _)| m.clone()),
             "days_since_contact": days_since,
             "n_contact": sheets.contact_count(n_contact),
+            // 始めて30日たっていない。接触が無くても画面は赤くせず「始まって30日未満」と出す
+            "contact_early": super::contact_early(start, today),
             // 🔴 現在値ではなくプロパティ履歴の最新。carry は「その月に書き換えが無い」
             "oubo": oubo.as_ref().map(|x| x.1), "oubo_carry": oubo.as_ref().map(|x| x.2),
             "mensetu": mensetu.as_ref().map(|x| x.1),

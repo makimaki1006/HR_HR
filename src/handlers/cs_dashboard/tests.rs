@@ -8229,6 +8229,60 @@ fn 接触は契約期間で付け直して数える() {
     assert!(!flags("old").contains("接触") && !flags("over").contains("接触"));
 }
 
+/// 同じ通話・同じ MTG が前後 2 つの契約の取引に付いていても、付け直した契約に 1 回だけ数える。
+#[test]
+fn 前後の契約に付いた同じ接触は一回だけ数える() {
+    let day = super::date10("2026-06-20").unwrap();
+    let mut sh = trend_tiny("2026-06-20");
+    sh.deal = tiny(
+        &[
+            "deal_id",
+            "kyoten_key",
+            "contract_start_date",
+            "contract_expiration_date",
+            "is_active",
+        ],
+        &[
+            &["old", "A", "2026-05-01", "2026-06-09", "TRUE"],
+            &["new", "A", "2026-06-10", "2026-12-09", "TRUE"],
+        ],
+    );
+    sh.call = tiny(
+        &["deal_id", "ts", "duration_sec", "call_id"],
+        &[
+            &["old", "2026-05-20", "61", "1"],
+            &["new", "2026-05-20", "61", "1"], // 同じ通話が新しい契約にも付いている
+            &["new", "2026-05-20", "61", "2"], // 同じ日の別の通話
+            &["old", "2026-06-15", "61", "3"],
+            &["new", "2026-06-15", "61", "3"], // 新しい契約の期間の通話
+        ],
+    );
+    sh.mtg = tiny(
+        &["deal_id", "開催日", "録画UUID"],
+        &[
+            &["old", "2026-05-25", "r1"],
+            &["new", "2026-05-25", "r1"], // 同じ録画
+            &["old", "2026-05-25", "r2"], // 同じ日の別の録画
+        ],
+    );
+    // 録画のある同じ日の MTG が、Zoom の開催記録では新しい契約に付いている
+    sh.zoom_mtg = tiny(
+        &["deal_id", "date", "kind"],
+        &[
+            &["new", "2026-05-25", "実施"],
+            &["new", "2026-05-28", "実施"],
+            &["old", "2026-05-28", "実施"],
+        ],
+    );
+    let rows = super::routes::deal_rows(&sh, day).0;
+    let n = |id: &str| rows.iter().find(|r| r["deal_id"] == id).unwrap()["n_contact"].clone();
+    // 前の契約: 通話 1・2、MTG r1・r2、5/28 の MTG。新しい契約: 通話 3
+    assert_eq!(
+        (n("old"), n("new")),
+        (serde_json::json!(5), serde_json::json!(1))
+    );
+}
+
 #[test]
 fn zoom_partial_does_not_create_contact_alerts_or_zeroes() {
     let day = super::date10("2026-09-18").unwrap();
