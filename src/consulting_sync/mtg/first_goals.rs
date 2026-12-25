@@ -13,6 +13,9 @@
 //! - 取引: 件名の会社名で納品管理の取引を探し、会議の日を契約期間に含む取引が 1 件のときだけ。
 //!   決まらなければ、担当者 (コンサル担当) の納品管理の取引のうち、契約の始まりの前 60 日〜後 45 日に会議があり、
 //!   件名か要約に社名が出るものが 1 件のときだけ。取引が決まらない回は読まずに、理由を `RunOutcome::skipped` に残す。
+//!   担当者の取引は続きを最後まで読み、件名に会社名があればその会社の取引だけを候補にする (2026-12-25 PR #740 のレビュー)。
+//! - Zoom を読めなかったところは `RunOutcome::zoom_misses` に残し、次の `run` の `carry` で読み直す。
+//! - 取引に別の会議の案があれば上書きしない (`previous_draft_reason`)。1 回の中で同じ取引に当たった組は古い会議だけを読む。
 //! - 保存: HubSpot の取引の 3 項目に「案」として入れる値まで作る。**書く口は止めてある** (`write_gate`)。
 //!   設定 `CONSULTING_FIRST_MTG_GOALS_WRITE=1` を入れても、C6 では書く前に止まる。
 //!
@@ -191,8 +194,65 @@ pub fn first_by_summary(overview: &str) -> bool {
     looks_first("", &head)
 }
 
-/// 会議の AI Companion の要約の概要 (無ければ None)
-async fn summary_overview(z: &ledger::Z<'_>, uuid: &str) -> Option<String> {
+/// Zoom を読めなかったところ (2026-12-25 PR #740 のレビュー「読めなかった回が黙って抜ける」)。
+/// 名前・件名は持たない。呼ぶ側は `RunOutcome::zoom_misses` を残し、次の `run` に `carry` として渡すと、
+/// その人の会議をその期間でもう一度読む
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ZoomMiss {
+    /// 読めなかったもの: 会議の一覧 (`meeting_list`)・開いた回 (`instances`)・要約 (`summary`)
+    pub kind: String,
+    /// 会議を開いた人の Zoom の ID
+    pub user_id: String,
+    /// 会議の番号 (会議の一覧のときは空)
+    pub meeting_id: String,
+    /// 回の UUID (要約のときだけ)
+    pub uuid: String,
+    /// 読もうとした期間 (日本時間の日付。両端を含む)
+    pub from: String,
+    pub to: String,
+    /// HTTP の状態か `error`
+    pub status: String,
+}
+
+/// 読めなかったところを読み直す期間。これより古いものはあきらめて `RunOutcome::zoom_gave_up` に出す
+pub const RETRY_DAYS: i64 = 14;
+
+/// 前の回で読めなかった人ごとに、読み直す期間 (前の回の期間をまとめたもの) と、あきらめるもの。
+/// 今回の期間 (`frm`〜`to`) にすっぽり入る期間は、今回ふつうに読むので読み直さない
+pub fn retry_windows(
+    carry: &[ZoomMiss],
+    frm: &str,
+    to: &str,
+    today: NaiveDate,
+) -> (Vec<(String, String, String)>, Vec<ZoomMiss>) {
+    let oldest = (today - chrono::Duration::days(RETRY_DAYS)).to_string();
+    let mut wins: Vec<(String, String, String)> = Vec::new();
+    let mut gave_up = Vec::new();
+    for m in carry {
+        if m.to < oldest {
+            gave_up.push(m.clone());
+            continue;
+        }
+        if frm <= m.from.as_str() && m.to.as_str() <= to {
+            continue;
+        }
+        match wins.iter_mut().find(|(u, _, _)| *u == m.user_id) {
+            Some(w) => {
+                if m.from < w.1 {
+                    w.1 = m.from.clone();
+                }
+                if m.to > w.2 {
+                    w.2 = m.to.clone();
+                }
+            }
+            None => wins.push((m.user_id.clone(), m.from.clone(), m.to.clone())),
+        }
+    }
+    (wins, gave_up)
+}
+
+/// 会議の AI Companion の要約の概要。要約が無い (404) なら Ok(None)、読めなければ Err (状態)
+async fn summary_overview(z: &ledger::Z<'_>, uuid: &str) -> Result<Option<String>, String> {
     match z
         .get(&format!(
             "/meetings/{}/meeting_summary",
@@ -200,20 +260,23 @@ async fn summary_overview(z: &ledger::Z<'_>, uuid: &str) -> Option<String> {
         ))
         .await
     {
-        Ok((200, v)) => {
-            Some(py_str(v.get("summary_overview").unwrap_or(&Value::Null))).filter(|t| t != "None")
-        }
-        _ => None,
+        Ok((200, v)) => Ok(
+            Some(py_str(v.get("summary_overview").unwrap_or(&Value::Null))).filter(|t| t != "None"),
+        ),
+        Ok((404, _)) => Ok(None),
+        Ok((st, _)) => Err(st.to_string()),
+        Err(_) => Err("error".into()),
     }
 }
 
 /// 設定した部署の人が期間内に開いた会議を、録画の有無を問わず 1 回 = 1 行で返す (Python の `held_meetings`)。
-/// 会議の一覧が読めない人 (権限なし等) は飛ばす
+/// 会議の一覧・開いた回が読めなかったところは飛ばさずに `misses` に残す
 pub async fn held_meetings(
     z: &ledger::Z<'_>,
     users: &[Value],
     frm: &str,
     to: &str,
+    misses: &mut Vec<ZoomMiss>,
 ) -> Result<Vec<Value>, ZoomError> {
     let lo = NaiveDate::parse_from_str(frm, "%Y-%m-%d")
         .map(|d| (d - chrono::Duration::days(1)).to_string())
@@ -221,18 +284,29 @@ pub async fn held_meetings(
     let mut rows = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for u in users {
+        let uid = s(u, "id");
+        let miss = |kind: &str, mid: &str, status: String| ZoomMiss {
+            kind: kind.into(),
+            user_id: uid.clone(),
+            meeting_id: mid.into(),
+            uuid: String::new(),
+            from: frm.into(),
+            to: to.into(),
+            status,
+        };
         let mut ids: Vec<(String, String)> = Vec::new();
         let mut token: Option<String> = None;
         for _ in 0..MEETING_PAGES {
             let mut path = format!(
                 "/users/{}/meetings?type=previous_meetings&page_size=300",
-                s(u, "id")
+                uid
             );
             if let Some(t) = &token {
                 path.push_str(&format!("&next_page_token={}", urlencoding::encode(t)));
             }
             let (st, v) = z.get(&path).await?;
             if st != 200 {
+                misses.push(miss("meeting_list", "", st.to_string()));
                 break;
             }
             for m in v
@@ -259,8 +333,16 @@ pub async fn held_meetings(
         }
         let name = format!("{}{}", s(u, "last_name"), s(u, "first_name"));
         for (mid, topic) in ids {
-            let Ok((200, v)) = z.get(&format!("/past_meetings/{mid}/instances")).await else {
-                continue;
+            let v = match z.get(&format!("/past_meetings/{mid}/instances")).await {
+                Ok((200, v)) => v,
+                Ok((st, _)) => {
+                    misses.push(miss("instances", &mid, st.to_string()));
+                    continue;
+                }
+                Err(_) => {
+                    misses.push(miss("instances", &mid, "error".into()));
+                    continue;
+                }
             };
             for i in v
                 .get("meetings")
@@ -276,7 +358,7 @@ pub async fn held_meetings(
                 }
                 if seen.insert(uuid.clone()) {
                     rows.push(json!({"uuid": uuid, "uuid_key": ledger::uuid_key(&uuid), "start_jst": start,
-                        "topic": topic, "meeting_id": mid, "host_email": s(u, "email"), "host_name": name}));
+                        "topic": topic, "meeting_id": mid, "host_id": uid, "host_email": s(u, "email"), "host_name": name}));
                 }
             }
         }
@@ -297,8 +379,13 @@ pub fn merge_ledger(rows: &mut [Value], ledger_rows: &[Value]) {
     }
 }
 
-/// 初回MTGらしい回 (Python の `first_candidates`)。`found_by` に件名 (topic) か要約 (summary) かを入れる
-pub async fn first_candidates(z: &ledger::Z<'_>, rows: &[Value]) -> Vec<Value> {
+/// 初回MTGらしい回 (Python の `first_candidates`)。`found_by` に件名 (topic) か要約 (summary) かを入れる。
+/// 要約が読めなかった回は `misses` に残す (次の回でその日をもう一度読む)
+pub async fn first_candidates(
+    z: &ledger::Z<'_>,
+    rows: &[Value],
+    misses: &mut Vec<ZoomMiss>,
+) -> Vec<Value> {
     let mut out = Vec::new();
     for r in rows {
         match first_by_topic(r) {
@@ -308,7 +395,22 @@ pub async fn first_candidates(z: &ledger::Z<'_>, rows: &[Value]) -> Vec<Value> {
                 out.push(c);
             }
             FirstCheck::AskSummary => {
-                let text = summary_overview(z, &s(r, "uuid")).await.unwrap_or_default();
+                let text = match summary_overview(z, &s(r, "uuid")).await {
+                    Ok(t) => t.unwrap_or_default(),
+                    Err(status) => {
+                        let day: String = s(r, "start_jst").chars().take(10).collect();
+                        misses.push(ZoomMiss {
+                            kind: "summary".into(),
+                            user_id: s(r, "host_id"),
+                            meeting_id: s(r, "meeting_id"),
+                            uuid: s(r, "uuid"),
+                            from: day.clone(),
+                            to: day,
+                            status,
+                        });
+                        continue;
+                    }
+                };
                 if first_by_summary(&text) {
                     let mut c = r.clone();
                     c["found_by"] = json!("summary");
@@ -993,6 +1095,31 @@ pub fn nightly_skip_reason(p: &Value, group_start: &str, has_transcript_now: boo
     ""
 }
 
+/// 取引に別の会議の案があれば、上書きしない理由 (2026-12-25 PR #740 のレビュー「あとの会議の案が前の案を消しうる」)。
+/// 前の案は取引に残し、あとの会議は `RunOutcome::skipped` に理由と両方の会議の日を出す。
+/// 同じ会議の案 (案の会議の日が `group_start` と同じ) は、文字起こしが後から出たときに読み直せるよう対象にしない。
+/// 確定・手直し済みの取引は `may_write` で止まるので、ここでは見ない。`nightly_skip_reason` (Python と同じ決まり) は変えない
+pub fn previous_draft_reason(p: &Value, group_start: &str) -> Option<String> {
+    if [PROP_IDEAL, PROP_MINIMUM, PROP_DATA]
+        .iter()
+        .all(|k| prop(p, k).is_empty())
+        || !may_write(p).0
+    {
+        return None;
+    }
+    let drafted = draft_meeting_start(p);
+    if drafted == group_start {
+        return None;
+    }
+    Some(if drafted.is_empty() {
+        format!(
+            "取引に会議の日が分からない案があるため、{group_start} の会議の案では上書きしません"
+        )
+    } else {
+        format!("取引に {drafted} の会議の案があるため、{group_start} の会議の案では上書きしません")
+    })
+}
+
 /// HubSpot の日付を YYYY-MM-DD に (Python の `_date`)
 fn hs_date(v: &str) -> String {
     if v.len() >= 10 && v.chars().all(|c| c.is_ascii_digit()) {
@@ -1139,6 +1266,10 @@ pub async fn find_deal(
 // ------------------------------------------------------------------ 担当者の取引から決める (Python の PR #31)
 
 static NAME_HEAD: LazyLock<Regex> = LazyLock::new(|| rx(r"[＿_\s（(]"));
+/// 要約の中を探す社名の鍵の最短の文字数
+const MIN_KEY_CHARS: usize = 3;
+/// 担当者の取引を読む上限 (1 ページ 200 件 × 20 = 4,000 件)。読み切れなければ決めない
+const HOST_DEAL_PAGES: usize = 20;
 
 /// 取引名から、要約の中を探す会社名の鍵 (拠点を落としたもの・＿の前の社名。Python の `company_keys`)
 pub fn company_keys(dealname: &str) -> Vec<String> {
@@ -1146,7 +1277,8 @@ pub fn company_keys(dealname: &str) -> Vec<String> {
     let head = NAME_HEAD.split(&base).next().unwrap_or("").to_string();
     let mut keys = Vec::new();
     for k in [key_core(&dl_key_of(dealname)), dl_key_of(&head)] {
-        if k.chars().count() >= 2 && !keys.contains(&k) {
+        // 2 文字の鍵は別の語の中で当たる (「サン」が「サンプル」の中で当たる等) ので使わない
+        if k.chars().count() >= MIN_KEY_CHARS && !keys.contains(&k) {
             keys.push(k);
         }
     }
@@ -1169,24 +1301,50 @@ pub fn near_start(deal: &Value, mtg_date: &str) -> bool {
     lo.as_str() <= mtg_date && mtg_date <= hi.as_str()
 }
 
-/// 担当者の取引のうち、契約の始まりが近く、件名か要約に社名が出るものが 1 件ならそれ (Python の `choose_by_host`)
-pub fn choose_by_host(deals: &[Value], mtg_date: &str, text: &str) -> (Option<Value>, String) {
+/// 担当者の取引のうち、契約の始まりが近く、件名か要約に社名が出るものが 1 件ならそれ (Python の `choose_by_host`)。
+/// `company` は件名から取れた会社名 (取れなければ空)。空でなければ、その会社と同じ取引だけを候補にする
+/// (要約に出た別の会社の事例などで、別の会社の取引に決めないため。2026-12-25 PR #740 のレビュー)
+pub fn choose_by_host(
+    deals: &[Value],
+    mtg_date: &str,
+    text: &str,
+    company: &str,
+) -> (Option<Value>, String) {
     let key = dl_key_of(text);
-    let hit: Vec<&Value> = deals
+    let name = |d: &Value| {
+        d.pointer("/properties/dealname")
+            .map(py_str)
+            .unwrap_or_default()
+    };
+    let near: Vec<&Value> = deals
         .iter()
         .filter(|d| {
-            let name = d
-                .pointer("/properties/dealname")
-                .map(py_str)
-                .unwrap_or_default();
-            near_start(d, mtg_date) && company_keys(&name).iter().any(|k| key.contains(k.as_str()))
+            near_start(d, mtg_date)
+                && company_keys(&name(d))
+                    .iter()
+                    .any(|k| key.contains(k.as_str()))
         })
         .collect();
+    let hit: Vec<&Value> = if company.is_empty() {
+        near.clone()
+    } else {
+        near.iter()
+            .copied()
+            .filter(|d| same_company(company, &name(d)))
+            .collect()
+    };
     match hit.len() {
         1 => (
             Some(hit[0].clone()),
             "担当者の取引のうち、契約の始まりが近く要約に社名が出るもので 1 件に決まりました"
                 .into(),
+        ),
+        0 if !near.is_empty() => (
+            None,
+            format!(
+                "担当者の取引で当たった {} 件は、件名の会社と違う会社の取引のため決めません",
+                near.len()
+            ),
         ),
         0 => (
             None,
@@ -1199,12 +1357,42 @@ pub fn choose_by_host(deals: &[Value], mtg_date: &str, text: &str) -> (Option<Va
     }
 }
 
+/// 検索の続き (`paging.next.after`) を最後まで読む。`max_pages` で読み切れなければ None (途中までで決めない)
+pub async fn read_all_pages<F, Fut>(
+    mut fetch: F,
+    max_pages: usize,
+) -> Result<Option<Vec<Value>>, String>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
+    let mut out = Vec::new();
+    let mut after: Option<String> = None;
+    for _ in 0..max_pages {
+        let j = fetch(after.take()).await?;
+        out.extend(
+            j.get("results")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .cloned(),
+        );
+        match j.pointer("/paging/next/after") {
+            Some(Value::String(a)) if !a.is_empty() => after = Some(a.clone()),
+            Some(Value::Number(n)) => after = Some(n.to_string()),
+            _ => return Ok(Some(out)),
+        }
+    }
+    Ok(None)
+}
+
 /// 担当者 (コンサル担当) の納品管理の取引から探す (読むだけ。Python の `find_deal_by_host`)
 pub async fn find_deal_by_host(
     client: &HubSpotClient,
     host_email: &str,
     mtg_date: &str,
     text: &str,
+    company: &str,
 ) -> Result<(Option<Value>, String), String> {
     let Some(owner) = client
         .owner_by_email(host_email)
@@ -1213,19 +1401,33 @@ pub async fn find_deal_by_host(
     else {
         return Ok((None, "担当者が HubSpot に見つかりませんでした".into()));
     };
-    let body = json!({"limit": 100, "properties": DEAL_PROPS, "filterGroups": [{"filters": [
-        {"propertyName": "pipeline", "operator": "IN", "values": DELIVERY_PIPELINES},
-        {"propertyName": "consultant", "operator": "EQ", "value": owner.id}]}]});
-    let j = client
-        .search("deals", body)
-        .await
-        .map_err(|e| e.to_string())?;
-    let deals = j
-        .get("results")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    Ok(choose_by_host(&deals, mtg_date, text))
+    // 100 件で切らずに全部読む (担当した取引が 100 件を超える人がいる。2026-12-25 PR #740 のレビュー)
+    let fetch = |after: Option<String>| {
+        let mut body = json!({"limit": 200, "properties": DEAL_PROPS,
+            "sorts": [{"propertyName": "hs_object_id", "direction": "ASCENDING"}],
+            "filterGroups": [{"filters": [
+            {"propertyName": "pipeline", "operator": "IN", "values": DELIVERY_PIPELINES},
+            {"propertyName": "consultant", "operator": "EQ", "value": owner.id}]}]});
+        if let Some(a) = after {
+            body["after"] = json!(a);
+        }
+        async move {
+            client
+                .search("deals", body)
+                .await
+                .map_err(|e| e.to_string())
+        }
+    };
+    let Some(deals) = read_all_pages(fetch, HOST_DEAL_PAGES).await? else {
+        return Ok((
+            None,
+            format!(
+                "担当者の取引が {} 件を超えて読み切れないため決めません",
+                HOST_DEAL_PAGES * 200
+            ),
+        ));
+    };
+    Ok(choose_by_host(&deals, mtg_date, text, company))
 }
 
 /// 件名から初回の言葉を外す (会社名を取り出す前に。Python の `link_meeting` の前半)
@@ -1245,21 +1447,36 @@ pub async fn link_meeting(
     let topic = s(r, "topic");
     let mut deal = None;
     let mut why = "件名に会社名がありません".to_string();
-    if s(r, "found_by") != "summary" {
-        let t = topic_without_first_words(&topic);
-        if !company_from_topic(&t).is_empty() {
-            (deal, why) = find_deal(client, &t, &date).await?;
-        }
+    let t = topic_without_first_words(&topic);
+    let from_topic = if s(r, "found_by") == "summary" {
+        String::new()
+    } else {
+        company_from_topic(&t)
+    };
+    if !from_topic.is_empty() {
+        (deal, why) = find_deal(client, &t, &date).await?;
     }
+    // 担当者の取引から探すときに絞る会社名。個人の会議室・既定の名前の件名からは取らない
+    let company = if GENERIC_TOPIC.is_match(&topic) {
+        String::new()
+    } else {
+        from_topic
+    };
     let host = s(r, "host_email");
     if deal.is_some() || host.is_empty() {
         return Ok((deal, why));
     }
     let text = match r.get("summary_text").and_then(Value::as_str) {
         Some(t) => t.to_string(),
-        None => summary_overview(z, &s(r, "uuid")).await.unwrap_or_default(),
+        // 読めなければ件名だけで探す (決まらなければ理由が `skipped` に残る)
+        None => summary_overview(z, &s(r, "uuid"))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
     };
-    let (found, why2) = find_deal_by_host(client, &host, &date, &format!("{topic} {text}")).await?;
+    let (found, why2) =
+        find_deal_by_host(client, &host, &date, &format!("{topic} {text}"), &company).await?;
     Ok(match found {
         Some(d) => (Some(d), why2),
         None => (None, format!("{why} / {why2}")),
@@ -1326,6 +1543,9 @@ where
     if !ok {
         return (false, note.into());
     }
+    if let Some(why) = previous_draft_reason(&props, &s(&Value::Object(r.clone()), "start_jst")) {
+        return (false, why);
+    }
     if let Err(why) = write_gate() {
         return (false, format!("書ける状態です（{note}）。{why}"));
     }
@@ -1339,7 +1559,8 @@ where
     }
 }
 
-/// `run` の結果。読んだ回と、見つけたが読まなかった回の理由
+/// `run` の結果。読んだ回と、見つけたが読まなかった回の理由。
+/// `results` には件名・主催者の名前・取引名・目標が入るので、丸ごとログに出さない
 #[derive(Debug, Default)]
 pub struct RunOutcome {
     /// 期間内に開いた会議の回の数
@@ -1350,10 +1571,55 @@ pub struct RunOutcome {
     pub results: Vec<Map<String, Value>>,
     /// 読まなかった組の先頭の回の UUID と理由
     pub skipped: Vec<(String, String)>,
+    /// 今回 Zoom を読めなかったところ。次の `run` の `carry` に渡すと読み直す
+    pub zoom_misses: Vec<ZoomMiss>,
+    /// `RETRY_DAYS` を過ぎた・人が部署から外れたため、読み直しをあきらめたところ
+    pub zoom_gave_up: Vec<ZoomMiss>,
+}
+
+/// 組を古い会議から並べ、同じ取引の 2 組目以降に、先に読む組の会議の日を付ける。
+/// 同じ取引に当たった組は先の 1 組だけを読み、あとの組で前の案を消さない (2026-12-25 PR #740 のレビュー)
+pub fn order_per_deal<D: Fn(&Value) -> Option<String>>(
+    groups: Vec<Vec<&Value>>,
+    deal_of: D,
+) -> Vec<(Vec<&Value>, Option<String>)> {
+    let mut groups = groups;
+    groups.sort_by_key(|g| s(g[0], "start_jst"));
+    let mut first: std::collections::HashMap<String, String> = Default::default();
+    groups
+        .into_iter()
+        .map(|g| {
+            let earlier = deal_of(g[0]).and_then(|id| match first.get(&id) {
+                Some(start) => Some(start.clone()),
+                None => {
+                    first.insert(id, s(g[0], "start_jst"));
+                    None
+                }
+            });
+            (g, earlier)
+        })
+        .collect()
+}
+
+/// 書かずに終えた結果の欄 (`plan_write` と同じ形)
+fn not_written(deal: &Value, why: &str, note: &str) -> Map<String, Value> {
+    let mut out = Map::new();
+    out.insert("deal_id".into(), json!(s(deal, "id")));
+    out.insert(
+        "dealname".into(),
+        deal.pointer("/properties/dealname")
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    out.insert("link_note".into(), json!(why));
+    out.insert("written".into(), json!(false));
+    out.insert("write_note".into(), json!(note));
+    out
 }
 
 /// 直近 7 日に開いた初回MTGを、録画の有無を問わず読む (読み取りだけ。書く口は `write_gate` で止まる)。
-/// `users` は `ledger::list_users` で絞った人、`ledger_rows` は録画の台帳 (社内MTG を外すのに使う)。
+/// `users` は `ledger::list_users` で絞った人、`ledger_rows` は録画の台帳 (社内MTG を外すのに使う)、
+/// `carry` は前の回の `RunOutcome::zoom_misses` (その人の会議をその期間でもう一度読む)。
 /// 夜の更新にはつないでいない
 pub async fn run(
     client: &HubSpotClient,
@@ -1362,14 +1628,31 @@ pub async fn run(
     users: &[Value],
     ledger_rows: &[Value],
     today: NaiveDate,
+    carry: &[ZoomMiss],
 ) -> Result<RunOutcome, ZoomError> {
     let frm = (today - chrono::Duration::days(6)).to_string();
-    let mut rows = held_meetings(z, users, &frm, &today.to_string()).await?;
+    let to = today.to_string();
+    let mut misses = Vec::new();
+    let mut rows = held_meetings(z, users, &frm, &to, &mut misses).await?;
+    let (wins, mut gave_up) = retry_windows(carry, &frm, &to, today);
+    for (uid, f, t) in wins {
+        let Some(u) = users.iter().find(|u| s(u, "id") == uid) else {
+            gave_up.extend(carry.iter().filter(|m| m.user_id == uid).cloned());
+            continue;
+        };
+        for r in held_meetings(z, std::slice::from_ref(u), &f, &t, &mut misses).await? {
+            if !rows.iter().any(|x| s(x, "uuid") == s(&r, "uuid")) {
+                rows.push(r);
+            }
+        }
+    }
     merge_ledger(&mut rows, ledger_rows);
-    let cands = first_candidates(z, &rows).await;
+    let cands = first_candidates(z, &rows, &mut misses).await;
     let mut out = RunOutcome {
         held: rows.len(),
         first: cands.len(),
+        zoom_misses: misses,
+        zoom_gave_up: gave_up,
         ..Default::default()
     };
     let mut links: std::collections::HashMap<String, (Option<Value>, String)> = Default::default();
@@ -1379,12 +1662,18 @@ pub async fn run(
             .unwrap_or_else(|e| (None, format!("取引を探せませんでした ({e})")));
         links.insert(s(c, "uuid"), l);
     }
-    let key = |r: &Value| match links.get(&s(r, "uuid")) {
-        Some((Some(d), _)) => s(d, "id"),
-        _ => format!("{}|{}", s(r, "host_email"), norm_topic(&s(r, "topic"))),
+    let deal_id = |r: &Value| match links.get(&s(r, "uuid")) {
+        Some((Some(d), _)) => Some(s(d, "id")),
+        _ => None,
     };
-    for g in group_meetings(cands.iter().collect(), key) {
+    let key = |r: &Value| {
+        deal_id(r)
+            .unwrap_or_else(|| format!("{}|{}", s(r, "host_email"), norm_topic(&s(r, "topic"))))
+    };
+    let groups = group_meetings(cands.iter().collect(), key);
+    for (g, earlier) in order_per_deal(groups, deal_id) {
         let head = g[0];
+        let start = s(head, "start_jst");
         let (deal, why) = links
             .get(&s(head, "uuid"))
             .cloned()
@@ -1396,9 +1685,22 @@ pub async fn run(
             ));
             continue;
         };
-        let has_now = has_transcript_now(z, &g).await;
+        if let Some(e) = earlier {
+            out.skipped.push((
+                s(head, "uuid"),
+                format!(
+                    "同じ取引に、先に読む {e} の会議があるため、{start} の会議は読んでいません"
+                ),
+            ));
+            continue;
+        }
         let p = d.get("properties").cloned().unwrap_or(json!({}));
-        let skip = nightly_skip_reason(&p, &s(head, "start_jst"), has_now);
+        if let Some(why) = previous_draft_reason(&p, &start) {
+            out.skipped.push((s(head, "uuid"), why));
+            continue;
+        }
+        let has_now = has_transcript_now(z, &g).await;
+        let skip = nightly_skip_reason(&p, &start, has_now);
         if !skip.is_empty() {
             out.skipped.push((s(head, "uuid"), skip.to_string()));
             continue;
@@ -1408,9 +1710,23 @@ pub async fn run(
             "found_by".into(),
             head.get("found_by").cloned().unwrap_or(Value::Null),
         );
-        let plan = plan_write(&r, deal.as_ref(), &why, |_, _| {
-            Err("書く口は止めてあります".into())
-        });
+        // 読んでいる間に取引が変わることがあるので、書く直前に読み直した値で決める (読むだけ)
+        let plan = match client
+            .get_object_fresh("deals", &s(d, "id"), &DEAL_PROPS)
+            .await
+        {
+            Ok(rec) => {
+                let now = json!({"id": rec.id, "properties": rec.properties});
+                plan_write(&r, Some(&now), &why, |_, _| {
+                    Err("書く口は止めてあります".into())
+                })
+            }
+            Err(_) => not_written(
+                d,
+                &why,
+                "書く前に取引を読み直せなかったため書きませんでした",
+            ),
+        };
         for (k, v) in plan {
             r.insert(k, v);
         }
@@ -1600,17 +1916,19 @@ mod tests {
         let b = deal("3", "株式会社サンプル急便＿東センター", "2026-01-16");
         let old = deal("4", "サブスク継続②＿サンプル通商株式会社", "2025-04-07");
         let text = "サンプル産業との 6 か月の採用支援に関する初回ミーティング";
-        let (d, _) = choose_by_host(&[a.clone(), b.clone(), old.clone()], "2026-01-19", text);
+        let (d, _) = choose_by_host(&[a.clone(), b.clone(), old.clone()], "2026-01-19", text, "");
         assert_eq!(d.unwrap()["id"], json!("1"));
         // 同じ会社の取引が 2 件当たれば決めない (誤った取引に書かない)
-        let (d, why) = choose_by_host(&[a, a2, b.clone()], "2026-01-19", text);
+        let (d, why) = choose_by_host(&[a, a2, b.clone()], "2026-01-19", text, "");
         assert!(d.is_none());
         assert!(why.contains("2 件"), "{why}");
         // 社名が出ても、契約の始まりから遠い取引には結び付けない
-        assert!(choose_by_host(&[old], "2026-01-23", "サンプル通商の定期")
-            .0
-            .is_none());
-        let (d, _) = choose_by_host(&[b], "2026-01-21", "サンプル急便との採用支援");
+        assert!(
+            choose_by_host(&[old], "2026-01-23", "サンプル通商の定期", "")
+                .0
+                .is_none()
+        );
+        let (d, _) = choose_by_host(&[b], "2026-01-21", "サンプル急便との採用支援", "");
         assert_eq!(d.unwrap()["id"], json!("3"));
     }
 
@@ -1685,6 +2003,193 @@ mod tests {
             // 作り物の名前。期待値は Python の `deal_link.search_terms` で作った
             search_terms("エー・ビー・ケミカル株式会社"),
             vec!["エービーケミカル", "ケミカル", "エー"]
+        );
+    }
+
+    // ---- 2026-12-25 PR #740 のレビューの 4 点 (名前・日付は作り物)
+
+    fn page(ids: &[&str], after: Option<&str>) -> Value {
+        let results: Vec<Value> = ids.iter().map(|i| json!({"id": i})).collect();
+        match after {
+            Some(a) => json!({"results": results, "paging": {"next": {"after": a}}}),
+            None => json!({"results": results}),
+        }
+    }
+
+    #[tokio::test]
+    async fn 担当者の取引は続きを最後まで読む() {
+        let pages = [
+            page(&["1", "2"], Some("2")),
+            page(&["3"], Some("3")),
+            page(&["4"], None),
+        ];
+        let seen = std::sync::Mutex::new(Vec::new());
+        let got = read_all_pages(
+            |after| {
+                seen.lock().unwrap().push(after.clone());
+                let i = match after.as_deref() {
+                    None => 0,
+                    Some("2") => 1,
+                    _ => 2,
+                };
+                let v = pages[i].clone();
+                async move { Ok(v) }
+            },
+            20,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let ids: Vec<&str> = got.iter().map(|d| d["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["1", "2", "3", "4"]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![None, Some("2".to_string()), Some("3".to_string())]
+        );
+        // 上限までに読み切れなければ途中までで決めない
+        let capped = read_all_pages(|_| async { Ok(page(&["1"], Some("x"))) }, 3)
+            .await
+            .unwrap();
+        assert!(capped.is_none());
+        // 読めなければ失敗を返す (黙って途中までにしない)
+        let err = read_all_pages(|_| async { Err::<Value, _>("429".to_string()) }, 3).await;
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn 件名の会社と違う会社の取引には決めない() {
+        let x = deal("1", "株式会社サンプル商事＿本社", "2026-01-08");
+        let y = deal("2", "株式会社テスト物流＿本社", "2026-01-08");
+        let text = "サンプル商事 初回MTG テスト物流での事例を紹介した";
+        // 件名の会社の取引があればそれに決まる
+        let (d, _) = choose_by_host(&[x, y.clone()], "2026-01-19", text, "サンプル商事");
+        assert_eq!(d.unwrap()["id"], json!("1"));
+        // 担当者の取引に別の会社しか無ければ、要約に社名が出ても決めない
+        let (d, why) = choose_by_host(std::slice::from_ref(&y), "2026-01-19", text, "サンプル商事");
+        assert!(d.is_none());
+        assert!(why.contains("違う会社"), "{why}");
+        // 件名に会社が無いときは、これまでどおり要約の社名で決める
+        let (d, _) = choose_by_host(&[y], "2026-01-19", text, "");
+        assert_eq!(d.unwrap()["id"], json!("2"));
+    }
+
+    #[test]
+    fn 二文字の社名は別の語の中で当てない() {
+        assert!(company_keys("株式会社サン＿本社").is_empty());
+        let short = deal("1", "株式会社サン＿本社", "2026-01-08");
+        let (d, _) = choose_by_host(&[short], "2026-01-19", "サンプル様との打ち合わせ", "");
+        assert!(d.is_none());
+    }
+
+    fn miss(user: &str, from: &str, to: &str) -> ZoomMiss {
+        ZoomMiss {
+            kind: "instances".into(),
+            user_id: user.into(),
+            meeting_id: "9".into(),
+            uuid: String::new(),
+            from: from.into(),
+            to: to.into(),
+            status: "500".into(),
+        }
+    }
+
+    #[test]
+    fn 読めなかった人は次の回に前の期間で読み直す() {
+        let today = NaiveDate::from_ymd_opt(2026, 1, 20).unwrap();
+        let carry = [
+            miss("u1", "2026-01-07", "2026-01-13"),
+            miss("u1", "2026-01-10", "2026-01-15"),
+            // 今回の期間に入るものは、今回ふつうに読むので読み直さない
+            miss("u2", "2026-01-15", "2026-01-20"),
+            // 古すぎるものはあきらめて残す
+            miss("u3", "2025-12-20", "2026-01-05"),
+        ];
+        let (wins, gave_up) = retry_windows(&carry, "2026-01-14", "2026-01-20", today);
+        assert_eq!(
+            wins,
+            vec![(
+                "u1".to_string(),
+                "2026-01-07".to_string(),
+                "2026-01-15".to_string()
+            )]
+        );
+        assert_eq!(gave_up, vec![carry[3].clone()]);
+        // 呼ぶ側が残せるよう、名前を持たない形で書き出せる
+        let j = serde_json::to_value(&carry[0]).unwrap();
+        assert_eq!(serde_json::from_value::<ZoomMiss>(j).unwrap(), carry[0]);
+    }
+
+    fn drafted_on(start: &str) -> Value {
+        let mut r = normalize(
+            json!({"goals": [{"kind": "ideal", "what": "応募を集める", "target": "4件"}]})
+                .as_object()
+                .unwrap(),
+        );
+        r.insert("start_jst".into(), json!(start));
+        Value::Object(draft_payload(&r))
+    }
+
+    #[test]
+    fn 前の会議の案がある取引は上書きしない() {
+        let p = drafted_on("2026-01-19 10:00");
+        let why = previous_draft_reason(&p, "2026-01-26 10:00").unwrap();
+        assert!(
+            why.contains("2026-01-19 10:00") && why.contains("2026-01-26 10:00"),
+            "{why}"
+        );
+        // より古い会議でも、別の会議の案は消さない
+        assert!(previous_draft_reason(&p, "2026-01-12 10:00").is_some());
+        // 同じ会議の案は、文字起こしが後から出たときに読み直せる
+        assert!(previous_draft_reason(&p, "2026-01-19 10:00").is_none());
+        // 空の取引・確定した取引はこの決まりでは見ない
+        assert!(previous_draft_reason(&json!({}), "2026-01-26 10:00").is_none());
+        let mut confirmed = p.clone();
+        confirmed[PROP_IDEAL] = json!("直した");
+        assert!(previous_draft_reason(&confirmed, "2026-01-26 10:00").is_none());
+        // 書く段でも止まる (書く口を呼ばない)
+        let mut r = normalize(
+            json!({"goals": [{"kind": "ideal", "what": "面接を増やす", "target": "2件"}]})
+                .as_object()
+                .unwrap(),
+        );
+        r.insert("start_jst".into(), json!("2026-01-26 10:00"));
+        let deal = json!({"id": "1", "properties": p});
+        let mut called = false;
+        let out = plan_write(&r, Some(&deal), "", |_, _| {
+            called = true;
+            Ok(())
+        });
+        assert!(!called);
+        assert_eq!(out["written"], json!(false));
+        assert!(out["write_note"]
+            .as_str()
+            .unwrap()
+            .contains("上書きしません"));
+    }
+
+    #[test]
+    fn 同じ取引に当たった組は古い会議の1組だけ読む() {
+        let rows = [
+            mtg("new", "2026-01-26 10:00", "サンプル商事　初回MTG"),
+            mtg("old", "2026-01-19 10:00", "サンプル商事　初回MTG"),
+            mtg("other", "2026-01-21 10:00", "テスト物流　初回MTG"),
+        ];
+        let groups: Vec<Vec<&Value>> = rows.iter().map(|r| vec![r]).collect();
+        let deal_of = |r: &Value| match r["uuid"].as_str().unwrap() {
+            "other" => None,
+            _ => Some("1".to_string()),
+        };
+        let got: Vec<(&str, Option<String>)> = order_per_deal(groups, deal_of)
+            .into_iter()
+            .map(|(g, e)| (g[0]["uuid"].as_str().unwrap(), e))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("old", None),
+                ("other", None),
+                ("new", Some("2026-01-19 10:00".to_string())),
+            ]
         );
     }
 }
