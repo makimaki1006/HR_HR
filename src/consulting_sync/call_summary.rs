@@ -351,7 +351,69 @@ pub fn needs_work(call: &Call, prev: Option<&Map<String, Value>>) -> bool {
 
 /// シートに無い電話を新しい順に `limit` 件 (Python の `nightly.select_calls`)
 pub fn select(todo: Vec<Call>, summarized: &HashSet<String>, limit: usize) -> Vec<Call> {
-    select_with(todo, summarized, limit, &HashMap::new())
+    select_with(todo, summarized, limit, &HashMap::new(), &HashSet::new())
+}
+
+/// `CS_通話要約` の行がどれも「失敗」の電話 (Python の作りで 1 回目の失敗で入った行。読み直す)
+pub fn failed_only(rows: &[Map<String, Value>]) -> HashSet<String> {
+    let mut failed = HashSet::new();
+    let mut other = HashSet::new();
+    for r in rows {
+        let id = r.get("call_id").and_then(Value::as_str).unwrap_or("");
+        if id.is_empty() {
+            continue;
+        }
+        if r.get("status").and_then(Value::as_str) == Some("failed") {
+            failed.insert(id.to_string());
+        } else {
+            other.insert(id.to_string());
+        }
+    }
+    failed.retain(|id| !other.contains(id));
+    failed
+}
+
+/// 表に「失敗」の行がある電話は、少なくとも 1 回読めなかったものとして台帳の回数を数える
+/// (台帳に回数が無い・0 なら 1 にする)。答えが使えなかった夜が 3 回になったら読み直さない
+pub fn seed_failed(done: &mut HashMap<String, Map<String, Value>>, failed: &HashSet<String>) {
+    for id in failed {
+        let r = done.entry(id.clone()).or_insert_with(|| {
+            let mut m = Map::new();
+            m.insert("status".into(), json!("llm_failed"));
+            m
+        });
+        let st = r
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if matches!(st.as_str(), "ok" | "too_short") {
+            continue;
+        }
+        if py_int(r.get("attempts")) < 1 {
+            r.insert("attempts".into(), json!(1));
+            if !FAILED.contains(&st.as_str()) {
+                r.insert("status".into(), json!("llm_failed"));
+            }
+        }
+    }
+}
+
+/// 前の表の「失敗」の行のうち、この夜に新しい行ができた電話の分を外す (読めた要約・3 回目の失敗の行に差し替える)
+pub fn drop_replaced_failed(
+    old: Vec<Map<String, Value>>,
+    new_rows: &[Map<String, Value>],
+) -> Vec<Map<String, Value>> {
+    let renewed: HashSet<&str> = new_rows
+        .iter()
+        .filter_map(|r| r.get("call_id").and_then(Value::as_str))
+        .collect();
+    old.into_iter()
+        .filter(|r| {
+            r.get("status").and_then(Value::as_str) != Some("failed")
+                || !renewed.contains(r.get("call_id").and_then(Value::as_str).unwrap_or(""))
+        })
+        .collect()
 }
 
 /// 台帳の最後の行が数えない失敗 (`uncounted`。MiniMax 側の都合・時間切れなど) の電話は、その確かめた時刻
@@ -365,14 +427,15 @@ fn uncounted_at(prev: Option<&Map<String, Value>>) -> Option<String> {
     })
 }
 
-/// `select` と同じだが、前の夜に数えない失敗で終わった電話は、まだ試していない電話の後ろへ回す
-/// (前に試した時刻が古い順)。毎晩かならず時間切れになる電話があっても、ほかの電話が進むようにする。
-/// `done` は台帳の電話ごとの最後の行 (`load_done`)
+/// `select` と同じだが、前の夜に数えない失敗で終わった電話と、`behind` の電話 (表に前からある「失敗」の行だけの電話) は、
+/// まだ試していない電話の後ろへ回す (前に試した時刻が古い順)。毎晩かならず時間切れになる電話があっても、
+/// ほかの電話が進むようにする。`done` は台帳の電話ごとの最後の行 (`load_done`)
 pub fn select_with(
     todo: Vec<Call>,
     summarized: &HashSet<String>,
     limit: usize,
     done: &HashMap<String, Map<String, Value>>,
+    behind: &HashSet<String>,
 ) -> Vec<Call> {
     let mut first: Vec<Call> = Vec::new();
     let mut later: Vec<(String, Call)> = Vec::new();
@@ -380,7 +443,16 @@ pub fn select_with(
         .into_iter()
         .filter(|c| !summarized.contains(&c.call_id))
     {
-        match uncounted_at(done.get(&c.call_id)) {
+        let prev = done.get(&c.call_id);
+        let at = uncounted_at(prev).or_else(|| {
+            behind.contains(&c.call_id).then(|| {
+                prev.and_then(|p| p.get("checked_at"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            })
+        });
+        match at {
             Some(at) => later.push((at, c)),
             None => first.push(c),
         }
@@ -1281,13 +1353,25 @@ mod tests {
         );
         let ids = |v: Vec<Call>| v.into_iter().map(|c| c.call_id).collect::<Vec<_>>();
         assert_eq!(
-            ids(select_with(todo.clone(), &HashSet::new(), 10, &done)),
+            ids(select_with(
+                todo.clone(),
+                &HashSet::new(),
+                10,
+                &done,
+                &HashSet::new()
+            )),
             ["new", "bad", "old", "slow2", "slow1"],
             "数えない電話は後ろ (前に試した時刻が古い順)"
         );
         // 枠が足りなければ、数えない電話から外れる (たまった分が進む)
         assert_eq!(
-            ids(select_with(todo.clone(), &HashSet::new(), 3, &done)),
+            ids(select_with(
+                todo.clone(),
+                &HashSet::new(),
+                3,
+                &done,
+                &HashSet::new()
+            )),
             ["new", "bad", "old"]
         );
         // 台帳を渡さなければ今までの並び
@@ -1295,6 +1379,74 @@ mod tests {
             ids(select(todo, &HashSet::new(), 10)),
             ["new", "slow1", "slow2", "bad", "old"]
         );
+    }
+
+    /// 表に前からある「失敗」の行の電話は 1 回読めなかったものとして、まだ試していない電話の後ろで読み直し、
+    /// 読めたら行を差し替える。答えが使えなかった夜が 3 回になったら読み直さない
+    #[test]
+    fn 表に前からある失敗の行の電話は後ろで読み直す() {
+        let m = |v: Value| -> Map<String, Value> { serde_json::from_value(v).unwrap() };
+        let base = vec![
+            m(json!({"call_id": "f1", "deal_id": "d1", "status": "failed"})),
+            m(json!({"call_id": "f1", "deal_id": "d2", "status": "failed"})),
+            m(json!({"call_id": "f2", "deal_id": "d1", "status": "failed"})),
+            m(json!({"call_id": "ok1", "deal_id": "d1", "status": "ok"})),
+            // 同じ電話に読めた行もあれば読み直さない
+            m(json!({"call_id": "mix", "deal_id": "d1", "status": "failed"})),
+            m(json!({"call_id": "mix", "deal_id": "d2", "status": "ok"})),
+        ];
+        let failed = failed_only(&base);
+        assert_eq!(
+            failed,
+            ["f1", "f2"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<HashSet<_>>()
+        );
+        // 台帳: f1 は 1 回の失敗 (Python の作り)、f2 は台帳に無い
+        let mut done = HashMap::new();
+        done.insert(
+            "f1".to_string(),
+            m(json!({"status": "llm_failed", "attempts": 1, "checked_at": "2026-12-20T03:00:00+09:00"})),
+        );
+        seed_failed(&mut done, &failed);
+        assert_eq!(done["f2"]["attempts"], 1, "台帳に無くても 1 回と数える");
+        assert_eq!(done["f1"]["attempts"], 1);
+        let mk = |id: &str, ts: &str| {
+            let mut c = call(ts, 120.0, &format!("r{id}"));
+            c.call_id = id.to_string();
+            c
+        };
+        let todo: Vec<Call> = vec![
+            mk("f1", "2026-12-24T10:00:00+09:00"),
+            mk("f2", "2026-12-23T10:00:00+09:00"),
+            mk("new", "2026-12-01T10:00:00+09:00"),
+        ]
+        .into_iter()
+        .filter(|c| needs_work(c, done.get(&c.call_id)))
+        .collect();
+        assert_eq!(todo.len(), 3, "失敗の行の電話も読み直す対象");
+        let have: HashSet<String> = ["ok1", "mix"].iter().map(|s| s.to_string()).collect();
+        let ids: Vec<String> = select_with(todo, &have, 10, &done, &failed)
+            .into_iter()
+            .map(|c| c.call_id)
+            .collect();
+        assert_eq!(ids, ["new", "f2", "f1"], "まだ試していない電話の後ろ");
+        // f1 が読めた: 前の「失敗」の行 2 つを、読めた行に差し替える (ほかの電話の行は残す)
+        let new_rows = vec![m(json!({"call_id": "f1", "deal_id": "d1", "status": "ok"}))];
+        let kept = drop_replaced_failed(base, &new_rows);
+        assert!(kept.iter().all(|r| r["call_id"] != "f1"));
+        assert_eq!(kept.len(), 4);
+        // 答えが使えなかった夜を足して 3 回になったら、読み直さない
+        let c = mk("f2", "2026-12-23T10:00:00+09:00");
+        assert!(needs_work(
+            &c,
+            Some(&m(json!({"status": "llm_failed", "attempts": 2})))
+        ));
+        assert!(!needs_work(
+            &c,
+            Some(&m(json!({"status": "llm_failed", "attempts": 3})))
+        ));
     }
 
     /// 毎晩かならず時間切れになる電話 (数えない) が 1 晩に読める本数より多くても、たまった分は毎晩進む
@@ -1321,7 +1473,7 @@ mod tests {
             for night in 0..60 {
                 // 時間切れの電話を一度ずつ試し終えたか (それまでは、まだ試していない電話として前に並ぶ)
                 let all_known = bad.iter().all(|b| done.contains_key(b));
-                let sel = select_with(todo.clone(), &HashSet::new(), cap, &done);
+                let sel = select_with(todo.clone(), &HashSet::new(), cap, &done, &HashSet::new());
                 let mut ok = HashSet::new();
                 for c in sel {
                     if bad.contains(&c.call_id) {
