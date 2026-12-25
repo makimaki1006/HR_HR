@@ -187,7 +187,8 @@ export function autoRefreshText(meta: FreshMeta, age: number | null): string {
  */
 export function ledgerStopText(meta: FreshMeta): string {
   const night = meta.night_issue ?? '';
-  return `${ledgerOnlyText(meta)}${night}`;
+  const extras = meta.extras_note ?? '';
+  return `${ledgerOnlyText(meta)}${night}${extras}`;
 }
 
 function ledgerOnlyText(meta: FreshMeta): string {

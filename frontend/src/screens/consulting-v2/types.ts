@@ -10,6 +10,8 @@ export interface FreshMeta {
   update_schedule?: string | null;
   /** 直近の夜の更新 (CS_夜の記録) がうまくいかなかったときの 1 行。うまくいった・記録が無いときは項目ごと無い */
   night_issue?: string | null;
+  /** 台帳 (Mac) が足す電話・メールが、表を作った夜より前のままのときの 1 行。新しければ項目ごと無い */
+  extras_note?: string | null;
   /** 自動の更新の依頼（見張り）が動いているか。false なら自動の依頼のことは出さない */
   auto_refresh?: boolean;
   /** 更新を依頼した日時（JST、RFC3339）。更新完了の日時ではない */

@@ -1652,6 +1652,32 @@ fn 生成時刻が無ければ分からないと返す() {
     );
 }
 
+/// 台帳 (Mac) が足す分が、表を作った夜より前のままなら時点を出す。作った時刻が無いシートでは出さない。
+#[test]
+fn 台帳が足す分が古いままなら時点を出す() {
+    let meta = |rows: &[(&str, &str)]| SheetData {
+        header: vec!["key".into(), "value".into()],
+        rows: rows
+            .iter()
+            .map(|(k, v)| vec![Arc::from(*k), Arc::from(*v)])
+            .collect(),
+        fetched_at: Instant::now(),
+    };
+    let key = crate::consulting_sync::extras::META_KEY;
+    let old = meta(&[
+        ("生成時刻(JST)", "2026-12-26 01:40:00"),
+        (key, "2026-12-24T00:20:00+09:00"),
+    ]);
+    let note = super::extras_note(&old).expect("古いので出す");
+    assert!(note.contains("12/24 00:20"), "{note}");
+    let fresh = meta(&[
+        ("生成時刻(JST)", "2026-12-26 01:40:00"),
+        (key, "2026-12-26T00:20:00+09:00"),
+    ]);
+    assert!(super::extras_note(&fresh).is_none());
+    assert!(super::extras_note(&meta(&[("生成時刻(JST)", "2026-12-26 01:40:00")])).is_none());
+}
+
 /// 自動更新の予定（S-9）。時刻をコードに直書きせず、CS_メタ → 環境変数 の順で引き、
 /// どちらも無ければ None（画面は時刻を言わない）。
 ///
