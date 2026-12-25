@@ -4,9 +4,11 @@
 //! 2. `POST /api/fix-from-mtg/run` 選んだ MTG の文字起こしを Zoom から取り、取引の求人の文と一緒に MiniMax に渡し、
 //!    「求人のこの項目を、こう直す」を発言の引用つきで受け取る。答えはコードで確かめる（`fix_from_mtg_core`）。
 //! 3. `POST /api/fix-from-mtg/handoff` 人が OK にした直しを、求人の下書き（手で直した案）に渡せる形の JSON にする。
+//! 4. `POST /api/fix-from-mtg/draft/preview`・`POST /api/fix-from-mtg/draft` OK にした直しを、確かめてから求人の下書きに入れる
+//!    （`fix_from_mtg_draft`。保存は案件管理の手で直した案と同じ道だけを使う）。
 //!
 //! 決まり:
-//! - 求人・HubSpot・媒体には書かない。下書きの形を返すだけで、保存もしない。
+//! - 掲載中の求人と媒体には書かない。HubSpot に書くのは、人が確かめて押した下書きの保存（4）だけ。
 //! - AI に渡す前に、応募者の氏名（取引の求人の応募から読む）・電話・メールを伏せ、話し手の名前は「話者A」などにする。
 //! - MiniMax は MTG 1 件につき 1 回（長い文字起こしは分けた数だけ）。同じ MTG の結果は 30 分覚える。
 //!   ただし、AI の答えが読めなかった・途中で切れた・読めない行があった結果は覚えない。
@@ -17,6 +19,8 @@
 //! - 見られるのは案件管理の認可を通ったテスターだけ。
 #[path = "fix_from_mtg_core.rs"]
 mod core;
+#[path = "fix_from_mtg_draft.rs"]
+mod draft;
 #[cfg(test)]
 #[path = "fix_from_mtg_tests.rs"]
 mod tests;
@@ -173,6 +177,7 @@ struct HandoffBody {
 pub(crate) fn export_ts(cfg: &ts_rs::Config) {
     FixMeetingsResponse::export_all(cfg).expect("FixMeetingsResponse");
     FixRunResponse::export_all(cfg).expect("FixRunResponse");
+    draft::export_ts(cfg);
 }
 
 pub(super) fn router() -> Router<Arc<AppState>> {
@@ -180,7 +185,11 @@ pub(super) fn router() -> Router<Arc<AppState>> {
         .route("/api/fix-from-mtg/meetings", get(meetings))
         .route("/api/fix-from-mtg/run", post(run))
         .route("/api/fix-from-mtg/handoff", post(handoff))
+        .route("/api/fix-from-mtg/draft/preview", post(draft::preview))
+        .route("/api/fix-from-mtg/draft", post(draft::save))
         .layer(DefaultBodyLimit::max(512 * 1024))
+        // 下書きの保存は、手で直した案と同じ書き込みの設定に従う
+        .layer(Extension(super::drafts::Writes::from_env()))
 }
 
 /// 案件管理と同じ認可を通したうえで、テスターだけを通す。

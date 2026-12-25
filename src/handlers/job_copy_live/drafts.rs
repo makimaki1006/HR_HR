@@ -72,13 +72,8 @@ fn err(status: StatusCode, code: &'static str) -> ReadError {
 fn unavailable() -> ReadError {
     err(StatusCode::SERVICE_UNAVAILABLE, "draft_queue_unavailable")
 }
-fn operation_response(op: &Operation) -> Response {
-    let status = match op.status.as_str() {
-        "saved" => StatusCode::OK,
-        "failed" => StatusCode::CONFLICT,
-        _ => StatusCode::ACCEPTED,
-    };
-    let body = drafts::DraftOperationResponse {
+fn operation_body(op: &Operation) -> drafts::DraftOperationResponse {
+    drafts::DraftOperationResponse {
         status: match op.status.as_str() {
             "saved" => drafts::DraftOperationStatus::Saved,
             "failed" => drafts::DraftOperationStatus::Failed,
@@ -89,7 +84,15 @@ fn operation_response(op: &Operation) -> Response {
         draft: (op.status == "saved").then(|| op.snapshot.clone()),
         revision: (op.status == "saved")
             .then(|| drafts::revision(&op.snapshot.properties().expect("validated snapshot"))),
+    }
+}
+fn operation_response(op: &Operation) -> Response {
+    let status = match op.status.as_str() {
+        "saved" => StatusCode::OK,
+        "failed" => StatusCode::CONFLICT,
+        _ => StatusCode::ACCEPTED,
     };
+    let body = operation_body(op);
     (
         status,
         [(header::CACHE_CONTROL, "private, no-store")],
@@ -127,12 +130,13 @@ async fn persist(audit: &AuditDb, op: &Operation, insert: bool) -> Result<(), Re
         } else { db.execute("UPDATE job_copy_draft_operations SET payload=?1,status=?2,next_retry_at=?3,updated_at=?4 WHERE operation_id=?5", &[&payload,&op.status,&next,&now,&op.id]) }
     }).await.map_err(|_|unavailable())?.map_err(|_|unavailable())
 }
-async fn current(
+pub(super) async fn current(
     service: &JobReadService,
     id: &str,
 ) -> Result<BTreeMap<String, Option<String>>, crate::hubspot::HubSpotError> {
     let mut properties = drafts::PROPERTIES.to_vec();
     properties.extend([
+        "hs_name",
         "id_hrhakkaa",
         "id_shop_hrhakkaa",
         "hrh_kyuujinhyou_gazou",
@@ -148,7 +152,7 @@ async fn current(
         .await?
         .properties)
 }
-fn known_listing(properties: &BTreeMap<String, Option<String>>) -> bool {
+pub(super) fn known_listing(properties: &BTreeMap<String, Option<String>>) -> bool {
     let has = |p: &str| {
         properties
             .get(p)
@@ -303,6 +307,7 @@ async fn save(
         Some(snapshot),
         None,
         None,
+        None,
     )
     .await
 }
@@ -330,6 +335,7 @@ async fn review(
         drafts::hash(&serde_json::to_string(&req).expect("request serializes")),
         None,
         Some(req),
+        None,
         None,
     )
     .await
@@ -359,6 +365,7 @@ async fn manual_save(
         None,
         None,
         Some(req),
+        None,
     )
     .await
 }
@@ -375,7 +382,40 @@ async fn accept(
     snapshot: Option<DraftSnapshot>,
     review: Option<ReviewDraftRequest>,
     manual: Option<ManualDraftRequest>,
+    stamp: Option<&ManualStamp>,
 ) -> Result<Response, ReadError> {
+    accept_op(
+        state,
+        access,
+        writes,
+        actor,
+        listing,
+        id,
+        base,
+        fingerprint,
+        snapshot,
+        review,
+        manual,
+        stamp,
+    )
+    .await
+    .map(|op| operation_response(&op))
+}
+#[allow(clippy::too_many_arguments)]
+async fn accept_op(
+    state: &AppState,
+    access: &Access,
+    writes: &Writes,
+    actor: String,
+    listing: String,
+    id: String,
+    base: String,
+    fingerprint: String,
+    snapshot: Option<DraftSnapshot>,
+    review: Option<ReviewDraftRequest>,
+    manual: Option<ManualDraftRequest>,
+    stamp: Option<&ManualStamp>,
+) -> Result<Operation, ReadError> {
     let _lock = record_lock::shared()
         .acquire(
             [
@@ -391,7 +431,7 @@ async fn accept(
         if op.actor != actor || op.listing != listing || op.fingerprint != fingerprint {
             return Err(err(StatusCode::CONFLICT, "operation_id_conflict"));
         }
-        return Ok(operation_response(&op));
+        return Ok(op);
     }
     let snapshot = if let Some(req) = manual {
         let service = access.service.as_ref().ok_or_else(unavailable)?;
@@ -425,16 +465,24 @@ async fn accept(
                     .ok_or_else(|| err(StatusCode::CONFLICT, "draft_not_found"))
             })
             .transpose()?;
-        super::manual_edit::snapshot(&req, &properties, base_draft).map_err(|c| {
-            err(
-                if c == "draft_conflict" {
-                    StatusCode::CONFLICT
-                } else {
-                    StatusCode::BAD_REQUEST
-                },
-                c,
-            )
-        })?
+        let mut made =
+            super::manual_edit::snapshot(&req, &properties, base_draft).map_err(|c| {
+                err(
+                    if c == "draft_conflict" {
+                        StatusCode::CONFLICT
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    },
+                    c,
+                )
+            })?;
+        if let (Some(stamp), Some(edit)) = (stamp, made.manual_edit.as_mut()) {
+            edit.author = Some(actor.clone());
+            edit.mtg_date = Some(stamp.mtg_date.clone());
+            made.properties()
+                .map_err(|c| err(StatusCode::BAD_REQUEST, c))?;
+        }
+        made
     } else {
         match snapshot {
             Some(s) => s,
@@ -485,7 +533,49 @@ async fn accept(
     };
     persist(audit, &op, true).await?;
     process(state, access, writes, &mut op).await?;
-    Ok(operation_response(&op))
+    Ok(op)
+}
+
+/// `/app/fix-from-mtg` が下書きに入れるときに、手直しの記録に足す MTG の日付（作った人は保存する人）。
+pub(super) struct ManualStamp {
+    pub(super) mtg_date: String,
+}
+/// MTG の修正案から、手で直した案を既存の保存の道（台帳・今の案と掲載文の確かめ・1 回の書き込み・反映待ちの再送）で保存する。
+/// 認可・CSRF・書き込みの設定・速さの上限・無効化の確かめは、手で直した案の保存と同じ。
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn save_manual_stamped(
+    state: &AppState,
+    access: &Access,
+    writes: &Writes,
+    session: &Session,
+    headers: &HeaderMap,
+    id: &str,
+    req: ManualDraftRequest,
+    stamp: ManualStamp,
+) -> Result<drafts::DraftOperationResponse, ReadError> {
+    let actor = authenticate(state, access, writes, session, headers, id).await?;
+    if !drafts::valid_operation(&req.operation_id, &req.base_revision) {
+        return Err(err(StatusCode::BAD_REQUEST, "draft_invalid_input"));
+    }
+    let fingerprint = drafts::hash(
+        &json!({"manual": &req, "mtg_date": &stamp.mtg_date, "from": "fix-from-mtg"}).to_string(),
+    );
+    let op = accept_op(
+        state,
+        access,
+        writes,
+        actor,
+        id.to_owned(),
+        req.operation_id.clone(),
+        req.base_revision.clone(),
+        fingerprint,
+        None,
+        None,
+        Some(req),
+        Some(&stamp),
+    )
+    .await?;
+    Ok(operation_body(&op))
 }
 async fn operation(
     State(state): State<Arc<AppState>>,
@@ -701,6 +791,96 @@ mod tests {
             Json(req),
         )
         .await
+    }
+    /// MTG の修正案から入れる保存は、既存の道のまま、作った人と MTG の日付だけを足す。手で直した案の保存には足さない。
+    #[tokio::test]
+    async fn stamped_save_adds_author_and_meeting_date_only_through_the_same_path() {
+        let (state, access, writes, session, remote) = setup().await;
+        let original = "案件名：架空配送\n仕事内容：日用品を配送\n給与形態：月給";
+        remote
+            .lock()
+            .unwrap()
+            .properties
+            .insert("hrh_kyuujinhyou_honbun".into(), Some(original.into()));
+        let properties = remote.lock().unwrap().properties.clone();
+        let mut req = ManualDraftRequest {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            base_revision: drafts::revision(&properties),
+            base_body_hash: drafts::hash(original),
+            base_draft_id: None,
+            row: super::super::manual_edit::current_row(&properties).unwrap(),
+            reason: "MTG（2026-12-01）で決まったことから直す: 仕事内容".into(),
+        };
+        req.row
+            .insert("仕事内容".into(), "日用品と食品を配送".into());
+        // 書き込みの設定が止まっていれば、何も書かない
+        let mut off = writes.clone();
+        off.enabled = false;
+        let stamp = || ManualStamp {
+            mtg_date: "2026-12-01".into(),
+        };
+        let e = save_manual_stamped(
+            &state,
+            &access,
+            &off,
+            &session,
+            &headers(),
+            "30",
+            req.clone(),
+            stamp(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.1, "draft_writes_disabled");
+        assert!(remote.lock().unwrap().patches.is_empty());
+        let r = save_manual_stamped(
+            &state,
+            &access,
+            &writes,
+            &session,
+            &headers(),
+            "30",
+            req.clone(),
+            stamp(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(r.status, drafts::DraftOperationStatus::Saved));
+        let saved: DraftSnapshot = serde_json::from_str(
+            remote.lock().unwrap().properties[drafts::FACTS]
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        let edit = saved.manual_edit.unwrap();
+        assert_eq!(edit.author.as_deref(), Some("writer@example.test"));
+        assert_eq!(edit.mtg_date.as_deref(), Some("2026-12-01"));
+        assert_eq!(edit.reason, req.reason);
+        assert_eq!(saved.row["仕事内容"], "日用品と食品を配送");
+        // 掲載中の本文は変えない（下書きの 5 項目だけを書く）
+        assert_eq!(
+            remote.lock().unwrap().properties["hrh_kyuujinhyou_honbun"].as_deref(),
+            Some(original)
+        );
+        let patch = remote.lock().unwrap().patches[0].clone();
+        assert_eq!(patch["properties"].as_object().unwrap().len(), 5);
+        // 読んだあとにほかの人が保存していれば、上書きせずに 409
+        let mut late = req.clone();
+        late.operation_id = uuid::Uuid::new_v4().to_string();
+        let e = save_manual_stamped(
+            &state,
+            &access,
+            &writes,
+            &session,
+            &headers(),
+            "30",
+            late,
+            stamp(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((e.0, e.1), (StatusCode::CONFLICT, "draft_conflict"));
+        assert_eq!(remote.lock().unwrap().patches.len(), 1);
     }
     #[tokio::test]
     async fn manual_save_reason_authorization_values_and_durable_retry() {

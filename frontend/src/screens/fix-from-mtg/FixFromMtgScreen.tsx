@@ -1,5 +1,6 @@
 // /app/fix-from-mtg: MTG の文字起こしから、求人のどこをどう直すかを、発言の引用つきで並べる。
-// テスターにだけ返る。求人・媒体には何も送らない。OK にした直しを「求人の下書きに渡す形」のファイルにするだけ。
+// テスターにだけ返る。OK にした直しは、確かめてから求人の下書き（案件管理の手で直した案）に入れられる（DraftInsert）。
+// 掲載中の求人と媒体には何も送らない。
 import { useEffect, useRef, useState } from "react";
 import {
   ApiHttpError,
@@ -14,6 +15,7 @@ import type { FixProposal } from "../../generated/FixProposal";
 import type { FixQuote } from "../../generated/FixQuote";
 import type { FixTarget } from "../../generated/FixTarget";
 import type { FixRunResponse } from "../../generated/FixRunResponse";
+import { DraftInsert } from "./DraftInsert";
 
 const RUN_TIMEOUT_MS = 620_000;
 
@@ -140,6 +142,7 @@ interface Chosen {
   before: string;
   replaceFrom: string;
   replaceTo: string;
+  quotes: FixQuote[];
 }
 
 const targetKey = (i: number, t: FixTarget) => `${String(i)}|${t.listing_id}`;
@@ -367,6 +370,7 @@ function RunView({
         before: t.before,
         replaceFrom: t.replace_from,
         replaceTo: p.replace_to,
+        quotes: p.quotes,
       })),
   );
   const byListing = [
@@ -550,15 +554,29 @@ function RunView({
         </details>
       ) : null}
       <section className="fm-handoff">
-        <h2>OK にした直しを、求人の下書きに渡す</h2>
+        <h2>OK にした直しを、求人の下書きに入れる</h2>
         <p className="fm-muted">
-          押すと、求人ごとに直したあとの全項目のファイル（JSON）ができます。媒体にも
-          HubSpot にも送りません。
+          求人ごとに、どの欄が何から何に変わるかを確かめてから、案件管理の下書き（手で直した案）に入れます。掲載中の求人と媒体には何も送りません。
+          AirWork
+          の求人は下書きに入れられないので、下の「ファイルの中身を作る」で直したあとの文を作ってください。
         </p>
-        {error ? <p className="fm-error">{error}</p> : null}
         {byListing.length === 0 ? (
           <p className="fm-muted">まだ OK にした直しはありません。</p>
         ) : null}
+        {byListing.map(([id, items]) => (
+          <DraftInsert
+            key={`${id}|${keysOf(items)}`}
+            dealId={run.deal_id}
+            meetingUuid={run.meeting.uuid}
+            listingId={id}
+            title={items[0]?.title ?? id}
+            items={items}
+            disabled={busy !== ""}
+            fallbackError={errorText}
+          />
+        ))}
+        <h3>ファイルにする（下書きに入れない）</h3>
+        {error ? <p className="fm-error">{error}</p> : null}
         {byListing.map(([id, items]) => (
           <button
             key={id}
