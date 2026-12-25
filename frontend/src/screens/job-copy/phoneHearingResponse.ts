@@ -7,6 +7,12 @@ const nullableText = (value: unknown) => value === null || text(value);
 export function isPhoneHearing(value: unknown): value is PhoneHearing {
   const raw = object(value);
   if (!raw || !Number.isSafeInteger(raw.total_applicants) || Number(raw.total_applicants) < 0 || typeof raw.truncated !== 'boolean' || !Array.isArray(raw.items) || raw.items.length > 500 || raw.items.length > Number(raw.total_applicants)) return false;
+  // 集計の無い古い応答（キャッシュ・試験用の架空データ）は、集計なしとして読む
+  if (raw.summary !== undefined && (!Array.isArray(raw.summary) || !raw.summary.every((item: unknown) => {
+    const tally = object(item);
+    return tally && text(tally.label) && Number.isSafeInteger(tally.answered) && Number(tally.answered) > 0 && Number(tally.answered) <= Number(raw.total_applicants) && typeof tally.multiple === 'boolean'
+      && Array.isArray(tally.options) && tally.options.length > 0 && tally.options.every((o: unknown) => { const option = object(o); return option && text(option.label) && Number.isSafeInteger(option.count) && Number(option.count) > 0 && Number(option.count) <= Number(tally.answered); });
+  }))) return false;
   const seen = new Set<string>();
   return raw.items.every((item: unknown) => {
     const card = object(item);
