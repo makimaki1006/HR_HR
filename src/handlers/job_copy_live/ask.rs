@@ -1007,7 +1007,9 @@ fn from_similar(a: SimilarAnswer) -> AskAnswerResponse {
     let (status, sentences) = if !a.choices.is_empty() {
         (
             AskStatus::Choose,
-            vec!["当てはまる取引が複数あります。どれに近い実績かを選んでください。".into()],
+            vec![a.choices_reason.clone().unwrap_or_else(|| {
+                "当てはまる取引が複数あります。どれに近い実績かを選んでください。".into()
+            })],
         )
     } else if a.enough {
         (AskStatus::Ready, similar_sentences(&a))

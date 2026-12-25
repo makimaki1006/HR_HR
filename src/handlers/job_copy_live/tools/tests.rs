@@ -380,3 +380,54 @@ async fn similar_relaxes_in_order_and_refuses_when_few() {
         Err(ToolError::Cannot(_))
     ));
 }
+
+/// 求人が同じ会社の別の契約に付いていれば、その契約を候補に出す。
+#[tokio::test]
+async fn similar_offers_the_sister_contract_that_has_the_listings() {
+    let s = service(
+        vec![job("1", &["802"], "280000", 8, 4)],
+        vec![
+            deal("801", "a", "2026-01-01", 150),
+            deal("802", "a", "2026-02-01", 150),
+        ],
+        vec![],
+    )
+    .await;
+    let base = Base::load(&s).await.unwrap();
+    let run = |houjin: [&str; 2]| {
+        let map = HashMap::from([
+            ("801".to_owned(), houjin[0].to_owned()),
+            ("802".to_owned(), houjin[1].to_owned()),
+        ]);
+        let query = SimilarQuery::default();
+        similar::compare(&base, base.deal("801").unwrap(), None, &query, Some(&map))
+    };
+    let a = run(["9", "9"]).unwrap();
+    assert_eq!((a.choices.len(), a.choices[0].id.as_str()), (1, "802"));
+    assert!(a.choices_reason.unwrap().contains("架空の案件801"));
+    assert!(matches!(run(["9", "8"]), Err(ToolError::Cannot(_))));
+}
+
+/// 数件だけ差し替わった古い控えは、まだ使わない。
+#[tokio::test]
+async fn a_few_replaced_listings_do_not_make_an_old_index_ready() {
+    let records = |with: usize| {
+        (0..30)
+            .map(|n| {
+                let mut row = job(&n.to_string(), &[], "280000", 1, 0);
+                if n >= with {
+                    row.perf.as_mut().unwrap().year = None;
+                }
+                row
+            })
+            .collect::<Vec<_>>()
+    };
+    let index = |with| Index {
+        records: records(with),
+        titles: vec![],
+        built_at: String::new(),
+        deals: vec![],
+    };
+    assert!(!has_tool_columns(&index(0)) && !has_tool_columns(&index(2)));
+    assert!(has_tool_columns(&index(25)));
+}
