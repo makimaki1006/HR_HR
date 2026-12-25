@@ -219,6 +219,10 @@ struct DealBoardRow {
     listing_count: Option<usize>,
     #[serde(default)]
     zero_applicants: bool,
+    /// 契約開始から30日が過ぎていない（開始日が今日より後も含む）。「接触の記録が無い」と同じ境目。
+    /// 開始日が空なら false。案件一覧の「応募ゼロの案件」には出さない。
+    #[serde(default)]
+    onboarding: bool,
     /// 契約の開始日から満了日までの応募数（応募日で数える）。求人票が無い・応募日が不明な応募がある・日付が無いときは null。
     #[serde(default)]
     #[ts(type = "number | null", optional)]
@@ -497,6 +501,7 @@ impl<'a> Metrics<'a> {
                 "launch": super::todo_signals::launch(&work.record,snapshot.facts.get(id),today),
                 "listing_count":snapshot.facts.get(id).and_then(|f| f.listings),
                 "zero_applicants":d.is_active && super::todo_signals::zero_applicants(snapshot.facts.get(id)),
+                "onboarding":work.record.value("contract_start_date").and_then(super::owner_todo::date).is_some_and(|start| !super::todo_signals::no_contact_due(Some(start),today)),
                 "contract_applications":cs::date10(&d.contract_start_date).zip(cs::date10(&d.contract_expiration_date)).and_then(|(from,to)| applications_between(snapshot.facts.get(id),from,to)),
                 "period_applications":period.and_then(|(from,to)| applications_between(snapshot.facts.get(id),from,to)),
                 "target":d.saiyomokuhyou,"achievement":d.rate_tassei(),"cpa":cs::cpa(d),"amount":d.amount})).expect("deal board row contract")
@@ -1094,6 +1099,30 @@ mod tests {
             .reasons(&s, "1", day())
             .iter()
             .any(|r| r["kind"] == "cpa"));
+    }
+    #[test]
+    fn onboarding_rows_use_the_same_30_day_boundary_as_the_no_contact_tag() {
+        let m = MeetingData::default();
+        let q = OwnerQuery {
+            owner: Some("all".into()),
+            ..Default::default()
+        };
+        // 開始から29日は立ち上がり、30日からは外れる（「接触の記録が無い」が付き始める日と同じ）。開始前も立ち上がり。
+        for (age, onboarding) in [(-3, true), (0, true), (29, true), (30, false), (120, false)] {
+            let s = snapshot(age, "5", "21596025");
+            let rows = Metrics::new(&s, &m, day()).rows(&s, &q, "", day());
+            assert_eq!(rows[0].onboarding, onboarding, "開始から {age} 日");
+        }
+        // 開始日が空なら立ち上がりにしない（今までどおり応募ゼロの一覧に出る）。
+        let mut s = snapshot(10, "5", "21596025");
+        s.deals
+            .get_mut("1")
+            .unwrap()
+            .record
+            .properties
+            .insert("contract_start_date".into(), None);
+        let rows = Metrics::new(&s, &m, day()).rows(&s, &q, "", day());
+        assert!(!rows[0].onboarding);
     }
     #[test]
     fn zero_applicant_rows_need_listings_no_applications_at_all_and_an_active_deal() {

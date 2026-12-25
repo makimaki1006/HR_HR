@@ -59,6 +59,16 @@ it('応募ゼロは期間ごとに、求人票が付いた案件だけを数え�
   expect(periodUnknown({ ...deal, listing_count: 0, period_applications: null }, 'weeks')).toBe(false);
   expect(periodUnknown({ ...deal, contract_applications: null }, 'contract')).toBe(true);
   expect(periodUnknown({ ...deal, period_applications: null }, 'all')).toBe(false);
+  // 契約を始めて30日以内（立ち上がり）の案件は、どの期間でも応募ゼロに出さず、外した件として数える。
+  const { hiddenAsOnboarding } = await import('./dealBoardModel');
+  const young = { ...deal, onboarding: true };
+  for (const mode of ['all', 'contract', 'weeks', 'dates'] as const) {
+    expect(isZeroApplicant(young, mode)).toBe(false);
+    expect(hiddenAsOnboarding(young, mode)).toBe(true);
+    expect(hiddenAsOnboarding(deal, mode)).toBe(false);
+  }
+  expect(hiddenAsOnboarding({ ...young, period_applications: 1 }, 'weeks')).toBe(false);
+  expect(periodUnknown({ ...young, period_applications: null }, 'weeks')).toBe(false);
   expect([hasNoInterview({ ...deal, interviews: 0 }), hasNoInterview({ ...deal, interviews: null }), hasNoInterview({ ...deal, interviews: 2 })]).toEqual([true, false, false]);
   expect([interviewMissing({ ...deal, interviews: 0 }), interviewMissing({ ...deal, interviews: null })]).toEqual([false, true]);
 });

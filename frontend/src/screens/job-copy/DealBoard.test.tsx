@@ -101,6 +101,16 @@ it('応募ゼロを調べる期間を指定すると、その期間の応募日�
   expect(names()).toEqual([row(0).name]);
 });
 
+it('契約を始めて30日以内の案件は応募ゼロの一覧に出さず、外した件数を一言で添える', async () => {
+  const young: DealRow = { ...row(1), id: 'young', name: '架空の立ち上がり案件', active: true, listing_count: 1, zero_applicants: true, period_applications: 0, contract_applications: 0, onboarding: true };
+  stub(undefined, [...rows, young]); await open('&deals_zero=yes');
+  await waitFor(() => { expect(screen.getByText(/契約を始めて30日以内の案件1件は含みません/u)).toBeTruthy(); });
+  expect(names()).not.toContain('架空の立ち上がり案件');
+  fireEvent.change(screen.getByRole('combobox', { name: '応募ゼロを調べる期間' }), { target: { value: 'weeks' } });
+  await waitFor(() => { expect(names()).toEqual([row(0).name]); });
+  expect(screen.getByText(/契約を始めて30日以内の案件1件は含みません/u)).toBeTruthy();
+});
+
 it('まとめは案件をまたぐ応募を1回に数え、絞り込みに従い、行に前の4週との差を出す', async () => {
   stub(); await open();
   const summary = () => within(screen.getByRole('region', { name: '絞り込み中の応募数' }));

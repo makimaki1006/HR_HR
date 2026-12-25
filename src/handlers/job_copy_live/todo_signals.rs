@@ -10,6 +10,11 @@ pub(super) const EXPIRATION_DAYS: i64 = 60;
 pub(super) const CONTACT_GAP_DAYS: i64 = 30;
 /// 接触の記録が無いと言うのは、契約開始からこの日数が過ぎてから（立ち上がり直後は言わない）。
 const NO_CONTACT_START_DAYS: i64 = 30;
+/// 契約開始から `NO_CONTACT_START_DAYS` 日が過ぎたか（開始日が空なら false）。
+/// 「接触の記録が無い」の印と、案件一覧の「応募ゼロの案件」から立ち上がり直後の案件を外すときに使う。
+pub(super) fn no_contact_due(start: Option<NaiveDate>, today: NaiveDate) -> bool {
+    start.is_some_and(|start| (today - start).num_days() >= NO_CONTACT_START_DAYS)
+}
 const APPLICATION_DAYS: i64 = 14;
 const FIRST_CONTRACT_TARGETS: [(i64, usize); 2] = [(30, 5), (60, 10)];
 
@@ -192,17 +197,14 @@ pub(super) fn reasons(
     {
         add("expired", format!("満了日から {days} 日が過ぎている"));
     }
-    let elapsed = deal
-        .record
-        .value("contract_start_date")
-        .and_then(date)
-        .map(|d| (today - d).num_days());
+    let start = deal.record.value("contract_start_date").and_then(date);
+    let elapsed = start.map(|d| (today - d).num_days());
     match contact {
         Contact::Last(Some(last)) if (today - last).num_days() > CONTACT_GAP_DAYS => add(
             "contact",
             format!("最後の接触から {} 日", (today - last).num_days()),
         ),
-        Contact::Last(None) if elapsed.is_some_and(|n| n >= NO_CONTACT_START_DAYS) => {
+        Contact::Last(None) if no_contact_due(start, today) => {
             add("contact", "接触の記録が無い".into())
         }
         _ => {}

@@ -49,8 +49,16 @@ export function periodRange(mode: ZeroPeriod, weeks: number, from: string | null
   return null;
 }
 const attached = (row: DealRow) => (row.listing_count ?? 0) >= 1;
-/** 応募が1件も無い案件か。期間を指定したときは、その期間の応募日が0件の案件（求人票が付いていない案件は出さない）。 */
+/** 応募が1件も無い案件か。期間を指定したときは、その期間の応募日が0件の案件（求人票が付いていない案件は出さない）。
+ * 契約を始めて30日以内の案件（立ち上がり）は出さない。開始日が空の案件は出す。 */
 export function isZeroApplicant(row: DealRow, mode: ZeroPeriod): boolean {
+  return !row.onboarding && zeroIgnoringOnboarding(row, mode);
+}
+/** 立ち上がりのため「応募ゼロの案件」から外した案件か（外さなければ出ていた案件）。 */
+export function hiddenAsOnboarding(row: DealRow, mode: ZeroPeriod): boolean {
+  return row.onboarding && zeroIgnoringOnboarding(row, mode);
+}
+function zeroIgnoringOnboarding(row: DealRow, mode: ZeroPeriod): boolean {
   if (mode === 'all') return row.zero_applicants;
   // 終わった案件は「終わった案件も出す」のとき呼び出し側が残す。満了から8週を過ぎた終了案件は応募を数えていないので出さない。
   if (row.applications_out_of_scope || !attached(row)) return false;
@@ -58,7 +66,7 @@ export function isZeroApplicant(row: DealRow, mode: ZeroPeriod): boolean {
 }
 /** 期間の応募数を数えられない案件（求人票はあるが応募日も作成日も分からない応募がある）。 */
 export function periodUnknown(row: DealRow, mode: ZeroPeriod): boolean {
-  if (mode === 'all' || row.applications_out_of_scope || !attached(row)) return false;
+  if (mode === 'all' || row.onboarding || row.applications_out_of_scope || !attached(row)) return false;
   return mode === 'contract' ? row.first_contract && row.contract_applications == null : row.period_applications == null;
 }
 /** 面接の件数が 0 の案件。空（数字なし）は 0 に混ぜない。 */
