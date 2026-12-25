@@ -1223,3 +1223,44 @@ fn all_in_another_sense_does_not_skip_the_place_check() {
     );
     assert!(!parse_answer(r#"{"status":"error"}"#).understood);
 }
+
+/// MTG の文字起こしを使えるのは担当コンサルと管理者だけ（ADR-046）。人・取引は作り物。
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_owner_and_an_admin_may_use_the_transcript() {
+    use super::super::JobReadService;
+    use super::super::owner_todo;
+    use super::require_deal_access;
+    let mut state = super::super::integration_tests::moc_state();
+    std::sync::Arc::get_mut(&mut state)
+        .unwrap()
+        .config
+        .admin_emails = vec!["admin@example.test".into()];
+    let service = JobReadService::for_test("http://127.0.0.1:1".into());
+    // 担当の情報をまだ読めていない間は、管理者だけが通る
+    let r = require_deal_access(&state, &service, "100", "owner@example.test").await;
+    assert_eq!(r.unwrap_err().1, "deal_access_unknown");
+    assert!(
+        require_deal_access(&state, &service, "100", "admin@example.test")
+            .await
+            .is_ok()
+    );
+    owner_todo::set_snapshot_for_test(
+        &service,
+        &[
+            ("11", "見本 花子", "owner@example.test"),
+            ("12", "見本 太郎", "member@example.test"),
+        ],
+        &[("100", "11")],
+    )
+    .await;
+    for email in ["owner@example.test", "admin@example.test"] {
+        assert!(
+            require_deal_access(&state, &service, "100", email)
+                .await
+                .is_ok(),
+            "{email}"
+        );
+    }
+    let r = require_deal_access(&state, &service, "100", "member@example.test").await;
+    assert_eq!(r.unwrap_err().1, "deal_not_yours");
+}

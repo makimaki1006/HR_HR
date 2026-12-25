@@ -26,6 +26,10 @@ export function errorText(error: ApiError): string {
     switch (code) {
       case "consulting_tester_only":
         return "この画面は、いまは決まった人だけが使えます。";
+      case "deal_not_yours":
+        return "MTG の文字起こしを使えるのは、この案件の担当コンサルと管理者だけです。";
+      case "deal_access_unknown":
+        return "この案件の担当を確かめられませんでした。少し待ってからもう一度押してください。";
       case "invalid_record_id":
         return "取引の番号か URL を入れてください。";
       case "mtg_sheet_unavailable":
@@ -723,7 +727,7 @@ export function FixFromMtgScreen() {
         <p className="fm-lead">
           MTG
           の文字起こしから、求人のどこをどう直すかを、発言の引用つきで並べます。求人・媒体・HubSpot
-          には何も書きません。
+          には何も書きません。修正案を作れるのは、その案件の担当コンサルと管理者だけです。
         </p>
         <form
           className="fm-form"

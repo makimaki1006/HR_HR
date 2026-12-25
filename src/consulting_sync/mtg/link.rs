@@ -70,12 +70,12 @@ pub fn meeting_id(v: &str) -> String {
 static DL_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     rx(r"^(サブスク新規|サブスク継続[①-⑨0-9]*|分括払|分割[①-⑨0-9]*|【[^】]*】|新規|継続)[_＿]*")
 });
-static DL_CORP: LazyLock<Regex> = LazyLock::new(|| {
+pub(super) static DL_CORP: LazyLock<Regex> = LazyLock::new(|| {
     rx(
         r"株式会社|㈱|\(株\)|有限会社|㈲|\(有\)|合同会社|合資会社|一般社団法人|一般財団法人|公益社団法人|公益財団法人|医療法人社団|医療法人|社会福祉法人|学校法人|宗教法人|特定非営利活動法人|NPO法人|協同組合|事業協同組合|農業協同組合|生活協同組合",
     )
 });
-static DL_NOISE: LazyLock<Regex> =
+pub(super) static DL_NOISE: LazyLock<Regex> =
     LazyLock::new(|| rx(r#"[\s　_＿\-–—・,、。．.()（）\[\]【】「」『』:：/／\\|＋+*※〜~'"]"#));
 static LOCATION_TAIL: LazyLock<Regex> = LazyLock::new(|| {
     rx(
@@ -84,14 +84,14 @@ static LOCATION_TAIL: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Python の `deal_link.key_of`
-fn dl_key_of(name: &str) -> String {
+pub(super) fn dl_key_of(name: &str) -> String {
     let t = DL_PREFIX.replace(&nfkc(name), "").into_owned();
     let t = DL_CORP.replace_all(&t, "").into_owned();
     DL_NOISE.replace_all(&t, "").to_lowercase()
 }
 
 /// Python の `deal_link.key_core`
-fn key_core(k: &str) -> String {
+pub(super) fn key_core(k: &str) -> String {
     let mut k = k.to_string();
     loop {
         let next = LOCATION_TAIL.replace(&k, "").into_owned();
@@ -165,7 +165,7 @@ impl LDeal {
         }
     }
 
-    fn period(&self, day: &str) -> bool {
+    pub(super) fn period(&self, day: &str) -> bool {
         let (a, b) = (head10(&self.start), head10(&self.end));
         !a.is_empty() && !b.is_empty() && a.as_str() <= day && day <= b.as_str()
     }
@@ -385,7 +385,27 @@ impl Resolver {
         v.iter().map(|&i| &self.deals[i].key).collect()
     }
 
-    fn resolve(&self, m: &Meeting, hint: &str) -> Selection {
+    /// 過去に結び付いた会議を 1 件足す（同じ会議番号の次の会議を、同じ取引に当てるため）。
+    /// 夜の更新は前回の `CS_MTG` から作る。MTG の前の知らせは `CS_MTG実施日_Zoom由来` から作る。
+    pub fn push_history(
+        &mut self,
+        meeting_id: &str,
+        host_email: &str,
+        start_jst: &str,
+        uuid: &str,
+        deal_id: &str,
+    ) {
+        self.history.push(Hist {
+            meeting_id: meeting_id.to_string(),
+            host_email: host_email.to_string(),
+            start_jst: start_jst.to_string(),
+            uuid: uuid.to_string(),
+            deal_id: deal_id.to_string(),
+        });
+    }
+
+    /// 会議 1 件を取引に当てる。(選んだ取引の位置, 理由, 候補の位置)。`hint` は会社名の手がかり（無ければ空）。
+    pub fn resolve(&self, m: &Meeting, hint: &str) -> (Option<usize>, String, Vec<usize>) {
         let mid = meeting_id(&m.meeting_id);
         let mut room_shared = false;
         if let Some(ids) = self

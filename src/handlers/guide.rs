@@ -402,7 +402,7 @@ pub async fn api_guide() -> Response {
 mod tests {
     use super::*;
 
-    /// 旧 `build_guide_html()` (章データ化の前) の出力。分割前のソースから取り出した固定物。
+    /// 旧シェルの期待 HTML。ガイド本文の変更時は文言を合わせ、描画構造も比較する。
     const OLD_HTML: &str = include_str!("../../tests/fixtures/guide/old_tab_guide.html");
 
     fn unescape(s: &str) -> String {
@@ -491,7 +491,7 @@ mod tests {
 
     /// 章データ化の前後で HTML が一致する。
     #[test]
-    fn 分割前後でhtmlが一致する() {
+    fn 旧シェルのhtmlが期待値と一致する() {
         assert_eq!(normalize(OLD_HTML), normalize(&build_guide_html()));
     }
 
@@ -548,9 +548,12 @@ mod tests {
         assert_eq!(t.headers, vec!["知りたいこと", "見るべきタブ"]);
         assert!(t.wide_first_col);
         assert_eq!(t.rows.len(), 10);
-        assert_eq!(t.rows[0][0].spans[0].text, "この地域の求人市場の全体像");
-        assert_eq!(t.rows[0][1].spans[0].text, "📊 地域概況");
-        assert_eq!(t.rows[9][1].spans[0].text, "📈 トレンド → 外部比較");
+        assert_eq!(
+            t.rows[0][0].spans[0].text,
+            "地域の求人・賃金・人口の統計を見る"
+        );
+        assert_eq!(t.rows[0][1].spans[0].text, "調べる → 地域分析");
+        assert_eq!(t.rows[9][1].spans[0].text, "求人票作成");
     }
 
     /// 画像パスが実在する (static/guide/*.png)。

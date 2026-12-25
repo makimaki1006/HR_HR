@@ -14,3 +14,6 @@ pub use handlers::{
     regional_municipalities, regional_occupation, regional_population_pyramid,
     regional_wage_comparison, tab_regional_analysis,
 };
+
+#[cfg(test)]
+mod tests;

@@ -1208,10 +1208,7 @@ fn retraction(
 fn retraction_in(utterance: &str, mark: &str) -> Option<&'static str> {
     let u = norm(utterance);
     let m = norm(mark);
-    let tail = match u.find(&m).filter(|_| !m.is_empty()) {
-        Some(i) => &u[i + m.len()..],
-        None => return None,
-    };
+    let tail = &u[u.find(&m).filter(|_| !m.is_empty())? + m.len()..];
     RETRACT_WORDS
         .iter()
         .chain(REFUSE_WORDS.iter())
@@ -1746,7 +1743,7 @@ fn yen(n: u64) -> String {
     let d = n.to_string();
     let mut out = String::new();
     for (i, c) in d.chars().enumerate() {
-        if i > 0 && (d.len() - i) % 3 == 0 {
+        if i > 0 && (d.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);

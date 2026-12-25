@@ -134,6 +134,7 @@ impl JobReadService {
             body: body.into(),
             comparisons,
             location: (!location.is_empty()).then_some(location),
+            store: draft::store_from_env(shop),
         })
     }
 }

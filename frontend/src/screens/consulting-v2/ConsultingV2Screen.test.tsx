@@ -76,6 +76,30 @@ describe('コンサルKPI v2', () => {
     expect(cells[10]?.textContent).toContain('1.00'); // 1件あたりの接触回数
   });
 
+  it.each(['missing', 'ready'] as const)('接触記録の状態 %s を担当別・全社・週月の表に反映する', async (status) => {
+    const count = status === 'ready' ? 0 : null;
+    const unit = { periods: [{ label: '対象期間' }], rows: [{ consultant: '架空担当あお', cells: [{ deals: 3, avg: count, contacts: count }] }] };
+    const team = {
+      ...TEAM, meta: { ...TEAM.meta, zoom_status: status }, contact: { month: unit, week: unit },
+      status: { meta: { ...TEAM.status.meta, unknown: { no_contact: count } }, rows: TEAM.status.rows.map(r => ({ ...r, no_contact: count })) },
+      consultants: { rows: [{ consultant: '架空担当あお', contact_months: 6, contact_rate: count, contact_touched: count }] },
+    };
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(JSON.stringify(team), { headers: { 'Content-Type': 'application/json' } }))));
+    open('');
+    render(<ConsultingV2Screen />);
+    const table = await screen.findByRole('table', { name: '担当者ごとの状態' });
+    const tr = within(table).getByText('架空担当あお').closest('tr') as HTMLElement;
+    const cells = within(tr).getAllByRole('cell');
+    const expected = status === 'ready' ? '0' : '—';
+    expect(cells[5]?.textContent).toBe(expected);
+    expect(table.querySelector('tfoot tr')?.children[5]?.textContent).toBe(expected);
+    expect(cells[9]?.textContent).toContain(status === 'ready' ? '0.0%' : '対象 6 か月');
+    expect(cells[10]?.textContent).toContain(status === 'ready' ? '0.00' : '未取得');
+    fireEvent.click(screen.getByRole('button', { name: '週' }));
+    const trend = document.querySelector('details.cv2-more table');
+    expect(trend?.textContent).toContain(status === 'ready' ? '0/3件' : '—/3件');
+  });
+
   it('案件一覧が担当で絞れ、実取引 ID の案件管理リンクが相対 URL になる', async () => {
     open('?view=board&c=架空担当みどり');
     render(<ConsultingV2Screen />);

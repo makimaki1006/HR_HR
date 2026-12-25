@@ -178,7 +178,54 @@ fn summary_json(sh: &SheetData, row: usize) -> Value {
         "n_utterances": opt_num(g("n_utterances")).map(|v| v as i64),
         "model": text(g("model")),
         "generated_at": text(g("generated_at")),
+        // 要約を作れなかった通話だけ、文字起こし全文が入る（画面は折りたたんで出す）。
+        // 古いシートには列が無いので、読めなければ null（`get` は列が無ければ空を返す）。
+        // 顧客の話そのものなので、電話番号・住所・メール・名前などは応募の自由記述と同じ決まりで伏せる。
+        // 返す前に、見ている人が担当か管理者でなければ [`gate_transcripts`] で外す。
+        "transcript": text(&super::transcript_mask::mask_transcript(g("transcript"))),
     })
+}
+
+/// 議事の「次回までの約束」（`抽出.yakusoku`）。やること・だれ（原文）・期限（原文）。読めなければ空。
+fn promises_of(raw: &str) -> Value {
+    let v: Value = serde_json::from_str(raw.trim()).unwrap_or(Value::Null);
+    let s = |x: &Value, k: &str| {
+        x.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    Value::Array(
+        v.get("yakusoku")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|x| !s(x, "task").is_empty())
+            .map(|x| json!({"task": s(x, "task"), "owner": s(x, "owner"), "due": s(x, "due")}))
+            .collect(),
+    )
+}
+
+/// 議事の「今回決めた打ち手」（`抽出.shisaku`）。要約・原文の引用・話した側。引用の番号が有効なものだけ。
+fn decided_of(raw: &str) -> Value {
+    let v: Value = serde_json::from_str(raw.trim()).unwrap_or(Value::Null);
+    let s = |x: &Value, k: &str| {
+        x.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    Value::Array(
+        v.get("shisaku")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|x| !s(x, "point").is_empty() && s(x, "番号") == "有効")
+            .map(|x| json!({"point": s(x, "point"), "quote": s(x, "quote"), "side": s(x, "話者の側")}))
+            .collect(),
+    )
 }
 
 /// 付け先の数え上げ。`moved_in` と、この取引に付いているが契約期間の外（`moved_out`・`ambiguous`・`outside`）。
@@ -365,6 +412,8 @@ pub fn build_deal_detail(
             json!({
                 "kind": "mtg", "date": day.to_string(), "time": time,
                 "fact": true, "source_label": "Zoom 録画（事実）",
+                // 案件管理の「過去の連絡」の行と結ぶ番号
+                "recording_id": text(g("録画UUID")),
                 "subject": text(g("件名")), "host": text(g("ホスト氏名")),
                 "minutes": opt_num(g("所要分")),
                 "mtg_type": text(g("MTG種別")),
@@ -375,6 +424,11 @@ pub fn build_deal_detail(
                 // 取引への結び付けの確かさ（録画そのものではなく、この取引の録画だという点）
                 "link_certainty": text(link_certainty), "link_reason": text(g("紐づけの理由")),
                 "attach": attach,
+                // 録画の番号（元の記録へのリンク用）と、議事の「次回までの約束」「決めた打ち手」の中身。
+                // MTG の前の知らせ（`job_copy_live::listings::tools::mtg_reminder`）が使う
+                "uuid": text(g("録画UUID")),
+                "promises": promises_of(g("抽出")),
+                "decided": decided_of(g("抽出")),
             }),
         ));
     }
@@ -467,7 +521,7 @@ pub fn build_deal_detail(
         events.push((day, g("送信日時（JST）").get(11..).unwrap_or_default().to_string(), kind_rank("email"), format!("a{i:06}"), json!({
             "kind": "email", "date": day.to_string(), "time": time, "fact": true,
             "source_label": "メール", "direction": text(g("向き")), "mail_type": text(g("種類")),
-            "subject": text(g("件名")),
+            "subject": text(g("件名")), "mail_id": text(mail_id),
             "zoom_held_time": if g("zoom_meeting_id").trim().is_empty() { None } else { hhmm(g("zoom_held")) },
             "attach": attach,
         })));
@@ -590,7 +644,8 @@ pub fn build_deal_detail(
         if transcript {
             n_tr += 1;
         }
-        if !sj.is_null() {
+        // 要約を作れなかった通話（文字起こしだけの行）は「要約できた」に数えない
+        if sj["summary"].as_str().is_some() {
             n_sum += 1;
         }
         count_attach(&attach, &mut n_moved_in, &mut n_outside);
@@ -724,7 +779,7 @@ pub fn build_deal_detail(
             // 取引への結び付けの確度が「高」ではない録画 MTG
             "mtg_link_not_high": n_mtg_link_not_high,
             "mtg_moved_in": n_mtg_moved_in, "mtg_outside": n_mtg_outside,
-            "zoom_mtg": n_zoom, "zoom_moved_in": n_zoom_moved_in, "zoom_outside": n_zoom_outside,
+            "zoom_mtg": sheets.contact_count(n_zoom), "zoom_moved_in": n_zoom_moved_in, "zoom_outside": n_zoom_outside,
             "email": n_email, "email_kinds": email_kinds.iter().map(|(k,n)| json!({"kind": k, "n": n})).collect::<Vec<_>>(),
             "email_moved_in": n_email_moved_in, "email_outside": n_email_outside,
             "mail_mtg": n_mail,
@@ -739,4 +794,50 @@ pub fn build_deal_detail(
         },
         "events": events.into_iter().map(|e| e.4).collect::<Vec<_>>(),
     })
+}
+
+/// 全文を読めない人に返すときの、全文の代わりの一言。
+pub const TRANSCRIPT_LIMITED_NOTE: &str =
+    "文字起こしの全文は、この案件の担当と管理者だけが読めます。";
+
+/// 電話の文字起こしの全文を、読める人（その案件の担当と管理者）のときだけ残す。
+/// ほかの人には全文を null にし、全文があったことと [`TRANSCRIPT_LIMITED_NOTE`] だけを返す。
+pub(crate) fn gate_transcripts(
+    v: &mut Value,
+    access: crate::handlers::job_copy_live::deal_access::DealAccess,
+) {
+    let full = access.is_full();
+    v["meta"]["transcript_access"] = json!(if full { "full" } else { "limited" });
+    if full {
+        return;
+    }
+    let Some(events) = v["events"].as_array_mut() else {
+        return;
+    };
+    for event in events {
+        let summary = &mut event["summary"];
+        if summary.get("transcript").is_some_and(|t| !t.is_null()) {
+            summary["transcript"] = Value::Null;
+            summary["transcript_note"] = json!(TRANSCRIPT_LIMITED_NOTE);
+        }
+    }
+}
+
+/// メールの件名を、その案件の担当と管理者のときだけ残す（応募者の名前が入ることがあるため）。
+/// 応募者あてのメールの印はシートに無く、件名だけでは見分けきれないので、メールは全部外す
+/// （案件管理の「過去の連絡」と同じ。`contact_links::SUBJECT_RULE`）。
+/// ほかの人には件名を null にし、外したことだけを `subject_hidden` で返す（件名があったかは伝えない）。
+pub(crate) fn gate_subjects(
+    v: &mut Value,
+    access: crate::handlers::job_copy_live::deal_access::DealAccess,
+) {
+    if access.is_full() {
+        return;
+    }
+    for event in v["events"].as_array_mut().into_iter().flatten() {
+        if event["kind"] == "email" {
+            event["subject"] = Value::Null;
+            event["subject_hidden"] = json!(true);
+        }
+    }
 }

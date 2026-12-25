@@ -102,6 +102,7 @@ mod tests {
             .expect("SalaryCheckResponse");
         crate::handlers::job_copy_live::ask::export_ts(&cfg);
         crate::handlers::job_copy_live::fix_from_mtg::export_ts(&cfg);
+        crate::handlers::job_copy_live::mtg_reminder::export_ts(&cfg);
         AppPingResponse::export_all(&cfg).expect("AppPingResponse の TS 型を書き出せない");
         crate::handlers::crm_metadata::CrmMetadataResponse::export_all(&cfg)
             .expect("CrmMetadataResponse の TS 型を書き出せない");
@@ -168,6 +169,8 @@ mod tests {
         crate::portal::admin::PortalAdminStatus::export_all(&cfg).unwrap();
         crate::portal::mail_grant::PortalAdminMail::export_all(&cfg).unwrap();
         crate::crm::applicant_calendar::routes::ApplicantCalendarStatus::export_all(&cfg).unwrap();
+        crate::deal_note::holds::DealNoteHolds::export_all(&cfg).unwrap();
+        crate::deal_note::holds::DealNoteHoldCandidates::export_all(&cfg).unwrap();
         crate::portal::admin::PortalAdminCustomers::export_all(&cfg).unwrap();
         crate::portal::admin::PortalAdminCustomerDetail::export_all(&cfg).unwrap();
         crate::portal::admin::PortalAdminProbe::export_all(&cfg).unwrap();

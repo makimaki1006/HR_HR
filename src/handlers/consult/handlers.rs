@@ -457,7 +457,9 @@ async fn build_consult_input(
                             if normalized_target.chars().count() < 2 {
                                 return (c, false);
                             }
-                            let candidates = search_companies(sn, &normalized_target);
+                            let Ok(candidates) = search_companies(sn, &normalized_target) else {
+                                return (c, false);
+                            };
                             let matched = candidates
                                 .iter()
                                 .find(|row| {
@@ -468,7 +470,9 @@ async fn build_consult_input(
                                 .filter(|cn| !cn.is_empty());
                             let mut matched_any = false;
                             if let Some(corporate_number) = matched {
-                                if let Some(detail) = fetch_company_detail(sn, &corporate_number) {
+                                if let Ok(Some(detail)) =
+                                    fetch_company_detail(sn, &corporate_number)
+                                {
                                     c.employee_count = get_f64_opt(&detail, "employee_count")
                                         .map(|v| v as i64)
                                         .filter(|v| *v > 0);

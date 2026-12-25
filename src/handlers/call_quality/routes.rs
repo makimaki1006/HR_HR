@@ -988,13 +988,35 @@ where
     Ok((q, ignored))
 }
 
-async fn p7_browse(Json(body): Json<serde_json::Value>) -> Result<Response, CqError> {
+/// 見ている人が管理者か（CRM と同じ判定）。データブラウザでメールの件名と電話の文字起こしの全文を見せる相手を決める。
+async fn viewer_is_admin(state: &AppState, session: &Session) -> bool {
+    use crate::crm::rbac;
+    let email: Option<String> = session.get(SESSION_USER_KEY).await.ok().flatten();
+    let Some(email) = email.filter(|e| !e.trim().is_empty()) else {
+        return false;
+    };
+    let lookup = rbac::lookup_role(
+        state,
+        &rbac::global_role_cache(),
+        &email,
+        std::time::Instant::now(),
+    )
+    .await;
+    rbac::finalize_role(lookup, &email, &state.config.admin_emails).is_admin()
+}
+
+async fn p7_browse(
+    axum::extract::State(app): axum::extract::State<Arc<AppState>>,
+    session: Session,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Response, CqError> {
     let s = cq()?;
+    let admin = viewer_is_admin(&app, &session).await;
     let (q, ignored) = from_json_body::<tabs::p7_data_browser::BrowseQuery>("p7", body)?;
     finish(
         "p7",
         ignored,
-        tabs::p7_data_browser::handle_browse(&s.store, &s.client, q).await,
+        tabs::p7_data_browser::handle_browse(&s.store, &s.client, q, admin).await,
     )
 }
 
@@ -1005,11 +1027,14 @@ async fn p7_browse(Json(body): Json<serde_json::Value>) -> Result<Response, CqEr
 /// 生の CSV を流すとこれが落ちて「上限で切ったこと」が伝わらなくなる（約束3）。
 /// ダウンロードは画面側で Blob 化してもらう。
 async fn p7_export(
+    axum::extract::State(app): axum::extract::State<Arc<AppState>>,
+    session: Session,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<tabs::p7_data_browser::CsvExport>, CqError> {
     let s = cq()?;
+    let admin = viewer_is_admin(&app, &session).await;
     let (q, ignored) = from_json_body::<tabs::p7_data_browser::ExportQuery>("p7", body)?;
-    tabs::p7_data_browser::handle_export(&s.store, &s.client, q)
+    tabs::p7_data_browser::handle_export(&s.store, &s.client, q, admin)
         .await
         .map(|mut c| {
             c.ignored_params = ignored;
@@ -1020,13 +1045,18 @@ async fn p7_export(
         .map_err(|e| CqError::from_anyhow("p7", e))
 }
 
-async fn p7_chart(Json(body): Json<serde_json::Value>) -> Result<Response, CqError> {
+async fn p7_chart(
+    axum::extract::State(app): axum::extract::State<Arc<AppState>>,
+    session: Session,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Response, CqError> {
     let s = cq()?;
+    let admin = viewer_is_admin(&app, &session).await;
     let (q, ignored) = from_json_body::<tabs::p7_data_browser::ChartQuery>("p7", body)?;
     finish(
         "p7",
         ignored,
-        tabs::p7_data_browser::handle_chart(&s.store, &s.client, q).await,
+        tabs::p7_data_browser::handle_chart(&s.store, &s.client, q, admin).await,
     )
 }
 

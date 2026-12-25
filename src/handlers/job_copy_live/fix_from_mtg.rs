@@ -202,6 +202,26 @@ async fn allow(
     Ok(email)
 }
 
+/// MTG の文字起こし（発言の全文）を使えるのは、その案件の担当コンサルと管理者だけ（ADR-046。電話の文字起こし・
+/// 連絡の本文と同じ判定 `deal_access`）。テスターであることに加えて確かめる。担当の情報をまだ読めていないときは管理者だけを通す。
+async fn require_deal_access(
+    state: &AppState,
+    service: &JobReadService,
+    deal: &str,
+    email: &str,
+) -> Result<(), ReadError> {
+    match super::deal_access::deal_access_with(state, Some(service), deal, email).await {
+        super::deal_access::DealAccess::Full => Ok(()),
+        super::deal_access::DealAccess::Limited => {
+            Err(ReadError(StatusCode::FORBIDDEN, "deal_not_yours"))
+        }
+        super::deal_access::DealAccess::Unknown => Err(ReadError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "deal_access_unknown",
+        )),
+    }
+}
+
 fn no_store(v: impl Serialize) -> Response {
     ([(header::CACHE_CONTROL, "private, no-store")], Json(v)).into_response()
 }
@@ -250,9 +270,11 @@ async fn run(
     headers: HeaderMap,
     Json(body): Json<RunBody>,
 ) -> Result<Response, ReadError> {
-    allow(&state, &access, &session, &headers).await?;
+    let email = allow(&state, &access, &session, &headers).await?;
     valid_id(&body.deal_id)?;
     let service = listings::service(&access)?;
+    // 覚えた結果を返す前にも確かめる（ほかの人が作った結果を、担当でない人に見せない）
+    require_deal_access(&state, service, &body.deal_id, &email).await?;
     let key = (body.deal_id.clone(), body.uuid.clone());
     if !body.fresh {
         let mut cache = CACHE.lock().expect("cache");
@@ -866,6 +888,7 @@ async fn handoff(
         return Err(ReadError(StatusCode::BAD_REQUEST, "changes_invalid"));
     }
     let service = listings::service(&access)?;
+    require_deal_access(&state, service, &body.deal_id, &email).await?;
     let deals_of = service
         .association_map("0-420", std::slice::from_ref(&body.listing_id), "deals")
         .await?;

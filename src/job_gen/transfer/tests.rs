@@ -1,6 +1,7 @@
 //! 例の求人はすべて作り物。
 use super::candidate::Seen;
 use super::*;
+use crate::job_gen::rikurozi as media;
 
 fn ng() -> NgRules {
     super::super::handlers::load_ng_rules().unwrap()
@@ -394,14 +395,14 @@ fn rikurozi_uses_the_54_columns_and_never_publishes_by_itself() {
     let file = export("rikurozi", "csv", &values).unwrap();
     let mut csv = csv::Reader::from_reader(&file.bytes[3..]);
     let head = csv.headers().unwrap().clone();
-    assert!(head.iter().eq(rikurozi_media::MEDIA_COLUMNS));
+    assert!(head.iter().eq(media::MEDIA_COLUMNS));
     let record = csv.records().next().unwrap().unwrap();
     for key in values.keys() {
         let at = head.iter().position(|h| h == key).expect("列にある項目");
         assert_eq!(record[at].replace("\r\n", "\n"), values[key], "{key}");
     }
     // 店舗一覧があればその値を使い、日付に化けた番地は知らせる。
-    s.store = Some(rikurozi_media::Store {
+    s.store = Some(media::Store {
         name: "見本センター_12".into(),
         zip: "1234567".into(),
         prefecture: "千葉県".into(),
@@ -419,14 +420,14 @@ fn rikurozi_uses_the_54_columns_and_never_publishes_by_itself() {
 fn the_store_list_is_read_in_the_exported_encoding() {
     let text = "店舗id,店舗名,郵便番号,都道府県,市区町村,町名,番地\n7,見本店,30029,北海道,見本市,見本町,1-2\n";
     let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode(text);
-    let found = rikurozi_media::find_store(&bytes, "7").unwrap().unwrap();
+    let found = media::find_store(&bytes, "7").unwrap().unwrap();
     assert_eq!(
         (found.name.as_str(), found.banchi.as_str()),
         ("見本店", "1-2")
     );
     // 書き出しで落ちた頭の 0 を戻す。
-    assert_eq!(rikurozi_media::zip(&found.zip), "003-0029");
-    assert!(rikurozi_media::find_store(&bytes, "8").unwrap().is_none());
+    assert_eq!(media::zip(&found.zip), "003-0029");
+    assert!(media::find_store(&bytes, "8").unwrap().is_none());
 }
 
 /// 元の求人のどの列も、値か要確認の文のどこかに必ず出る（黙って落ちない）。
@@ -836,7 +837,7 @@ fn rikurozi_keeps_the_pay_conditions_and_adds_nothing() {
 fn rikurozi_asks_about_store_and_employment_differences() {
     let mut s = source();
     s.row.insert("雇用形態".into(), "職業紹介（正社員）".into());
-    s.store = Some(rikurozi_media::Store {
+    s.store = Some(media::Store {
         name: "見本モール109".into(),
         prefecture: "東京都".into(),
         city: "見本区".into(),

@@ -71,6 +71,8 @@ pub const KNOWN_SCREENS: &[&str] = &[
     "ask",
     // 2026-12-24: MTG の文字起こしから求人の修正案 (/app/fix-from-mtg)。データは /api/fix-from-mtg/* がテスターにだけ返す
     "fix-from-mtg",
+    // 2026-12-24: MTG の前に、前回までに決まったことを見る画面 (/app/mtg-reminder)。データは /api/mtg-reminder がテスターにだけ返す
+    "mtg-reminder",
 ];
 
 /// 注記ページの見出し。テストと E2E が文言で判定する。

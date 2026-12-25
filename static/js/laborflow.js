@@ -310,29 +310,52 @@
         dlBtn.className = "px-2 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white disabled:bg-slate-700 disabled:text-slate-500 disabled:cursor-not-allowed";
         dlBtn.textContent = "選択した企業をCSVダウンロード";
         dlBtn.disabled = true;
-        dlBtn.onclick = function() {
+        var dlStatus = document.createElement("span");
+        dlStatus.setAttribute("role", "status");
+        dlStatus.className = "text-amber-300";
+        var downloading = false;
+        dlBtn.onclick = async function() {
           var checked = Array.prototype.slice
             .call(document.querySelectorAll(".jm-comp-chk:checked"))
             .map(function(el) { return el.value; })
             .filter(Boolean);
           if (checked.length === 0) return;
           var url = "/api/company/bulk-csv?corps=" + encodeURIComponent(checked.join(","));
-          // 新規タブでダウンロード
-          var a = document.createElement("a");
-          a.href = url;
-          a.download = "companies_compare.csv";
-          document.body.appendChild(a);
-          a.click();
-          document.body.removeChild(a);
+          downloading = true;
+          dlBtn.disabled = true;
+          dlStatus.textContent = "CSVを取得しています…";
+          try {
+            var response = await fetch(url);
+            if (!response.ok || !/^text\/csv\b/i.test(response.headers.get("Content-Type") || "")) {
+              dlStatus.textContent = response.status === 404 ? "選択した企業が見つかりません。選択を確認してください。"
+                : "企業データベースからCSVを取得できませんでした。もう一度ダウンロードしてください。";
+              return;
+            }
+            var objectUrl = URL.createObjectURL(await response.blob());
+            var a = document.createElement("a");
+            a.href = objectUrl;
+            a.download = "companies_compare.csv";
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(function() { URL.revokeObjectURL(objectUrl); }, 1000);
+            dlStatus.textContent = "";
+          } catch (error) {
+            dlStatus.textContent = "CSVの通信に失敗しました。もう一度ダウンロードしてください。";
+          } finally {
+            downloading = false;
+            updateBulkUI();
+          }
         };
         bulkBar.appendChild(selInfo);
         bulkBar.appendChild(dlBtn);
+        bulkBar.appendChild(dlStatus);
         tableEl.appendChild(bulkBar);
 
         function updateBulkUI() {
           var n = document.querySelectorAll(".jm-comp-chk:checked").length;
           selInfo.textContent = n + " \u793e\u9078\u629e\u4e2d"; // 社選択中
-          dlBtn.disabled = n === 0;
+          dlBtn.disabled = downloading || n === 0;
         }
 
         // テーブル構築（DOM API使用、XSS安全）

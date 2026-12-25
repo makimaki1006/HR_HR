@@ -130,6 +130,15 @@ fn phones_and_mails_are_masked_and_never_a_deal_number() {
         ("81-90-1234-5678 の応募", "5678"),
         ("hanako @ example.invalid の応募", "invalid"),
         ("花子@example.invalid の応募", "invalid"),
+        ("090、1234、5678 の応募", "5678"),
+        ("090：1234：5678 の応募", "5678"),
+        ("090の1234の5678 の応募", "5678"),
+        ("〇九〇一二三四五六七八 の応募", "六七八"),
+        ("〇九〇ー一二三四ー五六七八 の応募", "六七八"),
+        ("hanako(at)example.invalid の応募", "invalid"),
+        ("hanako【at】example【dot】invalid の応募", "invalid"),
+        ("hanakoアットマークexample.invalid の応募", "invalid"),
+        ("hanako at example dot invalid の応募", "invalid"),
     ] {
         let sent = words::masked(q);
         assert!(!sent.contains(secret) && !sent.contains('@'), "{sent}");
@@ -145,6 +154,10 @@ fn phones_and_mails_are_masked_and_never_a_deal_number() {
         "2026.12.01から2026.12.10",
         "01/10/2026 の応募",
         "819012345678901",
+        "事務、製造、10月、11月、12月の応募",
+        "09:00、10:00、12:00の応募",
+        "一二三四五六七八九〇",
+        "アットホームな職場の応募",
     ] {
         assert!(!words::has_contact(q), "{q}");
     }
@@ -323,6 +336,16 @@ fn occupations_are_trimmed_and_taken_one_at_a_time() {
     assert!(r.query.is_none() && r.message.contains("1 つずつ"));
 }
 
+/// 「機械の運転」は、後ろの「運転」だけにしてドライバーを数えない。
+#[test]
+fn operating_machines_is_not_driving() {
+    let r = read(
+        "機械の運転で応募が来ている求人は？",
+        json!({"kind":"applied","occupation":"機械の運転"}),
+    );
+    assert_eq!(applied(&r).occupation.as_deref(), Some("機械の運転"));
+}
+
 /// 会社を言い表した言葉は会社名にせず、名前の中の県では絞らない。
 #[test]
 fn descriptions_are_not_company_names() {
@@ -351,6 +374,84 @@ fn descriptions_are_not_company_names() {
     assert!(applied(&r).prefecture.is_empty() && r.unused.is_empty());
 }
 
+/// 県名のすぐ後ろに使えない言葉が続いたら、県で数えずに聞く。聞き返した書き方なら、どちらでも答える。
+#[test]
+fn a_prefecture_followed_by_an_unknown_word_is_asked_back() {
+    let q = "大阪見本製作所の応募は？";
+    for reading in [
+        json!({"kind":"applied","prefecture":["大阪府"]}),
+        json!({"kind":"applied","prefecture":["大阪府"],"unused":["見本製作所"]}),
+        json!({"kind":"applied","prefecture":["大阪府"],"company":"見本製作所"}),
+        json!({"kind":"applied","prefecture":["大阪府"],"occupation":"見本製作所"}),
+    ] {
+        let r = read(q, reading.clone());
+        assert!(
+            r.query.is_none() && r.message.contains("会社名ですか"),
+            "{reading} {r:?}"
+        );
+        assert_eq!(
+            r.examples,
+            ["会社「大阪見本製作所」の応募は?", "大阪府の応募は?"]
+        );
+        let again = read(&r.examples[0], reading);
+        assert_eq!(applied(&again).company.as_deref(), Some("大阪見本製作所"));
+        assert!(applied(&again).prefecture.is_empty(), "{again:?}");
+    }
+    // 言葉が離れているとき・場所の言い方・職種は、今までどおり県で数える。
+    for (q, reading) in [
+        (
+            "大阪 未経験歓迎の応募は？",
+            json!({"kind":"applied","prefecture":["大阪府"],"unused":["未経験歓迎"]}),
+        ),
+        (
+            "大阪市内の応募は？",
+            json!({"kind":"applied","prefecture":["大阪府"]}),
+        ),
+        (
+            "大阪市北区の応募は？",
+            json!({"kind":"applied","prefecture":["大阪府"]}),
+        ),
+        (
+            "大阪市中央区周辺の応募は？",
+            json!({"kind":"applied","prefecture":["大阪府"],"unused":["市中央区周辺"]}),
+        ),
+        (
+            "大阪空港の応募は？",
+            json!({"kind":"applied","prefecture":["大阪府"]}),
+        ),
+        (
+            "大阪製造の応募は？",
+            json!({"kind":"applied","prefecture":["大阪府"],"occupation":"製造"}),
+        ),
+    ] {
+        assert_eq!(applied(&read(q, reading)).prefecture, ["大阪府"], "{q}");
+    }
+    for (place, prefecture) in [
+        ("東京都心", "東京都"),
+        ("東京港区", "東京都"),
+        ("福岡空港", "福岡県"),
+        ("福岡博多", "福岡県"),
+    ] {
+        let r = read(
+            &format!("{place}で応募が来ている求人は？"),
+            json!({"kind":"applied","prefecture":[prefecture]}),
+        );
+        assert_eq!(applied(&r).prefecture, [prefecture], "{place}");
+        assert!(!r.unused.is_empty(), "{place}");
+    }
+    // 場所の言葉で始まっても、会社名らしければ聞く。
+    let r = read(
+        "福岡空港見本の応募は？",
+        json!({"kind":"applied","prefecture":["福岡県"]}),
+    );
+    assert!(r.query.is_none() && r.message.contains("福岡空港見本"));
+    let r = read(
+        "大阪営業の応募は？",
+        json!({"kind":"applied","prefecture":["大阪府"],"occupation":"大阪営業"}),
+    );
+    assert_eq!(applied(&r).occupation.as_deref(), Some("営業"));
+}
+
 /// 0 件のときは、使った条件と、1 つ外した数を並べる。
 #[test]
 fn an_empty_answer_shows_what_was_used() {
@@ -367,6 +468,21 @@ fn an_empty_answer_shows_what_was_used() {
     assert!(text.contains("使った条件は、職種「見本」・会社名「架空」です"));
     assert!(text.contains("職種「見本」を外すと 1,200求人・2,400応募"));
     assert!(!text.contains("会社名「架空」を外すと"));
+    let none = applied_sentences(&AppliedAnswer {
+        company_applications: Some(0),
+        ..Default::default()
+    });
+    assert_eq!(none, ["この会社への応募はありません。"]);
+    let told = |machine_listings| {
+        from_applied(AppliedAnswer {
+            machine_listings,
+            ..Default::default()
+        })
+        .sentences
+        .concat()
+    };
+    assert!(told(3).contains("運転の求人（3求人）は含めていません"));
+    assert!(!told(0).contains("含めていません"));
 }
 
 /// 期間は質問の文からコードが決める。`None` は、使えなかった条件に出して、期間を使わない。
