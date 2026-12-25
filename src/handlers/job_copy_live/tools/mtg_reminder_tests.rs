@@ -95,6 +95,30 @@ fn だれがやるかを決める() {
 fn 主語でだれかを決め_社外の人の名前は伏せる() {
     let internal = Internal::new(["架空 太郎", "見本 花子"]);
     assert_eq!(who_of_sentence("架空が資料を送る", &internal), Who::Ours);
+    for (text, want) in [
+        ("顧客に電話し、折り返しを待つ", Who::Ours),
+        ("顧客に資料を送ってもらう", Who::Customer),
+        ("顧客による確認の時期に合わせる", Who::Customer),
+        ("顧客が不在の場合はメールする", Who::Unknown),
+        ("顧客が不在の場合は、自社が翌日に電話する", Who::Ours),
+        ("顧客は応募が来た場合に連絡する", Who::Customer),
+    ] {
+        assert_eq!(who_of_sentence(text, &internal), want, "{text}");
+    }
+    assert_eq!(
+        mask_names(
+            "ミーティングID：123 4567 8901、パスコード: a1b2C3。パスワードは17時以降に確かめる",
+            &internal
+        ),
+        "ミーティングID：（伏せました）、パスコード: （伏せました）。パスワードは17時以降に確かめる"
+    );
+    assert_eq!(
+        mask_names(
+            "https://example.zoom.us/j/1234567890?pwd=abc を送る",
+            &internal
+        ),
+        "（Zoom の URL） を送る"
+    );
     assert_eq!(
         who_of_sentence("自社（見本）が求人票を直す", &internal),
         Who::Ours

@@ -688,6 +688,13 @@ static OURS_ACTOR: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("regex")
 });
+/// 「顧客が不在の場合は」のような条件の部分。する人を言っていないので、「だれ」を見る前に除く。
+static CUSTOMER_CONDITION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:顧客|先方|お客様|お客さま|クライアント|相手)(?:の担当者|担当者|様|側)?が[^、。]{0,15}?(?:場合|なら|とき)(?:に)?(?:は)?、?",
+    )
+    .expect("regex")
+});
 /// お客様が、される側（「顧客へ連絡する」「顧客と相談する」）。
 static CUSTOMER_OBJECT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:顧客|先方|お客様|お客さま|クライアント)(?:様|側|の担当者|担当者)?(?:に|へ|と)")
@@ -700,6 +707,7 @@ static CUSTOMER_OBJECT: LazyLock<Regex> = LazyLock::new(|| {
 /// 3. お客様がされる側にだけ出てくる文（「顧客へ連絡する」）は弊社。それでも決められなければ不明。
 pub(crate) fn who_of_sentence(s: &str, internal: &Internal) -> Who {
     let t = s.nfkc().collect::<String>();
+    let t = CUSTOMER_CONDITION.replace_all(&t, "");
     let t = t.trim();
     let ours_act = OURS_ACTOR.is_match(t) || internal.acts(t);
     let customer_act = CUSTOMER_ACTOR.is_match(t);
@@ -738,7 +746,17 @@ pub(crate) fn who_of_sentence(s: &str, internal: &Internal) -> Who {
     }
     let head: String = t.chars().take(30).collect();
     let starts = |ws: &[&str]| ws.iter().any(|w| head.starts_with(w));
-    if starts(&customer_words) {
+    // 「顧客に電話し、折り返しを待つ」は弊社がすること。「顧客に送ってもらう」はお客様がすること。
+    let to_customer = CUSTOMER_OBJECT.find(&head).is_some_and(|m| {
+        // 「顧客による確認」の「に」は、される側の言い方ではない。
+        m.start() == 0
+            && !["よる", "より", "よって"]
+                .iter()
+                .any(|w| head[m.end()..].starts_with(w))
+    }) && !["もらう", "もらい", "いただく", "いただき", "依頼済"]
+        .iter()
+        .any(|w| t.contains(w));
+    if starts(&customer_words) && !to_customer {
         return Who::Customer;
     }
     if starts(&ours_words) {
@@ -942,7 +960,9 @@ fn not_honorific(suffix: &str, next: Option<char>) -> bool {
 /// 電話の要約・議事・メールの件名・Zoom の予定の件名には応募者の名前が入ることがあり、
 /// 顧客の担当者と見分けられないので、どちらも伏せる。
 /// 社員の姓名がそのまま一致するときだけ伏せない（姓だけだと応募者・顧客の人と重なるので伏せる）。
+/// Zoom の会議番号・パスコードも伏せる（知っていれば会議に入れるため）。
 pub(crate) fn mask_names(text: &str, internal: &Internal) -> String {
+    let text = &mask_codes(text);
     // かっこの中は「・」「、」で分け、数字の無い分（年齢などでない分）を伏せる（「応募者（〇〇・28歳）」）。
     let text = PERSON_PAREN.replace_all(text, |c: &regex::Captures| {
         let inner = &c[2];
@@ -1004,6 +1024,30 @@ pub(crate) fn mask_names(text: &str, internal: &Internal) -> String {
         })
         .into_owned();
     mask_bare_names(&text, internal)
+}
+
+/// 会議番号・パスコード・パスワードの値と、Zoom の URL を伏せる。
+fn mask_codes(text: &str) -> String {
+    static URL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)https?://[a-z0-9.\-]*zoom\.(?:us|com)/[!-~]*").expect("regex")
+    });
+    static CODE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)(パスコード|パスワード|passcode|(?:ミーティング|会議|zoom|meeting)[ 　]?id|会議番号)",
+            r"([ 　]*(?:は|が|[:：=「（(])?[ 　「]*)([0-9a-z][!-~]*(?:[ 　][0-9]{3,5})*)",
+        ))
+        .expect("regex")
+    });
+    let text = URL.replace_all(text, "（Zoom の URL）");
+    CODE.replace_all(&text, |c: &regex::Captures| {
+        // 「パスワードは AirWork の画面で」「パスワードは17時以降に」は値ではない。
+        if c[3].len() >= 4 && c[3].chars().any(|ch| ch.is_ascii_digit()) {
+            format!("{}{}（伏せました）", &c[1], &c[2])
+        } else {
+            c[0].to_string()
+        }
+    })
+    .into_owned()
 }
 
 /// 応募者の話をしている文（`APPLICANT_TALK`）の中の、敬称の無い姓名を伏せる（「応募者の進捗を確かめ、〇〇〇〇の寮を検討した」）。

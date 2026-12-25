@@ -216,8 +216,9 @@ function Table({
                     {i.row.counts}
                     <small>前 {i.row.period}</small>
                     {i.small && <small>件数が少ない</small>}
+                    {i.row.no_live && <small>掲載中の求人が無い</small>}
                   </td>
-                  <td className="pro-nowrap">{i.row.since ?? "—"}</td>
+                  <td className="pro-nowrap">{i.row.since ?? "はっきりしない"}</td>
                   <td>{i.row.peer ?? "—"}</td>
                   <td>
                     <span className="pro-nowrap">
@@ -431,7 +432,7 @@ function Ready({ data }: { data: ProactiveResponse }) {
       <details className="pro-fold pro-section">
         <summary>
           もともと件数が少ない案件（前の 8 週が 4〜7 件で直近 0 件:{" "}
-          {num(few.length)}件・12 週とも 0 件: {num(data.zero)}件）
+          {num(few.length)}件・12 週とも 0 件: 全員で {num(data.zero)}件）
         </summary>
         <p className="pro-note">
           件数が少ないので、偶然のこともあります。数だけを並べています。

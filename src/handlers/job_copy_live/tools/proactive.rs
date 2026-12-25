@@ -106,6 +106,8 @@ pub(crate) struct ProactiveRow {
     pub(crate) peer: Option<String>,
     /// 最後に手を打った日（M/D）。
     pub(crate) last_action: Option<String>,
+    /// 掲載中の求人が 1 件も無い。
+    pub(crate) no_live: bool,
     /// この欄に入る理由（「12/3 に手を打ってから 3 週を過ぎても減ったまま」など）。
     pub(crate) reason: Option<String>,
     pub(crate) next_action: Option<String>,
@@ -1383,6 +1385,7 @@ pub(super) fn assemble_with(
                 since: since_text.clone(),
                 peer: peer_short,
                 last_action: last.map(md),
+                no_live: !rows.iter().any(|i| is_live(&records[*i])),
                 reason,
                 next_action: next.clone(),
                 expires: expires.clone(),
