@@ -212,6 +212,13 @@ impl Extras {
             }
         }
         if let Some(prev) = prev {
+            // 前の夜に外した組があったのに 0 行になった (状態の行数も 0 と書かれた) ときは、外した組が表に戻るので書かない
+            let cut_before = prev.get("excluded").and_then(Value::as_u64).unwrap_or(0);
+            if cut_before > 0 && excluded_rows == 0 {
+                return Err(format!(
+                    "{TAB_EXCLUDED} が前の夜は {cut_before} 行あったのに 0 行になりました"
+                ));
+            }
             let before = prev.get("mails").and_then(Value::as_u64).unwrap_or(0) as usize;
             let same = prev.get("made_at").and_then(Value::as_str) == Some(made_at.as_str());
             if !same && (mails.rows.len() as f64) < before as f64 * MAIL_KEEP {
@@ -232,7 +239,12 @@ impl Extras {
 
     /// 次の夜が比べる中身 (`CS_日次状態` の `STATE_KEY` に入れる)
     pub fn state_value(&self) -> Value {
-        json!({"made_at": self.made_at, "mails": self.mails.rows.len()})
+        let e = &self.excluded;
+        json!({
+            "made_at": self.made_at,
+            "mails": self.mails.rows.len(),
+            "excluded": e.mails.len() + e.mtgs.len() + e.calls.len(),
+        })
     }
 
     /// 通話明細に無い (電話, 取引) の組を足す。足した数
@@ -404,6 +416,26 @@ mod tests {
         assert!(Extras::read(&no_n, None)
             .unwrap_err()
             .contains(KEY_EXCLUDED));
+        // 前の夜は外した組があったのに、今夜は表も状態の行数も 0 (台帳が空で書いた)
+        let mut gone = previous(
+            &[
+                &[KEY_AT, AT],
+                &[KEY_CALLS, "1"],
+                &[KEY_MAILS, "1"],
+                &[KEY_EXCLUDED, "0"],
+            ],
+            &[m1],
+        );
+        gone.tables.get_mut(TAB_EXCLUDED).unwrap().rows.clear();
+        let had = json!({"made_at": "2026-12-24T00:40:00+09:00", "mails": 1, "excluded": 2});
+        assert!(Extras::read(&gone, Some(&had))
+            .unwrap_err()
+            .contains("0 行になりました"));
+        // 前の夜も 0 なら通る。前の夜の値が無い (初めての夜) も通る
+        let none = json!({"made_at": "2026-12-24T00:40:00+09:00", "mails": 1, "excluded": 0});
+        assert!(Extras::read(&gone, Some(&none)).is_ok());
+        assert!(Extras::read(&gone, None).is_ok());
+        assert_eq!(e.state_value()["excluded"], 2);
         // 作った時刻が無い
         let no_at = previous(
             &[&[KEY_CALLS, "1"], &[KEY_MAILS, "1"], &[KEY_EXCLUDED, "2"]],

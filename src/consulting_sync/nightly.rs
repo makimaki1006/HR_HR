@@ -270,6 +270,8 @@ pub struct Built {
     pub held: Vec<(String, Table)>,
     pub blockers: Vec<String>,
     pub warnings: Vec<String>,
+    /// 前の夜の控えが無くて比べられなかった所 (`CS_メタ` と `CS_夜の記録` に出す)
+    pub notes: Vec<String>,
     pub hubspot_requests: u32,
     pub zoom_requests: u32,
 }
@@ -588,6 +590,14 @@ pub async fn build(
     // 台帳 (Mac) が足す行と外す組。無い・読めないときは書かずに止める
     let extras = super::extras::Extras::read(&previous, prev_extra.get(super::extras::STATE_KEY))
         .map_err(NightlyError::Stopped)?;
+    // 前の夜の値が無い (初めての回・Python が書いた次の夜) と、台帳のメールの減りと外した組の 0 行を比べられない
+    let ledger_note = (!prev_extra.contains_key(super::extras::STATE_KEY)).then(|| {
+        format!(
+            "前の夜の {} に台帳の行数 ({}) が無いので、台帳のメールと外した組を前の夜と比べていません",
+            calls::STATE_TABLE,
+            super::extras::STATE_KEY
+        )
+    });
     for t in [
         super::extras::TAB_CALLS,
         super::extras::TAB_MAILS,
@@ -679,6 +689,9 @@ pub async fn build(
     warnings.extend(c2.warnings.iter().cloned());
     warnings.extend(c4.warnings.iter().cloned());
     warnings.extend(c4.c3.warnings.iter().cloned());
+    let mut notes = std::mem::take(&mut c4.c3.compare_notes);
+    notes.extend(ledger_note);
+    warnings.extend(notes.iter().cloned());
 
     // 書く表 (CS_日次状態 は最後)
     // 表は複製せずに移す (作った中身の残りは使わないので手放す)
@@ -744,6 +757,7 @@ pub async fn build(
     let mut meta = build_meta(prev_meta.as_ref(), &written, waiting, now_jst, since);
     meta_set(&mut meta, "失敗の再試行", failures_text);
     meta_set(&mut meta, super::extras::META_KEY, extras.made_at.clone());
+    meta_set(&mut meta, META_COMPARED, compared_text(&notes));
     tables.push((META.to_string(), meta));
     tables.push((calls::STATE_TABLE.to_string(), st));
 
@@ -768,9 +782,21 @@ pub async fn build(
         held,
         blockers,
         warnings,
+        notes,
         hubspot_requests,
         zoom_requests,
     })
+}
+
+/// `CS_メタ` の、メールの表と台帳を前の夜と比べたかの項目
+pub const META_COMPARED: &str = "前の夜との比べ";
+
+fn compared_text(notes: &[String]) -> String {
+    if notes.is_empty() {
+        "比べました".into()
+    } else {
+        format!("前の夜と比べていません: {}", notes.join(" ／ "))
+    }
 }
 
 /// 次の夜の `CS_日次状態` を作る。台帳のメールの行数は、ファイルの決まった一覧 (`state::ARTIFACTS`) に
@@ -835,7 +861,7 @@ pub async fn run_once(
     cfg: &Config,
     hubspot: &HubSpotClient,
     zoom: &ZoomClient,
-) -> Result<(), NightlyError> {
+) -> Result<Vec<String>, NightlyError> {
     let Some(sa) = GoogleSa::from_env() else {
         return Err(NightlyError::Stopped(
             "GOOGLE_SA_KEY_B64 が読めません".into(),
@@ -890,7 +916,7 @@ pub async fn run_once(
         return Err(NightlyError::Blocked(built.blockers.clone()));
     }
     if !cfg.live {
-        return Ok(());
+        return Ok(built.notes);
     }
     // 別の機械で動かすときは、書く直前にもう一度アプリと比べる (組み立ての間にデプロイされたら書かない)
     let left = write_window(PRE_WRITE_CHECK.get(), Utc::now).await?;
@@ -917,7 +943,7 @@ pub async fn run_once(
                 settled = r.settled,
                 "consulting sync: 書き終えました"
             );
-            Ok(())
+            Ok(built.notes)
         }
         Err(WriteError::RollbackFailed(m)) => Err(NightlyError::Broken(m)),
         Err(e @ WriteError::Google { .. }) => Err(NightlyError::Transient(e.to_string())),
@@ -1037,6 +1063,8 @@ struct Worker {
     short_logged: Option<std::time::Instant>,
     /// 前の回が止まった理由 (`CS_夜の記録` に書く)
     last_msg: Option<String>,
+    /// 済んだ回で、前の夜と比べられなかった所 (`CS_夜の記録` の理由に書く)
+    done_note: Option<String>,
     /// 周回の中で残りを戻した (別の機械の夜の回は、次に始める前に「動いている」を書き直す)
     relog_running: bool,
 }
@@ -1436,7 +1464,7 @@ pub fn wake_mode(now: DateTime<FixedOffset>) -> Wake {
 fn night_end(w: &Worker, now: DateTime<FixedOffset>) -> Option<(i32, &'static str, String)> {
     let today = now.date_naive();
     if w.done == Some(today) && !w.broken {
-        return Some((0, night_log::DONE, String::new()));
+        return Some((0, night_log::DONE, w.done_note.clone().unwrap_or_default()));
     }
     let msg = || w.last_msg.clone().unwrap_or_default();
     let tried = w.tries.as_ref().filter(|t| t.day == today);
@@ -1820,8 +1848,9 @@ async fn tick(cfg: &Config, hubspot: &HubSpotClient, zoom: &ZoomClient, w: &mut 
     let result = run_once(cfg, hubspot, zoom).await;
     let ended = std::time::Instant::now();
     let last = match &result {
-        Ok(()) => {
+        Ok(notes) => {
             w.done = Some(today);
+            w.done_note = (!notes.is_empty()).then(|| compared_text(notes));
             tracing::info!("consulting sync: 済みました");
             Ended::Other
         }
@@ -2178,6 +2207,12 @@ mod tests {
             night_end(&w, t("2026-12-24T01:40:00+09:00")),
             Some((0, night_log::DONE, String::new()))
         );
+        // 前の夜と比べられなかった所があれば、済んだ記録の理由に出す
+        w.done_note = Some(compared_text(&["前の夜の x が無い".to_string()]));
+        let (_, r, why) = night_end(&w, t("2026-12-24T01:40:00+09:00")).unwrap();
+        assert_eq!(r, night_log::DONE);
+        assert_eq!(why, "前の夜と比べていません: 前の夜の x が無い");
+        assert_eq!(compared_text(&[]), "比べました");
         // 3 回失敗したら「書かずに止めた」と最後の理由
         let mut w = Worker {
             tries: Some(tries(MAX_ATTEMPTS, false)),
