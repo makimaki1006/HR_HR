@@ -48,8 +48,8 @@ const MAX_PER_CYCLE: usize = 1_000;
 const MIN_CONNECTED_SEC: i64 = 10;
 /// 録音 URL がまだ無い Call を「録音なし」にするまでの猶予
 const URL_GRACE: chrono::Duration = chrono::Duration::hours(2);
-/// 古くて録音が消えたとみなす Call の年齢
-const GONE_AFTER: chrono::Duration = chrono::Duration::days(1);
+/// 古くて録音が消えたとみなす Call の年齢 (アポの自動判定も同じ値を使う)
+pub(crate) const GONE_AFTER: chrono::Duration = chrono::Duration::days(1);
 
 /// 2 回目以降に読む範囲の始まり (`hs_lastmodifieddate`)。前回の 30 分前か、
 /// 録音 URL の猶予 + 30 分前の早い方。URL の無い Call (外部アポインターの通話など) は
