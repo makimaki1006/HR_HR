@@ -77,19 +77,28 @@ RL07 の結び付けは表（`ops_meeting_recordings`・`ops_meeting_participant
 - **案内**（`(source, source_key)` で入れ直す。取引は `ops_deals.hubspot_deal_id` で引き、無ければ入れずに `invitations_missing_deal` に数える）:
   - メールから作るもの（`source = hubspot_email`）: 会議 ID × 回 で 1 行。
     - 回 ＝ 商談日の履歴の値（空でないもの）ごと。同じ日付が何度も出たら後の記録。`occurrence_key` = `hubspot_email:<取引>:<日付>`、`source_key` = `<取引>:<会議 ID>:<日付>`。
-    - 回の時刻 ＝ その日付が有効だった間の最後の `jikan`（次の日付に変わった時点より **前** に入ったいちばん新しい記録。今の日付ならいちばん新しい記録）。`#577` の `parse_jikan` で読む。読めなければ日本時間の 0 時にする（`occurrences_without_time` に数える。0 時の予定は録画とほぼ重ならないので「予定が合う」にはならないが、同じ日の宛名の手がかりは使える）。
+    - 回の時刻 ＝ その日付が有効だった間の最後の `jikan`（次の日付に変わった時点より **前** に入ったいちばん新しい記録。今の日付ならいちばん新しい記録）。`#577` の `parse_jikan` で読む。読めなければ日本時間の 0 時にする（`occurrences_without_time` に数える）。0 時は仮の値で、行に `scheduled_time_known = 0` を付ける（RL40c、マイグレーション `0036`）。
     - `scheduled_date` = 日付、`scheduled_at` = 日付と時刻（日本時間）の UTC、`recipient_names` = 宛名を `、` でつないだもの（無ければ NULL）、`sent_at` = 会議 ID を含む最後のメールの時刻、`source_updated_at` = その日付が入った時刻。
     - `occurrences_without_time` は、案内の行を入れた取引の回だけ数える（DB に無い取引・会議 ID の無い取引の回は数えない。RL40b、PR #664 のレビュー）。
-    - 履歴の時刻（`at`）が同じ記録どうしは、値の順に並べてから決める（受け渡しのファイルの順で結果が変わらないように。RL40b）。
+    - 履歴の時刻（`at`）が同じ記録どうしは、値の順（文字列の順。意味の上での新しさではない）に並べてから決める（受け渡しのファイルの順で結果が変わらないように。RL40b）。
     - 限界: 担当者が時刻を先に、日付を後に、別々の保存で変えると、新しい時刻が前の回の時刻として使われる（日付が変わった時点より前に入った時刻を、前の回のものとみなすため）。同じ保存で両方を変えたときは正しく分かれる。
     - 履歴から回を作る理由: #577 は毎日流すので今の値だけで足りるが、この基盤は 9/1 からまとめて取り込む。今の値だけだと、日程を変える前の回の録画に付けられない。
-  - HubSpot の会議（`source = hubspot_meeting`）: 取引ごとに 1 行。`occurrence_key` = `hubspot_meeting:<会議の ID>`、`scheduled_at` = 会議の開始、`source_updated_at` = 会議の最終更新。
+  - HubSpot の会議（`source = hubspot_meeting`）: 取引ごとに 1 行（`scheduled_time_known = 1`）。`occurrence_key` = `hubspot_meeting:<会議の ID>`、`scheduled_at` = 会議の開始、`source_updated_at` = 会議の最終更新。
   - 前の受け渡しにあって今回無い案内は消さない（足していくだけ）。
 - **取引名**: `deal_name` があれば `ops_meeting_deal_names` に入れる（取引が DB に無いものは入れない）。`ops_deals.name` は書き換えない（HubSpot の取り込みが取引の版ごとに `deal-<ID>` を入れ直すため）。
 
 ### 3. 結び付けの取引名（`link.rs`）
 
 `read_deals` の取引名を `COALESCE(ops_meeting_deal_names.name, ops_deals.name)` にする。`link_one` には今までどおり `Cand.dealname` として渡し、社名の切り出しは #577 の `company_key` のまま。ほかは変えない。`ops_meeting_deal_names` が空なら RL07 と同じ動き（RL07 のテストはそのまま通る）。
+
+### 3b. 時刻が分からない回（RL40c、PR #664 のレビューの好み 2）
+
+#577 は時刻（`jikan`）が読めない取引を予定の手がかりに使わない（`time_diff_min` が `None`）。RL40 では仮の 0 時が予定として渡り、日本時間 0:00〜0:30 に始まった同じ部屋の録画が「予定で特定」になりえた。そろえるため:
+
+- `ops_meeting_invitations.scheduled_time_known`（マイグレーション `0036`。1 = 時刻が分かる、0 = 分からない。既定 1）。取り込みはメールの案内で時刻が読めない回を 0、ほかを 1 にする。
+- 結び付けは、時刻が分からない回を選んだとき `Cand.jikan` を空にする（#577 と同じく予定の手がかりにならない。同じ日の宛名の手がかりは使える）。
+- 同じ取引・同じ日に時刻が分かる回と分からない回があれば、分かる回を選ぶ（分からない回どうしは `occurrence_key` の順）。
+- マイグレーションは、入っている行のうちメールの案内で日本時間の 0 時ちょうどの行を 0 にする（本当に「0:00」と書かれた予定も 0 になるが、商談では起きにくい）。次に同じ取引を取り込むと正しい値で入れ直す。この見なしは **設計役の案（オーナー未合意）**。
 
 ### 4. CLI
 
@@ -141,6 +150,7 @@ RL07 の結び付けは表（`ops_meeting_recordings`・`ops_meeting_participant
 - 誤りで何も書かない: `manifest.json` が無い・`counts` が合わない・`kind` が違う・時刻の形が違う（「recordings-0002.json の 3 件目: start_time の形が違います」）・`not_fetched` なのに参加者がある。エラーの文に件名・名前・会議 ID が出ない。
 - 時刻が読めない回の数（RL40b）: DB に無い取引・会議 ID の無い取引の時刻なしの回を足した受け渡しでも `occurrences_without_time` は 1。履歴の時刻が同じ記録は、ファイルの順を逆にしても同じ回と時刻になる。会議 ID の無い取引は行も回の数も 0。
 - 純粋な計算: 回と時刻の決め方（日付を戻した・同じ時刻に変わった記録は次の値のもの・「9時」「13：30」を読む）、時刻が読めない回は 0 時、時刻を UTC の秒にそろえる。
+- 時刻が分からない回（RL40c）: 取引 2 の行は `scheduled_time_known = 0`、ほかは 1。日本時間 00:10 に始まった同じ部屋の録画が、時刻の無い回に「予定で特定」にならない（保留）。同じ日に時刻が分かる回があればそちらを選び、時刻の無い回の `Cand.jikan` は空。マイグレーション `0036` で、入っていたメールの案内の 0 時ちょうどの行だけが 0 になる。
 - CLI: 取り込み → `link-recordings` の出力 `linked=4 pending=1 internal_only=1`。2 回目は ` skipped=zoom_meeting`。引数の誤りは 2、受け渡しの誤りは 1。
 
 ## 受け入れ条件

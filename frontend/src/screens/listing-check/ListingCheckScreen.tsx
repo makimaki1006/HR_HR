@@ -54,6 +54,8 @@ interface ChecksResponse {
     at: string;
     by: string;
   }[];
+  /** シートで付けた対応を記録に移せていないときに出す文。 */
+  warning: string | null;
 }
 export function checkKey(
   media: string,
@@ -277,6 +279,7 @@ export function ListingCheckScreen() {
           ),
         );
         setChecksReady(true);
+        setCheckError(result.data.warning);
       } else {
         setCheckError(
           "「直した」「問題ない」の記録を読めませんでした。いまは付けられません。",
@@ -324,11 +327,19 @@ export function ListingCheckScreen() {
     });
   }, []);
 
+  // 読み直して無くなった区分で絞ったままにすると、指摘があるのに 0 件に見えるので外す
+  const showData = useCallback((next: SalaryCheckResponse) => {
+    setData(next);
+    setCategory((current) =>
+      next.counts.some((c) => c.category === current) ? current : "",
+    );
+  }, []);
+
   const apply = useCallback((result: ApiResult<SalaryCheckResponse>) => {
-    if (result.ok) setData(result.data);
+    if (result.ok) showData(result.data);
     else setError(errorMessage(result.error));
     setLoading(false);
-  }, []);
+  }, [showData]);
 
   // 今の求人の点検は HubSpot を全件読むので、そのタブを開いたときだけ読む
   useEffect(() => {
@@ -349,14 +360,14 @@ export function ListingCheckScreen() {
     const controller = new AbortController();
     const timer = setTimeout(() => {
       void fetchCheck(false, controller.signal).then((result) => {
-        if (!controller.signal.aborted && result.ok) setData(result.data);
+        if (!controller.signal.aborted && result.ok) showData(result.data);
       });
     }, PENDING_POLL_MS);
     return () => {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [data, pending, loading]);
+  }, [data, pending, loading, showData]);
 
   const reload = (): void => {
     setLoading(true);

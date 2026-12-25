@@ -141,7 +141,7 @@ async fn data(Query(q): Query<DataQuery>) -> Result<Response, CqError> {
         let sheets = super::fixture::sheets_from_dir(&dir)
             .map_err(|e| CqError::from_anyhow("sales-kpi", e))?;
         let today = super::fixture::today_from_env().unwrap_or_else(today_jst);
-        return Ok(Json(build_payload(&sheets, today)).into_response());
+        return Ok(Json(with_sheet_links(build_payload(&sheets, today))).into_response());
     }
 
     // `SALES_KPI_HUBSPOT_DIRECT=1` のときだけ、HubSpot 由来の 6 ブロックを常駐キャッシュから組む
@@ -158,7 +158,15 @@ async fn data(Query(q): Query<DataQuery>) -> Result<Response, CqError> {
         .await
         .map_err(|e| CqError::from_anyhow("sales-kpi", e))?;
 
-    Ok(Json(build_payload(&sheets, today_jst())).into_response())
+    Ok(Json(with_sheet_links(build_payload(&sheets, today_jst()))).into_response())
+}
+
+/// 画面に返す直前に、「直す場所」のシートの URL を環境変数から足す。
+/// 1 つも無いときはキーごと出さない (旧 JSON と同じ形。画面は「設定がありません」と出す)。
+pub(super) fn with_sheet_links(mut p: SalesKpiData) -> SalesKpiData {
+    let links = super::payload::SheetLinks::from_env();
+    p.sheet_links = links.any().then_some(links);
+    p
 }
 
 /// 営業KPI のシートの覚えた内容を捨てる (`?refresh=1` と、日次同期が書き終えたとき)。
@@ -459,7 +467,7 @@ pub fn build_payload(sheets: &Sheets, today: NaiveDate) -> SalesKpiData {
     //    その週にまだ行が無ければ 0件と正直に出す。先週を今週と偽らない。
     let kaden_rows = kaden_of(&sheets.kaden);
     // Zoom で架電した人も控える。`people` に入れておかないと、人別の架電表が
-    // 名前を引けずに `owner_96437217` と出る（2026-09-07 現場指摘の直し残り）。
+    // 名前を引けずに `owner_96400001` と出る（2026-09-07 現場指摘の直し残り）。
     // ここまでで `people` は「この画面に数字が出る人 = 商談 ∪ 架電リスト ∪ Zoom架電」になる。
     for row in &kaden_rows {
         if !row.owner.is_empty() {
@@ -615,6 +623,8 @@ pub fn build_payload(sheets: &Sheets, today: NaiveDate) -> SalesKpiData {
         snapshots: snapshots_of(&sheets.weekly),
         meta,
         from_cache: sheets.all_cached,
+        // 環境変数から作るので、純粋な build_payload では足さない (`with_sheet_links`)
+        sheet_links: None,
     }
 }
 
@@ -773,7 +783,7 @@ fn kaden_list_block(
     //
     // 🔴 2026-09-08 ユーザー判断。アポ前パイプライン全体で数えると
     // 「74.5% が未着手」になるが、これは名簿に載っていない人が持っている在庫
-    // （永田さん 70,176件 ほか）に引きずられた数字だった。営業5チームだけで
+    // （名簿に無い一人の 70,176件 ほか）に引きずられた数字だった。営業5チームだけで
     // 数えると 72.8% が着手済みになる。現場が見たいのは後者。
     //
     // 🔴 チーム名は列挙しない。**名簿にチームが入っているか**だけで判定する

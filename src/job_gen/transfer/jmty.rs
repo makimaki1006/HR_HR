@@ -1,8 +1,8 @@
 //! ジモティー。一括登録の公式の案内は見つかっていないので、投稿画面に貼る形で出す。
 //! 項目は第三者の記事、使えない書き方は公式のガイド（https://jmty.jp/about/guide）による。
 use super::{
-    join, xlsx, Field, File, Kind::*, Made, Medium, Must, Need, Placement, Row, Source, Where,
-    CELL_MAX,
+    candidate, entry_file, join, Field, Kind::*, Made, Medium, Must, Need, Placement, Row, Source,
+    Where, CELL_MAX,
 };
 use std::sync::LazyLock;
 
@@ -10,9 +10,9 @@ pub(super) static MEDIUM: Medium = Medium {
     id: "jmty",
     name: "ジモティー",
     notes: &[
-        "ジモティーの「内容」は 1 つの欄です。「内容（仕事の紹介）」のあとに「内容（条件）」を続けて貼ってください。",
-        "コピーとファイルは、確認済みにしてから使えます。",
-        "まとめて登録するファイルの案内が見つからないため、項目ごとにコピーして投稿画面に貼ってください。",
+        "ジモティーの「内容」は 1 つの欄です。「入力用の一覧」と Excel では、「内容（仕事の紹介）」と「内容（条件）」をつないで 1 つにしています。",
+        "入力用の一覧・コピー・Excel は、確認済みにしてから使えます。",
+        "まとめて登録するファイルの案内が見つからないため、「入力用の一覧を開く」を押し、項目ごとにコピーして投稿画面に貼ってください。",
         "同じ内容をいくつも投稿することは、ジモティーの決まりで禁止されています。",
         "文字数の上限と必須の項目は、まだ確かめていません。",
     ],
@@ -20,11 +20,18 @@ pub(super) static MEDIUM: Medium = Medium {
     rules,
     cross: |_| Vec::new(),
     writes,
-    placement: Placement {
+    guess: |_, _| None,
+    // 番号・連絡先・会社名は、同じ顧客なら前の案から引き継ぐ。
+    same: |key| match key {
+        "company" => candidate::Same::Office(&[]),
+        _ => candidate::Same::Never,
+    },
+    follow: |_, _| Vec::new(),
+    placement: Some(Placement {
         fields: &[],
         text: "conditions",
         permit: true,
-    },
+    }),
     covers: &[
         "雇用形態", "案件名", "キャッチコピー", "仕事内容", "メリット", "勤務時間", "応募資格", "受動喫煙対策",
         "受動喫煙についての補足情報", "最寄り駅", "通勤経路", "応募方法", "応募後のプロセス", "問い合わせ電話番号", "採用予定人数",
@@ -32,8 +39,8 @@ pub(super) static MEDIUM: Medium = Medium {
     ],
     other_items: 8,
     account: false,
-    files: &[("xlsx", "Excelを出す")],
-    export,
+    files: &[("copy", "入力用の一覧を開く"), ("xlsx", "Excelを出す")],
+    export: |_, values| entry_file(&MEDIUM, values),
 };
 
 fn part(label: &str, value: String) -> String {
@@ -225,18 +232,4 @@ fn rules(f: &Field, value: &str, _: &Source) -> Vec<String> {
         }
     }
     out
-}
-fn export(_: &str, values: &Row) -> anyhow::Result<File> {
-    let fields = fields();
-    let mut rows = vec![vec!["項目", "内容"]];
-    rows.extend(
-        fields
-            .iter()
-            .map(|f| vec![f.label, values.get(f.key).map(String::as_str).unwrap_or("")]),
-    );
-    Ok(File {
-        name: "jmty.xlsx".into(),
-        mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        bytes: xlsx(&rows)?,
-    })
 }

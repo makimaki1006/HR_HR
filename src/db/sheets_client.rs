@@ -123,6 +123,21 @@ impl SheetsClient {
         Ok(c)
     }
 
+    /// テスト用: 鍵を持たない (取りに行けば失敗する)
+    #[cfg(test)]
+    pub fn for_test() -> Self {
+        Self {
+            http: reqwest::Client::new(),
+            sa_key: serde_json::from_value(serde_json::json!({
+                "client_email": "", "private_key": "", "token_uri": ""
+            }))
+            .expect("見本の鍵"),
+            spreadsheet_id: String::new(),
+            consulting_spreadsheet_id: None,
+            token_cache: Arc::new(RwLock::new(None)),
+        }
+    }
+
     /// `CS_` のタブを専用のスプレッドシートから読んでいるか (ID は出さない)
     pub fn reads_consulting_elsewhere(&self) -> bool {
         self.consulting_spreadsheet_id.is_some()

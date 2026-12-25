@@ -13,6 +13,7 @@
 //!
 //! - `note`: プロンプト・応答の判定・引用の照合・日本語以外の検査・HTML
 //! - `link`: 取引との結び付け
+//! - `holds`: 保留 (hold:中) の録画の取引を管理画面で人が選ぶ (タブ `hrhr_hold_pick`)
 //! - `zoom`: 会議の録画の読み取り
 //! - `sheet`: 状態シート
 //! - `worker`: 周回
@@ -20,6 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+pub mod holds;
 pub mod link;
 pub mod note;
 pub mod sheet;

@@ -652,7 +652,7 @@ check("図の部品(1b): 図の枠が実際にはみ出しているときだけ 
 
 check("図の部品(2): 左のラベルが欄より長いとき、省略記号で切り、全文を title に残す", () => {
   // houjin の採用単価（shortName(…, 20)）、拠点の開き、dq の欠測の件数で頭が切れていた
-  const long = "ケアサポートかがやき居宅介護支援事業所ステップアップ継続①";
+  const long = "ケアサポートそらまめ居宅介護支援事業所ステップアップ継続①";
   ctx.__LL = [long, "結果がまだ出ていない最近の契約"];
   const hs = {
     bar: run('svgBarH({ w: 700, rows: [{ label: __LL[0], v: 1 }, { label: __LL[1], v: 2 }] })'),
@@ -700,7 +700,7 @@ check("図の部品(2): 左のラベルが欄より長いとき、省略記号�
   ok(!/figfull|data-full/.test(kk), "法人格を落としただけの名前まで「省略した名前」に並べている");
   // ラベル欄の幅は字の実寸で見積もる（labW）。全角 15 字は上限 210px に収まるので切らない。
   // 前は 1 字 10.6px と数えて欄が 177px になり、168px の文字が入らず切れていた
-  const l15 = run('svgBarH({ rows: [{ label: "ケアサポートかがやき居宅介護支", v: 1 }] })');
+  const l15 = run('svgBarH({ rows: [{ label: "ケアサポートそらまめ居宅介護支", v: 1 }] })');
   ok(!l15.includes("…"), "全角 15 字のラベルが、欄に収まるのに切られている（ラベル欄の幅の見積もりが粗い）");
   ok(textBoxes(l15).every((b) => b.x0 >= -0.5), "全角 15 字のラベルが SVG の左端より外に出る");
 });
@@ -1548,7 +1548,7 @@ check("ずらし: lineShift は r が違えば別の位置を返し、枠の外�
 
 check("compact: 400px の枠（334px）では、横棒の注記を棒の下に回して枠の幅に収める（値と注記が横スクロールの奥に行かない）", () => {
   const code = 'svgBarH({ w: 680, fmt: F.pct, rows: [' +
-    '{ label: "ケアサポートかがやき", v: 58.1, txt: "58.1%", note: "解約・充足 100%（結果が出た 12件中）　3人" },' +
+    '{ label: "ケアサポートそらまめ", v: 58.1, txt: "58.1%", note: "解約・充足 100%（結果が出た 12件中）　3人" },' +
     '{ label: "拠点B", v: 12, txt: "12.0%", note: "解約・充足 12.0%（結果が出た 25件中）　8人" }] })';
   const wide = run("FIGFIT.seq = 0; FIGFIT.avail = null; " + code);
   ok(/viewBox="0 0 680 /.test(wide) && !/data-under/.test(wide), "枠が分からないとき（1回目）は描いた幅のまま・注記は右");
@@ -1677,7 +1677,7 @@ check("図の部品: 前回の値が 0 付近でも、前回の破線の枠を�
   const wr = wide.match(/<rect x="([\d.]+)" y="[\d.]+" width="([\d.]+)"[^>]*stroke-dasharray="3 2.4"/);
   ok(wr && +wr[2] > 100 && !/data-v0tick/.test(wide), "0 から離れた前回の枠が本当の幅で描かれていない: " + (wr && wr[2]));
   // 棒の下に回した注記（compact）は、前回の印（棒の上下にはみ出す）にかからない（focus の「38.40倍」・renewal の n=）
-  const nar = drawAt('svgBarH({ w: 680, fmt: F.man, rows: [{ label: "三菱ケミカルテクニカ", v: 4320000, v0: 110000, txt: "432万", note: "38.40倍" }, { label: "宮崎商会 鹿児島工場", v: 680000, v0: 400000, txt: "68万", note: "13.60倍" }] })', 319);
+  const nar = drawAt('svgBarH({ w: 680, fmt: F.man, rows: [{ label: "架空ケミカルテクニカ", v: 4320000, v0: 110000, txt: "432万", note: "38.40倍" }, { label: "例示商会 鹿児島工場", v: 680000, v0: 400000, txt: "68万", note: "13.60倍" }] })', 319);
   const unders = [...nar.matchAll(/<text class="ax" data-under="1" x="[\d.]+" y="([\d.]+)"[^>]*>([^<]*)</g)];
   const marks = [...nar.matchAll(/<line data-v0tick="1"[^>]*y2="([\d.]+)"|<rect x="[\d.]+" y="([\d.]+)" width="[\d.]+" height="([\d.]+)"[^>]*stroke-dasharray="3 2.4"/g)]
     .map((m) => (m[1] != null ? +m[1] : +m[2] + +m[3]));
@@ -1931,7 +1931,7 @@ check("本部への提案材料（rs-hq）: 幅の描き直しで、節の中の
 const jsNoComment = js.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
 
 check("解約率の色の線: 全画面で1つ（40%）。継続回数×成果・立ち上がり・本部への提案材料で同じ値が同じ色", () => {
-  /* 線引きは藤巻さんの確認待ち。根拠が見つからなかったので renewal が使ってきた 40% に揃えた。
+  /* 線引きはユーザーの確認待ち。根拠が見つからなかったので renewal が使ってきた 40% に揃えた。
      線を動かすときは、この見張りの数字も一緒に直す（黙って動かさない） */
   ok(run("CANCEL_HI") === 40, "解約率の線が 40% でない: " + run("CANCEL_HI"));
   ok(run("cancelColor(40)") === "var(--hi)" && run("cancelColor(39.9)") === "var(--ai)", "40% の境で色が切り替わらない");
@@ -2050,7 +2050,7 @@ check("記録と数字の信頼度: データ品質・MTG の品質・定義と�
   ok(/\.toc\{/.test(html) && /h2\.sec\.mincho\.mid\{/.test(html), "目次（.toc）・節の見出し（h2.sec.mincho.mid）の CSS が無い");
   // MTG の品質の応答が無いとき（形の違う応答）は、黙って節を消さず、無いと書く
   const h2 = run("viewOf('monthly', 'trust').render(__DQ)");
-  ok(h2.includes('id="trust-mtgq"') && h2.includes("MTG の品質 のデータがありません"), "MTG の品質の応答が無いのに黙って節を消している");
+  ok(h2.includes('id="trust-mtgq"') && h2.includes("MTG の品質 のデータは未取得です"), "MTG の品質の応答が無いのに黙って節を消している");
 });
 
 // 2026-09-29 組み替え 段A の検証: 前の画面を節として並べた画面（顧客・チームと担当・成果と継続・記録と数字の信頼度）で、
@@ -2175,7 +2175,7 @@ check("ループ4: ラベルを省略するとき、見分けの語（日数・�
   ok(new Set(cut).size === 3, "省略した結果が同じになった: " + cut.join(" / "));
   const tw = run("textW");
   ok(cut.every((s) => tw(s) <= w), "幅に収まっていない: " + cut.join(" / "));
-  ctx.__SN = ["サブスク継続②＿ニッコン 富山営業所", "サブスク継続②＿ニッコン 岡山営業所", "ロンコ・ジャパンプラス事業部", "ロンコ・ジャパンコール事業部"];
+  ctx.__SN = ["サブスク継続②＿ソラマメ 富山営業所", "サブスク継続②＿ソラマメ 岡山営業所", "トマト・ジャパンプラス事業部", "トマト・ジャパンコール事業部"];
   const sn = run("__SN.map((s) => fitLab(s, " + w + "))");
   ok(sn[0].includes("富山営業所") && sn[1].includes("岡山営業所"), "拠点名（最後の語）が残っていない: " + sn.join(" / "));
   ok(sn[2].includes("プラス事業部") && sn[3].includes("コール事業部"), "区切りの無い拠点名で、末尾の語の手前が残っていない: " + sn.join(" / "));
@@ -2432,7 +2432,7 @@ check("ループ4 検証: wrapText は語の中の開き括弧の手前で切り
 });
 
 check("ループ4 検証: fitLab は省略したラベルの頭に1〜2字だけの切れ端（「サ…」「サブ…」）を残さない", () => {
-  const s = "サブスク継続②＿ニッコン 富山営業所";
+  const s = "サブスク継続②＿ソラマメ 富山営業所";
   [80, 85, 90].forEach((w) => {
     const r = run("fitLab(" + JSON.stringify(s) + ", " + w + ")");
     ok(!/^[^…]{1,2}…/.test(r) && r.includes("富山営業所"), w + "px で頭に字の切れ端が残る・拠点名が消えた: " + r);
@@ -2458,7 +2458,7 @@ check("ループ4 検証: 2行に折り返して省略したラベルも、図�
 /* ================================================================ ループ4: 文言と表（2026-09-24 実機） */
 check("ループ4 phone: 多対多の注記は1回だけ。沈黙している取引の表は取引・ステージを折り返す", () => {
   const D = JSON.parse(JSON.stringify(ctx.__PH));
-  D.silent = { n: 1, rule: "接触が1本も無い", excluded_marketing: 0, rows: [{ deal_id: "1", name: "サブスク継続①＿山陰パナソニック株式会社 モバイルソリューション部門",
+  D.silent = { n: 1, rule: "接触が1本も無い", excluded_marketing: 0, rows: [{ deal_id: "1", name: "サブスク継続①＿山陰ソラマメ電機株式会社 モバイルソリューション部門",
     stage: "ロヨミ:20%（継続意思不明だが提案中）", amount: 3600000, n_calls: 0, n_contact: 0, last_contact: null, days_since: null }] };
   ctx.__PH4 = D;
   const h = run("renderPhone(__PH4)");
@@ -2493,7 +2493,7 @@ check("ループ4 focus: どちらも無い（灰の区分）の KPI を山吹�
     rows: [{ site: "k1", site_name: "拠点1", prev: 1000000, last: 2000000, ratio: 2 }] };
   ctx.__FO4 = fo;
   const h = run("renderFocus(__FO4)");
-  /* 2026-09-29 札の名前を「どちらにも見つからない」に変えた（藤巻さんの判断: MTG はしていて記録が欠けていると読む）。
+  /* 2026-09-29 札の名前を「どちらにも見つからない」に変えた（ユーザーの判断: MTG はしていて記録が欠けていると読む）。
      札が見つからないと k が空で素通りするので、見つかることも確かめる */
   const k = h.split('<div class="kpi').find((x) => x.includes("MTG の記録がどちらにも見つからない")) || "";
   ok(k !== "", "「MTG の記録がどちらにも見つからない」の KPI が無い");
@@ -2857,7 +2857,7 @@ check("担当者ごとの接触: 縦軸の上端は、点を打たない値（sm
   ok(!textOf(ctRun('contactUnit = "month"; teamContact({ contact: __CT })', "担当B")).includes("縦軸の上端より大きいので"), "上端を超えていないのに上端に置いたと書いている");
 });
 
-/* ---- ループ5（2026-09-24 藤巻さん「タイトルが意味わからなくなってる」）----
+/* ---- ループ5（2026-09-24 ユーザー「タイトルが意味わからなくなってる」）----
    貼られた文: 「hd31edd7dadc3 / 直近の確定した週（9/7〜9/13）: 持ち案件 34 件 / ← 図を横にスクロールできます → /
    0.0 2.0 4.0 6.0 0.0 2.0 4.0 6.0 / 6/29 7/20 8/10 8/31 9/14」。週ごと（12 週）の図を枠 約319px に描いたもの。
    2026-09-29 組み替えで図は 1 枚（全体＋選んだ担当）になった。同じ性質（枠の幅で描く・目盛りは 1 回・整数の刻み・名前と持ち案件の書き方）を
@@ -2957,7 +2957,7 @@ check("ループ5統合: 接触の推移の見出しの2行目も、数字と単
   ok(!/hd31edd7dadc3<\/span>|<span class="nw">[^<]*hd26/.test(hint), "名前まで包んでいる");
 });
 
-/* ================================================================ 担当の交代 × 交代の前後の接触（2026-09-24 藤巻さんの要望） */
+/* ================================================================ 担当の交代 × 交代の前後の接触（2026-09-24 ユーザーの要望） */
 /* 入力の形は routes.rs build_handover の contact_cmp / rows[].contact のまま。値は見張りのために置いたもの。
    - 拠点 S1 の交代（2026-07-01）が2行（同じ event）。比べられた・減った
    - S2 の交代（2026-06-01）は比べられた・増えた
@@ -3073,7 +3073,7 @@ check("交代の前後: 見出しの数字「比べられた交代」に対象�
   ok(textOf(k).includes("比べられた 2 件のうち"), "減った / 増えた に対象が無い");
 });
 
-/* 2026-09-24 藤巻さんの判断: 窓は前後60日ではなく、それぞれの担当期間の全体（通期）。まとめは平均と中央値（最頻値は出さない） */
+/* 2026-09-24 ユーザーの判断: 窓は前後60日ではなく、それぞれの担当期間の全体（通期）。まとめは平均と中央値（最頻値は出さない） */
 check("交代の前後: 窓は「それぞれの担当期間の全体（通期）」と書き、「前後60日」と書かない", () => {
   const p = hocPart(run("renderHandover(__HOC)"));
   const t = textOf(p);
@@ -3239,8 +3239,8 @@ const noteOverflow = (svg) => {
 {
   const cw = (d, c, st, en) => ({ days: d, contacts: c, per30: d ? c * 30 / d : null, start: st || null, end: en || null });
   const H = JSON.parse(JSON.stringify(ctx.__HOC));
-  const names = ["（伏字）ケアサポートかがやき居宅介護支援事業所 継続②", "（伏字）三菱ケミカルテクニカ株式会社 鹿児島工場",
-    "（伏字）社会福祉法人さくら会 特別養護老人ホームさくらの里", "（伏字）宮崎商会 鹿児島工場 本体"];
+  const names = ["（伏字）ケアサポートそらまめ居宅介護支援事業所 継続②", "（伏字）架空ケミカルテクニカ株式会社 鹿児島工場",
+    "（伏字）社会福祉法人さくら会 特別養護老人ホームさくらの里", "（伏字）例示商会 鹿児島工場 本体"];
   H.rows = names.map((nm, i) => hoRow({ deal_id: "5000000000" + i, name: nm, date: "2026-08-2" + i,
     contact: { status: "ok", why: null, event: "site:L" + i + "|2026-08-2" + i, ongoing: i % 2 === 0,
       before: cw(124, 7, "2026-04-22", "2026-08-23"), after: cw(30, 1, "2026-08-24", "2026-09-22"),
@@ -3270,7 +3270,7 @@ check("横棒（svgBarH）: 右の注記が枠に入らないときも、どの�
   for (const av of [1104, 900, 680, 480, 400, 319]) {
     const svg = drawAt('svgBarH({ w: 680, fmt: F.d1, diverging: true, rows: [' +
       '{ label: "2026-08-23 （伏字）ケアサポート", v: -0.69, txt: "−0.69 減った", note: ' + JSON.stringify(long) + ' },' +
-      '{ label: "2026-07-01 （伏字）宮崎商会", v: 0.4, txt: "+0.40 増えた", note: "前 1.50 → 後 1.90（60日 / 60日）" },' +
+      '{ label: "2026-07-01 （伏字）例示商会", v: 0.4, txt: "+0.40 増えた", note: "前 1.50 → 後 1.90（60日 / 60日）" },' +
       '{ label: "2026-08-19 （伏字）あおば会", v: -11.1, txt: "−11.10 減った", note: "前 12.10 → 後 1.00（124日 / 30日・後は担当中）" }] })', av);
     const r = noteOverflow(svg);
     ok(r.W > 0, "avail " + av + ": 図の幅が取れない");
@@ -4483,7 +4483,7 @@ check("M-12: 帯（svgStack）の中の文字は、空（--sora）の上でも 4
 
 /* ================================================================ 段2 表と図（2026-09-28）: A / M-8 / M-11 / S-2 の残り */
 check("段2 A: 今日動く先の注意は短い書き方（正式名は title と決まりごとの畳み）を詰めた枡（tag c）で 25.5em の列（wf）に並べる。案件一覧も同じ短い注意で2つまで", () => {
-  const row = TD_ROW({ deal_id: "a1", name: "案件A", n_flags: 5, flags: ["満足度が4以下", "接触が30日以上空いている",
+  const row = TD_ROW({ deal_id: "a1", name: "案件A", n_flags: 5, flags: ["満足度が4以下", "接触が30日を超えて空いている",
     "採用単価が同じ進捗の区分の1.5倍以上", "MTGが60日以上空いている", "採用目標の半分に届いていない"] });
   const odd = TD_ROW({ deal_id: "a2", name: "案件B", n_flags: 1, flags: ["見たことのない注意"] });
   ctx.__A1 = { rows: [row, odd], expiring_this_week: [], started_this_week: [],
@@ -4758,7 +4758,7 @@ check("09 の 6 チームと担当: 表の数は押すとその担当とその�
   /* 属性の中なので & は &amp;（esc） */
   const href = (v, p) => run("esc(hashFor(" + JSON.stringify(v) + ", " + JSON.stringify(p) + "))");
   ok(h.includes('href="' + href("byowner", { c: who }) + '"'), "担当者名が担当者ごとの案件（その担当）へのリンクでない");
-  ok(row.includes('<a class="drill" href="' + href("today", { c: who }) + '"') && row.includes(">3</a>"), "注意2つ以上が今日動く先（その担当）へのリンクでない: " + row);
+  ok(row.includes('<a class="drill" href="' + href("today", { c: who, flags2: "1" }) + '"') && row.includes(">3</a>"), "注意2つ以上が今日動く先（その担当）へのリンクでない: " + row);
   ok(row.includes('href="' + href("byowner", { band: "critical", c: who }) + '"'), "MTGが空いている期間がその担当・重大の区分へのリンクでない");
   ok(row.includes('href="' + href("byowner", { c: who, flag: "接触の記録が無い" }) + '"'), "接触の記録が無いが注意で絞ったリンクでない");
   ok(row.includes('href="' + href("byowner", { c: who, flag: "満足度が4以下" }) + '"'), "NPS 4以下が注意で絞ったリンクでない");
@@ -4987,6 +4987,19 @@ check("09 の 7 成果と継続: 満了月ごとの約60行の表の代わりの
   ok((fg.match(/class="fold figsay"/g) || []).length === 1 && (fg.match(/<ul class="sr">/g) || []).length === 1, "「数字で読む」が二重に出ている");
 });
 
+check("採用目標あり・実績未入力と、本当に達成0件の契約を区別する", () => {
+  const card = (both) => run('resultsKpis({outcome:{goal_act:{has_goal:1,pop:1,both:' + both + ',bands:[{label:"100%以上",n:0}]}}})').split("採用目標に届いた稼働中の契約")[1];
+  ok(card(0).includes("目標あり 1 件") && card(0).includes("承諾数未入力 1 件") && !card(0).includes('class="big">0'), "実績未入力を0件と表示した");
+  ok(card(1).includes('class="big">0') && card(1).includes("承諾数未入力 0 件"), "測定済みの0件がない");
+});
+
+check("Zoom取得失敗では週・月の接触セルと未接触の札を未取得にする", () => {
+  ok(run("contactCell({deals:3, contacts:null, avg:null})").includes("未取得（持ち案件 3 件）"), "欠測の分母を消した");
+  ok(run("contactCell({deals:3, contacts:0, avg:0})").includes("0.00"), "実測ゼロが欠測になった");
+  const html = run('todayNoContactKpi({meta:{no_contact:{label:"接触の記録が無い", n:null, base:3}}}, "")');
+  ok(html.includes("未取得") && !html.includes("0%"), "欠測を0%にした");
+});
+
 check("09 の 7 成果と継続: 札（月次の継続率は結果がそろった月で分母つき・採用目標に届いた件数は対象つき）。money の無い応答では金額の札を出さない", () => {
   const h = run("renderResults(__RS)");
   const k = h.slice(h.indexOf('<div class="kpis">'), h.indexOf('id="rs-renewal"'));
@@ -5192,7 +5205,7 @@ check("段B 成果と継続: 金額の札（稼働中・今月〜再来月に満
   ok(!/<button[^>]*class="kpi[^>]*>(?:(?!<\/button>)[\s\S])*<a /.test(k), "button.kpi の中に a がある");
 });
 
-/* 🔴 2026-09-29 藤巻さんの判断: 初回契約で MTG をしないことは実務上ありえない。MTG の記録が無い案件は「していない」ではなく
+/* 🔴 2026-09-29 ユーザーの判断: 初回契約で MTG をしないことは実務上ありえない。MTG の記録が無い案件は「していない」ではなく
    「記録が欠けている」と読む。画面が自分で書く文（行の最後の MTG・立ち上がりの末尾・いま見るべき顧客の札と図）を
    「見つからない」にそろえ、「MTG をしていない」と読める「記録なし」「記録がまだ無い」「どちらも無い」を残さない
    （サーバの文は tests.rs mtg_no_record_reads_as_missing_record_not_as_not_held が見る） */
@@ -5361,7 +5374,7 @@ check("09 の 3章 2: 案件一覧の契約総額の区分。金額が空はど�
 
 check("今日の札「接触の記録が無い」の分母（開始済み）と、押した先の件数の行（開始前を含む稼働中）をつなぐ", () => {
   const reset = 'boardFilter = { consultant: "", flag: "", expiry: "", q: "", band: "", view: "", amount: "" }; boardShowAll = false;';
-  const meta = Object.assign({}, ctx.__BD.meta, { started_only_flags: ["接触の記録が無い", "接触が30日以上空いている"] });
+  const meta = Object.assign({}, ctx.__BD.meta, { started_only_flags: ["接触の記録が無い", "接触が30日を超えて空いている"] });
   ctx.__BS = { meta, rows: [
     { deal_id: "s1", name: "済1", consultant: "田中", flags: ["接触の記録が無い"], amount: 1 },
     { deal_id: "s2", name: "済2", consultant: "田中", flags: [], amount: 1 },
@@ -5764,7 +5777,7 @@ check("共通部品: カードの説明全文をHTMLなしのtitleに残す", ()
   ok(h.includes('<b>対象40件</b><br>30件未満'), "説明本文が消えている");
 });
 check("共通部品: 注意は赤・山吹・その他の順に2つまで、残りと全文も残す", () => {
-  const flags = ["採用目標の半分に届いていない", "接触が30日以上空いている", "MTGが60日以上空いている", "満足度が4以下"];
+  const flags = ["採用目標の半分に届いていない", "接触が30日を超えて空いている", "MTGが60日以上空いている", "満足度が4以下"];
   const h = run('tags(' + JSON.stringify(flags) + ')');
   ok(h === run('tagsShort(' + JSON.stringify(flags) + ')'), "注意の表示が共通でない");
   ok((h.match(/<abbr /g) || []).length === 2 && h.includes('>他2</span>'), "2つと残りの数でない");
@@ -5772,8 +5785,8 @@ check("共通部品: 注意は赤・山吹・その他の順に2つまで、残�
   ok(h.indexOf('>満足度4以下</abbr>') < h.indexOf('>MTG60日以上空いている</abbr>'), "満足度の名札が先頭でない");
   const more = h.match(/class="tag c more" title="([^"]*)"/)[1];
   for (const f of flags) ok(more.includes(f), "全文が無い: " + f);
-  const pair = run('tags(["採用目標の半分に届いていない", "接触が30日以上空いている"])');
-  ok(pair.indexOf('>接触30日以上空き</abbr>') < pair.indexOf('>採用目標の半分未満</abbr>') && !pair.includes('>他'), "山吹が先でないか2つでも残りの印が出る");
+  const pair = run('tags(["採用目標の半分に届いていない", "接触が30日を超えて空いている"])');
+  ok(pair.includes('>接触30日超の空き</abbr>') && pair.indexOf('>接触30日超の空き</abbr>') < pair.indexOf('>採用目標の半分未満</abbr>') && !pair.includes('>他'), "山吹が先でないか2つでも残りの印が出る");
 });
 
 check("短い文言: 金額のカードを短くしても対象・除外件数・途中の値は開いた本文に残る", () => {

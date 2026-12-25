@@ -15,11 +15,11 @@ for (const scheme of ['light', 'dark'] as const) {
       <button aria-current="page">今日</button><button>案件一覧</button></nav><main>
       <h2 class="sec mincho">今日、確かめること</h2><h2 class="sec part">案件の状況</h2>
       <div class="kpis"><button class="kpi"><span class="lbl">稼働中</span><span class="big">604</span>
-      <span class="fine">稼働中の案件のうち、接触が30日以上空いている案件を数えています</span><span class="act">案件一覧へ</span></button>
+      <span class="fine">稼働中の案件のうち、接触が30日を超えて空いている案件を数えています</span><span class="act">案件一覧へ</span></button>
       <button class="kpi"><span class="lbl">今週満了する案件</span><span class="big">24</span><span class="fine">稼働中604件のうち</span></button></div>
       <table><thead><tr><th>案件名</th><th class="n">件数</th></tr></thead><tbody><tr><td>架空の案件 <span class="tag m">接触あり</span></td><td class="n">123</td></tr></tbody></table>
       <p class="muted small">担当者の評価ではありません</p>
-      <details class="fold notefold"><summary>比べ方を見る</summary><p>接触が30日以上空いている案件を確認します</p></details>
+      <details class="fold notefold"><summary>比べ方を見る</summary><p>接触が30日を超えて空いている案件を確認します</p></details>
       </main></div></div></body></html>`);
     await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(244, 246, 248)');
     await expect(page.locator('html')).toHaveCSS('color-scheme', 'light');

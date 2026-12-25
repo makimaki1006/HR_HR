@@ -62,6 +62,26 @@ async fn body(response: Result<Response, ReadError>) -> Result<Value, (u16, &'st
     Ok(serde_json::from_slice(&bytes).unwrap())
 }
 const USER: &str = "a@example.test";
+fn unseen() -> Query<posts::SeenQuery> {
+    Query(posts::SeenQuery::default())
+}
+fn post_body(
+    n: u32,
+    kind: &str,
+    private: Option<bool>,
+    media_ref: &str,
+    voids: &str,
+    seen: &[&str],
+) -> posts::PostBody {
+    serde_json::from_value(json!({
+        "id": post_id(n), "kind": kind, "private": private, "media_ref": media_ref,
+        "voids": voids, "seen": seen,
+    }))
+    .unwrap()
+}
+fn post_id(n: u32) -> String {
+    format!("00000000-0000-4000-8000-{n:012}")
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_draft_is_made_edited_and_exported_from_one_hrh_listing() {
@@ -237,6 +257,7 @@ async fn airwork_setup_with(
                         "hs_name": "見本の求人", "id_hrhakkaa": "2002",
                         "hrh_kyuujinhyou_honbun": format!("案件名：仕分け\n仕事内容：荷物を\"仕分け\"\n重い物は機械\n変更の範囲：変更なし\nメリット：制服貸与\n雇用形態：正社員\n給与形態：月給\n基本給与 最小：{pay}"),
                         "todoufuken": "千葉県", "shikuchouson": "見本市",
+                        "kinmuchi_juusho": "千葉県見本市見本町1-2-3",
                     })
                 }})
             }).collect::<Vec<_>>()}),
@@ -370,14 +391,14 @@ async fn save_with(c: &Client, draft: &Value, client_code: &str, title: &str) ->
 async fn handoff_file(c: &Client) -> Result<Value, (u16, &'static str)> {
     let (s, a) = (State(c.0.clone()), Extension(c.1.clone()));
     let path = Path(("1001".into(), "airwork".into(), "handoff".into()));
-    body(file(s, a, member(USER).await, path).await).await
+    body(file(s, a, member(USER).await, path, unseen()).await).await
 }
 
 /// Excel を出し、断られたときの理由を返す。
 async fn xlsx_file(c: &Client) -> Option<(u16, &'static str)> {
     let (s, a) = (State(c.0.clone()), Extension(c.1.clone()));
     let path = Path(("1001".into(), "airwork".into(), "xlsx".into()));
-    let result = file(s, a, member(USER).await, path).await;
+    let result = file(s, a, member(USER).await, path, unseen()).await;
     result.err().map(|e| (e.0.as_u16(), e.1))
 }
 
@@ -528,6 +549,15 @@ async fn only_testers_can_use_any_of_the_apis() {
     let text = |v: &str| v.to_owned();
     let base = || text("t");
     let results = [
+        posts::add(
+            s(),
+            a(),
+            other().await,
+            at(),
+            fetch(),
+            Json(post_body(1, "posted", Some(true), "123", "", &[])),
+        )
+        .await,
         list(s(), a(), other().await, Path(text("1001"))).await,
         create(
             s(),
@@ -568,6 +598,7 @@ async fn only_testers_can_use_any_of_the_apis() {
             a(),
             other().await,
             Path((text("1001"), text("airwork"), text("handoff"))),
+            unseen(),
         )
         .await,
         shorten(
@@ -620,13 +651,21 @@ async fn every_medium_needs_a_confirmation_and_an_unchanged_source() {
             .unwrap()
             .iter()
             .map(|f| f[0].as_str().unwrap().to_owned())
+            .filter(|f| f != "copy")
             .chain(["copy".to_owned()])
             .collect();
         let get = |format: String| {
             let c = c.clone();
             async move {
                 let path = Path(("1001".to_owned(), medium.to_owned(), format));
-                file(State(c.0), Extension(c.1), member(USER).await, path).await
+                file(
+                    State(c.0),
+                    Extension(c.1),
+                    member(USER).await,
+                    path,
+                    unseen(),
+                )
+                .await
             }
         };
         let confirm = |draft: Value| {
@@ -691,8 +730,10 @@ async fn every_medium_needs_a_confirmation_and_an_unchanged_source() {
                     let value = f["value"].as_str().unwrap();
                     let value = match key {
                         "VAL02" | "title" | "求人情報タイトル" => title,
-                        "雇用形態コード" | "職種コード" | "応募種別" => "1",
-                        "勤務地コード" => "12345",
+                        "雇用形態コード" => "正社員",
+                        "職種コード" => "倉庫の仕分け",
+                        "応募種別" => "応募フォーム",
+                        "勤務地コード" => "千葉県見本市",
                         "求人タイトル" => "【倉庫の仕分け】見本の見出し",
                         "IMG01_HTTPS_URL" => "https://example.com/sample.jpg",
                         "IMG01_COMMENT" => "倉庫の様子",
@@ -709,6 +750,7 @@ async fn every_medium_needs_a_confirmation_and_an_unchanged_source() {
                         "VAL06" | "加入保険" => "健康保険・厚生年金・雇用保険・労災保険",
                         "VAL53" => "試用期間なし\n受動喫煙対策：敷地内禁煙",
                         "試用期間" => "なし",
+                        "公開" => "いいえ",
                         "受動喫煙防止措置事項" => "敷地内禁煙",
                         "conditions" => "【勤務時間】\n8:00〜17:00（休憩60分）残業なし\n【休日】土日\n【待遇】社会保険完備\n試用期間なし\n敷地内禁煙",
                         _ => value,
@@ -765,8 +807,14 @@ async fn every_medium_needs_a_confirmation_and_an_unchanged_source() {
         for f in &formats {
             let sent = get(f.clone()).await.unwrap();
             if f == "copy" {
-                let values = body(Ok(sent)).await.unwrap()["values"].to_string();
-                assert!(values.contains("倉庫の仕分け"));
+                let sent = body(Ok(sent)).await.unwrap();
+                assert!(sent["values"].to_string().contains("倉庫の仕分け"));
+                // 画面に 1 件ずつ入れる媒体だけ、入力用の一覧が付く。
+                assert_eq!(
+                    sent["entries"].to_string().contains("倉庫の仕分け"),
+                    ["aidem", "jmty"].contains(&medium),
+                    "{medium}"
+                );
             } else {
                 let name = sent.headers()[header::CONTENT_DISPOSITION]
                     .to_str()
@@ -790,5 +838,410 @@ async fn every_medium_needs_a_confirmation_and_an_unchanged_source() {
             refused(get(HANDOFF.into()).await),
             Some((404, "transfer_file_unavailable"))
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_person_decided_comes_back_when_a_draft_is_made_again() {
+    let c = airwork_setup(&["login-sample"]).await;
+    let saved = save_with(&c, &make(&c).await, "C-SAMPLE", "倉庫の仕分け").await;
+    let confirmed = confirm_at(&c, &saved).await.unwrap();
+    let (s, a) = (State(c.0.clone()), Extension(c.1.clone()));
+    let again = CreateBody {
+        replaces: Some(confirmed["updated_at"].as_str().unwrap().to_owned()),
+    };
+    let again = create(s, a, member(USER).await, at(), fetch(), Json(again)).await;
+    let again = body(again).await.unwrap();
+    // クライアントコードと、選んだ値は、誰が・いつ確認したかと一緒に入る。
+    assert_eq!(again["account"]["client_code"], "C-SAMPLE");
+    let note = again["account"]["login_note"].as_str().unwrap();
+    assert!(note.contains("checker@example.testさんが"), "{note}");
+    let field = |key: &str| {
+        let fields = again["fields"].as_array().unwrap();
+        fields.iter().find(|f| f["key"] == key).unwrap().clone()
+    };
+    for (key, value) in [
+        ("commuting_allowance_type", "01"),
+        ("contact_email", "apply@example.test"),
+        ("smoking_section_type", "01"),
+    ] {
+        let field = field(key);
+        assert_eq!(field["value"], value, "{key}");
+        assert_eq!(field["basis"]["weak"], false, "{key}");
+        let origin = field["basis"]["origin"].as_str().unwrap();
+        assert!(origin.contains("確認"), "{key} {origin}");
+    }
+    // 直した文章は引き継がない。確認もやり直す。
+    assert_eq!(field("title")["value"], "仕分け");
+    assert_eq!(again["confirmation"], Value::Null);
+    // 出どころが何であっても、候補には必ず要確認が付く。
+    for field in again["fields"].as_array().unwrap() {
+        if !field["basis"].is_null() {
+            assert_ne!(field["checks"], json!([]), "{}", field["key"]);
+        }
+    }
+}
+
+/// 前の案の値は、同じアカウントの、いまの決まりで作った案からだけ引き継ぐ。
+/// 「確認済み」とみなすのは、画面に確認済みと出る案だけ。
+#[tokio::test(flavor = "multi_thread")]
+async fn only_drafts_shown_as_confirmed_for_the_same_account_are_trusted() {
+    let c = airwork_setup(&["login-sample"]).await;
+    let saved = save_with(&c, &make(&c).await, "C-SAMPLE", "倉庫の仕分け").await;
+    confirm_at(&c, &saved).await.unwrap();
+    let good = || load(&c.0, "1001", "airwork");
+    let seen = |saved: &Saved| decided(saved).2;
+    let good = good().await.unwrap();
+    assert_eq!(seen(&good), Seen::Confirmed);
+    // 確認のあとで中身や要確認の文が変わった案（要約値が合わない）は、確認前とみなす。
+    let mut changed = good.clone();
+    changed.values.insert("title".into(), "別の仕事".into());
+    assert_eq!(seen(&changed), Seen::Draft);
+    assert_eq!(decided(&changed).0, USER);
+    // 中身は同じで期限だけが切れた確認。
+    let mut old = good.clone();
+    let (mut record, customer) = old.confirmation.take().unwrap();
+    record.at = "2026-01-01T00:00:00.000000Z".into();
+    let view = draft(old.clone()).unwrap();
+    record.content_hash = core::content_hash(&view, &customer, &record.by, &record.at);
+    old.confirmation = Some((record, customer));
+    assert_eq!(seen(&old), Seen::Expired);
+    // アカウントが違う・決まらないとき、職業紹介の決まりで作った案は使わない。
+    let account = |login: &str| Account {
+        login_id: login.into(),
+        ..Account::default()
+    };
+    assert!(usable(&good, &account("login-sample")));
+    assert!(!usable(&good, &account("login-other")) && !usable(&good, &account("")));
+    let mut referral = good.clone();
+    referral.source.airwork_direct = false;
+    assert!(!usable(&referral, &account("login-sample")));
+}
+
+/// 職業紹介として載せる決まりで作った案を作り直しても、そのとき入れた連絡先などは入らない。
+#[tokio::test(flavor = "multi_thread")]
+async fn values_of_a_referral_draft_never_enter_the_remade_draft() {
+    let c = airwork_setup(&["login-sample"]).await;
+    let saved = save_with(&c, &make(&c).await, "C-SAMPLE", "倉庫の仕分け").await;
+    let confirmed = confirm_at(&c, &saved).await.unwrap();
+    let remake = |base: Value| {
+        let (s, a) = (State(c.0.clone()), Extension(c.1.clone()));
+        let replaces = Some(base.as_str().unwrap().to_owned());
+        async move {
+            let made = create(
+                s,
+                a,
+                member(USER).await,
+                at(),
+                fetch(),
+                Json(CreateBody { replaces }),
+            );
+            body(made.await).await.unwrap()
+        }
+    };
+    // 印の無い、古い決まりの案にする。
+    let mut source =
+        serde_json::to_value(load(&c.0, "1001", "airwork").await.unwrap().source).unwrap();
+    source.as_object_mut().unwrap().remove("airwork_direct");
+    run(
+        &c.0,
+        format!(
+            "UPDATE job_copy_transfer_drafts SET source=?1 WHERE medium=?2 RETURNING {COLUMNS}"
+        ),
+        vec![source.to_string(), "airwork".into()],
+    )
+    .await
+    .unwrap();
+    let again = remake(confirmed["updated_at"].clone()).await;
+    assert_eq!(again["account"]["client_code"], "");
+    for field in again["fields"].as_array().unwrap() {
+        let origin = field["basis"]["origin"].as_str().unwrap_or("");
+        assert!(!origin.contains("前の案"), "{}", field["key"]);
+        if field["key"] == "contact_email" {
+            assert_eq!(field["value"], "");
+        }
+    }
+    assert!(!again.to_string().contains("apply@example.test"));
+}
+
+/// 入れた記録は足すだけ。同時に書いても、案を直しても作り直しても残り、確認済みの案はそのまま使える。
+#[tokio::test(flavor = "multi_thread")]
+async fn posting_records_are_only_added_and_warn_before_a_second_entry() {
+    const OTHER: &str = "b@example.test";
+    let c = airwork_setup(&["login-sample"]).await;
+    let add = |who: &'static str, body_: posts::PostBody| {
+        let c = c.clone();
+        async move {
+            body(
+                posts::add(
+                    State(c.0),
+                    Extension(c.1),
+                    member(who).await,
+                    at(),
+                    fetch(),
+                    Json(body_),
+                )
+                .await,
+            )
+            .await
+        }
+    };
+    let get = |who: &'static str, seen: String| {
+        let c = c.clone();
+        async move {
+            let path = Path(("1001".into(), "airwork".into(), "handoff".into()));
+            let query = Query(posts::SeenQuery { seen });
+            let sent = file(State(c.0), Extension(c.1), member(who).await, path, query).await;
+            body(sent).await.unwrap()
+        }
+    };
+    let start = |n, seen: &[&str]| post_body(n, "started", None, "", "", seen);
+    let saved = save_with(&c, &make(&c).await, "C-SAMPLE", "倉庫の仕分け").await;
+    // 確認していない案は、入れ始められない。
+    assert_eq!(
+        add(USER, start(1, &[])).await,
+        Err((409, "transfer_not_confirmed"))
+    );
+    let confirmed = confirm_at(&c, &saved).await.unwrap();
+
+    // 2 人が同時に入れ始めると、通るのは 1 人だけ。断られた人には、先の人の記録が返る。
+    let (x, y) = tokio::join!(add(USER, start(1, &[])), add(OTHER, start(2, &[])));
+    let (x, y) = (x.unwrap(), y.unwrap());
+    let (won, lost) = if x.is_array() { (&x, &y) } else { (&y, &x) };
+    assert_eq!(won.as_array().unwrap().len(), 1);
+    assert_eq!(lost["code"], "transfer_already_posted");
+    assert_eq!(lost["posts"], *won);
+    let first = won[0]["id"].as_str().unwrap().to_owned();
+    let (me, them) = if won[0]["by"] == USER {
+        (USER, OTHER)
+    } else {
+        (OTHER, USER)
+    };
+    // 応答が届かずに押し直しても、同じ記録は増えない。
+    let n = if me == USER { 1 } else { 2 };
+    assert_eq!(add(me, start(n, &[])).await.unwrap(), *won);
+    // 入れ始めた本人はファイルを出せる。ほかの人は、記録を見たと印を付けるまで出せない。
+    assert_eq!(get(me, String::new()).await["format"], "tensai-handoff/2");
+    assert_eq!(
+        get(them, String::new()).await["code"],
+        "transfer_already_posted"
+    );
+    assert_eq!(get(them, first.clone()).await["format"], "tensai-handoff/2");
+
+    // 「入れた」は、同時に書いても両方残る。
+    let posted =
+        |n, private, media_ref: &str| post_body(n, "posted", Some(private), media_ref, "", &[]);
+    let (x, y) = tokio::join!(
+        add(USER, posted(11, true, "JOB-123")),
+        add(OTHER, posted(12, false, "https://example.test/jobs/9"))
+    );
+    assert!(x.unwrap().is_array() && y.unwrap().is_array());
+    // 本人でも、入れた記録があれば知らせる。
+    assert_eq!(
+        get(me, String::new()).await["code"],
+        "transfer_already_posted"
+    );
+    let all = format!("{first},{},{}", post_id(11), post_id(12));
+    let sent = get(me, all).await;
+    // 確認の要約値も、転載作業へ渡す形も変わらない。
+    assert_eq!(
+        sent["items"][0]["confirmed"]["content_hash"],
+        confirmed["confirmation"]["content_hash"]
+    );
+    assert!(!sent.to_string().contains("JOB-123"));
+
+    // 取り消しも足すだけで、もとの記録は残る。無い記録は取り消せない。
+    let void = |n, target: &str| post_body(n, "voided", None, "", target, &[]);
+    assert_eq!(
+        add(USER, void(21, &post_id(99))).await,
+        Err((404, "transfer_post_missing"))
+    );
+    let after = add(USER, void(22, &post_id(12))).await.unwrap();
+    let row = |v: &Value, n| {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == post_id(n))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(row(&after, 12)["voided"]["by"], USER);
+    assert_eq!(row(&after, 12)["media_ref"], "https://example.test/jobs/9");
+    assert_eq!(row(&after, 12)["private"], false);
+    let kept = row(&after, 11);
+    assert_eq!(
+        (&kept["by"], &kept["private"], &kept["posted"]),
+        (&json!(USER), &json!(true), &json!(true))
+    );
+
+    // 案を直して保存しても、作り直しても、記録は残る。
+    let edited = save_with(&c, &confirmed, "C-SAMPLE", "倉庫の仕分け係").await;
+    let replaces = Some(edited["updated_at"].as_str().unwrap().to_owned());
+    let (s, a) = (State(c.0.clone()), Extension(c.1.clone()));
+    let again = create(
+        s,
+        a,
+        member(USER).await,
+        at(),
+        fetch(),
+        Json(CreateBody { replaces }),
+    );
+    body(again.await).await.unwrap();
+    let (s, a) = (State(c.0.clone()), Extension(c.1.clone()));
+    let listed = body(list(s, a, member(USER).await, Path("1001".into())).await)
+        .await
+        .unwrap();
+    assert_eq!(listed["posts"], after);
+
+    // 番号の欄に、連絡先や名前は入れられない。
+    for bad in [
+        "taro@example.test",
+        "090-0000-0000",
+        "見本 太郎",
+        "yamada",
+        "http://example.test/1",
+        "https://example.test/?m=a%40example.test",
+    ] {
+        assert_eq!(
+            add(USER, posted(31, true, bad)).await,
+            Err((400, "transfer_post_invalid")),
+            "{bad}"
+        );
+    }
+    // 番号が画面に出ない媒体では空でよい。非公開で入ったかは必ず選ぶ。
+    assert!(add(USER, posted(32, true, "")).await.is_ok());
+    assert_eq!(
+        add(USER, post_body(33, "posted", None, "1", "", &[])).await,
+        Err((400, "transfer_post_invalid"))
+    );
+}
+
+/// 知らせるのは、同じ媒体の、取り消していない記録だけ。自分が入れた記録でも知らせる。
+#[tokio::test(flavor = "multi_thread")]
+async fn posting_notices_follow_the_medium_and_the_cancellation() {
+    const OTHER: &str = "b@example.test";
+    let c = airwork_setup(&["login-sample"]).await;
+    let add =
+        |who: &'static str, to: (&'static str, &'static str), h: HeaderMap, b: posts::PostBody| {
+            let c = c.clone();
+            async move {
+                let path = Path((to.0.to_owned(), to.1.to_owned()));
+                let (s, a) = (State(c.0), Extension(c.1));
+                body(posts::add(s, a, member(who).await, path, h, Json(b)).await).await
+            }
+        };
+    let get = || {
+        let c = c.clone();
+        async move {
+            let path = Path(("1001".into(), "airwork".into(), "handoff".into()));
+            let (s, a) = (State(c.0), Extension(c.1));
+            body(file(s, a, member(USER).await, path, unseen()).await)
+                .await
+                .unwrap()
+        }
+    };
+    let count = || {
+        let c = c.clone();
+        async move {
+            let sql = "SELECT id FROM job_copy_transfer_posts".to_owned();
+            rows(&c.0, sql, vec![])
+                .await
+                .map_err(|e| e.1)
+                .unwrap()
+                .len()
+        }
+    };
+    let (airwork, jmty, elsewhere) = (("1001", "airwork"), ("1001", "jmty"), ("1002", "airwork"));
+    let posted = |n| post_body(n, "posted", Some(true), "JOB-1", "", &[]);
+    let void = |n, target: &str| post_body(n, "voided", None, "", target, &[]);
+    let saved = save_with(&c, &make(&c).await, "C-SAMPLE", "倉庫の仕分け").await;
+    confirm_at(&c, &saved).await.unwrap();
+
+    // 決まった見出しの無い要求は、何も書かずに断る。
+    assert_eq!(
+        add(USER, airwork, HeaderMap::new(), posted(1)).await,
+        Err((403, "csrf_required"))
+    );
+    assert_eq!(count().await, 0);
+    // 別の媒体・別の求人の記録では知らせない。
+    add(OTHER, jmty, fetch(), posted(2)).await.unwrap();
+    add(OTHER, elsewhere, fetch(), posted(3)).await.unwrap();
+    assert_eq!(get().await["format"], "tensai-handoff/2");
+    // 自分が入れた記録だけでも知らせる。
+    add(USER, airwork, fetch(), posted(4)).await.unwrap();
+    assert_eq!(get().await["code"], "transfer_already_posted");
+    // 別の媒体・別の求人からは取り消せず、行も増えない。
+    for (n, from) in [(5, jmty), (6, elsewhere)] {
+        assert_eq!(
+            add(OTHER, from, fetch(), void(n, &post_id(4))).await,
+            Err((404, "transfer_post_missing"))
+        );
+    }
+    assert_eq!(count().await, 3);
+    assert_eq!(get().await["code"], "transfer_already_posted");
+    // 取り消した記録では知らせず、ほかの人も入れ始められる。
+    add(OTHER, airwork, fetch(), void(7, &post_id(4)))
+        .await
+        .unwrap();
+    assert_eq!(get().await["format"], "tensai-handoff/2");
+    let started = add(
+        OTHER,
+        airwork,
+        fetch(),
+        post_body(8, "started", None, "", "", &[]),
+    )
+    .await;
+    assert!(started.unwrap().is_array());
+}
+
+#[test]
+fn media_references_refuse_common_phone_shapes() {
+    for bad in [
+        "090-0000-0000",
+        "09000000000",
+        "0300000000",
+        "81-90-0000-0000",
+        "819000000000",
+        "81300000000",
+        "90-0000-0000",
+        "9000000000",
+        "3-0000-0000",
+        "tel0900000",
+        "tel-300000000",
+        "TEL_12345",
+        "tel0123456789",
+        "phone0123456789",
+        "denwa0123456789",
+        "AB090-0000-0000",
+        "AB-0123456789",
+        "見本 太郎1",
+        "番号AB0123456789",
+        "０９００００００００",
+        "JOB-090-0000-0000",
+        "https://example.test/jobs?tel=300000000",
+        "https://example.test/090-0000-0000",
+        "https://example.test/?p=%2B819000000000",
+        "https://example.test/?m=a@example.test",
+    ] {
+        assert!(!posts::valid_ref(bad), "{bad}");
+    }
+    for good in [
+        "JOB-123",
+        "1234567",
+        "1234567890",
+        "2026-1224-0001",
+        "hotel12",
+        // アイデムの形（英字 2 文字 + 数字 10 桁）。数字だけを見ると電話番号と同じ並びになる。
+        "AB0123456789",
+        "ab9000000000",
+        "XY8100000000",
+        // AirWork・リクロジの形（数字だけ）と、英字と数字の混じった番号。
+        "12345678",
+        "a1b2c3",
+        "https://example.test/x/article-a1b2c",
+        "https://example.test/jobs/1234567890",
+        "https://example.test/hotel/12",
+    ] {
+        assert!(posts::valid_ref(good), "{good}");
     }
 }

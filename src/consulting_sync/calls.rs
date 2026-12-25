@@ -140,7 +140,7 @@ pub struct PDeal {
 }
 
 impl PDeal {
-    fn is_option(&self) -> bool {
+    pub fn is_option(&self) -> bool {
         OPTION_KINDS.contains(&self.kind.as_str()) || OPTION_STAGES.contains(&self.stage.as_str())
     }
 }
@@ -496,48 +496,44 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
     v
 }
 
+/// 一括の読み取りで、頼んだ ID が全部返ったか (Python の夜の設定の `require_complete`)。
+/// まとめられた取引は別の ID で返ることがあるので、ID で確かめる
+fn complete(
+    what: &str,
+    ids: &[String],
+    recs: &[crate::hubspot::HubSpotRecord],
+) -> Result<(), C2Error> {
+    let got: HashSet<&str> = recs.iter().map(|r| r.id.as_str()).collect();
+    if ids.iter().any(|i| !got.contains(i.as_str())) {
+        return Err(C2Error::Stopped(format!(
+            "{what}の一括の読み取りで、頼んだ分の一部が返りませんでした"
+        )));
+    }
+    Ok(())
+}
+
 /// 前回の続きの日 (Python の `nightly.window`)。`CS_日次状態` (gzip の JSON を base64 で分けた行) の
 /// `through` と、読み直し待ちの取引の開始日から決める。表が無ければ既定の日
 pub fn window_since(state: Option<&Table>) -> Result<NaiveDate, String> {
     let Some(t) = state.filter(|t| !t.rows.is_empty()) else {
         return Ok(fallback_since());
     };
-    let col = |n: &str| t.cols.iter().position(|c| c == n);
-    let (Some(pi), Some(di)) = (col("part"), col("data")) else {
-        return Err(format!("{STATE_TABLE}: 列が足りません"));
-    };
-    let mut parts: Vec<(i64, &str)> = Vec::new();
-    for r in &t.rows {
-        let p = r
-            .get(pi)
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .ok_or_else(|| format!("{STATE_TABLE}: 番号が読めません"))?;
-        parts.push((p as i64, r.get(di).map(String::as_str).unwrap_or("")));
-    }
-    parts.sort_by_key(|p| p.0);
-    if parts.iter().enumerate().any(|(i, p)| p.0 != i as i64) {
-        return Err(format!("{STATE_TABLE}: 途中が欠けています"));
-    }
-    let joined: String = parts.iter().map(|p| p.1).collect();
-    use base64::Engine as _;
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(joined.as_bytes())
-        .map_err(|_| format!("{STATE_TABLE}: 読めません"))?;
-    drop(joined);
-    #[derive(serde::Deserialize)]
-    struct Arts {
-        #[serde(rename = "consulting_dashboard/read_retry.json")]
-        read_retry: Option<String>,
-    }
-    #[derive(serde::Deserialize)]
-    struct State {
-        through: String,
-        #[serde(default)]
-        artifacts: Option<Arts>,
-    }
-    let st: State = serde_json::from_reader(flate2::read::GzDecoder::new(&raw[..]))
-        .map_err(|_| format!("{STATE_TABLE}: 中身が読めません"))?;
-    let through = DateTime::parse_from_rfc3339(&st.through)
+    window_since_of(&super::state::decode(t)?)
+}
+
+/// `window_since` の、読み解いた状態から決める版 (同じ中身を何度も読み解かない)
+pub fn window_since_of(st: &super::state::State) -> Result<NaiveDate, String> {
+    window_since_from(
+        &st.through,
+        st.artifacts
+            .get("consulting_dashboard/read_retry.json")
+            .map(String::as_str),
+    )
+}
+
+/// `window_since` の、どこまで読んだかと `read_retry.json` の中身から決める版
+pub fn window_since_from(through: &str, read_retry: Option<&str>) -> Result<NaiveDate, String> {
+    let through = DateTime::parse_from_rfc3339(through)
         .map_err(|_| format!("{STATE_TABLE}: 時刻が読めません"))?;
     let day = |d: i64| {
         (through - chrono::Duration::days(d))
@@ -548,32 +544,80 @@ pub fn window_since(state: Option<&Table>) -> Result<NaiveDate, String> {
     let boundary = day(1);
     let floor = day(3);
     let mut oldest = boundary.clone();
-    if let Some(rr) = st.artifacts.and_then(|a| a.read_retry) {
-        let v: Value = serde_json::from_str(&rr).unwrap_or(Value::Null);
-        let retired: HashSet<String> = v
-            .get("retired")
-            .and_then(Value::as_object)
-            .map(|m| m.keys().cloned().collect())
-            .unwrap_or_default();
-        for (did, since) in v
-            .get("pending")
-            .and_then(Value::as_object)
-            .into_iter()
-            .flatten()
-        {
-            if let Some(s) = since.as_str() {
-                if !retired.contains(did) && s < oldest.as_str() {
-                    oldest = s.to_string();
-                }
-            }
+    for since in retry_pending_from(read_retry)?.into_values() {
+        if since < oldest {
+            oldest = since;
         }
     }
     let w = boundary.min(floor.max(oldest));
     date10(&w).ok_or_else(|| format!("{STATE_TABLE}: 日付が読めません"))
 }
 
+/// 読み直し待ちの取引 (`read_retry.json` の `pending` から、持ち越しをやめた `retired` を除く)。
+/// 取引 ID → 読み直す開始日。表が無ければ空
+pub fn retry_pending(state: Option<&Table>) -> Result<BTreeMap<String, String>, String> {
+    match state.filter(|t| !t.rows.is_empty()) {
+        Some(t) => retry_pending_in(&super::state::decode(t)?),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
+fn retry_pending_in(st: &super::state::State) -> Result<BTreeMap<String, String>, String> {
+    retry_pending_from(
+        st.artifacts
+            .get("consulting_dashboard/read_retry.json")
+            .map(String::as_str),
+    )
+}
+
+fn retry_pending_from(rr: Option<&str>) -> Result<BTreeMap<String, String>, String> {
+    let Some(rr) = rr else {
+        return Ok(BTreeMap::new());
+    };
+    let v: Value =
+        serde_json::from_str(rr).map_err(|_| "read_retry.json が読めません".to_string())?;
+    let retired: HashSet<String> = v
+        .get("retired")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    Ok(v.get("pending")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(did, _)| !retired.contains(*did))
+        .filter_map(|(did, since)| Some((did.clone(), since.as_str()?.to_string())))
+        .collect())
+}
+
 /// C2 を作る (書かない)。`deals` は同じ回の C1 の `CS_取引`、`previous` は前回の表 (通話明細と `CS_メタ`)。
-/// `consultant` は取引の今のコンサル担当 (取引 ID → owner ID)。`since` は検索の開始日 (日本時間)
+/// `since` は検索の開始日 (日本時間)
+/// 取引の側から引く (電話, 取引) の組。取引に付いた電話と、取引の担当者 (コンタクト) に付いた電話だけ。
+/// 会社にだけ付いた電話は使わない (会社の関連は読まない)
+async fn deal_call_pairs(
+    hs: &mut Hs<'_>,
+    tracked: &[String],
+) -> Result<HashSet<(String, String)>, HubSpotError> {
+    let direct = hs.assoc("deals", "calls", tracked).await?;
+    let contacts = hs.assoc("deals", "contacts", tracked).await?;
+    let contact_ids = sorted(contacts.values().flatten().cloned().collect());
+    let contact_calls = hs.assoc("contacts", "calls", &contact_ids).await?;
+    let mut pairs: HashSet<(String, String)> = HashSet::new();
+    for (d, cs) in &direct {
+        for c in cs {
+            pairs.insert((c.clone(), d.clone()));
+        }
+    }
+    for (d, ps) in &contacts {
+        for p in ps {
+            for c in contact_calls.get(p).into_iter().flatten() {
+                pairs.insert((c.clone(), d.clone()));
+            }
+        }
+    }
+    Ok(pairs)
+}
+
 pub async fn build_c2(
     client: &HubSpotClient,
     zoom: &ZoomClient,
@@ -626,6 +670,8 @@ pub async fn build_c2(
         }
         let mut after: Option<String> = None;
         let mut seen = HashSet::new();
+        let mut day_total: Option<u64> = None;
+        let mut day_ids: HashSet<String> = HashSet::new();
         loop {
             let mut body = json!({
                 "filterGroups": [{"filters": [
@@ -638,11 +684,17 @@ pub async fn build_c2(
                 body["after"] = json!(a);
             }
             let j = hs.retry(|| client.search("calls", body.clone())).await?;
-            if j.get("total").and_then(Value::as_u64).unwrap_or(0) >= 10_000 {
+            let Some(total) = j.get("total").and_then(Value::as_u64) else {
+                return Err(C2Error::Stopped(format!(
+                    "{day} の電話の検索の応答に総数がありません"
+                )));
+            };
+            if total >= 10_000 {
                 return Err(C2Error::Stopped(format!(
                     "{day} の電話が 1 万件を超えました"
                 )));
             }
+            day_total.get_or_insert(total);
             for r in j
                 .get("results")
                 .and_then(Value::as_array)
@@ -650,6 +702,7 @@ pub async fn build_c2(
                 .flatten()
             {
                 if let Some(id) = id_of(r.get("id")) {
+                    day_ids.insert(id.clone());
                     let p = r
                         .get("properties")
                         .and_then(Value::as_object)
@@ -674,12 +727,20 @@ pub async fn build_c2(
                 None => break,
             }
         }
+        // 途中までの応答で進まない (C1 の取引の検索と同じ確かめ)。読んでいる間に増えた分は多くてよい
+        if (day_ids.len() as u64) < day_total.unwrap_or(0) {
+            return Err(C2Error::Stopped(format!(
+                "{day} の電話の検索が途中までしか返りませんでした"
+            )));
+        }
         day = day.succ_opt().expect("日付");
     }
     out.stats
         .insert("検索で見つけた電話".into(), objects.keys.len().to_string());
 
-    // 2) 取引の側から電話を引く (後から取引に結び付いた電話)
+    // 2) 取引の側から電話を引く (後から取引に結び付いた電話)。取引に付いた電話と、取引の担当者 (コンタクト) に
+    // 付いた電話だけ。会社にだけ付いた電話は使わない (2026-12-24、Python の夜の更新と同じ)。HubSpot はメールの
+    // ドメインなどで会社を結ぶので、同じ会社の別拠点・グループの別会社への電話が付くため
     let by_id: HashMap<&str, &PDeal> = deals.iter().map(|d| (d.id.as_str(), d)).collect();
     let today_s = today.to_string();
     let tracked = sorted(
@@ -689,45 +750,7 @@ pub async fn build_c2(
             .map(|d| d.id.clone())
             .collect(),
     );
-    let direct = hs.assoc("deals", "calls", &tracked).await?;
-    let contacts = hs.assoc("deals", "contacts", &tracked).await?;
-    let contact_ids = sorted(contacts.values().flatten().cloned().collect());
-    let contact_calls = hs.assoc("contacts", "calls", &contact_ids).await?;
-    let companies = hs.assoc("deals", "companies", &tracked).await?;
-    let mut deals_of: HashMap<String, HashSet<String>> = HashMap::new();
-    for (d, cos) in &companies {
-        for co in cos {
-            deals_of.entry(co.clone()).or_default().insert(d.clone());
-        }
-    }
-    let single = sorted(
-        deals_of
-            .iter()
-            .filter(|(_, ds)| ds.len() == 1)
-            .map(|(co, _)| co.clone())
-            .collect(),
-    );
-    let company_calls = hs.assoc("companies", "calls", &single).await?;
-    let mut pairs: HashSet<(String, String)> = HashSet::new();
-    for (d, cs) in &direct {
-        for c in cs {
-            pairs.insert((c.clone(), d.clone()));
-        }
-    }
-    for (d, ps) in &contacts {
-        for p in ps {
-            for c in contact_calls.get(p).into_iter().flatten() {
-                pairs.insert((c.clone(), d.clone()));
-            }
-        }
-    }
-    let mut by_company: HashSet<(String, String)> = HashSet::new();
-    for co in &single {
-        let d = deals_of[co].iter().next().cloned().unwrap_or_default();
-        for c in company_calls.get(co).into_iter().flatten() {
-            by_company.insert((c.clone(), d.clone()));
-        }
-    }
+    let pairs = deal_call_pairs(&mut hs, &tracked).await?;
     let ci = old.cols.iter().position(|c| c == "call_id");
     let sheet_calls: HashSet<&str> = old
         .rows
@@ -737,7 +760,6 @@ pub async fn build_c2(
     let want = sorted(
         pairs
             .iter()
-            .chain(by_company.iter())
             .map(|(c, _)| c.clone())
             .filter(|c| !sheet_calls.contains(c.as_str()) && !objects.map.contains_key(c))
             .collect(),
@@ -748,26 +770,11 @@ pub async fn build_c2(
         let recs = hs
             .retry(|| client.batch_read("calls", &ids, &CALL_PROPS))
             .await?;
+        complete("電話", &ids, &recs)?;
         for r in recs {
             found.insert(r.id.clone(), props_of(&r.properties));
         }
     }
-    // コンサル担当 (会社にだけ付いた電話を、その取引の担当がかけたときだけ足す)
-    let consultant: HashMap<String, String> = {
-        let mut m = HashMap::new();
-        for chunk in tracked.chunks(100) {
-            let ids = chunk.to_vec();
-            let recs = hs
-                .retry(|| client.batch_read("deals", &ids, &["consultant"]))
-                .await?;
-            for r in recs {
-                if let Some(Some(v)) = r.properties.get("consultant") {
-                    m.insert(r.id.clone(), v.clone());
-                }
-            }
-        }
-        m
-    };
     let in_contract = |cid: &str, did: &str| -> bool {
         let ts = found
             .map
@@ -782,36 +789,11 @@ pub async fn build_c2(
             .unwrap_or_else(|| "9999".into());
         head10(ts) >= start.as_str()
     };
-    let mut keep: HashSet<String> = pairs
+    let keep: HashSet<String> = pairs
         .iter()
         .filter(|(c, d)| found.map.contains_key(c) && in_contract(c, d))
         .map(|(c, _)| c.clone())
         .collect();
-    let mut company_links: HashMap<String, HashSet<String>> = HashMap::new();
-    for (c, d) in &by_company {
-        let Some(p) = found.map.get(c) else { continue };
-        if !in_contract(c, d) {
-            continue;
-        }
-        let who = consultant
-            .get(d)
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .or_else(|| {
-                by_id
-                    .get(d.as_str())
-                    .map(|x| x.owner.clone())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_else(|| "-".into());
-        if p.get("hubspot_owner_id").map(String::as_str).unwrap_or("") == who {
-            company_links
-                .entry(c.clone())
-                .or_default()
-                .insert(d.clone());
-            keep.insert(c.clone());
-        }
-    }
     let mut n_backfill = 0;
     for (k, v) in found.iter() {
         if keep.contains(k) {
@@ -836,7 +818,6 @@ pub async fn build_c2(
         for c in contacts2.get(cid).into_iter().flatten() {
             targets.extend(c2d.get(c).into_iter().flatten());
         }
-        targets.extend(company_links.get(cid).into_iter().flatten());
         let mut targets: Vec<&String> = targets
             .into_iter()
             .filter(|t| valid.contains(t.as_str()))
@@ -903,6 +884,7 @@ pub async fn build_c2(
     let mut targets: Vec<String> = Vec::new();
     let mut have: HashSet<String> = HashSet::new();
     let mut after: Option<String> = None;
+    let mut deals_total: Option<u64> = None;
     loop {
         let mut body = json!({
             "filterGroups": [{"filters": [{"propertyName": "pipeline", "operator": "EQ", "value": PIPELINE_NOUHIN}]}],
@@ -913,6 +895,9 @@ pub async fn build_c2(
             body["after"] = json!(a);
         }
         let j = hs.retry(|| client.search("deals", body.clone())).await?;
+        if after.is_none() {
+            deals_total = j.get("total").and_then(Value::as_u64);
+        }
         for r in j
             .get("results")
             .and_then(Value::as_array)
@@ -939,6 +924,14 @@ pub async fn build_c2(
             None => break,
         }
     }
+    match deals_total {
+        Some(n) if have.len() as u64 >= n && n > 0 => {}
+        _ => {
+            return Err(C2Error::Stopped(
+                "納品管理の取引の検索が途中までしか返りませんでした".into(),
+            ))
+        }
+    }
     // 足すのは、絞った取引に無い稼働中の本体案件 (基本料プランのように HubSpot では閉じたステージにいるものなど)
     let picked: HashSet<&String> = targets.iter().collect();
     let mut added: Vec<String> = core_active(&deals)
@@ -948,6 +941,23 @@ pub async fn build_c2(
     added.sort();
     let added_set: HashSet<String> = added.iter().cloned().collect();
     targets.extend(added.iter().cloned());
+    // 読み直し待ちの取引も足す (Python の `consulting_targets`: 対象の一覧にあるものだけ)
+    let pending = match previous.and_then(|p| p.artifacts.as_ref()) {
+        Some(a) => retry_pending_from(a.get("consulting_dashboard/read_retry.json").as_deref()),
+        None => retry_pending(previous.and_then(|p| p.tables.get(STATE_TABLE))),
+    }
+    .map_err(C2Error::Stopped)?;
+    let mut in_targets: HashSet<String> = targets.iter().cloned().collect();
+    let mut from_retry = 0;
+    for did in pending.keys() {
+        if (have.contains(did) || added_set.contains(did)) && in_targets.insert(did.clone()) {
+            targets.push(did.clone());
+            from_retry += 1;
+        }
+    }
+    targets.sort();
+    out.stats
+        .insert("読み直し待ちから足した取引".into(), from_retry.to_string());
     let target_set: HashSet<&str> = targets.iter().map(String::as_str).collect();
     out.stats
         .insert("突き合わせる取引".into(), targets.len().to_string());
@@ -1312,6 +1322,38 @@ fn new_row_duplicates(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn 取引の側から引く電話は会社にだけ付いた電話を使わない() {
+        use crate::consulting_sync::fake_hubspot::{start, FakeHubSpot};
+        let mut f = FakeHubSpot::default();
+        // 取引 11: 直接の電話 101、担当者 21 の電話 102、会社 31 の電話 103 (会社にだけ付いている)
+        f.link("deals", "calls", "11", &["101"]);
+        f.link("deals", "contacts", "11", &["21"]);
+        f.link("contacts", "calls", "21", &["102"]);
+        f.link("deals", "companies", "11", &["31"]);
+        f.link("companies", "calls", "31", &["103"]);
+        // 取引 12: 会社にだけ電話がある
+        f.link("deals", "companies", "12", &["31"]);
+        let (fake, client) = start(f).await;
+        let mut hs = super::Hs {
+            client: &client,
+            requests: 0,
+        };
+        let got = super::deal_call_pairs(&mut hs, &["11".into(), "12".into()])
+            .await
+            .unwrap();
+        let want: std::collections::HashSet<(String, String)> = [("101", "11"), ("102", "11")]
+            .iter()
+            .map(|(c, d)| (c.to_string(), d.to_string()))
+            .collect();
+        assert_eq!(got, want);
+        assert!(
+            !fake.paths().iter().any(|p| p.contains("companies")),
+            "会社の関連は読まない: {:?}",
+            fake.paths()
+        );
+    }
+
     use super::*;
 
     #[test]

@@ -3,11 +3,17 @@
 
 /** どの応答の meta にも載る、データの取得日時と古さ (routes.rs の freshen) */
 export interface FreshMeta {
+  zoom_status?: 'ready' | 'stale' | 'missing';
+  zoom_last_success_at?: string | null;
   today?: string;
   source_as_of?: string | null;
   source_age_days?: number | null;
   generated_at?: string | null;
   update_schedule?: string | null;
+  /** 直近の夜の更新 (CS_夜の記録) がうまくいかなかったときの 1 行。うまくいった・記録が無いときは項目ごと無い */
+  night_issue?: string | null;
+  /** 台帳 (Mac) が足す電話・メールが、表を作った夜より前のままのときの 1 行。新しければ項目ごと無い */
+  extras_note?: string | null;
   /** 自動の更新の依頼（見張り）が動いているか。false なら自動の依頼のことは出さない */
   auto_refresh?: boolean;
   /** 更新を依頼した日時（JST、RFC3339）。更新完了の日時ではない */
@@ -124,7 +130,7 @@ export interface TeamStatusRow {
   unattended?: number;
   n_flags2: number;
   mtg_critical: number;
-  no_contact: number;
+  no_contact: number | null;
   expiring60: number;
   nps_low: number;
   expiring_week: number;
@@ -142,7 +148,7 @@ export interface ConsultantRow {
 
 export interface ContactCell {
   deals?: number;
-  contacts?: number;
+  contacts?: number | null;
   avg?: number | null;
   small_n?: boolean;
 }
@@ -178,7 +184,7 @@ export interface TeamResponse {
       expiring_week?: number;
       min_flags?: number;
       week_days?: number;
-      unknown?: Partial<Record<string, number>>;
+      unknown?: Partial<Record<string, number | null>>;
       flag_labels?: Record<string, string>;
     };
   };
@@ -218,6 +224,8 @@ export interface DetailEvent {
   direction?: string | null;
   mail_type?: string | null;
   subject?: string | null;
+  /** メールの件名を、担当と管理者でないため外した。 */
+  subject_hidden?: boolean;
   duration_sec?: number | null;
   contact?: boolean;
   handler?: string | null;
@@ -228,6 +236,10 @@ export interface DetailEvent {
     summary?: string | null;
     next_action?: string | null;
     concern?: string | null;
+    /** 要約を作れなかった通話だけに入る文字起こしの全文（電話番号などは伏せてある）。 */
+    transcript?: string | null;
+    /** 全文があるが、この人には届かないときの一言（担当と管理者だけが読める） */
+    transcript_note?: string | null;
     model?: string | null;
     generated_at?: string | null;
   } | null;
@@ -415,6 +427,7 @@ export interface ResultsResponse {
   };
   pending_recordings?: { rows?: { date: string; subject?: string; host?: string; candidates?: string; reason?: string }[] } | null;
   headquarters?: {
+    truncated?: boolean;
     meta?: { n_houjin?: number; cpa_rule?: string; cancel_rule?: string };
     rows?: { houjin: string; name?: string | null; sites: number; deals: number; active: number; spread?: number | null }[];
   };
@@ -464,7 +477,7 @@ export interface StageStayResponse {
 }
 export interface FocusResponse {
   meta: FreshMeta & { hubspot_portal_id?: string };
-  nps_low: { threshold: number; n: number; n_have_nps: number; n_act: number; coverage: number | null; dist: { v: number; n: number }[]; rows: { deal_id: string; name?: string | null; nps: number; nps_month: string; amount: number | null; days_to_expiry: number | null; n_contact: number }[]; note: string };
+  nps_low: { threshold: number; n: number; n_have_nps: number; n_act: number; coverage: number | null; dist: { v: number; n: number }[]; rows: { deal_id: string; name?: string | null; nps: number; nps_month: string; amount: number | null; days_to_expiry: number | null; n_contact: number | null }[]; note: string };
   cpa: { worse: number; judged: number; skipped_censored: number; skipped_no_site: number; truncated?: boolean; rows: { site: string; site_name: string | null; prev: number; last: number; ratio: number | null; n_points: number }[]; note: string };
   mtg_layers: { n_act: number; both: number; only_recording: number; only_mail: number; neither: number; note: string };
   shape: { n_display: number; multi_site: number; ltv: BoxStats | null; multi_site_note: string };

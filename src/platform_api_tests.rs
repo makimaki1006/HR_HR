@@ -179,11 +179,11 @@ async fn api_navはログイン済みなら定義どおりのjsonを返す() {
         .collect();
     assert_eq!(
         header_ids,
-        ["guide", "settings", "logout"],
+        ["settings", "logout"],
         "非 admin に「管理」は出ない"
     );
-    assert_eq!(v["header_links"][1]["href"], "/my/profile");
-    assert_eq!(v["header_links"][2]["href"], "/logout");
+    assert_eq!(v["header_links"][0]["href"], "/my/profile");
+    assert_eq!(v["header_links"][1]["href"], "/logout");
     assert_eq!(
         v["groups"],
         serde_json::json!([{"id": "explore", "label": "調べる"}])
@@ -255,7 +255,7 @@ async fn api_navは管理者にだけ管理リンクを出す() {
     assert_eq!(admin["label"], "管理");
     assert_eq!(admin["href"], "/admin/usage");
     assert_eq!(admin["kind"], "page");
-    assert_eq!(v["header_links"].as_array().unwrap().len(), 4);
+    assert_eq!(v["header_links"].as_array().unwrap().len(), 3);
     // CRM は Google ログイン (会社ドメイン) の人だけ。このテストはパスワードログインなので、管理者でも出ない
     assert!(
         v["items"]
@@ -520,18 +520,19 @@ async fn 未ログインのapiはaccept_jsonかつhx_request無しのときだ�
     )
     .await;
     assert_eq!(res.status(), StatusCode::OK);
-    // /api/v1 (認証不要) は変わらない: 401 にも 303 にもならない
-    let res = send(
-        &app,
-        "GET",
-        "/api/v1/companies?q=x",
-        None,
-        &[("accept", "application/json")],
-        None,
-    )
-    .await;
-    assert_ne!(res.status(), StatusCode::UNAUTHORIZED);
-    assert_ne!(res.status(), StatusCode::SEE_OTHER);
+    // /api/v1 は 2026-12-24 に止めた: ログインの有無によらず 410 (303 にも 401 にもしない)
+    for c in [None, Some(cookie.as_str())] {
+        let res = send(
+            &app,
+            "GET",
+            "/api/v1/companies?q=x",
+            c,
+            &[("accept", "application/json")],
+            None,
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::GONE);
+    }
 }
 
 /// jobgen は `jobgen_auth_middleware` → `require_auth` の別経路。同じ条件で 401 JSON になる。

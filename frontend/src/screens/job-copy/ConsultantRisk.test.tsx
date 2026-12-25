@@ -174,7 +174,7 @@ it('担当者の応答に一覧が無くても画面は落ちず、読み込め�
 it('本番の準備中の応答（{"status":"preparing"}）では、顧客・求人の画面に準備中の 1 行を出し、取り直しは間隔を広げる', async () => {
   vi.useFakeTimers();
   try {
-    for (const url of ['?company=9&owner=314945657&owner_field=consultant', '?listing=501&owner=314945657&owner_field=consultant']) {
+    for (const url of ['?company=9&owner=314000001&owner_field=consultant', '?listing=501&owner=314000001&owner_field=consultant']) {
       window.history.replaceState(null, '', `/app/job-copy${url}`);
       const fetchMock = vi.fn(() => Promise.resolve(new Response(JSON.stringify({ status: 'preparing' }), { status: 200, headers: { 'content-type': 'application/json' } })));
       vi.stubGlobal('fetch', fetchMock);
@@ -232,4 +232,26 @@ it('小窓は次へ進むボタンを記録の上に出し、記録は最新3件
   expect(screen.queryByText('架空の通話4')).toBeNull();
   fireEvent.click(within(dialog).getByRole('button', { name: '残りを見る（2件） ▾' }));
   expect(within(dialog).getAllByRole('article')).toHaveLength(5);
+});
+
+it.each([true, false])('Zoom を読めていないことを注記に出す（順調=%s）', async good => {
+  const show = async (patch: Partial<typeof riskFixture>) => {
+    const fixture = good ? goodFixture : riskFixture;
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(Response.json({ ...fixture, ...patch }))));
+    render(<ConsultantRisk good={good} />);
+    await screen.findByText(/のデータ/);
+  };
+  await show({ zoom_status: 'missing', ...(good ? { rows: [] } : {}) });
+  expect(screen.getByText(/Zoom 開催記録は未取得です/)).toBeTruthy();
+  if (good) {
+    // 0 件と見せない
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('順調な案件 未取得');
+    expect(screen.queryByRole('table')).toBeNull();
+  } else expect(screen.getAllByRole('table').length).toBeGreaterThan(0);
+  cleanup();
+  await show({ zoom_status: 'stale', zoom_last_success_at: '2026-10-19 08:30' });
+  expect(screen.getByText(/前回取得分を表示しています（最終取得 2026-10-19 08:30）/)).toBeTruthy();
+  cleanup();
+  await show({ zoom_status: 'ready' });
+  expect(screen.queryByText(/Zoom 開催記録/)).toBeNull();
 });

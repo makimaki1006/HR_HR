@@ -1,3 +1,4 @@
+import { zoomNote } from '../../shared/zoomNote';
 import type { ReactNode } from 'react';
 import { caseManagementHref, flagTone, hubspotDealUrl, shortFlag } from './format';
 import type { FreshMeta } from './types';
@@ -186,6 +187,12 @@ export function autoRefreshText(meta: FreshMeta, age: number | null): string {
  * 文言は Ver1 の setFresh（ledgerStopText）と同じ。
  */
 export function ledgerStopText(meta: FreshMeta): string {
+  const night = meta.night_issue ?? '';
+  const extras = meta.extras_note ?? '';
+  return `${ledgerOnlyText(meta)}${night}${extras}`;
+}
+
+function ledgerOnlyText(meta: FreshMeta): string {
   const l = meta.ledger;
   if (l == null) return '';
   const unknown = l.unknown != null && l.unknown !== '' ? `応募・面接・採用の日ごとの記録が進んでいるかを確かめられません（${l.unknown}）。` : '';
@@ -213,6 +220,7 @@ export function Fresh({ meta }: { meta: FreshMeta }) {
   const gen = meta.generated_at ?? '';
   const age = meta.source_age_days ?? null;
   const when = src === '' ? gen : src;
+  const zoom = zoomNote(meta);
   const auto = autoRefreshText(meta, age);
   if (when === '') {
     return (
@@ -220,6 +228,7 @@ export function Fresh({ meta }: { meta: FreshMeta }) {
         <b>このデータがいつのものか分かりません。</b>
         {meta.today ? <span className="cv2-dim"> 計算の基準日 {meta.today}</span> : null}
         <LedgerStop meta={meta} />
+        {zoom}
       </div>
     );
   }
@@ -238,6 +247,7 @@ export function Fresh({ meta }: { meta: FreshMeta }) {
         <b>{word === '' ? '取得日が分からない' : `${word}の`}データです（{stamp}）。</b>
       )}
       <LedgerStop meta={meta} />
+      {zoom}
       <details className="cv2-more">
         <summary>ほかの時刻</summary>
         <p className="cv2-dim">

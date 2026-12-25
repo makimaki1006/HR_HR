@@ -868,3 +868,187 @@ fn cli_bad_handoff_exits_1() {
     assert_eq!(code, 1);
     assert!(err.contains("manifest.json がありません"), "{err}");
 }
+
+// ---------------------------------------------------------------------------
+// RL40c: 時刻が読めない回を、#577 と同じく予定の手がかりに使わない
+// ---------------------------------------------------------------------------
+
+/// 受け渡しの録画に 1 件足した写し（`fixtures/rl40/zoom_meetings` に足すだけ）。
+fn recordings_with(tmp: &Path, extra: serde_json::Value, participants: u64) -> PathBuf {
+    let dir = tmp.join("zoom_meetings");
+    copy_dir(&fixture("zoom_meetings"), &dir);
+    fs::write(
+        dir.join("recordings-0003.json"),
+        json!({ "recordings": [extra] }).to_string(),
+    )
+    .unwrap();
+    let manifest_path = dir.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let counts = manifest["counts"].as_object_mut().unwrap();
+    let recordings = counts["recordings"].as_u64().unwrap() + 1;
+    let total = counts["participants"].as_u64().unwrap() + participants;
+    counts.insert("recordings".into(), json!(recordings));
+    counts.insert("participants".into(), json!(total));
+    fs::write(&manifest_path, manifest.to_string()).unwrap();
+    dir
+}
+
+/// 取引 2 は時刻の履歴が無い。商談日を 01-13 に移した記録を足し、01-13 の回（時刻なし、仮に 0 時）に
+/// 同じ部屋で日本時間 00:10 に始まった録画を当てる（その日の取引 2 の録画はこれだけ）。
+/// `recipient` があれば取引 2 の案内の宛名にし、`guest` を録画の社外の参加者にする。
+fn link_midnight_recording(recipient: Option<&str>, guest: &str) -> (String, Option<i64>, String) {
+    let tmp = tempfile::tempdir().unwrap();
+    let invitations = tmp.path().join("hubspot_invitations");
+    copy_dir(&fixture("hubspot_invitations"), &invitations);
+    let path = invitations.join("invitations-0001.json");
+    let mut value: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    for deal in value["deals"].as_array_mut().unwrap() {
+        if deal["deal_id"] == "sample-d-2" {
+            deal["schedule"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"value":"2027-01-13","at":"2027-01-10T00:00:00Z"}));
+            if let Some(name) = recipient {
+                deal["recipients"] = json!([name]);
+            }
+        }
+    }
+    fs::write(&path, value.to_string()).unwrap();
+    let recordings = recordings_with(
+        tmp.path(),
+        json!({"uuid":"sample-uuid-g","meeting_id":"91234567890","host_id":"sample-zoom-user-2",
+               "host_hubspot_owner_id":"hs-owner-002","topic":"打ち合わせ",
+               "start_time":"2027-01-12T15:10:00Z","duration":30,"participants_status":"fetched",
+               "participants":[{"name":"サンプルB","internal":true},{"name":guest,"internal":false}]}),
+        2,
+    );
+    let mut conn = sample_conn();
+    meeting_import::import_meetings(&mut conn, Some(&recordings), Some(&invitations), NOW).unwrap();
+    link::link_segments(&mut conn, NOW).unwrap();
+    reason_of(&conn, "sample-uuid-g")
+}
+
+#[test]
+fn untimed_occurrence_is_not_a_schedule_clue_at_midnight() {
+    // 直す前は 0 時の予定に 10 分差で「予定で特定」になっていた。
+    let (status, deal_id, reason) = link_midnight_recording(None, "ゲスト");
+    assert_eq!(status, "pending");
+    assert_eq!(deal_id, None);
+    assert_ne!(reason, "schedule");
+}
+
+#[test]
+fn untimed_occurrence_still_links_by_same_day_recipient() {
+    // 時刻の無い回は予定の手がかりにしないが、同じ日の宛名の手がかりは残る（#577 と同じ）。
+    // 直す前は 0 時の予定と宛名で「予定と宛名で特定」（schedule_recipient）になっていた。
+    assert_eq!(
+        link_midnight_recording(Some("サンプル次郎"), "サンプル次郎"),
+        (
+            "linked".to_string(),
+            Some(2),
+            "same_day_recipient".to_string()
+        )
+    );
+}
+
+#[test]
+fn untimed_email_rows_are_marked() {
+    let mut conn = sample_conn();
+    import_fixture(&mut conn);
+    let rows: Vec<(String, i64)> = conn
+        .prepare(
+            "SELECT source_key, scheduled_time_known FROM ops_meeting_invitations
+              WHERE source IN ('hubspot_email', 'hubspot_meeting') ORDER BY source, source_key",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            ("sample-d-1:91234567890:2027-01-08".to_string(), 1),
+            ("sample-d-1:91234567890:2027-01-12".to_string(), 1),
+            ("sample-d-2:91234567890:2027-01-12".to_string(), 0),
+            ("sample-mtg-1:sample-d-3".to_string(), 1),
+        ]
+    );
+}
+
+#[test]
+fn migration_marks_existing_midnight_email_rows() {
+    let mut conn = db::open_in_memory().unwrap();
+    let before: Vec<(&str, &str)> = db::MIGRATIONS
+        .iter()
+        .copied()
+        .filter(|(name, _)| *name < "0036")
+        .collect();
+    db::migrate_with(&mut conn, &before, NOW).unwrap();
+    db::load_sample(&mut conn).unwrap();
+    for (key, at, source) in [
+        ("rl40c-a", "2027-01-11T15:00:00Z", "hubspot_email"),
+        ("rl40c-b", "2027-01-12T01:30:00Z", "hubspot_email"),
+        ("rl40c-c", "2027-01-11T15:00:00Z", "hubspot_meeting"),
+    ] {
+        conn.execute(
+            "INSERT INTO ops_meeting_invitations
+               (deal_id, zoom_meeting_id, occurrence_key, scheduled_at, scheduled_date, source, source_key)
+             VALUES (1, '90000000001', ?1, ?2, '2027-01-12', ?3, ?1)",
+            params![key, at, source],
+        )
+        .unwrap();
+    }
+    db::migrate(&mut conn, NOW).unwrap();
+    let known = |key: &str| {
+        conn.query_row(
+            "SELECT scheduled_time_known FROM ops_meeting_invitations WHERE source_key = ?1",
+            params![key],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        (known("rl40c-a"), known("rl40c-b"), known("rl40c-c")),
+        (0, 1, 1)
+    );
+}
+
+#[test]
+fn same_day_timed_occurrence_is_chosen_over_untimed() {
+    use super::link::{build_cand, choose_occurrence, DealInfo, Invitation};
+    let inv = |id: i64, key: &str, at: &str, known: bool| Invitation {
+        invitation_id: id,
+        deal_id: 1,
+        occurrence_key: key.into(),
+        scheduled_at: at.into(),
+        scheduled_date: "2027-01-12".into(),
+        recipient_names: None,
+        sent_at: None,
+        source_updated_at: None,
+        time_known: known,
+    };
+    let untimed = inv(1, "a", "2027-01-11T15:00:00Z", false);
+    let timed = inv(2, "b", "2027-01-12T05:00:00Z", true);
+    // 日本時間 01:00 の録画。0 時を時刻とみなすと時刻の無い回の方が近い。
+    let occ = choose_occurrence(&[&untimed, &timed], "2027-01-11T16:00:00Z", "2027-01-12")
+        .unwrap()
+        .unwrap();
+    assert_eq!(occ.invitation_id, 2);
+    // 時刻の無い回しか無ければその回を使い、時刻は空（#577 と同じく予定の手がかりにならない）。
+    let occ = choose_occurrence(&[&untimed], "2027-01-11T16:00:00Z", "2027-01-12")
+        .unwrap()
+        .unwrap();
+    let info = DealInfo {
+        name: "サンプル".into(),
+        pipeline: "p".into(),
+        stage: "s".into(),
+    };
+    let cand = build_cand(1, &info, occ).unwrap();
+    assert_eq!(
+        (cand.meeting_date.as_str(), cand.jikan.as_str()),
+        ("2027-01-12", "")
+    );
+}

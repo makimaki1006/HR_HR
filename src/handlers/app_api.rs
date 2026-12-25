@@ -100,6 +100,7 @@ mod tests {
             .expect("PhoneHearing");
         crate::handlers::job_copy_live::salary_check::SalaryCheckResponse::export_all(&cfg)
             .expect("SalaryCheckResponse");
+        crate::handlers::job_copy_live::ask::export_ts(&cfg);
         AppPingResponse::export_all(&cfg).expect("AppPingResponse の TS 型を書き出せない");
         crate::handlers::crm_metadata::CrmMetadataResponse::export_all(&cfg)
             .expect("CrmMetadataResponse の TS 型を書き出せない");
@@ -166,6 +167,8 @@ mod tests {
         crate::portal::admin::PortalAdminStatus::export_all(&cfg).unwrap();
         crate::portal::mail_grant::PortalAdminMail::export_all(&cfg).unwrap();
         crate::crm::applicant_calendar::routes::ApplicantCalendarStatus::export_all(&cfg).unwrap();
+        crate::deal_note::holds::DealNoteHolds::export_all(&cfg).unwrap();
+        crate::deal_note::holds::DealNoteHoldCandidates::export_all(&cfg).unwrap();
         crate::portal::admin::PortalAdminCustomers::export_all(&cfg).unwrap();
         crate::portal::admin::PortalAdminCustomerDetail::export_all(&cfg).unwrap();
         crate::portal::admin::PortalAdminProbe::export_all(&cfg).unwrap();
@@ -209,6 +212,8 @@ mod tests {
         // 転載案 (案件管理の求人のページ)
         crate::handlers::job_copy_live::transfer::TransferList::export_all(&cfg)
             .expect("TransferList の TS 型を書き出せない");
+        crate::job_gen::transfer::TransferEntry::export_all(&cfg)
+            .expect("TransferEntry の TS 型を書き出せない");
         crate::job_gen::transfer::SourceChange::export_all(&cfg)
             .expect("TransferSourceChange の TS 型を書き出せない");
         // 競合調査 (/app/competitor): レポート本体 (CompetitorReport と依存型)・選択肢・エラー

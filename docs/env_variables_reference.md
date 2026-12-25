@@ -62,7 +62,7 @@
 
 | # | 変数 | デフォルト | 用途 | 未設定時影響 | 参照行 |
 |---|------|----------|------|-------------|--------|
-| 20 | `HUBSPOT_PORTAL_ID` | `23708633` (リクロジ事業部) | コンサルダッシュボードの「HubSpot で開く」「HS」リンク先 `https://app.hubspot.com/contacts/<portal_id>/record/0-3/<deal_id>/` の portal_id。全 `/api/consulting/*` の `meta.hubspot_portal_id` に載せる。`/api/crm/*` の `deep_link` (`record/0-1|0-2|0-3/{id}/`) にも使う | 既定値を使う（公開して困る値ではない。2026-09-28 藤巻さん確認）。空白だけでも既定値 | `src/hubspot/deep_link.rs` `hubspot_portal_id()` (cs_dashboard からはここを経由) |
+| 20 | `HUBSPOT_PORTAL_ID` | `23708633` (リクロジ事業部) | コンサルダッシュボードの「HubSpot で開く」「HS」リンク先 `https://app.hubspot.com/contacts/<portal_id>/record/0-3/<deal_id>/` の portal_id。全 `/api/consulting/*` の `meta.hubspot_portal_id` に載せる。`/api/crm/*` の `deep_link` (`record/0-1|0-2|0-3/{id}/`) にも使う | 既定値を使う（公開して困る値ではない。2026-09-28 ユーザー確認）。空白だけでも既定値 | `src/hubspot/deep_link.rs` `hubspot_portal_id()` (cs_dashboard からはここを経由) |
 | 20b | `APPLICANT_MAIL_APP_URL` | - | 案件管理「応募の報告」(`/app/job-copy?view=applicants`) から開く、報告メールの確認画面 (社内の GAS の Web アプリ) の URL。`https://script.google.com/` で始まり `/exec` で終わるものだけ受け付け、`?sheet=<シートの ID>` を付けて開く。開くだけではメールを送らない | 確認画面のリンクを出さず、シートのメニューからの開き方を案内する。一覧とシートのリンクは出る | `src/handlers/job_copy_live/applicant_report.rs` (2026-12-22 追加) |
 
 `freshen()`（全 API の meta を組む関数）は `AppState` を受け取らず `Sheets` だけで動くため、`AppConfig` を通さず `std::env::var` を直接読んでいる。統合するなら `freshen` の 7 か所の呼び出しに config を通す必要がある（UI/UX 改善の範囲外として据え置き）。
@@ -84,6 +84,7 @@
 | 29 | `PORTAL_GOOGLE_SA_KEY_B64` | `""` | 顧客のシートを読み書きするサービスアカウントの鍵 (base64 の JSON)。PR1 では社内の管理画面の「試しに読む」に使う。対象のシートにこのアドレスを編集者として共有する | 「試しに読む」・シートの登録ができない (管理画面に案内を出す) | `src/portal/sheets.rs` |
 | 30 | `PORTAL_MAIL_SENDER` | `""` | 顧客向け応募者画面の確認コードのメールの送信元にする社員のメールアドレス (公開リポなので値は書かない)。その人の Gmail から送る。許可は社内の管理画面 `/app/portal-admin?view=mail` で送信元本人が押して取る (gmail.send だけ。監査 Turso の `portal_mail_grants`、ADR-036)。CRM のメール送信の許可 (`crm_gmail_grants`) は使わない。31・`CRM_EMAIL_TOKEN_KEY`・Google の設定・`AUDIT_TURSO_*` も必要 (`CRM_EMAIL_ENABLED` は要らない)。ログにはアドレス・トークンを出さない | 確認コードを送れないので、顧客の `/api/portal/*` は 503。設定はあるが許可が無い・取り消された・切れた・送信元が HR_HR で無効化されたときは、確認コードを送る操作 (新しい端末のログイン・送り直し) だけを 503 `mail_failed` で断り、ログイン中の画面・覚えた端末のログインは使える。確認コードはアカウントごとに 1 時間 5 回・全体で 1 時間 200 通まで | `src/portal/mail.rs` (`GmailMailer`) |
 | 31 | `PORTAL_MAIL_REDIRECT_URL` | `""` | 送信元の Gmail の許可の戻り先。パスは `/api/admin/portal/mail/callback` 固定、HTTPS 必須 (localhost は HTTP 可)。例 `https://hr-hw.onrender.com/api/admin/portal/mail/callback`。使う Google の OAuth クライアント (`CRM_EMAIL_GOOGLE_CLIENT_ID` があればそれ、無ければ `GOOGLE_OIDC_CLIENT_ID`) の承認済みリダイレクト URI に登録する | 30 と同じ (送信の設定がそろわない扱い) | `src/portal/mail_grant.rs` |
+| 31b | `PORTAL_TEST_SPREADSHEET_ID` | `""` | 顧客向け応募者画面の社内向けテスト版 (`/app/portal-test`、`/api/portal-test/*`) が読み書きする試し用のスプレッドシートの ID。2026-12-24 まではコードに書いていた (公開リポなので値は書かない)。鍵は `GOOGLE_SA_KEY_B64`。手元の橋渡しサーバー `scripts/portal_dev/sheet_bridge.py` も同じ名前で読む | `/api/portal-test/*` だけが 503「試し用のシートの設定がありません」。ほかの画面は動く | `src/handlers/portal_test/mod.rs` |
 
 ユーザー側の準備 (Google Cloud): OAuth 同意画面を「内部」で作成 → OAuth クライアント ID (ウェブアプリ) を作成 → 承認済みリダイレクト URI に上の URL を登録 → 4 つを Render の環境変数に設定 (`render.yaml` は `sync: false` で名前だけ)。
 
@@ -387,6 +388,12 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | `DEAL_NOTE_DISCOVER_SECS` | `600` | 録画を見つける間隔 (秒、60〜3600)。処理する録画が残っていれば待たずに続け、無ければ 1 分待つ |
 | `DEAL_NOTE_NOTIFY_SECS` | `1800` | 知らせをまとめる間隔 (秒、300〜86400) |
 
+拾えなかった録画の拾い直し (救済、2026-12-23。`src/deal_note/worker/rescue.rs`、ADR-045) に変数は無く、`DEAL_NOTE_ENABLED=1` なら動く。文字起こし無し・AI の読み取りに 3 回失敗・取引を決められない保留を、録画が終わってから 24 時間、1 時間おきに拾い直す。AI の読み取りに失敗したものは 1 録画 3 回まで (前の失敗から 1・4・12 時間空ける)。MiniMax の枠の上限 (429) は 1 回目も拾い直しも回数に数えず、AI の呼び出しを 30 分ずつ休んで枠が戻るのを待つ。対象・回数・拾えなかった理由は状態シートのタブ `hrhr_rescue` (起動時に自動で作る。HR_HR だけが使う)。読むだけのときも動き、結果は `hrhr_dryrun` に出す。
+
+保留の取引を管理者が選ぶ画面 (`/app/admin?view=deal-note-holds`、タブ `hrhr_hold_pick`、ADR-045 の補足) にも変数は無い。人が選んだ録画は拾い直さない。
+
+`DEAL_NOTE_MODE=live` にする前に GAS の `uninstallTriggers` を実行し、動いている実行が終わったこと (最長 30 分) を確かめる。GAS は HR_HR の送信の予約を見ないので、両方が動くと同じ録画のメモが 2 つになりうる。
+
 ### 営業KPI のシートの日次同期 (既定 OFF、GitHub Actions `sales_kpi_daily.yml` の移植、2026-12-23)
 
 画面 (`/sales-kpi`・`/app/sales-kpi`) が読む `KPI営業_*` のシートを HR_HR の中で作る (`src/sales_kpi_sync/`)。数え方・列・並びは非公開リポジトリの `scripts/sales_kpi/sync_daily.py` と同じ。定時は月〜土 6:30 (全部)・月〜金 18:00 (当日の架電と週次)、日本時間。再起動で逃した枠は起動後に取り戻す。切り替え手順は [`docs/sales_kpi_sync_switchover.md`](sales_kpi_sync_switchover.md)。`HUBSPOT_ACCESS_TOKEN`・`ZOOM_ACCOUNT_ID` / `_CLIENT_ID` / `_CLIENT_SECRET` は他と共通。
@@ -400,6 +407,8 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | `SALES_KPI_ROSTER_SHEET` | 未設定 (必須) | 名簿のシート名 (Python の `ROSTER_SHEET` と同じ値) |
 | `SALES_KPI_SYNC_SA_KEY_B64` | `GOOGLE_SA_KEY_B64` | 書き先と名簿を読み書きできるサービスアカウントの鍵 (base64 の JSON)。共通の鍵が書き先の編集者・名簿の閲覧者でなければ、Actions と同じ鍵をここに入れる |
 
+営業KPI の画面の「名簿を開く」「集計除外を開く」「KPI営業_リスト区分」のリンクも、上の `SALES_KPI_ROSTER_SPREADSHEET_ID` (名簿) と `SALES_KPI_SYNC_SPREADSHEET_ID` → `SPREADSHEET_ID` (集計除外・リスト区分) から作る (`src/handlers/sales_kpi/payload.rs` の `SheetLinks`、2026-12-24 まではコードに URL を書いていた)。無いときはリンクにせず「シートの場所の設定がありません」と出す。日次同期を動かさない場合も、リンクを出すなら `SALES_KPI_ROSTER_SPREADSHEET_ID` を入れる。
+
 ### コンサルKPI の専用のスプレッドシート (既定は共通のシート、2026-12-24)
 
 コンサルKPI の `CS_` で始まる 15 枚のタブを、専用のスプレッドシートに分けるための設定。切り替えの順番と戻し方は [`docs/consulting_sheet_switchover.md`](consulting_sheet_switchover.md)。鍵は共通の `GOOGLE_SA_KEY_B64` (専用のシートにこのサービスアカウントを編集者として共有する)。
@@ -408,6 +417,39 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 |------|------|------|
 | `CONSULTING_SPREADSHEET_ID` | 未設定 (`SPREADSHEET_ID` を読む) | 画面が `CS_` のタブを読むスプレッドシート。コンサルKPI・コンサルKPI v2・案件管理・架電クオリティのデータブラウザ・鮮度の見張りは同じクライアントを使うので、1 つの設定で全部が切り替わる。`CS_` 以外のタブは今までどおり `SPREADSHEET_ID` から読む。起動ログに「CS_ のタブは 専用のシート / 共通のシート から読みます」を出す (ID は出さない) |
 | `CONSULTING_WRITE_SPREADSHEET_ID` | `CONSULTING_SPREADSHEET_ID` → `SPREADSHEET_ID` | コンサルKPI の表を書くスプレッドシート (HR_HR の夜の更新。いまは書く段が無く、`consulting_sync --previous-from-sheet` が前回の表をここから読むだけ)。読み先と同じでよい。切り替えのあいだ書き先だけ先に移すときに分ける |
+
+### コンサルKPI の夜の更新を作る段 (`src/consulting_sync/`、2026-12-24)
+
+`consulting_sync` (手元の確かめ) と、これから足す定時の実行が読む。値は社内の情報なので、Render の設定と手元の鍵ファイルにだけ置き、リポジトリには書かない。
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `CONSULTING_INTERNAL_DOMAINS` | 空 (メールの段を止める) | 社内のメールのドメイン (カンマ区切り)。社内の人どうしのメールと、社外の相手を分けるのに使う。**会社で使っているドメインを全部書く** (1 つでも抜けると、そのドメインの社員が社外の相手として数えられる) |
+| `CONSULTING_ZOOM_DEPTS` | 空 (MTG の段を止める) | 録画を読む Zoom の部署名 (カンマ区切り、完全一致)。Python は 1 つの名前から新旧両方の部署名を読むが、こちらは書いた名前だけを読む。**部署の名前を全部書く** (古い名前を残して並べてよい)。書いた部署の全部で 1 人もいないときは止まる。書いていない似た名前の部署があるときは、その数を注意として出す (読まない) |
+| `CONSULTING_LINK_SIGNALS_STAMP` | 空 | 録画の会社名の読み取り (AI) の結果のうち使う印。Python の `extract_link_signals.stamp()` の値と同じものを入れる。空のとき・前の夜の結果のどれとも合わないとき、書く回は止まる (AI で付いた結び付けが外れた表で上書きしないため)。Python 側の読み方を変えたら同じ日に入れ替える |
+| `CONSULTING_DEAL_CHOICE_STAMP` | 空 | 録画の取引の選択 (AI) の結果のうち使う印。Python の `choose_deal.stamp()` の値。扱いは上と同じ |
+| `CONSULTING_MAIL_BODY_LIMIT` | `200000` | 1 晩に本文を読むメールの上限 (Python と同じ) |
+| `CONSULTING_SYNC_ENABLED` | 未設定 (動かさない) | `1` のときだけ夜の更新の定時の周回を始める (火〜土 2:00〜3:30)。始め方は [`docs/consulting_nightly_in_app.md`](consulting_nightly_in_app.md) |
+| `CONSULTING_SYNC_MODE` | 未設定 (作って数えるだけ) | `live` のときだけ専用のシート (`CONSULTING_SPREADSHEET_ID`) に書く。`CONSULTING_SPREADSHEET_ID` が無い・`SPREADSHEET_ID` と同じ・`CONSULTING_WRITE_SPREADSHEET_ID` と違うときは始めない |
+| `CONSULTING_SYNC_MEM_STOP_MB` | `1900` | 夜の更新の読み取りと組み立ての間に、匿名メモリ (cgroup の `memory.stat` の anon。読めなければプロセスの `RssAnon`) がこの MB を超えたら、夜の更新だけを止める (書かない・前の表のまま)。待たずに一気に増える所 (メールの段の始めと終わり) の手前では、今の量に増える見込みを足して確かめる。Linux 以外では測らない |
+| `CONSULTING_SYNC_MEM_HEADROOM_MB` | `800` | 夜の更新を始める前に、`CONSULTING_SYNC_MEM_STOP_MB` までこの MB の空きが無ければ始めない (回数に数えず、空いたら 3:30 までに始める)。Linux 以外では測らない |
+| `CONSULTING_SYNC_TRIAL_SPREADSHEET_ID` | 未設定 | 手元の道具の試し書き (`consulting_sync --nightly --trial-write`) だけが使う写しのシート。`SPREADSHEET_ID` などの本番のシートと同じなら断る。アプリは読まない |
+| `CONSULTING_NIGHTLY_AI` | 未設定 (AI を使わない) | `1` のとき夜の更新の AI の段 (C6) を全部動かす (種別の判定・会社名・取引の選択・MTG の内容・メールの種類・通話の要約)。鍵は `MINIMAX_API_KEY`、モデルは `MINIMAX_MODEL` (既定 `MiniMax-M3`)。1 週間の枠の残りが `CONSULTING_MINIMAX_MIN_WEEKLY_PCT` (既定 40) %、5 時間の枠が `CONSULTING_MINIMAX_MIN_INTERVAL_PCT` (既定 30) % を切ったら止める。鍵が無いと `CS_メタ` に「止まっています」と出す |
+| `CONSULTING_MTG_LIMIT` | `1000` | 夜の更新が 1 晩に MTG の内容を読む録画の数の上限 |
+| `CONSULTING_MTG_WORKERS` | `8` | MTG の内容の読み取りの並列 |
+| `CONSULTING_MTG_MODEL` | 未設定 (`MINIMAX_MODEL` と同じ) | 議事 (MTG の内容) だけモデルを替える。M3 以外は採用の進捗の数の決まりと検査を足す |
+| `CONSULTING_MTG_CUT_MODEL` | 未設定 (使わない) | 答えが上限で切れた議事だけ、このモデルで読み直す。入れたときは、ふだんのモデルが 1 回切れた所で 2 回目からこのモデルに回す |
+| `CONSULTING_MTG_NEWEST_FIRST` | 未設定 (古い順) | `1` で、たまった議事を新しい順に読む。その夜の新しい録画はどちらでも先に読む |
+| `CONSULTING_MTG_GIVE_UP_TRIES` | `3` | MiniMax の答えが使えなかった夜 (切れた・形が合わない) が何回 (続けてでなくてよい) になったら、その議事を読み直さないとするか。401・402・429・通信の失敗・枠の停止・時間切れの夜は数えない。読み直さない議事は `CS_メタ` の「読めない議事」に出す (消さない)。議事の読み方の設定を替えると 0 から数え直す |
+| `CONSULTING_MTG_STREAM` / `CONSULTING_MTG_REASONING_EFFORT` | `1` / `low` | 議事を M3 以外で読むときの受け取り方と考える量 |
+| `CONSULTING_MTG_STRICT` | 未設定 | `1` で議事のあいさつだけの契約判定と欄の名前の書き違いを止める |
+| `CONSULTING_CALL_LIMIT` / `CONSULTING_CALL_WORKERS` | `395` / `8` | 通話の要約の 1 晩の件数と並列 |
+| `CONSULTING_CALL_VERIFY` | 未設定 (AI の夜だけ動かす) | 通話の要約の 2 段目。`1` で動かし `0` で止める |
+| `CONSULTING_CLASSIFY_LIMIT` | `1000` | 種別の判定・会社名・取引の選択のそれぞれの 1 晩の件数 |
+| `CONSULTING_MAIL_LLM_LIMIT` | `5000` | 1 晩に新しく読むメールの種類の上限 (毎晩の新しい分) |
+| `CONSULTING_MAIL_BACKFILL_SECONDS` / `CONSULTING_MAIL_BACKFILL_WORKERS` | `3600` / `16` | 過去分のメールの種類の読み取りの時間の上限と並列 (ほかの段のあと、残りの時間で読む) |
+| `CONSULTING_MAIL_BACKFILL_MIN_WEEKLY_PCT` | `60` | 1 週間の MiniMax の枠の残りがこの % を切ったら、過去分のメールは読まない (毎晩の分は `CONSULTING_MINIMAX_MIN_WEEKLY_PCT` まで読む) |
+| `MINIMAX_STREAM` / `MINIMAX_REASONING_EFFORT` | 未設定 | 議事・通話の要約・メールの種類の答えを少しずつ受け取る (`1`) ・考える量 (`low`〜`max`、M3 では効かない) |
 
 ### コンサルKPI の日ごとの台帳 (既定 OFF、GitHub Actions `consulting_snapshot_daily.yml` の移植、2026-12-23)
 
@@ -419,6 +461,15 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | `CONSULTING_SNAPSHOT_MODE` | 数えるだけ | `live` のときだけ台帳に書く。それ以外は数えて、書くはずだった行数をログに出す |
 | `TURSO_RECLOG_URL` | 未設定 (必須) | 台帳の Turso の URL (Actions の Secret と同じ値。公開リポなので値は書かない) |
 | `TURSO_RECLOG_TOKEN` | 未設定 (必須) | 同じ Turso のトークン |
+
+### 案件ごとの「過去の連絡」の一覧 (2026-12-24、ADR-046)
+
+案件管理の案件のページの「過去の連絡」(`src/handlers/job_copy_live/contact_links.rs`)。専用の Turso を読むだけで、書かない。どちらかが無い・つながらないときは、その欄だけ「いまは読めません」になる。
+
+| 変数 | 既定 | 用途 |
+|------|------|------|
+| `CONTACT_LINKS_TURSO_URL` | 未設定 | 連絡の一覧の Turso の URL (公開リポなので値は書かない) |
+| `CONTACT_LINKS_TURSO_TOKEN` | 未設定 | 同じ Turso の**読むだけ**のトークン。書けるトークンは入れない |
 
 ### 架電の練習 (`/app/call-practice`、管理者だけ、第 1 段。設計書 `docs/architecture/call-practice-design.md`)
 
@@ -459,6 +510,8 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 - 点検は `src/listing_bruru.rs` (区分は求人チェックと共有)。結果を「ブルル 取得」に書き直し、「修正箇所 一覧・集計」を作り直す。
 - ログインできない会社は「ログインで止まっている」としてエスカレーションに出す (実行の失敗にはしない)。403・429 が返ったら残りの会社は回さずに止める。
 - 手で 1 回回す: `cargo run --bin bruru_patrol_once`。
+- 「チェックの記録」の行が足りなくなったら 200 行ずつ足して書く (`src/portal/sheets.rs` の `write_values`)。シート全体のセルが上限 (1,000 万) に近く足せないときは書かず、ログ (error) と求人チェックの画面に出す。
+- 取得は書けたのに「修正箇所 一覧・集計」の作り直しだけ失敗したときは、週の巡回の見回り (30 分おき) が集計の作成時刻と取得日時を比べてやり直す。
 
 ### アイデム（jobギア求人管理）の毎朝の点検 (2026-12-14、2026-12-15 に CSV の元を専用PC へ)
 

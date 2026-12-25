@@ -613,7 +613,8 @@ impl ZoomClient {
     /// `GET https://api.zoom.us/v2{path}` (読み取り)。状態と本文の JSON をそのまま返す
     /// (コンサルKPI の夜の更新の MTG の突き合わせが、400・403・404 も結果として控えるため)。
     /// `path` は `/` で始まり、空白・`..`・`//`・`#` を含まないもの (呼び出し側で値を百分率符号化する)。
-    /// 429・5xx・通信の失敗は `Transient`。本文が JSON でなければ空の JSON
+    /// 429・5xx・通信の失敗と、成功の応答で本文が JSON でないときは `Transient`。
+    /// 失敗の応答 (400・403・404 など) で本文が JSON でなければ空の JSON
     pub async fn get_v2(&self, path: &str) -> Result<(u16, Value), ZoomError> {
         let safe = path.starts_with('/')
             && !path.contains("..")
@@ -644,10 +645,68 @@ impl ZoomClient {
             .await
             .map_err(|_| ZoomError::Transient("body".into()))?;
         crate::mem_watch::received(crate::mem_watch::Peer::Zoom, body.len());
-        Ok((
-            st,
-            serde_json::from_slice(&body).unwrap_or_else(|_| serde_json::json!({})),
-        ))
+        match serde_json::from_slice(&body) {
+            Ok(v) => Ok((st, v)),
+            // 成功の応答で中身が読めないときは空として進めない (参加者 0 人・録画 0 件にしない)。やり直す
+            Err(_) if (200..300).contains(&st) && !(st == 204 && body.is_empty()) => Err(
+                ZoomError::Transient(format!("http {st} の本文が JSON でない")),
+            ),
+            Err(_) => Ok((st, serde_json::json!({}))),
+        }
+    }
+
+    /// 録画のファイル (`recording_files[].download_url`) を文字として読む (コンサルKPI の夜の更新の文字起こし)。
+    /// Zoom のホストの https の URL だけ。先に認証の見出しで読み、読めなければ `access_token` を付けて読み直す
+    /// (非公開リポジトリの `download_vtt_raw` と同じ順)。(状態, 中身)。中身は 200 で空でないときだけ
+    pub async fn download_text(&self, url: &str) -> Result<(u16, Option<String>), ZoomError> {
+        let zoom_host = url.starts_with("https://")
+            && url
+                .split('/')
+                .nth(2)
+                .is_some_and(|h| h == "zoom.us" || h.ends_with(".zoom.us"));
+        if !zoom_host {
+            return Ok((0, None));
+        }
+        let tok = self.bearer().await?;
+        let read = |r: reqwest::Response| async move {
+            let st = r.status().as_u16();
+            if st != 200 {
+                return (st, None);
+            }
+            match crate::mem_watch::read_body(crate::mem_watch::Peer::Zoom, r).await {
+                Ok(b) if !b.is_empty() => (st, Some(String::from_utf8_lossy(&b).into_owned())),
+                _ => (st, None),
+            }
+        };
+        let mut first = 0;
+        if let Ok(r) = self
+            .http
+            .get(url)
+            .bearer_auth(&tok)
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+        {
+            let (st, body) = read(r).await;
+            if body.is_some() {
+                return Ok((st, body));
+            }
+            first = st;
+        }
+        if let Ok(r) = self
+            .http
+            .get(url)
+            .query(&[("access_token", tok.as_str())])
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+        {
+            let (st, body) = read(r).await;
+            if body.is_some() {
+                return Ok((st, body));
+            }
+        }
+        Ok((first, None))
     }
 
     /// 1 日分 (UTC の `from`/`to`) の軽い通話ログ。上限 `MAX_LIVE_PAGES` ページ
@@ -1348,8 +1407,8 @@ mod tests {
     #[test]
     fn caller_is_the_zoom_user_of_the_closest_outbound_log() {
         let users: HashMap<String, String> = [
-            ("U1".to_string(), "kubo@x".to_string()),
-            ("U2".to_string(), "aikawa@x".to_string()),
+            ("U1".to_string(), "kono@x".to_string()),
+            ("U2".to_string(), "otsuno@x".to_string()),
         ]
         .into();
         let pages = vec![
@@ -1370,8 +1429,8 @@ mod tests {
         // 着信と、メールが分からない人は除く
         assert_eq!(e.len(), 2);
         let at = ms("2026-10-15T01:00:00Z");
-        // 5 秒差の久保さんが、150 秒差の相川さんより近い
-        assert_eq!(pick_caller(&e, "312345678", at), Some("kubo@x"));
+        // 5 秒差の甲野さんが、150 秒差の乙野さんより近い
+        assert_eq!(pick_caller(&e, "312345678", at), Some("kono@x"));
         // 3 分を超えたら別の電話
         assert_eq!(
             pick_caller(&e[1..], "312345678", ms("2026-10-15T00:59:29Z")),
@@ -1379,7 +1438,7 @@ mod tests {
         );
         assert_eq!(
             pick_caller(&e[1..], "312345678", ms("2026-10-15T00:59:30Z")),
-            Some("aikawa@x")
+            Some("otsuno@x")
         );
         assert_eq!(pick_caller(&e, "311111111", at), None);
     }

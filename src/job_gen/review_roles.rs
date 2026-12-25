@@ -5,7 +5,7 @@
 //! # なぜ必要か
 //!
 //! Google クチコミには「中の人(社員・元社員)の証言」と「外から来た人(納品ドライバー・
-//! 来訪者)の証言」が混在する。実データ(センコー)では **待機時間・荷降ろしの不満は
+//! 来訪者)の証言」が混在する。実データでは **待機時間・荷降ろしの不満は
 //! ほぼ全て取引先ドライバーの投稿**であり、これを社員の労働実態(残業・拘束時間)の
 //! 根拠に使うと事実誤認になる。一方で、会社名で検索した求職者の目には入るので
 //! 「検索評判リスク」としては有効。この2用途を型で分離するのがこのモジュールの役割。
@@ -301,12 +301,12 @@ fn nth_char_forward(text: &str, from: usize, ceil: usize, n: usize) -> usize {
 mod tests {
     use super::*;
 
-    /// センコー実クチコミ(`C:\Users\fuji1\Downloads\テスト_センコー\センコー　口コミ.csv`)より逐語。
-    const SENKO_WAIT_7H: &str =
-        "過去最長に待たされましたなんと！！7時間待機\n遅くなるなら一言言えばいいのになんも言わない24年問題大丈夫なのか？Gメン来て？";
-    const SENKO_WAIT_EGUI: &str = "待機時間えぐいって。\n\nどーにかしてくれ。";
-    const SENKO_LOADING: &str =
-        "積み込みに来ました。\n\n受付にて立って待ってたけど、フロントの方々はガン無視でした。";
+    /// 架空のクチコミ (実データで見た投稿の型をまねた例)。
+    const SAMPLE_WAIT_7H: &str =
+        "今日は過去最長に待たされました。5時間待機\n遅れるなら一言ほしいのに何も言われない。";
+    const SAMPLE_WAIT_EGUI: &str = "待機時間が長すぎます。\n\nなんとかしてほしい。";
+    const SAMPLE_LOADING: &str =
+        "積み込みに来ました。\n\n受付で立って待っていましたが、誰も声をかけてくれませんでした。";
 
     /// 全ての evidence_phrase は原文の逐語部分文字列でなければならない(引用実在チェック)。
     fn assert_evidence_is_verbatim(text: &str, r: &RoleClassification) {
@@ -325,8 +325,8 @@ mod tests {
     }
 
     #[test]
-    fn senko_wait_7h_is_visiting_driver() {
-        let r = classify_speaker(SENKO_WAIT_7H);
+    fn sample_wait_7h_is_visiting_driver() {
+        let r = classify_speaker(SAMPLE_WAIT_7H);
         assert_eq!(r.role, SpeakerRole::VisitingDriver);
         assert!(
             !r.usable_for_working_conditions,
@@ -337,40 +337,40 @@ mod tests {
             ev.contains("待たされ") || ev.contains("待機"),
             "根拠に待機系の語がない: {ev}"
         );
-        assert_evidence_is_verbatim(SENKO_WAIT_7H, &r);
+        assert_evidence_is_verbatim(SAMPLE_WAIT_7H, &r);
     }
 
     #[test]
-    fn senko_wait_egui_is_visiting_driver() {
-        let r = classify_speaker(SENKO_WAIT_EGUI);
+    fn sample_wait_egui_is_visiting_driver() {
+        let r = classify_speaker(SAMPLE_WAIT_EGUI);
         assert_eq!(r.role, SpeakerRole::VisitingDriver);
         assert!(!r.usable_for_working_conditions);
         let ev = r.evidence_phrase.clone().expect("根拠引用が必要");
         assert!(ev.contains("待機"), "根拠に待機系の語がない: {ev}");
-        assert_evidence_is_verbatim(SENKO_WAIT_EGUI, &r);
+        assert_evidence_is_verbatim(SAMPLE_WAIT_EGUI, &r);
     }
 
     /// 「来ました」(来訪者cue)と「積み込み」(ドライバーcue)が同居する実データ。
     /// ドライバーを優先する。
     #[test]
-    fn senko_loading_prefers_driver_over_visitor() {
-        let r = classify_speaker(SENKO_LOADING);
+    fn sample_loading_prefers_driver_over_visitor() {
+        let r = classify_speaker(SAMPLE_LOADING);
         assert_eq!(r.role, SpeakerRole::VisitingDriver);
         assert!(!r.usable_for_working_conditions);
-        assert_evidence_is_verbatim(SENKO_LOADING, &r);
+        assert_evidence_is_verbatim(SAMPLE_LOADING, &r);
     }
 
-    /// センコー実データの本文ありクチコミ全6件。1件も「中の人の証言」ではない。
+    /// 本文ありクチコミ 6 件 (架空)。1件も「中の人の証言」ではない。
     /// = このケースの労働実態(残業・拘束時間)をクチコミから推定してはならない。
     #[test]
-    fn senko_all_nonempty_reviews_are_unusable_for_working_conditions() {
+    fn sample_all_nonempty_reviews_are_unusable_for_working_conditions() {
         let reviews = [
-            SENKO_LOADING,
-            "毎度毎度、爆音マフラーや突き出たパーツの違法改造トラックが出入りしていることを許容している事業所",
-            "AM11時に受付して15時になっても呼ばれない。去年行政指導受けたんちがうの？",
-            "2024年問題ガン無視！！\n長時間待機当たり前！！",
-            SENKO_WAIT_7H,
-            SENKO_WAIT_EGUI,
+            SAMPLE_LOADING,
+            "いつも大きな音の車が出入りしているのを放っている事業所",
+            "朝10時に受付して昼を過ぎても呼ばれない。改善はまだなのか。",
+            "長時間の待機が当たり前！！\n改善の気配なし！！",
+            SAMPLE_WAIT_7H,
+            SAMPLE_WAIT_EGUI,
         ];
         for text in reviews {
             let r = classify_speaker(text);
@@ -385,10 +385,10 @@ mod tests {
         // うち待機・積み込みに言及した4件はドライバーとして拾えている
         // (残り2件は cue が無く Unknown = 上の known_limitation_* を参照)。
         let drivers = [
-            SENKO_LOADING,
-            "2024年問題ガン無視！！\n長時間待機当たり前！！",
-            SENKO_WAIT_7H,
-            SENKO_WAIT_EGUI,
+            SAMPLE_LOADING,
+            "長時間の待機が当たり前！！\n改善の気配なし！！",
+            SAMPLE_WAIT_7H,
+            SAMPLE_WAIT_EGUI,
         ];
         for text in drivers {
             assert_eq!(
@@ -499,13 +499,11 @@ mod tests {
     }
 
     /// 既知の限界(取りこぼし): cue 語が無いドライバー投稿は Unknown になる。
-    /// センコー実データの「AM11時に受付して15時になっても呼ばれない」がこれ。
+    /// 「朝に受付して昼を過ぎても呼ばれない」のような投稿がこれ。
     /// 「受付して」を cue にすると来訪者・利用者で誤爆するため v1 では入れない。
     #[test]
     fn known_limitation_driver_without_cue_is_unknown() {
-        let r = classify_speaker(
-            "AM11時に受付して15時になっても呼ばれない。去年行政指導受けたんちがうの？",
-        );
+        let r = classify_speaker("朝10時に受付して昼を過ぎても呼ばれない。改善はまだなのか。");
         assert_eq!(
             r.role,
             SpeakerRole::Unknown,
@@ -521,7 +519,7 @@ mod tests {
     /// 検索評判リスクとしては有効なので、呼び出し側は Unknown を捨てないこと。
     #[test]
     fn known_limitation_reputation_only_review_is_unknown() {
-        let r = classify_speaker("違法改造トラックが出入りしていることを許容している事業所");
+        let r = classify_speaker("整備の行き届かない車が出入りしても注意しない事業所");
         assert_eq!(r.role, SpeakerRole::Unknown);
     }
 

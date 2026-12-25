@@ -28,8 +28,8 @@ BPO のアポインターと新規営業が、ヒアリングの台本 v1 の 4 
 
 ### 1.3 材料
 
-- 台本: `/Users/s_fujimaki/Documents/apoq-work/hearing_script_v1/script_and_report.html` (ヒアリング台本 v1、2026-10-28)
-- 根拠の数字: `/Users/s_fujimaki/Documents/apoq-work/summary/report.html` (まとめの報告書)
+- 台本: `~/Documents/apoq-work/hearing_script_v1/script_and_report.html` (ヒアリング台本 v1、2026-10-28)
+- 根拠の数字: `~/Documents/apoq-work/summary/report.html` (まとめの報告書)
 - この設計書とリポジトリには、どちらの材料からも文字起こし・会社名・先方の個人名を写さない。型と言い回しの例は架空のものだけを使う (§4.5)。
 
 ## 2. 既存の仕組み (調べた結果)
@@ -751,7 +751,7 @@ frontend/src/screens/call-practice/   画面
 ### 11.3 お客さん役の話し方と実際の返事の例
 
 - 話し方: 素っ気なく、ふつうの返事は 10〜25 文字。「はい」「ええ」「まあ」「そうですね」で短く受ける。敬語は崩しすぎない。接客調 (「ありがとうございます」「承知いたしました」) は使わない。型ごとの温度差 (ぶっきらぼう・ふつう・話し好き) は残す。
-- 実際の返事の例: 既存の架電の文字起こし (`/Users/s_fujimaki/Documents/apoq-work/calls/tx`、2,022 本、読み取りだけ) から、担当者側の短い返事を場面ごと (出た直後・用件の直後・日時を言われたとき・断るとき) に数えた。リポジトリに入れたのは `src/call_practice/data/real_phrases.json` の 27 件だけ (§4.5 の決まりに従う)。固有名詞を避ける条件は、45 文字以内・数字や人名・会社名らしい語を含まない・2 本以上の別の通話に同じ文が出る、の 3 つ。同じ文が複数の通話に出るので、特定の通話・会社は特定できない。条件は Rust のテスト (`persona::tests`) でも確かめる。抽出スクリプトと途中のデータは `/Users/s_fujimaki/Documents/apoq-work/call_practice/` に置き、リポジトリには入れない。
+- 実際の返事の例: 既存の架電の文字起こし (`~/Documents/apoq-work/calls/tx`、2,022 本、読み取りだけ) から、担当者側の短い返事を場面ごと (出た直後・用件の直後・日時を言われたとき・断るとき) に数えた。リポジトリに入れたのは `src/call_practice/data/real_phrases.json` の 27 件だけ (§4.5 の決まりに従う)。固有名詞を避ける条件は、45 文字以内・数字や人名・会社名らしい語を含まない・2 本以上の別の通話に同じ文が出る、の 3 つ。同じ文が複数の通話に出るので、特定の通話・会社は特定できない。条件は Rust のテスト (`persona::tests`) でも確かめる。抽出スクリプトと途中のデータは `~/Documents/apoq-work/call_practice/` に置き、リポジトリには入れない。
 
 ### 11.4 採点 (遅さとコメント失敗の原因と直し)
 

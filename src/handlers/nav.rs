@@ -71,7 +71,7 @@ pub struct NavResponse {
     pub is_admin: bool,
     /// コンサル側の自動化を見せてよいテスターか (`auth::consulting_testers`)。
     pub consulting_tester: bool,
-    /// ヘッダー右側: ガイド (?) / 管理 (admin のみ) / 設定 / ログアウト。
+    /// ヘッダー右側: 管理 (admin のみ) / 設定 / ログアウト。
     pub header_links: Vec<NavItem>,
     /// 旧ナビの表示順。hidden の項目も含む (React は hidden=false だけ描く)。
     pub items: Vec<NavItem>,
@@ -87,6 +87,8 @@ pub enum Feature {
     JobgenTools,
     /// CRM (`/app/crm`)。`/api/crm/*` を使える人に出す (`crm_visible`)。
     Crm,
+    /// 質問に答える画面 (`/app/ask`)。決めたテスターだけ (`auth::consulting_testers`)。
+    Ask,
 }
 
 /// 環境変数の判定結果。ハンドラは `from_env()`、テストは任意の値を渡す。
@@ -96,6 +98,8 @@ pub struct NavFeatures {
     pub jobgen_tools: bool,
     /// CRM を出すか。環境変数ではなく利用者の認可で決まる (`crm_visible`)。`from_env()` では false で、`api_nav` が入れる。
     pub crm: bool,
+    /// 質問に答える画面を出すか。利用者で決まるので `from_env()` では false。
+    pub ask: bool,
 }
 
 impl NavFeatures {
@@ -105,6 +109,7 @@ impl NavFeatures {
             keyword_tools: crate::media_engine::handlers::media_engine_enabled(),
             jobgen_tools: !crate::media_engine::config::gemini_api_key().is_empty(),
             crm: false,
+            ask: false,
         }
     }
 
@@ -113,6 +118,7 @@ impl NavFeatures {
             Feature::KeywordTools => self.keyword_tools,
             Feature::JobgenTools => self.jobgen_tools,
             Feature::Crm => self.crm,
+            Feature::Ask => self.ask,
         }
     }
 }
@@ -341,6 +347,17 @@ pub const NAV_DEFS: &[NavDef] = &[
         target: "/app/job-copy",
         group: None,
         requires: None,
+        hidden: None,
+    },
+    // 質問に答える (React 画面 /app/ask)。テスターだけに出す。データは /api/ask/* が同じ条件で返す。
+    NavDef {
+        id: "ask",
+        label: "質問",
+        title: Some("応募が来ている求人・近い顧客の応募実績を、日本語で聞く"),
+        kind: NavKind::App,
+        target: "/app/ask",
+        group: None,
+        requires: Some(Feature::Ask),
         hidden: None,
     },
     // 求人チェック (React 画面 /app/listing-check)。データ (`/api/listing-check/salary`) は案件管理と同じく
@@ -589,7 +606,7 @@ pub fn is_admin(config: &AppConfig, user_email: &str) -> bool {
         .any(|a| a.eq_ignore_ascii_case(user_email))
 }
 
-/// ヘッダー右側のリンク。旧シェルの並び (? / 管理 / 設定 / ログアウト) と同じ。
+/// ヘッダー右側のリンク。旧シェルの並び (管理 / 設定 / ログアウト) と同じ。
 pub fn header_links(is_admin: bool) -> Vec<NavItem> {
     let link = |id: &str, label: &str, title: Option<&str>, kind: NavKind, href: &str| NavItem {
         id: id.to_string(),
@@ -602,13 +619,7 @@ pub fn header_links(is_admin: bool) -> Vec<NavItem> {
         hidden_reason: None,
         hidden_since: None,
     };
-    let mut v = vec![link(
-        "guide",
-        "?",
-        Some("使い方ガイド"),
-        NavKind::LegacyTab,
-        &legacy_tab_href("/tab/guide"),
-    )];
+    let mut v = Vec::new();
     if is_admin {
         v.push(link(
             "admin",
@@ -771,6 +782,9 @@ pub async fn features_for_session(session: &Session, state: &Arc<AppState>) -> N
             &crate::crm::rbac::CrmAccess::from_env(),
         )
         .await,
+        ask: crate::auth::consulting_testers::require(session, state)
+            .await
+            .is_ok(),
         ..NavFeatures::from_env()
     }
 }
@@ -786,9 +800,7 @@ pub async fn api_nav(State(state): State<Arc<AppState>>, session: Session) -> Js
     let admin = is_admin(&state.config, &user_email);
     let features = features_for_session(&session, &state).await;
     let mut nav = build_nav_response(user_email, admin, &features);
-    nav.consulting_tester = crate::auth::consulting_testers::require(&session, &state)
-        .await
-        .is_ok();
+    nav.consulting_tester = features.ask;
     Json(nav)
 }
 
@@ -806,6 +818,7 @@ mod tests {
             keyword_tools,
             jobgen_tools,
             crm: false,
+            ask: false,
         }
     }
 
@@ -989,15 +1002,14 @@ mod tests {
                 .map(|l| (l.id.as_str(), l.label.as_str(), l.href.as_str()))
                 .collect::<Vec<_>>(),
             vec![
-                ("guide", "?", "/?tab=/tab/guide"),
                 ("admin", "管理", "/admin/usage"),
                 ("settings", "設定", "/my/profile"),
                 ("logout", "ログアウト", "/logout"),
             ]
         );
-        assert_eq!(admin[1].title.as_deref(), Some("利用状況・ユーザー管理"));
+        assert_eq!(admin[0].title.as_deref(), Some("利用状況・ユーザー管理"));
         let user = header_links(false);
-        assert_eq!(ids(&user), ["guide", "settings", "logout"]);
+        assert_eq!(ids(&user), ["settings", "logout"]);
         assert!(user.iter().all(|l| !l.hidden));
     }
 
@@ -1114,6 +1126,7 @@ mod tests {
             NAV_DEFS,
             &NavFeatures {
                 crm: true,
+                ask: false,
                 ..features(false, false)
             },
         );
@@ -1141,6 +1154,7 @@ mod tests {
                 is_admin,
                 &NavFeatures {
                     crm: true,
+                    ask: false,
                     ..features(false, false)
                 },
             );
@@ -1171,6 +1185,7 @@ mod tests {
                 is_admin,
                 &NavFeatures {
                     crm: true,
+                    ask: false,
                     ..features(false, false)
                 },
             );

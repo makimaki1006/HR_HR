@@ -1,6 +1,9 @@
 //! Read-only job management. Existing HubSpot associations remain the source of truth.
 #[path = "job_copy_live/apply_reasons.rs"]
 mod apply_reasons;
+/// 日本語の質問に答える画面 (/app/ask)。
+pub mod ask;
+pub(crate) mod deal_access;
 #[path = "job_copy_live/recent_changes.rs"]
 mod recent_changes;
 #[path = "job_copy_live/report_snapshot.rs"]
@@ -35,6 +38,7 @@ mod consultant_flags;
 mod consultant_good;
 mod consultant_houjin;
 mod consultant_risk;
+pub(crate) mod contact_links;
 mod deal_application_reasons;
 mod deal_board;
 mod deal_summary;
@@ -44,6 +48,8 @@ mod indeed_title;
 pub mod jobgear_patrol;
 mod listing_cache;
 pub mod listing_checks;
+#[cfg(test)]
+mod listing_checks_tests;
 mod listing_fix_hints;
 pub mod listing_fix_list;
 mod listing_flags;
@@ -256,6 +262,8 @@ pub struct JobReadService {
     /// 案件ページの応募の読み込み（案件の全求人の分）と会社の案件の応答（5 分、全員で共有）。
     /// 案件を開き直す・タブを行き来するたびに HubSpot を読まない（2026-12-08 負荷試験の結果から）。
     pub(super) page_cache: Arc<PageCache>,
+    /// 「質問に答える」の、直近に読んだ期間の応募 (プロセス内だけ)。
+    ask_applications: Arc<listings::tools::applied::Cache>,
 }
 
 /// 案件ページの読み取りの短いキャッシュ（鍵 → 読んだ時刻と応答）。単一インスタンス前提。
@@ -344,6 +352,7 @@ impl JobReadService {
             detail_cache: Arc::default(),
             applicants: Arc::default(),
             page_cache: Arc::default(),
+            ask_applications: Arc::default(),
         }
     }
     /// The HubSpot client (the image bridge's operator writes wait on its gateway too).
@@ -406,7 +415,9 @@ impl JobReadService {
         valid_id(id)?;
         let mut query = vec![("limit", "100".into())];
         if let Some(after) = after {
-            valid_id(after)?;
+            if after.is_empty() {
+                return Err(fail("association_paging_invalid"));
+            }
             query.push(("after", after.into()));
         }
         let data = self
@@ -452,7 +463,8 @@ impl JobReadService {
         let mut ids = BTreeSet::new();
         let mut after = None;
         let mut seen = BTreeSet::new();
-        for _ in 0..20 {
+        // 件数では打ち切らない。同じ続きの印が 2 度返ったら誤りとして止める。
+        loop {
             let (page, next) = self.associations(from, id, to, after.as_deref()).await?;
             ids.extend(page);
             match next {
@@ -461,10 +473,6 @@ impl JobReadService {
                 _ => return Err(fail("association_paging_invalid")),
             }
         }
-        Err(ReadError(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "association_scope_too_large",
-        ))
     }
     async fn batch(
         &self,
@@ -2189,6 +2197,8 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
             Arc::new(service)
         });
     if let (Some(service), Some(_)) = (&service, state) {
+        // コンサルKPI の案件の詳細も、案件の担当の判定にこの読み取りを使う（文字起こしの全文）。
+        deal_access::register(service);
         listing_patrol::start_worker(service);
         bruru_patrol::start_worker();
         jobgear_patrol::start_worker();
@@ -2351,9 +2361,11 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         )
         .route("/api/listing-check/fixes", get(listing_checks::read_fixes))
         .merge(drafts::router(state, access.clone()))
+        .merge(contact_links::router())
         .merge(saved_notes::router())
         .merge(transfer::router())
         .merge(report_slides::router())
+        .merge(ask::router())
         .layer(Extension(access))
 }
 
@@ -3039,3 +3051,6 @@ mod tests {
 #[cfg(test)]
 #[path = "job_copy_live/tests.rs"]
 mod integration_tests;
+#[cfg(test)]
+#[path = "job_copy_live/transcript_access_tests.rs"]
+mod transcript_access_tests;

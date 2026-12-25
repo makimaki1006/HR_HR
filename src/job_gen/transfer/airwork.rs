@@ -1,16 +1,17 @@
 //! AirWork の求人一括作成。項目・コードは公式の一覧（2026-12-22 確認）による。
 //! https://faq.rct.airwork.net/hc/ja/articles/26576853914521 と 27509965095321。
 //! 各欄の文字数の上限は公開されていない。求人番号は必ず空（新しい求人）で出す。
+use super::candidate::Basis;
 use super::{
-    join, limited, number, plain, xlsx, Field, File, Kind::*, Made, Medium, Must, Need, Placement,
-    Row, Source, Where, CELL_MAX, NO_LOT,
+    airwork_guess::{self, gender_line},
+    join, limited, number, plain, xlsx, Field, File,
+    Kind::*,
+    Made, Medium, Must, Need, Row, Source, Where, CELL_MAX, NO_LOT,
 };
 use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
 
 /// 公式の一覧の 270 項目「日本語名(英名)」。この順で書き出す。
-/// 最後の「有料職業紹介フラグ」だけは一覧に無く、公式の別の案内（57017840838297、2026-10-28 更新）にある列。
-/// 並びの場所は案内に無いので、職業紹介の求人のときだけ最後に付ける。
 const COLUMNS: &str = include_str!("airwork_columns.txt");
 /// 職種の一覧「ID<TAB>大区分＞中区分＞小区分」。
 const OCCUPATIONS: &str = include_str!("airwork_occupations.tsv");
@@ -24,19 +25,18 @@ pub(super) static MEDIUM: Medium = Medium {
         "会社名は AirWork のアカウントに登録された名前で出ます。",
         "取り込み用のファイルは、表計算ソフトで開いて保存し直さないでください（頭の 0 が落ちることがあります）。",
         "画像はまとめて登録できません。取り込んだあとに AirWork の画面で付けてください。",
-        "職業紹介の求人は、AirWork の「会社・申込者」で業種「職業紹介」と許認可番号を登録したアカウントでないと掲載できません。紹介先を非公開にした求人も掲載できません。",
+        "応募受付と職業紹介の案内の行は写していません。文の途中に残った言葉は「直す」に出します。",
         "各欄の文字数の上限は公開されていないため、確かめていません。",
     ],
     fields,
     rules,
     cross,
-    // 許可番号は、アカウントの「会社・申込者」に登録したものが使われる。
     writes,
-    placement: Placement {
-        fields: &["is_placement", "working_location_id_jp"],
-        text: "selection_flow",
-        permit: false,
-    },
+    guess: airwork_guess::guess,
+    same: airwork_guess::same,
+    follow: airwork_guess::follow,
+    // お客様のアカウントに、お客様の直接の募集として載せる（2026-12-24 オーナー決定）。
+    placement: None,
     covers: &[
         "雇用形態", "案件名", "仕事内容", "キャッチコピー", "最寄り駅", "通勤経路", "受動喫煙対策",
         "受動喫煙についての補足情報", "応募資格", "採用予定人数", "勤務時間", "平均稼働時間", "平均稼働日数",
@@ -118,6 +118,9 @@ const PREFECTURES: [&str; 47] = [
     "沖縄県",
 ];
 const NOT_IN_SOURCE: &str = "元の求人に項目がありません。選んでください。";
+/// 顧客ごとに一度決めれば済むことが多い項目。条件がそろう次の案では、前の案の値が候補に入る。
+const ONCE: &str =
+    "元の求人に書かれていません。選んで確認した値は、同じアカウントの次の案で候補に入ることがあります。";
 const BASIC: &str = "職種と仕事";
 const PLACE: &str = "勤務地";
 const PEOPLE: &str = "求める人";
@@ -130,8 +133,38 @@ const APPLY: &str = "選考と応募";
 fn copy(column: &'static str) -> impl Fn(&Source) -> Made {
     move |s| Made::or_blank(s.get(column), "元の求人に書かれていません。")
 }
+/// 職種名に使えない記号。
+const TITLE_SYMBOLS: &str = "「」＜＞【】『』［］＊*／！＃￥☆★♪●◎□■◇◆○";
+/// 職種名。使えない記号は、言葉を変えずに「・」か空白へ置き換えて、元の名前を見せる。
+fn title(s: &Source) -> Made {
+    let name = s.get("案件名");
+    if s.hints.is_none() || !name.contains(|c| TITLE_SYMBOLS.contains(c)) {
+        return copy("案件名")(s);
+    }
+    let text: String = name
+        .chars()
+        .map(|c| match c {
+            '／' | '＊' | '*' => '・',
+            c if TITLE_SYMBOLS.contains(c) => ' ',
+            c => c,
+        })
+        .collect();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return copy("案件名")(s);
+    }
+    Made::candidate(
+        text,
+        Basis {
+            origin: "元の求人の案件名".into(),
+            text: name.into(),
+            weak: false,
+            ask: "職種名に使えない記号を置き換えています。".into(),
+        },
+    )
+}
 fn ask(_: &Source) -> Made {
-    Made::blank(NOT_IN_SOURCE)
+    Made::blank(ONCE)
 }
 /// 喫煙所のコード。決まった短い文と全体が一致したときだけ。少しでも違えば空欄にする。
 fn smoking(text: &str) -> &'static str {
@@ -193,6 +226,25 @@ fn smoking_vague(text: &str) -> bool {
     .contains(&plain(text).as_str())
 }
 /// 喫煙所。2 つの列とほかの項目を合わせて、1 つに決まるときだけ入れる。
+/// 「屋内禁煙」だけを、見出しをつけたり繰り返したりして書いてあるか。
+fn indoor_only(text: &str) -> bool {
+    let mut left = plain(text);
+    let had = left.contains("屋内禁煙");
+    for w in [
+        "屋内禁煙",
+        "受動喫煙防止措置",
+        "受動喫煙対策",
+        "あり",
+        "/",
+        ":",
+        "・",
+        "、",
+        ",",
+    ] {
+        left = left.replace(w, "");
+    }
+    had && left.trim().is_empty()
+}
 fn smoking_made(s: &Source) -> Made {
     let (measure, note) = (s.get("受動喫煙対策"), s.get("受動喫煙についての補足情報"));
     let elsewhere: Vec<String> = mentions(
@@ -233,7 +285,9 @@ fn smoking_made(s: &Source) -> Made {
     if !code.is_empty() && elsewhere.iter().flat_map(|e| e.split('／')).all(agrees) {
         Made::new(code)
     } else if text.is_empty() {
-        Made::blank(NOT_IN_SOURCE)
+        Made::blank(ONCE)
+    } else if indoor_only(&text) {
+        Made::blank("元の求人は「屋内禁煙」だけで、屋外の喫煙所の有無が書かれていません。敷地のどこでも吸えなければ「なし」、外に喫煙所があれば「屋外」を選んでください。選んで確認した値は、同じアカウント・同じ勤務地の次の案で候補に入ることがあります。")
     } else {
         Made::blank(format!(
             "元の求人は「{text}」です。合うものを選んでください。"
@@ -555,86 +609,145 @@ fn limits_insurance(before: &str, line: &str, after_insurance: bool) -> bool {
         || (after_insurance || before.is_empty()) && marked(line)
         || shared.iter().any(|w| text.contains(w))
 }
-/// 社会保険 1 つ。「社会保険完備」か保険の名前だけを書いた行があり、保険に触れるほかの行にも、
-/// 同じ項目のほかの行にも、条件・例外・対象を限る書き方が無いときだけ「あり」。
-/// 1 つでもあれば、どれも決めずに元の文を添えて聞く。
-fn insurance(name: &'static str) -> impl Fn(&Source) -> Made {
-    // 国保・国民年金は会社の社会保険とは別のもの。書いてあれば、加入しない人がいるので聞く。
-    const WORDS: &[&str] = &[
-        "保険",
-        "社保",
-        "労災",
-        "厚生年金",
-        "雇保",
-        "健保",
-        "加入条件",
-        "加入要件",
-        "加入対象",
-        "未加入",
-        "国保",
-        "国民年金",
-    ];
-    // 仕事や会社の紹介の文。言い切りとしては数えず、限る書き方があるかだけを見る。
-    const PROSE: &[&str] = &["案件名", "仕事内容", "キャッチコピー", "応募資格"];
-    let bit = match name {
+// 国保・国民年金は会社の社会保険とは別のもの。書いてあれば、加入しない人がいるので聞く。
+const INSURANCE_WORDS: &[&str] = &[
+    "保険",
+    "社保",
+    "労災",
+    "厚生年金",
+    "雇保",
+    "健保",
+    "加入条件",
+    "加入要件",
+    "加入対象",
+    "未加入",
+    "国保",
+    "国民年金",
+];
+/// 保険について書いてあること。
+struct InsuranceSaid {
+    /// メリットの印で言っている保険と、文で書いている保険。
+    tagged: u8,
+    stated: u8,
+    /// 条件・例外かもしれず、決められない行。
+    unclear: Vec<String>,
+    /// 言い切っている行。
+    said: Vec<String>,
+    /// 保険に触れている項目の文。
+    units: Vec<(String, String)>,
+}
+fn insurance_bit(name: &str) -> u8 {
+    match name {
         "健康保険" => 0b0001u8,
         "厚生年金" => 0b0010,
         "雇用保険" => 0b0100,
         _ => 0b1000,
-    };
-    move |s| {
-        let units: Vec<(&str, String)> = s
-            .units()
-            .into_iter()
-            .filter(|(_, text)| WORDS.iter().any(|w| text.contains(w)))
-            .collect();
-        // メリットの印で言っている保険と、文で書いている保険。
-        let (mut tagged, mut stated) = (0, 0);
-        let mut unclear: Vec<String> = Vec::new();
-        let mut said: Vec<String> = Vec::new();
-        for (column, text) in &units {
-            let prose = PROSE.contains(column);
-            // メリットは「社会保険完備,制服貸与」のように、印を並べたもの。
-            let lines: Vec<&str> = if *column == "メリット" {
-                text.split([',', '\n']).collect()
-            } else {
-                text.lines().collect()
-            };
-            let mention = |l: &str| WORDS.iter().any(|w| l.contains(w));
-            let mut here = false;
-            for line in lines.iter().map(|l| l.trim()).filter(|l| mention(l)) {
-                match insurance_line(line) {
-                    Some(bits) if !prose => {
-                        if *column == "メリット" {
-                            tagged |= bits;
-                        } else {
-                            stated |= bits;
-                        }
-                        here = true;
-                        said.push(line.to_owned());
+    }
+}
+fn insurance_read(s: &Source) -> InsuranceSaid {
+    const WORDS: &[&str] = INSURANCE_WORDS;
+    // 仕事や会社の紹介の文。言い切りとしては数えず、限る書き方があるかだけを見る。
+    const PROSE: &[&str] = &["案件名", "仕事内容", "キャッチコピー", "応募資格"];
+    let units: Vec<(&str, String)> = s
+        .units()
+        .into_iter()
+        .filter(|(_, text)| WORDS.iter().any(|w| text.contains(w)))
+        .collect();
+    // メリットの印で言っている保険と、文で書いている保険。
+    let (mut tagged, mut stated) = (0, 0);
+    let mut unclear: Vec<String> = Vec::new();
+    let mut said: Vec<String> = Vec::new();
+    for (column, text) in &units {
+        let prose = PROSE.contains(column);
+        // メリットは「社会保険完備,制服貸与」のように、印を並べたもの。
+        let lines: Vec<&str> = if *column == "メリット" {
+            text.split([',', '\n']).collect()
+        } else {
+            text.lines().collect()
+        };
+        let mention = |l: &str| WORDS.iter().any(|w| l.contains(w));
+        let mut here = false;
+        for line in lines.iter().map(|l| l.trim()).filter(|l| mention(l)) {
+            match insurance_line(line) {
+                Some(bits) if !prose => {
+                    if *column == "メリット" {
+                        tagged |= bits;
+                    } else {
+                        stated |= bits;
                     }
-                    Some(_) => {}
-                    None if insurance_work(line) || heading(line) => {}
-                    None if prose && !limited(line) => {}
-                    None => unclear.push(line.to_owned()),
+                    here = true;
+                    said.push(line.to_owned());
                 }
+                Some(_) => {}
+                None if insurance_work(line) || heading(line) => {}
+                None if prose && !limited(line) => {}
+                None => unclear.push(line.to_owned()),
             }
-            // かっこだけの行（「（雇用・労災・健康・厚生年金）」）は、保険の行の続き。
-            if here && *column != "メリット" {
-                let known = |l: &str| mention(l) || insurance_line(l).is_some();
-                let open = unsettled(lines.iter().copied(), known);
-                let mut before = "";
-                for line in lines.iter().map(|l| l.trim()) {
-                    if open.contains(&line) && limits_insurance(before, line, mention(before)) {
-                        unclear.push(line.to_owned());
-                    }
-                    // 注記が続く間は、もとの行への注記とみなす。
-                    if line.is_empty() || !marked(line) {
-                        before = line;
-                    }
+        }
+        // かっこだけの行（「（雇用・労災・健康・厚生年金）」）は、保険の行の続き。
+        if here && *column != "メリット" {
+            let known = |l: &str| mention(l) || insurance_line(l).is_some();
+            let open = unsettled(lines.iter().copied(), known);
+            let mut before = "";
+            for line in lines.iter().map(|l| l.trim()) {
+                if open.contains(&line) && limits_insurance(before, line, mention(before)) {
+                    unclear.push(line.to_owned());
+                }
+                // 注記が続く間は、もとの行への注記とみなす。
+                if line.is_empty() || !marked(line) {
+                    before = line;
                 }
             }
         }
+    }
+    InsuranceSaid {
+        tagged,
+        stated,
+        unclear,
+        said,
+        units: units.into_iter().map(|(c, t)| (c.to_owned(), t)).collect(),
+    }
+}
+/// 保険が「ある」と読める文（候補の根拠）。(決められない注記があるか, 文)。
+/// 国保・未加入・対象外など、入らない人がいると読める言葉があれば None。
+pub(super) fn insurance_said(s: &Source, name: &str) -> Option<(bool, String)> {
+    let read = insurance_read(s);
+    let denied = read.unclear.iter().any(|l| {
+        [
+            "国保",
+            "国民",
+            "未加入",
+            "対象外",
+            "なし",
+            "無し",
+            "ない",
+            "ません",
+        ]
+        .iter()
+        .any(|w| l.contains(w))
+    });
+    if denied || (read.tagged | read.stated) & insurance_bit(name) == 0 {
+        return None;
+    }
+    let mut lines = read.said;
+    lines.extend(read.unclear.iter().cloned());
+    lines.dedup();
+    Some((!read.unclear.is_empty(), lines.join("／")))
+}
+/// 社会保険 1 つ。「社会保険完備」か保険の名前だけを書いた行があり、保険に触れるほかの行にも、
+/// 同じ項目のほかの行にも、条件・例外・対象を限る書き方が無いときだけ「あり」。
+/// 1 つでもあれば、どれも決めずに元の文を添えて聞く。
+fn insurance(name: &'static str) -> impl Fn(&Source) -> Made {
+    const WORDS: &[&str] = INSURANCE_WORDS;
+    let bit = insurance_bit(name);
+    move |s| {
+        let InsuranceSaid {
+            tagged,
+            stated,
+            unclear,
+            said,
+            units,
+        } = insurance_read(s);
         let own = if !unclear.is_empty() {
             // 保険に触れていない行は、理由として挙げない。保険にも掛かる注記かは、説明の全体を見せて決めてもらう。
             const ABOUT: &[&str] = &["加入", "適用", "国保", "国民"];
@@ -997,7 +1110,7 @@ fn daily_hours(s: &Source) -> Option<(i64, i64)> {
     }
 }
 /// 試用・研修の説明。列に無ければ、ほかの項目の「試用期間：…」。
-fn trial_note(s: &Source) -> String {
+pub(super) fn trial_note(s: &Source) -> String {
     match s.trial_text() {
         text if text.is_empty() => s.trial_elsewhere(),
         text => text,
@@ -1347,13 +1460,7 @@ fn fields() -> Vec<Field> {
             ("6", "派遣社員"),
             ("8", "業務委託"),
         ]),
-        // 2026-05 からの形。雇用形態には紹介先での雇用形態を入れ、この印で職業紹介の求人にする。
-        Field::new(BASIC, "is_placement", "有料職業紹介の印", Fact, "雇用形態", |s| {
-            Made::new(if s.placement() { "1" } else { "" })
-        })
-        .need(No)
-        .options(&[("1", "有料職業紹介の求人")]),
-        Field::new(BASIC, "title", "職種名", Text, "案件名", copy("案件名")).need(Yes),
+        Field::new(BASIC, "title", "職種名", Text, "案件名", title).need(Yes),
         occupation,
         Field::new(BASIC, "description", "仕事内容", Fact, "仕事内容・補足・メリット", |s| {
             // 補足には契約の期間などの条件も入るので、AI には渡さない。
@@ -1376,13 +1483,7 @@ fn fields() -> Vec<Field> {
         })
         .need(Yes)
         .options(&[("0", "勤務地の指定をする"), ("1", "フルリモート（勤務地の指定をしない）")]),
-        Field::new(PLACE, "working_location_id_jp", "勤務地名", Choice, "会社概要の「会社名：」", |s| {
-            // 職業紹介の求人の勤務地名は、紹介先の会社の名前と決められている。
-            if s.placement() {
-                return s.company().unwrap_or_else(|| {
-                    Made::blank("紹介先の会社の名前が元の求人にありません。人が入れてください。")
-                });
-            }
+        Field::new(PLACE, "working_location_id_jp", "勤務地名", Choice, "", |s| {
             Made::blank(match s.company() {
                 Some(name) => format!("元の求人に事業所の名前がありません。会社名は「{}」です。確かめて入れてください。", name.value),
                 None => "元の求人に事業所の名前がありません。確かめて入れてください。".into(),
@@ -1425,21 +1526,21 @@ fn fields() -> Vec<Field> {
             .options(&[("01", "出向なし"), ("02", "出向あり")]),
         Field::new(PEOPLE, "personal", "求める人材", Fact, "応募資格", copy("応募資格")).need(Yes),
         Field::new(PEOPLE, "age_limit", "年齢の制限", Choice, "応募資格", |s| {
-            let lines: Vec<&str> = s
-                .get("応募資格")
-                .lines()
-                .map(str::trim)
-                .filter(|l| ["歳以", "歳未満", "才以", "歳まで", "定年"].iter().any(|w| l.contains(w)))
-                .collect();
+            let lines = airwork_guess::age_lines(s);
             Made::blank(if lines.is_empty() {
                 NOT_IN_SOURCE.to_owned()
             } else {
-                format!("元の求人に「{}」とあります。読んで選んでください。", lines.join("／"))
+                format!("元の求人に「{}」とあります。定年や深夜の仕事などの理由があれば「あり」を選んで理由を書き、無ければ「なし」を選んでその文を直してください。", lines.join("／"))
             })
         })
             .need(Yes)
             .options(&[("01", "なし"), ("02", "あり")]),
-        Field::new(PEOPLE, "gender_restrictions", "性別の制限", Choice, "", ask)
+        Field::new(PEOPLE, "gender_restrictions", "性別の制限", Choice, "", |s| {
+            Made::blank(match gender_line(s) {
+                Some(line) => format!("元の求人に「{line}」とあります。性別で絞れるのは法令の例外に当たるときだけです。例外でなければ「なし」を選び、その文を性別に触れない書き方に直してください。"),
+                None => NOT_IN_SOURCE.to_owned(),
+            })
+        })
             .need(Yes)
             .options(&[("01", "なし"), ("02", "男性限定"), ("03", "女性限定"), ("04", "女性歓迎")]),
         Field::new(PEOPLE, "hires_number", "採用予定人数", Fact, "採用予定人数", |s| {
@@ -1776,13 +1877,12 @@ fn fields() -> Vec<Field> {
             "selection_flow",
             "選考についての補足説明",
             Fact,
-            "応募方法・応募後のプロセス・職業紹介の案内",
+            "応募方法・応募後のプロセス",
             |s| {
                 Made::new(join(
                     &[
                         s.own("応募方法"),
                         s.own("応募後のプロセス"),
-                        s.placement_text(),
                     ],
                     "\n",
                 ))
@@ -1797,7 +1897,7 @@ fn fields() -> Vec<Field> {
             "連絡先メールアドレス",
             |s| match s.get("連絡先メールアドレス") {
                 "" => Made::blank(
-                    "元の求人にありません。応募の知らせを受けるアドレスを入れてください。",
+                    "元の求人にありません。応募の知らせを受けるアドレスを入れてください。入れて確認した値は、同じアカウントの次の案で候補に入ることがあります。",
                 ),
                 v => Made::check(
                     v,
@@ -1936,7 +2036,7 @@ fn fields() -> Vec<Field> {
 }
 /// 選んだ値によって要る項目 (項目, 値, 要る項目)。公式の「求人を新規作成する方法」とコード一覧による。
 /// 転載作業の部品（recruit-media-pipeline の scripts/tensai_post/check.py）の表と、要る項目をそろえる。
-const WHEN: &[(&str, &[&str], &[&str])] = &[
+pub(super) const WHEN: &[(&str, &[&str], &[&str])] = &[
     (
         "job_type",
         &["3", "5", "6", "7", "8"],
@@ -2053,10 +2153,13 @@ fn cross(values: &Row) -> Vec<(&'static str, String)> {
         }
     }
     if get("total_working_hours_hour").is_empty() && get("working_hours_hour").is_empty() {
-        out.push((
-            "working_hours_hour",
-            "総労働時間か実働時間のどちらかを入れてください。".into(),
-        ));
+        // どちらで書くかが決まっていなければ、そちらで止まっている。
+        if !get("working_hours_display_method").is_empty() {
+            out.push((
+                "working_hours_hour",
+                "総労働時間か実働時間のどちらかを入れてください。".into(),
+            ));
+        }
     }
     for (lo, hi) in [
         ("minimum_salary", "maximum_salary"),
@@ -2190,7 +2293,7 @@ fn rules(f: &Field, value: &str, _: &Source) -> Vec<String> {
     if f.key == "title" {
         let bad: String = value
             .chars()
-            .filter(|c| "「」＜＞【】『』［］＊*／！＃￥☆★♪●◎□■◇◆○".contains(*c))
+            .filter(|c| TITLE_SYMBOLS.contains(*c))
             .collect();
         if !bad.is_empty() {
             out.push(format!("職種名に使えない記号：{bad}"));
@@ -2263,8 +2366,7 @@ pub(super) fn columns() -> Vec<(&'static str, &'static str)> {
 }
 fn export(format: &str, values: &Row) -> anyhow::Result<File> {
     let get = |key: &str| values.get(key).map(String::as_str).unwrap_or("");
-    let mut columns = columns();
-    columns.retain(|(_, key)| *key != "is_placement" || !get(key).is_empty());
+    let columns = columns();
     if format == "txt" {
         let mut w = csv::WriterBuilder::new()
             .delimiter(b'\t')
