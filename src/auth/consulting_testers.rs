@@ -88,7 +88,8 @@ impl ConsultingTesters {
         Self::from_list(&std::env::var(ENV).unwrap_or_default())
     }
 
-    fn contains(&self, email: &str) -> bool {
+    /// 一覧にいる人か (ログインの方法は見ない。画面の認可には [`require`] を使う)
+    pub(crate) fn contains(&self, email: &str) -> bool {
         self.0.contains(&email.trim().to_lowercase())
     }
 }

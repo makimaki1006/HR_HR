@@ -104,12 +104,7 @@ fn finish(op: &str, sent: bool) {
     }
 }
 
-/// Slack の文で特別な意味を持つ文字を置き換える
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
+use slack_bot::escape as esc;
 
 fn clip(s: &str, max: usize) -> String {
     s.trim().chars().take(max).collect()

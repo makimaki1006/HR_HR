@@ -452,7 +452,7 @@ fn same_key(row: &Listing) -> Option<SameKey<'_>> {
     })
 }
 /// 会社名の突き合わせ用。表記の揺れ（株式会社・空白・全角半角）だけをそろえる。
-fn company_key(name: &str) -> String {
+pub(in crate::handlers::job_copy_live) fn company_key(name: &str) -> String {
     let mut key: String = name.nfkc().collect();
     for word in ["株式会社", "有限会社", "合同会社", "(株)", "(有)", "(同)"] {
         key = key.replace(word, "");

@@ -352,22 +352,13 @@ impl Progress {
 
     /// 送り先のメール → Slack の ID (宛先の表 `社員マスタ_API`)
     async fn slack_ids(&self) -> Option<Vec<String>> {
-        let (h, rows) = self.sheet.table(super::slack_bot::TAB_STAFF).await.ok()?;
-        let col = |name: &str| h.iter().position(|x| x.trim() == name);
-        let (mail, slack) = (col("メールアドレス")?, col("Slack user ID")?);
-        let mut out = Vec::new();
-        for e in &self.emails {
-            if let Some(id) = rows
+        let staff = self.sheet.table(super::slack_bot::TAB_STAFF).await.ok()?;
+        Some(
+            self.emails
                 .iter()
-                .find(|r| r.get(mail).is_some_and(|m| m.trim().to_lowercase() == *e))
-                .and_then(|r| r.get(slack))
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-            {
-                out.push(id);
-            }
-        }
-        Some(out)
+                .filter_map(|e| super::slack_bot::slack_ids_of(&staff, e).into_iter().next())
+                .collect(),
+        )
     }
 
     /// DM の今日の投稿に同じ見出しがあるか。読めなければ None

@@ -204,6 +204,22 @@ impl Base {
     }
 }
 
+/// 会社名（表記の揺れをそろえたもの、`company_key`）→ 納品管理に契約中の取引があるか。
+pub(in crate::handlers::job_copy_live) async fn contracts(
+    service: &JobReadService,
+) -> Result<HashMap<String, bool>, ToolError> {
+    let base = Base::load(service).await?;
+    let mut out = HashMap::new();
+    for deal in &base.index.deals {
+        if !super::is_delivery(deal.pipeline.as_deref()) {
+            continue;
+        }
+        let key = super::company_key(&base.company(deal));
+        *out.entry(key).or_insert(false) |= Base::active(deal);
+    }
+    Ok(out)
+}
+
 /// 日本時間の今日。
 pub(crate) fn today() -> NaiveDate {
     owner_todo::today(chrono::Utc::now())

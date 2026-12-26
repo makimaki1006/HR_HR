@@ -59,7 +59,7 @@ const PERF_WEEKS: u64 = 16;
 /// 1 回の計算の上限（HubSpot の待ちを含む）。超えたら打ち切って「作れなかった」にする。
 const BUILD_LIMIT: Duration = Duration::from_secs(25 * 60);
 /// 結果を覚えておく時間と、失敗した後に作り直すまでの時間。
-const TTL: Duration = Duration::from_secs(12 * 60 * 60);
+pub(crate) const TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const RETRY: Duration = Duration::from_secs(5 * 60);
 
 // ---------------------------------------------------------------- 画面に返す形
@@ -207,6 +207,10 @@ pub(crate) struct ProactiveResponse {
     pub(crate) zero: usize,
     pub(crate) overall: Option<String>,
     pub(crate) notes: Vec<String>,
+    /// 直近 4 週の最後の日（知らせの DM が、数字が古くないかを見る。画面には返さない）。
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) recent_to: Option<NaiveDate>,
 }
 impl ProactiveResponse {
     fn status(status: ProactiveStatus, message: Option<String>) -> Self {
@@ -229,6 +233,7 @@ impl ProactiveResponse {
             zero: 0,
             overall: None,
             notes: vec![],
+            recent_to: None,
         }
     }
 }
@@ -1547,6 +1552,7 @@ pub(super) fn assemble_with(
         zero,
         overall,
         notes,
+        recent_to: Some(w.recent_to),
     };
     (response, detail)
 }

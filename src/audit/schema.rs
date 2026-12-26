@@ -136,6 +136,15 @@ const TABLE_DDL: &[&str] = &[
         by_email TEXT NOT NULL, at TEXT NOT NULL
     )"#,
     "CREATE INDEX IF NOT EXISTS job_copy_transfer_posts_listing ON job_copy_transfer_posts(source_listing_id)",
+    // ADR-050: 毎朝の知らせの DM を送った記録。1 行 = 宛先 1 人の 1 日 (JST)。送る前に行を取り、取れた人だけが送る。
+    // seen は「前と比べて新しいもの」を決めるための番号・会社名の要約値と日付だけ (会社名・文面は持たない)。
+    r#"CREATE TABLE IF NOT EXISTS notice_dm_sends (
+        day TEXT NOT NULL, recipient TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('sending','sent','unknown','failed','quiet')),
+        claim TEXT NOT NULL, note TEXT NOT NULL, seen TEXT NOT NULL,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        PRIMARY KEY(day, recipient)
+    )"#,
     r#"CREATE TABLE IF NOT EXISTS crm_saved_views (
         id TEXT PRIMARY KEY, creator_email TEXT NOT NULL, name TEXT NOT NULL,
         scope TEXT NOT NULL CHECK(scope IN ('private','shared')), query TEXT NOT NULL,

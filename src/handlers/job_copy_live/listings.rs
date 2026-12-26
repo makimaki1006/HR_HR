@@ -192,7 +192,7 @@ mod moves;
 pub(super) mod tools;
 pub(super) use home::application_trend;
 pub(super) use home::{read as read_home, refresh_deal};
-pub(super) use moves::attach as attach_moves;
+pub(super) use moves::{attach as attach_moves, company_key};
 #[cfg(test)]
 #[path = "listing_cache_tests.rs"]
 mod cache_tests;
