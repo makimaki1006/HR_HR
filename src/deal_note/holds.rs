@@ -211,6 +211,25 @@ pub async fn reopen(sheet: &Sheet, h: &mut HoldRow) -> Result<(), String> {
     Ok(())
 }
 
+/// 人が選ばないうちに済みになった行を、保留として一覧に戻す
+pub async fn relist(sheet: &Sheet, h: &HoldRow, reason: &str) -> Result<(), String> {
+    let x = HoldRow {
+        reason: reason.into(),
+        applied_at: String::new(),
+        result: String::new(),
+        dry_at: String::new(),
+        ..h.clone()
+    };
+    write_state(sheet, &x).await?;
+    sheet
+        .update(vec![(
+            a1(TAB, &format!("G{}", h.row)),
+            vec![vec![json!(reason)]],
+        )])
+        .await
+        .map_err(|e| format!("{TAB} に書けない {e:?}"))
+}
+
 /// 選んだ内容と処理の状態 (pick から dry_at まで) を書く
 async fn write_state(sheet: &Sheet, h: &HoldRow) -> Result<(), String> {
     let r = h.row;
