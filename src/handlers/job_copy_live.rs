@@ -6,6 +6,8 @@ pub mod ask;
 pub(crate) mod deal_access;
 /// MTG の文字起こしから求人の修正案を出す画面 (/app/fix-from-mtg)。
 pub mod fix_from_mtg;
+/// コンサル MTG の予定（取引 ID と日付）だけをファイルに書き出す命令の中身（`mtg_upcoming_export`）。
+pub mod mtg_export;
 /// MTG の前に、前回までに決まったことを知らせる画面 (/app/mtg-reminder)。
 pub mod mtg_reminder;
 /// 応募が急に減った案件の画面 (/app/proactive)。テスターだけ。
