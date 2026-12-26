@@ -36,7 +36,7 @@ const ATTEMPTS: u32 = 3;
 const ROUTING_TTL: Duration = Duration::from_secs(600);
 /// 読めなかったときに次に読み直すまでの間 (前回の結果を使い続ける)
 const ROUTING_RETRY: Duration = Duration::from_secs(60);
-pub(in crate::crm) const SLACK_API: &str = "https://slack.com/api";
+pub(crate) const SLACK_API: &str = "https://slack.com/api";
 
 pub const TAB_TEAMS: &str = "①チーム設定_入力";
 pub const TAB_MEMBERS: &str = "②メンバー配置_入力";
@@ -189,6 +189,32 @@ impl Routing {
     }
 }
 
+/// 宛先の表 (`社員マスタ_API`) から、メールの人の Slack の ID (重複なし、表の順)
+pub(crate) fn slack_ids_of((header, rows): &Table, email: &str) -> Vec<String> {
+    let col = |name: &str| header.iter().position(|x| x.trim() == name);
+    let (Some(mail), Some(slack)) = (col("メールアドレス"), col("Slack user ID")) else {
+        return vec![];
+    };
+    let mut out: Vec<String> = Vec::new();
+    for r in rows {
+        let same = r
+            .get(mail)
+            .is_some_and(|m| m.trim().to_lowercase() == email.trim().to_lowercase());
+        let id = r.get(slack).map(|s| s.trim()).unwrap_or("");
+        if same && !id.is_empty() && !out.iter().any(|x| x == id) {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
+/// Slack の文で特別な意味を持つ文字を置き換える
+pub(crate) fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// 送るランク
 pub const NOTIFY_RANKS: [&str; 2] = ["S", "A"];
 
@@ -276,14 +302,14 @@ impl RoutingCache {
 // ---- Slack Bot ----------------------------------------------------------
 
 /// `chat.postMessage` の失敗。`maybe_sent` は、送ったあと応答を受け取れなかった (届いたか分からない) とき true
-pub(in crate::crm) struct ChatPostError {
+pub(crate) struct ChatPostError {
     pub reason: String,
     pub maybe_sent: bool,
 }
 
 /// Bot のトークンで `chat.postMessage` を 1 回呼ぶ。成功なら投稿の ts。再試行はしない
-/// (新規営業のアポ通知と、応募の折り返しの知らせ `applicant_callback.rs` が使う)
-pub(in crate::crm) async fn chat_post(
+/// (新規営業のアポ通知・応募の折り返しの知らせ `applicant_callback.rs`・毎朝の知らせ `job_copy_live::notice_dm` が使う)
+pub(crate) async fn chat_post(
     http: &reqwest::Client,
     api_base: &str,
     token: &str,

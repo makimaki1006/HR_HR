@@ -33,6 +33,12 @@ const FIRST_WAIT: Duration = Duration::from_secs(12 * 60);
 const INTERVAL: Duration = Duration::from_secs(2);
 const TIMEOUT: Duration = Duration::from_secs(30);
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+/// 「ブルル 取得」の状態: その会社だけログインできない。
+pub(super) const STOPPED: &str = "ログインで止まっている";
+/// 「指摘の内容」の頭: 全社でログインできない。
+pub(super) const ALL_DOWN: &str = "全社でログインできない";
+/// 「指摘の内容」の頭: ここで取得を止めた（残りの会社は見ていない）。
+pub(super) const CUT_SHORT: &str = "媒体に弾かれた";
 const LOGIN_FAILED: &str = "ログインできなかった";
 const HEADER: [&str; 12] = [
     "取得日時",
@@ -309,19 +315,51 @@ fn load_accounts(values: &[Vec<String>]) -> Result<(Vec<Account>, usize), String
 }
 
 async fn read_accounts(sa: &GoogleSa, cfg: &Config) -> Result<(Vec<Account>, usize), String> {
-    let metas = fix::sheets_meta(sa, &cfg.accounts_sheet).await?;
+    load_accounts(&account_values(sa, &cfg.accounts_sheet, cfg.accounts_gid).await?)
+}
+
+/// アカウントの一覧の会社名だけ。(いまある会社, クローズになった会社)
+pub(super) async fn account_names(sa: &GoogleSa) -> Result<(Vec<String>, Vec<String>), String> {
+    let get = |k: &str| std::env::var(k).map_err(|_| format!("{k} が未設定"));
+    let gid = get(ENV_ACCOUNTS_GID)?
+        .trim()
+        .parse()
+        .map_err(|_| format!("{ENV_ACCOUNTS_GID} が数字でない"))?;
+    names_of(account_values(sa, get(ENV_ACCOUNTS)?.trim(), gid).await?)
+}
+fn names_of(mut values: Vec<Vec<String>>) -> Result<(Vec<String>, Vec<String>), String> {
+    let names = |v: &[Vec<String>]| -> Result<Vec<String>, String> {
+        Ok(load_accounts(v)?
+            .0
+            .into_iter()
+            .map(|a| a.company)
+            .filter(|c| !c.is_empty())
+            .collect())
+    };
+    let active = names(&values)?;
+    // クローズの印を外して読み直した残りが、クローズになった会社。
+    for c in values.iter_mut().skip(1).flatten() {
+        if c.trim().eq_ignore_ascii_case("TRUE") {
+            c.clear();
+        }
+    }
+    let closed = names(&values)?
+        .into_iter()
+        .filter(|c| !active.contains(c))
+        .collect();
+    Ok((active, closed))
+}
+
+async fn account_values(sa: &GoogleSa, sheet: &str, gid: i64) -> Result<Vec<Vec<String>>, String> {
+    let metas = fix::sheets_meta(sa, sheet).await?;
     // タブ名は社数で変わりうるので、決めたタブを gid で開く（ほかのタブは読まない）
     let title = metas
         .iter()
-        .find(|m| m["properties"]["sheetId"].as_i64() == Some(cfg.accounts_gid))
+        .find(|m| m["properties"]["sheetId"].as_i64() == Some(gid))
         .and_then(|m| m["properties"]["title"].as_str())
-        .ok_or(format!(
-            "顧客管理シートに gid {} のタブが無い",
-            cfg.accounts_gid
-        ))?
+        .ok_or(format!("顧客管理シートに gid {gid} のタブが無い"))?
         .to_string();
-    let values = fix::read_values(sa, &cfg.accounts_sheet, &title).await?;
-    load_accounts(&values)
+    fix::read_values(sa, sheet, &title).await
 }
 
 // ---- 1 社の取得 ----
@@ -605,7 +643,7 @@ fn build_rows(
         match why {
             Ok(screen) => {
                 // シート側（顧客管理シートのブルルの ID か、共通パスワード）の問題。担当へエスカレーションする
-                r.push("ログインで止まっている".into());
+                r.push(STOPPED.into());
                 r.extend(blank(5));
                 r.push(ESCALATE.into());
                 let mut text = "ログインできない。顧客管理シートのブルルの ID (メールアドレス) か、パスワードが違う".to_string();
@@ -658,7 +696,7 @@ fn build_rows(
     }
     // 見る順: ログインで止まっている → 指摘のある公開中 → 公開中 → それ以外（会社名の順）
     let rank = |r: &Vec<String>| match (r[3].as_str(), r[9].is_empty()) {
-        ("ログインで止まっている", _) => 0,
+        (STOPPED, _) => 0,
         ("公開中", false) => 1,
         ("公開中", true) => 2,
         _ => 3,
@@ -732,7 +770,7 @@ async fn run(sa: &GoogleSa, cfg: &Config) -> Result<String, String> {
                 tracing::warn!("ブルルの毎朝の取得: {}/{total} 社目で応答 {code}（弾かれた）。残りの会社は回さずに止める", i + 1);
                 failed.push((
                     acc.company.clone(),
-                    Err(format!("媒体に弾かれた（応答 {code}）。ここで取得を止めた")),
+                    Err(format!("{CUT_SHORT}（応答 {code}）。ここで取得を止めた")),
                 ));
                 other_failed += 1;
                 blocked = true;
@@ -754,9 +792,9 @@ async fn run(sa: &GoogleSa, cfg: &Config) -> Result<String, String> {
             if let Ok(screen) = why {
                 // 文言が無いときは原因を言い切れない（手がかりの言葉に当たらない文が出ていることもある）。ログの「送信の後に出た文」を見る
                 *why = Err(if screen.is_empty() {
-                    "全社でログインできない（原因は未確定）。ブルルの画面に、読み取れる入力エラーが出ていない。ログインの送信が受け付けられていないか、ログインの仕組みが変わった見込み".to_string()
+                    format!("{ALL_DOWN}（原因は未確定）。ブルルの画面に、読み取れる入力エラーが出ていない。ログインの送信が受け付けられていないか、ログインの仕組みが変わった見込み")
                 } else {
-                    format!("全社でログインできない。各社の ID ではなく、共通のパスワードかブルルのログインの仕組みが変わった見込み（ブルルの画面の表示: {screen}）")
+                    format!("{ALL_DOWN}。各社の ID ではなく、共通のパスワードかブルルのログインの仕組みが変わった見込み（ブルルの画面の表示: {screen}）")
                 });
             }
         }

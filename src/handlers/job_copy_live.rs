@@ -66,6 +66,8 @@ mod listing_retry;
 mod listing_status;
 mod listings;
 mod manual_edit;
+/// 決まった時刻に、知らせを Slack の DM で届ける (既定 OFF)。
+mod notice_dm;
 mod owner_todo;
 pub mod phone_hearing;
 mod report_mails;
@@ -2207,13 +2209,14 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
             service.audit = state.and_then(|state| state.audit.clone());
             Arc::new(service)
         });
-    if let (Some(service), Some(_)) = (&service, state) {
+    if let (Some(service), Some(state)) = (&service, state) {
         // コンサルKPI の案件の詳細も、案件の担当の判定にこの読み取りを使う（文字起こしの全文）。
         deal_access::register(service);
         listing_patrol::start_worker(service);
         bruru_patrol::start_worker();
         jobgear_patrol::start_worker();
         listing_fix_hints::start_worker(service);
+        notice_dm::start_worker(service, &state.config.consulting_testers);
     }
     if let Some(service) = &service {
         let service = service.clone();

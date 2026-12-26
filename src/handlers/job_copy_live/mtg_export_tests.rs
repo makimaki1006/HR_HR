@@ -1,8 +1,8 @@
 //! MTG の予定の書き出しの試験（架空の値だけ。通信しない）。
 use super::*;
 use crate::handlers::job_copy_live::listings::tools::mtg_reminder::{
-    CallRef, DealCard, DealRef, Item, ItemFrom, ItemState, MailRef, MeetingSource, ReminderCounts,
-    UnlinkedZoom, Upcoming, Who,
+    CallRef, DealCard, DealRef, Gap, Item, ItemFrom, ItemState, MailRef, MeetingSource,
+    ReminderCounts, UnlinkedZoom, Upcoming, Who,
 };
 use crate::handlers::job_copy_live::listings::tools::AskChoice;
 
@@ -135,6 +135,11 @@ fn answer_with_marks() -> ReminderAnswer {
             reason: "目印キ注記".into(),
         }],
         notes: vec!["目印キ注記".into(), "目印ウ担当".into()],
+        gaps: vec![Gap {
+            what: "目印キ注記".into(),
+            plans: true,
+        }],
+        data_day: chrono::NaiveDate::from_ymd_opt(2026, 12, 25),
     }
 }
 

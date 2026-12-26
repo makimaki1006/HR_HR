@@ -957,3 +957,37 @@ fn acted_deals_say_where_they_move() {
         r.acted[0].after
     );
 }
+
+#[test]
+fn earlier_lists_only_the_ended_contract_once() {
+    // A: 稼働中で、応募が急に減った案件。E: 終わった契約。B: 別の稼働中の契約。
+    let mut records = vec![];
+    for k in 0..2 {
+        let mut row = job(&format!("A-{k}"), "A", "220000", "公開中");
+        // 今の契約は A。2 つの求人とも、終わった契約 E と、稼働中の契約 B が付いている。
+        row.current_deal = Some("A".into());
+        row.deal_ids = vec!["A".into(), "E".into(), "B".into()];
+        records.push(row);
+    }
+    let mut e = deal("E", "11");
+    e.stage = Some(owner_todo::ENDED_STAGES[0].into());
+    let b = base(records, vec![deal("A", "11"), deal("B", "11"), e]);
+    let apps = apps_for("A-0", &[2, 1, 2, 1, 2, 1, 2, 1, 0, 0, 0, 0]);
+    let input = Inputs {
+        base: &b,
+        facts: &HashMap::new(),
+        calendars: &HashMap::new(),
+        windows: Windows::of(d("2026-12-14")),
+        apps: &apps,
+        today: d("2026-12-24"),
+        owners: &[],
+        touches: &HashMap::new(),
+        mtgs: &HashMap::new(),
+        stages: &HashMap::new(),
+    };
+    let (r, _) = assemble_with(&input, None);
+    let a = &r.open[0].items[0];
+    assert_eq!(a.deal_id, "A");
+    // 終わった契約 E だけ。稼働中の B と A 自身は入らず、2 つの求人に付いていても 1 回だけ。
+    assert_eq!(a.earlier, vec!["E".to_owned()]);
+}

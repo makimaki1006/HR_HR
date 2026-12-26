@@ -952,3 +952,35 @@ fn 担当と管理者でない人にはメールの件名を外す() {
         Some("12/11 に送ったメールがあります（MTG実施。件名は担当と管理者だけに出します）")
     );
 }
+
+/// 要約のある電話を上限まで拾った後も、要約の無い電話は数え続ける。
+#[test]
+fn 要約のある電話を拾い終えた後も要約の無い電話を数える() {
+    let today = d(2026, 12, 20);
+    let internal = Internal::new(["架空 太郎"]);
+    // 要約のある電話 6 本（新しい順）。
+    let mut events: Vec<_> = (0..6)
+        .map(|n| {
+            json!({"kind":"call","date":format!("2026-12-{:02}", 18 - n),"call_id":format!("50{n:02}"),
+                "direction":"outbound","duration_sec":120.0,
+                "summary":{"summary":"架空の要約","next_action":"架空太郎が資料を送る。"}})
+        })
+        .collect();
+    // その前の日に、要約の無い電話 1 本。
+    events.push(
+        json!({"kind":"call","date":"2026-12-12","call_id":"5099","direction":"outbound",
+        "duration_sec":480.0,"summary":null}),
+    );
+    let deal = DealIn {
+        id: "9".into(),
+        ..Default::default()
+    };
+    let c = card(&deal, vec![], &events, Some(&[]), &internal, today);
+    assert_eq!(c.unsummarized_count, 1);
+    assert_eq!(c.unsummarized_calls.len(), 1);
+    // 拾う文は上限までの本数（6 本目は拾わない）。
+    assert_eq!(
+        c.items.iter().filter(|i| i.from == ItemFrom::Call).count(),
+        MAX_CALLS
+    );
+}

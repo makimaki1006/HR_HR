@@ -291,6 +291,22 @@ pub(crate) struct ReminderAnswer {
     pub(crate) unlinked_zoom: Vec<UnlinkedZoom>,
     /// 読めなかったもの・気を付けること。
     pub(crate) notes: Vec<String>,
+    /// 読めなかったもの（`notes` にも書いてある）。知らせの DM が使う。画面には返さない。
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) gaps: Vec<Gap>,
+    /// コンサルKPI のシートの、データを取った日。画面には返さない。
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) data_day: Option<NaiveDate>,
+}
+
+/// 読めなかったもの 1 つ。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Gap {
+    pub(crate) what: String,
+    /// これが読めないと、MTG の予定そのものが抜ける。
+    pub(crate) plans: bool,
 }
 
 // ───────── 日付・期限・だれの読み取り（コードで決める） ─────────
@@ -1597,8 +1613,10 @@ pub(crate) fn card(
         if next.is_empty() {
             continue;
         }
+        // 要約のある電話を上限まで拾ったら、文は拾わない。要約の無い電話は数え続ける
+        // （ここで抜けると、それより古い要約の無い電話が数えられない）。
         if n_calls >= MAX_CALLS {
-            break;
+            continue;
         }
         n_calls += 1;
         let call_id = s(e, "call_id");
@@ -2341,9 +2359,13 @@ pub(crate) fn assemble(l: Loaded) -> ReminderAnswer {
         owner_label: l.owner_label,
         owner: l.owner,
         notes: l.notes,
+        data_day: cs::data_as_of(&l.sheets.meta).and_then(|s| cs::date10(&s)),
         ..Default::default()
     };
+    let mut gaps = Vec::new();
+    let mut gap = |what: String, plans: bool| gaps.push(Gap { what, plans });
     if l.summary.is_none() {
+        gap("電話の要約".into(), false);
         answer
             .notes
             .push("電話の要約のシートを読めませんでした。電話から拾ったものは出ていません".into());
@@ -2384,11 +2406,15 @@ pub(crate) fn assemble(l: Loaded) -> ReminderAnswer {
         .collect();
     plan_from_mail(&mut plans, &mail_rows, &scope, l.today);
     match &l.zoom {
-        None => answer
-            .notes
-            .push("Zoom の設定が無いので、Zoom の予定は見ていません".into()),
+        None => {
+            gap("Zoom の予定".into(), true);
+            answer
+                .notes
+                .push("Zoom の設定が無いので、Zoom の予定は見ていません".into());
+        }
         Some((zoom, failed)) => {
             if !failed.is_empty() {
+                gap(format!("Zoom の予定（{}）", failed.join("・")), true);
                 answer.notes.push(format!(
                     "Zoom の予定を読めなかった担当がいます（{}）。その人の予定は Zoom からは出ていません",
                     failed.join("・")
@@ -2438,7 +2464,11 @@ pub(crate) fn assemble(l: Loaded) -> ReminderAnswer {
         ),
         _ => {}
     }
+    if l.sheets.zoom_status() != "ready" {
+        gap("Zoom の開催記録".into(), false);
+    }
     if l.listing.is_none() {
+        gap("求人の変更の記録".into(), false);
         answer.notes.push(
             "求人の変更の記録（直近 7 日）をまだ読めていません。求人の約束は「確かめてください」のままです".into(),
         );
@@ -2483,6 +2513,7 @@ pub(crate) fn assemble(l: Loaded) -> ReminderAnswer {
         first(a).cmp(&first(b)).then(a.deal_id.cmp(&b.deal_id))
     });
     answer.cards = cards;
+    answer.gaps = gaps;
     answer
 }
 

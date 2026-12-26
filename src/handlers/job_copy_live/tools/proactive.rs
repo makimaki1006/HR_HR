@@ -59,7 +59,7 @@ const PERF_WEEKS: u64 = 16;
 /// 1 回の計算の上限（HubSpot の待ちを含む）。超えたら打ち切って「作れなかった」にする。
 const BUILD_LIMIT: Duration = Duration::from_secs(25 * 60);
 /// 結果を覚えておく時間と、失敗した後に作り直すまでの時間。
-const TTL: Duration = Duration::from_secs(12 * 60 * 60);
+pub(crate) const TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const RETRY: Duration = Duration::from_secs(5 * 60);
 
 // ---------------------------------------------------------------- 画面に返す形
@@ -149,6 +149,11 @@ pub(crate) struct ProactiveItem {
     /// 満了が近い・過ぎた案件だけ。
     pub(crate) expires: Option<String>,
     pub(crate) stage: Option<String>,
+    /// その案件の求人に付いているほかの取引のうち、終わった契約の番号（重複なし・昇順）。
+    /// 契約が切り替わっただけかを見分けるのに使う。画面には返さない。
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) earlier: Vec<String>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, TS)]
 pub(crate) struct ProactiveOwner {
@@ -209,6 +214,10 @@ pub(crate) struct ProactiveResponse {
     pub(crate) zero: usize,
     pub(crate) overall: Option<String>,
     pub(crate) notes: Vec<String>,
+    /// 直近 4 週の最後の日（知らせの DM が、数字が古くないかを見る。画面には返さない）。
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) recent_to: Option<NaiveDate>,
 }
 impl ProactiveResponse {
     fn status(status: ProactiveStatus, message: Option<String>) -> Self {
@@ -231,6 +240,7 @@ impl ProactiveResponse {
             zero: 0,
             overall: None,
             notes: vec![],
+            recent_to: None,
         }
     }
 }
@@ -1140,14 +1150,6 @@ fn group_of(
         Group::Open
     }
 }
-/// オプションの契約のステージ（「オプション（求人追加・一次対応）」「満了済オプション（一次対応・追加）」）。
-/// 追加の契約が終わったもので、満了日が過ぎていても直す日付ではない。
-const OPTION_STAGES: [&str; 2] = ["1049738304", "1281526627"];
-pub(super) fn is_option(deal: &Deal) -> bool {
-    deal.stage
-        .as_deref()
-        .is_some_and(|s| OPTION_STAGES.contains(&s))
-}
 fn ymd(d: NaiveDate) -> String {
     d.format("%Y/%m/%d").to_string()
 }
@@ -1262,6 +1264,15 @@ pub(super) fn assemble_with(
         let base_from = w.start(base_range.start);
         let base_to = w.start(base_range.end) - Days::new(1);
         let rows = layout.by_deal.get(&deal.id).map_or(&[][..], Vec::as_slice);
+        // 同じ求人に付いているほかの取引のうち、終わった契約（契約が切り替わっただけかを見分ける）。
+        let mut earlier: Vec<String> = rows
+            .iter()
+            .flat_map(|i| base.linked(&records[*i]))
+            .filter(|d| d.id != deal.id && !Base::active(d))
+            .map(|d| d.id.clone())
+            .collect();
+        earlier.sort();
+        earlier.dedup();
         let own_key = rows
             .first()
             .map(|i| layout.companies[*i].clone())
@@ -1431,6 +1442,7 @@ pub(super) fn assemble_with(
             after,
             expires,
             stage: matches!(group, Group::Expiring | Group::Expired).then(|| stage_of(deal)),
+            earlier,
         };
         let lost = b as f64 / 2.0 - r as f64;
         let touch = input.touches.get(&deal.id);
@@ -1550,6 +1562,7 @@ pub(super) fn assemble_with(
         zero,
         overall,
         notes,
+        recent_to: Some(w.recent_to),
     };
     (response, detail)
 }
