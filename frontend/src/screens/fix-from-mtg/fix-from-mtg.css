@@ -245,6 +245,22 @@ body:has(> #app-root > .fm-page) {
 .fm-diff > div:last-child pre {
   background: #eef3f8;
 }
+.fm-now h4 {
+  margin: 4px 0 0;
+  font-size: 0.9em;
+  font-weight: normal;
+}
+.fm-now pre {
+  margin: 2px 0 6px;
+  padding: 6px 8px;
+  max-height: 200px;
+  overflow: auto;
+  border: 1px solid var(--fm-line);
+  background: #faf9f6;
+  font: inherit;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
 .fm-quotes {
   margin-top: 2px;
   padding: 0;
@@ -394,4 +410,22 @@ body:has(> #app-root > .fm-page) {
 .fm-left-out ul {
   margin: 0;
   padding-left: 1.2em;
+}
+
+/* 下書きに入れる */
+.fm-draft {
+  margin: 0.75rem 0;
+}
+.fm-draft-base {
+  display: grid;
+  gap: 0.4rem;
+  margin: 0.5rem 0;
+}
+.fm-draft-base label {
+  display: flex;
+  gap: 0.4rem;
+  align-items: flex-start;
+}
+.fm-draft-result {
+  margin-top: 0.4rem;
 }

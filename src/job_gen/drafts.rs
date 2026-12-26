@@ -110,6 +110,15 @@ pub struct ManualEdit {
     pub base_draft_id: Option<String>,
     pub reason: String,
     pub changed_conditions: Vec<String>,
+    /// MTG の修正案から入れた下書きの、作った人のメール（`/app/fix-from-mtg` だけが入れる。案件管理の画面の応答からは外す）。
+    /// この欄が無い古い下書きは、作った人が分からない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub author: Option<String>,
+    /// MTG の修正案から入れた下書きの、元にした MTG の日付（YYYY-MM-DD）。引用・MTG の番号は監査の記録だけに残す。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mtg_date: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ReviewEvent {
@@ -158,6 +167,14 @@ pub fn compose_body(row: &BTreeMap<String, String>) -> String {
         .join("\n")
 }
 impl DraftSnapshot {
+    /// 画面に返す写し。作った人（`manual_edit.author`）は `/app/fix-from-mtg`（テスターだけ）にだけ出すので外す。
+    /// 保存する中身と `revision` は、外す前の値で作ること（この写しから作らない）。
+    pub fn without_author(mut self) -> Self {
+        if let Some(edit) = self.manual_edit.as_mut() {
+            edit.author = None;
+        }
+        self
+    }
     pub fn from_request(req: &SaveDraftRequest, now: DateTime<Utc>) -> Result<Self, &'static str> {
         if !valid_operation(&req.operation_id, &req.base_revision)
             || req.source_text.len() > 1_000_000
@@ -348,6 +365,33 @@ pub(crate) mod tests {
         let restored: DraftSnapshot = serde_json::from_value(old).unwrap();
         assert!(restored.valid());
         assert_eq!(restored.source_text, None);
+    }
+    /// 作った人・MTG の日付の欄が無い古い手直しの案も、今までどおり読める。
+    #[test]
+    fn old_manual_edit_without_author_still_reads() {
+        let mut s = DraftSnapshot::from_request(&request(), Utc::now()).unwrap();
+        s.manual_edit = Some(ManualEdit {
+            published_hash: hash("本文"),
+            base_draft_id: None,
+            reason: "理由".into(),
+            changed_conditions: vec![],
+            author: None,
+            mtg_date: None,
+        });
+        let raw = s.properties().unwrap()[FACTS].clone().unwrap();
+        assert!(!raw.contains("author") && !raw.contains("mtg_date"));
+        let old: DraftSnapshot = serde_json::from_str(&raw).unwrap();
+        assert!(old.valid());
+        let edit = old.manual_edit.unwrap();
+        assert_eq!((edit.author, edit.mtg_date), (None, None));
+        s.manual_edit.as_mut().unwrap().author = Some("a@example.test".into());
+        s.manual_edit.as_mut().unwrap().mtg_date = Some("2026-12-01".into());
+        let raw = s.properties().unwrap()[FACTS].clone().unwrap();
+        let new: DraftSnapshot = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            new.manual_edit.unwrap().author.as_deref(),
+            Some("a@example.test")
+        );
     }
     #[test]
     fn payload_has_all_84_columns_in_order_and_only_five_draft_properties() {

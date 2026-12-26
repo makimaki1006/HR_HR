@@ -65,6 +65,9 @@ struct Operation {
     status: String,
     attempts: i64,
     code: String,
+    /// `/app/fix-from-mtg` から入れた手直しの操作か（確認状態の変更などは false）。古い行には無いので false。
+    #[serde(default)]
+    from_mtg: bool,
 }
 fn err(status: StatusCode, code: &'static str) -> ReadError {
     ReadError(status, code)
@@ -72,13 +75,8 @@ fn err(status: StatusCode, code: &'static str) -> ReadError {
 fn unavailable() -> ReadError {
     err(StatusCode::SERVICE_UNAVAILABLE, "draft_queue_unavailable")
 }
-fn operation_response(op: &Operation) -> Response {
-    let status = match op.status.as_str() {
-        "saved" => StatusCode::OK,
-        "failed" => StatusCode::CONFLICT,
-        _ => StatusCode::ACCEPTED,
-    };
-    let body = drafts::DraftOperationResponse {
+fn operation_body(op: &Operation) -> drafts::DraftOperationResponse {
+    drafts::DraftOperationResponse {
         status: match op.status.as_str() {
             "saved" => drafts::DraftOperationStatus::Saved,
             "failed" => drafts::DraftOperationStatus::Failed,
@@ -86,10 +84,19 @@ fn operation_response(op: &Operation) -> Response {
         },
         code: op.code.clone(),
         operation_id: op.id.clone(),
-        draft: (op.status == "saved").then(|| op.snapshot.clone()),
+        // 作った人は返さない（`/app/fix-from-mtg` の確かめる画面だけに出す）。revision は保存した中身から作る。
+        draft: (op.status == "saved").then(|| op.snapshot.clone().without_author()),
         revision: (op.status == "saved")
             .then(|| drafts::revision(&op.snapshot.properties().expect("validated snapshot"))),
+    }
+}
+fn operation_response(op: &Operation) -> Response {
+    let status = match op.status.as_str() {
+        "saved" => StatusCode::OK,
+        "failed" => StatusCode::CONFLICT,
+        _ => StatusCode::ACCEPTED,
     };
+    let body = operation_body(op);
     (
         status,
         [(header::CACHE_CONTROL, "private, no-store")],
@@ -127,12 +134,13 @@ async fn persist(audit: &AuditDb, op: &Operation, insert: bool) -> Result<(), Re
         } else { db.execute("UPDATE job_copy_draft_operations SET payload=?1,status=?2,next_retry_at=?3,updated_at=?4 WHERE operation_id=?5", &[&payload,&op.status,&next,&now,&op.id]) }
     }).await.map_err(|_|unavailable())?.map_err(|_|unavailable())
 }
-async fn current(
+pub(super) async fn current(
     service: &JobReadService,
     id: &str,
 ) -> Result<BTreeMap<String, Option<String>>, crate::hubspot::HubSpotError> {
     let mut properties = drafts::PROPERTIES.to_vec();
     properties.extend([
+        "hs_name",
         "id_hrhakkaa",
         "id_shop_hrhakkaa",
         "hrh_kyuujinhyou_gazou",
@@ -148,7 +156,7 @@ async fn current(
         .await?
         .properties)
 }
-fn known_listing(properties: &BTreeMap<String, Option<String>>) -> bool {
+pub(super) fn known_listing(properties: &BTreeMap<String, Option<String>>) -> bool {
     let has = |p: &str| {
         properties
             .get(p)
@@ -242,6 +250,46 @@ async fn process(
     tracing::info!(status=%op.status, code=%op.code, "job_copy_draft_write");
     Ok(())
 }
+/// 裏の再送で 1 回送る。MTG の修正案から入れた手直しの操作（`from_mtg`）が、
+/// 保存済み・入らなかったに決まったら、その結果を監査の記録に足す（最初の記録は反映待ち・結果が分からないのまま残る）。
+async fn retry_once(state: &AppState, access: &Access, writes: &Writes, op: &mut Operation) {
+    if process(state, access, writes, op).await.is_err() {
+        return;
+    }
+    // MTG から入れた手直しの操作だけ。MTG から入れた下書きの確認状態の変更（採用・見送り）は記録しない。
+    if !op.from_mtg || !matches!(op.status.as_str(), "saved" | "failed") {
+        return;
+    }
+    let Some(audit) = state.audit.clone() else {
+        return;
+    };
+    let (actor, listing) = (op.actor.clone(), op.listing.clone());
+    let meta = json!({
+        "by": op.actor,
+        "status": op.status,
+        "code": op.code,
+        "operation_id": op.id,
+        "after_retry": true,
+    })
+    .to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        match crate::audit::dao::find_account_by_email(audit.turso(), &actor) {
+            Some(account) => {
+                crate::audit::dao::insert_activity(
+                    &audit,
+                    &account.id,
+                    "",
+                    "fix_from_mtg_draft",
+                    "listing",
+                    &listing,
+                    &meta,
+                );
+            }
+            None => tracing::warn!("fix_from_mtg_draft: 再送の結果を記録するアカウントが無い"),
+        }
+    })
+    .await;
+}
 async fn authenticate(
     state: &AppState,
     access: &Access,
@@ -303,6 +351,7 @@ async fn save(
         Some(snapshot),
         None,
         None,
+        None,
     )
     .await
 }
@@ -330,6 +379,7 @@ async fn review(
         drafts::hash(&serde_json::to_string(&req).expect("request serializes")),
         None,
         Some(req),
+        None,
         None,
     )
     .await
@@ -359,6 +409,7 @@ async fn manual_save(
         None,
         None,
         Some(req),
+        None,
     )
     .await
 }
@@ -375,7 +426,40 @@ async fn accept(
     snapshot: Option<DraftSnapshot>,
     review: Option<ReviewDraftRequest>,
     manual: Option<ManualDraftRequest>,
+    stamp: Option<&ManualStamp>,
 ) -> Result<Response, ReadError> {
+    accept_op(
+        state,
+        access,
+        writes,
+        actor,
+        listing,
+        id,
+        base,
+        fingerprint,
+        snapshot,
+        review,
+        manual,
+        stamp,
+    )
+    .await
+    .map(|(op, _)| operation_response(&op))
+}
+#[allow(clippy::too_many_arguments)]
+async fn accept_op(
+    state: &AppState,
+    access: &Access,
+    writes: &Writes,
+    actor: String,
+    listing: String,
+    id: String,
+    base: String,
+    fingerprint: String,
+    snapshot: Option<DraftSnapshot>,
+    review: Option<ReviewDraftRequest>,
+    manual: Option<ManualDraftRequest>,
+    stamp: Option<&ManualStamp>,
+) -> Result<(Operation, bool), ReadError> {
     let _lock = record_lock::shared()
         .acquire(
             [
@@ -391,7 +475,8 @@ async fn accept(
         if op.actor != actor || op.listing != listing || op.fingerprint != fingerprint {
             return Err(err(StatusCode::CONFLICT, "operation_id_conflict"));
         }
-        return Ok(operation_response(&op));
+        // 同じ操作の 2 回目（受け付け済み）。新しく受け付けたものではない。
+        return Ok((op, false));
     }
     let snapshot = if let Some(req) = manual {
         let service = access.service.as_ref().ok_or_else(unavailable)?;
@@ -425,16 +510,24 @@ async fn accept(
                     .ok_or_else(|| err(StatusCode::CONFLICT, "draft_not_found"))
             })
             .transpose()?;
-        super::manual_edit::snapshot(&req, &properties, base_draft).map_err(|c| {
-            err(
-                if c == "draft_conflict" {
-                    StatusCode::CONFLICT
-                } else {
-                    StatusCode::BAD_REQUEST
-                },
-                c,
-            )
-        })?
+        let mut made =
+            super::manual_edit::snapshot(&req, &properties, base_draft).map_err(|c| {
+                err(
+                    if c == "draft_conflict" {
+                        StatusCode::CONFLICT
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    },
+                    c,
+                )
+            })?;
+        if let (Some(stamp), Some(edit)) = (stamp, made.manual_edit.as_mut()) {
+            edit.author = Some(actor.clone());
+            edit.mtg_date = Some(stamp.mtg_date.clone());
+            made.properties()
+                .map_err(|c| err(StatusCode::BAD_REQUEST, c))?;
+        }
+        made
     } else {
         match snapshot {
             Some(s) => s,
@@ -482,10 +575,71 @@ async fn accept(
         status: "in_progress".into(),
         attempts: 0,
         code: String::new(),
+        from_mtg: stamp.is_some(),
     };
     persist(audit, &op, true).await?;
     process(state, access, writes, &mut op).await?;
-    Ok(operation_response(&op))
+    Ok((op, true))
+}
+
+/// `/app/fix-from-mtg` が下書きに入れるときに、手直しの記録に足す MTG の日付（作った人は保存する人）。
+pub(super) struct ManualStamp {
+    pub(super) mtg_date: String,
+}
+/// MTG の修正案から、手で直した案を既存の保存の道（台帳・今の案と掲載文の確かめ・1 回の書き込み・反映待ちの再送）で保存する。
+/// 認可・CSRF・書き込みの設定・速さの上限・無効化の確かめは、手で直した案の保存と同じ。
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn save_manual_stamped(
+    state: &AppState,
+    access: &Access,
+    writes: &Writes,
+    session: &Session,
+    headers: &HeaderMap,
+    id: &str,
+    req: ManualDraftRequest,
+    stamp: ManualStamp,
+) -> Result<(drafts::DraftOperationResponse, bool), ReadError> {
+    let actor = authenticate(state, access, writes, session, headers, id).await?;
+    if !drafts::valid_operation(&req.operation_id, &req.base_revision) {
+        return Err(err(StatusCode::BAD_REQUEST, "draft_invalid_input"));
+    }
+    let fingerprint = drafts::hash(
+        &json!({"manual": &req, "mtg_date": &stamp.mtg_date, "from": "fix-from-mtg"}).to_string(),
+    );
+    let (op, fresh) = accept_op(
+        state,
+        access,
+        writes,
+        actor,
+        id.to_owned(),
+        req.operation_id.clone(),
+        req.base_revision.clone(),
+        fingerprint,
+        None,
+        None,
+        Some(req),
+        Some(&stamp),
+    )
+    .await?;
+    Ok((operation_body(&op), fresh))
+}
+/// MTG の修正案から入れる操作で、同じ番号がもう受け付けられていれば、その結果を返す（2 回目は保存しない）。
+/// 今の下書きと比べる前に呼ぶ（自分の 1 回目で下書きが変わっていても「ほかの人が保存した」にしないため）。
+/// 別の人・別の求人・MTG から入れたのでない操作の番号なら 409 `operation_id_conflict`。
+pub(super) async fn accepted_from_mtg(
+    state: &AppState,
+    actor: &str,
+    listing: &str,
+    id: &str,
+) -> Result<Option<drafts::DraftOperationResponse>, ReadError> {
+    let audit = state.audit.as_ref().ok_or_else(unavailable)?;
+    let Some(op) = find(audit, id.to_owned()).await? else {
+        return Ok(None);
+    };
+    if op.actor != actor.to_lowercase() || op.listing != listing || !op.from_mtg {
+        return Err(err(StatusCode::CONFLICT, "operation_id_conflict"));
+    }
+    Ok(Some(operation_body(&op)))
 }
 async fn operation(
     State(state): State<Arc<AppState>>,
@@ -503,7 +657,14 @@ async fn operation(
     Ok(operation_response(&op))
 }
 pub(super) fn router(state: Option<&Arc<AppState>>, access: Access) -> Router<Arc<AppState>> {
-    let writes = Writes::from_env();
+    router_with(state, access, Writes::from_env())
+}
+/// `writes` は下書きの書き込みの設定（試験は環境変数を変えずに渡す）。
+pub(super) fn router_with(
+    state: Option<&Arc<AppState>>,
+    access: Access,
+    writes: Writes,
+) -> Router<Arc<AppState>> {
     if let Some(state) = state.filter(|s| s.audit.is_some() && access.service.is_some()) {
         let state = Arc::downgrade(state);
         let access = access.clone();
@@ -563,7 +724,7 @@ pub(super) fn router(state: Option<&Arc<AppState>>, access: Access) -> Router<Ar
                                     continue;
                                 }
                                 op = current;
-                                let _ = process(&state, &access, &writes, &mut op).await;
+                                retry_once(&state, &access, &writes, &mut op).await;
                             }
                         }
                     }
@@ -585,6 +746,9 @@ pub(super) fn router(state: Option<&Arc<AppState>>, access: Access) -> Router<Ar
         .layer(Extension(writes))
 }
 
+#[cfg(test)]
+#[path = "drafts_fix_from_mtg_e2e.rs"]
+mod fix_from_mtg_e2e;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -701,6 +865,123 @@ mod tests {
             Json(req),
         )
         .await
+    }
+    /// MTG の修正案から入れる保存は、既存の道のまま、作った人と MTG の日付だけを足す。手で直した案の保存には足さない。
+    #[tokio::test]
+    async fn stamped_save_adds_author_and_meeting_date_only_through_the_same_path() {
+        let (state, access, writes, session, remote) = setup().await;
+        let original = "案件名：架空配送\n仕事内容：日用品を配送\n給与形態：月給";
+        remote
+            .lock()
+            .unwrap()
+            .properties
+            .insert("hrh_kyuujinhyou_honbun".into(), Some(original.into()));
+        let properties = remote.lock().unwrap().properties.clone();
+        let mut req = ManualDraftRequest {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            base_revision: drafts::revision(&properties),
+            base_body_hash: drafts::hash(original),
+            base_draft_id: None,
+            row: super::super::manual_edit::current_row(&properties).unwrap(),
+            reason: "MTG（2026-12-01）で決まったことから直す: 仕事内容".into(),
+        };
+        req.row
+            .insert("仕事内容".into(), "日用品と食品を配送".into());
+        // 書き込みの設定が止まっていれば、何も書かない
+        let mut off = writes.clone();
+        off.enabled = false;
+        let stamp = || ManualStamp {
+            mtg_date: "2026-12-01".into(),
+        };
+        let e = save_manual_stamped(
+            &state,
+            &access,
+            &off,
+            &session,
+            &headers(),
+            "30",
+            req.clone(),
+            stamp(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.1, "draft_writes_disabled");
+        assert!(remote.lock().unwrap().patches.is_empty());
+        let (r, fresh) = save_manual_stamped(
+            &state,
+            &access,
+            &writes,
+            &session,
+            &headers(),
+            "30",
+            req.clone(),
+            stamp(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(r.status, drafts::DraftOperationStatus::Saved));
+        assert!(fresh);
+        // 返す写しには作った人を入れない（保存した中身には入る）
+        assert!(r
+            .draft
+            .as_ref()
+            .unwrap()
+            .manual_edit
+            .as_ref()
+            .unwrap()
+            .author
+            .is_none());
+        // 同じ操作の 2 回目は、受け付け済みの結果を返す（新しく受け付けたものではない）
+        let (again, fresh) = save_manual_stamped(
+            &state,
+            &access,
+            &writes,
+            &session,
+            &headers(),
+            "30",
+            req.clone(),
+            stamp(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(again.status, drafts::DraftOperationStatus::Saved));
+        assert!(!fresh);
+        assert_eq!(remote.lock().unwrap().patches.len(), 1);
+        let saved: DraftSnapshot = serde_json::from_str(
+            remote.lock().unwrap().properties[drafts::FACTS]
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        let edit = saved.manual_edit.unwrap();
+        assert_eq!(edit.author.as_deref(), Some("writer@example.test"));
+        assert_eq!(edit.mtg_date.as_deref(), Some("2026-12-01"));
+        assert_eq!(edit.reason, req.reason);
+        assert_eq!(saved.row["仕事内容"], "日用品と食品を配送");
+        // 掲載中の本文は変えない（下書きの 5 項目だけを書く）
+        assert_eq!(
+            remote.lock().unwrap().properties["hrh_kyuujinhyou_honbun"].as_deref(),
+            Some(original)
+        );
+        let patch = remote.lock().unwrap().patches[0].clone();
+        assert_eq!(patch["properties"].as_object().unwrap().len(), 5);
+        // 読んだあとにほかの人が保存していれば、上書きせずに 409
+        let mut late = req.clone();
+        late.operation_id = uuid::Uuid::new_v4().to_string();
+        let e = save_manual_stamped(
+            &state,
+            &access,
+            &writes,
+            &session,
+            &headers(),
+            "30",
+            late,
+            stamp(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((e.0, e.1), (StatusCode::CONFLICT, "draft_conflict"));
+        assert_eq!(remote.lock().unwrap().patches.len(), 1);
     }
     #[tokio::test]
     async fn manual_save_reason_authorization_values_and_durable_retry() {
