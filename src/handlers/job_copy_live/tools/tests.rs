@@ -528,3 +528,56 @@ async fn left_out_machine_jobs_are_counted_within_the_other_conditions() {
         );
     }
 }
+
+/// 満了日の過ぎたオプションの取引は、その求人にオプションでない取引も付いているときは今の契約にしない
+/// （今の契約が終わっていれば、終わった契約の方に付く）。
+#[tokio::test]
+async fn a_past_option_does_not_take_over_from_the_real_contract() {
+    let ended = |id: &str, created: &str| {
+        let mut d = deal(id, "52016159", created, 150);
+        d.assignment.contract_expiration_date = Some(day(-10));
+        d
+    };
+    let option = |id: &str, created: &str, offset: i64| {
+        let mut d = deal(id, "1281526627", created, 150);
+        d.assignment.contract_expiration_date = Some(day(offset));
+        d
+    };
+    let s = service(
+        vec![
+            // 終わった今の契約 + 満了日の過ぎたオプション。
+            job("1", &["801", "802"], "280000", 1, 0),
+            // 終わった今の契約 + 満了日が先のオプション。
+            job("2", &["803", "804"], "280000", 1, 0),
+            // オプションだけ。
+            job("3", &["805", "806"], "280000", 1, 0),
+            // 稼働中の契約 + 満了日の過ぎたオプション。
+            job("4", &["807", "808"], "280000", 1, 0),
+        ],
+        vec![
+            ended("801", "2026-01-01"),
+            option("802", "2026-02-01", -10),
+            ended("803", "2026-01-01"),
+            option("804", "2026-02-01", 30),
+            option("805", "2026-01-01", -10),
+            option("806", "2026-02-01", -10),
+            deal("807", "a", "2026-01-01", 150),
+            option("808", "2026-02-01", -10),
+        ],
+        vec![],
+    )
+    .await;
+    let base = Base::load(&s).await.unwrap();
+    let pick = |i: usize| {
+        let c = base.contract(&base.index.records[i]).unwrap();
+        (c.deal.id.clone(), c.active)
+    };
+    // 終わった契約に付く（稼働中ではない）。
+    assert_eq!(pick(0), ("801".to_string(), false));
+    // 満了日が先のオプションは、そのままオプションに付く。
+    assert_eq!(pick(1), ("804".to_string(), true));
+    // オプションしか付いていない求人は、今までのとおり。
+    assert_eq!(pick(2), ("806".to_string(), true));
+    // 稼働中の契約があれば、そちらに付く。
+    assert_eq!(pick(3), ("807".to_string(), true));
+}

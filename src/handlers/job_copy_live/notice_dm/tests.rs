@@ -5,7 +5,7 @@ use crate::audit::fake_turso::{start_sqlite_audit, SharedConn};
 use crate::handlers::job_copy_live::listings::tools::{mtg_reminder::*, proactive::*};
 use axum::{extract::State as AxState, routing::post, Json, Router};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -93,7 +93,15 @@ fn listed(ids: &[&str]) -> Vec<(Kind, Read)> {
         Read::Listed {
             now: ids
                 .iter()
-                .map(|i| (i.to_string(), format!("• 案件{i}")))
+                .map(|i| {
+                    (
+                        i.to_string(),
+                        message::Listed {
+                            line: format!("• 案件{i}"),
+                            earlier: vec![],
+                        },
+                    )
+                })
                 .collect(),
             path: "/app/proactive".into(),
         },
@@ -351,6 +359,7 @@ fn unread_is_never_written_as_zero() {
         about: "0 件".into(),
         gaps: vec!["Zoom の予定".into()],
         notes: vec![],
+        rest: vec![],
         uncertain,
         path: "/x".into(),
     };
@@ -513,13 +522,24 @@ fn all_down_is_one_line_and_keeps_the_state() {
                 on: d(DAY)
             }
         );
-        let (text, seen) = compose(Role::Owner, &login("login_x", "媒体", state), &b);
+        let (text, seen) = compose(Role::Owner, &login("login_x", "媒体", state.clone()), &b);
         let text = text.unwrap();
         assert!(
             text.contains("全社（6 社）") && text.matches('•').count() == 1,
             "{text}"
         );
-        assert_eq!(seen, b.seen);
+        // 会社ごとの状態は変えない。始めた日は、別の鍵で覚える。
+        assert_eq!(seen["login_x"], b.seen["login_x"]);
+        assert_eq!(seen["login_x@down"]["@down"], DAY);
+        // 次の日も同じなら何も出さない (記録もそのまま)。
+        let next = store::Before {
+            seen: seen.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            compose(Role::Owner, &login("login_x", "媒体", state), &next),
+            (None, seen)
+        );
     }
     // 次の日に 1 社だけ取れても、全社が止まった日の結果は使わない。
     let mut next = days;
@@ -528,6 +548,112 @@ fn all_down_is_one_line_and_keeps_the_state() {
         panic!()
     };
     assert!(c.stopped.is_empty());
+}
+
+/// 全社で止まっていたのが戻った日は、先頭に 1 行出し、記録から消す。読めなかった日は記録をそのまま。
+#[test]
+fn all_down_ending_is_told_once_and_forgotten() {
+    let list = accounts(&["株式会社甲", "株式会社乙"], &[]);
+    let states = [
+        (
+            "login_bruru",
+            "ブルル",
+            bruru(
+                &[
+                    bruru_row(DAY, "株式会社甲", "1", "公開中", ""),
+                    bruru_row(DAY, "株式会社乙", "", STOP, ""),
+                ],
+                Some(&list),
+                d(DAY),
+            ),
+        ),
+        (
+            "login_airwork",
+            "AirWork",
+            airwork(
+                &[
+                    aw(DAY, "a", "株式会社甲", "ok", ""),
+                    aw(DAY, "b", "株式会社乙", "error", "遷移せず"),
+                ],
+                Some(&list),
+                d(DAY),
+            ),
+        ),
+    ];
+    for (key, name, state) in states {
+        let mut b = before(key, &["株式会社甲"]);
+        b.seen.insert(
+            format!("{key}@down"),
+            [("@down".into(), "2026-12-24".to_string())].into(),
+        );
+        let (text, seen) = compose(Role::Owner, &login(key, name, state.clone()), &b);
+        let text = text.unwrap();
+        assert!(
+            text.contains(&format!(
+                "• {name}: 全社でログインできない状態は終わりました（12/24 に知らせた分）"
+            )),
+            "{text}"
+        );
+        // 先頭に出し、続けて会社ごとの差を出す。
+        assert!(
+            text.find("終わりました").unwrap() < text.find("直った　株式会社甲").unwrap(),
+            "{text}"
+        );
+        assert!(text.contains("新しく止まった　株式会社乙"), "{text}");
+        assert!(!seen.contains_key(&format!("{key}@down")), "終わったら消す");
+        // 会社ごとの状態がまだ無い日は、最初の日の社数が出る (`@down` とは混ぜない)。
+        let mut first = store::Before::default();
+        first.seen.insert(
+            format!("{key}@down"),
+            [("@down".into(), "2026-12-24".to_string())].into(),
+        );
+        let (text, seen) = compose(Role::Owner, &login(key, name, state), &first);
+        let text = text.unwrap();
+        assert!(
+            text.contains("いま 1 社でログインできません") && text.contains("終わりました"),
+            "{text}"
+        );
+        assert!(!seen.contains_key(&format!("{key}@down")));
+        // 読めなかった日は、記録をそのまま残す。
+        let unread = State::Unread(format!("{name} のログインの記録"));
+        let (text, same) = compose(Role::Owner, &login(key, name, unread), &b);
+        assert!(text.unwrap().contains("読めませんでした"));
+        assert_eq!(same, b.seen);
+    }
+}
+
+/// アカウントの一覧を読めなかった日は、黙らずに 1 行出す。会社名の列の見出しは「企業名」も。
+#[test]
+fn unread_account_list_is_told() {
+    let rows = [bruru_row(DAY, "株式会社甲", "1", "公開中", "")];
+    // ほかに知らせることが無い日でも出す。
+    let reads = login("login_bruru", "ブルル", bruru(&rows, None, d(DAY)));
+    let text = compose(Role::Owner, &reads, &Default::default()).0.unwrap();
+    assert!(
+        text.contains("• ブルル: アカウントの一覧を読めませんでした")
+            && !text.contains("株式会社甲"),
+        "{text}"
+    );
+    // 一覧を読めた日は出さない。
+    let list = accounts(&["株式会社甲"], &[]);
+    let reads = login("login_bruru", "ブルル", bruru(&rows, Some(&list), d(DAY)));
+    assert_eq!(compose(Role::Owner, &reads, &Default::default()).0, None);
+    for h in ["", " ", "会社名", "企業名"] {
+        assert!(logins::is_company_heading(h), "{h:?}");
+    }
+    for h in ["会社", "企業", "ログインID", "クローズ"] {
+        assert!(!logins::is_company_heading(h), "{h:?}");
+    }
+    // 記録を読めなかった日は出さない (`State::Read` のときだけ)。
+    let unread = State::Unread("ブルル のログインの記録".into());
+    let text = compose(
+        Role::Owner,
+        &login("login_bruru", "ブルル", unread),
+        &Default::default(),
+    )
+    .0
+    .unwrap();
+    assert!(!text.contains("アカウントの一覧"), "{text}");
 }
 
 #[test]
@@ -570,7 +696,11 @@ fn airwork_counts_only_login_stops() {
         aw(DAY, "b", "株式会社乙", "ok", ""),
         cut,
     ];
-    let mut state = airwork(&rows, None, d(DAY));
+    let list = accounts(
+        &["株式会社甲", "株式会社乙", "株式会社長文", "株式会社丙"],
+        &[],
+    );
+    let mut state = airwork(&rows, Some(&list), d(DAY));
     let State::Read(c) = &mut state else { panic!() };
     c.stopped.get_mut(&id("株式会社長文")).unwrap().contract = Some(false);
     let b = before("login_airwork", &["乙", "丙"]);
@@ -600,7 +730,8 @@ fn airwork_counts_only_login_stops() {
 #[test]
 fn logins_are_only_for_the_owner_and_first_day_is_a_count() {
     let rows = [bruru_row(DAY, "株式会社新規", "", STOP, "")];
-    let reads = login("login_bruru", "ブルル", bruru(&rows, None, d(DAY)));
+    let list = accounts(&["株式会社新規"], &[]);
+    let reads = login("login_bruru", "ブルル", bruru(&rows, Some(&list), d(DAY)));
     let (text, seen) = compose(Role::Owner, &reads, &Default::default());
     let text = text.unwrap();
     assert!(text.contains("いま 1 社でログインできません") && !text.contains("新規"));
@@ -637,21 +768,36 @@ fn item(text: &str, who: Who, overdue: bool) -> Item {
     }
 }
 fn card(company: &str, time: Option<&str>, kind: SourceKind, items: Vec<Item>) -> DealCard {
+    deal_card("1", company, company, DAY, time, &[kind], items)
+}
+/// 取引名・予定の日・出どころを自由に作るカード。
+fn deal_card(
+    id: &str,
+    company: &str,
+    deal: &str,
+    date: &str,
+    time: Option<&str>,
+    kinds: &[SourceKind],
+    items: Vec<Item>,
+) -> DealCard {
     DealCard {
-        deal_id: "1".into(),
-        deal_name: company.into(),
+        deal_id: id.into(),
+        deal_name: deal.into(),
         company: company.into(),
         owner_name: "担当A".into(),
         hubspot_url: String::new(),
-        page_url: "/app/job-copy?deal=1".into(),
+        page_url: format!("/app/job-copy?deal={id}"),
         upcoming: vec![Upcoming {
-            date: DAY.into(),
+            date: date.into(),
             time: time.map(Into::into),
-            sources: vec![MeetingSource {
-                kind,
-                detail: String::new(),
-                how: String::new(),
-            }],
+            sources: kinds
+                .iter()
+                .map(|kind| MeetingSource {
+                    kind: *kind,
+                    detail: String::new(),
+                    how: String::new(),
+                })
+                .collect(),
         }],
         last_mtg: None,
         minutes_date: (!items.is_empty()).then(|| "2026-12-11".into()),
@@ -697,6 +843,7 @@ fn drop_item(id: &str, company: &str) -> ProactiveItem {
         after: None,
         expires: None,
         stage: None,
+        earlier: vec![],
     }
 }
 fn drops_answer() -> ProactiveResponse {
@@ -732,17 +879,26 @@ fn drops_answer() -> ProactiveResponse {
 #[test]
 fn drops_wait_for_fresh_results_and_say_when_too_old() {
     let now = jst("2026-12-25T08:45");
+    let none: HashSet<String> = HashSet::new();
     let mut r = drops_answer();
-    assert!(matches!(read_drops(&r, d(DAY), now), Read::Listed { ref now, .. } if now.len() == 3));
+    assert!(
+        matches!(read_drops(&r, d(DAY), now, &none), Read::Listed { ref now, .. } if now.len() == 3)
+    );
     r.recent_to = Some(d("2026-12-06"));
-    assert!(matches!(read_drops(&r, d(DAY), now), Read::Unread(w) if w.contains("12/6")));
+    assert!(matches!(read_drops(&r, d(DAY), now, &none), Read::Unread(w) if w.contains("12/6")));
     r.recent_to = None;
-    assert!(matches!(read_drops(&r, d(DAY), now), Read::Unread(_)));
+    assert!(matches!(
+        read_drops(&r, d(DAY), now, &none),
+        Read::Unread(_)
+    ));
     let mut r = drops_answer();
     r.listings_at = jst("2026-12-22T08:00").to_rfc3339();
-    assert!(matches!(read_drops(&r, d(DAY), now), Read::Unread(_)));
+    assert!(matches!(
+        read_drops(&r, d(DAY), now, &none),
+        Read::Unread(_)
+    ));
     r.computed_at = jst("2026-12-24T08:00").to_rfc3339();
-    assert_eq!(read_drops(&r, d(DAY), now), Read::Wait);
+    assert_eq!(read_drops(&r, d(DAY), now, &none), Read::Wait);
 }
 
 /// 1 通の見本。`cargo test notice_dm::tests::sample -- --nocapture` で文を見られる。
@@ -781,10 +937,15 @@ fn sample() {
         c.stopped.values_mut().for_each(|s| s.contract = Some(true));
     }
     let reads = [
-        (Kind::Mtg, read_mtg(&answer, d(DAY))),
+        (Kind::Mtg, read_mtg(&answer, d(DAY), &HashSet::new())),
         (
             Kind::Drops,
-            read_drops(&drops_answer(), d(DAY), jst("2026-12-25T08:45")),
+            read_drops(
+                &drops_answer(),
+                d(DAY),
+                jst("2026-12-25T08:45"),
+                &HashSet::new(),
+            ),
         ),
         (
             Kind::Logins,
@@ -810,9 +971,9 @@ fn sample() {
     for want in [
         "12/25（金）の知らせ",
         "*14:00* <https://app.example.com/app/job-copy?deal=1|架空製作所株式会社>",
+        "1 件・うち弊社の作業が残る会社 1 件・記録は 12/24 時点",
         "弊社の作業 2 件（期限を過ぎた 2 件）",
         "お客様の作業 1 件",
-        "時刻不明",
         "架空物流株式会社",
         "手を打った後",
         "新しく止まった　株式会社サンプル商事（ID かパスワードが違う）",
@@ -821,7 +982,7 @@ fn sample() {
     ] {
         assert!(text.contains(want), "{want}\n{text}");
     }
-    for ng in ["応募者", "夜勤", "前からある会社", "0 件"] {
+    for ng in ["応募者", "夜勤", "前からある会社", "0 件", "見本運輸"] {
         assert!(!text.contains(ng), "{ng}\n{text}");
     }
 }
@@ -852,7 +1013,7 @@ fn every_block_fits_slack() {
         let text = message::compose(
             d(DAY),
             Role::Owner,
-            &[(Kind::Mtg, read_mtg(&answer, d(DAY)))],
+            &[(Kind::Mtg, read_mtg(&answer, d(DAY), &HashSet::new()))],
             &Default::default(),
             "https://a-rather-long-host-name.example.com",
         )
@@ -981,6 +1142,15 @@ async fn missing_weekdays_count_only_while_switched_on() {
     assert_eq!(failed("2026-12-28").await, days.map(d));
 }
 
+/// 3d. 「止めた」を残すのは本番 (Render) だけ。手元や試しのプロセスが本番の DB につながっても書かない。
+#[test]
+fn stopped_is_recorded_only_on_render() {
+    assert!(!records_stopped(false, false), "手元では書かない");
+    assert!(records_stopped(false, true));
+    assert!(!records_stopped(true, true), "動かしているときは止めない");
+    assert!(!records_stopped(true, false));
+}
+
 /// 3c. 続けて届いていない日数が、管理者の口に出る。
 #[tokio::test]
 async fn undelivered_days_show_up_for_admins() {
@@ -1017,7 +1187,8 @@ async fn unread_contracts_give_a_count_only_and_reads_are_bounded() {
         bruru_row(DAY, "株式会社乙", "", STOP, ""),
         bruru_row(DAY, "株式会社丙", "", STOP, ""),
     ];
-    let state = || async { Ok::<_, String>(bruru(&rows, None, d(DAY))) };
+    let list = accounts(&["株式会社甲", "株式会社乙", "株式会社丙"], &[]);
+    let state = || async { Ok::<_, String>(bruru(&rows, Some(&list), d(DAY))) };
     let start = tokio::time::Instant::now();
     let (media, retry) =
         logins::read_with(std::future::pending(), state(), std::future::pending()).await;
@@ -1056,7 +1227,12 @@ fn older_records_carry_their_date() {
         aw(DAY, "a", "株式会社甲", "error", "403"),
         aw("2026-12-24", "b", "株式会社乙", "error", "遷移せず"),
     ];
-    let reads = login("login_airwork", "AirWork", airwork(&rows, None, d(DAY)));
+    let list = accounts(&["株式会社甲", "株式会社乙"], &[]);
+    let reads = login(
+        "login_airwork",
+        "AirWork",
+        airwork(&rows, Some(&list), d(DAY)),
+    );
     let text = compose(Role::Owner, &reads, &before("login_airwork", &["甲"]))
         .0
         .unwrap();
@@ -1100,6 +1276,65 @@ fn a_replaced_login_id_does_not_keep_the_company_stopped() {
     assert!(c.stopped.contains_key(&id("乙")));
 }
 
+/// 6b. 2 つの ID を前から使う会社は、片方だけ取れた日に「直った」としない (前の状態のまま)。
+#[test]
+fn two_login_ids_do_not_look_fixed_when_only_one_is_tried() {
+    let rows = [
+        aw(
+            "2026-12-24",
+            "x",
+            "株式会社乙",
+            "error",
+            "login_failed=true",
+        ),
+        aw("2026-12-24", "y", "株式会社乙", "ok", ""),
+        aw(DAY, "y", "株式会社乙", "ok", ""),
+    ];
+    let list = accounts(&["株式会社乙"], &[]);
+    let state = airwork(&rows, Some(&list), d(DAY));
+    let State::Read(c) = &state else { panic!() };
+    assert!(
+        c.stopped.is_empty() && c.ok.is_empty(),
+        "どちらか分からない"
+    );
+    let b = before("login_airwork", &["乙"]);
+    assert_eq!(
+        compose(Role::Owner, &login("login_airwork", "AirWork", state), &b),
+        (None, b.seen.clone()),
+        "「直った」と出さず、前の状態を残す"
+    );
+}
+
+/// 6c. x の最後の記録が通信の失敗の行でも、その日も含めて比べる (失敗の行も記録として数える)。
+#[test]
+fn two_login_ids_count_failed_rows_as_records() {
+    let rows = [
+        aw(
+            "2026-12-23",
+            "x",
+            "株式会社乙",
+            "error",
+            "login_failed=true",
+        ),
+        aw("2026-12-24", "x", "株式会社乙", "error", "403"),
+        aw("2026-12-24", "y", "株式会社乙", "ok", ""),
+        aw(DAY, "y", "株式会社乙", "ok", ""),
+    ];
+    let list = accounts(&["株式会社乙"], &[]);
+    let state = airwork(&rows, Some(&list), d(DAY));
+    let State::Read(c) = &state else { panic!() };
+    assert!(
+        c.stopped.is_empty() && c.ok.is_empty(),
+        "どちらか分からない"
+    );
+    let b = before("login_airwork", &["乙"]);
+    assert_eq!(
+        compose(Role::Owner, &login("login_airwork", "AirWork", state), &b),
+        (None, b.seen.clone()),
+        "「直った」と出さず、前の状態を残す"
+    );
+}
+
 /// 7. クローズになった会社は、失敗の記録が残っていても「新しく止まった」としない。
 #[test]
 fn closed_accounts_win_over_old_failures() {
@@ -1131,7 +1366,7 @@ fn unlinked_zoom_alone_is_told() {
     let text = |a: &ReminderAnswer| {
         compose(
             Role::Owner,
-            &[(Kind::Mtg, read_mtg(a, d(DAY)))],
+            &[(Kind::Mtg, read_mtg(a, d(DAY), &HashSet::new()))],
             &Default::default(),
         )
         .0
@@ -1203,7 +1438,7 @@ fn promise_text_is_not_shown_and_names_are_plain() {
     let text = message::compose(
         d(DAY),
         Role::Owner,
-        &[(Kind::Mtg, read_mtg(&answer, d(DAY)))],
+        &[(Kind::Mtg, read_mtg(&answer, d(DAY), &HashSet::new()))],
         &Default::default(),
         "https://a.example.com",
     )
@@ -1216,4 +1451,343 @@ fn promise_text_is_not_shown_and_names_are_plain() {
     assert!(all.contains("＊太字＊｀コード｀＿a＿～b～"), "{all}");
     let blocks = body["blocks"].as_array().unwrap();
     assert!(blocks[1..].iter().all(|b| b["text"]["verbatim"] == true));
+}
+
+// ───────── 指示書 B: MTG の並べ方・会社の見分け・契約の切り替え ─────────
+
+/// B1. 会社の多い日: 期限を過ぎた作業のある会社が先、その中は時刻の順、時刻の無いものは最後。
+/// メールからの推定の時刻不明は件数に入れない。並べなかった会社は 1 行だけ。
+#[test]
+fn meetings_list_only_companies_with_our_work() {
+    let day = d("2026-12-24");
+    let ours = |overdue: bool| item("作業", Who::Ours, overdue);
+    let answer = ReminderAnswer {
+        cards: vec![
+            deal_card(
+                "1",
+                "株式会社甲",
+                "株式会社甲",
+                "2026-12-24",
+                Some("15:00"),
+                &[SourceKind::Zoom],
+                vec![ours(true)],
+            ),
+            deal_card(
+                "2",
+                "株式会社乙",
+                "株式会社乙",
+                "2026-12-24",
+                Some("10:00"),
+                &[SourceKind::Zoom],
+                vec![ours(true)],
+            ),
+            deal_card(
+                "3",
+                "株式会社丙",
+                "株式会社丙",
+                "2026-12-24",
+                None,
+                &[SourceKind::Minutes],
+                vec![ours(true)],
+            ),
+            deal_card(
+                "4",
+                "株式会社丁",
+                "株式会社丁",
+                "2026-12-24",
+                Some("09:00"),
+                &[SourceKind::Zoom],
+                vec![ours(false)],
+            ),
+            // お客様の作業だけ・だれのものか分からないものだけ・作業なし。
+            deal_card(
+                "5",
+                "株式会社戊",
+                "株式会社戊",
+                "2026-12-24",
+                Some("11:00"),
+                &[SourceKind::Zoom],
+                vec![item("作業", Who::Customer, false)],
+            ),
+            deal_card(
+                "6",
+                "株式会社己",
+                "株式会社己",
+                "2026-12-24",
+                Some("13:00"),
+                &[SourceKind::Zoom],
+                vec![item("作業", Who::Unknown, false)],
+            ),
+            deal_card(
+                "7",
+                "株式会社庚",
+                "株式会社庚",
+                "2026-12-24",
+                Some("14:00"),
+                &[SourceKind::Zoom],
+                vec![],
+            ),
+            // メールからの推定だけで時刻が無いもの（並べず、件数にも入れない）。
+            deal_card(
+                "8",
+                "株式会社辛",
+                "株式会社辛",
+                "2026-12-24",
+                None,
+                &[SourceKind::Mail],
+                vec![ours(true)],
+            ),
+            // メールからの推定でも時刻があれば残る。
+            deal_card(
+                "9",
+                "株式会社壬",
+                "株式会社壬",
+                "2026-12-24",
+                Some("16:00"),
+                &[SourceKind::Mail],
+                vec![],
+            ),
+        ],
+        data_day: Some(d("2026-12-23")),
+        ..Default::default()
+    };
+    let text = compose(
+        Role::Owner,
+        &[(Kind::Mtg, read_mtg(&answer, day, &HashSet::new()))],
+        &Default::default(),
+    )
+    .0
+    .unwrap();
+    // 8 件（推定の時刻不明 1 件を除く）・うち並べるのは 4 件。
+    assert!(
+        text.contains("8 件・うち弊社の作業が残る会社 4 件・記録は 12/23 時点"),
+        "{text}"
+    );
+    // 期限を過ぎた作業がある会社が先。その中は時刻の順、時刻の分からないものは最後。
+    let pos = |name: &str| {
+        text.find(name)
+            .unwrap_or_else(|| panic!("{name} が並んでいるはず: {text}"))
+    };
+    assert!(pos("株式会社乙") < pos("株式会社甲"), "{text}");
+    assert!(pos("株式会社甲") < pos("株式会社丙"), "{text}");
+    assert!(pos("株式会社丙") < pos("株式会社丁"), "{text}");
+    assert!(text.contains("• *時刻不明* "), "{text}");
+    // 並べなかった 4 件は 1 行だけ（並べる数の上限では切らない）。
+    assert!(
+        text.contains(
+            "ほか 4 件は、弊社の作業が見つかっていません（お客様の作業だけ・だれの作業か分からないものを含む）。<https://app.example.com/app/mtg-reminder?owner=all&amp;days=1|画面で見る>"
+        ),
+        "{text}"
+    );
+    // 並べなかった会社の名前は出さない。推定の時刻不明は残りの数にも入らない。
+    for name in [
+        "株式会社戊",
+        "株式会社己",
+        "株式会社庚",
+        "株式会社壬",
+        "株式会社辛",
+    ] {
+        assert!(!text.contains(name), "{name}\n{text}");
+    }
+}
+
+/// B1. 項目が 0 件でも、並べなかった会社の 1 行だけなら出す。
+#[test]
+fn meetings_with_no_our_work_still_tell_the_rest() {
+    let answer = ReminderAnswer {
+        cards: vec![
+            deal_card(
+                "1",
+                "株式会社甲",
+                "株式会社甲",
+                DAY,
+                Some("10:00"),
+                &[SourceKind::Zoom],
+                vec![item("作業", Who::Customer, false)],
+            ),
+            deal_card(
+                "2",
+                "株式会社乙",
+                "株式会社乙",
+                DAY,
+                Some("11:00"),
+                &[SourceKind::Zoom],
+                vec![],
+            ),
+        ],
+        data_day: Some(d(DAY)),
+        ..Default::default()
+    };
+    let text = compose(
+        Role::Owner,
+        &[(Kind::Mtg, read_mtg(&answer, d(DAY), &HashSet::new()))],
+        &Default::default(),
+    )
+    .0
+    .unwrap();
+    assert!(
+        text.contains("ほか 2 件は、弊社の作業が見つかっていません"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("株式会社甲") && !text.contains("株式会社乙"),
+        "{text}"
+    );
+}
+
+/// B2. 同じ会社が並ぶ・別の契約があるときの短い名前。
+#[test]
+fn short_names_are_made_from_the_deal_name() {
+    let none: HashSet<String> = HashSet::new();
+    // 1 件だけなら足さない。
+    assert_eq!(
+        message::labels(&[("株式会社甲", "継続②＿株式会社甲")], &none),
+        vec![None]
+    );
+    let shared: HashSet<String> = ["架空運輸".to_string(), "甲".to_string()]
+        .into_iter()
+        .collect();
+    let rows = [
+        (
+            "架空運輸株式会社",
+            "サブスク継続②＿架空運輸株式会社　水戸営業所",
+        ),
+        ("株式会社甲", "継続②＿株式会社甲"),
+        ("株式会社甲", "継続①＿株式会社甲＿本社"),
+        ("株式会社甲", "継続②＿株式会社甲＿本社"),
+    ];
+    assert_eq!(
+        message::labels(&rows, &shared),
+        vec![
+            Some("水戸営業所".to_string()),
+            Some("継続②".to_string()),
+            Some("継続① 本社".to_string()),
+            Some("継続② 本社".to_string()),
+        ]
+    );
+    // 全角と半角の違いで外れない。会社名が見つからなければ取引名の全体。
+    let rows = [
+        ("株式会社ＡＢＣ．Ｄ", "継続＿株式会社ABC.D　本社"),
+        ("株式会社ＡＢＣ．Ｄ", "別の取引名"),
+    ];
+    let shared: HashSet<String> = ["abcd".to_string()].into_iter().collect();
+    assert_eq!(
+        message::labels(&rows, &shared),
+        vec![Some("本社".to_string()), Some("別の取引名".to_string())]
+    );
+    // 20 字を超えたら切って「…」。前後の空白と、かっこの片割れは除く。
+    let long = "あ".repeat(25);
+    let deal = format!("継続＿株式会社甲＿{long}）");
+    let rows = [
+        ("株式会社甲", deal.as_str()),
+        ("株式会社甲", "継続＿株式会社甲＿（本社"),
+    ];
+    assert_eq!(
+        message::labels(&rows, &none),
+        vec![
+            Some(format!("{}…", "あ".repeat(20))),
+            Some("本社".to_string())
+        ]
+    );
+}
+
+/// B2. 文では、会社名のリンクの後ろに短い名前を付ける（MTG と、応募が急に減った案件の両方）。
+#[test]
+fn short_names_follow_the_company_link() {
+    let none: HashSet<String> = HashSet::new();
+    let answer = ReminderAnswer {
+        cards: vec![
+            deal_card(
+                "1",
+                "株式会社甲",
+                "継続①＿株式会社甲＿本社",
+                DAY,
+                Some("10:00"),
+                &[SourceKind::Zoom],
+                vec![item("作業", Who::Ours, false)],
+            ),
+            deal_card(
+                "2",
+                "株式会社甲",
+                "継続②＿株式会社甲＿本社",
+                DAY,
+                Some("11:00"),
+                &[SourceKind::Zoom],
+                vec![item("作業", Who::Ours, false)],
+            ),
+        ],
+        data_day: Some(d(DAY)),
+        ..Default::default()
+    };
+    let text = compose(
+        Role::Owner,
+        &[(Kind::Mtg, read_mtg(&answer, d(DAY), &none))],
+        &Default::default(),
+    )
+    .0
+    .unwrap();
+    for want in ["|株式会社甲>〔継続① 本社〕", "|株式会社甲>〔継続② 本社〕"]
+    {
+        assert!(text.contains(want), "{want}\n{text}");
+    }
+    // 応募が急に減った案件も同じ。
+    let mut r = drops_answer();
+    r.open[0].items[0].deal_name = "継続①＿架空物流株式会社＿水戸営業所".into();
+    r.open[0].items[1].company = "架空物流株式会社".into();
+    r.open[0].items[1].deal_name = "継続②＿架空物流株式会社＿水戸営業所".into();
+    let lines = message::drops(&r, &none);
+    assert!(
+        lines["11"]
+            .line
+            .contains("|架空物流株式会社>〔継続① 水戸営業所〕"),
+        "{:?}",
+        lines["11"].line
+    );
+    assert!(
+        lines["12"]
+            .line
+            .contains("|架空物流株式会社>〔継続② 水戸営業所〕"),
+        "{:?}",
+        lines["12"].line
+    );
+    // 1 社 1 件のときは付けない。
+    assert!(!lines["13"].line.contains("〔"), "{:?}", lines["13"].line);
+}
+
+/// B3. 契約が切り替わっただけの案件（①が終わり、同じ求人が②に付く）は「新しく減った」と出さない。
+#[test]
+fn a_switched_contract_is_not_new() {
+    let now = jst("2026-12-25T08:45");
+    let none: HashSet<String> = HashSet::new();
+    let mut b = store::Before::default();
+    b.seen.insert(
+        "drops".into(),
+        [
+            ("1".to_string(), "2026-12-24".to_string()),
+            ("12".to_string(), "2026-12-24".to_string()),
+            ("13".to_string(), "2026-12-24".to_string()),
+        ]
+        .into(),
+    );
+    let run = |earlier: Vec<String>| {
+        let mut r = drops_answer();
+        r.open[0].items[0].earlier = earlier;
+        compose(
+            Role::Owner,
+            &[(Kind::Drops, read_drops(&r, d(DAY), now, &none))],
+            &b,
+        )
+    };
+    // 前の契約の番号を見ていなければ、新しい。
+    let (text, _) = run(vec![]);
+    let text = text.unwrap();
+    assert!(
+        text.contains("新しく入った 1 件") && text.contains("deal=11"),
+        "{text}"
+    );
+    // ①の番号を前に見ていて、②が earlier=[①] で出たら、新しいに入れない。
+    let (text, seen) = run(vec!["1".to_string()]);
+    assert_eq!(text, None);
+    // 記録に残すのは今の番号だけ。
+    assert_eq!(seen["drops"]["11"], DAY);
 }

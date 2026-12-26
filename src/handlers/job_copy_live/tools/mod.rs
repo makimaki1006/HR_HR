@@ -117,13 +117,22 @@ struct Base {
     deals: HashMap<String, usize>,
     companies: Arc<home::CompanyMap>,
 }
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// 求人の今の契約。
 #[derive(Clone, Copy)]
 struct Contract<'a> {
     deal: &'a Deal,
     active: bool,
+}
+
+/// オプションの契約のステージ（「オプション（求人追加・一次対応）」「満了済オプション（一次対応・追加）」）。
+/// 追加の契約が終わったもので、満了日が過ぎていても直す日付ではない。
+const OPTION_STAGES: [&str; 2] = ["1049738304", "1281526627"];
+pub(super) fn is_option(deal: &Deal) -> bool {
+    deal.stage
+        .as_deref()
+        .is_some_and(|s| OPTION_STAGES.contains(&s))
 }
 
 impl Base {
@@ -158,14 +167,35 @@ impl Base {
     fn active(deal: &Deal) -> bool {
         !owner_todo::ENDED_STAGES.contains(&deal.stage.as_deref().unwrap_or(""))
     }
-    /// 今の契約: 契約中の取引のうち、求人票の「今の契約」に書いてあるもの、無ければ一番新しいもの。
-    /// 契約中のものが無ければ、終わった契約から同じ順で選ぶ。
-    fn contract<'a>(&'a self, row: &'a Listing) -> Option<Contract<'a>> {
-        let current = row.current_deal.as_deref();
-        let linked: Vec<&Deal> = current
+    /// 求人に付いている取引（求人票の「今の契約」を先に）。
+    fn linked<'a>(&'a self, row: &'a Listing) -> Vec<&'a Deal> {
+        row.current_deal
+            .as_deref()
             .into_iter()
             .chain(row.deal_ids.iter().map(String::as_str))
             .filter_map(|id| self.deal(id))
+            .collect()
+    }
+    /// 今の契約: 契約中の取引のうち、求人票の「今の契約」に書いてあるもの、無ければ一番新しいもの。
+    /// 契約中のものが無ければ、終わった契約から同じ順で選ぶ。
+    /// 満了日の過ぎたオプションの取引は、その求人にオプションでない取引も付いているときは候補から外す
+    /// （今の契約が終わっていれば、応募は終わった契約の方に付く。オプションしか付いていない求人は今までどおり）。
+    fn contract<'a>(&'a self, row: &'a Listing) -> Option<Contract<'a>> {
+        let current = row.current_deal.as_deref();
+        let day = today();
+        let linked: Vec<&Deal> = self.linked(row);
+        let non_option = linked.iter().any(|d| !is_option(d));
+        let linked: Vec<&Deal> = linked
+            .into_iter()
+            .filter(|d| {
+                !(non_option
+                    && is_option(d)
+                    && d.assignment
+                        .contract_expiration_date
+                        .as_deref()
+                        .and_then(owner_todo::date)
+                        .is_some_and(|x| x < day))
+            })
             .collect();
         let active = linked.iter().any(|d| Self::active(d));
         linked
@@ -218,6 +248,28 @@ pub(in crate::handlers::job_copy_live) async fn contracts(
         *out.entry(key).or_insert(false) |= Base::active(deal);
     }
     Ok(out)
+}
+
+/// 稼働中の納品管理の取引が 2 件以上ある会社の鍵（`company_key`）。
+/// 同じ会社の別の契約が並ぶときに、短い名前を足すかどうかを決めるのに使う。
+pub(in crate::handlers::job_copy_live) async fn shared_companies(
+    service: &JobReadService,
+) -> Result<HashSet<String>, ToolError> {
+    let base = Base::load(service).await?;
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for deal in &base.index.deals {
+        if !super::is_delivery(deal.pipeline.as_deref()) || !Base::active(deal) {
+            continue;
+        }
+        *counts
+            .entry(super::company_key(&base.company(deal)))
+            .or_default() += 1;
+    }
+    Ok(counts
+        .into_iter()
+        .filter(|(_, n)| *n >= 2)
+        .map(|(key, _)| key)
+        .collect())
 }
 
 /// 日本時間の今日。

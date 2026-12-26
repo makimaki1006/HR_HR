@@ -2,18 +2,24 @@
 use super::store::{Before, Seen};
 use super::{logins, Kind, Read, Role};
 use crate::crm::talk_review::slack_bot;
-use crate::handlers::job_copy_live::listings::tools::{
-    mtg_reminder::{DealCard, Item, ItemState, ReminderAnswer, SourceKind, Who},
-    proactive::{ProactiveItem, ProactiveResponse},
+use crate::handlers::job_copy_live::listings::{
+    company_key,
+    tools::{
+        mtg_reminder::{DealCard, Item, ItemState, ReminderAnswer, SourceKind, Upcoming, Who},
+        proactive::{ProactiveItem, ProactiveResponse},
+    },
 };
 use chrono::{Datelike, NaiveDate};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use unicode_normalization::UnicodeNormalization;
 
 /// 並べる数の上限。残りは画面で見る (1 通に収めるため)。
 const MAX_ITEMS: usize = 20;
 /// 会社名・担当などの長さ (字)。長い名前でも 1 つの枠に収める。
 const NAME_CHARS: usize = 60;
+/// 会社名の後ろに足す短い名前の長さ (字)。
+const LABEL_CHARS: usize = 20;
 /// 読めなかったものの説明の長さ (字)。
 const WHY_CHARS: usize = 200;
 /// Slack の 1 つの枠に入る字数 (3,000) より少し短く。
@@ -23,6 +29,8 @@ const FORGET_DAYS: i64 = 14;
 const CHECK_PATH: &str = "/app/listing-check";
 /// 記録 (`seen`) の中で、その種類を最後に読めた日の鍵 (案件の番号は数字だけなので重ならない)。
 const READ: &str = "@read";
+/// 記録 (`seen`) の `{媒体}@down` の中で、全社で止まったと知らせた日の鍵。
+const DOWN: &str = "@down";
 pub(super) const REMINDER_PATH: &str = "/app/mtg-reminder?owner=all&days=1";
 
 pub(super) fn md(d: NaiveDate) -> String {
@@ -61,6 +69,14 @@ fn escape(text: &str) -> String {
 /// リンク。`url` が `/` で始まれば、送るときにアプリの URL を足す ([`compose`])。
 fn link(url: &str, label: &str) -> String {
     format!("<{}|{}>", slack_bot::escape(url), escape(label))
+}
+
+/// 会社名のリンクの後ろに、短い名前を足す（「〔水戸営業所〕」）。
+fn named(link_text: String, label: Option<&str>) -> String {
+    match label {
+        Some(l) => format!("{link_text}〔{}〕", escape(l)),
+        None => link_text,
+    }
 }
 
 /// 1 通。
@@ -114,10 +130,26 @@ pub(super) fn compose(
                 let mut s: Vec<String> = Vec::new();
                 for m in media {
                     let last = logins::last(&before.seen, m);
-                    let (lines, keep) = login_lines(m, last, day);
+                    // 全社で止まったと知らせた日 (会社ごとの状態とは別の鍵で覚える)。
+                    let down_key = format!("{}@down", m.key);
+                    let down = before
+                        .seen
+                        .get(&down_key)
+                        .and_then(|d| d.get(DOWN))
+                        .and_then(|d| d.parse::<NaiveDate>().ok());
+                    let (lines, keep, down_next) = login_lines(m, last, down, day);
                     s.extend(lines);
                     if let Some(keep) = keep {
                         seen.insert(m.key.into(), keep);
+                    }
+                    match down_next {
+                        Down::Same => {}
+                        Down::Started => {
+                            seen.insert(down_key, [(DOWN.into(), day.to_string())].into());
+                        }
+                        Down::Ended => {
+                            seen.remove(&down_key);
+                        }
                     }
                 }
                 if !s.is_empty() {
@@ -130,10 +162,11 @@ pub(super) fn compose(
                 about,
                 gaps,
                 notes,
+                rest,
                 uncertain,
                 path,
             } => {
-                if items.is_empty() && notes.is_empty() && !uncertain {
+                if items.is_empty() && rest.is_empty() && notes.is_empty() && !uncertain {
                     continue;
                 }
                 let gaps = gaps.iter().map(|g| unread(g));
@@ -141,6 +174,8 @@ pub(super) fn compose(
                     let mut s = vec![format!("*{title}*　{}", link(path, "画面を開く"))];
                     s.extend(gaps);
                     s.extend(notes.iter().map(|n| safe(n, WHY_CHARS)));
+                    // 並べなかった会社の 1 行は、並べる数の上限で切らない (項目の後ろ)。
+                    s.extend(rest.iter().cloned());
                     if *uncertain {
                         s.push("今日の MTG が無いとは言い切れません。".into());
                     }
@@ -154,6 +189,7 @@ pub(super) fn compose(
                 s.extend(gaps);
                 s.extend(notes.iter().map(|n| safe(n, WHY_CHARS)));
                 s.extend(capped(items));
+                s.extend(rest.iter().cloned());
                 sections.push(s);
             }
             Read::Listed { now, path } => {
@@ -163,14 +199,19 @@ pub(super) fn compose(
                     .and_then(|l| l.get(READ))
                     .and_then(|d| d.parse().ok())
                     .unwrap_or(day);
+                // 自分の番号か、同じ求人に付く前の契約の番号が前の記録にあれば、新しく入っていない
+                // (契約が切り替わっただけ)。
                 let new: Vec<String> = now
                     .iter()
-                    .filter(|(id, _)| {
-                        !last
-                            .and_then(|l| l.get(*id))
-                            .is_some_and(|at| recent(at, read))
+                    .filter(|(id, item)| {
+                        !std::iter::once(id.as_str())
+                            .chain(item.earlier.iter().map(String::as_str))
+                            .any(|k| {
+                                last.and_then(|l| l.get(k))
+                                    .is_some_and(|at| recent(at, read))
+                            })
                     })
-                    .map(|(_, line)| line.clone())
+                    .map(|(_, item)| item.line.clone())
                     .collect();
                 let mut keep: BTreeMap<String, String> = last
                     .into_iter()
@@ -291,37 +332,74 @@ fn chunks(lines: &[String]) -> Vec<String> {
 
 // ───────── 媒体にログインできない会社 ─────────
 
+/// 全社で止まったと知らせた記録 (`{媒体}@down`) をどうするか。
+enum Down {
+    /// 変えない。
+    Same,
+    /// 今日、始まったと知らせた。
+    Started,
+    /// 終わったので消す。
+    Ended,
+}
+
 /// 1 つの媒体の行と、次に比べるための状態 (変えないなら None)。
 fn login_lines(
     m: &logins::Media,
     last: Option<&BTreeMap<String, String>>,
+    down: Option<NaiveDate>,
     day: NaiveDate,
-) -> (Vec<String>, Option<BTreeMap<String, String>>) {
+) -> (Vec<String>, Option<BTreeMap<String, String>>, Down) {
     let name = m.name;
     let c = match &m.state {
-        logins::State::Unread(why) => return (vec![unread(why)], None),
+        logins::State::Unread(why) => return (vec![unread(why)], None, Down::Same),
         logins::State::AllDown { companies, on } => {
+            // 始めた日に 1 行だけ出す。続いている間は出さず、記録も変えない。
+            if down.is_some() {
+                return (Vec::new(), None, Down::Same);
+            }
             let line = format!(
                 "• {name}: 全社（{companies} 社）でログインできませんでした（{} の取得）。会社ごとではなく、共通の原因とみられます。",
                 md(*on)
             );
-            return (vec![line], None);
+            return (vec![line], None, Down::Started);
         }
         logins::State::Read(c) => c,
+    };
+    // 全社で止まっていたのが戻った日は、先頭に 1 行出す。
+    let mut lines: Vec<String> = down
+        .map(|on| {
+            format!(
+                "• {name}: 全社でログインできない状態は終わりました（{} に知らせた分）",
+                md(on)
+            )
+        })
+        .into_iter()
+        .collect();
+    let down = if down.is_some() {
+        Down::Ended
+    } else {
+        Down::Same
+    };
+    // アカウントの一覧を読めなかった日は、黙らない。
+    let unread_list = || {
+        c.listed
+            .is_none()
+            .then(|| format!("• {name}: アカウントの一覧を読めませんでした"))
     };
     let none = BTreeMap::new();
     let d = logins::diff(c, last.unwrap_or(&none), day);
     if d.unchecked > 0 {
         // 契約が終わった会社が混ざるので、名前を並べず、覚えた状態も変えない (次に読めた日に知らせる)。
-        let line = format!(
+        lines.push(format!(
             "• {name}: 契約の一覧を読めませんでした。ログインできず、契約を確かめられない会社が {} 社あります。会社ごとの知らせは、次に読めた日に入れます。",
             d.unchecked
-        );
-        return (vec![line], None);
+        ));
+        lines.extend(unread_list());
+        return (lines, None, down);
     }
     if last.is_none() {
         // 最初の日は全部が「新しい」になるので、数だけを書く。
-        let lines = (!d.new.is_empty()).then(|| {
+        let count = (!d.new.is_empty()).then(|| {
             let old = d.new.iter().filter(|s| s.on < day).count();
             let old = if old > 0 {
                 format!("（うち {old} 社は、前の日の記録）")
@@ -333,7 +411,9 @@ fn login_lines(
                 d.new.len()
             )
         });
-        return (lines.into_iter().collect(), Some(d.keep));
+        lines.extend(count);
+        lines.extend(unread_list());
+        return (lines, Some(d.keep), down);
     }
     // 今日の記録でなければ、いつの記録かを添える。
     let dated = |on: NaiveDate| {
@@ -343,8 +423,8 @@ fn login_lines(
             format!("・{} の記録", md(on))
         }
     };
-    let mut lines: Vec<String> = Vec::new();
-    lines.extend(d.new.iter().map(|s| {
+    let mut body: Vec<String> = Vec::new();
+    body.extend(d.new.iter().map(|s| {
         let on = dated(s.on);
         let contract = if s.contract.is_none() {
             "・契約は未確認"
@@ -357,125 +437,337 @@ fn login_lines(
             s.why
         )
     }));
-    lines.extend(d.fixed.iter().map(|(n, on)| {
+    body.extend(d.fixed.iter().map(|(n, on)| {
         let on = dated(*on);
         let on = on
             .strip_prefix('・')
             .map_or(String::new(), |t| format!("（{t}）"));
         format!("• {name}: 直った　{}{on}", escape(n))
     }));
-    lines.extend(d.left.iter().map(|(n, why)| {
+    body.extend(d.left.iter().map(|(n, why)| {
         format!(
             "• {name}: 対象から外れた　{}（{why}・今日読んだ一覧）",
             escape(n)
         )
     }));
-    let mut lines = capped(&lines);
+    let mut body = capped(&body);
     if d.vanished > 0 {
-        lines.push(format!(
+        body.push(format!(
             "• {name}: アカウントの一覧から消えた会社が {} 社あります（直ったかは分かりません）",
             d.vanished
         ));
     }
-    (lines, Some(d.keep))
+    lines.extend(body);
+    lines.extend(unread_list());
+    (lines, Some(d.keep), down)
+}
+
+// ───────── 会社名の後ろに足す短い名前 ─────────
+
+/// 会社名を取引名の中で見分ける形 (NFKC・小文字・空白と「・」「．」「.」を除く)。
+/// 2 つ目の値は、正規化した 1 字ごとの元の位置 (バイト)。
+fn alike(s: &str) -> (String, Vec<(usize, usize)>) {
+    let mut norm = String::new();
+    let mut at = Vec::new();
+    for (i, c) in s.char_indices() {
+        let span = (i, i + c.len_utf8());
+        for n in c.nfkc() {
+            if n.is_whitespace() || matches!(n, '・' | '．' | '.') {
+                continue;
+            }
+            for l in n.to_lowercase() {
+                norm.push(l);
+                at.push(span);
+            }
+        }
+    }
+    (norm, at)
+}
+
+/// 取引名を「＿」「_」で区切って、会社名より前の区切り (契約) と、会社名を除いた残り (場所)。
+/// 会社名が見つからなければ、契約は無く、場所は取引名の全体。
+fn parts_of(company: &str, deal: &str) -> (Option<String>, Option<String>) {
+    let want = alike(company).0;
+    let segs: Vec<&str> = deal.split(['＿', '_']).collect();
+    let found = if want.is_empty() {
+        None
+    } else {
+        segs.iter().position(|s| alike(s).0.contains(&want))
+    };
+    let Some(i) = found else {
+        return (None, Some(deal.to_string()));
+    };
+    let contract = (!segs[..i].is_empty()).then(|| segs[..i].join("＿"));
+    let (norm, at) = alike(segs[i]);
+    let Some(p) = norm.find(&want) else {
+        return (contract, None);
+    };
+    let first = norm[..p].chars().count();
+    let last = norm[..p + want.len()].chars().count() - 1;
+    let mut place: Vec<&str> = vec![segs[i][..at[first].0].trim(), segs[i][at[last].1..].trim()];
+    place.extend(segs[i + 1..].iter().map(|s| s.trim()));
+    let place: Vec<&str> = place.into_iter().filter(|s| !s.is_empty()).collect();
+    (contract, (!place.is_empty()).then(|| place.join("＿")))
+}
+
+/// 前後の空白と、かっこの片割れ (開いたまま・閉じたまま) を除く。
+fn tidy(s: &str) -> String {
+    let chars: Vec<char> = s.trim().chars().collect();
+    let mut keep = vec![true; chars.len()];
+    let mut open: Vec<usize> = Vec::new();
+    for (i, c) in chars.iter().enumerate() {
+        match *c {
+            '（' | '(' => open.push(i),
+            '）' | ')' if open.pop().is_none() => keep[i] = false,
+            _ => {}
+        }
+    }
+    for i in open {
+        keep[i] = false;
+    }
+    chars
+        .iter()
+        .zip(keep)
+        .filter(|(_, k)| *k)
+        .map(|(c, _)| *c)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// 短い名前。長いものは切って「…」を足す。
+fn short(s: &str) -> String {
+    let t = tidy(s);
+    if t.chars().count() > LABEL_CHARS {
+        let cut: String = t.chars().take(LABEL_CHARS).collect();
+        format!("{}…", tidy(&cut))
+    } else {
+        t
+    }
+}
+
+/// 同じ会社が並ぶ・別の契約があるときに、会社名の後ろへ足す短い名前。
+/// rows は (会社名, 取引名)。その会社の中で見分けがつくときだけ Some。
+pub(super) fn labels(rows: &[(&str, &str)], shared: &HashSet<String>) -> Vec<Option<String>> {
+    let keys: Vec<String> = rows.iter().map(|(c, _)| company_key(c)).collect();
+    let mut companies: HashMap<String, usize> = HashMap::new();
+    for k in &keys {
+        *companies.entry(k.clone()).or_default() += 1;
+    }
+    // (契約, 場所)。場所があれば場所、無ければ契約。どちらも無ければ None。
+    let parts: Vec<(Option<String>, Option<String>)> =
+        rows.iter().map(|(c, d)| parts_of(c, d)).collect();
+    let first: Vec<Option<String>> = parts
+        .iter()
+        .map(|(contract, place)| place.clone().or_else(|| contract.clone()))
+        .collect();
+    let mut same: HashMap<(String, String), usize> = HashMap::new();
+    for (i, label) in first.iter().enumerate() {
+        if let Some(l) = label {
+            *same.entry((keys[i].clone(), l.clone())).or_default() += 1;
+        }
+    }
+    (0..rows.len())
+        .map(|i| -> Option<String> {
+            let key = &keys[i];
+            if companies.get(key).copied().unwrap_or(0) < 2 && !shared.contains(key) {
+                return None;
+            }
+            let label = first[i].clone()?;
+            // 同じ会社・同じ短い名前が並んだら、契約の名前を前に足す。
+            let full = match parts[i].0.as_deref() {
+                Some(c)
+                    if c != label.as_str()
+                        && same
+                            .get(&(key.clone(), label.clone()))
+                            .is_some_and(|n| *n >= 2) =>
+                {
+                    format!("{c} {label}")
+                }
+                _ => label,
+            };
+            Some(short(&full))
+        })
+        .collect()
 }
 
 // ───────── 応募が急に減った案件 ─────────
 
-/// 急に減った案件すべて (番号 → 1 行)。画面のどの欄にあっても入れる。
-pub(super) fn drops(r: &ProactiveResponse) -> BTreeMap<String, String> {
+/// 「新しく入った」かを見分けるための、1 行と前の契約の番号。
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Listed {
+    pub(super) line: String,
+    /// 同じ求人に付いている、終わった契約の番号 (契約が切り替わっただけかを見分ける)。
+    pub(super) earlier: Vec<String>,
+}
+
+/// 急に減った案件すべて (番号 → 1 行と前の契約の番号)。画面のどの欄にあっても入れる。
+pub(super) fn drops(r: &ProactiveResponse, shared: &HashSet<String>) -> BTreeMap<String, Listed> {
+    let items: Vec<(&ProactiveItem, &str)> = r
+        .open
+        .iter()
+        .flat_map(|o| &o.items)
+        .map(|i| (i, ""))
+        .chain(r.acted.iter().map(|i| (i, "手を打った後")))
+        .chain(r.expiring.iter().map(|i| (i, "満了が近い")))
+        .chain(r.long.iter().map(|i| (i, "減ってから 12 週を過ぎた")))
+        .chain(
+            r.expired
+                .iter()
+                .filter_map(|e| e.item.as_ref())
+                .map(|i| (i, "HubSpot の満了日が過ぎたまま")),
+        )
+        .collect();
+    // 短い名前は、いま急に減っている案件の全部で見て決める。
+    let rows: Vec<(&str, &str)> = items
+        .iter()
+        .map(|(i, _)| (i.company.as_str(), i.deal_name.as_str()))
+        .collect();
+    let labels = labels(&rows, shared);
     let mut out = BTreeMap::new();
-    let mut add = |i: &ProactiveItem, label: &str| {
+    for ((i, section), label) in items.iter().zip(labels) {
         let since = i
             .row
             .since
             .as_deref()
             .map_or(String::new(), |s| format!("（{s}から）"));
-        let label = if label.is_empty() {
+        let section = if section.is_empty() {
             String::new()
         } else {
-            format!("・{label}")
+            format!("・{section}")
         };
         out.insert(
             i.deal_id.clone(),
-            format!(
-                "• {}（{}）　応募 {}{}{label}",
-                link(&format!("/app/job-copy?deal={}", i.deal_id), &i.company),
-                escape(&i.owner),
-                escape(&i.row.counts),
-                escape(&since),
-            ),
+            Listed {
+                line: format!(
+                    "• {}（{}）　応募 {}{}{section}",
+                    named(
+                        link(&format!("/app/job-copy?deal={}", i.deal_id), &i.company),
+                        label.as_deref()
+                    ),
+                    escape(&i.owner),
+                    escape(&i.row.counts),
+                    escape(&since),
+                ),
+                earlier: i.earlier.clone(),
+            },
         );
-    };
-    for i in r.open.iter().flat_map(|o| &o.items) {
-        add(i, "");
-    }
-    for i in &r.acted {
-        add(i, "手を打った後");
-    }
-    for i in &r.expiring {
-        add(i, "満了が近い");
-    }
-    for i in &r.long {
-        add(i, "減ってから 12 週を過ぎた");
-    }
-    for i in r.expired.iter().filter_map(|e| e.item.as_ref()) {
-        add(i, "HubSpot の満了日が過ぎたまま");
     }
     out
 }
 
 // ───────── 今日の MTG の前に確かめること ─────────
 
-/// 今日の MTG (時刻の順)。1 件 1〜3 行。
-pub(super) fn meetings(a: &ReminderAnswer, day: NaiveDate) -> Vec<String> {
+/// 今日の MTG の並べ方。
+pub(super) struct Meetings {
+    /// 並べる会社 (1 件 1〜3 行)。
+    pub(super) items: Vec<String>,
+    /// 並べなかった会社の 1 行 (無ければ空)。
+    pub(super) rest: Vec<String>,
+    /// メールからの推定の時刻不明を除いた、その日の MTG の件数。
+    pub(super) all: usize,
+}
+
+/// 今日の MTG。弊社の作業が残る会社だけを並べる
+/// (期限を過ぎた作業がある会社が先。その中は時刻の順、時刻の分からないものは最後)。
+pub(super) fn meetings(a: &ReminderAnswer, day: NaiveDate, shared: &HashSet<String>) -> Meetings {
     let day = day.to_string();
-    let mut out: Vec<(Option<&str>, String)> = a
+    // メールからの推定だけで時刻が無いものは、予定として確かめられないので外す (並べず、件数にも入れない)。
+    let cards: Vec<(&DealCard, &Upcoming)> = a
         .cards
         .iter()
         .filter_map(|c| {
             let up = c.upcoming.iter().find(|u| u.date == day)?;
-            // その担当の分だけの画面を開く。
-            let path = a
-                .owners
-                .iter()
-                .find(|o| o.label == c.owner_name)
-                .map_or(REMINDER_PATH.to_string(), |o| {
-                    format!("/app/mtg-reminder?owner={}&days=1", o.id)
-                });
-            let guess = match up.sources.iter().map(|s| s.kind).min() {
-                Some(SourceKind::Minutes) => "・前の議事の「次回の予定」から",
-                Some(SourceKind::Mail) => "・メールからの推定",
-                _ => "",
-            };
-            let mut lines = vec![format!(
-                "• *{}* {}（{}{guess}）　{}",
-                up.time.as_deref().unwrap_or("時刻不明"),
-                link(&c.page_url, &c.company),
-                escape(&c.owner_name),
-                link(&path, "確かめる")
-            )];
-            lines.extend(todo(c).into_iter().map(|l| format!("　　{l}")));
-            Some((up.time.as_deref(), lines.join("\n")))
+            let guess_only = up.time.is_none()
+                && up.sources.iter().map(|s| s.kind).min() == Some(SourceKind::Mail);
+            (!guess_only).then_some((c, up))
         })
         .collect();
-    // 時刻の分からないものは最後。
-    out.sort_by(|a, b| (a.0.is_none(), a.0).cmp(&(b.0.is_none(), b.0)));
-    out.into_iter().map(|(_, l)| l).collect()
+    // 短い名前は、並べる会社だけでなく、推定を除いた当日の全部で見て決める。
+    let rows: Vec<(&str, &str)> = cards
+        .iter()
+        .map(|(c, _)| (c.company.as_str(), c.deal_name.as_str()))
+        .collect();
+    let labels = labels(&rows, shared);
+    let mut out: Vec<(bool, Option<&str>, String)> = Vec::new();
+    let mut left = 0;
+    for ((c, up), label) in cards.iter().zip(labels) {
+        let ours = ours_items(c);
+        if ours.is_empty() {
+            left += 1;
+            continue;
+        }
+        // その担当の分だけの画面を開く。
+        let path = a
+            .owners
+            .iter()
+            .find(|o| o.label == c.owner_name)
+            .map_or(REMINDER_PATH.to_string(), |o| {
+                format!("/app/mtg-reminder?owner={}&days=1", o.id)
+            });
+        let guess = match up.sources.iter().map(|s| s.kind).min() {
+            Some(SourceKind::Minutes) => "・前の議事の「次回の予定」から",
+            Some(SourceKind::Mail) => "・メールからの推定",
+            _ => "",
+        };
+        let mut lines = vec![format!(
+            "• *{}* {}（{}{guess}）　{}",
+            up.time.as_deref().unwrap_or("時刻不明"),
+            named(link(&c.page_url, &c.company), label.as_deref()),
+            escape(&c.owner_name),
+            link(&path, "確かめる")
+        )];
+        lines.extend(todo(c).into_iter().map(|l| format!("　　{l}")));
+        out.push((
+            ours.iter().any(|i| i.overdue),
+            up.time.as_deref(),
+            lines.join("\n"),
+        ));
+    }
+    // 期限を過ぎた弊社の作業がある会社が先。その中は時刻の順、時刻の分からないものは最後。
+    out.sort_by(|a, b| {
+        (std::cmp::Reverse(a.0), a.1.is_none(), a.1).cmp(&(
+            std::cmp::Reverse(b.0),
+            b.1.is_none(),
+            b.1,
+        ))
+    });
+    let rest = (left > 0)
+        .then(|| {
+            format!(
+                "ほか {left} 件は、弊社の作業が見つかっていません（お客様の作業だけ・だれの作業か分からないものを含む）。{}",
+                link(REMINDER_PATH, "画面で見る")
+            )
+        })
+        .into_iter()
+        .collect();
+    Meetings {
+        items: out.into_iter().map(|(_, _, l)| l).collect(),
+        rest,
+        all: cards.len(),
+    }
+}
+
+/// まだ確かめていない・古くない・予定だけでない作業。
+fn open_items(c: &DealCard) -> Vec<&Item> {
+    c.items
+        .iter()
+        .filter(|i| i.state == ItemState::Check && !i.old && !i.event)
+        .collect()
+}
+
+/// そのうち、弊社の作業 (お客様と両方のものも)。
+fn ours_items(c: &DealCard) -> Vec<&Item> {
+    open_items(c)
+        .into_iter()
+        .filter(|i| matches!(i.who, Who::Ours | Who::Both))
+        .collect()
 }
 
 /// 1 件の確かめること (2 行まで)。約束の文は載せず、件数だけ (名前・連絡先が入りうるため)。
 fn todo(c: &DealCard) -> Vec<String> {
-    let open: Vec<&Item> = c
-        .items
-        .iter()
-        .filter(|i| i.state == ItemState::Check && !i.old && !i.event)
-        .collect();
-    let ours: Vec<&Item> = open
-        .iter()
-        .copied()
-        .filter(|i| matches!(i.who, Who::Ours | Who::Both))
-        .collect();
+    let open = open_items(c);
+    let ours = ours_items(c);
     let customer = open.iter().filter(|i| i.who == Who::Customer).count();
     let unknown = open.len() - ours.len() - customer;
     let mut lines = Vec::new();

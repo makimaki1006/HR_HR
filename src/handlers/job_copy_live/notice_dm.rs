@@ -14,6 +14,7 @@
 //! - ログに宛先・会社名・文面を出さない。
 //!
 //! 知らせの種類を足すには、[`Kind`] に 1 つ足し、[`collect`] で [`Read`] を作る。
+use super::listings::tools;
 use super::listings::tools::{
     mtg_reminder::{self, ReminderQuery},
     proactive::{self, ProactiveStatus},
@@ -28,7 +29,11 @@ use crate::crm::talk_review::{
     slack_bot::{self, SheetSource},
 };
 use chrono::{DateTime, Duration as Span, NaiveDate, NaiveTime, Utc};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 mod logins;
 mod message;
@@ -62,6 +67,9 @@ const POLL: Duration = Duration::from_secs(60);
 const DROPS_TIMEOUT: Duration = Duration::from_secs(30);
 /// MTG の計算の上限。ログインの記録 ([`logins::LIMIT`]) と同時に読むので、1 回の読み取りは全体で 4 分以内。
 const MTG_TIMEOUT: Duration = Duration::from_secs(180);
+/// 同じ会社の別の契約を見分けるための、会社の契約の一覧を読む上限。
+/// 過ぎたら読めなかったとして、空の集まりで進める (知らせは止めない)。
+const SHARED_TIMEOUT: Duration = Duration::from_secs(30);
 /// 媒体の週の数字・求人の一覧が、この日数・時間より古ければ「読めなかった」とする。
 const WEEKS_MAX_AGE_DAYS: i64 = 14;
 const LISTINGS_MAX_AGE_HOURS: i64 = 48;
@@ -122,13 +130,15 @@ enum Read {
         gaps: Vec<String>,
         /// 0 件でも書くこと。
         notes: Vec<String>,
+        /// 項目の後ろに出す 1 行 (並べる数の上限で切らない)。
+        rest: Vec<String>,
         /// 0 件でも、読めなかったことを知らせる (0 件と言い切れない)。
         uncertain: bool,
         path: String,
     },
-    /// 前に知らせた後で新しく入ったものだけを並べる (番号 → 1 行)。
+    /// 前に知らせた後で新しく入ったものだけを並べる (番号 → 1 行と前の契約の番号)。
     Listed {
-        now: BTreeMap<String, String>,
+        now: BTreeMap<String, message::Listed>,
         path: String,
     },
     /// 媒体ごとのログインの状態。前と比べて変わった会社だけを並べる。
@@ -184,6 +194,12 @@ impl Config {
     }
 }
 
+/// 「止めた」を残してよいか。本番 (Render) で動かしているときだけ。
+/// 手元や試しのプロセスが本番の DB につながっても、本番が止まったことにならないようにする。
+fn records_stopped(configured: bool, on_render: bool) -> bool {
+    !configured && on_render
+}
+
 /// 起動時に呼ぶ。設定がそろっていなければ何もしない。
 pub(super) fn start_worker(service: &Arc<JobReadService>, testers: &ConsultingTesters) {
     let env = |k: &str| std::env::var(k).ok();
@@ -191,12 +207,15 @@ pub(super) fn start_worker(service: &Arc<JobReadService>, testers: &ConsultingTe
         Ok(Some(c)) => c,
         Ok(None) => {
             // 動かしていたのを止めたときだけ、止めた時刻を残す (止めていた日を「送れなかった日」に数えない)。
-            if let Some(audit) = service.audit.clone() {
-                tokio::spawn(async move {
-                    if let Err(e) = store::switch(&audit, None, Utc::now()).await {
-                        tracing::warn!(error = %e, "知らせの DM: 止めたことを記録できませんでした");
-                    }
-                });
+            // 手元や試しのプロセスは、本番の DB につながっても書かない (設定が無い: `configured` は false)。
+            if records_stopped(false, crate::config::is_production_env()) {
+                if let Some(audit) = service.audit.clone() {
+                    tokio::spawn(async move {
+                        if let Err(e) = store::switch(&audit, None, Utc::now()).await {
+                            tracing::warn!(error = %e, "知らせの DM: 止めたことを記録できませんでした");
+                        }
+                    });
+                }
             }
             return;
         }
@@ -532,10 +551,24 @@ async fn collect(
         Read::Wait => None,
         r => Some(r),
     };
-    // 待つことの多い方を先に見る。
-    let drops = tokio::time::timeout(DROPS_TIMEOUT, proactive::current(service))
-        .await
-        .map_or(Read::Wait, |r| read_drops(&r, day, now));
+    // 待つことの多い方を先に見る。同じ会社の別の契約を見分けるための一覧も、同時に読む。
+    let (drops, shared) = tokio::join!(
+        tokio::time::timeout(DROPS_TIMEOUT, proactive::current(service)),
+        tokio::time::timeout(SHARED_TIMEOUT, tools::shared_companies(service)),
+    );
+    // 読めなくても知らせは止めない (短い名前は足さない)。
+    let shared = match shared {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            tracing::warn!(error = ?e, "知らせの DM: 会社の契約の一覧を読めませんでした");
+            HashSet::new()
+        }
+        Err(_) => {
+            tracing::warn!("知らせの DM: 会社の契約の一覧が時間内に読めませんでした");
+            HashSet::new()
+        }
+    };
+    let drops = drops.map_or(Read::Wait, |r| read_drops(&r, day, now, &shared));
     let drops = settle(drops, Kind::Drops.title())?;
     let query = ReminderQuery {
         owner: Some("all".into()),
@@ -549,7 +582,7 @@ async fn collect(
         return None;
     }
     let mtg = match mtg {
-        Ok(Ok(answer)) => read_mtg(&answer, day),
+        Ok(Ok(answer)) => read_mtg(&answer, day, &shared),
         Err(_) | Ok(Err(ToolError::Preparing)) => Read::Wait,
         Ok(Err(e)) => {
             tracing::warn!(error = ?e, "知らせの DM: MTG の記録を読めませんでした");
@@ -565,7 +598,12 @@ async fn collect(
 }
 
 /// 「応募が急に減った案件」の画面の結果から。
-fn read_drops(r: &proactive::ProactiveResponse, day: NaiveDate, now: DateTime<Utc>) -> Read {
+fn read_drops(
+    r: &proactive::ProactiveResponse,
+    day: NaiveDate,
+    now: DateTime<Utc>,
+    shared: &HashSet<String>,
+) -> Read {
     let age = |at: &str| {
         DateTime::parse_from_rfc3339(at)
             .ok()
@@ -592,14 +630,14 @@ fn read_drops(r: &proactive::ProactiveResponse, day: NaiveDate, now: DateTime<Ut
         return Read::Unread(format!("{what}（求人の一覧が古いままです）"));
     }
     Read::Listed {
-        now: message::drops(r),
+        now: message::drops(r, shared),
         path: "/app/proactive".into(),
     }
 }
 
 /// 「MTG の前に確かめること」の画面の結果から、今日の分だけ。
-fn read_mtg(a: &mtg_reminder::ReminderAnswer, day: NaiveDate) -> Read {
-    let items = message::meetings(a, day);
+fn read_mtg(a: &mtg_reminder::ReminderAnswer, day: NaiveDate, shared: &HashSet<String>) -> Read {
+    let meetings = message::meetings(a, day, shared);
     // 夜の更新は平日の分だけなので、前の営業日より古ければ「古いまま」とする。
     let old = match a.data_day {
         Some(d) if d >= prev_business_day(day) => None,
@@ -615,10 +653,15 @@ fn read_mtg(a: &mtg_reminder::ReminderAnswer, day: NaiveDate) -> Read {
     gaps.extend(
         a.gaps
             .iter()
-            .filter(|g| g.plans || !items.is_empty())
+            .filter(|g| g.plans || meetings.all > 0)
             .map(|g| g.what.clone()),
     );
-    let mut about = vec![format!("{} 件", items.len())];
+    // 見出しの件数は、推定の時刻不明を除いた数と、そのうち並べる会社の数。
+    let mut about = vec![format!(
+        "{} 件・うち弊社の作業が残る会社 {} 件",
+        meetings.all,
+        meetings.items.len()
+    )];
     about.extend(
         a.data_day
             .map(|d| format!("記録は {} 時点", message::md(d))),
@@ -634,10 +677,11 @@ fn read_mtg(a: &mtg_reminder::ReminderAnswer, day: NaiveDate) -> Read {
         .into_iter()
         .collect();
     Read::Daily {
-        items,
+        items: meetings.items,
         about: about.join("・"),
         gaps,
         notes,
+        rest: meetings.rest,
         uncertain,
         path: message::REMINDER_PATH.into(),
     }

@@ -1613,8 +1613,10 @@ pub(crate) fn card(
         if next.is_empty() {
             continue;
         }
+        // 要約のある電話を上限まで拾ったら、文は拾わない。要約の無い電話は数え続ける
+        // （ここで抜けると、それより古い要約の無い電話が数えられない）。
         if n_calls >= MAX_CALLS {
-            break;
+            continue;
         }
         n_calls += 1;
         let call_id = s(e, "call_id");

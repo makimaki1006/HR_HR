@@ -3,6 +3,7 @@
 //! 決まり:
 //! - 新しく止まった・直った・対象から外れた（アカウントがクローズ・契約が終わった・一覧から消えた）を分ける。
 //! - 通信の失敗・接続を断られた（403）・見ていない会社は、直ったとも止まったともみなさず、前の状態のまま。
+//! - 2 つのログイン ID を使う会社は、片方だけ取れた日に「直った」としない（前から両方を使っていれば、分からないまま）。
 //! - 全社が止まった日は 1 行だけ知らせ、覚えた状態は変えない（戻った日に全社が「直った」と出ないように）。
 //! - 覚えるのは会社名の要約値と日付だけ。ログイン ID・パスワードは覚えず、文面・ログにも出さない。
 use super::store::Seen;
@@ -258,6 +259,11 @@ async fn read_airwork(sa: &GoogleSa, day: NaiveDate) -> Result<State, String> {
 /// アカウントの一覧。(いまある会社の名前, クローズになった会社の名前)
 pub(super) type Accounts = (Vec<String>, Vec<String>);
 
+/// 会社名の列の見出しか。見出しは空のことがあり、位置も動くので、中身で決める。
+pub(super) fn is_company_heading(h: &str) -> bool {
+    matches!(h.trim(), "" | "会社名" | "企業名")
+}
+
 /// ID・パスワードの列は読まない。会社名の列は見出しが空のことがあり、位置も動くので、中身で決める。
 async fn airwork_accounts(sa: &GoogleSa) -> Result<Accounts, String> {
     let sheet = env("BRURU_SHEET_ID")?;
@@ -275,7 +281,7 @@ async fn airwork_accounts(sa: &GoogleSa) -> Result<Accounts, String> {
         format!("{c}2:{c}")
     };
     let mut names: (usize, Vec<Vec<String>>) = (0, Vec::new());
-    for i in (0..head.len().min(8)).filter(|&i| matches!(head[i].trim(), "" | "会社名")) {
+    for i in (0..head.len().min(8)).filter(|&i| is_company_heading(&head[i])) {
         let values = fix::read_range(sa, &sheet, AIRWORK_ACCOUNTS_TAB, &column(i)).await?;
         let hits = values
             .iter()
@@ -443,6 +449,8 @@ pub(super) fn airwork(rows: &[Vec<String>], accounts: Option<&Accounts>, day: Na
     // 会社 → 最後に取りに行った日と、その日のアカウント (結果が分からないものも)。
     // ログイン ID を直した会社は、古い ID がここから外れる。
     let mut current: HashMap<String, (NaiveDate, BTreeSet<String>)> = HashMap::new();
+    // アカウント → (最初の記録の日, 最後の記録の日)。通信の失敗の行も数える。
+    let mut span: HashMap<String, (NaiveDate, NaiveDate)> = HashMap::new();
     for r in rows.iter().filter(|r| cell(r, 4) == AIRWORK_EVENT) {
         let (Some(on), raw) = (date(cell(r, 0)), cell(r, 5)) else {
             continue;
@@ -459,6 +467,8 @@ pub(super) fn airwork(rows: &[Vec<String>], accounts: Option<&Accounts>, day: Na
         if on == now.0 {
             now.1.insert(account.clone());
         }
+        let seen = span.entry(account.clone()).or_insert((on, on));
+        *seen = (seen.0.min(on), seen.1.max(on));
         let outcome = airwork_outcome(&field(raw, "status"), &field(raw, "error"));
         if outcome != Outcome::Unknown {
             days.entry(on)
@@ -491,9 +501,26 @@ pub(super) fn airwork(rows: &[Vec<String>], accounts: Option<&Accounts>, day: Na
             latest.insert(account, (*on, company, *outcome));
         }
     }
+    // 最後の日に出ていない止まったアカウント x と、x の最後の記録の日かそれ以前からあるアカウント y が
+    // 最後の日に出ている会社 (2 つの ID を使っていて、片方だけ取れた)。どちらか分からない。
+    let mut unclear: BTreeSet<String> = BTreeSet::new();
+    // 最後の日のアカウントに止まったもの (あれば、今までのとおり stopped とする)。
+    let mut stopped_on_last: BTreeSet<String> = BTreeSet::new();
+    for (account, (_, name, outcome)) in &latest {
+        if !matches!(outcome, Outcome::Stopped(_)) {
+            continue;
+        }
+        let on_last = &current[&id(name)].1;
+        if on_last.contains(*account) {
+            stopped_on_last.insert(id(name));
+        } else if on_last.iter().any(|y| span[y].0 <= span[*account].1) {
+            unclear.insert(id(name));
+        }
+    }
+    unclear.retain(|company| !stopped_on_last.contains(company));
     let mut c = Companies::default();
     for (account, (on, name, outcome)) in latest {
-        if !current[&id(name)].1.contains(account) {
+        if !current[&id(name)].1.contains(account) || unclear.contains(&id(name)) {
             continue;
         }
         match outcome {
