@@ -3773,7 +3773,7 @@ function renderTeam(D) {
   const low = pickLowContact(rows);
   if ((D.meta || {}).zoom_status !== "missing") h += '<p class="muted small">いま 40% 未満の担当者は ' + num(low.n) + ' 名です' + (low.n ? '（持ち案件 ' + num(low.deals) + ' 件）' : '') + '。対象が小さい ' + num(low.skipped) + ' 名は数えていません。</p>';
   if (C.meta && C.meta.owner_ties) h += '<p class="muted small">担当が割れている稼働中の案件が ' + num(C.meta.owner_ties) + ' 件。</p>';
-  h += '<p class="muted small">接触した月の割合 ＝ 接触があった月 ÷（持ち案件 × 経過月）。1件あたりの接触回数 ＝ その月の接触回数 ÷ その月の持ち案件数。接触 ＝ MTG または60秒超の通話。その契約の期間の接触だけを数えます（前の契約の接触は前の契約に数えます）。</p>';
+  h += '<p class="muted small">接触した月の割合 ＝ 接触があった月 ÷（持ち案件 × 経過月）。1件あたりの接触回数 ＝ その月の接触回数 ÷ その月の持ち案件数。接触 ＝ MTG または60秒超の通話。その契約の期間の接触だけを数えます（前の契約の接触は前の契約に数えます）。「接触の記録が無い」は、契約を始めて30日たってから付きます。</p>';
 
   /* 表の決まりごとは表のすぐ下（2つの定義の説明の次）に置く。
      🔴 2026-09-29 検証（1440px）: 前は担当の交代の後ろ（全高 8,076px の末尾 y≈7,822）にあり、表（y≈656）から離れていた。
@@ -6324,7 +6324,9 @@ const BOARD_COLS = [
       if (r.not_started) return '<span class="muted small">開始前</span>';
       if (r.contact_rate == null) return DASH;
       const col = r.contact_rate < 40 ? "hi" : r.contact_rate < 70 ? "ki" : "midori";
-      return '<b style="color:var(--' + col + ')">' + pct1(r.contact_rate, 0) + "</b>" +
+      /* 始めたばかりで接触が無い契約は、「最後の接触」（touchCell）と同じく赤くしない */
+      const early = r.n_contact === 0 && r.contact_early;
+      return "<b " + (early ? 'class="muted"' : 'style="color:var(--' + col + ')"') + ">" + pct1(r.contact_rate, 0) + "</b>" +
         '<span class="muted small"> ' + num(r.contact_touched) + "/" +
         num(r.contact_months) + " か月</span>";
     } },
