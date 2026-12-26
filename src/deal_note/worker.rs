@@ -71,6 +71,8 @@ struct DoneRec {
     dealname: String,
     /// 録画の日 (YYYY-MM-DD)
     day: String,
+    /// 最後に書いたのが HR_HR か。GAS は `hrhr_at` の列を知らないので、書いた時刻と食い違う
+    by_hrhr: bool,
 }
 
 /// 429 の応答 (HTTP が 200 で本文だけが上限のものも)。Some(true) は契約の枠を使い切った、Some(false) は短い間の呼びすぎ
@@ -145,6 +147,17 @@ struct Fetched {
 
 /// 録画の詳細の取得結果。Zoom がまだ処理中なら Err(None)、録画が取れなければ Err(Some(結果))
 type Fetch = Result<Fetched, Option<Box<Outcome>>>;
+
+/// 社外の参加者の表示名 (「、」区切り)
+fn guests_of(participants: &[(String, String)]) -> String {
+    let names: Vec<&str> = participants
+        .iter()
+        .filter(|(_, e)| e.is_empty())
+        .map(|(n, _)| n.trim())
+        .filter(|n| !n.is_empty())
+        .collect();
+    names.join("、")
+}
 
 /// 1 件の処理の結果 (`settleQueueResultGas_` に渡すもの)
 #[derive(Default)]
@@ -550,12 +563,13 @@ impl Ctx {
             json!(now),
             json!(status),
             json!(attempts),
+            json!(now),
         ];
         let written = match &prev {
             Some(p) if p.row > 0 => self
                 .sheet
                 .update(vec![(
-                    a1(sheet::DONE, &format!("A{0}:I{0}", p.row)),
+                    a1(sheet::DONE, &format!("A{0}:J{0}", p.row)),
                     vec![row],
                 )])
                 .await
@@ -574,6 +588,7 @@ impl Ctx {
                         deal_id: deal_id.to_string(),
                         dealname: dealname.to_string(),
                         day: link::day_of(start_jst).unwrap_or_default(),
+                        by_hrhr: true,
                     },
                 );
                 true
@@ -1257,19 +1272,13 @@ impl Ctx {
         if let Some(st) = held {
             // 候補のある保留は、管理画面で人が取引を選べるようにタブに足す
             if st == "hold:中" && !item.rescue {
-                let guests: Vec<&str> = participants
-                    .iter()
-                    .filter(|(_, e)| e.is_empty())
-                    .map(|(n, _)| n.trim())
-                    .filter(|n| !n.is_empty())
-                    .collect();
                 self.add_hold(HoldRow {
                     uuid: item.uuid.clone(),
                     start_jst: start_jst.clone(),
                     meeting_id,
                     host_email: item.host_email.clone(),
                     topic: topic.clone(),
-                    guests: guests.join("、"),
+                    guests: guests_of(&participants),
                     reason: link.reason.clone(),
                     ..Default::default()
                 })
@@ -1602,7 +1611,7 @@ impl Ctx {
         }
 
         // 別プロセスが古い行列を読んでいた場合も、予約後に完了済みと既存メモを確かめる。
-        let Ok(done) = self.sheet.read(sheet::DONE, 9).await else {
+        let Ok(done) = self.sheet.read(sheet::DONE, 10).await else {
             self.defer_note(item, reservation, "done を読み直せない")
                 .await;
             return false;
@@ -1858,7 +1867,7 @@ impl Ctx {
         let mut done = self.done.lock().await;
         let rows = self
             .sheet
-            .read(sheet::DONE, 9)
+            .read(sheet::DONE, 10)
             .await
             .map_err(|e| format!("done を読めない {e:?}"))?;
         let mut m = HashMap::new();
@@ -1876,6 +1885,7 @@ impl Ctx {
                     deal_id: r[1].clone(),
                     dealname: r[2].clone(),
                     day: link::day_of(&r[4]).unwrap_or_default(),
+                    by_hrhr: !r[9].is_empty() && r[9] == r[6],
                 },
             );
         }
