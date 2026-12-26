@@ -297,6 +297,36 @@ fn 途中で失敗したら前のファイルを残し_一時ファイルを残�
     assert!(tmp.is_dir());
 }
 
+#[tokio::test]
+async fn 呼び出しが5分を過ぎたら終了コード1で前のファイルはそのまま() {
+    let dir = tempfile::tempdir().expect("一時フォルダ");
+    let out = dir.path().join("mtg.json");
+    std::fs::write(&out, "前の内容").expect("前のファイル");
+    // 終わらない呼び出しと、待ちを 1 ミリ秒に差し替えた関数（5 分待たない）。
+    let result = attempt(
+        &out,
+        std::future::pending::<Result<ReminderAnswer, ToolError>>(),
+        |_| Duration::from_millis(1),
+    )
+    .await;
+    let Attempt::Failed(error) = result else {
+        panic!("時間切れで終わらない");
+    };
+    assert_eq!(error.code(), 1);
+    assert_eq!(error.message(), "予定を集めるのに 5 分を過ぎました");
+    assert_eq!(std::fs::read_to_string(&out).expect("読み直し"), "前の内容");
+    assert_eq!(names(dir.path()), ["mtg.json"]);
+    // 答えが返れば、時間切れにならずに書き換える。
+    let written = attempt(&out, std::future::ready(Ok(answer_with_marks())), |_| {
+        Duration::from_millis(1)
+    })
+    .await;
+    assert!(matches!(written, Attempt::Written(_)));
+    assert!(std::fs::read_to_string(&out)
+        .expect("読み直し")
+        .starts_with(r#"{"status":"ready""#));
+}
+
 #[test]
 fn readyでない答えでは書かない() {
     let dir = tempfile::tempdir().expect("一時フォルダ");

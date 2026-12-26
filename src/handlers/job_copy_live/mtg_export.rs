@@ -26,6 +26,8 @@ const SHEET_ENV: [&str; 2] = ["GOOGLE_SA_KEY_B64", "SPREADSHEET_ID"];
 /// 取引の一覧を準備している間、呼び直す間隔と全体の上限。
 const PREPARE_INTERVAL: Duration = Duration::from_secs(5);
 const PREPARE_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// 1 回の呼び出しの上限（シートや Zoom が返らないときに、命令が終わらないため）。
+const CALL_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 /// 失敗の理由（1 行）。終了コードは `code` が返す。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,6 +254,47 @@ fn missing_env() -> Vec<&'static str> {
         .collect()
 }
 
+/// 1 回ぶんの結果。
+enum Attempt {
+    /// 書けた。
+    Written(ExportSummary),
+    /// 取引の一覧を準備している（少し待てば答えられる）。
+    Preparing,
+    /// 時間切れ・答えられない・読めなかった（終了コード 1。`out` は変えていない）。
+    Failed(ExportError),
+}
+
+/// 本番の待ち: 上限どおり。
+fn real_wait(limit: Duration) -> Duration {
+    limit
+}
+
+/// 1 回の呼び出しを `CALL_LIMIT` までに限って集め、答えが返ったら `out` に書き出す。
+/// `wait` は待ちを決める関数で、試験では差し替える（実際に 5 分待たない）。
+/// 時間切れ・失敗のときは `out` を変えない。
+async fn attempt<C, W>(out: &Path, call: C, wait: W) -> Attempt
+where
+    C: std::future::Future<Output = Result<ReminderAnswer, ToolError>>,
+    W: FnOnce(Duration) -> Duration,
+{
+    match tokio::time::timeout(wait(CALL_LIMIT), call).await {
+        Ok(Ok(answer)) => match export_answer(out, &answer, &exported_at_now()) {
+            Ok(summary) => Attempt::Written(summary),
+            Err(error) => Attempt::Failed(error),
+        },
+        Ok(Err(ToolError::Preparing)) => Attempt::Preparing,
+        Ok(Err(ToolError::Cannot(reason))) => Attempt::Failed(ExportError::Failed(reason)),
+        Ok(Err(ToolError::Read(error))) => Attempt::Failed(ExportError::Failed(format!(
+            "HubSpot を読めません（{}）",
+            error.code()
+        ))),
+        Err(_) => Attempt::Failed(ExportError::Failed(format!(
+            "予定を集めるのに {} 分を過ぎました",
+            CALL_LIMIT.as_secs() / 60
+        ))),
+    }
+}
+
 /// 予定を集めて `out` に書き出す。読むだけ（HubSpot・シート・Zoom）。監査 DB にはつながらない。
 pub async fn run(out: &Path, days: u32) -> Result<ExportSummary, ExportError> {
     let missing = missing_env();
@@ -290,10 +333,10 @@ pub async fn run(out: &Path, days: u32) -> Result<ExportSummary, ExportError> {
         days: Some(days),
     };
     let started = Instant::now();
-    let answer = loop {
-        match mtg_reminder::run(&service, &query, "").await {
-            Ok(answer) => break answer,
-            Err(ToolError::Preparing) => {
+    let summary = loop {
+        match attempt(out, mtg_reminder::run(&service, &query, ""), real_wait).await {
+            Attempt::Written(summary) => break summary,
+            Attempt::Preparing => {
                 let waited = started.elapsed();
                 if waited >= PREPARE_LIMIT {
                     return Err(ExportError::Failed(format!(
@@ -303,16 +346,9 @@ pub async fn run(out: &Path, days: u32) -> Result<ExportSummary, ExportError> {
                 }
                 tokio::time::sleep(PREPARE_INTERVAL.min(PREPARE_LIMIT - waited)).await;
             }
-            Err(ToolError::Cannot(reason)) => return Err(ExportError::Failed(reason)),
-            Err(ToolError::Read(error)) => {
-                return Err(ExportError::Failed(format!(
-                    "HubSpot を読めません（{}）",
-                    error.code()
-                )))
-            }
+            Attempt::Failed(error) => return Err(error),
         }
     };
-    let summary = export_answer(out, &answer, &exported_at_now())?;
     // 注記の文は担当名を含むことがあるので、件数だけ stderr に出す。
     eprintln!("[notes] {}", summary.notes);
     Ok(summary)
