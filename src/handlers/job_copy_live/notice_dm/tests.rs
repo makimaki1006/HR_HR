@@ -1,5 +1,5 @@
 //! 本物の Slack・Turso・シートにはつながない (偽の送り先と、手元の SQLite)。会社名・担当の名前は架空。
-use super::logins::{self, airwork, airwork_outcome, bruru, id, Accounts, Media, Outcome, State};
+use super::logins::{airwork, airwork_outcome, bruru, id, Accounts, Media, Outcome, State};
 use super::*;
 use crate::audit::fake_turso::{start_sqlite_audit, SharedConn};
 use crate::handlers::job_copy_live::listings::tools::{mtg_reminder::*, proactive::*};
