@@ -637,7 +637,7 @@ fn two_fixes_to_one_field_make_the_same_text_as_the_screen() {
 
 /// ログインなしは 401、テスター以外・社外・要求元の印なしは 403（3 つの API とも）。
 #[tokio::test]
-async fn the_three_routes_are_for_testers_only() {
+async fn the_routes_are_for_testers_only() {
     use super::*;
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
@@ -695,6 +695,20 @@ async fn the_three_routes_are_for_testers_only() {
                 "POST",
                 "/api/fix-from-mtg/handoff",
                 Some(json!({"deal_id":"1","listing_id":"2","meeting_uuid":"u","changes":[]})),
+            ),
+            (
+                "POST",
+                "/api/fix-from-mtg/draft/preview",
+                Some(json!({"deal_id":"1","listing_id":"2","meeting_uuid":"u","changes":[]})),
+            ),
+            (
+                "POST",
+                "/api/fix-from-mtg/draft",
+                Some(
+                    json!({"deal_id":"1","listing_id":"2","meeting_uuid":"u","changes":[],
+                    "base":"published","draft_id":null,"base_revision":"x","preview_hash":"x",
+                    "operation_id":"x"}),
+                ),
             ),
         ] {
             let mut req = Request::builder().method(method).uri(path);

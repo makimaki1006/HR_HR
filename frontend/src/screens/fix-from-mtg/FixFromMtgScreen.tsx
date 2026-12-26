@@ -1,6 +1,7 @@
 // /app/fix-from-mtg: MTG の文字起こしから、求人のどこをどう直すかを、発言の引用つきで並べる。
-// テスターにだけ返る。求人・媒体には何も送らない。OK にした直しを「求人の下書きに渡す形」のファイルにするだけ。
-import { useEffect, useRef, useState } from "react";
+// テスターにだけ返る。OK にした直しは、確かめてから求人の下書き（案件管理の手で直した案）に入れられる（DraftInsert）。
+// 掲載中の求人と媒体には何も送らない。
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiHttpError,
   apiGet,
@@ -14,6 +15,7 @@ import type { FixProposal } from "../../generated/FixProposal";
 import type { FixQuote } from "../../generated/FixQuote";
 import type { FixTarget } from "../../generated/FixTarget";
 import type { FixRunResponse } from "../../generated/FixRunResponse";
+import { DraftInsert } from "./DraftInsert";
 
 const RUN_TIMEOUT_MS = 620_000;
 
@@ -140,6 +142,7 @@ interface Chosen {
   before: string;
   replaceFrom: string;
   replaceTo: string;
+  quotes: FixQuote[];
 }
 
 const targetKey = (i: number, t: FixTarget) => `${String(i)}|${t.listing_id}`;
@@ -367,6 +370,7 @@ function RunView({
         before: t.before,
         replaceFrom: t.replace_from,
         replaceTo: p.replace_to,
+        quotes: p.quotes,
       })),
   );
   const byListing = [
@@ -387,6 +391,27 @@ function RunView({
     });
   };
   const keysOf = (items: Chosen[]) => items.map((c) => c.key).join("\n");
+  // 下書きに入れた結果を確かめている・見せている求人（OK を全部外しても、その求人の欄を残す）
+  const [holding, setHolding] = useState<Map<string, string>>(new Map());
+  const onHold = useCallback((id: string, title: string, hold: boolean) => {
+    setHolding((m) => {
+      if (hold === m.has(id)) return m;
+      const n = new Map(m);
+      if (hold) n.set(id, title);
+      else n.delete(id);
+      return n;
+    });
+  }, []);
+  const draftRows: [string, Chosen[], string][] = [
+    ...byListing.map(([id, items]): [string, Chosen[], string] => [
+      id,
+      items,
+      items[0]?.title ?? id,
+    ]),
+    ...[...holding.entries()]
+      .filter(([id]) => !byListing.some(([b]) => b === id))
+      .map(([id, title]): [string, Chosen[], string] => [id, [], title]),
+  ];
 
   // 同じ項目の直しは、サーバーが OK にした順に重ねる。画面は返ってきたファイルの中身をそのまま見せ、
   // 「保存する」で同じ中身を保存する（見せた文と保存する文が違わないように）。
@@ -550,15 +575,32 @@ function RunView({
         </details>
       ) : null}
       <section className="fm-handoff">
-        <h2>OK にした直しを、求人の下書きに渡す</h2>
+        <h2>OK にした直しを、求人の下書きに入れる</h2>
         <p className="fm-muted">
-          押すと、求人ごとに直したあとの全項目のファイル（JSON）ができます。媒体にも
-          HubSpot にも送りません。
+          求人ごとに、どの欄が何から何に変わるかを確かめてから、案件管理の下書き（手で直した案）に入れます。掲載中の求人と媒体には何も送りません。
+          AirWork
+          の求人は下書きに入れられないので、下の「ファイルの中身を作る」で直したあとの文を作ってください。
         </p>
-        {error ? <p className="fm-error">{error}</p> : null}
         {byListing.length === 0 ? (
           <p className="fm-muted">まだ OK にした直しはありません。</p>
         ) : null}
+        {/* 求人ごとに 1 つ。OK の選び方を変えても作り直さない（結果を確かめる操作の番号を消さないため） */}
+        {draftRows.map(([id, items, title]) => (
+          <DraftInsert
+            key={id}
+            dealId={run.deal_id}
+            meetingUuid={run.meeting.uuid}
+            listingId={id}
+            title={title}
+            items={items}
+            itemsKey={keysOf(items)}
+            disabled={busy !== ""}
+            fallbackError={errorText}
+            onHold={onHold}
+          />
+        ))}
+        <h3>ファイルにする（下書きに入れない）</h3>
+        {error ? <p className="fm-error">{error}</p> : null}
         {byListing.map(([id, items]) => (
           <button
             key={id}

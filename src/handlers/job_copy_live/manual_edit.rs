@@ -159,6 +159,8 @@ pub(super) fn snapshot(
         base_draft_id: req.base_draft_id.clone(),
         reason: req.reason.trim().into(),
         changed_conditions: changes,
+        author: None,
+        mtg_date: None,
     });
     result.properties()?;
     Ok(result)
