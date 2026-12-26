@@ -676,6 +676,7 @@ fn drop_item(id: &str, company: &str) -> ProactiveItem {
             since: Some("11/23".into()),
             peer: None,
             last_action: None,
+            no_live: false,
             reason: None,
             next_action: None,
             expires: None,
