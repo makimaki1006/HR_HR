@@ -58,6 +58,8 @@ struct Entry {
     failing_since: Option<DateTime<Utc>>,
     next_try_at: Option<DateTime<Utc>>,
     last_ok_at: Option<DateTime<Utc>>,
+    /// この回数から「止まっている」とみなす。無ければ `ALERT_AFTER`
+    stuck_from: Option<u32>,
 }
 
 static TASKS: Mutex<BTreeMap<&'static str, Entry>> = Mutex::new(BTreeMap::new());
@@ -91,10 +93,37 @@ fn ts(t: Option<DateTime<Utc>>) -> Option<String> {
     t.map(|t| t.to_rfc3339_opts(SecondsFormat::Secs, true))
 }
 
+fn is_stuck(e: &Entry) -> bool {
+    e.failures >= e.stuck_from.unwrap_or(ALERT_AFTER)
+}
+
+/// `until_ok` を使わない処理が、自分の状態を書く (知らせの DM: 届いていない日数)。
+/// `stuck_from` 回から「止まっている」とみなす
+pub fn report(
+    name: &'static str,
+    failures: u32,
+    stuck_from: u32,
+    failing_since: Option<DateTime<Utc>>,
+    last_ok_at: Option<DateTime<Utc>>,
+) {
+    with_tasks(|t| {
+        t.insert(
+            name,
+            Entry {
+                failures,
+                failing_since,
+                next_try_at: None,
+                last_ok_at,
+                stuck_from: Some(stuck_from),
+            },
+        );
+    });
+}
+
 fn to_status(name: &str, e: &Entry) -> BgTaskStatus {
     let state = if e.failures == 0 {
         "ok"
-    } else if e.failures >= ALERT_AFTER {
+    } else if is_stuck(e) {
         "stuck"
     } else {
         "retrying"
@@ -109,7 +138,7 @@ fn to_status(name: &str, e: &Entry) -> BgTaskStatus {
     }
 }
 
-/// これまでに `until_ok` を通った処理すべての状態 (名前の順)。管理者の口が読む
+/// これまでに `until_ok` を通った処理と、[`report`] で書いた処理すべての状態 (名前の順)。管理者の口が読む
 pub fn snapshot() -> Vec<BgTaskStatus> {
     with_tasks(|t| t.iter().map(|(n, e)| to_status(n, e)).collect())
 }
@@ -121,7 +150,7 @@ pub fn stuck(names: &[&str]) -> Vec<BgTaskStatus> {
         names
             .iter()
             .filter_map(|n| t.get_key_value(n))
-            .filter(|(_, e)| e.failures >= ALERT_AFTER)
+            .filter(|(_, e)| is_stuck(e))
             .map(|(n, e)| to_status(n, e))
             .collect()
     })
@@ -177,7 +206,8 @@ where
 
 /// `GET /api/admin/background-tasks` (管理者だけ。`require_admin_mw` の内側)。
 /// 処理ごとの状態だけを返す。エラーの文は返さない (ログで見る)。
-/// この起動で一度でも `until_ok` を通った処理だけが出る (まだ通っていない処理・`until_ok` を使わない処理は出ない)
+/// この起動で一度でも `until_ok` を通った処理だけが出る (まだ通っていない処理は出ない)。
+/// 知らせの DM (`job_copy.notice_dm`) は、届いていない日数を [`report`] で書く
 pub async fn api_admin_background_tasks() -> axum::response::Response {
     use axum::response::IntoResponse;
     (

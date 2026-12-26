@@ -1,7 +1,7 @@
 //! 知らせの文を作る (純粋な計算)。載せるのは要点の短い文と画面へのリンクだけ。
 use super::store::{Before, Seen};
 use super::{logins, Kind, Read, Role};
-use crate::crm::talk_review::slack_bot::escape;
+use crate::crm::talk_review::slack_bot;
 use crate::handlers::job_copy_live::listings::tools::{
     mtg_reminder::{DealCard, Item, ItemState, ReminderAnswer, SourceKind, Who},
     proactive::{ProactiveItem, ProactiveResponse},
@@ -9,17 +9,20 @@ use crate::handlers::job_copy_live::listings::tools::{
 use chrono::{Datelike, NaiveDate};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use unicode_normalization::UnicodeNormalization;
 
 /// 並べる数の上限。残りは画面で見る (1 通に収めるため)。
 const MAX_ITEMS: usize = 20;
-/// 要点の長さ (字)。
-const POINT_CHARS: usize = 40;
+/// 会社名・担当などの長さ (字)。長い名前でも 1 つの枠に収める。
+const NAME_CHARS: usize = 60;
+/// 読めなかったものの説明の長さ (字)。
+const WHY_CHARS: usize = 200;
 /// Slack の 1 つの枠に入る字数 (3,000) より少し短く。
 const BLOCK_CHARS: usize = 2_800;
 /// 一覧から外れてこの日数を過ぎてから戻ったものは、もう一度「新しい」とみなす (仮の値)。
 const FORGET_DAYS: i64 = 14;
 const CHECK_PATH: &str = "/app/listing-check";
+/// 記録 (`seen`) の中で、その種類を最後に読めた日の鍵 (案件の番号は数字だけなので重ならない)。
+const READ: &str = "@read";
 pub(super) const REMINDER_PATH: &str = "/app/mtg-reminder?owner=all&days=1";
 
 pub(super) fn md(d: NaiveDate) -> String {
@@ -30,9 +33,34 @@ fn md_week(d: NaiveDate) -> String {
     format!("{}（{w}）", md(d))
 }
 
+/// 記録から来た文字を、Slack の飾り・呼び出し・リンクとして働かない形にして、長さを切る。
+/// (`@here`・`#general` は、枠の `verbatim` で読み替えを止める)
+fn safe(text: &str, max: usize) -> String {
+    let mut t: String = text
+        .chars()
+        .map(|c| match c {
+            '*' => '＊',
+            '`' => '｀',
+            '_' => '＿',
+            '~' => '～',
+            '|' => '｜',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .take(max)
+        .collect();
+    if text.chars().count() > max {
+        t.push('…');
+    }
+    slack_bot::escape(&t)
+}
+fn escape(text: &str) -> String {
+    safe(text, NAME_CHARS)
+}
+
 /// リンク。`url` が `/` で始まれば、送るときにアプリの URL を足す ([`compose`])。
 fn link(url: &str, label: &str) -> String {
-    format!("<{}|{}>", escape(url), escape(label).replace('|', "｜"))
+    format!("<{}|{}>", slack_bot::escape(url), escape(label))
 }
 
 /// 1 通。
@@ -46,7 +74,7 @@ impl Text {
             "type": "header", "text": {"type": "plain_text", "text": self.headline}
         })];
         blocks.extend(self.blocks.iter().map(
-            |t| json!({"type": "section", "expand": true, "text": {"type": "mrkdwn", "text": t}}),
+            |t| json!({"type": "section", "expand": true, "text": {"type": "mrkdwn", "text": t, "verbatim": true}}),
         ));
         json!({
             "channel": person, "text": self.headline, "blocks": blocks,
@@ -101,17 +129,21 @@ pub(super) fn compose(
                 items,
                 about,
                 gaps,
+                notes,
                 uncertain,
                 path,
             } => {
-                if items.is_empty() && !uncertain {
+                if items.is_empty() && notes.is_empty() && !uncertain {
                     continue;
                 }
                 let gaps = gaps.iter().map(|g| unread(g));
                 if items.is_empty() {
                     let mut s = vec![format!("*{title}*　{}", link(path, "画面を開く"))];
                     s.extend(gaps);
-                    s.push("今日の MTG が無いとは言い切れません。".into());
+                    s.extend(notes.iter().map(|n| safe(n, WHY_CHARS)));
+                    if *uncertain {
+                        s.push("今日の MTG が無いとは言い切れません。".into());
+                    }
                     sections.push(s);
                     continue;
                 }
@@ -120,27 +152,34 @@ pub(super) fn compose(
                     link(path, "画面を開く")
                 )];
                 s.extend(gaps);
+                s.extend(notes.iter().map(|n| safe(n, WHY_CHARS)));
                 s.extend(capped(items));
                 sections.push(s);
             }
             Read::Listed { now, path } => {
                 let last = before.seen.get(kind.key());
+                // 最後に読めた日から数える (長く読めなかった間は、外れていた日数に入れない)。
+                let read = last
+                    .and_then(|l| l.get(READ))
+                    .and_then(|d| d.parse().ok())
+                    .unwrap_or(day);
                 let new: Vec<String> = now
                     .iter()
                     .filter(|(id, _)| {
                         !last
                             .and_then(|l| l.get(*id))
-                            .is_some_and(|at| recent(at, day))
+                            .is_some_and(|at| recent(at, read))
                     })
                     .map(|(_, line)| line.clone())
                     .collect();
                 let mut keep: BTreeMap<String, String> = last
                     .into_iter()
                     .flatten()
-                    .filter(|(_, at)| recent(at, day))
+                    .filter(|(_, at)| recent(at, read))
                     .map(|(id, at)| (id.clone(), at.clone()))
                     .collect();
                 keep.extend(now.keys().map(|id| (id.clone(), day.to_string())));
+                keep.insert(READ.into(), day.to_string());
                 seen.insert(kind.key().into(), keep);
                 if last.is_none() {
                     // 最初の日は全部が「新しい」になるので、数だけを書く。
@@ -172,17 +211,16 @@ pub(super) fn compose(
     if sections.is_empty() {
         return Composed { text: None, seen };
     }
-    let days = |v: &[NaiveDate]| v.iter().map(|d| md(*d)).collect::<Vec<_>>().join("・");
     let mut top = Vec::new();
     if !before.unsure.is_empty() {
         top.push(format!(
-            "{} の知らせは、届いたか確かめられませんでした。その日に新しく入ったものも、下にもう一度入れています。",
+            "{} の知らせは、届いたか確かめられませんでした。その日に新しく入ったもので、まだ知らせていないものは、下に入れています。",
             days(&before.unsure)
         ));
     }
     if !before.failed.is_empty() {
         top.push(format!(
-            "{} の知らせは送れませんでした。",
+            "{} の知らせは、送れませんでした。",
             days(&before.failed)
         ));
     }
@@ -191,8 +229,14 @@ pub(super) fn compose(
     }
     let blocks = sections
         .into_iter()
-        .flat_map(|s| chunks(&s))
-        .map(|b| b.replace("</", &format!("<{app_url}/")))
+        .flat_map(|s| {
+            // 長さは、アプリの URL を足した後の字数で見る。
+            let s: Vec<String> = s
+                .iter()
+                .map(|l| l.replace("</", &format!("<{app_url}/")))
+                .collect();
+            chunks(&s)
+        })
         .collect();
     Composed {
         text: Some(Text {
@@ -203,12 +247,22 @@ pub(super) fn compose(
     }
 }
 
-fn unread(what: &str) -> String {
-    format!("⚠ 今日は、{}は読めませんでした。", escape(what))
+/// 日の並び。多ければ、範囲と日数だけ。
+fn days(v: &[NaiveDate]) -> String {
+    match v {
+        [first, .., last] if v.len() > 5 => {
+            format!("{}〜{} のうち {} 日", md(*first), md(*last), v.len())
+        }
+        _ => v.iter().map(|d| md(*d)).collect::<Vec<_>>().join("・"),
+    }
 }
-fn recent(at: &str, day: NaiveDate) -> bool {
+fn unread(what: &str) -> String {
+    format!("⚠ 今日は、{}は読めませんでした。", safe(what, WHY_CHARS))
+}
+/// `read` は、最後に読めた日。
+fn recent(at: &str, read: NaiveDate) -> bool {
     at.parse::<NaiveDate>()
-        .is_ok_and(|at| (day - at).num_days() <= FORGET_DAYS)
+        .is_ok_and(|at| (read - at).num_days() <= FORGET_DAYS)
 }
 fn capped(items: &[String]) -> Vec<String> {
     let mut out: Vec<String> = items.iter().take(MAX_ITEMS).cloned().collect();
@@ -257,23 +311,41 @@ fn login_lines(
     };
     let none = BTreeMap::new();
     let d = logins::diff(c, last.unwrap_or(&none), day);
+    if d.unchecked > 0 {
+        // 契約が終わった会社が混ざるので、名前を並べず、覚えた状態も変えない (次に読めた日に知らせる)。
+        let line = format!(
+            "• {name}: 契約の一覧を読めませんでした。ログインできず、契約を確かめられない会社が {} 社あります。会社ごとの知らせは、次に読めた日に入れます。",
+            d.unchecked
+        );
+        return (vec![line], None);
+    }
     if last.is_none() {
         // 最初の日は全部が「新しい」になるので、数だけを書く。
         let lines = (!d.new.is_empty()).then(|| {
+            let old = d.new.iter().filter(|s| s.on < day).count();
+            let old = if old > 0 {
+                format!("（うち {old} 社は、前の日の記録）")
+            } else {
+                String::new()
+            };
             format!(
-                "• {name}: いま {} 社でログインできません。次からは、増えた会社・直った会社だけを知らせます。",
+                "• {name}: いま {} 社でログインできません{old}。次からは、増えた会社・直った会社だけを知らせます。",
                 d.new.len()
             )
         });
         return (lines.into_iter().collect(), Some(d.keep));
     }
-    let mut lines: Vec<String> = Vec::new();
-    lines.extend(d.new.iter().map(|s| {
-        let on = if s.on == day {
+    // 今日の記録でなければ、いつの記録かを添える。
+    let dated = |on: NaiveDate| {
+        if on == day {
             String::new()
         } else {
-            format!("・{} の記録", md(s.on))
-        };
+            format!("・{} の記録", md(on))
+        }
+    };
+    let mut lines: Vec<String> = Vec::new();
+    lines.extend(d.new.iter().map(|s| {
+        let on = dated(s.on);
         let contract = if s.contract.is_none() {
             "・契約は未確認"
         } else {
@@ -285,16 +357,19 @@ fn login_lines(
             s.why
         )
     }));
-    lines.extend(
-        d.fixed
-            .iter()
-            .map(|n| format!("• {name}: 直った　{}", escape(n))),
-    );
-    lines.extend(
-        d.left
-            .iter()
-            .map(|(n, why)| format!("• {name}: 対象から外れた　{}（{why}）", escape(n))),
-    );
+    lines.extend(d.fixed.iter().map(|(n, on)| {
+        let on = dated(*on);
+        let on = on
+            .strip_prefix('・')
+            .map_or(String::new(), |t| format!("（{t}）"));
+        format!("• {name}: 直った　{}{on}", escape(n))
+    }));
+    lines.extend(d.left.iter().map(|(n, why)| {
+        format!(
+            "• {name}: 対象から外れた　{}（{why}・今日読んだ一覧）",
+            escape(n)
+        )
+    }));
     let mut lines = capped(&lines);
     if d.vanished > 0 {
         lines.push(format!(
@@ -389,19 +464,18 @@ pub(super) fn meetings(a: &ReminderAnswer, day: NaiveDate) -> Vec<String> {
     out.into_iter().map(|(_, l)| l).collect()
 }
 
-/// 1 件の確かめること (2 行まで)。
+/// 1 件の確かめること (2 行まで)。約束の文は載せず、件数だけ (名前・連絡先が入りうるため)。
 fn todo(c: &DealCard) -> Vec<String> {
     let open: Vec<&Item> = c
         .items
         .iter()
         .filter(|i| i.state == ItemState::Check && !i.old && !i.event)
         .collect();
-    let mut ours: Vec<&Item> = open
+    let ours: Vec<&Item> = open
         .iter()
         .copied()
         .filter(|i| matches!(i.who, Who::Ours | Who::Both))
         .collect();
-    ours.sort_by_key(|i| (!i.overdue, i.due.is_none(), i.due.clone()));
     let customer = open.iter().filter(|i| i.who == Who::Customer).count();
     let unknown = open.len() - ours.len() - customer;
     let mut lines = Vec::new();
@@ -412,13 +486,7 @@ fn todo(c: &DealCard) -> Vec<String> {
         } else {
             String::new()
         };
-        let first = ours
-            .iter()
-            .find_map(|i| point(&i.text))
-            .map_or("　中身は画面で".into(), |p| {
-                format!("　例: {}", escape(&p))
-            });
-        lines.push(format!("弊社の作業 {} 件{late}{first}", ours.len()));
+        lines.push(format!("弊社の作業 {} 件{late}", ours.len()));
     }
     let mut rest = Vec::new();
     if customer > 0 {
@@ -440,76 +508,4 @@ fn todo(c: &DealCard) -> Vec<String> {
         lines.push(rest.join("・"));
     }
     lines
-}
-
-/// DM に載せてよい要点。応募者のこと・連絡先・ID・パスワードが入りうる文は載せない (画面で見る)。
-/// 記録の名前は画面と同じ決まりで伏せてあるが、DM は残るので、伏せた跡がある文も載せない。
-pub(super) fn point(text: &str) -> Option<String> {
-    let t: String = text.nfkc().collect::<String>().replace(['\n', '\r'], " ");
-    let low = t.to_lowercase();
-    const NG: [&str; 26] = [
-        "(名前)",
-        "応募",
-        "候補",
-        "面接",
-        "面談",
-        "選考",
-        "内定",
-        "入社",
-        "採用者",
-        "求職",
-        "辞退",
-        "履歴書",
-        "経歴書",
-        "氏名",
-        "本人",
-        "様",
-        "さん",
-        "氏",
-        "@",
-        "http",
-        "www",
-        "パス",
-        "password",
-        "ログイン",
-        "番号",
-        "暗証",
-    ];
-    // 「お客様」「皆様」は人の名前ではない。
-    let checked = low.replace("お客様", "").replace("皆様", "");
-    if NG.iter().any(|w| checked.contains(w)) || has_id_word(&checked) || long_digits(&checked) {
-        return None;
-    }
-    let t = t.trim();
-    if t.is_empty() {
-        return None;
-    }
-    let mut out: String = t.chars().take(POINT_CHARS).collect();
-    if t.chars().count() > POINT_CHARS {
-        out.push('…');
-    }
-    Some(out)
-}
-/// 「ID」「pw」が、単語として入っているか。
-fn has_id_word(t: &str) -> bool {
-    t.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|w| ["id", "pw", "pass", "tel", "fax", "mail"].contains(&w))
-}
-/// 区切りをまたいで 5 桁以上続く数字 (電話番号・会議番号・郵便番号など)。金額の「,」は区切りとみなさない。
-fn long_digits(t: &str) -> bool {
-    let mut n = 0;
-    for c in t.chars() {
-        if c.is_ascii_digit() {
-            n += 1;
-            if n >= 5 {
-                return true;
-            }
-        } else if !matches!(
-            c,
-            '-' | ' ' | '(' | ')' | '.' | 'ー' | '‐' | '−' | '–' | '_'
-        ) {
-            n = 0;
-        }
-    }
-    false
 }

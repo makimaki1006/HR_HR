@@ -4,12 +4,13 @@
 //! 1. 平日の決めた時刻 (`NOTICE_DM_TIME`、既定 8:45 日本時間。仮の値) に、画面と同じ計算を呼ぶ。計算は作り直さない。
 //!    時間のかかる計算は 30 分前から始めておく。間に合わなければ 15 分だけ待ち、読めなかったと書いて送る。
 //! 2. 監査 DB の `notice_dm_sends` に今日の行を取る。取れた人だけが送るので、再起動しても同じ日に 2 通送らない。
-//! 3. 送る。届いたか分からないときは送り直さず `unknown` と残し、次の知らせの頭に書く。
+//! 3. 送る。届いたか分からないときは送り直さず `unknown` と残す。
+//!    届かなかった日は、次に届く知らせの頭に書く。続いている間は管理者の口 (`/api/admin/background-tasks`) にも出る。
 //!
 //! 決まり:
 //! - 宛先は `NOTICE_DM_OWNER_EMAIL` の 1 人だけ。`CONSULTING_TESTER_EMAILS` (画面を見られる人の一覧) に無ければ送らない。
 //! - 知らせることが無い日は送らない。元の数字が古い・読めないときは「読めませんでした」と書き、0 件とは書かない。
-//! - 電話・メール・MTG の本文と引用、メールの件名、応募者のこと、ID・パスワードは載せない ([`message::point`])。
+//! - 電話・メール・MTG の本文と引用、メールの件名、応募者のこと、ID・パスワードは載せない。約束は件数だけ。
 //! - ログに宛先・会社名・文面を出さない。
 //!
 //! 知らせの種類を足すには、[`Kind`] に 1 つ足し、[`collect`] で [`Read`] を作る。
@@ -53,8 +54,13 @@ const WINDOW_MIN: i64 = 75;
 const STUCK_MIN: i64 = 10;
 /// Slack がはっきり断ったとき (届いていないと分かるとき) だけ、この回数まで送る。
 const ATTEMPTS: u32 = 3;
+/// `ok:false` でも、Slack の説明では「一部が成功したかもしれない」もの。届いたか分からないとする。
+/// (`chat_post` のほかの使い手の動きは変えない)
+const PARTIAL: [&str; 2] = ["slack error: internal_error", "slack error: fatal_error"];
 const POLL: Duration = Duration::from_secs(60);
-/// MTG の計算の上限。
+/// 応募が急に減った案件の結果を受け取る上限 (計算そのものは裏で走る)。
+const DROPS_TIMEOUT: Duration = Duration::from_secs(30);
+/// MTG の計算の上限。ログインの記録 ([`logins::LIMIT`]) と同時に読むので、1 回の読み取りは全体で 4 分以内。
 const MTG_TIMEOUT: Duration = Duration::from_secs(180);
 /// 媒体の週の数字・求人の一覧が、この日数・時間より古ければ「読めなかった」とする。
 const WEEKS_MAX_AGE_DAYS: i64 = 14;
@@ -114,6 +120,8 @@ enum Read {
         /// 見出しに添える 1 行 (いつの記録か、など)。
         about: String,
         gaps: Vec<String>,
+        /// 0 件でも書くこと。
+        notes: Vec<String>,
         /// 0 件でも、読めなかったことを知らせる (0 件と言い切れない)。
         uncertain: bool,
         path: String,
@@ -181,14 +189,26 @@ pub(super) fn start_worker(service: &Arc<JobReadService>, testers: &ConsultingTe
     let env = |k: &str| std::env::var(k).ok();
     let cfg = match Config::from_lookup(env, testers) {
         Ok(Some(c)) => c,
-        Ok(None) => return,
+        Ok(None) => {
+            // 動かしていたのを止めたときだけ、止めた時刻を残す (止めていた日を「送れなかった日」に数えない)。
+            if let Some(audit) = service.audit.clone() {
+                tokio::spawn(async move {
+                    if let Err(e) = store::switch(&audit, None, Utc::now()).await {
+                        tracing::warn!(error = %e, "知らせの DM: 止めたことを記録できませんでした");
+                    }
+                });
+            }
+            return;
+        }
         Err(e) => {
             tracing::error!("知らせの DM: {e}ため動かしません");
+            broken();
             return;
         }
     };
     let Some(audit) = service.audit.clone() else {
         tracing::error!("知らせの DM: 監査 DB につながらず、送った記録を残せないため動かしません");
+        broken();
         return;
     };
     let sheet = env(ROUTING_SHEET)
@@ -200,6 +220,7 @@ pub(super) fn start_worker(service: &Arc<JobReadService>, testers: &ConsultingTe
         Ok(s) => Arc::new(s),
         Err(e) => {
             tracing::error!(error = %e, "知らせの DM: 宛先の表を開けないため動かしません");
+            broken();
             return;
         }
     };
@@ -214,6 +235,17 @@ pub(super) fn start_worker(service: &Arc<JobReadService>, testers: &ConsultingTe
             tokio::time::sleep(POLL).await;
         }
     });
+}
+
+/// 今日の行を、ほかの起動が取っていた。
+const TAKEN: &str = "taken";
+/// 管理者の口に出す名前。
+const TASK: &str = "job_copy.notice_dm";
+/// 続けてこの日数届かなければ「止まっている」と出す。
+const STUCK_DAYS: u32 = 2;
+/// 動かす設定なのに、始められなかった。
+fn broken() {
+    crate::bg_retry::report(TASK, 1, 1, Some(Utc::now()), None);
 }
 
 /// 今どうするか。
@@ -255,6 +287,8 @@ struct Worker {
     http: reqwest::Client,
     /// この起動の印。自分が取った行かを見分ける。
     claim: String,
+    /// 動かし始めたことを残したか。
+    switched: bool,
     /// 今日の分が済んだ日。
     done: Option<NaiveDate>,
     retry_wait: Duration,
@@ -271,6 +305,7 @@ impl Worker {
                 .build()
                 .unwrap_or_default(),
             claim: crate::audit::new_uuid(),
+            switched: false,
             done: None,
             retry_wait: Duration::from_secs(5),
         }
@@ -278,25 +313,44 @@ impl Worker {
 
     async fn tick(&mut self, service: &JobReadService, now: DateTime<Utc>) {
         let (day, phase) = phase(now, self.cfg.time);
+        if !self.switched {
+            match store::switch(&self.audit, Some(&self.cfg.owner), now).await {
+                Ok(()) => {
+                    self.switched = true;
+                    if phase != Phase::Missed {
+                        self.report(day).await;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "知らせの DM: 動かし始めたことを記録できませんでした")
+                }
+            }
+        }
         if self.done == Some(day) {
             return;
         }
         match phase {
             Phase::Idle => {}
             Phase::Warmup => {
-                proactive::current(service).await;
+                let _ = tokio::time::timeout(DROPS_TIMEOUT, proactive::current(service)).await;
             }
             Phase::Missed => {
                 // 送りかけで止まった行があれば、ここで残す。
                 if self.open(day, now).await.is_ok() {
                     self.done = Some(day);
+                    self.report(day + Span::days(1)).await;
                 }
             }
             Phase::Send { last_call } => {
                 match self.open(day, now).await {
                     Ok(true) => {}
                     // 今日の分はもう済んでいる・ほかの起動が送っている。
-                    Ok(false) => return,
+                    Ok(false) => {
+                        if self.done == Some(day) {
+                            self.report(day + Span::days(1)).await;
+                        }
+                        return;
+                    }
                     Err(e) => {
                         tracing::warn!(error = %e, "知らせの DM: 送った記録を読めないため、まだ送りません");
                         return;
@@ -307,9 +361,12 @@ impl Worker {
                     return;
                 };
                 match self.deliver(day, now, &reads).await {
+                    // ほかの起動が送っている。結果は次の回に見る。
+                    Ok(TAKEN) => {}
                     Ok(status) => {
                         tracing::info!(%day, status, "知らせの DM: 今日の分を終えました");
                         self.done = Some(day);
+                        self.report(day + Span::days(1)).await;
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "知らせの DM: まだ送れていません (1 分後にやり直します)")
@@ -317,6 +374,28 @@ impl Worker {
                 }
             }
         }
+    }
+
+    /// その日の送る時間の終わり。
+    fn end(&self, day: NaiveDate) -> DateTime<Utc> {
+        day.and_time(self.cfg.time).and_utc() - Span::hours(9) + Span::minutes(WINDOW_MIN)
+    }
+
+    /// `until` より前で、最後に届いた後の届いていない日数を、管理者の口に出す。
+    async fn report(&self, until: NaiveDate) {
+        let b = match store::before(&self.audit, until, &self.cfg.owner, |d| self.end(d)).await {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(error = %e, "知らせの DM: 送った記録を読めませんでした");
+                return;
+            }
+        };
+        let since = b.failed.iter().chain(&b.unsure).min().map(|d| self.end(*d));
+        let days = (b.failed.len() + b.unsure.len()) as u32;
+        if days > 0 {
+            tracing::error!(days, "知らせの DM: 届いていない日があります");
+        }
+        crate::bg_retry::report(TASK, days, STUCK_DAYS, since, b.sent_at);
     }
 
     /// 今日の分をこれから送ってよいか。送りかけのまま止まった行は、届いたか分からないと残す。
@@ -356,7 +435,7 @@ impl Worker {
         reads: &[(Kind, Read)],
     ) -> Result<&'static str, String> {
         let to = &self.cfg.owner;
-        let last = store::before(&self.audit, day, to).await?;
+        let last = store::before(&self.audit, day, to, |d| self.end(d)).await?;
         let composed = message::compose(day, Role::Owner, reads, &last, &self.cfg.app_url);
         let Some(text) = composed.text else {
             // 送らない日も、見たものは残す (次に比べるため)。
@@ -394,7 +473,7 @@ impl Worker {
         )
         .await?
         {
-            return Ok("taken");
+            return Ok(TAKEN);
         }
         let (status, note) = match person {
             None => {
@@ -424,7 +503,7 @@ impl Worker {
         for attempt in 1..=ATTEMPTS {
             match slack_bot::chat_post(&self.http, &self.cfg.api, &self.cfg.token, body).await {
                 Ok(_) => return (store::SENT, String::new()),
-                Err(e) if e.maybe_sent => {
+                Err(e) if e.maybe_sent || PARTIAL.contains(&e.reason.as_str()) => {
                     tracing::error!(error = %e.reason, "知らせの DM: 届いたか分かりません。送り直しません");
                     return (store::UNKNOWN, e.reason);
                 }
@@ -454,19 +533,21 @@ async fn collect(
         r => Some(r),
     };
     // 待つことの多い方を先に見る。
-    let drops = settle(
-        read_drops(&*proactive::current(service).await, day, now),
-        Kind::Drops.title(),
-    )?;
-    let (logins, retry) = logins::read(service, day).await;
-    if retry && !last_call {
-        return None;
-    }
+    let drops = tokio::time::timeout(DROPS_TIMEOUT, proactive::current(service))
+        .await
+        .map_or(Read::Wait, |r| read_drops(&r, day, now));
+    let drops = settle(drops, Kind::Drops.title())?;
     let query = ReminderQuery {
         owner: Some("all".into()),
         days: Some(1),
     };
-    let mtg = tokio::time::timeout(MTG_TIMEOUT, mtg_reminder::run(service, &query, "")).await;
+    let ((logins, retry), mtg) = tokio::join!(
+        logins::read(service, day),
+        tokio::time::timeout(MTG_TIMEOUT, mtg_reminder::run(service, &query, "")),
+    );
+    if retry && !last_call {
+        return None;
+    }
     let mtg = match mtg {
         Ok(Ok(answer)) => read_mtg(&answer, day),
         Err(_) | Ok(Err(ToolError::Preparing)) => Read::Wait,
@@ -547,15 +628,16 @@ fn read_mtg(a: &mtg_reminder::ReminderAnswer, day: NaiveDate) -> Read {
         .iter()
         .filter(|z| z.date == day.to_string())
         .count();
-    if unlinked > 0 {
-        about.push(format!(
-            "ほかに、どの案件か分からない Zoom の予定が {unlinked} 件"
-        ));
-    }
+    // どの案件か分からない予定だけの日も、MTG があるかもしれないので書く。
+    let notes = (unlinked > 0)
+        .then(|| format!("ほかに、どの案件か分からない Zoom の予定が {unlinked} 件あります。"))
+        .into_iter()
+        .collect();
     Read::Daily {
         items,
         about: about.join("・"),
         gaps,
+        notes,
         uncertain,
         path: message::REMINDER_PATH.into(),
     }

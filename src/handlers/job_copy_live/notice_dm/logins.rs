@@ -15,7 +15,11 @@ use crate::handlers::job_copy_live::{
 use crate::handlers::portal_test::google::GoogleSa;
 use chrono::{Duration as Span, NaiveDate};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    future::Future,
+    time::Duration,
+};
 
 /// AirWork の取得の記録（専用 PC が書く非公開のシート）の ID。
 pub(super) const AIRWORK_SHEET: &str = "NOTICE_DM_AIRWORK_LOG_SHEET_ID";
@@ -27,6 +31,8 @@ const AIRWORK_ACCOUNTS_TAB: &str = "アカウント情報";
 const LOOKBACK_DAYS: i64 = 7;
 /// 全社が止まったとみなす、止まった会社の数と割合（8 割。仮の値）。
 const ALL_MIN: usize = 5;
+/// 1 つの読み取りの上限。過ぎたら読めなかったとする。
+pub(super) const LIMIT: Duration = Duration::from_secs(120);
 
 /// 1 つの媒体の、いまの状態。
 #[derive(Clone, Debug, PartialEq)]
@@ -51,12 +57,14 @@ pub(super) enum State {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Companies {
     pub(super) stopped: BTreeMap<String, Stop>,
-    /// ログインできた会社の名前。
-    pub(super) ok: BTreeMap<String, String>,
+    /// ログインできた会社の (名前, 記録の日)。
+    pub(super) ok: BTreeMap<String, (String, NaiveDate)>,
     /// アカウントがクローズになった会社の名前。
     pub(super) closed: BTreeMap<String, String>,
     /// アカウントの一覧にいまある会社。一覧を読めなければ None。
     pub(super) listed: Option<BTreeSet<String>>,
+    /// 契約の一覧を読めなかった。前に知らせていない会社は、契約が終わっているかもしれない。
+    pub(super) contracts_unread: bool,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Stop {
@@ -64,7 +72,7 @@ pub(super) struct Stop {
     pub(super) why: &'static str,
     /// 記録の日。
     pub(super) on: NaiveDate,
-    /// 契約中なら Some(true)、終わっていれば Some(false)、会社名が合わなければ None。
+    /// 契約中なら Some(true)、終わっていれば Some(false)、会社名が合わない・一覧を読めなければ None。
     pub(super) contract: Option<bool>,
 }
 
@@ -78,17 +86,25 @@ pub(super) fn id(company: &str) -> String {
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Diff {
     pub(super) new: Vec<Stop>,
-    pub(super) fixed: Vec<String>,
+    /// (名前, 記録の日)
+    pub(super) fixed: Vec<(String, NaiveDate)>,
     /// (名前, 理由)
     pub(super) left: Vec<(String, &'static str)>,
     /// 記録にもアカウントの一覧にも無くなり、名前の分からない会社の数。
     pub(super) vanished: usize,
+    /// 契約の一覧を読めず、知らせてよいか決められない会社の数 (前に知らせていない分)。
+    pub(super) unchecked: usize,
     /// 次に比べるための状態（鍵 → 知った日）。
     pub(super) keep: BTreeMap<String, String>,
 }
 pub(super) fn diff(c: &Companies, last: &BTreeMap<String, String>, day: NaiveDate) -> Diff {
     let mut d = Diff::default();
-    for (id, stop) in &c.stopped {
+    // クローズの印を、残っている失敗の記録より先に見る。
+    for (id, stop) in c
+        .stopped
+        .iter()
+        .filter(|(id, _)| !c.closed.contains_key(*id))
+    {
         match (last.get(id), stop.contract) {
             // 契約が終わった会社は知らせない。
             (None, Some(false)) => {}
@@ -96,17 +112,20 @@ pub(super) fn diff(c: &Companies, last: &BTreeMap<String, String>, day: NaiveDat
             (Some(at), _) => {
                 d.keep.insert(id.clone(), at.clone());
             }
+            (None, None) if c.contracts_unread => d.unchecked += 1,
             (None, _) => {
                 d.new.push(stop.clone());
                 d.keep.insert(id.clone(), day.to_string());
             }
         }
     }
-    for (id, at) in last.iter().filter(|(id, _)| !c.stopped.contains_key(*id)) {
+    for (id, at) in last {
         if let Some(name) = c.closed.get(id) {
             d.left.push((name.clone(), "アカウントがクローズ"));
-        } else if let Some(name) = c.ok.get(id) {
-            d.fixed.push(name.clone());
+        } else if c.stopped.contains_key(id) {
+            // 上で見た。
+        } else if let Some(ok) = c.ok.get(id) {
+            d.fixed.push(ok.clone());
         } else if c.listed.as_ref().is_some_and(|l| !l.contains(id)) {
             d.vanished += 1;
         } else {
@@ -121,21 +140,47 @@ pub(super) fn diff(c: &Companies, last: &BTreeMap<String, String>, day: NaiveDat
 
 /// 両方の媒体を読む。後ろの値は、少し後にやり直せば読めるかもしれないか（設定が無いときは待たない）。
 pub(super) async fn read(service: &JobReadService, day: NaiveDate) -> (Vec<Media>, bool) {
-    let mut retry = false;
-    let contracts = match tools::contracts(service).await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(error = ?e, "知らせの DM: 契約の一覧を読めないため、契約は未確認とします");
-            HashMap::new()
-        }
-    };
-    let (bruru, airwork) = match GoogleSa::from_env_var("GOOGLE_SA_KEY_B64") {
-        Some(sa) => tokio::join!(read_bruru(&sa, day), read_airwork(&sa, day)),
-        None => {
-            let e = || Err("GOOGLE_SA_KEY_B64 を読めない".to_string());
-            (e(), e())
-        }
-    };
+    let sa = GoogleSa::from_env_var("GOOGLE_SA_KEY_B64");
+    let no_key = || Err("GOOGLE_SA_KEY_B64 を読めない".to_string());
+    read_with(
+        async {
+            tools::contracts(service)
+                .await
+                .map_err(|e| format!("{e:?}"))
+        },
+        async {
+            match &sa {
+                Some(sa) => read_bruru(sa, day).await,
+                None => no_key(),
+            }
+        },
+        async {
+            match &sa {
+                Some(sa) => read_airwork(sa, day).await,
+                None => no_key(),
+            }
+        },
+    )
+    .await
+}
+
+/// 3 つを同時に読む。どれも [`LIMIT`] まで。1 つが遅くても、読めたものは使う。
+pub(super) async fn read_with(
+    contracts: impl Future<Output = Result<HashMap<String, bool>, String>>,
+    bruru: impl Future<Output = Result<State, String>>,
+    airwork: impl Future<Output = Result<State, String>>,
+) -> (Vec<Media>, bool) {
+    async fn within<T>(f: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+        tokio::time::timeout(LIMIT, f)
+            .await
+            .unwrap_or_else(|_| Err("時間内に終わらない".into()))
+    }
+    let (contracts, bruru, airwork) =
+        tokio::join!(within(contracts), within(bruru), within(airwork));
+    let contracts = contracts
+        .inspect_err(|e| tracing::warn!(error = %e, "知らせの DM: 契約の一覧を読めませんでした"))
+        .ok();
+    let mut retry = contracts.is_none();
     let mut media = |key, name, state: Result<State, String>| {
         let mut state = state.unwrap_or_else(|e| {
             // 理由は設定の名前と応答の種類だけ (会社名・ID は入らない)。
@@ -148,8 +193,11 @@ pub(super) async fn read(service: &JobReadService, day: NaiveDate) -> (Vec<Media
             ))
         });
         if let State::Read(c) = &mut state {
+            c.contracts_unread = contracts.is_none();
             for stop in c.stopped.values_mut() {
-                stop.contract = contracts.get(&company_key(&stop.name)).copied();
+                stop.contract = contracts
+                    .as_ref()
+                    .and_then(|k| k.get(&company_key(&stop.name)).copied());
             }
         }
         Media { key, name, state }
@@ -302,7 +350,7 @@ pub(super) fn bruru(rows: &[Vec<String>], accounts: Option<&Accounts>, day: Naiv
     for r in rows.iter().filter(|r| !cell(r, 1).is_empty()) {
         let name = cell(r, 1);
         if !cell(r, 2).is_empty() {
-            c.ok.insert(id(name), name.into());
+            c.ok.insert(id(name), (name.into(), on));
         } else if cell(r, 3) == bruru_patrol::STOPPED {
             c.stopped.insert(
                 id(name),
@@ -331,7 +379,7 @@ pub(super) fn bruru(rows: &[Vec<String>], accounts: Option<&Accounts>, day: Naiv
         for name in active {
             let id = id(name);
             if !unknown.contains(&id) {
-                c.ok.insert(id, name.clone());
+                c.ok.insert(id, (name.clone(), on));
             }
         }
     }
@@ -392,19 +440,31 @@ fn field(raw: &str, key: &str) -> String {
 pub(super) fn airwork(rows: &[Vec<String>], accounts: Option<&Accounts>, day: NaiveDate) -> State {
     // 日 → アカウント → (会社名, 結果)。同じ日に何度もあれば最後のもの。分からない結果では上書きしない。
     let mut days: BTreeMap<NaiveDate, HashMap<String, (String, Outcome)>> = BTreeMap::new();
+    // 会社 → 最後に取りに行った日と、その日のアカウント (結果が分からないものも)。
+    // ログイン ID を直した会社は、古い ID がここから外れる。
+    let mut current: HashMap<String, (NaiveDate, BTreeSet<String>)> = HashMap::new();
     for r in rows.iter().filter(|r| cell(r, 4) == AIRWORK_EVENT) {
         let (Some(on), raw) = (date(cell(r, 0)), cell(r, 5)) else {
             continue;
         };
         let company = field(raw, "company");
-        let outcome = airwork_outcome(&field(raw, "status"), &field(raw, "error"));
-        if company.is_empty() || outcome == Outcome::Unknown {
+        if company.is_empty() {
             continue;
         }
         let account = format!("{}\n{company}", field(raw, "login_id"));
-        days.entry(on)
-            .or_default()
-            .insert(account, (company, outcome));
+        let now = current.entry(id(&company)).or_insert((on, BTreeSet::new()));
+        if on > now.0 {
+            *now = (on, BTreeSet::new());
+        }
+        if on == now.0 {
+            now.1.insert(account.clone());
+        }
+        let outcome = airwork_outcome(&field(raw, "status"), &field(raw, "error"));
+        if outcome != Outcome::Unknown {
+            days.entry(on)
+                .or_default()
+                .insert(account, (company, outcome));
+        }
     }
     let last = days.keys().next_back().copied();
     if let Some(old) = too_old("AirWork", last, day) {
@@ -432,7 +492,10 @@ pub(super) fn airwork(rows: &[Vec<String>], accounts: Option<&Accounts>, day: Na
         }
     }
     let mut c = Companies::default();
-    for (on, name, outcome) in latest.into_values() {
+    for (account, (on, name, outcome)) in latest {
+        if !current[&id(name)].1.contains(account) {
+            continue;
+        }
         match outcome {
             Outcome::Stopped(why) => {
                 c.stopped.insert(
@@ -446,7 +509,7 @@ pub(super) fn airwork(rows: &[Vec<String>], accounts: Option<&Accounts>, day: Na
                 );
             }
             _ => {
-                c.ok.insert(id(name), name.into());
+                c.ok.insert(id(name), (name.into(), on));
             }
         }
     }

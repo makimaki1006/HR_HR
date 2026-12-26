@@ -1,11 +1,13 @@
 //! 送った記録 (監査 DB の `notice_dm_sends`)。1 行 = 宛先 1 人の 1 日。会社名・文面は持たない (ログインの知らせは会社名の要約値)。
 //!
-//! 書き込みは、送る前に行を取る INSERT と、結果の UPDATE だけ (平日 1 日に 2 回まで)。
+//! 宛先が [`SWITCH`] の行は、動かし始めた・止めた時刻 (`day` に時刻)。送れなかった日を数えるときに、止めていた日を除くため。
+//!
+//! 書き込みは、送る前に行を取る INSERT と、結果の UPDATE (平日 1 日に 2 回まで)、動かす・止めるを切り替えたときの 1 回だけ。
 use crate::audit::AuditDb;
-use crate::crm::talk_review::store::blocking;
-use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use crate::crm::talk_review::{progress::is_business_day, store::blocking};
+use chrono::{DateTime, Duration as Span, NaiveDate, SecondsFormat, Utc};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub(super) const SENDING: &str = "sending";
 pub(super) const SENT: &str = "sent";
@@ -15,6 +17,13 @@ pub(super) const UNKNOWN: &str = "unknown";
 pub(super) const FAILED: &str = "failed";
 /// 知らせることが無くて送らなかった。
 pub(super) const QUIET: &str = "quiet";
+
+/// 動かし始めた・止めた時刻の行の宛先。
+const SWITCH: &str = "#switch";
+const ON: &str = "on";
+const OFF: &str = "off";
+/// 行の無い平日を、さかのぼって数える日数。
+const MISSED_DAYS: i64 = 60;
 
 /// 種類 → (番号 → 最後に見た日)。「前に知らせた後で新しく入った」を決める。
 pub(super) type Seen = BTreeMap<String, BTreeMap<String, String>>;
@@ -30,9 +39,12 @@ pub(super) struct Row {
 pub(super) struct Before {
     /// 最後に届いた (か、知らせることが無かった) 日に見たもの。
     pub(super) seen: Seen,
-    /// その後で、届いたか分からない日・送れなかった日 (古い順)。
+    /// 最後に届いた後で (知らせることが無かった日をまたぐ)、届いたか分からない日 (古い順)。
     pub(super) unsure: Vec<NaiveDate>,
+    /// 同じく、送れなかった日。動かしていたのに行が無い平日も入る (古い順)。
     pub(super) failed: Vec<NaiveDate>,
+    /// 最後に届いた時刻。
+    pub(super) sent_at: Option<DateTime<Utc>>,
 }
 
 fn text(r: &HashMap<String, Value>, k: &str) -> String {
@@ -64,33 +76,111 @@ pub(super) async fn row(audit: &AuditDb, day: NaiveDate, to: &str) -> Result<Opt
         .transpose()
 }
 
-pub(super) async fn before(audit: &AuditDb, day: NaiveDate, to: &str) -> Result<Before, String> {
-    let (day, to) = (day.to_string(), to.to_string());
-    let rows = blocking(audit, move |t| {
-        t.query(
-            "SELECT day,status,seen FROM notice_dm_sends WHERE recipient=?1 AND day<?2 \
-             ORDER BY day DESC LIMIT 60",
-            &[&to, &day],
-        )
+/// 今日より前を読む。`end` は、その日の送る時間の終わり (このとき動かしていたかを見る)。
+pub(super) async fn before(
+    audit: &AuditDb,
+    day: NaiveDate,
+    to: &str,
+    end: impl Fn(NaiveDate) -> DateTime<Utc>,
+) -> Result<Before, String> {
+    let (today, me) = (day.to_string(), to.to_string());
+    let (rows, switches) = blocking(audit, move |t| {
+        Ok((
+            t.query(
+                "SELECT day,status,seen,updated_at FROM notice_dm_sends \
+                 WHERE recipient=?1 AND day<?2 ORDER BY day DESC LIMIT 90",
+                &[&me, &today],
+            )?,
+            t.query(
+                "SELECT day,status,note FROM notice_dm_sends WHERE recipient=?1 ORDER BY day",
+                &[&SWITCH],
+            )?,
+        ))
     })
     .await?;
+    let time = |s: String| {
+        DateTime::parse_from_rfc3339(&s)
+            .map(|t| t.to_utc())
+            .map_err(|e| format!("time: {e}"))
+    };
     let mut out = Before::default();
+    let mut have = BTreeSet::new();
+    let mut seen = None;
+    let mut last_sent = None;
     for r in &rows {
         let status = text(r, "status");
-        if status == SENT || status == QUIET {
-            out.seen = serde_json::from_str(&text(r, "seen")).map_err(|e| format!("seen: {e}"))?;
-            break;
+        let on: NaiveDate = text(r, "day").parse().map_err(|e| format!("day: {e}"))?;
+        have.insert(on);
+        if seen.is_none() && (status == SENT || status == QUIET) {
+            seen = Some(serde_json::from_str(&text(r, "seen")).map_err(|e| format!("seen: {e}"))?);
         }
-        let day: NaiveDate = text(r, "day").parse().map_err(|e| format!("day: {e}"))?;
-        if status == FAILED {
-            out.failed.push(day);
-        } else {
-            out.unsure.push(day);
+        match status.as_str() {
+            SENT => {
+                last_sent = Some(on);
+                out.sent_at = Some(time(text(r, "updated_at"))?);
+                break;
+            }
+            QUIET => {}
+            FAILED => out.failed.push(on),
+            _ => out.unsure.push(on),
         }
     }
-    out.unsure.reverse();
-    out.failed.reverse();
+    out.seen = seen.unwrap_or_default();
+    let switches = switches
+        .iter()
+        .map(|r| {
+            let on = text(r, "status") == ON && text(r, "note") == to;
+            Ok((time(text(r, "day"))?, on))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let was_on = |at: DateTime<Utc>| {
+        switches
+            .iter()
+            .rev()
+            .find(|(t, _)| *t <= at)
+            .is_some_and(|s| s.1)
+    };
+    let from = day - Span::days(MISSED_DAYS);
+    out.failed.extend(
+        from.iter_days()
+            .take_while(|d| *d < day)
+            .filter(|d| last_sent.is_none_or(|s| *d > s) && is_business_day(*d))
+            .filter(|d| !have.contains(d) && was_on(end(*d))),
+    );
+    out.failed.sort();
+    out.unsure.sort();
     Ok(out)
+}
+
+/// 動かし始めた・止めたことを残す。前と同じなら書かない。一度も動かしていなければ、止まっていることは書かない。
+pub(super) async fn switch(
+    audit: &AuditDb,
+    owner: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<(), String> {
+    let (status, note) = owner.map_or((OFF, String::new()), |o| (ON, o.to_string()));
+    let now = ts(now);
+    blocking(audit, move |t| {
+        let last = t.query(
+            "SELECT status,note FROM notice_dm_sends WHERE recipient=?1 ORDER BY day DESC LIMIT 1",
+            &[&SWITCH],
+        )?;
+        let last = last.first().map(|r| (text(r, "status"), text(r, "note")));
+        let same = match &last {
+            None => status == OFF,
+            Some((s, n)) => s == status && *n == note,
+        };
+        if same {
+            return Ok(());
+        }
+        t.execute(
+            "INSERT OR REPLACE INTO notice_dm_sends \
+             (day,recipient,status,claim,note,seen,created_at,updated_at) \
+             VALUES (?1,?2,?3,'',?4,'{}',?1,?1)",
+            &[&now, &SWITCH, &status, &note],
+        )
+    })
+    .await
 }
 
 /// 今日の行を取る。取れたら true (前からある行は変えない)。
