@@ -257,7 +257,8 @@ pub fn day_of(s: &str) -> Option<String> {
     chrono::NaiveDate::from_ymd_opt(y, m, d).map(|x| x.format("%Y-%m-%d").to_string())
 }
 
-/// 自由記述の時刻 (「11：00」「13時」「9:30」「1630」「16:00~17:00」) を 0 時からの分に
+/// 自由記述の時刻 (「11：00」「13時」「9:30」「1630」「900」「16:00~17:00」) を 0 時からの分に。
+/// 区切りの無い 3 桁は「900」のような朝の時刻だけを読む (「130」は 1:30 か 13:0 か分からないので捨てる)
 pub fn parse_jikan(s: &str) -> Option<i64> {
     let t: String = s
         .replace('：', ":")
@@ -265,10 +266,15 @@ pub fn parse_jikan(s: &str) -> Option<i64> {
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
-    let h_str: String = t.chars().take_while(char::is_ascii_digit).take(2).collect();
-    if h_str.is_empty() {
+    let digits = t.chars().take_while(char::is_ascii_digit).count();
+    let short = digits == 3;
+    if digits == 0 || (short && !t.starts_with(['6', '7', '8', '9'])) {
         return None;
     }
+    let h_str: String = t
+        .chars()
+        .take(if short { 1 } else { digits.min(2) })
+        .collect();
     let rest: String = t.chars().skip(h_str.chars().count()).collect();
     let rest = rest.strip_prefix(':').unwrap_or(&rest);
     let m_str: String = rest

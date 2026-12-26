@@ -13,7 +13,10 @@
 //!   毎回見つけるので、1 回目の直後に落ちても漏れない。
 //! - 1 回目とは別の流れで 1 本ずつ動く。1 回目が動いている間は次の録画を始めない。
 //! - 人が管理画面で取引 (または「付けない」) を選んだ録画は拾い直さない (`holds`)。
-//! - 1 回目に決まった取引はそのまま使う。保留だけ、今の HubSpot の値で直した対応表で同じ決まり (`link`) に当てる。
+//! - 再起動などで途中のまま結果が残らなかった回は、AI の回数から戻す (1 録画 3 回まで)。
+//! - 読むだけの間に終わった記録は、書き込みに切り替わったとき、メモが無く 48 時間以内なら対象に戻す。
+//! - 1 回目に HR_HR が決めた取引はそのまま使う。GAS が付けた取引は今の決め方で決め直し、合わなければ保留にして
+//!   人が選ぶ一覧 (`holds`) に出す。保留は、今の HubSpot の値で直した対応表で同じ決まり (`link`) に当てる。
 //! - メモの作成は 1 回目と同じ `publish_note` (送信の予約・done と既存メモの読み直し) を通る。
 //!   行列と done は、メモが決まるまで 1 回目の結果のままにする。
 
@@ -28,11 +31,12 @@ use serde_json::{json, Value};
 
 use super::super::holds::{self, HoldRow};
 use super::super::link::{self, Cand, LinkResult};
+use super::super::note::M3_MODEL;
 use super::super::sheet::{self, a1};
 use super::super::zoom;
 use super::{
-    dry_limited, hold_relinkable, sheet_str, Ctx, DoneRec, Fetch, Outcome, QItem, Roster, AI_WAIT,
-    DONE_MAX_ATTEMPTS, NOTE_WRITE_PENDING, NOTE_WRITE_REVIEW,
+    dry_limited, guests_of, hold_relinkable, sheet_str, Ctx, DoneRec, Fetch, Outcome, QItem,
+    Roster, AI_WAIT, DONE_MAX_ATTEMPTS, NOTE_WRITE_PENDING, NOTE_WRITE_REVIEW,
 };
 
 /// 対象を見つけて、時間の来たものがあるか見る間隔
@@ -49,6 +53,8 @@ const REGISTER_HOURS: i64 = 48;
 /// 拾い直しで AI の読み取りを試すまでに空ける分 (前の失敗から)。並びの数が 1 録画の上限の回数。
 /// 文字起こし無し・保留から進んだ録画の 1 回目は、AI の失敗のあとではないので待たない
 const AI_WAITS_MIN: [i64; 3] = [60, 240, 720];
+/// 結果が残らなかった回を、AI の回数から戻す上限 (1 録画)
+const AI_BACK_MAX: usize = 3;
 /// AI は読めたが、メモの送信を確かめられなかった
 const NOTE_WAIT: &str = "note_wait";
 /// 人が選んだ録画を対象から外したときに残す文
@@ -112,6 +118,8 @@ struct Seen {
     now: Now,
     /// 1 回目に決まった取引 (ID, 名前)
     deal: Option<(String, String)>,
+    /// `deal` は GAS が付けたものか (そのままは使わず、決め直して照らす)
+    by_gas: bool,
 }
 
 /// タブ `hrhr_rescue` の 1 行
@@ -133,6 +141,14 @@ struct Row {
     /// 拾い直しで AI の読み取りを試した回数 (枠の上限で見送ったものは数えない)
     ai_tries: usize,
     last_ai_at: String,
+    /// いま試している回の時刻。結果を書くときに消すので、残っていれば途中で落ちた回
+    running_at: String,
+    /// 途中で落ちた回を AI の回数から戻した数
+    ai_back: usize,
+    /// 終えたときの設定 (`live` / `dry`)。空は、この列ができる前に読むだけで終えたもの
+    finished_mode: String,
+    /// GAS が付けていた取引。今の決め方と合うかを毎回照らす
+    gas_deal: (String, String),
 }
 
 fn time(s: &str) -> Option<DateTime<Utc>> {
@@ -208,8 +224,37 @@ impl Row {
             json!(self.result),
             json!(self.ai_tries),
             json!(self.last_ai_at),
+            json!(self.running_at),
+            json!(self.ai_back),
+            json!(self.finished_mode),
+            json!(self.gas_deal.0),
+            json!(self.gas_deal.1),
         ]
     }
+}
+
+/// GAS が付けた取引と、今の決め方の結果を照らす。同じ取引に決まったときだけ結び付け、ほかは保留にする
+fn check_gas(l: &mut LinkResult, gas: &(String, String)) {
+    if l.linked() && l.deal_id == gas.0 {
+        return;
+    }
+    if !l.linked() {
+        l.reason = format!(
+            "GAS は「{}」に付けたが、今の決め方では決まらない: {}",
+            gas.1, l.reason
+        );
+        return;
+    }
+    *l = LinkResult {
+        zoom_id_check: "GAS の結果と合わない".into(),
+        confidence: "中".into(),
+        reason: format!(
+            "GAS は「{}」に付けたが、今の決め方では「{}」になる",
+            gas.1, l.dealname
+        ),
+        candidates: format!("{}:{} / {}:{}", gas.0, gas.1, l.deal_id, l.dealname),
+        ..Default::default()
+    };
 }
 
 /// 拾えなかった理由 (タブと行列に残す文)
@@ -280,6 +325,10 @@ impl Ctx {
                 result: r[11].clone(),
                 ai_tries: r[12].trim().parse().unwrap_or(0),
                 last_ai_at: r[13].clone(),
+                running_at: r[14].clone(),
+                ai_back: r[15].trim().parse().unwrap_or(0),
+                finished_mode: r[16].clone(),
+                gas_deal: (r[17].clone(), r[18].clone()),
             })
             .collect())
     }
@@ -298,7 +347,7 @@ impl Ctx {
     async fn save_row(&self, r: &Row) -> Result<(), String> {
         self.sheet
             .update(vec![(
-                a1(sheet::RESCUE, &format!("A{0}:N{0}", r.row)),
+                a1(sheet::RESCUE, &format!("A{0}:S{0}", r.row)),
                 vec![r.cells()],
             )])
             .await
@@ -350,6 +399,7 @@ impl Ctx {
                         item: it,
                         first_seen: time(&r[7]),
                         now,
+                        by_gas: deal.is_some() && !d.is_some_and(|d| d.by_hrhr),
                         deal,
                     },
                 );
@@ -391,6 +441,7 @@ impl Ctx {
                     first_seen,
                     now,
                     deal,
+                    by_gas: false,
                 },
             );
         }
@@ -440,15 +491,16 @@ impl Ctx {
         // 1. 新しい対象を足す
         let known: HashSet<&str> = rows.iter().map(|r| r.uuid.as_str()).collect();
         let since = now - chrono::Duration::hours(REGISTER_HOURS);
+        let recent = |s: &Seen| {
+            s.first_seen
+                .or_else(|| zoom::jst_to_utc(&s.item.start_jst))
+                .is_some_and(|t| t >= since)
+        };
         let mut add: Vec<Row> = seen
             .values()
             .filter(|_| readable)
             .filter(|s| !known.contains(s.item.uuid.as_str()) && !picked(&s.item.uuid))
-            .filter(|s| {
-                s.first_seen
-                    .or_else(|| zoom::jst_to_utc(&s.item.start_jst))
-                    .is_some_and(|t| t >= since)
-            })
+            .filter(|s| recent(s))
             .filter_map(|s| match &s.now {
                 Now::Missed(st) => Some(Row {
                     uuid: s.item.uuid.clone(),
@@ -480,6 +532,41 @@ impl Ctx {
             rows.extend(add);
         }
 
+        // 読むだけの間に終わった記録は、書き込みに切り替わったら初めからやり直す (メモはまだ無い)
+        let mut back = 0;
+        for r in rows.iter_mut().filter(|r| {
+            self.live()
+                && readable
+                && !r.active()
+                && r.finished_mode != "live"
+                && !picked(&r.uuid)
+                && !reservations.contains_key(&r.uuid)
+        }) {
+            let Some(s) = seen.get(&r.uuid).filter(|s| recent(s)) else {
+                continue;
+            };
+            let Now::Missed(st) = &s.now else { continue };
+            *r = Row {
+                row: r.row,
+                uuid: r.uuid.clone(),
+                start_jst: r.start_jst.clone(),
+                topic: r.topic.clone(),
+                first_status: st.clone(),
+                registered_at: stamp(now),
+                until: r.until.clone(),
+                ai_back: r.ai_back,
+                ..Default::default()
+            };
+            self.save_row(r).await?;
+            back += 1;
+        }
+        if back > 0 {
+            self.log(format!(
+                "救済: 読むだけの間に終わった {back}件を対象に戻した"
+            ))
+            .await;
+        }
+
         // 2. 前の回のあとに決着したもの (送信の途中で落ちた・1 回目の確認で決まった など)
         let mut work = Vec::new();
         for mut r in rows.into_iter().filter(Row::active) {
@@ -500,8 +587,17 @@ impl Ctx {
                 self.finish_row(&mut r, now, PICKED).await?;
                 continue;
             }
-            if !readable && hold_relinkable(&r.first_status) {
+            if !readable && (hold_relinkable(&r.first_status) || hold_relinkable(&r.last_status)) {
                 continue;
+            }
+            // 途中で落ちて結果が残らなかった回
+            if !r.running_at.is_empty() {
+                r.running_at.clear();
+                if r.ai_back < AI_BACK_MAX {
+                    r.ai_tries = r.ai_tries.saturating_sub(1);
+                    r.ai_back += 1;
+                }
+                self.save_row(&r).await?;
             }
             match seen.get(&r.uuid).map(|s| &s.now) {
                 Some(Now::Noted) => self.finish_row(&mut r, now, "メモがある").await?,
@@ -539,13 +635,18 @@ impl Ctx {
 
         // 3. 録画の詳細を取り、取引を決める
         let mut found: Vec<(Row, Seen, Fetch)> = Vec::new();
-        for r in work {
+        for mut r in work {
             let Some(mut s) = seen.remove(&r.uuid) else {
                 continue;
             };
             let f = self.fetch_meta(&s.item, now).await;
             if let Ok(f) = &f {
                 s.item.meeting_id = f.meeting_id.clone();
+            }
+            if s.by_gas {
+                r.gas_deal = s.deal.take().unwrap_or_default();
+            } else if s.deal.is_some() {
+                r.gas_deal = Default::default();
             }
             found.push((r, s, f));
         }
@@ -592,6 +693,11 @@ impl Ctx {
                 .filter_map(|x| x.as_mut().map(|(d, l)| (d.clone(), l)))
                 .collect();
             link::resolve_same_day(&mut refs, &decided);
+        }
+        for ((r, _, _), l) in found.iter().zip(&mut links) {
+            if let Some((_, l)) = l.as_mut().filter(|_| !r.gas_deal.0.is_empty()) {
+                check_gas(l, &r.gas_deal);
+            }
         }
 
         // 4. 1 本ずつ拾い直す
@@ -642,10 +748,12 @@ impl Ctx {
             let ai_before = (r.ai_tries, std::mem::take(&mut r.last_ai_at));
             r.ai_tries += 1;
             r.last_ai_at = stamp(now);
+            r.running_at = stamp(now);
             let saved = self.save_row(&r).await;
             let res = match saved {
                 Ok(()) => {
-                    self.rescue_one(&mut r, ai_before, s, f, l, now, &zmap, roster)
+                    let hold = holds.get(&r.uuid);
+                    self.rescue_one(&mut r, ai_before, s, f, l, now, &zmap, roster, hold)
                         .await
                 }
                 Err(e) => Err(e),
@@ -719,6 +827,7 @@ impl Ctx {
         now: DateTime<Utc>,
         zmap: &HashMap<String, Vec<Cand>>,
         roster: &Roster,
+        hold: Option<&HoldRow>,
     ) -> Result<Option<(String, String)>, String> {
         let mut item = s.item;
         if self.live() {
@@ -735,12 +844,34 @@ impl Ctx {
             )
         });
         let zoom_busy = f.is_err();
+        let listing = f
+            .as_ref()
+            .ok()
+            .filter(|_| !r.gas_deal.0.is_empty())
+            .map(|f| HoldRow {
+                uuid: item.uuid.clone(),
+                start_jst: f.start_jst.clone(),
+                meeting_id: f.meeting_id.clone(),
+                host_email: item.host_email.clone(),
+                topic: f.topic.clone(),
+                guests: guests_of(&f.participants),
+                ..Default::default()
+            });
         let out = self.process_item(item.clone(), f, link, zmap, roster).await;
         let prev = r.last_status.clone();
         let status = match &out {
             Some(o) => o.status.clone().unwrap_or_else(|| "extract_failed".into()),
             None => String::new(),
         };
+        if let Some(h) = listing.filter(|_| self.live() && status == "hold:中") {
+            let reason = out
+                .as_ref()
+                .and_then(|o| o.dry.as_ref()?.link.as_ref())
+                .map(|l| l.reason.clone())
+                .unwrap_or_default();
+            self.list_gas_hold(&item, HoldRow { reason, ..h }, hold)
+                .await;
+        }
         let done = self.done_status(&item.uuid).await.unwrap_or_default();
         let noted = if self.live() {
             has_note(&done)
@@ -752,6 +883,7 @@ impl Ctx {
         if !(ai_failed(&status) || sent || status == "ok(読むだけ)") {
             (r.ai_tries, r.last_ai_at) = ai_before;
         }
+        r.running_at.clear();
         let mut out = out.unwrap_or_default();
         if noted {
             r.last_status = if self.live() { done } else { status.clone() };
@@ -830,7 +962,37 @@ impl Ctx {
         Ok(None)
     }
 
+    /// GAS が付けた取引と合わず保留にした録画を、人が選ぶ一覧に出す。
+    /// done と行列も保留に直す (GAS の結果のままだと、周回が「もう決まった」と見て一覧から済みにする)
+    async fn list_gas_hold(&self, item: &QItem, h: HoldRow, listed: Option<&HoldRow>) {
+        let st = "hold:中";
+        if self.done_status(&item.uuid).await.as_deref() != Some(st) {
+            if !self
+                .append_done(&item.uuid, "", "", "", &h.start_jst, M3_MODEL, st)
+                .await
+            {
+                return; // 次の回でやり直す
+            }
+            let first = QItem {
+                rescue: false,
+                ..item.clone()
+            };
+            self.mark_queue(&first, st, &h.reason).await;
+        }
+        match listed {
+            None => self.add_hold(h).await,
+            Some(old) if !old.applied_at.is_empty() && !old.picked() => {
+                if let Err(e) = holds::relist(&self.sheet, old, &h.reason).await {
+                    self.log(e).await;
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
     async fn finish_row(&self, r: &mut Row, now: DateTime<Utc>, text: &str) -> Result<(), String> {
+        r.running_at.clear();
+        r.finished_mode = if self.live() { "live" } else { "dry" }.into();
         r.finished_at = stamp(now);
         r.result = text.into();
         self.save_row(r).await

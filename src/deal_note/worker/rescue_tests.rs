@@ -46,6 +46,9 @@ struct World {
     /// あと何回読めたら枠を使い切るか
     ai_left: Option<usize>,
     ai_calls: usize,
+    /// MiniMax が応答を返さない (読み取りの途中で落ちた形を作る)
+    hang_ai: bool,
+    ai_started: Arc<Notify>,
     /// メモを作ったあと応答を返さない (送信中に落ちた形を作る)
     hang_after_create: bool,
     created: Arc<Notify>,
@@ -233,7 +236,7 @@ impl World {
 async fn serve(State(w): State<Shared>, method: Method, uri: Uri, body: Bytes) -> Response {
     let path = urlencoding::decode(uri.path()).unwrap().into_owned();
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let hang = {
+    let hang = 'hang: {
         let mut w = w.lock().unwrap();
         if let Some(p) = path.strip_prefix("/sheets/book") {
             if w.broken.iter().any(|t| p.contains(&format!("'{t}'!"))) {
@@ -243,6 +246,10 @@ async fn serve(State(w): State<Shared>, method: Method, uri: Uri, body: Bytes) -
         }
         if path == "/chat/completions" {
             w.ai_calls += 1;
+            if w.hang_ai {
+                w.ai_started.notify_one();
+                break 'hang true;
+            }
             if w.ai_used_up || w.ai_left == Some(0) {
                 return (
                     StatusCode::TOO_MANY_REQUESTS,
@@ -1106,6 +1113,303 @@ async fn 拾い直しの途中で落ちてもaiの回数は残る() {
     }
     let r = bed.row(sheet::RESCUE);
     assert_eq!((r[12].as_str(), r[13].is_empty()), ("1", false));
+}
+
+#[tokio::test]
+async fn 再起動で途中になった回はaiの回数に数えず戻すのは三回まで() {
+    let bed = Bed::new(Mode::Live).await;
+    bed.transcript(UUID);
+    bed.w.lock().unwrap().ai_ok = false;
+    for i in 0..3 {
+        bed.first_pass(i).await;
+    }
+    bed.rescue(3).await;
+    // 読み取りの途中で落ちる。時間の来た回で必ず落ちるとき、始めた回は 3 (戻した分) + 3 で終わる
+    let (mut started, calls) = (0, bed.ai_calls());
+    for h in 1..=80 {
+        let stop = {
+            let mut w = bed.w.lock().unwrap();
+            w.hang_ai = true;
+            w.ai_started.clone()
+        };
+        let (ctx, roster) = (bed.ctx(), Roster::default());
+        tokio::select! {
+            r = ctx.rescue_round(bed.after(h * 60 + 5), &roster) => assert_eq!(r, Ok(0)),
+            _ = stop.notified() => started += 1,
+        }
+        if started == 3 {
+            assert!(bed.row(sheet::RESCUE)[10].is_empty());
+        }
+    }
+    assert_eq!((started, bed.ai_calls() - calls), (6, 6));
+    let r = bed.row(sheet::RESCUE);
+    assert_eq!((r[12].as_str(), r[15].as_str()), ("3", "3"));
+    assert_eq!(r[11], "AI の読み取りを決めた回数まで拾い直した");
+
+    // 3 回続けて途中で落ちても、そのあと読めればメモになる
+    let bed = Bed::new(Mode::Live).await;
+    bed.transcript(UUID);
+    bed.w.lock().unwrap().ai_ok = false;
+    for i in 0..3 {
+        bed.first_pass(i).await;
+    }
+    bed.rescue(3).await;
+    for h in 1..=3 {
+        let stop = {
+            let mut w = bed.w.lock().unwrap();
+            w.hang_ai = true;
+            w.ai_started.clone()
+        };
+        let (ctx, roster) = (bed.ctx(), Roster::default());
+        tokio::select! {
+            _ = ctx.rescue_round(bed.after(h * 61 + 5), &roster) => panic!("止まるはず"),
+            _ = stop.notified() => {}
+        }
+    }
+    {
+        let mut w = bed.w.lock().unwrap();
+        (w.hang_ai, w.ai_ok) = (false, true);
+    }
+    assert_eq!(bed.rescue(4 * 61 + 5).await, 1);
+    assert_eq!(bed.notes(), [DEAL]);
+    let r = bed.row(sheet::RESCUE);
+    assert_eq!((r[12].as_str(), r[14].as_str()), ("1", ""));
+}
+
+/// 読むだけの間に「拾えた」と終えた記録
+fn dry_finished(bed: &Bed, uuid: &str, result: &str) -> Value {
+    let at = bed.now.to_rfc3339();
+    json!([
+        uuid,
+        "",
+        "架空商店様",
+        "no_vtt",
+        at,
+        2,
+        at,
+        "ok(読むだけ)",
+        "",
+        at,
+        at,
+        result,
+        1,
+        at
+    ])
+}
+
+#[tokio::test]
+async fn 読むだけの間に終わった録画は書き込みに切り替わると一度だけ対象に戻る() {
+    for result in [
+        "拾い直し 2回目でメモを作った",
+        "AI の読み取りを決めた回数まで拾い直した",
+    ] {
+        let bed = Bed::new(Mode::Live).await;
+        bed.first_pass(0).await;
+        bed.w
+            .lock()
+            .unwrap()
+            .put("'hrhr_rescue'!A2", &[dry_finished(&bed, UUID, result)]);
+        assert_eq!(bed.rescue(1).await, 0);
+        let r = bed.row(sheet::RESCUE);
+        assert_eq!(
+            (r[5].as_str(), r[10].as_str(), r[12].as_str()),
+            ("0", "", "0")
+        );
+        bed.transcript(UUID);
+        assert_eq!(bed.rescue(65).await, 1);
+        assert_eq!(bed.notes(), [DEAL]);
+        assert_eq!(bed.row(sheet::RESCUE)[16], "live");
+    }
+
+    // 書き込みの設定で終えたものは戻さない
+    let bed = Bed::new(Mode::Live).await;
+    bed.first_pass(0).await;
+    bed.rescue(0).await;
+    bed.rescue(25 * 60).await;
+    let r = bed.row(sheet::RESCUE);
+    assert_eq!((r[10].is_empty(), r[16].as_str()), (false, "live"));
+    assert_eq!(bed.rescue(26 * 60).await, 0);
+    assert_eq!(bed.row(sheet::RESCUE), r);
+}
+
+#[tokio::test]
+async fn gasのメモがある録画と四十八時間を過ぎた録画は対象に戻さない() {
+    // GAS がメモを作った
+    let bed = Bed::new(Mode::Live).await;
+    let day = bed.day();
+    {
+        let row = dry_finished(&bed, UUID, "拾い直し 2回目でメモを作った");
+        let mut w = bed.w.lock().unwrap();
+        w.put("'hrhr_rescue'!A2", &[row]);
+        w.put("'rec_queue'!F2", &[json!(["ok"])]);
+        w.put(
+            "'done'!A2",
+            &[json!([
+                UUID,
+                DEAL,
+                "",
+                "77",
+                format!("{day}T15:00"),
+                "",
+                "x",
+                "ok",
+                0
+            ])],
+        );
+    }
+    let before = bed.row(sheet::RESCUE);
+    assert_eq!(bed.rescue(65).await, 0);
+    assert_eq!(bed.row(sheet::RESCUE), before);
+
+    // 見つけてから 48 時間を過ぎた
+    let bed = Bed::new(Mode::Live).await;
+    bed.first_pass(0).await;
+    bed.transcript(UUID);
+    let row = dry_finished(&bed, UUID, "拾い直し 2回目でメモを作った");
+    bed.w.lock().unwrap().put("'hrhr_rescue'!A2", &[row]);
+    let before = bed.row(sheet::RESCUE);
+    assert_eq!(bed.rescue(48 * 60 + 1).await, 0);
+    assert_eq!(bed.row(sheet::RESCUE), before);
+    assert!(bed.notes().is_empty());
+}
+
+/// GAS が文字起こし無しで終え、取引 `id` に付けていた形。文字起こしはそのあとにできた
+async fn left_by_gas(id: &str, name: &str) -> Bed {
+    let bed = Bed::new(Mode::Live).await;
+    let day = bed.day();
+    bed.transcript(UUID);
+    let mut w = bed.w.lock().unwrap();
+    w.put("'rec_queue'!F2", &[json!(["no_vtt"])]);
+    w.put(
+        "'done'!A2",
+        &[json!([
+            UUID,
+            id,
+            name,
+            "",
+            format!("{day}T15:00"),
+            "",
+            format!("{day}T07:00:00.000Z"),
+            "no_vtt",
+            0
+        ])],
+    );
+    drop(w);
+    bed
+}
+
+#[tokio::test]
+async fn gasが付けた取引は決め直して合えば使い合わなければ保留にする() {
+    let bed = left_by_gas(DEAL, "株式会社架空商店").await;
+    bed.rescue(0).await;
+    bed.rescue(61).await;
+    assert_eq!(bed.notes(), [DEAL], "今の決め方でも同じ取引");
+    assert!(bed.w.lock().unwrap().rows(holds::TAB).is_empty());
+
+    let bed = left_by_gas("222", "見本工業").await;
+    bed.add_deal("222", "見本工業", "10:00");
+    bed.rescue(0).await;
+    // 何度やり直しても、人が選ぶまでどちらにも書かない。1 回目の周回が一覧から消すこともない
+    for h in 1..=3 {
+        assert_eq!(bed.rescue(h * 61).await, 1);
+        bed.first_pass(h * 61 + 1).await;
+        assert!(bed.notes().is_empty());
+        let rows = bed.w.lock().unwrap().rows(holds::TAB);
+        assert_eq!(rows.len(), 1);
+        let h = &rows[0];
+        assert_eq!((h[0].as_str(), h[2].as_str()), (UUID, "900000001"));
+        assert_eq!((h[5].as_str(), h[12].as_str()), ("架空 太郎", ""));
+        assert_eq!(
+            h[6],
+            "GAS は「見本工業」に付けたが、今の決め方では「株式会社架空商店」になる"
+        );
+    }
+    assert_eq!(bed.row(sheet::DONE)[7], "hold:中");
+    assert_eq!(bed.row(sheet::REC_QUEUE)[5], "hold:中");
+    assert_eq!(bed.ai_calls(), 0);
+
+    // 人が選べば、選んだ取引に書く
+    let pick = json!(["222", "", "boss@f-a-c.co.jp", "2026-01-01T00:00:00Z"]);
+    bed.w
+        .lock()
+        .unwrap()
+        .put(&format!("'{}'!I2", holds::TAB), &[pick]);
+    bed.first_pass(250).await;
+    assert_eq!(bed.notes(), ["222"]);
+    assert!(!bed.w.lock().unwrap().rows(holds::TAB)[0][12].is_empty());
+    bed.rescue(320).await;
+    assert_eq!(bed.notes(), ["222"]);
+}
+
+#[tokio::test]
+async fn 切り替えの前に一覧から済みにした録画もgasと合わなければ選べる形に戻す() {
+    let bed = left_by_gas("222", "見本工業").await;
+    bed.add_deal("222", "見本工業", "10:00");
+    let row = json!([
+        UUID,
+        "",
+        "900000001",
+        "",
+        "",
+        "",
+        "前の理由",
+        bed.now.to_rfc3339()
+    ]);
+    bed.w
+        .lock()
+        .unwrap()
+        .put(&format!("'{}'!A2", holds::TAB), &[row]);
+    bed.first_pass(0).await;
+    let closed = |bed: &Bed| !bed.w.lock().unwrap().rows(holds::TAB)[0][12].is_empty();
+    assert!(closed(&bed), "GAS の結果を見て済みになっている");
+    bed.rescue(0).await;
+    bed.rescue(61).await;
+    bed.first_pass(62).await;
+    assert!(!closed(&bed));
+    let rows = bed.w.lock().unwrap().rows(holds::TAB);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0][6].starts_with("GAS は「見本工業」"));
+}
+
+#[tokio::test]
+async fn 一回目にhr_hrが決めた取引は決め直さない() {
+    let bed = Bed::new(Mode::Live).await;
+    bed.first_pass(0).await;
+    bed.rescue(0).await;
+    // 1 回目のあとに予定が動き、今の値では決まらない
+    {
+        let mut w = bed.w.lock().unwrap();
+        w.recordings.get_mut(UUID).unwrap().1 = "打ち合わせ".into();
+        w.deals.get_mut(DEAL).unwrap()["jikan"] = json!("10:00");
+    }
+    bed.transcript(UUID);
+    bed.rescue(61).await;
+    assert_eq!(bed.notes(), [DEAL]);
+}
+
+#[test]
+fn 予定時刻の読み方() {
+    use super::super::link::parse_jikan;
+    let min = |h: i64, m: i64| Some(h * 60 + m);
+    for (s, want) in [
+        ("900", min(9, 0)),
+        ("930", min(9, 30)),
+        ("900~1000", min(9, 0)),
+        ("0900", min(9, 0)),
+        ("1630", min(16, 30)),
+        ("9:30", min(9, 30)),
+        ("11：00", min(11, 0)),
+        ("13時", min(13, 0)),
+        ("9", min(9, 0)),
+        ("16:00~17:00", min(16, 0)),
+        ("990", None),
+        ("2560", None),
+        ("130", None),
+        ("", None),
+        ("未定", None),
+    ] {
+        assert_eq!(parse_jikan(s), want, "{s}");
+    }
 }
 
 #[test]
