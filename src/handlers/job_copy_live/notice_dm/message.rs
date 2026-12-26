@@ -365,6 +365,11 @@ fn login_lines(
         }
         logins::State::Read(c) => c,
     };
+    // 全社で止まったと知らせた後、まだ 1 社もログインできていなければ、続いているとみなす
+    // (会社ごとの行・一覧を読めない行も出さず、覚えた状態も変えない)。
+    if down.is_some() && !c.opened {
+        return (Vec::new(), None, Down::Same);
+    }
     // 全社で止まっていたのが戻った日は、先頭に 1 行出す。
     let mut lines: Vec<String> = down
         .map(|on| {

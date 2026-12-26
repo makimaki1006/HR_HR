@@ -622,6 +622,145 @@ fn all_down_ending_is_told_once_and_forgotten() {
     }
 }
 
+/// 全社で止まったと知らせた後は、1 社もログインできていない間は何も言わない (覚えた状態も変えない)。
+#[test]
+fn all_down_goes_on_until_someone_logs_in() {
+    let names: Vec<String> = (0..30).map(|i| format!("株式会社架空{i}")).collect();
+    let active: Vec<&str> = names.iter().map(String::as_str).collect();
+    let list = accounts(&active, &[]);
+    // `@down` と会社ごとの状態を覚えている前の記録。
+    let b = |key: &str| {
+        let mut b = before(key, &active[..2]);
+        b.seen.insert(
+            format!("{key}@down"),
+            [("@down".into(), "2026-12-24".to_string())].into(),
+        );
+        b
+    };
+    // 29 社は止まり、1 社だけ通信に失敗した日。
+    let mut one_failed = Vec::new();
+    for n in &names[..29] {
+        one_failed.push(bruru_row(DAY, n, "", STOP, "ログインできない。"));
+    }
+    one_failed.push(bruru_row(DAY, &names[29], "", "取得できない", "通信に失敗"));
+    // 全社の行が「媒体に弾かれた」日 (ここで取得を止めた)。
+    let mut blocked = Vec::new();
+    for n in &names {
+        blocked.push(bruru_row(
+            DAY,
+            n,
+            "",
+            "取得できない",
+            "媒体に弾かれた（応答 403）。ここで取得を止めた",
+        ));
+    }
+    // AirWork: 前の日より前の日は全社 ok、前の日は全社 login_failed、記録の日は 3 社だけ login_failed。
+    let (ten, failed, refused) = (&active[..10], &active[..3], &active[3..10]);
+    let mut rows = Vec::new();
+    for n in ten {
+        rows.push(aw("2026-12-23", n, n, "ok", ""));
+        rows.push(aw("2026-12-24", n, n, "error", "login_failed=true"));
+    }
+    for n in failed {
+        rows.push(aw(DAY, n, n, "error", "login_failed=true"));
+    }
+    for n in refused {
+        rows.push(aw(DAY, n, n, "error", "403"));
+    }
+    // 途中で止まった日。行の無い会社が一覧にあるが、見ていないのでログインできたとはいえない。
+    let cut = [bruru_row(
+        DAY,
+        &names[0],
+        "",
+        "取得できない",
+        "媒体に弾かれた（応答 429）。ここで取得を止めた",
+    )];
+    let cut_list = accounts(&active[..2], &[]);
+    for (key, name, state) in [
+        (
+            "login_bruru",
+            "ブルル",
+            bruru(&one_failed, Some(&list), d(DAY)),
+        ),
+        (
+            "login_bruru",
+            "ブルル",
+            bruru(&blocked, Some(&list), d(DAY)),
+        ),
+        ("login_airwork", "AirWork", airwork(&rows, None, d(DAY))),
+        (
+            "login_bruru",
+            "ブルル",
+            bruru(&cut, Some(&cut_list), d(DAY)),
+        ),
+    ] {
+        let State::Read(c) = &state else { panic!() };
+        assert!(!c.opened, "{name}");
+        let b = b(key);
+        assert_eq!(
+            compose(Role::Owner, &login(key, name, state), &b),
+            (None, b.seen.clone()),
+            "{name}"
+        );
+    }
+}
+
+/// 全社で止まったことは、始めた日と終わった日にだけ言う。間は 1 社もログインできていなければ何も言わない。
+#[test]
+fn all_down_is_told_at_start_and_end_only() {
+    let names = [
+        "株式会社甲",
+        "株式会社乙",
+        "株式会社丙",
+        "株式会社丁",
+        "株式会社戊",
+        "株式会社己",
+    ];
+    let list = accounts(&names, &[]);
+    // 止まった会社の行 (5 社)。
+    let mut stopped = Vec::new();
+    for n in &names[..5] {
+        stopped.push(bruru_row(DAY, n, "", STOP, "ログインできない。"));
+    }
+    // 全社でログインできない日の行。
+    let mut all_down = Vec::new();
+    for n in &names {
+        all_down.push(bruru_row(
+            DAY,
+            n,
+            "",
+            "取得できない",
+            "全社でログインできない（原因は未確定）",
+        ));
+    }
+    // 1 社だけ通信に失敗した日 (残りは止まったまま)。
+    let mut one_failed = stopped.clone();
+    one_failed.push(bruru_row(DAY, names[5], "", "取得できない", "通信に失敗"));
+    // 求人が 0 件で行の無い会社 (己) だけログインできた日。
+    let fixed = bruru(&stopped, Some(&list), d(DAY));
+    let State::Read(c) = &fixed else { panic!() };
+    assert!(c.opened, "行の無い会社がログインできた");
+    let b = before("login_bruru", &names);
+    let run = |state: State, seen: store::Seen| {
+        let b = store::Before {
+            seen,
+            ..Default::default()
+        };
+        compose(Role::Owner, &login("login_bruru", "ブルル", state), &b)
+    };
+    let (text, seen) = run(bruru(&all_down, Some(&list), d(DAY)), b.seen);
+    assert!(text.unwrap().contains("全社（"));
+    let (text, seen) = run(bruru(&one_failed, Some(&list), d(DAY)), seen);
+    assert_eq!(text, None);
+    let (text, seen) = run(bruru(&all_down, Some(&list), d(DAY)), seen);
+    assert_eq!(text, None);
+    let (text, seen) = run(fixed.clone(), seen);
+    let text = text.unwrap();
+    assert_eq!(text.matches("終わりました").count(), 1, "{text}");
+    assert!(!seen.contains_key("login_bruru@down"));
+    assert_eq!(run(fixed, seen.clone()), (None, seen));
+}
+
 /// アカウントの一覧を読めなかった日は、黙らずに 1 行出す。会社名の列の見出しは「企業名」も。
 #[test]
 fn unread_account_list_is_told() {

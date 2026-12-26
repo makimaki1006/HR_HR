@@ -60,6 +60,8 @@ pub(super) struct Companies {
     pub(super) stopped: BTreeMap<String, Stop>,
     /// ログインできた会社の (名前, 記録の日)。
     pub(super) ok: BTreeMap<String, (String, NaiveDate)>,
+    /// 記録の日に、ログインできた会社が 1 社以上ある。
+    pub(super) opened: bool,
     /// アカウントがクローズになった会社の名前。
     pub(super) closed: BTreeMap<String, String>,
     /// アカウントの一覧にいまある会社。一覧を読めなければ None。
@@ -356,6 +358,7 @@ pub(super) fn bruru(rows: &[Vec<String>], accounts: Option<&Accounts>, day: Naiv
     for r in rows.iter().filter(|r| !cell(r, 1).is_empty()) {
         let name = cell(r, 1);
         if !cell(r, 2).is_empty() {
+            c.opened = true;
             c.ok.insert(id(name), (name.into(), on));
         } else if cell(r, 3) == bruru_patrol::STOPPED {
             c.stopped.insert(
@@ -385,6 +388,8 @@ pub(super) fn bruru(rows: &[Vec<String>], accounts: Option<&Accounts>, day: Naiv
         for name in active {
             let id = id(name);
             if !unknown.contains(&id) {
+                // 止まった会社も ok に入るので、ログインできたかどうかは別に見る。
+                c.opened |= !c.stopped.contains_key(&id);
                 c.ok.insert(id, (name.clone(), on));
             }
         }
@@ -480,6 +485,8 @@ pub(super) fn airwork(rows: &[Vec<String>], accounts: Option<&Accounts>, day: Na
     if let Some(old) = too_old("AirWork", last, day) {
         return old;
     }
+    // 記録の日にログインできた会社 (前の日の ok は数えない)。
+    let opened = last.is_some_and(|on| days[&on].values().any(|(_, o)| *o == Outcome::Ok));
     let total = days
         .values()
         .flat_map(HashMap::keys)
@@ -518,7 +525,10 @@ pub(super) fn airwork(rows: &[Vec<String>], accounts: Option<&Accounts>, day: Na
         }
     }
     unclear.retain(|company| !stopped_on_last.contains(company));
-    let mut c = Companies::default();
+    let mut c = Companies {
+        opened,
+        ..Default::default()
+    };
     for (account, (on, name, outcome)) in latest {
         if !current[&id(name)].1.contains(account) || unclear.contains(&id(name)) {
             continue;
