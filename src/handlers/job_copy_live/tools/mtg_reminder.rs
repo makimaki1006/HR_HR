@@ -692,15 +692,22 @@ pub(crate) fn who_of_owner(raw: &str, internal: &Internal) -> Who {
     }
 }
 
-/// 文の中で、お客様がする側に立つ言い方（「顧客は」「先方が」「顧客側で」「通話相手：」）。
+/// 文の中で、お客様がする側に立つ言い方（「顧客は」「先方が」「顧客側で」「顧客にて」「通話相手：」）。
 static CUSTOMER_ACTOR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:顧客|先方|お客様|お客さま|クライアント|通話相手|相手)(?:の担当者|担当者|様)?(?:側)?(?:は|が|で|：|:)")
+    Regex::new(r"(?:顧客|先方|お客様|お客さま|クライアント|通話相手|相手)(?:の担当者|担当者|様)?(?:側)?(?:は|が|で|にて|：|:)")
         .expect("regex")
 });
 /// 文の中で、弊社がする側に立つ言い方（「自社は」「自社（担当）が」「自社架空は」「弊社から」）。
 static OURS_ACTOR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?:自社|弊社|当社)(?:[（(][^）)]{0,10}[）)])?[一-龥々ぁ-ん]{0,6}?(?:は|が|：|:|から)",
+    )
+    .expect("regex")
+});
+/// 「顧客が不在の場合は」のような条件の部分。する人を言っていないので、「だれ」を見る前に除く。
+static CUSTOMER_CONDITION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:顧客|先方|お客様|お客さま|クライアント|相手)(?:の担当者|担当者|様|側)?が[^、。]{0,15}?(?:場合|なら|とき)(?:に)?(?:は)?、?",
     )
     .expect("regex")
 });
@@ -716,6 +723,7 @@ static CUSTOMER_OBJECT: LazyLock<Regex> = LazyLock::new(|| {
 /// 3. お客様がされる側にだけ出てくる文（「顧客へ連絡する」）は弊社。それでも決められなければ不明。
 pub(crate) fn who_of_sentence(s: &str, internal: &Internal) -> Who {
     let t = s.nfkc().collect::<String>();
+    let t = CUSTOMER_CONDITION.replace_all(&t, "");
     let t = t.trim();
     let ours_act = OURS_ACTOR.is_match(t) || internal.acts(t);
     let customer_act = CUSTOMER_ACTOR.is_match(t);
@@ -754,7 +762,17 @@ pub(crate) fn who_of_sentence(s: &str, internal: &Internal) -> Who {
     }
     let head: String = t.chars().take(30).collect();
     let starts = |ws: &[&str]| ws.iter().any(|w| head.starts_with(w));
-    if starts(&customer_words) {
+    // 「顧客に電話し、折り返しを待つ」は弊社がすること。「顧客に送ってもらう」はお客様がすること。
+    let to_customer = CUSTOMER_OBJECT.find(&head).is_some_and(|m| {
+        // 「顧客による確認」の「に」は、される側の言い方ではない。
+        m.start() == 0
+            && !["よる", "より", "よって"]
+                .iter()
+                .any(|w| head[m.end()..].starts_with(w))
+    }) && !["もらう", "もらい", "いただく", "いただき", "依頼済"]
+        .iter()
+        .any(|w| t.contains(w));
+    if starts(&customer_words) && !to_customer {
         return Who::Customer;
     }
     if starts(&ours_words) {
@@ -958,7 +976,9 @@ fn not_honorific(suffix: &str, next: Option<char>) -> bool {
 /// 電話の要約・議事・メールの件名・Zoom の予定の件名には応募者の名前が入ることがあり、
 /// 顧客の担当者と見分けられないので、どちらも伏せる。
 /// 社員の姓名がそのまま一致するときだけ伏せない（姓だけだと応募者・顧客の人と重なるので伏せる）。
+/// Zoom の会議番号・パスコードも伏せる（知っていれば会議に入れるため）。
 pub(crate) fn mask_names(text: &str, internal: &Internal) -> String {
+    let text = &mask_codes(text);
     // かっこの中は「・」「、」で分け、数字の無い分（年齢などでない分）を伏せる（「応募者（〇〇・28歳）」）。
     let text = PERSON_PAREN.replace_all(text, |c: &regex::Captures| {
         let inner = &c[2];
@@ -1020,6 +1040,108 @@ pub(crate) fn mask_names(text: &str, internal: &Internal) -> String {
         })
         .into_owned();
     mask_bare_names(&text, internal)
+}
+
+/// 会議番号・パスコード・パスワードの値と、Zoom の URL を伏せる。全角の英数字も見る。
+/// 迷うときは伏せる。値でないと言い切れる日付・金額・電話番号だけを残す（`not_a_code`）。
+fn mask_codes(text: &str) -> String {
+    static URL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:https?://)?[a-z0-9.\-]*zoom\.(?:us|com)/[!-~]*").expect("regex")
+    });
+    // 1: 言葉、2: つなぎ（「は」「：」「（」など）、3: 値、4: 値の続き（空白で区切った番号）。
+    static CODE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)(パスコード|パスワード|passcode|password|(?-u:\b)pwd?|ｐｗ",
+            r"|(?:ミーティング|会議|zoom|meeting)[ 　の]?(?:id|ｉｄ|番号|number))",
+            r"((?:\s|は|が|を|の|[:：=＝「『（(【、,，→]){0,6})",
+            r"([0-9a-z０-９ａ-ｚ#$%&*+@?!_][!-~０-９ａ-ｚ－‐−]*)",
+            r"((?:[ 　][0-9０-９]{3,5})*)",
+        ))
+        .expect("regex")
+    });
+    // 「パスワードを「架空1234」に」「パスワード（かくう・小文字）」のような、かっこの中の日本語まじりの値。
+    static QUOTED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)((?:パスコード|パスワード|passcode|password|(?-u:\b)pwd?|ｐｗ)",
+            r"(?:\s|は|が|を|の|[:：=＝、,，→]){0,6}[「『（(【])([^「」『』（）()【】\n]{1,40})([」』）)】])",
+        ))
+        .expect("regex")
+    });
+    let text = URL.replace_all(text, "（Zoom の URL）");
+    let text = QUOTED.replace_all(&text, |c: &regex::Captures| {
+        // 「（後日共有）」「（担当が設定したもの）」のような説明は残す。英数字があれば値とみなす。
+        let note = [
+            "設定", "共有", "確認", "管理", "変更", "発行", "不明", "後日", "別途", "忘れ",
+        ]
+        .iter()
+        .any(|w| c[2].contains(w));
+        if (note && !c[2].nfkc().any(|ch| ch.is_ascii_alphanumeric())) || &c[2] == "Zoom の URL" {
+            c[0].to_string()
+        } else {
+            format!("{}（伏せました）{}", &c[1], &c[3])
+        }
+    });
+    CODE.replace_all(&text, |c: &regex::Captures| {
+        let (label, sep, value, mut more) = (&c[1], &c[2], &c[3], &c[4]);
+        let after = &text[c.get(0).expect("match").end()..];
+        let mut rest = "";
+        // 「パスコード: 123456 2026年1月」の「2026」は、番号の続きではない。
+        if after.starts_with(['年', '円']) {
+            if let Some(i) = more.rfind([' ', '　']) {
+                (more, rest) = more.split_at(i);
+            }
+        }
+        let after = if rest.is_empty() { after } else { rest };
+        if is_code(sep, value, more, after) {
+            format!("{label}{sep}（伏せました）{rest}")
+        } else {
+            c[0].to_string()
+        }
+    })
+    .into_owned()
+}
+
+/// 「パスワード」などの言葉の後ろの文字が、伏せる値か。
+fn is_code(sep: &str, value: &str, more: &str, after: &str) -> bool {
+    let value = value.nfkc().collect::<String>();
+    if value.chars().count() + more.chars().count() < 4 {
+        return false; // 「パスワードは17時以降に」
+    }
+    let marked = sep.contains([':', '：', '=', '＝', '「', '『', '（', '(', '【', '→']);
+    if value.chars().any(|ch| ch.is_ascii_digit()) {
+        return !(more.is_empty() && not_a_code(&value, after, marked));
+    }
+    // 英字だけのもの。「パスワードは AirWork の画面で」は値ではない。
+    let service = [
+        "airwork", "zoom", "indeed", "hubspot", "google", "gmail", "line", "excel",
+    ]
+    .contains(&value.to_lowercase().as_str());
+    let ends = after.is_empty()
+        || ["です", "でした", "。", "に変更", "に設定"]
+            .iter()
+            .any(|w| after.starts_with(w));
+    !service && (marked || ends)
+}
+
+/// 値でないと言い切れる、日付・金額・電話番号。
+/// 日付と電話番号は、「：」やかっこで示されていれば値かもしれないので、伏せる側に倒す。
+fn not_a_code(value: &str, after: &str, marked: bool) -> bool {
+    static DATE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:20\d\d[/-])?(?:1[0-2]|0?[1-9])/(?:3[01]|[12]\d|0?[1-9])$|^20\d\d-(?:1[0-2]|0[1-9])-(?:3[01]|[12]\d|0[1-9])$")
+            .expect("regex")
+    });
+    static AMOUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\d,]+$").expect("regex"));
+    static YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^20\d\d$").expect("regex"));
+    static PHONE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^0\d{1,3}-\d{2,4}-\d{4}$").expect("regex"));
+    (AMOUNT.is_match(value) && after.starts_with('円'))
+        || (YEAR.is_match(value) && after.starts_with('年'))
+        || (!marked && DATE.is_match(value))
+        || (!marked
+            && PHONE.is_match(value)
+            && ["に電話", "へ電話", "に連絡", "へ連絡"]
+                .iter()
+                .any(|w| after.starts_with(w)))
 }
 
 /// 応募者の話をしている文（`APPLICANT_TALK`）の中の、敬称の無い姓名を伏せる（「応募者の進捗を確かめ、〇〇〇〇の寮を検討した」）。

@@ -502,12 +502,13 @@ fn an_empty_answer_shows_what_was_used() {
     let told = |machine_listings| {
         from_applied(AppliedAnswer {
             machine_listings,
+            machine_words: vec!["設備運転".into(), "ボイラー運転".into()],
             ..Default::default()
         })
         .sentences
         .concat()
     };
-    assert!(told(3).contains("運転の求人（3求人）は含めていません"));
+    assert!(told(3).contains("応募のあった 3求人は含めていません。見るときは、求人に書いてある「設備運転」「ボイラー運転」のような言葉"));
     assert!(!told(0).contains("含めていません"));
 }
 

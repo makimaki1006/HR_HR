@@ -323,6 +323,17 @@ async fn conditions_are_checked_against_the_known_lists() {
             .collect::<Vec<_>>(),
         [("職種「配送」", 0, 0), ("会社名「見本の無い会社」", 2, 2)]
     );
+    assert!(a.company_missing.is_some_and(|w| !w.contains("職種")));
+    // 職種の言葉が会社名として返り、その職種の求人が無いときは、職種の求人が無いことも理由に出す。
+    let a = run(AppliedQuery {
+        company: word("型枠大工"),
+        ..Default::default()
+    })
+    .await;
+    assert!(a
+        .conditions
+        .iter()
+        .any(|c| c.contains("職種としても、当たる求人がありません")));
 }
 
 #[tokio::test]
