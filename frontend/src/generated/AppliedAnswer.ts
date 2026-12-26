@@ -40,6 +40,14 @@ company_applications: number | null,
  */
 machine_listings: number, 
 /**
+ * その求人に書いてある言葉（「設備運転」など）。多い順に 5 つまで。
+ */
+machine_words: Array<string>, 
+/**
+ * 会社名として探した言葉が、取引先の一覧に無いときの理由。
+ */
+company_missing: string | null, 
+/**
  * 応募を読んだ時刻と、求人の一覧の時点。
  */
 applications_at: string, listings_at: string, };

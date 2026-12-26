@@ -34,9 +34,13 @@ pub(crate) fn of_text(text: &str) -> Option<String> {
 /// 職種の言葉の前に、名前のような言葉が付いている（「林土木」「東製造」）。会社名のことが多い。
 /// 「看護師」「製造業」「軽作業」は、後ろだけでは職種の言葉にならないので含めない。
 pub(crate) fn has_head(word: &str) -> bool {
-    word.char_indices()
-        .skip(1)
-        .any(|(at, _)| of_text(&word[at..]).is_some())
+    /// 前の字も合わせて、ひとつの職種の言葉。
+    const JOBS: [&str; 4] = ["輸配送", "軽配送", "夜警備", "管工事"];
+    !JOBS.contains(&word)
+        && word
+            .char_indices()
+            .skip(1)
+            .any(|(at, _)| of_text(&word[at..]).is_some())
 }
 /// 質問の「工事」。前は「工事」の区分だった施工管理・土木などが「建設」に移ったので、両方を数える。
 fn asks_works(word: &str) -> bool {
@@ -138,6 +142,10 @@ static MACHINES: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// 乗り物でない運転の言葉（「設備運転」「インフラの運転・点検」）を除いた文字。ドライバーに数えないため。
 fn without_machines(text: &str) -> String {
+    split_machines(text).0
+}
+/// 除いた文字と、除いた言葉（求人に書いてある「設備運転」「運転・監視」など）。
+fn split_machines(text: &str) -> (String, Vec<String>) {
     // 「大型車輌及び車輌系建設機械運転手」「大型トラック・重機運転手」は、車の運転も入る仕事なので除かない。
     static WITH_VEHICLE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
@@ -162,8 +170,9 @@ fn without_machines(text: &str) -> String {
         "配送",
     ];
     const PEOPLE: [&str; 4] = ["送迎", "役員", "福祉", "介護"];
+    let mut found_words = vec![];
     if !text.contains("運転") {
-        return text.to_owned();
+        return (text.to_owned(), found_words);
     }
     let text: String = text.nfkc().collect();
     let people = PEOPLE.iter().any(|w| text.contains(w));
@@ -177,14 +186,23 @@ fn without_machines(text: &str) -> String {
         if driving {
             found.as_str().to_owned()
         } else {
+            found_words.push(found.as_str().to_owned());
             String::new()
         }
     });
     if people || VEHICLES.iter().any(|w| rest.contains(w)) {
-        rest.into_owned()
-    } else {
-        WATCHING.replace_all(&rest, "").into_owned()
+        return (rest.into_owned(), found_words);
     }
+    found_words.extend(WATCHING.find_iter(&rest).map(|m| m.as_str().to_owned()));
+    (WATCHING.replace_all(&rest, "").into_owned(), found_words)
+}
+/// 求人に書いてある、機械・設備の運転の言葉。この言葉のまま聞けば、その求人が見つかる。
+pub(super) fn machine_words(row: &Listing) -> BTreeSet<String> {
+    [&row.summary.occupation, &row.summary.job_kind, &row.title]
+        .into_iter()
+        .flatten()
+        .flat_map(|text| split_machines(text).1)
+        .collect()
 }
 /// 機械・設備の運転を職種として聞いている（「設備運転」「クレーン運転手」）。
 pub(crate) fn operates_machines(word: &str) -> bool {
@@ -213,7 +231,7 @@ fn runs(text: &str, head: &str, ridden: bool) -> bool {
         if making.iter().any(|w| text.contains(w)) {
             return false;
         }
-        return ["運転", "ドライバー", "オペ"]
+        return ["運転", "ドライバー", "オペ", "操作"]
             .iter()
             .any(|w| text.contains(w));
     }
@@ -246,10 +264,14 @@ pub(super) fn condition(word: &str) -> String {
     match machine(word) {
         Some((head, true)) => {
             return format!(
-                "職種か求人名に「{head}」と、「運転」「ドライバー」「オペレーター」のどれかを含む"
+                "職種か求人名に「{head}」と、「運転」「ドライバー」「オペレーター」「操作」のどれかを含む"
             )
         }
-        Some((head, false)) => return format!("職種か求人名に「{word}」か「{head}」の運転を含む"),
+        Some((head, false)) => {
+            return format!(
+                "職種か求人名に「{word}」を含む、または「{head}」の運転かオペレーターと書いてある"
+            )
+        }
         None => {}
     }
     let Some((head, search, exact)) = same(word) else {
@@ -390,12 +412,23 @@ mod tests {
             assert!(!matches(&job(title), "運転"), "{title}");
         }
         assert!(matches(&job("製紙工場の設備運転スタッフ"), "設備運転"));
+        // 含めなかった求人は、そこに書いてある言葉で聞き直せば見つかる。
+        for title in [
+            "製紙工場の設備運転スタッフ",
+            "機械の運転・監視",
+            "下水処理場運転監視",
+        ] {
+            let row = job(title);
+            assert!(is_left_out(&row, "ドライバー"), "{title}");
+            let words = machine_words(&row);
+            assert!(
+                !words.is_empty() && words.iter().all(|w| matches(&row, w)),
+                "{title}"
+            );
+        }
         // 機械の名前を付けて聞かれたら、その機械を動かす求人を探す。
         for (word, titles) in [
-            (
-                "クレーン運転手",
-                ["天井クレーン運転士", "クレーンドライバー"],
-            ),
+            ("クレーン運転手", ["天井クレーン操作", "クレーンドライバー"]),
             (
                 "重機運転手",
                 ["大型ダンプ・重機ドライバー", "重機オペレーター"],
@@ -576,6 +609,8 @@ mod tests {
             "大工",
             "とび職",
             "レジ",
+            "輸配送",
+            "軽配送",
         ] {
             assert!(!has_head(word), "{word}");
         }

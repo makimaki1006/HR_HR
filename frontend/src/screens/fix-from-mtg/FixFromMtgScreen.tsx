@@ -754,6 +754,12 @@ export function FixFromMtgScreen() {
               MTG を探す
             </button>
           </div>
+          {runs.length > 0 ? (
+            <p className="fm-muted">
+              ほかの取引を探すと、いま出ている案と OK
+              は消えます。先にファイルを保存してください。
+            </p>
+          ) : null}
         </form>
         {busy === "list" ? (
           <p className="fm-progress">MTG の一覧を読んでいます…</p>

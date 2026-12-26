@@ -967,8 +967,14 @@ fn relaxed_sentence(a: &AppliedAnswer) -> Option<String> {
 /// 機械・設備の運転を、聞かれた職種に含めなかったこと。1 件も無ければ言わない。
 fn machine_sentence(a: &AppliedAnswer) -> Option<String> {
     (a.machine_listings > 0).then(|| {
+        let words: String = a.machine_words.iter().map(|w| format!("「{w}」")).collect();
+        let how = if words.is_empty() {
+            String::new()
+        } else {
+            format!("見るときは、求人に書いてある{words}のような言葉で聞いてください。")
+        };
         format!(
-            "機械・設備・施設の運転の求人（{}求人）は含めていません。見るときは「設備運転」「クレーン運転手」のように聞いてください。",
+            "機械・設備・施設の運転の求人のうち、応募のあった {}求人は含めていません。{how}",
             commas(a.machine_listings)
         )
     })
@@ -990,6 +996,12 @@ fn applied_sentences(a: &AppliedAnswer) -> Vec<String> {
             "{range}この条件では 0 件です。使った条件は、{}です。",
             used.join("・")
         )];
+        if let (Some(word), Some(why)) = (
+            a.relaxed.iter().find(|r| r.condition.starts_with("会社名")),
+            &a.company_missing,
+        ) {
+            out.push(format!("{}は、{why}。", word.condition));
+        }
         out.extend(relaxed_sentence(a));
         return out;
     }

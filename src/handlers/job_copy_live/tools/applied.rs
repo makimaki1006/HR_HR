@@ -124,6 +124,10 @@ pub(crate) struct AppliedAnswer {
     pub(crate) company_applications: Option<usize>,
     /// 機械・設備の運転なので、聞かれた職種（ドライバーなど）に含めなかった求人の数（ほかの条件には合うもの）。
     pub(crate) machine_listings: usize,
+    /// その求人に書いてある言葉（「設備運転」など）。多い順に 5 つまで。
+    pub(crate) machine_words: Vec<String>,
+    /// 会社名として探した言葉が、取引先の一覧に無いときの理由。
+    pub(crate) company_missing: Option<String>,
     /// 応募を読んだ時刻と、求人の一覧の時点。
     pub(crate) applications_at: String,
     pub(crate) listings_at: String,
@@ -491,6 +495,23 @@ fn ground(
     (q, unused)
 }
 
+/// 会社名が取引先の一覧に当たらなかった理由。職種の言葉なら、その職種の求人が無いことも書く。
+fn missing_reason(base: &Base, query: &AppliedQuery, word: &str) -> String {
+    let no_job = query.occupation.is_none()
+        && occupation::of_text(word).is_some()
+        && !occupation::core(word).is_some_and(|w| {
+            base.index
+                .records
+                .iter()
+                .any(|r| occupation::matches(r, &w))
+        });
+    if no_job {
+        "取引先の一覧に当たる会社が無く、職種としても、当たる求人がありません".into()
+    } else {
+        "取引先の一覧に、当たる会社がありません".into()
+    }
+}
+
 /// 担当の名前 → 担当者。取引の担当コンサルになっている人の中から探す。
 fn owner_of(
     query: &AppliedQuery,
@@ -778,6 +799,7 @@ fn count(
     .collect();
     let mut found = BTreeSet::new();
     let mut machine_listings = 0;
+    let mut machine_words: BTreeMap<String, usize> = BTreeMap::new();
     for row in &base.index.records {
         let Some(t) = tally.get(row.id.as_str()) else {
             continue;
@@ -817,7 +839,12 @@ fn count(
         }
         if let Some(word) = &query.occupation {
             if !occupation::matches(row, word) {
-                machine_listings += usize::from(occupation::is_left_out(row, word));
+                if occupation::is_left_out(row, word) {
+                    machine_listings += 1;
+                    for w in occupation::machine_words(row) {
+                        *machine_words.entry(w).or_default() += 1;
+                    }
+                }
                 continue;
             }
         }
@@ -885,17 +912,23 @@ fn count(
         .filter(|g| query.contract.is_empty() || query.contract.contains(&g.contract))
         .collect();
 
+    let mut machine_words: Vec<(String, usize)> = machine_words.into_iter().collect();
+    machine_words.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let company_missing = query
+        .company
+        .as_deref()
+        .filter(|v| !base.index.deals.iter().any(|d| base.company_matches(d, v)))
+        .map(|v| missing_reason(base, query, v));
+
     let mut conditions = vec![];
     if let Some(o) = owner {
         conditions.push(format!("担当コンサル: {}", o.name));
     }
     if let Some(v) = &query.company {
         let companies: BTreeSet<&str> = rows.iter().map(|r| r.company.as_str()).collect();
-        conditions.push(match companies.len() {
-            0 if !base.index.deals.iter().any(|d| base.company_matches(d, v)) => {
-                format!("会社名か取引名に「{v}」を含む（取引先の一覧に、当たる会社がありません）")
-            }
-            0 => format!("会社名か取引名に「{v}」を含む"),
+        conditions.push(match (companies.len(), &company_missing) {
+            (_, Some(why)) => format!("会社名か取引名に「{v}」を含む（{why}）"),
+            (0, None) => format!("会社名か取引名に「{v}」を含む"),
             _ => format!(
                 "会社名か取引名に「{v}」を含む（{}{}）",
                 companies
@@ -970,6 +1003,8 @@ fn count(
         relaxed: vec![],
         company_applications: None,
         machine_listings,
+        machine_words: machine_words.into_iter().take(5).map(|(w, _)| w).collect(),
+        company_missing,
         applications_at: read_at,
         listings_at: base.index.built_at.clone(),
     }

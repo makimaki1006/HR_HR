@@ -25,6 +25,10 @@ peer: string | null,
  */
 last_action: string | null, 
 /**
+ * 掲載中の求人が 1 件も無い。
+ */
+no_live: boolean, 
+/**
  * この欄に入る理由（「12/3 に手を打ってから 3 週を過ぎても減ったまま」など）。
  */
 reason: string | null, next_action: string | null, expires: string | null, };
