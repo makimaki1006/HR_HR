@@ -196,7 +196,7 @@ async fn 選んだ録画のaiの失敗は三回で終える() {
             bed.first_pass(m).await;
             bed.rescue(m).await;
         }
-        assert_eq!(bed.ai_calls(), 15, "{mode:?}");
+        assert_eq!(bed.ai_calls(), 9, "{mode:?}");
         assert_eq!(
             bed.hold()[13],
             "AI の読み取りに 3 回失敗したため、メモを作れなかった"

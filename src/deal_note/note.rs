@@ -2,6 +2,7 @@
 //! 本番の GAS (`NoteFormat.gs` / `M3Gateway.gs`、2026-12-06 に clasp pull した版) をそのまま移したもの。
 //! プロンプトと出力指示の文は GAS から機械的に書き出した `prompts/*.txt` を使う (一字一句同じ)。
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -9,6 +10,17 @@ use serde_json::{json, Map, Value};
 use unicode_normalization::UnicodeNormalization;
 
 pub const M3_MODEL: &str = "MiniMax-M3";
+/// 考えるうちに出力の上限に達した
+pub const AI_CUT: &str = "出力が上限で切れた(思考が長すぎ)";
+/// 最後まで書いたが JSON が壊れている
+pub const AI_NOT_JSON: &str = "JSONを取り出せない";
+/// 長く待ったあとで応答が途切れた
+pub const AI_BROKEN: &str = "応答が途中で切れた";
+
+/// 1 回に何分もかかる失敗 (同じ頼み方を何度も繰り返さない)
+pub fn ai_slow(err: &str) -> bool {
+    [AI_CUT, AI_BROKEN, AI_NOT_JSON].contains(&err)
+}
 
 const STAGE1_TMPL: &str = include_str!("prompts/stage1.txt");
 const STAGE2_TMPL: &str = include_str!("prompts/stage2.txt");
@@ -273,23 +285,94 @@ pub fn extract_json(text: &str) -> Option<Value> {
     None
 }
 
+/// 少しずつ届く応答 (`data: {...}` の行) を、届いた分から読んでつなぐ。
+/// 読んだ行は捨て、文・終わりの理由・エラーの行だけを持つ
+#[derive(Default)]
+pub struct StreamJoin {
+    /// まだ行の終わりまで届いていない分
+    rest: Vec<u8>,
+    content: String,
+    finish: Option<String>,
+    seen: bool,
+    /// 終わりの理由より前に届いた、最後のエラーの行
+    error: Option<String>,
+    /// `data:` でない行 (1 つの JSON で返るエラーなど)
+    plain: String,
+}
+
+impl StreamJoin {
+    pub fn push(&mut self, chunk: &[u8]) {
+        let mut chunk = chunk;
+        while let Some(i) = chunk.iter().position(|b| *b == b'\n') {
+            self.rest.extend_from_slice(&chunk[..i]);
+            let line = std::mem::take(&mut self.rest);
+            self.line(&String::from_utf8_lossy(&line));
+            chunk = &chunk[i + 1..];
+        }
+        self.rest.extend_from_slice(chunk);
+    }
+
+    fn line(&mut self, line: &str) {
+        let line = line.trim();
+        let Some(data) = line.strip_prefix("data:") else {
+            if !line.is_empty() {
+                self.plain.push_str(line);
+                self.plain.push('\n');
+            }
+            return;
+        };
+        let Ok(event) = serde_json::from_str::<Value>(data.trim()) else {
+            return;
+        };
+        let failed = event.get("error").is_some_and(|e| !e.is_null())
+            || event
+                .pointer("/base_resp/status_code")
+                .and_then(Value::as_i64)
+                .is_some_and(|c| c != 0);
+        if failed && self.finish.is_none() {
+            self.error = Some(event.to_string());
+        }
+        let Some(c) = event.pointer("/choices/0") else {
+            return;
+        };
+        self.seen = true;
+        if let Some(t) = c.pointer("/delta/content").and_then(Value::as_str) {
+            self.content.push_str(t);
+        }
+        if let Some(f) = c.get("finish_reason").and_then(Value::as_str) {
+            self.finish = Some(f.to_string());
+        }
+    }
+
+    /// (まとめて返る形に直した応答, 途中で届いたエラーの行)。`data:` の行が無ければ、届いたまま返す
+    pub fn end(mut self) -> (String, Option<String>) {
+        let rest = std::mem::take(&mut self.rest);
+        self.line(&String::from_utf8_lossy(&rest));
+        if self.seen {
+            let text = json!({"choices": [{
+                "message": {"content": self.content}, "finish_reason": self.finish,
+            }]})
+            .to_string();
+            return (text, self.error);
+        }
+        (self.error.unwrap_or(self.plain), None)
+    }
+}
+
 pub enum Judged {
     Ok(Value),
     Fail {
         err: String,
         /// 次に送る本文。None なら同じ本文でもう一度
         retry_body: Option<String>,
-        /// 日本語以外が混ざったが、それ以外は通った出力 (最後の手段)
-        lang_obj: Option<Value>,
     },
 }
 
 /// `judgeLlmResponse_`
-pub fn judge_response(text: &str, body: &str, keys: &[&str], lang_source: Option<&str>) -> Judged {
+pub fn judge_response(text: &str, body: &str, keys: &[&str]) -> Judged {
     let fail = |err: &str, retry_body: Option<String>| Judged::Fail {
         err: err.into(),
         retry_body,
-        lang_obj: None,
     };
     let Ok(json) = serde_json::from_str::<Value>(text) else {
         return fail("PARSE_RESP", None);
@@ -305,16 +388,10 @@ pub fn judge_response(text: &str, body: &str, keys: &[&str], lang_source: Option
         .and_then(Value::as_str)
         .unwrap_or("");
     let Some(obj) = extract_json(content) else {
-        let cut = choice.get("finish_reason").and_then(Value::as_str) == Some("length");
-        return if cut {
-            fail(
-                "出力が上限で切れた(思考が長すぎ)",
-                Some(format!(
-                    "{body}\n\n【重要】考える過程は書かずに、指定の JSON だけを出力すること。"
-                )),
-            )
-        } else {
-            fail("JSONを取り出せない", None)
+        return match choice.get("finish_reason").and_then(Value::as_str) {
+            Some("length") => fail(AI_CUT, None),
+            Some(_) => fail(AI_NOT_JSON, None),
+            None => fail(AI_BROKEN, None),
         };
     };
     let got: Vec<String> = obj
@@ -340,32 +417,18 @@ pub fn judge_response(text: &str, body: &str, keys: &[&str], lang_source: Option
             )),
         );
     }
-    if let Some(src) = lang_source {
-        let found = foreign_in_note(&obj, src);
-        if !found.is_empty() {
-            return Judged::Fail {
-                err: format!(
-                    "日本語以外が混入({})",
-                    found
-                        .iter()
-                        .take(3)
-                        .map(|f| format!("{}:{}", f.label, f.frag))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                ),
-                retry_body: Some(format!("{body}{}", foreign_retry_note(&found))),
-                lang_obj: Some(obj),
-            };
-        }
-    }
     Judged::Ok(obj)
 }
 
-/// MiniMax に送る JSON (GAS の `callM3_` と同じ。思考の指定は送らない)
+/// 出力の上限 (考える部分を含む)。GAS と同じ 24,000 では、考える部分が 25,000 を超えて切れる録画があった (2026-12-27 計測)
+const M3_MAX_TOKENS: u32 = 64000;
+
+/// MiniMax に送る JSON。長い応答の途中で接続が切れないよう、少しずつ受け取る (stream)。思考の指定は送らない
 pub fn m3_payload(content: &str) -> Value {
     json!({
         "model": M3_MODEL,
-        "max_tokens": 24000,
+        "max_tokens": M3_MAX_TOKENS,
+        "stream": true,
         "temperature": 0.0,
         "messages": [{"role": "user", "content": content}],
         "response_format": {"type": "json_object"},
@@ -374,6 +437,7 @@ pub fn m3_payload(content: &str) -> Value {
 
 // ─── 日本語以外の混入 (2026-11-09 に GAS へ足されたもの) ─────────────
 
+/// 英字のままでよい語 (小文字で比べる)
 const LANG_ALLOWED_WORDS: &[&str] = &[
     "indeed",
     "hubspot",
@@ -414,60 +478,288 @@ const LANG_ALLOWED_WORDS: &[&str] = &[
     "teams",
     "slack",
     "chatwork",
+    // 略語・媒体名・一般的なサービス名 (2026-12-27 追加)
+    "ai",
+    "hr",
+    "it",
+    "pc",
+    "hp",
+    "lp",
+    "pr",
+    "dm",
+    "cm",
+    "tv",
+    "cc",
+    "fb",
+    "id",
+    "qr",
+    "km",
+    "kg",
+    "mb",
+    "cv",
+    "cvr",
+    "ctr",
+    "cpa",
+    "cpc",
+    "pv",
+    "uu",
+    "roi",
+    "ng",
+    "ok",
+    "go",
+    "stop",
+    "mtg",
+    "tel",
+    "fax",
+    "faq",
+    "pdca",
+    "ojt",
+    "dx",
+    "rpa",
+    "ats",
+    "erp",
+    "sfa",
+    "ses",
+    "oem",
+    "odm",
+    "iot",
+    "led",
+    "nc",
+    "cnc",
+    "cad",
+    "cam",
+    "dtp",
+    "ec",
+    "ux",
+    "ui",
+    "gw",
+    "pl",
+    "bs",
+    "vs",
+    "npo",
+    "btob",
+    "btoc",
+    "spi",
+    "toeic",
+    "jlpt",
+    "api",
+    "app",
+    "sa",
+    "seo",
+    "meo",
+    "standard",
+    "premium",
+    "trial",
+    "light",
+    "basic",
+    "sponsored",
+    "offer",
+    "direct",
+    "scout",
+    "box",
+    "job",
+    "jobs",
+    "work",
+    "next",
+    "air",
+    "plex",
+    "search",
+    "ads",
+    "driver",
+    "drive",
+    "meet",
+    "map",
+    "maps",
+    "form",
+    "forms",
+    "max",
+    "com",
+    "jp",
+    "co",
+    "net",
+    "www",
+    "outlook",
+    "word",
+    "powerpoint",
+    "wordpress",
+    "cloudsign",
+    "docusign",
+    "smarthr",
+    "salesforce",
+    "freee",
+    "sansan",
+    "notion",
+    "trello",
+    "canva",
+    "figma",
+    "chatgpt",
+    "gemini",
+    "copilot",
+    "openai",
+    "microsoft",
+    "apple",
+    "iphone",
+    "android",
+    "windows",
+    "mac",
+    "amazon",
+    "aws",
+    "twitter",
+    "threads",
+    "townwork",
+    "mynavi",
+    "rikunabi",
+    "recruit",
+    "openwork",
+    "stanby",
+    "timee",
+    "dip",
+    "adecco",
+    "jac",
+    "cookbiz",
+    "green",
+    "findout",
+    "hirect",
+    "hatena",
+    "indeedplus",
+    "ambi",
+    "techno",
+    "pasona",
+    "manpower",
+    "randstad",
+    "white",
+    "blue",
+    "corner",
+    "licroji",
 ];
-const LANG_SIMPLIFIED_ONLY: &str = "这个们为说对时过还吗让给开发见现观关从么样机间问题应该别实种经办总须户买无协话语请认识谢订记讨论设计达进运动车软单业务员产价优势复习质评钱银长门阳际标线级约热术议导众战听觉读";
 static FOREIGN_SCRIPT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[\x{1100}-\x{11FF}\x{3130}-\x{318F}\x{A960}-\x{A97F}\x{AC00}-\x{D7FF}\x{0400}-\x{04FF}\x{0E00}-\x{0E7F}\x{0600}-\x{06FF}\x{0900}-\x{097F}\x{00C0}-\x{00D6}\x{00D8}-\x{00F6}\x{00F8}-\x{024F}]").unwrap()
 });
+// アクセント付きのラテン文字・キリル文字を含む語 (人名・会社名のことがある)
+static NAME_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\p{Latin}\p{Cyrillic}]+").unwrap());
 static URL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://\S+").unwrap());
 // JS の \w は ASCII だけ
 static MAIL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z0-9_.+-]+@[A-Za-z0-9_.-]+").unwrap());
 static WORD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z]+").unwrap());
 
-/// 文章に日本語以外が混ざっていれば、その一部を返す (`findForeign_`)
-pub fn find_foreign(text: &str, source: &str) -> Option<String> {
-    if let Some(m) = FOREIGN_SCRIPT.find(text) {
-        return Some(m.as_str().to_string());
+// 日本の字だけで書かれた中国語の語
+static ZH_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"公司|或是|搭理|没有|以及|而且|如果|可以|之后|流程|情况|制造|其他|并且|因此|你")
+        .unwrap()
+});
+// 「〜是」。直後が 正・非・認 なら日本語 (是正・是非・是認)
+static ZH_SHI_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[不都的就也但而]是").unwrap());
+
+/// 混ざった語。sure = 日本語の文には出ない字・語 (作り直しても同じなら載せない)。
+/// sure でない英字は、本物のサービス名のことがある
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mixed {
+    pub frag: String,
+    pub sure: bool,
+}
+
+/// 同じ語は 1 回だけ載せる
+fn add_mixed(out: &mut Vec<Mixed>, frag: &str, sure: bool) {
+    if !out.iter().any(|m| m.frag == frag) {
+        out.push(Mixed {
+            frag: frag.to_string(),
+            sure,
+        });
     }
-    if let Some(c) = text.chars().find(|c| LANG_SIMPLIFIED_ONLY.contains(*c)) {
-        return Some(c.to_string());
+}
+
+/// 文章に混ざった日本語以外を全部返す (同じ語は 1 回)
+pub fn mixed_words(text: &str, source: &str) -> Vec<Mixed> {
+    let t: String = text.nfkc().collect();
+    let src: String = source.nfkc().collect();
+    let src_lower = src.to_lowercase();
+    // 短い語は、別の語の一部に当たらないように語ごとに比べる
+    let src_words: HashSet<&str> = WORD_RE.find_iter(&src_lower).map(|m| m.as_str()).collect();
+    let mut out: Vec<Mixed> = Vec::new();
+    // a. 日本語に無い字。アクセント付きのラテン文字・キリル文字は、同じ語が原文にあれば残す (ほかの字は原文にあっても混ざり)
+    let src_names: HashSet<&str> = NAME_RE.find_iter(&src_lower).map(|m| m.as_str()).collect();
+    let kept = NAME_RE.replace_all(&t, |c: &regex::Captures| {
+        if src_names.contains(c[0].to_lowercase().as_str()) {
+            String::new()
+        } else {
+            c[0].to_string()
+        }
+    });
+    for m in FOREIGN_SCRIPT.find_iter(&kept) {
+        add_mixed(&mut out, m.as_str(), true);
     }
-    let src = source.to_lowercase();
-    let bare = URL_RE.replace_all(text, " ");
+    // b. CP932 で表せない漢字
+    for c in t.chars() {
+        if !('\u{3400}'..='\u{9FFF}').contains(&c) || src.contains(c) {
+            continue;
+        }
+        let mut buf = [0u8; 4];
+        let one: &str = c.encode_utf8(&mut buf);
+        if encoding_rs::SHIFT_JIS.encode(one).2 {
+            add_mixed(&mut out, one, true);
+        }
+    }
+    // c. 日本の字だけで書かれた中国語の語
+    for m in ZH_WORD_RE.find_iter(&t) {
+        if !src.contains(m.as_str()) {
+            add_mixed(&mut out, m.as_str(), true);
+        }
+    }
+    for m in ZH_SHI_RE.find_iter(&t) {
+        let after = t.get(m.end()..).unwrap_or("");
+        if matches!(after.chars().next(), Some('正' | '非' | '認')) {
+            continue;
+        }
+        if !src.contains(m.as_str()) {
+            add_mixed(&mut out, m.as_str(), true);
+        }
+    }
+    // d. 意味の無い英字 (URL とメールアドレスは除く)
+    let bare = URL_RE.replace_all(&t, " ");
     let bare = MAIL_RE.replace_all(&bare, " ");
     for m in WORD_RE.find_iter(&bare) {
         let w = m.as_str();
-        if w.len() < 4 || !w.starts_with(|c: char| c.is_ascii_lowercase()) {
+        if w.len() < 2 {
             continue;
         }
         let lower = w.to_lowercase();
-        if LANG_ALLOWED_WORDS.contains(&lower.as_str()) || src.contains(&lower) {
+        let in_source =
+            src_words.contains(lower.as_str()) || (w.len() >= 4 && src_lower.contains(&lower));
+        if in_source || LANG_ALLOWED_WORDS.contains(&lower.as_str()) {
             continue;
         }
-        return Some(w.to_string());
+        let sure = w.len() >= 4 && w.starts_with(|c: char| c.is_ascii_lowercase());
+        add_mixed(&mut out, w, sure);
     }
-    None
+    out
+}
+
+/// 文章に日本語以外が混ざっていれば、その一部を返す (`findForeign_`)
+pub fn find_foreign(text: &str, source: &str) -> Option<String> {
+    let found = mixed_words(text, source);
+    found
+        .iter()
+        .find(|m| m.sure)
+        .or_else(|| found.first())
+        .map(|m| m.frag.clone())
 }
 
 pub struct Foreign {
     pub key: &'static str,
     pub label: &'static str,
-    pub frag: String,
+    pub kind: Kind,
+    pub mixed: Vec<Mixed>,
+    /// 〇×項目の判定。作り直した文が判定と食い違わないように渡す
+    pub mark: String,
 }
 
-/// 後段の出力のうち LLM が書いた文 (text 項目・mark の naiyou・customer_name) を検査する
+/// 後段の出力のうち LLM が書いた文 (text 項目・mark の naiyou) を検査する
 pub fn foreign_in_note(out: &Value, transcript: &str) -> Vec<Foreign> {
     let mut found = Vec::new();
     if !out.is_object() {
         return found;
-    }
-    if let Some(f) = find_foreign(&js_str(out.get("customer_name")), transcript) {
-        found.push(Foreign {
-            key: "customer_name",
-            label: "顧客",
-            frag: f,
-        });
     }
     for &(key, label, kind) in FIELDS {
         let text = match kind {
@@ -478,27 +770,119 @@ pub fn foreign_in_note(out: &Value, transcript: &str) -> Vec<Foreign> {
             },
             Kind::Head => continue,
         };
-        if let Some(f) = find_foreign(&text, transcript) {
+        let mixed = mixed_words(&text, transcript);
+        if !mixed.is_empty() {
             found.push(Foreign {
                 key,
                 label,
-                frag: f,
+                kind,
+                mixed,
+                mark: js_str(out.get(key).and_then(|v| v.get("mark"))),
             });
         }
     }
     found
 }
 
-pub fn foreign_retry_note(found: &[Foreign]) -> String {
-    let ex = found
-        .iter()
-        .take(3)
-        .map(|x| format!("「{}」({})", x.frag, x.label))
-        .collect::<Vec<_>>()
-        .join("、");
-    format!(
-        "\n\n【やり直し】前回の出力に日本語以外の文字や語が混ざっていた。例: {ex}。説明の文はすべて自然な日本語で書くこと。中国語・韓国語・英語の語を混ぜない。英字は文字起こしに出てくる社名・媒体名だけ使ってよい。quote は文字起こし本文の逐語のまま。"
-    )
+static MARK_HEAD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*「?(?:〇|×|不明)」?\s*[。．.:：、]\s*").unwrap());
+
+/// 2 つ以上の項目に出てくる英字 (大文字で始まる語)。崩れた英字はほぼ 1 か所だけなので、本物の名前とみなす
+pub fn repeated_words(out: &Value, source: &str) -> Vec<String> {
+    let mut seen: Vec<(String, usize)> = Vec::new();
+    for f in foreign_in_note(out, source) {
+        let mut here: Vec<String> = f
+            .mixed
+            .iter()
+            .filter(|m| !m.sure && m.frag.starts_with(|c: char| c.is_ascii_uppercase()))
+            .map(|m| m.frag.to_lowercase())
+            .collect();
+        here.sort_unstable();
+        here.dedup();
+        for w in here {
+            match seen.iter_mut().find(|(s, _)| *s == w) {
+                Some((_, n)) => *n += 1,
+                None => seen.push((w, 1)),
+            }
+        }
+    }
+    seen.into_iter()
+        .filter(|(_, n)| *n >= 2)
+        .map(|(w, _)| w)
+        .collect()
+}
+
+/// 混ざった項目だけを書き直させる本文 (body = 後段に送った本文)
+pub fn redo_body(body: &str, found: &[Foreign]) -> String {
+    let mut s = String::from(body);
+    s.push_str(
+        "\n\n【作り直し】前回の出力では、次の項目に中国語・韓国語の字や、意味の無い英字が混ざっていた。今回は次のキーだけの JSON を出力する。ほかのキーは出力しない。値はどれも文字列。\n説明の文は自然な日本語だけで書く。英字は、文字起こしに出てくる会社名・サービス名・略語だけ使ってよい。その話が出ていなければ空文字にする。\nキーが 1 つでも、文だけを書かずに必ず { } の JSON で出力する。\n{\n",
+    );
+    for x in found {
+        // 混ざった語そのものは書かない (まねさせないため)
+        let mut tail = String::new();
+        if x.kind == Kind::Mark {
+            tail = format!(
+                " の判定が「{}」になる理由を1〜2文で。判定の記号と発言の引用は書かない",
+                x.mark
+            );
+        }
+        s.push_str(&format!(
+            "  \"{}\": \"string\"  // {}{}\n",
+            x.key, x.label, tail
+        ));
+    }
+    s.push('}');
+    s
+}
+
+/// 作り直した項目を取り込む。きれいになった項目は置き換える。返すのは、2 回とも同じに出た英字 (本物の名前とみなす語)
+pub fn take_redo(out: &mut Value, redo: &Value, found: &[Foreign], source: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let Some(obj) = out.as_object_mut() else {
+        return names;
+    };
+    for x in found {
+        let new_text = match redo.get(x.key) {
+            Some(v) if v.is_object() => js_str(v.get("naiyou")),
+            Some(v) => js_str(Some(v)),
+            None => String::new(),
+        };
+        // 判定の記号を書き写していたら外す
+        let new_text = match x.kind {
+            Kind::Mark => MARK_HEAD.replace(&new_text, "").into_owned(),
+            _ => new_text,
+        };
+        if new_text.trim().is_empty() {
+            continue;
+        }
+        let mixed = mixed_words(&new_text, source);
+        // 前回と同じ英字だけなら本物の名前とみなす
+        let same = !mixed.is_empty()
+            && mixed
+                .iter()
+                .all(|m| !m.sure && x.mixed.iter().any(|p| p.frag.eq_ignore_ascii_case(&m.frag)));
+        if !mixed.is_empty() && !same {
+            continue;
+        }
+        match x.kind {
+            Kind::Mark => {
+                if let Some(Value::Object(m)) = obj.get_mut(x.key) {
+                    m.insert("naiyou".into(), json!(new_text));
+                }
+            }
+            Kind::Text => {
+                obj.insert(x.key.into(), json!(new_text));
+            }
+            Kind::Head => {}
+        }
+        for m in &mixed {
+            if !names.iter().any(|n| n.eq_ignore_ascii_case(&m.frag)) {
+                names.push(m.frag.clone());
+            }
+        }
+    }
+    names
 }
 
 /// 書き込む直前の最後の関門。混ざった項目はその項目だけ空にし、外した項目のラベルを返す (`dropForeign_`)
@@ -507,9 +891,7 @@ pub fn drop_foreign(out: &mut Value, transcript: &str) -> Vec<String> {
     let mut dropped = Vec::new();
     for x in found {
         if let Some(obj) = out.as_object_mut() {
-            if x.key == "customer_name" {
-                obj.insert("customer_name".into(), json!(""));
-            } else if let Some(Value::Object(m)) = obj.get_mut(x.key) {
+            if let Some(Value::Object(m)) = obj.get_mut(x.key) {
                 m.insert("naiyou".into(), json!(""));
             } else {
                 obj.insert(x.key.into(), json!(""));
@@ -770,4 +1152,99 @@ pub fn stage1_for_sheet(s1: &Value) -> String {
         "corrections": corrections,
     }))
     .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sure(frag: &str) -> Mixed {
+        Mixed {
+            frag: frag.into(),
+            sure: true,
+        }
+    }
+
+    fn maybe(frag: &str) -> Mixed {
+        Mixed {
+            frag: frag.into(),
+            sure: false,
+        }
+    }
+
+    #[test]
+    fn 少しずつ届く応答をどこで切れてもつなぐ() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"架空の\"}}]}\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"会話\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]";
+        for size in [1, 7, 4096] {
+            let mut s = StreamJoin::default();
+            sse.as_bytes().chunks(size).for_each(|c| s.push(c));
+            let (text, error) = s.end();
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["choices"][0]["message"]["content"], "架空の会話");
+            assert_eq!(v["choices"][0]["finish_reason"], "stop");
+            assert_eq!(error, None);
+        }
+        // まとめて返るエラーはそのまま
+        let mut s = StreamJoin::default();
+        s.push(b"{\"error\":{}}");
+        assert_eq!(s.end(), ("{\"error\":{}}\n".to_string(), None));
+    }
+
+    #[test]
+    fn 混ざった語を見つける() {
+        assert_eq!(mixed_words("グループ公司在の担当", ""), vec![sure("公司")]);
+        assert_eq!(mixed_words("高い或是予算", ""), vec![sure("或是")]);
+        assert_eq!(mixed_words("掲載Svcceき", ""), vec![maybe("Svcce")]);
+        assert_eq!(mixed_words("円_REST", ""), vec![maybe("REST")]);
+        assert_eq!(mixed_words("比较する", ""), vec![sure("较")]);
+        assert_eq!(mixed_words("社内回UJ", ""), vec![maybe("UJ")]);
+    }
+
+    #[test]
+    fn 混ざっていない文は見つけられない() {
+        assert!(mixed_words("IndeedとnoteとZoomを利用", "").is_empty());
+        assert!(mixed_words("東京都是正の指導", "").is_empty());
+        assert!(mixed_words("目的是認", "").is_empty());
+        assert!(mixed_words("髙橋様・山﨑様", "").is_empty());
+        assert!(mixed_words("Kazamidori社の案件", "文字起こしに kazamidori がある").is_empty());
+        // 参加者名・会社名などにそのままある語は残す。無い語・一部だけ同じ語は混ざり
+        assert!(mixed_words("Zoëlla様とЛира社", "参加者 ZOËLLA / Лира").is_empty());
+        assert_eq!(mixed_words("Zoë様", "参加者 Zoëlla"), vec![sure("ë")]);
+    }
+
+    #[test]
+    fn 作り直した項目を取り込む() {
+        // きれいになった項目は置き換わる (Mark は naiyou だけ)
+        let mut out = json!({
+            "kadai": "掲載Svcceきの課題",
+            "d_iine": {"mark": "〇", "naiyou": "高い或是予算の話", "quote": "予算の話"},
+        });
+        let found = foreign_in_note(&out, "");
+        let redo = json!({
+            "kadai": "掲載媒体の課題",
+            "d_iine": {"naiyou": "予算の話"},
+        });
+        assert!(take_redo(&mut out, &redo, &found, "").is_empty());
+        assert_eq!(out["kadai"], json!("掲載媒体の課題"));
+        assert_eq!(out["d_iine"]["naiyou"], json!("予算の話"));
+        assert_eq!(out["d_iine"]["mark"], json!("〇"));
+        assert_eq!(out["d_iine"]["quote"], json!("予算の話"));
+
+        // 同じ英字が 2 回出たら本物の名前として採る
+        let mut out = json!({"kadai": "掲載Svcceきの課題"});
+        let found = foreign_in_note(&out, "");
+        let redo = json!({"kadai": "Svcce掲載の課題"});
+        assert_eq!(
+            take_redo(&mut out, &redo, &found, ""),
+            vec!["Svcce".to_string()]
+        );
+        assert_eq!(out["kadai"], json!("Svcce掲載の課題"));
+
+        // 別の英字なら元のまま
+        let mut out = json!({"kadai": "掲載Svcceきの課題"});
+        let found = foreign_in_note(&out, "");
+        let redo = json!({"kadai": "Hoshino掲載の課題"});
+        assert!(take_redo(&mut out, &redo, &found, "").is_empty());
+        assert_eq!(out["kadai"], json!("掲載Svcceきの課題"));
+    }
 }

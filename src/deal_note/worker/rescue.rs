@@ -9,6 +9,7 @@
 //!   (アプリが止まっていて遅れても、必ず 1 回は拾い直してから終える)。
 //! - AI の読み取りまで進んで失敗した録画だけは、`AI_WAITS_MIN` の間を空けて 1 録画 3 回まで。
 //!   MiniMax の枠の上限 (429) は回数に数えず、枠が戻るまで待つ (その間は 24 時間を過ぎても終えない)。
+//!   録画から 24 時間が過ぎていても、AI の失敗で終えるのは 2 回試してから。
 //! - 対象と回数は状態シートのタブ `hrhr_rescue` に置く。対象は行列と done (読むだけのときは `hrhr_dryrun`) から
 //!   毎回見つけるので、1 回目の直後に落ちても漏れない。
 //! - 1 回目とは別の流れで 1 本ずつ動く。1 回目が動いている間は次の録画を始めない。
@@ -53,6 +54,8 @@ const REGISTER_HOURS: i64 = 48;
 /// 拾い直しで AI の読み取りを試すまでに空ける分 (前の失敗から)。並びの数が 1 録画の上限の回数。
 /// 文字起こし無し・保留から進んだ録画の 1 回目は、AI の失敗のあとではないので待たない
 const AI_WAITS_MIN: [i64; 3] = [60, 240, 720];
+/// AI の失敗で終える前に、期限が来ていても試す回数
+const AI_MIN_TRIES: usize = 2;
 /// 結果が残らなかった回を、AI の回数から戻す上限 (1 録画)
 const AI_BACK_MAX: usize = 3;
 /// AI は読めたが、メモの送信を確かめられなかった
@@ -927,7 +930,9 @@ impl Ctx {
                 .await
                 .map_or(true, |m| m.contains_key(&item.uuid));
         let used_up = r.ai_tries >= AI_WAITS_MIN.len();
-        if !(r.over(now) || used_up) || sending || r.last_status == AI_WAIT {
+        // AI を 1 回しか試せていないものは、期限が来ていてももう 1 回試す
+        let once_more = ai_failed(&status) && r.ai_tries < AI_MIN_TRIES;
+        if !(r.over(now) || used_up) || once_more || sending || r.last_status == AI_WAIT {
             self.save_row(r).await?;
             return Ok(None);
         }
