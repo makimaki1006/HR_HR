@@ -1,6 +1,6 @@
 //! 拾い直し (救済) を、偽のシート・Zoom・HubSpot・MiniMax につないで通しで確かめる。値はすべて架空。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,7 +40,13 @@ struct World {
     mails: HashMap<String, String>,
     /// (取引ID, 本文)
     notes: Vec<(String, String)>,
+    /// 取引 → 関連する会社 (名前, 主の会社か)。会社の ID は並びの番号
+    companies: HashMap<String, Vec<(String, bool)>>,
     ai_ok: bool,
+    /// 先に返す応答 (文, 終わり方)。無くなったら `ai_ok` のとおり
+    ai_script: VecDeque<(String, &'static str)>,
+    /// 届いた頼みの本文
+    ai_asked: Vec<String>,
     /// MiniMax の枠を使い切っている (429)
     ai_used_up: bool,
     /// あと何回読めたら枠を使い切るか
@@ -219,6 +225,17 @@ impl World {
                         json!({"results": self.mails.keys().filter(|d| *d == deal)
                             .map(|d| json!({"toObjectId": d})).collect::<Vec<_>>()})
                     }
+                    ["crm", "v4", "objects", "deals", deal, "associations", "companies"] => {
+                        let of = self.companies.get(*deal).cloned().unwrap_or_default();
+                        json!({"results": of.iter().enumerate().map(|(i, (_, primary))| {
+                            let label = if *primary { json!("Primary") } else { Value::Null };
+                            json!({"toObjectId": i + 1, "associationTypes": [{"label": label}]})
+                        }).collect::<Vec<_>>()})
+                    }
+                    ["crm", "v3", "objects", "companies", id] => {
+                        let i = id.parse::<usize>().unwrap() - 1;
+                        json!({"id": id, "properties": {"name": self.companies[DEAL][i].0}})
+                    }
                     ["crm", "v3", "objects", "notes", id] => {
                         let d = &self.notes[id.parse::<usize>().unwrap() - 1].0;
                         json!({"id": id, "associations": {"deals": {"results": [{"id": d}]}}})
@@ -268,12 +285,27 @@ async fn serve(State(w): State<Shared>, method: Method, uri: Uri, body: Bytes) -
                 .flat_map(|s| s.keys())
                 .map(|k| (k.to_string(), json!("")))
                 .collect();
-            let text = if w.ai_ok {
-                Value::Object(out).to_string()
-            } else {
-                "読み取れません".into()
+            let asked = body["messages"][0]["content"].as_str().unwrap();
+            w.ai_asked.push(asked.to_string());
+            let (text, end) = match w.ai_script.pop_front() {
+                Some(x) => x,
+                None if w.ai_ok => (Value::Object(out).to_string(), "stop"),
+                None => ("読み取れません".into(), "stop"),
             };
-            return Json(json!({"choices": [{"message": {"content": text}}]})).into_response();
+            // 少しずつ届く形
+            let half = text.chars().count() / 2;
+            let parts: [String; 2] = [
+                text.chars().take(half).collect(),
+                text.chars().skip(half).collect(),
+            ];
+            let mut sse = String::new();
+            for p in parts {
+                let c = json!({"choices": [{"delta": {"content": p}}]});
+                sse += &format!("data: {c}\n\n");
+            }
+            let c = json!({"choices": [{"delta": {}, "finish_reason": end}]});
+            sse += &format!("data: {c}\n\ndata: [DONE]\n");
+            return sse.into_response();
         }
         if let Some(uuid) = path.strip_prefix("/vtt/") {
             return w.recordings[uuid].3.clone().unwrap().into_response();
@@ -610,19 +642,19 @@ async fn aiの失敗は一回目も拾い直しも三回まで() {
         }
     }
     let q = bed.row(sheet::REC_QUEUE);
-    assert_eq!((q[5].as_str(), q[6].as_str()), ("stage1_failed", "3"));
-    assert_eq!(bed.ai_calls(), 15);
+    assert_eq!((q[5].as_str(), q[6].as_str()), ("extract_failed", "3"));
+    assert_eq!(bed.ai_calls(), 9);
     bed.rescue(5).await;
     assert_eq!(bed.rescue(66).await, 1);
     let q = bed.row(sheet::REC_QUEUE);
     assert_eq!(
         (q[5].as_str(), q[6].as_str()),
-        ("stage1_failed", "3"),
+        ("extract_failed", "3"),
         "1 回目に拾われない"
     );
     assert!(bed.row(sheet::RESCUE)[8].starts_with("AI の読み取りに失敗"));
 
-    assert_eq!(bed.ai_calls(), 20);
+    assert_eq!(bed.ai_calls(), 12);
 
     // 前の失敗から 4 時間、その次は 12 時間空ける
     let mut at = Vec::new();
@@ -632,7 +664,7 @@ async fn aiの失敗は一回目も拾い直しも三回まで() {
         }
     }
     assert_eq!(at, [306, 1026]);
-    assert_eq!(bed.ai_calls(), 30, "拾い直しは 5 回 × 3");
+    assert_eq!(bed.ai_calls(), 18, "拾い直しは 3 回 × 3");
     let r = bed.row(sheet::RESCUE);
     assert_eq!((r[5].as_str(), r[12].as_str()), ("3", "3"));
     assert!(r[11].starts_with("AI の読み取りを 3回拾い直しても拾えなかった: AI の読み取りに失敗"));
@@ -1074,7 +1106,7 @@ async fn 文字起こしが無い間と保留の間はaiを呼ばず後で読め
         }
     }
     assert_eq!(at, [6, 10, 22]);
-    assert_eq!(bed.ai_calls(), 15);
+    assert_eq!(bed.ai_calls(), 9);
 
     let bed = Bed::new(Mode::Live).await;
     bed.transcript(UUID);
@@ -1423,4 +1455,136 @@ fn 四二九の見分け() {
     assert_eq!(ai_limited(200, &body(1002)), Some(false));
     assert_eq!(ai_limited(200, &body(0)), None);
     assert_eq!(ai_limited(500, "x"), None);
+}
+
+/// 後段の答え。`set` の項目だけ中身を入れる
+fn answer(set: &[(&str, Value)]) -> String {
+    let mut out: serde_json::Map<String, Value> = Stage::Two
+        .keys()
+        .iter()
+        .map(|k| (k.to_string(), json!("")))
+        .collect();
+    for (k, v) in set {
+        out.insert(k.to_string(), v.clone());
+    }
+    Value::Object(out).to_string()
+}
+
+async fn note_of(script: Vec<(String, &'static str)>, companies: &[(&str, bool)]) -> (Bed, String) {
+    let bed = Bed::new(Mode::Live).await;
+    bed.transcript(UUID);
+    {
+        let mut w = bed.w.lock().unwrap();
+        w.ai_script = script.into();
+        let of = companies.iter().map(|(n, p)| (n.to_string(), *p)).collect();
+        w.companies.insert(DEAL.into(), of);
+    }
+    bed.first_pass(0).await;
+    let html = bed.w.lock().unwrap().notes[0].1.clone();
+    (bed, html)
+}
+
+fn stage1_ok() -> (String, &'static str) {
+    let keys = Stage::One.keys();
+    let out: serde_json::Map<String, Value> =
+        keys.iter().map(|k| (k.to_string(), json!(""))).collect();
+    (Value::Object(out).to_string(), "stop")
+}
+
+#[tokio::test]
+async fn 見出しの顧客は取引の会社名で決まらなければ取引名() {
+    let two = |name: &str| (answer(&[("customer_name", json!(name))]), "stop");
+    let script = || vec![stage1_ok(), two("聞き間違いの社名")];
+    let deal = {
+        let (bed, html) = note_of(script(), &[("架空物流株式会社", false)]).await;
+        assert!(html.contains("／顧客 架空物流株式会社</b>"), "{html}");
+        let w = bed.w.lock().unwrap();
+        w.deals[DEAL]["dealname"].as_str().unwrap().to_string()
+    };
+    let (_, html) = note_of(script(), &[("架空A", false), ("架空B", true)]).await;
+    assert!(html.contains("／顧客 架空B</b>"), "主の会社: {html}");
+    for companies in [&[][..], &[("架空A", false), ("架空B", false)][..]] {
+        let (_, html) = note_of(script(), companies).await;
+        assert!(html.contains(&format!("／顧客 {deal}</b>")), "{html}");
+    }
+}
+
+#[tokio::test]
+async fn 日本語以外が混ざった項目だけ作り直し直らなければ載せない() {
+    let two = answer(&[
+        ("kadai", json!("応募が少なく比较している")),
+        ("hankyou", json!("月に2名ほど応募がある")),
+        ("haikei", json!("欠員の补充")),
+        ("saiyou_shuhou", json!("Kazamidoriを利用")),
+        ("kenen", json!("Hoshinoboとの違い")),
+        ("ai_shokan", json!("Hoshinoboと比べて決める")),
+        (
+            "d_iine",
+            json!({"mark": "〇", "naiyou": "提案に兴味", "quote": "人が足りなくて困っています。"}),
+        ),
+    ]);
+    let redo = |kadai: &str, haikei: &str, shuhou: &str| {
+        let v = json!({"kadai": kadai, "haikei": haikei, "saiyou_shuhou": shuhou,
+            "d_iine": "〇。提案に関心を示した"});
+        (v.to_string(), "stop")
+    };
+    let script = vec![
+        stage1_ok(),
+        (two, "stop"),
+        redo("応募が少なく比べている", "欠員の补充", "Kazamidoriを利用中"),
+        (json!({"haikei": "欠員の补充"}).to_string(), "stop"),
+    ];
+    let (bed, html) = note_of(script, &[]).await;
+    assert!(html.contains("課題：応募が少なく比べている"), "{html}");
+    assert!(html.contains("反響：月に2名ほど応募がある"));
+    assert!(html.contains("採用手法：Kazamidoriを利用中"), "{html}");
+    assert!(html.contains("<b>〇</b>　提案に関心を示した"), "{html}");
+    assert!(html.contains("懸念：Hoshinoboとの違い"), "{html}");
+    assert!(html.contains("募集背景：</p>"), "{html}");
+    assert!(html.contains("載せていない項目: 募集背景<"), "{html}");
+    let w = bed.w.lock().unwrap();
+    assert_eq!(w.ai_asked.len(), 5, "前段・後段・作り直し 3 回");
+    let last = w.ai_asked[3].split("【作り直し】").nth(1).unwrap();
+    assert!(last.contains("haikei") && !last.contains("kadai"), "{last}");
+}
+
+#[tokio::test]
+async fn 前段が上限で切れたら同じ頼みを繰り返さず後段だけで読む() {
+    let script = vec![
+        ("<think>長い".to_string(), "length"),
+        (answer(&[("kadai", json!("応募が少ない"))]), "stop"),
+    ];
+    let (bed, html) = note_of(script, &[]).await;
+    assert!(html.contains("課題：応募が少ない"), "{html}");
+    assert_eq!(bed.ai_calls(), 2);
+    assert_eq!(bed.row(sheet::DONE)[7], "ok");
+}
+
+#[tokio::test]
+async fn aiを一回しか試せていない録画は期限を過ぎてももう一回試す() {
+    let bed = Bed::new(Mode::Live).await;
+    bed.first_pass(0).await;
+    bed.rescue(0).await;
+    bed.transcript(UUID);
+    bed.w.lock().unwrap().ai_ok = false;
+    assert_eq!(bed.rescue(40 * 60).await, 1);
+    // 前の失敗から 4 時間空ける
+    let r = bed.row(sheet::RESCUE);
+    assert_eq!((r[12].as_str(), r[10].as_str()), ("1", ""), "まだ終えない");
+    assert_eq!(bed.rescue(44 * 60 + 10).await, 1);
+    assert!(!bed.row(sheet::RESCUE)[10].is_empty(), "2 回で終える");
+
+    // 終えた行の K・L・N・Q 列を空に、M 列を 1 に戻すと、もう 1 回だけ試す
+    let reopen = || {
+        let mut w = bed.w.lock().unwrap();
+        w.put("'hrhr_rescue'!K2", &[json!(["", "", 1, ""])]);
+        w.put("'hrhr_rescue'!Q2", &[json!([""])]);
+    };
+    reopen();
+    assert_eq!(bed.rescue(50 * 60).await, 1);
+    assert_eq!(bed.rescue(90 * 60).await, 0);
+    reopen();
+    bed.w.lock().unwrap().ai_ok = true;
+    assert_eq!(bed.rescue(91 * 60).await, 1);
+    assert_eq!(bed.notes(), [DEAL]);
 }

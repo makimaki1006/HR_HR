@@ -36,7 +36,12 @@ const DONE_MAX_ATTEMPTS: i64 = 3;
 const RELINK_MAX_TIMES: i64 = 1;
 const BACKLOG_WARN: usize = 100;
 const MAPPING_CHUNK: usize = 150;
-const M3_MAX_RETRIES: u32 = 5;
+const M3_MAX_RETRIES: usize = 5;
+/// 1 回の応答を待つ長さ。計測では長いもので 7 分ほど
+const M3_TIMEOUT: Duration = Duration::from_secs(900);
+/// 日本語以外が混ざった項目を作り直させる回数と、1 回の中で聞き直す回数
+const REDO_TRIES: usize = 3;
+const REDO_ASKS: usize = 2;
 const NOTE_CHECK_WAIT: &str = "note_check_wait";
 const NOTE_WRITE_PENDING: &str = "note_write_pending";
 const NOTE_WRITE_REVIEW: &str = "note_write_review";
@@ -324,30 +329,48 @@ impl Ctx {
     }
 
     /// (出力, 最後の失敗の理由)。枠の上限なら理由は `AI_WAIT`
-    async fn call_m3(
+    async fn call_m3(&self, stage: Stage, body: String) -> (Option<Value>, String) {
+        // 前段は 1 回切れたら飛ばして後段に進む
+        let slow_tries = if stage == Stage::One { 1 } else { 2 };
+        self.ask_m3(&stage.keys(), body, M3_MAX_RETRIES, slow_tries)
+            .await
+    }
+
+    /// `keys` の JSON を `tries` 回まで頼む。
+    /// 上限で切れる・途中で途切れる・JSON が壊れる失敗は 1 回に何分もかかるので、`slow_tries` 回で止める
+    async fn ask_m3(
         &self,
-        stage: Stage,
+        keys: &[&str],
         body: String,
-        lang_source: Option<&str>,
+        tries: usize,
+        slow_tries: usize,
     ) -> (Option<Value>, String) {
-        let keys = stage.keys();
         let mut content = body.clone();
         let mut last_err = String::new();
-        let mut lang_obj: Option<Value> = None;
+        let mut slow = 0;
         let url = format!("{}/chat/completions", self.cfg.minimax_base_url);
-        for attempt in 0..M3_MAX_RETRIES {
+        for attempt in 0..tries {
             if self.ai_resting().await {
                 return (None, AI_WAIT.into());
+            }
+            if slow >= slow_tries {
+                break;
             }
             let resp = self
                 .http
                 .post(&url)
                 .bearer_auth(&self.minimax_key)
+                .timeout(M3_TIMEOUT)
                 .json(&note::m3_payload(&content))
                 .send()
                 .await;
             let r = match resp {
                 Ok(r) => r,
+                Err(e) if e.is_timeout() => {
+                    last_err = note::AI_BROKEN.into();
+                    slow += 1;
+                    continue;
+                }
                 Err(e) => {
                     last_err = format!("接続エラー {}", e.without_url());
                     tokio::time::sleep(Duration::from_millis(
@@ -367,15 +390,16 @@ impl Ctx {
                 continue;
             }
             let text = match crate::mem_watch::read_body(crate::mem_watch::Peer::MiniMax, r).await {
-                Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                Ok(b) => note::join_stream(&String::from_utf8_lossy(&b)),
                 Err(_) => {
-                    last_err = "PARSE_RESP".into();
+                    last_err = note::AI_BROKEN.into();
+                    slow += 1;
                     continue;
                 }
             };
             if let Some(used_up) = ai_limited(code, &text) {
                 // 短い間の呼びすぎなら少し待って続ける。最後まで続けば枠の上限と同じに扱う
-                if used_up || attempt + 1 == M3_MAX_RETRIES {
+                if used_up || attempt + 1 == tries {
                     self.rest_ai().await;
                     return (None, AI_WAIT.into());
                 }
@@ -391,7 +415,7 @@ impl Ctx {
                 .await;
                 return (None, format!("HTTP {code}"));
             }
-            match note::judge_response(&text, &body, &keys, lang_source) {
+            match note::judge_response(&text, &body, keys) {
                 Judged::Ok(v) => {
                     if attempt > 0 {
                         self.log(format!(
@@ -402,31 +426,81 @@ impl Ctx {
                     }
                     return (Some(v), String::new());
                 }
-                Judged::Fail {
-                    err,
-                    retry_body,
-                    lang_obj: lo,
-                } => {
-                    last_err = err;
-                    if lo.is_some() {
-                        lang_obj = lo;
+                Judged::Fail { err, retry_body } => {
+                    if note::ai_slow(&err) {
+                        slow += 1;
                     }
+                    last_err = err;
                     if let Some(b) = retry_body {
                         content = b;
                     }
                 }
             }
         }
-        if let Some(v) = lang_obj {
-            self.log(format!(
-                "M3 {M3_MAX_RETRIES}回とも日本語以外が混入。混ざった項目を外して書く: {last_err}"
-            ))
-            .await;
-            return (Some(v), last_err);
-        }
-        self.log(format!("M3 {M3_MAX_RETRIES}回失敗: {last_err}"))
+        self.log(format!("M3 を {tries}回まで試して失敗: {last_err}"))
             .await;
         (None, last_err)
+    }
+
+    /// 日本語以外が混ざった項目だけを、3 回まで作り直させる。直らなかった項目はそのまま残す (呼び出し側で外す)。
+    /// 返すのは、2 つ以上の項目に出るか、作り直しても同じに出た英字 (本物の名前とみなす)
+    async fn redo_mixed(&self, out: &mut Value, body: &str, source: &str) -> Vec<String> {
+        let mut names = note::repeated_words(out, source);
+        for _ in 0..REDO_TRIES {
+            let known = format!("{source}\n{}", names.join("\n"));
+            let found = note::foreign_in_note(out, &known);
+            if found.is_empty() {
+                break;
+            }
+            let keys: Vec<&str> = found.iter().map(|f| f.key).collect();
+            let (redo, err) = self
+                .ask_m3(&keys, note::redo_body(body, &found), REDO_ASKS, 1)
+                .await;
+            match redo {
+                Some(redo) => names.extend(note::take_redo(out, &redo, &found, &known)),
+                None if err == AI_WAIT => break,
+                None => {}
+            }
+        }
+        names
+    }
+
+    /// 見出しの「顧客」に出す名前。取引の会社が 1 社 (2 社以上なら主の 1 社) に決まればその名前、
+    /// 決まらない・読めないときは取引名
+    async fn customer_of(&self, deal_id: &str, dealname: &str) -> String {
+        let path = format!("/crm/v4/objects/deals/{deal_id}/associations/companies");
+        let page = self
+            .hs_read(false, &path, &[("limit", "100".into())], None)
+            .await
+            .unwrap_or_default();
+        let rows = page["results"].as_array().cloned().unwrap_or_default();
+        let id_of = |r: &Value| numeric_id(&sheet_str(&r["toObjectId"])).map(|n| n.to_string());
+        let primary = |r: &&Value| {
+            r["associationTypes"]
+                .as_array()
+                .is_some_and(|t| t.iter().any(|t| t["label"] == "Primary"))
+        };
+        let id = match rows.as_slice() {
+            [one] => id_of(one),
+            many => match many.iter().filter(primary).collect::<Vec<_>>()[..] {
+                [one] => id_of(one),
+                _ => None,
+            },
+        };
+        let mut name = String::new();
+        if let Some(id) = id {
+            let path = format!("/crm/v3/objects/companies/{id}");
+            name = self
+                .hs_read(false, &path, &[("properties", "name".into())], None)
+                .await
+                .map(|c| sheet_str(&c["properties"]["name"]).trim().to_string())
+                .unwrap_or_default();
+        }
+        if name.is_empty() {
+            dealname.trim().to_string()
+        } else {
+            name
+        }
     }
 
     // ─── 状態シートの書き込み ─────────────────────────────
@@ -1385,12 +1459,21 @@ impl Ctx {
             .filter(Value::is_object);
         if s1.is_none() {
             let (out, err) = self
-                .call_m3(Stage::One, note::stage1_body(&meta, &vtt), None)
+                .call_m3(Stage::One, note::stage1_body(&meta, &vtt))
                 .await;
             if err == AI_WAIT {
                 return Some(self.wait_for_ai(&item, dry).await);
             }
-            let Some(out) = out else {
+            let skip = out.is_none() && note::ai_slow(&err);
+            if skip {
+                // 前段で切れる録画も、後段だけなら読めることが多い (2026-12-27 計測)
+                self.log(format!(
+                    "前段(読み解き)を飛ばして後段だけで読む: {} {err}",
+                    topic.chars().take(30).collect::<String>()
+                ))
+                .await;
+            }
+            let Some(out) = out.or(skip.then_some(Value::Null)) else {
                 // GAS は stage1_failed (+1) の後に extract_failed (+1) で上書きしていた。ここは stage1_failed だけにする
                 self.mark_queue(&item, "stage1_failed", "読み解きに失敗")
                     .await;
@@ -1406,7 +1489,9 @@ impl Ctx {
                     dry: Some(dry),
                 });
             };
-            if self.live() {
+            if out.is_null() {
+                // 読み解きは残さない (次に読むときは前段から試す)
+            } else if self.live() {
                 let r = item.row;
                 let at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
                 let mut cells = vec![
@@ -1434,9 +1519,8 @@ impl Ctx {
         let s1 = s1.unwrap_or(Value::Null);
 
         // 後段
-        let (out, err) = self
-            .call_m3(Stage::Two, note::stage2_body(&meta, &vtt, &s1), Some(&vtt))
-            .await;
+        let body2 = note::stage2_body(&meta, &vtt, &s1);
+        let (out, err) = self.call_m3(Stage::Two, body2.clone()).await;
         if err == AI_WAIT {
             return Some(self.wait_for_ai(&item, dry).await);
         }
@@ -1456,7 +1540,7 @@ impl Ctx {
                 settle: true,
                 success: false,
                 note: format!(
-                    "5回抽出失敗: {}",
+                    "後段(メモの読み取り)に失敗: {} {err}",
                     topic.chars().take(30).collect::<String>()
                 ),
                 status: None,
@@ -1464,15 +1548,23 @@ impl Ctx {
             });
         };
         note::verify(&mut out, &vtt);
-        let cc = note::js_str(s1.get("customer_company"));
-        if note::js_str(out.get("customer_name")).is_empty() && !cc.is_empty() {
-            out["customer_name"] = json!(cc);
+        let customer = self.customer_of(&deal_id, &link.dealname).await;
+        // 件名・参加者・会社の名前の英字は、混ざりとみなさない
+        let mut source = format!("{vtt}\n{topic}\n{customer}\n{}", link.dealname);
+        for (name, _) in &participants {
+            source.push('\n');
+            source.push_str(name);
         }
+        for name in self.redo_mixed(&mut out, &body2, &source).await {
+            source.push('\n');
+            source.push_str(&name);
+        }
+        out["customer_name"] = json!(customer);
         let ms = note::js_str(s1.get("main_speaker"));
-        if !ms.is_empty() && note::find_foreign(&ms, &vtt).is_none() {
+        if !ms.is_empty() && note::find_foreign(&ms, &source).is_none() {
             host_name = ms;
         }
-        let dropped = note::drop_foreign(&mut out, &vtt);
+        let dropped = note::drop_foreign(&mut out, &source);
         if !dropped.is_empty() {
             self.log(format!(
                 "日本語以外が混入した項目を外した: {} / {}",
