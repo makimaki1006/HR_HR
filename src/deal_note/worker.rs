@@ -80,12 +80,19 @@ struct DoneRec {
     by_hrhr: bool,
 }
 
-/// 429 の応答 (HTTP が 200 で本文だけが上限のものも)。Some(true) は契約の枠を使い切った、Some(false) は短い間の呼びすぎ
+/// 429 の応答 (HTTP が 200 で、本文や途中の行だけが上限のものも)。Some(true) は契約の枠を使い切った、Some(false) は短い間の呼びすぎ
 fn ai_limited(code: u16, text: &str) -> Option<bool> {
-    let base = serde_json::from_str::<Value>(text)
-        .ok()
-        .and_then(|v| v.pointer("/base_resp/status_code").and_then(Value::as_i64));
-    if code != 429 && !matches!(base, Some(1002 | 2056)) {
+    let v = serde_json::from_str::<Value>(text).unwrap_or_default();
+    let base = v.pointer("/base_resp/status_code").and_then(Value::as_i64);
+    let e = &v["error"];
+    let message = sheet_str(&e["message"]);
+    let by_error = e["type"] == "rate_limit_error"
+        || ["http_code", "code"]
+            .iter()
+            .any(|k| sheet_str(&e[*k]) == "429")
+        || message.contains("(2056)")
+        || message.contains("(1002)");
+    if code != 429 && !by_error && !matches!(base, Some(1002 | 2056)) {
         return None;
     }
     Some(base == Some(2056) || text.contains("(2056)") || text.contains("usage limit"))
@@ -364,7 +371,7 @@ impl Ctx {
                 .json(&note::m3_payload(&content))
                 .send()
                 .await;
-            let r = match resp {
+            let mut r = match resp {
                 Ok(r) => r,
                 Err(e) if e.is_timeout() => {
                     last_err = note::AI_BROKEN.into();
@@ -389,15 +396,21 @@ impl Ctx {
                 .await;
                 continue;
             }
-            let text = match crate::mem_watch::read_body(crate::mem_watch::Peer::MiniMax, r).await {
-                Ok(b) => note::join_stream(&String::from_utf8_lossy(&b)),
-                Err(_) => {
-                    last_err = note::AI_BROKEN.into();
-                    slow += 1;
-                    continue;
+            let mut stream = note::StreamJoin::default();
+            let broken = loop {
+                match r.chunk().await {
+                    Ok(Some(c)) => {
+                        crate::mem_watch::received(crate::mem_watch::Peer::MiniMax, c.len());
+                        stream.push(&c);
+                    }
+                    Ok(None) => break false,
+                    Err(_) => break true,
                 }
             };
-            if let Some(used_up) = ai_limited(code, &text) {
+            let (text, error) = stream.end();
+            // 途中まで届いてから上限のエラーが来ることもある
+            let limited = ai_limited(code, error.as_deref().unwrap_or(&text));
+            if let Some(used_up) = limited {
                 // 短い間の呼びすぎなら少し待って続ける。最後まで続けば枠の上限と同じに扱う
                 if used_up || attempt + 1 == tries {
                     self.rest_ai().await;
@@ -405,6 +418,11 @@ impl Ctx {
                 }
                 last_err = "HTTP 429".into();
                 tokio::time::sleep(Duration::from_millis(3000 * (attempt as u64 + 1))).await;
+                continue;
+            }
+            if broken {
+                last_err = note::AI_BROKEN.into();
+                slow += 1;
                 continue;
             }
             if code != 200 {

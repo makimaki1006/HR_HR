@@ -292,19 +292,28 @@ async fn serve(State(w): State<Shared>, method: Method, uri: Uri, body: Bytes) -
                 None if w.ai_ok => (Value::Object(out).to_string(), "stop"),
                 None => ("読み取れません".into(), "stop"),
             };
-            // 少しずつ届く形
-            let half = text.chars().count() / 2;
-            let parts: [String; 2] = [
-                text.chars().take(half).collect(),
-                text.chars().skip(half).collect(),
-            ];
-            let mut sse = String::new();
-            for p in parts {
-                let c = json!({"choices": [{"delta": {"content": p}}]});
-                sse += &format!("data: {c}\n\n");
+            // 少しずつ届く形 (2026-12-27 に本物の MiniMax-M3 で見た形。空の文から始まり、数文字ずつ届き、終わりの理由の行で終わる。`[DONE]` は無い)
+            let event = |choice: Value| {
+                let e = json!({"id": "x", "choices": [choice], "created": 0, "model": "MiniMax-M3",
+                    "object": "chat.completion.chunk", "usage": null, "service_tier": "standard"});
+                format!("data: {e}\n\n")
+            };
+            let delta = |t: &str| json!({"content": t, "role": "assistant"});
+            let mut sse = event(json!({"index": 0, "delta": delta("")}));
+            for p in text.chars().collect::<Vec<_>>().chunks(8) {
+                let p: String = p.iter().collect();
+                sse += &event(json!({"index": 0, "delta": delta(&p)}));
             }
-            let c = json!({"choices": [{"delta": {}, "finish_reason": end}]});
-            sse += &format!("data: {c}\n\ndata: [DONE]\n");
+            if end == LIMITED {
+                // 途中で枠を使い切った形 (本物では見ていない。まとめて返る上限のエラーと同じ中身)
+                let e = json!({"type": "error", "error": {"type": "rate_limit_error",
+                    "message": "Token Plan usage limit reached (2056)"}});
+                sse += &format!("data: {e}\n\n");
+            } else {
+                sse += &event(
+                    json!({"index": 0, "finish_reason": end, "delta": {"role": "assistant"}}),
+                );
+            }
             return sse.into_response();
         }
         if let Some(uuid) = path.strip_prefix("/vtt/") {
@@ -1008,6 +1017,20 @@ async fn 枠の上限は一回目の失敗に数えず戻れば続きからメ�
 }
 
 #[tokio::test]
+async fn 応答の途中で枠の上限になっても失敗に数えない() {
+    let bed = Bed::new(Mode::Live).await;
+    bed.transcript(UUID);
+    bed.w.lock().unwrap().ai_script = vec![("{\"途中\": \"".to_string(), LIMITED)].into();
+    bed.first_pass(0).await;
+    assert_eq!(bed.ai_calls(), 1);
+    let q = bed.row(sheet::REC_QUEUE);
+    assert_eq!((q[5].as_str(), q[6].as_str()), ("", "0"));
+    assert!(q[8].starts_with("MiniMax の枠の上限"));
+    bed.first_pass(40).await;
+    assert_eq!(bed.notes(), [DEAL]);
+}
+
+#[tokio::test]
 async fn 読むだけでも枠の上限は失敗に数えない() {
     let bed = Bed::new(Mode::DryRun).await;
     bed.transcript(UUID);
@@ -1455,7 +1478,22 @@ fn 四二九の見分け() {
     assert_eq!(ai_limited(200, &body(1002)), Some(false));
     assert_eq!(ai_limited(200, &body(0)), None);
     assert_eq!(ai_limited(500, "x"), None);
+    // 途中の行で届くエラー (HTTP は 200)
+    let line = |e: Value| json!({"error": e}).to_string();
+    let used = json!({"type": "rate_limit_error", "message": "usage limit reached (2056)"});
+    assert_eq!(ai_limited(200, &line(used)), Some(true));
+    assert_eq!(
+        ai_limited(200, &line(json!({"http_code": "429"}))),
+        Some(false)
+    );
+    assert_eq!(
+        ai_limited(200, &line(json!({"type": "server_error"}))),
+        None
+    );
 }
+
+/// `ai_script` の終わり方: 途中まで届いて枠の上限のエラーになる
+const LIMITED: &str = "limited";
 
 /// 後段の答え。`set` の項目だけ中身を入れる
 fn answer(set: &[(&str, Value)]) -> String {

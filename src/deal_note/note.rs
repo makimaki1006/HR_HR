@@ -285,30 +285,78 @@ pub fn extract_json(text: &str) -> Option<Value> {
     None
 }
 
-/// 少しずつ届いた応答 (`data: {...}` の並び) を、まとめて返る形に直す。ほかの形はそのまま
-pub fn join_stream(text: &str) -> String {
-    let events: Vec<Value> = text
-        .lines()
-        .filter_map(|l| serde_json::from_str(l.trim().strip_prefix("data:")?.trim()).ok())
-        .collect();
-    let (mut content, mut finish, mut seen) = (String::new(), Value::Null, false);
-    for c in events.iter().filter_map(|e| e.pointer("/choices/0")) {
-        seen = true;
+/// 少しずつ届く応答 (`data: {...}` の行) を、届いた分から読んでつなぐ。
+/// 読んだ行は捨て、文・終わりの理由・エラーの行だけを持つ
+#[derive(Default)]
+pub struct StreamJoin {
+    /// まだ行の終わりまで届いていない分
+    rest: Vec<u8>,
+    content: String,
+    finish: Option<String>,
+    seen: bool,
+    /// 終わりの理由より前に届いた、最後のエラーの行
+    error: Option<String>,
+    /// `data:` でない行 (1 つの JSON で返るエラーなど)
+    plain: String,
+}
+
+impl StreamJoin {
+    pub fn push(&mut self, chunk: &[u8]) {
+        let mut chunk = chunk;
+        while let Some(i) = chunk.iter().position(|b| *b == b'\n') {
+            self.rest.extend_from_slice(&chunk[..i]);
+            let line = std::mem::take(&mut self.rest);
+            self.line(&String::from_utf8_lossy(&line));
+            chunk = &chunk[i + 1..];
+        }
+        self.rest.extend_from_slice(chunk);
+    }
+
+    fn line(&mut self, line: &str) {
+        let line = line.trim();
+        let Some(data) = line.strip_prefix("data:") else {
+            if !line.is_empty() {
+                self.plain.push_str(line);
+                self.plain.push('\n');
+            }
+            return;
+        };
+        let Ok(event) = serde_json::from_str::<Value>(data.trim()) else {
+            return;
+        };
+        let failed = event.get("error").is_some_and(|e| !e.is_null())
+            || event
+                .pointer("/base_resp/status_code")
+                .and_then(Value::as_i64)
+                .is_some_and(|c| c != 0);
+        if failed && self.finish.is_none() {
+            self.error = Some(event.to_string());
+        }
+        let Some(c) = event.pointer("/choices/0") else {
+            return;
+        };
+        self.seen = true;
         if let Some(t) = c.pointer("/delta/content").and_then(Value::as_str) {
-            content.push_str(t);
+            self.content.push_str(t);
         }
-        if let Some(f) = c.get("finish_reason").filter(|f| f.is_string()) {
-            finish = f.clone();
+        if let Some(f) = c.get("finish_reason").and_then(Value::as_str) {
+            self.finish = Some(f.to_string());
         }
     }
-    if seen {
-        return json!({"choices": [{"message": {"content": content}, "finish_reason": finish}]})
+
+    /// (まとめて返る形に直した応答, 途中で届いたエラーの行)。`data:` の行が無ければ、届いたまま返す
+    pub fn end(mut self) -> (String, Option<String>) {
+        let rest = std::mem::take(&mut self.rest);
+        self.line(&String::from_utf8_lossy(&rest));
+        if self.seen {
+            let text = json!({"choices": [{
+                "message": {"content": self.content}, "finish_reason": self.finish,
+            }]})
             .to_string();
+            return (text, self.error);
+        }
+        (self.error.unwrap_or(self.plain), None)
     }
-    // エラーは 1 つだけ届く
-    events
-        .last()
-        .map_or_else(|| text.to_string(), Value::to_string)
 }
 
 pub enum Judged {
@@ -587,6 +635,9 @@ const LANG_ALLOWED_WORDS: &[&str] = &[
 static FOREIGN_SCRIPT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[\x{1100}-\x{11FF}\x{3130}-\x{318F}\x{A960}-\x{A97F}\x{AC00}-\x{D7FF}\x{0400}-\x{04FF}\x{0E00}-\x{0E7F}\x{0600}-\x{06FF}\x{0900}-\x{097F}\x{00C0}-\x{00D6}\x{00D8}-\x{00F6}\x{00F8}-\x{024F}]").unwrap()
 });
+// アクセント付きのラテン文字・キリル文字を含む語 (人名・会社名のことがある)
+static NAME_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\p{Latin}\p{Cyrillic}]+").unwrap());
 static URL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://\S+").unwrap());
 // JS の \w は ASCII だけ
 static MAIL_RE: LazyLock<Regex> =
@@ -627,8 +678,16 @@ pub fn mixed_words(text: &str, source: &str) -> Vec<Mixed> {
     // 短い語は、別の語の一部に当たらないように語ごとに比べる
     let src_words: HashSet<&str> = WORD_RE.find_iter(&src_lower).map(|m| m.as_str()).collect();
     let mut out: Vec<Mixed> = Vec::new();
-    // a. 日本語に無い字 (原文にあっても混ざり)
-    for m in FOREIGN_SCRIPT.find_iter(&t) {
+    // a. 日本語に無い字。アクセント付きのラテン文字・キリル文字は、同じ語が原文にあれば残す (ほかの字は原文にあっても混ざり)
+    let src_names: HashSet<&str> = NAME_RE.find_iter(&src_lower).map(|m| m.as_str()).collect();
+    let kept = NAME_RE.replace_all(&t, |c: &regex::Captures| {
+        if src_names.contains(c[0].to_lowercase().as_str()) {
+            String::new()
+        } else {
+            c[0].to_string()
+        }
+    });
+    for m in FOREIGN_SCRIPT.find_iter(&kept) {
         add_mixed(&mut out, m.as_str(), true);
     }
     // b. CP932 で表せない漢字
@@ -1114,6 +1173,24 @@ mod tests {
     }
 
     #[test]
+    fn 少しずつ届く応答をどこで切れてもつなぐ() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"架空の\"}}]}\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"会話\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]";
+        for size in [1, 7, 4096] {
+            let mut s = StreamJoin::default();
+            sse.as_bytes().chunks(size).for_each(|c| s.push(c));
+            let (text, error) = s.end();
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["choices"][0]["message"]["content"], "架空の会話");
+            assert_eq!(v["choices"][0]["finish_reason"], "stop");
+            assert_eq!(error, None);
+        }
+        // まとめて返るエラーはそのまま
+        let mut s = StreamJoin::default();
+        s.push(b"{\"error\":{}}");
+        assert_eq!(s.end(), ("{\"error\":{}}\n".to_string(), None));
+    }
+
+    #[test]
     fn 混ざった語を見つける() {
         assert_eq!(mixed_words("グループ公司在の担当", ""), vec![sure("公司")]);
         assert_eq!(mixed_words("高い或是予算", ""), vec![sure("或是")]);
@@ -1130,6 +1207,9 @@ mod tests {
         assert!(mixed_words("目的是認", "").is_empty());
         assert!(mixed_words("髙橋様・山﨑様", "").is_empty());
         assert!(mixed_words("Kazamidori社の案件", "文字起こしに kazamidori がある").is_empty());
+        // 参加者名・会社名などにそのままある語は残す。無い語・一部だけ同じ語は混ざり
+        assert!(mixed_words("Zoëlla様とЛира社", "参加者 ZOËLLA / Лира").is_empty());
+        assert_eq!(mixed_words("Zoë様", "参加者 Zoëlla"), vec![sure("ë")]);
     }
 
     #[test]
