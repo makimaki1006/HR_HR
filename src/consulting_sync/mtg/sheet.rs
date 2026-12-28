@@ -374,7 +374,7 @@ pub fn build_waiting(waiting: &[Row]) -> Table {
 
 static LM_DEAL_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     rx(
-        r"^(サブスク継続|深耕|求人追加|再契約|新規|継続|オプション|年契約|AirWork広告運用|AW広告運用|一次対応|追加)[①-⑳0-9]*$",
+        r"^(サブスク継続|深耕|求人追加|再契約|新規|継続|オプション|年契約|AirWork広告運用|AW広告運用|一次対応|追加|紹介)[①-⑳0-9]*$",
     )
 });
 static LM_BRACKETS: LazyLock<Regex> = LazyLock::new(|| rx(r"[【】\[\]『』「」《》〈〉]"));
@@ -883,6 +883,8 @@ mod tests {
             deal_key("継続_テスト運輸株式会社＿東京営業所"),
             "テスト運輸東京営業所"
         );
+        assert_eq!(deal_key("紹介＿テスト運輸株式会社"), "テスト運輸");
+        assert_eq!(deal_key("紹介料＿テスト運輸株式会社"), "紹介料テスト運輸");
         assert_eq!(round1(2.25), 2.2);
         assert_eq!(round1(2.35), 2.4);
     }

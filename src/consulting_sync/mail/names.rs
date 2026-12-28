@@ -29,9 +29,10 @@ fn sub1(r: &Regex, s: &str, rep: &str) -> String {
     r.replace(s, rep).into_owned()
 }
 
+/// 「紹介」は後ろに区切りがあるときだけ外す (「紹介料＿」と、社名の頭の「紹介」は外さない)
 static CONTRACT_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     rx(
-        r"^(サブスク新規|サブスク継続|継続|再契約|新規契約|新規|求人追加|一次対応|AirWork広告運用|AirWork|note\d*記事|分括払|分割|一括払|（[^）]*）|\([^)]*\))[①-⑳0-9]*[_＿\s　]*",
+        r"^(?:(?:サブスク新規|サブスク継続|継続|再契約|新規契約|新規|求人追加|一次対応|AirWork広告運用|AirWork|note\d*記事|分括払|分割|一括払|（[^）]*）|\([^)]*\))[①-⑳0-9]*[_＿\s　]*|紹介\s*[0-9]*\s*[_＿][_＿\s　]*)",
     )
 });
 static CORP_ALIAS: LazyLock<[(Regex, &'static str); 3]> = LazyLock::new(|| {
@@ -401,5 +402,23 @@ mod tests {
             ("テスト株式会社".to_string(), "第一工場".to_string())
         );
         assert_eq!(split_office("テスト株式会社＿本社").1, "");
+    }
+
+    #[test]
+    fn strips_referral_prefix_only_before_a_separator() {
+        for name in [
+            "紹介＿テスト株式会社",
+            "紹介_テスト株式会社",
+            "紹介②＿テスト株式会社",
+            "サブスク継続①＿紹介＿テスト株式会社",
+        ] {
+            assert_eq!(strip_contract(name), "テスト株式会社", "{name}");
+        }
+        // 紹介料の取引と、社名の頭の「紹介」は残す
+        assert_eq!(
+            strip_contract("紹介料＿テスト株式会社"),
+            "紹介料_テスト株式会社"
+        );
+        assert_eq!(strip_contract("紹介テスト株式会社"), "紹介テスト株式会社");
     }
 }
