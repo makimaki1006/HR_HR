@@ -31,7 +31,7 @@ const TTL: Duration = Duration::from_secs(10 * 60);
 /// 読めなかった・用意されていない・形が違うときは、早めに読み直す。
 const RETRY: Duration = Duration::from_secs(60);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// この時刻（日本時間）を過ぎても今日の回が無ければ「昨夜は動いていません」。
+/// この時刻（日本時間）からは、今日の回が無ければ「昨夜の記録がまだありません」。
 const MORNING_HOUR: u32 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -44,7 +44,10 @@ pub(super) enum LinkCheckState {
     Unreadable,
     /// 途中まで・形が違う。画面の言葉は `Unreadable` と同じ。
     Malformed,
-    NotRun,
+    /// 昨夜の記録が無い。動いていないのか、書けていないのかは、タブからは見分けられない。
+    NoRecord,
+    /// ほかの場所の更新が成功しているときなど。失敗とは分ける。
+    Skipped,
     Failed,
     /// 成功したが、数は前の夜のまま。
     OldCounts,
@@ -128,8 +131,8 @@ pub(crate) fn export_ts(cfg: &ts_rs::Config) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RunResult {
     Success,
-    /// 失敗・見送り。
-    NotDone,
+    Skipped,
+    Failed,
 }
 #[derive(Debug)]
 struct CountRow {
@@ -287,7 +290,8 @@ fn parse(header: &[String], rows: &[Vec<String>]) -> Result<Check, &'static str>
         finished: optional_time(get("夜の処理の終了"))?.unwrap_or(started),
         result: match get("結果") {
             "成功" => RunResult::Success,
-            "失敗" | "見送り" => RunResult::NotDone,
+            "見送り" => RunResult::Skipped,
+            "失敗" => RunResult::Failed,
             _ => return Err("結果を読めない"),
         },
         last_success: optional_time(get("最後に成功した時刻"))?,
@@ -307,12 +311,16 @@ fn judge(loaded: &Loaded, now: DateTime<Utc>) -> LinkCheckState {
     };
     let now = now.with_timezone(&jst());
     let night = check.started.date_naive();
-    // 0:00〜6:00 は前の夜の分を出す。
-    if now.hour() >= MORNING_HOUR && night != now.date_naive() {
-        return LinkCheckState::NotRun;
+    let today = now.date_naive();
+    // 6:00 より前は、前の夜（開始が昨日）の分も出す。
+    let recorded = night == today || (now.hour() < MORNING_HOUR && Some(night) == today.pred_opt());
+    if !recorded {
+        return LinkCheckState::NoRecord;
     }
-    if check.result == RunResult::NotDone {
-        return LinkCheckState::Failed;
+    match check.result {
+        RunResult::Skipped => return LinkCheckState::Skipped,
+        RunResult::Failed => return LinkCheckState::Failed,
+        RunResult::Success => {}
     }
     match &check.counts {
         Some(c) if c.at.date_naive() >= night => LinkCheckState::Ok,
@@ -358,14 +366,20 @@ fn line(loaded: &Loaded, state: LinkCheckState) -> String {
         .as_ref()
         .map(|c| format!("数は {} の時点", day(&c.at)));
     let head = match state {
-        LinkCheckState::NotRun => format!(
-            "昨夜は動いていません（最後は {}）",
+        LinkCheckState::NoRecord => format!(
+            "昨夜の記録がまだありません（最後の記録 {}）",
             day_time(&check.finished)
         ),
-        LinkCheckState::Failed => match &check.last_success {
-            Some(t) => format!("昨夜の更新は失敗しました（最後の成功 {}）", day_time(t)),
-            None => "昨夜の更新は失敗しました".to_string(),
-        },
+        LinkCheckState::Skipped | LinkCheckState::Failed => {
+            let what = match state {
+                LinkCheckState::Skipped => "昨夜の紐付けは見送りました",
+                _ => "昨夜の更新は失敗しました",
+            };
+            match &check.last_success {
+                Some(t) => format!("{what}（最後の成功 {}）", day_time(t)),
+                None => what.to_string(),
+            }
+        }
         _ => format!("昨夜の紐付け {} 成功", day_time(&check.finished)),
     };
     [

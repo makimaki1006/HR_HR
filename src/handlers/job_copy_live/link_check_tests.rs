@@ -126,7 +126,7 @@ const NOON: &str = "2027-01-05T12:00:00+09:00";
 const NUMBERS: &str = "直せる漏れ 3 件・理由つきの残り 1,204 件";
 
 #[test]
-fn 七つの状態を見分けて言葉を出す() {
+fn 八つの状態を見分けて言葉を出す() {
     use LinkCheckState::*;
     let unreadable = "昨夜の紐付けを読めませんでした".to_string();
     assert_eq!(
@@ -144,11 +144,16 @@ fn 七つの状態を見分けて言葉を出す() {
     assert_eq!(
         seen(&loaded(&sheet(&[])), "2027-01-06T12:00:00+09:00"),
         (
-            NotRun,
-            format!("昨夜は動いていません（最後は 1/5 0:54）・数は 1/5 の時点・{NUMBERS}")
+            NoRecord,
+            format!(
+                "昨夜の記録がまだありません（最後の記録 1/5 0:54）・数は 1/5 の時点・{NUMBERS}"
+            )
         )
     );
-    for result in ["失敗", "見送り"] {
+    for (result, state, words) in [
+        ("失敗", Failed, "昨夜の更新は失敗しました"),
+        ("見送り", Skipped, "昨夜の紐付けは見送りました"),
+    ] {
         let failed = [
             ("結果", result),
             ("最後に成功した時刻", "2027-01-04T00:54:24+09:00"),
@@ -157,10 +162,8 @@ fn 七つの状態を見分けて言葉を出す() {
         assert_eq!(
             seen(&loaded(&sheet(&failed)), NOON),
             (
-                Failed,
-                format!(
-                    "昨夜の更新は失敗しました（最後の成功 1/4 0:54）・数は 1/4 の時点・{NUMBERS}"
-                )
+                state,
+                format!("{words}（最後の成功 1/4 0:54）・数は 1/4 の時点・{NUMBERS}")
             )
         );
     }
@@ -179,12 +182,14 @@ fn 七つの状態を見分けて言葉を出す() {
 }
 
 #[test]
-fn 動いていない夜は失敗より先に出す() {
-    let s = loaded(&sheet(&[("結果", "失敗")]));
-    assert_eq!(
-        seen(&s, "2027-01-06T12:00:00+09:00").0,
-        LinkCheckState::NotRun
-    );
+fn 記録の無い夜は失敗と見送りより先に出す() {
+    for result in ["失敗", "見送り"] {
+        let s = loaded(&sheet(&[("結果", result)]));
+        assert_eq!(
+            seen(&s, "2027-01-06T12:00:00+09:00").0,
+            LinkCheckState::NoRecord
+        );
+    }
 }
 
 #[test]
@@ -194,12 +199,51 @@ fn 朝六時までは前の夜の分を出す() {
         ("2027-01-05T23:59:59+09:00", LinkCheckState::Ok),
         ("2027-01-06T00:00:00+09:00", LinkCheckState::Ok),
         ("2027-01-06T05:59:59+09:00", LinkCheckState::Ok),
-        ("2027-01-06T06:00:00+09:00", LinkCheckState::NotRun),
+        ("2027-01-06T06:00:00+09:00", LinkCheckState::NoRecord),
         // 日付は日本時間で見る (UTC では 1/5 のまま)。
-        ("2027-01-05T21:00:00Z", LinkCheckState::NotRun),
+        ("2027-01-05T21:00:00Z", LinkCheckState::NoRecord),
         ("2027-01-05T20:59:59Z", LinkCheckState::Ok),
     ] {
         assert_eq!(seen(&s, now).0, want, "{now}");
+    }
+}
+
+#[test]
+fn 朝六時より前でも_おととい以前の記録は昨夜の分にしない() {
+    let s = loaded(&sheet(&[])); // 開始は 1/5
+    for (now, want) in [
+        ("2027-01-06T03:00:00+09:00", LinkCheckState::Ok), // 昨日
+        ("2027-01-07T00:00:00+09:00", LinkCheckState::NoRecord), // おととい
+        ("2027-01-07T05:59:59+09:00", LinkCheckState::NoRecord),
+        ("2027-01-12T03:00:00+09:00", LinkCheckState::NoRecord), // 一週間前
+    ] {
+        assert_eq!(seen(&s, now).0, want, "{now}");
+    }
+}
+
+#[test]
+fn 月と年の変わり目でも昨日を見分ける() {
+    for (started, yesterday, two_days) in [
+        ("2026-12-31", "2027-01-01", "2027-01-02"),
+        ("2027-01-31", "2027-02-01", "2027-02-02"),
+        ("2027-02-28", "2027-03-01", "2027-03-02"),
+        ("2028-02-29", "2028-03-01", "2028-03-02"),
+    ] {
+        let start = format!("{started}T00:12:30+09:00");
+        let counted = format!("{started}T00:54:20+09:00");
+        let s = loaded(&sheet(&[
+            ("夜の処理の開始", start.as_str()),
+            ("数の時点", counted.as_str()),
+        ]));
+        for (day, clock, want) in [
+            (started, "06:00:00", LinkCheckState::Ok),
+            (yesterday, "05:59:59", LinkCheckState::Ok),
+            (yesterday, "06:00:00", LinkCheckState::NoRecord),
+            (two_days, "05:59:59", LinkCheckState::NoRecord),
+        ] {
+            let now = format!("{day}T{clock}+09:00");
+            assert_eq!(seen(&s, &now).0, want, "{started} {now}");
+        }
     }
 }
 
