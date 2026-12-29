@@ -11,6 +11,7 @@ import { GoLink, OutLink } from './Pressable';
 import { MANUAL_LINKS_FIELD, addManualLink, dealChoices, removeManualLink } from './unlinkedMtgModel';
 import type { UnlinkedResponse, UnlinkedRow } from './unlinkedMtgModel';
 import { demoUnlinkedMtg } from './demoUnlinkedMtg';
+import { LinkCheckLine } from './LinkCheckLine';
 import { backoff, runWhenDue } from '../../shared/preparingRetry';
 import './consultant-risk.css';
 import './next-todo.css';
@@ -102,6 +103,7 @@ export function UnlinkedMtg() {
   }, [write]);
 
   return <div className="jc-page"><main className="um-main" id="job-details"><header><div><h1>案件が決まっていないMTG録画</h1><p className="um-sub">夜の更新で案件に結び付けられなかった録画です。案件を選ぶと、次の夜の更新で反映されます。</p></div><button className="jc-button" onClick={() => { setFresh(true); setReload(n => n + 1); }}>再読み込み</button></header>
+    <LinkCheckLine reload={reload} />
     {error && <p role="alert">一覧を読み込めませんでした。再読み込みしてください。</p>}
     {!error && (!data || data.status === 'preparing') && <p role="status">一覧を準備しています…</p>}
     {data?.status === 'failed' && <p role="alert">一覧を取得できませんでした。再読み込みしてください。</p>}

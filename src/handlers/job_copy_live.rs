@@ -54,6 +54,8 @@ mod drafts;
 mod hrh_copy;
 mod indeed_title;
 pub mod jobgear_patrol;
+/// 昨夜の紐付け（未連携のMTG の上に出す 1 行と一覧）。
+pub(crate) mod link_check;
 mod listing_cache;
 pub mod listing_checks;
 #[cfg(test)]
@@ -2346,6 +2348,7 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         .route("/api/job-copy/consultant-risk", get(consultant_risk::read))
         .route("/api/job-copy/consultant-good", get(consultant_good::read))
         .route("/api/job-copy/unlinked-mtg", get(unlinked_mtg::read))
+        .route("/api/job-copy/link-check", get(link_check::read))
         .route(
             "/api/job-copy/applicant-reports",
             get(applicant_report::read),
