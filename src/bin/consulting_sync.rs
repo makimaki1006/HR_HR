@@ -28,6 +28,9 @@
 //! 未設定 (比べられない) のときは書かずに止める。メモリは Linux でだけ測れる (Mac では出ない)。
 //! 書き終えたら、書いた表を 1 枚ずつ読み直して行数と中身を照合する (`[trial check]`)。
 //! `--trial-stop-at N` を足すと、N 枚目の表を書き始めた直後にプロセスを終える (途中で落ちたことにする。ロックと控えが残る)。
+//! `--trial-with-ai` を足すと、AI の夜と同じく MiniMax を呼んで (`MINIMAX_API_KEY` が要る。件数の上限と並列は
+//! `CONSULTING_MTG_LIMIT` などアプリと同じ変数)、AI の夜だけ書く 3 枚 (`writer::AI_NIGHT_TABLES`) も写しに書く。
+//! `--trial-write` と一緒にだけ使う。AI の枠を使うので、オーナーの許可が出てから流す。
 //!
 //! `--cron-night`: 夜だけ別の機械 (Render の cron job) で夜の更新を回す (手順書 `docs/consulting_nightly_in_app.md` §12)。
 //! 環境変数はアプリの中で回すときと同じで、ほかに `CONSULTING_SYNC_APP_URL` (アプリの URL。`/health` と比べる) が要る。
@@ -194,6 +197,11 @@ async fn main() {
     }
     if args.iter().any(|a| a == "--nightly") {
         let trial = args.iter().any(|a| a == "--trial-write");
+        let with_ai = args.iter().any(|a| a == "--trial-with-ai");
+        if with_ai && !trial {
+            eprintln!("--trial-with-ai は --trial-write と一緒に使います");
+            std::process::exit(2)
+        }
         let stop_at = match value("--trial-stop-at").map(|v| v.parse::<usize>()) {
             None => None,
             Some(Ok(n)) if n >= 1 && trial => Some(n),
@@ -202,7 +210,7 @@ async fn main() {
                 std::process::exit(2)
             }
         };
-        run_nightly(&hubspot, value("--nightly-dump"), trial, stop_at).await;
+        run_nightly(&hubspot, value("--nightly-dump"), trial, stop_at, with_ai).await;
         return;
     }
     let c2 = args.iter().any(|a| a == "--c2");
@@ -288,6 +296,7 @@ async fn run_nightly(
     dump: Option<String>,
     trial: bool,
     stop_at: Option<usize>,
+    with_ai: bool,
 ) {
     use rust_dashboard::consulting_sync::{nightly, writer};
     // 段の始まりを時刻つきで出す (メモリを外から測るときの目印)
@@ -336,13 +345,38 @@ async fn run_nightly(
         depts: list("CONSULTING_ZOOM_DEPTS"),
         signals_stamp: std::env::var("CONSULTING_LINK_SIGNALS_STAMP").unwrap_or_default(),
         choices_stamp: std::env::var("CONSULTING_DEAL_CHOICE_STAMP").unwrap_or_default(),
-        // 手元の道具では AI を呼ばない (MTG の内容は前の夜のまま)
+        // 手元の道具では AI を呼ばない (MTG の内容は前の夜のまま)。`--trial-with-ai` のときだけ AI の夜と同じに動かす
         ai: false,
         mtg_limit: 0,
         mtg_workers: 1,
         call_limit: 0,
         call_workers: 1,
         classify_limit: 0,
+    };
+    let cfg = if with_ai {
+        if std::env::var("MINIMAX_API_KEY").map_or(true, |k| k.trim().is_empty()) {
+            eprintln!("--trial-with-ai には MINIMAX_API_KEY が要ります");
+            std::process::exit(2)
+        }
+        // 件数の上限と並列はアプリと同じ変数から読む (`Config::from_lookup` と同じ既定)
+        let num = |k: &str, d: usize, min: usize| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&n| n >= min)
+                .unwrap_or(d)
+        };
+        nightly::Config {
+            ai: true,
+            mtg_limit: num("CONSULTING_MTG_LIMIT", 1000, 0),
+            mtg_workers: num("CONSULTING_MTG_WORKERS", 8, 1),
+            call_limit: num("CONSULTING_CALL_LIMIT", 395, 0),
+            call_workers: num("CONSULTING_CALL_WORKERS", 8, 1),
+            classify_limit: num("CONSULTING_CLASSIFY_LIMIT", 1000, 0),
+            ..cfg
+        }
+    } else {
+        cfg
     };
     let api = writer::GoogleSheets::new(sa, id);
     // 突き合わせ用 (書かない回だけ): 台帳のタブ 4 つを別のシートから読む。

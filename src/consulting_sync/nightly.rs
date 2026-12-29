@@ -21,8 +21,9 @@
 //!
 //! 1 回の流れ: 専用のシートの `CS_` のタブを全部読む → C1 → C2 → C4 (C3 を含む) → 書く表・`CS_メタ`・
 //! `CS_日次状態` を作る → 書く (`writer::commit`) → 画面が覚えた表を捨てる。
-//! 書かない表: `CS_メール履歴`・`CS_MTG実施日_メール由来` (C6 まで。`writer::HELD_UNTIL_C6`)、`CS_通話要約` (C6 が作る)、
-//! `CS_月次スナップショット` (台帳から作る。この更新では作らない)。
+//! AI の夜 (`CONSULTING_NIGHTLY_AI=1` で MiniMax の鍵がある夜) だけ書く表: `CS_メール履歴`・`CS_MTG実施日_メール由来`・
+//! `CS_通話要約` (`writer::AI_NIGHT_TABLES`)。AI を使わない夜は作るが書かない。
+//! 書かない表: `CS_月次スナップショット` (台帳から作る。この更新では作らない)。
 //!
 //! 済んだかは `CS_日次状態` の「どこまで読んだか」(through) で決める。今日の 1:00 より後なら済み
 //! (再起動しても流し直さない)。読み取りに失敗した取引を外して続ける Python の仕組みは無い。読み取りの
@@ -350,7 +351,7 @@ where
 /// 作った結果 (書く前)
 pub struct Built {
     pub plan: Vec<Planned>,
-    /// 作ったが書かない表 (C6 まで止めるメールの 2 表。突き合わせ用)
+    /// 作ったが書かない表 (AI を使わない夜のメールの 2 表と通話の要約。突き合わせ用。AI の夜は空)
     pub held: Vec<(String, Table)>,
     pub blockers: Vec<String>,
     pub warnings: Vec<String>,
@@ -570,6 +571,7 @@ pub fn build_meta(
     waiting: usize,
     started: DateTime<FixedOffset>,
     since: NaiveDate,
+    refreshed: &[&str],
 ) -> Table {
     let fmt = |t: DateTime<FixedOffset>| t.format("%Y-%m-%d %H:%M:%S").to_string();
     let mut rows: Vec<(String, String)> = previous
@@ -588,8 +590,11 @@ pub fn build_meta(
     }
     let now = fmt(started);
     set(&mut rows, "生成時刻(JST)", now.clone());
-    // HR_HR が読み直した元データ。メール由来の MTG は C6 まで書かないので前回のまま
-    for k in ["元データ:取引", "元データ:通話", "元データ:プロパティ履歴"] {
+    // HR_HR が読み直した元データ。メール由来の MTG と通話の要約は、書いた夜 (AI の夜) だけ進める (`refreshed`)
+    for k in ["元データ:取引", "元データ:通話", "元データ:プロパティ履歴"]
+        .iter()
+        .chain(refreshed)
+    {
         set(&mut rows, k, now.clone());
     }
     for (name, n) in written {
@@ -977,7 +982,9 @@ pub async fn build(
     if let Some(t) = c4.c3.tables.remove(mail::TAB_ZOOM) {
         tables.push((mail::TAB_ZOOM.to_string(), t));
     }
-    let mut held: Vec<(String, Table)> = writer::HELD_UNTIL_C6
+    // メールの 2 表と通話の要約 (`writer::AI_NIGHT_TABLES`)。AI の夜 (`CONSULTING_NIGHTLY_AI=1` で鍵がある) だけ書く。
+    // AI を使わない夜は作るが書かない (突き合わせ用に `held` に残す)
+    let mut ai_tables: Vec<(String, Table)> = writer::AI_NIGHT_TABLES
         .iter()
         .filter_map(|n| c4.c3.tables.remove(*n).map(|t| (n.to_string(), t)))
         .collect();
@@ -985,8 +992,22 @@ pub async fn build(
     if let Some(co) = calls_out {
         warnings.extend(co.notes.iter().cloned());
         call_ledger = Some(co.ledger);
-        // 通話の要約の表は作るが、まだ書かない (C6 の書く回を始めるまで)
-        held.push((super::call_summary::TABLE.to_string(), co.table));
+        ai_tables.push((super::call_summary::TABLE.to_string(), co.table));
+    }
+    let write_ai = cfg.ai && mm.is_some();
+    let mut held: Vec<(String, Table)> = Vec::new();
+    if write_ai {
+        tables.extend(ai_tables);
+    } else {
+        held = ai_tables;
+    }
+    // 前回の表との比べは、外した結び付けを除く前の表で見る (通話明細と同じ)。除いた後の行数は `floor_blockers` が見る
+    if write_ai {
+        for b in ai_table_blockers(&tables, &previous, &extras.excluded) {
+            if !blockers.contains(&b) {
+                blockers.push(b);
+            }
+        }
     }
     let (added_mails, removed, floor_stop) = apply_extras(&extras, &mut tables, &mut held, &floor);
     tracing::info!(
@@ -1049,7 +1070,15 @@ pub async fn build(
         .map(|(n, t)| (n.clone(), t.rows.len()))
         .collect();
     // Python の `build_meta` は CS_日次状態 を作る前に数えるので、その行数は書かない
-    let mut meta = build_meta(prev_meta.as_ref(), &written, waiting, now_jst, since);
+    let refreshed: &[&str] = if write_ai { &AI_SOURCES } else { &[] };
+    let mut meta = build_meta(
+        prev_meta.as_ref(),
+        &written,
+        waiting,
+        now_jst,
+        since,
+        refreshed,
+    );
     meta_set(&mut meta, "失敗の再試行", failures_text);
     meta_set(
         &mut meta,
@@ -1336,6 +1365,96 @@ fn apply_extras(
         }
     }
     (added_mails, removed, floor_blockers(tables, floor))
+}
+
+/// AI の夜に 3 枚を書いたとき進める `CS_メタ` の元データの時刻
+const AI_SOURCES: [&str; 2] = ["元データ:メール由来MTG", "元データ:通話要約"];
+
+/// AI の夜に 3 枚 (`writer::AI_NIGHT_TABLES`) を書く前の確かめ。前の夜までの読み・要約・行が減りそうなら止める
+/// (AI が途中で止まった夜 (429・401・402・枠の下限・締め切り) も、作り方は前の夜の読みと前の表を引き継ぐので、
+/// 減るのは引き継ぎが外れたとき。書く直前の行数の下限 (1%) は `floor_blockers` で見る)。
+/// - 3 枚とも作れていて、前回の表を読めている (`CS_メタ` の行数と同じ)。列の並びが前回と同じ。
+/// - `CS_メール履歴`・`CS_MTG実施日_メール由来`: 作り直す表。前回より 2 割を超えて減らない。
+///   `CS_メール履歴` の種類の付いた行が、前回の表より 1% を超えて減らない。
+/// - `CS_通話要約`: 前回の行を残して足す表。減らない。前回の表で読めていた要約 (`status` が `ok`) の
+///   (電話, 取引) が、外した結び付けの分を除いて全部残り、`ok` のまま。
+fn ai_table_blockers(
+    tables: &[(String, Table)],
+    previous: &Previous,
+    excluded: &super::extras::Excluded,
+) -> Vec<String> {
+    use super::call_summary as cs;
+    let mut out = Vec::new();
+    let get = |n: &str| tables.iter().find(|(name, _)| name == n).map(|(_, t)| t);
+    for n in writer::AI_NIGHT_TABLES {
+        let Some(t) = get(n) else {
+            out.push(format!("{n}: AI の夜なのに作れていません"));
+            continue;
+        };
+        let kind = if n == cs::TABLE {
+            super::WriteKind::Appended
+        } else {
+            super::WriteKind::Rebuilt
+        };
+        if let Err(e) = super::write_ready(n, t, previous, kind, false) {
+            out.push(e);
+        }
+    }
+    let col = |t: &Table, c: &str| t.cols.iter().position(|x| x == c);
+    if let (Some(new), Some(old)) = (
+        get(mail::TAB_HISTORY),
+        previous.tables.get(mail::TAB_HISTORY),
+    ) {
+        let kinded = |t: &Table| {
+            col(t, "種類").map_or(0, |i| {
+                t.rows
+                    .iter()
+                    .filter(|r| {
+                        r.get(i)
+                            .is_some_and(|k| !k.is_empty() && k != mail::NO_KIND)
+                    })
+                    .count()
+            })
+        };
+        let (before, now) = (kinded(old), kinded(new));
+        if before > 0 && (now as f64) < before as f64 * 0.99 {
+            out.push(format!(
+                "{}: 種類の付いた行が前回の表より 1% を超えて減ります ({before} → {now} 行)",
+                mail::TAB_HISTORY
+            ));
+        }
+    }
+    if let (Some(new), Some(old)) = (get(cs::TABLE), previous.tables.get(cs::TABLE)) {
+        let ok_keys = |t: &Table| -> std::collections::HashSet<(String, String)> {
+            let (Some(c), Some(d), Some(s)) =
+                (col(t, "call_id"), col(t, "deal_id"), col(t, "status"))
+            else {
+                return Default::default();
+            };
+            t.rows
+                .iter()
+                .filter(|r| r.get(s).map(String::as_str) == Some("ok"))
+                .map(|r| {
+                    (
+                        r.get(c).cloned().unwrap_or_default(),
+                        r.get(d).cloned().unwrap_or_default(),
+                    )
+                })
+                .collect()
+        };
+        let now = ok_keys(new);
+        let lost = ok_keys(old)
+            .into_iter()
+            .filter(|k| !now.contains(k) && !excluded.calls.contains(k))
+            .count();
+        if lost > 0 {
+            out.push(format!(
+                "{}: 前回の表で読めていた要約のうち {lost} 件が、残らないか失敗になります",
+                cs::TABLE
+            ));
+        }
+    }
+    out
 }
 
 /// 行数の下限を見ない表 (毎晩の中身で大きく変わってよい)
@@ -3413,6 +3532,7 @@ mod tests {
             3,
             started,
             "2026-12-22".parse().unwrap(),
+            &[],
         );
         let get = |k: &str| m.rows.iter().find(|r| r[0] == k).map(|r| r[1].clone());
         assert_eq!(get("行数:CS_取引").as_deref(), Some("6"));
@@ -3434,6 +3554,31 @@ mod tests {
             Some("2026-12-24 02:00:00")
         );
         assert_eq!(get("結び付け待ち件数").as_deref(), Some("3"));
+
+        // AI の夜は 3 枚を書くので、メール由来の MTG と通話の要約の元データの時刻と行数も進む
+        let written: BTreeMap<String, usize> = [
+            ("CS_取引".to_string(), 6),
+            ("CS_メール履歴".to_string(), 11),
+        ]
+        .into();
+        let m = build_meta(
+            Some(&prev),
+            &written,
+            3,
+            started,
+            "2026-12-22".parse().unwrap(),
+            &AI_SOURCES,
+        );
+        let get = |k: &str| m.rows.iter().find(|r| r[0] == k).map(|r| r[1].clone());
+        assert_eq!(get("行数:CS_メール履歴").as_deref(), Some("11"));
+        for k in AI_SOURCES {
+            assert_eq!(get(k).as_deref(), Some("2026-12-24 02:00:00"), "{k}");
+        }
+        assert_eq!(
+            get("データ取得時刻(JST)").as_deref(),
+            Some("2026-12-24 02:00:00"),
+            "古い元データが残らない"
+        );
     }
 
     #[test]
@@ -3461,5 +3606,142 @@ mod tests {
         let (again, _) = super::update_failures(&a, "2026-12-24").unwrap();
         let v: serde_json::Value = serde_json::from_str(&again).unwrap();
         assert_eq!(v["extract"]["u1"]["nights"], 3);
+    }
+
+    /// AI の夜の 3 枚 (作り物。名前・番号は架空)
+    fn ai_tables(
+        mails: &[&str],
+        mtgs: usize,
+        summaries: &[(&str, &str, &str)],
+    ) -> Vec<(String, Table)> {
+        let t = |cols: &[&str], rows: Vec<Vec<String>>| Table {
+            cols: cols.iter().map(|c| c.to_string()).collect(),
+            rows,
+        };
+        vec![
+            (
+                mail::TAB_HISTORY.to_string(),
+                t(
+                    &["mail_id", "種類"],
+                    mails
+                        .iter()
+                        .enumerate()
+                        .map(|(i, k)| vec![format!("m{i}"), k.to_string()])
+                        .collect(),
+                ),
+            ),
+            (
+                writer::AI_NIGHT_TABLES[1].to_string(),
+                t(
+                    &["deal_id", "日付"],
+                    (0..mtgs)
+                        .map(|i| vec![format!("d{i}"), "2026-12-01".into()])
+                        .collect(),
+                ),
+            ),
+            (
+                super::super::call_summary::TABLE.to_string(),
+                t(
+                    &["call_id", "deal_id", "status"],
+                    summaries
+                        .iter()
+                        .map(|(c, d, s)| vec![c.to_string(), d.to_string(), s.to_string()])
+                        .collect(),
+                ),
+            ),
+        ]
+    }
+
+    fn previous_of(tables: &[(String, Table)]) -> Previous {
+        let mut p = Previous::default();
+        for (n, t) in tables {
+            p.recorded_rows.insert(n.clone(), t.rows.len());
+            p.tables.insert(n.clone(), t.clone());
+        }
+        p
+    }
+
+    #[test]
+    fn ai_の夜の3枚は前の夜の読み_要約_行が減れば止める() {
+        use super::super::extras::Excluded;
+        let none = Excluded::default();
+        let kinds = [
+            "日程",
+            "日程",
+            "MTG実施",
+            mail::NO_KIND,
+            "日程",
+            "日程",
+            "日程",
+            "日程",
+            "日程",
+            "日程",
+        ];
+        let sums = [
+            ("c1", "d1", "ok"),
+            ("c2", "d2", "ok"),
+            ("c3", "d3", "failed"),
+        ];
+        let prev = previous_of(&ai_tables(&kinds, 5, &sums));
+
+        // 前と同じか増えるなら止めない (失敗の行が読めた要約に差し替わるのもよい)
+        let more = [
+            ("c1", "d1", "ok"),
+            ("c2", "d2", "ok"),
+            ("c3", "d3", "ok"),
+            ("c4", "d4", "failed"),
+        ];
+        assert!(ai_table_blockers(&ai_tables(&kinds, 6, &more), &prev, &none).is_empty());
+
+        // 作れていない表がある
+        let mut lack = ai_tables(&kinds, 5, &sums);
+        lack.remove(1);
+        let b = ai_table_blockers(&lack, &prev, &none);
+        assert!(b.iter().any(|e| e.contains("作れていません")), "{b:?}");
+
+        // 前回の表を読めていない・途中までしか読めていない
+        let mut cut = previous_of(&ai_tables(&kinds, 5, &sums));
+        cut.recorded_rows.insert(mail::TAB_HISTORY.to_string(), 99);
+        cut.tables.remove(writer::AI_NIGHT_TABLES[1]);
+        let b = ai_table_blockers(&ai_tables(&kinds, 5, &sums), &cut, &none);
+        assert!(b.iter().any(|e| e.contains("途中までしか")), "{b:?}");
+        assert!(
+            b.iter().any(|e| e.contains("前回の表を読めていません")),
+            "{b:?}"
+        );
+
+        // 種類の付いた行が減る (行の数は同じ)。読み直しで種類が外れた夜
+        let mut fewer = kinds;
+        fewer[0] = mail::NO_KIND;
+        let b = ai_table_blockers(&ai_tables(&fewer, 5, &sums), &prev, &none);
+        assert_eq!(b.len(), 1, "{b:?}");
+        assert!(
+            b[0].contains("種類の付いた行") && b[0].contains("9 → 8"),
+            "{b:?}"
+        );
+
+        // メール由来の MTG が 2 割を超えて減る
+        let b = ai_table_blockers(&ai_tables(&kinds, 3, &sums), &prev, &none);
+        assert!(b.iter().any(|e| e.contains("2 割")), "{b:?}");
+
+        // 読めていた要約が失敗に変わる・消える
+        let worse = [
+            ("c1", "d1", "failed"),
+            ("c3", "d3", "failed"),
+            ("c4", "d4", "ok"),
+        ];
+        let b = ai_table_blockers(&ai_tables(&kinds, 5, &worse), &prev, &none);
+        assert_eq!(b.len(), 1, "{b:?}");
+        assert!(b[0].contains("2 件"), "{b:?}");
+
+        // 外した結び付けの電話は数えない
+        let mut ex = Excluded::default();
+        ex.calls.insert(("c2".into(), "d2".into()));
+        let gone = [
+            ("c1", "d1", "ok"),
+            ("c3", "d3", "failed"),
+            ("c4", "d4", "ok"),
+        ];
+        assert!(ai_table_blockers(&ai_tables(&kinds, 5, &gone), &prev, &ex).is_empty());
     }
 }

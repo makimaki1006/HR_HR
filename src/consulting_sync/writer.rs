@@ -63,8 +63,10 @@ const CLEANUP_WAIT: Duration = Duration::from_secs(2);
 #[cfg(test)]
 const CLEANUP_WAIT: Duration = Duration::from_millis(1);
 
-/// C6 (AI の読み) が入るまで書かない表。AI なしの読みで上書きすると、AI の読みで入っていた行が減るため
-pub const HELD_UNTIL_C6: [&str; 3] = ["CS_メール履歴", "CS_MTG実施日_メール由来", "CS_通話要約"];
+/// AI の夜 (`CONSULTING_NIGHTLY_AI=1` で MiniMax の鍵がある夜) だけ書く表。AI を使わない夜の読みで上書きすると、
+/// AI の読みで入っていた行が減る・新しい分が入らないため、AI を使わない夜は作るが書かない (`nightly::build` が決める)。
+/// 書く順もこの並び (`CS_メタ`・`CS_日次状態` の前)
+pub const AI_NIGHT_TABLES: [&str; 3] = ["CS_メール履歴", "CS_MTG実施日_メール由来", "CS_通話要約"];
 
 /// 真偽の列 (今のシートでは全部 `TRUE` / `FALSE` の文字)
 pub const BOOL_COLS: [&str; 7] = [
@@ -1071,10 +1073,17 @@ async fn commit_with<A: SheetApi>(
                 p.name
             )));
         }
-        if HELD_UNTIL_C6.contains(&p.name.as_str()) {
+    }
+    // CS_日次状態 (次の夜へ引き継ぐもの) は最後に書く。先に書くと、あとの表で止まって戻したときも、
+    // 次の夜は書けなかった表の中身を読んだつもりで進む
+    if let Some(i) = plan
+        .iter()
+        .position(|p| p.name == super::state::STATE_TABLE)
+    {
+        if i + 1 != plan.len() {
             return Err(WriteError::Stopped(format!(
-                "{} は AI の読み (C6) が入るまで書きません",
-                p.name
+                "{} は最後に書きます (書く順が違います)",
+                super::state::STATE_TABLE
             )));
         }
     }
@@ -2549,12 +2558,117 @@ mod tests {
     }
 
     #[test]
-    fn c6_までの表と_cs_以外は書かない() {
+    fn cs_以外の表と日次状態が最後でない順は書かない() {
         let f = base();
-        for name in ["CS_メール履歴", "他のタブ"] {
-            let plan = vec![plan_for(&f, name, &[&["a"], &["b"]])];
-            assert!(block(commit(&f, &plan, now(), None)).is_err());
-        }
+        let plan = vec![plan_for(&f, "他のタブ", &[&["a"], &["b"]])];
+        assert!(block(commit(&f, &plan, now(), None)).is_err());
+        let plan = vec![
+            plan_for(&f, "CS_日次状態", &[&["part"], &["new"]]),
+            plan_for(
+                &f,
+                "CS_取引",
+                &[&["deal_id", "amount", "is_active"], &["9", "1", "TRUE"]],
+            ),
+        ];
+        let e = block(commit(&f, &plan, now(), None)).unwrap_err();
+        assert!(e.to_string().contains("最後に書きます"), "{e}");
+        assert_eq!(f.values("CS_日次状態"), v(&[&["part"], &["old"]]));
         assert!(!f.tabs.borrow().contains_key(LOCK_TAB));
+    }
+
+    /// AI の夜の 3 枚 (`AI_NIGHT_TABLES`) を、ほかの表と同じく書く
+    fn ai_night() -> Fake {
+        Fake::with(&[
+            ("CS_取引", v(&[&["deal_id"], &["1"], &["2"]])),
+            (
+                "CS_メール履歴",
+                v(&[&["mail_id", "種類"], &["m1", "日程"], &["m2", "種類なし"]]),
+            ),
+            (
+                "CS_MTG実施日_メール由来",
+                v(&[&["deal_id", "日付"], &["1", "2026-12-01"]]),
+            ),
+            (
+                "CS_通話要約",
+                v(&[&["call_id", "deal_id", "status"], &["c1", "1", "ok"]]),
+            ),
+            ("CS_日次状態", v(&[&["part"], &["old"]])),
+        ])
+    }
+
+    fn ai_plan(f: &Fake) -> Vec<Planned> {
+        vec![
+            plan_for(f, "CS_取引", &[&["deal_id"], &["1"], &["2"], &["3"]]),
+            plan_for(
+                f,
+                AI_NIGHT_TABLES[0],
+                &[
+                    &["mail_id", "種類"],
+                    &["m1", "日程"],
+                    &["m2", "日程"],
+                    &["m3", "種類なし"],
+                ],
+            ),
+            plan_for(
+                f,
+                AI_NIGHT_TABLES[1],
+                &[
+                    &["deal_id", "日付"],
+                    &["1", "2026-12-01"],
+                    &["2", "2026-12-20"],
+                ],
+            ),
+            plan_for(
+                f,
+                AI_NIGHT_TABLES[2],
+                &[
+                    &["call_id", "deal_id", "status"],
+                    &["c1", "1", "ok"],
+                    &["c2", "2", "ok"],
+                ],
+            ),
+            plan_for(f, "CS_日次状態", &[&["part"], &["new"]]),
+        ]
+    }
+
+    #[test]
+    fn ai_の夜の3枚も書きどこで失敗しても前の中身に戻す() {
+        let f = ai_night();
+        let plan = ai_plan(&f);
+        let r = block(commit(&f, &plan, now(), None)).unwrap();
+        assert_eq!(r.written.len(), plan.len());
+        for p in &plan {
+            assert_eq!(
+                trimmed_for_test(&f.values(&p.name)),
+                plan_values(&plan, &p.name),
+                "{}",
+                p.name
+            );
+        }
+        assert!(f.tabs.borrow().keys().all(|k| k.starts_with("CS_")));
+
+        // 書く途中の呼び出しのどこで失敗しても、5 枚とも前の中身に戻り、隠しタブが残らない
+        let mut failed = 0;
+        for k in 1..200 {
+            let f = ai_night();
+            let before: Vec<_> = plan.iter().map(|p| f.values(&p.name)).collect();
+            let plan = ai_plan(&f);
+            *f.fail_batch.borrow_mut() = Some((k, false, false));
+            match block(commit(&f, &plan, now(), None)) {
+                Ok(_) => break,
+                Err(_) => {
+                    for (p, b) in plan.iter().zip(&before) {
+                        assert_eq!(&f.values(&p.name), b, "{k}: {}", p.name);
+                    }
+                    assert!(
+                        f.tabs.borrow().keys().all(|t| t.starts_with("CS_")),
+                        "{k}: 隠しタブが残った"
+                    );
+                    failed += 1;
+                }
+            }
+        }
+        // 5 枚を書く batch のどれでも失敗させた (表 1 枚につき 1 回以上)
+        assert!(failed >= plan.len(), "{failed}");
     }
 }
