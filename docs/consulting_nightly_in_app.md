@@ -317,7 +317,7 @@ Render のログの毎分の `mem` の行 (12/21 23:00〜12/24 14:40、約 3,900
 2. ドライブで写しを作り、共有はオーナーとサービスアカウントだけにする (顧客の情報が入っている)。写しの ID は公開リポジトリ・ログ・報告に書かない。
 3. 写しから `CS_` で始まらないタブを全部消す。消さないとセルが多すぎて書く前に止まる (書いている間の見積もりが止める線の 950 万を超える。`CS_` だけなら約 380 万)。`_consulting_` で始まる隠しタブ (ロック・段・控え) が残っていれば、それも消す。
 4. 台帳のタブ 4 つ (`CS_台帳の追加_通話`・`CS_台帳の追加_メール`・`CS_台帳の追加_状態`・`CS_外した結び付け`、§14) が写しにあるかを見る。無いと書かずに止まる。専用のシートから写したなら `CS_` で始まるので残っている。共通のシートから写したなら、専用のシートのタブ 4 つを 1 つずつ右クリック →「別のワークブックにコピー」→「既存のスプレッドシート」で写しへ写し、写した先で名前の後ろに付いた「のコピー」を消して元と同じ名前にする。写したあとは、Mac の台帳が写しを書き直すことはない (試しの間は同じ中身のまま)。
-5. 終わったら写しを消す (ゴミ箱も空にする)。手元に出したファイル (下の `--nightly-dump` など) も消す。誰が作り誰が消すかは、試す前に調整役と決める。
+5. 終わったら写しを消す (ゴミ箱も空にする)。夜の機械 (§12) で試したときは、先に §12 の「写しへの試し書きの片付け」の順で cron job を止めて設定を外し、写しの ID を最後に消してから写しを消す (写しの ID を先に消すと、次の夜に本物のシートへ書く)。手元に出したファイル (下の `--nightly-dump` など) も消す。誰が作り誰が消すかは、試す前に調整役と決める。
 
 ### 要る環境変数
 
@@ -499,7 +499,17 @@ cron job は始める前にアプリの `/health` を読み (`CONSULTING_SYNC_AP
 | `CONSULTING_SYNC_MEM_STOP_MB`・`CONSULTING_SYNC_MEM_HEADROOM_MB` | 入れなくてよい (既定 1,900・800。cron job の機械はアプリと別なので、ふだんは空きがある) |
 | `RUST_LOG` | 入れなくてよい (イメージの既定は `info`) |
 
-写しのシートへの試し書きのときだけ、ほかに `CONSULTING_SYNC_TRIAL_SPREADSHEET_ID` (写しの ID) と `SALES_KPI_SYNC_SPREADSHEET_ID` を入れる。`SPREADSHEET_ID`・`CONSULTING_SPREADSHEET_ID`・`CONSULTING_WRITE_SPREADSHEET_ID`・`SALES_KPI_SYNC_SPREADSHEET_ID` の 4 つが全部入っていて、どれも写しの ID と違うときだけ動く (`--trial-write` と同じ確かめ。1 つでも欠けると番号 2 で終わる)。このとき読むのも書くのも写しのシートで、専用のシートには触らない。試し書きが終わったら `CONSULTING_SYNC_TRIAL_SPREADSHEET_ID` を消す。
+写しのシートへの試し書きのときだけ、ほかに `CONSULTING_SYNC_TRIAL_SPREADSHEET_ID` (写しの ID) と `SALES_KPI_SYNC_SPREADSHEET_ID` を入れる。`SPREADSHEET_ID`・`CONSULTING_SPREADSHEET_ID`・`CONSULTING_WRITE_SPREADSHEET_ID`・`SALES_KPI_SYNC_SPREADSHEET_ID` の 4 つが全部入っていて、どれも写しの ID と違うときだけ動く (`--trial-write` と同じ確かめ。1 つでも欠けると番号 2 で終わる)。このとき読むのも書くのも写しのシートで、専用のシートには触らない。試し書きが終わったら、下の「写しへの試し書きの片付け」の順で戻す。
+
+#### 写しへの試し書きの片付け
+
+**この順を守る。** `CONSULTING_SYNC_MODE=live` のまま写しの ID を先に消すと、次の夜の回は書き先が専用のシート (本物) に戻り、試しの設定 (AI・件数の上限) のまま本物に書く。
+
+1. cron job を止める (画面の「Suspend」)。片付けの途中で次の回が起きないようにする。
+2. `CONSULTING_SYNC_MODE` を外す (作って数えるだけに戻る)。AI の設定 (`CONSULTING_NIGHTLY_AI`・`MINIMAX_API_KEY`・件数の上限 `CONSULTING_MAIL_BACKFILL_SECONDS`・`CONSULTING_MAIL_LLM_LIMIT`・`CONSULTING_MTG_LIMIT`・`CONSULTING_CALL_LIMIT`・`CONSULTING_CLASSIFY_LIMIT`) も外す。
+3. 外れたことを cron job の環境変数の一覧で名前で確かめてから (値は見ない)、最後に `CONSULTING_SYNC_TRIAL_SPREADSHEET_ID` を消す。写しのシートを消すのは、この後 (§11 の「写しの作り方と後片付け」の 5.)。
+
+本物で始めるときは、§8 の順で `live` を入れ直し、そのあとで Suspend を解く。
 
 ### Render での作り方 (API で作る場合)
 
