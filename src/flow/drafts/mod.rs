@@ -91,6 +91,7 @@ pub mod renewal_proposal;
 pub mod winback;
 
 // 3-3 目標の案
+pub mod targets;
 
 // 3-5 掲載前の確認
 pub mod prepublish;
@@ -98,10 +99,14 @@ pub mod prepublish;
 // 4-1 返った申込書
 
 // 4-2 1 次チェックの照合
+pub mod first_check;
 
 // 4-3 会計ソフトのファイル
+pub mod accounting_file;
 
 // 4-4 請求書・入金・未入金
+pub mod billing;
+pub mod payments;
 
 // 5-2 架電の順
 
@@ -109,6 +114,7 @@ pub mod prepublish;
 pub mod meeting_prep;
 
 // 5-4 1on1 の材料
+pub mod one_on_one;
 
 // 3-4 議事の約束
 pub mod mtg_promise;
@@ -154,23 +160,24 @@ static ALL: &[&dyn Drafter] = &[
     // 2-13 再契約の先
     &winback::DRAFTER,
     // 3-3 目標の案
-
+    &targets::DRAFTER,
     // 3-5 掲載前の確認
     &prepublish::DRAFTER,
     // 4-1 返った申込書
 
     // 4-2 1 次チェックの照合
-
+    &first_check::DRAFTER,
     // 4-3 会計ソフトのファイル
-
+    &accounting_file::DRAFTER,
     // 4-4 請求書・入金・未入金
-
+    &billing::DRAFTER,
+    &payments::DRAFTER,
     // 5-2 架電の順
 
     // 5-3 商談の下調べ
     &meeting_prep::DRAFTER,
     // 5-4 1on1 の材料
-
+    &one_on_one::DRAFTER,
     // 3-4 議事の約束
     &mtg_promise::DRAFTER,
     // 5-5 応募数の見込み
@@ -301,6 +308,21 @@ pub struct DraftCtx {
 }
 
 impl DraftCtx {
+    /// 今の決まりの表 (管理者の直しを含む) と、その休みの暦
+    pub async fn flow_rules(
+        &self,
+    ) -> (
+        crate::flow::rules::FlowConfig,
+        crate::flow::detect::BusinessCalendar,
+    ) {
+        let flow = crate::flow::worker::FlowState::global();
+        let s = flow.settings(self.audit.as_ref()).await;
+        let cfg = crate::flow::worker::FlowState::effective(&s);
+        let (days, yearly) = cfg.holiday_set();
+        let cal = crate::flow::detect::BusinessCalendar::new(days, yearly);
+        (cfg, cal)
+    }
+
     pub fn hubspot(&self) -> Result<&HubSpotClient, DraftError> {
         self.hubspot
             .as_deref()

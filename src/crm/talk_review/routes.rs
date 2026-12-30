@@ -325,6 +325,24 @@ pub(super) fn read_contacted(
     Ok(super::target::contacted_rows(rows, &marks))
 }
 
+/// JST の日 `[from, to]` の、1 人の判定済みの電話 (接触した電話だけ・引用も入る・新しい順)。
+/// 1on1 の材料 (`flow/drafts/one_on_one.rs`) が使う。Turso の同期呼び出しなので `store::blocking` の中で使う
+pub(crate) fn judged_calls_of(
+    t: &TursoDb,
+    from: NaiveDate,
+    to: NaiveDate,
+    owner: &str,
+) -> Result<Vec<ReviewRow>, String> {
+    let (from, to) = utc_bounds(from, to);
+    let rows = store::rows_in(t, &from, &to, Some(owner))?;
+    let (mfrom, mto) = marks_window(&from, &to);
+    let marks = contact_store::contacted_marks_for(t, &mfrom, &mto, owner)?;
+    Ok(super::target::contacted_rows(rows, &marks)
+        .into_iter()
+        .filter(|r| r.status == ST_JUDGED && !super::apo_call::only(r))
+        .collect())
+}
+
 /// 変更前の読み方: 行は全部の列を 1 回で、印は全員分を 1 回で読む。軽い読み方・ページ読みの答えの基準と、
 /// メモリ計測の「前」に使う (テスト専用)
 #[cfg(test)]

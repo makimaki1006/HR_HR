@@ -315,6 +315,7 @@ export function errorMessage(kind: string | null, status: number | null): string
 export function unauthorizedMessage(kind: string | null, status: number): string {
   if (status === 401 || kind === 'auth_required') return 'ログインが必要です。Google Workspace でログインし直してください。';
   if (kind === 'score_sort_not_allowed') return 'つながりやすさの順は、いまはテスターと管理者だけが使えます。';
+  if (kind === 'winback_not_allowed') return '再契約の先の一覧は、いまはテスターと管理者だけが見られます。';
   return 'このアカウントには架電キューを見る権限がありません。';
 }
 

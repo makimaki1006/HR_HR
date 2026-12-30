@@ -1006,12 +1006,89 @@ async fn 役割の候補の人は担当とみなさない() {
     e.flow.set_tasks_for_test(vec![t]);
     let c = e.login(TESTER).await;
     assert_eq!(e.draft(&c, false).await["viewer_is_owner"], false);
+    // 全社の請求・入金の行は、確かめた担当だけ (担当が決まらず回った先の人には見せない)
+    for (source, want) in [
+        (AssigneeSource::Fallback, false),
+        (AssigneeSource::Confirmed, true),
+    ] {
+        for junction in ["J16b", "J16c", "J16d"] {
+            let mut t = task("");
+            t.junction = junction.into();
+            t.assignee_source = source;
+            e.flow.set_tasks_for_test(vec![t]);
+            assert_eq!(
+                e.draft(&c, true).await["viewer_is_owner"],
+                want,
+                "{junction} {source:?}"
+            );
+        }
+    }
     // コンサル側の行は、取引の担当 (営業) では見られない
     let mut t = task(DEAL);
     t.junction = "J20".into();
     e.flow.set_tasks_for_test(vec![t]);
     let c = e.login(TESTER2).await;
     assert_eq!(e.draft(&c, true).await["viewer_is_owner"], false);
+}
+
+/// ユニット長を替えたら、一覧と覚えている下書きが前のままでも、前の人には見せず、新しい人には自分のユニットだけ見せる
+#[tokio::test(flavor = "multi_thread")]
+async fn ユニットごとの下書きは今のユニット長だけが見られ_担当が替われば作り直す() {
+    let e = env().await;
+    let unit_task = |unit: &str, email: &str| FlowTask {
+        key: format!("J05b:cal:{unit}:2026-12-18"),
+        junction: "J05b".into(),
+        object_id: String::new(),
+        assignee_email: Some(email.into()),
+        ..task(DEAL)
+    };
+    let lead = |unit: &str, email: &str| {
+        let roles = json!({ format!("ユニット長:{unit}"): email }).to_string();
+        e.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO flow_settings VALUES ('roles', ?1, 'x', 'x')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [roles],
+            )
+            .unwrap();
+    };
+    let (one, two) = (e.login(TESTER).await, e.login(TESTER2).await);
+    let open = |who: String, unit: &str| {
+        let uri = format!(
+            "/api/flow/tasks/{}/draft",
+            urlencoding::encode(&format!("J05b:cal:{unit}:2026-12-18"))
+        );
+        let e = &e;
+        async move {
+            let (s, v) = e.send("GET", &uri, Some(&who), false, Value::Null).await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            v
+        }
+    };
+    e.flow
+        .set_tasks_for_test(vec![unit_task("第1", TESTER), unit_task("第2", TESTER2)]);
+    lead("第1", TESTER);
+    let d = open(one.clone(), "第1").await;
+    assert_eq!(d["viewer_is_owner"], true, "{d}");
+    // 一覧の担当でも、今の対応で確かめていないユニットは見られない
+    assert_eq!(open(two.clone(), "第2").await["viewer_is_owner"], false);
+    // 第1 のユニット長を替えた (一覧はまだ前の人のまま)
+    lead("第1", TESTER2);
+    let d = open(one.clone(), "第1").await;
+    assert_eq!(d["viewer_is_owner"], false);
+    assert_eq!(d["groups"][0]["drafts"], json!([]));
+    assert_eq!(open(two.clone(), "第1").await["viewer_is_owner"], true);
+    // 一覧の担当が替わったら、覚えている下書きを使わずに作り直す
+    let before = open(two.clone(), "第1").await["built_at"].clone();
+    assert_eq!(open(two.clone(), "第1").await["built_at"], before);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    e.flow.set_tasks_for_test(vec![unit_task("第1", TESTER2)]);
+    assert_ne!(open(two.clone(), "第1").await["built_at"], before);
+    // 役割の表が読めなければ見せない
+    lead("", TESTER2);
+    assert_eq!(open(two, "第1").await["viewer_is_owner"], false);
 }
 
 // ---------------------------------------------------------------------------
@@ -1116,6 +1193,50 @@ async fn 書き込みの分からないは台帳に行が無ければ書いて�
 // ---------------------------------------------------------------------------
 // 部品の誤り・期限・会議の日時・選んだ案
 // ---------------------------------------------------------------------------
+
+/// 同じ商談の会議は、別の行 (J06b で作って J07 を開いたときなど) からも 1 回だけ
+#[tokio::test(flavor = "multi_thread")]
+async fn 会議は取引と日時で1回だけ作り_別の行からも結果が見える() {
+    let (audit, _conn) = start_sqlite_audit().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let once = |task: &'static str, draft: &'static str| {
+        let (audit, calls) = (audit.clone(), calls.clone());
+        async move {
+            let id = ActionId::new(task, "apo_handover", draft);
+            actions::once(&audit, &id, TESTER, What::send(), move || async move {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                SendOutcome::Done(format!("https://example.zoom.us/j/{n}"))
+            })
+            .await
+            .unwrap()
+        }
+    };
+    const AT: &str = "zoom@2026-12-20T10:00";
+    let first = once("J06b:900:1", AT).await;
+    assert!(!first.already);
+    // 同じ取引・同じ日時なら、行が違っても前の結果を返す
+    let again = once("J07:900:2", AT).await;
+    assert!(again.already);
+    assert_eq!(again.action.result, first.action.result);
+    let now = chrono::Utc::now();
+    let seen = actions::load(&audit, "J07:900:2", now).await.unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].result, first.action.result);
+    // 日時が違う・取引が違うなら別の会議
+    assert!(!once("J07:900:2", "zoom@2026-12-21T10:00").await.already);
+    assert!(!once("J07:9001:2", AT).await.already);
+    assert_eq!(
+        actions::load(&audit, "J07:9001:2", now)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    // 会議でない下書きは、これまでどおり「やること」ごと
+    assert!(!once("J06b:900:1", "memo").await.already);
+    assert!(!once("J07:900:2", "memo").await.already);
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+}
 
 #[test]
 fn 部品の誤りは作った直後に止める() {

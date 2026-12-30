@@ -1,11 +1,12 @@
 //! 2-3 前日確認の見張りと、前日の知らせの下書き (J07)。
 //!
-//! 翌営業日に商談がある BPO の取引で、前確 (前日の確認の電話) がされたかを毎朝見張り、されていないものを担当の
-//! 「やること」に出す。顧客あての前日の知らせの下書きと、Slack のチャンネルへのまとめの「はずのもの」を添える。
+//! 翌営業日に商談がある取引に、顧客あての前日の知らせの下書きを添える (BPO のアポ・新規営業のアポの両方)。
+//! 本文には、日を変えたいときに選んでもらう候補日 (商談に出る人の Zoom の予定の空き) を入れる。
+//! BPO の取引では、前確 (前日の確認の電話) がされたかも判定し、Slack のチャンネルへのまとめの「はずのもの」を出す。
 //! 判定の決まりは `crate::flow::maekaku` (HSA の `maekaku_check.py` と同じ)。
 //!
 //! 環境の変数 (どれも未設定なら動かない・送らない):
-//! - `FLOW_MAEKAKU_SLACK`: Slack のまとめのスイッチ (`off` 既定 / `button` / `auto`)
+//! - `FLOW_MAEKAKU_SLACK`: Slack のまとめのスイッチ (`off` 既定。`auto` のときだけ、朝の周回が 1 日 1 通送る)
 //! - `FLOW_MAEKAKU_SLACK_TOKEN`: 投稿に使う Bot のトークン。無ければ `TALK_REVIEW_SLACK_BOT_TOKEN`
 //! - `FLOW_MAEKAKU_SLACK_CHANNEL`: 投稿先のチャンネル ID (設定 `maekaku.slack_channel` が優先)
 //! - `FLOW_MAEKAKU_AI`: 判定に MiniMax を使うか (`off` 既定 / `auto`)。off なら 1 回も呼ばず、通話の記録だけを並べる
@@ -14,27 +15,33 @@
 //!
 //! 下書きは読むだけ。HubSpot にも Slack にも顧客にも何も書かない・送らない。
 //!
-//! 朝の知らせが区分の数を読めるように、周回で先に作る ([`Drafter::prebuild`])。判定は 25 秒で待つのをやめ、
-//! 裏で続いた結果を次に作るときに使う (`maekaku::JudgeMemory`)。待っている間もほかの下書きは出す。
+//! 判定は 25 秒で待つのをやめ、裏で続いた結果を次に作るときに使う (`maekaku::JudgeMemory`)。
+//! 待っている間もほかの下書きは出す。
 //!
-//! 2-0 の 2 段目（押すボタンの口）は、`would_send` 1 件につき [`Drafter::send`] を 1 回だけ呼ぶ。
-//! まとめの 1 通を作る朝の周回はまだ無いので、`send` は何も送らず理由を返す
-//! （1 取引のボタンから送ると、その日の対象 1 件ごとに投稿が重なるため）。
+//! まとめの 1 通は朝の周回 (`premeeting_morning.rs`) が送る。1 取引のボタンから送ると、その日の対象 1 件ごとに
+//! 投稿が重なるので、[`Drafter::send`] は何も送らず理由を返す。
+
+#[path = "premeeting_morning.rs"]
+mod morning;
+pub use morning::spawn_worker as spawn_morning;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, Weekday};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, TimeZone, Weekday};
 use serde_json::{json, Value};
 
+use super::cs_assigned::{self, ZoomState};
 use super::settings::{check_text, fill, SettingSpec};
 use super::switch::{FlowSwitchMode, Switch};
 use super::*;
 use crate::crm::talk_review::hs_store::{parse_kept, Kept, TRANSCRIPT_PROP};
 use crate::crm::talk_review::judge::MiniMaxJudge;
 use crate::deal_note::link::parse_jikan;
-use crate::flow::detect::parse_hubspot_time;
+use crate::flow::actions::FlowActionState;
+use crate::flow::detect::{jst, parse_hubspot_time};
 use crate::flow::maekaku::{self, CallMeta, ContentSource, JudgeMemory, JudgedCall, Status};
+use crate::handlers::sales_kpi::ST_APO;
 use crate::hubspot::consultant_webhook::owner_display_name;
 use crate::hubspot::{HubSpotClient, HubSpotRecord};
 
@@ -42,6 +49,7 @@ pub static DRAFTER: Premeeting = Premeeting {
     judge: None,
     memory: JudgeMemory::new(),
     judge_limit: maekaku::JUDGE_LIMIT,
+    zoom: None,
 };
 
 pub struct Premeeting {
@@ -51,6 +59,21 @@ pub struct Premeeting {
     pub memory: JudgeMemory,
     /// 判定を待つ最長
     pub judge_limit: std::time::Duration,
+    /// 商談に出る人の Zoom の予定 (試験で固定する)。None なら読む
+    pub zoom: Option<ZoomState>,
+}
+
+impl Premeeting {
+    /// 判定の口。`FLOW_MAEKAKU_AI` が `auto` でなければ None (MiniMax を呼ばない)
+    fn judge(&self) -> Option<Arc<dyn maekaku::Judge>> {
+        match &self.judge {
+            Some(j) => Some(j.clone()),
+            None if AI.mode() == FlowSwitchMode::Auto => {
+                judge_from_env().map(|j| Arc::new(j) as Arc<dyn maekaku::Judge>)
+            }
+            None => None,
+        }
+    }
 }
 
 /// Slack のチャンネルへのまとめ (1 日 1 通)。既定は off
@@ -66,13 +89,14 @@ const DEFAULT_MAIL_BODY: &str = "{会社名} 様\n\n\
 お打ち合わせの日時について、ご連絡いたします。\n\n\
 日時: {日時}\n\
 参加 URL: {会議のURL}\n\n\
+{日程の変更}\n\n\
 ご不明点がございましたら、お気軽にお申し付けください。\n\
 どうぞよろしくお願いいたします。";
 
 const DEFAULT_MAIL_SUBJECT: &str = "{日時} のお打ち合わせについて（{会社名} 様）";
 
 /// 会議の URL が見つからないときに本文に入れる文 (2-2 と同じ)
-const URL_PLACEHOLDER: &str = "会議の URL はここに入ります";
+pub(super) const URL_PLACEHOLDER: &str = "会議の URL はここに入ります";
 
 /// 通話を読むコンタクトの人数 (HSA と同じ)
 const MAX_CONTACTS: usize = 5;
@@ -97,6 +121,22 @@ static MAIL_SUBJECT: SettingSpec = SettingSpec {
     label: "前日の知らせの件名",
     default: || json!(DEFAULT_MAIL_SUBJECT),
     check: check_text,
+};
+/// 日を変えたいときの候補日の出し方 (形は初回 MTG の候補日と同じ。`business_days_before` は使わない)
+static RESCHEDULE: SettingSpec = SettingSpec {
+    key: "premeeting.reschedule_slots",
+    label: "前日の知らせに入れる、選び直しの候補日の出し方",
+    default: || {
+        json!({
+            "business_days_before": 0,
+            "business_days_after": 10,
+            "count": 3,
+            "start_times": ["10:00", "14:00", "16:00"],
+            "minutes": 60,
+            "holidays": []
+        })
+    },
+    check: |v| cs_assigned::parse_slots(v).map(|_| ()),
 };
 static SLACK_CHANNEL: SettingSpec = SettingSpec {
     key: "maekaku.slack_channel",
@@ -280,16 +320,16 @@ fn meeting_key(url: &str) -> String {
 
 /// 案内メールで見つけた会議の URL 1 つ
 #[derive(Debug, Clone, PartialEq)]
-struct FoundUrl {
-    url: String,
+pub(super) struct FoundUrl {
+    pub url: String,
     /// メールの時刻
-    at: Option<String>,
+    pub at: Option<String>,
 }
 
 /// 取引に付いた案内メールから会議の URL を読む (新しい順、会議ごとに 1 つ)。
 /// アポ日確定に入った後に送ったメールだけを見る (前の商談の URL を混ぜない)。
 /// `Err` は人に見せる「読まなかった理由」
-async fn read_meeting_urls(
+pub(super) async fn read_meeting_urls(
     hs: &HubSpotClient,
     email_ids: &[String],
     entered: Option<DateTime<FixedOffset>>,
@@ -450,13 +490,61 @@ async fn read_company_name(
 }
 
 pub(super) async fn read_owner_name(hs: &HubSpotClient, owner_id: &str) -> Option<String> {
+    read_owner(hs, owner_id).await.0
+}
+
+/// 担当者の (名前, メール)
+async fn read_owner(hs: &HubSpotClient, owner_id: &str) -> (Option<String>, Option<String>) {
     if owner_id.is_empty() {
-        return None;
+        return (None, None);
     }
-    let v = hs.owner_by_id(owner_id, false).await.ok()?;
-    let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("");
-    let name = owner_display_name(text("lastName"), text("firstName"));
-    (!name.is_empty()).then_some(name)
+    let Ok(v) = hs.owner_by_id(owner_id, false).await else {
+        return (None, None);
+    };
+    let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").trim();
+    let some = |s: String| (!s.is_empty()).then_some(s);
+    (
+        some(owner_display_name(text("lastName"), text("firstName"))),
+        some(text("email").to_string()),
+    )
+}
+
+/// 日を変えたいときの文と、確かめてほしいこと。候補日は商談の翌営業日から、1 日 1 枠
+fn reschedule_text(ctx: &DraftCtx, zoom: &ZoomState, meeting: NaiveDate) -> (String, Vec<String>) {
+    let mut spec = cs_assigned::parse_slots(&ctx.setting(&RESCHEDULE)).unwrap_or_default();
+    spec.before = 0;
+    let cal = cs_assigned::calendar(&spec.holidays);
+    let why = match zoom {
+        ZoomState::Read(busy) => {
+            let from = cal.on_or_after(meeting + Duration::days(1));
+            let (slots, mut warnings) = cs_assigned::plan_slots(&spec, &cal, from, busy, ctx.now);
+            if !slots.is_empty() {
+                warnings.insert(
+                    0,
+                    "選び直しの候補日は、商談に出る人の Zoom の予定だけで見ています。Zoom に無い予定と重ならないか確かめてください"
+                        .into(),
+                );
+                let list: Vec<String> = slots.iter().map(|s| format!("・{}", s.label())).collect();
+                return (
+                    format!(
+                        "ご都合が合わなくなった場合は、次の日時からご都合のよいものをご返信ください。\n{}",
+                        list.join("\n")
+                    ),
+                    warnings,
+                );
+            }
+            "商談に出る人の Zoom の予定に空きが見つかりません".to_string()
+        }
+        ZoomState::NoOwner => "商談に出る人が分かりません".to_string(),
+        ZoomState::NotConfigured => "Zoom の鍵がありません".to_string(),
+        ZoomState::NotUsing => "商談に出る人が Zoom を使っていません".to_string(),
+        ZoomState::Failed(m) => m.clone(),
+    };
+    (
+        "ご都合が合わなくなった場合は、このメールへのご返信でご希望の日時をお知らせください。"
+            .into(),
+        vec![format!("選び直しの候補日は入れていません（{why}）")],
+    )
 }
 
 /// 判定に使う MiniMax。鍵 (`MINIMAX_API_KEY`) が無ければ None
@@ -481,6 +569,17 @@ fn setting_u64(ctx: &DraftCtx, spec: &SettingSpec) -> u64 {
 
 fn setting_text(ctx: &DraftCtx, spec: &SettingSpec) -> String {
     ctx.setting(spec).as_str().unwrap_or("").trim().to_string()
+}
+
+/// まとめの投稿先。設定が空なら環境の変数
+fn slack_channel(ctx: &DraftCtx) -> String {
+    let s = setting_text(ctx, &SLACK_CHANNEL);
+    if !s.is_empty() {
+        return s;
+    }
+    std::env::var("FLOW_MAEKAKU_SLACK_CHANNEL")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
 }
 
 fn field(
@@ -526,16 +625,13 @@ impl Drafter for Premeeting {
         &["J07"]
     }
 
-    /// 朝の知らせが、だれも開かなくても区分の数を読めるようにする
-    fn prebuild(&self) -> bool {
-        true
-    }
-
     fn settings(&self) -> Vec<&'static SettingSpec> {
         vec![
             &MAIL_BODY,
             &MAIL_SUBJECT,
+            &RESCHEDULE,
             &SLACK_CHANNEL,
+            &morning::SLACK_TIME,
             &MAX_CALLS,
             &CUTOFF_MINUTES,
             &URL_FROM_MAIL,
@@ -550,6 +646,7 @@ impl Drafter for Premeeting {
         Box::pin(async move {
             let hs = ctx.hubspot()?;
             let entered_prop = maekaku::entered_prop();
+            let sales_entered_prop = format!("hs_v2_date_entered_{ST_APO}");
             let deal_props: Vec<&str> = vec![
                 "dealname",
                 "pipeline",
@@ -558,6 +655,7 @@ impl Drafter for Premeeting {
                 maekaku::DATE_PROPS[0],
                 maekaku::DATE_PROPS[1],
                 entered_prop.as_str(),
+                sales_entered_prop.as_str(),
                 TIME_PROP,
                 APO_OWNER_PROP,
             ];
@@ -571,16 +669,14 @@ impl Drafter for Premeeting {
                 .await?;
             let props = &deal.properties;
 
-            // 決まりは BPO のアポ日確定の取引だけ (HSA と同じ)
-            if text_of(props, "dealstage") != maekaku::APPO_STAGE {
+            // 前確の判定は BPO のアポ日確定の取引だけ (HSA と同じ)。前日の知らせは新規営業のアポにも作る
+            let is_bpo = text_of(props, "dealstage") == maekaku::APPO_STAGE;
+            if !is_bpo && text_of(props, "dealstage") != ST_APO {
                 return Ok(vec![FlowDraft {
                     id: "check".into(),
                     kind: FlowDraftKind::Checklist,
-                    title: "前確の判定の対象外".into(),
-                    warnings: vec![
-                        "この取引は BPO のアポ日確定にありません。前確は BPO のアポ日確定の取引だけを見ます"
-                            .to_string(),
-                    ],
+                    title: "前日の知らせの対象外".into(),
+                    warnings: vec!["この取引はもうアポ日確定にありません".to_string()],
                     ..Default::default()
                 }]);
             }
@@ -589,7 +685,7 @@ impl Drafter for Premeeting {
                 return Ok(vec![FlowDraft {
                     id: "check".into(),
                     kind: FlowDraftKind::Checklist,
-                    title: "前確の判定ができません".into(),
+                    title: "前日の知らせを作れません".into(),
                     warnings: vec![
                         "商談予定日が読めません。HubSpot の取引の商談予定日を確かめてください"
                             .to_string(),
@@ -601,28 +697,33 @@ impl Drafter for Premeeting {
             // 通話 (読めなければ判定しない。「架電なし」にしない)
             let id = task.object_id.as_str();
             let contact_ids = linked_ids(hs, id, &mut assoc, "contacts").await?;
-            let direct_calls = linked_ids(hs, id, &mut assoc, "calls").await?;
             let company_ids = linked_ids(hs, id, &mut assoc, "companies").await;
             let email_ids = linked_ids(hs, id, &mut assoc, "emails").await;
-            let calls = read_calls(hs, direct_calls, &contact_ids).await?;
+            let calls = if is_bpo {
+                let direct = linked_ids(hs, id, &mut assoc, "calls").await?;
+                read_calls(hs, direct, &contact_ids).await?
+            } else {
+                vec![]
+            };
 
-            let entered = maekaku::entered_at(props);
+            let entered = if is_bpo {
+                maekaku::entered_at(props)
+            } else {
+                parse_hubspot_time(&text_of(props, &sales_entered_prop))
+            };
             let cutoff = setting_u64(ctx, &CUTOFF_MINUTES) as i64;
             let max_calls = setting_u64(ctx, &MAX_CALLS) as usize;
             let after = maekaku::calls_after_cutoff(entered, &calls, cutoff);
             let untimed = calls.iter().filter(|c| c.at.is_none()).count();
-            let judge: Option<Arc<dyn maekaku::Judge>> = match &self.judge {
-                Some(j) => Some(j.clone()),
-                None if AI.mode() == FlowSwitchMode::Auto => {
-                    judge_from_env().map(|j| Arc::new(j) as Arc<dyn maekaku::Judge>)
-                }
-                None => None,
-            };
+            let judge = self.judge();
             let url_wanted = ctx.setting(&URL_FROM_MAIL).as_bool().unwrap_or(true);
             let owner_id = text_of(props, "hubspot_owner_id");
+            // 引き継ぎの前は、担当がアポを取った人のまま。商談に出る人とは限らない (新規営業のアポは担当が出る)
+            let still_apo =
+                is_bpo && !owner_id.is_empty() && owner_id == text_of(props, APO_OWNER_PROP);
 
             // 判定を待つ間に、ほかの下書きに要るものを読む
-            let (judged, owner_name, emails, company, urls) = futures::join!(
+            let (judged, (owner_name, zoom), emails, company, urls) = futures::join!(
                 maekaku::judge_calls(
                     judge.as_ref(),
                     &self.memory,
@@ -631,7 +732,16 @@ impl Drafter for Premeeting {
                     max_calls,
                     self.judge_limit,
                 ),
-                read_owner_name(hs, &owner_id),
+                async {
+                    let (name, email) = read_owner(hs, &owner_id).await;
+                    let zoom = match (&self.zoom, email) {
+                        _ if still_apo => ZoomState::NoOwner,
+                        (Some(z), _) => z.clone(),
+                        (None, Some(e)) => cs_assigned::read_zoom(&e, ctx.now).await,
+                        (None, None) => ZoomState::NoOwner,
+                    };
+                    (name, zoom)
+                },
                 read_contact_emails(hs, &contact_ids),
                 async { read_company_name(hs, &company_ids?).await },
                 async {
@@ -663,105 +773,114 @@ impl Drafter for Premeeting {
 
             let mut drafts = Vec::new();
 
-            // ---- 1. 判定 ----
-            let mut check_warnings: Vec<String> = outcome.failures.clone();
-            if outcome.status == Status::Done {
-                check_warnings.push(
-                    "前確は済んでいます。この「やること」は商談の日まで一覧に残ります".to_string(),
-                );
-            }
-            let memo_only = judged
-                .iter()
-                .filter(|j| j.source == ContentSource::Memo)
-                .count();
-            if memo_only > 0 {
-                check_warnings.push(format!(
-                    "文字起こしが無いため、通話のメモで判定した通話が {memo_only} 件あります"
-                ));
-            }
-            let empty = after
-                .iter()
-                .take(max_calls)
-                .filter(|c| c.content().is_none())
-                .count();
-            if empty > 0 {
-                check_warnings.push(format!(
-                    "文字起こしもメモも無いため、判定していない通話が {empty} 件あります"
-                ));
-            }
-            if untimed > 0 {
-                check_warnings.push(format!(
-                    "時刻が読めない通話が {untimed} 件あり、架電の件数に入れていません"
-                ));
-            }
-            if contact_ids.len() > MAX_CONTACTS {
-                check_warnings.push(format!(
-                    "担当者が {} 人付いているため、通話は先頭の {MAX_CONTACTS} 人の分だけを見ました",
-                    contact_ids.len()
-                ));
-            }
-            let latest = match (&outcome.latest_at, outcome.latest_duration_sec) {
-                (Some(at), Some(sec)) => Some(format!("{at}（{sec}秒）")),
-                _ => None,
-            };
-            let mut check_sources = vec![FlowDraftSource {
-                label: "取引（HubSpot）".into(),
-                url: Some(task.hubspot_url.clone()),
-                ..Default::default()
-            }];
-            check_sources.extend(judged.iter().map(|j| {
-                let mut s = call_source(j);
-                // AI を使わないときは、人が読んで確かめられるように記録の頭を出す
-                if judge.is_none() {
-                    s.quote = after
-                        .iter()
-                        .find(|c| c.id == j.call_id)
-                        .and_then(|c| c.content())
-                        .map(|(text, _)| text.chars().take(RECORD_CHARS).collect());
+            // ---- 1. 判定 (BPO のアポだけ) ----
+            if is_bpo {
+                let mut check_warnings: Vec<String> = outcome.failures.clone();
+                if outcome.status == Status::Done {
+                    check_warnings.push(
+                        "前確は済んでいます。この「やること」は商談の日まで一覧に残ります"
+                            .to_string(),
+                    );
                 }
-                s
-            }));
-            drafts.push(FlowDraft {
-                id: "check".into(),
-                kind: FlowDraftKind::Checklist,
-                title: format!("前確の判定：{}", outcome.status.label()),
-                fields: vec![
-                    field(
-                        "判定",
-                        None,
-                        Some(outcome.status.label().to_string()),
-                        "前確の決まり（アポ確定の後の架電と、その記録）",
-                    ),
-                    field("商談日", None, Some(when.clone()), "取引の商談予定日と時刻"),
-                    field(
-                        "アポ確定以降の架電",
-                        None,
-                        Some(format!("{} 件", outcome.calls_after)),
-                        &format!(
-                            "アポ日確定に入って {cutoff} 分より後の、取引と担当者に付いた通話"
+                let memo_only = judged
+                    .iter()
+                    .filter(|j| j.source == ContentSource::Memo)
+                    .count();
+                if memo_only > 0 {
+                    check_warnings.push(format!(
+                        "文字起こしが無いため、通話のメモで判定した通話が {memo_only} 件あります"
+                    ));
+                }
+                let empty = after
+                    .iter()
+                    .take(max_calls)
+                    .filter(|c| c.content().is_none())
+                    .count();
+                if empty > 0 {
+                    check_warnings.push(format!(
+                        "文字起こしもメモも無いため、判定していない通話が {empty} 件あります"
+                    ));
+                }
+                if untimed > 0 {
+                    check_warnings.push(format!(
+                        "時刻が読めない通話が {untimed} 件あり、架電の件数に入れていません"
+                    ));
+                }
+                if contact_ids.len() > MAX_CONTACTS {
+                    check_warnings.push(format!(
+                        "担当者が {} 人付いているため、通話は先頭の {MAX_CONTACTS} 人の分だけを見ました",
+                        contact_ids.len()
+                    ));
+                }
+                let latest = match (&outcome.latest_at, outcome.latest_duration_sec) {
+                    (Some(at), Some(sec)) => Some(format!("{at}（{sec}秒）")),
+                    _ => None,
+                };
+                let mut check_sources = vec![FlowDraftSource {
+                    label: "取引（HubSpot）".into(),
+                    url: Some(task.hubspot_url.clone()),
+                    ..Default::default()
+                }];
+                check_sources.extend(judged.iter().map(|j| {
+                    let mut s = call_source(j);
+                    // AI を使わないときは、人が読んで確かめられるように記録の頭を出す
+                    if judge.is_none() {
+                        s.quote = after
+                            .iter()
+                            .find(|c| c.id == j.call_id)
+                            .and_then(|c| c.content())
+                            .map(|(text, _)| text.chars().take(RECORD_CHARS).collect());
+                    }
+                    s
+                }));
+                drafts.push(FlowDraft {
+                    id: "check".into(),
+                    kind: FlowDraftKind::Checklist,
+                    title: format!("前確の判定：{}", outcome.status.label()),
+                    fields: vec![
+                        field(
+                            "判定",
+                            None,
+                            Some(outcome.status.label().to_string()),
+                            "前確の決まり（アポ確定の後の架電と、その記録）",
                         ),
-                    ),
-                    field("最新の通話", None, latest, "取引と担当者に付いた通話の記録"),
-                    field(
-                        "要点",
-                        None,
-                        outcome.summary.clone(),
-                        "判定した通話の記録（引用は記録にあるものだけ）",
-                    ),
-                    field(
-                        "理由",
-                        None,
-                        Some(outcome.reason.clone()),
-                        "前確の決まり（アポ確定の後の架電と、その記録）",
-                    ),
-                ],
-                warnings: check_warnings,
-                sources: check_sources,
-                ..Default::default()
-            });
+                        field("商談日", None, Some(when.clone()), "取引の商談予定日と時刻"),
+                        field(
+                            "アポ確定以降の架電",
+                            None,
+                            Some(format!("{} 件", outcome.calls_after)),
+                            &format!(
+                                "アポ日確定に入って {cutoff} 分より後の、取引と担当者に付いた通話"
+                            ),
+                        ),
+                        field("最新の通話", None, latest, "取引と担当者に付いた通話の記録"),
+                        field(
+                            "要点",
+                            None,
+                            outcome.summary.clone(),
+                            "判定した通話の記録（引用は記録にあるものだけ）",
+                        ),
+                        field(
+                            "理由",
+                            None,
+                            Some(outcome.reason.clone()),
+                            "前確の決まり（アポ確定の後の架電と、その記録）",
+                        ),
+                    ],
+                    warnings: check_warnings,
+                    sources: check_sources,
+                    ..Default::default()
+                });
+            }
 
             // ---- 2. 顧客あての前日の知らせ (表示とコピーだけ) ----
             let mut mail_warnings = Vec::new();
+            if !is_bpo {
+                mail_warnings.push(
+                    "前確の電話の判定は BPO のアポだけです。この取引の電話は見ていません"
+                        .to_string(),
+                );
+            }
             let emails = match emails {
                 Ok(v) if v.is_empty() => {
                     mail_warnings.push(
@@ -795,8 +914,6 @@ impl Drafter for Premeeting {
                 }
             };
             mail_warnings.extend(time_warning(&raw_time, minutes));
-            // 引き継ぎの前は、担当がアポを取った人のまま。商談に出る人とは限らない
-            let still_apo = !owner_id.is_empty() && owner_id == text_of(props, APO_OWNER_PROP);
             let attendee = owner_name.as_deref().filter(|_| !still_apo);
             if still_apo {
                 mail_warnings.push(
@@ -814,7 +931,17 @@ impl Drafter for Premeeting {
                 url: Some(task.hubspot_url.clone()),
                 ..Default::default()
             }];
+            // この商談の会議を (別の行からでも) 作ってあれば、その URL を使う
+            let made_url = minutes
+                .and_then(|m| {
+                    let at = meeting.and_hms_opt(0, 0, 0)? + Duration::minutes(m);
+                    jst().from_local_datetime(&at).single()
+                })
+                .and_then(|at| ctx.action("apo_handover", &meeting_id("zoom", at)))
+                .filter(|a| a.state == FlowActionState::Done && a.result.starts_with("https://"))
+                .map(|a| a.result.clone());
             let url_text = match urls {
+                _ if made_url.is_some() => made_url.unwrap_or_default(),
                 Ok(found) => {
                     mail_sources.extend(found.iter().map(|f| FlowDraftSource {
                         label: "取引に付いた案内メール（Zoom の参加 URL）".into(),
@@ -851,10 +978,15 @@ impl Drafter for Premeeting {
                 }
             };
 
+            let (reschedule, slot_warnings) = reschedule_text(ctx, &zoom, meeting);
+            mail_warnings.extend(slot_warnings);
             let body_tpl = setting_text(ctx, &MAIL_BODY);
             let subject_tpl = setting_text(ctx, &MAIL_SUBJECT);
-            let mut values: Vec<(&str, &str)> =
-                vec![("日時", when.as_str()), ("会議のURL", &url_text)];
+            let mut values: Vec<(&str, &str)> = vec![
+                ("日時", when.as_str()),
+                ("会議のURL", &url_text),
+                ("日程の変更", &reschedule),
+            ];
             if let Some(c) = company.as_deref() {
                 values.push(("会社名", c));
             }
@@ -876,18 +1008,11 @@ impl Drafter for Premeeting {
                 ..Default::default()
             });
 
-            // ---- 3. Slack のチャンネルへのまとめ (1 日 1 通) ----
-            let channel = {
-                let s = setting_text(ctx, &SLACK_CHANNEL);
-                if s.is_empty() {
-                    std::env::var("FLOW_MAEKAKU_SLACK_CHANNEL")
-                        .ok()
-                        .map(|s| s.trim().to_string())
-                        .unwrap_or_default()
-                } else {
-                    s
-                }
-            };
+            // ---- 3. Slack のチャンネルへのまとめ (1 日 1 通。BPO のアポだけ) ----
+            if !is_bpo {
+                return Ok(drafts);
+            }
+            let channel = slack_channel(ctx);
             let mut slack_warnings = Vec::new();
             if channel.is_empty() {
                 slack_warnings.push(
@@ -960,10 +1085,12 @@ mod tests {
     const DEAL_ID: &str = "100";
     const OWNER_ID: &str = "1";
 
-    type Responder = Arc<dyn Fn(&str, &str, &Value) -> Value + Send + Sync>;
+    pub(super) type Responder = Arc<dyn Fn(&str, &str, &Value) -> Value + Send + Sync>;
 
     /// 偽 HubSpot。受け取った (メソッド, パス) を記録する
-    async fn spawn_fake(responder: Responder) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
+    pub(super) async fn spawn_fake(
+        responder: Responder,
+    ) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
         let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
         let seen_in = seen.clone();
         let app = Router::new().fallback(move |req: Request| {
@@ -989,7 +1116,7 @@ mod tests {
         (format!("http://{addr}"), seen)
     }
 
-    fn client(base: &str) -> Arc<HubSpotClient> {
+    pub(super) fn client(base: &str) -> Arc<HubSpotClient> {
         Arc::new(
             HubSpotClient::new(
                 "test-token".into(),
@@ -1194,6 +1321,7 @@ mod tests {
             judge,
             memory: JudgeMemory::new(),
             judge_limit: Duration::from_secs(5),
+            zoom: Some(ZoomState::NotConfigured),
         }
     }
 
@@ -1255,7 +1383,7 @@ mod tests {
         )]))
         .await;
         let ctx = DraftCtx::for_test(Some(client(&base)), None);
-        let drafts = DRAFTER.build(&task(), &ctx).await.unwrap();
+        let drafts = drafter(None).build(&task(), &ctx).await.unwrap();
         assert_eq!(drafts.len(), 3);
 
         let check = &drafts[0];
@@ -1301,7 +1429,12 @@ mod tests {
         );
         assert!(mail.switch.is_none(), "顧客へ送るボタンを作らない");
         // 1 つだけ見つかった URL は入れるが、確かめてもらう
-        assert_eq!(mail.warnings.len(), 1, "{:?}", mail.warnings);
+        assert_eq!(mail.warnings.len(), 2, "{:?}", mail.warnings);
+        assert!(warned(
+            mail,
+            "選び直しの候補日は入れていません（Zoom の鍵がありません）"
+        ));
+        assert!(body.contains("ご希望の日時をお知らせください"), "{body}");
         assert!(warned(mail, "14:00 の会議か確かめてください"));
 
         let slack = &drafts[2];
@@ -1427,27 +1560,115 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bpoのアポ日確定でなければ判定しない() {
-        let (base, seen) = spawn_fake(Arc::new(|method: &str, path: &str, _b: &Value| {
-            if method == "GET" && path == format!("/crm/v3/objects/deals/{DEAL_ID}") {
-                let mut d = deal_props();
-                d["properties"]["dealstage"] = json!("52035886");
-                return d;
-            }
-            json!({ "results": [] })
-        }))
-        .await;
-        let ctx = DraftCtx::for_test(Some(client(&base)), None);
-        let drafts = DRAFTER.build(&task(), &ctx).await.unwrap();
+    async fn アポ日確定でなければ作らない() {
+        let mut w = world(&[]);
+        w.deal["properties"]["dealstage"] = json!("52035887");
+        let drafts = build_with(w).await;
         assert_eq!(drafts.len(), 1);
-        assert_eq!(drafts[0].title, "前確の判定の対象外");
-        assert!(drafts[0].warnings[0].contains("BPO のアポ日確定"));
-        // 通話は読まない
+        assert_eq!(drafts[0].title, "前日の知らせの対象外");
+    }
+
+    /// 新規営業のアポ: 前日の知らせだけを作る。電話は読まず、判定もまとめも出さない
+    fn sales_world() -> World {
+        let mut w = world(&[]);
+        let p = &mut w.deal["properties"];
+        p["pipeline"] = json!("21724969");
+        p["dealstage"] = json!(ST_APO);
+        p[maekaku::entered_prop()] = Value::Null;
+        p[format!("hs_v2_date_entered_{ST_APO}")] = json!("2026-12-14T01:00:00.000Z");
+        // 新規営業は、アポを取った人がそのまま商談に出る
+        p[APO_OWNER_PROP] = json!(OWNER_ID);
+        w
+    }
+
+    #[tokio::test]
+    async fn 新規営業のアポは前日の知らせだけを作る() {
+        let (base, seen) = spawn_fake(serve(sales_world())).await;
+        let ctx = DraftCtx::for_test(Some(client(&base)), None);
+        let drafts = drafter(None).build(&task(), &ctx).await.unwrap();
+        assert_eq!(drafts.len(), 1);
+        let d = &drafts[0];
+        assert_eq!(d.id, "mail");
+        let body = d.body_text.as_ref().unwrap();
+        assert!(
+            body.contains("https://example.zoom.us/j/1234567890"),
+            "{body}"
+        );
+        assert!(body.contains("担当一号です"), "{body}");
+        assert!(warned(d, "前確の電話の判定は BPO のアポだけ"));
+        assert!(!warned(d, "アポを取った人のまま"), "{:?}", d.warnings);
         assert!(!seen
             .lock()
             .unwrap()
             .iter()
-            .any(|(_, p)| p.contains("/calls/")));
+            .any(|(_, p)| p.contains("calls")));
+    }
+
+    #[tokio::test]
+    async fn 選び直しの候補日は_商談の翌営業日から空いている枠を入れる() {
+        // 12/17 (木) の 10:00 は埋まっている
+        let busy = cs_assigned::Busy {
+            start: DateTime::parse_from_rfc3339("2026-12-17T10:00:00+09:00").unwrap(),
+            minutes: Some(60),
+            topic: "別の予定".into(),
+        };
+        let (base, _) = spawn_fake(serve(sales_world())).await;
+        let mut ctx = DraftCtx::for_test(Some(client(&base)), None);
+        let start = DateTime::parse_from_rfc3339("2026-12-16T14:00:00+09:00").unwrap();
+        ctx.actions = vec![crate::flow::actions::FlowActionStatus {
+            drafter: "apo_handover".into(),
+            draft_id: meeting_id("zoom", start),
+            state: FlowActionState::Done,
+            by: "fs@example.com".into(),
+            at: "2026-12-14T11:00:00+09:00".into(),
+            result: "https://example.zoom.us/j/777".into(),
+            choice: None,
+            choice_label: String::new(),
+            settled_by: None,
+            settled_at: None,
+            can_settle: false,
+        }];
+        let mut p = drafter(None);
+        p.zoom = Some(ZoomState::Read(vec![busy]));
+        let d = &p.build(&task(), &ctx).await.unwrap()[0];
+        let body = d.body_text.as_ref().unwrap();
+        assert!(body.contains("次の日時からご都合のよいもの"), "{body}");
+        assert_eq!(body.matches("\n・").count(), 3, "{body}");
+        assert!(!body.contains("12月16日（水）10:00"), "{body}");
+        assert!(!body.contains("12月17日（木）10:00"), "{body}");
+        assert!(!body.contains("別の予定"), "{body}");
+        assert!(warned(d, "Zoom の予定だけで見ています"));
+        // この商談のために作った会議の URL を、メールの URL より先に使う
+        assert!(body.contains("https://example.zoom.us/j/777"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn 引き継ぎの前と_空きが無いときは候補日を入れず理由を出す() {
+        // BPO で担当がアポを取った人のまま: その人の予定で候補日を出さない
+        let mut w = world(&[]);
+        w.deal["properties"][APO_OWNER_PROP] = json!(OWNER_ID);
+        for (w, zoom, why) in [
+            (w, ZoomState::Read(vec![]), "商談に出る人が分かりません"),
+            (sales_world(), ZoomState::NotUsing, "Zoom を使っていません"),
+            (
+                sales_world(),
+                ZoomState::Failed("予定を読めませんでした".into()),
+                "予定を読めませんでした",
+            ),
+        ] {
+            let (base, _) = spawn_fake(serve(w)).await;
+            let ctx = DraftCtx::for_test(Some(client(&base)), None);
+            let mut p = drafter(None);
+            p.zoom = Some(zoom);
+            let drafts = p.build(&task(), &ctx).await.unwrap();
+            let d = drafts.iter().find(|d| d.id == "mail").unwrap();
+            assert!(warned(d, why), "{:?}", d.warnings);
+            assert!(d
+                .body_text
+                .as_ref()
+                .unwrap()
+                .contains("ご希望の日時をお知らせください"));
+        }
     }
 
     #[tokio::test]
@@ -1461,7 +1682,7 @@ mod tests {
         }))
         .await;
         let ctx = DraftCtx::for_test(Some(client(&base)), None);
-        let err = DRAFTER.build(&task(), &ctx).await.unwrap_err();
+        let err = drafter(None).build(&task(), &ctx).await.unwrap_err();
         assert!(
             err.0.contains("HubSpot") || err.0.contains("読め"),
             "{}",
@@ -1482,9 +1703,9 @@ mod tests {
         }))
         .await;
         let ctx = DraftCtx::for_test(Some(client(&base)), None);
-        let drafts = DRAFTER.build(&task(), &ctx).await.unwrap();
+        let drafts = drafter(None).build(&task(), &ctx).await.unwrap();
         assert_eq!(drafts.len(), 1);
-        assert_eq!(drafts[0].title, "前確の判定ができません");
+        assert_eq!(drafts[0].title, "前日の知らせを作れません");
         assert!(drafts[0].warnings[0].contains("商談予定日が読めません"));
     }
 
@@ -1538,8 +1759,8 @@ mod tests {
     }
 
     #[test]
-    fn 周回で先に作る_判定の待ちは部品の上限より短い() {
-        assert!(DRAFTER.prebuild());
+    fn 周回では先に作らない_判定の待ちは部品の上限より短い() {
+        assert!(!DRAFTER.prebuild());
         assert!(DRAFTER.judge_limit <= Duration::from_secs(30));
     }
 

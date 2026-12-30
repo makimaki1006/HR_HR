@@ -20,7 +20,6 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_RULES_JSON: &str = include_str!("default_rules.json");
 
 /// 役割の名前 (この 7 つだけ。書き間違いを検査で止めるため)。
-/// 「ユニット長」は担当の対応表 (3-2) が確かめた役割を入れるための名前で、既定の決まりからはまだ使わない
 pub const KNOWN_ROLES: [&str; 7] = [
     "事業部長",
     "マネージャー",
@@ -30,6 +29,42 @@ pub const KNOWN_ROLES: [&str; 7] = [
     "管理",
     "ユニット長",
 ];
+
+/// ユニットごとに 1 人の役割。役割 → メールの表では「ユニット長:ユニットの名前」を鍵にする ([`role_key`])。
+/// ほかの役割は役割ごとに 1 人
+pub const UNIT_LEAD: &str = "ユニット長";
+
+/// 役割 → メールの表の鍵
+pub fn role_key(role: &str, unit: &str) -> String {
+    if role == UNIT_LEAD {
+        format!("{role}:{}", unit.trim())
+    } else {
+        role.to_string()
+    }
+}
+
+/// 人に見せる役割の名前
+pub fn role_label(role: &str, unit: &str) -> String {
+    if role == UNIT_LEAD && !unit.trim().is_empty() {
+        format!("{role}（{}）", unit.trim())
+    } else {
+        role.to_string()
+    }
+}
+
+/// 表の鍵を (役割, ユニット) に分ける
+pub fn split_role_key(key: &str) -> (&str, &str) {
+    match key.split_once(':') {
+        Some((UNIT_LEAD, unit)) => (UNIT_LEAD, unit),
+        _ => (key, ""),
+    }
+}
+
+/// 使える鍵か (ユニット長にはユニットの名前が要る)
+pub fn known_role_key(key: &str) -> bool {
+    let (role, unit) = split_role_key(key);
+    KNOWN_ROLES.contains(&role) && (role != UNIT_LEAD || !unit.trim().is_empty())
+}
 
 const DEFAULT_CADENCE_MINUTES: u32 = 15;
 const DEFAULT_LOOKBACK_DAYS: u32 = 90;
@@ -298,6 +333,10 @@ pub const UNREPORTED_SINCE: &str = "unreported_since";
 pub enum CalendarSpec {
     /// 月の第 n 営業日
     MonthlyBusinessDay(u32),
+    /// 月の最後の営業日の n 営業日前 (0 = 最後の営業日)
+    BeforeMonthEnd(u32),
+    /// 月の最後の営業日 (`"monthly_last_business_day"`)
+    MonthlyLastBusinessDay,
     /// 毎週この曜日 (mon〜sun。休みならその後の営業日)
     Weekly(String),
 }
@@ -374,6 +413,13 @@ pub struct Rule {
 }
 
 impl Rule {
+    /// 担当がユニット長の決まりか (ユニットごとに 1 つ出す)
+    pub fn for_unit_leads(&self) -> bool {
+        self.assignee
+            .iter()
+            .any(|a| matches!(a, Assignee::Role(r) if r == UNIT_LEAD))
+    }
+
     pub fn lookback(&self, cfg: &FlowConfig) -> u32 {
         self.lookback_days.unwrap_or(cfg.lookback_days)
     }
@@ -467,8 +513,8 @@ impl FlowConfig {
             }
         }
         for (role, email) in self.roles.iter().chain(&self.role_candidates) {
-            if !KNOWN_ROLES.contains(&role.as_str()) {
-                e.push(format!("役割「{role}」は決まった名前ではありません"));
+            if !known_role_key(role) {
+                e.push(format!("役割「{role}」は決まった名前ではありません（ユニット長は「ユニット長:ユニットの名前」）"));
             }
             if !email.is_empty() && !looks_like_email(email) {
                 e.push(format!(
@@ -641,6 +687,9 @@ impl Rule {
                     Some(CalendarSpec::MonthlyBusinessDay(n)) if !(1..=20).contains(n) => {
                         e.push(p("月の第 n 営業日は 1〜20 にしてください".into()))
                     }
+                    Some(CalendarSpec::BeforeMonthEnd(n)) if *n > 15 => e.push(p(
+                        "月の最後の営業日の n 営業日前は 0〜15 にしてください".into(),
+                    )),
                     Some(CalendarSpec::Weekly(w)) if parse_weekday(w).is_none() => {
                         e.push(p("曜日は mon〜sun で書いてください".into()))
                     }
@@ -730,7 +779,7 @@ pub fn parse_confirmed_roles(json: &str) -> Result<BTreeMap<String, String>, Str
     let m: BTreeMap<String, String> = serde_json::from_str(json)
         .map_err(|_| "役割名とメールの組の形ではありません".to_string())?;
     for (role, email) in &m {
-        if !KNOWN_ROLES.contains(&role.as_str()) {
+        if !known_role_key(role) {
             return Err(format!("役割「{role}」は決まった名前ではありません"));
         }
         if !email.trim().is_empty() && !looks_like_email(email) {

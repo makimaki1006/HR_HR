@@ -1,7 +1,16 @@
-//! 2-2 BPO のアポを FS に渡す (J06)。
+//! 2-2 アポの会議と案内 (J06・J06b・J06c・J07)。
 //!
-//! BPO がアポを取ったら、商談に出る FS の案・取引の担当の付け替えの案・Zoom の会議の案・
+//! アポが取れたら、商談に出る FS の案・取引の担当の付け替えの案・Zoom の会議の案・
 //! 顧客への案内メールの下書きを先に作る。作るのは自動、押すのは人。
+//!
+//! ## どの行に何を出すか
+//! - J06 (BPO のアポで、担当がまだ BPO の人): 付け替えの案・会議・案内
+//! - J06b (BPO のアポで、担当がもう FS)・J06c (新規営業が取ったアポ): 担当がそのまま商談に出るので、
+//!   付け替えの案は出さず、会議と案内だけ。担当が分からないときだけ付け替えの案に戻る
+//! - J07 (商談の前日): 送った案内メールに会議の URL が見つからないときだけ、会議の案を出す
+//!   (作った URL は、同じ行の前日の知らせの文に入る)
+//!
+//! アポ日確定に入った後に送ったメールに会議の URL があれば、案内の文に写し、会議の案に「もう 1 つできます」と出す。
 //!
 //! ## 担当の書き込みはしない (スイッチは常に off)
 //! いまの HR_HR の決まりでは、ステージを移さない取引担当の書き込み (`hubspot_owner_id`) は断られる
@@ -17,6 +26,7 @@
 //! 会議の下書きの名前には商談の日時を入れる ([`meeting_id`])。日時が変われば別の下書きになり、作り直せる。
 //! 会議は `FLOW_ZOOM_CREATE` (既定 off) のときだけ作る。作る前に [`crate::flow::zoom_meeting`] が
 //! 同じ時刻・同じ件名の会議を探し、あれば作らない。記録 (`flow_actions`) に結果があるときも作らない。
+//! 会議の記録は取引と日時で 1 つなので、別の行 (J06 で作って J07 を開いたときなど) からも同じ結果が見える。
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -84,7 +94,14 @@ const DEAL_PROPS: &[&str] = &[
     "scheduled_business_meeting_date",
     "bpo_23",
     "jikan",
+    "pipeline",
+    "hs_v2_date_entered_1095457875",
+    "hs_v2_date_entered_52035886",
 ];
+/// BPO のパイプライン
+const BPO_PIPELINE: &str = "753186575";
+/// BPO のチーム。担当がこのチームの人なら、まだ FS に渡っていない (決まりの表の J06 と同じ)
+const BPO_TEAM: &str = "BPO_リクロジ";
 /// 担当者の一覧を読むページ数の上限 (1 ページ 100 人)
 const MAX_OWNER_PAGES: usize = 5;
 /// 候補者 1 人のその日の商談件数を数える検索の件数の上限
@@ -485,14 +502,22 @@ struct DealRead {
     company: Option<String>,
     /// 主の会社が分からないまま、2 社以上から選んだ
     company_unsure: bool,
+    /// 取引に付いたメール (多すぎて読み切れなければ理由)
+    emails: Result<Vec<String>, String>,
 }
 
 async fn read_deal(hs: &HubSpotClient, deal_id: &str) -> Result<DealRead, DraftError> {
     let (deal, mut assoc) = hs
-        .get_object_with_associations("deals", deal_id, DEAL_PROPS, &["contacts", "companies"])
+        .get_object_with_associations(
+            "deals",
+            deal_id,
+            DEAL_PROPS,
+            &["contacts", "companies", "emails"],
+        )
         .await?;
     let (contacts, more) = assoc.remove("contacts").unwrap_or_default();
     let (companies, _) = assoc.remove("companies").unwrap_or_default();
+    let (emails, more_emails) = assoc.remove("emails").unwrap_or_default();
     // `deal_to_company` が「主」の印 (無印は `deal_to_company_unlabeled`)
     let primary = companies
         .iter()
@@ -507,7 +532,43 @@ async fn read_deal(hs: &HubSpotClient, deal_id: &str) -> Result<DealRead, DraftE
             .collect(),
         company_unsure: primary.is_none() && companies.len() > 1,
         company: primary.or(companies.first()).map(|c| c.id.clone()),
+        emails: if more_emails {
+            Err("取引に付いたメールが多いため、会議の URL があるかは見ていません".into())
+        } else {
+            Ok(emails.into_iter().map(|e| e.id).collect())
+        },
     })
+}
+
+/// 取引の担当がそのまま商談に出る人なら、その人。まだ FS に渡っていない・担当が分からないときは None
+async fn received_by(
+    hs: &HubSpotClient,
+    junction: &str,
+    owner_id: Option<&str>,
+    apo_id: Option<&str>,
+    is_bpo: bool,
+    team: &str,
+) -> Result<Option<FsPerson>, DraftError> {
+    let Some(id) = owner_id.filter(|_| !(is_bpo && owner_id == apo_id)) else {
+        return Ok(None);
+    };
+    let row = match hs.owner_by_id(id, false).await {
+        Ok(v) => parse_owner(&v),
+        // 有効な担当者でない (辞めた人など)
+        Err(HubSpotError::NotFound) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let in_team = |o: &OwnerRow, t: &str| o.teams.iter().any(|x| x == t.trim());
+    Ok(row
+        .filter(|o| !is_bpo || !in_team(o, BPO_TEAM))
+        // J06 は「渡す」行なので、FS のチームの人と分かるときだけ
+        .filter(|o| junction != "J06" || in_team(o, team))
+        .map(|o| FsPerson {
+            id: o.id,
+            name: o.name,
+            email: o.email,
+            meetings: None,
+        }))
 }
 
 impl Drafter for ApoHandover {
@@ -520,7 +581,7 @@ impl Drafter for ApoHandover {
     }
 
     fn junctions(&self) -> &'static [&'static str] {
-        &["J06"]
+        &["J06", "J06b", "J06c", "J07"]
     }
 
     fn settings(&self) -> Vec<&'static SettingSpec> {
@@ -540,6 +601,7 @@ impl Drafter for ApoHandover {
                 contacts_more,
                 company,
                 company_unsure,
+                emails,
             } = read_deal(hs, &task.object_id).await?;
             let prop = |k: &str| {
                 deal.properties
@@ -572,7 +634,23 @@ impl Drafter for ApoHandover {
                 .as_str()
                 .unwrap_or("新規営業")
                 .to_string();
-            let plan = plan_fs(ctx, &team, day).await?;
+            let is_bpo = prop("pipeline").as_deref() == Some(BPO_PIPELINE);
+
+            // 案内メールにもう会議の URL があるか (アポ日確定に入った後に送ったメールだけ)
+            let entered = prop(if is_bpo {
+                "hs_v2_date_entered_1095457875"
+            } else {
+                "hs_v2_date_entered_52035886"
+            })
+            .and_then(|s| parse_hubspot_time(&s));
+            let sent_urls = match &emails {
+                Ok(ids) => super::premeeting::read_meeting_urls(hs, ids, entered).await,
+                Err(why) => Err(why.clone()),
+            };
+            let day_before = task.junction == "J07";
+            if day_before && !matches!(&sent_urls, Ok(v) if v.is_empty()) {
+                return Ok(vec![]);
+            }
 
             let deal_url = record_url(&hubspot_portal_id(), RecordType::Deal, &task.object_id);
             let source_deal = FlowDraftSource {
@@ -583,68 +661,89 @@ impl Drafter for ApoHandover {
                 ..Default::default()
             };
 
-            // ── 取引の担当の付け替えの案 (押すボタンは出さない) ──
-            let mut owner_warnings = plan.warnings.clone();
-            owner_warnings.push(OWNER_WRITE_REASON.to_string());
-            if day.is_none() {
-                owner_warnings.push("取引に商談予定日がありません".into());
-            }
-            let chosen_name = plan
-                .chosen
-                .as_ref()
-                .map(|c| c.name.clone())
-                .unwrap_or_else(|| "候補から人が選ぶ".to_string());
-            let owner_fields = vec![
-                FlowDraftField {
-                    label: "取引の担当（いま）".into(),
-                    current: plan.owner_name(owner_id.as_deref()),
-                    proposed: Some(chosen_name.clone()),
-                    source: "取引の担当者".into(),
-                },
-                FlowDraftField {
-                    label: "選んだ理由".into(),
-                    current: None,
-                    proposed: Some(plan.reason.clone()),
-                    source: "設定「新規営業の割り当て」".into(),
-                },
-                FlowDraftField {
-                    label: "アポ獲得者（BPO）".into(),
-                    current: plan.owner_name(apo_id.as_deref()),
-                    proposed: None,
-                    source: "取引のアポ獲得者".into(),
-                },
-                FlowDraftField {
-                    label: "商談予定日時".into(),
-                    current: Some(when_text(day, minutes)),
-                    proposed: None,
-                    source: "取引の商談予定日と時刻".into(),
-                },
-            ];
-            let owner_write = match &plan.chosen {
-                Some(c) => vec![WouldWrite {
-                    label: "取引の担当".into(),
-                    object: "deals".into(),
-                    id: task.object_id.clone(),
-                    property: "hubspot_owner_id".into(),
-                    from: owner_id.clone(),
-                    to: c.id.clone(),
-                    from_text: plan.owner_name(owner_id.as_deref()),
-                    to_text: Some(c.name.clone()),
-                    pipeline_id: None,
-                }],
-                None => Vec::new(),
+            let received = received_by(
+                hs,
+                &task.junction,
+                owner_id.as_deref(),
+                apo_id.as_deref(),
+                is_bpo,
+                &team,
+            )
+            .await?;
+            let host_source = if received.is_some() {
+                "取引の担当"
+            } else {
+                "取引の担当（案）"
             };
-            let owner_draft = FlowDraft {
-                id: "owner".into(),
-                kind: FlowDraftKind::Reassign,
-                title: "取引の担当を FS に替える案".into(),
-                body_text: Some(candidates_text(&plan)),
-                fields: owner_fields,
-                warnings: owner_warnings,
-                would_write: owner_write,
-                sources: vec![source_deal.clone()],
-                switch: Some(WRITE_OWNER.read()),
-                ..Default::default()
+            let mut owner_draft = None;
+            let chosen = if received.is_some() || day_before {
+                received
+            } else {
+                let plan = plan_fs(ctx, &team, day).await?;
+                // ── 取引の担当の付け替えの案 (押すボタンは出さない) ──
+                let mut owner_warnings = plan.warnings.clone();
+                owner_warnings.push(OWNER_WRITE_REASON.to_string());
+                if day.is_none() {
+                    owner_warnings.push("取引に商談予定日がありません".into());
+                }
+                let chosen_name = plan
+                    .chosen
+                    .as_ref()
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| "候補から人が選ぶ".to_string());
+                let owner_fields = vec![
+                    FlowDraftField {
+                        label: "取引の担当（いま）".into(),
+                        current: plan.owner_name(owner_id.as_deref()),
+                        proposed: Some(chosen_name.clone()),
+                        source: "取引の担当者".into(),
+                    },
+                    FlowDraftField {
+                        label: "選んだ理由".into(),
+                        current: None,
+                        proposed: Some(plan.reason.clone()),
+                        source: "設定「新規営業の割り当て」".into(),
+                    },
+                    FlowDraftField {
+                        label: "アポ獲得者（BPO）".into(),
+                        current: plan.owner_name(apo_id.as_deref()),
+                        proposed: None,
+                        source: "取引のアポ獲得者".into(),
+                    },
+                    FlowDraftField {
+                        label: "商談予定日時".into(),
+                        current: Some(when_text(day, minutes)),
+                        proposed: None,
+                        source: "取引の商談予定日と時刻".into(),
+                    },
+                ];
+                let owner_write = match &plan.chosen {
+                    Some(c) => vec![WouldWrite {
+                        label: "取引の担当".into(),
+                        object: "deals".into(),
+                        id: task.object_id.clone(),
+                        property: "hubspot_owner_id".into(),
+                        from: owner_id.clone(),
+                        to: c.id.clone(),
+                        from_text: plan.owner_name(owner_id.as_deref()),
+                        to_text: Some(c.name.clone()),
+                        pipeline_id: None,
+                    }],
+                    None => Vec::new(),
+                };
+                owner_draft = Some(FlowDraft {
+                    id: "owner".into(),
+                    kind: FlowDraftKind::Reassign,
+                    title: "取引の担当を FS に替える案".into(),
+                    body_text: Some(candidates_text(&plan)),
+                    fields: owner_fields,
+                    warnings: owner_warnings,
+                    would_write: owner_write,
+                    sources: vec![source_deal.clone()],
+                    switch: Some(WRITE_OWNER.read()),
+                    ..Default::default()
+                });
+                plan.chosen
             };
 
             // ── Zoom の会議の案 ──
@@ -656,14 +755,29 @@ impl Drafter for ApoHandover {
             let topic: String = deal_name.chars().take(200).collect();
             // 日時が変われば名前も変わる (前の日時で作った会議の URL は使わない)
             let zoom_id = start.map_or_else(|| "zoom".to_string(), |st| meeting_id("zoom", st));
-            let made_url = ctx
-                .action(self.id(), &zoom_id)
+            let before = ctx.action(self.id(), &zoom_id);
+            let made_url = before
                 .filter(|a| a.state == FlowActionState::Done)
                 .map(|a| a.result.clone());
+            // もう会議がある商談に、前日の行で会議の案は要らない (URL は前日の知らせに入る)
+            if day_before && made_url.is_some() {
+                return Ok(vec![]);
+            }
             let mut zoom_warnings = Vec::new();
+            if before.is_some_and(|a| {
+                matches!(
+                    a.state,
+                    FlowActionState::Unknown | FlowActionState::Reserved
+                )
+            }) {
+                zoom_warnings.push(
+                    "この商談の会議を前に作ろうとしましたが、できたかどうか分かりません。Zoom の予定で確かめるまで、もう 1 つは作れません"
+                        .into(),
+                );
+            }
             let mut zoom_send = Vec::new();
             let mut zoom_fields = Vec::new();
-            match (&plan.chosen, start) {
+            match (&chosen, start) {
                 (Some(c), Some(st)) => {
                     if c.email.is_none() {
                         zoom_warnings.push(
@@ -694,7 +808,7 @@ impl Drafter for ApoHandover {
                                 label: "ホスト".into(),
                                 current: None,
                                 proposed: Some(c.name.clone()),
-                                source: "取引の担当（案）".into(),
+                                source: host_source.into(),
                             },
                         ];
                         zoom_send = vec![WouldSend {
@@ -723,6 +837,31 @@ impl Drafter for ApoHandover {
                         .into(),
                 ),
             }
+            if made_url.is_none() && !zoom_send.is_empty() {
+                match &sent_urls {
+                    Ok(v) if !v.is_empty() => zoom_warnings.push(
+                        "送った案内メールに、会議の URL がもうあります（根拠）。作ると会議が 2 つになります"
+                            .into(),
+                    ),
+                    Ok(_) => {}
+                    Err(why) => zoom_warnings.push(format!(
+                        "{why}。会議がもう無いかを Zoom で確かめてください"
+                    )),
+                }
+            }
+            if day_before && zoom_send.is_empty() {
+                return Ok(vec![]);
+            }
+            let url_sources: Vec<FlowDraftSource> = sent_urls
+                .iter()
+                .flatten()
+                .map(|f| FlowDraftSource {
+                    label: "送った案内メール（Zoom の参加 URL）".into(),
+                    url: Some(f.url.clone()),
+                    at: f.at.clone(),
+                    ..Default::default()
+                })
+                .collect();
             let zoom_draft = FlowDraft {
                 id: zoom_id,
                 kind: FlowDraftKind::Zoom,
@@ -731,10 +870,13 @@ impl Drafter for ApoHandover {
                 fields: zoom_fields,
                 warnings: zoom_warnings,
                 would_send: zoom_send,
-                sources: vec![source_deal.clone()],
+                sources: [vec![source_deal.clone()], url_sources.clone()].concat(),
                 switch: Some(self.zoom_switch()),
                 ..Default::default()
             };
+            if day_before {
+                return Ok(vec![zoom_draft]);
+            }
 
             // ── 顧客への案内メールの下書き (表示とコピーだけ) ──
             let mut mail_warnings = Vec::new();
@@ -802,12 +944,11 @@ impl Drafter for ApoHandover {
                 );
             }
             let company = company_name.unwrap_or_else(|| deal_name.clone());
-            let fs_name = plan
-                .chosen
+            let fs_name = chosen
                 .as_ref()
                 .map(|c| c.name.clone())
                 .unwrap_or_else(|| "（商談に出る人は決まり次第）".to_string());
-            if plan.chosen.is_none() {
+            if chosen.is_none() {
                 mail_warnings.push(
                     "商談に出る人が 1 人に決まっていません。決まってから送ってください".into(),
                 );
@@ -818,9 +959,24 @@ impl Drafter for ApoHandover {
                 .unwrap_or("")
                 .to_string();
             let when = when_text(day, minutes);
-            let url_text = made_url
-                .clone()
-                .unwrap_or_else(|| "会議の URL はここに入ります".to_string());
+            let url_text = match (&made_url, sent_urls.as_deref()) {
+                (Some(u), _) => u.clone(),
+                (None, Ok([one])) => {
+                    mail_warnings.push(
+                        "会議の URL は、前に送った案内メールから写しました。この日時の会議か確かめてください"
+                            .into(),
+                    );
+                    one.url.clone()
+                }
+                (None, Ok([_, _, ..])) => {
+                    mail_warnings.push(
+                        "送った案内メールに別々の会議の URL があります。根拠に並べたので、この商談のものを入れてください"
+                            .into(),
+                    );
+                    super::premeeting::URL_PLACEHOLDER.to_string()
+                }
+                _ => super::premeeting::URL_PLACEHOLDER.to_string(),
+            };
             let body = fill(
                 &template,
                 &[
@@ -844,11 +1000,14 @@ impl Drafter for ApoHandover {
                     },
                 }),
                 warnings: mail_warnings,
-                sources: vec![source_deal],
+                sources: [vec![source_deal], url_sources].concat(),
                 ..Default::default()
             };
 
-            Ok(vec![owner_draft, zoom_draft, mail_draft])
+            Ok(owner_draft
+                .into_iter()
+                .chain([zoom_draft, mail_draft])
+                .collect())
         })
     }
 
@@ -946,6 +1105,7 @@ mod tests {
         /// 取引の関連 (contacts / companies)
         associations: Value,
         contacts: Vec<Value>,
+        emails: Vec<Value>,
         company: Value,
         owners: Vec<Value>,
         /// 検索で返す取引
@@ -1006,6 +1166,11 @@ mod tests {
         Json(json!({"results": s.contacts.clone()})).into_response()
     }
 
+    async fn hs_emails(State(st): State<Shared>) -> Response {
+        let s = st.lock().unwrap();
+        Json(json!({"results": s.emails.clone()})).into_response()
+    }
+
     async fn hs_search(State(st): State<Shared>, Json(body): Json<Value>) -> Response {
         let mut s = st.lock().unwrap();
         s.searched.push(body);
@@ -1018,6 +1183,7 @@ mod tests {
         let router = Router::new()
             .route("/crm/v3/objects/{o}/{id}", get(hs_get))
             .route("/crm/v3/objects/contacts/batch/read", post(hs_contacts))
+            .route("/crm/v3/objects/emails/batch/read", post(hs_emails))
             .route("/crm/v3/objects/deals/search", post(hs_search))
             .route("/crm/v3/owners/{id}", get(hs_owner))
             .route("/crm/v3/owners", get(hs_owners))
@@ -1061,6 +1227,7 @@ mod tests {
                 "companies": {"results": [{"id": "601", "type": "deal_to_company"}]}
             }),
             contacts: vec![record("501", json!({"email": "customer@example.com"}))],
+            emails: vec![],
             company: json!({"name": "架空株式会社"}),
             owners: vec![
                 owner("301", "bpo1", "BPO_リクロジ"),
@@ -1473,5 +1640,137 @@ mod tests {
             .unwrap()
             .calls
             .contains(&"GET companies/602".to_string()));
+    }
+
+    // ── FS が受け取ったアポ・新規営業のアポ ──
+
+    /// 担当が 101 (新規営業) の取引。送った案内メールの会議 URL を `urls` の数だけ付ける
+    fn received_fake(sales: bool, urls: &[&str]) -> Fake {
+        let mut f = base_fake();
+        f.deal["hubspot_owner_id"] = json!("101");
+        if sales {
+            f.deal["pipeline"] = json!("21724969");
+            f.deal["dealstage"] = json!("52035886");
+            f.deal["bpo_26"] = Value::Null;
+            f.deal["hs_v2_date_entered_52035886"] = json!("2026-12-14T01:00:00Z");
+        } else {
+            f.deal["hs_v2_date_entered_1095457875"] = json!("2026-12-14T01:00:00Z");
+        }
+        let ids: Vec<String> = (0..urls.len()).map(|i| format!("70{i}")).collect();
+        f.associations["emails"] = json!({"results": ids
+            .iter()
+            .map(|i| json!({"id": i, "type": "deal_to_email"}))
+            .collect::<Vec<_>>()});
+        f.emails = ids
+            .iter()
+            .zip(urls)
+            .map(|(id, url)| {
+                record(
+                    id,
+                    json!({
+                        "hs_email_direction": "EMAIL",
+                        "hs_email_status": "SENT",
+                        "hs_timestamp": "2026-12-14T02:00:00Z",
+                        "hs_email_html": format!("<p>参加 URL: {url}</p>"),
+                        "hs_email_text": format!("参加 URL: {url}")
+                    }),
+                )
+            })
+            .collect();
+        f
+    }
+
+    async fn build_as(junction: &str, fake: Fake) -> (Vec<FlowDraft>, Shared) {
+        let (hs, st) = start(fake).await;
+        let mut t = task();
+        t.junction = junction.into();
+        let drafts = DRAFTER.build(&t, &ctx_with(hs, &[])).await.unwrap();
+        (drafts, st)
+    }
+
+    #[tokio::test]
+    async fn 担当がもうfsなら_担当を選ぶ案を出さず会議と案内だけを出す() {
+        for (junction, sales) in [("J06b", false), ("J06c", true)] {
+            let (drafts, st) = build_as(junction, received_fake(sales, &[])).await;
+            assert!(!drafts.iter().any(|d| d.id == "owner"), "{junction}");
+            let zoom = find(&drafts, "zoom");
+            assert_eq!(zoom.would_send.len(), 1, "{junction}: {:?}", zoom.warnings);
+            assert_eq!(zoom.switch.as_ref().unwrap().mode, FlowSwitchMode::Off);
+            let shown = serde_json::to_string(zoom).unwrap();
+            assert!(shown.contains("fs1"), "ホストは取引の担当: {shown}");
+            let body = find(&drafts, "mail").body_text.clone().unwrap();
+            assert!(body.contains("fs1"), "{body}");
+            // 候補を選ばないので、同じ日の商談は数えない
+            assert!(st.lock().unwrap().searched.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn 担当がアポを取った人のままなら候補を並べる() {
+        let (drafts, _) = build_as("J06b", base_fake()).await;
+        assert!(drafts.iter().any(|d| d.id == "owner"));
+    }
+
+    #[tokio::test]
+    async fn 送った案内に会議のurlがあれば本文に写す() {
+        let url = "https://example.zoom.us/j/1234567890";
+        let (drafts, _) = build_as("J06b", received_fake(false, &[url])).await;
+        let body = find(&drafts, "mail").body_text.clone().unwrap();
+        assert!(body.contains(url), "{body}");
+        assert!(find(&drafts, "zoom")
+            .warnings
+            .iter()
+            .any(|w| w.contains("2 つ")));
+    }
+
+    #[tokio::test]
+    async fn 前日の行では_会議のurlが無いときだけ会議の案を出す() {
+        let (drafts, _) = build_as("J07", received_fake(true, &[])).await;
+        assert_eq!(drafts.len(), 1);
+        assert!(drafts[0].id.starts_with("zoom@"), "{}", drafts[0].id);
+        let url = "https://example.zoom.us/j/1234567890";
+        let (drafts, _) = build_as("J07", received_fake(true, &[url])).await;
+        assert!(drafts.is_empty());
+    }
+
+    /// 会議の記録は行をまたいで見える (`actions::load`)。前の行で作った商談に、もう 1 つの案を出さない
+    #[tokio::test]
+    async fn 前の行で会議を作った商談には_もう1つ作る案を出さない() {
+        for (junction, state, send) in [
+            // 作ってある: 前日の行には出さない。J06b では作った URL を本文に出す
+            ("J07", FlowActionState::Done, None),
+            ("J06b", FlowActionState::Done, Some("すでに作ってあります")),
+            // 分からない・予約中: 理由を出す (押す所は前の結果で閉じる)
+            (
+                "J07",
+                FlowActionState::Unknown,
+                Some("できたかどうか分かりません"),
+            ),
+            (
+                "J06b",
+                FlowActionState::Reserved,
+                Some("できたかどうか分かりません"),
+            ),
+        ] {
+            let (hs, _st) = start(received_fake(junction == "J07", &[])).await;
+            let mut t = task();
+            t.junction = junction.into();
+            let mut ctx = ctx_with(hs, &[]);
+            let mut a = made_before();
+            a.state = state;
+            ctx.actions = vec![a];
+            let drafts = DRAFTER.build(&t, &ctx).await.unwrap();
+            let zoom = drafts.iter().find(|d| d.id.starts_with("zoom@"));
+            let Some(want) = send else {
+                assert!(drafts.is_empty(), "{junction} {state:?}");
+                continue;
+            };
+            let zoom = zoom.unwrap_or_else(|| panic!("{junction} {state:?}"));
+            assert!(
+                zoom.warnings.iter().any(|w| w.contains(want)),
+                "{junction} {state:?}: {:?}",
+                zoom.warnings
+            );
+        }
     }
 }
