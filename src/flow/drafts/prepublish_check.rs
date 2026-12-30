@@ -8,8 +8,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
+use chrono::{DateTime, FixedOffset};
+
 use super::super::records::PREPUBLISH_OK;
-use super::listing_status::{listing_label, read_listings, ListingRow, MAX_LISTINGS};
+use super::listing_status::{listing_label, read_listings_counted, ListingRow, MAX_LISTINGS};
 use super::prepublish::{confirmed_day, is_target};
 use super::*;
 use crate::handlers::job_copy_live::transfer::{stops_of, TransferStops};
@@ -60,7 +62,8 @@ impl Drafter for PrepublishCheck {
             let ng = NG.as_ref().ok_or_else(|| {
                 DraftError("使えない言葉の一覧を読めなかったため、検査していません".into())
             })?;
-            let (listings, truncated) = read_listings(ctx, &task.object_id).await?;
+            let (listings, truncated, missing) =
+                read_listings_counted(ctx, &task.object_id).await?;
             let targets: Vec<ListingRow> = listings.into_iter().filter(is_target).collect();
             let ids: Vec<String> = targets.iter().map(|l| l.id.clone()).collect();
             let records: HashMap<String, HubSpotRecord> = if ids.is_empty() {
@@ -93,11 +96,23 @@ impl Drafter for PrepublishCheck {
                 out.push(FlowDraft {
                     id: "none".into(),
                     title: "掲載前の検査".into(),
-                    warnings: vec![
-                        "検査する求人がありません（求人票が無いか、全部が公開終了です）。".into(),
-                    ],
+                    // 読めなかった求人があるときは、下の注意だけを出す
+                    warnings: if missing > 0 {
+                        vec![]
+                    } else {
+                        vec![
+                            "検査する求人がありません（求人票が無いか、全部が公開終了です）。"
+                                .into(),
+                        ]
+                    },
                     ..Default::default()
                 });
+            }
+            if missing > 0 {
+                out[0].warnings.insert(
+                    0,
+                    format!("この案件の求人票を {missing} 件読めませんでした。検査していません。"),
+                );
             }
             if truncated {
                 out[0].warnings.insert(
@@ -119,6 +134,8 @@ enum Copy {
         row: BTreeMap<String, String>,
         source: Option<String>,
         prefecture: String,
+        /// 案を保存した時刻
+        saved_at: Option<DateTime<FixedOffset>>,
         warnings: Vec<String>,
     },
     Air {
@@ -143,6 +160,11 @@ fn manuscript(record: Option<&HubSpotRecord>) -> Copy {
     let prefecture = prop(r, PREFECTURE).trim().to_string();
     let saved = prop(r, FACTS).trim();
     let mut warnings = vec![];
+    if !prop(r, AIR_BODY).trim().is_empty() && !(body.trim().is_empty() && saved.is_empty()) {
+        warnings.push(
+            "この求人には AirWork の本文もあります。HRハッカーの原稿だけを検査しています。".into(),
+        );
+    }
     if !saved.is_empty() {
         match serde_json::from_str::<DraftSnapshot>(saved)
             .ok()
@@ -158,12 +180,11 @@ fn manuscript(record: Option<&HubSpotRecord>) -> Copy {
                             .into(),
                     );
                 }
-                let day = chrono::DateTime::parse_from_rfc3339(&d.created_at)
-                    .map(|t| {
-                        t.with_timezone(&crate::flow::detect::jst())
-                            .format("%Y-%m-%d")
-                            .to_string()
-                    })
+                let saved_at = DateTime::parse_from_rfc3339(&d.created_at)
+                    .map(|t| t.with_timezone(&crate::flow::detect::jst()))
+                    .ok();
+                let day = saved_at
+                    .map(|t| t.format("%Y-%m-%d").to_string())
                     .unwrap_or_default();
                 let from = format!(
                     "保存してある求人の案（{day}・{}・{}）",
@@ -184,6 +205,7 @@ fn manuscript(record: Option<&HubSpotRecord>) -> Copy {
                     row: d.row,
                     source: Some(source),
                     prefecture,
+                    saved_at,
                     warnings,
                 };
             }
@@ -203,6 +225,7 @@ fn manuscript(record: Option<&HubSpotRecord>) -> Copy {
                 .collect(),
             source: None,
             prefecture,
+            saved_at: None,
             warnings,
         };
     }
@@ -210,7 +233,7 @@ fn manuscript(record: Option<&HubSpotRecord>) -> Copy {
     if !air.trim().is_empty() {
         return Copy::Air { body: air.into() };
     }
-    Copy::None(if warnings.is_empty() {
+    Copy::None(if saved.is_empty() {
         "HubSpot に、この求人の案も本文もありません。検査していません。媒体か原稿のファイルで確かめてください。".into()
     } else {
         "保存してある求人の案を読めず、本文もありません。検査していません。".into()
@@ -324,6 +347,20 @@ fn assemble(
             "見られませんでした".into()
         }
     };
+    if let (
+        Copy::Hrh {
+            saved_at: Some(saved),
+            ..
+        },
+        Some(r),
+    ) = (copy, record)
+    {
+        if DateTime::parse_from_rfc3339(&r.at).is_ok_and(|at| *saved > at) {
+            warnings.push(
+                "掲載前の確認を記録した後に、案が変わっています。確認し直してください。".into(),
+            );
+        }
+    }
     let mut findings = listing_issues(copy);
     findings.extend(text_issues(copy, ng));
     let transfer = match &stops {

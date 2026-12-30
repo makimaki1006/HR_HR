@@ -82,6 +82,27 @@ fn 人が直した案を先に見て決まりに合わない所を出す() {
         .iter()
         .any(|w| w.contains("本文が変わっています")));
     assert_eq!(field(&d, "掲載前の確認"), "まだ");
+    // 確認の後に案が変わっていれば知らせる (案の保存は 2026-10-10)
+    for (at, stale) in [
+        ("2026-10-09T00:00:00Z", true),
+        ("2026-10-11T00:00:00Z", false),
+    ] {
+        let r = FlowRecordValue {
+            deal_id: "9001".into(),
+            kind: PREPUBLISH_OK.into(),
+            sub_id: "11".into(),
+            value: at[..10].into(),
+            by: "cs@example.com".into(),
+            at: at.into(),
+        };
+        let copy = manuscript(Some(&record(&[(FACTS, &facts)])));
+        let d = assemble(&listing(), &copy, Ok(vec![]), Some(&r), false, ng());
+        assert_eq!(
+            d.warnings.iter().any(|w| w.contains("確認し直して")),
+            stale,
+            "{at}"
+        );
+    }
     // 押しても書かない・送らない
     assert!(d.would_write.is_empty() && d.would_send.is_empty());
 }
@@ -157,4 +178,28 @@ async fn 公開終了の求人は検査しない() {
     );
     // 監査 DB が無いときは、転載案を「なし」と言わない
     assert_eq!(field(&out[0], "転載案"), "読めませんでした");
+}
+
+#[tokio::test]
+async fn 返らなかった求人を黙って消さない() {
+    for back in [1, 0] {
+        let mut f = fake::FakeHubSpot::default();
+        f.link("deals", LISTING, "9001", &["11", "12"]);
+        if back == 1 {
+            f.object(
+                LISTING,
+                "11",
+                json!({"kyuujin_status": "公開前", HRH_BODY: "案件名：架空"}),
+            );
+        }
+        let (_, client) = fake::start(f).await;
+        let ctx = DraftCtx::for_test(Some(Arc::new(client)), None);
+        let out = DRAFTER.build(&task(), &ctx).await.unwrap();
+        let shown = out[0].warnings.join(" ");
+        assert!(
+            shown.contains(&format!("{} 件読めませんでした", 2 - back)),
+            "{shown}"
+        );
+        assert!(!shown.contains("求人票が無い"), "{shown}");
+    }
 }

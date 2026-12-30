@@ -15,7 +15,7 @@
 use chrono::NaiveDate;
 
 use super::super::records::PREPUBLISH_OK;
-use super::listing_status::{read_listings, ListingRow, MAX_LISTINGS};
+use super::listing_status::{read_listings_counted, ListingRow, MAX_LISTINGS};
 use super::*;
 use crate::hubspot::deep_link;
 use crate::hubspot::RecordType;
@@ -64,7 +64,8 @@ impl Drafter for Prepublish {
                     "この下書きは取引の「やること」にだけ出せます".into(),
                 ));
             }
-            let (listings, truncated) = read_listings(ctx, &task.object_id).await?;
+            let (listings, truncated, missing) =
+                read_listings_counted(ctx, &task.object_id).await?;
             let rows: Vec<Row> = listings
                 .into_iter()
                 .map(|listing| Row {
@@ -76,7 +77,14 @@ impl Drafter for Prepublish {
                     listing,
                 })
                 .collect();
-            Ok(assemble(task, &rows, truncated, ctx.unread))
+            let mut out = assemble(task, &rows, truncated, ctx.unread);
+            if missing > 0 {
+                out[0].warnings.insert(
+                    0,
+                    format!("求人票を {missing} 件読めませんでした。下の数に入っていません。"),
+                );
+            }
+            Ok(out)
         })
     }
 }
