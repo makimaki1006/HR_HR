@@ -1,0 +1,201 @@
+//! 経理のシートの表から、照らし・未入金・催促の案まで通す。値はすべて架空。
+
+use std::future::Future;
+use std::pin::Pin;
+
+use super::*;
+use crate::crm::talk_review::slack_bot::Table;
+
+struct Sheet(Vec<(&'static str, Table)>);
+impl SheetSource for Sheet {
+    fn table<'a>(
+        &'a self,
+        tab: &'a str,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Table>> + Send + 'a>> {
+        Box::pin(async move {
+            self.0
+                .iter()
+                .find(|(n, _)| *n == tab)
+                .map(|(_, t)| t.clone())
+                .ok_or_else(|| anyhow::anyhow!("無い"))
+        })
+    }
+}
+
+fn table(head: &[&str], rows: &[&[&str]]) -> Table {
+    let v = |r: &[&str]| r.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    (v(head), rows.iter().map(|r| v(r)).collect())
+}
+
+/// 期日はどれも 2026-11-30 (請求日 10/31 の翌月末)
+fn sheet(deposits: &[&[&str]], lines: &[&[&str]], results: &[&[&str]]) -> Sheet {
+    Sheet(vec![
+        (
+            "入金データ",
+            table(
+                &["入金ID", "入金日", "入金額", "摘要(原文)", "請求書番号"],
+                deposits,
+            ),
+        ),
+        (
+            "入金明細(連携)",
+            table(
+                &["明細ID", "取引日", "金額", "取引内容", "仕訳化ステータス"],
+                lines,
+            ),
+        ),
+        (
+            "HubSpot債権",
+            table(
+                &[
+                    "取引ID",
+                    "会社名",
+                    "会社名カナ",
+                    "請求金額",
+                    "請求書番号",
+                    "請求日",
+                    "ステージ",
+                ],
+                &[
+                    &[
+                        "1",
+                        "株式会社ハナミチ",
+                        "ハナミチ",
+                        "70000",
+                        "A-1001",
+                        "2026-10-31",
+                        "着金待ち",
+                    ],
+                    &[
+                        "2",
+                        "株式会社テストソラ",
+                        "テストソラ",
+                        "110000",
+                        "A-1002",
+                        "2026/10/31",
+                        "未入金",
+                    ],
+                    &[
+                        "3",
+                        "株式会社スミ",
+                        "スミコウギヨウ",
+                        "50000",
+                        "A-1003",
+                        "2026/10/31",
+                        "着金済み",
+                    ],
+                ],
+            ),
+        ),
+        (
+            "突合結果",
+            table(&["入金ID", "確認ステータス", "HubSpot取引ID"], results),
+        ),
+    ])
+}
+
+async fn run(s: Sheet) -> Vec<FlowDraft> {
+    let settings = BillingSettings {
+        issuer: "架空の発行元".into(),
+        ..Default::default()
+    };
+    let data = source::read_payments(&s, &settings).await.unwrap();
+    drafts(
+        &data,
+        "2026-12-14".parse().unwrap(),
+        &BusinessCalendar::default(),
+        &settings,
+        &MatchSettings::default(),
+    )
+}
+
+fn reminded(d: &[FlowDraft]) -> Vec<&str> {
+    d.iter()
+        .filter_map(|d| d.id.strip_prefix("remind-"))
+        .collect()
+}
+
+/// 明細の始まり (請求より前) を示す、処理済みの古い入金
+const OLD: &[&str] = &["old", "2026-09-01", "1000", "処理済み", ""];
+const OLD_DONE: &[&str] = &["old", "実行済", "900"];
+
+#[tokio::test]
+async fn 払っていない会社だけに催促の案が出る() {
+    let d = run(sheet(
+        &[
+            OLD,
+            &["d1", "2026/12/10", "110,000", "振込 カ）テストソラ", ""],
+        ],
+        &[],
+        &[OLD_DONE],
+    ))
+    .await;
+    assert_eq!(reminded(&d), ["1"]);
+    let m = d.iter().find(|d| d.id == "remind-1").unwrap();
+    assert!(m.body_text.as_ref().unwrap().contains("70,000"));
+    // 送る動きは無く、担当と管理者だけに見せる
+    assert!(m.would_send.is_empty() && m.switch.is_none());
+    assert!(d.iter().all(|d| d.audience == FlowAudience::Owner));
+}
+
+#[tokio::test]
+async fn 仕訳前の明細に入金があれば催促しない() {
+    let d = run(sheet(
+        &[OLD],
+        &[
+            &["9", "2026/12/10", "70000", "振込 カ）ハナミチ", "none"],
+            &[
+                "8",
+                "2026/12/10",
+                "70000",
+                "振込 カ）ハナミチ",
+                "registered",
+            ],
+            &["7", "2026/12/11", "110000", "振込 カ）テストソラ", "none"],
+        ],
+        &[OLD_DONE],
+    ))
+    .await;
+    assert!(reminded(&d).is_empty());
+    assert!(!d.iter().any(|d| d.id == "hold"), "2 件とも入金済み");
+}
+
+#[tokio::test]
+async fn 実行済みの請求はシートの同期が遅れていても催促しない() {
+    let d = run(sheet(
+        &[OLD, &["d1", "2026/12/10", "70000", "振込 カ）ハナミチ", ""]],
+        &[],
+        &[OLD_DONE, &["d1", "実行済", "1"]],
+    ))
+    .await;
+    assert_eq!(reminded(&d), ["2"]);
+}
+
+#[tokio::test]
+async fn 入金が無いと言い切れなければ確かめる側に出す() {
+    for (name, deposits) in [
+        // 日付が読めない入金がある
+        (
+            "読めない行",
+            vec![OLD, &["d1", "12月ごろ", "70000", "振込", ""][..]],
+        ),
+        // 明細が期日より後まで読めていない
+        ("期日まで", vec![OLD]),
+        // 明細が請求した月より後からしか無い
+        ("始まり", vec![&["d1", "2026/12/10", "0", "手数料", ""][..]]),
+    ] {
+        let d = run(sheet(&deposits, &[], &[OLD_DONE])).await;
+        assert!(reminded(&d).is_empty(), "{name}");
+        assert!(d.iter().any(|d| d.id == "hold"), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn 見出しが無ければ断る() {
+    let mut s = sheet(&[], &[], &[]);
+    s.0[0].1 .0[1] = "日付".into();
+    let e = source::read_payments(&s, &BillingSettings::default())
+        .await
+        .unwrap_err();
+    assert!(e.contains("入金日"), "{e}");
+}

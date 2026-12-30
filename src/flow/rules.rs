@@ -270,6 +270,8 @@ pub enum Aggregate {
 pub enum CalendarSpec {
     /// 月の第 n 営業日
     MonthlyBusinessDay(u32),
+    /// 月の最後の営業日の n 営業日前 (0 = 最後の営業日)
+    BeforeMonthEnd(u32),
     /// 毎週この曜日 (mon〜sun。休みならその後の営業日)
     Weekly(String),
 }
@@ -596,6 +598,9 @@ impl Rule {
                     Some(CalendarSpec::MonthlyBusinessDay(n)) if !(1..=20).contains(n) => {
                         e.push(p("月の第 n 営業日は 1〜20 にしてください".into()))
                     }
+                    Some(CalendarSpec::BeforeMonthEnd(n)) if *n > 15 => e.push(p(
+                        "月の最後の営業日の n 営業日前は 0〜15 にしてください".into(),
+                    )),
                     Some(CalendarSpec::Weekly(w)) if parse_weekday(w).is_none() => {
                         e.push(p("曜日は mon〜sun で書いてください".into()))
                     }

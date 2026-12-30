@@ -701,6 +701,19 @@ fn calendar_task(rule: &ResolvedRule, ctx: &DetectCtx) -> Option<FlowTask> {
                 }
             }
         }
+        CalendarSpec::BeforeMonthEnd(n) => {
+            let of = |y: i32, m: u32| {
+                let first = NaiveDate::from_ymd_opt(y, m, 1)?;
+                Some(ctx.cal.sub(ctx.cal.month_end_from(first), *n))
+            };
+            match of(today.year(), today.month())? {
+                d if d <= today => d,
+                _ => {
+                    let (y, m) = prev_month(today.year(), today.month());
+                    of(y, m)?
+                }
+            }
+        }
         CalendarSpec::Weekly(w) => {
             let wd: Weekday = parse_weekday(w)?;
             let back = (7 + today.weekday().num_days_from_monday() as i64

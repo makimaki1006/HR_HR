@@ -440,6 +440,66 @@
    ]
   },
   {
+   "id": "J16b",
+   "note": "4-3。月の最後の営業日の 3 営業日前。仮",
+   "label": "会計ソフトのファイル",
+   "step_from": "計上の月末",
+   "action": "会計ソフトに取り込むファイルを確かめて取り込む",
+   "kind": "calendar",
+   "calendar": {
+    "before_month_end": 3
+   },
+   "due": {
+    "business_days": 3
+   },
+   "assignee": [
+    {
+     "role": "経理"
+    }
+   ],
+   "can_mark_done": true
+  },
+  {
+   "id": "J16c",
+   "note": "4-4。翌月の第 1 営業日。仮",
+   "label": "請求書の下書き",
+   "step_from": "前の月の計上が終わった",
+   "action": "請求書の下書きを確かめて送る",
+   "kind": "calendar",
+   "calendar": {
+    "monthly_business_day": 1
+   },
+   "due": {
+    "business_days": 2
+   },
+   "assignee": [
+    {
+     "role": "経理"
+    }
+   ],
+   "can_mark_done": true
+  },
+  {
+   "id": "J16d",
+   "note": "4-4。仕様は毎朝・期日の翌営業日だが、暦の決まりに毎日の形が無いので週 1。仮",
+   "label": "入金の確かめと未入金",
+   "step_from": "請求書を送った",
+   "action": "入金を照らし、期日を過ぎた未入金を確かめる",
+   "kind": "calendar",
+   "calendar": {
+    "weekly": "mon"
+   },
+   "due": {
+    "business_days": 0
+   },
+   "assignee": [
+    {
+     "role": "経理"
+    }
+   ],
+   "can_mark_done": true
+  },
+  {
    "id": "J17",
    "note": "R3。仮",
    "label": "CS の担当を決める",

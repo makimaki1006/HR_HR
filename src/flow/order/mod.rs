@@ -15,6 +15,8 @@ pub mod cloudsign;
 pub mod first_check;
 pub mod payments;
 pub mod read_form;
+pub mod settings;
+pub mod source;
 
 #[cfg(test)]
 mod read_check_tests;

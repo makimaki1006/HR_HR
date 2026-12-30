@@ -84,10 +84,14 @@ pub mod sample;
 // 4-1 返った申込書
 
 // 4-2 1 次チェックの照合
+pub mod first_check;
 
 // 4-3 会計ソフトのファイル
+pub mod accounting_file;
 
 // 4-4 請求書・入金・未入金
+pub mod billing;
+pub mod payments;
 
 // 5-2 架電の順
 
@@ -140,11 +144,12 @@ static ALL: &[&dyn Drafter] = &[
     // 4-1 返った申込書
 
     // 4-2 1 次チェックの照合
-
+    &first_check::DRAFTER,
     // 4-3 会計ソフトのファイル
-
+    &accounting_file::DRAFTER,
     // 4-4 請求書・入金・未入金
-
+    &billing::DRAFTER,
+    &payments::DRAFTER,
     // 5-2 架電の順
 
     // 5-3 商談の下調べ
