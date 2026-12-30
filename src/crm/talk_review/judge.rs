@@ -728,6 +728,15 @@ impl MiniMaxJudge {
                 last = "body".into();
                 continue;
             };
+            // 本文の `base_resp` の失敗 (2056 = 枠切れ など) は、理由に番号を残す (呼ぶ側が種類を分ける。試し直しの回数は変えない)
+            if let Some(code) = v
+                .pointer("/base_resp/status_code")
+                .and_then(Value::as_i64)
+                .filter(|c| *c != 0)
+            {
+                last = format!("base_resp {code}");
+                continue;
+            }
             let content = v
                 .pointer("/choices/0/message/content")
                 .and_then(Value::as_str)
@@ -1301,5 +1310,30 @@ mod tests {
         assert_eq!(py[0], build_prompt(c, &turns));
         assert_eq!(py[1], build_hearing_prompt(c, &turns, None));
         assert_eq!(py[2], build_hearing_prompt(c, &turns, Some("2026-11-05")));
+    }
+
+    /// 本文の `base_resp` の失敗 (2056 = 枠切れ) は、理由に番号を残す (アポの自動判定が枠切れと分けるため)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn base_resp_failure_keeps_its_code_in_the_reason() {
+        use axum::{routing::post, Json, Router};
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|| async {
+                Json(json!({"base_resp": {"status_code": 2056, "status_msg": "limit"}}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let j = MiniMaxJudge {
+            http: reqwest::Client::new(),
+            base_url: url,
+            api_key: "fake-test-key".into(),
+            model: "m".into(),
+        };
+        assert_eq!(
+            j.complete_json("P").await,
+            Err(JudgeError::Transient("base_resp 2056".into()))
+        );
     }
 }
