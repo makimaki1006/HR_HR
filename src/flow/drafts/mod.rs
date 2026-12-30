@@ -63,6 +63,8 @@ pub mod sample;
 // 2-10 応募者の報告
 
 // 2-11 定期の報告書
+pub mod contract_numbers;
+pub mod regular_report;
 
 // 2-12 継続の提案
 
@@ -119,7 +121,7 @@ static ALL: &[&dyn Drafter] = &[
     // 2-10 応募者の報告
 
     // 2-11 定期の報告書
-
+    &regular_report::DRAFTER,
     // 2-12 継続の提案
 
     // 2-13 再契約の先
