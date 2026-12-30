@@ -41,7 +41,7 @@ use crate::crm::talk_review::{
 };
 use chrono::{DateTime, Duration as Span, NaiveDate, NaiveTime, Utc};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -80,6 +80,10 @@ const POLL: Duration = Duration::from_secs(60);
 const DROPS_TIMEOUT: Duration = Duration::from_secs(30);
 /// MTG の計算の上限。ログインの記録 ([`logins::LIMIT`]) と同時に読むので、1 回の読み取りは全体で 4 分以内。
 const MTG_TIMEOUT: Duration = Duration::from_secs(180);
+/// 宛先 1 人あたりの待ちの上限 (Slack が応答しないとき、後の宛先とオーナーが遅れないように)。
+const PER_RECIPIENT: Duration = Duration::from_secs(30);
+/// 担当で絞るための対応 (取引の一覧・担当の一覧) を読む上限。
+const OWNERS_TIMEOUT: Duration = Duration::from_secs(30);
 /// 同じ会社の別の契約を見分けるための、会社の契約の一覧を読む上限。
 /// 過ぎたら読めなかったとして、空の集まりで進める (知らせは止めない)。
 const SHARED_TIMEOUT: Duration = Duration::from_secs(30);
@@ -152,6 +156,9 @@ impl Role {
 struct Recipient {
     email: String,
     role: Role,
+    /// 知らせのリンク先の画面を見られる人か (`CONSULTING_TESTER_EMAILS`)。
+    /// 見られない人には送らない (押しても断られるだけ)。
+    can_view: bool,
 }
 
 /// メールアドレスの形か (中の値は見ない。宛先の表で Slack の ID が 1 つに決まることが本番の確かめ)。
@@ -192,7 +199,12 @@ fn parse_recipients(text: &str, owner: &str) -> Result<Vec<Recipient>, &'static 
         if out.iter().any(|r| r.email == email) {
             return Err("同じ人が 2 回出てきた");
         }
-        out.push(Recipient { email, role });
+        out.push(Recipient {
+            email,
+            role,
+            // 画面を見られる人かは、設定を読む側が入れる。
+            can_view: false,
+        });
     }
     Ok(out)
 }
@@ -260,7 +272,15 @@ impl Collected {
             Err(read) => read.clone(),
         };
         let mtg = match &self.mtg {
-            Ok(a) => read_mtg(&mtg_for(a, who.only.as_ref()), day, &self.shared),
+            Ok(a) => {
+                let read = read_mtg(&mtg_for(a, who.only.as_ref()), day, &self.shared);
+                // 担当の画面は、ログインした自分の担当だけを開く。
+                if who.role == Role::Cs {
+                    own_links(read)
+                } else {
+                    read
+                }
+            }
             Err(read) => read.clone(),
         };
         let mut out = vec![(Kind::Mtg, mtg), (Kind::Drops, drops)];
@@ -278,12 +298,26 @@ impl Collected {
         let (Some(consultants), Some(owners)) = (&self.consultants, &self.owner_ids) else {
             return Err("担当の一覧を読めなかった");
         };
-        let mut ids = owners
+        let same: Vec<&str> = owners
             .iter()
             .filter(|(mail, _)| mail.eq_ignore_ascii_case(email))
-            .map(|(_, id)| id.as_str());
-        let (Some(id), None) = (ids.next(), ids.next()) else {
-            return Err("担当が見つからない");
+            .map(|(_, id)| id.as_str())
+            .collect();
+        // 同じメールの担当が複数あるとき (古い・使われていない記録が残っているとき) は、
+        // 案件を持っている方を優先する。決まらなければ送らない。
+        let id = match same.as_slice() {
+            [] => return Err("担当が見つからない"),
+            [one] => *one,
+            many => {
+                let used: Vec<&&str> = many
+                    .iter()
+                    .filter(|id| consultants.values().any(|c| c.as_str() == **id))
+                    .collect();
+                match used.as_slice() {
+                    [one] => **one,
+                    _ => return Err("担当が 1 つに決まらない"),
+                }
+            }
         };
         Ok(Audience {
             role,
@@ -374,15 +408,60 @@ fn mtg_for(
             .collect(),
         // どの案件か分からない Zoom の予定は、だれのものか分からないので出さない。
         unlinked_zoom: Vec::new(),
-        // 読めなかったもの。人の名前が入る行 (Zoom の予定の失敗) は、ほかの人のものかもしれないので外す。
+        // 読めなかったもの。人の名前が入る行 (Zoom の予定の失敗) は、名前を落として残す。
+        // 消すと、その担当は「今日は MTG が無い」と読む (0 件とは書かない)。
         gaps: a
             .gaps
             .iter()
-            .filter(|g| !g.what.contains('（'))
-            .cloned()
+            .map(|g| mtg_reminder::Gap {
+                what: if g.what.contains('（') {
+                    "Zoom の予定の一部".to_string()
+                } else {
+                    g.what.clone()
+                },
+                plans: g.plans,
+            })
             .collect(),
         ..a.clone()
     }
+}
+
+/// MTG の欄のリンクを `owner=me` に直す (担当的画面は、ログインした自分の担当だけを開く)。
+fn own_links(read: Read) -> Read {
+    match read {
+        Read::Daily {
+            items,
+            about,
+            gaps,
+            notes,
+            rest,
+            uncertain,
+            path,
+        } => Read::Daily {
+            items: items.iter().map(|l| own_link(l)).collect(),
+            about,
+            gaps,
+            notes,
+            rest: rest.iter().map(|l| own_link(l)).collect(),
+            uncertain,
+            path: own_link(&path),
+        },
+        other => other,
+    }
+}
+fn own_link(text: &str) -> String {
+    const KEY: &str = "/app/mtg-reminder?owner=";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(KEY) {
+        let (head, tail) = rest.split_at(at + KEY.len());
+        let end = tail.find(['&', '|', '>']).unwrap_or(tail.len());
+        out.push_str(head);
+        out.push_str("me");
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// 試しの見本の 1 行 (件数と案件の数だけ。取引名は出さない)。
@@ -427,6 +506,8 @@ struct Config {
     dry_run: bool,
     /// 宛先の設定が読めなかった (オーナーだけに送る)。
     recipients_broken: bool,
+    /// 試しの設定が `1` でも `0` でも空でもなかった (宛先には送らない)。
+    dry_run_broken: bool,
 }
 impl Config {
     /// 動かさないとき `Ok(None)`、設定がおかしいとき `Err` (理由に値を入れない)。
@@ -461,7 +542,7 @@ impl Config {
             .filter(|t| t.starts_with("xoxb-"))
             .ok_or(format!("{TOKEN} が無いか、Bot の鍵の形でない"))?;
         // 宛先の設定が読めないときは、広く送る側に倒さず、オーナーだけにする (値はログに出さない)。
-        let (recipients, recipients_broken) = match text(RECIPIENTS) {
+        let (mut recipients, recipients_broken) = match text(RECIPIENTS) {
             None => (Vec::new(), false),
             Some(v) => {
                 match parse_recipients(&v, &owner) {
@@ -473,6 +554,24 @@ impl Config {
                 }
             }
         };
+        // 試しの設定は、空か `0` のときだけ本当に送り、`1` が試し。`true`・`on`・`yes` などは
+        // 試しのつもりが本物になりうるので、宛先を 0 人にして、オーナーに 1 行出す。
+        let (dry_run, dry_run_broken) = match text(DRY_RUN).as_deref() {
+            None | Some("0") => (false, false),
+            Some("1") => (true, false),
+            Some(_) => {
+                tracing::error!(
+                    "知らせの DM: {DRY_RUN} が 1 でも 0 でもないため、宛先には送りません"
+                );
+                (false, true)
+            }
+        };
+        if dry_run_broken {
+            recipients.clear();
+        }
+        for r in &mut recipients {
+            r.can_view = testers.contains(&r.email);
+        }
         Ok(Some(Self {
             owner,
             time,
@@ -480,10 +579,17 @@ impl Config {
             api: slack_bot::SLACK_API.into(),
             app_url: app_url_from(&get),
             recipients,
-            dry_run: text(DRY_RUN).as_deref() == Some("1"),
+            dry_run,
             recipients_broken,
+            dry_run_broken,
         }))
     }
+}
+
+/// 担当で絞るための対応 (取引 → 担当・メール → 担当) を読む必要があるか。
+/// `cs` の宛先がいなければ読まない (宛先が 0 人のときは、読む計算を一切増やさない)。
+fn needs_consultants(recipients: &[Recipient]) -> bool {
+    recipients.iter().any(|r| r.role == Role::Cs)
 }
 
 /// 「止めた」を残してよいか。本番 (Render) で動かしているときだけ。
@@ -614,6 +720,12 @@ struct Worker {
     /// 今日の分が済んだ日。
     done: Option<NaiveDate>,
     retry_wait: Duration,
+    /// この起動で、行を取った (送った・送ろうとした) 宛先。記録だけが失敗しても送り直さない。
+    attempted: BTreeSet<(NaiveDate, String)>,
+    /// 送った結果をまだ記録できていない宛先 (状態, メモ)。次の回で記録だけをやり直す。
+    unsettled: BTreeMap<(NaiveDate, String), (&'static str, String)>,
+    /// 送らないと決めた宛先 (担当が見つからない・画面を見られない)。同じ日に何度も読み直さない。
+    skipped: BTreeSet<(NaiveDate, String)>,
 }
 
 impl Worker {
@@ -630,6 +742,9 @@ impl Worker {
             switched: false,
             done: None,
             retry_wait: Duration::from_secs(5),
+            attempted: BTreeSet::new(),
+            unsettled: BTreeMap::new(),
+            skipped: BTreeSet::new(),
         }
     }
 
@@ -648,6 +763,10 @@ impl Worker {
                 }
             }
         }
+        // 送ったのに記録できなかった宛先は、記録だけをやり直す (送り直さない)。
+        if phase != Phase::Idle {
+            self.settle_pending(day).await;
+        }
         if self.done == Some(day) {
             return;
         }
@@ -657,8 +776,9 @@ impl Worker {
                 let _ = tokio::time::timeout(DROPS_TIMEOUT, proactive::current(service)).await;
             }
             Phase::Missed => {
-                // 送りかけで止まった行があれば、ここで残す。
+                // 送りかけで止まった行があれば、ここで残す。送れなかった宛先も記録に残す。
                 if self.open(day, now).await.is_ok() {
+                    self.record_missed(day, now).await;
                     self.done = Some(day);
                     self.report(day + Span::days(1)).await;
                 }
@@ -679,7 +799,8 @@ impl Worker {
                     }
                 }
                 let _task = crate::mem_watch::task("job_copy.notice_dm");
-                let Some(got) = collect(service, day, now, last_call).await else {
+                let narrow = needs_consultants(&self.cfg.recipients);
+                let Some(got) = collect(service, day, now, last_call, narrow).await else {
                     return;
                 };
                 match self.deliver_all(day, now, &got).await {
@@ -693,6 +814,71 @@ impl Worker {
                     Err(e) => {
                         tracing::warn!(error = %e, "知らせの DM: まだ送れていません (1 分後にやり直します)")
                     }
+                }
+            }
+        }
+    }
+
+    /// 送った結果を記録できていない宛先の、記録だけをやり直す。
+    async fn settle_pending(&mut self, day: NaiveDate) {
+        let pending: Vec<_> = self
+            .unsettled
+            .keys()
+            .filter(|(d, _)| *d == day)
+            .cloned()
+            .collect();
+        for key in pending {
+            let Some((status, note)) = self.unsettled.get(&key).cloned() else {
+                continue;
+            };
+            let to = key.1.clone();
+            if let Err(e) = store::finish(
+                &self.audit,
+                key.0,
+                &to,
+                &self.claim,
+                status,
+                &note,
+                Utc::now(),
+            )
+            .await
+            {
+                tracing::warn!(error = %e, "知らせの DM: 送った結果をまだ記録できません (送り直しません)");
+            } else {
+                self.unsettled.remove(&key);
+            }
+        }
+    }
+
+    /// 送る時間が終わったのに送れなかった宛先を、記録に残す (次の知らせで本人に知らせる)。
+    /// 試しの宛先・送らないと決めた宛先には残さない。オーナーは今と同じ (行の無い日は数える)。
+    async fn record_missed(&mut self, day: NaiveDate, now: DateTime<Utc>) {
+        if self.cfg.dry_run {
+            return;
+        }
+        for r in self.cfg.recipients.clone() {
+            if !r.can_view || self.skipped.contains(&(day, r.email.clone())) {
+                continue;
+            }
+            let seen = BTreeMap::new();
+            match store::claim(
+                &self.audit,
+                day,
+                &r.email,
+                &self.claim,
+                store::FAILED,
+                &seen,
+                now,
+            )
+            .await
+            {
+                Ok(true) => {
+                    self.attempted.insert((day, r.email.clone()));
+                    tracing::error!("知らせの DM: 送る時間が終わっても送れなかった宛先があります");
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "知らせの DM: 送れなかった宛先を記録できませんでした")
                 }
             }
         }
@@ -726,16 +912,21 @@ impl Worker {
         v.push(Recipient {
             email: self.cfg.owner.clone(),
             role: Role::Owner,
+            can_view: true,
         });
         v
     }
 
     /// 今日の分をこれから送ってよいか。送りかけのまま止まった行は、届いたか分からないと残す。
     /// 宛先が複数のときは、1 人でもまだ送っていなければ送ってよい (1 人ずつ行を見るので、2 通にはならない)。
+    /// 送らない宛先 (試し・画面を見られない・担当が決められない) と、この起動で送った宛先は済みとみなす。
     async fn open(&mut self, day: NaiveDate, now: DateTime<Utc>) -> Result<bool, String> {
         let mut send = false;
         let mut wait = false;
         for to in self.targets() {
+            if to.role != Role::Owner && !self.will_send(day, &to) {
+                continue;
+            }
             match self.open_one(day, now, &to.email).await? {
                 Open::Send => send = true,
                 Open::Wait => wait = true,
@@ -753,7 +944,19 @@ impl Worker {
         Ok(false)
     }
 
+    /// その宛先に、今日この起動から送るか。
+    fn will_send(&self, day: NaiveDate, to: &Recipient) -> bool {
+        to.can_view
+            && !self.cfg.dry_run
+            && !self.skipped.contains(&(day, to.email.clone()))
+            && !self.attempted.contains(&(day, to.email.clone()))
+    }
+
     async fn open_one(&self, day: NaiveDate, now: DateTime<Utc>, to: &str) -> Result<Open, String> {
+        // この起動で送った (送ろうとした) 宛先は、記録だけをやり直すので、送り直さない。
+        if self.attempted.contains(&(day, to.to_string())) {
+            return Ok(Open::Done);
+        }
         let Some(row) = store::row(&self.audit, day, to).await? else {
             return Ok(Open::Send);
         };
@@ -784,18 +987,18 @@ impl Worker {
     /// 本番は [`deliver_all`] を使い、これは「宛先 0 人のときは昔と同じ文面になる」ことを確かめる試験用。
     #[cfg(test)]
     async fn deliver(
-        &self,
+        &mut self,
         day: NaiveDate,
         now: DateTime<Utc>,
         reads: &[(Kind, Read)],
     ) -> Result<&'static str, String> {
-        self.deliver_one(day, now, &self.cfg.owner, Role::Owner, reads)
-            .await
+        let owner = self.cfg.owner.clone();
+        self.deliver_one(day, now, &owner, Role::Owner, reads).await
     }
 
     /// 宛先ごとに 1 通ずつ作る。`Err` は、まだ送れていない宛先が残っている (やり直してよい)。
     async fn deliver_all(
-        &self,
+        &mut self,
         day: NaiveDate,
         now: DateTime<Utc>,
         got: &Collected,
@@ -809,7 +1012,24 @@ impl Worker {
             ));
             any = true;
         }
-        for r in &self.cfg.recipients {
+        if self.cfg.dry_run_broken {
+            about.push(format!(
+                "⚠ {DRY_RUN} が 1 でも 0 でもなかったため、宛先には送っていません。"
+            ));
+            any = true;
+        }
+        for r in self.cfg.recipients.clone() {
+            if !r.can_view {
+                // 画面を見られない人には送らない (リンクを押しても断られる)。
+                self.skipped.insert((day, r.email.clone()));
+                about.push(format!(
+                    "• {}（{}）: 画面を見られる人の一覧に無いため、送っていません。",
+                    r.email,
+                    r.role.label()
+                ));
+                any = true;
+                continue;
+            }
             let who = match got.who(r.role, &r.email) {
                 Ok(w) => w,
                 Err(why) => {
@@ -817,6 +1037,11 @@ impl Worker {
                         role = r.role.label(),
                         "知らせの DM: 宛先の担当が決められないため送りません"
                     );
+                    // 担当の一覧を読めなかっただけなら、次の回でやり直す (一覧が混んでいるだけかもしれない)。
+                    // 担当が見つからない・決まらないときは、設定の問題なので、今日は済みにする。
+                    if why != "担当の一覧を読めなかった" {
+                        self.skipped.insert((day, r.email.clone()));
+                    }
                     about.push(format!(
                         "• {}（{}）: {why}ため、送っていません。",
                         r.email,
@@ -837,7 +1062,28 @@ impl Worker {
                 about.push(preview_line(&r.email, r.role, &reads, would));
                 continue;
             }
-            match self.deliver_one(day, now, &r.email, r.role, &reads).await {
+            // 1 人あたりの待ちに上限を付ける (Slack が応答しないと、後の宛先とオーナーが遅れる)。
+            let sent = tokio::time::timeout(
+                PER_RECIPIENT,
+                self.deliver_one(day, now, &r.email, r.role, &reads),
+            )
+            .await;
+            let result = match sent {
+                Ok(r) => r,
+                Err(_) => {
+                    // 届いたか分からない。送り直さない。
+                    tracing::error!(
+                        "知らせの DM: 宛先への送信が時間内に終わらなかったため、送り直しません"
+                    );
+                    self.attempted.insert((day, r.email.clone()));
+                    self.unsettled.insert(
+                        (day, r.email.clone()),
+                        (store::UNKNOWN, "timeout".to_string()),
+                    );
+                    Err("時間内に終わりませんでした".to_string())
+                }
+            };
+            match result {
                 Ok(TAKEN) | Ok(store::SENT) | Ok(store::QUIET) => {}
                 Ok(store::FAILED) => {
                     about.push(format!(
@@ -878,8 +1124,9 @@ impl Worker {
             }
             reads.push((Kind::Recipients, Read::Plain(about)));
         }
+        let owner = self.cfg.owner.clone();
         let status = self
-            .deliver_one(day, now, &self.cfg.owner, Role::Owner, &reads)
+            .deliver_one(day, now, &owner, Role::Owner, &reads)
             .await?;
         if retry {
             return Err("宛先にまだ送れていない人がいます".into());
@@ -889,13 +1136,26 @@ impl Worker {
 
     /// 1 人ぶんを作って送る。`Err` は、まだ送っていない (やり直してよい)。
     async fn deliver_one(
-        &self,
+        &mut self,
         day: NaiveDate,
         now: DateTime<Utc>,
         to: &str,
         role: Role,
         reads: &[(Kind, Read)],
     ) -> Result<&'static str, String> {
+        let key = (day, to.to_string());
+        // 送ったのに記録だけできなかったときは、送り直さない。記録だけをやり直す。
+        if let Some((status, note)) = self.unsettled.get(&key).cloned() {
+            return match store::finish(&self.audit, day, to, &self.claim, status, &note, Utc::now())
+                .await
+            {
+                Ok(()) => {
+                    self.unsettled.remove(&key);
+                    Ok(status)
+                }
+                Err(e) => Err(e),
+            };
+        }
         let last = store::before(&self.audit, day, to, |d| self.end(d)).await?;
         let composed = message::compose(day, role, reads, &last, &self.cfg.app_url);
         let Some(text) = composed.text else {
@@ -910,6 +1170,7 @@ impl Worker {
                 now,
             )
             .await?;
+            self.attempted.insert(key);
             return Ok(store::QUIET);
         };
         let staff = self
@@ -936,6 +1197,8 @@ impl Worker {
         {
             return Ok(TAKEN);
         }
+        // 行を取ったら、この起動では二度と送らない (記録だけが失敗しても送り直さない)。
+        self.attempted.insert(key.clone());
         let (status, note) = match person {
             None => {
                 tracing::error!(
@@ -949,14 +1212,16 @@ impl Worker {
         for attempt in 1..=3u32 {
             match store::finish(&self.audit, day, to, &self.claim, status, &note, Utc::now()).await
             {
-                Ok(()) => break,
+                Ok(()) => return Ok(status),
                 Err(e) => {
                     tracing::error!(error = %e, attempt, status, "知らせの DM: 送った結果を記録できませんでした")
                 }
             }
             tokio::time::sleep(self.retry_wait).await;
         }
-        Ok(status)
+        // 記録だけできなかった。送り直さない (届いたかもしれない)。次の回で記録をやり直す。
+        self.unsettled.insert(key, (status, note));
+        Err("送った結果を記録できていません".into())
     }
 
     async fn post(&self, body: &serde_json::Value) -> (&'static str, String) {
@@ -983,11 +1248,14 @@ impl Worker {
 
 /// 全部の種類を読む。まだ計算中のものがあれば None (`last_call` なら、読めなかったことにして進める)。
 /// 宛先ごとに担当分を抜き出すので、読めるものは元の結果のまま持つ。
+/// `narrow` は、担当で絞るための対応 (取引 → 担当・メール → 担当) を読むか。
+/// `cs` の宛先がいなければ読まない (宛先が 0 人のときは、読む計算を一切増やさない)。
 async fn collect(
     service: &JobReadService,
     day: NaiveDate,
     now: DateTime<Utc>,
     last_call: bool,
+    narrow: bool,
 ) -> Option<Collected> {
     let settle = |read: Read, what: &str| match read {
         Read::Wait if last_call => Some(Read::Unread(format!("{what}（計算が終わっていません）"))),
@@ -1048,32 +1316,42 @@ async fn collect(
         Some(answer) => Ok(answer),
         None => Err(mtg),
     };
-    // 担当で絞るための対応 (取引 → コンサル担当、メール → 担当)。MTG の計算が読んだものを使い回す
-    // (取引の一覧がまだ読めていない日は、担当の一覧も読まない)。
-    let consultants = owner_todo::view(service)
-        .await
-        .snapshot
-        .filter(|s| s.complete)
-        .map(|s| {
-            s.deals
-                .iter()
-                .filter_map(|(id, d)| {
-                    d.assignment
-                        .consultant
-                        .as_ref()
-                        .map(|c| (id.clone(), c.clone()))
-                })
-                .collect::<BTreeMap<_, _>>()
-        });
-    let owner_ids = match &consultants {
-        Some(_) => owner_todo::owners(service).await.ok().map(|owners| {
-            owners
-                .iter()
-                .filter(|o| !o.email().is_empty())
-                .map(|o| (o.email().to_lowercase(), o.id.clone()))
-                .collect::<Vec<_>>()
-        }),
-        None => None,
+    // 担当で絞るための対応 (取引 → コンサル担当、メール → 担当)。MTG の計算が読んだものを使い回す。
+    // 読むのは `cs` の宛先があるときだけ。時間の上限を付ける (混んでいる朝に、オーナーの分まで遅れない)。
+    let (consultants, owner_ids) = if narrow {
+        let consultants = tokio::time::timeout(OWNERS_TIMEOUT, owner_todo::view(service))
+            .await
+            .ok()
+            .and_then(|v| v.snapshot)
+            .filter(|s| s.complete)
+            .map(|s| {
+                s.deals
+                    .iter()
+                    .filter_map(|(id, d)| {
+                        d.assignment
+                            .consultant
+                            .as_ref()
+                            .map(|c| (id.clone(), c.clone()))
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            });
+        let owner_ids = match &consultants {
+            Some(_) => tokio::time::timeout(OWNERS_TIMEOUT, owner_todo::owners(service))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(|owners| {
+                    owners
+                        .iter()
+                        .filter(|o| !o.email().is_empty())
+                        .map(|o| (o.email().to_lowercase(), o.id.clone()))
+                        .collect::<Vec<_>>()
+                }),
+            None => None,
+        };
+        (consultants, owner_ids)
+    } else {
+        (None, None)
     };
     Some(Collected {
         drops,
