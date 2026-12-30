@@ -1405,6 +1405,32 @@ pub(crate) fn page_url(deal: &str) -> String {
     format!("/app/job-copy?deal={deal}")
 }
 
+/// 3-4（external の決まり）用。取引のカードから「決まったこと」を一覧にして返す。
+/// 文面は `card` の中で `mask_names` を通した伏せ済みの文（応募者・顧客の担当者の名前は出さない）。
+/// 対象を絞る（弊社の分・期限があるものだけ）のは、受け取る側（`flow::external`）の役目。
+pub(crate) fn promises_of(card: &DealCard) -> Vec<crate::flow::external::ExternalPromise> {
+    use crate::flow::external::{ExternalPromise, ExternalWho};
+    card.items
+        .iter()
+        .map(|i| ExternalPromise {
+            deal_id: card.deal_id.clone(),
+            deal_name: card.deal_name.clone(),
+            text: i.text.clone(),
+            who: match i.who {
+                Who::Ours => ExternalWho::Ours,
+                Who::Customer => ExternalWho::Customer,
+                Who::Both => ExternalWho::Both,
+                Who::Unknown => ExternalWho::Unknown,
+            },
+            due: i.due.clone(),
+            said_on: i.said_on.clone(),
+            from_minutes: matches!(i.from, ItemFrom::Minutes),
+            recorded: matches!(i.state, ItemState::Recorded),
+            event: i.event,
+        })
+        .collect()
+}
+
 /// 取引の出来事（`cs_dashboard::deal_detail` の `events`。新しい順）から、カードを作る。
 pub(crate) fn card(
     deal: &DealIn,
