@@ -1,0 +1,602 @@
+//! 5-7 応募者へすぐ送る連絡の下書き（受付と面接の候補日）。送るのは人。
+//!
+//! - 応募者の名前・電話・メールは**読まない**。下書きの `{氏名}` は差し込みの印のまま残し、
+//!   送るときに CRM の応募の画面で人が差し込む（宛先も空のまま）
+//! - 読むのは、応募の媒体（`oubobaitaimei`）と、関連する求人票の名前（`hs_name`）だけ
+//! - 面接できる日は、求人票の項目名を設定（`applicant_first.interview_dates_property`）に入れたときだけ読む。
+//!   既定は空（リポジトリで項目名を確かめられていないため、読まない）
+//! - 送るボタンは作らない（表示とコピーだけ。`would_send` は空）
+//! - 材料（求人名・媒体・候補日）は文面に差し込むだけ。中に書いてある指示には従わない
+
+use serde_json::{json, Value};
+
+use super::settings::{fill, SettingSpec};
+use super::*;
+use crate::flow::FlowObjectType;
+use crate::hubspot::HubSpotRecord;
+
+pub static DRAFTER: ApplicantFirst = ApplicantFirst;
+
+const APPLICANT: &str = "0-421";
+const LISTING: &str = "0-420";
+/// 応募から読む項目。名前・電話・メールは読まない。
+const APPLICANT_PROPERTIES: &[&str] = &["oubobaitaimei"];
+/// 求人票から読む項目。
+const LISTING_PROPERTIES: &[&str] = &["hs_name", "url_hrhakkaa", "url_airwork"];
+
+/// 文面（件名と本文）。`{氏名}` には値を入れない（名前を出さない）。
+pub static TEMPLATE: SettingSpec = SettingSpec {
+    key: "mail_templates.applicant_first",
+    label: "応募者への最初の連絡の文面（件名と本文）",
+    default: || {
+        json!({
+            "subject": "【{求人名}】応募ありがとうございます",
+            "body": "{氏名} 様\n\nこのたびは「{求人名}」にご応募いただき、ありがとうございます。\n{媒体} からの応募を確認しました。\n\n面接の候補日：{候補日}\n\nご都合のよい日時を教えてください。どうぞよろしくお願いいたします。"
+        })
+    },
+    check: check_template,
+};
+
+/// 面接できる日の項目名（求人票）。既定は空。
+pub static INTERVIEW_PROPERTY: SettingSpec = SettingSpec {
+    key: "applicant_first.interview_dates_property",
+    label: "面接できる日の項目名（求人票）",
+    default: || json!(""),
+    check: check_property_name,
+};
+
+fn check_template(v: &Value) -> Result<(), String> {
+    let ok = |key: &str, max: usize| {
+        v.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && s.chars().count() <= max)
+    };
+    if ok("subject", 300) && ok("body", 10_000) {
+        Ok(())
+    } else {
+        Err("件名（300 字まで）と本文（10,000 字まで）を、空でない文で入れてください".into())
+    }
+}
+
+fn check_property_name(v: &Value) -> Result<(), String> {
+    match v.as_str().map(str::trim) {
+        Some("") => Ok(()),
+        Some(s) if s.len() <= 100 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
+            Ok(())
+        }
+        _ => Err("項目名は空か、HubSpot の項目名（英数字と _）にしてください".into()),
+    }
+}
+
+/// 記録の項目（空文字は無しとして扱う）。
+fn text(r: &HubSpotRecord, prop: &str) -> Option<String> {
+    r.properties
+        .get(prop)
+        .cloned()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn https(url: Option<String>) -> Option<String> {
+    url.filter(|u| u.starts_with("https://"))
+}
+
+pub struct ApplicantFirst;
+
+impl Drafter for ApplicantFirst {
+    fn id(&self) -> &'static str {
+        "applicant_first"
+    }
+    fn label(&self) -> &'static str {
+        "応募者への最初の連絡"
+    }
+    fn junctions(&self) -> &'static [&'static str] {
+        &["J21"]
+    }
+    fn settings(&self) -> Vec<&'static SettingSpec> {
+        vec![&TEMPLATE, &INTERVIEW_PROPERTY]
+    }
+    fn build<'a>(
+        &'a self,
+        task: &'a FlowTask,
+        ctx: &'a DraftCtx,
+    ) -> DraftFuture<'a, Result<Vec<FlowDraft>, DraftError>> {
+        Box::pin(async move {
+            // 応募の「やること」だけに付く（取引の番号では読まない）。
+            if task.object_type != FlowObjectType::Applicant || task.object_id.is_empty() {
+                return Ok(vec![]);
+            }
+            let hs = ctx.hubspot()?;
+            let template = ctx.setting(&TEMPLATE);
+            let property = ctx
+                .setting(&INTERVIEW_PROPERTY)
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let subject_template = template
+                .get("subject")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let body_template = template
+                .get("body")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+
+            let applicant = hs
+                .batch_read(
+                    APPLICANT,
+                    std::slice::from_ref(&task.object_id),
+                    APPLICANT_PROPERTIES,
+                )
+                .await?
+                .into_iter()
+                .next()
+                .ok_or_else(|| DraftError("応募の記録が見つかりませんでした".into()))?;
+            let media = text(&applicant, "oubobaitaimei");
+
+            // 応募先の求人（関連する求人票）。
+            let (refs, more) = hs
+                .list_associations(APPLICANT, &task.object_id, LISTING)
+                .await?;
+            let mut ids: Vec<String> = refs.iter().map(|r| r.id.clone()).collect();
+            ids.sort();
+            ids.dedup();
+            let mut listing_properties: Vec<&str> = LISTING_PROPERTIES.to_vec();
+            if !property.is_empty() {
+                listing_properties.push(property.as_str());
+            }
+            let listings = if ids.is_empty() {
+                vec![]
+            } else {
+                hs.batch_read(LISTING, &ids, &listing_properties).await?
+            };
+            // 複数あるときは番号が小さい 1 件（毎回同じものが出るように）。
+            let listing = listings.iter().min_by(|a, b| a.id.cmp(&b.id));
+            let listing_name = listing.and_then(|l| text(l, "hs_name"));
+            let dates = if property.is_empty() {
+                None
+            } else {
+                listing.and_then(|l| text(l, &property))
+            };
+
+            // 値は、読めたものだけ差し込む。読めなかった `{名前}` は印のまま残す（人が気づけるように）。
+            let mut values: Vec<(&str, &str)> = vec![];
+            if let Some(v) = &listing_name {
+                values.push(("求人名", v.as_str()));
+            }
+            if let Some(v) = &media {
+                values.push(("媒体", v.as_str()));
+            }
+            if let Some(v) = &dates {
+                values.push(("候補日", v.as_str()));
+            }
+            let subject = fill(&subject_template, &values);
+            let body = fill(&body_template, &values);
+
+            let mut warnings = vec![
+                "宛先（応募者のメール）は下書きに出していません。送るときに CRM の応募の画面で差し込んでください。"
+                    .to_string(),
+                "{氏名} は差し込みの印です。送るときに CRM の応募の画面で名前を差し込んでください。"
+                    .to_string(),
+            ];
+            match (&listing_name, listings.len()) {
+                (None, 0) => warnings.push(
+                    "応募先の求人が見つかりませんでした。{求人名} は差し込まずにそのままにしています。"
+                        .into(),
+                ),
+                (None, _) => warnings.push(
+                    "応募先の求人に名前の記録がありません。{求人名} は差し込まずにそのままにしています。"
+                        .into(),
+                ),
+                (Some(_), n) if n > 1 => warnings.push(format!(
+                    "求人が {n} 件あります。番号が小さい 1 件目の名前を使いました。"
+                )),
+                _ => {}
+            }
+            if more {
+                warnings.push("求人が多すぎて、一部しか読めていません。".into());
+            }
+            if media.is_none() {
+                warnings.push(
+                    "応募の媒体が記録にありません。{媒体} は差し込まずにそのままにしています。"
+                        .into(),
+                );
+            }
+            if property.is_empty() {
+                warnings.push(
+                    "面接できる日の項目が設定されていないため、候補日は空です（設定「面接できる日の項目名」に求人票の項目名を入れると読みます）。"
+                        .into(),
+                );
+            } else if dates.is_none() {
+                warnings.push("面接できる日の記録がありません。候補日は空です。".into());
+            }
+
+            let mut sources = vec![FlowDraftSource {
+                label: "応募の記録".into(),
+                url: Some(task.hubspot_url.clone()).filter(|u| !u.is_empty()),
+                quote: None,
+                at: None,
+            }];
+            if let Some(url) = listing
+                .and_then(|l| https(text(l, "url_hrhakkaa")))
+                .or_else(|| listing.and_then(|l| https(text(l, "url_airwork"))))
+            {
+                sources.push(FlowDraftSource {
+                    label: "求人票".into(),
+                    url: Some(url),
+                    quote: None,
+                    at: None,
+                });
+            }
+
+            Ok(vec![FlowDraft {
+                id: "mail".into(),
+                kind: FlowDraftKind::Mail,
+                title: "応募者への最初の連絡（受付と候補日）".into(),
+                body_text: Some(body),
+                mail: Some(FlowMail {
+                    to: vec![],
+                    cc: vec![],
+                    subject,
+                }),
+                fields: vec![
+                    FlowDraftField {
+                        label: "応募の媒体".into(),
+                        current: media,
+                        proposed: None,
+                        source: "応募（HubSpot）の項目".into(),
+                    },
+                    FlowDraftField {
+                        label: "応募先の求人".into(),
+                        current: listing_name,
+                        proposed: None,
+                        source: "関連する求人票（HubSpot）の名前".into(),
+                    },
+                    FlowDraftField {
+                        label: "面接の候補日".into(),
+                        current: dates,
+                        proposed: None,
+                        source: if property.is_empty() {
+                            "未設定".into()
+                        } else {
+                            format!("求人票の項目 {property}")
+                        },
+                    },
+                ],
+                sources,
+                warnings,
+                ..Default::default()
+            }])
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! 偽の HubSpot で、応募者の名前・電話・メールが下書きに出ないことと、文面の差し込みを確かめる。値はすべて架空。
+
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use axum::body::Bytes;
+    use axum::extract::State;
+    use axum::response::{IntoResponse, Response};
+    use axum::{routing, Json, Router};
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::flow::AssigneeSource;
+    use crate::hubspot::{ClientOptions, HubSpotClient};
+
+    const APPLICANT_ID: &str = "9001";
+
+    #[derive(Default)]
+    struct Fake {
+        /// 応募の記録（名前・電話・メールも入っているが、部品は読まない）
+        applicant: Value,
+        /// 関連する求人票の番号
+        listing_ids: Vec<String>,
+        /// 求人票の番号 → 項目
+        listings: BTreeMap<String, Value>,
+        /// 応募から読むように求めた項目
+        asked_applicant: Vec<String>,
+        /// 求人票から読むように求めた項目
+        asked_listing: Vec<String>,
+    }
+
+    type Shared = Arc<Mutex<Fake>>;
+
+    async fn hubspot(fake: Shared) -> Arc<HubSpotClient> {
+        async fn batch(
+            State(fake): State<Shared>,
+            axum::extract::Path(object): axum::extract::Path<String>,
+            body: Bytes,
+        ) -> Response {
+            let asked: Vec<String> = serde_json::from_slice::<Value>(&body)
+                .ok()
+                .and_then(|v| v["properties"].as_array().cloned())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut f = fake.lock().unwrap();
+            let results: Vec<Value> = match object.as_str() {
+                "0-421" => {
+                    f.asked_applicant = asked;
+                    vec![f.applicant.clone()]
+                }
+                _ => {
+                    f.asked_listing = asked;
+                    f.listings.values().cloned().collect()
+                }
+            };
+            Json(json!({ "results": results })).into_response()
+        }
+        async fn associations(State(fake): State<Shared>) -> Response {
+            let f = fake.lock().unwrap();
+            let results: Vec<Value> = f
+                .listing_ids
+                .iter()
+                .map(|id| json!({ "toObjectId": id, "associationTypes": [] }))
+                .collect();
+            Json(json!({ "results": results })).into_response()
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new()
+            .route("/crm/v3/objects/{object}/batch/read", routing::post(batch))
+            .route(
+                "/crm/v4/objects/0-421/{id}/associations/0-420",
+                routing::get(associations),
+            )
+            .with_state(fake);
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        Arc::new(
+            HubSpotClient::new(
+                "fake-key".into(),
+                &base,
+                ClientOptions {
+                    timeout: Duration::from_secs(5),
+                    max_retries: 0,
+                    retry_base_delay: Duration::from_millis(1),
+                    search_min_interval: Duration::from_millis(1),
+                    rate_limited_min_wait: Duration::from_millis(1),
+                },
+            )
+            .unwrap(),
+        )
+    }
+
+    fn task() -> FlowTask {
+        FlowTask {
+            key: "J21:9001:1".into(),
+            junction: "J21".into(),
+            junction_label: "応募の一次対応".into(),
+            step_from: "応募が一次対応のステージに入った".into(),
+            action: "応募者に一次対応をする".into(),
+            assignee_email: None,
+            assignee_name: None,
+            assignee_missing: true,
+            assignee_source: AssigneeSource::Fallback,
+            has_draft: true,
+            object_type: FlowObjectType::Applicant,
+            object_id: APPLICANT_ID.into(),
+            title: "応募 9001".into(),
+            started_at: "2026-12-15T10:00:00+09:00".into(),
+            due_on: "2026-12-15".into(),
+            overdue_days: 0,
+            count: None,
+            can_mark_done: false,
+            hubspot_url: "https://app.hubspot.com/contacts/0/record/0-421/9001/".into(),
+            app_url: Some("/app/crm?crmMode=applicants&applicant=9001".into()),
+        }
+    }
+
+    fn fake_with_listing() -> Fake {
+        let mut listings = BTreeMap::new();
+        listings.insert(
+            "5001".into(),
+            json!({
+                "id": "5001",
+                "properties": {
+                    "hs_name": "架空求人（合成）",
+                    "url_hrhakkaa": "https://example.test/jobs/5001",
+                    "url_airwork": null,
+                    "mensetsu_kandou_bi": "1/20 午前、1/21 午後"
+                }
+            }),
+        );
+        Fake {
+            applicant: json!({
+                "id": APPLICANT_ID,
+                "properties": {
+                    "oubobaitaimei": "架空媒体",
+                    "ouboshashimei": "合成応募者",
+                    "denwabangou": "09000000000",
+                    "meeruadoresu": "applicant@example.test"
+                }
+            }),
+            listing_ids: vec!["5001".into()],
+            listings,
+            ..Default::default()
+        }
+    }
+
+    /// 下書きと、偽の HubSpot が受けた読み取り（何の項目を読もうとしたか）。
+    async fn build(fake: Fake, settings: &[(&str, Value)]) -> (Vec<FlowDraft>, Shared) {
+        let shared: Shared = Arc::new(Mutex::new(fake));
+        let hs = hubspot(shared.clone()).await;
+        let mut ctx = DraftCtx::for_test(Some(hs), None);
+        if !settings.is_empty() {
+            ctx.stored_settings = Arc::new(
+                settings
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), v.clone()))
+                    .collect(),
+            );
+        }
+        let drafts = DRAFTER.build(&task(), &ctx).await.unwrap();
+        (drafts, shared)
+    }
+
+    fn body(drafts: &[FlowDraft]) -> String {
+        drafts
+            .first()
+            .and_then(|d| d.body_text.clone())
+            .unwrap_or_default()
+    }
+
+    fn warnings(drafts: &[FlowDraft]) -> Vec<String> {
+        drafts
+            .first()
+            .map(|d| d.warnings.clone())
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn 文面は型どおりで応募者の名前と電話とメールは出さない() {
+        let (drafts, shared) = build(fake_with_listing(), &[]).await;
+        let seen = shared.lock().unwrap();
+        assert_eq!(drafts.len(), 1);
+        let draft = &drafts[0];
+        assert_eq!(draft.kind, FlowDraftKind::Mail);
+        let text = body(&drafts);
+        // 読めた値は差し込む
+        assert!(text.contains("架空求人（合成）"), "{text}");
+        assert!(text.contains("架空媒体"), "{text}");
+        // 名前は差し込みの印のまま
+        assert!(text.contains("{氏名}"), "{text}");
+        // 応募者の名前・電話・メールは読まない・出さない
+        assert_eq!(seen.asked_applicant, vec!["oubobaitaimei".to_string()]);
+        for secret in ["合成応募者", "09000000000", "applicant@example.test"] {
+            assert!(!text.contains(secret), "{secret} が出た: {text}");
+            assert!(
+                !draft
+                    .mail
+                    .as_ref()
+                    .unwrap()
+                    .to
+                    .iter()
+                    .any(|t| t.contains(secret)),
+                "{secret} が宛先に出た"
+            );
+        }
+        // 宛先は空（応募者のメールは出さない）
+        assert!(draft.mail.as_ref().unwrap().to.is_empty());
+        // 送るボタン・書くボタンは作らない
+        assert!(draft.would_send.is_empty());
+        assert!(draft.would_write.is_empty());
+        assert!(draft.switch.is_none());
+        // 面接できる日の項目は未設定なので読まない
+        assert!(!seen.asked_listing.iter().any(|p| p == "mensetsu_kandou_bi"));
+        assert!(warnings(&drafts).iter().any(|w| w.contains("候補日は空")));
+    }
+
+    #[tokio::test]
+    async fn 面接できる日の項目を設定すると読む() {
+        let (drafts, shared) = build(
+            fake_with_listing(),
+            &[(
+                "applicant_first.interview_dates_property",
+                json!("mensetsu_kandou_bi"),
+            )],
+        )
+        .await;
+        let seen = shared.lock().unwrap();
+        assert!(seen.asked_listing.iter().any(|p| p == "mensetsu_kandou_bi"));
+        let text = body(&drafts);
+        assert!(text.contains("1/20 午前、1/21 午後"), "{text}");
+        assert!(!text.contains("{候補日}"), "{text}");
+        let field = drafts[0]
+            .fields
+            .iter()
+            .find(|f| f.label == "面接の候補日")
+            .unwrap();
+        assert_eq!(field.current.as_deref(), Some("1/20 午前、1/21 午後"));
+        assert!(field.source.contains("mensetsu_kandou_bi"));
+    }
+
+    #[tokio::test]
+    async fn 求人が無ければ求人名は印のまま_and_警告() {
+        let mut fake = fake_with_listing();
+        fake.listing_ids.clear();
+        fake.listings.clear();
+        let (drafts, _) = build(fake, &[]).await;
+        let text = body(&drafts);
+        assert!(text.contains("{求人名}"), "{text}");
+        assert!(warnings(&drafts)
+            .iter()
+            .any(|w| w.contains("応募先の求人が見つかりません")));
+    }
+
+    #[tokio::test]
+    async fn 求人が複数なら1件目を使い警告を出す() {
+        let mut fake = fake_with_listing();
+        fake.listing_ids.push("5002".into());
+        fake.listings.insert(
+            "5002".into(),
+            json!({ "id": "5002", "properties": { "hs_name": "架空求人二号（合成）" } }),
+        );
+        let (drafts, _) = build(fake, &[]).await;
+        let text = body(&drafts);
+        assert!(text.contains("架空求人（合成）"), "{text}");
+        assert!(!text.contains("架空求人二号"), "{text}");
+        assert!(warnings(&drafts).iter().any(|w| w.contains("求人が 2 件")));
+    }
+
+    #[tokio::test]
+    async fn 媒体が無ければ媒体は印のまま_and_警告() {
+        let mut fake = fake_with_listing();
+        fake.applicant["properties"]["oubobaitaimei"] = json!(null);
+        let (drafts, _) = build(fake, &[]).await;
+        let text = body(&drafts);
+        assert!(text.contains("{媒体}"), "{text}");
+        assert!(warnings(&drafts)
+            .iter()
+            .any(|w| w.contains("応募の媒体が記録にありません")));
+    }
+
+    #[tokio::test]
+    async fn 取引のやることには何も付けない() {
+        let mut t = task();
+        t.object_type = FlowObjectType::Deal;
+        t.object_id = "7001".into();
+        let shared: Shared = Arc::new(Mutex::new(fake_with_listing()));
+        let hs = hubspot(shared).await;
+        let ctx = DraftCtx::for_test(Some(hs), None);
+        assert!(DRAFTER.build(&t, &ctx).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn 設定の形を検査する() {
+        assert!(check_template(&json!({ "subject": "件名", "body": "本文" })).is_ok());
+        assert!(check_template(&json!({ "subject": "", "body": "本文" })).is_err());
+        assert!(check_template(&json!("本文だけ")).is_err());
+        assert!(check_property_name(&json!("")).is_ok());
+        assert!(check_property_name(&json!("mensetsu_kandou_bi")).is_ok());
+        assert!(check_property_name(&json!("項目 名")).is_err());
+        // 既定の文面は、名前が印のまま
+        let t = (TEMPLATE.default)();
+        assert!(t["body"].as_str().unwrap().contains("{氏名}"));
+    }
+
+    #[test]
+    fn 既定の文面と項目名は画面に出せる形() {
+        let subject = (TEMPLATE.default)()["subject"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let filled = fill(&subject, &[("求人名", "架空求人")]);
+        assert_eq!(filled, "【架空求人】応募ありがとうございます");
+        assert_eq!(DRAFTER.id(), "applicant_first");
+        assert_eq!(DRAFTER.junctions(), &["J21"]);
+    }
+}

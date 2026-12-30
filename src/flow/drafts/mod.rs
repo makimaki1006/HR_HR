@@ -94,6 +94,7 @@ pub mod sample;
 // 5-6 リストの受け取り
 
 // 5-7 応募者への連絡
+pub mod applicant_first;
 
 // ---------------------------------------------------------------------------
 // 登録 2: 部品 (自分の番号の行のすぐ下に `&名前::DRAFTER,` を 1 行)
@@ -150,6 +151,7 @@ static ALL: &[&dyn Drafter] = &[
     // 5-6 リストの受け取り
 
     // 5-7 応募者への連絡
+    &applicant_first::DRAFTER,
 ];
 
 pub fn all() -> &'static [&'static dyn Drafter] {
