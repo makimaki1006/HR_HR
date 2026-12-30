@@ -227,6 +227,9 @@ struct RulesBody {
     updated_at: String,
     /// `FLOW_FALLBACK_EMAIL` で fallback を決めているか (値は返さない)
     fallback_from_env: bool,
+    /// 担当の対応表が確かめた役割 (決まりの表の roles より先に使う)。無ければ null
+    confirmed_roles: Option<std::collections::BTreeMap<String, String>>,
+    roles_unreadable: bool,
     problems: Vec<String>,
 }
 
@@ -239,7 +242,7 @@ async fn get_rules(
         return r;
     }
     let s = ctx.flow.settings(state.audit.as_ref()).await;
-    let config = FlowState::effective(&s);
+    let config = FlowState::base_config(&s);
     let problems = match ctx.flow.pipelines().await {
         Some(p) => resolve(&config, &p).1,
         None => vec!["パイプライン定義をまだ読めていないので、ステージ名は確かめていません".into()],
@@ -252,6 +255,8 @@ async fn get_rules(
         config,
         defaults: FlowConfig::default_rules(),
         fallback_from_env: std::env::var("FLOW_FALLBACK_EMAIL").is_ok_and(|v| !v.trim().is_empty()),
+        confirmed_roles: s.confirmed_roles.clone(),
+        roles_unreadable: s.roles_unreadable,
         problems,
     };
     ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
@@ -313,10 +318,14 @@ async fn put_rules(
             "いまは保存できません",
         );
     };
+    // 確かめた役割は別の鍵なので、保存しても今の値を引き継ぐ
+    let prev = ctx.flow.settings(Some(&audit)).await;
     let (c, by) = (cfg.clone(), w.email.clone());
     let saved = tokio::task::spawn_blocking(move || save_settings(&audit, &c, &by)).await;
     match saved {
-        Ok(Ok(s)) => {
+        Ok(Ok(mut s)) => {
+            s.confirmed_roles = prev.confirmed_roles;
+            s.roles_unreadable = prev.roles_unreadable;
             ctx.flow.set_settings(s).await;
             (
                 [(header::CACHE_CONTROL, "no-store")],

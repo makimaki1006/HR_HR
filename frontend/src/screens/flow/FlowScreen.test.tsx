@@ -10,7 +10,8 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildEmptyResponse, buildFixtureResponse } from "./fixture";
 import { FlowScreen } from "./FlowScreen";
-import type { FlowTask, FlowTasksResponse } from "./types";
+import type { FlowTask } from "../../generated/FlowTask";
+import type { FlowTasksResponse } from "../../generated/FlowTasksResponse";
 
 const NAV_DEFAULT = {
   user_email: "synthetic@example.test",
@@ -67,6 +68,8 @@ function row(index: number, junction: string, dueOn: string): FlowTask {
     assignee_email: "synthetic@example.test",
     assignee_name: "合成担当",
     assignee_missing: false,
+    assignee_source: "confirmed",
+    has_draft: false,
     object_type: "deal",
     object_id: String(index),
     title: `合成案件 ${String(index)}`,

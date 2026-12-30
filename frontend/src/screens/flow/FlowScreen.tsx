@@ -32,7 +32,8 @@ import {
   unassignedOnly,
   type TaskGroup,
 } from "./flowModel";
-import type { FlowTask, FlowTasksResponse } from "./types";
+import type { FlowTask } from "../../generated/FlowTask";
+import type { FlowTasksResponse } from "../../generated/FlowTasksResponse";
 
 /** 開いている間の読み直し間隔。 */
 const REFRESH_MS = 120_000;

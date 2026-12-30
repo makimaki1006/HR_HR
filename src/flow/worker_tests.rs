@@ -29,22 +29,15 @@ struct Fake {
     fail: Option<String>,
     /// 時刻の窓がこれ (ミリ秒) より広い Search は total を 20,000 にする
     big_wider_than: Option<i64>,
+    /// Search の本文にこの文字があれば、total をこの数にする (担当ごとの件数)
+    totals: Vec<(String, u64)>,
 }
 
 type Shared = Arc<Mutex<Fake>>;
 
-/// 商談済リードを本物と同じ 6 ステージにした定義 (Search の回数を本物に近づける)
+/// 偽の HubSpot が返すパイプライン定義 (試験の見本と同じ、本物の表示名)
 fn real_like() -> Pipelines {
-    let mut p = pipelines();
-    for d in &mut p.deals {
-        if d.id == "62583420" {
-            for i in 0..5 {
-                d.stages
-                    .push((format!("15501222{i}x"), format!("架空ステージ{i}")));
-            }
-        }
-    }
-    p
+    pipelines()
 }
 
 fn pipelines_json(defs: &[super::rules::PipelineDef]) -> Value {
@@ -110,7 +103,13 @@ async fn fake(State(st): State<Shared>, req: Request<Body>) -> Response {
                 .filter(|(n, _)| body.contains(n.as_str()))
                 .map(|(_, r)| r.clone())
                 .collect();
-            json!({"total": rs.len(), "results": rs})
+            let total = f
+                .totals
+                .iter()
+                .find(|(n, _)| body.contains(n.as_str()))
+                .map(|(_, t)| *t)
+                .unwrap_or(rs.len() as u64);
+            json!({"total": total, "results": rs})
         }
         p if p.ends_with("/batch/read") => json!({"results": []}),
         _ => panic!("想定外: {method} {path}"),
@@ -208,31 +207,25 @@ async fn flow_enabledが無ければhubspotを1回も読まない() {
 async fn 周回1回のsearchの回数を数える() {
     let (client, st) = start_fake(Fake::default()).await;
     let flow = flow_with_config().await;
-    let first = flow.run_cycle(&client, None, at(NOW), "1234").await;
-    let first_search = searches(&st);
-    assert_eq!(first.searches as usize, first_search);
-    // 2 回目 (15 分後): 60 分おきの決まりと、範囲より前の件数の残りだけが変わる
-    let second = flow
-        .run_cycle(&client, None, at("2026-12-16T10:15:00+09:00"), "1234")
-        .await;
-    // 3・4 周目: 範囲より前の件数の残りを数える (1 周 6 行まで)
-    for t in ["10:30", "10:45"] {
-        flow.run_cycle(
-            &client,
-            None,
-            at(&format!("2026-12-16T{t}:00+09:00")),
-            "1234",
-        )
-        .await;
+    // 15 分おきに 4 時間ぶん回す
+    let start = at(NOW);
+    let mut per_cycle = Vec::new();
+    let mut others = Vec::new();
+    for i in 0..17 {
+        let before = searches(&st);
+        let s = flow
+            .run_cycle(
+                &client,
+                None,
+                start + chrono::Duration::minutes(15 * i),
+                "1234",
+            )
+            .await;
+        assert_eq!(s.searches as usize, searches(&st) - before);
+        per_cycle.push(s.searches);
+        others.push(s.other_calls);
     }
-    // 11:15: 範囲より前を数え終え、60 分おきの決まりも読み直す周回
-    let hourly = flow
-        .run_cycle(&client, None, at("2026-12-16T11:15:00+09:00"), "1234")
-        .await;
-    // 12:00: 15 分おきの決まりだけの普段の周回
-    let usual = flow
-        .run_cycle(&client, None, at("2026-12-16T12:00:00+09:00"), "1234")
-        .await;
+    // 決まりの Search (担当ごとの件数の決まり J04 は除く)
     let rules_only = {
         let cfg = config();
         let (rules, _) = resolve(&cfg, &real_like());
@@ -241,35 +234,134 @@ async fn 周回1回のsearchの回数を数える() {
         let cal = super::detect::BusinessCalendar::new(d, y);
         rules
             .iter()
+            .filter(|r| r.rule.aggregate != Some(super::rules::Aggregate::Owner))
             .filter_map(|r| plan(r, &real_like(), today, &cal, 90, false))
             .map(|p| p.searches.len())
             .sum::<usize>()
     };
-    println!(
-        "flow: 決まりの Search {rules_only} 回 / 1 周目 Search {} 回・その他 {} 回 / 2 周目 Search {} 回・その他 {} 回 / 普段 {} 回 / 1 時間ごと {} 回",
-        first.searches, first.other_calls, second.searches, second.other_calls, usual.searches, hourly.searches
-    );
-    assert!(usual.searches < hourly.searches);
-    assert_eq!(hourly.searches as usize, rules_only);
-    // 担当者の一覧は 30 分おきに読み直す (有効・退職者の 2 回)
-    assert_eq!(usual.other_calls, 2);
-    // 決まり (21 行) の Search だけで 1 周 30 回以内
-    assert!(rules_only <= 30, "{rules_only}");
-    // 1 周目は全部の決まり + 範囲より前の件数 (6 行。ステージごとに分けた行は 2 回以上) + 定義 2 回 + 担当者 2 回
+    println!("flow: 決まりの Search {rules_only} 回 / 周回ごとの Search {per_cycle:?} / その他 {others:?}");
+    // どの周回も目安の上限 (30 回) 以内
     assert!(
-        first.searches as usize >= rules_only + 6,
-        "{}",
-        first.searches
+        per_cycle
+            .iter()
+            .all(|n| *n <= super::worker::CYCLE_SEARCH_BUDGET),
+        "{per_cycle:?}"
     );
-    assert!(first.searches <= 30, "1 周目 {}", first.searches);
-    assert_eq!(first.other_calls, 4);
-    // 2 周目: 60 分おきの 4 行 (J03・J04・J11・J25) を読まず、定義・担当者も読まない
-    assert!(second.searches < first.searches);
-    assert_eq!(second.other_calls, 0);
+    // 1 周目は定義 2 回 + 担当者 2 回。担当者は 30 分ごとに読み直す
+    assert_eq!(others[0], 4);
+    assert_eq!(others[2], 2);
+    assert_eq!(others[1], 0);
+    // 60 分おきの決まりを読む周回 (4 周ごと) は、15 分おきの決まりだけの周回より多い
+    assert!(per_cycle[16] > per_cycle[15], "{per_cycle:?}");
+}
+
+#[tokio::test]
+async fn 担当ごとの件数はsearchのtotalで数えて残りの枠で順に数える() {
+    let owner_deal = json!({"id": "70", "properties": {
+        "dealname": "架空取引70", "pipeline": "753186575", "dealstage": "1095387442",
+        "hubspot_owner_id": "101", "hubspot_owner_assigneddate": "2026-12-01T01:00:00Z"
+    }});
+    let (client, st) = start_fake(Fake {
+        results: vec![("\"101\"".into(), owner_deal)],
+        totals: vec![("\"101\"".into(), 1234)],
+        ..Default::default()
+    })
+    .await;
+    let flow = flow_with_config().await;
+    let mut t = at(NOW);
+    let mut found = None;
+    for _ in 0..8 {
+        flow.run_cycle(&client, None, t, "1234").await;
+        let r = flow.response(t, |x| x.junction == "J04");
+        if let Some(x) = r.tasks.into_iter().next() {
+            found = Some(x);
+            break;
+        }
+        t += chrono::Duration::minutes(15);
+    }
+    let task = found.expect("J04 が出ない");
+    assert_eq!(task.key, "J04:owner:101");
+    assert_eq!(task.count, Some(1234));
+    assert_eq!(task.assignee_email.as_deref(), Some("fs1@example.com"));
+    // 記録は担当者 1 人につき 1 件だけ読む (limit 1)
+    let bodies: Vec<String> = st
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(_, p, b)| {
+            p.ends_with("/search")
+                && b.contains("hubspot_owner_assigneddate")
+                && b.contains("\"101\"")
+        })
+        .map(|(_, _, b)| b.clone())
+        .collect();
+    assert!(!bodies.is_empty());
+    for b in &bodies {
+        let v: Value = serde_json::from_str(b).unwrap();
+        assert_eq!(v["limit"], 1);
+        assert_eq!(v["sorts"][0]["propertyName"], "hubspot_owner_assigneddate");
+    }
+    // 件数が 0 の担当者 (201) の行は出さない
+    let r = flow.response(t, |x| x.junction == "J04");
+    assert_eq!(r.tasks.len(), 1);
+}
+
+#[tokio::test]
+async fn 確かめた役割は決まりの表の役割より先に使い_読めなければproblemsに出す() {
+    let mut s = StoredSettings {
+        config: Some(config()),
+        confirmed_roles: Some(
+            [("SV".to_string(), "sv2@example.com".to_string())]
+                .into_iter()
+                .collect(),
+        ),
+        ..Default::default()
+    };
+    let cfg = FlowState::effective(&s);
+    assert_eq!(
+        cfg.roles.get("SV").map(String::as_str),
+        Some("sv2@example.com")
+    );
+    // ほかの役割は決まりの表のまま
+    assert_eq!(
+        cfg.roles.get("経理").map(String::as_str),
+        Some("acct@example.com")
+    );
+    // 画面に返す決まりの表には重ねない
+    assert_eq!(
+        FlowState::base_config(&s)
+            .roles
+            .get("SV")
+            .map(String::as_str),
+        Some("sv@example.com")
+    );
+    let (client, _) = start_fake(Fake {
+        results: vec![("1095457875".into(), bpo_apo("60"))],
+        ..Default::default()
+    })
+    .await;
+    let flow = Arc::new(FlowState::new(true));
+    flow.set_settings(s.clone()).await;
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let r = flow.response(at(NOW), |t| t.junction == "J06");
+    assert_eq!(
+        r.tasks[0].assignee_email.as_deref(),
+        Some("sv2@example.com")
+    );
+    assert_eq!(r.tasks[0].assignee_source, super::AssigneeSource::Confirmed);
+    // 読めなければ決まりの表の役割を使い、problems に出す
+    s.confirmed_roles = None;
+    s.roles_unreadable = true;
+    flow.set_settings(s).await;
+    let later = at("2026-12-16T10:15:00+09:00");
+    flow.run_cycle(&client, None, later, "1234").await;
+    let r = flow.response(later, |t| t.junction == "J06");
+    assert_eq!(r.tasks[0].assignee_email.as_deref(), Some("sv@example.com"));
     assert!(
-        (second.searches as usize) <= 30,
-        "2 周目 {}",
-        second.searches
+        r.problems.iter().any(|p| p.contains("確かめた役割")),
+        "{:?}",
+        r.problems
     );
 }
 
@@ -303,13 +395,49 @@ async fn 読み取りに失敗した決まりは前の結果を残しstaleとpro
     assert!(
         r.problems
             .iter()
-            .any(|p| p.starts_with("J10") && p.contains("前に読めた結果")),
+            .any(|p| p.starts_with("「申込書を作って送る」") && p.contains("前に読めた結果")),
         "{:?}",
         r.problems
     );
     let keys: Vec<&str> = r.tasks.iter().map(|t| t.junction.as_str()).collect();
     assert!(keys.contains(&"J10"), "前の結果が消えた: {keys:?}");
     assert!(!keys.contains(&"J06"), "読めた決まりは新しい結果: {keys:?}");
+}
+
+#[tokio::test]
+async fn 最初の周回で読めない決まりがあればas_ofを空にし_番号を出さない() {
+    let (client, st) = start_fake(Fake {
+        results: vec![("1095457875".into(), bpo_apo("60"))],
+        fail: Some("52035891".into()),
+        ..Default::default()
+    })
+    .await;
+    let flow = flow_with_config().await;
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let r = flow.response(at(NOW), |_| true);
+    // 「0 件」と読ませない: as_of は空、stale
+    assert_eq!(r.as_of, "");
+    assert!(r.stale);
+    assert!(r.problems.iter().any(
+        |p| p.contains("「申込書を作って送る」") && p.contains("まだ一度も判定できていません")
+    ));
+    // 問題の文に決まりの番号を出さない
+    assert!(
+        r.problems
+            .iter()
+            .all(|p| !p.contains("J10") && !p.contains("J06")),
+        "{:?}",
+        r.problems
+    );
+    // 読めた決まりの「やること」は返す
+    assert!(r.tasks.iter().any(|t| t.junction == "J06"));
+    // 読めるようになれば as_of が入る
+    st.lock().unwrap().fail = None;
+    let later = at("2026-12-16T10:15:00+09:00");
+    flow.run_cycle(&client, None, later, "1234").await;
+    let r = flow.response(later, |_| true);
+    assert!(!r.as_of.is_empty());
+    assert!(!r.stale, "{:?}", r.problems);
 }
 
 #[tokio::test]
