@@ -512,7 +512,7 @@ export function ProactiveScreen() {
           週より大きく減った案件の知らせです。「落ちた」と決めつけず、件数をそのまま並べています。誰にも送っていません。
         </p>
         {error && <p className="ask-error">{error}</p>}
-        {data && data.status !== "ready" && (
+        {data?.message && (
           <p className="ask-progress">{data.message}</p>
         )}
         {scope && (
@@ -521,7 +521,7 @@ export function ProactiveScreen() {
             <a href="/app/proactive">全員の分を見る</a>
           </p>
         )}
-        {data?.status === "ready" && <Ready data={data} />}
+        {data?.status === "ready" && !data.message && <Ready data={data} />}
       </div>
     </main>
   );

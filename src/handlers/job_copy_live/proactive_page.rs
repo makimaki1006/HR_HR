@@ -8,6 +8,10 @@ pub(super) fn router() -> Router<Arc<AppState>> {
     Router::new().route("/api/job-copy/proactive", get(read))
 }
 
+/// `me` の人が、HubSpot の担当者に見つからない (か 1 人に決まらない)。
+pub(super) const NOT_AN_OWNER: &str =
+    "ログインした方の担当者情報が HubSpot で見つからないため、案件を出していません。";
+
 async fn read(
     State(state): State<Arc<AppState>>,
     Extension(access): Extension<Access>,
@@ -29,26 +33,34 @@ async fn read(
 }
 
 /// 担当の分だけにする。担当の一覧がまだ無い間は、全員分を出さずに待ってもらう。
+/// `me` で本人の担当者が見つからないときも、全員分にせず、空と理由を返す。
 pub(super) fn scoped(
     result: &ProactiveResponse,
     snapshot: Option<&owner_todo::Snapshot>,
     query: &OwnerQuery,
     email: &str,
 ) -> ProactiveResponse {
-    let Some(snapshot) = snapshot.filter(|s| s.complete) else {
-        return ProactiveResponse {
-            status: ProactiveStatus::Preparing,
-            message: Some("担当の一覧を準備しています。少し待ってください。".into()),
-            open: Vec::new(),
-            acted: Vec::new(),
-            expiring: Vec::new(),
-            long: Vec::new(),
-            expired: Vec::new(),
-            few: Vec::new(),
-            ..result.clone()
-        };
+    let empty = |status, message: &str| ProactiveResponse {
+        status,
+        message: Some(message.into()),
+        open: Vec::new(),
+        acted: Vec::new(),
+        expiring: Vec::new(),
+        long: Vec::new(),
+        expired: Vec::new(),
+        few: Vec::new(),
+        ..result.clone()
     };
-    let (owner, _) = snapshot.selection(query, email);
+    let Some(snapshot) = snapshot.filter(|s| s.complete) else {
+        return empty(
+            ProactiveStatus::Preparing,
+            "担当の一覧を準備しています。少し待ってください。",
+        );
+    };
+    let (owner, unknown) = snapshot.selection(query, email);
+    if unknown.is_some() && result.status == ProactiveStatus::Ready {
+        return empty(ProactiveStatus::Ready, NOT_AN_OWNER);
+    }
     let only = snapshot
         .deals
         .keys()

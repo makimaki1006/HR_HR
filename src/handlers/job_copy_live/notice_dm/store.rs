@@ -45,8 +45,6 @@ pub(super) struct Before {
     pub(super) failed: Vec<NaiveDate>,
     /// 最後に届いた時刻。
     pub(super) sent_at: Option<DateTime<Utc>>,
-    /// 最後に届いた日。
-    pub(super) sent_on: Option<NaiveDate>,
 }
 
 fn text(r: &HashMap<String, Value>, k: &str) -> String {
@@ -128,7 +126,6 @@ pub(super) async fn before(
         }
     }
     out.seen = seen.unwrap_or_default();
-    out.sent_on = last_sent;
     let switches = switches
         .iter()
         .map(|r| {
@@ -155,28 +152,86 @@ pub(super) async fn before(
     Ok(out)
 }
 
-/// `from` から `day` の前日までに、送る時間が終わっても送れなかった宛先 (日・宛先の順)。
-/// 送ろうとして失敗した行には理由のメモが付くので、メモの無い `failed` だけを探す。
-pub(super) async fn gave_up(
+/// 知らせが届かなかった宛先 1 人の 1 日。
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Missed {
+    pub(super) day: NaiveDate,
+    pub(super) to: String,
+    /// 届いたか分からない (違えば、送れなかった)。
+    pub(super) unknown: bool,
+    /// その日のオーナーの知らせに書いてある。
+    pub(super) told: bool,
+}
+
+/// 最後に `owner` へ届いた日 (無ければ 7 日前) から `until` の前日までに、届かなかった宛先 (日・宛先の順)。
+/// 送りかけのまま [`super::STUCK_MIN`] 分たった行も、届いたか分からないとして入れる。
+pub(super) async fn undelivered(
     audit: &AuditDb,
-    from: NaiveDate,
+    owner: &str,
+    until: NaiveDate,
+    now: DateTime<Utc>,
+) -> Result<Vec<Missed>, String> {
+    let week = (until - Span::days(7)).to_string();
+    let stuck = ts(now - Span::minutes(super::STUCK_MIN));
+    let (owner, until) = (owner.to_string(), until.to_string());
+    let (last, rows) = blocking(audit, move |t| {
+        let last = t.query(
+            "SELECT day,seen FROM notice_dm_sends \
+             WHERE recipient=?1 AND day<?2 AND status='sent' ORDER BY day DESC LIMIT 1",
+            &[&owner, &until],
+        )?;
+        let from = last.first().map_or(week, |r| text(r, "day"));
+        let rows = t.query(
+            "SELECT day,recipient,status FROM notice_dm_sends \
+             WHERE day>=?1 AND day<?2 AND recipient<>?3 AND recipient<>?4 \
+             AND (status IN ('failed','unknown') OR (status='sending' AND updated_at<?5)) \
+             ORDER BY day,recipient",
+            &[&from, &until, &owner, &SWITCH, &stuck],
+        )?;
+        Ok((last, rows))
+    })
+    .await?;
+    let told: Option<(String, BTreeMap<String, String>)> = last
+        .first()
+        .map(|r| Ok::<_, String>((text(r, "day"), roster_of(r)?)))
+        .transpose()?;
+    rows.iter()
+        .map(|r| {
+            let (on, to) = (text(r, "day"), text(r, "recipient"));
+            let told = told.as_ref().is_some_and(|(day, roster)| {
+                *day == on && roster.get(&to).is_some_and(|s| s == super::TOLD)
+            });
+            Ok(Missed {
+                day: on.parse().map_err(|e| format!("day: {e}"))?,
+                unknown: text(r, "status") != FAILED,
+                told,
+                to,
+            })
+        })
+        .collect()
+}
+
+fn roster_of(r: &HashMap<String, Value>) -> Result<BTreeMap<String, String>, String> {
+    let mut seen: Seen =
+        serde_json::from_str(&text(r, "seen")).map_err(|e| format!("seen: {e}"))?;
+    Ok(seen.remove(super::ROSTER).unwrap_or_default())
+}
+
+/// その日のオーナーの行に残した、朝の宛先 (行が無ければ空)。
+pub(super) async fn roster(
+    audit: &AuditDb,
     day: NaiveDate,
-) -> Result<Vec<(NaiveDate, String)>, String> {
-    let (from, day) = (from.to_string(), day.to_string());
+    owner: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let (day, owner) = (day.to_string(), owner.to_string());
     let rows = blocking(audit, move |t| {
         t.query(
-            "SELECT day,recipient FROM notice_dm_sends \
-             WHERE day>=?1 AND day<?2 AND status=?3 AND note='' ORDER BY day,recipient",
-            &[&from, &day, &FAILED],
+            "SELECT seen FROM notice_dm_sends WHERE day=?1 AND recipient=?2",
+            &[&day, &owner],
         )
     })
     .await?;
-    rows.iter()
-        .map(|r| {
-            let on = text(r, "day").parse().map_err(|e| format!("day: {e}"))?;
-            Ok((on, text(r, "recipient")))
-        })
-        .collect()
+    rows.first().map_or(Ok(BTreeMap::new()), roster_of)
 }
 
 /// 動かし始めた・止めたことを残す。前と同じなら書かない。一度も動かしていなければ、止まっていることは書かない。

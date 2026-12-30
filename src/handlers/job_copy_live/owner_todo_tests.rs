@@ -197,6 +197,18 @@ fn the_dropped_deals_page_is_narrowed_to_the_selected_owners() {
     let waiting = scoped(&all, None, &s, "");
     assert_eq!(waiting.status, ProactiveStatus::Preparing);
     assert!(waiting.few.is_empty());
+    // 自分の担当を開いた人が担当者に見つからないときは、全員分でなく、空と理由。
+    let me = OwnerQuery {
+        owner: Some("me".into()),
+        ..Default::default()
+    };
+    let mine = scoped(&all, Some(&snap), &me, "reader@example.test");
+    assert_eq!(mine.message, None);
+    assert_eq!(ids(mine), ["1"]);
+    let nobody = scoped(&all, Some(&snap), &me, "missing@example.test");
+    let why = super::super::proactive_page::NOT_AN_OWNER;
+    assert_eq!(nobody.message.as_deref(), Some(why));
+    assert!(ids(nobody).is_empty());
 }
 #[test]
 fn jst_midnight_and_day_seven_and_sixty_are_inclusive() {

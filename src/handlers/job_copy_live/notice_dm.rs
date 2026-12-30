@@ -106,6 +106,8 @@ const LISTINGS_MAX_AGE_HOURS: i64 = 48;
 /// 知らせの種類。並びが DM の並び。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
+    /// 前の知らせが届かなかった宛先 (オーナーにだけ。いちばん先頭に出す)
+    Undelivered,
     /// 止まっている土台 (2-14。オーナーにだけ。先頭に出す)
     Watch,
     /// 期限を過ぎた・今日が期限の「やること」 (1-1 の今の一覧)
@@ -123,6 +125,7 @@ impl Kind {
     /// 記録 (`seen`) の鍵。変えると、前に知らせたものを忘れる。
     fn key(self) -> &'static str {
         match self {
+            Kind::Undelivered => "undelivered",
             Kind::Watch => "watch",
             Kind::Flow => "flow",
             Kind::Mtg => "mtg",
@@ -133,6 +136,7 @@ impl Kind {
     }
     fn title(self) -> &'static str {
         match self {
+            Kind::Undelivered => "知らせが届かなかった人",
             Kind::Watch => "止まっているもの",
             Kind::Flow => "やること",
             Kind::Mtg => "今日の MTG の前に確かめること",
@@ -144,7 +148,9 @@ impl Kind {
     /// その人に出してよいか。ログインの知らせと宛先については、オーナー本人にだけ出す (オーナーの決定)。
     fn for_role(self, role: Role) -> bool {
         match self {
-            Kind::Watch | Kind::Logins | Kind::Recipients => role == Role::Owner,
+            Kind::Undelivered | Kind::Watch | Kind::Logins | Kind::Recipients => {
+                role == Role::Owner
+            }
             Kind::Flow | Kind::Mtg | Kind::Drops => true,
         }
     }
@@ -836,6 +842,14 @@ enum Prepared {
 }
 /// 管理者の口に出す名前。
 const TASK: &str = "job_copy.notice_dm";
+/// 管理者の画面に出す、知らせが届かなかった宛先の名前。
+const TASK_RECIPIENTS: &str = crate::flow::watch::NOTICE_RECIPIENTS;
+/// オーナーの行の `seen` に残す、宛先ごとの状態の鍵 ([`TOLD`] か [`WAITING`])。
+const ROSTER: &str = "recipients";
+/// 送れなかったことを、その日のオーナーの知らせに書いた。
+const TOLD: &str = "told";
+/// まだ書いていない (後の回で送れなければ、次の知らせに書く)。
+const WAITING: &str = "waiting";
 /// 続けてこの日数届かなければ「止まっている」と出す。
 const STUCK_DAYS: u32 = 2;
 /// 動かす設定なのに、始められなかった。
@@ -907,6 +921,10 @@ struct Worker {
     /// オーナーに送り終え、まだ送れていない宛先がいる日の、読み終えたもの。後の回はこれを使い、
     /// 読めなかった担当の一覧と所属だけを読み直す (重い計算を 1 分ごとに繰り返さない)。
     held: Option<(NaiveDate, Collected)>,
+    /// この起動が、送る時間に動いていた日。昼に宛先を足して起動した日は入らない。
+    in_window: Option<NaiveDate>,
+    /// オーナーの行に残す宛先ごとの状態 ([`ROSTER`])。
+    roster: BTreeMap<String, String>,
     /// 宛先 1 人あたりの待ちの上限 ([`PER_RECIPIENT`]。試験では短くする)。
     per_recipient: Duration,
 }
@@ -929,12 +947,17 @@ impl Worker {
             unsettled: BTreeMap::new(),
             skipped: BTreeSet::new(),
             held: None,
+            in_window: None,
+            roster: BTreeMap::new(),
             per_recipient: PER_RECIPIENT,
         }
     }
 
     async fn tick(&mut self, service: &JobReadService, now: DateTime<Utc>) {
         let (day, phase) = phase(now, self.cfg.time);
+        if matches!(phase, Phase::Send { .. }) {
+            self.in_window = Some(day);
+        }
         if !self.switched {
             match store::switch(&self.audit, Some(&self.cfg.owner), now).await {
                 Ok(()) => {
@@ -1064,16 +1087,31 @@ impl Worker {
 
     /// 送る時間が終わったのに送れなかった宛先を、記録に残す (次の知らせで本人に知らせる)。
     /// 試しの宛先・送らないと決めた宛先には残さない。オーナーは今と同じ (行の無い日は数える)。
+    /// 送る時間に動いていなかった起動では、朝の宛先 (オーナーの行に残したもの) だけを書く
+    /// (昼に足した宛先を「送れなかった」としない)。
     async fn record_missed(&mut self, day: NaiveDate, now: DateTime<Utc>) {
-        if self.cfg.dry_run {
+        if self.cfg.dry_run || self.cfg.recipients.is_empty() {
             return;
         }
+        let morning = if self.in_window == Some(day) {
+            None
+        } else {
+            match store::roster(&self.audit, day, &self.cfg.owner).await {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    tracing::warn!(error = %e, "知らせの DM: 朝の宛先を読めませんでした");
+                    return;
+                }
+            }
+        };
         for r in self.cfg.recipients.clone() {
             if !r.can_view || self.skipped.contains(&(day, r.email.clone())) {
                 continue;
             }
+            if morning.as_ref().is_some_and(|m| !m.contains_key(&r.email)) {
+                continue;
+            }
             let seen = BTreeMap::new();
-            // メモの無い `failed` は、ここだけが書く ([`store::gave_up`] が探す)。
             match store::claim(
                 &self.audit,
                 day,
@@ -1117,6 +1155,18 @@ impl Worker {
             tracing::error!(days, "知らせの DM: 届いていない日があります");
         }
         crate::bg_retry::report(TASK, days, STUCK_DAYS, since, b.sent_at);
+        // 知らせが届かなかった宛先 (次のオーナーの知らせが届くまで出す)。
+        match self.undelivered(until, Utc::now()).await {
+            Ok(missed) => {
+                let since = missed.first().map(|m| self.end(m.day));
+                let (people, note) = missed_note(missed);
+                crate::bg_retry::report(TASK_RECIPIENTS, people, 1, since, None);
+                crate::bg_retry::describe(TASK_RECIPIENTS, note);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "知らせの DM: 宛先の記録を読めませんでした")
+            }
+        }
     }
 
     /// 送る宛先 (担当 → オーナーの順。オーナーの知らせに、宛先のことを書けるように最後に送る)。
@@ -1218,6 +1268,8 @@ impl Worker {
         got: &Collected,
     ) -> Result<&'static str, String> {
         let mut about: Vec<String> = Vec::new();
+        // 今日送れなかったことを、この回のオーナーの知らせに書いた宛先。
+        let mut told: BTreeSet<String> = BTreeSet::new();
         let mut any = false;
         let mut retry = false;
         let jst = (self.end(day) + Span::hours(9)).format("%H:%M");
@@ -1239,6 +1291,7 @@ impl Worker {
             if !r.can_view {
                 // 画面を見られない人には送らない (リンクを押しても断られる)。
                 self.skipped.insert((day, r.email.clone()));
+                told.insert(r.email.clone());
                 about.push(format!(
                     "• {}（{}）: 画面を見られる人の一覧に無いため、送っていません。",
                     r.email,
@@ -1267,6 +1320,24 @@ impl Worker {
                     );
                     // 担当が見つからない・決まらないときは、設定の問題なので、今日は済みにする。
                     self.skipped.insert((day, r.email.clone()));
+                    // オーナーに送った後の回では、もう書けない。行を残し、次の知らせに書く。
+                    if store::row(&self.audit, day, &self.cfg.owner)
+                        .await?
+                        .is_some()
+                    {
+                        let none = store::Seen::default();
+                        store::claim(
+                            &self.audit,
+                            day,
+                            &r.email,
+                            &self.claim,
+                            store::FAILED,
+                            &none,
+                            now,
+                        )
+                        .await?;
+                    }
+                    told.insert(r.email.clone());
                     about.push(format!(
                         "• {}（{}）: {why}ため、送っていません。",
                         r.email,
@@ -1310,6 +1381,7 @@ impl Worker {
             match result {
                 Ok(TAKEN) | Ok(store::SENT) | Ok(store::QUIET) => {}
                 Ok(TIMED_OUT) => {
+                    told.insert(r.email.clone());
                     about.push(format!(
                         "• {}（{}）: 宛先の表などを時間内に読めなかったため、今日の知らせは送れませんでした。",
                         r.email,
@@ -1318,6 +1390,7 @@ impl Worker {
                     any = true;
                 }
                 Ok(store::FAILED) => {
+                    told.insert(r.email.clone());
                     about.push(format!(
                         "• {}（{}）: 今日の知らせは送れませんでした。",
                         r.email,
@@ -1326,6 +1399,7 @@ impl Worker {
                     any = true;
                 }
                 Ok(_) => {
+                    told.insert(r.email.clone());
                     about.push(format!(
                         "• {}（{}）: 今日の知らせは、届いたか確かめられませんでした。",
                         r.email,
@@ -1358,17 +1432,20 @@ impl Worker {
                 Ok(store::SENT)
             };
         }
-        for (on, mails) in self.gave_up(day).await? {
-            about.insert(
-                0,
-                format!(
-                    "⚠ {} の知らせは、送る時間のうちに送れませんでした: {}",
-                    message::md(on),
-                    mails.join("・")
-                ),
-            );
-            any = true;
-        }
+        // 前の日と、今日の前の回 (オーナーの分を作れなかった回・ほかの起動) で届かなかった宛先。
+        let mut missed = self.undelivered(day + Span::days(1), now).await?;
+        missed.retain(|m| !m.told && !(m.day == day && told.contains(&m.to)));
+        told.extend(missed.iter().filter(|m| m.day == day).map(|m| m.to.clone()));
+        self.roster = if self.cfg.dry_run {
+            BTreeMap::new()
+        } else {
+            let state = |to: &String| if told.contains(to) { TOLD } else { WAITING };
+            self.cfg
+                .recipients
+                .iter()
+                .map(|r| (r.email.clone(), state(&r.email).to_string()))
+                .collect()
+        };
         let mut reads = got.reads_for(
             day,
             now,
@@ -1387,6 +1464,24 @@ impl Worker {
             }
             reads.push((Kind::Recipients, Read::Plain(about)));
         }
+        if !missed.is_empty() {
+            let lines = by_day(missed)
+                .into_iter()
+                .map(|((on, unknown), to)| {
+                    let what = if unknown {
+                        "届いたか確かめられませんでした"
+                    } else {
+                        "送れませんでした"
+                    };
+                    format!(
+                        "⚠ {} の知らせは、{what}: {}",
+                        message::md(on),
+                        to.join("・")
+                    )
+                })
+                .collect();
+            reads.insert(0, (Kind::Undelivered, Read::Plain(lines)));
+        }
         let status = self
             .deliver_one(day, now, &owner, Role::Owner, &reads, None)
             .await?;
@@ -1396,21 +1491,14 @@ impl Worker {
         Ok(status)
     }
 
-    /// 前にオーナーへ届いた日から後で、送る時間が終わっても送れなかった宛先 (日ごと)。
-    /// その日のオーナーの知らせは先に出ているので、次の知らせに書く。
-    async fn gave_up(&self, day: NaiveDate) -> Result<BTreeMap<NaiveDate, Vec<String>>, String> {
-        if self.cfg.recipients.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        let last = store::before(&self.audit, day, &self.cfg.owner, |d| self.end(d)).await?;
-        let from = last.sent_on.unwrap_or(day - Span::days(7));
-        let mut out: BTreeMap<NaiveDate, Vec<String>> = BTreeMap::new();
-        for (on, to) in store::gave_up(&self.audit, from, day).await? {
-            if self.cfg.recipients.iter().any(|r| r.email == to) {
-                out.entry(on).or_default().push(to);
-            }
-        }
-        Ok(out)
+    /// 最後にオーナーへ届いた日から `until` の前日までに、知らせが届かなかった宛先。
+    /// 送ろうとして失敗した人・届いたか分からない人・送る時間のうちに送れなかった人の全部。
+    async fn undelivered(
+        &self,
+        until: NaiveDate,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<store::Missed>, String> {
+        store::undelivered(&self.audit, &self.cfg.owner, until, now).await
     }
 
     /// 1 人ぶんを作って送る。`Err` は、まだ送っていない (やり直してよい)。
@@ -1513,7 +1601,13 @@ impl Worker {
         reads: &[(Kind, Read)],
     ) -> Result<Prepared, String> {
         let last = store::before(&self.audit, day, to, |d| self.end(d)).await?;
-        let composed = message::compose(day, role, reads, &last, &self.cfg.app_url);
+        let mut composed = message::compose(day, role, reads, &last, &self.cfg.app_url);
+        if role == Role::Owner {
+            composed.seen.remove(ROSTER);
+            if !self.roster.is_empty() {
+                composed.seen.insert(ROSTER.into(), self.roster.clone());
+            }
+        }
         let Some(text) = composed.text else {
             return Ok(Prepared::Quiet(composed.seen));
         };
@@ -1615,6 +1709,32 @@ impl Worker {
         }
         (store::FAILED, reason)
     }
+}
+
+/// 日と「届いたか分からない」かどうかごとに、宛先をまとめる。
+fn by_day(missed: Vec<store::Missed>) -> BTreeMap<(NaiveDate, bool), Vec<String>> {
+    let mut out: BTreeMap<_, Vec<String>> = BTreeMap::new();
+    for m in missed {
+        out.entry((m.day, m.unknown)).or_default().push(m.to);
+    }
+    out
+}
+
+/// 管理者の表に出す、届かなかった人数と説明。
+fn missed_note(missed: Vec<store::Missed>) -> (u32, String) {
+    let people = missed.len() as u32;
+    let note: Vec<String> = by_day(missed)
+        .into_iter()
+        .map(|((on, unknown), to)| {
+            let what = if unknown {
+                "届いたか分からない"
+            } else {
+                "送れなかった"
+            };
+            format!("{} に{what}: {}", message::md(on), to.join("・"))
+        })
+        .collect();
+    (people, note.join("／"))
 }
 
 /// 全部の種類を読む。まだ計算中のものがあれば None (`last_call` なら、読めなかったことにして進める)。

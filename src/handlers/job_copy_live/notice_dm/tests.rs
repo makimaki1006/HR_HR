@@ -2834,6 +2834,8 @@ async fn recipients_who_were_never_sent_are_recorded_after_the_window() {
     let (api, _) = slack(vec![accepted()]).await;
     let (day, now) = (d(DAY), jst("2026-12-25T08:45"));
     let mut w = worker_with(&audit, &api, staff_all(), &[(CS_A, Role::Cs)], false);
+    // 送る時間に動いていた起動。
+    w.in_window = Some(day);
     w.record_missed(day, now).await;
     assert_eq!(
         store::row(&audit, day, CS_A).await.unwrap().unwrap().status,
@@ -3084,7 +3086,7 @@ async fn recipients_given_up_are_told_in_the_next_owner_message_once() {
     w.record_missed(d(DAY), end).await;
     assert_eq!(channels(&sent), ["U0TEST"]);
 
-    let line = format!("12/25 の知らせは、送る時間のうちに送れませんでした: {CS_A}・{CS_B}");
+    let line = format!("⚠ 12/25 の知らせは、送れませんでした: {CS_A}・{CS_B}");
     for (day, told) in [("2026-12-28", true), ("2026-12-29", false)] {
         let now = jst(&format!("{day}T08:45"));
         w.round(d(day), now, collected()).await;
@@ -3093,11 +3095,130 @@ async fn recipients_given_up_are_told_in_the_next_owner_message_once() {
         assert_eq!(last["channel"], "U0TEST");
         assert_eq!(words(last).contains(&line), told, "{day} {}", words(last));
     }
-    // 送ろうとして失敗した人は、その日の知らせに書いてあるので、次の日には書かない。
-    assert!(store::gave_up(&audit, d("2026-12-26"), d("2026-12-30"))
-        .await
-        .unwrap()
-        .is_empty());
+}
+
+/// オーナーに送った後の回で届かなかった人は、理由によらず、次の平日の知らせの先頭に 1 回だけ書く。
+/// 直す前は、Slack に断られた・ID が決まらない・時間切れ・届いたか分からない人が、どこにも出なかった。
+#[tokio::test]
+async fn recipients_failed_after_the_owner_message_lead_the_next_one() {
+    let refused = || (200, json!({"ok": false, "error": "channel_not_found"}));
+    let no_id = || vec![(OWNER_MAIL, "U0TEST"), (MGR, "U0MGR")];
+    // (名前, Slack の答え, 宛先の表, 表の遅さ, 担当の一覧に本人がいるか, 届いたか分からないか)
+    let cases = [
+        (
+            "断られた",
+            vec![accepted(), refused(), refused(), refused(), accepted()],
+            staff_all(),
+            0,
+            true,
+            false,
+        ),
+        ("ID が無い", vec![accepted()], no_id(), 0, true, false),
+        ("時間切れ", vec![accepted()], staff_all(), 300, true, false),
+        (
+            "分からない",
+            vec![accepted(), (500, json!({})), accepted()],
+            staff_all(),
+            0,
+            true,
+            true,
+        ),
+        ("担当に無い", vec![accepted()], staff_all(), 0, false, false),
+    ];
+    for (name, answers, staff, slow, known, unknown) in cases {
+        let (audit, _) = start_sqlite_audit().await;
+        let (api, sent) = slack(answers).await;
+        let mut w = worker_with(&audit, &api, staff.clone(), &[(CS_A, Role::Cs)], false);
+        let day = d(DAY);
+        let mut unread = collected();
+        unread.consultants = None;
+        w.round(day, jst("2026-12-25T08:45"), unread).await;
+        assert_eq!(channels(&sent), ["U0TEST"], "{name}");
+        let (_, mut held) = w.held.take().unwrap();
+        held.consultants = collected().consultants;
+        if !known {
+            held.owner_ids = Some(Vec::new());
+        }
+        if slow > 0 {
+            w.sheet = Arc::new(SlowStaff(Duration::from_millis(slow), staff.clone()));
+            w.per_recipient = Duration::from_millis(50);
+        }
+        w.round(day, jst("2026-12-25T08:46"), held).await;
+        assert_eq!(w.done, Some(day), "{name}");
+        let owner = || channels(&sent).iter().filter(|c| *c == "U0TEST").count();
+        assert_eq!(owner(), 1, "{name}: オーナーに 2 通目は送らない");
+        // 管理者の表。
+        let missed = w.undelivered(d("2026-12-26"), Utc::now()).await.unwrap();
+        let what = if unknown {
+            "届いたか分からない"
+        } else {
+            "送れなかった"
+        };
+        assert_eq!(
+            missed_note(missed),
+            (1, format!("12/25 に{what}: {CS_A}")),
+            "{name}"
+        );
+
+        // 次の平日 (再起動しても、宛先から外しても) と、その次の日。
+        let mut next = worker_with(&audit, &api, staff, &[], false);
+        let what = if unknown {
+            "届いたか確かめられませんでした"
+        } else {
+            "送れませんでした"
+        };
+        let line = format!("⚠ 12/25 の知らせは、{what}: {CS_A}");
+        for (day, told) in [("2026-12-28", true), ("2026-12-29", false)] {
+            next.round(d(day), jst(&format!("{day}T08:45")), collected())
+                .await;
+            let sent = sent.lock().unwrap();
+            let last = words(sent.last().unwrap());
+            assert_eq!(last.contains(&line), told, "{name} {day} {last}");
+            if told {
+                let first = last.find("知らせが届かなかった人").unwrap();
+                assert!(first < last.find("今日の MTG").unwrap(), "{name} {last}");
+            }
+        }
+        let missed = next.undelivered(d("2026-12-30"), Utc::now()).await.unwrap();
+        assert_eq!(missed_note(missed), (0, String::new()), "{name}");
+    }
+}
+
+/// その日の知らせに書いた人は、次の日に重ねて書かない。管理者の表には、次の知らせが届くまで出す。
+#[tokio::test]
+async fn failures_told_on_the_day_are_not_repeated() {
+    let (audit, _) = start_sqlite_audit().await;
+    let (api, sent) = slack(vec![accepted()]).await;
+    let mut w = worker_with(&audit, &api, me(), &[(CS_A, Role::Cs)], false);
+    w.round(d(DAY), jst("2026-12-25T08:45"), collected()).await;
+    let missed = w.undelivered(d("2026-12-26"), Utc::now()).await.unwrap();
+    assert_eq!((missed.len(), missed[0].told), (1, true));
+    w.round(d("2026-12-28"), jst("2026-12-28T08:45"), collected())
+        .await;
+    let sent = sent.lock().unwrap();
+    assert!(words(&sent[0]).contains(&format!("{CS_A}（cs）: 今日の知らせは送れませんでした")));
+    assert!(
+        !words(&sent[1]).contains("12/25 の知らせは"),
+        "{}",
+        words(&sent[1])
+    );
+}
+
+/// 昼に足した宛先は「送れなかった」としない。朝の宛先は、昼に再起動しても残す。
+#[tokio::test]
+async fn recipients_added_after_the_window_are_not_recorded_as_missed() {
+    let (audit, _) = start_sqlite_audit().await;
+    let (api, _) = slack(vec![accepted()]).await;
+    let mut w = worker_with(&audit, &api, staff_all(), &[(CS_A, Role::Cs)], false);
+    let mut unread = collected();
+    unread.consultants = None;
+    w.round(d(DAY), jst("2026-12-25T08:45"), unread).await;
+    let added = [(CS_A, Role::Cs), (CS_B, Role::Cs)];
+    let mut noon = worker_with(&audit, &api, staff_all(), &added, false);
+    noon.record_missed(d(DAY), jst("2026-12-25T13:00")).await;
+    let missed = noon.undelivered(d("2026-12-26"), Utc::now()).await.unwrap();
+    let to: Vec<_> = missed.iter().map(|m| m.to.as_str()).collect();
+    assert_eq!(to, [CS_A]);
 }
 
 /// ユニット長として確かめられていないマネージャーがいれば、オーナーの知らせに 1 行出す。

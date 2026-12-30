@@ -419,6 +419,9 @@ pub(super) fn valid_repo(r: &str) -> bool {
 // 行を作る (純粋な計算)
 // ---------------------------------------------------------------------------
 
+/// 朝の知らせ (DM) が届かなかった宛先の行の名前。オーナーの知らせには別の欄で書くので、この表だけに出す
+pub const NOTICE_RECIPIENTS: &str = "朝の知らせの宛先";
+
 /// HR_HR の背景の処理。続けて失敗して止まっているものを「止まっている」にする
 pub fn bg_rows(tasks: &[BgTaskStatus], now: DateTime<FixedOffset>) -> Vec<WatchRow> {
     let t = |s: &Option<String>| {
@@ -429,6 +432,25 @@ pub fn bg_rows(tasks: &[BgTaskStatus], now: DateTime<FixedOffset>) -> Vec<WatchR
     tasks
         .iter()
         .map(|task| {
+            if task.name == NOTICE_RECIPIENTS {
+                let missed = task.failures > 0;
+                return WatchRow {
+                    source: "HR_HR".into(),
+                    name: task.name.clone(),
+                    state: if missed {
+                        WatchState::Failed
+                    } else {
+                        WatchState::Ok
+                    },
+                    last_at: None,
+                    stopped_days: None,
+                    note: if missed {
+                        task.detail.clone()
+                    } else {
+                        "最後の知らせで、届かなかった人はいません".into()
+                    },
+                };
+            }
             let stuck = task.state == "stuck";
             let since = t(&task.failing_since);
             WatchRow {

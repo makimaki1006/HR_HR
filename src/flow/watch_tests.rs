@@ -21,6 +21,7 @@ fn task(name: &str, state: &str, failures: u32, since: Option<&str>) -> BgTaskSt
         failing_since: since.map(String::from),
         next_try_at: None,
         last_ok_at: Some("2026-12-20T09:00:00Z".into()),
+        detail: String::new(),
     }
 }
 
@@ -54,6 +55,17 @@ fn hr_hr_の止まった処理だけを止まっているとする() {
     assert_eq!(rows[1].state, WatchState::Ok);
     assert_eq!(rows[1].note, "起動時の読み取りに失敗して、やり直しています");
     assert_eq!(rows[2].state, WatchState::Ok);
+}
+
+/// 朝の知らせが届かなかった宛先は、名前と日を管理者の表に出す (「N 回続けて失敗」とは書かない)
+#[test]
+fn 朝の知らせが届かなかった宛先を表に出す() {
+    let mut t = task(NOTICE_RECIPIENTS, "stuck", 1, None);
+    t.detail = "12/25 に送れなかった: cs-a@example.com".into();
+    let rows = bg_rows(&[t, task(NOTICE_RECIPIENTS, "ok", 0, None)], now());
+    assert_eq!(rows[0].state, WatchState::Failed);
+    assert_eq!(rows[0].note, "12/25 に送れなかった: cs-a@example.com");
+    assert_eq!(rows[1].state, WatchState::Ok);
 }
 
 fn cal() -> BusinessCalendar {
