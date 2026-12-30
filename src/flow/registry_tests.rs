@@ -1,0 +1,128 @@
+//! 部品の登録が全部そろったときの試験 (1 つずつの試験では分からない、重なりと合計)。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::{to_bytes, Body};
+use axum::extract::State;
+use axum::http::{Method, Request};
+use axum::{Json, Router};
+use serde_json::{json, Value};
+
+use super::drafts::{self, switch::FlowSwitchMode, DraftCtx};
+use super::rules::FlowConfig;
+use super::{external, FlowObjectType};
+use crate::hubspot::{ClientOptions, HubSpotClient};
+
+/// 受けた要求 (書き込みの方法・本文)
+type Seen = Arc<Mutex<Vec<(Method, String)>>>;
+
+/// 何を聞かれても、空の項目の記録を返す偽の HubSpot
+async fn any_hubspot(State(seen): State<Seen>, req: Request<Body>) -> Json<Value> {
+    let (method, path) = (req.method().clone(), req.uri().path().to_string());
+    let body = to_bytes(req.into_body(), 1 << 20).await.unwrap();
+    seen.lock().unwrap().push((method, path.clone()));
+    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    if path.ends_with("/batch/read") {
+        let results: Vec<Value> = body["inputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|i| json!({"id": i["id"], "properties": {}}))
+            .collect();
+        return Json(json!({ "results": results }));
+    }
+    if path.contains("/associations/") || path.ends_with("/search") || path.contains("/pipelines") {
+        return Json(json!({"total": 0, "results": []}));
+    }
+    let id = path.rsplit('/').next().unwrap_or("1").to_string();
+    Json(json!({"id": id, "properties": {}, "results": []}))
+}
+
+#[test]
+fn 部品と設定の名前が重ならない() {
+    let mut ids = BTreeSet::new();
+    let mut settings: BTreeMap<&str, (&str, &drafts::settings::SettingSpec)> = BTreeMap::new();
+    for d in drafts::all() {
+        assert!(ids.insert(d.id()), "部品の名前が重なっている: {}", d.id());
+        assert!(!d.junctions().is_empty(), "{} が出す所が無い", d.id());
+        for s in d.settings() {
+            // 同じ設定を 2 つの部品が共有するのはよい。別の設定が同じ名前なのは誤り
+            if let Some((other, spec)) = settings.insert(s.key, (d.id(), s)) {
+                assert!(
+                    std::ptr::eq(spec, s),
+                    "設定 {} を {other} と {} が別々に決めている",
+                    s.key,
+                    d.id()
+                );
+            }
+            (s.check)(&(s.default)()).unwrap_or_else(|e| panic!("{} の既定の形: {e}", s.key));
+        }
+    }
+}
+
+#[test]
+fn 決まりの表と議事の約束の番号が重ならない() {
+    let rules = FlowConfig::default_rules();
+    let ids: BTreeSet<&str> = rules.rules.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids.len(), rules.rules.len());
+    assert!(!ids.contains(external::JUNCTION));
+}
+
+/// 全部の部品の下書きを作っても、HubSpot に書かない。書く・送る案のスイッチは既定で off
+#[tokio::test]
+async fn 全部の部品を作っても書き込みと送信は0回() {
+    for (name, _) in std::env::vars().filter(|(k, _)| {
+        k.starts_with("FLOW_") && !k.starts_with("FLOW_TEST_") // 見本の部品のスイッチは別の試験が使う
+    }) {
+        assert!(name.is_empty(), "試験の環境に {name} がある");
+    }
+    let seen: Seen = Arc::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().fallback(any_hubspot).with_state(seen.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = HubSpotClient::new(
+        "fake-key".into(),
+        &base,
+        ClientOptions {
+            timeout: Duration::from_secs(5),
+            max_retries: 0,
+            retry_base_delay: Duration::from_millis(1),
+            search_min_interval: Duration::from_millis(1),
+            rate_limited_min_wait: Duration::from_millis(1),
+        },
+    )
+    .unwrap();
+    let ctx = DraftCtx::for_test(Some(Arc::new(client)), None);
+    for d in drafts::all().iter().filter(|d| d.id() != "sample") {
+        for junction in d.junctions() {
+            let mut task = super::drafts_tests::task("900");
+            task.junction = (*junction).to_string();
+            if *junction == "J21" {
+                task.object_type = FlowObjectType::Applicant;
+            }
+            // 材料が無いので、できない・理由だけでもよい。見るのは書き込みとスイッチ
+            let made = d.build(&task, &ctx).await.unwrap_or_default();
+            for x in made {
+                let acts = !x.would_write.is_empty() || !x.would_send.is_empty();
+                let mode = x.switch.as_ref().map(|s| s.mode);
+                assert!(
+                    !acts || mode == Some(FlowSwitchMode::Off),
+                    "{} の {} は既定で動く: {mode:?}",
+                    d.id(),
+                    x.id
+                );
+            }
+        }
+    }
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty(), "どの部品も読んでいない");
+    for (method, path) in seen.iter() {
+        assert!(
+            *method == Method::GET || path.ends_with("/search") || path.ends_with("/batch/read"),
+            "書き込み: {method} {path}"
+        );
+    }
+}

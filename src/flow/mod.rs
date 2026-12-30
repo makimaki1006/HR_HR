@@ -117,6 +117,8 @@ pub(crate) fn export_ts(cfg: &ts_rs::Config) {
 #[cfg(test)]
 pub(crate) mod drafts_tests;
 #[cfg(test)]
+mod registry_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 #[path = "worker_tests.rs"]
