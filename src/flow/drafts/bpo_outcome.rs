@@ -10,7 +10,8 @@
 //!
 //! 証拠が無いときは、下書きを 2 つに分ける。1 つ目は「証拠が無い」とだけ出す。2 つ目 (`not_held`) は、
 //! **商談が無かったと人が分かったときだけ**押す「商談未実施処理」への案で、次回架電日の案を一緒に書く。
-//! 商談後のステージ・別の日の商談メモなど、商談があったかもしれない記録があれば 2 つ目は作らない。
+//! 商談後のステージ・別の日の商談メモなど、商談があったかもしれない記録があるとき、記録を全部は読めなかったとき、
+//! 商談予定日が今日以降のときは、2 つ目は作らない。
 //!
 //! 移すボタンを出すのは、移す先のステージの必須の項目がそろったときだけ (D62)。足りなければ、項目の名前と
 //! HubSpot の取引へのリンクを出す。押せるのは取引の担当か管理者だけ (CRM の書き込みの決まり)。
@@ -329,6 +330,8 @@ impl Drafter for BpoOutcome {
             let mut hints: Vec<FlowDraftSource> = Vec::new();
             // 商談があったかもしれない記録 (別の日・日時の読めない商談メモ)
             let mut maybe_held = false;
+            // 一部しか読めなかった記録がある (「証拠が無い」とは言い切れない)
+            let mut incomplete = false;
 
             if text_of(props, "dealstage") != APPO_STAGE {
                 return Ok(vec![FlowDraft {
@@ -366,6 +369,15 @@ impl Drafter for BpoOutcome {
                 let notes = hs
                     .batch_read("notes", &note_ids, &["hs_note_body", "hs_timestamp"])
                     .await?;
+                // batch read は見つからない ID を黙って落とす
+                if notes.len() < note_ids.len() {
+                    incomplete = true;
+                    warnings.push(format!(
+                        "この取引のメモ {} 件のうち {} 件を読めませんでした",
+                        note_ids.len(),
+                        note_ids.len() - notes.len()
+                    ));
+                }
                 for r in &notes {
                     let body = text_of(&r.properties, "hs_note_body");
                     let Some(note) = parse_note(
@@ -432,13 +444,23 @@ impl Drafter for BpoOutcome {
                 others.sort();
                 others.dedup();
                 if others.len() > MAX_COMPANY_DEALS {
+                    incomplete = true;
                     warnings.push(format!(
                         "同じ会社の取引が {} 件あるため、{MAX_COMPANY_DEALS} 件だけを見ました",
                         others.len()
                     ));
                     others.truncate(MAX_COMPANY_DEALS);
                 }
-                for r in &hs.batch_read("deals", &others, &prop_refs).await? {
+                let read = hs.batch_read("deals", &others, &prop_refs).await?;
+                if read.len() < others.len() {
+                    incomplete = true;
+                    warnings.push(format!(
+                        "同じ会社の取引 {} 件のうち {} 件を読めませんでした",
+                        others.len(),
+                        others.len() - read.len()
+                    ));
+                }
+                for r in &read {
                     if maekaku::meeting_date(&r.properties) != Some(meeting) {
                         continue;
                     }
@@ -465,6 +487,9 @@ impl Drafter for BpoOutcome {
 
             let held = !evidences.is_empty();
             maybe_held |= !hints.is_empty();
+            let today = ctx.now.date_naive();
+            // 行が出た後に、商談予定日を先の日へ動かした取引
+            let ahead = meeting >= today;
             let mut fields = vec![
                 field(
                     "判定",
@@ -496,7 +521,12 @@ impl Drafter for BpoOutcome {
 
             let mut would_write = vec![];
             let mut switch = None;
-            let title = if !held {
+            let title = if !held && ahead {
+                warnings.push(format!(
+                    "商談はまだこれからです（商談予定日 {meeting}）。ステージは書きません"
+                ));
+                "商談はまだこれからです".to_string()
+            } else if !held {
                 warnings.push(
                     "この取引に、商談の日の録画もメモも見つかりません。商談が別の日に動いたかを確かめてください"
                         .to_string(),
@@ -508,6 +538,10 @@ impl Drafter for BpoOutcome {
                 if maybe_held {
                     warnings.push(format!(
                         "商談があったかもしれない記録があるため、「{NOT_DONE_LABEL}」へ移す案は出していません"
+                    ));
+                } else if incomplete {
+                    warnings.push(format!(
+                        "記録を全部は読めなかったため、「{NOT_DONE_LABEL}」へ移す案は出していません"
                     ));
                 }
                 "証拠が無い（人が確かめる）".to_string()
@@ -570,8 +604,7 @@ impl Drafter for BpoOutcome {
                     Some(who),
                     "HubSpot への書き込みの決まり（取引の担当か管理者だけ）",
                 ));
-            } else if !maybe_held {
-                let today = ctx.now.date_naive();
+            } else if !maybe_held && !incomplete && !ahead {
                 not_held = Some(not_held_draft(task, props, not_done_stage, today, who));
             }
 
@@ -738,6 +771,8 @@ mod tests {
         companies: Vec<String>,
         /// 会社のほかの取引 (空なら関連なし)
         other_deals: Vec<Value>,
+        /// batch read で、関連にある取引の中身が返らない
+        lost: bool,
     }
 
     fn responder(w: World) -> Responder {
@@ -782,7 +817,7 @@ mod tests {
                     }
                 }
                 ("POST", "/crm/v3/objects/deals/batch/read") => {
-                    json!({ "results": w.other_deals.clone() })
+                    json!({ "results": if w.lost { vec![] } else { w.other_deals.clone() } })
                 }
                 _ => json!({ "results": [] }),
             }
@@ -795,6 +830,7 @@ mod tests {
             notes: vec![],
             companies: vec![],
             other_deals: vec![],
+            lost: false,
         }
     }
 
@@ -810,7 +846,9 @@ mod tests {
 
     async fn build(w: World) -> (Vec<FlowDraft>, Arc<Mutex<Vec<(String, String)>>>) {
         let (base, seen) = spawn_fake(responder(w)).await;
-        let ctx = DraftCtx::for_test(Some(client(&base)), None);
+        let mut ctx = DraftCtx::for_test(Some(client(&base)), None);
+        // 商談 (12/16) の翌営業日の木曜
+        ctx.now = DateTime::parse_from_rfc3339("2026-12-17T10:00:00+09:00").unwrap();
         let drafts = DRAFTER.build(&task(), &ctx).await.unwrap();
         (drafts, seen)
     }
@@ -852,11 +890,11 @@ mod tests {
 
     #[tokio::test]
     async fn 未実施の案は要る項目がそろったときだけ_次回架電日と一緒に出す() {
-        // 今日は 2026-12-15 (火)。空・過ぎた日なら翌営業日、今日以降・読めない日なら変えない
+        // 今日は 2026-12-17 (木)。空・過ぎた日なら翌営業日、今日以降・読めない日なら変えない
         for (now, from, to) in [
-            (None, None, Some("2026-12-16")),
-            (Some("2026-12-01"), Some("2026-12-01"), Some("2026-12-16")),
-            (Some("2026-12-15"), Some("2026-12-15"), None),
+            (None, None, Some("2026-12-18")),
+            (Some("2026-12-01"), Some("2026-12-01"), Some("2026-12-18")),
+            (Some("2026-12-17"), Some("2026-12-17"), None),
             (Some("2026-12-20"), Some("2026-12-20"), None),
             (Some("来週"), None, None),
         ] {
@@ -904,6 +942,38 @@ mod tests {
         let mut before = world(deal(&NOT_HELD));
         before.notes = vec![note("301", "2026-12-10 14:00", true)];
         assert_eq!(build(before).await.0.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn 商談がこれからの取引と_記録を全部読めないときは_未実施の案を出さない() {
+        let day = |d: &str| {
+            let mut p = NOT_HELD.to_vec();
+            p.push(("scheduled_business_meeting_date", d));
+            deal(&p.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>())
+        };
+        for d in ["2026-12-17", "2026-12-25"] {
+            let (drafts, seen) = build(world(day(d))).await;
+            assert_eq!(drafts.len(), 1, "{d}");
+            assert_eq!(drafts[0].title, "商談はまだこれからです", "{d}");
+            assert!(drafts[0].would_write.is_empty());
+            no_writes(&seen);
+        }
+        // 会社の別の取引が 1 件あるのに、中身が返らない
+        let mut w = world(deal(&NOT_HELD));
+        w.companies = vec![COMPANY_ID.into()];
+        w.other_deals = vec![json!({"id": "777"})];
+        w.lost = true;
+        let (drafts, _) = build(w).await;
+        assert_eq!(drafts.len(), 1);
+        let ws = &drafts[0].warnings;
+        assert!(
+            ws.iter().any(|x| x.contains("1 件を読めませんでした")),
+            "{ws:?}"
+        );
+        assert!(
+            ws.iter().any(|x| x.contains("全部は読めなかった")),
+            "{ws:?}"
+        );
     }
 
     #[tokio::test]

@@ -26,6 +26,7 @@
 //! 会議の下書きの名前には商談の日時を入れる ([`meeting_id`])。日時が変われば別の下書きになり、作り直せる。
 //! 会議は `FLOW_ZOOM_CREATE` (既定 off) のときだけ作る。作る前に [`crate::flow::zoom_meeting`] が
 //! 同じ時刻・同じ件名の会議を探し、あれば作らない。記録 (`flow_actions`) に結果があるときも作らない。
+//! 会議の記録は取引と日時で 1 つなので、別の行 (J06 で作って J07 を開いたときなど) からも同じ結果が見える。
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -754,11 +755,26 @@ impl Drafter for ApoHandover {
             let topic: String = deal_name.chars().take(200).collect();
             // 日時が変われば名前も変わる (前の日時で作った会議の URL は使わない)
             let zoom_id = start.map_or_else(|| "zoom".to_string(), |st| meeting_id("zoom", st));
-            let made_url = ctx
-                .action(self.id(), &zoom_id)
+            let before = ctx.action(self.id(), &zoom_id);
+            let made_url = before
                 .filter(|a| a.state == FlowActionState::Done)
                 .map(|a| a.result.clone());
+            // もう会議がある商談に、前日の行で会議の案は要らない (URL は前日の知らせに入る)
+            if day_before && made_url.is_some() {
+                return Ok(vec![]);
+            }
             let mut zoom_warnings = Vec::new();
+            if before.is_some_and(|a| {
+                matches!(
+                    a.state,
+                    FlowActionState::Unknown | FlowActionState::Reserved
+                )
+            }) {
+                zoom_warnings.push(
+                    "この商談の会議を前に作ろうとしましたが、できたかどうか分かりません。Zoom の予定で確かめるまで、もう 1 つは作れません"
+                        .into(),
+                );
+            }
             let mut zoom_send = Vec::new();
             let mut zoom_fields = Vec::new();
             match (&chosen, start) {
@@ -1715,5 +1731,46 @@ mod tests {
         let url = "https://example.zoom.us/j/1234567890";
         let (drafts, _) = build_as("J07", received_fake(true, &[url])).await;
         assert!(drafts.is_empty());
+    }
+
+    /// 会議の記録は行をまたいで見える (`actions::load`)。前の行で作った商談に、もう 1 つの案を出さない
+    #[tokio::test]
+    async fn 前の行で会議を作った商談には_もう1つ作る案を出さない() {
+        for (junction, state, send) in [
+            // 作ってある: 前日の行には出さない。J06b では作った URL を本文に出す
+            ("J07", FlowActionState::Done, None),
+            ("J06b", FlowActionState::Done, Some("すでに作ってあります")),
+            // 分からない・予約中: 理由を出す (押す所は前の結果で閉じる)
+            (
+                "J07",
+                FlowActionState::Unknown,
+                Some("できたかどうか分かりません"),
+            ),
+            (
+                "J06b",
+                FlowActionState::Reserved,
+                Some("できたかどうか分かりません"),
+            ),
+        ] {
+            let (hs, _st) = start(received_fake(junction == "J07", &[])).await;
+            let mut t = task();
+            t.junction = junction.into();
+            let mut ctx = ctx_with(hs, &[]);
+            let mut a = made_before();
+            a.state = state;
+            ctx.actions = vec![a];
+            let drafts = DRAFTER.build(&t, &ctx).await.unwrap();
+            let zoom = drafts.iter().find(|d| d.id.starts_with("zoom@"));
+            let Some(want) = send else {
+                assert!(drafts.is_empty(), "{junction} {state:?}");
+                continue;
+            };
+            let zoom = zoom.unwrap_or_else(|| panic!("{junction} {state:?}"));
+            assert!(
+                zoom.warnings.iter().any(|w| w.contains(want)),
+                "{junction} {state:?}: {:?}",
+                zoom.warnings
+            );
+        }
     }
 }
