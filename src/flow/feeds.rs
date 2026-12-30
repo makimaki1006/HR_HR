@@ -386,7 +386,7 @@ fn mtg_record(d: &FeedDeal, day: NaiveDate, cal: &BusinessCalendar) -> FlowRecor
 /// 締結した申込書を、何日前まで見るか (仮。下書きが書類を探す範囲と同じ)
 const SIGNED_DAYS: i64 = 14;
 
-/// A ヨミの商談のうち、締結した申込書が見つかったもの。会社名で当て、1 つに決まらないものは出さない
+/// A ヨミの商談のうち、締結した申込書が見つかったもの (会社名で当てる)
 async fn order_returned(hs: &HubSpotClient) -> Fed {
     let client = drafts::first_check::cloudsign().ok_or("CloudSign を読む鍵がありません")?;
     let from = (Utc::now() - chrono::Duration::days(SIGNED_DAYS)).to_rfc3339();
@@ -398,13 +398,36 @@ async fn order_returned(hs: &HubSpotClient) -> Fed {
         return Ok((vec![], vec![]));
     }
     let deals = a_yomi_deals(hs).await?;
-    Ok(match_orders(&docs, &deals))
+    let (hits, notes) = match_orders(&docs, &deals);
+    let twins = twins(hs, &hits).await?;
+    let records = hits.iter().map(|h| h.record(&twins)).collect();
+    Ok((records, notes))
 }
 
-/// 商談の取引 (会社名つき)
+/// 契約の中身を比べる項目 (プラン・金額・開始日・期間)
+const CONTENT: [&str; 5] = [
+    "contract_plan",
+    "sales_amount",
+    "amount",
+    "contract_start_date",
+    "contract_period",
+];
+
+/// 商談の取引 (会社名と契約の中身つき)
 struct OrderDeal {
     deal: FeedDeal,
     company: String,
+    content: Content,
+}
+
+/// プラン・金額・開始日・期間。金額は売上額が空なら金額 (下書きの照らし方と同じ)
+type Content = [String; 4];
+
+fn content<'a>(v: impl Fn(&str) -> &'a str) -> Content {
+    let [plan, sales, amount, start, period] = CONTENT.map(|k| v(k).trim());
+    let yen = if sales.is_empty() { amount } else { sales };
+    let number = |s: &str| s.parse::<f64>().map_or(s.to_string(), |n| n.to_string());
+    [plan.into(), number(yen), start.into(), number(period)]
 }
 
 async fn a_yomi_deals(hs: &HubSpotClient) -> Result<Vec<OrderDeal>, String> {
@@ -420,13 +443,15 @@ async fn a_yomi_deals(hs: &HubSpotClient) -> Result<Vec<OrderDeal>, String> {
         {"propertyName": "pipeline", "operator": "EQ", "value": SHODAN},
         {"propertyName": "dealstage", "operator": "EQ", "value": stage},
     ]);
-    let props = ["dealname", "company_name", "hubspot_owner_id"];
+    let mut props = vec!["dealname", "company_name", "hubspot_owner_id"];
+    props.extend(CONTENT);
     let rows = search_all(hs, filters, &props).await?;
     Ok(rows
         .iter()
         .map(|r| {
             let v = |k: &str| r["properties"][k].as_str().unwrap_or("").trim().to_string();
             OrderDeal {
+                content: content(|k| r["properties"][k].as_str().unwrap_or("")),
                 deal: FeedDeal {
                     id: r["id"].as_str().unwrap_or("").into(),
                     name: v("dealname"),
@@ -441,10 +466,57 @@ async fn a_yomi_deals(hs: &HubSpotClient) -> Result<Vec<OrderDeal>, String> {
         .collect())
 }
 
-fn match_orders(
-    docs: &[super::order::cloudsign::Document],
-    deals: &[OrderDeal],
-) -> (Vec<FlowRecord>, Vec<String>) {
+/// 申込書が見つかった商談
+struct OrderHit<'a> {
+    deal: &'a OrderDeal,
+    signed_at: DateTime<FixedOffset>,
+    doc: &'a str,
+    /// 同じ書類に当たった商談の数
+    rivals: usize,
+}
+
+impl OrderHit<'_> {
+    /// 書類の ID (`:doc:<ID>`) を付けるのは、この商談の書類だと言えるときだけ。同じ会社に中身の同じ取引が
+    /// ほかにあると、別の契約の書類で「一致」と出てしまうため
+    fn record(&self, twins: &BTreeSet<String>) -> FlowRecord {
+        let d = &self.deal.deal;
+        let sure = self.rivals == 1 && !twins.contains(&d.id);
+        let day = self.signed_at.format("%m/%d");
+        let title = if self.rivals > 1 {
+            format!(
+                "{}（申込書の締結 {day}。同じ会社の商談が {} 件あり、どれの申込書かを確かめる）",
+                deal_name(d),
+                self.rivals
+            )
+        } else {
+            format!("{}（申込書の締結 {day}）", deal_name(d))
+        };
+        FlowRecord {
+            key_suffix: if sure {
+                format!(":doc:{}", self.doc)
+            } else {
+                String::new()
+            },
+            ..record(
+                &d.id,
+                title,
+                (&d.pipeline, &d.stage),
+                &[
+                    (
+                        RecordSource::OrderReturned.start_property(),
+                        self.signed_at.to_rfc3339(),
+                    ),
+                    ("hubspot_owner_id", d.owner.clone()),
+                ],
+            )
+        }
+    }
+}
+
+fn match_orders<'a>(
+    docs: &'a [super::order::cloudsign::Document],
+    deals: &'a [OrderDeal],
+) -> (Vec<OrderHit<'a>>, Vec<String>) {
     // 書類 → 会社名が同じ取引
     let mut by_doc: BTreeMap<&str, Vec<&OrderDeal>> = BTreeMap::new();
     for d in deals {
@@ -452,49 +524,38 @@ fn match_orders(
             by_doc.entry(&doc.id).or_default().push(d);
         }
     }
-    let mut unsure = 0;
-    let mut best: BTreeMap<&str, (DateTime<FixedOffset>, &str, &OrderDeal)> = BTreeMap::new();
+    let mut undated = 0;
+    let mut best: BTreeMap<&str, OrderHit> = BTreeMap::new();
     for doc in docs {
+        // A ヨミに同じ会社の取引が無い (もう成約に移っている・別の書類) なら何もしない
+        let Some(found) = by_doc.get(doc.id.as_str()) else {
+            continue;
+        };
         let at = (doc.last_processed_at.as_deref()).and_then(super::detect::parse_hubspot_time);
-        match (by_doc.get(doc.id.as_str()).map(Vec::as_slice), at) {
-            // A ヨミに同じ会社の取引が無い (もう成約に移っている・別の書類)
-            (None, _) => {}
-            (Some([one]), Some(at)) => {
-                let one: &OrderDeal = one;
-                // 送り直して 2 通あれば、新しい方
-                let e = best
-                    .entry(&one.deal.id)
-                    .or_insert((at, doc.id.as_str(), one));
-                if at > e.0 {
-                    *e = (at, doc.id.as_str(), one);
+        let Some(signed_at) = at else {
+            undated += 1;
+            continue;
+        };
+        for deal in found.iter().copied() {
+            let hit = OrderHit {
+                deal,
+                signed_at,
+                doc: &doc.id,
+                rivals: found.len(),
+            };
+            // 送り直して 2 通あれば、新しい方
+            match best.get(deal.deal.id.as_str()) {
+                Some(old) if old.signed_at >= signed_at => {}
+                _ => {
+                    best.insert(&deal.deal.id, hit);
                 }
             }
-            _ => unsure += 1,
         }
     }
-    let source = RecordSource::OrderReturned;
-    let records = (best.into_values())
-        .map(|(at, doc, d)| FlowRecord {
-            key_suffix: format!(":doc:{doc}"),
-            ..record(
-                &d.deal.id,
-                format!(
-                    "{}（申込書の締結 {}）",
-                    deal_name(&d.deal),
-                    at.format("%m/%d")
-                ),
-                (&d.deal.pipeline, &d.deal.stage),
-                &[
-                    (source.start_property(), at.to_rfc3339()),
-                    ("hubspot_owner_id", d.deal.owner.clone()),
-                ],
-            )
-        })
-        .collect();
     let mut notes = vec![];
-    if unsure > 0 {
+    if undated > 0 {
         notes.push(format!(
-            "会社名が同じ商談が 2 つ以上あるか、締結の日時が読めない申込書が {unsure} 件あります。CloudSign で確かめてください"
+            "締結の日時が読めない申込書が {undated} 件あります。CloudSign で確かめてください"
         ));
     }
     let nameless = deals.iter().filter(|d| d.company.is_empty()).count();
@@ -503,7 +564,46 @@ fn match_orders(
             "会社名が空の商談が {nameless} 件あり、申込書と照らせていません"
         ));
     }
-    (records, notes)
+    (best.into_values().collect(), notes)
+}
+
+/// 同じ会社に、契約の中身が同じ取引がほかにある商談 (会社が付いていなければ、確かめられないので入れる)
+async fn twins(hs: &HubSpotClient, hits: &[OrderHit<'_>]) -> Result<BTreeSet<String>, String> {
+    let ids: Vec<String> = hits.iter().map(|h| h.deal.deal.id.clone()).collect();
+    if ids.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let companies = hs
+        .batch_association_ids_complete("deals", "companies", &ids)
+        .await
+        .map_err(unread)?;
+    let all: BTreeSet<String> = companies.values().flatten().cloned().collect();
+    let all: Vec<String> = all.into_iter().collect();
+    let deals = hs
+        .batch_association_ids_complete("companies", "deals", &all)
+        .await
+        .map_err(unread)?;
+    let others: BTreeSet<String> = deals.values().flatten().cloned().collect();
+    let others: Vec<String> = others.into_iter().collect();
+    let contents: HashMap<String, Content> = hs
+        .batch_read("deals", &others, &CONTENT)
+        .await
+        .map_err(unread)?
+        .into_iter()
+        .map(|r| {
+            let c = content(|k| r.properties.get(k).and_then(|v| v.as_deref()).unwrap_or(""));
+            (r.id, c)
+        })
+        .collect();
+    let same = |h: &&OrderHit| {
+        let of = companies.get(&h.deal.deal.id).filter(|c| !c.is_empty());
+        of.is_none_or(|of| {
+            (of.iter().filter_map(|c| deals.get(c)).flatten())
+                .any(|d| *d != h.deal.deal.id && contents.get(d) == Some(&h.deal.content))
+        })
+    };
+    let found = hits.iter().filter(same);
+    Ok(found.map(|h| h.deal.deal.id.clone()).collect())
 }
 
 // ---------------------------------------------------------------------------
