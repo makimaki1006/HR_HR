@@ -134,6 +134,8 @@ pub(crate) fn export_ts(cfg: &ts_rs::Config) {
 }
 
 #[cfg(test)]
+mod chain_tests;
+#[cfg(test)]
 pub(crate) mod drafts_tests;
 #[cfg(test)]
 mod registry_tests;
