@@ -120,6 +120,7 @@ mod tests {
                 plan: "架空プラン".into(),
                 amount: Some(110_000),
                 entered: "2026-12-03".parse().ok(),
+                stage: String::new(),
             }],
             truncated: false,
         };

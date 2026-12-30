@@ -283,6 +283,21 @@ pub struct DraftCtx {
 }
 
 impl DraftCtx {
+    /// 今の決まりの表 (管理者の直しを含む) と、その休みの暦
+    pub async fn flow_rules(
+        &self,
+    ) -> (
+        crate::flow::rules::FlowConfig,
+        crate::flow::detect::BusinessCalendar,
+    ) {
+        let flow = crate::flow::worker::FlowState::global();
+        let s = flow.settings(self.audit.as_ref()).await;
+        let cfg = crate::flow::worker::FlowState::effective(&s);
+        let (days, yearly) = cfg.holiday_set();
+        let cal = crate::flow::detect::BusinessCalendar::new(days, yearly);
+        (cfg, cal)
+    }
+
     pub fn hubspot(&self) -> Result<&HubSpotClient, DraftError> {
         self.hubspot
             .as_deref()

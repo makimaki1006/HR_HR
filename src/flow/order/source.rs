@@ -114,6 +114,8 @@ pub struct Booked {
     pub amount: Option<Yen>,
     /// 今のステージに入った日 (計上月の代わり)
     pub entered: Option<NaiveDate>,
+    /// 今のステージ (ID)
+    pub stage: String,
 }
 
 /// 読めた取引と、上限で読み切れなかったか
@@ -133,39 +135,54 @@ pub async fn booked_now(hs: &HubSpotClient, stages: &[String]) -> Result<BookedL
     Ok(out)
 }
 
+/// その期間 (両端を含む) に**「計上済み」に入った**取引を読む。今「MF計上済み」に移っていても入る
+/// (後から読み直しても、同じ期間なら同じ取引になる)
+pub async fn entered_done_between(
+    hs: &HubSpotClient,
+    done: &str,
+    mf: &str,
+    range: (NaiveDate, NaiveDate),
+) -> Result<BookedList, HubSpotError> {
+    let (done_at, mf_at) = (entered_prop(done), entered_prop(mf));
+    let mut filters =
+        vec![json!({"propertyName": "dealstage", "operator": "IN", "values": [done, mf]})];
+    filters.extend(between(&done_at, range));
+    let mut out = BookedList::default();
+    search(hs, filters, &[&done_at, &mf_at], &mut out).await?;
+    Ok(out)
+}
+
 /// その期間に計上した取引を読む。月は**「計上済み」に入った日**で決める
 /// (翌月に「MF計上済み」へ移っても、計上した月から動かさない)。その日が空のときだけ「MF計上済み」に入った日を使う
 pub async fn booked_between(
     hs: &HubSpotClient,
     done: &str,
     mf: &str,
-    (from, to): (NaiveDate, NaiveDate),
+    range: (NaiveDate, NaiveDate),
 ) -> Result<BookedList, HubSpotError> {
     let (done_at, mf_at) = (entered_prop(done), entered_prop(mf));
-    let between = |p: &str| {
-        let ms = |d: NaiveDate| {
-            d.and_hms_opt(0, 0, 0)
-                .and_then(|t| t.and_local_timezone(crate::flow::detect::jst()).single())
-                .map_or(0, |t| t.timestamp_millis())
-        };
-        let end = ms(to + chrono::Duration::days(1)) - 1;
-        vec![
-            json!({"propertyName": p, "operator": "GTE", "value": ms(from).to_string()}),
-            json!({"propertyName": p, "operator": "LTE", "value": end.to_string()}),
-        ]
-    };
-    let mut out = BookedList::default();
-    let mut filters =
-        vec![json!({"propertyName": "dealstage", "operator": "IN", "values": [done, mf]})];
-    filters.extend(between(&done_at));
-    search(hs, filters, &[&done_at, &mf_at], &mut out).await?;
+    let mut out = entered_done_between(hs, done, mf, range).await?;
     let mut filters = vec![
         eq("dealstage", mf),
         json!({"propertyName": done_at, "operator": "NOT_HAS_PROPERTY"}),
     ];
-    filters.extend(between(&mf_at));
+    filters.extend(between(&mf_at, range));
     search(hs, filters, &[&done_at, &mf_at], &mut out).await?;
     Ok(out)
+}
+
+/// 日時の項目が、その期間 (日本時間の日付、両端を含む) に入る条件
+fn between(property: &str, (from, to): (NaiveDate, NaiveDate)) -> [Value; 2] {
+    let ms = |d: NaiveDate| {
+        d.and_hms_opt(0, 0, 0)
+            .and_then(|t| t.and_local_timezone(crate::flow::detect::jst()).single())
+            .map_or(0, |t| t.timestamp_millis())
+    };
+    let end = ms(to + chrono::Duration::days(1)) - 1;
+    [
+        json!({"propertyName": property, "operator": "GTE", "value": ms(from).to_string()}),
+        json!({"propertyName": property, "operator": "LTE", "value": end.to_string()}),
+    ]
 }
 
 fn entered_prop(stage: &str) -> String {
@@ -218,6 +235,7 @@ async fn search(
                 plan: text(&p, "contract_plan").unwrap_or_default(),
                 amount: yen(&p, "sales_amount"),
                 entered: dates.iter().find_map(|k| day(&p, k)),
+                stage: text(&p, "dealstage").unwrap_or_default(),
             });
         }
         after = v["paging"]["next"]["after"].as_str().map(str::to_string);

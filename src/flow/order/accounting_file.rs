@@ -366,7 +366,7 @@ impl Default for AccountingSettings {
             encoding: Encoding::default(),
             newline: Newline::default(),
             summary_template: "{company} {item} {month}分 {invoice}".to_string(),
-            memo_template: "取引 {deal}".to_string(),
+            memo_template: "取引 {deal} 計上月 {month}".to_string(),
             first_no: 1,
         }
     }
@@ -630,7 +630,7 @@ pub fn build(entries: &[AccountingEntry], settings: &AccountingSettings) -> Acco
 
     if months.len() > 1 {
         warnings.push(format!(
-            "計上月が {} 種類あります（{}）。月ごとに分けて出してください",
+            "計上月が {} 種類あります（{}）",
             months.len(),
             months.iter().cloned().collect::<Vec<_>>().join("、")
         ));
@@ -942,7 +942,7 @@ mod tests {
             f.value(row, "摘要"),
             Some("株式会社テストミドリ 求人掲載料 2026-11分")
         );
-        assert_eq!(f.value(row, "仕訳メモ"), Some("取引 1001"));
+        assert_eq!(f.value(row, "仕訳メモ"), Some("取引 1001 計上月 2026-11"));
         // Plus は取引先をコードで照合するので、社名は入れない
         assert_eq!(f.value(row, "借方取引先コード"), Some(""));
     }

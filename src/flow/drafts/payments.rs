@@ -226,21 +226,13 @@ fn drafts(m: &Matched, dropped: usize) -> Vec<FlowDraft> {
     out
 }
 
-/// 休みの日は決まりの表の設定を使う
-async fn calendar(ctx: &DraftCtx) -> BusinessCalendar {
-    let flow = crate::flow::worker::FlowState::global();
-    let s = flow.settings(ctx.audit.as_ref()).await;
-    let (days, yearly) = crate::flow::worker::FlowState::effective(&s).holiday_set();
-    BusinessCalendar::new(days, yearly)
-}
-
 async fn from_sheet(ctx: &DraftCtx, sheet: &dyn SheetSource) -> Result<Vec<FlowDraft>, DraftError> {
     let settings = order_settings::billing(ctx);
     let data = source::read_payments(sheet, &settings)
         .await
         .map_err(DraftError)?;
     let matching: MatchSettings = order_settings::read(ctx, &order_settings::MATCH);
-    let (cal, today) = (calendar(ctx).await, ctx.now.date_naive());
+    let (cal, today) = (ctx.flow_rules().await.1, ctx.now.date_naive());
     // 組み合わせの探索は重いことがあるので、ほかの処理を止めない所で行う
     let mut m = tokio::task::spawn_blocking(move || work(data, today, &cal, &settings, &matching))
         .await
