@@ -1,5 +1,5 @@
 {
- "note": "流れの見張り役の既定の決まり（つなぎ目 J01〜J25 のうち 30 行（枝の b を含む））。値はすべて仮。管理画面の保存（flow_settings）で上書きする。担当の役割は空（空なら fallback に出す）。休みは土日・年末年始（12/29〜1/3）と国民の祝日・振替休日（内閣府の表の 2026・2027 年。2028 年以降は足す）。動かし始める日（go_live_date）より前に始まっていた「やること」は、担当ごと・決まりごとに「前から残っているもの」に畳む（D82）",
+ "note": "流れの見張り役の既定の決まり（つなぎ目 J01〜J25 のうち 35 行（枝の b・c を含む））。値はすべて仮。管理画面の保存（flow_settings）で上書きする。担当の役割は空（空なら fallback に出す）。休みは土日・年末年始（12/29〜1/3）と国民の祝日・振替休日（内閣府の表の 2026・2027 年。2028 年以降は足す）。動かし始める日（go_live_date）より前に始まっていた「やること」は、担当ごと・決まりごとに「前から残っているもの」に畳む（D82）",
  "cadence_minutes": 15,
  "lookback_days": 90,
  "fallback_email": "",
@@ -327,8 +327,49 @@
    "keep_if_on_or_after_go_live": "scheduled_business_meeting_date"
   },
   {
+   "id": "J06c",
+   "note": "6-1（仮）。新規営業の人が自分で取ったアポ（新規営業のアポ日確定で、アポ獲得者 bpo_26 が空、担当が新規営業のチームの人）。当日中に会議と案内を送る。商談の日を過ぎたら消える（翌営業日からは J08 だけ）。BPO のアポ（J06・J06b）とはパイプラインが違うので、同じ取引で両方は出ない。動かし始める日より前に取ったアポは「前から残っているもの」に入る (D120)",
+   "label": "新規営業のアポの会議と案内",
+   "step_from": "新規営業がアポを取った",
+   "action": "会議と案内を用意する",
+   "kind": "in_stage",
+   "stages": [
+    {
+     "pipeline": "21724969",
+     "stage_id": "52035886"
+    }
+   ],
+   "conditions": [
+    {
+     "op": "empty",
+     "property": "bpo_26"
+    },
+    {
+     "op": "owner_in_team",
+     "property": "hubspot_owner_id",
+     "teams": [
+      "新規営業"
+     ]
+    },
+    {
+     "op": "date_not_passed",
+     "property": "scheduled_business_meeting_date"
+    }
+   ],
+   "due": {
+    "business_days": 0
+   },
+   "assignee": [
+    {
+     "owner_property": "hubspot_owner_id"
+    }
+   ],
+   "can_mark_done": true,
+   "app_url": "/app/crm"
+  },
+  {
    "id": "J07",
-   "note": "R6（前確）。アポ日確定（新規営業・BPO）のまま、商談日の前営業日から当日まで。仮。商談日が動かし始める日以降なら、始まりと期限が前でも畳まずに出し、期限は動かし始める日に直す (D116)",
+   "note": "R6（前確）。アポ日確定（新規営業・BPO）のまま、商談日の前営業日から当日まで。仮。商談日が動かし始める日以降なら、始まりと期限が前でも畳まずに出し、期限は動かし始める日に直す (D116)。同じ取引に J08b（商談メモが付いた）が出たら消す",
    "label": "商談の前日の確認",
    "step_from": "アポ日が決まった",
    "action": "商談の前日の確認（前確）をする",
@@ -366,7 +407,10 @@
      "stage": "アポ日確定"
     }
    ],
-   "keep_if_on_or_after_go_live": "scheduled_business_meeting_date"
+   "keep_if_on_or_after_go_live": "scheduled_business_meeting_date",
+   "yield_to": [
+    "J08b"
+   ]
   },
   {
    "id": "J08",
@@ -398,6 +442,47 @@
     }
    ],
    "app_url": "/app/crm"
+  },
+  {
+   "id": "J08b",
+   "note": "6-1（仮）・D121。新規営業のアポ日確定のまま、商談の日（日本時間）に作られたメモが取引に付いた。その日のうちにフォローを送る。商談の日の取引だけ関連するメモを読む（検索は増やさない）。メモを読めなかった周回は行を出さず、次の周回でやり直す。商談の翌営業日からは J08 なので、同じ取引で 1 行だけ。出た取引の J07 は消す",
+   "label": "商談のフォローを送る",
+   "step_from": "商談メモが付いた",
+   "action": "商談のフォローを送り、結果を入れる",
+   "kind": "date_offset",
+   "stages": [
+    {
+     "pipeline": "21724969",
+     "stage_id": "52035886"
+    }
+   ],
+   "date": {
+    "from": "property",
+    "property": "scheduled_business_meeting_date"
+   },
+   "offset": {
+    "days": 0
+   },
+   "conditions": [
+    {
+     "op": "date_not_passed",
+     "property": "scheduled_business_meeting_date",
+     "business_days": 1
+    },
+    {
+     "op": "note_on_start_day"
+    }
+   ],
+   "due": {
+    "business_days": 0
+   },
+   "assignee": [
+    {
+     "owner_property": "hubspot_owner_id"
+    }
+   ],
+   "app_url": "/app/crm",
+   "keep_if_on_or_after_go_live": "scheduled_business_meeting_date"
   },
   {
    "id": "J09",
@@ -432,7 +517,7 @@
   },
   {
    "id": "J10",
-   "note": "R2。仮",
+   "note": "R2。仮。申込書を送った日の記録（record:order_sent）が入った取引には出さず、J10c に移る（記録を読めないときは出す）",
    "label": "申込書を作って送る",
    "step_from": "A ヨミになった",
    "action": "申込書を作って送る",
@@ -450,7 +535,39 @@
     {
      "role": "業務管理部"
     }
-   ]
+   ],
+   "hide_when_recorded": "record:order_sent"
+  },
+  {
+   "id": "J10c",
+   "note": "6-1（仮）。A ヨミのまま、申込書を送った日（HR_HR の記録 order_sent）から 2 営業日。A ヨミから動けば消える",
+   "label": "申込書の返事を確かめる",
+   "step_from": "申込書を送った",
+   "action": "申込書の返事が無いので、顧客に確かめる",
+   "kind": "date_offset",
+   "stages": [
+    {
+     "pipeline": "21724969",
+     "stage": "Aヨミ：90％（契約手続き中）"
+    }
+   ],
+   "date": {
+    "from": "property",
+    "property": "record:order_sent"
+   },
+   "offset": {
+    "days": 2,
+    "business": true
+   },
+   "due": {
+    "business_days": 0
+   },
+   "assignee": [
+    {
+     "owner_property": "hubspot_owner_id"
+    }
+   ],
+   "can_mark_done": true
   },
   {
    "id": "J11",
@@ -504,6 +621,38 @@
     }
    ],
    "aggregate": "owner_rows"
+  },
+  {
+   "id": "J14b",
+   "note": "6-1（仮）。成約のステージ（52017683）に入ってから 1 営業日たっても、関連する取引に計上のパイプラインの取引が無い。成約のステージには数秒しかいないので、今いる所でなく入った日で見る。計上の取引は成約から 10 秒ほどでできるので、ふだんは 0 件。関連を確かめられなかった周回は出さない。直近 30 日。1 日 1 回、朝 7:30 を過ぎた周回で読む",
+   "label": "計上の取引が無い成約",
+   "step_from": "成約した",
+   "action": "計上の取引を作るか、関連を付ける",
+   "kind": "date_offset",
+   "date": {
+    "from": "property",
+    "property": "hs_v2_date_entered_52017683"
+   },
+   "offset": {
+    "days": 0
+   },
+   "show_after_business_days": 1,
+   "conditions": [
+    {
+     "op": "no_booking_deal"
+    }
+   ],
+   "due": {
+    "business_days": 0
+   },
+   "assignee": [
+    {
+     "role": "業務管理部"
+    }
+   ],
+   "can_mark_done": true,
+   "lookback_days": 30,
+   "read_daily_at": "07:30"
   },
   {
    "id": "J15",
@@ -733,7 +882,7 @@
   },
   {
    "id": "J19",
-   "note": "R8。仮",
+   "note": "R8。仮。初回 MTG の予定日の記録（record:first_mtg_date）がある取引には出さず、J19b に移る（記録を読めないときは出す）",
    "label": "初回 MTG",
    "step_from": "契約が始まった",
    "action": "初回 MTG を行う",
@@ -750,6 +899,38 @@
    },
    "offset": {
     "days": 3,
+    "business": true
+   },
+   "due": {
+    "business_days": 0
+   },
+   "assignee": [
+    {
+     "owner_property": "consultant"
+    }
+   ],
+   "app_url": "/app/job-copy?deal={id}",
+   "hide_when_recorded": "record:first_mtg_date"
+  },
+  {
+   "id": "J19b",
+   "note": "6-1（仮）。初回 MTG の予定日の記録（record:first_mtg_date）がある取引は、その予定日の翌営業日から。記録が無ければ J19",
+   "label": "初回 MTG",
+   "step_from": "契約が始まった",
+   "action": "初回 MTG を行う",
+   "kind": "date_offset",
+   "stages": [
+    {
+     "pipeline": "21596025",
+     "stage": "運用MTG実施前"
+    }
+   ],
+   "date": {
+    "from": "property",
+    "property": "record:first_mtg_date"
+   },
+   "offset": {
+    "days": 1,
     "business": true
    },
    "due": {

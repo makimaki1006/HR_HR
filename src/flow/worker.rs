@@ -23,7 +23,7 @@ use super::rules::{
     check_properties, parse_confirmed_roles, resolve, split_role_key, Aggregate, FlowConfig,
     ObjectProperties, Pipelines, RecordSource, ResolvedRule, RuleKind,
 };
-use super::{FlowTask, FlowTasksResponse};
+use super::{FlowObjectType, FlowTask, FlowTasksResponse};
 use crate::audit::AuditDb;
 use crate::hubspot::HubSpotClient;
 
@@ -713,11 +713,14 @@ impl FlowState {
                     .refresh_minutes
                     .map(|m| Duration::from_secs(m as u64 * 60))
                     .unwrap_or(cadence);
-                // 周回の間隔ちょうどで読み直せるよう、少し手前で期限にする
-                let due = inner
-                    .records
-                    .get(&rule.rule.id)
-                    .is_none_or(|r| age(now, r.at) + Duration::from_secs(30) >= every);
+                // 周回の間隔ちょうどで読み直せるよう、少し手前で期限にする。
+                // `read_daily_at` の決まりは 1 日 1 回、その時刻を過ぎた最初の周回で読む
+                let due = inner.records.get(&rule.rule.id).is_none_or(|r| {
+                    match rule.rule.daily_read_time() {
+                        Some(t) => daily_read_due(r.at, now, t),
+                        None => age(now, r.at) + Duration::from_secs(30) >= every,
+                    }
+                });
                 if !due && !dirty {
                     continue;
                 }
@@ -778,6 +781,12 @@ impl FlowState {
                 .take(RANGE_PER_CYCLE)
                 .collect();
             for rule in stale_range {
+                // 1 周 CYCLE_SEARCH_BUDGET 回の枠の残りで数える (足りなければ次の周回で)
+                let need = read::plan(rule, p, today, &cal, cfg.lookback_days, true)
+                    .map_or(0, |x| x.searches.len()) as u32;
+                if stats.searches + need > CYCLE_SEARCH_BUDGET {
+                    break;
+                }
                 let mut s = ReadStats::default();
                 match read::count_out_of_range(
                     client,
@@ -852,19 +861,22 @@ impl FlowState {
 
         // HR_HR 側の記録 (使う決まりがあるときだけ、周回ごとに 1 回)
         let mut old_records = false;
-        if rules.iter().any(|r| r.uses_records()) {
+        // 記録を判定に使う決まりがあれば、読めないことを「失敗」にする。
+        // 記録が入った取引を外すだけの決まり (`hide_when_recorded`) は、読めなければ外さずに出すので失敗にしない
+        let need_records = rules.iter().any(|r| r.uses_records());
+        if need_records || rules.iter().any(|r| r.rule.hide_when_recorded.is_some()) {
             match audit {
                 Some(a) => match records::all(a).await {
                     Ok(v) => inner.own_records = Some(v),
                     Err(_) => {
-                        failed = true;
-                        old_records = true;
+                        failed |= need_records;
+                        old_records = need_records;
                         tracing::warn!("flow: HR_HR 側の記録を読めませんでした");
                     }
                 },
                 None => {
-                    failed = true;
-                    old_records = true;
+                    failed |= need_records;
+                    old_records = need_records;
                 }
             }
             if rules.iter().any(|r| r.uses_listing_records()) {
@@ -1037,6 +1049,16 @@ impl FlowState {
             let mut records = rec
                 .map(|r| r.records.clone())
                 .unwrap_or_else(|| empty.clone());
+            // 記録が入った取引には出さない決まり: 記録を読めたときだけ付け、判定が外す (読めなければ付かないので出す)
+            if rule.rule.hide_when_recorded.is_some() && !rule.uses_records() {
+                if let Some(own) = &inner.own_records {
+                    records::attach(
+                        Arc::make_mut(&mut records).as_mut_slice(),
+                        own,
+                        &inner.complete_listings,
+                    );
+                }
+            }
             if rule.uses_records() {
                 // 記録が読めないまま「空」とみなすと、間違った「やること」が出る
                 let Some(own) = &inner.own_records else {
@@ -1151,6 +1173,7 @@ impl FlowState {
         {
             super::detect::apply_holding(rule, &mut tasks, &ctx);
         }
+        apply_yield_to(&rules, &mut tasks);
         sort_tasks(&mut tasks);
         // 定義・担当者を読めて、記録を読む決まり全部を一度は読もうとしたか (担当ごとの件数は数え終わりを待たない)。
         // 読めなかった決まりは problems に出し、ほかの決まりの結果と as_of は出す
@@ -1276,6 +1299,34 @@ pub fn is_carried(t: &FlowTask, go_live: Option<chrono::NaiveDate>) -> bool {
         Err(_) => t.due_on.is_empty(),
     };
     started_before && due_before
+}
+
+/// 同じ取引に `yield_to` の決まりの「やること」が出ていれば、その決まりの行を外す (例: J08b が出たら J07 を消す)
+pub(crate) fn apply_yield_to(rules: &[ResolvedRule], tasks: &mut Vec<FlowTask>) {
+    for rule in rules.iter().filter(|r| !r.rule.yield_to.is_empty()) {
+        let shown: HashSet<(FlowObjectType, String)> = tasks
+            .iter()
+            .filter(|t| rule.rule.yield_to.contains(&t.junction) && !t.object_id.is_empty())
+            .map(|t| (t.object_type, t.object_id.clone()))
+            .collect();
+        if shown.is_empty() {
+            continue;
+        }
+        tasks.retain(|t| {
+            t.junction != rule.rule.id || !shown.contains(&(t.object_type, t.object_id.clone()))
+        });
+    }
+}
+
+/// `read_daily_at` の決まりを読み直すか: 今日のその時刻を過ぎていて、最後に読んだのがその時刻より前
+pub(crate) fn daily_read_due(
+    last: DateTime<FixedOffset>,
+    now: DateTime<FixedOffset>,
+    at: chrono::NaiveTime,
+) -> bool {
+    let now = now.with_timezone(&jst()).naive_local();
+    let mark = now.date().and_time(at);
+    now >= mark && last.with_timezone(&jst()).naive_local() < mark
 }
 
 /// 範囲より前の件数を数える決まりか (取り込みの集計と、元の日が過ぎたら消える決まりは数えない)

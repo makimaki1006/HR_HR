@@ -659,7 +659,143 @@ pub async fn read_rule(
             ));
         }
     }
+    if rule
+        .rule
+        .conditions
+        .iter()
+        .any(|c| matches!(c, Condition::NoBookingDeal))
+        && !out.records.is_empty()
+    {
+        // 確かめられなければ読み取りごと失敗にする (前に読めた結果を残し、次の周回でやり直す)。
+        // 確かめないまま「計上の取引が無い」にすると、間違った行が出る
+        mark_booking_deals(client, &mut out.records, stats).await?;
+    }
+    if rule
+        .rule
+        .conditions
+        .iter()
+        .any(|c| matches!(c, Condition::NoteOnStartDay))
+        && !out.records.is_empty()
+    {
+        // 読めなければ読み取りごと失敗にする (行を出さず、次の周回でやり直す)
+        mark_notes_on_start_day(client, rule, &mut out.records, today, cal, stats).await?;
+    }
     Ok(out)
+}
+
+/// 始まりの日が今日の取引だけ、関連するメモを読み、今日 (日本時間) 作られたメモがあるかを記録に入れる
+/// ([`Condition::NoteOnStartDay`])。関連の読み取り 1 回 (500 件ごと) とメモの読み取り 1 回 (100 件ごと)。
+/// 始まりの日が今日でない取引は読まない (その日にしか出ない決まりに使う)
+async fn mark_notes_on_start_day(
+    client: &HubSpotClient,
+    rule: &ResolvedRule,
+    records: &mut [FlowRecord],
+    today: NaiveDate,
+    cal: &BusinessCalendar,
+    stats: &mut ReadStats,
+) -> Result<(), HubSpotError> {
+    let ids: Vec<String> = records
+        .iter()
+        .filter(|r| {
+            super::detect::start_with(rule, r, cal)
+                .is_some_and(|s| s.with_timezone(&jst()).date_naive() == today)
+        })
+        .map(|r| r.id.clone())
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    stats.other_calls += ids.len().div_ceil(500) as u32;
+    let linked = client
+        .batch_association_ids_complete("deals", "notes", &ids)
+        .await?;
+    let notes: Vec<String> = linked
+        .values()
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut made_today: std::collections::HashSet<String> = Default::default();
+    if !notes.is_empty() {
+        stats.other_calls += notes.len().div_ceil(100) as u32;
+        for n in client
+            .batch_read("notes", &notes, &["hs_createdate"])
+            .await?
+        {
+            let day = n
+                .properties
+                .get("hs_createdate")
+                .and_then(|v| v.as_deref())
+                .and_then(parse_hubspot_time)
+                .map(|t| t.with_timezone(&jst()).date_naive());
+            if day == Some(today) {
+                made_today.insert(n.id);
+            }
+        }
+    }
+    for r in records.iter_mut().filter(|r| ids.contains(&r.id)) {
+        let has = linked
+            .get(&r.id)
+            .into_iter()
+            .flatten()
+            .any(|n| made_today.contains(n));
+        r.props.insert(
+            super::detect::NOTE_ON_START_DAY.into(),
+            if has { "yes" } else { "no" }.into(),
+        );
+    }
+    Ok(())
+}
+
+/// 取引に関連する取引に、計上のパイプラインの取引があるかを記録に入れる ([`Condition::NoBookingDeal`])。
+/// 1 件でも確かめられなければ失敗を返す。
+/// 関連の読み取り 1 回 (500 件ごと) と、関連の取引のパイプラインの読み取り 1 回 (100 件ごと)
+async fn mark_booking_deals(
+    client: &HubSpotClient,
+    records: &mut [FlowRecord],
+    stats: &mut ReadStats,
+) -> Result<(), HubSpotError> {
+    let ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
+    stats.other_calls += ids.len().div_ceil(500) as u32;
+    // 一部の取引だけ読めなかったときも失敗にする (読めなかった取引を「無い」にしない)
+    let linked = client
+        .batch_association_ids_complete("deals", "deals", &ids)
+        .await?;
+    let others: Vec<String> = linked
+        .values()
+        .flatten()
+        .filter(|d| !ids.contains(d))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut booking: std::collections::HashSet<String> = Default::default();
+    if !others.is_empty() {
+        stats.other_calls += others.len().div_ceil(100) as u32;
+        for r in client.batch_read("deals", &others, &["pipeline"]).await? {
+            let pipeline = r
+                .properties
+                .get("pipeline")
+                .and_then(|v| v.as_deref())
+                .unwrap_or("");
+            if super::drafts::booking_missing::is_accounting(pipeline) {
+                booking.insert(r.id);
+            }
+        }
+    }
+    for r in records.iter_mut() {
+        let has = linked
+            .get(&r.id)
+            .into_iter()
+            .flatten()
+            .any(|d| booking.contains(d));
+        r.props.insert(
+            super::detect::BOOKING_DEAL.into(),
+            if has { "yes" } else { "no" }.into(),
+        );
+    }
+    Ok(())
 }
 
 /// 範囲より前の件数 (Search の total だけ。条件のうち Search で書けないものは見ないので、目安)

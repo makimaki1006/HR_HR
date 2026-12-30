@@ -185,11 +185,11 @@ fn searches(st: &Shared) -> usize {
 /// 役割の対応を入れた設定で周回する状態
 async fn flow_with_config() -> Arc<FlowState> {
     let flow = Arc::new(FlowState::new(true));
-    // HR_HR 側の記録を使う決まり (J17b・J20b) は監査 DB の無いこの試験では判定できないので止める
+    // HR_HR 側の記録を使う決まり (J17b・J20b・J10c・J19b) は監査 DB の無いこの試験では判定できないので止める
     // (記録を使う決まりは「周回はhr_hr側の記録を日付の元に使い…」の試験で見る)
     let mut cfg = config();
     for r in &mut cfg.rules {
-        if matches!(r.id.as_str(), "J17b" | "J20b") {
+        if matches!(r.id.as_str(), "J17b" | "J20b" | "J10c" | "J19b") {
             r.enabled = false;
         }
     }
@@ -883,7 +883,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     let admin = login(&app, ADMIN).await;
     let (s, v) = call(&app, "GET", "/api/flow/rules", Some(&admin), false, "").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 30);
+    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 35);
     assert_eq!(v["problems"].as_array().unwrap().len(), 0, "{v}");
     // 保存: 形が違えば 400、ステージ名が HubSpot に無ければ 400 (何も保存しない)
     let (s, v) = call(
@@ -951,6 +951,8 @@ async fn 周回はhr_hr側の記録を日付の元に使い_読めなければ�
     let mut v = serde_json::to_value(&*j).unwrap();
     v["date"] = json!({"from": "property", "property": "record:first_mtg_date"});
     v["offset"] = json!({"days": 1, "business": true});
+    // 記録の入った取引を外す欄は、この試験では使わない (記録を日付の元にする所だけを見る)
+    v.as_object_mut().unwrap().remove("hide_when_recorded");
     *j = serde_json::from_value(v).unwrap();
     cfg.validate().unwrap();
     let deal = |id: &str| {
@@ -1018,6 +1020,81 @@ async fn 周回はhr_hr側の記録を日付の元に使い_読めなければ�
         .requests
         .iter()
         .all(|(_, _, b)| !b.contains("record:")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 申込書を送った記録の入った取引はj10から外し_記録を読めなければ外さない() {
+    use super::records::{self, Who};
+    let (client, _st) = start_fake(Fake {
+        results: vec![
+            ("52035891".into(), aomi("50", "2026-12-14T01:00:00Z")),
+            ("52035891".into(), aomi("51", "2026-12-14T01:00:00Z")),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let flow = flow_with_config().await;
+    let j10 = |flow: &FlowState| -> Vec<String> {
+        let mut v: Vec<String> = flow
+            .response(at(NOW), |t| t.junction == "J10")
+            .tasks
+            .iter()
+            .map(|t| t.object_id.clone())
+            .collect();
+        v.sort();
+        v
+    };
+    // 監査 DB が無い: 外さずに出し、失敗にもしない
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    assert_eq!(j10(&flow), ["50", "51"]);
+    let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    records::save(
+        &audit,
+        "50",
+        "order_sent",
+        "",
+        "2026-12-15",
+        None,
+        &Who::default(),
+    )
+    .await
+    .unwrap();
+    flow.run_cycle(
+        &client,
+        Some(&audit),
+        at("2026-12-16T10:20:00+09:00"),
+        "1234",
+    )
+    .await;
+    assert_eq!(j10(&flow), ["51"]);
+}
+
+#[tokio::test]
+async fn 全部の決まりを動かしても_起動した直後の1周の検索は枠の中() {
+    let (client, st) = start_fake(Fake::default()).await;
+    let flow = Arc::new(FlowState::new(true));
+    let mut cfg = config();
+    for r in &mut cfg.rules {
+        r.enabled = true;
+    }
+    flow.set_settings(StoredSettings {
+        config: Some(cfg),
+        ..Default::default()
+    })
+    .await;
+    let stats = flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let searches = st
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(_, p, _)| p.ends_with("/search"))
+        .count() as u32;
+    assert_eq!(stats.searches, searches);
+    assert!(
+        searches <= super::worker::CYCLE_SEARCH_BUDGET,
+        "1 周の Search が {searches} 回"
+    );
 }
 
 /// 求人の結び付きと状態だけを返す偽の HubSpot
