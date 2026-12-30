@@ -691,7 +691,7 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 
 | 変数 | デフォルト | 用途 | 未設定時影響 |
 |------|----------|------|-------------|
-| `NOTICE_DM_RECIPIENTS` | - | オーナーに加えて送る人。`メール:役割` をカンマで並べる (例 `a@example.com:cs,b@example.com:manager`)。`cs` は自分が担当の案件だけ、`manager` は全員分。宛先 1 人につき 1 通。`CONSULTING_TESTER_EMAILS` に無い人・HubSpot の担当が 1 つに決まらない人には送らず、オーナーの知らせに 1 行出す。**1 つでも書き方が違えば、宛先を 0 人にしてオーナーだけに送る**。変更後は再起動 | オーナー 1 人だけ |
+| `NOTICE_DM_RECIPIENTS` | - | オーナーに加えて送る人。`メール:役割` をカンマで並べる (例 `a@example.com:cs,b@example.com:manager`)。`cs` は自分が担当の案件だけ、`manager` は自分と、自分がユニット長のユニットの人の案件だけ (ほかのユニットの分は件数も出さない。確かめたユニットの所属を使うので `FLOW_ENABLED=1` が要る。所属を読めない日は自分の案件だけ)。宛先 1 人につき 1 通。`CONSULTING_TESTER_EMAILS` に無い人・HubSpot の担当が 1 つに決まらない人には送らず、オーナーの知らせに 1 行出す。**1 つでも書き方が違えば、宛先を 0 人にしてオーナーだけに送る**。変更後は再起動 | オーナー 1 人だけ |
 | `NOTICE_DM_DRY_RUN_RECIPIENTS` | - | `1` で試し。宛先には送らず、だれに何件届くかだけをオーナーの知らせに入れる (取引名は出さない)。**空・`0` のときだけ本当に送る**。`true`・`on` などほかの値は、宛先を 0 人にしてオーナーに知らせる | 宛先に送る |
 | `NOTICE_DM_FLOW_SECTION` | 出す | `0` で、朝の知らせの「やること」の欄だけ止める。欄が出るのは `FLOW_ENABLED=1` のときだけ | 出す |
 | `NOTICE_DM_FLOW_MAX_ROWS` | `30` | 1 通に並べる行数。残りは件数だけ。0・数でない値は既定 | 既定 |
@@ -739,6 +739,7 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 | `CLOUDSIGN_ENV` | `production` | `production` か `sandbox`。ほかの値ではつながらない | 既定 | `src/flow/order/cloudsign.rs` |
 | `FLOW_PAYMENTS_SHEET_ID` | - | 入金の記録のシートの ID (読むだけ) | 「入金を確かめられない」と出す | `src/flow/order/source.rs` |
 | `FLOW_MAEKAKU_MODEL` | `CALL_REVIEW_MODEL`、無ければトークの振り返りの既定 | 前日確認の判定のモデル。接続先は `MINIMAX_BASE_URL` | 既定 | `src/flow/drafts/premeeting.rs` |
+| `FLOW_FS_EXCLUDE` | - | 新規営業の候補 (アポの引き継ぎ・再契約の先) に入れない、人でないアカウント。HubSpot の担当者 ID かメールをカンマ区切りで書く。値はリポジトリに書かない | 誰も外さない | `src/flow/drafts/apo_handover.rs` |
 | `FLOW_LIST_INTAKE_MAX_BYTES` | `31457280` (30 MB) | 受け取るリストのファイルの上限 (バイト)。0・数でない値は既定。口の全体の上限は 32 MB | 既定 | `src/flow/list_intake.rs` |
 | `FLOW_LIST_INTAKE_MAX_ROWS` | `50000` | 受け取るリストの行数の上限。0・数でない値は既定 | 既定 | `src/flow/list_intake.rs` |
 | `FLOW_LIST_INTAKE_ASSIGN` | - | 配る案の設定の JSON。`fs_assignees`・`bpo_assignees` (担当のメールか名前の配列)・`bpo_share_percent` (0〜100。省略すると担当全員の件数を均等にする)・`rules` (配る基準の配列。`industries`・`regions`・`employees_min`・`employees_max`・`team` (`fs` / `bpo`)・`assignees`。上から見て最初に当たったものを使い、条件の無い基準は誤りとして扱う)。人の名前が入るので、値はリポジトリに書かない | 担当なしで件数だけ。読めない JSON なら 500 で断る | `src/flow/list_intake.rs` |

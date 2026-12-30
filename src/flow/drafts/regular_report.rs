@@ -357,13 +357,13 @@ fn fields(
         FlowDraftField {
             label: "面接（取引の累計）".into(),
             current: None,
-            proposed: Some(count_text(facts.interviews, "件")),
+            proposed: Some(count_text(facts, "mensetu", facts.interviews)),
             source: format!("取引の項目（{today} 時点。期間の数ではありません）"),
         },
         FlowDraftField {
             label: "採用（取引の累計）".into(),
             current: None,
-            proposed: Some(count_text(facts.hires, "件")),
+            proposed: Some(count_text(facts, "syoudaku", facts.hires)),
             source: format!("取引の項目（{today} 時点。期間の数ではありません）"),
         },
     ];
@@ -387,10 +387,10 @@ fn fields(
     fields
 }
 
-fn count_text(value: Option<f64>, unit: &str) -> String {
+fn count_text(facts: &DealFacts, property: &str, value: Option<f64>) -> String {
     match value {
-        Some(v) => format!("{} {unit}", v.round()),
-        None => "読めませんでした（取引の項目が空です）".to_string(),
+        Some(v) => format!("{} 件", v.round()),
+        None => facts.missing_text(property).to_string(),
     }
 }
 
@@ -418,11 +418,11 @@ fn body_text(
     ));
     out.push_str(&format!(
         "面接: {}（取引の累計・{today} 時点）\n",
-        count_text(facts.interviews, "件")
+        count_text(facts, "mensetu", facts.interviews)
     ));
     out.push_str(&format!(
         "採用: {}（取引の累計・{today} 時点）\n",
-        count_text(facts.hires, "件")
+        count_text(facts, "syoudaku", facts.hires)
     ));
     out.push_str("媒体の実績（今回の期間にすっぽり入る週だけ）:\n");
     if perf.is_empty() {

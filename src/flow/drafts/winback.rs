@@ -496,7 +496,7 @@ impl Drafter for Winback {
                 },
                 FlowDraftField {
                     label: "コンサル担当".into(),
-                    current: plan.owner_name(consultant.as_deref()),
+                    current: plan.owner_name(hs, consultant.as_deref()).await,
                     proposed: None,
                     source: "取引のコンサル担当".into(),
                 },
@@ -572,6 +572,8 @@ mod tests {
         company_deals_down: bool,
         other_deals: Vec<Value>,
         owners: Vec<Value>,
+        /// 退職者 (archived=true でだけ返る)
+        retired: Vec<Value>,
         calls: Vec<String>,
     }
 
@@ -663,6 +665,22 @@ mod tests {
         Json(json!({"results": s.owners.clone()})).into_response()
     }
 
+    async fn hs_owner(
+        State(st): State<Shared>,
+        Path(id): Path<String>,
+        axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>,
+    ) -> Response {
+        let s = st.lock().unwrap();
+        let list = match q.get("archived").map(String::as_str) {
+            Some("true") => &s.retired,
+            _ => &s.owners,
+        };
+        match list.iter().find(|o| o["id"] == id.as_str()) {
+            Some(o) => Json(o.clone()).into_response(),
+            None => (axum::http::StatusCode::NOT_FOUND, "no").into_response(),
+        }
+    }
+
     async fn start(fake: Fake) -> (Arc<HubSpotClient>, Shared) {
         let st: Shared = Arc::new(Mutex::new(fake));
         let router = Router::new()
@@ -681,6 +699,7 @@ mod tests {
                 post(hs_company_deals),
             )
             .route("/crm/v3/owners", get(hs_owners))
+            .route("/crm/v3/owners/{id}", get(hs_owner))
             .with_state(st.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -741,6 +760,7 @@ mod tests {
                 owner("101", "fs1", "新規営業"),
                 owner("102", "fs2", "新規営業"),
             ],
+            retired: vec![],
             calls: Vec::new(),
         }
     }
@@ -821,6 +841,24 @@ mod tests {
             .url
             .as_deref()
             .is_some_and(|u| u.contains("/record/0-3/2001/")));
+    }
+
+    #[tokio::test]
+    async fn 退職したコンサル担当は番号でなく名前と退職を出す() {
+        for (retired, want) in [
+            (vec![owner("299", "old1", "CS")], "old1 担当（退職）"),
+            // どこにもいなければ番号のまま
+            (vec![], "299"),
+        ] {
+            let mut fake = base_fake();
+            fake.deal["consultant"] = json!("299");
+            fake.retired = retired;
+            let (hs, _st) = start(fake).await;
+            let drafts = DRAFTER.build(&task(), &ctx_with(hs, &[])).await.unwrap();
+            let sheet = find(&drafts, "sheet");
+            let f = sheet.fields.iter().find(|f| f.label == "コンサル担当");
+            assert_eq!(f.unwrap().current.as_deref(), Some(want));
+        }
     }
 
     /// D98: ステージも担当も変えない。候補を見せて、別の一覧へのリンクを付ける

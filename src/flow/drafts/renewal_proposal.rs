@@ -63,13 +63,10 @@ impl Drafter for RenewalProposal {
             let mut warnings = facts.unread.clone();
 
             // 契約期間。読めなければ期間の数えない（推測で埋めない）。
-            let period = match (facts.contract_start, facts.contract_end) {
-                (Some(from), Some(to)) if from <= to => Some((from, to)),
-                _ => {
-                    warnings.push(
-                        "契約開始日か契約満了日が読めなかったため、契約期間の数を数えられません"
-                            .into(),
-                    );
+            let period = match contract_period(&facts) {
+                Ok(period) => Some(period),
+                Err(why) => {
+                    warnings.push(format!("{why}。契約期間の数を数えられません"));
                     None
                 }
             };
@@ -125,7 +122,6 @@ impl Drafter for RenewalProposal {
             let plan = plan_lines(ctx, &applications, &facts, &cost, &per_application, today);
             let body = body_text(
                 &facts,
-                period,
                 &applications,
                 &cost,
                 &per_application,
@@ -157,14 +153,7 @@ impl Drafter for RenewalProposal {
                 kind: FlowDraftKind::Doc,
                 title: "継続の提案の 1 枚".into(),
                 body_text: Some(body),
-                fields: fields(
-                    &facts,
-                    period,
-                    &applications,
-                    &cost,
-                    &per_application,
-                    today,
-                ),
+                fields: fields(&facts, &applications, &cost, &per_application, today),
                 sources,
                 warnings,
                 ..Default::default()
@@ -232,8 +221,8 @@ fn plan_lines(
     let template = template.as_str().unwrap_or_default();
     let values = [
         ("応募", applications.text("件")),
-        ("採用", count_text(facts.hires, "件")),
-        ("面接", count_text(facts.interviews, "件")),
+        ("採用", count_text(facts, "syoudaku", facts.hires)),
+        ("面接", count_text(facts, "mensetu", facts.interviews)),
         ("費用", cost_text(cost)),
         (
             "応募あたり費用",
@@ -265,30 +254,53 @@ fn plan_lines(
     filled
 }
 
-fn count_text(value: Option<f64>, unit: &str) -> String {
+fn count_text(facts: &DealFacts, property: &str, value: Option<f64>) -> String {
     match value {
-        Some(v) => format!("{} {unit}", v.round()),
-        None => "読めませんでした".to_string(),
+        Some(v) => format!("{} 件", v.round()),
+        None => facts.missing_text(property).to_string(),
+    }
+}
+
+fn amount_text(facts: &DealFacts) -> String {
+    match facts.amount {
+        Some(v) => format!("{} 円", v.round()),
+        None => facts.missing_text("amount").to_string(),
     }
 }
 
 fn yen_text(value: Option<i64>) -> String {
     match value {
         Some(v) => format!("{v} 円"),
-        None => "読めませんでした".to_string(),
+        None => "出せません（費用の記録が無いか、読めませんでした）".to_string(),
     }
 }
 
-fn period_text(period: Option<(NaiveDate, NaiveDate)>) -> String {
-    match period {
-        Some((from, to)) => format!("{from} 〜 {to}"),
-        None => "読めませんでした".to_string(),
+/// 契約期間。決まらなければ、その理由（空なのか、読めないのか、前後が逆なのか）。
+fn contract_period(facts: &DealFacts) -> Result<(NaiveDate, NaiveDate), String> {
+    match (facts.contract_start, facts.contract_end) {
+        (Some(from), Some(to)) if from <= to => Ok((from, to)),
+        (Some(from), Some(to)) => Err(format!("契約開始日 {from} が契約満了日 {to} より後です")),
+        (from, to) => Err([
+            ("契約開始日", "contract_start_date", from),
+            ("契約満了日", "contract_expiration_date", to),
+        ]
+        .iter()
+        .filter(|(_, _, day)| day.is_none())
+        .map(|(label, key, _)| format!("{label}が{}", facts.missing_text(key)))
+        .collect::<Vec<_>>()
+        .join("・")),
+    }
+}
+
+fn period_text(facts: &DealFacts) -> String {
+    match contract_period(facts) {
+        Ok((from, to)) => format!("{from} 〜 {to}"),
+        Err(why) => why,
     }
 }
 
 fn fields(
     facts: &DealFacts,
-    period: Option<(NaiveDate, NaiveDate)>,
     applications: &Count,
     cost: &Cost,
     per_application: &Result<i64, String>,
@@ -298,7 +310,7 @@ fn fields(
         FlowDraftField {
             label: "契約期間".into(),
             current: None,
-            proposed: Some(period_text(period)),
+            proposed: Some(period_text(facts)),
             source: "取引の契約開始日・契約満了日".into(),
         },
         FlowDraftField {
@@ -314,13 +326,13 @@ fn fields(
         FlowDraftField {
             label: "採用（取引の累計）".into(),
             current: None,
-            proposed: Some(count_text(facts.hires, "件")),
+            proposed: Some(count_text(facts, "syoudaku", facts.hires)),
             source: format!("取引の項目（{today} 時点。期間の数ではありません）"),
         },
         FlowDraftField {
             label: "面接（取引の累計）".into(),
             current: None,
-            proposed: Some(count_text(facts.interviews, "件")),
+            proposed: Some(count_text(facts, "mensetu", facts.interviews)),
             source: format!("取引の項目（{today} 時点。期間の数ではありません）"),
         },
         FlowDraftField {
@@ -342,10 +354,7 @@ fn fields(
         FlowDraftField {
             label: "いまの金額（提案ではありません）".into(),
             current: None,
-            proposed: Some(match facts.amount {
-                Some(v) => format!("{} 円", v.round()),
-                None => "読めませんでした".to_string(),
-            }),
+            proposed: Some(amount_text(facts)),
             source: "取引の項目".into(),
         },
     ];
@@ -372,7 +381,6 @@ fn fields(
 #[allow(clippy::too_many_arguments)]
 fn body_text(
     facts: &DealFacts,
-    period: Option<(NaiveDate, NaiveDate)>,
     applications: &Count,
     cost: &Cost,
     per_application: &Result<i64, String>,
@@ -382,16 +390,16 @@ fn body_text(
 ) -> String {
     let mut out = String::new();
     out.push_str("継続の提案の材料（1 枚）\n\n");
-    out.push_str(&format!("■ 契約期間\n{}\n\n", period_text(period)));
+    out.push_str(&format!("■ 契約期間\n{}\n\n", period_text(facts)));
     out.push_str("■ 契約期間の費用と成果\n");
     out.push_str(&format!("応募: {}\n", applications.text("件")));
     out.push_str(&format!(
         "採用: {}（取引の累計・{today} 時点）\n",
-        count_text(facts.hires, "件")
+        count_text(facts, "syoudaku", facts.hires)
     ));
     out.push_str(&format!(
         "面接: {}（取引の累計・{today} 時点）\n",
-        count_text(facts.interviews, "件")
+        count_text(facts, "mensetu", facts.interviews)
     ));
     out.push_str(&format!("費用: {}\n", cost_text(cost)));
     for line in &cost.lines {
@@ -420,19 +428,13 @@ fn body_text(
         out.push_str(&format!("{}. {line}\n", index + 1));
     }
     out.push_str("\n■ いまの金額と満了日（提案ではありません）\n");
-    out.push_str(&format!(
-        "金額: {}\n",
-        match facts.amount {
-            Some(v) => format!("{} 円", v.round()),
-            None => "読めませんでした".to_string(),
-        }
-    ));
+    out.push_str(&format!("金額: {}\n", amount_text(facts)));
     out.push_str(&format!(
         "満了日: {}\n",
         facts
             .contract_end
             .map(|d| d.to_string())
-            .unwrap_or_else(|| "読めませんでした".to_string())
+            .unwrap_or_else(|| facts.missing_text("contract_expiration_date").to_string())
     ));
     out
 }
@@ -568,6 +570,7 @@ mod tests {
                 weeks: Some(contract_numbers::Weeks { rows, broken: 0 }),
             }],
             applications: applications.into_iter().collect(),
+            blank: Default::default(),
             unread: Vec::new(),
         }
     }
@@ -580,6 +583,41 @@ mod tests {
             d = d + chrono::Days::new(7);
         }
         out
+    }
+
+    #[test]
+    fn 取引の項目が空のときと読めないときを書き分ける() {
+        let show = |blank: &[&'static str]| {
+            let mut facts = deal_with_cost_weeks(&[]);
+            facts.contract_end = None;
+            facts.blank = blank.iter().copied().collect();
+            let none = Count::unread("理由");
+            let cost = cost(vec![], None);
+            let per = per_application(&cost, &none);
+            let today = day("2026-12-30");
+            let text = body_text(&facts, &none, &cost, &per, "", &[], today);
+            let shown = fields(&facts, &none, &cost, &per, today);
+            (text, shown)
+        };
+        let keys = ["amount", "mensetu", "syoudaku", "contract_expiration_date"];
+        for (blank, want) in [(&keys[..], "入っていません"), (&[], "読めませんでした")]
+        {
+            let (body, fields) = show(blank);
+            for line in [
+                format!("契約満了日が{want}"),
+                format!("採用: {want}"),
+                format!("面接: {want}"),
+                format!("金額: {want}"),
+                format!("満了日: {want}"),
+            ] {
+                assert!(body.contains(&line), "{line} / {body}");
+            }
+            for label in ["採用（取引の累計）", "いまの金額（提案ではありません）"]
+            {
+                let f = fields.iter().find(|f| f.label == label).unwrap();
+                assert_eq!(f.proposed.as_deref(), Some(want), "{label}");
+            }
+        }
     }
 
     #[test]
