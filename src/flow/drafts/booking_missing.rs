@@ -42,6 +42,11 @@ const MAX_LISTED: usize = 10;
 /// 取引から読む項目
 const DEAL_PROPS: [&str; 4] = ["dealname", "pipeline", "dealstage", "createdate"];
 
+/// 計上のパイプラインか (流れの見張り役の J14b の条件 `no_booking_deal` も同じ一覧で見る)
+pub(crate) fn is_accounting(pipeline: &str) -> bool {
+    accounting_name(pipeline).is_some()
+}
+
 fn accounting_name(pipeline: &str) -> Option<&'static str> {
     ACCOUNTING
         .iter()

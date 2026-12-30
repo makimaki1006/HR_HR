@@ -713,11 +713,14 @@ impl FlowState {
                     .refresh_minutes
                     .map(|m| Duration::from_secs(m as u64 * 60))
                     .unwrap_or(cadence);
-                // 周回の間隔ちょうどで読み直せるよう、少し手前で期限にする
-                let due = inner
-                    .records
-                    .get(&rule.rule.id)
-                    .is_none_or(|r| age(now, r.at) + Duration::from_secs(30) >= every);
+                // 周回の間隔ちょうどで読み直せるよう、少し手前で期限にする。
+                // `read_daily_at` の決まりは 1 日 1 回、その時刻を過ぎた最初の周回で読む
+                let due = inner.records.get(&rule.rule.id).is_none_or(|r| {
+                    match rule.rule.daily_read_time() {
+                        Some(t) => daily_read_due(r.at, now, t),
+                        None => age(now, r.at) + Duration::from_secs(30) >= every,
+                    }
+                });
                 if !due && !dirty {
                     continue;
                 }
@@ -852,19 +855,22 @@ impl FlowState {
 
         // HR_HR 側の記録 (使う決まりがあるときだけ、周回ごとに 1 回)
         let mut old_records = false;
-        if rules.iter().any(|r| r.uses_records()) {
+        // 記録を判定に使う決まりがあれば、読めないことを「失敗」にする。
+        // 記録が入った取引を外すだけの決まり (`hide_when_recorded`) は、読めなければ外さずに出すので失敗にしない
+        let need_records = rules.iter().any(|r| r.uses_records());
+        if need_records || rules.iter().any(|r| r.rule.hide_when_recorded.is_some()) {
             match audit {
                 Some(a) => match records::all(a).await {
                     Ok(v) => inner.own_records = Some(v),
                     Err(_) => {
-                        failed = true;
-                        old_records = true;
+                        failed |= need_records;
+                        old_records = need_records;
                         tracing::warn!("flow: HR_HR 側の記録を読めませんでした");
                     }
                 },
                 None => {
-                    failed = true;
-                    old_records = true;
+                    failed |= need_records;
+                    old_records = need_records;
                 }
             }
             if rules.iter().any(|r| r.uses_listing_records()) {
@@ -1037,6 +1043,13 @@ impl FlowState {
             let mut records = rec
                 .map(|r| r.records.clone())
                 .unwrap_or_else(|| empty.clone());
+            // 記録が入った取引には出さない決まり (記録を読めないときは出す)
+            if let (Some(kind), Some(own)) = (&rule.rule.hide_when_recorded, &inner.own_records) {
+                let hidden = recorded_deals(own, kind);
+                if records.iter().any(|r| hidden.contains(r.id.as_str())) {
+                    Arc::make_mut(&mut records).retain(|r| !hidden.contains(r.id.as_str()));
+                }
+            }
             if rule.uses_records() {
                 // 記録が読めないまま「空」とみなすと、間違った「やること」が出る
                 let Some(own) = &inner.own_records else {
@@ -1276,6 +1289,31 @@ pub fn is_carried(t: &FlowTask, go_live: Option<chrono::NaiveDate>) -> bool {
         Err(_) => t.due_on.is_empty(),
     };
     started_before && due_before
+}
+
+/// この記録 (`record:<種類>`) に値が入っている取引
+pub(crate) fn recorded_deals<'a>(
+    own: &'a [super::records::FlowRecordValue],
+    property: &str,
+) -> HashSet<&'a str> {
+    let kind = property
+        .strip_prefix(super::records::PREFIX)
+        .unwrap_or(property);
+    own.iter()
+        .filter(|v| v.kind == kind && !v.value.trim().is_empty())
+        .map(|v| v.deal_id.as_str())
+        .collect()
+}
+
+/// `read_daily_at` の決まりを読み直すか: 今日のその時刻を過ぎていて、最後に読んだのがその時刻より前
+pub(crate) fn daily_read_due(
+    last: DateTime<FixedOffset>,
+    now: DateTime<FixedOffset>,
+    at: chrono::NaiveTime,
+) -> bool {
+    let now = now.with_timezone(&jst()).naive_local();
+    let mark = now.date().and_time(at);
+    now >= mark && last.with_timezone(&jst()).naive_local() < mark
 }
 
 /// 範囲より前の件数を数える決まりか (取り込みの集計と、元の日が過ぎたら消える決まりは数えない)
