@@ -3,16 +3,54 @@ import { describe, expect, it } from "vitest";
 import type { FlowActionStatus } from "../../generated/FlowActionStatus";
 import type { FlowDraft } from "../../generated/FlowDraft";
 import type { FlowDraftGroup } from "../../generated/FlowDraftGroup";
+import type { FlowDraftResponse } from "../../generated/FlowDraftResponse";
+import type { FlowTask } from "../../generated/FlowTask";
 import { DraftCard, safeHref } from "./draftParts";
+
+const task: FlowTask = {
+  key: "TEST1-7001-1",
+  junction: "TEST1",
+  junction_label: "試験",
+  step_from: "前",
+  action: "次",
+  assignee_email: null,
+  assignee_name: null,
+  assignee_missing: true,
+  assignee_source: "fallback",
+  has_draft: true,
+  object_type: "deal",
+  object_id: "7001",
+  title: "合成案件",
+  started_at: "2026-12-16T10:00:00+09:00",
+  due_on: "2026-12-16",
+  overdue_days: 0,
+  count: null,
+  can_mark_done: false,
+  hubspot_url: "",
+  app_url: null,
+};
+
+const response: FlowDraftResponse = {
+  key: task.key,
+  built_at: "2026-12-16T10:00:00.000+09:00",
+  groups: [],
+  records: [],
+  problems: [],
+  viewer_is_owner: true,
+  viewer_can_settle: false,
+};
 
 const draft: FlowDraft = {
   id: "memo",
   kind: "fields",
+  audience: "owner",
   title: "メモの案",
   body_text: null,
   mail: null,
   fields: [],
   sources: [],
+  hidden_sources: 0,
+  files: [],
   warnings: [],
   would_write: [
     {
@@ -33,12 +71,17 @@ const draft: FlowDraft = {
   built_at: "2026-12-16T10:00:00.000+09:00",
 };
 
-function html(d: Partial<FlowDraft>, state?: FlowActionStatus["state"]): string {
+function html(
+  d: Partial<FlowDraft>,
+  state?: FlowActionStatus["state"],
+  more: { response?: Partial<FlowDraftResponse>; action?: Partial<FlowActionStatus> } = {},
+): string {
   const group: FlowDraftGroup = {
     drafter: "sample",
     label: "見本",
     error: null,
     drafts: [],
+    hidden_drafts: 0,
     actions: state
       ? [
           {
@@ -48,6 +91,12 @@ function html(d: Partial<FlowDraft>, state?: FlowActionStatus["state"]): string 
             by: "tester@example.com",
             at: "2026-12-16T01:00:00Z",
             result: "結果の文",
+            choice: null,
+            choice_label: "",
+            settled_by: null,
+            settled_at: null,
+            can_settle: state === "unknown",
+            ...more.action,
           },
         ]
       : [],
@@ -55,9 +104,12 @@ function html(d: Partial<FlowDraft>, state?: FlowActionStatus["state"]): string 
   return renderToStaticMarkup(
     <DraftCard
       draft={{ ...draft, ...d }}
+      task={task}
       group={group}
+      response={{ ...response, ...more.response }}
       busy={false}
       act={() => Promise.resolve()}
+      settle={() => Promise.resolve()}
     />,
   );
 }
@@ -91,6 +143,37 @@ describe("DraftCard", () => {
     });
     expect(h).toContain("HubSpot の取引を開いて替えてください");
     expect(h).not.toContain("この案で書く");
+  });
+
+  it("担当でない人には押す所を出さず、外した根拠の数だけを出す", () => {
+    const h = html({ switch: button, hidden_sources: 2 }, undefined, {
+      response: { viewer_is_owner: false },
+    });
+    expect(h).not.toContain("この案で書く");
+    expect(h).toContain("押せるのは担当の人だけです");
+    expect(h).toContain("根拠 2 件は、担当の人だけが見られます");
+  });
+
+  it("「分からない」の結果を入れる所は、入れられるときの管理者にだけ出す", () => {
+    const admin = { response: { viewer_can_settle: true } };
+    expect(html({ switch: button }, "unknown", admin)).toContain("できていなかった");
+    expect(html({ switch: button }, "unknown")).not.toContain("できていなかった");
+    expect(
+      html({ switch: button }, "unknown", { ...admin, action: { can_settle: false } }),
+    ).not.toContain("できていなかった");
+    expect(html({ switch: button }, "done", admin)).not.toContain("できていなかった");
+  });
+
+  it("ファイルは、見ていた下書きの時刻をつけてダウンロードする", () => {
+    const h = html({ files: [{ name: "架空.csv", kind: "csv", size: 2048 }] });
+    expect(h).toContain("2 KB");
+    expect(h).toContain("draft/file?drafter=sample&amp;draft_id=memo");
+    expect(h).toContain("built_at=2026-12-16T10%3A00%3A00.000%2B09%3A00");
+  });
+
+  it("選んだ案を残して出す", () => {
+    const h = html({}, "done", { action: { choice: 1, choice_label: "担当: 合成担当" } });
+    expect(h).toContain("選んだ案: 担当: 合成担当");
   });
 
   it("候補から選ぶまで押せない", () => {

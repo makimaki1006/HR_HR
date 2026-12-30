@@ -70,6 +70,15 @@ pub struct FlowActionStatus {
     pub at: String,
     /// 結果の短い文 (会議の URL など)
     pub result: String,
+    /// 候補から選んだ番号 (0 から)。候補でなければ null
+    pub choice: Option<u32>,
+    /// 選んだ案の文 (下書きを作り直した後でも、何を選んだかが分かるように)
+    pub choice_label: String,
+    /// 「分からない」の結果を入れた管理者と時刻
+    pub settled_by: Option<String>,
+    pub settled_at: Option<String>,
+    /// いま管理者が結果を入れられる
+    pub can_settle: bool,
 }
 
 /// `POST .../draft/act` の応答。
@@ -140,6 +149,11 @@ fn status_of(r: &Row, now: DateTime<Utc>) -> FlowActionStatus {
         by: text(r, "by_email"),
         at: text(r, "updated_at"),
         result,
+        choice: None,
+        choice_label: String::new(),
+        settled_by: None,
+        settled_at: None,
+        can_settle: false,
     }
 }
 
@@ -319,6 +333,11 @@ where
                 by,
                 at: ts(Utc::now()),
                 result,
+                choice: None,
+                choice_label: String::new(),
+                settled_by: None,
+                settled_at: None,
+                can_settle: false,
             },
             already: false,
         })

@@ -316,13 +316,24 @@ fn time_conditions_hold(
             .prop(property)
             .and_then(parse_hubspot_time)
             .is_none_or(|d| d.date_naive() >= today),
-        Condition::NotAfterStart { property } => r
-            .prop(property)
-            .and_then(parse_hubspot_time)
-            .is_none_or(|d| d <= start),
+        // 日付型の項目 (YYYY-MM-DD) は日で比べ、始まりの日にした架電でも消える
+        Condition::NotAfterStart { property } => {
+            r.prop(property)
+                .is_none_or(|v| match (is_date_only(v), parse_hubspot_time(v)) {
+                    (_, None) => true,
+                    (true, Some(d)) => d.date_naive() < start.date_naive(),
+                    (false, Some(d)) => d <= start,
+                })
+        }
         Condition::NoNewerCompanyDeal => r.newer_company_deal != Some(true),
         _ => true,
     })
+}
+
+/// 日付だけの値 (HubSpot の日付型の項目)
+fn is_date_only(v: &str) -> bool {
+    let v = v.trim();
+    v.len() == 10 && v.as_bytes()[4] == b'-' && v.as_bytes()[7] == b'-'
 }
 
 /// 今のステージに入った日時
@@ -376,7 +387,22 @@ fn visible_from(rule: &ResolvedRule, start: NaiveDate, ctx: &DetectCtx) -> Naive
     }
 }
 
-fn due_of(rule: &ResolvedRule, visible: NaiveDate, ctx: &DetectCtx) -> NaiveDate {
+fn due_of(
+    rule: &ResolvedRule,
+    r: Option<&FlowRecord>,
+    visible: NaiveDate,
+    ctx: &DetectCtx,
+) -> NaiveDate {
+    if let Some(d) = rule
+        .rule
+        .due
+        .property
+        .as_deref()
+        .and_then(|p| r?.prop(p))
+        .and_then(parse_hubspot_time)
+    {
+        return d.date_naive();
+    }
     if rule.rule.due.month_end {
         ctx.cal.month_end_from(visible)
     } else {
@@ -478,7 +504,8 @@ struct Base {
 }
 
 fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectCtx) -> FlowTask {
-    let due = due_of(rule, b.visible, ctx);
+    // 集計の行は代表の記録の項目で期限を決めない
+    let due = due_of(rule, r.filter(|_| b.count.is_none()), b.visible, ctx);
     let (email, name, missing, source) = assignee_of(rule, r, ctx);
     FlowTask {
         key: b.key,
@@ -548,7 +575,10 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         };
         let start_day = start.date_naive();
         if start_day < cutoff {
-            out.out_of_range += 1;
+            // 今日の時点で消える記録 (過ぎた商談など) は、止まっているとは数えない
+            if time_conditions_hold(rule, r, start, today) {
+                out.out_of_range += 1;
+            }
             continue;
         }
         let visible = visible_from(rule, start_day, ctx);

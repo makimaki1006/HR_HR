@@ -18,9 +18,14 @@ export interface DraftViewProps {
   busy: boolean;
   /** 「この案で書く」「作る」。choice は choose が one のときに選んだ番号。 */
   act: (draft: FlowDraft, choice: number | null) => Promise<void>;
-  /** HR_HR 側の記録を入れる（HubSpot には書かない）。入ったら true。 */
+  /** 「分からない」の結果を入れる（管理者だけ。response.viewer_can_settle のとき）。 */
+  settle: (draftId: string, done: boolean, result: string) => Promise<void>;
+  /** HR_HR 側の記録を入れる（HubSpot には書かない。担当と管理者だけ）。入ったら true。 */
   saveRecord: (kind: string, value: string, subId?: string) => Promise<boolean>;
 }
+
+/** 担当でない人に、外したものの代わりに出す文。 */
+export const OWNER_ONLY = "担当の人だけが見られます。";
 
 const EMPTY = "（空）";
 const CHANNEL_LABEL = { slack: "Slack", zoom: "Zoom" } as const;
@@ -56,14 +61,64 @@ export function CopyButton({ text, label }: { text: string; label: string }) {
   );
 }
 
-function ActionNote({ action }: { action: FlowActionStatus }) {
+/** 「分からない」の結果を、管理者が相手の画面で確かめて入れる所。 */
+function SettleBlock({
+  draftId,
+  busy,
+  settle,
+}: {
+  draftId: string;
+  busy: boolean;
+  settle: DraftViewProps["settle"];
+}) {
+  const [result, setResult] = useState("");
+  return (
+    <div className="flow-settle">
+      <p>相手の画面で確かめてから、結果を入れてください。</p>
+      <label>
+        会議の URL など（あれば）
+        <input
+          type="text"
+          value={result}
+          maxLength={500}
+          disabled={busy}
+          onChange={(event) => {
+            setResult(event.currentTarget.value);
+          }}
+        />
+      </label>
+      <button
+        type="button"
+        className="jc-button"
+        disabled={busy}
+        onClick={() => void settle(draftId, true, result)}
+      >
+        できていた
+      </button>
+      <button
+        type="button"
+        className="jc-button"
+        disabled={busy}
+        onClick={() => void settle(draftId, false, "")}
+      >
+        できていなかった（もう一度押せるようにする）
+      </button>
+    </div>
+  );
+}
+
+function ActionNote({ action, canSettle }: { action: FlowActionStatus; canSettle: boolean }) {
   const when = formatDateTimeJst(action.at);
+  const unknown = !action.can_settle
+    ? "できたかどうかを確かめている途中です。10 分ほどたってから作り直すと結果が出ます"
+    : canSettle
+      ? "できたかどうか分かりません"
+      : "できたかどうか分かりません。管理者が確かめて結果を入れるまで、もう一度は押せません";
   const head = {
     reserved: "実行しています",
     done: "済み",
     failed: "できませんでした（何も変わっていません）",
-    unknown:
-      "できたかどうか分かりません。HubSpot などの画面で確かめてください（この画面からはやり直せません）",
+    unknown,
   }[action.state];
   return (
     <p className={`flow-action-note flow-action-${action.state}`} role="status">
@@ -71,7 +126,9 @@ function ActionNote({ action }: { action: FlowActionStatus }) {
       <span>
         {action.by} ・ {when}
       </span>
+      {action.choice_label !== "" && <span>選んだ案: {action.choice_label}</span>}
       {action.result !== "" && <span>{action.result}</span>}
+      {action.settled_by !== null && <span>結果を入れた人: {action.settled_by}</span>}
     </p>
   );
 }
@@ -80,19 +137,20 @@ function ActionNote({ action }: { action: FlowActionStatus }) {
 function ActBlock({
   draft,
   action,
+  response,
   busy,
   act,
+  settle,
 }: {
   draft: FlowDraft;
   action: FlowActionStatus | undefined;
-  busy: boolean;
-  act: DraftViewProps["act"];
-}) {
+} & Pick<DraftViewProps, "response" | "busy" | "act" | "settle">) {
   const [choice, setChoice] = useState<number | null>(null);
   const pick = draft.choose === "one";
   const total = draft.would_write.length + draft.would_send.length;
   if (total === 0) return null;
   const pressable =
+    response.viewer_is_owner &&
     draft.switch?.mode === "button" &&
     (action === undefined || action.state === "failed");
   const name = `flow-choice-${draft.id}`;
@@ -150,7 +208,12 @@ function ActBlock({
           ))}
         </ul>
       )}
-      {action !== undefined && <ActionNote action={action} />}
+      {action !== undefined && (
+        <ActionNote action={action} canSettle={response.viewer_can_settle} />
+      )}
+      {action?.state === "unknown" && action.can_settle && response.viewer_can_settle && (
+        <SettleBlock draftId={draft.id} busy={busy} settle={settle} />
+      )}
       {pressable ? (
         <button
           type="button"
@@ -167,7 +230,9 @@ function ActBlock({
               ? "取引の担当は、この画面からは替えられません。HubSpot の取引を開いて替えてください。"
               : draft.switch?.mode === "auto"
                 ? "自動で実行する設定です。"
-                : "いまは見るだけの設定です。書き込みも送信もしません。"}
+                : draft.switch?.mode === "button"
+                  ? "押せるのは担当の人だけです。"
+                  : "いまは見るだけの設定です。書き込みも送信もしません。"}
           </p>
         )
       )}
@@ -175,13 +240,35 @@ function ActBlock({
   );
 }
 
+function sizeText(bytes: number): string {
+  return bytes < 1024 * 1024
+    ? `${String(Math.max(1, Math.round(bytes / 1024)))} KB`
+    : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+/** ファイルのダウンロードの URL（見ていた下書きと違えば、サーバーが断る）。 */
+function fileHref(taskKey: string, drafter: string, draft: FlowDraft, name: string): string {
+  const query = new URLSearchParams({
+    drafter,
+    draft_id: draft.id,
+    name,
+    built_at: draft.built_at,
+  });
+  return `/api/flow/tasks/${encodeURIComponent(taskKey)}/draft/file?${query.toString()}`;
+}
+
 /** 下書き 1 つ。 */
 export function DraftCard({
   draft,
+  task,
   group,
+  response,
   busy,
   act,
-}: Pick<DraftViewProps, "group" | "busy" | "act"> & { draft: FlowDraft }) {
+  settle,
+}: Pick<DraftViewProps, "task" | "group" | "response" | "busy" | "act" | "settle"> & {
+  draft: FlowDraft;
+}) {
   const action = group.actions.find((a) => a.draft_id === draft.id);
   return (
     <section className="flow-draft" aria-label={draft.title}>
@@ -241,7 +328,31 @@ export function DraftCard({
           <CopyButton text={draft.body_text} label="本文をコピー" />
         </>
       )}
-      <ActBlock draft={draft} action={action} busy={busy} act={act} />
+      {draft.files.length > 0 && (
+        <ul className="flow-files" aria-label="ファイル">
+          {draft.files.map((f) => (
+            <li key={f.name}>
+              <a href={fileHref(task.key, group.drafter, draft, f.name)} download={f.name}>
+                {f.name}
+              </a>{" "}
+              <small>{sizeText(f.size)}</small>
+            </li>
+          ))}
+        </ul>
+      )}
+      <ActBlock
+        draft={draft}
+        action={action}
+        response={response}
+        busy={busy}
+        act={act}
+        settle={settle}
+      />
+      {draft.hidden_sources > 0 && (
+        <p className="flow-off">
+          根拠 {draft.hidden_sources} 件は、{OWNER_ONLY}
+        </p>
+      )}
       {draft.sources.length > 0 && (
         <details className="flow-sources">
           <summary>根拠（{draft.sources.length}）</summary>
