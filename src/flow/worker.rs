@@ -923,7 +923,8 @@ impl FlowState {
                 todo.sort();
                 let room = CYCLE_SEARCH_BUDGET.saturating_sub(stats.searches) as usize;
                 // 動かし始める日が窓の中にある間は、1 人を 2 回の Search で数える (新しい分と前からの分)
-                let per_owner = match cfg.go_live_date {
+                let split = super::detect::carry_split_day(rule, cfg.go_live_date, &cal);
+                let per_owner = match split {
                     Some(g)
                         if g > today - chrono::Duration::days(rule.rule.lookback(&cfg) as i64) =>
                     {
@@ -944,7 +945,7 @@ impl FlowState {
                         cfg.lookback_days,
                         &prop,
                         &id,
-                        cfg.go_live_date,
+                        split,
                         &mut s,
                     )
                     .await;

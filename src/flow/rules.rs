@@ -473,6 +473,10 @@ pub struct Rule {
     /// 案件管理・CRM のページ (`/app/` で始める。`{id}` を取引・応募の ID に置き換える)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_url: Option<String>,
+    /// この日付の項目 (商談日など) が動かし始める日 (`go_live_date`) 以降なら、始まりと期限がその日より前でも
+    /// 前から残っているものに畳まずに出し、期限は動かし始める日に直して見せる (D116)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_if_on_or_after_go_live: Option<String>,
 }
 
 impl Rule {
@@ -958,6 +962,7 @@ impl ResolvedRule {
             out.insert(CURRENT_STAGE_ENTERED.into());
         }
         out.extend(self.rule.due.property.clone());
+        out.extend(self.rule.keep_if_on_or_after_go_live.clone());
         for c in &self.rule.conditions {
             out.extend(c.properties().into_iter().map(String::from));
         }

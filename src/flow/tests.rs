@@ -643,6 +643,112 @@ fn 動かし始める前からの分は担当ごとに分けて残し_期限切�
     assert!(!super::worker::is_carried(&out.tasks[0], run.go_live));
 }
 
+#[test]
+fn まとめた行は中の1件ごとに期限で分け_境目は期限が動かし始める日以降になる最初の始まりの日() {
+    let mut run = Run::new();
+    let g = NaiveDate::from_ymd_opt(2027, 1, 4).unwrap();
+    run.go_live = Some(g);
+    // J04 は付け替えから 5 営業日で出て、期限はその 5 営業日後。12/15 に付いた分の期限は 1/4 (年末年始の休みをまたぐ)。
+    // 12/14 に付いた分の期限は 12/28
+    let split = super::detect::carry_split_day(run.rule("J04"), run.go_live, &run.cal);
+    assert_eq!(split, NaiveDate::from_ymd_opt(2026, 12, 15));
+    assert_eq!(
+        super::detect::carry_split_day(run.rule("J04"), None, &run.cal),
+        None
+    );
+    // 同じ担当に、12/01 に付いた取引と 12/16 に付いた取引
+    let recs = [
+        unworked("1", "301", "2026-12-01T01:00:00Z", ""),
+        unworked("2", "301", "2026-12-16T01:00:00Z", ""),
+    ];
+    let out = run.at("J04", "2026-12-28T10:00:00+09:00", &recs);
+    let old = out
+        .tasks
+        .iter()
+        .find(|t| t.key == "J04:owner:301:before")
+        .expect("12/01 の分は畳む");
+    assert_eq!(old.count, Some(1));
+    assert!(super::worker::is_carried(old, run.go_live));
+    let new = out
+        .tasks
+        .iter()
+        .find(|t| t.key == "J04:owner:301")
+        .expect("12/16 の分は普通の行");
+    assert_eq!(new.count, Some(1));
+    assert!(!super::worker::is_carried(new, run.go_live));
+    // 期限 (1/6) を過ぎれば期限切れに数える
+    let out = run.at("J04", "2027-01-07T10:00:00+09:00", &recs);
+    let new = out.tasks.iter().find(|t| t.key == "J04:owner:301").unwrap();
+    assert!(new.overdue_days > 0, "{new:?}");
+    // 境目の前の日 (12/14) に付いた分は畳み、境目の日 (12/15) に付いた分は畳まない
+    let edge = [
+        unworked("3", "102", "2026-12-14T01:00:00Z", ""),
+        unworked("4", "201", "2026-12-15T01:00:00Z", ""),
+    ];
+    let out = run.at("J04", "2026-12-28T10:00:00+09:00", &edge);
+    assert!(
+        out.tasks.iter().any(|t| t.key == "J04:owner:102:before"),
+        "{:?}",
+        out.tasks
+    );
+    assert!(
+        out.tasks.iter().any(|t| t.key == "J04:owner:201"),
+        "{:?}",
+        out.tasks
+    );
+}
+
+#[test]
+fn 商談日が動かし始める日以降の前確は畳まず_期限を動かし始める日に直す() {
+    let mut run = Run::new();
+    run.go_live = Some(NaiveDate::from_ymd_opt(2027, 1, 4).unwrap());
+    // 1/4 (月) の商談の前確は 12/28 に始まり期限も 12/28 だが、商談が 1/4 なので畳まない (D116)
+    let recs = [meeting("21", SHO, "52035886", "2027-01-04T05:00:00Z")];
+    let out = run.at("J07", "2027-01-04T08:00:00+09:00", &recs);
+    assert_eq!(out.tasks.len(), 1, "{:?}", out.tasks);
+    let t = &out.tasks[0];
+    assert_eq!(t.started_at, "2026-12-28T00:00:00+09:00");
+    assert_eq!(t.due_on, "2027-01-04");
+    assert_eq!(t.overdue_days, 0);
+    assert!(!t.key.ends_with(super::detect::CARRIED_SUFFIX));
+    assert!(!super::worker::is_carried(t, run.go_live));
+    // 商談日が動かし始める日より前なら、今までどおり畳む
+    let recs = [meeting("22", SHO, "52035886", "2026-12-28T05:00:00Z")];
+    let out = run.at("J07", "2026-12-25T10:00:00+09:00", &recs);
+    assert_eq!(out.tasks.len(), 1, "{:?}", out.tasks);
+    assert!(super::worker::is_carried(&out.tasks[0], run.go_live));
+    // J06b も同じ: 12/15 に受け取ったアポでも、商談が 1/4 以降なら出し、期限は 1/4
+    let mut apo = rec(
+        "23",
+        BPO,
+        "1095457875",
+        &[
+            ("hubspot_owner_id", "101"),
+            ("bpo_26", "301"),
+            (&entered("1095457875"), "2026-12-15T03:00:00Z"),
+            ("scheduled_business_meeting_date", "2027-01-05T05:00:00Z"),
+        ],
+    );
+    let out = run.at(
+        "J06b",
+        "2027-01-04T08:00:00+09:00",
+        std::slice::from_ref(&apo),
+    );
+    assert_eq!(out.tasks.len(), 1, "{:?}", out.tasks);
+    assert_eq!(out.tasks[0].due_on, "2027-01-04");
+    assert!(!super::worker::is_carried(&out.tasks[0], run.go_live));
+    // 商談日が前なら畳む
+    apo.props.insert(
+        "scheduled_business_meeting_date".into(),
+        "2026-12-25T05:00:00Z".into(),
+    );
+    let out = run.at("J06b", "2027-01-04T08:00:00+09:00", &[apo]);
+    assert!(out
+        .tasks
+        .iter()
+        .all(|t| super::worker::is_carried(t, run.go_live)));
+}
+
 fn unworked(id: &str, owner: &str, assigned: &str, last_call: &str) -> FlowRecord {
     rec(
         id,
