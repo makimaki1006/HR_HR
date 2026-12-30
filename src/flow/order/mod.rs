@@ -1,0 +1,205 @@
+//! 組 4（受注・経理。D05）の純粋な部品。
+//!
+//! 値の一覧を受け取り、会計ソフトのファイルの中身・請求書の下書き・入金を照らした結果を返す。
+//! 読み取りの口（HubSpot・シート・明細）と画面への登録は 2-0 の後。**ここでは何も読み書きしない・送らない。**
+//!
+//! - [`accounting_file`]: 計上待ち・計上済の取引 → 会計ソフト取り込み用の CSV
+//! - [`billing`]: 請求書の下書き・未入金の一覧・顧客あての文面
+//! - [`payments`]: 入金の明細と請求の照らし
+//!
+//! お金の計算は全部このファイルの [`MoneySettings`] を通す（整数の円。端数の決まりは 1 か所）。
+
+pub mod accounting_file;
+pub mod billing;
+pub mod payments;
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// 金額（整数の円）。小数も銭も使わない。
+pub type Yen = i64;
+
+/// 端数の決まり（**仮**）。税額のように割り切れない計算は全部ここを通す。
+///
+/// 仕様（作る順番.md 4-3・4-4）に決まりが無かったので、切り捨てを既定にした。
+/// 経理に見せた後に変えるときは、この 1 か所だけ直す。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rounding {
+    /// 切り捨て（仮の既定）
+    #[default]
+    Floor,
+    /// 四捨五入
+    HalfUp,
+    /// 切り上げ
+    Ceil,
+}
+
+/// 税区分 1 つ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaxClass {
+    /// 会計ソフトに渡す税区分の名前（正式名称か省略名。**仮**。経理に見せてから直す）
+    pub name: String,
+    /// 税率（万分率。10% = 1000、8% = 800）。0 は税額なし
+    #[serde(default)]
+    pub rate_bp: u32,
+}
+
+impl TaxClass {
+    pub fn new(name: &str, rate_bp: u32) -> Self {
+        Self {
+            name: name.to_string(),
+            rate_bp,
+        }
+    }
+}
+
+/// お金の設定（1 か所）。税額・端数はここだけを通す。
+///
+/// HubSpot の税区分の項目名は確かめていないので、読み取り側が取引の税区分をこの表のキーに写して渡す
+/// （キーが空・未登録のときは `default_tax_class`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MoneySettings {
+    /// 端数の決まり（仮）
+    pub rounding: Rounding,
+    /// 税区分（キー → 名前と税率）
+    pub tax_classes: BTreeMap<String, TaxClass>,
+    /// 取引の税区分が空のときに使うキー
+    pub default_tax_class: String,
+}
+
+impl Default for MoneySettings {
+    /// 仮の既定（10% の課税売上 1 つだけ）。税区分の名前は MF の画面の「正式名称」か「省略名」に
+    /// 合わせる必要があるが、経理の設定を見ていないので仮。
+    fn default() -> Self {
+        let mut tax_classes = BTreeMap::new();
+        tax_classes.insert("taxable_10".to_string(), TaxClass::new("課税売上10%", 1000));
+        Self {
+            rounding: Rounding::Floor,
+            tax_classes,
+            default_tax_class: "taxable_10".to_string(),
+        }
+    }
+}
+
+impl MoneySettings {
+    /// 取引の税区分から設定を引く。空なら既定のキー。未登録なら None（呼び出し側で止める）
+    pub fn class(&self, key: &str) -> Option<&TaxClass> {
+        let k = key.trim();
+        let k = if k.is_empty() {
+            self.default_tax_class.as_str()
+        } else {
+            k
+        };
+        self.tax_classes.get(k)
+    }
+
+    /// 税込金額に含まれる消費税額（`inclusive * rate / (10000 + rate)`）
+    pub fn tax_in_inclusive(&self, inclusive: Yen, rate_bp: u32) -> Yen {
+        if rate_bp == 0 {
+            return 0;
+        }
+        self.div(
+            inclusive as i128 * rate_bp as i128,
+            10_000 + rate_bp as i128,
+        )
+    }
+
+    /// 税抜金額に掛かる消費税額（`exclusive * rate / 10000`）
+    pub fn tax_on_exclusive(&self, exclusive: Yen, rate_bp: u32) -> Yen {
+        if rate_bp == 0 {
+            return 0;
+        }
+        self.div(exclusive as i128 * rate_bp as i128, 10_000)
+    }
+
+    /// 税込金額から税抜金額を出す
+    pub fn exclusive_of(&self, inclusive: Yen, rate_bp: u32) -> Yen {
+        inclusive - self.tax_in_inclusive(inclusive, rate_bp)
+    }
+
+    /// 割り算の結果を端数の決まりで丸める（負の値は符号を保ったまま）
+    fn div(&self, num: i128, den: i128) -> Yen {
+        if den == 0 {
+            return 0;
+        }
+        let neg = (num < 0) != (den < 0);
+        let (n, d) = (num.abs(), den.abs());
+        let (q, r) = (n / d, n % d);
+        let up = match self.rounding {
+            Rounding::Floor => false,
+            Rounding::HalfUp => r * 2 >= d,
+            Rounding::Ceil => r > 0,
+        };
+        let v = if up { q + 1 } else { q };
+        (if neg { -v } else { v }) as Yen
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 税額は整数の円で_端数は切り捨てが既定() {
+        let m = MoneySettings::default();
+        // 108,000 円（税込）= 98,181 円 + 9,819 円。端数は切り捨て
+        assert_eq!(m.tax_in_inclusive(108_000, 1000), 9_818);
+        assert_eq!(m.exclusive_of(108_000, 1000), 98_182);
+        // 税抜 100,000 円 → 10,000 円
+        assert_eq!(m.tax_on_exclusive(100_000, 1000), 10_000);
+        // 8%
+        assert_eq!(m.tax_on_exclusive(100_000, 800), 8_000);
+        // 税率 0（非課税・対象外）
+        assert_eq!(m.tax_in_inclusive(108_000, 0), 0);
+        assert_eq!(m.tax_on_exclusive(108_000, 0), 0);
+    }
+
+    #[test]
+    fn 端数の決まりは設定だけで変わる() {
+        let base = MoneySettings::default();
+        let half_up = MoneySettings {
+            rounding: Rounding::HalfUp,
+            ..base.clone()
+        };
+        let ceil = MoneySettings {
+            rounding: Rounding::Ceil,
+            ..base.clone()
+        };
+        // 108,000 * 1000 / 11000 = 9818.18...
+        assert_eq!(base.tax_in_inclusive(108_000, 1000), 9_818);
+        assert_eq!(half_up.tax_in_inclusive(108_000, 1000), 9_818);
+        assert_eq!(ceil.tax_in_inclusive(108_000, 1000), 9_819);
+        // 端数が出ない値は、どの決まりでも同じ
+        assert_eq!(half_up.tax_on_exclusive(100_000, 1000), 10_000);
+        assert_eq!(ceil.tax_on_exclusive(100_000, 1000), 10_000);
+    }
+
+    #[test]
+    fn 負の金額でも符号を保つ() {
+        let m = MoneySettings::default();
+        assert_eq!(m.tax_in_inclusive(-108_000, 1000), -9_818);
+    }
+
+    #[test]
+    fn 税区分は空なら既定_未登録ならなし() {
+        let m = MoneySettings::default();
+        assert_eq!(m.class("").map(|c| c.name.as_str()), Some("課税売上10%"));
+        assert_eq!(m.class("taxable_10").map(|c| c.rate_bp), Some(1000));
+        assert!(m.class("taxable_8").is_none());
+    }
+
+    #[test]
+    fn 設定は_json_で往復できる() {
+        let m = MoneySettings::default();
+        let json = serde_json::to_string(&m).unwrap();
+        let back: MoneySettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(m, back);
+        // 何も書かないときは既定
+        let empty: MoneySettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, MoneySettings::default());
+    }
+}
