@@ -210,7 +210,10 @@ pub(crate) struct DealCard {
     pub(crate) minutes_date: Option<String>,
     /// 議事についての説明（「議事が無い」、議事の後に議事の無い MTG があること）。
     pub(crate) minutes_note: String,
+    /// 決まったこと（担当と管理者でない人には空。[`hide_promises`]）。
     pub(crate) items: Vec<Item>,
+    /// 決まったことを外したときの件数（担当と管理者でない人だけ。予定を書いただけの文は数えない）。
+    pub(crate) hidden_items: Option<usize>,
     /// 最後の MTG（無ければ直近 30 日）からのメール（件名だけ）。
     pub(crate) mails: Vec<MailRef>,
     /// 出さなかった応募の報告のメールの数。
@@ -1920,6 +1923,7 @@ pub(crate) fn card(
         minutes_date,
         minutes_note,
         items,
+        hidden_items: None,
         mails,
         applicant_mails,
         unsummarized_calls,
@@ -2757,6 +2761,70 @@ pub(crate) fn hide_mail_subjects(card: &mut DealCard) {
                     .into_owned();
             }
         }
+    }
+}
+
+/// 決まったこと（議事の約束の文・発言の引用・電話の要約の「次にやること」と、その根拠）を外し、件数だけを残す。
+/// 中身は、その案件の担当と管理者だけに返す（D146。「やること」の約束の行と同じ形）。
+pub(crate) fn hide_promises(card: &mut DealCard) {
+    let n = card.items.iter().filter(|i| !i.event).count();
+    card.items.clear();
+    card.hidden_items = Some(n);
+}
+
+/// 議事の約束・電話の「次にやること」・予定だけの文・メールが 1 つずつのカード（人・取引は作り物）。
+#[cfg(test)]
+pub(crate) fn sample_card(id: &str) -> DealCard {
+    let item = |from, text: &str, event| Item {
+        from,
+        said_on: "2026-12-10".into(),
+        text: text.into(),
+        who: Who::Ours,
+        who_raw: String::new(),
+        due: None,
+        due_raw: String::new(),
+        due_next_mtg: false,
+        overdue: false,
+        state: ItemState::Check,
+        evidence: None,
+        quote: (from == ItemFrom::Minutes).then(|| "架空の発言".into()),
+        basis: (from == ItemFrom::Call).then(|| "架空の要約".into()),
+        link: None,
+        link_label: String::new(),
+        stale: None,
+        limit: None,
+        event,
+        old: false,
+        mark: String::new(),
+    };
+    DealCard {
+        deal_id: id.into(),
+        deal_name: String::new(),
+        company: String::new(),
+        owner_name: String::new(),
+        hubspot_url: String::new(),
+        page_url: String::new(),
+        upcoming: vec![],
+        last_mtg: None,
+        minutes_date: Some("2026-12-10".into()),
+        minutes_note: String::new(),
+        items: vec![
+            item(ItemFrom::Minutes, "架空の約束", false),
+            item(ItemFrom::Call, "架空の次の一手", false),
+            item(ItemFrom::Minutes, "25日10時に打ち合わせ", true),
+        ],
+        hidden_items: None,
+        mails: vec![MailRef {
+            date: "2026-12-11".into(),
+            direction: "sent".into(),
+            kind: "MTG実施".into(),
+            subject: "架空の件名".into(),
+            subject_hidden: false,
+            link: None,
+        }],
+        applicant_mails: 0,
+        unsummarized_calls: vec![],
+        unsummarized_count: 0,
     }
 }
 

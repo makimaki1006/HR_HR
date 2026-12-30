@@ -1014,6 +1014,7 @@ fn deal_card(
         minutes_date: (!items.is_empty()).then(|| "2026-12-11".into()),
         minutes_note: String::new(),
         items,
+        hidden_items: None,
         mails: vec![],
         applicant_mails: 0,
         unsummarized_calls: vec![],
@@ -3248,6 +3249,34 @@ async fn an_unconfirmed_manager_is_told_to_the_owner() {
             got.contains("ユニットの所属を読めないため、本人の案件だけ"),
             "{got}"
         );
+    }
+}
+
+/// マネージャーの MTG の欄は件数だけ。約束の文・発言の引用・電話の要約は載せない (D146)。
+#[test]
+fn manager_mtg_lines_have_counts_only() {
+    let (day, now) = (d(DAY), jst("2026-12-25T08:45"));
+    let mut got = collected();
+    got.units = Some(crate::flow::units::Units::for_test(
+        &[(CS_A, "A"), (CS_B, "A")],
+        &[("A", MGR)],
+        &[],
+    ));
+    for card in &mut got.mtg.as_mut().unwrap().cards {
+        for i in &mut card.items {
+            i.quote = Some("架空の発言".into());
+            i.basis = Some("架空の要約".into());
+        }
+    }
+    let who = got.who(Role::Manager, MGR).unwrap();
+    let reads = got.reads_for(day, now, &who, MGR);
+    let text = compose(Role::Manager, &reads, &store::Before::default())
+        .0
+        .unwrap();
+    assert!(text.contains("弊社の作業 1 件"), "{text}");
+    for hidden in ["写真を 3 枚送る", "へ連絡する", "架空の発言", "架空の要約"]
+    {
+        assert!(!text.contains(hidden), "{hidden}: {text}");
     }
 }
 

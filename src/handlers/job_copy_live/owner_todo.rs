@@ -246,6 +246,16 @@ pub(super) async fn set_snapshot_for_test(
         }),
     ));
 }
+/// 手元の一覧の取引に、取引の担当者を入れる。
+#[cfg(test)]
+pub(super) async fn set_deal_owner_for_test(service: &JobReadService, deal: &str, owner: &str) {
+    let mut state = service.owner_todo.state.lock().await;
+    let (at, snapshot) = state.snapshot.take().expect("snapshot");
+    let mut snapshot = Snapshot::clone(&snapshot);
+    let assignment = &mut snapshot.deals.get_mut(deal).expect("deal").assignment;
+    assignment.hubspot_owner_id = Some(owner.into());
+    state.snapshot = Some((at, Arc::new(snapshot)));
+}
 /// 初回も待たない。取得中は UI が集計中と表示し、次回の要求で結果を読む。
 pub(super) async fn view(service: &JobReadService) -> View {
     view_inner(service, false).await
