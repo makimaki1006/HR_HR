@@ -84,6 +84,7 @@ mod todo_signals;
 pub mod transfer;
 mod unlinked_mtg;
 mod weekly_benchmark;
+mod weekly_review;
 
 #[derive(Debug)]
 pub struct ReadError(pub(super) StatusCode, pub(super) &'static str);
@@ -2387,6 +2388,7 @@ fn router_with_index(state: Option<&Arc<AppState>>) -> Router<Arc<AppState>> {
         .merge(proactive_page::router())
         .merge(fix_from_mtg::router())
         .merge(mtg_reminder::router())
+        .merge(weekly_review::router())
         .layer(Extension(access))
 }
 

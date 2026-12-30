@@ -681,3 +681,60 @@ async fn mark_newer_company_deals(
     }
     Ok(())
 }
+
+/// 求人ごとの記録が、対象の求人の全部にそろっている取引。
+/// 対象 = 取引に結び付いた求人 (0-420) のうち、公開が終わっていないもの。終わった求人に記録が無くてもよい
+pub async fn complete_listing_records(
+    client: &HubSpotClient,
+    recorded: &HashMap<&str, std::collections::HashSet<&str>>,
+    stats: &mut ReadStats,
+) -> Result<std::collections::HashSet<String>, HubSpotError> {
+    const ENDED: &str = "公開終了";
+    if recorded.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut deals: Vec<String> = recorded.keys().map(|d| d.to_string()).collect();
+    deals.sort();
+    stats.other_calls += deals.len().div_ceil(500) as u32;
+    let linked = client
+        .batch_association_ids_complete("deals", "0-420", &deals)
+        .await?;
+    // 記録の無い求人だけ、公開が終わっているかを読む
+    let missing = |deal: &str| -> Vec<String> {
+        let has = recorded.get(deal);
+        linked
+            .get(deal)
+            .into_iter()
+            .flatten()
+            .filter(|l| !has.is_some_and(|h| h.contains(l.as_str())))
+            .cloned()
+            .collect()
+    };
+    let mut ids: Vec<String> = deals.iter().flat_map(|d| missing(d)).collect();
+    ids.sort();
+    ids.dedup();
+    let mut ended = std::collections::HashSet::new();
+    if !ids.is_empty() {
+        stats.other_calls += ids.len().div_ceil(100) as u32;
+        for r in client
+            .batch_read("0-420", &ids, &["kyuujin_status"])
+            .await?
+        {
+            if r.properties
+                .get("kyuujin_status")
+                .cloned()
+                .flatten()
+                .as_deref()
+                == Some(ENDED)
+            {
+                ended.insert(r.id);
+            }
+        }
+    }
+    Ok(deals
+        .into_iter()
+        // 求人が 1 件も結び付いていない取引は、そろったとは言えない
+        .filter(|d| linked.get(d).is_some_and(|l| !l.is_empty()))
+        .filter(|d| missing(d).iter().all(|l| ended.contains(l)))
+        .collect())
+}

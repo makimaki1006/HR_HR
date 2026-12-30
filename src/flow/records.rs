@@ -4,7 +4,7 @@
 //! (`"date": {"from": "property", "property": "record:first_mtg_date"}`) にも、条件 (`empty` / `not_empty` など) にも使える。
 //! 周回が記録を取引の値に混ぜる ([`attach`]) ので、判定の側は HubSpot の項目と同じに扱う。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -88,7 +88,7 @@ pub async fn of_deal(audit: &AuditDb, deal_id: &str) -> Result<Vec<FlowRecordVal
     let deal_id = deal_id.to_string();
     blocking(audit, move |t| {
         t.query(
-            "SELECT deal_id, kind, sub_id, value, by_email, at FROM flow_records WHERE deal_id = ?1 ORDER BY kind, sub_id",
+            "SELECT deal_id, kind, sub_id, value, by_email, at FROM flow_records WHERE deal_id = ?1 AND value <> '' ORDER BY kind, sub_id",
             &[&deal_id],
         )
         .map(|rows| rows.into_iter().map(row).collect())
@@ -100,7 +100,7 @@ pub async fn of_deal(audit: &AuditDb, deal_id: &str) -> Result<Vec<FlowRecordVal
 pub async fn all(audit: &AuditDb) -> Result<Vec<FlowRecordValue>, String> {
     blocking(audit, |t| {
         t.query(
-            "SELECT deal_id, kind, sub_id, value, by_email, at FROM flow_records",
+            "SELECT deal_id, kind, sub_id, value, by_email, at FROM flow_records WHERE value <> ''",
             &[],
         )
         .map(|rows| rows.into_iter().map(row).collect())
@@ -108,18 +108,15 @@ pub async fn all(audit: &AuditDb) -> Result<Vec<FlowRecordValue>, String> {
     .await
 }
 
-/// 記録を入れる (空の値なら消す)。
-/// 書き換えるたびに、前と後の値を `activity_logs` に 1 行残す
-pub async fn save(
-    audit: &AuditDb,
+/// 記録の形を確かめる (人に見せる文を返す)
+pub fn validate(
     deal_id: &str,
     kind_name: &str,
     sub_id: &str,
     value: &str,
-    who: &Who,
-) -> Result<(), SaveError> {
-    let value = value.trim();
+) -> Result<&'static RecordKind, SaveError> {
     let bad = |m: &str| Err(SaveError::Invalid(m.into()));
+    let value = value.trim();
     let Some(k) = kind(kind_name) else {
         return bad("この種類の記録はありません");
     };
@@ -132,39 +129,48 @@ pub async fn save(
     if !value.is_empty() && !(k.check)(value) {
         return bad("日付は YYYY-MM-DD で入れてください");
     }
-    let (deal, sub, value, who, a) = (
+    Ok(k)
+}
+
+/// 記録を入れる (空の値なら取り消す。行は空の値で残し、だれがいつ取り消したかを残す)。
+///
+/// - `base` は画面で見ていた値 (無ければ空)。今の値と違えば [`SaveError::Conflict`] で、書かない
+/// - 前と後の値を `activity_logs` に先に 1 行残す。残せなければ何も変えない
+pub async fn save(
+    audit: &AuditDb,
+    deal_id: &str,
+    kind_name: &str,
+    sub_id: &str,
+    value: &str,
+    base: Option<&str>,
+    who: &Who,
+) -> Result<(), SaveError> {
+    let kind = validate(deal_id, kind_name, sub_id, value)?.kind;
+    let (deal, sub, value, base, who, a) = (
         deal_id.to_string(),
         sub_id.to_string(),
-        value.to_string(),
+        value.trim().to_string(),
+        base.map(|b| b.trim().to_string()),
         who.clone(),
         audit.clone(),
     );
-    let kind = k.kind;
-    blocking(audit, move |t| {
+    let saved = blocking(audit, move |t| {
         let before = t
             .query(
                 "SELECT value FROM flow_records WHERE deal_id = ?1 AND kind = ?2 AND sub_id = ?3",
                 &[&deal, &kind, &sub],
             )?
             .first()
-            .and_then(|r| r.get("value").and_then(Value::as_str).map(String::from));
-        if before.as_deref().unwrap_or("") == value {
-            return Ok(());
+            .and_then(|r| r.get("value").and_then(Value::as_str).map(String::from))
+            .unwrap_or_default();
+        if before == value {
+            return Ok(true);
         }
-        if value.is_empty() {
-            t.execute(
-                "DELETE FROM flow_records WHERE deal_id = ?1 AND kind = ?2 AND sub_id = ?3",
-                &[&deal, &kind, &sub],
-            )?;
-        } else {
-            t.execute(
-                "INSERT INTO flow_records (deal_id, kind, sub_id, value, by_email, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-                 ON CONFLICT(deal_id, kind, sub_id) DO UPDATE SET value = excluded.value, by_email = excluded.by_email, at = excluded.at",
-                &[&deal, &kind, &sub, &value, &who.email, &crate::audit::now_iso8601()],
-            )?;
+        if base.is_some_and(|b| b != before) {
+            return Ok(false);
         }
         let meta = json!({ "kind": kind, "sub_id": sub, "before": before, "after": value }).to_string();
-        crate::audit::dao::insert_activity(
+        if !crate::audit::dao::insert_activity(
             &a,
             &who.account_id,
             &who.session_id,
@@ -172,11 +178,25 @@ pub async fn save(
             "deal",
             &deal,
             &meta,
-        );
-        Ok(())
+        ) {
+            return Err("activity".into());
+        }
+        // 読んでから書くまでの間に別の人が変えていたら書かない
+        t.query(
+            "INSERT INTO flow_records (deal_id, kind, sub_id, value, by_email, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT(deal_id, kind, sub_id) DO UPDATE SET value = excluded.value, by_email = excluded.by_email, at = excluded.at \
+             WHERE flow_records.value = ?7 RETURNING value",
+            &[&deal, &kind, &sub, &value, &who.email, &crate::audit::now_iso8601(), &before],
+        )
+        .map(|r| !r.is_empty())
     })
     .await
-    .map_err(SaveError::Unavailable)
+    .map_err(SaveError::Unavailable)?;
+    if saved {
+        Ok(())
+    } else {
+        Err(SaveError::Conflict)
+    }
 }
 
 /// 入れた人
@@ -215,11 +235,29 @@ impl Who {
 pub enum SaveError {
     /// 入力の誤り (人に見せる文)
     Invalid(String),
+    /// 見ていた値と今の値が違う (ほかの人が変えた)
+    Conflict,
     Unavailable(String),
 }
 
-/// 記録を取引の値に混ぜる (`record:<種類>`)。求人ごとの記録は、一番新しい日を使う。前に混ぜた値は消してから入れる
-pub fn attach(records: &mut [FlowRecord], values: &[FlowRecordValue]) {
+/// 求人ごとの記録がある取引と、記録のある求人 (取引 → 求人)
+pub fn listings_with_records(values: &[FlowRecordValue]) -> HashMap<&str, HashSet<&str>> {
+    let mut out: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for v in values {
+        if kind(&v.kind).is_some_and(|k| k.per_listing) {
+            out.entry(v.deal_id.as_str())
+                .or_default()
+                .insert(v.sub_id.as_str());
+        }
+    }
+    out
+}
+
+/// 記録を取引の値に混ぜる (`record:<種類>`)。前に混ぜた値は消してから入れる。
+///
+/// 求人ごとの記録は、**対象の求人の全部に記録がある取引 (`complete`) だけ**に、一番新しい日を入れる
+/// (求人 10 件のうち 1 件を確かめただけで、取引が次へ進まないように)
+pub fn attach(records: &mut [FlowRecord], values: &[FlowRecordValue], complete: &HashSet<String>) {
     let mut by_deal: HashMap<&str, Vec<&FlowRecordValue>> = HashMap::new();
     for v in values {
         by_deal.entry(v.deal_id.as_str()).or_default().push(v);
@@ -227,6 +265,9 @@ pub fn attach(records: &mut [FlowRecord], values: &[FlowRecordValue]) {
     for r in records {
         r.props.retain(|k, _| !is_record_property(k));
         for v in by_deal.get(r.id.as_str()).into_iter().flatten() {
+            if kind(&v.kind).is_some_and(|k| k.per_listing) && !complete.contains(&r.id) {
+                continue;
+            }
             let slot = r.props.entry(format!("{PREFIX}{}", v.kind)).or_default();
             if v.value > *slot {
                 *slot = v.value.clone();

@@ -1,0 +1,93 @@
+//! 下書きをだれに見せるか。
+//!
+//! - 管理者: 全部
+//! - コンサル側の行 (J19・J20・J22〜J24 と、番号の分からない行): 案件管理の「自分の担当」と同じ判定
+//!   (`deal_access`、ADR-046。取引のコンサル担当。取引の担当者 (営業) は入らない)
+//! - 営業側の行 (J01〜J18・J25) と、取引が 1 件に決まらない行・応募の行: その「やること」の担当と、
+//!   取引の HubSpot の担当 (`hubspot_owner_id`)
+//! - 決まらない・読めないときは見せない側に倒す
+
+use std::sync::Arc;
+
+use super::build::is_deal;
+use super::*;
+use crate::flow::worker::FlowState;
+use crate::flow::AssigneeSource;
+use crate::handlers::job_copy_live::deal_access::deal_access;
+
+/// 見ている人
+#[derive(Debug, Clone)]
+pub(super) struct Viewer {
+    pub email: String,
+    pub admin: bool,
+}
+
+/// 営業側の決まりか (枝 `J15b` は元の番号で見る)
+fn sales_side(junction: &str) -> bool {
+    #[cfg(test)]
+    if junction == "TEST1" {
+        return true;
+    }
+    let n: String = junction
+        .strip_prefix('J')
+        .unwrap_or("")
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    matches!(n.parse::<u32>(), Ok(1..=18 | 25))
+}
+
+fn same(a: Option<&str>, email: &str) -> bool {
+    !email.trim().is_empty() && a.is_some_and(|a| a.trim().eq_ignore_ascii_case(email.trim()))
+}
+
+/// 「やること」の担当か。役割の候補 (まだ確かめていない人) は担当とみなさない
+fn assignee_is(task: &FlowTask, email: &str) -> bool {
+    task.assignee_source != AssigneeSource::Candidate && same(task.assignee_email.as_deref(), email)
+}
+
+/// 担当か管理者か (担当だけの下書きを見られる・押せる)
+pub(super) async fn is_owner(
+    state: &Arc<AppState>,
+    flow: &FlowState,
+    task: &FlowTask,
+    v: &Viewer,
+) -> bool {
+    if v.admin {
+        return true;
+    }
+    if is_deal(task) && !sales_side(&task.junction) {
+        return deal_access(state, &task.object_id, &v.email)
+            .await
+            .is_full();
+    }
+    assignee_is(task, &v.email) || same(flow.deal_owner_email(&task.key).as_deref(), &v.email)
+}
+
+/// 見ている人に合わせた応答。担当でなければ、担当だけの下書き・根拠・その結果を外す
+pub(super) fn view(mut body: FlowDraftResponse, owner: bool, admin: bool) -> FlowDraftResponse {
+    body.viewer_is_owner = owner;
+    body.viewer_can_settle = admin;
+    if owner {
+        return body;
+    }
+    for g in &mut body.groups {
+        let before = g.drafts.len();
+        g.drafts.retain(|d| d.audience == FlowAudience::All);
+        g.hidden_drafts = (before - g.drafts.len()) as u32;
+        for d in &mut g.drafts {
+            let before = d.sources.len();
+            d.sources.retain(|s| s.audience == FlowAudience::All);
+            d.hidden_sources = (before - d.sources.len()) as u32;
+        }
+        // 結果の文 (会議の URL など) も、見せている下書きの分だけ
+        g.actions
+            .retain(|a| g.drafts.iter().any(|d| d.id == a.draft_id));
+    }
+    body
+}
+
+/// 取引のコンサル担当か (案件管理の「自分の担当」と同じ判定)
+pub(super) async fn consultant_of(state: &Arc<AppState>, deal_id: &str, email: &str) -> bool {
+    deal_access(state, deal_id, email).await.is_full()
+}

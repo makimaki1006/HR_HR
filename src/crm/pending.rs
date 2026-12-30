@@ -86,6 +86,9 @@ pub struct Step {
 pub struct StageMove {
     pub pipeline_id: String,
     pub stage_id: String,
+    /// 見ていたときのステージ (下書きからの移動だけ)。古い行には無い
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_stage_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

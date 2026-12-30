@@ -5,7 +5,9 @@
 //! - 実行の途中で落ちた予約は、[`STALE_MINUTES`] を過ぎたら「分からない」と読む。**やり直さない**
 //! - やり直せるのは、**確かに何も起きていない** `failed` だけ
 //! - HubSpot への書き込みだけは、CRM の書き込みの台帳 (`crm_pending_operations`) に同じ動きの番号で結果が残るので、
-//!   「分からない」を台帳の結果 (保存できた・できなかった) に直す ([`load`])
+//!   「分からない」を台帳の結果 (保存できた・できなかった) に直す ([`load`])。台帳には送る前に必ず 1 行入るので、
+//!   予約から [`STALE_MINUTES`] を過ぎて行が無ければ「書いていない」と言える (台帳の掃除の 7 日まで)
+//! - 送信 (会議の作成・投稿) には台帳が無い。管理者が相手の画面で確かめて結果を入れる ([`settle`])
 
 use std::future::Future;
 
@@ -15,12 +17,16 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use ts_rs::TS;
 
+use super::drafts::switch::{FlowSwitchMode, Switch};
 use super::drafts::SendOutcome;
+use super::records::Who;
 use crate::audit::AuditDb;
 use crate::crm::talk_review::store::blocking;
 
 /// 予約のままこの分数を過ぎたら、途中で落ちたとみなして「分からない」にする
 pub const STALE_MINUTES: i64 = 10;
+/// CRM の台帳の行が必ず残っている日数 (これを過ぎると掃除で消えるので、行が無くても「書いていない」とは言えない)
+const LEDGER_DAYS: i64 = 7;
 /// 1 回の実行を待つ最長 ([`STALE_MINUTES`] より短くする)。過ぎたら「分からない」
 const RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
 /// 周回が動かしたときの「押した人」
@@ -119,11 +125,45 @@ impl ActionId {
     }
 }
 
+/// 動きの種類。「分からない」になった後の直し方が違う
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionKind {
+    /// HubSpot への書き込み (CRM の台帳で結果が分かる)
+    Write,
+    /// 会議の作成・投稿など (管理者が確かめて入れる)
+    Send,
+}
+
+/// 何をするか (記録に残す分)
+#[derive(Debug, Clone)]
+pub struct What {
+    pub kind: ActionKind,
+    /// 候補から選んだ番号と、その案の文
+    pub choice: Option<(u32, String)>,
+}
+
+impl What {
+    pub fn send() -> Self {
+        Self {
+            kind: ActionKind::Send,
+            choice: None,
+        }
+    }
+    fn label(&self) -> String {
+        self.choice
+            .as_ref()
+            .map(|(_, l)| l.chars().take(200).collect())
+            .unwrap_or_default()
+    }
+}
+
 fn ts(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-const COLS: &str = "drafter, draft_id, state, by_email, reserved_at, updated_at, result, claim";
+const COLS: &str =
+    "drafter, draft_id, state, by_email, reserved_at, updated_at, result, claim, kind, \
+     choice, choice_label, settled_by, settled_at";
 
 type Row = std::collections::HashMap<String, Value>;
 
@@ -131,17 +171,20 @@ fn text(r: &Row, k: &str) -> String {
     r.get(k).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
+/// 予約からの時間 (読めなければ、とても古いとみなす)
+fn age(r: &Row, now: DateTime<Utc>) -> Duration {
+    DateTime::parse_from_rfc3339(&text(r, "reserved_at"))
+        .map_or(Duration::days(3650), |t| now - t.with_timezone(&Utc))
+}
+
 fn status_of(r: &Row, now: DateTime<Utc>) -> FlowActionStatus {
     let mut state = FlowActionState::parse(&text(r, "state"));
     let mut result = text(r, "result");
-    if state == FlowActionState::Reserved {
-        let fresh = DateTime::parse_from_rfc3339(&text(r, "reserved_at"))
-            .is_ok_and(|t| now - t.with_timezone(&Utc) < Duration::minutes(STALE_MINUTES));
-        if !fresh {
-            state = FlowActionState::Unknown;
-            result = "実行の途中で止まりました".into();
-        }
+    if state == FlowActionState::Reserved && age(r, now) >= Duration::minutes(STALE_MINUTES) {
+        state = FlowActionState::Unknown;
+        result = "実行の途中で止まりました".into();
     }
+    let opt = |k: &str| Some(text(r, k)).filter(|s| !s.is_empty());
     FlowActionStatus {
         drafter: text(r, "drafter"),
         draft_id: text(r, "draft_id"),
@@ -149,11 +192,17 @@ fn status_of(r: &Row, now: DateTime<Utc>) -> FlowActionStatus {
         by: text(r, "by_email"),
         at: text(r, "updated_at"),
         result,
-        choice: None,
-        choice_label: String::new(),
-        settled_by: None,
-        settled_at: None,
-        can_settle: false,
+        choice: r.get("choice").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                .and_then(|n| u32::try_from(n).ok())
+        }),
+        choice_label: text(r, "choice_label"),
+        settled_by: opt("settled_by"),
+        settled_at: opt("settled_at"),
+        // HubSpot への書き込みは台帳で決まるので、台帳の行が消える日数を過ぎるまでは人に入れさせない
+        can_settle: state == FlowActionState::Unknown
+            && (text(r, "kind") == "send" || age(r, now) > Duration::days(LEDGER_DAYS)),
     }
 }
 
@@ -172,13 +221,29 @@ pub async fn load(
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
             let mut s = status_of(r, now);
-            if s.state == FlowActionState::Unknown {
+            if s.state == FlowActionState::Unknown && text(r, "kind") != "send" {
                 let id = ActionId::new(&task_key, &s.drafter, &s.draft_id);
                 let ledger = crate::crm::pending::get_op(t, &id.operation_id(&text(r, "claim")))?;
                 let settled = match ledger.as_ref().map(|o| o.status.as_str()) {
                     Some("saved") => Some((FlowActionState::Done, "HubSpot に書きました")),
                     Some("failed") => Some((FlowActionState::Failed, "HubSpot に書けませんでした")),
-                    _ => None,
+                    // 管理者が失敗の一覧で破棄した (もう再送されない)
+                    Some("discarded") => Some((
+                        FlowActionState::Failed,
+                        "HubSpot に書けず、管理者が再送をやめました",
+                    )),
+                    // 台帳に入れてから送るので、行が無ければ HubSpot には何も送っていない
+                    None if age(r, now) >= Duration::minutes(STALE_MINUTES)
+                        && age(r, now) <= Duration::days(LEDGER_DAYS) =>
+                    {
+                        Some((FlowActionState::Failed, "HubSpot には書いていませんでした"))
+                    }
+                    // 再送待ち。結果は台帳で決まる
+                    Some(_) => {
+                        s.can_settle = false;
+                        None
+                    }
+                    None => None,
                 };
                 if let Some((state, result)) = settled {
                     let at = ts(now);
@@ -190,6 +255,7 @@ pub async fn load(
                     s.state = state;
                     s.result = result.into();
                     s.at = at;
+                    s.can_settle = false;
                 }
             }
             out.push(s);
@@ -210,19 +276,28 @@ async fn reserve(
     audit: &AuditDb,
     id: &ActionId,
     by: &str,
+    what: &What,
     now: DateTime<Utc>,
 ) -> Result<Reserve, String> {
-    let (id, by) = (id.clone(), by.to_string());
+    let (id, by, what) = (id.clone(), by.to_string(), what.clone());
     blocking(audit, move |t| {
         let claim = crate::audit::new_uuid();
         let (key, at) = (id.key(), ts(now));
+        let kind = match what.kind {
+            ActionKind::Write => "write",
+            ActionKind::Send => "send",
+        };
+        // 空は「候補でない」
+        let choice = what.choice.as_ref().map_or(String::new(), |(i, _)| i.to_string());
         let written = t.query(
-            "INSERT INTO flow_actions (action_key, task_key, drafter, draft_id, state, claim, by_email, reserved_at, updated_at, result) \
-             VALUES (?1, ?2, ?3, ?4, 'reserved', ?5, ?6, ?7, ?7, '') \
+            "INSERT INTO flow_actions (action_key, task_key, drafter, draft_id, state, claim, by_email, reserved_at, updated_at, result, \
+             kind, choice, choice_label, settled_by, settled_at) \
+             VALUES (?1, ?2, ?3, ?4, 'reserved', ?5, ?6, ?7, ?7, '', ?8, ?9, ?10, '', '') \
              ON CONFLICT(action_key) DO UPDATE SET state = 'reserved', claim = excluded.claim, by_email = excluded.by_email, \
-             reserved_at = excluded.reserved_at, updated_at = excluded.updated_at, result = '' \
+             reserved_at = excluded.reserved_at, updated_at = excluded.updated_at, result = '', \
+             kind = excluded.kind, choice = excluded.choice, choice_label = excluded.choice_label, settled_by = '', settled_at = '' \
              WHERE flow_actions.state = 'failed' RETURNING claim",
-            &[&key, &id.task_key, &id.drafter, &id.draft_id, &claim, &by, &at],
+            &[&key, &id.task_key, &id.drafter, &id.draft_id, &claim, &by, &at, &kind, &choice, &what.label()],
         );
         if written.as_ref().is_ok_and(|r| r.iter().any(|r| text(r, "claim") == claim)) {
             return Ok(Reserve::Mine(claim));
@@ -267,21 +342,40 @@ async fn finish(audit: &AuditDb, id: &ActionId, claim: &str, state: FlowActionSt
     tracing::warn!(drafter = %id.drafter, "flow: 動きの結果を残せませんでした");
 }
 
+/// 周回から社内のチャンネルへ送るとき。**スイッチがいま `auto` のときだけ**、一度だけ実行する。
+/// `auto` でなければ予約もせず `None` を返す (後でスイッチを開けたときに送れるように)
+pub async fn once_auto<F, Fut>(
+    audit: &AuditDb,
+    id: &ActionId,
+    switch: &Switch,
+    run: F,
+) -> Result<Option<FlowActResponse>, String>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = SendOutcome> + Send + 'static,
+{
+    if switch.mode() != FlowSwitchMode::Auto {
+        return Ok(None);
+    }
+    once(audit, id, BY_AUTO, What::send(), run).await.map(Some)
+}
+
 /// 一度だけ実行する。前に実行していれば `run` を呼ばずに前の結果を返す。`Err` は何も実行していないとき。
 ///
-/// 呼び出し元の要求が切れても、最後まで走って結果を残す。**スイッチは呼ぶ前に確かめること**。
-/// 周回から社内のチャンネルへ送るとき (`auto`) もこれを使う (`by` は [`BY_AUTO`])。
-pub async fn once<F, Fut>(
+/// 呼び出し元の要求が切れても、最後まで走って結果を残す。スイッチは共通の口 (`drafts::routes`) が確かめてから呼ぶ。
+/// 周回から送るときは、これでなく [`once_auto`] を使う
+pub(super) async fn once<F, Fut>(
     audit: &AuditDb,
     id: &ActionId,
     by: &str,
+    what: What,
     run: F,
 ) -> Result<FlowActResponse, String>
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = SendOutcome> + Send + 'static,
 {
-    once_with_op(audit, id, by, move |_| run()).await
+    once_with_op(audit, id, by, what, move |_| run()).await
 }
 
 /// [`once`] と同じ。`run` に、CRM の書き込みの台帳に渡す番号を渡す
@@ -289,6 +383,7 @@ pub(super) async fn once_with_op<F, Fut>(
     audit: &AuditDb,
     id: &ActionId,
     by: &str,
+    what: What,
     run: F,
 ) -> Result<FlowActResponse, String>
 where
@@ -297,7 +392,7 @@ where
 {
     let (audit, id, by) = (audit.clone(), id.clone(), by.to_string());
     tokio::spawn(async move {
-        let claim = match reserve(&audit, &id, &by, Utc::now()).await? {
+        let claim = match reserve(&audit, &id, &by, &what, Utc::now()).await? {
             Reserve::Held(action) => {
                 return Ok(FlowActResponse {
                     action,
@@ -333,15 +428,82 @@ where
                 by,
                 at: ts(Utc::now()),
                 result,
-                choice: None,
-                choice_label: String::new(),
+                choice: what.choice.as_ref().map(|(i, _)| *i),
+                choice_label: what.label(),
                 settled_by: None,
                 settled_at: None,
-                can_settle: false,
+                can_settle: state == FlowActionState::Unknown && what.kind == ActionKind::Send,
             },
             already: false,
         })
     })
     .await
     .map_err(|e| format!("join: {e}"))?
+}
+
+/// 「分からない」の結果を、管理者が確かめて入れる。入れられない状態なら `None`。
+/// だれが入れたかは、行と `activity_logs` の両方に残す (押し直すと行は書き換わるため)
+pub async fn settle(
+    audit: &AuditDb,
+    id: &ActionId,
+    done: bool,
+    result: &str,
+    who: &Who,
+    now: DateTime<Utc>,
+) -> Result<Option<FlowActionStatus>, String> {
+    let before = load(audit, &id.task_key, now)
+        .await?
+        .into_iter()
+        .find(|a| a.drafter == id.drafter && a.draft_id == id.draft_id);
+    if !before.is_some_and(|b| b.can_settle) {
+        return Ok(None);
+    }
+    let state = if done {
+        FlowActionState::Done
+    } else {
+        FlowActionState::Failed
+    };
+    let mut text: String = result.trim().chars().take(500).collect();
+    if text.is_empty() || !done {
+        text = if done {
+            "管理者が確かめました".into()
+        } else {
+            "管理者が、できていなかったことを確かめました".into()
+        };
+    }
+    let (id, who, a) = (id.clone(), who.clone(), audit.clone());
+    let key = id.task_key.clone();
+    let changed = blocking(audit, move |t| {
+        let at = ts(now);
+        let meta = serde_json::json!({
+            "drafter": id.drafter, "draft_id": id.draft_id, "state": state.as_str(),
+        })
+        .to_string();
+        // 跡を先に残す。残せなければ何も変えない
+        if !crate::audit::dao::insert_activity(
+            &a,
+            &who.account_id,
+            &who.session_id,
+            "flow_action_settle",
+            "flow_task",
+            &id.task_key,
+            &meta,
+        ) {
+            return Err("activity".into());
+        }
+        t.query(
+            "UPDATE flow_actions SET state = ?1, result = ?2, updated_at = ?3, settled_by = ?4, settled_at = ?3 \
+             WHERE action_key = ?5 AND state IN ('reserved','unknown') RETURNING action_key",
+            &[&state.as_str(), &text, &at, &who.email, &id.key()],
+        )
+        .map(|r| !r.is_empty())
+    })
+    .await?;
+    if !changed {
+        return Ok(None);
+    }
+    Ok(load(audit, &key, now)
+        .await?
+        .into_iter()
+        .find(|a| a.settled_at.as_deref() == Some(ts(now).as_str())))
 }
