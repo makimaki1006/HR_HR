@@ -386,7 +386,7 @@ impl Drafter for Winback {
 
             // ── 同じ会社のほかの取引の文 ──
             let others_text = match &others {
-                _ if company.is_none() => {
+                _ if company_ids.is_empty() => {
                     warnings.push(
                         "取引に会社が付いていないので、同じ会社の取引が架電禁止でないかは確かめていません"
                             .into(),
