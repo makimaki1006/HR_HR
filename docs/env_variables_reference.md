@@ -648,7 +648,7 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 
 ### リクロジの毎朝の数を夜の機械で動かす設定 (2026-12-30)
 
-`RIKUROZI_OPS_DB_PATH`・`RIKUROZI_OPS_SHEET_COPY`・`RIKUROZI_OPS_SHEET_REAL`・`RIKUROZI_OPS_SHEET_ID_MIN_LEN`・`RIKUROZI_OPS_ALLOW_REAL_SHEET` の 5 つ。アプリではなく道具 (`src/bin/rikurozi_ops.rs`) が読む。意味と手順は [`rikurozi_ops/night-machine.md`](rikurozi_ops/night-machine.md) 2 章。
+`RIKUROZI_OPS_DB_PATH`・`RIKUROZI_OPS_SHEET_COPY`・`RIKUROZI_OPS_SHEET_REAL`・`RIKUROZI_OPS_SHEET_ID_MIN_LEN`・`RIKUROZI_OPS_ALLOW_REAL_SHEET` の 5 つ。道具 (`src/bin/rikurozi_ops.rs`) が読む。`RIKUROZI_OPS_DB_PATH` だけは、アプリの目標の案と 1on1 の材料も読む (読むだけ。無ければ「材料が無い」と出し、数を推測しない)。意味と手順は [`rikurozi_ops/night-machine.md`](rikurozi_ops/night-machine.md) 2 章。
 
 ## 流れの見張り役 (ADR-051)
 
@@ -674,8 +674,9 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 | `FLOW_MAEKAKU_SLACK` | `button`・`auto` | 前日確認のまとめの投稿 | 送る周回が入るまでは、`auto` にしても送らない | `src/flow/drafts/premeeting.rs` |
 | `FLOW_MAEKAKU_AI` | `auto` (`button` では呼ばない) | 前日確認の判定に MiniMax を使う。周回が先に作るので、人が開かなくても呼ぶ | `MINIMAX_API_KEY` | `src/flow/drafts/premeeting.rs` |
 | `FLOW_MEETING_PREP_AI` | `button`・`auto` | 商談の下調べの 1 枚に MiniMax を使い、会社のサイトも読む | `MINIMAX_API_KEY` | `src/flow/drafts/meeting_prep.rs` |
+| `FLOW_ONE_ON_ONE_AI` | `auto` (`button` では呼ばない) | 1on1 の材料に MiniMax のまとめを足す | `MINIMAX_API_KEY` | `src/flow/drafts/one_on_one.rs` |
 | `FLOW_WRITE_OWNER` | なし (何を書いても `off`) | 取引の担当は書かない。案を見せるだけで、人が HubSpot で直す | - | `src/flow/drafts/apo_handover.rs` |
-| `FLOW_REASSIGN_FS` | なし (何を書いても `off`) | 同上 (再契約の案) | - | `src/flow/drafts/winback.rs` |
+| `FLOW_WRITE_TARGETS` | なし (何を書いても `off`) | 目標の表には書かない。案をファイルで渡すだけ | - | `src/flow/drafts/targets.rs` |
 
 ### 補助の値
 
@@ -702,4 +703,4 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 | 5 | `CALL_RANK_ENABLED=1` | 接触の判定がたまっていること。初めの読み取りは朝の業務時間を避けて始まる | 点順を選ぶと、使えないと出る |
 | 6 | `FLOW_ZOOM_CREATE=button` | Zoom のアプリに会議を作る権限を足す。試しに 1 件作って確かめる | 会議の案を見せるだけ |
 | 7 | `FLOW_WRITE_YOMI=button`・`FLOW_WRITE_STAGES=button`・`FLOW_WRITE_REPORT_DRAFT=button`・`WEEKLY_REVIEW_WRITES_ENABLED=1` | **どれも `CRM_WRITES_ENABLED=1` が要る** (無ければ押しても書かない)。CRM の画面の書き込みも一緒に開く。先に `CRM_WRITE_DEAL_ALLOWLIST` で 1 件だけ試せる。HubSpot の鍵に取引の書き込みの権限が要る | 案を見せるだけ。週 1 の見直しは「まだ保存されません」と出る |
-| 8 | `FLOW_MEETING_PREP_AI`・`FLOW_MAEKAKU_AI=auto` | MiniMax の再開が決まった後。`MINIMAX_API_KEY` と月の枠の残り | 材料だけを出す |
+| 8 | `FLOW_MEETING_PREP_AI`・`FLOW_MAEKAKU_AI=auto`・`FLOW_ONE_ON_ONE_AI=auto` | MiniMax の再開が決まった後。`MINIMAX_API_KEY` と月の枠の残り | 材料だけを出す |
