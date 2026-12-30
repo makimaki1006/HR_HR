@@ -43,7 +43,7 @@
 | 15c | `RIKUROZI_BRANCHES_CSV` | 未設定 | HRハッカーの店舗一覧 (店舗管理の「ファイル出力」) のパス。転載案のリクロジメディアで、勤務先名と住所を入れるのに使う | 勤務先名・住所が空欄の要確認になる | `src/handlers/job_copy_live/transfer.rs` |
 | 15d | `PLACEMENT_PERMIT_COMPANY` / `PLACEMENT_PERMIT_NUMBER` | 未設定 | 紹介会社の名前と、その会社の有料職業紹介の許可番号 (`00-ユ-000000` の形)。必ず両方入れる。転載案のアイデム・ジモティーで、元の求人の紹介会社がこの会社のときだけ番号を入れる。変えると、作り済みの案は確認し直しになる | 番号を入れずに「人が入れる」と出し、書くまで確認済みにできない (片方だけ・形が違うとき、紹介会社が違う・分からないときも同じ) | `src/handlers/job_copy_live/transfer.rs` |
 | 15e | `NOTICE_DM_ENABLED` | - | `1` で、平日の朝に知らせを 1 通にまとめて Slack の DM で届ける (ADR-050)。ほかに `TALK_REVIEW_SLACK_BOT_TOKEN`・`TALK_REVIEW_SLACK_ROUTING_SHEET_ID`・`GOOGLE_SA_KEY_B64`・監査 DB が要る。変更後は再起動 | **送らない** | `src/handlers/job_copy_live/notice_dm.rs` |
-| 15f | `NOTICE_DM_OWNER_EMAIL` | - | 知らせの DM の宛先 (1 人だけ)。`CONSULTING_TESTER_EMAILS` にもあること | 動かさない (error のログ) | `src/handlers/job_copy_live/notice_dm.rs` |
+| 15f | `NOTICE_DM_OWNER_EMAIL` | - | 知らせの DM の宛先 (オーナー 1 人)。`CONSULTING_TESTER_EMAILS` にもあること。ほかの人にも送るときは「朝の知らせの宛先」の `NOTICE_DM_RECIPIENTS` | 動かさない (error のログ) | `src/handlers/job_copy_live/notice_dm.rs` |
 | 15g | `NOTICE_DM_TIME` | `08:45` | 知らせの DM を送る時刻 (日本時間、06:00〜21:59)。既定は仮の値 | 既定の時刻 | `src/handlers/job_copy_live/notice_dm.rs` |
 | 15h | `NOTICE_DM_AIRWORK_LOG_SHEET_ID` | - | AirWork の取得の記録 (タブ「実行ログ」) があるシートの ID。サービスアカウントに閲覧の権限が要る。ブルルは `LISTING_PATROL_SHEET_ID`、アカウントの一覧は `BRURU_SHEET_ID`・`BRURU_SHEET_GID` を使う | 知らせに「AirWork のログインの記録（設定がありません）は読めませんでした」と書く | `src/handlers/job_copy_live/notice_dm/logins.rs` |
 | 15i | `WEEKLY_REVIEW_WRITES_ENABLED` | - | `1` か `true` で、週 1 の案件の見直しの「次の手」を HubSpot の取引 (CSアクション予定日 `actionyotei`・CSアクション内容 `actionnaiyou`) へ保存する。保存は案件管理の既存の書き込みの経路 (`PATCH /api/crm/deals/{id}`) を通るので、`CRM_WRITES_ENABLED` も同じに開く必要がある | **保存しない** (画面は「まだ保存されません」と出し、次の手はこの画面の下書きだけ。HubSpot にも台帳にも触らない) | `src/handlers/job_copy_live/weekly_review.rs` |
@@ -623,9 +623,83 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 手元の 10 人・10 分の試験 (Linux の debug ビルド、同じ乱数) で、負荷の終わりの RSS 208→174MB、
 無負荷 3 分後 182→144MB。1 回 3 ミリ秒で、操作の応答時間は変わらなかった。
 
+### 架電の点 (既定 OFF、2026-12-30、`src/crm/call_rank.rs`)
+
+架電一覧の「つながりやすさ順」に使う点 (業種 × 曜日 × 時間帯の接触率) を、起動時と毎朝に作り直す。点はプロセス内だけに持ち、保存しない。HubSpot と監査 DB を読むだけ。変更後は再起動。範囲の外・読めない値は既定を使う。
+
+| 変数 | デフォルト | 用途 |
+|------|----------|------|
+| `CALL_RANK_ENABLED` | 未設定 (OFF) | `1` のときだけ点を作る。それ以外は点を作らず、点順を選ぶと 503 `score_not_ready` (HubSpot を読む前に断る) |
+| `CALL_RANK_LOOKBACK_DAYS` | `90` | さかのぼる日数。1〜366 |
+| `CALL_RANK_MIN_COUNT` | `20` | 枠の件数がこれ未満なら、広い枠の率に寄せる。1 以上 |
+| `CALL_RANK_PRIOR_WEIGHT` | `20` | 寄せる強さ (件数換算)。0 以上 |
+| `CALL_RANK_SLOT_HOURS` | `1` | 時間帯の枠の長さ (時間)。1〜12 |
+| `CALL_RANK_INDUSTRY_PROPERTY` | `gyoukai` | 業種を読む取引の項目 (英数字と `_` だけ) |
+| `CALL_RANK_WINDOW` | `200` | 点順に並べるときに読む件数。1〜200 |
+| `CALL_RANK_REBUILD_HOUR_JST` | `7` | 作り直す時刻 (日本時間の時)。0〜23 |
+| `CALL_RANK_SETTLE_DAYS` | `2` | 判定が済んでいないとみなして外す日数。0〜30 |
+
+### 朝の知らせの宛先 (ADR-050 の追記、`src/handlers/job_copy_live/notice_dm.rs`)
+
+| 変数 | デフォルト | 用途 | 未設定時影響 |
+|------|----------|------|-------------|
+| `NOTICE_DM_RECIPIENTS` | - | オーナーに加えて送る人。`メール:役割` をカンマで並べる (例 `a@example.com:cs,b@example.com:manager`)。`cs` は自分が担当の案件だけ、`manager` は全員分。宛先 1 人につき 1 通。`CONSULTING_TESTER_EMAILS` に無い人・HubSpot の担当が 1 つに決まらない人には送らず、オーナーの知らせに 1 行出す。**1 つでも書き方が違えば、宛先を 0 人にしてオーナーだけに送る**。変更後は再起動 | オーナー 1 人だけ |
+| `NOTICE_DM_DRY_RUN_RECIPIENTS` | - | `1` で試し。宛先には送らず、だれに何件届くかだけをオーナーの知らせに入れる (取引名は出さない)。**空・`0` のときだけ本当に送る**。`true`・`on` などほかの値は、宛先を 0 人にしてオーナーに知らせる | 宛先に送る |
+
+### リクロジの毎朝の数を夜の機械で動かす設定 (2026-12-30)
+
+`RIKUROZI_OPS_DB_PATH`・`RIKUROZI_OPS_SHEET_COPY`・`RIKUROZI_OPS_SHEET_REAL`・`RIKUROZI_OPS_SHEET_ID_MIN_LEN`・`RIKUROZI_OPS_ALLOW_REAL_SHEET` の 5 つ。アプリではなく道具 (`src/bin/rikurozi_ops.rs`) が読む。意味と手順は [`rikurozi_ops/night-machine.md`](rikurozi_ops/night-machine.md) 2 章。
+
 ## 流れの見張り役 (ADR-051)
+
+どれも既定では、HubSpot への書き込み・会議の作成・投稿・AI の呼び出しをしない。変更後は再起動。
+
+### 土台
 
 | 変数 | デフォルト | 用途 | 未設定時影響 | 参照 |
 |------|----------|------|-------------|------|
-| `FLOW_ENABLED` | - | `1` で、流れの見張り役が HubSpot を読み (読むだけ)、つなぎ目の「やること」を作る (ADR-051)。周回の間隔は決まりの表の `cadence_minutes` (既定 15 分)。監査 DB があれば決まりの表と「済み」の印を読み書きする。変更後は再起動 | **HubSpot を 1 回も読まない**。`GET /api/flow/tasks` は `enabled: false` | `src/flow/worker.rs` |
+| `FLOW_ENABLED` | - | `1` で、流れの見張り役が HubSpot を読み (読むだけ)、つなぎ目の「やること」を作る。周回の間隔は決まりの表の `cadence_minutes` (既定 15 分)。監査 DB があれば決まりの表と「済み」の印を読み書きする | **HubSpot を 1 回も読まない**。`GET /api/flow/tasks` は `enabled: false`。下のスイッチも、「やること」が無いので使う所が無い | `src/flow/worker.rs` |
 | `FLOW_FALLBACK_EMAIL` | - | 担当が決まらない行の行き先のメール。決まりの表の `fallback_email` より先に使う | 決まりの表の値 (空なら行き先なしで「担当がいない」と出す) | `src/flow/worker.rs` |
+
+### 書く・送る・AI のスイッチ (`src/flow/drafts/switch.rs`)
+
+値は `off` / `button` / `auto`。`button` は人が押したときだけ、`auto` は周回も動かす。**未設定・空・知らない値・その変数で開けられない値は `off`** (`1`・`on`・`true` も `off`)。`off` でも、書く値・送る文は画面で見られる。
+
+| 変数 | 開けられる値 | on にすると | on に要るもの | 参照 |
+|------|------------|-----------|-------------|------|
+| `FLOW_WRITE_YOMI` | `button` | 商談メモから出した案 (ヨミのステージ・次回アクション日) を取引に書くボタン | `CRM_WRITES_ENABLED` | `src/flow/drafts/meeting_followup.rs` |
+| `FLOW_WRITE_STAGES` | `button` | 「商談実施処理」へ移すボタン | `CRM_WRITES_ENABLED` | `src/flow/drafts/bpo_outcome.rs` |
+| `FLOW_WRITE_REPORT_DRAFT` | `button` | 定期 MTG の報告書の下書きを取引に保存するボタン | `CRM_WRITES_ENABLED` | `src/flow/drafts/regular_report.rs` |
+| `FLOW_ZOOM_CREATE` | `button` | アポの引き継ぎで Zoom の会議を作るボタン | `ZOOM_ACCOUNT_ID`・`ZOOM_CLIENT_ID`・`ZOOM_CLIENT_SECRET` と、Zoom のアプリに会議を作る・予定を読む権限 | `src/flow/drafts/apo_handover.rs` |
+| `FLOW_MAEKAKU_SLACK` | `button`・`auto` | 前日確認のまとめの投稿 | 送る周回が入るまでは、`auto` にしても送らない | `src/flow/drafts/premeeting.rs` |
+| `FLOW_MAEKAKU_AI` | `auto` (`button` では呼ばない) | 前日確認の判定に MiniMax を使う。周回が先に作るので、人が開かなくても呼ぶ | `MINIMAX_API_KEY` | `src/flow/drafts/premeeting.rs` |
+| `FLOW_MEETING_PREP_AI` | `button`・`auto` | 商談の下調べの 1 枚に MiniMax を使い、会社のサイトも読む | `MINIMAX_API_KEY` | `src/flow/drafts/meeting_prep.rs` |
+| `FLOW_WRITE_OWNER` | なし (何を書いても `off`) | 取引の担当は書かない。案を見せるだけで、人が HubSpot で直す | - | `src/flow/drafts/apo_handover.rs` |
+| `FLOW_REASSIGN_FS` | なし (何を書いても `off`) | 同上 (再契約の案) | - | `src/flow/drafts/winback.rs` |
+
+### 補助の値
+
+| 変数 | デフォルト | 用途 | 未設定時影響 | 参照 |
+|------|----------|------|-------------|------|
+| `FLOW_MAEKAKU_SLACK_CHANNEL` | - | 前日確認のまとめの投稿先のチャンネル ID。設定 `maekaku.slack_channel` があればそちらを使う | 投稿先なし (画面に注意を出す) | `src/flow/drafts/premeeting.rs` |
+| `FLOW_MAEKAKU_MODEL` | `CALL_REVIEW_MODEL`、無ければトークの振り返りの既定 | 前日確認の判定のモデル。接続先は `MINIMAX_BASE_URL` | 既定 | `src/flow/drafts/premeeting.rs` |
+| `FLOW_LIST_INTAKE_MAX_BYTES` | `31457280` (30 MB) | 受け取るリストのファイルの上限 (バイト)。0・数でない値は既定。口の全体の上限は 32 MB | 既定 | `src/flow/list_intake.rs` |
+| `FLOW_LIST_INTAKE_MAX_ROWS` | `50000` | 受け取るリストの行数の上限。0・数でない値は既定 | 既定 | `src/flow/list_intake.rs` |
+| `FLOW_LIST_INTAKE_ASSIGN` | - | 配る案の設定の JSON。`fs_assignees`・`bpo_assignees` (担当のメールか名前の配列)・`bpo_share_percent` (0〜100)。人の名前が入るので、値はリポジトリに書かない | 担当なしで件数だけ。読めない JSON なら 500 で断る | `src/flow/list_intake.rs` |
+
+文面・件数・しきい値は環境変数ではなく、管理者が画面で変える設定 (監査 Turso の `flow_settings`) に置く。一覧は `GET /api/flow/draft-settings`。
+
+### on にする順と、その前に要ること (案)
+
+上から順に。1 つ入れたら再起動し、画面で確かめてから次へ進む。どれも値を外して再起動すれば止まる。
+
+| 順 | 入れる設定 | 前に要ること | 止まっている間の見え方 |
+|---|-----------|-------------|---------------------|
+| 1 | `FLOW_ENABLED=1`・`FLOW_FALLBACK_EMAIL` | 監査 DB と CRM の HubSpot の鍵。見る人を `CONSULTING_TESTER_EMAILS` に入れる。動いたら、担当の対応表で役割を人が確かめる | 「やること」が出ない |
+| 2 | `NOTICE_DM_ENABLED=1`・`NOTICE_DM_OWNER_EMAIL` | Slack の Bot・宛先の表・`GOOGLE_SA_KEY_B64` (§1 の 15e〜15h) | 朝の知らせが届かない |
+| 3 | `NOTICE_DM_RECIPIENTS` | 先に `NOTICE_DM_DRY_RUN_RECIPIENTS=1` も入れ、オーナーに届く試しの行を確かめる。全員を `CONSULTING_TESTER_EMAILS` に入れる。よければ `NOTICE_DM_DRY_RUN_RECIPIENTS` を消す | オーナーだけに届く |
+| 4 | `FLOW_LIST_INTAKE_ASSIGN` | 担当の一覧を決める | 配る案に担当が入らない |
+| 5 | `CALL_RANK_ENABLED=1` | 接触の判定がたまっていること。初めの読み取りは朝の業務時間を避けて始まる | 点順を選ぶと、使えないと出る |
+| 6 | `FLOW_ZOOM_CREATE=button` | Zoom のアプリに会議を作る権限を足す。試しに 1 件作って確かめる | 会議の案を見せるだけ |
+| 7 | `FLOW_WRITE_YOMI=button`・`FLOW_WRITE_STAGES=button`・`FLOW_WRITE_REPORT_DRAFT=button`・`WEEKLY_REVIEW_WRITES_ENABLED=1` | **どれも `CRM_WRITES_ENABLED=1` が要る** (無ければ押しても書かない)。CRM の画面の書き込みも一緒に開く。先に `CRM_WRITE_DEAL_ALLOWLIST` で 1 件だけ試せる。HubSpot の鍵に取引の書き込みの権限が要る | 案を見せるだけ。週 1 の見直しは「まだ保存されません」と出る |
+| 8 | `FLOW_MEETING_PREP_AI`・`FLOW_MAEKAKU_AI=auto` | MiniMax の再開が決まった後。`MINIMAX_API_KEY` と月の枠の残り | 材料だけを出す |
