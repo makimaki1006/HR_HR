@@ -999,3 +999,137 @@ fn 応答の形はserdeとtsの型で同じ名前になる() {
         assert!(decl.contains(field), "{field} が無い: {decl}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// 引用符の閉じ忘れと、支店どうし (レビュー PR767 の 2 回目)
+// ---------------------------------------------------------------------------
+
+/// 10 行のリスト。`broken` 行目 (データ行) だけ差し替え、7 行目には正しい引用符がある。
+fn ten_rows(broken: &str) -> Vec<u8> {
+    let rows: Vec<String> = (1..=10)
+        .map(|n| match n {
+            3 => broken.to_string(),
+            7 => "会社07,\"東京都,千代田区\",03-0000-0007,あり".to_string(),
+            _ => format!("会社{n:02},東京都,03-0000-00{n:02},あり"),
+        })
+        .collect();
+    csv(&rows.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+#[test]
+fn 引用符の閉じ忘れで後ろの行が消えたり別の番号が付いたりしない() {
+    for broken in [
+        "\"会社03,東京都,03-0000-0003,あり",
+        "会社03,\"東京都,03-0000-0003,あり",
+        "会社03,東京都,\"03-0000-0003,あり",
+        "会社03,東京都,03-0000-0003,\"あり",
+        "会社03\",東京都,03-0000-0003,あり",
+        "\"会社\"03,東京都,03-0000-0003,あり",
+    ] {
+        let parsed = parse_received(&ten_rows(broken), &limits()).unwrap();
+        assert_eq!(parsed.rows.len(), 10, "{broken}");
+        assert!(parsed.unreadable_lines.is_empty(), "{broken}");
+        for (n, r) in (1..=10).zip(&parsed.rows) {
+            assert_eq!(r.phone, format!("03-0000-00{n:02}"), "{broken}");
+        }
+        assert_eq!(parsed.rows[6].address, "東京都,千代田区", "{broken}");
+        assert_eq!(
+            normalize_company_name(&parsed.rows[2].company_name),
+            "会社03",
+            "{broken}"
+        );
+    }
+    let parsed = parse_received(&ten_rows("\"会社03,東京都,03-0000-0003,あり"), &limits()).unwrap();
+    assert_eq!(parsed.loose_quote_lines, vec![4]);
+}
+
+#[test]
+fn 閉じ忘れの引用符どうしがつながらない() {
+    // 3 行目の頭と 5 行目の住所の後ろに 1 つずつ。つなげると列の数は合うが、間の行が消える
+    let data = csv(&[
+        "会社01,東京都,03-0000-0001,あり",
+        "会社02,東京都,03-0000-0002,あり",
+        "\"会社03,東京都,03-0000-0003,あり",
+        "会社04,東京都,03-0000-0004,あり",
+        "会社05\",東京都,03-0000-0005,あり",
+    ]);
+    let parsed = parse_received(&data, &limits()).unwrap();
+    assert_eq!(parsed.rows.len(), 5);
+}
+
+#[test]
+fn 列の数が合わない行は行番号を出して読まない() {
+    let data = csv(&[
+        "会社01,東京都,03-0000-0001,あり",
+        "\"会社02,東京都,千代田区,03-0000-0002,あり",
+        "会社03,東京都",
+        "会社04,東京都,03-0000-0004,あり,,",
+    ]);
+    let parsed = parse_received(&data, &limits()).unwrap();
+    assert_eq!(parsed.unreadable_lines, vec![3, 4]);
+    assert_eq!(parsed.rows.len(), 2);
+    let res = build_response(&data, None, &AssignConfig::default(), &limits(), PORTAL).unwrap();
+    assert!(
+        res.problems
+            .iter()
+            .any(|p| p.contains("読めない行が 2 件") && p.contains("3・4 行目")),
+        "{:?}",
+        res.problems
+    );
+}
+
+#[test]
+fn 正しく閉じた引用符の中の改行と区切りは1件として読む() {
+    let data = "会社名,所在地,電話番号,求人\r\n\
+                会社01,\"東京都,千代田区\r\n1-1\",03-0000-0001,あり\r\n\
+                \r\n\
+                \"会社\"\"02\"\"\",東京都,03-0000-0002,\"あり\"\r\n\
+                会社03,東京都,03-0000-0003";
+    let parsed = parse_received(data.as_bytes(), &limits()).unwrap();
+    assert_eq!(parsed.rows.len(), 2);
+    assert_eq!(parsed.rows[0].address, "東京都,千代田区\n1-1");
+    assert_eq!(parsed.rows[1].company_name, "会社\"02\"");
+    assert_eq!(parsed.rows[1].has_job, Some(true));
+    // 改行を含む 1 件は 2 行と数えるので、最後の行は 6 行目
+    assert_eq!(parsed.unreadable_lines, vec![6]);
+    assert!(parsed.loose_quote_lines.is_empty());
+}
+
+#[test]
+fn 支店の名前だけが違う社名は判断が要るにする() {
+    for (a, b) in [
+        ("サンプル測量横浜支店", "サンプル測量川崎支店"),
+        (
+            "サンプル測量株式会社横浜支店",
+            "サンプル測量株式会社川崎支店",
+        ),
+        ("サンプル測量株式会社横浜支店", "サンプル測量川崎営業所"),
+        ("見本横浜支店", "見本川崎支店"),
+        ("見本株式会社横浜支店", "見本株式会社駅前支店"),
+        ("サンプル食堂 横浜店", "サンプル食堂 川崎駅前店"),
+        ("見本横浜店", "見本鶴見店"),
+    ] {
+        let rows = vec![row(1, a, "03-0000-0001"), row(2, b, "03-0000-0002")];
+        let out = classify(&rows, Some(&[]), PORTAL);
+        assert_eq!(out[0].bucket, OverlapBucket::New, "{a}");
+        assert_eq!(out[1].bucket, OverlapBucket::NeedsReview, "{a} / {b}");
+        assert_eq!(out[1].duplicate_of, Some(1), "{a} / {b}");
+
+        let hs = vec![existing(ExistingKind::Company, "1001", a, "03-0000-0001")];
+        let out = classify(&rows[1..], Some(&hs), PORTAL);
+        assert_eq!(out[0].bucket, OverlapBucket::NeedsReview, "{a} / {b}");
+        assert_eq!(out[0].matched.len(), 1, "{a} / {b}");
+    }
+}
+
+#[test]
+fn 別の会社の支店と店で終わる社名は新しいのまま() {
+    for (a, b) in [
+        ("サンプル測量横浜支店", "テスト商事川崎支店"),
+        ("サンプル工務店", "サンプル書店"),
+    ] {
+        let rows = vec![row(1, a, "03-0000-0001"), row(2, b, "03-0000-0002")];
+        let out = classify(&rows, Some(&[]), PORTAL);
+        assert_eq!(out[1].bucket, OverlapBucket::New, "{a} / {b}");
+    }
+}

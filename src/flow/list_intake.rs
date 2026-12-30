@@ -22,10 +22,13 @@
 //! - 正規化した社名が前方一致するだけ (長さが [`MIN_PREFIX_LEN`] 以上。長い方が支店名で終わっていれば 2 文字以上)
 //!   のときは、社名の一致とは見なさない
 //!   (必ず「判断が要る」に落とす。支店名・表記の違いで「新しい」と誤るのを避けるため)
+//! - 支店・営業所・店の名前で終わる社名どうしは、その名前を除いた社名が同じか、先頭の [`MIN_PREFIX_LEN`] 文字が
+//!   同じなら「判断が要る」にする (支店どうしを「新しい」にしないため)
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -102,8 +105,8 @@ pub enum IntakeError {
     Empty,
     /// 社名の列が見つからない (見出しの無いファイルでは 1 行目が中身なので、列の数だけを出す)
     NoNameColumn { columns: usize },
-    /// 形の壊れた行がある (行番号だけ)
-    Unreadable { row_no: u32 },
+    /// 元のファイルの行数と、読めた行・読めない行・空の行の合計が合わない (黙って行を落とさないため)
+    Unreadable,
     /// ファイルを読めなかった
     Io,
 }
@@ -115,7 +118,7 @@ impl IntakeError {
             Self::TooLarge { .. } | Self::TooManyRows { .. } => "too_large",
             Self::Empty => "empty",
             Self::NoNameColumn { .. } => "no_name_column",
-            Self::Unreadable { .. } => "unreadable",
+            Self::Unreadable => "unreadable",
             Self::Io => "io",
         }
     }
@@ -135,10 +138,7 @@ impl IntakeError {
             Self::NoNameColumn { columns } => format!(
                 "会社名の列が見つかりません（1 行目は {columns} 列でした）。1 行目に見出しを置き、「会社名」「企業名」「社名」「company」のいずれかの列を入れてください。"
             ),
-            Self::Unreadable { row_no } => format!(
-                "{} 行目の形が壊れているため読めませんでした。ファイルを直してからやり直してください。",
-                row_no
-            ),
+            Self::Unreadable => "ファイルを読めませんでした（元の行数と、読めた行の数が合いません）。ファイルを直してからやり直してください。".to_string(),
             Self::Io => "ファイルを読み取れませんでした。".to_string(),
         }
     }
@@ -214,6 +214,10 @@ pub struct ParsedList {
     pub rows: Vec<ReceivedRow>,
     /// 社名が空で読まなかった行の行番号
     pub skipped_rows: Vec<u32>,
+    /// 列の数が見出しと合わず、読まなかった行 (元のファイルの行番号。見出しを 1 行目と数える)
+    pub unreadable_lines: Vec<u32>,
+    /// 引用符が閉じていないため、引用符を文字として読んだ行 (同じ数え方)
+    pub loose_quote_lines: Vec<u32>,
 }
 
 // 見出しの別名 (仮。NFKC・小文字・空白と下線の除去をして比べる)
@@ -276,7 +280,116 @@ fn find_column(headers: &[String], aliases: &[&str]) -> Option<usize> {
         .find_map(|alias| keys.iter().position(|k| k == alias))
 }
 
-fn cell(record: &csv::StringRecord, index: Option<usize>) -> String {
+/// 1 件分の値。
+struct Record {
+    cells: Vec<String>,
+    /// 使った行の数 (正しく閉じた引用符の中の改行があれば 2 以上)
+    lines: usize,
+    /// 引用符が閉じていないので、引用符を文字として読んだ
+    loose_quote: bool,
+}
+
+/// 改行 (`\r\n`・`\n`・`\r`) で行に分ける。末尾の改行の後ろは行に数えない。
+fn split_lines(text: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let Some(i) = rest.find(['\n', '\r']) else {
+            lines.push(rest);
+            break;
+        };
+        lines.push(&rest[..i]);
+        let width = if rest[i..].starts_with("\r\n") { 2 } else { 1 };
+        rest = &rest[i + width..];
+    }
+    lines
+}
+
+/// `lines` の先頭から 1 件を読む。引用符が正しく閉じていなければ `None`。
+///
+/// 正しく閉じている = 閉じる引用符のすぐ後ろが、区切りか行の終わり。
+/// 引用符の中で行が変わっていて、変わる前の行だけで列の数が足りているときは、
+/// 閉じ忘れの引用符が後ろの行の引用符とつながったものとみなす (`columns` は見出しの列の数)。
+fn read_quoted(lines: &[&str], delimiter: char, columns: Option<usize>) -> Option<Record> {
+    let mut cells: Vec<String> = Vec::new();
+    let mut at = 0;
+    let mut rest = *lines.first()?;
+    loop {
+        let Some(mut inner) = rest.strip_prefix('"') else {
+            match rest.split_once(delimiter) {
+                Some((value, next)) => {
+                    cells.push(value.to_string());
+                    rest = next;
+                    continue;
+                }
+                None => {
+                    cells.push(rest.to_string());
+                    break;
+                }
+            }
+        };
+        let first = at;
+        let mut value = String::new();
+        let after = loop {
+            match inner.find('"') {
+                Some(i) => {
+                    value.push_str(&inner[..i]);
+                    let next = &inner[i + 1..];
+                    match next.strip_prefix('"') {
+                        Some(more) => {
+                            value.push('"');
+                            inner = more;
+                        }
+                        None => break next,
+                    }
+                }
+                None => {
+                    value.push_str(inner);
+                    if let Some(columns) = columns.filter(|_| at == first) {
+                        let left = columns.saturating_sub(cells.len() + 1);
+                        if left > 0 && value.matches(delimiter).count() >= left {
+                            return None;
+                        }
+                    }
+                    at += 1;
+                    value.push('\n');
+                    inner = *lines.get(at)?;
+                }
+            }
+        };
+        cells.push(value);
+        let after = if after.trim().is_empty() && !after.contains(delimiter) {
+            ""
+        } else {
+            after
+        };
+        if after.is_empty() {
+            break;
+        }
+        rest = after.strip_prefix(delimiter)?;
+    }
+    Some(Record {
+        cells,
+        lines: at + 1,
+        loose_quote: false,
+    })
+}
+
+/// 1 件を読む。引用符が閉じていなければ、その行だけ引用符を文字として読み直す
+/// (次の行からは、また普通に読む)。
+fn read_record(lines: &[&str], delimiter: char, columns: Option<usize>) -> Record {
+    read_quoted(lines, delimiter, columns).unwrap_or_else(|| Record {
+        cells: lines[0]
+            .split(delimiter)
+            // 端に残った引用符は値ではないので外す (社名を比べられるように)
+            .map(|c| c.trim().trim_matches('"').to_string())
+            .collect(),
+        lines: 1,
+        loose_quote: true,
+    })
+}
+
+fn cell(record: &[String], index: Option<usize>) -> String {
     index
         .and_then(|i| record.get(i))
         .map(|s| s.trim().to_string())
@@ -299,29 +412,27 @@ pub fn parse_has_job(raw: &str) -> Option<bool> {
 ///
 /// - 大きさ: 読む前に [`check_size`] で確かめる
 /// - 行数: 上限の行までしか読まない (もう 1 行あれば `TooManyRows`)
+/// - 引用符が閉じないまま行が変わったら、その行は引用符を文字として読む
+/// - 列の数が見出しと合わない行は読まずに、行番号を出す
+/// - 元のファイルの行数と、読めた行・読めない行・空の行の合計が合わなければ、ファイルごと読まない
 /// - 文字コード: 媒体分析と同じ検出 (UTF-8 / UTF-16 / Shift-JIS)
 pub fn parse_received(bytes: &[u8], limits: &IntakeLimits) -> Result<ParsedList, IntakeError> {
     check_size(bytes.len() as u64, limits)?;
     let (decoded, encoding) = crate::handlers::survey::upload::decode_csv_bytes(bytes);
 
-    let first_line = decoded.split(|b| *b == b'\n').next().unwrap_or_default();
-    let count = |c: u8| first_line.iter().filter(|b| **b == c).count();
-    let delimiter = if count(b'\t') > count(b',') {
-        b'\t'
+    let text = std::str::from_utf8(&decoded).map_err(|_| IntakeError::Unreadable)?;
+    let lines = split_lines(text);
+    let first_line = lines.first().copied().unwrap_or_default();
+    let delimiter = if first_line.matches('\t').count() > first_line.matches(',').count() {
+        '\t'
     } else {
-        b','
+        ','
     };
-    let mut reader = csv::ReaderBuilder::new()
-        .delimiter(delimiter)
-        .flexible(true)
-        .has_headers(true)
-        .from_reader(decoded.as_slice());
-    let headers: Vec<String> = reader
-        .headers()
-        .map_err(|_| IntakeError::Unreadable { row_no: 0 })?
-        .iter()
-        .map(|s| s.trim().to_string())
-        .collect();
+    if lines.is_empty() {
+        return Err(IntakeError::Empty);
+    }
+    let head = read_record(&lines, delimiter, None);
+    let headers: Vec<String> = head.cells.iter().map(|s| s.trim().to_string()).collect();
     let name_idx =
         find_column(&headers, NAME_HEADERS).ok_or_else(|| IntakeError::NoNameColumn {
             columns: headers.len(),
@@ -332,29 +443,55 @@ pub fn parse_received(bytes: &[u8], limits: &IntakeLimits) -> Result<ParsedList,
 
     let mut rows = Vec::new();
     let mut skipped_rows = Vec::new();
-    let mut record = csv::StringRecord::new();
+    let mut unreadable_lines = Vec::new();
+    let mut loose_quote_lines = Vec::new();
     let mut row_no: u32 = 0;
     let mut data_rows: u32 = 0;
-    while reader
-        .read_record(&mut record)
-        .map_err(|_| IntakeError::Unreadable { row_no: row_no + 1 })?
-    {
-        row_no += 1;
-        // 全部空の行は数えない
-        if record.iter().all(|c| c.trim().is_empty()) {
+    // 行の数の照らし合わせ (見出し・読めた行・読めない行・空の行)
+    let mut counted = head.lines;
+    let mut at = head.lines;
+    while at < lines.len() {
+        let line_no = at as u32 + 1;
+        let mut record = read_record(&lines[at..], delimiter, Some(headers.len()));
+        at += record.lines;
+        // 何も書かれていない行・区切りだけの行は数えない
+        if record.cells.iter().all(|c| c.trim().is_empty()) {
+            counted += record.lines;
+            if record.cells.len() > 1 {
+                row_no += 1;
+            }
             continue;
         }
+        row_no += 1;
         data_rows += 1;
         if data_rows > limits.max_rows {
             return Err(IntakeError::TooManyRows {
                 limit: limits.max_rows,
             });
         }
-        let company_name = record.get(name_idx).unwrap_or("").trim().to_string();
+        // 末尾の余りが空なら、見出しの列の数にそろえる
+        while record.cells.len() > headers.len()
+            && record.cells.last().is_some_and(|c| c.trim().is_empty())
+        {
+            record.cells.pop();
+        }
+        if record.cells.len() != headers.len() {
+            counted += record.lines;
+            unreadable_lines.push(line_no);
+            continue;
+        }
+        if record.loose_quote {
+            loose_quote_lines.push(line_no);
+        }
+        let used = record.lines;
+        let record = record.cells;
+        let company_name = cell(&record, Some(name_idx));
         if company_name.is_empty() {
+            counted += used;
             skipped_rows.push(row_no);
             continue;
         }
+        counted += used;
         rows.push(ReceivedRow {
             row_no,
             company_name,
@@ -363,10 +500,15 @@ pub fn parse_received(bytes: &[u8], limits: &IntakeLimits) -> Result<ParsedList,
             has_job: parse_has_job(&cell(&record, job_idx)),
         });
     }
+    if counted != lines.len() {
+        return Err(IntakeError::Unreadable);
+    }
     Ok(ParsedList {
         encoding,
         rows,
         skipped_rows,
+        unreadable_lines,
+        loose_quote_lines,
     })
 }
 
@@ -447,6 +589,40 @@ const BRANCH_SUFFIXES: &[&str] = &[
     "本社",
 ];
 
+/// 支店どうしを比べるときだけ見る、店の名前の後ろ (社名の一部のことがあるので、社名の正規化では外さない)。
+const STORE_SUFFIXES: &[&str] = &["事業所", "店"];
+/// 「店」で終わっても、店の名前ではなく社名の一部のもの。
+const NOT_STORE: &[&str] = &[
+    "商店",
+    "書店",
+    "酒店",
+    "工務店",
+    "薬店",
+    "代理店",
+    "販売店",
+    "喫茶店",
+    "飲食店",
+    "専門店",
+    "百貨店",
+    "量販店",
+    "茶店",
+    "米店",
+    "花店",
+    "菓子店",
+    "家具店",
+    "電器店",
+    "時計店",
+    "精肉店",
+    "鮮魚店",
+    "青果店",
+    "洋品店",
+    "呉服店",
+    "料理店",
+    "取扱店",
+    "売店",
+    "加盟店",
+];
+
 /// 旧字・異体字 → よく使う字。同じ会社が 2 通りに書かれるものだけ。
 const VARIANT_CHARS: &[(char, char)] = &[
     ('髙', '高'),
@@ -515,6 +691,7 @@ fn is_separator(c: char) -> bool {
                 | '．'
                 | '「'
                 | '」'
+                | '"'
         )
 }
 
@@ -641,23 +818,106 @@ fn strip_branch(s: &str) -> &str {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct NameKey {
     name: String,
-    /// 支店名を外した (「大和横浜支店」→「大和横浜」のように、地名が残ることがある)
+    /// 支店名を外した (「大和横浜支店」→「大和横浜」のように、地名が残ることがある)。店の名前で終わるときも真
     branch: bool,
 }
 
-fn name_key(raw: &str) -> NameKey {
-    let folded: String = raw
-        .nfkc()
-        .collect::<String>()
-        .to_lowercase()
-        .chars()
+/// 地名 (市区町村の名前。「横浜市」は「横浜」も)。支店の名前の頭の地名を外すためのもの。
+fn places() -> &'static HashSet<String> {
+    static PLACES: OnceLock<HashSet<String>> = OnceLock::new();
+    PLACES.get_or_init(|| {
+        let mut out: HashSet<String> = HashSet::new();
+        for pref in PREFECTURES {
+            out.insert((*pref).to_string());
+            for suffix in ["都", "府", "県"] {
+                out.insert(format!("{pref}{suffix}"));
+            }
+        }
+        for city in crate::geo::city_code::all_city_names() {
+            let city = fold_variants(city);
+            // 「横浜市鶴見区」は「横浜市」と「鶴見区」に分ける
+            let parts = match city.split_once('市') {
+                Some((head, ward)) if ward.ends_with('区') => {
+                    vec![format!("{head}市"), ward.to_string()]
+                }
+                _ => vec![city],
+            };
+            for part in parts {
+                let short = part.trim_end_matches(['市', '区', '町', '村']);
+                if short.chars().count() >= 2 {
+                    out.insert(short.to_string());
+                }
+                out.insert(part);
+            }
+        }
+        out
+    })
+}
+
+fn fold_variants(raw: &str) -> String {
+    raw.chars()
         .map(|c| {
             VARIANT_CHARS
                 .iter()
                 .find(|(from, _)| *from == c)
                 .map_or(c, |(_, to)| *to)
         })
-        .collect();
+        .collect()
+}
+
+impl NameKey {
+    /// 支店の名前を除いた社名。支店名で終わらない社名は `None`。
+    ///
+    /// 社名の中に残った法人格 (「サンプル測量株式会社横浜」) があれば、そこで切る。
+    /// 無ければ末尾の地名を外す (2 文字は残す)。
+    fn core(&self) -> Option<&str> {
+        if !self.branch {
+            return None;
+        }
+        let mut cur = self.name.as_str();
+        for suffix in STORE_SUFFIXES {
+            cur = cur.strip_suffix(suffix).unwrap_or(cur);
+        }
+        if let Some(i) = CORPORATE_FORMS
+            .iter()
+            .filter_map(|form| cur.find(form))
+            .filter(|i| *i > 0)
+            .min()
+        {
+            return Some(&cur[..i]);
+        }
+        for _ in 0..2 {
+            let cut = cur
+                .char_indices()
+                .skip(2)
+                .map(|(i, _)| i)
+                .find(|i| places().contains(&cur[*i..]));
+            match cut {
+                Some(i) => cur = &cur[..i],
+                None => break,
+            }
+        }
+        (cur.chars().count() >= 2).then_some(cur)
+    }
+
+    /// 支店どうしを引く鍵。どれか 1 つが同じなら「支店の名前だけが違う同じ会社」の可能性がある。
+    ///
+    /// 地名の一覧に無い支店名 (「駅前支店」など) もあるので、先頭の [`MIN_PREFIX_LEN`] 文字が同じものも拾う。
+    fn branch_keys(&self) -> Vec<String> {
+        let Some(core) = self.core() else {
+            return Vec::new();
+        };
+        let mut keys = vec![format!("core:{core}")];
+        let head: String = self.name.chars().take(MIN_PREFIX_LEN).collect();
+        if head.chars().count() == MIN_PREFIX_LEN {
+            keys.push(format!("head:{head}"));
+        }
+        keys
+    }
+}
+
+fn name_key(raw: &str) -> NameKey {
+    let folded = fold_variants(&raw.nfkc().collect::<String>().to_lowercase());
     let mut cur = strip_corporate_forms(&folded);
     let mut branch = false;
     // 「大和株式会社 東京支店」は、支店を外した後にもう一度法人格を外す
@@ -670,9 +930,12 @@ fn name_key(raw: &str) -> NameKey {
         }
         cur = next;
     }
+    let name: String = cur.chars().filter(|c| !is_separator(*c)).collect();
+    let store = STORE_SUFFIXES.iter().any(|s| name.ends_with(s))
+        && !NOT_STORE.iter().any(|s| name.ends_with(s));
     NameKey {
-        name: cur.chars().filter(|c| !is_separator(*c)).collect(),
-        branch,
+        name,
+        branch: branch || store,
     }
 }
 
@@ -797,7 +1060,7 @@ pub struct MatchedEntry {
     pub name: String,
     /// HubSpot で開く URL
     pub url: String,
-    /// 何が一致したか (`name` / `name_prefix` / `phone`)
+    /// 何が一致したか (`name` / `name_prefix` / `name_branch` / `phone`)
     pub matched_on: Vec<String>,
 }
 
@@ -858,9 +1121,14 @@ pub fn classify(
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     let mut by_phone: HashMap<String, Vec<usize>> = HashMap::new();
     let mut sorted_names: Vec<(String, usize, bool)> = Vec::new();
+    let mut by_branch: HashMap<String, Vec<usize>> = HashMap::new();
     if let Some(list) = existing {
         for (i, entry) in list.iter().enumerate() {
-            let NameKey { name, branch } = name_key(&entry.name);
+            let key = name_key(&entry.name);
+            for k in key.branch_keys() {
+                by_branch.entry(k).or_default().push(i);
+            }
+            let NameKey { name, branch } = key;
             if !name.is_empty() {
                 by_name.entry(name.clone()).or_default().push(i);
                 sorted_names.push((name, i, branch));
@@ -875,11 +1143,13 @@ pub fn classify(
     // 同じリストの中の索引 (先頭の行だけを見る)
     let mut seen_name: BTreeMap<String, (u32, bool)> = BTreeMap::new();
     let mut seen_phone: HashMap<String, u32> = HashMap::new();
+    let mut seen_branch: HashMap<String, u32> = HashMap::new();
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let key = name_key(&row.company_name);
         let name = key.name.clone();
+        let branch_keys = key.branch_keys();
         let tail = phone_tail9(&row.phone);
         let no_phone = tail.is_none();
 
@@ -888,6 +1158,7 @@ pub fn classify(
         let mut name_exact = false;
         let mut phone_hit = false;
         let mut prefix_hit = false;
+        let mut branch_hit = false;
         let mut both_same_entry = false;
         let mut truncated = false;
 
@@ -915,6 +1186,17 @@ pub fn classify(
                         hit.entry(*i).or_default().push("name_prefix");
                     }
                 }
+                // 支店どうし (社名の後ろの支店の名前だけが違う)
+                for i in branch_keys
+                    .iter()
+                    .filter_map(|k| by_branch.get(k))
+                    .flatten()
+                {
+                    let on = hit.entry(*i).or_default();
+                    if on.is_empty() {
+                        on.push("name_branch");
+                    }
+                }
             }
             if let Some(t) = &tail {
                 for i in by_phone.get(t).into_iter().flatten() {
@@ -934,6 +1216,7 @@ pub fn classify(
                 name_exact |= has_name;
                 phone_hit |= has_phone;
                 prefix_hit |= on.contains(&"name_prefix");
+                branch_hit |= on.contains(&"name_branch");
                 let entry = &list[i];
                 matched.push(MatchedEntry {
                     kind: entry.kind,
@@ -971,7 +1254,15 @@ pub fn classify(
                 duplicate_reason = Some(format!(
                     "同じリストの {first} 行目と社名が前方一致（支店名・表記の違いの可能性）"
                 ));
+            } else if let Some(first) = branch_keys.iter().find_map(|k| seen_branch.get(k)) {
+                duplicate_of = Some(*first);
+                duplicate_reason = Some(format!(
+                    "同じリストの {first} 行目と、支店の名前だけが違う（同じ会社の支店どうしの可能性）"
+                ));
             }
+        }
+        for k in branch_keys {
+            seen_branch.entry(k).or_insert(row.row_no);
         }
         if let Some(t) = &tail {
             if let Some(first) = seen_phone.get(t) {
@@ -1047,7 +1338,19 @@ pub fn classify(
                                 .to_string(),
                         );
                     }
-                    if !name_exact && !phone_hit && !prefix_hit && !no_phone && !name.is_empty() {
+                    if branch_hit {
+                        reasons.push(
+                            "支店の名前だけが違う記録がある（同じ会社の支店どうしの可能性）"
+                                .to_string(),
+                        );
+                    }
+                    if !name_exact
+                        && !phone_hit
+                        && !prefix_hit
+                        && !branch_hit
+                        && !no_phone
+                        && !name.is_empty()
+                    {
                         reasons.push("社名の正規化も電話番号の下 9 桁も一致しない".to_string());
                     }
                     if truncated {
@@ -1065,6 +1368,7 @@ pub fn classify(
             if name_exact
                 || phone_hit
                 || prefix_hit
+                || branch_hit
                 || duplicate_of.is_some()
                 || no_phone
                 || name.is_empty()
@@ -1404,6 +1708,21 @@ fn counts_of(rows: &[ClassifiedRow], skipped: u32) -> IntakeCounts {
     c
 }
 
+/// 元のファイルの行番号を並べる (多いときは先頭の 20 件)。
+fn line_list(lines: &[u32]) -> String {
+    let shown: Vec<String> = lines.iter().take(20).map(u32::to_string).collect();
+    let rest = lines.len() - shown.len();
+    format!(
+        "見出しを 1 行目として {} 行目{}",
+        shown.join("・"),
+        if rest > 0 {
+            format!(" ほか {rest} 件")
+        } else {
+            String::new()
+        }
+    )
+}
+
 /// 受け取ったバイト列から、応答までを作る (純粋な部分。口からも試験からも同じ道を通す)。
 pub fn build_response(
     bytes: &[u8],
@@ -1425,6 +1744,20 @@ pub fn build_response(
         problems.push(format!(
             "会社名が空の行が {} 件ありました（読まずに数だけ出しました）",
             parsed.skipped_rows.len()
+        ));
+    }
+    if !parsed.unreadable_lines.is_empty() {
+        problems.push(format!(
+            "読めない行が {} 件ありました（{}。列の数が見出しと合いません）。この行は判定にも件数にも入っていません",
+            parsed.unreadable_lines.len(),
+            line_list(&parsed.unreadable_lines)
+        ));
+    }
+    if !parsed.loose_quote_lines.is_empty() {
+        problems.push(format!(
+            "引用符（\"）が閉じていない行が {} 件ありました（{}）。引用符を外して読んだので、値を確かめてください",
+            parsed.loose_quote_lines.len(),
+            line_list(&parsed.loose_quote_lines)
         ));
     }
     if existing.is_none() {
