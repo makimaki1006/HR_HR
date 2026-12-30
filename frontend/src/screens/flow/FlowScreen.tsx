@@ -301,6 +301,9 @@ function FoldRow({
         ? "flow-row flow-fold flow-row-today"
         : "flow-row flow-fold";
   const count = `${String(fold.tasks.length)} 件`;
+  const states = fold.tasks.map(assigneeState);
+  const missing = states.filter((state) => state === "fallback").length;
+  const candidates = states.filter((state) => state === "candidate").length;
   return (
     <tr className={rowClass}>
       <th scope="row">
@@ -318,6 +321,14 @@ function FoldRow({
       </th>
       <td>
         <strong>{count}</strong>
+        {missing > 0 && (
+          <span className="flow-mark flow-mark-missing">
+            担当が決まっていない {missing} 件
+          </span>
+        )}
+        {candidates > 0 && (
+          <span className="flow-mark flow-mark-candidate">担当は候補 {candidates} 件</span>
+        )}
         {fold.nextMeeting !== null && (
           <small className="flow-rule">
             一番近い商談{" "}

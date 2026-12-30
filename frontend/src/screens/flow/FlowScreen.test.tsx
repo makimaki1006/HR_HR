@@ -240,12 +240,16 @@ describe("API を読む", () => {
     const tasks = Array.from({ length: 6 }, (_, index) => ({
       ...row(index, "J06b", "2099-01-05"),
       can_mark_done: true,
+      assignee_source: index < 2 ? "candidate" : "deal_field",
       meeting_on: `2099-01-${String(20 - index)}`,
     }));
     const stub = installFetch(() => jsonResponse({ ...buildEmptyResponse(), tasks }));
     render(<FlowScreen />);
     const toggle = await screen.findByRole("button", { name: "合成の見出し 6 件を開く" });
     expect(screen.queryByText("合成案件 0")).toBeNull();
+    // 開かなくても、担当が候補の件数が分かる
+    expect(screen.getByText("担当は候補 2 件")).toBeTruthy();
+    expect(screen.queryByText(/担当が決まっていない/)).toBeNull();
     expect(screen.queryByRole("button", { name: "済み" })).toBeNull();
     expect(screen.getByText(/一番近い商談/).textContent).toContain("15");
 

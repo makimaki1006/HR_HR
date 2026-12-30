@@ -571,6 +571,15 @@ impl FlowState {
             problems
                 .push("保存された決まりの表が読めないので、既定の決まりを使っています".to_string());
         }
+        for label in settings
+            .config
+            .iter()
+            .flat_map(FlowConfig::rules_without_kept_due)
+        {
+            problems.push(format!(
+                "「{label}」: 保存した決まりの表に期限の新しい欄が無いので、前から残っている分の期限が動かし始める日のままです（決まりの表に欄を足して保存し直すと直ります）"
+            ));
+        }
         if settings.roles_unreadable {
             problems.push(
                 "確かめた役割（担当の対応表）が読めないので、決まりの表の役割を使っています"

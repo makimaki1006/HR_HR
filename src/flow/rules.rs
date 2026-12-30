@@ -615,6 +615,29 @@ impl FlowConfig {
         Ok(cfg)
     }
 
+    /// 保存された表に、後から既定に足した `keep_due_business_days_before` が無い決まりの見出し。
+    /// 管理者がわざと外したのかは見分けられないので、値は足さずに知らせるだけにする
+    pub fn rules_without_kept_due(&self) -> Vec<&str> {
+        // 動かし始める日が無ければ、この欄は使わない
+        if self.go_live_date.is_none() {
+            return Vec::new();
+        }
+        let default = Self::default_rules();
+        self.rules
+            .iter()
+            .filter(|r| {
+                r.enabled
+                    && r.keep_if_on_or_after_go_live.is_some()
+                    && r.keep_due_business_days_before.is_none()
+                    && default
+                        .rules
+                        .iter()
+                        .any(|d| d.id == r.id && d.keep_due_business_days_before.is_some())
+            })
+            .map(|r| r.label.as_str())
+            .collect()
+    }
+
     /// 休みの日を読む。`validate` を通った表では失敗しない
     pub fn holiday_set(&self) -> (BTreeSet<NaiveDate>, BTreeSet<(u32, u32)>) {
         let mut days = BTreeSet::new();
