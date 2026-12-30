@@ -45,6 +45,23 @@ export function safeHref(url: string | null): string | null {
   return url.startsWith("https://") || /^\/app\/[^/]/.test(url) ? url : null;
 }
 
+/** 本文を人に渡す部品（引き継ぎの 4 行・報告書・継続の提案）。メール・貼る文のほかは、これだけにコピーを付ける。 */
+const HANDED_OVER = new Set(["handover", "regular_report", "renewal_proposal"]);
+
+/** 本文が、人に送る文・渡す文か（説明や確かめることの一覧にはコピーを付けない）。 */
+export function isTextToSend(draft: FlowDraft, drafter: string): boolean {
+  if (draft.kind === "mail" || draft.mail !== null || HANDED_OVER.has(drafter)) return true;
+  // 知らせの文。送る口が別にあるもの（朝のまとめの説明）は、貼る文ではない
+  return draft.kind === "notice" && draft.would_send.length === 0;
+}
+
+/** 作り手の名前（表・設定の名前）を、画面に出す前に外す。 */
+export function plainText(text: string): string {
+  return text
+    .replace(/（flow_[a-z_]+ の [a-z_]+）/g, "")
+    .replace(/\bFLOW_[A-Z0-9_]+\b/g, "設定");
+}
+
 export function CopyButton({ text, label }: { text: string; label: string }) {
   const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
   async function copy() {
@@ -283,7 +300,7 @@ export function DraftCard({
           {draft.warnings.map((w) => (
             <li key={w}>
               <span aria-hidden="true">▲ </span>
-              {w}
+              {plainText(w)}
             </li>
           ))}
         </ul>
@@ -304,7 +321,7 @@ export function DraftCard({
                 <th scope="row">{f.label}</th>
                 <td>{f.current ?? "—"}</td>
                 <td>{f.proposed ?? "—"}</td>
-                <td>{f.source}</td>
+                <td>{plainText(f.source)}</td>
               </tr>
             ))}
           </tbody>
@@ -330,7 +347,9 @@ export function DraftCard({
       {draft.body_text !== null && (
         <>
           <pre className="flow-body-text">{draft.body_text}</pre>
-          <CopyButton text={draft.body_text} label="本文をコピー" />
+          {isTextToSend(draft, group.drafter) && (
+            <CopyButton text={draft.body_text} label="本文をコピー" />
+          )}
         </>
       )}
       {draft.files.length > 0 && (

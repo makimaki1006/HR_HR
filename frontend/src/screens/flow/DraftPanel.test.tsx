@@ -5,7 +5,7 @@ import type { FlowDraft } from "../../generated/FlowDraft";
 import type { FlowDraftGroup } from "../../generated/FlowDraftGroup";
 import type { FlowDraftResponse } from "../../generated/FlowDraftResponse";
 import type { FlowTask } from "../../generated/FlowTask";
-import { DraftCard, hasContent, safeHref } from "./draftParts";
+import { DraftCard, hasContent, isTextToSend, plainText, safeHref } from "./draftParts";
 
 const task: FlowTask = {
   key: "TEST1-7001-1",
@@ -198,4 +198,29 @@ it("下書きを作らなかった部品は出さない（失敗・隠した数�
   expect(hasContent({ ...empty, error: "読めませんでした" })).toBe(true);
   expect(hasContent({ ...empty, drafts: [draft] })).toBe(true);
   expect(hasContent({ ...empty, hidden_drafts: 1 })).toBe(true);
+});
+
+it("「本文をコピー」は、人に送る文・渡す文だけに付ける", () => {
+  const body = { ...draft, body_text: "本文", would_write: [] };
+  const slack = { channel: "slack", to: "架空", summary: "1 通" } as FlowDraft["would_send"][number];
+  expect(isTextToSend({ ...body, kind: "mail" }, "x")).toBe(true);
+  expect(isTextToSend({ ...body, kind: "notice" }, "x")).toBe(true);
+  expect(isTextToSend({ ...body, kind: "doc" }, "handover")).toBe(true);
+  // 朝のまとめの説明・確かめることの一覧・資料
+  expect(isTextToSend({ ...body, kind: "notice", would_send: [slack] }, "x")).toBe(false);
+  expect(isTextToSend({ ...body, kind: "checklist" }, "x")).toBe(false);
+  expect(isTextToSend({ ...body, kind: "doc" }, "x")).toBe(false);
+  expect(html({ kind: "checklist", body_text: "説明の文" })).not.toContain("本文をコピー");
+  expect(html({ kind: "mail", body_text: "送る文" })).toContain("本文をコピー");
+});
+
+it("表や設定の内部の名前を画面に出さない", () => {
+  expect(plainText("HR_HR の記録（flow_records の prepublish_ok）")).toBe("HR_HR の記録");
+  expect(plainText("FLOW_SAMPLE_SWITCH が無い")).toBe("設定 が無い");
+  const h = html({
+    warnings: ["FLOW_SAMPLE_SWITCH を見てください"],
+    fields: [{ label: "確認", current: "2026-12-14", proposed: null, source: "HR_HR の記録（flow_records の prepublish_ok）" }],
+  });
+  expect(h).not.toMatch(/flow_records|prepublish_ok|FLOW_SAMPLE/);
+  expect(h).toContain("HR_HR の記録");
 });

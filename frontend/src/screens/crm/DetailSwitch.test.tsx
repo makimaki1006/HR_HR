@@ -38,10 +38,10 @@ const okR = (d: WorkspaceResponse): ApiResult<WorkspaceResponse> => ({ ok: true,
 const answer = async (c: Call | undefined, d: WorkspaceResponse) => { await act(async () => { c?.resolve(okR(d)); await Promise.resolve(); }); };
 
 const ITEMS = [makeItem('1'), makeItem('2'), makeItem('3'), makeItem('4')];
-async function renderScreen(df: DetailFetch, items = ITEMS) {
+async function renderScreen(df: DetailFetch, items = ITEMS, search = '?view=queue&owner=all') {
   const queue = (f: QueueFilters) => Promise.resolve<ApiResult<ReturnType<typeof makeResponse>>>({ ok: true, data: makeResponse(f, items) });
   render(<CallQueueScreen catalogFetcher={okCatalogFetch} userFetcher={okUserFetch} fetcher={queue} ownersFetcher={fixtureOwnersFetch} detailFetcher={df}
-    metadataFetcher={okMetadataFetch} zoomOptions={{ loadTimeoutMs: 600_000 }} initialSearch="?view=queue&owner=all" />);
+    metadataFetcher={okMetadataFetch} zoomOptions={{ loadTimeoutMs: 600_000 }} initialSearch={search} />);
   await waitFor(() => { expect(screen.getByRole('list', { name: '架電キュー' })).toBeTruthy(); });
 }
 const row = (n: string) => within(screen.getByRole('list', { name: '架電キュー' })).getByText(`架空会社${n}`).closest('button') as HTMLElement;
@@ -78,6 +78,20 @@ describe('一覧の行の値で出す見出し', () => {
     fireEvent.keyDown(row('1'), { key: 'ArrowDown' });
     expect(screen.getByTestId('row-preview').getAttribute('data-deal-id')).toBe('2');
     expect(heading('詳細会社1')).toBeNull();
+  });
+});
+
+describe('「やること」からの入口 (?deal=)', () => {
+  it('opens the linked deal even when it is not in the list, and ignores a malformed id', async () => {
+    const m = manual();
+    await renderScreen(m.fetcher, ITEMS, '?view=queue&owner=all&deal=77');
+    expect(m.normal().map(c => c.id)).toEqual(['77']);
+    await answer(m.normal()[0], detailOf('77'));
+    expect(heading('詳細会社77')).toBeTruthy();
+    cleanup();
+    const bad = manual();
+    await renderScreen(bad.fetcher, ITEMS, '?view=queue&owner=all&deal=abc');
+    expect(bad.normal()).toHaveLength(0);
   });
 });
 

@@ -211,6 +211,34 @@ fn aomi(id: &str, entered: &str) -> Value {
     }})
 }
 
+/// 件数だけの行 (担当ごと) の「やること」
+fn count_row(key: &str, junction: &str, email: &str) -> super::FlowTask {
+    super::FlowTask {
+        key: key.into(),
+        junction: junction.into(),
+        junction_label: junction.into(),
+        step_from: String::new(),
+        action: String::new(),
+        assignee_email: Some(email.into()),
+        assignee_name: None,
+        assignee_missing: false,
+        assignee_source: super::AssigneeSource::DealField,
+        has_draft: false,
+        object_type: super::FlowObjectType::Deal,
+        object_id: String::new(),
+        title: "架空さんの担当分".into(),
+        started_at: "2026-12-01T09:00:00+09:00".into(),
+        due_on: "2026-12-08".into(),
+        overdue_days: 0,
+        count: Some(120),
+        carried_count: Some(0),
+        meeting_on: None,
+        can_mark_done: false,
+        hubspot_url: String::new(),
+        app_url: None,
+    }
+}
+
 fn bpo_apo(id: &str) -> Value {
     json!({"id": id, "properties": {
         "dealname": format!("架空取引{id}"), "pipeline": "753186575", "dealstage": "1095457875",
@@ -794,8 +822,13 @@ async fn inject(session: Session, Json(v): Json<Value>) -> StatusCode {
 }
 
 fn app(flow: Arc<FlowState>) -> Router {
+    app_with(flow, None)
+}
+
+fn app_with(flow: Arc<FlowState>, hubspot: Option<Arc<HubSpotClient>>) -> Router {
     let mut state = crate::handlers::admin::contract_tests::test_state(None);
     let st = Arc::get_mut(&mut state).unwrap();
+    st.hubspot = hubspot;
     st.config.consulting_testers =
         crate::auth::consulting_testers::ConsultingTesters::from_list(TESTER);
     st.config.allowed_domains = vec!["example.com".into()];
@@ -859,6 +892,137 @@ async fn call(
     )
 }
 
+/// 件数だけの行を開くと、その担当の取引が並ぶ。見られるのは行の担当と管理者だけ
+#[tokio::test]
+async fn 件数の行の取引は担当と管理者だけに並べる() {
+    let entered = (chrono::Utc::now() - chrono::Duration::days(100)).to_rfc3339();
+    let (client, st) = start_fake(Fake {
+        results: vec![
+            (
+                "hubspot_owner_assigneddate".into(),
+                json!({"id": "71", "properties": {
+                    "dealname": "架空取引71", "hubspot_owner_assigneddate": "2026-12-01T00:00:00Z"
+                }}),
+            ),
+            (
+                "62583420".into(),
+                json!({"id": "72", "properties": {
+                    "dealname": "架空取引72", "pipeline": "62583420", "dealstage": "1",
+                    "hubspot_owner_id": "101", "hs_v2_date_entered_current_stage": entered
+                }}),
+            ),
+        ],
+        totals: vec![("hubspot_owner_assigneddate".into(), 120)],
+        ..Default::default()
+    })
+    .await;
+    let flow = flow_with_config().await;
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    flow.set_tasks_for_test(vec![
+        count_row("J04:owner:101", "J04", TESTER),
+        count_row("J11:owner:101", "J11", TESTER),
+        count_row("J03:holding:102", "J03", "head@example.com"),
+    ]);
+    st.lock().unwrap().requests.clear();
+    let app = app_with(flow, Some(client));
+    let tester = login(&app, TESTER).await;
+    let admin = login(&app, ADMIN).await;
+    let get = |key: &'static str, who: &String| {
+        let (app, who) = (app.clone(), who.clone());
+        async move {
+            let uri = format!("/api/flow/tasks/{key}/members");
+            call(&app, "GET", &uri, Some(&who), false, "").await
+        }
+    };
+
+    // 担当ごとの件数 (J04): 検索 1 回で、全部の件数と先の 50 件だけを読む
+    let (s, v) = get("J04:owner:101", &tester).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["total"], 120);
+    assert_eq!(v["items"][0]["id"], "71");
+    assert_eq!(v["items"][0]["title"], "架空取引71");
+    assert_eq!(v["items"][0]["since"], "2026-12-01");
+    assert!(v["items"][0]["hubspot_url"]
+        .as_str()
+        .unwrap()
+        .contains("/record/0-3/71/"));
+    let sent = st.lock().unwrap().requests.clone();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let body: Value = serde_json::from_str(&sent[0].2).unwrap();
+    assert_eq!(body["limit"], 50);
+    let filters = body["filterGroups"][0]["filters"].as_array().unwrap();
+    assert!(filters.len() <= 6, "{filters:?}");
+    assert!(filters
+        .iter()
+        .any(|f| f["propertyName"] == "hubspot_owner_id" && f["value"] == "101"));
+
+    // 1 件ずつ読んでまとめる決まり (J11) は、周回と同じ判定を通す
+    let (s, v) = get("J11:owner:101", &tester).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (&v["total"], &v["items"][0]["id"]),
+        (&json!(1), &json!("72"))
+    );
+
+    // ほかの人の行は無いのと同じ。管理者は、預かり (J03) の人の取引を J04 の決まりで読む
+    let (s, _) = get("J03:holding:102", &tester).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    st.lock().unwrap().requests.clear();
+    let (s, v) = get("J03:holding:102", &admin).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["total"], 120);
+    let sent = st.lock().unwrap().requests.clone();
+    assert!(sent[0].2.contains("\"102\""), "{}", sent[0].2);
+}
+
+/// 注意書きは、管理者には全部、ほかの人には自分の仕事の種類の分だけ
+#[tokio::test]
+async fn 注意書きは本人の仕事の種類の分だけ返す() {
+    let (client, _) = start_fake(Fake::default()).await;
+    let flow = flow_with_config().await;
+    // 計算から受け取る決まり (二重に配られた会社・7 日応募が無い など) が「まだ確かめていません」になる
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let problems = |email: &'static str| {
+        let app = app(flow.clone());
+        async move {
+            let c = login(&app, email).await;
+            let (_, v) = call(&app, "GET", "/api/flow/tasks", Some(&c), false, "").await;
+            v["problems"].to_string()
+        }
+    };
+    let (cs, sales, head) = (
+        "「7 日応募が無い」",
+        "「配ったリストに架電する」",
+        "「二重に配られた会社」",
+    );
+
+    let all = problems(ADMIN).await;
+    assert!(
+        all.contains(cs) && all.contains(sales) && all.contains(head),
+        "{all}"
+    );
+
+    // 架電の行を持つ人: 架電の注意だけ。コンサル担当・ほかの役割の注意は出さない
+    flow.set_tasks_for_test(vec![count_row("J11:owner:101", "J11", TESTER)]);
+    let mine = problems(TESTER).await;
+    assert!(mine.contains(sales), "{mine}");
+    assert!(!mine.contains(cs) && !mine.contains(head), "{mine}");
+
+    // コンサルの行を持つ人
+    flow.set_tasks_for_test(vec![count_row("J22:9:1", "J22", TESTER)]);
+    let mine = problems(TESTER).await;
+    assert!(mine.contains(cs), "{mine}");
+    assert!(!mine.contains(sales) && !mine.contains(head), "{mine}");
+
+    // 行も役割も無い人は仕事の種類が分からないので、役割だけの決まりのほかは出す
+    flow.set_tasks_for_test(vec![]);
+    let mine = problems(TESTER).await;
+    assert!(mine.contains(cs) && mine.contains(sales), "{mine}");
+    assert!(!mine.contains(head), "{mine}");
+    // 管理者には全部のまま
+    assert!(problems(ADMIN).await.contains(head));
+}
+
 #[tokio::test]
 async fn apiはテスターと管理者だけ_担当で絞れて済みを押せる() {
     let (client, _) = start_fake(Fake {
@@ -888,6 +1052,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
 
+    // 全員分は管理者だけ。試しの人が求めても、自分の分 (0 件) だけを返す
     let tester = login(&app, TESTER).await;
     let (s, v) = call(
         &app,
@@ -900,12 +1065,43 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["enabled"], true);
-    let all = v["tasks"].as_array().unwrap().len();
-    assert!(all >= 3, "{v}");
-    // ユニット長が未確認なことは、管理者にだけ出す
+    assert_eq!(v["tasks"], json!([]), "{v}");
+    assert_eq!(v["carried"], json!([]), "{v}");
     let unconfirmed = |v: &Value| v["problems"].to_string().contains("ユニット長が未確認");
     assert!(!unconfirmed(&v), "{v}");
+    // ほかの人の番号 (101 = fs1) を指しても同じ
+    let (_, v) = call(
+        &app,
+        "GET",
+        "/api/flow/tasks?owner=101",
+        Some(&tester),
+        false,
+        "",
+    )
+    .await;
+    assert_eq!(v["tasks"], json!([]), "{v}");
     let admin = login(&app, ADMIN).await;
+    let (_, v) = call(
+        &app,
+        "GET",
+        "/api/flow/tasks?owner=all",
+        Some(&admin),
+        false,
+        "",
+    )
+    .await;
+    assert!(v["tasks"].as_array().unwrap().len() >= 3, "{v}");
+    let (_, v) = call(
+        &app,
+        "GET",
+        "/api/flow/tasks?owner=101",
+        Some(&admin),
+        false,
+        "",
+    )
+    .await;
+    assert!(!v["tasks"].as_array().unwrap().is_empty(), "{v}");
+    // ユニット長が未確認なことは、管理者にだけ出す
     let (_, v) = call(&app, "GET", "/api/flow/tasks", Some(&admin), false, "").await;
     assert!(unconfirmed(&v), "{v}");
     let mut s = StoredSettings {
@@ -922,7 +1118,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
         &app,
         "GET",
         "/api/flow/tasks?owner=all&junction=J10",
-        Some(&tester),
+        Some(&admin),
         false,
         "",
     )

@@ -1,4 +1,5 @@
-// /app/flow: やること。工程の順・期限の順で並べて、HubSpot や案件管理・CRM の該当ページへ飛ぶ。
+// /app/flow: やること。期限切れと今日の分を一番上に、そのあとは工程の順・期限の順で並べて、
+// HubSpot や案件管理・CRM の該当ページへ飛ぶ。注意書きは 1 行にたたんで一覧の下に置く。
 // 一覧は読むだけ。下書きのある行（has_draft）は「下書きを見る」で開き、書く・送るのは中のボタンを人が押したときだけ。
 //
 // - 1-1 がまだ無い・404・enabled=false のときは「まだ動いていません」と出す（エラーの画面にしない）。
@@ -9,7 +10,7 @@
 //   読み直しが 1 回失敗しても、出ていた一覧は残して「読み直せませんでした」を上に足す。
 // - テスターでない人が直接開いたときは、proactive と同じ文面を出す（API が 403 で返す）。
 // - 見本（?mode=fixture）も、テスターか管理者のときだけ出す。
-import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   apiGet,
   apiPost,
@@ -23,17 +24,23 @@ import { formatDateJst, formatDateTimeJst } from "../job-copy/format";
 import { OutLink } from "../job-copy/Pressable";
 import { dealRecordsUrl, parseDealId } from "./dealRecordsUrl";
 import { buildFixtureResponse } from "./fixture";
+import { Members } from "./Members";
 import { Watch } from "./Watch";
 import {
+  arrangeTasks,
   assigneeState,
   bucketOf,
   foldTasks,
   groupCarried,
-  groupTasks,
+  hasMembers,
   isOverdue,
+  peopleOf,
   summarize,
+  taskAppUrl,
   todayJst,
   unassignedOnly,
+  type CarriedGroup,
+  type Person,
   type TaskFold,
   type TaskGroup,
 } from "./flowModel";
@@ -55,7 +62,7 @@ const DealRecords = lazy(() =>
 
 /**
  * 仮: 全体の行数がこの数までなら、畳んだ工程も全部開く（少ないときは畳む意味がないため）。
- * これより多いときは、期限を過ぎた行・今日の行がある工程だけ開く。
+ * これより多いときは、一番上のまとまり（期限切れと今日の分。無ければ最初の工程）だけ開く。
  */
 const SMALL_LIST_ROWS = 20;
 
@@ -74,6 +81,9 @@ const REFRESH_FAILED =
   "読み直せませんでした。いま出ているのは、最後に読めた内容です。";
 const DONE_FAILED =
   "済みにできませんでした。少し待ってからもう一度押してください。";
+
+/** 「人で絞る」の「全員」。担当が無い行（空のメール）と分ける。 */
+const ALL_PEOPLE = "*";
 
 type Scope = "me" | "all" | "unassigned";
 
@@ -139,6 +149,7 @@ function Row({
   showAssignee,
   pending,
   inFold = false,
+  carried = false,
   onDone,
 }: {
   task: FlowTask;
@@ -147,12 +158,18 @@ function Row({
   pending: boolean;
   /** たたんだ行を開いた中の 1 件か（字下げして出す） */
   inFold?: boolean;
+  /** 動かし始める前から残っている行か（期限を過ぎた数に入れないので、期限の印を出さない） */
+  carried?: boolean;
   onDone: (task: FlowTask) => Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
+  const [listOpen, setListOpen] = useState(false);
   const draftId = useId();
+  const listId = useId();
   const hasDraft = task.has_draft;
-  const bucket = bucketOf(task, today);
+  const members = hasMembers(task);
+  const appUrl = taskAppUrl(task);
+  const bucket = carried ? "later" : bucketOf(task, today);
   const assignee = assigneeState(task);
   const bucketClass =
     bucket === "overdue"
@@ -181,6 +198,20 @@ function Row({
             }}
           >
             {open ? "▾ 下書きを閉じる" : "▸ 下書きを見る"}
+          </button>
+        )}
+        {members && (
+          <button
+            type="button"
+            className="jc-button flow-draft-toggle"
+            aria-expanded={listOpen}
+            aria-controls={listOpen ? listId : undefined}
+            aria-label={`${task.title} の取引を${listOpen ? "閉じる" : "並べる"}`}
+            onClick={() => {
+              setListOpen((value) => !value);
+            }}
+          >
+            {listOpen ? "▾ 取引を閉じる" : "▸ 取引を並べる"}
           </button>
         )}
       </th>
@@ -216,20 +247,21 @@ function Row({
       >
         {task.overdue_days > 0
           ? `${String(task.overdue_days)} 営業日`
-          : isOverdue(task, today)
+          : !carried && isOverdue(task, today)
             ? "休みのみ"
             : "—"}
       </td>
       <td>
         <div className="flow-links">
-          {task.hubspot_url && (
+          {/* 件数だけの行の HubSpot の行き先は取引の全件一覧なので出さない（中の取引は「取引を並べる」で開ける） */}
+          {task.hubspot_url && !members && (
             <OutLink
               href={task.hubspot_url}
               label="HubSpot で開く"
               name={`${task.title} を HubSpot で開く`}
             />
           )}
-          {task.app_url && <a href={task.app_url}>{appLinkLabel(task.app_url)}</a>}
+          {appUrl && <a href={appUrl}>{appLinkLabel(appUrl)}</a>}
           {task.object_type === "deal" && parseDealId(task.object_id) !== null && (
             <a
               href={dealRecordsUrl(task.object_id)}
@@ -238,7 +270,7 @@ function Row({
               記録を開く
             </a>
           )}
-          {!task.hubspot_url && !task.app_url && (
+          {(!task.hubspot_url || members) && !appUrl && (
             <span className="flow-none">—</span>
           )}
         </div>
@@ -261,19 +293,32 @@ function Row({
       </td>
     </tr>
   );
-  if (!hasDraft || !open) return main;
+  const below = (id: string, content: ReactNode) => (
+    <tr id={id} className="flow-draft-row">
+      <td colSpan={showAssignee ? 8 : 7}>
+        <div className="flow-draft-slot">{content}</div>
+      </td>
+    </tr>
+  );
   return (
     <>
       {main}
-      <tr id={draftId} className="flow-draft-row">
-        <td colSpan={showAssignee ? 8 : 7}>
-          <div className="flow-draft-slot">
-            <Suspense fallback={<p role="status">読み込み中…</p>}>
-              <DraftPanel task={task} />
-            </Suspense>
-          </div>
-        </td>
-      </tr>
+      {members &&
+        listOpen &&
+        below(
+          listId,
+          <div className="flow-members-panel">
+            <Members task={task} />
+          </div>,
+        )}
+      {hasDraft &&
+        open &&
+        below(
+          draftId,
+          <Suspense fallback={<p role="status">読み込み中…</p>}>
+            <DraftPanel task={task} />
+          </Suspense>,
+        )}
     </>
   );
 }
@@ -365,24 +410,41 @@ function FoldRow({
   );
 }
 
+function TaskHead({ showAssignee }: { showAssignee: boolean }) {
+  return (
+    <thead>
+      <tr>
+        <th scope="col">やること</th>
+        <th scope="col">取引名</th>
+        {showAssignee && <th scope="col">担当</th>}
+        <th scope="col">前の工程</th>
+        <th scope="col">期限</th>
+        <th scope="col">過ぎた日数</th>
+        <th scope="col">開く</th>
+        <th scope="col">済み</th>
+      </tr>
+    </thead>
+  );
+}
+
 function Group({
   group,
   today,
   showAssignee,
-  openAll,
+  startOpen,
   pendingKeys,
   onDone,
 }: {
   group: TaskGroup;
   today: string;
   showAssignee: boolean;
-  openAll: boolean;
+  startOpen: boolean;
   pendingKeys: ReadonlySet<string>;
   onDone: (task: FlowTask) => Promise<void>;
 }) {
-  // 期限を過ぎた行・今日の行がある工程は最初から開く。人が開いた後はその操作を優先する。
+  // 人が開け閉めした後は、その操作を優先する。
   const [toggled, setToggled] = useState<boolean | null>(null);
-  const open = toggled ?? (openAll || group.overdue > 0 || group.today > 0);
+  const open = toggled ?? startOpen;
   // たたんだ行のうち、人が開いたもの
   const [openFolds, setOpenFolds] = useState<ReadonlySet<string>>(() => new Set());
   const toggleFold = (key: string): void => {
@@ -425,18 +487,7 @@ function Group({
       </summary>
       <div className="flow-scroll">
         <table className="flow-table flow-task-table">
-          <thead>
-            <tr>
-              <th scope="col">やること</th>
-              <th scope="col">取引名</th>
-              {showAssignee && <th scope="col">担当</th>}
-              <th scope="col">前の工程</th>
-              <th scope="col">期限</th>
-              <th scope="col">過ぎた日数</th>
-              <th scope="col">開く</th>
-              <th scope="col">済み</th>
-            </tr>
-          </thead>
+          <TaskHead showAssignee={showAssignee} />
           <tbody>
             {foldTasks(group.tasks, today).flatMap((line) => {
               if (line.kind === "task") return [row(line.task, false)];
@@ -462,21 +513,72 @@ function Group({
   );
 }
 
-/** 動かし始める前から残っているもの（決まりごと・担当ごとに 1 行。開けば中が見られる） */
-function Carried({
-  carried,
+/** 前から残っているものの 1 まとまり。中の行は、開いたときだけ作る（全員分だと千行を超えるため） */
+function CarriedDetails({
+  group,
   today,
   showAssignee,
   pendingKeys,
   onDone,
 }: {
-  carried: readonly FlowTask[];
+  group: CarriedGroup;
   today: string;
   showAssignee: boolean;
   pendingKeys: ReadonlySet<string>;
   onDone: (task: FlowTask) => Promise<void>;
 }) {
-  const groups = groupCarried(carried);
+  const [open, setOpen] = useState(false);
+  return (
+    <details
+      className="flow-group flow-carried-group"
+      open={open}
+      onToggle={(event) => {
+        setOpen(event.currentTarget.open);
+      }}
+    >
+      <summary className="flow-group-head">
+        <span className="flow-stage">{group.label}</span>
+        {showAssignee && <span>{group.assignee}</span>}
+        <span className="flow-count">前から残っているもの {group.count} 件</span>
+      </summary>
+      {open && (
+        <div className="flow-scroll">
+          <table className="flow-table flow-task-table">
+            <TaskHead showAssignee={showAssignee} />
+            <tbody>
+              {group.tasks.map((task) => (
+                <Row
+                  key={task.key}
+                  task={task}
+                  today={today}
+                  showAssignee={showAssignee}
+                  pending={pendingKeys.has(task.key)}
+                  carried
+                  onDone={onDone}
+                />
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </details>
+  );
+}
+
+/** 動かし始める前から残っているもの（自分の分は決まりごと・担当ごと、全員分は決まりごとに 1 行） */
+function Carried({
+  carried,
+  byPerson,
+  ...rest
+}: {
+  carried: readonly FlowTask[];
+  byPerson: boolean;
+  today: string;
+  showAssignee: boolean;
+  pendingKeys: ReadonlySet<string>;
+  onDone: (task: FlowTask) => Promise<void>;
+}) {
+  const groups = groupCarried(carried, byPerson);
   if (groups.length === 0) return null;
   return (
     <section className="flow-carried" aria-label="前から残っているもの">
@@ -485,43 +587,31 @@ function Carried({
         見張り役を動かし始める前に始まっていたものです。期限を過ぎた数には入れていません。
       </p>
       {groups.map((group) => (
-        <details key={group.key} className="flow-group flow-carried-group">
-          <summary className="flow-group-head">
-            <span className="flow-stage">{group.label}</span>
-            {showAssignee && <span>{group.assignee}</span>}
-            <span className="flow-count">前から残っているもの {group.count} 件</span>
-          </summary>
-          <div className="flow-scroll">
-            <table className="flow-table flow-task-table">
-              <thead>
-                <tr>
-                  <th scope="col">やること</th>
-                  <th scope="col">取引名</th>
-                  {showAssignee && <th scope="col">担当</th>}
-                  <th scope="col">前の工程</th>
-                  <th scope="col">期限</th>
-                  <th scope="col">過ぎた日数</th>
-                  <th scope="col">開く</th>
-                  <th scope="col">済み</th>
-                </tr>
-              </thead>
-              <tbody>
-                {group.tasks.map((task) => (
-                  <Row
-                    key={task.key}
-                    task={task}
-                    today={today}
-                    showAssignee={showAssignee}
-                    pending={pendingKeys.has(task.key)}
-                    onDone={onDone}
-                  />
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </details>
+        <CarriedDetails key={group.key} group={group} {...rest} />
       ))}
     </section>
+  );
+}
+
+/** 注意書き。1 行にたたみ、開けば全部読める。 */
+function Notes({ data }: { data: FlowTasksResponse }) {
+  if (!data.stale && data.problems.length === 0) return null;
+  return (
+    <details className="flow-notes">
+      <summary>
+        {data.problems.length > 0 && `読めなかったもの・注意 ${String(data.problems.length)} 件`}
+        <span className="flow-count">
+          最後に確かめたのは {formatDateTimeJst(data.as_of, "時刻不明")}
+        </span>
+      </summary>
+      {data.problems.length > 0 && (
+        <ul>
+          {data.problems.map((problem) => (
+            <li key={problem}>{problem}</li>
+          ))}
+        </ul>
+      )}
+    </details>
   );
 }
 
@@ -546,10 +636,13 @@ function Body({
   scope,
   isAdmin,
   today,
+  people,
+  person,
   doneError,
   refreshError,
   pendingKeys,
   onScope,
+  onPerson,
   onDone,
 }: {
   data: FlowTasksResponse;
@@ -559,10 +652,15 @@ function Body({
   scope: Scope;
   isAdmin: boolean;
   today: string;
+  /** 「全員」で絞れる人 */
+  people: readonly Person[];
+  /** 絞っている人のメール。null なら絞らない */
+  person: string | null;
   doneError: string;
   refreshError: string;
   pendingKeys: ReadonlySet<string>;
   onScope: (scope: Scope) => void;
+  onPerson: (email: string | null) => void;
   onDone: (task: FlowTask) => Promise<void>;
 }) {
   const showAssignee = scope !== "me";
@@ -571,19 +669,6 @@ function Body({
   const zeroText = zeroMessage(scope, data.unread_rules, carried.length);
   return (
     <>
-      {(data.stale || data.problems.length > 0) && (
-        <div className="flow-body flow-fresh-wrap">
-          <div className="jc-notice flow-fresh">
-            <p>
-              最後に確かめたのは {formatDateTimeJst(data.as_of, "時刻不明")} です。
-              {data.stale && "（少し古い内容です）"}
-            </p>
-            {data.problems.map((problem) => (
-              <p key={problem}>{problem}</p>
-            ))}
-          </div>
-        </div>
-      )}
       <p className="jc-snapshot-summary">
         <span>
           期限を過ぎた <strong>{counts.overdue}</strong> 件
@@ -594,6 +679,7 @@ function Body({
         <span>
           あと <strong>{counts.later}</strong> 件
         </span>
+        {data.stale && <span>少し古い内容です</span>}
       </p>
       <div className="flow-body">
         {refreshError && (
@@ -616,6 +702,25 @@ function Body({
                 {SCOPE_LABEL[value]}
               </button>
             ))}
+            {scope === "all" && (
+              <label className="flow-person">
+                人で絞る
+                <select
+                  value={person ?? ALL_PEOPLE}
+                  onChange={(event) => {
+                    const { value } = event.currentTarget;
+                    onPerson(value === ALL_PEOPLE ? null : value);
+                  }}
+                >
+                  <option value={ALL_PEOPLE}>全員</option>
+                  {people.map((p) => (
+                    <option key={p.email} value={p.email}>
+                      {p.name}（{p.rows} 行）
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
           </div>
         )}
         {doneError && (
@@ -626,13 +731,13 @@ function Body({
         {groups.length === 0 ? (
           <p className="jc-empty flow-zero">{zeroText}</p>
         ) : (
-          groups.map((group) => (
+          groups.map((group, index) => (
             <Group
               key={group.stage}
               group={group}
               today={today}
               showAssignee={showAssignee}
-              openAll={openAll}
+              startOpen={openAll || index === 0}
               pendingKeys={pendingKeys}
               onDone={onDone}
             />
@@ -640,11 +745,13 @@ function Body({
         )}
         <Carried
           carried={carried}
+          byPerson={scope !== "all"}
           today={today}
           showAssignee={showAssignee}
           pendingKeys={pendingKeys}
           onDone={onDone}
         />
+        <Notes data={data} />
       </div>
     </>
   );
@@ -697,6 +804,7 @@ export function FlowScreen() {
   const fixtureRefused = fixtureMode && nav !== null && !fixtureAllowed;
   const fixturePending = fixtureMode && nav === null;
   const [scope, setScope] = useState<Scope>("me");
+  const [person, setPerson] = useState<string | null>(null);
   const [phase, setPhase] = useState<Phase>({ kind: "loading" });
   const [doneKeys, setDoneKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [doneError, setDoneError] = useState("");
@@ -821,17 +929,27 @@ export function FlowScreen() {
       ? phase
       : null;
   const today = todayJst();
-  const tasks = useMemo(() => {
-    if (!data) return [];
-    const rest = data.tasks.filter((task) => !doneKeys.has(task.key));
-    return scope === "unassigned" ? unassignedOnly(rest) : rest;
-  }, [data, doneKeys, scope]);
-  const groups = useMemo(() => groupTasks(tasks, today), [tasks, today]);
-  const carried = useMemo(() => {
-    if (!data) return [];
-    const rest = data.carried.filter((task) => !doneKeys.has(task.key));
-    return scope === "unassigned" ? unassignedOnly(rest) : rest;
-  }, [data, doneKeys, scope]);
+  const inScope = useCallback(
+    (rows: readonly FlowTask[]): FlowTask[] => {
+      const rest = rows.filter((task) => !doneKeys.has(task.key));
+      return scope === "unassigned" ? unassignedOnly(rest) : rest;
+    },
+    [doneKeys, scope],
+  );
+  const allTasks = useMemo(() => inScope(data?.tasks ?? []), [data, inScope]);
+  const allCarried = useMemo(() => inScope(data?.carried ?? []), [data, inScope]);
+  const people = useMemo(
+    () => (scope === "all" ? peopleOf([...allTasks, ...allCarried]) : []),
+    [scope, allTasks, allCarried],
+  );
+  // 読み直して行が無くなった人・「全員」以外では絞らない
+  const picked = people.some((p) => p.email === person) ? person : null;
+  const [tasks, carried] = useMemo(() => {
+    const byPerson = (rows: FlowTask[]) =>
+      picked === null ? rows : rows.filter((task) => (task.assignee_email ?? "") === picked);
+    return [byPerson(allTasks), byPerson(allCarried)];
+  }, [allTasks, allCarried, picked]);
+  const groups = useMemo(() => arrangeTasks(tasks, today), [tasks, today]);
   const counts = useMemo(() => summarize(tasks, today), [tasks, today]);
 
   return (
@@ -839,7 +957,7 @@ export function FlowScreen() {
       <div className="jc-page-heading flow-heading">
         <h1>やること</h1>
         <p className="flow-lead">
-          工程の順・期限の順で並べます。開いただけでは、HubSpot にも人にも何も送りません。
+          期限切れと今日の分が先、そのあとは工程の順です。開いただけでは何も送りません。
         </p>
         <a href="/app/flow?records=">案件の記録を開く</a>
         <button type="button" className="jc-button" onClick={retry}>
@@ -866,10 +984,13 @@ export function FlowScreen() {
           scope={scope}
           isAdmin={isAdmin}
           today={today}
+          people={people}
+          person={picked}
           doneError={doneError}
           refreshError={refreshError}
           pendingKeys={pendingKeys}
           onScope={setScope}
+          onPerson={setPerson}
           onDone={markDone}
         />
       ) : phase.kind === "not-checked" ? (

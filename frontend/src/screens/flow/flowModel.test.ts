@@ -2,16 +2,19 @@ import { describe, expect, it } from "vitest";
 import { buildFixtureResponse, FIXTURE_ROWS } from "./fixture";
 import {
   STAGES,
+  arrangeTasks,
   assigneeState,
   bucketOf,
   compareTasks,
   foldTasks,
   groupCarried,
   groupTasks,
+  hasMembers,
   isOverdue,
   junctionRank,
   stageOf,
   summarize,
+  taskAppUrl,
   unassignedOnly,
 } from "./flowModel";
 import type { FlowTask } from "../../generated/FlowTask";
@@ -334,5 +337,43 @@ describe("foldTasks", () => {
     const past = Array.from({ length: 6 }, (_, i) => apo(i, i === 5 ? "2027-01-08" : "2026-12-28"));
     const [line] = foldTasks(past, TODAY_);
     expect(line?.kind === "fold" && line.fold.nextMeeting).toBe("2027-01-08");
+  });
+});
+
+describe("arrangeTasks", () => {
+  it("期限切れと今日の分を一番上に 1 つにまとめ、残りは工程の順。1 件も落とさない", () => {
+    const { tasks } = buildFixtureResponse(TODAY);
+    const groups = arrangeTasks(tasks, TODAY);
+    expect(groups.map((g) => g.label)).toEqual([
+      "期限切れと今日の分",
+      "引き継ぎ",
+      "継続",
+      "再契約",
+      "そのほか",
+    ]);
+    const [now, ...later] = groups;
+    expect(now?.tasks.map((t) => bucketOf(t, TODAY))).toEqual([
+      ...Array<string>(3).fill("overdue"),
+      ...Array<string>(3).fill("today"),
+    ]);
+    expect(later.every((g) => g.overdue === 0 && g.today === 0)).toBe(true);
+    expect(groups.reduce((sum, g) => sum + g.tasks.length, 0)).toBe(tasks.length);
+  });
+});
+
+describe("行の開き先", () => {
+  it("件数だけの行は、担当ごとの行と預かりの行だけ", () => {
+    const count = (key: string) => hasMembers(task({ junction: "J04", key, count: 3 }));
+    expect([count("J04:owner:101"), count("J03:holding:101:before")]).toEqual([true, true]);
+    expect(count("J03c:x")).toBe(false);
+    expect(hasMembers(task({ junction: "J04", key: "J04:owner:101", count: null }))).toBe(false);
+  });
+
+  it("CRM の入口だけの行は、取引が 1 件に決まればその取引を開く", () => {
+    const url = (over: Partial<FlowTask>) => taskAppUrl(task({ junction: "J07", ...over }));
+    expect(url({ app_url: "/app/crm", object_id: "12" })).toBe("/app/crm?deal=12");
+    expect(url({ app_url: "/app/crm", object_id: "" })).toBe("/app/crm");
+    expect(url({ app_url: "/app/job-copy?deal=12", object_id: "12" })).toBe("/app/job-copy?deal=12");
+    expect(url({ app_url: null, object_id: "12" })).toBeNull();
   });
 });

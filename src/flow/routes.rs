@@ -1,6 +1,8 @@
 //! 流れの見張り役の API。
 //!
 //! - `GET /api/flow/tasks?owner=me|all|<担当者ID>&junction=<J..>`: 今の「やること」(テスターと管理者だけ)
+//!   全員分・ほかの人の分は管理者だけ。管理者でなければ、だれを指しても自分の分だけを返す
+//! - `GET /api/flow/tasks/{key}/members`: 件数だけの行に入っている取引 (その行の担当と管理者だけ)
 //! - `POST /api/flow/tasks/{key}/done`: 「済み」(CSRF・`X-Requested-With`。暦の決まりと、決まりで許した行だけ)
 //! - `GET /api/flow/rules`・`PUT /api/flow/rules`: 決まりの表と役割の対応 (管理者だけ。保存の前に形とステージ名を確かめる)
 //! - `GET /api/flow/watch`: 土台の止まりの見張りの表 (管理者だけ。2-14)
@@ -21,8 +23,9 @@ use tower_sessions::Session;
 
 use super::detect::{jst, BusinessCalendar};
 use super::read::search_limit_problems;
-use super::rules::{resolve, FlowConfig, Pipelines, ResolvedRule};
+use super::rules::{resolve, split_role_key, Assignee, FlowConfig, Pipelines, ResolvedRule};
 use super::worker::{save_mark, save_settings, unconfirmed_units, FlowState};
+use super::FlowTask;
 use crate::crm::rbac::{self, CrmAccess};
 use crate::AppState;
 
@@ -47,6 +50,7 @@ pub(crate) fn router_with(access: CrmAccess, flow: Arc<FlowState>) -> Router<Arc
         // 土台の止まりの見張りの表 (2-14)。管理者だけ
         .route("/api/flow/watch", routing::get(watch))
         .route("/api/flow/tasks", routing::get(tasks))
+        .route("/api/flow/tasks/{key}/members", routing::get(members))
         .route("/api/flow/tasks/{key}/done", routing::post(done))
         .route("/api/flow/rules", routing::get(get_rules).put(put_rules))
         .layer(Extension(Arc::new(Ctx { access, flow })))
@@ -148,6 +152,12 @@ async fn tasks(
             )
         }
     };
+    // 全員分・ほかの人の分は管理者だけ
+    let target = if w.admin {
+        target
+    } else {
+        Some(w.email.to_ascii_lowercase())
+    };
     let junction = q
         .junction
         .as_deref()
@@ -161,11 +171,131 @@ async fn tasks(
                 .is_some_and(|a| a.eq_ignore_ascii_case(e))
         }) && junction.is_none_or(|j| t.junction.eq_ignore_ascii_case(j))
     });
+    let settings = ctx.flow.settings(state.audit.as_ref()).await;
     if w.admin {
-        let settings = ctx.flow.settings(state.audit.as_ref()).await;
         body.problems.extend(unconfirmed_units(&settings));
+    } else {
+        let snap = ctx.flow.snapshot();
+        let mine: Vec<&FlowTask> = snap.tasks.iter().filter(|t| is_mine(t, &w.email)).collect();
+        let cfg = FlowState::effective(&settings);
+        body.problems.retain(|p| concerns(p, &cfg, &mine, &w.email));
     }
     ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+fn is_mine(t: &FlowTask, email: &str) -> bool {
+    t.assignee_email
+        .as_deref()
+        .is_some_and(|a| a.eq_ignore_ascii_case(email))
+}
+
+/// 注意書き 1 つが、この人の仕事の種類に関わるか。
+///
+/// 決まりの注意は「「見出し」: …」で始まる。その決まりの行を持っている・役割の担当・
+/// 自分の行と同じ担当の項目 (取引の担当・コンサル担当など) で決まる決まりなら関わる。
+/// 見出しの無い注意 (HubSpot を読めないなど) は全員に関わる。
+/// 行も役割も無い人は仕事の種類が分からないので、項目で決まる決まりは全部関わるとみなす
+fn concerns(problem: &str, cfg: &FlowConfig, mine: &[&FlowTask], email: &str) -> bool {
+    let Some(label) = problem
+        .strip_prefix('「')
+        .and_then(|p| p.split_once("」:"))
+        .map(|(l, _)| l)
+    else {
+        return true;
+    };
+    // 入金の行の CS の宛先 (`cs_owner`) は、取引のコンサル担当から作ったもの
+    let properties = |a: &[Assignee]| -> Vec<String> {
+        a.iter()
+            .filter_map(|a| match a {
+                Assignee::OwnerProperty(p) if p == "cs_owner" => Some("consultant".to_string()),
+                Assignee::OwnerProperty(p) => Some(p.clone()),
+                Assignee::Role(_) => None,
+            })
+            .collect()
+    };
+    let has_role = |role: &str| {
+        cfg.roles
+            .iter()
+            .any(|(k, v)| split_role_key(k).0 == role && v.trim().eq_ignore_ascii_case(email))
+    };
+    let known = !mine.is_empty()
+        || cfg
+            .roles
+            .values()
+            .any(|v| v.trim().eq_ignore_ascii_case(email));
+    let mut my_properties: Vec<String> = cfg
+        .rules
+        .iter()
+        .filter(|r| mine.iter().any(|t| t.junction == r.id))
+        .flat_map(|r| properties(&r.assignee))
+        .collect();
+    // 議事の約束は決まりの表に無い (コンサル担当の仕事)
+    if mine.iter().any(|t| t.junction == super::external::JUNCTION) {
+        my_properties.push("consultant".into());
+    }
+    let mut named: Vec<(&str, Vec<String>, bool)> = cfg
+        .rules
+        .iter()
+        .filter(|r| r.label == label)
+        .map(|r| {
+            let role = r
+                .assignee
+                .iter()
+                .any(|a| matches!(a, Assignee::Role(role) if has_role(role)));
+            (r.id.as_str(), properties(&r.assignee), role)
+        })
+        .collect();
+    if label == super::external::LABEL {
+        named.push((
+            super::external::JUNCTION,
+            vec!["consultant".to_string()],
+            false,
+        ));
+    }
+    // 知らない見出しは、隠さずに出す
+    named.is_empty()
+        || named.iter().any(|(id, props, role)| {
+            *role
+                || mine.iter().any(|t| t.junction == *id)
+                || props.iter().any(|p| !known || my_properties.contains(p))
+        })
+}
+
+/// `GET /api/flow/tasks/{key}/members`: 件数だけの行に入っている取引。その行の担当と管理者だけ
+async fn members(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    Path(key): Path<String>,
+) -> Response {
+    let w = match who(&session, &state, &ctx).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    let snap = ctx.flow.snapshot();
+    // ほかの人の行は、あることも知らせない
+    let shown = |t: &&FlowTask| t.key == key && (w.admin || is_mine(t, &w.email));
+    if !ctx.flow.enabled || !snap.tasks.iter().any(|t| shown(&t)) {
+        return err(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "そのやることは今の一覧にありません",
+        );
+    }
+    let (Some(client), Some(pipelines)) = (state.crm_hubspot(), ctx.flow.pipelines().await) else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "hubspot_unavailable",
+            "いまは HubSpot を読めません",
+        );
+    };
+    let cfg = FlowState::effective(&ctx.flow.settings(state.audit.as_ref()).await);
+    let portal = crate::hubspot::deep_link::hubspot_portal_id();
+    let now = chrono::Utc::now().with_timezone(&jst());
+    match super::members::read(&client, &cfg, &pipelines, &key, &portal, now).await {
+        Ok(body) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
+        Err(why) => err(StatusCode::SERVICE_UNAVAILABLE, "unreadable", &why),
+    }
 }
 
 async fn done(

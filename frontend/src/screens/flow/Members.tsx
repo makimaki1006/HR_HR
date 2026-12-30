@@ -1,0 +1,77 @@
+// 件数だけの行（担当ごとの架電・失注から戻す先など）を開いたときに、入っている取引を並べる。
+// 読むのは開いたときだけ。先の 50 件と、残りの件数を出す。
+import { useEffect, useState } from "react";
+import { ApiHttpError, apiGet } from "../../api/client";
+import type { FlowMembersResponse } from "../../generated/FlowMembersResponse";
+import type { FlowTask } from "../../generated/FlowTask";
+import { formatDateJst } from "../job-copy/format";
+import { OutLink } from "../job-copy/Pressable";
+import { dealAppUrl } from "./flowModel";
+
+const TIMEOUT_MS = 60_000;
+
+export function Members({ task }: { task: FlowTask }) {
+  const [data, setData] = useState<FlowMembersResponse | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const abort = new AbortController();
+    void apiGet<FlowMembersResponse>(
+      `/api/flow/tasks/${encodeURIComponent(task.key)}/members`,
+      { signal: abort.signal, timeoutMs: TIMEOUT_MS },
+    ).then((res) => {
+      if (abort.signal.aborted) return;
+      if (res.ok) {
+        setData(res.data);
+        return;
+      }
+      const body =
+        res.error instanceof ApiHttpError
+          ? (res.error.body as { message?: unknown } | null | undefined)
+          : null;
+      setError(
+        typeof body?.message === "string"
+          ? body.message
+          : "取引を読めませんでした。少し待ってから、もう一度開いてください。",
+      );
+    });
+    return () => {
+      abort.abort();
+    };
+  }, [task.key]);
+
+  if (error !== "") return <p role="alert">{error}</p>;
+  if (data === null) return <p role="status">取引を読んでいます…</p>;
+  if (data.items.length === 0) {
+    return <p>いま当てはまる取引はありません。次の読み直しで、この行は消えます。</p>;
+  }
+  const rest = data.total - data.items.length;
+  return (
+    <>
+      <p className="flow-members-count">
+        いま {data.total} 件{data.truncated && "以上（途中まで読みました）"}
+        {rest > 0 && `。古いものから ${String(data.items.length)} 件を並べています（残り ${String(rest)} 件）`}
+      </p>
+      <ul className="flow-members">
+        {data.items.map((item) => (
+          <li key={item.id}>
+            <span className="flow-members-title">{item.title}</span>
+            <small>
+              番号 {item.id}
+              {item.since !== "" && `・${formatDateJst(item.since, "—")} から`}
+            </small>
+            <span className="flow-links">
+              <OutLink
+                href={item.hubspot_url}
+                label="HubSpot で開く"
+                name={`${item.title} を HubSpot で開く`}
+              />
+              <a href={dealAppUrl(task.app_url, item.id)} aria-label={`${item.title} を画面で開く`}>
+                該当ページで開く
+              </a>
+            </span>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
