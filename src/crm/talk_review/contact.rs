@@ -145,7 +145,12 @@ pub fn build_prompt(turns: &[TalkTurn]) -> String {
         r#"新規営業のアポ取り電話の文字起こし(営=営業、先=先方)を読み、次の2点を判定してください。
 
 - contacted: 受付や留守電ではなく、営業が担当者または決裁者(採用や経営の判断をする人)本人と話せたら true。日程を出していなくてもよい。受付だけで終わった・留守電・自動音声・担当者ではない人と少し話しただけ・名乗る前に切られた場合は false。
-- date_proposals: 営業が具体的な日時(週・曜日・日付。「来週の水曜か木曜」「10月25日」など)を出して打診した回数。同じ打診の言い直しも1回ずつ数える。「お時間をいただけませんか」のような日付のない依頼は数えない。contacted が false なら 0。
+  - true にするのは、担当者が名乗った(「私です」「お電話代わりました」)か、先方が自社の採用・募集の状況や日程に自分のこととして答えた場合。
+  - 電話に出た人や取り次いだ人が、担当者の不在(席外し・外出・会議・休み・もう帰った)や戻りの時刻を伝えただけなら false。
+  - 最初に出た人が名乗らずに用件を聞き返し、「結構です」「募集していない」「お断りしている」と会社として断っただけなら false。
+  - 営業が「○時ごろいらっしゃいますか」と担当者の在席を聞いただけなら false。
+  - 目当ての人とは別の人(別の支店・本社など)と話し、用件に入らなかったなら false。
+- date_proposals: 営業が具体的な日時(週・曜日・日付。「来週の水曜か木曜」「10月25日」など)を出して商談を打診した回数。同じ打診の言い直しも1回ずつ数える。「お時間をいただけませんか」のような日付のない依頼や、担当者の在席の確認(「明日はいらっしゃいますか」)は数えない。contacted が false なら 0。
 
 文字起こし:
 {tr}
@@ -176,6 +181,13 @@ pub trait ContactJudge: Send + Sync {
 
 impl ContactJudge for MiniMaxJudge {
     async fn judge(&self, turns: &[TalkTurn]) -> Result<ContactResult, JudgeError> {
+        // 受付が取り次がずに止めた電話は、MiniMax を呼ばずに接触なし (判定の段 N1 と同じ決まり)
+        if super::graph::reception_stopped(turns) {
+            return Ok(ContactResult {
+                contacted: false,
+                date_proposals: 0,
+            });
+        }
         let v = self.complete_json(&build_prompt(turns)).await?;
         parse_result(&v).ok_or_else(|| JudgeError::Transient("contact json".into()))
     }
@@ -490,7 +502,7 @@ mod tests {
             .map(|n| turn(n, "rep", "あいうえおかきくけこ"))
             .collect();
         let p = build_prompt(&long);
-        assert!(p.chars().count() < MAX_PROMPT_CHARS + 600);
+        assert!(p.chars().count() < MAX_PROMPT_CHARS + 1200);
         assert!(!p.contains("2000. 営"));
     }
 

@@ -247,6 +247,21 @@ regex!(
     N6_REFUSE,
     r"間に合って|いらな|いりません|要らな|不要|お断り|難しい|無理|ので結構|から結構|けど結構"
 );
+// N6: 合意とした発言の直後の営業の発言が電話を終えるだけなら、了承ではなく断り (2026-12-30 の抜き打ち検査)
+regex!(
+    N6_CLOSE,
+    r"失礼(します|いたします|致します|しま)|改めて?(ご連絡|お電話|させて|ます)|タイミング(を)?改め|また(ご連絡|お電話|改め|機会)|機会(が|ございましたら|ありましたら)|ご対応いただき"
+);
+// N6: 合意の後の確認 (日時の復唱・Zoom・メール・当日など)
+regex!(
+    N6_CONFIRM,
+    r"ズーム|[zZＺ][oOｏ][oOｏ][mMｍ]|URL|ＵＲＬ|url|リンク|メール|アドレス|招待|お送り|送らせ|当日|その日|オンライン|ご訪問|伺い|お打ち合わせ|お待ちして"
+);
+// N6: 担当者の在席を聞いただけの言い方 (商談の日時ではない)
+regex!(
+    N6_PRESENCE,
+    r"いらっしゃ|おられ|ご在席|在席|お戻り|戻られ|お見え|戻って(き|こ|い)"
+);
 regex!(
     DAY_NAMED,
     r"今日|本日|明日|明後日|あさって|[月火水木金土日]曜|月火|火水|水木|木金|午前|午後|その日|その時間"
@@ -2182,6 +2197,7 @@ fn n6_prompt(c: &Ctx, start: i64) -> String {
 - result: 次のどちらか。
   - "日程が決まった": この電話で、営業と先方が商談の日時に合意した。日時は営業が出しても先方が出してもよい。合意が何回かのやり取りに分かれていてもよい（例: 先「木曜なら空いてます」→ 営「では木曜の14時でいかがですか」→ 先「大丈夫です」）。決まっていた商談を別の日に決め直した電話、流れた商談を新しい日時で取り直した電話も入れる。
   - "決まらなかった": 日時に合意しなかった。断られた、「検討します」「また連絡します」「こちらから電話します」で終わった、日時を出したが返事が無いまま終わった電話。次に電話する時期を決めただけ（「また14日あたりに」「来週またお電話ください」）も商談の日時ではないのでこちら。すでに決まっていた日程を確認するだけ、同じ日のまま時刻だけを変えるだけ、お礼を言うだけの電話もこちら。
+- 次は "決まらなかった": 日時を打診された先方が「大丈夫です」「結構です」とだけ答え、営業がそのまま「失礼します」と電話を終えた（断りの「大丈夫です」）。打診の直後に「忙しい」「時間がない」「募集していない」と断られた。営業が「○時ごろいらっしゃいますか」と担当者の在席を聞いただけ。
 - agree_turn: "日程が決まった" のとき、日時に合意した発言の番号（「大丈夫です」「それでお願いします」「その日で」など）。「結構です」「大丈夫です」は了承にも断りにも使う。「間に合ってるので結構です」「今は大丈夫です」のように断っているなら合意ではない。日時の後に復唱・Zoom・メールアドレスの確認が続くことが多いので、その確認より前の合意の発言にする。"決まらなかった" なら null。
 - agree_quote: agree_turn の発言の文字を一字も変えずに写した短い一部。"決まらなかった" なら null。
 - when: "日程が決まった" のとき、決まった日時を文字起こしの言葉のまま短く（例「来週月曜の14時」）。"決まらなかった" なら null。
@@ -2233,6 +2249,13 @@ fn n6_check(
         if !e.is_empty() {
             return Err(e);
         }
+        let n = o.get("agree_turn").and_then(as_int).unwrap_or(0);
+        if let Some(why) = n6_not_agreed(c, start, n) {
+            rep.push(format!("発言 {n} は合意とみなさない: {why}"));
+            return Ok(
+                json!({"result": "決まらなかった", "agree_turn": null, "quote": null, "when": null}),
+            );
+        }
         return Ok(
             json!({"result": SCHEDULED, "agree_turn": o["agree_turn"].clone(),
             "quote": o["agree_quote"].clone(), "when": o["when"].clone()}),
@@ -2242,6 +2265,70 @@ fn n6_check(
         rep.push("決まらなかったので agree_turn・when を外した".into());
     }
     Ok(json!({"result": "決まらなかった", "agree_turn": null, "quote": null, "when": null}))
+}
+
+/// 日時にも確認にも触れているか (日時の復唱・Zoom・メールなど)
+fn n6_confirms(t: &str) -> bool {
+    has_time(t) || hit(&DAY_RE, t) || hit(&WD_RE, t) || hit(&DAY_NAMED, t) || hit(&N6_CONFIRM, t)
+}
+
+/// MiniMax が「日程が決まった」とした合意の発言 n を、コードで確かめる。合意とみなせないときは理由を返す。
+/// 2026-12-30 の抜き打ち検査で見つかった取り違え (「大丈夫です」の断り・在席の確認・日時を出していない) を止める
+fn n6_not_agreed(c: &Ctx, start: i64, n: i64) -> Option<&'static str> {
+    // 合意の後、営業が日時を復唱する・Zoom やメールを確かめるなどの確認をしている (営業の 3 発言以内)。
+    // 合意の発言が営業自身なら、その発言で確かめていればよい
+    let after: Vec<&GTurn> = c
+        .turns
+        .iter()
+        .filter(|t| t.n > n && t.sp == "営")
+        .take(3)
+        .collect();
+    let own = c.t(n).is_some_and(|t| t.sp == "営" && n6_confirms(&t.text));
+    if !own && !after.iter().any(|t| n6_confirms(&t.text)) {
+        return Some(match after.first() {
+            None => "合意の後に営業の発言が無いまま電話が終わっている",
+            Some(r) if hit(&N6_CLOSE, &r.text) => {
+                "合意の直後に営業が日時を確かめずに電話を終えている（断りの「大丈夫です」「結構です」）"
+            }
+            Some(_) => "合意の後に営業が日時を確かめていない（復唱・Zoom・メールの確認が無い）",
+        });
+    }
+    // 合意の前の営業の問いかけが、担当者の在席の確認だった
+    if let Some(q) = c.turns.iter().rev().find(|t| t.n < n && t.sp == "営") {
+        if hit(&N6_PRESENCE, &q.text)
+            && !hit(&N6_CONFIRM, &q.text)
+            && !q.text.contains("お時間")
+            && !q.text.contains("ご都合")
+        {
+            return Some("営業が聞いたのは担当者の在席で、商談の日時ではない");
+        }
+    }
+    // 合意までに日時が一度も出ていない
+    let upto = (n + 3).min(c.last);
+    if !c.turns.iter().any(|t| {
+        start <= t.n
+            && t.n <= upto
+            && (has_time(&t.text)
+                || hit(&DAY_RE, &t.text)
+                || hit(&WD_RE, &t.text)
+                || hit(&DAY_NAMED, &t.text))
+    }) {
+        return Some("合意までに日時が出ていない");
+    }
+    None
+}
+
+/// 営業が冒頭で人を呼び、受付が取り次がずに止めた電話か (接触の判定で MiniMax を呼ぶ前に使う)
+pub fn reception_stopped(turns: &[TalkTurn]) -> bool {
+    struct NoChat;
+    impl Chat for NoChat {
+        async fn chat(&self, _: &[(String, String)], _: u32) -> Result<String, ChatError> {
+            Err(ChatError::Transport("none".into()))
+        }
+    }
+    let h = Harness::new(&NoChat, turns, NaiveDate::from_ymd_opt(2000, 1, 1).unwrap());
+    let hi = h.ctx.last.min(40);
+    matches!(reception_gate(&h.ctx, hi), Some(Gate::Reception))
 }
 
 // ---------------------------------------------------------------------------
