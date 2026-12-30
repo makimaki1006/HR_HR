@@ -1,0 +1,721 @@
+//! 3 種類の判定 (`in_stage` / `date_offset` / `calendar`)。純粋関数 (HubSpot も時計も読まない)。
+//!
+//! 読み取り側が決まりごとに集めた記録 ([`FlowRecord`]) と、今日・休み・担当の対応 ([`DetectCtx`]) を渡すと、
+//! 今出す「やること」と、範囲の外で出さなかった件数を返す。状態が進んだ記録は条件に合わないので、
+//! 返す一覧に入らない (= 消える)。
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, TimeZone, Weekday};
+use sha2::{Digest, Sha256};
+
+use super::rules::{
+    parse_weekday, Aggregate, Assignee, CalendarSpec, Condition, DateSource, ObjectKind,
+    ResolvedRule, RuleKind,
+};
+use super::{AssigneeSource, FlowObjectType, FlowTask};
+
+/// 日本時間
+pub fn jst() -> FixedOffset {
+    FixedOffset::east_opt(9 * 3600).expect("JST")
+}
+
+// ---------------------------------------------------------------------------
+// 営業日
+// ---------------------------------------------------------------------------
+
+/// 営業日の暦 (土日 + 設定の休み)。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BusinessCalendar {
+    pub days: BTreeSet<NaiveDate>,
+    /// 毎年の休み (月, 日)
+    pub yearly: BTreeSet<(u32, u32)>,
+}
+
+impl BusinessCalendar {
+    pub fn new(days: BTreeSet<NaiveDate>, yearly: BTreeSet<(u32, u32)>) -> Self {
+        Self { days, yearly }
+    }
+
+    pub fn is_business_day(&self, d: NaiveDate) -> bool {
+        crate::crm::talk_review::progress::is_business_day(d)
+            && !self.days.contains(&d)
+            && !self.yearly.contains(&(d.month(), d.day()))
+    }
+
+    /// その日 (休みなら次の営業日)
+    pub fn on_or_after(&self, mut d: NaiveDate) -> NaiveDate {
+        // 長い休みでも 60 日で止める (設定の誤りで回り続けないため)
+        for _ in 0..60 {
+            if self.is_business_day(d) {
+                return d;
+            }
+            d += Duration::days(1);
+        }
+        d
+    }
+
+    /// `n` 営業日後 (0 ならその日、休みなら次の営業日)
+    pub fn add(&self, d: NaiveDate, n: u32) -> NaiveDate {
+        let mut x = self.on_or_after(d);
+        for _ in 0..n {
+            x = self.on_or_after(x + Duration::days(1));
+        }
+        x
+    }
+
+    /// `n` 営業日前 (前営業日 = 1)
+    pub fn sub(&self, d: NaiveDate, n: u32) -> NaiveDate {
+        let mut x = d;
+        for _ in 0..n {
+            x -= Duration::days(1);
+            for _ in 0..60 {
+                if self.is_business_day(x) {
+                    break;
+                }
+                x -= Duration::days(1);
+            }
+        }
+        x
+    }
+
+    /// `from` より後で `to` までの営業日の数 (`to <= from` なら 0)
+    pub fn between(&self, from: NaiveDate, to: NaiveDate) -> u32 {
+        if to <= from {
+            return 0;
+        }
+        let mut n = 0;
+        let mut d = from + Duration::days(1);
+        while d <= to {
+            if self.is_business_day(d) {
+                n += 1;
+            }
+            d += Duration::days(1);
+        }
+        n
+    }
+
+    /// その月の第 n 営業日 (月の中に無ければ None)
+    pub fn nth_of_month(&self, year: i32, month: u32, n: u32) -> Option<NaiveDate> {
+        let mut d = NaiveDate::from_ymd_opt(year, month, 1)?;
+        let mut k = 0;
+        while d.month() == month {
+            if self.is_business_day(d) {
+                k += 1;
+                if k == n {
+                    return Some(d);
+                }
+            }
+            d += Duration::days(1);
+        }
+        None
+    }
+
+    /// `d` 以降で、その月の最後の営業日 (`d` が月の最後の営業日より後なら次の月の最後の営業日)
+    pub fn month_end_from(&self, d: NaiveDate) -> NaiveDate {
+        let mut month_start = d.with_day(1).unwrap_or(d);
+        for _ in 0..3 {
+            let next = add_month(month_start);
+            let mut x = next - Duration::days(1);
+            while x >= month_start && !self.is_business_day(x) {
+                x -= Duration::days(1);
+            }
+            if x >= d && x >= month_start {
+                return x;
+            }
+            month_start = next;
+        }
+        d
+    }
+}
+
+fn add_month(d: NaiveDate) -> NaiveDate {
+    let (y, m) = if d.month() == 12 {
+        (d.year() + 1, 1)
+    } else {
+        (d.year(), d.month() + 1)
+    };
+    NaiveDate::from_ymd_opt(y, m, 1).unwrap_or(d)
+}
+
+fn prev_month(y: i32, m: u32) -> (i32, u32) {
+    if m == 1 {
+        (y - 1, 12)
+    } else {
+        (y, m - 1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 入力
+// ---------------------------------------------------------------------------
+
+/// 読み取り側が渡す 1 件 (取引か応募)。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FlowRecord {
+    pub id: String,
+    /// 取引名 (応募は空のまま。応募者の名前は読まない)
+    pub title: String,
+    pub pipeline: String,
+    pub stage: String,
+    /// 項目の値 (HubSpot の文字のまま)
+    pub props: BTreeMap<String, String>,
+    /// `NoNewerCompanyDeal` の答え。読み取り側が調べられなかったら None (条件は成り立つとみなす)
+    pub newer_company_deal: Option<bool>,
+}
+
+impl FlowRecord {
+    fn prop(&self, name: &str) -> Option<&str> {
+        self.props
+            .get(name)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// 担当者 (HubSpot の owner)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerInfo {
+    pub email: String,
+    pub name: String,
+}
+
+/// 判定に要る今の状態。
+pub struct DetectCtx<'a> {
+    pub now: DateTime<FixedOffset>,
+    pub cal: &'a BusinessCalendar,
+    /// 役割 → メール (オーナーが確かめた対応)
+    pub roles: &'a BTreeMap<String, String>,
+    /// 役割 → メールの候補 (組織の対応表から作ったもの。確かめた対応が無い役割だけに使う)
+    pub role_candidates: &'a BTreeMap<String, String>,
+    /// owner ID → 担当者
+    pub owners: &'a HashMap<String, OwnerInfo>,
+    pub fallback_email: &'a str,
+    pub portal_id: &'a str,
+    /// 「済み」を押した key
+    pub done: &'a HashSet<String>,
+    /// 決まりに `lookback_days` が無いときの範囲
+    pub default_lookback_days: u32,
+}
+
+impl DetectCtx<'_> {
+    pub fn today(&self) -> NaiveDate {
+        self.now.with_timezone(&jst()).date_naive()
+    }
+}
+
+/// 決まり 1 つの結果。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RuleOutput {
+    pub tasks: Vec<FlowTask>,
+    /// 始まりが範囲 (`lookback_days`) より前で出さなかった件数
+    pub out_of_range: usize,
+    /// 始まりの日時が読めなかった件数
+    pub missing_start: usize,
+}
+
+// ---------------------------------------------------------------------------
+// 日時の読み方
+// ---------------------------------------------------------------------------
+
+/// HubSpot の日付・日時 (`YYYY-MM-DD`・ISO 8601・UNIX ミリ秒) を JST の日時に
+pub fn parse_hubspot_time(s: &str) -> Option<DateTime<FixedOffset>> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(ms) = s.parse::<i64>() {
+        return jst().timestamp_millis_opt(ms).single();
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return jst().from_local_datetime(&d.and_hms_opt(0, 0, 0)?).single();
+    }
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|d| d.with_timezone(&jst()))
+}
+
+fn midnight(d: NaiveDate) -> DateTime<FixedOffset> {
+    jst()
+        .from_local_datetime(&d.and_hms_opt(0, 0, 0).expect("0 時"))
+        .single()
+        .expect("JST は一意")
+}
+
+fn iso(d: DateTime<FixedOffset>) -> String {
+    d.to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+}
+
+/// 取り込み名 (末尾の「 (31-40)」のような分割の印は外す。`crm::list_segments` と同じ決まり)
+pub fn import_name(source: Option<&str>, detail: Option<&str>) -> String {
+    if source != Some("IMPORT") {
+        return String::new();
+    }
+    let t = detail.unwrap_or("").trim();
+    match t.rfind(" (") {
+        Some(i)
+            if t.ends_with(')')
+                && t[i + 2..t.len() - 1]
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '-') =>
+        {
+            t[..i].trim().to_string()
+        }
+        _ => t.to_string(),
+    }
+}
+
+fn short_hash(s: &str) -> String {
+    let h = Sha256::digest(s.as_bytes());
+    h.iter().take(6).map(|b| format!("{b:02x}")).collect()
+}
+
+// ---------------------------------------------------------------------------
+// 判定
+// ---------------------------------------------------------------------------
+
+/// 1 件の記録が決まりの「今いる所」に合うか (ステージ・パイプライン・時刻によらない条件)
+fn in_scope(rule: &ResolvedRule, r: &FlowRecord) -> bool {
+    let here = (r.pipeline.clone(), r.stage.clone());
+    if !rule.stages.is_empty() && !rule.stages.contains(&here) {
+        return false;
+    }
+    if rule.not_stages.contains(&here) {
+        return false;
+    }
+    if !rule.rule.pipelines.is_empty() && !rule.rule.pipelines.contains(&r.pipeline) {
+        return false;
+    }
+    rule.rule.conditions.iter().all(|c| match c {
+        Condition::Empty { property } => r.prop(property).is_none(),
+        Condition::NotEmpty { property } => r.prop(property).is_some(),
+        Condition::Eq { property, value } => r.prop(property) == Some(value.trim()),
+        Condition::In { property, values } => r
+            .prop(property)
+            .is_some_and(|v| values.iter().any(|x| x.trim() == v)),
+        Condition::SameAs { property, other } => match (r.prop(property), r.prop(other)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        },
+        // 時刻による条件は始まりが決まってから見る
+        Condition::DateNotPassed { .. }
+        | Condition::NotAfterStart { .. }
+        | Condition::NoNewerCompanyDeal => true,
+    })
+}
+
+/// 始まりが決まってから見る条件
+fn time_conditions_hold(
+    rule: &ResolvedRule,
+    r: &FlowRecord,
+    start: DateTime<FixedOffset>,
+    today: NaiveDate,
+) -> bool {
+    rule.rule.conditions.iter().all(|c| match c {
+        Condition::DateNotPassed { property } => r
+            .prop(property)
+            .and_then(parse_hubspot_time)
+            .is_none_or(|d| d.date_naive() >= today),
+        // 日付型の項目 (YYYY-MM-DD) は日で比べ、始まりの日にした架電でも消える
+        Condition::NotAfterStart { property } => {
+            r.prop(property)
+                .is_none_or(|v| match (is_date_only(v), parse_hubspot_time(v)) {
+                    (_, None) => true,
+                    (true, Some(d)) => d.date_naive() < start.date_naive(),
+                    (false, Some(d)) => d <= start,
+                })
+        }
+        Condition::NoNewerCompanyDeal => r.newer_company_deal != Some(true),
+        _ => true,
+    })
+}
+
+/// 日付だけの値 (HubSpot の日付型の項目)
+fn is_date_only(v: &str) -> bool {
+    let v = v.trim();
+    v.len() == 10 && v.as_bytes()[4] == b'-' && v.as_bytes()[7] == b'-'
+}
+
+/// 今のステージに入った日時
+fn current_stage_entered(r: &FlowRecord) -> Option<DateTime<FixedOffset>> {
+    r.prop(&format!("hs_v2_date_entered_{}", r.stage))
+        .and_then(parse_hubspot_time)
+}
+
+/// 始まりの日時。None なら読めない
+fn start_of(rule: &ResolvedRule, r: &FlowRecord, ctx: &DetectCtx) -> Option<DateTime<FixedOffset>> {
+    let base = read_date(&rule.rule.date_source()?, r).or_else(|| {
+        rule.rule
+            .start_fallback_property
+            .as_deref()
+            .and_then(|p| read_date(&DateSource::Property { property: p.into() }, r))
+    })?;
+    match rule.rule.kind {
+        RuleKind::InStage => Some(base),
+        RuleKind::DateOffset => {
+            let base = base.date_naive();
+            let off = rule.rule.offset?;
+            let d = if off.business {
+                if off.days >= 0 {
+                    ctx.cal.add(base, off.days as u32)
+                } else {
+                    ctx.cal.sub(base, off.days.unsigned_abs())
+                }
+            } else {
+                base + Duration::days(off.days as i64)
+            };
+            Some(midnight(d))
+        }
+        RuleKind::Calendar => None,
+    }
+}
+
+/// 日付の元を読む (始まりの日時・`date_offset` の元の日は全部ここを通る)。
+/// 日付の元を増やすとき (HR_HR 側の記録など) は [`DateSource`] に足してここだけを直す
+pub fn read_date(src: &DateSource, r: &FlowRecord) -> Option<DateTime<FixedOffset>> {
+    match src {
+        DateSource::Property { property } => r.prop(property).and_then(parse_hubspot_time),
+        DateSource::CurrentStageEntered => current_stage_entered(r),
+    }
+}
+
+/// 出す日 (始まり + 「この営業日を過ぎてから」)
+fn visible_from(rule: &ResolvedRule, start: NaiveDate, ctx: &DetectCtx) -> NaiveDate {
+    match rule.rule.show_after_business_days {
+        0 => start,
+        n => ctx.cal.add(start, n),
+    }
+}
+
+fn due_of(
+    rule: &ResolvedRule,
+    r: Option<&FlowRecord>,
+    visible: NaiveDate,
+    ctx: &DetectCtx,
+) -> NaiveDate {
+    if let Some(d) = rule
+        .rule
+        .due
+        .property
+        .as_deref()
+        .and_then(|p| r?.prop(p))
+        .and_then(parse_hubspot_time)
+    {
+        return d.date_naive();
+    }
+    if rule.rule.due.month_end {
+        ctx.cal.month_end_from(visible)
+    } else {
+        ctx.cal.add(visible, rule.rule.due.business_days)
+    }
+}
+
+/// 担当 (メール, 名前, 決まらず fallback に出したか, どこから決めたか)
+fn assignee_of(
+    rule: &ResolvedRule,
+    r: Option<&FlowRecord>,
+    ctx: &DetectCtx,
+) -> (Option<String>, Option<String>, bool, AssigneeSource) {
+    for a in &rule.rule.assignee {
+        match a {
+            Assignee::OwnerProperty(p) => {
+                if let Some(o) = r.and_then(|r| r.prop(p)).and_then(|id| ctx.owners.get(id)) {
+                    if !o.email.trim().is_empty() {
+                        return (
+                            Some(o.email.clone()),
+                            Some(o.name.clone()),
+                            false,
+                            AssigneeSource::DealField,
+                        );
+                    }
+                }
+            }
+            Assignee::Role(role) => {
+                let pick = |m: &BTreeMap<String, String>| {
+                    m.get(role)
+                        .map(|e| e.trim().to_string())
+                        .filter(|e| !e.is_empty())
+                };
+                if let Some(e) = pick(ctx.roles) {
+                    return (
+                        Some(e),
+                        Some(role.clone()),
+                        false,
+                        AssigneeSource::Confirmed,
+                    );
+                }
+                if let Some(e) = pick(ctx.role_candidates) {
+                    return (
+                        Some(e),
+                        Some(role.clone()),
+                        false,
+                        AssigneeSource::Candidate,
+                    );
+                }
+            }
+        }
+    }
+    let fb = ctx.fallback_email.trim();
+    (
+        (!fb.is_empty()).then(|| fb.to_string()),
+        None,
+        true,
+        AssigneeSource::Fallback,
+    )
+}
+
+fn hubspot_url(object: ObjectKind, id: &str, portal: &str) -> String {
+    if id.is_empty() {
+        return format!("https://app.hubspot.com/contacts/{portal}/objects/0-3/views/all/list");
+    }
+    match object {
+        ObjectKind::Deal => {
+            crate::hubspot::deep_link::record_url(portal, crate::hubspot::RecordType::Deal, id)
+        }
+        ObjectKind::Applicant => {
+            format!("https://app.hubspot.com/contacts/{portal}/record/0-421/{id}/")
+        }
+    }
+}
+
+fn app_url(rule: &ResolvedRule, id: &str) -> Option<String> {
+    let t = rule.rule.app_url.as_deref()?;
+    if t.contains("{id}") {
+        (!id.is_empty()).then(|| t.replace("{id}", id))
+    } else {
+        Some(t.to_string())
+    }
+}
+
+fn object_type(o: ObjectKind) -> FlowObjectType {
+    match o {
+        ObjectKind::Deal => FlowObjectType::Deal,
+        ObjectKind::Applicant => FlowObjectType::Applicant,
+    }
+}
+
+struct Base {
+    key: String,
+    object_id: String,
+    title: String,
+    start: DateTime<FixedOffset>,
+    visible: NaiveDate,
+    count: Option<u32>,
+}
+
+fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectCtx) -> FlowTask {
+    // 集計の行は代表の記録の項目で期限を決めない
+    let due = due_of(rule, r.filter(|_| b.count.is_none()), b.visible, ctx);
+    let (email, name, missing, source) = assignee_of(rule, r, ctx);
+    FlowTask {
+        key: b.key,
+        junction: rule.rule.id.clone(),
+        junction_label: rule.rule.label.clone(),
+        step_from: rule.rule.step_from.clone(),
+        action: rule.rule.action.clone(),
+        assignee_email: email,
+        assignee_name: name,
+        assignee_missing: missing,
+        assignee_source: source,
+        has_draft: false,
+        object_type: object_type(rule.rule.object),
+        hubspot_url: hubspot_url(rule.rule.object, &b.object_id, ctx.portal_id),
+        app_url: app_url(rule, &b.object_id),
+        object_id: b.object_id,
+        title: b.title,
+        started_at: iso(b.start),
+        due_on: due.format("%Y-%m-%d").to_string(),
+        overdue_days: ctx.cal.between(due, ctx.today()),
+        count: b.count,
+        can_mark_done: rule.rule.can_mark_done,
+    }
+}
+
+fn record_title(rule: &ResolvedRule, r: &FlowRecord) -> String {
+    match rule.rule.object {
+        ObjectKind::Applicant => format!("応募 {}", r.id),
+        ObjectKind::Deal => {
+            let t = r.title.trim();
+            if t.is_empty() {
+                format!("取引 {}", r.id)
+            } else {
+                t.to_string()
+            }
+        }
+    }
+}
+
+/// 決まり 1 つを判定する。
+pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> RuleOutput {
+    let mut out = RuleOutput::default();
+    let today = ctx.today();
+    if rule.rule.kind == RuleKind::Calendar {
+        out.tasks.extend(calendar_task(rule, ctx));
+        return out;
+    }
+    let lookback = rule.rule.lookback_days.unwrap_or(ctx.default_lookback_days);
+    let cutoff = today - Duration::days(lookback as i64);
+    // 集計: 分ける値 → (件数, 一番早い始まり, 一番早く出た日, 代表の記録)
+    let mut groups: BTreeMap<String, (u32, DateTime<FixedOffset>, NaiveDate, &FlowRecord)> =
+        BTreeMap::new();
+    let mut seen = HashSet::new();
+    for r in records {
+        if !seen.insert(r.id.as_str()) || !in_scope(rule, r) {
+            continue;
+        }
+        let Some(start) = start_of(rule, r, ctx) else {
+            // date_offset の元の日 (商談日など) が空なのは「この決まりの対象でない」なので数えない
+            let date_missing = rule.rule.kind == RuleKind::DateOffset
+                && matches!(rule.rule.date, Some(DateSource::Property { .. }))
+                && rule.rule.start_fallback_property.is_none();
+            if !date_missing {
+                out.missing_start += 1;
+            }
+            continue;
+        };
+        let start_day = start.date_naive();
+        if start_day < cutoff {
+            // 今日の時点で消える記録 (過ぎた商談など) は、止まっているとは数えない
+            if time_conditions_hold(rule, r, start, today) {
+                out.out_of_range += 1;
+            }
+            continue;
+        }
+        let visible = visible_from(rule, start_day, ctx);
+        if today < visible || !time_conditions_hold(rule, r, start, today) {
+            continue;
+        }
+        if let Some(agg) = rule.rule.aggregate {
+            let group = match agg {
+                Aggregate::Owner => rule
+                    .rule
+                    .aggregate_owner_property()
+                    .and_then(|p| r.prop(p))
+                    .unwrap_or("")
+                    .to_string(),
+                Aggregate::ImportName => import_name(
+                    r.prop("hs_object_source"),
+                    r.prop("hs_object_source_detail_1"),
+                ),
+            };
+            let e = groups.entry(group).or_insert((0, start, visible, r));
+            e.0 += 1;
+            if start < e.1 {
+                e.1 = start;
+            }
+            if visible < e.2 {
+                e.2 = visible;
+            }
+            continue;
+        }
+        let key = format!("{}:{}:{}", rule.rule.id, r.id, start.timestamp());
+        if ctx.done.contains(&key) {
+            continue;
+        }
+        let base = Base {
+            key,
+            object_id: r.id.clone(),
+            title: record_title(rule, r),
+            start,
+            visible,
+            count: None,
+        };
+        out.tasks.push(make_task(rule, base, Some(r), ctx));
+    }
+    for (group, (n, start, visible, sample)) in groups {
+        let (key, title) = match rule.rule.aggregate {
+            Some(Aggregate::Owner) => {
+                let name = ctx
+                    .owners
+                    .get(&group)
+                    .map(|o| o.name.clone())
+                    .filter(|n| !n.trim().is_empty());
+                let title = match (group.is_empty(), name) {
+                    (true, _) => "担当が空の取引".to_string(),
+                    (false, Some(n)) => format!("{n} さんの担当分"),
+                    (false, None) => format!("担当者 {group} の担当分"),
+                };
+                let id = if group.is_empty() {
+                    "none"
+                } else {
+                    group.as_str()
+                };
+                (format!("{}:owner:{id}", rule.rule.id), title)
+            }
+            _ => {
+                let title = if group.is_empty() {
+                    "取り込み名の無い取り込み".to_string()
+                } else {
+                    group.clone()
+                };
+                (
+                    format!("{}:import:{}", rule.rule.id, short_hash(&group)),
+                    title,
+                )
+            }
+        };
+        let base = Base {
+            key,
+            object_id: String::new(),
+            title,
+            start,
+            visible,
+            count: Some(n),
+        };
+        out.tasks.push(make_task(rule, base, Some(sample), ctx));
+    }
+    out
+}
+
+/// 暦の決まりの、今日までで一番新しい回
+fn calendar_task(rule: &ResolvedRule, ctx: &DetectCtx) -> Option<FlowTask> {
+    let today = ctx.today();
+    let occ = match rule.rule.calendar.as_ref()? {
+        CalendarSpec::MonthlyBusinessDay(n) => {
+            let this = ctx.cal.nth_of_month(today.year(), today.month(), *n);
+            match this {
+                Some(d) if d <= today => d,
+                _ => {
+                    let (y, m) = prev_month(today.year(), today.month());
+                    ctx.cal.nth_of_month(y, m, *n)?
+                }
+            }
+        }
+        CalendarSpec::Weekly(w) => {
+            let wd: Weekday = parse_weekday(w)?;
+            let back = (7 + today.weekday().num_days_from_monday() as i64
+                - wd.num_days_from_monday() as i64)
+                % 7;
+            let d = ctx.cal.on_or_after(today - Duration::days(back));
+            if d <= today {
+                d
+            } else {
+                ctx.cal.on_or_after(today - Duration::days(back + 7))
+            }
+        }
+    };
+    let key = format!("{}:cal:{}", rule.rule.id, occ.format("%Y-%m-%d"));
+    if ctx.done.contains(&key) {
+        return None;
+    }
+    let base = Base {
+        key,
+        object_id: String::new(),
+        title: format!("{}（{}）", rule.rule.label, occ.format("%m/%d")),
+        start: midnight(occ),
+        visible: occ,
+        count: None,
+    };
+    Some(make_task(rule, base, None, ctx))
+}
+
+/// 画面に出す順: 期限を過ぎた日数の多い順 → 期限の早い順 → つなぎ目 → key
+pub fn sort_tasks(tasks: &mut [FlowTask]) {
+    tasks.sort_by(|a, b| {
+        b.overdue_days
+            .cmp(&a.overdue_days)
+            .then_with(|| a.due_on.cmp(&b.due_on))
+            .then_with(|| a.junction.cmp(&b.junction))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+}

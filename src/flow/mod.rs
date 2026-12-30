@@ -1,0 +1,104 @@
+//! 流れの見張り役 (リスト → 架電 → アポ → 商談 → 受注 → コンサル → 継続 → 再契約)。
+//!
+//! HubSpot の取引・応募が「前の工程の終わり」の状態に入ったら、次の工程の担当に「やること」を期限つきで出し、
+//! 状態が進んだら消す。つなぎ目ごとの条件は 1 つの決まりの表 (`default_rules.json`、設定で上書き) に書く。
+//! **読むだけ** (HubSpot にも人にも何も書かない・送らない)。
+//!
+//! - [`rules`]: 決まりの表の型・形の検査・ステージ名を ID に直す処理
+//! - [`detect`]: 3 種類の判定 (`in_stage` / `date_offset` / `calendar`)。純粋関数
+//! - 応答の型 ([`FlowTasksResponse`] / [`FlowTask`]) はこのファイル。画面 (`/app/flow`) はこれだけを頼りに作る
+//!
+//! HubSpot の読み取り・周回・API は別のファイル (後の PR) で足す。`FLOW_ENABLED=1` のときだけ動く。
+
+pub mod detect;
+pub mod rules;
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+/// `GET /api/flow/tasks` の応答。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct FlowTasksResponse {
+    /// 最後に回り終えた時刻 (ISO、JST)。まだ一度も回っていなければ空
+    pub as_of: String,
+    /// 2 周回分より古い (読み取りに失敗して前の結果を出しているときも)
+    pub stale: bool,
+    /// `FLOW_ENABLED` が入っているか
+    pub enabled: bool,
+    /// 読めなかった決まり・名前の合わないステージ・範囲の外の件数など (人に見せる文)
+    pub problems: Vec<String>,
+    pub tasks: Vec<FlowTask>,
+}
+
+/// 「やること」の対象の種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+pub enum FlowObjectType {
+    /// 取引 (0-3)。集計の決まり・暦の決まりで対象が 1 件に決まらないときもこれにし、`object_id` を空にする
+    Deal,
+    /// 応募 (0-421)
+    Applicant,
+}
+
+/// 担当をどこから決めたか。送る仕事 (朝の知らせなど) は `confirmed` の人にだけ送る
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AssigneeSource {
+    /// 役割の対応をオーナーが確かめた
+    Confirmed,
+    /// 組織の対応表から作った候補 (まだ確かめていない)
+    Candidate,
+    /// 取引の担当の項目 (`hubspot_owner_id`・`consultant`・`bpo_26`)
+    DealField,
+    /// 決まらず fallback に出した
+    Fallback,
+}
+
+/// 1 件の「やること」。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct FlowTask {
+    /// 決まりID + 取引/応募ID + 始まりの時刻 (同じ「やること」は同じ key)
+    pub key: String,
+    /// つなぎ目の番号 ("J06")
+    pub junction: String,
+    /// 決まりの表の見出し (設定で変えられる)
+    pub junction_label: String,
+    /// 前の工程の名前 (例「BPO がアポを取った」)
+    pub step_from: String,
+    /// やること (文面は設定)
+    pub action: String,
+    pub assignee_email: Option<String>,
+    pub assignee_name: Option<String>,
+    /// 担当の項目・役割の対応が空で、fallback に出した (fallback も空なら `assignee_email` は null)
+    pub assignee_missing: bool,
+    pub assignee_source: AssigneeSource,
+    /// 組 2 の下書きがある (下書きの口ができるまでは常に false)
+    pub has_draft: bool,
+    pub object_type: FlowObjectType,
+    /// 取引・応募の ID。集計・暦の決まりは空
+    pub object_id: String,
+    /// 取引名 (応募は「応募」と番号だけ。応募者の名前は出さない)。集計は取り込み名・担当者名など
+    pub title: String,
+    /// 始まりの日時 (ISO、JST)
+    pub started_at: String,
+    /// 期限の日 (YYYY-MM-DD)
+    pub due_on: String,
+    /// 期限を過ぎた営業日 (過ぎていなければ 0)
+    pub overdue_days: u32,
+    /// 集計の決まり (J03・J04) の件数
+    pub count: Option<u32>,
+    pub can_mark_done: bool,
+    /// HubSpot で開く (portal ID とオブジェクト ID から作る。対象が 1 件に決まらないときは一覧)
+    pub hubspot_url: String,
+    /// 案件管理・CRM の該当ページ
+    pub app_url: Option<String>,
+}
+
+/// TS の型を書き出す (`handlers::app_api` のテストから呼ぶ)。
+#[cfg(test)]
+pub(crate) fn export_ts(cfg: &ts_rs::Config) {
+    FlowTasksResponse::export_all(cfg).expect("FlowTasksResponse");
+}
+
+#[cfg(test)]
+mod tests;

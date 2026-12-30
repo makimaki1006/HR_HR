@@ -10,6 +10,7 @@ pub mod consulting_sync;
 pub mod crm;
 pub mod db;
 pub mod deal_note;
+pub mod flow;
 pub mod gemini;
 pub mod geo;
 pub mod handlers;
