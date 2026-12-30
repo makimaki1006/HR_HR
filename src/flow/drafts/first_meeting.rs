@@ -97,7 +97,7 @@ impl Drafter for FirstMeeting {
         "初回 MTG の日時・会議・案内"
     }
     fn junctions(&self) -> &'static [&'static str] {
-        &["J17b", "J19"]
+        &["J17b", "J19", "J19b"]
     }
     fn settings(&self) -> Vec<&'static SettingSpec> {
         vec![&SUBJECT, &BODY]

@@ -50,6 +50,8 @@ const NO_ROW: &[(&str, &str)] = &[
         "J05",
         "ステージの移し忘れは取引の項目から分からない。移した後は J06・J07 で見る",
     ),
+    ("J12", "申込書を送るのは J10、返事の確かめは J10c で見る"),
+    ("J14", "成約の後の取引はワークフローが作る。無いときは J14b で見る"),
     (
         "J26",
         "キャンセルの承認は J15b の行で見る。だれが・いつ・理由は、J15b の下書きから HR_HR に残す (D102)",
@@ -60,19 +62,11 @@ const NO_ROW: &[(&str, &str)] = &[
 /// これから決まりの表に入るもの: (つなぎ目・行, 表に入る番号, 中身)。表に入ったら、ここから消さないと落ちる
 const PENDING: &[(&str, &str, &str)] = &[
     ("J03c", "J03c", "二重に配られた会社がある"),
-    ("J06c", "J06c", "新規営業のアポの会議と案内"),
-    ("J08b", "J08b", "商談メモが付いた"),
-    ("J08c", "J08c", "ヨミのまま止まっている商談 (D113)"),
-    ("J09b", "J09b", "未実施の後、次回架電日を過ぎた (D109)"),
-    ("J12", "J10c", "申込書を送って 2 営業日、返事が無い"),
     ("J13", "J13", "申込書が返ってきた"),
-    ("J14", "J14b", "成約したのに計上の取引が無い"),
     ("J16e", "J16e", "入金の期日を過ぎた"),
     ("J22b", "J22b", "掲載中の求人が 0 件"),
     ("J22c", "J22c", "7 日応募が無い"),
     ("J22d", "J22d", "定期 MTG の 2 営業日前"),
-    ("J24b", "J24b", "継続のヨミのまま満了を過ぎた (D111)"),
-    ("J24c", "J24c", "継続済なのに次の契約の取引が無い (D114)"),
 ];
 
 /// 行は出るが、下書きの部品が無い番号と、その理由。部品が入ったら、ここから消さないと落ちる
@@ -114,7 +108,7 @@ const PROPERTIES: &[(&str, &str)] = &[
         "deals",
         "dealname pipeline dealstage createdate hs_object_id hs_lastmodifieddate hs_object_source_detail_1 \
          hs_v2_date_entered_current_stage hubspot_owner_id hubspot_owner_assigneddate bpo_13 bpo_20 bpo_26 \
-         risuto_kadennbi scheduled_business_meeting_date jikan consultant contract_start_date \
+         risuto_kadennbi risuto_saikadennbi notes_last_updated scheduled_business_meeting_date jikan consultant contract_start_date \
          contract_expiration_date",
     ),
     (
@@ -965,8 +959,11 @@ async fn bpo_front(c: &mut Chain) {
         .await;
     let before = [("J07", "fs1", "2027-04-22")];
     c.step("商談の前日", "2027-04-22T10:00", &before).await;
-    // 切れ目 7: 確かめても、当日まで J07 が残る
-    c.step("商談の当日", "2027-04-23T10:00", &before).await;
+    // 確かめた記録を入れると、当日を待たずに消える (D112)
+    c.record(BPO_DEAL, "meeting_confirmed", "", "2027-04-23")
+        .await;
+    c.step("前日の確認をした", "2027-04-22T15:00", &[]).await;
+    c.step("商談の当日", "2027-04-23T10:00", &[]).await;
     meeting_note(c, BPO_DEAL);
     c.step(
         "商談の翌営業日、BPO の取引がそのまま",
@@ -1002,12 +999,25 @@ async fn sales_front(c: &mut Chain) {
     let t = "2027-04-15T10:00";
     c.set(FS_DEAL, t, MEETING);
     c.stage(FS_DEAL, t, SHO, "52035886");
-    c.step("新規営業がアポを取った", t, &[]).await;
+    c.step(
+        "新規営業がアポを取った",
+        t,
+        &[("J06c", "fs1", "2027-04-15")],
+    )
+    .await;
+    c.done("J06c");
     let before = [("J07", "fs1", "2027-04-22")];
     c.step("商談の前日", "2027-04-22T10:00", &before).await;
-    // 切れ目 7: 確かめても、当日まで J07 が残る
+    // 確かめた記録を入れなければ、当日まで残る
     c.step("商談の当日", "2027-04-23T10:00", &before).await;
+    c.record(FS_DEAL, "meeting_confirmed", "", "2027-04-23")
+        .await;
+    c.step("当日に確かめた", "2027-04-23T11:00", &[]).await;
     meeting_note(c, FS_DEAL);
+    let t = "2027-04-23T16:00";
+    c.set(FS_DEAL, t, &[("notes_last_updated", &utc(t))]);
+    c.step("商談メモが付いた", t, &[("J08b", "fs1", "2027-04-23")])
+        .await;
     c.step(
         "商談の翌営業日、結果が無い",
         "2027-04-26T10:00",
@@ -1027,16 +1037,26 @@ async fn won(c: &mut Chain) {
     c.step("A ヨミにした", t, &[("J10", "ops", "2027-05-06")])
         .await;
     c.record(FS_DEAL, "order_sent", "", "2027-04-30").await;
-    // 切れ目 9: 送ったと記録しても J10 が残る (返事待ちの J10c に替わるはず)
+    c.step("申込書を送った", "2027-05-06T10:00", &[]).await;
     c.step(
-        "申込書を送った",
-        "2027-05-06T10:00",
-        &[("J10", "ops", "2027-05-06")],
+        "送って 2 営業日、返事が無い",
+        "2027-05-07T09:00",
+        &[("J10c", "fs1", "2027-05-07")],
     )
     .await;
     let t = "2027-05-07T10:00";
     c.stage(FS_DEAL, t, SHO, "52017683");
-    c.deal(KEI_DEAL, t, KEI, "53282375", &[("hubspot_owner_id", "101")]);
+    c.deal(
+        KEI_DEAL,
+        t,
+        KEI,
+        "53282375",
+        &[
+            ("hubspot_owner_id", "101"),
+            ("contract_start_date", "2027-05-17"),
+        ],
+    );
+    c.with(|w| w.link(("deals", FS_DEAL), ("deals", KEI_DEAL)));
     c.deal(
         NOU_DEAL,
         t,
@@ -1086,13 +1106,9 @@ async fn to_listing(c: &mut Chain) {
     c.record(NOU_DEAL, "first_mtg_date", "", "2027-05-21").await;
     c.step("引き継ぎ、初回 MTG の日を決めた", "2027-05-12T10:00", &[])
         .await;
-    // 切れ目 3: 初回 MTG の日 (5/21) の記録を見ず、契約開始日だけで出る
-    c.step(
-        "契約開始から 3 営業日",
-        "2027-05-20T10:00",
-        &[("J19", "cs1", "2027-05-20")],
-    )
-    .await;
+    // 初回 MTG は 5/21 と記録してあるので、契約開始日からは出ない (記録が無い・過ぎた話は late_first_mtg)
+    c.step("契約開始から 3 営業日", "2027-05-20T10:00", &[])
+        .await;
     let t = "2027-05-21T15:00";
     c.stage(NOU_DEAL, t, NOU, "52016154");
     c.with(|w| {
@@ -1236,20 +1252,24 @@ async fn renewal(c: &mut Chain) {
     let t = "2027-09-21T10:00";
     c.stage(NOU_DEAL, t, NOU, "1216616082");
     c.step("継続のヨミを入れた", t, &[]).await;
-    // 切れ目 4: 満了が来ても、ヨミのままの取引には行が出ない
     c.step("満了の日、ヨミのまま", "2027-11-16T09:00", &[])
         .await;
-    let t = "2027-11-16T10:00";
+    c.step(
+        "満了の翌営業日、ヨミのまま (D111)",
+        "2027-11-17T09:00",
+        &[("J24b", "cs1", "2027-11-17")],
+    )
+    .await;
+    let t = "2027-11-17T10:00";
     c.stage(NOU_DEAL, t, NOU, "52016159");
     c.step("解約になった", t, &[]).await;
     c.step(
         "解約から 90 日",
-        "2028-02-14T10:00",
-        &[("J25", "head", "2028-02-21")],
+        "2028-02-15T10:00",
+        &[("J25", "head", "2028-02-22")],
     )
     .await;
-    // 切れ目 11: 2028 年の祝日は暦の表にまだ無いので、祝日をまたがない日にする
-    let t = "2028-02-24T10:00";
+    let t = "2028-02-22T10:00";
     c.deal(
         NEXT_DEAL,
         t,
@@ -1261,10 +1281,12 @@ async fn renewal(c: &mut Chain) {
         ],
     );
     c.step("架電リストに戻した", t, &[]).await;
+    // 2/23 は祝日
+    c.step("戻して 4 営業日", "2028-02-29T10:00", &[]).await;
     c.step(
         "戻して 5 営業日、架電が無い (最初の工程に戻る)",
-        "2028-03-02T10:00",
-        &[("J04", "fs2", "2028-03-09")],
+        "2028-03-01T10:00",
+        &[("J04", "fs2", "2028-03-08")],
     )
     .await;
 }
@@ -1293,9 +1315,17 @@ async fn not_held(c: &mut Chain) {
     let t = "2027-04-27T10:00";
     c.stage(BPO_DEAL, t, BPO, "1330563334");
     c.set(BPO_DEAL, t, &[("bpo_13", "2027-04-28")]);
-    // 切れ目 1: 次回架電日を過ぎても行が出ない (架電一覧だけが頼り)
     c.step("商談未実施処理へ移した", t, &[]).await;
-    c.step("次回架電日を過ぎた", "2027-05-14T10:00", &[]).await;
+    // 4/29 は休み
+    c.step(
+        "次回架電日を過ぎた (D109)",
+        "2027-04-30T10:00",
+        &[("J09b", "fs1", "2027-05-07")],
+    )
+    .await;
+    let t = "2027-05-06T10:00";
+    c.set(BPO_DEAL, t, &[("bpo_13", "2027-05-20")]);
+    c.step("次回架電日を入れ直した", t, &[]).await;
 }
 
 /// 分かれ道: 新規営業の商談が流れ、日を決め直した
@@ -1307,8 +1337,9 @@ async fn rescheduled(c: &mut Chain) {
         "52035886",
         &[("hubspot_owner_id", "101"), MEETING[0], MEETING[1]],
     );
-    let late = [("J08", "fs1", "2027-04-26")];
+    let late = [("J06c", "fs1", "2027-04-15"), ("J08", "fs1", "2027-04-26")];
     c.step("商談の翌営業日", "2027-04-26T10:00", &late).await;
+    c.done("J06c");
     c.set(
         FS_DEAL,
         "2027-04-27T09:00",
@@ -1361,19 +1392,51 @@ async fn cancelled(c: &mut Chain) {
     won(c).await;
     let t = "2027-05-10T10:00";
     c.stage(KEI_DEAL, t, KEI, "53292313");
-    // 切れ目 2: 納品管理の取引がそのままなので、キャンセルした契約の CS の担当決めが残る
-    let cs = ("J17", "manager", "2027-05-10");
-    c.step(
-        "キャンセルになった",
-        t,
-        &[("J15b", "acct", "2027-05-17"), cs],
-    )
-    .await;
+    // 納品管理の取引がそのままでも、CS の担当決めは消える (D110)
+    c.step("キャンセルになった", t, &[("J15b", "acct", "2027-05-17")])
+        .await;
     c.stage(NOU_DEAL, "2027-05-11T09:00", NOU, "52016158");
     c.step(
         "納品管理も解約済にした",
         "2027-05-11T10:00",
         &[("J15b", "acct", "2027-05-17")],
+    )
+    .await;
+}
+
+/// 分かれ道: 初回 MTG の日が決まらず、決めた日も過ぎた
+async fn late_first_mtg(c: &mut Chain) {
+    c.deal(
+        NOU_DEAL,
+        "2027-05-07T10:00",
+        NOU,
+        "52016153",
+        &[
+            ("consultant", "201"),
+            ("hubspot_owner_id", "101"),
+            ("contract_start_date", "2027-05-17"),
+        ],
+    );
+    c.step(
+        "CS の担当が決まった",
+        "2027-05-11T10:00",
+        &[("J17b", "cs1", "2027-05-10"), ("J18", "fs1", "2027-05-17")],
+    )
+    .await;
+    c.done("J18");
+    c.step(
+        "契約開始から 3 営業日、日が決まらない",
+        "2027-05-20T10:00",
+        &[("J17b", "cs1", "2027-05-10"), ("J19", "cs1", "2027-05-20")],
+    )
+    .await;
+    c.record(NOU_DEAL, "first_mtg_date", "", "2027-05-24").await;
+    c.step("初回 MTG の日を決めた", "2027-05-21T10:00", &[])
+        .await;
+    c.step(
+        "決めた日を過ぎた",
+        "2027-05-25T10:00",
+        &[("J19b", "cs1", "2027-05-25")],
     )
     .await;
 }
@@ -1437,23 +1500,55 @@ async fn no_applicant(c: &mut Chain) {
 async fn stuck(c: &mut Chain) {
     let owner = ("hubspot_owner_id", "101");
     c.deal(FS_DEAL, "2027-04-27T10:00", SHO, "52035888", &[owner]);
-    // 切れ目 8: 動きが無くても行が出ない
-    c.step("D ヨミのまま 14 日", "2027-05-12T10:00", &[]).await;
-    c.stage(FS_DEAL, "2027-05-13T10:00", SHO, "52017683");
-    // 切れ目 10: 計上の取引が作られなくても行が出ない
-    c.step("成約から 1 営業日、計上が無い", "2027-05-14T10:00", &[])
+    c.step("D ヨミのまま 14 日 (水曜)", "2027-05-12T10:00", &[])
         .await;
+    c.step(
+        "D ヨミのまま、次の月曜 (D113)",
+        "2027-05-17T10:00",
+        &[("J08c", "fs1", "2027-05-20")],
+    )
+    .await;
+    c.stage(FS_DEAL, "2027-05-18T10:00", SHO, "52017683");
+    c.step(
+        "成約から 1 営業日、計上が無い",
+        "2027-05-19T10:00",
+        &[("J14b", "ops", "2027-05-19")],
+    )
+    .await;
+    c.done("J14b");
     let t = "2027-11-16T10:00";
     c.deal(
         NOU_DEAL,
         t,
         NOU,
         "66848546",
-        &[owner, ("consultant", "201")],
+        &[
+            owner,
+            ("consultant", "201"),
+            ("contract_start_date", "2027-05-17"),
+        ],
     );
-    // 切れ目 10 の後半: 次の契約の取引が無くても行が出ない
-    c.step("継続済から 3 営業日、次が無い", "2027-11-19T10:00", &[])
-        .await;
+    c.step("継続済にした", "2027-11-18T10:00", &[]).await;
+    c.step(
+        "継続済から 3 営業日、次が無い (D114)",
+        "2027-11-19T10:00",
+        &[("J24c", "ops", "2027-11-22")],
+    )
+    .await;
+    c.deal(
+        NEXT_DEAL,
+        "2027-11-22T09:00",
+        NOU,
+        "52016153",
+        &[owner, ("contract_start_date", "2027-11-17")],
+    );
+    // 11/23 は休み。次の契約は、CS の担当決めから始まる
+    c.step(
+        "次の契約の取引を作った",
+        "2027-11-22T10:00",
+        &[("J17", "manager", "2027-11-24")],
+    )
+    .await;
 }
 
 /// 動かし始める日 (2027-01-04) をまたぐ取引。12/29〜1/3 は休み。
@@ -1574,20 +1669,21 @@ async fn 取引1件がリストから再契約まで次の人のやることに�
             }
         };
     }
-    let (a, b, c, d, e, f, g, h, i, j, k) = futures::join!(
+    let (a, b, c, d, e, f, g, h, i, j, k, l) = futures::join!(
         main(true),
         main(false),
         branch!("未実施", not_held),
         branch!("日を決め直す", rescheduled),
         branch!("失注", lost),
         branch!("キャンセル", cancelled),
+        branch!("初回 MTG が遅れる", late_first_mtg),
         branch!("未入金", unpaid),
         branch!("応募なし・掲載 0 件", no_applicant),
         branch!("止まった取引", stuck),
         branch!("動かし始める日", go_live),
         branch!("暦", calendar_rows),
     );
-    for c in [a, b, c, d, e, f, g, h, i, j, k] {
+    for c in [a, b, c, d, e, f, g, h, i, j, k, l] {
         c.end(&mut seen, &mut errors);
     }
 

@@ -8,6 +8,7 @@ use super::cs_facts::jp_day;
 use super::meeting_followup::meeting_note::prop;
 use super::*;
 use crate::flow::detect::parse_hubspot_time;
+use crate::flow::FlowObjectType;
 
 pub static DRAFTER: MeetingConfirm = MeetingConfirm;
 

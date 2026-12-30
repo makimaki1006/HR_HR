@@ -11,9 +11,10 @@ use super::cs_facts::jp_day;
 use super::meeting_followup::meeting_note::prop;
 use super::*;
 use crate::flow::detect::{detect, parse_hubspot_time, DetectCtx, CARRIED_SUFFIX};
-use crate::flow::read::{read_rule, ReadStats};
+use crate::flow::read::{read_pipelines, read_rule, ReadStats};
 use crate::flow::rules::{resolve, Condition, Pipelines, ResolvedRule};
 use crate::flow::worker::{is_carried, FlowState};
+use crate::flow::FlowObjectType;
 
 pub static DRAFTER: GapNotes = GapNotes;
 
@@ -75,11 +76,10 @@ impl Drafter for GapNotes {
             };
             match owner_of_key(&task.key) {
                 Some((owner, carried)) => {
-                    let pipelines = FlowState::global().pipelines().await.ok_or_else(|| {
-                        DraftError(
-                            "取引の一覧をまだ作れません。少し待ってから作り直してください".into(),
-                        )
-                    })?;
+                    let pipelines = match FlowState::global().pipelines().await {
+                        Some(p) => p,
+                        None => read_pipelines(ctx.hubspot()?, &mut ReadStats::default()).await?,
+                    };
                     let (rows, truncated) =
                         rows_of(ctx, &task.junction, owner, carried, &pipelines).await?;
                     list_rows(&mut d, &rows, truncated);
