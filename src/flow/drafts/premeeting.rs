@@ -6,7 +6,7 @@
 //! 判定の決まりは `crate::flow::maekaku` (HSA の `maekaku_check.py` と同じ)。
 //!
 //! 環境の変数 (どれも未設定なら動かない・送らない):
-//! - `FLOW_MAEKAKU_SLACK`: Slack のまとめのスイッチ (`off` 既定 / `button` / `auto`)
+//! - `FLOW_MAEKAKU_SLACK`: Slack のまとめのスイッチ (`off` 既定。`auto` のときだけ、朝の周回が 1 日 1 通送る)
 //! - `FLOW_MAEKAKU_SLACK_TOKEN`: 投稿に使う Bot のトークン。無ければ `TALK_REVIEW_SLACK_BOT_TOKEN`
 //! - `FLOW_MAEKAKU_SLACK_CHANNEL`: 投稿先のチャンネル ID (設定 `maekaku.slack_channel` が優先)
 //! - `FLOW_MAEKAKU_AI`: 判定に MiniMax を使うか (`off` 既定 / `auto`)。off なら 1 回も呼ばず、通話の記録だけを並べる
@@ -18,9 +18,12 @@
 //! 判定は 25 秒で待つのをやめ、裏で続いた結果を次に作るときに使う (`maekaku::JudgeMemory`)。
 //! 待っている間もほかの下書きは出す。
 //!
-//! 2-0 の 2 段目（押すボタンの口）は、`would_send` 1 件につき [`Drafter::send`] を 1 回だけ呼ぶ。
-//! まとめの 1 通を作る朝の周回はまだ無いので、`send` は何も送らず理由を返す
-//! （1 取引のボタンから送ると、その日の対象 1 件ごとに投稿が重なるため）。
+//! まとめの 1 通は朝の周回 (`premeeting_morning.rs`) が送る。1 取引のボタンから送ると、その日の対象 1 件ごとに
+//! 投稿が重なるので、[`Drafter::send`] は何も送らず理由を返す。
+
+#[path = "premeeting_morning.rs"]
+mod morning;
+pub use morning::spawn_worker as spawn_morning;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -628,6 +631,7 @@ impl Drafter for Premeeting {
             &MAIL_SUBJECT,
             &RESCHEDULE,
             &SLACK_CHANNEL,
+            &morning::SLACK_TIME,
             &MAX_CALLS,
             &CUTOFF_MINUTES,
             &URL_FROM_MAIL,
@@ -1081,10 +1085,12 @@ mod tests {
     const DEAL_ID: &str = "100";
     const OWNER_ID: &str = "1";
 
-    type Responder = Arc<dyn Fn(&str, &str, &Value) -> Value + Send + Sync>;
+    pub(super) type Responder = Arc<dyn Fn(&str, &str, &Value) -> Value + Send + Sync>;
 
     /// 偽 HubSpot。受け取った (メソッド, パス) を記録する
-    async fn spawn_fake(responder: Responder) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
+    pub(super) async fn spawn_fake(
+        responder: Responder,
+    ) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
         let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
         let seen_in = seen.clone();
         let app = Router::new().fallback(move |req: Request| {
@@ -1110,7 +1116,7 @@ mod tests {
         (format!("http://{addr}"), seen)
     }
 
-    fn client(base: &str) -> Arc<HubSpotClient> {
+    pub(super) fn client(base: &str) -> Arc<HubSpotClient> {
         Arc::new(
             HubSpotClient::new(
                 "test-token".into(),
