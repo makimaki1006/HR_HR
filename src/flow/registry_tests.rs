@@ -10,7 +10,7 @@ use axum::http::{Method, Request};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
-use super::drafts::{self, switch::FlowSwitchMode, DraftCtx};
+use super::drafts::{self, switch::FlowSwitchMode, DraftCtx, Drafter};
 use super::rules::FlowConfig;
 use super::{external, FlowObjectType};
 use crate::hubspot::{ClientOptions, HubSpotClient};
@@ -68,6 +68,20 @@ fn 決まりの表と議事の約束の番号が重ならない() {
     let ids: BTreeSet<&str> = rules.rules.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids.len(), rules.rules.len());
     assert!(!ids.contains(external::JUNCTION));
+}
+
+/// 議事の約束の番号には約束の下書きだけ、ほかの行には約束の下書きを出さない。
+/// 同じ番号を 2 つの意味で使うと、別の「やること」の下書きが付く (`J20b` で起きた)
+#[test]
+fn 議事の約束の番号をほかの意味で使わない() {
+    let on_promise: Vec<&str> = drafts::for_junction(external::JUNCTION)
+        .map(|d| d.id())
+        .collect();
+    let promise = &drafts::mtg_promise::DRAFTER;
+    assert_eq!(on_promise, [promise.id()]);
+    assert_eq!(promise.junctions(), [external::JUNCTION]);
+    // 掲載前の確認の番号 (D97)。決まりの表に入る前でも、約束には使わない
+    assert_ne!(external::JUNCTION, "J20b");
 }
 
 /// 全部の部品の下書きを作っても、HubSpot に書かない。書く・送る案のスイッチは既定で off

@@ -13,8 +13,10 @@ use std::time::Instant;
 
 /// 「最後の報告」を探す日数。
 const WINDOW_DAYS: i64 = 30;
-/// 一覧を出すのに要る日数（応募の 7 日 + 1）。本文もこの日数だけ持つ。
-const TEXT_DAYS: i64 = 8;
+/// 画面の一覧を出すのに要る日数（応募の 7 日 + 1）。
+const SCREEN_DAYS: i64 = 8;
+/// 本文を持つ日数。流れの見張り役が、連休をはさむと 14 日前の応募まで見る（`WATCH_DAYS` + 1）。
+const TEXT_DAYS: i64 = 15;
 const REFRESH: Duration = Duration::from_secs(5 * 60);
 const RETRY: Duration = Duration::from_secs(60);
 /// 最後に読めてからこの時間を過ぎたら、読み直しが終わるまで、いまの記録とは言わない。
@@ -292,6 +294,15 @@ impl Cache {
         }
         Ok(())
     }
+    /// テスト用: 読み終えた状態にする（いま読んだことにする）。
+    #[cfg(test)]
+    pub(super) fn set_for_test(&self, mut store: Store) {
+        store.read_at = Some(Utc::now());
+        let mut inner = self.lock();
+        inner.store = store;
+        inner.tried = Some(Instant::now());
+        inner.failed = false;
+    }
     /// 古ければ裏で読み直しを始め、手元の分で答える。
     pub(super) fn view(
         self: &Arc<Self>,
@@ -357,7 +368,7 @@ impl Store {
     fn ready(&self) -> bool {
         self.from
             .zip(self.read_at)
-            .is_some_and(|(from, at)| (jst(at).date_naive() - from).num_days() >= TEXT_DAYS)
+            .is_some_and(|(from, at)| (jst(at).date_naive() - from).num_days() >= SCREEN_DAYS)
     }
     fn old(&self, now: DateTime<Utc>) -> bool {
         self.read_at
