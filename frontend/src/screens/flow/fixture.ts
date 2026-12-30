@@ -3,10 +3,11 @@
 // すべて合成データ。会社・担当・取引・応募の名前も、HubSpot のポータル ID も、本物ではない。
 // 応募の行は「応募」と番号だけ（応募者の名前・電話は持たない）。
 // 期限は「今日」からの日数で決めるので、いつ開いても期限を過ぎた行・今日・あとが混ざる。
-// 担当の決まり方（assignee_source）と下書きの有無（has_draft）は、応答に無いことがあるので、
-// 書かない行を 1 件（J26）入れてある（無いときは confirmed / false と読む）。
+// 型は 1-1（流れの見張り役）の ts-rs の生成物。
+import type { AssigneeSource } from "../../generated/AssigneeSource";
+import type { FlowTask } from "../../generated/FlowTask";
+import type { FlowTasksResponse } from "../../generated/FlowTasksResponse";
 import { todayJst } from "./flowModel";
-import type { FlowAssigneeSource, FlowTask, FlowTasksResponse } from "./types";
 
 const DAY_MS = 86_400_000;
 
@@ -36,9 +37,9 @@ interface DealRow {
   count?: number;
   canMarkDone?: boolean;
   assigneeMissing?: boolean;
-  /** 担当の決まり方。書かない行は応答にこの項目が無い場合（"confirmed" と読む）。 */
-  assigneeSource?: FlowAssigneeSource;
-  /** 下書きの有無。書かない行は応答にこの項目が無い場合（false と読む）。 */
+  /** 担当の決まり方。書かない行は "confirmed"。 */
+  assigneeSource?: AssigneeSource;
+  /** 下書きの有無。書かない行は false。 */
   hasDraft?: boolean;
 }
 
@@ -54,10 +55,8 @@ function deal(today: string, row: DealRow): FlowTask {
     assignee_email: row.assignee?.email ?? null,
     assignee_name: row.assignee?.name ?? null,
     assignee_missing: row.assigneeMissing ?? false,
-    ...(row.assigneeSource === undefined
-      ? {}
-      : { assignee_source: row.assigneeSource }),
-    ...(row.hasDraft === undefined ? {} : { has_draft: row.hasDraft }),
+    assignee_source: row.assigneeSource ?? "confirmed",
+    has_draft: row.hasDraft ?? false,
     object_type: "deal",
     object_id: row.id,
     title: row.title,
