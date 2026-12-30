@@ -353,7 +353,11 @@ fn 設定が無い_まだ読めていないを分ける() {
     );
     let no_repos = WatchConfig::from_lookup(|k| (k == ENV_GITHUB_TOKEN).then(|| "t".into()));
     assert!(no_repos.github.is_none() && no_repos.github_no_repos);
-    assert!(state(&no_repos).note.contains(ENV_GITHUB_REPOS));
+    // 何が足りないかは普通の言葉で出し、設定の内部の名前は画面に出さない
+    assert!(state(&no_repos).note.contains("リポジトリ"));
+    for cfg in [&no_repos, &WatchConfig::default()] {
+        assert!(!state(cfg).note.contains("FLOW_"));
+    }
     let cfg = with_github(github_cfg("https://api.github.com"));
     assert_eq!(state(&cfg).state, WatchState::Unseen);
 }

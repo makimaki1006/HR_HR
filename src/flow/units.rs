@@ -192,7 +192,7 @@ impl Stored {
 }
 
 fn load_stored(audit: &AuditDb) -> Result<(Stored, String), String> {
-    let s = load_settings(audit).ok_or("flow_settings を読めません")?;
+    let s = load_settings(audit).ok_or("設定の記録を読めません")?;
     if s.unit_members_unreadable {
         return Err("ユニットの所属の形が読めません".into());
     }
@@ -469,7 +469,7 @@ fn save(
             &[&KEY, &value, &by, &at, &version],
         )
         .map(|rows| !rows.is_empty())
-        .map_err(|e| format!("flow_settings に書けません: {e}"))
+        .map_err(|e| format!("設定の記録に書けません: {e}"))
 }
 
 /// 担当者の一覧 (10 分覚える。`fresh` で読み直す)。

@@ -522,7 +522,7 @@ fn read_all(audit: &AuditDb) -> Result<Stored, String> {
                 &SETTINGS_KEY,
             ],
         )
-        .map_err(|e| format!("flow_settings を読めません: {e}"))?;
+        .map_err(|e| format!("設定の記録を読めません: {e}"))?;
     let cell = |r: &HashMap<String, Value>, k: &str| {
         r.get(k)
             .and_then(Value::as_str)
@@ -613,7 +613,7 @@ fn save_decision(
         .turso()
         .query(&sql, &args)
         .map(|written| !written.is_empty())
-        .map_err(|e| format!("flow_settings に書けません: {e}"))
+        .map_err(|e| format!("設定の記録に書けません: {e}"))
 }
 
 /// 候補の決まり (既定 + 上書き)。上書きが読めなければ既定を使い、問題を返す。
@@ -647,7 +647,7 @@ pub fn save_config(audit: &AuditDb, cfg: &GuessConfig, by: &str) -> Result<(), S
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
             &[&KEY_CONFIG, &value, &by, &at],
         )
-        .map_err(|e| format!("flow_settings に書けません: {e}"))
+        .map_err(|e| format!("設定の記録に書けません: {e}"))
 }
 
 // ---------------------------------------------------------------------------
