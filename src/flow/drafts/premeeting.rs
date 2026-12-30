@@ -72,7 +72,7 @@ const DEFAULT_MAIL_BODY: &str = "{会社名} 様\n\n\
 const DEFAULT_MAIL_SUBJECT: &str = "{日時} のお打ち合わせについて（{会社名} 様）";
 
 /// 会議の URL が見つからないときに本文に入れる文 (2-2 と同じ)
-const URL_PLACEHOLDER: &str = "会議の URL はここに入ります";
+pub(super) const URL_PLACEHOLDER: &str = "会議の URL はここに入ります";
 
 /// 通話を読むコンタクトの人数 (HSA と同じ)
 const MAX_CONTACTS: usize = 5;
@@ -280,16 +280,16 @@ fn meeting_key(url: &str) -> String {
 
 /// 案内メールで見つけた会議の URL 1 つ
 #[derive(Debug, Clone, PartialEq)]
-struct FoundUrl {
-    url: String,
+pub(super) struct FoundUrl {
+    pub url: String,
     /// メールの時刻
-    at: Option<String>,
+    pub at: Option<String>,
 }
 
 /// 取引に付いた案内メールから会議の URL を読む (新しい順、会議ごとに 1 つ)。
 /// アポ日確定に入った後に送ったメールだけを見る (前の商談の URL を混ぜない)。
 /// `Err` は人に見せる「読まなかった理由」
-async fn read_meeting_urls(
+pub(super) async fn read_meeting_urls(
     hs: &HubSpotClient,
     email_ids: &[String],
     entered: Option<DateTime<FixedOffset>>,
