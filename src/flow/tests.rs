@@ -28,7 +28,8 @@ fn pipe(id: &str, label: &str, stages: &[(&str, &str)]) -> PipelineDef {
     }
 }
 
-/// 架空のパイプライン定義 (ID と表示名は HubSpot の形に合わせた。計上済・MF計上済の ID は作ったもの)
+/// パイプライン定義の見本。表示名は本物の HubSpot と同じ (2026-12-30 に確かめた)。
+/// 公開の src に無い ID (エージェントの未済・計上済み・MF計上済み) は作った値
 pub(super) fn pipelines() -> Pipelines {
     Pipelines {
         deals: vec![
@@ -50,8 +51,9 @@ pub(super) fn pipelines() -> Pipelines {
                 "681393283",
                 "リクロジエージェント",
                 &[
-                    ("1016664325", "TEL_未済"),
-                    ("1025335864", "TEL_未済(30名未満)"),
+                    ("1016664325", "旧ステージ　TEL_未済"),
+                    ("1025335864", "旧ステージ　TEL_未済(30名未満)"),
+                    ("900003", "未済"),
                 ],
             ),
             pipe(
@@ -66,7 +68,22 @@ pub(super) fn pipelines() -> Pipelines {
             pipe(
                 "62583420",
                 "リクロジ_商談済リード",
-                &[("155012224", "A_決裁者価値合意案件_成約見込み")],
+                &[
+                    ("155012220", "T_ターゲット外案件"),
+                    ("1422059151", "非価値合意案件"),
+                    ("155012221", "D_担当者価値合意案件"),
+                    ("155012222", "C_決定者価値合意案件"),
+                    ("155012223", "B_決裁者価値合意案件"),
+                    ("155012224", "A_決裁者価値合意案件_成約見込み"),
+                ],
+            ),
+            pipe(
+                "913508269",
+                "新　商談実施済リード",
+                &[
+                    ("1388087372", "再アプローチの必要なし"),
+                    ("1387986832", "担当者到達 提案未実施"),
+                ],
             ),
             pipe(
                 KEI,
@@ -74,8 +91,8 @@ pub(super) fn pipelines() -> Pipelines {
                 &[
                     ("53282375", "1次チェック待ち"),
                     ("53292313", "キャンセル発生"),
-                    ("900001", "計上済"),
-                    ("900002", "MF計上済"),
+                    ("900001", "計上済み"),
+                    ("900002", "MF計上済み"),
                 ],
             ),
             pipe(
@@ -173,8 +190,12 @@ struct Run {
 }
 
 impl Run {
+    /// 止めてある決まり (J04) も含めて全部の決まりを試す
     fn new() -> Self {
-        let cfg = config();
+        let mut cfg = config();
+        for r in &mut cfg.rules {
+            r.enabled = true;
+        }
         let (d, y) = cfg.holiday_set();
         Self {
             rules: resolved(&cfg),
@@ -249,8 +270,18 @@ fn 既定の決まりの表は形の検査を通り21行ある() {
 }
 
 #[test]
-fn 架空のパイプライン定義で全部の決まりのステージが見つかる() {
+fn 本物の表示名の見本で全部の決まりのステージが見つかる() {
+    // J04 は読み方が決まるまで止めてある
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &pipelines());
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(rules.len(), 20);
+    assert!(!rules.iter().any(|r| r.rule.id == "J04"));
+    // 開けても名前は合う
+    let mut cfg = FlowConfig::default_rules();
+    for r in &mut cfg.rules {
+        r.enabled = true;
+    }
+    let (rules, problems) = resolve(&cfg, &pipelines());
     assert!(problems.is_empty(), "{problems:?}");
     assert_eq!(rules.len(), 21);
 }
@@ -258,18 +289,18 @@ fn 架空のパイプライン定義で全部の決まりのステージが見�
 #[test]
 fn ステージ名がhubspotと合わない決まりだけ止めてproblemsに出す() {
     let mut p = pipelines();
-    // 計上済の名前が変わった
+    // 計上済みの名前が変わった
     for d in &mut p.deals {
         if d.id == KEI {
             for s in &mut d.stages {
-                if s.1 == "計上済" {
+                if s.1 == "計上済み" {
                     s.1 = "計上完了".into();
                 }
             }
         }
     }
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &p);
-    assert_eq!(rules.len(), 20);
+    assert_eq!(rules.len(), 19);
     assert!(!rules.iter().any(|r| r.rule.id == "J16"));
     assert_eq!(problems.len(), 1);
     assert!(problems[0].starts_with("J16"), "{}", problems[0]);
@@ -599,7 +630,8 @@ fn j08_商談日の翌営業日に新規営業のアポ日確定のままなら�
         &[meeting("30", SHO, "52035886", "2026-12-15T05:00:00Z")],
     );
     assert_eq!(t.started_at, "2026-12-16T00:00:00+09:00");
-    assert_eq!(t.due_on, "2026-12-17");
+    // 期限は出た日 (商談の翌営業日)
+    assert_eq!(t.due_on, "2026-12-16");
     // 金曜の商談の翌営業日は月曜 (まだ出ない)
     let out = run.at(
         "J08",
@@ -621,15 +653,15 @@ fn j09_商談日の翌営業日にbpoのアポ日確定のままならsvに出�
         "J09",
         &[meeting("40", BPO, "1095457875", "2026-12-14T05:00:00Z")],
     );
-    assert_eq!(t.due_on, "2026-12-16");
+    assert_eq!(t.due_on, "2026-12-15");
     assert_eq!(t.assignee_email.as_deref(), Some("sv@example.com"));
     // 期限を過ぎた営業日
     let t = run.one(
         "J09",
         &[meeting("41", BPO, "1095457875", "2026-12-10T05:00:00Z")],
     );
-    assert_eq!(t.due_on, "2026-12-14");
-    assert_eq!(t.overdue_days, 2);
+    assert_eq!(t.due_on, "2026-12-11");
+    assert_eq!(t.overdue_days, 3);
     run.none(
         "J09",
         &[meeting("40", BPO, "1325086466", "2026-12-14T05:00:00Z")],
@@ -747,8 +779,12 @@ fn j17_j18_cs担当の割り振りと引き継ぎ() {
     run.none("J17", &[deal("201", "2026-12-21")]);
     let t = run.one("J18", &[deal("201", "2026-12-21")]);
     assert_eq!(t.assignee_email.as_deref(), Some("fs1@example.com"));
-    assert_eq!(t.due_on, "2026-12-16");
+    // 期限は契約開始日
+    assert_eq!(t.due_on, "2026-12-21");
     assert!(t.can_mark_done);
+    // 契約開始日が空なら、出てから 1 営業日
+    let t2 = run.one("J18", &[deal("201", "")]);
+    assert_eq!(t2.due_on, "2026-12-16");
     // 契約開始日が過ぎたら消える
     run.none("J18", &[deal("201", "2026-12-15")]);
     // 済みを押したら消える
@@ -1075,4 +1111,174 @@ fn 応答の形はjsonで仕様のとおり() {
     top.sort();
     assert_eq!(top, ["as_of", "enabled", "problems", "stale", "tasks"]);
     let _ = jst();
+}
+
+// ---------------------------------------------------------------------------
+// PR #756 の確認で見つかった所
+// ---------------------------------------------------------------------------
+
+#[test]
+fn j04_新規営業の架電日が入っていれば数えない() {
+    let run = Run::new();
+    let mut called = unworked("6", "301", "2026-12-07T01:00:00Z", "");
+    called
+        .props
+        .insert("risuto_kadennbi".into(), "2026-12-08".into());
+    let out = run.run(
+        "J04",
+        &[called, unworked("7", "301", "2026-12-07T01:00:00Z", "")],
+    );
+    assert_eq!(out.tasks.len(), 1);
+    assert_eq!(out.tasks[0].count, Some(1));
+}
+
+#[test]
+fn j11_始まりの日にした架電でも消える() {
+    let run = Run::new();
+    let lost = |prop: &str, last: &str| {
+        staged(
+            "61",
+            "62583420",
+            "155012224",
+            "2026-09-10T01:00:00Z",
+            &[(prop, last), ("hubspot_owner_id", "102")],
+        )
+    };
+    // 始まりは 2026-12-09。その日の架電 (日付型) で消える
+    run.none("J11", &[lost("bpo_20", "2026-12-09")]);
+    run.none("J11", &[lost("risuto_kadennbi", "2026-12-09")]);
+    // 前の日の架電では消えない
+    run.one("J11", &[lost("bpo_20", "2026-12-08")]);
+    run.one("J11", &[lost("risuto_kadennbi", "2026-12-08")]);
+}
+
+#[test]
+fn j11_ターゲット外は外し_新しい商談実施済リードも見る_読む項目に入った時刻がある() {
+    let run = Run::new();
+    run.none(
+        "J11",
+        &[staged(
+            "62",
+            "62583420",
+            "155012220",
+            "2026-09-10T01:00:00Z",
+            &[],
+        )],
+    );
+    run.one(
+        "J11",
+        &[staged(
+            "63",
+            "913508269",
+            "1387986832",
+            "2026-09-10T01:00:00Z",
+            &[],
+        )],
+    );
+    let props = run.rule("J11").properties();
+    for s in ["155012224", "155012221", "1388087372", "1387986832"] {
+        assert!(props.contains(&entered(s)), "{s}: {props:?}");
+    }
+    assert!(!props.contains(&entered("155012220")), "{props:?}");
+    assert!(props.contains(&"risuto_kadennbi".to_string()));
+}
+
+#[test]
+fn 範囲の外は今日の時点で消える記録を数えない() {
+    let run = Run::new();
+    // 1 年前に済んだ商談は「止まっている」に数えない
+    let out = run.run(
+        "J07",
+        &[meeting("24", SHO, "52035886", "2025-10-10T05:00:00Z")],
+    );
+    assert!(out.tasks.is_empty());
+    assert_eq!(out.out_of_range, 0);
+    // 何年も前に失注し、その後に架電した取引も数えない
+    let out = run.run(
+        "J11",
+        &[staged(
+            "64",
+            "62583420",
+            "155012224",
+            "2023-01-10T01:00:00Z",
+            &[("bpo_20", "2024-01-10")],
+        )],
+    );
+    assert_eq!(out.out_of_range, 0);
+    // 架電していなければ数える
+    let out = run.run(
+        "J11",
+        &[staged(
+            "65",
+            "62583420",
+            "155012224",
+            "2023-01-10T01:00:00Z",
+            &[],
+        )],
+    );
+    assert_eq!(out.out_of_range, 1);
+}
+
+#[test]
+fn j24_継続のヨミと終わったステージのどれに入っても消える() {
+    let run = Run::new();
+    let ids: Vec<String> = run
+        .rule("J24")
+        .not_stages
+        .iter()
+        .map(|(_, s)| s.clone())
+        .collect();
+    // ヨミ 4・継続済・解約済 4 (架電禁止先を含む)・オプション 2・マーケ関連
+    assert_eq!(ids.len(), 12);
+    for id in &ids {
+        run.none("J24", &[expiring(id, "2027-02-10", "")]);
+    }
+    // 継続 MTG の最中は残る (ヨミが付くまで)
+    run.one("J24", &[expiring("52016157", "2027-02-10", "")]);
+    run.one("J24", &[expiring("164378760", "2027-02-10", "")]);
+}
+
+#[test]
+fn j23_オプション系は外し_基本料プランは残す() {
+    let run = Run::new();
+    for id in ["1049738304", "1281526627", "1278456227"] {
+        run.none("J23", &[expiring(id, "2027-03-10", "")]);
+    }
+    run.one("J23", &[expiring("121846962", "2027-03-10", "")]);
+}
+
+#[test]
+fn j22_求人出稿完了と早巻きも定期mtgに出る() {
+    let run = Run::new();
+    for id in ["52016155", "1281184160"] {
+        run.one(
+            "J22",
+            &[staged(
+                "95",
+                NOU,
+                id,
+                "2026-11-11T01:00:00Z",
+                &[("consultant", "201")],
+            )],
+        );
+    }
+}
+
+#[test]
+fn j25_解約済架電禁止先はfsに戻さない() {
+    let run = Run::new();
+    let mut r = staged("96", NOU, "1016664339", "2026-09-10T01:00:00Z", &[]);
+    r.newer_company_deal = Some(false);
+    run.none("J25", &[r]);
+}
+
+#[test]
+fn 祝日と振替休日は営業日に数えない() {
+    let run = Run::new();
+    for h in ["2026-11-23", "2027-01-11", "2027-03-22", "2027-05-04"] {
+        assert!(!run.cal.is_business_day(d(h)), "{h}");
+    }
+    assert!(run.cal.is_business_day(d("2027-01-12")));
+    // 1/8 (金) の 1 営業日後は 1/12 (火)。1/11 は成人の日
+    assert_eq!(run.cal.add(d("2027-01-08"), 1), d("2027-01-12"));
 }
