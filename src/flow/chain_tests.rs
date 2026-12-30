@@ -27,7 +27,7 @@ use super::drafts::switch::FlowSwitchMode;
 use super::drafts::{self, DraftCtx};
 use super::external::{self, ExternalPromise, ExternalWho, PhoneRead, PromiseRead};
 use super::records::{self, Who};
-use super::rules::{FlowConfig, PipelineDef, Pipelines, RecordSource};
+use super::rules::{role_key, FlowConfig, PipelineDef, Pipelines, RecordSource, UNIT_LEAD};
 use super::tests::{at, config, pipelines};
 use super::worker::{FlowState, StoredSettings};
 use super::FlowTask;
@@ -592,7 +592,7 @@ impl Chain {
             },
         )
         .unwrap();
-        let table = serde_json::to_value(config()).unwrap();
+        let table = serde_json::to_value(table()).unwrap();
         let rows = table["rules"].as_array().unwrap();
         Self {
             name,
@@ -680,7 +680,7 @@ impl Chain {
         // 設定を入れ直すと、間隔の長い決まりも読み直す (実時間では 60 秒しか覚えない)
         self.flow
             .set_settings(StoredSettings {
-                config: Some(config()),
+                config: Some(table()),
                 ..Default::default()
             })
             .await;
@@ -806,6 +806,14 @@ impl Chain {
         }
         seen.extend(self.seen);
     }
+}
+
+/// 決まりの表 (役割を入れたもの)。ユニットごとの役割は 1 つのユニットだけ
+fn table() -> FlowConfig {
+    let mut cfg = config();
+    cfg.roles
+        .insert(role_key(UNIT_LEAD, "第1"), "lead@example.com".into());
+    cfg
 }
 
 /// 日本時間の「2027-04-05T10:00」を HubSpot の時刻 (UTC) に
