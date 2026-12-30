@@ -45,7 +45,7 @@ pub(super) struct Media {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum State {
-    /// 読めなかった・古すぎる。
+    /// 読めなかった・古すぎる。そのまま出す 1 文。
     Unread(String),
     /// 全社が止まった。
     AllDown {
@@ -190,10 +190,11 @@ pub(super) async fn read_with(
             tracing::warn!(error = %e, media = key, "知らせの DM: ログインの記録を読めませんでした");
             let unset = e.ends_with(UNSET);
             retry |= !unset;
-            State::Unread(format!(
-                "{name} のログインの記録{}",
-                if unset { "（設定がありません）" } else { "" }
-            ))
+            State::Unread(if unset {
+                format!("{name} のログインの記録は、読み先の設定が無いため見ていません。")
+            } else {
+                format!("{name} のログインの記録は、今日は読めませんでした。")
+            })
         });
         if let State::Read(c) = &mut state {
             c.contracts_unread = contracts.is_none();
@@ -326,10 +327,10 @@ fn date(s: &str) -> Option<NaiveDate> {
 fn too_old(name: &str, last: Option<NaiveDate>, day: NaiveDate) -> Option<State> {
     let why = match last {
         Some(d) if d >= prev_business_day(day) => return None,
-        Some(d) => format!("{} の記録までしかありません", super::message::md(d)),
-        None => "新しい記録がありません".into(),
+        Some(d) => format!("{} の分までしか届いていません", super::message::md(d)),
+        None => "新しい分が届いていません".into(),
     };
-    Some(State::Unread(format!("{name} のログインの記録（{why}）")))
+    Some(State::Unread(format!("{name} のログインの記録は、{why}。")))
 }
 /// アカウントの一覧を足す。同じ会社に、いまあるアカウントが 1 つでもあればクローズとしない。
 fn with_accounts(c: &mut Companies, accounts: Option<&Accounts>) {
