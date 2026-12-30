@@ -1,0 +1,45 @@
+/* やることの画面。案件管理（job-copy.css / home.css）の部品と色を使い、.flow- だけを足す。
+   期限の印は記号と文字を必ず添える（色だけに頼らない）。印の色は Okabe-Ito 系。 */
+/* 画面が短いとき、下にシェルの紺の背景が出ないよう、画面の地色で下まで埋める（帯とナビには触らない）。 */
+.flow-shell > div { display: flex; flex-direction: column; min-height: 100dvh; }
+.flow-shell #content { flex: 1; background: #f3f6f8; }
+.flow-app { min-height: 100%; }
+.flow-heading { flex-wrap: wrap; gap: 8px 16px; }
+.flow-heading .jc-button { margin-left: auto; }
+.flow-lead { color: var(--jc-muted); font-size: 12px; }
+.flow-body { padding: 16px 25px 48px; }
+.flow-fixture-wrap, .flow-fresh-wrap { padding-bottom: 0; }
+.flow-fixture { margin: 0 !important; }
+.flow-fresh p { margin: 0; }
+.flow-fresh p + p { margin-top: 4px; }
+.flow-failure, .flow-refresh-error { margin: 0 0 12px !important; }
+.flow-zero { padding: 24px 8px; }
+
+.flow-scope { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+
+.flow-group { margin-top: 16px; padding: 12px 16px; background: var(--jc-paper); border: 1px solid var(--jc-border); border-radius: 8px; }
+.flow-group-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; min-height: 32px; cursor: pointer; }
+.flow-stage { font-size: 16px; font-weight: 700; }
+.flow-count { color: var(--jc-muted); font-size: 12px; font-weight: 400; }
+.flow-scroll { margin-top: 8px; overflow-x: auto; }
+.flow-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.flow-table th, .flow-table td { padding: 9px 8px; border-bottom: 1px solid #e6edf2; text-align: left; vertical-align: top; }
+.flow-table thead th { color: var(--jc-muted); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.flow-table tbody th { font-weight: 700; overflow-wrap: anywhere; }
+.flow-row-overdue > *:first-child { box-shadow: inset 4px 0 #d55e00; }
+.flow-row-today > *:first-child { box-shadow: inset 4px 0 #e69f00; }
+.flow-action { display: block; font-weight: 600; }
+.flow-rule { display: block; color: var(--jc-muted); font-size: 12px; font-weight: 400; }
+.flow-nowrap { white-space: nowrap; }
+.flow-num { text-align: right; white-space: nowrap; }
+.flow-links { display: flex; flex-direction: column; gap: 4px; }
+.flow-links a { color: #0a5fb4; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.flow-none { color: var(--jc-muted); }
+
+/* 印。文字と記号が本体で、色は左の太い線だけ（見え方が違っても区別できる）。 */
+.flow-mark { display: inline-flex; align-items: center; gap: 2px; margin-left: 8px; padding: 1px 6px; border: 1px solid var(--jc-border); border-left-width: 4px; border-radius: 4px; background: #fff; color: var(--jc-ink); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.flow-group-head .flow-mark { margin-left: 0; }
+.flow-mark-overdue { border-left-color: #d55e00; }
+.flow-mark-today { border-left-color: #e69f00; }
+.flow-mark-missing { border-left-color: #cc79a7; }
+.flow-mark-candidate { border-left-color: #0072b2; }
