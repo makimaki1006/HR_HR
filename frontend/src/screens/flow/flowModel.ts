@@ -63,6 +63,9 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J15: "order", // 計上: 1 次チェック待ち
   J15b: "order", // 計上: キャンセル発生
   J16: "order", // 計上済 → 請求・入金
+  J16b: "order", // 月末 → 会計ソフトのファイル
+  J16c: "order", // 月初 → 請求書の下書き
+  J16d: "order", // 毎週 → 入金の確かめと未入金
   J17: "handover", // 成約 → CS の担当を決める
   J18: "handover", // 担当が決まった → FS から CS へ引き継ぐ
   J19: "first", // 契約開始日 → 初回 MTG

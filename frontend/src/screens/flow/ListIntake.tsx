@@ -1,15 +1,17 @@
 // /app/list-intake: リストの受け取りと配る案（管理者だけ、5-6）。
 // 受け取ったリストを読み、HubSpot との重なりを外して、配る案と取り込み用の CSV を作る。
 // 読むだけ。HubSpot には何も書かない。取り込みは、オーナーが CSV を使って行う。
-import { useState } from "react";
-import { apiUpload } from "../../api/client";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { apiGet, apiUpload } from "../../api/client";
 import type { ClassifiedRow } from "../../generated/ClassifiedRow";
+import type { ListIntakeCheckResponse } from "../../generated/ListIntakeCheckResponse";
 import type { ListIntakeResponse } from "../../generated/ListIntakeResponse";
 import {
   BUCKET_FILTERS,
   BUCKET_LABEL,
   TEAM_LABEL,
   bucketFilterLabel,
+  checkProgress,
   csvFileName,
   downloadCsv,
   errorText,
@@ -20,6 +22,10 @@ import {
 } from "./listIntakeModel";
 
 const ENDPOINT = "/api/admin/flow/list-intake";
+/** HubSpot を読み終わったかを見に行く間隔 */
+const POLL_MS = 5000;
+const STOPPED =
+  "途中で止まりました。照らし終わっていません。もう一度「HubSpot と照らす」を押してください。";
 
 /** 空の値は「—」で出す。 */
 function orDash(value: string): string {
@@ -75,7 +81,7 @@ function Row({ row }: { row: ClassifiedRow }) {
   );
 }
 
-export function ListIntakeScreen() {
+export function ListIntakeScreen({ pollMs = POLL_MS }: { pollMs?: number }) {
   const [file, setFile] = useState<File | null>(null);
   const [hubspotText, setHubspotText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -83,6 +89,74 @@ export function ListIntakeScreen() {
   const [response, setResponse] = useState<ListIntakeResponse | null>(null);
   const [filter, setFilter] = useState<BucketFilter>("all");
   const [downloadNote, setDownloadNote] = useState("");
+  // HubSpot と照らしている仕事。画面を閉じても裏で続き、開き直すと結果が出る（2 時間）
+  const [check, setCheck] = useState<ListIntakeCheckResponse | null>(null);
+  const reading = check?.status === "reading";
+  // 画面を開いたときの読み取りが、押したあとに返っても、押した結果を上書きさせない
+  const started = useRef(false);
+
+  const applyCheck = useCallback((next: ListIntakeCheckResponse) => {
+    setCheck(next);
+    if (next.status === "ready" && next.result !== null) {
+      setResponse(next.result);
+      setFilter("all");
+    }
+  }, []);
+
+  useEffect(() => {
+    const ctl = new AbortController();
+    void apiGet<ListIntakeCheckResponse>(ENDPOINT, { signal: ctl.signal }).then((r) => {
+      if (!ctl.signal.aborted && !started.current && r.ok) applyCheck(r.data);
+    });
+    return () => {
+      ctl.abort();
+    };
+  }, [applyCheck]);
+
+  useEffect(() => {
+    if (!reading) return;
+    const ctl = new AbortController();
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void apiGet<ListIntakeCheckResponse>(ENDPOINT, { signal: ctl.signal }).then((r) => {
+        // 1 回読めなくても、裏の仕事は続いているので次の回で見る
+        if (ctl.signal.aborted || !r.ok) return;
+        // 照らしている途中でサーバが入れ替わると、仕事ごと消える
+        applyCheck(r.data.status === "none" ? { ...r.data, status: "failed", message: STOPPED } : r.data);
+      });
+    }, pollMs);
+    return () => {
+      window.clearInterval(timer);
+      ctl.abort();
+    };
+  }, [reading, applyCheck, pollMs]);
+
+  async function startCheck(): Promise<void> {
+    if (file === null) {
+      setError("リストのファイルを選んでください。");
+      return;
+    }
+    started.current = true;
+    setBusy(true);
+    setError("");
+    setDownloadNote("");
+    const form = new FormData();
+    form.append("check", "1");
+    form.append("file", file);
+    const result = await apiUpload<ListIntakeCheckResponse>(ENDPOINT, form);
+    setBusy(false);
+    if (result.ok) {
+      setResponse(null);
+      applyCheck(result.data);
+      return;
+    }
+    setError(errorText(result.error));
+  }
+
+  function save(csv: string, name: string, label: string): void {
+    const ok = downloadCsv(csv, csvFileName(new Date(), name));
+    setDownloadNote(ok ? `${label}を保存しました。` : "この画面では保存できませんでした。");
+  }
 
   async function submit(event: React.SyntheticEvent): Promise<void> {
     event.preventDefault();
@@ -130,10 +204,17 @@ export function ListIntakeScreen() {
             }}
           />
         </label>
+        <button type="button" disabled={busy || reading} onClick={() => void startCheck()}>
+          HubSpot と照らす
+        </button>
+        <p className="li-note">
+          HubSpot の会社と取引を全部読むので、20〜40 分ほどかかります（60 分で終わらなければ止めます）。画面を閉じても続き、結果は
+          2 時間残ります。その間はほかの裏の読み取りが遅れるので、日中を避けてください。
+        </p>
         <details className="li-check">
           <summary>確かめ用：HubSpot の会社・取引の記録（任意）</summary>
           <p className="li-note">
-            ここは確かめ用の口です。本物の HubSpot は読みません。JSON の配列で渡します
+            ここは「照らさずに読み込む」のための確かめ用の口です。本物の HubSpot は読みません。JSON の配列で渡します
             （例: <code>{'[{"kind":"company","id":"1","name":"…","phone":"…"}]'}</code>
             ）。渡さないときは照らさないので、新しいとは判定しません。
           </p>
@@ -146,14 +227,25 @@ export function ListIntakeScreen() {
             aria-label="確かめ用の HubSpot の記録（JSON）"
           />
         </details>
-        <button type="submit" disabled={busy}>
-          {busy ? "読み込んでいます…" : "読み込む"}
+        <button type="submit" className="li-sub" disabled={busy || reading}>
+          {busy ? "読み込んでいます…" : "照らさずに読み込む"}
         </button>
       </form>
 
       {error !== "" && (
         <p className="li-error" role="alert">
           {error}
+        </p>
+      )}
+
+      {reading && (
+        <p className="li-warning" role="status">
+          {checkProgress(check.read, check.expected)}
+        </p>
+      )}
+      {check?.status === "failed" && (
+        <p className="li-error" role="alert">
+          {check.message}
         </p>
       )}
 
@@ -167,6 +259,12 @@ export function ListIntakeScreen() {
           {response.hubspot_source === "none" ? (
             <p className="li-warning" role="alert">
               HubSpot の会社・取引と照らしていません。全ての行が「判断が要る」になります。
+            </p>
+          ) : response.hubspot_source === "hubspot" ? (
+            <p className="li-note">
+              HubSpot の会社・取引 {response.existing_count.toLocaleString("ja-JP")} 件と照らしました
+              {check?.finished_at != null && `（${check.finished_at} まで）`}
+              。その後に HubSpot に入った会社は見ていません。
             </p>
           ) : (
             <p className="li-warning">
@@ -227,17 +325,36 @@ export function ListIntakeScreen() {
             </p>
           )}
 
+          {response.plan.same_company > 0 && (
+            <p className="li-note">
+              同じリストの中で会社が重なっているかもしれない {response.plan.same_company}{" "}
+              行は、先の行と同じ担当にまとめています。
+            </p>
+          )}
+
+          {response.no_phone_csv !== "" && (
+            <>
+              <h2>番号なしの会社（{response.counts.no_phone} 件）</h2>
+              <button
+                type="button"
+                onClick={() => {
+                  save(response.no_phone_csv, "list-no-phone", "番号なしの一覧");
+                }}
+              >
+                番号なしの一覧を保存する
+              </button>
+              <p className="li-note">
+                番号は人が調べます。保存したファイルの「電話番号」に入れて、そのまま上で選ぶと、もう一度照らせます。
+              </p>
+            </>
+          )}
+
           <h2>取り込み用の CSV</h2>
           <button
             type="button"
             disabled={!hasImportRows(response)}
             onClick={() => {
-              const ok = downloadCsv(response.csv, csvFileName(new Date()));
-              setDownloadNote(
-                ok
-                  ? "取り込み用の CSV を保存しました。"
-                  : "この画面では保存できませんでした。",
-              );
+              save(response.csv, "list-intake", "取り込み用の CSV ");
             }}
           >
             取り込み用の CSV を保存する
@@ -246,6 +363,8 @@ export function ListIntakeScreen() {
             <p className="li-note">
               新しい行 {response.counts.new} 件だけが入っています（判断が要る行は入りません）。
             </p>
+          ) : response.hubspot_source === "hubspot" ? (
+            <p className="li-note">新しい会社が無いので、取り込み用の CSV はありません。</p>
           ) : (
             <p className="li-note">
               本物の HubSpot と照らし終わるまで、取り込み用の CSV は作りません（確かめ用の記録は

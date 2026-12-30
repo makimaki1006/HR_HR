@@ -111,6 +111,25 @@ impl BusinessCalendar {
         None
     }
 
+    /// その月の最後の営業日の `n` 営業日前
+    pub fn before_month_end(&self, y: i32, m: u32, n: u32) -> Option<NaiveDate> {
+        let first = NaiveDate::from_ymd_opt(y, m, 1)?;
+        Some(self.sub(self.month_end_from(first), n))
+    }
+
+    /// [`Self::before_month_end`] の回のうち、`occ` の 1 つ前の回の日。
+    /// 決まりと暦だけから計算するので、同じ `occ` ならいつ呼んでも同じ
+    pub fn prev_before_month_end(&self, occ: NaiveDate, n: u32) -> Option<NaiveDate> {
+        let (mut y, mut m) = (occ.year(), occ.month());
+        for _ in 0..3 {
+            match self.before_month_end(y, m, n)? {
+                d if d < occ => return Some(d),
+                _ => (y, m) = prev_month(y, m),
+            }
+        }
+        None
+    }
+
     /// `d` 以降で、その月の最後の営業日 (`d` が月の最後の営業日より後なら次の月の最後の営業日)
     pub fn month_end_from(&self, d: NaiveDate) -> NaiveDate {
         let mut month_start = d.with_day(1).unwrap_or(d);
@@ -755,6 +774,16 @@ fn occurrence(rule: &ResolvedRule, ctx: &DetectCtx) -> Option<NaiveDate> {
                 _ => {
                     let (y, m) = prev_month(today.year(), today.month());
                     ctx.cal.nth_of_month(y, m, *n)?
+                }
+            }
+        }
+        CalendarSpec::BeforeMonthEnd(n) => {
+            let of = |y: i32, m: u32| ctx.cal.before_month_end(y, m, *n);
+            match of(today.year(), today.month())? {
+                d if d <= today => d,
+                _ => {
+                    let (y, m) = prev_month(today.year(), today.month());
+                    of(y, m)?
                 }
             }
         }

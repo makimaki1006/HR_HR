@@ -1006,6 +1006,23 @@ async fn 役割の候補の人は担当とみなさない() {
     e.flow.set_tasks_for_test(vec![t]);
     let c = e.login(TESTER).await;
     assert_eq!(e.draft(&c, false).await["viewer_is_owner"], false);
+    // 全社の請求・入金の行は、確かめた担当だけ (担当が決まらず回った先の人には見せない)
+    for (source, want) in [
+        (AssigneeSource::Fallback, false),
+        (AssigneeSource::Confirmed, true),
+    ] {
+        for junction in ["J16b", "J16c", "J16d"] {
+            let mut t = task("");
+            t.junction = junction.into();
+            t.assignee_source = source;
+            e.flow.set_tasks_for_test(vec![t]);
+            assert_eq!(
+                e.draft(&c, true).await["viewer_is_owner"],
+                want,
+                "{junction} {source:?}"
+            );
+        }
+    }
     // コンサル側の行は、取引の担当 (営業) では見られない
     let mut t = task(DEAL);
     t.junction = "J20".into();
@@ -1176,6 +1193,50 @@ async fn 書き込みの分からないは台帳に行が無ければ書いて�
 // ---------------------------------------------------------------------------
 // 部品の誤り・期限・会議の日時・選んだ案
 // ---------------------------------------------------------------------------
+
+/// 同じ商談の会議は、別の行 (J06b で作って J07 を開いたときなど) からも 1 回だけ
+#[tokio::test(flavor = "multi_thread")]
+async fn 会議は取引と日時で1回だけ作り_別の行からも結果が見える() {
+    let (audit, _conn) = start_sqlite_audit().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let once = |task: &'static str, draft: &'static str| {
+        let (audit, calls) = (audit.clone(), calls.clone());
+        async move {
+            let id = ActionId::new(task, "apo_handover", draft);
+            actions::once(&audit, &id, TESTER, What::send(), move || async move {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                SendOutcome::Done(format!("https://example.zoom.us/j/{n}"))
+            })
+            .await
+            .unwrap()
+        }
+    };
+    const AT: &str = "zoom@2026-12-20T10:00";
+    let first = once("J06b:900:1", AT).await;
+    assert!(!first.already);
+    // 同じ取引・同じ日時なら、行が違っても前の結果を返す
+    let again = once("J07:900:2", AT).await;
+    assert!(again.already);
+    assert_eq!(again.action.result, first.action.result);
+    let now = chrono::Utc::now();
+    let seen = actions::load(&audit, "J07:900:2", now).await.unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].result, first.action.result);
+    // 日時が違う・取引が違うなら別の会議
+    assert!(!once("J07:900:2", "zoom@2026-12-21T10:00").await.already);
+    assert!(!once("J07:9001:2", AT).await.already);
+    assert_eq!(
+        actions::load(&audit, "J07:9001:2", now)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    // 会議でない下書きは、これまでどおり「やること」ごと
+    assert!(!once("J06b:900:1", "memo").await.already);
+    assert!(!once("J07:900:2", "memo").await.already);
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+}
 
 #[test]
 fn 部品の誤りは作った直後に止める() {

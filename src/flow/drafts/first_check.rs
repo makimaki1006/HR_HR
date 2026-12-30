@@ -1,0 +1,374 @@
+//! 4-1・4-2 返った申込書と計上の取引の照合 (J15)。
+//!
+//! CloudSign の締結済みの書類を読むだけで、CloudSign・HubSpot には何も書かない。
+//! 全部合うと「計上待ち」へ移す案、はっきり違うと FS への知らせの文を出す。キャンセルにはしない。
+//! 計上のパイプラインは今の書き込みの経路 (`crm::queue_pipelines`) の対象でないので、スイッチは開けられない形にしてある。
+
+use std::sync::OnceLock;
+
+use super::settings::SettingSpec;
+use super::switch::Switch;
+use super::*;
+use crate::flow::order::cloudsign::{link_keys, CloudSignClient, Document, ListQuery};
+use crate::flow::order::first_check::{
+    first_check, split_company, DealValues, FirstCheckResult, Verdict,
+};
+use crate::flow::order::read_form::{read_form_pdf, FormLabels, OrderForm};
+use crate::flow::order::{settings as order_settings, source};
+
+pub static DRAFTER: FirstCheck = FirstCheck;
+static WRITE_STAGES: Switch = Switch::off_only("FLOW_WRITE_STAGES");
+const NEXT_STAGE: &str = "計上待ち";
+/// 計上に入る何日前に締結した書類まで探すか (仮)
+const LOOK_BACK_DAYS: i64 = 180;
+/// 書類の一覧を読むページ数の上限 (1 ページ 100 件。仮)
+const MAX_PAGES: u32 = 5;
+
+pub struct FirstCheck;
+
+/// 申込書を読んだ結果
+#[derive(Debug, Clone, PartialEq)]
+enum Found {
+    Form {
+        title: String,
+        form: Box<OrderForm>,
+        /// 会社名が同じで、読んでいない締結済みの書類の題名
+        other: Vec<String>,
+    },
+    /// 読めなかった・1 つに決まらなかった理由
+    None(String),
+}
+
+fn cloudsign() -> Option<&'static CloudSignClient> {
+    static C: OnceLock<Option<CloudSignClient>> = OnceLock::new();
+    C.get_or_init(CloudSignClient::from_env).as_ref()
+}
+
+/// 会社名が同じ締結済みの書類 (使う書類, 外した書類)。申込書という名前の書類があれば、それだけを使う
+fn same_company<'a>(docs: &'a [Document], company: &str) -> (Vec<&'a Document>, Vec<&'a Document>) {
+    let want = split_company(company).core;
+    if want.is_empty() {
+        return Default::default();
+    }
+    let hit: Vec<&Document> = docs
+        .iter()
+        .filter(|d| d.is_signed())
+        .filter(|d| {
+            let k = link_keys(d);
+            k.title_company
+                .iter()
+                .chain(&k.organizations)
+                .any(|n| split_company(n).core == want)
+        })
+        .collect();
+    if hit.iter().any(|d| d.title.contains("申込書")) {
+        hit.into_iter().partition(|d| d.title.contains("申込書"))
+    } else {
+        (hit, vec![])
+    }
+}
+
+/// この取引の申込書を探して読む
+async fn find_form(
+    client: &CloudSignClient,
+    company: &str,
+    entered: &str,
+    labels: &FormLabels,
+) -> Found {
+    let from = chrono::DateTime::parse_from_rfc3339(entered)
+        .ok()
+        .map(|t| (t - chrono::Duration::days(LOOK_BACK_DAYS)).to_rfc3339());
+    let unread = |e| {
+        tracing::warn!(error = %e, "flow: CloudSign を読めませんでした");
+        Found::None("CloudSign を読めませんでした。少し待ってから作り直してください".into())
+    };
+    let mut docs = Vec::new();
+    for page in 1..=MAX_PAGES + 1 {
+        if page > MAX_PAGES {
+            return Found::None(
+                "締結済みの書類が多く、全部は見られませんでした。CloudSign で探してください".into(),
+            );
+        }
+        let list = match client
+            .list_documents(&ListQuery::signed(from.clone(), None, page))
+            .await
+        {
+            Ok(l) => l,
+            Err(e) => return unread(e),
+        };
+        let n = list.documents.len();
+        docs.extend(list.documents);
+        let more =
+            list.total.is_some_and(|t| t > docs.len() as i64) || (list.total.is_none() && n >= 100);
+        if n == 0 || !more {
+            break;
+        }
+    }
+    let (hit, other) = same_company(&docs, company);
+    let other = other.iter().map(|d| d.title.trim().to_string()).collect();
+    let id = match hit.as_slice() {
+        [] => {
+            return Found::None("会社名が同じ締結済みの申込書が、CloudSign に見つかりません".into())
+        }
+        [one] => one.id.clone(),
+        many => {
+            return Found::None(format!(
+                "会社名が同じ締結済みの書類が {} 件あり、どれか決められません（{}）",
+                many.len(),
+                many.iter()
+                    .map(|d| d.title.trim())
+                    .collect::<Vec<_>>()
+                    .join("・")
+            ))
+        }
+    };
+    let doc = match client.document(&id).await {
+        Ok(d) => d,
+        Err(e) => return unread(e),
+    };
+    let mut files = doc.files.clone();
+    files.sort_by_key(|f| f.order.unwrap_or(i64::MAX));
+    let Some(first) = files.first() else {
+        return Found::None("申込書の書類に、ファイルが付いていません".into());
+    };
+    let pdf = match client.file_pdf(&doc.id, &first.id).await {
+        Ok(b) => b,
+        Err(e) => return unread(e),
+    };
+    let labels = labels.clone();
+    let read = tokio::task::spawn_blocking(move || read_form_pdf(&pdf, &labels)).await;
+    let Ok(Ok(mut form)) = read else {
+        return Found::None(
+            "申込書の PDF から文字を読めませんでした。書類を開いて見比べてください".into(),
+        );
+    };
+    // 読んでいないファイルがあれば「全部合う」と言わない
+    if files.len() > 1 {
+        form.unread.push(format!(
+            "ほかに {} 個のファイルがあります。読んだのは 1 個目だけです",
+            files.len() - 1
+        ));
+    }
+    Found::Form {
+        title: doc.title,
+        form: Box::new(form),
+        other,
+    }
+}
+
+/// 取引の値だけの表 (申込書を読めないとき、人が書類と見比べる)
+fn deal_only(deal: &DealValues, why: String) -> FlowDraft {
+    let yen = |v: i64| format!("{} 円", crate::flow::order::billing::yen_text(v));
+    let day = |d: chrono::NaiveDate| d.format("%Y-%m-%d").to_string();
+    let f = |label: &str, v: Option<String>| FlowDraftField {
+        label: label.into(),
+        current: v,
+        proposed: None,
+        source: "申込書を開いて見比べてください".into(),
+    };
+    FlowDraft {
+        id: "check".into(),
+        kind: FlowDraftKind::Fields,
+        title: "申込書を読めていません".into(),
+        fields: vec![
+            f("社名", deal.company.clone()),
+            f("プラン", deal.plan.clone()),
+            f("売上額", deal.amount.map(yen)),
+            f("契約開始日", deal.start.map(day)),
+            f("契約期間", deal.months.map(|m| format!("{m} か月"))),
+            f("契約満了日", deal.end.map(day)),
+        ],
+        warnings: vec![why],
+        ..Default::default()
+    }
+}
+
+/// 違う所を FS に知らせる文 (社内の Slack に人が貼る)
+fn notice_text(company: &str, r: &FirstCheckResult) -> String {
+    let mut t = format!(
+        "{company} の計上の取引が、返ってきた申込書と違います。どちらが正しいか教えてください。\n"
+    );
+    for row in r
+        .rows
+        .iter()
+        .filter(|r| r.outcome == crate::flow::order::first_check::CheckOutcome::Mismatch)
+    {
+        t.push_str(&format!(
+            "・{}: 申込書「{}」／取引「{}」{}\n",
+            row.field.label(),
+            row.document.as_deref().unwrap_or("なし"),
+            row.deal.as_deref().unwrap_or("なし"),
+            if row.asserted {
+                ""
+            } else {
+                "（表記の違いかもしれません）"
+            }
+        ));
+    }
+    t.trim_end().to_string()
+}
+
+/// 照合の結果を下書きにする。`next` は「計上待ち」のステージ ID、`now` は今のステージ
+fn drafts(
+    deal_id: &str,
+    deal: &DealValues,
+    title: &str,
+    form: &OrderForm,
+    r: &FirstCheckResult,
+    now: Option<String>,
+    next: Option<String>,
+) -> Vec<FlowDraft> {
+    let head = match r.verdict {
+        Verdict::AllMatch => "申込書と取引は、全部の項目が合っています",
+        Verdict::Mismatch => "申込書と取引に、違う所があります",
+        Verdict::NeedsReview => "申込書と取引を、人が確かめてください",
+    };
+    let mut out = vec![FlowDraft {
+        id: "check".into(),
+        kind: FlowDraftKind::Fields,
+        title: head.into(),
+        fields: r
+            .rows
+            .iter()
+            .map(|row| FlowDraftField {
+                label: format!("{}（左が取引・右が申込書）", row.field.label()),
+                current: row.deal.clone(),
+                proposed: row.document.clone(),
+                source: match &row.note {
+                    Some(n) => format!("{}。{n}", row.outcome.label()),
+                    None => row.outcome.label().to_string(),
+                },
+            })
+            .collect(),
+        sources: std::iter::once(FlowDraftSource {
+            label: format!("CloudSign の書類「{}」", title.trim()),
+            ..Default::default()
+        })
+        .chain(form.quotes.values().map(|q| FlowDraftSource {
+            label: "申込書で読んだ行".into(),
+            quote: Some(q.clone()),
+            ..Default::default()
+        }))
+        .collect(),
+        warnings: r.problems.clone(),
+        ..Default::default()
+    }];
+    match r.verdict {
+        Verdict::AllMatch => {
+            let mut d = FlowDraft {
+                id: "stage".into(),
+                kind: FlowDraftKind::StageMove,
+                title: format!("「{NEXT_STAGE}」へ移す案"),
+                switch: Some(WRITE_STAGES.read()),
+                warnings: vec![
+                    "計上の取引は、HR_HR からはまだ書けません。HubSpot の画面で移してください"
+                        .into(),
+                ],
+                ..Default::default()
+            };
+            match next {
+                Some(to) => d.would_write.push(WouldWrite {
+                    label: "ステージ".into(),
+                    object: "deals".into(),
+                    id: deal_id.into(),
+                    property: "dealstage".into(),
+                    from: now,
+                    to,
+                    from_text: None,
+                    to_text: Some(NEXT_STAGE.into()),
+                    pipeline_id: Some(source::PIPELINE.into()),
+                }),
+                None => d.warnings.push(format!(
+                    "HubSpot の計上に「{NEXT_STAGE}」というステージが見つかりません"
+                )),
+            }
+            out.push(d);
+        }
+        Verdict::Mismatch => out.push(FlowDraft {
+            id: "notice".into(),
+            kind: FlowDraftKind::Notice,
+            title: "FS への知らせ（社内の Slack に貼る文）".into(),
+            body_text: Some(notice_text(
+                deal.company.as_deref().unwrap_or("（会社名が空の取引）"),
+                r,
+            )),
+            ..Default::default()
+        }),
+        Verdict::NeedsReview => {}
+    }
+    out
+}
+
+/// 読んでいない書類 (覚書など) があれば、全部の下書きの注意に題名を並べる
+fn warn_other(drafts: &mut [FlowDraft], other: &[String]) {
+    if other.is_empty() {
+        return;
+    }
+    for d in drafts {
+        d.warnings.push(format!(
+            "同じ会社の締結済みの書類がほかに {} 件あります。金額や期間を変える書類でないか確かめてください（{}）",
+            other.len(),
+            other.join("・")
+        ));
+    }
+}
+
+impl Drafter for FirstCheck {
+    fn id(&self) -> &'static str {
+        "first_check"
+    }
+    fn label(&self) -> &'static str {
+        "申込書との照合"
+    }
+    fn junctions(&self) -> &'static [&'static str] {
+        &["J15"]
+    }
+    fn settings(&self) -> Vec<&'static SettingSpec> {
+        vec![
+            &order_settings::FORM,
+            &order_settings::FIRST_CHECK,
+            &order_settings::MONEY,
+        ]
+    }
+    fn build<'a>(
+        &'a self,
+        task: &'a FlowTask,
+        ctx: &'a DraftCtx,
+    ) -> DraftFuture<'a, Result<Vec<FlowDraft>, DraftError>> {
+        Box::pin(async move {
+            let hs = ctx.hubspot()?;
+            let rec = hs
+                .get_object_fresh("deals", &task.object_id, &source::DEAL_PROPERTIES)
+                .await?;
+            let deal = source::deal_values(&rec.properties);
+            let found = match (cloudsign(), deal.company.as_deref()) {
+                (None, _) => Found::None(
+                    "CloudSign を読む鍵がまだ入っていないため、返った申込書を読めません".into(),
+                ),
+                (_, None) => Found::None("取引の会社名が空なので、どの申込書か探せません".into()),
+                (Some(c), Some(company)) => {
+                    let labels: FormLabels = order_settings::read(ctx, &order_settings::FORM);
+                    find_form(c, company, &task.started_at, &labels).await
+                }
+            };
+            let (title, form, other) = match found {
+                Found::Form { title, form, other } => (title, form, other),
+                Found::None(why) => return Ok(vec![deal_only(&deal, why)]),
+            };
+            let r = first_check(&form, &deal, &order_settings::first_check(ctx));
+            let next = if r.verdict == Verdict::AllMatch {
+                source::stage_id(&source::stages(hs).await?, NEXT_STAGE)
+            } else {
+                None
+            };
+            let now = rec.properties.get("dealstage").cloned().flatten();
+            let mut out = drafts(&task.object_id, &deal, &title, &form, &r, now, next);
+            warn_other(&mut out, &other);
+            Ok(out)
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "first_check_tests.rs"]
+mod tests;
