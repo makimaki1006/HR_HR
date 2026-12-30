@@ -1,0 +1,683 @@
+//! HubSpot の読み取り (Search・定義・担当者)。読むだけで、書き込みは無い。
+//!
+//! 決まり 1 行を、時刻の窓つきの Search に直して読む ([`plan`])。
+//! - Search の条件の上限 (1 回 5 まとまり・合計 18 条件) に収まるよう、ステージごとのまとまりを分ける
+//! - 1 回の条件で 10,000 件までしか返らないので、件数が多ければ窓を半分に割って読む。割れなければ打ち切って
+//!   `truncated` を立てる (途中までの数を全部読めたように見せない)
+//! - 範囲 (`lookback_days`) より前の件数は、別の Search の `total` だけで数える ([`count_out_of_range`])
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use chrono::{Duration, NaiveDate, TimeZone};
+use serde_json::{json, Value};
+
+use super::detect::{jst, parse_hubspot_time, BusinessCalendar, FlowRecord, OwnerInfo};
+use super::rules::{
+    Condition, DateSource, ObjectKind, PipelineDef, Pipelines, ResolvedRule, RuleKind,
+};
+use crate::hubspot::{HubSpotClient, HubSpotError};
+
+/// Search の 1 ページ
+pub const PAGE: usize = 200;
+/// HubSpot の Search が 1 回の条件で返す上限 (これより少し手前で窓を割る)
+pub const SEARCH_CAP: u64 = 9_800;
+/// 1 回の Search の条件の上限
+const MAX_GROUPS: usize = 5;
+const MAX_FILTERS: usize = 18;
+/// 決まり 1 行で読むページの上限 (超えたら打ち切り。仮)
+pub const MAX_PAGES_PER_RULE: u32 = 50;
+/// 窓を割る深さの上限
+const MAX_SPLIT_DEPTH: u32 = 8;
+
+/// 読み取りの回数 (ログと試験で使う)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadStats {
+    pub searches: u32,
+    pub other_calls: u32,
+}
+
+impl ReadStats {
+    pub fn total(&self) -> u32 {
+        self.searches + self.other_calls
+    }
+    pub fn add(&mut self, o: ReadStats) {
+        self.searches += o.searches;
+        self.other_calls += o.other_calls;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 定義・担当者
+// ---------------------------------------------------------------------------
+
+fn pipeline_defs(v: &Value) -> Result<Vec<PipelineDef>, HubSpotError> {
+    Ok(crate::handlers::crm_metadata::parse_pipelines(v)?
+        .into_iter()
+        .map(|p| PipelineDef {
+            id: p.id,
+            label: p.label,
+            stages: p.stages.into_iter().map(|s| (s.id, s.label)).collect(),
+        })
+        .collect())
+}
+
+async fn raw_get(client: &HubSpotClient, path: &str) -> Result<Value, HubSpotError> {
+    let r = client.read_raw(false, path, &[], None).await?;
+    match r.status {
+        200..=299 => r
+            .body
+            .ok_or_else(|| HubSpotError::Decode("empty response".into())),
+        401 | 403 => Err(HubSpotError::Auth { status: r.status }),
+        404 => Err(HubSpotError::NotFound),
+        429 => Err(HubSpotError::RateLimited),
+        s => Err(HubSpotError::Upstream { status: s }),
+    }
+}
+
+/// 取引と応募のパイプライン定義 (2 回)
+pub async fn read_pipelines(
+    client: &HubSpotClient,
+    stats: &mut ReadStats,
+) -> Result<Pipelines, HubSpotError> {
+    stats.other_calls += 2;
+    let (deals, apps) = tokio::try_join!(
+        client.deal_pipelines(),
+        raw_get(client, "/crm/v3/pipelines/0-421")
+    )?;
+    Ok(Pipelines {
+        deals: pipeline_defs(&deals)?,
+        applicants: pipeline_defs(&apps)?,
+    })
+}
+
+fn text(v: &Value, key: &str) -> String {
+    match v.get(key) {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// 担当者の一覧 (有効な人を先に、退職者は有効な人に無い ID だけ)。100 人ごと 1 回
+pub async fn read_owners(
+    client: &HubSpotClient,
+    stats: &mut ReadStats,
+) -> Result<HashMap<String, OwnerInfo>, HubSpotError> {
+    let mut out: HashMap<String, OwnerInfo> = HashMap::new();
+    for archived in [false, true] {
+        let mut after: Option<String> = None;
+        for _ in 0..30 {
+            stats.other_calls += 1;
+            let page = client.owners_page(archived, after.as_deref()).await?;
+            let results = page
+                .get("results")
+                .and_then(Value::as_array)
+                .ok_or_else(|| HubSpotError::Decode("owners without results".into()))?;
+            for r in results {
+                let id = text(r, "id");
+                let email = text(r, "email");
+                if id.is_empty() || out.contains_key(&id) {
+                    continue;
+                }
+                let name = [text(r, "lastName"), text(r, "firstName")]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let name = if name.is_empty() {
+                    email.split('@').next().unwrap_or("").to_string()
+                } else {
+                    name
+                };
+                out.insert(id, OwnerInfo { email, name });
+            }
+            after = page
+                .pointer("/paging/next/after")
+                .map(|a| text(&json!({ "a": a }), "a"))
+                .filter(|a| !a.is_empty());
+            if after.is_none() {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 決まり → Search
+// ---------------------------------------------------------------------------
+
+/// Search のまとまり 1 つ (`extra` に時刻の窓 `time_prop` の GTE/LTE を足す)
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupSpec {
+    pub extra: Vec<Value>,
+    pub time_prop: String,
+}
+
+/// 1 回分の Search (まとまりは OR、`base` は全部のまとまりに AND で足す)
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchPlan {
+    pub base: Vec<Value>,
+    pub groups: Vec<GroupSpec>,
+}
+
+/// 決まり 1 行の読み方: Search の組と、時刻の窓 (UNIX ミリ秒、両端を含む)
+#[derive(Debug, Clone, PartialEq)]
+pub struct RulePlan {
+    pub searches: Vec<SearchPlan>,
+    pub lo_ms: i64,
+    pub hi_ms: i64,
+}
+
+fn f(prop: &str, op: &str, value: impl Into<Value>) -> Value {
+    json!({ "propertyName": prop, "operator": op, "value": value.into() })
+}
+fn f_values(prop: &str, op: &str, values: Vec<String>) -> Value {
+    json!({ "propertyName": prop, "operator": op, "values": values })
+}
+fn f_has(prop: &str, has: bool) -> Value {
+    json!({ "propertyName": prop, "operator": if has { "HAS_PROPERTY" } else { "NOT_HAS_PROPERTY" } })
+}
+
+fn day_start_ms(d: NaiveDate) -> i64 {
+    jst()
+        .from_local_datetime(&d.and_hms_opt(0, 0, 0).expect("0 時"))
+        .single()
+        .map(|t| t.timestamp_millis())
+        .unwrap_or(0)
+}
+fn day_end_ms(d: NaiveDate) -> i64 {
+    day_start_ms(d + Duration::days(1)) - 1
+}
+
+/// `date_offset` のずれを暦日の幅にする (営業日は休みの分だけ広げる。判定はあとで正確に行う)
+fn offset_span(days: i32, business: bool) -> (i64, i64) {
+    let d = days as i64;
+    if !business {
+        return (d, d);
+    }
+    let wide = d.abs() * 7 / 5 + 10;
+    if d >= 0 {
+        (d, wide)
+    } else {
+        (-wide, d)
+    }
+}
+
+/// まとまりを、1 回の Search の上限に収まるように分ける
+fn chunk(base: Vec<Value>, groups: Vec<GroupSpec>) -> Vec<SearchPlan> {
+    let per = base.len() + 2; // 窓の GTE・LTE
+    let mut out: Vec<SearchPlan> = Vec::new();
+    let mut cur: Vec<GroupSpec> = Vec::new();
+    let mut filters = 0;
+    for g in groups {
+        let n = per + g.extra.len();
+        if !cur.is_empty() && (cur.len() >= MAX_GROUPS || filters + n > MAX_FILTERS) {
+            out.push(SearchPlan {
+                base: base.clone(),
+                groups: std::mem::take(&mut cur),
+            });
+            filters = 0;
+        }
+        filters += n;
+        cur.push(g);
+    }
+    if !cur.is_empty() {
+        out.push(SearchPlan { base, groups: cur });
+    }
+    out
+}
+
+fn stages_of(rule: &ResolvedRule, pipelines: &Pipelines) -> Vec<String> {
+    if !rule.stages.is_empty() {
+        return rule.stages.iter().map(|(_, s)| s.clone()).collect();
+    }
+    let defs = match rule.rule.object {
+        ObjectKind::Deal => &pipelines.deals,
+        ObjectKind::Applicant => &pipelines.applicants,
+    };
+    defs.iter()
+        .filter(|p| rule.rule.pipelines.contains(&p.id))
+        .flat_map(|p| p.stages.iter().map(|(id, _)| id.clone()))
+        .filter(|s| !rule.not_stages.iter().any(|(_, n)| n == s))
+        .collect()
+}
+
+/// 決まりの「今いる所」の条件のうち、Search で書けるもの (書けないものは判定で見る)
+fn base_filters(rule: &ResolvedRule) -> Vec<Value> {
+    let o = rule.rule.object;
+    let mut base = Vec::new();
+    if !rule.rule.pipelines.is_empty() {
+        base.push(f_values(
+            o.pipeline_property(),
+            "IN",
+            rule.rule.pipelines.clone(),
+        ));
+    }
+    if !rule.not_stages.is_empty() {
+        base.push(f_values(
+            o.stage_property(),
+            "NOT_IN",
+            rule.not_stages.iter().map(|(_, s)| s.clone()).collect(),
+        ));
+    }
+    for c in &rule.rule.conditions {
+        // HR_HR 側の記録は HubSpot では絞れない (判定で見る)
+        if c.property().is_some_and(super::records::is_record_property) {
+            continue;
+        }
+        match c {
+            Condition::Empty { property } => base.push(f_has(property, false)),
+            Condition::NotEmpty { property } => base.push(f_has(property, true)),
+            Condition::Eq { property, value } => base.push(f(property, "EQ", value.clone())),
+            Condition::In { property, values } => {
+                base.push(f_values(property, "IN", values.clone()))
+            }
+            _ => {}
+        }
+    }
+    base
+}
+
+/// 決まり 1 行の読み方。`out_of_range` なら範囲より前 (件数を数える用)
+pub fn plan(
+    rule: &ResolvedRule,
+    pipelines: &Pipelines,
+    today: NaiveDate,
+    cal: &BusinessCalendar,
+    default_lookback: u32,
+    out_of_range: bool,
+) -> Option<RulePlan> {
+    let o = rule.rule.object;
+    let lookback = rule.rule.lookback_days.unwrap_or(default_lookback) as i64;
+    let cutoff = today - Duration::days(lookback);
+    let base = base_filters(rule);
+    let stage_in = |base: &mut Vec<Value>| {
+        if !rule.stages.is_empty() {
+            base.push(f_values(
+                o.stage_property(),
+                "IN",
+                rule.stages.iter().map(|(_, s)| s.clone()).collect(),
+            ));
+        }
+    };
+    // 始まりの窓 (始まりの日で) → 元の項目の窓 (暦日のずれを引く)
+    let (start_lo, start_hi) = if out_of_range {
+        (
+            NaiveDate::from_ymd_opt(2000, 1, 1)?,
+            cutoff - Duration::days(1),
+        )
+    } else {
+        let hi = match rule.rule.show_after_business_days {
+            0 => today,
+            n => cal.sub(today, n),
+        };
+        (cutoff, hi)
+    };
+    let (span_lo, span_hi) = match (rule.rule.kind, rule.rule.offset) {
+        (RuleKind::DateOffset, Some(off)) => offset_span(off.days, off.business),
+        _ => (0, 0),
+    };
+    let lo = start_lo - Duration::days(span_hi);
+    let hi = start_hi - Duration::days(span_lo);
+    if lo > hi {
+        return None;
+    }
+    let (mut lo_ms, mut hi_ms) = (day_start_ms(lo), day_end_ms(hi));
+    let mut source = rule.rule.date_source()?;
+    let mut fallback = rule.rule.start_fallback_property.as_ref();
+    // 元の日が HR_HR 側の記録: 日付では絞れないので、今そのステージにいる取引を全部読み、判定で記録の日を見る
+    if rule.record_dated() {
+        if out_of_range {
+            return None;
+        }
+        source = DateSource::CurrentStageEntered;
+        fallback = None;
+        lo_ms = day_start_ms(NaiveDate::from_ymd_opt(2000, 1, 1)?);
+        hi_ms = day_end_ms(today);
+    }
+    let searches = match (&source, fallback) {
+        // 始まりが項目 (またはステージに入った時刻が無いときの項目) なら、その項目で窓を切る
+        (_, Some(fb)) | (DateSource::Property { property: fb }, None) => {
+            let mut b = base;
+            stage_in(&mut b);
+            chunk(
+                b,
+                vec![GroupSpec {
+                    extra: vec![],
+                    time_prop: fb.clone(),
+                }],
+            )
+        }
+        // ステージに入った時刻: ステージごとのまとまり
+        (DateSource::CurrentStageEntered, None) => {
+            let groups = stages_of(rule, pipelines)
+                .into_iter()
+                .map(|s| GroupSpec {
+                    extra: vec![f(o.stage_property(), "EQ", s.clone())],
+                    time_prop: format!("hs_v2_date_entered_{s}"),
+                })
+                .collect::<Vec<_>>();
+            if groups.is_empty() {
+                return None;
+            }
+            chunk(base, groups)
+        }
+    };
+    Some(RulePlan {
+        searches,
+        lo_ms,
+        hi_ms,
+    })
+}
+
+fn body(
+    sp: &SearchPlan,
+    lo: i64,
+    hi: i64,
+    props: &[String],
+    limit: usize,
+    after: Option<&str>,
+) -> Value {
+    let groups: Vec<Value> = sp
+        .groups
+        .iter()
+        .map(|g| {
+            let mut filters = sp.base.clone();
+            filters.extend(g.extra.iter().cloned());
+            filters.push(f(&g.time_prop, "GTE", lo.to_string()));
+            filters.push(f(&g.time_prop, "LTE", hi.to_string()));
+            json!({ "filters": filters })
+        })
+        .collect();
+    let mut b = json!({
+        "filterGroups": groups,
+        "properties": props,
+        "sorts": [{ "propertyName": "hs_object_id", "direction": "ASCENDING" }],
+        "limit": limit,
+    });
+    if let Some(a) = after {
+        b["after"] = json!(a);
+    }
+    b
+}
+
+fn total_of(v: &Value) -> u64 {
+    v.get("total").and_then(Value::as_u64).unwrap_or(0)
+}
+
+fn record_of(rule: &ResolvedRule, r: &Value) -> Option<FlowRecord> {
+    let id = text(r, "id");
+    if id.is_empty() {
+        return None;
+    }
+    let o = rule.rule.object;
+    let props: BTreeMap<String, String> = r
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| match v {
+                    Value::String(s) => Some((k.clone(), s.clone())),
+                    Value::Number(n) => Some((k.clone(), n.to_string())),
+                    Value::Bool(b) => Some((k.clone(), b.to_string())),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let get = |k: &str| props.get(k).cloned().unwrap_or_default();
+    Some(FlowRecord {
+        id,
+        title: o.title_property().map(get).unwrap_or_default(),
+        pipeline: get(o.pipeline_property()),
+        stage: get(o.stage_property()),
+        props,
+        newer_company_deal: None,
+    })
+}
+
+/// 決まり 1 行で読んだ記録
+#[derive(Debug, Clone, Default)]
+pub struct RuleRead {
+    pub records: Vec<FlowRecord>,
+    /// 上限で打ち切った (途中までしか読めていない)
+    pub truncated: bool,
+    /// 読めたが確かめられなかったこと (人に見せる文)
+    pub problems: Vec<String>,
+}
+
+/// 1 回分の Search を窓ごとに読む (多すぎれば窓を割る)
+#[allow(clippy::too_many_arguments)]
+async fn read_search(
+    client: &HubSpotClient,
+    object: &str,
+    sp: &SearchPlan,
+    lo: i64,
+    hi: i64,
+    props: &[String],
+    stats: &mut ReadStats,
+    pages_left: &mut u32,
+    out: &mut Vec<Value>,
+) -> Result<bool, HubSpotError> {
+    // (lo, hi, 深さ) の積み上げ。古い窓から読む
+    let mut stack = vec![(lo, hi, 0u32)];
+    let mut truncated = false;
+    while let Some((lo, hi, depth)) = stack.pop() {
+        if *pages_left == 0 {
+            return Ok(true);
+        }
+        *pages_left -= 1;
+        stats.searches += 1;
+        let first = search_page(client, object, sp, lo, hi, props, PAGE, None).await?;
+        let total = total_of(&first);
+        if total > SEARCH_CAP {
+            if depth < MAX_SPLIT_DEPTH && hi - lo > 60_000 {
+                let mid = lo + (hi - lo) / 2;
+                stack.push((mid + 1, hi, depth + 1));
+                stack.push((lo, mid, depth + 1));
+                continue;
+            }
+            truncated = true;
+        }
+        let mut page = first;
+        loop {
+            if let Some(rs) = page.get("results").and_then(Value::as_array) {
+                out.extend(rs.iter().cloned());
+            }
+            let after = page
+                .pointer("/paging/next/after")
+                .map(|a| text(&json!({ "a": a }), "a"))
+                .filter(|a| !a.is_empty());
+            let Some(after) = after else { break };
+            if *pages_left == 0 {
+                truncated = true;
+                break;
+            }
+            *pages_left -= 1;
+            stats.searches += 1;
+            page = search_page(client, object, sp, lo, hi, props, PAGE, Some(&after)).await?;
+        }
+    }
+    Ok(truncated)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn search_page(
+    client: &HubSpotClient,
+    object: &str,
+    sp: &SearchPlan,
+    lo: i64,
+    hi: i64,
+    props: &[String],
+    limit: usize,
+    after: Option<&str>,
+) -> Result<Value, HubSpotError> {
+    client
+        .search(object, body(sp, lo, hi, props, limit, after))
+        .await
+}
+
+/// 決まり 1 行の記録を読む
+#[allow(clippy::too_many_arguments)]
+pub async fn read_rule(
+    client: &HubSpotClient,
+    rule: &ResolvedRule,
+    pipelines: &Pipelines,
+    today: NaiveDate,
+    cal: &BusinessCalendar,
+    default_lookback: u32,
+    stats: &mut ReadStats,
+) -> Result<RuleRead, HubSpotError> {
+    let mut out = RuleRead::default();
+    if rule.rule.kind == RuleKind::Calendar {
+        return Ok(out);
+    }
+    let Some(p) = plan(rule, pipelines, today, cal, default_lookback, false) else {
+        return Ok(out);
+    };
+    let props = rule.properties();
+    let mut raw = Vec::new();
+    let mut pages_left = MAX_PAGES_PER_RULE;
+    let object = rule.rule.object.api_name();
+    for sp in &p.searches {
+        if read_search(
+            client,
+            object,
+            sp,
+            p.lo_ms,
+            p.hi_ms,
+            &props,
+            stats,
+            &mut pages_left,
+            &mut raw,
+        )
+        .await?
+        {
+            out.truncated = true;
+        }
+    }
+    let mut seen = BTreeSet::new();
+    out.records = raw
+        .iter()
+        .filter_map(|r| record_of(rule, r))
+        .filter(|r| seen.insert(r.id.clone()))
+        .collect();
+    if rule
+        .rule
+        .conditions
+        .iter()
+        .any(|c| matches!(c, Condition::NoNewerCompanyDeal))
+        && !out.records.is_empty()
+    {
+        if let Err(e) = mark_newer_company_deals(client, &mut out.records, stats).await {
+            tracing::warn!(rule = %rule.rule.id, error_kind = e.error_kind(), "flow: 同じ会社の取引を読めませんでした");
+            out.problems.push(format!(
+                "{}（{}）: 同じ会社の新しい取引を確かめられませんでした（確かめずに出しています）",
+                rule.rule.id, rule.rule.label
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// 範囲より前の件数 (Search の total だけ。条件のうち Search で書けないものは見ないので、目安)
+#[allow(clippy::too_many_arguments)]
+pub async fn count_out_of_range(
+    client: &HubSpotClient,
+    rule: &ResolvedRule,
+    pipelines: &Pipelines,
+    today: NaiveDate,
+    cal: &BusinessCalendar,
+    default_lookback: u32,
+    stats: &mut ReadStats,
+) -> Result<Option<u64>, HubSpotError> {
+    let Some(p) = plan(rule, pipelines, today, cal, default_lookback, true) else {
+        return Ok(None);
+    };
+    let object = rule.rule.object.api_name();
+    let mut n = 0;
+    for sp in &p.searches {
+        stats.searches += 1;
+        let v = search_page(
+            client,
+            object,
+            sp,
+            p.lo_ms,
+            p.hi_ms,
+            &["hs_object_id".into()],
+            1,
+            None,
+        )
+        .await?;
+        n += total_of(&v);
+    }
+    Ok(Some(n))
+}
+
+/// 解約の取引の会社に、解約 (今のステージに入った時刻) より後に作られた別の取引があるか
+async fn mark_newer_company_deals(
+    client: &HubSpotClient,
+    records: &mut [FlowRecord],
+    stats: &mut ReadStats,
+) -> Result<(), HubSpotError> {
+    let ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
+    stats.other_calls += ids.len().div_ceil(500) as u32;
+    let companies = client
+        .batch_association_ids("deals", "companies", &ids)
+        .await?;
+    let all_companies: Vec<String> = companies
+        .values()
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let deals_of = if all_companies.is_empty() {
+        HashMap::new()
+    } else {
+        stats.other_calls += all_companies.len().div_ceil(500) as u32;
+        client
+            .batch_association_ids("companies", "deals", &all_companies)
+            .await?
+    };
+    let others: Vec<String> = deals_of
+        .values()
+        .flatten()
+        .filter(|d| !ids.contains(d))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut created: HashMap<String, i64> = HashMap::new();
+    if !others.is_empty() {
+        stats.other_calls += others.len().div_ceil(100) as u32;
+        for r in client.batch_read("deals", &others, &["createdate"]).await? {
+            if let Some(t) = r
+                .properties
+                .get("createdate")
+                .and_then(|v| v.as_deref())
+                .and_then(parse_hubspot_time)
+            {
+                created.insert(r.id, t.timestamp_millis());
+            }
+        }
+    }
+    for r in records.iter_mut() {
+        let churned = r
+            .props
+            .get(&format!("hs_v2_date_entered_{}", r.stage))
+            .and_then(|s| parse_hubspot_time(s))
+            .map(|t| t.timestamp_millis());
+        let Some(churned) = churned else { continue };
+        let newer = companies
+            .get(&r.id)
+            .into_iter()
+            .flatten()
+            .flat_map(|c| deals_of.get(c).into_iter().flatten())
+            .filter(|d| **d != r.id)
+            .any(|d| created.get(d).is_some_and(|t| *t > churned));
+        r.newer_company_deal = Some(newer);
+    }
+    Ok(())
+}

@@ -1371,6 +1371,20 @@ pub(super) async fn patch_deal(
     patch_record(session, state, ctx, deal_id, body, false).await
 }
 
+/// 流れの下書き (`flow::drafts`) から、押した人の名前で取引を書く。画面からの `PATCH /api/crm/deals/{id}` と同じ処理
+/// (認可・書き込みの栓・競合・必須項目・台帳・再送・監査・速さの上限)。CRM のルーターと同じ入れ物を使う
+pub(crate) async fn patch_deal_for_flow(
+    session: Session,
+    state: Arc<AppState>,
+    deal_id: String,
+    body: Bytes,
+) -> Response {
+    let Some(ctx) = LABEL_SOURCE.lock().ok().and_then(|g| g.clone()) else {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "not_configured");
+    };
+    patch_record(session, state, ctx, deal_id, body, false).await
+}
+
 pub(super) async fn patch_applicant(
     session: Session,
     State(state): State<Arc<AppState>>,
@@ -2282,7 +2296,7 @@ pub struct AdminListQuery {
     status: Option<String>,
 }
 
-/// 管理者の一覧が項目の表示名を引く元 (CRM の定義のキャッシュを持つ共有物。起動時に 1 回登録)
+/// 管理者の一覧が項目の表示名を引く元で、流れの下書きの書き込みも使う (CRM の定義のキャッシュを持つ共有物。起動時に 1 回登録)
 static LABEL_SOURCE: std::sync::Mutex<Option<Arc<super::routes::CrmCtx>>> =
     std::sync::Mutex::new(None);
 
