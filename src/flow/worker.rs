@@ -114,7 +114,7 @@ pub type Fed = Result<(Vec<FlowRecord>, Vec<String>), String>;
 
 type Owners = Arc<HashMap<String, OwnerInfo>>;
 /// 担当者ID → (一番早い記録に件数を載せたもの, 数えた時刻)
-type OwnerCounts = HashMap<String, (Option<FlowRecord>, DateTime<FixedOffset>)>;
+type OwnerCounts = HashMap<String, (Vec<FlowRecord>, DateTime<FixedOffset>)>;
 
 /// 議事の約束の元 (取引の一覧とシート) を取り直してよい時 (日本時間。営業日だけ)
 const PROMISES_HOURS: std::ops::Range<u32> = 7..19;
@@ -183,6 +183,8 @@ pub struct Snapshot {
     pub deal_owners: HashMap<String, String>,
     /// 一覧を作った時刻
     pub made_at: Option<Instant>,
+    /// 動かし始める日 (応答で `carried` に分ける)
+    pub go_live: Option<chrono::NaiveDate>,
 }
 
 /// 見張り役の状態 (プロセスに 1 つ)
@@ -664,8 +666,7 @@ impl FlowState {
             let mut slow: Vec<&ResolvedRule> = rules
                 .iter()
                 .filter(|r| {
-                    r.rule.kind != RuleKind::Calendar
-                        && r.rule.aggregate != Some(Aggregate::Owner)
+                    reads_records(r)
                         && r.rule
                             .refresh_minutes
                             .is_some_and(|m| m > cfg.cadence_minutes)
@@ -682,11 +683,7 @@ impl FlowState {
 
         // 決まりごとに読み直す
         if let Some(p) = &pipelines {
-            for rule in rules.iter().filter(|r| {
-                r.rule.kind != RuleKind::Calendar
-                    && r.rule.aggregate != Some(Aggregate::Owner)
-                    && r.rule.source.is_none()
-            }) {
+            for rule in rules.iter().filter(|r| reads_records(r)) {
                 let every = rule
                     .rule
                     .refresh_minutes
@@ -923,6 +920,16 @@ impl FlowState {
                 // まだ数えていない人を先に、次に数えたのが古い人
                 todo.sort();
                 let room = CYCLE_SEARCH_BUDGET.saturating_sub(stats.searches) as usize;
+                // 動かし始める日が窓の中にある間は、1 人を 2 回の Search で数える (新しい分と前からの分)
+                let per_owner = match cfg.go_live_date {
+                    Some(g)
+                        if g > today - chrono::Duration::days(rule.rule.lookback(&cfg) as i64) =>
+                    {
+                        2
+                    }
+                    _ => 1,
+                };
+                let room = room / per_owner;
                 let mut count_failed = false;
                 for (_, id) in todo.into_iter().take(room.min(OWNER_COUNTS_PER_CYCLE)) {
                     let mut s = ReadStats::default();
@@ -935,6 +942,7 @@ impl FlowState {
                         cfg.lookback_days,
                         &prop,
                         &id,
+                        cfg.go_live_date,
                         &mut s,
                     )
                     .await;
@@ -966,8 +974,10 @@ impl FlowState {
                         active.len()
                     ));
                 }
-                let records: Vec<FlowRecord> =
-                    counts.values().filter_map(|(r, _)| r.clone()).collect();
+                let records: Vec<FlowRecord> = counts
+                    .values()
+                    .flat_map(|(r, _)| r.iter().cloned())
+                    .collect();
                 inner.owner_counts.insert(rule.rule.id.clone(), counts);
                 inner.records.insert(
                     rule.rule.id.clone(),
@@ -994,6 +1004,7 @@ impl FlowState {
             portal_id,
             done: &done,
             default_lookback_days: cfg.lookback_days,
+            go_live: cfg.go_live_date,
         };
         let mut tasks = Vec::new();
         let mut deal_owners: HashMap<String, String> = HashMap::new();
@@ -1031,6 +1042,7 @@ impl FlowState {
                         let at = t
                             .key
                             .strip_prefix(&prefix)
+                            .map(|id| id.strip_suffix(super::detect::CARRIED_SUFFIX).unwrap_or(id))
                             .and_then(|id| counts.get(id))
                             .map(|(_, at)| *at);
                         if let Some(at) = at {
@@ -1111,6 +1123,13 @@ impl FlowState {
                 ));
             }
         }
+        // 配る前の預かり (J03): 担当ごとの件数の決まり (J04) の行から作り、その人の分を J04 から外す
+        for rule in rules
+            .iter()
+            .filter(|r| r.rule.aggregate == Some(Aggregate::Holding))
+        {
+            super::detect::apply_holding(rule, &mut tasks, &ctx);
+        }
         sort_tasks(&mut tasks);
         // 定義・担当者を読めて、記録を読む決まり全部を一度は読もうとしたか (担当ごとの件数は数え終わりを待たない)。
         // 読めなかった決まりは problems に出し、ほかの決まりの結果と as_of は出す
@@ -1118,8 +1137,12 @@ impl FlowState {
             && inner.owners.is_some()
             && rules
                 .iter()
-                // HR_HR の中の計算を待つ決まりは、読めない理由を problems に出すので待たない
-                .filter(|r| r.rule.kind != RuleKind::Calendar && r.rule.source.is_none())
+                // HR_HR の中の計算を待つ決まり・預かりは、読めない理由を problems に出すので待たない
+                .filter(|r| {
+                    r.rule.kind != RuleKind::Calendar
+                        && r.rule.source.is_none()
+                        && r.rule.aggregate != Some(Aggregate::Holding)
+                })
                 .all(|r| {
                     inner.records.contains_key(&r.rule.id) || inner.attempted.contains(&r.rule.id)
                 });
@@ -1140,6 +1163,7 @@ impl FlowState {
             owner_emails,
             deal_owners,
             made_at: Some(Instant::now()),
+            go_live: cfg.go_live_date,
         };
         if let Ok(mut s) = self.snapshot.write() {
             *s = snap;
@@ -1177,9 +1201,18 @@ impl FlowState {
             stale,
             enabled: true,
             problems,
+            carried: snap
+                .tasks
+                .iter()
+                .filter(|t| is_carried(t, snap.go_live))
+                .filter(|t| !self.is_done(&t.key))
+                .filter(|t| filter(t))
+                .cloned()
+                .collect(),
             tasks: snap
                 .tasks
                 .into_iter()
+                .filter(|t| !is_carried(t, snap.go_live))
                 .filter(|t| !self.is_done(&t.key))
                 .filter(|t| filter(t))
                 .collect(),
@@ -1187,11 +1220,34 @@ impl FlowState {
     }
 }
 
+/// 記録を HubSpot の Search で読む決まりか (暦・担当ごとの件数・預かり・HR_HR の中の計算は読まない)
+fn reads_records(r: &ResolvedRule) -> bool {
+    r.rule.kind != RuleKind::Calendar
+        && r.rule.source.is_none()
+        && !matches!(
+            r.rule.aggregate,
+            Some(Aggregate::Owner | Aggregate::Holding)
+        )
+}
+
+/// 動かし始める日より前に始まっていた「やること」か
+pub fn is_carried(t: &FlowTask, go_live: Option<chrono::NaiveDate>) -> bool {
+    let Some(g) = go_live else {
+        return false;
+    };
+    DateTime::parse_from_rfc3339(&t.started_at)
+        .map(|d| d.with_timezone(&jst()).date_naive() < g)
+        .unwrap_or(false)
+}
+
 /// 範囲より前の件数を数える決まりか (取り込みの集計と、元の日が過ぎたら消える決まりは数えない)
 pub(crate) fn counts_out_of_range(rule: &ResolvedRule) -> bool {
     use super::rules::{Aggregate, Condition};
     if rule.rule.kind == RuleKind::Calendar
-        || rule.rule.aggregate == Some(Aggregate::ImportName)
+        || matches!(
+            rule.rule.aggregate,
+            Some(Aggregate::ImportName | Aggregate::Holding)
+        )
         || rule.uses_records()
         || rule.rule.source.is_some()
     {

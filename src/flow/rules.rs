@@ -108,6 +108,10 @@ pub struct FlowConfig {
     /// 架電禁止のステージ (営業の先として案を出さない取引)。保存された表に無ければ既定の表のもの
     #[serde(default = "d_no_call_stages")]
     pub no_call_stages: Vec<NoCallStage>,
+    /// 動かし始める日。これより前に始まっていた「やること」は、担当ごと・決まりごとに
+    /// 「前から残っているもの」に畳み、期限切れに数えない (`FlowTasksResponse::carried`)。空なら畳まない
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_live_date: Option<NaiveDate>,
     pub rules: Vec<Rule>,
 }
 
@@ -204,8 +208,13 @@ pub enum Condition {
     },
     /// 2 つの項目が同じ値 (どちらかが空なら成り立たない)。例: 取引の担当 = アポ獲得者
     SameAs { property: String, other: String },
-    /// 日付の項目が今日より前でない (空は成り立つ)。例: 商談日が過ぎたら消える
-    DateNotPassed { property: String },
+    /// 日付の項目が今日より前でない (空は成り立つ)。例: 商談日が過ぎたら消える。
+    /// `business_days` を書くと「その日の n 営業日後より前」(例: 契約開始日の 3 営業日後まで出し続ける)
+    DateNotPassed {
+        property: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        business_days: Option<u32>,
+    },
     /// 日時の項目が始まりより後でない (空は成り立つ)。例: 始まりより後に架電したら消える
     NotAfterStart { property: String },
     /// 同じ会社に、始まりの元の日 (解約) より後に作られた取引が無い。読み取り側が調べて渡す
@@ -217,6 +226,8 @@ pub enum Condition {
     },
     /// 中の条件のどれかが成り立つ。中に書けるのは、今いる所の条件 (空・値・同じ・チーム) だけ
     AnyOf { conditions: Vec<Condition> },
+    /// 中の条件のどれも成り立たない。中に書けるのは `any_of` と同じ
+    NoneOf { conditions: Vec<Condition> },
 }
 
 impl Condition {
@@ -227,10 +238,12 @@ impl Condition {
             | Condition::Eq { property, .. }
             | Condition::In { property, .. }
             | Condition::SameAs { property, .. }
-            | Condition::DateNotPassed { property }
+            | Condition::DateNotPassed { property, .. }
             | Condition::NotAfterStart { property }
             | Condition::OwnerInTeam { property, .. } => Some(property),
-            Condition::NoNewerCompanyDeal | Condition::AnyOf { .. } => None,
+            Condition::NoNewerCompanyDeal | Condition::AnyOf { .. } | Condition::NoneOf { .. } => {
+                None
+            }
         }
     }
 
@@ -239,7 +252,7 @@ impl Condition {
         let mut out: Vec<&str> = self.property().into_iter().collect();
         match self {
             Condition::SameAs { other, .. } => out.push(other),
-            Condition::AnyOf { conditions } => {
+            Condition::AnyOf { conditions } | Condition::NoneOf { conditions } => {
                 for c in conditions {
                     out.extend(c.properties());
                 }
@@ -314,8 +327,13 @@ pub enum Assignee {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Aggregate {
-    /// 担当ごと (`assignee` の最初の `owner_property` の値で分ける)
+    /// 担当ごと (`assignee` の最初の `owner_property` の値で分ける)。記録は読まず、担当者 1 人ずつ Search の total で数える
     Owner,
+    /// 担当ごとに 1 行にまとめる (記録は普通に読み、判定してから担当で分ける)。件数の多い決まり用
+    OwnerRows,
+    /// 配る前の預かり: `holding.from` の担当ごとの件数が `holding.threshold` 以上の人を 1 行ずつ出す
+    /// (HubSpot は読まない)。その人の分は `from` の決まりから外す
+    Holding,
     /// 取り込み名ごと (`hs_object_source_detail_1`。末尾の「 (31-40)」は外す)
     ImportName,
 }
@@ -331,6 +349,43 @@ pub enum RecordSource {
 
 /// [`RecordSource::ApplicantReports`] の始まりの項目
 pub const UNREPORTED_SINCE: &str = "unreported_since";
+
+fn d_holding_threshold() -> u32 {
+    1000
+}
+
+/// 配る前の預かり (`aggregate: "holding"`) の決め方
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HoldingSpec {
+    /// 件数をもらう決まり (担当ごとの件数 `aggregate: "owner"` の決まり)
+    pub from: String,
+    /// この件数以上を持つ人を預かりと見る (仮)
+    #[serde(default = "d_holding_threshold")]
+    pub threshold: u32,
+    /// 件数によらず預かりと見る人 (担当者 ID かメール)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    /// 件数によらず預かりと見ない人 (担当者 ID かメール)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+}
+
+impl HoldingSpec {
+    /// この人 (担当者 ID・メール) を預かりと見るか
+    pub fn holds(&self, owner_id: &str, email: &str, count: u32) -> bool {
+        let hit = |list: &[String]| {
+            list.iter().any(|x| {
+                let x = x.trim();
+                !x.is_empty() && (x == owner_id || x.eq_ignore_ascii_case(email.trim()))
+            })
+        };
+        if hit(&self.exclude) {
+            return false;
+        }
+        hit(&self.include) || count >= self.threshold
+    }
+}
 
 /// 暦の決まりの回
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -407,6 +462,9 @@ pub struct Rule {
     pub lookback_days: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aggregate: Option<Aggregate>,
+    /// `aggregate: "holding"` の決め方
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holding: Option<HoldingSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calendar: Option<CalendarSpec>,
     /// この決まりを読み直す間隔 (分)。無ければ周回ごと。重い集計の読み取りを間引く
@@ -537,6 +595,20 @@ impl FlowConfig {
         if self.rules.is_empty() {
             e.push("決まりが 1 つもありません".into());
         }
+        for r in &self.rules {
+            if let Some(h) = &r.holding {
+                let ok = self
+                    .rules
+                    .iter()
+                    .any(|x| x.id == h.from && x.aggregate == Some(Aggregate::Owner));
+                if !ok {
+                    e.push(format!(
+                        "{}: holding.from「{}」は担当ごとの件数 (aggregate: owner) の決まりにしてください",
+                        r.id, h.from
+                    ));
+                }
+            }
+        }
         if e.is_empty() {
             Ok(())
         } else {
@@ -579,10 +651,10 @@ impl Rule {
         for c in &self.conditions {
             props.extend(c.properties());
             let nested: &[Condition] = match c {
-                Condition::AnyOf { conditions } => {
+                Condition::AnyOf { conditions } | Condition::NoneOf { conditions } => {
                     if conditions.is_empty() || conditions.iter().any(|x| !x.is_scope()) {
                         e.push(p(
-                            "any_of の中には、空・値・同じ・チームの条件を 1 つ以上書いてください"
+                            "any_of・none_of の中には、空・値・同じ・チームの条件を 1 つ以上書いてください"
                                 .into(),
                         ));
                     }
@@ -659,7 +731,10 @@ impl Rule {
         }
         match self.kind {
             RuleKind::InStage => {
-                if self.stages.is_empty() && self.start_property.is_none() {
+                if self.stages.is_empty()
+                    && self.start_property.is_none()
+                    && self.aggregate != Some(Aggregate::Holding)
+                {
                     e.push(p("in_stage にはステージか start_property が要ります".into()));
                 }
                 if self.date.is_some() || self.offset.is_some() || self.calendar.is_some() {
@@ -679,8 +754,13 @@ impl Rule {
                             .into(),
                     ));
                 }
-                if self.aggregate.is_some() || self.calendar.is_some() {
-                    e.push(p("date_offset に aggregate・calendar は書けません".into()));
+                if self.aggregate.is_some_and(|a| a != Aggregate::OwnerRows)
+                    || self.calendar.is_some()
+                {
+                    e.push(p(
+                        "date_offset に書ける集計は owner_rows だけです。calendar は書けません"
+                            .into(),
+                    ));
                 }
                 if self.offset.is_some_and(|o| o.days.unsigned_abs() > 3650) {
                     e.push(p("offset は ±3650 日までにしてください".into()));
@@ -726,13 +806,27 @@ impl Rule {
                 "source を使う決まりは、取引の in_stage で、start_property を {UNREPORTED_SINCE} にしてください"
             )));
         }
-        if self.aggregate == Some(Aggregate::Owner) && self.aggregate_owner_property().is_none() {
+        if matches!(
+            self.aggregate,
+            Some(Aggregate::Owner | Aggregate::OwnerRows)
+        ) && self.aggregate_owner_property().is_none()
+        {
             e.push(p(
                 "担当ごとの集計には owner_property の担当が要ります".into()
             ));
         }
         if self.aggregate.is_some() && self.can_mark_done {
             e.push(p("集計の決まりは「済み」を押せません".into()));
+        }
+        match (self.aggregate == Some(Aggregate::Holding), &self.holding) {
+            (true, None) => e.push(p("aggregate: holding には holding が要ります".into())),
+            (false, Some(_)) => {
+                e.push(p("holding は aggregate: holding のときだけ書けます".into()))
+            }
+            (true, Some(h)) if h.threshold == 0 => {
+                e.push(p("holding.threshold は 1 以上にしてください".into()))
+            }
+            _ => {}
         }
     }
 }
@@ -1019,7 +1113,11 @@ pub fn check_properties(
     let mut out = Vec::new();
     let mut problems = Vec::new();
     for mut rule in rules {
-        if rule.rule.kind == RuleKind::Calendar {
+        // 暦・預かり・HR_HR の中の計算から受け取る決まりは、HubSpot の項目を検索に使わない
+        if rule.rule.kind == RuleKind::Calendar
+            || rule.rule.source.is_some()
+            || rule.rule.aggregate == Some(Aggregate::Holding)
+        {
             out.push(rule);
             continue;
         }

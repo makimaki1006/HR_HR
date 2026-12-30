@@ -708,15 +708,20 @@ pub async fn count_for_owner(
     default_lookback: u32,
     owner_property: &str,
     owner_id: &str,
+    go_live: Option<NaiveDate>,
     stats: &mut ReadStats,
-) -> Result<Option<FlowRecord>, HubSpotError> {
+) -> Result<Vec<FlowRecord>, HubSpotError> {
     let Some(p) = plan(rule, pipelines, today, cal, default_lookback, false) else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let object = rule.rule.object.api_name();
     let props = rule.properties();
-    let mut n: u64 = 0;
-    let mut first: Option<(i64, FlowRecord)> = None;
+    // 動かし始める日が窓の中にあれば、それより後に始まった分を別に数える (前から残っている分と分けるため)
+    let split_ms = go_live
+        .map(day_start_ms)
+        .filter(|g| *g > p.lo_ms && *g <= p.hi_ms);
+    let mut all = Count::default();
+    let mut fresh = Count::default();
     for sp in &p.searches {
         for g in &sp.groups {
             let mut one = SearchPlan {
@@ -724,34 +729,56 @@ pub async fn count_for_owner(
                 groups: vec![g.clone()],
             };
             one.base.push(f(owner_property, "EQ", owner_id));
-            let mut b = body(&one, p.lo_ms, p.hi_ms, &props, 1, None);
-            // 一番早い始まりの 1 件を返させる (期限はそこから数える)
-            b["sorts"] = json!([{ "propertyName": g.time_prop, "direction": "ASCENDING" }]);
-            stats.searches += 1;
-            let v = client.search(object, b).await?;
-            n += total_of(&v);
-            let r = v
-                .get("results")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .and_then(|r| record_of(rule, r));
-            if let Some(r) = r {
-                let t = r
-                    .props
-                    .get(&g.time_prop)
-                    .and_then(|s| parse_hubspot_time(s))
-                    .map(|t| t.timestamp_millis())
-                    .unwrap_or(i64::MAX);
-                if first.as_ref().is_none_or(|(ft, _)| t < *ft) {
-                    first = Some((t, r));
+            for (lo, into) in [(Some(p.lo_ms), &mut all), (split_ms, &mut fresh)] {
+                let Some(lo) = lo else { continue };
+                let mut b = body(&one, lo, p.hi_ms, &props, 1, None);
+                // 一番早い始まりの 1 件を返させる (期限はそこから数える)
+                b["sorts"] = json!([{ "propertyName": g.time_prop, "direction": "ASCENDING" }]);
+                stats.searches += 1;
+                let v = client.search(object, b).await?;
+                into.n += total_of(&v);
+                let r = v
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(|r| record_of(rule, r));
+                if let Some(r) = r {
+                    let t = r
+                        .props
+                        .get(&g.time_prop)
+                        .and_then(|s| parse_hubspot_time(s))
+                        .map(|t| t.timestamp_millis())
+                        .unwrap_or(i64::MAX);
+                    if into.first.as_ref().is_none_or(|(ft, _)| t < *ft) {
+                        into.first = Some((t, r));
+                    }
                 }
             }
         }
     }
-    Ok(first.filter(|_| n > 0).map(|(_, mut r)| {
-        r.weight = Some(n.min(u32::MAX as u64) as u32);
-        r
-    }))
+    let weigh = |c: Count, n: u64| {
+        c.first.filter(|_| n > 0).map(|(_, mut r)| {
+            r.weight = Some(n.min(u32::MAX as u64) as u32);
+            r
+        })
+    };
+    if split_ms.is_none() {
+        let n = all.n;
+        return Ok(weigh(all, n).into_iter().collect());
+    }
+    // 一番早い 1 件 (前から残っている分の代表) と、新しく始まった分の一番早い 1 件
+    let older = all.n.saturating_sub(fresh.n);
+    let fresh_n = fresh.n;
+    Ok(weigh(all, older)
+        .into_iter()
+        .chain(weigh(fresh, fresh_n))
+        .collect())
+}
+
+#[derive(Default)]
+struct Count {
+    n: u64,
+    first: Option<(i64, FlowRecord)>,
 }
 
 /// 解約の取引の会社に、解約 (今のステージに入った時刻) より後に作られた別の取引があるか

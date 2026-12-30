@@ -77,6 +77,7 @@ function row(index: number, junction: string, dueOn: string): FlowTask {
     due_on: dueOn,
     overdue_days: 0,
     count: null,
+    carried_count: null,
     can_mark_done: false,
     hubspot_url: "https://app.hubspot.com/contacts/0/record/0-3/1",
     app_url: "/app/job-copy?deal=1",

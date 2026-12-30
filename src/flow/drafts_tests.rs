@@ -62,6 +62,7 @@ pub(crate) fn task(deal: &str) -> FlowTask {
         due_on: "2026-12-16".into(),
         overdue_days: 0,
         count: None,
+        carried_count: None,
         can_mark_done: false,
         hubspot_url: String::new(),
         app_url: None,
@@ -888,6 +889,7 @@ fn 記録を日付の元にした決まりが始まり_記録とステージで�
         portal_id: "1234",
         done: &done,
         default_lookback_days: cfg.lookback_days,
+        go_live: cfg.go_live_date,
     };
     let run = |stage: &str, date: Option<&str>| -> Vec<(String, String)> {
         let mut recs = vec![FlowRecord {
