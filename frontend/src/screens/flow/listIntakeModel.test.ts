@@ -111,7 +111,7 @@ describe("読み込めなかったときの文", () => {
 });
 
 it("進み具合は、見込みの件数が分かってから割合を出す", () => {
-  expect(checkProgress(0, 0)).toContain("読み始めています");
-  expect(checkProgress(1500, 300000)).toContain("1,500 / 約 300,000 件、0%");
+  expect(checkProgress(0, 0)).toContain("探し始めています");
+  expect(checkProgress(1500, 300000)).toContain("1,500 / 300,000 回、0%");
   expect(checkProgress(300100, 300000)).toContain("99%");
 });

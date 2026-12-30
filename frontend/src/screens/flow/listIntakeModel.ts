@@ -74,12 +74,12 @@ export function csvFileName(now: Date, prefix = "list-intake"): string {
   return `${prefix}-${stamp}.csv`;
 }
 
-/** HubSpot を読んでいる間の進み具合。見込みの件数が分かるまでは件数だけを出す。 */
+/** HubSpot を読んでいる間の進み具合。検索の数が決まるまでは割合を出さない。 */
 export function checkProgress(read: number, expected: number): string {
   const n = (v: number): string => v.toLocaleString("ja-JP");
-  if (expected === 0) return "HubSpot を読み始めています。";
+  if (expected === 0) return "HubSpot を探し始めています。";
   const pct = Math.min(99, Math.floor((read / expected) * 100));
-  return `HubSpot の会社・取引を読んでいます（${n(read)} / 約 ${n(expected)} 件、${String(pct)}%）。`;
+  return `HubSpot の会社・取引を探しています（検索 ${n(read)} / ${n(expected)} 回、${String(pct)}%）。終わるまでは、照らし終わっていません。`;
 }
 
 /** 求人の有無の表示。読めなかった値は「—」。 */

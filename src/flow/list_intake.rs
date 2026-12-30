@@ -5,7 +5,7 @@
 //!
 //! - **読むだけ**。HubSpot にも人にも何も書かない・送らない。CSV を作るまで (取り込みはオーナー)。
 //! - 重なりは [`classify`] に HubSpot 側の記録 ([`ExistingEntry`]) を渡して判定する。
-//!   HubSpot の会社・取引は、人が「HubSpot と照らす」を押したときだけ裏で全部読む ([`hubspot`])。
+//!   HubSpot の会社・取引は、人が「HubSpot と照らす」を押したときだけ、リストの電話番号と社名で探す ([`hubspot`])。
 //!   読み切れなければ照らしていないのと同じに扱い、**新しいとは判定しない** (D60)。
 //! - 受け取った中身はログに出さない (出すのは大きさ・行数・件数だけ)。
 //!
@@ -1841,7 +1841,7 @@ pub enum HubspotSource {
     None,
     /// 確かめ用に渡された JSON (本物の HubSpot ではない)
     Request,
-    /// HubSpot の会社・取引を全部読んだ
+    /// HubSpot の会社・取引を、リストの電話番号と社名で探し終えた
     Hubspot,
 }
 
@@ -1850,7 +1850,7 @@ pub enum HubspotSource {
 pub struct ListIntakeResponse {
     pub limits: IntakeLimits,
     pub hubspot_source: HubspotSource,
-    /// 照らした HubSpot の記録の数
+    /// 照らした HubSpot の記録の数 (`hubspot` のときは、探して当たった記録の数)
     pub existing_count: u32,
     /// 検出した文字コード
     pub encoding: String,
@@ -1922,20 +1922,16 @@ pub fn build_response(
         None => HubspotSource::None,
         Some(_) => HubspotSource::Request,
     };
-    let count = existing.map_or(0, |l| l.len() as u32);
     Ok(respond(
-        &parsed, existing, source, count, assign, limits, portal_id,
+        &parsed, existing, source, assign, limits, portal_id,
     ))
 }
 
 /// 読めた行から応答を作る (純粋な部分。口からも試験からも同じ道を通す)。
-///
-/// `existing_count` は照らした記録の数 (`existing` には当たりうる記録だけが入っていることがある)。
 fn respond(
     parsed: &ParsedList,
     existing: Option<&[ExistingEntry]>,
     source: HubspotSource,
-    existing_count: u32,
     assign: &AssignConfig,
     limits: &IntakeLimits,
     portal_id: &str,
@@ -2028,7 +2024,7 @@ fn respond(
     ListIntakeResponse {
         limits: *limits,
         hubspot_source: source,
-        existing_count,
+        existing_count: existing.map_or(0, |l| l.len() as u32),
         encoding: parsed.encoding.to_string(),
         counts,
         rows,

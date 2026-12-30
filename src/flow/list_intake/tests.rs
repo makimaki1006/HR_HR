@@ -987,6 +987,7 @@ fn 応答の形はserdeとtsの型で同じ名前になる() {
             "rows",
             "plan",
             "csv",
+            "no_phone_csv",
             "problems"
         ]
     );
@@ -1260,9 +1261,8 @@ fn 取り込み用のcsvはhubspotを読み切ったときだけ作る() {
     let data = csv(&["サンプル測量,東京都,03-0000-0001,あり"]);
     let parsed = parse_received(&data, &limits()).unwrap();
     let cfg = AssignConfig::default();
-    let of = |source| respond(&parsed, Some(&[]), source, 500, &cfg, &limits(), PORTAL);
+    let of = |source| respond(&parsed, Some(&[]), source, &cfg, &limits(), PORTAL);
     let res = of(HubspotSource::Hubspot);
     assert!(res.csv.contains("サンプル測量"));
-    assert_eq!(res.existing_count, 500);
     assert!(of(HubspotSource::Request).csv.is_empty());
 }

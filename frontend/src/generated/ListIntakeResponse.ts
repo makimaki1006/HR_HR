@@ -10,7 +10,7 @@ import type { Plan } from "./Plan";
  */
 export type ListIntakeResponse = { limits: IntakeLimits, hubspot_source: HubspotSource, 
 /**
- * 照らした HubSpot の記録の数
+ * 照らした HubSpot の記録の数 (`hubspot` のときは、探して当たった記録の数)
  */
 existing_count: number, 
 /**

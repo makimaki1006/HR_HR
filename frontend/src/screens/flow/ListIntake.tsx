@@ -24,6 +24,7 @@ import {
 const ENDPOINT = "/api/admin/flow/list-intake";
 /** HubSpot を読み終わったかを見に行く間隔 */
 const POLL_MS = 5000;
+const STOPPED = "照らす途中で止まりました。もう一度「HubSpot と照らす」を押してください。";
 
 /** 空の値は「—」で出す。 */
 function orDash(value: string): string {
@@ -118,7 +119,9 @@ export function ListIntakeScreen({ pollMs = POLL_MS }: { pollMs?: number }) {
       if (document.hidden) return;
       void apiGet<ListIntakeCheckResponse>(ENDPOINT, { signal: ctl.signal }).then((r) => {
         // 1 回読めなくても、裏の仕事は続いているので次の回で見る
-        if (!ctl.signal.aborted && r.ok) applyCheck(r.data);
+        if (ctl.signal.aborted || !r.ok) return;
+        // 照らしている途中でサーバが入れ替わると、仕事ごと消える
+        applyCheck(r.data.status === "none" ? { ...r.data, status: "failed", message: STOPPED } : r.data);
       });
     }, pollMs);
     return () => {
@@ -204,8 +207,9 @@ export function ListIntakeScreen({ pollMs = POLL_MS }: { pollMs?: number }) {
           HubSpot と照らす
         </button>
         <p className="li-note">
-          HubSpot の会社と取引を全部読むので、10〜20 分ほどかかります。画面を閉じても続き、結果は 2
-          時間残ります。
+          リストの電話番号と社名で、HubSpot の会社と取引を探します。1,000 行で数分が目安です（60
+          分で終わらなければ止めます）。画面を閉じても続き、結果は 2 時間残ります。
+          その間はほかの裏の読み取りが遅れるので、行が多いときは日中を避けてください。
         </p>
         <details className="li-check">
           <summary>確かめ用：HubSpot の会社・取引の記録（任意）</summary>
@@ -258,9 +262,11 @@ export function ListIntakeScreen({ pollMs = POLL_MS }: { pollMs?: number }) {
             </p>
           ) : response.hubspot_source === "hubspot" ? (
             <p className="li-note">
-              HubSpot の会社・取引 {response.existing_count.toLocaleString("ja-JP")} 件と照らしました
+              リストの電話番号と社名で HubSpot を探しました。当たった会社・取引は{" "}
+              {response.existing_count.toLocaleString("ja-JP")} 件です
               {check?.finished_at != null && `（${check.finished_at} まで）`}
-              。その後に HubSpot に入った会社は見ていません。
+              。書き方が大きく違う社名は見つからないことがあるので、「新しい」は
+              HubSpot に無いことの保証ではありません。
             </p>
           ) : (
             <p className="li-warning">

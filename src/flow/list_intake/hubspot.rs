@@ -1,94 +1,226 @@
 //! 受け取ったリストを、HubSpot の会社・取引と照らす (点検の抜け 9、D60)。**読むだけ**。
 //!
-//! HubSpot の検索は日本語の社名の部分一致に使えないので、会社と取引を全部読み、社名と電話番号の比べ方は
-//! [`super::classify`] に任せる。
+//! 会社と取引は合わせて約 61 万件あるので、全部は読まない。リストの側の電話番号と社名を、HubSpot に入っている
+//! 主な書き方に開き ([`phone_forms`]・[`name_forms`])、検索の IN (100 個ずつ) でまとめて探す。
+//! 当たった記録を [`super::classify`] に渡し、比べ方はそちらに任せる。
 //!
-//! - 始まり: 管理者が画面の「HubSpot と照らす」を押したときだけ。起動時・定期には読まない
-//! - 読み方: 会社と取引を 2 本並べて、ID 順に 200 件ずつ (`hs_object_id > 前のページの最後`)。背景の優先度なので、
-//!   画面の操作の検索が先に通る。件数が多いので 10〜20 分ほどかかる見込み
-//! - 持つもの: 受け取ったリストのどれかの行に当たりうる記録だけ ([`Wanted`])。全件は持たない
-//! - 読み切れなかった (失敗・時間切れ・見込みより少ない) ときは、結果を出さない。途中までの記録で照らすと、
-//!   重なっている会社を「新しい」と出してしまうため
+//! - 始まり: 管理者が画面の「HubSpot と照らす」を押したときだけ。起動時・定期には読まない。背景の優先度
+//! - 見つからないことがあるもの: どの書き方にも当たらない社名 (略称・前方一致だけの社名など)。
+//!   「HubSpot に無い」とは言わず、行ごとに「何で探したか」を出す ([`note_searched`])
+//! - 1 回でも読めなければ、結果を出さない。途中までの記録で照らすと、重なっている会社を「新しい」と出すため
 //! - 結果はプロセス内に 2 時間だけ持つ (保存しない)。同時に照らすのは 1 本。単一インスタンス前提
 
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeSet;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use futures::stream::{StreamExt, TryStreamExt};
 use serde::Serialize;
 use serde_json::{json, Value};
 use ts_rs::TS;
+use unicode_normalization::UnicodeNormalization;
 
 use super::{
-    error_response, intake_error_response, name_key, parse_received, phone_tail9, respond,
-    shorter_prefixes, AssignConfig, ExistingEntry, ExistingKind, HubspotSource, IntakeLimits,
-    ListIntakeResponse, ParsedList, ReceivedRow,
+    error_response, first_number, intake_error_response, name_key, parse_received, phone_tail9,
+    respond, strip_branch, strip_corporate_forms, AssignConfig, ClassifiedRow, ExistingEntry,
+    ExistingKind, HubspotSource, IntakeLimits, ListIntakeResponse, OverlapBucket, ParsedList,
+    ReceivedRow, CORPORATE_FORMS,
 };
 use crate::hubspot::{HubSpotClient, HubSpotError};
 use crate::AppState;
 
 const PAGE: usize = 200;
+/// 1 回の検索に入れる値の数 (HubSpot の IN の上限) と、本文の長さ (上限 3,000 字)
+const IN_VALUES: usize = 100;
+const BODY_CHARS: usize = 2_900;
+/// 同時に投げる検索 (関所の Search の枠は 1 秒 3 回)
+const CONCURRENCY: usize = 3;
+/// 1 度に照らせる行数。これより多いと、検索が 3,000 回を超える
+const MAX_CHECK_ROWS: usize = 10_000;
 /// 1 ページの一時的な失敗 (混雑・429・5xx) をやり直す回数
 const PAGE_RETRIES: u32 = 8;
-/// 1 回の読み込みの上限 (関所の待ちを含む)
+/// 1 回の照らしの上限 (関所の待ちを含む)
 const DEADLINE: Duration = Duration::from_secs(60 * 60);
 /// 結果を持つ時間
 const KEEP: Duration = Duration::from_secs(2 * 60 * 60);
+
+// ---------------------------------------------------------------------------
+// 探す書き方
+// ---------------------------------------------------------------------------
+
+/// 電話番号の、HubSpot に入っている主な書き方 (数字だけ・ハイフンつき・`+81`)。比べられない番号なら空
+fn phone_forms(raw: &str) -> Vec<String> {
+    if phone_tail9(raw).is_none() {
+        return Vec::new();
+    }
+    let digits = first_number(raw);
+    let mut out = vec![raw.trim().to_lowercase()];
+    if let Some(rest) = digits.strip_prefix('0') {
+        out.push(format!("+81{rest}"));
+    }
+    // 市外局番の桁数は番号だけでは決まらないので、ありうる区切りを全部入れる
+    let cuts: &[(usize, usize)] = match digits.len() {
+        11 if digits.starts_with("0800") => &[(4, 3), (3, 4)],
+        11 => &[(3, 4)],
+        10 if digits.starts_with("03") || digits.starts_with("06") => &[(2, 4)],
+        10 if digits.starts_with("0120") || digits.starts_with("0570") => &[(4, 3)],
+        10 => &[(3, 3), (4, 2), (2, 4), (5, 1)],
+        _ => &[],
+    };
+    for (a, b) in cuts {
+        let (x, rest) = digits.split_at(*a);
+        let (y, z) = rest.split_at(*b);
+        out.push(format!("{x}-{y}-{z}"));
+    }
+    out.push(digits);
+    out
+}
+
+fn full_width(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '!'..='~' => char::from_u32(c as u32 + 0xFEE0).unwrap_or(c),
+            _ => c,
+        })
+        .collect()
+}
+
+/// 社名の、HubSpot に入っている主な書き方 (法人格の前後・空白・全角の英数字・支店の名前の有無)。
+/// 検索の IN は小文字で比べるので、小文字にそろえる
+fn name_forms(raw: &str) -> Vec<String> {
+    let key = name_key(raw);
+    if key.name.is_empty() {
+        return Vec::new();
+    }
+    let folded = raw
+        .nfkc()
+        .collect::<String>()
+        .to_lowercase()
+        .replace("(株)", "株式会社")
+        .replace("(有)", "有限会社");
+    let whole = strip_corporate_forms(&folded).to_string();
+    let head = strip_corporate_forms(strip_branch(&whole)).to_string();
+    let mut cores: BTreeSet<String> = [whole, head, key.name.clone()].into();
+    cores.extend(key.core().map(str::to_string));
+    let tight: Vec<String> = cores
+        .iter()
+        .map(|c| c.chars().filter(|c| !c.is_whitespace()).collect())
+        .collect();
+    cores.extend(tight);
+    let wide: Vec<String> = cores
+        .iter()
+        .filter(|c| c.chars().any(|c| c.is_ascii_alphanumeric()))
+        .map(|c| full_width(c))
+        .collect();
+    cores.extend(wide);
+    cores.retain(|c| c.chars().count() >= 2);
+
+    let own: Vec<&str> = CORPORATE_FORMS
+        .iter()
+        .copied()
+        .filter(|f| folded.starts_with(f) || folded.ends_with(f))
+        .take(1)
+        .collect();
+    let forms = if own.is_empty() {
+        vec!["株式会社", "有限会社"]
+    } else {
+        own
+    };
+    let mut out = vec![raw.trim().to_lowercase(), folded];
+    for c in &cores {
+        for f in &forms {
+            for gap in ["", "\u{3000}", " "] {
+                out.push(format!("{f}{gap}{c}"));
+                out.push(format!("{c}{gap}{f}"));
+            }
+        }
+    }
+    out.extend(cores);
+    out
+}
+
+/// 1 回分の検索 (対象, 項目の組, 値)
+#[derive(Debug, Clone)]
+struct Lookup {
+    kind: ExistingKind,
+    /// どれかの項目が値のどれかと同じもの
+    fields: &'static [&'static str],
+    values: Vec<String>,
+}
 
 const COMPANY_PROPS: &[&str] = &["name", "phone"];
 /// 取引の電話番号は「担当者接続電話番号」。代表番号は会社の側にある
 const DEAL_PROPS: &[&str] = &["dealname", "company_name", "bpo_29"];
 
-// ---------------------------------------------------------------------------
-// 当たりうる記録だけを残す
-// ---------------------------------------------------------------------------
-
-/// 受け取ったリストのどれかの行に当たりうる記録かを見る索引。
-///
-/// ここで落とした記録は [`super::classify`] の結果を変えない (試験で、全件を渡したときと同じになることを確かめる)。
-pub(super) struct Wanted {
-    names: HashSet<String>,
-    /// 受け取った社名の先頭 (HubSpot の側が短い社名のとき)
-    prefixes: HashSet<String>,
-    branches: HashSet<String>,
-    phones: HashSet<String>,
+impl Lookup {
+    fn body(&self, after: Option<&str>) -> Value {
+        let groups: Vec<Value> = self
+            .fields
+            .iter()
+            .map(|f| {
+                json!({ "filters": [
+                    { "propertyName": f, "operator": "IN", "values": self.values }
+                ]})
+            })
+            .collect();
+        let mut body = json!({
+            "filterGroups": groups,
+            "sorts": [{ "propertyName": "hs_object_id", "direction": "ASCENDING" }],
+            "properties": match self.kind {
+                ExistingKind::Company => COMPANY_PROPS,
+                ExistingKind::Deal => DEAL_PROPS,
+            },
+            "limit": PAGE,
+        });
+        if let Some(a) = after {
+            body["after"] = json!(a);
+        }
+        body
+    }
 }
 
-impl Wanted {
-    pub(super) fn of(rows: &[ReceivedRow]) -> Self {
-        let mut w = Self {
-            names: HashSet::new(),
-            prefixes: HashSet::new(),
-            branches: HashSet::new(),
-            phones: HashSet::new(),
+fn lookups(rows: &[ReceivedRow]) -> Vec<Lookup> {
+    let collect = |f: &dyn Fn(&ReceivedRow) -> Vec<String>| -> BTreeSet<String> {
+        rows.iter().flat_map(f).filter(|v| !v.is_empty()).collect()
+    };
+    let phones = collect(&|r| phone_forms(&r.phone));
+    let names = collect(&|r| name_forms(&r.company_name));
+    let mut out = Vec::new();
+    for (kind, fields, all) in [
+        (ExistingKind::Company, &["phone"][..], &phones),
+        (ExistingKind::Company, &["name"][..], &names),
+        (ExistingKind::Deal, &["bpo_29"][..], &phones),
+        (
+            ExistingKind::Deal,
+            &["dealname", "company_name"][..],
+            &names,
+        ),
+    ] {
+        let empty = || Lookup {
+            kind,
+            fields,
+            values: Vec::new(),
         };
-        for row in rows {
-            let key = name_key(&row.company_name);
-            w.prefixes
-                .extend(shorter_prefixes(&key).map(str::to_string));
-            w.branches.extend(key.branch_keys());
-            if !key.name.is_empty() {
-                w.names.insert(key.name);
+        // 続きのページの位置の分も空けておく
+        let base = empty().body(Some("10000")).to_string().chars().count();
+        let (mut cur, mut len) = (empty(), base);
+        for v in all {
+            let add = (json!(v).to_string().chars().count() + 1) * fields.len();
+            if !cur.values.is_empty() && (cur.values.len() >= IN_VALUES || len + add > BODY_CHARS) {
+                out.push(std::mem::replace(&mut cur, empty()));
+                len = base;
             }
-            w.phones.extend(phone_tail9(&row.phone));
+            cur.values.push(v.clone());
+            len += add;
         }
-        w
-    }
-
-    pub(super) fn hits(&self, entry: &ExistingEntry) -> bool {
-        if phone_tail9(&entry.phone).is_some_and(|t| self.phones.contains(&t)) {
-            return true;
+        if !cur.values.is_empty() {
+            out.push(cur);
         }
-        let key = name_key(&entry.name);
-        !key.name.is_empty()
-            && (self.names.contains(&key.name)
-                || self.prefixes.contains(&key.name)
-                || shorter_prefixes(&key).any(|p| self.names.contains(p))
-                || key.branch_keys().iter().any(|k| self.branches.contains(k)))
     }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -99,7 +231,7 @@ impl Wanted {
 #[derive(Debug)]
 enum ReadError {
     HubSpot(HubSpotError),
-    /// 最初に聞いた件数より、読めた件数が少ない
+    /// 当たった件数より、読めた件数が少ない
     Short,
 }
 
@@ -116,11 +248,6 @@ impl ReadError {
             Self::Short => "short",
         }
     }
-}
-
-/// 読んでいる間に消えた記録の分として許す差。これより少なければ、読み切れていないとみなす
-fn is_short(read: u64, expected: u64) -> bool {
-    read + (expected / 500).max(20) < expected
 }
 
 /// 1 件の記録を、比べる形にする。取引は、取引名と「会社名」の項目が違えば 2 つにする
@@ -155,31 +282,21 @@ fn entries_of(kind: ExistingKind, record: &Value) -> Vec<ExistingEntry> {
     out
 }
 
-/// 1 種類の記録を ID 順に全部読み、当たりうるものだけを返す。戻り値の数は読んだ件数
-async fn read_all(
+/// 1 回分の検索を、続きのページまで読み切る。戻り値の数は当たった記録の数
+async fn find(
     client: &HubSpotClient,
-    kind: ExistingKind,
-    wanted: &Wanted,
+    lookup: &Lookup,
     retry_wait: Duration,
-    progress: &(dyn Fn(u64, u64) + Sync),
-) -> Result<(Vec<ExistingEntry>, u64), ReadError> {
-    let (object, props) = match kind {
-        ExistingKind::Company => ("companies", COMPANY_PROPS),
-        ExistingKind::Deal => ("deals", DEAL_PROPS),
+) -> Result<Vec<ExistingEntry>, ReadError> {
+    let object = match lookup.kind {
+        ExistingKind::Company => "companies",
+        ExistingKind::Deal => "deals",
     };
-    let mut kept = Vec::new();
-    let mut last = "0".to_string();
+    let mut out = Vec::new();
     let mut read = 0u64;
-    let mut expected = 0u64;
+    let mut after: Option<String> = None;
     loop {
-        let body = json!({
-            "filterGroups": [{ "filters": [
-                { "propertyName": "hs_object_id", "operator": "GT", "value": last }
-            ]}],
-            "sorts": [{ "propertyName": "hs_object_id", "direction": "ASCENDING" }],
-            "properties": props,
-            "limit": PAGE,
-        });
+        let body = lookup.body(after.as_deref());
         let mut attempt = 0u32;
         let page = loop {
             match client.search(object, body.clone()).await {
@@ -195,52 +312,71 @@ async fn read_all(
             .get("results")
             .and_then(Value::as_array)
             .ok_or_else(|| HubSpotError::Decode("search without results".into()))?;
-        let first = read == 0;
-        if first {
-            // 件数が読めなければ、読み切れたかを確かめられない
-            expected = page
-                .get("total")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| HubSpotError::Decode("search without total".into()))?;
-        }
-        let n = results.len();
-        read += n as u64;
-        progress(n as u64, if first { expected } else { 0 });
-        for record in results {
-            kept.extend(
-                entries_of(kind, record)
-                    .into_iter()
-                    .filter(|e| wanted.hits(e)),
-            );
-        }
-        let next = results
-            .last()
-            .and_then(|r| r.get("id"))
-            .and_then(Value::as_str);
-        match next {
-            Some(id) if n >= PAGE && id != last => last = id.to_string(),
-            _ => break,
+        let total = page
+            .get("total")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| HubSpotError::Decode("search without total".into()))?;
+        read += results.len() as u64;
+        out.extend(results.iter().flat_map(|r| entries_of(lookup.kind, r)));
+        after = page
+            .pointer("/paging/next/after")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if after.is_none() || results.is_empty() {
+            return if read < total {
+                Err(ReadError::Short)
+            } else {
+                Ok(out)
+            };
         }
     }
-    if is_short(read, expected) {
-        return Err(ReadError::Short);
-    }
-    Ok((kept, read))
 }
 
-/// 会社と取引を全部読む (2 本並べる)
+/// リストの電話番号と社名で、会社と取引を探す。`progress` は検索が 1 つ終わるたびに呼ぶ
 async fn read_hubspot(
     client: &HubSpotClient,
-    wanted: &Wanted,
+    lookups: &[Lookup],
     retry_wait: Duration,
-    progress: &(dyn Fn(u64, u64) + Sync),
-) -> Result<(Vec<ExistingEntry>, u64), ReadError> {
-    let ((mut kept, a), (deals, b)) = tokio::try_join!(
-        read_all(client, ExistingKind::Company, wanted, retry_wait, progress),
-        read_all(client, ExistingKind::Deal, wanted, retry_wait, progress),
-    )?;
-    kept.extend(deals);
-    Ok((kept, a + b))
+    progress: &(dyn Fn() + Sync),
+) -> Result<Vec<ExistingEntry>, ReadError> {
+    // 参照の列をそのまま流すと、裏のタスクに渡せない型になるので、番号で引く
+    let found: Vec<Vec<ExistingEntry>> = futures::stream::iter(0..lookups.len())
+        .map(|i| async move {
+            let r = find(client, &lookups[i], retry_wait).await;
+            progress();
+            r
+        })
+        .buffer_unordered(CONCURRENCY)
+        .try_collect()
+        .await?;
+    // 同じ記録が、電話番号と社名の両方の検索で当たる
+    let mut out: Vec<ExistingEntry> = found.into_iter().flatten().collect();
+    let key = |e: &ExistingEntry| (e.kind == ExistingKind::Deal, e.id.clone(), e.name.clone());
+    out.sort_by_key(key);
+    out.dedup_by_key(|e| key(e));
+    Ok(out)
+}
+
+/// 行ごとに、何で探したかを書く
+fn note_searched(rows: &mut [ClassifiedRow]) {
+    for r in rows {
+        r.reasons.push(
+            match (
+                phone_tail9(&r.phone).is_some(),
+                !name_key(&r.company_name).name.is_empty(),
+            ) {
+                (true, true) => "HubSpot で探した項目: 電話番号・社名",
+                (false, true) => "HubSpot で探した項目: 社名だけ",
+                (true, false) => "HubSpot で探した項目: 電話番号だけ",
+                (false, false) => "HubSpot で探した項目: なし",
+            }
+            .to_string(),
+        );
+        if r.bucket == OverlapBucket::New {
+            r.reasons
+                .push("社名の書き方が大きく違う記録は、見つからないことがある".to_string());
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -266,7 +402,7 @@ pub struct ListIntakeCheckResponse {
     pub started_at: Option<String>,
     /// 照らし終わった時刻 (JST)
     pub finished_at: Option<String>,
-    /// 読んだ件数 / 見込みの件数
+    /// 終わった検索の数 / 全部の検索の数
     pub read: u32,
     pub expected: u32,
     /// 照らせなかったときの文
@@ -355,6 +491,13 @@ pub(super) async fn start(
             )
         }
     };
+    if parsed.rows.len() > MAX_CHECK_ROWS {
+        return error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_many_rows",
+            "HubSpot と照らせるのは、一度に 10,000 行までです。ファイルを分けてください。",
+        );
+    }
     let started = with_slot(|s| {
         if s.view.status == ListIntakeCheckStatus::Reading {
             return None;
@@ -408,21 +551,17 @@ async fn run(
     assign: AssignConfig,
     limits: IntakeLimits,
 ) -> Result<ListIntakeResponse, String> {
-    let wanted = Wanted::of(&parsed.rows);
-    let progress = |read: u64, expected: u64| {
-        with_slot(|s| {
-            let add = |v: u32, n: u64| v.saturating_add(u32::try_from(n).unwrap_or(u32::MAX));
-            s.view.read = add(s.view.read, read);
-            s.view.expected = add(s.view.expected, expected);
-        });
-    };
+    let lookups = lookups(&parsed.rows);
+    let searches = lookups.len();
+    with_slot(|s| s.view.expected = u32::try_from(searches).unwrap_or(u32::MAX));
+    let progress = || with_slot(|s| s.view.read += 1);
     let retry_wait = Duration::from_secs(10);
     let read = tokio::time::timeout(
         DEADLINE,
-        read_hubspot(&client, &wanted, retry_wait, &progress),
+        read_hubspot(&client, &lookups, retry_wait, &progress),
     )
     .await;
-    let (kept, total) = match read {
+    let found = match read {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
             tracing::warn!(error_kind = e.kind(), "list intake: hubspot read failed");
@@ -434,19 +573,17 @@ async fn run(
         Err(_) => {
             tracing::warn!("list intake: hubspot read timed out");
             return Err(
-                "HubSpot を読むのに時間がかかりすぎたので止めました。途中までの記録では照らしていません。時間をおいてやり直してください。"
+                "HubSpot を読むのに60 分で終わらなかったので止めました。途中までの記録では照らしていません。時間をおいてやり直してください。"
                     .to_string(),
             );
         }
     };
     let portal_id = crate::hubspot::deep_link::hubspot_portal_id();
-    let candidates = kept.len();
-    let response = tokio::task::spawn_blocking(move || {
+    let mut response = tokio::task::spawn_blocking(move || {
         respond(
             &parsed,
-            Some(&kept),
+            Some(&found),
             HubspotSource::Hubspot,
-            u32::try_from(total).unwrap_or(u32::MAX),
             &assign,
             &limits,
             &portal_id,
@@ -454,13 +591,14 @@ async fn run(
     })
     .await
     .map_err(|_| "計算の途中で失敗しました。もう一度やり直してください。".to_string())?;
+    note_searched(&mut response.rows);
     tracing::info!(
         rows = response.counts.total,
         new = response.counts.new,
         existing = response.counts.existing,
         needs_review = response.counts.needs_review,
-        hubspot_read = total,
-        candidates,
+        found = response.existing_count,
+        searches,
         "list intake: checked against hubspot"
     );
     Ok(response)
@@ -468,11 +606,12 @@ async fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{classify, OverlapBucket};
+    use super::super::classify;
     use super::*;
     use axum::extract::{Path, State};
     use axum::routing::post;
     use axum::Router;
+    use std::sync::Arc;
 
     fn received(rows: &[(&str, &str)]) -> Vec<ReceivedRow> {
         rows.iter()
@@ -489,55 +628,47 @@ mod tests {
             .collect()
     }
 
-    fn entry(id: &str, name: &str, phone: &str) -> ExistingEntry {
-        ExistingEntry {
-            kind: ExistingKind::Company,
-            id: id.into(),
-            name: name.into(),
-            phone: phone.into(),
-        }
-    }
-
-    /// 当たりうる記録だけで照らしても、全件で照らしたときと同じ結果になる
+    /// HubSpot に入っている書き方のどれでも当たる (値はすべて架空)
     #[test]
-    fn 絞った記録で照らしても全件と同じ結果になる() {
-        let names = [
-            "株式会社サンプル測量",
-            "サンプル測量 東京支店",
-            "サンプル測量横浜営業所",
-            "サンプル",
-            "大和",
-            "大和横浜支店",
-            "大和物流サービス",
-            "テスト商事",
-            "テスト商事ホールディングス",
-            "テスト食堂 駅前店",
-            "テスト食堂 南口店",
-            "まったく別の工業",
-            "株式会社",
-        ];
-        let phones = ["03-0000-0001", "", "06-0000-0002", "0900000"];
-        let mut all = Vec::new();
-        for (i, n) in names.iter().enumerate() {
-            for (j, p) in phones.iter().enumerate() {
-                all.push(entry(&format!("{}", 100 + i * 10 + j), n, p));
+    fn 電話番号と社名を主な書き方に開く() {
+        for (raw, wants) in [
+            ("03-0000-0001", vec!["0300000001", "+81300000001"]),
+            ("＋８１ 45 000 0002", vec!["045-000-0002", "0450000002"]),
+            ("0466000003", vec!["0466-00-0003", "+81466000003"]),
+            ("09000000004", vec!["090-0000-0004"]),
+            ("0120000005", vec!["0120-000-005"]),
+        ] {
+            let forms = phone_forms(raw);
+            for w in wants {
+                assert!(forms.iter().any(|f| f == w), "{raw} {w}: {forms:?}");
             }
         }
-        for name in names {
-            for phone in phones {
-                let rows = received(&[(name, phone)]);
-                let wanted = Wanted::of(&rows);
-                let some: Vec<_> = all.iter().filter(|e| wanted.hits(e)).cloned().collect();
-                assert_eq!(
-                    classify(&rows, Some(&some), "1"),
-                    classify(&rows, Some(&all), "1"),
-                    "{name} {phone}"
-                );
+        assert!(phone_forms("12345").is_empty());
+        for (raw, wants) in [
+            (
+                "サンプル測量",
+                vec![
+                    "株式会社サンプル測量",
+                    "サンプル測量有限会社",
+                    "株式会社\u{3000}サンプル測量",
+                ],
+            ),
+            (
+                "(株)ＡＢＣ測量",
+                vec!["abc測量株式会社", "株式会社ａｂｃ測量"],
+            ),
+            (
+                "サンプル測量株式会社 東京支店",
+                vec!["サンプル測量株式会社", "サンプル測量"],
+            ),
+            ("医療法人サンプル会", vec!["医療法人 サンプル会"]),
+        ] {
+            let forms = name_forms(raw);
+            for w in wants {
+                assert!(forms.iter().any(|f| f == w), "{raw} {w}: {forms:?}");
             }
         }
-        let rows = received(&[("まったく別の工業", "03-0000-0009")]);
-        let kept = all.iter().filter(|e| Wanted::of(&rows).hits(e)).count();
-        assert_eq!(kept, phones.len(), "同じ社名の記録だけが残る");
+        assert!(name_forms("株式会社").is_empty());
     }
 
     #[derive(Default)]
@@ -562,20 +693,27 @@ mod tests {
             s.fail -= 1;
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
-        let after: u64 = body["filterGroups"][0]["filters"][0]["value"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap();
         let all = if object == "companies" {
             &s.companies
         } else {
             &s.deals
         };
-        let id = |v: &Value| v["id"].as_str().unwrap().parse::<u64>().unwrap();
-        let rest: Vec<Value> = all.iter().filter(|v| id(v) > after).cloned().collect();
-        let page: Vec<Value> = rest.iter().take(PAGE).cloned().collect();
-        Json(json!({ "total": rest.len() as u64 + s.extra_total, "results": page })).into_response()
+        let hit = |v: &Value| {
+            body["filterGroups"].as_array().unwrap().iter().any(|g| {
+                let f = &g["filters"][0];
+                let name = f["propertyName"].as_str().unwrap();
+                let have = v["properties"][name].as_str().map(str::to_lowercase);
+                have.is_some_and(|h| f["values"].as_array().unwrap().contains(&json!(h)))
+            })
+        };
+        let from: usize = body["after"].as_str().map_or(0, |a| a.parse().unwrap());
+        let hits: Vec<Value> = all.iter().filter(|v| hit(v)).cloned().collect();
+        let page: Vec<Value> = hits.iter().skip(from).take(PAGE).cloned().collect();
+        let mut out = json!({ "total": hits.len() as u64 + s.extra_total, "results": page });
+        if from + PAGE < hits.len() {
+            out["paging"] = json!({ "next": { "after": (from + PAGE).to_string() } });
+        }
+        Json(out).into_response()
     }
 
     async fn client(fake: Fake) -> (HubSpotClient, Arc<Mutex<Fake>>) {
@@ -605,24 +743,28 @@ mod tests {
     async fn check(
         fake: Fake,
         rows: &[ReceivedRow],
-    ) -> Result<(Vec<ExistingEntry>, u64), ReadError> {
-        let (c, _) = client(fake).await;
+    ) -> (Result<Vec<ExistingEntry>, ReadError>, Vec<Value>) {
+        let (c, st) = client(fake).await;
         let ms = Duration::from_millis(1);
-        read_hubspot(&c, &Wanted::of(rows), ms, &|_, _| {}).await
+        let out = read_hubspot(&c, &lookups(rows), ms, &|| {}).await;
+        let bodies = st.lock().unwrap().bodies.clone();
+        (out, bodies)
     }
 
     #[tokio::test]
-    async fn 会社と取引を最後まで読んで照らす() {
-        let rows = received(&[
+    async fn リストの値で探し_当たった記録を続きのページまで読む() {
+        let mut rows = received(&[
             ("サンプル測量", "03-0000-0001"),
             ("テスト商事", "06-0000-0002"),
             ("架空工業", "092-000-0003"),
+            ("代表番号の会社", "0450000004"),
         ]);
-        // 当たる会社は 3 ページ目に置く (途中で止まれば見つからない)
+        // 同じ番号の会社が 1 ページを超えて並ぶ
         let mut companies: Vec<Value> = (1..=450)
-            .map(|i| company(i, &format!("無関係{i}番"), ""))
+            .map(|i| company(i, &format!("無関係{i}番"), "045-000-0004"))
             .collect();
-        companies.push(company(451, "株式会社サンプル測量", "0300000001"));
+        companies.push(company(451, "株式会社サンプル測量", "+81300000001"));
+        companies.push(company(452, "当たらない会社", "0450000009"));
         // 取引名には会社名が無く、「会社名」の項目にある
         let deals = vec![json!({ "id": "9001", "properties": {
             "dealname": "十二月の案件", "company_name": "テスト商事株式会社", "bpo_29": null
@@ -633,41 +775,68 @@ mod tests {
             fail: 1,
             ..Default::default()
         };
-        let (kept, read) = check(fake, &rows).await.unwrap();
-        assert_eq!(read, 452);
-        assert_eq!(kept.len(), 2, "{kept:?}");
-        let out = classify(&rows, Some(&kept), "1");
+        let (found, _) = check(fake, &rows).await;
+        let found = found.unwrap();
+        assert_eq!(found.len(), 453, "会社 451 件と、取引の 2 つの名前");
+        let mut out = classify(&rows, Some(&found), "1");
         let buckets: Vec<_> = out.iter().map(|r| r.bucket).collect();
         assert_eq!(
             buckets,
             [
                 OverlapBucket::Existing,
                 OverlapBucket::NeedsReview,
-                OverlapBucket::New
+                OverlapBucket::New,
+                OverlapBucket::NeedsReview
             ]
         );
         assert_eq!(out[1].matched[0].id, "9001");
+
+        note_searched(&mut out);
+        let has = |r: &ClassifiedRow, t: &str| r.reasons.iter().any(|x| x.contains(t));
+        assert!(has(&out[2], "電話番号・社名") && has(&out[2], "見つからないことがある"));
+        assert!(!has(&out[0], "見つからないことがある"));
+        rows[2].phone.clear();
+        let mut out = classify(&rows, Some(&found), "1");
+        note_searched(&mut out);
+        assert!(has(&out[2], "社名だけ"));
     }
 
-    /// 見込みより少ない件数しか読めなければ、照らしたことにしない
+    /// 3,000 行でも、検索の決まり (100 個・3,000 字) を守り、全件を読むより少ない
+    #[test]
+    fn 検索の決まりを守って値を分ける() {
+        let rows: Vec<ReceivedRow> = (0..3000)
+            .flat_map(|i| {
+                received(&[(
+                    &format!("株式会社サンプル測量設計{i:04}"),
+                    &format!("045-{:03}-{:04}", i % 1000, i),
+                )])
+            })
+            .collect();
+        let all = lookups(&rows);
+        for l in &all {
+            assert!(l.values.len() <= IN_VALUES);
+            assert!(l.body(Some("10000")).to_string().chars().count() <= 3_000);
+        }
+        assert!(all.len() < 1_500, "{}", all.len());
+    }
+
+    /// 当たった件数を読み切れない・検索に失敗したときは、照らしたことにしない
     #[tokio::test]
     async fn 読み切れなければ結果を出さない() {
         let rows = received(&[("サンプル測量", "03-0000-0001")]);
         let short = Fake {
-            companies: vec![company(1, "無関係", "")],
-            extra_total: 100,
+            extra_total: 1,
             ..Default::default()
         };
-        assert!(matches!(check(short, &rows).await, Err(ReadError::Short)));
+        assert!(matches!(check(short, &rows).await.0, Err(ReadError::Short)));
         let down = Fake {
             fail: 1000,
             ..Default::default()
         };
         assert!(matches!(
-            check(down, &rows).await,
+            check(down, &rows).await.0,
             Err(ReadError::HubSpot(_))
         ));
-        assert!(!is_short(980, 1000) && is_short(979, 1000));
     }
 
     /// 同じ取引が 2 つの名前で当たっても、一致した記録は 1 件にまとめる
