@@ -55,12 +55,100 @@ enum Side {
     Unknown,
 }
 
-/// 名前を比べる形 (空白を除き、英字の大小を無視)
+/// 名前を比べる形 (NFKC で文字の形をそろえ、空白を除き、英字の大小を無視)。
+/// 部首用の文字 (⼭ など) も通常の漢字になる
 fn norm(s: &str) -> String {
-    s.chars()
+    use unicode_normalization::UnicodeNormalization;
+    s.nfkc()
         .filter(|c| !c.is_whitespace())
         .flat_map(char::to_lowercase)
         .collect()
+}
+
+/// 自社の印 (表示名に付けることがある。比べる形で書く)
+const OUR_MARKS: &[&str] = &["リクロジ", "りくろじ", "rikuroji", "rikurozi"];
+/// 部署・役割の言葉 (これだけの表示名は、だれか決めない。比べる形で書く)
+const DEPT_WORDS: &[&str] = &[
+    "営業部",
+    "営業",
+    "事業部",
+    "本部",
+    "部署",
+    "人事部",
+    "人事",
+    "採用担当",
+    "インサイドセールス",
+    "カスタマーサクセス",
+    "cs",
+    "fs",
+    "bpo",
+];
+/// 区切りの記号 (比べる形にしたあと)
+const SEPARATORS: &[char] = &[
+    '_', '-', '・', '/', '|', '(', ')', '[', ']', '.', ':', '、', '。',
+];
+
+/// 社員の名簿 (比べる形)。姓名と、姓名の分かれている人の姓
+struct Staff {
+    full: Vec<String>,
+    surnames: HashSet<String>,
+}
+
+impl Staff {
+    fn new(names: &[String]) -> Self {
+        let mut full = Vec::new();
+        let mut surnames = HashSet::new();
+        for name in names {
+            let n = norm(name);
+            // 1 文字の名前は、ほかの名前に含まれやすいので姓名として使わない
+            if n.chars().count() >= 2 {
+                full.push(n);
+            }
+            let parts: Vec<&str> = name.split_whitespace().collect();
+            if parts.len() >= 2 {
+                let sur = norm(parts[0]);
+                if !sur.is_empty() {
+                    surnames.insert(sur);
+                }
+            }
+        }
+        Staff { full, surnames }
+    }
+}
+
+/// 表示名が名簿のだれかか
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaffHit {
+    /// 名簿の姓名を含む
+    Yes,
+    /// 自社の印・部署の言葉だけ・姓だけが合うなど、決めきれない
+    Maybe,
+    No,
+}
+
+fn staff_hit(n: &str, staff: &Staff) -> StaffHit {
+    if staff.full.iter().any(|f| n == f || n.contains(f.as_str())) {
+        return StaffHit::Yes;
+    }
+    if OUR_MARKS.iter().any(|m| n.contains(m)) || staff.surnames.contains(n) {
+        return StaffHit::Maybe;
+    }
+    // 部署・役割の言葉と区切りだけの名前
+    let mut rest: String = n.chars().filter(|c| !SEPARATORS.contains(c)).collect();
+    let mut changed = true;
+    while changed && !rest.is_empty() {
+        changed = false;
+        for w in DEPT_WORDS {
+            if rest.contains(w) {
+                rest = rest.replace(w, "");
+                changed = true;
+            }
+        }
+    }
+    if rest.chars().all(|c| c.is_ascii_digit()) {
+        return StaffHit::Maybe;
+    }
+    StaffHit::No
 }
 
 /// `HH:MM:SS.mmm` か `MM:SS.mmm` をミリ秒に
@@ -88,7 +176,7 @@ fn speaker(text: &str) -> Option<&str> {
     (!name.is_empty() && name.chars().count() <= 60).then_some(name)
 }
 
-fn side_of(name: &str, participants: &[(String, String)], staff: &HashSet<String>) -> Side {
+fn side_of(name: &str, participants: &[(String, String)], staff: &Staff) -> Side {
     let n = norm(name);
     let same: Vec<&str> = participants
         .iter()
@@ -98,44 +186,33 @@ fn side_of(name: &str, participants: &[(String, String)], staff: &HashSet<String
     let internal = same.iter().any(|e| is_internal(e));
     let external = same.iter().any(|e| !e.is_empty() && !is_internal(e));
     let guest = same.iter().any(|e| e.is_empty());
-    let staff = staff.contains(&n);
+    let hit = staff_hit(&n, staff);
     match (internal, external) {
         // 社内と社外のメールの両方に同じ名前
         (true, true) => Side::Unknown,
         (true, false) => Side::Ours,
-        // 社員の名前で社外のメールなら決めない
-        (false, true) => {
-            if staff {
-                Side::Unknown
-            } else {
-                Side::Theirs
-            }
-        }
-        // メールの無い参加者は先方。ただし社員の名前ならログインせずに入った社員
-        (false, false) if guest => {
-            if staff {
-                Side::Ours
-            } else {
-                Side::Theirs
-            }
-        }
-        (false, false) => {
-            if staff {
-                Side::Ours
-            } else {
-                Side::Unknown
-            }
-        }
+        // 社員らしい名前で社外のメールなら決めない
+        (false, true) => match hit {
+            StaffHit::No => Side::Theirs,
+            _ => Side::Unknown,
+        },
+        // メールの無い参加者は先方。ただし名簿の姓名を含む名前はログインせずに入った社員、
+        // 決めきれない名前 (自社の印・部署だけ・姓だけ) は分からない
+        (false, false) if guest => match hit {
+            StaffHit::Yes => Side::Ours,
+            StaffHit::Maybe => Side::Unknown,
+            StaffHit::No => Side::Theirs,
+        },
+        (false, false) => match hit {
+            StaffHit::Yes => Side::Ours,
+            _ => Side::Unknown,
+        },
     }
 }
 
 /// VTT の発言ごとに長さを足す。`participants` は (名前, 小文字のメール)、`staff` は社員の名前
 pub fn measure(vtt: &str, participants: &[(String, String)], staff: &[String]) -> TalkSeconds {
-    let staff: HashSet<String> = staff
-        .iter()
-        .map(|s| norm(s))
-        .filter(|s| !s.is_empty())
-        .collect();
+    let staff = Staff::new(staff);
     let mut out = TalkSeconds::default();
     let lines: Vec<&str> = vtt.lines().collect();
     let mut i = 0;
@@ -298,6 +375,31 @@ mod tests {
                 unknown: 25,
             }
         );
+    }
+
+    #[test]
+    fn 名簿との比べは文字の形をそろえ_決めきれない名前は分からない() {
+        let staff = Staff::new(&["社員 次郎".to_string(), "山田 太郎".to_string()]);
+        let guest = |name: &str| vec![(name.to_string(), String::new())];
+        let side = |name: &str, s: &Staff| side_of(name, &guest(name), s);
+        // 自社の印つきの表示名で、名簿の姓名を含む → 自社
+        assert_eq!(side("リクロジ＿社員 次郎", &staff), Side::Ours);
+        // 部首用の文字 (⼭) も同じ人
+        assert_eq!(side("⼭田 太郎", &staff), Side::Ours);
+        // 自社の印・部署だけ・姓だけは決めない
+        assert_eq!(side("リクロジ＿営業", &staff), Side::Unknown);
+        assert_eq!(side("リクロジ 架空", &staff), Side::Unknown);
+        assert_eq!(side("営業部", &staff), Side::Unknown);
+        assert_eq!(side("社員", &staff), Side::Unknown);
+        // 名簿に当たらないメールの無い参加者は、今までどおり先方
+        assert_eq!(side("架空 花子", &staff), Side::Theirs);
+        assert_eq!(side("人事 架空", &staff), Side::Theirs);
+        // 名簿が空なら、自社の印の付いた名前は先方にしない
+        let none = Staff::new(&[]);
+        assert_eq!(side("リクロジ＿社員 次郎", &none), Side::Unknown);
+        // 社外のメールで名簿の姓名を含むなら決めない
+        let ext = vec![("社員 次郎".to_string(), "x@example.test".to_string())];
+        assert_eq!(side_of("社員 次郎", &ext, &staff), Side::Unknown);
     }
 
     #[test]

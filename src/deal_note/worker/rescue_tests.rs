@@ -552,6 +552,13 @@ impl Bed {
         n.unwrap();
     }
 
+    async fn first_pass_with(&self, min: i64, roster: &Roster) {
+        self.ctx()
+            .process_once(self.after(min), roster)
+            .await
+            .unwrap();
+    }
+
     async fn rescue(&self, min: i64) -> usize {
         self.ctx()
             .rescue_round(self.after(min), &Roster::default())
@@ -1653,7 +1660,12 @@ async fn 話した秒数を残し_残せなくてもメモは作る() {
     let mut bed = Bed::new(Mode::Live).await;
     bed.audit = Some(audit.clone());
     bed.timed_transcript(UUID);
-    bed.first_pass(0).await;
+    // 社員の名簿 (読めた回)
+    let roster = Roster {
+        name: HashMap::from([("a@f-a-c.co.jp".to_string(), "社内の人".to_string())]),
+        ..Default::default()
+    };
+    bed.first_pass_with(0, &roster).await;
     assert_eq!(bed.notes(), [DEAL]);
     let rows = between(&audit, "2000-01-01", "2100-01-01").await.unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -1678,12 +1690,24 @@ async fn 話した秒数を残し_残せなくてもメモは作る() {
         .iter()
         .any(|(_, body)| body.contains("話す割合")));
 
+    // 名簿を読めなかった回 (名前が無い) は残さない。メモは作る
+    let (no_roster, _) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let mut bed = Bed::new(Mode::Live).await;
+    bed.audit = Some(no_roster.clone());
+    bed.timed_transcript(UUID);
+    bed.first_pass(0).await;
+    assert_eq!(bed.notes(), [DEAL]);
+    assert!(between(&no_roster, "2000-01-01", "2100-01-01")
+        .await
+        .unwrap()
+        .is_empty());
+
     // 読むだけ (DEAL_NOTE_MODE が live でない) のときは残さない
     let (dry_audit, _) = crate::audit::fake_turso::start_sqlite_audit().await;
     let mut bed = Bed::new(Mode::DryRun).await;
     bed.audit = Some(dry_audit.clone());
     bed.timed_transcript(UUID);
-    bed.first_pass(0).await;
+    bed.first_pass_with(0, &roster).await;
     assert!(bed.notes().is_empty());
     assert!(between(&dry_audit, "2000-01-01", "2100-01-01")
         .await
@@ -1698,6 +1722,6 @@ async fn 話した秒数を残し_残せなくてもメモは作る() {
     let mut bed = Bed::new(Mode::Live).await;
     bed.audit = Some(audit);
     bed.timed_transcript(UUID);
-    bed.first_pass(0).await;
+    bed.first_pass_with(0, &roster).await;
     assert_eq!(bed.notes(), [DEAL]);
 }

@@ -170,8 +170,13 @@ fn talk_text(meetings: Option<&[Meeting]>, read: bool) -> String {
     let missing = ms.len() - with.len();
     if clear.is_empty() {
         if unclear_n > 0 {
+            let rest = if missing > 0 {
+                format!("、記録の無い商談 {missing} 件")
+            } else {
+                String::new()
+            };
             return format!(
-                "・話す割合：話し手の分からない分が多く、出していません（もとの商談 {unclear_n} 件）\n"
+                "・話す割合：話し手の分からない分が多く、出していません（もとの商談 {unclear_n} 件{rest}）\n"
             );
         }
         return "・話す割合：まだありません（この週の商談に、話した長さの記録がありません）\n"
@@ -1197,6 +1202,10 @@ mod tests {
         assert_eq!(meeting_talk(&week[2], true), "／話す割合はまだありません");
         assert!(talk_text(Some(&week[1..2]), true)
             .contains("話し手の分からない分が多く、出していません（もとの商談 1 件）"));
+        // 割合を出せる商談が無く、記録の無い商談もあれば、その件数も書く
+        assert!(
+            talk_text(Some(&week[1..]), true).contains("（もとの商談 1 件、記録の無い商談 1 件）")
+        );
         assert!(talk_text(Some(&week[2..]), true).contains("まだありません"));
         assert!(talk_text(None, true).contains("商談を読めなかった"));
         assert_eq!(meeting_talk(&week[0], false), "");

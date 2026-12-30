@@ -1661,7 +1661,17 @@ impl Ctx {
         let (Some(audit), Some(raw)) = (&self.audit, raw_vtt) else {
             return;
         };
-        let staff: Vec<String> = roster.name.values().cloned().collect();
+        // 名簿を読めなかった回 (名前が 1 件も無い) は、ログインせずに入った社員を先方に数えてしまうので残さない
+        let staff: Vec<String> = roster
+            .name
+            .values()
+            .filter(|n| !n.trim().is_empty())
+            .cloned()
+            .collect();
+        if staff.is_empty() {
+            tracing::info!("deal note: 社員の名簿が無いため、話した秒数を残しません");
+            return;
+        }
         let seconds = talk_share::measure(raw, participants, &staff);
         if seconds.total() == 0 {
             return;
