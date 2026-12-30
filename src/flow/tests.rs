@@ -1862,7 +1862,7 @@ fn 使う項目がhubspotに無い決まりだけを止め_応募は作成日か
 }
 
 #[test]
-fn j21_応募から7日を過ぎた分と動かし始める日より前の応募は件数だけにする() {
+fn j21_応募から7日を過ぎた分は件数だけにし_7日以内は動かし始める日より前でも出す() {
     let app = |id: &str, created: &str| {
         rec(
             id,
@@ -1884,18 +1884,19 @@ fn j21_応募から7日を過ぎた分と動かし始める日より前の応募
     let out = run.run("J21", &recs);
     assert_eq!(ids(&out), ["2", "3"]);
     assert_eq!(out.out_of_range, 1);
-    // 動かし始める日より前の応募は、7 日たっていなくても出さない
-    let mut cfg = config();
-    cfg.go_live_date = NaiveDate::from_ymd_opt(2026, 12, 15);
-    run.rules = resolved(&cfg);
+    // 動かし始める日より前の応募も、7 日以内なら畳まずに出し、期限は動かし始める日にする
+    run.go_live = NaiveDate::from_ymd_opt(2026, 12, 18);
     let out = run.run("J21", &recs);
-    assert_eq!(ids(&out), ["3"]);
-    assert_eq!(out.out_of_range, 2);
-    // ほかの決まりは、動かし始める日で切らない (前から残っているものに畳む)
-    assert!(run
-        .rules
-        .iter()
-        .all(|r| r.list_from.is_none() || r.rule.id == "J21"));
+    assert_eq!(ids(&out), ["2", "3"]);
+    assert_eq!(out.out_of_range, 1);
+    for t in &out.tasks {
+        assert_eq!((t.due_on.as_str(), t.overdue_days), ("2026-12-18", 0));
+        assert!(!super::worker::is_carried(t, run.go_live));
+    }
+    // 期限が動かし始める日より後なら、そのまま (応募の翌営業日)
+    run.go_live = NaiveDate::from_ymd_opt(2026, 12, 15);
+    let out = run.run("J21", &recs[2..]);
+    assert_eq!(out.tasks[0].due_on, "2026-12-16");
 }
 
 #[test]

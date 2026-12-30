@@ -1469,54 +1469,63 @@ async fn 古い応募は検索の合計だけを画面に出す() {
         ..Default::default()
     })
     .await;
-    for (go_live, listed, last_old_day, line) in [
-        (
-            None,
-            1,
-            "2026-12-08",
-            "一次対応のまま 7 日を過ぎた応募が 3037 件",
-        ),
-        (
-            chrono::NaiveDate::from_ymd_opt(2026, 12, 16),
-            0,
-            "2026-12-15",
-            "一次対応のまま 7 日を過ぎたか、動かし始める日（12/16）より前の応募が 3037 件",
-        ),
-    ] {
-        st.lock().unwrap().requests.clear();
-        let flow = Arc::new(FlowState::new(true));
-        let mut cfg = config();
-        cfg.go_live_date = go_live;
-        for r in &mut cfg.rules {
-            r.enabled = r.id == "J21";
-        }
-        flow.set_settings(StoredSettings {
-            config: Some(cfg),
-            ..Default::default()
-        })
-        .await;
-        // 一覧の分と件数の分で、検索は 2 回だけ
-        let stats = flow.run_cycle(&client, None, at(NOW), "1234").await;
-        assert_eq!(stats.searches, 2);
-        let r = flow.response(at(NOW), |_| true);
-        assert_eq!((r.tasks.len(), r.carried.len()), (listed, 0));
-        assert!(
-            r.problems
-                .iter()
-                .any(|p| p.contains("「応募の一次対応」") && p.contains(line)),
-            "{:?}",
-            r.problems
-        );
-        let end = at(&format!("{last_old_day}T23:59:59.999+09:00"))
-            .timestamp_millis()
-            .to_string();
-        assert!(st
-            .lock()
-            .unwrap()
-            .requests
-            .iter()
-            .any(|(_, _, b)| b.contains("\"limit\":1}") && b.contains(&end)));
+    let flow = Arc::new(FlowState::new(true));
+    let mut cfg = config();
+    // 今日が動かし始める日。前の日の応募も普通の行に出す
+    cfg.go_live_date = chrono::NaiveDate::from_ymd_opt(2026, 12, 16);
+    for r in &mut cfg.rules {
+        r.enabled = r.id == "J21";
     }
+    flow.set_settings(StoredSettings {
+        config: Some(cfg),
+        ..Default::default()
+    })
+    .await;
+    // 件数の検索だけ失敗した: 無いとは読ませず、朝の知らせが拾う言葉も使わない
+    st.lock().unwrap().fail = Some("\"limit\":1}".into());
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let r = flow.response(at(NOW), |_| true);
+    assert_eq!((r.tasks.len(), r.carried.len()), (1, 0));
+    let line = r
+        .problems
+        .iter()
+        .find(|p| p.contains("「応募の一次対応」"))
+        .unwrap_or_else(|| panic!("{:?}", r.problems));
+    assert!(
+        line.contains("7 日を過ぎた応募の件数はまだ確かめられていません"),
+        "{line}"
+    );
+    use super::worker::{CUT_SHORT, NEVER_JUDGED, NOT_COUNTED};
+    assert!([CUT_SHORT, NEVER_JUDGED, NOT_COUNTED]
+        .iter()
+        .all(|w| !line.contains(w)));
+    // 次の周回で数えられた。一覧の分と件数の分で、検索は 2 回だけ
+    {
+        let mut f = st.lock().unwrap();
+        f.fail = None;
+        f.requests.clear();
+    }
+    let later = at("2026-12-16T10:15:00+09:00");
+    let stats = flow.run_cycle(&client, None, later, "1234").await;
+    assert_eq!(stats.searches, 2);
+    let r = flow.response(later, |_| true);
+    assert_eq!((r.tasks.len(), r.carried.len()), (1, 0));
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.contains("HubSpot の段階が一次対応のまま 7 日を過ぎた応募が 3037 件")),
+        "{:?}",
+        r.problems
+    );
+    let end = at("2026-12-08T23:59:59.999+09:00")
+        .timestamp_millis()
+        .to_string();
+    assert!(st
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .any(|(_, _, b)| b.contains("\"limit\":1}") && b.contains(&end)));
 }
 
 #[test]
