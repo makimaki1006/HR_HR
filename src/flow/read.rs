@@ -15,8 +15,8 @@ use super::detect::{
     jst, parse_hubspot_time, BusinessCalendar, CompanyDeal, FlowRecord, OwnerInfo,
 };
 use super::rules::{
-    Condition, DateSource, ObjectKind, ObjectProperties, PipelineDef, Pipelines, ResolvedRule,
-    RuleKind, CONTRACT_START, CURRENT_STAGE_ENTERED,
+    Aggregate, Condition, DateSource, ObjectKind, ObjectProperties, PipelineDef, Pipelines,
+    ResolvedRule, RuleKind, CONTRACT_START, CURRENT_STAGE_ENTERED,
 };
 use crate::hubspot::{HubSpotClient, HubSpotError};
 
@@ -27,6 +27,8 @@ pub const SEARCH_CAP: u64 = 9_800;
 /// 1 回の Search の条件の上限
 const MAX_GROUPS: usize = 5;
 const MAX_FILTERS: usize = 18;
+/// 1 つのまとまりの条件の数 (日付の窓の 2 個も入る)
+const MAX_FILTERS_PER_GROUP: usize = 6;
 /// 決まり 1 行で読むページの上限 (超えたら打ち切り。仮)
 pub const MAX_PAGES_PER_RULE: u32 = 50;
 /// 窓を割る深さの上限
@@ -486,6 +488,84 @@ fn body(
     b
 }
 
+/// 担当 1 人の件数を数える検索 (まとまりごとに 1 回)
+fn for_owner(sp: &SearchPlan, g: &GroupSpec, owner_property: &str, owner_id: &str) -> SearchPlan {
+    let mut base = sp.base.clone();
+    // 担当を名指しするので「担当が空でない」は要らない (HubSpot の条件は 1 まとまり 6 個まで)
+    base.retain(|x| x["propertyName"] != owner_property || x["operator"] != "HAS_PROPERTY");
+    base.push(f(owner_property, "EQ", owner_id));
+    SearchPlan {
+        base,
+        groups: vec![g.clone()],
+    }
+}
+
+/// HubSpot の検索の上限を超える決まり (検索ごと断られて読めない)。周回と同じ組み立てを通して、送る形で数える
+pub fn search_limit_problems(
+    rules: &[ResolvedRule],
+    pipelines: &Pipelines,
+    today: NaiveDate,
+    cal: &BusinessCalendar,
+    default_lookback: u32,
+) -> Vec<String> {
+    rules
+        .iter()
+        .filter_map(|rule| {
+            let mut searches = Vec::new();
+            for out_of_range in [false, true] {
+                let p = plan(rule, pipelines, today, cal, default_lookback, out_of_range);
+                searches.extend(p.into_iter().flat_map(|p| p.searches));
+            }
+            if rule.rule.aggregate == Some(Aggregate::Owner) {
+                let owner = rule.rule.aggregate_owner_property()?;
+                searches = searches
+                    .iter()
+                    .flat_map(|sp| sp.groups.iter().map(move |g| for_owner(sp, g, owner, "0")))
+                    .collect();
+            }
+            // (まとまりの数, 1 まとまりの条件の数, 全部の条件の数) の一番大きい値
+            let (groups, per_group, all) = searches
+                .iter()
+                .map(|sp| {
+                    let b = body(sp, 0, 0, &[], 1, None);
+                    let n: Vec<usize> = b["filterGroups"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|g| g["filters"].as_array().map_or(0, Vec::len))
+                        .collect();
+                    (
+                        n.len(),
+                        n.iter().copied().max().unwrap_or(0),
+                        n.iter().sum::<usize>(),
+                    )
+                })
+                .fold((0, 0, 0), |a, b: (usize, usize, usize)| {
+                    (a.0.max(b.0), a.1.max(b.1), a.2.max(b.2))
+                });
+            let mut over = Vec::new();
+            if per_group > MAX_FILTERS_PER_GROUP {
+                over.push(format!(
+                    "1 まとまりの条件が {per_group} 個（上限 {MAX_FILTERS_PER_GROUP} 個。パイプライン・ステージ・日付の範囲・担当の分も入ります）"
+                ));
+            }
+            if groups > MAX_GROUPS {
+                over.push(format!("まとまりが {groups} つ（上限 {MAX_GROUPS} つ）"));
+            }
+            if all > MAX_FILTERS {
+                over.push(format!("条件が全部で {all} 個（上限 {MAX_FILTERS} 個）"));
+            }
+            (!over.is_empty()).then(|| {
+                format!(
+                    "「{}」: HubSpot の検索の上限を超えます。{}。条件を減らしてください",
+                    rule.rule.label,
+                    over.join("、")
+                )
+            })
+        })
+        .collect()
+}
+
 fn total_of(v: &Value) -> u64 {
     v.get("total").and_then(Value::as_u64).unwrap_or(0)
 }
@@ -867,14 +947,7 @@ pub async fn count_for_owner(
     let mut fresh = Count::default();
     for sp in &p.searches {
         for g in &sp.groups {
-            let mut one = SearchPlan {
-                base: sp.base.clone(),
-                groups: vec![g.clone()],
-            };
-            // 担当を名指しするので「担当が空でない」は要らない (HubSpot の条件は 1 まとまり 6 個まで)
-            one.base
-                .retain(|x| x["propertyName"] != owner_property || x["operator"] != "HAS_PROPERTY");
-            one.base.push(f(owner_property, "EQ", owner_id));
+            let one = for_owner(sp, g, owner_property, owner_id);
             for (lo, into) in [(Some(p.lo_ms), &mut all), (split_ms, &mut fresh)] {
                 let Some(lo) = lo else { continue };
                 let mut b = body(&one, lo, p.hi_ms, &props, 1, None);
