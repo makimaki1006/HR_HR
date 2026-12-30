@@ -46,7 +46,10 @@ pub(crate) fn cloudsign() -> Option<&'static CloudSignClient> {
 }
 
 /// 会社名が同じ締結済みの書類 (使う書類, 外した書類)。申込書という名前の書類があれば、それだけを使う
-pub(crate) fn same_company<'a>(docs: &'a [Document], company: &str) -> (Vec<&'a Document>, Vec<&'a Document>) {
+pub(crate) fn same_company<'a>(
+    docs: &'a [Document],
+    company: &str,
+) -> (Vec<&'a Document>, Vec<&'a Document>) {
     let want = split_company(company).core;
     if want.is_empty() {
         return Default::default();

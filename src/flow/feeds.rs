@@ -54,10 +54,7 @@ pub(crate) async fn feed_all(flow: &Arc<FlowState>, state: &Arc<AppState>) {
     let now = Utc::now().with_timezone(&jst());
     let today = now.date_naive();
     let (zero, quiet) = (RecordSource::ZeroLive, RecordSource::QuietWeek);
-    let (use_zero, use_quiet) = (
-        flow.uses(zero, audit).await,
-        flow.uses(quiet, audit).await,
-    );
+    let (use_zero, use_quiet) = (flow.uses(zero, audit).await, flow.uses(quiet, audit).await);
     if use_zero || use_quiet {
         let works = works().await;
         if use_zero {
@@ -91,8 +88,7 @@ pub(crate) async fn feed_all(flow: &Arc<FlowState>, state: &Arc<AppState>) {
                         .await
                         .unwrap_or_else(|_| Err("計算が時間内に終わりませんでした".into()))
                 });
-                let got = (run.await)
-                    .unwrap_or_else(|_| Err("計算が途中で止まりました".into()));
+                let got = (run.await).unwrap_or_else(|_| Err("計算が途中で止まりました".into()));
                 if let Err(why) = &got {
                     tracing::warn!(?source, why, "流れの見張り役: 朝の計算ができませんでした");
                 }
@@ -211,7 +207,12 @@ impl Morning {
 
     /// 周回に渡す結果。読めた次の営業日まで使い、当てはまらなくなった記録は落とす。
     /// まだ一度も計算していなければ None (「まだ確かめていません」と出る)
-    fn held(&self, s: RecordSource, now: DateTime<FixedOffset>, cal: &BusinessCalendar) -> Option<Fed> {
+    fn held(
+        &self,
+        s: RecordSource,
+        now: DateTime<FixedOffset>,
+        cal: &BusinessCalendar,
+    ) -> Option<Fed> {
         let m = self.0.lock().ok()?;
         let slot = m.get(&s)?;
         let today = now.date_naive();
@@ -282,12 +283,23 @@ fn record(id: &str, title: String, at: (&str, &str), props: &[(&str, String)]) -
 }
 
 /// 見つかった案件を記録にする。確かめられなかった件数は注意に出す
-fn found(w: &Works, f: Found, unknown: &str, make: impl Fn(&FeedDeal, NaiveDate) -> FlowRecord) -> Fed {
+fn found(
+    w: &Works,
+    f: Found,
+    unknown: &str,
+    make: impl Fn(&FeedDeal, NaiveDate) -> FlowRecord,
+) -> Fed {
     let mut notes: Vec<String> = w.old_note(Utc::now()).into_iter().collect();
     if f.unknown > 0 {
-        notes.push(format!("{unknown}案件が {} 件あります（やることには出していません）", f.unknown));
+        notes.push(format!(
+            "{unknown}案件が {} 件あります（やることには出していません）",
+            f.unknown
+        ));
     }
-    Ok((f.deals.iter().map(|(d, day)| make(d, *day)).collect(), notes))
+    Ok((
+        f.deals.iter().map(|(d, day)| make(d, *day)).collect(),
+        notes,
+    ))
 }
 
 fn zero_live(works: &Result<Works, String>, today: NaiveDate) -> Fed {
@@ -305,9 +317,8 @@ fn zero_live(works: &Result<Works, String>, today: NaiveDate) -> Fed {
 
 /// 今日までで一番新しい週の回の日 (金曜。休みならその後の営業日)
 fn weekly_day(today: NaiveDate, cal: &BusinessCalendar) -> NaiveDate {
-    let back = (today.weekday().num_days_from_monday() + 7
-        - Weekday::Fri.num_days_from_monday())
-        % 7;
+    let back =
+        (today.weekday().num_days_from_monday() + 7 - Weekday::Fri.num_days_from_monday()) % 7;
     let mut friday = today - chrono::Duration::days(back as i64);
     // 年末年始のように、金曜の後の営業日がまだ来ていなければ、前の週の回
     for _ in 0..8 {
@@ -325,7 +336,11 @@ fn quiet_week(works: &Result<Works, String>, today: NaiveDate, cal: &BusinessCal
     let on = weekly_day(today, cal);
     let unknown = "掲載中の求人の応募が 7 日無いかを確かめられない";
     found(w, w.quiet_week(on, today), unknown, |d, on| {
-        let title = format!("{}（7 日応募なし、{} 時点）", deal_name(d), on.format("%m/%d"));
+        let title = format!(
+            "{}（7 日応募なし、{} 時点）",
+            deal_name(d),
+            on.format("%m/%d")
+        );
         cs_record(RecordSource::QuietWeek, d, title, on)
     })
 }
@@ -460,7 +475,11 @@ fn match_orders(
             key_suffix: format!(":doc:{doc}"),
             ..record(
                 &d.deal.id,
-                format!("{}（申込書の締結 {}）", deal_name(&d.deal), at.format("%m/%d")),
+                format!(
+                    "{}（申込書の締結 {}）",
+                    deal_name(&d.deal),
+                    at.format("%m/%d")
+                ),
                 (&d.deal.pipeline, &d.deal.stage),
                 &[
                     (source.start_property(), at.to_rfc3339()),
@@ -510,7 +529,9 @@ async fn overdue(state: &Arc<AppState>) -> Fed {
         stored_settings: Arc::new(stored),
     };
     let sheet = drafts::payments::sheet().map_err(|e| e.0)?;
-    let due = drafts::payments::overdue(&ctx, &sheet).await.map_err(|e| e.0)?;
+    let due = drafts::payments::overdue(&ctx, &sheet)
+        .await
+        .map_err(|e| e.0)?;
     let ids: Vec<String> = due.ready.iter().map(|n| n.deal_id.clone()).collect();
     if ids.is_empty() {
         return Ok(overdue_records(&due, &HashMap::new()));
@@ -545,10 +566,8 @@ async fn consultants(
             .await
             .map_err(unread)?;
         for (deal, companies) in linked {
-            let who: BTreeSet<&String> = companies
-                .iter()
-                .filter_map(|c| by_company.get(c))
-                .collect();
+            let who: BTreeSet<&String> =
+                companies.iter().filter_map(|c| by_company.get(c)).collect();
             if let (1, Some(one)) = (who.len(), who.first()) {
                 out.insert(deal, (*one).clone());
             }
@@ -571,7 +590,10 @@ fn overdue_records(
                 title,
                 ("", ""),
                 &[
-                    (RecordSource::OverduePayments.start_property(), on.to_string()),
+                    (
+                        RecordSource::OverduePayments.start_property(),
+                        on.to_string(),
+                    ),
                     (CS_OWNER, cs),
                 ],
             );
@@ -580,7 +602,11 @@ fn overdue_records(
         };
         // 額は題に入れない (CS の行にも出るため)
         let head = format!("{}（入金の期日 {}）", n.company, on.format("%m/%d"));
-        add(":to:ops", format!("{head} 入金の確かめと連絡"), String::new());
+        add(
+            ":to:ops",
+            format!("{head} 入金の確かめと連絡"),
+            String::new(),
+        );
         match consultants.get(&n.deal_id) {
             Some(cs) => add(":to:cs", format!("{head} CS への知らせ"), cs.clone()),
             None => no_cs += 1,
@@ -655,7 +681,11 @@ async fn duplicates(hs: &HubSpotClient, today: NaiveDate, cal: &BusinessCalendar
     let deals: BTreeSet<String> = linked.values().flatten().cloned().collect();
     let deals: Vec<String> = deals.into_iter().collect();
     let rows = hs
-        .batch_read("deals", &deals, &["pipeline", "dealstage", "hubspot_owner_id"])
+        .batch_read(
+            "deals",
+            &deals,
+            &["pipeline", "dealstage", "hubspot_owner_id"],
+        )
         .await
         .map_err(unread)?;
     let place: HashMap<String, &str> = (rows.iter())
@@ -713,7 +743,11 @@ fn duplicate_record(n: usize, names: &[String], today: NaiveDate) -> Vec<FlowRec
     }
     let sample = match (names.is_empty(), n > names.len()) {
         (true, _) => String::new(),
-        (false, more) => format!("（{}{}）", names.join("・"), if more { " ほか" } else { "" }),
+        (false, more) => format!(
+            "（{}{}）",
+            names.join("・"),
+            if more { " ほか" } else { "" }
+        ),
     };
     let start = RecordSource::DuplicateCompanies.start_property();
     vec![record(
@@ -729,7 +763,10 @@ fn duplicate_record(n: usize, names: &[String], today: NaiveDate) -> Vec<FlowRec
 // ---------------------------------------------------------------------------
 
 fn unread(e: crate::hubspot::HubSpotError) -> String {
-    tracing::warn!(error_kind = e.error_kind(), "flow: 朝の計算で HubSpot を読めませんでした");
+    tracing::warn!(
+        error_kind = e.error_kind(),
+        "flow: 朝の計算で HubSpot を読めませんでした"
+    );
     "HubSpot を読めませんでした".into()
 }
 
@@ -758,7 +795,9 @@ async fn search_all(
         let v = hs.search("deals", body).await.map_err(unread)?;
         let total = v["total"].as_u64().ok_or("HubSpot の応答を読めません")?;
         if total as usize > MAX_DEALS {
-            return Err(format!("対象の取引が {total} 件あり、多すぎて数えられません"));
+            return Err(format!(
+                "対象の取引が {total} 件あり、多すぎて数えられません"
+            ));
         }
         out.extend(list(&v, "results").cloned());
         after = v["paging"]["next"]["after"].as_str().map(String::from);

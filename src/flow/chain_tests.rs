@@ -67,14 +67,8 @@ const NO_ROW: &[(&str, &str)] = &[
 
 /// これから決まりの表に入るもの: (番号, 中身)。表に入ったら、ここから消さないと落ちる
 const PENDING: &[(&str, &str)] = &[
-    ("J03c", "二重に配られた会社がある"),
     ("J08c", "ヨミのまま止まっている商談 (D113)"),
     ("J09b", "未実施の後、次回架電日を過ぎた (D109)"),
-    ("J13", "申込書が返ってきた"),
-    ("J16e", "入金の期日を過ぎた"),
-    ("J22b", "掲載中の求人が 0 件"),
-    ("J22c", "7 日応募が無い"),
-    ("J22d", "定期 MTG の 2 営業日前"),
     ("J24b", "継続のヨミのまま満了を過ぎた (D111)"),
     ("J24c", "継続済なのに次の契約の取引が無い (D114)"),
 ];
@@ -86,6 +80,10 @@ const NO_DRAFT: &[(&str, &str)] = &[
         "目標は人が決める。目標の案は前の月の終わりの J01b で出す",
     ),
     ("J03", "配る案の部品がまだ無い"),
+    (
+        "J03c",
+        "件数と会社の名前の例を行に出す。一覧の部品はまだ無い",
+    ),
     (
         "J04",
         "架電の並びは架電一覧で見る。やることに付ける下書きは無い",
@@ -601,8 +599,8 @@ struct Chain {
     calendar: BTreeSet<String>,
     /// 暦の決まりの行も期待と比べる話か
     watch_calendar: bool,
-    /// 応募の報告の元 (中の計算から受け取る記録)
-    unreported: Vec<FlowRecord>,
+    /// HR_HR の中の計算から受け取る記録 (計算そのものは部品の試験で見る)
+    fed: HashMap<RecordSource, Vec<FlowRecord>>,
     seen: BTreeSet<String>,
     errors: Vec<String>,
 }
@@ -640,7 +638,7 @@ impl Chain {
                 .map(|r| r["id"].as_str().unwrap().to_string())
                 .collect(),
             watch_calendar: false,
-            unreported: vec![],
+            fed: HashMap::new(),
             seen: BTreeSet::new(),
             errors: vec![],
         }
@@ -709,6 +707,28 @@ impl Chain {
             .unwrap_or_else(|_| panic!("{kind} を残せない"));
     }
 
+    /// 中の計算から受け取る記録を足す
+    fn feed(&mut self, source: RecordSource, start: &str, mut rec: FlowRecord) {
+        rec.props
+            .insert(source.start_property().into(), start.into());
+        self.fed.entry(source).or_default().push(rec);
+    }
+
+    /// 納品管理の取引の記録
+    fn feed_cs(&mut self, source: RecordSource, start: &str, props: &[(&str, &str)]) {
+        let rec = FlowRecord {
+            id: NOU_DEAL.into(),
+            title: "架空商事".into(),
+            pipeline: NOU.into(),
+            stage: "52016155".into(),
+            props: ([("consultant", "201")].iter().chain(props))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        self.feed(source, start, rec);
+    }
+
     /// 周回を 1 回回して、出ている行の全部を期待と比べる。新しく出た番号は下書きも作る
     async fn step(&mut self, what: &str, now: &str, want: &[Want<'_>]) {
         let now = at(&format!("{now}:00+09:00"));
@@ -721,10 +741,10 @@ impl Chain {
             .await;
         // 担当ごとの件数 (J04) は 1 周の残りの枠で数えるので、数え終わるまで 15 分ずつ進めて回す
         for i in 0..=4 {
-            self.flow.feed(
-                RecordSource::ApplicantReports,
-                Ok((self.unreported.clone(), vec![])),
-            );
+            for source in table().rules.iter().filter_map(|r| r.source) {
+                let records = self.fed.get(&source).cloned().unwrap_or_default();
+                self.flow.feed(source, Ok((records, vec![])));
+            }
             let t = now + chrono::Duration::minutes(15 * i);
             self.flow
                 .run_cycle(&self.client, Some(&self.audit), t, "1234")
@@ -913,7 +933,19 @@ async fn list_to_call(
             ("hubspot_owner_assigneddate", &utc(t)),
         ],
     );
-    c.step("配った", t, &[]).await;
+    let both = FlowRecord {
+        title: "FS と BPO の両方に配られた会社 1 社".into(),
+        ..Default::default()
+    };
+    c.feed(RecordSource::DuplicateCompanies, "2027-04-06", both);
+    c.step(
+        "配ったら、同じ会社がもう一方にもあった",
+        t,
+        &[("J03c", "head", "2027-04-06")],
+    )
+    .await;
+    c.fed.clear();
+    c.step("片方に寄せた", "2027-04-07T10:00", &[]).await;
     c.step(
         "配って 5 営業日、架電が無い",
         "2027-04-13T10:00",
@@ -1049,6 +1081,26 @@ async fn won(c: &mut Chain) {
         &[("J10c", "fs1", "2027-05-06")],
     )
     .await;
+    let signed = FlowRecord {
+        id: FS_DEAL.into(),
+        title: "架空商事".into(),
+        pipeline: SHO.into(),
+        stage: "52035891".into(),
+        key_suffix: ":doc:abc123".into(),
+        ..Default::default()
+    };
+    c.feed(
+        RecordSource::OrderReturned,
+        "2027-05-06T14:00:00+09:00",
+        signed,
+    );
+    c.step(
+        "申込書が返ってきた",
+        "2027-05-06T15:00",
+        &[("J10c", "fs1", "2027-05-06"), ("J13", "ops", "2027-05-07")],
+    )
+    .await;
+    c.fed.clear();
     let t = "2027-05-07T10:00";
     c.stage(FS_DEAL, t, SHO, "52017683");
     c.deal(KEI_DEAL, t, KEI, "53282375", &[("hubspot_owner_id", "101")]);
@@ -1200,23 +1252,14 @@ async fn applicant(c: &mut Chain) {
         .await;
     let t = "2027-06-11T10:00";
     c.with(|w| w.stage("0-421", APPLICANT, &utc(t), APP, "999"));
-    c.unreported = vec![FlowRecord {
-        id: NOU_DEAL.into(),
-        title: "架空商事".into(),
-        props: [
-            ("unreported_since".to_string(), "2027-06-10".to_string()),
-            ("consultant".to_string(), "201".to_string()),
-        ]
-        .into(),
-        ..Default::default()
-    }];
+    c.feed_cs(RecordSource::ApplicantReports, "2027-06-10", &[]);
     c.step(
         "一次対応が済み、顧客への報告が無い",
         t,
         &[("J21b", "cs1", "2027-06-11")],
     )
     .await;
-    c.unreported.clear();
+    c.fed.clear();
     c.step("顧客に報告した", "2027-06-14T10:00", &[]).await;
 }
 
@@ -1228,6 +1271,16 @@ async fn renewal(c: &mut Chain) {
         &[("J22", "cs1", "2027-07-06")],
     )
     .await;
+    // 予定日が分かれば、J22 は出さず J22d だけ
+    let day = [("mtg_ready_by", "2027-07-06"), ("mtg_on", "2027-07-07")];
+    c.feed_cs(RecordSource::NextMtg, "2027-07-05", &day);
+    c.step(
+        "定期 MTG の予定日が分かった",
+        "2027-07-06T15:00",
+        &[("J22d", "cs1", "2027-07-06")],
+    )
+    .await;
+    c.fed.clear();
     let t = "2027-07-07T10:00";
     c.stage(NOU_DEAL, t, NOU, "52016156");
     c.step("定期 MTG をした", t, &[]).await;
@@ -1398,7 +1451,7 @@ async fn cancelled(c: &mut Chain) {
     .await;
 }
 
-/// 分かれ道: 入金が無い。切れ目 5: 取引ごとの行は無く、暦の行 (J16b 会計ソフト・J16c 請求書・J16d 入金の確かめ) で全部まとめて見る
+/// 分かれ道: 入金が無い。期日を過ぎたら業務管理部と CS に 1 行ずつ (J16e)。その前は、暦の行 (J16b 会計ソフト・J16c 請求書・J16d 入金の確かめ) で全部まとめて見る
 async fn unpaid(c: &mut Chain) {
     c.deal(
         KEI_DEAL,
@@ -1409,9 +1462,28 @@ async fn unpaid(c: &mut Chain) {
     );
     c.step("MF計上済みから 2 か月", "2027-07-09T10:00", &[])
         .await;
+    for (suffix, cs) in [(":to:ops", ""), (":to:cs", "201")] {
+        let rec = FlowRecord {
+            id: KEI_DEAL.into(),
+            title: "架空商事".into(),
+            key_suffix: suffix.into(),
+            props: [("cs_owner".to_string(), cs.to_string())].into(),
+            ..Default::default()
+        };
+        c.feed(RecordSource::OverduePayments, "2027-07-09", rec);
+    }
+    c.step("入金の期日の当日", "2027-07-09T15:00", &[]).await;
+    c.step(
+        "入金の期日を過ぎた",
+        "2027-07-12T10:00",
+        &[("J16e", "cs1", "2027-07-12"), ("J16e", "ops", "2027-07-12")],
+    )
+    .await;
+    c.fed.clear();
+    c.step("入金された", "2027-07-13T10:00", &[]).await;
 }
 
-/// 分かれ道: 掲載したが応募が無い・掲載中の求人が 0 件になった。切れ目 6: いまは定期 MTG まで行が無い
+/// 分かれ道: 掲載したが応募が無い・掲載中の求人が 0 件になった
 async fn no_applicant(c: &mut Chain) {
     c.deal(
         NOU_DEAL,
@@ -1434,8 +1506,15 @@ async fn no_applicant(c: &mut Chain) {
         );
         w.link(("deals", NOU_DEAL), ("0-420", LISTING));
     });
-    c.step("掲載から 2 週間、応募が無い", "2027-06-15T10:00", &[])
-        .await;
+    // 6/11 は金曜
+    c.feed_cs(RecordSource::QuietWeek, "2027-06-11", &[]);
+    c.step(
+        "掲載から 2 週間、応募が無い",
+        "2027-06-15T10:00",
+        &[("J22c", "cs1", "2027-06-14")],
+    )
+    .await;
+    c.fed.clear();
     c.with(|w| {
         w.set(
             "0-420",
@@ -1444,7 +1523,14 @@ async fn no_applicant(c: &mut Chain) {
             &[("kyuujin_status", "公開終了")],
         );
     });
-    c.step("掲載中の求人が 0 件", "2027-06-17T10:00", &[]).await;
+    c.feed_cs(RecordSource::ZeroLive, "2027-06-16", &[]);
+    c.step(
+        "掲載中の求人が 0 件",
+        "2027-06-18T10:00",
+        &[("J22b", "cs1", "2027-06-17")],
+    )
+    .await;
+    c.fed.clear();
     c.step(
         "定期 MTG の時期",
         "2027-07-06T10:00",

@@ -318,9 +318,7 @@ fn zero_live(works: &[Work], today: NaiveDate) -> Found {
 /// 回の日 `on` までの 7 日 (と、その後今日まで) に応募が無い案件。始まりは `on`
 fn quiet_week(works: &[Work], on: NaiveDate, today: NaiveDate) -> Found {
     let from = on - chrono::Duration::days(QUIET_DAYS - 1);
-    let recent = |w: &Work| {
-        (w.apps.as_ref()).is_some_and(|a| a.days.iter().any(|d| *d >= from))
-    };
+    let recent = |w: &Work| (w.apps.as_ref()).is_some_and(|a| a.days.iter().any(|d| *d >= from));
     let unseen = |w: &Work| {
         w.live().any(|l| {
             l.seen
