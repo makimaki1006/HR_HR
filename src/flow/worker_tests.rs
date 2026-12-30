@@ -654,6 +654,70 @@ async fn j24cは返った取引に次の契約があれば消し_前の結果は
     assert!(p.iter().any(|p| p.contains(NOT_VERIFIED)), "{p:?}");
 }
 
+/// D136: キャンセルは返った取引だけでは決めない (返らない取引が計上し直しの契約なら答えが逆になる)。
+/// 前に全部を確かめた結果を 24 時間まで使い (件数を出す)、過ぎたら外して数える。外した取引は次の周回で読み直す
+#[tokio::test]
+async fn j17のキャンセルは返った取引だけで決めず_前の結果を24時間まで使う() {
+    use super::worker::{CARRIED_NOTE, NOT_VERIFIED};
+    let fresh = json!({"id": "70", "properties": {
+        "dealname": "架空取引70", "pipeline": "21596025", "dealstage": "52016153",
+        "hs_v2_date_entered_current_stage": "2026-12-08T01:00:00Z", "contract_start_date": "2026-12-10"
+    }});
+    let booking = |id: &str, stage: &str, created: &str| {
+        (
+            ("deals".to_string(), id.to_string()),
+            json!({"pipeline": "22417753", "dealstage": stage, "contract_start_date": "2026-12-10", "createdate": created}),
+        )
+    };
+    // 計上 71 → キャンセル 72 → 計上し直し 73 (契約は続いている)
+    let all = vec![
+        booking("71", "900002", "2026-12-01T00:00:00Z"),
+        booking("72", "53282380", "2026-12-02T00:00:00Z"),
+        booking("73", "900002", "2026-12-03T00:00:00Z"),
+    ];
+    let (client, st) = start_fake(Fake {
+        results: vec![("52016153".into(), fresh)],
+        links: vec![
+            link("deals", "companies", "70", &[703]),
+            link("companies", "deals", "703", &[70, 71, 72, 73]),
+        ],
+        objects: all.clone(),
+        ..Default::default()
+    })
+    .await;
+    let flow = only("J17").await;
+    let rows = |t: chrono::DateTime<chrono::FixedOffset>| {
+        let r = flow.response(t, |_| true);
+        (r.tasks.len(), r.problems)
+    };
+    let t0 = at(NOW);
+    flow.run_cycle(&client, None, t0, "1234").await;
+    assert_eq!(rows(t0).0, 1, "計上し直したので出る");
+    // 73 が返らない: 返った 71・72 だけならキャンセルに見えるが、決めずに前の結果で出す
+    st.lock().unwrap().objects = all[..2].to_vec();
+    let t1 = t0 + chrono::Duration::minutes(61);
+    flow.run_cycle(&client, None, t1, "1234").await;
+    let (n, p) = rows(t1);
+    assert_eq!(n, 1, "{p:?}");
+    assert!(p.iter().any(|p| p.contains(CARRIED_NOTE)), "{p:?}");
+    // 外した取引は次の周回 (15 分後) で読み直す
+    let before = st.lock().unwrap().requests.len();
+    let t2 = t1 + chrono::Duration::minutes(15);
+    flow.run_cycle(&client, None, t2, "1234").await;
+    assert!(
+        st.lock().unwrap().requests[before..]
+            .iter()
+            .any(|(_, p, _)| p == "/crm/v4/associations/companies/deals/batch/read"),
+        "次の周回で読み直す"
+    );
+    // 26 時間後も返らない: 外して数える
+    let t3 = t0 + chrono::Duration::hours(26);
+    flow.run_cycle(&client, None, t3, "1234").await;
+    let (n, p) = rows(t3);
+    assert_eq!(n, 0);
+    assert!(p.iter().any(|p| p.contains(NOT_VERIFIED)), "{p:?}");
+}
+
 /// D136: キャンセル・次の契約を見る決まりは、同じ会社の取引を一度も確かめていない取引を出さない。
 /// 一部だけ返らない回の結果は覚えに入れず、前に確かめた結果で出し続ける
 #[tokio::test]

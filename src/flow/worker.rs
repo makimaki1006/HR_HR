@@ -1070,10 +1070,17 @@ impl FlowState {
                             } else {
                                 Some((d.clone(), now))
                             };
+                            // 一部が返らなかった取引は、次の周回で読み直す
+                            let at = if d.unverified {
+                                now - chrono::Duration::from_std(COMPANY_DEALS_TTL)
+                                    .unwrap_or_default()
+                            } else {
+                                now
+                            };
                             let e = CompanyEntry {
                                 latest: d,
                                 verified,
-                                at: now,
+                                at,
                             };
                             inner.company_deals.insert(id, e);
                         }

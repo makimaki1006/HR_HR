@@ -527,14 +527,11 @@ pub const LIVE_LISTING: &str = "flow_live_listing";
 /// 取引に、これから公開する求人 (公開中でも公開終了でもない求人) が残っているか (`"yes"` / `"no"`)。入れ方は [`LIVE_LISTING`] と同じ
 pub const PENDING_LISTING: &str = "flow_pending_listing";
 
-/// 同じ会社の取引 (`r.company_deals`) だけで、別の契約を見る条件 (キャンセル・次の契約) のどれかが
-/// 「出さない」に決まるか。一部の取引が返らなかった回に、返った取引だけで答えが決まるかを見る
+/// 同じ会社の取引 (`r.company_deals`) だけで、次の契約を見る条件が「出さない」に決まるか。
+/// 一部の取引が返らなかった回に、返った取引だけで答えが決まるかを見る。
+/// キャンセルは見ない (返らない取引が計上し直しの契約なら答えが逆になるので、返った取引だけでは決まらない)
 pub(crate) fn other_contracts_rule_out(rule: &ResolvedRule, r: &FlowRecord) -> bool {
     rule.rule.conditions.iter().any(|c| match c {
-        Condition::ContractNotCancelled {
-            pipeline,
-            stage_ids,
-        } => cancelled(r, pipeline, stage_ids),
         Condition::NoNextContract {
             pipelines,
             not_stage_ids,

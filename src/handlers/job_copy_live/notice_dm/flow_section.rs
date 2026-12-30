@@ -21,7 +21,9 @@ use crate::audit::AuditDb;
 use crate::flow::detect::jst;
 use crate::flow::rules::{NAME_MISMATCH, NO_PROPERTY};
 use crate::flow::units::{self, Units};
-use crate::flow::worker::{FlowState, CUT_SHORT, NEVER_JUDGED, NOT_COUNTED, NOT_VERIFIED};
+use crate::flow::worker::{
+    FlowState, CARRIED_NOTE, CUT_SHORT, NEVER_JUDGED, NOT_COUNTED, NOT_VERIFIED,
+};
 use crate::flow::{AssigneeSource, FlowTask};
 use crate::handlers::job_copy_live::weekly_review::Flagged;
 use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
@@ -506,6 +508,11 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
         notes.push(format!(
             "⚠ 判定を止めていて、{place}に入っていないもの: {}",
             stopped.join("・")
+        ));
+    }
+    if let Some(names) = labels(&[CARRIED_NOTE]) {
+        notes.push(format!(
+            "⚠ 同じ会社の取引の一部を読めず、前に確かめた結果（24 時間まで）で出しているもの: {names}"
         ));
     }
     if let Some(names) = labels(&[CUT_SHORT]) {
@@ -1066,6 +1073,20 @@ mod tests {
     }
 
     /// 同じ会社の取引を確かめられず外した取引がある回は、「前に読めた内容」とは書かず、抜けていることを書く
+    /// 前に確かめた結果で出している取引がある回は、朝の知らせにもそう書く
+    #[test]
+    fn deals_judged_with_an_earlier_result_are_written() {
+        let problems = vec![format!("「CS の担当を決める」: {CARRIED_NOTE} 2 件")];
+        let i = Input {
+            problems: &problems,
+            ..input(&[], Role::Cs, ME)
+        };
+        assert_eq!(
+            lines(&i),
+            ["⚠ 同じ会社の取引の一部を読めず、前に確かめた結果（24 時間まで）で出しているもの: CS の担当を決める"]
+        );
+    }
+
     #[test]
     fn deals_left_out_for_unverified_companies_are_written() {
         let problems = vec![format!(
