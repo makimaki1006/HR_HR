@@ -98,7 +98,7 @@ pub fn read_actuals(path: &Path, from: &str, to: &str, month_start: &str) -> Res
         ..Actuals::default()
     };
     while let Some(r) = rows.next().map_err(bad)? {
-        let mut row = || -> rusqlite::Result<(String, MemberActual)> {
+        let row = || -> rusqlite::Result<(String, MemberActual)> {
             let mut totals = [0u64; 5];
             for (i, t) in totals.iter_mut().enumerate() {
                 *t = r.get::<_, i64>(7 + i)?.max(0) as u64;
