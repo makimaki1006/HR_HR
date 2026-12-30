@@ -20,6 +20,8 @@ pub const PREFIX: &str = "record:";
 pub const FIRST_MTG_DATE: &str = "first_mtg_date";
 /// 掲載前の確認をした日 (取引 + 求人ごと、`YYYY-MM-DD`)
 pub const PREPUBLISH_OK: &str = "prepublish_ok";
+/// 申込書を送った日 (取引に 1 つ、`YYYY-MM-DD`)。送り直したら上書きする。J10c (返事の確かめ) の日の元
+pub const ORDER_SENT: &str = "order_sent";
 
 /// 記録の種類。増やすときはここに 1 行足す
 pub struct RecordKind {
@@ -38,6 +40,11 @@ const KINDS: &[RecordKind] = &[
     RecordKind {
         kind: PREPUBLISH_OK,
         per_listing: true,
+        check: is_date,
+    },
+    RecordKind {
+        kind: ORDER_SENT,
+        per_listing: false,
         check: is_date,
     },
 ];
@@ -277,5 +284,27 @@ pub fn attach(records: &mut [FlowRecord], values: &[FlowRecordValue], complete: 
                 *slot = v.value.clone();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod order_sent_tests {
+    use super::*;
+
+    #[test]
+    fn 申込書を送った日は取引に1つの日付() {
+        let k = validate("900", ORDER_SENT, "", "2026-12-11").expect("入る");
+        assert!(!k.per_listing);
+        assert!(is_record_property(&format!("{PREFIX}{ORDER_SENT}")));
+        // 取り消し (空) も入る
+        assert!(validate("900", ORDER_SENT, "", "").is_ok());
+        assert!(matches!(
+            validate("900", ORDER_SENT, "", "12/11"),
+            Err(SaveError::Invalid(_))
+        ));
+        assert!(matches!(
+            validate("900", ORDER_SENT, "77", "2026-12-11"),
+            Err(SaveError::Invalid(_))
+        ));
     }
 }
