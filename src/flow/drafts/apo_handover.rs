@@ -113,6 +113,9 @@ const MAX_CONTACTS: usize = 10;
 pub(crate) const OWNER_WRITE_REASON: &str =
     "HR_HR からは取引の担当を書きません（案だけです）。HubSpot で取引を開いて変えてください。";
 
+/// 商談の開始が今より前のときに出す文
+const PAST_MEETING: &str = "商談の日時が過ぎています。日時を直してください";
+
 pub struct ApoHandover {
     /// 会議を作る部品 (試験で差し替える)。無ければ鍵から作る
     creator: Option<Arc<dyn MeetingCreator>>,
@@ -177,13 +180,14 @@ pub(crate) struct FsPlan {
 }
 
 impl FsPlan {
-    /// 担当者の名前 (一覧に無ければ番号のまま)
-    pub(crate) fn owner_name(&self, id: Option<&str>) -> Option<String> {
+    /// 担当者の名前。有効な人の一覧に無ければ退職者も引く。それでも分からなければ番号のまま
+    pub(crate) async fn owner_name(&self, hs: &HubSpotClient, id: Option<&str>) -> Option<String> {
         let id = id.map(str::trim).filter(|s| !s.is_empty())?;
-        Some(match self.owners.get(id) {
-            Some((name, _)) => name.clone(),
-            None => id.to_string(),
-        })
+        if let Some((name, _)) = self.owners.get(id) {
+            return Some(name.clone());
+        }
+        let found = read_owner_label(hs, id).await.ok().flatten();
+        Some(found.unwrap_or_else(|| id.to_string()))
     }
 }
 
@@ -268,6 +272,40 @@ pub(crate) async fn read_owners(hs: &HubSpotClient) -> Result<(Vec<OwnerRow>, bo
         }
     }
     Ok((out, true))
+}
+
+/// 担当者 1 人の名前。退職者 (アーカイブ済み) は「（退職）」を添える。どちらにもいなければ `None`
+pub(crate) async fn read_owner_label(
+    hs: &HubSpotClient,
+    id: &str,
+) -> Result<Option<String>, DraftError> {
+    for archived in [false, true] {
+        match hs.owner_by_id(id, archived).await {
+            Ok(v) => {
+                return Ok(parse_owner(&v).map(|o| match archived {
+                    true => format!("{}（退職）", o.name),
+                    false => o.name,
+                }))
+            }
+            Err(HubSpotError::NotFound) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(None)
+}
+
+/// 新規営業の候補に入れない、人でないアカウント (カンマ区切りの担当者 ID かメール)。
+/// 人の名前と同じく公開リポジトリに書かないので、環境変数で渡す
+const FS_EXCLUDE_ENV: &str = "FLOW_FS_EXCLUDE";
+
+fn is_excluded(list: &str, o: &OwnerRow) -> bool {
+    list.split(',').map(str::trim).any(|x| {
+        !x.is_empty()
+            && (x == o.id
+                || o.email
+                    .as_deref()
+                    .is_some_and(|e| x.eq_ignore_ascii_case(e)))
+    })
 }
 
 /// その日の商談の件数の状態。
@@ -355,6 +393,16 @@ pub(crate) async fn plan_fs(
     team: &str,
     day: Option<NaiveDate>,
 ) -> Result<FsPlan, DraftError> {
+    let exclude = std::env::var(FS_EXCLUDE_ENV).unwrap_or_default();
+    plan_fs_without(ctx, team, day, &exclude).await
+}
+
+async fn plan_fs_without(
+    ctx: &DraftCtx,
+    team: &str,
+    day: Option<NaiveDate>,
+    exclude: &str,
+) -> Result<FsPlan, DraftError> {
     let hs = ctx.hubspot()?;
     let (owners, truncated) = read_owners(hs).await?;
     let mut warnings = Vec::new();
@@ -371,7 +419,7 @@ pub(crate) async fn plan_fs(
     let in_team = |o: &OwnerRow| o.teams.iter().any(|t| t == team);
     let mut candidates: Vec<FsPerson> = owners
         .iter()
-        .filter(|o| in_team(o))
+        .filter(|o| in_team(o) && !is_excluded(exclude, o))
         .map(|o| FsPerson {
             id: o.id.clone(),
             name: o.name.clone(),
@@ -381,7 +429,7 @@ pub(crate) async fn plan_fs(
         .collect();
     if candidates.is_empty() {
         warnings.push(format!(
-            "HubSpot のチーム「{team}」の有効な担当者が見つかりませんでした（チーム名を設定で確かめてください）"
+            "HubSpot のチーム「{team}」の有効な担当者が見つかりませんでした（チーム名の設定と、候補から外すアカウントを確かめてください）"
         ));
     }
 
@@ -395,6 +443,9 @@ pub(crate) async fn plan_fs(
     let mut chosen = None;
     if !rule_id.is_empty() {
         match owners.iter().find(|o| o.id == rule_id) {
+            Some(o) if is_excluded(exclude, o) => warnings.push(format!(
+                "設定「新規営業の割り当て」の担当者は、候補から外すアカウント（{FS_EXCLUDE_ENV}）に入っています。1 人に決めず、候補を並べます"
+            )),
             Some(o) if in_team(o) => {
                 chosen = Some(FsPerson {
                     id: o.id.clone(),
@@ -679,6 +730,7 @@ impl Drafter for ApoHandover {
             } else {
                 let plan = plan_fs(ctx, &team, day).await?;
                 // ── 取引の担当の付け替えの案 (押すボタンは出さない) ──
+                let owner_now = plan.owner_name(hs, owner_id.as_deref()).await;
                 let mut owner_warnings = plan.warnings.clone();
                 owner_warnings.push(OWNER_WRITE_REASON.to_string());
                 if day.is_none() {
@@ -692,7 +744,7 @@ impl Drafter for ApoHandover {
                 let owner_fields = vec![
                     FlowDraftField {
                         label: "取引の担当（いま）".into(),
-                        current: plan.owner_name(owner_id.as_deref()),
+                        current: owner_now.clone(),
                         proposed: Some(chosen_name.clone()),
                         source: "取引の担当者".into(),
                     },
@@ -704,7 +756,7 @@ impl Drafter for ApoHandover {
                     },
                     FlowDraftField {
                         label: "アポ獲得者（BPO）".into(),
-                        current: plan.owner_name(apo_id.as_deref()),
+                        current: plan.owner_name(hs, apo_id.as_deref()).await,
                         proposed: None,
                         source: "取引のアポ獲得者".into(),
                     },
@@ -723,7 +775,7 @@ impl Drafter for ApoHandover {
                         property: "hubspot_owner_id".into(),
                         from: owner_id.clone(),
                         to: c.id.clone(),
-                        from_text: plan.owner_name(owner_id.as_deref()),
+                        from_text: owner_now,
                         to_text: Some(c.name.clone()),
                         pipeline_id: None,
                     }],
@@ -775,7 +827,14 @@ impl Drafter for ApoHandover {
             }
             let mut zoom_send = Vec::new();
             let mut zoom_fields = Vec::new();
+            // 過ぎた日時の会議は作らない
+            let past = start.is_some_and(|st| st <= ctx.now);
             match (&chosen, start) {
+                _ if past => {
+                    if made_url.is_none() {
+                        zoom_warnings.push(PAST_MEETING.into());
+                    }
+                }
                 (Some(c), Some(st)) => {
                     if c.email.is_none() {
                         zoom_warnings.push(
@@ -847,7 +906,7 @@ impl Drafter for ApoHandover {
                     )),
                 }
             }
-            if day_before && zoom_send.is_empty() {
+            if day_before && zoom_send.is_empty() && !past {
                 return Ok(vec![]);
             }
             let url_sources: Vec<FlowDraftSource> = sent_urls
@@ -933,6 +992,9 @@ impl Drafter for ApoHandover {
             } else if company_name.is_none() {
                 mail_warnings
                     .push("会社の名前が読めなかったので、宛名の会社名は取引名にしています".into());
+            }
+            if past {
+                mail_warnings.push(PAST_MEETING.into());
             }
             if start.is_none() {
                 mail_warnings.push(
@@ -1045,6 +1107,10 @@ impl Drafter for ApoHandover {
             let Ok(start) = DateTime::parse_from_rfc3339(start) else {
                 return SendOutcome::Failed("会議の開始時刻が読めません".to_string());
             };
+            // 下書きを開いたまま時刻が過ぎることがある
+            if start <= ctx.now {
+                return SendOutcome::Failed(PAST_MEETING.to_string());
+            }
             let Ok(hs) = ctx.hubspot() else {
                 return SendOutcome::Failed("HubSpot の鍵がありません".to_string());
             };
@@ -1707,6 +1773,70 @@ mod tests {
             // 候補を選ばないので、同じ日の商談は数えない
             assert!(st.lock().unwrap().searched.is_empty());
         }
+    }
+
+    /// 今は 2026-12-15 10:00
+    #[tokio::test]
+    async fn 商談の日時が過ぎていれば会議を作る案を出さない() {
+        for (day, time, send) in [
+            ("2026-12-14", "10:00", false),
+            ("2026-12-15", "10:00", false),
+            ("2026-12-15", "10:30", true),
+        ] {
+            for (junction, sales) in [("J06b", false), ("J07", true)] {
+                let mut fake = received_fake(sales, &[]);
+                fake.deal["scheduled_business_meeting_date"] = json!(day);
+                fake.deal["jikan"] = json!(time);
+                let (drafts, _) = build_as(junction, fake).await;
+                let zoom = find(&drafts, "zoom");
+                assert_eq!(!zoom.would_send.is_empty(), send, "{junction} {day} {time}");
+                let past = zoom.warnings.iter().any(|w| w == PAST_MEETING);
+                assert_eq!(past, !send, "{:?}", zoom.warnings);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn 下書きを開いた後に時刻が過ぎたら会議を作らない() {
+        let zoom = Arc::new(FakeZoom::default());
+        let d = ApoHandover {
+            creator: Some(zoom.clone()),
+            zoom_mode: Some(FlowSwitchMode::Button),
+        };
+        let (hs, _st) = start(received_fake(false, &[])).await;
+        let mut t = task();
+        t.junction = "J06b".into();
+        let mut ctx = ctx_with(hs, &[]);
+        let drafts = d.build(&t, &ctx).await.unwrap();
+        let draft = find(&drafts, "zoom");
+        ctx.now += Duration::days(30);
+        let out = d.send(&t, draft, &draft.would_send[0], &ctx).await;
+        assert_eq!(out, SendOutcome::Failed(PAST_MEETING.into()));
+        assert_eq!(*zoom.calls.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn 人でないアカウントは新規営業の候補に入れない() {
+        let mut fake = base_fake();
+        fake.owners.push(owner("190", "shared", "新規営業"));
+        let (hs, _st) = start(fake).await;
+        let ctx = ctx_with(hs, &[("fs_assign", json!({"owner_id": "190"}))]);
+        let ids = |p: &FsPlan| {
+            p.candidates
+                .iter()
+                .map(|c| c.id.clone())
+                .collect::<Vec<_>>()
+        };
+        // ID でもメールでも外せる。空なら誰も外さない
+        for list in ["190", " , SHARED@example.com "] {
+            let p = plan_fs_without(&ctx, "新規営業", None, list).await.unwrap();
+            assert_eq!(ids(&p), ["101", "102"], "{list}");
+            assert!(p.chosen.is_none());
+            assert!(p.warnings.iter().any(|w| w.contains(FS_EXCLUDE_ENV)));
+        }
+        let p = plan_fs_without(&ctx, "新規営業", None, " ,").await.unwrap();
+        assert_eq!(p.candidates.len(), 3);
+        assert_eq!(p.chosen.unwrap().id, "190");
     }
 
     #[tokio::test]

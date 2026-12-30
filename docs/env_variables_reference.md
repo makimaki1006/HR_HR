@@ -739,6 +739,7 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 | `CLOUDSIGN_ENV` | `production` | `production` か `sandbox`。ほかの値ではつながらない | 既定 | `src/flow/order/cloudsign.rs` |
 | `FLOW_PAYMENTS_SHEET_ID` | - | 入金の記録のシートの ID (読むだけ) | 「入金を確かめられない」と出す | `src/flow/order/source.rs` |
 | `FLOW_MAEKAKU_MODEL` | `CALL_REVIEW_MODEL`、無ければトークの振り返りの既定 | 前日確認の判定のモデル。接続先は `MINIMAX_BASE_URL` | 既定 | `src/flow/drafts/premeeting.rs` |
+| `FLOW_FS_EXCLUDE` | - | 新規営業の候補 (アポの引き継ぎ・再契約の先) に入れない、人でないアカウント。HubSpot の担当者 ID かメールをカンマ区切りで書く。値はリポジトリに書かない | 誰も外さない | `src/flow/drafts/apo_handover.rs` |
 | `FLOW_LIST_INTAKE_MAX_BYTES` | `31457280` (30 MB) | 受け取るリストのファイルの上限 (バイト)。0・数でない値は既定。口の全体の上限は 32 MB | 既定 | `src/flow/list_intake.rs` |
 | `FLOW_LIST_INTAKE_MAX_ROWS` | `50000` | 受け取るリストの行数の上限。0・数でない値は既定 | 既定 | `src/flow/list_intake.rs` |
 | `FLOW_LIST_INTAKE_ASSIGN` | - | 配る案の設定の JSON。`fs_assignees`・`bpo_assignees` (担当のメールか名前の配列)・`bpo_share_percent` (0〜100。省略すると担当全員の件数を均等にする)・`rules` (配る基準の配列。`industries`・`regions`・`employees_min`・`employees_max`・`team` (`fs` / `bpo`)・`assignees`。上から見て最初に当たったものを使い、条件の無い基準は誤りとして扱う)。人の名前が入るので、値はリポジトリに書かない | 担当なしで件数だけ。読めない JSON なら 500 で断る | `src/flow/list_intake.rs` |

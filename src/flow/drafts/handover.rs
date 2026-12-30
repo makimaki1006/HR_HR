@@ -7,14 +7,17 @@
 //!
 //! **AI は呼ばない**。Slack にも送らない (FS が貼る)。メモの中の文は材料として読むだけ。
 
+use chrono::Duration;
 use serde_json::{json, Value};
 
+use super::apo_handover::read_owner_label;
 use super::meeting_followup::meeting_note::{
     self, date_base, field_label, months, note_vs_deal, prop, resolve_when, when_text, yen, ymd,
     DealValues, When,
 };
 use super::settings::{check_text, fill, SettingSpec};
 use super::*;
+use crate::flow::detect::parse_hubspot_time;
 use crate::flow::FlowObjectType;
 
 pub static DRAFTER: Handover = Handover;
@@ -46,6 +49,9 @@ const EMPTY: &str = "（記載なし）";
 /// 商談メモが無い・読めなかったときに、メモから入れる所に出す文
 const NO_NOTE: &str = "（商談メモなし）";
 const UNREAD: &str = "（商談メモを読めませんでした）";
+const OLD_NOTE: &str = "（新しい商談メモなし）";
+/// 契約開始日よりこの日数を超えて前の商談メモは使わない (D132。古い条件を CS に渡さない)
+const NOTE_MAX_AGE_DAYS: i64 = 180;
 
 const DEFAULT_TEMPLATE: &str = "【引き継ぎ】{取引名}\n\
 1. 求人の中身：{職種}／{人数}／{募集背景}／{いつまで}／{採用手法}／{反響}\n\
@@ -86,26 +92,32 @@ impl Drafter for Handover {
                 return Ok(vec![]);
             }
             let read_on = ctx.now.date_naive();
-            let read = meeting_note::read(ctx, &task.object_id).await;
+            let deal = ctx
+                .hubspot()?
+                .get_object("deals", &task.object_id, &DEAL_PROPS)
+                .await?;
+            let start = prop(&deal, "contract_start_date");
+            // 契約開始日が無ければ今日から数える
+            let since = start
+                .and_then(parse_hubspot_time)
+                .map_or(read_on, |t| t.date_naive())
+                - Duration::days(NOTE_MAX_AGE_DAYS);
+            let read = meeting_note::read_since(ctx, &task.object_id, since).await;
             // メモが無い・読めなかったときも、取引の値の行は出す (メモの所は推測で埋めない)
             let note = read.note.as_ref();
             let empty = match note {
                 Some(_) => EMPTY,
                 None if read.failed => UNREAD,
+                None if read.too_old.is_some() => OLD_NOTE,
                 None => NO_NOTE,
             };
             let note_text = |key: &str| note.map(|n| n.text(key).trim()).unwrap_or_default();
-            let deal = ctx
-                .hubspot()?
-                .get_object("deals", &task.object_id, &DEAL_PROPS)
-                .await?;
             let url = safe_url(&task.hubspot_url);
             let mut warnings = read.warnings.clone();
 
             // --- 取引の値
             let plan = prop(&deal, "contract_plan");
             let amount = prop(&deal, "amount");
-            let start = prop(&deal, "contract_start_date");
             let period = prop(&deal, "contract_period");
             for (label, value) in [("プラン", plan), ("金額", amount), ("契約開始日", start)]
             {
@@ -118,7 +130,7 @@ impl Drafter for Handover {
                     warnings.push("コンサル担当（取引の項目 consultant）が空です".into());
                     None
                 }
-                Some(id) => match owner_name(ctx, id).await {
+                Some(id) => match read_owner_label(ctx.hubspot()?, id).await {
                     Ok(name) => Some(name.unwrap_or_else(|| format!("ID {id}"))),
                     Err(e) => {
                         warnings.push(format!("コンサル担当の名前を読めませんでした（{}）", e.0));
@@ -260,22 +272,6 @@ fn body_date(raw: &str, when: &When) -> Option<String> {
         Some(d) => format!("{t}（{d}）"),
         None => t.to_string(),
     })
-}
-
-/// 担当者の名前 (姓 名)。読めなければ `None`
-async fn owner_name(ctx: &DraftCtx, id: &str) -> Result<Option<String>, DraftError> {
-    let v = ctx.hubspot()?.owner_by_id(id, false).await?;
-    let pick = |k: &str| {
-        v.get(k)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_string()
-    };
-    let name = format!("{} {}", pick("lastName"), pick("firstName"))
-        .trim()
-        .to_string();
-    Ok((!name.is_empty()).then_some(name))
 }
 
 fn safe_url(url: &str) -> Option<&str> {
@@ -455,9 +451,9 @@ mod tests {
         assert_eq!(
             fake.calls(),
             vec![
+                "/crm/v3/objects/deals/900".to_string(),
                 "/crm/v4/objects/deals/900/associations/notes".to_string(),
                 "/crm/v3/objects/notes/batch/read".to_string(),
-                "/crm/v3/objects/deals/900".to_string(),
                 "/crm/v3/owners/201".to_string(),
             ]
         );
@@ -506,6 +502,54 @@ mod tests {
         assert_eq!(d.fields[0].current, None);
         assert_eq!(d.fields[1].current, None);
         assert_eq!(d.fields[1].source, "商談メモに日付の文がありません");
+    }
+
+    /// D132: 契約開始日の 180 日前より古いメモは中身を使わない。契約開始日が空なら今日から数える
+    #[tokio::test]
+    async fn 契約開始の180日前より古い商談メモは中身を使わない() {
+        // 商談日は 2026-12-09。読む日は 2026-12-15
+        for (start, used) in [
+            (json!("2027-06-07"), true),
+            (json!("2027-06-08"), false),
+            (Value::Null, true),
+        ] {
+            let props = deal_props(&[("contract_start_date", start.clone())]);
+            let (drafts, _) = build_with(routes(&note_html(&[]), props)).await;
+            let d = &drafts[0];
+            let body = d.body_text.as_deref().unwrap_or_default();
+            assert_eq!(
+                body.contains("応募の母数が足りない"),
+                used,
+                "{start} {body}"
+            );
+            let w = d.warnings.join("／");
+            assert_eq!(
+                w.contains("2026 年 12 月の商談メモしかありません"),
+                !used,
+                "{start} {w}"
+            );
+            if !used {
+                assert!(
+                    body.contains("4. 困りごと：（新しい商談メモなし）"),
+                    "{body}"
+                );
+                assert!(body.contains("2. プランと金額：basic"), "{body}");
+                let shown = serde_json::to_string(d).unwrap();
+                assert!(!shown.contains("物流管理"), "{shown}");
+            }
+        }
+        // 契約開始日が空で、今日から 180 日より前
+        let html = note_html(&[]).replace("2026-12-09", "2025-05-09");
+        let props = deal_props(&[("contract_start_date", Value::Null)]);
+        let (drafts, _) = build_with(vec![
+            notes_assoc("900", &["1"]),
+            notes_batch(&[("1", &html, "2025-05-09T01:00:00Z")]),
+            deal("900", props),
+            owner("201", "担当", "コンサル1"),
+        ])
+        .await;
+        let w = drafts[0].warnings.join("／");
+        assert!(w.contains("2025 年 5 月の商談メモしかありません"), "{w}");
     }
 
     #[tokio::test]
