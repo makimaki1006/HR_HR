@@ -177,7 +177,7 @@ fn github_cfg(api: &str) -> GithubConfig {
         token: "secret-token-value".into(),
         repos: vec!["example-org/automation".into()],
         dispatched: vec![],
-        grace_hours: 2,
+        grace_hours: DEFAULT_GITHUB_GRACE_HOURS,
         minutes_alert: 1_400,
         max_calls: 150,
         api: api.into(),
@@ -219,7 +219,7 @@ fn with_github(g: GithubConfig) -> WatchConfig {
     }
 }
 
-/// 動くはずの時刻を schedule から出し、2 時間たっても動いていないときだけ「止まっている」とする
+/// 動くはずの時刻を schedule から出し、12 時間たっても動いていないときだけ「止まっている」とする
 #[test]
 fn 平日だけ_週1の処理は_動くはずの時刻で見る() {
     let cfg = with_github(github_cfg("https://api.github.com"));
@@ -246,11 +246,11 @@ fn 平日だけ_週1の処理は_動くはずの時刻で見る() {
         state(weekly, "2026-12-09T09:05:00+09:00", monday()),
         WatchState::Stopped
     );
-    // 毎日 7:00: 1 時間 15 分しか過ぎていない朝は待つ。9:15 なら鳴る
+    // 毎日 7:00: 1 時間 15 分しか過ぎていない朝は待つ。19:15 なら鳴る
     let daily = "0 22 * * *";
     let last = "2026-12-20T07:03:00+09:00";
     assert_eq!(state(daily, last, monday()), WatchState::Ok);
-    let later = monday() + chrono::Duration::hours(1);
+    let later = monday() + chrono::Duration::hours(11);
     assert_eq!(state(daily, last, later), WatchState::Stopped);
     let note = judged(&cfg, &wf(&[daily], Some((last, "success"))), later).1;
     assert_eq!(note, "12/21 07:00 に動くはずでしたが、動いていません");
@@ -261,6 +261,22 @@ fn 平日だけ_週1の処理は_動くはずの時刻で見る() {
     );
     // cron を読めなければ「動いている」としない
     assert_eq!(state("bad cron x y z", last, monday()), WatchState::Unseen);
+}
+
+/// 本物で見た形: 夜 0:37 から 2 時間おきに 5 回で、GitHub が 4〜8 時間遅らせる。朝 8:15 にはその夜の分が 1 回も
+/// 動いていないことがあるが、止まってはいない。前の日から止まっていれば、朝に鳴る
+#[test]
+fn 遅れて動く夜の処理を_止まっているとしない() {
+    let cfg = with_github(github_cfg("https://api.github.com"));
+    let nightly = ["37 15,17,19,21,23 * * *"];
+    let morning = |last: &str| judged(&cfg, &wf(&nightly, Some((last, "success"))), now()).0;
+    // 前の日の最後の回 (8:37) が 4〜8 時間遅れて動いたのが、最後の記録
+    for last in ["2026-12-24T12:40:00+09:00", "2026-12-24T16:30:00+09:00"] {
+        assert_eq!(morning(last), WatchState::Ok, "{last}");
+    }
+    // その夜の分が、遅れて動いている
+    assert_eq!(morning("2026-12-25T05:10:00+09:00"), WatchState::Ok);
+    assert_eq!(morning("2026-12-23T16:30:00+09:00"), WatchState::Stopped);
 }
 
 #[test]
@@ -280,6 +296,12 @@ fn 止めてあるものは鳴らさず_自動で止まったものは鳴らす(
     let (state, note) = judged(&cfg, &w, now());
     assert_eq!(state, WatchState::Stopped);
     assert!(note.contains("自動で止めました"));
+    // コメントにして止めた後で GitHub が自動で止めたものは、人が止めたもの
+    w.schedule = Schedule {
+        crons: vec![],
+        commented: true,
+    };
+    assert_eq!(judged(&cfg, &w, now()).0, WatchState::ExpectedOff);
     // 設定に書いた (日付と理由が出る)。ほかの名前には効かない
     let w = wf(&["0 0 * * *"], old);
     assert_eq!(judged(&cfg, &w, now()).0, WatchState::Stopped);
@@ -402,6 +424,11 @@ type Paths = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
 /// 偽の GitHub。本物で見た形: 12/22 の後に 1 回だけ本当に失敗し、12/23 から枠切れで落ち続ける (手順が空)
 async fn fake_github(status: u16) -> (String, Paths) {
+    fake_github_with(status, "failure").await
+}
+
+/// `last` は、最後の実行 (手順が空) の結果
+async fn fake_github_with(status: u16, last: &'static str) -> (String, Paths) {
     use axum::http::{StatusCode, Uri};
     let seen: Paths = Default::default();
     let s1 = seen.clone();
@@ -419,7 +446,7 @@ async fn fake_github(status: u16) -> (String, Paths) {
                 let run = |id: i64| json!({
                     "id": id, "status": "completed",
                     "created_at": format!("2026-12-{:02}T{}:00:00+09:00", if id == 11 { 22 } else { id + 10 }, if id == 11 { "01" } else { "20" }),
-                    "conclusion": if id == 11 { "success" } else { "failure" },
+                    "conclusion": match id { 11 => "success", 14 => last, _ => "failure" },
                     "run_started_at": "2026-12-02T00:00:00Z", "updated_at": "2026-12-02T00:01:01Z"
                 });
                 let runs = |ids: Vec<i64>| json!({"total_count": ids.len(), "workflow_runs": ids.into_iter().map(run).collect::<Vec<_>>()});
@@ -493,6 +520,24 @@ async fn 偽の_github_で枠切れと止めてあるものを分ける() {
         .unwrap()
         .iter()
         .any(|p| p.contains("workflows/3/runs")));
+}
+
+/// 始まる前に取り消された実行 (手順が空) は、枠切れとしない
+#[tokio::test]
+async fn 始まる前に取り消された実行は_枠切れとしない() {
+    let (url, _) = fake_github_with(200, "cancelled").await;
+    let cfg = with_github(github_cfg(&url));
+    let snap = read_github(&reqwest::Client::new(), cfg.github.as_ref().unwrap(), now()).await;
+    let night = snap
+        .workflows
+        .iter()
+        .find(|w| w.name == "夜の更新")
+        .unwrap();
+    let last = night.last.as_ref().unwrap();
+    assert_eq!(last.conclusion.as_deref(), Some("cancelled"));
+    assert!(!last.not_started);
+    // 動くはずの回に成功が無いので「最後の実行が失敗」
+    assert_eq!(judged(&cfg, night, now()).0, WatchState::Failed);
 }
 
 /// 読めなかったときは状態の番号だけを残し、トークンの値は出さない。読む回数の上限も守る

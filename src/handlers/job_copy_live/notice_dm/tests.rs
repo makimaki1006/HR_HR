@@ -3028,3 +3028,64 @@ fn quota_outage_is_told_on_the_first_day_and_then_weekly() {
     assert!(!told("2027-01-04", vec![]));
     assert!(told("2027-01-05", vec![quota()]));
 }
+
+/// 枠が切れる月は実行時間も線を超える。一緒に出ても、毎朝は知らせない。月が変わって超えたら、また知らせる。
+/// 本番の版が古いことも、1 回知らせたら続けては知らせない。
+#[test]
+fn minutes_and_stale_deploy_are_not_told_every_morning() {
+    use crate::flow::watch::{ActionsMinutes, WatchState};
+    let mut before = store::Before::default();
+    let mut told = |on: &str, month: &str, minutes: u32, deploy: Option<&str>| -> String {
+        let mut rows = vec![watch_row(
+            "GitHub Actions",
+            "架空/自動化 夜の更新",
+            WatchState::QuotaOut,
+            Some("2026-12-22T06:00:00+09:00"),
+            Some(1),
+            "",
+        )];
+        rows.extend(deploy.map(|v| {
+            watch_row(
+                crate::flow::watch_deploy::SOURCE,
+                v,
+                WatchState::Stopped,
+                None,
+                Some(0),
+                "12/22 14:00 より後に main に入った版が、本番に出ていません",
+            )
+        }));
+        let mut w = watch_answer(rows);
+        w.actions_minutes = Some(ActionsMinutes {
+            month: month.into(),
+            minutes,
+            alert_at: 1_400,
+            partial: false,
+        });
+        let c = message::compose(
+            d(on),
+            Role::Owner,
+            &[(Kind::Watch, watch_section::read(&w))],
+            &before,
+            "https://app.example.com",
+        );
+        before.seen = c.seen;
+        c.text.map(|t| t.plain()).unwrap_or_default()
+    };
+    let first = told("2026-12-23", "2026-12", 1_500, Some("aaaaaaaa"));
+    assert!(first.contains("無料の枠が切れて"), "{first}");
+    assert!(first.contains("1500 分で、1400 分を超えました"), "{first}");
+    assert!(
+        first.contains(
+            "本番の版「aaaaaaaa」: 12/22 14:00 より後に main に入った版が、本番に出ていません"
+        ),
+        "{first}"
+    );
+    for day in ["2026-12-24", "2026-12-25", "2026-12-28", "2026-12-29"] {
+        assert_eq!(told(day, "2026-12", 1_600, Some("aaaaaaaa")), "", "{day}");
+    }
+    assert!(told("2026-12-30", "2026-12", 1_700, None).contains("1700 分"));
+    // 次の版がまた出なくなったら、その日に知らせる
+    assert!(told("2026-12-31", "2026-12", 1_700, Some("bbbbbbbb")).contains("本番の版"));
+    assert_eq!(told("2027-01-04", "2027-01", 10, Some("bbbbbbbb")), "");
+    assert!(told("2027-01-05", "2027-01", 1_401, None).contains("2027-01 の実行時間が 1401 分"));
+}

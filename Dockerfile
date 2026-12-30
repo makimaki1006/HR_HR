@@ -132,6 +132,19 @@ RUN echo "ca-certificates refresh: ${CA_REFRESH}" && apt-get update && apt-get i
 
 WORKDIR /app
 
+# ハローワークの DB (圧縮で約 310MB)。公開の Release から取る (鍵は要らない)。
+# 起動時に読むのは HELLOWORK_DB_ENABLED=1 のときだけ (既定は読まない)。戻せるように画像には入れておく。
+# 毎回取り直さないよう、実行ファイルや画面の COPY より前に置く。取り直すのは、ここより上が変わったとき・
+# download_db.sh を直したとき・下の 2 つの ARG を変えたときだけ。
+# DB を入れ替えたら DB_VERSION を必ず変える (変えないと、前の DB がキャッシュから入る)。
+ARG DB_VERSION="2.2-pyramid9-force"
+ARG DB_RELEASE_URL="https://github.com/makimaki1006/HR_HR/releases/download/db-v2.0/hellowork.db.gz"
+COPY scripts/download_db.sh scripts/download_db.sh
+RUN chmod +x scripts/download_db.sh && \
+    mkdir -p data && \
+    echo "DB_VERSION=${DB_VERSION}" && \
+    DB_RELEASE_URL="${DB_RELEASE_URL}" scripts/download_db.sh
+
 COPY --from=pdf /usr/local/bin/node /usr/local/bin/node
 COPY --from=pdf /app/node_modules/playwright-core /app/node_modules/playwright-core
 # Playwright は executablePath に絶対パスが要る (PATH を引かない)。起動に使うパスが実在することをビルド時に確かめる
@@ -161,20 +174,6 @@ COPY data/media_engine/ data/media_engine/
 
 # Indeed 採用市場データ（分析層・gz 5.4MB）。起動時に data/indeed_insights.db へ展開する。
 COPY data/indeed_insights.db.gz data/indeed_insights.db.gz
-
-# DB: GitHub Releaseからダウンロード（Git LFS不要）
-# DB_VERSION を変更するとDockerキャッシュが無効化され、最新DBがダウンロードされる
-ARG DB_VERSION="2.2-pyramid9-force"
-ARG DB_RELEASE_URL=""
-ARG GITHUB_TOKEN=""
-ENV GITHUB_TOKEN=${GITHUB_TOKEN}
-COPY scripts/download_db.sh scripts/download_db.sh
-RUN chmod +x scripts/download_db.sh && \
-    mkdir -p data && \
-    echo "DB_VERSION=${DB_VERSION}" && \
-    scripts/download_db.sh
-# トークンをイメージに残さない
-ENV GITHUB_TOKEN=""
 
 EXPOSE 9216
 

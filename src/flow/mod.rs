@@ -29,8 +29,10 @@ pub mod roles;
 pub mod roles_guess;
 pub mod routes;
 pub mod rules;
+pub mod units;
 pub mod watch;
 mod watch_cron;
+pub mod watch_deploy;
 pub mod worker;
 pub mod zoom_meeting;
 

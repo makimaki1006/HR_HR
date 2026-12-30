@@ -17,8 +17,9 @@
 //!   リクロジの毎朝のシートはオーナーだけが見るので、結果もオーナーにだけ出す (管理者の表では隠す)
 //! - GAS: 心拍の口 ([`super::heartbeat`])。名前ごとの「これだけ空いたら止まっている」時間
 //! - GitHub Actions: 読むだけのトークン (`FLOW_GITHUB_READ_TOKEN`) で読む。読む回数に上限を付ける。
-//!   yml の `schedule` から「動くはずだった最後の時刻」を出し、それから 2 時間 (設定) たっても動いていなければ止まっている。
+//!   yml の `schedule` から「動くはずだった最後の時刻」を出し、それから 12 時間 (設定) たっても動いていなければ止まっている。
 //!   朝の知らせは 3 時間以内に読んだ結果だけを使う。非公開リポジトリのその月の実行時間 (1 回ごとに 1 分に切り上げ)
+//! - 本番の版: main の新しい版が 6 時間たっても本番に出ていない ([`super::watch_deploy`])
 //! - HubSpot のワークフロー (成約 → 計上の取引): まだ見張らない (数え方を決めてから)
 //!
 //! トークンの値は、ログにもエラーの文にも出さない (状態の番号だけを出す)。
@@ -66,7 +67,8 @@ pub const ENV_MAC_RANGE: &str = "FLOW_WATCH_MAC_RANGE";
 /// 最後に貼った時刻が、これより古ければ止まっている (時間。仮)
 pub const ENV_MAC_MAX_HOURS: &str = "FLOW_WATCH_MAC_MAX_HOURS";
 
-const DEFAULT_GITHUB_GRACE_HOURS: u32 = 2;
+/// 定期の実行は大きく遅れる (真ん中が 7 時間ほどのものもある) ので、半日待つ
+const DEFAULT_GITHUB_GRACE_HOURS: u32 = 12;
 const DEFAULT_ACTIONS_MINUTES_ALERT: u32 = 1_400;
 const DEFAULT_GITHUB_MAX_CALLS: u32 = 150;
 const DEFAULT_GITHUB_API: &str = "https://api.github.com";
@@ -156,7 +158,7 @@ fn iso(t: DateTime<FixedOffset>) -> String {
 }
 
 /// 止まって何日 (切り捨て)
-fn days_since(from: DateTime<FixedOffset>, now: DateTime<FixedOffset>) -> u32 {
+pub(super) fn days_since(from: DateTime<FixedOffset>, now: DateTime<FixedOffset>) -> u32 {
     (now - from).num_days().max(0) as u32
 }
 
@@ -403,7 +405,7 @@ impl WatchConfig {
 }
 
 /// `持ち主/名前` の形か (英数字・`-`・`_`・`.` だけ)
-fn valid_repo(r: &str) -> bool {
+pub(super) fn valid_repo(r: &str) -> bool {
     let ok = |s: &str| {
         !s.is_empty()
             && s.len() <= 100
@@ -649,7 +651,7 @@ impl GithubSnap {
     }
 }
 
-fn md(t: DateTime<FixedOffset>) -> String {
+pub(super) fn md(t: DateTime<FixedOffset>) -> String {
     t.with_timezone(&jst()).format("%m/%d %H:%M").to_string()
 }
 
@@ -676,16 +678,7 @@ fn judge(
         .dispatched
         .iter()
         .find(|i| i.name == w.file || i.name == key);
-    // 60 日動きが無いと GitHub が自動で止める。だれも止めていないので「止まっている」
-    if w.state == "disabled_inactivity" {
-        return (
-            WatchState::Stopped,
-            last_at,
-            days(last_at),
-            "GitHub が自動で止めました（60 日動きが無いため）".into(),
-        );
-    }
-    if w.state != "active" {
+    if w.state != "active" && w.state != "disabled_inactivity" {
         return (
             WatchState::ExpectedOff,
             last_at,
@@ -693,12 +686,22 @@ fn judge(
             "GitHub の画面で止めてあります".into(),
         );
     }
+    // コメントにして止めた後で GitHub が自動で止めたものも、人が止めたもの
     if w.schedule.crons.is_empty() && interval.is_none() {
         return (
             WatchState::ExpectedOff,
             last_at,
             None,
             "定期の設定をコメントにして止めてあります".into(),
+        );
+    }
+    // 60 日動きが無いと GitHub が自動で止める。だれも止めていないので「止まっている」
+    if w.state == "disabled_inactivity" {
+        return (
+            WatchState::Stopped,
+            last_at,
+            days(last_at),
+            "GitHub が自動で止めました（60 日動きが無いため）".into(),
         );
     }
     let due = match last_due(
@@ -877,11 +880,12 @@ impl Gh<'_> {
         Ok(v["workflow_runs"].get(0).cloned())
     }
 
-    /// 仕事が 1 つも始まらずに落ちた実行か (飛ばした仕事は数えない。仕事の一覧が空なら、枠切れとは決めない)
+    /// 仕事が 1 つも始まらずに落ちた実行か (始まる前に取り消された実行は、人や重なりの整理によるので数えない。
+    /// 飛ばした仕事は数えない。仕事の一覧が空なら、枠切れとは決めない)
     async fn not_started(&mut self, repo: &str, run: &Value) -> Result<bool, String> {
         if !matches!(
             run["conclusion"].as_str(),
-            Some("failure" | "startup_failure" | "cancelled")
+            Some("failure" | "startup_failure")
         ) {
             return Ok(false);
         }
@@ -923,6 +927,10 @@ impl Gh<'_> {
             ))
             .await?;
         let mut runs: Vec<Value> = v["workflow_runs"].as_array().cloned().unwrap_or_default();
+        // 100 件より多いときは、一番古い実行がすでに枠切れなら、始まりは分からない
+        let cut = v["total_count"].as_u64().unwrap_or(0) > runs.len() as u64;
+        // 取り消された実行は、枠切れかどうかの手がかりにならない
+        runs.retain(|r| r["conclusion"] != "cancelled");
         runs.reverse();
         let (mut lo, mut hi) = (0, runs.len());
         while lo < hi {
@@ -934,8 +942,6 @@ impl Gh<'_> {
             }
         }
         let at = |i: usize| runs.get(i).and_then(|r| time_of(r, "created_at"));
-        // 100 件より多いときは、一番古い実行がすでに枠切れなら、始まりは分からない
-        let cut = v["total_count"].as_u64().unwrap_or(0) > runs.len() as u64;
         let since = if lo == 0 && cut { None } else { at(lo) };
         let real = lo.checked_sub(1).and_then(at).or(success);
         Ok((since, real))
@@ -968,7 +974,7 @@ impl Gh<'_> {
     }
 }
 
-fn time_of(v: &Value, key: &str) -> Option<DateTime<FixedOffset>> {
+pub(super) fn time_of(v: &Value, key: &str) -> Option<DateTime<FixedOffset>> {
     v.get(key)
         .and_then(Value::as_str)
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
@@ -1303,7 +1309,9 @@ pub async fn check(
         let (days, yearly) = super::worker::FlowState::effective(&s).holiday_set();
         BusinessCalendar::new(days, yearly)
     };
-    let (github, mac, (beats, records_read), cal) = tokio::join!(github, mac, beats, cal);
+    let deploy = super::watch_deploy::check(now);
+    let (github, mac, (beats, records_read), cal, deploy) =
+        tokio::join!(github, mac, beats, cal, deploy);
     compose(
         &cfg,
         &Seen {
@@ -1312,6 +1320,7 @@ pub async fn check(
             records_read,
             github,
             mac,
+            deploy,
         },
         owner,
         now,
@@ -1328,6 +1337,8 @@ pub struct Seen {
     pub records_read: bool,
     pub github: Option<GithubSnap>,
     pub mac: Option<Result<String, String>>,
+    /// 本番の版が古いときの行
+    pub deploy: Option<WatchRow>,
 }
 
 /// 読んだものから応答を組み立てる (純粋な計算)
@@ -1339,6 +1350,7 @@ pub fn compose(
     cal: &BusinessCalendar,
 ) -> WatchResponse {
     let mut rows = bg_rows(&seen.tasks, now);
+    rows.extend(seen.deploy.clone());
     let mut hidden = 0;
     if owner {
         let mut m = mac_row(cfg.mac.as_ref(), seen.mac.as_ref(), now);

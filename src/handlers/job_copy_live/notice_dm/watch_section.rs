@@ -1,13 +1,15 @@
 //! 朝の知らせの「止まっているもの」の欄 (2-14)。オーナーにだけ出す。
 //!
 //! 中身は [`crate::flow::watch`] が作る。ここでは知らせの 1 欄の形にするだけ。
-//! - 止まっている・最後の実行が失敗・その月の Actions の実行時間が線を超えた → 項目
-//! - 無料の枠が切れて動いていない → 始まった日と、そのあとは週 1 回だけ
+//! - 止まっている・最後の実行が失敗 → 項目
+//! - 無料の枠が切れて動いていない・その月の Actions の実行時間が線を超えた・本番の版が古い
+//!   → 始まった日と、そのあとは週 1 回だけ
 //! - 見られなかった → 「…は読めませんでした」の行
 //! - 設定が無くて見張れていないもの → 何かを知らせる日だけ 1 行添える (毎日それだけで知らせない)
 //! - 止めてあると分かっているもの・動いているもの → 出さない
 use super::Read;
 use crate::flow::watch::{WatchResponse, WatchState};
+use crate::flow::watch_deploy;
 use chrono::{DateTime, FixedOffset};
 use std::collections::BTreeMap;
 
@@ -47,6 +49,12 @@ pub(super) fn read(w: &WatchResponse) -> Read {
     for r in &w.rows {
         let name = esc(&format!("{}「{}」", r.source, r.name));
         match r.state {
+            WatchState::Stopped if r.source == watch_deploy::SOURCE => {
+                weekly.insert(
+                    format!("deploy:{}", r.name),
+                    format!("• {name}: {}", esc(&r.note)),
+                );
+            }
             WatchState::Stopped => items.push(format!(
                 "• {name}: 止まっています。最後に動いたのは {}（{} 日前）。{}",
                 when(&r.last_at),
@@ -77,17 +85,21 @@ pub(super) fn read(w: &WatchResponse) -> Read {
     }
     if let Some(m) = &w.actions_minutes {
         if m.minutes > m.alert_at {
-            items.push(format!(
-                "• GitHub Actions の {} の実行時間が {} 分{}で、{} 分を超えました",
-                m.month,
-                m.minutes,
-                if m.partial {
-                    "以上（途中まで）"
-                } else {
-                    ""
-                },
-                m.alert_at
-            ));
+            // 枠が切れる月は必ず超えるので、毎日は並べない。鍵に月を入れ、次の月に超えたら初めてとする
+            weekly.insert(
+                format!("minutes:{}", m.month),
+                format!(
+                    "• GitHub Actions の {} の実行時間が {} 分{}で、{} 分を超えました",
+                    m.month,
+                    m.minutes,
+                    if m.partial {
+                        "以上（途中まで）"
+                    } else {
+                        ""
+                    },
+                    m.alert_at
+                ),
+            );
         } else if m.partial {
             gaps.push(format!(
                 "GitHub Actions の {} の実行時間（途中まで数えて {} 分）",
