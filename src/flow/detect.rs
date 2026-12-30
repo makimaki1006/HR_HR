@@ -165,7 +165,7 @@ pub struct FlowRecord {
 }
 
 impl FlowRecord {
-    fn prop(&self, name: &str) -> Option<&str> {
+    pub(crate) fn prop(&self, name: &str) -> Option<&str> {
         self.props
             .get(name)
             .map(|s| s.trim())

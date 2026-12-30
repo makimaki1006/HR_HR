@@ -1,48 +1,42 @@
 //! 下書きの API。どれもテスターと管理者だけ (設定は管理者だけ)。書き込みは CSRF を確かめる。
 //!
-//! - `GET /api/flow/tasks/{key}/draft?fresh=1`: 下書き (30 分覚えて共有する)
+//! - `GET /api/flow/tasks/{key}/draft?fresh=1`: 下書き (30 分覚えて共有する)。担当でない人には、担当だけのものを外して返す
+//! - `GET /api/flow/tasks/{key}/draft/file`: 下書きに付いたファイルのダウンロード
 //! - `POST /api/flow/tasks/{key}/draft/act`: 覚えている下書きの「書く・送る」を、押した人の名前で一度だけ実行する
+//! - `POST /api/flow/tasks/{key}/draft/settle`: 「分からない」の結果を、管理者が確かめて入れる
 //! - `PUT /api/flow/records/{deal_id}/{kind}`: HR_HR 側の記録
 //! - `GET /api/flow/draft-settings`・`PUT /api/flow/draft-settings/{key}`: 部品の設定
 //!
 //! ## 押したときの順番
-//! 1. 覚えている下書きと、見ていた下書きが同じか (違えば何もしない)
+//! 1. 担当か管理者か ([`access`])。覚えている下書きと見ていた下書きが同じで、期限 (30 分) が切れていないか
 //! 2. スイッチが `button` か。下書きに入っている値だけでなく、環境変数もここで読み直す
 //! 3. 予約 ([`actions::once`])。前に実行していれば、その結果を返す
 //! 4. HubSpot なら今の値を読み直し、下書きを作ったときと違えば書かない → CRM の書き込みの経路で書く
 //! 5. 結果を残し、覚えている下書きを捨てる
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{routing, Extension, Json, Router};
-use chrono::{SecondsFormat, Utc};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tower_sessions::Session;
 
+use super::access::{self, Viewer};
+use super::build::{Drafts, PREBUILD_CALLS};
 use super::settings::{self, SettingSpec, DRAFT_CACHE_MINUTES};
 use super::switch::FlowSwitchMode;
 use super::*;
 use crate::crm::rbac::{self, CrmAccess};
-use crate::flow::actions::{self, ActionId};
-use crate::flow::detect::jst;
+use crate::flow::actions::{self, ActionId, ActionKind, What};
 use crate::flow::records::{self, SaveError};
 use crate::flow::worker::FlowState;
 
-/// 部品 1 つが下書きを作るのを待つ最長 (仮)
-const BUILD_LIMIT: Duration = Duration::from_secs(40);
-/// 作れなかった部品があるときに覚える時間 (仮)
-const ERROR_TTL: Duration = Duration::from_secs(60);
-/// 保存された設定を覚える時間
-const SETTINGS_TTL: Duration = Duration::from_secs(60);
-/// 覚える「やること」の数
-const CACHE_MAX: usize = 500;
 /// 押しても書けない項目。取引の担当は、CRM の書き込みの決まり (`STAGE_ONLY_WRITABLE`) と同じく書かない
 const NEVER_WRITE: &[&str] = &["hubspot_owner_id", "pipeline"];
 
@@ -51,22 +45,18 @@ pub(crate) type DealWriter = Arc<
     dyn Fn(Session, Arc<AppState>, String, Bytes) -> DraftFuture<'static, Response> + Send + Sync,
 >;
 
-/// 覚えている下書き (作った時刻・覚える時間・中身)
-type Entry = Option<(Instant, Duration, FlowDraftResponse)>;
-
 struct Ctx {
     access: CrmAccess,
     flow: Arc<FlowState>,
     writer: DealWriter,
-    /// 「やること」ごとに 1 つ。鍵を持ったまま作るので、同時に開いても 1 回しか作らない
-    cache: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Entry>>>>,
-    settings: tokio::sync::Mutex<Option<(Instant, Arc<BTreeMap<String, Value>>)>>,
+    drafts: Arc<Drafts>,
 }
 
 pub fn router(access: CrmAccess) -> Router<Arc<AppState>> {
     router_with(
         access,
         FlowState::global(),
+        Drafts::global(),
         Arc::new(|s, st, id, b| Box::pin(crate::crm::write::patch_deal_for_flow(s, st, id, b))),
     )
 }
@@ -74,11 +64,14 @@ pub fn router(access: CrmAccess) -> Router<Arc<AppState>> {
 pub(crate) fn router_with(
     access: CrmAccess,
     flow: Arc<FlowState>,
+    drafts: Arc<Drafts>,
     writer: DealWriter,
 ) -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/flow/tasks/{key}/draft", routing::get(get_draft))
         .route("/api/flow/tasks/{key}/draft/act", routing::post(act))
+        .route("/api/flow/tasks/{key}/draft/settle", routing::post(settle))
+        .route("/api/flow/tasks/{key}/draft/file", routing::get(file))
         .route(
             "/api/flow/records/{deal_id}/{kind}",
             routing::put(put_record),
@@ -89,8 +82,7 @@ pub(crate) fn router_with(
             access,
             flow,
             writer,
-            cache: Mutex::default(),
-            settings: tokio::sync::Mutex::default(),
+            drafts,
         })))
 }
 
@@ -107,21 +99,21 @@ fn err(status: StatusCode, code: &str, message: &str) -> Response {
         .into_response()
 }
 
-/// テスターか管理者。`admin_only` なら管理者だけ。返すのはメール
+/// テスターか管理者。`admin_only` なら管理者だけ
 #[allow(clippy::result_large_err)]
 async fn who(
     session: &Session,
     state: &Arc<AppState>,
     ctx: &Ctx,
     admin_only: bool,
-) -> Result<String, Response> {
+) -> Result<Viewer, Response> {
     let p = rbac::authorize(session, state, &ctx.access, None)
         .await
         .map_err(IntoResponse::into_response)?;
     let email = p.email.clone().unwrap_or_default();
     let admin = p.role.is_some_and(|r| r.is_admin());
     if admin || (!admin_only && state.config.consulting_testers.contains(&email)) {
-        return Ok(email);
+        return Ok(Viewer { email, admin });
     }
     Err(if admin_only {
         err(StatusCode::FORBIDDEN, "forbidden", "管理者だけが使えます")
@@ -196,122 +188,8 @@ fn task_of(ctx: &Ctx, key: &str) -> Result<FlowTask, Response> {
 }
 
 // ---------------------------------------------------------------------------
-// 下書きを作る
+// 下書き
 // ---------------------------------------------------------------------------
-
-impl Ctx {
-    fn slot(&self, key: &str) -> Arc<tokio::sync::Mutex<Entry>> {
-        let mut g = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if g.len() >= CACHE_MAX && !g.contains_key(key) {
-            // 使っていないものだけ捨てる (作っている途中のものは残す)
-            g.retain(|_, v| Arc::strong_count(v) > 1);
-        }
-        g.entry(key.to_string()).or_default().clone()
-    }
-
-    /// 管理者が保存した設定 (60 秒覚える)。読めなければ前の値、それも無ければ既定
-    async fn stored(&self, audit: Option<&AuditDb>) -> Arc<BTreeMap<String, Value>> {
-        let mut g = self.settings.lock().await;
-        if let Some((_, v)) = g.as_ref().filter(|(at, _)| at.elapsed() < SETTINGS_TTL) {
-            return v.clone();
-        }
-        let loaded = match audit {
-            Some(a) => settings::load(a).await.ok(),
-            None => None,
-        };
-        match loaded {
-            Some(v) => {
-                let v = Arc::new(v);
-                *g = Some((Instant::now(), v.clone()));
-                v
-            }
-            None => g.as_ref().map(|(_, v)| v.clone()).unwrap_or_default(),
-        }
-    }
-
-    async fn draft_ctx(&self, state: &Arc<AppState>, task: &FlowTask) -> DraftCtx {
-        let audit = state.audit.clone();
-        let now = Utc::now();
-        let (mut done, mut own) = (vec![], vec![]);
-        if let Some(a) = &audit {
-            match actions::load(a, &task.key, now).await {
-                Ok(v) => done = v,
-                Err(_) => tracing::warn!("flow: 押した動きの記録を読めませんでした"),
-            }
-            if task.object_type == crate::flow::FlowObjectType::Deal && !task.object_id.is_empty() {
-                match records::of_deal(a, &task.object_id).await {
-                    Ok(v) => own = v,
-                    Err(_) => tracing::warn!("flow: HR_HR 側の記録を読めませんでした"),
-                }
-            }
-        }
-        DraftCtx {
-            state: state.clone(),
-            hubspot: state.crm_hubspot(),
-            stored_settings: self.stored(audit.as_ref()).await,
-            audit,
-            now: now.with_timezone(&jst()),
-            actions: done,
-            records: own,
-            unread: false,
-        }
-    }
-
-    async fn build(&self, state: &Arc<AppState>, task: &FlowTask) -> (Duration, FlowDraftResponse) {
-        let dc = self.draft_ctx(state, task).await;
-        let built_at = dc.now.to_rfc3339_opts(SecondsFormat::Millis, false);
-        let groups = futures::future::join_all(for_junction(&task.junction).map(|d| {
-            let (dc, built_at) = (&dc, &built_at);
-            async move {
-                let mut g = FlowDraftGroup {
-                    drafter: d.id().into(),
-                    label: d.label().into(),
-                    actions: dc
-                        .actions
-                        .iter()
-                        .filter(|a| a.drafter == d.id())
-                        .cloned()
-                        .collect(),
-                    ..Default::default()
-                };
-                match tokio::time::timeout(BUILD_LIMIT, d.build(task, dc)).await {
-                    Ok(Ok(mut drafts)) => {
-                        for x in &mut drafts {
-                            x.built_at = built_at.clone();
-                        }
-                        g.drafts = drafts;
-                    }
-                    Ok(Err(DraftError(m))) => g.error = Some(m),
-                    Err(_) => {
-                        g.error = Some(
-                            "時間内に作れませんでした。少し待ってから作り直してください".into(),
-                        )
-                    }
-                }
-                g
-            }
-        }))
-        .await;
-        let ttl = if groups.iter().any(|g| g.error.is_some()) {
-            ERROR_TTL
-        } else {
-            let m = dc.setting(&DRAFT_CACHE_MINUTES).as_u64().unwrap_or(30);
-            Duration::from_secs(m * 60)
-        };
-        (
-            ttl,
-            FlowDraftResponse {
-                key: task.key.clone(),
-                built_at,
-                groups,
-                records: dc.records,
-                problems: vec![],
-                viewer_is_owner: true,
-                viewer_can_settle: false,
-            },
-        )
-    }
-}
 
 #[derive(Deserialize)]
 struct DraftQuery {
@@ -325,23 +203,98 @@ async fn get_draft(
     Path(key): Path<String>,
     Query(q): Query<DraftQuery>,
 ) -> Response {
-    if let Err(r) = who(&session, &state, &ctx, false).await {
-        return r;
-    }
+    let v = match who(&session, &state, &ctx, false).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let task = match task_of(&ctx, &key) {
         Ok(t) => t,
         Err(r) => return r,
     };
-    let slot = ctx.slot(&key);
-    let mut entry = slot.lock().await;
-    if q.fresh.as_deref() != Some("1") {
-        if let Some((_, _, body)) = entry.as_ref().filter(|(at, ttl, _)| at.elapsed() < *ttl) {
-            return ok(body);
-        }
+    let owner = access::is_owner(&state, &ctx.flow, &task, &v).await;
+    let body = ctx
+        .drafts
+        .get(&state, &task, q.fresh.as_deref() == Some("1"))
+        .await;
+    ok(access::view(body, owner, v.admin))
+}
+
+fn draft_changed() -> Response {
+    err(
+        StatusCode::CONFLICT,
+        "draft_changed",
+        "見ていた下書きは作り直されたか、古くなっています。今の下書きを確かめてからもう一度押してください。何も変わっていません",
+    )
+}
+
+/// 見ていた下書き (作り直されていたら・期限が切れていたら None)
+async fn shown(ctx: &Ctx, key: &str, drafter: &str, id: &str, built_at: &str) -> Option<FlowDraft> {
+    let slot = ctx.drafts.slot(key);
+    let g = slot.lock().await;
+    let e = g.as_ref().filter(|e| e.pressable())?;
+    let group = e.body.groups.iter().find(|g| g.drafter == drafter)?;
+    let d = group.drafts.iter().find(|d| d.id == id)?;
+    (d.built_at == built_at).then(|| d.clone())
+}
+
+#[derive(Deserialize)]
+struct FileQuery {
+    drafter: String,
+    draft_id: String,
+    name: String,
+    built_at: String,
+}
+
+async fn file(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    Path(key): Path<String>,
+    Query(q): Query<FileQuery>,
+) -> Response {
+    let v = match who(&session, &state, &ctx, false).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let task = match task_of(&ctx, &key) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let owner = access::is_owner(&state, &ctx.flow, &task, &v).await;
+    let Some(d) = shown(&ctx, &key, &q.drafter, &q.draft_id, &q.built_at).await else {
+        return draft_changed();
+    };
+    if !owner && d.audience != FlowAudience::All {
+        return owner_only();
     }
-    let (ttl, body) = ctx.build(&state, &task).await;
-    *entry = Some((Instant::now(), ttl, body.clone()));
-    ok(body)
+    let Some(f) = d.files.iter().find(|f| f.name == q.name) else {
+        return err(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "そのファイルはありません",
+        );
+    };
+    let headers = [
+        (header::CACHE_CONTROL, "no-store".to_string()),
+        (header::CONTENT_TYPE, f.kind.spec().1.to_string()),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        (
+            header::CONTENT_DISPOSITION,
+            format!(
+                "attachment; filename*=UTF-8''{}",
+                urlencoding::encode(&f.name)
+            ),
+        ),
+    ];
+    (headers, f.content().to_vec()).into_response()
+}
+
+fn owner_only() -> Response {
+    err(
+        StatusCode::FORBIDDEN,
+        "owner_only",
+        "担当の人だけが使えます。何も変わっていません",
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -371,8 +324,8 @@ pub(crate) fn writable(items: &[WouldWrite]) -> Result<(), &'static str> {
         if NEVER_WRITE.contains(&w.property.as_str()) {
             return Err("この項目はこの画面から書けません。HubSpot の取引を開いて直してください");
         }
-        if w.property == "dealstage" && w.pipeline_id.is_none() {
-            return Err("移す先のパイプラインが分かりません");
+        if w.property == "dealstage" && (w.pipeline_id.is_none() || w.from.is_none()) {
+            return Err("今のステージか、移す先のパイプラインが分かりません");
         }
     }
     Ok(())
@@ -388,7 +341,7 @@ async fn act(
     if let Err(r) = csrf(&request) {
         return r;
     }
-    let by = match who(&session, &state, &ctx, false).await {
+    let v = match who(&session, &state, &ctx, false).await {
         Ok(w) => w,
         Err(r) => return r,
     };
@@ -403,13 +356,15 @@ async fn act(
             "いまは押した記録を残せないので、実行できません。何も変わっていません",
         );
     };
-    let slot = ctx.slot(&key);
-    let shown = slot.lock().await.as_ref().and_then(|(_, _, b)| {
-        let g = b.groups.iter().find(|g| g.drafter == req.drafter)?;
-        let d = g.drafts.iter().find(|d| d.id == req.draft_id)?;
-        (d.built_at == req.built_at).then(|| d.clone())
-    });
-    let Some(draft) = shown else {
+    let task = match task_of(&ctx, &key) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    if !access::is_owner(&state, &ctx.flow, &task, &v).await {
+        return owner_only();
+    }
+    let by = v.email;
+    let Some(draft) = shown(&ctx, &key, &req.drafter, &req.draft_id, &req.built_at).await else {
         // 先に押した人がいて作り直された場合は、その結果を返す
         return match actions::load(&audit, &key, Utc::now()).await {
             Ok(v) => match v.into_iter().find(|a| {
@@ -421,11 +376,7 @@ async fn act(
                     action,
                     already: true,
                 }),
-                None => err(
-                    StatusCode::CONFLICT,
-                    "draft_changed",
-                    "見ていた下書きは作り直されています。今の下書きを確かめてから押してください。何も変わっていません",
-                ),
+                None => draft_changed(),
             },
             Err(_) => err(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -433,10 +384,6 @@ async fn act(
                 "いまは押した記録を読めません。何も変わっていません",
             ),
         };
-    };
-    let task = match task_of(&ctx, &key) {
-        Ok(t) => t,
-        Err(r) => return r,
     };
     // 下書きの中の値と環境変数の両方が、いま「人が押す」になっているときだけ
     let open = draft.switch.as_ref().is_some_and(|s| {
@@ -460,8 +407,15 @@ async fn act(
             if let Err(m) = writable(&items) {
                 return bad(m);
             }
+            let what = What {
+                kind: ActionKind::Write,
+                choice: req.choice.zip(items.first()).map(|(i, w)| {
+                    let to = w.to_text.as_deref().unwrap_or(&w.to);
+                    (i, format!("{}: {to}", w.label))
+                }),
+            };
             let writer = ctx.writer.clone();
-            actions::once_with_op(&audit, &id, &by, move |op| {
+            actions::once_with_op(&audit, &id, &by, what, move |op| {
                 write_deal(state, session, writer, items, op)
             })
             .await
@@ -476,15 +430,24 @@ async fn act(
             let Some(d) = for_junction(&task.junction).find(|d| d.id() == req.drafter) else {
                 return bad("この下書きを作った部品がありません");
             };
-            let dc = ctx.draft_ctx(&state, &task).await;
-            actions::once(&audit, &id, &by, move || async move {
+            let what = What {
+                kind: ActionKind::Send,
+                choice: req
+                    .choice
+                    .map(|i| (i, format!("{}: {}", item.to, item.summary))),
+            };
+            let dc = ctx
+                .drafts
+                .draft_ctx(&state, &task, state.crm_hubspot())
+                .await;
+            actions::once(&audit, &id, &by, what, move || async move {
                 d.send(&task, &draft, &item, &dc).await
             })
             .await
         }
         _ => return bad("この下書きに押すものはありません"),
     };
-    *slot.lock().await = None;
+    ctx.drafts.forget([&key]).await;
     match result {
         Ok(r) => {
             tracing::info!(
@@ -544,7 +507,9 @@ async fn write_deal(
     let mut body = json!({ "operation_id": operation_id, "base": {}, "set": {} });
     for w in &items {
         if w.property == "dealstage" {
-            body["stage"] = json!({ "pipeline_id": w.pipeline_id, "stage_id": w.to });
+            body["stage"] = json!({
+                "pipeline_id": w.pipeline_id, "stage_id": w.to, "from_stage_id": w.from,
+            });
         } else {
             body["base"][&w.property] = json!(w.from);
             body["set"][&w.property] = if w.to.is_empty() {
@@ -598,6 +563,54 @@ fn crm_outcome(status: u16, v: &Value) -> SendOutcome {
     }
 }
 
+/// 「分からない」の結果を入れる (管理者だけ)
+async fn settle(
+    State(state): State<Arc<AppState>>,
+    Extension(ctx): Extension<Arc<Ctx>>,
+    session: Session,
+    Path(key): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    if let Err(r) = csrf(&request) {
+        return r;
+    }
+    let v = match who(&session, &state, &ctx, true).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let req: FlowSettleRequest = match read_json(request).await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let Some(audit) = state.audit.clone() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "audit_unavailable",
+            "いまは結果を残せません。何も変わっていません",
+        );
+    };
+    let id = ActionId::new(&key, &req.drafter, &req.draft_id);
+    let who = records::Who::of(&session, &v.email).await;
+    let r = actions::settle(&audit, &id, req.done, &req.result, &who, Utc::now()).await;
+    ctx.drafts.forget([&key]).await;
+    match r {
+        Ok(Some(action)) => ok(actions::FlowActResponse {
+            action,
+            already: false,
+        }),
+        Ok(None) => err(
+            StatusCode::CONFLICT,
+            "not_unknown",
+            "いまは結果を入れられません（もう結果が出ているか、HubSpot への書き込みの記録で決まるのを待っています）。何も変わっていません",
+        ),
+        Err(_) => err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "save_failed",
+            "結果を残せませんでした。開き直して確かめてください",
+        ),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 記録
 // ---------------------------------------------------------------------------
@@ -608,6 +621,92 @@ struct RecordBody {
     value: String,
     #[serde(default)]
     sub_id: String,
+    /// 画面で見ていた値 (無ければ空)。今の値と違えば書かずに 409
+    #[serde(default)]
+    base: Option<String>,
+}
+
+/// 記録を入れてよいか。取引が HubSpot にあり、見ている人が担当 (取引の担当・コンサル担当・この取引の「やること」の担当)
+/// か管理者で、求人ごとの記録なら、その求人がこの取引に結び付いているとき
+#[allow(clippy::result_large_err)]
+async fn may_record(
+    state: &Arc<AppState>,
+    ctx: &Ctx,
+    v: &Viewer,
+    deal_id: &str,
+    sub_id: &str,
+) -> Result<(), Response> {
+    let unreadable = |e: &HubSpotError| {
+        tracing::warn!(
+            error_kind = e.error_kind(),
+            "flow: 記録の前の確認で HubSpot を読めませんでした"
+        );
+        err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "hubspot_unavailable",
+            "HubSpot で取引を確かめられなかったので、残していません。少し待ってからもう一度押してください",
+        )
+    };
+    let Some(client) = state.crm_hubspot() else {
+        return Err(unreadable(&HubSpotError::NotConfigured));
+    };
+    let deal = match client
+        .get_object("deals", deal_id, &["hubspot_owner_id"])
+        .await
+    {
+        Ok(d) => d,
+        Err(HubSpotError::NotFound) => {
+            return Err(err(
+                StatusCode::NOT_FOUND,
+                "deal_not_found",
+                "HubSpot にこの取引がありません。何も変わっていません",
+            ))
+        }
+        Err(e) => return Err(unreadable(&e)),
+    };
+    let snap = ctx.flow.snapshot();
+    let me = |e: Option<&str>| e.is_some_and(|e| e.trim().eq_ignore_ascii_case(v.email.trim()));
+    let owner = deal
+        .properties
+        .get("hubspot_owner_id")
+        .and_then(Option::as_deref)
+        .and_then(|id| snap.owner_emails.get(id));
+    let mut allowed = v.admin || me(owner.map(String::as_str));
+    if !allowed {
+        for t in snap
+            .tasks
+            .iter()
+            .filter(|t| super::build::is_deal(t) && t.object_id == deal_id)
+        {
+            if access::is_owner(state, &ctx.flow, t, v).await {
+                allowed = true;
+                break;
+            }
+        }
+    }
+    if !allowed {
+        allowed = access::consultant_of(state, deal_id, &v.email).await;
+    }
+    if !allowed {
+        return Err(owner_only());
+    }
+    if !sub_id.is_empty() {
+        let linked = client
+            .batch_association_ids_complete("deals", "0-420", &[deal_id.to_string()])
+            .await
+            .map_err(|e| unreadable(&e))?;
+        if !linked
+            .get(deal_id)
+            .is_some_and(|l| l.iter().any(|x| x == sub_id))
+        {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                "この求人は、この取引に結び付いていません。何も変わっていません",
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn put_record(
@@ -620,7 +719,7 @@ async fn put_record(
     if let Err(r) = csrf(&request) {
         return r;
     }
-    let email = match who(&session, &state, &ctx, false).await {
+    let v = match who(&session, &state, &ctx, false).await {
         Ok(w) => w,
         Err(r) => return r,
     };
@@ -638,25 +737,44 @@ async fn put_record(
     let Some(audit) = state.audit.clone() else {
         return unavailable();
     };
-    let who = records::Who::of(&session, &email).await;
-    match records::save(&audit, &deal_id, &kind, &body.sub_id, &body.value, &who).await {
+    if let Err(SaveError::Invalid(m)) =
+        records::validate(&deal_id, &kind, &body.sub_id, &body.value)
+    {
+        return err(StatusCode::BAD_REQUEST, "invalid", &m);
+    }
+    if let Err(r) = may_record(&state, &ctx, &v, &deal_id, &body.sub_id).await {
+        return r;
+    }
+    let who = records::Who::of(&session, &v.email).await;
+    let saved = records::save(
+        &audit,
+        &deal_id,
+        &kind,
+        &body.sub_id,
+        &body.value,
+        body.base.as_deref(),
+        &who,
+    )
+    .await;
+    match saved {
         Ok(()) => {
             // この取引の「やること」の下書きは、次に開いたときに作り直す
-            let slots: Vec<_> = {
-                let g = ctx.cache.lock().unwrap_or_else(|e| e.into_inner());
-                ctx.flow
-                    .snapshot()
-                    .tasks
-                    .iter()
-                    .filter(|t| t.object_id == deal_id)
-                    .filter_map(|t| g.get(&t.key).cloned())
-                    .collect()
-            };
-            for s in slots {
-                *s.lock().await = None;
-            }
+            let tasks = ctx.flow.snapshot().tasks;
+            ctx.drafts
+                .forget(
+                    tasks
+                        .iter()
+                        .filter(|t| t.object_id == deal_id)
+                        .map(|t| &t.key),
+                )
+                .await;
             ok(json!({ "ok": true }))
         }
+        Err(SaveError::Conflict) => err(
+            StatusCode::CONFLICT,
+            "record_changed",
+            "見ていた後で、ほかの人がこの記録を変えています。今の値を確かめてからもう一度入れてください。何も変わっていません",
+        ),
         Err(SaveError::Invalid(m)) => err(StatusCode::BAD_REQUEST, "invalid", &m),
         Err(SaveError::Unavailable(_)) => unavailable(),
     }
@@ -668,7 +786,10 @@ async fn put_record(
 
 /// 部品が出している設定の全部 (同じキーは 1 つにまとめる)
 fn specs() -> BTreeMap<&'static str, &'static SettingSpec> {
-    let mut out = BTreeMap::from([(DRAFT_CACHE_MINUTES.key, &DRAFT_CACHE_MINUTES)]);
+    let mut out = BTreeMap::from([
+        (DRAFT_CACHE_MINUTES.key, &DRAFT_CACHE_MINUTES),
+        (PREBUILD_CALLS.key, &PREBUILD_CALLS),
+    ]);
     for s in all().iter().flat_map(|d| d.settings()) {
         out.entry(s.key).or_insert(s);
     }
@@ -683,7 +804,7 @@ async fn get_settings(
     if let Err(r) = who(&session, &state, &ctx, true).await {
         return r;
     }
-    let stored = ctx.stored(state.audit.as_ref()).await;
+    let stored = ctx.drafts.stored(state.audit.as_ref()).await;
     let list: Vec<Value> = specs()
         .values()
         .map(|s| {
@@ -716,7 +837,7 @@ async fn put_setting(
         return r;
     }
     let by = match who(&session, &state, &ctx, true).await {
-        Ok(w) => w,
+        Ok(w) => w.email,
         Err(r) => return r,
     };
     let body: SettingBody = match read_json(request).await {
@@ -745,7 +866,6 @@ async fn put_setting(
         );
     }
     // 次に読むときに保存した値を使う。覚えている下書きも作り直す
-    *ctx.settings.lock().await = None;
-    ctx.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    ctx.drafts.settings_changed().await;
     ok(json!({ "ok": true }))
 }

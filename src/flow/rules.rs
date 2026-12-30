@@ -668,6 +668,10 @@ impl ResolvedRule {
         out.insert(o.pipeline_property().into());
         out.insert(o.stage_property().into());
         out.extend(o.title_property().map(String::from));
+        if o == ObjectKind::Deal {
+            // 下書きを見せてよい人 (取引の担当) を決めるため
+            out.insert("hubspot_owner_id".into());
+        }
         for (_, s) in self.stages.iter().chain(&self.entered_stages) {
             out.insert(format!("hs_v2_date_entered_{s}"));
         }
@@ -696,13 +700,26 @@ impl ResolvedRule {
         out.into_iter().collect()
     }
 
-    /// HR_HR 側の記録 (`record:...`) を日付の元か条件に使うか
+    /// HR_HR 側の記録 (`record:...`) を日付の元・条件・期限のどれかに使うか
     pub fn uses_records(&self) -> bool {
-        let r = |p: &str| super::records::is_record_property(p);
-        self.record_dated()
-            || self.rule.start_fallback_property.as_deref().is_some_and(r)
+        self.uses_property(super::records::is_record_property)
+    }
+
+    /// 求人ごとの記録 (`record:prepublish_ok` など) を使うか
+    pub fn uses_listing_records(&self) -> bool {
+        self.uses_property(|p| {
+            p.strip_prefix(super::records::PREFIX)
+                .and_then(super::records::kind)
+                .is_some_and(|k| k.per_listing)
+        })
+    }
+
+    fn uses_property(&self, r: impl Fn(&str) -> bool) -> bool {
+        matches!(self.rule.date_source(), Some(DateSource::Property { property }) if r(&property))
+            || self.rule.due.property.as_deref().is_some_and(&r)
+            || self.rule.start_fallback_property.as_deref().is_some_and(&r)
             || self.rule.conditions.iter().any(|c| {
-                c.property().is_some_and(r)
+                c.property().is_some_and(&r)
                     || matches!(c, Condition::SameAs { other, .. } if r(other))
             })
     }

@@ -37,6 +37,8 @@ const SETTINGS_TTL: Duration = Duration::from_secs(60);
 pub const MARK_KEEP_DAYS: i64 = 180;
 /// 起動してから最初の周回まで
 const FIRST_DELAY: Duration = Duration::from_secs(90);
+/// 取引の担当が、これより前に読んだものなら担当とみなさない (前の担当に見せ続けないため。仮)
+const OWNER_MAX_AGE: Duration = Duration::from_secs(90 * 60);
 /// 設定のキー
 pub const SETTINGS_KEY: &str = "config";
 
@@ -90,6 +92,8 @@ struct Inner {
     range: HashMap<String, (u64, DateTime<FixedOffset>)>,
     /// 最後に読めた HR_HR 側の記録
     own_records: Option<Vec<FlowRecordValue>>,
+    /// 求人ごとの記録が、対象の求人の全部にそろっている取引 (最後に読めたもの)
+    complete_listings: HashSet<String>,
     /// 決まりの表が変わった (次の周回は全部読み直す)
     dirty: bool,
 }
@@ -107,6 +111,10 @@ pub struct Snapshot {
     pub stats: ReadStats,
     /// owner ID → メール (担当者で絞る用)
     pub owner_emails: HashMap<String, String>,
+    /// 「やること」の key → 取引の担当 (`hubspot_owner_id`) のメール (下書きを見せてよい人を決める用)
+    pub deal_owners: HashMap<String, String>,
+    /// 一覧を作った時刻
+    pub made_at: Option<Instant>,
 }
 
 /// 見張り役の状態 (プロセスに 1 つ)
@@ -150,7 +158,26 @@ impl FlowState {
     /// 試験用: 今の一覧を差し込む
     #[cfg(test)]
     pub(crate) fn set_tasks_for_test(&self, tasks: Vec<FlowTask>) {
-        self.snapshot.write().unwrap().tasks = tasks;
+        let mut s = self.snapshot.write().unwrap();
+        s.tasks = tasks;
+        s.made_at = Some(Instant::now());
+    }
+
+    /// 試験用: 取引の担当を差し込む
+    #[cfg(test)]
+    pub(crate) fn set_deal_owner_for_test(&self, key: &str, email: &str) {
+        self.snapshot
+            .write()
+            .unwrap()
+            .deal_owners
+            .insert(key.into(), email.into());
+    }
+
+    /// 「やること」の取引の担当のメール。周回が止まって古くなったら None (見せない側)
+    pub fn deal_owner_email(&self, key: &str) -> Option<String> {
+        let s = self.snapshot.read().ok()?;
+        s.made_at.filter(|t| t.elapsed() < OWNER_MAX_AGE)?;
+        s.deal_owners.get(key).cloned()
     }
 
     pub fn is_done(&self, key: &str) -> bool {
@@ -439,16 +466,43 @@ impl FlowState {
         }
 
         // HR_HR 側の記録 (使う決まりがあるときだけ、周回ごとに 1 回)
+        let mut old_records = false;
         if rules.iter().any(|r| r.uses_records()) {
             match audit {
                 Some(a) => match records::all(a).await {
                     Ok(v) => inner.own_records = Some(v),
                     Err(_) => {
                         failed = true;
+                        old_records = true;
                         tracing::warn!("flow: HR_HR 側の記録を読めませんでした");
                     }
                 },
-                None => failed = true,
+                None => {
+                    failed = true;
+                    old_records = true;
+                }
+            }
+            if rules.iter().any(|r| r.uses_listing_records()) {
+                let own = inner.own_records.clone().unwrap_or_default();
+                let mut s = ReadStats::default();
+                match read::complete_listing_records(
+                    client,
+                    &records::listings_with_records(&own),
+                    &mut s,
+                )
+                .await
+                {
+                    Ok(v) => inner.complete_listings = v,
+                    Err(e) => {
+                        failed = true;
+                        tracing::warn!(
+                            error_kind = e.error_kind(),
+                            "flow: 取引の求人を読めませんでした"
+                        );
+                        problems.push("取引に結び付いた求人を読めなかったので、掲載前の確認がそろったかは前の結果で判定しています".to_string());
+                    }
+                }
+                stats.add(s);
             }
             if inner.own_records.is_none() {
                 problems.push(
@@ -473,6 +527,7 @@ impl FlowState {
             default_lookback_days: cfg.lookback_days,
         };
         let mut tasks = Vec::new();
+        let mut deal_owners: HashMap<String, String> = HashMap::new();
         for rule in &rules {
             let rec = inner.records.get(&rule.rule.id);
             let mut records = rec
@@ -483,12 +538,40 @@ impl FlowState {
                 let Some(own) = &inner.own_records else {
                     continue;
                 };
-                records::attach(Arc::make_mut(&mut records).as_mut_slice(), own);
+                records::attach(
+                    Arc::make_mut(&mut records).as_mut_slice(),
+                    own,
+                    &inner.complete_listings,
+                );
+                if old_records {
+                    problems.push(format!(
+                        "{}（{}）: HR_HR 側の記録を読めなかったので、前に読めた記録で出しています",
+                        rule.rule.id, rule.rule.label
+                    ));
+                }
             }
             if rule.rule.kind != RuleKind::Calendar && rec.is_none() {
                 continue;
             }
             let out = detect(rule, &records, &ctx);
+            if rec.is_some_and(|r| age(now, r.at) < OWNER_MAX_AGE) {
+                let by_id: HashMap<&str, &str> = records
+                    .iter()
+                    .filter_map(|r| {
+                        let o = owners.get(r.prop("hubspot_owner_id")?)?;
+                        Some((r.id.as_str(), o.email.as_str()))
+                    })
+                    .collect();
+                for t in out
+                    .tasks
+                    .iter()
+                    .filter(|t| t.object_type == super::FlowObjectType::Deal)
+                {
+                    if let Some(e) = by_id.get(t.object_id.as_str()) {
+                        deal_owners.insert(t.key.clone(), e.to_string());
+                    }
+                }
+            }
             tasks.extend(out.tasks);
             if let Some(r) = rec {
                 problems.extend(r.problems.iter().cloned());
@@ -531,6 +614,8 @@ impl FlowState {
             cadence_minutes: cfg.cadence_minutes,
             stats,
             owner_emails,
+            deal_owners,
+            made_at: Some(Instant::now()),
         };
         if let Ok(mut s) = self.snapshot.write() {
             *s = snap;
@@ -698,6 +783,20 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "流れの見張り役: 周回しました"
             );
+            let pre = {
+                let _task = crate::mem_watch::task("flow.prebuild");
+                super::drafts::build::Drafts::global()
+                    .prebuild(&state, &flow)
+                    .await
+            };
+            if pre != Default::default() {
+                tracing::info!(
+                    built = pre.built,
+                    carried = pre.carried,
+                    calls = pre.calls,
+                    "流れの見張り役: 下書きを先に作りました"
+                );
+            }
             let wait = Duration::from_secs(snap.cadence_minutes.max(5) as u64 * 60);
             tokio::time::sleep(wait.saturating_sub(started.elapsed())).await;
         }

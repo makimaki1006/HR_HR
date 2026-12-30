@@ -707,6 +707,7 @@ async fn 周回はhr_hr側の記録を日付の元に使い_読めなければ�
         "first_mtg_date",
         "",
         "2026-12-15",
+        None,
         &Who::default(),
     )
     .await
@@ -726,4 +727,50 @@ async fn 周回はhr_hr側の記録を日付の元に使い_読めなければ�
         .requests
         .iter()
         .all(|(_, _, b)| !b.contains("record:")));
+}
+
+/// 求人の結び付きと状態だけを返す偽の HubSpot
+async fn listings_fake(req: Request<Body>) -> Json<Value> {
+    let link = |from: &str, to: &[&str]| json!({"from": {"id": from}, "to": to.iter().map(|l| json!({"toObjectId": l.parse::<i64>().unwrap()})).collect::<Vec<_>>()});
+    let listing =
+        |id: &str, status: &str| json!({"id": id, "properties": {"kyuujin_status": status}});
+    Json(match req.uri().path() {
+        "/crm/v4/associations/deals/0-420/batch/read" => json!({"results": [
+            link("1", &["11", "12"]),
+            link("2", &["21", "22"]),
+            link("3", &["31", "32"]),
+            link("4", &[]),
+        ]}),
+        "/crm/v3/objects/0-420/batch/read" => json!({"results": [
+            listing("22", "公開中"),
+            listing("32", "公開終了"),
+        ]}),
+        p => panic!("想定外: {p}"),
+    })
+}
+
+#[tokio::test]
+async fn 求人ごとの記録は_公開が終わっていない求人の全部にあるときだけそろう() {
+    let base = spawn(Router::new().fallback(listings_fake)).await;
+    let client = HubSpotClient::new("fake-key".into(), &base, ClientOptions::default()).unwrap();
+    let has = |ids: &[&'static str]| {
+        ids.iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>()
+    };
+    // 1 = 全部にある / 2 = 公開中の 1 件に無い / 3 = 無いのは終わった求人だけ / 4 = 求人が結び付いていない
+    let recorded = std::collections::HashMap::from([
+        ("1", has(&["11", "12"])),
+        ("2", has(&["21"])),
+        ("3", has(&["31"])),
+        ("4", has(&["41"])),
+    ]);
+    let mut stats = Default::default();
+    let done = super::read::complete_listing_records(&client, &recorded, &mut stats)
+        .await
+        .unwrap();
+    let mut done: Vec<_> = done.into_iter().collect();
+    done.sort();
+    assert_eq!(done, ["1", "3"]);
+    assert_eq!(stats.other_calls, 2);
 }
