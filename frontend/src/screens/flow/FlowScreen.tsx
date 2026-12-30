@@ -1,5 +1,5 @@
 // /app/flow: やること。工程の順・期限の順で並べて、HubSpot や案件管理・CRM の該当ページへ飛ぶ。
-// 読むだけ（1-1 の API を読む。HubSpot にも人にも何も送らない）。
+// 一覧は読むだけ。下書きのある行（has_draft）は「下書きを見る」で開き、書く・送るのは中のボタンを人が押したときだけ。
 //
 // - 1-1 がまだ無い・404・enabled=false のときは「まだ動いていません」と出す（エラーの画面にしない）。
 // - 1 周目がまだ終わっていない（as_of が空）ときは「まだ 1 回も確かめていません」だけを出す
@@ -9,7 +9,7 @@
 //   読み直しが 1 回失敗しても、出ていた一覧は残して「読み直せませんでした」を上に足す。
 // - テスターでない人が直接開いたときは、proactive と同じ文面を出す（API が 403 で返す）。
 // - 見本（?mode=fixture）も、テスターか管理者のときだけ出す。
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   apiGet,
   apiPost,
@@ -37,6 +37,11 @@ import type { FlowTasksResponse } from "../../generated/FlowTasksResponse";
 
 /** 開いている間の読み直し間隔。 */
 const REFRESH_MS = 120_000;
+
+/** 下書きは、行を開いたときだけ読み込む。 */
+const DraftPanel = lazy(() =>
+  import("./DraftPanel").then((module) => ({ default: module.DraftPanel })),
+);
 
 /**
  * 仮: 全体の行数がこの数までなら、畳んだ工程も全部開く（少ないときは畳む意味がないため）。
@@ -131,6 +136,9 @@ function Row({
   pending: boolean;
   onDone: (task: FlowTask) => Promise<void>;
 }) {
+  const [open, setOpen] = useState(false);
+  const draftId = useId();
+  const hasDraft = task.has_draft;
   const bucket = bucketOf(task, today);
   const assignee = assigneeState(task);
   const rowClass =
@@ -139,13 +147,27 @@ function Row({
       : bucket === "today"
         ? "flow-row flow-row-today"
         : "flow-row";
-  return (
+  const main = (
     <tr className={rowClass}>
       <th scope="row">
         <span className="flow-action">{task.action}</span>
         <small className="flow-rule">{task.junction_label}</small>
         {task.count !== null && (
           <small className="flow-rule">対象 {task.count} 件</small>
+        )}
+        {hasDraft && (
+          <button
+            type="button"
+            className="jc-button flow-draft-toggle"
+            aria-expanded={open}
+            aria-controls={open ? draftId : undefined}
+            aria-label={`${task.title} の下書きを${open ? "閉じる" : "見る"}`}
+            onClick={() => {
+              setOpen((value) => !value);
+            }}
+          >
+            {open ? "▾ 下書きを閉じる" : "▸ 下書きを見る"}
+          </button>
         )}
       </th>
       <td>
@@ -207,6 +229,21 @@ function Row({
         )}
       </td>
     </tr>
+  );
+  if (!hasDraft || !open) return main;
+  return (
+    <>
+      {main}
+      <tr id={draftId} className="flow-draft-row">
+        <td colSpan={showAssignee ? 8 : 7}>
+          <div className="flow-draft-slot">
+            <Suspense fallback={<p role="status">読み込み中…</p>}>
+              <DraftPanel task={task} />
+            </Suspense>
+          </div>
+        </td>
+      </tr>
+    </>
   );
 }
 
@@ -570,7 +607,7 @@ export function FlowScreen() {
       <div className="jc-page-heading flow-heading">
         <h1>やること</h1>
         <p className="flow-lead">
-          工程の順・期限の順で並べます。読むだけです。HubSpot にも人にも何も送りません。
+          工程の順・期限の順で並べます。開いただけでは、HubSpot にも人にも何も送りません。
         </p>
         <button type="button" className="jc-button" onClick={retry}>
           読み直す

@@ -1005,6 +1005,10 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .merge(deal_note::holds::router(crm::rbac::CrmAccess::from_env()))
         // 流れの見張り役 (/api/flow/*)。テスターと管理者だけ。認可と書き込みの CSRF は各ハンドラで行う
         .merge(flow::routes::router(crm::rbac::CrmAccess::from_env()))
+        // 「やること」の下書き・押した動き・HR_HR 側の記録。認可と CSRF は各ハンドラで行う
+        .merge(flow::drafts::routes::router(
+            crm::rbac::CrmAccess::from_env(),
+        ))
         .merge(protected_routes)
         .merge(admin_routes)
         .merge(jobgen_routes)

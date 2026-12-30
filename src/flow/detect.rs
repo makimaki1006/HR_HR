@@ -167,7 +167,7 @@ pub struct FlowRecord {
 }
 
 impl FlowRecord {
-    fn prop(&self, name: &str) -> Option<&str> {
+    pub(crate) fn prop(&self, name: &str) -> Option<&str> {
         self.props
             .get(name)
             .map(|s| s.trim())
@@ -390,7 +390,7 @@ fn start_of(rule: &ResolvedRule, r: &FlowRecord, ctx: &DetectCtx) -> Option<Date
 }
 
 /// 日付の元を読む (始まりの日時・`date_offset` の元の日は全部ここを通る)。
-/// 日付の元を増やすとき (HR_HR 側の記録など) は [`DateSource`] に足してここだけを直す
+/// HR_HR 側の記録 (`record:first_mtg_date` など) は、周回が項目と同じ形で値に混ぜる ([`super::records::attach`])
 pub fn read_date(src: &DateSource, r: &FlowRecord) -> Option<DateTime<FixedOffset>> {
     match src {
         DateSource::Property { property } => r.prop(property).and_then(parse_hubspot_time),
@@ -537,7 +537,7 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
         assignee_name: name,
         assignee_missing: missing,
         assignee_source: source,
-        has_draft: false,
+        has_draft: super::drafts::has_draft(&rule.rule.id),
         object_type: object_type(rule.rule.object),
         hubspot_url: hubspot_url(rule.rule.object, &b.object_id, ctx.portal_id),
         app_url: app_url(rule, &b.object_id),

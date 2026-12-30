@@ -280,6 +280,10 @@ fn base_filters(rule: &ResolvedRule) -> Vec<Value> {
         ));
     }
     for c in &rule.rule.conditions {
+        // HR_HR 側の記録は HubSpot では絞れない (判定で見る)
+        if c.property().is_some_and(super::records::is_record_property) {
+            continue;
+        }
         match c {
             Condition::Empty { property } => base.push(f_has(property, false)),
             Condition::NotEmpty { property } => base.push(f_has(property, true)),
@@ -337,8 +341,19 @@ pub fn plan(
     if lo > hi {
         return None;
     }
-    let (lo_ms, hi_ms) = (day_start_ms(lo), day_end_ms(hi));
-    let source = rule.rule.date_source()?;
+    let (mut lo_ms, mut hi_ms) = (day_start_ms(lo), day_end_ms(hi));
+    let mut source = rule.rule.date_source()?;
+    let mut fallback = rule.rule.start_fallback_property.as_ref();
+    // 元の日が HR_HR 側の記録: 日付では絞れないので、今そのステージにいる取引を全部読み、判定で記録の日を見る
+    if rule.record_dated() {
+        if out_of_range {
+            return None;
+        }
+        source = DateSource::CurrentStageEntered;
+        fallback = None;
+        lo_ms = day_start_ms(NaiveDate::from_ymd_opt(2000, 1, 1)?);
+        hi_ms = day_end_ms(today);
+    }
     let stage_groups = || {
         stages_of(rule, pipelines)
             .into_iter()
@@ -348,7 +363,7 @@ pub fn plan(
             })
             .collect::<Vec<_>>()
     };
-    let searches = match (&source, &rule.rule.start_fallback_property) {
+    let searches = match (&source, fallback) {
         // ステージに入った時刻 (無ければ項目): ステージごとのまとまりに、項目の窓のまとまりを OR で足す。
         // 項目 (作成日など) だけで窓を切ると、前に作られて最近ステージに入った記録を読み落とす
         (DateSource::CurrentStageEntered, Some(fb)) => {
@@ -372,7 +387,7 @@ pub fn plan(
                 extra: vec![],
                 time_prop: property.clone(),
             }];
-            if let Some(fb) = fb.as_ref().filter(|fb| *fb != property) {
+            if let Some(fb) = fb.filter(|fb| *fb != property) {
                 groups.push(GroupSpec {
                     extra: vec![],
                     time_prop: fb.clone(),
@@ -764,4 +779,61 @@ async fn mark_newer_company_deals(
         r.newer_company_deal = Some(newer);
     }
     Ok(())
+}
+
+/// 求人ごとの記録が、対象の求人の全部にそろっている取引。
+/// 対象 = 取引に結び付いた求人 (0-420) のうち、公開が終わっていないもの。終わった求人に記録が無くてもよい
+pub async fn complete_listing_records(
+    client: &HubSpotClient,
+    recorded: &HashMap<&str, std::collections::HashSet<&str>>,
+    stats: &mut ReadStats,
+) -> Result<std::collections::HashSet<String>, HubSpotError> {
+    const ENDED: &str = "公開終了";
+    if recorded.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut deals: Vec<String> = recorded.keys().map(|d| d.to_string()).collect();
+    deals.sort();
+    stats.other_calls += deals.len().div_ceil(500) as u32;
+    let linked = client
+        .batch_association_ids_complete("deals", "0-420", &deals)
+        .await?;
+    // 記録の無い求人だけ、公開が終わっているかを読む
+    let missing = |deal: &str| -> Vec<String> {
+        let has = recorded.get(deal);
+        linked
+            .get(deal)
+            .into_iter()
+            .flatten()
+            .filter(|l| !has.is_some_and(|h| h.contains(l.as_str())))
+            .cloned()
+            .collect()
+    };
+    let mut ids: Vec<String> = deals.iter().flat_map(|d| missing(d)).collect();
+    ids.sort();
+    ids.dedup();
+    let mut ended = std::collections::HashSet::new();
+    if !ids.is_empty() {
+        stats.other_calls += ids.len().div_ceil(100) as u32;
+        for r in client
+            .batch_read("0-420", &ids, &["kyuujin_status"])
+            .await?
+        {
+            if r.properties
+                .get("kyuujin_status")
+                .cloned()
+                .flatten()
+                .as_deref()
+                == Some(ENDED)
+            {
+                ended.insert(r.id);
+            }
+        }
+    }
+    Ok(deals
+        .into_iter()
+        // 求人が 1 件も結び付いていない取引は、そろったとは言えない
+        .filter(|d| linked.get(d).is_some_and(|l| !l.is_empty()))
+        .filter(|d| missing(d).iter().all(|l| ended.contains(l)))
+        .collect())
 }

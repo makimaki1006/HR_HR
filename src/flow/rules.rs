@@ -524,6 +524,13 @@ impl Rule {
                 }
             }
         }
+        if props.iter().any(|x| super::records::is_record_property(x))
+            && (self.object != ObjectKind::Deal || self.stages.is_empty())
+        {
+            e.push(p(
+                "record: の記録を使う決まりは、取引で、ステージを書いてください".into(),
+            ));
+        }
         for x in props {
             if !valid_property(x) {
                 e.push(p(format!(
@@ -652,6 +659,10 @@ pub(crate) fn parse_weekday(s: &str) -> Option<chrono::Weekday> {
 }
 
 fn valid_property(s: &str) -> bool {
+    // HR_HR 側の記録 (`record:first_mtg_date` など) は、決まった種類だけ
+    if let Some(kind) = s.strip_prefix(super::records::PREFIX) {
+        return super::records::kind(kind).is_some();
+    }
     !s.is_empty()
         && s.len() <= 100
         && s.chars()
@@ -731,6 +742,10 @@ impl ResolvedRule {
         out.insert(o.pipeline_property().into());
         out.insert(o.stage_property().into());
         out.extend(o.title_property().map(String::from));
+        if o == ObjectKind::Deal {
+            // 下書きを見せてよい人 (取引の担当) を決めるため
+            out.insert("hubspot_owner_id".into());
+        }
         for (_, s) in self.stages.iter().chain(&self.entered_stages) {
             out.insert(format!("hs_v2_date_entered_{s}"));
         }
@@ -752,7 +767,38 @@ impl ResolvedRule {
             out.insert("hs_object_source".into());
             out.insert("hs_object_source_detail_1".into());
         }
+        out.retain(|p| !super::records::is_record_property(p));
         out.into_iter().collect()
+    }
+
+    /// HR_HR 側の記録 (`record:...`) を日付の元・条件・期限のどれかに使うか
+    pub fn uses_records(&self) -> bool {
+        self.uses_property(super::records::is_record_property)
+    }
+
+    /// 求人ごとの記録 (`record:prepublish_ok` など) を使うか
+    pub fn uses_listing_records(&self) -> bool {
+        self.uses_property(|p| {
+            p.strip_prefix(super::records::PREFIX)
+                .and_then(super::records::kind)
+                .is_some_and(|k| k.per_listing)
+        })
+    }
+
+    fn uses_property(&self, r: impl Fn(&str) -> bool) -> bool {
+        matches!(self.rule.date_source(), Some(DateSource::Property { property }) if r(&property))
+            || self.rule.due.property.as_deref().is_some_and(&r)
+            || self.rule.start_fallback_property.as_deref().is_some_and(&r)
+            || self.rule.conditions.iter().any(|c| {
+                c.property().is_some_and(&r)
+                    || matches!(c, Condition::SameAs { other, .. } if r(other))
+            })
+    }
+
+    /// 始まり・元の日が HR_HR 側の記録か (HubSpot の Search では日付で絞れない)
+    pub fn record_dated(&self) -> bool {
+        matches!(self.rule.date_source(), Some(DateSource::Property { property })
+            if super::records::is_record_property(&property))
     }
 }
 

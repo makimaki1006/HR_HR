@@ -790,6 +790,129 @@ async fn 済みの印は応答から外れる() {
     assert!(r.tasks.iter().all(|t| t.key != key));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn 周回はhr_hr側の記録を日付の元に使い_読めなければその決まりだけ判定しない() {
+    use super::records::{self, Who};
+    let mut cfg = config();
+    let j = cfg.rules.iter_mut().find(|r| r.id == "J19").unwrap();
+    let mut v = serde_json::to_value(&*j).unwrap();
+    v["date"] = json!({"from": "property", "property": "record:first_mtg_date"});
+    v["offset"] = json!({"days": 1, "business": true});
+    *j = serde_json::from_value(v).unwrap();
+    cfg.validate().unwrap();
+    let deal = |id: &str| {
+        json!({"id": id, "properties": {
+            "dealname": format!("架空取引{id}"), "pipeline": "21596025", "dealstage": "52016153",
+            "consultant": "201"
+        }})
+    };
+    let (client, st) = start_fake(Fake {
+        results: vec![
+            ("52016153".into(), deal("90")),
+            ("52016153".into(), deal("91")),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let flow = Arc::new(FlowState::new(true));
+    flow.set_settings(StoredSettings {
+        config: Some(cfg),
+        ..Default::default()
+    })
+    .await;
+    let j19 = |flow: &FlowState| -> Vec<String> {
+        flow.response(at(NOW), |t| t.junction == "J19")
+            .tasks
+            .iter()
+            .filter(|t| t.junction == "J19")
+            .map(|t| format!("{} {}", t.object_id, &t.started_at[..10]))
+            .collect()
+    };
+
+    // 監査 DB が無い: 空とみなさず、判定しない
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    assert!(j19(&flow).is_empty());
+    let problems = flow.response(at(NOW), |_| true).problems;
+    assert!(
+        problems.iter().any(|p| p.contains("HR_HR 側の記録")),
+        "{problems:?}"
+    );
+
+    let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    records::save(
+        &audit,
+        "90",
+        "first_mtg_date",
+        "",
+        "2026-12-15",
+        None,
+        &Who::default(),
+    )
+    .await
+    .unwrap();
+    flow.run_cycle(
+        &client,
+        Some(&audit),
+        at("2026-12-16T10:20:00+09:00"),
+        "1234",
+    )
+    .await;
+    assert_eq!(j19(&flow), ["90 2026-12-16"]);
+    // HubSpot には記録の名前を渡さない
+    assert!(st
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .all(|(_, _, b)| !b.contains("record:")));
+}
+
+/// 求人の結び付きと状態だけを返す偽の HubSpot
+async fn listings_fake(req: Request<Body>) -> Json<Value> {
+    let link = |from: &str, to: &[&str]| json!({"from": {"id": from}, "to": to.iter().map(|l| json!({"toObjectId": l.parse::<i64>().unwrap()})).collect::<Vec<_>>()});
+    let listing =
+        |id: &str, status: &str| json!({"id": id, "properties": {"kyuujin_status": status}});
+    Json(match req.uri().path() {
+        "/crm/v4/associations/deals/0-420/batch/read" => json!({"results": [
+            link("1", &["11", "12"]),
+            link("2", &["21", "22"]),
+            link("3", &["31", "32"]),
+            link("4", &[]),
+        ]}),
+        "/crm/v3/objects/0-420/batch/read" => json!({"results": [
+            listing("22", "公開中"),
+            listing("32", "公開終了"),
+        ]}),
+        p => panic!("想定外: {p}"),
+    })
+}
+
+#[tokio::test]
+async fn 求人ごとの記録は_公開が終わっていない求人の全部にあるときだけそろう() {
+    let base = spawn(Router::new().fallback(listings_fake)).await;
+    let client = HubSpotClient::new("fake-key".into(), &base, ClientOptions::default()).unwrap();
+    let has = |ids: &[&'static str]| {
+        ids.iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>()
+    };
+    // 1 = 全部にある / 2 = 公開中の 1 件に無い / 3 = 無いのは終わった求人だけ / 4 = 求人が結び付いていない
+    let recorded = std::collections::HashMap::from([
+        ("1", has(&["11", "12"])),
+        ("2", has(&["21"])),
+        ("3", has(&["31"])),
+        ("4", has(&["41"])),
+    ]);
+    let mut stats = Default::default();
+    let done = super::read::complete_listing_records(&client, &recorded, &mut stats)
+        .await
+        .unwrap();
+    let mut done: Vec<_> = done.into_iter().collect();
+    done.sort();
+    assert_eq!(done, ["1", "3"]);
+    assert_eq!(stats.other_calls, 2);
+}
+
 #[test]
 fn 範囲の外はsearchに入れられる条件だけの決まりで数える() {
     let cfg = config();

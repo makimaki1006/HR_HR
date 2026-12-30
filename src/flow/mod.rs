@@ -2,7 +2,7 @@
 //!
 //! HubSpot の取引・応募が「前の工程の終わり」の状態に入ったら、次の工程の担当に「やること」を期限つきで出し、
 //! 状態が進んだら消す。つなぎ目ごとの条件は 1 つの決まりの表 (`default_rules.json`、設定で上書き) に書く。
-//! **読むだけ** (HubSpot にも人にも何も書かない・送らない)。
+//! 見張り役は**読むだけ** (HubSpot にも人にも何も書かない・送らない)。書く・送るのは、下書きのスイッチを開けて人が押したときだけ。
 //!
 //! - [`rules`]: 決まりの表の型・形の検査・ステージ名を ID に直す処理
 //! - [`detect`]: 3 種類の判定 (`in_stage` / `date_offset` / `calendar`)。純粋関数
@@ -10,10 +10,15 @@
 //!
 //! - [`read`]: HubSpot の Search (読むだけ)、[`worker`]: 背景の周回と今の一覧、[`routes`]: API
 //!
+//! - [`drafts`]: 「やること」に添える下書きの共通の口、[`actions`]: 一度だけの記録、[`records`]: HR_HR 側の記録
+//!
 //! `FLOW_ENABLED=1` のときだけ動く (無ければ HubSpot を 1 回も読まない)。
 
+pub mod actions;
 pub mod detect;
+pub mod drafts;
 pub mod read;
+pub mod records;
 pub mod routes;
 pub mod rules;
 pub mod worker;
@@ -103,8 +108,11 @@ pub struct FlowTask {
 #[cfg(test)]
 pub(crate) fn export_ts(cfg: &ts_rs::Config) {
     FlowTasksResponse::export_all(cfg).expect("FlowTasksResponse");
+    drafts::export_ts(cfg);
 }
 
+#[cfg(test)]
+pub(crate) mod drafts_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

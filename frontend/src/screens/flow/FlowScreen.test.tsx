@@ -565,3 +565,48 @@ describe("済み", () => {
     expect(screen.getAllByRole("button", { name: "済み" })).toHaveLength(2);
   });
 });
+
+describe("下書き", () => {
+  it("下書きのある行だけに開く所が出て、開いたときだけ読む", async () => {
+    setUrl("");
+    const drafts: string[] = [];
+    const base = { ...buildEmptyResponse(), as_of: "2026-12-16T10:00:00+09:00" };
+    installFetch((url) => {
+      if (url.includes("/draft")) {
+        drafts.push(url);
+        return jsonResponse({
+          key: "J06:1",
+          built_at: "2026-12-16T10:00:00.000+09:00",
+          groups: [
+            {
+              drafter: "synthetic",
+              label: "合成の部品",
+              error: null,
+              drafts: [],
+              hidden_drafts: 1,
+              actions: [],
+            },
+          ],
+          records: [],
+          problems: ["記録を読めませんでした"],
+          viewer_is_owner: false,
+          viewer_can_settle: false,
+        });
+      }
+      return jsonResponse({
+        ...base,
+        tasks: [{ ...row(1, "J06", "2026-12-01"), has_draft: true }, row(2, "J07", "2026-12-01")],
+      });
+    });
+    render(<FlowScreen />);
+    const buttons = await screen.findAllByRole("button", { name: /下書きを見る/ });
+    expect(buttons).toHaveLength(1);
+    expect(drafts).toHaveLength(0);
+    fireEvent.click(at(buttons, 0));
+    expect(await screen.findByText("担当の人だけが見られます。")).toBeTruthy();
+    expect(screen.getByText("記録を読めませんでした")).toBeTruthy();
+    expect(drafts).toEqual(["/api/flow/tasks/J06%3A1/draft"]);
+    fireEvent.click(screen.getByRole("button", { name: /下書きを閉じる/ }));
+    expect(screen.queryByText("合成の部品")).toBeNull();
+  });
+});
