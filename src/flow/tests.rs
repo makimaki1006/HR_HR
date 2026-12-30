@@ -1982,28 +1982,9 @@ fn j10c_申込書を送った日の記録から2営業日で出て_j10は消え�
     let t = run.one("J10c", &[deal("2026-12-14")]);
     assert_eq!(t.started_at, "2026-12-16T00:00:00+09:00");
     assert_eq!(t.assignee_email.as_deref(), Some("fs1@example.com"));
-    // J10 は、周回が記録の入った取引を外す (hide_when_recorded)。記録を読めないときは外さない
-    assert_eq!(
-        run.rule("J10").rule.hide_when_recorded.as_deref(),
-        Some("record:order_sent")
-    );
-    let own = |deal: &str, kind: &str, value: &str| super::records::FlowRecordValue {
-        deal_id: deal.into(),
-        kind: kind.into(),
-        sub_id: String::new(),
-        value: value.into(),
-        by: String::new(),
-        at: String::new(),
-    };
-    let values = [
-        own("42", "order_sent", "2026-12-14"),
-        own("43", "order_sent", ""),
-        own("44", "first_mtg_date", "2026-12-14"),
-    ];
-    let hidden = super::worker::recorded_deals(&values, "record:order_sent");
-    assert!(hidden.contains("42"));
-    assert!(!hidden.contains("43"), "取り消した (空の) 記録では外さない");
-    assert!(!hidden.contains("44"), "別の種類の記録では外さない");
+    // J10 は記録の入った取引には出さない (周回は記録を読めたときだけ記録を付ける)
+    run.none("J10", &[deal("2026-12-14")]);
+    run.none("J10", &[deal("2026-12-11")]);
     // 12/15 に送ったものはまだ出ない
     run.none("J10c", &[deal("2026-12-15")]);
     // 送った記録が無ければ J10 のまま
@@ -2067,11 +2048,7 @@ fn j19b_初回mtgの予定日の記録があれば翌営業日から_無けれ�
     let t = run.one("J19b", &[deal("2026-12-15")]);
     assert_eq!(t.started_at, "2026-12-16T00:00:00+09:00");
     assert_eq!(t.assignee_email.as_deref(), Some("cs1@example.com"));
-    // J19 は、周回が予定日の記録の入った取引を外す
-    assert_eq!(
-        run.rule("J19").rule.hide_when_recorded.as_deref(),
-        Some("record:first_mtg_date")
-    );
+    run.none("J19", &[deal("2026-12-15")]);
     // 予定日がまだ先なら出さない
     run.none("J19b", &[deal("2026-12-18")]);
     // 記録が無ければ J19 のまま

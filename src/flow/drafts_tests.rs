@@ -1069,19 +1069,11 @@ async fn 記録の形が違えば断る() {
     assert_eq!(records::all(&audit).await.unwrap().len(), 1);
 }
 
-/// J19 を「予定日があれば翌営業日、無ければ契約開始日から」の 2 行にした決まりの表
+/// J19 (契約開始日から) と J19b (初回 MTG の予定日の記録があれば翌営業日から) の決まりの表。
+/// どちらも既定の表にある (J19 は予定日の記録の入った取引には出さない)
 fn j19_with_record() -> FlowConfig {
-    let mut cfg = config();
-    let i = cfg.rules.iter().position(|r| r.id == "J19").unwrap();
-    let mut v = serde_json::to_value(&cfg.rules[i]).unwrap();
-    v["conditions"] = json!([{"op": "empty", "property": "record:first_mtg_date"}]);
-    let base: super::rules::Rule = serde_json::from_value(v.clone()).unwrap();
-    v["id"] = json!("J19b");
-    v["conditions"] = json!([]);
-    v["date"] = json!({"from": "property", "property": "record:first_mtg_date"});
-    v["offset"] = json!({"days": 1, "business": true});
-    cfg.rules[i] = base;
-    cfg.rules.insert(i + 1, serde_json::from_value(v).unwrap());
+    let cfg = config();
+    assert!(cfg.rules.iter().any(|r| r.id == "J19b"));
     cfg.validate().unwrap();
     cfg
 }

@@ -1043,11 +1043,14 @@ impl FlowState {
             let mut records = rec
                 .map(|r| r.records.clone())
                 .unwrap_or_else(|| empty.clone());
-            // 記録が入った取引には出さない決まり (記録を読めないときは出す)
-            if let (Some(kind), Some(own)) = (&rule.rule.hide_when_recorded, &inner.own_records) {
-                let hidden = recorded_deals(own, kind);
-                if records.iter().any(|r| hidden.contains(r.id.as_str())) {
-                    Arc::make_mut(&mut records).retain(|r| !hidden.contains(r.id.as_str()));
+            // 記録が入った取引には出さない決まり: 記録を読めたときだけ付け、判定が外す (読めなければ付かないので出す)
+            if rule.rule.hide_when_recorded.is_some() && !rule.uses_records() {
+                if let Some(own) = &inner.own_records {
+                    records::attach(
+                        Arc::make_mut(&mut records).as_mut_slice(),
+                        own,
+                        &inner.complete_listings,
+                    );
                 }
             }
             if rule.uses_records() {
@@ -1289,20 +1292,6 @@ pub fn is_carried(t: &FlowTask, go_live: Option<chrono::NaiveDate>) -> bool {
         Err(_) => t.due_on.is_empty(),
     };
     started_before && due_before
-}
-
-/// この記録 (`record:<種類>`) に値が入っている取引
-pub(crate) fn recorded_deals<'a>(
-    own: &'a [super::records::FlowRecordValue],
-    property: &str,
-) -> HashSet<&'a str> {
-    let kind = property
-        .strip_prefix(super::records::PREFIX)
-        .unwrap_or(property);
-    own.iter()
-        .filter(|v| v.kind == kind && !v.value.trim().is_empty())
-        .map(|v| v.deal_id.as_str())
-        .collect()
 }
 
 /// `read_daily_at` の決まりを読み直すか: 今日のその時刻を過ぎていて、最後に読んだのがその時刻より前

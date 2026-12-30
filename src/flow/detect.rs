@@ -313,6 +313,15 @@ fn in_scope(rule: &ResolvedRule, r: &FlowRecord, owners: &HashMap<String, OwnerI
     if !rule.rule.pipelines.is_empty() && !rule.rule.pipelines.contains(&r.pipeline) {
         return false;
     }
+    // 記録の入った取引には出さない (周回は、記録を読めたときだけ記録を付ける。読めなければ付かないので出る)
+    if rule
+        .rule
+        .hide_when_recorded
+        .as_deref()
+        .is_some_and(|p| r.prop(p).is_some())
+    {
+        return false;
+    }
     rule.rule
         .conditions
         .iter()
