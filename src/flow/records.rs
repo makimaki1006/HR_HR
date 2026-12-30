@@ -240,11 +240,15 @@ pub enum SaveError {
     Unavailable(String),
 }
 
-/// 求人ごとの記録がある取引と、記録のある求人 (取引 → 求人)
-pub fn listings_with_records(values: &[FlowRecordValue]) -> HashMap<&str, HashSet<&str>> {
+/// 求人ごとの記録がある取引と、記録のある求人 (取引 → 求人)。
+/// `deals` (使う決まりで今読んだ取引) だけ。記録は消さないので、絞らないと終わった契約の求人まで毎周読む
+pub fn listings_with_records<'a>(
+    values: &'a [FlowRecordValue],
+    deals: &HashSet<&str>,
+) -> HashMap<&'a str, HashSet<&'a str>> {
     let mut out: HashMap<&str, HashSet<&str>> = HashMap::new();
     for v in values {
-        if kind(&v.kind).is_some_and(|k| k.per_listing) {
+        if deals.contains(v.deal_id.as_str()) && kind(&v.kind).is_some_and(|k| k.per_listing) {
             out.entry(v.deal_id.as_str())
                 .or_default()
                 .insert(v.sub_id.as_str());

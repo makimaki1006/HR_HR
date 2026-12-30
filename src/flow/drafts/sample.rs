@@ -16,6 +16,9 @@ pub static TEXT: SettingSpec = SettingSpec {
     check: check_text,
 };
 
+/// この題名の「やること」では、わざと落ちる
+pub const PANIC_TITLE: &str = "落ちる";
+
 pub struct Sample;
 
 impl Drafter for Sample {
@@ -40,6 +43,7 @@ impl Drafter for Sample {
         ctx: &'a DraftCtx,
     ) -> DraftFuture<'a, Result<Vec<FlowDraft>, DraftError>> {
         Box::pin(async move {
+            assert!(task.title != PANIC_TITLE, "見本の部品を落とす");
             let deal = ctx
                 .hubspot()?
                 .get_object_fresh(

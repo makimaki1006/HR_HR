@@ -484,10 +484,20 @@ impl FlowState {
             }
             if rules.iter().any(|r| r.uses_listing_records()) {
                 let own = inner.own_records.clone().unwrap_or_default();
+                let now_in: Vec<Arc<Vec<_>>> = rules
+                    .iter()
+                    .filter(|r| r.uses_listing_records())
+                    .filter_map(|r| inner.records.get(&r.rule.id))
+                    .map(|r| r.records.clone())
+                    .collect();
+                let deals: HashSet<&str> = now_in
+                    .iter()
+                    .flat_map(|r| r.iter().map(|x| x.id.as_str()))
+                    .collect();
                 let mut s = ReadStats::default();
                 match read::complete_listing_records(
                     client,
-                    &records::listings_with_records(&own),
+                    &records::listings_with_records(&own, &deals),
                     &mut s,
                 )
                 .await
