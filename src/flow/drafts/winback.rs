@@ -162,15 +162,18 @@ fn name_of(r: &HubSpotRecord) -> String {
 /// 同じ会社のほかの取引。戻り値の bool は、多すぎて一部しか見ていないか
 async fn read_others(
     hs: &HubSpotClient,
-    company_id: &str,
+    company_ids: &[String],
     deal_id: &str,
 ) -> Result<(Vec<HubSpotRecord>, bool), DraftError> {
-    let mut ids = hs
-        .batch_association_ids_complete("companies", "deals", &[company_id.to_string()])
+    let mut ids: Vec<String> = hs
+        .batch_association_ids_complete("companies", "deals", company_ids)
         .await?
-        .remove(company_id)
-        .unwrap_or_default();
-    ids.retain(|id| id != deal_id);
+        .into_values()
+        .flatten()
+        .filter(|id| id != deal_id)
+        .collect();
+    ids.sort();
+    ids.dedup();
     let cut = ids.len() > MAX_OTHER_DEALS;
     ids.truncate(MAX_OTHER_DEALS);
     if ids.is_empty() {
@@ -264,13 +267,15 @@ impl Drafter for Winback {
 
             // ── 同じ会社のほかの取引 (架電禁止のものが無いかも見る) ──
             let (companies, _) = assoc.get("companies").cloned().unwrap_or_default();
-            let company = companies
-                .iter()
-                .find(|c| c.type_names.iter().any(|t| t == "deal_to_company"))
-                .or(companies.first());
-            let others: Result<(Vec<HubSpotRecord>, bool), DraftError> = match company {
-                None => Ok((vec![], false)),
-                Some(c) => read_others(hs, &c.id, &task.object_id).await,
+            // 主の会社が決まらなければ、付いている会社を全部調べる (架電禁止・契約中を見落とさない)
+            let company_ids: Vec<String> = match super::cs_assigned::main_company(&companies) {
+                Some(c) => vec![c.id.clone()],
+                None => companies.iter().map(|c| c.id.clone()).collect(),
+            };
+            let others: Result<(Vec<HubSpotRecord>, bool), DraftError> = if company_ids.is_empty() {
+                Ok((vec![], false))
+            } else {
+                read_others(hs, &company_ids, &task.object_id).await
             };
             if let Ok((rows, _)) = &others {
                 let hit = rows
@@ -381,7 +386,7 @@ impl Drafter for Winback {
 
             // ── 同じ会社のほかの取引の文 ──
             let others_text = match &others {
-                _ if company.is_none() => {
+                _ if company_ids.is_empty() => {
                     warnings.push(
                         "取引に会社が付いていないので、同じ会社の取引が架電禁止でないかは確かめていません"
                             .into(),
@@ -579,11 +584,16 @@ mod tests {
         let mut s = st.lock().unwrap();
         s.calls.push(format!("GET {object}/{id}"));
         if object == "deals" {
+            // 2 社以上のときは、主の印が無い
+            let kind = match s.companies.len() {
+                1 => "deal_to_company",
+                _ => "deal_to_company_unlabeled",
+            };
             return Json(json!({
                 "id": id,
                 "properties": s.deal.clone(),
                 "associations": {
-                    "companies": {"results": s.companies.iter().map(|c| json!({"id": c, "type": "deal_to_company"})).collect::<Vec<_>>()}
+                    "companies": {"results": s.companies.iter().map(|c| json!({"id": c, "type": kind})).collect::<Vec<_>>()}
                 },
                 "archived": false
             }))
@@ -625,11 +635,20 @@ mod tests {
         if s.company_deals_down {
             return Json(json!({"results": []})).into_response();
         }
-        Json(json!({"results": [{
-            "from": {"id": s.companies[0]},
-            "to": s.company_deals.iter().map(|d| json!({"toObjectId": d})).collect::<Vec<_>>()
-        }]}))
-        .into_response()
+        // ほかの取引は最後の会社にだけ付いている
+        let last = s.companies.len() - 1;
+        let rows: Vec<Value> = s
+            .companies
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let own = [String::from("2001")];
+                let deals: &[String] = if i == last { &s.company_deals } else { &own };
+                let to: Vec<Value> = deals.iter().map(|d| json!({"toObjectId": d})).collect();
+                json!({"from": {"id": c}, "to": to})
+            })
+            .collect();
+        Json(json!({ "results": rows })).into_response()
     }
 
     async fn hs_deals_batch(State(st): State<Shared>) -> Response {
@@ -889,6 +908,18 @@ mod tests {
                 assert!(w[0].contains(whose) && w[0].contains(text), "{w:?}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn 主の会社が決まらなければ付いている会社を全部調べる() {
+        let mut fake = base_fake();
+        fake.companies = vec!["601".into(), "602".into()];
+        fake.other_deals[0]["properties"]["bpo_3"] = json!("架空の理由");
+        let (hs, _st) = start(fake).await;
+        let drafts = DRAFTER.build(&task(), &ctx_with(hs, &[])).await.unwrap();
+        assert_eq!(drafts[0].title, "再契約の案は出しません");
+        let w = &drafts[0].warnings;
+        assert!(w[0].contains("架空取引2002"), "{w:?}");
     }
 
     /// 契約が続いている会社には案を出さない。終わった契約だけなら出す

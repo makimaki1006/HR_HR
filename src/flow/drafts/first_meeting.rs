@@ -400,7 +400,7 @@ fn assemble(
         );
     }
     if input.company.is_none() {
-        warnings.push("会社名が取引に結び付いていません。".into());
+        warnings.push("会社名が分かりません（取引に会社が付いていないか、2 社以上あって主の会社が決まっていません）。".into());
     }
     if input.host_name.is_none() {
         warnings.push("担当の氏名が読めませんでした。".into());

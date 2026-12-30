@@ -269,7 +269,7 @@ impl Customer {
     pub fn warnings(&self) -> Vec<String> {
         let mut out = vec![];
         if self.company.is_none() {
-            out.push("会社名が取引に結び付いていません。".into());
+            out.push("会社名が分かりません（取引に会社が付いていないか、2 社以上あって主の会社が決まっていません）。".into());
         }
         if self.owner_name.is_none() {
             out.push("担当の氏名が読めませんでした。".into());

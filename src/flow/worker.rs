@@ -39,10 +39,10 @@ const COMPANY_DEALS_TTL: Duration = Duration::from_secs(3600);
 const RANGE_TTL: Duration = Duration::from_secs(6 * 3600);
 /// 範囲より前の件数を 1 周に数える決まりの数 (1 周の呼び出しの山を下げるため分ける。仮)
 pub const RANGE_PER_CYCLE: usize = 6;
-/// 1 周の Search の目安の上限。担当ごとの件数 (J04) は、ほかの決まりを読んだ残りの枠だけで数える (仮)
+/// 1 周の Search の目安の上限 (仮)。担当ごとの件数 (J04) は周回の外で数えるので、この枠に入れない
 pub const CYCLE_SEARCH_BUDGET: u32 = 30;
-/// 担当ごとの件数を 1 周に数える人数の上限 (仮)
-pub const OWNER_COUNTS_PER_CYCLE: usize = 10;
+/// 担当ごとの件数を続けて数える時間の上限 (仮)。過ぎたらやめ、残りは次の周回のあとに数える (周回を止めない)
+const OWNER_COUNTS_LIMIT: Duration = Duration::from_secs(8 * 60);
 /// 設定を覚える時間
 const SETTINGS_TTL: Duration = Duration::from_secs(60);
 /// 「済み」の印を残す日数 (これより古い印は監査の掃除で消える)
@@ -164,12 +164,29 @@ struct Inner {
     company_deals: HashMap<String, (Option<Arc<Vec<CompanyDeal>>>, DateTime<FixedOffset>)>,
     /// 担当ごとの件数 (決まりID → 担当者ID → (一番早い記録に件数を載せたもの, 数えた時刻))
     owner_counts: HashMap<String, OwnerCounts>,
+    /// 周回のあとで数える、担当ごとの件数 ([`FlowState::count_owners`])
+    owner_jobs: Vec<OwnerJob>,
+    /// 直近に数えたとき、HubSpot を読めずに途中で止まった決まり
+    owner_failed: HashSet<String>,
     /// 決まりの表が変わった (次の周回は全部読み直す)
     dirty: bool,
     /// 全部の決まりを一度は読もうとした (それまでは応答の as_of を空にし、「0 件」と読ませない)
     ever_complete: bool,
     /// 読もうとして読めなかった決まり (読めなくても、ほかの決まりの結果と as_of は出す)
     attempted: HashSet<String>,
+}
+
+/// 担当ごとの件数を数える仕事 (決まり 1 つ分。周回が作る)
+struct OwnerJob {
+    rule: ResolvedRule,
+    property: String,
+    pipelines: Pipelines,
+    cal: BusinessCalendar,
+    today: chrono::NaiveDate,
+    lookback: u32,
+    split: Option<chrono::NaiveDate>,
+    /// 数える担当者 (まだ数えていない人が先)
+    todo: Vec<String>,
 }
 
 impl Snapshot {
@@ -191,6 +208,7 @@ impl Snapshot {
 /// `problems` の文の決まった部分 (朝の知らせが、件数が足りないことを見分けるのに使う)
 pub const NEVER_JUDGED: &str = "まだ一度も判定できていません";
 pub const CUT_SHORT: &str = "読み取りの上限で途中までしか数えていません";
+pub const NOT_COUNTED: &str = "まだ数えていません";
 
 /// 今の一覧 (応答に使う)
 #[derive(Debug, Clone, Default)]
@@ -987,10 +1005,12 @@ impl FlowState {
         }
 
         // 担当ごとの件数 (J04)。記録を全部読むと多すぎるので、担当者 1 人ずつ Search の total で数える。
-        // 1 周の Search が目安の上限を超えないよう、ほかの決まりを読んだ残りの枠だけ数え、続きは次の周回で数える
+        // 担当者の人数だけ Search が要るので、数えるのは周回のあと (`count_owners`)。周回は前に数えた値を使う
+        inner.owner_jobs.clear();
         if let Some(p) = &pipelines {
             if dirty {
                 inner.owner_counts.clear();
+                inner.owner_failed.clear();
             }
             for rule in rules
                 .iter()
@@ -1016,66 +1036,57 @@ impl FlowState {
                     .iter()
                     .map(|id| (counts.get(id).map(|(_, at)| *at), id.clone()))
                     .filter(|(at, _)| {
-                        at.is_none_or(|at| age(now, at) + Duration::from_secs(30) >= every)
+                        at.is_none_or(|at| match rule.rule.daily_read_time() {
+                            Some(t) => daily_read_due(at, now, t),
+                            None => age(now, at) + Duration::from_secs(30) >= every,
+                        })
                     })
                     .collect();
                 // まだ数えていない人を先に、次に数えたのが古い人
                 todo.sort();
-                let room = CYCLE_SEARCH_BUDGET.saturating_sub(stats.searches) as usize;
-                // 動かし始める日が窓の中にある間は、1 人を 2 回の Search で数える (新しい分と前からの分)
-                let split = super::detect::carry_split_day(rule, cfg.go_live_date, &cal);
-                let per_owner = match split {
-                    Some(g)
-                        if g > today - chrono::Duration::days(rule.rule.lookback(&cfg) as i64) =>
-                    {
-                        2
-                    }
-                    _ => 1,
-                };
-                let room = room / per_owner;
-                let mut count_failed = false;
-                for (_, id) in todo.into_iter().take(room.min(OWNER_COUNTS_PER_CYCLE)) {
-                    let mut s = ReadStats::default();
-                    let r = read::count_for_owner(
-                        client,
-                        rule,
-                        p,
+                if todo.is_empty() {
+                    // 数える人が残っていなければ、前の失敗も残っていない
+                    inner.owner_failed.remove(&rule.rule.id);
+                } else {
+                    inner.owner_jobs.push(OwnerJob {
+                        rule: rule.clone(),
+                        property: prop,
+                        pipelines: p.clone(),
+                        cal: cal.clone(),
                         today,
-                        &cal,
-                        cfg.lookback_days,
-                        &prop,
-                        &id,
-                        split,
-                        &mut s,
-                    )
-                    .await;
-                    stats.add(s);
-                    match r {
-                        Ok(r) => {
-                            counts.insert(id, (r, now));
-                        }
-                        Err(e) => {
-                            tracing::warn!(rule = %rule.rule.id, error_kind = e.error_kind(), "flow: 担当ごとの件数を数えられませんでした");
-                            failed = true;
-                            count_failed = true;
-                            break;
-                        }
-                    }
+                        lookback: cfg.lookback_days,
+                        split: super::detect::carry_split_day(rule, cfg.go_live_date, &cal),
+                        todo: todo.into_iter().map(|(_, id)| id).collect(),
+                    });
                 }
                 let mut rp = Vec::new();
-                if count_failed {
+                if inner.owner_failed.contains(&rule.rule.id) {
+                    failed = true;
                     rp.push(format!(
-                        "「{}」: HubSpot を読めなかったので、前に数えた件数を出しています",
+                        "「{}」: HubSpot を読めなかったので、数えられた分だけを出しています（前に数えた件数を含みます）",
                         rule.rule.label
                     ));
                 }
                 let missing = active.iter().filter(|id| !counts.contains_key(*id)).count();
                 if missing > 0 {
                     rp.push(format!(
-                        "「{}」: 担当者 {} 人のうち {missing} 人はまだ数えていません（次の周回から順に数えます）",
+                        "「{}」: 担当者 {} 人のうち {missing} 人は{NOT_COUNTED}（これから数え、次の周回で出します）",
                         rule.rule.label,
                         active.len()
                     ));
+                    // この件数から預かりの人を見つける決まり (J03) も、まだ全部は分からない
+                    let from_this = |r: &&ResolvedRule| {
+                        r.rule
+                            .holding
+                            .as_ref()
+                            .is_some_and(|h| h.from == rule.rule.id)
+                    };
+                    rp.extend(rules.iter().filter(from_this).map(|r| {
+                        format!(
+                            "「{}」: 元になる件数を、担当者 {missing} 人は{NOT_COUNTED}（配る前の預かりが抜けていることがあります。次の周回で出します）",
+                            r.rule.label
+                        )
+                    }));
                 }
                 let records: Vec<FlowRecord> = counts
                     .values()
@@ -1339,6 +1350,62 @@ impl FlowState {
         };
         if let Ok(mut s) = self.snapshot.write() {
             *s = snap;
+        }
+        stats
+    }
+
+    /// 担当ごとの件数 (J04) を、周回が残した仕事の分だけ全員まとめて数える。周回のあとに呼び、結果は次の周回で出る。
+    /// 数える Search は担当者 1 人に 1 回 (動かし始める日が窓の中にある間は 2 回)。
+    /// 途中で読めなくなるか [`OWNER_COUNTS_LIMIT`] を過ぎたら、数えた分を残してやめる (残りは次の周回のあとに続きから)
+    pub async fn count_owners(
+        &self,
+        client: &HubSpotClient,
+        now: DateTime<FixedOffset>,
+    ) -> ReadStats {
+        let _guard = self.cycle.lock().await;
+        let started = Instant::now();
+        let mut stats = ReadStats::default();
+        let jobs = std::mem::take(&mut self.inner.lock().await.owner_jobs);
+        for job in jobs {
+            let mut counted = Vec::new();
+            let mut stopped = false;
+            for id in job.todo {
+                if started.elapsed() >= OWNER_COUNTS_LIMIT {
+                    tracing::warn!(rule = %job.rule.rule.id, counted = counted.len(), "flow: 担当ごとの件数を時間の上限で切り上げました");
+                    break;
+                }
+                let mut s = ReadStats::default();
+                let r = read::count_for_owner(
+                    client,
+                    &job.rule,
+                    &job.pipelines,
+                    job.today,
+                    &job.cal,
+                    job.lookback,
+                    &job.property,
+                    &id,
+                    job.split,
+                    &mut s,
+                )
+                .await;
+                stats.add(s);
+                match r {
+                    Ok(r) => counted.push((id, (r, now))),
+                    Err(e) => {
+                        tracing::warn!(rule = %job.rule.rule.id, error_kind = e.error_kind(), "flow: 担当ごとの件数を数えられませんでした");
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
+            let mut inner = self.inner.lock().await;
+            let rule = job.rule.rule.id;
+            if stopped {
+                inner.owner_failed.insert(rule.clone());
+            } else {
+                inner.owner_failed.remove(&rule);
+            }
+            inner.owner_counts.entry(rule).or_default().extend(counted);
         }
         stats
     }
@@ -1653,6 +1720,19 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "流れの見張り役: 周回しました"
             );
+            let counting = Instant::now();
+            let counted = {
+                let _task = crate::mem_watch::task("flow.count_owners");
+                let now = chrono::Utc::now().with_timezone(&jst());
+                flow.count_owners(&client, now).await
+            };
+            if counted.searches > 0 {
+                tracing::info!(
+                    searches = counted.searches,
+                    elapsed_ms = counting.elapsed().as_millis() as u64,
+                    "流れの見張り役: 担当ごとの件数を数えました"
+                );
+            }
             let pre = {
                 let _task = crate::mem_watch::task("flow.prebuild");
                 super::drafts::build::Drafts::global()

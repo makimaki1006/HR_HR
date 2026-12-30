@@ -697,7 +697,12 @@ impl Drafter for Premeeting {
             // 通話 (読めなければ判定しない。「架電なし」にしない)
             let id = task.object_id.as_str();
             let contact_ids = linked_ids(hs, id, &mut assoc, "contacts").await?;
-            let company_ids = linked_ids(hs, id, &mut assoc, "companies").await;
+            // 2 社以上なら主の会社だけ (決まっていなければ会社名は入れない)
+            let (companies, _) = assoc.remove("companies").unwrap_or_default();
+            let company_ids: Vec<String> = cs_assigned::main_company(&companies)
+                .map(|c| c.id.clone())
+                .into_iter()
+                .collect();
             let email_ids = linked_ids(hs, id, &mut assoc, "emails").await;
             let calls = if is_bpo {
                 let direct = linked_ids(hs, id, &mut assoc, "calls").await?;
@@ -743,7 +748,7 @@ impl Drafter for Premeeting {
                     (name, zoom)
                 },
                 read_contact_emails(hs, &contact_ids),
-                async { read_company_name(hs, &company_ids?).await },
+                async { read_company_name(hs, &company_ids).await },
                 async {
                     if !url_wanted {
                         return Err(
@@ -900,7 +905,7 @@ impl Drafter for Premeeting {
                 Ok(Some(c)) => Some(c),
                 Ok(None) => {
                     mail_warnings.push(
-                        "取引に会社が付いていないか、会社名が空です。本文と件名の {会社名} は手で直してください"
+                        "会社名が分かりません（会社が付いていない・2 社以上あって主の会社が決まっていない・会社名が空、のどれか）。本文と件名の {会社名} は手で直してください"
                             .to_string(),
                     );
                     None
