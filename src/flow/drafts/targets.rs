@@ -333,7 +333,7 @@ impl Drafter for Targets {
                     "毎朝の数は、まだこのアプリから読めません".into(),
                 ));
             };
-            let even = ctx.setting(&TARGET_SPLIT) .as_str() == Some("even");
+            let even = ctx.setting(&TARGET_SPLIT).as_str() == Some("even");
             let read = tokio::task::spawn_blocking(move || {
                 read_actuals(&path, &w.0.to_string(), &w.1.to_string(), &w.2.to_string())
             })
