@@ -71,6 +71,7 @@ fn card(deal_id: &str, upcoming: Vec<Upcoming>) -> DealCard {
             old: true,
             mark: String::new(),
         }],
+        hidden_items: None,
         mails: vec![MailRef {
             date: "2026-12-02".into(),
             direction: "sent".into(),

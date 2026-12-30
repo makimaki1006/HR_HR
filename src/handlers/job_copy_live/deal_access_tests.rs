@@ -17,14 +17,30 @@ async fn the_owner_is_decided_by_the_owner_id_not_by_the_name() {
         ("12", "見本 花子", "hanako2@example.test"),
     ];
     let view = view_of(&owners, "11").await;
-    let access = |email| owner_access(view.snapshot.as_deref(), view.read_at, DEAL, email);
+    let access = |email| {
+        owner_access(
+            view.snapshot.as_deref(),
+            view.read_at,
+            DEAL,
+            email,
+            CONSULTANT,
+        )
+    };
     assert_eq!(access("hanako1@example.test"), DealAccess::Full);
     assert_eq!(access("Hanako1@Example.test"), DealAccess::Full);
     assert_eq!(access("hanako2@example.test"), DealAccess::Limited);
     assert_eq!(access("nobody@example.test"), DealAccess::Limited);
     // 担当が替わったら、前の担当は見られない。
     let view = view_of(&owners, "12").await;
-    let access = |email| owner_access(view.snapshot.as_deref(), view.read_at, DEAL, email);
+    let access = |email| {
+        owner_access(
+            view.snapshot.as_deref(),
+            view.read_at,
+            DEAL,
+            email,
+            CONSULTANT,
+        )
+    };
     assert_eq!(access("hanako1@example.test"), DealAccess::Limited);
     assert_eq!(access("hanako2@example.test"), DealAccess::Full);
     // 表に無い取引。
@@ -33,7 +49,8 @@ async fn the_owner_is_decided_by_the_owner_id_not_by_the_name() {
             view.snapshot.as_deref(),
             view.read_at,
             "999",
-            "hanako2@example.test"
+            "hanako2@example.test",
+            CONSULTANT
         ),
         DealAccess::Limited
     );
@@ -45,25 +62,28 @@ async fn an_undecidable_owner_is_not_let_in() {
     let view = view_of(&[("11", "見本 花子", EMAIL)], "11").await;
     let snapshot = view.snapshot.as_deref();
     assert_eq!(
-        owner_access(snapshot, view.read_at, DEAL, EMAIL),
+        owner_access(snapshot, view.read_at, DEAL, EMAIL, CONSULTANT),
         DealAccess::Full
     );
     // まだ読めていない・全件を読み終える前の仮の分・古すぎる分。
-    assert_eq!(owner_access(None, None, DEAL, EMAIL), DealAccess::Unknown);
     assert_eq!(
-        owner_access(snapshot, None, DEAL, EMAIL),
+        owner_access(None, None, DEAL, EMAIL, CONSULTANT),
+        DealAccess::Unknown
+    );
+    assert_eq!(
+        owner_access(snapshot, None, DEAL, EMAIL, CONSULTANT),
         DealAccess::Unknown
     );
     let old = Instant::now().checked_sub(MAX_AGE);
     assert!(old.is_some());
     assert_eq!(
-        owner_access(snapshot, old, DEAL, EMAIL),
+        owner_access(snapshot, old, DEAL, EMAIL, CONSULTANT),
         DealAccess::Unknown
     );
     let mut partial = snapshot.unwrap().clone();
     partial.complete = false;
     assert_eq!(
-        owner_access(Some(&partial), view.read_at, DEAL, EMAIL),
+        owner_access(Some(&partial), view.read_at, DEAL, EMAIL, CONSULTANT),
         DealAccess::Unknown
     );
     // 同じメールの担当者が 2 つあるときは、どちらとも決めない。
@@ -73,13 +93,25 @@ async fn an_undecidable_owner_is_not_let_in() {
     )
     .await;
     assert_eq!(
-        owner_access(view.snapshot.as_deref(), view.read_at, DEAL, EMAIL),
+        owner_access(
+            view.snapshot.as_deref(),
+            view.read_at,
+            DEAL,
+            EMAIL,
+            CONSULTANT
+        ),
         DealAccess::Limited
     );
     // コンサル担当が空の取引。
     let view = view_of(&[("11", "見本 花子", EMAIL)], "").await;
     assert_eq!(
-        owner_access(view.snapshot.as_deref(), view.read_at, DEAL, EMAIL),
+        owner_access(
+            view.snapshot.as_deref(),
+            view.read_at,
+            DEAL,
+            EMAIL,
+            CONSULTANT
+        ),
         DealAccess::Limited
     );
 }

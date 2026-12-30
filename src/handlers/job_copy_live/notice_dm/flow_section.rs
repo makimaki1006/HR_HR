@@ -79,6 +79,11 @@ pub(super) fn on() -> bool {
     FlowState::global().enabled && max_rows().is_some()
 }
 
+/// 見張り役が動いているか (動いていなければ、担当者の一覧が無いので所属は読めない)。
+pub(super) fn watching() -> bool {
+    FlowState::global().enabled
+}
+
 /// 確かめたユニットの所属を読む (監査 Turso の SELECT 1 回)。担当者の一覧は見張り役が最後に読んだもの。
 /// 読めなければ `None` (その日のマネージャーには自分の分だけを出す)。
 pub(super) async fn read_units(audit: AuditDb, now: DateTime<Utc>) -> Option<Units> {
