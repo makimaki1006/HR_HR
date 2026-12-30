@@ -5,18 +5,20 @@
 //!
 //! - **読むだけ**。HubSpot にも人にも何も書かない・送らない。CSV を作るまで (取り込みはオーナー)。
 //! - 重なりは [`classify`] に HubSpot 側の記録 ([`ExistingEntry`]) を渡して判定する。
-//!   HubSpot の会社・取引は、人が「HubSpot と照らす」を押したときだけ、リストの電話番号と社名で探す ([`hubspot`])。
+//!   HubSpot の会社・取引は、人が「HubSpot と照らす」を押したときだけ裏で全部読む ([`hubspot`])。
 //!   読み切れなければ照らしていないのと同じに扱い、**新しいとは判定しない** (D60)。
 //! - 受け取った中身はログに出さない (出すのは大きさ・行数・件数だけ)。
 //!
 //! 重なりは 3 つ:
 //! - 新しい (`new`): 社名の正規化も電話番号の下 9 桁も一致しない
-//! - HubSpot にある (`existing`): 同じ記録に、社名の正規化と電話番号の下 9 桁の両方が一致する
+//! - HubSpot にある (`existing`): 法人番号が HubSpot の取引と同じか、同じ記録に、社名の正規化と電話番号の下 9 桁の
+//!   両方が一致する
 //! - 判断が要る (`needs_review`): 片方だけ一致・同じリストの中の重なり・番号なし・照らしていない
 //!
 //! 判定の決まり (仮。`list_intake.rs` の定数と [`AssignConfig`] で変える):
 //! - 社名の正規化: NFKC → 小文字 → 異体字をそろえる → 法人格を先頭・末尾から外す → 支店名などを末尾から外す
 //!   (外した後にもう一度法人格を外す) → 空白と区切りを消す
+//! - 法人番号: 13 桁のものだけ比べる。HubSpot の取引の全部には入っていないので、一致しなくても「無い」とは決めない
 //! - 電話番号: 数字だけにして下 9 桁 (応募の電話番号の照らしと同じ。9 桁に満たなければ比較しない)
 //! - 正規化した社名が前方一致するだけ (長さが [`MIN_PREFIX_LEN`] 以上。長い方が支店名で終わっていれば 2 文字以上)
 //!   のときは、社名の一致とは見なさない
@@ -32,6 +34,8 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use unicode_normalization::UnicodeNormalization;
+
+use crate::consulting_sync::deals::norm_houjin;
 
 pub mod hubspot;
 
@@ -202,6 +206,9 @@ pub struct ReceivedRow {
     pub address: String,
     /// 受け取ったままの電話番号 (表示用。比較は [`phone_tail9`] で行う)
     pub phone: String,
+    /// 受け取ったままの法人番号 (列が無ければ空)
+    #[serde(default)]
+    pub houjin: String,
     /// 求人の有無 (読めなければ null)
     pub has_job: Option<bool>,
     /// 業種 (列が無ければ空)。配る基準を設定したときだけ使う
@@ -255,6 +262,13 @@ const PHONE_HEADERS: &[&str] = &[
     "tel",
     "phone",
     "telephone",
+];
+const HOUJIN_HEADERS: &[&str] = &[
+    "法人番号",
+    "法人番号(13桁)",
+    "corporatenumber",
+    "houjin",
+    "houjinbangou",
 ];
 const JOB_HEADERS: &[&str] = &[
     "求人",
@@ -466,6 +480,7 @@ pub fn parse_received(bytes: &[u8], limits: &IntakeLimits) -> Result<ParsedList,
         })?;
     let address_idx = find_column(&headers, ADDRESS_HEADERS);
     let phone_idx = find_column(&headers, PHONE_HEADERS);
+    let houjin_idx = find_column(&headers, HOUJIN_HEADERS);
     let job_idx = find_column(&headers, JOB_HEADERS);
     let industry_idx = find_column(&headers, INDUSTRY_HEADERS);
     let employees_idx = find_column(&headers, EMPLOYEE_HEADERS);
@@ -526,6 +541,7 @@ pub fn parse_received(bytes: &[u8], limits: &IntakeLimits) -> Result<ParsedList,
             company_name,
             address: cell(&record, address_idx),
             phone: cell(&record, phone_idx),
+            houjin: cell(&record, houjin_idx),
             has_job: parse_has_job(&cell(&record, job_idx)),
             industry: cell(&record, industry_idx),
             employees: parse_employees(&cell(&record, employees_idx)),
@@ -1069,6 +1085,9 @@ pub struct ExistingEntry {
     pub name: String,
     #[serde(default)]
     pub phone: String,
+    /// 法人番号 (取引だけ。会社には項目が無い)
+    #[serde(default)]
+    pub houjin: String,
 }
 
 /// 重なりの 3 区分。
@@ -1091,7 +1110,7 @@ pub struct MatchedEntry {
     pub name: String,
     /// HubSpot で開く URL
     pub url: String,
-    /// 何が一致したか (`name` / `name_prefix` / `name_branch` / `phone`)
+    /// 何が一致したか (`houjin` / `name` / `name_prefix` / `name_branch` / `phone`)
     pub matched_on: Vec<String>,
 }
 
@@ -1102,6 +1121,9 @@ pub struct ClassifiedRow {
     pub company_name: String,
     pub address: String,
     pub phone: String,
+    /// 受け取ったままの法人番号
+    #[serde(default)]
+    pub houjin: String,
     pub has_job: Option<bool>,
     #[serde(default)]
     pub industry: String,
@@ -1110,7 +1132,7 @@ pub struct ClassifiedRow {
     pub bucket: OverlapBucket,
     /// 判定の理由 (必ず 1 つ以上)
     pub reasons: Vec<String>,
-    /// 電話番号が無いか、9 桁に足りなくて比較できなかった
+    /// 電話番号が無いか、9 桁に足りなくて比較できなかった (法人番号で HubSpot にあると分かった行は false)
     pub no_phone: bool,
     /// 同じリストの中で重なる先頭の行番号
     pub duplicate_of: Option<u32>,
@@ -1155,6 +1177,7 @@ pub fn classify(
     // HubSpot 側の索引 (社名の正規化 / 電話番号の下 9 桁 / 前方一致用の並び)
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     let mut by_phone: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_houjin: HashMap<String, Vec<usize>> = HashMap::new();
     let mut sorted_names: Vec<(String, usize, bool)> = Vec::new();
     let mut by_branch: HashMap<String, Vec<usize>> = HashMap::new();
     if let Some(list) = existing {
@@ -1171,6 +1194,9 @@ pub fn classify(
             if let Some(tail) = phone_tail9(&entry.phone) {
                 by_phone.entry(tail).or_default().push(i);
             }
+            if let Some(h) = norm_houjin(&entry.houjin) {
+                by_houjin.entry(h).or_default().push(i);
+            }
         }
         sorted_names.sort();
     }
@@ -1186,7 +1212,6 @@ pub fn classify(
         let name = key.name.clone();
         let branch_keys = key.branch_keys();
         let tail = phone_tail9(&row.phone);
-        let no_phone = tail.is_none();
 
         let mut reasons: Vec<String> = Vec::new();
         let mut matched: Vec<MatchedEntry> = Vec::new();
@@ -1195,6 +1220,7 @@ pub fn classify(
         let mut prefix_hit = false;
         let mut branch_hit = false;
         let mut both_same_entry = false;
+        let mut houjin_hit = false;
         let mut truncated = false;
 
         if let Some(list) = existing {
@@ -1238,6 +1264,12 @@ pub fn classify(
                     hit.entry(*i).or_default().push("phone");
                 }
             }
+            if let Some(h) = norm_houjin(&row.houjin) {
+                for i in by_houjin.get(&h).into_iter().flatten() {
+                    hit.entry(*i).or_default().push("houjin");
+                    houjin_hit = true;
+                }
+            }
 
             let mut idx: Vec<usize> = hit.keys().copied().collect();
             idx.sort_unstable();
@@ -1273,11 +1305,11 @@ pub fn classify(
                     matched_on: on.into_iter().map(str::to_string).collect(),
                 });
             }
-            // 同じ記録に両方が一致したものだけ残す (ほかは理由に書く)
-            if both_same_entry {
+            // 同じ会社だと言えるものだけ残す (ほかは理由に書く)
+            if both_same_entry || houjin_hit {
                 matched.retain(|m| {
-                    m.matched_on.contains(&"name".to_string())
-                        && m.matched_on.contains(&"phone".to_string())
+                    let on = |k: &str| m.matched_on.iter().any(|x| x == k);
+                    on("houjin") || (on("name") && on("phone"))
                 });
             }
             if matched.len() > MAX_MATCHED {
@@ -1285,6 +1317,8 @@ pub fn classify(
                 truncated = true;
             }
         }
+
+        let no_phone = tail.is_none() && !houjin_hit;
 
         // 同じリストの中の重なり (先頭の行番号)
         let mut duplicate_of: Option<u32> = None;
@@ -1339,7 +1373,10 @@ pub fn classify(
             seen_phone.entry(t.clone()).or_insert(row.row_no);
         }
 
-        let bucket = if both_same_entry {
+        let bucket = if houjin_hit {
+            reasons.push("法人番号が HubSpot の取引と同じ".to_string());
+            OverlapBucket::Existing
+        } else if both_same_entry {
             reasons.push(
                 "社名の正規化と電話番号の下 9 桁が、同じ HubSpot の記録に一致した".to_string(),
             );
@@ -1432,6 +1469,7 @@ pub fn classify(
             company_name: row.company_name.clone(),
             address: row.address.clone(),
             phone: row.phone.clone(),
+            houjin: row.houjin.clone(),
             has_job: row.has_job,
             industry: row.industry.clone(),
             employees: row.employees,
@@ -1779,10 +1817,11 @@ pub fn to_csv(rows: &[ClassifiedRow]) -> String {
 }
 
 /// 番号なしの会社の一覧の見出し。電話番号を入れて、そのままもう一度読み込める ([`parse_received`])。
-pub const NO_PHONE_CSV_HEADERS: [&str; 7] = [
+pub const NO_PHONE_CSV_HEADERS: [&str; 8] = [
     "会社名",
     "所在地",
     "電話番号",
+    "法人番号",
     "求人",
     "業種",
     "従業員数",
@@ -1803,6 +1842,7 @@ pub fn to_no_phone_csv(rows: &[ClassifiedRow]) -> String {
             guard_csv_value(&row.company_name),
             guard_csv_value(&row.address),
             guard_csv_value(&row.phone),
+            guard_csv_value(&row.houjin),
             job.to_string(),
             guard_csv_value(&row.industry),
             row.employees.map(|n| n.to_string()).unwrap_or_default(),
@@ -1841,7 +1881,7 @@ pub enum HubspotSource {
     None,
     /// 確かめ用に渡された JSON (本物の HubSpot ではない)
     Request,
-    /// HubSpot の会社・取引を、リストの電話番号と社名で探し終えた
+    /// HubSpot の会社・取引を全部読んだ
     Hubspot,
 }
 
@@ -1850,7 +1890,7 @@ pub enum HubspotSource {
 pub struct ListIntakeResponse {
     pub limits: IntakeLimits,
     pub hubspot_source: HubspotSource,
-    /// 照らした HubSpot の記録の数 (`hubspot` のときは、探して当たった記録の数)
+    /// 照らした HubSpot の記録の数
     pub existing_count: u32,
     /// 検出した文字コード
     pub encoding: String,
@@ -1922,16 +1962,20 @@ pub fn build_response(
         None => HubspotSource::None,
         Some(_) => HubspotSource::Request,
     };
+    let count = existing.map_or(0, |l| l.len() as u32);
     Ok(respond(
-        &parsed, existing, source, assign, limits, portal_id,
+        &parsed, existing, source, count, assign, limits, portal_id,
     ))
 }
 
 /// 読めた行から応答を作る (純粋な部分。口からも試験からも同じ道を通す)。
+///
+/// `existing_count` は照らした記録の数 (`existing` には当たりうる記録だけが入っていることがある)。
 fn respond(
     parsed: &ParsedList,
     existing: Option<&[ExistingEntry]>,
     source: HubspotSource,
+    existing_count: u32,
     assign: &AssignConfig,
     limits: &IntakeLimits,
     portal_id: &str,
@@ -2024,7 +2068,7 @@ fn respond(
     ListIntakeResponse {
         limits: *limits,
         hubspot_source: source,
-        existing_count: existing.map_or(0, |l| l.len() as u32),
+        existing_count,
         encoding: parsed.encoding.to_string(),
         counts,
         rows,

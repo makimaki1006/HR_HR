@@ -302,7 +302,7 @@ describe("リストの受け取りと配る案の画面", () => {
     );
     await screen.findByText("行の一覧");
     expect(document.querySelector(".li-result")?.textContent).toContain(
-      "当たった会社・取引は 300,000 件です（2026/12/30 10:20 まで）",
+      "300,000 件と照らしました（2026/12/30 10:20 まで）",
     );
     expect(
       screen.getByRole("button", { name: "取り込み用の CSV を保存する" }).hasAttribute("disabled"),
@@ -310,10 +310,11 @@ describe("リストの受け取りと配る案の画面", () => {
     expect(screen.getByRole("button", { name: "番号なしの一覧を保存する" })).toBeTruthy();
   });
 
-  it("照らしている途中で仕事が消えたら、止まったと出す", async () => {
+  it("照らしている途中で仕事が消えたら、照らし終わっていないと出し、CSV を出さない", async () => {
     installCheck([{ status: "reading", read: 1, expected: 9 }, NO_CHECK]);
     render(<ListIntakeScreen pollMs={20} />);
-    expect((await screen.findByRole("alert")).textContent).toContain("途中で止まりました");
+    expect((await screen.findByRole("alert")).textContent).toContain("照らし終わっていません");
+    expect(screen.queryByRole("button", { name: "取り込み用の CSV を保存する" })).toBeNull();
   });
 
   it("照らせなかったときは、理由を出して結果を出さない", async () => {

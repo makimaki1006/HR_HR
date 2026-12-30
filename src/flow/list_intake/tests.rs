@@ -24,6 +24,7 @@ fn existing(kind: ExistingKind, id: &str, name: &str, phone: &str) -> ExistingEn
         id: id.to_string(),
         name: name.to_string(),
         phone: phone.to_string(),
+        houjin: String::new(),
     }
 }
 
@@ -33,6 +34,7 @@ fn row(row_no: u32, name: &str, phone: &str) -> ReceivedRow {
         company_name: name.to_string(),
         address: String::new(),
         phone: phone.to_string(),
+        houjin: String::new(),
         has_job: None,
         industry: String::new(),
         employees: None,
@@ -771,6 +773,7 @@ fn 取り込み用のcsvは新しい行だけで式として読まれない() {
                 company_name: "=cmd|' /C calc'!A0".to_string(),
                 address: "東京都".to_string(),
                 phone: "+81-3-0000-0001".to_string(),
+                houjin: String::new(),
                 has_job: Some(true),
                 industry: String::new(),
                 employees: None,
@@ -780,6 +783,7 @@ fn 取り込み用のcsvは新しい行だけで式として読まれない() {
                 company_name: "サンプル測量".to_string(),
                 address: "大阪府".to_string(),
                 phone: "06-0000-0002".to_string(),
+                houjin: String::new(),
                 has_job: None,
                 industry: String::new(),
                 employees: None,
@@ -789,6 +793,7 @@ fn 取り込み用のcsvは新しい行だけで式として読まれない() {
                 company_name: "テスト商事".to_string(),
                 address: "福岡県".to_string(),
                 phone: "092-000-0003".to_string(),
+                houjin: String::new(),
                 has_job: Some(false),
                 industry: String::new(),
                 employees: None,
@@ -1261,8 +1266,39 @@ fn 取り込み用のcsvはhubspotを読み切ったときだけ作る() {
     let data = csv(&["サンプル測量,東京都,03-0000-0001,あり"]);
     let parsed = parse_received(&data, &limits()).unwrap();
     let cfg = AssignConfig::default();
-    let of = |source| respond(&parsed, Some(&[]), source, &cfg, &limits(), PORTAL);
+    let of = |source| respond(&parsed, Some(&[]), source, 500, &cfg, &limits(), PORTAL);
     let res = of(HubspotSource::Hubspot);
     assert!(res.csv.contains("サンプル測量"));
+    assert_eq!(res.existing_count, 500);
     assert!(of(HubspotSource::Request).csv.is_empty());
+}
+
+/// 法人番号が同じ取引があれば、社名も電話番号も違っても「ある」。違うだけでは「無い」とも「ある」とも決めない
+#[test]
+fn 法人番号が同じ取引があればhubspotにあるにする() {
+    let data = "会社名,電話番号,法人番号\n今の名前の会社,,1-2345-6789-0123\nテスト商事,06-0000-0002,2222222222222\n架空工業,092-000-0003,1701-000000-5\n";
+    let deal = |id: &str, name: &str, houjin: &str| ExistingEntry {
+        houjin: houjin.to_string(),
+        ..existing(ExistingKind::Deal, id, name, "")
+    };
+    let list = [
+        deal("9001", "前の名前の会社", "1234567890123"),
+        deal("9002", "テスト商事＿本社", "3333333333333"),
+        deal("9003", "13 桁でない番号の会社", "1701-000000-5"),
+    ];
+    let res = build_response(
+        data.as_bytes(),
+        Some(&list),
+        &AssignConfig::default(),
+        &limits(),
+        PORTAL,
+    )
+    .unwrap();
+    let r = &res.rows;
+    assert_eq!(r[0].bucket, OverlapBucket::Existing);
+    assert_eq!(r[0].matched[0].id, "9001");
+    assert_eq!(r[0].matched[0].matched_on, ["houjin"]);
+    assert_eq!(r[1].bucket, OverlapBucket::NeedsReview);
+    assert_eq!(r[2].bucket, OverlapBucket::New);
+    assert_eq!(res.counts.no_phone, 0, "ある会社の番号は調べなくてよい");
 }

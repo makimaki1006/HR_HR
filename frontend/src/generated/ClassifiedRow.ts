@@ -6,13 +6,17 @@ import type { Team } from "./Team";
 /**
  * 判定した 1 行。
  */
-export type ClassifiedRow = { row_no: number, company_name: string, address: string, phone: string, has_job: boolean | null, industry: string, employees: number | null, bucket: OverlapBucket, 
+export type ClassifiedRow = { row_no: number, company_name: string, address: string, phone: string, 
+/**
+ * 受け取ったままの法人番号
+ */
+houjin: string, has_job: boolean | null, industry: string, employees: number | null, bucket: OverlapBucket, 
 /**
  * 判定の理由 (必ず 1 つ以上)
  */
 reasons: Array<string>, 
 /**
- * 電話番号が無いか、9 桁に足りなくて比較できなかった
+ * 電話番号が無いか、9 桁に足りなくて比較できなかった (法人番号で HubSpot にあると分かった行は false)
  */
 no_phone: boolean, 
 /**

@@ -15,7 +15,7 @@ started_at: string | null,
  */
 finished_at: string | null, 
 /**
- * 終わった検索の数 / 全部の検索の数
+ * 読んだ件数 / 見込みの件数
  */
 read: number, expected: number, 
 /**
