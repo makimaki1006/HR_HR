@@ -59,7 +59,9 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J07: "apo", // アポ日確定 → 商談の前日の確認
   J08: "meeting", // 商談の翌営業日、まだアポ日確定のまま
   J08b: "meeting", // 商談の日にメモが付いた → フォローを送る
+  J08c: "meeting", // ヨミの商談が止まっている（毎週月曜から）
   J09: "meeting", // 商談日が来た → BPO の取引を実施処理・未実施処理へ
+  J09b: "meeting", // 商談が実施できなかった → 取り直すか、次回架電日を入れる
   J10: "order", // 商談 → A ヨミ（申込書を送る）
   J10c: "order", // 申込書を送って 2 営業日 → 返事を確かめる
   J12: "order", // A ヨミ → 申込書を作って送る
@@ -67,7 +69,7 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J14: "order", // 成約 → 計上の取引・納品管理へ
   J14b: "order", // 成約から 1 営業日 → 計上の取引が無い
   J15: "order", // 計上: 1 次チェック待ち
-  J15b: "order", // 計上: キャンセル発生
+  J15b: "order", // 計上: キャンセルになった（計上と承認の記録）
   J16: "order", // 計上済 → 請求・入金
   J16b: "order", // 月末 → 会計ソフトのファイル
   J16c: "order", // 月初 → 請求書の下書き
@@ -89,6 +91,8 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J22d: "operation", // 定期 MTG の予定日の 2 営業日前
   J23: "renewal", // 満了 90 日前 → 継続の情報
   J24: "renewal", // 満了 60 日前 → 継続 MTG
+  J24b: "renewal", // 継続のヨミのまま満了 → 続けるか終わるかを決める
+  J24c: "renewal", // 継続済 → 次の契約の取引を作る
   J25: "recontract", // 解約 → 3 か月 → FS の架電リストへ戻す
 };
 

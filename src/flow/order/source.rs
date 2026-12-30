@@ -357,6 +357,8 @@ pub struct PaymentData {
     /// 銀行の明細 (「入金明細(連携)」の全部の行) の最初の日と最後の日。明細が無ければ None。
     /// 「入金データ」は仕訳の済んだ入金だけなので、いつまで読めたかの根拠にしない
     pub range: Option<(NaiveDate, NaiveDate)>,
+    /// 「HubSpot債権」の行の数 (ステージを問わない)。0 なら、請求を読めていない
+    pub receivable_rows: usize,
     /// 突合結果で実行済みなので、未入金から外した請求の数
     pub settled: usize,
 }
@@ -548,6 +550,7 @@ fn payment_data(
         out.range = Some(out.range.map_or((on, on), |(a, b)| (a.min(on), b.max(on))));
     }
 
+    out.receivable_rows = rec.rows.len();
     let mut unread = 0;
     for r in rec
         .rows

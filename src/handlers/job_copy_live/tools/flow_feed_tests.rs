@@ -131,9 +131,18 @@ fn 掲載中なのに7日応募が無い案件だけを回の日から出す() {
         started: Some(day("2027-06-06")),
         ..listing(Live)
     };
-    for l in [vec![listing(Ended)], vec![young]] {
+    for l in [vec![listing(Ended)], vec![young.clone()]] {
         assert_eq!(ids(&quiet(vec![work("1", "a", l, &[])])), (vec![], 0));
     }
+    // 始めた日の分からない求人だけなら、件数に入れる。7 日たった求人がほかにあれば出す
+    let no_start = One {
+        started: None,
+        ..listing(Live)
+    };
+    let one = |l: Vec<One>| ids(&quiet(vec![work("1", "a", l, &[])]));
+    assert_eq!(one(vec![no_start.clone()]), (vec![], 1));
+    assert_eq!(one(vec![no_start.clone(), young.clone()]), (vec![], 1));
+    assert_eq!(one(vec![no_start, listing(Live)]).0.len(), 1);
     // 確かめられない: 応募日の無い応募・媒体の取り込みが止まっている・状態が読めない
     let mut undated = work("1", "a", live(), &[]);
     undated.apps.as_mut().unwrap().undated = 1;

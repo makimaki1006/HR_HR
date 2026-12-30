@@ -11,10 +11,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use chrono::{Duration, NaiveDate, TimeZone};
 use serde_json::{json, Value};
 
-use super::detect::{jst, parse_hubspot_time, BusinessCalendar, FlowRecord, OwnerInfo};
+use super::detect::{
+    jst, parse_hubspot_time, BusinessCalendar, CompanyDeal, FlowRecord, OwnerInfo,
+};
 use super::rules::{
     Condition, DateSource, ObjectKind, ObjectProperties, PipelineDef, Pipelines, ResolvedRule,
-    RuleKind, CURRENT_STAGE_ENTERED,
+    RuleKind, CONTRACT_START, CURRENT_STAGE_ENTERED,
 };
 use crate::hubspot::{HubSpotClient, HubSpotError};
 
@@ -381,8 +383,8 @@ pub fn plan(
     let (mut lo_ms, mut hi_ms) = (day_start_ms(lo), day_end_ms(hi));
     let mut source = rule.rule.date_source()?;
     let mut fallback = rule.rule.start_fallback_property.as_ref();
-    // 元の日が HR_HR 側の記録: 日付では絞れないので、今そのステージにいる取引を全部読み、判定で記録の日を見る
-    if rule.record_dated() {
+    // 元の日が HR_HR 側の記録・次の予定: 日付では絞れないので、今そのステージにいる取引を全部読み、判定で日を見る
+    if rule.reads_whole_stage() {
         if out_of_range {
             return None;
         }
@@ -435,6 +437,8 @@ pub fn plan(
             }
             chunk(b, groups)
         }
+        // 上で、今のステージに入った日に直してある
+        (DateSource::NextAction { .. }, _) => return None,
         // ステージに入った時刻: ステージごとのまとまり
         (DateSource::CurrentStageEntered, None) => {
             let groups = stage_groups();
@@ -514,6 +518,7 @@ fn record_of(rule: &ResolvedRule, r: &Value) -> Option<FlowRecord> {
         stage: get(o.stage_property()),
         props,
         newer_company_deal: None,
+        company_deals: None,
         weight: None,
         key_suffix: String::new(),
     })
@@ -866,6 +871,9 @@ pub async fn count_for_owner(
                 base: sp.base.clone(),
                 groups: vec![g.clone()],
             };
+            // 担当を名指しするので「担当が空でない」は要らない (HubSpot の条件は 1 まとまり 6 個まで)
+            one.base
+                .retain(|x| x["propertyName"] != owner_property || x["operator"] != "HAS_PROPERTY");
             one.base.push(f(owner_property, "EQ", owner_id));
             for (lo, into) in [(Some(p.lo_ms), &mut all), (split_ms, &mut fresh)] {
                 let Some(lo) = lo else { continue };
@@ -984,6 +992,77 @@ async fn mark_newer_company_deals(
         r.newer_company_deal = Some(newer);
     }
     Ok(())
+}
+
+/// 取引ごとの、同じ会社のほかの取引 (キャンセル・次の契約を見るため)。会社が無い取引は空の一覧
+pub async fn company_deals(
+    client: &HubSpotClient,
+    ids: &[String],
+    stats: &mut ReadStats,
+) -> Result<HashMap<String, Option<std::sync::Arc<Vec<CompanyDeal>>>>, HubSpotError> {
+    let uniq = |it: Vec<String>| -> Vec<String> {
+        it.into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    stats.other_calls += ids.len().div_ceil(500) as u32;
+    let companies = client
+        .batch_association_ids_complete("deals", "companies", ids)
+        .await?;
+    let all_companies = uniq(companies.values().flatten().cloned().collect());
+    let deals_of = if all_companies.is_empty() {
+        HashMap::new()
+    } else {
+        stats.other_calls += all_companies.len().div_ceil(500) as u32;
+        client
+            .batch_association_ids_complete("companies", "deals", &all_companies)
+            .await?
+    };
+    let others = uniq(deals_of.values().flatten().cloned().collect());
+    let mut read: HashMap<String, CompanyDeal> = HashMap::new();
+    if !others.is_empty() {
+        stats.other_calls += others.len().div_ceil(100) as u32;
+        let props = ["pipeline", "dealstage", "createdate", CONTRACT_START];
+        for r in client.batch_read("deals", &others, &props).await? {
+            let get = |k: &str| {
+                r.properties
+                    .get(k)
+                    .and_then(|v| v.as_deref())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            };
+            let deal = CompanyDeal {
+                id: r.id.clone(),
+                pipeline: get("pipeline"),
+                stage: get("dealstage"),
+                created_ms: parse_hubspot_time(&get("createdate"))
+                    .map(|t| t.timestamp_millis())
+                    .unwrap_or(0),
+                contract_start: parse_hubspot_time(&get(CONTRACT_START)).map(|t| t.date_naive()),
+            };
+            read.insert(r.id, deal);
+        }
+    }
+    Ok(ids
+        .iter()
+        .map(|id| {
+            // 会社が付いていない・返らなかった取引がある: 確かめられない
+            let list: Option<BTreeMap<&str, CompanyDeal>> =
+                companies.get(id).filter(|c| !c.is_empty()).and_then(|c| {
+                    c.iter()
+                        .flat_map(|c| deals_of.get(c).into_iter().flatten())
+                        .filter(|d| *d != id)
+                        .map(|d| read.get(d).map(|r| (d.as_str(), r.clone())))
+                        .collect()
+                });
+            (
+                id.clone(),
+                list.map(|l| std::sync::Arc::new(l.into_values().collect())),
+            )
+        })
+        .collect())
 }
 
 /// 求人ごとの記録が、対象の求人の全部にそろっている取引。

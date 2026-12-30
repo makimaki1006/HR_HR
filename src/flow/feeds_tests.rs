@@ -172,6 +172,16 @@ fn 締結した申込書を会社名の同じ商談に当て_1つに決まると
     );
     // 同じ会社に中身の同じ取引がほかにあれば、書類の ID を付けない
     assert_eq!(keys(&["1"])[0], row("1", ""));
+    // その商談の書類だと言えるときだけ題を言い切り、言えないときは確かめてもらう (D127)
+    let one = |twins: &[&str]| hits[0].record(&twins.iter().map(|s| s.to_string()).collect());
+    let (sure, unsure) = (one(&[]), one(&["1"]));
+    assert_eq!(sure.title, "架空商事（申込書の締結 06/14）");
+    assert_eq!(sure.prop(UNSURE), None);
+    assert_eq!(
+        unsure.title,
+        "架空商事（申込書の締結 06/14。この商談の申込書かを確かめる）"
+    );
+    assert_eq!(unsure.prop(UNSURE), Some("yes"));
     let r = hits[1].record(&BTreeSet::new());
     assert!(r.title.contains("同じ会社の商談が 2 件"), "{}", r.title);
     assert_eq!(
@@ -277,8 +287,13 @@ fn 期日を過ぎた請求は業務管理部とcsに1行ずつ_額は出さな�
     let due = drafts::payments::Overdue {
         ready: vec![notice("1"), notice("2")],
         held: 4,
+        warnings: vec!["読めない請求が 1 件".into()],
     };
-    let (r, notes) = overdue_records(&due, &[("1".to_string(), "201".to_string())].into());
+    let (r, notes) = overdue_records(
+        &due,
+        &[("1".to_string(), "201".to_string())].into(),
+        day("2027-06-15"),
+    );
     let got: Vec<_> = (r.iter())
         .map(|r| (r.id.as_str(), r.key_suffix.as_str(), r.prop(CS_OWNER)))
         .collect();
@@ -290,13 +305,16 @@ fn 期日を過ぎた請求は業務管理部とcsに1行ずつ_額は出さな�
             ("2", ":to:ops", None)
         ]
     );
+    // 動かし始める日より前の期日でも畳まない印は、業務管理部の行だけ (D126)
+    let chase: Vec<_> = r.iter().map(|r| r.prop(CHASE_ON)).collect();
+    assert_eq!(chase, [Some("2027-06-15"), None, Some("2027-06-15")]);
     // 題・担当・ほかの項目のどこにも額が無い (一覧はほかの人にも見える)
     let text = format!("{r:?} {notes:?}");
     for yen in ["123456", "123,456", "円"] {
         assert!(!text.contains(yen), "{text}");
     }
     assert!(
-        notes[0].contains("4 件") && notes[1].contains("1 件"),
+        notes[0].contains("読めない請求") && notes[1].contains("4 件") && notes[2].contains("1 件"),
         "{notes:?}"
     );
 }
@@ -333,4 +351,51 @@ fn 両方のパイプラインに未済の取引がある会社だけを数え�
         r[0].prop(RecordSource::DuplicateCompanies.start_property()),
         Some("2027-06-15")
     );
+}
+
+/// 担当者 301 が未済を 1,200 件、302 が 30 件持つ
+async fn fake_owners(req: axum::extract::Request) -> axum::Json<Value> {
+    if req.uri().path().ends_with("/owners") {
+        let archived = req.uri().query().unwrap_or("").contains("archived=true");
+        let one =
+            |id: &str| json!({"id": id, "email": format!("{id}@example.com"), "firstName": id});
+        let rows = if archived {
+            vec![one("399")]
+        } else {
+            vec![one("301"), one("302")]
+        };
+        return axum::Json(json!({ "results": rows }));
+    }
+    let body = axum::body::to_bytes(req.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    let filters = body["filterGroups"][0]["filters"].as_array().unwrap();
+    let owner = (filters.iter()).find(|f| f["propertyName"] == "hubspot_owner_id");
+    let total = if owner.unwrap()["value"] == "301" {
+        1200
+    } else {
+        30
+    };
+    axum::Json(json!({"total": total, "results": []}))
+}
+
+#[tokio::test]
+async fn 配る前の預かりの人を_j03と同じ件数の線と名指しで見分ける() {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let app = axum::Router::new().fallback(fake_owners);
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let hs = HubSpotClient::new("fake-key".into(), &base, Default::default()).unwrap();
+    let stages: BTreeMap<String, String> = [("f1".to_string(), FS.to_string())].into();
+    let mut spec = HoldingSpec::default();
+    let got = holders(&hs, &spec, &stages).await.unwrap();
+    assert_eq!(got.iter().collect::<Vec<_>>(), ["301"]);
+    spec.exclude = vec!["301".into()];
+    spec.include = vec!["302@example.com".into()];
+    let got = holders(&hs, &spec, &stages).await.unwrap();
+    assert_eq!(got.iter().collect::<Vec<_>>(), ["302"]);
+    // 退職した人は担当に使わない
+    let owners = owners(&hs).await.unwrap();
+    assert!(usable(&owners["301"]) && !usable(&owners["399"]));
 }

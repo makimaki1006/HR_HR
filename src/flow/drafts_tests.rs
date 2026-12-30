@@ -1108,6 +1108,7 @@ fn 記録を日付の元にした決まりが始まり_記録とステージで�
                 .into_iter()
                 .collect(),
             newer_company_deal: None,
+            company_deals: None,
             weight: None,
             key_suffix: String::new(),
         }];
@@ -1846,6 +1847,7 @@ fn 求人ごとの確認は対象の全部にそろったときだけ取引に�
         stage: String::new(),
         props: Default::default(),
         newer_company_deal: None,
+        company_deals: None,
         weight: None,
         key_suffix: String::new(),
     }];

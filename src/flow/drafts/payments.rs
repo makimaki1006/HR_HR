@@ -104,6 +104,10 @@ fn confirm(
     before - notices.len()
 }
 
+fn dropped_note(n: usize) -> String {
+    format!("シートでは未入金でも、HubSpot では回収前でなくなっていた請求 {n} 件を外しました（シートの同期が古いようです）")
+}
+
 fn drafts(m: &Matched, dropped: usize) -> Vec<FlowDraft> {
     let Matched {
         data,
@@ -150,9 +154,7 @@ fn drafts(m: &Matched, dropped: usize) -> Vec<FlowDraft> {
     let mut warnings = data.warnings.clone();
     warnings.extend(rep.notes.iter().cloned());
     if dropped > 0 {
-        warnings.push(format!(
-            "シートでは未入金でも、HubSpot では回収前でなくなっていた請求 {dropped} 件を外しました（シートの同期が古いようです）"
-        ));
+        warnings.push(dropped_note(dropped));
     }
     warnings.push(
         "期日の列が無いので、請求日から設定の決まりで数えています。実際の期日と合うか確かめてください"
@@ -270,18 +272,35 @@ pub(crate) struct Overdue {
     pub(crate) ready: Vec<OverdueNotice>,
     /// 言い切れないものの数
     pub(crate) held: usize,
+    /// シートで読めなかった行など (件数だけの文。額・会社名は無い)
+    pub(crate) warnings: Vec<String>,
 }
 
 pub(crate) async fn overdue(
     ctx: &DraftCtx,
     sheet: &dyn SheetSource,
 ) -> Result<Overdue, DraftError> {
-    let (m, _) = checked(ctx, sheet).await?;
+    let (m, dropped) = checked(ctx, sheet).await?;
+    to_overdue(m, dropped)
+}
+
+fn to_overdue(m: Matched, dropped: usize) -> Result<Overdue, DraftError> {
+    if m.data.receivable_rows == 0 {
+        // 見出しだけのときに「期日を過ぎた請求は無い」と言わない
+        return Err(DraftError(
+            "経理のシートの「HubSpot債権」が 0 行で、請求を読めていません".into(),
+        ));
+    }
+    let mut warnings = m.data.warnings;
+    if dropped > 0 {
+        warnings.push(dropped_note(dropped));
+    }
     let (ready, held): (Vec<_>, Vec<_>) = (m.notices.into_iter())
         .partition(|n| n.action == OverdueAction::Reminder && n.reminder_text.is_some());
     Ok(Overdue {
         ready,
         held: held.len(),
+        warnings,
     })
 }
 

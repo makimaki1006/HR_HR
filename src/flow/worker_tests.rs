@@ -185,11 +185,14 @@ fn searches(st: &Shared) -> usize {
 /// 役割の対応を入れた設定で周回する状態
 async fn flow_with_config() -> Arc<FlowState> {
     let flow = Arc::new(FlowState::new(true));
-    // HR_HR 側の記録を使う決まり (J17b・J20b・J10c・J19b) は監査 DB の無いこの試験では判定できないので止める
+    // HR_HR 側の記録を使う決まり (J07・J15b・J17b・J20b・J10c・J19b) は監査 DB の無いこの試験では判定できないので止める
     // (記録を使う決まりは「周回はhr_hr側の記録を日付の元に使い…」の試験で見る)
     let mut cfg = config();
     for r in &mut cfg.rules {
-        if matches!(r.id.as_str(), "J17b" | "J20b" | "J10c" | "J19b") {
+        if matches!(
+            r.id.as_str(),
+            "J07" | "J15b" | "J17b" | "J20b" | "J10c" | "J19b"
+        ) {
             r.enabled = false;
         }
     }
@@ -244,10 +247,17 @@ async fn flow_enabledが無ければhubspotを1回も読まない() {
     assert!(super::worker::enabled_from(Some(" 1 ")));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn 周回1回のsearchの回数を数える() {
     let (client, st) = start_fake(Fake::default()).await;
-    let flow = flow_with_config().await;
+    // HR_HR 側の記録を使う決まりも含めて、全部の決まりで数える
+    let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let flow = Arc::new(FlowState::new(true));
+    flow.set_settings(StoredSettings {
+        config: Some(config()),
+        ..Default::default()
+    })
+    .await;
     // 15 分おきに 4 時間ぶん回す
     let start = at(NOW);
     let mut per_cycle = Vec::new();
@@ -257,7 +267,7 @@ async fn 周回1回のsearchの回数を数える() {
         let s = flow
             .run_cycle(
                 &client,
-                None,
+                Some(&audit),
                 start + chrono::Duration::minutes(15 * i),
                 "1234",
             )
@@ -883,7 +893,7 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     let admin = login(&app, ADMIN).await;
     let (s, v) = call(&app, "GET", "/api/flow/rules", Some(&admin), false, "").await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 41);
+    assert_eq!(v["config"]["rules"].as_array().unwrap().len(), 45);
     assert_eq!(v["problems"].as_array().unwrap().len(), 0, "{v}");
     // 保存: 形が違えば 400、ステージ名が HubSpot に無ければ 400 (何も保存しない)
     let (s, v) = call(
@@ -1069,6 +1079,102 @@ async fn 申込書を送った記録の入った取引はj10から外し_記録�
     assert_eq!(j10(&flow), ["51"]);
 }
 
+/// 記録を読めない間: 前日の確認は出し (D125)、「キャンセル計上済」の分は出さない (D124)。どちらも画面に書く
+#[tokio::test(flavor = "multi_thread")]
+async fn 記録を読めない間もj07は出し_キャンセル計上済は出さない() {
+    use super::records::{self, Who};
+    let deal = |id: &str, pipeline: &str, stage: &str, more: Value| {
+        let mut v = json!({"id": id, "properties": {
+            "dealname": format!("架空取引{id}"), "pipeline": pipeline, "dealstage": stage,
+            "hs_v2_date_entered_current_stage": "2026-12-15T03:00:00Z", "hubspot_owner_id": "101"
+        }});
+        for (k, x) in more.as_object().unwrap() {
+            v["properties"][k] = x.clone();
+        }
+        v
+    };
+    let meeting = json!({"scheduled_business_meeting_date": "2026-12-17"});
+    let (client, _st) = start_fake(Fake {
+        results: vec![
+            (
+                "52035886".into(),
+                deal("60", "21724969", "52035886", meeting),
+            ),
+            (
+                "53282440".into(),
+                deal("61", "22417753", "53282440", json!({})),
+            ),
+            (
+                "53292313".into(),
+                deal("62", "22417753", "53292313", json!({})),
+            ),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let flow = Arc::new(FlowState::new(true));
+    let mut cfg = config();
+    for r in &mut cfg.rules {
+        r.enabled = matches!(r.id.as_str(), "J07" | "J15b");
+    }
+    flow.set_settings(StoredSettings {
+        config: Some(cfg),
+        ..Default::default()
+    })
+    .await;
+    let rows = |now: &str| {
+        let r = flow.response(at(now), |_| true);
+        let mut v: Vec<String> = r
+            .tasks
+            .iter()
+            .map(|t| format!("{} {}", t.junction, t.object_id))
+            .collect();
+        v.sort();
+        (v, r.problems)
+    };
+    let told = |p: &[String], label: &str| {
+        p.iter()
+            .any(|x| x.contains(label) && x.contains("記録を読めない"))
+    };
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let (v, p) = rows(NOW);
+    assert_eq!(v, ["J07 60", "J15b 62"]);
+    assert!(told(&p, "「商談の前日の確認」"), "{p:?}");
+    assert!(told(&p, "「キャンセルの計上と承認の記録」"), "{p:?}");
+    assert!(!p.iter().any(|x| x.contains("判定できません")), "{p:?}");
+    // 読めたら、記録の無い計上済も出る
+    let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let later = "2026-12-16T10:20:00+09:00";
+    flow.run_cycle(&client, Some(&audit), at(later), "1234")
+        .await;
+    let (v, p) = rows(later);
+    assert_eq!(v, ["J07 60", "J15b 61", "J15b 62"]);
+    assert!(!told(&p, "「"), "{p:?}");
+    // 記録を入れたら消える
+    for (deal, kind, value) in [
+        ("60", "meeting_confirmed", "2026-12-17"),
+        (
+            "61",
+            "cancel_approval",
+            r#"{"approver":"架空部長","approved_on":"2026-12-15","reason":"契約の取り消し"}"#,
+        ),
+    ] {
+        records::save(&audit, deal, kind, "", value, None, &Who::default())
+            .await
+            .unwrap_or_else(|_| panic!("{kind} を残せない"));
+    }
+    let later = "2026-12-16T10:40:00+09:00";
+    flow.run_cycle(&client, Some(&audit), at(later), "1234")
+        .await;
+    assert_eq!(rows(later).0, ["J15b 62"]);
+    // 一度読めた後に読めなくなったら、計上済はまた出さず、確かめた商談は前の記録で消したまま
+    let later = "2026-12-16T11:00:00+09:00";
+    flow.run_cycle(&client, None, at(later), "1234").await;
+    let (v, p) = rows(later);
+    assert_eq!(v, ["J15b 62"]);
+    assert!(told(&p, "「キャンセルの計上と承認の記録」"), "{p:?}");
+}
+
 #[tokio::test]
 async fn 全部の決まりを動かしても_起動した直後の1周の検索は枠の中() {
     let (client, st) = start_fake(Fake::default()).await;
@@ -1143,6 +1249,108 @@ async fn 求人ごとの記録は_公開が終わっていない求人の全部�
     assert_eq!(stats.other_calls, 2);
 }
 
+/// 同じ会社の取引: 1 = 全部読めた / 2 = 返らない取引がある / 3 = 会社が無い / 9 = 関連を読めない
+async fn company_fake(req: Request<Body>) -> Response {
+    let path = req.uri().path().to_string();
+    let body = to_bytes(req.into_body(), 1 << 20).await.unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    let link = |from: &str, to: &[i64]| json!({"from": {"id": from}, "to": to.iter().map(|t| json!({"toObjectId": t})).collect::<Vec<_>>()});
+    if body.contains("\"9\"") {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response();
+    }
+    let v = match path.as_str() {
+        "/crm/v4/associations/deals/companies/batch/read" => json!({
+            "results": [link("1", &[701]), link("2", &[702])],
+            "errors": [{
+                "subCategory": "crm.associations.NO_ASSOCIATIONS_FOUND",
+                "context": {"fromObjectId": ["3"]}
+            }]
+        }),
+        "/crm/v4/associations/companies/deals/batch/read" => json!({
+            "results": [link("701", &[1, 11]), link("702", &[2, 21])]
+        }),
+        // 21 は返らない
+        "/crm/v3/objects/deals/batch/read" => json!({"results": [
+            {"id": "1", "properties": {}},
+            {"id": "2", "properties": {}},
+            {"id": "11", "properties": {"pipeline": "21596025", "dealstage": "52016153", "contract_start_date": "2027-01-01"}}
+        ]}),
+        p => panic!("想定外: {p}"),
+    };
+    Json(v).into_response()
+}
+
+#[tokio::test]
+async fn 同じ会社の取引は_全部読めたものだけ確かめたとみなす() {
+    let base = spawn(Router::new().fallback(company_fake)).await;
+    let options = ClientOptions {
+        max_retries: 0,
+        ..Default::default()
+    };
+    let client = HubSpotClient::new("fake-key".into(), &base, options).unwrap();
+    let ids = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let mut stats = Default::default();
+    let got = super::read::company_deals(&client, &ids(&["1", "2", "3"]), &mut stats)
+        .await
+        .unwrap();
+    let others: Vec<&str> = got["1"]
+        .as_ref()
+        .expect("全部読めた")
+        .iter()
+        .map(|d| d.id.as_str())
+        .collect();
+    assert_eq!(others, ["11"]);
+    assert!(got["2"].is_none());
+    assert!(got["3"].is_none());
+    assert_eq!(stats.searches, 0);
+    // 関連の読み取りの失敗は、呼んだ側が次の周回でやり直す
+    assert!(
+        super::read::company_deals(&client, &ids(&["9"]), &mut stats)
+            .await
+            .is_err()
+    );
+}
+
+/// 今のステージを全部読む決まりは、範囲より前に始まった取引の件数を画面に出す (Search で数えない)
+#[tokio::test]
+async fn 範囲より前の未実施の商談は件数を画面に出す() {
+    let deal = |id: &str, entered: &str| {
+        json!({"id": id, "properties": {
+            "dealname": format!("架空取引{id}"), "pipeline": "753186575", "dealstage": "1330563334",
+            "hs_v2_date_entered_current_stage": entered, "hubspot_owner_id": "101"
+        }})
+    };
+    let (client, _st) = start_fake(Fake {
+        results: vec![
+            ("1330563334".into(), deal("70", "2026-12-01T03:00:00Z")),
+            ("1330563334".into(), deal("71", "2026-08-01T03:00:00Z")),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let flow = Arc::new(FlowState::new(true));
+    let mut cfg = config();
+    for r in &mut cfg.rules {
+        r.enabled = r.id == "J09b";
+    }
+    flow.set_settings(StoredSettings {
+        config: Some(cfg),
+        ..Default::default()
+    })
+    .await;
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let r = flow.response(at(NOW), |_| true);
+    assert_eq!(r.tasks.len(), 1);
+    assert_eq!(r.tasks[0].count, Some(1));
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.contains("90 日より前から止まっている取引が 1 件")),
+        "{:?}",
+        r.problems
+    );
+}
+
 #[test]
 fn 範囲の外はsearchに入れられる条件だけの決まりで数える() {
     let cfg = config();
@@ -1153,7 +1361,7 @@ fn 範囲の外はsearchに入れられる条件だけの決まりで数える()
         .map(|r| r.rule.id.as_str())
         .collect();
     // 消えるはずの取引まで数えてしまう決まり (架電・同じ会社・同じ値・チーム・日付の条件) は数えない
-    for id in ["J03", "J06", "J07", "J11", "J18", "J25"] {
+    for id in ["J03", "J06", "J07", "J08c", "J09b", "J11", "J18", "J25"] {
         assert!(!counted.contains(&id), "{id}: {counted:?}");
     }
     for id in ["J10", "J15", "J17", "J19", "J21", "J22"] {

@@ -337,8 +337,11 @@ fn quiet_week(works: &[Work], on: NaiveDate, today: NaiveDate) -> Found {
         if recent(w) || others.iter().flatten().any(|o| recent(o)) {
             continue;
         }
-        // 載せて 7 日たった求人がまだ無い (始めた日が分からない求人も、たったとは言わない)
-        if live > 0 && w.live().all(|l| l.started.is_none_or(|d| d > from)) {
+        // 載せて 7 日たった求人がまだ無い。始めた日が分からない求人があれば、たったかを確かめられない
+        if live > 0 && !w.live().any(|l| l.started.is_some_and(|d| d <= from)) {
+            if w.live().any(|l| l.started.is_none()) {
+                out.unknown += 1;
+            }
             continue;
         }
         let counted = |w: &Work| w.apps.as_ref().is_some_and(|a| a.undated == 0);
