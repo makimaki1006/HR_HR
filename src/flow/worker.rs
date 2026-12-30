@@ -17,6 +17,7 @@ use tokio::sync::Mutex;
 
 use super::detect::{detect, jst, sort_tasks, BusinessCalendar, DetectCtx, FlowRecord, OwnerInfo};
 use super::read::{self, ReadStats};
+use super::records::{self, FlowRecordValue};
 use super::rules::{resolve, FlowConfig, Pipelines, ResolvedRule, RuleKind};
 use super::{FlowTask, FlowTasksResponse};
 use crate::audit::AuditDb;
@@ -87,6 +88,8 @@ struct Inner {
     records: HashMap<String, RuleRecords>,
     /// 範囲より前の件数 (決まりID → (件数, 数えた時刻))
     range: HashMap<String, (u64, DateTime<FixedOffset>)>,
+    /// 最後に読めた HR_HR 側の記録
+    own_records: Option<Vec<FlowRecordValue>>,
     /// 決まりの表が変わった (次の周回は全部読み直す)
     dirty: bool,
 }
@@ -142,6 +145,12 @@ impl FlowState {
 
     pub fn snapshot(&self) -> Snapshot {
         self.snapshot.read().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// 試験用: 今の一覧を差し込む
+    #[cfg(test)]
+    pub(crate) fn set_tasks_for_test(&self, tasks: Vec<FlowTask>) {
+        self.snapshot.write().unwrap().tasks = tasks;
     }
 
     pub fn is_done(&self, key: &str) -> bool {
@@ -429,6 +438,26 @@ impl FlowState {
             }
         }
 
+        // HR_HR 側の記録 (使う決まりがあるときだけ、周回ごとに 1 回)
+        if rules.iter().any(|r| r.uses_records()) {
+            match audit {
+                Some(a) => match records::all(a).await {
+                    Ok(v) => inner.own_records = Some(v),
+                    Err(_) => {
+                        failed = true;
+                        tracing::warn!("flow: HR_HR 側の記録を読めませんでした");
+                    }
+                },
+                None => failed = true,
+            }
+            if inner.own_records.is_none() {
+                problems.push(
+                    "HR_HR 側の記録（初回 MTG の予定日など）を読めないため、それを使う決まりを判定できません"
+                        .to_string(),
+                );
+            }
+        }
+
         // 判定 (全部の決まりを、最後に読めた記録で)
         let done = self.done_set();
         let empty = Arc::new(Vec::new());
@@ -446,9 +475,16 @@ impl FlowState {
         let mut tasks = Vec::new();
         for rule in &rules {
             let rec = inner.records.get(&rule.rule.id);
-            let records = rec
+            let mut records = rec
                 .map(|r| r.records.clone())
                 .unwrap_or_else(|| empty.clone());
+            if rule.uses_records() {
+                // 記録が読めないまま「空」とみなすと、間違った「やること」が出る
+                let Some(own) = &inner.own_records else {
+                    continue;
+                };
+                records::attach(Arc::make_mut(&mut records).as_mut_slice(), own);
+            }
             if rule.rule.kind != RuleKind::Calendar && rec.is_none() {
                 continue;
             }
@@ -550,7 +586,10 @@ impl FlowState {
 /// 範囲より前の件数を数える決まりか (取り込みの集計と、元の日が過ぎたら消える決まりは数えない)
 fn counts_out_of_range(rule: &ResolvedRule) -> bool {
     use super::rules::{Aggregate, Condition, DateSource};
-    if rule.rule.kind == RuleKind::Calendar || rule.rule.aggregate == Some(Aggregate::ImportName) {
+    if rule.rule.kind == RuleKind::Calendar
+        || rule.rule.aggregate == Some(Aggregate::ImportName)
+        || rule.record_dated()
+    {
         return false;
     }
     let base = match &rule.rule.date {

@@ -262,6 +262,10 @@ fn base_filters(rule: &ResolvedRule) -> Vec<Value> {
         ));
     }
     for c in &rule.rule.conditions {
+        // HR_HR 側の記録は HubSpot では絞れない (判定で見る)
+        if c.property().is_some_and(super::records::is_record_property) {
+            continue;
+        }
         match c {
             Condition::Empty { property } => base.push(f_has(property, false)),
             Condition::NotEmpty { property } => base.push(f_has(property, true)),
@@ -319,9 +323,20 @@ pub fn plan(
     if lo > hi {
         return None;
     }
-    let (lo_ms, hi_ms) = (day_start_ms(lo), day_end_ms(hi));
-    let source = rule.rule.date_source()?;
-    let searches = match (&source, &rule.rule.start_fallback_property) {
+    let (mut lo_ms, mut hi_ms) = (day_start_ms(lo), day_end_ms(hi));
+    let mut source = rule.rule.date_source()?;
+    let mut fallback = rule.rule.start_fallback_property.as_ref();
+    // 元の日が HR_HR 側の記録: 日付では絞れないので、今そのステージにいる取引を全部読み、判定で記録の日を見る
+    if rule.record_dated() {
+        if out_of_range {
+            return None;
+        }
+        source = DateSource::CurrentStageEntered;
+        fallback = None;
+        lo_ms = day_start_ms(NaiveDate::from_ymd_opt(2000, 1, 1)?);
+        hi_ms = day_end_ms(today);
+    }
+    let searches = match (&source, fallback) {
         // 始まりが項目 (またはステージに入った時刻が無いときの項目) なら、その項目で窓を切る
         (_, Some(fb)) | (DateSource::Property { property: fb }, None) => {
             let mut b = base;

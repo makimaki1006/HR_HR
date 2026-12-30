@@ -14,6 +14,8 @@
 //! - 結果は 30 分覚えて利用者のあいだで共有する。見ている人によって中身を変えない
 //! - 応募者の名前・電話・メールは入れない。顧客のメールは [`FlowMail`] の宛先だけに入れ、ログに出さない
 //! - スイッチは [`switch::Switch`] で読む (知らない値は OFF)
+//! - HubSpot に書けるのは取引 (`deals`) だけ。取引の担当 (`hubspot_owner_id`) は書けない
+//!   (案を見せ、人が HubSpot で替える。スイッチは [`switch::Switch::off_only`])
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -31,6 +33,7 @@ use crate::audit::AuditDb;
 use crate::hubspot::{HubSpotClient, HubSpotError};
 use crate::AppState;
 
+pub mod routes;
 pub mod settings;
 pub mod switch;
 
@@ -388,7 +391,7 @@ pub struct FlowDraftSource {
 pub struct WouldWrite {
     /// 画面に出す項目名 (例「取引の担当」)
     pub label: String,
-    /// `deals` (取引) か `0-421` (応募)。ほかは書けない
+    /// `deals` (取引)。ほかは見せるだけで、押しても書けない
     pub object: String,
     pub id: String,
     /// 項目の内部名。ステージは `dealstage` (`pipeline_id` も入れる)

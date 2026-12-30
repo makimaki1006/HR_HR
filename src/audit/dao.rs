@@ -541,6 +541,9 @@ pub fn purge_old_activity(audit: &AuditDb) -> Result<(), String> {
         "DELETE FROM notice_dm_sends WHERE day < ?1 AND recipient <> '#switch'",
         &[&cutoff],
     )?;
+    audit
+        .turso()
+        .execute("DELETE FROM flow_actions WHERE updated_at < ?1", &[&cutoff])?;
     let marks_cutoff = (chrono::Utc::now()
         - chrono::Duration::days(crate::flow::worker::MARK_KEEP_DAYS))
     .to_rfc3339();

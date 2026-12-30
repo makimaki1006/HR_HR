@@ -163,9 +163,11 @@ function ActBlock({
       ) : (
         action === undefined && (
           <p className="flow-off">
-            {draft.switch?.mode === "auto"
-              ? "自動で実行する設定です。"
-              : "いまは見るだけの設定です。書き込みも送信もしません。"}
+            {draft.would_write.some((w) => w.property === "hubspot_owner_id")
+              ? "取引の担当は、この画面からは替えられません。HubSpot の取引を開いて替えてください。"
+              : draft.switch?.mode === "auto"
+                ? "自動で実行する設定です。"
+                : "いまは見るだけの設定です。書き込みも送信もしません。"}
           </p>
         )
       )}
