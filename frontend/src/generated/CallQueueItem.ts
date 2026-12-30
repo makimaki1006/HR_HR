@@ -3,6 +3,7 @@ import type { CallQueueCompany } from "./CallQueueCompany";
 import type { CallQueueContact } from "./CallQueueContact";
 import type { CallQueueDeepLinks } from "./CallQueueDeepLinks";
 import type { CallQueueStop } from "./CallQueueStop";
+import type { CallQueueWinback } from "./CallQueueWinback";
 import type { ContactScore } from "./ContactScore";
 import type { QueueExtraValue } from "./QueueExtraValue";
 
@@ -28,4 +29,8 @@ extra?: Array<QueueExtraValue>,
  * つながりやすさの点 (`sort=contact_score_desc` のときだけ付く。`call_rank.rs`)。
  * 点と一緒に、枠の件数と寄せた先の件数を返す
  */
-contact_score?: ContactScore, };
+contact_score?: ContactScore, 
+/**
+ * 「再契約の先」の一覧のときだけ付く (`winback_queue.rs`)
+ */
+winback?: CallQueueWinback, };

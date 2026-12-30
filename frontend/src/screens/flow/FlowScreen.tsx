@@ -21,6 +21,7 @@ import { AppShell } from "../../shell";
 import { useNav } from "../../shell/useNav";
 import { formatDateJst, formatDateTimeJst } from "../job-copy/format";
 import { OutLink } from "../job-copy/Pressable";
+import { dealRecordsUrl, parseDealId } from "./dealRecordsUrl";
 import { buildFixtureResponse } from "./fixture";
 import {
   assigneeState,
@@ -41,6 +42,11 @@ const REFRESH_MS = 120_000;
 /** 下書きは、行を開いたときだけ読み込む。 */
 const DraftPanel = lazy(() =>
   import("./DraftPanel").then((module) => ({ default: module.DraftPanel })),
+);
+
+/** 案件の記録（?records=取引ID）。開いたときだけ読み込む。 */
+const DealRecords = lazy(() =>
+  import("./DealRecords").then((module) => ({ default: module.DealRecords })),
 );
 
 /**
@@ -207,6 +213,14 @@ function Row({
             />
           )}
           {task.app_url && <a href={task.app_url}>{appLinkLabel(task.app_url)}</a>}
+          {task.object_type === "deal" && parseDealId(task.object_id) !== null && (
+            <a
+              href={dealRecordsUrl(task.object_id)}
+              aria-label={`${task.title} の記録を開く`}
+            >
+              記録を開く
+            </a>
+          )}
           {!task.hubspot_url && !task.app_url && (
             <span className="flow-none">—</span>
           )}
@@ -609,6 +623,7 @@ export function FlowScreen() {
         <p className="flow-lead">
           工程の順・期限の順で並べます。開いただけでは、HubSpot にも人にも何も送りません。
         </p>
+        <a href="/app/flow?records=">案件の記録を開く</a>
         <button type="button" className="jc-button" onClick={retry}>
           読み直す
         </button>
@@ -653,10 +668,18 @@ export function FlowScreen() {
 
 /** /app/flow の入口（案件管理と同じ、上の帯とナビの中に入れる）。 */
 export function FlowApp() {
+  // ?records= があれば、一覧のかわりに案件の記録を出す（番号が無い・違うときは開く欄だけ）
+  const records = new URLSearchParams(window.location.search).get("records");
   return (
     <div className="jc-shell flow-shell">
       <AppShell screen="flow">
-        <FlowScreen />
+        {records === null ? (
+          <FlowScreen />
+        ) : (
+          <Suspense fallback={<p role="status">読み込み中…</p>}>
+            <DealRecords dealId={parseDealId(records)} />
+          </Suspense>
+        )}
       </AppShell>
     </div>
   );

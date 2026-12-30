@@ -99,12 +99,17 @@ fn is_date(s: &str) -> bool {
     s.len() == 10 && chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
 }
 
-fn is_id(s: &str) -> bool {
+pub fn is_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 pub fn kind(name: &str) -> Option<&'static RecordKind> {
     KINDS.iter().find(|k| k.kind == name)
+}
+
+/// 記録の種類の全部
+pub fn kinds() -> &'static [RecordKind] {
+    KINDS
 }
 
 /// 決まりの表の項目名が記録を指すか

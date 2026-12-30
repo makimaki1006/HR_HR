@@ -5,12 +5,15 @@
 //!   (`deal_access`、ADR-046。取引のコンサル担当。取引の担当者 (営業) は入らない)
 //! - 営業側の行 (J01〜J18・J25) と、取引が 1 件に決まらない行・応募の行: その「やること」の担当と、
 //!   取引の HubSpot の担当 (`hubspot_owner_id`)
+//! - ユニットごとの行 (J05b): **今の**そのユニットのユニット長だけ。一覧や覚えている下書きが前の人のままでも、
+//!   見せる直前に保存された役割を読んで確かめる
 //! - 決まらない・読めないときは見せない側に倒す
 
 use std::sync::Arc;
 
 use super::build::is_deal;
 use super::*;
+use crate::flow::detect::unit_of_key;
 use crate::flow::worker::FlowState;
 use crate::flow::AssigneeSource;
 use crate::handlers::job_copy_live::deal_access::deal_access;
@@ -21,6 +24,10 @@ pub(super) struct Viewer {
     pub email: String,
     pub admin: bool,
 }
+
+/// 全社の売上・請求・入金が並ぶ決まり。確かめた担当と管理者だけに見せる
+/// (担当が決まらず回った先の人には見せない)
+const COMPANY_WIDE: [&str; 3] = ["J16b", "J16c", "J16d"];
 
 /// 営業側の決まりか (枝 `J15b` は元の番号で見る)
 fn sales_side(junction: &str) -> bool {
@@ -56,10 +63,17 @@ pub(super) async fn is_owner(
     if v.admin {
         return true;
     }
+    if let Some(unit) = unit_of_key(&task.junction, &task.key) {
+        let lead = flow.unit_lead_now(state.audit.as_ref(), unit).await;
+        return same(lead.as_deref(), &v.email);
+    }
     if is_deal(task) && !sales_side(&task.junction) {
         return deal_access(state, &task.object_id, &v.email)
             .await
             .is_full();
+    }
+    if COMPANY_WIDE.contains(&task.junction.as_str()) {
+        return task.assignee_source == AssigneeSource::Confirmed && assignee_is(task, &v.email);
     }
     assignee_is(task, &v.email) || same(flow.deal_owner_email(&task.key).as_deref(), &v.email)
 }
@@ -71,9 +85,8 @@ pub(super) fn view(mut body: FlowDraftResponse, owner: bool, admin: bool) -> Flo
     if owner {
         return body;
     }
-    // 承認の理由には顧客の事情が入る
-    body.records
-        .retain(|r| r.kind != crate::flow::records::CANCEL_APPROVAL);
+    // 記録の値・入れた人のメールは、入力の欄と同じく担当と管理者だけ
+    body.records.clear();
     for g in &mut body.groups {
         let before = g.drafts.len();
         g.drafts.retain(|d| d.audience == FlowAudience::All);

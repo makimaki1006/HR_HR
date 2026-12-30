@@ -8,6 +8,7 @@ import {
   MAX_ROWS_SHOWN,
   TEAM_LABEL,
   bucketFilterLabel,
+  checkProgress,
   csvFileName,
   downloadCsv,
   errorText,
@@ -25,7 +26,7 @@ describe("区分の言い回し", () => {
       needs_review: "判断が要る",
     });
     expect(TEAM_LABEL).toEqual({ fs: "FS", bpo: "BPO" });
-    expect(BUCKET_FILTERS).toEqual(["all", "new", "existing", "needs_review"]);
+    expect(BUCKET_FILTERS).toEqual(["all", "new", "existing", "needs_review", "no_phone"]);
     expect(bucketFilterLabel("all")).toBe("全部");
     expect(bucketFilterLabel("needs_review")).toBe("判断が要る");
   });
@@ -39,6 +40,7 @@ describe("行の絞り込み", () => {
     expect(filterRows(rows, "new").map((r) => r.row_no)).toEqual([1]);
     expect(filterRows(rows, "existing").map((r) => r.row_no)).toEqual([2]);
     expect(filterRows(rows, "needs_review").map((r) => r.row_no)).toEqual([3, 4]);
+    expect(filterRows(rows, "no_phone").map((r) => r.row_no)).toEqual([4]);
   });
 
   it("画面に並べるのは上限までで、残りの件数を出す", () => {
@@ -106,4 +108,10 @@ describe("読み込めなかったときの文", () => {
   it("それ以外はやり直すよう言う", () => {
     expect(errorText(new Error("boom"))).toContain("読み込めませんでした");
   });
+});
+
+it("進み具合は、見込みの件数が分かってから割合を出す", () => {
+  expect(checkProgress(0, 0)).toContain("読み始めています");
+  expect(checkProgress(1500, 300000)).toContain("1,500 / 約 300,000 件、0%");
+  expect(checkProgress(300100, 300000)).toContain("99%");
 });

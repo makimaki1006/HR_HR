@@ -25,7 +25,14 @@ function isFixture(): boolean {
 }
 
 function rowKey(r: CandidateRow): string {
-  return `${r.role}\u0000${r.email}`;
+  return `${r.role}\u0000${r.unit}\u0000${r.email}`;
+}
+
+/** ユニットごとに 1 人の役割。確かめるにはユニットの名前が要る */
+const UNIT_LEAD = 'ユニット長';
+
+function needsUnit(role: string, unit: string): boolean {
+  return role === UNIT_LEAD && unit.trim() === '';
 }
 
 function errorCode(e: ApiError): string {
@@ -134,7 +141,7 @@ export const FIXTURE: FlowRolesResponse = {
     },
     {
       role: 'ユニット長',
-      unit: '',
+      unit: '第1ユニット',
       unit_note: 'HubSpot のチームに入っていません',
       function: 'FS',
       email: 'unit@example.com',
@@ -278,7 +285,7 @@ function EditForm({
       <button
         type="button"
         className="w8-button"
-        disabled={busy || form.role === '' || form.email.trim() === ''}
+        disabled={busy || form.role === '' || form.email.trim() === '' || needsUnit(form.role, form.unit)}
         onClick={() => { onSubmit({ ...form, email: form.email.trim(), unit: form.unit.trim() }); }}
       >
         {initial.key.startsWith(ADD) ? '入れて確かめる' : '直して確かめる'}
@@ -286,6 +293,9 @@ function EditForm({
       <button type="button" className="w8-button" onClick={onCancel}>
         やめる
       </button>
+      {needsUnit(form.role, form.unit) ? (
+        <p className="w8-xs">ユニット長はユニットごとに 1 人です。ユニットの名前を入れてください。</p>
+      ) : null}
     </div>
   );
 }
@@ -301,6 +311,7 @@ function decision(
     unit: row.unit,
     from_role: '',
     from_email: '',
+    from_unit: '',
     evidence_text: row.evidence_text,
     accept_unlisted: false,
   };
@@ -354,6 +365,13 @@ function RowActions({
       </>
     );
   }
+  if (needsUnit(row.role, row.unit)) {
+    return (
+      <>
+        <span className="w8-xs">ユニットが分かりません。「直す」でユニットの名前を入れると確かめられます</span> {edit} {dismiss}
+      </>
+    );
+  }
   return (
     <>
       <button type="button" className="w8-button" disabled={busy} onClick={() => { onDecide(decision(row, 'confirm')); }}>
@@ -378,6 +396,13 @@ export function RolesView({
 }: ViewProps) {
   const active = data.rows.filter((r) => !r.dismissed);
   const dismissed = data.rows.filter((r) => r.dismissed);
+  // ユニット長はユニットごとなので、1 人確かめた後も、候補の無いユニットの人を入れられるようにする
+  const unfilled = data.unfilled_roles.some((u) => u.role === UNIT_LEAD)
+    ? data.unfilled_roles
+    : [
+        ...data.unfilled_roles,
+        { role: UNIT_LEAD, reason: 'ユニットごとに 1 人です。候補に無いユニットの人は、ここから入れられます', confirmable: true },
+      ];
   return (
     <>
       <h1 className="w8-h1">担当の対応表の候補</h1>
@@ -520,6 +545,7 @@ export function RolesView({
                             unit: form.unit,
                             from_role: row.role,
                             from_email: row.email,
+                            from_unit: row.unit,
                             evidence_text: row.evidence_text,
                             accept_unlisted: false,
                           });
@@ -591,7 +617,7 @@ export function RolesView({
             </thead>
             <tbody>
               {data.confirmed.map((c) => (
-                <tr key={`${c.role}-${c.email}`}>
+                <tr key={`${c.role}-${c.unit}-${c.email}`}>
                   <td>{c.role}</td>
                   <td>
                     {c.name === '' ? '-' : c.name}
@@ -613,6 +639,7 @@ export function RolesView({
                           unit: c.unit,
                           from_role: '',
                           from_email: '',
+                          from_unit: '',
                           evidence_text: '',
                           accept_unlisted: false,
                         });
@@ -651,46 +678,46 @@ export function RolesView({
       <h2 className="w8-h2">人が決まっていない役割</h2>
       {data.unfilled_roles.length === 0 ? (
         <p className="w8-empty">すべての役割に候補か確かめた対応があります。</p>
-      ) : (
-        <ul data-testid="flow-roles-unfilled">
-          {data.unfilled_roles.map((u) => (
-            <li key={u.role}>
-              {u.role}: {u.reason}{' '}
-              {u.confirmable ? (
-                <button
-                  type="button"
-                  className="w8-button"
-                  disabled={busy}
-                  onClick={() => { onEdit({ key: ADD + u.role, role: u.role, email: '', unit: '' }); }}
-                >
-                  人を入れる
-                </button>
-              ) : null}
-              {editing !== null && editing.key === ADD + u.role ? (
-                <EditForm
-                  key={editing.key}
-                  initial={editing}
-                  knownRoles={[u.role]}
-                  busy={busy}
-                  onSubmit={(form) => {
-                    onDecide({
-                      role: u.role,
-                      email: form.email,
-                      action: 'confirm',
-                      unit: form.unit,
-                      from_role: '',
-                      from_email: '',
-                      evidence_text: '',
-                      accept_unlisted: false,
-                    });
-                  }}
-                  onCancel={() => { onEdit(null); }}
-                />
-              ) : null}
-            </li>
-          ))}
-        </ul>
-      )}
+      ) : null}
+      <ul data-testid="flow-roles-unfilled">
+        {unfilled.map((u) => (
+          <li key={u.role}>
+            {u.role}: {u.reason}{' '}
+            {u.confirmable ? (
+              <button
+                type="button"
+                className="w8-button"
+                disabled={busy}
+                onClick={() => { onEdit({ key: ADD + u.role, role: u.role, email: '', unit: '' }); }}
+              >
+                人を入れる
+              </button>
+            ) : null}
+            {editing !== null && editing.key === ADD + u.role ? (
+              <EditForm
+                key={editing.key}
+                initial={editing}
+                knownRoles={[u.role]}
+                busy={busy}
+                onSubmit={(form) => {
+                  onDecide({
+                    role: u.role,
+                    email: form.email,
+                    action: 'confirm',
+                    unit: form.unit,
+                    from_role: '',
+                    from_email: '',
+                    from_unit: '',
+                    evidence_text: '',
+                    accept_unlisted: false,
+                  });
+                }}
+                onCancel={() => { onEdit(null); }}
+              />
+            ) : null}
+          </li>
+        ))}
+      </ul>
 
       {data.removed.length > 0 ? (
         <>

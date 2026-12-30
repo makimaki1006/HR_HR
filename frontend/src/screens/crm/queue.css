@@ -143,6 +143,7 @@
 .cq-row-l3 > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .cq-row-l3 > span { white-space: nowrap; }
 .cq-row-extra { display: block; margin-top: 1px; font-size: 11px; color: var(--cq-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cq-row-notice { display: block; margin-top: 1px; font-size: 11px; color: #8a5a00; white-space: normal; }
 .cq-row-extra-v { color: var(--cq-sub); font-variant-numeric: tabular-nums; }
 .cq-phone { font-variant-numeric: tabular-nums; font-weight: 700; letter-spacing: .01em; }
 .cq-flag { color: #8a5a00 !important; }

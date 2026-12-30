@@ -10,16 +10,19 @@
 //!
 //! - [`read`]: HubSpot の Search (読むだけ)、[`worker`]: 背景の周回と今の一覧、[`routes`]: API
 //!
-//! - [`drafts`]: 「やること」に添える下書きの共通の口、[`actions`]: 一度だけの記録、[`records`]: HR_HR 側の記録
+//! - [`drafts`]: 「やること」に添える下書きの共通の口、[`actions`]: 一度だけの記録、[`records`]: HR_HR 側の記録、
+//!   [`deal_records`]: 案件 1 件の記録を開いて直す所
 //!
 //! `FLOW_ENABLED=1` のときだけ動く (無ければ HubSpot を 1 回も読まない)。
 
 pub mod actions;
+pub mod deal_records;
 pub mod detect;
 pub mod drafts;
 pub mod external;
 pub mod list_intake;
 pub mod maekaku;
+pub mod order;
 pub mod read;
 pub mod records;
 pub mod roles;
@@ -115,6 +118,7 @@ pub struct FlowTask {
 pub(crate) fn export_ts(cfg: &ts_rs::Config) {
     FlowTasksResponse::export_all(cfg).expect("FlowTasksResponse");
     drafts::export_ts(cfg);
+    deal_records::FlowDealRecords::export_all(cfg).expect("FlowDealRecords");
 }
 
 #[cfg(test)]

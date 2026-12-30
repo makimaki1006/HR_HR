@@ -1,6 +1,8 @@
 //! 一度だけの記録 (監査 Turso の `flow_actions`)。予約 → 実行 → 済み の順で、同じ動きを二度しない。
 //!
 //! - 鍵は「やること」の key (決まりID + オブジェクトID + 始まりの時刻) + 部品 + 下書きの名前
+//! - 会議の作成 (名前に日時の入った下書き) だけは、「やること」でなく取引と日時を鍵にする。同じ商談の会議を、
+//!   別の行 (J06・J06b・J07 など) からもう 1 つ作らないため。記録も行をまたいで読む
 //! - 予約は 1 文の INSERT で取る。取れた 1 回だけが実行する (二重押し・2 人同時・複数の画面でも 1 回)
 //! - 実行の途中で落ちた予約は、[`STALE_MINUTES`] を過ぎたら「分からない」と読む。**やり直さない**
 //! - やり直せるのは、**確かに何も起きていない** `failed` だけ
@@ -18,7 +20,7 @@ use sha2::{Digest, Sha256};
 use ts_rs::TS;
 
 use super::drafts::switch::{FlowSwitchMode, Switch};
-use super::drafts::SendOutcome;
+use super::drafts::{split_meeting_id, SendOutcome};
 use super::records::Who;
 use crate::audit::AuditDb;
 use crate::crm::talk_review::store::blocking;
@@ -113,7 +115,10 @@ impl ActionId {
     }
 
     fn key(&self) -> String {
-        format!("{}|{}|{}", self.task_key, self.drafter, self.draft_id)
+        let scope = split_meeting_id(&self.draft_id)
+            .and_then(|_| meeting_scope(&self.task_key))
+            .unwrap_or_else(|| self.task_key.clone());
+        format!("{scope}|{}|{}", self.drafter, self.draft_id)
     }
 
     /// CRM の書き込みの台帳に渡す番号 (予約 1 回につき 1 つ)。
@@ -123,6 +128,13 @@ impl ActionId {
         let hex: String = h.iter().take(20).map(|b| format!("{b:02x}")).collect();
         format!("flow-{hex}")
     }
+}
+
+/// 会議の記録の鍵の頭 (「やること」の key `決まりID:オブジェクトID:始まり` のオブジェクトから作る)。
+/// 対象が 1 件に決まらない key なら None
+fn meeting_scope(task_key: &str) -> Option<String> {
+    let id = task_key.split(':').nth(1)?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then(|| format!("meeting:{id}"))
 }
 
 /// 動きの種類。「分からない」になった後の直し方が違う
@@ -206,7 +218,8 @@ fn status_of(r: &Row, now: DateTime<Utc>) -> FlowActionStatus {
     }
 }
 
-/// 「やること」1 件の動きの結果を全部読む。「分からない」もののうち HubSpot への書き込みは、CRM の台帳の結果に直す
+/// 「やること」1 件の動きの結果を全部読む。会議は、同じ取引の別の行から作ったものも入れる。
+/// 「分からない」もののうち HubSpot への書き込みは、CRM の台帳の結果に直す
 pub async fn load(
     audit: &AuditDb,
     task_key: &str,
@@ -214,9 +227,15 @@ pub async fn load(
 ) -> Result<Vec<FlowActionStatus>, String> {
     let task_key = task_key.to_string();
     blocking(audit, move |t| {
+        // 会議の鍵は `meeting:<取引>|...`。`}` は `|` の次の文字 (索引で範囲を引く)
+        let scope = meeting_scope(&task_key).unwrap_or_else(|| task_key.clone());
+        let (from, to) = (format!("{scope}|"), format!("{scope}}}"));
         let rows = t.query(
-            &format!("SELECT {COLS} FROM flow_actions WHERE task_key = ?1 ORDER BY action_key"),
-            &[&task_key],
+            &format!(
+                "SELECT {COLS} FROM flow_actions WHERE task_key = ?1 \
+                 OR (action_key >= ?2 AND action_key < ?3) ORDER BY action_key"
+            ),
+            &[&task_key, &from, &to],
         )?;
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
@@ -261,6 +280,33 @@ pub async fn load(
             out.push(s);
         }
         Ok(out)
+    })
+    .await
+}
+
+/// 取引 1 件で作った会議の記録 (「やること」の行をまたいで全部。行が消えた後でも読める)
+pub async fn meetings_of(
+    audit: &AuditDb,
+    deal_id: &str,
+    drafter: &'static str,
+    now: DateTime<Utc>,
+) -> Result<Vec<FlowActionStatus>, String> {
+    let deal = deal_id.to_string();
+    blocking(audit, move |t| {
+        // key は `決まりID:取引ID:始まり`
+        let like = format!("%:{deal}:%");
+        let rows = t.query(
+            &format!(
+                "SELECT task_key, {COLS} FROM flow_actions \
+                 WHERE drafter = ?1 AND task_key LIKE ?2 ORDER BY action_key"
+            ),
+            &[&drafter, &like],
+        )?;
+        Ok(rows
+            .iter()
+            .filter(|r| text(r, "task_key").split(':').nth(1) == Some(deal.as_str()))
+            .map(|r| status_of(r, now))
+            .collect())
     })
     .await
 }

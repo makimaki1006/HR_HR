@@ -1,5 +1,6 @@
 import { CrmModeSwitch } from './CrmModeSwitch';
 import { FailedWritesBadge } from './FailedWritesBadge';
+import { WINBACK_RESULT_NOTE, WINBACK_UNREAD_EMPTY, winbackExcludedNotes, winbackFetch, winbackNote } from './winbackList';
 import './applicants.css';
 import { QueueToolbar } from './QueueToolbar';
 import { QueuePipelinePicker } from './QueuePipelinePicker';
@@ -288,6 +289,9 @@ const QueueRow = memo(function QueueRow({ item, ownerName, selected, focusable, 
         <span>最終 {last ? <span>{last}</span> : '未架電'}</span>
         <span>担当 {item.owner_id ? <span title={ownerName ? undefined : `HubSpot の所有者 ID: ${item.owner_id}`}>{ownerName ?? '担当あり'}</span> : 'なし'}</span>
       </span>
+      {item.winback && <span className="cq-row-extra" data-testid="queue-row-winback">
+        解約 <span className="cq-row-extra-v">{ymd(item.winback.churned_on) ?? '日付なし'}</span></span>}
+      {item.winback?.notices.map(n => <span key={n} className="cq-row-notice">⚠ {n}</span>)}
       {extra.length > 0 && <span className="cq-row-extra" title={extraLine(extra)} data-testid="queue-row-extra">
         {extra.map((x, i) => <span key={x.label}>{i > 0 && <span className="cq-sep" aria-hidden="true"> · </span>}{x.label} <span className="cq-row-extra-v">{x.text}</span></span>)}
       </span>}
@@ -298,7 +302,9 @@ const QueueRow = memo(function QueueRow({ item, ownerName, selected, focusable, 
 const EMPTY_IDS: ReadonlySet<string> = new Set();
 const REOPEN_PANEL_KEY = 'hrhr.crm.reopenAdvancedPanel';
 
-export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadataFetcher, userFetcher, pipelinesFetcher, catalogFetcher, writeApi, writePollMs, zoomOptions, initialSearch, now }: {
+export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadataFetcher, userFetcher, pipelinesFetcher, catalogFetcher, writeApi, writePollMs, zoomOptions, initialSearch, now, winback = false }: {
+  /** 「再契約の先」の一覧 (絞り込みなし。ステージ・担当は変えない) */
+  winback?: boolean;
   fetcher?: QueueFetch; ownersFetcher?: OwnersFetch; detailFetcher?: DetailFetch; metadataFetcher?: MetadataFetch; userFetcher?: UserFetch;
   pipelinesFetcher?: PipelinesFetch; catalogFetcher?: CatalogFetch;
   /** 項目の書き換え (省略すると、実データは /api/crm、架空サンプルはメモリの中だけ) */
@@ -306,8 +312,8 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
   zoomOptions?: ZoomOptions | undefined; initialSearch?: string; now?: () => number;
 }) {
   const search = initialSearch ?? window.location.search;
-  const [mode, setMode] = useState<QueueMode>(() => parseMode(search));
-  const [filters, setFilters] = useState<QueueFilters>(() => parseFilters(search));
+  const [mode, setMode] = useState<QueueMode>(() => winback ? 'live' : parseMode(search));
+  const [filters, setFilters] = useState<QueueFilters>(() => winback ? DEFAULT_FILTERS : parseFilters(search));
   const [breakdownOpen, setBreakdownOpen] = useState(false);
   const [initialQueue] = useState(() => queueQuery(search));
   const [initialQueueKey] = useState(() => filtersKey(filters));
@@ -355,7 +361,7 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
   const [nowFn] = useState(() => now ?? Date.now);
   const [today, setToday] = useState(() => todayJst(nowFn()));
   // 「次回日が来たものだけ」は今日で決まるので、日付が変わったら一覧も取り直す
-  const { state: rawState, loadMore, reload } = useCallQueue(filters, mode, fetcher, filters.due === 'today' || groupsOf(filters).some(g => g.some(c => ['TODAY', 'BEFORE_TODAY', 'THIS_MONTH', 'LAST_N_DAYS', 'NEXT_N_DAYS'].includes(c.operator))) ? today : '');
+  const { state: rawState, loadMore, reload } = useCallQueue(filters, mode, fetcher ?? (winback ? winbackFetch : undefined), filters.due === 'today' || groupsOf(filters).some(g => g.some(c => ['TODAY', 'BEFORE_TODAY', 'THIS_MONTH', 'LAST_N_DAYS', 'NEXT_N_DAYS'].includes(c.operator))) ? today : '');
   // 選んだ案件。モードを切り替えたら選び直す (実データの ID と架空の ID を取り違えない)
   const [selection, setSelection] = useState<{ id: string; mode: QueueMode } | null>(null);
   const selectedId = selection !== null && selection.mode === mode ? selection.id : null;
@@ -397,7 +403,7 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
   const storedProps = roleLayout.selection;
   // 成績の帯の「⚙ 項目」を開いている (自分の項目の条件に項目の一覧を使う)
   const [metricsSettingsOpen, setMetricsSettingsOpen] = useState(false);
-  const catalog = usePropertyCatalog(mode, selection !== null || panelOpen || sortOpen || metricsSettingsOpen || groupsOf(filters).length > 0 || parsePropertySort(filters.sort) !== null, catalogFetcher);
+  const catalog = usePropertyCatalog(mode, winback || selection !== null || panelOpen || sortOpen || metricsSettingsOpen || groupsOf(filters).length > 0 || parsePropertySort(filters.sort) !== null, catalogFetcher);
   const selectedProps = useMemo(() => (catalog.state.phase === 'ready' ? sanitizeSelected(storedProps, catalog.state.index) : storedProps), [catalog.state, storedProps]);
   const applyProps = roleLayout.apply;
   // 通話が終わったが、まだ読み直していない案件 (次に開くときサーバのキャッシュを使わずに読む)
@@ -602,9 +608,9 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
 
   // 条件を URL に残す (再読み込みで復元)。履歴は増やさない
   useEffect(() => {
-    if (initialSearch !== undefined) return;
+    if (initialSearch !== undefined || winback) return;
     try { window.history.replaceState(null, '', viewSearch(currentQuery, selectedViewId(search), mode === 'fixture') || window.location.pathname); } catch { /* URL を書けない環境では何もしない */ }
-  }, [currentQuery, search, mode, initialSearch]);
+  }, [currentQuery, search, mode, initialSearch, winback]);
 
   // 「条件をクリア」はパイプラインを残す (選んだパイプラインの中で条件だけ戻す)
   const hasConditions = useMemo(() => filtersKey(filters) !== filtersKey({ ...DEFAULT_FILTERS, pipeline: filters.pipeline }), [filters]);
@@ -626,7 +632,7 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
   const meTeams = owners.state.phase === 'ready' ? owners.state.owners.find(o => o.id === meOwnerId)?.teams ?? null : null;
   const ownerChoices = useMemo<OwnerChoices>(() => ({ state: owners.state, meId: meOwnerId, reload: owners.reload }), [owners.state, owners.reload, meOwnerId]);
   const needsOwnerPick = state.phase === 'error' && state.errorKind === 'owner_not_resolved';
-  const notes = partialNotes(state.partial);
+  const notes = [...partialNotes(state.partial), ...winbackExcludedNotes(state.partial)];
   const total = state.total;
   // 一覧を下端近くまでスクロールしたら続きを自動で読む (読み込み中・失敗中・続きなしは読まない)
   const listScrollRef = useRef<HTMLDivElement | null>(null);
@@ -786,7 +792,7 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
   useEffect(() => { itemsRef.current = rawState.items; });
   function onWrittenDeal(req: SaveRequest) {
     const item = itemsRef.current.find(i => i.deal_id === req.dealId);
-    if (!item) return;
+    if (!item || winback) return;
     const props: Record<string, string | null> = {};
     for (const ch of req.changes) if (ch.object === 'deal') props[ch.name] = ch.value;
     const left = leavesQueue({ props, stage: req.stage ? { pipeline_id: req.stage.pipeline_id, stage_id: req.stage.stage_id } : undefined }, {
@@ -886,12 +892,12 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
             {state.phase === 'ready' && <p className="cq-count" role="status" data-testid="queue-count"
               title={total !== null ? [(filters.target==='all'?'条件に合うすべての取引の件数です。':QUEUE_TOTAL_NOTE), `(${filters.target==='all'?'条件に合う取引の総数':QUEUE_TOTAL_NOTE_SHORT})`].join(' ') : undefined}>{queueCountText(total, state.items.length, droppedCount)}
               {total !== null && <span className="cq-info" data-glyph="ⓘ" aria-hidden="true" />}</p>}
-            {state.phase === 'ready' && mode === 'live' && <button type="button" className="cq-btn cq-breakdown-btn" data-testid="open-stage-breakdown"
+            {state.phase === 'ready' && mode === 'live' && !winback && <button type="button" className="cq-btn cq-breakdown-btn" data-testid="open-stage-breakdown"
               title="いまの条件に合う取引が、どのステージに何件いるか（未済の残りと日ごとの推移）" onClick={() => { setBreakdownOpen(true); }}>ステージの内訳</button>}
             {breakdownOpen && <StageBreakdownDialog filters={filters} onClose={() => { setBreakdownOpen(false); }} />}
             {state.phase === 'ready' && notes.length > 0 && <details className="cq-notes-mini" role="status" data-testid="queue-notes"><summary title="一部の情報が欠けています" aria-label={`一部の情報が欠けています(${String(notes.length)} 項目)`}><span aria-hidden="true">⚠{notes.length}</span></summary>
               <div className="cq-notes-pop"><strong>一部の情報が欠けています</strong><small>（{notes.length} 項目）</small><ul>{notes.map(n => <li key={n}>{n}</li>)}</ul></div></details>}
-            {mode === 'live' && state.last !== null && <p className="cq-scope-note cq-info" data-testid="scope-note" tabIndex={0}
+            {mode === 'live' && !winback && state.last !== null && <p className="cq-scope-note cq-info" data-testid="scope-note" tabIndex={0}
               title={[`所有者: ${ownerScopeLabel(state.last.scope.owner, ownerNames)} を表示中`, ownerScopeTitle(state.last.scope.owner, ownerNames), 'HubSpot の全件から、上の所有者の選択で切り替えられます'].filter(Boolean).join('。')}>
               <span className="cq-sr-only">所有者: {ownerScopeLabel(state.last.scope.owner, ownerNames)} を表示中</span><span data-glyph="ⓘ" aria-hidden="true" className="cq-glyph" /></p>}
           </div>
@@ -912,7 +918,8 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
                 {state.nextCursor ? <p>このページには表示できる行がありません。{state.loadingMore ? '続きを読み込んでいます。' : <>続きを読み込んでください。 <button type="button" className="cq-btn" onClick={loadMore}>続きを読み込む</button></>}</p>
                   : hasConditions ? <><strong>条件に一致する架電先がありません</strong><p>条件を変えるか、クリアしてください。</p>
                     <button type="button" onClick={clearAll}>条件をクリア</button></>
-                    : <><strong>いま架電キューに出ている架電先はありません</strong></>}</div>}
+                    : (state.partial?.winback?.unread ?? 0) > 0 ? <><strong>{WINBACK_UNREAD_EMPTY}</strong> <button type="button" className="cq-btn" onClick={reload}>読み直す</button></>
+                    : <><strong>{winback ? '再契約の先はありません' : 'いま架電キューに出ている架電先はありません'}</strong></>}</div>}
               {state.items.length > 0 && <ul className="cq-list" aria-label="架電キュー" ref={listRef} onKeyDown={onListKey}>
                 {state.items.map((item, i) => <QueueRow key={item.deal_id} item={item}
                   selected={item.deal_id === selectedId} focusable={anyFocusable ? item.deal_id === selectedId : i === 0}
@@ -936,11 +943,12 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
     overview: <section className="cq-col cq-detail" aria-label="選んだ架電先の詳細">
       {waitingKey ? <div className="cq-detail-scroll">{previewItem ? <RowPreview item={previewItem} ownerName={previewOwner} /> : <p role="status" className="cq-loading">詳細を読み込み中…</p>}</div>
         : <DealOverview onOpenActivity={openActivity} state={detailState} reload={detail.reload} refresh={detail.refresh} zoom={zoomForDetail} stopLabel={stopLabel}
-          callBar={callBar} onOpenZoom={mode === 'live' ? openZoom : undefined} density={density} stageMove={writeBindings.stage} sample={mode === 'fixture'} previewItem={previewItem} previewOwner={previewOwner} />}
+          callBar={callBar} onOpenZoom={mode === 'live' ? openZoom : undefined} density={density} stageMove={winback ? null : writeBindings.stage} sample={mode === 'fixture'} previewItem={previewItem} previewOwner={previewOwner} />}
     </section>,
     activity: <ActivityLog data={shownData} placeholder={placeholder} ownerNames={ownerNames} sample={mode === 'fixture'} />,
     // 架電結果の入力欄。案件を選んでいるときだけ出す。「記録して次へ」で HubSpot に保存する
     result: selectedId === null ? <div className="dock-scroll"><p className="dock-placeholder">{placeholder}</p></div>
+      : winback ? <div className="dock-scroll"><p className="dock-placeholder">{WINBACK_RESULT_NOTE}</p></div>
       : <div className="cq-result-slot" data-testid="result-slot" data-deal-id={selectedId}>
         {!storeReady ? <p role="status" className="cq-loading">架電結果の入力欄を準備しています…</p> : <CallResultForm key={`${mode}:${selectedId}`} dealId={selectedId}
           team={resultTeamOf(meTeams, shownData?.deal.pipeline_id ?? null)} ctx={loadedData !== null ? writeBindings.stage : null}
@@ -972,7 +980,7 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
     </div>,
   };
 
-  return <OwnerChoicesProvider value={ownerChoices}><div className="crm-app cq-app"><CrmModeSwitch /><FailedWritesBadge fixture={mode === 'fixture'} />
+  return <OwnerChoicesProvider value={ownerChoices}><div className="crm-app cq-app"><CrmModeSwitch winback={winback} showWinback={canRank} /><FailedWritesBadge fixture={mode === 'fixture'} />
     {writeBindings.conflict !== null && <ConflictDialog view={writeBindings.conflict} />}
     {/* 画面全体の読み上げ欄 (記録した・記録できない理由)。常に置いておき、中身だけ変える */}
     <p className="cq-sr-only" role="status" data-testid="screen-announcement">{announcement.text}{announcement.n % 2 === 1 ? '\u00a0' : ''}</p>
@@ -982,7 +990,7 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
         title={inCall ? undefined : '実際の HubSpot のデータに戻します'}>実データに戻す</button>
     </div>}
 
-    <QueueToolbar summary={toolbarSummary} keepOpen={panelOpen || sortOpen} onClose={closeToolbar}>
+    {winback ? <p className="cq-layout-note" data-testid="winback-note">{winbackNote(state.partial?.winback?.days ?? null)}</p> : <QueueToolbar summary={toolbarSummary} keepOpen={panelOpen || sortOpen} onClose={closeToolbar}>
     <form ref={filterBarRef} className="cq-filters" aria-label="絞り込みと並び替え" onSubmit={e => { e.preventDefault(); update({ q: qDraft }); }}>
       <div className="cq-bar cq-fields cq-fields-scope">
         <div className="cq-field"><span className="cq-field-label">パイプライン</span>
@@ -1038,7 +1046,7 @@ export function CallQueueScreen({ fetcher, ownersFetcher, detailFetcher, metadat
         <SavedViews query={currentQuery} search={search} fixture={mode === 'fixture'} onNavigate={navigateView} onActiveName={setViewName} />
       </div>
     </form>
-    </QueueToolbar>
+    </QueueToolbar>}
     <TodayMetrics fixture={mode === 'fixture'} settings={{ catalog: catalog.state, onReloadCatalog: catalog.reload, onOpenChange: setMetricsSettingsOpen,
       choices: { pipelines: metricPipelines.pipelines, selectedPipelineIds: metricPipelines.pipelines.map(p => p.id), allDeals: false, owners: owners.state } }} />
     {sortOpen && <QueueSortDialog onClose={() => { setSortOpen(false); }}><PropertySortPicker key={filters.sort} catalog={catalog.state} sort={filters.sort} onChange={sort => { update({ sort }); setSortOpen(false); }} /></QueueSortDialog>}
