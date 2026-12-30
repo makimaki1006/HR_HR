@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ListIntakeScreen } from "./ListIntake";
+import type { ListIntakeCheckResponse } from "../../generated/ListIntakeCheckResponse";
 import { buildFixtureResponse, buildUncheckedResponse } from "./listIntakeFixture";
 
 interface Reply {
@@ -12,7 +13,7 @@ interface Reply {
 
 interface Stub {
   /** 送った URL と、FormData の中身（ファイル名と、確かめ用の JSON）。 */
-  requests: { url: string; fileName: string; hubspot: string | null }[];
+  requests: { url: string; fileName: string; hubspot: string | null; check: boolean }[];
 }
 
 /** apiUpload は XMLHttpRequest を使うので、応答だけ差し替える。 */
@@ -49,6 +50,7 @@ function installXhr(reply: (url: string) => Reply): Stub {
         url: this.url,
         fileName: file instanceof File ? file.name : "",
         hubspot: typeof hubspot === "string" ? hubspot : null,
+        check: body.get("check") === "1",
       });
       const r = reply(this.url);
       this.status = r.status;
@@ -79,12 +81,22 @@ function pickFile(): void {
 }
 
 function submit(): void {
-  fireEvent.click(screen.getByRole("button", { name: "読み込む" }));
+  fireEvent.click(screen.getByRole("button", { name: "照らさずに読み込む" }));
 }
 
 function countsText(): string {
   return document.querySelector(".li-counts")?.textContent ?? "";
 }
+
+const NO_CHECK: ListIntakeCheckResponse = {
+  status: "none",
+  started_at: null,
+  finished_at: null,
+  read: 0,
+  expected: 0,
+  message: null,
+  result: null,
+};
 
 afterEach(() => {
   cleanup();
@@ -251,5 +263,64 @@ describe("リストの受け取りと配る案の画面", () => {
 
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("この画面は管理者だけが見られます");
+  });
+
+  /** 照らしている仕事の様子を、GET のたびに順に返す（最後の値を返し続ける）。 */
+  function installCheck(states: Partial<ListIntakeCheckResponse>[]): void {
+    let i = 0;
+    vi.stubGlobal("fetch", () => {
+      const state = { ...NO_CHECK, ...states[Math.min(i, states.length - 1)] };
+      i += 1;
+      return Promise.resolve(
+        new Response(JSON.stringify(state), { headers: { "content-type": "application/json" } }),
+      );
+    });
+  }
+
+  it("HubSpot と照らすと、進み具合を出し、終わったら取り込み用の CSV を保存できる", async () => {
+    const done = {
+      ...buildFixtureResponse(),
+      hubspot_source: "hubspot" as const,
+      existing_count: 300000,
+      csv: "会社名\nサンプル測量\n",
+    };
+    installCheck([
+      NO_CHECK,
+      { status: "reading", read: 1500, expected: 300000 },
+      { status: "ready", finished_at: "2026/12/30 10:20", result: done },
+    ]);
+    const stub = installXhr(() => json({ ...NO_CHECK, status: "reading" }, 202));
+    render(<ListIntakeScreen pollMs={20} />);
+    pickFile();
+    fireEvent.click(screen.getByRole("button", { name: "HubSpot と照らす" }));
+
+    expect((await screen.findByRole("status")).textContent).toContain("HubSpot");
+    expect(stub.requests[0]?.check).toBe(true);
+    // 照らしている間は、重ねて始められない
+    expect(screen.getByRole("button", { name: "HubSpot と照らす" }).hasAttribute("disabled")).toBe(
+      true,
+    );
+    await screen.findByText("行の一覧");
+    expect(document.querySelector(".li-result")?.textContent).toContain(
+      "300,000 件と照らしました（2026/12/30 10:20 まで）",
+    );
+    expect(
+      screen.getByRole("button", { name: "取り込み用の CSV を保存する" }).hasAttribute("disabled"),
+    ).toBe(false);
+    expect(screen.getByRole("button", { name: "番号なしの一覧を保存する" })).toBeTruthy();
+  });
+
+  it("照らしている途中で仕事が消えたら、照らし終わっていないと出し、CSV を出さない", async () => {
+    installCheck([{ status: "reading", read: 1, expected: 9 }, NO_CHECK]);
+    render(<ListIntakeScreen pollMs={20} />);
+    expect((await screen.findByRole("alert")).textContent).toContain("照らし終わっていません");
+    expect(screen.queryByRole("button", { name: "取り込み用の CSV を保存する" })).toBeNull();
+  });
+
+  it("照らせなかったときは、理由を出して結果を出さない", async () => {
+    installCheck([{ status: "failed", message: "HubSpot の会社・取引を読み切れませんでした。" }]);
+    render(<ListIntakeScreen />);
+    expect((await screen.findByRole("alert")).textContent).toContain("読み切れませんでした");
+    expect(screen.queryByText("行の一覧")).toBeNull();
   });
 });

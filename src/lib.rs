@@ -834,6 +834,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route(
             "/api/admin/flow/list-intake",
             post(flow::list_intake::api_admin_list_intake)
+                .get(flow::list_intake::hubspot::api_admin_list_intake_check)
                 .layer(DefaultBodyLimit::max(flow::list_intake::BODY_LIMIT_BYTES)),
         )
         .route_layer(middleware::from_fn_with_state(

@@ -22,6 +22,10 @@ encoding: string, counts: IntakeCounts, rows: Array<ClassifiedRow>, plan: Plan,
  */
 csv: string, 
 /**
+ * 番号なしの会社の一覧の CSV (人が番号を調べる。1 件も無ければ空)
+ */
+no_phone_csv: string, 
+/**
  * 人に見せる注意 (読まなかった行・上限など)
  */
 problems: Array<string>, };
