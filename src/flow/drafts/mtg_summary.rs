@@ -38,6 +38,36 @@ static BODY: SettingSpec = SettingSpec {
     },
     check: check_text,
 };
+/// この言葉がある行は、社内の話かもしれないのでメールに入れず、別の欄に出す
+static HOLD_WORDS: SettingSpec = SettingSpec {
+    key: "mtg_summary.hold_words",
+    label: "まとめのメールに入れない行の言葉",
+    default: || {
+        json!([
+            "社内",
+            "上長",
+            "上司",
+            "値引",
+            "割引",
+            "原価",
+            "利益",
+            "粗利",
+            "解約",
+            "クレーム",
+            "稟議"
+        ])
+    },
+    check: |v| match v.as_array() {
+        Some(a)
+            if a.len() <= 100
+                && a.iter()
+                    .all(|w| w.as_str().is_some_and(|w| !w.trim().is_empty())) =>
+        {
+            Ok(())
+        }
+        _ => Err("空でない言葉の一覧（100 個まで）にしてください".into()),
+    },
+};
 /// これより前の MTG のまとめは作らない
 static MAX_DAYS: SettingSpec = SettingSpec {
     key: "mtg_summary.max_days",
@@ -61,11 +91,11 @@ impl Drafter for MtgSummary {
         "MTG のまとめのメール"
     }
     fn junctions(&self) -> &'static [&'static str] {
-        // 初回 MTG の後の行と、MTG で約束したことの行 (定期 MTG の後にも出る)
-        &["J20b", external::JUNCTION]
+        // 初回 MTG が済んだ行と、MTG で約束したことの行 (定期 MTG の後にも出る)
+        &["J20", external::JUNCTION]
     }
     fn settings(&self) -> Vec<&'static SettingSpec> {
-        vec![&SUBJECT, &BODY, &MAX_DAYS]
+        vec![&SUBJECT, &BODY, &HOLD_WORDS, &MAX_DAYS]
     }
     fn build<'a>(
         &'a self,
@@ -88,7 +118,8 @@ impl Drafter for MtgSummary {
                     .remove(&deal)
                     .unwrap_or_default();
             let max_days = ctx.setting(&MAX_DAYS).as_i64().unwrap_or(7);
-            let minutes = latest(&events, ctx.now.date_naive(), max_days);
+            let words = words_of(&ctx.setting(&HOLD_WORDS));
+            let minutes = latest(&events, ctx.now.date_naive(), max_days, &words);
             let customer = match minutes {
                 Ok(_) => cs_facts::customer(ctx, &deal).await?,
                 Err(_) => Customer::default(),
@@ -115,6 +146,8 @@ struct Minutes {
     /// 弊社とお客様のどちらがするか、記録から決められない約束
     unknown: Vec<String>,
     next: Option<String>,
+    /// 社内の話かもしれないので、メールに入れない行
+    held: Vec<String>,
     /// この取引の録画かが推定
     uncertain: bool,
     /// 同じ日に議事のある MTG が 2 つ以上ある
@@ -132,8 +165,23 @@ fn mask(text: &str) -> String {
         .join(" ")
 }
 
+fn words_of(v: &Value) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|w| w.trim().to_string())
+        .collect()
+}
+
 /// 一番新しい MTG の議事。文を作れないときは、その理由
-fn latest(events: &[Value], today: NaiveDate, max_days: i64) -> Result<Minutes, String> {
+fn latest(
+    events: &[Value],
+    today: NaiveDate,
+    max_days: i64,
+    words: &[String],
+) -> Result<Minutes, String> {
+    let internal = |t: &str| words.iter().any(|w| t.contains(w.as_str()));
     let text = |v: &Value| {
         v.as_str()
             .map(str::trim)
@@ -155,7 +203,7 @@ fn latest(events: &[Value], today: NaiveDate, max_days: i64) -> Result<Minutes, 
         .collect();
     held.sort_by_key(|(d, e)| (*d, e["time"].as_str().unwrap_or("").to_string()));
     let Some(day) = held.last().map(|(d, _)| *d) else {
-        return Err("MTG の記録がありません。まとめの文は作っていません。".into());
+        return Err("MTG の記録がありません（オプションの契約など、コンサルKPI の対象に入らない案件も同じ表示になります）。まとめの文は作っていません。".into());
     };
     if today - day > Duration::days(max_days) {
         return Err(format!(
@@ -174,7 +222,6 @@ fn latest(events: &[Value], today: NaiveDate, max_days: i64) -> Result<Minutes, 
     };
     let mut m = Minutes {
         day: Some(day),
-        next: text(&e["next"]).map(|t| mask(&t)),
         uncertain: e["link_certainty"].as_str().is_some_and(|c| c != "高"),
         several: with_minutes.len() > 1,
         missing: held
@@ -182,8 +229,24 @@ fn latest(events: &[Value], today: NaiveDate, max_days: i64) -> Result<Minutes, 
             .any(|(d, e)| *d == day && e["kind"] == "mtg" && e["extracted"] != true),
         ..Default::default()
     };
+    // 顧客の側の発言か約束が 1 つも無ければ、社内だけの打ち合わせかもしれない
+    let mut customer_spoke = false;
     for d in e["decided"].as_array().into_iter().flatten() {
-        m.decided.extend(text(&d["point"]).map(|t| mask(&t)));
+        customer_spoke |= d["side"] == "顧客";
+        if let Some(t) = text(&d["point"]) {
+            if internal(&t) {
+                m.held.push(mask(&t));
+            } else {
+                m.decided.push(mask(&t));
+            }
+        }
+    }
+    if let Some(t) = text(&e["next"]) {
+        if internal(&t) {
+            m.held.push(mask(&t));
+        } else {
+            m.next = Some(mask(&t));
+        }
     }
     for p in e["promises"].as_array().into_iter().flatten() {
         let Some(task) = text(&p["task"]) else {
@@ -195,18 +258,29 @@ fn latest(events: &[Value], today: NaiveDate, max_days: i64) -> Result<Minutes, 
         }
         let owner = p["owner"].as_str().unwrap_or("");
         let has = |words: &[&str]| words.iter().any(|w| owner.contains(w));
-        match (
+        let (ours, theirs) = (
             has(&["自社", "弊社"]),
             has(&["顧客", "お客様", "先方", "貴社"]),
-        ) {
+        );
+        customer_spoke |= theirs;
+        if internal(&task) {
+            m.held.push(line);
+            continue;
+        }
+        match (ours, theirs) {
             (true, false) => m.ours.push(line),
             (false, true) => m.theirs.push(line),
             _ => m.unknown.push(line),
         }
     }
+    if !customer_spoke {
+        return Err(format!(
+            "{day} の議事に、顧客の側の発言も約束もありません。社内だけの打ち合わせかもしれないので、まとめの文は作っていません。"
+        ));
+    }
     if m.decided.is_empty() && m.ours.is_empty() && m.theirs.is_empty() && m.unknown.is_empty() {
         return Err(format!(
-            "{day} の議事に、決まったことと約束の記録がありません。まとめの文は作っていません。"
+            "{day} の議事に、メールに書ける決まったことと約束の記録がありません。まとめの文は作っていません。"
         ));
     }
     Ok(m)
@@ -262,6 +336,21 @@ fn assemble(
         "議事（AI が書いた記録）をそのまま並べています。送る前に、録画か記憶と照らしてください。"
             .into(),
     );
+    draft.warnings.push(
+        "応募者の名前が残っていないか確かめてください。敬称の無い名前は伏せられないことがあります。"
+            .into(),
+    );
+    draft.warnings.push(
+        "MTG の記録は夜に更新されます。きょうの MTG は、まだ入っていないことがあります。".into(),
+    );
+    if !m.held.is_empty() {
+        draft.fields.push(FlowDraftField {
+            label: "メールに入れていないもの".into(),
+            current: Some(m.held.join("／")),
+            proposed: None,
+            source: "議事のうち、社内の話かもしれない行（送る前に確かめる）".into(),
+        });
+    }
     if !m.unknown.is_empty() {
         draft
             .warnings
@@ -319,7 +408,7 @@ pub(super) fn draft_for_test(
 ) -> FlowDraft {
     assemble(
         task,
-        &latest(events, today, 7),
+        &latest(events, today, 7, &words_of(&(HOLD_WORDS.default)())),
         customer,
         (SUBJECT.default)().as_str().unwrap(),
         (BODY.default)().as_str().unwrap(),

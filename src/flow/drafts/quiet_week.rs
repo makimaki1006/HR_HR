@@ -8,8 +8,8 @@
 use chrono::{Duration, NaiveDate};
 use serde_json::json;
 
-use super::cs_facts::{self, jp_day, Applications, Customer, LIVE};
-use super::listing_status::{listing_label, ListingRow};
+use super::cs_facts::{self, jp_day, Applications, Customer, Listing, LIVE};
+use super::listing_status::listing_label;
 use super::settings::{check_text, fill, SettingSpec};
 use super::*;
 
@@ -66,7 +66,16 @@ impl Drafter for QuietWeek {
             cs_facts::check_deal(task)?;
             let listings = cs_facts::listings(ctx, &task.object_id).await?;
             let apps = cs_facts::applications(ctx, &listings).await?;
-            let state = judge(&listings, &apps, ctx.now.date_naive());
+            let today = ctx.now.date_naive();
+            let mut state = judge(&listings, &apps, today);
+            // 同じ会社の別の契約の求人に応募があれば「応募がない」とは書けない
+            if matches!(state, State::Quiet(_)) {
+                let others = cs_facts::sibling_listings(ctx, &task.object_id, &listings).await?;
+                let apps = cs_facts::applications(ctx, &others).await?;
+                if let Some(why) = blocked_by_others(&others, &apps, today) {
+                    state = State::No(why);
+                }
+            }
             let customer = match state {
                 State::Quiet(_) => cs_facts::customer(ctx, &task.object_id).await?,
                 State::No(_) => Customer::default(),
@@ -100,9 +109,26 @@ enum State {
     No(String),
 }
 
-fn judge(listings: &[ListingRow], apps: &Applications, today: NaiveDate) -> State {
+/// 別の契約の求人のせいで便りを出せない理由
+fn blocked_by_others(others: &[Listing], apps: &Applications, today: NaiveDate) -> Option<String> {
+    let from = today - Duration::days(QUIET_DAYS - 1);
+    let recent = apps.days.iter().filter(|d| **d >= from).count();
+    if recent > 0 {
+        return Some(format!(
+            "同じ会社の別の契約の求人に、この 7 日の応募が {recent} 件あります。便りの文は作っていません。"
+        ));
+    }
+    let unseen = cs_facts::unseen(others.iter(), today);
+    let unreadable = others.iter().any(|l| l.status.is_empty());
+    (apps.undated > 0 || unseen > 0 || unreadable).then(|| {
+        "同じ会社の別の契約の求人に、応募日が分からない応募か、状態や媒体からの取り込みを確かめられない求人があります。便りの文は作っていません。"
+            .into()
+    })
+}
+
+fn judge(listings: &[Listing], apps: &Applications, today: NaiveDate) -> State {
     let no = |m: String| State::No(m);
-    let live: Vec<&ListingRow> = listings.iter().filter(|l| l.status == LIVE).collect();
+    let live: Vec<&Listing> = listings.iter().filter(|l| l.status == LIVE).collect();
     if listings.is_empty() {
         return no(
             "この案件に求人票が付いていないため、応募を数えられません。便りの文は作っていません。"
@@ -117,6 +143,12 @@ fn judge(listings: &[ListingRow], apps: &Applications, today: NaiveDate) -> Stat
         }
         .into());
     }
+    let unreadable = listings.iter().filter(|l| l.status.is_empty()).count();
+    if unreadable > 0 {
+        return no(format!(
+            "状態が読めない求人が {unreadable} 件あり、掲載中の件数が分かりません。便りの文は作っていません。"
+        ));
+    }
     let from = today - Duration::days(QUIET_DAYS - 1);
     let recent = apps.days.iter().filter(|d| **d >= from).count();
     if recent > 0 {
@@ -130,6 +162,12 @@ fn judge(listings: &[ListingRow], apps: &Applications, today: NaiveDate) -> Stat
         return no(format!(
             "応募日の分からない応募が {} 件あり、この 7 日に応募が無いとは言えません。便りの文は作っていません。",
             apps.undated
+        ));
+    }
+    let unseen = cs_facts::unseen(listings.iter(), today);
+    if unseen > 0 {
+        return no(format!(
+            "媒体からの取り込みを確かめられません（掲載中の求人のうち {unseen} 件は、媒体の一覧で最後に見た日が無いか、3 日より前です）。応募が 0 件かどうか分からないので、便りの文は作っていません。"
         ));
     }
     let young = live
@@ -149,13 +187,13 @@ fn judge(listings: &[ListingRow], apps: &Applications, today: NaiveDate) -> Stat
 
 fn assemble(
     task: &FlowTask,
-    listings: &[ListingRow],
+    listings: &[Listing],
     state: &State,
     customer: &Customer,
     subject: &str,
     body: &str,
 ) -> FlowDraft {
-    let live: Vec<&ListingRow> = listings.iter().filter(|l| l.status == LIVE).collect();
+    let live: Vec<&Listing> = listings.iter().filter(|l| l.status == LIVE).collect();
     let mut draft = FlowDraft {
         id: "mail".into(),
         kind: FlowDraftKind::Mail,
@@ -197,6 +235,10 @@ fn assemble(
     });
     draft.warnings.push(
         "HubSpot に求人票のある媒体だけで数えています。アイデム・ブルルなど、求人票の無い媒体への応募は入っていません。"
+            .into(),
+    );
+    draft.warnings.push(
+        "求人の取り込みとは別に、応募の取り込みだけが止まっていることもあります。媒体の応募の画面でも確かめてください。"
             .into(),
     );
     if q.young > 0 {

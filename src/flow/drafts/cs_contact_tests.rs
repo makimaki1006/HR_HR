@@ -1,6 +1,7 @@
 //! 顧客あての下書き 3 つ (便り・掲載 0 件・MTG のまとめ) の試験。会社・求人・人は架空。
 
 use super::super::listing_status::tests::{fake, task};
+use super::super::listing_status::ListingRow;
 use super::super::{mtg_summary, no_live_listing};
 use super::*;
 use crate::flow::drafts::has_draft;
@@ -11,12 +12,15 @@ fn day(s: &str) -> NaiveDate {
 fn today() -> NaiveDate {
     day("2026-12-18")
 }
-fn row(id: &str, status: &str, since: &str) -> ListingRow {
-    ListingRow {
-        id: id.into(),
-        title: format!("架空の求人{id}"),
-        status: status.into(),
-        entered_at: since.into(),
+fn row(id: &str, status: &str, since: &str) -> Listing {
+    Listing {
+        row: ListingRow {
+            id: id.into(),
+            title: format!("架空の求人{id}"),
+            status: status.into(),
+            entered_at: since.into(),
+        },
+        seen: Some(today()),
     }
 }
 fn apps(days: &[&str], undated: usize) -> Applications {
@@ -33,7 +37,7 @@ fn customer() -> Customer {
         owner_name: Some("担当一".into()),
     }
 }
-fn letter(listings: &[ListingRow], a: &Applications) -> FlowDraft {
+fn letter(listings: &[Listing], a: &Applications) -> FlowDraft {
     assemble(
         &task(),
         listings,
@@ -78,6 +82,28 @@ fn 七日応募が無いときだけ便りを作る() {
     // 7 日の最初の日の応募も数える
     no_text(&letter(&live, &apps(&["2026-12-12"], 0)), "応募が 1 件");
     no_text(&letter(&live, &apps(&[], 1)), "応募日の分からない");
+    // 取り込みが止まっているかもしれないときは「0 件」と言わない (3 日前までは出す)
+    for (seen, ok) in [
+        (Some("2026-12-15"), true),
+        (Some("2026-12-14"), false),
+        (None, false),
+    ] {
+        let mut rows = live.clone();
+        rows[0].seen = seen.map(day);
+        let d = letter(&rows, &apps(&[], 0));
+        assert_eq!(d.mail.is_some(), ok, "{seen:?}");
+        if !ok {
+            no_text(&d, "取り込みを確かめられません");
+        }
+    }
+    // 掲載中があっても、状態の読めない求人が混ざれば件数を書かない
+    let mut mixed = live.clone();
+    mixed.push(row("9", "", ""));
+    no_text(&letter(&mixed, &apps(&[], 0)), "状態が読めない求人が 1 件");
+    // 別の契約の求人の応募
+    let others = [row("8", "公開終了", "2026-12-10")];
+    assert!(blocked_by_others(&others, &apps(&["2026-12-12"], 0), today()).is_some());
+    assert!(blocked_by_others(&others, &apps(&["2026-12-11"], 0), today()).is_none());
     no_text(
         &letter(&live[2..], &apps(&[], 0)),
         "掲載中の求人がありません",
@@ -97,7 +123,11 @@ fn 掲載が一件も無いときだけ確認のメールを作る() {
         row("2", "公開終了", "2026-12-10"),
         row("3", "下書き", "2026-12-15"),
     ];
-    let out = no_live_listing::assemble_for_test(&task(), &ended, Some(&customer()));
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-18T10:00:00+09:00").unwrap();
+    let make = |rows: &[Listing], others: Result<Vec<Listing>, DraftError>| {
+        no_live_listing::assemble_for_test(&task(), rows, others, now, Some(&customer()))
+    };
+    let out = make(&ended, Ok(vec![row("7", "公開終了", "2026-12-17")]));
     assert_eq!(out.len(), 2);
     assert_eq!(
         out[0].fields[1].current.as_deref(),
@@ -106,14 +136,16 @@ fn 掲載が一件も無いときだけ確認のメールを作る() {
     let body = out[1].body_text.as_deref().unwrap();
     assert!(body.contains("12月10日 で掲載が終わっており"), "{body}");
     assert!(out[1].warnings.iter().any(|w| w.contains("顧客の希望")));
-
-    for (extra, why) in [
-        (row("9", LIVE, "2026-12-17"), "掲載中の求人が 1 件"),
-        (row("9", "", ""), "状態が読めない求人が 1 件"),
+    assert!(out[1].warnings.iter().any(|w| w.contains("ブルル")));
+    // 別の契約に掲載中・読めない
+    for (others, why) in [
+        (
+            Ok(vec![row("7", LIVE, "2026-11-01")]),
+            "別の契約に、掲載中の求人が 1 件",
+        ),
+        (Err(DraftError("読めない".into())), "分かりません"),
     ] {
-        let mut rows = ended.clone();
-        rows.push(extra);
-        let out = no_live_listing::assemble_for_test(&task(), &rows, Some(&customer()));
+        let out = make(&ended, others);
         assert_eq!(out.len(), 1);
         assert!(
             out[0].warnings.iter().any(|w| w.contains(why)),
@@ -121,10 +153,26 @@ fn 掲載が一件も無いときだけ確認のメールを作る() {
             out[0].warnings
         );
     }
-    assert_eq!(
-        no_live_listing::assemble_for_test(&task(), &[], Some(&customer())).len(),
-        1
-    );
+
+    for (extra, why) in [
+        (row("9", LIVE, "2026-12-17"), "掲載中の求人が 1 件"),
+        (row("9", "", ""), "状態が読めない求人が 1 件"),
+        (
+            row("9", "公開終了", "2026-12-16T12:00:00+09:00"),
+            "48 時間たっていない",
+        ),
+    ] {
+        let mut rows = ended.clone();
+        rows.push(extra);
+        let out = make(&rows, Ok(vec![]));
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0].warnings.iter().any(|w| w.contains(why)),
+            "{:?}",
+            out[0].warnings
+        );
+    }
+    assert_eq!(make(&[], Ok(vec![])).len(), 1);
 }
 
 fn mtg(date: &str, extracted: bool) -> Value {
@@ -132,8 +180,12 @@ fn mtg(date: &str, extracted: bool) -> Value {
         "kind": "mtg", "date": date, "time": "10:00", "extracted": extracted,
         "link_certainty": "高", "attach": {"state": "own"}, "next": "1月8日 14時",
         "concern": "費用に不満", "risk": "高",
-        "decided": [{"point": "給与の下限を上げる", "quote": "", "side": ""}],
+        "decided": [
+            {"point": "給与の下限を上げる", "quote": "", "side": "顧客"},
+            {"point": "解約の対策を話す", "quote": "", "side": "自社"}
+        ],
         "promises": [
+            {"task": "上長に値引きを相談する", "owner": "自社", "due": ""},
             {"task": "山田さんに求人票を送る", "owner": "自社", "due": "来週"},
             {"task": "写真を用意する", "owner": "顧客", "due": ""},
             {"task": "日程を決める", "owner": "", "due": ""}
@@ -159,10 +211,22 @@ fn まとめのメールは一番新しい議事だけから作る() {
         assert!(body.contains(want), "{want} が無い: {body}");
     }
     // 名前と、社内の見立ては出さない
-    for ng in ["山田", "不満", "リスク"] {
+    for ng in ["山田", "不満", "リスク", "上長", "解約"] {
         assert!(!body.contains(ng), "{ng}: {body}");
     }
     assert!(d.warnings.iter().any(|w| w.contains("名前などを伏せた")));
+    // 社内の話かもしれない行は、別の欄にだけ出す
+    let held = d.fields[0].current.as_deref().unwrap();
+    assert!(
+        held.contains("上長に値引き") && held.contains("解約の対策"),
+        "{held}"
+    );
+
+    // 顧客の側が 1 つも無い議事では作らない
+    let mut inside = mtg("2026-12-17", true);
+    inside["decided"] = json!([{"point": "求人を直す", "side": "自社"}]);
+    inside["promises"] = json!([{"task": "求人を直す", "owner": "自社"}]);
+    no_text(&make(&[inside]), "社内だけの打ち合わせ");
 
     // 新しい回に議事が無ければ、前の回で代わりにしない
     no_text(
@@ -181,8 +245,8 @@ fn まとめのメールは一番新しい議事だけから作る() {
     outside["attach"]["state"] = json!("outside");
     no_text(&make(&[outside]), "MTG の記録がありません");
     let mut empty = mtg("2026-12-17", true);
-    empty["decided"] = json!([]);
     empty["promises"] = json!([]);
+    empty["decided"] = json!([{"point": "社内で話す", "side": "顧客"}]);
     no_text(&make(&[empty]), "約束の記録がありません");
     // 推定で結び付いた録画には印を付ける
     let mut guess = mtg("2026-12-17", true);
@@ -203,6 +267,10 @@ async fn 応募は日付だけを読み一部しか読めなければ失敗に�
             );
         }
         f.link("0-420", "0-421", "11", &["21", "22"]);
+        f.link("deals", "companies", "9001", &["5"]);
+        f.link("companies", "deals", "5", &["9001", "9002"]);
+        f.link("deals", "0-420", "9002", &["12", "13"]);
+        f.object("0-420", "13", json!({"kyuujin_status": "公開終了"}));
         f.object("0-421", "21", json!({"yingmuri": "2026-12-11"}));
         if !missing {
             f.object(
@@ -224,13 +292,24 @@ async fn 応募は日付だけを読み一部しか読めなければ失敗に�
         } else {
             // 作成日は日本時間の日付
             assert_eq!(got.unwrap(), apps(&["2026-12-11", "2026-12-02"], 0));
+            // 会社が無ければ、別の契約を確かめられない
+            let others = cs_facts::sibling_listings(&ctx, "9001", &rows)
+                .await
+                .unwrap();
+            assert_eq!(
+                others.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
+                ["13"]
+            );
+            assert!(cs_facts::sibling_listings(&ctx, "9009", &rows)
+                .await
+                .is_err());
         }
     }
 }
 
 #[test]
 fn 番号に下書きが付いている() {
-    for j in ["J22b", "J22c", "J20b"] {
+    for j in ["J22b", "J22c", "J20", crate::flow::external::JUNCTION] {
         assert!(has_draft(j), "{j}");
     }
 }

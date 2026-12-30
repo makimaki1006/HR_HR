@@ -2,18 +2,24 @@
 //!
 //! - 送らない・掲載しない (媒体の操作は人)
 //! - 求人の状態が 1 件でも読めなければ「0 件」と言わず、文も作らない
+//! - 終わって 48 時間たっていない求人・同じ会社の別の契約に掲載中の求人があるときも、文を作らない
 //! - 開いた時点で数え直す。もう掲載中の求人があれば、文は出さない
 
-use chrono::NaiveDate;
+use chrono::{DateTime, Duration, FixedOffset, NaiveDate};
 use serde_json::json;
 
-use super::cs_facts::{self, entered_day, jp_day, Customer, ENDED, LIVE};
-use super::listing_status::{listing_label, ListingRow};
+use super::cs_facts::{self, entered_day, jp_day, Customer, Listing, ENDED, LIVE};
+use super::listing_status::listing_label;
 use super::settings::{check_text, fill, SettingSpec};
 use super::*;
+use crate::flow::detect::parse_hubspot_time;
 
 /// 一覧に並べる求人の数 (新しく終わったものから)
 const SHOWN: usize = 10;
+/// 媒体の一覧から消えただけの終了は後で取り消されることがあるので、これだけ待つ (案件管理の「掲載の動き」と同じ)
+const CONFIRM_HOURS: i64 = 48;
+const MEDIA_NOTE: &str =
+    "HubSpot に求人票のある媒体だけで見ています。アイデム・ブルルなど、求人票の無い媒体の掲載は分かりません。";
 
 static SUBJECT: SettingSpec = SettingSpec {
     key: "mail_templates.no_live_listing_subject",
@@ -61,7 +67,14 @@ impl Drafter for NoLiveListing {
         Box::pin(async move {
             cs_facts::check_deal(task)?;
             let listings = cs_facts::listings(ctx, &task.object_id).await?;
-            let customer = match last_end(&listings) {
+            let mut end = last_end(&listings, ctx.now);
+            if end.is_ok() {
+                let others = cs_facts::sibling_listings(ctx, &task.object_id, &listings).await;
+                if let Some(why) = blocked_by_others(others) {
+                    end = Err(why);
+                }
+            }
+            let customer = match end {
                 Ok(_) => Some(cs_facts::customer(ctx, &task.object_id).await?),
                 Err(_) => None,
             };
@@ -69,6 +82,7 @@ impl Drafter for NoLiveListing {
             Ok(assemble(
                 task,
                 &listings,
+                end,
                 customer.as_ref(),
                 &text(&SUBJECT),
                 &text(&BODY),
@@ -78,7 +92,7 @@ impl Drafter for NoLiveListing {
 }
 
 /// 最後に掲載が終わった日。顧客に確かめる文を作れないときは、その理由
-fn last_end(listings: &[ListingRow]) -> Result<NaiveDate, String> {
+fn last_end(listings: &[Listing], now: DateTime<FixedOffset>) -> Result<NaiveDate, String> {
     let live = listings.iter().filter(|l| l.status == LIVE).count();
     let unknown = listings.iter().filter(|l| l.status.is_empty()).count();
     if live > 0 {
@@ -91,9 +105,19 @@ fn last_end(listings: &[ListingRow]) -> Result<NaiveDate, String> {
             "状態が読めない求人が {unknown} 件あり、掲載中が 0 件とは言えません。メールの文は作っていません。"
         ));
     }
-    listings
-        .iter()
-        .filter(|l| l.status == ENDED)
+    let ended = || listings.iter().filter(|l| l.status == ENDED);
+    let fresh = ended()
+        .filter(|l| {
+            parse_hubspot_time(&l.entered_at)
+                .is_none_or(|t| now - t < Duration::hours(CONFIRM_HOURS))
+        })
+        .count();
+    if fresh > 0 {
+        return Err(format!(
+            "終わってから 48 時間たっていないか、終わった時刻が分からない求人が {fresh} 件あります。後で掲載中に戻ることがあるので、メールの文は作っていません。"
+        ));
+    }
+    ended()
         .filter_map(entered_day)
         .max()
         .ok_or_else(|| {
@@ -102,20 +126,40 @@ fn last_end(listings: &[ListingRow]) -> Result<NaiveDate, String> {
         })
 }
 
+/// 同じ会社の別の契約の求人のせいで、メールを出せない理由
+fn blocked_by_others(others: Result<Vec<Listing>, DraftError>) -> Option<String> {
+    let others = match others {
+        Ok(o) => o,
+        Err(e) => {
+            return Some(format!(
+                "同じ会社の別の契約に掲載中の求人があるか分かりません（{}）。",
+                e.0
+            ))
+        }
+    };
+    let live = others.iter().filter(|l| l.status == LIVE).count();
+    let unknown = others.iter().filter(|l| l.status.is_empty()).count();
+    if live > 0 {
+        return Some(format!(
+            "同じ会社の別の契約に、掲載中の求人が {live} 件あります。メールの文は作っていません。"
+        ));
+    }
+    (unknown > 0).then(|| {
+        format!("同じ会社の別の契約に、状態が読めない求人が {unknown} 件あります。メールの文は作っていません。")
+    })
+}
+
 fn assemble(
     task: &FlowTask,
-    listings: &[ListingRow],
+    listings: &[Listing],
+    end: Result<NaiveDate, String>,
     customer: Option<&Customer>,
     subject: &str,
     body: &str,
 ) -> Vec<FlowDraft> {
-    let mut rows: Vec<&ListingRow> = listings.iter().collect();
+    let mut rows: Vec<&Listing> = listings.iter().collect();
     rows.sort_by_key(|l| std::cmp::Reverse(entered_day(l)));
-    let mut warnings = vec![
-        "HubSpot に求人票のある媒体だけで見ています。アイデム・ブルルなど、求人票の無い媒体の掲載は分かりません。"
-            .to_string(),
-    ];
-    let end = last_end(listings);
+    let mut warnings = vec![MEDIA_NOTE.to_string()];
     if let Err(why) = &end {
         warnings.push(why.clone());
     }
@@ -173,8 +217,10 @@ fn assemble(
         ("担当", customer.owner_text()),
         ("最後の日", end.as_str()),
     ];
-    let mut warnings =
-        vec!["顧客の希望で止めている・採用が決まって終えた場合は送らないでください。".to_string()];
+    let mut warnings = vec![
+        "顧客の希望で止めている・採用が決まって終えた場合は送らないでください。".to_string(),
+        MEDIA_NOTE.to_string(),
+    ];
     warnings.extend(customer.warnings());
     let mail = FlowDraft {
         id: "mail".into(),
@@ -195,12 +241,16 @@ fn assemble(
 #[cfg(test)]
 pub(super) fn assemble_for_test(
     task: &FlowTask,
-    listings: &[ListingRow],
+    listings: &[Listing],
+    others: Result<Vec<Listing>, DraftError>,
+    now: DateTime<FixedOffset>,
     customer: Option<&Customer>,
 ) -> Vec<FlowDraft> {
+    let end = last_end(listings, now).and_then(|d| blocked_by_others(others).map_or(Ok(d), Err));
     assemble(
         task,
         listings,
+        end,
         customer,
         (SUBJECT.default)().as_str().unwrap(),
         (BODY.default)().as_str().unwrap(),

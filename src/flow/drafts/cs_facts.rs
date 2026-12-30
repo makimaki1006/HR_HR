@@ -16,6 +16,10 @@ const APPLICATION: &str = "0-421";
 /// 掲載中・掲載が終わった求人の状態 (HubSpot の `kyuujin_status`)
 pub const LIVE: &str = "公開中";
 pub const ENDED: &str = "公開終了";
+/// 最後に媒体の一覧で見た日
+const LAST_SEEN: &str = "saishuu_csv_kenshutsu_bi";
+/// これを超えて見ていなければ、取り込みが止まっているとみなす (案件管理の「掲載の動き」と同じ値)
+const SOURCE_STOP_DAYS: i64 = 3;
 /// 1 案件で読む上限。超えたら読まずに失敗にする (一部だけで「0 件」と言わない)
 const MAX_LISTINGS: usize = 1000;
 const MAX_APPLICATIONS: usize = 5000;
@@ -39,14 +43,80 @@ pub fn check_deal(task: &FlowTask) -> Result<(), DraftError> {
     ))
 }
 
+/// 求人 1 件と、媒体の一覧で最後に見た日
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    pub row: ListingRow,
+    pub seen: Option<NaiveDate>,
+}
+
+impl std::ops::Deref for Listing {
+    type Target = ListingRow;
+    fn deref(&self) -> &ListingRow {
+        &self.row
+    }
+}
+
+/// 媒体からの取り込みを確かめられない、掲載中の求人の数 (最後に見た日が無いか、3 日を超えて古い)
+pub fn unseen<'a>(listings: impl Iterator<Item = &'a Listing>, today: NaiveDate) -> usize {
+    listings
+        .filter(|l| l.status == LIVE)
+        .filter(|l| {
+            l.seen
+                .is_none_or(|d| (today - d).num_days() > SOURCE_STOP_DAYS)
+        })
+        .count()
+}
+
 /// 案件に付いた求人の全部 (ID の順)
-pub async fn listings(ctx: &DraftCtx, deal_id: &str) -> Result<Vec<ListingRow>, DraftError> {
+pub async fn listings(ctx: &DraftCtx, deal_id: &str) -> Result<Vec<Listing>, DraftError> {
+    listings_of(ctx, &[deal_id.to_string()]).await
+}
+
+/// 同じ会社の別の契約に付いた求人 (この案件にも付いているものは除く)。
+/// 更新した契約では、求人が前の契約に付いたままのことがある。会社が無ければ確かめられないので失敗にする
+pub async fn sibling_listings(
+    ctx: &DraftCtx,
+    deal_id: &str,
+    own: &[Listing],
+) -> Result<Vec<Listing>, DraftError> {
     let hs = ctx.hubspot()?;
-    let mut ids = hs
-        .batch_association_ids_complete("deals", LISTING, &[deal_id.to_string()])
+    let companies: Vec<String> = hs
+        .batch_association_ids_complete("deals", "companies", &[deal_id.to_string()])
         .await?
-        .remove(deal_id)
-        .unwrap_or_default();
+        .into_values()
+        .flatten()
+        .collect();
+    if companies.is_empty() {
+        return Err(DraftError(
+            "会社が取引に結び付いていないため、同じ会社の別の契約の求人を確かめられません。文は作っていません".into(),
+        ));
+    }
+    let mut deals: Vec<String> = hs
+        .batch_association_ids_complete("companies", "deals", &companies)
+        .await?
+        .into_values()
+        .flatten()
+        .filter(|d| d != deal_id)
+        .collect();
+    deals.sort();
+    deals.dedup();
+    if deals.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut out = listings_of(ctx, &deals).await?;
+    out.retain(|l| !own.iter().any(|o| o.id == l.id));
+    Ok(out)
+}
+
+async fn listings_of(ctx: &DraftCtx, deals: &[String]) -> Result<Vec<Listing>, DraftError> {
+    let hs = ctx.hubspot()?;
+    let mut ids: Vec<String> = hs
+        .batch_association_ids_complete("deals", LISTING, deals)
+        .await?
+        .into_values()
+        .flatten()
+        .collect();
     ids.sort();
     ids.dedup();
     if ids.len() > MAX_LISTINGS {
@@ -58,7 +128,7 @@ pub async fn listings(ctx: &DraftCtx, deal_id: &str) -> Result<Vec<ListingRow>, 
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    let mut rows: Vec<ListingRow> = hs
+    let mut rows: Vec<Listing> = hs
         .batch_read(
             LISTING,
             &ids,
@@ -66,15 +136,19 @@ pub async fn listings(ctx: &DraftCtx, deal_id: &str) -> Result<Vec<ListingRow>, 
                 "hs_name",
                 "kyuujin_status",
                 "hs_v2_date_entered_current_stage",
+                LAST_SEEN,
             ],
         )
         .await?
         .iter()
-        .map(|r| ListingRow {
-            id: r.id.clone(),
-            title: prop(r, "hs_name").unwrap_or_default(),
-            status: prop(r, "kyuujin_status").unwrap_or_default(),
-            entered_at: prop(r, "hs_v2_date_entered_current_stage").unwrap_or_default(),
+        .map(|r| Listing {
+            row: ListingRow {
+                id: r.id.clone(),
+                title: prop(r, "hs_name").unwrap_or_default(),
+                status: prop(r, "kyuujin_status").unwrap_or_default(),
+                entered_at: prop(r, "hs_v2_date_entered_current_stage").unwrap_or_default(),
+            },
+            seen: prop(r, LAST_SEEN).and_then(|v| parse_day(&v)),
         })
         .collect();
     if rows.len() != ids.len() {
@@ -97,7 +171,7 @@ pub struct Applications {
 /// 求人に付いた応募の全部の日。1 件でも読めなければ失敗
 pub async fn applications(
     ctx: &DraftCtx,
-    listings: &[ListingRow],
+    listings: &[Listing],
 ) -> Result<Applications, DraftError> {
     let hs = ctx.hubspot()?;
     let from: Vec<String> = listings.iter().map(|l| l.id.clone()).collect();
