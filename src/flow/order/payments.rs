@@ -85,6 +85,8 @@ pub struct Receivable {
     pub billing_month: Option<String>,
     /// 期日
     pub due_on: Option<NaiveDate>,
+    /// 請求書の発行日。これより前の入金は、この請求の支払いとみなさない (分からなければ全部の入金を見る)
+    pub issued_on: Option<NaiveDate>,
 }
 
 /// 照らしの設定（**仮**の値はすべて設定で変えられる）。
@@ -837,31 +839,47 @@ pub fn match_deposits(
         .filter(|(_, r)| r.verdict != Verdict::Matched && r.deposit_amount > 0)
         .map(|(i, r)| (i, r.deposit_amount))
         .collect();
-    for r in recs.iter().filter(|r| r.remaining > 0) {
+    // 催促してよいのは「どう割り当てても払われていない」と言える請求だけ。
+    // ほかの請求に割り当てた分も含めて、この会社かもしれない入金を集め、足し合わせがこの請求の額になるか見る
+    for (ri, r) in recs.iter().enumerate().filter(|(_, r)| r.remaining > 0) {
+        let floats = |i: &usize| floating.iter().any(|(f, _)| f == i);
+        let pool: Vec<(usize, Yen)> = deps
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.src.amount > 0)
+            .filter(|(_, d)| r.src.issued_on.is_none_or(|on| d.src.date >= on))
+            .filter(|(i, d)| floats(i) || may_be_from(d, ri, &recs, th_candidate))
+            .map(|(i, d)| (i, d.src.amount))
+            .collect();
         let mut ids: Vec<usize> = Vec::new();
         if !readable(r) {
-            // 振込の名義 (カナ) と照らせない会社は、決まっていない入金のどれもこの会社の支払いかもしれない。
-            // 名前だけで「合った」にした同じ額の入金も、同じ読みのこの会社のものかもしれない
-            ids.extend(floating.iter().map(|(i, _)| *i));
-            ids.extend(results.iter().enumerate().filter_map(|(i, x)| {
-                (x.verdict == Verdict::Matched
-                    && x.kind == MatchKind::NameAndAmount
-                    && x.deposit_amount == r.remaining)
-                    .then_some(i)
-            }));
-        }
-        // 決まっていない入金が、この請求と同じ額か、足して同じ額になる
-        ids.extend(
-            floating
-                .iter()
-                .filter(|(_, a)| *a == r.remaining)
-                .map(|(i, _)| *i),
-        );
-        let (sols, exhausted) = subsets(&floating, r.remaining, max_combination, settings);
-        if exhausted {
+            // 振込の名義 (カナ) と照らせない会社は、決まっていない入金のどれもこの会社の支払いかもしれない
             ids.extend(floating.iter().map(|(i, _)| *i));
         }
-        ids.extend(sols.into_iter().flatten());
+        // 同じ会社のほかの請求 (まとめて払ったかもしれない)
+        let others: Vec<Yen> = recs
+            .iter()
+            .enumerate()
+            .filter(|(i, o)| *i != ri && same_company(&o.exact, &r.exact))
+            .map(|(_, o)| o.src.amount - o.src.paid)
+            .collect();
+        match could_pay(
+            r.src.amount - r.src.paid,
+            &pool,
+            &others,
+            settings.fee_tolerance,
+            settings.search_budget,
+        ) {
+            CouldPay::No => {}
+            CouldPay::Yes(found) => ids.extend(found),
+            CouldPay::TooMany => {
+                notes.push(format!(
+                    "取引 {}: 入金の組み合わせが多く、払われていないと言い切れませんでした",
+                    r.src.deal_id
+                ));
+                ids.extend(pool.iter().take(5).map(|(i, _)| *i));
+            }
+        }
         ids.sort_unstable();
         ids.dedup();
         for i in ids {
@@ -903,6 +921,97 @@ fn readable(r: &Rec) -> bool {
     r.exact
         .iter()
         .any(|k| k.chars().all(|c| ('\u{30A1}'..='\u{30FC}').contains(&c)))
+}
+
+/// この入金が、請求 `ri` の会社の支払いかもしれないか。
+/// ほかの会社の名義とはっきり同じ入金だけを外す (名義を照らせないときは外さない)
+fn may_be_from(dep: &Dep, ri: usize, recs: &[Rec], th_candidate: f64) -> bool {
+    let r = &recs[ri];
+    !readable(r)
+        || linked(dep, r)
+        || best_similarity(&dep.keys, &r.keys) >= th_candidate
+        || !recs.iter().any(|o| same_company(&dep.exact, &o.exact))
+}
+
+/// 入金の足し合わせが請求の額になるか
+enum CouldPay {
+    No,
+    /// 足すと額が合う入金
+    Yes(Vec<usize>),
+    /// 組み合わせが多すぎて数えきれない
+    TooMany,
+}
+
+/// `deposits` のどれか、または足し合わせが、`target` か「`target` + 同じ会社のほかの請求 (`others`) のどれか」になるか。
+/// 入金 1 件につき `fee` 円までの差 (振込手数料) を許す
+fn could_pay(
+    target: Yen,
+    deposits: &[(usize, Yen)],
+    others: &[Yen],
+    fee: Yen,
+    budget: usize,
+) -> CouldPay {
+    struct Search<'a> {
+        items: &'a [(usize, Yen)],
+        /// `items[i..]` の合計
+        rest: Vec<Yen>,
+        fee: Yen,
+        budget: usize,
+        picked: Vec<usize>,
+    }
+    impl Search<'_> {
+        /// `items[i..]` から選んで、残り `left` を 0 (手数料の差を含む) にできるか。数えきれなければ Err
+        fn deposits(&mut self, i: usize, left: Yen) -> Result<bool, ()> {
+            self.budget = self.budget.checked_sub(1).ok_or(())?;
+            let n = self.picked.len() as Yen;
+            if n > 0 && left.abs() <= self.fee * n {
+                return Ok(true);
+            }
+            let more = (self.items.len() - i) as Yen;
+            // これ以上足しても届かない・引き過ぎている
+            if left > self.rest[i] + self.fee * (n + more) || left < -self.fee * (n + more) {
+                return Ok(false);
+            }
+            for k in i..self.items.len() {
+                self.picked.push(self.items[k].0);
+                if self.deposits(k + 1, left - self.items[k].1)? {
+                    return Ok(true);
+                }
+                self.picked.pop();
+            }
+            Ok(false)
+        }
+        /// ほかの請求をどれだけ一緒に払ったかを全部試す
+        fn invoices(&mut self, others: &[Yen], target: Yen) -> Result<bool, ()> {
+            if self.deposits(0, target)? {
+                return Ok(true);
+            }
+            for (k, o) in others.iter().enumerate() {
+                if self.invoices(&others[k + 1..], target + o)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+    }
+    let mut items = deposits.to_vec();
+    items.sort_by_key(|(_, a)| std::cmp::Reverse(*a));
+    let mut rest = vec![0; items.len() + 1];
+    for i in (0..items.len()).rev() {
+        rest[i] = rest[i + 1] + items[i].1;
+    }
+    let mut s = Search {
+        items: &items,
+        rest,
+        fee: fee.max(0),
+        budget,
+        picked: Vec::new(),
+    };
+    match s.invoices(others, target) {
+        Ok(true) => CouldPay::Yes(s.picked),
+        Ok(false) => CouldPay::No,
+        Err(()) => CouldPay::TooMany,
+    }
 }
 
 /// 名前・請求先コード・請求書番号のどれかで結び付くか
@@ -2527,5 +2636,137 @@ mod tests {
         assert!(reminded(&[sora("d1", 70_000)], &recs).is_empty());
         assert!(reminded(&[sora("d1", 40_000), sora("d2", 30_000)], &recs).is_empty());
         assert_eq!(reminded(&[sora("d1", 40_000)], &recs), ["2"]);
+    }
+
+    #[test]
+    fn ほかの請求に割り当てた入金でも_足して合えば催促しない() {
+        // 11 万と 16.5 万の 2 件を払ったとも、27.5 万を 2 回に分けて払ったとも読める
+        let recs = vec![
+            rec("1", MIDORI, MIDORI_KANA, 275_000),
+            rec("2", MIDORI, MIDORI_KANA, 110_000),
+            rec("3", MIDORI, MIDORI_KANA, 165_000),
+        ];
+        let deps = |fee: Yen| {
+            vec![
+                dep("d1", day(2026, 12, 1), 110_000 - fee, "カ）テストミドリ"),
+                dep("d2", day(2026, 12, 2), 165_000 - fee, "カ）テストミドリ"),
+            ]
+        };
+        assert!(reminded(&deps(0), &recs).is_empty());
+        assert!(reminded(&deps(440), &recs).is_empty());
+        // 発行日より前の入金なら、この請求の支払いではない
+        let mut later = recs.clone();
+        later[0].issued_on = Some(day(2026, 12, 5));
+        assert_eq!(reminded(&deps(0), &later), ["1"]);
+    }
+
+    #[test]
+    fn 払っていない会社には_ほかの会社の入金があっても催促の文面が出る() {
+        let mut paid = rec("2", SORA, SORA_KANA, 110_000);
+        paid.invoice_no = Some("T-90002".into());
+        let recs = vec![rec("1", "株式会社ハナミチ", "ハナミチ", 110_000), paid];
+        let deps = vec![dep("d1", day(2026, 12, 1), 110_000, "ユ）テストソラ")];
+        assert_eq!(reminded(&deps, &recs), ["1"]);
+        // 同じ会社でも、足して合わない額なら出る
+        let recs = vec![
+            rec("1", MIDORI, MIDORI_KANA, 70_000),
+            rec("2", MIDORI, MIDORI_KANA, 110_000),
+        ];
+        let deps = vec![dep("d1", day(2026, 12, 1), 110_000, "カ）テストミドリ")];
+        assert_eq!(reminded(&deps, &recs), ["1"]);
+    }
+
+    #[test]
+    fn 数えきれないときは催促しない() {
+        let recs = vec![rec("1", MIDORI, MIDORI_KANA, 999_999_999)];
+        let deps: Vec<Deposit> = (0..40)
+            .map(|i| {
+                dep(
+                    &format!("d{i}"),
+                    day(2026, 12, 1),
+                    50_000_000 + i * 10_007,
+                    "ヤマダ タロウ",
+                )
+            })
+            .collect();
+        let pool: Vec<(usize, Yen)> = deps.iter().map(|d| d.amount).enumerate().collect();
+        assert!(matches!(
+            could_pay(999_999_999, &pool, &[], 0, 1_000),
+            CouldPay::TooMany
+        ));
+        assert!(reminded(&deps, &recs).is_empty());
+    }
+
+    /// 架空の請求と払い方を作り、払った請求に催促の文面が出ないことを数で確かめる
+    #[test]
+    fn 払った請求には催促の文面が出ない_乱数() {
+        let mut seed: u64 = 20_261_230;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize % n
+        };
+        let names = [
+            (MIDORI, MIDORI_KANA, "カ）テストミドリ"),
+            ("株式会社ハナミチ", "ハナミチ", "カ）ハナミチ"),
+            ("株式会社架空緑化", "", "カ）カクウリヨクカ"),
+        ];
+        let mut shown = 0;
+        for round in 0..3_000 {
+            let (mut recs, mut deps, mut paid) = (vec![], vec![], vec![]);
+            for (c, (company, kana, payer)) in names.iter().enumerate().take(1 + next(3)) {
+                let amounts: Vec<Yen> = (0..1 + next(3))
+                    .map(|_| 55_000 * (1 + next(6)) as Yen)
+                    .collect();
+                for (k, a) in amounts.iter().enumerate() {
+                    recs.push(rec(&format!("{c}{k}"), company, kana, *a));
+                }
+                let payer = match next(4) {
+                    0 => format!("{payer} ヤマダ"),
+                    1 => "ヤマダ タロウ".to_string(),
+                    _ => payer.to_string(),
+                };
+                let mut pay = |amount: Yen| {
+                    let id = format!("d{}", deps.len());
+                    deps.push(dep(&id, day(2026, 12, 1), amount, &payer));
+                };
+                let mut k = 0;
+                while k < amounts.len() {
+                    let fee = [0, 440, 880][next(3)];
+                    match next(4) {
+                        // 払っていない
+                        0 => {}
+                        1 => {
+                            pay(amounts[k] - fee);
+                            paid.push(format!("{c}{k}"));
+                        }
+                        // 2 回に分ける
+                        2 => {
+                            let part = 11_000 * (1 + next(4)) as Yen;
+                            pay(part - fee);
+                            pay(amounts[k] - part);
+                            paid.push(format!("{c}{k}"));
+                        }
+                        // 次の 1 件とまとめる
+                        _ => {
+                            let more = amounts.get(k + 1).copied();
+                            pay(amounts[k] + more.unwrap_or(0) - fee);
+                            paid.push(format!("{c}{k}"));
+                            if more.is_some() {
+                                k += 1;
+                                paid.push(format!("{c}{k}"));
+                            }
+                        }
+                    }
+                    k += 1;
+                }
+            }
+            let out = reminded(&deps, &recs);
+            shown += out.len();
+            for id in &out {
+                assert!(!paid.contains(id), "{round}: {id} {recs:?} {deps:?}");
+            }
+        }
+        // 止めすぎて 1 件も出ない、ではない
+        assert!(shown > 100, "{shown}");
     }
 }
