@@ -1024,6 +1024,12 @@ async fn 注意書きは本人の仕事の種類の分だけ返す() {
     assert!(mine.contains(cs), "{mine}");
     assert!(!mine.contains(sales) && !mine.contains(head), "{mine}");
 
+    // その行を「済み」にして出す行が 0 件になったら、取引の担当の注意も返す
+    flow.mark_done_local("J22:9:1");
+    let mine = problems(TESTER).await;
+    assert!(mine.contains(cs) && mine.contains(sales), "{mine}");
+    assert!(!mine.contains(head), "{mine}");
+
     // 行も役割も無い人は仕事の種類が分からないので、役割だけの決まりのほかは出す
     flow.set_tasks_for_test(vec![]);
     let mine = problems(TESTER).await;

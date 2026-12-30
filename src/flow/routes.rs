@@ -180,8 +180,13 @@ async fn tasks(
         let mine: Vec<&FlowTask> = snap.tasks.iter().filter(|t| is_mine(t, &w.email)).collect();
         let cfg = FlowState::effective(&settings);
         let consultant = deal_access::is_consultant(&w.email).await;
-        body.problems
-            .retain(|p| concerns(p, &cfg, &mine, &w.email, consultant));
+        // 出す行が 0 件のとき (前から残っているもの・「済み」の行だけのとき) は、行が無い人と同じに、
+        // 担当の項目で決まる決まりの注意を全部返す (0 件と言い切る根拠が足りないことを隠さない)
+        let none_shown = body.tasks.is_empty();
+        body.problems.retain(|p| {
+            concerns(p, &cfg, &mine, &w.email, consultant)
+                || (none_shown && concerns(p, &cfg, &[], &w.email, consultant))
+        });
     }
     ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
