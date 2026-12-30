@@ -31,6 +31,7 @@ use super::listings::tools::{
     ToolError,
 };
 use super::owner_todo;
+use super::weekly_review;
 use super::JobReadService;
 use crate::audit::AuditDb;
 use crate::auth::consulting_testers::ConsultingTesters;
@@ -87,6 +88,8 @@ const MTG_TIMEOUT: Duration = Duration::from_secs(180);
 const PER_RECIPIENT: Duration = Duration::from_secs(30);
 /// 担当で絞るための対応 (取引の一覧・担当の一覧) を読む上限。
 const OWNERS_TIMEOUT: Duration = Duration::from_secs(30);
+/// 週 1 の見直しの件数 (月曜だけ) を読む上限。
+const WEEKLY_TIMEOUT: Duration = Duration::from_secs(60);
 /// 同じ会社の別の契約を見分けるための、会社の契約の一覧を読む上限。
 /// 過ぎたら読めなかったとして、空の集まりで進める (知らせは止めない)。
 const SHARED_TIMEOUT: Duration = Duration::from_secs(30);
@@ -269,6 +272,8 @@ struct Collected {
     consultants: Option<BTreeMap<String, String>>,
     /// メール → 担当の ID。読めなかったら None。
     owner_ids: Option<Vec<(String, String)>>,
+    /// 週 1 の見直しで理由のある案件 (月曜だけ読む。中が None なら読めなかった)。
+    weekly: Option<Option<weekly_review::Flagged>>,
 }
 impl Collected {
     /// その宛先に出す読み取り結果。ログインの知らせは、オーナー以外の宛先には渡さない
@@ -306,7 +311,7 @@ impl Collected {
         email: &str,
     ) -> Vec<(Kind, Read)> {
         let mut out = self.reads(day, now, who);
-        if let Some(flow) = flow_section::read(day, now, who.role, email) {
+        if let Some(flow) = flow_section::read(day, now, who, email, self.weekly.as_ref()) {
             out.insert(0, flow);
         }
         out
@@ -491,6 +496,7 @@ fn preview_line(email: &str, role: Role, reads: &[(Kind, Read)], would_send: boo
     let mut parts: Vec<String> = Vec::new();
     for (kind, read) in reads {
         let name = match kind {
+            Kind::Flow => "やること",
             Kind::Mtg => "今日の MTG",
             Kind::Drops => "応募が急に減った案件",
             _ => continue,
@@ -1479,6 +1485,17 @@ async fn collect(
     } else {
         (None, None)
     };
+    // 週 1 の見直しの件数。月曜で「やること」の欄を出すときだけ読む (ほかの日は計算しない)。
+    // MTG の計算が読んだシートの控えを使うので、ふだんは読み直しが無い。読めなくても知らせは止めない。
+    let weekly = if flow_section::wants_weekly(day) {
+        let read = tokio::time::timeout(WEEKLY_TIMEOUT, weekly_review::flagged(service)).await;
+        if !matches!(read, Ok(Ok(_))) {
+            tracing::warn!("知らせの DM: 週 1 の見直しの件数を読めませんでした");
+        }
+        Some(read.ok().and_then(Result::ok))
+    } else {
+        None
+    };
     Some(Collected {
         drops,
         mtg,
@@ -1486,6 +1503,7 @@ async fn collect(
         shared,
         consultants,
         owner_ids,
+        weekly,
     })
 }
 

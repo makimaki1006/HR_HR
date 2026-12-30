@@ -116,6 +116,14 @@ struct Inner {
     ever_complete: bool,
 }
 
+impl Snapshot {
+    /// 2 周回分より古い (まだ一度も回っていないときも)
+    pub fn is_old(&self, now: DateTime<FixedOffset>) -> bool {
+        self.as_of
+            .is_none_or(|at| (now - at).num_seconds() > 2 * self.cadence_minutes.max(1) as i64 * 60)
+    }
+}
+
 /// 今の一覧 (応答に使う)
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
@@ -853,13 +861,7 @@ impl FlowState {
             };
         }
         let snap = self.snapshot();
-        let stale = match snap.as_of {
-            None => true,
-            Some(at) => {
-                snap.failed
-                    || (now - at).num_seconds() > 2 * snap.cadence_minutes.max(1) as i64 * 60
-            }
-        };
+        let stale = snap.failed || snap.is_old(now);
         // as_of が空 (全部の決まりをまだ一度も読めていない) のときの案内は画面が出す
         let problems = snap.problems.clone();
         FlowTasksResponse {

@@ -6,14 +6,18 @@
 //! - 期限を過ぎたもの → 今日が期限のもの、の順。種類 (つなぎ目) ごとに件数と上から 10 件まで。
 //! - 一覧が古い・まだ一度も確かめていない・`FLOW_ENABLED` が無い、の 3 つを分ける。
 //!   `FLOW_ENABLED` が無いときは欄そのものを出さない (今の文面を 1 字も変えない)。
+//! - 動かし始める日 (go live) より前に始まったものは「前から残っているもの」なので、どの数にも入れない。
+//!   決まりの表に同じ印 (`go_live_date`) が入ったら、ここの設定をやめてそちらに寄せる (仮)。
+//! - 月曜だけ、週 1 の見直しで理由のある案件の件数を添える (画面と同じ計算)。
 //! - 取引名は今の知らせと同じ範囲 (60 字まで・Slack の飾りを効かない形)。応募者の名前は出さない
 //!   (1-1 の `title` が「応募」と番号だけ)。
-use super::message::{escape, link};
-use super::{Kind, Read, Role};
+use super::message::{escape, link, md};
+use super::{Audience, Kind, Read, Role};
 use crate::flow::detect::jst;
 use crate::flow::worker::FlowState;
 use crate::flow::{AssigneeSource, FlowTask};
-use chrono::{DateTime, NaiveDate, Utc};
+use crate::handlers::job_copy_live::weekly_review::Flagged;
+use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
 use std::collections::BTreeMap;
 
 /// 1 種類 (つなぎ目) あたりに出す行数 (仕様の 10 件)。
@@ -24,8 +28,14 @@ const MAX_ROWS: usize = 30;
 const SECTION_ENV: &str = "NOTICE_DM_FLOW_SECTION";
 /// 行数の上限を変える設定 (仮)。
 const MAX_ROWS_ENV: &str = "NOTICE_DM_FLOW_MAX_ROWS";
+/// 動かし始める日を変える設定 (仮)。空にすると、前から残っているものも数に入れる。
+const GO_LIVE_ENV: &str = "NOTICE_DM_FLOW_GO_LIVE_DATE";
+/// 動かし始める日の既定。
+const GO_LIVE: NaiveDate = NaiveDate::from_ymd_opt(2027, 1, 4).unwrap();
 /// 画面へのリンク。
 const SCREEN: &str = "/app/flow";
+/// 週 1 の見直しの画面。
+const WEEKLY_SCREEN: &str = "/app/job-copy?view=weekly";
 
 /// 設定を読む (**ここ 1 か所だけ**)。欄を止める設定のときは `None`。
 fn max_rows_from(section: Option<&str>, max_rows: Option<&str>) -> Option<usize> {
@@ -47,6 +57,47 @@ fn max_rows() -> Option<usize> {
     )
 }
 
+/// 動かし始める日。形が違えば既定、空なら区別しない。
+fn go_live_from(value: Option<&str>) -> Option<NaiveDate> {
+    match value.map(str::trim) {
+        Some("") => None,
+        Some(v) => Some(v.parse().unwrap_or(GO_LIVE)),
+        None => Some(GO_LIVE),
+    }
+}
+
+/// 週 1 の見直しの件数を読む日か (月曜で、欄を出すとき)。ほかの日は計算もしない。
+pub(super) fn wants_weekly(day: NaiveDate) -> bool {
+    day.weekday() == Weekday::Mon && FlowState::global().enabled && max_rows().is_some()
+}
+
+/// 月曜に添える 1 行。`only` があれば、その取引だけを数える。
+fn weekly_line(weekly: Option<&Flagged>, who: &Audience) -> Option<String> {
+    let owner = if who.role == Role::Cs { "me" } else { "all" };
+    let open = link(&format!("{WEEKLY_SCREEN}&owner={owner}"), "開く");
+    let Some(weekly) = weekly else {
+        return Some(format!(
+            "⚠ 今日は、週 1 の見直しの件数は読めませんでした。　{open}"
+        ));
+    };
+    let n = weekly
+        .deal_ids
+        .iter()
+        .filter(|id| who.only.as_ref().is_none_or(|only| only.contains(*id)))
+        .count();
+    let missing = if weekly.missing.is_empty() {
+        String::new()
+    } else {
+        format!("（{}はまだ入っていません）", weekly.missing.join("・"))
+    };
+    if n == 0 && weekly.missing.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "*週 1 の見直し*: 理由のある案件 {n} 件{missing}　{open}"
+    ))
+}
+
 /// 欄の中身を作る材料。
 pub(super) struct Input<'a> {
     /// `FLOW_ENABLED` が入っているか。
@@ -55,6 +106,8 @@ pub(super) struct Input<'a> {
     pub(super) as_of: &'a str,
     /// 2 周回分より古い。
     pub(super) stale: bool,
+    /// 最後の周回で読めなかった決まりがある (その分は前に読めた内容)。
+    pub(super) partial: bool,
     pub(super) tasks: &'a [FlowTask],
     pub(super) role: Role,
     /// 宛先のメール。
@@ -63,6 +116,16 @@ pub(super) struct Input<'a> {
     pub(super) day: NaiveDate,
     /// 1 通に出す行数の上限。
     pub(super) max_rows: usize,
+    /// 動かし始める日。これより前に始まったものは数に入れない。
+    pub(super) go_live: Option<NaiveDate>,
+}
+
+/// 動かし始める日より前に始まったものか。始まりを読めないものは隠さない。
+fn left_over(t: &FlowTask, go_live: Option<NaiveDate>) -> bool {
+    let (Some(go_live), Ok(at)) = (go_live, DateTime::parse_from_rfc3339(&t.started_at)) else {
+        return false;
+    };
+    at.with_timezone(&jst()).date_naive() < go_live
 }
 
 /// 担当が確かまっているか (役割の対応を確かめたか、取引の項目で決まった)。
@@ -121,30 +184,43 @@ fn sorted<'a>(mut tasks: Vec<&'a FlowTask>) -> Vec<&'a FlowTask> {
 }
 
 /// 1 行 = つなぎ目の見出し・取引名・過ぎた日数・画面へのリンク。
-fn row(t: &FlowTask) -> String {
+fn row(t: &FlowTask, today: &str) -> String {
     let days = if t.overdue_days > 0 {
         format!("{} 日超過", t.overdue_days)
+    } else if t.due_on.as_str() < today {
+        // 休みの間に期限が来たもの (過ぎた日数は営業日で数えるので 0)
+        t.due_on
+            .parse::<NaiveDate>()
+            .map(|d| format!("期限は {}", md(d)))
+            .unwrap_or_else(|_| "期限切れ".into())
     } else {
         "今日が期限".to_string()
     };
+    let count = t.count.map(|n| format!(" {n} 件")).unwrap_or_default();
     let url = t
         .app_url
         .as_deref()
         .filter(|u| u.starts_with('/'))
         .unwrap_or(SCREEN);
     format!(
-        "・{}／{}（{days}）　{}",
+        "・{}／{}{count}（{days}）　{}",
         escape(&t.junction_label),
         escape(&t.title),
         link(url, "開く")
     )
 }
 
-/// 最後に回り終えた時刻を「○時○分」に。
-fn clock(as_of: &str) -> String {
-    DateTime::parse_from_rfc3339(as_of)
-        .map(|t| t.format("%H:%M").to_string())
-        .unwrap_or_else(|_| as_of.to_string())
+/// 最後に回り終えた時刻。今日なら時刻だけ、前の日なら日付も。
+fn clock(as_of: &str, day: NaiveDate) -> String {
+    let Ok(at) = DateTime::parse_from_rfc3339(as_of) else {
+        return as_of.to_string();
+    };
+    let at = at.with_timezone(&jst());
+    if at.date_naive() == day {
+        at.format("%H:%M").to_string()
+    } else {
+        format!("{} {}", md(at.date_naive()), at.format("%H:%M"))
+    }
 }
 
 /// 欄の中身を作る (純粋関数)。出すことが無ければ空。
@@ -160,12 +236,18 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
     } else if input.stale {
         out.push(format!(
             "⚠ やることの一覧が {} から更新されていません。",
-            clock(input.as_of)
+            clock(input.as_of, input.day)
         ));
+    } else if input.partial {
+        out.push("⚠ 一部を読めなかったため、その分は前に読めた内容です。".into());
     }
     let today = input.day.to_string();
     // 期限を過ぎた・今日が期限のものだけを数える (この欄に出す範囲と同じ。仮)
-    let in_scope = |t: &&FlowTask| t.overdue_days > 0 || t.due_on == today;
+    // 日付は YYYY-MM-DD なので、文字のまま比べられる
+    let in_scope = |t: &&FlowTask| {
+        (t.overdue_days > 0 || (!t.due_on.is_empty() && t.due_on <= today))
+            && !left_over(t, input.go_live)
+    };
     if input.role == Role::Owner {
         let unconfirmed = input
             .tasks
@@ -180,6 +262,7 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
     let mine: Vec<&FlowTask> = input
         .tasks
         .iter()
+        .filter(in_scope)
         .filter(|t| mine(t, input.role, input.email))
         .collect();
     let overdue = sorted(
@@ -191,7 +274,7 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
     let due_today = sorted(
         mine.iter()
             .copied()
-            .filter(|t| t.overdue_days == 0 && t.due_on == today)
+            .filter(|t| t.overdue_days == 0)
             .collect(),
     );
     let mut emitted = 0usize;
@@ -203,16 +286,13 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
         if tasks.is_empty() {
             continue;
         }
-        let mut heading = false;
+        // 上限で行が出ないまとまりも、見出しと件数は出す。
+        out.push(format!("*{title}*（{} 件）", tasks.len()));
         for (label, rows) in kinds(&tasks) {
             // 1 通の上限に達したら、種類ごとに出さず残りの件数だけにする。
             if emitted >= input.max_rows {
                 hidden += rows.len();
                 continue;
-            }
-            if !heading {
-                out.push(format!("*{title}*（{} 件）", tasks.len()));
-                heading = true;
             }
             out.push(format!("{}（{} 件）", escape(&label), rows.len()));
             let mut shown = 0usize;
@@ -220,7 +300,7 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
                 if shown >= ROWS_PER_KIND || emitted >= input.max_rows {
                     break;
                 }
-                out.push(row(*t));
+                out.push(row(t, &today));
                 shown += 1;
                 emitted += 1;
             }
@@ -240,11 +320,13 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
 }
 
 /// 欄を作って返す。欄を出さないときは `None`。
+/// `weekly` は週 1 の見直しの件数 (月曜だけ `Some`。中が `None` なら読めなかった)。
 pub(super) fn read(
     day: NaiveDate,
     now: DateTime<Utc>,
-    role: Role,
+    who: &Audience,
     email: &str,
+    weekly: Option<&Option<Flagged>>,
 ) -> Option<(Kind, Read)> {
     let max_rows = max_rows()?;
     let flow = FlowState::global();
@@ -252,29 +334,58 @@ pub(super) fn read(
     if !flow.enabled {
         return None;
     }
-    let response = flow.response(now.with_timezone(&jst()), |_| true);
-    let lines = lines(&Input {
+    let now = now.with_timezone(&jst());
+    let response = flow.response(now, |_| true);
+    // `response.stale` は「一部を読めなかった」も含むので、分けて見る。
+    let snapshot = flow.snapshot();
+    let (partial, stale) = (snapshot.failed, snapshot.is_old(now));
+    let input = Input {
         enabled: response.enabled,
         as_of: &response.as_of,
-        stale: response.stale,
+        stale,
+        partial,
         tasks: &response.tasks,
-        role,
+        role: who.role,
         email,
         day,
         max_rows,
-    });
-    Some((
-        Kind::Flow,
-        Read::Daily {
-            items: Vec::new(),
-            about: String::new(),
-            gaps: Vec::new(),
-            notes: Vec::new(),
-            rest: lines,
-            uncertain: false,
-            path: SCREEN.to_string(),
-        },
-    ))
+        go_live: go_live_from(std::env::var(GO_LIVE_ENV).ok().as_deref()),
+    };
+    let mut lines = lines(&input);
+    if let Some(weekly) = weekly {
+        lines.extend(weekly_line(weekly.as_ref(), who));
+    }
+    Some((Kind::Flow, section(lines, about(&input))))
+}
+
+/// 試しの見本に出す件数 (取引名は入れない)。
+fn about(input: &Input) -> String {
+    let today = input.day.to_string();
+    let (mut overdue, mut due) = (0, 0);
+    for t in input
+        .tasks
+        .iter()
+        .filter(|t| mine(t, input.role, input.email) && !left_over(t, input.go_live))
+    {
+        if t.overdue_days > 0 {
+            overdue += 1;
+        } else if !t.due_on.is_empty() && t.due_on <= today {
+            due += 1;
+        }
+    }
+    format!("期限を過ぎたもの {overdue} 件・今日が期限のもの {due} 件")
+}
+
+fn section(lines: Vec<String>, about: String) -> Read {
+    Read::Daily {
+        items: Vec::new(),
+        about,
+        gaps: Vec::new(),
+        notes: Vec::new(),
+        rest: lines,
+        uncertain: false,
+        path: SCREEN.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -324,11 +435,13 @@ mod tests {
             enabled: true,
             as_of: "2026-12-30T08:30:00+09:00",
             stale: false,
+            partial: false,
             tasks,
             role,
             email,
             day: NaiveDate::from_ymd_opt(2026, 12, 30).unwrap(),
             max_rows: MAX_ROWS,
+            go_live: None,
         }
     }
 
@@ -470,6 +583,17 @@ mod tests {
             lines(&stale)[0],
             "⚠ やることの一覧が 08:30 から更新されていません。"
         );
+        let old = Input {
+            stale: true,
+            as_of: "2026-12-29T18:00:00+09:00",
+            ..input(&tasks, Role::Cs, ME)
+        };
+        assert!(lines(&old)[0].contains("12/29 18:00 から"));
+        let partial = Input {
+            partial: true,
+            ..input(&tasks, Role::Cs, ME)
+        };
+        assert!(lines(&partial)[0].contains("一部を読めなかった"));
         let never = Input {
             as_of: "",
             ..input(&tasks, Role::Cs, ME)
@@ -530,15 +654,10 @@ mod tests {
         let before = super::super::store::Before::default();
         let flow = (
             Kind::Flow,
-            Read::Daily {
-                items: Vec::new(),
-                about: String::new(),
-                gaps: Vec::new(),
-                notes: Vec::new(),
-                rest: lines(&input(&tasks, Role::Owner, "owner@example.test")),
-                uncertain: false,
-                path: SCREEN.to_string(),
-            },
+            section(
+                lines(&input(&tasks, Role::Owner, "owner@example.test")),
+                String::new(),
+            ),
         );
         let mtg = (Kind::Mtg, Read::Unread("今日の MTG".into()));
         let with = super::super::message::compose(
@@ -566,6 +685,99 @@ mod tests {
         .expect("知らせがある")
         .plain();
         assert!(!without.contains("やること"), "{without}");
+    }
+
+    #[test]
+    fn what_started_before_go_live_is_left_out() {
+        let mut new = task(
+            "J06",
+            "BPO がアポを取った",
+            "新しい案件",
+            "2026-12-22",
+            6,
+            Some(ME),
+            AssigneeSource::DealField,
+        );
+        new.started_at = "2026-12-15T00:00:00+09:00".into();
+        let mut old = new.clone();
+        old.title = "前からの案件".into();
+        // 日本時間では 12/14 の 23:59
+        old.started_at = "2026-12-14T14:59:00Z".into();
+        let mut old_candidate = old.clone();
+        old_candidate.assignee_source = AssigneeSource::Candidate;
+        let tasks = vec![new, old, old_candidate];
+        let mut i = input(&tasks, Role::Owner, "owner@example.test");
+        i.go_live = NaiveDate::from_ymd_opt(2026, 12, 15);
+        let out = lines(&i);
+        assert_eq!(out[0], "*期限を過ぎたもの*（1 件）");
+        assert!(!out.join("\n").contains("前からの案件"));
+        assert_eq!(about(&i), "期限を過ぎたもの 1 件・今日が期限のもの 0 件");
+        assert_eq!(go_live_from(None), Some(GO_LIVE));
+        assert_eq!(go_live_from(Some("あ")), Some(GO_LIVE));
+        assert_eq!(go_live_from(Some("")), None);
+    }
+
+    #[test]
+    fn a_due_date_on_a_day_off_and_a_hidden_group_still_show() {
+        let mut off = task(
+            "J23",
+            "満了 90 日前",
+            "休みの間の案件",
+            "2026-12-27",
+            0,
+            Some(ME),
+            AssigneeSource::Confirmed,
+        );
+        off.count = Some(3);
+        let late = task(
+            "J06",
+            "BPO がアポを取った",
+            "過ぎた案件",
+            "2026-12-22",
+            6,
+            Some(ME),
+            AssigneeSource::Confirmed,
+        );
+        let tasks = vec![off, late];
+        let out = lines(&input(&tasks, Role::Cs, ME)).join("\n");
+        assert!(out.contains("休みの間の案件 3 件（期限は 12/27）"), "{out}");
+        let capped = Input {
+            max_rows: 1,
+            ..input(&tasks, Role::Cs, ME)
+        };
+        let out = lines(&capped).join("\n");
+        assert!(out.contains("*今日が期限のもの*（1 件）"), "{out}");
+        assert!(!out.contains("休みの間の案件"), "{out}");
+    }
+
+    #[test]
+    fn the_weekly_count_is_narrowed_and_failure_is_not_zero() {
+        let weekly = Flagged {
+            deal_ids: vec!["11".into(), "12".into()],
+            missing: vec![],
+        };
+        let all = Audience {
+            role: Role::Owner,
+            only: None,
+        };
+        let one = |id: &str| Audience {
+            role: Role::Cs,
+            only: Some([id.to_string()].into()),
+        };
+        assert!(weekly_line(Some(&weekly), &all).unwrap().contains(" 2 件"));
+        let cs = weekly_line(Some(&weekly), &one("11")).unwrap();
+        assert!(cs.contains(" 1 件") && cs.contains("owner=me"), "{cs}");
+        assert_eq!(weekly_line(Some(&weekly), &one("99")), None);
+        assert!(weekly_line(None, &one("99"))
+            .unwrap()
+            .contains("読めませんでした"));
+        let part = Flagged {
+            missing: vec!["応募の減り方"],
+            ..weekly
+        };
+        assert!(weekly_line(Some(&part), &all)
+            .unwrap()
+            .contains("応募の減り方はまだ入っていません"));
     }
 
     #[test]
