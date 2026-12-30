@@ -269,9 +269,14 @@ impl Condition {
 pub enum DateSource {
     /// 日付・日時の項目
     Property { property: String },
-    /// 今のステージに入った日 (`hs_v2_date_entered_<今のステージ>`)。`stages` か `pipelines` で今いる所を絞って使う
+    /// 今のステージに入った日 ([`CURRENT_STAGE_ENTERED`])。`stages` か `pipelines` で今いる所を絞って使う
     CurrentStageEntered,
 }
+
+/// 今のステージに入った日時の項目。ステージごとの `hs_v2_date_entered_<ステージ>` は、
+/// HubSpot でステージの日付の計算をしていないステージには無い (無い項目を検索の条件に入れると検索ごと断られる)。
+/// 「いまそのステージにいる」決まりでは、どちらも同じ日を指す
+pub const CURRENT_STAGE_ENTERED: &str = "hs_v2_date_entered_current_stage";
 
 /// 元の日からのずれ。`business` なら営業日で数える (前営業日 = -1)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -850,8 +855,13 @@ impl ResolvedRule {
             // 下書きを見せてよい人 (取引の担当) を決めるため
             out.insert("hubspot_owner_id".into());
         }
-        for (_, s) in self.stages.iter().chain(&self.entered_stages) {
-            out.insert(format!("hs_v2_date_entered_{s}"));
+        if self.rule.date_source() == Some(DateSource::CurrentStageEntered)
+            || self
+                .rule
+                .conditions
+                .contains(&Condition::NoNewerCompanyDeal)
+        {
+            out.insert(CURRENT_STAGE_ENTERED.into());
         }
         out.extend(self.rule.due.property.clone());
         for c in &self.rule.conditions {
@@ -977,6 +987,75 @@ pub fn resolve(cfg: &FlowConfig, pipelines: &Pipelines) -> (Vec<ResolvedRule>, V
                 "「{}」: 設定の名前が HubSpot と合わないため止めています: {}",
                 rule.label,
                 miss.join("、")
+            ));
+        }
+    }
+    (out, problems)
+}
+
+/// HubSpot にある項目の名前 (取引と応募)。起動時と定義の読み直しのときに読む
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObjectProperties {
+    pub deals: BTreeSet<String>,
+    pub applicants: BTreeSet<String>,
+}
+
+impl ObjectProperties {
+    pub fn of(&self, o: ObjectKind) -> &BTreeSet<String> {
+        match o {
+            ObjectKind::Deal => &self.deals,
+            ObjectKind::Applicant => &self.applicants,
+        }
+    }
+}
+
+/// 決まりが使う項目が HubSpot にあるかを見る。無い項目があれば、その決まりだけを止めて理由を `problems` に足す
+/// (無い項目を検索に入れると検索ごと断られるため)。
+/// 応募で「今のステージに入った日」の項目が無いときは、作成日から数える (そう書く)
+pub fn check_properties(
+    rules: Vec<ResolvedRule>,
+    props: &ObjectProperties,
+) -> (Vec<ResolvedRule>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut problems = Vec::new();
+    for mut rule in rules {
+        if rule.rule.kind == RuleKind::Calendar {
+            out.push(rule);
+            continue;
+        }
+        let o = rule.rule.object;
+        let have = props.of(o);
+        if o == ObjectKind::Applicant
+            && rule.rule.date_source() == Some(DateSource::CurrentStageEntered)
+            && !have.contains(CURRENT_STAGE_ENTERED)
+        {
+            let created = o.created_property().to_string();
+            match rule.rule.kind {
+                RuleKind::InStage => rule.rule.start_property = Some(created),
+                _ => rule.rule.date = Some(DateSource::Property { property: created }),
+            }
+            problems.push(format!(
+                "「{}」: HubSpot にステージに入った日の項目が無いため、作成日から数えています",
+                rule.rule.label
+            ));
+        }
+        let missing: Vec<String> = rule
+            .properties()
+            .into_iter()
+            .filter(|p| !have.contains(p))
+            .collect();
+        if missing.is_empty() {
+            out.push(rule);
+        } else {
+            tracing::warn!(
+                rule = %rule.rule.id,
+                missing = %missing.join(","),
+                "flow: 決まりが使う項目が HubSpot に無いため止めています"
+            );
+            problems.push(format!(
+                "「{}」: 項目が無いため判定できません（HubSpot に無い項目が {} 個あります）",
+                rule.rule.label,
+                missing.len()
             ));
         }
     }

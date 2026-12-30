@@ -13,7 +13,8 @@ use serde_json::{json, Value};
 
 use super::detect::{jst, parse_hubspot_time, BusinessCalendar, FlowRecord, OwnerInfo};
 use super::rules::{
-    Condition, DateSource, ObjectKind, PipelineDef, Pipelines, ResolvedRule, RuleKind,
+    Condition, DateSource, ObjectKind, ObjectProperties, PipelineDef, Pipelines, ResolvedRule,
+    RuleKind, CURRENT_STAGE_ENTERED,
 };
 use crate::hubspot::{HubSpotClient, HubSpotError};
 
@@ -88,6 +89,38 @@ pub async fn read_pipelines(
         deals: pipeline_defs(&deals)?,
         applicants: pipeline_defs(&apps)?,
     })
+}
+
+/// 取引と応募にある項目の名前 (2 回)。決まりが使う項目が HubSpot にあるかを見るため
+pub async fn read_properties(
+    client: &HubSpotClient,
+    stats: &mut ReadStats,
+) -> Result<ObjectProperties, HubSpotError> {
+    stats.other_calls += 2;
+    let (deals, apps) = tokio::try_join!(
+        raw_get(client, "/crm/v3/properties/deals"),
+        raw_get(client, "/crm/v3/properties/0-421")
+    )?;
+    Ok(ObjectProperties {
+        deals: property_names(&deals)?,
+        applicants: property_names(&apps)?,
+    })
+}
+
+fn property_names(v: &Value) -> Result<BTreeSet<String>, HubSpotError> {
+    let results = v
+        .get("results")
+        .and_then(Value::as_array)
+        .ok_or_else(|| HubSpotError::Decode("properties without results".into()))?;
+    let names: BTreeSet<String> = results
+        .iter()
+        .map(|p| text(p, "name"))
+        .filter(|n| !n.is_empty())
+        .collect();
+    if names.is_empty() {
+        return Err(HubSpotError::Decode("properties without names".into()));
+    }
+    Ok(names)
 }
 
 fn text(v: &Value, key: &str) -> String {
@@ -358,14 +391,17 @@ pub fn plan(
         lo_ms = day_start_ms(NaiveDate::from_ymd_opt(2000, 1, 1)?);
         hi_ms = day_end_ms(today);
     }
+    // 今のステージに入った日: 今いる所 (ステージ IN) と、今のステージに入った日の項目の窓のまとまり 1 つ。
+    // ステージごとの `hs_v2_date_entered_<ステージ>` は無いステージがあり、検索ごと断られるので使わない
     let stage_groups = || {
-        stages_of(rule, pipelines)
-            .into_iter()
-            .map(|s| GroupSpec {
-                extra: vec![f(o.stage_property(), "EQ", s.clone())],
-                time_prop: format!("hs_v2_date_entered_{s}"),
-            })
-            .collect::<Vec<_>>()
+        let stages = stages_of(rule, pipelines);
+        if stages.is_empty() {
+            return Vec::new();
+        }
+        vec![GroupSpec {
+            extra: vec![f_values(o.stage_property(), "IN", stages)],
+            time_prop: CURRENT_STAGE_ENTERED.to_string(),
+        }]
     };
     let searches = match (&source, fallback) {
         // ステージに入った時刻 (無ければ項目): ステージごとのまとまりに、項目の窓のまとまりを OR で足す。
@@ -769,7 +805,7 @@ async fn mark_newer_company_deals(
     for r in records.iter_mut() {
         let churned = r
             .props
-            .get(&format!("hs_v2_date_entered_{}", r.stage))
+            .get(CURRENT_STAGE_ENTERED)
             .and_then(|s| parse_hubspot_time(s))
             .map(|t| t.timestamp_millis());
         let Some(churned) = churned else { continue };

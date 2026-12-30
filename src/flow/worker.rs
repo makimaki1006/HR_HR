@@ -20,8 +20,8 @@ use super::external::{self, ExternalPromise, PhoneRead, PromiseRead};
 use super::read::{self, ReadStats};
 use super::records::{self, FlowRecordValue};
 use super::rules::{
-    parse_confirmed_roles, resolve, split_role_key, Aggregate, FlowConfig, Pipelines, RecordSource,
-    ResolvedRule, RuleKind,
+    check_properties, parse_confirmed_roles, resolve, split_role_key, Aggregate, FlowConfig,
+    ObjectProperties, Pipelines, RecordSource, ResolvedRule, RuleKind,
 };
 use super::{FlowTask, FlowTasksResponse};
 use crate::audit::AuditDb;
@@ -146,6 +146,8 @@ struct Promises {
 #[derive(Default)]
 struct Inner {
     pipelines: Option<(DateTime<FixedOffset>, Pipelines)>,
+    /// HubSpot にある項目の名前 (定義と同じ間隔で読み直す)
+    properties: Option<(DateTime<FixedOffset>, ObjectProperties)>,
     owners: Option<(DateTime<FixedOffset>, Owners)>,
     records: HashMap<String, RuleRecords>,
     /// 範囲より前の件数 (決まりID → (件数, 数えた時刻))
@@ -158,8 +160,10 @@ struct Inner {
     owner_counts: HashMap<String, OwnerCounts>,
     /// 決まりの表が変わった (次の周回は全部読み直す)
     dirty: bool,
-    /// 全部の決まりを一度は読めた (それまでは応答の as_of を空にし、「0 件」と読ませない)
+    /// 全部の決まりを一度は読もうとした (それまでは応答の as_of を空にし、「0 件」と読ませない)
     ever_complete: bool,
+    /// 読もうとして読めなかった決まり (読めなくても、ほかの決まりの結果と as_of は出す)
+    attempted: HashSet<String>,
 }
 
 /// 今の一覧 (応答に使う)
@@ -570,6 +574,28 @@ impl FlowState {
                 }
             }
         }
+        // 項目の名前 (定義と同じ 6 時間おき)。読めなければ、項目があるかを確かめずに読む
+        if inner
+            .properties
+            .as_ref()
+            .is_none_or(|(at, _)| age(now, *at) >= PIPELINES_TTL)
+        {
+            match read::read_properties(client, &mut stats).await {
+                Ok(p) => inner.properties = Some((now, p)),
+                Err(e) => {
+                    tracing::warn!(
+                        error_kind = e.error_kind(),
+                        "flow: 項目の一覧を読めませんでした"
+                    );
+                    if inner.properties.is_none() {
+                        problems.push(
+                            "HubSpot の項目の一覧を読めないため、決まりが使う項目があるかを確かめずに読んでいます"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
         // 担当者 (30 分おき)
         if inner
             .owners
@@ -620,6 +646,15 @@ impl FlowState {
             }
         };
         problems.extend(resolve_problems);
+        // 使う項目が HubSpot に無い決まりだけを止める (無い項目を検索に入れると、検索ごと断られる)
+        let rules = match &inner.properties {
+            Some((_, props)) => {
+                let (r, p) = check_properties(rules, props);
+                problems.extend(p);
+                r
+            }
+            None => rules,
+        };
         let dirty = std::mem::take(&mut inner.dirty);
         let cadence = Duration::from_secs(cfg.cadence_minutes as u64 * 60);
 
@@ -691,6 +726,7 @@ impl FlowState {
                     }
                     Err(e) => {
                         failed = true;
+                        inner.attempted.insert(rule.rule.id.clone());
                         tracing::warn!(rule = %rule.rule.id, error_kind = e.error_kind(), "flow: 決まりの読み取りに失敗しました");
                         problems.push(match inner.records.get(&rule.rule.id) {
                             Some(_) => format!(
@@ -1076,14 +1112,17 @@ impl FlowState {
             }
         }
         sort_tasks(&mut tasks);
-        // 定義・担当者と、記録を読む決まり全部を一度は読めたか (担当ごとの件数は数え終わりを待たない)
+        // 定義・担当者を読めて、記録を読む決まり全部を一度は読もうとしたか (担当ごとの件数は数え終わりを待たない)。
+        // 読めなかった決まりは problems に出し、ほかの決まりの結果と as_of は出す
         let complete = pipelines.is_some()
             && inner.owners.is_some()
             && rules
                 .iter()
                 // HR_HR の中の計算を待つ決まりは、読めない理由を problems に出すので待たない
                 .filter(|r| r.rule.kind != RuleKind::Calendar && r.rule.source.is_none())
-                .all(|r| inner.records.contains_key(&r.rule.id));
+                .all(|r| {
+                    inner.records.contains_key(&r.rule.id) || inner.attempted.contains(&r.rule.id)
+                });
         inner.ever_complete |= complete;
         let ever_complete = inner.ever_complete;
         let owner_emails = owners

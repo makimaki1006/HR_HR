@@ -376,7 +376,7 @@ fn is_date_only(v: &str) -> bool {
 
 /// 今のステージに入った日時
 fn current_stage_entered(r: &FlowRecord) -> Option<DateTime<FixedOffset>> {
-    r.prop(&format!("hs_v2_date_entered_{}", r.stage))
+    r.prop(super::rules::CURRENT_STAGE_ENTERED)
         .and_then(parse_hubspot_time)
 }
 

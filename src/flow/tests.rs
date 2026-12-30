@@ -249,8 +249,9 @@ impl Run {
     }
 }
 
-fn entered(stage: &str) -> String {
-    format!("hs_v2_date_entered_{stage}")
+/// 今のステージに入った日時の項目 (どのステージでも同じ項目)
+fn entered(_stage: &str) -> String {
+    super::rules::CURRENT_STAGE_ENTERED.to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -396,7 +397,7 @@ fn 読む項目は決まりに書いたものだけ() {
             "bpo_26",
             "dealname",
             "dealstage",
-            "hs_v2_date_entered_1095457875",
+            "hs_v2_date_entered_current_stage",
             "hubspot_owner_id",
             "pipeline"
         ]
@@ -1229,14 +1230,35 @@ fn j11_ターゲット外は外し_新しい商談実施済リードも見る_�
             &[],
         )],
     );
+    // 今のステージに入った日は 1 つの項目で読む (ステージごとの項目は無いステージがあるので読まない)
     let props = run.rule("J11").properties();
-    for s in ["155012224", "155012221", "1387986832"] {
-        assert!(props.contains(&entered(s)), "{s}: {props:?}");
-    }
-    for s in ["155012220", "1388087372"] {
-        assert!(!props.contains(&entered(s)), "{s}: {props:?}");
-    }
+    assert!(props.contains(&super::rules::CURRENT_STAGE_ENTERED.to_string()));
+    assert!(
+        !props
+            .iter()
+            .any(|p| p.starts_with("hs_v2_date_entered_")
+                && p != super::rules::CURRENT_STAGE_ENTERED),
+        "{props:?}"
+    );
     assert!(props.contains(&"risuto_kadennbi".to_string()));
+}
+
+#[test]
+fn j11の検索はステージごとの項目を使わず_今のステージに入った日とステージで絞る() {
+    let run = Run::new();
+    let rule = run.rule("J11");
+    let (d, y) = run.cfg.holiday_set();
+    let cal = BusinessCalendar::new(d, y);
+    let plan = super::read::plan(&rule, &pipelines(), at(NOW).date_naive(), &cal, 90, false)
+        .expect("J11 の読み方");
+    let text = format!("{:?}", plan.searches);
+    // 計算していないステージの項目 (検索ごと断られる) を条件に入れない
+    for s in ["1422059151", "1387986832", "1388087375", "1388087378"] {
+        assert!(!text.contains(&format!("hs_v2_date_entered_{s}")), "{text}");
+    }
+    assert!(text.contains(super::rules::CURRENT_STAGE_ENTERED), "{text}");
+    assert!(text.contains("\"IN\""), "{text}");
+    assert!(text.contains("1387986832"), "ステージでは絞る: {text}");
 }
 
 #[test]
@@ -1436,4 +1458,101 @@ fn 月の最後の営業日の3営業日前に出る() {
     // 2026-11 の最後の営業日は 11/30 (月)。3 営業日前は 11/25 (水)
     assert!(of("2026-11-25T09:00:00+09:00").ends_with(":cal:2026-11-25"));
     assert!(of("2026-11-24T09:00:00+09:00").contains(":cal:2026-10-"));
+}
+
+#[test]
+fn 使う項目がhubspotに無い決まりだけを止め_応募は作成日から数える() {
+    use super::rules::{
+        check_properties, DateSource, ObjectKind, ObjectProperties, CURRENT_STAGE_ENTERED,
+    };
+    let run = Run::new();
+    let all = |o: ObjectKind| -> std::collections::BTreeSet<String> {
+        let mut s: std::collections::BTreeSet<String> = run
+            .rules
+            .iter()
+            .filter(|r| r.rule.object == o)
+            .flat_map(|r| r.properties())
+            .collect();
+        s.insert(CURRENT_STAGE_ENTERED.into());
+        s.insert(o.created_property().into());
+        s
+    };
+    // 全部あれば何も止めない
+    let props = ObjectProperties {
+        deals: all(ObjectKind::Deal),
+        applicants: all(ObjectKind::Applicant),
+    };
+    let (kept, problems) = check_properties(run.rules.clone(), &props);
+    assert_eq!(kept.len(), run.rules.len());
+    assert!(problems.is_empty(), "{problems:?}");
+
+    // J11 だけが使う項目が無い: J11 だけ止め、番号は出さない
+    let mut deals = all(ObjectKind::Deal);
+    deals.remove("bpo_20");
+    let only_j11: Vec<&str> = run
+        .rules
+        .iter()
+        .filter(|r| r.properties().contains(&"bpo_20".to_string()))
+        .map(|r| r.rule.id.as_str())
+        .collect();
+    let props = ObjectProperties {
+        deals,
+        applicants: all(ObjectKind::Applicant),
+    };
+    let (kept, problems) = check_properties(run.rules.clone(), &props);
+    for id in &only_j11 {
+        assert!(
+            !kept.iter().any(|r| r.rule.id == *id),
+            "{id} を止めていない"
+        );
+    }
+    assert_eq!(kept.len(), run.rules.len() - only_j11.len());
+    assert_eq!(problems.len(), only_j11.len(), "{problems:?}");
+    assert!(problems
+        .iter()
+        .all(|p| p.contains("項目が無いため判定できません")));
+    assert!(
+        problems
+            .iter()
+            .all(|p| !p.contains("J1") && !p.contains("bpo_20")),
+        "{problems:?}"
+    );
+
+    // 応募に今のステージに入った日が無い: 作成日から数え、そう書く (止めない)
+    let mut apps = all(ObjectKind::Applicant);
+    apps.remove(CURRENT_STAGE_ENTERED);
+    let props = ObjectProperties {
+        deals: all(ObjectKind::Deal),
+        applicants: apps,
+    };
+    let (kept, problems) = check_properties(run.rules.clone(), &props);
+    let j21 = kept
+        .iter()
+        .find(|r| r.rule.id == "J21")
+        .expect("J21 は止めない");
+    assert_eq!(
+        j21.rule.date_source(),
+        Some(DateSource::Property {
+            property: "hs_createdate".into()
+        })
+    );
+    assert!(!j21
+        .properties()
+        .contains(&CURRENT_STAGE_ENTERED.to_string()));
+    assert!(problems
+        .iter()
+        .any(|p| p.contains("「応募の一次対応」") && p.contains("作成日から数えています")));
+    // 取引に無ければ、その決まりは止める (作成日に落とさない)
+    let mut deals = all(ObjectKind::Deal);
+    deals.remove(CURRENT_STAGE_ENTERED);
+    let props = ObjectProperties {
+        deals,
+        applicants: all(ObjectKind::Applicant),
+    };
+    let (kept, _) = check_properties(run.rules.clone(), &props);
+    assert!(!kept.iter().any(|r| r.rule.id == "J11"));
+    assert!(
+        kept.iter().any(|r| r.rule.id == "J07"),
+        "日付の項目で数える決まりは残す"
+    );
 }
