@@ -36,7 +36,12 @@ export default function Targets(props: DraftViewProps) {
                   {rows.map((row, i) => (
                     <tr key={`${String(i)}:${row[1] ?? ""}`}>
                       {row.map((value, j) => (
-                        <td key={head[j]}>{cell(value)}</td>
+                        <td
+                          key={head[j]}
+                          style={{ whiteSpace: "nowrap", ...(j > 1 ? { textAlign: "right" } : {}) }}
+                        >
+                          {cell(value)}
+                        </td>
                       ))}
                     </tr>
                   ))}
