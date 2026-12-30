@@ -623,6 +623,51 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 手元の 10 人・10 分の試験 (Linux の debug ビルド、同じ乱数) で、負荷の終わりの RSS 208→174MB、
 無負荷 3 分後 182→144MB。1 回 3 ミリ秒で、操作の応答時間は変わらなかった。
 
+### 表に無かった変数 (2026-12-30 にコードと照らして足した)
+
+コードを読んで書いた。分からない意味は「未確認」とした。鍵の値はリポジトリに書かない。
+
+| 変数 | デフォルト | 用途 | 未設定時の動き | 参照 |
+|------|----------|------|-------------|------|
+| `CONSULTING_FIRST_MTG_GOALS_WRITE` | - | 夜の更新が、初回 MTG の目標の案を HubSpot に書くための設定 (`1`)。今のビルドはコードの定数でも止めてあり、`1` を入れても書かない | 書かない | `src/consulting_sync/mtg/first_goals.rs` |
+| `CONSULTING_ZOOM_FETCH_LIMIT` | `2000` | 夜の更新が 1 回に Zoom へ取りに行く会議の数の上限 | 既定 | `src/consulting_sync/mtg/ledger.rs` |
+| `CONSULTING_MAIL_LLM` | 使う | `0` で、保存済みの MiniMax の読みを使わない | 使う | `src/consulting_sync/mail/mod.rs` |
+| `CONSULTING_MAIL_NO_KIND_SINCE` | `2026-10-01` | この日以降のメールに「種類なし」を出す。空にすると出さない | 既定 | `src/consulting_sync/mail/mod.rs` |
+| `CONSULTING_SYNC_APP_URL` | - | 夜の更新を別に動かすときに、版を比べるアプリの URL | 動かさない (error のログ) | `src/consulting_sync/nightly.rs` |
+| `CONSULTING_SYNC_EXTRAS_SHEET_ID` | - | 書かない突き合わせのときに、台帳のタブを読む別のシート | 同じシートから読む | `src/bin/consulting_sync.rs` |
+| `CONSULTING_SYNC_PREVIOUS_DUMP` | - | 書かない突き合わせのときに、前の夜の表を読むファイル | シートから読む | `src/bin/consulting_sync.rs` |
+| `CRM_EMAIL_REPLY_INTERVAL_SECS` | `600` | 返信を取り込む間隔 (秒)。60〜86400 | 既定 | `src/crm/email/replies.rs` |
+| `JOB_COPY_DRAFT_WRITES_ENABLED` | OFF | `true` のときだけ、求人の下書きを HubSpot に保存する (全部の求人)。`1` では入らない | 保存しない | `src/handlers/job_copy_live/drafts.rs` |
+| `JOB_COPY_DRAFT_WRITE_ALLOWLIST` | - | 上が OFF でも保存を許す求人の ID (数字、カンマ区切り) | 許す求人なし | `src/handlers/job_copy_live/drafts.rs` |
+| `JOB_COPY_CAPTURE_PATH` | - | 求人文面の画面が読む、媒体の取得結果のファイル | 読まない | `src/handlers/job_copy_capture.rs` |
+| `LISTING_FIX_HINT_MODEL` | `MiniMax-M3` | 求人の直し方の案のモデル | 既定 | `src/handlers/job_copy_live/listing_fix_hints.rs` |
+| `REPORT_SLIDES_REDIRECT_URL` | 本番の `/api/job-copy/report/slides/callback` | 報告書を Google スライドに出すときの、Google の許可の戻り先 | 既定 | `src/handlers/job_copy_live/report_slides.rs` |
+| `RIKUROZI_MODEL` | `MiniMax-M3` | リクロジ向けの案のモデル | 既定 | `src/handlers/job_copy_live/rikurozi.rs` |
+| `RIKUROZI_OVERLAP_THRESHOLD`・`RIKUROZI_MIN_SENTENCE_CHARS` | `0.2`・`8` | リクロジ向けの案が、掲載中の求人と重なる割合の上限と、比べる文の短さの下限 | 既定。読めない値なら 503 | `src/handlers/job_copy_live/rikurozi.rs` |
+| `GEMINI_API_KEY` | - | Gemini の鍵 | Gemini を使う機能は使えない | `src/gemini.rs` |
+| `GEMINI_MODEL` | `gemini-flash-lite-latest` | Gemini のモデル | 既定 | `src/gemini.rs` |
+| `JOBGEN_AUTO_MODEL` | `MiniMax-M3` | 求人の自動作成と「MTG から求人の修正案」のモデル | 既定 | `src/job_gen/auto.rs`・`src/handlers/job_copy_live/fix_from_mtg.rs` |
+| `JOBGEN_AUTO_GEMINI_POLISH` | 使う | `0` で、求人の仕上げの Gemini を止める | `GEMINI_API_KEY` があれば使う | `src/job_gen/finish.rs` |
+| `KNOWLEDGE_DIR` | 埋め込みの辞書 | NG ワードなどの辞書を読むフォルダ | 既定 | `src/job_gen/handlers.rs` |
+| `CENTROIDS_PATH` | `data/media_engine/municipality_centroids.csv` | 市区町村の位置の表 | 既定 | `src/job_gen/commute.rs` |
+| `API_AUTH_TOKEN` | - | 求人票生成などの API に、`x-api-token` の一致を求める | 求めない | `src/job_gen/handlers.rs` |
+| `GOOGLE_ADS_DEVELOPER_TOKEN`・`GOOGLE_ADS_CLIENT_ID`・`GOOGLE_ADS_CLIENT_SECRET`・`GOOGLE_ADS_REFRESH_TOKEN`・`GOOGLE_ADS_LOGIN_CUSTOMER_ID` | - | Google 広告の API の鍵とアカウント (キーワードの検索数) | 空のまま。画面の見え方は未確認 | `src/media_engine/config.rs` |
+| `GOOGLE_ADS_CUSTOMER_ID` | `GOOGLE_ADS_LOGIN_CUSTOMER_ID` | 照会に使うアカウント | 既定 | `src/media_engine/config.rs` |
+| `GOOGLE_ADS_API_VERSION` | `v23` | Google 広告の API の版 | 既定 | `src/media_engine/config.rs` |
+| `SERPAPI_API_KEY` | - | SerpApi の鍵 | 空のまま。画面の見え方は未確認 | `src/media_engine/config.rs` |
+| `SERPAPI_MONTHLY_CAP` | `240` | SerpApi を 1 か月に呼ぶ上限 | 既定 | `src/media_engine/store.rs` |
+| `SERPAPI_CACHE_DIR` | `../data/serpapi_cache` | SerpApi の結果を置くフォルダ。あるときだけ使う | 既定 | `src/media_engine/store.rs` |
+| `SCOUT_TURSO_URL`・`SCOUT_TURSO_TOKEN` | - | スカウト用の DB | つながらない | `src/config.rs` |
+| `SCOUT_ADMIN_TOKEN` | - | スカウトの管理の口の鍵 (`x-admin-token`) | 口は 403 | `src/scout/mod.rs` |
+| `SCOUT_CREDENTIALS_KEY` | - | スカウトの認証情報を暗号化する鍵 (32 バイトを base64) | 認証情報の保存と読み出しが 503 | `src/scout/mod.rs` |
+| `INDEED_DB_PATH` | `data/indeed_insights.db` | Indeed の採用市場のデータ | 既定 | `src/config.rs` |
+| `INDEED_PUBLIC` | OFF | `on`・`1`・`true` で、顧客向けのレポートの口を開く | 閉じる | `src/indeed/mod.rs` |
+| `INDEED_CONTACT` | - | レポートに出す問い合わせ先 (URL か `mailto:`) | 出さない | `src/handlers/indeed/report.rs` |
+| `SALES_KPI_HUBSPOT_DIRECT` | OFF | `1`・`true` で、営業KPI が HubSpot を直接読む | シートを読む | `src/handlers/sales_kpi/hubspot_direct.rs` |
+| `PDF_CHROMIUM_PATH`・`PDF_NODE_PATH`・`PDF_PLAYWRIGHT_MODULE` | 画像の中の場所・`node`・`node_modules/playwright-core` | PDF を作るブラウザ・Node・部品の場所 | 既定 | `src/handlers/competitor_pdf.rs` |
+
+試験・手元の確かめだけで使うもの: `GOOGLE_OIDC_DISCOVERY_URL_DEBUG` (debug ビルドだけ)・`REPORT_FIXED_TIMESTAMP`・`SALES_KPI_FIXTURE_DIR`・`SALES_KPI_FIXTURE_TODAY`・`UPDATE_MAIL_HISTORY_FIXTURE`。
+
 ### 架電の点 (既定 OFF、2026-12-30、`src/crm/call_rank.rs`)
 
 架電一覧の「つながりやすさ順」に使う点 (業種 × 曜日 × 時間帯の接触率) を、起動時と毎朝に作り直す。点はプロセス内だけに持ち、保存しない。HubSpot と監査 DB を読むだけ。変更後は再起動。範囲の外・読めない値は既定を使う。
