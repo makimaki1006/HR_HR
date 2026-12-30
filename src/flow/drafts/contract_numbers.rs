@@ -20,10 +20,8 @@
 //! 「応募日が分からない応募が 1 件でもあれば数えない」・週ごとの実績の読み方。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::LazyLock;
 
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate};
-use regex::Regex;
 use serde_json::Value;
 
 use super::{DraftCtx, DraftError};
@@ -836,58 +834,15 @@ pub fn usable_mtg_events(events: &[Value], today: NaiveDate) -> Vec<(NaiveDate, 
 // 議事の文の伏せ方
 // ---------------------------------------------------------------------------
 
-/// 敬称の前の名前（漢字・かな・カタカナ）。
-static HONORIFIC: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"([\u3041-\u3096\u30A1-\u30FA\u4E00-\u9FFF\u3005々〆]{1,12})(様|さま|さん|氏|殿)")
-        .expect("regex")
-});
-/// 「応募者（〇〇）」のかっこの中。
-static PERSON_PAREN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(応募者|求職者|候補者)([（(])([^）)]{1,40})([）)])").expect("regex")
-});
-/// 敬称つきでも名前ではないもの（伏せない）。
-const NOT_NAMES: &[&str] = &[
-    "お客様",
-    "お客さま",
-    "御社様",
-    "貴社様",
-    "同社様",
-    "各社様",
-    "各位",
-    "担当者様",
-    "ご担当者様",
-    "採用担当者様",
-    "人事担当者様",
-    "ご本人様",
-];
-
 /// 議事・電話の要約の文は、応募者の名前や連絡先の入ることがある。**下書きに貼る前に必ず通す**。
 ///
 /// - 電話・メール・生年月日・敬称つきの名前は案件管理と同じ伏せ方（`mask_personal_details`）。
-/// - 残った敬称つきの名前と「応募者（〇〇）」のかっこの中も「（名前）」にする（迷うときは伏せる）。
+/// - 残った名前（敬称つき・「応募者（〇〇・28歳）」のかっこの中・「候補者：〇〇」・応募の話の中の名前）と
+///   会議番号・パスコードは、MTG の前の知らせと同じ伏せ方（`mask_meeting_names`、ADR-048）。
 /// - 長すぎる文は切って、切ったことが分かるようにする。
 pub fn mask_quote(text: &str, max_chars: usize) -> String {
     let masked = crate::handlers::job_copy_live::applicant_reasons::mask_personal_details(text);
-    let masked = PERSON_PAREN.replace_all(&masked, |c: &regex::Captures| {
-        let inner = &c[3];
-        // 数字（年齢など）を含む分は伏せない。
-        if inner
-            .chars()
-            .any(|ch| ch.is_ascii_digit() || ch.is_numeric())
-        {
-            c[0].to_string()
-        } else {
-            format!("{}{}（名前）{}", &c[1], &c[2], &c[4])
-        }
-    });
-    let masked = HONORIFIC.replace_all(&masked, |c: &regex::Captures| {
-        let whole = &c[0];
-        if NOT_NAMES.iter().any(|w| whole == *w || whole.ends_with(w)) {
-            whole.to_string()
-        } else {
-            format!("（名前）{}", &c[2])
-        }
-    });
+    let masked = crate::handlers::job_copy_live::mask_meeting_names(&masked);
     let masked = masked.trim();
     if masked.chars().count() <= max_chars {
         return masked.to_string();
@@ -1190,5 +1145,20 @@ mod tests {
         // 長い文は切る
         let long = "あ".repeat(50);
         assert_eq!(mask_quote(&long, 10).chars().count(), 11);
+    }
+
+    #[test]
+    fn 議事の文はmtgの前の知らせと同じ決まりで伏せる() {
+        // かっこの中に年齢があっても、名前の分は伏せる
+        let out = mask_quote("応募者（架空花子・28歳）の面接日を決める", 100);
+        assert!(!out.contains("架空花子"), "{out}");
+        assert!(out.contains("28歳"), "{out}");
+        // 「候補者：〇〇」の形
+        let out = mask_quote("候補者：架空次郎 の書類を送る", 100);
+        assert!(!out.contains("架空次郎"), "{out}");
+        // 会議番号とパスコード
+        let out = mask_quote("次回の会議ID 123 4567 8901 パスコード abc123", 100);
+        assert!(!out.contains("4567"), "{out}");
+        assert!(!out.contains("abc123"), "{out}");
     }
 }

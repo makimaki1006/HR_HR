@@ -141,18 +141,17 @@ impl Drafter for RegularReport {
             }
 
             // 保存するはずの値。前回の MTG の日が読めていないときは期間を決めたくないので見せるだけ。
-            let saved = if periods.mtg.is_some() {
+            let saved = periods.mtg.map(|_| {
                 saved_value(
                     facts.saved_report.as_deref(),
                     &periods,
                     &ctx.now.to_rfc3339(),
+                    today,
                 )
-            } else {
-                None
-            };
+            });
             let mut would_write = Vec::new();
             match saved {
-                Some(to) => would_write.push(WouldWrite {
+                Some(Ok(to)) => would_write.push(WouldWrite {
                     label: "報告書の下書き（取引の項目）".into(),
                     object: "deals".into(),
                     id: task.object_id.clone(),
@@ -161,11 +160,14 @@ impl Drafter for RegularReport {
                     to,
                     ..Default::default()
                 }),
-                None if periods.mtg.is_none() => warnings.push(
+                None => warnings.push(
                     "前回の MTG の記録が読めなかったため期間を決められません。取引には保存しません（画面で期間を選んでください）"
                         .into(),
                 ),
-                None => warnings.push(
+                Some(Err(NotSaved::Full)) => warnings.push(format!(
+                    "人が保存した報告書が {MAX_SAVED} 件あり、足すと 1 件消えるため、取引には保存しません"
+                )),
+                Some(Err(NotSaved::TooLong)) => warnings.push(
                     "報告書の下書きが長すぎて取引の項目に入りません。取引には保存しません".into(),
                 ),
             }
@@ -203,26 +205,46 @@ async fn read_mtg(
         .as_u64()
         .filter(|w| (1..=52).contains(w))
         .unwrap_or(4);
+    let mut unread = false;
     let events = match contract_numbers::mtg_events_of(deal).await {
         Ok(events) => events,
         Err(reason) => {
+            unread = true;
             tracing::warn!(%reason, "flow regular_report: MTG の記録を読めませんでした");
             warnings.push("前回の MTG の記録（コンサルKPI のシート）を読めませんでした".into());
             Vec::new()
         }
     };
     let usable = contract_numbers::usable_mtg_events(&events, today);
-    let mtg = usable.last().map(|(date, _)| *date);
-    let earlier = usable.iter().rev().nth(1).map(|(date, _)| *date);
+    let dates: Vec<NaiveDate> = usable.iter().map(|(date, _)| *date).collect();
+    let periods = periods_of(&dates, today, weeks);
+    if periods.mtg.is_none() {
+        warnings.push(if unread {
+            format!("前回の MTG の日が分からないため、期間は参考で直近 {weeks} 週にしています")
+        } else {
+            format!("前回の MTG の記録が無いため、期間は参考で直近 {weeks} 週にしています")
+        });
+    }
 
-    let periods = match mtg {
+    let minutes = usable.last().map(|(date, event)| minutes_of(*date, event));
+    (periods, minutes)
+}
+
+/// 期間を決める（報告書の画面の `initialPeriods` と同じ決め方）。`dates` は MTG の日（古い順。同じ日が並んでもよい）。
+/// 前回の MTG の日から今日まで。その前の期間は「その前の MTG の日」から（同じ日は 1 回に数える）、無ければ同じ長さの直前。
+/// MTG の日が無ければ、直近の丸い `weeks` 週と、その前の `weeks` 週。
+fn periods_of(dates: &[NaiveDate], today: NaiveDate, weeks: u64) -> Periods {
+    match dates.iter().max().copied() {
         Some(mtg) => {
             let length = (today - mtg).num_days() + 1;
             Periods {
                 from: mtg,
                 to: today,
-                previous_from: earlier
-                    .filter(|e| *e < mtg)
+                previous_from: dates
+                    .iter()
+                    .copied()
+                    .filter(|d| *d < mtg)
+                    .max()
                     .unwrap_or_else(|| mtg - Days::new(length.max(1) as u64)),
                 previous_to: mtg - Days::new(1),
                 mtg: Some(mtg),
@@ -236,9 +258,6 @@ async fn read_mtg(
                 monday - Days::new(1)
             };
             let from = to - Days::new(7 * weeks - 1);
-            warnings.push(format!(
-                "前回の MTG の記録が無いため、期間は参考で直近 {weeks} 週にしています"
-            ));
             Periods {
                 from,
                 to,
@@ -247,10 +266,7 @@ async fn read_mtg(
                 mtg: None,
             }
         }
-    };
-
-    let minutes = usable.last().map(|(date, event)| minutes_of(*date, event));
-    (periods, minutes)
+    }
 }
 
 /// 前回の議事から「次の手」を作る。**必ず伏せてから**使う。
@@ -458,14 +474,26 @@ fn body_text(
 // 保存するはずの形（画面の reportSaveModel.ts と同じ）
 // ---------------------------------------------------------------------------
 
-/// 保存する下書きの形。数字は持たない（開くたびに集計から作り直す）。
-fn report_draft(periods: &Periods) -> Value {
+/// 見張り役が作った下書きの印（`savedBy`）。画面の保存の一覧に「だれが保存したか」として出る。
+/// 取引ごとに 1 件だけ持ち、次に作るときはこれを置き換える（D67）。
+const AUTO_BY: &str = "流れの見張り役（自動の下書き）";
+/// 画面が既定で外す補足のスライド（`reportSlidesModel.ts` の `SUPPLEMENT_SLIDES` から `trend` を除いたもの）。
+const DEFAULT_OFF: [&str; 4] = ["changes", "applicants", "reasons", "around"];
+
+/// 保存する下書きの形。報告書の画面の初めの値（`ReportSlides.tsx` の既定）と同じ項目を持つ。
+/// 数字は持たない（開くたびに集計から作り直す）。宛名・件名・作成者は人が入れる。
+fn report_draft(periods: &Periods, today: NaiveDate) -> Value {
     json!({
         "from": periods.from.to_string(),
         "to": periods.to.to_string(),
         "previousFrom": periods.previous_from.to_string(),
         "previousTo": periods.previous_to.to_string(),
-        "off": [],
+        "mtg": periods.mtg.map(|d| d.to_string()),
+        "addressee": "",
+        "subject": "",
+        "owner": "",
+        "meetingOn": today.to_string(),
+        "off": DEFAULT_OFF,
         "texts": empty_texts(),
     })
 }
@@ -509,22 +537,38 @@ fn read_saved(raw: Option<&str>) -> Vec<Value> {
     items
 }
 
-/// 新しい下書きを先頭に足した値。文字数を超えるときは古いものから落とす。
-/// 新しい 1 件だけでも超えるときは `None`（保存できない）。
-fn saved_value(current: Option<&str>, periods: &Periods, saved_at: &str) -> Option<String> {
-    let mut items = read_saved(current);
+/// 保存しない理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotSaved {
+    /// 人が保存した報告書がもう直近の件数ぶんあり、足すと 1 件押し出す
+    Full,
+    /// 文字数が取引の項目に入らない
+    TooLong,
+}
+
+/// 新しい下書きを足した値。見張り役が前に作った下書きは置き換え、人が保存した報告書は押し出さない（D67）。
+fn saved_value(
+    current: Option<&str>,
+    periods: &Periods,
+    saved_at: &str,
+    today: NaiveDate,
+) -> Result<String, NotSaved> {
+    let mut items: Vec<Value> = read_saved(current)
+        .into_iter()
+        .filter(|item| item["savedBy"].as_str() != Some(AUTO_BY))
+        .collect();
+    if items.len() >= MAX_SAVED {
+        return Err(NotSaved::Full);
+    }
     items.insert(
         0,
-        json!({"savedAt": saved_at, "savedBy": null, "draft": report_draft(periods)}),
+        json!({"savedAt": saved_at, "savedBy": AUTO_BY, "draft": report_draft(periods, today)}),
     );
-    items.truncate(MAX_SAVED);
-    loop {
-        let text = json!({"version": 1, "items": items.clone()}).to_string();
-        if text.len() <= MAX_SAVE_CHARS {
-            return Some(text);
-        }
-        items.pop()?;
+    let text = json!({"version": 1, "items": items}).to_string();
+    if text.chars().count() > MAX_SAVE_CHARS {
+        return Err(NotSaved::TooLong);
     }
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -545,62 +589,131 @@ mod tests {
         }
     }
 
+    fn saved(at: &str, by: Option<&str>) -> Value {
+        json!({"savedAt": at, "savedBy": by, "draft": {
+            "from": "2026-10-01", "to": "2026-10-31", "previousFrom": "2026-09-01",
+            "previousTo": "2026-09-30", "off": [], "texts": {}}})
+    }
+
     #[test]
-    fn 保存する値は既存の3件を保って先頭に足す() {
-        let old = |at: &str| {
-            json!({"savedAt": at, "savedBy": null, "draft": {
-                "from": "2026-10-01", "to": "2026-10-31", "previousFrom": "2026-09-01",
-                "previousTo": "2026-09-30", "off": [], "texts": {}}})
-        };
+    fn 保存する下書きは画面の初めの値と同じ項目を持つ() {
+        let value = saved_value(
+            None,
+            &periods("2026-12-01", "2026-12-30"),
+            "2026-12-30T10:00:00+09:00",
+            day("2026-12-30"),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&value).unwrap();
+        let draft = &parsed["items"][0]["draft"];
+        // 画面は開いた下書きの owner などをそのまま使うので、文字列で入っていないと落ちる
+        for key in ["addressee", "subject", "owner", "meetingOn"] {
+            assert!(draft[key].is_string(), "{key}: {draft}");
+        }
+        assert_eq!(draft["mtg"], "2026-12-01");
+        assert_eq!(draft["meetingOn"], "2026-12-30");
+        assert_eq!(
+            draft["off"],
+            json!(["changes", "applicants", "reasons", "around"])
+        );
+        assert_eq!(parsed["items"][0]["savedBy"], AUTO_BY);
+    }
+
+    #[test]
+    fn 見張り役の下書きは置き換え_人の報告書は押し出さない() {
+        // 人の 2 件 + 前の見張り役の 1 件 → 見張り役の分だけ置き換える
         let current = json!({"version": 1, "items": [
-            old("2026-10-01T00:00:00+09:00"),
-            old("2026-11-01T00:00:00+09:00"),
-            old("2026-12-01T00:00:00+09:00"),
-            old("2026-09-01T00:00:00+09:00"),
+            saved("2026-11-01T00:00:00+09:00", Some("担当")),
+            saved("2026-12-01T00:00:00+09:00", Some(AUTO_BY)),
+            saved("2026-10-01T00:00:00+09:00", None),
         ]})
         .to_string();
         let value = saved_value(
             Some(&current),
             &periods("2026-12-01", "2026-12-30"),
             "2026-12-30T10:00:00+09:00",
+            day("2026-12-30"),
         )
         .unwrap();
         let parsed: Value = serde_json::from_str(&value).unwrap();
         let items = parsed["items"].as_array().unwrap();
-        assert_eq!(items.len(), MAX_SAVED);
-        // 新しいものが先頭、古い 4 件目（9 月）は落ちる
-        assert_eq!(items[0]["savedAt"], "2026-12-30T10:00:00+09:00");
-        assert_eq!(items[0]["draft"]["from"], "2026-12-01");
-        assert_eq!(items[0]["draft"]["to"], "2026-12-30");
-        assert_eq!(items[2]["savedAt"], "2026-11-01T00:00:00+09:00");
-        assert!(items
+        let at: Vec<&str> = items
             .iter()
-            .all(|i| i["savedAt"] != "2026-09-01T00:00:00+09:00"));
+            .map(|i| i["savedAt"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            at,
+            [
+                "2026-12-30T10:00:00+09:00",
+                "2026-11-01T00:00:00+09:00",
+                "2026-10-01T00:00:00+09:00"
+            ]
+        );
+        assert_eq!(items.iter().filter(|i| i["savedBy"] == AUTO_BY).count(), 1);
+
+        // 人の報告書が 3 件あれば、足すと 1 件消えるので保存しない
+        let full = json!({"version": 1, "items": [
+            saved("2026-10-01T00:00:00+09:00", Some("担当")),
+            saved("2026-11-01T00:00:00+09:00", None),
+            saved("2026-12-01T00:00:00+09:00", Some("担当")),
+        ]})
+        .to_string();
+        assert_eq!(
+            saved_value(
+                Some(&full),
+                &periods("2026-12-01", "2026-12-30"),
+                "t",
+                day("2026-12-30")
+            ),
+            Err(NotSaved::Full)
+        );
     }
 
     #[test]
-    fn 読めない既存の値は捨てて_長すぎる下書きは落とす() {
+    fn 読めない既存の値は捨て_長すぎるときは人の報告書を落とさずに保存しない() {
         // 既存の値が壊れていても、新しい下書きは残る
         let value = saved_value(
             Some("{\"items\": 1}"),
             &periods("2026-12-01", "2026-12-30"),
             "t",
+            day("2026-12-30"),
         )
         .unwrap();
         let parsed: Value = serde_json::from_str(&value).unwrap();
         assert_eq!(parsed["items"].as_array().unwrap().len(), 1);
-
-        // 長すぎる既存の下書きは落として、新しいものを残す
+        // 人の長い報告書があって入りきらないときは、落とさずに保存しない
         let huge = json!({"items": [{
-            "savedAt": "2026-12-01T00:00:00+09:00", "savedBy": null,
+            "savedAt": "2026-12-01T00:00:00+09:00", "savedBy": "担当",
             "draft": {"from": "x".repeat(MAX_SAVE_CHARS), "to": "a", "previousFrom": "a",
                       "previousTo": "a", "off": [], "texts": {}}}]})
         .to_string();
-        let value = saved_value(Some(&huge), &periods("2026-12-01", "2026-12-30"), "t").unwrap();
-        let parsed: Value = serde_json::from_str(&value).unwrap();
-        let items = parsed["items"].as_array().unwrap();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0]["savedAt"], "t");
+        assert_eq!(
+            saved_value(
+                Some(&huge),
+                &periods("2026-12-01", "2026-12-30"),
+                "t",
+                day("2026-12-30")
+            ),
+            Err(NotSaved::TooLong)
+        );
+    }
+
+    #[test]
+    fn 同じ日のmtgの記録が重なっても前回の期間は前のmtgの日から() {
+        // 12/01 に録画と Zoom の開催記録の両方がある。その前の MTG は 11/10
+        let dates = [day("2026-11-10"), day("2026-12-01"), day("2026-12-01")];
+        let p = periods_of(&dates, day("2026-12-30"), 4);
+        assert_eq!(p.from, day("2026-12-01"));
+        assert_eq!(p.to, day("2026-12-30"));
+        assert_eq!(p.previous_from, day("2026-11-10"));
+        assert_eq!(p.previous_to, day("2026-11-30"));
+        // MTG が 1 回だけなら、同じ長さの直前
+        let p = periods_of(
+            &[day("2026-12-01"), day("2026-12-01")],
+            day("2026-12-30"),
+            4,
+        );
+        assert_eq!(p.previous_from, day("2026-11-01"));
     }
 
     #[test]
