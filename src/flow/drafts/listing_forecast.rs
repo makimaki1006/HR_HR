@@ -262,7 +262,11 @@ fn count_text(n: usize, unit: &str) -> String {
 
 /// 近い顧客の実績から、下書きを作る（純粋関数。HubSpot も時計も読まない）。
 /// 過去の実績は数だけ。会社名は出さない。
-pub(crate) fn draft_of(answer: &similar::SimilarAnswer, task: &FlowTask, cfg: &ForecastCfg) -> FlowDraft {
+pub(crate) fn draft_of(
+    answer: &similar::SimilarAnswer,
+    task: &FlowTask,
+    cfg: &ForecastCfg,
+) -> FlowDraft {
     let Used {
         rates,
         listings,
