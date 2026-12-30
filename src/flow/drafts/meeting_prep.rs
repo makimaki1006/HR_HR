@@ -12,7 +12,7 @@
 //! 取引の会社のドメイン (関連会社の `domain`、無ければ取引の「ホームページ」) の 1 ページだけを読む。
 //! - 読まない宛先: `localhost` などの社内の名前、IP アドレス直、private な IP につながる先、標準以外のポート
 //! - 転送は 2 回まで。転送先も同じ検査を通り、同じ会社のサイトでないものはたどらない
-//! - 大きさは 1MB まで、時間は 10 秒まで。文字の页面以外は読まない
+//! - 大きさは 1MB まで、時間は 10 秒まで。文字のページ以外は読まない
 //! - `robots.txt` で断られていたら読まない。`robots.txt` が読めないときも読まない
 //! - 検査した IP に固定してつなぐ (DNS のすり替えで社内の宛先を読まないため)
 //! - 読めなければ「読めなかった」と書いて、残り (会社名・求人・アポの日時と話した人) を出す
@@ -683,7 +683,7 @@ async fn fetch_page(url: &reqwest::Url) -> Result<Page, String> {
                 || ct.starts_with("text/plain")
                 || ct.starts_with("application/xhtml"))
             {
-                return Err("文字の页面ではないため読みません".into());
+                return Err("文字のページではないため読みません".into());
             }
         }
         let text = html_to_text(&decode(&raw.bytes, raw.content_type.as_deref()));
