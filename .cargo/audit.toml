@@ -5,37 +5,16 @@
 #   そのうえで「評価済みで当面許容する」ものだけをここに列挙し、理由を残す。
 #   ここに書いていない脆弱性が出たら検出される (= 警報として機能する)。
 #
-# 【許容の判断根拠 (2026-08-02 評価)】
-#   対象はいずれも求人票生成の PDF / Excel 取込で使う解析ライブラリの間接依存。
-#   - アップロードできるのはログイン済みの社内利用者のみ (未認証は 303 でログインへ)
-#   - 扱うファイルは自社で用意する求人票であり、外部から送り付けられる不審ファイルではない
-#   - 最悪の結果はプロセス停止 (スタックオーバーフロー / メモリ枯渇) で、
-#     情報漏洩やコード実行ではない。Render 側で自動再起動する
-#   よって緊急の依存更新は行わず、上流 (pdf-extract / calamine) が新しい版を
-#   取り込んだ時点で解消する方針とする。
+# 【履歴】
+#   2026-08-02 と 2026-10-17 に許容した lopdf・quick-xml・zip の勧告は、2026-12-30 に
+#   pdf-extract 0.12 / calamine 0.41 / rust_xlsxwriter 0.107 へ上げて解消したので外した。
 #
-# 【解除の目安】
-#   pdf-extract が lopdf >= 0.42、calamine が quick-xml >= 0.41 を引くようになったら
-#   該当行を削除して、実際に解消したことを cargo audit で確認する。
+# 【いま許容しているもの】
+#   rand 0.8.5 の unsound 警告だけ。cookie / tower-sessions-core が 0.8 系を引いているため、
+#   単独では上げられない。上流が rand 0.9 以降に移ったら削除する。
 
 [advisories]
 ignore = [
-    # lopdf 0.34 (pdf-extract 0.7.12 経由): 深くネストした PDF オブジェクトでスタックオーバーフロー
-    # 解消条件: lopdf >= 0.42
-    "RUSTSEC-2026-0187",
-    # quick-xml 0.31 (calamine 0.26.1 経由): 開始タグの重複属性チェックが二次時間になる
-    # 解消条件: quick-xml >= 0.41
-    "RUSTSEC-2026-0194",
-    # quick-xml 0.31 (calamine 0.26.1 経由): 名前空間宣言の無制限確保によるメモリ枯渇
-    # 解消条件: quick-xml >= 0.41
-    "RUSTSEC-2026-0195",
-    # rand 0.8.5: unsound 警告 (上流依存が 0.8 系を掴んでいるため単独では上げられない)
+    # rand 0.8.5: unsound 警告 (cookie 0.18 / tower-sessions-core 0.14 が 0.8 系を引くため単独では上げられない)
     "RUSTSEC-2026-0097",
-    # zip 2.4.2 (calamine 0.26.1 / rust_xlsxwriter 0.80 経由): ZipArchive::extract / ZipStreamReader::extract で
-    # 展開先の外へのシンボリックリンク・SUID/SGID 保持・リンク越しの権限変更 (2026-10-17 評価)。
-    # HR_HR は extract を呼ばない (calamine は by_name で読むだけ、rust_xlsxwriter は書くだけ。src に extract の呼び出し無し)。
-    # 解消条件: calamine / rust_xlsxwriter が zip >= 9 を引くようになったら削除する。
-    "RUSTSEC-2026-0367",
-    "RUSTSEC-2026-0368",
-    "RUSTSEC-2026-0369",
 ]
