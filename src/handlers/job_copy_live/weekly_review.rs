@@ -131,26 +131,72 @@ impl Settings {
     }
 }
 
-/// 設定を読む。**ここ 1 か所だけ**が環境変数を読む（後で設定を移すときはここを変える）。
-/// 読めなかったときは既定値を使い、そのことを人向けの文で返す。
-pub(super) fn settings() -> (Settings, Option<String>) {
+/// 設定の名前（`Settings` の項目）。ここに無い名前は、無視したまま黙らないで画面の注意書きに出す。
+pub(super) const KNOWN_SETTINGS: [&str; 18] = [
+    "mtg_gap_days",
+    "mtg_gap_points",
+    "contact_gap_days",
+    "contact_gap_points",
+    "expiry_days",
+    "expiry_near_days",
+    "expiry_mid_days",
+    "expiry_near_points",
+    "expiry_mid_points",
+    "expiry_far_points",
+    "expired_points",
+    "negative_renewal_points",
+    "applications_drop_points",
+    "applications_few_points",
+    "nps_low_flag_points",
+    "no_contact_flag_points",
+    "flag_points",
+    "max_per_consultant",
+];
+
+/// 設定を読む。**ここ 1 か所だけ**が環境変数を読む（後で設定を移すときは、この関数だけを変える）。
+/// 読めなかったときは既定値を使い、知らない名前があれば、そのことを人向けの文で返す。
+pub(super) fn settings() -> (Settings, Vec<String>) {
     settings_from(std::env::var(SETTINGS_ENV).ok().as_deref())
 }
 
 /// 設定の JSON を読み分ける（環境変数に触らずに確かめられるように分けてある）。
-pub(super) fn settings_from(raw: Option<&str>) -> (Settings, Option<String>) {
+/// 知らない名前は**無視して読み進めるが、無言では終わらせない**（画面の注意書きに出す）。
+pub(super) fn settings_from(raw: Option<&str>) -> (Settings, Vec<String>) {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return (Settings::default(), None);
+        return (Settings::default(), Vec::new());
     };
-    match serde_json::from_str::<Settings>(raw) {
-        Ok(settings) => (settings.sanitized(), None),
-        Err(_) => (
-            Settings::default(),
-            Some(format!(
-                "{SETTINGS_ENV} を読めなかったため、仮の値（1 人 {max} 件まで）で表示しています。",
-                max = Settings::default().max_per_consultant
-            )),
-        ),
+    let unreadable = || {
+        vec![format!(
+            "{SETTINGS_ENV} を読めなかったため、仮の値（1 人 {max} 件まで）で表示しています。",
+            max = Settings::default().max_per_consultant
+        )]
+    };
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return (Settings::default(), unreadable());
+    };
+    let unknown: Vec<String> = value
+        .as_object()
+        .map(|object| {
+            object
+                .keys()
+                .filter(|key| !KNOWN_SETTINGS.contains(&key.as_str()))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut problems = Vec::new();
+    if !unknown.is_empty() {
+        problems.push(format!(
+            "{SETTINGS_ENV} に知らない名前があります（無視しました）: {}",
+            unknown.join("・")
+        ));
+    }
+    match serde_json::from_value::<Settings>(value) {
+        Ok(settings) => (settings.sanitized(), problems),
+        Err(_) => {
+            problems.extend(unreadable());
+            (Settings::default(), problems)
+        }
     }
 }
 
@@ -184,6 +230,9 @@ pub(super) struct Facts {
     pub(super) applications_few: Option<String>,
     /// ステージの表示名（継続のヨミを読む。HubSpot の読み取りは増やさない）。
     pub(super) stage: Option<String>,
+    /// 継続の「やること」を出さない取引（マーケ関連・紹介料・オプション系）か。
+    /// 「継続のヨミが無い」を付けない（既存の判定に合わせる）。
+    pub(super) no_renewal_reason: bool,
 }
 
 /// 継続のヨミ（納品管理のステージ名から読む）。
@@ -192,10 +241,19 @@ pub(super) enum Renewal {
     /// 継続のヨミに入っていない。
     #[default]
     None,
-    /// T・D ヨミ（継続に否定的）。
+    /// T ヨミ（継続に否定的。ステージ名にそう書いてある）。
     Negative,
+    /// D ヨミ（継続意思不明だが提案中。見込みが低い）。
+    Low,
     /// C・B ヨミ、または ヨミと読めるが段階が分からないもの（継続の話を進めている）。
     Progress,
+}
+
+/// 継続の「やること」を出さない取引（マーケ関連・紹介料・オプション系）か。
+/// 判定は既存の 1 か所（`cs_dashboard`）に合わせる（ここでもう一度書かない）。
+pub(super) fn no_renewal_reason(name: &str, stage_id: Option<&str>) -> bool {
+    stage_id
+        .is_some_and(|stage| cs::is_referral_deal(name, stage) || cs::is_option_deal(name, stage))
 }
 
 /// ステージの表示名から継続のヨミを読む。全角の英字は半角にそろえてから比べる。
@@ -213,8 +271,10 @@ pub(super) fn renewal_of(stage: Option<&str>) -> Renewal {
     if !text.contains("ヨミ") {
         return Renewal::None;
     }
-    if text.contains("Tヨミ") || text.contains("Dヨミ") {
+    if text.contains("Tヨミ") {
         Renewal::Negative
+    } else if text.contains("Dヨミ") {
+        Renewal::Low
     } else {
         Renewal::Progress
     }
@@ -327,7 +387,6 @@ pub(super) fn reasons(facts: &Facts, settings: &Settings) -> Vec<Reason> {
             );
         }
         Some(days) if days <= settings.expiry_days => {
-            expiry_reason = true;
             let points = if days <= settings.expiry_near_days {
                 settings.expiry_near_points
             } else if days <= settings.expiry_mid_days {
@@ -336,27 +395,40 @@ pub(super) fn reasons(facts: &Facts, settings: &Settings) -> Vec<Reason> {
                 settings.expiry_far_points
             };
             // 継続のヨミに入っている案件は、満了が中くらいより先なら出さない（継続の話を進めている）。
-            if renewal == Renewal::None {
+            // マーケ関連・紹介料・オプション系は継続の「やること」を出さないので、「継続のヨミが無い」を付けない。
+            if renewal == Renewal::None && !facts.no_renewal_reason {
+                expiry_reason = true;
                 push(
                     "expiry",
                     format!("満了まで {days} 日で継続のヨミが無い"),
                     points,
                 );
-            } else if days > settings.expiry_mid_days {
+            } else if renewal != Renewal::None && days > settings.expiry_mid_days {
+                expiry_reason = true;
                 push("expiry", format!("満了まで {days} 日"), points);
-            } else {
-                expiry_reason = false;
             }
         }
         _ => {}
     }
-    if renewal == Renewal::Negative {
-        let stage = facts.stage.as_deref().unwrap_or("").trim();
-        push(
+    // 点は T・D とも同じ（`negative_renewal_points`）。言葉はステージ名に合わせる。
+    match renewal {
+        Renewal::Negative => push(
             "negative_renewal",
-            format!("継続に否定的（{stage}）"),
+            format!(
+                "継続に否定的（{}）",
+                facts.stage.as_deref().unwrap_or("").trim()
+            ),
             settings.negative_renewal_points,
-        );
+        ),
+        Renewal::Low => push(
+            "negative_renewal",
+            format!(
+                "継続の見込みが低い（{}）",
+                facts.stage.as_deref().unwrap_or("").trim()
+            ),
+            settings.negative_renewal_points,
+        ),
+        Renewal::None | Renewal::Progress => {}
     }
     for flag in &facts.flags {
         let points = match flag_fact(flag) {
@@ -364,6 +436,8 @@ pub(super) fn reasons(facts: &Facts, settings: &Settings) -> Vec<Reason> {
             FlagFact::ContactGap if contact_reason => continue,
             FlagFact::Mtg if mtg_reason => continue,
             FlagFact::Expiry if expiry_reason => continue,
+            // C・B ヨミに入っている案件は、満了の名札だけでも残らないよう外す。
+            FlagFact::Expiry if renewal == Renewal::Progress => continue,
             FlagFact::NpsLow => settings.nps_low_flag_points,
             FlagFact::NoContact => settings.no_contact_flag_points,
             FlagFact::ContactGap | FlagFact::Mtg | FlagFact::Expiry | FlagFact::Other => {
@@ -485,6 +559,7 @@ pub(super) fn candidate_of(
     applications_drop: Option<&str>,
     applications_few: Option<&str>,
     mtg_known: bool,
+    stage_id: Option<&str>,
 ) -> Candidate {
     let text = |key: &str| {
         row[key]
@@ -494,9 +569,12 @@ pub(super) fn candidate_of(
             .map(str::to_owned)
     };
     let number = |key: &str| row[key].as_i64();
+    let name = text("name");
+    // 継続の「やること」を出さない取引か（既存の判定 1 か所に合わせる）。`name` を入れる前に確かめる。
+    let no_renewal = no_renewal_reason(name.as_deref().unwrap_or(""), stage_id);
     Candidate {
         deal_id: text("deal_id").unwrap_or_default(),
-        name: text("name"),
+        name,
         company: company
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -526,6 +604,7 @@ pub(super) fn candidate_of(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
             stage: text("stage"),
+            no_renewal_reason: no_renewal,
         },
         n_contact: number("n_contact"),
         actionyotei: actionyotei
@@ -635,7 +714,7 @@ async fn read(
     require_tester_or_admin(&state, &session).await?;
     query.validate()?;
     let service = listings::service(&access)?;
-    let (settings, settings_problem) = settings();
+    let (settings, settings_problems) = settings();
     let view = owner_todo::work_view(service).await;
     let Some(snapshot) = view.snapshot.filter(|s| s.complete) else {
         return Ok((
@@ -696,11 +775,12 @@ async fn read(
                 drop_texts.get(id).map(String::as_str),
                 few_texts.get(id).map(String::as_str),
                 mtg_known,
+                deal.and_then(|d| d.record.value("dealstage")),
             )
         })
         .collect();
     let groups = review(candidates, &settings);
-    let mut problems: Vec<String> = settings_problem.into_iter().collect();
+    let mut problems: Vec<String> = settings_problems;
     if let Some(notice) = notice {
         problems.push(notice.to_owned());
     }
@@ -859,6 +939,7 @@ mod tests {
             applications_drop: applications_drop.map(str::to_owned),
             applications_few: None,
             stage: None,
+            no_renewal_reason: false,
         }
     }
 
@@ -986,15 +1067,34 @@ mod tests {
         assert_eq!(points(&with_stage("定期3", 60)), vec![3]);
         assert_eq!(points(&with_stage("定期3", 61)), vec![1]);
         assert!(with_stage("定期3", 91).is_empty());
-        // T・D ヨミは継続に否定的。満了が中くらいまでは満了の理由を出さない。
+        // T ヨミは「継続に否定的」、D ヨミは「継続の見込みが低い」（点は同じ）。
+        // 満了が中くらいまでは満了の理由を出さない。
         assert_eq!(
-            texts(&with_stage("Tヨミ：10％未満", 20)),
-            vec!["継続に否定的（Tヨミ：10％未満）"]
+            texts(&with_stage(
+                "Tヨミ：10％未満（継続に対して否定的意見、解約意向がある提案（10％未満））",
+                20
+            )),
+            vec![
+                "継続に否定的（Tヨミ：10％未満（継続に対して否定的意見、解約意向がある提案（10％未満）））"
+            ]
         );
-        assert_eq!(points(&with_stage("Tヨミ：10％未満", 20)), vec![4]);
+        assert_eq!(
+            points(&with_stage("Tヨミ：10％未満", 20)),
+            vec![4],
+            "点は変えない"
+        );
+        assert_eq!(
+            texts(&with_stage("Dヨミ：20％（継続意思不明だが提案中）", 40)),
+            vec!["継続の見込みが低い（Dヨミ：20％（継続意思不明だが提案中））"]
+        );
+        assert_eq!(
+            points(&with_stage("Dヨミ：20％（継続意思不明だが提案中）", 40)),
+            vec![4],
+            "点は変えない"
+        );
         assert_eq!(
             texts(&with_stage("Ｄヨミ：20％", 40)),
-            vec!["継続に否定的（Ｄヨミ：20％）"]
+            vec!["継続の見込みが低い（Ｄヨミ：20％）"]
         );
         // B ヨミまで進んだ案件は、満了が 60 日以内なら理由にしない（61 日以上先だけ 1 点）。
         assert!(with_stage("Bヨミ：80％", 40).is_empty());
@@ -1003,9 +1103,79 @@ mod tests {
             vec!["満了まで 70 日"]
         );
         assert_eq!(renewal_of(Some("Ｔヨミ")), Renewal::Negative);
+        assert_eq!(renewal_of(Some("Dヨミ：20％")), Renewal::Low);
         assert_eq!(renewal_of(Some("Cヨミ：50％")), Renewal::Progress);
         assert_eq!(renewal_of(Some("継続MTG")), Renewal::None);
         assert_eq!(renewal_of(None), Renewal::None);
+    }
+
+    /// C・B ヨミに入っている案件は、「満了まで60日以内」の名札だけでも残さない。
+    #[test]
+    fn yomi_deals_do_not_stay_on_the_expiry_flag_alone() {
+        let settings = Settings::default();
+        let with_flag = |stage: &str| {
+            let mut f = facts(&["満了まで60日以内"], Some(40), None, None, None);
+            f.stage = Some(stage.to_owned());
+            reasons(&f, &settings)
+        };
+        // C・B ヨミ: 満了の理由も名札も出さない（何も残らない）。
+        assert!(with_flag("Cヨミ：50％（担当者の継続意思あり）").is_empty());
+        assert!(with_flag("Bヨミ：80％（決裁者の継続意思あり）").is_empty());
+        // T・D ヨミは「継続に否定的／見込みが低い」が出る（名札は 1 点で残る）。
+        assert_eq!(
+            texts(&with_flag("Tヨミ：10％未満")),
+            vec!["継続に否定的（Tヨミ：10％未満）", "満了まで60日以内"]
+        );
+        // ヨミに入っていない案件は、満了の理由があるので名札は重ねない。
+        let mut plain = facts(&["満了まで60日以内"], Some(40), None, None, None);
+        plain.stage = Some("定期3".into());
+        assert_eq!(
+            texts(&reasons(&plain, &settings)),
+            vec!["満了まで 40 日で継続のヨミが無い"]
+        );
+    }
+
+    /// マーケ関連・紹介料・オプション系には「継続のヨミが無い」を付けない（早巻きには付ける）。
+    #[test]
+    fn marketing_and_option_deals_get_no_renewal_reason() {
+        let settings = Settings::default();
+        let with = |stage: &str, name: &str, stage_id: Option<&str>| {
+            let mut f = facts(&[], Some(40), None, None, None);
+            f.stage = Some(stage.to_owned());
+            f.no_renewal_reason = no_renewal_reason(name, stage_id);
+            reasons(&f, &settings)
+        };
+        // 早巻きは付ける
+        assert_eq!(
+            texts(&with(
+                "継続_定期実施前（早巻き）",
+                "架空の採用支援",
+                Some("1281184160")
+            )),
+            vec!["満了まで 40 日で継続のヨミが無い"]
+        );
+        // マーケ関連・紹介料・オプション（求人追加・一次対応）は付けない
+        for (stage, name, stage_id) in [
+            ("マーケ関連", "架空の採用支援", Some("1278456227")),
+            ("求人出稿完了", "9月分紹介料＿架空の会社", Some("52016155")),
+            (
+                "オプション（求人追加・一次対応）",
+                "求人追加①＿架空の会社",
+                Some("1049738304"),
+            ),
+            (
+                "満了済オプション（一次対応・追加）",
+                "一次対応＿架空の会社",
+                Some("1281526627"),
+            ),
+        ] {
+            assert!(
+                with(stage, name, stage_id).is_empty(),
+                "{stage} / {name} に継続のヨミ無しの理由が付いた"
+            );
+        }
+        // ステージが読めないときは判定しない（既存の判定に任せる）
+        assert!(!no_renewal_reason("架空の採用支援", None));
     }
 
     /// 満了日を過ぎた案件・応募が少ない案件・Zoom の開催記録を読めていないとき。
@@ -1163,6 +1333,7 @@ mod tests {
             Some("前の 8 週 20 件 → 直近 4 週 2 件"),
             Some("前の 8 週 5 件 → 直近 0 件"),
             true,
+            Some("52016156"),
         );
         assert_eq!(candidate.deal_id, "101");
         assert_eq!(candidate.facts.days_left, Some(13));
@@ -1186,6 +1357,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         );
         assert_eq!(empty.facts, Facts::default());
         assert_eq!(empty.consultant, None);
@@ -1194,20 +1366,20 @@ mod tests {
     /// 設定の JSON。読めないときは既定値に戻し、そのことを知らせる。
     #[test]
     fn settings_are_read_from_json_and_fall_back() {
-        let (defaults, problem) = settings_from(None);
+        let (defaults, problems) = settings_from(None);
         assert_eq!(defaults, Settings::default());
-        assert!(problem.is_none());
-        let (custom, problem) = settings_from(Some(
+        assert!(problems.is_empty());
+        let (custom, problems) = settings_from(Some(
             r#"{"mtg_gap_days":45,"mtg_gap_points":5,"max_per_consultant":3}"#,
         ));
         assert_eq!(custom.mtg_gap_days, 45);
         assert_eq!(custom.mtg_gap_points, 5);
         assert_eq!(custom.max_per_consultant, 3);
         assert_eq!(custom.expiry_days, Settings::default().expiry_days);
-        assert!(problem.is_none());
-        let (broken, problem) = settings_from(Some("{"));
+        assert!(problems.is_empty());
+        let (broken, problems) = settings_from(Some("{"));
         assert_eq!(broken, Settings::default());
-        assert!(problem.is_some());
+        assert_eq!(problems.len(), 1);
         // 変な値は整える（0 件・負の点数で画面が壊れない）。
         let (fixed, _) = settings_from(Some(
             r#"{"max_per_consultant":0,"mtg_gap_points":-5,"expiry_days":-1}"#,
@@ -1221,6 +1393,34 @@ mod tests {
         ));
         assert_eq!(nested.expiry_near_days, 60);
         assert_eq!(nested.expiry_mid_days, 60);
+    }
+
+    /// 設定に知らない名前があれば、無視したまま黙らないで知らせる（画面の注意書きに出る）。
+    #[test]
+    fn unknown_setting_names_are_reported() {
+        // 前の版の名前（expiry_points）は、エラーにならず無視されるが、知らせる。
+        let (settings, problems) = settings_from(Some(r#"{"expiry_points":2,"mtg_gap_days":45}"#));
+        assert_eq!(settings.mtg_gap_days, 45, "読める名前はそのまま使う");
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("expiry_points"), "{}", problems[0]);
+        assert!(problems[0].contains(SETTINGS_ENV), "{}", problems[0]);
+        // 知っている名前だけなら何も言わない。
+        let (_, problems) = settings_from(Some(r#"{"mtg_gap_days":45}"#));
+        assert!(problems.is_empty());
+    }
+
+    /// 設定の項目を足したときに、名前の表（`KNOWN_SETTINGS`）へ足し忘れたら落ちる。
+    #[test]
+    fn every_setting_name_is_known() {
+        let value = serde_json::to_value(Settings::default()).expect("serialize");
+        let object = value.as_object().expect("object");
+        for key in object.keys() {
+            assert!(
+                KNOWN_SETTINGS.contains(&key.as_str()),
+                "{key} が KNOWN_SETTINGS に無い"
+            );
+        }
+        assert_eq!(object.len(), KNOWN_SETTINGS.len(), "表に余分な名前がある");
     }
 
     /// 保存の栓。`WEEKLY_REVIEW_WRITES_ENABLED` が無ければ・`1`/`true` 以外なら開かない。
