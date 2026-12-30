@@ -1337,3 +1337,24 @@ fn 確かめた役割の形の検査() {
     assert!(parse_confirmed_roles(r#"{"SV":"アドレスでない"}"#).is_err());
     assert!(parse_confirmed_roles("[1,2]").is_err());
 }
+
+#[test]
+fn 退職した人は担当にせず次の決め方へ_最後はfallback() {
+    let mut run = Run::new();
+    run.owners.get_mut("102").unwrap().active = false;
+    let lost = staged(
+        "67",
+        "62583420",
+        "155012224",
+        "2026-09-10T01:00:00Z",
+        &[("hubspot_owner_id", "102")],
+    );
+    // J11 は担当 → 事業部長
+    let t = run.one("J11", &[lost.clone()]);
+    assert_eq!(t.assignee_email.as_deref(), Some("head@example.com"));
+    // 事業部長も空なら fallback
+    run.cfg.roles.insert("事業部長".into(), String::new());
+    let t = run.one("J11", &[lost]);
+    assert_eq!(t.assignee_email.as_deref(), Some("fallback@example.com"));
+    assert!(t.assignee_missing);
+}

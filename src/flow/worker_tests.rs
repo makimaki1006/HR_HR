@@ -197,7 +197,15 @@ async fn flow_enabledが無ければhubspotを1回も読まない() {
     let r = flow.response(at(NOW), |_| true);
     assert!(!r.enabled);
     assert!(r.tasks.is_empty());
-    for v in [None, Some(""), Some("0"), Some("off")] {
+    // 動くのは 1 だけ (docs・.env.example と同じ)
+    for v in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("off"),
+        Some("true"),
+        Some("yes"),
+    ] {
         assert!(!super::worker::enabled_from(v));
     }
     assert!(super::worker::enabled_from(Some(" 1 ")));
@@ -251,8 +259,8 @@ async fn 周回1回のsearchの回数を数える() {
     assert_eq!(others[0], 4);
     assert_eq!(others[2], 2);
     assert_eq!(others[1], 0);
-    // 60 分おきの決まりを読む周回 (4 周ごと) は、15 分おきの決まりだけの周回より多い
-    assert!(per_cycle[16] > per_cycle[15], "{per_cycle:?}");
+    // 60 分おきの決まり (J03・J11・J25) は別々の周回に分かれる: 2 時間目からは、どの周回も 30 回の山にならない
+    assert!(per_cycle[8..].iter().all(|n| *n < 30), "{per_cycle:?}");
 }
 
 #[tokio::test]
@@ -532,9 +540,9 @@ async fn 範囲より前の件数はproblemsに数だけ出す() {
 // API
 // ---------------------------------------------------------------------------
 
-const ADMIN: &str = "admin@f-a-c.co.jp";
-const TESTER: &str = "tester@f-a-c.co.jp";
-const OTHER: &str = "other@f-a-c.co.jp";
+const ADMIN: &str = "admin@example.com";
+const TESTER: &str = "tester@example.com";
+const OTHER: &str = "other@example.com";
 
 async fn inject(session: Session, Json(v): Json<Value>) -> StatusCode {
     session
@@ -553,8 +561,10 @@ async fn inject(session: Session, Json(v): Json<Value>) -> StatusCode {
 
 fn app(flow: Arc<FlowState>) -> Router {
     let mut state = crate::handlers::admin::contract_tests::test_state(None);
-    Arc::get_mut(&mut state).unwrap().config.consulting_testers =
+    let st = Arc::get_mut(&mut state).unwrap();
+    st.config.consulting_testers =
         crate::auth::consulting_testers::ConsultingTesters::from_list(TESTER);
+    st.config.allowed_domains = vec!["example.com".into()];
     let access = CrmAccess::from_list("")
         .with_test_role(ADMIN, CrmRole::Admin)
         .with_test_role(TESTER, CrmRole::Consultant)
@@ -777,5 +787,73 @@ async fn 済みの印は応答から外れる() {
     let key = v_key(&flow, "J01");
     flow.mark_done_local(&key);
     let r = flow.response(at(NOW), |_| true);
+    assert!(r.tasks.iter().all(|t| t.key != key));
+}
+
+#[test]
+fn 範囲の外はsearchに入れられる条件だけの決まりで数える() {
+    let cfg = config();
+    let (rules, _) = resolve(&cfg, &real_like());
+    let counted: Vec<&str> = rules
+        .iter()
+        .filter(|r| super::worker::counts_out_of_range(r))
+        .map(|r| r.rule.id.as_str())
+        .collect();
+    // 消えるはずの取引まで数えてしまう決まり (架電・同じ会社・同じ値・チーム・日付の条件) は数えない
+    for id in ["J03", "J06", "J07", "J11", "J18", "J25"] {
+        assert!(!counted.contains(&id), "{id}: {counted:?}");
+    }
+    for id in ["J10", "J15", "J17", "J19", "J21", "J22"] {
+        assert!(counted.contains(&id), "{id}: {counted:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn 済みの印は読めるまで周回ごとに読み直す() {
+    let (audit, conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    // 起動の直後は印の表が読めない
+    conn.lock()
+        .unwrap()
+        .execute_batch("DROP TABLE flow_task_marks")
+        .unwrap();
+    let (client, _) = start_fake(Fake::default()).await;
+    let flow = flow_with_config().await;
+    flow.run_cycle(&client, Some(&audit), at(NOW), "1234").await;
+    let r = flow.response(at(NOW), |_| true);
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.contains("「済み」の印をまだ読めていません")),
+        "{:?}",
+        r.problems
+    );
+    let key = r
+        .tasks
+        .iter()
+        .find(|t| t.junction == "J01")
+        .expect("J01")
+        .key
+        .clone();
+    // 読めるようになったら、次の周回で読み、前に済みにした行は出ない
+    {
+        let c = conn.lock().unwrap();
+        c.execute_batch(
+            "CREATE TABLE flow_task_marks (key TEXT PRIMARY KEY, marked_by TEXT NOT NULL, marked_at TEXT NOT NULL)",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO flow_task_marks (key, marked_by, marked_at) VALUES (?1, 'x@example.com', ?2)",
+            rusqlite::params![key, chrono::Utc::now().to_rfc3339()],
+        )
+        .unwrap();
+    }
+    let later = at("2026-12-16T10:15:00+09:00");
+    flow.run_cycle(&client, Some(&audit), later, "1234").await;
+    let r = flow.response(later, |_| true);
+    assert!(
+        !r.problems.iter().any(|p| p.contains("「済み」の印")),
+        "{:?}",
+        r.problems
+    );
     assert!(r.tasks.iter().all(|t| t.key != key));
 }

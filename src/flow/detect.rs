@@ -438,8 +438,9 @@ fn assignee_of(
     for a in &rule.rule.assignee {
         match a {
             Assignee::OwnerProperty(p) => {
+                // 退職した人は担当にしない (次の決め方へ。最後は fallback)
                 if let Some(o) = r.and_then(|r| r.prop(p)).and_then(|id| ctx.owners.get(id)) {
-                    if !o.email.trim().is_empty() {
+                    if o.active && !o.email.trim().is_empty() {
                         return (
                             Some(o.email.clone()),
                             Some(o.name.clone()),

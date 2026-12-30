@@ -339,28 +339,50 @@ pub fn plan(
     }
     let (lo_ms, hi_ms) = (day_start_ms(lo), day_end_ms(hi));
     let source = rule.rule.date_source()?;
+    let stage_groups = || {
+        stages_of(rule, pipelines)
+            .into_iter()
+            .map(|s| GroupSpec {
+                extra: vec![f(o.stage_property(), "EQ", s.clone())],
+                time_prop: format!("hs_v2_date_entered_{s}"),
+            })
+            .collect::<Vec<_>>()
+    };
     let searches = match (&source, &rule.rule.start_fallback_property) {
-        // 始まりが項目 (またはステージに入った時刻が無いときの項目) なら、その項目で窓を切る
-        (_, Some(fb)) | (DateSource::Property { property: fb }, None) => {
+        // ステージに入った時刻 (無ければ項目): ステージごとのまとまりに、項目の窓のまとまりを OR で足す。
+        // 項目 (作成日など) だけで窓を切ると、前に作られて最近ステージに入った記録を読み落とす
+        (DateSource::CurrentStageEntered, Some(fb)) => {
+            let mut groups = stage_groups();
+            if groups.is_empty() {
+                return None;
+            }
+            let mut extra = Vec::new();
+            stage_in(&mut extra);
+            groups.push(GroupSpec {
+                extra,
+                time_prop: fb.clone(),
+            });
+            chunk(base, groups)
+        }
+        // 始まりが項目なら、その項目で窓を切る (無いときの項目があれば、その窓のまとまりも OR で足す)
+        (DateSource::Property { property }, fb) => {
             let mut b = base;
             stage_in(&mut b);
-            chunk(
-                b,
-                vec![GroupSpec {
+            let mut groups = vec![GroupSpec {
+                extra: vec![],
+                time_prop: property.clone(),
+            }];
+            if let Some(fb) = fb.as_ref().filter(|fb| *fb != property) {
+                groups.push(GroupSpec {
                     extra: vec![],
                     time_prop: fb.clone(),
-                }],
-            )
+                });
+            }
+            chunk(b, groups)
         }
         // ステージに入った時刻: ステージごとのまとまり
         (DateSource::CurrentStageEntered, None) => {
-            let groups = stages_of(rule, pipelines)
-                .into_iter()
-                .map(|s| GroupSpec {
-                    extra: vec![f(o.stage_property(), "EQ", s.clone())],
-                    time_prop: format!("hs_v2_date_entered_{s}"),
-                })
-                .collect::<Vec<_>>();
+            let groups = stage_groups();
             if groups.is_empty() {
                 return None;
             }
