@@ -513,6 +513,9 @@ pub const MANY_COMPANY_DEALS: &str = "flow_many_company_deals";
 /// 読み取り側が入れ、周回が前に確かめた結果に置き換えるか、やることから外して数える
 pub const COMPANY_UNVERIFIED: &str = "flow_company_unverified";
 
+/// 同じ会社の新しい取引を最後に確かめた時刻 (RFC 3339)。周回が入れ、前の結果を使ってよいかを見るのに使う
+pub const COMPANY_CHECKED_AT: &str = "flow_company_checked_at";
+
 /// [`MANY_COMPANY_DEALS`] の取引の行に添える注意
 pub const MANY_COMPANY_DEALS_NOTE: &str =
     "この会社には取引が多く付いていて、別の契約があるか確かめられません";
@@ -523,6 +526,22 @@ pub const LIVE_LISTING: &str = "flow_live_listing";
 
 /// 取引に、これから公開する求人 (公開中でも公開終了でもない求人) が残っているか (`"yes"` / `"no"`)。入れ方は [`LIVE_LISTING`] と同じ
 pub const PENDING_LISTING: &str = "flow_pending_listing";
+
+/// 同じ会社の取引 (`r.company_deals`) だけで、別の契約を見る条件 (キャンセル・次の契約) のどれかが
+/// 「出さない」に決まるか。一部の取引が返らなかった回に、返った取引だけで答えが決まるかを見る
+pub(crate) fn other_contracts_rule_out(rule: &ResolvedRule, r: &FlowRecord) -> bool {
+    rule.rule.conditions.iter().any(|c| match c {
+        Condition::ContractNotCancelled {
+            pipeline,
+            stage_ids,
+        } => cancelled(r, pipeline, stage_ids),
+        Condition::NoNextContract {
+            pipelines,
+            not_stage_ids,
+        } => has_next_contract(r, pipelines, not_stage_ids) == Some(true),
+        _ => false,
+    })
+}
 
 pub(crate) fn many_company_deals(r: &FlowRecord) -> bool {
     r.prop(MANY_COMPANY_DEALS) == Some("yes")

@@ -33,6 +33,9 @@ const PIPELINES_TTL: Duration = Duration::from_secs(6 * 3600);
 const OWNERS_TTL: Duration = Duration::from_secs(30 * 60);
 /// 同じ会社の取引を読み直すまでの時間 (キャンセルが見えるまでの遅れ)
 const COMPANY_DEALS_TTL: Duration = Duration::from_secs(3600);
+/// 同じ会社の取引の一部が返らない回に、前に全部を確かめた結果を使ってよい長さ (仮)。
+/// 過ぎたら「確かめられない」にして、やることから外して数える
+pub const COMPANY_CARRY_LIMIT: Duration = Duration::from_secs(24 * 3600);
 /// 範囲より前の件数を数え直す間隔
 const RANGE_TTL: Duration = Duration::from_secs(6 * 3600);
 /// 範囲より前の件数を 1 周に数える決まりの数 (1 周の呼び出しの山を下げるため分ける。仮)
@@ -166,7 +169,7 @@ struct Inner {
     /// 求人ごとの記録が、対象の求人の全部にそろっている取引 (最後に読めたもの)
     complete_listings: HashSet<String>,
     /// 同じ会社のほかの取引 (取引ID → 一覧。確かめられなければ None)。キャンセル・次の契約を見る決まりが使う
-    company_deals: HashMap<String, (read::DealCompanies, DateTime<FixedOffset>)>,
+    company_deals: HashMap<String, CompanyEntry>,
     /// 担当ごとの件数 (決まりID → 担当者ID → (一番早い記録に件数を載せたもの, 数えた時刻))
     owner_counts: HashMap<String, OwnerCounts>,
     /// 周回のあとで数える、担当ごとの件数 ([`FlowState::count_owners`])
@@ -179,6 +182,16 @@ struct Inner {
     ever_complete: bool,
     /// 読もうとして読めなかった決まり (読めなくても、ほかの決まりの結果と as_of は出す)
     attempted: HashSet<String>,
+}
+
+/// 取引 1 件の、同じ会社の取引の覚え
+struct CompanyEntry {
+    /// 最後に読んだ結果 (一部の取引が返らなかった回のものもある)
+    latest: read::DealCompanies,
+    /// 最後に全部を確かめられた結果と、その時刻 (一部が返らない回に、[`COMPANY_CARRY_LIMIT`] まで使う)
+    verified: Option<(read::DealCompanies, DateTime<FixedOffset>)>,
+    /// 最後に読んだ時刻 (読み直しの間隔に使う)
+    at: DateTime<FixedOffset>,
 }
 
 /// 担当ごとの件数を数える仕事 (決まり 1 つ分。周回が作る)
@@ -216,6 +229,9 @@ pub const CUT_SHORT: &str = "読み取りの上限で途中までしか数えて
 pub const NOT_COUNTED: &str = "まだ数えていません";
 /// 同じ会社の取引を確かめられず、やることから外した取引がある (朝の知らせが拾う)
 pub const NOT_VERIFIED: &str = "まだ確かめられていない取引";
+/// 同じ会社の取引の一部が返らず、前に全部を確かめた結果 (24 時間まで) で出している取引の件数の文
+pub const CARRIED_NOTE: &str =
+    "同じ会社の取引の一部を読めず、前に確かめた結果（24 時間まで）で判定している取引が";
 
 /// 今の一覧 (応答に使う)
 #[derive(Debug, Clone, Default)]
@@ -793,7 +809,7 @@ impl FlowState {
                         // 次の周回で読み直す (確かめていない結果を覚えに入れない。D136)
                         let prev = inner.records.get(&rule.rule.id).map(|p| p.records.clone());
                         let prev = prev.as_deref().map(Vec::as_slice);
-                        let unverified = carry_company_checks(&mut r.records, prev);
+                        let (unverified, carried) = carry_company_checks(&mut r.records, prev, now);
                         // 求人の公開の状態を読めなかった取引は、前に読めた状態を使う (D133)
                         if rule.rule.live_listing.is_some() {
                             carry_listing_states(&mut r.records, prev);
@@ -801,6 +817,12 @@ impl FlowState {
                         if unverified > 0 {
                             r.problems.push(format!(
                                 "「{}」: 同じ会社の取引を{NOT_VERIFIED}が {unverified} 件あります（やることには出していません。次の周回で確かめます）",
+                                rule.rule.label
+                            ));
+                        }
+                        if carried > 0 {
+                            r.problems.push(format!(
+                                "「{}」: {CARRIED_NOTE} {carried} 件",
                                 rule.rule.label
                             ));
                         }
@@ -1033,17 +1055,29 @@ impl FlowState {
                 inner
                     .company_deals
                     .get(id)
-                    .is_none_or(|(_, at)| age(now, *at) >= COMPANY_DEALS_TTL)
+                    .is_none_or(|e| age(now, e.at) >= COMPANY_DEALS_TTL)
             });
             if !ids.is_empty() {
                 let mut s = ReadStats::default();
                 match read::company_deals(client, &ids, &mut s).await {
-                    // この回に確かめられなかった取引は覚えに入れない (前の結果があれば残す。D136)
-                    Ok(v) => inner.company_deals.extend(
-                        v.into_iter()
-                            .filter(|(_, d)| !d.unverified)
-                            .map(|(id, d)| (id, (d, now))),
-                    ),
+                    // 全部を確かめられた結果だけを「確かめた結果」として覚える。一部が返らなかった回の結果は、
+                    // 返った取引だけで答えが決まるときにだけ使う (D136)
+                    Ok(v) => {
+                        for (id, d) in v {
+                            let prev = inner.company_deals.remove(&id).and_then(|e| e.verified);
+                            let verified = if d.unverified {
+                                prev
+                            } else {
+                                Some((d.clone(), now))
+                            };
+                            let e = CompanyEntry {
+                                latest: d,
+                                verified,
+                                at: now,
+                            };
+                            inner.company_deals.insert(id, e);
+                        }
+                    }
                     Err(e) => {
                         failed = true;
                         tracing::warn!(
@@ -1236,24 +1270,52 @@ impl FlowState {
             if rule.uses_company_deals() {
                 // 一度も確かめられていない取引は出さない (確かめずに出すと、キャンセル・次の契約のある取引まで出る。D136)
                 let list = Arc::make_mut(&mut records);
-                let before = list.len();
-                list.retain(|r| inner.company_deals.contains_key(&r.id));
-                if list.len() < before {
-                    problems.push(format!(
-                        "「{}」: 同じ会社の取引を{NOT_VERIFIED}が {} 件あります（やることには出していません。次の周回で確かめます）",
-                        rule.rule.label,
-                        before - list.len()
-                    ));
-                }
-                for r in list.iter_mut() {
-                    let Some((d, _)) = inner.company_deals.get(&r.id) else {
-                        continue;
-                    };
+                let (mut left_out, mut carried) = (0usize, 0usize);
+                let use_result = |r: &mut FlowRecord, d: &read::DealCompanies| {
                     r.company_deals = d.deals.clone();
                     if d.many {
                         r.props
                             .insert(super::detect::MANY_COMPANY_DEALS.into(), "yes".into());
                     }
+                };
+                list.retain_mut(|r| {
+                    let Some(e) = inner.company_deals.get(&r.id) else {
+                        left_out += 1;
+                        return false;
+                    };
+                    if !e.latest.unverified {
+                        use_result(r, &e.latest);
+                        return true;
+                    }
+                    // 一部が返らなかった: 返った取引だけで「出さない」に決まるなら、それを使う
+                    r.company_deals = e.latest.partial.clone();
+                    if super::detect::other_contracts_rule_out(rule, r) {
+                        return true;
+                    }
+                    // 決まらなければ、前に全部を確かめた結果を COMPANY_CARRY_LIMIT まで使う
+                    match &e.verified {
+                        Some((d, at)) if age(now, *at) <= COMPANY_CARRY_LIMIT => {
+                            use_result(r, d);
+                            carried += 1;
+                            true
+                        }
+                        _ => {
+                            left_out += 1;
+                            false
+                        }
+                    }
+                });
+                if left_out > 0 {
+                    problems.push(format!(
+                        "「{}」: 同じ会社の取引を{NOT_VERIFIED}が {left_out} 件あります（やることには出していません。次の周回で確かめます）",
+                        rule.rule.label
+                    ));
+                }
+                if carried > 0 {
+                    problems.push(format!(
+                        "「{}」: {CARRIED_NOTE} {carried} 件",
+                        rule.rule.label
+                    ));
                 }
             }
             if rule.rule.kind != RuleKind::Calendar && rec.is_none() {
@@ -1564,31 +1626,50 @@ pub fn is_carried(t: &FlowTask, go_live: Option<chrono::NaiveDate>) -> bool {
 
 /// 同じ会社の新しい取引を確かめられなかった取引 ([`COMPANY_UNVERIFIED`](super::detect::COMPANY_UNVERIFIED)) に、
 /// 前に確かめた結果を写す。前の結果も無い取引は外し、その件数を返す
+/// 前に確かめた結果は、確かめてから [`COMPANY_CARRY_LIMIT`] までで、解約に入った時刻が同じときだけ使う。
+/// 戻り値は (外した件数, 前の結果を使った件数)。確かめられた取引には確かめた時刻を入れる
 pub(crate) fn carry_company_checks(
     records: &mut Vec<FlowRecord>,
     prev: Option<&[FlowRecord]>,
-) -> usize {
-    use super::detect::COMPANY_UNVERIFIED;
+    now: DateTime<FixedOffset>,
+) -> (usize, usize) {
+    use super::detect::{COMPANY_CHECKED_AT, COMPANY_UNVERIFIED};
+    use super::rules::CURRENT_STAGE_ENTERED;
     let before = records.len();
+    let mut carried = 0;
     records.retain_mut(|r| {
         if r.props.get(COMPANY_UNVERIFIED).map(String::as_str) != Some("yes") {
+            if r.newer_company_deal.is_some() {
+                r.props.insert(COMPANY_CHECKED_AT.into(), now.to_rfc3339());
+            }
             return true;
         }
+        let fresh = |p: &FlowRecord| {
+            (p.props.get(COMPANY_CHECKED_AT))
+                .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                .is_some_and(|t| age(now, t) <= COMPANY_CARRY_LIMIT)
+        };
         let old = (prev.into_iter().flatten()).find(|p| {
             p.id == r.id
                 && p.newer_company_deal.is_some()
                 && !p.props.contains_key(COMPANY_UNVERIFIED)
+                && p.props.get(CURRENT_STAGE_ENTERED) == r.props.get(CURRENT_STAGE_ENTERED)
+                && fresh(p)
         });
         match old {
             Some(p) => {
                 r.newer_company_deal = p.newer_company_deal;
                 r.props.remove(COMPANY_UNVERIFIED);
+                if let Some(t) = p.props.get(COMPANY_CHECKED_AT) {
+                    r.props.insert(COMPANY_CHECKED_AT.into(), t.clone());
+                }
+                carried += 1;
                 true
             }
             None => false,
         }
     });
-    before - records.len()
+    (before - records.len(), carried)
 }
 
 /// 求人の公開の状態を読めなかった取引に、前に読めた状態を写す (D133。前も無ければ今の形のまま出す)

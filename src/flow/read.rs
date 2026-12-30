@@ -1123,15 +1123,6 @@ async fn mark_newer_company_deals(
                 .insert(super::detect::MANY_COMPANY_DEALS.into(), "yes".into());
             continue;
         }
-        let unread = (companies.get(&r.id).into_iter().flatten())
-            .flat_map(|c| deals_of.get(c).into_iter().flatten())
-            .any(|d| !ids.contains(d) && !returned.contains(d));
-        if unread {
-            // 新しい取引か分からない。周回が前の結果を使うか、外して数える
-            r.props
-                .insert(super::detect::COMPANY_UNVERIFIED.into(), "yes".into());
-            continue;
-        }
         let newer = companies
             .get(&r.id)
             .into_iter()
@@ -1139,6 +1130,16 @@ async fn mark_newer_company_deals(
             .flat_map(|c| deals_of.get(c).into_iter().flatten())
             .filter(|d| **d != r.id)
             .any(|d| created.get(d).is_some_and(|t| *t > churned));
+        let unread = (companies.get(&r.id).into_iter().flatten())
+            .flat_map(|c| deals_of.get(c).into_iter().flatten())
+            .any(|d| !ids.contains(d) && !returned.contains(d));
+        // 読めた取引に新しい取引があれば、返らない取引が残っていても答えは決まる
+        if unread && !newer {
+            // 新しい取引か分からない。周回が前の結果を使うか、外して数える
+            r.props
+                .insert(super::detect::COMPANY_UNVERIFIED.into(), "yes".into());
+            continue;
+        }
         r.newer_company_deal = Some(newer);
     }
     Ok(())
@@ -1160,8 +1161,10 @@ pub struct DealCompanies {
     pub deals: Option<std::sync::Arc<Vec<CompanyDeal>>>,
     /// 会社のどれかに取引が多く付いている (別の契約を見分けない。D134)
     pub many: bool,
-    /// 会社はあるが、ほかの取引の一部が読み取りで返らなかった (この回は確かめられていない。覚えに入れない)
+    /// 会社はあるが、ほかの取引の一部が読み取りで返らなかった (この回は確かめられていない)
     pub unverified: bool,
+    /// `unverified` のとき、返ってきた取引だけの一覧 (これだけで答えが決まるなら使う)
+    pub partial: Option<std::sync::Arc<Vec<CompanyDeal>>>,
 }
 
 /// 取引ごとの、同じ会社のほかの取引 (キャンセル・次の契約を見るため)。会社が無い取引は確かめられない (None)
@@ -1228,9 +1231,8 @@ pub async fn company_deals(
             let mine = companies.get(id).filter(|c| !c.is_empty());
             if mine.is_some_and(|c| c.iter().any(|c| many.contains(c.as_str()))) {
                 let v = DealCompanies {
-                    deals: None,
                     many: true,
-                    unverified: false,
+                    ..Default::default()
                 };
                 return (id.clone(), v);
             }
@@ -1242,8 +1244,18 @@ pub async fn company_deals(
                     .map(|d| read.get(d).map(|r| (d.as_str(), r.clone())))
                     .collect()
             });
+            let unverified = mine.is_some() && list.is_none();
+            let partial = unverified.then(|| {
+                let got: BTreeMap<&str, CompanyDeal> = (mine.into_iter().flatten())
+                    .flat_map(|c| deals_of.get(c).into_iter().flatten())
+                    .filter(|d| *d != id)
+                    .filter_map(|d| read.get(d).map(|r| (d.as_str(), r.clone())))
+                    .collect();
+                std::sync::Arc::new(got.into_values().collect())
+            });
             let v = DealCompanies {
-                unverified: mine.is_some() && list.is_none(),
+                unverified,
+                partial,
                 deals: list.map(|l| std::sync::Arc::new(l.into_values().collect())),
                 many: false,
             };

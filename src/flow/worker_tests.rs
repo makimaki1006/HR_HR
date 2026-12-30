@@ -505,6 +505,125 @@ async fn j25は一部の取引が返らなければ外して数え_前に確か�
     let (n, p) = rows(t2);
     assert_eq!(n, 1, "{p:?}");
     assert!(!p.iter().any(|p| p.contains(NOT_VERIFIED)), "{p:?}");
+    assert!(
+        p.iter().any(|p| p.contains(super::worker::CARRIED_NOTE)),
+        "前の結果を使っている間も件数を出す: {p:?}"
+    );
+}
+
+/// D136: 確かめた後に、返らない取引と新しい取引が同時に増えた会社は、返った新しい取引で答えを決めて消す。
+/// 返らない取引が残り続けるときは、前の結果を 24 時間まで使い (件数を出す)、過ぎたら外して数える
+#[tokio::test]
+async fn j25は返った取引で答えが決まれば使い_前の結果は24時間まで() {
+    use super::worker::{CARRIED_NOTE, NOT_VERIFIED};
+    let (client, st) = start_fake(Fake {
+        results: vec![("52016159".into(), churned_deal("94"))],
+        links: vec![
+            link("deals", "companies", "94", &[701]),
+            link("companies", "deals", "701", &[94]),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let flow = only("J25").await;
+    let rows = |t: chrono::DateTime<chrono::FixedOffset>| {
+        let r = flow.response(t, |_| true);
+        let n = r.tasks.iter().filter(|t| t.junction == "J25").count();
+        (n, r.problems)
+    };
+    let t0 = at(NOW);
+    flow.run_cycle(&client, None, t0, "1234").await;
+    assert_eq!(rows(t0).0, 1, "新しい取引は無い");
+    // 返らない取引 96 が増えた: 前の結果で出し、件数を出す
+    st.lock().unwrap().links[1] = link("companies", "deals", "701", &[94, 96]);
+    let t1 = t0 + chrono::Duration::minutes(61);
+    flow.run_cycle(&client, None, t1, "1234").await;
+    let (n, p) = rows(t1);
+    assert_eq!(n, 1);
+    assert!(p.iter().any(|p| p.contains(CARRIED_NOTE)), "{p:?}");
+    // 24 時間を過ぎても 96 が返らない: 外して数える
+    let t2 = t0 + chrono::Duration::hours(25);
+    flow.run_cycle(&client, None, t2, "1234").await;
+    let (n, p) = rows(t2);
+    assert_eq!(n, 0);
+    assert!(p.iter().any(|p| p.contains(NOT_VERIFIED)), "{p:?}");
+    // 返らない 96 のほかに、解約より後に作られた 97 が読めた: 新しい取引があると決まって出ない
+    {
+        let mut f = st.lock().unwrap();
+        f.links[1] = link("companies", "deals", "701", &[94, 96, 97]);
+        f.objects = vec![(
+            ("deals".into(), "97".into()),
+            json!({"createdate": "2026-11-01T00:00:00Z"}),
+        )];
+    }
+    let t3 = t2 + chrono::Duration::minutes(15);
+    flow.run_cycle(&client, None, t3, "1234").await;
+    let (n, p) = rows(t3);
+    assert_eq!(n, 0);
+    assert!(
+        !p.iter()
+            .any(|p| p.contains(NOT_VERIFIED) || p.contains(CARRIED_NOTE)),
+        "{p:?}"
+    );
+}
+
+/// D136: 次の契約 (J24c) も、返った取引に次の契約があれば、返らない取引が残っていても消す。
+/// 決まらなければ前の結果を 24 時間まで使い、過ぎたら外して数える
+#[tokio::test]
+async fn j24cは返った取引に次の契約があれば消し_前の結果は24時間まで() {
+    use super::worker::{CARRIED_NOTE, NOT_VERIFIED};
+    let renewed = json!({"id": "80", "properties": {
+        "dealname": "架空取引80", "pipeline": "21596025", "dealstage": "66848546",
+        "hs_v2_date_entered_current_stage": "2026-12-11T01:00:00Z", "contract_start_date": "2026-09-20"
+    }});
+    let (client, st) = start_fake(Fake {
+        results: vec![("66848546".into(), renewed)],
+        links: vec![
+            link("deals", "companies", "80", &[702]),
+            link("companies", "deals", "702", &[80]),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let flow = only("J24c").await;
+    let rows = |t: chrono::DateTime<chrono::FixedOffset>| {
+        let r = flow.response(t, |_| true);
+        (r.tasks.len(), r.problems)
+    };
+    let t0 = at(NOW);
+    flow.run_cycle(&client, None, t0, "1234").await;
+    assert_eq!(rows(t0).0, 1, "次の契約は無い");
+    // 返らない取引 81 が増えた: 前の結果で出し、件数を出す
+    st.lock().unwrap().links[1] = link("companies", "deals", "702", &[80, 81]);
+    let t1 = t0 + chrono::Duration::minutes(61);
+    flow.run_cycle(&client, None, t1, "1234").await;
+    let (n, p) = rows(t1);
+    assert_eq!(n, 1);
+    assert!(p.iter().any(|p| p.contains(CARRIED_NOTE)), "{p:?}");
+    // 返らない 81 のほかに、次の契約 82 が読めた: 消える
+    {
+        let mut f = st.lock().unwrap();
+        f.links[1] = link("companies", "deals", "702", &[80, 81, 82]);
+        f.objects = vec![(
+            ("deals".into(), "82".into()),
+            json!({"pipeline": "21596025", "dealstage": "52016155", "contract_start_date": "2026-12-20"}),
+        )];
+    }
+    let t2 = t1 + chrono::Duration::minutes(61);
+    flow.run_cycle(&client, None, t2, "1234").await;
+    let (n, p) = rows(t2);
+    assert_eq!(n, 0, "{p:?}");
+    // 次の契約が消え、返らない 81 だけが残ったまま 24 時間を過ぎた: 外して数える
+    {
+        let mut f = st.lock().unwrap();
+        f.links[1] = link("companies", "deals", "702", &[80, 81]);
+        f.objects.clear();
+    }
+    let t3 = t0 + chrono::Duration::hours(25);
+    flow.run_cycle(&client, None, t3, "1234").await;
+    let (n, p) = rows(t3);
+    assert_eq!(n, 0);
+    assert!(p.iter().any(|p| p.contains(NOT_VERIFIED)), "{p:?}");
 }
 
 /// D136: キャンセル・次の契約を見る決まりは、同じ会社の取引を一度も確かめていない取引を出さない。
