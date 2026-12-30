@@ -888,6 +888,7 @@ mod tests {
             due_on: "2026-12-18".into(),
             overdue_days: 0,
             count: None,
+            carried_count: None,
             can_mark_done: true,
             hubspot_url: String::new(),
             app_url: None,

@@ -489,6 +489,7 @@ pub(crate) fn test_task(deal: &str) -> FlowTask {
         due_on: "2026-12-20".into(),
         overdue_days: 0,
         count: None,
+        carried_count: None,
         can_mark_done: false,
         hubspot_url: format!("https://app.hubspot.com/contacts/0/record/0-3/{deal}/"),
         app_url: None,

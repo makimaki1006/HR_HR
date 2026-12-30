@@ -46,6 +46,15 @@ pub struct FlowTasksResponse {
     /// 読めなかった決まり・名前の合わないステージ・範囲の外の件数など (人に見せる文)
     pub problems: Vec<String>,
     pub tasks: Vec<FlowTask>,
+    /// 動かし始める日 (`go_live_date`) より前に始まり、期限もその日より前で、今も残っている「やること」。
+    /// 画面は担当ごと・決まりごとに「前から残っているもの ○ 件」の 1 行に畳む (開けば見られる)。
+    /// 期限切れの数え・朝の知らせ・週 1 の見直しは `tasks` だけを見る (ここは入れない。`overdue_days` は 0)
+    #[serde(default)]
+    pub carried: Vec<FlowTask>,
+    /// HubSpot を読めず、まだ一度も判定できていない決まりの数。
+    /// 0 でなければ、`tasks` が空でも「やることは 0 件」とは言い切れない
+    #[serde(default)]
+    pub unread_rules: u32,
 }
 
 /// 「やること」の対象の種類。
@@ -103,8 +112,12 @@ pub struct FlowTask {
     pub due_on: String,
     /// 期限を過ぎた営業日 (過ぎていなければ 0)
     pub overdue_days: u32,
-    /// 集計の決まり (J03・J04) の件数
+    /// 集計の決まり (J03・J04・J11) の件数。`tasks` の行は動かし始める日 (`go_live_date`) 以降に
+    /// 新しく始まった分、`carried` の行は前から残っている分
     pub count: Option<u32>,
+    /// 集計の決まりで、同じ担当 (取り込み) の前から残っている分の件数 (無ければ 0)。1 件ずつの行は null
+    #[serde(default)]
+    pub carried_count: Option<u32>,
     pub can_mark_done: bool,
     /// HubSpot で開く (portal ID とオブジェクト ID から作る。対象が 1 件に決まらないときは一覧)
     pub hubspot_url: String,

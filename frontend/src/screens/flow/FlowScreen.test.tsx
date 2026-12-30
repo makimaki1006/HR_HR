@@ -77,6 +77,7 @@ function row(index: number, junction: string, dueOn: string): FlowTask {
     due_on: dueOn,
     overdue_days: 0,
     count: null,
+    carried_count: null,
     can_mark_done: false,
     hubspot_url: "https://app.hubspot.com/contacts/0/record/0-3/1",
     app_url: "/app/job-copy?deal=1",
@@ -232,6 +233,29 @@ describe("API を読む", () => {
     expect(groupOf("架電")?.open).toBe(true);
     // あとだけの工程は畳んだまま
     expect(groupOf("リスト")?.open).toBe(false);
+  });
+
+  it("まだ読めていない決まりがあれば、0 件と言い切らない", async () => {
+    setUrl("");
+    installFetch(() => jsonResponse({ ...buildEmptyResponse(), unread_rules: 2 }));
+    render(<FlowScreen />);
+    expect(
+      await screen.findByText(/まだ一度も読めていない決まりが 2 個あるので/),
+    ).toBeTruthy();
+    expect(screen.queryByText("いま、やることはありません（0 件）。")).toBeNull();
+  });
+
+  it("前から残っているものだけなら、そう書く", async () => {
+    setUrl("");
+    const sample = buildFixtureResponse().tasks[0];
+    installFetch(() =>
+      jsonResponse({ ...buildEmptyResponse(), carried: [{ ...sample, key: "J04:owner:1:before" }] }),
+    );
+    render(<FlowScreen />);
+    expect(
+      await screen.findByText(/新しく始まったやることは 0 件です/),
+    ).toBeTruthy();
+    expect(screen.queryByText("いま、やることはありません（0 件）。")).toBeNull();
   });
 
   it("やること 0 件は「読めなかった」と別に出す", async () => {

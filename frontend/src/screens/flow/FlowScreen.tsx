@@ -25,6 +25,7 @@ import { buildFixtureResponse } from "./fixture";
 import {
   assigneeState,
   bucketOf,
+  groupCarried,
   groupTasks,
   isOverdue,
   summarize,
@@ -317,9 +318,86 @@ function Group({
   );
 }
 
+/** 動かし始める前から残っているもの（決まりごと・担当ごとに 1 行。開けば中が見られる） */
+function Carried({
+  carried,
+  today,
+  showAssignee,
+  pendingKeys,
+  onDone,
+}: {
+  carried: readonly FlowTask[];
+  today: string;
+  showAssignee: boolean;
+  pendingKeys: ReadonlySet<string>;
+  onDone: (task: FlowTask) => Promise<void>;
+}) {
+  const groups = groupCarried(carried);
+  if (groups.length === 0) return null;
+  return (
+    <section className="flow-carried" aria-label="前から残っているもの">
+      <h2 className="flow-carried-head">前から残っているもの</h2>
+      <p className="flow-carried-lead">
+        見張り役を動かし始める前に始まっていたものです。期限を過ぎた数には入れていません。
+      </p>
+      {groups.map((group) => (
+        <details key={group.key} className="flow-group flow-carried-group">
+          <summary className="flow-group-head">
+            <span className="flow-stage">{group.label}</span>
+            {showAssignee && <span>{group.assignee}</span>}
+            <span className="flow-count">前から残っているもの {group.count} 件</span>
+          </summary>
+          <div className="flow-scroll">
+            <table className="flow-table">
+              <thead>
+                <tr>
+                  <th scope="col">やること</th>
+                  <th scope="col">取引名</th>
+                  {showAssignee && <th scope="col">担当</th>}
+                  <th scope="col">前の工程</th>
+                  <th scope="col">期限</th>
+                  <th scope="col">過ぎた日数</th>
+                  <th scope="col">開く</th>
+                  <th scope="col">済み</th>
+                </tr>
+              </thead>
+              <tbody>
+                {group.tasks.map((task) => (
+                  <Row
+                    key={task.key}
+                    task={task}
+                    today={today}
+                    showAssignee={showAssignee}
+                    pending={pendingKeys.has(task.key)}
+                    onDone={onDone}
+                  />
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      ))}
+    </section>
+  );
+}
+
+/** やることが 0 件のときの文。読めていない決まりがあるとき・前から残っているものだけのときは言い切らない */
+function zeroMessage(scope: Scope, unreadRules: number, carriedRows: number): string {
+  if (unreadRules > 0) {
+    return `いま出せるやることは 0 件です。ただし、まだ一度も読めていない決まりが ${String(unreadRules)} 個あるので、ほかにもあるかもしれません。`;
+  }
+  if (carriedRows > 0) {
+    return "新しく始まったやることは 0 件です。動かし始める前から残っているものは、下の「前から残っているもの」にあります。";
+  }
+  return scope === "unassigned"
+    ? "担当が決まっていない行はありません（0 件）。"
+    : "いま、やることはありません（0 件）。";
+}
+
 function Body({
   data,
   groups,
+  carried,
   counts,
   scope,
   isAdmin,
@@ -332,6 +410,7 @@ function Body({
 }: {
   data: FlowTasksResponse;
   groups: TaskGroup[];
+  carried: readonly FlowTask[];
   counts: { overdue: number; today: number; later: number };
   scope: Scope;
   isAdmin: boolean;
@@ -345,10 +424,7 @@ function Body({
   const showAssignee = scope !== "me";
   const openAll =
     groups.reduce((sum, group) => sum + group.tasks.length, 0) <= SMALL_LIST_ROWS;
-  const zeroText =
-    scope === "unassigned"
-      ? "担当が決まっていない行はありません（0 件）。"
-      : "いま、やることはありません（0 件）。";
+  const zeroText = zeroMessage(scope, data.unread_rules, carried.length);
   return (
     <>
       {(data.stale || data.problems.length > 0) && (
@@ -418,6 +494,13 @@ function Body({
             />
           ))
         )}
+        <Carried
+          carried={carried}
+          today={today}
+          showAssignee={showAssignee}
+          pendingKeys={pendingKeys}
+          onDone={onDone}
+        />
       </div>
     </>
   );
@@ -600,6 +683,11 @@ export function FlowScreen() {
     return scope === "unassigned" ? unassignedOnly(rest) : rest;
   }, [data, doneKeys, scope]);
   const groups = useMemo(() => groupTasks(tasks, today), [tasks, today]);
+  const carried = useMemo(() => {
+    if (!data) return [];
+    const rest = data.carried.filter((task) => !doneKeys.has(task.key));
+    return scope === "unassigned" ? unassignedOnly(rest) : rest;
+  }, [data, doneKeys, scope]);
   const counts = useMemo(() => summarize(tasks, today), [tasks, today]);
 
   return (
@@ -628,6 +716,7 @@ export function FlowScreen() {
         <Body
           data={data}
           groups={groups}
+          carried={carried}
           counts={counts}
           scope={scope}
           isAdmin={isAdmin}

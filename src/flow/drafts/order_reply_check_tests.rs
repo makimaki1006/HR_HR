@@ -29,6 +29,7 @@ fn task() -> FlowTask {
         due_on: "2026-12-15".into(),
         overdue_days: 0,
         count: None,
+        carried_count: None,
         can_mark_done: false,
         hubspot_url: "https://app.hubspot.com/contacts/1/record/0-3/900".into(),
         app_url: None,

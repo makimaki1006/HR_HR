@@ -13,7 +13,7 @@ const task: FlowTask = {
   action: '申込書を作って送る', assignee_email: 'ops@example.test', assignee_name: '業務 一郎',
   assignee_missing: false, assignee_source: 'confirmed', has_draft: true, object_type: 'deal', object_id: '9001',
   title: '合成会社の案件', started_at: '2026-12-14T00:00:00+09:00', due_on: '2026-12-16', overdue_days: 0, count: null,
-  can_mark_done: false, hubspot_url: 'https://app.hubspot.com/contacts/1/record/0-3/9001/', app_url: null,
+  carried_count: null, can_mark_done: false, hubspot_url: 'https://app.hubspot.com/contacts/1/record/0-3/9001/', app_url: null,
 };
 const draft: FlowDraft = {
   id: 'checklist', kind: 'checklist', audience: 'owner', hidden_sources: 0, files: [], title: '申込書の準備（読んだ日 2026-12-15）',
