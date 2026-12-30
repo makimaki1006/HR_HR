@@ -1003,6 +1003,33 @@ fn j15_j15b_j16_計上のステージ() {
     );
     assert_eq!(t.due_on, "2026-12-22");
     assert_eq!(t.assignee_email.as_deref(), Some("acct@example.com"));
+    // D124: 直接「キャンセル計上済」に置かれたものは、承認の記録が無く、動かし始める日以降に入ったものだけ
+    let booked = |entered: &str, record: &str| {
+        staged(
+            "73",
+            KEI,
+            "53282380",
+            entered,
+            &[("record:cancel_approval", record)],
+        )
+    };
+    let mut live = Run::new();
+    live.go_live = Some(d("2026-12-15"));
+    let t = live.one("J15b", &[booked("2026-12-14T15:00:00Z", "")]);
+    assert_eq!(t.due_on, "2026-12-22");
+    live.none("J15b", &[booked("2026-12-14T14:59:00Z", "")]);
+    live.none("J15b", &[booked("2026-12-15T01:00:00Z", "{}")]);
+    // 「キャンセル発生」は、動かし始める日の前でも・記録があっても、移すまで出す
+    live.one(
+        "J15b",
+        &[staged(
+            "74",
+            KEI,
+            "53292313",
+            "2026-12-14T01:00:00Z",
+            &[("record:cancel_approval", "{}")],
+        )],
+    );
     // 計上済は月末の営業日 (12/29〜31 は休みなので 12/28)
     let t = run.one(
         "J16",

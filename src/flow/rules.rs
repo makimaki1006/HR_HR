@@ -222,6 +222,12 @@ pub enum Condition {
     /// 2 つの日付の項目が同じ日でない (どちらかが空なら成り立つ)。例: 確かめた商談の日 = 今の商談日 なら消える。
     /// 商談日が変われば、前の確認は効かなくなる
     NotSameDay { property: String, other: String },
+    /// `stage_ids` にいる取引は、動かし始める日以降に今のステージに入り、`property` (HR_HR の記録) が空の間だけ
+    /// 成り立つ。ほかのステージの取引はいつも成り立つ。記録を読めない間は、読み取り側が `stage_ids` の取引を外す
+    UnrecordedSinceGoLive {
+        property: String,
+        stage_ids: Vec<String>,
+    },
     /// この契約がキャンセルになっていない: 同じ会社・同じ契約開始日の `pipeline` (計上) の取引のうち、
     /// 一番新しく作られたものが `stage_ids` (キャンセル) にいない。読み取り側が調べて渡す
     ContractNotCancelled {
@@ -261,6 +267,7 @@ impl Condition {
             | Condition::In { property, .. }
             | Condition::SameAs { property, .. }
             | Condition::NotSameDay { property, .. }
+            | Condition::UnrecordedSinceGoLive { property, .. }
             | Condition::DateNotPassed { property, .. }
             | Condition::NotAfterStart { property }
             | Condition::AfterStart { property }
@@ -749,6 +756,16 @@ impl Rule {
                         "contract_not_cancelled の条件にパイプラインとステージの ID がありません"
                             .into(),
                     )),
+                    Condition::UnrecordedSinceGoLive {
+                        property,
+                        stage_ids,
+                    } if stage_ids.is_empty()
+                        || !super::records::is_record_property(property) =>
+                    {
+                        e.push(p(
+                            "unrecorded_since_go_live の条件には record: の記録とステージの ID を書いてください".into(),
+                        ))
+                    }
                     Condition::NoNextContract { pipelines, .. } if pipelines.is_empty() => {
                         e.push(p("no_next_contract の条件にパイプラインがありません".into()))
                     }
@@ -1117,6 +1134,33 @@ impl ResolvedRule {
     /// HR_HR 側の記録 (`record:...`) を日付の元・条件・期限のどれかに使うか
     pub fn uses_records(&self) -> bool {
         self.uses_property(super::records::is_record_property)
+    }
+
+    /// HR_HR 側の記録を一度も読めていなくても判定できるか: 記録を使うのが、
+    /// 確かめた印 (`not_same_day`、無い扱いで出す) か `unrecorded_since_go_live` (その分だけ外す) だけ
+    pub fn judges_without_records(&self) -> bool {
+        let mut strict = self.clone();
+        strict.rule.conditions.retain(|c| {
+            !matches!(
+                c,
+                Condition::NotSameDay { .. } | Condition::UnrecordedSinceGoLive { .. }
+            )
+        });
+        !strict.uses_records()
+    }
+
+    /// 記録を読めない間は出さないステージ (`unrecorded_since_go_live` の `stage_ids`)
+    pub fn stages_needing_records(&self) -> Vec<&str> {
+        self.rule
+            .conditions
+            .iter()
+            .filter_map(|c| match c {
+                Condition::UnrecordedSinceGoLive { stage_ids, .. } => Some(stage_ids),
+                _ => None,
+            })
+            .flatten()
+            .map(String::as_str)
+            .collect()
     }
 
     /// 求人ごとの記録 (`record:prepublish_ok` など) を使うか

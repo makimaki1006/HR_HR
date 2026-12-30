@@ -911,7 +911,11 @@ impl FlowState {
                 }
                 stats.add(s);
             }
-            if inner.own_records.is_none() {
+            if inner.own_records.is_none()
+                && rules
+                    .iter()
+                    .any(|r| r.uses_records() && !r.judges_without_records())
+            {
                 problems.push(
                     "HR_HR 側の記録（初回 MTG の予定日など）を読めないため、それを使う決まりを判定できません"
                         .to_string(),
@@ -1096,20 +1100,34 @@ impl FlowState {
                 }
             }
             if rule.uses_records() {
-                // 記録が読めないまま「空」とみなすと、間違った「やること」が出る
-                let Some(own) = &inner.own_records else {
-                    continue;
-                };
-                records::attach(
-                    Arc::make_mut(&mut records).as_mut_slice(),
-                    own,
-                    &inner.complete_listings,
-                );
-                if old_records {
+                let hold = rule.stages_needing_records();
+                if !hold.is_empty() && (old_records || inner.own_records.is_none()) {
+                    // 記録が無いことを確かめられないので、その分だけ出さない (D124)
+                    Arc::make_mut(&mut records).retain(|r| !hold.contains(&r.stage.as_str()));
+                    problems.push(format!(
+                        "「{}」: HR_HR 側の記録を読めないので、キャンセル計上済の取引は出していません",
+                        rule.rule.label
+                    ));
+                } else if inner.own_records.is_none() && rule.judges_without_records() {
+                    problems.push(format!(
+                        "「{}」: HR_HR 側の記録を読めないので、確かめた取引も出ています",
+                        rule.rule.label
+                    ));
+                } else if old_records && inner.own_records.is_some() {
                     problems.push(format!(
                         "「{}」: HR_HR 側の記録を読めなかったので、前に読めた記録で出しています",
                         rule.rule.label
                     ));
+                }
+                match &inner.own_records {
+                    Some(own) => records::attach(
+                        Arc::make_mut(&mut records).as_mut_slice(),
+                        own,
+                        &inner.complete_listings,
+                    ),
+                    // 記録が読めないまま「空」とみなすと、間違った「やること」が出る
+                    None if !rule.judges_without_records() => continue,
+                    None => {}
                 }
             }
             if rule.uses_company_deals() {

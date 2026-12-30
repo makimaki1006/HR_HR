@@ -68,7 +68,7 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J14: "order", // 成約 → 計上の取引・納品管理へ
   J14b: "order", // 成約から 1 営業日 → 計上の取引が無い
   J15: "order", // 計上: 1 次チェック待ち
-  J15b: "order", // 計上: キャンセル発生
+  J15b: "order", // 計上: キャンセルになった（計上と承認の記録）
   J16: "order", // 計上済 → 請求・入金
   J16b: "order", // 月末 → 会計ソフトのファイル
   J16c: "order", // 月初 → 請求書の下書き

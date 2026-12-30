@@ -185,11 +185,14 @@ fn searches(st: &Shared) -> usize {
 /// 役割の対応を入れた設定で周回する状態
 async fn flow_with_config() -> Arc<FlowState> {
     let flow = Arc::new(FlowState::new(true));
-    // HR_HR 側の記録を使う決まり (J07・J17b・J20b・J10c・J19b) は監査 DB の無いこの試験では判定できないので止める
+    // HR_HR 側の記録を使う決まり (J07・J15b・J17b・J20b・J10c・J19b) は監査 DB の無いこの試験では判定できないので止める
     // (記録を使う決まりは「周回はhr_hr側の記録を日付の元に使い…」の試験で見る)
     let mut cfg = config();
     for r in &mut cfg.rules {
-        if matches!(r.id.as_str(), "J07" | "J17b" | "J20b" | "J10c" | "J19b") {
+        if matches!(
+            r.id.as_str(),
+            "J07" | "J15b" | "J17b" | "J20b" | "J10c" | "J19b"
+        ) {
             r.enabled = false;
         }
     }
@@ -244,10 +247,17 @@ async fn flow_enabledが無ければhubspotを1回も読まない() {
     assert!(super::worker::enabled_from(Some(" 1 ")));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn 周回1回のsearchの回数を数える() {
     let (client, st) = start_fake(Fake::default()).await;
-    let flow = flow_with_config().await;
+    // HR_HR 側の記録を使う決まりも含めて、全部の決まりで数える
+    let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let flow = Arc::new(FlowState::new(true));
+    flow.set_settings(StoredSettings {
+        config: Some(config()),
+        ..Default::default()
+    })
+    .await;
     // 15 分おきに 4 時間ぶん回す
     let start = at(NOW);
     let mut per_cycle = Vec::new();
@@ -257,7 +267,7 @@ async fn 周回1回のsearchの回数を数える() {
         let s = flow
             .run_cycle(
                 &client,
-                None,
+                Some(&audit),
                 start + chrono::Duration::minutes(15 * i),
                 "1234",
             )
@@ -1067,6 +1077,102 @@ async fn 申込書を送った記録の入った取引はj10から外し_記録�
     )
     .await;
     assert_eq!(j10(&flow), ["51"]);
+}
+
+/// 記録を読めない間: 前日の確認は出し (D125)、「キャンセル計上済」の分は出さない (D124)。どちらも画面に書く
+#[tokio::test(flavor = "multi_thread")]
+async fn 記録を読めない間もj07は出し_キャンセル計上済は出さない() {
+    use super::records::{self, Who};
+    let deal = |id: &str, pipeline: &str, stage: &str, more: Value| {
+        let mut v = json!({"id": id, "properties": {
+            "dealname": format!("架空取引{id}"), "pipeline": pipeline, "dealstage": stage,
+            "hs_v2_date_entered_current_stage": "2026-12-15T03:00:00Z", "hubspot_owner_id": "101"
+        }});
+        for (k, x) in more.as_object().unwrap() {
+            v["properties"][k] = x.clone();
+        }
+        v
+    };
+    let meeting = json!({"scheduled_business_meeting_date": "2026-12-17"});
+    let (client, _st) = start_fake(Fake {
+        results: vec![
+            (
+                "52035886".into(),
+                deal("60", "21724969", "52035886", meeting),
+            ),
+            (
+                "53282380".into(),
+                deal("61", "22417753", "53282380", json!({})),
+            ),
+            (
+                "53292313".into(),
+                deal("62", "22417753", "53292313", json!({})),
+            ),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let flow = Arc::new(FlowState::new(true));
+    let mut cfg = config();
+    for r in &mut cfg.rules {
+        r.enabled = matches!(r.id.as_str(), "J07" | "J15b");
+    }
+    flow.set_settings(StoredSettings {
+        config: Some(cfg),
+        ..Default::default()
+    })
+    .await;
+    let rows = |now: &str| {
+        let r = flow.response(at(now), |_| true);
+        let mut v: Vec<String> = r
+            .tasks
+            .iter()
+            .map(|t| format!("{} {}", t.junction, t.object_id))
+            .collect();
+        v.sort();
+        (v, r.problems)
+    };
+    let told = |p: &[String], label: &str| {
+        p.iter()
+            .any(|x| x.contains(label) && x.contains("記録を読めない"))
+    };
+    flow.run_cycle(&client, None, at(NOW), "1234").await;
+    let (v, p) = rows(NOW);
+    assert_eq!(v, ["J07 60", "J15b 62"]);
+    assert!(told(&p, "「商談の前日の確認」"), "{p:?}");
+    assert!(told(&p, "「キャンセルの計上と承認の記録」"), "{p:?}");
+    assert!(!p.iter().any(|x| x.contains("判定できません")), "{p:?}");
+    // 読めたら、記録の無い計上済も出る
+    let (audit, _conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let later = "2026-12-16T10:20:00+09:00";
+    flow.run_cycle(&client, Some(&audit), at(later), "1234")
+        .await;
+    let (v, p) = rows(later);
+    assert_eq!(v, ["J07 60", "J15b 61", "J15b 62"]);
+    assert!(!told(&p, "「"), "{p:?}");
+    // 記録を入れたら消える
+    for (deal, kind, value) in [
+        ("60", "meeting_confirmed", "2026-12-17"),
+        (
+            "61",
+            "cancel_approval",
+            r#"{"approver":"架空部長","approved_on":"2026-12-15","reason":"契約の取り消し"}"#,
+        ),
+    ] {
+        records::save(&audit, deal, kind, "", value, None, &Who::default())
+            .await
+            .unwrap_or_else(|_| panic!("{kind} を残せない"));
+    }
+    let later = "2026-12-16T10:40:00+09:00";
+    flow.run_cycle(&client, Some(&audit), at(later), "1234")
+        .await;
+    assert_eq!(rows(later).0, ["J15b 62"]);
+    // 一度読めた後に読めなくなったら、計上済はまた出さず、確かめた商談は前の記録で消したまま
+    let later = "2026-12-16T11:00:00+09:00";
+    flow.run_cycle(&client, None, at(later), "1234").await;
+    let (v, p) = rows(later);
+    assert_eq!(v, ["J15b 62"]);
+    assert!(told(&p, "「キャンセルの計上と承認の記録」"), "{p:?}");
 }
 
 /// 求人の結び付きと状態だけを返す偽の HubSpot

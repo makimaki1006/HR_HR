@@ -938,6 +938,8 @@ fn meeting_note(c: &Chain, deal: &str) {
             ],
         );
         w.link(("deals", deal), ("notes", "2001"));
+        // 活動が付くと HubSpot が入れる
+        w.set("deals", deal, &t, &[("notes_last_updated", &t)]);
     });
 }
 
@@ -965,6 +967,9 @@ async fn bpo_front(c: &mut Chain) {
     c.step("前日の確認をした", "2027-04-22T15:00", &[]).await;
     c.step("商談の当日", "2027-04-23T10:00", &[]).await;
     meeting_note(c, BPO_DEAL);
+    // フォロー (J08b) は新規営業のアポだけ
+    c.step("商談の日、メモが付いた", "2027-04-23T16:00", &[])
+        .await;
     c.step(
         "商談の翌営業日、BPO の取引がそのまま",
         "2027-04-26T10:00",
@@ -1015,7 +1020,6 @@ async fn sales_front(c: &mut Chain) {
     c.step("当日に確かめた", "2027-04-23T11:00", &[]).await;
     meeting_note(c, FS_DEAL);
     let t = "2027-04-23T16:00";
-    c.set(FS_DEAL, t, &[("notes_last_updated", &utc(t))]);
     c.step("商談メモが付いた", t, &[("J08b", "fs1", "2027-04-23")])
         .await;
     c.step(
@@ -1337,9 +1341,15 @@ async fn rescheduled(c: &mut Chain) {
         "52035886",
         &[("hubspot_owner_id", "101"), MEETING[0], MEETING[1]],
     );
-    let late = [("J06c", "fs1", "2027-04-15"), ("J08", "fs1", "2027-04-26")];
-    c.step("商談の翌営業日", "2027-04-26T10:00", &late).await;
+    c.step(
+        "アポを取った",
+        "2027-04-15T11:00",
+        &[("J06c", "fs1", "2027-04-15")],
+    )
+    .await;
     c.done("J06c");
+    let late = [("J08", "fs1", "2027-04-26")];
+    c.step("商談の翌営業日", "2027-04-26T10:00", &late).await;
     c.set(
         FS_DEAL,
         "2027-04-27T09:00",
@@ -1402,6 +1412,15 @@ async fn cancelled(c: &mut Chain) {
         &[("J15b", "acct", "2027-05-17")],
     )
     .await;
+    // D124: 計上済へ移しても、承認の記録が無ければ残る
+    let t = "2027-05-12T10:00";
+    c.stage(KEI_DEAL, t, KEI, "53282380");
+    c.step("キャンセルを計上した", t, &[("J15b", "acct", "2027-05-19")])
+        .await;
+    let approval =
+        r#"{"approver":"架空部長","approved_on":"2027-05-12","reason":"契約の取り消し"}"#;
+    c.record(KEI_DEAL, "cancel_approval", "", approval).await;
+    c.step("承認を記録した", "2027-05-13T10:00", &[]).await;
 }
 
 /// 分かれ道: 初回 MTG の日が決まらず、決めた日も過ぎた
@@ -1570,6 +1589,16 @@ async fn go_live(c: &mut Chain) {
         ];
         c.deal(id, "2026-12-21T10:00", pipeline, stage, &meeting);
     }
+    // D120: 新規営業が自分で取ったアポは、商談がこれからでも、前に取ったものは畳む
+    for (id, taken, day) in [
+        ("1016", "2026-12-21T10:00", "2027-01-12"),
+        ("1017", "2027-01-04T09:00", "2027-01-13"),
+    ] {
+        let meeting = [owner, ("scheduled_business_meeting_date", day), MEETING[1]];
+        c.deal(id, taken, SHO, "52035886", &meeting);
+    }
+    // D124: 前に「キャンセル計上済」へ入ったものは、承認の記録が無くても出さない
+    c.deal("1018", "2026-12-28T10:00", KEI, "53282380", &[owner]);
     // 同じ担当に配られた 2 件は、期限が前のものと後のもので行が分かれる
     for (id, day) in [("1014", "2026-12-01"), ("1015", "2026-12-21")] {
         let t = format!("{day}T10:00");
@@ -1588,6 +1617,8 @@ async fn go_live(c: &mut Chain) {
         ("前:J04", "fs1", "2026-12-15"),
         ("J04", "fs1", "2027-01-08"),
         ("J06b", "fs1", "2027-01-04"),
+        ("前:J06c", "fs1", "2026-12-21"),
+        ("J06c", "fs1", "2027-01-04"),
     ];
     let mut want = both.to_vec();
     want.extend([("J07", "fs1", "2027-01-04"), ("J07", "fs1", "2027-01-04")]);

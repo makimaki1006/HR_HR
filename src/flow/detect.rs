@@ -354,6 +354,7 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
         Condition::DateNotPassed { .. }
         | Condition::NotAfterStart { .. }
         | Condition::NotSameDay { .. }
+        | Condition::UnrecordedSinceGoLive { .. }
         | Condition::ContractNotCancelled { .. }
         | Condition::NoNextContract { .. }
         | Condition::AfterStart { .. }
@@ -407,6 +408,15 @@ fn time_conditions_hold(
                     .map(|t| t.date_naive())
             };
             day(property).is_none_or(|d| day(other) != Some(d))
+        }
+        Condition::UnrecordedSinceGoLive {
+            property,
+            stage_ids,
+        } => {
+            !stage_ids.contains(&r.stage)
+                || (r.prop(property).is_none_or(|v| v.trim().is_empty())
+                    && current_stage_entered(r)
+                        .is_some_and(|d| ctx.go_live.is_none_or(|g| d.date_naive() >= g)))
         }
         Condition::ContractNotCancelled {
             pipeline,
