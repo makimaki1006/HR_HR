@@ -136,11 +136,12 @@ fn order(id: &str, company: &str) -> OrderDeal {
         deal: deal(id),
         company: company.into(),
         content: Default::default(),
+        values: Default::default(),
     }
 }
 
 #[test]
-fn 締結した申込書を会社名の同じ商談に当て_1つに決まるときだけ書類のidを付ける() {
+fn 締結した申込書を会社名の同じ商談に当て_中身を確かめられたときだけ書類のidを付ける() {
     let deals = [
         order("1", "株式会社架空"),
         order("2", "株式会社二重"),
@@ -157,33 +158,33 @@ fn 締結した申込書を会社名の同じ商談に当て_1つに決まると
         doc("gone", "株式会社成約済み", "2027-06-14T10:00:00+09:00"),
         waiting,
     ];
-    let (hits, notes) = match_orders(&docs, &deals);
-    let keys = |twins: &[&str]| -> Vec<(String, String)> {
-        let twins = twins.iter().map(|s| s.to_string()).collect();
-        (hits.iter().map(|h| h.record(&twins)))
-            .map(|r| (r.id, r.key_suffix))
-            .collect()
-    };
+    let (mut hits, notes) = match_orders(&docs, &deals);
     let row = |id: &str, suffix: &str| (id.to_string(), suffix.to_string());
-    // 送り直した新しい方。key の末尾は下書き (order_returned) が読む形
-    assert_eq!(
-        keys(&[]),
-        [row("1", ":doc:new"), row("2", ""), row("3", "")]
-    );
-    // 同じ会社に中身の同じ取引がほかにあれば、書類の ID を付けない
-    assert_eq!(keys(&["1"])[0], row("1", ""));
-    // その商談の書類だと言えるときだけ題を言い切り、言えないときは確かめてもらう (D127)
-    let one = |twins: &[&str]| hits[0].record(&twins.iter().map(|s| s.to_string()).collect());
-    let (sure, unsure) = (one(&[]), one(&["1"]));
-    assert_eq!(sure.title, "架空商事（申込書の締結 06/14）");
-    assert_eq!(sure.prop(UNSURE), None);
+    // 会社名が同じだけでは、書類の ID を付けず、題で確かめてもらう (D127)
+    let got: Vec<_> = (hits.iter().map(OrderHit::record))
+        .map(|r| (r.id, r.key_suffix))
+        .collect();
+    assert_eq!(got, [row("1", ""), row("2", ""), row("3", "")]);
+    let unsure = hits[0].record();
     assert_eq!(
         unsure.title,
         "架空商事（申込書の締結 06/14。この商談の申込書かを確かめる）"
     );
     assert_eq!(unsure.prop(UNSURE), Some("yes"));
-    let r = hits[1].record(&BTreeSet::new());
+    let r = hits[1].record();
     assert!(r.title.contains("同じ会社の商談が 2 件"), "{}", r.title);
+    // 中身を読んで確かめられた書類の ID と締結の日を使う (新しい方とは限らない)。key の末尾は下書きが読む形
+    assert_eq!(
+        hits[0].docs.iter().map(|d| d.1).collect::<Vec<_>>(),
+        ["new", "old"]
+    );
+    for (doc, day) in [("new", "06/14"), ("old", "06/10")] {
+        hits[0].confirmed = Some(doc);
+        let sure = hits[0].record();
+        assert_eq!(sure.key_suffix, format!(":doc:{doc}"));
+        assert_eq!(sure.title, format!("架空商事（申込書の締結 {day}）"));
+        assert_eq!(sure.prop(UNSURE), None);
+    }
     assert_eq!(
         r.prop(RecordSource::OrderReturned.start_property()),
         Some("2027-06-14T10:00:00+09:00")
@@ -256,9 +257,9 @@ async fn 同じ会社に中身の同じ取引があるかを_プランと金額�
     let hits: Vec<OrderHit> = (deals.iter())
         .map(|deal| OrderHit {
             deal,
-            signed_at: at("2027-06-14T10:00:00+09:00"),
-            doc: "d",
+            docs: vec![(at("2027-06-14T10:00:00+09:00"), "d")],
             rivals: 1,
+            confirmed: None,
         })
         .collect();
     // 会社が付いていない 5 は、確かめられないので入れる

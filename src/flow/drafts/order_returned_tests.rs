@@ -1,7 +1,6 @@
 //! order_returned（6-5 J13）の試験。値はすべて架空。
 
 use super::*;
-use crate::flow::order::first_check::{DealValues, FirstCheckConfig};
 use crate::flow::order::read_form::read_form_text;
 
 const FORM: &str = "\
@@ -73,6 +72,33 @@ fn 合えば人がすることだけ_違えば知らせの文も出す() {
     assert_eq!(ids(&d), ["check", "todo"]);
     assert!(d[0].warnings.iter().any(|w| w.contains("初月無料")));
     assert!(d[1].body_text.as_deref().unwrap().contains("見比べます"));
+}
+
+#[test]
+fn この商談の申込書だと言うのは違いも読み残しも無いときだけ() {
+    let sure = |text: &str, d: &DealValues| {
+        let form = read_form_text(text, &FormLabels::default());
+        all_match(&form, d, &FirstCheckConfig::default())
+    };
+    let ours = deal(1_476_000);
+    assert!(sure(FORM, &ours));
+    // 同じ会社に中身の違う契約がもう 1 件あり、その申込書が返って先に成約へ移った: 残った商談のものとは言わない
+    let other = DealValues {
+        plan: Some("架空の広告運用".into()),
+        amount: Some(300_000),
+        ..deal(0)
+    };
+    assert!(!sure(FORM, &other));
+    // 読み残し・取引の値が空
+    assert!(!sure(
+        &FORM.replace("12 か月\n", "12 か月 初月無料\n"),
+        &ours
+    ));
+    let empty = DealValues {
+        start: None,
+        ..ours.clone()
+    };
+    assert!(!sure(FORM, &empty));
 }
 
 #[test]

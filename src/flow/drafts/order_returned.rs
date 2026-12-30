@@ -17,11 +17,14 @@
 
 use super::first_check::{
     apply_others, apply_twins, check_draft, cloudsign, deal_only, find_by_id, find_form,
-    notice_text, whole_yen, Found, ORDER_PIPELINES,
+    notice_text, read_document, whole_yen, Found, ORDER_PIPELINES,
 };
 use super::settings::SettingSpec;
 use super::*;
-use crate::flow::order::first_check::{first_check, FirstCheckResult, Verdict};
+use crate::flow::order::cloudsign::CloudSignClient;
+use crate::flow::order::first_check::{
+    first_check, DealValues, FirstCheckConfig, FirstCheckResult, Verdict,
+};
 use crate::flow::order::read_form::{FormLabels, OrderForm};
 use crate::flow::order::{settings as order_settings, source};
 use crate::flow::FlowObjectType;
@@ -105,6 +108,36 @@ fn drafts(
     out
 }
 
+/// 取引の値。売上額が空なら金額で比べる (2 つ目は、金額を使ったか)
+pub(crate) fn values(p: &std::collections::BTreeMap<String, Option<String>>) -> (DealValues, bool) {
+    let mut deal = source::deal_values(p);
+    if deal.amount.is_some() {
+        return (deal, false);
+    }
+    deal.amount = whole_yen(p.get("amount").cloned().flatten().as_deref());
+    let used = deal.amount.is_some();
+    (deal, used)
+}
+
+/// この書類が、この取引の申込書だと確かめられるか。中身を読んで照らし、違いも読み残しも無いときだけ true (D127)。
+/// 読めないときは false (言い切らない)
+pub(crate) async fn confirms(
+    client: &CloudSignClient,
+    doc: &str,
+    deal: &DealValues,
+    ctx: &DraftCtx,
+) -> bool {
+    let labels: FormLabels = order_settings::read(ctx, &order_settings::FORM);
+    match read_document(client, doc, &labels, Ok(vec![])).await {
+        Found::Form { form, .. } => all_match(&form, deal, &order_settings::first_check(ctx)),
+        Found::None(_) => false,
+    }
+}
+
+fn all_match(form: &OrderForm, deal: &DealValues, cfg: &FirstCheckConfig) -> bool {
+    first_check(form, deal, cfg).verdict == Verdict::AllMatch
+}
+
 impl Drafter for OrderReturned {
     fn id(&self) -> &'static str {
         "order_returned"
@@ -133,17 +166,13 @@ impl Drafter for OrderReturned {
             let rec = hs
                 .get_object_fresh("deals", &task.object_id, &props)
                 .await?;
-            let mut deal = source::deal_values(&rec.properties);
+            let (deal, by_amount) = values(&rec.properties);
             let mut notes = Vec::new();
-            if deal.amount.is_none() {
-                let amount = rec.properties.get("amount").cloned().flatten();
-                deal.amount = whole_yen(amount.as_deref());
-                if deal.amount.is_some() {
-                    notes.push(
-                        "取引の売上額（sales_amount）が空なので、金額（amount）と比べています"
-                            .to_string(),
-                    );
-                }
+            if by_amount {
+                notes.push(
+                    "取引の売上額（sales_amount）が空なので、金額（amount）と比べています"
+                        .to_string(),
+                );
             }
             let labels: FormLabels = order_settings::read(ctx, &order_settings::FORM);
             let found = match (cloudsign(), doc_id(&task.key), deal.company.as_deref()) {

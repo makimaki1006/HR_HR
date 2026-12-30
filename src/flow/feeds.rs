@@ -4,7 +4,7 @@
 //! |---|---|---|
 //! | J22b 掲載中 0 件・J22c 7 日応募が無い | 案件管理の手元の控え (`tools::flow_feed`) | 周回ごと (HubSpot は読まない) |
 //! | J22d 定期 MTG の 2 営業日前 | MTG の前の知らせと同じ予定 (`tools::mtg_reminder`) | 営業日の朝 1 回 |
-//! | J13 申込書が返ってきた | CloudSign の締結済みの書類と、A ヨミの取引 | 営業日の朝 1 回 |
+//! | J13 申込書が返ってきた | CloudSign の締結済みの書類 (中身も読む) と、A ヨミの取引 | 営業日の朝 1 回 |
 //! | J16e 入金の期日を過ぎた | 経理の入金のシート (4-4 と同じ照らし) | 営業日の朝 1 回 |
 //! | J03c 二重に配られた会社 | HubSpot の担当が付いた取引と、その会社の取引 | 営業日の朝 1 回 |
 //!
@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 
 use super::detect::{jst, BusinessCalendar, FlowRecord, OwnerInfo, UNSURE};
 use super::drafts;
+use super::order::first_check::DealValues;
 use super::rules::{HoldingSpec, RecordSource};
 use super::worker::{Fed, FlowState};
 use crate::handlers::job_copy_live::deal_access;
@@ -129,7 +130,7 @@ async fn calculate(
     match source {
         RecordSource::NextMtg => next_mtg(cal).await,
         RecordSource::OverduePayments => overdue(state).await,
-        RecordSource::OrderReturned => order_returned(&hubspot(state)?).await,
+        RecordSource::OrderReturned => order_returned(state).await,
         RecordSource::DuplicateCompanies => {
             let today = Utc::now().with_timezone(&jst()).date_naive();
             let spec = flow.holding(state.audit.as_ref()).await;
@@ -391,9 +392,31 @@ fn mtg_record(d: &FeedDeal, day: NaiveDate, cal: &BusinessCalendar) -> FlowRecor
 
 /// 締結した申込書を、何日前まで見るか (仮。下書きが書類を探す範囲と同じ)
 const SIGNED_DAYS: i64 = 14;
+/// 1 つの商談で中身を読む書類の数 (新しい順。仮)
+const MAX_READ: usize = 3;
 
-/// A ヨミの商談のうち、締結した申込書が見つかったもの (会社名で当てる)
-async fn order_returned(hs: &HubSpotClient) -> Fed {
+/// 朝の計算で、下書きの部品と設定 (請求・申込書の読み方) を使うための材料
+async fn draft_ctx(state: &Arc<AppState>, hs: &HubSpotClient) -> Result<drafts::DraftCtx, String> {
+    let stored = match &state.audit {
+        Some(a) => (drafts::settings::load(a).await)
+            .map_err(|_| "下書きの設定を読めませんでした".to_string())?,
+        None => BTreeMap::new(),
+    };
+    Ok(drafts::DraftCtx {
+        state: state.clone(),
+        hubspot: Some(Arc::new(hs.clone())),
+        audit: state.audit.clone(),
+        now: Utc::now().with_timezone(&jst()),
+        actions: vec![],
+        records: vec![],
+        unread: false,
+        stored_settings: Arc::new(stored),
+    })
+}
+
+/// A ヨミの商談のうち、締結した申込書が見つかったもの (会社名で当て、書類の中身を読んで取引と照らす)
+async fn order_returned(state: &Arc<AppState>) -> Fed {
+    let hs = hubspot(state)?;
     let client = drafts::first_check::cloudsign().ok_or("CloudSign を読む鍵がありません")?;
     let from = (Utc::now() - chrono::Duration::days(SIGNED_DAYS)).to_rfc3339();
     let docs = drafts::first_check::signed_since(client, Some(from)).await?;
@@ -403,11 +426,23 @@ async fn order_returned(hs: &HubSpotClient) -> Fed {
     if docs.is_empty() {
         return Ok((vec![], vec![]));
     }
-    let deals = a_yomi_deals(hs).await?;
-    let (hits, notes) = match_orders(&docs, &deals);
-    let twins = twins(hs, &hits).await?;
-    let records = hits.iter().map(|h| h.record(&twins)).collect();
-    Ok((records, notes))
+    let deals = a_yomi_deals(&hs).await?;
+    let (mut hits, notes) = match_orders(&docs, &deals);
+    let twins = twins(&hs, &hits).await?;
+    let ctx = draft_ctx(state, &hs).await?;
+    for h in &mut hits {
+        // 同じ中身の取引がほかにあれば、書類を読んでも決められない
+        if twins.contains(&h.deal.deal.id) {
+            continue;
+        }
+        for (_, doc) in h.docs.iter().take(MAX_READ) {
+            if drafts::order_returned::confirms(client, doc, &h.deal.values, &ctx).await {
+                h.confirmed = Some(*doc);
+                break;
+            }
+        }
+    }
+    Ok((hits.iter().map(OrderHit::record).collect(), notes))
 }
 
 /// 契約の中身を比べる項目 (プラン・金額・開始日・期間)
@@ -424,6 +459,8 @@ struct OrderDeal {
     deal: FeedDeal,
     company: String,
     content: Content,
+    /// 申込書と照らす値
+    values: DealValues,
 }
 
 /// プラン・金額・開始日・期間。金額は売上額が空なら金額 (下書きの照らし方と同じ)
@@ -449,14 +486,21 @@ async fn a_yomi_deals(hs: &HubSpotClient) -> Result<Vec<OrderDeal>, String> {
         {"propertyName": "pipeline", "operator": "EQ", "value": SHODAN},
         {"propertyName": "dealstage", "operator": "EQ", "value": stage},
     ]);
-    let mut props = vec!["dealname", "company_name", "hubspot_owner_id"];
+    let mut props = vec!["dealname", "hubspot_owner_id"];
+    props.extend(super::order::source::DEAL_PROPERTIES);
     props.extend(CONTENT);
+    props.sort_unstable();
+    props.dedup();
     let rows = search_all(hs, filters, &props).await?;
     Ok(rows
         .iter()
         .map(|r| {
             let v = |k: &str| r["properties"][k].as_str().unwrap_or("").trim().to_string();
+            let own = (r["properties"].as_object().into_iter().flatten())
+                .map(|(k, v)| (k.clone(), v.as_str().map(String::from)))
+                .collect();
             OrderDeal {
+                values: drafts::order_returned::values(&own).0,
                 content: content(|k| r["properties"][k].as_str().unwrap_or("")),
                 deal: FeedDeal {
                     id: r["id"].as_str().unwrap_or("").into(),
@@ -475,42 +519,44 @@ async fn a_yomi_deals(hs: &HubSpotClient) -> Result<Vec<OrderDeal>, String> {
 /// 申込書が見つかった商談
 struct OrderHit<'a> {
     deal: &'a OrderDeal,
-    signed_at: DateTime<FixedOffset>,
-    doc: &'a str,
-    /// 同じ書類に当たった商談の数
+    /// 会社名が同じ申込書 (締結の時刻, ID)。新しい順
+    docs: Vec<(DateTime<FixedOffset>, &'a str)>,
+    /// 会社名が同じ A ヨミの商談の数
     rivals: usize,
+    /// 中身を読んで、この商談のものだと確かめられた書類
+    confirmed: Option<&'a str>,
 }
 
 impl OrderHit<'_> {
-    /// 書類の ID (`:doc:<ID>`) を付けるのは、この商談の書類だと言えるときだけ。同じ会社に中身の同じ取引が
-    /// ほかにあると、別の契約の書類で「一致」と出てしまうため
-    fn record(&self, twins: &BTreeSet<String>) -> FlowRecord {
+    /// 書類の ID (`:doc:<ID>`) を付けるのは、この商談の書類だと確かめられたときだけ。会社名だけで付けると、
+    /// 同じ会社の別の契約の書類で「返ってきた」と出てしまうため
+    fn record(&self) -> FlowRecord {
         let d = &self.deal.deal;
-        let sure = self.rivals == 1 && !twins.contains(&d.id);
-        let day = self.signed_at.format("%m/%d");
-        let check = match (sure, self.rivals) {
-            (true, _) => String::new(),
-            (_, 0 | 1) => "。この商談の申込書かを確かめる".to_string(),
-            (_, n) => format!("。同じ会社の商談が {n} 件あり、この商談の申込書かを確かめる"),
+        let doc = self.confirmed;
+        let signed = (self.docs.iter())
+            .find(|(_, id)| doc.is_none_or(|x| x == *id))
+            .map(|(at, _)| *at);
+        let day = signed.map(|t| t.format("%m/%d").to_string());
+        let day = day.unwrap_or_default();
+        let check = match (doc, self.rivals) {
+            (Some(_), _) => String::new(),
+            (None, 0 | 1) => "。この商談の申込書かを確かめる".to_string(),
+            (None, n) => format!("。同じ会社の商談が {n} 件あり、この商談の申込書かを確かめる"),
         };
         let title = format!("{}（申込書の締結 {day}{check}）", deal_name(d));
         let mut props = vec![
             (
                 RecordSource::OrderReturned.start_property(),
-                self.signed_at.to_rfc3339(),
+                signed.map(|t| t.to_rfc3339()).unwrap_or_default(),
             ),
             ("hubspot_owner_id", d.owner.clone()),
         ];
-        if !sure {
+        if doc.is_none() {
             // 返事を待つ行 (J10・J10c) は、この商談のものだと言えるときだけ消す (D127)
             props.push((UNSURE, "yes".into()));
         }
         FlowRecord {
-            key_suffix: if sure {
-                format!(":doc:{}", self.doc)
-            } else {
-                String::new()
-            },
+            key_suffix: doc.map(|x| format!(":doc:{x}")).unwrap_or_default(),
             ..record(&d.id, title, (&d.pipeline, &d.stage), &props)
         }
     }
@@ -540,20 +586,18 @@ fn match_orders<'a>(
             continue;
         };
         for deal in found.iter().copied() {
-            let hit = OrderHit {
+            let hit = best.entry(&deal.deal.id).or_insert_with(|| OrderHit {
                 deal,
-                signed_at,
-                doc: &doc.id,
-                rivals: found.len(),
-            };
-            // 送り直して 2 通あれば、新しい方
-            match best.get(deal.deal.id.as_str()) {
-                Some(old) if old.signed_at >= signed_at => {}
-                _ => {
-                    best.insert(&deal.deal.id, hit);
-                }
-            }
+                docs: vec![],
+                rivals: 0,
+                confirmed: None,
+            });
+            hit.docs.push((signed_at, doc.id.as_str()));
+            hit.rivals = hit.rivals.max(found.len());
         }
+    }
+    for hit in best.values_mut() {
+        hit.docs.sort_by(|a, b| b.cmp(a));
     }
     let mut notes = vec![];
     if undated > 0 {
@@ -622,21 +666,7 @@ const CHASE_ON: &str = "chase_on";
 /// 期日を過ぎて、D68・D93 の条件がそろった請求 (催促の案を出せるもの) だけ。取引ごとに業務管理部と CS の 2 つ
 async fn overdue(state: &Arc<AppState>) -> Fed {
     let hs = hubspot(state)?;
-    let stored = match &state.audit {
-        Some(a) => (drafts::settings::load(a).await)
-            .map_err(|_| "請求の設定を読めませんでした".to_string())?,
-        None => BTreeMap::new(),
-    };
-    let ctx = drafts::DraftCtx {
-        state: state.clone(),
-        hubspot: Some(Arc::new(hs.clone())),
-        audit: state.audit.clone(),
-        now: Utc::now().with_timezone(&jst()),
-        actions: vec![],
-        records: vec![],
-        unread: false,
-        stored_settings: Arc::new(stored),
-    };
+    let ctx = draft_ctx(state, &hs).await?;
     let sheet = drafts::payments::sheet().map_err(|e| e.0)?;
     let due = drafts::payments::overdue(&ctx, &sheet)
         .await
