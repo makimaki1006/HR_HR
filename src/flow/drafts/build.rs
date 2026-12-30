@@ -4,6 +4,7 @@
 //! - 作った直後に形を確かめる ([`check`])。外れた部品はエラーにし、書く・送る所を出さない
 //! - 単一インスタンス前提 (覚えているのはプロセス内だけ)
 
+use futures::FutureExt;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -247,7 +248,18 @@ impl Drafts {
                         .collect(),
                     ..Default::default()
                 };
-                match tokio::time::timeout(BUILD_LIMIT, d.build(task, dc)).await {
+                // 部品が落ちても (panic)、ほかの部品と、周回 (見張り役の全体) を止めない
+                let made = std::panic::AssertUnwindSafe(async { d.build(task, dc).await })
+                    .catch_unwind();
+                let made = tokio::time::timeout(BUILD_LIMIT, made).await.map(|r| {
+                    r.unwrap_or_else(|_| {
+                        tracing::error!(drafter = d.id(), "flow: 下書きを作る途中で落ちました");
+                        Err(DraftError(
+                            "下書きを作る途中で止まりました。続くときは管理者に知らせてください".into(),
+                        ))
+                    })
+                });
+                match made {
                     Ok(Ok(mut drafts)) => match check(task, &drafts) {
                         Ok(()) => {
                             for x in &mut drafts {

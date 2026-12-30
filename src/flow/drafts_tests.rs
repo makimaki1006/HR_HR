@@ -884,6 +884,7 @@ fn 記録を日付の元にした決まりが始まり_記録とステージで�
                 .into_iter()
                 .collect(),
             newer_company_deal: None,
+            weight: None,
         }];
         let own: Vec<FlowRecordValue> = date
             .map(|d| FlowRecordValue {
@@ -1388,6 +1389,54 @@ async fn 周回で作る下書きはhubspotの読み取りの上限で止め_残
     assert!(e.drafts.latest("TEST1-0").await.is_some());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn 部品が落ちてもその1件だけエラーにして_次の分を作る() {
+    let _sw = Switches::set(None).await;
+    let e = env().await;
+    let one = |key: &str, title: &str| FlowTask {
+        key: key.into(),
+        title: title.into(),
+        ..task(DEAL)
+    };
+    e.flow.set_tasks_for_test(vec![
+        one("TEST1-a", super::drafts::sample::PANIC_TITLE),
+        one("TEST1-b", "合成案件"),
+    ]);
+    let s = e.drafts.prebuild(&e.state, &e.flow).await;
+    assert_eq!((s.built, s.carried), (2, 0));
+    let a = e.drafts.latest("TEST1-a").await.unwrap();
+    assert!(a.groups[0]
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("途中で止まりました"));
+    assert!(a.groups[0].drafts.is_empty());
+    let b = e.drafts.latest("TEST1-b").await.unwrap();
+    assert_eq!(
+        (b.groups[0].error.as_ref(), b.groups[0].drafts.len()),
+        (None, 3)
+    );
+}
+
+#[test]
+fn 求人の記録は_今読んだ取引の分だけを調べる() {
+    let v = |deal: &str, kind: &str, sub: &str| super::records::FlowRecordValue {
+        deal_id: deal.into(),
+        kind: kind.into(),
+        sub_id: sub.into(),
+        value: "2026-12-16".into(),
+        by: String::new(),
+        at: String::new(),
+    };
+    let own = [
+        v("1", "prepublish_ok", "11"),
+        v("1", "first_mtg_date", ""),
+        v("2", "prepublish_ok", "21"),
+    ];
+    let got = super::records::listings_with_records(&own, &["1", "3"].into());
+    assert_eq!(got, [("1", ["11"].into())].into());
+}
+
 // ---------------------------------------------------------------------------
 // 期限に記録を使う・求人の全部に確認があるか
 // ---------------------------------------------------------------------------
@@ -1422,6 +1471,7 @@ fn 求人ごとの確認は対象の全部にそろったときだけ取引に�
         stage: String::new(),
         props: Default::default(),
         newer_company_deal: None,
+        weight: None,
     }];
     records::attach(&mut recs, &own, &Default::default());
     assert_eq!(recs[0].prop("record:prepublish_ok"), None);
