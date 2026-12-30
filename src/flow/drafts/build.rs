@@ -49,6 +49,8 @@ pub(super) struct Entry {
     ttl: Duration,
     /// 押してよい時間 (過ぎたら作り直してから押してもらう)
     act_ttl: Duration,
+    /// 作ったときの担当 (替わったら使い回さない)
+    assignee: Option<String>,
     pub body: FlowDraftResponse,
 }
 
@@ -217,7 +219,10 @@ impl Drafts {
     ) -> FlowDraftResponse {
         let slot = self.slot(&task.key);
         let mut entry = slot.lock().await;
-        if let Some(e) = entry.as_ref().filter(|e| !fresh && e.fresh()) {
+        if let Some(e) = entry
+            .as_ref()
+            .filter(|e| !fresh && e.fresh() && e.assignee == task.assignee_email)
+        {
             return e.body.clone();
         }
         let e = self.build(state, task, state.crm_hubspot()).await;
@@ -307,6 +312,7 @@ impl Drafts {
             } else {
                 normal
             },
+            assignee: task.assignee_email.clone(),
             body: FlowDraftResponse {
                 key: task.key.clone(),
                 built_at,
@@ -353,7 +359,7 @@ impl Drafts {
         for t in tasks {
             let at = match self.existing(&t.key) {
                 Some(s) => match s.lock().await.as_ref() {
-                    Some(e) if e.fresh() => continue,
+                    Some(e) if e.fresh() && e.assignee == t.assignee_email => continue,
                     Some(e) => Some(e.at),
                     None => None,
                 },

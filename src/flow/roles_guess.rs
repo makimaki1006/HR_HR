@@ -18,7 +18,7 @@ use chrono::{Duration, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::rules::KNOWN_ROLES;
+use super::rules::{known_role_key, role_key, KNOWN_ROLES};
 
 /// 候補の表に出す役割 (仕様の 3-2 の 7 つ)。
 pub const TARGET_ROLES: [&str; 7] = [
@@ -362,6 +362,8 @@ pub struct OrgRecords {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfirmedFact {
     pub role: String,
+    /// ユニット長だけ。ほかの役割は空
+    pub unit: String,
     pub email: String,
     /// 確かめた時点のチーム (チームの移動に印を付けるため)
     pub teams_at_decision: Vec<String>,
@@ -1181,9 +1183,11 @@ pub fn guess(input: &GuessInput) -> GuessOutput {
         let mine = rows
             .iter()
             .any(|r| r.role == c.role && trim(&r.email).to_lowercase() == email_l);
-        let others = rows
-            .iter()
-            .any(|r| r.role == c.role && trim(&r.email).to_lowercase() != email_l);
+        let others = rows.iter().any(|r| {
+            r.role == c.role
+                && (c.unit.is_empty() || trim(&r.unit) == c.unit)
+                && trim(&r.email).to_lowercase() != email_l
+        });
         if !mine && others {
             confirmed_issues.push(ConfirmedIssue {
                 role: c.role.clone(),
@@ -1256,20 +1260,22 @@ pub fn mark_changes(prev: &[CandidateRow], next: &mut GuessOutput) {
 /// 流れの見張り役 (1-1) の表示に使う「役割 → メールの候補」。
 ///
 /// - 確かめた役割・外した行・1-1 の役割の表に無い役割は入れない。
+/// - ユニット長はユニットごと (鍵は [`role_key`])。ユニットの分からない候補は入れない。
 /// - 同じ役割に複数の候補があるときは、確からしさ → 根拠の数 → メールの順で 1 人だけ選ぶ。
 pub fn candidate_map(
     rows: &[CandidateRow],
     confirmed: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
-    let mut best: BTreeMap<&str, &CandidateRow> = BTreeMap::new();
+    let mut best: BTreeMap<String, &CandidateRow> = BTreeMap::new();
     for r in rows {
         if r.dismissed || !r.confirmable {
             continue;
         }
-        if confirmed.get(&r.role).is_some_and(|e| !trim(e).is_empty()) {
+        let key = role_key(&r.role, &r.unit);
+        if !known_role_key(&key) || confirmed.get(&key).is_some_and(|e| !trim(e).is_empty()) {
             continue;
         }
-        let better = match best.get(r.role.as_str()) {
+        let better = match best.get(&key) {
             None => true,
             Some(cur) => {
                 (
@@ -1284,11 +1290,11 @@ pub fn candidate_map(
             }
         };
         if better {
-            best.insert(r.role.as_str(), r);
+            best.insert(key, r);
         }
     }
     best.into_iter()
-        .map(|(role, r)| (role.to_string(), r.email.clone()))
+        .map(|(key, r)| (key, r.email.clone()))
         .collect()
 }
 
@@ -1492,6 +1498,7 @@ mod tests {
             role: "SV".into(),
             email: "retired@example.com".into(),
             teams_at_decision: vec!["BPO_リクロジ".into()],
+            ..Default::default()
         }];
         let out = guess(&j);
         let issue = out
@@ -1721,7 +1728,7 @@ mod tests {
         assert!(row.confirmable);
         assert!(out.unfilled_roles.iter().all(|u| u.role != "ユニット長"));
         let map = candidate_map(&out.rows, &BTreeMap::new());
-        assert!(map.contains_key("ユニット長"));
+        assert!(map.contains_key("ユニット長:第1ユニット"));
     }
 
     #[test]
@@ -1759,11 +1766,13 @@ mod tests {
                 role: "SV".into(),
                 email: "bpo1@example.com".into(),
                 teams_at_decision: vec!["新規営業".into()],
+                ..Default::default()
             },
             ConfirmedFact {
                 role: "経理".into(),
                 email: "keiri@example.com".into(),
                 teams_at_decision: vec![],
+                ..Default::default()
             },
         ];
         let before = i.confirmed.clone();
@@ -1794,6 +1803,7 @@ mod tests {
             role: "SV".into(),
             email: "Leader@example.com".into(),
             teams_at_decision: vec!["BPO_リクロジ".into()],
+            ..Default::default()
         }];
         let out = guess(&i);
         assert!(

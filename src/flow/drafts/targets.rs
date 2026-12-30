@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{Datelike, Months, NaiveDate};
-use serde_json::{json, Value};
+use serde_json::json;
 
 use super::settings::SettingSpec;
 use super::switch::Switch;

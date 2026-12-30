@@ -8,7 +8,7 @@
 //! - 範囲より前の件数は 6 時間おきに Search の total だけで数え、`problems` に出す
 //! - 単一インスタンス前提 (一覧・「済み」の印の写しはプロセス内)
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,8 @@ use super::detect::{detect, jst, sort_tasks, BusinessCalendar, DetectCtx, FlowRe
 use super::read::{self, ReadStats};
 use super::records::{self, FlowRecordValue};
 use super::rules::{
-    parse_confirmed_roles, resolve, Aggregate, FlowConfig, Pipelines, ResolvedRule, RuleKind,
+    parse_confirmed_roles, resolve, role_key, split_role_key, Aggregate, FlowConfig, Pipelines,
+    ResolvedRule, RuleKind, UNIT_LEAD,
 };
 use super::{FlowTask, FlowTasksResponse};
 use crate::audit::AuditDb;
@@ -49,6 +50,8 @@ const OWNER_MAX_AGE: Duration = Duration::from_secs(90 * 60);
 pub const SETTINGS_KEY: &str = "config";
 /// 担当の対応表 (3-2) が確かめた役割を入れる鍵 (JSON: 役割名 → メール)
 pub const ROLES_KEY: &str = "roles";
+/// 1on1 のユニットの設定 (下書きの設定 `one_on_one_units`)
+const UNITS_KEY: &str = "draft:one_on_one_units";
 
 /// `FLOW_ENABLED` が `1` / `true` / `on` / `yes` か
 /// `now` から見た経過時間 (時計が戻ったときは 0)。周回の時刻を引数で受けるので、試験でも同じに動く
@@ -82,6 +85,8 @@ pub struct StoredSettings {
     pub confirmed_roles: Option<BTreeMap<String, String>>,
     /// 鍵 `roles` があるが読めなかった (決まりの表の roles を使っている)
     pub roles_unreadable: bool,
+    /// 名前の分かっているユニット (1on1 の設定と、担当の対応表の候補から)
+    pub units: BTreeSet<String>,
 }
 
 /// 決まり 1 つの最後に読めた記録
@@ -266,6 +271,22 @@ impl FlowState {
             cfg.roles.insert(role.clone(), email.trim().to_string());
         }
         cfg
+    }
+
+    /// 今このユニットのユニット長 (見せる直前に確かめるので、覚えている値でなく保存された値を読む)。
+    /// 読めなければ None (見せない側に倒す)
+    pub async fn unit_lead_now(&self, audit: Option<&AuditDb>, unit: &str) -> Option<String> {
+        let s = match audit.cloned() {
+            Some(a) => tokio::task::spawn_blocking(move || load_settings(&a))
+                .await
+                .ok()
+                .flatten()?,
+            None => self.settings(None).await,
+        };
+        if s.unreadable || s.roles_unreadable {
+            return None;
+        }
+        Self::effective(&s).roles.remove(&role_key(UNIT_LEAD, unit))
     }
 
     /// 今のパイプライン定義 (保存の前の検査に使う)
@@ -907,8 +928,13 @@ fn load_settings(audit: &AuditDb) -> Option<StoredSettings> {
     let rows = audit
         .turso()
         .query(
-            "SELECT key, value, updated_by, updated_at FROM flow_settings WHERE key IN (?1, ?2)",
-            &[&SETTINGS_KEY, &ROLES_KEY],
+            "SELECT key, value, updated_by, updated_at FROM flow_settings WHERE key IN (?1, ?2, ?3, ?4)",
+            &[
+                &SETTINGS_KEY,
+                &ROLES_KEY,
+                &super::roles::KEY_ROLE_CANDIDATES,
+                &UNITS_KEY,
+            ],
         )
         .ok()?;
     let mut out = StoredSettings::default();
@@ -934,10 +960,54 @@ fn load_settings(audit: &AuditDb) -> Option<StoredSettings> {
                     out.roles_unreadable = true;
                 }
             },
+            UNITS_KEY => out
+                .units
+                .extend(super::drafts::one_on_one::unit_names(&s("value"))),
+            super::roles::KEY_ROLE_CANDIDATES => {
+                let m: BTreeMap<String, String> =
+                    serde_json::from_str(&s("value")).unwrap_or_default();
+                out.units.extend(
+                    m.keys()
+                        .map(|k| split_role_key(k).1.trim().to_string())
+                        .filter(|u| !u.is_empty()),
+                );
+            }
             _ => {}
         }
     }
     Some(out)
+}
+
+/// ユニット長をまだ確かめていないユニットの知らせ (管理者にだけ出す)
+pub fn unconfirmed_units(s: &StoredSettings) -> Vec<String> {
+    let cfg = FlowState::effective(s);
+    let Some(rule) = cfg.rules.iter().find(|r| r.enabled && r.for_unit_leads()) else {
+        return vec![];
+    };
+    let led: HashSet<&str> = cfg
+        .roles
+        .iter()
+        .filter(|(_, email)| !email.trim().is_empty())
+        .map(|(k, _)| split_role_key(k).1)
+        .filter(|u| !u.is_empty())
+        .collect();
+    let how = "担当の対応表で確かめると出ます";
+    if led.is_empty() && s.units.is_empty() {
+        return vec![format!(
+            "「{}」: ユニット長が未確認です（{how}）",
+            rule.label
+        )];
+    }
+    s.units
+        .iter()
+        .filter(|u| !led.contains(u.as_str()))
+        .map(|u| {
+            format!(
+                "「{}」: ユニット「{u}」のユニット長が未確認です（{how}）",
+                rule.label
+            )
+        })
+        .collect()
 }
 
 /// 設定を保存する (管理者だけ。書き込みはこのときだけ)

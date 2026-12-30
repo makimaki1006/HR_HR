@@ -5,9 +5,9 @@
 //! - 読めない材料は「材料が無い」と出し、推測しない。人の順位は作らない (名前の順に並べる)
 //!
 //! ## だれに見せるか
-//! 担当 (= ユニット長) と管理者だけ。「だれがどのユニットの人か」は設定 `one_on_one_units` で持ち、
-//! **この「やること」の担当が、確かめたユニット長で、設定の `lead` と同じ人のときだけ、そのユニットの人の分を作る**。
-//! 候補の人・オーナーに回った分では、1 人分も作らない。
+//! 本人のユニット長と管理者だけ。ユニット長は担当の対応表 (3-2) でユニットごとに 1 人を確かめ、
+//! 「やること」もユニットごとに 1 つ出る。メンバーは設定 `one_on_one_units` で持つ。
+//! 見せる直前に、今の役割でそのユニットのユニット長かを確かめる (`access`)。
 //!
 //! ## AI のまとめ (`FLOW_ONE_ON_ONE_AI`。既定は off)
 //! `auto` のときだけ、1 人 1 回 MiniMax に「話すとよいこと」を 3 つまで書かせる。名前・電話などは伏せて渡す。
@@ -28,7 +28,7 @@ use crate::crm::talk_review::judge::MiniMaxJudge;
 use crate::crm::talk_review::lang::find_foreign;
 use crate::crm::talk_review::routes::judged_calls_of;
 use crate::crm::talk_review::store::{blocking, ReviewRow};
-use crate::flow::detect::{jst, parse_hubspot_time, OwnerInfo};
+use crate::flow::detect::{jst, parse_hubspot_time, unit_of_key, OwnerInfo};
 use crate::flow::read::{read_owners, ReadStats};
 use crate::flow::AssigneeSource;
 use crate::handlers::job_copy_live::applicant_reasons::mask_personal_details;
@@ -48,7 +48,7 @@ const MAX_MEETINGS: usize = 100;
 
 pub static UNITS: SettingSpec = SettingSpec {
     key: "one_on_one_units",
-    label: "1on1 のユニット（ユニット長とメンバーのメール）",
+    label: "1on1 のユニットのメンバー（ユニットの名前は、担当の対応表のユニット長と同じにする）",
     default: || json!([]),
     check: |v| parse_units(v).map(drop),
 };
@@ -57,7 +57,6 @@ pub static UNITS: SettingSpec = SettingSpec {
 #[serde(deny_unknown_fields)]
 struct Unit {
     unit: String,
-    lead: String,
     members: Vec<String>,
 }
 
@@ -65,16 +64,15 @@ fn same(a: &str, b: &str) -> bool {
     !a.trim().is_empty() && a.trim().eq_ignore_ascii_case(b.trim())
 }
 
-/// `[{"unit": "…", "lead": "メール", "members": ["メール", …]}]`。同じ人は 1 つのユニットにだけ入れられる
+/// `[{"unit": "…", "members": ["メール", …]}]`。同じ人は 1 つのユニットにだけ入れられる
 fn parse_units(v: &Value) -> Result<Vec<Unit>, String> {
-    let units: Vec<Unit> = serde_json::from_value(v.clone()).map_err(|_| {
-        "[{\"unit\": 名前, \"lead\": ユニット長のメール, \"members\": [メール]}] の形にしてください"
-            .to_string()
-    })?;
+    let units: Vec<Unit> = serde_json::from_value(v.clone())
+        .map_err(|_| "[{\"unit\": 名前, \"members\": [メール]}] の形にしてください".to_string())?;
     let mut seen = std::collections::BTreeSet::new();
+    let mut names = std::collections::BTreeSet::new();
     for u in &units {
-        if u.unit.trim().is_empty() || !u.lead.contains('@') {
-            return Err("ユニットの名前と、ユニット長のメールを入れてください".into());
+        if u.unit.trim().is_empty() || !names.insert(u.unit.trim()) {
+            return Err("ユニットの名前が空か、重なっています".into());
         }
         for m in &u.members {
             if !m.contains('@') {
@@ -86,6 +84,17 @@ fn parse_units(v: &Value) -> Result<Vec<Unit>, String> {
         }
     }
     Ok(units)
+}
+
+/// 保存された設定に入っているユニットの名前
+pub(crate) fn unit_names(json: &str) -> Vec<String> {
+    serde_json::from_str(json)
+        .ok()
+        .and_then(|v| parse_units(&v).ok())
+        .into_iter()
+        .flatten()
+        .map(|u| u.unit.trim().to_string())
+        .collect()
 }
 
 /// この「やること」の回の日から (前の週の初日, 見る週の初日, 回の日)。週は回の日の前の 7 日間
@@ -556,8 +565,8 @@ impl Drafter for OneOnOne {
             let w = window(&task.key)
                 .ok_or_else(|| DraftError("このやることの日付を読めません".into()))?;
             // 確かめたユニット長の分だけ (候補・fallback に回った分では作らない)
-            let lead = match task.assignee_email.as_deref() {
-                Some(e) if task.assignee_source == AssigneeSource::Confirmed => e,
+            let unit = match unit_of_key(&task.junction, &task.key) {
+                Some(u) if task.assignee_source == AssigneeSource::Confirmed => u,
                 _ => {
                     return Ok(nothing(
                         "ユニット長がまだ確かめられていないため、作っていません。管理画面の担当の対応表で確かめてください",
@@ -565,12 +574,15 @@ impl Drafter for OneOnOne {
                 }
             };
             let units = parse_units(&ctx.setting(&UNITS)).map_err(DraftError)?;
-            let mine: Vec<&Unit> = units.iter().filter(|u| same(&u.lead, lead)).collect();
-            let emails: Vec<&String> = mine.iter().flat_map(|u| &u.members).collect();
+            let emails: Vec<&String> = units
+                .iter()
+                .filter(|u| u.unit.trim() == unit)
+                .flat_map(|u| &u.members)
+                .collect();
             if emails.is_empty() {
-                return Ok(nothing(
-                    "このユニット長のユニットの人が、設定（one_on_one_units）に入っていないため、作っていません",
-                ));
+                return Ok(nothing(&format!(
+                    "ユニット「{unit}」の人が、設定（one_on_one_units）に入っていないため、作っていません"
+                )));
             }
 
             let hs = ctx.hubspot()?;
@@ -657,13 +669,7 @@ impl Drafter for OneOnOne {
                 futures::future::join_all(people.iter().map(|m| ai_text(&task.key, m, mode))).await;
             let mut out = vec![FlowDraft {
                 id: "unit".into(),
-                title: format!(
-                    "1on1 の材料（{}）",
-                    mine.iter()
-                        .map(|u| u.unit.as_str())
-                        .collect::<Vec<_>>()
-                        .join("・")
-                ),
+                title: format!("1on1 の材料（{unit}）"),
                 body_text: Some(format!(
                     "{}〜{} の 1 週。1 人 1 枚、名前の順です。\n本人のユニット長と管理者だけが見られます。",
                     from.format("%Y/%m/%d"),
@@ -702,7 +708,7 @@ mod tests {
     use crate::flow::FlowObjectType;
     use axum::{routing::any, Json, Router};
 
-    const KEY: &str = "J05b:cal:2026-12-18";
+    const KEY: &str = "J05b:cal:第1:2026-12-18";
 
     fn task(source: AssigneeSource) -> FlowTask {
         FlowTask {
@@ -783,9 +789,9 @@ mod tests {
         c.stored_settings = Arc::new(BTreeMap::from([(
             UNITS.key.to_string(),
             json!([
-                {"unit": "第1", "lead": "lead1@example.com",
+                {"unit": "第1",
                  "members": ["b@example.com", "a@example.com", "gone@example.com"]},
-                {"unit": "第2", "lead": "lead2@example.com", "members": ["c@example.com"]}
+                {"unit": "第2", "members": ["c@example.com"]}
             ]),
         )]));
         c
@@ -888,12 +894,13 @@ mod tests {
             (d("2026-12-04"), d("2026-12-11"), d("2026-12-18"))
         );
         assert!(parse_units(&json!([])).is_ok());
-        assert!(parse_units(&json!([{"unit": "a", "lead": "l", "members": []}])).is_err());
+        assert!(parse_units(&json!([{"unit": " ", "members": []}])).is_err());
         assert!(parse_units(&json!([
-            {"unit": "a", "lead": "l@example.com", "members": ["x@example.com"]},
-            {"unit": "b", "lead": "m@example.com", "members": ["X@example.com"]}
+            {"unit": "a", "members": ["x@example.com"]},
+            {"unit": "b", "members": ["X@example.com"]}
         ]))
         .is_err());
+        assert_eq!(unit_names(r#"[{"unit": "第1", "members": []}]"#), ["第1"]);
         let got = accept(
             &json!({"topics": ["架電が 120 件に増えた理由を聞く", "150 件を目標にする", "请确认日期", ""]}),
             "架電: 前の週 100、この週 120",

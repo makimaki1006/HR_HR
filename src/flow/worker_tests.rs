@@ -674,6 +674,21 @@ async fn apiはテスターと管理者だけ_担当で絞れて済みを押せ�
     assert_eq!(v["enabled"], true);
     let all = v["tasks"].as_array().unwrap().len();
     assert!(all >= 3, "{v}");
+    // ユニット長が未確認なことは、管理者にだけ出す
+    let unconfirmed = |v: &Value| v["problems"].to_string().contains("ユニット長が未確認");
+    assert!(!unconfirmed(&v), "{v}");
+    let admin = login(&app, ADMIN).await;
+    let (_, v) = call(&app, "GET", "/api/flow/tasks", Some(&admin), false, "").await;
+    assert!(unconfirmed(&v), "{v}");
+    let mut s = StoredSettings {
+        config: Some(config()),
+        units: ["第1".to_string(), "第2".to_string()].into(),
+        ..Default::default()
+    };
+    s.confirmed_roles = Some([("ユニット長:第1".to_string(), "l@example.com".to_string())].into());
+    let p = super::worker::unconfirmed_units(&s);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(p[0].contains("ユニット「第2」"));
     // 担当者で絞る (J10 は業務管理部 = ops@example.com)
     let (_, v) = call(
         &app,

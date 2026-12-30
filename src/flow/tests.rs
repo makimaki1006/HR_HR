@@ -1344,8 +1344,49 @@ fn any_ofとowner_in_teamの形の検査() {
 }
 
 #[test]
+fn ユニット長の決まりは確かめたユニットごとに1つ出る() {
+    let mut run = Run::new();
+    // だれも確かめていなければ出さない
+    assert!(run.run("J05b", &[]).tasks.is_empty());
+    for (k, v) in [
+        ("ユニット長:第1", "lead1@example.com"),
+        ("ユニット長:第2", "lead2@example.com"),
+        ("ユニット長:第3", ""),
+    ] {
+        run.cfg.roles.insert(k.into(), v.into());
+    }
+    let tasks = run.run("J05b", &[]).tasks;
+    let got: Vec<_> = tasks
+        .iter()
+        .map(|t| {
+            (
+                super::detect::unit_of_key("J05b", &t.key).unwrap(),
+                t.assignee_email.as_deref().unwrap(),
+                t.assignee_source,
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("第1", "lead1@example.com", super::AssigneeSource::Confirmed),
+            ("第2", "lead2@example.com", super::AssigneeSource::Confirmed),
+        ]
+    );
+    assert!(tasks[0].title.contains("第1"));
+    // 済みの印はユニットごと
+    run.done.insert(tasks[0].key.clone());
+    assert_eq!(run.run("J05b", &[]).tasks.len(), 1);
+    assert_eq!(
+        super::detect::unit_of_key("J01b", "J01b:cal:2026-12-28"),
+        None
+    );
+}
+
+#[test]
 fn 確かめた役割の形の検査() {
-    let m = parse_confirmed_roles(r#"{"SV":"sv2@example.com","ユニット長":""}"#).unwrap();
+    let m = parse_confirmed_roles(r#"{"SV":"sv2@example.com","ユニット長:第1":""}"#).unwrap();
+    assert!(parse_confirmed_roles(r#"{"ユニット長":"a@example.com"}"#).is_err());
     assert_eq!(m.get("SV").map(String::as_str), Some("sv2@example.com"));
     assert!(parse_confirmed_roles(r#"{"部長":"a@example.com"}"#).is_err());
     assert!(parse_confirmed_roles(r#"{"SV":"アドレスでない"}"#).is_err());
