@@ -289,7 +289,7 @@ pub fn draft_of(answer: &similar::SimilarAnswer, task: &FlowTask, cfg: &Forecast
     }
     FlowDraft {
         body_text: Some(format!(
-            "応募数の見込み：{:.1}〜{:.1} 件（真ん中 {:.1} 件）\n根拠：会社 {}・求人 {}（掲載 {} 週の実績）",
+            "応募数の見込み：{:.1}〜{:.1} 件（真ん中 {:.1} 件）\n根拠：会社 {}・求人 {}（掲載 {}の実績）",
             b.low,
             b.high,
             b.mid,
@@ -450,6 +450,7 @@ mod tests {
     }
 
     /// 会社 4 社・求人 4 件（各 10 週）。応募は会社ごとに 2・4・6・8 件。
+    /// 会社ごとの値（4 週間あたり）は 0.8・1.6・2.4・3.2 件。
     fn answer(enough: bool) -> similar::SimilarAnswer {
         similar::SimilarAnswer {
             enough,
@@ -506,7 +507,9 @@ mod tests {
     fn 見込みは幅と根拠の数で出し会社名は出さない() {
         let draft = draft_of(&answer(true), &task(), &cfg());
         let body = draft.body_text.clone().unwrap();
-        assert!(body.contains("3.5〜6.5 件（真ん中 5.0 件）"), "{body}");
+        // 0.8・1.6・2.4・3.2 の 25% と 75% の位置
+        assert!(body.contains("1.4〜2.6 件（真ん中 2.0 件）"), "{body}");
+        assert!(body.contains("掲載 40 週の実績"), "{body}");
         assert!(body.contains("会社 4 社・求人 4 件"), "{body}");
         // 過去の実績の会社名は出さない
         for name in ["合成会社ア", "合成会社イ", "合成会社ウ", "合成会社エ"] {
@@ -586,7 +589,7 @@ mod tests {
         c.high_pct = 100.0;
         let draft = draft_of(&answer(true), &task(), &c);
         let body = draft.body_text.clone().unwrap();
-        assert!(body.contains("2.0〜8.0 件（真ん中 5.0 件）"), "{body}");
+        assert!(body.contains("0.8〜3.2 件（真ん中 2.0 件）"), "{body}");
     }
 
     #[test]

@@ -385,7 +385,7 @@ mod tests {
 
     #[test]
     fn 休みを数えない() {
-        // 12/11（金）の期限を 12/14（月）に見た: 12・14 の 2 営業日（土日は数えない）
+        // 12/11（金）の期限を 12/16（水）に見た: 14・15・16 の 3 営業日（土日の 12・13 は数えない）
         let cal = BusinessCalendar::default();
         let assignees = BTreeMap::new();
         let tasks = tasks_from(
@@ -395,6 +395,6 @@ mod tests {
             })],
             &ctx(&cal, &assignees),
         );
-        assert_eq!(tasks[0].overdue_days, 2);
+        assert_eq!(tasks[0].overdue_days, 3);
     }
 }
