@@ -2,10 +2,12 @@
 //
 // 工程の順は「つなぎ目の番号」（J01〜J25 と J15b）から決める。番号ごとにどの工程へ入れるかは
 // 1-1 の決まりの表と同じ番号で割り当てた。表に無い番号（J26・J27 など）や、こちらが知らない
-// 番号は最後の「そのほか」に出す。行は落とさない。
+// 番号は最後の「そのほか」に出す。行は落とさない。期限切れと今日の分は、工程によらず一番上にまとめる。
 import type { FlowTask } from "../../generated/FlowTask";
+import type { FlowTasksResponse } from "../../generated/FlowTasksResponse";
 
 export type StageId =
+  | "now"
   | "list"
   | "call"
   | "apo"
@@ -215,6 +217,73 @@ export function groupTasks(tasks: readonly FlowTask[], today: string): TaskGroup
   return groups;
 }
 
+/**
+ * 画面に並べる順: 期限切れと今日の分を一番上に 1 つにまとめ、残りを工程の順に並べる。
+ * 期限切れも今日の分も無ければ、工程だけ。
+ */
+export function arrangeTasks(tasks: readonly FlowTask[], today: string): TaskGroup[] {
+  const now = tasks
+    .filter((task) => bucketOf(task, today) !== "later")
+    .sort((a, b) => compareTasks(a, b, today));
+  const later = groupTasks(
+    tasks.filter((task) => bucketOf(task, today) === "later"),
+    today,
+  );
+  if (now.length === 0) return later;
+  const { overdue, today: due } = summarize(now, today);
+  return [
+    { stage: "now", label: "期限切れと今日の分", tasks: now, overdue, today: due },
+    ...later,
+  ];
+}
+
+/** 件数だけの行（中に入っている取引を、開いて並べられる）か。key の形は見張り役が決めている。 */
+export function hasMembers(task: FlowTask): boolean {
+  return task.count !== null && /:(owner|holding):/.test(task.key);
+}
+
+const CRM_TOP = "/app/crm";
+
+/** 取引を画面で開く URL。決まりの表の URL が CRM の入口だけなら、その取引を開いた形にする。 */
+export function dealAppUrl(appUrl: string | null, dealId: string): string {
+  return appUrl === null || appUrl === CRM_TOP
+    ? `${CRM_TOP}?deal=${encodeURIComponent(dealId)}`
+    : appUrl;
+}
+
+/** 行の「開く」の行き先。取引が 1 件に決まる行は、その取引を開く。 */
+export function taskAppUrl(task: FlowTask): string | null {
+  const one = task.object_type === "deal" && /^\d{1,20}$/.test(task.object_id);
+  return one && task.app_url === CRM_TOP ? dealAppUrl(task.app_url, task.object_id) : task.app_url;
+}
+
+/** 担当 1 人（管理者の「全員」を人で絞る欄）。 */
+export interface Person {
+  /** メール。担当が無い行は空 */
+  email: string;
+  name: string;
+  rows: number;
+}
+
+/** 行を持っている人を、名前の順に（担当が無い行は最後）。 */
+export function peopleOf(tasks: readonly FlowTask[]): Person[] {
+  const byEmail = new Map<string, Person>();
+  for (const task of tasks) {
+    const email = task.assignee_email ?? "";
+    const person = byEmail.get(email) ?? {
+      email,
+      name: task.assignee_name ?? (email === "" ? "担当なし" : email),
+      rows: 0,
+    };
+    person.rows += 1;
+    byEmail.set(email, person);
+  }
+  return [...byEmail.values()].sort(
+    (a, b) =>
+      Number(a.email === "") - Number(b.email === "") || a.name.localeCompare(b.name, "ja"),
+  );
+}
+
 /** 同じ人・同じ番号の行がこの数を超えたら、1 行にたたむ（朝の知らせも同じ数）。 */
 export const FOLD_OVER = 5;
 
@@ -297,6 +366,7 @@ export interface CarriedGroup {
   key: string;
   junction: string;
   label: string;
+  /** 担当の名前。決まりごとにまとめたときは「3 人」のような人数 */
   assignee: string;
   /** 件数（まとめた行は中の件数を足す） */
   count: number;
@@ -305,13 +375,16 @@ export interface CarriedGroup {
 
 /**
  * 応答の `carried`（動かし始める前から残っているもの）を、決まりごと・担当ごとの 1 行にまとめる。
+ * `byPerson` が false なら、担当を分けずに決まりごとの 1 行にする（管理者の「全員」）。
  * 工程の順・番号の順に並べ、行は落とさない。
  */
-export function groupCarried(carried: readonly FlowTask[]): CarriedGroup[] {
+export function groupCarried(carried: readonly FlowTask[], byPerson = true): CarriedGroup[] {
   const byKey = new Map<string, CarriedGroup>();
   for (const task of carried) {
     const assignee = task.assignee_name ?? task.assignee_email ?? "担当が決まっていない";
-    const key = `${task.junction}\u0000${task.assignee_email ?? ""}`;
+    const key = byPerson
+      ? `${task.junction}\u0000${task.assignee_email ?? ""}`
+      : task.junction;
     const group = byKey.get(key) ?? {
       key,
       junction: task.junction,
@@ -324,6 +397,14 @@ export function groupCarried(carried: readonly FlowTask[]): CarriedGroup[] {
     group.tasks.push(task);
     byKey.set(key, group);
   }
+  if (!byPerson) {
+    for (const group of byKey.values()) {
+      group.assignee = `${String(peopleOf(group.tasks).length)} 人`;
+      group.tasks.sort((a, b) =>
+        (a.assignee_name ?? "").localeCompare(b.assignee_name ?? "", "ja"),
+      );
+    }
+  }
   const stageRank = (junction: string) => STAGES.findIndex((s) => s.id === stageOf(junction));
   return [...byKey.values()].sort(
     (a, b) =>
@@ -331,4 +412,31 @@ export function groupCarried(carried: readonly FlowTask[]): CarriedGroup[] {
       junctionRank(a.junction) - junctionRank(b.junction) ||
       a.assignee.localeCompare(b.assignee, "ja"),
   );
+}
+
+/** 読めたうえで書いている注意。確かめられていないものには数えない。 */
+const CONFIRMED_NOTES = [
+  /日より前から止まっている取引が .*件あります/,
+  /日を過ぎた(取引|応募)が .*件あります/,
+  /期限の新しい欄が無い/,
+  /作成日から数えています/,
+  /保存された決まりの表が読めないので/,
+  /「済み」の印をまだ読めていません/,
+];
+
+/**
+ * まだ確かめられていないものの種類の数。注意書きの見出し（「…」:）ごとに 1 つと数える。
+ * `unread_rules` には、アプリの中の計算から受け取る決まりと、担当ごとの件数の決まりが入らないので、注意書きも見る。
+ * 知らない書き方の注意は、確かめられていない側に数える（「やることはありません」と言い切らないため）。
+ */
+export function unconfirmedKinds({
+  problems,
+  unread_rules,
+}: Pick<FlowTasksResponse, "problems" | "unread_rules">): number {
+  const kinds = new Set(
+    problems
+      .filter((problem) => !CONFIRMED_NOTES.some((note) => note.test(problem)))
+      .map((problem) => /^「(.+?)」:/.exec(problem)?.[1] ?? problem),
+  );
+  return Math.max(kinds.size, unread_rules);
 }

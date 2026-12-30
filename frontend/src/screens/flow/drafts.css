@@ -29,3 +29,6 @@
 .flow-records input, .flow-records textarea { max-width: 420px; }
 .flow-records p, .flow-records form { margin: 0 0 8px; }
 .flow-records p > button { margin-top: 6px; }
+.flow-ok-list { margin: 0; padding: 0; list-style: none; }
+.flow-ok-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 6px 0; overflow-wrap: anywhere; }
+.flow-ok-list li > span { flex: 1 1 200px; min-width: 0; }
