@@ -1216,7 +1216,7 @@ mod tests {
         assert_eq!(w.property, "hubspot_owner_id");
         assert_eq!(w.from.as_deref(), Some("301"));
         assert_eq!(w.to, "102");
-        assert_eq!(w.to_text.as_deref(), Some("担当 fs2"));
+        assert_eq!(w.to_text.as_deref(), Some("fs2 担当"));
         assert_eq!(
             owner.switch.as_ref().map(|s| s.mode),
             Some(FlowSwitchMode::Off)

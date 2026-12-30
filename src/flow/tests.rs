@@ -1106,7 +1106,8 @@ fn 応答の形はjsonで仕様のとおり() {
     assert_eq!(got, want);
     assert_eq!(v["tasks"][0]["object_type"], "deal");
     assert_eq!(v["tasks"][0]["assignee_source"], "confirmed");
-    assert_eq!(v["tasks"][0]["has_draft"], false);
+    // J06 には 2-2 の下書きの部品が登録されているので true
+    assert_eq!(v["tasks"][0]["has_draft"], true);
     assert_eq!(v["tasks"][0]["count"], serde_json::Value::Null);
     let mut top: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     top.sort();
