@@ -34,6 +34,11 @@ function fromText(w: WouldWrite): string {
   return w.from_text ?? w.from ?? EMPTY;
 }
 
+/** 出すものがある部品か。下書きを作らなかった部品は、見出しだけ残さない。 */
+export function hasContent(g: FlowDraftGroup): boolean {
+  return g.error !== null || g.drafts.length > 0 || g.hidden_drafts > 0 || g.actions.length > 0;
+}
+
 /** 開いてよいリンクだけにする（https と社内の画面）。 */
 export function safeHref(url: string | null): string | null {
   if (url === null) return null;

@@ -96,6 +96,11 @@ mod list_segments;
 pub(super) use list_segments::get_list_segments;
 pub use list_segments::ListSegmentsResponse;
 
+#[path = "winback_queue.rs"]
+mod winback_queue;
+pub(super) use winback_queue::get_winback_list;
+pub use winback_queue::{CallQueueWinback, WinbackListResponse, WinbackSummary};
+
 pub const DEFAULT_LIMIT: u32 = 25;
 pub const MAX_LIMIT: u32 = 50;
 pub const MAX_Q_CHARS: usize = 100;
@@ -148,6 +153,8 @@ pub struct CallQueueState {
     breakdowns: stage_breakdown::BreakdownStore,
     /// リストの母数 (2 つのパイプラインの取引。1 時間)
     segments: list_segments::SegmentStore,
+    /// 「再契約の先」の一覧の 1 ページ (60 秒)。キーは (今日, after)
+    winback: TtlCache<(i64, u32), Arc<WinbackListResponse>>,
 }
 
 impl CallQueueState {
@@ -174,6 +181,7 @@ impl CallQueueState {
             labels_refreshing: RefreshGate::new(),
             breakdowns: stage_breakdown::BreakdownStore::new(),
             segments: list_segments::SegmentStore::new(),
+            winback: TtlCache::new(winback_queue::WINBACK_TTL, winback_queue::WINBACK_MAX),
         }
     }
 
@@ -249,6 +257,7 @@ impl CallQueueState {
     pub(super) fn invalidate_pages(&self) {
         self.pages.clear();
         self.counts.clear();
+        self.winback.clear();
     }
 
     /// パイプライン定義が有効期間の終わり近く (残り 20% 未満) なら true (先読みの対象)
@@ -436,6 +445,10 @@ pub struct CallQueueItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub contact_score: Option<super::call_rank::ContactScore>,
+    /// 「再契約の先」の一覧のときだけ付く (`winback_queue.rs`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub winback: Option<CallQueueWinback>,
 }
 
 /// 行に添える項目 1 つ分の値
@@ -496,6 +509,10 @@ pub struct CallQueuePartial {
     /// 選んだパイプラインにあって、架電キューの表に無いステージの数 (後から HubSpot に追加されたもの)。
     /// 架電対象外として扱い、検索しない。ステージ名を読めなかったときは 0
     pub unknown_stages: u32,
+    /// 「再契約の先」の一覧のときだけ付く (`winback_queue.rs`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub winback: Option<WinbackSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -1791,6 +1808,7 @@ fn build_item_for_scope(
         },
         // 点順の並び (`sort=contact_score_desc`) のときだけ、点を付けてから入れる
         contact_score: None,
+        winback: None,
     })
 }
 

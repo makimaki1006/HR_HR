@@ -15,7 +15,7 @@
 use chrono::NaiveDate;
 
 use super::super::records::PREPUBLISH_OK;
-use super::listing_status::{read_listings, ListingRow, MAX_LISTINGS};
+use super::listing_status::{read_listings_counted, ListingRow, MAX_LISTINGS};
 use super::*;
 use crate::hubspot::deep_link;
 use crate::hubspot::RecordType;
@@ -51,7 +51,7 @@ impl Drafter for Prepublish {
         "掲載前の確認の記録"
     }
     fn junctions(&self) -> &'static [&'static str] {
-        &["J20"]
+        &["J20b"]
     }
     fn build<'a>(
         &'a self,
@@ -64,7 +64,8 @@ impl Drafter for Prepublish {
                     "この下書きは取引の「やること」にだけ出せます".into(),
                 ));
             }
-            let (listings, truncated) = read_listings(ctx, &task.object_id).await?;
+            let (listings, truncated, missing) =
+                read_listings_counted(ctx, &task.object_id).await?;
             let rows: Vec<Row> = listings
                 .into_iter()
                 .map(|listing| Row {
@@ -76,7 +77,14 @@ impl Drafter for Prepublish {
                     listing,
                 })
                 .collect();
-            Ok(assemble(task, &rows, truncated, ctx.unread))
+            let mut out = assemble(task, &rows, truncated, ctx.unread);
+            if missing > 0 {
+                out[0].warnings.insert(
+                    0,
+                    format!("求人票を {missing} 件読めませんでした。下の数に入っていません。"),
+                );
+            }
+            Ok(out)
         })
     }
 }
@@ -131,18 +139,18 @@ pub fn assemble(task: &FlowTask, rows: &[Row], truncated: bool, unread: bool) ->
         let (state, next) = match &row.record {
             None if unread => (
                 "読めませんでした".to_string(),
-                "案件管理で記録を確かめてください".to_string(),
+                "少し待ってから作り直してください".to_string(),
             ),
             None => (
                 "記録なし".to_string(),
-                "CS が案件管理で「掲載前の確認をした」を押します".to_string(),
+                "CS が「掲載前の検査」の欄で「掲載前の確認をした」を押します".to_string(),
             ),
             Some(r) => match confirmed_day(r) {
                 None => {
                     unreadable += 1;
                     (
                         "記録が読めません".to_string(),
-                        "案件管理で記録を確かめてください".to_string(),
+                        "少し待ってから作り直してください".to_string(),
                     )
                 }
                 Some(day) => {
@@ -204,7 +212,7 @@ pub fn assemble(task: &FlowTask, rows: &[Row], truncated: bool, unread: bool) ->
 
     let mut sources = vec![
         FlowDraftSource {
-            label: "案件管理（掲載前の確認を押す画面）".into(),
+            label: "案件管理（求人の原稿）".into(),
             url: Some(format!("/app/job-copy?deal={}", task.object_id)),
             quote: None,
             at: None,

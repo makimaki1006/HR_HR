@@ -5,7 +5,7 @@ import type { FlowDraft } from "../../generated/FlowDraft";
 import type { FlowDraftGroup } from "../../generated/FlowDraftGroup";
 import type { FlowDraftResponse } from "../../generated/FlowDraftResponse";
 import type { FlowTask } from "../../generated/FlowTask";
-import { DraftCard, safeHref } from "./draftParts";
+import { DraftCard, hasContent, safeHref } from "./draftParts";
 
 const task: FlowTask = {
   key: "TEST1-7001-1",
@@ -25,6 +25,7 @@ const task: FlowTask = {
   due_on: "2026-12-16",
   overdue_days: 0,
   count: null,
+  carried_count: null,
   can_mark_done: false,
   hubspot_url: "",
   app_url: null,
@@ -189,4 +190,12 @@ it("https と社内の画面だけをリンクにする", () => {
   for (const bad of ["javascript:alert(1)", "http://example.com", "/app//evil.example", "//evil.example", null]) {
     expect(safeHref(bad)).toBeNull();
   }
+});
+
+it("下書きを作らなかった部品は出さない（失敗・隠した数・押した結果があれば出す）", () => {
+  const empty: FlowDraftGroup = { drafter: "x", label: "部品", error: null, drafts: [], hidden_drafts: 0, actions: [] };
+  expect(hasContent(empty)).toBe(false);
+  expect(hasContent({ ...empty, error: "読めませんでした" })).toBe(true);
+  expect(hasContent({ ...empty, drafts: [draft] })).toBe(true);
+  expect(hasContent({ ...empty, hidden_drafts: 1 })).toBe(true);
 });

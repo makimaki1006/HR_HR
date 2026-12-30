@@ -10,8 +10,8 @@ use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, TimeZone, Wee
 use sha2::{Digest, Sha256};
 
 use super::rules::{
-    parse_weekday, Aggregate, Assignee, CalendarSpec, Condition, DateSource, ObjectKind,
-    ResolvedRule, RuleKind,
+    parse_weekday, split_role_key, Aggregate, Assignee, CalendarSpec, Condition, DateSource,
+    ObjectKind, ResolvedRule, RuleKind, UNIT_LEAD,
 };
 use super::{AssigneeSource, FlowObjectType, FlowTask};
 
@@ -111,6 +111,25 @@ impl BusinessCalendar {
         None
     }
 
+    /// その月の最後の営業日の `n` 営業日前
+    pub fn before_month_end(&self, y: i32, m: u32, n: u32) -> Option<NaiveDate> {
+        let first = NaiveDate::from_ymd_opt(y, m, 1)?;
+        Some(self.sub(self.month_end_from(first), n))
+    }
+
+    /// [`Self::before_month_end`] の回のうち、`occ` の 1 つ前の回の日。
+    /// 決まりと暦だけから計算するので、同じ `occ` ならいつ呼んでも同じ
+    pub fn prev_before_month_end(&self, occ: NaiveDate, n: u32) -> Option<NaiveDate> {
+        let (mut y, mut m) = (occ.year(), occ.month());
+        for _ in 0..3 {
+            match self.before_month_end(y, m, n)? {
+                d if d < occ => return Some(d),
+                _ => (y, m) = prev_month(y, m),
+            }
+        }
+        None
+    }
+
     /// `d` 以降で、その月の最後の営業日 (`d` が月の最後の営業日より後なら次の月の最後の営業日)
     pub fn month_end_from(&self, d: NaiveDate) -> NaiveDate {
         let mut month_start = d.with_day(1).unwrap_or(d);
@@ -202,6 +221,8 @@ pub struct DetectCtx<'a> {
     pub done: &'a HashSet<String>,
     /// 決まりに `lookback_days` が無いときの範囲
     pub default_lookback_days: u32,
+    /// 動かし始める日。これより前に始まっていた「やること」は `carried_over` にする
+    pub go_live: Option<NaiveDate>,
 }
 
 impl DetectCtx<'_> {
@@ -316,6 +337,7 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
             .and_then(|id| owners.get(id))
             .is_some_and(|o| o.teams.iter().any(|t| teams.iter().any(|x| x.trim() == t))),
         Condition::AnyOf { conditions } => conditions.iter().any(|c| scope_holds(c, r, owners)),
+        Condition::NoneOf { conditions } => !conditions.iter().any(|c| scope_holds(c, r, owners)),
         // 時刻による条件は始まりが決まってから見る
         Condition::DateNotPassed { .. }
         | Condition::NotAfterStart { .. }
@@ -328,13 +350,21 @@ fn time_conditions_hold(
     rule: &ResolvedRule,
     r: &FlowRecord,
     start: DateTime<FixedOffset>,
-    today: NaiveDate,
+    ctx: &DetectCtx,
 ) -> bool {
+    let today = ctx.today();
     rule.rule.conditions.iter().all(|c| match c {
-        Condition::DateNotPassed { property } => r
+        Condition::DateNotPassed {
+            property,
+            business_days,
+        } => r
             .prop(property)
             .and_then(parse_hubspot_time)
-            .is_none_or(|d| d.date_naive() >= today),
+            .is_none_or(|d| match business_days {
+                // その日の n 営業日後 (date_offset の営業日のずれと同じ数え方) より前
+                Some(n) => today < ctx.cal.add(d.date_naive(), *n),
+                None => d.date_naive() >= today,
+            }),
         // 日付型の項目 (YYYY-MM-DD) は日で比べ、始まりの日にした架電でも消える
         Condition::NotAfterStart { property } => {
             r.prop(property)
@@ -357,7 +387,7 @@ fn is_date_only(v: &str) -> bool {
 
 /// 今のステージに入った日時
 fn current_stage_entered(r: &FlowRecord) -> Option<DateTime<FixedOffset>> {
-    r.prop(&format!("hs_v2_date_entered_{}", r.stage))
+    r.prop(super::rules::CURRENT_STAGE_ENTERED)
         .and_then(parse_hubspot_time)
 }
 
@@ -514,6 +544,16 @@ fn object_type(o: ObjectKind) -> FlowObjectType {
     }
 }
 
+/// 動かし始める前から残っていた集計の行の key の末尾
+pub const CARRIED_SUFFIX: &str = ":before";
+
+/// 動かし始める日 (`go_live_date`) より前から残っていたか (D108: 始まりも期限もその日より前のものだけ。
+/// 期限がその日以降なら普通の行にし、過ぎれば期限切れに数える)
+fn is_carried(start: DateTime<FixedOffset>, due: NaiveDate, ctx: &DetectCtx) -> bool {
+    ctx.go_live
+        .is_some_and(|g| start.date_naive() < g && due < g)
+}
+
 struct Base {
     key: String,
     object_id: String,
@@ -527,6 +567,7 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
     // 集計の行は代表の記録の項目で期限を決めない
     let due = due_of(rule, r.filter(|_| b.count.is_none()), b.visible, ctx);
     let (email, name, missing, source) = assignee_of(rule, r, ctx);
+    let carried = is_carried(b.start, due, ctx);
     FlowTask {
         key: b.key,
         junction: rule.rule.id.clone(),
@@ -545,8 +586,14 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
         title: b.title,
         started_at: iso(b.start),
         due_on: due.format("%Y-%m-%d").to_string(),
-        overdue_days: ctx.cal.between(due, ctx.today()),
+        // 動かし始める前から残っていたものは、期限切れに数えない
+        overdue_days: if carried {
+            0
+        } else {
+            ctx.cal.between(due, ctx.today())
+        },
         count: b.count,
+        carried_count: None,
         can_mark_done: rule.rule.can_mark_done,
     }
 }
@@ -570,14 +617,21 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
     let mut out = RuleOutput::default();
     let today = ctx.today();
     if rule.rule.kind == RuleKind::Calendar {
-        out.tasks.extend(calendar_task(rule, ctx));
+        out.tasks.extend(calendar_tasks(rule, ctx));
         return out;
     }
     let lookback = rule.rule.lookback_days.unwrap_or(ctx.default_lookback_days);
     let cutoff = today - Duration::days(lookback as i64);
-    // 集計: 分ける値 → (件数, 一番早い始まり, 一番早く出た日, 代表の記録)
-    let mut groups: BTreeMap<String, (u32, DateTime<FixedOffset>, NaiveDate, &FlowRecord)> =
-        BTreeMap::new();
+    // 預かりは担当ごとの件数の決まりから作る (読み取り側の apply_holding)。ここでは何も出さない
+    if rule.rule.aggregate == Some(Aggregate::Holding) {
+        return out;
+    }
+    // 集計: (分ける値, 動かし始める前からか) → (件数, 一番早い始まり, 一番早く出た日, 代表の記録)
+    #[allow(clippy::type_complexity)]
+    let mut groups: BTreeMap<
+        (String, bool),
+        (u32, DateTime<FixedOffset>, NaiveDate, &FlowRecord),
+    > = BTreeMap::new();
     let mut seen = HashSet::new();
     for r in records {
         if !seen.insert(r.id.as_str()) || !in_scope(rule, r, ctx.owners) {
@@ -596,18 +650,18 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         let start_day = start.date_naive();
         if start_day < cutoff {
             // 今日の時点で消える記録 (過ぎた商談など) は、止まっているとは数えない
-            if time_conditions_hold(rule, r, start, today) {
+            if time_conditions_hold(rule, r, start, ctx) {
                 out.out_of_range += 1;
             }
             continue;
         }
         let visible = visible_from(rule, start_day, ctx);
-        if today < visible || !time_conditions_hold(rule, r, start, today) {
+        if today < visible || !time_conditions_hold(rule, r, start, ctx) {
             continue;
         }
         if let Some(agg) = rule.rule.aggregate {
             let group = match agg {
-                Aggregate::Owner => rule
+                Aggregate::Owner | Aggregate::OwnerRows | Aggregate::Holding => rule
                     .rule
                     .aggregate_owner_property()
                     .and_then(|p| r.prop(p))
@@ -618,7 +672,11 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
                     r.prop("hs_object_source_detail_1"),
                 ),
             };
-            let e = groups.entry(group).or_insert((0, start, visible, r));
+            // 集計の行の期限は代表の記録の項目で決めない (make_task と同じ)
+            let carried = is_carried(start, due_of(rule, None, visible, ctx), ctx);
+            let e = groups
+                .entry((group, carried))
+                .or_insert((0, start, visible, r));
             e.0 += r.weight.unwrap_or(1);
             if start < e.1 {
                 e.1 = start;
@@ -642,9 +700,17 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
         };
         out.tasks.push(make_task(rule, base, Some(r), ctx));
     }
-    for (group, (n, start, visible, sample)) in groups {
+    // 同じ担当 (取り込み) の前から残っている分の件数 (どちらの行にも添える)
+    let mut carried_of: HashMap<String, u32> = HashMap::new();
+    for ((group, carried), (n, ..)) in &groups {
+        if *carried {
+            *carried_of.entry(group.clone()).or_default() += n;
+        }
+    }
+    for ((group, carried), (n, start, visible, sample)) in groups {
+        let carried_n = carried_of.get(&group).copied().unwrap_or(0);
         let (key, title) = match rule.rule.aggregate {
-            Some(Aggregate::Owner) => {
+            Some(Aggregate::Owner | Aggregate::OwnerRows | Aggregate::Holding) => {
                 let name = ctx
                     .owners
                     .get(&group)
@@ -674,6 +740,12 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
                 )
             }
         };
+        // 動かし始める前から残っていた分は別の行 (同じ担当でも、新しい分と混ぜない)
+        let key = if carried {
+            format!("{key}{CARRIED_SUFFIX}")
+        } else {
+            key
+        };
         let base = Base {
             key,
             object_id: String::new(),
@@ -682,15 +754,74 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             visible,
             count: Some(n),
         };
-        out.tasks.push(make_task(rule, base, Some(sample), ctx));
+        let mut t = make_task(rule, base, Some(sample), ctx);
+        t.carried_count = Some(carried_n);
+        out.tasks.push(t);
     }
     out
 }
 
 /// 暦の決まりの、今日までで一番新しい回
-fn calendar_task(rule: &ResolvedRule, ctx: &DetectCtx) -> Option<FlowTask> {
+/// 暦の決まりの「やること」。担当がユニット長の決まりは、確かめたユニット長のいるユニットごとに 1 つ
+fn calendar_tasks(rule: &ResolvedRule, ctx: &DetectCtx) -> Vec<FlowTask> {
+    let Some(occ) = occurrence(rule, ctx) else {
+        return vec![];
+    };
+    let day = occ.format("%Y-%m-%d");
+    let task = |unit: &str| {
+        let (key, title) = if unit.is_empty() {
+            (format!("{}:cal:{day}", rule.rule.id), String::new())
+        } else {
+            (
+                format!("{}:cal:{unit}:{day}", rule.rule.id),
+                format!(" {unit}"),
+            )
+        };
+        if ctx.done.contains(&key) {
+            return None;
+        }
+        let base = Base {
+            key,
+            object_id: String::new(),
+            title: format!("{}{title}（{}）", rule.rule.label, occ.format("%m/%d")),
+            start: midnight(occ),
+            visible: occ,
+            count: None,
+        };
+        Some(make_task(rule, base, None, ctx))
+    };
+    if !rule.rule.for_unit_leads() {
+        return task("").into_iter().collect();
+    }
+    ctx.roles
+        .iter()
+        .filter_map(|(key, email)| {
+            let (_, unit) = split_role_key(key);
+            let email = email.trim();
+            if unit.trim().is_empty() || email.is_empty() {
+                return None;
+            }
+            Some(FlowTask {
+                assignee_email: Some(email.to_string()),
+                assignee_name: Some(UNIT_LEAD.to_string()),
+                assignee_missing: false,
+                assignee_source: AssigneeSource::Confirmed,
+                ..task(unit)?
+            })
+        })
+        .collect()
+}
+
+/// ユニットごとの「やること」の key から、ユニットの名前を読む
+pub fn unit_of_key<'a>(junction: &str, key: &'a str) -> Option<&'a str> {
+    let rest = key.strip_prefix(junction)?.strip_prefix(":cal:")?;
+    rest.rsplit_once(':').map(|(unit, _)| unit)
+}
+
+/// 暦の決まりの、今日までで一番新しい回の日
+fn occurrence(rule: &ResolvedRule, ctx: &DetectCtx) -> Option<NaiveDate> {
     let today = ctx.today();
-    let occ = match rule.rule.calendar.as_ref()? {
+    Some(match rule.rule.calendar.as_ref()? {
         CalendarSpec::MonthlyBusinessDay(n) => {
             let this = ctx.cal.nth_of_month(today.year(), today.month(), *n);
             match this {
@@ -699,6 +830,26 @@ fn calendar_task(rule: &ResolvedRule, ctx: &DetectCtx) -> Option<FlowTask> {
                     let (y, m) = prev_month(today.year(), today.month());
                     ctx.cal.nth_of_month(y, m, *n)?
                 }
+            }
+        }
+        CalendarSpec::BeforeMonthEnd(n) => {
+            let of = |y: i32, m: u32| ctx.cal.before_month_end(y, m, *n);
+            match of(today.year(), today.month())? {
+                d if d <= today => d,
+                _ => {
+                    let (y, m) = prev_month(today.year(), today.month());
+                    of(y, m)?
+                }
+            }
+        }
+        CalendarSpec::MonthlyLastBusinessDay => {
+            let first = today.with_day(1)?;
+            let this = ctx.cal.month_end_from(first);
+            if this <= today {
+                this
+            } else {
+                let (y, m) = prev_month(today.year(), today.month());
+                ctx.cal.month_end_from(NaiveDate::from_ymd_opt(y, m, 1)?)
             }
         }
         CalendarSpec::Weekly(w) => {
@@ -713,20 +864,7 @@ fn calendar_task(rule: &ResolvedRule, ctx: &DetectCtx) -> Option<FlowTask> {
                 ctx.cal.on_or_after(today - Duration::days(back + 7))
             }
         }
-    };
-    let key = format!("{}:cal:{}", rule.rule.id, occ.format("%Y-%m-%d"));
-    if ctx.done.contains(&key) {
-        return None;
-    }
-    let base = Base {
-        key,
-        object_id: String::new(),
-        title: format!("{}（{}）", rule.rule.label, occ.format("%m/%d")),
-        start: midnight(occ),
-        visible: occ,
-        count: None,
-    };
-    Some(make_task(rule, base, None, ctx))
+    })
 }
 
 /// 画面に出す順: 期限を過ぎた日数の多い順 → 期限の早い順 → つなぎ目 → key
@@ -738,4 +876,76 @@ pub fn sort_tasks(tasks: &mut [FlowTask]) {
             .then_with(|| a.junction.cmp(&b.junction))
             .then_with(|| a.key.cmp(&b.key))
     });
+}
+
+/// 配る前の預かり (`aggregate: "holding"`): `holding.from` の担当ごとの件数の行のうち、
+/// 預かりと見る人の行を外し、その人ごとに 1 行ずつこの決まりの「やること」にする。
+/// 同じ人の新しい分と前から残っている分 (`:before`) は、件数を足して決め、それぞれの行を移す
+pub fn apply_holding(rule: &ResolvedRule, tasks: &mut Vec<FlowTask>, ctx: &DetectCtx) {
+    let Some(spec) = rule.rule.holding.as_ref() else {
+        return;
+    };
+    let prefix = format!("{}:owner:", spec.from);
+    let owner_of = |t: &FlowTask| -> Option<(String, bool)> {
+        if t.junction != spec.from {
+            return None;
+        }
+        let rest = t.key.strip_prefix(&prefix)?;
+        Some(match rest.strip_suffix(CARRIED_SUFFIX) {
+            Some(id) => (id.to_string(), true),
+            None => (rest.to_string(), false),
+        })
+    };
+    let mut total: HashMap<String, u32> = HashMap::new();
+    for t in tasks.iter() {
+        if let Some((id, _)) = owner_of(t) {
+            *total.entry(id).or_default() += t.count.unwrap_or(0);
+        }
+    }
+    let holders: HashSet<String> = total
+        .into_iter()
+        .filter(|(id, n)| {
+            // 担当が空の行は預かりにしない
+            if id == "none" {
+                return false;
+            }
+            let email = ctx.owners.get(id).map(|o| o.email.as_str()).unwrap_or("");
+            spec.holds(id, email, *n)
+        })
+        .map(|(id, _)| id)
+        .collect();
+    if holders.is_empty() {
+        return;
+    }
+    let mut moved = Vec::new();
+    tasks.retain(|t| match owner_of(t) {
+        Some((id, carried)) if holders.contains(&id) => {
+            let start = DateTime::parse_from_rfc3339(&t.started_at)
+                .map(|d| d.with_timezone(&jst()))
+                .unwrap_or(ctx.now);
+            // 架電の期限を過ぎた日から、配る期限を数える
+            let visible = NaiveDate::parse_from_str(&t.due_on, "%Y-%m-%d").unwrap_or(ctx.today());
+            let key = format!(
+                "{}:holding:{id}{}",
+                rule.rule.id,
+                if carried { CARRIED_SUFFIX } else { "" }
+            );
+            if !ctx.done.contains(&key) {
+                let base = Base {
+                    key,
+                    object_id: String::new(),
+                    title: t.title.clone(),
+                    start,
+                    visible,
+                    count: t.count,
+                };
+                let mut h = make_task(rule, base, None, ctx);
+                h.carried_count = t.carried_count;
+                moved.push(h);
+            }
+            false
+        }
+        _ => true,
+    });
+    tasks.extend(moved);
 }

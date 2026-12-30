@@ -460,6 +460,10 @@ async fn only_a_confirmed_unchanged_draft_is_handed_to_the_posting_tool() {
     );
     assert_eq!(handoff_file(&c).await, Err((409, "transfer_not_confirmed")));
 
+    // 掲載前の検査（流れの見張り役）も、画面と同じ「直すまで止まる所」を読む。
+    let found = stops_of(&c.0, &["1001".into()]).await.unwrap();
+    assert_eq!((found.len(), found[0].listing_id.as_str()), (1, "1001"));
+    assert!(!found[0].stops.is_empty());
     let saved = save_with(&c, &made, " C-SAMPLE ", "倉庫の仕分け").await;
     // 人が決める項目を埋めたので、直すまで進めないものは残っていない。
     let stops: Vec<&Value> = saved["fields"]

@@ -433,6 +433,8 @@ async fn main() {
     rust_dashboard::deal_note::spawn_worker(state.clone());
     // 流れの見張り役 (FLOW_ENABLED=1 のときだけ。読むだけ)
     rust_dashboard::flow::worker::spawn_worker(state.clone());
+    // 前確のまとめを営業日の朝に 1 通 (FLOW_ENABLED=1 と FLOW_MAEKAKU_SLACK=auto のときだけ。既定は送らない)
+    rust_dashboard::flow::drafts::premeeting::spawn_morning(state.clone());
     // 営業KPI のシートの日次同期 (GitHub Actions から移したもの。SALES_KPI_SYNC_ENABLED=1 のときだけ。既定は数えるだけ)
     rust_dashboard::sales_kpi_sync::spawn_worker();
     // コンサルKPI の夜の更新 (Python の夜の更新から移すもの。CONSULTING_SYNC_ENABLED=1 のときだけ。既定は作って数えるだけ)

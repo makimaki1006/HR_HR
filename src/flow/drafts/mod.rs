@@ -54,10 +54,13 @@ use switch::FlowSwitch;
 pub mod sample;
 
 // 2-2 BPO のアポを FS に渡す
+pub mod apo_handover;
 
 // 2-3 前日の確認
+pub mod premeeting;
 
 // 2-4 BPO の取引の実施・未実施
+pub mod bpo_outcome;
 
 // 2-5 商談の後のヨミ・次の期限・フォローの文
 pub mod meeting_followup;
@@ -70,36 +73,59 @@ pub mod handover;
 
 // 2-8 担当決定の知らせ
 pub mod cs_assigned;
+pub mod first_meeting;
 
 // 2-9 掲載の状態
 pub mod listing_status;
 
+// 6-2 コンサル側の抜け (顧客あての便り・掲載 0 件・MTG のまとめ)
+mod cs_facts;
+pub mod mtg_summary;
+pub mod no_live_listing;
+pub mod quiet_week;
+
 // 2-10 応募者の報告
+pub mod applicant_report;
 
 // 2-11 定期の報告書
+pub mod contract_numbers;
+pub mod regular_report;
 
 // 2-12 継続の提案
+pub mod renewal_proposal;
 
 // 2-13 再契約の先
+pub mod winback;
 
 // 3-3 目標の案
+pub mod targets;
 
 // 3-5 掲載前の確認
 pub mod prepublish;
+pub mod prepublish_check;
 
 // 4-1 返った申込書
 
 // 4-2 1 次チェックの照合
+pub mod first_check;
+
+// 6-2 キャンセルの承認の記録
+pub mod cancel_approval;
 
 // 4-3 会計ソフトのファイル
+pub mod accounting_file;
 
 // 4-4 請求書・入金・未入金
+pub mod billing;
+pub mod payments;
 
 // 5-2 架電の順
 
 // 5-3 商談の下調べ
+pub mod meeting_prep;
 
 // 5-4 1on1 の材料
+pub mod one_on_one;
 
 // 3-4 議事の約束
 pub mod mtg_promise;
@@ -112,6 +138,10 @@ pub mod listing_forecast;
 // 5-7 応募者への連絡
 pub mod applicant_first;
 
+// 6-5 受注の抜け
+pub mod booking_missing;
+pub mod order_reply_check;
+
 // ---------------------------------------------------------------------------
 // 登録 2: 部品 (自分の番号の行のすぐ下に `&名前::DRAFTER,` を 1 行)
 // ---------------------------------------------------------------------------
@@ -121,11 +151,11 @@ static ALL: &[&dyn Drafter] = &[
     #[cfg(test)]
     &sample::DRAFTER,
     // 2-2 BPO のアポを FS に渡す
-
+    &apo_handover::DRAFTER,
     // 2-3 前日の確認
-
+    &premeeting::DRAFTER,
     // 2-4 BPO の取引の実施・未実施
-
+    &bpo_outcome::DRAFTER,
     // 2-5 商談の後のヨミ・次の期限・フォローの文
     &meeting_followup::DRAFTER,
     // 2-6 申込書の準備
@@ -134,34 +164,43 @@ static ALL: &[&dyn Drafter] = &[
     &handover::DRAFTER,
     // 2-8 担当決定の知らせ
     &cs_assigned::DRAFTER,
+    &first_meeting::DRAFTER,
     // 2-9 掲載の状態
     &listing_status::DRAFTER,
+    // 6-2 コンサル側の抜け
+    &quiet_week::DRAFTER,
+    &no_live_listing::DRAFTER,
+    &mtg_summary::DRAFTER,
     // 2-10 応募者の報告
-
+    &applicant_report::DRAFTER,
     // 2-11 定期の報告書
-
+    &regular_report::DRAFTER,
     // 2-12 継続の提案
-
+    &renewal_proposal::DRAFTER,
     // 2-13 再契約の先
-
+    &winback::DRAFTER,
     // 3-3 目標の案
-
+    &targets::DRAFTER,
     // 3-5 掲載前の確認
     &prepublish::DRAFTER,
+    &prepublish_check::DRAFTER,
     // 4-1 返った申込書
 
     // 4-2 1 次チェックの照合
-
+    &first_check::DRAFTER,
+    // 6-2 キャンセルの承認の記録
+    &cancel_approval::DRAFTER,
     // 4-3 会計ソフトのファイル
-
+    &accounting_file::DRAFTER,
     // 4-4 請求書・入金・未入金
-
+    &billing::DRAFTER,
+    &payments::DRAFTER,
     // 5-2 架電の順
 
     // 5-3 商談の下調べ
-
+    &meeting_prep::DRAFTER,
     // 5-4 1on1 の材料
-
+    &one_on_one::DRAFTER,
     // 3-4 議事の約束
     &mtg_promise::DRAFTER,
     // 5-5 応募数の見込み
@@ -170,6 +209,9 @@ static ALL: &[&dyn Drafter] = &[
 
     // 5-7 応募者への連絡
     &applicant_first::DRAFTER,
+    // 6-5 受注の抜け
+    &order_reply_check::DRAFTER,
+    &booking_missing::DRAFTER,
 ];
 
 pub fn all() -> &'static [&'static dyn Drafter] {
@@ -292,6 +334,21 @@ pub struct DraftCtx {
 }
 
 impl DraftCtx {
+    /// 今の決まりの表 (管理者の直しを含む) と、その休みの暦
+    pub async fn flow_rules(
+        &self,
+    ) -> (
+        crate::flow::rules::FlowConfig,
+        crate::flow::detect::BusinessCalendar,
+    ) {
+        let flow = crate::flow::worker::FlowState::global();
+        let s = flow.settings(self.audit.as_ref()).await;
+        let cfg = crate::flow::worker::FlowState::effective(&s);
+        let (days, yearly) = cfg.holiday_set();
+        let cal = crate::flow::detect::BusinessCalendar::new(days, yearly);
+        (cfg, cal)
+    }
+
     pub fn hubspot(&self) -> Result<&HubSpotClient, DraftError> {
         self.hubspot
             .as_deref()

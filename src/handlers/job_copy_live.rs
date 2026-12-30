@@ -39,7 +39,7 @@ use std::{
 use tower_sessions::Session;
 mod applicant_extensions;
 pub mod applicant_reasons;
-mod applicant_report;
+pub(crate) mod applicant_report;
 pub mod bruru_patrol;
 pub mod competitor_record;
 mod consultant_flags;
@@ -68,7 +68,17 @@ mod listing_retry;
 mod listing_status;
 mod listings;
 // 5-5 の下書き（質問の画面と同じ計算）と、3-4 の議事の約束が使う
-pub(crate) use listings::tools::{mtg_reminder::promises as mtg_promises, similar, ToolError};
+pub(crate) use listings::tools::{
+    mtg_reminder::{promises as mtg_promises, refresh_promise_sources, PromiseStamp},
+    similar, ToolError,
+};
+
+/// 議事・電話の要約の文の、名前と会議番号・パスコードを伏せる（MTG の前の知らせと同じ決まり、ADR-048）。
+/// 社員の名前の一覧は渡さないので、社員の名前も伏せることがある（迷うときは伏せる）。流れの見張り役の下書きが使う。
+pub(crate) fn mask_meeting_names(text: &str) -> String {
+    use listings::tools::mtg_reminder::{mask_names, Internal};
+    mask_names(text, &Internal::new(std::iter::empty()))
+}
 mod manual_edit;
 /// 決まった時刻に、知らせを Slack の DM で届ける (既定 OFF)。
 mod notice_dm;
@@ -123,6 +133,9 @@ fn valid_id(id: &str) -> Result<(), ReadError> {
     }
     Ok(())
 }
+
+/// 議事の文の名前・会議番号を伏せる決まり（MTG の前の知らせと同じ、ADR-048）。流れの見張り役のまとめのメールが使う。
+pub(crate) use listings::tools::mtg_reminder::{mask_names, Internal as MeetingInternal};
 
 const OPTION_LABELS_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const OPTION_LABELS_RETRY: Duration = Duration::from_secs(10 * 60);

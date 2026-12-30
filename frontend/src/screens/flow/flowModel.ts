@@ -45,12 +45,15 @@ const OTHER: StageId = "other";
  */
 const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J01: "list", // 月初: 目標 → リストの量を決める
+  J01b: "list", // 月の最後の営業日: 来月の目標の案
   J02: "list", // リストを集める → HubSpot に入れる
   J03: "list", // 取り込み → FS と BPO に配る
   J04: "call", // 配った → 架電を始める
   J05: "call", // 架電 → アポ日確定
+  J05b: "call", // 毎週: ユニット長の 1on1 の材料
   J11: "call", // 失注 → 期間を空けて架電に戻る
   J06: "apo", // BPO のアポ → FS に渡す
+  J06b: "apo", // FS に渡った BPO のアポ → 会議と案内を用意する
   J07: "apo", // アポ日確定 → 商談の前日の確認
   J08: "meeting", // 商談の翌営業日、まだアポ日確定のまま
   J09: "meeting", // 商談日が来た → BPO の取引を実施処理・未実施処理へ
@@ -61,12 +64,20 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J15: "order", // 計上: 1 次チェック待ち
   J15b: "order", // 計上: キャンセル発生
   J16: "order", // 計上済 → 請求・入金
+  J16b: "order", // 月末 → 会計ソフトのファイル
+  J16c: "order", // 月初 → 請求書の下書き
+  J16d: "order", // 毎週 → 入金の確かめと未入金
   J17: "handover", // 成約 → CS の担当を決める
+  J17b: "handover", // 担当が決まった → 初回の案内を送る
   J18: "handover", // 担当が決まった → FS から CS へ引き継ぐ
   J19: "first", // 契約開始日 → 初回 MTG
+  J20b: "listing", // 初回 MTG → 掲載前の確認
   J20: "listing", // 初回 MTG → 議事・宿題 → 求人の初稿 → 掲載
+  J20c: "operation", // MTG で約束したこと（初回・定期のどちらの MTG も）
   J21: "applicant", // 掲載 → 応募 → 一次対応
+  J21b: "applicant", // 応募 → 顧客への報告
   J22: "operation", // 運用 → 定期 MTG
+  J22d: "operation", // 定期 MTG の予定日の 2 営業日前
   J23: "renewal", // 満了 90 日前 → 継続の情報
   J24: "renewal", // 満了 60 日前 → 継続 MTG
   J25: "recontract", // 解約 → 3 か月 → FS の架電リストへ戻す
@@ -199,4 +210,45 @@ export function assigneeState(task: FlowTask): AssigneeState {
 /** 担当が決まっていない行だけ（管理者の「担当が決まっていない」用）。 */
 export function unassignedOnly(tasks: readonly FlowTask[]): FlowTask[] {
   return tasks.filter((task) => assigneeState(task) === "fallback");
+}
+
+/** 動かし始める前から残っている「やること」の 1 まとまり（決まりごと・担当ごと）。 */
+export interface CarriedGroup {
+  key: string;
+  junction: string;
+  label: string;
+  assignee: string;
+  /** 件数（まとめた行は中の件数を足す） */
+  count: number;
+  tasks: FlowTask[];
+}
+
+/**
+ * 応答の `carried`（動かし始める前から残っているもの）を、決まりごと・担当ごとの 1 行にまとめる。
+ * 工程の順・番号の順に並べ、行は落とさない。
+ */
+export function groupCarried(carried: readonly FlowTask[]): CarriedGroup[] {
+  const byKey = new Map<string, CarriedGroup>();
+  for (const task of carried) {
+    const assignee = task.assignee_name ?? task.assignee_email ?? "担当が決まっていない";
+    const key = `${task.junction}\u0000${task.assignee_email ?? ""}`;
+    const group = byKey.get(key) ?? {
+      key,
+      junction: task.junction,
+      label: task.junction_label,
+      assignee,
+      count: 0,
+      tasks: [],
+    };
+    group.count += task.count ?? 1;
+    group.tasks.push(task);
+    byKey.set(key, group);
+  }
+  const stageRank = (junction: string) => STAGES.findIndex((s) => s.id === stageOf(junction));
+  return [...byKey.values()].sort(
+    (a, b) =>
+      stageRank(a.junction) - stageRank(b.junction) ||
+      junctionRank(a.junction) - junctionRank(b.junction) ||
+      a.assignee.localeCompare(b.assignee, "ja"),
+  );
 }

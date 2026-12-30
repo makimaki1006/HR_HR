@@ -107,6 +107,8 @@ mod tests {
         crate::handlers::job_copy_live::link_check::export_ts(&cfg);
         crate::flow::export_ts(&cfg);
         crate::flow::roles::export_ts(&cfg);
+        crate::flow::units::export_ts(&cfg);
+        crate::flow::list_intake::export_ts(&cfg);
         AppPingResponse::export_all(&cfg).expect("AppPingResponse の TS 型を書き出せない");
         crate::handlers::crm_metadata::CrmMetadataResponse::export_all(&cfg)
             .expect("CrmMetadataResponse の TS 型を書き出せない");
@@ -118,6 +120,8 @@ mod tests {
             .expect("CallQueuePipelinesResponse の TS 型を書き出せない");
         crate::crm::call_queue::StageBreakdownResponse::export_all(&cfg)
             .expect("StageBreakdownResponse の TS 型を書き出せない");
+        crate::crm::call_queue::WinbackListResponse::export_all(&cfg)
+            .expect("WinbackListResponse の書き出し");
         crate::crm::call_queue::ListSegmentsResponse::export_all(&cfg)
             .expect("ListSegmentsResponse の TS 型を書き出せない");
         crate::crm::caller_metrics::TodayMetricsResponse::export_all(&cfg)

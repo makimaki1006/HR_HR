@@ -35,7 +35,10 @@ use super::roles_guess::{
     HistoryRead, OrgRecords, OwnerChangeFact, OwnerFact, RemovedRow, StageKey, UnfilledRole,
     HISTORY_CONSULTANT, HISTORY_OWNER, TARGET_ROLES,
 };
-use super::rules::{FlowConfig, PipelineDef, Pipelines, KNOWN_ROLES};
+use super::rules::{
+    known_role_key, role_key, role_label, split_role_key, FlowConfig, PipelineDef, Pipelines,
+    KNOWN_ROLES, UNIT_LEAD,
+};
 use super::worker::{ROLES_KEY, SETTINGS_KEY};
 use crate::audit::AuditDb;
 use crate::crm::rbac::{self, CrmAccess};
@@ -184,6 +187,9 @@ pub struct FlowRoleDecisionRequest {
     pub from_role: String,
     #[serde(default)]
     pub from_email: String,
+    /// 「直す」で変えた前のユニット (ユニット長はユニットごとに 1 人なので、元の行を決めるのに要る)
+    #[serde(default)]
+    pub from_unit: String,
     #[serde(default)]
     pub evidence_text: String,
     /// HubSpot の有効な担当者に見つからない人でも確かめる (画面でもう一度確かめたとき)
@@ -194,7 +200,7 @@ pub struct FlowRoleDecisionRequest {
 /// 確かめた対応と、決定の記録。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RolesState {
-    /// 役割 → メール (確かめたものだけ)
+    /// 役割 → メール (確かめたものだけ)。ユニット長はユニットごと (鍵は [`role_key`])
     pub confirmed: BTreeMap<String, String>,
     pub decisions: Vec<RoleDecision>,
 }
@@ -207,6 +213,8 @@ pub enum DecideError {
     /// 1-1 の役割の表に無い役割 (確かめても割り当てに使われない)
     RoleNotSupported(String),
     BadEmail,
+    /// ユニット長なのにユニットの名前が無い
+    UnitRequired,
     /// その役割は別の人が確かめ済み
     RoleTaken {
         role: String,
@@ -226,6 +234,7 @@ impl DecideError {
             DecideError::UnknownRole(_) => "unknown_role",
             DecideError::RoleNotSupported(_) => "role_not_supported",
             DecideError::BadEmail => "bad_email",
+            DecideError::UnitRequired => "unit_required",
             DecideError::RoleTaken { .. } => "role_taken",
             DecideError::NotConfirmed { .. } => "not_confirmed",
         }
@@ -248,6 +257,9 @@ impl DecideError {
                 "役割「{r}」は流れの見張り役の表にまだ無いため、確かめられません（候補としては表示します）"
             ),
             DecideError::BadEmail => "メールアドレスの形が違います".to_string(),
+            DecideError::UnitRequired => {
+                "ユニット長はユニットごとに 1 人です。ユニットの名前を入れてください".to_string()
+            }
             DecideError::RoleTaken { role, current } => format!(
                 "役割「{role}」はすでに別の人が確かめ済みです。置き換えるには、先に確かめた人を外してください"
             ),
@@ -295,20 +307,27 @@ pub fn apply_decision(
         return Err(DecideError::BadEmail);
     }
     let mut next = state.clone();
+    let unit = req.unit.trim();
+    let key = role_key(&role, unit);
     let from_role = req.from_role.trim();
     let from_email = req.from_email.trim();
+    let from_unit = req.from_unit.trim();
+    let from_key = role_key(from_role, from_unit);
+    // 「直す」で、役割・ユニット・人のどれかを変えたか
+    let changed = from_key != key || !from_email.eq_ignore_ascii_case(&email);
     // 「直す」で、確かめた人の役割か人を変えたときは、元の確かめを外してから新しい方を入れる
     let moved = action == "confirm"
-        && (from_role != role || !from_email.eq_ignore_ascii_case(&email))
+        && changed
         && next
             .confirmed
-            .get(from_role)
+            .get(&from_key)
             .is_some_and(|e| e.trim().eq_ignore_ascii_case(from_email));
     if moved {
-        next.confirmed.remove(from_role);
+        next.confirmed.remove(&from_key);
         next.decisions.push(RoleDecision {
             role: from_role.to_string(),
             email: from_email.to_string(),
+            unit: from_unit.to_string(),
             action: "unconfirm".to_string(),
             decided_by: by.to_string(),
             decided_at: at.to_string(),
@@ -323,15 +342,18 @@ pub fn apply_decision(
             if !looks_like_email(&email) {
                 return Err(DecideError::BadEmail);
             }
-            if let Some(cur) = next.confirmed.get(&role) {
+            if !known_role_key(&key) {
+                return Err(DecideError::UnitRequired);
+            }
+            if let Some(cur) = next.confirmed.get(&key) {
                 if !cur.trim().eq_ignore_ascii_case(&email) {
                     return Err(DecideError::RoleTaken {
-                        role,
+                        role: role_label(&role, unit),
                         current: cur.clone(),
                     });
                 }
             }
-            next.confirmed.insert(role.clone(), email.clone());
+            next.confirmed.insert(key, email.clone());
         }
         "unconfirm" => {
             if !KNOWN_ROLES.contains(&role.as_str()) {
@@ -340,11 +362,16 @@ pub fn apply_decision(
             if !looks_like_email(&email) {
                 return Err(DecideError::BadEmail);
             }
-            match next.confirmed.get(&role) {
+            match next.confirmed.get(&key) {
                 Some(cur) if cur.trim().eq_ignore_ascii_case(&email) => {
-                    next.confirmed.remove(&role);
+                    next.confirmed.remove(&key);
                 }
-                _ => return Err(DecideError::NotConfirmed { role, email }),
+                _ => {
+                    return Err(DecideError::NotConfirmed {
+                        role: role_label(&role, unit),
+                        email,
+                    })
+                }
             }
         }
         // 外す・戻すは候補の表の印なので、メールアドレスの形は問わない (確かめた対応には触らない)
@@ -356,14 +383,14 @@ pub fn apply_decision(
     if action == "confirm"
         && !from_role.is_empty()
         && !from_email.is_empty()
-        && (from_role != role || !from_email.eq_ignore_ascii_case(&email))
+        && changed
         && TARGET_ROLES.contains(&from_role)
         && looks_like_email(from_email)
     {
         next.decisions.push(RoleDecision {
             role: from_role.to_string(),
             email: from_email.to_string(),
-            unit: req.unit.trim().to_string(),
+            unit: from_unit.to_string(),
             action: "dismiss".to_string(),
             from_role: String::new(),
             from_email: String::new(),
@@ -392,12 +419,12 @@ pub fn apply_decision(
     Ok(next)
 }
 
-/// 外した行 (役割, メール)。最後の決定が `dismiss` のものだけ。
+/// 外した行 (役割の鍵, メール)。最後の決定が `dismiss` のものだけ。
 pub fn dismissed_set(decisions: &[RoleDecision]) -> BTreeSet<(String, String)> {
     let mut last: BTreeMap<(String, String), &str> = BTreeMap::new();
     for d in decisions {
         last.insert(
-            (d.role.clone(), d.email.trim().to_lowercase()),
+            (role_key(&d.role, &d.unit), d.email.trim().to_lowercase()),
             d.action.as_str(),
         );
     }
@@ -419,25 +446,30 @@ pub fn missing_role_tasks(unfilled: &[UnfilledRole]) -> Vec<String> {
         .collect()
 }
 
+/// 確かめた対応 1 件の、最後の「確かめた」の記録
+fn confirm_of<'a>(state: &'a RolesState, key: &str, email: &str) -> Option<&'a RoleDecision> {
+    state.decisions.iter().rev().find(|d| {
+        d.action == "confirm"
+            && role_key(&d.role, &d.unit) == key
+            && d.email.trim().eq_ignore_ascii_case(email.trim())
+    })
+}
+
 /// 確かめた対応 (候補の計算に渡す形)。
 fn confirmed_facts(state: &RolesState) -> Vec<ConfirmedFact> {
     state
         .confirmed
         .iter()
-        .map(|(role, email)| ConfirmedFact {
-            role: role.clone(),
-            email: email.clone(),
-            teams_at_decision: state
-                .decisions
-                .iter()
-                .rev()
-                .find(|d| {
-                    d.action == "confirm"
-                        && &d.role == role
-                        && d.email.trim().eq_ignore_ascii_case(email.trim())
-                })
-                .map(|d| d.teams.clone())
-                .unwrap_or_default(),
+        .map(|(key, email)| {
+            let (role, unit) = split_role_key(key);
+            ConfirmedFact {
+                role: role.to_string(),
+                unit: unit.to_string(),
+                email: email.clone(),
+                teams_at_decision: confirm_of(state, key, email)
+                    .map(|d| d.teams.clone())
+                    .unwrap_or_default(),
+            }
         })
         .collect()
 }
@@ -474,20 +506,21 @@ fn confirmed_views(state: &RolesState, rows: &[CandidateRow]) -> Vec<FlowRoleCon
     state
         .confirmed
         .iter()
-        .map(|(role, email)| {
-            let d = state.decisions.iter().rev().find(|d| {
-                d.action == "confirm"
-                    && &d.role == role
-                    && d.email.trim().eq_ignore_ascii_case(email.trim())
-            });
+        .map(|(key, email)| {
+            let (role, unit) = split_role_key(key);
+            let d = confirm_of(state, key, email);
             let row = rows
                 .iter()
                 .find(|r| r.email.trim().eq_ignore_ascii_case(email.trim()));
             FlowRoleConfirmed {
-                role: role.clone(),
+                role: role.to_string(),
                 email: email.clone(),
                 name: row.map(|r| r.name.clone()).unwrap_or_default(),
-                unit: d.map(|d| d.unit.clone()).unwrap_or_default(),
+                unit: if unit.is_empty() {
+                    d.map(|d| d.unit.clone()).unwrap_or_default()
+                } else {
+                    unit.to_string()
+                },
                 decided_by: d.map(|d| d.decided_by.clone()).unwrap_or_default(),
                 decided_at: d.map(|d| d.decided_at.clone()).unwrap_or_default(),
                 teams: d.map(|d| d.teams.clone()).unwrap_or_default(),
@@ -540,9 +573,7 @@ pub fn parse_state(roles: Option<&str>, decisions: Option<&str>) -> (RolesState,
                 let all = map.len();
                 confirmed = map
                     .into_iter()
-                    .filter(|(role, email)| {
-                        KNOWN_ROLES.contains(&role.as_str()) && looks_like_email(email)
-                    })
+                    .filter(|(role, email)| known_role_key(role) && looks_like_email(email))
                     .map(|(role, email)| (role, email.trim().to_string()))
                     .collect();
                 if confirmed.len() < all {
@@ -664,7 +695,9 @@ fn opt_text(v: &Value, key: &str) -> Option<String> {
 }
 
 /// 担当者の一覧 (有効な人を先に、アーカイブ済みは別に読む)。100 人ごと 1 回
-async fn read_owners(client: &HubSpotClient) -> Result<(Vec<OwnerFact>, bool), HubSpotError> {
+pub(super) async fn read_owners(
+    client: &HubSpotClient,
+) -> Result<(Vec<OwnerFact>, bool), HubSpotError> {
     let mut out: Vec<OwnerFact> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut truncated = false;
@@ -1173,7 +1206,7 @@ fn current(state: &Arc<AppState>, cfg: &GuessConfig, force: bool) -> Now {
 // API
 // ---------------------------------------------------------------------------
 
-struct Ctx {
+pub(super) struct Ctx {
     access: CrmAccess,
 }
 
@@ -1182,10 +1215,11 @@ pub fn router(access: CrmAccess) -> Router<Arc<AppState>> {
         .route("/api/flow/roles/candidates", routing::get(candidates))
         .route("/api/flow/roles/decide", routing::post(decide))
         .route("/api/flow/roles/config", routing::put(put_config))
+        .merge(super::units::routes())
         .layer(Extension(Arc::new(Ctx { access })))
 }
 
-fn err(status: StatusCode, code: &str, message: &str) -> Response {
+pub(super) fn err(status: StatusCode, code: &str, message: &str) -> Response {
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
@@ -1194,18 +1228,22 @@ fn err(status: StatusCode, code: &str, message: &str) -> Response {
         .into_response()
 }
 
-fn json_response<T: Serialize>(body: T) -> Response {
+pub(super) fn json_response<T: Serialize>(body: T) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
-struct Who {
-    email: String,
+pub(super) struct Who {
+    pub(super) email: String,
 }
 
 /// オーナー (`NOTICE_DM_OWNER_EMAIL`) か管理者。どちらでもなければ 403。
 /// 認可で落ちる人は HubSpot を 1 回も読まない。
 #[allow(clippy::result_large_err)]
-async fn who(session: &Session, state: &Arc<AppState>, ctx: &Ctx) -> Result<Who, Response> {
+pub(super) async fn who(
+    session: &Session,
+    state: &Arc<AppState>,
+    ctx: &Ctx,
+) -> Result<Who, Response> {
     let p = rbac::authorize(session, state, &ctx.access, None)
         .await
         .map_err(IntoResponse::into_response)?;
@@ -1240,7 +1278,7 @@ fn fetch_request(headers: &HeaderMap) -> bool {
         })
 }
 
-fn csrf_ok(request: &axum::extract::Request) -> bool {
+pub(super) fn csrf_ok(request: &axum::extract::Request) -> bool {
     fetch_request(request.headers()) && crate::check_csrf(request).is_ok()
 }
 
@@ -1320,20 +1358,26 @@ fn respond(loaded: &Loaded, now: &Now) -> FlowRolesResponse {
     };
     let dismissed = dismissed_set(&loaded.state.decisions);
     for r in &mut output.rows {
-        r.dismissed = dismissed.contains(&(r.role.clone(), r.email.trim().to_lowercase()));
-        r.confirmed_state = match loaded.state.confirmed.get(&r.role) {
+        r.dismissed =
+            dismissed.contains(&(role_key(&r.role, &r.unit), r.email.trim().to_lowercase()));
+        r.confirmed_state = match loaded.state.confirmed.get(&role_key(&r.role, &r.unit)) {
             None => "none".to_string(),
             Some(e) if e.trim().eq_ignore_ascii_case(r.email.trim()) => "same".to_string(),
             Some(_) => "different".to_string(),
         };
     }
     // 確かめておらず、選べる候補も無い役割は、人を入れられるように必ず出す
-    output
-        .unfilled_roles
-        .retain(|u| !loaded.state.confirmed.contains_key(&u.role));
+    let has = |role: &str| {
+        loaded
+            .state
+            .confirmed
+            .keys()
+            .any(|k| split_role_key(k).0 == role)
+    };
+    output.unfilled_roles.retain(|u| !has(&u.role));
     for role in KNOWN_ROLES {
         let rows = || output.rows.iter().filter(|r| r.role == role);
-        if loaded.state.confirmed.contains_key(role)
+        if has(role)
             || rows().any(|r| !r.dismissed)
             || output.unfilled_roles.iter().any(|u| u.role == role)
         {
@@ -1453,7 +1497,8 @@ fn values_to_save(
         values.push((KEY_SNAPSHOT, serde_json::to_string(&snapshot)?));
         let dismissed = dismissed_set(&next.state.decisions);
         for r in &mut rows {
-            r.dismissed = dismissed.contains(&(r.role.clone(), r.email.trim().to_lowercase()));
+            r.dismissed =
+                dismissed.contains(&(role_key(&r.role, &r.unit), r.email.trim().to_lowercase()));
         }
         let map = candidate_map(&rows, &next.state.confirmed);
         values.push((KEY_ROLE_CANDIDATES, serde_json::to_string(&map)?));
@@ -1659,6 +1704,13 @@ mod tests {
         }
     }
 
+    fn lead(unit: &str, email: &str, action: &str) -> FlowRoleDecisionRequest {
+        FlowRoleDecisionRequest {
+            unit: unit.into(),
+            ..req(UNIT_LEAD, email, action)
+        }
+    }
+
     fn row(role: &str, email: &str) -> CandidateRow {
         CandidateRow {
             role: role.into(),
@@ -1757,6 +1809,53 @@ mod tests {
     }
 
     #[test]
+    fn ユニット長はユニットごとに1人() {
+        let run = |s: &RolesState, r: &FlowRoleDecisionRequest| apply_decision(s, r, "o", "t", &[]);
+        let one = run(
+            &RolesState::default(),
+            &lead("第1", "a@example.com", "confirm"),
+        )
+        .unwrap();
+        // 別のユニットには別の人も、同じ人も確かめられる
+        let two = run(&one, &lead("第2", "b@example.com", "confirm")).unwrap();
+        assert_eq!(
+            two.confirmed.keys().collect::<Vec<_>>(),
+            ["ユニット長:第1", "ユニット長:第2"]
+        );
+        // 同じユニットの 2 人目と、ユニットの無いものは断る
+        assert_eq!(
+            run(&two, &lead("第1", "c@example.com", "confirm")),
+            Err(DecideError::RoleTaken {
+                role: "ユニット長（第1）".into(),
+                current: "a@example.com".into()
+            })
+        );
+        assert_eq!(
+            run(&two, &lead(" ", "c@example.com", "confirm")),
+            Err(DecideError::UnitRequired)
+        );
+        // 確かめを外すのは、そのユニットの分だけ
+        assert!(run(&two, &lead("第2", "a@example.com", "unconfirm")).is_err());
+        // 「直す」でユニットだけを変えたら、元のユニットからは外れる
+        let mut r = lead("第3", "a@example.com", "confirm");
+        r.from_role = UNIT_LEAD.into();
+        r.from_unit = "第1".into();
+        r.from_email = "a@example.com".into();
+        let moved = run(&two, &r).unwrap();
+        assert_eq!(
+            moved.confirmed.keys().collect::<Vec<_>>(),
+            ["ユニット長:第2", "ユニット長:第3"]
+        );
+        let views = confirmed_views(&moved, &[]);
+        assert_eq!(
+            (views[1].role.as_str(), views[1].unit.as_str()),
+            ("ユニット長", "第3")
+        );
+        assert!(dismissed_set(&moved.decisions)
+            .contains(&("ユニット長:第1".into(), "a@example.com".into())));
+    }
+
+    #[test]
     fn 確かめを外すときは確かめた人しか外せない() {
         let mut state = RolesState::default();
         state.confirmed.insert("SV".into(), "a@example.com".into());
@@ -1785,7 +1884,7 @@ mod tests {
         let state = RolesState::default();
         let next = apply_decision(
             &state,
-            &req("ユニット長", "a@example.com", "confirm"),
+            &lead("第1", "a@example.com", "confirm"),
             "o",
             "t",
             &[],
@@ -2156,10 +2255,12 @@ mod tests {
         assert_eq!(l.state.confirmed.len(), 1);
         assert!(l.broken);
         assert!(stored(&[(ROLES_KEY, "{broken")]).broken);
+        // ユニットの無いユニット長は使わない
+        assert!(stored(&[(ROLES_KEY, r#"{"ユニット長":"b@example.com"}"#)]).broken);
         assert!(stored(&[(KEY_DECISIONS, "{broken")]).broken);
         let ok = stored(&[(
             ROLES_KEY,
-            r#"{"SV":"a@example.com","ユニット長":"b@example.com"}"#,
+            r#"{"SV":"a@example.com","ユニット長:第1":"b@example.com"}"#,
         )]);
         assert!(!ok.broken);
         assert_eq!(ok.state.confirmed.len(), 2);

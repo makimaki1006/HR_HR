@@ -27,6 +27,7 @@ pub(crate) fn task() -> FlowTask {
         due_on: "2026-12-15".into(),
         overdue_days: 0,
         count: None,
+        carried_count: None,
         can_mark_done: false,
         hubspot_url: "https://app.hubspot.com/contacts/1/record/0-3/9001/".into(),
         app_url: Some("/app/job-copy?deal=9001".into()),
@@ -704,6 +705,25 @@ pub(crate) mod fake {
                     })
                     .collect();
                 json!({ "results": results })
+            }
+            // POST /crm/v4/associations/{from}/{to}/batch/read (結び付きの無い id は errors に入る)
+            ["crm", "v4", "associations", from, to, "batch", "read"] => {
+                let map = fake.assoc.get(&((*from).to_string(), (*to).to_string()));
+                let (mut results, mut errors) = (vec![], vec![]);
+                for id in body["inputs"].as_array().into_iter().flatten() {
+                    let id = id["id"].as_str().unwrap_or_default();
+                    match map.and_then(|m| m.get(id)).filter(|t| !t.is_empty()) {
+                        Some(tos) => results.push(json!({
+                            "from": { "id": id },
+                            "to": tos.iter().map(|t| json!({ "toObjectId": t })).collect::<Vec<_>>(),
+                        })),
+                        None => errors.push(json!({
+                            "subCategory": "crm.associations.NO_ASSOCIATIONS_FOUND",
+                            "context": { "fromObjectId": [id] },
+                        })),
+                    }
+                }
+                json!({ "results": results, "errors": errors })
             }
             // GET /crm/v4/objects/{from}/{id}/associations/{to}
             ["crm", "v4", "objects", from, id, "associations", to] => {

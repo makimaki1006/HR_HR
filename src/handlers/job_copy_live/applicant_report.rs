@@ -13,6 +13,11 @@ use chrono::NaiveDate;
 
 /// 「新しい応募」とみなす日数（今日を含む）。仮の値（2026-12-22 Claude の案、未合意）。
 const RECENT_DAYS: i64 = 7;
+/// 流れの見張り役が見る応募の、一番古い日まで（今日を含まない）。5 営業日は、連休をはさむと 13 日になる。
+/// 応募の時刻・氏名と、メールの本文はこの日数だけ読む（画面と見張り役が同じ控えを使うため、広い方にそろえる）。
+const WATCH_DAYS: i64 = 14;
+/// 応募の集計がこれより古ければ、いつの分かを添える（仮）。
+const FACTS_OLD: chrono::Duration = chrono::Duration::hours(3);
 #[derive(Serialize, ts_rs::TS)]
 struct ApplicantReportRow {
     deal_id: String,
@@ -26,6 +31,10 @@ struct ApplicantReportRow {
     /// 報告の記録が無い応募の数。報告が要るかを担当が決める応募（`screened`）は入れない。
     #[ts(type = "number")]
     unreported: usize,
+    /// 記録が無い応募（応募の番号と日）。画面には返さない（流れの見張り役が使う）。
+    #[serde(skip)]
+    #[ts(skip)]
+    missing: Vec<(String, NaiveDate)>,
     /// 記録が無い応募のうち、最も古い応募の日。
     unreported_since: Option<String>,
     /// その応募の日から今日までの日数。
@@ -149,11 +158,15 @@ fn hs_record(record: &Record) -> HubSpotRecord {
     }
 }
 /// 直近の応募 → 応募の日と、付いている取引。更新した契約などで 1 件の応募が複数の取引に付く。
-fn recent(snapshot: &Snapshot, today: NaiveDate) -> BTreeMap<&str, (NaiveDate, Vec<String>)> {
+fn recent(
+    snapshot: &Snapshot,
+    from: NaiveDate,
+    today: NaiveDate,
+) -> BTreeMap<&str, (NaiveDate, Vec<String>)> {
     let mut applications: BTreeMap<&str, (NaiveDate, Vec<String>)> = BTreeMap::new();
     for (deal, facts) in &snapshot.facts {
         for (id, day) in &facts.application_days {
-            if let Some(day) = day.filter(|d| (0..RECENT_DAYS).contains(&(today - *d).num_days())) {
+            if let Some(day) = day.filter(|d| (from..=today).contains(d)) {
                 let entry = applications.entry(id).or_insert_with(|| (day, vec![]));
                 entry.1.push(deal.clone());
             }
@@ -162,10 +175,25 @@ fn recent(snapshot: &Snapshot, today: NaiveDate) -> BTreeMap<&str, (NaiveDate, V
     applications
 }
 
+/// 画面に出す応募の、一番古い日
+fn screen_from(today: NaiveDate) -> NaiveDate {
+    today - chrono::Duration::days(RECENT_DAYS - 1)
+}
+/// 時刻・氏名を読む応募（画面と見張り役で同じ）
+fn applicants_to_read(snapshot: &Snapshot, today: NaiveDate) -> Vec<String> {
+    recent(snapshot, today - chrono::Duration::days(WATCH_DAYS), today)
+        .into_keys()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `from` 以降の応募を、案件ごとにまとめる。
+#[allow(clippy::too_many_arguments)]
 fn build(
     snapshot: &Snapshot,
     query: &OwnerQuery,
     email: &str,
+    from: NaiveDate,
     today: NaiveDate,
     mail: Option<(&Store, bool)>,
     app: Option<&str>,
@@ -183,7 +211,7 @@ fn build(
     // 1 件の応募は、集計対象の取引のうち 1 つだけに数える（生きている主契約 → 新しい契約の順）。
     // 同じ組み合わせの取引は同じ答えになるので、組み合わせごとに 1 回だけ選ぶ。
     let mut by_deals: BTreeMap<Vec<String>, Vec<(NaiveDate, String)>> = BTreeMap::new();
-    for (id, (day, deals)) in recent(snapshot, today) {
+    for (id, (day, deals)) in recent(snapshot, from, today) {
         by_deals
             .entry(deals)
             .or_default()
@@ -278,11 +306,17 @@ fn build(
             let count = |e: Evidence| results.iter().filter(|x| **x == e).count();
             // 古いメールしか無い間は、記録が無いと言い切らない。
             let current = mail.is_some_and(|(_, current)| current);
-            let missing: Vec<NaiveDate> = results
+            let missing: Vec<(String, NaiveDate)> = results
                 .iter()
-                .zip(&known)
+                .zip(
+                    g.apps
+                        .iter()
+                        .zip(&people)
+                        .filter(|(_, who)| who.is_some())
+                        .map(|(app, _)| app),
+                )
                 .filter(|(e, _)| **e == Evidence::None)
-                .map(|(_, (day, _))| *day)
+                .map(|(_, (day, app))| (app.clone(), *day))
                 .collect();
             let unread = match mail {
                 None => 0,
@@ -343,7 +377,11 @@ fn build(
             // 知らせのメールか、記録ありの根拠にしたメールのうち、新しいほう。
             let last = last_report(&found).max(basis.keys().next_back().copied());
             // 並べ替え用: 記録が無い応募の、待たせている日数の合計。
-            let waited: i64 = waiting.iter().map(|d| (today - *d).num_days() + 1).sum();
+            let waited: i64 = waiting
+                .iter()
+                .map(|(_, d)| (today - *d).num_days() + 1)
+                .sum();
+            let since = waiting.iter().map(|(_, d)| *d).min();
             let sheet_url = g.sheet.as_ref().and_then(|(_, url)| web_url(url));
             let row = ApplicantReportRow {
                 deal_name: deal.record.value("dealname").map(str::to_owned),
@@ -356,8 +394,9 @@ fn build(
                 applications: g.apps.len(),
                 latest_application: latest.to_string(),
                 unreported: waiting.len(),
-                unreported_since: waiting.iter().min().map(ToString::to_string),
-                unreported_days: waiting.iter().min().map(|d| (today - *d).num_days()),
+                unreported_since: since.map(|d| d.to_string()),
+                unreported_days: since.map(|d| (today - d).num_days()),
+                missing: waiting,
                 screened,
                 by_stage: count(Evidence::Stage),
                 report,
@@ -404,6 +443,134 @@ fn build(
     (rows.into_iter().map(|(_, row)| row).collect(), ended)
 }
 
+/// 報告の記録が見つからない応募がある案件（流れの見張り役に渡す。応募者の名前・メールの件名は入れない）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct UnreportedDeal {
+    pub deal_id: String,
+    pub deal_name: String,
+    pub pipeline: String,
+    pub stage: String,
+    /// コンサル担当・取引の担当（HubSpot の担当者の番号）。
+    pub consultant: String,
+    pub owner: String,
+    /// 記録が見つからない応募（番号と応募の日。古い順）。
+    pub missing: Vec<(String, NaiveDate)>,
+    /// 知らせのメールはあるが、この応募のことか決めきれない応募の数。
+    pub uncertain: usize,
+    /// ペルソナ外など、報告が要るかを担当が決める応募の数。
+    pub screened: usize,
+    pub sheet_url: Option<String>,
+    pub sheet_from_other_deal: bool,
+}
+/// 報告の記録を確かめられなかった理由。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReportsUnread {
+    /// 案件管理の読み取りがまだ無い（鍵が無い・起動の途中）。
+    NoService,
+    /// 応募の集計がまだ無い。
+    Applications,
+    /// いまのメールまで読めていない。
+    Mails,
+}
+/// 画面の「記録が無い応募がある」（`unreported`）の行だけ。担当のメールが HubSpot に 1 通も無い案件
+/// （`no_log`）は確かめられないので入れない。
+fn unreported_deals(
+    snapshot: &Snapshot,
+    from: NaiveDate,
+    today: NaiveDate,
+    store: &Store,
+) -> Vec<UnreportedDeal> {
+    let all = OwnerQuery {
+        owner_field: None,
+        owner: Some("all".into()),
+    };
+    let (rows, _) = build(snapshot, &all, "", from, today, Some((store, true)), None);
+    rows.into_iter()
+        .filter(|r| r.report == "unreported")
+        .filter_map(|r| {
+            let deal = snapshot.deals.get(&r.deal_id)?;
+            let get = |k: &str| deal.record.value(k).unwrap_or("").to_owned();
+            let mut missing = r.missing;
+            missing.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
+            Some(UnreportedDeal {
+                deal_name: r.deal_name.unwrap_or_default(),
+                pipeline: get("pipeline"),
+                stage: get("dealstage"),
+                consultant: deal.assignment.consultant.clone().unwrap_or_default(),
+                owner: deal.assignment.hubspot_owner_id.clone().unwrap_or_default(),
+                missing,
+                uncertain: r.uncertain,
+                screened: r.screened,
+                sheet_url: r.sheet_url,
+                sheet_from_other_deal: r.sheet_from_other_deal,
+                deal_id: r.deal_id,
+            })
+        })
+        .collect()
+}
+/// 報告の記録が見つからない応募がある案件と、応募の集計の時刻。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Unreported {
+    pub deals: Vec<UnreportedDeal>,
+    /// 応募の集計が古いときだけ、いつの集計か。そのあとの応募は入っていない。
+    pub old_facts: Option<chrono::DateTime<chrono::FixedOffset>>,
+}
+/// 画面と同じ計算で、報告の記録が見つからない応募がある案件を返す（読み取りだけ）。
+/// `from` は、今日から見て一番古い応募の日。取引・応募の集計がまだ無い、手元のメールが古いときは、
+/// 読み終わるまで `wait` まで待つ。終わらなければ「無い」とは言わずに断る。
+pub(crate) async fn unreported(
+    internal: Vec<String>,
+    wait: Duration,
+    from: impl Fn(NaiveDate) -> NaiveDate,
+) -> Result<Unreported, ReportsUnread> {
+    let service = super::deal_access::registered().ok_or(ReportsUnread::NoService)?;
+    unreported_with(&service, internal, wait, from).await
+}
+async fn unreported_with(
+    service: &JobReadService,
+    internal: Vec<String>,
+    wait: Duration,
+    from: impl Fn(NaiveDate) -> NaiveDate,
+) -> Result<Unreported, ReportsUnread> {
+    let until = Instant::now() + wait;
+    loop {
+        let view = owner_todo::work_view(service).await;
+        let now = chrono::Utc::now();
+        let mut why = ReportsUnread::Applications;
+        // 取引の控えは、CRM から取引を保存するたびに捨てられる。無ければ、読み直しが終わるのを待つ。
+        if let Some(snapshot) = view.snapshot.filter(|s| s.complete && !view.partial) {
+            why = ReportsUnread::Mails;
+            let today = owner_todo::today(now);
+            let oldest = from(today).max(today - chrono::Duration::days(WATCH_DAYS));
+            let mut found = None;
+            service.report_mails.view(
+                &service.hs,
+                applicants_to_read(&snapshot, today),
+                internal.clone(),
+                |store, status| {
+                    // 一番古い応募の日のメールまで読めているか
+                    if status == Status::Ready && store.from().is_some_and(|d| d < oldest) {
+                        found = Some(unreported_deals(&snapshot, oldest, today, store));
+                    }
+                },
+            );
+            if let Some(deals) = found {
+                return Ok(Unreported {
+                    deals,
+                    old_facts: view
+                        .facts_built_at
+                        .filter(|at| now - *at > FACTS_OLD)
+                        .map(|at| at.with_timezone(&crate::flow::detect::jst())),
+                });
+            }
+        }
+        if Instant::now() >= until {
+            return Err(why);
+        }
+        tokio::time::sleep(Duration::from_secs(2).min(wait)).await;
+    }
+}
+
 pub(super) async fn read(
     State(state): State<Arc<AppState>>,
     Extension(access): Extension<Access>,
@@ -432,10 +599,7 @@ pub(super) async fn read(
     if let Some(snapshot) = view.snapshot.filter(|s| s.complete && !view.partial) {
         body.status = "ready";
         let today = owner_todo::today(chrono::Utc::now());
-        let ids = recent(&snapshot, today)
-            .into_keys()
-            .map(str::to_owned)
-            .collect();
+        let ids = applicants_to_read(&snapshot, today);
         let internal = state.config.allowed_domains.clone();
         // 手元のメールで答える（画面を待たせない。古ければ裏で読み直しが始まる）。
         service
@@ -454,8 +618,15 @@ pub(super) async fn read(
                     body.mail_from = store.from().map(|d| d.to_string());
                 }
                 let store = readable.then_some((store, status == Status::Ready));
-                (body.rows, body.ended_applications) =
-                    build(&snapshot, &query, &email, today, store, app.as_deref());
+                (body.rows, body.ended_applications) = build(
+                    &snapshot,
+                    &query,
+                    &email,
+                    screen_from(today),
+                    today,
+                    store,
+                    app.as_deref(),
+                );
             });
     }
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(body)))
@@ -532,7 +703,10 @@ mod tests {
             owner_field: None,
             owner: Some("all".into()),
         };
-        build(s, &all, "a@example.test", day("2026-12-22"), m, app)
+        {
+            let today = day("2026-12-22");
+            build(s, &all, "a@example.test", screen_from(today), today, m, app)
+        }
     }
     fn run(s: &Snapshot, m: Option<&Store>, app: Option<&str>) -> Vec<ApplicantReportRow> {
         run_all(s, m, app).0
@@ -647,6 +821,84 @@ mod tests {
         assert_eq!((row.report, row.unreported), ("no_log", 1));
         m.log_for_test("77");
         assert_eq!(run(&s, Some(&m), None)[0].report, "unreported");
+    }
+
+    /// 流れの見張り役に渡す分は、画面の「記録が無い応募」の行・件数と同じで、応募者の名前を含まない。
+    #[test]
+    fn the_flow_gets_the_same_applications_as_the_screen() {
+        let mut s = Snapshot::default();
+        let apps = [
+            ("b", "2026-12-21"),
+            ("a", "2026-12-20"),
+            ("told", "2026-12-19"),
+            ("new", "2026-12-22"),
+        ];
+        add(&mut s, "1", LIVE, "2026-10-01", SHEET, &apps);
+        add(&mut s, "2", LIVE, "2026-10-01", "", &[("c", "2026-12-20")]);
+        s.deals.get_mut("2").unwrap().assignment.consultant = Some("77".into());
+        let people = [
+            ["a", "2026-12-20T10:00:00+09:00", "架空 一郎", "応募受付"],
+            ["b", "2026-12-21T10:00:00+09:00", "合成 花子", "応募受付"],
+            ["told", "2026-12-19T10:00:00+09:00", "見本 次郎", "応募受付"],
+            ["c", "2026-12-20T10:00:00+09:00", "例示 三郎", "応募受付"],
+        ];
+        let news = ["1", "2026-12-19T11:00:00+09:00", NEWS, ""];
+        let m = store(&people, &[news]);
+        let got = unreported_deals(&s, day("2026-12-16"), day("2026-12-22"), &m);
+        // 担当のメールが 1 通も無い 2 は、確かめられないので入れない
+        assert_eq!(got.len(), 1);
+        let screen = run(&s, Some(&m), None);
+        let row = screen.iter().find(|r| r.deal_id == "1").unwrap();
+        assert_eq!(got[0].missing.len(), row.unreported);
+        assert_eq!(
+            got[0].missing,
+            [
+                ("a".to_owned(), day("2026-12-20")),
+                ("b".to_owned(), day("2026-12-21"))
+            ]
+        );
+        assert_eq!(got[0].sheet_url.as_deref(), Some(SHEET));
+        assert!(!format!("{got:?}").contains("架空 一郎"));
+    }
+
+    /// 取引の控えが無い（CRM の保存で捨てられた直後など）ときは、読み終わるまで待って返す。
+    #[tokio::test]
+    async fn the_flow_waits_until_the_deals_are_read_again() {
+        let service = JobReadService::with_base("t".into(), "http://127.0.0.1:9".into()).unwrap();
+        let today = owner_todo::today(chrono::Utc::now());
+        let old = (today - chrono::Duration::days(9)).to_string();
+        let mut s = Snapshot::default();
+        s.complete = true;
+        add(&mut s, "1", LIVE, "2026-10-01", SHEET, &[("a", &old)]);
+        let at = format!("{old}T10:00:00+09:00");
+        let people = [["a", at.as_str(), "架空 一郎", "応募受付"]];
+        service
+            .report_mails
+            .set_for_test(Store::for_test(today, &people, &[]));
+        let wait = Duration::from_millis(50);
+        let from = |t: NaiveDate| t - chrono::Duration::days(9);
+        // まだ無い
+        let r = unreported_with(&service, vec![], wait, from).await;
+        assert_eq!(r.unwrap_err(), ReportsUnread::Applications);
+        let later = service.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let built = chrono::Utc::now() - chrono::Duration::hours(4);
+            owner_todo::set_work_for_test(&later, s, built).await;
+        });
+        let r = unreported_with(&service, vec![], Duration::from_secs(10), from)
+            .await
+            .unwrap();
+        // 画面の 7 日より前の応募でも、求めた日からなら出る
+        assert_eq!(r.deals.len(), 1);
+        assert_eq!(r.deals[0].missing[0].0, "a");
+        // 4 時間前の集計なので、いつの分かが付く
+        assert!(r.old_facts.is_some());
+        // 求めた日より前の応募は出ない
+        let r = unreported_with(&service, vec![], wait, |t| t)
+            .await
+            .unwrap();
+        assert!(r.deals.is_empty());
     }
 
     #[test]

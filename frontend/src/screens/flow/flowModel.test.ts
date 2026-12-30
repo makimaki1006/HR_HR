@@ -5,6 +5,7 @@ import {
   assigneeState,
   bucketOf,
   compareTasks,
+  groupCarried,
   groupTasks,
   isOverdue,
   junctionRank,
@@ -35,6 +36,7 @@ function task(over: Partial<FlowTask> & { junction: string }): FlowTask {
     due_on: TODAY,
     overdue_days: 0,
     count: null,
+    carried_count: null,
     can_mark_done: false,
     hubspot_url: "https://app.hubspot.com/contacts/0/record/0-3/1",
     app_url: "/app/job-copy?deal=1",
@@ -80,8 +82,12 @@ describe("工程の順", () => {
     expect(stageOf("J18")).toBe("handover");
     expect(stageOf("J19")).toBe("first");
     expect(stageOf("J20")).toBe("listing");
+    expect(["J16b", "J16c", "J16d"].map(stageOf)).toEqual(["order", "order", "order"]);
+    expect(stageOf("J20c")).toBe("operation");
     expect(stageOf("J21")).toBe("applicant");
+    expect(stageOf("J21b")).toBe("applicant");
     expect(stageOf("J22")).toBe("operation");
+    expect(stageOf("J22d")).toBe("operation");
     expect(stageOf("J24")).toBe("renewal");
     expect(stageOf("J25")).toBe("recontract");
   });
@@ -259,5 +265,27 @@ describe("見本（架空の 10 行）", () => {
       if (t.object_type === "deal") expect(t.title).toContain("合成");
       else expect(t.title).toMatch(/^応募 \d+$/);
     }
+  });
+});
+
+describe("groupCarried", () => {
+  it("前から残っているものを決まりごと・担当ごとに 1 行にまとめ、まとめた行の件数を足す", () => {
+    const [base] = buildFixtureResponse("2027-01-06").tasks;
+    if (!base) throw new Error("見本の行が無い");
+    const row = (over: Partial<FlowTask>): FlowTask => ({ ...base, ...over });
+    const x = { assignee_email: "x@example.test", assignee_name: "合成X" };
+    const y = { assignee_email: "y@example.test", assignee_name: "合成Y" };
+    const groups = groupCarried([
+      row({ ...x, key: "a", junction: "J23", junction_label: "継続の情報", count: null }),
+      row({ ...x, key: "b", junction: "J23", junction_label: "継続の情報", count: null }),
+      row({ ...x, key: "c", junction: "J04", junction_label: "架電", count: 7 }),
+      row({ ...y, key: "d", junction: "J23", junction_label: "継続の情報", count: null }),
+    ]);
+    expect(groups.map((g) => [g.junction, g.assignee, g.count, g.tasks.length])).toEqual([
+      ["J04", "合成X", 7, 1],
+      ["J23", "合成X", 2, 2],
+      ["J23", "合成Y", 1, 1],
+    ]);
+    expect(groupCarried([])).toEqual([]);
   });
 });

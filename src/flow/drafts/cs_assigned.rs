@@ -7,8 +7,8 @@
 //! ## 決まり
 //! - **顧客へ送る文は表示とコピーだけ**（送るボタンは作らない。人が Gmail などで押す）
 //! - 担当のカレンダーに予定を入れない。HubSpot に項目を作らない
-//! - 初回 MTG の予定日は HR_HR 側の記録（`flow_records` の `first_mtg_date`）に入れる欄に出すだけ
-//!   （入れる口は 2-0 の 2 段目。入れた記録を J19 の日付の元に使うのも 2 段目）
+//! - 初回 MTG の予定日は HR_HR 側の記録（`flow_records` の `first_mtg_date`）を出すだけ。入れる欄・会議・案内の文は
+//!   `first_meeting`（6-2）にまとめてある
 //! - **空いている枠は Zoom の予定だけで見ている**。社内の会議など、Zoom に無い予定は分からないので、
 //!   必ず画面にそう出す。Zoom を読めない日は候補を出さず、そう書く
 //! - 材料が無い・読めないときは空のまま「無い」「読めなかった」を分けて warnings に出す。推測で埋めない
@@ -422,7 +422,7 @@ fn zoom_status(status: u16) -> Result<(), ZoomState> {
 }
 
 /// 担当 1 人の Zoom の「これからの会議」（`GET /users/{メール}/meetings?type=upcoming`）。
-async fn read_zoom(email: &str, now: DateTime<FixedOffset>) -> ZoomState {
+pub(super) async fn read_zoom(email: &str, now: DateTime<FixedOffset>) -> ZoomState {
     let Some(zoom) = ZoomClient::from_env() else {
         return ZoomState::NotConfigured;
     };
@@ -618,7 +618,7 @@ pub struct Inputs {
     pub now: DateTime<FixedOffset>,
 }
 
-fn parse_day(v: &str) -> Option<NaiveDate> {
+pub(super) fn parse_day(v: &str) -> Option<NaiveDate> {
     let v = v.trim();
     if let Ok(d) = NaiveDate::parse_from_str(v, "%Y-%m-%d") {
         return Some(d);
@@ -829,7 +829,7 @@ pub fn assemble(task: &FlowTask, input: &Inputs, settings: &Resolved) -> Vec<Flo
 // ---------------------------------------------------------------------------
 
 /// 取引に結び付いた会社（1 件目）の名前。
-async fn first_company(
+pub(super) async fn first_company(
     hubspot: &HubSpotClient,
     assoc: &BTreeMap<String, (Vec<AssociationRef>, bool)>,
 ) -> Result<Option<String>, DraftError> {
@@ -849,7 +849,7 @@ async fn first_company(
 }
 
 /// 取引に結び付いたコンタクトのメール（重複なし・上限あり）。
-async fn contact_emails(
+pub(super) async fn contact_emails(
     hubspot: &HubSpotClient,
     assoc: &BTreeMap<String, (Vec<AssociationRef>, bool)>,
 ) -> Result<(Vec<String>, bool), DraftError> {
@@ -877,7 +877,7 @@ async fn contact_emails(
 
 /// HubSpot の担当者の JSON から氏名（姓 + 名。求人・アポへ写す担当名と同じ
 /// `consultant_webhook::owner_display_name` の形）。
-fn owner_name_of(v: &Value) -> Option<String> {
+pub(super) fn owner_name_of(v: &Value) -> Option<String> {
     let name = crate::hubspot::consultant_webhook::owner_display_name(
         v["lastName"].as_str().unwrap_or(""),
         v["firstName"].as_str().unwrap_or(""),
