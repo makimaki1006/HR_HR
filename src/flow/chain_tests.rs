@@ -1456,40 +1456,54 @@ async fn stuck(c: &mut Chain) {
         .await;
 }
 
-/// 動かし始める日 (2027-01-04) をまたぐ取引。前から残っているものだけを畳む (D108)。12/29〜1/3 は休み
+/// 動かし始める日 (2027-01-04) をまたぐ取引。12/29〜1/3 は休み。
+/// 始まりも期限も前のものだけを畳み (D108)、商談がこれからのアポは畳まない (D116)
 async fn go_live(c: &mut Chain) {
     let owner = ("hubspot_owner_id", "101");
     c.deal(KEI_DEAL, "2026-12-15T10:00", KEI, "53282375", &[owner]);
     c.deal("1013", "2026-12-28T10:00", KEI, "53282375", &[owner]);
-    for (id, day) in [(FS_DEAL, "2027-01-04"), ("1012", "2027-01-05")] {
-        let meeting = [owner, ("scheduled_business_meeting_date", day)];
-        c.deal(id, "2026-12-21T10:00", SHO, "52035886", &meeting);
+    for (id, pipeline, stage, day) in [
+        (FS_DEAL, SHO, "52035886", "2027-01-04"),
+        ("1012", SHO, "52035886", "2027-01-05"),
+        (BPO_DEAL, BPO, "1095457875", "2027-01-06"),
+    ] {
+        let meeting = [
+            owner,
+            ("bpo_26", "301"),
+            ("scheduled_business_meeting_date", day),
+            MEETING[1],
+        ];
+        c.deal(id, "2026-12-21T10:00", pipeline, stage, &meeting);
     }
-    let old = ("前:J15", "ops", "2026-12-17");
-    let new = ("J15", "ops", "2027-01-05");
-    c.step(
-        "動かし始める日",
-        "2027-01-04T10:00",
-        &[
-            old,
-            new,
-            // 切れ目 12: 初日の商談の前確は、期限が前の営業日 (12/28) なので畳まれる
-            ("前:J07", "fs1", "2026-12-28"),
-            ("J07", "fs1", "2027-01-04"),
-        ],
-    )
-    .await;
-    c.step(
-        "2 日後",
-        "2027-01-06T10:00",
-        &[
-            old,
-            new,
-            ("J08", "fs1", "2027-01-05"),
-            ("J08", "fs1", "2027-01-06"),
-        ],
-    )
-    .await;
+    // 同じ担当に配られた 2 件は、期限が前のものと後のもので行が分かれる
+    for (id, day) in [("1014", "2026-12-01"), ("1015", "2026-12-21")] {
+        let t = format!("{day}T10:00");
+        let assigned = ("hubspot_owner_assigneddate", &*utc(&t));
+        c.deal(
+            id,
+            &t,
+            "default",
+            "appointmentscheduled",
+            &[owner, assigned],
+        );
+    }
+    let both = [
+        ("前:J15", "ops", "2026-12-17"),
+        ("J15", "ops", "2027-01-05"),
+        ("前:J04", "fs1", "2026-12-15"),
+        ("J04", "fs1", "2027-01-08"),
+        ("J06b", "fs1", "2027-01-04"),
+    ];
+    let mut want = both.to_vec();
+    want.extend([("J07", "fs1", "2027-01-04"), ("J07", "fs1", "2027-01-04")]);
+    c.step("動かし始める日", "2027-01-04T10:00", &want).await;
+    let mut want = both.to_vec();
+    want.extend([
+        ("J07", "fs1", "2027-01-05"),
+        ("J08", "fs1", "2027-01-05"),
+        ("J08", "fs1", "2027-01-06"),
+    ]);
+    c.step("2 日後", "2027-01-06T10:00", &want).await;
 }
 
 /// 暦の行。取引が無くても出る。月初の行は、済みにするまで残り、済みにすると翌月まで出ない
