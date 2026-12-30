@@ -17,6 +17,7 @@
 pub mod actions;
 pub mod detect;
 pub mod drafts;
+pub mod order;
 pub mod read;
 pub mod records;
 pub mod routes;
