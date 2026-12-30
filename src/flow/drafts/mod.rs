@@ -73,6 +73,7 @@ pub mod listing_status;
 // 3-3 目標の案
 
 // 3-5 掲載前の確認
+pub mod prepublish;
 
 // 4-1 返った申込書
 
@@ -129,7 +130,7 @@ static ALL: &[&dyn Drafter] = &[
     // 3-3 目標の案
 
     // 3-5 掲載前の確認
-
+    &prepublish::DRAFTER,
     // 4-1 返った申込書
 
     // 4-2 1 次チェックの照合
