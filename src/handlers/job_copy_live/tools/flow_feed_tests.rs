@@ -139,10 +139,13 @@ fn 掲載中なのに7日応募が無い案件だけを回の日から出す() {
         started: None,
         ..listing(Live)
     };
-    let one = |l: Vec<One>| ids(&quiet(vec![work("1", "a", l, &[])]));
-    assert_eq!(one(vec![no_start.clone()]), (vec![], 1));
-    assert_eq!(one(vec![no_start.clone(), young.clone()]), (vec![], 1));
-    assert_eq!(one(vec![no_start, listing(Live)]).0.len(), 1);
+    let one = |l: Vec<One>| {
+        let f = quiet(vec![work("1", "a", l, &[])]);
+        (f.deals.len(), f.unknown)
+    };
+    assert_eq!(one(vec![no_start.clone()]), (0, 1));
+    assert_eq!(one(vec![no_start.clone(), young.clone()]), (0, 1));
+    assert_eq!(one(vec![no_start, listing(Live)]), (1, 0));
     // 確かめられない: 応募日の無い応募・媒体の取り込みが止まっている・状態が読めない
     let mut undated = work("1", "a", live(), &[]);
     undated.apps.as_mut().unwrap().undated = 1;
