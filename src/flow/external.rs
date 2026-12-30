@@ -13,18 +13,23 @@
 //!   (`drafts::mtg_promise`) で、担当と管理者だけに見せる (D53)
 //! - 受け取る文は、部品の側で `mask_names` を通した伏せ済みの文だけ
 //!
-//! 周回へのつなぎ（いつ・どの取引について一覧を引くか）は、1-1 の 2 本目が main に入ってから足す。
-
-use std::collections::BTreeMap;
+//! 周回 (`worker`) は手元の値 (案件管理が持っている取引の一覧と、コンサルKPI のシート) だけを使い、
+//! 期限を過ぎていても取りに行かない。取り直すのは営業日の朝 7 時からの 1 回 (朝の知らせの前。
+//! 失敗したら 9 時までに 2 回までやり直す) と、起動の 5 分後の 1 回 (営業日の 7〜19 時だけ。
+//! 取引の全件の検索と担当者の一覧、シート 13 枚)。人が画面を開いて手元の値が新しくなれば、次の周回でそれを使う。
 
 use chrono::NaiveDate;
 use sha2::{Digest, Sha256};
 
 /// この決まりの番号（議事の約束）。
-pub const JUNCTION: &str = "J20b";
+/// `J20b` は「掲載前の確認」(決まりの表・`drafts::prepublish`) が使う (D97)
+pub const JUNCTION: &str = "J20c";
+/// この決まりの見出し。
+pub const LABEL: &str = "議事の約束";
 
 use super::detect::BusinessCalendar;
 use super::{AssigneeSource, FlowObjectType, FlowTask};
+use crate::handlers::job_copy_live::PromiseStamp;
 
 /// だれがやるか（MTG の前の知らせの「だれ」）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +76,10 @@ pub struct ExternalPromise {
     pub link_label: String,
     /// 古いかもしれない理由
     pub stale: Option<String>,
+    /// 取引のコンサル担当（メール, 名前）。決まらなければ None
+    pub assignee: Option<(String, String)>,
+    /// 元の記録を読んだ時刻（`MM/DD HH:MM`）
+    pub as_of: Option<String>,
 }
 
 impl ExternalPromise {
@@ -108,8 +117,6 @@ pub struct ExternalCtx<'a> {
     pub junction_label: &'a str,
     /// HubSpot のポータル ID
     pub portal_id: &'a str,
-    /// 取引の番号 → 担当（メール, 名前）。引くのは周回の側
-    pub assignees: &'a BTreeMap<String, (String, String)>,
     /// 担当が決まらないときの宛先（空なら担当なしで出す）
     pub fallback_email: &'a str,
 }
@@ -119,11 +126,76 @@ pub(crate) fn short_hash(s: &str) -> String {
     h.iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
 
+/// 電話の要約（電話の約束の元）を読めたか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PhoneRead {
+    /// 取り直して読めた
+    Read,
+    /// 取り直したが読めなかった
+    Failed,
+    /// 取り直していない（手元の値）
+    Held,
+}
+
+/// 引き直した結果。
+pub(crate) struct PromiseRead {
+    pub list: Vec<ExternalPromise>,
+    pub stamp: Option<PromiseStamp>,
+    pub phone: PhoneRead,
+    /// 手元に電話の要約があるか（無ければ `list` に電話の約束は入っていない）
+    pub has_phone: bool,
+}
+
+/// 元の記録を取り直す。(全部読めたか, 電話の要約を読めたか) を返す
+pub(crate) async fn refresh() -> (bool, PhoneRead) {
+    use crate::handlers::job_copy_live::{deal_access, refresh_promise_sources};
+    /// 取り直しを待つ上限。過ぎたら手元の値で出す
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(150);
+    let Some(service) = deal_access::registered() else {
+        return (false, PhoneRead::Failed);
+    };
+    match tokio::time::timeout(LIMIT, refresh_promise_sources(&service)).await {
+        Ok((all, true)) => (all, PhoneRead::Read),
+        _ => (false, PhoneRead::Failed),
+    }
+}
+
+/// 稼働中の取引の約束を引く（周回から）。失敗は人に見せる文で返す。
+/// 手元の記録が `since` から変わっていなければ `None`。`phone` は、直前の取り直しの結果 (していなければ `Held`)
+pub(crate) async fn read(
+    phone: PhoneRead,
+    since: Option<PromiseStamp>,
+) -> Result<Option<PromiseRead>, String> {
+    use crate::handlers::job_copy_live::{deal_access, mtg_promises, ToolError};
+    /// 数百件の取引の記録を組み立てるので、周回を長く止めないための上限
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+    let Some(service) = deal_access::registered() else {
+        return Err("案件管理の読み取りが始まっていません".into());
+    };
+    // 取り直した回は、結果 (電話の要約を読めたか) を必ず伝える
+    let since = since.filter(|_| phone == PhoneRead::Held);
+    match tokio::time::timeout(LIMIT, mtg_promises(&service, None, since.as_ref())).await {
+        Ok(Ok(None)) => Ok(None),
+        Ok(Ok(Some((list, stamp)))) => Ok(Some(PromiseRead {
+            list: list.into_iter().filter(ExternalPromise::is_task).collect(),
+            phone,
+            has_phone: stamp.summary.is_some(),
+            stamp: Some(stamp),
+        })),
+        Ok(Err(ToolError::Preparing)) => Err("案件の一覧を準備しています".into()),
+        Ok(Err(ToolError::Cannot(why))) => Err(why),
+        Ok(Err(ToolError::Read(_))) => Err("案件の記録を読めませんでした".into()),
+        Err(_) => Err("時間内に読めませんでした".into()),
+    }
+}
+
 /// 約束の一覧を「やること」にする（純粋関数。HubSpot も時計も読まない）。
 pub fn tasks_from(promises: &[ExternalPromise], ctx: &ExternalCtx) -> Vec<FlowTask> {
+    let mut seen = std::collections::HashSet::new();
     promises
         .iter()
-        .filter(|p| p.is_task())
+        // 同じ取引・同じ日の同じ文は 1 つにまとめる (番号が同じで「済み」も両方に効くため)
+        .filter(|p| p.is_task() && seen.insert(p.key()))
         .filter_map(|p| task_of(p, ctx))
         .collect()
 }
@@ -132,7 +204,7 @@ fn task_of(p: &ExternalPromise, ctx: &ExternalCtx) -> Option<FlowTask> {
     // 期限と、決まった日のどちらかが読めなければ出さない（推測で埋めない）。
     let due = NaiveDate::parse_from_str(p.due.as_deref()?, "%Y-%m-%d").ok()?;
     let said_on = NaiveDate::parse_from_str(&p.said_on, "%Y-%m-%d").ok()?;
-    let (email, name, missing, source) = match ctx.assignees.get(&p.deal_id) {
+    let (email, name, missing, source) = match &p.assignee {
         Some((email, name)) if !email.trim().is_empty() => (
             Some(email.clone()),
             Some(name.clone()),
@@ -155,12 +227,17 @@ fn task_of(p: &ExternalPromise, ctx: &ExternalCtx) -> Option<FlowTask> {
     } else {
         ""
     };
+    let as_of = p
+        .as_of
+        .as_ref()
+        .map(|t| format!("。{t} に読んだ記録"))
+        .unwrap_or_default();
     Some(FlowTask {
         key: p.key(),
         junction: JUNCTION.to_string(),
         junction_label: ctx.junction_label.to_string(),
         step_from: p.origin(),
-        action: format!("約束したことを期限までにする（中身は下書きの欄{recorded}）"),
+        action: format!("約束したことを期限までにする（中身は下書きの欄{recorded}{as_of}）"),
         assignee_email: email,
         assignee_name: name,
         assignee_missing: missing,
@@ -187,8 +264,6 @@ fn task_of(p: &ExternalPromise, ctx: &ExternalCtx) -> Option<FlowTask> {
 #[cfg(test)]
 mod tests {
     //! 値はすべて架空。対象の絞り込みと、行の形を確かめる。
-
-    use std::collections::BTreeMap;
 
     use chrono::NaiveDate;
 
@@ -220,6 +295,8 @@ mod tests {
             link: None,
             link_label: String::new(),
             stale: None,
+            assignee: None,
+            as_of: None,
             deal_id: over.deal_id.unwrap_or_else(|| "7001".into()),
             deal_name: "架空取引".into(),
             text,
@@ -232,16 +309,12 @@ mod tests {
         }
     }
 
-    fn ctx<'a>(
-        cal: &'a BusinessCalendar,
-        assignees: &'a BTreeMap<String, (String, String)>,
-    ) -> ExternalCtx<'a> {
+    fn ctx(cal: &BusinessCalendar) -> ExternalCtx<'_> {
         ExternalCtx {
             today: NaiveDate::parse_from_str(TODAY, "%Y-%m-%d").unwrap(),
             cal,
             junction_label: "議事の約束",
             portal_id: "0",
-            assignees,
             fallback_email: "",
         }
     }
@@ -249,7 +322,6 @@ mod tests {
     #[test]
     fn 弊社の分で期限があるものだけ出す() {
         let cal = BusinessCalendar::default();
-        let assignees = BTreeMap::new();
         let promises = vec![
             row(Over::default()),
             row(Over {
@@ -290,7 +362,7 @@ mod tests {
                 ..Default::default()
             }),
         ];
-        let tasks = tasks_from(&promises, &ctx(&cal, &assignees));
+        let tasks = tasks_from(&promises, &ctx(&cal));
         assert_eq!(tasks.len(), 1, "{tasks:?}");
         // 約束の文は、テスター全員に見える一覧に出さない
         let shown = serde_json::to_string(&tasks[0]).unwrap();
@@ -300,13 +372,11 @@ mod tests {
     #[test]
     fn 行の形は決まりの表の行と同じ() {
         let cal = BusinessCalendar::default();
-        let assignees = BTreeMap::from([(
-            "7001".to_string(),
-            ("synthetic@example.test".to_string(), "合成担当".to_string()),
-        )]);
-        let tasks = tasks_from(&[row(Over::default())], &ctx(&cal, &assignees));
+        let mut p = row(Over::default());
+        p.assignee = Some(("synthetic@example.test".into(), "合成担当".into()));
+        let tasks = tasks_from(&[p], &ctx(&cal));
         let t = &tasks[0];
-        assert_eq!(t.junction, "J20b");
+        assert_eq!(t.junction, "J20c");
         assert_eq!(t.junction_label, "議事の約束");
         assert_eq!(t.step_from, "2026-12-10 の議事");
         assert!(t.action.contains("中身は下書きの欄"), "{}", t.action);
@@ -335,13 +405,12 @@ mod tests {
     #[test]
     fn 電話の要約からの約束は前の工程が違う() {
         let cal = BusinessCalendar::default();
-        let assignees = BTreeMap::new();
         let tasks = tasks_from(
             &[row(Over {
                 from_minutes: Some(false),
                 ..Default::default()
             })],
-            &ctx(&cal, &assignees),
+            &ctx(&cal),
         );
         assert_eq!(tasks[0].step_from, "2026-12-10 の電話の要約");
     }
@@ -349,13 +418,12 @@ mod tests {
     #[test]
     fn 記録ありでも出し済みにはしない() {
         let cal = BusinessCalendar::default();
-        let assignees = BTreeMap::new();
         let tasks = tasks_from(
             &[row(Over {
                 evidence: Some("12/11 に電話をかけた記録があります（60 秒）".into()),
                 ..Default::default()
             })],
-            &ctx(&cal, &assignees),
+            &ctx(&cal),
         );
         assert_eq!(tasks.len(), 1);
         assert!(tasks[0].action.contains("記録あり"), "{}", tasks[0].action);
@@ -365,8 +433,7 @@ mod tests {
     #[test]
     fn 担当が引けなければ決まっていないとして出す() {
         let cal = BusinessCalendar::default();
-        let assignees = BTreeMap::new();
-        let mut c = ctx(&cal, &assignees);
+        let mut c = ctx(&cal);
         c.fallback_email = "synthetic-fallback@example.test";
         let tasks = tasks_from(&[row(Over::default())], &c);
         assert_eq!(
@@ -376,7 +443,7 @@ mod tests {
         assert!(tasks[0].assignee_missing);
         assert_eq!(tasks[0].assignee_source, AssigneeSource::Fallback);
         // 宛先も空なら、担当なしで出す
-        let tasks = tasks_from(&[row(Over::default())], &ctx(&cal, &assignees));
+        let tasks = tasks_from(&[row(Over::default())], &ctx(&cal));
         assert_eq!(tasks[0].assignee_email, None);
         assert!(tasks[0].assignee_missing);
     }
@@ -384,8 +451,7 @@ mod tests {
     #[test]
     fn keyは取引と決まった日と文で決まる() {
         let cal = BusinessCalendar::default();
-        let assignees = BTreeMap::new();
-        let c = ctx(&cal, &assignees);
+        let c = ctx(&cal);
         let a = tasks_from(&[row(Over::default())], &c)[0].key.clone();
         // 同じ約束は同じ key
         let again = tasks_from(&[row(Over::default())], &c)[0].key.clone();
@@ -405,7 +471,7 @@ mod tests {
         let mut masked = row(Over::default());
         masked.text = "（名前）さんの求人票を直す".into();
         assert_eq!(masked.key(), a);
-        assert!(a.starts_with("J20b:7001:2026-12-10:"));
+        assert!(a.starts_with("J20c:7001:2026-12-10:"));
         // URL にそのまま使える形
         assert!(a
             .bytes()
@@ -415,13 +481,12 @@ mod tests {
     #[test]
     fn 期限が過ぎていなければ0日() {
         let cal = BusinessCalendar::default();
-        let assignees = BTreeMap::new();
         let tasks = tasks_from(
             &[row(Over {
                 due: Some(Some("2026-12-18".into())),
                 ..Default::default()
             })],
-            &ctx(&cal, &assignees),
+            &ctx(&cal),
         );
         assert_eq!(tasks[0].overdue_days, 0);
     }
@@ -430,13 +495,12 @@ mod tests {
     fn 休みを数えない() {
         // 12/11（金）の期限を 12/16（水）に見た: 14・15・16 の 3 営業日（土日の 12・13 は数えない）
         let cal = BusinessCalendar::default();
-        let assignees = BTreeMap::new();
         let tasks = tasks_from(
             &[row(Over {
                 due: Some(Some("2026-12-11".into())),
                 ..Default::default()
             })],
-            &ctx(&cal, &assignees),
+            &ctx(&cal),
         );
         assert_eq!(tasks[0].overdue_days, 3);
     }
