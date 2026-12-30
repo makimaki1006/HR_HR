@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { ConsultingTesterContext } from "./consultingTester";
+import { ConsultingTesterContext, NavAdminContext } from "./consultingTester";
 import { FiltersContext } from "./filters";
 import { HeaderFilters } from "./HeaderFilters";
 import { NavBar } from "./NavBar";
@@ -85,7 +85,9 @@ export function AppShell({ screen, filters = false, children }: AppShellProps) {
             <ConsultingTesterContext.Provider
               value={nav?.consulting_tester === true}
             >
-              {children}
+              <NavAdminContext.Provider value={nav?.is_admin === true}>
+                {children}
+              </NavAdminContext.Provider>
             </ConsultingTesterContext.Provider>
           ) : (
             <p className="text-slate-400" data-testid="shell-loading">
