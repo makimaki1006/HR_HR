@@ -65,6 +65,7 @@ const JUNCTION_STAGE: Readonly<Record<string, StageId>> = {
   J18: "handover", // 担当が決まった → FS から CS へ引き継ぐ
   J19: "first", // 契約開始日 → 初回 MTG
   J20: "listing", // 初回 MTG → 議事・宿題 → 求人の初稿 → 掲載
+  J20c: "operation", // MTG で約束したこと（初回・定期のどちらの MTG も）
   J21: "applicant", // 掲載 → 応募 → 一次対応
   J22: "operation", // 運用 → 定期 MTG
   J23: "renewal", // 満了 90 日前 → 継続の情報

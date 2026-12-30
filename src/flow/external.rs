@@ -22,7 +22,8 @@ use chrono::NaiveDate;
 use sha2::{Digest, Sha256};
 
 /// この決まりの番号（議事の約束）。
-pub const JUNCTION: &str = "J20b";
+/// `J20b` は「掲載前の確認」(決まりの表・`drafts::prepublish`) が使う (D97)
+pub const JUNCTION: &str = "J20c";
 /// この決まりの見出し。
 pub const LABEL: &str = "議事の約束";
 
@@ -375,7 +376,7 @@ mod tests {
         p.assignee = Some(("synthetic@example.test".into(), "合成担当".into()));
         let tasks = tasks_from(&[p], &ctx(&cal));
         let t = &tasks[0];
-        assert_eq!(t.junction, "J20b");
+        assert_eq!(t.junction, "J20c");
         assert_eq!(t.junction_label, "議事の約束");
         assert_eq!(t.step_from, "2026-12-10 の議事");
         assert!(t.action.contains("中身は下書きの欄"), "{}", t.action);
@@ -470,7 +471,7 @@ mod tests {
         let mut masked = row(Over::default());
         masked.text = "（名前）さんの求人票を直す".into();
         assert_eq!(masked.key(), a);
-        assert!(a.starts_with("J20b:7001:2026-12-10:"));
+        assert!(a.starts_with("J20c:7001:2026-12-10:"));
         // URL にそのまま使える形
         assert!(a
             .bytes()
