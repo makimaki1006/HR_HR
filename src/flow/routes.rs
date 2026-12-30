@@ -173,6 +173,8 @@ async fn tasks(
     });
     let settings = ctx.flow.settings(state.audit.as_ref()).await;
     if w.admin {
+        body.problems
+            .extend(FlowState::stored_table_problems(&settings));
         body.problems.extend(unconfirmed_units(&settings));
     } else {
         let snap = ctx.flow.snapshot();
@@ -391,6 +393,10 @@ struct RulesBody {
     defaults: FlowConfig,
     /// 保存された値があるか (無ければ既定)
     stored: bool,
+    /// 保存した表を使っているか (動かし始める日の無い古い表なら使わず、`config` は既定の表。D140)
+    stored_used: bool,
+    /// 既定の表にあって、保存した表に無い決まりの ID (保存が無い・使っていなければ空)
+    missing_from_default: Vec<String>,
     unreadable: bool,
     updated_by: String,
     updated_at: String,
@@ -437,8 +443,17 @@ async fn get_rules(
         }
         None => vec!["パイプライン定義をまだ読めていないので、ステージ名は確かめていません".into()],
     };
+    let mut problems = problems;
+    problems.extend(FlowState::stored_table_problems(&s));
+    let stored_used = s.config.as_ref().is_some_and(|c| !c.is_outdated());
+    let missing_from_default = match &s.config {
+        Some(c) if stored_used => c.missing_from_default().into_iter().map(|r| r.id).collect(),
+        _ => Vec::new(),
+    };
     let body = RulesBody {
         stored: s.config.is_some(),
+        stored_used,
+        missing_from_default,
         unreadable: s.unreadable,
         updated_by: s.updated_by.clone(),
         updated_at: s.updated_at.clone(),
@@ -486,6 +501,13 @@ async fn put_rules(
                 .into_response()
         }
     };
+    if cfg.is_outdated() {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "missing_go_live_date",
+            "決まりの表に動かし始める日（go_live_date）がありません。何も保存されていません",
+        );
+    }
     let Some(pipelines) = ctx.flow.pipelines().await else {
         return err(
             StatusCode::SERVICE_UNAVAILABLE,

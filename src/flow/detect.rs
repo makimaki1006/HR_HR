@@ -379,6 +379,8 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
         Condition::DateNotPassed { .. }
         | Condition::NotAfterStart { .. }
         | Condition::NotSameDay { .. }
+        | Condition::SpanLongerThan { .. }
+        | Condition::DaysPassedSince { .. }
         | Condition::UnrecordedSinceGoLive { .. }
         | Condition::ContractNotCancelled { .. }
         | Condition::NoNextContract { .. }
@@ -428,6 +430,16 @@ fn time_conditions_hold(
             };
             day(property).is_none_or(|d| day(other) != Some(d))
         }
+        Condition::SpanLongerThan {
+            property,
+            other,
+            days,
+        } => match (day_of(r, property), day_of(r, other)) {
+            (Some(s), Some(e)) => (e - s).num_days() > i64::from(*days),
+            _ => true,
+        },
+        Condition::DaysPassedSince { property, days } => day_of(r, property)
+            .is_none_or(|d| d + chrono::Duration::days(i64::from(*days)) <= today),
         Condition::UnrecordedSinceGoLive {
             property,
             stage_ids,
@@ -884,7 +896,12 @@ fn row_action(rule: &ResolvedRule, r: Option<&FlowRecord>) -> String {
     let live = (rule.rule.live_listing.as_ref())
         .and_then(|l| l.action.as_deref())
         .filter(|_| r.is_some_and(|r| r.prop(LIVE_LISTING) == Some("yes")));
-    let base = live.unwrap_or(&rule.rule.action).to_string();
+    let short = (rule.rule.short_contract.as_ref())
+        .filter(|s| {
+            r.is_some_and(|r| s.is_short(day_of(r, &s.property), day_of(r, &s.other)) == Some(true))
+        })
+        .map(|s| s.action.as_str());
+    let base = live.or(short).unwrap_or(&rule.rule.action).to_string();
     match r {
         Some(r)
             if many_company_deals(r)
