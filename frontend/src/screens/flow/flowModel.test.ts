@@ -67,7 +67,7 @@ describe("工程の順", () => {
     for (const junction of numbers) {
       expect(stageOf(junction), junction).not.toBe("other");
     }
-    // 具体値（つなぎ目.md の表から）
+    // 具体値
     expect(stageOf("J01")).toBe("list");
     expect(stageOf("J04")).toBe("call");
     expect(stageOf("J06")).toBe("apo");

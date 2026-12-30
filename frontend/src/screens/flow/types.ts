@@ -1,10 +1,9 @@
 // やること（/app/flow）の応答の形。
 //
 // 1-1（流れの見張り役）の `FlowTasksResponse` / `FlowTask` と同じ形を、1-1 のマージ前に
-// 画面のフォルダの中に置いて使う（作る順番.md「1-2」: 「生成された TS の型は 1-1 のマージ後に
-// 差し替える（それまでは画面のフォルダの中に同じ形の型を置く）」）。
-// 1-1 が入ったら `frontend/src/generated/FlowTask.ts` / `FlowTasksResponse.ts`（ts-rs の生成物）に
-// 差し替え、ここは消す。項目の追加・削除は 1-1 の型に合わせて直すこと。
+// 画面のフォルダの中に置いて使う。1-1 が入ったら `frontend/src/generated/FlowTask.ts` /
+// `FlowTasksResponse.ts`（ts-rs の生成物）に差し替え、ここは消す。
+// 項目の追加・削除は 1-1 の型に合わせて直すこと。
 
 /** 対象の HubSpot オブジェクト。応募（0-421）は応募者の名前・電話を出さない。 */
 export type FlowObjectType = "deal" | "applicant";
