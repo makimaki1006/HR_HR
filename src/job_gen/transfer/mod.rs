@@ -2292,8 +2292,17 @@ pub(crate) fn without_allowed(value: &str) -> String {
         LazyLock::new(|| regex::Regex::new(r"(?:扶養家族|家族|扶養|配偶者)手当").expect("regex"));
     static AGE: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"[0-9０-９]{1,2}[歳才](?:以下)?").expect("regex"));
+    // 「60歳以上の父母」のような、家族の手当の対象の親の年齢。応募する人の年齢ではない (手当の名前が前の行にあっても伏せる)。
+    // 伏せるのはこの言い方の年齢だけで、同じ行のほかの年齢は残す
+    static ELDER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?:満)?(?:[6-9][0-9]|[６-９][０-９])[歳才]以上の(?:(?:実|義|配偶者の)?(?:父母|両親|父|母|親)|祖父母)",
+        )
+        .expect("regex")
+    });
     let value = PAIR.replace_all(value, "＿＿");
     let value = THING.replace_all(&value, "＿＿");
+    let value = ELDER.replace_all(&value, "＿＿");
     let lines: Vec<&str> = value.lines().collect();
     lines
         .iter()

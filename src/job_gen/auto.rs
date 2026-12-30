@@ -545,14 +545,27 @@ fn appeal_score(raw: &Value, source: &str, ng: &super::ng_words::NgRules) -> usi
 /// 同じ言い回しの繰り返し (12-16: 仕事内容で「シートがけが重いコイル」を 3 回書く等)。
 /// 同じ文が 2 回、または同じ 12 字の並びが 3 回以上あれば、その並びを返す。
 /// 「____」「ーーーー」のような飾り線だけの行と並びは数えない。
+/// 「￣￣V￣￣」のように、矢印の代わりの英字が 1〜2 字だけ混じった線も飾り線とする (文字の言葉は含まない)
 fn repeated(text: &str) -> Option<String> {
     let ornament = |s: &str| {
         !s.chars()
             .any(|c| c.is_alphanumeric() && !matches!(c, 'ー' | 'ｰ' | '一'))
     };
+    let ornament_line = |s: &str| {
+        let letters: Vec<char> = s
+            .chars()
+            .filter(|c| c.is_alphanumeric() && !matches!(c, 'ー' | 'ｰ' | '一'))
+            .collect();
+        let marks = s
+            .chars()
+            .filter(|c| !c.is_whitespace() && !c.is_alphanumeric())
+            .count();
+        letters.is_empty()
+            || (letters.len() <= 2 && letters.iter().all(|c| c.is_ascii_alphabetic()) && marks >= 4)
+    };
     let text = text
         .lines()
-        .filter(|l| !ornament(l))
+        .filter(|l| !ornament_line(l))
         .collect::<Vec<_>>()
         .join("\n");
     let sentences: Vec<String> = text

@@ -488,6 +488,128 @@ async fn j25は会社の取引を読めなければ確かめずに出さず_前�
     );
 }
 
+/// D150: J25 は「再契約の先」の一覧と同じ決まりで、架電禁止の会社 (同じ会社のほかの取引を含む) を出さず、件数を出す。
+/// 答えは 24 時間使い、架電禁止が後から付いた会社は、次に確かめたときに行が消える
+#[tokio::test]
+async fn j25は架電禁止の会社を出さず_後から付いた架電禁止は次に確かめたときに消える() {
+    let old = |extra: Value| {
+        let mut v = json!({"createdate": "2026-01-01T00:00:00Z"});
+        if let Some(m) = extra.as_object() {
+            for (k, x) in m {
+                v[k] = x.clone();
+            }
+        }
+        v
+    };
+    let (client, st) = start_fake(Fake {
+        results: vec![
+            ("52016159".into(), churned_deal("94")),
+            ("52016159".into(), churned_deal("96")),
+        ],
+        links: vec![
+            link("deals", "companies", "94", &[701]),
+            link("deals", "companies", "96", &[702]),
+            link("companies", "deals", "701", &[94, 95]),
+            link("companies", "deals", "702", &[96, 97]),
+        ],
+        // 95 は架電禁止。97 は今は何も無い
+        objects: vec![
+            (
+                ("deals".into(), "95".into()),
+                old(json!({"bpo_3": "架空の理由"})),
+            ),
+            (("deals".into(), "97".into()), old(json!({}))),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let flow = only("J25").await;
+    let rows = |t: chrono::DateTime<chrono::FixedOffset>| {
+        let r = flow.response(t, |_| true);
+        let ids: Vec<String> = (r.tasks.iter())
+            .filter(|t| t.junction == "J25")
+            .map(|t| t.object_id.clone())
+            .collect();
+        (ids, r.problems)
+    };
+    let t0 = at(NOW);
+    flow.run_cycle(&client, None, t0, "1234").await;
+    let (ids, p) = rows(t0);
+    assert_eq!(ids, ["96"]);
+    assert!(
+        p.iter()
+            .any(|p| p.contains("架電禁止・担当者ブロック・着信拒否の会社 1 件")),
+        "{p:?}"
+    );
+    // 97 に後から架電禁止が付いた: 24 時間は前の答えを使う
+    st.lock().unwrap().objects[1] = (
+        ("deals".into(), "97".into()),
+        old(json!({"bpo_3": "架空の理由"})),
+    );
+    let t1 = t0 + chrono::Duration::minutes(61);
+    flow.run_cycle(&client, None, t1, "1234").await;
+    assert_eq!(rows(t1).0, ["96"]);
+    // 24 時間を過ぎて確かめ直したら消える
+    let t2 = t0 + chrono::Duration::hours(25);
+    flow.run_cycle(&client, None, t2, "1234").await;
+    let (ids, p) = rows(t2);
+    assert!(ids.is_empty(), "{ids:?}");
+    assert!(
+        p.iter()
+            .any(|p| p.contains("架電禁止・担当者ブロック・着信拒否の会社 2 件")),
+        "{p:?}"
+    );
+}
+
+/// D150: 1 周に確かめるのは上限まで。残りは「まだ確かめられていない」に数えて行を出さず、次の周回で確かめる
+#[tokio::test]
+async fn j25は1周の上限を超えた分を出さず_次の周回で確かめる() {
+    use super::worker::{NOT_VERIFIED, WINBACK_CHECKS_PER_CYCLE};
+    let n = WINBACK_CHECKS_PER_CYCLE + 1;
+    let ids: Vec<String> = (0..n).map(|i| (9000 + i).to_string()).collect();
+    let mut links = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        let c = 80_000 + i as i64;
+        links.push(link("deals", "companies", id, &[c]));
+        links.push(link(
+            "companies",
+            "deals",
+            &c.to_string(),
+            &[id.parse().unwrap()],
+        ));
+    }
+    let (client, _st) = start_fake(Fake {
+        results: ids
+            .iter()
+            .map(|id| ("52016159".to_string(), churned_deal(id)))
+            .collect(),
+        links,
+        ..Default::default()
+    })
+    .await;
+    let flow = only("J25").await;
+    let rows = |t: chrono::DateTime<chrono::FixedOffset>| {
+        let r = flow.response(t, |_| true);
+        let n = r.tasks.iter().filter(|t| t.junction == "J25").count();
+        (n, r.problems)
+    };
+    let t0 = at(NOW);
+    flow.run_cycle(&client, None, t0, "1234").await;
+    let (shown, p) = rows(t0);
+    assert_eq!(shown, WINBACK_CHECKS_PER_CYCLE);
+    assert!(
+        p.iter()
+            .any(|p| p.contains(NOT_VERIFIED) && p.contains("1 件")),
+        "{p:?}"
+    );
+    // 60 分おきの決まりでも、残りがあれば次の周回 (15 分後) で確かめる
+    let t1 = t0 + chrono::Duration::minutes(15);
+    flow.run_cycle(&client, None, t1, "1234").await;
+    let (shown, p) = rows(t1);
+    assert_eq!(shown, n);
+    assert!(!p.iter().any(|p| p.contains(NOT_VERIFIED)), "{p:?}");
+}
+
 /// D136: 同じ会社のほかの取引の一部だけが返らない回は、その取引を外して数え (朝の知らせが拾う言葉で)、
 /// 次の周回で読み直す。前に確かめた結果があれば、それで出し続ける
 #[tokio::test]
@@ -807,10 +929,18 @@ async fn j25は取引の多い会社では新しい取引で消さず注意を�
             link("deals", "companies", "94", &[701]),
             link("companies", "deals", "701", &deals),
         ],
-        objects: vec![(
+        // 取引の多い会社は、架電禁止を確かめるために全部読む (D150)
+        objects: std::iter::once((
             ("deals".into(), "95".into()),
             json!({"createdate": "2026-10-01T00:00:00Z"}),
-        )],
+        ))
+        .chain((1000..1098).map(|i| {
+            (
+                ("deals".into(), i.to_string()),
+                json!({"createdate": "2026-01-01T00:00:00Z"}),
+            )
+        }))
+        .collect(),
         ..Default::default()
     })
     .await;
@@ -824,13 +954,13 @@ async fn j25は取引の多い会社では新しい取引で消さず注意を�
         "{}",
         t[0].action
     );
-    // 取引の多い会社の取引は読まない
-    assert!(!st
-        .lock()
-        .unwrap()
-        .requests
-        .iter()
-        .any(|(_, p, _)| p == "/crm/v3/objects/deals/batch/read"));
+    // 新しい取引の見分けでは取引の多い会社の取引を読まず、読むのは架電禁止を確かめる 1 回だけ (D150。100 件ずつ)
+    let reads: Vec<String> = (st.lock().unwrap().requests.iter())
+        .filter(|(_, p, _)| p == "/crm/v3/objects/deals/batch/read")
+        .map(|(_, _, b)| b.clone())
+        .collect();
+    assert_eq!(reads.len(), 1, "{reads:?}");
+    assert!(reads[0].contains("bpo_3"), "{}", reads[0]);
 }
 
 /// D134: 同じ会社の取引 (キャンセル・次の契約) も、取引の多い会社では見分けに使わない
@@ -1420,7 +1550,7 @@ async fn 範囲より前の件数はproblemsに数だけ出す() {
     assert!(
         r.problems
             .iter()
-            .any(|p| p.contains("90 日より前から止まっている取引が 7 件")),
+            .any(|p| p.contains("90 日より前から止まっている取引が全社で 7 件")),
         "{:?}",
         r.problems
     );
@@ -2330,7 +2460,7 @@ async fn 範囲より前の未実施の商談は件数を画面に出す() {
     assert!(
         r.problems
             .iter()
-            .any(|p| p.contains("90 日より前から止まっている取引が 1 件")),
+            .any(|p| p.contains("90 日より前から止まっている取引が全社で 1 件")),
         "{:?}",
         r.problems
     );

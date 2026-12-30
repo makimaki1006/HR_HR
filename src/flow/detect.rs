@@ -386,6 +386,7 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
         | Condition::NoNextContract { .. }
         | Condition::NoNewerCompanyDeal
         | Condition::NoBookingDeal
+        | Condition::WinbackClear
         | Condition::NoteOnStartDay => true,
     }
 }
@@ -458,6 +459,7 @@ fn time_conditions_hold(
             not_stage_ids,
         } => has_next_contract(r, pipelines, not_stage_ids) == Some(false),
         Condition::NoBookingDeal => r.prop(BOOKING_DEAL) == Some("no"),
+        Condition::WinbackClear => r.prop(WINBACK) == Some("show"),
         Condition::NoteOnStartDay => r.prop(NOTE_ON_START_DAY) == Some("yes"),
         _ => true,
     })
@@ -527,6 +529,12 @@ pub const COMPANY_UNVERIFIED: &str = "flow_company_unverified";
 
 /// 同じ会社の新しい取引を最後に確かめた時刻 (RFC 3339)。周回が入れ、前の結果を使ってよいかを見るのに使う
 pub const COMPANY_CHECKED_AT: &str = "flow_company_checked_at";
+
+/// 「再契約の先」の一覧と同じ決まりで外すかの答え ([`Condition::WinbackClear`]。D150)。周回が入れる。
+/// `show` (出してよい) / `blocked` / `contracted` / `newer` / `unread` (確かめられなかった) / `pending` (まだ確かめていない)
+pub const WINBACK: &str = "flow_winback";
+/// [`WINBACK`] を最後に確かめた時刻 (RFC 3339)。周回が前の答えを使ってよいかを見るのに使う
+pub const WINBACK_CHECKED_AT: &str = "flow_winback_checked_at";
 
 /// [`MANY_COMPANY_DEALS`] の取引の行に添える注意
 pub const MANY_COMPANY_DEALS_NOTE: &str =

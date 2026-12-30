@@ -20,8 +20,8 @@ use super::external::{self, ExternalPromise, PhoneRead, PromiseRead};
 use super::read::{self, ReadStats};
 use super::records::{self, FlowRecordValue};
 use super::rules::{
-    check_properties, parse_confirmed_roles, resolve, split_role_key, Aggregate, FlowConfig,
-    HoldingSpec, ObjectProperties, Pipelines, RecordSource, ResolvedRule, RuleKind,
+    check_properties, parse_confirmed_roles, resolve, split_role_key, Aggregate, Condition,
+    FlowConfig, HoldingSpec, ObjectProperties, Pipelines, RecordSource, ResolvedRule, RuleKind,
 };
 use super::{FlowObjectType, FlowTask, FlowTasksResponse};
 use crate::audit::AuditDb;
@@ -36,6 +36,12 @@ const COMPANY_DEALS_TTL: Duration = Duration::from_secs(3600);
 /// 同じ会社の取引の一部が返らない回に、前に全部を確かめた結果を使ってよい長さ (仮)。
 /// 過ぎたら「確かめられない」にして、やることから外して数える
 pub const COMPANY_CARRY_LIMIT: Duration = Duration::from_secs(24 * 3600);
+/// 「再契約の先」の一覧と同じ決まりの答え (D150) を、前の周回から使ってよい長さ (仮)。
+/// 過ぎたら確かめ直す (架電禁止が後から付いた会社は、そのときに行が消える)
+pub const WINBACK_CARRY_LIMIT: Duration = Duration::from_secs(24 * 3600);
+/// 1 周に「再契約の先」の決まりで確かめる取引の上限 (仮。D150)。残りは「まだ確かめられていない」に数え、行は出さない。
+/// 確かめる 1 回は、関連 2 回と、同じ会社のほかの取引のまとめ読み (100 件ずつ。取引の多い会社は全部) から
+pub const WINBACK_CHECKS_PER_CYCLE: usize = 50;
 /// 範囲より前の件数を数え直す間隔
 const RANGE_TTL: Duration = Duration::from_secs(6 * 3600);
 /// 範囲より前の件数を 1 周に数える決まりの数 (1 周の呼び出しの山を下げるため分ける。仮)
@@ -862,6 +868,25 @@ impl FlowState {
                         if rule.rule.live_listing.is_some() {
                             carry_listing_states(&mut r.records, prev);
                         }
+                        // 「再契約の先」の一覧と同じ決まりで外す (D150)。前の答えを 24 時間使い、1 周の上限まで確かめる
+                        let wb = if rule.rule.conditions.contains(&Condition::WinbackClear) {
+                            apply_winback(
+                                client,
+                                rule,
+                                &mut r.records,
+                                prev,
+                                now,
+                                today,
+                                &cal,
+                                &cfg.no_call_stages,
+                                WINBACK_CHECKS_PER_CYCLE,
+                                &mut s,
+                            )
+                            .await
+                        } else {
+                            WinbackCounts::default()
+                        };
+                        r.problems.extend(wb.lines(&rule.rule.label));
                         if unverified > 0 {
                             r.problems.push(format!(
                                 "「{}」: 同じ会社の取引を{NOT_VERIFIED}が {unverified} 件あります（やることには出していません。次の周回で確かめます）",
@@ -885,7 +910,7 @@ impl FlowState {
                             _ => now,
                         };
                         // 確かめられなかった取引があれば、間隔の長い決まりでも次の周回で読み直す
-                        let at = if unverified > 0 {
+                        let at = if unverified > 0 || wb.pending > 0 || wb.unread > 0 {
                             now - chrono::Duration::from_std(every).unwrap_or_default()
                         } else {
                             at
@@ -1435,7 +1460,7 @@ impl FlowState {
             // 今のステージの取引を全部読む決まりは、範囲より前の件数も判定で分かる (Search で数えない)
             if rule.reads_whole_stage() && out.out_of_range > 0 {
                 problems.push(format!(
-                    "「{}」: {} 日より前から止まっている取引が {} 件あります（やることには出していません）",
+                    "「{}」: {} 日より前から止まっている取引が全社で {} 件あります（やることには出していません）",
                     rule.rule.label,
                     rule.rule.lookback_days.unwrap_or(cfg.lookback_days),
                     out.out_of_range
@@ -1456,7 +1481,7 @@ impl FlowState {
             if let Some((n, at)) = inner.range.get(&rule.rule.id).filter(|(n, _)| *n > 0) {
                 let days = rule.rule.lookback_days.unwrap_or(cfg.lookback_days);
                 problems.push(format!(
-                    "「{}」: {days} 日より前から止まっている取引が {n} 件あります（やることには出していません。{}時点、目安）",
+                    "「{}」: {days} 日より前から止まっている取引が全社で {n} 件あります（やることには出していません。{}時点、目安）",
                     rule.rule.label,
                     at.format("%m/%d %H:%M")
                 ));
@@ -1725,6 +1750,166 @@ pub(crate) fn carry_company_checks(
         }
     });
     (before - records.len(), carried)
+}
+
+/// 「再契約の先」の決まり (D150) で外した・確かめられなかった件数
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct WinbackCounts {
+    /// 架電禁止・担当者ブロック・着信拒否の会社
+    pub blocked: usize,
+    /// 契約が続いている会社
+    pub contracted: usize,
+    /// 同じ会社の取引を確かめられなかった
+    pub unread: usize,
+    /// 1 周の上限で、まだ確かめていない
+    pub pending: usize,
+}
+
+impl WinbackCounts {
+    /// やることの一覧に出す注意
+    pub(crate) fn lines(&self, label: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.blocked + self.contracted > 0 {
+            out.push(format!(
+                "「{label}」: 「再契約の先」の一覧と同じ決まりで、架電禁止・担当者ブロック・着信拒否の会社 {} 件と、契約が続いている会社 {} 件を出していません",
+                self.blocked, self.contracted
+            ));
+        }
+        if self.unread > 0 {
+            out.push(format!(
+                "「{label}」: 架電禁止の会社でないかを確かめられなかった取引が {} 件あります（やることには出していません。次の周回で確かめます）",
+                self.unread
+            ));
+        }
+        if self.pending > 0 {
+            out.push(format!(
+                "「{label}」: 架電禁止の会社でないかを、{NOT_VERIFIED}が {} 件あります（やることには出していません。1 周 {WINBACK_CHECKS_PER_CYCLE} 件ずつ確かめます）",
+                self.pending
+            ));
+        }
+        out
+    }
+}
+
+/// 「再契約の先」の決まり ([`Condition::WinbackClear`]) の答えを、出す日になった取引に入れる (D150)。
+/// 前の周回の答えは、確かめてから [`WINBACK_CARRY_LIMIT`] までで、解約に入った時刻が同じときだけ使う
+/// (確かめられなかった答えは使わない)。残りは始まりの古い順に `budget` 件まで、一覧と同じ関数で確かめ、
+/// その先は `pending` にする。読み取りに失敗したら、その回に確かめる分を `unread` にする
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn apply_winback(
+    client: &HubSpotClient,
+    rule: &ResolvedRule,
+    records: &mut [FlowRecord],
+    prev: Option<&[FlowRecord]>,
+    now: DateTime<FixedOffset>,
+    today: chrono::NaiveDate,
+    cal: &BusinessCalendar,
+    no_call: &[super::rules::NoCallStage],
+    budget: usize,
+    stats: &mut ReadStats,
+) -> WinbackCounts {
+    use super::detect::{WINBACK, WINBACK_CHECKED_AT};
+    use super::rules::CURRENT_STAGE_ENTERED;
+    const DECIDED: [&str; 4] = ["show", "blocked", "contracted", "newer"];
+    let mut need: Vec<(chrono::NaiveDate, usize)> = Vec::new();
+    for (i, r) in records.iter_mut().enumerate() {
+        r.props.remove(WINBACK);
+        r.props.remove(WINBACK_CHECKED_AT);
+        let Some(start) = super::detect::start_with(rule, r, cal) else {
+            continue;
+        };
+        // 出す日になっていない取引と、同じ会社の新しい取引で消えると決まった取引は確かめない
+        let newer = r.newer_company_deal == Some(true)
+            && r.prop(super::detect::MANY_COMPANY_DEALS) != Some("yes");
+        if start.date_naive() > today || newer {
+            continue;
+        }
+        let old = (prev.into_iter().flatten()).find(|p| {
+            p.id == r.id
+                && p.prop(WINBACK).is_some_and(|v| DECIDED.contains(&v))
+                && p.props.get(CURRENT_STAGE_ENTERED) == r.props.get(CURRENT_STAGE_ENTERED)
+                && (p.props.get(WINBACK_CHECKED_AT))
+                    .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                    .is_some_and(|t| age(now, t) <= WINBACK_CARRY_LIMIT)
+        });
+        match old {
+            Some(p) => {
+                for k in [WINBACK, WINBACK_CHECKED_AT] {
+                    if let Some(v) = p.props.get(k) {
+                        r.props.insert(k.into(), v.clone());
+                    }
+                }
+            }
+            None => need.push((start.date_naive(), i)),
+        }
+    }
+    need.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| records[a.1].id.cmp(&records[b.1].id))
+    });
+    let (now_check, later) = need.split_at(need.len().min(budget));
+    let list: Vec<(crate::hubspot::HubSpotRecord, Option<i64>)> = now_check
+        .iter()
+        .map(|(_, i)| {
+            let r = &records[*i];
+            let mut properties: BTreeMap<String, Option<String>> = r
+                .props
+                .iter()
+                .map(|(k, v)| (k.clone(), Some(v.clone())))
+                .collect();
+            properties.insert("pipeline".into(), Some(r.pipeline.clone()));
+            properties.insert("dealstage".into(), Some(r.stage.clone()));
+            let entered = r
+                .prop(CURRENT_STAGE_ENTERED)
+                .and_then(super::detect::parse_hubspot_time)
+                .map(|t| t.timestamp_millis());
+            (
+                crate::hubspot::HubSpotRecord {
+                    id: r.id.clone(),
+                    properties,
+                    created_at: None,
+                    updated_at: None,
+                    archived: false,
+                },
+                entered,
+            )
+        })
+        .collect();
+    if !list.is_empty() {
+        stats.other_calls += 3;
+        let answers = crate::crm::call_queue::check_winback(client, &list, no_call).await;
+        if let Err(e) = &answers {
+            tracing::warn!(rule = %rule.rule.id, error_kind = e.error_kind(), "flow: 再契約の先の決まりで確かめられませんでした");
+        }
+        for (_, i) in now_check {
+            let r = &mut records[*i];
+            let v = match answers.as_ref().ok().and_then(|m| m.get(&r.id)) {
+                Some(crate::crm::call_queue::WinbackVerdict::Show) => "show",
+                Some(crate::crm::call_queue::WinbackVerdict::Blocked) => "blocked",
+                Some(crate::crm::call_queue::WinbackVerdict::Contracted) => "contracted",
+                Some(crate::crm::call_queue::WinbackVerdict::NewerDeal) => "newer",
+                Some(crate::crm::call_queue::WinbackVerdict::Unread) | None => "unread",
+            };
+            r.props.insert(WINBACK.into(), v.into());
+            if v != "unread" {
+                r.props.insert(WINBACK_CHECKED_AT.into(), now.to_rfc3339());
+            }
+        }
+    }
+    for (_, i) in later {
+        records[*i].props.insert(WINBACK.into(), "pending".into());
+    }
+    let mut c = WinbackCounts::default();
+    for r in records.iter() {
+        match r.prop(WINBACK) {
+            Some("blocked") => c.blocked += 1,
+            Some("contracted") => c.contracted += 1,
+            Some("unread") => c.unread += 1,
+            Some("pending") => c.pending += 1,
+            _ => {}
+        }
+    }
+    c
 }
 
 /// 求人の公開の状態を読めなかった取引に、前に読めた状態を写す (D133。前も無ければ今の形のまま出す)

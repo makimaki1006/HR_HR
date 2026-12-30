@@ -1266,6 +1266,8 @@ struct Materials {
     site_note: Option<String>,
     /// 会社 (主の会社とそのドメイン) を読み終えたか
     companies_read: bool,
+    /// 取引に会社が 1 つも付いていない (読めなかったのとは分ける)
+    no_company: bool,
     meeting_at: Option<String>,
     person: Option<String>,
     /// 電話を全部読めたか
@@ -1509,6 +1511,7 @@ async fn read_materials(hs: &HubSpotClient, deal_id: &str, m: &mut Materials) {
     match companies {
         Ok(map) => {
             let refs = map.get(deal_id).cloned().unwrap_or_default();
+            m.no_company = refs.is_empty();
             match primary_company(&refs) {
                 Ok(Some(cid)) => {
                     match hs
@@ -2243,7 +2246,11 @@ async fn build_sheet(
     }
     fields.extend(indeed_fields);
     if m.company.is_none() {
-        warnings.push("会社名が読めませんでした".into());
+        warnings.push(if m.no_company {
+            "取引に会社が付いていません".into()
+        } else {
+            "会社名が読めませんでした".into()
+        });
     }
     if matches!(
         m.call,
@@ -3672,10 +3679,12 @@ mod tests {
             Some("見つかりません（今の商談予定日が入った日が分からないため探していません）")
         );
         assert_eq!(field(d, "今の求人"), Some("ありません"));
+        // 会社が付いていないだけなので「読めませんでした」とは言わない
+        assert!(d.warnings.iter().any(|w| w == "取引に会社が付いていません"));
         assert!(d
             .warnings
             .iter()
-            .any(|w| w.contains("会社名が読めませんでした")));
+            .all(|w| !w.contains("会社名が読めませんでした")));
         assert!(d
             .warnings
             .iter()

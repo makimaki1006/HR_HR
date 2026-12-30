@@ -150,6 +150,48 @@ fn body(target: &Target, today_ms: i64, after: u32) -> Value {
     v
 }
 
+/// 見張り役の「再契約の先」の仕事 (J25) が、この一覧と同じ決まりで外すかの答え (D150)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinbackVerdict {
+    /// 出してよい
+    Show,
+    /// その取引か同じ会社の取引が、架電禁止・担当者ブロック・着信拒否
+    Blocked,
+    /// 同じ会社の契約が続いている
+    Contracted,
+    /// 解約のあとに同じ会社の取引ができている
+    NewerDeal,
+    /// 同じ会社の取引を確かめられなかった
+    Unread,
+}
+
+/// 取引ごとに、この一覧と同じ決まり ([`judge`]) で外すかを答える (D150)。`entered` は解約済に入った時刻 (ミリ秒)。
+/// 同じ会社の取引の読み方も一覧と同じ ([`read_company_deals`])。読み取りに失敗したら全部を答えずにエラーを返す
+pub async fn check_winback(
+    client: &HubSpotClient,
+    deals: &[(HubSpotRecord, Option<i64>)],
+    no_call: &[NoCallStage],
+) -> Result<HashMap<String, WinbackVerdict>, HubSpotError> {
+    if deals.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids: Vec<String> = deals.iter().map(|(d, _)| d.id.clone()).collect();
+    let company_deals = read_company_deals(client, &ids).await?;
+    Ok(deals
+        .iter()
+        .map(|(d, entered)| {
+            let v = match judge(d, *entered, &company_deals.others(&d.id), no_call) {
+                Verdict::Show(_) => WinbackVerdict::Show,
+                Verdict::Blocked => WinbackVerdict::Blocked,
+                Verdict::Contracted => WinbackVerdict::Contracted,
+                Verdict::NewerDeal => WinbackVerdict::NewerDeal,
+                Verdict::Unread => WinbackVerdict::Unread,
+            };
+            (d.id.clone(), v)
+        })
+        .collect())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
     Blocked,

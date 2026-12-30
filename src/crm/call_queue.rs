@@ -99,7 +99,9 @@ pub use list_segments::ListSegmentsResponse;
 #[path = "winback_queue.rs"]
 mod winback_queue;
 pub(super) use winback_queue::get_winback_list;
-pub use winback_queue::{CallQueueWinback, WinbackListResponse, WinbackSummary};
+pub use winback_queue::{
+    check_winback, CallQueueWinback, WinbackListResponse, WinbackSummary, WinbackVerdict,
+};
 
 pub const DEFAULT_LIMIT: u32 = 25;
 pub const MAX_LIMIT: u32 = 50;
