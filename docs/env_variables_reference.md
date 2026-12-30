@@ -46,6 +46,8 @@
 | 15f | `NOTICE_DM_OWNER_EMAIL` | - | 知らせの DM の宛先 (1 人だけ)。`CONSULTING_TESTER_EMAILS` にもあること | 動かさない (error のログ) | `src/handlers/job_copy_live/notice_dm.rs` |
 | 15g | `NOTICE_DM_TIME` | `08:45` | 知らせの DM を送る時刻 (日本時間、06:00〜21:59)。既定は仮の値 | 既定の時刻 | `src/handlers/job_copy_live/notice_dm.rs` |
 | 15h | `NOTICE_DM_AIRWORK_LOG_SHEET_ID` | - | AirWork の取得の記録 (タブ「実行ログ」) があるシートの ID。サービスアカウントに閲覧の権限が要る。ブルルは `LISTING_PATROL_SHEET_ID`、アカウントの一覧は `BRURU_SHEET_ID`・`BRURU_SHEET_GID` を使う | 知らせに「AirWork のログインの記録（設定がありません）は読めませんでした」と書く | `src/handlers/job_copy_live/notice_dm/logins.rs` |
+| 15i | `FLOW_ENABLED` | - | `1` で、流れの見張り役が HubSpot を読み (読むだけ)、つなぎ目の「やること」を作る (ADR-051)。周回の間隔は決まりの表の `cadence_minutes` (既定 15 分)。監査 DB があれば決まりの表と「済み」の印を読み書きする。変更後は再起動 | **HubSpot を 1 回も読まない**。`GET /api/flow/tasks` は `enabled: false` | `src/flow/worker.rs` |
+| 15j | `FLOW_FALLBACK_EMAIL` | - | 担当が決まらない行の行き先のメール。決まりの表の `fallback_email` より先に使う | 決まりの表の値 (空なら行き先なしで「担当がいない」と出す) | `src/flow/worker.rs` |
 
 ---
 

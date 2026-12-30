@@ -188,6 +188,13 @@ const TABLE_DDL: &[&str] = &[
         account_email TEXT PRIMARY KEY, encrypted_refresh_token TEXT NOT NULL,
         scopes TEXT NOT NULL, granted_at TEXT NOT NULL, revoked_at TEXT
     )"#,
+    // ADR-051: 流れの見張り役の設定 (決まりの表・役割の対応) と「済み」の印。「やること」そのものは保存しない
+    r#"CREATE TABLE IF NOT EXISTS flow_settings (
+        key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL
+    )"#,
+    r#"CREATE TABLE IF NOT EXISTS flow_task_marks (
+        key TEXT PRIMARY KEY, marked_by TEXT NOT NULL, marked_at TEXT NOT NULL
+    )"#,
     // ADR-019: 求人本文の複製DBではなく、書き込みの再送と冪等性だけの台帳。
     r#"CREATE TABLE IF NOT EXISTS job_copy_draft_operations (
         operation_id TEXT PRIMARY KEY, operator_email TEXT NOT NULL, listing_id TEXT NOT NULL,

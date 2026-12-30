@@ -30,7 +30,7 @@ fn pipe(id: &str, label: &str, stages: &[(&str, &str)]) -> PipelineDef {
 
 /// パイプライン定義の見本。表示名は本物の HubSpot と同じ (2026-12-30 に確かめた)。
 /// 公開の src に無い ID (エージェントの未済・計上済み・MF計上済み) は作った値
-fn pipelines() -> Pipelines {
+pub(super) fn pipelines() -> Pipelines {
     Pipelines {
         deals: vec![
             pipe(
@@ -119,7 +119,7 @@ fn pipelines() -> Pipelines {
     }
 }
 
-fn config() -> FlowConfig {
+pub(super) fn config() -> FlowConfig {
     let mut cfg = FlowConfig::default_rules();
     for (role, email) in [
         ("事業部長", "head@example.com"),
@@ -160,12 +160,12 @@ fn owners() -> HashMap<String, OwnerInfo> {
     .collect()
 }
 
-fn at(s: &str) -> DateTime<FixedOffset> {
+pub(super) fn at(s: &str) -> DateTime<FixedOffset> {
     parse_hubspot_time(s).unwrap_or_else(|| panic!("{s}"))
 }
 
 /// 水曜日 10:00 (年末年始の休みから離れた日)
-const NOW: &str = "2026-12-16T10:00:00+09:00";
+pub(super) const NOW: &str = "2026-12-16T10:00:00+09:00";
 
 fn rec(id: &str, pipeline: &str, stage: &str, props: &[(&str, &str)]) -> FlowRecord {
     FlowRecord {
