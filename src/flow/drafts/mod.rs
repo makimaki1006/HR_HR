@@ -95,6 +95,9 @@ pub mod sample;
 
 // 5-4 1on1 の材料
 
+// 3-4 議事の約束
+pub mod mtg_promise;
+
 // 5-5 応募数の見込み
 pub mod listing_forecast;
 
@@ -153,6 +156,8 @@ static ALL: &[&dyn Drafter] = &[
 
     // 5-4 1on1 の材料
 
+    // 3-4 議事の約束
+    &mtg_promise::DRAFTER,
     // 5-5 応募数の見込み
     &listing_forecast::DRAFTER,
     // 5-6 リストの受け取り

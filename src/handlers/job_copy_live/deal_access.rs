@@ -40,6 +40,12 @@ pub(super) fn register(service: &Arc<JobReadService>) {
     let _ = SERVICE.set(service.clone());
 }
 
+/// 登録した案件管理の読み取り。求人の一覧・担当者・会社名の控えを共有するため、ほかの機能もこれを使う
+/// （新しく作ると一覧が空のままで、いつまでも「準備中」になる）。
+pub(crate) fn registered() -> Option<Arc<JobReadService>> {
+    SERVICE.get().cloned()
+}
+
 /// 担当の情報（担当者と取引のコンサル担当）を持つ案件管理の読み取りを渡して判定する。
 pub(crate) async fn deal_access_with(
     state: &AppState,

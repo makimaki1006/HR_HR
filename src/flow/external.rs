@@ -7,8 +7,11 @@
 //! 決まり:
 //! - 弊社の分で、期限があるものだけを出す。お客様の約束は出さない（MTG の前の知らせに参考として出るまま）
 //! - 予定を書いただけの文（「25日10時に打ち合わせ」）は出さない
+//! - 古い宿題（決まって 2 週間・期限から 1 週間を過ぎたもの）は出さない（MTG の前の知らせに畳んで出るまま）
 //! - 「記録あり」の手がかりがあっても「済み」にしない（人が押す）
-//! - 応募者・顧客の担当者の名前は扱わない。受け取る文は、部品の側で `mask_names` を通した伏せ済みの文だけ
+//! - **約束の文は一覧に出さない**。一覧はテスター全員に見えるので、文は下書きの側
+//!   (`drafts::mtg_promise`) で、担当と管理者だけに見せる (D53)
+//! - 受け取る文は、部品の側で `mask_names` を通した伏せ済みの文だけ
 //!
 //! 周回へのつなぎ（いつ・どの取引について一覧を引くか）は、1-1 の 2 本目が main に入ってから足す。
 
@@ -16,6 +19,9 @@ use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
 use sha2::{Digest, Sha256};
+
+/// この決まりの番号（議事の約束）。
+pub const JUNCTION: &str = "J20b";
 
 use super::detect::BusinessCalendar;
 use super::{AssigneeSource, FlowObjectType, FlowTask};
@@ -50,10 +56,46 @@ pub struct ExternalPromise {
     pub said_on: String,
     /// 議事からか（false なら電話の要約から）
     pub from_minutes: bool,
-    /// 終わった手がかりの記録がある（中身が合っているかは人が確かめる）
-    pub recorded: bool,
+    /// 終わった手がかりの記録（中身が合っているかは人が確かめる）
+    pub evidence: Option<String>,
     /// 予定を書いただけの文（やることではない）
     pub event: bool,
+    /// 古い宿題（MTG の前の知らせが畳むもの）
+    pub old: bool,
+    /// 約束を見分ける印（伏せる前の文の要約値の頭）
+    pub mark: String,
+    /// 議事の発言の引用
+    pub quote: Option<String>,
+    /// 元の記録へのリンク
+    pub link: Option<String>,
+    pub link_label: String,
+    /// 古いかもしれない理由
+    pub stale: Option<String>,
+}
+
+impl ExternalPromise {
+    fn source(&self) -> &'static str {
+        if self.from_minutes {
+            "議事"
+        } else {
+            "電話の要約"
+        }
+    }
+
+    /// どこで決まったか（「2026-12-10 の議事」）
+    pub fn origin(&self) -> String {
+        format!("{} の{}", self.said_on, self.source())
+    }
+
+    /// 「やること」の番号。同じ約束は同じ番号になる（取引・決まった日・印で決まる）
+    pub fn key(&self) -> String {
+        format!("{JUNCTION}:{}:{}:{}", self.deal_id, self.said_on, self.mark)
+    }
+
+    /// 「やること」に出すか: 弊社の分で、期限があり、古くなく、予定だけの文でないもの
+    pub fn is_task(&self) -> bool {
+        self.who == ExternalWho::Ours && !self.event && !self.old && self.due.is_some()
+    }
 }
 
 /// 「やること」にするときの周り（今日・暦・決まりの文面・担当）。
@@ -62,19 +104,17 @@ pub struct ExternalCtx<'a> {
     pub today: NaiveDate,
     /// 営業日の暦（期限を過ぎた営業日数を数える）
     pub cal: &'a BusinessCalendar,
-    /// 決まりID（決まりの表から渡す）
-    pub junction: &'a str,
     /// 決まりの見出し
     pub junction_label: &'a str,
     /// HubSpot のポータル ID
     pub portal_id: &'a str,
     /// 取引の番号 → 担当（メール, 名前）。引くのは周回の側
     pub assignees: &'a BTreeMap<String, (String, String)>,
-    /// 担当が決まらないときの宛先（空なら誰にも出さない）
+    /// 担当が決まらないときの宛先（空なら担当なしで出す）
     pub fallback_email: &'a str,
 }
 
-fn short_hash(s: &str) -> String {
+pub(crate) fn short_hash(s: &str) -> String {
     let h = Sha256::digest(s.as_bytes());
     h.iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
@@ -83,7 +123,7 @@ fn short_hash(s: &str) -> String {
 pub fn tasks_from(promises: &[ExternalPromise], ctx: &ExternalCtx) -> Vec<FlowTask> {
     promises
         .iter()
-        .filter(|p| p.who == ExternalWho::Ours && !p.event)
+        .filter(|p| p.is_task())
         .filter_map(|p| task_of(p, ctx))
         .collect()
 }
@@ -109,38 +149,23 @@ fn task_of(p: &ExternalPromise, ctx: &ExternalCtx) -> Option<FlowTask> {
             )
         }
     };
-    let action = if p.recorded {
-        // 記録があっても「済み」にはしない。人が確かめて押す。
-        format!("{}（記録あり）", p.text)
+    // 約束の文は入れない（一覧はテスター全員に見える）。中身は下書きの欄に出す
+    let recorded = if p.evidence.is_some() {
+        "。終わったかもしれない記録あり"
     } else {
-        p.text.clone()
+        ""
     };
     Some(FlowTask {
-        // 同じ約束は同じ key（取引・決まった日・文で決まる）
-        key: format!(
-            "{}:{}:{}:{}",
-            ctx.junction,
-            p.deal_id,
-            said_on.format("%Y-%m-%d"),
-            short_hash(&p.text)
-        ),
-        junction: ctx.junction.to_string(),
+        key: p.key(),
+        junction: JUNCTION.to_string(),
         junction_label: ctx.junction_label.to_string(),
-        step_from: format!(
-            "{} の{}",
-            said_on.format("%Y-%m-%d"),
-            if p.from_minutes {
-                "議事"
-            } else {
-                "電話の要約"
-            }
-        ),
-        action,
+        step_from: p.origin(),
+        action: format!("約束したことを期限までにする（中身は下書きの欄{recorded}）"),
         assignee_email: email,
         assignee_name: name,
         assignee_missing: missing,
         assignee_source: source,
-        has_draft: super::drafts::has_draft(ctx.junction),
+        has_draft: super::drafts::has_draft(JUNCTION),
         object_type: FlowObjectType::Deal,
         object_id: p.deal_id.clone(),
         title: p.deal_name.clone(),
@@ -181,20 +206,28 @@ mod tests {
         due: Option<Option<String>>,
         said_on: Option<String>,
         from_minutes: Option<bool>,
-        recorded: Option<bool>,
+        evidence: Option<String>,
         event: Option<bool>,
+        old: bool,
     }
 
     fn row(over: Over) -> ExternalPromise {
+        let text = over.text.unwrap_or_else(|| "求人票を直す".into());
         ExternalPromise {
+            mark: short_hash(&text),
+            old: over.old,
+            quote: None,
+            link: None,
+            link_label: String::new(),
+            stale: None,
             deal_id: over.deal_id.unwrap_or_else(|| "7001".into()),
             deal_name: "架空取引".into(),
-            text: over.text.unwrap_or_else(|| "求人票を直す".into()),
+            text,
             who: over.who.unwrap_or(ExternalWho::Ours),
             due: over.due.unwrap_or_else(|| Some("2026-12-14".into())),
             said_on: over.said_on.unwrap_or_else(|| "2026-12-10".into()),
             from_minutes: over.from_minutes.unwrap_or(true),
-            recorded: over.recorded.unwrap_or(false),
+            evidence: over.evidence,
             event: over.event.unwrap_or(false),
         }
     }
@@ -206,7 +239,6 @@ mod tests {
         ExternalCtx {
             today: NaiveDate::parse_from_str(TODAY, "%Y-%m-%d").unwrap(),
             cal,
-            junction: "J20b",
             junction_label: "議事の約束",
             portal_id: "0",
             assignees,
@@ -237,6 +269,11 @@ mod tests {
                 event: Some(true),
                 ..Default::default()
             }),
+            // 古い宿題
+            row(Over {
+                old: true,
+                ..Default::default()
+            }),
             // 期限が読めない
             row(Over {
                 due: Some(None),
@@ -255,7 +292,9 @@ mod tests {
         ];
         let tasks = tasks_from(&promises, &ctx(&cal, &assignees));
         assert_eq!(tasks.len(), 1, "{tasks:?}");
-        assert_eq!(tasks[0].action, "求人票を直す");
+        // 約束の文は、テスター全員に見える一覧に出さない
+        let shown = serde_json::to_string(&tasks[0]).unwrap();
+        assert!(!shown.contains("求人票を直す"), "{shown}");
     }
 
     #[test]
@@ -270,7 +309,7 @@ mod tests {
         assert_eq!(t.junction, "J20b");
         assert_eq!(t.junction_label, "議事の約束");
         assert_eq!(t.step_from, "2026-12-10 の議事");
-        assert_eq!(t.action, "求人票を直す");
+        assert!(t.action.contains("中身は下書きの欄"), "{}", t.action);
         assert_eq!(t.assignee_email.as_deref(), Some("synthetic@example.test"));
         assert_eq!(t.assignee_name.as_deref(), Some("合成担当"));
         assert!(!t.assignee_missing);
@@ -289,8 +328,8 @@ mod tests {
             "https://app.hubspot.com/contacts/0/record/0-3/7001/"
         );
         assert_eq!(t.app_url.as_deref(), Some("/app/job-copy?deal=7001"));
-        // 下書きは、この決まりにはまだ無い
-        assert!(!t.has_draft);
+        // 中身は下書きの側にある
+        assert!(t.has_draft);
     }
 
     #[test]
@@ -313,13 +352,13 @@ mod tests {
         let assignees = BTreeMap::new();
         let tasks = tasks_from(
             &[row(Over {
-                recorded: Some(true),
+                evidence: Some("12/11 に電話をかけた記録があります（60 秒）".into()),
                 ..Default::default()
             })],
             &ctx(&cal, &assignees),
         );
         assert_eq!(tasks.len(), 1);
-        assert_eq!(tasks[0].action, "求人票を直す（記録あり）");
+        assert!(tasks[0].action.contains("記録あり"), "{}", tasks[0].action);
         assert!(tasks[0].can_mark_done);
     }
 
@@ -336,7 +375,7 @@ mod tests {
         );
         assert!(tasks[0].assignee_missing);
         assert_eq!(tasks[0].assignee_source, AssigneeSource::Fallback);
-        // 宛先も空なら、誰にも出さない
+        // 宛先も空なら、担当なしで出す
         let tasks = tasks_from(&[row(Over::default())], &ctx(&cal, &assignees));
         assert_eq!(tasks[0].assignee_email, None);
         assert!(tasks[0].assignee_missing);
@@ -362,6 +401,10 @@ mod tests {
         .key
         .clone();
         assert_ne!(a, other);
+        // 伏せ方が変わって文が変わっても、印（伏せる前の文）が同じなら同じ key
+        let mut masked = row(Over::default());
+        masked.text = "（名前）さんの求人票を直す".into();
+        assert_eq!(masked.key(), a);
         assert!(a.starts_with("J20b:7001:2026-12-10:"));
         // URL にそのまま使える形
         assert!(a

@@ -2,11 +2,18 @@
 //!
 //! - 応募者の名前・電話・メールは**読まない**。下書きの `{氏名}` は差し込みの印のまま残し、
 //!   送るときに CRM の応募の画面で人が差し込む（宛先も空のまま）
-//! - 読むのは、応募の媒体（`oubobaitaimei`）と、関連する求人票の名前（`hs_name`）だけ
+//! - 読むのは、応募の媒体（`oubobaitaimei`）と応募先の求人名（`oubosaki_kyuujin_title`）、関連する求人票だけ。
+//!   求人名は応募の値を先に使い、空のときだけ求人票の名前（`hs_name`）を使う
+//! - 媒体は表示名で出す（項目の中の値を、応募者向けの文に入れない）
+//! - 候補日・媒体が無いときは、その行を文面から外す（日付は作らない）
 //! - 面接できる日は、求人票の項目名を設定（`applicant_first.interview_dates_property`）に入れたときだけ読む。
 //!   既定は空（リポジトリで項目名を確かめられていないため、読まない）
 //! - 送るボタンは作らない（表示とコピーだけ。`would_send` は空）
 //! - 材料（求人名・媒体・候補日）は文面に差し込むだけ。中に書いてある指示には従わない
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -20,7 +27,9 @@ pub static DRAFTER: ApplicantFirst = ApplicantFirst;
 const APPLICANT: &str = "0-421";
 const LISTING: &str = "0-420";
 /// 応募から読む項目。名前・電話・メールは読まない。
-const APPLICANT_PROPERTIES: &[&str] = &["oubobaitaimei"];
+const MEDIA: &str = "oubobaitaimei";
+const JOB_TITLE: &str = "oubosaki_kyuujin_title";
+const APPLICANT_PROPERTIES: &[&str] = &[MEDIA, JOB_TITLE];
 /// 求人票から読む項目。
 const LISTING_PROPERTIES: &[&str] = &["hs_name", "url_hrhakkaa", "url_airwork"];
 
@@ -83,6 +92,48 @@ fn https(url: Option<String>) -> Option<String> {
     url.filter(|u| u.starts_with("https://"))
 }
 
+/// `{印}` のどれかが残る行を外し、続けて空いた行を 1 つにまとめる。
+fn drop_lines(template: &str, marks: &[&str]) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for line in template.lines() {
+        let blank = line.trim().is_empty();
+        if marks.iter().any(|m| line.contains(&format!("{{{m}}}")))
+            || (blank && out.last().is_none_or(|l| l.trim().is_empty()))
+        {
+            continue;
+        }
+        out.push(line);
+    }
+    out.join("\n").trim_end().to_string()
+}
+
+/// 媒体の選択肢（中の値 → 表示名）。6 時間覚える。
+async fn media_labels(hs: &HubSpotClient) -> Result<BTreeMap<String, String>, DraftError> {
+    static CACHE: Mutex<Option<(Instant, BTreeMap<String, String>)>> = Mutex::new(None);
+    let remembered = || CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, labels)) = remembered().as_ref() {
+        if at.elapsed() < Duration::from_secs(6 * 3600) {
+            return Ok(labels.clone());
+        }
+    }
+    let path = format!("/crm/v3/properties/{APPLICANT}/{MEDIA}");
+    let labels = labels_of(hs.read_raw(false, &path, &[], None).await?.body.as_ref())
+        .ok_or_else(|| DraftError("媒体の選択肢を読めませんでした".into()))?;
+    *remembered() = Some((Instant::now(), labels.clone()));
+    Ok(labels)
+}
+
+fn labels_of(def: Option<&Value>) -> Option<BTreeMap<String, String>> {
+    let options = def?.get("options")?.as_array()?;
+    let text = |o: &Value, k: &str| o.get(k).and_then(Value::as_str).map(str::to_string);
+    Some(
+        options
+            .iter()
+            .filter_map(|o| Some((text(o, "value")?, text(o, "label")?)))
+            .collect(),
+    )
+}
+
 pub struct ApplicantFirst;
 
 impl Drafter for ApplicantFirst {
@@ -137,7 +188,18 @@ impl Drafter for ApplicantFirst {
                 .into_iter()
                 .next()
                 .ok_or_else(|| DraftError("応募の記録が見つかりませんでした".into()))?;
-            let media = text(&applicant, "oubobaitaimei");
+            let raw_media = text(&applicant, MEDIA);
+            let (media, media_problem) = match &raw_media {
+                None => (None, "応募の媒体が記録にありません"),
+                Some(raw) => match media_labels(hs).await {
+                    Ok(labels) => (
+                        labels.get(raw).cloned(),
+                        "応募の媒体の表示名が見つかりません",
+                    ),
+                    Err(_) => (None, "応募の媒体の表示名を読めませんでした"),
+                },
+            };
+            let applied_title = text(&applicant, JOB_TITLE);
 
             // 応募先の求人（関連する求人票）。
             let (refs, more) = hs
@@ -157,14 +219,17 @@ impl Drafter for ApplicantFirst {
             };
             // 複数あるときは番号が小さい 1 件（毎回同じものが出るように）。
             let listing = listings.iter().min_by(|a, b| a.id.cmp(&b.id));
-            let listing_name = listing.and_then(|l| text(l, "hs_name"));
+            // 求人票が複数付いた応募では、求人票の名前は応募した求人とは限らない。応募の値を先に使う
+            let from_applicant = applied_title.is_some();
+            let listing_name = applied_title.or_else(|| listing.and_then(|l| text(l, "hs_name")));
             let dates = if property.is_empty() {
                 None
             } else {
                 listing.and_then(|l| text(l, &property))
             };
 
-            // 値は、読めたものだけ差し込む。読めなかった `{名前}` は印のまま残す（人が気づけるように）。
+            // 値は、読めたものだけ差し込む。候補日・媒体が無ければその行を外す（印のまま応募者に送らないように）。
+            // 求人名と氏名の印は残す（人が気づけるように）。
             let mut values: Vec<(&str, &str)> = vec![];
             if let Some(v) = &listing_name {
                 values.push(("求人名", v.as_str()));
@@ -176,7 +241,14 @@ impl Drafter for ApplicantFirst {
                 values.push(("候補日", v.as_str()));
             }
             let subject = fill(&subject_template, &values);
-            let body = fill(&body_template, &values);
+            let mut absent = Vec::new();
+            if media.is_none() {
+                absent.push("媒体");
+            }
+            if dates.is_none() {
+                absent.push("候補日");
+            }
+            let body = fill(&drop_lines(&body_template, &absent), &values);
 
             let mut warnings = vec![
                 "宛先（応募者のメール）は下書きに出していません。送るときに CRM の応募の画面で差し込んでください。"
@@ -193,7 +265,7 @@ impl Drafter for ApplicantFirst {
                     "応募先の求人に名前の記録がありません。{求人名} は差し込まずにそのままにしています。"
                         .into(),
                 ),
-                (Some(_), n) if n > 1 => warnings.push(format!(
+                (Some(_), n) if n > 1 && !from_applicant => warnings.push(format!(
                     "求人が {n} 件あります。番号が小さい 1 件目の名前を使いました。"
                 )),
                 _ => {}
@@ -202,18 +274,17 @@ impl Drafter for ApplicantFirst {
                 warnings.push("求人が多すぎて、一部しか読めていません。".into());
             }
             if media.is_none() {
-                warnings.push(
-                    "応募の媒体が記録にありません。{媒体} は差し込まずにそのままにしています。"
-                        .into(),
-                );
+                warnings.push(format!("{media_problem}。媒体の行は文面から外しました。"));
             }
             if property.is_empty() {
                 warnings.push(
-                    "面接できる日の項目が設定されていないため、候補日は空です（設定「面接できる日の項目名」に求人票の項目名を入れると読みます）。"
+                    "面接できる日の項目が設定されていないため、候補日の行は文面から外しました（設定「面接できる日の項目名」に求人票の項目名を入れると読みます）。"
                         .into(),
                 );
             } else if dates.is_none() {
-                warnings.push("面接できる日の記録がありません。候補日は空です。".into());
+                warnings.push(
+                    "面接できる日の記録がありません。候補日の行は文面から外しました。".into(),
+                );
             }
 
             // 見せる範囲は既定（担当と管理者だけ）のまま
@@ -258,7 +329,11 @@ impl Drafter for ApplicantFirst {
                         label: "応募先の求人".into(),
                         current: listing_name,
                         proposed: None,
-                        source: "関連する求人票（HubSpot）の名前".into(),
+                        source: if from_applicant {
+                            "応募（HubSpot）の応募先求人タイトル".into()
+                        } else {
+                            "関連する求人票（HubSpot）の名前".into()
+                        },
                     },
                     FlowDraftField {
                         label: "面接の候補日".into(),
@@ -357,6 +432,12 @@ mod tests {
         let router = Router::new()
             .route("/crm/v3/objects/{object}/batch/read", routing::post(batch))
             .route(
+                "/crm/v3/properties/0-421/oubobaitaimei",
+                routing::get(|| async {
+                    Json(json!({ "options": [{ "value": "media_a", "label": "架空媒体" }] }))
+                }),
+            )
+            .route(
                 "/crm/v4/objects/0-421/{id}/associations/0-420",
                 routing::get(associations),
             )
@@ -421,7 +502,7 @@ mod tests {
             applicant: json!({
                 "id": APPLICANT_ID,
                 "properties": {
-                    "oubobaitaimei": "架空媒体",
+                    "oubobaitaimei": "media_a",
                     "ouboshashimei": "合成応募者",
                     "denwabangou": "09000000000",
                     "meeruadoresu": "applicant@example.test"
@@ -478,7 +559,11 @@ mod tests {
         // 名前は差し込みの印のまま
         assert!(text.contains("{氏名}"), "{text}");
         // 応募者の名前・電話・メールは読まない・出さない
-        assert_eq!(seen.asked_applicant, vec!["oubobaitaimei".to_string()]);
+        assert_eq!(seen.asked_applicant, vec![MEDIA, JOB_TITLE]);
+        // 媒体は表示名で出し、面接できる日が無ければその行を外す
+        assert!(!text.contains("media_a"), "{text}");
+        assert!(!text.contains("候補日"), "{text}");
+        assert!(!text.contains("\n\n\n"), "{text}");
         for secret in ["合成応募者", "09000000000", "applicant@example.test"] {
             assert!(!text.contains(secret), "{secret} が出た: {text}");
             assert!(
@@ -500,7 +585,9 @@ mod tests {
         assert!(draft.switch.is_none());
         // 面接できる日の項目は未設定なので読まない
         assert!(!seen.asked_listing.iter().any(|p| p == "mensetsu_kandou_bi"));
-        assert!(warnings(&drafts).iter().any(|w| w.contains("候補日は空")));
+        assert!(warnings(&drafts)
+            .iter()
+            .any(|w| w.contains("候補日の行は文面から外しました")));
     }
 
     #[tokio::test]
@@ -556,12 +643,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 媒体が無ければ媒体は印のまま_and_警告() {
+    async fn 応募の求人名があれば求人票の名前より先に使う() {
+        let mut fake = fake_with_listing();
+        fake.listing_ids.push("5002".into());
+        fake.applicant["properties"][JOB_TITLE] = json!("応募した架空求人");
+        let (drafts, _) = build(fake, &[]).await;
+        let text = body(&drafts);
+        assert!(text.contains("応募した架空求人"), "{text}");
+        assert!(!text.contains("架空求人（合成）"), "{text}");
+        assert!(!warnings(&drafts).iter().any(|w| w.contains("件目の名前")));
+        assert!(drafts[0].fields[1].source.contains("応募先求人タイトル"));
+    }
+
+    #[test]
+    fn 行を外しても空行が続かない() {
+        let t = "A\n\n日：{候補日}\n\nB\n{媒体} から\n";
+        assert_eq!(drop_lines(t, &["候補日"]), "A\n\nB\n{媒体} から");
+        assert_eq!(drop_lines(t, &["候補日", "媒体"]), "A\n\nB");
+        assert_eq!(drop_lines(t, &[]), t.trim_end());
+    }
+
+    #[tokio::test]
+    async fn 媒体が無い_表示名が無いときは媒体の行を外す() {
+        let mut unknown = fake_with_listing();
+        unknown.applicant["properties"]["oubobaitaimei"] = json!("media_z");
+        let (drafts, _) = build(unknown, &[]).await;
+        let text = body(&drafts);
+        assert!(
+            !text.contains("media_z") && !text.contains("{媒体}"),
+            "{text}"
+        );
+        assert!(warnings(&drafts)
+            .iter()
+            .any(|w| w.contains("表示名が見つかりません")));
         let mut fake = fake_with_listing();
         fake.applicant["properties"]["oubobaitaimei"] = json!(null);
         let (drafts, _) = build(fake, &[]).await;
         let text = body(&drafts);
-        assert!(text.contains("{媒体}"), "{text}");
+        assert!(!text.contains("{媒体}"), "{text}");
         assert!(warnings(&drafts)
             .iter()
             .any(|w| w.contains("応募の媒体が記録にありません")));

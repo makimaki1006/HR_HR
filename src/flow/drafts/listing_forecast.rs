@@ -5,21 +5,19 @@
 //! - 出力: 見込みの幅（会社ごとの値の下限・真ん中・上限）と、根拠の会社数・求人数
 //! - 1 つの数で言い切らない。根拠が下限より少なければ、数字を出さない（下限は設定）
 //! - 過去の実績は**会社の名前を出さない**。出すのは数だけ
-//! - 道具: 過去の求人で幅に入った割合を数える [`coverage`]（本物で動かすのは確認役。下の `#[ignore]` の試験）
+//! - 道具: 過去の求人で幅に入った割合を数える [`coverage`]（出すたびに社数だけをログに残す。会社名・値は出さない）
 //!
-//! 読み取りは、プロセスで 1 つだけ作った `JobReadService` を使う（要求ごとに作ると控えが効かず、読み取りが増える）。
-//! 起動時に案件管理が作るものと同じものを使い回す口は、案件管理側に無いため（`notice_dm` は起動時に受け取り、
-//! `deal_access` は私有の `OnceLock` に持つだけで、外へ出す口が無い）。
+//! 読み取りは、案件管理が起動時に作ったもの (`deal_access::registered`) を使う。求人の一覧と会社名の控えは
+//! その中にだけあり、新しく作ると空のままになるため。
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
 
 use serde_json::{json, Value};
 
 use super::settings::{check_count, SettingSpec};
 use super::*;
 use crate::flow::FlowObjectType;
-use crate::handlers::job_copy_live::{similar, JobReadService, ToolError};
+use crate::handlers::job_copy_live::{deal_access, similar, JobReadService, ToolError};
 
 pub static DRAFTER: ListingForecast = ListingForecast;
 
@@ -28,8 +26,21 @@ pub static MIN_COMPANIES: SettingSpec = SettingSpec {
     key: "listing_forecast.min_companies",
     label: "見込みを出すのに要る会社の数",
     default: || json!(5),
-    check: check_count,
+    check: check_companies,
 };
+
+/// 1〜2 社だと、その会社の実績がそのまま見えてしまう。
+const FEWEST_COMPANIES: u64 = 3;
+
+fn check_companies(v: &Value) -> Result<(), String> {
+    check_count(v)?;
+    match v.as_u64() {
+        Some(n) if n >= FEWEST_COMPANIES => Ok(()),
+        _ => Err(format!(
+            "{FEWEST_COMPANIES} 以上にしてください（少ないと、1 社の実績がそのまま見えるため）"
+        )),
+    }
+}
 
 /// 見込みを出すのに要る求人数。
 pub static MIN_LISTINGS: SettingSpec = SettingSpec {
@@ -73,24 +84,8 @@ fn check_percentiles(v: &Value) -> Result<(), String> {
     })
 }
 
-static SERVICE: OnceLock<Option<Arc<JobReadService>>> = OnceLock::new();
-
-/// プロセスで 1 つだけ作る。鍵は案件管理と同じ `HUBSPOT_ACCESS_TOKEN`。
-fn service() -> Result<&'static JobReadService, DraftError> {
-    let cell = SERVICE.get_or_init(|| {
-        let token = std::env::var("HUBSPOT_ACCESS_TOKEN").ok()?;
-        let token = token.trim().to_string();
-        if token.is_empty() {
-            return None;
-        }
-        JobReadService::new(token).ok().map(Arc::new)
-    });
-    cell.as_deref()
-        .ok_or_else(|| DraftError("HubSpot の鍵がありません（案件管理と同じ鍵を使います）".into()))
-}
-
-fn tool_error(e: ToolError) -> DraftError {
-    DraftError(match e {
+fn tool_error(e: ToolError) -> String {
+    match e {
         ToolError::Preparing => {
             "近くの実績を準備しています。少し待ってから作り直してください".into()
         }
@@ -99,22 +94,59 @@ fn tool_error(e: ToolError) -> DraftError {
         ToolError::Read(_) => {
             "近くの実績を読めませんでした。少し待ってから作り直してください".into()
         }
-    })
+    }
 }
 
-/// 会社ごとの値（求人 1 つを 4 週間出したときの応募の数）。
-/// 会社名は値をまとめる鍵に使うだけで、画面には出さない。
-pub fn company_rates(rows: &[similar::SimilarRow], min_weeks: u64) -> Vec<f64> {
-    let mut by: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+/// 幅の計算に使った求人（掲載が短い会社は、会社ごと外す）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Used {
+    /// 会社ごとの値（求人 1 つを 4 週間出したときの応募の数）
+    pub rates: Vec<f64>,
+    pub listings: usize,
+    pub weeks: u64,
+}
+
+/// 会社ごとにまとめる。会社名はまとめる鍵に使うだけで、画面には出さない。
+pub(crate) fn used(rows: &[similar::SimilarRow], min_weeks: u64) -> Used {
+    let mut by: BTreeMap<&str, (u64, u64, usize)> = BTreeMap::new();
     for r in rows {
-        let sum = by.entry(r.company.as_str()).or_insert((0, 0));
+        let sum = by.entry(r.company.as_str()).or_default();
         sum.0 += r.weeks as u64;
         sum.1 += r.applications as u64;
+        sum.2 += 1;
     }
-    by.values()
-        .filter(|(weeks, _)| *weeks >= min_weeks)
-        .map(|(weeks, apps)| *apps as f64 / *weeks as f64 * 4.0)
-        .collect()
+    let mut out = Used::default();
+    for (weeks, apps, listings) in by.into_values() {
+        if weeks == 0 || weeks < min_weeks {
+            continue;
+        }
+        out.rates.push(apps as f64 / weeks as f64 * 4.0);
+        out.listings += listings;
+        out.weeks += weeks;
+    }
+    out
+}
+
+/// 何と比べたか（職種・媒体・期間・外した条件）。
+fn compared(answer: &similar::SimilarAnswer) -> String {
+    let relaxed: Vec<&str> = answer
+        .conditions
+        .iter()
+        .filter(|c| c.state == similar::ConditionState::Relaxed)
+        .map(|c| c.name.as_str())
+        .collect();
+    format!(
+        "比べた求人：職種「{}」・{}・{}〜{}。{}",
+        answer.occupation,
+        answer.media,
+        answer.from,
+        answer.to,
+        if relaxed.is_empty() {
+            "条件は外していません".to_string()
+        } else {
+            format!("足りないため外した条件：{}", relaxed.join("・"))
+        }
+    )
 }
 
 /// 昇順に並べた値の位置（%）。値は 0〜100。
@@ -202,7 +234,7 @@ pub struct ForecastCfg {
 
 impl ForecastCfg {
     fn from_ctx(ctx: &DraftCtx) -> Self {
-        let count = |spec: &SettingSpec| ctx.setting(spec).as_u64().unwrap_or(0);
+        let count = |spec: &SettingSpec| ctx.setting(spec).as_u64().unwrap_or(FEWEST_COMPANIES);
         let pcts = ctx.setting(&BAND_PERCENTILES);
         let pair = pcts
             .as_array()
@@ -230,9 +262,12 @@ fn count_text(n: usize, unit: &str) -> String {
 
 /// 近い顧客の実績から、下書きを作る（純粋関数。HubSpot も時計も読まない）。
 /// 過去の実績は数だけ。会社名は出さない。
-pub fn draft_of(answer: &similar::SimilarAnswer, task: &FlowTask, cfg: &ForecastCfg) -> FlowDraft {
-    let listings = answer.stats.listings;
-    let rates = company_rates(&answer.rows, cfg.min_weeks);
+pub(crate) fn draft_of(answer: &similar::SimilarAnswer, task: &FlowTask, cfg: &ForecastCfg) -> FlowDraft {
+    let Used {
+        rates,
+        listings,
+        weeks,
+    } = used(&answer.rows, cfg.min_weeks);
     // 見せる範囲は既定（担当と管理者だけ）のまま
     let mut sources = vec![FlowDraftSource {
         label: "質問の画面（近い顧客の実績）".into(),
@@ -281,21 +316,31 @@ pub fn draft_of(answer: &similar::SimilarAnswer, task: &FlowTask, cfg: &Forecast
             "会社ごとの値は、掲載が {} 週以上ある会社だけで計算しています。",
             cfg.min_weeks
         ),
+        compared(answer),
         "数え方の注意（媒体ごとの記録の期間など）は、質問の画面の「近い顧客の実績」に出ています。"
             .to_string(),
     ];
+    // 記録のある期間が短い媒体の断り（質問の画面と同じ文）
+    warnings.extend(
+        answer
+            .notes
+            .iter()
+            .filter(|n| n.starts_with("AirWork"))
+            .cloned(),
+    );
     if answer.swing.is_some() {
         warnings.push("比べた条件を 1 つ外すと、見込みが変わります。".into());
     }
     FlowDraft {
         body_text: Some(format!(
-            "応募数の見込み：{:.1}〜{:.1} 件（真ん中 {:.1} 件）\n根拠：会社 {}・求人 {}（掲載 {}の実績）",
+            "応募数の見込み：{:.1}〜{:.1} 件（真ん中 {:.1} 件）\n近い会社のうち、およそ {:.0}% がこの幅に入ります。\n根拠：会社 {}・求人 {}（掲載 {}の実績）",
             b.low,
             b.high,
             b.mid,
+            cfg.high_pct - cfg.low_pct,
             count_text(rates.len(), "社"),
             count_text(listings, "件"),
-            count_text(answer.stats.weeks, "週"),
+            count_text(weeks as usize, "週"),
         )),
         fields: vec![
             FlowDraftField {
@@ -334,6 +379,54 @@ pub fn draft_of(answer: &similar::SimilarAnswer, task: &FlowTask, cfg: &Forecast
     }
 }
 
+/// 見込みを出さない下書き（理由だけ）。
+fn without(reasons: Vec<String>) -> Vec<FlowDraft> {
+    vec![FlowDraft {
+        id: "forecast".into(),
+        kind: FlowDraftKind::Doc,
+        title: "応募数の見込み（求人 1 つを 4 週間出したとき）".into(),
+        warnings: reasons,
+        ..Default::default()
+    }]
+}
+
+pub(crate) async fn forecast(
+    service: &JobReadService,
+    task: &FlowTask,
+    cfg: &ForecastCfg,
+) -> Result<Vec<FlowDraft>, DraftError> {
+    const LATER: &str = "この取引に求人が付いて職種が分かると、見込みを出せます。";
+    let query = similar::SimilarQuery {
+        deal_id: Some(task.object_id.clone()),
+        ..Default::default()
+    };
+    let answer = match similar::run(service, &query).await {
+        Ok(a) => a,
+        // 比べられない理由（求人が無い・職種が分からない）は、失敗ではなく理由として出す
+        Err(ToolError::Cannot(why)) => return Ok(without(vec![why, LATER.into()])),
+        Err(e) => return Err(DraftError(tool_error(e))),
+    };
+    if !answer.choices.is_empty() {
+        // 契約が切り替わった取引。求人がまだ前の契約に付いている
+        return Ok(without(vec![
+            format!(
+                "この取引にはまだ求人が付いていません。同じ会社の別の契約 {} 件に付いています。",
+                answer.choices.len()
+            ),
+            LATER.into(),
+        ]));
+    }
+    // 近い会社どうしで、1 社ずつ外して作った幅に入った割合（社数だけ）
+    let rates = used(&answer.rows, cfg.min_weeks).rates;
+    let c = coverage(&rates, cfg.low_pct, cfg.high_pct, cfg.min_companies);
+    tracing::info!(
+        measured = c.measured,
+        inside = c.inside,
+        "flow: 応募数の見込みの幅に入った会社"
+    );
+    Ok(vec![draft_of(&answer, task, cfg)])
+}
+
 pub struct ListingForecast;
 
 impl Drafter for ListingForecast {
@@ -364,27 +457,37 @@ impl Drafter for ListingForecast {
             if task.object_type != FlowObjectType::Deal || task.object_id.is_empty() {
                 return Ok(vec![]);
             }
-            let service = service()?;
-            let query = similar::SimilarQuery {
-                deal_id: Some(task.object_id.clone()),
-                deal_name: None,
-                occupation: None,
-            };
-            let answer = similar::run(service, &query).await.map_err(tool_error)?;
-            if !answer.choices.is_empty() {
-                // 取引が 1 件に決まらなかった（番号で聞いているので通常は起きない）。
-                return Ok(vec![FlowDraft {
-                    id: "forecast".into(),
-                    kind: FlowDraftKind::Doc,
-                    title: "応募数の見込み（求人 1 つを 4 週間出したとき）".into(),
-                    warnings: vec![
-                        "比べられる取引が 1 件に決まりませんでした。見込みは出しません。".into(),
-                    ],
-                    ..Default::default()
-                }]);
-            }
-            Ok(vec![draft_of(&answer, task, &ForecastCfg::from_ctx(ctx))])
+            let service = deal_access::registered()
+                .ok_or_else(|| DraftError("案件管理の読み取りがまだ始まっていません".into()))?;
+            forecast(&service, task, &ForecastCfg::from_ctx(ctx)).await
         })
+    }
+}
+
+/// 試験の「やること」（値は架空）。
+#[cfg(test)]
+pub(crate) fn test_task(deal: &str) -> FlowTask {
+    FlowTask {
+        key: format!("J20:{deal}:1"),
+        junction: "J20".into(),
+        junction_label: "掲載".into(),
+        step_from: "初回 MTG が済んだ".into(),
+        action: "求人を出す".into(),
+        assignee_email: None,
+        assignee_name: None,
+        assignee_missing: true,
+        assignee_source: crate::flow::AssigneeSource::Fallback,
+        has_draft: true,
+        object_type: FlowObjectType::Deal,
+        object_id: deal.into(),
+        title: "架空取引".into(),
+        started_at: "2026-12-15T10:00:00+09:00".into(),
+        due_on: "2026-12-20".into(),
+        overdue_days: 0,
+        count: None,
+        can_mark_done: false,
+        hubspot_url: format!("https://app.hubspot.com/contacts/0/record/0-3/{deal}/"),
+        app_url: None,
     }
 }
 
@@ -393,7 +496,6 @@ mod tests {
     //! 値はすべて架空。幅の計算・下限・道具を確かめる（HubSpot は読まない）。
 
     use super::*;
-    use crate::flow::AssigneeSource;
 
     fn row(company: &str, weeks: usize, applications: usize) -> similar::SimilarRow {
         similar::SimilarRow {
@@ -415,28 +517,7 @@ mod tests {
     }
 
     fn task() -> FlowTask {
-        FlowTask {
-            key: "J20:7001:1".into(),
-            junction: "J20".into(),
-            junction_label: "掲載".into(),
-            step_from: "初回 MTG が済んだ".into(),
-            action: "求人を出す".into(),
-            assignee_email: None,
-            assignee_name: None,
-            assignee_missing: true,
-            assignee_source: AssigneeSource::Fallback,
-            has_draft: true,
-            object_type: FlowObjectType::Deal,
-            object_id: "7001".into(),
-            title: "架空取引".into(),
-            started_at: "2026-12-15T10:00:00+09:00".into(),
-            due_on: "2026-12-20".into(),
-            overdue_days: 0,
-            count: None,
-            can_mark_done: false,
-            hubspot_url: "https://app.hubspot.com/contacts/0/record/0-3/7001/".into(),
-            app_url: Some("/app/job-copy?deal=7001".into()),
-        }
+        test_task("7001")
     }
 
     fn cfg() -> ForecastCfg {
@@ -478,12 +559,12 @@ mod tests {
             row("合成会社イ", 10, 5), // 4 週間で 2 件
             row("合成会社ウ", 4, 8),  // 8 週未満なので外す
         ];
-        let rates = company_rates(&rows, 8);
+        let rates = used(&rows, 8).rates;
         assert_eq!(rates.len(), 2);
         assert!((rates[0] - 2.0).abs() < 1e-9, "{rates:?}");
         // 同じ会社の求人は合算する
         let rows = vec![row("合成会社ア", 5, 1), row("合成会社ア", 5, 2)];
-        let rates = company_rates(&rows, 8);
+        let rates = used(&rows, 8).rates;
         assert_eq!(rates.len(), 1);
         // 10 週で 3 件 → 4 週間で 1.2 件
         assert!((rates[0] - 1.2).abs() < 1e-9, "{rates:?}");
@@ -510,6 +591,7 @@ mod tests {
         // 0.8・1.6・2.4・3.2 の 25% と 75% の位置
         assert!(body.contains("1.4〜2.6 件（真ん中 2.0 件）"), "{body}");
         assert!(body.contains("掲載 40 週の実績"), "{body}");
+        assert!(body.contains("およそ 50% がこの幅に入ります"), "{body}");
         assert!(body.contains("会社 4 社・求人 4 件"), "{body}");
         // 過去の実績の会社名は出さない
         for name in ["合成会社ア", "合成会社イ", "合成会社ウ", "合成会社エ"] {
@@ -549,7 +631,7 @@ mod tests {
         );
         // 求人数が下限より少ない
         let mut few = answer(true);
-        few.stats.listings = 2;
+        few.rows.truncate(2);
         let draft = draft_of(&few, &task(), &cfg());
         assert!(draft.body_text.is_none());
         assert!(
@@ -567,6 +649,38 @@ mod tests {
             "{:?}",
             draft.warnings
         );
+    }
+
+    #[test]
+    fn 根拠の数は幅の計算に使った求人だけで_何と比べたかも出す() {
+        let mut a = answer(true);
+        // 掲載の短い会社は、会社数にも求人数にも週数にも入れない
+        a.rows.push(row("合成会社オ", 4, 9));
+        a.occupation = "配送".into();
+        a.media = "AirWork".into();
+        a.notes = vec![
+            "AirWork の週ごとの実績は一部だけです。".into(),
+            "ほか".into(),
+        ];
+        a.conditions = vec![similar::SimilarCondition {
+            name: "都道府県".into(),
+            value: "架空県".into(),
+            state: similar::ConditionState::Relaxed,
+        }];
+        let draft = draft_of(&a, &task(), &cfg());
+        let body = draft.body_text.clone().unwrap();
+        assert!(body.contains("会社 4 社・求人 4 件（掲載 40 週"), "{body}");
+        let w = draft.warnings.join("／");
+        assert!(w.contains("職種「配送」・AirWork"), "{w}");
+        assert!(w.contains("外した条件：都道府県"), "{w}");
+        assert!(w.contains("AirWork の週ごとの実績は一部だけ"), "{w}");
+        assert!(!w.contains("ほか"), "{w}");
+    }
+
+    #[test]
+    fn 会社の数の下限は3より小さくできない() {
+        assert!(check_companies(&json!(2)).is_err());
+        assert!(check_companies(&json!(3)).is_ok());
     }
 
     #[test]
@@ -623,53 +737,5 @@ mod tests {
         assert!(check_percentiles(&json!("25")).is_err());
         assert_eq!(DRAFTER.junctions(), &["J20"]);
         assert_eq!(DRAFTER.id(), "listing_forecast");
-    }
-
-    /// 確認役用。本物の HubSpot で、過去の求人（会社ごとの値）が幅にどれだけ入ったかを数える。
-    /// 値と会社名は出さない（出すのは社数と割合だけ）。
-    ///
-    /// 実行: `HUBSPOT_ACCESS_TOKEN=... FLOW_FORECAST_CHECK_DEAL=<取引の番号> hrhr-cargo test --lib flow::drafts::listing_forecast -- --ignored --nocapture`
-    #[tokio::test]
-    #[ignore = "manual: reads the real HubSpot (needs HUBSPOT_ACCESS_TOKEN and FLOW_FORECAST_CHECK_DEAL)"]
-    async fn real_coverage() {
-        let Some(deal) = std::env::var("FLOW_FORECAST_CHECK_DEAL")
-            .ok()
-            .map(|d| d.trim().to_string())
-            .filter(|d| !d.is_empty())
-        else {
-            println!("FLOW_FORECAST_CHECK_DEAL 未設定のため何もしません");
-            return;
-        };
-        let Ok(service) = service() else {
-            println!("HUBSPOT_ACCESS_TOKEN 未設定のため何もしません");
-            return;
-        };
-        let query = similar::SimilarQuery {
-            deal_id: Some(deal),
-            deal_name: None,
-            occupation: None,
-        };
-        let Ok(answer) = similar::run(service, &query).await else {
-            println!("近くの実績を読めませんでした");
-            return;
-        };
-        let cfg = ForecastCfg {
-            min_companies: 5,
-            min_listings: 20,
-            min_weeks: 8,
-            low_pct: 25.0,
-            high_pct: 75.0,
-        };
-        let rates = company_rates(&answer.rows, cfg.min_weeks);
-        let c = coverage(&rates, cfg.low_pct, cfg.high_pct, cfg.min_companies);
-        let pct = if c.measured == 0 {
-            0.0
-        } else {
-            c.inside as f64 / c.measured as f64 * 100.0
-        };
-        println!(
-            "会社 {} 社のうち {} 社（{pct:.0}%）が幅の中。求人 {} 件。",
-            c.measured, c.inside, answer.stats.listings
-        );
     }
 }
