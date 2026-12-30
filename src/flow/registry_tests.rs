@@ -92,7 +92,10 @@ fn 議事の約束の番号をほかの意味で使わない() {
 #[test]
 fn 部品が使う番号は全部_決まりの表か議事の約束にある() {
     // 決まりの行をまだ足していない番号 (2 本目の PR で決まりの表に足す)
-    const PENDING: &[&str] = &["J06c", "J08b", "J10c", "J14b", "J22b", "J22c", "J22d"];
+    // J13・J16e は受注の後半 (#802) の部品。行は flow-gap-cs が足す
+    const PENDING: &[&str] = &[
+        "J06c", "J08b", "J10c", "J13", "J14b", "J16e", "J22b", "J22c", "J22d",
+    ];
     // 試験用の見本の部品
     const SAMPLE: &str = "TEST1";
     let rules = FlowConfig::default_rules();
