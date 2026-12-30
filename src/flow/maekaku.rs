@@ -317,7 +317,10 @@ pub fn parse_verdict(v: &Value, content: &str) -> Result<Verdict, String> {
 
 fn judge_error_text(e: &JudgeError) -> String {
     match e {
-        JudgeError::NotConfigured => "MiniMax の鍵が無いため判定できません".to_string(),
+        JudgeError::NotConfigured => {
+            "AI は止めているため、判定していません。根拠の通話の記録を見て確かめてください"
+                .to_string()
+        }
         JudgeError::Transient(_) => "MiniMax の判定に失敗しました（通信か枠の都合）".to_string(),
     }
 }
@@ -384,7 +387,7 @@ impl JudgeMemory {
 }
 
 /// 新しい順に最大 `max` 本の通話を同時に判定する。記録の無い通話は判定しない (HSA と同じ)。
-/// `judge` が None (鍵が無い) なら、判定せずに理由を付ける。`limit` を過ぎた分は待たずに理由を付ける
+/// `judge` が None (AI を止めている・鍵が無い) なら、判定せずに理由を付ける。`limit` を過ぎた分は待たずに理由を付ける
 pub async fn judge_calls(
     judge: Option<&Arc<dyn Judge>>,
     memory: &JudgeMemory,
@@ -441,7 +444,13 @@ pub fn decide(
     let latest = after.first().copied();
     let latest_at = latest.map(|c| day_of(c.at));
     let latest_duration_sec = latest.map(|c| c.duration_sec);
-    let failures: Vec<String> = judged.iter().filter_map(|j| j.failure.clone()).collect();
+    let mut failures: Vec<String> = Vec::new();
+    for f in judged.iter().filter_map(|j| j.failure.as_ref()) {
+        // 同じ理由は 1 回だけ出す
+        if !failures.contains(f) {
+            failures.push(f.clone());
+        }
+    }
     let build =
         |status: Status, reason: String, summary: Option<String>, quote: Option<String>| Outcome {
             status,
@@ -860,7 +869,7 @@ mod tests {
         assert_eq!(*fake.1.lock().unwrap(), 2, "2 本までしか呼ばない");
         assert_eq!(judged[0].call_id, "1");
 
-        // 鍵が無い (None) なら呼ばずに理由を付ける
+        // AI を止めている (None) なら呼ばずに理由を付ける
         let none: Vec<JudgedCall> = judge_calls(
             None,
             &JudgeMemory::new(),
@@ -875,7 +884,7 @@ mod tests {
         assert!(none[0]
             .failure
             .as_deref()
-            .is_some_and(|f| f.contains("鍵が無いため")));
+            .is_some_and(|f| f.contains("AI は止めているため")));
     }
 
     #[tokio::test]

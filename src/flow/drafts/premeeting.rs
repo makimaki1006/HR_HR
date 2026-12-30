@@ -8,6 +8,7 @@
 //! - `FLOW_MAEKAKU_SLACK`: Slack のまとめのスイッチ (`off` 既定 / `button` / `auto`)
 //! - `FLOW_MAEKAKU_SLACK_TOKEN`: 投稿に使う Bot のトークン。無ければ `TALK_REVIEW_SLACK_BOT_TOKEN`
 //! - `FLOW_MAEKAKU_SLACK_CHANNEL`: 投稿先のチャンネル ID (設定 `maekaku.slack_channel` が優先)
+//! - `FLOW_MAEKAKU_AI`: 判定に MiniMax を使うか (`off` 既定 / `auto`)。off なら 1 回も呼ばず、通話の記録だけを並べる
 //! - `FLOW_MAEKAKU_MODEL`: 判定のモデル (無ければ `CALL_REVIEW_MODEL`、それも無ければ既定)
 //! - `MINIMAX_API_KEY` / `MINIMAX_BASE_URL`: 判定に使う MiniMax の鍵と接続先
 //!
@@ -27,7 +28,7 @@ use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, Weekday};
 use serde_json::{json, Value};
 
 use super::settings::{check_text, fill, SettingSpec};
-use super::switch::Switch;
+use super::switch::{FlowSwitchMode, Switch};
 use super::*;
 use crate::crm::talk_review::hs_store::{parse_kept, Kept, TRANSCRIPT_PROP};
 use crate::crm::talk_review::judge::MiniMaxJudge;
@@ -54,6 +55,11 @@ pub struct Premeeting {
 
 /// Slack のチャンネルへのまとめ (1 日 1 通)。既定は off
 static SLACK: Switch = Switch::up_to_auto("FLOW_MAEKAKU_SLACK");
+
+/// 判定に AI を使うか。既定は off。周回が先に作るので、開けると人が見なくても呼ぶ
+static AI: Switch = Switch::up_to_auto("FLOW_MAEKAKU_AI");
+/// AI を使わないときに、根拠に出す通話の記録の長さ
+const RECORD_CHARS: usize = 300;
 
 const DEFAULT_MAIL_BODY: &str = "{会社名} 様\n\n\
 お世話になっております。{出る人}です。\n\
@@ -607,7 +613,10 @@ impl Drafter for Premeeting {
             let untimed = calls.iter().filter(|c| c.at.is_none()).count();
             let judge: Option<Arc<dyn maekaku::Judge>> = match &self.judge {
                 Some(j) => Some(j.clone()),
-                None => judge_from_env().map(|j| Arc::new(j) as Arc<dyn maekaku::Judge>),
+                None if AI.mode() == FlowSwitchMode::Auto => {
+                    judge_from_env().map(|j| Arc::new(j) as Arc<dyn maekaku::Judge>)
+                }
+                None => None,
             };
             let url_wanted = ctx.setting(&URL_FROM_MAIL).as_bool().unwrap_or(true);
             let owner_id = text_of(props, "hubspot_owner_id");
@@ -700,7 +709,18 @@ impl Drafter for Premeeting {
                 url: Some(task.hubspot_url.clone()),
                 ..Default::default()
             }];
-            check_sources.extend(judged.iter().map(call_source));
+            check_sources.extend(judged.iter().map(|j| {
+                let mut s = call_source(j);
+                // AI を使わないときは、人が読んで確かめられるように記録の頭を出す
+                if judge.is_none() {
+                    s.quote = after
+                        .iter()
+                        .find(|c| c.id == j.call_id)
+                        .and_then(|c| c.content())
+                        .map(|(text, _)| text.chars().take(RECORD_CHARS).collect());
+                }
+                s
+            }));
             drafts.push(FlowDraft {
                 id: "check".into(),
                 kind: FlowDraftKind::Checklist,
@@ -931,7 +951,6 @@ impl Drafter for Premeeting {
 mod tests {
     use super::*;
     use crate::crm::talk_review::judge::JudgeError;
-    use crate::flow::drafts::switch::FlowSwitchMode;
     use crate::flow::{AssigneeSource, FlowObjectType};
     use crate::hubspot::ClientOptions;
     use axum::{extract::Request, http::StatusCode, Router};
@@ -1381,7 +1400,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 鍵が無ければ判定せず確かめられないにする() {
+    async fn aiを止めていれば判定せず_通話の記録を並べる() {
         let (base, seen) = spawn_fake(responder(&[call(
             "504",
             "2026-12-15T00:00:00.000Z",
@@ -1390,14 +1409,20 @@ mod tests {
         )]))
         .await;
         let ctx = DraftCtx::for_test(Some(client(&base)), None);
-        // 判定の口が無い (鍵が無い) とき
+        // 判定の口が無い (AI を止めている) とき
         let drafter = drafter(None);
         let drafts = drafter.build(&task(), &ctx).await.unwrap();
         assert_eq!(drafts[0].title, "前確の判定：確かめられない");
         assert!(drafts[0]
             .warnings
             .iter()
-            .any(|w| w.contains("鍵が無いため判定できません")));
+            .any(|w| w.contains("AI は止めているため")));
+        assert!(drafts[0]
+            .sources
+            .iter()
+            .any(|s| s.quote.as_deref().is_some_and(|q| q.contains("確認です"))));
+        // 何も設定しなければ呼ばない
+        assert_eq!(AI.mode_from(None), FlowSwitchMode::Off);
         no_writes(&seen);
     }
 
