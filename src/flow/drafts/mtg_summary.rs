@@ -75,19 +75,18 @@ impl Drafter for MtgSummary {
         Box::pin(async move {
             cs_facts::check_deal(task)?;
             let deal = task.object_id.clone();
-            let events = crate::handlers::cs_dashboard::routes::deal_events(std::slice::from_ref(
-                &deal,
-            ))
-            .await
-            .map_err(|_| {
-                tracing::warn!("flow mtg_summary: MTG の記録を読めませんでした");
-                DraftError(
+            let events =
+                crate::handlers::cs_dashboard::routes::deal_events(std::slice::from_ref(&deal))
+                    .await
+                    .map_err(|_| {
+                        tracing::warn!("flow mtg_summary: MTG の記録を読めませんでした");
+                        DraftError(
                     "議事（コンサルKPI のシート）を読めなかったため、まとめの文は作っていません"
                         .into(),
                 )
-            })?
-            .remove(&deal)
-            .unwrap_or_default();
+                    })?
+                    .remove(&deal)
+                    .unwrap_or_default();
             let max_days = ctx.setting(&MAX_DAYS).as_i64().unwrap_or(7);
             let minutes = latest(&events, ctx.now.date_naive(), max_days);
             let customer = match minutes {
