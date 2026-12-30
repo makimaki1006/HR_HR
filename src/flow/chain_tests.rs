@@ -1429,8 +1429,9 @@ async fn cancelled(c: &mut Chain) {
     c.stage(KEI_DEAL, t, KEI, "53282380");
     c.step("キャンセルを計上した", t, &[("J15b", "acct", "2027-05-19")])
         .await;
+    // 承認の日は実際の今日より先を断るので、昔の日にする
     let approval =
-        r#"{"approver":"架空部長","approved_on":"2027-05-12","reason":"契約の取り消し"}"#;
+        r#"{"approver":"架空部長","approved_on":"2026-12-01","reason":"契約の取り消し"}"#;
     c.record(KEI_DEAL, "cancel_approval", "", approval).await;
     c.step("承認を記録した", "2027-05-13T10:00", &[]).await;
 }
