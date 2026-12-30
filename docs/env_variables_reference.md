@@ -645,6 +645,9 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 |------|----------|------|-------------|
 | `NOTICE_DM_RECIPIENTS` | - | オーナーに加えて送る人。`メール:役割` をカンマで並べる (例 `a@example.com:cs,b@example.com:manager`)。`cs` は自分が担当の案件だけ、`manager` は全員分。宛先 1 人につき 1 通。`CONSULTING_TESTER_EMAILS` に無い人・HubSpot の担当が 1 つに決まらない人には送らず、オーナーの知らせに 1 行出す。**1 つでも書き方が違えば、宛先を 0 人にしてオーナーだけに送る**。変更後は再起動 | オーナー 1 人だけ |
 | `NOTICE_DM_DRY_RUN_RECIPIENTS` | - | `1` で試し。宛先には送らず、だれに何件届くかだけをオーナーの知らせに入れる (取引名は出さない)。**空・`0` のときだけ本当に送る**。`true`・`on` などほかの値は、宛先を 0 人にしてオーナーに知らせる | 宛先に送る |
+| `NOTICE_DM_FLOW_SECTION` | 出す | `0` で、朝の知らせの「やること」の欄だけ止める。欄が出るのは `FLOW_ENABLED=1` のときだけ | 出す |
+| `NOTICE_DM_FLOW_MAX_ROWS` | `30` | 1 通に並べる行数。残りは件数だけ。0・数でない値は既定 | 既定 |
+| `NOTICE_DM_FLOW_GO_LIVE_DATE` | `2027-01-04` | この日 (日本時間) より前に始まったものを、欄の数に入れない。空にすると区別しない。決まりの表の `go_live_date` と同じ日にする | 既定 |
 
 ### リクロジの毎朝の数を夜の機械で動かす設定 (2026-12-30)
 
@@ -668,10 +671,11 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 | 変数 | 開けられる値 | on にすると | on に要るもの | 参照 |
 |------|------------|-----------|-------------|------|
 | `FLOW_WRITE_YOMI` | `button` | 商談メモから出した案 (ヨミのステージ・次回アクション日) を取引に書くボタン | `CRM_WRITES_ENABLED` | `src/flow/drafts/meeting_followup.rs` |
-| `FLOW_WRITE_STAGES` | `button` | 「商談実施処理」へ移すボタン | `CRM_WRITES_ENABLED` | `src/flow/drafts/bpo_outcome.rs` |
+| `FLOW_WRITE_STAGES` | `button` | 「商談実施処理」「商談未実施処理」へ移すボタンと、次回架電日を書くボタン。未実施は記録から決めず、人が分かったときだけ押す | `CRM_WRITES_ENABLED` | `src/flow/drafts/bpo_outcome.rs` |
 | `FLOW_WRITE_REPORT_DRAFT` | `button` | 定期 MTG の報告書の下書きを取引に保存するボタン | `CRM_WRITES_ENABLED` | `src/flow/drafts/regular_report.rs` |
 | `FLOW_ZOOM_CREATE` | `button` | アポの引き継ぎで Zoom の会議を作るボタン | `ZOOM_ACCOUNT_ID`・`ZOOM_CLIENT_ID`・`ZOOM_CLIENT_SECRET` と、Zoom のアプリに会議を作る・予定を読む権限 | `src/flow/drafts/apo_handover.rs` |
-| `FLOW_MAEKAKU_SLACK` | `button`・`auto` | 前日確認のまとめの投稿 | 送る周回が入るまでは、`auto` にしても送らない | `src/flow/drafts/premeeting.rs` |
+| `FLOW_ZOOM_CREATE_FIRST_MTG` | `button` | 初回 MTG の Zoom の会議を作るボタン | `FLOW_ZOOM_CREATE` と同じ | `src/flow/drafts/first_meeting.rs` |
+| `FLOW_MAEKAKU_SLACK` | `button`・`auto` | 前日確認のまとめの投稿 | `FLOW_ENABLED=1`・監査 DB・Bot のトークン・投稿先のチャンネル (Bot を入れておく)。`auto` で、営業日の朝に 1 日 1 通送る (時刻は設定 `maekaku.slack_time`、既定 08:00) | `src/flow/drafts/premeeting.rs` |
 | `FLOW_MAEKAKU_AI` | `auto` (`button` では呼ばない) | 前日確認の判定に MiniMax を使う。周回が先に作るので、人が開かなくても呼ぶ | `MINIMAX_API_KEY` | `src/flow/drafts/premeeting.rs` |
 | `FLOW_MEETING_PREP_AI` | `button`・`auto` | 商談の下調べの 1 枚に MiniMax を使い、会社のサイトも読む | `MINIMAX_API_KEY` | `src/flow/drafts/meeting_prep.rs` |
 | `FLOW_ONE_ON_ONE_AI` | `auto` (`button` では呼ばない) | 1on1 の材料に MiniMax のまとめを足す | `MINIMAX_API_KEY` | `src/flow/drafts/one_on_one.rs` |
@@ -683,12 +687,34 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 | 変数 | デフォルト | 用途 | 未設定時影響 | 参照 |
 |------|----------|------|-------------|------|
 | `FLOW_MAEKAKU_SLACK_CHANNEL` | - | 前日確認のまとめの投稿先のチャンネル ID。設定 `maekaku.slack_channel` があればそちらを使う | 投稿先なし (画面に注意を出す) | `src/flow/drafts/premeeting.rs` |
+| `FLOW_MAEKAKU_SLACK_TOKEN` | `TALK_REVIEW_SLACK_BOT_TOKEN` | 前日確認のまとめを投稿する Bot のトークン | 既定。どちらも無ければ送らない | `src/flow/drafts/premeeting_morning.rs` |
+| `CLOUDSIGN_CLIENT_ID` | - | 返った申込書を CloudSign から読む鍵 (読むだけ) | 申込書を読まない。画面に「設定が無い」と出す | `src/flow/order/cloudsign.rs` |
+| `CLOUDSIGN_ENV` | `production` | `production` か `sandbox`。ほかの値ではつながらない | 既定 | `src/flow/order/cloudsign.rs` |
+| `FLOW_PAYMENTS_SHEET_ID` | - | 入金の記録のシートの ID (読むだけ) | 「入金を確かめられない」と出す | `src/flow/order/source.rs` |
 | `FLOW_MAEKAKU_MODEL` | `CALL_REVIEW_MODEL`、無ければトークの振り返りの既定 | 前日確認の判定のモデル。接続先は `MINIMAX_BASE_URL` | 既定 | `src/flow/drafts/premeeting.rs` |
 | `FLOW_LIST_INTAKE_MAX_BYTES` | `31457280` (30 MB) | 受け取るリストのファイルの上限 (バイト)。0・数でない値は既定。口の全体の上限は 32 MB | 既定 | `src/flow/list_intake.rs` |
 | `FLOW_LIST_INTAKE_MAX_ROWS` | `50000` | 受け取るリストの行数の上限。0・数でない値は既定 | 既定 | `src/flow/list_intake.rs` |
-| `FLOW_LIST_INTAKE_ASSIGN` | - | 配る案の設定の JSON。`fs_assignees`・`bpo_assignees` (担当のメールか名前の配列)・`bpo_share_percent` (0〜100)。人の名前が入るので、値はリポジトリに書かない | 担当なしで件数だけ。読めない JSON なら 500 で断る | `src/flow/list_intake.rs` |
+| `FLOW_LIST_INTAKE_ASSIGN` | - | 配る案の設定の JSON。`fs_assignees`・`bpo_assignees` (担当のメールか名前の配列)・`bpo_share_percent` (0〜100。省略すると担当全員の件数を均等にする)・`rules` (配る基準の配列。`industries`・`regions`・`employees_min`・`employees_max`・`team` (`fs` / `bpo`)・`assignees`。上から見て最初に当たったものを使い、条件の無い基準は誤りとして扱う)。人の名前が入るので、値はリポジトリに書かない | 担当なしで件数だけ。読めない JSON なら 500 で断る | `src/flow/list_intake.rs` |
 
 文面・件数・しきい値は環境変数ではなく、管理者が画面で変える設定 (監査 Turso の `flow_settings`) に置く。一覧は `GET /api/flow/draft-settings`。
+
+### 土台の止まりの見張り (`src/flow/watch.rs`・`heartbeat.rs`)
+
+止まっている背景の処理・毎朝の回・GAS・GitHub Actions を、朝の知らせ (オーナー) に出す。読むだけ。
+
+| 変数 | デフォルト | 用途 | 未設定時影響 |
+|------|----------|------|-------------|
+| `FLOW_GITHUB_READ_TOKEN` | - | GitHub を読むだけのトークン。1 日 1 回、定期のワークフローの最後の実行とその月の実行時間を読む | GitHub は見張れていない扱い |
+| `FLOW_WATCH_GITHUB_REPOS` | - | 見張るリポジトリ (`持ち主/名前` をカンマ区切り) | トークンがあっても見張らない |
+| `FLOW_WATCH_GITHUB_EXPECTED_OFF` | - | 止めてあると分かっているワークフロー (`ファイル名` か `持ち主/名前:ファイル名`)。知らせに出さない | 手で無効にしたもの以外は全部見張る |
+| `FLOW_WATCH_GITHUB_STALE_DAYS` | `2` | 定期の実行がこの日数より古ければ止まっている | 既定 |
+| `FLOW_WATCH_ACTIONS_MINUTES_ALERT` | `1400` | その月の実行時間 (分) がこれを超えたら知らせる | 既定 |
+| `FLOW_WATCH_GITHUB_MAX_CALLS` | `60` | 1 回の読み取りで GitHub を呼ぶ回数の上限 | 既定 |
+| `FLOW_WATCH_GITHUB_API` | GitHub の公開の API | 接続先。試験の差し替え用で、本番では入れない | 既定 |
+| `FLOW_WATCH_MAC_SHEET_ID`・`FLOW_WATCH_MAC_RANGE` | - | 毎朝の回の貼り付け先のシートと、最後に貼った時刻のセル | 毎朝の回は見張らない |
+| `FLOW_WATCH_MAC_MAX_HOURS` | `26` | 最後に貼った時刻がこれ (時間) より古ければ止まっている | 既定 |
+| `FLOW_HEARTBEAT_TOKEN` | - | 心拍の口 `POST /api/flow/heartbeat` の鍵 | 口は 404 |
+| `FLOW_WATCH_HEARTBEAT_NAMES` | - | 受け付ける心拍の名前 (カンマ区切り)。`名前:時間` でその時間を超えたら止まっている (既定 26 時間、1〜744) | 心拍を全部断る |
 
 ### on にする順と、その前に要ること (案)
 
@@ -696,11 +722,14 @@ GitHub の履歴確認と依頼は別リクエストなので、履歴への反�
 
 | 順 | 入れる設定 | 前に要ること | 止まっている間の見え方 |
 |---|-----------|-------------|---------------------|
-| 1 | `FLOW_ENABLED=1`・`FLOW_FALLBACK_EMAIL` | 監査 DB と CRM の HubSpot の鍵。見る人を `CONSULTING_TESTER_EMAILS` に入れる。動いたら、担当の対応表で役割を人が確かめる | 「やること」が出ない |
+| 1 | `FLOW_ENABLED=1`・`FLOW_FALLBACK_EMAIL` | 監査 DB と CRM の HubSpot の鍵。見る人を `CONSULTING_TESTER_EMAILS` に入れる。動いたら、担当の対応表で役割とユニットの所属を人が確かめ、決まりの表の `go_live_date` (動かし始める日) を合わせる | 「やること」が出ない |
 | 2 | `NOTICE_DM_ENABLED=1`・`NOTICE_DM_OWNER_EMAIL` | Slack の Bot・宛先の表・`GOOGLE_SA_KEY_B64` (§1 の 15e〜15h) | 朝の知らせが届かない |
 | 3 | `NOTICE_DM_RECIPIENTS` | 先に `NOTICE_DM_DRY_RUN_RECIPIENTS=1` も入れ、オーナーに届く試しの行を確かめる。全員を `CONSULTING_TESTER_EMAILS` に入れる。よければ `NOTICE_DM_DRY_RUN_RECIPIENTS` を消す | オーナーだけに届く |
 | 4 | `FLOW_LIST_INTAKE_ASSIGN` | 担当の一覧を決める | 配る案に担当が入らない |
 | 5 | `CALL_RANK_ENABLED=1` | 接触の判定がたまっていること。初めの読み取りは朝の業務時間を避けて始まる | 点順を選ぶと、使えないと出る |
-| 6 | `FLOW_ZOOM_CREATE=button` | Zoom のアプリに会議を作る権限を足す。試しに 1 件作って確かめる | 会議の案を見せるだけ |
+| 6 | `FLOW_ZOOM_CREATE=button`・`FLOW_ZOOM_CREATE_FIRST_MTG=button` | Zoom のアプリに会議を作る権限を足す。試しに 1 件作って確かめる | 会議の案を見せるだけ |
 | 7 | `FLOW_WRITE_YOMI=button`・`FLOW_WRITE_STAGES=button`・`FLOW_WRITE_REPORT_DRAFT=button`・`WEEKLY_REVIEW_WRITES_ENABLED=1` | **どれも `CRM_WRITES_ENABLED=1` が要る** (無ければ押しても書かない)。CRM の画面の書き込みも一緒に開く。先に `CRM_WRITE_DEAL_ALLOWLIST` で 1 件だけ試せる。HubSpot の鍵に取引の書き込みの権限が要る | 案を見せるだけ。週 1 の見直しは「まだ保存されません」と出る |
-| 8 | `FLOW_MEETING_PREP_AI`・`FLOW_MAEKAKU_AI=auto`・`FLOW_ONE_ON_ONE_AI=auto` | MiniMax の再開が決まった後。`MINIMAX_API_KEY` と月の枠の残り | 材料だけを出す |
+| 8 | `FLOW_MAEKAKU_SLACK=auto`・`FLOW_MAEKAKU_SLACK_CHANNEL` | **先に、別の仕組みで動いている前日確認の知らせ (HubSpot の自動化) を止める** (止めないと 2 通届く)。Bot をチャンネルに入れる。画面でまとめの文を確かめてから | 朝のまとめを送らない。画面では見られる |
+| 9 | `CLOUDSIGN_CLIENT_ID`・`FLOW_PAYMENTS_SHEET_ID` | 読むだけ。CloudSign の鍵を用意する。入金のシートを、`GOOGLE_SA_KEY_B64` のサービスアカウントに閲覧で共有する | 「確かめられない」と出す |
+| 10 | `FLOW_WATCH_*`・`FLOW_GITHUB_READ_TOKEN`・`FLOW_HEARTBEAT_TOKEN` | 読むだけのトークンを作る。心拍は、送る側 (GAS) にも同じ鍵を入れる。順 2 の知らせが動いていること | 「設定が無くて見張れていない」とみなす |
+| 11 | `FLOW_MEETING_PREP_AI`・`FLOW_MAEKAKU_AI=auto`・`FLOW_ONE_ON_ONE_AI=auto` | MiniMax の再開が決まった後。`MINIMAX_API_KEY` と月の枠の残り | 材料だけを出す |
