@@ -100,7 +100,8 @@ struct RuleRecords {
 }
 
 /// HR_HR の中の計算から受け取った記録 (読めなければ、人に見せる理由)
-pub type Fed = Result<Vec<FlowRecord>, String>;
+/// 記録に添える注意 (集計が古いなど) も一緒に渡す
+pub type Fed = Result<(Vec<FlowRecord>, Vec<String>), String>;
 
 type Owners = Arc<HashMap<String, OwnerInfo>>;
 /// 担当者ID → (一番早い記録に件数を載せたもの, 数えた時刻)
@@ -178,6 +179,12 @@ impl FlowState {
         if let Ok(mut m) = self.fed.lock() {
             m.insert(source, fed);
         }
+    }
+
+    /// 営業日の暦 (休みの日は決まりの表の設定)
+    pub async fn calendar(&self, audit: Option<&AuditDb>) -> BusinessCalendar {
+        let (days, yearly) = Self::effective(&self.settings(audit).await).holiday_set();
+        BusinessCalendar::new(days, yearly)
     }
 
     /// 今の決まりの表に、この計算を使う決まりがあるか
@@ -593,14 +600,17 @@ impl FlowState {
                 continue;
             };
             match fed.remove(&source) {
-                Some(Ok(records)) => {
+                Some(Ok((records, notes))) => {
                     inner.records.insert(
                         rule.rule.id.clone(),
                         RuleRecords {
                             at: now,
                             records: Arc::new(records),
                             truncated: false,
-                            problems: Vec::new(),
+                            problems: notes
+                                .into_iter()
+                                .map(|n| format!("「{}」: {n}", rule.rule.label))
+                                .collect(),
                         },
                     );
                 }
@@ -1072,7 +1082,12 @@ pub(crate) fn start_worker(flow: Arc<FlowState>, state: Arc<crate::AppState>) ->
                 let source = RecordSource::ApplicantReports;
                 if flow.uses(source, state.audit.as_ref()).await {
                     let domains = state.config.allowed_domains.clone();
-                    let got = super::drafts::applicant_report::read(domains, REPORTS_WAIT).await;
+                    let got = super::drafts::applicant_report::read(
+                        domains,
+                        REPORTS_WAIT,
+                        &flow.calendar(state.audit.as_ref()).await,
+                    )
+                    .await;
                     flow.feed(source, got);
                 }
                 flow.run_cycle(&client, state.audit.as_ref(), now, &portal)

@@ -7,10 +7,12 @@
 use std::time::Duration;
 
 use super::*;
-use crate::flow::detect::FlowRecord;
+use crate::flow::detect::{BusinessCalendar, FlowRecord};
 use crate::flow::rules::UNREPORTED_SINCE;
-use crate::flow::worker::Fed;
-use crate::handlers::job_copy_live::applicant_report::{unreported, ReportsUnread, UnreportedDeal};
+use crate::flow::worker::{Fed, FlowState};
+use crate::handlers::job_copy_live::applicant_report::{
+    unreported, ReportsUnread, Unreported, UnreportedDeal,
+};
 
 pub static DRAFTER: ApplicantReport = ApplicantReport;
 
@@ -32,10 +34,35 @@ fn why(e: ReportsUnread) -> &'static str {
     }
 }
 
+/// 応募の日からこの営業日数を過ぎたら出さない (連休をはさんでも、一度は必ず出る)
+const KEEP_BUSINESS_DAYS: u32 = 5;
+
+/// 今日出す応募の、一番古い日
+fn oldest(today: chrono::NaiveDate, cal: &BusinessCalendar) -> chrono::NaiveDate {
+    (0..60)
+        .map(|n| today - chrono::Duration::days(n))
+        .take_while(|d| cal.add(*d, KEEP_BUSINESS_DAYS) >= today)
+        .last()
+        .unwrap_or(today)
+}
+
+/// 応募の集計が古いときの注意
+fn old_note(r: &Unreported) -> Option<String> {
+    r.old_facts.map(|at| {
+        format!(
+            "応募の集計は {} の分です（新しい集計がまだできていないため、そのあとの応募は出ていません）",
+            at.format("%m/%d %H:%M")
+        )
+    })
+}
+
 /// 周回に渡す記録 (取引 1 件に 1 つ)
-pub async fn read(internal: Vec<String>, wait: Duration) -> Fed {
-    match unreported(internal, wait).await {
-        Ok(deals) => Ok(deals.iter().filter_map(record).collect()),
+pub async fn read(internal: Vec<String>, wait: Duration, cal: &BusinessCalendar) -> Fed {
+    match unreported(internal, wait, |today| oldest(today, cal)).await {
+        Ok(r) => Ok((
+            r.deals.iter().filter_map(record).collect(),
+            old_note(&r).into_iter().collect(),
+        )),
         Err(e) => Err(why(e).to_string()),
     }
 }
@@ -75,13 +102,13 @@ fn draft(deal: Option<&UnreportedDeal>, portal: &str) -> FlowDraft {
     };
     let Some(d) = deal.filter(|d| !d.missing.is_empty()) else {
         out.body_text = Some(
-            "いま確かめたところ、報告の記録が見つからない応募はありません（知らせのメールが見つかったか、応募から 7 日を過ぎました）。"
+            "いま確かめたところ、報告の記録が見つからない応募はありません（知らせのメールが見つかったか、応募から 5 営業日を過ぎました）。"
                 .into(),
         );
         return out;
     };
     out.body_text = Some(format!(
-        "直近 7 日の応募のうち {} 件は、顧客に知らせたメールが HubSpot に見つかりません。\n電話やチャットなど、HubSpot に残らない方法で知らせていることもあります。知らせたか確かめて、まだなら知らせてください。",
+        "最近の応募のうち {} 件は、顧客に知らせたメールが HubSpot に見つかりません。\n電話やチャットなど、HubSpot に残らない方法で知らせていることもあります。知らせたか確かめて、まだなら知らせてください。",
         d.missing.len()
     ));
     if let Some(url) = &d.sheet_url {
@@ -147,14 +174,14 @@ impl Drafter for ApplicantReport {
     ) -> DraftFuture<'a, Result<Vec<FlowDraft>, DraftError>> {
         Box::pin(async move {
             let domains = ctx.state.config.allowed_domains.clone();
-            let deals = unreported(domains, WAIT)
+            let cal = FlowState::global().calendar(ctx.audit.as_ref()).await;
+            let r = unreported(domains, WAIT, |today| oldest(today, &cal))
                 .await
                 .map_err(|e| DraftError(format!("{}。少し待ってから作り直してください", why(e))))?;
-            let deal = deals.iter().find(|d| d.deal_id == task.object_id);
-            Ok(vec![draft(
-                deal,
-                &crate::hubspot::deep_link::hubspot_portal_id(),
-            )])
+            let deal = r.deals.iter().find(|d| d.deal_id == task.object_id);
+            let mut out = draft(deal, &crate::hubspot::deep_link::hubspot_portal_id());
+            out.warnings.extend(old_note(&r));
+            Ok(vec![out])
         })
     }
 }

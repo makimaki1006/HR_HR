@@ -298,7 +298,7 @@ async fn hr_hrの中の計算から受け取る決まりは渡された記録で
         .into(),
         ..Default::default()
     };
-    flow.feed(REPORTS, Ok(vec![rec]));
+    flow.feed(REPORTS, Ok((vec![rec.clone()], vec![])));
     flow.run_cycle(&client, None, t0 + chrono::Duration::minutes(15), "1234")
         .await;
     let r = flow.response(t0, |_| true);
@@ -313,7 +313,18 @@ async fn hr_hrの中の計算から受け取る決まりは渡された記録で
         assert!(told(&r).unwrap().contains("読めません"));
     }
     // 記録が見つかれば消える
-    flow.feed(REPORTS, Ok(vec![]));
+    flow.feed(
+        REPORTS,
+        Ok((vec![rec], vec!["集計は 12/16 の分です".into()])),
+    );
+    flow.run_cycle(&client, None, t0 + chrono::Duration::minutes(90), "1234")
+        .await;
+    let r = flow.response(t0, |_| true);
+    assert_eq!(
+        (rows(&r), told(&r).as_deref()),
+        (1, Some("「応募の報告」: 集計は 12/16 の分です"))
+    );
+    flow.feed(REPORTS, Ok((vec![], vec![])));
     flow.run_cycle(&client, None, t0 + chrono::Duration::minutes(95), "1234")
         .await;
     let r = flow.response(t0, |_| true);

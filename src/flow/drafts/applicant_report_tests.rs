@@ -3,7 +3,7 @@
 use chrono::NaiveDate;
 
 use super::*;
-use crate::flow::detect::{detect, BusinessCalendar, DetectCtx, OwnerInfo};
+use crate::flow::detect::{detect, DetectCtx, OwnerInfo};
 use crate::flow::rules::{resolve, FlowConfig};
 use crate::flow::tests::{at, pipelines};
 
@@ -105,8 +105,35 @@ fn 応募は番号とリンクだけで_送っていないとは言わない() {
 #[tokio::test]
 async fn 記録を読めなければ理由を出して作らない() {
     // 試験では案件管理の読み取りを登録していない
-    assert!(read(vec![], Duration::ZERO)
+    assert!(read(vec![], Duration::ZERO, &BusinessCalendar::default())
         .await
         .unwrap_err()
         .starts_with("報告の記録が読めません"));
+}
+
+/// どの日の応募も、連休をはさんで一度は必ず出る (応募の日から 1 営業日〜5 営業日)
+#[test]
+fn 休みが続いても応募は一度は必ず出る() {
+    let (days, yearly) = FlowConfig::default_rules().holiday_set();
+    let cal = BusinessCalendar::new(days, yearly);
+    assert_eq!(oldest(day("2026-12-18"), &cal), day("2026-12-11"));
+    let start = day("2026-04-01");
+    for n in 0..330 {
+        let applied = start + chrono::Duration::days(n);
+        let shown = (0..30)
+            .map(|k| applied + chrono::Duration::days(k))
+            .filter(|t| cal.is_business_day(*t))
+            .filter(|t| *t >= cal.add(applied, 1) && applied >= oldest(*t, &cal))
+            .count();
+        assert_eq!(shown, 5, "{applied}");
+        // メールの本文を持つ日数に収まる
+        let last = cal.add(applied, KEEP_BUSINESS_DAYS);
+        assert!((last - applied).num_days() <= 14, "{applied}");
+    }
+    let r = Unreported {
+        old_facts: Some(at("2026-12-18T07:05:00+09:00")),
+        ..Default::default()
+    };
+    assert!(old_note(&r).unwrap().contains("12/18 07:05 の分"));
+    assert!(old_note(&Unreported::default()).is_none());
 }
