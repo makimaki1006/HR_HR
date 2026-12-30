@@ -34,6 +34,7 @@ use crate::crm::talk_review::judge::MiniMaxJudge;
 use crate::deal_note::link::parse_jikan;
 use crate::flow::detect::parse_hubspot_time;
 use crate::flow::maekaku::{self, CallMeta, ContentSource, JudgeMemory, JudgedCall, Status};
+use crate::hubspot::consultant_webhook::owner_display_name;
 use crate::hubspot::{HubSpotClient, HubSpotRecord};
 
 pub static DRAFTER: Premeeting = Premeeting {
@@ -447,17 +448,8 @@ pub(super) async fn read_owner_name(hs: &HubSpotClient, owner_id: &str) -> Optio
         return None;
     }
     let v = hs.owner_by_id(owner_id, false).await.ok()?;
-    let first = v
-        .get("firstName")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    let last = v
-        .get("lastName")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    let name = format!("{first}{last}");
+    let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("");
+    let name = owner_display_name(text("lastName"), text("firstName"));
     (!name.is_empty()).then_some(name)
 }
 
@@ -1138,7 +1130,7 @@ mod tests {
             move |method: &str, path: &str, body: &Value| match (method, path) {
                 ("GET", p) if p == format!("/crm/v3/objects/deals/{DEAL_ID}") => w.deal.clone(),
                 ("GET", p) if p == format!("/crm/v3/owners/{OWNER_ID}") => {
-                    json!({"id": OWNER_ID, "firstName": "担当", "lastName": "一号"})
+                    json!({"id": OWNER_ID, "firstName": "一号", "lastName": "担当"})
                 }
                 ("POST", "/crm/v4/associations/contacts/calls/batch/read") => {
                     if w.contact_calls.is_empty() {

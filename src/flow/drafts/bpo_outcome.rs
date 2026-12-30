@@ -737,7 +737,7 @@ mod tests {
         let who = d.fields.iter().find(|f| f.label == "ステージを移せる人");
         assert_eq!(
             who.unwrap().proposed.as_deref(),
-            Some("取引の担当（一号担当さん）か管理者")
+            Some("取引の担当（担当一号さん）か管理者")
         );
         no_writes(&seen);
     }
