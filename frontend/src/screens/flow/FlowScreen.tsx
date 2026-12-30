@@ -619,24 +619,31 @@ function Notes({ data, startOpen }: { data: FlowTasksResponse; startOpen: boolea
   );
 }
 
-/** やることが 0 件のときの文。確かめられていないものがあるとき・前から残っているものだけのときは言い切らない */
+/**
+ * やることが 0 件のときの文。確かめられていないものがあるとき・前から残っているものだけのときは言い切らない。
+ * 内容が古いとき（見張り役が止まっているなど）は「いま」と言わず、いつの時点かを書く。
+ */
 function zeroMessage(
   scope: Scope,
-  data: Pick<FlowTasksResponse, "problems" | "unread_rules">,
+  data: Pick<FlowTasksResponse, "as_of" | "problems" | "stale" | "unread_rules">,
   carriedRows: number,
 ): string {
+  const asOf = data.stale
+    ? `${formatDateTimeJst(data.as_of, "前に確かめた時")} の時点では、`
+    : null;
   const unconfirmed = unconfirmedKinds(data);
   if (unconfirmed > 0) {
-    return `まだ確かめられていないものがあります（${String(unconfirmed)} 種類）。いま出せるやることは 0 件ですが、ほかにもあるかもしれません。${
+    return `まだ確かめられていないものがあります（${String(unconfirmed)} 種類）。${asOf ?? "いま"}出せるやることは 0 件ですが、ほかにもあるかもしれません。${
       data.problems.length > 0 ? "下の「読めなかったもの・注意」を見てください。" : ""
     }`;
   }
+  const later = asOf === null ? "" : "そのあとに増えた分は、まだ確かめていません。";
   if (carriedRows > 0) {
-    return "新しく始まったやることは 0 件です。動かし始める前から残っているものは、下の「前から残っているもの」にあります。";
+    return `${asOf ?? ""}新しく始まったやることは 0 件です。${later}動かし始める前から残っているものは、下の「前から残っているもの」にあります。`;
   }
   return scope === "unassigned"
-    ? "担当が決まっていない行はありません（0 件）。"
-    : "いま、やることはありません（0 件）。";
+    ? `${asOf ?? ""}担当が決まっていない行はありません（0 件）。${later}`
+    : `${asOf ?? "いま、"}やることはありません（0 件）。${later}`;
 }
 
 function Body({

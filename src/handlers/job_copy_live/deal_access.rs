@@ -88,6 +88,32 @@ pub(crate) async fn deal_access(state: &AppState, deal: &str, email: &str) -> De
     deal_access_with(state, SERVICE.get().map(Arc::as_ref), deal, email).await
 }
 
+/// 続いている契約のどれかのコンサル担当か。手元の控えだけを見て、読み直しは始めない。
+/// 担当の情報をまだ読めていない・古すぎるときは None。
+pub(crate) async fn is_consultant(email: &str) -> Option<bool> {
+    let (read_at, snapshot) = owner_todo::held(SERVICE.get()?).await?;
+    consults(&snapshot, read_at, email)
+}
+
+fn consults(snapshot: &owner_todo::Snapshot, read_at: Instant, email: &str) -> Option<bool> {
+    if !snapshot.complete || read_at.elapsed() >= MAX_AGE {
+        return None;
+    }
+    Some(snapshot.deals.values().any(|d| {
+        let ended = d
+            .record
+            .value("dealstage")
+            .is_some_and(|s| owner_todo::ENDED_STAGES.contains(&s));
+        !ended
+            && d.assignment.consultant.as_deref().is_some_and(|id| {
+                snapshot
+                    .owners
+                    .iter()
+                    .any(|o| o.id == id && o.is_email(email))
+            })
+    }))
+}
+
 #[cfg(test)]
 #[path = "deal_access_tests.rs"]
 mod tests;
