@@ -365,6 +365,8 @@ struct Bed {
     base: String,
     now: DateTime<Utc>,
     mode: Mode,
+    /// 話した秒数を残す先 (D129)
+    audit: Option<crate::audit::AuditDb>,
 }
 
 impl Bed {
@@ -382,7 +384,13 @@ impl Bed {
         )
         .parse()
         .unwrap();
-        let bed = Self { w, base, now, mode };
+        let bed = Self {
+            w,
+            base,
+            now,
+            mode,
+            audit: None,
+        };
         {
             let mut w = bed.w.lock().unwrap();
             w.tabs.insert("base".into(), vec![vec![json!(bed.base)]]);
@@ -468,6 +476,16 @@ impl Bed {
         ));
     }
 
+    /// 発言の時刻と話し手のある文字起こし (社内の人 60 秒・架空 太郎 120 秒)
+    fn timed_transcript(&self, uuid: &str) {
+        let mut w = self.w.lock().unwrap();
+        w.recordings.get_mut(uuid).unwrap().3 = Some(format!(
+            "WEBVTT\n\n1\n00:00:00.000 --> 00:01:00.000\n社内の人: {}\n\n2\n00:01:00.000 --> 00:03:00.000\n架空 太郎: {}\n",
+            "本日はよろしくお願いします。".repeat(15),
+            "人が足りなくて困っています。".repeat(15)
+        ));
+    }
+
     fn sheet(&self) -> Arc<Sheet> {
         Arc::new(Sheet::with_api(
             GoogleSa::for_test(self.base.clone()),
@@ -518,6 +536,7 @@ impl Bed {
             ai_waiting: Default::default(),
             inflight: Default::default(),
             busy: Default::default(),
+            audit: self.audit.clone(),
         })
     }
 
@@ -531,6 +550,13 @@ impl Bed {
             .process_once(self.after(min), &Roster::default())
             .await;
         n.unwrap();
+    }
+
+    async fn first_pass_with(&self, min: i64, roster: &Roster) {
+        self.ctx()
+            .process_once(self.after(min), roster)
+            .await
+            .unwrap();
     }
 
     async fn rescue(&self, min: i64) -> usize {
@@ -1624,5 +1650,78 @@ async fn aiを一回しか試せていない録画は期限を過ぎてももう
     reopen();
     bed.w.lock().unwrap().ai_ok = true;
     assert_eq!(bed.rescue(91 * 60).await, 1);
+    assert_eq!(bed.notes(), [DEAL]);
+}
+
+#[tokio::test]
+async fn 話した秒数を残し_残せなくてもメモは作る() {
+    use super::super::talk_share::{between, TalkSeconds};
+    let (audit, conn) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let mut bed = Bed::new(Mode::Live).await;
+    bed.audit = Some(audit.clone());
+    bed.timed_transcript(UUID);
+    // 社員の名簿 (読めた回)
+    let roster = Roster {
+        name: HashMap::from([("a@f-a-c.co.jp".to_string(), "社内の人".to_string())]),
+        ..Default::default()
+    };
+    bed.first_pass_with(0, &roster).await;
+    assert_eq!(bed.notes(), [DEAL]);
+    let rows = between(&audit, "2000-01-01", "2100-01-01").await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        (rows[0].recording.as_str(), rows[0].deal_id.as_str()),
+        (UUID, DEAL)
+    );
+    assert_eq!(
+        rows[0].seconds,
+        TalkSeconds {
+            ours: 60,
+            theirs: 120,
+            unknown: 0,
+        }
+    );
+    // HubSpot のメモには書かない
+    assert!(!bed
+        .w
+        .lock()
+        .unwrap()
+        .notes
+        .iter()
+        .any(|(_, body)| body.contains("話す割合")));
+
+    // 名簿を読めなかった回 (名前が無い) は残さない。メモは作る
+    let (no_roster, _) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let mut bed = Bed::new(Mode::Live).await;
+    bed.audit = Some(no_roster.clone());
+    bed.timed_transcript(UUID);
+    bed.first_pass(0).await;
+    assert_eq!(bed.notes(), [DEAL]);
+    assert!(between(&no_roster, "2000-01-01", "2100-01-01")
+        .await
+        .unwrap()
+        .is_empty());
+
+    // 読むだけ (DEAL_NOTE_MODE が live でない) のときは残さない
+    let (dry_audit, _) = crate::audit::fake_turso::start_sqlite_audit().await;
+    let mut bed = Bed::new(Mode::DryRun).await;
+    bed.audit = Some(dry_audit.clone());
+    bed.timed_transcript(UUID);
+    bed.first_pass_with(0, &roster).await;
+    assert!(bed.notes().is_empty());
+    assert!(between(&dry_audit, "2000-01-01", "2100-01-01")
+        .await
+        .unwrap()
+        .is_empty());
+
+    // 残せなくても、メモは今までどおり作る
+    conn.lock()
+        .unwrap()
+        .execute("DROP TABLE deal_talk_shares", [])
+        .unwrap();
+    let mut bed = Bed::new(Mode::Live).await;
+    bed.audit = Some(audit);
+    bed.timed_transcript(UUID);
+    bed.first_pass_with(0, &roster).await;
     assert_eq!(bed.notes(), [DEAL]);
 }

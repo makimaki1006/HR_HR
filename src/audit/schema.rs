@@ -207,6 +207,11 @@ const TABLE_DDL: &[&str] = &[
         deal_id TEXT NOT NULL, kind TEXT NOT NULL, sub_id TEXT NOT NULL, value TEXT NOT NULL,
         by_email TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (deal_id, kind, sub_id)
     )"#,
+    // D129: 商談で自社と先方が話した秒数 (1on1 の「話す割合」)。録画 1 本に 1 行。文字起こしの文・名前は持たない (1 年で消す)
+    r#"CREATE TABLE IF NOT EXISTS deal_talk_shares (
+        recording_uuid TEXT PRIMARY KEY, deal_id TEXT NOT NULL, met_at TEXT NOT NULL,
+        ours_sec INTEGER NOT NULL, theirs_sec INTEGER NOT NULL, unknown_sec INTEGER NOT NULL, saved_at TEXT NOT NULL
+    )"#,
     // 土台の止まりの見張り (2-14): GAS の心拍の最後の時刻。1 名前 1 行で、書くのは 6 時間おきまで
     r#"CREATE TABLE IF NOT EXISTS flow_heartbeats (name TEXT PRIMARY KEY, at TEXT NOT NULL)"#,
     // ADR-019: 求人本文の複製DBではなく、書き込みの再送と冪等性だけの台帳。
@@ -274,6 +279,8 @@ const TABLE_DDL: &[&str] = &[
 ];
 
 const INDEX_DDL: &[&str] = &[
+    // D129: 1on1 の材料が週の商談の話した秒数を読む
+    "CREATE INDEX IF NOT EXISTS idx_deal_talk_shares_met_at ON deal_talk_shares (met_at)",
     // 案件の記録の「直した人と前の値」。流れの記録の行だけの索引なので、ほかの操作の記録の書き込みは増えない
     "CREATE INDEX IF NOT EXISTS idx_activity_flow_record ON activity_logs(target_id, at) WHERE event_type = 'flow_record'",
     "CREATE INDEX IF NOT EXISTS idx_flow_actions_task ON flow_actions(task_key)",
