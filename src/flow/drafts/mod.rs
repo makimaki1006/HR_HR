@@ -105,6 +105,7 @@ pub mod prepublish;
 // 5-3 商談の下調べ
 
 // 5-4 1on1 の材料
+pub mod one_on_one;
 
 // 3-4 議事の約束
 pub mod mtg_promise;
@@ -166,6 +167,7 @@ static ALL: &[&dyn Drafter] = &[
     // 5-3 商談の下調べ
 
     // 5-4 1on1 の材料
+    &one_on_one::DRAFTER,
 
     // 3-4 議事の約束
     &mtg_promise::DRAFTER,

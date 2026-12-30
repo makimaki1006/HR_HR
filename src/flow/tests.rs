@@ -258,15 +258,15 @@ fn entered(stage: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn 既定の決まりの表は形の検査を通り22行ある() {
+fn 既定の決まりの表は形の検査を通り23行ある() {
     let cfg = FlowConfig::default_rules();
     cfg.validate().unwrap();
     let ids: Vec<&str> = cfg.rules.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(
         ids,
         [
-            "J01", "J01b", "J03", "J04", "J06", "J07", "J08", "J09", "J10", "J11", "J15", "J15b",
-            "J16", "J17", "J18", "J19", "J20", "J21", "J22", "J23", "J24", "J25"
+            "J01", "J01b", "J03", "J04", "J05b", "J06", "J07", "J08", "J09", "J10", "J11", "J15",
+            "J15b", "J16", "J17", "J18", "J19", "J20", "J21", "J22", "J23", "J24", "J25"
         ]
     );
     // 役割は空 (誰が SV かを推測で埋めない)、fallback も空 (社員のアドレスを公開リポジトリに書かない)
@@ -296,7 +296,7 @@ fn 前に保存された表に架電禁止のステージが無ければ既定�
 fn 本物の表示名の見本で全部の決まりのステージが見つかる() {
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &pipelines());
     assert!(problems.is_empty(), "{problems:?}");
-    assert_eq!(rules.len(), 22);
+    assert_eq!(rules.len(), 23);
     assert!(rules.iter().any(|r| r.rule.id == "J04"));
 }
 
@@ -314,7 +314,7 @@ fn ステージ名がhubspotと合わない決まりだけ止めてproblemsに�
         }
     }
     let (rules, problems) = resolve(&FlowConfig::default_rules(), &p);
-    assert_eq!(rules.len(), 21);
+    assert_eq!(rules.len(), 22);
     assert!(!rules.iter().any(|r| r.rule.id == "J16"));
     assert_eq!(problems.len(), 1);
     // 番号 (J16) は出さず、やることの名前で書く
@@ -1358,8 +1358,49 @@ fn any_ofとowner_in_teamの形の検査() {
 }
 
 #[test]
+fn ユニット長の決まりは確かめたユニットごとに1つ出る() {
+    let mut run = Run::new();
+    // だれも確かめていなければ出さない
+    assert!(run.run("J05b", &[]).tasks.is_empty());
+    for (k, v) in [
+        ("ユニット長:第1", "lead1@example.com"),
+        ("ユニット長:第2", "lead2@example.com"),
+        ("ユニット長:第3", ""),
+    ] {
+        run.cfg.roles.insert(k.into(), v.into());
+    }
+    let tasks = run.run("J05b", &[]).tasks;
+    let got: Vec<_> = tasks
+        .iter()
+        .map(|t| {
+            (
+                super::detect::unit_of_key("J05b", &t.key).unwrap(),
+                t.assignee_email.as_deref().unwrap(),
+                t.assignee_source,
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("第1", "lead1@example.com", super::AssigneeSource::Confirmed),
+            ("第2", "lead2@example.com", super::AssigneeSource::Confirmed),
+        ]
+    );
+    assert!(tasks[0].title.contains("第1"));
+    // 済みの印はユニットごと
+    run.done.insert(tasks[0].key.clone());
+    assert_eq!(run.run("J05b", &[]).tasks.len(), 1);
+    assert_eq!(
+        super::detect::unit_of_key("J01b", "J01b:cal:2026-12-28"),
+        None
+    );
+}
+
+#[test]
 fn 確かめた役割の形の検査() {
-    let m = parse_confirmed_roles(r#"{"SV":"sv2@example.com","ユニット長":""}"#).unwrap();
+    let m = parse_confirmed_roles(r#"{"SV":"sv2@example.com","ユニット長:第1":""}"#).unwrap();
+    assert!(parse_confirmed_roles(r#"{"ユニット長":"a@example.com"}"#).is_err());
     assert_eq!(m.get("SV").map(String::as_str), Some("sv2@example.com"));
     assert!(parse_confirmed_roles(r#"{"部長":"a@example.com"}"#).is_err());
     assert!(parse_confirmed_roles(r#"{"SV":"アドレスでない"}"#).is_err());

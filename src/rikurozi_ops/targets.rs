@@ -1,6 +1,6 @@
-//! 目標の案 (`src/flow/drafts/targets.rs`) に渡す、直近の月ごとの実績の読み取り。読むだけ。
+//! 目標の案 (`src/flow/drafts/targets.rs`) と 1on1 の材料 (`one_on_one.rs`) に渡す、実績の読み取り。読むだけ。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
@@ -53,6 +53,46 @@ pub fn db_path_from_env() -> Option<PathBuf> {
         .ok()
         .filter(|p| !p.trim().is_empty())
         .map(PathBuf::from)
+}
+
+/// `[from, to)` の実績を、HubSpot の担当者の番号ごとに返す。取り込みがその期間の全部の日には
+/// 済んでいなければ `None`。対応の無い担当者は入らない (0 件とは区別する)
+pub fn read_by_owner(
+    path: &Path,
+    from: &str,
+    to: &str,
+) -> Result<Option<HashMap<String, [u64; 5]>>> {
+    let conn = open_readonly(path)?;
+    let bad = |e: rusqlite::Error| anyhow!("実績を読めません（{}）", sqlite_reason(&e));
+    if !missing_days(&conn, from, to)?.is_empty() {
+        return Ok(None);
+    }
+    let mut stmt = conn
+        .prepare(
+            "WITH m AS (
+               SELECT member_id, SUM(calls) AS a, SUM(contacts) AS b, SUM(appointments) AS c,
+                      SUM(meetings_held) AS d, SUM(won) AS e
+               FROM ops_v_member_daily_metrics
+               WHERE day >= ?1 AND day < ?2
+               GROUP BY 1
+             )
+             SELECT i.external_id, IFNULL(m.a, 0), IFNULL(m.b, 0), IFNULL(m.c, 0),
+                    IFNULL(m.d, 0), IFNULL(m.e, 0)
+             FROM ops_member_identities i
+             LEFT JOIN m ON m.member_id = i.member_id
+             WHERE i.source = 'hubspot_owner'",
+        )
+        .map_err(bad)?;
+    let rows = stmt
+        .query_map(params![from, to], |r| {
+            let mut t = [0u64; 5];
+            for (i, t) in t.iter_mut().enumerate() {
+                *t = r.get::<_, i64>(1 + i)?.max(0) as u64;
+            }
+            Ok((r.get::<_, String>(0)?, t))
+        })
+        .map_err(bad)?;
+    Ok(Some(rows.collect::<rusqlite::Result<_>>().map_err(bad)?))
 }
 
 /// `[from, to)` のうち、取り込みの抜けている期間。元 (HubSpot と Zoom) のどちらかが済んでいない日を抜けとする
