@@ -71,6 +71,30 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 impl Units {
+    /// 試験用: 人 (メール, ユニット)・ユニット長 (ユニット, メール)・確かめ直し (ユニット, 人数)
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        members: &[(&str, &str)],
+        leads: &[(&str, &str)],
+        rechecks: &[(&str, usize)],
+    ) -> Self {
+        Units {
+            members: members
+                .iter()
+                .map(|(email, unit)| Member {
+                    email: email.to_string(),
+                    unit: unit.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            rechecks: rechecks.iter().map(|(u, n)| (u.to_string(), *n)).collect(),
+            leads: leads
+                .iter()
+                .map(|(u, e)| (u.to_string(), e.to_string()))
+                .collect(),
+        }
+    }
+
     /// ユニットの人のメール (メールの順)。確かめた人がいなければ空
     pub fn members(&self, unit: &str) -> Vec<&str> {
         self.members

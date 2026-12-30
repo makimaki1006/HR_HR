@@ -51,7 +51,7 @@ impl Drafter for Prepublish {
         "掲載前の確認の記録"
     }
     fn junctions(&self) -> &'static [&'static str] {
-        &["J20"]
+        &["J20b"]
     }
     fn build<'a>(
         &'a self,

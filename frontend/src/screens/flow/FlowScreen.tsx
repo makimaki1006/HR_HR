@@ -21,10 +21,13 @@ import { AppShell } from "../../shell";
 import { useNav } from "../../shell/useNav";
 import { formatDateJst, formatDateTimeJst } from "../job-copy/format";
 import { OutLink } from "../job-copy/Pressable";
+import { dealRecordsUrl, parseDealId } from "./dealRecordsUrl";
 import { buildFixtureResponse } from "./fixture";
+import { Watch } from "./Watch";
 import {
   assigneeState,
   bucketOf,
+  groupCarried,
   groupTasks,
   isOverdue,
   summarize,
@@ -41,6 +44,11 @@ const REFRESH_MS = 120_000;
 /** 下書きは、行を開いたときだけ読み込む。 */
 const DraftPanel = lazy(() =>
   import("./DraftPanel").then((module) => ({ default: module.DraftPanel })),
+);
+
+/** 案件の記録（?records=取引ID）。開いたときだけ読み込む。 */
+const DealRecords = lazy(() =>
+  import("./DealRecords").then((module) => ({ default: module.DealRecords })),
 );
 
 /**
@@ -207,6 +215,14 @@ function Row({
             />
           )}
           {task.app_url && <a href={task.app_url}>{appLinkLabel(task.app_url)}</a>}
+          {task.object_type === "deal" && parseDealId(task.object_id) !== null && (
+            <a
+              href={dealRecordsUrl(task.object_id)}
+              aria-label={`${task.title} の記録を開く`}
+            >
+              記録を開く
+            </a>
+          )}
           {!task.hubspot_url && !task.app_url && (
             <span className="flow-none">—</span>
           )}
@@ -317,9 +333,86 @@ function Group({
   );
 }
 
+/** 動かし始める前から残っているもの（決まりごと・担当ごとに 1 行。開けば中が見られる） */
+function Carried({
+  carried,
+  today,
+  showAssignee,
+  pendingKeys,
+  onDone,
+}: {
+  carried: readonly FlowTask[];
+  today: string;
+  showAssignee: boolean;
+  pendingKeys: ReadonlySet<string>;
+  onDone: (task: FlowTask) => Promise<void>;
+}) {
+  const groups = groupCarried(carried);
+  if (groups.length === 0) return null;
+  return (
+    <section className="flow-carried" aria-label="前から残っているもの">
+      <h2 className="flow-carried-head">前から残っているもの</h2>
+      <p className="flow-carried-lead">
+        見張り役を動かし始める前に始まっていたものです。期限を過ぎた数には入れていません。
+      </p>
+      {groups.map((group) => (
+        <details key={group.key} className="flow-group flow-carried-group">
+          <summary className="flow-group-head">
+            <span className="flow-stage">{group.label}</span>
+            {showAssignee && <span>{group.assignee}</span>}
+            <span className="flow-count">前から残っているもの {group.count} 件</span>
+          </summary>
+          <div className="flow-scroll">
+            <table className="flow-table">
+              <thead>
+                <tr>
+                  <th scope="col">やること</th>
+                  <th scope="col">取引名</th>
+                  {showAssignee && <th scope="col">担当</th>}
+                  <th scope="col">前の工程</th>
+                  <th scope="col">期限</th>
+                  <th scope="col">過ぎた日数</th>
+                  <th scope="col">開く</th>
+                  <th scope="col">済み</th>
+                </tr>
+              </thead>
+              <tbody>
+                {group.tasks.map((task) => (
+                  <Row
+                    key={task.key}
+                    task={task}
+                    today={today}
+                    showAssignee={showAssignee}
+                    pending={pendingKeys.has(task.key)}
+                    onDone={onDone}
+                  />
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      ))}
+    </section>
+  );
+}
+
+/** やることが 0 件のときの文。読めていない決まりがあるとき・前から残っているものだけのときは言い切らない */
+function zeroMessage(scope: Scope, unreadRules: number, carriedRows: number): string {
+  if (unreadRules > 0) {
+    return `いま出せるやることは 0 件です。ただし、まだ一度も読めていない決まりが ${String(unreadRules)} 個あるので、ほかにもあるかもしれません。`;
+  }
+  if (carriedRows > 0) {
+    return "新しく始まったやることは 0 件です。動かし始める前から残っているものは、下の「前から残っているもの」にあります。";
+  }
+  return scope === "unassigned"
+    ? "担当が決まっていない行はありません（0 件）。"
+    : "いま、やることはありません（0 件）。";
+}
+
 function Body({
   data,
   groups,
+  carried,
   counts,
   scope,
   isAdmin,
@@ -332,6 +425,7 @@ function Body({
 }: {
   data: FlowTasksResponse;
   groups: TaskGroup[];
+  carried: readonly FlowTask[];
   counts: { overdue: number; today: number; later: number };
   scope: Scope;
   isAdmin: boolean;
@@ -345,10 +439,7 @@ function Body({
   const showAssignee = scope !== "me";
   const openAll =
     groups.reduce((sum, group) => sum + group.tasks.length, 0) <= SMALL_LIST_ROWS;
-  const zeroText =
-    scope === "unassigned"
-      ? "担当が決まっていない行はありません（0 件）。"
-      : "いま、やることはありません（0 件）。";
+  const zeroText = zeroMessage(scope, data.unread_rules, carried.length);
   return (
     <>
       {(data.stale || data.problems.length > 0) && (
@@ -418,6 +509,13 @@ function Body({
             />
           ))
         )}
+        <Carried
+          carried={carried}
+          today={today}
+          showAssignee={showAssignee}
+          pendingKeys={pendingKeys}
+          onDone={onDone}
+        />
       </div>
     </>
   );
@@ -600,6 +698,11 @@ export function FlowScreen() {
     return scope === "unassigned" ? unassignedOnly(rest) : rest;
   }, [data, doneKeys, scope]);
   const groups = useMemo(() => groupTasks(tasks, today), [tasks, today]);
+  const carried = useMemo(() => {
+    if (!data) return [];
+    const rest = data.carried.filter((task) => !doneKeys.has(task.key));
+    return scope === "unassigned" ? unassignedOnly(rest) : rest;
+  }, [data, doneKeys, scope]);
   const counts = useMemo(() => summarize(tasks, today), [tasks, today]);
 
   return (
@@ -609,6 +712,7 @@ export function FlowScreen() {
         <p className="flow-lead">
           工程の順・期限の順で並べます。開いただけでは、HubSpot にも人にも何も送りません。
         </p>
+        <a href="/app/flow?records=">案件の記録を開く</a>
         <button type="button" className="jc-button" onClick={retry}>
           読み直す
         </button>
@@ -628,6 +732,7 @@ export function FlowScreen() {
         <Body
           data={data}
           groups={groups}
+          carried={carried}
           counts={counts}
           scope={scope}
           isAdmin={isAdmin}
@@ -647,16 +752,26 @@ export function FlowScreen() {
       ) : (
         <Loading />
       )}
+      {/* 土台の止まりの見張り（2-14）。管理者だけ。読めなければ何も出さない（やることの画面は止めない） */}
+      {!fixtureMode && <Watch isAdmin={isAdmin} />}
     </div>
   );
 }
 
 /** /app/flow の入口（案件管理と同じ、上の帯とナビの中に入れる）。 */
 export function FlowApp() {
+  // ?records= があれば、一覧のかわりに案件の記録を出す（番号が無い・違うときは開く欄だけ）
+  const records = new URLSearchParams(window.location.search).get("records");
   return (
     <div className="jc-shell flow-shell">
       <AppShell screen="flow">
-        <FlowScreen />
+        {records === null ? (
+          <FlowScreen />
+        ) : (
+          <Suspense fallback={<p role="status">読み込み中…</p>}>
+            <DealRecords dealId={parseDealId(records)} />
+          </Suspense>
+        )}
       </AppShell>
     </div>
   );

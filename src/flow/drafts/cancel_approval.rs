@@ -123,7 +123,7 @@ mod tests {
     }
 
     #[test]
-    fn 担当でない人には承認の記録を返さない() {
+    fn 担当でない人には記録を返さない() {
         let mut other = record("2026-12-20");
         other.kind = "first_mtg_date".into();
         let body = FlowDraftResponse {
@@ -136,10 +136,9 @@ mod tests {
                 .len(),
             2
         );
-        let seen = super::super::access::view(body, false, false).records;
-        assert_eq!(
-            seen.iter().map(|r| r.kind.as_str()).collect::<Vec<_>>(),
-            ["first_mtg_date"]
-        );
+        // ほかの記録も、値と入れた人のメールが入るので返さない
+        assert!(super::super::access::view(body, false, false)
+            .records
+            .is_empty());
     }
 }
