@@ -24,6 +24,7 @@ pub mod records;
 pub mod roles;
 pub mod roles_guess;
 pub mod routes;
+pub mod list_intake;
 pub mod rules;
 pub mod worker;
 

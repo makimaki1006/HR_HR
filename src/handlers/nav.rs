@@ -91,6 +91,8 @@ pub enum Feature {
     Ask,
     /// やることの画面 (`/app/flow`)。テスターか管理者 (`flow_visible`)。1-1 の API と同じ条件。
     Flow,
+    /// リストの受け取りと配る案の画面 (`/app/list-intake`、5-6)。管理者だけ。
+    ListIntake,
 }
 
 /// 環境変数の判定結果。ハンドラは `from_env()`、テストは任意の値を渡す。
@@ -104,6 +106,8 @@ pub struct NavFeatures {
     pub ask: bool,
     /// やることの画面を出すか。利用者で決まるので `from_env()` では false (`flow_visible`)。
     pub flow: bool,
+    /// リストの受け取りの画面を出すか。利用者で決まるので `from_env()` では false (管理者だけ)。
+    pub list_intake: bool,
 }
 
 impl NavFeatures {
@@ -115,6 +119,7 @@ impl NavFeatures {
             crm: false,
             ask: false,
             flow: false,
+            list_intake: false,
         }
     }
 
@@ -125,6 +130,7 @@ impl NavFeatures {
             Feature::Crm => self.crm,
             Feature::Ask => self.ask,
             Feature::Flow => self.flow,
+            Feature::ListIntake => self.list_intake,
         }
     }
 }
@@ -133,6 +139,12 @@ impl NavFeatures {
 /// データ (`/api/flow/tasks`) は 1-1 が同じ条件 (テスターと管理者) で返す。
 pub fn flow_visible(is_tester: bool, is_admin: bool) -> bool {
     is_tester || is_admin
+}
+
+/// リストの受け取りの画面 (`/app/list-intake`) をナビに出す条件 (1 箇所)。管理者だけ。
+/// データ (`/api/admin/flow/list-intake`) は `require_admin_mw` が同じ条件で返す。
+pub fn list_intake_visible(is_admin: bool) -> bool {
+    is_admin
 }
 
 /// CRM をナビに出す条件 (1 箇所)。`may_open` は `/api/crm/*` の認可と同じ規則
@@ -426,6 +438,18 @@ pub const NAV_DEFS: &[NavDef] = &[
         target: "/app/listing-check",
         group: None,
         requires: None,
+        hidden: None,
+    },
+    // リストの受け取りと配る案 (React 画面 /app/list-intake、5-6)。管理者だけに出す
+    // (データは /api/admin/flow/list-intake が require_admin_mw の内側)。
+    NavDef {
+        id: "list-intake",
+        label: "リストの受け取り",
+        title: Some("受け取ったリストの重なりを外して、配る案と取り込み用の CSV を作る（管理者だけ）"),
+        kind: NavKind::App,
+        target: "/app/list-intake",
+        group: None,
+        requires: Some(Feature::ListIntake),
         hidden: None,
     },
     // ---- 非表示 (削除しない。hidden を None にすれば旧新両方のナビに戻る) ----
@@ -849,6 +873,7 @@ pub async fn features_for_session(session: &Session, state: &Arc<AppState>) -> N
         .await,
         ask: tester,
         flow: flow_visible(tester, is_admin(&state.config, &user_email)),
+        list_intake: list_intake_visible(is_admin(&state.config, &user_email)),
         ..NavFeatures::from_env()
     }
 }
@@ -884,6 +909,7 @@ mod tests {
             crm: false,
             ask: false,
             flow: false,
+            list_intake: false,
         }
     }
 
@@ -1315,6 +1341,51 @@ mod tests {
         assert!(flow_visible(true, false));
         assert!(flow_visible(false, true));
         assert!(flow_visible(true, true));
+    }
+
+    #[test]
+    fn リストの受け取りの画面は管理者だけに出る() {
+        // 画面が登録されていないと 404 のリンクになるので、登録を先に確かめる。
+        assert!(super::super::spa_shell::KNOWN_SCREENS.contains(&"list-intake"));
+        for admin in [false, true] {
+            let response = build_nav_response(
+                "a@example.test".into(),
+                admin,
+                &NavFeatures {
+                    list_intake: list_intake_visible(admin),
+                    ..features(false, false)
+                },
+            );
+            let item = response.items.iter().find(|i| i.id == "list-intake");
+            assert_eq!(item.is_some(), admin, "admin={admin}");
+            if let Some(item) = item {
+                assert_eq!(item.label, "リストの受け取り");
+                assert_eq!(item.kind, NavKind::App);
+                assert_eq!(item.href, "/app/list-intake");
+                assert!(!item.hidden);
+                assert_eq!(item.group, None);
+            }
+        }
+        // 位置: 求人チェックの直後 (hidden 群の前)
+        let with_item = nav_items(
+            NAV_DEFS,
+            &NavFeatures {
+                list_intake: true,
+                ..features(false, false)
+            },
+        );
+        let pos = |items: &[NavItem], id: &str| items.iter().position(|i| i.id == id).unwrap();
+        assert_eq!(
+            pos(&with_item, "list-intake"),
+            pos(&with_item, "listing-check") + 1
+        );
+        // 管理者でない人には出ない (旧シェルの HTML にも出ない)
+        let denied = nav_items(NAV_DEFS, &features(false, false));
+        assert!(!ids(&denied).contains(&"list-intake"));
+        let legacy = render_legacy_nav(&denied);
+        assert!(!format!("{}{}", legacy.top, legacy.explore).contains("/app/list-intake"));
+        assert!(list_intake_visible(true));
+        assert!(!list_intake_visible(false));
     }
 
     #[test]
