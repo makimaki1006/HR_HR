@@ -2292,6 +2292,18 @@ pub(crate) fn without_allowed(value: &str) -> String {
         LazyLock::new(|| regex::Regex::new(r"(?:扶養家族|家族|扶養|配偶者)手当").expect("regex"));
     static AGE: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"[0-9０-９]{1,2}[歳才](?:以下)?").expect("regex"));
+    // 「60歳以上の父母」のような、家族の手当の対象の親の年齢。応募する人の年齢ではない (手当の名前が前の行にあっても伏せる)。
+    // 当てるのは「父母」「両親」「祖父母」「扶養している親」と、後ろが区切り・助詞・数字の「親」「父」「母」だけ
+    // (「親しみやすい」「親切」「母国語」「父親世代」は当てない)。伏せるのはこの言い方の年齢だけで、同じ行のほかの年齢は残す。
+    // 応募できる人の話の行 (下の PERSON) では伏せない
+    static ELDER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?:満)?(?:[6-9][0-9]|[６-９][０-９])[歳才]以上の",
+            r"(?:(?:実|義|配偶者の)?(?:父母|両親)|祖父母|扶養(?:している|する|中の)(?:親|父母|両親)",
+            r"|(?:実|義)?[親父母](?P<tail>[がをにとのはも、。・，,（）()：:\s/／0-9０-９]|$))",
+        ))
+        .expect("regex")
+    });
     let value = PAIR.replace_all(value, "＿＿");
     let value = THING.replace_all(&value, "＿＿");
     let lines: Vec<&str> = value.lines().collect();
@@ -2301,6 +2313,9 @@ pub(crate) fn without_allowed(value: &str) -> String {
         .map(|(i, line)| {
             let next = lines.get(i + 1).copied().unwrap_or("");
             let mut line = (*line).to_owned();
+            if !PERSON.is_match(&line) {
+                line = ELDER.replace_all(&line, "＿＿${tail}").into_owned();
+            }
             if LAW.is_match(&line) || LAW.is_match(next) {
                 line = ADULT.replace_all(&line, "＿＿").into_owned();
             }

@@ -264,6 +264,10 @@ pub enum Condition {
     /// この取引に関連する取引に、計上のパイプラインの取引が無い。読み取り側が調べて渡す
     /// (調べられなかった取引は成り立たないとみなし、出さない)
     NoBookingDeal,
+    /// 「再契約の先」の一覧と同じ決まりで外れない: この取引と同じ会社のほかの取引が架電禁止・担当者ブロック・着信拒否でなく、
+    /// 同じ会社の契約が続いておらず、解約のあとに同じ会社の取引ができていない (D150)。周回が同じ関数で調べて渡す。
+    /// まだ確かめていない・確かめられなかった取引は出さない (件数を `problems` に出す)
+    WinbackClear,
     /// 担当者を選ぶ項目の人が、HubSpot のこのチームのどれかにいる
     OwnerInTeam {
         property: String,
@@ -295,6 +299,7 @@ impl Condition {
             | Condition::NoNextContract { .. }
             | Condition::NoBookingDeal
             | Condition::NoteOnStartDay
+            | Condition::WinbackClear
             | Condition::AnyOf { .. }
             | Condition::NoneOf { .. } => None,
         }
@@ -311,6 +316,13 @@ impl Condition {
                 unless_after: Some(other),
                 ..
             } => out.push(other),
+            // 一覧と同じ判定に、この取引の架電禁止の項目と解約に入った時刻を使う
+            Condition::WinbackClear => out.extend([
+                "bpo_3",
+                "bpo_4",
+                "forbidden_destination_of_call",
+                CURRENT_STAGE_ENTERED,
+            ]),
             Condition::ContractNotCancelled { .. } | Condition::NoNextContract { .. } => {
                 out.push(CONTRACT_START)
             }
@@ -754,6 +766,23 @@ impl FlowConfig {
                             && ((d.short_contract.is_some() && r.short_contract.is_none())
                                 || d.conditions.iter().filter(span).any(|c| !has_kind(r, c)))
                     })
+            })
+            .map(|r| r.label.as_str())
+            .collect()
+    }
+
+    /// 保存された表に、後から既定に足した「再契約の先」の決まりで外す条件 (`winback_clear`。D150) が無い決まりの見出し
+    pub fn rules_without_winback_clear(&self) -> Vec<&str> {
+        let default = Self::default_rules();
+        self.rules
+            .iter()
+            .filter(|r| {
+                r.enabled
+                    && !r.conditions.contains(&Condition::WinbackClear)
+                    && default
+                        .rules
+                        .iter()
+                        .any(|d| d.id == r.id && d.conditions.contains(&Condition::WinbackClear))
             })
             .map(|r| r.label.as_str())
             .collect()

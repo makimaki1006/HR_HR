@@ -1266,7 +1266,7 @@ fn j25_解約から90日で事業部長に出て新しい取引か済みで消�
     let churned = |newer: Option<bool>| {
         let mut r = staged("94", NOU, "52016159", "2026-09-10T01:00:00Z", &[]);
         r.newer_company_deal = newer;
-        r
+        winback(r, "show")
     };
     let t = run.one("J25", &[churned(Some(false))]);
     assert_eq!(t.assignee_email.as_deref(), Some("head@example.com"));
@@ -1276,6 +1276,29 @@ fn j25_解約から90日で事業部長に出て新しい取引か済みで消�
     run.none("J25", &[churned(Some(true))]);
     run.done.insert(t.key);
     run.none("J25", &[churned(Some(false))]);
+}
+
+/// 周回が入れる「再契約の先」の決まりの答え (D150)
+fn winback(mut r: FlowRecord, v: &str) -> FlowRecord {
+    r.props.insert(super::detect::WINBACK.into(), v.into());
+    r
+}
+
+/// D150: J25 は「再契約の先」の一覧と同じ決まりで出してよいと答えた取引だけ出す。
+/// 架電禁止・契約が続いている・確かめられなかった・まだ確かめていない・答えが無い取引は出さない
+#[test]
+fn j25は再契約の先の決まりで出してよい取引だけ出す() {
+    let run = Run::new();
+    let churned = || {
+        let mut r = staged("94", NOU, "52016159", "2026-09-10T01:00:00Z", &[]);
+        r.newer_company_deal = Some(false);
+        r
+    };
+    run.one("J25", &[winback(churned(), "show")]);
+    for v in ["blocked", "contracted", "newer", "unread", "pending"] {
+        run.none("J25", &[winback(churned(), v)]);
+    }
+    run.none("J25", &[churned()]);
 }
 
 // ---------------------------------------------------------------------------
@@ -2310,7 +2333,10 @@ fn 取引の多い会社は別の契約を見分けず_行に注意を添える(
     let t = run.one("J24c", &[many(r)]);
     assert!(t.action.contains(note), "{}", t.action);
     // 同じ会社の新しい取引 (J25)
-    let mut r = staged("94", NOU, "52016159", "2026-09-10T01:00:00Z", &[]);
+    let mut r = winback(
+        staged("94", NOU, "52016159", "2026-09-10T01:00:00Z", &[]),
+        "show",
+    );
     r.newer_company_deal = Some(true);
     run.none("J25", &[r.clone()]);
     let t = run.one("J25", &[many(r)]);
@@ -2911,4 +2937,21 @@ fn 古い表を使わない知らせに引き継がない直しを書く() {
     };
     let p = FlowState::stored_table_problems(&s);
     assert!(p[0].contains("ほかの直し"), "{p:?}");
+}
+
+/// #829 の確認: 保存した表に「再契約の先」の決まりで外す条件が無ければ知らせる
+#[test]
+fn 保存した表に再契約の先の条件が無ければ知らせる() {
+    use super::rules::Condition;
+    let mut cfg = super::rules::FlowConfig::default_rules();
+    assert!(cfg.rules_without_winback_clear().is_empty());
+    for r in &mut cfg.rules {
+        if r.id == "J25" {
+            r.conditions.retain(|c| *c != Condition::WinbackClear);
+        }
+    }
+    assert_eq!(
+        cfg.rules_without_winback_clear(),
+        ["解約から 3 か月で FS に戻す"]
+    );
 }

@@ -416,7 +416,8 @@ export function groupCarried(carried: readonly FlowTask[], byPerson = true): Car
 
 /** 読めたうえで書いている注意。確かめられていないものには数えない。 */
 const CONFIRMED_NOTES = [
-  /日より前から止まっている取引が .*件あります/,
+  /日より前から止まっている取引が.*件あります/,
+  /「再契約の先」の一覧と同じ決まりで、架電禁止/,
   /日を過ぎた(取引|応募)が .*件あります/,
   /期限の新しい欄が無い/,
   /作成日から数えています/,
