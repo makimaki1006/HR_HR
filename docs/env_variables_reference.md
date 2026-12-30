@@ -420,6 +420,7 @@ Zoom の商談の録画から HubSpot の取引にメモを書く (`src/deal_not
 | 変数 | 既定 | 用途 |
 |------|------|------|
 | `CONSULTING_SPREADSHEET_ID` | 未設定 (`SPREADSHEET_ID` を読む) | 画面が `CS_` のタブを読むスプレッドシート。コンサルKPI・コンサルKPI v2・案件管理・架電クオリティのデータブラウザ・鮮度の見張りは同じクライアントを使うので、1 つの設定で全部が切り替わる。`CS_` 以外のタブは今までどおり `SPREADSHEET_ID` から読む。起動ログに「CS_ のタブは 専用のシート / 共通のシート から読みます」を出す (ID は出さない) |
+| `CONSULTING_LINK_CHECK_SPREADSHEET_ID` | `CONSULTING_SPREADSHEET_ID` (両方無ければ「まだ用意されていません」) | 「未連携のMTG」の上の「昨夜の紐付け」が、隠しタブ「紐付けの点検」を読むスプレッドシート (`src/handlers/job_copy_live/link_check.rs`)。`CONSULTING_SPREADSHEET_ID` を入れる前に、このタブだけ先に出すときに入れる。`SPREADSHEET_ID` は見ない。`GOOGLE_SA_KEY_B64` のサービスアカウントに閲覧の権限が要る |
 | `CONSULTING_WRITE_SPREADSHEET_ID` | `CONSULTING_SPREADSHEET_ID` → `SPREADSHEET_ID` | コンサルKPI の表を書くスプレッドシート (HR_HR の夜の更新。いまは書く段が無く、`consulting_sync --previous-from-sheet` が前回の表をここから読むだけ)。読み先と同じでよい。切り替えのあいだ書き先だけ先に移すときに分ける |
 
 ### コンサルKPI の夜の更新を作る段 (`src/consulting_sync/`、2026-12-24)

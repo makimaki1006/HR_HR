@@ -36,7 +36,7 @@
 
 ### HR_HR (このリポジトリ)
 
-全部が同じ 1 つのシートのクライアント (`src/db/sheets_client.rs` の `SheetsClient::from_env()`、`call_quality::routes::cq_state()` で共有) を使う。クライアントは名前が `CS_` で始まるタブだけを `CONSULTING_SPREADSHEET_ID` から読むので、設定 1 つで下の全部が切り替わる。
+全部が同じ 1 つのシートのクライアント (`src/db/sheets_client.rs` の `SheetsClient::from_env()`、`call_quality::routes::cq_state()` で共有) を使う。クライアントは名前が `CS_` で始まるタブだけを `CONSULTING_SPREADSHEET_ID` から読むので、設定 1 つで下の全部が切り替わる (最後の行の「昨夜の紐付け」だけは読み方が別)。
 
 | 画面・処理 | コード |
 |---|---|
@@ -46,6 +46,7 @@
 | 架電クオリティのデータブラウザ (シートをそのまま見る画面) | `src/handlers/call_quality/` |
 | コンサルKPI の鮮度の見張り (`CS_メタ`) | `freshness_watchdog` |
 | コンサルKPI の夜の更新の C1 (書かずに作る CLI) | `src/bin/consulting_sync.rs` (`--previous-from-sheet` は書き先 `CONSULTING_WRITE_SPREADSHEET_ID` から読む) |
+| 案件管理「未連携のMTG」の上の「昨夜の紐付け」（隠しタブ `紐付けの点検`。`CS_` で始まらないので上のクライアントでは読まず、`CONSULTING_LINK_CHECK_SPREADSHEET_ID` → `CONSULTING_SPREADSHEET_ID` のシートを `from_env_for` で読む。前者を入れているときは、専用のシートを差し替えるときに一緒に直す） | `src/handlers/job_copy_live/link_check.rs` |
 
 `CS_` を読まないもの: トークの振り返り (別のシートを `from_env_for` で読む)、毎日の台帳 (`src/consulting_snapshot/`、Turso に書く)、営業KPI の日次同期 (`SALES_KPI_SYNC_SPREADSHEET_ID`)、架電クオリティの `CS_` 以外のタブ (共通のシートのまま)。
 
