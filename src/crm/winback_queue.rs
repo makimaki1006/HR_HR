@@ -14,7 +14,8 @@
 use super::*;
 use crate::flow::detect::parse_hubspot_time;
 use crate::flow::drafts::winback::{
-    blocked_reason, is_contracted, is_suspect, MAX_OTHER_DEALS, OTHER_PROPS,
+    blocked_reason, is_contracted, is_suspect, MANY_COMPANY_DEALS, MANY_COMPANY_DEALS_NOTE,
+    MAX_MANY_COMPANY_DEALS, MAX_OTHER_DEALS, OTHER_PROPS,
 };
 use crate::flow::rules::{self, FlowConfig, NoCallStage, PipelineDef, Pipelines};
 use crate::flow::worker::FlowState;
@@ -163,6 +164,8 @@ struct Others<'a> {
     deals: Option<Vec<&'a HubSpotRecord>>,
     no_company: bool,
     cut: bool,
+    /// 取引の多い会社 (契約中・新しい取引だけを理由に外さない。D147)
+    many: bool,
 }
 
 /// 1 件を出すか。`entered` は解約済に入った時刻 (ミリ秒)
@@ -184,20 +187,25 @@ fn judge(
     {
         return Verdict::Blocked;
     }
-    if rows.iter().any(|r| is_contracted(r)) {
-        return Verdict::Contracted;
-    }
-    let created = |r: &HubSpotRecord| {
-        nz(r, "createdate")
-            .and_then(|v| parse_hubspot_time(&v))
-            .map(|t| t.timestamp_millis())
-    };
-    if let Some(at) = entered {
-        if rows.iter().any(|r| created(r).is_some_and(|t| t > at)) {
-            return Verdict::NewerDeal;
+    let mut notices = Vec::new();
+    if others.many {
+        // 取引の多い会社では、契約中・新しい取引の見分けを使わず、注意を添えて出す (D147)
+        notices.push(MANY_COMPANY_DEALS_NOTE.to_string());
+    } else {
+        if rows.iter().any(|r| is_contracted(r)) {
+            return Verdict::Contracted;
+        }
+        let created = |r: &HubSpotRecord| {
+            nz(r, "createdate")
+                .and_then(|v| parse_hubspot_time(&v))
+                .map(|t| t.timestamp_millis())
+        };
+        if let Some(at) = entered {
+            if rows.iter().any(|r| created(r).is_some_and(|t| t > at)) {
+                return Verdict::NewerDeal;
+            }
         }
     }
-    let mut notices = Vec::new();
     if rows.iter().any(|r| is_suspect(r)) {
         notices.push(
             "同じ会社に、担当者ブロックの疑いの取引があります。かける前に確かめてください".into(),
@@ -217,12 +225,15 @@ fn judge(
     Verdict::Show(notices)
 }
 
-/// 取引ごとの、同じ会社のほかの取引の ID (会社ごとに [`MAX_OTHER_DEALS`] 件まで)
+/// 取引ごとの、同じ会社のほかの取引の ID (会社ごとに [`MAX_OTHER_DEALS`] 件まで。取引の多い会社は全部)
 #[derive(Default)]
 struct CompanyDeals {
     ids: HashMap<String, Vec<String>>,
     no_company: HashSet<String>,
     cut: HashSet<String>,
+    many: HashSet<String>,
+    /// 取引の多い会社で、[`MAX_MANY_COMPANY_DEALS`] を超えて全部は確かめられない取引
+    over: HashSet<String>,
     records: HashMap<String, HubSpotRecord>,
 }
 
@@ -252,8 +263,19 @@ async fn read_company_deals(
         let mut ids: Vec<String> = Vec::new();
         for c in cs {
             let mut ds = of_company.get(c).cloned().unwrap_or_default();
+            let many = ds.len() >= MANY_COMPANY_DEALS;
+            if many {
+                out.many.insert(id.clone());
+            }
             ds.retain(|d| d != id);
-            if ds.len() > MAX_OTHER_DEALS {
+            if many {
+                // 取引の多い会社は「契約中」で外さないので、架電禁止・ブロックを全部確かめる (D147)。
+                // 上限を超える会社は全部は確かめられないので出さない (「確かめられなかった」に数える)
+                if ds.len() > MAX_MANY_COMPANY_DEALS {
+                    out.over.insert(id.clone());
+                    ds.clear();
+                }
+            } else if ds.len() > MAX_OTHER_DEALS {
                 out.cut.insert(id.clone());
                 ds.truncate(MAX_OTHER_DEALS);
             }
@@ -278,12 +300,16 @@ impl CompanyDeals {
     fn others(&self, deal: &str) -> Others<'_> {
         Others {
             // 返らなかった取引に架電禁止のものがあるかもしれないので、1 件でも欠けたら「確かめられない」
-            deals: self
-                .ids
-                .get(deal)
-                .and_then(|ids| ids.iter().map(|id| self.records.get(id)).collect()),
+            deals: if self.over.contains(deal) {
+                None
+            } else {
+                self.ids
+                    .get(deal)
+                    .and_then(|ids| ids.iter().map(|id| self.records.get(id)).collect())
+            },
             no_company: self.no_company.contains(deal),
             cut: self.cut.contains(deal),
+            many: self.many.contains(deal),
         }
     }
 }

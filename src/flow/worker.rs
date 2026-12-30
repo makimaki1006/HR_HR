@@ -521,9 +521,45 @@ impl FlowState {
         s
     }
 
-    /// 保存された決まりの表 (無い・読めなければ既定)。確かめた役割は重ねない
+    /// 保存された決まりの表 (無い・読めなければ既定)。確かめた役割は重ねない。
+    /// 動かし始める日の無い古い表は使わず、既定の表に、保存した表の役割と fallback だけを写して使う (D140。仮)
     pub fn base_config(s: &StoredSettings) -> FlowConfig {
-        s.config.clone().unwrap_or_else(FlowConfig::default_rules)
+        match &s.config {
+            Some(c) if !c.is_outdated() => c.clone(),
+            Some(old) => {
+                let mut cfg = FlowConfig::default_rules();
+                cfg.roles.extend(old.roles.clone());
+                cfg.role_candidates.extend(old.role_candidates.clone());
+                if !old.fallback_email.trim().is_empty() {
+                    cfg.fallback_email = old.fallback_email.clone();
+                }
+                cfg
+            }
+            None => FlowConfig::default_rules(),
+        }
+    }
+
+    /// 保存した決まりの表について、管理者に知らせること (D140)。保存が無ければ空
+    pub fn stored_table_problems(s: &StoredSettings) -> Vec<String> {
+        let Some(c) = &s.config else {
+            return Vec::new();
+        };
+        if c.is_outdated() {
+            return vec![format!(
+                "保存した決まりの表には動かし始める日（go_live_date）が無い古い表なので使わず、既定の決まりの表（{} 本）で動かしています。役割の割り当てと、決まらないときの送り先だけは保存した表のものを使い、ほかの直し（止めた決まり・休み・足したステージなど）は使っていません（決まりの表を保存し直すと、保存した表を使います）",
+                FlowConfig::default_rules().rules.len()
+            )];
+        }
+        let missing = c.missing_from_default();
+        if missing.is_empty() {
+            return Vec::new();
+        }
+        let labels: Vec<&str> = missing.iter().map(|r| r.label.as_str()).collect();
+        vec![format!(
+            "保存した決まりの表は既定より {} 本少ないので、その決まりのやることは出ていません（{}）",
+            missing.len(),
+            labels.join("・")
+        )]
     }
 
     /// 判定に使う決まりの表 (保存された表に、確かめた役割を重ねたもの)
@@ -627,6 +663,7 @@ impl FlowState {
         for label in settings
             .config
             .iter()
+            .filter(|c| !c.is_outdated())
             .flat_map(FlowConfig::rules_without_kept_due)
         {
             problems.push(format!(
@@ -636,10 +673,21 @@ impl FlowState {
         for label in settings
             .config
             .iter()
+            .filter(|c| !c.is_outdated())
             .flat_map(FlowConfig::rules_without_live_listing)
         {
             problems.push(format!(
                 "「{label}」: 保存した決まりの表に公開中の求人を見る新しい欄が無いので、公開中の求人がある取引も今までの形で出しています（決まりの表に欄を足して保存し直すと直ります）"
+            ));
+        }
+        for label in settings
+            .config
+            .iter()
+            .filter(|c| !c.is_outdated())
+            .flat_map(FlowConfig::rules_without_short_contract)
+        {
+            problems.push(format!(
+                "「{label}」: 保存した決まりの表に短い契約の扱いの新しい欄が無いので、短い契約も今までの形で出しています（決まりの表に欄を足して保存し直すと直ります）"
             ));
         }
         if settings.roles_unreadable {
@@ -1777,6 +1825,8 @@ pub(crate) fn counts_out_of_range(rule: &ResolvedRule) -> bool {
                 | Condition::In { .. }
                 // キャンセルになった契約は年に数件なので、混じっても目安の数を変えない
                 | Condition::ContractNotCancelled { .. }
+                // 範囲より前に始まった行は、契約開始から何か月もたっているので必ず成り立つ (D139)
+                | Condition::DaysPassedSince { .. }
         )
     })
 }

@@ -379,6 +379,8 @@ fn scope_holds(c: &Condition, r: &FlowRecord, owners: &HashMap<String, OwnerInfo
         Condition::DateNotPassed { .. }
         | Condition::NotAfterStart { .. }
         | Condition::NotSameDay { .. }
+        | Condition::SpanLongerThan { .. }
+        | Condition::DaysPassedSince { .. }
         | Condition::UnrecordedSinceGoLive { .. }
         | Condition::ContractNotCancelled { .. }
         | Condition::NoNextContract { .. }
@@ -428,6 +430,16 @@ fn time_conditions_hold(
             };
             day(property).is_none_or(|d| day(other) != Some(d))
         }
+        Condition::SpanLongerThan {
+            property,
+            other,
+            days,
+        } => match (day_of(r, property), day_of(r, other)) {
+            // 終わりが始まりより前 (入力の誤り) は、長さが分からないとして出す
+            (Some(s), Some(e)) if e >= s => (e - s).num_days() > i64::from(*days),
+            _ => true,
+        },
+        Condition::DaysPassedSince { .. } => held_until(rule, r).is_none_or(|h| h <= today),
         Condition::UnrecordedSinceGoLive {
             property,
             stage_ids,
@@ -798,6 +810,33 @@ pub fn carry_split_day(
     Some(d)
 }
 
+/// `days_passed_since` の条件の日 (その日付の n 日後) の一番遅い日。この日より前には出さない (D139)。
+/// `unless_after` の日付より後の日付 (契約開始が満了より後などの入力の誤り) は、待たない
+fn held_until(rule: &ResolvedRule, r: &FlowRecord) -> Option<NaiveDate> {
+    rule.rule
+        .conditions
+        .iter()
+        .filter_map(|c| match c {
+            Condition::DaysPassedSince {
+                property,
+                days,
+                unless_after,
+            } => {
+                let d = day_of(r, property)?;
+                if unless_after
+                    .as_deref()
+                    .and_then(|p| day_of(r, p))
+                    .is_some_and(|end| d > end)
+                {
+                    return None;
+                }
+                Some(d + Duration::days(i64::from(*days)))
+            }
+            _ => None,
+        })
+        .max()
+}
+
 /// 商談の日の項目 (行に添えて出す)
 const MEETING_DATE: &str = "scheduled_business_meeting_date";
 
@@ -884,7 +923,12 @@ fn row_action(rule: &ResolvedRule, r: Option<&FlowRecord>) -> String {
     let live = (rule.rule.live_listing.as_ref())
         .and_then(|l| l.action.as_deref())
         .filter(|_| r.is_some_and(|r| r.prop(LIVE_LISTING) == Some("yes")));
-    let base = live.unwrap_or(&rule.rule.action).to_string();
+    let short = (rule.rule.short_contract.as_ref())
+        .filter(|s| {
+            r.is_some_and(|r| s.is_short(day_of(r, &s.property), day_of(r, &s.other)) == Some(true))
+        })
+        .map(|s| s.action.as_str());
+    let base = live.or(short).unwrap_or(&rule.rule.action).to_string();
     match r {
         Some(r)
             if many_company_deals(r)
@@ -957,7 +1001,14 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             }
             continue;
         }
-        let visible = visible_from(rule, start_day, ctx);
+        // 「この日付から n 日たつまで出さない」決まり (D139) は、その日を始まりにする。
+        // 期限と「前から残っているもの」の判定も、元の始まりとその日の遅い方から決める (key は元の始まりのまま)
+        let key_start = start;
+        let start = match held_until(rule, r) {
+            Some(h) if h > start_day => midnight(h),
+            _ => start,
+        };
+        let visible = visible_from(rule, start.date_naive(), ctx);
         if today < visible {
             continue;
         }
@@ -1003,7 +1054,7 @@ pub fn detect(rule: &ResolvedRule, records: &[FlowRecord], ctx: &DetectCtx) -> R
             "{}:{}:{}{}",
             rule.rule.id,
             r.id,
-            start.timestamp(),
+            key_start.timestamp(),
             r.key_suffix
         );
         if ctx.done.contains(&key) {

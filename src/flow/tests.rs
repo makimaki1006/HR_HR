@@ -141,9 +141,10 @@ pub(super) fn config() -> FlowConfig {
     ] {
         cfg.roles.insert(role.into(), email.into());
     }
-    // 試験の日付は動かし始める日より前なので、畳み方は別の試験で見る
+    // 試験の日付より前の日にして、前から残っている分として畳まない (畳み方は別の試験で見る)。
+    // 動かし始める日の無い表は古い表として使わないので、空にはしない (D140)
     assert!(cfg.go_live_date.is_some(), "既定の表に動かし始める日がある");
-    cfg.go_live_date = None;
+    cfg.go_live_date = NaiveDate::from_ymd_opt(2000, 1, 3);
     cfg
 }
 
@@ -2666,4 +2667,248 @@ fn 担当の条件が無い表では_名指しする分を足して数える() {
     let got = search_limits(&cfg);
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(got[0].contains("7 個"), "{got:?}");
+}
+
+#[test]
+fn 動かし始める日の無い保存した表は使わず既定の表で動かし役割だけ引き継ぐ() {
+    use super::worker::{FlowState, StoredSettings};
+    let mut old = FlowConfig::default_rules();
+    old.go_live_date = None;
+    old.rules.truncate(3);
+    old.roles.insert("営業".into(), "sales@example.com".into());
+    old.fallback_email = "fallback@example.com".into();
+    let s = StoredSettings {
+        config: Some(old),
+        ..Default::default()
+    };
+    let cfg = FlowState::base_config(&s);
+    let defaults = FlowConfig::default_rules();
+    assert_eq!(
+        cfg.rules.len(),
+        defaults.rules.len(),
+        "決まりは既定の表のもの"
+    );
+    assert_eq!(cfg.go_live_date, defaults.go_live_date);
+    assert_eq!(
+        cfg.roles.get("営業").map(String::as_str),
+        Some("sales@example.com")
+    );
+    assert_eq!(cfg.fallback_email, "fallback@example.com");
+    let problems = FlowState::stored_table_problems(&s);
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].contains("動かし始める日"), "{problems:?}");
+    assert!(
+        problems[0].contains(&format!("{} 本", defaults.rules.len())),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn 既定より決まりが少ない保存した表は何本少ないかを出す() {
+    use super::worker::{FlowState, StoredSettings};
+    let mut stored = FlowConfig::default_rules();
+    let removed: Vec<String> = stored.rules.drain(..2).map(|r| r.label).collect();
+    let s = StoredSettings {
+        config: Some(stored.clone()),
+        ..Default::default()
+    };
+    // 動かし始める日がある表はそのまま使う
+    assert_eq!(FlowState::base_config(&s).rules.len(), stored.rules.len());
+    let problems = FlowState::stored_table_problems(&s);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("既定より 2 本少ない"), "{problems:?}");
+    for label in &removed {
+        assert!(problems[0].contains(label.as_str()), "{problems:?}");
+    }
+    // 既定と同じ表・保存の無いときは何も出さない
+    let same = StoredSettings {
+        config: Some(FlowConfig::default_rules()),
+        ..Default::default()
+    };
+    assert!(FlowState::stored_table_problems(&same).is_empty());
+    assert!(FlowState::stored_table_problems(&StoredSettings::default()).is_empty());
+}
+
+fn expiring_from(stage: &str, start: &str, exp: &str) -> FlowRecord {
+    let mut r = expiring(stage, exp, "");
+    if !start.is_empty() {
+        r.props.insert("contract_start_date".into(), start.into());
+    }
+    r
+}
+
+/// D139: 120 日以下の短い契約には満了 90 日前の材料集め (J23) を出さず、J24 の行で材料集めもする
+#[test]
+fn j23は短い契約に出さず_j24の行に材料集めを入れる() {
+    let run = Run::new();
+    // 開始から満了まで 120 日 (短い) → J23 は出ない
+    run.none(
+        "J23",
+        &[expiring_from("52016156", "2026-11-10", "2027-03-10")],
+    );
+    // 121 日 → 出る
+    run.one(
+        "J23",
+        &[expiring_from("52016156", "2026-11-09", "2027-03-10")],
+    );
+    // 開始日が無ければ長さが分からないので今のまま出る
+    run.one("J23", &[expiring_from("52016156", "", "2027-03-10")]);
+
+    let normal = run.rule("J24").rule.action.clone();
+    let short = run
+        .rule("J24")
+        .rule
+        .short_contract
+        .clone()
+        .expect("J24 に短い契約の文がある")
+        .action;
+    assert_ne!(normal, short);
+    // 短い契約 (開始から 14 日たった) は材料集めも入れた文
+    let t = run.one(
+        "J24",
+        &[expiring_from("52016157", "2026-12-02", "2027-02-10")],
+    );
+    assert_eq!(t.action, short);
+    // 長い契約・開始日が無い契約は今の文
+    let t = run.one(
+        "J24",
+        &[expiring_from("52016157", "2026-10-01", "2027-02-10")],
+    );
+    assert_eq!(t.action, normal);
+    let t = run.one("J24", &[expiring_from("52016157", "", "2027-02-10")]);
+    assert_eq!(t.action, normal);
+}
+
+/// D139: J24 は契約開始から 14 日たつまで出さない
+#[test]
+fn j24は契約開始から14日たつまで出さない() {
+    let run = Run::new();
+    // 12/03 開始は 12/16 で 13 日 → 出ない。12/02 開始は 14 日 → 出る
+    run.none(
+        "J24",
+        &[expiring_from("52016157", "2026-12-03", "2027-02-10")],
+    );
+    run.none(
+        "J24",
+        &[expiring_from("52016157", "2026-12-10", "2027-02-10")],
+    );
+    run.one(
+        "J24",
+        &[expiring_from("52016157", "2026-12-02", "2027-02-10")],
+    );
+}
+
+/// D139: 保存した表に短い契約の扱いが無ければ知らせる
+#[test]
+fn 保存した表に短い契約の扱いが無ければ知らせる() {
+    let mut cfg = super::rules::FlowConfig::default_rules();
+    assert!(cfg.rules_without_short_contract().is_empty());
+    for r in &mut cfg.rules {
+        if r.id == "J23" {
+            r.conditions.clear();
+        }
+        if r.id == "J24" {
+            r.short_contract = None;
+        }
+    }
+    assert_eq!(
+        cfg.rules_without_short_contract(),
+        ["満了 90 日前の継続の情報", "満了 60 日前の継続 MTG"]
+    );
+    let mut bad = super::rules::FlowConfig::default_rules();
+    for r in &mut bad.rules {
+        if let Some(sc) = r.short_contract.as_mut() {
+            sc.action = " ".into();
+        }
+    }
+    let e = bad.validate().unwrap_err();
+    assert!(e.iter().any(|m| m.contains("short_contract")), "{e:?}");
+}
+
+/// D139 の確認の直し: 短い契約の J24 の期限と「前から残っているもの」の判定は、
+/// 満了 60 日前と契約開始 + 14 日の遅い方から決める (出た日に期限切れにも、前から残っているものにもしない)
+#[test]
+fn 短い契約のj24は出た日に期限切れにならず_動かし始めた後の契約を畳まない() {
+    let mut run = Run::new();
+    run.go_live = NaiveDate::from_ymd_opt(2027, 1, 4);
+    for (start, exp, shown) in [
+        ("2027-01-10", "2027-02-09", "2027-01-24"), // 30 日
+        ("2027-01-10", "2027-02-24", "2027-01-24"), // 45 日
+        ("2027-01-10", "2027-03-11", "2027-01-24"), // 60 日
+        ("2027-03-01", "2027-03-31", "2027-03-15"), // 30 日
+        ("2027-03-01", "2027-04-30", "2027-03-15"), // 60 日
+    ] {
+        let recs = [expiring_from("52016157", start, exp)];
+        let day = NaiveDate::parse_from_str(shown, "%Y-%m-%d").unwrap();
+        // 前の日には出ない
+        let before = format!("{}T10:00:00+09:00", day - chrono::Duration::days(1));
+        assert!(
+            run.at("J24", &before, &recs).tasks.is_empty(),
+            "{start} {exp}"
+        );
+        let now = format!("{shown}T10:00:00+09:00");
+        let out = run.at("J24", &now, &recs);
+        assert_eq!(out.tasks.len(), 1, "{start} {exp}: {:?}", out.tasks);
+        let t = &out.tasks[0];
+        assert!(t.due_on.as_str() >= shown, "{start} {exp}: {}", t.due_on);
+        assert_eq!(t.overdue_days, 0, "{start} {exp}");
+        assert!(
+            !super::worker::is_carried(t, run.go_live),
+            "{start} {exp}: 動かし始めた後の契約を畳まない"
+        );
+        assert_eq!(t.started_at, format!("{shown}T00:00:00+09:00"));
+    }
+    // 長い契約は今までどおり満了 60 日前から
+    let recs = [expiring_from("52016157", "2026-10-01", "2027-03-31")];
+    let t = &run.at("J24", "2027-01-30T10:00:00+09:00", &recs).tasks[0];
+    assert_eq!(t.started_at, "2027-01-30T00:00:00+09:00");
+}
+
+/// D139 の確認の直し: 契約開始日が満了日より後 (入力の誤り) は長さが分からないとして、J23・J24 とも今までどおり出す
+#[test]
+fn 契約開始日が満了日より後なら長さが分からないとして出す() {
+    let run = Run::new();
+    run.one(
+        "J23",
+        &[expiring_from("52016156", "2027-04-01", "2027-03-10")],
+    );
+    let t = run.one(
+        "J24",
+        &[expiring_from("52016157", "2027-03-01", "2027-02-10")],
+    );
+    assert_eq!(t.action, run.rule("J24").rule.action);
+}
+
+/// D139 の確認の直し: 日数だけ直した表には「新しい欄が無い」を出さない
+#[test]
+fn 短い契約の日数だけ直した表には欄が無いと知らせない() {
+    use super::rules::Condition;
+    let mut cfg = super::rules::FlowConfig::default_rules();
+    for r in &mut cfg.rules {
+        for c in &mut r.conditions {
+            match c {
+                Condition::DaysPassedSince { days, .. } => *days = 21,
+                Condition::SpanLongerThan { days, .. } => *days = 90,
+                _ => {}
+            }
+        }
+        if let Some(sc) = r.short_contract.as_mut() {
+            sc.days = 90;
+        }
+    }
+    assert!(cfg.rules_without_short_contract().is_empty());
+}
+
+/// D140 の確認の直し: 古い表を使わないとき、引き継がない直しがあることも知らせの文に書く
+#[test]
+fn 古い表を使わない知らせに引き継がない直しを書く() {
+    use super::worker::{FlowState, StoredSettings};
+    let mut old = FlowConfig::default_rules();
+    old.go_live_date = None;
+    let s = StoredSettings {
+        config: Some(old),
+        ..Default::default()
+    };
+    let p = FlowState::stored_table_problems(&s);
+    assert!(p[0].contains("ほかの直し"), "{p:?}");
 }

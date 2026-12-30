@@ -1540,7 +1540,7 @@
   },
   {
    "id": "J23",
-   "note": "R16・D86（仮）。解約済・継続済・オプション・満了済オプション・マーケ関連の取引は外す。基本料プランは残す。継続のヨミ（4 段）が付くか「済み」で消える",
+   "note": "R16・D86（仮）。解約済・継続済・オプション・満了済オプション・マーケ関連の取引は外す。基本料プランは残す。継続のヨミ（4 段）が付くか「済み」で消える。D139（仮）: 契約の長さ（開始日から満了日まで）が 120 日以下の取引には出さず、J24 の行で材料集めもする。開始日か満了日が空なら今のまま出す",
    "label": "満了 90 日前の継続の情報",
    "step_from": "契約満了まで 90 日",
    "action": "継続の提案の材料をそろえる",
@@ -1615,11 +1615,19 @@
     }
    ],
    "app_url": "/app/job-copy?deal={id}",
-   "can_mark_done": true
+   "can_mark_done": true,
+   "conditions": [
+    {
+     "op": "span_longer_than",
+     "property": "contract_start_date",
+     "other": "contract_expiration_date",
+     "days": 120
+    }
+   ]
   },
   {
    "id": "J24",
-   "note": "R12。継続のヨミが付くまで残す。オプション・満了済オプション・マーケ関連は外す。仮",
+   "note": "R12。継続のヨミが付くまで残す。オプション・満了済オプション・マーケ関連は外す。仮。D139（仮）: 契約開始から 14 日たつまで出さない。契約の長さが 120 日以下なら、継続の提案の材料集めもこの行でする。開始日か満了日が空なら今のまま。期限と「前から残っているもの」の判定は、満了 60 日前と契約開始 + 14 日の遅い方から決める。開始日が満了日より後なら長さが分からないとして待たない",
    "label": "満了 60 日前の継続 MTG",
    "step_from": "契約満了まで 60 日",
    "action": "継続 MTG を行い、継続のヨミを入れる",
@@ -1693,7 +1701,21 @@
      "owner_property": "consultant"
     }
    ],
-   "app_url": "/app/job-copy?deal={id}"
+   "app_url": "/app/job-copy?deal={id}",
+   "conditions": [
+    {
+     "op": "days_passed_since",
+     "property": "contract_start_date",
+     "days": 14,
+     "unless_after": "contract_expiration_date"
+    }
+   ],
+   "short_contract": {
+    "property": "contract_start_date",
+    "other": "contract_expiration_date",
+    "days": 120,
+    "action": "継続の提案の材料をそろえ、継続 MTG を行い、継続のヨミを入れる"
+   }
   },
   {
    "id": "J24b",

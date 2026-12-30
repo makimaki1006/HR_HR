@@ -242,6 +242,22 @@ pub enum Condition {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         not_stage_ids: Vec<String>,
     },
+    /// 2 つの日付の項目 (始まり `property` と終わり `other`) の間が `days` 日より長い
+    /// (どちらかが空・読めなければ成り立つ)。例: 120 日以下の短い契約には満了 90 日前の材料集めを出さない (D139)
+    SpanLongerThan {
+        property: String,
+        other: String,
+        days: u32,
+    },
+    /// 日付の項目の `days` 日後が今日以前 (空・読めなければ成り立つ)。例: 契約開始から 14 日たつまで継続 MTG を出さない (D139)。
+    /// 出す日・期限・「前から残っているもの」の判定は、元の始まりとこの日の遅い方から決める。
+    /// `unless_after` の日付より後の日付 (契約開始が満了より後などの入力の誤り) は、分からないとして待たない
+    DaysPassedSince {
+        property: String,
+        days: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unless_after: Option<String>,
+    },
     /// 始まりの日 (日本時間) に作られたメモが取引にある。読み取り側が、始まりの日が今日の取引だけ調べて渡す
     /// (調べられなかったら読み取りごと失敗にし、次の周回でやり直す)。例: 商談の日に商談メモが付いた
     NoteOnStartDay,
@@ -271,6 +287,8 @@ impl Condition {
             | Condition::UnrecordedSinceGoLive { property, .. }
             | Condition::DateNotPassed { property, .. }
             | Condition::NotAfterStart { property }
+            | Condition::SpanLongerThan { property, .. }
+            | Condition::DaysPassedSince { property, .. }
             | Condition::OwnerInTeam { property, .. } => Some(property),
             Condition::NoNewerCompanyDeal
             | Condition::ContractNotCancelled { .. }
@@ -286,9 +304,13 @@ impl Condition {
     pub fn properties(&self) -> Vec<&str> {
         let mut out: Vec<&str> = self.property().into_iter().collect();
         match self {
-            Condition::SameAs { other, .. } | Condition::NotSameDay { other, .. } => {
-                out.push(other)
-            }
+            Condition::SameAs { other, .. }
+            | Condition::NotSameDay { other, .. }
+            | Condition::SpanLongerThan { other, .. } => out.push(other),
+            Condition::DaysPassedSince {
+                unless_after: Some(other),
+                ..
+            } => out.push(other),
             Condition::ContractNotCancelled { .. } | Condition::NoNextContract { .. } => {
                 out.push(CONTRACT_START)
             }
@@ -597,6 +619,9 @@ pub struct Rule {
     /// 求人を読めないときは今の形のまま出す
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_listing: Option<LiveListingSpec>,
+    /// 短い契約の取引での行の形 (D139)。始まりと終わりの日付が分からない取引は今の形のまま出す
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_contract: Option<ShortContractSpec>,
     /// 案件管理・CRM のページ (`/app/` で始める。`{id}` を取引・応募の ID に置き換える)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_url: Option<String>,
@@ -665,7 +690,75 @@ pub struct LiveListingSpec {
     pub only_pending: bool,
 }
 
+/// 短い契約の取引での行の形 ([`Rule::short_contract`])
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShortContractSpec {
+    /// 始まりの日付の項目
+    pub property: String,
+    /// 終わりの日付の項目
+    pub other: String,
+    /// この日数以下なら短い契約
+    pub days: u32,
+    /// 短い契約なら、やることをこの文にする
+    pub action: String,
+}
+
+impl ShortContractSpec {
+    /// 始まりと終わりの間が `days` 日以下か (どちらかが空・読めない・終わりが始まりより前なら `None`)
+    pub fn is_short(&self, start: Option<NaiveDate>, end: Option<NaiveDate>) -> Option<bool> {
+        let (start, end) = (start?, end?);
+        // 終わりが始まりより前 (入力の誤り) は、長さが分からないとする
+        (end >= start).then(|| (end - start).num_days() <= i64::from(self.days))
+    }
+}
+
 impl FlowConfig {
+    /// 動かし始める日 (`go_live_date`) の無い古い表か (D140)。保存した表がこれなら使わず、既定の表で動かす。
+    /// 最初の版の表が残っていると、前から残っている分まで期限切れに数えてしまうため
+    pub fn is_outdated(&self) -> bool {
+        self.go_live_date.is_none()
+    }
+
+    /// 既定の表にあって、この表に無い決まり (ID で比べる)。保存した表が既定より少ないかを管理者に知らせる (D140)
+    pub fn missing_from_default(&self) -> Vec<Rule> {
+        Self::default_rules()
+            .rules
+            .into_iter()
+            .filter(|d| !self.rules.iter().any(|r| r.id == d.id))
+            .collect()
+    }
+
+    /// 保存された表に、後から既定に足した短い契約の扱い (D139) が無い決まりの見出し。
+    /// 既定の決まりの `short_contract` と、短い契約を外す・遅らせる条件の種類のどれかが欠けていれば挙げる。
+    /// 日数・項目を直しただけの表は挙げない (種類だけ見る)
+    pub fn rules_without_short_contract(&self) -> Vec<&str> {
+        let default = Self::default_rules();
+        let span = |c: &&Condition| {
+            matches!(
+                c,
+                Condition::SpanLongerThan { .. } | Condition::DaysPassedSince { .. }
+            )
+        };
+        let has_kind = |r: &Rule, c: &Condition| {
+            r.conditions
+                .iter()
+                .any(|x| std::mem::discriminant(x) == std::mem::discriminant(c))
+        };
+        self.rules
+            .iter()
+            .filter(|r| {
+                r.enabled
+                    && default.rules.iter().any(|d| {
+                        d.id == r.id
+                            && ((d.short_contract.is_some() && r.short_contract.is_none())
+                                || d.conditions.iter().filter(span).any(|c| !has_kind(r, c)))
+                    })
+            })
+            .map(|r| r.label.as_str())
+            .collect()
+    }
+
     /// 保存された表に、後から既定に足した `live_listing` が無い決まりの見出し (D133)。
     /// 管理者がわざと外したのかは見分けられないので、値は足さずに知らせるだけにする
     pub fn rules_without_live_listing(&self) -> Vec<&str> {
@@ -1003,6 +1096,20 @@ impl Rule {
                 ));
             }
         }
+        if let Some(sc) = &self.short_contract {
+            if sc.action.trim().is_empty()
+                || sc.property.trim().is_empty()
+                || sc.other.trim().is_empty()
+                || sc.days == 0
+                || super::records::is_record_property(&sc.property)
+                || super::records::is_record_property(&sc.other)
+            {
+                e.push(p(
+                    "short_contract は、始まりと終わりの日付の項目 (HubSpot の項目)・1 以上の日数・空でない action を書いてください"
+                        .into(),
+                ));
+            }
+        }
         if let Some(t) = &self.read_daily_at {
             if self.daily_read_time().is_none() {
                 e.push(p(format!("read_daily_at「{t}」は HH:MM で書いてください")));
@@ -1265,6 +1372,10 @@ impl ResolvedRule {
         }
         out.extend(self.rule.start_property.clone());
         out.extend(self.rule.start_fallback_property.clone());
+        if let Some(sc) = &self.rule.short_contract {
+            out.insert(sc.property.clone());
+            out.insert(sc.other.clone());
+        }
         match &self.rule.date {
             Some(DateSource::Property { property }) => {
                 out.insert(property.clone());
@@ -1335,7 +1446,7 @@ impl ResolvedRule {
             || self.rule.start_fallback_property.as_deref().is_some_and(&r)
             || self.rule.conditions.iter().any(|c| {
                 c.property().is_some_and(&r)
-                    || matches!(c, Condition::SameAs { other, .. } | Condition::NotSameDay { other, .. } if r(other))
+                    || matches!(c, Condition::SameAs { other, .. } | Condition::NotSameDay { other, .. } | Condition::SpanLongerThan { other, .. } if r(other))
             })
     }
 
