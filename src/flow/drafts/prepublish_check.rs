@@ -84,7 +84,8 @@ impl Drafter for PrepublishCheck {
                     let copy = manuscript(records.get(&l.id));
                     let stops = stops
                         .as_ref()
-                        .map(|s| s.iter().filter(|s| s.listing_id == l.id).collect());
+                        .map(|s| s.iter().filter(|s| s.listing_id == l.id).collect())
+                        .map_err(|_| ());
                     assemble(l, &copy, stops, record, ctx.unread, ng)
                 })
                 .collect();

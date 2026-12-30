@@ -18,11 +18,16 @@ fn listing() -> ListingRow {
     }
 }
 fn record(props: &[(&str, &str)]) -> HubSpotRecord {
-    serde_json::from_value(json!({
-        "id": "11",
-        "properties": props.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
-    }))
-    .unwrap()
+    HubSpotRecord {
+        id: "11".into(),
+        properties: props
+            .iter()
+            .map(|(k, v)| (k.to_string(), Some(v.to_string())))
+            .collect(),
+        created_at: None,
+        updated_at: None,
+        archived: false,
+    }
 }
 fn made(props: &[(&str, &str)]) -> FlowDraft {
     assemble(
