@@ -73,12 +73,31 @@ fn accepted() -> (u16, Value) {
     (200, json!({"ok": true, "ts": "1.2"}))
 }
 fn worker(audit: &AuditDb, api: &str, staff: Vec<(&'static str, &'static str)>) -> Worker {
+    worker_with(audit, api, staff, &[], false)
+}
+/// 宛先 (`メール:役割` の並び) と試しを指定して作る。
+fn worker_with(
+    audit: &AuditDb,
+    api: &str,
+    staff: Vec<(&'static str, &'static str)>,
+    recipients: &[(&str, Role)],
+    dry_run: bool,
+) -> Worker {
     let cfg = Config {
         owner: OWNER_MAIL.into(),
         time: NaiveTime::from_hms_opt(8, 45, 0).unwrap(),
         token: "xoxb-test".into(),
         api: api.into(),
         app_url: "https://app.example.com".into(),
+        recipients: recipients
+            .iter()
+            .map(|(email, role)| Recipient {
+                email: (*email).into(),
+                role: *role,
+            })
+            .collect(),
+        dry_run,
+        recipients_broken: false,
     };
     let mut w = Worker::new(cfg, audit.clone(), Arc::new(Staff(staff)));
     w.retry_wait = Duration::ZERO;
@@ -875,10 +894,13 @@ fn logins_are_only_for_the_owner_and_first_day_is_a_count() {
     let text = text.unwrap();
     assert!(text.contains("いま 1 社でログインできません") && !text.contains("新規"));
     assert_eq!(seen["login_bruru"].len(), 1);
-    assert_eq!(
-        compose(Role::Staff, &reads, &Default::default()),
-        (None, Default::default())
-    );
+    for role in [Role::Cs, Role::Manager] {
+        assert_eq!(
+            compose(role, &reads, &Default::default()),
+            (None, Default::default()),
+            "{role:?}"
+        );
+    }
 }
 
 // ───────── 見本 (架空の会社) ─────────
@@ -1929,4 +1951,459 @@ fn a_switched_contract_is_not_new() {
     assert_eq!(text, None);
     // 記録に残すのは今の番号だけ。
     assert_eq!(seen["drops"]["11"], DAY);
+}
+
+// ───────── 宛先 (2026-12-30) ─────────
+
+const CS_A: &str = "cs-a@example.com";
+const CS_B: &str = "cs-b@example.com";
+const MGR: &str = "manager@example.com";
+
+fn staff_all() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (OWNER_MAIL, "U0TEST"),
+        (CS_A, "U0CSA"),
+        (CS_B, "U0CSB"),
+        (MGR, "U0MGR"),
+    ]
+}
+
+/// 取引 11 (担当 A)・12 (担当 B)・13 (担当なし) の MTG と急に減った案件、ログインの記録。
+/// 会社名・担当の名前は架空。
+fn collected() -> Collected {
+    let rows = [bruru_row(DAY, "株式会社新規", "", STOP, "")];
+    let list = accounts(&["株式会社新規"], &[]);
+    Collected {
+        drops: Ok(drops_answer()),
+        mtg: Ok(ReminderAnswer {
+            cards: vec![
+                deal_card(
+                    "11",
+                    "架空物流株式会社",
+                    "架空物流株式会社",
+                    DAY,
+                    Some("10:00"),
+                    &[SourceKind::Zoom],
+                    vec![item("応募者（名前）へ連絡する", Who::Ours, true)],
+                ),
+                deal_card(
+                    "12",
+                    "前からある会社",
+                    "前からある会社",
+                    DAY,
+                    Some("14:00"),
+                    &[SourceKind::Zoom],
+                    vec![item("写真を 3 枚送る", Who::Ours, false)],
+                ),
+            ],
+            data_day: Some(d("2026-12-24")),
+            ..Default::default()
+        }),
+        logins: vec![Media {
+            key: "login_bruru",
+            name: "ブルル",
+            state: bruru(&rows, Some(&list), d(DAY)),
+        }],
+        shared: HashSet::new(),
+        consultants: Some(
+            [
+                ("11".to_string(), "1".to_string()),
+                ("12".to_string(), "2".to_string()),
+            ]
+            .into(),
+        ),
+        owner_ids: Some(vec![
+            (CS_A.to_string(), "1".to_string()),
+            (CS_B.to_string(), "2".to_string()),
+        ]),
+    }
+}
+
+/// 宛先が無ければ、読むものも文面も送る時刻も今と同じ。
+#[test]
+fn without_recipients_nothing_changes() {
+    let t = ConsultingTesters::from_list(OWNER_MAIL);
+    let cfg = Config::from_lookup(
+        env(&[(OWNER, OWNER_MAIL), (ENABLED, "1"), (TOKEN, "xoxb-1")]),
+        &t,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(cfg.recipients.is_empty() && !cfg.recipients_broken && !cfg.dry_run);
+    assert_eq!(cfg.time.to_string(), "08:45:00", "送る時刻は変わらない");
+
+    let got = collected();
+    let (day, now) = (d(DAY), jst("2026-12-25T08:45"));
+    // 宛先が無ければ、昔ながらの読み取り結果 (絞り込みなし) と同じものが出る。
+    let want = vec![
+        (
+            Kind::Mtg,
+            read_mtg(got.mtg.as_ref().unwrap(), day, &got.shared),
+        ),
+        (
+            Kind::Drops,
+            read_drops(got.drops.as_ref().unwrap(), day, now, &got.shared),
+        ),
+        (Kind::Logins, Read::Logins(got.logins.clone())),
+    ];
+    assert_eq!(
+        got.reads(
+            day,
+            now,
+            &Audience {
+                role: Role::Owner,
+                only: None
+            }
+        ),
+        want
+    );
+    assert_eq!(
+        got.reads(day, now, &got.who(Role::Manager, MGR).unwrap()),
+        want[..2].to_vec(),
+        "マネージャーは全員分 (ログインの欄は渡さない)"
+    );
+}
+
+/// 宛先 0 人のときの新しい送り方は、昔の送り方と同じ文面・同じ宛先。
+#[tokio::test]
+async fn owner_message_is_identical_with_and_without_the_new_path() {
+    let got = collected();
+    let (day, now) = (d(DAY), jst("2026-12-25T08:45"));
+    let (audit1, _) = start_sqlite_audit().await;
+    let (api1, sent1) = slack(vec![accepted()]).await;
+    let (audit2, _) = start_sqlite_audit().await;
+    let (api2, sent2) = slack(vec![accepted()]).await;
+    let reads = got.reads(
+        day,
+        now,
+        &Audience {
+            role: Role::Owner,
+            only: None,
+        },
+    );
+    assert_eq!(
+        worker(&audit1, &api1, staff_all())
+            .deliver(day, now, &reads)
+            .await
+            .unwrap(),
+        store::SENT
+    );
+    assert_eq!(
+        worker(&audit2, &api2, staff_all())
+            .deliver_all(day, now, &got)
+            .await
+            .unwrap(),
+        store::SENT
+    );
+    let (a, b) = (sent1.lock().unwrap(), sent2.lock().unwrap());
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0], b[0], "宛先も文面も同じ");
+}
+
+/// 設定の書き間違いは、広く送る側に倒さない (オーナーだけ)。
+#[test]
+fn broken_recipient_settings_fall_back_to_the_owner_alone() {
+    let owner = OWNER_MAIL;
+    for bad in [
+        "cs-a@example.com",                             // 役割が無い
+        "cs-a@example.com:owner",                       // 知らない役割
+        "cs-a@example.com:cs,",                         // 空の項目
+        "cs-a@example.com:cs,cs-b@example.com",         // 2 人目に役割が無い
+        "not-a-mail:cs",                                // メールの形でない
+        "a b@example.com:cs",                           // 途中に空白
+        "a<b@example.com:cs",                           // Slack の文を壊す文字
+        "a&b@example.com:cs",                           // 同上
+        "cs-a@example.com:cs,CS-A@example.com:manager", // 同じ人が 2 回
+        "owner@example.com:manager",                    // オーナー自身
+    ] {
+        assert!(parse_recipients(bad, owner).is_err(), "{bad}");
+    }
+    // 空・空白だけは「無し」。
+    assert_eq!(parse_recipients("  ", owner).unwrap(), vec![]);
+    assert_eq!(
+        parse_recipients(
+            " CS-A@example.com : cs , manager@example.com:MANAGER ",
+            owner
+        )
+        .unwrap(),
+        vec![
+            Recipient {
+                email: CS_A.into(),
+                role: Role::Cs
+            },
+            Recipient {
+                email: MGR.into(),
+                role: Role::Manager
+            }
+        ]
+    );
+    // `_` の入ったメールは読める (宛先についての行で崩さない)。
+    assert_eq!(
+        parse_recipients("a_b@example.com:cs", owner).unwrap()[0].email,
+        "a_b@example.com"
+    );
+    let text = compose(
+        Role::Owner,
+        &[(
+            Kind::Recipients,
+            Read::Plain(vec!["• a_b@example.com（cs）: 1 通届きます。".into()]),
+        )],
+        &Default::default(),
+    )
+    .0
+    .unwrap();
+    assert!(
+        text.contains("*宛先について*") && text.contains("a_b@example.com（cs）"),
+        "{text}"
+    );
+    // オーナー以外には出さない欄。
+    assert_eq!(
+        compose(
+            Role::Cs,
+            &[(
+                Kind::Recipients,
+                Read::Plain(vec!["• a_b@example.com（cs）".into()])
+            )],
+            &Default::default()
+        )
+        .0,
+        None
+    );
+
+    let t = ConsultingTesters::from_list(OWNER_MAIL);
+    let cfg = Config::from_lookup(
+        env(&[
+            (OWNER, OWNER_MAIL),
+            (ENABLED, "1"),
+            (TOKEN, "xoxb-1"),
+            (RECIPIENTS, "cs-a@example.com:cs, 読み間違い"),
+        ]),
+        &t,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(cfg.recipients.is_empty() && cfg.recipients_broken);
+}
+
+/// 書き間違いのときは、オーナーだけに 1 通 (そのことを 1 行で知らせる)。
+#[tokio::test]
+async fn broken_recipient_settings_send_to_the_owner_alone() {
+    let (audit, _) = start_sqlite_audit().await;
+    let (api, sent) = slack(vec![accepted()]).await;
+    let got = collected();
+    let (day, now) = (d(DAY), jst("2026-12-25T08:45"));
+    let mut w = worker(&audit, &api, staff_all());
+    w.cfg.recipients_broken = true;
+    assert_eq!(w.deliver_all(day, now, &got).await.unwrap(), store::SENT);
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 1, "宛先には 1 通も出さない");
+    assert_eq!(sent[0]["channel"], "U0TEST");
+    let text = words(&sent[0]);
+    assert!(
+        text.contains("宛先について")
+            && text.contains("が読めなかったため、オーナーだけに送っています"),
+        "{text}"
+    );
+}
+
+/// 担当には自分の案件だけ。ログインの欄は、どの設定でもオーナー以外に出さない。
+#[test]
+fn each_recipient_gets_only_their_own_deals_and_no_logins() {
+    let got = collected();
+    let (day, now) = (d(DAY), jst("2026-12-25T08:45"));
+    let before = store::Before::default();
+    let text = |who: Audience| {
+        compose(who.role, &got.reads(day, now, &who), &before)
+            .0
+            .unwrap_or_default()
+    };
+    let owner = text(Audience {
+        role: Role::Owner,
+        only: None,
+    });
+    let a = text(got.who(Role::Cs, CS_A).unwrap());
+    let b = text(got.who(Role::Cs, CS_B).unwrap());
+    let mgr = text(got.who(Role::Manager, MGR).unwrap());
+
+    // オーナー: 全部と、ログインの欄。
+    assert!(
+        owner.contains("架空物流株式会社")
+            && owner.contains("前からある会社")
+            && owner.contains("媒体にログインできない会社")
+            && owner.contains("いま 3 件"),
+        "{owner}"
+    );
+    // 担当: 自分の案件だけ。ほかの人の案件も、ログインの欄も入らない。
+    assert!(
+        a.contains("架空物流株式会社")
+            && !a.contains("前からある会社")
+            && !a.contains("ログイン")
+            && a.contains("いま 1 件"),
+        "{a}"
+    );
+    assert!(
+        b.contains("前からある会社")
+            && !b.contains("架空物流株式会社")
+            && !b.contains("ログイン")
+            && b.contains("いま 1 件"),
+        "{b}"
+    );
+    // マネージャー: 全員分。ログインの欄は出さない。
+    assert!(
+        mgr.contains("架空物流株式会社")
+            && mgr.contains("前からある会社")
+            && !mgr.contains("ログイン")
+            && mgr.contains("いま 3 件"),
+        "{mgr}"
+    );
+    // 欄そのものの決まり (重ねて守る)。
+    for role in [Role::Cs, Role::Manager] {
+        assert!(!Kind::Logins.for_role(role) && !Kind::Recipients.for_role(role));
+        assert!(Kind::Mtg.for_role(role) && Kind::Drops.for_role(role));
+    }
+    assert!(Kind::Logins.for_role(Role::Owner) && Kind::Recipients.for_role(Role::Owner));
+
+    // 担当が分からない・一覧を読めないときは、決められない (送らない)。
+    assert!(got.who(Role::Cs, "unknown@example.com").is_err());
+    let mut unread = collected();
+    unread.consultants = None;
+    assert!(unread.who(Role::Cs, CS_A).is_err());
+    assert!(unread.who(Role::Manager, MGR).is_ok());
+}
+
+/// 宛先 1 人につき 1 日 1 通。同じ日に 2 通目は出さない。
+#[tokio::test]
+async fn one_dm_a_day_for_every_recipient() {
+    let (audit, conn) = start_sqlite_audit().await;
+    let (api, sent) = slack(vec![accepted()]).await;
+    let got = collected();
+    let (day, now) = (d(DAY), jst("2026-12-25T08:45"));
+    let recipients = [(CS_A, Role::Cs), (MGR, Role::Manager)];
+    let mut w = worker_with(&audit, &api, staff_all(), &recipients, false);
+    assert!(w.open(day, now).await.unwrap());
+    assert_eq!(w.deliver_all(day, now, &got).await.unwrap(), store::SENT);
+    {
+        let sent = sent.lock().unwrap();
+        let channels: Vec<&str> = sent
+            .iter()
+            .map(|b| b["channel"].as_str().unwrap())
+            .collect();
+        assert_eq!(channels, ["U0CSA", "U0MGR", "U0TEST"]);
+        // 担当に届くのは自分の案件だけ。
+        let a = words(&sent[0]);
+        assert!(
+            a.contains("架空物流株式会社") && !a.contains("前からある会社"),
+            "{a}"
+        );
+        let mgr = words(&sent[1]);
+        assert!(
+            mgr.contains("架空物流株式会社") && mgr.contains("前からある会社"),
+            "{mgr}"
+        );
+        let owner = words(&sent[2]);
+        assert!(owner.contains("媒体にログインできない会社"), "{owner}");
+    }
+
+    // 再起動しても (別の印でも)、同じ日はもう送らない。
+    let mut again = worker_with(&audit, &api, staff_all(), &recipients, false);
+    assert!(!again.open(day, now).await.unwrap());
+    assert_eq!(again.deliver_all(day, now, &got).await.unwrap(), TAKEN);
+    assert_eq!(sent.lock().unwrap().len(), 3);
+
+    // 記録は宛先 1 人につき 1 行。
+    let c = conn.lock().unwrap();
+    let mut q = c
+        .prepare("SELECT recipient,status FROM notice_dm_sends ORDER BY recipient")
+        .unwrap();
+    let rows: Vec<(String, String)> = q
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (CS_A.to_string(), "sent".to_string()),
+            (MGR.to_string(), "sent".to_string()),
+            (OWNER_MAIL.to_string(), "sent".to_string()),
+        ]
+    );
+}
+
+/// 試しのときは、宛先には送らず、件数と案件の数だけをオーナーに 1 通で知らせる。
+#[tokio::test]
+async fn dry_run_shows_the_preview_to_the_owner_alone() {
+    let (audit, _) = start_sqlite_audit().await;
+    let (api, sent) = slack(vec![accepted()]).await;
+    let got = collected();
+    let (day, now) = (d(DAY), jst("2026-12-25T08:45"));
+    let w = worker_with(
+        &audit,
+        &api,
+        staff_all(),
+        &[(CS_A, Role::Cs), (MGR, Role::Manager)],
+        true,
+    );
+    assert_eq!(w.deliver_all(day, now, &got).await.unwrap(), store::SENT);
+    // 見本の欄だけを見る (オーナーの自分の欄には会社名が入る)。
+    let about = {
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "宛先には送らない");
+        assert_eq!(sent[0]["channel"], "U0TEST");
+        sent[0]["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["text"]["text"].as_str().unwrap().to_string())
+            .find(|t| t.contains("宛先について"))
+            .expect("宛先についての欄がある")
+    };
+    for want in [
+        "試し",
+        "cs-a@example.com（cs）",
+        "manager@example.com（manager）",
+        "今日の MTG 1 件・うち弊社の作業が残る会社 1 件",
+        "応募が急に減った案件 1 件",
+        "応募が急に減った案件 3 件",
+        "1 通届きます",
+    ] {
+        assert!(about.contains(want), "{want}\n{about}");
+    }
+    for ng in ["架空物流株式会社", "前からある会社", "株式会社新規"] {
+        assert!(!about.contains(ng), "{ng}\n{about}");
+    }
+    // 宛先の記録は残さない (あとで本当に送り始める日に、1 通目が消えないように)。
+    assert!(store::row(&audit, day, CS_A).await.unwrap().is_none());
+    assert!(store::row(&audit, day, MGR).await.unwrap().is_none());
+}
+
+/// 担当が見つからない人には送らず、オーナーに知らせる。
+#[tokio::test]
+async fn unknown_recipient_is_not_sent_and_told_to_the_owner() {
+    let (audit, _) = start_sqlite_audit().await;
+    let (api, sent) = slack(vec![accepted()]).await;
+    let got = collected();
+    let (day, now) = (d(DAY), jst("2026-12-25T08:45"));
+    let w = worker_with(
+        &audit,
+        &api,
+        staff_all(),
+        &[("unknown@example.com", Role::Cs)],
+        false,
+    );
+    assert_eq!(w.deliver_all(day, now, &got).await.unwrap(), store::SENT);
+    let text = {
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["channel"], "U0TEST");
+        words(&sent[0])
+    };
+    assert!(
+        text.contains("unknown@example.com（cs）: 担当が見つからないため、送っていません。"),
+        "{text}"
+    );
+    assert!(store::row(&audit, day, "unknown@example.com")
+        .await
+        .unwrap()
+        .is_none());
 }

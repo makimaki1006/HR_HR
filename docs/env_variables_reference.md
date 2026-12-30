@@ -46,6 +46,8 @@
 | 15f | `NOTICE_DM_OWNER_EMAIL` | - | 知らせの DM の宛先 (1 人だけ)。`CONSULTING_TESTER_EMAILS` にもあること | 動かさない (error のログ) | `src/handlers/job_copy_live/notice_dm.rs` |
 | 15g | `NOTICE_DM_TIME` | `08:45` | 知らせの DM を送る時刻 (日本時間、06:00〜21:59)。既定は仮の値 | 既定の時刻 | `src/handlers/job_copy_live/notice_dm.rs` |
 | 15h | `NOTICE_DM_AIRWORK_LOG_SHEET_ID` | - | AirWork の取得の記録 (タブ「実行ログ」) があるシートの ID。サービスアカウントに閲覧の権限が要る。ブルルは `LISTING_PATROL_SHEET_ID`、アカウントの一覧は `BRURU_SHEET_ID`・`BRURU_SHEET_GID` を使う | 知らせに「AirWork のログインの記録（設定がありません）は読めませんでした」と書く | `src/handlers/job_copy_live/notice_dm/logins.rs` |
+| 15i | `NOTICE_DM_RECIPIENTS` | 未設定 (空) | 朝の知らせを、オーナー (`NOTICE_DM_OWNER_EMAIL`) に加えて担当者にも送る。`メール:役割` をカンマで並べる (例 `a@example.com:cs,b@example.com:manager`)。役割は `cs` (自分が `consultant` の案件だけ) と `manager` (全員分)。宛先 1 人につき 1 通。ログインできない会社の欄は、どの設定でもオーナー以外には出さない。**1 つでも形が違うとき (役割が無い・知らない役割・メールの形でない・オーナー自身・同じ人の重複・空の項目) は、広く送る側に倒さず、オーナーだけに送る** (オーナーの知らせに 1 行入れる)。担当が HubSpot の担当に見つからない人にも送らない (オーナーの知らせに 1 行)。変更後は再起動 | オーナー 1 人のまま (今と同じ。読む計算も文面も変えない) | `src/handlers/job_copy_live/notice_dm.rs` |
+| 15j | `NOTICE_DM_DRY_RUN_RECIPIENTS` | 未設定 (0) | `1` で、宛先 (`NOTICE_DM_RECIPIENTS`) には送らず、「この人にはこう届く」を件数と案件の数だけでオーナーにまとめて 1 通で送る (取引名は出さない)。宛先の送った記録も残さない。`NOTICE_DM_RECIPIENTS` が無ければ何もしない | 宛先に送る | `src/handlers/job_copy_live/notice_dm.rs` |
 
 ---
 
