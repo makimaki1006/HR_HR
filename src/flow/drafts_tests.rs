@@ -63,6 +63,7 @@ pub(crate) fn task(deal: &str) -> FlowTask {
         overdue_days: 0,
         count: None,
         carried_count: None,
+        meeting_on: None,
         can_mark_done: false,
         hubspot_url: String::new(),
         app_url: None,

@@ -154,8 +154,16 @@ export function summarize(tasks: readonly FlowTask[], today: string): Summary {
   return summary;
 }
 
+/** 商談の近い順。商談の日が無い行は後ろ。 */
+function compareMeeting(a: FlowTask, b: FlowTask): number {
+  const left = a.meeting_on ?? "9999";
+  const right = b.meeting_on ?? "9999";
+  return left === right ? 0 : left < right ? -1 : 1;
+}
+
 /**
- * 行の並び。期限を過ぎた行を先頭に、その後は期限の日の順、同じ日はつなぎ目の番号順。
+ * 行の並び。期限を過ぎた行を先頭に、その後は期限の日の順、同じ日はつなぎ目の番号順、
+ * 同じ番号は商談の近い順。
  */
 export function compareTasks(a: FlowTask, b: FlowTask, today: string): number {
   const overdue = Number(isOverdue(b, today)) - Number(isOverdue(a, today));
@@ -164,6 +172,8 @@ export function compareTasks(a: FlowTask, b: FlowTask, today: string): number {
   const rank = junctionRank(a.junction) - junctionRank(b.junction);
   if (rank !== 0) return rank;
   if (a.junction !== b.junction) return a.junction < b.junction ? -1 : 1;
+  const meeting = compareMeeting(a, b);
+  if (meeting !== 0) return meeting;
   if (a.key !== b.key) return a.key < b.key ? -1 : 1;
   return 0;
 }
@@ -203,6 +213,63 @@ export function groupTasks(tasks: readonly FlowTask[], today: string): TaskGroup
     });
   }
   return groups;
+}
+
+/** 同じ人・同じ番号の行がこの数を超えたら、1 行にたたむ（朝の知らせも同じ数）。 */
+export const FOLD_OVER = 5;
+
+/** たたんだ 1 行。 */
+export interface TaskFold {
+  key: string;
+  /** 商談の近い順（商談の日が無い行は後ろ、同じなら元の並び） */
+  tasks: FlowTask[];
+  /** 今日から先で一番近い商談の日 */
+  nextMeeting: string | null;
+  overdue: number;
+  today: number;
+}
+
+export type TaskLine = { kind: "task"; task: FlowTask } | { kind: "fold"; fold: TaskFold };
+
+/**
+ * 並べ終えた行を、同じ人・同じ番号で 5 件を超えた分だけ 1 行にたたむ。
+ * たたんだ行は、その中で一番上だった行の所に出す。行は落とさない。
+ */
+export function foldTasks(sorted: readonly FlowTask[], today: string): TaskLine[] {
+  const foldKey = (task: FlowTask) => `${task.junction}\u0000${task.assignee_email ?? ""}`;
+  const byKey = new Map<string, FlowTask[]>();
+  for (const task of sorted) {
+    const list = byKey.get(foldKey(task));
+    if (list) list.push(task);
+    else byKey.set(foldKey(task), [task]);
+  }
+  const lines: TaskLine[] = [];
+  const placed = new Set<string>();
+  for (const task of sorted) {
+    const key = foldKey(task);
+    const same = byKey.get(key) ?? [];
+    if (same.length <= FOLD_OVER) {
+      lines.push({ kind: "task", task });
+      continue;
+    }
+    if (placed.has(key)) continue;
+    placed.add(key);
+    const tasks = [...same].sort(compareMeeting);
+    const summary = summarize(tasks, today);
+    lines.push({
+      kind: "fold",
+      fold: {
+        key,
+        tasks,
+        nextMeeting:
+          tasks.find((t) => t.meeting_on !== undefined && t.meeting_on >= today)?.meeting_on ??
+          null,
+        overdue: summary.overdue,
+        today: summary.today,
+      },
+    });
+  }
+  return lines;
 }
 
 /** 担当の決まり方（画面に文字で出す 3 つ）。 */

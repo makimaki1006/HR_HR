@@ -312,7 +312,7 @@
   },
   {
    "id": "J06b",
-   "note": "D84（仮）。BPO のアポ日確定で、担当がアポ獲得者でも BPO のチームの人でもない（FS に替わった）。始まりはアポ日確定に入った日。「済み」で消える。商談日が動かし始める日以降なら、始まりと期限が前でも畳まずに出し、期限は動かし始める日に直す (D116)",
+   "note": "D84（仮）。BPO のアポ日確定で、担当がアポ獲得者でも BPO のチームの人でもない（FS に替わった）。始まりはアポ日確定に入った日。「済み」で消える。商談日が動かし始める日以降なら、始まりと期限が前でも畳まずに出し、期限は動かし始める日と商談日の 2 営業日前の遅い方にする (D116・D117)",
    "label": "BPO のアポを受け取る",
    "step_from": "BPO のアポが FS に渡った",
    "action": "会議と案内を用意する",
@@ -359,7 +359,8 @@
    ],
    "can_mark_done": true,
    "app_url": "/app/crm",
-   "keep_if_on_or_after_go_live": "scheduled_business_meeting_date"
+   "keep_if_on_or_after_go_live": "scheduled_business_meeting_date",
+   "keep_due_business_days_before": 2
   },
   {
    "id": "J06c",

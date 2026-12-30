@@ -493,6 +493,45 @@ async fn 確かめた役割は決まりの表の役割より先に使い_読め�
 }
 
 #[tokio::test]
+async fn 保存した決まりの表に期限の新しい欄が無ければ_値を足さずにproblemsに出す() {
+    let (client, _) = start_fake(Fake::default()).await;
+    let mut cfg = config();
+    cfg.go_live_date = chrono::NaiveDate::from_ymd_opt(2027, 1, 4);
+    let warned = |r: &super::FlowTasksResponse| {
+        r.problems
+            .iter()
+            .filter(|p| p.contains("期限の新しい欄が無い"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let run = |cfg: super::rules::FlowConfig| {
+        let client = &client;
+        async move {
+            let flow = Arc::new(FlowState::new(true));
+            flow.set_settings(StoredSettings {
+                config: Some(cfg),
+                ..Default::default()
+            })
+            .await;
+            flow.run_cycle(client, None, at(NOW), "1234").await;
+            flow.response(at(NOW), |_| true)
+        }
+    };
+    // 欄がある表では出さない
+    assert!(warned(&run(cfg.clone()).await).is_empty());
+    // 前に保存した表 (欄が無い)。番号は出さず、見出しで書く
+    cfg.rules
+        .iter_mut()
+        .find(|r| r.id == "J06b")
+        .unwrap()
+        .keep_due_business_days_before = None;
+    let got = warned(&run(cfg).await);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].starts_with("「BPO のアポを受け取る」"), "{got:?}");
+    assert!(!got[0].contains("J06b"), "{got:?}");
+}
+
+#[tokio::test]
 async fn 読み取りに失敗した決まりは前の結果を残しstaleとproblemsに出す() {
     let (client, st) = start_fake(Fake {
         results: vec![

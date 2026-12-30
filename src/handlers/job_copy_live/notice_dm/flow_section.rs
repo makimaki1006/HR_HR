@@ -5,7 +5,8 @@
 //!   (取引の名前は出さない。D96)。所属の確かめ直しが要る人は入れず、人数だけを出す (D106)。
 //! - 宛先の人の分だけ (`assignee_source` が confirmed か取引の項目で決まったもの)。
 //!   オーナーには、候補・空の役割の分もまとめて「担当が確かめられていないやること N 件」と出す。
-//! - 期限を過ぎたもの → 今日が期限のもの、の順。種類 (つなぎ目) ごとに件数と上から 10 件まで。
+//! - 期限を過ぎたもの → 今日が期限のもの、の順。種類 (つなぎ目) ごとに並べ、同じ種類が 5 件を超えたら
+//!   「○○ が N 件」の 1 行にまとめる (画面のたたみ方と同じ数。D117)。
 //! - 一覧が古い・まだ一度も確かめていない・`FLOW_ENABLED` が無い、の 3 つを分ける。
 //!   `FLOW_ENABLED` が無いときは欄そのものを出さない (今の文面を 1 字も変えない)。
 //! - 数えるのは応答の `tasks` だけ。動かし始める日より前から残っているもの (`carried`) は入れない
@@ -25,8 +26,8 @@ use crate::handlers::job_copy_live::weekly_review::Flagged;
 use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
 use std::collections::BTreeMap;
 
-/// 1 種類 (つなぎ目) あたりに出す行数 (仕様の 10 件)。
-const ROWS_PER_KIND: usize = 10;
+/// 同じ種類 (つなぎ目) がこの数を超えたら、1 件ずつ並べず 1 行にまとめる (D117)。
+const FOLD_OVER: usize = 5;
 /// 1 通に出す行数の上限 (仮)。
 const MAX_ROWS: usize = 30;
 /// 欄を止める設定 (`NOTICE_DM_FLOW_SECTION=0`)。
@@ -282,6 +283,22 @@ fn row(t: &FlowTask, today: &str) -> String {
     )
 }
 
+/// 同じ種類が多いときの 1 行。担当ごとに件数をまとめた行は、中の件数の合計も添える。
+fn folded_row(label: &str, rows: &[&FlowTask]) -> String {
+    let inside = if rows.iter().any(|t| t.count.is_some()) {
+        let total: u32 = rows.iter().map(|t| t.count.unwrap_or(1)).sum();
+        format!("（中の件数の合計 {total} 件）")
+    } else {
+        String::new()
+    };
+    format!(
+        "・{} が {} 件{inside}　{}",
+        escape(label),
+        rows.len(),
+        link(SCREEN, "開く")
+    )
+}
+
 /// 最後に回り終えた時刻。今日なら時刻だけ、前の日なら日付も。
 fn clock(as_of: &str, day: NaiveDate) -> String {
     let Ok(at) = DateTime::parse_from_rfc3339(as_of) else {
@@ -397,10 +414,15 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
                 hidden += rows.len();
                 continue;
             }
+            if rows.len() > FOLD_OVER {
+                out.push(folded_row(&label, &rows));
+                emitted += 1;
+                continue;
+            }
             out.push(format!("{}（{} 件）", escape(&label), rows.len()));
             let mut shown = 0usize;
             for t in &rows {
-                if shown >= ROWS_PER_KIND || emitted >= input.max_rows {
+                if emitted >= input.max_rows {
                     break;
                 }
                 out.push(row(t, &today));
@@ -545,6 +567,7 @@ mod tests {
             overdue_days,
             count: None,
             carried_count: None,
+            meeting_on: None,
             can_mark_done: false,
             hubspot_url: "https://app.hubspot.com/contacts/1/record/0-3/101".into(),
             app_url: Some("/app/job-copy?deal=101".into()),
@@ -569,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn overdue_first_then_today_and_ten_rows_per_kind() {
+    fn overdue_first_then_today_and_a_kind_over_five_is_one_line() {
         let mut tasks: Vec<FlowTask> = (0..12)
             .map(|i| {
                 task(
@@ -594,13 +617,31 @@ mod tests {
         ));
         let out = lines(&input(&tasks, Role::Cs, ME));
         assert_eq!(out[0], "*期限を過ぎたもの*（12 件）");
-        assert_eq!(out[1], "BPO がアポを取った（12 件）");
-        assert_eq!(out.len(), 1 + 1 + 10 + 1 + 1 + 1 + 1);
-        assert!(out[2].starts_with("・BPO がアポを取った／架空の採用支援0（6 日超過）　<"));
-        assert!(out[12].contains("ほか 2 件"), "{}", out[12]);
-        assert_eq!(out[13], "*今日が期限のもの*（1 件）");
-        assert_eq!(out[14], "満了 90 日前（1 件）");
-        assert!(out[15].contains("架空の運輸（今日が期限）"), "{}", out[15]);
+        // 同じ種類が 5 件を超えたら、取引名を並べず 1 行にする (D117)
+        assert!(
+            out[1].starts_with("・BPO がアポを取った が 12 件　<"),
+            "{}",
+            out[1]
+        );
+        assert_eq!(out[2], "*今日が期限のもの*（1 件）");
+        assert_eq!(out[3], "満了 90 日前（1 件）");
+        assert!(out[4].contains("架空の運輸（今日が期限）"), "{}", out[4]);
+        assert_eq!(out.len(), 5);
+        // 5 件ちょうどなら 1 件ずつ
+        let five = lines(&input(&tasks[..5], Role::Cs, ME));
+        assert_eq!(five[1], "BPO がアポを取った（5 件）");
+        assert!(five[2].starts_with("・BPO がアポを取った／架空の採用支援0（6 日超過）　<"));
+        assert_eq!(five.len(), 1 + 1 + 5);
+        // 担当ごとに件数をまとめた行が多いときは、中の件数の合計も出す
+        for t in &mut tasks[..6] {
+            t.count = Some(10);
+        }
+        let folded = lines(&input(&tasks[..6], Role::Owner, ME));
+        assert!(
+            folded[1].starts_with("・BPO がアポを取った が 6 件（中の件数の合計 60 件）　<"),
+            "{}",
+            folded[1]
+        );
     }
 
     #[test]
