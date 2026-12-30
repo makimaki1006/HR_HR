@@ -554,6 +554,51 @@ fn is_carried(start: DateTime<FixedOffset>, due: NaiveDate, ctx: &DetectCtx) -> 
         .is_some_and(|g| start.date_naive() < g && due < g)
 }
 
+/// 集計の行 (記録の項目で期限を決めない行) で、期限が動かし始める日以降になる最初の始まりの日。
+/// これより前に始まった分は始まりも期限も前なので畳み、これ以降は普通に出す (D108)。
+/// 担当ごとの件数 (Search の total) を 2 つに分けて数えるときの境目に使う
+pub fn carry_split_day(
+    rule: &ResolvedRule,
+    go_live: Option<NaiveDate>,
+    cal: &BusinessCalendar,
+) -> Option<NaiveDate> {
+    let g = go_live?;
+    let due = |start: NaiveDate| {
+        let visible = match rule.rule.show_after_business_days {
+            0 => start,
+            n => cal.add(start, n),
+        };
+        if rule.rule.due.month_end {
+            cal.month_end_from(visible)
+        } else {
+            cal.add(visible, rule.rule.due.business_days)
+        }
+    };
+    // 期限は始まりについて減らないので、動かし始める日からさかのぼる (1 年で止める)
+    let mut d = g;
+    for _ in 0..366 {
+        let prev = d - chrono::Duration::days(1);
+        if due(prev) < g {
+            break;
+        }
+        d = prev;
+    }
+    Some(d)
+}
+
+/// 決まりの `keep_if_on_or_after_go_live` の日付が、動かし始める日以降か (D116)
+fn keeps_after_go_live(rule: &ResolvedRule, r: Option<&FlowRecord>, ctx: &DetectCtx) -> bool {
+    let Some(g) = ctx.go_live else {
+        return false;
+    };
+    rule.rule
+        .keep_if_on_or_after_go_live
+        .as_deref()
+        .and_then(|p| r?.prop(p))
+        .and_then(parse_hubspot_time)
+        .is_some_and(|d| d.with_timezone(&jst()).date_naive() >= g)
+}
+
 struct Base {
     key: String,
     object_id: String,
@@ -567,7 +612,13 @@ fn make_task(rule: &ResolvedRule, b: Base, r: Option<&FlowRecord>, ctx: &DetectC
     // 集計の行は代表の記録の項目で期限を決めない
     let due = due_of(rule, r.filter(|_| b.count.is_none()), b.visible, ctx);
     let (email, name, missing, source) = assignee_of(rule, r, ctx);
-    let carried = is_carried(b.start, due, ctx);
+    // 商談日が動かし始める日以降なら畳まず、期限を動かし始める日に直す (D116)
+    let keep = keeps_after_go_live(rule, r.filter(|_| b.count.is_none()), ctx);
+    let due = match ctx.go_live {
+        Some(g) if keep && due < g => g,
+        _ => due,
+    };
+    let carried = !keep && is_carried(b.start, due, ctx);
     FlowTask {
         key: b.key,
         junction: rule.rule.id.clone(),
