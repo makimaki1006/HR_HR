@@ -14,7 +14,8 @@
 //! - ログに宛先・会社名・文面を出さない。
 //!
 //! 宛先を増やす (`NOTICE_DM_RECIPIENTS`、2026-12-30):
-//! - `メール:役割` をカンマで並べる。役割は `cs` (自分が `consultant` の案件だけ) と `manager` (全員分)。
+//! - `メール:役割` をカンマで並べる。役割は `cs` (自分が `consultant` の案件だけ) と `manager` (自分と、自分が
+//!   ユニット長のユニットの人の案件だけ。D143。所属を読めない日は自分の案件だけ)。
 //! - 既定は空 (オーナー 1 人のまま。読む計算も文面も、宛先が無ければ今と同じ)。
 //! - 1 つでも形が違うときは、広く送る側に倒さず、オーナーだけに送る (オーナーの知らせに 1 行入れる)。
 //! - 担当が決められない人 (HubSpot の担当に見つからない・一覧を読めない) には送らない。
@@ -154,7 +155,7 @@ enum Role {
     Owner,
     /// 担当。自分が `consultant` の案件だけ。
     Cs,
-    /// マネージャー。全員分 (ログインの知らせは出さない)。
+    /// マネージャー。自分と、自分がユニット長のユニットの人の案件だけ (D143)。
     Manager,
 }
 impl Role {
@@ -333,19 +334,48 @@ impl Collected {
             self.weekly.as_ref(),
             self.units.as_ref(),
         ) {
+            // 所属を読めなかったことは、「やること」の欄に書いてある
             add_flow(&mut out, flow);
+        } else if who.role == Role::Manager && self.units.is_none() {
+            own_deals_only(&mut out);
         }
         out
     }
 
     /// その宛先に出す範囲。決められなければ理由 (値は入れない)。
     fn who(&self, role: Role, email: &str) -> Result<Audience, &'static str> {
-        if role != Role::Cs {
+        if role == Role::Owner {
             return Ok(Audience { role, only: None });
         }
         let (Some(consultants), Some(owners)) = (&self.consultants, &self.owner_ids) else {
             return Err("担当の一覧を読めなかった");
         };
+        // 担当が分からない取引は入れない (広く出す側に倒さない)。
+        let deals_of = |ids: &[&str]| -> Option<HashSet<String>> {
+            Some(
+                consultants
+                    .iter()
+                    .filter(|(_, c)| ids.contains(&c.as_str()))
+                    .map(|(deal, _)| deal.clone())
+                    .collect(),
+            )
+        };
+        if role == Role::Manager {
+            // 自分と、自分がユニット長のユニットの人 (確かめた所属だけ)。読めない日は自分だけ (D143)。
+            let mut mails = vec![email];
+            if let Some(units) = &self.units {
+                mails.extend(units.people_of_lead(email));
+            }
+            let ids: Vec<&str> = owners
+                .iter()
+                .filter(|(mail, _)| mails.iter().any(|m| mail.eq_ignore_ascii_case(m.trim())))
+                .map(|(_, id)| id.as_str())
+                .collect();
+            return Ok(Audience {
+                role,
+                only: deals_of(&ids),
+            });
+        }
         let same: Vec<&str> = owners
             .iter()
             .filter(|(mail, _)| mail.eq_ignore_ascii_case(email))
@@ -369,14 +399,7 @@ impl Collected {
         };
         Ok(Audience {
             role,
-            // 担当が分からない取引は入れない (広く出す側に倒さない)。
-            only: Some(
-                consultants
-                    .iter()
-                    .filter(|(_, c)| c.as_str() == id)
-                    .map(|(deal, _)| deal.clone())
-                    .collect(),
-            ),
+            only: deals_of(&[id]),
         })
     }
 }
@@ -471,6 +494,22 @@ fn mtg_for(
             })
             .collect(),
         ..a.clone()
+    }
+}
+
+/// 所属を読めず、自分の案件だけにしたことを、MTG の欄に書く (「やること」の欄が無いとき)。
+fn own_deals_only(reads: &mut [(Kind, Read)]) {
+    for (kind, read) in reads {
+        if let (
+            Kind::Mtg,
+            Read::Daily {
+                gaps, uncertain, ..
+            },
+        ) = (kind, read)
+        {
+            gaps.push("ユニットの所属（自分の案件だけを出しています）".into());
+            *uncertain = true;
+        }
     }
 }
 
@@ -646,7 +685,7 @@ impl Config {
 /// 担当で絞るための対応 (取引 → 担当・メール → 担当) を読む必要があるか。
 /// `cs` の宛先がいなければ読まない (宛先が 0 人のときは、読む計算を一切増やさない)。
 fn needs_consultants(recipients: &[Recipient]) -> bool {
-    recipients.iter().any(|r| r.role == Role::Cs)
+    recipients.iter().any(|r| r.role != Role::Owner)
 }
 
 /// 「止めた」を残してよいか。本番 (Render) で動かしているときだけ。
@@ -880,7 +919,7 @@ impl Worker {
                     return;
                 };
                 let managers = self.cfg.recipients.iter().any(|r| r.role == Role::Manager);
-                if managers && flow_section::on() {
+                if managers {
                     got.units = flow_section::read_units(self.audit.clone(), now).await;
                 }
                 match self.deliver_all(day, now, &got).await {
@@ -1481,7 +1520,7 @@ async fn collect(
         None => Err(mtg),
     };
     // 担当で絞るための対応 (取引 → コンサル担当、メール → 担当)。MTG の計算が読んだものを使い回す。
-    // 読むのは `cs` の宛先があるときだけ。時間の上限を付ける (混んでいる朝に、オーナーの分まで遅れない)。
+    // 読むのはオーナーのほかに宛先があるときだけ。時間の上限を付ける (混んでいる朝に、オーナーの分まで遅れない)。
     let (consultants, owner_ids) = if narrow {
         let consultants = tokio::time::timeout(OWNERS_TIMEOUT, owner_todo::view(service))
             .await

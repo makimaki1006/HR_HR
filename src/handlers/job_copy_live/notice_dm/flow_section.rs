@@ -25,7 +25,19 @@ use crate::flow::worker::{FlowState, CUT_SHORT, NEVER_JUDGED, NOT_COUNTED};
 use crate::flow::{AssigneeSource, FlowTask};
 use crate::handlers::job_copy_live::weekly_review::Flagged;
 use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+
+/// 見張り役の「うまくいっていないこと」のうち、その決まり・約束の行がまだ 1 件も出ていないことを表す言葉。
+/// 見張り役の側の文が変わったら試験で気づく (`the_watch_words_are_still_used_by_the_worker`)。
+const NOT_SHOWN: [&str; 3] = [
+    NEVER_JUDGED,
+    "まだ出せていません",
+    "この決まりのやることは出していません",
+];
+/// 電話の約束だけを読めていない。
+const PHONE_UNREAD: &str = "電話の約束を読めていません";
+/// ステージの一覧か HR_HR の記録を読めず、一部の決まりを判定していない。
+const NO_JUDGE: &str = "決まりを判定できません";
 
 /// 同じ種類 (つなぎ目) がこの数を超えたら、1 件ずつ並べず 1 行にまとめる (D117)。
 const FOLD_OVER: usize = 5;
@@ -132,6 +144,8 @@ pub(super) struct Input<'a> {
     /// 確かめたユニットの所属。`manager` にだけ使う。読めなかったら `None`。
     pub(super) units: Option<&'a Units>,
     pub(super) tasks: &'a [FlowTask],
+    /// メール (小文字) → 人の名前。
+    pub(super) names: &'a HashMap<String, String>,
     /// 動かし始める日より前から残っているものの件数 (数え方は画面と同じ)。オーナーにだけ書く。
     pub(super) carried: u32,
     pub(super) role: Role,
@@ -165,20 +179,38 @@ fn mine(t: &FlowTask, role: Role, email: &str) -> bool {
 }
 
 /// 期限の日が過ぎたか。休みの間に期限が来たもの (過ぎた日数は営業日で数えるので 0) も入れる。
+/// 画面 (`flowModel.ts` の `isOverdue`) と同じ。この欄の期限切れは、全部ここで決める。
 fn is_late(t: &FlowTask, today: &str) -> bool {
     t.overdue_days > 0 || (!t.due_on.is_empty() && t.due_on.as_str() < today)
 }
 
-/// 担当の名前。HubSpot に姓名が無い人は、名前の欄にメールの @ より前が入っているので出さない。
-fn person_name<'a>(t: &'a FlowTask, email: &str) -> &'a str {
-    let local = email.split('@').next().unwrap_or(email);
-    t.assignee_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|n| {
-            !n.is_empty() && !n.eq_ignore_ascii_case(email) && !n.eq_ignore_ascii_case(local)
-        })
-        .unwrap_or("名前の分からない担当")
+/// この欄に出す範囲か (期限を過ぎたか、今日が期限)。
+fn is_due(t: &FlowTask, today: &str) -> bool {
+    is_late(t, today) || t.due_on == today
+}
+
+/// 担当の名前。`rows` はその人の行。役割で決まった行の名前の欄には役割の名前が入っているので、
+/// 人の名前が分からないときだけ「○○（役割）」と出す。
+/// HubSpot に姓名が無い人は、名前の欄にメールの @ より前が入っているので出さない。
+fn person_name(rows: &[&FlowTask], email: &str, names: &HashMap<String, String>) -> String {
+    let email = email.trim().to_lowercase();
+    let local = email.split('@').next().unwrap_or(&email);
+    let real = |n: &str| {
+        let n = n.trim();
+        (!n.is_empty() && !n.eq_ignore_ascii_case(&email) && !n.eq_ignore_ascii_case(local))
+            .then(|| n.to_string())
+    };
+    let of = |source: AssigneeSource| {
+        rows.iter()
+            .filter(|t| t.assignee_source == source)
+            .find_map(|t| real(t.assignee_name.as_deref()?))
+    };
+    names
+        .get(&email)
+        .and_then(|n| real(n))
+        .or_else(|| of(AssigneeSource::DealField))
+        .or_else(|| of(AssigneeSource::Confirmed).map(|role| format!("{role}（役割）")))
+        .unwrap_or_else(|| "名前の分からない担当".into())
 }
 
 /// `manager` に添える、自分がユニット長のユニットの人ごとの期限切れの件数 (取引の名前は出さない。D96)。
@@ -200,8 +232,7 @@ fn unit_lines(input: &Input) -> Vec<String> {
                 .iter()
                 .filter(|t| is_late(t, &today) && mine(t, Role::Manager, email))
                 .collect();
-            let name = person_name(late.first()?, email);
-            Some((name.to_string(), late.len()))
+            (!late.is_empty()).then(|| (person_name(&late, email, input.names), late.len()))
         })
         .collect();
     let rechecks: usize = units
@@ -216,7 +247,7 @@ fn unit_lines(input: &Input) -> Vec<String> {
     out.extend(top_people(people));
     if rechecks > 0 {
         out.push(format!(
-            "所属の確かめ直しが {rechecks} 人（件数に入っていません）"
+            "所属の確かめ直しが {rechecks} 人（件数にも、MTG・応募の欄にも入っていません）"
         ));
     }
     out
@@ -238,14 +269,21 @@ fn top_people(mut people: Vec<(String, usize)>) -> Vec<String> {
     out
 }
 
-/// 読めていない・止めている・数え終わっていない決まりがあり、件数が足りないか。
+/// 読めていない・止めている・途中までの決まりがあり、件数が足りないか (数えている途中のものは別に見る)。
 fn is_short(input: &Input) -> bool {
     input.as_of.trim().is_empty()
         || input.unread_rules > 0
         || input.problems.iter().any(|p| {
-            [NEVER_JUDGED, NAME_MISMATCH, NO_PROPERTY, CUT_SHORT]
-                .iter()
-                .any(|what| p.contains(what))
+            [
+                NAME_MISMATCH,
+                NO_PROPERTY,
+                CUT_SHORT,
+                PHONE_UNREAD,
+                NO_JUDGE,
+            ]
+            .iter()
+            .chain(&NOT_SHOWN)
+            .any(|what| p.contains(what))
         })
 }
 
@@ -253,13 +291,9 @@ fn is_short(input: &Input) -> bool {
 /// 期限切れの数え方は画面と同じ (休みの間に期限が来たものも入れる)。
 fn owner_lines(input: &Input) -> Vec<String> {
     let today = input.day.to_string();
-    let scope: Vec<&FlowTask> = input
-        .tasks
-        .iter()
-        .filter(|t| is_late(t, &today) || t.due_on == today)
-        .collect();
-    let short = is_short(input);
-    // 担当ごとの件数を数えている間は、そのことを最後の行に書く (1 行目には書かない)
+    let scope: Vec<&FlowTask> = input.tasks.iter().filter(|t| is_due(t, &today)).collect();
+    // 1 行目には短いことわりだけを付け、何が足りないかは件数の後ろに書く
+    let short = is_short(input) || input.partial;
     let counting = input.problems.iter().any(|p| p.contains(NOT_COUNTED));
     if scope.is_empty() && !short && !counting {
         return Vec::new();
@@ -271,10 +305,11 @@ fn owner_lines(input: &Input) -> Vec<String> {
     let mut out = vec![
         format!(
             "期限切れ {overdue} 件{}",
-            if short {
-                "（まだ読めていないものがあり、どの件数も実際より少ないことがあります）"
-            } else {
-                ""
+            match (short, counting) {
+                (true, true) => "（読めていないもの・数えている途中のものがあります）",
+                (true, false) => "（読めていないものがあります）",
+                (false, true) => "（数えている途中のものがあります）",
+                (false, false) => "",
             }
         ),
         format!("今日が期限 {} 件", known.len() - overdue),
@@ -308,15 +343,19 @@ fn owner_lines(input: &Input) -> Vec<String> {
             out.push(format!("ほか {} 種類（{n} 件）", rest.len()));
         }
     }
-    let mut people: BTreeMap<String, (String, usize)> = BTreeMap::new();
+    let mut people: BTreeMap<String, Vec<&FlowTask>> = BTreeMap::new();
     for t in known.iter().filter(|t| is_late(t, &today)) {
         let email = t.assignee_email.as_deref().unwrap_or("").to_lowercase();
-        let name = person_name(t, &email).to_string();
-        people.entry(email).or_insert((name, 0)).1 += 1;
+        people.entry(email).or_default().push(t);
     }
     if !people.is_empty() {
         out.push("*期限切れの多い人*".into());
-        out.extend(top_people(people.into_values().collect()));
+        out.extend(top_people(
+            people
+                .iter()
+                .map(|(email, rows)| (person_name(rows, email, input.names), rows.len()))
+                .collect(),
+        ));
     }
     if input.carried > 0 {
         out.push(format!(
@@ -365,7 +404,7 @@ fn sorted<'a>(mut tasks: Vec<&'a FlowTask>) -> Vec<&'a FlowTask> {
 fn row(t: &FlowTask, today: &str) -> String {
     let days = if t.overdue_days > 0 {
         format!("（{} 日超過）", t.overdue_days)
-    } else if t.due_on.as_str() < today {
+    } else if is_late(t, today) {
         // 休みの間に期限が来たもの (過ぎた日数は営業日で数えるので 0)
         t.due_on
             .parse::<NaiveDate>()
@@ -423,7 +462,8 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
     // 件数に入っていないもののことわり。オーナーには件数の後ろ、ほかの宛先には前に置く
     let mut notes: Vec<String> = Vec::new();
     let place = if owner { "上の件数" } else { "下" };
-    let unread = input.unread_rules > 0 || input.problems.iter().any(|p| p.contains(NEVER_JUDGED));
+    let has = |what: &str| input.problems.iter().any(|p| p.contains(what));
+    let unread = input.unread_rules > 0 || has(NO_JUDGE) || NOT_SHOWN.iter().any(|w| has(w));
     // 一覧の状態を分ける (古い・まだ一度も確かめていない)。
     if input.as_of.trim().is_empty() {
         out.push("⚠ やることの一覧は、まだ全部を確かめ終えていません。".into());
@@ -437,18 +477,18 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
         notes.push("⚠ 一部を読めなかったため、その分は前に読めた内容です。".into());
     }
     // 数えられていない決まりがあるときは、件数が足りないことを書く (0 件と読ませない)
-    let labels = |what: &str| {
+    let labels = |what: &[&str]| {
         let names: Vec<String> = input
             .problems
             .iter()
-            .filter(|p| p.contains(what))
+            .filter(|p| what.iter().any(|w| p.contains(w)))
             .map(|p| escape(p.split('」').next().unwrap_or(p).trim_start_matches('「')))
             .collect();
         (!names.is_empty()).then(|| names.join("・"))
     };
-    if let Some(names) = labels(NEVER_JUDGED) {
+    if let Some(names) = labels(&NOT_SHOWN) {
         notes.push(format!(
-            "⚠ まだ一度も確かめられていないものがあり、{place}に入っていません: {names}"
+            "⚠ まだ確かめられていないものがあり、{place}に入っていません: {names}"
         ));
     } else if unread && !input.as_of.trim().is_empty() {
         // 名前が分からなくても、足りないことは書く (as_of が空のときは上の 1 行で足りる)
@@ -458,7 +498,7 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
     }
     let stopped: Vec<String> = [NAME_MISMATCH, NO_PROPERTY]
         .into_iter()
-        .filter_map(labels)
+        .filter_map(|what| labels(&[what]))
         .collect();
     if !stopped.is_empty() {
         notes.push(format!(
@@ -466,11 +506,16 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
             stopped.join("・")
         ));
     }
-    if let Some(names) = labels(CUT_SHORT) {
+    if let Some(names) = labels(&[CUT_SHORT]) {
         notes.push(format!("⚠ 件数が多く途中までしか数えていないもの: {names}"));
     }
-    // 担当ごとの件数は、起動の直後など数分だけ数え終わっていない。1 行目には置かず、最後に書く
-    let counting = labels(NOT_COUNTED).map(|names| {
+    if let Some(names) = labels(&[PHONE_UNREAD]) {
+        notes.push(format!(
+            "⚠ 電話の約束を読めていないため、入っていないか、前に読めた分です: {names}"
+        ));
+    }
+    // 担当ごとの件数は、起動の直後など数分だけ数え終わっていない。何が途中かは、最後に書く
+    let counting = labels(&[NOT_COUNTED]).map(|names| {
         format!("⚠ 担当ごとの件数をまだ数えている途中で、上の件数に入っていないもの: {names}")
     });
     if owner {
@@ -482,27 +527,12 @@ pub(super) fn lines(input: &Input) -> Vec<String> {
     out.extend(notes);
     let today = input.day.to_string();
     // 期限を過ぎた・今日が期限のものだけを数える (この欄に出す範囲と同じ。仮)
-    // 日付は YYYY-MM-DD なので、文字のまま比べられる
-    let in_scope =
-        |t: &&FlowTask| t.overdue_days > 0 || (!t.due_on.is_empty() && t.due_on <= today);
-    let mine: Vec<&FlowTask> = input
+    let (overdue, due_today): (Vec<&FlowTask>, Vec<&FlowTask>) = input
         .tasks
         .iter()
-        .filter(in_scope)
-        .filter(|t| mine(t, input.role, input.email))
-        .collect();
-    let overdue = sorted(
-        mine.iter()
-            .copied()
-            .filter(|t| t.overdue_days > 0)
-            .collect(),
-    );
-    let due_today = sorted(
-        mine.iter()
-            .copied()
-            .filter(|t| t.overdue_days == 0)
-            .collect(),
-    );
+        .filter(|t| is_due(t, &today) && mine(t, input.role, input.email))
+        .partition(|t| is_late(t, &today));
+    let (overdue, due_today) = (sorted(overdue), sorted(due_today));
     let mut emitted = 0usize;
     let mut hidden = 0usize;
     for (title, tasks) in [
@@ -578,7 +608,14 @@ pub(super) fn read(
     // `response.stale` は「一部を読めなかった」も含むので、分けて見る。
     let snapshot = flow.snapshot();
     let (partial, stale) = (snapshot.failed, snapshot.is_old(now));
+    let names: HashMap<String, String> = snapshot
+        .fresh_owners(now)
+        .unwrap_or_default()
+        .values()
+        .map(|o| (o.email.trim().to_lowercase(), o.name.clone()))
+        .collect();
     let input = Input {
+        names: &names,
         enabled: response.enabled,
         as_of: &response.as_of,
         stale,
@@ -609,9 +646,9 @@ fn about(input: &Input) -> String {
         .iter()
         .filter(|t| mine(t, input.role, input.email))
     {
-        if t.overdue_days > 0 {
+        if is_late(t, &today) {
             overdue += 1;
-        } else if !t.due_on.is_empty() && t.due_on <= today {
+        } else if t.due_on == today {
             due += 1;
         }
     }
@@ -680,6 +717,12 @@ mod tests {
         }
     }
 
+    fn no_names() -> &'static HashMap<String, String> {
+        static NONE: std::sync::LazyLock<HashMap<String, String>> =
+            std::sync::LazyLock::new(HashMap::new);
+        &NONE
+    }
+
     fn input<'a>(tasks: &'a [FlowTask], role: Role, email: &'a str) -> Input<'a> {
         Input {
             enabled: true,
@@ -690,6 +733,7 @@ mod tests {
             unread_rules: 0,
             units: None,
             tasks,
+            names: no_names(),
             carried: 0,
             role,
             email,
@@ -825,7 +869,7 @@ mod tests {
         let got = manager(Some(&Units::for_test(&people, &[("A", ME)], &[("A", 2)])));
         assert!(
             got.ends_with(
-                "*ユニットの人の期限切れ*\n・名前の分からない担当 1 件\n所属の確かめ直しが 2 人（件数に入っていません）"
+                "*ユニットの人の期限切れ*\n・名前の分からない担当 1 件\n所属の確かめ直しが 2 人（件数にも、MTG・応募の欄にも入っていません）"
             ),
             "{got}"
         );
@@ -1045,7 +1089,7 @@ mod tests {
                 due,
                 0,
                 Some(email),
-                AssigneeSource::Confirmed,
+                AssigneeSource::DealField,
             );
             t.assignee_name = Some(name.into());
             t
@@ -1099,8 +1143,16 @@ mod tests {
             ..input(&tasks, Role::Cs, ME)
         };
         let out = lines(&capped).join("\n");
-        assert!(out.contains("*今日が期限のもの*（1 件）"), "{out}");
+        // 休みの間に期限が来たものも、画面と同じく「期限を過ぎたもの」に入る
+        assert!(out.contains("*期限を過ぎたもの*（2 件）"), "{out}");
+        assert!(!out.contains("*今日が期限のもの*"), "{out}");
         assert!(!out.contains("休みの間の案件"), "{out}");
+        // 試しの見本の 1 行も同じ数え方
+        let about = about(&input(&tasks, Role::Cs, ME));
+        assert!(
+            about.starts_with("期限を過ぎたもの 2 件・今日が期限のもの 0 件"),
+            "{about}"
+        );
     }
 
     #[test]
@@ -1222,18 +1274,133 @@ mod tests {
                     problems: &problems,
                     ..input(tasks, role, ME)
                 });
-                assert!(!out[0].contains("数え"), "{role:?} {out:?}");
+                assert!(!out[0].contains("担当ごとの件数"), "{role:?} {out:?}");
                 assert!(out.len() > 1, "{role:?} {out:?}");
                 assert!(out.last().unwrap().ends_with(": 架空の架電"), "{out:?}");
             }
         }
-        // 一度も読めていない決まりがある日は、オーナーの 1 行目に件数が足りないことも書く
+        // 0 件の日も、オーナーの 1 行目に数えている途中だと書く
+        let out = lines(&Input {
+            problems: &problems,
+            ..input(&[], Role::Owner, ME)
+        });
+        assert_eq!(out[0], "期限切れ 0 件（数えている途中のものがあります）");
+        // 一度も読めていない決まりがある日も、オーナーの 1 行目に書く
         let problems = vec![format!("「架空のつなぎ目」: {NEVER_JUDGED}")];
         let out = lines(&Input {
             problems: &problems,
             ..input(&tasks, Role::Owner, ME)
         });
-        assert!(out[0].starts_with("期限切れ 1 件（まだ読めていないもの"));
+        assert_eq!(out[0], "期限切れ 1 件（読めていないものがあります）");
+    }
+
+    #[test]
+    fn unread_promises_are_written_on_the_first_line_and_named() {
+        let cases = [
+            ("「議事の約束」: シートを読めません（まだ出せていません）", "議事の約束"),
+            (
+                "「議事の約束」: 電話の約束を読めていません（前に読めた分があれば、それを出しています）",
+                "議事の約束",
+            ),
+            (
+                "「架空の入金」: 読めません（この決まりのやることは出していません）",
+                "架空の入金",
+            ),
+            (
+                "HubSpot のパイプライン定義を読めないため、ステージの決まりを判定できません",
+                "上の件数に入っていません。",
+            ),
+        ];
+        for (problem, name) in cases {
+            let problems = vec![problem.to_string()];
+            let i = Input {
+                problems: &problems,
+                ..input(&[], Role::Owner, ME)
+            };
+            let out = lines(&i);
+            assert_eq!(
+                out[0], "期限切れ 0 件（読めていないものがあります）",
+                "{problem}"
+            );
+            assert!(out.last().unwrap().ends_with(name), "{out:?}");
+            // 担当・マネージャーにも、足りないものの名前を出す
+            let own = lines(&Input {
+                role: Role::Cs,
+                ..i
+            });
+            assert!(own[0].starts_with('⚠'), "{own:?}");
+        }
+        // 読めなかった分を、前に読めた内容で出している日
+        let out = lines(&Input {
+            partial: true,
+            ..input(&many("J1", "種類1", 1, true, ME), Role::Owner, ME)
+        });
+        assert_eq!(out[0], "期限切れ 1 件（読めていないものがあります）");
+        // 両方の日
+        let problems = vec![
+            format!("「架空の架電」: {NOT_COUNTED}"),
+            format!("「架空のつなぎ目」: {NEVER_JUDGED}"),
+        ];
+        let out = lines(&Input {
+            problems: &problems,
+            ..input(&[], Role::Owner, ME)
+        });
+        assert_eq!(
+            out[0],
+            "期限切れ 0 件（読めていないもの・数えている途中のものがあります）"
+        );
+    }
+
+    /// 見張り役の文から拾う言葉が、見張り役の側で変わっていないか。
+    #[test]
+    fn the_watch_words_are_still_used_by_the_worker() {
+        let worker = include_str!("../../../flow/worker.rs");
+        for word in NOT_SHOWN.iter().chain([&PHONE_UNREAD, &NO_JUDGE]) {
+            assert!(worker.contains(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn a_row_decided_by_a_role_shows_the_person_or_says_it_is_a_role() {
+        let by_role = |email: &str| {
+            let mut t = many("J1", "種類1", 1, true, email).remove(0);
+            t.assignee_source = AssigneeSource::Confirmed;
+            t.assignee_name = Some("架空の係".into());
+            t
+        };
+        let names: HashMap<String, String> = [
+            (OTHER.to_string(), "架空 花子".to_string()),
+            // HubSpot に姓名が無い人は、メールの @ より前が名前になっている
+            ("noname@example.test".to_string(), "noname".to_string()),
+        ]
+        .into();
+        // 名簿に無くても、取引の項目で決まった行があれば、その行の名前を使う
+        let mut tasks = vec![
+            by_role("Other@example.test"),
+            by_role("noname@example.test"),
+        ];
+        tasks.push(by_role(ME));
+        tasks.extend(many("J1", "種類1", 1, true, ME));
+        let people = [(OTHER, "A"), ("noname@example.test", "A"), (ME, "A")];
+        let units = Units::for_test(&people, &[("A", "lead@example.test")], &[]);
+        for (role, email) in [
+            (Role::Owner, "owner@example.test"),
+            (Role::Manager, "lead@example.test"),
+        ] {
+            let out = lines(&Input {
+                names: &names,
+                units: Some(&units),
+                ..input(&tasks, role, email)
+            });
+            for want in [
+                "・担当 me 2 件",
+                "・架空 花子 1 件",
+                "・架空の係（役割） 1 件",
+            ] {
+                assert!(out.iter().any(|l| l == want), "{want} {out:?}");
+            }
+            assert!(!out.iter().any(|l| l.contains("noname")), "{out:?}");
+        }
     }
 
     #[test]

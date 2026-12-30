@@ -2067,7 +2067,12 @@ fn collected() -> Collected {
             (CS_B.to_string(), "2".to_string()),
         ]),
         weekly: None,
-        units: None,
+        // マネージャーは、担当 A のユニットのユニット長。担当 B は別のユニット。
+        units: Some(crate::flow::units::Units::for_test(
+            &[(CS_A, "A"), (CS_B, "B")],
+            &[("A", MGR)],
+            &[],
+        )),
         watch: Read::Plain(Vec::new()),
     }
 }
@@ -2136,10 +2141,15 @@ fn without_recipients_nothing_changes() {
         ),
         owner_want
     );
+    let kinds: Vec<Kind> = got
+        .reads(day, now, &got.who(Role::Manager, MGR).unwrap())
+        .iter()
+        .map(|(k, _)| *k)
+        .collect();
     assert_eq!(
-        got.reads(day, now, &got.who(Role::Manager, MGR).unwrap()),
-        want[..2].to_vec(),
-        "マネージャーは全員分 (ログインの欄と、止まっているものの欄は渡さない)"
+        kinds,
+        [Kind::Mtg, Kind::Drops],
+        "マネージャーには、ログインの欄と、止まっているものの欄は渡さない"
     );
 }
 
@@ -2329,12 +2339,12 @@ fn each_recipient_gets_only_their_own_deals_and_no_logins() {
             && b.contains("いま 1 件"),
         "{b}"
     );
-    // マネージャー: 全員分。ログインの欄は出さない。
+    // マネージャー: 自分のユニットの人の案件だけ (D143)。別のユニットの分は件数にも入れない。
     assert!(
         mgr.contains("架空物流株式会社")
-            && mgr.contains("前からある会社")
+            && !mgr.contains("前からある会社")
             && !mgr.contains("ログイン")
-            && mgr.contains("いま 3 件"),
+            && mgr.contains("いま 1 件"),
         "{mgr}"
     );
     // 欄そのものの決まり (重ねて守る)。
@@ -2349,7 +2359,50 @@ fn each_recipient_gets_only_their_own_deals_and_no_logins() {
     let mut unread = collected();
     unread.consultants = None;
     assert!(unread.who(Role::Cs, CS_A).is_err());
-    assert!(unread.who(Role::Manager, MGR).is_ok());
+    assert!(unread.who(Role::Manager, MGR).is_err());
+}
+
+/// D143: ユニット長でない人・所属を読めない日は、自分の案件だけ。全員分には倒さない。
+#[test]
+fn a_manager_without_a_readable_unit_gets_only_their_own_deals() {
+    let (day, now) = (d(DAY), jst("2026-12-25T08:45"));
+    let mut got = collected();
+    let deals = |got: &Collected, mail: &str| {
+        let mut v: Vec<String> = got
+            .who(Role::Manager, mail)
+            .unwrap()
+            .only
+            .expect("全員分にしない")
+            .into_iter()
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(deals(&got, MGR), ["11"]);
+    // ユニット長でない人は、同じユニットの人の分も出さない。
+    assert_eq!(deals(&got, CS_B), ["12"]);
+    // 自分も案件を持つユニット長は、両方。
+    got.owner_ids
+        .as_mut()
+        .unwrap()
+        .push((MGR.to_string(), "2".to_string()));
+    assert_eq!(deals(&got, MGR), ["11", "12"]);
+
+    // 所属を読めない日: 自分の案件だけにし、そのことを書く。
+    got.units = None;
+    assert_eq!(deals(&got, MGR), ["12"]);
+    let who = got.who(Role::Manager, MGR).unwrap();
+    let mut reads = got.reads(day, now, &who);
+    own_deals_only(&mut reads);
+    let text = compose(Role::Manager, &reads, &store::Before::default())
+        .0
+        .unwrap();
+    assert!(
+        text.contains("ユニットの所属（自分の案件だけを出しています）は読めませんでした")
+            && text.contains("前からある会社")
+            && !text.contains("架空物流株式会社"),
+        "{text}"
+    );
 }
 
 /// 宛先 1 人につき 1 日 1 通。同じ日に 2 通目は出さない。
@@ -2378,7 +2431,7 @@ async fn one_dm_a_day_for_every_recipient() {
         );
         let mgr = words(&sent[1]);
         assert!(
-            mgr.contains("架空物流株式会社") && mgr.contains("前からある会社"),
+            mgr.contains("架空物流株式会社") && !mgr.contains("前からある会社"),
             "{mgr}"
         );
         let owner = words(&sent[2]);
@@ -2445,7 +2498,6 @@ async fn dry_run_shows_the_preview_to_the_owner_alone() {
         "manager@example.com（manager）",
         "今日の MTG 1 件・うち弊社の作業が残る会社 1 件",
         "応募が急に減った案件 1 件",
-        "応募が急に減った案件 3 件",
         "1 通届きます",
     ] {
         assert!(about.contains(want), "{want}\n{about}");
@@ -2688,16 +2740,16 @@ async fn open_ignores_dry_run_and_unresolved_recipients() {
     );
 }
 
-/// 後でよい 2: 担当の一覧は、`cs` の宛先があるときだけ読む。
+/// 後でよい 2: 担当の一覧は、オーナーのほかに宛先があるときだけ読む (マネージャーも担当で絞る。D143)。
 #[test]
-fn owners_are_read_only_for_consultants() {
+fn owners_are_read_only_when_there_are_recipients() {
     let of = |email: &str, role: Role| Recipient {
         email: email.into(),
         role,
         can_view: true,
     };
     assert!(!needs_consultants(&[]));
-    assert!(!needs_consultants(&[of(MGR, Role::Manager)]));
+    assert!(needs_consultants(&[of(MGR, Role::Manager)]));
     assert!(needs_consultants(&[of(CS_A, Role::Cs)]));
     assert!(needs_consultants(&[
         of(MGR, Role::Manager),
